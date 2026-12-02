@@ -28,7 +28,7 @@
 | 主题 | 6 套深浅主题，可在界面中切换并自动记住选择 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 和文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-v0.3.0 新增 GitHub 插件商店与 gh-proxy 下载、紧凑的实时文件查找、无需 ripgrep 的工作区搜索，并优化 LSP 增量同步、语法高亮、多光标与大工作区文件查找。相较 v0.2.0，安装包精简为单个可执行文件。完整变更见 [v0.3.0 发布说明](docs/releases/v0.3.0.md)。
+v0.4.0 升级 AVL Piece Tree 与纯 Go 增量 Tree-sitter，新增软换行/代码折叠、TUI 视觉抛光（缩进参考线、AST 面包屑、Zen 模式）、Git 边栏/词级对比/Hunk 操作/Stash、LSP 行内诊断/悬浮卡片/工作区导航、Explorer 文件操作/宽屏实时预览/工作区替换/自动配对/会话恢复，以及 Linux Landlock 与 WebAssembly WASI 插件沙箱。完整变更见 [v0.4.0 发布说明](docs/releases/v0.4.0.md)。
 
 ## 安装
 
@@ -36,21 +36,21 @@ v0.3.0 新增 GitHub 插件商店与 gh-proxy 下载、紧凑的实时文件查�
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook` 可执行文件；文档、配置示例与插件源码在本仓库中查阅。
 
-| 平台 | v0.3.0 安装包 |
+| 平台 | v0.4.0 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.3.0_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.3.0_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.3.0_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.3.0_linux_arm64.tar.gz` |
+| macOS · Apple Silicon | `sunbook_0.4.0_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.4.0_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.4.0_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.4.0_linux_arm64.tar.gz` |
 
 例如在 Apple Silicon Mac 上安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.3.0/sunbook_0.3.0_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.3.0/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.4.0/sunbook_0.4.0_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.4.0/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.3.0_darwin_arm64.tar.gz
+tar -xzf sunbook_0.4.0_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -210,7 +210,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 make build                  # 构建本机程序
 make check                  # 竞态测试和 go vet
 make smoke                  # Python SDK 与真实 PTY 冒烟测试，需要 git、ripgrep 和 Python 3
-python3 scripts/package_release.py --version 0.3.0 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.4.0 --os darwin --arch arm64
 python3 scripts/verify_release.py dist/*.tar.gz
 ```
 

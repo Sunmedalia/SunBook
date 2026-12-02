@@ -14,7 +14,7 @@ from verify_release import verify_archive
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="release version, e.g. v0.3.0")
+    parser.add_argument("--version", required=True, help="release version, e.g. v0.4.0")
     parser.add_argument("--os", choices=["darwin", "linux"], required=True)
     parser.add_argument("--arch", choices=["amd64", "arm64"], required=True)
     parser.add_argument("--output", type=Path, default=Path("dist"))
