@@ -8,37 +8,28 @@ import (
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/styles"
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/syntax"
 	"sunbook/internal/text"
 )
 
-// Tokenize a complete snapshot so multiline comments and strings retain their
-// context. Editor and comparison workers share the same language and palette.
-func syntaxSpans(path, source string, base tcell.Style, syntax string) []tokenSpan {
-	if len(source) == 0 || len(source) > 2*1024*1024 {
-		return nil
+func resolveTokenStyleFunc(base tcell.Style, syntaxName string) func(chroma.TokenType) tcell.Style {
+	if syntaxName == "" {
+		syntaxName = "github-dark"
 	}
-	iterator, err := chroma.Coalesce(matchLexer(path)).Tokenise(nil, source)
-	if err != nil {
-		return nil
-	}
-	if syntax == "" {
-		syntax = "github-dark"
-	}
-	terminalPalette := syntax == "terminal-dark" || syntax == "terminal-light"
+	terminalPalette := syntaxName == "terminal-dark" || syntaxName == "terminal-light"
 	if terminalPalette {
-		light := syntax == "terminal-light"
-		syntax = "github-dark"
+		light := syntaxName == "terminal-light"
+		syntaxName = "github-dark"
 		if light {
-			syntax = "github"
+			syntaxName = "github"
 		}
 	}
-	theme := styles.Get(syntax)
+	theme := styles.Get(syntaxName)
 	if theme == nil {
 		theme = styles.Fallback
 	}
-	// A file has few token types, so resolve each one's style once.
 	resolved := map[chroma.TokenType]tcell.Style{}
-	tokenStyle := func(token chroma.TokenType) tcell.Style {
+	return func(token chroma.TokenType) tcell.Style {
 		if style, ok := resolved[token]; ok {
 			return style
 		}
@@ -59,6 +50,38 @@ func syntaxSpans(path, source string, base tcell.Style, syntax string) []tokenSp
 		resolved[token] = style
 		return style
 	}
+}
+
+func styleSyntaxSpans(spans []syntax.Span, base tcell.Style, syntaxName string) []tokenSpan {
+	if len(spans) == 0 {
+		return nil
+	}
+	tokenStyle := resolveTokenStyleFunc(base, syntaxName)
+	out := make([]tokenSpan, len(spans))
+	for i, sp := range spans {
+		out[i] = tokenSpan{Start: sp.Start, End: sp.End, Style: tokenStyle(sp.Token)}
+	}
+	return out
+}
+
+// Tokenize a complete snapshot so multiline comments and strings retain their
+// context. Supported languages use the pure-Go Tree-sitter engine; other
+// languages fall back to Chroma.
+func syntaxSpans(path, source string, base tcell.Style, syntaxName string) []tokenSpan {
+	if len(source) == 0 {
+		return nil
+	}
+	if spans, handled := syntax.HighlightSource(path, []byte(source)); handled {
+		return styleSyntaxSpans(spans, base, syntaxName)
+	}
+	if len(source) > 2*1024*1024 {
+		return nil
+	}
+	iterator, err := chroma.Coalesce(matchLexer(path)).Tokenise(nil, source)
+	if err != nil {
+		return nil
+	}
+	tokenStyle := resolveTokenStyleFunc(base, syntaxName)
 	var spans []tokenSpan
 	offset := 0
 	for token := iterator(); token != chroma.EOF; token = iterator() {

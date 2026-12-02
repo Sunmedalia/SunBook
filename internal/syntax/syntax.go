@@ -1,0 +1,434 @@
+package syntax
+
+import (
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/alecthomas/chroma/v2"
+	"github.com/odvcencio/gotreesitter"
+	"sunbook/internal/text"
+)
+
+// MaxFileBytes bounds incremental Tree-sitter parsing (higher than Chroma's 2 MiB limit).
+const MaxFileBytes = 16 * 1024 * 1024
+
+// Span is a non-overlapping syntax highlight range in UTF-8 byte offsets.
+type Span struct {
+	Start, End int
+	Token      chroma.TokenType
+}
+
+// FoldRange describes a foldable multi-line region in 0-indexed logical rows.
+type FoldRange struct {
+	StartLine int
+	EndLine   int
+}
+
+// Document owns a persistent Tree-sitter syntax tree for one buffer and
+// supports incremental reparsing, viewport range highlighting, and AST fold extraction.
+type Document struct {
+	mu     sync.Mutex
+	spec   *langSpec
+	lang   *gotreesitter.Language
+	query  *gotreesitter.Query
+	parser *gotreesitter.Parser
+	tree   *gotreesitter.Tree
+	source []byte
+}
+
+// Open parses source for path if supported by the Tree-sitter engine.
+// Returns nil when path is unsupported or exceeds MaxFileBytes.
+func Open(path string, source []byte) *Document {
+	if len(source) == 0 || len(source) > MaxFileBytes {
+		return nil
+	}
+	spec := lookupSpec(path)
+	if spec == nil {
+		return nil
+	}
+	lang, query := spec.compiled()
+	if lang == nil || query == nil {
+		return nil
+	}
+	parser := gotreesitter.NewParser(lang)
+	parser.SetTimeoutMicros(500_000) // 500 ms safety guard
+	buf := append([]byte(nil), source...)
+	tree, err := parser.Parse(buf)
+	if err != nil || tree == nil || tree.RootNode() == nil {
+		if tree != nil {
+			tree.Release()
+		}
+		return nil
+	}
+	return &Document{
+		spec:   spec,
+		lang:   lang,
+		query:  query,
+		parser: parser,
+		tree:   tree,
+		source: buf,
+	}
+}
+
+// Close releases arena resources held by the syntax tree.
+func (d *Document) Close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.tree != nil {
+		d.tree.Release()
+		d.tree = nil
+	}
+	d.source = nil
+	d.mu.Unlock()
+}
+
+// InputEdits converts a Buffer's LastEdits/LastRemoved into Tree-sitter InputEdits
+// using the current (post-edit) buffer coordinates.
+func InputEdits(b *text.Buffer) ([]gotreesitter.InputEdit, bool) {
+	if len(b.LastEdits) == 0 || len(b.LastRemoved) != len(b.LastEdits) {
+		return nil, false
+	}
+	out := make([]gotreesitter.InputEdit, len(b.LastEdits))
+	delta := 0
+	for i, e := range b.LastEdits {
+		startByte := e.Start + delta
+		startRow, startCol := b.Position(startByte)
+		removed := b.LastRemoved[i]
+		oldEndByte := startByte + len(removed)
+		oldEndRow, oldEndCol := advancePoint(startRow, startCol, removed)
+		newEndByte := startByte + len(e.Text)
+		newEndRow, newEndCol := advancePoint(startRow, startCol, e.Text)
+		out[i] = gotreesitter.InputEdit{
+			StartByte:   uint32(startByte),
+			OldEndByte:  uint32(oldEndByte),
+			NewEndByte:  uint32(newEndByte),
+			StartPoint:  gotreesitter.Point{Row: uint32(startRow), Column: uint32(startCol)},
+			OldEndPoint: gotreesitter.Point{Row: uint32(oldEndRow), Column: uint32(oldEndCol)},
+			NewEndPoint: gotreesitter.Point{Row: uint32(newEndRow), Column: uint32(newEndCol)},
+		}
+		delta += len(e.Text) - (e.End - e.Start)
+	}
+	return out, true
+}
+
+func advancePoint(row, col int, s string) (int, int) {
+	if n := strings.LastIndexByte(s, '\n'); n >= 0 {
+		return row + strings.Count(s, "\n"), len(s) - n - 1
+	}
+	return row, col + len(s)
+}
+
+// Update incrementally reparses the document after applying edits.
+// When edits is empty, it performs a full reparse of newSource.
+func (d *Document) Update(edits []gotreesitter.InputEdit, newSource []byte) bool {
+	if d == nil || len(newSource) > MaxFileBytes {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(newSource) == 0 {
+		if d.tree != nil {
+			d.tree.Release()
+			d.tree = nil
+		}
+		d.source = nil
+		return true
+	}
+	buf := append([]byte(nil), newSource...)
+	var next *gotreesitter.Tree
+	var err error
+	if d.tree != nil && len(edits) > 0 {
+		for _, ed := range edits {
+			d.tree.Edit(ed)
+		}
+		next, err = d.parser.ParseIncremental(buf, d.tree)
+	} else {
+		next, err = d.parser.Parse(buf)
+	}
+	if err != nil || next == nil || next.RootNode() == nil {
+		if next != nil {
+			next.Release()
+		}
+		return false
+	}
+	if d.tree != nil {
+		d.tree.Release()
+	}
+	d.tree = next
+	d.source = buf
+	return true
+}
+
+// HighlightRange returns sorted, non-overlapping highlight spans intersecting [startByte, endByte).
+func (d *Document) HighlightRange(startByte, endByte int) []Span {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	if startByte < 0 {
+		startByte = 0
+	}
+	if endByte > len(d.source) {
+		endByte = len(d.source)
+	}
+	if startByte >= endByte {
+		return nil
+	}
+	cursor := d.query.Exec(d.tree.RootNode(), d.lang, d.source)
+	cursor.SetByteRange(uint32(startByte), uint32(endByte))
+	return collectSpans(cursor, startByte, endByte)
+}
+
+// HighlightAll highlights the entire parsed tree.
+func (d *Document) HighlightAll() []Span {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	n := len(d.source)
+	d.mu.Unlock()
+	return d.HighlightRange(0, n)
+}
+
+// HighlightSource parses and highlights source in one call for stateless callers
+// (such as Git comparison panes or one-shot tests).
+func HighlightSource(path string, source []byte) ([]Span, bool) {
+	if !Supported(path) {
+		return nil, false
+	}
+	doc := Open(path, source)
+	if doc == nil {
+		return nil, true
+	}
+	defer doc.Close()
+	return doc.HighlightAll(), true
+}
+
+type rawCapture struct {
+	start, end int
+	token      chroma.TokenType
+	order      int
+}
+
+func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span {
+	var raw []rawCapture
+	order := 0
+	for {
+		m, ok := cursor.NextMatch()
+		if !ok {
+			break
+		}
+		for _, cap := range m.Captures {
+			tok, keep := captureToken(cap.Name)
+			if !keep {
+				continue
+			}
+			s, e := int(cap.Node.StartByte()), int(cap.Node.EndByte())
+			if e <= minByte || s >= maxByte || e <= s {
+				continue
+			}
+			raw = append(raw, rawCapture{start: max(s, minByte), end: min(e, maxByte), token: tok, order: order})
+			order++
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	// Resolve overlapping captures: narrower spans take precedence over enclosing
+	// spans (e.g. escape_sequence inside string); equal spans prefer later rules.
+	sort.Slice(raw, func(i, j int) bool {
+		if raw[i].start != raw[j].start {
+			return raw[i].start < raw[j].start
+		}
+		li, lj := raw[i].end-raw[i].start, raw[j].end-raw[j].start
+		if li != lj {
+			return li < lj // narrower first
+		}
+		return raw[i].order > raw[j].order // later rule wins
+	})
+
+	// Sweep line splitting overlapping spans cleanly so output is strictly sorted
+	// and non-overlapping.
+	type boundary struct {
+		pos int
+	}
+	// Fast path when no overlaps remain after sorting: most tokens are leaf nodes.
+	overlaps := false
+	for i := 1; i < len(raw); i++ {
+		if raw[i].start < raw[i-1].end {
+			overlaps = true
+			break
+		}
+	}
+	if !overlaps {
+		out := make([]Span, len(raw))
+		for i, r := range raw {
+			out[i] = Span{Start: r.start, End: r.end, Token: r.token}
+		}
+		return out
+	}
+
+	// Collect unique sorted split points and pick winning capture per elementary interval.
+	points := make([]int, 0, len(raw)*2)
+	for _, r := range raw {
+		points = append(points, r.start, r.end)
+	}
+	sort.Ints(points)
+	uniq := points[:0]
+	for _, p := range points {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != p {
+			uniq = append(uniq, p)
+		}
+	}
+
+	var out []Span
+	var active []rawCapture
+	ri := 0
+	for pi := 0; pi+1 < len(uniq); pi++ {
+		segStart, segEnd := uniq[pi], uniq[pi+1]
+		for ri < len(raw) && raw[ri].start <= segStart {
+			if raw[ri].end > segStart {
+				active = append(active, raw[ri])
+			}
+			ri++
+		}
+		// Prune ended captures.
+		kept := active[:0]
+		for _, a := range active {
+			if a.end > segStart {
+				kept = append(kept, a)
+			}
+		}
+		active = kept
+		if len(active) == 0 {
+			continue
+		}
+		best := active[0]
+		for _, a := range active[1:] {
+			al, bl := a.end-a.start, best.end-best.start
+			if al < bl || (al == bl && a.order > best.order) {
+				best = a
+			}
+		}
+		if n := len(out); n > 0 && out[n-1].End == segStart && out[n-1].Token == best.token {
+			out[n-1].End = segEnd
+		} else {
+			out = append(out, Span{Start: segStart, End: segEnd, Token: best.token})
+		}
+	}
+	return out
+}
+
+// FoldRanges extracts multi-line foldable AST regions (0-indexed logical rows).
+func (d *Document) FoldRanges() []FoldRange {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil {
+		return nil
+	}
+	seen := map[int]int{}
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		startRow := int(n.StartPoint().Row)
+		endRow := int(n.EndPoint().Row)
+		if endRow > startRow && isFoldableNode(n.Type(d.lang)) {
+			if prev, ok := seen[startRow]; !ok || endRow > prev {
+				seen[startRow] = endRow
+			}
+		}
+		count := n.ChildCount()
+		for i := 0; i < count; i++ {
+			walk(n.Child(i))
+		}
+	}
+	walk(d.tree.RootNode())
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]FoldRange, 0, len(seen))
+	for start, end := range seen {
+		out = append(out, FoldRange{StartLine: start, EndLine: end})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartLine < out[j].StartLine })
+	return out
+}
+
+func isFoldableNode(kind string) bool {
+	switch kind {
+	case "block", "statement_block", "compound_statement",
+		"function_declaration", "method_declaration", "function_definition", "function_item",
+		"class_definition", "class_declaration", "struct_type", "interface_type",
+		"struct_item", "enum_item", "trait_item", "impl_item",
+		"composite_literal", "object", "array", "dictionary", "list",
+		"import_declaration", "const_declaration", "var_declaration",
+		"switch_statement", "select_statement", "if_statement", "for_statement",
+		"block_mapping", "block_sequence", "table":
+		return true
+	}
+	return false
+}
+
+// captureToken maps Tree-sitter capture names onto Chroma TokenTypes so all
+// SunBook color themes and terminal-default palettes apply consistently.
+func captureToken(name string) (chroma.TokenType, bool) {
+	if name == "" || name[0] == '_' || name == "none" || name == "spell" || name == "nospell" {
+		return chroma.Text, false
+	}
+	switch {
+	case name == "comment" || strings.HasPrefix(name, "comment."):
+		return chroma.Comment, true
+	case name == "keyword" || strings.HasPrefix(name, "keyword.") ||
+		name == "include" || name == "conditional" || name == "repeat" || name == "exception":
+		return chroma.Keyword, true
+	case name == "string.special.key" || name == "property" || strings.HasPrefix(name, "property.") ||
+		name == "field" || strings.HasPrefix(name, "field."):
+		return chroma.NameAttribute, true
+	case name == "escape" || strings.HasPrefix(name, "string.escape"):
+		return chroma.LiteralStringEscape, true
+	case name == "string" || strings.HasPrefix(name, "string.") || name == "character":
+		return chroma.LiteralString, true
+	case name == "number" || strings.HasPrefix(name, "number.") || name == "float" || name == "integer":
+		return chroma.LiteralNumber, true
+	case name == "constant.builtin" || strings.HasPrefix(name, "constant.builtin.") || name == "boolean":
+		return chroma.KeywordConstant, true
+	case name == "constant" || strings.HasPrefix(name, "constant."):
+		return chroma.NameConstant, true
+	case name == "function.builtin" || strings.HasPrefix(name, "function.builtin."):
+		return chroma.NameBuiltin, true
+	case name == "function" || strings.HasPrefix(name, "function.") ||
+		name == "method" || strings.HasPrefix(name, "method.") || name == "constructor":
+		return chroma.NameFunction, true
+	case name == "type.builtin" || strings.HasPrefix(name, "type.builtin."):
+		return chroma.KeywordType, true
+	case name == "type" || strings.HasPrefix(name, "type.") ||
+		name == "namespace" || name == "module" || name == "class":
+		return chroma.NameClass, true
+	case name == "operator" || strings.HasPrefix(name, "operator."):
+		return chroma.Operator, true
+	case name == "tag" || strings.HasPrefix(name, "tag."):
+		return chroma.NameTag, true
+	case name == "attribute" || strings.HasPrefix(name, "attribute."):
+		return chroma.NameAttribute, true
+	case name == "error":
+		return chroma.Error, true
+	case name == "punctuation" || strings.HasPrefix(name, "punctuation."):
+		return chroma.Punctuation, true
+	case name == "variable" || strings.HasPrefix(name, "variable."):
+		return chroma.Name, true
+	default:
+		return chroma.Text, false
+	}
+}

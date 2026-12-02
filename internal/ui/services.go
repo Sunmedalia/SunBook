@@ -16,6 +16,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/syntax"
 	"sunbook/internal/text"
 )
 
@@ -136,7 +137,80 @@ func (a *App) runHighlight(d *editor.Document) {
 	version := d.Buffer.Version
 	path := d.Path
 	bg := a.base
-	syntax, themeSeq := a.themeSyntax, a.themeSeq
+	syntaxName, themeSeq := a.themeSyntax, a.themeSeq
+	if syntax.Supported(path) {
+		if d.Buffer.Len() > syntax.MaxFileBytes {
+			delete(a.highlight, d)
+			delete(a.highlightRunning, d)
+			return
+		}
+		if a.syntaxDocs == nil {
+			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+		}
+		st := a.syntaxDocs[d]
+		if st == nil {
+			st = &docSyntaxState{path: path, buffer: d.Buffer, needsFull: true}
+			a.syntaxDocs[d] = st
+		}
+		edits := st.pendingEdits
+		st.pendingEdits = nil
+		full := st.needsFull || st.doc == nil || st.path != path || st.buffer != d.Buffer
+		st.needsFull = false
+		st.path = path
+		st.buffer = d.Buffer
+		// Transfer exclusive tree ownership to the worker while highlightRunning[d] is true.
+		treeDoc := st.doc
+		st.doc = nil
+		s := d.Buffer.String()
+		go func() {
+			var doc *syntax.Document
+			if full || treeDoc == nil {
+				if treeDoc != nil {
+					treeDoc.Close()
+				}
+				doc = syntax.Open(path, []byte(s))
+			} else {
+				if !treeDoc.Update(edits, []byte(s)) {
+					treeDoc.Close()
+					doc = syntax.Open(path, []byte(s))
+				} else {
+					doc = treeDoc
+				}
+			}
+			var rawSpans []syntax.Span
+			var folds []syntax.FoldRange
+			if doc != nil {
+				rawSpans = doc.HighlightAll()
+				folds = doc.FoldRanges()
+			}
+			spans := styleSyntaxSpans(rawSpans, bg, syntaxName)
+			a.post(func() {
+				delete(a.highlightRunning, d)
+				if st.closed {
+					if doc != nil {
+						doc.Close()
+					}
+					return
+				}
+				st.doc = doc
+				st.folds = folds
+				if themeSeq != a.themeSeq {
+					return
+				}
+				for _, open := range a.docs {
+					if open == d {
+						if d.Buffer.Version == version {
+							a.highlight[d] = highlights{version, spans}
+						} else {
+							a.highlightDue[d] = time.Now()
+						}
+						break
+					}
+				}
+			})
+		}()
+		return
+	}
 	if d.Buffer.Len() > 2*1024*1024 {
 		delete(a.highlight, d)
 		delete(a.highlightRunning, d)
@@ -144,7 +218,7 @@ func (a *App) runHighlight(d *editor.Document) {
 	}
 	s := d.Buffer.String()
 	go func() {
-		spans := syntaxSpans(path, s, bg, syntax)
+		spans := syntaxSpans(path, s, bg, syntaxName)
 		a.post(func() {
 			delete(a.highlightRunning, d)
 			if themeSeq != a.themeSeq {

@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/odvcencio/gotreesitter"
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
+	"sunbook/internal/syntax"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
@@ -80,6 +82,15 @@ type tokenSpan struct {
 type highlights struct {
 	Version int
 	Spans   []tokenSpan
+}
+type docSyntaxState struct {
+	doc          *syntax.Document
+	path         string
+	buffer       *text.Buffer
+	pendingEdits []gotreesitter.InputEdit
+	needsFull    bool
+	folds        []syntax.FoldRange
+	closed       bool
 }
 type completionState struct {
 	Doc                     *editor.Document
@@ -165,6 +176,7 @@ type App struct {
 	highlightPending                                      map[*editor.Document]int
 	highlightDue                                          map[*editor.Document]time.Time
 	highlightRunning                                      map[*editor.Document]bool
+	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	completionCancel                                      context.CancelFunc
 	completion                                            *completionState
 	completionDue                                         time.Time
@@ -288,6 +300,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.sidebarView = "Explorer"
 	a.searchOptions.Regex = true
 	a.highlightRunning = map[*editor.Document]bool{}
+	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
@@ -430,6 +443,13 @@ func (a *App) Close() {
 	for _, c := range a.clients {
 		c.Close()
 	}
+	for _, st := range a.syntaxDocs {
+		st.closed = true
+		if st.doc != nil {
+			st.doc.Close()
+			st.doc = nil
+		}
+	}
 }
 func (a *App) addDocument(d *editor.Document) {
 	a.docs = append(a.docs, d)
@@ -534,6 +554,19 @@ func (a *App) changed(d *editor.Document) {
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
 	if hl := a.highlight[d]; hl.Version == d.Buffer.Version-1 && len(d.Buffer.LastEdits) > 0 {
 		a.highlight[d] = highlights{d.Buffer.Version, shiftSpans(hl.Spans, d.Buffer.LastEdits)}
+	}
+	if st := a.syntaxDocs[d]; st != nil {
+		if st.buffer != d.Buffer || st.path != d.Path {
+			st.needsFull = true
+			st.pendingEdits = nil
+			st.buffer = d.Buffer
+			st.path = d.Path
+		} else if edits, ok := syntax.InputEdits(d.Buffer); ok {
+			st.pendingEdits = append(st.pendingEdits, edits...)
+		} else {
+			st.needsFull = true
+			st.pendingEdits = nil
+		}
 	}
 	a.scheduleHighlight(d)
 	a.completion = nil
@@ -761,6 +794,14 @@ func (a *App) closeDocument(d *editor.Document) {
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
 		delete(a.highlightDue, d)
+		if st := a.syntaxDocs[d]; st != nil {
+			st.closed = true
+			if st.doc != nil {
+				st.doc.Close()
+				st.doc = nil
+			}
+			delete(a.syntaxDocs, d)
+		}
 		delete(a.maintenanceDue, d)
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
@@ -836,6 +877,14 @@ func (a *App) switchWorkspace() {
 			a.highlightPending = map[*editor.Document]int{}
 			a.highlightDue = map[*editor.Document]time.Time{}
 			a.highlightRunning = map[*editor.Document]bool{}
+			for _, st := range a.syntaxDocs {
+				st.closed = true
+				if st.doc != nil {
+					st.doc.Close()
+					st.doc = nil
+				}
+			}
+			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 			a.closeTerminals()
 			a.root = path
 			a.clearWorkspaceSearch()

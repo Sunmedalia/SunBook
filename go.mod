@@ -10,6 +10,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/gdamore/tcell/v3 v3.6.0
 	github.com/landlock-lsm/go-landlock v0.11.2
+	github.com/odvcencio/gotreesitter v0.59.0
 	github.com/rivo/uniseg v0.4.7
 	github.com/sourcegraph/jsonrpc2 v0.2.1
 	github.com/yuin/goldmark v1.8.6
