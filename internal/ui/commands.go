@@ -133,6 +133,8 @@ func (a *App) registerCommands() {
 		{"language.hover", "Language: Hover", "alt+h", a.hover},
 		{"language.definition", "Language: Go to Definition", "f12", func() { a.definition(false) }},
 		{"language.references", "Language: Find References", "shift+f12", func() { a.definition(true) }},
+		{"language.codeAction", "Language: Code Actions…", "alt+.", a.codeActions},
+		{"language.symbols", "Language: Go to Symbol in File…", "ctrl+shift+o", a.documentSymbols},
 		{"language.rename", "Language: Rename Symbol", "f2", a.renameSymbol},
 		{"language.format", "Language: Format Document", "alt+shift+f", a.format},
 		{"language.restart", "Language: Restart Language Servers", "", a.restartLanguages},

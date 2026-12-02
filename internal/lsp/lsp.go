@@ -41,7 +41,9 @@ type ContentChange struct {
 }
 type Diagnostic struct {
 	Range    Range  `json:"range"`
-	Severity int    `json:"severity"`
+	Severity int    `json:"severity,omitempty"`
+	Code     any    `json:"code,omitempty"`
+	Source   string `json:"source,omitempty"`
 	Message  string `json:"message"`
 }
 type Diagnostics struct {
@@ -78,6 +80,51 @@ type WorkspaceEdit struct {
 		Edits []TextEdit `json:"edits"`
 		Kind  string     `json:"kind"`
 	} `json:"documentChanges"`
+}
+
+type Command struct {
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Arguments []any  `json:"arguments,omitempty"`
+}
+
+type CodeAction struct {
+	Title       string          `json:"title"`
+	Kind        string          `json:"kind,omitempty"`
+	IsPreferred bool            `json:"isPreferred,omitempty"`
+	Edit        *WorkspaceEdit  `json:"edit,omitempty"`
+	Command     *Command        `json:"command,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+}
+
+type DocumentSymbol struct {
+	Name           string           `json:"name"`
+	Detail         string           `json:"detail,omitempty"`
+	Kind           int              `json:"kind"`
+	Range          Range            `json:"range"`
+	SelectionRange Range            `json:"selectionRange"`
+	Children       []DocumentSymbol `json:"children,omitempty"`
+}
+
+type FlatSymbol struct {
+	Name      string
+	Detail    string
+	Container string
+	Kind      int
+	Range     Range
+}
+
+func SymbolKindName(kind int) string {
+	names := [...]string{
+		"", "File", "Module", "Namespace", "Package", "Class", "Method", "Property",
+		"Field", "Constructor", "Enum", "Interface", "Function", "Variable", "Constant",
+		"String", "Number", "Boolean", "Array", "Object", "Key", "Null", "EnumMember",
+		"Struct", "Event", "Operator", "TypeParameter",
+	}
+	if kind > 0 && kind < len(names) {
+		return names[kind]
+	}
+	return "Symbol"
 }
 
 func URI(path string) string {
@@ -243,9 +290,23 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		Capabilities map[string]json.RawMessage `json:"capabilities"`
 	}
 	params := map[string]any{"processId": os.Getpid(), "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
-		"general":      map[string]any{"positionEncodings": []string{"utf-16"}},
-		"workspace":    map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}},
-		"textDocument": map[string]any{"synchronization": map[string]any{"didSave": true}, "completion": map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}}, "publishDiagnostics": map[string]any{"versionSupport": true}},
+		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
+		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}},
+		"textDocument": map[string]any{
+			"synchronization":    map[string]any{"didSave": true},
+			"completion":         map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
+			"publishDiagnostics": map[string]any{"versionSupport": true},
+			"codeAction": map[string]any{
+				"codeActionLiteralSupport": map[string]any{
+					"codeActionKind": map[string]any{
+						"valueSet": []string{"", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"},
+					},
+				},
+				"isPreferredSupport": true,
+				"resolveSupport":     map[string]any{"properties": []string{"edit"}},
+			},
+			"documentSymbol": map[string]any{"hierarchicalDocumentSymbolSupport": true},
+		},
 	}}
 	if s.InitializationOptions != nil {
 		params["initializationOptions"] = s.InitializationOptions
@@ -286,6 +347,17 @@ func syncKind(raw json.RawMessage) int {
 func (c *Client) Supports(key string) bool {
 	raw := c.Capabilities[key]
 	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
+}
+
+func (c *Client) SupportsCodeActionResolve() bool {
+	raw := c.Capabilities["codeActionProvider"]
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	var opts struct {
+		ResolveProvider bool `json:"resolveProvider"`
+	}
+	return json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider
 }
 
 // enqueue never waits on server IO. Only adjacent changes to one document are
@@ -637,4 +709,108 @@ func ParseLocations(raw json.RawMessage) ([]Location, error) {
 		}
 	}
 	return list, nil
+}
+
+func ParseCodeActions(raw json.RawMessage) ([]CodeAction, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	out := make([]CodeAction, 0, len(items))
+	for _, entry := range items {
+		// In LSP, a Command has a string "command" field, whereas a CodeAction
+		// has an object "command" field (or none).
+		var probe struct {
+			Title   string          `json:"title"`
+			Command json.RawMessage `json:"command"`
+		}
+		if err := json.Unmarshal(entry, &probe); err != nil {
+			return nil, err
+		}
+		if len(probe.Command) > 0 && probe.Command[0] == '"' {
+			var cmd Command
+			if err := json.Unmarshal(entry, &cmd); err != nil {
+				return nil, err
+			}
+			out = append(out, CodeAction{Title: cmd.Title, Command: &cmd})
+			continue
+		}
+		var action CodeAction
+		if err := json.Unmarshal(entry, &action); err != nil {
+			return nil, err
+		}
+		out = append(out, action)
+	}
+	return out, nil
+}
+
+func ParseDocumentSymbols(raw json.RawMessage) ([]FlatSymbol, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	// Distinguish hierarchical DocumentSymbol (has selectionRange) from flat SymbolInformation (has location).
+	var probe struct {
+		Location *Location `json:"location"`
+	}
+	if err := json.Unmarshal(items[0], &probe); err == nil && probe.Location != nil {
+		var infos []struct {
+			Name          string   `json:"name"`
+			Kind          int      `json:"kind"`
+			ContainerName string   `json:"containerName"`
+			Location      Location `json:"location"`
+		}
+		if err := json.Unmarshal(raw, &infos); err != nil {
+			return nil, err
+		}
+		out := make([]FlatSymbol, 0, len(infos))
+		for _, info := range infos {
+			out = append(out, FlatSymbol{
+				Name:      info.Name,
+				Container: info.ContainerName,
+				Kind:      info.Kind,
+				Range:     info.Location.Range,
+			})
+		}
+		return out, nil
+	}
+	var tree []DocumentSymbol
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return nil, err
+	}
+	var out []FlatSymbol
+	var walk func(nodes []DocumentSymbol, container string)
+	walk = func(nodes []DocumentSymbol, container string) {
+		for _, n := range nodes {
+			r := n.SelectionRange
+			if r == (Range{}) {
+				r = n.Range
+			}
+			out = append(out, FlatSymbol{
+				Name:      n.Name,
+				Detail:    n.Detail,
+				Container: container,
+				Kind:      n.Kind,
+				Range:     r,
+			})
+			next := n.Name
+			if container != "" {
+				next = container + "." + n.Name
+			}
+			if len(n.Children) > 0 {
+				walk(n.Children, next)
+			}
+		}
+	}
+	walk(tree, "")
+	return out, nil
 }

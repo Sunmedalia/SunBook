@@ -557,20 +557,255 @@ func (a *App) renameSymbol() {
 		})
 	})
 }
+
+func (a *App) codeActions() {
+	d := a.view().Doc
+	c := a.opened[d]
+	if c == nil {
+		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
+		return
+	}
+	if !c.Supports("codeActionProvider") {
+		a.notify("Language server does not support textDocument/codeAction")
+		return
+	}
+	lo, hi := a.view().Selections[0].Range()
+	rng := lsp.Range{Start: lsp.At(d.Buffer, lo), End: lsp.At(d.Buffer, hi)}
+	uri := lsp.URI(d.Path)
+	diags := make([]lsp.Diagnostic, 0)
+	for _, diag := range a.diagnostics[uri].Diagnostics {
+		dLo := lsp.Offset(d.Buffer, diag.Range.Start)
+		dHi := lsp.Offset(d.Buffer, diag.Range.End)
+		if dHi >= lo && dLo <= hi {
+			diags = append(diags, diag)
+		}
+	}
+	params := map[string]any{
+		"textDocument": map[string]string{"uri": uri},
+		"range":        rng,
+		"context":      map[string]any{"diagnostics": diags},
+	}
+	version := d.Buffer.Version
+	c.Request(a.ctx, "textDocument/codeAction", params, func(raw json.RawMessage, err error) {
+		a.post(func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			if a.view().Doc != d || d.Buffer.Version != version {
+				a.notify("Document changed; code actions ignored")
+				return
+			}
+			actions, err := lsp.ParseCodeActions(raw)
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			if len(actions) == 0 {
+				a.notify("No code actions available")
+				return
+			}
+			sort.SliceStable(actions, func(i, j int) bool { return actions[i].IsPreferred && !actions[j].IsPreferred })
+			items := make([]item, 0, len(actions))
+			for _, act := range actions {
+				act := act
+				detail := act.Kind
+				if act.IsPreferred {
+					if detail != "" {
+						detail += " · preferred"
+					} else {
+						detail = "preferred"
+					}
+				}
+				items = append(items, item{
+					Label:  act.Title,
+					Detail: detail,
+					Action: func() { a.runCodeAction(d, c, version, act) },
+				})
+			}
+			a.setModal(&modal{
+				Title:        "Code Actions",
+				InputEnabled: true,
+				Filter:       true,
+				Compact:      true,
+				AutoHeight:   true,
+				Items:        items,
+				Hint:         "Type to filter · Enter applies · Esc cancels",
+			})
+		})
+	})
+}
+
+func (a *App) runCodeAction(d *editor.Document, c *lsp.Client, version int, act lsp.CodeAction) {
+	if a.view().Doc != d || d.Buffer.Version != version {
+		a.notify("Document changed; code action cancelled")
+		return
+	}
+	if act.Edit != nil {
+		a.applyCodeActionEdit(d, act.Title, *act.Edit)
+		return
+	}
+	if len(act.Data) > 0 && c.SupportsCodeActionResolve() {
+		c.Request(a.ctx, "codeAction/resolve", act, func(raw json.RawMessage, err error) {
+			a.post(func() {
+				if err != nil {
+					a.showError(err)
+					return
+				}
+				if a.view().Doc != d || d.Buffer.Version != version {
+					a.notify("Document changed; code action cancelled")
+					return
+				}
+				var resolved lsp.CodeAction
+				if err := json.Unmarshal(raw, &resolved); err != nil {
+					a.showError(err)
+					return
+				}
+				if resolved.Edit == nil {
+					a.notify("Code action returned no editable changes")
+					return
+				}
+				a.applyCodeActionEdit(d, act.Title, *resolved.Edit)
+			})
+		})
+		return
+	}
+	a.notify("Server command code actions without explicit edits are not supported")
+}
+
+func (a *App) applyCodeActionEdit(d *editor.Document, title string, ws lsp.WorkspaceEdit) {
+	uri := lsp.URI(d.Path)
+	singleFile := true
+	var docEdits []lsp.TextEdit
+	for target, edits := range ws.Changes {
+		if target != uri {
+			singleFile = false
+			break
+		}
+		docEdits = append(docEdits, edits...)
+	}
+	for _, dc := range ws.DocumentChanges {
+		if dc.Kind != "" || dc.TextDocument.URI != uri {
+			singleFile = false
+			break
+		}
+		if dc.TextDocument.Version != nil && *dc.TextDocument.Version != d.Buffer.Version {
+			a.notify("Code action edit is stale")
+			return
+		}
+		docEdits = append(docEdits, dc.Edits...)
+	}
+	if singleFile && len(docEdits) > 0 {
+		edits, err := lsp.Edits(d.Buffer, docEdits)
+		if err != nil {
+			a.showError(err)
+			return
+		}
+		sort.Slice(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
+		for i := 1; i < len(edits); i++ {
+			if edits[i-1].End > edits[i].Start || edits[i-1].Start == edits[i].Start {
+				a.notify("Code action contains overlapping edits")
+				return
+			}
+		}
+		if !a.apply(edits) {
+			a.notify("Code action contains conflicting edits")
+			return
+		}
+		a.notify("Applied: " + title)
+		return
+	}
+	a.previewWorkspaceEditTitled(title, ws)
+}
+
+func (a *App) documentSymbols() {
+	d := a.view().Doc
+	c := a.opened[d]
+	if c == nil {
+		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
+		return
+	}
+	if !c.Supports("documentSymbolProvider") {
+		a.notify("Language server does not support textDocument/documentSymbol")
+		return
+	}
+	version := d.Buffer.Version
+	params := map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}}
+	c.Request(a.ctx, "textDocument/documentSymbol", params, func(raw json.RawMessage, err error) {
+		a.post(func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			if a.view().Doc != d || d.Buffer.Version != version {
+				a.notify("Document changed; symbols ignored")
+				return
+			}
+			symbols, err := lsp.ParseDocumentSymbols(raw)
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			if len(symbols) == 0 {
+				a.notify("No symbols found in file")
+				return
+			}
+			items := make([]item, 0, len(symbols))
+			for _, sym := range symbols {
+				sym := sym
+				label := sym.Name
+				if sym.Container != "" {
+					label = sym.Container + "." + sym.Name
+				}
+				detail := fmt.Sprintf("%s · L%d", lsp.SymbolKindName(sym.Kind), sym.Range.Start.Line+1)
+				if sym.Detail != "" {
+					detail = sym.Detail + " · " + detail
+				}
+				items = append(items, item{
+					Label:  label,
+					Detail: detail,
+					Action: func() {
+						if a.view().Doc != d {
+							a.activate(d)
+						}
+						a.view().Set(lsp.Offset(d.Buffer, sym.Range.Start), false)
+						a.reveal()
+					},
+				})
+			}
+			a.setModal(&modal{
+				Title:        "Go to Symbol",
+				InputEnabled: true,
+				Filter:       true,
+				Placeholder:  "Symbol name…",
+				Items:        items,
+				Hint:         "Type to filter · Enter jumps · Esc closes",
+			})
+		})
+	})
+}
+
 func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
+	a.previewWorkspaceEditTitled("Rename", ws)
+}
+
+func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
+	if title == "" {
+		title = "Edit"
+	}
 	changes := map[string][]lsp.TextEdit{}
 	for uri, edits := range ws.Changes {
 		changes[uri] = edits
 	}
 	for _, dc := range ws.DocumentChanges {
 		if dc.Kind != "" {
-			a.notify("Rename requires unsupported file operations")
+			a.notify(title + " requires unsupported file operations")
 			return
 		}
 		if dc.TextDocument.Version != nil {
 			for _, d := range a.docs {
 				if lsp.URI(d.Path) == dc.TextDocument.URI && d.Buffer.Version != *dc.TextDocument.Version {
-					a.notify("Rename result is stale")
+					a.notify(title + " result is stale")
 					return
 				}
 			}
@@ -588,7 +823,7 @@ func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
 	for uri, edits := range changes {
 		path := lsp.Path(uri)
 		if path == "" {
-			a.notify("Rename contains a non-local path")
+			a.notify(title + " contains a non-local path")
 			return
 		}
 		var d *editor.Document
@@ -616,7 +851,7 @@ func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
 		sort.Slice(es, func(i, j int) bool { return es[i].Start < es[j].Start })
 		for i, e := range es {
 			if i > 0 && (es[i-1].End > e.Start || es[i-1].Start == e.Start) {
-				a.notify("Rename contains overlapping edits")
+				a.notify(title + " contains overlapping edits")
 				return
 			}
 		}
@@ -629,13 +864,13 @@ func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
 		}
 	}
 	if len(all) == 0 {
-		a.notify("No rename edits")
+		a.notify("No edits to apply")
 		return
 	}
-	a.choose("Apply Rename? (buffers remain unsaved)", []item{{Label: "Apply edits", Action: func() {
+	a.choose(fmt.Sprintf("Apply %s? (buffers remain unsaved)", title), []item{{Label: "Apply edits", Action: func() {
 		for _, p := range all {
 			if p.doc.Buffer.Version != p.version || p.doc.DiskChanged() {
-				a.notify("A file changed since preview; rename cancelled")
+				a.notify("A file changed since preview; " + strings.ToLower(title) + " cancelled")
 				return
 			}
 		}
@@ -651,7 +886,7 @@ func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
 		}
 		a.active = old
 		a.activate(oldDoc)
-		a.notify("Rename applied. Use Save All to write changes.")
+		a.notify(title + " applied. Use Save All to write changes.")
 	}}, {Label: "Cancel"}})
 	a.modal.Body = body
 }
