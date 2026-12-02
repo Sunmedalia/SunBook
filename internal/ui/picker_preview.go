@@ -11,6 +11,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
+	"sunbook/internal/config"
 	"sunbook/internal/editor"
 )
 
@@ -156,7 +157,7 @@ func trimUTF8Boundary(raw []byte) []byte {
 	return raw
 }
 
-func loadPickerPreviewFile(path string, base tcell.Style, syntaxName string, themeSeq int) *pickerPreviewData {
+func loadPickerPreviewFile(path string, base tcell.Style, syntaxName string, themeSeq int, font config.FontDisplayStyle) *pickerPreviewData {
 	data := &pickerPreviewData{Path: path, ThemeSeq: themeSeq, ThemeSyntax: syntaxName}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -192,7 +193,7 @@ func loadPickerPreviewFile(path string, base tcell.Style, syntaxName string, the
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	source = strings.ReplaceAll(source, "\r", "\n")
 	data.Lines, data.LineStarts = splitPreviewLines(source)
-	data.Spans = syntaxSpans(path, source, base, syntaxName)
+	data.Spans = syntaxSpansWithFont(path, source, base, syntaxName, font)
 	return data
 }
 
@@ -270,9 +271,9 @@ func (a *App) syncPickerPreview(m *modal) {
 		p.LoadingPath = path
 		p.LoadingTheme = a.themeSeq
 		p.LoadingSyntx = a.themeSyntax
-		base, syntaxName, themeSeq, docVer := a.base, a.themeSyntax, a.themeSeq, doc.Buffer.Version
+		base, syntaxName, themeSeq, docVer, font := a.base, a.themeSyntax, a.themeSeq, doc.Buffer.Version, a.fontDisplay()
 		go func() {
-			spans := syntaxSpans(path, source, base, syntaxName)
+			spans := syntaxSpansWithFont(path, source, base, syntaxName, font)
 			a.post(func() {
 				if a.modal != m || m.Preview != p || p.Seq != seq || a.themeSeq != themeSeq || a.themeSyntax != syntaxName {
 					return
@@ -306,9 +307,9 @@ func (a *App) syncPickerPreview(m *modal) {
 	if p.Data != nil && (p.Data.Path != path || p.Data.ThemeSeq != a.themeSeq || p.Data.ThemeSyntax != a.themeSyntax) {
 		p.Data = nil
 	}
-	base, syntaxName, themeSeq := a.base, a.themeSyntax, a.themeSeq
+	base, syntaxName, themeSeq, font := a.base, a.themeSyntax, a.themeSeq, a.fontDisplay()
 	go func() {
-		loaded := loadPickerPreviewFile(path, base, syntaxName, themeSeq)
+		loaded := loadPickerPreviewFile(path, base, syntaxName, themeSeq, font)
 		a.post(func() {
 			if a.pickerCache == nil {
 				a.pickerCache = &pickerPreviewCache{}
@@ -369,8 +370,9 @@ func (a *App) drawPickerPreview(m *modal, r rect) {
 			header += " (256 KiB)"
 		}
 	}
+	font := a.fontDisplay()
 	a.fill(rect{r.X, r.Y, r.W, 1}, a.chrome)
-	a.put(r.X+1, r.Y, max(0, r.W-2), tailLabel(header, max(0, r.W-2)), a.chrome.Foreground(a.colors.muted).Bold(true))
+	a.put(r.X+1, r.Y, max(0, r.W-2), tailLabel(header, max(0, r.W-2)), styleChromeHeading(a.chrome.Foreground(a.colors.muted), font))
 
 	bodyY := r.Y + 1
 	bodyH := r.H - 1
@@ -421,15 +423,23 @@ func (a *App) drawPickerPreview(m *modal, r rect) {
 		}
 		isTarget := p.TargetLine > 0 && row == targetRow
 		lineStyle := a.base
-		numStyle := a.muted
+		numStyle := styleLineNumber(a.muted, false, font)
 		if isTarget {
 			if a.usesTerminalPalette() {
-				lineStyle = a.base.Bold(true)
-				numStyle = a.accent.Bold(true)
+				if font.AllowBold {
+					lineStyle = a.base.Bold(true)
+				}
+				numStyle = styleLineNumber(a.accent, true, font)
+				if font.AllowBold && !font.CurrentLineNumBold {
+					numStyle = numStyle.Bold(true)
+				}
 			} else {
 				lineStyle = a.base.Background(a.colors.line)
 				a.fill(rect{r.X, y, r.W, 1}, lineStyle)
-				numStyle = a.accent.Background(a.colors.line).Bold(true)
+				numStyle = styleLineNumber(a.accent.Background(a.colors.line), true, font)
+				if font.AllowBold && !font.CurrentLineNumBold {
+					numStyle = numStyle.Bold(true)
+				}
 			}
 		}
 		a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numStyle)

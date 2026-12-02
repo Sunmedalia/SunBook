@@ -667,7 +667,7 @@ func (a *App) drawInlineBlame(textLeft, lineEndX, textRight, y int, lineStyle tc
 	if avail < 6 {
 		return
 	}
-	a.put(vx, y, avail, fitLabel(blame, avail), lineStyle.Foreground(a.colors.muted).Italic(true))
+	a.put(vx, y, avail, fitLabel(blame, avail), styleInlineBlame(lineStyle.Foreground(a.colors.muted), a.fontDisplay()))
 }
 
 func classifyExplorerGitFile(f gitservice.File) (explorerGitBadge, bool) {

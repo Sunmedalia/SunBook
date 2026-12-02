@@ -185,6 +185,7 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 	if len(segs) == 0 {
 		return
 	}
+	font := a.fontDisplay()
 	sepW := text.Width(breadcrumbSeparator, 4)
 	sepStyle := headerBase.Foreground(a.colors.disabled)
 	if a.usesTerminalPalette() {
@@ -213,15 +214,10 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 			switch seg.kind {
 			case "file":
 				st = headerBase.Foreground(a.base.GetForeground())
-				if split {
-					st = st.Bold(true)
-				}
 			case "symbol":
 				st = headerBase.Foreground(a.accent.GetForeground())
-				if i == len(segs)-1 {
-					st = st.Bold(true)
-				}
 			}
+			st = styleBreadcrumbSegment(st, seg.kind, i == len(segs)-1, split, a.accent.GetForeground(), font)
 		}
 		rem := limit - x
 		label := fitLabel(seg.text, rem)

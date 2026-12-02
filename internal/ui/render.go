@@ -156,6 +156,9 @@ func (a *App) draw() {
 			m.Store.Actions = nil
 			m.Store.DetailRect = rect{}
 		}
+		if m.FontPreview != nil {
+			m.FontPreview.Rect = rect{}
+		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -276,7 +279,7 @@ func (a *App) drawTree() {
 		rootStyle = a.drawFileSelection(rect{r.X, r.Y + 1, r.W, 1}, a.focus == "tree")
 	}
 	countX := a.sidebarCount(r.X+r.W-1, r.Y+1, fmt.Sprint(len(a.tree)), rootStyle)
-	a.put(r.X+1, r.Y+1, countX-r.X-2, fitLabel(filepath.Base(a.root), countX-r.X-2), rootStyle.Bold(true))
+	a.put(r.X+1, r.Y+1, countX-r.X-2, fitLabel(filepath.Base(a.root), countX-r.X-2), styleChromeHeading(rootStyle, a.fontDisplay()))
 	a.treeFilterRect = rect{r.X + 1, r.Y + 2, max(1, r.W-6), 1}
 	field := a.treeFilterRect
 	a.treeQueryOffset = a.drawSidebarInput(field, a.treeQuery, a.treeQueryCursor, "Filter files (/)", "filter")
@@ -886,7 +889,7 @@ func (a *App) drawPanel() {
 		}
 	}
 	if x == r.X+1 {
-		a.put(x, r.Y-1, max(0, right-x), fitLabel(a.panel, right-x), a.accent.Bold(true))
+		a.put(x, r.Y-1, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
 	}
 	switch a.panel {
 	case "Terminal":
@@ -1204,12 +1207,16 @@ func (a *App) drawModal() {
 	w, h := a.screen.Size()
 	splitPreview := a.pickerPreviewActive(m, w)
 	splitStore := a.pluginStoreSplitActive(m, w)
-	splitModal := splitPreview || splitStore
+	splitFont := a.fontPreviewActive(m, w, h)
+	splitModal := splitPreview || splitStore || splitFont
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
 	if splitModal {
 		width = max(1, min(124, w-4))
 		height = min(h-2, max(20, min(28, h-6)))
+		if splitFont {
+			height = min(h-2, max(20, min(28, h-4)))
+		}
 	}
 	if m.AutoHeight && !m.Compact {
 		height = 5 + min(10, len(m.Items))
@@ -1226,7 +1233,7 @@ func (a *App) drawModal() {
 	}
 	if m.Compact {
 		width = max(1, min(64, w-4))
-		height = min(h-2, 3+min(6, len(m.Visible)))
+		height = min(h-2, 3+min(8, len(m.Visible)))
 		if m.InputEnabled {
 			height = min(h-2, 4)
 		}
@@ -1271,6 +1278,8 @@ func (a *App) drawModal() {
 		leftW := max(34, (width*leftPct)/100)
 		if splitPreview {
 			leftW = max(36, (width*42)/100)
+		} else if splitFont {
+			leftW = max(38, (width*40)/100)
 		}
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
@@ -1287,12 +1296,15 @@ func (a *App) drawModal() {
 		if splitStore {
 			m.Store.DetailRect = rightRect
 		}
+		if splitFont {
+			m.FontPreview.Rect = rightRect
+		}
 	}
 	titleWidth := width - 4
 	if splitModal {
 		titleWidth = max(1, m.ListW-3)
 	}
-	a.put(x+2, y, titleWidth, " "+fitLabel(m.Title, max(1, titleWidth-2))+" ", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	a.put(x+2, y, titleWidth, " "+fitLabel(m.Title, max(1, titleWidth-2))+" ", styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
 	subtitle := m.Subtitle
 	if m.Open != nil && m.Open.Quick && m.Selected >= 0 && m.Selected < len(m.Visible) {
 		subtitle = m.Visible[m.Selected].Path
@@ -1437,6 +1449,13 @@ func (a *App) drawModal() {
 					labelWidth -= 3
 				}
 			}
+			if it.FontPreset != "" && labelWidth >= 10 {
+				badge := fontSpecimenBadge(it.FontPreset)
+				bw := text.Width(badge, 4)
+				a.put(labelX, contentY+i, bw, badge, a.stylePresetSpecimen(style, it.FontPreset))
+				labelX += bw + 1
+				labelWidth -= bw + 1
+			}
 			if m.Open != nil {
 				n := a.drawFileIcon(labelX, contentY+i, labelWidth, it.Path, it.Dir, false, style)
 				labelX += n
@@ -1484,6 +1503,8 @@ func (a *App) drawModal() {
 	if splitPreview {
 		a.syncPickerPreview(m)
 		a.drawPickerPreview(m, m.Preview.Rect)
+	} else if splitFont {
+		a.drawFontDisplayPreview(m, m.FontPreview.Rect)
 	}
 	if splitStore {
 		a.drawPluginStorePreview(m, m.Store.DetailRect)

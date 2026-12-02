@@ -10,6 +10,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
+	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/text"
 )
@@ -167,9 +168,12 @@ func newGitComparison(pair gitservice.Comparison) *gitComparison {
 	return c
 }
 func (c *gitComparison) highlight(base tcell.Style, syntax string) {
+	c.highlightWithFont(base, syntax, config.DefaultFontDisplay().Style)
+}
+func (c *gitComparison) highlightWithFont(base tcell.Style, syntax string, font config.FontDisplayStyle) {
 	if !c.Pair.Binary {
-		c.Highlights[0] = syntaxSpans(c.Pair.Path, c.Pair.Old, base, syntax)
-		c.Highlights[1] = syntaxSpans(c.Pair.Path, c.Pair.New, base, syntax)
+		c.Highlights[0] = syntaxSpansWithFont(c.Pair.Path, c.Pair.Old, base, syntax, font)
+		c.Highlights[1] = syntaxSpansWithFont(c.Pair.Path, c.Pair.New, base, syntax, font)
 	}
 }
 func (a *App) comparing() bool { return a.comparison != nil && a.comparison.Active }
@@ -189,7 +193,7 @@ func (a *App) drawComparison() {
 		if pane == 1 {
 			label = c.Pair.NewLabel
 		}
-		header := a.chrome.Foreground(a.colors.muted).Bold(true)
+		header := styleChromeHeading(a.chrome.Foreground(a.colors.muted), a.fontDisplay())
 		if pane == c.Pane {
 			header = header.Foreground(a.accent.GetForeground())
 		}
@@ -214,7 +218,7 @@ func (a *App) drawComparison() {
 			}
 			a.fill(rect{pr.X, y, pr.W, 1}, style)
 			if number > 0 {
-				a.put(pr.X, y, gutter-1, lineNumber(number, gutter-1), style.Foreground(a.colors.muted))
+				a.put(pr.X, y, gutter-1, lineNumber(number, gutter-1), styleLineNumber(style.Foreground(a.colors.muted), false, a.fontDisplay()))
 			}
 			if changed {
 				marker := "−"

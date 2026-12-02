@@ -139,6 +139,7 @@ func (a *App) runHighlight(d *editor.Document) {
 	path := d.Path
 	bg := a.base
 	syntaxName, themeSeq := a.themeSyntax, a.themeSeq
+	font := a.fontDisplay()
 	if syntax.Supported(path) {
 		if d.Buffer.Len() > syntax.MaxFileBytes {
 			delete(a.highlight, d)
@@ -184,7 +185,7 @@ func (a *App) runHighlight(d *editor.Document) {
 				rawSpans = doc.HighlightAll()
 				folds = doc.FoldRanges()
 			}
-			spans := styleSyntaxSpans(rawSpans, bg, syntaxName)
+			spans := styleSyntaxSpansWithFont(rawSpans, bg, syntaxName, font)
 			a.post(func() {
 				delete(a.highlightRunning, d)
 				if st.closed {
@@ -219,7 +220,7 @@ func (a *App) runHighlight(d *editor.Document) {
 	}
 	s := d.Buffer.String()
 	go func() {
-		spans := syntaxSpans(path, s, bg, syntaxName)
+		spans := syntaxSpansWithFont(path, s, bg, syntaxName, font)
 		a.post(func() {
 			delete(a.highlightRunning, d)
 			if themeSeq != a.themeSeq {

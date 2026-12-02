@@ -25,7 +25,7 @@
 | 插件 | GitHub 插件商店、在线/本地安装、权限审核、命令扩展、修改预览；独立进程、健康检查、自动重启与熔断 |
 | 内置终端 | 真实 PTY、滚动历史；可在底部和右侧之间切换，隐藏后保留 Shell 会话 |
 | 语言服务 | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片、参数签名提示、行内虚拟诊断、文件/工作区符号跳转、跳转历史、重命名与格式化 |
-| 主题 | 6 套深浅主题，可在界面中切换并自动记住选择 |
+| 主题与字体展示 | 6 套深浅主题（含 Auto / Terminal Default）与 6 套终端字体排版展示风格，带实时预览并自动记住选择 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 和文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
 v0.4.0 升级 AVL Piece Tree 与纯 Go 增量 Tree-sitter，新增软换行/代码折叠、TUI 视觉抛光（缩进参考线、AST 面包屑、Zen 模式）、Git 边栏/词级对比/Hunk 操作/Stash、LSP 行内诊断/悬浮卡片/工作区导航、Explorer 文件操作/宽屏实时预览/工作区替换/自动配对/会话恢复，以及 Linux Landlock 与 WebAssembly WASI 插件沙箱。完整变更见 [v0.4.0 发布说明](docs/releases/v0.4.0.md)。
@@ -85,7 +85,7 @@ sunbook --config config.json .
 
 使用支持 UTF-8、真彩色和鼠标事件的终端。默认按钮图标使用 Nerd Font，请在终端选择例如 **Maple Mono NF** 的字体；普通字体可在配置中设置 `"activityIcons": "unicode"`。
 
-左下角 **⚙ Settings** 可配置文件图标、按钮/侧栏图标和主题，选择后即时生效并保存。文件图标默认使用 **Expressive**：🐍 Python、🦀 Rust、🐹 Go、☕ Java、💎 Ruby、🐘 PHP、🐳 Docker；文件夹、文档、媒体和锁文件也有对应图标。**Classic** 完整保留原来的 `Py / Rs / Go` 文字图标，随时可切回。文件图标不依赖 Nerd Font，Emoji 的显示样式由宿主终端决定。
+左下角 **⚙ Settings** 可配置主题、文件图标、按钮/侧栏图标、自动换行与**字体展示（Font Display）**，选择后即时生效并保存。文件图标默认使用 **Expressive**：🐍 Python、🦀 Rust、🐹 Go、☕ Java、💎 Ruby、🐘 PHP、🐳 Docker；文件夹、文档、媒体和锁文件也有对应图标。**Classic** 完整保留原来的 `Py / Rs / Go` 文字图标，随时可切回。文件图标不依赖 Nerd Font，Emoji 的显示样式由宿主终端决定。
 
 - **打开文件与文件夹（信任与只读保护）**：点击顶部 **Open** 或按 `Ctrl+O` 打开 **Open File / Folder**，不仅可浏览并打开文件，还可点击导航栏 **Open Folder** 按钮、在选中文件夹上按 `Ctrl+Enter`、按 `Alt+Enter`（或在 `Ctrl+L` 路径栏按 `Ctrl+Enter`），以及通过 `F1 → File: Open Folder…` 打开新文件夹作为工作区。打开尚未信任的新文件夹（如新同级目录）时会弹出信任确认，可选择 **Trust & Edit**（信任并进入编辑模式）或 **Open Read-Only**（只读模式安全浏览：禁止编辑/保存/新建/删除/重命名/工作区替换、跳过自动执行 Git 与自动启动 LSP、禁止写回类插件修改；内置终端不会自动启动，手动打开时以当前用户 Shell 权限运行；状态栏始终优先显示可点击的 `READ-ONLY` 徽标以随时升级信任）。一旦信任某文件夹，该文件夹及其所有子文件夹都无需再次信任；打开其他未信任的新文件夹时会再次确认。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理或撤销已信任目录。
 - **找文件与实时预览**：点击 Explorer，或按 `Ctrl+P` 搜索路径。宽终端（宽度 ≥ 100）下 `Ctrl+P`、`Ctrl+Shift+O`（符号跳转）和 `Shift+F12`（查找引用）自动显示右侧语法高亮代码预览，窄终端自动回退单栏。单击文件使用斜体预览标签，双击文件或标签将其固定；编辑、保存、拖动时也会自动固定。
@@ -112,6 +112,7 @@ sunbook --config config.json .
 | `Ctrl+\` | 切换编辑器分屏 |
 | `Ctrl+K`，再 `Ctrl+O` | 聚焦另一编辑器 |
 | `Ctrl+K`，再 `Ctrl+T` | 选择主题（编辑器内） |
+| `Ctrl+K`，再 `Ctrl+F` | 选择字体展示风格（实时预览） |
 | `Ctrl+K`，再 `Z` | 切换专注模式（Zen Mode） |
 | `Ctrl+D` / `Alt+单击` | 选择下一个匹配 / 添加光标 |
 | `F4` / `F6` | 终端焦点 / 循环切换区域焦点 |
@@ -137,6 +138,19 @@ sunbook --config config.json .
 通过左下角 **⚙ Settings → Theme…** 选择；Settings 第一项显示当前主题，支持名称过滤和配色预览。界面、代码高亮和 Git 对比同步切换，选择保存到当前配置文件。也可通过 **F1 → Preferences: Color Theme…** 或 `Ctrl+K Ctrl+T` 快速打开。
 
 ![六套主题的界面预览](docs/images/themes.png)
+
+### 字体展示（Font Display）
+
+在左下角 **⚙ Settings → Font Display…**（或 `F1 → Preferences: Font Display…`、`Ctrl+K Ctrl+F`）可切换 6 套终端排版与字形展示预设，并在宽终端右侧实时展示标签/面包屑、终端字形属性、代码高亮（含连字与中文注释）、Markdown 阅读样式、图标与波浪下划线效果：
+
+| 预设 | 配置值 | 视觉风格 |
+| --- | --- | --- |
+| **Standard** | `default` | 均衡默认，沿用主题高亮字重与斜体预览标签 |
+| **Editorial Italic** | `editorial` | 文艺斜体：斜体暗色注释、斜体关键字、粗体函数与粗斜体类型 |
+| **Crisp Upright** | `crisp` | 清爽直体：全局零斜体，粗体关键字/类型，点状下划线预览标签 |
+| **Quiet Minimal** | `minimal` | 极简降噪：代码与界面均无粗斜体修饰，暗色注释与行号 |
+| **High Contrast** | `contrast` | 高对比强调：粗体控制流与函数、点状下划线类型、双下划线 Markdown 标题与下划线活动标签 |
+| **Soft Reading** | `reading` | 柔和阅读：淡化标点符号，突出清晰斜体注释、粗体定义与文档排版 |
 
 ## Git 对比
 
@@ -181,6 +195,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
   "theme": { "name": "nord" },
   "activityIcons": "nerd",
   "fileIcons": "expressive",
+  "fontDisplay": "default",
   "tabSize": 4,
   "insertSpaces": true,
   "autoPairs": true,
@@ -191,7 +206,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 主题名称为 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`github-light`；可覆盖 `background`、`foreground`、`accent`、`syntax`。在界面选择主题会替换主题覆盖项，保留其他配置。快捷键设为空字符串可禁用；组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔。
 
-`fileIcons` 支持 `expressive`（语言/类型图标）和 `classic`（原有文字图标）；`activityIcons` 支持 `nerd` 和 `unicode`，控制按钮及侧栏。这两项可在 Settings 单独切换，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
+`fileIcons` 支持 `expressive`（语言/类型图标）和 `classic`（原有文字图标）；`activityIcons` 支持 `nerd` 和 `unicode`，控制按钮及侧栏；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
 
 | 可选工具 | 用途 |
 | --- | --- |

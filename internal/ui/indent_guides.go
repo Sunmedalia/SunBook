@@ -243,14 +243,15 @@ func (a *App) drawBlankIndentGuides(b *text.Buffer, row, y, rX, gutter, left, te
 }
 
 func (a *App) lineNumberStyle(group int, isCurrent bool, lineStyle tcell.Style) tcell.Style {
+	font := a.fontDisplay()
 	if a.split && group != a.active {
 		if a.usesTerminalPalette() {
 			return a.base.Foreground(a.colors.disabled).Dim(true)
 		}
-		return a.base.Foreground(a.colors.disabled)
+		return styleLineNumber(a.base.Foreground(a.colors.disabled), false, font)
 	}
 	if isCurrent && group == a.active {
-		return lineStyle.Foreground(a.accent.GetForeground())
+		return styleLineNumber(lineStyle.Foreground(a.accent.GetForeground()), true, font)
 	}
-	return a.muted
+	return styleLineNumber(a.muted, false, font)
 }

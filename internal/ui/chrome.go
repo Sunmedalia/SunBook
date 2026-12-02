@@ -75,16 +75,21 @@ func (a *App) drawTabs(start, width int) {
 			break
 		}
 		active := d == nil && a.comparing() || d != nil && !a.comparing() && d == a.view().Doc
+		font := a.fontDisplay()
 		style := a.chrome.Foreground(a.colors.muted)
 		if active {
-			style = a.base.Bold(true)
+			style = styleActiveTab(a.base, a.accent.GetForeground(), font)
 		}
 		a.fill(rect{x, 1, tw, 1}, style)
 		if active {
 			a.put(x, 1, 1, "▎", a.accent)
 		}
 		n := a.drawFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
-		a.put(x+2+n, 1, tw-6-n, fitLabel(name(d), tw-6-n), style.Italic(d != nil && d == a.preview))
+		labelStyle := style
+		if d != nil && d == a.preview {
+			labelStyle = stylePreviewTab(labelStyle, a.colors.muted, font)
+		}
+		a.put(x+2+n, 1, tw-6-n, fitLabel(name(d), tw-6-n), labelStyle)
 		if d != nil && d.Dirty() {
 			a.put(x+tw-4, 1, 1, "•", style.Foreground(a.accent.GetForeground()))
 		}

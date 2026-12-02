@@ -107,7 +107,7 @@ func (a *App) inlineDiagnosticStyle(lineStyle tcell.Style, severity int) tcell.S
 	if !a.usesTerminalPalette() {
 		fg = mix(a.colors.muted, sevColor, 65)
 	}
-	return lineStyle.Foreground(fg).Italic(true)
+	return styleInlineDiagnostic(lineStyle.Foreground(fg), a.fontDisplay())
 }
 
 // drawInlineDiagnostic renders the highest-severity diagnostic on the cursor line
@@ -249,32 +249,13 @@ func trimEmptyMarkdownLines(lines []markdownLine) []markdownLine {
 
 func (a *App) drawMarkdownLine(x, y, maxW int, line markdownLine, baseStyle tcell.Style) {
 	col := 0
+	font := a.fontDisplay()
+	accentFg := a.accent.GetForeground()
 	for _, run := range line {
 		if col >= maxW {
 			break
 		}
-		style := baseStyle
-		if run.Role&mdMuted != 0 {
-			style = baseStyle.Foreground(a.colors.muted)
-		}
-		if run.Role&mdHeading != 0 {
-			style = style.Foreground(a.accent.GetForeground())
-		}
-		if run.Role&mdLink != 0 {
-			style = style.Foreground(a.accent.GetForeground()).Underline(tcell.UnderlineStyleSolid, a.accent.GetForeground())
-		}
-		if run.Role&mdCode != 0 {
-			style = style.Background(a.colors.inset)
-		}
-		if run.Role&mdBold != 0 {
-			style = style.Bold(true)
-		}
-		if run.Role&mdItalic != 0 {
-			style = style.Italic(true)
-		}
-		if run.Role&mdStrike != 0 {
-			style = style.StrikeThrough(true)
-		}
+		style := styleMarkdownRun(baseStyle, run.Role, a.colors.muted, accentFg, a.colors.inset, font)
 		a.put(x+col, y, maxW-col, run.Text, style)
 		col += text.Width(run.Text, 4)
 	}

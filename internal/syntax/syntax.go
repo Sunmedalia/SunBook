@@ -227,6 +227,7 @@ func HighlightSource(path string, source []byte) ([]Span, bool) {
 type rawCapture struct {
 	start, end int
 	token      chroma.TokenType
+	pattern    int
 	order      int
 }
 
@@ -247,7 +248,7 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 			if e <= minByte || s >= maxByte || e <= s {
 				continue
 			}
-			raw = append(raw, rawCapture{start: max(s, minByte), end: min(e, maxByte), token: tok, order: order})
+			raw = append(raw, rawCapture{start: max(s, minByte), end: min(e, maxByte), token: tok, pattern: m.PatternIndex, order: order})
 			order++
 		}
 	}
@@ -264,7 +265,10 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 		if li != lj {
 			return li < lj // narrower first
 		}
-		return raw[i].order > raw[j].order // later rule wins
+		if raw[i].pattern != raw[j].pattern {
+			return raw[i].pattern > raw[j].pattern // later query rule wins
+		}
+		return raw[i].order > raw[j].order
 	})
 
 	// Sweep line splitting overlapping spans cleanly so output is strictly sorted
@@ -326,7 +330,7 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 		best := active[0]
 		for _, a := range active[1:] {
 			al, bl := a.end-a.start, best.end-best.start
-			if al < bl || (al == bl && a.order > best.order) {
+			if al < bl || (al == bl && (a.pattern > best.pattern || (a.pattern == best.pattern && a.order > best.order))) {
 				best = a
 			}
 		}
@@ -798,6 +802,8 @@ func captureToken(name string) (chroma.TokenType, bool) {
 	case name == "type" || strings.HasPrefix(name, "type.") ||
 		name == "namespace" || name == "module" || name == "class":
 		return chroma.NameClass, true
+	case name == "operator.word":
+		return chroma.OperatorWord, true
 	case name == "operator" || strings.HasPrefix(name, "operator."):
 		return chroma.Operator, true
 	case name == "tag" || strings.HasPrefix(name, "tag."):

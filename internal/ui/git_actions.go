@@ -192,7 +192,7 @@ func (a *App) readGitComparison(root string, read func(context.Context, string) 
 	a.gitViewSeq++
 	seq := a.gitViewSeq
 	base := a.base
-	syntax, themeSeq := a.themeSyntax, a.themeSeq
+	syntax, themeSeq, font := a.themeSyntax, a.themeSeq, a.fontDisplay()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 		defer cancel()
@@ -200,7 +200,7 @@ func (a *App) readGitComparison(root string, read func(context.Context, string) 
 		var view *gitComparison
 		if err == nil {
 			view = newGitComparison(pair)
-			view.highlight(base, syntax)
+			view.highlightWithFont(base, syntax, font)
 		}
 		a.post(func() {
 			if seq != a.gitViewSeq || workspace != a.root {

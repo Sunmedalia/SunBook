@@ -30,6 +30,7 @@ type Config struct {
 	FilePath         string                       `json:"-"`
 	ActivityIcons    string                       `json:"activityIcons"`
 	FileIcons        string                       `json:"fileIcons"`
+	FontDisplay      string                       `json:"fontDisplay,omitempty"`
 	WordWrap         string                       `json:"wordWrap,omitempty"`
 	AutoPairs        bool                         `json:"autoPairs"`
 	RestoreSession   bool                         `json:"restoreSession"`
@@ -48,7 +49,7 @@ func Default() Config {
 	if sh == "" {
 		sh = "/bin/sh"
 	}
-	return Config{ActivityIcons: "nerd", FileIcons: "expressive", WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
+	return Config{ActivityIcons: "nerd", FileIcons: "expressive", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}}
 }
@@ -117,6 +118,9 @@ func Load(path string) (Config, error) {
 	}
 	if c.FileIcons != "classic" && c.FileIcons != "expressive" {
 		return c, fmt.Errorf("fileIcons must be classic or expressive")
+	}
+	if _, ok := FindFontDisplay(c.FontDisplay); !ok {
+		return c, fmt.Errorf("unknown fontDisplay %q", c.FontDisplay)
 	}
 	if c.WordWrap == "" {
 		c.WordWrap = "off"

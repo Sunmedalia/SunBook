@@ -50,6 +50,7 @@ type item struct {
 	Dir           bool
 	Action        func()
 	Swatch        [3]string
+	FontPreset    string
 	Matches       []int
 }
 type modal struct {
@@ -57,6 +58,7 @@ type modal struct {
 	Open                         *openPicker
 	Preview                      *pickerPreview
 	Store                        *pluginStoreModal
+	FontPreview                  *fontDisplayPreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()

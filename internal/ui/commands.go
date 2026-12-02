@@ -108,6 +108,7 @@ func (a *App) registerCommands() {
 		{"view.unfoldAll", "View: Unfold All", "ctrl+shift+]", a.unfoldAll},
 		{"view.zen", "View: Toggle Zen Mode", "ctrl+k z", a.toggleZenMode},
 		{"view.theme", "Preferences: Color Theme…", "ctrl+k ctrl+t", a.chooseTheme},
+		{"view.fontDisplay", "Preferences: Font Display…", "ctrl+k ctrl+f", a.chooseFontDisplay},
 		{"view.explorer", "View: Explorer", "ctrl+shift+e", func() { a.showSidebar("Explorer") }},
 		{"activity.explorer", "Activity: Toggle Explorer", "", func() { a.toggleSidebarView("Explorer") }},
 		{"activity.search", "Activity: Toggle Search", "", func() { a.toggleSidebarView("Search") }},
@@ -377,7 +378,7 @@ Up / Down / Enter        Choose / accept a dialog item
 Esc                      Close a dialog
 
 All actions are available under More / the command palette.
-Settings gear            File icons, button/sidebar icons and color theme
+Settings gear            Theme, file/button icons, plugins, word wrap and font display
 `)
 	a.showText("Keyboard Shortcuts", body.String())
 	a.modal.Hint = "↑/↓ or wheel scrolls · PgUp/PgDn pages · ←/→ pans · Esc closes"
