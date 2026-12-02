@@ -161,7 +161,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -207,8 +207,20 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
 				err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
 			}
-			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil) {
-				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits or previews"}
+			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
+				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews or terminal actions"}
+			}
+			if err == nil && result.Terminal != nil {
+				act := result.Terminal
+				if !r.entry.Manifest.Allows(WriteTerminal) {
+					err = &RPCError{Code: -32602, Message: "plugin lacks terminal.write permission"}
+				} else if len(result.Edits) > 0 || result.Preview != nil {
+					err = &RPCError{Code: -32602, Message: "terminal actions cannot be combined with document edits or previews"}
+				} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
+					(act.AgentText != "" && (len(act.AgentText) > MaxTerminalText || !utf8.ValidString(act.AgentText) || strings.ContainsRune(act.AgentText, 0))) ||
+					(act.TargetMode != "" && act.TargetMode != "auto" && act.TargetMode != "agent" && act.TargetMode != "shell") {
+					err = errors.New("invalid terminal action; expected non-empty UTF-8 text up to 256 KiB without NUL")
+				}
 			}
 			job.result <- callResult{result: result, err: err}
 			var applicationError *RPCError
@@ -229,4 +241,16 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			}
 		}
 	}
+}
+
+func validAgentTerminalIDs(ids []int) bool {
+	if len(ids) > 64 {
+		return false
+	}
+	for _, id := range ids {
+		if id <= 0 {
+			return false
+		}
+	}
+	return true
 }

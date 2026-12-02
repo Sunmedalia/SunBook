@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.4
+
+- 更新 Python SDK，兼容宿主 `terminal.write.v1` 协议扩展，现有 Markdown 命令行为不变。
+
 ## 1.2.3
 
 - 更新 SDK，校验配置测试的 pending 状态字段，现有命令行为保持一致。

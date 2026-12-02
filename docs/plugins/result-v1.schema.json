@@ -29,6 +29,26 @@
         "mode": {"enum": ["", "static"], "description": "Omit for live document rendering; static renders supplied text without edits."},
         "text": {"type": "string", "maxLength": 1048576, "pattern": "^[^\u0000]*$"}
       }
+    },
+    "terminal": {
+      "type": ["object", "null"],
+      "required": ["text"],
+      "properties": {
+        "terminalId": {"type": "integer", "minimum": 0},
+        "agentTerminalIds": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"type": "integer", "minimum": 1}
+        },
+        "text": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"},
+        "agentText": {"type": "string", "maxLength": 262144, "pattern": "^[^\u0000]*$"},
+        "submit": {"type": "boolean"},
+        "focus": {"type": "boolean"},
+        "bracketedPaste": {"type": ["boolean", "null"]},
+        "chooseTarget": {"type": "boolean"},
+        "startIfNeeded": {"type": "boolean"},
+        "targetMode": {"enum": ["", "auto", "agent", "shell"]}
+      }
     }
   }
 }

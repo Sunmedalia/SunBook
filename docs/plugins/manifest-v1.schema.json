@@ -68,7 +68,8 @@
         "enum": [
           "document.read",
           "document.edit",
-          "network"
+          "network",
+          "terminal.write"
         ]
       }
     },

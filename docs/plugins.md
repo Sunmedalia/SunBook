@@ -65,6 +65,7 @@ text-tools/
 | `document.read` | 提供当前文档的不可变快照、版本及选区 |
 | `document.edit` | 允许返回当前快照的文本修改；必须同时声明 `document.read` |
 | `network` | 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。macOS 通过 Seatbelt 强制执行；Linux 在 Landlock ABI v4+（内核 ≥ 6.7）上拦截未授权 TCP，旧内核上界面会显式标注网络未受限 |
+| `terminal.write` | 向插件提供 SunBook 内置终端的会话元信息（不含终端输出正文），并允许返回 `terminal` 动作向内置终端或其中运行的 Agent 输入框发送文本 |
 
 ### macOS 文件与网络沙箱
 
@@ -237,3 +238,22 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 宿主声明 `preview.markdown.poll`。返回静态 Markdown 预览并附 `"pending":true` 时，分屏约每 250ms 使用原始 `execute` 快照（包含代码、选区和配置）查询同一任务，完成后自动替换右侧文本。插件完成时必须返回 `pending:false` 或省略 pending。轮询不会调用修改当前源码的操作，且只接受静态预览、不接受 edits；每次调用仍受 5 秒限制，等待总时长约 130 秒，错误直接显示在分屏中。
 
 左侧编辑或切换文件不会提交新的 AI 任务，不抢焦点；分屏隐藏时结果仍归属原文件。关闭或替换分屏结果后停止后续轮询，迟到结果不重新打开窗口。完成后 Refresh 才针对当前快照执行新请求。AI Explain 1.3.1 需要此能力，旧版宿主应升级；旧插件不返回 pending 时保持原行为。
+
+### 发送内容到内置终端与 Agent 输入框（可选能力 terminal.write.v1）
+
+宿主初始化时声明 `terminal.write.v1`。声明 `"terminal.write"` 权限并审核启用后：
+
+- 宿主在 `execute` 参数中额外传入 `terminals` 数组，列出当前 SunBook 启动的终端会话元信息：`id`、`active`、`exited`、`shell`、`title`、`foreground`、`agent`、`agentName`、`bracketedPaste`、`altScreen`。宿主不向插件暴露终端屏幕输出或历史记录。配置测试命令（`settingsTest`）不会收到 `terminals`，也不得返回 `terminal`。WebAssembly WASI 插件不支持声明 `terminal.write` 权限。
+- 命令响应可返回 `terminal` 对象（不能与 `edits` 或 `preview` 同时使用），字段见 [result-v1.schema.json](plugins/result-v1.schema.json)：
+  - `text`（必填）：待发送的 UTF-8 文本，最多 256 KiB，不含 NUL。宿主在写入 PTY 前自动移除原始 ESC、Bracketed Paste 结束标记（`\x1b[200~`/`\x1b[201~`）及不安全控制字符，保留 Tab、换行和 Unicode。
+  - `agentText`（可选）：当目标终端被识别为 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose 等，或列入 `agentTerminalIds`）时优先使用的替代文本，适用于多终端选择弹窗按目标自动切换格式。
+  - `terminalId`（可选）：指定目标终端会话编号；省略或为 `0` 时按 `targetMode` / 当前活动终端解析。
+  - `agentTerminalIds`（可选）：最多 64 个正整数终端编号，用于插件补充标记自定义 Agent 终端，使其在多终端选择弹窗中按 Agent 筛选、标注并使用 `agentText`。
+  - `targetMode`（可选）：`auto`、`agent` 或 `shell`。设为 `agent` 时优先定位当前正在运行的 Agent 终端；多个 Agent 同时运行时仅列出 Agent 供选择。
+  - `chooseTarget`（可选）：为 `true` 时始终弹出 SunBook 终端选择列表（与 `targetMode: "agent"` 组合时优先仅列出 Agent 终端）。
+  - `startIfNeeded`（可选）：无运行中终端时请求自动新建内置终端；宿主会先弹出带内容预览的确认窗再启动非沙箱 Shell。
+  - `submit`（可选）：为 `false`（默认）时仅写入输入框/命令行，不按回车；为 `true` 时宿主先弹出带内容预览的确认窗，确认后再粘贴并发送回车（开启 Bracketed Paste 的 TUI 会等待短暂间隔再发送回车，避免粘贴事件与回车粘连）。当 `submit` 为 `false` 但目标终端未开启 Bracketed Paste（DEC `?2004`）且内容含多行时，宿主同样弹出确认窗，可选择单行化插入或确认多行执行，避免静默执行命令。
+  - `focus`（可选）：发送后是否将焦点切换至目标终端。
+  - `bracketedPaste`（可选）：省略时按终端当前 DEC `?2004` 模式自动包裹 `\x1b[200~...\x1b[201~]`，保证多行内容完整落入 Agent 输入框而不被逐行提交。
+
+[Send to Terminal](../examples/send-to-terminal) 是可安装示例，仅声明 `document.read` 与 `terminal.write`，支持将选中代码、文件引用（`@path:L1-L2`）或整个文件发送到 SunBook 内置终端或直接写入正在运行的 Agent 输入框。
