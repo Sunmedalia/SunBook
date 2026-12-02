@@ -158,6 +158,7 @@ type App struct {
 	treeSeq                                               int
 	treeCancel                                            context.CancelFunc
 	modal                                                 *modal
+	overlays                                              overlayCompositor
 	commands                                              []command
 	bindings                                              map[string]string
 	message                                               string
@@ -301,6 +302,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.searchOptions.Regex = true
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+	a.overlays = newOverlayCompositor()
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
@@ -885,6 +887,7 @@ func (a *App) switchWorkspace() {
 				}
 			}
 			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+			a.overlays = newOverlayCompositor()
 			a.closeTerminals()
 			a.root = path
 			a.clearWorkspaceSearch()

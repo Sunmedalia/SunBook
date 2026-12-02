@@ -213,15 +213,7 @@ func (a *App) draw() {
 	a.fill(rect{0, h - 2, w, 1}, a.base)
 	a.put(1, h-2, w-2, hint, style)
 	a.drawStatus(w, h-1)
-	if a.completion != nil {
-		a.drawCompletion()
-	}
-	if a.terminalMenu != nil {
-		a.drawTerminalMenu()
-	}
-	if a.modal != nil {
-		a.drawModal()
-	}
+	a.overlays.Render(a)
 	a.screen.Show()
 }
 func (a *App) drawTree() {

@@ -82,16 +82,12 @@ func (a *App) key(e *tcell.EventKey) {
 	a.scrollDrag = nil
 	a.fileClick = fileClick{}
 	name := keyName(e)
-	if a.terminalMenu != nil && a.terminalMenuKey(name) {
-		return
-	}
 	if a.tabDrag != nil && name == "escape" {
 		a.tabDrag = nil
 		a.hoverHint = ""
 		return
 	}
-	if a.modal != nil {
-		a.modalKey(e, name)
+	if a.overlays.HandleKey(a, e, name) {
 		return
 	}
 	if name == "f1" || name == "f4" || name == "f6" {
@@ -795,51 +791,13 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		}
 		return
 	}
-	if a.terminalMenu != nil {
-		a.terminalMenuMouse(x, y, fresh, wheel)
-		if fresh {
-			// Consume the matching release too, even after selection closes the
-			// menu: it must not become a mouse event in the shell underneath.
-			a.drag = "terminalMenu"
-		}
+	if a.overlays.HandleTopMouse(a, x, y, fresh, wheel) {
 		return
 	}
 	if a.scrollbarMouse(x, y, press, fresh) {
 		return
 	}
-	if a.modal != nil {
-		m := a.modal
-		if a.openNavigationMouse(m, x, y, fresh) {
-			return
-		}
-		if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
-			if m.Secret {
-				m.Cursor = text.Snap(m.Input, min(len(m.Input), m.InputOffset+max(0, x-m.InputRect.X)))
-			} else {
-				m.Cursor = m.InputOffset + text.Offset(m.Input[m.InputOffset:], x-m.InputRect.X, a.cfg.TabSize)
-			}
-			return
-		}
-		if wheel != 0 {
-			if len(m.Body) > 0 && len(m.Items) > 0 {
-				m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
-			} else if len(m.Visible) > 0 {
-				m.Selected = max(0, min(m.Selected+wheel, len(m.Visible)-1))
-			} else {
-				m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
-			}
-		}
-		if fresh && x > a.modalRect.X && x < a.modalRect.X+a.modalRect.W-1 && y >= m.ListY && y < m.ListY+m.ListH {
-			idx := y - m.ListY + m.Top
-			if idx >= 0 && idx < len(m.Visible) {
-				m.Selected = idx
-				if m.Open != nil {
-					m.Open.EditingPath = false
-					m.Open.SelectPath = false
-				}
-				a.modalAccept()
-			}
-		}
+	if a.overlays.HandleModalMouse(a, x, y, fresh, wheel) {
 		return
 	}
 	if a.tabDrag != nil && !fresh {
