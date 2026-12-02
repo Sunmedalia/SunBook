@@ -96,6 +96,14 @@ func SaveWordWrap(path, mode string) error {
 	return saveSettings(path, map[string]any{"wordWrap": mode})
 }
 
+func SaveAutoPairs(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"autoPairs": enabled})
+}
+
+func SaveRestoreSession(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"restoreSession": enabled})
+}
+
 // Keep per-plugin configuration outside packages and the general config file.
 // API keys are stored as plaintext in an owner-only file, never in diagnostics.
 func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }

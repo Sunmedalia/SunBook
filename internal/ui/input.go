@@ -4,7 +4,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -153,6 +152,10 @@ func (a *App) key(e *tcell.EventKey) {
 	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
 		a.focusTreeFilter()
+		return
+	}
+	if a.focus == "tree" && name == "f2" {
+		a.renameExplorerSelected()
 		return
 	}
 	if a.completion != nil {
@@ -343,7 +346,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		v.Set(p, selecting)
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
-		changed = v.Delete(true, word)
+		changed = a.deleteBackspace(word)
 	case tcell.KeyDelete:
 		changed = v.Delete(false, word)
 	case tcell.KeyEnter:
@@ -390,7 +393,7 @@ func (a *App) typeInput(s string) {
 	var edits []text.Edit
 	var after []text.Selection
 	delta := 0
-	pairs := map[string]string{"(": ")", "[": "]", "{": "}", "\"": "\"", "'": "'"}
+	autoPairs := a.autoPairsEnabled()
 	pad := "\t"
 	if a.cfg.InsertSpaces {
 		pad = strings.Repeat(" ", a.cfg.TabSize)
@@ -399,18 +402,28 @@ func (a *App) typeInput(s string) {
 		lo, hi := sel.Range()
 		insert := s
 		caret := len(s)
-		if sel.Empty() && strings.Contains(")]}\"'", s) && len(s) == 1 && lo < b.Len() && b.ByteAt(lo) == s[0] {
-			after = append(after, text.Selection{Anchor: lo + delta + 1, Head: lo + delta + 1})
-			continue
-		}
-		if close, ok := pairs[s]; ok && sel.Empty() {
-			nextSpace := lo == b.Len()
-			if !nextSpace {
-				r, _ := utf8.DecodeRuneInString(b.Slice(lo, lo+utf8.UTFMax))
-				nextSpace = unicode.IsSpace(r) || strings.ContainsRune(")]},;", r)
-			}
-			if nextSpace {
-				insert += close
+		if autoPairs && len(s) == 1 {
+			ch := s[0]
+			if !sel.Empty() {
+				if closeCh, ok := autoPairClosing(ch); ok {
+					selected := b.Slice(lo, hi)
+					wrapped := string(ch) + selected + string(closeCh)
+					edits = append(edits, text.Edit{Start: lo, End: hi, Text: wrapped})
+					start := lo + delta + 1
+					end := start + len(selected)
+					if sel.Anchor <= sel.Head {
+						after = append(after, text.Selection{Anchor: start, Head: end})
+					} else {
+						after = append(after, text.Selection{Anchor: end, Head: start})
+					}
+					delta += len(wrapped) - (hi - lo)
+					continue
+				}
+			} else if shouldSkipClosingDelimiter(b, lo, ch) {
+				after = append(after, text.Selection{Anchor: lo + delta + 1, Head: lo + delta + 1})
+				continue
+			} else if closeCh, ok := autoPairClosing(ch); ok && shouldAutoPair(b, lo, ch) {
+				insert = string(ch) + string(closeCh)
 			}
 		}
 		if s == "\n" {
@@ -590,6 +603,7 @@ func (a *App) filterModal() {
 	if m.Changed != nil {
 		m.Changed(m.Input)
 	}
+	a.syncPickerPreview(m)
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
@@ -682,9 +696,17 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	}
 	switch name {
 	case "ctrl+up":
+		if m.Preview != nil && m.Preview.Rect.H > 0 {
+			a.scrollPickerPreview(m, -1)
+			return
+		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
+		if m.Preview != nil && m.Preview.Rect.H > 0 {
+			a.scrollPickerPreview(m, 1)
+			return
+		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
 		return
 	case "escape":
@@ -710,6 +732,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "up":
 		if len(m.Visible) > 0 {
 			m.Selected = max(0, m.Selected-1)
+			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, m.Top-1)
 		}
@@ -717,6 +740,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "down":
 		if len(m.Visible) > 0 {
 			m.Selected = min(len(m.Visible)-1, m.Selected+1)
+			a.syncPickerPreview(m)
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
 		}
@@ -724,6 +748,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "pageup":
 		if len(m.Visible) > 0 {
 			m.Selected = max(0, m.Selected-10)
+			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, m.Top-10)
 		}
@@ -731,6 +756,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "pagedown":
 		if len(m.Visible) > 0 {
 			m.Selected = min(len(m.Visible)-1, m.Selected+10)
+			a.syncPickerPreview(m)
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)
 		}

@@ -50,6 +50,9 @@ func (a *App) openModal(quick bool) *modal {
 		hint = "Type filename · :line:column jumps · Ctrl+Enter opens in split"
 	}
 	m := &modal{Title: title, InputEnabled: true, Hint: hint, Placeholder: "File name or path…", Open: &openPicker{Quick: quick, Dir: a.root, Path: a.root, PathCursor: len(a.root)}}
+	if quick {
+		m.Preview = newPickerPreview()
+	}
 	m.Accept = func(split bool) { a.acceptOpen(m, split) }
 	m.Complete = func() { a.completeOpen(m) }
 	m.Parent = func() { a.openParent(m) }
@@ -533,6 +536,7 @@ func (a *App) updateOpenModal(m *modal) {
 	}
 	m.Selected = 0
 	m.Top = 0
+	a.syncPickerPreview(m)
 }
 func (a *App) readOpenDirectory(m *modal, dir string) {
 	s := m.Open

@@ -125,6 +125,10 @@ func (a *App) draw() {
 		m.InputRect = rect{}
 		m.ListY = 0
 		m.ListH = 0
+		m.ListW = 0
+		if m.Preview != nil {
+			m.Preview.Rect = rect{}
+		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -915,8 +919,13 @@ func (a *App) drawCompletion() {
 func (a *App) drawModal() {
 	m := a.modal
 	w, h := a.screen.Size()
+	splitPreview := a.pickerPreviewActive(m, w)
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
+	if splitPreview {
+		width = max(1, min(124, w-4))
+		height = min(h-2, max(20, min(28, h-6)))
+	}
 	if m.AutoHeight && !m.Compact {
 		height = 5 + min(10, len(m.Items))
 		if m.InputEnabled {
@@ -966,13 +975,32 @@ func (a *App) drawModal() {
 		a.put(x, row, 1, "│", border)
 		a.put(x+width-1, row, 1, "│", border)
 	}
-	a.put(x+2, y, width-4, " "+fitLabel(m.Title, width-6)+" ", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	leftTextW := width - 4
+	leftFillW := width - 2
+	leftDetailRight := x + width - 2
+	if splitPreview {
+		leftW := max(36, (width*42)/100)
+		m.ListW = leftW
+		leftTextW = max(1, leftW-3)
+		leftFillW = max(1, leftW-1)
+		leftDetailRight = x + leftW - 1
+		a.put(x+leftW, y, 1, "┬", border)
+		for row := y + 1; row < y+height-2; row++ {
+			a.put(x+leftW, row, 1, "│", border)
+		}
+		m.Preview.Rect = rect{X: x + leftW + 1, Y: y + 1, W: max(0, width-leftW-2), H: max(0, height-3)}
+	}
+	titleWidth := width - 4
+	if splitPreview {
+		titleWidth = max(1, m.ListW-3)
+	}
+	a.put(x+2, y, titleWidth, " "+fitLabel(m.Title, max(1, titleWidth-2))+" ", a.accent.Background(a.chrome.GetBackground()).Bold(true))
 	subtitle := m.Subtitle
 	if m.Open != nil && m.Open.Quick && m.Selected >= 0 && m.Selected < len(m.Visible) {
 		subtitle = m.Visible[m.Selected].Path
 	}
 	if subtitle != "" && (m.Open == nil || m.Open.Quick) {
-		a.put(x+2, y+1, width-4, tailLabel(subtitle, width-4), a.chrome.Foreground(a.colors.muted))
+		a.put(x+2, y+1, leftTextW, tailLabel(subtitle, leftTextW), a.chrome.Foreground(a.colors.muted))
 	}
 	contentY := y + 2
 	if m.Compact {
@@ -980,8 +1008,8 @@ func (a *App) drawModal() {
 	}
 	if m.InputEnabled {
 		fieldStyle := a.inputStyle(m.Open == nil || !m.Open.EditingPath)
-		a.fill(rect{x + 2, contentY, width - 4, 1}, fieldStyle)
-		inputWidth := max(1, width-4)
+		a.fill(rect{x + 2, contentY, leftTextW, 1}, fieldStyle)
+		inputWidth := max(1, leftTextW)
 		display, cursor := m.Input, m.Cursor
 		if m.Secret {
 			display = strings.Repeat("*", len(m.Input))
@@ -1008,7 +1036,7 @@ func (a *App) drawModal() {
 		a.screen.HideCursor()
 	}
 	if m.Open != nil && !m.Open.Quick {
-		a.drawOpenNavigation(m, rect{x + 2, y + 1, width - 4, 1})
+		a.drawOpenNavigation(m, rect{x + 2, y + 1, leftTextW, 1})
 	}
 	if len(m.Body) > 0 && len(m.Items) > 0 {
 		bodySpace := max(0, y+height-5-contentY)
@@ -1020,11 +1048,11 @@ func (a *App) drawModal() {
 		for i := 0; i < m.BodyH; i++ {
 			line := m.Body[i+m.BodyTop]
 			offset := text.Offset(line, m.BodyLeft, a.cfg.TabSize)
-			a.put(x+2, contentY, width-4, line[offset:], a.muted)
+			a.put(x+2, contentY, leftTextW, line[offset:], a.muted)
 			contentY++
 		}
 		if len(m.Body) > m.BodyH && bodySpace > m.BodyH {
-			a.put(x+2, contentY, width-4, "Ctrl+↑/↓ scroll · ←/→ pan", a.muted)
+			a.put(x+2, contentY, leftTextW, "Ctrl+↑/↓ scroll · ←/→ pan", a.muted)
 			contentY++
 		}
 		contentY++
@@ -1049,17 +1077,20 @@ func (a *App) drawModal() {
 			style := a.chrome
 			if idx == m.Selected {
 				if m.Open != nil {
-					style = a.drawFileSelection(rect{x + 1, contentY + i, width - 2, 1}, !m.Open.EditingPath)
+					style = a.drawFileSelection(rect{x + 1, contentY + i, leftFillW, 1}, !m.Open.EditingPath)
 				} else {
 					style = a.selected
-					a.fill(rect{x + 1, contentY + i, width - 2, 1}, style)
+					a.fill(rect{x + 1, contentY + i, leftFillW, 1}, style)
 				}
 			}
-			labelWidth := width - 4
+			labelWidth := leftTextW
 			if it.Detail != "" {
-				detailWidth := min(width/3, text.Width(it.Detail, 4))
+				detailWidth := min(leftTextW/2, text.Width(it.Detail, 4))
+				if !splitPreview {
+					detailWidth = min(width/3, text.Width(it.Detail, 4))
+				}
 				labelWidth -= detailWidth + 2
-				a.put(x+width-detailWidth-2, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), style.Foreground(a.colors.muted))
+				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), style.Foreground(a.colors.muted))
 			}
 			labelX := x + 2
 			if it.Swatch[0] != "" && labelWidth >= 14 {
@@ -1082,7 +1113,7 @@ func (a *App) drawModal() {
 			}
 		}
 	} else if len(m.Body) > 0 {
-		bodyWidth := width - 4
+		bodyWidth := leftTextW
 		if len(m.Body) > available {
 			bodyWidth--
 		}
@@ -1103,11 +1134,15 @@ func (a *App) drawModal() {
 			offset := text.Offset(line, m.BodyLeft, a.cfg.TabSize)
 			a.put(x+2, contentY+i, bodyWidth, line[offset:], style)
 		}
-		a.drawContentScrollbar(rect{x + 2, contentY, width - 4, available}, &m.Top, len(m.Body), "modal", 0)
+		a.drawContentScrollbar(rect{x + 2, contentY, leftTextW, available}, &m.Top, len(m.Body), "modal", 0)
 	} else if m.Open != nil {
-		a.put(x+2, contentY, width-4, fitLabel(m.Empty, width-4), a.muted)
+		a.put(x+2, contentY, leftTextW, fitLabel(m.Empty, leftTextW), a.muted)
 	} else if m.Filter {
-		a.put(x+2, contentY, width-4, "No matches", a.muted)
+		a.put(x+2, contentY, leftTextW, "No matches", a.muted)
+	}
+	if splitPreview {
+		a.syncPickerPreview(m)
+		a.drawPickerPreview(m, m.Preview.Rect)
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
 }

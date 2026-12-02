@@ -62,6 +62,7 @@ func readTree(ctx context.Context, root string, expanded map[string]bool, limit 
 }
 func (a *App) scanTree() {
 	a.invalidateTreeIndex()
+	a.invalidatePickerPreview("")
 	if a.treeCancel != nil {
 		a.treeCancel()
 	}
@@ -521,10 +522,21 @@ func (a *App) definition(references bool) {
 		var items []item
 		for _, loc := range locs {
 			loc := loc
-			rel, _ := filepath.Rel(a.root, lsp.Path(loc.URI))
-			items = append(items, item{Label: fmt.Sprintf("%s:%d:%d", rel, loc.Range.Start.Line+1, loc.Range.Start.Character+1), Action: func() { open(loc) }})
+			p := lsp.Path(loc.URI)
+			rel, _ := filepath.Rel(a.root, p)
+			items = append(items, item{
+				Label:  fmt.Sprintf("%s:%d:%d", rel, loc.Range.Start.Line+1, loc.Range.Start.Character+1),
+				Path:   p,
+				Line:   loc.Range.Start.Line + 1,
+				Action: func() { open(loc) },
+			})
 		}
-		a.choose("Locations", items)
+		a.setModal(&modal{
+			Title:   "Locations",
+			Items:   items,
+			Preview: newPickerPreview(),
+			Hint:    "↑/↓ choose · Enter accepts · Esc cancels",
+		})
 	})
 }
 func (a *App) hover() {
@@ -838,6 +850,8 @@ func (a *App) documentSymbols() {
 				items = append(items, item{
 					Label:  label,
 					Detail: detail,
+					Path:   d.Path,
+					Line:   sym.Range.Start.Line + 1,
 					Action: func() {
 						if a.view().Doc != d {
 							a.activate(d)
@@ -853,6 +867,7 @@ func (a *App) documentSymbols() {
 				Filter:       true,
 				Placeholder:  "Symbol name…",
 				Items:        items,
+				Preview:      newPickerPreview(),
 				Hint:         "Type to filter · Enter jumps · Esc closes",
 			})
 		})
