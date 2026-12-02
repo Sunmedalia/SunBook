@@ -85,6 +85,7 @@ func (a *App) registerCommands() {
 		{"view.wordWrap", "View: Toggle Word Wrap", "alt+z", a.toggleWordWrap},
 		{"view.fold", "View: Toggle Fold at Cursor", "ctrl+shift+[", a.toggleFold},
 		{"view.unfoldAll", "View: Unfold All", "ctrl+shift+]", a.unfoldAll},
+		{"view.zen", "View: Toggle Zen Mode", "ctrl+k z", a.toggleZenMode},
 		{"view.theme", "Preferences: Color Theme…", "ctrl+k ctrl+t", a.chooseTheme},
 		{"view.explorer", "View: Explorer", "ctrl+shift+e", func() { a.showSidebar("Explorer") }},
 		{"activity.explorer", "Activity: Toggle Explorer", "", func() { a.toggleSidebarView("Explorer") }},

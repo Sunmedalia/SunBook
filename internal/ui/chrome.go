@@ -3,7 +3,10 @@ package ui
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
@@ -94,6 +97,86 @@ func (a *App) drawTabs(start, width int) {
 	}
 }
 
+func (a *App) toggleZenMode() {
+	if !a.zen {
+		a.zen = true
+		a.zenSavedSidebar = a.sidebar
+		a.zenSavedPanel = a.panelVisible
+		a.sidebar = false
+		a.panelVisible = false
+		if sidebarFocus(a.focus) || a.focus == "terminal" || a.focus == "problems" {
+			a.focus = "editor"
+		}
+		a.notify("Zen Mode enabled · Ctrl+K Z to exit")
+		return
+	}
+	a.zen = false
+	a.sidebar = a.zenSavedSidebar
+	a.panelVisible = a.zenSavedPanel
+	a.notify("Zen Mode disabled")
+}
+
+func (a *App) diagnosticCounts() (errors, warnings int) {
+	for _, list := range a.diagnostics {
+		for _, d := range list.Diagnostics {
+			switch normalizeSeverity(d.Severity) {
+			case 1:
+				errors++
+			case 2:
+				warnings++
+			}
+		}
+	}
+	return errors, warnings
+}
+
+func selectionStatusSummary(v *editor.View) string {
+	if v == nil || v.Doc == nil || len(v.Selections) == 0 {
+		return ""
+	}
+	b := v.Doc.Buffer
+	nCursors := len(v.Selections)
+	totalChars := 0
+	totalBytes := 0
+	for _, sel := range v.Selections {
+		lo, hi := sel.Range()
+		if hi <= lo {
+			continue
+		}
+		segBytes := hi - lo
+		totalBytes += segBytes
+		if totalBytes <= 64*1024 {
+			totalChars += utf8.RuneCountInString(b.Slice(lo, hi))
+		} else {
+			totalChars += segBytes
+		}
+	}
+	if nCursors > 1 {
+		if totalChars > 0 {
+			return fmt.Sprintf("%d cursors, %d chars", nCursors, totalChars)
+		}
+		return fmt.Sprintf("%d cursors", nCursors)
+	}
+	if totalChars == 0 {
+		return ""
+	}
+	lo, hi := v.Selections[0].Range()
+	startRow, _ := b.Position(lo)
+	endRow, _ := b.Position(hi)
+	if hi > lo && hi == b.LineStart(endRow) {
+		endRow--
+	}
+	lines := max(1, endRow-startRow+1)
+	charLabel := fmt.Sprintf("%d chars", totalChars)
+	if totalChars == 1 {
+		charLabel = "1 char"
+	}
+	if lines > 1 {
+		return fmt.Sprintf("%d lines, %s", lines, charLabel)
+	}
+	return charLabel
+}
+
 func (a *App) drawStatus(width, y int) {
 	style := a.chrome
 	a.fill(rect{0, y, width, 1}, style)
@@ -109,6 +192,9 @@ func (a *App) drawStatus(width, y int) {
 		v := a.view()
 		row, col := v.Doc.Buffer.Position(v.Head())
 		right = positionLabel(row, text.Column(v.Doc.Buffer.Line(row), col, a.cfg.TabSize))
+		if summary := selectionStatusSummary(v); summary != "" {
+			right += " · " + summary
+		}
 		if a.comparing() {
 			right = "Read-only diff"
 		}
@@ -133,21 +219,57 @@ func (a *App) drawStatus(width, y int) {
 		focus = "FILE FILTER"
 	}
 	left := "git: " + branch + "   " + focus
+	if a.zen {
+		left += "   ZEN"
+	}
 	a.put(1, y, max(0, rightX-3), fitLabel(left, rightX-3), style.Foreground(a.colors.muted))
 	a.put(rightX, y, width-rightX-1, right, style)
 	if a.git.Root != "" && rightX > 8 {
 		branchWidth := min(text.Width("git: "+branch, 4), rightX-3)
 		a.buttons = append(a.buttons, button{rect: rect{1, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
 	}
-	badge, failed := a.pluginStatusLabel()
 	badgeX := 1 + text.Width(left, 4) + 2
-	if badgeX+text.Width(badge, 4) < rightX-1 {
+	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
+		errPart, warnPart := "", ""
+		errW, warnW, gapW := 0, 0, 0
+		if errCount > 0 {
+			errPart = "✕ " + strconv.Itoa(errCount)
+			errW = text.Width(errPart, 4)
+		}
+		if warnCount > 0 {
+			warnPart = "⚠ " + strconv.Itoa(warnCount)
+			warnW = text.Width(warnPart, 4)
+		}
+		if errW > 0 && warnW > 0 {
+			gapW = 2
+		}
+		diagW := errW + gapW + warnW
+		if diagW > 0 && badgeX+diagW < rightX-1 {
+			dx := badgeX
+			if errW > 0 {
+				a.put(dx, y, errW, errPart, style.Foreground(a.colors.danger).Bold(true))
+				dx += errW + gapW
+			}
+			if warnW > 0 {
+				a.put(dx, y, warnW, warnPart, style.Foreground(a.colors.warning))
+			}
+			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, diagW, 1}, Command: "view.problems", Hint: "Diagnostics; click to open Problems"})
+			badgeX += diagW + 2
+		}
+	}
+	badge, failed := a.pluginStatusLabel()
+	badgeW := text.Width(badge, 4)
+	if badgeW > 0 && badgeX+badgeW < rightX-1 {
 		badgeStyle := style.Foreground(a.colors.muted)
 		if failed {
 			badgeStyle = badgeStyle.Foreground(a.colors.danger)
 		}
-		a.put(badgeX, y, text.Width(badge, 4), badge, badgeStyle)
-		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, text.Width(badge, 4), 1}, Command: "plugins.manage", Hint: "Plugin health; click to manage"})
+		a.put(badgeX, y, badgeW, badge, badgeStyle)
+		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugin health; click to manage"})
+		badgeX += badgeW + 2
+	}
+	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < rightX-2 {
+		a.put(badgeX, y, rightX-2-badgeX, fitLabel(a.message, rightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}
 	a.put(0, y, 1, "▎", style.Foreground(a.accent.GetForeground()))
 }
