@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 const ProtocolVersion = 1
@@ -23,10 +25,17 @@ const EditDocument = "document.edit"
 const Network = "network"
 const WriteTerminal = "terminal.write"
 
+type ToolbarAction struct {
+	Location string `json:"location"`
+	Label    string `json:"label"`
+	Icon     string `json:"icon,omitempty"`
+}
+
 type Command struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	SettingsTest bool   `json:"settingsTest,omitempty"`
+	ID           string         `json:"id"`
+	Title        string         `json:"title"`
+	SettingsTest bool           `json:"settingsTest,omitempty"`
+	Toolbar      *ToolbarAction `json:"toolbar,omitempty"`
 }
 type Manifest struct {
 	Schema              string    `json:"$schema,omitempty"`
@@ -158,9 +167,28 @@ func ReadManifest(dir string) (Entry, error) {
 		return entry, errors.New("declare 1–64 commands")
 	}
 	seen := map[string]bool{}
+	editorToolbarCount := 0
 	for _, c := range m.Commands {
 		if !identifier.MatchString(c.ID) || !label(c.Title, 100) || seen[c.ID] {
 			return entry, errors.New("invalid or duplicate contributed command")
+		}
+		if c.Toolbar != nil {
+			if c.Toolbar.Location != "editor" {
+				return entry, fmt.Errorf("unsupported toolbar location %q", c.Toolbar.Location)
+			}
+			if !validToolbarLabel(c.Toolbar.Label) {
+				return entry, errors.New("invalid toolbar button label")
+			}
+			if !validToolbarIcon(c.Toolbar.Icon) {
+				return entry, fmt.Errorf("unsupported toolbar icon %q", c.Toolbar.Icon)
+			}
+			if c.SettingsTest || m.SettingsTestCommand == c.ID {
+				return entry, errors.New("settings test commands cannot declare editor toolbar buttons")
+			}
+			editorToolbarCount++
+			if editorToolbarCount > 2 {
+				return entry, errors.New("declare at most 2 editor toolbar buttons")
+			}
 		}
 		seen[c.ID] = true
 	}
@@ -169,6 +197,27 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func validToolbarLabel(s string) bool {
+	if !label(s, 20) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	w := uniseg.StringWidth(strings.TrimSpace(s))
+	return w >= 1 && w <= 20
+}
+
+func validToolbarIcon(icon string) bool {
+	switch icon {
+	case "", "terminal", "send", "play", "spark", "code", "file", "search":
+		return true
+	}
+	return false
 }
 
 func validateWasmModulePath(dir, mod string) error {

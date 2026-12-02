@@ -1,11 +1,14 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/config"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
@@ -281,4 +284,325 @@ func TestStartAndDeliverPreservesFocusFalse(t *testing.T) {
 		t.Fatalf("focus: false did not preserve editor focus after starting terminal; got %q", a.focus)
 	}
 	a.closeTerminals()
+}
+
+func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
+	a := examplePluginApp(t, "send-to-terminal")
+	a.cfg.Shell = "/bin/sh"
+	tty, ok := a.screen.Tty()
+	if !ok {
+		t.Fatal("expected mock tty")
+	}
+	mt := tty.(vt.MockTerm)
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+
+	const sendCmdID = "plugin.send-to-terminal/send"
+	topButton := func(cmd string) (button, bool) {
+		a.draw()
+		for _, b := range a.buttons {
+			if b.Y == 0 && b.Command == cmd {
+				return b, true
+			}
+		}
+		return button{}, false
+	}
+
+	// Open a file while the plugin is still disabled: Find appears, Send must NOT appear yet.
+	filePath := filepath.Join(a.root, "notes.go")
+	writeOpenFixture(t, filePath, "package demo\nfunc hello() {}\n")
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := topButton("search.find"); !ok {
+		t.Fatal("expected Find button when file is focused")
+	}
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send toolbar button must not appear while plugin is disabled")
+	}
+
+	// Enable send-to-terminal plugin.
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// With file focused in editor, Send appears directly beside Find on the top-right toolbar.
+	a.focus = "editor"
+	sendBtn, hasSend := topButton(sendCmdID)
+	findBtn, hasFind := topButton("search.find")
+	moreBtn, hasMore := topButton("app.commands")
+	if !hasSend || !hasFind || !hasMore {
+		t.Fatalf("expected Send, Find, and More buttons on row 0: send=%v find=%v more=%v buttons=%+v", hasSend, hasFind, hasMore, a.buttons)
+	}
+	if sendBtn.X+sendBtn.W >= findBtn.X || findBtn.X-(sendBtn.X+sendBtn.W) != 1 || findBtn.X+findBtn.W >= moreBtn.X {
+		t.Fatalf("expected Send directly left of Find and Find left of More: send=%+v find=%+v more=%+v", sendBtn, findBtn, moreBtn)
+	}
+	if !strings.Contains(sendBtn.Hint, "Send to Terminal:") {
+		t.Fatalf("unexpected Send toolbar hint: %q", sendBtn.Hint)
+	}
+
+	// Leaving editor focus hides Send alongside Find.
+	for _, focus := range []string{"tree", "plugins", "terminal"} {
+		a.focus = focus
+		a.panelVisible = true
+		if _, ok := topButton(sendCmdID); ok {
+			t.Fatalf("Send button visible while focus=%q", focus)
+		}
+	}
+
+	// Empty startup untitled buffer has neither Find nor Send.
+	a.focus = "editor"
+	a.closeDocument(a.view().Doc)
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send button visible in empty startup editor")
+	}
+
+	// Re-open the saved file (no text selected) and verify responsive layout across widths, icons, and themes.
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, iconMode := range []string{"nerd", "unicode"} {
+		a.cfg.ActivityIcons = iconMode
+		for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
+			preset, ok := config.FindTheme(themeName)
+			if !ok {
+				t.Fatalf("missing theme %s", themeName)
+			}
+			a.applyTheme(preset.Theme)
+			for _, width := range []int{120, 110, 80, 64, 60, 45, 24} {
+				mt.SetSize(vt.Coord{X: vt.Col(width), Y: 32})
+				a.screen.Sync()
+				a.draw()
+				assertButtonsValid(t, a, fmt.Sprintf("send-toolbar-%s-%s-%d", iconMode, themeName, width))
+				if themeName == "terminal-default" {
+					assertTerminalBackgrounds(t, a)
+				}
+				top := map[string]button{}
+				for _, b := range a.buttons {
+					if b.Y == 0 {
+						top[b.Command] = b
+					}
+				}
+				sb, fb := top[sendCmdID], top["search.find"]
+				if fb.W == 0 {
+					t.Fatalf("width %d (%s/%s): missing Find button: %+v", width, iconMode, themeName, top)
+				}
+				if width >= 45 {
+					if sb.W == 0 || sb.X+sb.W+1 != fb.X {
+						t.Fatalf("width %d (%s/%s): invalid Send/Find layout send=%+v find=%+v", width, iconMode, themeName, sb, fb)
+					}
+					for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+						if top[coreID].W == 0 {
+							t.Fatalf("width %d (%s/%s): plugin button starved core button %s: %+v", width, iconMode, themeName, coreID, top)
+						}
+					}
+				} else {
+					if sb.W != 0 {
+						t.Fatalf("width %d (%s/%s): expected Send button to hide at ultra-narrow width so core controls fit, got %+v", width, iconMode, themeName, sb)
+					}
+					if top["file.new"].W == 0 {
+						t.Fatalf("width %d (%s/%s): missing file.new button at ultra-narrow width: %+v", width, iconMode, themeName, top)
+					}
+				}
+			}
+		}
+	}
+
+	// Reset to wide layout and launch a mock Claude Code agent in Terminal 1.
+	a.cfg.ActivityIcons = "nerd"
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+	agentDir := t.TempDir()
+	agentPath, err := mockAgentScript(agentDir, "claude", "Claude Code", "TOOLBAR_AGENT_READY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.newTerminal()
+	agentTab := a.terminalActive
+	agentTab.session.Paste(agentPath + "\n")
+	waitUpdates(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "TOOLBAR_AGENT_READY") })
+
+	// 1. Click Send with NO text selected -> delivers @file reference directly into agent input box.
+	a.focus = "editor"
+	a.view().Selections = []text.Selection{{Anchor: 0, Head: 0}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "AGENT_BOX_1:") })
+	unwrapped := strings.ReplaceAll(strings.ReplaceAll(agentTab.session.VT.String(), "\r", ""), "\n", "")
+	if !strings.Contains(unwrapped, "AGENT_BOX_1:@"+filePath+" |CR=False") {
+		t.Fatalf("clicking Send without selection did not deliver @file reference:\n%s", agentTab.session.VT.String())
+	}
+
+	// 2. Click Send WITH text selected -> delivers formatted selection to agent input box.
+	a.focus = "editor"
+	src := a.view().Doc.Buffer.String()
+	selStart := strings.Index(src, "func hello")
+	a.view().Selections = []text.Selection{{Anchor: selStart, Head: len(src)}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "AGENT_BOX_2:") })
+	unwrapped = strings.ReplaceAll(strings.ReplaceAll(agentTab.session.VT.String(), "\r", ""), "\n", "")
+	_, box2, ok := strings.Cut(unwrapped, "AGENT_BOX_2:")
+	if !ok || !strings.Contains(box2, "`"+filePath+":L2`") || !strings.Contains(box2, "func hello() {}") || !strings.Contains(box2, "|CR=False") {
+		t.Fatalf("clicking Send with selection did not deliver formatted selection:\n%s", agentTab.session.VT.String())
+	}
+
+	// 3. Start plain shell in Terminal 2 and click Send without selection -> inserts shell file path without Enter.
+	a.newTerminal()
+	shellTab := a.terminalActive
+	a.focus = "editor"
+	a.view().Selections = []text.Selection{{Anchor: 0, Head: 0}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(a.message, "notes.go path") })
+	if a.modal != nil {
+		t.Fatalf("single-line shell path unexpectedly prompted confirmation: %+v", a.modal)
+	}
+	if a.terminalActive != shellTab || a.focus != "terminal" {
+		t.Fatalf("expected active shell tab focused after clicking Send, active=%v focus=%q", a.terminalActive == shellTab, a.focus)
+	}
+
+	// Disabling the plugin removes the Send button from beside Find.
+	a.focus = "editor"
+	a.setPluginEnabled(a.pluginStatuses[0], false)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Disabled })
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send button remained visible after disabling plugin")
+	}
+
+	a.closeTerminals()
+}
+
+func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) {
+	a, mt := testApp(t)
+	filePath := filepath.Join(a.root, "demo.go")
+	writeOpenFixture(t, filePath, "package demo\n")
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	a.focus = "editor"
+
+	a.pluginStatuses = []plugin.Status{
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "alpha",
+				Name: "Alpha",
+				Commands: []plugin.Command{
+					{ID: "first", Title: "First Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "First Long Action", Icon: "send"}},
+					{ID: "second", Title: "Second Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Second Long Action", Icon: "play"}},
+				},
+			}},
+		},
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "beta",
+				Name: "Beta",
+				Commands: []plugin.Command{
+					{ID: "third", Title: "Third Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Third Long Action", Icon: "spark"}},
+					{ID: "fourth", Title: "Fourth Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Fourth Action", Icon: "code"}},
+				},
+			}},
+		},
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "gamma",
+				Name: "Gamma",
+				Commands: []plugin.Command{
+					{ID: "zwsp", Title: "Invisible", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "\u200b", Icon: "file"}},
+				},
+			}},
+		},
+	}
+
+	row0Buttons := func(width int) (map[string]button, []string) {
+		t.Helper()
+		mt.SetSize(vt.Coord{X: vt.Col(width), Y: 32})
+		a.screen.Sync()
+		a.draw()
+		assertButtonsValid(t, a, fmt.Sprintf("multi-plugin-toolbar-%d", width))
+		byID := map[string]button{}
+		var pluginOrder []string
+		for _, b := range a.buttons {
+			if b.Y != 0 {
+				continue
+			}
+			byID[b.Command] = b
+			if strings.HasPrefix(b.Command, "plugin.") {
+				pluginOrder = append(pluginOrder, b.Command)
+			}
+		}
+		return byID, pluginOrder
+	}
+
+	// 1. Wide layout: host caps at 3 buttons in forward order, keeping all built-in left buttons intact.
+	byID, order := row0Buttons(160)
+	wantThree := []string{"plugin.alpha/first", "plugin.alpha/second", "plugin.beta/third"}
+	if strings.Join(order, ",") != strings.Join(wantThree, ",") {
+		t.Fatalf("width 160 plugin buttons = %v, want %v", order, wantThree)
+	}
+	if _, hasFourth := byID["plugin.beta/fourth"]; hasFourth {
+		t.Fatal("host exceeded 3-button cap for editor toolbar plugin buttons")
+	}
+	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal", "plugins.run", "search.find"} {
+		if byID[builtIn].W == 0 {
+			t.Fatalf("width 160 missing built-in toolbar button %s", builtIn)
+		}
+	}
+	if byID["plugin.beta/third"].X+byID["plugin.beta/third"].W+1 != byID["search.find"].X {
+		t.Fatalf("expected last plugin button directly left of Find: %+v vs %+v", byID["plugin.beta/third"], byID["search.find"])
+	}
+
+	// 2. Standard 80-col layout: long plugin labels must fold to compact icons rather than wiping out left actions.
+	byID, order = row0Buttons(80)
+	if strings.Join(order, ",") != strings.Join(wantThree, ",") {
+		t.Fatalf("width 80 plugin buttons = %v, want %v", order, wantThree)
+	}
+	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"} {
+		if byID[builtIn].W == 0 {
+			t.Fatalf("width 80 built-in button %s starved by plugin toolbar buttons: %+v", builtIn, byID)
+		}
+	}
+
+	// 3. Narrow 45-col layout: core buttons stay protected and higher-priority (earlier) plugin buttons survive truncation.
+	byID, order = row0Buttons(45)
+	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+		if byID[coreID].W == 0 {
+			t.Fatalf("width 45 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+		}
+	}
+	wantTwo := []string{"plugin.alpha/first", "plugin.alpha/second"}
+	if strings.Join(order, ",") != strings.Join(wantTwo, ",") {
+		t.Fatalf("width 45 expected forward-priority truncation to %v, got %v", wantTwo, order)
+	}
+
+	// 4. Tight 35-col layout: only 1 plugin button fits -> must be the first (highest-priority) button.
+	byID, order = row0Buttons(35)
+	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+		if byID[coreID].W == 0 {
+			t.Fatalf("width 35 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+		}
+	}
+	if strings.Join(order, ",") != "plugin.alpha/first" {
+		t.Fatalf("width 35 expected highest-priority button [plugin.alpha/first], got %v", order)
+	}
+
+	// 5. Ultra-narrow 24-col layout: plugin buttons hide gracefully while core New + Find/More/Help remain.
+	byID, order = row0Buttons(24)
+	if len(order) != 0 {
+		t.Fatalf("width 24 expected plugin buttons hidden, got %v", order)
+	}
+	for _, keep := range []string{"file.new", "search.find", "app.commands", "app.help"} {
+		if byID[keep].W == 0 {
+			t.Fatalf("width 24 missing button %s", keep)
+		}
+	}
+
+	// 6. Zero-width label alone must never render an invisible button.
+	a.pluginStatuses = a.pluginStatuses[2:]
+	_, order = row0Buttons(120)
+	if len(order) != 0 {
+		t.Fatalf("expected zero-width toolbar label skipped, got %v", order)
+	}
 }

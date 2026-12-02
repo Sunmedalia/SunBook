@@ -256,4 +256,25 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
   - `focus`（可选）：发送后是否将焦点切换至目标终端。
   - `bracketedPaste`（可选）：省略时按终端当前 DEC `?2004` 模式自动包裹 `\x1b[200~...\x1b[201~]`，保证多行内容完整落入 Agent 输入框而不被逐行提交。
 
-[Send to Terminal](../examples/send-to-terminal) 是可安装示例，仅声明 `document.read` 与 `terminal.write`，支持将选中代码、文件引用（`@path:L1-L2`）或整个文件发送到 SunBook 内置终端或直接写入正在运行的 Agent 输入框。
+[Send to Terminal](../examples/send-to-terminal) 是可安装示例，仅声明 `document.read` 与 `terminal.write`，支持将选中代码、文件路径、文件引用（`@path` / `@path:L1-L2`）或整个文件发送到 SunBook 内置终端或直接写入正在运行的 Agent 输入框，并在启用且打开文件时于右上角 **Find** 旁提供一键 **Send** 快捷按钮。
+
+### 编辑器工具栏快捷按钮（可选能力 toolbar.editor.v1）
+
+宿主初始化时声明 `toolbar.editor.v1`。插件可在非诊断命令上声明 `toolbar` 对象，将其作为快捷按钮显示在右上角 **Find** 按钮左侧（仅在插件审核启用并处于 `ready`/`running` 且编辑器已打开/聚焦文件时显示）：
+
+```json
+{
+  "id": "send",
+  "title": "Send Selection or File to Terminal / Agent",
+  "toolbar": {
+    "location": "editor",
+    "label": "Send",
+    "icon": "send"
+  }
+}
+```
+
+- `location`（必填）：目前仅支持 `"editor"`。
+- `label`（必填）：1–20 字符（终端显示宽度不超过 20 列）的简短按钮文案，不含控制字符或零宽格式字符；窄屏下优先保留左侧核心按钮，插件按钮按声明顺序自动折叠为纯图标或在空间不足时隐藏，避免与左侧工具栏重叠。
+- `icon`（可选）：宿主内置安全图标标识之一：`terminal`、`send`、`play`、`spark`、`code`、`file`、`search`（自动适配 Nerd Font 与 Unicode 图标模式）。
+- 单个插件最多声明 2 个编辑器工具栏按钮，且 `settingsTest` / `settingsTestCommand` 诊断命令不得声明工具栏按钮；宿主最多同时展示 3 个插件工具栏按钮。旧宿主未支持 `toolbar.editor.v1` 时会拒绝含 `toolbar` 字段的清单，需要升级宿主。

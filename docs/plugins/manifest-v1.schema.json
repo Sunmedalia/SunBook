@@ -97,6 +97,38 @@
           "settingsTest": {
             "type": "boolean",
             "description": "Additional document-free configuration diagnostic action."
+          },
+          "toolbar": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional contextual toolbar button shown beside Find when an editable file is focused.",
+            "required": [
+              "location",
+              "label"
+            ],
+            "properties": {
+              "location": {
+                "enum": [
+                  "editor"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20
+              },
+              "icon": {
+                "enum": [
+                  "terminal",
+                  "send",
+                  "play",
+                  "spark",
+                  "code",
+                  "file",
+                  "search"
+                ]
+              }
+            }
           }
         }
       }

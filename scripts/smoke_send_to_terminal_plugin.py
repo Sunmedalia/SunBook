@@ -34,19 +34,23 @@ def main():
             "exec python3 -u -c '\n"
             "import os, sys\n"
             "buf = bytearray()\n"
+            "count = 0\n"
             "while True:\n"
             "    chunk = os.read(0, 4096)\n"
             "    if not chunk:\n"
             "        break\n"
             "    buf.extend(chunk)\n"
-            "    if b\"\\x1b[200~\" in buf and b\"\\x1b[201~\" in buf:\n"
+            "    while b\"\\x1b[200~\" in buf and b\"\\x1b[201~\" in buf:\n"
             "        s = buf.index(b\"\\x1b[200~\") + 6\n"
             "        e = buf.index(b\"\\x1b[201~\", s)\n"
             "        text = buf[s:e].decode(\"utf-8\", \"replace\")\n"
-            "        has_cr = b\"\\r\" in buf[e+6:]\n"
-            "        sys.stdout.write(\"GOT_INPUT:\" + text.replace(\"\\n\", \"|\") + \"\\r\\n\")\n"
-            "        sys.stdout.write(f\"GOT_CR={has_cr}\\r\\n\")\n"
             "        del buf[:e+6]\n"
+            "        count += 1\n"
+            "        has_cr = b\"\\r\" in buf\n"
+            "        if has_cr:\n"
+            "            buf.clear()\n"
+            "        sys.stdout.write(f\"GOT_INPUT_{count}:\" + text.replace(\"\\n\", \"|\") + \"\\r\\n\")\n"
+            "        sys.stdout.write(f\"GOT_CR_{count}={has_cr}\\r\\n\")\n"
             "'\n"
         )
         agent_path.chmod(0o700)
@@ -93,7 +97,19 @@ def main():
             return text in screen.text
 
         def shown_unwrapped(text):
-            return text in screen.text.replace("\r", "").replace("\n", "")
+            parts = []
+            for line in screen.text.splitlines():
+                if "│" in line:
+                    parts.append(line.split("│", 1)[1].rstrip())
+                else:
+                    parts.append(line.rstrip())
+            return text in "".join(parts)
+
+        def row0():
+            return "".join(screen.cells.get((0, x), " ") for x in range(120))
+
+        def click(x, y):
+            os.write(master, f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
 
         def paste(text):
             os.write(master, b"\x1b[200~" + text.encode() + b"\x1b[201~")
@@ -107,6 +123,9 @@ def main():
 
         try:
             wait(lambda: shown("SUNBOOK") and shown("demo.py"), "startup")
+            if "Send" in row0():
+                raise AssertionError("Send toolbar button appeared before plugin installation: " + row0())
+
             # Install and enable send-to-terminal plugin.
             command("Plugins: Install Local Plugin")
             wait(lambda: shown("Install Plugin Folder"), "folder prompt")
@@ -126,13 +145,26 @@ def main():
             paste(str(agent_path) + "\n")
             wait(lambda: shown("PTY_AGENT_UP"), "mock agent ready")
 
-            # Return focus to editor (F4), select all (Ctrl+A), and send to agent input box.
+            # Return focus to editor (F4): Send toolbar button must appear directly beside Find.
             os.write(master, b"\x1bOS")  # F4 back to editor
-            time.sleep(0.1)
+            wait(lambda: "Send" in row0() and "Find" in row0() and row0().index("Send") < row0().index("Find"),
+                 "Send toolbar button beside Find")
+
+            # 1. Click Send toolbar button with NO text selected -> delivers @file reference to agent.
+            send_col = row0().index("Send") + 1
+            click(send_col, 1)
+            wait(lambda: shown_unwrapped("GOT_INPUT_1:@" + str(code_file.resolve())) and shown("GOT_CR_1=False"),
+                 "clicking Send toolbar button delivered @file reference into agent input box")
+
+            # 2. Return to editor (F4), select all (Ctrl+A), and click Send -> delivers formatted selection.
+            os.write(master, b"\x1bOS")  # F4 back to editor
+            wait(lambda: "Send" in row0() and "Find" in row0(), "Send button visible again")
             os.write(master, b"\x01")  # Ctrl+A select all
-            command("Send to Terminal: Send Selection to Agent Input")
-            wait(lambda: shown_unwrapped("GOT_INPUT:") and shown_unwrapped("demo.py:L1") and shown("GOT_CR=False"),
-                 "formatted selection delivered into agent input box without premature submit")
+            time.sleep(0.05)
+            send_col = row0().index("Send") + 1
+            click(send_col, 1)
+            wait(lambda: shown_unwrapped("GOT_INPUT_2:") and shown_unwrapped("demo.py:L1") and shown("GOT_CR_2=False"),
+                 "clicking Send with selection delivered formatted code block into agent input box")
 
             # Quit cleanly (F4 back to editor, Ctrl+Q).
             os.write(master, b"\x1bOS")
