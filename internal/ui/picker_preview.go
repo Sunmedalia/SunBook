@@ -370,8 +370,9 @@ func (a *App) drawPickerPreview(m *modal, r rect) {
 			header += " (256 KiB)"
 		}
 	}
+	font := a.fontDisplay()
 	a.fill(rect{r.X, r.Y, r.W, 1}, a.chrome)
-	a.put(r.X+1, r.Y, max(0, r.W-2), tailLabel(header, max(0, r.W-2)), a.chrome.Foreground(a.colors.muted).Bold(true))
+	a.put(r.X+1, r.Y, max(0, r.W-2), tailLabel(header, max(0, r.W-2)), styleChromeHeading(a.chrome.Foreground(a.colors.muted), font))
 
 	bodyY := r.Y + 1
 	bodyH := r.H - 1
@@ -422,15 +423,23 @@ func (a *App) drawPickerPreview(m *modal, r rect) {
 		}
 		isTarget := p.TargetLine > 0 && row == targetRow
 		lineStyle := a.base
-		numStyle := a.muted
+		numStyle := styleLineNumber(a.muted, false, font)
 		if isTarget {
 			if a.usesTerminalPalette() {
-				lineStyle = a.base.Bold(true)
-				numStyle = a.accent.Bold(true)
+				if font.AllowBold {
+					lineStyle = a.base.Bold(true)
+				}
+				numStyle = styleLineNumber(a.accent, true, font)
+				if font.AllowBold && !font.CurrentLineNumBold {
+					numStyle = numStyle.Bold(true)
+				}
 			} else {
 				lineStyle = a.base.Background(a.colors.line)
 				a.fill(rect{r.X, y, r.W, 1}, lineStyle)
-				numStyle = a.accent.Background(a.colors.line).Bold(true)
+				numStyle = styleLineNumber(a.accent.Background(a.colors.line), true, font)
+				if font.AllowBold && !font.CurrentLineNumBold {
+					numStyle = numStyle.Bold(true)
+				}
 			}
 		}
 		a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numStyle)

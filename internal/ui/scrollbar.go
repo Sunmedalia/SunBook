@@ -50,6 +50,10 @@ func (a *App) drawContentScrollbar(area rect, top *int, total int, kind string, 
 	}
 }
 
+func isModalScrollbarKind(kind string) bool {
+	return kind == "modal" || kind == "modalBase"
+}
+
 func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 	if a.scrollDrag != nil {
 		drag := a.scrollDrag
@@ -58,7 +62,7 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 			return true
 		}
 		for _, bar := range a.scrollbars {
-			if bar.Top == drag.Top && (a.modal == nil) == (bar.Kind != "modal") {
+			if bar.Top == drag.Top && (a.modal != nil) == isModalScrollbarKind(bar.Kind) {
 				a.moveScrollbar(bar, y, drag.Grab)
 				return true
 			}
@@ -70,7 +74,7 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 		return false
 	}
 	for _, bar := range a.scrollbars {
-		if !bar.contains(x, y) || (a.modal == nil) != (bar.Kind != "modal") {
+		if !bar.contains(x, y) || (a.modal != nil) != isModalScrollbarKind(bar.Kind) {
 			continue
 		}
 		start, size := scrollbarThumb(bar.H, bar.Total, *bar.Top)

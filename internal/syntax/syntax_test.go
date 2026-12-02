@@ -91,6 +91,63 @@ func TestIncrementalParseViewportQueryAndFolds(t *testing.T) {
 	}
 }
 
+func TestPatternPrecedenceAcrossGoPythonAndRust(t *testing.T) {
+	tokenAt := func(t *testing.T, path, src, needle string) chroma.TokenType {
+		t.Helper()
+		spans, handled := HighlightSource(path, []byte(src))
+		if !handled {
+			t.Fatalf("HighlightSource did not handle %s", path)
+		}
+		idx := strings.Index(src, needle)
+		if idx < 0 {
+			t.Fatalf("needle %q not found in %s", needle, src)
+		}
+		for _, sp := range spans {
+			if sp.Start <= idx && idx < sp.End {
+				return sp.Token
+			}
+		}
+		t.Fatalf("no span covers %q in %s (spans=%+v)", needle, path, spans)
+		return chroma.None
+	}
+
+	// Go: function & method captures beat @variable / @property, and brackets are Punctuation.
+	goSrc := "package main\ntype T struct{ F int }\nfunc Render(v T) int { return v.Run() + v.F }\n"
+	if tok := tokenAt(t, "a.go", goSrc, "Render"); tok != chroma.NameFunction {
+		t.Fatalf("Go func Render token = %v, want NameFunction", tok)
+	}
+	if tok := tokenAt(t, "a.go", goSrc, "Run"); tok != chroma.NameFunction {
+		t.Fatalf("Go method call Run token = %v, want NameFunction", tok)
+	}
+	if tok := tokenAt(t, "a.go", goSrc, "{"); tok != chroma.Punctuation {
+		t.Fatalf("Go '{' token = %v, want Punctuation", tok)
+	}
+
+	// Python: method calls beat @property, plain attributes stay @property, word operators map to OperatorWord.
+	pySrc := "def check(obj, items):\n    val = obj.bar\n    return obj.foo() and val in items\n"
+	if tok := tokenAt(t, "a.py", pySrc, "foo"); tok != chroma.NameFunction {
+		t.Fatalf("Python method call foo() token = %v, want NameFunction", tok)
+	}
+	if tok := tokenAt(t, "a.py", pySrc, "bar"); tok != chroma.NameAttribute {
+		t.Fatalf("Python attribute bar token = %v, want NameAttribute", tok)
+	}
+	if tok := tokenAt(t, "a.py", pySrc, "and"); tok != chroma.OperatorWord {
+		t.Fatalf("Python word operator 'and' token = %v, want OperatorWord", tok)
+	}
+	if tok := tokenAt(t, "a.py", pySrc, "in items"); tok != chroma.OperatorWord {
+		t.Fatalf("Python word operator 'in' token = %v, want OperatorWord", tok)
+	}
+
+	// Rust: use-list/path self beats @variable.builtin and stays Keyword; value self stays Name.
+	rsSrc := "use foo::{self, Bar};\nimpl Bar {\n    fn get(&self) -> i32 { self.val }\n}\n"
+	if tok := tokenAt(t, "a.rs", rsSrc, "self,"); tok != chroma.Keyword {
+		t.Fatalf("Rust use_list self token = %v, want Keyword", tok)
+	}
+	if tok := tokenAt(t, "a.rs", rsSrc, "self.val"); tok != chroma.Name {
+		t.Fatalf("Rust value self token = %v, want Name", tok)
+	}
+}
+
 func BenchmarkTreeSitter120KBGoIncremental(b *testing.B) {
 	var sb strings.Builder
 	sb.WriteString("package big\n\n")

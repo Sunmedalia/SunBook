@@ -34,14 +34,14 @@ Mix **Bold**, *Italic*, ` + "`code`" + `, ~~strike~~ & [docs link](https://sunbo
 > 清晰的层级让代码与文档更易专注阅读`
 
 type fontDisplayPreview struct {
-	Rect       rect
-	ScrollTop  int
-	MaxScroll  int
-	cacheKey   string
-	codeSpans  []tokenSpan
-	lineStarts []int
-	mdWidth    int
-	mdLines    []markdownLine
+	Rect         rect
+	ScrollTop    int
+	MaxScroll    int
+	cacheKey     string
+	codeSpans    []tokenSpan
+	lineStarts   []int
+	mdCache      map[int][]markdownLine
+	mdParseCount int
 }
 
 func (a *App) fontDisplayPreset() config.FontDisplayPreset {
@@ -84,6 +84,7 @@ func (a *App) chooseFontDisplay() {
 		choices = append(choices, item{
 			Label:      label,
 			Detail:     preset.Badge,
+			Search:     preset.Name + " " + preset.Badge + " " + preset.Tagline + " " + preset.Description + " " + preset.Summary,
 			FontPreset: preset.Name,
 			Action: func() {
 				a.applyFontDisplay(preset.Name)
@@ -289,25 +290,6 @@ func (a *App) stylePresetSpecimen(rowStyle tcell.Style, presetName string) tcell
 	return st
 }
 
-func matchesFontPresetQuery(presetName, query string) bool {
-	if presetName == "" {
-		return false
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return true
-	}
-	p, ok := config.FindFontDisplay(presetName)
-	if !ok {
-		return false
-	}
-	if fuzzy(p.Label, q) {
-		return true
-	}
-	hay := strings.ToLower(p.Name + " " + p.Badge + " " + p.Tagline + " " + p.Description + " " + p.Summary)
-	return strings.Contains(hay, q)
-}
-
 func (a *App) fontPreviewActive(m *modal, w, h int) bool {
 	return m != nil && m.FontPreview != nil && !m.Compact && w >= fontPreviewMinWidth && h >= fontPreviewMinHeight
 }
@@ -336,19 +318,30 @@ func (a *App) scrollFontPreview(m *modal, delta int) bool {
 	return true
 }
 
-func (a *App) ensureFontPreviewCache(p *fontDisplayPreview, preset config.FontDisplayPreset, mdWidth int) {
+func (a *App) ensureFontCodeCache(p *fontDisplayPreview, preset config.FontDisplayPreset) {
 	key := fmt.Sprintf("%s|%d|%s", preset.Name, a.themeSeq, a.themeSyntax)
-	if p.cacheKey != key {
-		source := strings.Join(fontShowcaseCodeLines, "\n")
-		_, starts := splitPreviewLines(source)
-		p.lineStarts = starts
-		p.codeSpans = syntaxSpansWithFont(fontShowcaseCodePath, source, a.base, a.themeSyntax, preset.Style)
-		p.cacheKey = key
+	if p.cacheKey == key {
+		return
 	}
-	if p.mdWidth != mdWidth || p.mdLines == nil {
-		p.mdLines = trimEmptyMarkdownLines(markdownLines(fontShowcaseMarkdown, max(12, mdWidth)))
-		p.mdWidth = mdWidth
+	source := strings.Join(fontShowcaseCodeLines, "\n")
+	_, starts := splitPreviewLines(source)
+	p.lineStarts = starts
+	p.codeSpans = syntaxSpansWithFont(fontShowcaseCodePath, source, a.base, a.themeSyntax, preset.Style)
+	p.cacheKey = key
+}
+
+func (p *fontDisplayPreview) markdownLinesForWidth(mdWidth int) []markdownLine {
+	w := max(12, mdWidth)
+	if lines, ok := p.mdCache[w]; ok {
+		return lines
 	}
+	if p.mdCache == nil || len(p.mdCache) >= 8 {
+		p.mdCache = map[int][]markdownLine{}
+	}
+	lines := trimEmptyMarkdownLines(markdownLines(fontShowcaseMarkdown, w))
+	p.mdCache[w] = lines
+	p.mdParseCount++
+	return lines
 }
 
 func (a *App) drawFontDisplayPreview(m *modal, r rect) {
@@ -393,8 +386,9 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 	}
 
 	innerX := r.X + 1
+	a.ensureFontCodeCache(p, preset)
 	buildRows := func(innerW int) []func(y int) {
-		a.ensureFontPreviewCache(p, preset, innerW)
+		mdLines := p.markdownLinesForWidth(innerW)
 		accentFg := a.accent.GetForeground()
 		sectionStyle := a.base.Foreground(a.colors.muted)
 		if font.ChromeHeadingBold && font.AllowBold {
@@ -583,7 +577,7 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 
 		// 3. Markdown & Reading Showcase
 		addSection("MARKDOWN & CJK PROSE")
-		for _, mdLine := range p.mdLines {
+		for _, mdLine := range mdLines {
 			if len(mdLine) == 0 {
 				continue
 			}
@@ -668,6 +662,6 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 		rows[p.ScrollTop+i](bodyY + i)
 	}
 	if needsScrollbar {
-		a.drawContentScrollbar(rect{r.X, bodyY, r.W, bodyH}, &p.ScrollTop, len(rows), "modal", 0)
+		a.drawContentScrollbar(rect{r.X, bodyY, r.W, bodyH}, &p.ScrollTop, len(rows), "modalBase", 0)
 	}
 }

@@ -802,6 +802,8 @@ func captureToken(name string) (chroma.TokenType, bool) {
 	case name == "type" || strings.HasPrefix(name, "type.") ||
 		name == "namespace" || name == "module" || name == "class":
 		return chroma.NameClass, true
+	case name == "operator.word":
+		return chroma.OperatorWord, true
 	case name == "operator" || strings.HasPrefix(name, "operator."):
 		return chroma.Operator, true
 	case name == "tag" || strings.HasPrefix(name, "tag."):

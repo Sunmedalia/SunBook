@@ -75,10 +75,15 @@ func TestFontDisplayPickerShortcutSettingsFilterApplyPersistAndCancel(t *testing
 		t.Fatalf("Ctrl+K Ctrl+F did not open Font Display picker: %+v", a.modal)
 	}
 
-	// Filter by description keywords.
+	// Filter by multi-word description keywords via item.Search without spurious label match highlights.
 	a.paste("zero italics")
-	if len(a.modal.Visible) != 1 || a.modal.Visible[0].FontPreset != "crisp" {
+	if len(a.modal.Visible) != 1 || a.modal.Visible[0].FontPreset != "crisp" || len(a.modal.Visible[0].Matches) != 0 {
 		t.Fatalf("filter by description failed: %+v", a.modal.Visible)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	a.paste("dotted underlined")
+	if len(a.modal.Visible) != 1 || a.modal.Visible[0].FontPreset != "contrast" || len(a.modal.Visible[0].Matches) != 0 {
+		t.Fatalf("multi-word item.Search filter failed: %+v", a.modal.Visible)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
 	a.paste("no-such-preset-xyz")
@@ -198,6 +203,19 @@ func TestFontDisplaySyntaxAttributesPerPreset(t *testing.T) {
 	if st := spanStyleForToken(t, source, reading, "{"); !st.HasDim() {
 		t.Fatalf("reading punctuation should be dim, got %+v", st)
 	}
+
+	// Python Tree-sitter: Editorial Italic bolds method calls and italicizes word operators.
+	pySource := "def check(obj, xs):\n    return obj.foo() and x in xs\n"
+	pyEditorial := syntaxSpansWithFont("demo.py", pySource, base, "github-dark", config.ResolveFontDisplay("editorial").Style)
+	if st := spanStyleForToken(t, pySource, pyEditorial, "foo"); !st.HasBold() {
+		t.Fatalf("editorial Python method call should be bold, got %+v", st)
+	}
+	if st := spanStyleForToken(t, pySource, pyEditorial, "and"); !st.HasItalic() {
+		t.Fatalf("editorial Python word operator 'and' should be italic, got %+v", st)
+	}
+	if st := spanStyleForToken(t, pySource, pyEditorial, "in xs"); !st.HasItalic() {
+		t.Fatalf("editorial Python word operator 'in' should be italic, got %+v", st)
+	}
 }
 
 func TestFontDisplayChromeTabsBreadcrumbsMarkdownAndInlineStyles(t *testing.T) {
@@ -283,27 +301,73 @@ func TestFontDisplayLivePreviewWideNarrowScrollAndTerminalDefault(t *testing.T) 
 		t.Fatal("moving selection did not update live showcase header to Editorial Italic")
 	}
 
-	// Short wide screen overflows and supports Ctrl+Down / Ctrl+Up and wheel scrolling.
+	// Short wide screen overflows and supports Ctrl+Down / Ctrl+Up, wheel, and scrollbar drag without cache thrash.
 	s.SetSize(vt.Coord{X: 100, Y: 16})
 	a.screen.Sync()
 	a.draw()
 	if a.modal.FontPreview.MaxScroll <= 0 {
 		t.Fatalf("expected scrollable showcase on 100x16 screen, MaxScroll=%d", a.modal.FontPreview.MaxScroll)
 	}
+	parsesAfterFirstDraw := a.modal.FontPreview.mdParseCount
+	// Verify scrollbar track uses a.base background (matching right pane), not a.chrome.
+	barX := a.modal.FontPreview.Rect.X + a.modal.FontPreview.Rect.W - 1
+	barY := a.modal.FontPreview.Rect.Y + 1
+	_, barStyle, _ := a.screen.Get(barX, barY)
+	if barStyle.GetBackground() != a.base.GetBackground() {
+		t.Fatalf("preview scrollbar bg = %v, want a.base bg %v", barStyle.GetBackground(), a.base.GetBackground())
+	}
+
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
 	if a.modal.FontPreview.ScrollTop != 1 {
 		t.Fatalf("Ctrl+Down did not scroll preview: ScrollTop=%d", a.modal.FontPreview.ScrollTop)
 	}
+	a.draw()
 	px := a.modal.FontPreview.Rect.X + 2
 	py := a.modal.FontPreview.Rect.Y + 2
 	a.mouse(tcell.NewEventMouse(px, py, tcell.WheelDown, 0))
 	if a.modal.FontPreview.ScrollTop <= 1 {
 		t.Fatalf("wheel down did not scroll preview: ScrollTop=%d", a.modal.FontPreview.ScrollTop)
 	}
-	// Changing selection resets showcase scroll to top.
+	a.draw()
+	// Verify scrollbar click/drag works for modalBase scrollbar kind.
+	barBottomY := a.modal.FontPreview.Rect.Y + a.modal.FontPreview.Rect.H - 1
+	a.mouse(tcell.NewEventMouse(barX, barBottomY, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(barX, barBottomY, 0, 0))
+	if a.modal.FontPreview.ScrollTop != a.modal.FontPreview.MaxScroll {
+		t.Fatalf("clicking bottom of preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.FontPreview.ScrollTop, a.modal.FontPreview.MaxScroll)
+	}
+	a.draw()
+
+	// Redraws, scrolling, and preset switching at the same width must never re-parse Markdown.
+	if a.modal.FontPreview.mdParseCount != parsesAfterFirstDraw {
+		t.Fatalf("Markdown cache thrashed on redraw/scroll: got %d parses, want %d", a.modal.FontPreview.mdParseCount, parsesAfterFirstDraw)
+	}
+
+	// Boundary navigation (Up at first item, Down at last item) must NOT reset ScrollTop.
+	a.modal.Selected = 0
+	a.modal.FontPreview.ScrollTop = 2
+	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
+	a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelUp, 0))
+	if a.modal.FontPreview.ScrollTop != 2 {
+		t.Fatalf("Up/wheel at first item reset ScrollTop: got %d, want 2", a.modal.FontPreview.ScrollTop)
+	}
+	lastIdx := len(a.modal.Visible) - 1
+	a.modal.Selected = lastIdx
+	a.modal.FontPreview.ScrollTop = 3
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelDown, 0))
+	if a.modal.FontPreview.ScrollTop != 3 {
+		t.Fatalf("Down/wheel at last item reset ScrollTop: got %d, want 3", a.modal.FontPreview.ScrollTop)
+	}
+
+	// Changing selection resets showcase scroll to top and still reuses Markdown cache.
+	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
 	if a.modal.FontPreview.ScrollTop != 0 {
 		t.Fatalf("changing selection did not reset ScrollTop: %d", a.modal.FontPreview.ScrollTop)
+	}
+	a.draw()
+	if a.modal.FontPreview.mdParseCount != parsesAfterFirstDraw {
+		t.Fatalf("Markdown cache thrashed on preset switch: got %d parses, want %d", a.modal.FontPreview.mdParseCount, parsesAfterFirstDraw)
 	}
 
 	// Narrow and tiny terminals fall back cleanly without panic.
@@ -364,5 +428,49 @@ func TestFontDisplaySwitchInvalidatesStaleHighlightsAndComparisons(t *testing.T)
 				t.Fatalf("comparison pane %d did not adopt minimal font display: %+v", pane, sp.Style)
 			}
 		}
+	}
+}
+
+func TestPickerPreviewHeaderAndLineNumbersRespectFontDisplay(t *testing.T) {
+	a, s := testApp(t)
+	s.SetSize(vt.Coord{X: 120, Y: 28})
+	a.screen.Sync()
+	a.applyFontDisplay("minimal")
+
+	path := filepath.Join(a.root, "sample.go")
+	src := "package main\nfunc main() {}\n"
+	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lines, starts := splitPreviewLines(src)
+	p := newPickerPreview()
+	p.TargetPath = path
+	p.TargetLine = 2
+	p.Data = &pickerPreviewData{
+		Path:        path,
+		ThemeSeq:    a.themeSeq,
+		ThemeSyntax: a.themeSyntax,
+		Lines:       lines,
+		LineStarts:  starts,
+		Spans:       syntaxSpansWithFont(path, src, a.base, a.themeSyntax, a.fontDisplay()),
+	}
+	m := &modal{Title: "Quick Open", Preview: p}
+	r := rect{X: 40, Y: 3, W: 70, H: 12}
+	a.drawPickerPreview(m, r)
+
+	// Header must not be bold in Quiet Minimal.
+	_, hdrStyle, _ := a.screen.Get(r.X+1, r.Y)
+	if hdrStyle.HasBold() {
+		t.Fatalf("picker preview header should not be bold in Quiet Minimal: %+v", hdrStyle)
+	}
+	// Line 1 (non-target) number must be dim.
+	_, num1Style, _ := a.screen.Get(r.X+1, r.Y+1)
+	if !num1Style.HasDim() || num1Style.HasBold() {
+		t.Fatalf("picker preview non-target line number should be dim non-bold in Quiet Minimal: %+v", num1Style)
+	}
+	// Line 2 (target) number must not be bold in Quiet Minimal.
+	_, num2Style, _ := a.screen.Get(r.X+1, r.Y+2)
+	if num2Style.HasBold() {
+		t.Fatalf("picker preview target line number should not be bold in Quiet Minimal: %+v", num2Style)
 	}
 }
