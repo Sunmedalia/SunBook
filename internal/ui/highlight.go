@@ -66,16 +66,14 @@ func styleSyntaxSpans(spans []syntax.Span, base tcell.Style, syntaxName string) 
 
 // Tokenize a complete snapshot so multiline comments and strings retain their
 // context. Supported languages use the pure-Go Tree-sitter engine; other
-// languages fall back to Chroma.
+// languages fall back to Chroma. Stateless snapshots stay bounded at 2 MiB
+// (persistent incremental editor trees allow up to syntax.MaxFileBytes).
 func syntaxSpans(path, source string, base tcell.Style, syntaxName string) []tokenSpan {
-	if len(source) == 0 {
+	if len(source) == 0 || len(source) > 2*1024*1024 {
 		return nil
 	}
 	if spans, handled := syntax.HighlightSource(path, []byte(source)); handled {
 		return styleSyntaxSpans(spans, base, syntaxName)
-	}
-	if len(source) > 2*1024*1024 {
-		return nil
 	}
 	iterator, err := chroma.Coalesce(matchLexer(path)).Tokenise(nil, source)
 	if err != nil {
