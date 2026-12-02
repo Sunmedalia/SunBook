@@ -11,10 +11,6 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-type piece struct {
-	Added      bool
-	Start, Len int
-}
 type Selection struct{ Anchor, Head int }
 
 func (s Selection) Range() (int, int) { return min(s.Anchor, s.Head), max(s.Anchor, s.Head) }
@@ -38,14 +34,12 @@ type Buffer struct {
 	historyGeneration uint64
 	maintenanceBytes  int
 	original          string
+	origLines         []int
 	added             []byte
-	pieces            []piece
-	spare             []piece // the previous piece table, reused by the next edit
-	pieceEnds         []int   // lazy document end offset of each piece
+	addedLines        []int
+	root              *ptNode
 	cache             string
 	valid             bool
-	lines             []int
-	spareLines        []int
 	history           []transaction
 	index             int
 	Version           int
@@ -56,62 +50,122 @@ type Buffer struct {
 }
 
 func New(s string) *Buffer {
-	b := &Buffer{original: s, cache: s, valid: true, length: len(s), Version: 1, lines: []int{0}}
+	origLines := scanNewlines(s, 0, nil)
+	var root *ptNode
 	if len(s) > 0 {
-		b.pieces = []piece{{Len: len(s)}}
+		root = newPTNode(ptPiece{added: false, start: 0, len: len(s), lfStart: 0, lfEnd: len(origLines)})
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			b.lines = append(b.lines, i+1)
-		}
+	return &Buffer{
+		original:  s,
+		origLines: origLines,
+		root:      root,
+		cache:     s,
+		valid:     true,
+		length:    len(s),
+		Version:   1,
 	}
-	return b
 }
+
+func (b *Buffer) writeNode(n *ptNode, out *strings.Builder) {
+	if n == nil {
+		return
+	}
+	b.writeNode(n.left, out)
+	p := n.piece
+	if p.added {
+		out.Write(b.added[p.start : p.start+p.len])
+	} else {
+		out.WriteString(b.original[p.start : p.start+p.len])
+	}
+	b.writeNode(n.right, out)
+}
+
 func (b *Buffer) String() string {
 	if !b.valid {
-		if len(b.pieces) == 1 && !b.pieces[0].Added {
-			p := b.pieces[0]
-			b.cache = b.original[p.Start : p.Start+p.Len]
+		if b.root == nil {
+			b.cache = ""
+		} else if b.root.left == nil && b.root.right == nil && !b.root.piece.added {
+			p := b.root.piece
+			b.cache = b.original[p.start : p.start+p.len]
 		} else {
 			var out strings.Builder
 			out.Grow(b.length)
-			for _, p := range b.pieces {
-				if p.Added {
-					out.Write(b.added[p.Start : p.Start+p.Len])
-				} else {
-					out.WriteString(b.original[p.Start : p.Start+p.Len])
-				}
-			}
+			b.writeNode(b.root, &out)
 			b.cache = out.String()
 		}
 		b.valid = true
 	}
 	return b.cache
 }
-func (b *Buffer) Len() int              { return b.length }
-func (b *Buffer) LineCount() int        { return len(b.lines) }
-func (b *Buffer) LineStart(row int) int { return b.lines[max(0, min(row, len(b.lines)-1))] }
+func (b *Buffer) Len() int       { return b.length }
+func (b *Buffer) LineCount() int { return nodeLFs(b.root) + 1 }
+func (b *Buffer) LineStart(row int) int {
+	if row <= 0 || b.root == nil {
+		return 0
+	}
+	total := b.root.lfSub
+	if row > total {
+		row = total
+	}
+	if row == 0 {
+		return 0
+	}
+	target := row - 1
+	n := b.root
+	docOff := 0
+	for n != nil {
+		llf := nodeLFs(n.left)
+		if target < llf {
+			n = n.left
+			continue
+		}
+		target -= llf
+		docOff += nodeSize(n.left)
+		p := n.piece
+		if target < p.lfs() {
+			lines := b.origLines
+			if p.added {
+				lines = b.addedLines
+			}
+			return docOff + (lines[p.lfStart+target] - p.start) + 1
+		}
+		target -= p.lfs()
+		docOff += p.len
+		n = n.right
+	}
+	return b.length
+}
 func (b *Buffer) LineEnd(row int) int {
-	if row+1 < len(b.lines) {
-		return b.lines[row+1] - 1
+	if row+1 < b.LineCount() {
+		return b.LineStart(row+1) - 1
 	}
 	return b.length
 }
 func (b *Buffer) Line(row int) string { return b.Slice(b.LineStart(row), b.LineEnd(row)) }
 
-// locate returns the index of the piece containing offset p (< Len) and the
-// document offset at which that piece starts.
-func (b *Buffer) locate(p int) (int, int) {
-	if len(b.pieceEnds) != len(b.pieces) {
-		b.pieceEnds = b.pieceEnds[:0]
-		end := 0
-		for _, pc := range b.pieces {
-			end += pc.Len
-			b.pieceEnds = append(b.pieceEnds, end)
+func (b *Buffer) sliceNode(n *ptNode, docOff, lo, hi int, out *[]byte) {
+	if n == nil || hi <= docOff || lo >= docOff+n.sizeSub {
+		return
+	}
+	ls := nodeSize(n.left)
+	if lo < docOff+ls {
+		b.sliceNode(n.left, docOff, lo, hi, out)
+	}
+	pStart := docOff + ls
+	pEnd := pStart + n.piece.len
+	if lo < pEnd && hi > pStart {
+		from := max(lo, pStart) - pStart
+		to := min(hi, pEnd) - pStart
+		p := n.piece
+		if p.added {
+			*out = append(*out, b.added[p.start+from:p.start+to]...)
+		} else {
+			*out = append(*out, b.original[p.start+from:p.start+to]...)
 		}
 	}
-	i := sort.Search(len(b.pieceEnds), func(i int) bool { return b.pieceEnds[i] > p })
-	return i, b.pieceEnds[i] - b.pieces[i].Len
+	if hi > pEnd {
+		b.sliceNode(n.right, pEnd, lo, hi, out)
+	}
 }
 
 // Slice returns the text in [lo, hi) without materializing the whole document.
@@ -123,22 +177,28 @@ func (b *Buffer) Slice(lo, hi int) string {
 	if b.valid {
 		return b.cache[lo:hi]
 	}
-	i, pos := b.locate(lo)
-	if p := b.pieces[i]; hi <= pos+p.Len && !p.Added {
-		return b.original[p.Start+lo-pos : p.Start+hi-pos]
+	// Fast zero-copy path when [lo, hi) falls within a single original piece.
+	n := b.root
+	docOff := 0
+	for n != nil {
+		ls := nodeSize(n.left)
+		if lo < docOff+ls {
+			n = n.left
+			continue
+		}
+		docOff += ls
+		p := n.piece
+		if lo < docOff+p.len {
+			if hi <= docOff+p.len && !p.added {
+				return b.original[p.start+lo-docOff : p.start+hi-docOff]
+			}
+			break
+		}
+		docOff += p.len
+		n = n.right
 	}
 	out := make([]byte, 0, hi-lo)
-	for at := lo; at < hi; i++ {
-		p := b.pieces[i]
-		from, to := at-pos, min(hi-pos, p.Len)
-		if p.Added {
-			out = append(out, b.added[p.Start+from:p.Start+to]...)
-		} else {
-			out = append(out, b.original[p.Start+from:p.Start+to]...)
-		}
-		at = pos + to
-		pos += p.Len
-	}
+	b.sliceNode(b.root, 0, lo, hi, &out)
 	return string(out)
 }
 
@@ -147,14 +207,44 @@ func (b *Buffer) ByteAt(p int) byte {
 	if b.valid {
 		return b.cache[p]
 	}
-	i, pos := b.locate(p)
-	pc := b.pieces[i]
-	if pc.Added {
-		return b.added[pc.Start+p-pos]
+	n := b.root
+	docOff := 0
+	for n != nil {
+		ls := nodeSize(n.left)
+		if p < docOff+ls {
+			n = n.left
+			continue
+		}
+		docOff += ls
+		pc := n.piece
+		if p < docOff+pc.len {
+			if pc.added {
+				return b.added[pc.start+p-docOff]
+			}
+			return b.original[pc.start+p-docOff]
+		}
+		docOff += pc.len
+		n = n.right
 	}
-	return b.original[pc.Start+p-pos]
+	return 0
 }
 func (b *Buffer) boundary(p int) bool { return p == b.length || utf8.RuneStart(b.ByteAt(p)) }
+
+func (b *Buffer) equalNode(n *ptNode, s string, at int) (int, bool) {
+	if n == nil {
+		return at, true
+	}
+	var ok bool
+	if at, ok = b.equalNode(n.left, s, at); !ok {
+		return at, false
+	}
+	p := n.piece
+	want := s[at : at+p.len]
+	if p.added && string(b.added[p.start:p.start+p.len]) != want || !p.added && b.original[p.start:p.start+p.len] != want {
+		return at, false
+	}
+	return b.equalNode(n.right, s, at+p.len)
+}
 
 // Equal reports whether the document is s, comparing piece by piece.
 func (b *Buffer) Equal(s string) bool {
@@ -164,95 +254,158 @@ func (b *Buffer) Equal(s string) bool {
 	if b.valid {
 		return b.cache == s
 	}
-	at := 0
-	for _, p := range b.pieces {
-		want := s[at : at+p.Len]
-		if p.Added && string(b.added[p.Start:p.Start+p.Len]) != want || !p.Added && b.original[p.Start:p.Start+p.Len] != want {
-			return false
-		}
-		at += p.Len
-	}
-	return true
+	_, ok := b.equalNode(b.root, s, 0)
+	return ok
 }
+
 func (b *Buffer) Position(offset int) (row, col int) {
 	offset = max(0, min(offset, b.length))
-	row = sort.Search(len(b.lines), func(i int) bool { return b.lines[i] > offset }) - 1
-	return row, offset - b.lines[row]
+	if b.root == nil {
+		return 0, 0
+	}
+	if offset == b.length {
+		row = b.root.lfSub
+		return row, offset - b.LineStart(row)
+	}
+	n := b.root
+	docOff, docLFs := 0, 0
+	for n != nil {
+		ls := nodeSize(n.left)
+		if offset < docOff+ls {
+			n = n.left
+			continue
+		}
+		docOff += ls
+		docLFs += nodeLFs(n.left)
+		p := n.piece
+		if offset < docOff+p.len {
+			lines := b.origLines
+			if p.added {
+				lines = b.addedLines
+			}
+			storeOff := p.start + (offset - docOff)
+			k := sort.Search(p.lfs(), func(i int) bool { return lines[p.lfStart+i] >= storeOff })
+			row = docLFs + k
+			if k > 0 {
+				lineStart := docOff + (lines[p.lfStart+k-1] - p.start) + 1
+				return row, offset - lineStart
+			}
+			if row == 0 {
+				return 0, offset
+			}
+			return row, offset - b.LineStart(row)
+		}
+		docOff += p.len
+		docLFs += p.lfs()
+		n = n.right
+	}
+	row = b.root.lfSub
+	return row, offset - b.LineStart(row)
+}
+
+func (b *Buffer) appendAdded(s string) ptPiece {
+	start := len(b.added)
+	lfStart := len(b.addedLines)
+	b.added = append(b.added, s...)
+	b.addedLines = scanNewlines(s, start, b.addedLines)
+	return ptPiece{added: true, start: start, len: len(s), lfStart: lfStart, lfEnd: len(b.addedLines)}
 }
 
 // applyBatch replaces sorted, non-overlapping edits, all given in the current
-// document's coordinates, with one pass over the piece and line tables.
-// Inserted text is appended to the add store from left to right.
+// document's coordinates. Single/small edits update the AVL piece tree in O(log P)
+// with zero-allocation sequential typing coalescing; large multi-cursor batches
+// merge in one linear pass and rebuild an optimally balanced tree.
 func (b *Buffer) applyBatch(edits []Edit) {
-	old := b.pieces
-	out := b.spare[:0]
-	push := func(p piece) {
-		if p.Len == 0 {
+	if len(edits) == 1 {
+		e := edits[0]
+		b.maintenanceBytes += len(e.Text) + (e.End - e.Start)
+		b.length += len(e.Text) - (e.End - e.Start)
+		b.valid = false
+		if e.Start == e.End && len(e.Text) > 0 {
+			p := b.appendAdded(e.Text)
+			if tryAppendAt(b.root, e.Start, p.start, p.len, p.lfStart, p.lfEnd) {
+				return
+			}
+			left, right := splitTree(b.root, e.Start, b.origLines, b.addedLines)
+			b.root = joinTrees(joinTrees(left, newPTNode(p)), right)
 			return
 		}
-		if n := len(out); n > 0 && out[n-1].Added == p.Added && out[n-1].Start+out[n-1].Len == p.Start {
-			out[n-1].Len += p.Len
+		left, rest := splitTree(b.root, e.Start, b.origLines, b.addedLines)
+		_, right := splitTree(rest, e.End-e.Start, b.origLines, b.addedLines)
+		if len(e.Text) > 0 {
+			left = joinTrees(left, newPTNode(b.appendAdded(e.Text)))
+		}
+		b.root = joinTrees(left, right)
+		return
+	}
+	if len(edits) <= 16 {
+		// Apply from right to left so earlier edit offsets remain valid.
+		for i := len(edits) - 1; i >= 0; i-- {
+			e := edits[i]
+			b.maintenanceBytes += len(e.Text) + (e.End - e.Start)
+			b.length += len(e.Text) - (e.End - e.Start)
+			left, rest := splitTree(b.root, e.Start, b.origLines, b.addedLines)
+			_, right := splitTree(rest, e.End-e.Start, b.origLines, b.addedLines)
+			if len(e.Text) > 0 {
+				left = joinTrees(left, newPTNode(b.appendAdded(e.Text)))
+			}
+			b.root = joinTrees(left, right)
+		}
+		b.valid = false
+		return
+	}
+	// Large multi-cursor batch: merge in one pass and build an optimally balanced tree.
+	old := collectPieces(b.root, nil)
+	out := make([]ptPiece, 0, len(old)+len(edits))
+	push := func(p ptPiece) {
+		if p.len == 0 {
+			return
+		}
+		if n := len(out); n > 0 && out[n-1].canMerge(p) {
+			out[n-1].len += p.len
+			out[n-1].lfEnd = p.lfEnd
 			return
 		}
 		out = append(out, p)
 	}
-	pi, pos := 0, 0 // pos is the document offset of old[pi]
+	pi, pos := 0, 0
 	keep := func(from, to int) {
 		for from < to {
-			for pos+old[pi].Len <= from {
-				pos += old[pi].Len
+			for pos+old[pi].len <= from {
+				pos += old[pi].len
 				pi++
 			}
 			p := old[pi]
-			lo, hi := from-pos, min(to, pos+p.Len)-pos
-			push(piece{p.Added, p.Start + lo, hi - lo})
+			lo, hi := from-pos, min(to, pos+p.len)-pos
+			if lo == 0 && hi == p.len {
+				push(p)
+			} else {
+				sub := p
+				if lo > 0 {
+					_, sub = splitPiece(sub, lo, b.origLines, b.addedLines)
+				}
+				if hi-lo < sub.len {
+					sub, _ = splitPiece(sub, hi-lo, b.origLines, b.addedLines)
+				}
+				push(sub)
+			}
 			from = pos + hi
 		}
 	}
-	at := 0
+	at, delta := 0, 0
 	for _, e := range edits {
 		keep(at, e.Start)
 		if e.Text != "" {
-			start := len(b.added)
-			b.added = append(b.added, e.Text...)
-			push(piece{true, start, len(e.Text)})
+			push(b.appendAdded(e.Text))
 		}
 		at = e.End
+		delta += len(e.Text) - (e.End - e.Start)
 		b.maintenanceBytes += len(e.Text) + (e.End - e.Start)
 	}
 	keep(at, b.length)
-	b.pieces, b.spare = out, old[:0]
-	b.pieceEnds = b.pieceEnds[:0]
-	b.updateLines(edits)
-	b.valid = false
-}
-
-// updateLines rebuilds newline offsets in one merge pass without scanning or
-// materializing unchanged text. A line start s follows the newline at s-1, so
-// it survives an edit unless that newline lies inside the replaced range.
-func (b *Buffer) updateLines(edits []Edit) {
-	out := b.spareLines[:0]
-	li, delta := 0, 0
-	for _, e := range edits {
-		for li < len(b.lines) && b.lines[li] <= e.Start {
-			out = append(out, b.lines[li]+delta)
-			li++
-		}
-		for li < len(b.lines) && b.lines[li] <= e.End {
-			li++
-		}
-		for i := 0; i < len(e.Text); i++ {
-			if e.Text[i] == '\n' {
-				out = append(out, e.Start+delta+i+1)
-			}
-		}
-		delta += len(e.Text) - (e.End - e.Start)
-	}
-	for _, s := range b.lines[li:] {
-		out = append(out, s+delta)
-	}
-	b.lines, b.spareLines = out, b.lines[:0]
 	b.length += delta
+	b.root = buildBalancedTree(out)
+	b.valid = false
 }
 
 // Apply validates non-overlapping edits against the original document and commits
@@ -539,7 +692,7 @@ func NormalizeSelections(s []Selection) []Selection {
 func (b *Buffer) window(p, extra int) (string, int) {
 	r, _ := b.Position(p)
 	lo := b.LineStart(r - extra)
-	hi := min(b.length, b.LineEnd(min(r+extra, len(b.lines)-1))+1)
+	hi := min(b.length, b.LineEnd(min(r+extra, b.LineCount()-1))+1)
 	return b.Slice(lo, hi), lo
 }
 

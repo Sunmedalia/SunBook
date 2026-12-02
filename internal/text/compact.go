@@ -13,7 +13,8 @@ type Compaction struct {
 	generation uint64
 	skip       bool
 	added      []byte
-	pieces     []piece
+	addedLines []int
+	pieces     []ptPiece
 }
 
 func (b *Buffer) NeedsCompaction() bool { return b.maintenanceBytes >= maintenanceThreshold }
@@ -30,21 +31,18 @@ func (b *Buffer) CompactionTask() func() *Compaction {
 	}
 	b.maintenanceBytes = 0
 	original, added := b.original, b.added
-	pieces := append([]piece(nil), b.pieces...)
+	pieces := collectPieces(b.root, nil)
 	version, generation := b.Version, b.historyGeneration
 	return func() *Compaction {
 		result := &Compaction{version: version, generation: generation, skip: true}
 		var refs [2][]storageInterval
-		collect := func(ps []piece) {
-			for _, p := range ps {
-				k := 0
-				if p.Added {
-					k = 1
-				}
-				refs[k] = append(refs[k], storageInterval{start: p.Start, end: p.Start + p.Len})
+		for _, p := range pieces {
+			k := 0
+			if p.added {
+				k = 1
 			}
+			refs[k] = append(refs[k], storageInterval{start: p.start, end: p.start + p.len})
 		}
-		collect(pieces)
 		live := 0
 		for k := range refs {
 			intervals := refs[k]
@@ -77,21 +75,22 @@ func (b *Buffer) CompactionTask() func() *Compaction {
 		for _, r := range refs[1] {
 			result.added = append(result.added, added[r.start:r.end]...)
 		}
-		remap := func(ps []piece) []piece {
-			out := make([]piece, len(ps))
-			for i, p := range ps {
-				k := 0
-				if p.Added {
-					k = 1
-				}
-				intervals := refs[k]
-				at := sort.Search(len(intervals), func(i int) bool { return intervals[i].end > p.Start })
-				r := intervals[at]
-				out[i] = piece{Added: true, Start: r.dest + p.Start - r.start, Len: p.Len}
+		result.addedLines = scanNewlinesBytes(result.added, 0, nil)
+		out := make([]ptPiece, len(pieces))
+		for i, p := range pieces {
+			k := 0
+			if p.added {
+				k = 1
 			}
-			return out
+			intervals := refs[k]
+			at := sort.Search(len(intervals), func(i int) bool { return intervals[i].end > p.start })
+			r := intervals[at]
+			newStart := r.dest + p.start - r.start
+			lfStart := sort.Search(len(result.addedLines), func(i int) bool { return result.addedLines[i] >= newStart })
+			lfEnd := sort.Search(len(result.addedLines), func(i int) bool { return result.addedLines[i] >= newStart+p.len })
+			out[i] = ptPiece{added: true, start: newStart, len: p.len, lfStart: lfStart, lfEnd: lfEnd}
 		}
-		result.pieces = remap(pieces)
+		result.pieces = out
 		return result
 	}
 }
@@ -102,8 +101,9 @@ func (b *Buffer) InstallCompaction(c *Compaction) bool {
 	if c.skip {
 		return true
 	}
-	b.original, b.added, b.pieces = "", c.added, c.pieces
-	b.spare, b.pieceEnds = nil, nil
+	b.original, b.origLines = "", nil
+	b.added, b.addedLines = c.added, c.addedLines
+	b.root = buildBalancedTree(c.pieces)
 	b.cache, b.valid = "", false
 	return true
 }
