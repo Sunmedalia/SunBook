@@ -35,6 +35,7 @@ func (a *App) registerCommands() {
 		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
 		{"plugins.manage", "Plugins: Manage Installed Plugins", "", func() { a.showSidebar("Plugins") }},
 		{"plugins.lastResult", "Plugins: Show Last Result", "", a.showLastPluginResult},
+		{"plugins.reviewEdits", "Plugins: Review / Select Proposed Edits…", "", a.reviewPluginEditsCommand},
 		{"plugins.previewApply", "Plugins: Format / Refresh Preview", "", a.applyPluginSplit},
 		{"plugins.previewToggle", "Plugins: Toggle Preview Source / Reading", "", a.togglePluginSplitMode},
 		{"plugins.previewClose", "Plugins: Close Preview", "", func() {

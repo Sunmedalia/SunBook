@@ -345,7 +345,7 @@ func (a *App) showLastPluginResult() {
 			a.notify("Plugin result ignored: the document or active editor changed")
 			return
 		}
-		a.choose("Apply "+out.name+" edits?", []item{{Label: fmt.Sprintf("Apply %d edit(s)", len(changes)), Detail: "one undo step · remains unsaved", Action: func() {
+		items := []item{{Label: fmt.Sprintf("Apply %d edit(s)", len(changes)), Detail: "one undo step · remains unsaved", Action: func() {
 			if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
 				a.notify("Document changed; plugin edits cancelled")
 				return
@@ -355,7 +355,12 @@ func (a *App) showLastPluginResult() {
 				return
 			}
 			a.notify("Plugin edits applied; Ctrl+Z undoes them")
-		}}, {Label: "Cancel"}})
+		}}}
+		if canReviewPluginHunks(d, changes) {
+			items = append(items, item{Label: "Review & select hunks…", Detail: "accept or reject individual changes", Action: func() { a.openPluginEditReview(out) }})
+		}
+		items = append(items, item{Label: "Cancel"})
+		a.choose("Apply "+out.name+" edits?", items)
 		a.modal.Body = pluginEditPreview(d, changes)
 	} else if result.Body != "" {
 		title := result.Title
