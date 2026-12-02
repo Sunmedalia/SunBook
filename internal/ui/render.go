@@ -482,8 +482,10 @@ func (a *App) drawEditor(group int) {
 				}
 			}
 		}
-		if group == a.active && row == current && blameText != "" {
-			a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
+		if group == a.active && row == current {
+			if !a.drawInlineDiagnostic(r, y, gutter, col, v.Left, textRight, lineStyle, diags, row) && blameText != "" {
+				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
+			}
 		}
 	}
 	if a.editorScrollbarWidth(group) > 0 {
@@ -703,8 +705,10 @@ func (a *App) drawEditorDisplayMap(group int) {
 					}
 				}
 			}
-			if group == a.active && row == current && dr.FoldedLines == 0 && blameText != "" {
-				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
+			if group == a.active && row == current && dr.FoldedLines == 0 {
+				if !a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row) && blameText != "" {
+					a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
+				}
 			}
 		}
 

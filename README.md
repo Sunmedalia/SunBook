@@ -24,7 +24,7 @@
 | Git | 编辑器实时 Git 边栏变更标记（`▎`/`▁`）、变更块跳转、可选行尾 Inline Blame、Explorer 状态徽标；双栏对比支持词级行内差异高亮、Hunk 暂存/丢弃、分支与 Stash 管理，以及可展开目录树的 Git Log |
 | 插件 | GitHub 插件商店、在线/本地安装、权限审核、命令扩展、修改预览；独立进程、健康检查、自动重启与熔断 |
 | 内置终端 | 真实 PTY、滚动历史；可在底部和右侧之间切换，隐藏后保留 Shell 会话 |
-| 语言服务 | Go、Python、JS/TS 的补全、定义、引用、悬浮信息、重命名、格式化和诊断 |
+| 语言服务 | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片、参数签名提示、行内虚拟诊断、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题 | 6 套深浅主题，可在界面中切换并自动记住选择 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 和文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
@@ -116,7 +116,10 @@ sunbook --config config.json .
 | `Alt+Z` | 切换软换行（Word Wrap） |
 | `Ctrl+Shift+[` / `Ctrl+Shift+]` | 折叠/展开当前代码块 / 全部展开 |
 | `F12` / `Shift+F12` | 定义 / 引用 |
-| `Alt+.` / `Ctrl+Shift+O` | LSP 快速修复（Code Actions） / 文件符号跳转 |
+| `Alt+H` / `Alt+Shift+H` | Markdown 悬浮卡片 / 函数参数签名提示 |
+| `Alt+.` / `Ctrl+Shift+O` / `Ctrl+T` | LSP 快速修复（Code Actions） / 文件符号跳转 / 工作区符号跳转 |
+| `Alt+Left` / `Alt+Right` | 跳转历史后退 / 前进（Jump Back / Forward） |
+| `Alt+Shift+Right` / `Alt+Shift+Left` | Tree-sitter 语义选区扩展 / 收缩（Expand / Shrink Selection） |
 | `Alt+Shift+F` | 格式化文档 |
 | `Ctrl+Q` | 退出，并检查未保存文件 |
 

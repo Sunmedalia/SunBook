@@ -292,10 +292,18 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 	}
 	params := map[string]any{"processId": os.Getpid(), "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
-		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}},
+		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}},
 		"textDocument": map[string]any{
-			"synchronization":    map[string]any{"didSave": true},
-			"completion":         map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
+			"synchronization": map[string]any{"didSave": true},
+			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
+			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"signatureHelp": map[string]any{
+				"signatureInformation": map[string]any{
+					"documentationFormat":    []string{"markdown", "plaintext"},
+					"parameterInformation":   map[string]any{"labelOffsetSupport": true},
+					"activeParameterSupport": true,
+				},
+			},
 			"publishDiagnostics": map[string]any{"versionSupport": true},
 			"codeAction": map[string]any{
 				"codeActionLiteralSupport": map[string]any{
