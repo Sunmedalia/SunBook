@@ -281,6 +281,7 @@ func (a *App) drawTree() {
 		}
 		a.put(r.X+1, r.Y+3, r.W-2, label, a.muted)
 	}
+	gitBadges := a.explorerGitBadges()
 	for i := 0; i < available && i+a.treeTop < len(a.tree); i++ {
 		idx := i + a.treeTop
 		e := a.tree[idx]
@@ -309,7 +310,11 @@ func (a *App) drawTree() {
 		a.put(x, r.Y+3+i, max(0, min(2, end-x)), prefix, style.Foreground(a.colors.muted))
 		x += 2
 		x += a.drawFileIcon(x, r.Y+3+i, end-x, e.Path, e.Dir, a.expanded[e.Path], style)
-		a.put(x, r.Y+3+i, end-x, fitLabel(e.Name, end-x), style)
+		rowStyle, nameEnd := style, end
+		if badge, ok := a.explorerGitBadgeFor(e, gitBadges); ok {
+			rowStyle, nameEnd = a.drawExplorerGitBadge(x, r.Y+3+i, end, e, style, badge)
+		}
+		a.put(x, r.Y+3+i, max(0, nameEnd-x), fitLabel(e.Name, max(0, nameEnd-x)), rowStyle)
 	}
 	a.sidebarScroll(rect{r.X, r.Y + 3, r.W, max(0, r.H-3)}, a.treeTop, len(a.tree))
 }
@@ -334,6 +339,11 @@ func (a *App) drawEditor(group int) {
 		hl.Spans = nil
 	}
 	diags := a.cachedDiagnostics(v.Doc)
+	gutterDiff := a.editorGitGutter(v.Doc)
+	blameText := ""
+	if group == a.active {
+		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
+	}
 	head := v.Head()
 	// The bracket search is limited to 10000 steps, so a window that wide
 	// on each side gives the same answer without copying the document.
@@ -373,6 +383,8 @@ func (a *App) drawEditor(group int) {
 		if rowDiagnostics.marker {
 			glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
 			a.put(r.X+gutter-1, y, 1, glyph, lineStyle.Foreground(color))
+		} else {
+			a.drawGitGutterMarker(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 		}
 		line := b.Line(row)
 		offset := b.LineStart(row)
@@ -470,6 +482,9 @@ func (a *App) drawEditor(group int) {
 				}
 			}
 		}
+		if group == a.active && row == current && blameText != "" {
+			a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
+		}
 	}
 	if a.editorScrollbarWidth(group) > 0 {
 		a.drawContentScrollbar(r, &v.Top, b.LineCount(), "editor", group)
@@ -505,6 +520,11 @@ func (a *App) drawEditorDisplayMap(group int) {
 		hl.Spans = nil
 	}
 	diags := a.cachedDiagnostics(v.Doc)
+	gutterDiff := a.editorGitGutter(v.Doc)
+	blameText := ""
+	if group == a.active {
+		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
+	}
 	head := v.Head()
 	windowStart := max(0, head-10001)
 	matchA, matchB := matchingBrackets(b.Slice(windowStart, head+10001), head-windowStart)
@@ -548,6 +568,8 @@ func (a *App) drawEditorDisplayMap(group int) {
 				a.put(r.X+gutter-1, y, 1, glyph, lineStyle.Foreground(color))
 			} else if dr.FoldedLines > 0 {
 				a.put(r.X+gutter-1, y, 1, "▸", lineStyle.Foreground(a.accent.GetForeground()))
+			} else {
+				a.drawGitGutterMarker(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 			}
 		} else {
 			contX := r.X + max(0, gutter-3)
@@ -560,6 +582,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 				contStyle = lineStyle.Foreground(a.colors.border).Dim(true)
 			}
 			a.put(contX, y, 1, "↪", contStyle)
+			a.drawGitGutterContinuation(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 		}
 
 		line := b.Line(row)
@@ -679,6 +702,9 @@ func (a *App) drawEditorDisplayMap(group int) {
 						a.put(xx, y, 1, " ", a.base.Reverse(true))
 					}
 				}
+			}
+			if group == a.active && row == current && dr.FoldedLines == 0 && blameText != "" {
+				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
 			}
 		}
 

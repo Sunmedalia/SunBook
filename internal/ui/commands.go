@@ -172,6 +172,9 @@ func (a *App) registerCommands() {
 				a.focus = "gitLog"
 			}
 		}},
+		{"git.nextChange", "Git: Next Change", "alt+]", func() { a.navigateGitChange(1) }},
+		{"git.prevChange", "Git: Previous Change", "alt+[", func() { a.navigateGitChange(-1) }},
+		{"git.blame", "Git: Toggle Inline Blame", "", a.toggleGitBlame},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
