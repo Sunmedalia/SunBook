@@ -271,8 +271,8 @@ def check_payload_size(payload, max_bytes):
     size = len(payload.encode("utf-8"))
     if size > max_bytes:
         raise PluginError(
-            f"Selection payload is {size} UTF-8 bytes, exceeding the configured limit of {max_bytes} bytes. "
-            "Shrink your selection or raise max-bytes in Configure."
+            f"Payload is {size} UTF-8 bytes, exceeding the configured limit of {max_bytes} bytes. "
+            "Shrink the content or raise max-bytes in Configure."
         )
     if size > MAX_TERMINAL_TEXT:
         raise PluginError(f"Payload exceeds the host limit of {MAX_TERMINAL_TEXT} UTF-8 bytes.")

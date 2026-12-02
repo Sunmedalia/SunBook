@@ -113,7 +113,7 @@ func TestManifestEditorToolbarValidation(t *testing.T) {
 		Command:    []string{"/bin/true"},
 		Commands: []Command{
 			{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "Send", Icon: "send"}},
-			{ID: "run", Title: "Run", Toolbar: &ToolbarAction{Location: "editor", Label: "Run", Icon: "terminal"}},
+			{ID: "run", Title: "Run", Toolbar: &ToolbarAction{Location: "editor", Label: "发送到终端", Icon: "terminal"}},
 		},
 	}
 	entry, err := writeManifest(t, "toolbar-ok", valid)
@@ -154,6 +154,30 @@ func TestManifestEditorToolbarValidation(t *testing.T) {
 			wantErr: "invalid toolbar button label",
 		},
 		{
+			name: "wide cjk label exceeds display width",
+			manifest: Manifest{
+				ID: "wide-cjk", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "一二三四五六七八九十一"}}},
+			},
+			wantErr: "invalid toolbar button label",
+		},
+		{
+			name: "zero-width format char label",
+			manifest: Manifest{
+				ID: "zwsp-label", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "\u200b"}}},
+			},
+			wantErr: "invalid toolbar button label",
+		},
+		{
+			name: "bidi override format char label",
+			manifest: Manifest{
+				ID: "bidi-label", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "\u202eSend"}}},
+			},
+			wantErr: "invalid toolbar button label",
+		},
+		{
 			name: "unsupported icon",
 			manifest: Manifest{
 				ID: "bad-icon", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
@@ -167,6 +191,16 @@ func TestManifestEditorToolbarValidation(t *testing.T) {
 				ID: "test-toolbar", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
 				Settings: []Setting{{ID: "k", Title: "K", Type: "string", Default: ""}},
 				Commands: []Command{{ID: "diag", Title: "Diag", SettingsTest: true, Toolbar: &ToolbarAction{Location: "editor", Label: "Diag"}}},
+			},
+			wantErr: "settings test commands cannot declare editor toolbar buttons",
+		},
+		{
+			name: "top-level settingsTestCommand cannot declare toolbar",
+			manifest: Manifest{
+				ID: "test-cmd-toolbar", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Settings:            []Setting{{ID: "k", Title: "K", Type: "string", Default: ""}},
+				SettingsTestCommand: "diag",
+				Commands:            []Command{{ID: "diag", Title: "Diag", Toolbar: &ToolbarAction{Location: "editor", Label: "Diag"}}},
 			},
 			wantErr: "settings test commands cannot declare editor toolbar buttons",
 		},

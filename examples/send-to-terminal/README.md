@@ -2,7 +2,7 @@
 
 将 SunBook 中选中的文件内容、代码上下文、行号引用（`@file:L1-L2`）或整文件直接发送到 SunBook 启动的内置终端；当目标终端内正在运行 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose、Antigravity 等）时，自动采用 Bracketed Paste 包装并将内容安全写入 Agent 的输入框而不提前提交。
 
-需要 Python 3.9+（仅标准库）以及支持 `terminal.write.v1` 的 SunBook，无需联网，无需额外依赖。
+需要 Python 3.9+（仅标准库）以及支持 `terminal.write.v1` 和 `toolbar.editor.v1` 的 SunBook，无需联网，无需额外依赖。
 
 ## 安装与使用
 
@@ -19,7 +19,7 @@
 | 命令 | 说明 |
 | --- | --- |
 | **Send to Terminal: Send Selection or File to Terminal / Agent** | 顶部工具栏 **Find** 旁 **Send** 按钮默认命令：有选区时智能发送选区；未选中文本时向 Agent 输入框发送 `@文件路径 ` 引用，向普通终端发送安全转义后的文件路径（无终端时提示新建） |
-| **Send to Terminal: Send Selection to Terminal / Agent** | 智能发送选区：若目标为 Agent，按 Agent 格式直接写入输入框（不自动回车）；若为普通终端，默认原样写入命令行（无终端时自动新建） |
+| **Send to Terminal: Send Selection to Terminal / Agent** | 智能发送选区：若目标为 Agent，按 Agent 格式直接写入输入框（不自动回车）；若为普通终端，默认原样写入命令行（无终端时提示新建） |
 | **Send to Terminal: Send Selection to Agent Input** | 专门定位正在运行的 AI Agent 终端（即使当前聚焦在普通 Shell 标签页，也会自动切到唯一运行中的 Agent 并直接写入输入框；多个 Agent 时弹出选择列表） |
 | **Send to Terminal: Send Selection Reference (@file:L1-L2) to Agent** | 将选中区域格式化为紧凑的文件与行号引用（如 `@/path/main.go:L10-L24 `）并直接写入 Agent 输入框，支持多选区 |
 | **Send to Terminal: Choose Terminal & Send Selection…** | 弹出 SunBook 运行中终端列表（标明终端编号、Agent 名称或前台进程、活动状态），按所选终端自动切换 Shell/Agent 格式发送 |
@@ -45,7 +45,7 @@
 | `agent-format` | `code-block` | 发送到 Agent 输入框的格式：`code-block`（带路径/行号与代码围栏）、`reference`（`@path:L1-L2`）或 `raw` |
 | `terminal-format` | `raw` | 发送到普通终端的格式：`raw`、`code-block` 或 `reference` |
 | `target-strategy` | `auto` | `auto`（发往当前活动终端并按是否为 Agent 自动选格式）、`prefer-agent`（优先发往运行中的 Agent）、`ask`（多终端时总是弹窗选择） |
-| `empty-selection` | `require` | 未选中文本时的行为：`require`（提示先选中）、`current-line`（发送光标所在行）、`whole-file`（发送整文件） |
+| `empty-selection` | `require` | 选区类命令在未选中文本时的行为：`require`（提示先选中）、`current-line`（发送光标所在行）、`whole-file`（发送整文件）；顶部工具栏 **Send** 按钮（`send`）在未选中文本时固定发送当前文件路径/`@path` 引用，未保存文档则回退发送当前内容 |
 | `focus-terminal` | `yes` | 发送后是否将焦点切换至目标终端/Agent 输入框（`yes` / `no`） |
 | `agent-patterns` | `""` | 逗号分隔的额外自定义 Agent 进程名或终端标题关键字（如 `my-agent,internal-bot`） |
 | `max-bytes` | `65536` | 单次发送的 UTF-8 字节上限（`1`–`262144`） |

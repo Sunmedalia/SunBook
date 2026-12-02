@@ -368,7 +368,7 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 				t.Fatalf("missing theme %s", themeName)
 			}
 			a.applyTheme(preset.Theme)
-			for _, width := range []int{120, 110, 80, 60, 45, 24} {
+			for _, width := range []int{120, 110, 80, 64, 60, 45, 24} {
 				mt.SetSize(vt.Coord{X: vt.Col(width), Y: 32})
 				a.screen.Sync()
 				a.draw()
@@ -376,17 +376,32 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 				if themeName == "terminal-default" {
 					assertTerminalBackgrounds(t, a)
 				}
-				var sb, fb button
+				top := map[string]button{}
 				for _, b := range a.buttons {
-					if b.Y == 0 && b.Command == sendCmdID {
-						sb = b
-					}
-					if b.Y == 0 && b.Command == "search.find" {
-						fb = b
+					if b.Y == 0 {
+						top[b.Command] = b
 					}
 				}
-				if sb.W == 0 || fb.W == 0 || sb.X+sb.W >= fb.X {
-					t.Fatalf("width %d (%s/%s): invalid Send/Find layout send=%+v find=%+v", width, iconMode, themeName, sb, fb)
+				sb, fb := top[sendCmdID], top["search.find"]
+				if fb.W == 0 {
+					t.Fatalf("width %d (%s/%s): missing Find button: %+v", width, iconMode, themeName, top)
+				}
+				if width >= 45 {
+					if sb.W == 0 || sb.X+sb.W+1 != fb.X {
+						t.Fatalf("width %d (%s/%s): invalid Send/Find layout send=%+v find=%+v", width, iconMode, themeName, sb, fb)
+					}
+					for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+						if top[coreID].W == 0 {
+							t.Fatalf("width %d (%s/%s): plugin button starved core button %s: %+v", width, iconMode, themeName, coreID, top)
+						}
+					}
+				} else {
+					if sb.W != 0 {
+						t.Fatalf("width %d (%s/%s): expected Send button to hide at ultra-narrow width so core controls fit, got %+v", width, iconMode, themeName, sb)
+					}
+					if top["file.new"].W == 0 {
+						t.Fatalf("width %d (%s/%s): missing file.new button at ultra-narrow width: %+v", width, iconMode, themeName, top)
+					}
 				}
 			}
 		}
@@ -426,7 +441,8 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 	clickCommand(t, a, sendCmdID)
 	waitPluginUI(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "AGENT_BOX_2:") })
 	unwrapped = strings.ReplaceAll(strings.ReplaceAll(agentTab.session.VT.String(), "\r", ""), "\n", "")
-	if !strings.Contains(unwrapped, "AGENT_BOX_2:`"+filePath+":L2`") || !strings.Contains(unwrapped, "func hello() {}") || !strings.Contains(unwrapped, "|CR=False") {
+	_, box2, ok := strings.Cut(unwrapped, "AGENT_BOX_2:")
+	if !ok || !strings.Contains(box2, "`"+filePath+":L2`") || !strings.Contains(box2, "func hello() {}") || !strings.Contains(box2, "|CR=False") {
 		t.Fatalf("clicking Send with selection did not deliver formatted selection:\n%s", agentTab.session.VT.String())
 	}
 
@@ -454,4 +470,139 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 	}
 
 	a.closeTerminals()
+}
+
+func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) {
+	a, mt := testApp(t)
+	filePath := filepath.Join(a.root, "demo.go")
+	writeOpenFixture(t, filePath, "package demo\n")
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	a.focus = "editor"
+
+	a.pluginStatuses = []plugin.Status{
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "alpha",
+				Name: "Alpha",
+				Commands: []plugin.Command{
+					{ID: "first", Title: "First Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "First Long Action", Icon: "send"}},
+					{ID: "second", Title: "Second Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Second Long Action", Icon: "play"}},
+				},
+			}},
+		},
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "beta",
+				Name: "Beta",
+				Commands: []plugin.Command{
+					{ID: "third", Title: "Third Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Third Long Action", Icon: "spark"}},
+					{ID: "fourth", Title: "Fourth Action", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "Fourth Action", Icon: "code"}},
+				},
+			}},
+		},
+		{
+			State: plugin.Ready,
+			Entry: plugin.Entry{Manifest: plugin.Manifest{
+				ID:   "gamma",
+				Name: "Gamma",
+				Commands: []plugin.Command{
+					{ID: "zwsp", Title: "Invisible", Toolbar: &plugin.ToolbarAction{Location: "editor", Label: "\u200b", Icon: "file"}},
+				},
+			}},
+		},
+	}
+
+	row0Buttons := func(width int) (map[string]button, []string) {
+		t.Helper()
+		mt.SetSize(vt.Coord{X: vt.Col(width), Y: 32})
+		a.screen.Sync()
+		a.draw()
+		assertButtonsValid(t, a, fmt.Sprintf("multi-plugin-toolbar-%d", width))
+		byID := map[string]button{}
+		var pluginOrder []string
+		for _, b := range a.buttons {
+			if b.Y != 0 {
+				continue
+			}
+			byID[b.Command] = b
+			if strings.HasPrefix(b.Command, "plugin.") {
+				pluginOrder = append(pluginOrder, b.Command)
+			}
+		}
+		return byID, pluginOrder
+	}
+
+	// 1. Wide layout: host caps at 3 buttons in forward order, keeping all built-in left buttons intact.
+	byID, order := row0Buttons(160)
+	wantThree := []string{"plugin.alpha/first", "plugin.alpha/second", "plugin.beta/third"}
+	if strings.Join(order, ",") != strings.Join(wantThree, ",") {
+		t.Fatalf("width 160 plugin buttons = %v, want %v", order, wantThree)
+	}
+	if _, hasFourth := byID["plugin.beta/fourth"]; hasFourth {
+		t.Fatal("host exceeded 3-button cap for editor toolbar plugin buttons")
+	}
+	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal", "plugins.run", "search.find"} {
+		if byID[builtIn].W == 0 {
+			t.Fatalf("width 160 missing built-in toolbar button %s", builtIn)
+		}
+	}
+	if byID["plugin.beta/third"].X+byID["plugin.beta/third"].W+1 != byID["search.find"].X {
+		t.Fatalf("expected last plugin button directly left of Find: %+v vs %+v", byID["plugin.beta/third"], byID["search.find"])
+	}
+
+	// 2. Standard 80-col layout: long plugin labels must fold to compact icons rather than wiping out left actions.
+	byID, order = row0Buttons(80)
+	if strings.Join(order, ",") != strings.Join(wantThree, ",") {
+		t.Fatalf("width 80 plugin buttons = %v, want %v", order, wantThree)
+	}
+	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"} {
+		if byID[builtIn].W == 0 {
+			t.Fatalf("width 80 built-in button %s starved by plugin toolbar buttons: %+v", builtIn, byID)
+		}
+	}
+
+	// 3. Narrow 45-col layout: core buttons stay protected and higher-priority (earlier) plugin buttons survive truncation.
+	byID, order = row0Buttons(45)
+	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+		if byID[coreID].W == 0 {
+			t.Fatalf("width 45 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+		}
+	}
+	wantTwo := []string{"plugin.alpha/first", "plugin.alpha/second"}
+	if strings.Join(order, ",") != strings.Join(wantTwo, ",") {
+		t.Fatalf("width 45 expected forward-priority truncation to %v, got %v", wantTwo, order)
+	}
+
+	// 4. Tight 35-col layout: only 1 plugin button fits -> must be the first (highest-priority) button.
+	byID, order = row0Buttons(35)
+	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+		if byID[coreID].W == 0 {
+			t.Fatalf("width 35 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+		}
+	}
+	if strings.Join(order, ",") != "plugin.alpha/first" {
+		t.Fatalf("width 35 expected highest-priority button [plugin.alpha/first], got %v", order)
+	}
+
+	// 5. Ultra-narrow 24-col layout: plugin buttons hide gracefully while core New + Find/More/Help remain.
+	byID, order = row0Buttons(24)
+	if len(order) != 0 {
+		t.Fatalf("width 24 expected plugin buttons hidden, got %v", order)
+	}
+	for _, keep := range []string{"file.new", "search.find", "app.commands", "app.help"} {
+		if byID[keep].W == 0 {
+			t.Fatalf("width 24 missing button %s", keep)
+		}
+	}
+
+	// 6. Zero-width label alone must never render an invisible button.
+	a.pluginStatuses = a.pluginStatuses[2:]
+	_, order = row0Buttons(120)
+	if len(order) != 0 {
+		t.Fatalf("expected zero-width toolbar label skipped, got %v", order)
+	}
 }

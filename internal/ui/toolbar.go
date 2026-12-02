@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rivo/uniseg"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
@@ -168,6 +169,10 @@ func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
 			if c.Toolbar == nil || c.Toolbar.Location != "editor" || s.Entry.Manifest.IsSettingsTest(c.ID) {
 				continue
 			}
+			lbl := strings.TrimSpace(c.Toolbar.Label)
+			if uniseg.StringWidth(lbl) < 1 {
+				continue
+			}
 			cmdID := pluginCommandID(s.Entry.Manifest.ID, c.ID)
 			hint := s.Entry.Manifest.Name + ": " + c.Title
 			if keys := a.commandKeys(cmdID); len(keys) > 0 {
@@ -175,7 +180,7 @@ func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
 			}
 			out = append(out, editorToolbarPluginButton{
 				CommandID: cmdID,
-				Label:     strings.TrimSpace(c.Toolbar.Label),
+				Label:     lbl,
 				Icon:      c.Toolbar.Icon,
 				Hint:      hint,
 				Active:    s.State == plugin.Busy,
@@ -186,6 +191,49 @@ func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
 		}
 	}
 	return out
+}
+
+type placedPluginToolbarButton struct {
+	button editorToolbarPluginButton
+	label  string
+	width  int
+}
+
+func (a *App) placeEditorToolbarPluginButtons(w, leftFullX, leftCoreX, findX int) ([]placedPluginToolbarButton, int) {
+	pluginButtons := a.editorToolbarPluginButtons()
+	if len(pluginButtons) == 0 {
+		return nil, 0
+	}
+	fitPrefix := func(budget int, compact bool) ([]placedPluginToolbarButton, int) {
+		if budget <= 0 {
+			return nil, 0
+		}
+		placed := make([]placedPluginToolbarButton, 0, len(pluginButtons))
+		total := 0
+		for _, pb := range pluginButtons {
+			label := a.pluginToolbarLabel(pb.Icon, pb.Label, compact)
+			btnW := text.Width(label, 4) + 2
+			need := btnW + 1
+			if total+need > budget {
+				break
+			}
+			placed = append(placed, placedPluginToolbarButton{button: pb, label: label, width: btnW})
+			total += need
+		}
+		return placed, total
+	}
+
+	nonCrowdingBudget := max(0, findX-leftFullX)
+	if w >= 64 {
+		if placed, total := fitPrefix(nonCrowdingBudget, false); len(placed) == len(pluginButtons) {
+			return placed, total
+		}
+	}
+	if placed, total := fitPrefix(nonCrowdingBudget, true); len(placed) == len(pluginButtons) {
+		return placed, total
+	}
+	coreSafeBudget := max(0, findX-leftCoreX)
+	return fitPrefix(coreSafeBudget, true)
 }
 
 func (a *App) showFindButton() bool {
@@ -202,49 +250,17 @@ func (a *App) drawToolbar() {
 		a.put(x, 0, 8, "SUNBOOK", a.accent.Bold(true))
 		x = 10
 	}
-	helpLabel := a.actionLabel("app.help", "Help", w < 40)
-	moreLabel := a.actionLabel("app.commands", "More", true)
-	helpX := w - text.Width(helpLabel, 4) - 3
-	moreX := helpX - text.Width(moreLabel, 4) - 3
-	rightX := moreX
-	if a.showFindButton() {
-		findLabel := a.actionLabel("search.find", "Find", false)
-		rightX -= text.Width(findLabel, 4) + 3
-		a.drawButton(rightX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
-		pluginButtons := a.editorToolbarPluginButtons()
-		for i := len(pluginButtons) - 1; i >= 0; i-- {
-			pb := pluginButtons[i]
-			compact := w < 64
-			label := a.pluginToolbarLabel(pb.Icon, pb.Label, compact)
-			btnW := text.Width(label, 4) + 2
-			candidateX := rightX - btnW - 1
-			if candidateX < x {
-				if !compact {
-					label = a.pluginToolbarLabel(pb.Icon, pb.Label, true)
-					btnW = text.Width(label, 4) + 2
-					candidateX = rightX - btnW - 1
-				}
-				if candidateX < x {
-					break
-				}
-			}
-			rightX = candidateX
-			a.drawButton(rightX, 0, label, pb.CommandID, pb.Hint, pb.Active)
-		}
-	}
-	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
-	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)
 	actions := []struct {
-		label, id, hint  string
-		active, iconOnly bool
+		label, id, hint        string
+		active, iconOnly, core bool
 	}{
-		{"New", "file.new", "New file or folder (Ctrl+N · Tab toggles)", false, false},
-		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false},
-		{"Save", "file.save", "Save file (Ctrl+S)", false, false},
-		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true},
-		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true},
-		{"Split", "view.split", "Toggle split editor (Ctrl+\\)", a.split, false},
-		{"Terminal", "view.showTerminal", "Show terminal", a.panelVisible && a.panel == "Terminal", false},
+		{"New", "file.new", "New file or folder (Ctrl+N · Tab toggles)", false, false, true},
+		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false, true},
+		{"Save", "file.save", "Save file (Ctrl+S)", false, false, true},
+		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true, false},
+		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true, false},
+		{"Split", "view.split", "Toggle split editor (Ctrl+\\)", a.split, false, false},
+		{"Terminal", "view.showTerminal", "Show terminal", a.panelVisible && a.panel == "Terminal", false, false},
 	}
 	if ready := a.readyPluginCount(); ready > 0 {
 		pluginLabel := "Plugins"
@@ -253,10 +269,47 @@ func (a *App) drawToolbar() {
 		}
 		pluginHint := fmt.Sprintf("Run commands from %d ready plugin(s) or browse store", ready)
 		actions = append(actions, struct {
-			label, id, hint  string
-			active, iconOnly bool
-		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false})
+			label, id, hint        string
+			active, iconOnly, core bool
+		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false, false})
 	}
+	helpLabel := a.actionLabel("app.help", "Help", w < 40)
+	moreLabel := a.actionLabel("app.commands", "More", true)
+	helpX := w - text.Width(helpLabel, 4) - 3
+	moreX := helpX - text.Width(moreLabel, 4) - 3
+	rightX := moreX
+	if a.showFindButton() {
+		findLabel := a.actionLabel("search.find", "Find", false)
+		findX := rightX - text.Width(findLabel, 4) - 3
+		rightX = findX
+		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
+		simX, leftCoreX := x, x
+		for _, action := range actions {
+			compact := w < 100 || action.iconOnly
+			if action.id == "view.split" {
+				compact = false
+			}
+			label := a.actionLabel(action.id, action.label, compact)
+			width := text.Width(label, 4) + 2
+			if simX+width >= findX {
+				continue
+			}
+			simX += width + 1
+			if action.core {
+				leftCoreX = simX
+			}
+		}
+		placed, totalW := a.placeEditorToolbarPluginButtons(w, simX, leftCoreX, findX)
+		if len(placed) > 0 {
+			rightX = findX - totalW
+			px := rightX
+			for _, item := range placed {
+				px += a.drawButton(px, 0, item.label, item.button.CommandID, item.button.Hint, item.button.Active) + 1
+			}
+		}
+	}
+	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
+	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)
 	for _, action := range actions {
 		compact := w < 100 || action.iconOnly
 		if action.id == "view.split" {

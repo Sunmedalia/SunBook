@@ -32,7 +32,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.0.zip",
-      "sha256": "a32c5fd724a4c0c54cce1209c6b89a99137a3019547b42d4a608380444aa8f66"
+      "sha256": "8b722dc08b21c338805b7c4dfb05df22f6dad6cadb8c23e828564117c6559656"
     },
     {
       "id": "text-tools",

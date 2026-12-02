@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 const ProtocolVersion = 1
@@ -174,7 +176,7 @@ func ReadManifest(dir string) (Entry, error) {
 			if c.Toolbar.Location != "editor" {
 				return entry, fmt.Errorf("unsupported toolbar location %q", c.Toolbar.Location)
 			}
-			if !label(c.Toolbar.Label, 20) {
+			if !validToolbarLabel(c.Toolbar.Label) {
 				return entry, errors.New("invalid toolbar button label")
 			}
 			if !validToolbarIcon(c.Toolbar.Icon) {
@@ -195,6 +197,19 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func validToolbarLabel(s string) bool {
+	if !label(s, 20) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	w := uniseg.StringWidth(strings.TrimSpace(s))
+	return w >= 1 && w <= 20
 }
 
 func validToolbarIcon(icon string) bool {

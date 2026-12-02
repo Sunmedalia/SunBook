@@ -75,7 +75,7 @@
       "title": "Empty Selection Behavior",
       "type": "string",
       "default": "require",
-      "description": "When no text is selected: require (prompt to select), current-line, or whole-file"
+      "description": "When no text is selected in selection commands: require (prompt to select), current-line, or whole-file"
     },
     {
       "id": "focus-terminal",

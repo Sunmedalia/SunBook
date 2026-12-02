@@ -34,19 +34,23 @@ def main():
             "exec python3 -u -c '\n"
             "import os, sys\n"
             "buf = bytearray()\n"
+            "count = 0\n"
             "while True:\n"
             "    chunk = os.read(0, 4096)\n"
             "    if not chunk:\n"
             "        break\n"
             "    buf.extend(chunk)\n"
-            "    if b\"\\x1b[200~\" in buf and b\"\\x1b[201~\" in buf:\n"
+            "    while b\"\\x1b[200~\" in buf and b\"\\x1b[201~\" in buf:\n"
             "        s = buf.index(b\"\\x1b[200~\") + 6\n"
             "        e = buf.index(b\"\\x1b[201~\", s)\n"
             "        text = buf[s:e].decode(\"utf-8\", \"replace\")\n"
-            "        has_cr = b\"\\r\" in buf[e+6:]\n"
-            "        sys.stdout.write(\"GOT_INPUT:\" + text.replace(\"\\n\", \"|\") + \"\\r\\n\")\n"
-            "        sys.stdout.write(f\"GOT_CR={has_cr}\\r\\n\")\n"
             "        del buf[:e+6]\n"
+            "        count += 1\n"
+            "        has_cr = b\"\\r\" in buf\n"
+            "        if has_cr:\n"
+            "            buf.clear()\n"
+            "        sys.stdout.write(f\"GOT_INPUT_{count}:\" + text.replace(\"\\n\", \"|\") + \"\\r\\n\")\n"
+            "        sys.stdout.write(f\"GOT_CR_{count}={has_cr}\\r\\n\")\n"
             "'\n"
         )
         agent_path.chmod(0o700)
@@ -149,7 +153,7 @@ def main():
             # 1. Click Send toolbar button with NO text selected -> delivers @file reference to agent.
             send_col = row0().index("Send") + 1
             click(send_col, 1)
-            wait(lambda: shown_unwrapped("GOT_INPUT:@" + str(code_file.resolve())) and shown("GOT_CR=False"),
+            wait(lambda: shown_unwrapped("GOT_INPUT_1:@" + str(code_file.resolve())) and shown("GOT_CR_1=False"),
                  "clicking Send toolbar button delivered @file reference into agent input box")
 
             # 2. Return to editor (F4), select all (Ctrl+A), and click Send -> delivers formatted selection.
@@ -159,7 +163,7 @@ def main():
             time.sleep(0.05)
             send_col = row0().index("Send") + 1
             click(send_col, 1)
-            wait(lambda: shown_unwrapped("demo.py:L1") and shown("GOT_CR=False"),
+            wait(lambda: shown_unwrapped("GOT_INPUT_2:") and shown_unwrapped("demo.py:L1") and shown("GOT_CR_2=False"),
                  "clicking Send with selection delivered formatted code block into agent input box")
 
             # Quit cleanly (F4 back to editor, Ctrl+Q).
