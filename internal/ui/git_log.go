@@ -12,6 +12,14 @@ import (
 )
 
 func (a *App) refreshGitLog() {
+	if a.readOnly {
+		a.gitLogSeq++
+		a.gitLog = nil
+		a.gitLogReading = false
+		a.gitLogLoaded = false
+		a.gitLogError = ""
+		return
+	}
 	root, workspace, path := a.git.Root, a.root, a.gitLogPath
 	if root == "" {
 		return
@@ -29,7 +37,7 @@ func (a *App) refreshGitLog() {
 			revisions, err = gitservice.Log(ctx, root, path)
 		}
 		a.postQuiet(func() {
-			if seq != a.gitLogSeq || workspace != a.root {
+			if seq != a.gitLogSeq || workspace != a.root || a.readOnly {
 				return
 			}
 			a.gitLogReading = false

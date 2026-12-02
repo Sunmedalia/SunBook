@@ -33,6 +33,7 @@ type Config struct {
 	WordWrap         string                       `json:"wordWrap,omitempty"`
 	AutoPairs        bool                         `json:"autoPairs"`
 	RestoreSession   bool                         `json:"restoreSession"`
+	TrustedFolders   []string                     `json:"trustedFolders,omitempty"`
 	TabSize          int                          `json:"tabSize"`
 	InsertSpaces     bool                         `json:"insertSpaces"`
 	Shell            string                       `json:"shell"`

@@ -154,6 +154,9 @@ func (a *App) applyPluginSplit() {
 		}
 		return
 	}
+	if a.requireWritable() {
+		return
+	}
 	if out.doc.Buffer != out.buffer || out.doc.Buffer.Version != out.version {
 		// Formatting is explicit; obtain a fresh proposal after edits. The renderer
 		// does not invoke plugin processes for every keystroke.

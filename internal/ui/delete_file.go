@@ -8,6 +8,9 @@ import (
 )
 
 func (a *App) deleteExplorerFile() {
+	if a.requireWritable() {
+		return
+	}
 	if a.treeSelected < 0 || a.treeSelected >= len(a.tree) {
 		a.notify("Select a file or folder in Explorer to delete")
 		return
@@ -21,6 +24,9 @@ func (a *App) deleteExplorerFile() {
 }
 
 func (a *App) confirmDeleteFile(path string) {
+	if a.requireWritable() {
+		return
+	}
 	if path == "" {
 		a.notify("Untitled files have no file on disk to delete")
 		return

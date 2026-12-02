@@ -10,6 +10,14 @@ import (
 )
 
 func (a *App) refreshGit() {
+	if a.readOnly {
+		a.gitSeq++
+		a.git = gitservice.Status{}
+		a.gitError = gitReadOnlyDisabledMessage
+		a.gitReading = false
+		a.resetGitUX()
+		return
+	}
 	if a.gitBusy || a.gitReading {
 		return
 	}
@@ -22,7 +30,7 @@ func (a *App) refreshGit() {
 		defer cancel()
 		status, err := gitservice.ReadStatus(ctx, root)
 		a.postQuiet(func() {
-			if seq != a.gitSeq || a.root != root {
+			if seq != a.gitSeq || a.root != root || a.readOnly {
 				return
 			}
 			a.gitReading = false
@@ -80,6 +88,9 @@ func (a *App) refreshGit() {
 	}()
 }
 func (a *App) mutateGit(label string, run func(context.Context, string) error, done func()) {
+	if a.requireWritable() {
+		return
+	}
 	if a.gitBusy {
 		a.notify("Git operation in progress")
 		return
@@ -239,12 +250,18 @@ func (a *App) readGitText(title string, read func(context.Context, string) (stri
 	}()
 }
 func (a *App) focusGitMessage() {
+	if a.requireWritable() {
+		return
+	}
 	a.sidebar = true
 	a.sidebarView = "Git"
 	a.focus = "gitMessage"
 	a.gitMessageCursor = len(a.gitMessage)
 }
 func (a *App) commit() {
+	if a.requireWritable() {
+		return
+	}
 	staged, _, conflicts := a.gitCounts()
 	if a.gitBusy {
 		a.notify("Git operation in progress")
@@ -281,6 +298,9 @@ func (a *App) commit() {
 	})
 }
 func (a *App) gitMore() {
+	if a.requireWritable() {
+		return
+	}
 	staged, changed, _ := a.gitCounts()
 	var items []item
 	items = append(items, item{Label: "Branches…", Detail: a.git.Branch, Action: a.branchManager})

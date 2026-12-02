@@ -341,6 +341,9 @@ func (a *App) showLastPluginResult() {
 		return
 	}
 	if len(changes) > 0 {
+		if a.requireWritable() {
+			return
+		}
 		if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
 			a.notify("Plugin result ignored: the document or active editor changed")
 			return

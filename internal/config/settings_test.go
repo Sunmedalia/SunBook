@@ -195,3 +195,34 @@ func TestPluginSettingsInvalidFileIsPreserved(t *testing.T) {
 		t.Fatal("invalid file changed")
 	}
 }
+
+func TestSaveTrustedFoldersPreservesOtherSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"tabSize":2,"shell":"/bin/sh","theme":{"name":"nord"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/tmp/proj-a", "/tmp/proj-b"}
+	if err := SaveTrustedFolders(path, want); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.TabSize != 2 || loaded.Shell != "/bin/sh" || loaded.Theme.Name != "nord" {
+		t.Fatalf("unrelated settings overwritten: %+v", loaded)
+	}
+	if len(loaded.TrustedFolders) != 2 || loaded.TrustedFolders[0] != want[0] || loaded.TrustedFolders[1] != want[1] {
+		t.Fatalf("TrustedFolders = %v, want %v", loaded.TrustedFolders, want)
+	}
+	if err := SaveTrustedFolders(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.TrustedFolders) != 0 {
+		t.Fatalf("expected cleared TrustedFolders, got %v", loaded.TrustedFolders)
+	}
+}

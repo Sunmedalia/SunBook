@@ -74,6 +74,9 @@ func formatSearchOptionsSummary(opts searchOptions) string {
 }
 
 func (a *App) workspaceReplace() {
+	if a.requireWritable() {
+		return
+	}
 	query := a.searchQuery
 	if query != "" {
 		a.promptWorkspaceReplace(query)
@@ -166,7 +169,7 @@ func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searc
 	go func() {
 		plan, err := buildWorkspaceReplacePlan(a.ctx, root, query, replacement, opts, pattern, openSnaps)
 		a.post(func() {
-			if seq != a.replaceSeq || root != a.root {
+			if seq != a.replaceSeq || root != a.root || a.readOnly {
 				return
 			}
 			if err != nil {
@@ -345,6 +348,9 @@ func buildWorkspaceReplacePlan(
 }
 
 func (a *App) showWorkspaceReplaceConfirm(plan workspaceReplacePlan) {
+	if a.requireWritable() {
+		return
+	}
 	if len(plan.Files) == 0 {
 		a.notify(fmt.Sprintf("No matches for %q in workspace", plan.Query))
 		return
@@ -474,6 +480,9 @@ func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
 }
 
 func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMemory bool) {
+	if a.requireWritable() {
+		return
+	}
 	appliedFiles := 0
 	appliedMatches := 0
 	skippedDirty := 0

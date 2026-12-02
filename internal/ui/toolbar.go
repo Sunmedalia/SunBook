@@ -9,12 +9,15 @@ import (
 func (a *App) buttonEnabled(id string) bool {
 	if id == "plugins.previewApply" {
 		p := a.pluginPreview()
-		return p != nil && !p.ApplyWhenReady
+		return p != nil && !p.ApplyWhenReady && (!a.readOnly || p.StaticBuffer != nil)
 	}
 	if id == "plugins.previewToggle" || id == "plugins.previewClose" {
 		return a.pluginPreview() != nil
 	}
 	if a.comparing() && comparisonReadOnlyCommand(id) {
+		return false
+	}
+	if a.readOnly && readOnlyBlockedCommand(id) {
 		return false
 	}
 	switch id {
@@ -139,7 +142,7 @@ func (a *App) drawToolbar() {
 		active, iconOnly bool
 	}{
 		{"New", "file.new", "New file or folder (Ctrl+N · Tab toggles)", false, false},
-		{"Open", "file.open", "Open file (Ctrl+O)", false, false},
+		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false},
 		{"Save", "file.save", "Save file (Ctrl+S)", false, false},
 		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true},
 		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true},
