@@ -21,7 +21,7 @@
 | 编辑与分屏 | 多标签、标签拖动排序、拖到编辑区边缘分屏；支持多光标、撤销/重做和鼠标选区；内容区提供可点击、拖动的窄滚动条 |
 | 搜索与打开 | `Ctrl+P` 模糊查找文件，支持 `file:line:column`；`Ctrl+O` 浏览目录并编辑路径 |
 | 工作区搜索 | 优先使用 ripgrep，无需安装依赖的内置 Go 引擎自动兜底；支持匹配高亮、文件分组、大小写、整词、正则和路径过滤 |
-| Git | 分支创建/切换/重命名、安全删除、合并和远程跟踪；暂存/取消暂存、提交、静默刷新；Git Log 显示文件数和可展开目录树，点击历史文件可查看对应版本对比 |
+| Git | 编辑器实时 Git 边栏变更标记（`▎`/`▁`）、变更块跳转、可选行尾 Inline Blame、Explorer 状态徽标；双栏对比支持词级行内差异高亮、Hunk 暂存/丢弃、分支与 Stash 管理，以及可展开目录树的 Git Log |
 | 插件 | GitHub 插件商店、在线/本地安装、权限审核、命令扩展、修改预览；独立进程、健康检查、自动重启与熔断 |
 | 内置终端 | 真实 PTY、滚动历史；可在底部和右侧之间切换，隐藏后保留 Shell 会话 |
 | 语言服务 | Go、Python、JS/TS 的补全、定义、引用、悬浮信息、重命名、格式化和诊断 |
@@ -111,6 +111,7 @@ sunbook --config config.json .
 | `Ctrl+K`，再 `Ctrl+T` | 选择主题（编辑器内） |
 | `Ctrl+D` / `Alt+单击` | 选择下一个匹配 / 添加光标 |
 | `F4` / `F6` | 终端焦点 / 循环切换区域焦点 |
+| `Alt+]` / `Alt+[` | 编辑器跳转到下一个 / 上一个 Git 变更块（`Git: Next Change` / `Git: Previous Change`） |
 | `Alt+Z` | 切换软换行（Word Wrap） |
 | `Ctrl+Shift+[` / `Ctrl+Shift+]` | 折叠/展开当前代码块 / 全部展开 |
 | `F12` / `Shift+F12` | 定义 / 引用 |
@@ -132,7 +133,9 @@ sunbook --config config.json .
 
 ## Git 对比
 
-点击 Git 侧边栏中的文件，查看只读双栏对比：暂存修改比较 **HEAD → Index**，未暂存修改比较 **Index → Worktree**。两个版本分别进行语法高亮，并保留红绿增删底色。
+点击 Git 侧边栏中的文件，查看只读双栏对比：暂存修改比较 **HEAD → Index**，未暂存修改比较 **Index → Worktree**。两个版本分别进行语法高亮，保留红绿增删底色，并对配对修改行进行词级行内差异高亮。
+
+编辑区行号旁实时显示当前缓冲区相对 HEAD/Index 的 Git 边栏标记（绿 `▎` 新增、蓝 `▎` 修改、红 `▁` 删除），可通过 `Alt+]` / `Alt+[` 或命令面板 **Git: Next Change** / **Git: Previous Change** 在变更块间跳转；**F1 → Git: Toggle Inline Blame** 可在光标行尾切换轻量 Inline Git Blame（作者、相对时间与提交摘要）。Explorer 文件树右侧直接复用现有 Git 状态展示彩色 `M`/`U`/`A`/`D`/`C` 徽标，并在折叠父目录上聚合变更指示点。
 
 ![浅色主题下的 Git 对比与代码高亮](docs/images/git-comparison.png)
 
