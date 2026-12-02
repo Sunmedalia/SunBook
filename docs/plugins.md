@@ -64,7 +64,7 @@ text-tools/
 | 未声明权限 | 不向插件提供文档，包括文件路径和内容 |
 | `document.read` | 提供当前文档的不可变快照、版本及选区 |
 | `document.edit` | 允许返回当前快照的文本修改；必须同时声明 `document.read` |
-| `network` | macOS 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。Linux 当前无网络沙箱，无论是否声明均可联网 |
+| `network` | 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。macOS 通过 Seatbelt 强制执行；Linux 在 Landlock ABI v4+（内核 ≥ 6.7）上拦截未授权 TCP，旧内核上界面会显式标注网络未受限 |
 
 ### macOS 文件与网络沙箱
 
@@ -76,7 +76,13 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 
 沙箱工具缺失、策略不兼容或受限启动失败时，插件启动失败并显示健康错误，**不会自动降级为无沙箱运行**。Apple 已在本机 `man sandbox-exec` 中将该工具标记为 deprecated；这是当前源码使用的 Seatbelt 后端，不是签名应用的 App Sandbox 发布方案。Apple 的正式应用沙箱与 helper 分发方式见 [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) 和 [嵌入命令行 helper](https://developer.apple.com/documentation/xcode/embedding-a-helper-tool-in-a-sandboxed-app)。更换 macOS 版本后应重新运行本文的边界测试。当前不承诺硬性内存、CPU、磁盘空间或进程数量配额，也不将本地包指纹当作发行方签名。
 
-Linux 当前没有同等的文件/网络沙箱；环境变量过滤和临时 HOME 不能阻止插件自行访问当前用户可读的凭据或文件。界面会明确显示这一范围，不将其称为操作系统沙箱。
+### Linux Landlock 沙箱
+
+在支持 Landlock LSM（Linux ≥ 5.13，ABI v1+）的系统上，宿主通过自身二进制非特权自引导（`syscall.Exec` 前施加不可逆的 Landlock 规则）启动插件：
+
+- **文件系统隔离（ABI v1+）**：仅允许只读访问自身插件包与系统运行时目录（`/usr`、`/bin`、`/sbin`、`/lib*`、`/etc/ssl`、自定义 Python 运行时库等），仅允许读写独立临时 `scratch` 目录与 `/dev/null`；插件及其子进程均继承规则，不能读取用户文档或篡改已安装包。
+- **网络与 IPC 隔离（ABI v4+ / v6+）**：未声明 `network` 权限时，ABI v4+（内核 ≥ 6.7）阻止未授权 TCP 连接/绑定，ABI v6+ 同时隔离跨沙箱抽象 Unix socket 与信号；ABI v1–v3 仅限制文件访问。
+- **旧内核降级与透明标注**：若内核未启用 Landlock，宿主保持进程隔离运行，并在审核弹窗与健康面板明确标示实际保护级别（`Landlock ABI vN` 或 `Process only (Landlock unavailable)`），不会隐瞒隔离范围。
 
 ## 传输与协议
 
