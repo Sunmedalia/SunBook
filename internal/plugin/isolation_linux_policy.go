@@ -141,15 +141,15 @@ func dedupeStrings(in []string) []string {
 
 func linuxIsolationDescription(abi int, m Manifest) string {
 	if abi < 1 {
-		return "Process only (Landlock unavailable); network unrestricted"
+		return "Landlock unavailable; unrestricted"
 	}
 	if m.Allows(Network) {
-		return fmt.Sprintf("Linux Landlock (ABI v%d); network allowed", abi)
+		return fmt.Sprintf("Landlock v%d; network allowed", abi)
 	}
 	if abi >= 4 {
-		return fmt.Sprintf("Linux Landlock (ABI v%d); network blocked", abi)
+		return fmt.Sprintf("Landlock v%d; network blocked", abi)
 	}
-	return fmt.Sprintf("Linux Landlock (ABI v%d); files restricted, network unrestricted", abi)
+	return fmt.Sprintf("Landlock v%d; network unrestricted", abi)
 }
 
 func linuxFileAccessDescription(abi int) string {

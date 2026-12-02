@@ -64,6 +64,14 @@ func TestLinuxIsolationDescriptionsHonestAcrossABIs(t *testing.T) {
 	if got := linuxIsolationDescription(4, withNet); !strings.Contains(got, "network allowed") {
 		t.Fatalf("ABI 4 net description = %q", got)
 	}
+	for _, abi := range []int{0, 3, 4, 8, 11} {
+		for _, m := range []Manifest{noNet, withNet} {
+			// Must fit unclipped inside the narrow 45-column plugin review modal (37 inner cols).
+			if got := linuxIsolationDescription(abi, m); len(got) > 37 {
+				t.Fatalf("ABI %d description %q (%d chars) exceeds 37-col narrow modal width", abi, got, len(got))
+			}
+		}
+	}
 	if got := linuxFileAccessDescription(0); !strings.Contains(got, "unavailable") {
 		t.Fatalf("ABI 0 file desc = %q", got)
 	}

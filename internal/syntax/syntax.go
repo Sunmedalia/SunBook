@@ -65,10 +65,10 @@ func Open(path string, source []byte) *Document {
 		return nil
 	}
 	parser := gotreesitter.NewParser(lang)
-	parser.SetTimeoutMicros(500_000) // 500 ms safety guard
+	parser.SetTimeoutMicros(5_000_000) // 5 s safety guard (avoids false timeouts on slow CPUs or -race)
 	buf := append([]byte(nil), source...)
 	tree, err := parser.Parse(buf)
-	if err != nil || tree == nil || tree.RootNode() == nil {
+	if err != nil || tree == nil || tree.RootNode() == nil || tree.ParseStopReason() == gotreesitter.ParseStopTimeout {
 		if tree != nil {
 			tree.Release()
 		}
@@ -161,7 +161,7 @@ func (d *Document) Update(edits []gotreesitter.InputEdit, newSource []byte) bool
 	} else {
 		next, err = d.parser.Parse(buf)
 	}
-	if err != nil || next == nil || next.RootNode() == nil {
+	if err != nil || next == nil || next.RootNode() == nil || next.ParseStopReason() == gotreesitter.ParseStopTimeout {
 		if next != nil {
 			next.Release()
 		}
