@@ -219,7 +219,7 @@ func Check(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	p, err := startProcess(entry)
+	p, err := startWorker(entry)
 	if err != nil {
 		return err
 	}

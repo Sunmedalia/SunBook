@@ -4,7 +4,7 @@ package plugin
 
 import "os/exec"
 
-func IsolationDescription(m Manifest) string {
+func platformIsolationDescription(m Manifest) string {
 	return "Process only; network unrestricted"
 }
 

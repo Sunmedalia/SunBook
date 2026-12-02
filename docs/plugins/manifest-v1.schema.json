@@ -9,7 +9,6 @@
     "name",
     "version",
     "apiVersion",
-    "command",
     "commands"
   ],
   "properties": {
@@ -35,6 +34,19 @@
     "description": {
       "type": "string",
       "maxLength": 500
+    },
+    "runtime": {
+      "type": "string",
+      "enum": [
+        "process",
+        "wasm"
+      ]
+    },
+    "module": {
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 256,
+      "pattern": "^[^/\\\\].*\\.wasm$"
     },
     "command": {
       "type": "array",

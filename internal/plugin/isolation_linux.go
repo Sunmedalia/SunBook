@@ -39,7 +39,7 @@ func detectedLandlockABI() int {
 	return linuxABI
 }
 
-func IsolationDescription(m Manifest) string {
+func platformIsolationDescription(m Manifest) string {
 	return linuxIsolationDescription(detectedLandlockABI(), m)
 }
 

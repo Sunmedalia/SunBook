@@ -34,12 +34,17 @@ type Manifest struct {
 	Version             string    `json:"version"`
 	APIVersion          int       `json:"apiVersion"`
 	Description         string    `json:"description,omitempty"`
-	Command             []string  `json:"command"`
+	Runtime             string    `json:"runtime,omitempty"`
+	Module              string    `json:"module,omitempty"`
+	Command             []string  `json:"command,omitempty"`
 	Permissions         []string  `json:"permissions"`
 	Commands            []Command `json:"commands"`
 	Settings            []Setting `json:"settings,omitempty"`
 	SettingsTestCommand string    `json:"settingsTestCommand,omitempty"`
 }
+
+func (m Manifest) IsWasm() bool { return m.Runtime == "wasm" }
+
 type Preference struct {
 	Enabled     bool   `json:"enabled"`
 	Fingerprint string `json:"fingerprint"`
@@ -109,18 +114,36 @@ func ReadManifest(dir string) (Entry, error) {
 	if m.APIVersion != ProtocolVersion {
 		return entry, fmt.Errorf("unsupported plugin API %d; host supports %d", m.APIVersion, ProtocolVersion)
 	}
-	if len(m.Command) == 0 || len(m.Command) > 32 {
-		return entry, errors.New("command must be an argv array of 1–32 entries")
+	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "wasm" {
+		return entry, fmt.Errorf("unsupported plugin runtime %q", m.Runtime)
 	}
-	for _, arg := range m.Command {
-		if arg == "" || len(arg) > 4096 || strings.ContainsRune(arg, 0) {
-			return entry, errors.New("invalid process argument")
+	if m.IsWasm() {
+		if len(m.Command) != 0 {
+			return entry, errors.New("wasm plugins must declare module instead of command")
+		}
+		if err := validateWasmModulePath(dir, m.Module); err != nil {
+			return entry, err
+		}
+	} else {
+		if m.Module != "" {
+			return entry, errors.New("module is only valid when runtime is \"wasm\"")
+		}
+		if len(m.Command) == 0 || len(m.Command) > 32 {
+			return entry, errors.New("command must be an argv array of 1–32 entries")
+		}
+		for _, arg := range m.Command {
+			if arg == "" || len(arg) > 4096 || strings.ContainsRune(arg, 0) {
+				return entry, errors.New("invalid process argument")
+			}
 		}
 	}
 	permissions := map[string]bool{}
 	for _, p := range m.Permissions {
 		if p != ReadDocument && p != EditDocument && p != Network {
 			return entry, fmt.Errorf("unknown permission %q", p)
+		}
+		if m.IsWasm() && p == Network {
+			return entry, errors.New("wasm plugins do not support the network permission")
 		}
 		if permissions[p] {
 			return entry, errors.New("duplicate permission")
@@ -145,6 +168,22 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func validateWasmModulePath(dir, mod string) error {
+	if mod == "" || len(mod) > 256 || strings.ContainsRune(mod, 0) || strings.HasPrefix(mod, "/") || strings.Contains(mod, "\\") {
+		return errors.New("invalid wasm module path")
+	}
+	clean := filepath.Clean(filepath.FromSlash(mod))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || !strings.HasSuffix(strings.ToLower(clean), ".wasm") {
+		return errors.New("wasm module must be a relative .wasm file inside the plugin directory")
+	}
+	f, err := openPluginFile(filepath.Join(dir, clean))
+	if err != nil {
+		return fmt.Errorf("wasm module: %w", err)
+	}
+	_ = f.Close()
+	return nil
 }
 func Discover(dir string) ([]Entry, error) {
 	entries, err := os.ReadDir(dir)

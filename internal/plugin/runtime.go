@@ -63,7 +63,7 @@ func newRuntimeWithHealth(parent context.Context, entry Entry, changed func(), h
 	return r
 }
 func (r *runtime) snapshot() Status { r.mu.Lock(); defer r.mu.Unlock(); return r.status }
-func (r *runtime) set(state State, err error, p *process, retry time.Time) {
+func (r *runtime) set(state State, err error, p pluginWorker, retry time.Time) {
 	r.mu.Lock()
 	r.status.State = state
 	r.status.RetryAt = retry
@@ -72,7 +72,7 @@ func (r *runtime) set(state State, err error, p *process, retry time.Time) {
 		r.status.Error = err.Error()
 	}
 	if p != nil {
-		r.status.Log = p.log.String()
+		r.status.Log = p.logString()
 	}
 	r.status.Failures = len(r.failures)
 	r.mu.Unlock()
@@ -103,7 +103,7 @@ func (r *runtime) invoke(ctx context.Context, inv Invocation) (Result, error) {
 		return Result{}, errors.New("plugin stopped")
 	}
 }
-func (r *runtime) fault(err error, p *process) (time.Duration, bool) {
+func (r *runtime) fault(err error, p pluginWorker) (time.Duration, bool) {
 	now := time.Now()
 	valid := r.failures[:0]
 	for _, t := range r.failures {
@@ -125,7 +125,7 @@ func (r *runtime) fault(err error, p *process) (time.Duration, bool) {
 }
 func (r *runtime) loop(healthEvery time.Duration) {
 	defer close(r.done)
-	var p *process
+	var p pluginWorker
 	defer func() {
 		if p != nil {
 			p.stop()
@@ -146,8 +146,8 @@ func (r *runtime) loop(healthEvery time.Duration) {
 		var exited <-chan struct{}
 		var faults <-chan error
 		if p != nil {
-			exited = p.done
-			faults = p.readErr
+			exited = p.doneChan()
+			faults = p.faultChan()
 		}
 		select {
 		case <-r.ctx.Done():
@@ -155,7 +155,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 		case <-retry.C:
 			r.set(Starting, nil, nil, time.Time{})
 			var err error
-			p, err = startProcess(r.entry)
+			p, err = startWorker(r.entry)
 			if err == nil {
 				ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
 				var hello struct {

@@ -84,6 +84,14 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 - **网络与 IPC 隔离（ABI v4+ / v6+）**：未声明 `network` 权限时，ABI v4+（内核 ≥ 6.7）阻止未授权 TCP 连接/绑定，ABI v6+ 同时隔离跨沙箱抽象 Unix socket 与信号；ABI v1–v3 仅限制文件访问。
 - **旧内核降级与透明标注**：若内核未启用 Landlock，宿主保持进程隔离运行，并在审核弹窗与健康面板明确标示实际保护级别（`Landlock ABI vN` 或 `Process only (Landlock unavailable)`），不会隐瞒隔离范围。
 
+### WebAssembly WASI 插件运行时（纯 Go `wazero`）
+
+除外部进程插件外，清单可声明 `"runtime": "wasm"` 与相对路径 `"module": "plugin.wasm"`（替代 `command`），复用完全相同的 API v1 逐行 JSON-RPC 协议、内容指纹审核与命令/配置能力：
+
+- **全平台一致能力沙箱**：由纯 Go 零 CGo 的 `wazero` 执行，不挂载任何宿主文件系统目录、不提供网络套接字，且不依赖用户本机 Python/Node 解释器。
+- **硬性资源上限**：每次调用限制线性内存上限为 **64 MiB**（1024 页），并在超时或停止时通过 context 立即终止死循环模块。
+- 使用 Go 1.26 可直接通过 `GOOS=wasip1 GOARCH=wasm go build -o plugin.wasm` 编译开箱即用的 WASI 插件。
+
 ## 传输与协议
 
 - stdin/stdout 使用 UTF-8 的逐行 JSON-RPC 2.0，每条消息占一行，末尾 LF；不得混入日志、调试输出或启动横幅。

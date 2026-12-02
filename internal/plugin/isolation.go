@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+// IsolationDescription reports the active isolation boundary for manifest m.
+func IsolationDescription(m Manifest) string {
+	if m.IsWasm() {
+		return "WebAssembly WASI sandbox (64 MiB memory cap; no filesystem; no network)"
+	}
+	return platformIsolationDescription(m)
+}
+
 // Do not pass editor credentials, loader injection variables, shell startup
 // hooks or language package paths to extensions. Plugins get an explicit,
 // reproducible environment and a disposable home instead.

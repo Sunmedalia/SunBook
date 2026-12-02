@@ -15,7 +15,7 @@ import (
 // A plugin and its descendants inherit the Seatbelt restrictions at exec time.
 const sandboxExecutable = "/usr/bin/sandbox-exec"
 
-func IsolationDescription(m Manifest) string {
+func platformIsolationDescription(m Manifest) string {
 	network := "network blocked"
 	if m.Allows(Network) {
 		network = "network allowed"

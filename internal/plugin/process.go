@@ -119,6 +119,22 @@ func (l *boundedLog) Write(p []byte) (int, error) {
 }
 func (l *boundedLog) String() string { l.Lock(); defer l.Unlock(); return string(l.data) }
 
+type pluginWorker interface {
+	call(ctx context.Context, method string, params, out any) error
+	ping(ctx context.Context) error
+	stop()
+	doneChan() <-chan struct{}
+	faultChan() <-chan error
+	logString() string
+}
+
+func startWorker(entry Entry) (pluginWorker, error) {
+	if entry.Manifest.IsWasm() {
+		return startWasmWorker(entry)
+	}
+	return startProcess(entry)
+}
+
 type process struct {
 	cmd       *exec.Cmd
 	in        io.WriteCloser
@@ -131,6 +147,10 @@ type process struct {
 	once      sync.Once
 	scratch   string
 }
+
+func (p *process) doneChan() <-chan struct{} { return p.done }
+func (p *process) faultChan() <-chan error   { return p.readErr }
+func (p *process) logString() string         { return p.log.String() }
 
 func startProcess(entry Entry) (*process, error) {
 	current, err := ReadManifest(entry.Directory)
