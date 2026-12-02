@@ -194,8 +194,7 @@ func (a *App) draw() {
 		hint = "Type to filter changes · Enter File list · Esc Clear filter"
 	}
 	if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
-		hint = "Read-only diff · ↑/↓ Scroll · Tab Other side · n/p Change · o Open file · Esc Close"
-
+		hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
 	}
 	if a.focus == "markdown" {
 		hint = "Live preview · a Format · v Source/Read · Tab Editor · Esc Close"

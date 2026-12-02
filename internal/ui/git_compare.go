@@ -23,6 +23,8 @@ type gitComparison struct {
 	Pair               gitservice.Comparison
 	Rows               []comparisonRow
 	Changes            []int
+	Hunks              []gitservice.Hunk
+	HunkRows           []int
 	Top, Pane          int
 	Left               [2]int
 	Rects              [2]rect
@@ -114,6 +116,7 @@ func newGitComparison(pair gitservice.Comparison) *gitComparison {
 		}
 		removed, added = nil, nil
 	}
+	c.Hunks = gitservice.ParseHunks(pair.Path, pair.Patch)
 	inHunk := false
 	for _, line := range strings.Split(pair.Patch, "\n") {
 		if m := hunkHeader.FindStringSubmatch(line); m != nil {
@@ -127,6 +130,7 @@ func newGitComparison(pair gitservice.Comparison) *gitComparison {
 				ns--
 			}
 			appendEqualUntil(min(len(old), max(oi, os)), min(len(new), max(ni, ns)))
+			c.HunkRows = append(c.HunkRows, len(c.Rows))
 			inHunk = true
 			continue
 		}
@@ -307,6 +311,10 @@ func (a *App) comparisonKey(e *tcell.EventKey, name string) {
 		a.nextComparisonChange(-1)
 	case "o":
 		a.showError(a.open(filepath.Join(c.Pair.Root, c.Pair.Path)))
+	case "s":
+		a.comparisonHunkAction(false)
+	case "r":
+		a.comparisonHunkAction(true)
 	case "f5":
 		a.refreshGit()
 	case "ctrl+s", "ctrl+z", "ctrl+y":

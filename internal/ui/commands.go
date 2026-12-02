@@ -142,6 +142,7 @@ func (a *App) registerCommands() {
 		{"language.format", "Language: Format Document", "alt+shift+f", a.format},
 		{"language.restart", "Language: Restart Language Servers", "", a.restartLanguages},
 		{"git.branches", "Git: Manage Branches…", "", a.branchManager},
+		{"git.stash", "Git: Manage Stashes…", "", a.stashManager},
 		{"git.refresh", "Git: Refresh", "", a.refreshGit},
 		{"git.stage", "Git: Stage Selected File", "", func() { a.gitAction(true) }},
 		{"git.unstage", "Git: Unstage Selected File", "", func() { a.gitAction(false) }},

@@ -282,6 +282,7 @@ func (a *App) gitMore() {
 	staged, changed, _ := a.gitCounts()
 	var items []item
 	items = append(items, item{Label: "Branches…", Detail: a.git.Branch, Action: a.branchManager})
+	items = append(items, item{Label: "Stashes…", Detail: "push, pop, apply or drop", Action: a.stashManager})
 	if a.gitActionError != "" {
 		errText := a.gitActionError
 		items = append(items, item{Label: "Show last Git error", Action: func() { a.showText("Git Error", errText) }})
