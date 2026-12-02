@@ -581,6 +581,11 @@ func (a *App) filterModal() {
 	m.Visible = nil
 	for _, it := range m.Items {
 		if !m.Filter || fuzzy(it.Label, m.Input) {
+			if m.Filter && strings.TrimSpace(m.Input) != "" {
+				it.Matches = fuzzyMatchPositions(it.Label, m.Input)
+			} else {
+				it.Matches = nil
+			}
 			m.Visible = append(m.Visible, it)
 		}
 	}

@@ -103,6 +103,188 @@ func newFileRanker(query string) fileRanker {
 	return f
 }
 
+func isSepByte(b byte) bool {
+	return b == '/' || b == '_' || b == '-' || b == '.' || b == ' '
+}
+
+func isSepRune(r rune) bool {
+	return r == '/' || r == '_' || r == '-' || r == '.' || r == ' '
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// fzfScoreASCII finds the tightest window matching needle in hay (both lower-case ASCII)
+// using an fzf-style forward scan followed by a backward contraction, then scores
+// consecutive runs and separator boundaries without heap allocations.
+func fzfScoreASCII(hay, needle string) (int, bool) {
+	n := len(needle)
+	if n == 0 {
+		return 0, true
+	}
+	// Forward pass: find earliest end position where all needle bytes appear.
+	j := 0
+	end := -1
+	for i := 0; i < len(hay); i++ {
+		if hay[i] == needle[j] {
+			j++
+			if j == n {
+				end = i
+				break
+			}
+		}
+	}
+	if end < 0 {
+		return 0, false
+	}
+	// Backward pass from end to tighten the matching window and prefer later boundaries.
+	j = n - 1
+	start := end
+	for i := end; i >= 0; i-- {
+		if hay[i] == needle[j] {
+			start = i
+			j--
+			if j < 0 {
+				break
+			}
+		}
+	}
+	// Score inside [start, end] left-to-right.
+	score := 0
+	j = 0
+	prev := -2
+	consec := 0
+	for i := start; i <= end && j < n; i++ {
+		if hay[i] == needle[j] {
+			score += 20
+			if i == prev+1 {
+				consec++
+				score += 30 + consec*5
+			} else {
+				consec = 0
+				if prev >= 0 {
+					score -= min(15, i-prev-1)
+				}
+			}
+			if i == 0 || isSepByte(hay[i-1]) {
+				score += 35
+			}
+			prev = i
+			j++
+		}
+	}
+	return score - len(hay)/4 - (end - start), true
+}
+
+func fzfScoreRunes(hay string, needle []rune) (int, bool) {
+	n := len(needle)
+	if n == 0 {
+		return 0, true
+	}
+	j, previous := 0, -2
+	score := 0
+	i, before := 0, rune(0)
+	for _, r := range hay {
+		if j < n && r == needle[j] {
+			score += 20
+			if i == previous+1 {
+				score += 35
+			}
+			if i == 0 || isSepRune(before) {
+				score += 35
+			}
+			previous = i
+			j++
+		}
+		before = r
+		i++
+	}
+	if j != n {
+		return 0, false
+	}
+	return score - i, true
+}
+
+// fuzzyMatchPositions returns sorted byte offsets in label that match query words
+// (used only for visible modal rows to highlight matched characters).
+func fuzzyMatchPositions(label, query string) []int {
+	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(words) == 0 || label == "" {
+		return nil
+	}
+	lower := strings.ToLower(label)
+	var offs []int
+	var lowerRunes []rune
+	var origBytes []int
+	for idx, r := range label {
+		origBytes = append(origBytes, idx)
+		// Map rune to lowercase rune (keeping 1:1 alignment with origBytes).
+		lr := r
+		if r >= 'A' && r <= 'Z' {
+			lr = r + ('a' - 'A')
+		} else if r >= 0x80 {
+			for _, cr := range strings.ToLower(string(r)) {
+				lr = cr
+				break
+			}
+		}
+		lowerRunes = append(lowerRunes, lr)
+	}
+	seen := make([]bool, len(origBytes))
+	for _, w := range words {
+		needle := []rune(w)
+		if len(needle) == 0 {
+			continue
+		}
+		// Prefer exact contiguous substring match first.
+		if subIdx := strings.Index(lower, w); subIdx >= 0 && len(lower) == len(label) {
+			for k := range origBytes {
+				if origBytes[k] >= subIdx && origBytes[k] < subIdx+len(w) {
+					seen[k] = true
+				}
+			}
+			continue
+		}
+		// Forward + backward tightest subsequence window on lowerRunes.
+		j := 0
+		end := -1
+		for i, r := range lowerRunes {
+			if r == needle[j] {
+				j++
+				if j == len(needle) {
+					end = i
+					break
+				}
+			}
+		}
+		if end < 0 {
+			continue
+		}
+		j = len(needle) - 1
+		for i := end; i >= 0; i-- {
+			if lowerRunes[i] == needle[j] {
+				seen[i] = true
+				j--
+				if j < 0 {
+					break
+				}
+			}
+		}
+	}
+	for i, hit := range seen {
+		if hit {
+			offs = append(offs, origBytes[i])
+		}
+	}
+	return offs
+}
+
 // rank scores a lower-case, slash-separated path and its filepath.Base.
 func (f fileRanker) rank(path, base string) (int, bool) {
 	if len(f.words) == 0 {
@@ -114,35 +296,44 @@ func (f fileRanker) rank(path, base string) (int, bool) {
 		case base == word:
 			score += 10000
 		case strings.HasPrefix(base, word):
-			score += 8000
+			score += 8000 - min(500, len(base))
 		case strings.Contains(base, word):
-			score += 6000
-		case strings.Contains(path, word):
-			score += 4000
-		default:
-			needle := f.needle[w]
-			j, previous := 0, -2
-			part := 0
-			i, before := 0, rune(0)
-			for _, r := range path {
-				if j < len(needle) && r == needle[j] {
-					part += 20
-					if i == previous+1 {
-						part += 30
-					}
-					if i == 0 || strings.ContainsRune("/_-. ", before) {
-						part += 20
-					}
-					previous = i
-					j++
-				}
-				before = r
-				i++
+			idx := strings.Index(base, word)
+			bonus := 0
+			if idx > 0 && isSepByte(base[idx-1]) {
+				bonus = 250
 			}
-			if j != len(needle) {
+			score += 6000 + bonus - min(500, len(base))
+		case strings.Contains(path, word):
+			idx := strings.Index(path, word)
+			bonus := 0
+			if idx == 0 || isSepByte(path[idx-1]) {
+				bonus = 250
+			}
+			score += 4000 + bonus - min(500, len(path))
+		default:
+			ascii := isASCII(word) && isASCII(path)
+			if ascii {
+				if part, ok := fzfScoreASCII(base, word); ok {
+					score += 2500 + part
+					continue
+				}
+				if part, ok := fzfScoreASCII(path, word); ok {
+					score += 1000 + part
+					continue
+				}
 				return 0, false
 			}
-			score += 1000 + part - i
+			needle := f.needle[w]
+			if part, ok := fzfScoreRunes(base, needle); ok {
+				score += 2500 + part
+				continue
+			}
+			if part, ok := fzfScoreRunes(path, needle); ok {
+				score += 1000 + part
+				continue
+			}
+			return 0, false
 		}
 	}
 	return score, true
@@ -266,7 +457,8 @@ func (a *App) updateOpenModal(m *modal) {
 			if _, ok := recent[r.path]; ok {
 				detail = "recent · " + detail
 			}
-			m.Visible = append(m.Visible, item{Label: filepath.Base(r.path), Detail: detail, Path: r.path})
+			label := filepath.Base(r.path)
+			m.Visible = append(m.Visible, item{Label: label, Detail: detail, Path: r.path, Matches: fuzzyMatchPositions(label, query)})
 		}
 		m.Empty = "No matching files"
 		if s.Loading {

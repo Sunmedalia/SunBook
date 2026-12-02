@@ -888,7 +888,12 @@ func (a *App) drawModal() {
 				labelX += n
 				labelWidth -= n
 			}
-			a.put(labelX, contentY+i, labelWidth, fitLabel(it.Label, labelWidth), style)
+			if len(it.Matches) > 0 {
+				hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+				a.putMatchedLabel(labelX, contentY+i, labelWidth, it.Label, it.Matches, style, hiStyle)
+			} else {
+				a.put(labelX, contentY+i, labelWidth, fitLabel(it.Label, labelWidth), style)
+			}
 		}
 	} else if len(m.Body) > 0 {
 		bodyWidth := width - 4
@@ -919,6 +924,39 @@ func (a *App) drawModal() {
 		a.put(x+2, contentY, width-4, "No matches", a.muted)
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
+}
+
+func (a *App) putMatchedLabel(x, y, width int, s string, matches []int, base, hi tcell.Style) {
+	if width <= 0 {
+		return
+	}
+	truncated := text.Width(s, 4) > width
+	limit := width
+	if truncated {
+		limit = max(0, width-1)
+	}
+	mi := 0
+	col := 0
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		lo, hiOff := g.Positions()
+		gw := max(1, g.Width())
+		if col+gw > limit {
+			break
+		}
+		for mi < len(matches) && matches[mi] < lo {
+			mi++
+		}
+		st := base
+		if mi < len(matches) && matches[mi] >= lo && matches[mi] < hiOff {
+			st = hi
+		}
+		a.put(x+col, y, gw, g.Str(), st)
+		col += gw
+	}
+	if truncated && col < width {
+		a.put(x+col, y, 1, "…", base)
+	}
 }
 
 func expandTabs(line string, tabSize int) string {

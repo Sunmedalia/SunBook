@@ -44,6 +44,7 @@ type item struct {
 	Dir           bool
 	Action        func()
 	Swatch        [3]string
+	Matches       []int
 }
 type modal struct {
 	FindNavigate                 func(bool)
