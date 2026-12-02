@@ -109,6 +109,7 @@ sunbook --config config.json .
 | `Ctrl+\` | 切换编辑器分屏 |
 | `Ctrl+K`，再 `Ctrl+O` | 聚焦另一编辑器 |
 | `Ctrl+K`，再 `Ctrl+T` | 选择主题（编辑器内） |
+| `Ctrl+K`，再 `Z` | 切换专注模式（Zen Mode） |
 | `Ctrl+D` / `Alt+单击` | 选择下一个匹配 / 添加光标 |
 | `F4` / `F6` | 终端焦点 / 循环切换区域焦点 |
 | `Alt+]` / `Alt+[` | 编辑器跳转到下一个 / 上一个 Git 变更块（`Git: Next Change` / `Git: Previous Change`） |

@@ -894,7 +894,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.sidebarMouse(e, fresh, wheel)
 		return
 	}
-	if y == 1 {
+	if !a.zen && y == 1 {
 		for _, tab := range a.tabs {
 			if tab.contains(x, y) {
 				if tab.Doc != nil {
@@ -937,6 +937,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		return
 	}
 	if a.comparisonMouse(x, y, wheel, fresh, e.Modifiers()) {
+		return
+	}
+	if a.breadcrumbMouse(x, y, fresh) {
 		return
 	}
 	for i, r := range a.rects {

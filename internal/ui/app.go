@@ -90,6 +90,7 @@ type docSyntaxState struct {
 	pendingEdits []gotreesitter.InputEdit
 	needsFull    bool
 	folds        []syntax.FoldRange
+	lastSymbols  []syntax.SymbolCrumb
 	closed       bool
 }
 type completionState struct {
@@ -129,6 +130,7 @@ type App struct {
 	active                                                int
 	split                                                 bool
 	splitRatio                                            float64
+	zen, zenSavedSidebar, zenSavedPanel                   bool
 	sidebar                                               bool
 	sidebarView                                           string
 	activityRect                                          rect
@@ -972,8 +974,8 @@ func (a *App) status() string {
 		mode += " · LSP unavailable"
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.cfg.TabSize))
-	if len(v.Selections) > 1 {
-		position += fmt.Sprintf(" · %d cursors", len(v.Selections))
+	if summary := selectionStatusSummary(v); summary != "" {
+		position += " · " + summary
 	}
 	_, language := config.Language(v.Doc.Path)
 	if language == "" {

@@ -16,7 +16,7 @@ import (
 	"sunbook/internal/text"
 )
 
-func screenRowText(a *App, x0, x1, y int) string {
+func gitScreenRowText(a *App, x0, x1, y int) string {
 	var b strings.Builder
 	for x := x0; x < x1; x++ {
 		ch, _, _ := a.screen.Get(x, y)
@@ -85,7 +85,7 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 		t.Fatalf("modified row 0 gutter = %q fg=%v, want '▎' %v", ch0, st0.GetForeground(), a.colors.info)
 	}
 	// Line number digits stay intact at r.X..r.X+gutter-3.
-	if num := strings.TrimSpace(screenRowText(a, r.X, r.X+gutter-2, r.Y+0)); num != "1" {
+	if num := strings.TrimSpace(gitScreenRowText(a, r.X, r.X+gutter-2, r.Y+0)); num != "1" {
 		t.Fatalf("line number 1 corrupted: %q", num)
 	}
 	// Row 4: added -> green ▎
@@ -187,7 +187,7 @@ func TestInlineGitBlameToggleRenderClippingAndThemes(t *testing.T) {
 	// Off by default.
 	a.draw()
 	r := a.rects[0]
-	if row0 := screenRowText(a, r.X, r.X+r.W, r.Y); strings.Contains(row0, "SunBook Test") {
+	if row0 := gitScreenRowText(a, r.X, r.X+r.W, r.Y); strings.Contains(row0, "SunBook Test") {
 		t.Fatalf("inline blame rendered while disabled: %q", row0)
 	}
 
@@ -199,8 +199,8 @@ func TestInlineGitBlameToggleRenderClippingAndThemes(t *testing.T) {
 	a.view().Set(0, false)
 	a.draw()
 
-	row0 := screenRowText(a, r.X, r.X+r.W, r.Y)
-	row1 := screenRowText(a, r.X, r.X+r.W, r.Y+1)
+	row0 := gitScreenRowText(a, r.X, r.X+r.W, r.Y)
+	row1 := gitScreenRowText(a, r.X, r.X+r.W, r.Y+1)
 	if !strings.Contains(row0, "SunBook Test") || !strings.Contains(row0, "implement blame") {
 		t.Fatalf("expected inline blame virtual text on cursor line 0, got %q", row0)
 	}
@@ -218,7 +218,7 @@ func TestInlineGitBlameToggleRenderClippingAndThemes(t *testing.T) {
 	// Moving cursor to uncommitted line 2 renders "Uncommitted changes".
 	a.view().Set(doc.Buffer.LineStart(2), false)
 	a.draw()
-	row2 := screenRowText(a, r.X, r.X+r.W, r.Y+2)
+	row2 := gitScreenRowText(a, r.X, r.X+r.W, r.Y+2)
 	if !strings.Contains(row2, "Uncommitted changes") {
 		t.Fatalf("expected uncommitted blame text on line 2, got %q", row2)
 	}
@@ -232,7 +232,7 @@ func TestInlineGitBlameToggleRenderClippingAndThemes(t *testing.T) {
 	if borderCh != "│" {
 		t.Fatalf("inline blame overflowed into split border: got %q", borderCh)
 	}
-	leftRow := screenRowText(a, a.rects[0].X, a.rects[0].X+a.rects[0].W, a.rects[0].Y)
+	leftRow := gitScreenRowText(a, a.rects[0].X, a.rects[0].X+a.rects[0].W, a.rects[0].Y)
 	if !strings.Contains(leftRow, "…") {
 		t.Fatalf("expected long blame virtual text to clip with ellipsis in narrow split: %q", leftRow)
 	}
@@ -246,7 +246,7 @@ func TestInlineGitBlameToggleRenderClippingAndThemes(t *testing.T) {
 	// Toggling off hides virtual text immediately.
 	a.execute("git.blame")
 	a.draw()
-	if after := screenRowText(a, a.rects[0].X, a.rects[0].X+a.rects[0].W, a.rects[0].Y); strings.Contains(after, "SunBook Test") {
+	if after := gitScreenRowText(a, a.rects[0].X, a.rects[0].X+a.rects[0].W, a.rects[0].Y); strings.Contains(after, "SunBook Test") {
 		t.Fatalf("inline blame remained visible after toggle off: %q", after)
 	}
 }
