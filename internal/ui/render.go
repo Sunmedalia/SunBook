@@ -11,6 +11,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
@@ -290,8 +291,14 @@ func (a *App) drawEditor(group int) {
 	v := a.views[group]
 	r := a.rects[group]
 	if v == nil || r.W <= 0 || r.H <= 0 {
+		a.editorRows[group] = nil
 		return
 	}
+	if a.cfg.WordWrap == "on" || len(v.Folds.Folds) > 0 {
+		a.drawEditorDisplayMap(group)
+		return
+	}
+	a.editorRows[group] = nil
 	b := v.Doc.Buffer
 	textRight := r.X + r.W - a.editorScrollbarWidth(group)
 	gutter := a.gutter(v)
@@ -430,6 +437,186 @@ func (a *App) drawEditor(group int) {
 		if x >= r.X+gutter && x < textRight && y >= r.Y && y < r.Y+r.H {
 			a.screen.ShowCursor(x, y)
 		}
+	}
+}
+
+func (a *App) drawEditorDisplayMap(group int) {
+	v := a.views[group]
+	r := a.rects[group]
+	b := v.Doc.Buffer
+	textRight := r.X + r.W - a.editorScrollbarWidth(group)
+	gutter := a.gutter(v)
+	wrapWidth := max(1, textRight-r.X-gutter)
+	wrap := a.cfg.WordWrap == "on"
+	left := v.Left
+	if wrap {
+		left = 0
+	}
+	rows := editor.BuildVisibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
+	a.editorRows[group] = rows
+
+	current, currentColByte := b.Position(v.Head())
+	hl := a.highlight[v.Doc]
+	if hl.Version != b.Version {
+		hl.Spans = nil
+	}
+	diags := a.cachedDiagnostics(v.Doc)
+	head := v.Head()
+	windowStart := max(0, head-10001)
+	matchA, matchB := matchingBrackets(b.Slice(windowStart, head+10001), head-windowStart)
+	if matchA >= 0 {
+		matchA, matchB = matchA+windowStart, matchB+windowStart
+	}
+
+	var visible, rowSelections []text.Selection
+	if len(rows) > 0 {
+		first := b.LineStart(rows[0].LogicalRow)
+		last := b.LineEnd(rows[len(rows)-1].LogicalRow)
+		for _, sel := range v.Selections {
+			if lo, hi := sel.Range(); hi >= first && lo <= last {
+				visible = append(visible, sel)
+			}
+		}
+	}
+
+	cursorX, cursorY := -1, -1
+	for dy := 0; dy < r.H; dy++ {
+		y := r.Y + dy
+		if dy >= len(rows) {
+			a.put(r.X, y, gutter, "  ·", a.base.Foreground(a.colors.border))
+			continue
+		}
+		dr := rows[dy]
+		row := dr.LogicalRow
+		lineStyle := a.base
+		if group == a.active && row == current {
+			lineStyle = lineStyle.Background(a.colors.line)
+			a.fill(rect{r.X, y, r.W, 1}, lineStyle)
+		}
+		rowDiagnostics := diags.row(row)
+		if !dr.Continuation {
+			numberStyle := a.muted
+			if row == current && group == a.active {
+				numberStyle = a.accent
+			}
+			a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
+			if rowDiagnostics.marker {
+				glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
+				a.put(r.X+gutter-1, y, 1, glyph, a.base.Foreground(color))
+			} else if dr.FoldedLines > 0 {
+				a.put(r.X+gutter-1, y, 1, "▸", a.accent)
+			}
+		}
+
+		line := b.Line(row)
+		lineOffset := b.LineStart(row)
+		lineEnd := b.LineEnd(row)
+		seg := line[dr.StartByte:dr.EndByte]
+		segOffset := lineOffset + dr.StartByte
+
+		rowSelections = rowSelections[:0]
+		for _, sel := range visible {
+			if lo, hi := sel.Range(); hi >= segOffset && lo <= lineOffset+dr.EndByte {
+				rowSelections = append(rowSelections, sel)
+			}
+		}
+
+		col := 0
+		g := uniseg.NewGraphemes(seg)
+		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > segOffset })
+		for g.Next() {
+			lo, hi := g.Positions()
+			p := segOffset + lo
+			str := g.Str()
+			gw := max(1, g.Width())
+			tab := str == "\t"
+			if tab {
+				gw = a.cfg.TabSize - col%a.cfg.TabSize
+			}
+			screenX := r.X + gutter + col - left
+			style := lineStyle
+			for spanIdx < len(hl.Spans) && hl.Spans[spanIdx].End <= p {
+				spanIdx++
+			}
+			if spanIdx < len(hl.Spans) && hl.Spans[spanIdx].Start <= p {
+				style = hl.Spans[spanIdx].Style
+				if row == current && group == a.active {
+					style = style.Background(a.colors.line)
+				}
+			}
+			if sev := rowDiagnostics.severityAt(p); sev > 0 {
+				style = style.Underline(tcell.UnderlineStyleCurly, a.diagnosticColor(sev))
+			}
+			if p == matchA || p == matchB {
+				style = style.Background(a.colors.selection).Bold(true)
+			}
+			for _, sel := range rowSelections {
+				loSel, z := sel.Range()
+				if p < z && segOffset+hi > loSel {
+					style = style.Background(a.colors.selection)
+				}
+				if sel.Head == p && (group != a.active || a.focus != "editor" || sel.Head != head) {
+					style = style.Reverse(true)
+				}
+			}
+			if tab {
+				for dx := 0; dx < gw; dx++ {
+					xx := screenX + dx
+					if xx >= r.X+gutter && xx < textRight {
+						a.put(xx, y, 1, " ", style)
+					}
+				}
+			} else if screenX >= r.X+gutter && screenX+gw <= textRight {
+				a.put(screenX, y, gw, str, style)
+			}
+			col += gw
+			if screenX >= textRight {
+				break
+			}
+		}
+
+		if dr.FoldedLines > 0 {
+			badge := fmt.Sprintf(" … (%d lines)", dr.FoldedLines)
+			bx := r.X + gutter + col - left
+			if bx >= r.X+gutter && bx < textRight {
+				a.put(bx, y, textRight-bx, badge, a.muted)
+			}
+		}
+
+		if dr.EndByte == len(line) {
+			for _, sel := range rowSelections {
+				loSel, z := sel.Range()
+				if loSel <= lineEnd && z > lineEnd {
+					xx := r.X + gutter + col - left
+					if xx >= r.X+gutter && xx < textRight {
+						a.put(xx, y, 1, " ", a.selected)
+					}
+				}
+				if sel.Head == lineEnd && (len(v.Selections) > 1 || group != a.active) {
+					xx := r.X + gutter + col - left
+					if xx >= r.X+gutter && xx < textRight {
+						a.put(xx, y, 1, " ", a.base.Reverse(true))
+					}
+				}
+			}
+		}
+
+		if row == current && cursorX < 0 {
+			hasNextCont := dy+1 < len(rows) && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
+			inSeg := currentColByte >= dr.StartByte && (currentColByte < dr.EndByte || (!hasNextCont && currentColByte <= dr.EndByte))
+			if inSeg {
+				relCol := text.Column(seg, currentColByte-dr.StartByte, a.cfg.TabSize)
+				cursorX = r.X + gutter + relCol - left
+				cursorY = y
+			}
+		}
+	}
+
+	if a.editorScrollbarWidth(group) > 0 {
+		a.drawContentScrollbar(r, &v.Top, b.LineCount(), "editor", group)
+	}
+	if group == a.active && a.focus == "editor" && a.modal == nil && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y && cursorY < r.Y+r.H {
+		a.screen.ShowCursor(cursorX, cursorY)
 	}
 }
 

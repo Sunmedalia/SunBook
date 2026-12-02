@@ -177,6 +177,7 @@ type View struct {
 	Selections []text.Selection
 	Top, Left  int
 	Preferred  int
+	Folds      FoldSet
 }
 
 func NewView(d *Document) *View {
@@ -275,7 +276,31 @@ func (v *View) Move(dx, dy int, selecting, word bool, tab int) {
 			if goal < 0 {
 				goal = text.Column(b.Line(r), c, tab)
 			}
-			r = max(0, min(r+dy, b.LineCount()-1))
+			if len(v.Folds.Folds) > 0 {
+				steps := dy
+				dir := 1
+				if steps < 0 {
+					steps, dir = -steps, -1
+				}
+				for range steps {
+					next := r + dir
+					if next < 0 {
+						r = 0
+						break
+					}
+					if next >= b.LineCount() {
+						r = b.LineCount() - 1
+						break
+					}
+					if dir > 0 {
+						r = v.Folds.NextVisibleLine(next, b.LineCount())
+					} else {
+						r = v.Folds.PrevVisibleLine(next)
+					}
+				}
+			} else {
+				r = max(0, min(r+dy, b.LineCount()-1))
+			}
 			p = b.LineStart(r) + text.Offset(b.Line(r), goal, tab)
 			if len(v.Selections) == 1 {
 				v.Preferred = goal
@@ -363,5 +388,6 @@ func (v *View) Clamp() {
 	for i, s := range v.Selections {
 		v.Selections[i] = text.Selection{Anchor: b.Snap(s.Anchor), Head: b.Snap(s.Head)}
 	}
+	v.Folds.Clamp(b.LineCount())
 	v.Top = max(0, min(v.Top, v.Doc.Buffer.LineCount()-1))
 }

@@ -243,6 +243,7 @@ type App struct {
 	searchGroupHits                                       []searchGroupHit
 	recentFiles                                           []string
 	rects                                                 [2]rect
+	editorRows                                            [2][]editor.DisplayRow
 	sideRect, panelRect                                   rect
 	tabs                                                  []struct {
 		rect

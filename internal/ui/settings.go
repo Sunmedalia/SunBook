@@ -1,6 +1,9 @@
 package ui
 
-import "sunbook/internal/config"
+import (
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+)
 
 func (a *App) settings() {
 	theme := a.cfg.Theme.Name
@@ -17,6 +20,10 @@ func (a *App) settings() {
 	if a.cfg.ActivityIcons == "unicode" {
 		buttons = "Unicode"
 	}
+	wrap := "Off"
+	if a.cfg.WordWrap == "on" {
+		wrap = "On"
+	}
 	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
@@ -24,7 +31,79 @@ func (a *App) settings() {
 			{Label: "Button & Sidebar Icons…", Detail: buttons, Action: a.chooseActionIcons},
 			{Label: "Plugin Settings…", Detail: "Configure installed plugins", Action: a.configurePlugins},
 			{Label: "Plugins…", Detail: "Install, enable and inspect health", Action: func() { a.showSidebar("Plugins"); a.refreshPlugins() }},
+			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
 		}})
+}
+
+func (a *App) toggleWordWrap() {
+	if a.cfg.WordWrap == "on" {
+		a.cfg.WordWrap = "off"
+	} else {
+		a.cfg.WordWrap = "on"
+		for _, v := range a.views {
+			if v != nil {
+				v.Left = 0
+			}
+		}
+	}
+	a.invalidate()
+	if a.cfg.FilePath != "" {
+		if err := config.SaveWordWrap(a.cfg.FilePath, a.cfg.WordWrap); err != nil {
+			a.notify("Word Wrap " + a.cfg.WordWrap + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Word Wrap: " + a.cfg.WordWrap)
+}
+
+func (a *App) toggleFold() {
+	v := a.view()
+	if v == nil {
+		return
+	}
+	b := v.Doc.Buffer
+	row, _ := b.Position(v.Head())
+	if v.Folds.UnfoldAt(row) {
+		a.invalidate()
+		return
+	}
+	// Prefer innermost AST fold range containing row; fall back to indent folding.
+	var best editor.FoldRegion
+	found := false
+	if st := a.syntaxDocs[v.Doc]; st != nil {
+		for _, f := range st.folds {
+			if f.StartLine <= row && row <= f.EndLine && f.EndLine > f.StartLine {
+				if !found || (f.EndLine-f.StartLine) < (best.EndLine-best.StartLine) {
+					best = editor.FoldRegion{StartLine: f.StartLine, EndLine: f.EndLine}
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		best, found = editor.IndentFoldRange(b, row)
+	}
+	if !found {
+		a.notify("No foldable region at cursor")
+		return
+	}
+	if v.Folds.Fold(best.StartLine, best.EndLine) {
+		if row > best.StartLine {
+			v.Set(b.LineStart(best.StartLine), false)
+		}
+		a.invalidate()
+	}
+}
+
+func (a *App) unfoldAll() {
+	v := a.view()
+	if v == nil {
+		return
+	}
+	if v.Folds.UnfoldAll() {
+		a.invalidate()
+		a.notify("Unfolded all regions")
+	}
 }
 
 func (a *App) chooseFileIcons() {

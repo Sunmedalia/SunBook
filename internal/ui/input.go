@@ -996,8 +996,19 @@ func abs(v int) int {
 func (a *App) offsetAt(group, x, y int) int {
 	v := a.views[group]
 	r := a.rects[group]
-	row := max(0, min(v.Top+y-r.Y, v.Doc.Buffer.LineCount()-1))
 	gutter := a.gutter(v)
+	if rows := a.editorRows[group]; len(rows) > 0 {
+		dy := max(0, min(y-r.Y, len(rows)-1))
+		dr := rows[dy]
+		left := v.Left
+		if a.cfg.WordWrap == "on" {
+			left = 0
+		}
+		col := max(0, x-r.X-gutter+left)
+		line := v.Doc.Buffer.Line(dr.LogicalRow)
+		return v.Doc.Buffer.LineStart(dr.LogicalRow) + editor.DisplayOffsetAtCol(line, dr, col, a.cfg.TabSize)
+	}
+	row := max(0, min(v.Top+y-r.Y, v.Doc.Buffer.LineCount()-1))
 	col := max(0, x-r.X-gutter+v.Left)
 	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)
 }
@@ -1076,6 +1087,7 @@ func (a *App) reveal() {
 	v := a.view()
 	b := v.Doc.Buffer
 	r, c := b.Position(v.Head())
+	v.Folds.UnfoldContaining(r)
 	area := a.rects[a.active]
 	h := max(1, area.H)
 	w := max(4, area.W-a.gutter(v)-a.editorScrollbarWidth(a.active))
@@ -1085,12 +1097,16 @@ func (a *App) reveal() {
 	if r >= v.Top+h {
 		v.Top = r - h + 1
 	}
-	column := text.Column(b.Line(r), c, a.cfg.TabSize)
-	if column < v.Left {
-		v.Left = column
-	}
-	if column >= v.Left+w {
-		v.Left = column - w + 1
+	if a.cfg.WordWrap == "on" {
+		v.Left = 0
+	} else {
+		column := text.Column(b.Line(r), c, a.cfg.TabSize)
+		if column < v.Left {
+			v.Left = column
+		}
+		if column >= v.Left+w {
+			v.Left = column - w + 1
+		}
 	}
 	v.Top = max(0, v.Top)
 	v.Left = max(0, v.Left)

@@ -89,6 +89,13 @@ func SavePluginProxy(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"pluginUseGHProxy": enabled})
 }
 
+func SaveWordWrap(path, mode string) error {
+	if mode != "on" && mode != "off" {
+		return fmt.Errorf("wordWrap must be on or off")
+	}
+	return saveSettings(path, map[string]any{"wordWrap": mode})
+}
+
 // Keep per-plugin configuration outside packages and the general config file.
 // API keys are stored as plaintext in an owner-only file, never in diagnostics.
 func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }
