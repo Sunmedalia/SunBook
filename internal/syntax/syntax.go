@@ -25,6 +25,19 @@ type FoldRange struct {
 	EndLine   int
 }
 
+// ByteRange describes an inclusive-start, exclusive-end UTF-8 byte span.
+type ByteRange struct {
+	Start int
+	End   int
+}
+
+// SymbolCrumb describes one enclosing named AST symbol (such as a type, class,
+// method, or function) for structured editor breadcrumbs.
+type SymbolCrumb struct {
+	Name string
+	Kind string
+}
+
 // Document owns a persistent Tree-sitter syntax tree for one buffer and
 // supports incremental reparsing, viewport range highlighting, and AST fold extraction.
 type Document struct {
@@ -366,6 +379,123 @@ func (d *Document) FoldRanges() []FoldRange {
 	return out
 }
 
+// EnclosingRanges returns strictly expanding AST node byte spans enclosing
+// [startByte, endByte), ordered from innermost to outermost without duplicate spans.
+func (d *Document) EnclosingRanges(startByte, endByte int) []ByteRange {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	nBytes := len(d.source)
+	if startByte < 0 {
+		startByte = 0
+	}
+	if endByte < 0 {
+		endByte = 0
+	}
+	if startByte > nBytes {
+		startByte = nBytes
+	}
+	if endByte > nBytes {
+		endByte = nBytes
+	}
+	if endByte < startByte {
+		startByte, endByte = endByte, startByte
+	}
+	root := d.tree.RootNode()
+	var node *gotreesitter.Node
+	if startByte == endByte {
+		atCur := root.NamedNodeAtByte(uint32(startByte))
+		node = atCur
+		if startByte > 0 {
+			atPrev := root.NamedNodeAtByte(uint32(startByte - 1))
+			if atPrev != nil {
+				if atCur == nil {
+					node = atPrev
+				} else if int(atCur.StartByte()) < startByte && int(atPrev.EndByte()) == startByte &&
+					(atPrev.EndByte()-atPrev.StartByte()) < (atCur.EndByte()-atCur.StartByte()) {
+					node = atPrev
+				}
+			}
+		}
+		if node == nil {
+			node = root.NamedDescendantForByteRange(uint32(startByte), uint32(startByte))
+		}
+	} else {
+		node = root.NamedDescendantForByteRange(uint32(startByte), uint32(endByte))
+	}
+	var out []ByteRange
+	for ; node != nil; node = node.Parent() {
+		s := max(0, min(int(node.StartByte()), nBytes))
+		e := max(0, min(int(node.EndByte()), nBytes))
+		if e <= s || s > startByte || e < endByte {
+			continue
+		}
+		if s == startByte && e == endByte {
+			continue
+		}
+		rng := ByteRange{Start: s, End: e}
+		if len(out) > 0 && out[len(out)-1] == rng {
+			continue
+		}
+		out = append(out, rng)
+	}
+	return out
+}
+
+// InnerRange returns the largest named AST child strictly contained inside
+// [startByte, endByte), used when shrinking a selection without prior expand history.
+func (d *Document) InnerRange(startByte, endByte int) (ByteRange, bool) {
+	if d == nil {
+		return ByteRange{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return ByteRange{}, false
+	}
+	nBytes := len(d.source)
+	startByte = max(0, min(startByte, nBytes))
+	endByte = max(0, min(endByte, nBytes))
+	if endByte <= startByte {
+		return ByteRange{}, false
+	}
+	node := d.tree.RootNode().NamedDescendantForByteRange(uint32(startByte), uint32(endByte))
+	for node != nil {
+		var best *gotreesitter.Node
+		bestLen := -1
+		var same *gotreesitter.Node
+		for i := 0; i < node.NamedChildCount(); i++ {
+			ch := node.NamedChild(i)
+			if ch == nil {
+				continue
+			}
+			s := max(0, min(int(ch.StartByte()), nBytes))
+			e := max(0, min(int(ch.EndByte()), nBytes))
+			if e <= s || s < startByte || e > endByte {
+				continue
+			}
+			if s == startByte && e == endByte {
+				same = ch
+				continue
+			}
+			if e-s > bestLen {
+				bestLen = e - s
+				best = ch
+			}
+		}
+		if best != nil {
+			return ByteRange{Start: max(0, min(int(best.StartByte()), nBytes)), End: max(0, min(int(best.EndByte()), nBytes))}, true
+		}
+		node = same
+	}
+	return ByteRange{}, false
+}
+
 func isFoldableNode(kind string) bool {
 	switch kind {
 	case "block", "statement_block", "compound_statement",
@@ -379,6 +509,258 @@ func isFoldableNode(kind string) bool {
 		return true
 	}
 	return false
+}
+
+// EnclosingSymbols returns the chain of enclosing named AST symbols from
+// outermost to innermost containing byteOffset (0-indexed UTF-8 byte offset).
+func (d *Document) EnclosingSymbols(byteOffset int) []SymbolCrumb {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	if byteOffset < 0 {
+		byteOffset = 0
+	}
+	if byteOffset > len(d.source) {
+		byteOffset = len(d.source)
+	}
+	root := d.tree.RootNode()
+	pos := uint32(byteOffset)
+	if pos >= root.EndByte() && root.EndByte() > root.StartByte() {
+		pos = root.EndByte() - 1
+	}
+	var chain []SymbolCrumb
+	cur := root
+	for cur != nil {
+		if crumb, ok := symbolCrumbForNode(cur, d.lang, d.source); ok {
+			chain = append(chain, crumb)
+		}
+		var next *gotreesitter.Node
+		count := cur.ChildCount()
+		for i := 0; i < count; i++ {
+			ch := cur.Child(i)
+			if ch == nil {
+				continue
+			}
+			if pos >= ch.StartByte() && pos < ch.EndByte() {
+				next = ch
+				break
+			}
+			if next == nil && pos == ch.EndByte() && ch.EndByte() > ch.StartByte() && ch.IsNamed() {
+				next = ch
+			}
+		}
+		cur = next
+	}
+	return chain
+}
+
+func symbolCrumbForNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (SymbolCrumb, bool) {
+	if n == nil {
+		return SymbolCrumb{}, false
+	}
+	kind := n.Type(lang)
+	switch kind {
+	case "function_declaration", "generator_function_declaration", "function_item":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name + "()", Kind: "func"}, true
+		}
+	case "method_declaration":
+		name := cleanSymbolName(nodeFieldText(n, "name", lang, source))
+		if name == "" {
+			return SymbolCrumb{}, false
+		}
+		if recv := extractGoReceiverType(n.ChildByFieldName("receiver", lang), lang, source); recv != "" {
+			return SymbolCrumb{Name: recv + "." + name + "()", Kind: "method"}, true
+		}
+		return SymbolCrumb{Name: name + "()", Kind: "method"}, true
+	case "method_definition":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name + "()", Kind: "method"}, true
+		}
+	case "function_definition":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name + "()", Kind: "func"}, true
+		}
+		if decl := n.ChildByFieldName("declarator", lang); decl != nil {
+			if name := cleanSymbolName(extractCDeclaratorName(decl, lang, source)); name != "" {
+				return SymbolCrumb{Name: name + "()", Kind: "func"}, true
+			}
+		}
+	case "type_spec":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			symKind := "type"
+			if tn := n.ChildByFieldName("type", lang); tn != nil {
+				switch tn.Type(lang) {
+				case "struct_type":
+					symKind = "struct"
+				case "interface_type":
+					symKind = "interface"
+				}
+			}
+			return SymbolCrumb{Name: name, Kind: symKind}, true
+		}
+	case "class_definition", "class_declaration":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "class"}, true
+		}
+	case "struct_item", "struct_specifier":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "struct"}, true
+		}
+	case "interface_declaration":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "interface"}, true
+		}
+	case "enum_item", "enum_declaration", "enum_specifier":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "enum"}, true
+		}
+	case "union_specifier":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "union"}, true
+		}
+	case "trait_item":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "trait"}, true
+		}
+	case "type_alias_declaration":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "type"}, true
+		}
+	case "mod_item", "module", "internal_module", "namespace_declaration":
+		if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+			return SymbolCrumb{Name: name, Kind: "module"}, true
+		}
+	case "impl_item":
+		ty := cleanSymbolName(nodeFieldText(n, "type", lang, source))
+		tr := cleanSymbolName(nodeFieldText(n, "trait", lang, source))
+		if ty != "" {
+			if tr != "" {
+				return SymbolCrumb{Name: "impl " + tr + " for " + ty, Kind: "impl"}, true
+			}
+			return SymbolCrumb{Name: "impl " + ty, Kind: "impl"}, true
+		}
+	case "variable_declarator":
+		val := n.ChildByFieldName("value", lang)
+		if val != nil {
+			vk := val.Type(lang)
+			if vk == "arrow_function" || vk == "function_expression" || vk == "function" {
+				if name := cleanSymbolName(nodeFieldText(n, "name", lang, source)); name != "" {
+					return SymbolCrumb{Name: name + "()", Kind: "func"}, true
+				}
+			}
+		}
+	case "pair":
+		keyNode := n.ChildByFieldName("key", lang)
+		if keyNode == nil && n.NamedChildCount() > 0 {
+			keyNode = n.NamedChild(0)
+		}
+		if keyNode != nil {
+			name := cleanSymbolName(strings.Trim(keyNode.Text(source), `"'`))
+			if name != "" {
+				if val := n.ChildByFieldName("value", lang); val != nil {
+					vk := val.Type(lang)
+					if vk == "arrow_function" || vk == "function_expression" || vk == "function" {
+						return SymbolCrumb{Name: name + "()", Kind: "method"}, true
+					}
+				}
+				return SymbolCrumb{Name: name, Kind: "key"}, true
+			}
+		}
+	case "block_mapping_pair":
+		if key := n.ChildByFieldName("key", lang); key != nil {
+			if name := cleanSymbolName(strings.Trim(key.Text(source), `"'`)); name != "" {
+				return SymbolCrumb{Name: name, Kind: "key"}, true
+			}
+		}
+	case "table", "table_array_element":
+		if n.NamedChildCount() > 0 {
+			if name := cleanSymbolName(strings.Trim(n.NamedChild(0).Text(source), `"'`)); name != "" {
+				return SymbolCrumb{Name: name, Kind: "section"}, true
+			}
+		}
+	}
+	return SymbolCrumb{}, false
+}
+
+func nodeFieldText(n *gotreesitter.Node, field string, lang *gotreesitter.Language, source []byte) string {
+	if child := n.ChildByFieldName(field, lang); child != nil {
+		return child.Text(source)
+	}
+	if field == "name" {
+		count := n.NamedChildCount()
+		for i := 0; i < count; i++ {
+			ch := n.NamedChild(i)
+			if ch == nil {
+				continue
+			}
+			switch ch.Type(lang) {
+			case "identifier", "type_identifier", "field_identifier", "property_identifier", "word":
+				return ch.Text(source)
+			}
+		}
+	}
+	return ""
+}
+
+func extractGoReceiverType(recv *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
+	if recv == nil {
+		return ""
+	}
+	var walk func(*gotreesitter.Node) string
+	walk = func(n *gotreesitter.Node) string {
+		if n == nil {
+			return ""
+		}
+		if n.Type(lang) == "type_identifier" {
+			return cleanSymbolName(n.Text(source))
+		}
+		count := n.NamedChildCount()
+		for i := 0; i < count; i++ {
+			if got := walk(n.NamedChild(i)); got != "" {
+				return got
+			}
+		}
+		return ""
+	}
+	return walk(recv)
+}
+
+func extractCDeclaratorName(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
+	if n == nil {
+		return ""
+	}
+	if n.Type(lang) == "identifier" {
+		return n.Text(source)
+	}
+	if inner := n.ChildByFieldName("declarator", lang); inner != nil {
+		if got := extractCDeclaratorName(inner, lang, source); got != "" {
+			return got
+		}
+	}
+	count := n.NamedChildCount()
+	for i := 0; i < count; i++ {
+		if got := extractCDeclaratorName(n.NamedChild(i), lang, source); got != "" {
+			return got
+		}
+	}
+	return ""
+}
+
+func cleanSymbolName(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if len(s) > 48 {
+		s = s[:48]
+	}
+	return s
 }
 
 // captureToken maps Tree-sitter capture names onto Chroma TokenTypes so all

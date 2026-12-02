@@ -25,6 +25,8 @@ func newOverlayCompositor() overlayCompositor {
 	return overlayCompositor{
 		builtin: []Layer{
 			completionOverlay{},
+			signatureFloatOverlay{},
+			hoverFloatOverlay{},
 			modalOverlay{},
 			terminalMenuOverlay{},
 		},
@@ -85,6 +87,14 @@ func (c *overlayCompositor) HandleTopMouse(a *App, x, y int, fresh bool, wheel i
 	}
 	if a.terminalMenu != nil {
 		return (terminalMenuOverlay{}).HandleMouse(a, x, y, fresh, wheel)
+	}
+	if a.modal == nil {
+		if (hoverFloatOverlay{}).Active(a) && (hoverFloatOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
+			return true
+		}
+		if (signatureFloatOverlay{}).Active(a) && (signatureFloatOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
+			return true
+		}
 	}
 	return false
 }

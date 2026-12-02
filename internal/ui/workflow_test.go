@@ -29,7 +29,7 @@ func selectExplorerEntry(t *testing.T, a *App, path string) {
 	t.Fatalf("explorer entry not found: %s (tree=%+v)", path, a.tree)
 }
 
-func screenRowText(a *App, r rect, dy int) string {
+func workflowScreenRowText(a *App, r rect, dy int) string {
 	var sb strings.Builder
 	y := r.Y + dy
 	for x := r.X; x < r.X+r.W; x++ {
@@ -403,7 +403,7 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 	}
 	previewText := ""
 	for dy := 0; dy < m.Preview.Rect.H; dy++ {
-		previewText += screenRowText(a, m.Preview.Rect, dy) + "\n"
+		previewText += workflowScreenRowText(a, m.Preview.Rect, dy) + "\n"
 	}
 	if !strings.Contains(previewText, "SecondFunc") || !strings.Contains(previewText, "▸") {
 		t.Fatalf("preview pane did not render target line with marker:\n%s", previewText)

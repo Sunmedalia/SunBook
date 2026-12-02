@@ -67,6 +67,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 		delete(a.diagnosticCache, d)
 		delete(a.fileStates, d)
 		delete(a.highlightPending, d)
+		a.onGitDocumentClosed(d)
 		d.Path = updated
 		if st := a.syntaxDocs[d]; st != nil {
 			st.needsFull = true
@@ -75,6 +76,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 		}
 		a.scheduleHighlight(d)
 		a.startLanguage(d)
+		a.onGitDocumentActivated(d)
 	}
 	for i, recent := range a.recentFiles {
 		if updated, ok := remapSubpath(recent, oldPath, newPath, isDir); ok {

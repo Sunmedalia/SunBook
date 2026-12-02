@@ -50,51 +50,68 @@ func (a *App) fill(r rect, style tcell.Style) {
 }
 func (a *App) layout() {
 	w, h := a.screen.Size()
+	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
 	rail := 0
-	if w >= 40 {
+	if !a.zen && w >= 40 {
 		rail = 5
 	}
-	a.activityRect = rect{0, 1, rail, max(0, h-3)}
+	topChrome := 1
+	bottomChrome := 2
+	if zenEditor {
+		topChrome = 0
+		bottomChrome = 1
+	}
+	a.activityRect = rect{0, topChrome, rail, max(0, h-topChrome-bottomChrome)}
 	side := 0
 	if a.sidebar && w >= 60 {
 		side = min(a.sidebarWidth, w/3)
 	}
-	a.sideRect = rect{rail, 1, side, max(0, h-3)}
+	a.sideRect = rect{rail, topChrome, side, max(0, h-topChrome-bottomChrome)}
 	start := rail
 	if side > 0 {
 		start += side + 1
 	}
 	width := max(0, w-start)
 	bottom := max(3, h-2)
+	if zenEditor {
+		bottom = max(1, h-1)
+	}
 	a.panelRect = rect{}
 	a.panelDivider = rect{}
 	if a.panelVisible && h >= 14 {
 		if a.panelDock == "right" && width >= 64 {
 			pw := max(28, min(a.panelWidth, width-31))
 			width -= pw + 1
-			a.panelRect = rect{start + width + 1, 2, pw, h - 4}
-			a.panelDivider = rect{start + width, 1, 1, h - 3}
+			a.panelRect = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
+			a.panelDivider = rect{start + width, topChrome, 1, max(0, h-topChrome-bottomChrome)}
 		} else {
 			ph := max(3, min(a.panelHeight, h-9))
-			a.panelRect = rect{start, h - 2 - ph, width, ph}
+			a.panelRect = rect{start, h - bottomChrome - ph, width, ph}
 			bottom = a.panelRect.Y - 1
 			a.panelDivider = rect{start, bottom, width, 1}
 		}
 	}
-	a.editorArea = rect{start, 1, width, max(0, bottom-1)}
-	height := max(0, bottom-3)
-	a.rects[0] = rect{start, 3, width, height}
+	a.editorArea = rect{start, topChrome, width, max(0, bottom-topChrome)}
+	editorTop := 3
+	if zenEditor {
+		editorTop = 0
+		if a.split && width >= 30 {
+			editorTop = 1
+		}
+	}
+	height := max(0, bottom-editorTop)
+	a.rects[0] = rect{start, editorTop, width, height}
 	a.rects[1] = rect{}
 	if a.split && width >= 30 {
 		left := max(12, min(width-13, int(float64(width)*a.splitRatio)))
 		a.rects[0].W = left
-		a.rects[1] = rect{start + left + 1, 3, width - left - 1, height}
+		a.rects[1] = rect{start + left + 1, editorTop, width - left - 1, height}
 	}
 	if p := a.pluginPreview(); p != nil {
 		left := max(1, min(width-2, int(float64(width)*a.splitRatio)))
 		a.rects = [2]rect{}
-		a.rects[a.active] = rect{start, 3, left, height}
-		p.Rect = rect{start + left + 1, 4, max(0, width-left-1), max(0, height-1)}
+		a.rects[a.active] = rect{start, 3, left, max(0, bottom-3)}
+		p.Rect = rect{start + left + 1, 4, max(0, width-left-1), max(0, bottom-4)}
 	} else if a.rects[1].W == 0 {
 		a.active = 0
 	}
@@ -111,6 +128,7 @@ func (a *App) draw() {
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
 	a.buttons = nil
+	a.tabs = nil
 	a.scrollbars = nil
 	a.treeFilterRect = rect{}
 	a.searchInputRect = rect{}
@@ -141,33 +159,32 @@ func (a *App) draw() {
 		a.screen.Show()
 		return
 	}
-	a.fill(rect{0, 0, w, 1}, a.chrome)
-	a.drawToolbar()
-	a.drawActivityBar()
+	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
+	if !a.zen {
+		a.fill(rect{0, 0, w, 1}, a.chrome)
+		a.drawToolbar()
+		a.drawActivityBar()
+	}
 	if a.sideRect.W > 0 {
 		a.drawSidebar()
-		for y := 1; y < h-2; y++ {
+		for y := a.sideRect.Y; y < a.sideRect.Y+a.sideRect.H; y++ {
 			a.put(a.sideRect.X+a.sideRect.W, y, 1, "│", a.base.Foreground(a.colors.border))
 		}
 	}
 	start := a.editorArea.X
-	a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
-	a.drawTabs(start, a.editorArea.W)
+	if !zenEditor {
+		a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
+		a.drawTabs(start, a.editorArea.W)
+	}
 	if a.comparing() {
 		a.drawComparison()
 	} else if a.pluginPreview() != nil {
 		a.drawPluginSplit()
 	} else {
-		path := a.view().Doc.Path
-		if path == "" {
-			path = "Untitled — Ctrl+S to save"
-		} else if rel, e := filepath.Rel(a.root, path); e == nil {
-			path = rel
-		}
-		a.put(start+1, 2, a.editorArea.W-2, path, a.muted)
+		a.drawBreadcrumbs()
 		a.drawEditor(0)
 		if a.split && a.rects[1].W > 0 {
-			for y := 3; y < a.rects[1].Y+a.rects[1].H; y++ {
+			for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
 				a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
 			}
 			a.drawEditor(1)
@@ -186,36 +203,38 @@ func (a *App) draw() {
 		a.drawPanel()
 	}
 	a.drawTabDrop()
-	hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
-	switch a.focus {
-	case "plugins":
-		hint = "Enter Actions · i Install plugin · r Refresh · Esc Editor"
-	case "git":
-		hint = "Enter Diff/Fold · ←/→ Fold · s Stage · u Unstage · c Message · b Branches · / Filter"
-	case "gitMessage":
-		hint = "Enter Commit staged · Ctrl+J New line · Tab Filter · Ctrl+U Clear · Esc File list"
-	case "gitFilter":
-		hint = "Type to filter changes · Enter File list · Esc Clear filter"
+	if !zenEditor {
+		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
+		switch a.focus {
+		case "plugins":
+			hint = "Enter Actions · i Install plugin · r Refresh · Esc Editor"
+		case "git":
+			hint = "Enter Diff/Fold · ←/→ Fold · s Stage · u Unstage · c Message · b Branches · / Filter"
+		case "gitMessage":
+			hint = "Enter Commit staged · Ctrl+J New line · Tab Filter · Ctrl+U Clear · Esc File list"
+		case "gitFilter":
+			hint = "Type to filter changes · Enter File list · Esc Clear filter"
+		}
+		if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
+			hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
+		}
+		if a.focus == "markdown" {
+			hint = "Live preview · a Format · v Source/Read · Tab Editor · Esc Close"
+		}
+		if a.focus == "gitLog" {
+			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
+		}
+		if a.hoverHint != "" {
+			hint = a.hoverHint
+		}
+		style := a.muted
+		if a.message != "" && time.Now().Before(a.messageUntil) {
+			hint = a.message
+			style = a.accent
+		}
+		a.fill(rect{0, h - 2, w, 1}, a.base)
+		a.put(1, h-2, w-2, hint, style)
 	}
-	if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
-		hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
-	}
-	if a.focus == "markdown" {
-		hint = "Live preview · a Format · v Source/Read · Tab Editor · Esc Close"
-	}
-	if a.focus == "gitLog" {
-		hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
-	}
-	if a.hoverHint != "" {
-		hint = a.hoverHint
-	}
-	style := a.muted
-	if a.message != "" && time.Now().Before(a.messageUntil) {
-		hint = a.message
-		style = a.accent
-	}
-	a.fill(rect{0, h - 2, w, 1}, a.base)
-	a.put(1, h-2, w-2, hint, style)
 	a.drawStatus(w, h-1)
 	a.overlays.Render(a)
 	a.screen.Show()
@@ -266,6 +285,7 @@ func (a *App) drawTree() {
 		}
 		a.put(r.X+1, r.Y+3, r.W-2, label, a.muted)
 	}
+	gitBadges := a.explorerGitBadges()
 	for i := 0; i < available && i+a.treeTop < len(a.tree); i++ {
 		idx := i + a.treeTop
 		e := a.tree[idx]
@@ -294,7 +314,11 @@ func (a *App) drawTree() {
 		a.put(x, r.Y+3+i, max(0, min(2, end-x)), prefix, style.Foreground(a.colors.muted))
 		x += 2
 		x += a.drawFileIcon(x, r.Y+3+i, end-x, e.Path, e.Dir, a.expanded[e.Path], style)
-		a.put(x, r.Y+3+i, end-x, fitLabel(e.Name, end-x), style)
+		rowStyle, nameEnd := style, end
+		if badge, ok := a.explorerGitBadgeFor(e, gitBadges); ok {
+			rowStyle, nameEnd = a.drawExplorerGitBadge(x, r.Y+3+i, end, e, style, badge)
+		}
+		a.put(x, r.Y+3+i, max(0, nameEnd-x), fitLabel(e.Name, max(0, nameEnd-x)), rowStyle)
 	}
 	a.sidebarScroll(rect{r.X, r.Y + 3, r.W, max(0, r.H-3)}, a.treeTop, len(a.tree))
 }
@@ -319,6 +343,11 @@ func (a *App) drawEditor(group int) {
 		hl.Spans = nil
 	}
 	diags := a.cachedDiagnostics(v.Doc)
+	gutterDiff := a.editorGitGutter(v.Doc)
+	blameText := ""
+	if group == a.active {
+		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
+	}
 	head := v.Head()
 	// The bracket search is limited to 10000 steps, so a window that wide
 	// on each side gives the same answer without copying the document.
@@ -338,6 +367,8 @@ func (a *App) drawEditor(group int) {
 			}
 		}
 	}
+	scope := a.activeIndentScope(group)
+	tabSize := a.indentTabSize()
 	for dy := 0; dy < r.H; dy++ {
 		row := v.Top + dy
 		y := r.Y + dy
@@ -350,15 +381,14 @@ func (a *App) drawEditor(group int) {
 			lineStyle = lineStyle.Background(a.colors.line)
 			a.fill(rect{r.X, y, r.W, 1}, lineStyle)
 		}
-		numberStyle := a.muted
-		if row == current && group == a.active {
-			numberStyle = a.accent
-		}
+		numberStyle := a.lineNumberStyle(group, row == current, lineStyle)
 		a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
 		rowDiagnostics := diags.row(row)
 		if rowDiagnostics.marker {
 			glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
-			a.put(r.X+gutter-1, y, 1, glyph, a.base.Foreground(color))
+			a.put(r.X+gutter-1, y, 1, glyph, lineStyle.Foreground(color))
+		} else {
+			a.drawGitGutterMarker(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 		}
 		line := b.Line(row)
 		offset := b.LineStart(row)
@@ -370,6 +400,7 @@ func (a *App) drawEditor(group int) {
 			}
 		}
 		col := 0
+		inLeadingWS := true
 		g := uniseg.NewGraphemes(line)
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > offset })
 		for g.Next() {
@@ -379,7 +410,10 @@ func (a *App) drawEditor(group int) {
 			gw := max(1, g.Width())
 			tab := str == "\t"
 			if tab {
-				gw = a.cfg.TabSize - col%a.cfg.TabSize
+				gw = tabSize - col%tabSize
+			}
+			if str != " " && str != "\t" {
+				inLeadingWS = false
 			}
 			screenX := r.X + gutter + col - v.Left
 			style := lineStyle
@@ -411,16 +445,31 @@ func (a *App) drawEditor(group int) {
 				for dx := 0; dx < gw; dx++ {
 					xx := screenX + dx
 					if xx >= r.X+gutter && xx < textRight {
-						a.put(xx, y, 1, " ", style)
+						ch := " "
+						cellStyle := style
+						if inLeadingWS && (col+dx)%tabSize == 0 {
+							ch = indentGuideGlyph
+							cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col+dx))
+						}
+						a.put(xx, y, 1, ch, cellStyle)
 					}
 				}
 			} else if screenX >= r.X+gutter && screenX+gw <= textRight {
-				a.put(screenX, y, gw, str, style)
+				ch := str
+				cellStyle := style
+				if inLeadingWS && str == " " && col%tabSize == 0 {
+					ch = indentGuideGlyph
+					cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col))
+				}
+				a.put(screenX, y, gw, ch, cellStyle)
 			}
 			col += gw
 			if screenX >= textRight {
 				break
 			}
+		}
+		if inLeadingWS {
+			a.drawBlankIndentGuides(b, row, y, r.X, gutter, v.Left, textRight, col, lineStyle, scope)
 		}
 		for _, sel := range rowSelections {
 			loSel, z := sel.Range()
@@ -435,6 +484,11 @@ func (a *App) drawEditor(group int) {
 				if xx >= r.X+gutter && xx < textRight {
 					a.put(xx, y, 1, " ", a.base.Reverse(true))
 				}
+			}
+		}
+		if group == a.active && row == current {
+			if !a.drawInlineDiagnostic(r, y, gutter, col, v.Left, textRight, lineStyle, diags, row) && blameText != "" {
+				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
 			}
 		}
 	}
@@ -472,6 +526,11 @@ func (a *App) drawEditorDisplayMap(group int) {
 		hl.Spans = nil
 	}
 	diags := a.cachedDiagnostics(v.Doc)
+	gutterDiff := a.editorGitGutter(v.Doc)
+	blameText := ""
+	if group == a.active {
+		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
+	}
 	head := v.Head()
 	windowStart := max(0, head-10001)
 	matchA, matchB := matchingBrackets(b.Slice(windowStart, head+10001), head-windowStart)
@@ -490,6 +549,8 @@ func (a *App) drawEditorDisplayMap(group int) {
 		}
 	}
 
+	scope := a.activeIndentScope(group)
+	tabSize := a.indentTabSize()
 	cursorX, cursorY := -1, -1
 	for dy := 0; dy < r.H; dy++ {
 		y := r.Y + dy
@@ -506,17 +567,28 @@ func (a *App) drawEditorDisplayMap(group int) {
 		}
 		rowDiagnostics := diags.row(row)
 		if !dr.Continuation {
-			numberStyle := a.muted
-			if row == current && group == a.active {
-				numberStyle = a.accent
-			}
+			numberStyle := a.lineNumberStyle(group, row == current, lineStyle)
 			a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
 			if rowDiagnostics.marker {
 				glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
-				a.put(r.X+gutter-1, y, 1, glyph, a.base.Foreground(color))
+				a.put(r.X+gutter-1, y, 1, glyph, lineStyle.Foreground(color))
 			} else if dr.FoldedLines > 0 {
-				a.put(r.X+gutter-1, y, 1, "▸", a.accent)
+				a.put(r.X+gutter-1, y, 1, "▸", lineStyle.Foreground(a.accent.GetForeground()))
+			} else {
+				a.drawGitGutterMarker(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 			}
+		} else {
+			contX := r.X + max(0, gutter-3)
+			contStyle := lineStyle.Foreground(a.colors.border)
+			if a.split && group != a.active {
+				contStyle = a.lineNumberStyle(group, false, lineStyle)
+			} else if row == current && group == a.active {
+				contStyle = lineStyle.Foreground(a.colors.muted)
+			} else if a.usesTerminalPalette() {
+				contStyle = lineStyle.Foreground(a.colors.border).Dim(true)
+			}
+			a.put(contX, y, 1, "↪", contStyle)
+			a.drawGitGutterContinuation(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 		}
 
 		line := b.Line(row)
@@ -533,6 +605,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 		}
 
 		col := 0
+		inLeadingWS := !dr.Continuation && dr.StartByte == 0
 		g := uniseg.NewGraphemes(seg)
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > segOffset })
 		for g.Next() {
@@ -542,7 +615,10 @@ func (a *App) drawEditorDisplayMap(group int) {
 			gw := max(1, g.Width())
 			tab := str == "\t"
 			if tab {
-				gw = a.cfg.TabSize - col%a.cfg.TabSize
+				gw = tabSize - col%tabSize
+			}
+			if str != " " && str != "\t" {
+				inLeadingWS = false
 			}
 			screenX := r.X + gutter + col - left
 			style := lineStyle
@@ -574,23 +650,46 @@ func (a *App) drawEditorDisplayMap(group int) {
 				for dx := 0; dx < gw; dx++ {
 					xx := screenX + dx
 					if xx >= r.X+gutter && xx < textRight {
-						a.put(xx, y, 1, " ", style)
+						ch := " "
+						cellStyle := style
+						if inLeadingWS && (col+dx)%tabSize == 0 {
+							ch = indentGuideGlyph
+							cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col+dx))
+						}
+						a.put(xx, y, 1, ch, cellStyle)
 					}
 				}
 			} else if screenX >= r.X+gutter && screenX+gw <= textRight {
-				a.put(screenX, y, gw, str, style)
+				ch := str
+				cellStyle := style
+				if inLeadingWS && str == " " && col%tabSize == 0 {
+					ch = indentGuideGlyph
+					cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col))
+				}
+				a.put(screenX, y, gw, ch, cellStyle)
 			}
 			col += gw
 			if screenX >= textRight {
 				break
 			}
 		}
+		if inLeadingWS && dr.EndByte == len(line) {
+			a.drawBlankIndentGuides(b, row, y, r.X, gutter, left, textRight, col, lineStyle, scope)
+		}
 
 		if dr.FoldedLines > 0 {
-			badge := fmt.Sprintf(" … (%d lines)", dr.FoldedLines)
+			badge := fmt.Sprintf(" … (%d lines) ", dr.FoldedLines)
 			bx := r.X + gutter + col - left
+			if col > 0 {
+				bx++
+			}
 			if bx >= r.X+gutter && bx < textRight {
-				a.put(bx, y, textRight-bx, badge, a.muted)
+				pillStyle := a.base.Background(a.colors.raised).Foreground(a.colors.muted)
+				if a.usesTerminalPalette() {
+					pillStyle = a.muted.Reverse(true)
+				}
+				label := fitLabel(badge, textRight-bx)
+				a.put(bx, y, text.Width(label, 4), label, pillStyle)
 			}
 		}
 
@@ -608,6 +707,11 @@ func (a *App) drawEditorDisplayMap(group int) {
 					if xx >= r.X+gutter && xx < textRight {
 						a.put(xx, y, 1, " ", a.base.Reverse(true))
 					}
+				}
+			}
+			if group == a.active && row == current && dr.FoldedLines == 0 {
+				if !a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row) && blameText != "" {
+					a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
 				}
 			}
 		}
@@ -889,6 +993,63 @@ func (a *App) drawProblems() {
 		}
 	}
 }
+func (a *App) completionKindIcon(kind int) (string, tcell.Color) {
+	switch kind {
+	case 1: // Text
+		return "T", a.colors.muted
+	case 2: // Method
+		return "M", a.accent.GetForeground()
+	case 3: // Function
+		return "ƒ", a.accent.GetForeground()
+	case 4: // Constructor
+		return "ƒ", a.colors.warning
+	case 5: // Field
+		return "f", a.colors.folder
+	case 6: // Variable
+		return "v", a.colors.folder
+	case 7: // Class
+		return "C", a.colors.warning
+	case 8: // Interface
+		return "I", a.colors.info
+	case 9: // Module
+		return "m", a.colors.warning
+	case 10: // Property
+		return "p", a.colors.folder
+	case 11: // Unit
+		return "u", a.colors.muted
+	case 12: // Value
+		return "V", a.colors.success
+	case 13: // Enum
+		return "E", a.colors.warning
+	case 14: // Keyword
+		return "K", a.colors.danger
+	case 15: // Snippet
+		return "s", a.colors.success
+	case 16: // Color
+		return "◆", a.colors.info
+	case 17: // File
+		return "F", a.colors.muted
+	case 18: // Reference
+		return "R", a.colors.info
+	case 19: // Folder
+		return "D", a.colors.folder
+	case 20: // EnumMember
+		return "e", a.colors.success
+	case 21: // Constant
+		return "c", a.colors.warning
+	case 22: // Struct
+		return "S", a.colors.warning
+	case 23: // Event
+		return "E", a.colors.danger
+	case 24: // Operator
+		return "O", a.colors.info
+	case 25: // TypeParameter
+		return "P", a.colors.info
+	default:
+		return "·", a.colors.muted
+	}
+}
+
 func (a *App) drawCompletion() {
 	c := a.completion
 	if c == nil || len(c.Items) == 0 {
@@ -896,24 +1057,131 @@ func (a *App) drawCompletion() {
 	}
 	v := a.view()
 	r := a.rects[a.active]
-	row, col := v.Doc.Buffer.Position(v.Head())
-	width := max(1, min(60, r.W-2))
-	height := min(8, len(c.Items))
-	x := min(r.X+a.gutter(v)+text.Column(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)-v.Left, r.X+r.W-width)
-	x = max(r.X, x)
-	y := r.Y + row - v.Top + 1
-	if y+height > r.Y+r.H {
-		y = max(1, y-height-1)
+	w, h := a.screen.Size()
+	if w < 6 || h < 4 || r.W <= 0 || r.H <= 0 {
+		return
 	}
-	top := max(0, c.Selected-height+1)
-	for i := 0; i < height; i++ {
-		it := c.Items[top+i]
-		style := a.chrome
-		if top+i == c.Selected {
-			style = a.selected
+	row, col := v.Doc.Buffer.Position(v.Head())
+	cursorX := r.X + a.gutter(v) + text.Column(v.Doc.Buffer.Line(row), col, a.cfg.TabSize) - v.Left
+	cursorY := r.Y + row - v.Top
+	if rows := a.editorRows[a.active]; len(rows) > 0 {
+		left := v.Left
+		if a.cfg.WordWrap == "on" {
+			left = 0
 		}
-		a.fill(rect{x, y + i, width, 1}, style)
-		a.put(x+1, y+i, width-2, it.Label+"  "+it.Detail, style)
+		line := v.Doc.Buffer.Line(row)
+		for dy, dr := range rows {
+			if dr.LogicalRow != row {
+				continue
+			}
+			hasNextCont := dy+1 < len(rows) && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
+			if col >= dr.StartByte && (col < dr.EndByte || (!hasNextCont && col <= dr.EndByte)) {
+				cursorX = r.X + a.gutter(v) + text.Column(line[dr.StartByte:dr.EndByte], col-dr.StartByte, a.cfg.TabSize) - left
+				cursorY = r.Y + dy
+				break
+			}
+		}
+	}
+
+	visibleRows := min(8, len(c.Items), max(1, h-4))
+	boxH := visibleRows + 2
+	sel := max(0, min(c.Selected, len(c.Items)-1))
+	top := max(0, sel-visibleRows+1)
+
+	maxW := min(64, max(4, w-2))
+	minW := min(28, maxW)
+	needW := minW
+	for i := 0; i < visibleRows && top+i < len(c.Items); i++ {
+		it := c.Items[top+i]
+		wItem := 6 + text.Width(it.Label, 4) // borders + left/right pad + icon + space
+		if it.Detail != "" {
+			wItem += 2 + text.Width(it.Detail, 4)
+		}
+		if wItem > needW {
+			needW = wItem
+		}
+	}
+	width := max(4, min(needW, maxW))
+
+	x := max(0, min(cursorX, w-width-1))
+	if x+width > w {
+		x = max(0, w-width)
+	}
+	y := cursorY + 1
+	maxBottom := h - 1
+	if !a.zen {
+		maxBottom = h - 2
+	}
+	if y+boxH > maxBottom {
+		above := cursorY - boxH
+		if above >= 1 {
+			y = above
+		} else {
+			y = max(0, maxBottom-boxH)
+		}
+	}
+
+	if !a.usesTerminalPalette() {
+		sw := min(width, max(0, w-(x+1)))
+		sh := min(boxH, max(0, h-1-(y+1)))
+		if sw > 0 && sh > 0 {
+			a.fill(rect{x + 1, y + 1, sw, sh}, a.base.Background(a.colors.shadow))
+		}
+	}
+	a.fill(rect{x, y, width, boxH}, a.chrome)
+	border := a.chrome.Foreground(a.colors.border)
+	a.put(x, y, width, "╭"+strings.Repeat("─", max(0, width-2))+"╮", border)
+	a.put(x, y+boxH-1, width, "╰"+strings.Repeat("─", max(0, width-2))+"╯", border)
+	for rowY := y + 1; rowY < y+boxH-1; rowY++ {
+		a.put(x, rowY, 1, "│", border)
+		a.put(x+width-1, rowY, 1, "│", border)
+	}
+	if len(c.Items) > 1 && width >= 14 {
+		counter := fmt.Sprintf(" %d/%d ", sel+1, len(c.Items))
+		cw := text.Width(counter, 4)
+		if cw < width-4 {
+			a.put(x+width-2-cw, y+boxH-1, cw, counter, a.chrome.Foreground(a.colors.muted))
+		}
+	}
+
+	innerX := x + 1
+	innerW := width - 2
+	for i := 0; i < visibleRows && top+i < len(c.Items); i++ {
+		idx := top + i
+		it := c.Items[idx]
+		rowY := y + 1 + i
+		style := a.chrome
+		if idx == sel {
+			style = a.selected
+			a.fill(rect{innerX, rowY, innerW, 1}, style)
+		}
+		if innerW < 6 {
+			a.put(innerX, rowY, innerW, fitLabel(it.Label, innerW), style)
+			continue
+		}
+		icon, iconColor := a.completionKindIcon(it.Kind)
+		a.put(innerX+1, rowY, 1, icon, style.Foreground(iconColor).Bold(idx == sel))
+		labelX := innerX + 3
+		availW := innerW - 4
+		labelW := availW
+		if it.Detail != "" && availW >= 10 {
+			labelNeed := text.Width(it.Label, 4)
+			minLabel := min(labelNeed, max(8, availW/2))
+			maxDetail := max(0, availW-minLabel-2)
+			detailW := min(maxDetail, text.Width(it.Detail, 4))
+			if detailW >= 3 {
+				detailText := fitLabel(it.Detail, detailW)
+				actualDetailW := text.Width(detailText, 4)
+				detailX := innerX + innerW - 1 - actualDetailW
+				a.put(detailX, rowY, actualDetailW, detailText, style.Foreground(a.colors.muted))
+				labelW = max(0, detailX-labelX-2)
+			}
+		}
+		labelStyle := style
+		if idx == sel {
+			labelStyle = labelStyle.Bold(true)
+		}
+		a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)
 	}
 }
 func (a *App) drawModal() {

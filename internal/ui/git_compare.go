@@ -18,6 +18,7 @@ type comparisonRow struct {
 	Old, New             string
 	OldNumber, NewNumber int
 	Removed, Added       bool
+	OldDiff, NewDiff     []byteSpan
 }
 type gitComparison struct {
 	Pair               gitservice.Comparison
@@ -159,6 +160,7 @@ func newGitComparison(pair gitservice.Comparison) *gitComparison {
 	}
 	flush()
 	appendEqualUntil(len(old), len(new))
+	populateComparisonWordDiffs(c.Rows)
 	if len(c.Changes) > 0 {
 		c.Top = max(0, c.Changes[0]-3)
 	}
@@ -225,7 +227,11 @@ func (a *App) drawComparison() {
 			if number > 0 {
 				offset = c.LineOffsets[pane][number-1]
 			}
-			a.drawComparisonLine(pr.X+gutter, y, contentWidth-gutter, line, offset, c.Left[pane], c.Highlights[pane], style)
+			wordDiff := row.OldDiff
+			if pane == 1 {
+				wordDiff = row.NewDiff
+			}
+			a.drawComparisonLineWithDiffs(pr.X+gutter, y, contentWidth-gutter, line, offset, c.Left[pane], c.Highlights[pane], wordDiff, color, style)
 		}
 		a.drawContentScrollbar(pr, &c.Top, len(c.Rows), "diff", pane)
 	}
@@ -234,15 +240,19 @@ func (a *App) drawComparison() {
 	}
 }
 func (a *App) drawComparisonLine(x, y, width int, line string, offset, left int, spans []tokenSpan, base tcell.Style) {
+	a.drawComparisonLineWithDiffs(x, y, width, line, offset, left, spans, nil, tcell.ColorDefault, base)
+}
+func (a *App) drawComparisonLineWithDiffs(x, y, width int, line string, offset, left int, spans []tokenSpan, wordDiff []byteSpan, changeColor tcell.Color, base tcell.Style) {
 	if width <= 0 {
 		return
 	}
-	if len(spans) == 0 {
+	if len(spans) == 0 && len(wordDiff) == 0 {
 		line = expandTabs(line, a.cfg.TabSize)
 		a.put(x, y, width, line[text.Offset(line, left, a.cfg.TabSize):], base)
 		return
 	}
 	span := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
+	wIdx := 0
 	column := 0
 	g := uniseg.NewGraphemes(line)
 	for g.Next() {
@@ -256,6 +266,12 @@ func (a *App) drawComparisonLine(x, y, width int, line string, offset, left int,
 			// Syntax controls text color and attributes; the comparison owns the
 			// red/green row background, including spaces and tabs.
 			style = spans[span].Style.Background(base.GetBackground())
+		}
+		for wIdx < len(wordDiff) && wordDiff[wIdx].End <= lo {
+			wIdx++
+		}
+		if wIdx < len(wordDiff) && wordDiff[wIdx].Start <= lo {
+			style = a.comparisonWordDiffStyle(style, changeColor)
 		}
 		w := max(1, g.Width())
 		start := column - left

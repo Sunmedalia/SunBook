@@ -454,6 +454,7 @@ func (a *App) typeInput(s string) {
 	} else if len(edits) == 0 {
 		v.Selections = after
 	}
+	a.handleSignatureAfterType(s)
 }
 func (a *App) cycleFocus() {
 	if a.focus == "editor" || a.focus == "diff" {
@@ -526,6 +527,7 @@ func terminalKey(e *tcell.EventKey) uv.Key {
 func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
+	a.clearLSPFloats()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil
@@ -920,7 +922,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.sidebarMouse(e, fresh, wheel)
 		return
 	}
-	if y == 1 {
+	if !a.zen && y == 1 {
 		for _, tab := range a.tabs {
 			if tab.contains(x, y) {
 				if tab.Doc != nil {
@@ -963,6 +965,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		return
 	}
 	if a.comparisonMouse(x, y, wheel, fresh, e.Modifiers()) {
+		return
+	}
+	if a.breadcrumbMouse(x, y, fresh) {
 		return
 	}
 	for i, r := range a.rects {
