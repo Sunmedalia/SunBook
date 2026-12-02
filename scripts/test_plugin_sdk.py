@@ -102,6 +102,41 @@ class PluginSDKTests(unittest.TestCase):
             plugin.dispatch("execute", {"command": "test"})
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
+    def test_terminal_action_requires_capability_and_valid_payload(self):
+        plugin = sdk.Plugin({"send": lambda doc: {"terminal": {"text": "echo hi", "focus": True}}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "send"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["terminal.write.v1"]})
+        got = plugin.dispatch("execute", {
+            "command": "send",
+            "terminals": [{"id": 2, "active": True, "agent": "claude", "agentName": "Claude Code"}],
+        })
+        self.assertEqual(got["terminal"]["text"], "echo hi")
+        self.assertEqual(plugin.terminals[0]["agent"], "claude")
+        # Terminals list resets per invocation.
+        plugin.dispatch("execute", {"command": "send"})
+        self.assertEqual(plugin.terminals, [])
+        for bad in (
+            {"text": ""},
+            {"text": "bad\0text"},
+            {"text": "x" * (256 * 1024 + 1)},
+            {"text": "ok", "terminalId": -1},
+            {"text": "ok", "targetMode": "bogus"},
+            {"text": "ok", "submit": "yes"},
+            "not-an-object",
+        ):
+            plugin.commands["send"] = lambda doc, b=bad: {"terminal": b}
+            with self.assertRaises(sdk.PluginError):
+                plugin.dispatch("execute", {"command": "send"})
+        plugin.commands["send"] = lambda doc: {"terminal": {"text": "ok"}, "edits": [{"start": 0, "end": 0, "text": "x"}]}
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "send"})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "send", "terminals": "bad"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
     def test_vendored_example_sdk_matches(self):
         canonical = (ROOT / "sdk/python/sunbook_plugin.py").read_bytes()
         for vendored in (ROOT / "examples").glob("*/sunbook_plugin.py"):

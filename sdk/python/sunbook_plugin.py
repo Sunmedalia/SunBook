@@ -10,6 +10,7 @@ import sys
 
 API_VERSION = 1
 MAX_MESSAGE = 4 * 1024 * 1024
+MAX_TERMINAL_TEXT = 256 * 1024
 
 
 class PluginError(Exception):
@@ -32,6 +33,7 @@ class Plugin:
         self.initialized = False
         self.capabilities = set()
         self.settings = {}
+        self.terminals = []
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -51,7 +53,11 @@ class Plugin:
             settings = params.get("settings", {})
             if not isinstance(settings, dict):
                 raise PluginError("settings must be an object", -32602)
+            terminals = params.get("terminals", [])
+            if not isinstance(terminals, list) or any(not isinstance(item, dict) for item in terminals):
+                raise PluginError("terminals must be an array of objects", -32602)
             self.settings = dict(settings)
+            self.terminals = [dict(item) for item in terminals]
             result = self.commands[command](params.get("document"))
             if not isinstance(result, dict):
                 raise PluginError("Command must return a result object")
@@ -78,6 +84,34 @@ class Plugin:
                         or len(preview["text"].encode("utf-8")) > 1024 * 1024
                         or "\0" in preview["text"]):
                     raise PluginError("preview must contain Markdown text up to 1 MiB without NUL")
+            if "terminal" in result:
+                terminal = result["terminal"]
+                if "terminal.write.v1" not in self.capabilities:
+                    raise PluginError("Update SunBook to a version that supports sending text to terminals.")
+                if result.get("edits") or result.get("preview") is not None:
+                    raise PluginError("Terminal actions cannot be combined with document edits or previews")
+                if not isinstance(terminal, dict):
+                    raise PluginError("terminal must be an object")
+                text = terminal.get("text")
+                if (not isinstance(text, str) or not text
+                        or len(text.encode("utf-8")) > MAX_TERMINAL_TEXT
+                        or "\0" in text):
+                    raise PluginError("terminal.text must be non-empty UTF-8 text up to 256 KiB without NUL")
+                agent_text = terminal.get("agentText")
+                if agent_text is not None and (not isinstance(agent_text, str)
+                                               or len(agent_text.encode("utf-8")) > MAX_TERMINAL_TEXT
+                                               or "\0" in agent_text):
+                    raise PluginError("terminal.agentText must be UTF-8 text up to 256 KiB without NUL")
+                terminal_id = terminal.get("terminalId", 0)
+                if type(terminal_id) is not int or terminal_id < 0:
+                    raise PluginError("terminal.terminalId must be a non-negative integer")
+                for flag in ("submit", "focus", "chooseTarget", "startIfNeeded"):
+                    if flag in terminal and type(terminal[flag]) is not bool:
+                        raise PluginError(f"terminal.{flag} must be a boolean")
+                if "bracketedPaste" in terminal and terminal["bracketedPaste"] is not None and type(terminal["bracketedPaste"]) is not bool:
+                    raise PluginError("terminal.bracketedPaste must be a boolean")
+                if terminal.get("targetMode", "") not in ("", "auto", "agent", "shell"):
+                    raise PluginError("terminal.targetMode must be auto, agent or shell")
             return result
         raise PluginError("Unknown method", -32601)
 

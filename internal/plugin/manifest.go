@@ -21,6 +21,7 @@ const MaxMessage = 4 * 1024 * 1024
 const ReadDocument = "document.read"
 const EditDocument = "document.edit"
 const Network = "network"
+const WriteTerminal = "terminal.write"
 
 type Command struct {
 	ID           string `json:"id"`
@@ -139,7 +140,7 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	permissions := map[string]bool{}
 	for _, p := range m.Permissions {
-		if p != ReadDocument && p != EditDocument && p != Network {
+		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal {
 			return entry, fmt.Errorf("unknown permission %q", p)
 		}
 		if m.IsWasm() && p == Network {

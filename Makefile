@@ -18,6 +18,7 @@ smoke: build
 	python3 scripts/smoke_tui.py ./sunbook
 	python3 scripts/smoke_markdown_plugin.py ./sunbook
 	python3 scripts/smoke_ai_explain_plugin.py ./sunbook
+	python3 scripts/smoke_send_to_terminal_plugin.py ./sunbook
 
 bench:
 	go test ./internal/text ./internal/ui ./internal/editor -run '^$$' -bench 'Benchmark(EditLargeDocument|EditMaterializedSnapshot|DiagnosticRendering|MultiCursorRendering|SyntaxHighlight|ExplorerFilterTyping|QuickOpenTyping|TerminalOutput|DiskChecks|MetadataDiskChecks|MultiCursorTyping|ScatteredEditHistory|TypingLargeFile|BuiltinSearch)$$' -benchmem -count=5

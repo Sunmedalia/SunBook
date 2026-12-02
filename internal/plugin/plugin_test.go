@@ -163,6 +163,28 @@ func TestPluginHelper(t *testing.T) {
 				if mode == "static-edits" {
 					result = Result{Preview: preview, Edits: []Edit{{Start: 0, End: 0, Text: "unsafe"}}}
 				}
+			case "terminal-echo":
+				var inv Invocation
+				_ = json.Unmarshal(req.Params, &inv)
+				msg := fmt.Sprintf("terminals=%d", len(inv.Terminals))
+				if len(inv.Terminals) > 0 {
+					msg += ":" + inv.Terminals[0].Agent
+				}
+				result = Result{Message: msg, Terminal: &TerminalAction{TerminalID: 1, Text: "echo hi", AgentText: "```go\nhi\n```", Focus: true, TargetMode: "auto"}}
+			case "terminal-only-count":
+				var inv Invocation
+				_ = json.Unmarshal(req.Params, &inv)
+				result = Result{Message: fmt.Sprintf("terminals=%d", len(inv.Terminals))}
+			case "terminal-bad-mode":
+				result = Result{Terminal: &TerminalAction{Text: "hi", TargetMode: "bogus"}}
+			case "terminal-empty":
+				result = Result{Terminal: &TerminalAction{Text: ""}}
+			case "terminal-nul":
+				result = Result{Terminal: &TerminalAction{Text: "a\x00b"}}
+			case "terminal-large":
+				result = Result{Terminal: &TerminalAction{Text: strings.Repeat("x", MaxTerminalText+1)}}
+			case "terminal-with-edits":
+				result = Result{Terminal: &TerminalAction{Text: "hi"}, Edits: []Edit{{Start: 0, End: 0, Text: "x"}}}
 			case "log-flood":
 				fmt.Fprint(os.Stderr, strings.Repeat("x", 2*1024*1024))
 				result = Result{Message: "should be rejected"}

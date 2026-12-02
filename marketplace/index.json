@@ -4,35 +4,46 @@
     {
       "id": "ai-explain",
       "name": "AI Explain",
-      "version": "1.3.1",
+      "version": "1.3.2",
       "description": "Explain code with AI in a read-only split beside the original source. Supports local and relayed chat completion services.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.1.zip",
-      "sha256": "75b44deb518787bca0b469a25a71eaf7ea44733d0e2268ad23e35d0b284312c1"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.2.zip",
+      "sha256": "41b39d8523125167c974d7533b71ed809bd3416af2020d52c91acbcce5f8bb48"
     },
     {
       "id": "markdown-tools",
       "name": "Markdown Tools",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "description": "Live Markdown preview beside the editable source, explicit formatting, contents and tasks.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.3.zip",
-      "sha256": "824cc083cbed41581ca8234e02a3c6a816a9d89d0f3fa6a9aa6f2123222b4a37"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.4.zip",
+      "sha256": "e71a87fe1472acadcf877e2c514fe923df56def5a1b4aa8bd0fce684e379ef97"
+    },
+    {
+      "id": "send-to-terminal",
+      "name": "Send to Terminal",
+      "version": "1.0.0",
+      "description": "Send selected file content or code context to a SunBook terminal, or directly into a running AI agent's input box.",
+      "author": "Sunmedalia",
+      "repository": "https://github.com/Sunmedalia/SunBook-plugins",
+      "runtime": "Python 3.9+ (python3)",
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.0.0.zip",
+      "sha256": "fd89e9ab99665476b468556508df7fd37d38c02ac62926bf27a990a5be289c6f"
     },
     {
       "id": "text-tools",
       "name": "Text Tools",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "description": "Count words and uppercase selections, including Unicode text.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.3.zip",
-      "sha256": "21883d035a2b710e7dc36831b0f7016f4eee627d936faa5b0addc7e53a86d40e"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.4.zip",
+      "sha256": "728bca6643e46b0ccbab9b0c995f2b64734d06610217ffad4e1d8685ff7247b1"
     }
   ]
 }

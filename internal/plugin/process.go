@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 )
 
+const MaxTerminalText = 256 * 1024
+
 type Position struct {
 	Anchor int `json:"anchor"`
 	Head   int `json:"head"`
@@ -28,23 +30,79 @@ type Document struct {
 	Text       string     `json:"text"`
 	Selections []Position `json:"selections"`
 }
+type TerminalInfo struct {
+	ID             int    `json:"id"`
+	Active         bool   `json:"active"`
+	Exited         bool   `json:"exited"`
+	Shell          string `json:"shell,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Foreground     string `json:"foreground,omitempty"`
+	Agent          string `json:"agent,omitempty"`
+	AgentName      string `json:"agentName,omitempty"`
+	BracketedPaste bool   `json:"bracketedPaste,omitempty"`
+	AltScreen      bool   `json:"altScreen,omitempty"`
+}
 type Invocation struct {
-	Command  string         `json:"command"`
-	Settings map[string]any `json:"settings,omitempty"`
-	Document *Document      `json:"document,omitempty"`
+	Command   string         `json:"command"`
+	Settings  map[string]any `json:"settings,omitempty"`
+	Document  *Document      `json:"document,omitempty"`
+	Terminals []TerminalInfo `json:"terminals,omitempty"`
 }
 type Edit struct {
 	Start int    `json:"start"`
 	End   int    `json:"end"`
 	Text  string `json:"text"`
 }
+type TerminalAction struct {
+	TerminalID     int    `json:"terminalId,omitempty"`
+	Text           string `json:"text"`
+	AgentText      string `json:"agentText,omitempty"`
+	Submit         bool   `json:"submit,omitempty"`
+	Focus          bool   `json:"focus,omitempty"`
+	BracketedPaste *bool  `json:"bracketedPaste,omitempty"`
+	ChooseTarget   bool   `json:"chooseTarget,omitempty"`
+	StartIfNeeded  bool   `json:"startIfNeeded,omitempty"`
+	TargetMode     string `json:"targetMode,omitempty"`
+}
+
+func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		TerminalID     int     `json:"terminalId"`
+		Text           *string `json:"text"`
+		AgentText      string  `json:"agentText"`
+		Submit         bool    `json:"submit"`
+		Focus          bool    `json:"focus"`
+		BracketedPaste *bool   `json:"bracketedPaste"`
+		ChooseTarget   bool    `json:"chooseTarget"`
+		StartIfNeeded  bool    `json:"startIfNeeded"`
+		TargetMode     string  `json:"targetMode"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if fields.Text == nil {
+		return errors.New("terminal action requires text")
+	}
+	t.TerminalID = fields.TerminalID
+	t.Text = *fields.Text
+	t.AgentText = fields.AgentText
+	t.Submit = fields.Submit
+	t.Focus = fields.Focus
+	t.BracketedPaste = fields.BracketedPaste
+	t.ChooseTarget = fields.ChooseTarget
+	t.StartIfNeeded = fields.StartIfNeeded
+	t.TargetMode = fields.TargetMode
+	return nil
+}
+
 type Result struct {
-	Pending bool     `json:"pending,omitempty"`
-	Title   string   `json:"title,omitempty"`
-	Message string   `json:"message,omitempty"`
-	Body    string   `json:"body,omitempty"`
-	Edits   []Edit   `json:"edits,omitempty"`
-	Preview *Preview `json:"preview,omitempty"`
+	Pending  bool            `json:"pending,omitempty"`
+	Title    string          `json:"title,omitempty"`
+	Message  string          `json:"message,omitempty"`
+	Body     string          `json:"body,omitempty"`
+	Edits    []Edit          `json:"edits,omitempty"`
+	Preview  *Preview        `json:"preview,omitempty"`
+	Terminal *TerminalAction `json:"terminal,omitempty"`
 }
 type Preview struct {
 	Kind string `json:"kind"`

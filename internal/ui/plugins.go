@@ -160,7 +160,12 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	}
 	a.choose("Enable "+status.Entry.Manifest.Name+"?", []item{{Label: "Enable trusted local plugin", Detail: "starts a separate process", Action: func() { a.setPluginEnabled(status, true) }}, {Label: "Cancel"}})
 	a.modal.AutoHeight = true
-	a.modal.Body = []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription(), status.Entry.Manifest.Description, "Package changes require review. Enable trusted code only."}
+	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription()}
+	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
+		body = append(body, "Terminal: can inspect running terminal sessions and send input to them")
+	}
+	body = append(body, status.Entry.Manifest.Description, "Package changes require review. Enable trusted code only.")
+	a.modal.Body = body
 }
 func (a *App) setPluginEnabled(status plugin.Status, enabled bool) {
 	prefs := a.pluginPreferences()
@@ -244,10 +249,18 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		a.notify(settingsErr.Error())
 		return
 	}
+	var termSnaps []pluginTerminalSnapshot
+	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
+		termSnaps = a.snapshotTerminalsForPlugin()
+	}
 	a.notify("Running " + status.Entry.Manifest.Name + "…")
 	started = true
 	go func() {
-		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc, Settings: values})
+		var terminals []plugin.TerminalInfo
+		if len(termSnaps) > 0 {
+			terminals = inspectPluginTerminals(termSnaps)
+		}
+		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc, Settings: values, Terminals: terminals})
 		var changes []text.Edit
 		if err == nil && len(result.Edits) > 0 {
 			changes, err = validatePluginEdits(doc.Text, result.Edits)
@@ -338,6 +351,10 @@ func (a *App) showLastPluginResult() {
 			return
 		}
 		a.openPluginSplit(out)
+		return
+	}
+	if result.Terminal != nil {
+		a.executePluginTerminalAction(out)
 		return
 	}
 	if len(changes) > 0 {
