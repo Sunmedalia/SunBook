@@ -10,9 +10,33 @@ import (
 	"time"
 )
 
+const MaxOSC52Bytes = 100 * 1024
+
 type Clipboard struct {
 	mu   sync.Mutex
 	Text string
+}
+
+// CanOSC52 reports whether s fits within a conservative terminal OSC 52 limit.
+func CanOSC52(s string) bool { return len(s) > 0 && len(s) <= MaxOSC52Bytes }
+
+// PreferOSC52 reports whether terminal OSC 52 should be emitted alongside or
+// instead of local desktop clipboard utilities (e.g. inside an SSH session or
+// when no desktop clipboard helper is available).
+func PreferOSC52() bool {
+	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
+		return true
+	}
+	_, write := commands()
+	return len(write) == 0
+}
+
+// SetInternal records s in the process-local clipboard without invoking any
+// external helper.
+func (c *Clipboard) SetInternal(s string) {
+	c.mu.Lock()
+	c.Text = s
+	c.mu.Unlock()
 }
 
 func commands() (read, write []string) {
@@ -27,6 +51,9 @@ func commands() (read, write []string) {
 	if os.Getenv("DISPLAY") != "" {
 		if _, e := exec.LookPath("xclip"); e == nil {
 			return []string{"xclip", "-selection", "clipboard", "-o"}, []string{"xclip", "-selection", "clipboard"}
+		}
+		if _, e := exec.LookPath("xsel"); e == nil {
+			return []string{"xsel", "--clipboard", "--output"}, []string{"xsel", "--clipboard", "--input"}
 		}
 	}
 	return nil, nil

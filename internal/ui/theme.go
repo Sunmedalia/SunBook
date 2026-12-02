@@ -11,9 +11,9 @@ import (
 // Surfaces follow the configured background/foreground so custom themes retain
 // the same hierarchy as the default SunBook night workbench.
 type palette struct {
-	border, raised, hover, inset, line, selection tcell.Color
-	muted, disabled, folder, success, danger      tcell.Color
-	shadow, onAccent                              tcell.Color
+	border, raised, hover, inset, line, selection   tcell.Color
+	muted, disabled, folder, success, warning, info tcell.Color
+	danger, shadow, onAccent                        tcell.Color
 }
 
 func mix(a, b tcell.Color, percent int32) tcell.Color {
@@ -48,22 +48,22 @@ func (a *App) initTheme() {
 		border: mix(bg, fg, 18), raised: mix(bg, fg, 13), hover: mix(bg, fg, 23),
 		inset: mix(bg, tcell.ColorBlack, 18), line: mix(bg, fg, 4),
 		selection: mix(bg, accent, 24), muted: mix(bg, fg, 64), disabled: mix(bg, fg, 36),
-		folder: tcell.GetColor("#8ABEB7"), success: tcell.GetColor("#9BC99A"), danger: tcell.GetColor("#E79A95"),
+		folder: tcell.GetColor("#8ABEB7"), success: tcell.GetColor("#9BC99A"), warning: tcell.GetColor("#E5C07B"), info: tcell.GetColor("#7AA2F7"), danger: tcell.GetColor("#E79A95"),
 		shadow: mix(bg, tcell.ColorBlack, 40), onAccent: tcell.GetColor("#161E2B"),
 	}
 	switch a.cfg.Theme.Name {
 	case "tokyo-night":
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.GetColor("#7dcfff"), tcell.GetColor("#9ece6a"), tcell.GetColor("#f7768e")
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.GetColor("#7dcfff"), tcell.GetColor("#9ece6a"), tcell.GetColor("#e0af68"), tcell.GetColor("#7aa2f7"), tcell.GetColor("#f7768e")
 	case "dracula":
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.GetColor("#8be9fd"), tcell.GetColor("#50fa7b"), tcell.GetColor("#ff5555")
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.GetColor("#8be9fd"), tcell.GetColor("#50fa7b"), tcell.GetColor("#f1fa8c"), tcell.GetColor("#8be9fd"), tcell.GetColor("#ff5555")
 	case "nord":
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.GetColor("#81a1c1"), tcell.GetColor("#a3be8c"), tcell.GetColor("#bf616a")
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.GetColor("#81a1c1"), tcell.GetColor("#a3be8c"), tcell.GetColor("#ebcb8b"), tcell.GetColor("#88c0d0"), tcell.GetColor("#bf616a")
 	case "gruvbox-dark":
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.GetColor("#83a598"), tcell.GetColor("#b8bb26"), tcell.GetColor("#fb4934")
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.GetColor("#83a598"), tcell.GetColor("#b8bb26"), tcell.GetColor("#fabd2f"), tcell.GetColor("#83a598"), tcell.GetColor("#fb4934")
 	}
 	if lightBackground(bg) {
 		a.colors.inset = mix(bg, fg, 4)
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.GetColor("#0969da"), tcell.GetColor("#1a7f37"), tcell.GetColor("#cf222e")
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.GetColor("#0969da"), tcell.GetColor("#1a7f37"), tcell.GetColor("#9a6700"), tcell.GetColor("#0969da"), tcell.GetColor("#cf222e")
 	}
 	r, g, b := accent.RGB()
 	if r*299+g*587+b*114 < 145000 {
@@ -76,7 +76,7 @@ func (a *App) initTheme() {
 	if a.usesTerminalPalette() {
 		a.base = a.base.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault)
 		a.colors.muted, a.colors.disabled, a.colors.border = tcell.ColorGray, tcell.ColorGray, tcell.ColorGray
-		a.colors.folder, a.colors.success, a.colors.danger = tcell.ColorBlue, tcell.ColorGreen, tcell.ColorRed
+		a.colors.folder, a.colors.success, a.colors.warning, a.colors.info, a.colors.danger = tcell.ColorBlue, tcell.ColorGreen, tcell.ColorYellow, tcell.ColorBlue, tcell.ColorRed
 		a.colors.onAccent = tcell.ColorDefault
 		a.muted = a.base.Foreground(a.colors.muted)
 		a.accent = a.base.Foreground(tcell.ColorBlue)

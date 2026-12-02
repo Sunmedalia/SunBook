@@ -347,7 +347,8 @@ func (a *App) drawEditor(group int) {
 		a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
 		rowDiagnostics := diags.row(row)
 		if rowDiagnostics.marker {
-			a.put(r.X+gutter-1, y, 1, "!", a.base.Foreground(a.colors.danger))
+			glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
+			a.put(r.X+gutter-1, y, 1, glyph, a.base.Foreground(color))
 		}
 		line := b.Line(row)
 		offset := b.LineStart(row)
@@ -381,11 +382,8 @@ func (a *App) drawEditor(group int) {
 					style = style.Background(a.colors.line)
 				}
 			}
-			for _, diag := range rowDiagnostics.spans {
-				if p >= diag.start && p < diag.end {
-					style = style.Underline(true)
-					break
-				}
+			if sev := rowDiagnostics.severityAt(p); sev > 0 {
+				style = style.Underline(tcell.UnderlineStyleCurly, a.diagnosticColor(sev))
 			}
 			if p == matchA || p == matchB {
 				style = style.Background(a.colors.selection).Bold(true)
@@ -686,7 +684,19 @@ func (a *App) drawProblems() {
 			style = a.selected
 			a.fill(rect{r.X, r.Y + i, r.W, 1}, style)
 		}
-		a.put(r.X+1, r.Y+i, r.W-2, items[idx].Label, style)
+		label := items[idx].Label
+		if strings.HasPrefix(label, "error  ") {
+			a.put(r.X+1, r.Y+i, min(5, r.W-2), "error", style.Foreground(a.colors.danger))
+			a.put(r.X+6, r.Y+i, r.W-7, label[5:], style)
+		} else if strings.HasPrefix(label, "warning  ") {
+			a.put(r.X+1, r.Y+i, min(7, r.W-2), "warning", style.Foreground(a.colors.warning))
+			a.put(r.X+8, r.Y+i, r.W-9, label[7:], style)
+		} else if strings.HasPrefix(label, "info  ") {
+			a.put(r.X+1, r.Y+i, min(4, r.W-2), "info", style.Foreground(a.colors.info))
+			a.put(r.X+5, r.Y+i, r.W-6, label[4:], style)
+		} else {
+			a.put(r.X+1, r.Y+i, r.W-2, label, style)
+		}
 	}
 }
 func (a *App) drawCompletion() {

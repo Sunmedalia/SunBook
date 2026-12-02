@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
@@ -372,18 +373,45 @@ func (a *App) saveAll() {
 	}
 	next(0)
 }
-func (a *App) copy() {
-	s := a.view().SelectedText()
+func (a *App) writeClipboard(s string, cut bool) {
+	a.clipboard.SetInternal(s)
+	oscSent := false
+	if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+		a.screen.SetClipboard([]byte(s))
+		oscSent = true
+	}
 	go func() {
 		ok := a.clipboard.Write(s)
 		a.post(func() {
+			sent := oscSent
+			if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+				a.screen.SetClipboard([]byte(s))
+				sent = true
+			}
 			if ok {
-				a.notify("Copied")
+				if !cut {
+					a.notify("Copied")
+				}
+				return
+			}
+			if sent {
+				if cut {
+					a.notify("Cut (terminal clipboard)")
+				} else {
+					a.notify("Copied (terminal clipboard)")
+				}
+				return
+			}
+			if cut {
+				a.notify("Cut to internal clipboard")
 			} else {
 				a.notify("Copied to internal clipboard (system clipboard unavailable)")
 			}
 		})
 	}()
+}
+func (a *App) copy() {
+	a.writeClipboard(a.view().SelectedText(), false)
 }
 func (a *App) cut() {
 	v := a.view()
@@ -403,14 +431,7 @@ func (a *App) cut() {
 	if v.ReplaceRanges(ranges, "") {
 		a.changed(v.Doc)
 	}
-	go func() {
-		ok := a.clipboard.Write(s)
-		a.post(func() {
-			if !ok {
-				a.notify("Cut to internal clipboard")
-			}
-		})
-	}()
+	a.writeClipboard(s, true)
 }
 func (a *App) readClipboard() {
 	// Clipboard commands are bounded but may block on a desktop service.
