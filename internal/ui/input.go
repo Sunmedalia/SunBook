@@ -441,6 +441,7 @@ func (a *App) typeInput(s string) {
 	} else if len(edits) == 0 {
 		v.Selections = after
 	}
+	a.handleSignatureAfterType(s)
 }
 func (a *App) cycleFocus() {
 	if a.focus == "editor" || a.focus == "diff" {
@@ -513,6 +514,7 @@ func terminalKey(e *tcell.EventKey) uv.Key {
 func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
+	a.clearLSPFloats()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil

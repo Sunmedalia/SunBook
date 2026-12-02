@@ -25,6 +25,12 @@ type FoldRange struct {
 	EndLine   int
 }
 
+// ByteRange describes an inclusive-start, exclusive-end UTF-8 byte span.
+type ByteRange struct {
+	Start int
+	End   int
+}
+
 // Document owns a persistent Tree-sitter syntax tree for one buffer and
 // supports incremental reparsing, viewport range highlighting, and AST fold extraction.
 type Document struct {
@@ -364,6 +370,123 @@ func (d *Document) FoldRanges() []FoldRange {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartLine < out[j].StartLine })
 	return out
+}
+
+// EnclosingRanges returns strictly expanding AST node byte spans enclosing
+// [startByte, endByte), ordered from innermost to outermost without duplicate spans.
+func (d *Document) EnclosingRanges(startByte, endByte int) []ByteRange {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	nBytes := len(d.source)
+	if startByte < 0 {
+		startByte = 0
+	}
+	if endByte < 0 {
+		endByte = 0
+	}
+	if startByte > nBytes {
+		startByte = nBytes
+	}
+	if endByte > nBytes {
+		endByte = nBytes
+	}
+	if endByte < startByte {
+		startByte, endByte = endByte, startByte
+	}
+	root := d.tree.RootNode()
+	var node *gotreesitter.Node
+	if startByte == endByte {
+		atCur := root.NamedNodeAtByte(uint32(startByte))
+		node = atCur
+		if startByte > 0 {
+			atPrev := root.NamedNodeAtByte(uint32(startByte - 1))
+			if atPrev != nil {
+				if atCur == nil {
+					node = atPrev
+				} else if int(atCur.StartByte()) < startByte && int(atPrev.EndByte()) == startByte &&
+					(atPrev.EndByte()-atPrev.StartByte()) < (atCur.EndByte()-atCur.StartByte()) {
+					node = atPrev
+				}
+			}
+		}
+		if node == nil {
+			node = root.NamedDescendantForByteRange(uint32(startByte), uint32(startByte))
+		}
+	} else {
+		node = root.NamedDescendantForByteRange(uint32(startByte), uint32(endByte))
+	}
+	var out []ByteRange
+	for ; node != nil; node = node.Parent() {
+		s := max(0, min(int(node.StartByte()), nBytes))
+		e := max(0, min(int(node.EndByte()), nBytes))
+		if e <= s || s > startByte || e < endByte {
+			continue
+		}
+		if s == startByte && e == endByte {
+			continue
+		}
+		rng := ByteRange{Start: s, End: e}
+		if len(out) > 0 && out[len(out)-1] == rng {
+			continue
+		}
+		out = append(out, rng)
+	}
+	return out
+}
+
+// InnerRange returns the largest named AST child strictly contained inside
+// [startByte, endByte), used when shrinking a selection without prior expand history.
+func (d *Document) InnerRange(startByte, endByte int) (ByteRange, bool) {
+	if d == nil {
+		return ByteRange{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return ByteRange{}, false
+	}
+	nBytes := len(d.source)
+	startByte = max(0, min(startByte, nBytes))
+	endByte = max(0, min(endByte, nBytes))
+	if endByte <= startByte {
+		return ByteRange{}, false
+	}
+	node := d.tree.RootNode().NamedDescendantForByteRange(uint32(startByte), uint32(endByte))
+	for node != nil {
+		var best *gotreesitter.Node
+		bestLen := -1
+		var same *gotreesitter.Node
+		for i := 0; i < node.NamedChildCount(); i++ {
+			ch := node.NamedChild(i)
+			if ch == nil {
+				continue
+			}
+			s := max(0, min(int(ch.StartByte()), nBytes))
+			e := max(0, min(int(ch.EndByte()), nBytes))
+			if e <= s || s < startByte || e > endByte {
+				continue
+			}
+			if s == startByte && e == endByte {
+				same = ch
+				continue
+			}
+			if e-s > bestLen {
+				bestLen = e - s
+				best = ch
+			}
+		}
+		if best != nil {
+			return ByteRange{Start: max(0, min(int(best.StartByte()), nBytes)), End: max(0, min(int(best.EndByte()), nBytes))}, true
+		}
+		node = same
+	}
+	return ByteRange{}, false
 }
 
 func isFoldableNode(kind string) bool {

@@ -433,6 +433,9 @@ func (a *App) drawEditor(group int) {
 				}
 			}
 		}
+		if group == a.active && row == current {
+			a.drawInlineDiagnostic(r, y, gutter, col, v.Left, textRight, lineStyle, diags, row)
+		}
 	}
 	if a.editorScrollbarWidth(group) > 0 {
 		a.drawContentScrollbar(r, &v.Top, b.LineCount(), "editor", group)
@@ -605,6 +608,9 @@ func (a *App) drawEditorDisplayMap(group int) {
 						a.put(xx, y, 1, " ", a.base.Reverse(true))
 					}
 				}
+			}
+			if group == a.active && row == current && dr.FoldedLines == 0 {
+				a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row)
 			}
 		}
 

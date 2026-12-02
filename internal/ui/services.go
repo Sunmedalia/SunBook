@@ -507,12 +507,14 @@ func (a *App) definition(references bool) {
 				a.notify("Only local file locations are supported")
 				return
 			}
+			origin, hasOrigin := a.currentJumpLocation()
 			if e := a.open(p); e != nil {
 				a.showError(e)
 				return
 			}
 			a.view().Set(lsp.Offset(a.view().Doc.Buffer, l.Range.Start), false)
 			a.reveal()
+			a.recordJumpFrom(origin, hasOrigin)
 		}
 		if len(locs) == 1 {
 			open(locs[0])
@@ -525,44 +527,6 @@ func (a *App) definition(references bool) {
 			items = append(items, item{Label: fmt.Sprintf("%s:%d:%d", rel, loc.Range.Start.Line+1, loc.Range.Start.Character+1), Action: func() { open(loc) }})
 		}
 		a.choose("Locations", items)
-	})
-}
-func (a *App) hover() {
-	a.request("textDocument/hover", "hoverProvider", nil, func(_ *editor.Document, raw json.RawMessage) {
-		var result struct {
-			Contents json.RawMessage `json:"contents"`
-		}
-		if json.Unmarshal(raw, &result) != nil || len(result.Contents) == 0 {
-			a.notify("No hover information")
-			return
-		}
-		var parts []string
-		var parse func(json.RawMessage)
-		parse = func(v json.RawMessage) {
-			if len(v) == 0 {
-				return
-			}
-			switch v[0] {
-			case '"':
-				var s string
-				_ = json.Unmarshal(v, &s)
-				parts = append(parts, s)
-			case '[':
-				var list []json.RawMessage
-				_ = json.Unmarshal(v, &list)
-				for _, v := range list {
-					parse(v)
-				}
-			case '{':
-				var p struct {
-					Value string `json:"value"`
-				}
-				_ = json.Unmarshal(v, &p)
-				parts = append(parts, p.Value)
-			}
-		}
-		parse(result.Contents)
-		a.showText("Hover", strings.Join(parts, "\n\n"))
 	})
 }
 func (a *App) format() {
@@ -839,11 +803,13 @@ func (a *App) documentSymbols() {
 					Label:  label,
 					Detail: detail,
 					Action: func() {
+						origin, hasOrigin := a.currentJumpLocation()
 						if a.view().Doc != d {
 							a.activate(d)
 						}
 						a.view().Set(lsp.Offset(d.Buffer, sym.Range.Start), false)
 						a.reveal()
+						a.recordJumpFrom(origin, hasOrigin)
 					},
 				})
 			}

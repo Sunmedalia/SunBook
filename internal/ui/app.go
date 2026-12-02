@@ -181,6 +181,14 @@ type App struct {
 	completionCancel                                      context.CancelFunc
 	completion                                            *completionState
 	completionDue                                         time.Time
+	inlineDiagnosticsDisabled                             bool
+	hoverFloat                                            *hoverFloatState
+	sigFloat                                              *signatureFloatState
+	sigCancel                                             context.CancelFunc
+	wsSymbolCancel                                        context.CancelFunc
+	wsSymbolSeq                                           int
+	jumpList                                              jumpHistory
+	semanticSel                                           semanticSelectionState
 	git                                                   gitservice.Status
 	branches                                              []gitservice.Branch
 	branchBase                                            gitservice.Status
@@ -442,6 +450,7 @@ func (a *App) Close() {
 	if a.searchCancel != nil {
 		a.searchCancel()
 	}
+	a.cancelLSPNavigation()
 	a.closeTerminals()
 	for _, c := range a.clients {
 		c.Close()
@@ -461,6 +470,8 @@ func (a *App) addDocument(d *editor.Document) {
 }
 func (a *App) activate(d *editor.Document) {
 	a.cancelCompletion()
+	a.clearLSPFloats()
+	a.semanticSel = semanticSelectionState{}
 	if a.split && a.views[1-a.active] != nil && a.views[1-a.active].Doc == d {
 		a.keepDocument(d)
 	}
@@ -537,6 +548,8 @@ func (a *App) changed(d *editor.Document) {
 	}
 	a.scheduleMaintenance(d)
 	a.cancelCompletion()
+	a.hoverFloat = nil
+	a.semanticSel = semanticSelectionState{}
 	a.keepDocument(d)
 	for _, cache := range a.viewCache {
 		if v := cache[d]; v != nil {
@@ -889,6 +902,10 @@ func (a *App) switchWorkspace() {
 			}
 			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 			a.overlays = newOverlayCompositor()
+			a.clearLSPFloats()
+			a.cancelLSPNavigation()
+			a.jumpList = jumpHistory{}
+			a.semanticSel = semanticSelectionState{}
 			a.closeTerminals()
 			a.root = path
 			a.clearWorkspaceSearch()

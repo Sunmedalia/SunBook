@@ -75,14 +75,19 @@ func (a *App) registerCommands() {
 		{"edit.outdent", "Edit: Outdent Lines", "shift+tab", func() { a.indent(true) }},
 		{"edit.moveUp", "Edit: Move Lines Up", "alt+up", func() { a.moveLines(-1) }},
 		{"edit.moveDown", "Edit: Move Lines Down", "alt+down", func() { a.moveLines(1) }},
+		{"edit.expandSelection", "Selection: Expand Selection", "alt+shift+right", a.expandSelection},
+		{"edit.shrinkSelection", "Selection: Shrink Selection", "alt+shift+left", a.shrinkSelection},
 		{"search.find", "Search: Find in File", "ctrl+f", func() { a.find(false) }},
 		{"search.next", "Search: Next Match", "f3", func() { a.repeatFind(false) }},
 		{"search.previous", "Search: Previous Match", "shift+f3", func() { a.repeatFind(true) }},
 		{"search.replace", "Search: Replace in File", "ctrl+h", func() { a.find(true) }},
 		{"search.workspace", "Search: Find in Workspace", "ctrl+shift+f", a.workspaceSearch},
 		{"navigate.line", "Go to Line…", "ctrl+g", a.goLine},
+		{"navigate.back", "Navigate: Jump Back", "alt+left", a.jumpBack},
+		{"navigate.forward", "Navigate: Jump Forward", "alt+right", a.jumpForward},
 		{"view.sidebar", "View: Toggle Sidebar", "ctrl+b", a.toggleSidebar},
 		{"view.wordWrap", "View: Toggle Word Wrap", "alt+z", a.toggleWordWrap},
+		{"view.inlineDiagnostics", "View: Toggle Inline Diagnostics", "", a.toggleInlineDiagnostics},
 		{"view.fold", "View: Toggle Fold at Cursor", "ctrl+shift+[", a.toggleFold},
 		{"view.unfoldAll", "View: Unfold All", "ctrl+shift+]", a.unfoldAll},
 		{"view.theme", "Preferences: Color Theme…", "ctrl+k ctrl+t", a.chooseTheme},
@@ -136,10 +141,12 @@ func (a *App) registerCommands() {
 		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.searchError) }},
 		{"language.complete", "Language: Trigger Completion", "ctrl+space", func() { a.requestCompletion(true) }},
 		{"language.hover", "Language: Hover", "alt+h", a.hover},
+		{"language.signatureHelp", "Language: Signature Help", "alt+shift+h", a.signatureHelp},
 		{"language.definition", "Language: Go to Definition", "f12", func() { a.definition(false) }},
 		{"language.references", "Language: Find References", "shift+f12", func() { a.definition(true) }},
 		{"language.codeAction", "Language: Code Actions…", "alt+.", a.codeActions},
 		{"language.symbols", "Language: Go to Symbol in File…", "ctrl+shift+o", a.documentSymbols},
+		{"language.workspaceSymbols", "Language: Go to Symbol in Workspace…", "ctrl+t", a.workspaceSymbols},
 		{"language.rename", "Language: Rename Symbol", "f2", a.renameSymbol},
 		{"language.format", "Language: Format Document", "alt+shift+f", a.format},
 		{"language.restart", "Language: Restart Language Servers", "", a.restartLanguages},
@@ -210,6 +217,10 @@ func (a *App) execute(id string) {
 		if cmd.ID == id {
 			a.completion = nil
 			a.completionDue = zeroTime
+			a.hoverFloat = nil
+			if id != "language.signatureHelp" && id != "language.hover" && id != "view.inlineDiagnostics" {
+				a.clearSignatureHelp()
+			}
 			cmd.Run()
 			a.reveal()
 			return
@@ -697,12 +708,14 @@ func (a *App) findNext(needle string) bool {
 }
 func (a *App) goLine() {
 	a.prompt("Go to Line (line[:column])", "", func(s string) {
+		origin, hasOrigin := a.currentJumpLocation()
 		line, col := 1, 1
 		_, _ = fmt.Sscanf(s, "%d:%d", &line, &col)
 		b := a.view().Doc.Buffer
 		r := max(0, min(line-1, b.LineCount()-1))
 		a.view().Set(b.LineStart(r)+text.Offset(b.Line(r), max(0, col-1), a.cfg.TabSize), false)
 		a.reveal()
+		a.recordJumpFrom(origin, hasOrigin)
 	})
 }
 func (a *App) reload() {

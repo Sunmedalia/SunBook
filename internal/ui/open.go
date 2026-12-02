@@ -655,6 +655,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 			}
 		}
 	}
+	origin, hasOrigin := a.currentJumpLocation()
 	oldViews, oldActive, oldSplit, oldFocus := a.views, a.active, a.split, a.focus
 	wasComparing := a.comparing()
 	if split {
@@ -680,6 +681,9 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		a.view().Set(b.LineStart(row)+offset, false)
 	}
 	a.reveal()
+	if s.Quick {
+		a.recordJumpFrom(origin, hasOrigin)
+	}
 }
 func (a *App) rememberFile(path string) {
 	if path == "" {
