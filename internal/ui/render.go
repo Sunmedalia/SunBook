@@ -138,6 +138,8 @@ func (a *App) draw() {
 	a.gitMessageRect = rect{}
 	a.gitFilterRect = rect{}
 	a.pluginFilterRect = rect{}
+	a.pluginListRect = rect{}
+	a.pluginListSlots = 0
 	a.pluginCommandHits = nil
 	a.sideHits = nil
 	a.modalRect = rect{}
@@ -1295,7 +1297,7 @@ func (a *App) drawModal() {
 	if m.Open != nil && m.Open.Quick && m.Selected >= 0 && m.Selected < len(m.Visible) {
 		subtitle = m.Visible[m.Selected].Path
 	}
-	if subtitle != "" && (m.Open == nil || m.Open.Quick) {
+	if subtitle != "" && !m.Compact && (m.Open == nil || m.Open.Quick) {
 		subText := fitLabel(subtitle, leftTextW)
 		if m.Open != nil {
 			subText = tailLabel(subtitle, leftTextW)

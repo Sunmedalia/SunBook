@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
@@ -12,6 +14,75 @@ import (
 )
 
 const pluginStoreSplitMinWidth = 86
+
+func parseSemver(v string) (major, minor, patch int, pre string, ok bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	core, pre, _ := strings.Cut(v, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, "", false
+	}
+	var err error
+	if major, err = strconv.Atoi(parts[0]); err != nil || major < 0 {
+		return 0, 0, 0, "", false
+	}
+	if minor, err = strconv.Atoi(parts[1]); err != nil || minor < 0 {
+		return 0, 0, 0, "", false
+	}
+	if patch, err = strconv.Atoi(parts[2]); err != nil || patch < 0 {
+		return 0, 0, 0, "", false
+	}
+	return major, minor, patch, pre, true
+}
+
+func compareSemver(a, b string) int {
+	amaj, amin, apat, apre, aok := parseSemver(a)
+	bmaj, bmin, bpat, bpre, bok := parseSemver(b)
+	if !aok || !bok {
+		return strings.Compare(a, b)
+	}
+	if amaj != bmaj {
+		return cmp.Compare(amaj, bmaj)
+	}
+	if amin != bmin {
+		return cmp.Compare(amin, bmin)
+	}
+	if apat != bpat {
+		return cmp.Compare(apat, bpat)
+	}
+	if apre == bpre {
+		return 0
+	}
+	if apre == "" {
+		return 1
+	}
+	if bpre == "" {
+		return -1
+	}
+	ap, bp := strings.Split(apre, "."), strings.Split(bpre, ".")
+	for i := 0; i < len(ap) && i < len(bp); i++ {
+		if ap[i] == bp[i] {
+			continue
+		}
+		an, aerr := strconv.Atoi(ap[i])
+		bn, berr := strconv.Atoi(bp[i])
+		switch {
+		case aerr == nil && berr == nil:
+			return cmp.Compare(an, bn)
+		case aerr == nil:
+			return -1
+		case berr == nil:
+			return 1
+		default:
+			return strings.Compare(ap[i], bp[i])
+		}
+	}
+	return cmp.Compare(len(ap), len(bp))
+}
+
+func storeHasUpdate(installedVersion, storeVersion string) bool {
+	return compareSemver(storeVersion, installedVersion) > 0
+}
 
 type pluginStoreTab struct {
 	ID    string // "all", "available", "installed", "updates"
@@ -161,7 +232,7 @@ func (a *App) showPluginStore() {
 		storeState.Counts.All++
 		if inst, ok := installedMap[p.ID]; ok {
 			storeState.Counts.Installed++
-			if inst.Entry.Manifest.Version != p.Version {
+			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				storeState.Counts.Updates++
 			}
 		} else {
@@ -187,14 +258,14 @@ func (a *App) showPluginStore() {
 				continue
 			}
 		case "updates":
-			if !isInstalled || inst.Entry.Manifest.Version == p.Version {
+			if !isInstalled || !storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				continue
 			}
 		}
 		badge, badgeKind := "◇", "available"
 		detail := "v" + p.Version + " · " + p.Author
 		if isInstalled {
-			if inst.Entry.Manifest.Version != p.Version {
+			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				badge, badgeKind = "↑", "update"
 				detail = "Installed " + inst.Entry.Manifest.Version + " ↑"
 			} else {
@@ -260,7 +331,7 @@ func (a *App) showPluginStore() {
 		Filter:       true,
 		Placeholder:  "Search name, author, description…",
 		Empty:        empty,
-		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+I install · Ctrl+G proxy · Ctrl+R refresh · Esc close",
+		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+D install · Ctrl+G proxy · Ctrl+R refresh · Esc close",
 		Store:        storeState,
 	})
 }
@@ -318,10 +389,15 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 	}
 	if _, installed := m.Store.Installed[p.ID]; installed {
 		a.modal = nil
+		a.setPluginFilter("")
 		a.pluginSelectID = p.ID
 		a.showSidebar("Plugins")
 		a.updatePluginCommands()
 		a.pluginDetails()
+		return
+	}
+	if a.pluginStoreInstalling {
+		a.notify("A store installation is already in progress")
 		return
 	}
 	a.modal = nil
@@ -339,7 +415,7 @@ func (a *App) pluginStoreKey(m *modal, _ *tcell.EventKey, name string) bool {
 	case "shift+tab":
 		a.cyclePluginStoreFilter(m, -1)
 		return true
-	case "ctrl+i":
+	case "ctrl+d", "alt+i":
 		a.triggerStorePrimaryAction(m)
 		return true
 	case "ctrl+g":
@@ -543,9 +619,12 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 			statusText = "◌ Downloading and verifying SHA-256…"
 			statusStyle = a.accent.Bold(true)
 		} else if installed {
-			if inst.Entry.Manifest.Version != p.Version {
+			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				statusText = fmt.Sprintf("↑ Update available · Installed %s → Store %s", inst.Entry.Manifest.Version, p.Version)
 				statusStyle = a.base.Foreground(a.colors.warning).Bold(true)
+			} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
+				statusText = fmt.Sprintf("● Installed %s (newer than Store %s) · State: %s", inst.Entry.Manifest.Version, p.Version, inst.State)
+				statusStyle = a.base.Foreground(a.pluginStateColor(inst.State)).Bold(true)
 			} else {
 				statusText = fmt.Sprintf("● Installed %s · State: %s", inst.Entry.Manifest.Version, inst.State)
 				statusStyle = a.base.Foreground(a.pluginStateColor(inst.State)).Bold(true)
@@ -691,7 +770,7 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 			}
 		}
 		if needScroll {
-			a.sidebarScroll(rect{r.X, bodyY, r.W, bodyH}, s.DetailTop, len(lines))
+			a.drawScrollTrack(rect{r.X, bodyY, r.W, bodyH}, s.DetailTop, bodyH, len(lines), a.base)
 		}
 	}
 
@@ -748,6 +827,7 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 		items = append(items, item{Label: "Install from GitHub", Detail: "download and verify; remains disabled", Badge: "↓", BadgeKind: "ready", Action: func() { a.installStorePlugin(p) }})
 	} else {
 		items = append(items, item{Label: "Manage installed plugin", Detail: "disable and remove before installing another version", Badge: "◇", BadgeKind: "accent", Action: func() {
+			a.setPluginFilter("")
 			a.pluginSelectID = p.ID
 			a.showSidebar("Plugins")
 			a.updatePluginCommands()
@@ -760,7 +840,9 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	statusLine := "Status: Not installed"
 	if installed {
 		statusLine = fmt.Sprintf("Status: Installed %s (%s)", inst.Entry.Manifest.Version, inst.State)
-		if inst.Entry.Manifest.Version != p.Version {
+		if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			statusLine += " · Update " + p.Version
+		} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
 			statusLine += " · Store " + p.Version
 		}
 	}
@@ -809,6 +891,7 @@ func (a *App) installStorePlugin(p plugin.StorePlugin) {
 				a.showError(err)
 				return
 			}
+			a.setPluginFilter("")
 			a.pluginSelectID = id
 			a.showSidebar("Plugins")
 			a.refreshPlugins()

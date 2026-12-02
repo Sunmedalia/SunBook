@@ -30,18 +30,22 @@ func (a *App) sidebarCount(right, y int, count string, style tcell.Style) int {
 	return x
 }
 func (a *App) sidebarScroll(r rect, top, total int) {
-	if r.H <= 0 || r.W <= 0 || total <= r.H {
+	a.drawScrollTrack(r, top, r.H, total, a.chrome)
+}
+func (a *App) drawScrollTrack(r rect, top, visibleCount, totalCount int, surface tcell.Style) {
+	if r.H <= 0 || r.W <= 0 || visibleCount <= 0 || totalCount <= visibleCount {
 		return
 	}
-	size := max(1, r.H*r.H/total)
-	offset := (r.H - size) * max(0, min(top, total-r.H)) / max(1, total-r.H)
+	size := max(1, r.H*visibleCount/totalCount)
+	maxTop := max(1, totalCount-visibleCount)
+	offset := (r.H - size) * max(0, min(top, maxTop)) / maxTop
 	x := r.X + r.W - 1
 	for i := 0; i < r.H; i++ {
 		symbol := "│"
-		st := a.chrome.Foreground(a.colors.border)
+		st := surface.Foreground(a.colors.border)
 		if i >= offset && i < offset+size {
 			symbol = "▐"
-			st = st.Foreground(a.colors.muted)
+			st = surface.Foreground(a.colors.muted)
 		}
 		a.put(x, r.Y+i, 1, symbol, st)
 	}

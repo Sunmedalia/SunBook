@@ -65,6 +65,10 @@ func (a *App) updatePluginCommands() {
 		if a.pluginSelectID != "" {
 			for i, status := range snapshot {
 				if status.Entry.Manifest.ID == a.pluginSelectID {
+					if q := strings.TrimSpace(a.pluginFilter); q != "" && !pluginStatusMatches(status, q) {
+						a.setPluginFilter("")
+						a.invalidate()
+					}
 					if a.pluginSelected != i {
 						a.pluginSelected = i
 						a.invalidate()
@@ -76,6 +80,7 @@ func (a *App) updatePluginCommands() {
 		}
 		return
 	}
+	explicitSelect := a.pluginSelectID != ""
 	selectedID := a.pluginSelectID
 	if selectedID == "" && a.pluginSelected >= 0 && a.pluginSelected < len(a.pluginStatuses) {
 		selectedID = a.pluginStatuses[a.pluginSelected].Entry.Manifest.ID
@@ -83,6 +88,11 @@ func (a *App) updatePluginCommands() {
 	a.pluginStatuses = snapshot
 	for i, s := range snapshot {
 		if s.Entry.Manifest.ID == selectedID {
+			if explicitSelect {
+				if q := strings.TrimSpace(a.pluginFilter); q != "" && !pluginStatusMatches(s, q) {
+					a.setPluginFilter("")
+				}
+			}
 			a.pluginSelected = i
 			a.pluginSelectID = ""
 			break
@@ -215,13 +225,15 @@ func (a *App) focusPluginFilter() {
 
 func (a *App) setPluginFilter(q string) {
 	a.pluginFilter = q
-	a.pluginFilterCursor = min(a.pluginFilterCursor, len(q))
+	a.pluginFilterCursor = text.Snap(q, min(a.pluginFilterCursor, len(q)))
+	a.pluginFilterOffset = 0
 	a.pluginTop = 0
 	a.ensurePluginSelectionVisible()
 }
 
 func (a *App) insertPluginFilter(s string) {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", " ")
+	a.pluginFilterCursor = text.Snap(a.pluginFilter, min(a.pluginFilterCursor, len(a.pluginFilter)))
 	a.pluginFilter = a.pluginFilter[:a.pluginFilterCursor] + s + a.pluginFilter[a.pluginFilterCursor:]
 	a.pluginFilterCursor += len(s)
 	a.pluginTop = 0
@@ -241,6 +253,8 @@ func (a *App) pluginFilterKey(e *tcell.EventKey, name string) {
 	case "up":
 		a.focus = "plugins"
 		a.movePluginSelection(-1)
+	case "ctrl+v":
+		a.readClipboard()
 	case "ctrl+u":
 		a.setPluginFilter("")
 	case "left":
@@ -255,11 +269,13 @@ func (a *App) pluginFilterKey(e *tcell.EventKey, name string) {
 		p := text.Prev(a.pluginFilter, a.pluginFilterCursor)
 		a.pluginFilter = a.pluginFilter[:p] + a.pluginFilter[a.pluginFilterCursor:]
 		a.pluginFilterCursor = p
+		a.pluginFilterOffset = text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
 		a.pluginTop = 0
 		a.ensurePluginSelectionVisible()
 	case "delete":
 		p := text.Next(a.pluginFilter, a.pluginFilterCursor)
 		a.pluginFilter = a.pluginFilter[:a.pluginFilterCursor] + a.pluginFilter[p:]
+		a.pluginFilterOffset = text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
 		a.pluginTop = 0
 		a.ensurePluginSelectionVisible()
 	default:
@@ -401,7 +417,6 @@ func (a *App) selectedPluginRun() {
 		Title:      status.Entry.Manifest.Name + " · Run Command",
 		Subtitle:   fmt.Sprintf("%d command(s) · %s", len(cmds), status.Entry.Manifest.Version),
 		Items:      items,
-		Compact:    true,
 		AutoHeight: true,
 		Hint:       "↑/↓ choose · Enter runs · Esc cancels",
 	})
@@ -570,6 +585,7 @@ func (a *App) installPlugin() {
 					a.showError(err)
 					return
 				}
+				a.setPluginFilter("")
 				a.pluginSelectID = id
 				a.notify("Installed " + id + "; review and enable it in Plugins")
 				a.showSidebar("Plugins")
@@ -1201,6 +1217,8 @@ func (a *App) drawPlugins() {
 		rowStride = 2
 	}
 	visibleSlots := max(1, (listH+rowStride-2)/rowStride)
+	a.pluginListRect = rect{r.X, listY, r.W, listH}
+	a.pluginListSlots = visibleSlots
 
 	// Keep selected plugin scrolled into view.
 	selPos := 0
@@ -1216,7 +1234,8 @@ func (a *App) drawPlugins() {
 	if selPos >= a.pluginTop+visibleSlots {
 		a.pluginTop = selPos - visibleSlots + 1
 	}
-	a.pluginTop = max(0, min(a.pluginTop, max(0, len(visible)-1)))
+	maxTop := max(0, len(visible)-visibleSlots)
+	a.pluginTop = max(0, min(a.pluginTop, maxTop))
 
 	needScroll := len(visible) > visibleSlots && listH >= 2
 	cardW := r.W
@@ -1269,7 +1288,7 @@ func (a *App) drawPlugins() {
 		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
 	}
 	if needScroll {
-		a.sidebarScroll(rect{r.X, listY, r.W, listH}, a.pluginTop, len(visible))
+		a.drawScrollTrack(rect{r.X, listY, r.W, listH}, a.pluginTop, visibleSlots, len(visible), a.chrome)
 	}
 
 	if drawerH > 0 && hasSel {

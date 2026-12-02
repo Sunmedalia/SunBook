@@ -116,6 +116,8 @@ type App struct {
 	pluginFilter                                          string
 	pluginFilterCursor, pluginFilterOffset                int
 	pluginFilterRect                                      rect
+	pluginListRect                                        rect
+	pluginListSlots                                       int
 	pluginCommandHits                                     []pluginCommandHit
 	pluginCommandHover                                    string
 	lastPluginResult                                      *pluginOutcome

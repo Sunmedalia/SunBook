@@ -103,23 +103,27 @@ func TestPluginSidebarManagementControlsFilterAndDrawer(t *testing.T) {
 	a.focus = "plugins"
 	a.pluginSelected = 0
 
-	// Verify layout, button bounds, and terminal-default safety across sizes and themes.
-	for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
-		preset, ok := config.FindTheme(themeName)
-		if !ok {
-			t.Fatalf("missing theme %s", themeName)
-		}
-		a.applyTheme(preset.Theme)
-		for _, sz := range []vt.Coord{{X: 120, Y: 34}, {X: 80, Y: 24}, {X: 60, Y: 18}, {X: 45, Y: 12}, {X: 24, Y: 7}} {
-			mt.SetSize(sz)
-			a.screen.Sync()
-			a.draw()
-			assertButtonsValid(t, a, fmt.Sprintf("%s-%dx%d", themeName, sz.X, sz.Y))
-			if themeName == "terminal-default" {
-				assertTerminalBackgrounds(t, a)
+	// Verify layout, button bounds, and terminal-default safety across sizes, themes, and icon modes.
+	for _, iconMode := range []string{"nerd", "unicode"} {
+		a.cfg.ActivityIcons = iconMode
+		for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
+			preset, ok := config.FindTheme(themeName)
+			if !ok {
+				t.Fatalf("missing theme %s", themeName)
+			}
+			a.applyTheme(preset.Theme)
+			for _, sz := range []vt.Coord{{X: 120, Y: 34}, {X: 80, Y: 24}, {X: 60, Y: 18}, {X: 45, Y: 12}, {X: 24, Y: 7}} {
+				mt.SetSize(sz)
+				a.screen.Sync()
+				a.draw()
+				assertButtonsValid(t, a, fmt.Sprintf("%s-%s-%dx%d", iconMode, themeName, sz.X, sz.Y))
+				if themeName == "terminal-default" {
+					assertTerminalBackgrounds(t, a)
+				}
 			}
 		}
 	}
+	a.cfg.ActivityIcons = "nerd"
 
 	// Restore comfortable size and default dark theme for interaction checks.
 	preset, _ := config.FindTheme("sunbook")
@@ -447,6 +451,258 @@ func TestPluginStoreTwoPaneShowcaseTabsActionsAndThemes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPR7ReviewRegressions(t *testing.T) {
+	t.Run("StoreShortcutCtrlDAndAltIDoNotConflictWithTabAndGuardInstalling", func(t *testing.T) {
+		a := examplePluginApp(t, "markdown-tools")
+		a.pluginCatalog = []plugin.StorePlugin{
+			{ID: "ai-explain", Name: "AI Explain", Version: "1.3.1", Description: "Explain code", Author: "Sunmedalia", Runtime: "Python 3.9+"},
+			{ID: "markdown-tools", Name: "Markdown Tools", Version: "1.2.3", Description: "Format Markdown", Author: "Sunmedalia", Runtime: "Python 3.9+"},
+		}
+		a.showPluginStore()
+		a.draw()
+		if strings.Contains(a.modal.Hint, "Ctrl+I") || !strings.Contains(a.modal.Hint, "Ctrl+D") {
+			t.Fatalf("store hint should advertise Ctrl+D rather than Ctrl+I: %q", a.modal.Hint)
+		}
+		// While an install is already running, Ctrl+D must not close the Store modal.
+		a.pluginStoreInstalling = true
+		storeModal := a.modal
+		a.key(tcell.NewEventKey(tcell.KeyCtrlD, "", tcell.ModCtrl))
+		if a.modal != storeModal || !strings.Contains(a.message, "already in progress") {
+			t.Fatalf("Ctrl+D closed store during active install: modalSame=%v msg=%q", a.modal == storeModal, a.message)
+		}
+		a.pluginStoreInstalling = false
+
+		// Tab still cycles filter tabs without triggering install/manage.
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+		if a.modal == nil || a.modal.Store == nil || a.modal.Store.Filter != "available" {
+			t.Fatalf("Tab did not cycle filter tab: %+v", a.modal)
+		}
+
+		// Alt+I on installed plugin (with stale non-matching sidebar filter!) clears filter and opens correct plugin.
+		a.setPluginStoreFilter("installed")
+		a.setPluginFilter("nonexistent-filter")
+		a.key(tcell.NewEventKey(tcell.KeyRune, "i", tcell.ModAlt))
+		if a.pluginFilter != "" {
+			t.Fatalf("Manage via Alt+I did not clear stale pluginFilter: %q", a.pluginFilter)
+		}
+		if a.modal == nil || a.modal.Title != "Markdown Tools" {
+			t.Fatalf("Manage opened wrong plugin modal: %+v", a.modal)
+		}
+	})
+
+	t.Run("ManageAndSelectByIDClearNonMatchingPluginFilter", func(t *testing.T) {
+		a := examplePluginApp(t, "markdown-tools")
+		a.pluginStatuses = append(a.pluginStatuses, plugin.Status{
+			Entry: plugin.Entry{Manifest: plugin.Manifest{ID: "ai-explain", Name: "AI Explain", Version: "1.3.1"}},
+			State: plugin.Ready,
+		})
+		a.setPluginFilter("ai")
+		a.pluginSelected = 1
+		a.storePluginDetails(plugin.StorePlugin{ID: "markdown-tools", Name: "Markdown Tools", Version: "1.2.3"})
+		// Items[0] is "Manage installed plugin".
+		a.modalAccept()
+		if a.pluginFilter != "" {
+			t.Fatalf("Manage installed plugin left stale filter %q", a.pluginFilter)
+		}
+		if a.modal == nil || a.modal.Title != "Markdown Tools" {
+			t.Fatalf("Manage opened wrong plugin: %+v", a.modal)
+		}
+	})
+
+	t.Run("SelectedPluginRunDoesNotOverlapSubtitle", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.pluginStatuses = samplePluginStatuses()
+		a.pluginSelected = 0
+		a.selectedPluginRun()
+		if a.modal == nil || a.modal.Compact || !a.modal.AutoHeight || a.modal.Subtitle == "" {
+			t.Fatalf("unexpected selectedPluginRun modal config: %+v", a.modal)
+		}
+		a.draw()
+		if a.modal.ListY <= a.modalRect.Y+1 {
+			t.Fatalf("ListY=%d overlaps subtitle row %d", a.modal.ListY, a.modalRect.Y+1)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+		a.draw()
+		subRow := screenRowSlice(a, a.modalRect.X, a.modalRect.Y+1, a.modalRect.W)
+		firstItemRow := screenRowSlice(a, a.modalRect.X, a.modal.ListY, a.modalRect.W)
+		if !strings.Contains(subRow, "3 command(s)") || strings.Contains(subRow, "Explain File") {
+			t.Fatalf("subtitle row corrupted: %q", subRow)
+		}
+		if !strings.Contains(firstItemRow, "Explain File") || strings.Contains(firstItemRow, "3 command(s)") {
+			t.Fatalf("first command row overlapped with subtitle: %q", firstItemRow)
+		}
+		// Defense in depth: any Compact modal must suppress Subtitle so y+1 cannot overlap.
+		a.setModal(&modal{Title: "Compact Check", Subtitle: "ShouldNotDraw", Compact: true, Items: []item{{Label: "Only Item"}}})
+		a.draw()
+		row1 := screenRowSlice(a, a.modalRect.X, a.modalRect.Y+1, a.modalRect.W)
+		if strings.Contains(row1, "ShouldNotDraw") || !strings.Contains(row1, "Only Item") {
+			t.Fatalf("compact modal rendered overlapping subtitle: %q", row1)
+		}
+	})
+
+	t.Run("PluginSidebarCardScrollbarAndScopedWheel", func(t *testing.T) {
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 110, Y: 28})
+		a.screen.Sync()
+		for i := 0; i < 8; i++ {
+			a.pluginStatuses = append(a.pluginStatuses, plugin.Status{
+				Entry: plugin.Entry{Manifest: plugin.Manifest{
+					ID:          fmt.Sprintf("plug-%d", i),
+					Name:        fmt.Sprintf("Plugin %d", i),
+					Version:     "1.0.0",
+					Description: "Demo plugin",
+					Commands:    []plugin.Command{{ID: "run", Title: "Run"}},
+				}},
+				State: plugin.Ready,
+			})
+		}
+		a.sidebar = true
+		a.sidebarView = "Plugins"
+		a.focus = "plugins"
+		a.pluginSelected = 0
+		a.draw()
+
+		if a.pluginListSlots >= len(a.pluginStatuses) {
+			t.Fatalf("test setup expected overflow: slots=%d total=%d", a.pluginListSlots, len(a.pluginStatuses))
+		}
+		// Verify scrollbar thumb and track actually render on the right edge of pluginListRect.
+		foundThumb, foundTrack := false, false
+		scrollX := a.pluginListRect.X + a.pluginListRect.W - 1
+		for y := a.pluginListRect.Y; y < a.pluginListRect.Y+a.pluginListRect.H; y++ {
+			ch, _, _ := a.screen.Get(scrollX, y)
+			if ch == "▐" {
+				foundThumb = true
+			}
+			if ch == "│" {
+				foundTrack = true
+			}
+		}
+		if !foundThumb || !foundTrack {
+			t.Fatalf("plugin card scrollbar missing (thumb=%v track=%v) for rect=%+v slots=%d", foundThumb, foundTrack, a.pluginListRect, a.pluginListSlots)
+		}
+
+		// Wheel down inside pluginListRect scrolls smoothly and clamps to len-slots.
+		maxTop := len(a.pluginStatuses) - a.pluginListSlots
+		for range 10 {
+			a.mouse(tcell.NewEventMouse(a.pluginListRect.X+2, a.pluginListRect.Y+1, tcell.WheelDown, 0))
+		}
+		if a.pluginTop != maxTop {
+			t.Fatalf("pluginTop=%d, want clamped maxTop=%d", a.pluginTop, maxTop)
+		}
+
+		// Wheel over the bottom COMMANDS drawer must not mutate pluginSelected or pluginTop.
+		prevTop, prevSel := a.pluginTop, a.pluginSelected
+		drawerY := a.pluginListRect.Y + a.pluginListRect.H + 1
+		a.mouse(tcell.NewEventMouse(a.sideRect.X+2, drawerY, tcell.WheelUp, 0))
+		if a.pluginTop != prevTop || a.pluginSelected != prevSel {
+			t.Fatalf("wheel over drawer changed list state: top %d->%d sel %d->%d", prevTop, a.pluginTop, prevSel, a.pluginSelected)
+		}
+	})
+
+	t.Run("PluginFilterCtrlVPasteAndOffsetResetSafety", func(t *testing.T) {
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 110, Y: 30})
+		a.screen.Sync()
+		a.pluginStatuses = samplePluginStatuses()
+		a.sidebar = true
+		a.sidebarView = "Plugins"
+		a.focusPluginFilter()
+		a.insertPluginFilter(strings.Repeat("long-filter-query-", 4))
+		a.draw()
+		if a.pluginFilterOffset == 0 {
+			t.Fatal("expected long filter query to scroll pluginFilterOffset > 0")
+		}
+		a.setPluginFilter("")
+		if a.pluginFilterOffset != 0 || a.pluginFilterCursor != 0 {
+			t.Fatalf("setPluginFilter did not reset offset/cursor: offset=%d cursor=%d", a.pluginFilterOffset, a.pluginFilterCursor)
+		}
+		// Even with an artificially stale offset before redraw, clicking filter rect must never panic.
+		a.pluginFilterOffset = 42
+		click(a, a.pluginFilterRect.X+2, a.pluginFilterRect.Y)
+		if a.pluginFilterOffset != 0 || a.pluginFilterCursor != 0 {
+			t.Fatalf("stale offset was not clamped on click: offset=%d cursor=%d", a.pluginFilterOffset, a.pluginFilterCursor)
+		}
+		// Ctrl+V in pluginFilter invokes clipboard paste without dropping focus.
+		a.clipboard.SetInternal("markdown")
+		a.key(tcell.NewEventKey(tcell.KeyCtrlV, "", tcell.ModCtrl))
+		waitUpdates(t, a, func() bool { return a.pluginFilter != "" || a.message != "" })
+		if a.focus != "pluginFilter" {
+			t.Fatalf("Ctrl+V changed focus to %q", a.focus)
+		}
+	})
+
+	t.Run("SemverUpdateCheckAndStoreScrollbarAndWheelReset", func(t *testing.T) {
+		cases := []struct {
+			inst, store string
+			wantUpdate  bool
+		}{
+			{"1.2.3", "1.3.0", true},
+			{"1.9.0", "1.10.0", true},
+			{"1.2.3-rc.1", "1.2.3", true},
+			{"1.2.3-alpha.2", "1.2.3-alpha.10", true},
+			{"1.4.0", "1.3.1", false},
+			{"1.3.1", "1.3.1", false},
+			{"1.2.3", "1.2.3-rc.1", false},
+		}
+		for _, tc := range cases {
+			if got := storeHasUpdate(tc.inst, tc.store); got != tc.wantUpdate {
+				t.Fatalf("storeHasUpdate(%q, %q) = %v, want %v", tc.inst, tc.store, got, tc.wantUpdate)
+			}
+		}
+
+		// Local installed 1.2.3 vs older Store 1.0.0 must NOT report Update available.
+		a := examplePluginApp(t, "markdown-tools")
+		a.pluginCatalog = []plugin.StorePlugin{
+			{
+				ID:          "markdown-tools",
+				Name:        "Markdown Tools",
+				Version:     "1.0.0",
+				Description: strings.Repeat("Long markdown description sentence for scrollbar check. ", 12),
+				Author:      "Sunmedalia",
+				Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+				Runtime:     "Python 3.9+ (python3)",
+				SHA256:      "824cc083cbed41581ca8234e02a3c6a816a9d89d0f3fa6a9aa6f2123222b4a37",
+			},
+			{
+				ID:          "text-tools",
+				Name:        "Text Tools",
+				Version:     "1.0.3",
+				Description: "Count words.",
+				Author:      "Sunmedalia",
+				Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+				Runtime:     "Python 3.9+ (python3)",
+				SHA256:      "21883d035a2b710e7dc36831b0f7016f4eee627d936faa5b0addc7e53a86d40e",
+			},
+		}
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Updates != 0 {
+			t.Fatalf("newer local plugin was misclassified as update: counts=%+v", a.modal.Store.Counts)
+		}
+		dump := fullScreenDump(a)
+		if strings.Contains(dump, "Update available") || !strings.Contains(dump, "newer than Store 1.0.0") {
+			t.Fatalf("newer local plugin banner incorrect:\n%s", dump)
+		}
+
+		// Right-pane scrollbar uses a.base background (matching detail pane surface).
+		dr := a.modal.Store.DetailRect
+		if a.modal.Store.DetailLines <= dr.H-4 {
+			t.Fatalf("expected detail overflow for scrollbar check: lines=%d rect=%+v", a.modal.Store.DetailLines, dr)
+		}
+		_, sbStyle, _ := a.screen.Get(dr.X+dr.W-1, dr.Y+3)
+		if sbStyle.GetBackground() != a.base.GetBackground() {
+			t.Fatalf("store detail scrollbar bg=%v, want base bg=%v", sbStyle.GetBackground(), a.base.GetBackground())
+		}
+
+		// Mouse wheel on left list resets right-pane DetailTop to 0.
+		a.modal.Store.DetailTop = 3
+		a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelDown, 0))
+		if a.modal.Selected == 0 || a.modal.Store.DetailTop != 0 {
+			t.Fatalf("left-list wheel did not reset DetailTop: sel=%d top=%d", a.modal.Selected, a.modal.Store.DetailTop)
+		}
+	})
 }
 
 func TestPluginUIVisualReview(t *testing.T) {

@@ -340,7 +340,7 @@ x / Space / 1-9          Run selected plugin command directly
 e / c / R / l / d        Enable/disable, configure, restart, logs, remove
 / or Ctrl+F              Filter installed plugins
 s / i / r                Browse Plugin Store / install local folder / refresh
-Tab / Ctrl+I (Store)     Switch store filter tab / quick install or manage
+Tab / Ctrl+D (Store)     Switch store filter tab / quick install or manage
 Ctrl+G / Ctrl+R (Store)  Toggle gh-proxy / refresh GitHub catalog
 a / v / c / g (Preview)  Format/Refresh, Source/Read, Copy, Configure preview
 Plugin edits             Preview before applying; Ctrl+Z undoes the transaction

@@ -117,7 +117,9 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 		a.pluginCommandHover = ""
 		if fresh && a.pluginFilterRect.contains(x, y) {
 			a.focus = "pluginFilter"
-			a.pluginFilterCursor = a.pluginFilterOffset + text.Offset(a.pluginFilter[a.pluginFilterOffset:], max(0, x-a.pluginFilterRect.X), a.cfg.TabSize)
+			offset := text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
+			a.pluginFilterOffset = offset
+			a.pluginFilterCursor = offset + text.Offset(a.pluginFilter[offset:], max(0, x-a.pluginFilterRect.X), a.cfg.TabSize)
 			return
 		}
 		for _, ch := range a.pluginCommandHits {
@@ -131,11 +133,28 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 				return
 			}
 		}
-		if wheel != 0 {
+		if wheel != 0 && a.pluginListRect.contains(x, y) {
 			visible := a.visiblePlugins()
 			if len(visible) > 0 {
-				a.pluginTop = max(0, min(a.pluginTop+wheel, max(0, len(visible)-1)))
-				a.pluginSelected = visible[max(0, min(a.pluginTop, len(visible)-1))]
+				slots := max(1, a.pluginListSlots)
+				maxTop := max(0, len(visible)-slots)
+				step := 1
+				if wheel < 0 {
+					step = -1
+				}
+				a.pluginTop = max(0, min(a.pluginTop+step, maxTop))
+				selPos := 0
+				for i, idx := range visible {
+					if idx == a.pluginSelected {
+						selPos = i
+						break
+					}
+				}
+				if selPos < a.pluginTop {
+					a.pluginSelected = visible[a.pluginTop]
+				} else if selPos >= a.pluginTop+slots {
+					a.pluginSelected = visible[min(len(visible)-1, a.pluginTop+slots-1)]
+				}
 			}
 		}
 		if fresh {
