@@ -72,7 +72,7 @@ text-tools/
 
 只读运行时范围包括 `/usr`（含 `/usr/local`）、`/bin`、`/sbin`、`/opt/homebrew`、系统库和 Cryptex OS 镜像、`/Library/Apple`、`/Library/Frameworks`、`/Library/Developer`、Xcode 开发工具、系统 SSL 证书与时区数据，以及插件的启动可执行文件。不会放开整个 `/System` 或 `/Library`，尤其不会通过 `/System/Volumes/Data` 别名开放用户数据。自定义 CPython/pyenv/uv 解释器额外只读其对应的 `lib/pythonX.Y`、`libpythonX.Y*.dylib`；不开放其整个父目录或用户主目录。放在上述运行时目录里的文件也会处于可读范围，勿将私人文档或凭据放在这些目录中。路径元信息可读取，以便运行时解析父目录；不等于可以读取文件内容。
 
-Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG 缓存/配置/数据目录均指向每次启动独立的临时目录；退出、禁用或重启后清理，不提供持久化存储。宿主仅传入必要的 PATH、语言、时区和协议环境变量，不继承 API 密钥、SSH agent、代理凭据、PYTHONPATH、NODE_OPTIONS、DYLD 等变量。需要外部服务凭据的插件当前没有宿主凭据接口，请勿通过清单参数写入密钥。
+Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG 缓存/配置/数据目录均指向每次启动独立的临时目录；退出、禁用或重启后清理，不提供持久化存储。宿主仅传入必要的 PATH、语言、时区和协议环境变量，不继承 API 密钥、SSH agent、代理凭据、PYTHONPATH、NODE_OPTIONS、DYLD 等变量。插件可通过下述 `settings.v1` 接收用户在 TUI 配置的参数与凭据；不要通过清单参数写入密钥。
 
 沙箱工具缺失、策略不兼容或受限启动失败时，插件启动失败并显示健康错误，**不会自动降级为无沙箱运行**。Apple 已在本机 `man sandbox-exec` 中将该工具标记为 deprecated；这是当前源码使用的 Seatbelt 后端，不是签名应用的 App Sandbox 发布方案。Apple 的正式应用沙箱与 helper 分发方式见 [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) 和 [嵌入命令行 helper](https://developer.apple.com/documentation/xcode/embedding-a-helper-tool-in-a-sandboxed-app)。更换 macOS 版本后应重新运行本文的边界测试。当前不承诺硬性内存、CPU、磁盘空间或进程数量配额，也不将本地包指纹当作发行方签名。
 
@@ -120,9 +120,9 @@ Linux 当前没有同等的文件/网络沙箱；环境变量过滤和临时 HOM
 
 宿主在原文件右侧打开预览，不创建新标签。左侧保留真实编辑器，可输入、粘贴、保存和撤销；右侧默认按标题、强调、代码、引用、列表、任务和表格排版，读取当前缓冲区（包括未保存的输入），约 100ms 输入停顿后后台更新。后台同时最多一个渲染任务，过期结果丢弃；最多渲染 1MiB。**Source/Read** 切换当前 Markdown 源码/阅读预览，鼠标分别滚动两侧，中线可拖动。切换文件时隐藏预览，回到原文件恢复，不改变已有编辑器组。
 
-**Format** 或 F1 → **Plugins: Format Preview Document** 单独应用格式化。存在 `edits` 时宿主在后台校验其最终文本必须与 `preview.text` 完全一致；应用时核对文档、缓冲区和版本。源文档改变后，点击 Format 重新运行原插件命令获取当前修改建议；请求期间继续输入、切换文件或关闭预览时，旧结果不会覆盖输入或重新打开预览。修改保持未保存并可一次撤销。没有修改时仍可查看实时预览。渲染本身不在每次输入时运行插件进程。
+**Format** 或 F1 → **Plugins: Format / Refresh Preview** 单独应用格式化。存在 `edits` 时宿主在后台校验其最终文本必须与 `preview.text` 完全一致；应用时核对文档、缓冲区和版本。源文档改变后，点击 Format 重新运行原插件命令获取当前修改建议；请求期间继续输入、切换文件或关闭预览时，旧结果不会覆盖输入或重新打开预览。修改保持未保存并可一次撤销。没有修改时仍可查看实时预览。渲染本身不在每次输入时运行插件进程。
 
-右侧获得焦点后，`a` / Ctrl+Enter 格式化，`v` 切换模式，Tab 回编辑器，Esc 关闭。左侧字母键继续正常输入。**Close** 或 F1 → **Plugins: Close Formatting Preview** 关闭右侧；**Plugins: Toggle Preview Source / Reading** 切换模式。
+右侧获得焦点后，`a` / Ctrl+Enter 格式化，`v` 切换模式，Tab 回编辑器，Esc 关闭。左侧字母键继续正常输入。**Close** 或 F1 → **Plugins: Close Preview** 关闭右侧；**Plugins: Toggle Preview Source / Reading** 切换模式。
 
 阅读渲染使用 [Goldmark](https://github.com/yuin/goldmark/tree/v1.8.6) 的 CommonMark/GFM 解析树，在后台完成解析与换行，按当前主题着色。表格按列宽自动换行，短列保留自然宽度、长说明使用剩余空间，不通过省略号截断内容；极窄窗口或列数过多时按整行换行展示。HTML 块与注释不执行并从阅读侧省略；图片只显示替代文字，不读取本地文件、不请求远程地址。链接只作为文本展示，终端控制字符不作为指令执行。源码侧保留这些原始内容。终端预览不支持浏览器 CSS、脚本、图片和数学公式渲染。
 
@@ -180,3 +180,46 @@ Plugin({"word-count": count}).run()
 6. 兼容的实现修正递增补丁版本，新增命令递增次版本；不兼容协议需新增宿主 API 版本并保留旧版本支持或提供迁移说明。不得悄悄改变已发布命令的字节位置或响应含义。
 
 宿主核心改动应补充 `internal/plugin` 的故障测试；`go test -race ./internal/plugin -run 'TestMacSandbox|TestPluginEnvironment|TestCodeChanges' -v` 在 macOS 执行沙箱、环境变量、临时目录清理与代码变更重新审核回归。新增语言 SDK 应通过相同握手、健康和编辑用例，并提供可独立安装的示例。当前流程不宣称第三方生态兼容，也不自动执行项目目录里的插件。
+
+### 只读解释分屏（可选能力）
+
+宿主额外声明 `preview.markdown.static`。插件检测此能力后可返回
+`{"preview":{"kind":"markdown","mode":"static","text":"# AI 解释\n…"}}`。
+省略 `mode` 的既有预览继续实时渲染文档；`static` 始终渲染返回的独立文本，Source/Read 也切换这份文本，不读取源码作为解释。静态预览不得包含 `edits`，即使插件有编辑权限，宿主也会拒绝该组合。右侧 **Refresh**（`a` / Ctrl+Enter）重新运行原命令，不应用修改。源码改变后显示 `source changed`；解释保留快照，切换文件隐藏，关闭或切换文件后不会被迟到的刷新重新打开。
+
+[AI Explain](../examples/ai-explain) 是可安装示例，提供整文件、多选区解释和清理缓存。权限仅为 `document.read`、`network`；支持本机聊天补全服务，安装后通过插件详情的 Configure… 或 F1 → Plugins: Configure Plugin… 配置服务、模型、API Key；也可使用独立的 [本机转发脚本](../scripts/ai_explain_relay.py)。后台线程执行 AI 请求，命令快速返回生成状态，分屏自动查询结果，宿主原有 5 秒命令与健康检查限制保持有效。配置、输入输出、错误与验证步骤见插件 README。源码仅在用户运行命令时发送，不会因编辑或绘制自动请求 AI。
+
+### TUI 插件配置（可选能力 settings.v1）
+
+插件清单可声明 `settings` 字段列表，最多 32 项。每项含 `id`（规则同命令 ID）、`title`、`type`（`string` / `integer`）、`default`，可附 `description`、`secret` 和整数 `minimum` / `maximum`。字符串最多 4096 UTF-8 字节，无控制字符；整数需在声明范围内，边界限于 ±10亿。秘密字段仅允许字符串，默认必须为空。
+
+```json
+"settings": [
+  {"id":"model","title":"Model","type":"string","default":"local-model"},
+  {"id":"api-key","title":"API Key","type":"string","default":"","secret":true},
+  {"id":"max-tokens","title":"Maximum Output Tokens","type":"integer","default":4096,"minimum":1,"maximum":16384}
+]
+```
+
+插件详情 Configure…、Settings → Plugin Settings… 和 F1 → Plugins: Configure Plugin… 显示宿主生成的配置表单；禁用状态也可配置。每项 Enter 校验并保存，Esc 取消。秘密输入隐藏，列表仅显示已设置状态，空输入保留，Ctrl+D 清除。配置与 API Key 保存在当前配置路径追加 `.plugin-settings.json` 的独立文件中，原子写入并强制权限 `0600`；内容为明文，不是系统钥匙串。不会改插件包或审核指纹。普通配置序列化与诊断不含这些值。
+
+初始化声明 `settings.v1`。执行参数额外含 `settings` 对象，仅包含当前插件清单声明的字段，省略值采用默认；未知字段不转发，非法值在宿主拒绝。配置不进入初始化或 ping，修改后下次命令生效。Python SDK 可通过 `plugin.settings` 读取当前调用的副本；后台线程需捕获自己的配置快照。旧插件没有声明配置则不收到此字段；旧宿主会拒绝含未知清单字段的插件，需要升级宿主。
+
+
+### 配置连接测试（可选能力 settings.test.v1）
+
+清单可声明 `"settingsTestCommand":"test-connection"`，必须指向一个已声明命令且存在 `settings`。宿主在 Configure 表单追加 Test Connection…；F1 执行该命令也进入同一诊断窗口。必须先审核启用插件；测试使用保存的配置快照，宿主不会发送 `document`，即使插件声明 `document.read`。诊断禁止返回 `edits` 或 `preview`。
+
+耗时操作应在插件后台执行，立即返回 `{"pending":true,"body":"Testing…"}`，宿主约每 250ms 调用同一命令查询状态；每个请求仍有原来的 5 秒限制。完成后返回 `{"body":"Connection test passed\nElapsed: 123 ms"}`（省略 pending 或设为 false）。结果页提供 Test Again 和 Back to Configure。关闭或替换窗口停止后续轮询，不自动终止插件后台请求；迟到结果不会重新打开窗口。诊断窗口最多等待约 130 秒，用户也可关闭。插件需维护独立测试任务，已完成结果被读取后才清理，确保轮询不会重复发起网络请求。禁止把凭据或未经处理的服务响应放入 body/message/日志。需要显示测试回复时，应限长、去除控制字符并隐藏配置凭据。
+
+AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接和响应，显示耗时及 HTTP/DNS/TLS/超时提示，不发送代码、不改变现有解释。真实调用可能产生服务费用。
+
+
+多个配置诊断可在命令条目声明 `"settingsTest":true`（仍需声明 settings）。宿主为这些命令添加对应配置页入口，并沿用不传文档、禁止编辑/预览、pending 轮询和 Test Again 的规则；`settingsTestCommand` 保留兼容单一连接测试。AI Explain 的 **Test Prompt** 使用此机制，发送固定 `1 + 1` 问题，显示受限回复和预期答案匹配情况，不修改源码。
+
+
+### 异步只读分屏（preview.markdown.poll）
+
+宿主声明 `preview.markdown.poll`。返回静态 Markdown 预览并附 `"pending":true` 时，分屏约每 250ms 使用原始 `execute` 快照（包含代码、选区和配置）查询同一任务，完成后自动替换右侧文本。插件完成时必须返回 `pending:false` 或省略 pending。轮询不会调用修改当前源码的操作，且只接受静态预览、不接受 edits；每次调用仍受 5 秒限制，等待总时长约 130 秒，错误直接显示在分屏中。
+
+左侧编辑或切换文件不会提交新的 AI 任务，不抢焦点；分屏隐藏时结果仍归属原文件。关闭或替换分屏结果后停止后续轮询，迟到结果不重新打开窗口。完成后 Refresh 才针对当前快照执行新请求。AI Explain 1.3.1 需要此能力，旧版宿主应升级；旧插件不返回 pending 时保持原行为。

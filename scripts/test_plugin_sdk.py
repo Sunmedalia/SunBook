@@ -28,6 +28,19 @@ class PluginSDKTests(unittest.TestCase):
                 plugin.dispatch("execute", {"command": "preview"})
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
+    def test_static_previews_require_capability_and_reject_edits(self):
+        result = {"preview": {"kind": "markdown", "mode": "static", "text": "AI 解释"}}
+        plugin = sdk.Plugin({"explain": lambda doc: result})
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["preview.markdown"]})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "explain"})
+        plugin.capabilities.add("preview.markdown.static")
+        self.assertEqual(plugin.dispatch("execute", {"command": "explain"}), result)
+        result["edits"] = [{"start": 0, "end": 0, "text": "patch"}]
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "explain"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
     def test_schema_version_pattern_accepts_checked_in_example(self):
         schema = json.loads((ROOT / "docs/plugins/manifest-v1.schema.json").read_text())
         pattern = schema["properties"]["version"]["pattern"]
@@ -70,6 +83,24 @@ class PluginSDKTests(unittest.TestCase):
             self.assertIn("error", responses[1])
             self.assertEqual(responses[1]["id"], 2)
             self.assertEqual(responses[2]["result"], {})
+
+    def test_settings_are_per_invocation_and_do_not_change_document(self):
+        plugin = sdk.Plugin({"settings": lambda doc: {"message": plugin.settings.get("model", "default")}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        self.assertEqual(plugin.dispatch("execute", {"command": "settings", "settings": {"model": "custom"}}), {"message": "custom"})
+        self.assertEqual(plugin.dispatch("execute", {"command": "settings"}), {"message": "default"})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "settings", "settings": []})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
+    def test_pending_configuration_test_result_requires_boolean(self):
+        plugin = sdk.Plugin({"test": lambda doc: {"pending": True, "body": "Testing"}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        self.assertTrue(plugin.dispatch("execute", {"command": "test"})["pending"])
+        plugin.commands["test"] = lambda doc: {"pending": "yes"}
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "test"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
 
     def test_vendored_example_sdk_matches(self):
         canonical = (ROOT / "sdk/python/sunbook_plugin.py").read_bytes()

@@ -415,6 +415,7 @@ def main():
                      "switch back to original branch")
 
             example = Path(__file__).resolve().parent.parent / "examples" / "text-tools"
+            example_version = json.loads((example / "plugin.json").read_text())["version"]
             run_command("Plugins: Install Local Plugin")
             wait_for(lambda: has_text(b"Install Plugin Folder"), "plugin folder prompt")
             paste(str(example))
@@ -425,7 +426,7 @@ def main():
             os.write(master, b"\r")
             wait_for(lambda: has_text(b"document.edit"), "plugin permission review")
             os.write(master, b"\r")
-            wait_for(lambda: has_text("ready · 1.0.0".encode()), "plugin starts after review")
+            wait_for(lambda: has_text(("ready · " + example_version).encode()), "plugin starts after review")
             run_command("Text Tools: Count Words")
             wait_for(lambda: has_text(b"Document summary") and has_text(b"Words:"), "plugin command output")
             clear_output()
@@ -437,7 +438,7 @@ def main():
             os.write(master, b"\r")
             wait_for(lambda: has_text(b"Disable plugin"), "enabled plugin actions")
             os.write(master, b"\r")
-            wait_for(lambda: has_text("disabled · 1.0.0".encode()), "disable plugin stops its process")
+            wait_for(lambda: has_text(("disabled · " + example_version).encode()), "disable plugin stops its process")
 
             os.write(master, b"\r")
             wait_for(lambda: has_text(b"Remove plugin"), "disabled plugin removal action")

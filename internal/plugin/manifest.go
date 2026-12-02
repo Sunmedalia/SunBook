@@ -23,19 +23,22 @@ const EditDocument = "document.edit"
 const Network = "network"
 
 type Command struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	SettingsTest bool   `json:"settingsTest,omitempty"`
 }
 type Manifest struct {
-	Schema      string    `json:"$schema,omitempty"`
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	APIVersion  int       `json:"apiVersion"`
-	Description string    `json:"description,omitempty"`
-	Command     []string  `json:"command"`
-	Permissions []string  `json:"permissions"`
-	Commands    []Command `json:"commands"`
+	Schema              string    `json:"$schema,omitempty"`
+	ID                  string    `json:"id"`
+	Name                string    `json:"name"`
+	Version             string    `json:"version"`
+	APIVersion          int       `json:"apiVersion"`
+	Description         string    `json:"description,omitempty"`
+	Command             []string  `json:"command"`
+	Permissions         []string  `json:"permissions"`
+	Commands            []Command `json:"commands"`
+	Settings            []Setting `json:"settings,omitempty"`
+	SettingsTestCommand string    `json:"settingsTestCommand,omitempty"`
 }
 type Preference struct {
 	Enabled     bool   `json:"enabled"`
@@ -136,6 +139,9 @@ func ReadManifest(dir string) (Entry, error) {
 			return entry, errors.New("invalid or duplicate contributed command")
 		}
 		seen[c.ID] = true
+	}
+	if err = m.validateSettings(); err != nil {
+		return entry, err
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err

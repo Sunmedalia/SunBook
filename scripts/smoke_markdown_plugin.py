@@ -175,7 +175,7 @@ def main():
             os.write(master, b"\r")
             wait(lambda: shown("document.edit"), "permission review")
             os.write(master, b"\r")
-            wait(lambda: shown("ready · 1.2.0"), "sandboxed plugin readiness")
+            wait(lambda: shown("ready · " + json.loads((source / "plugin.json").read_text())["version"]), "sandboxed plugin readiness")
             command("Markdown Tools: Format Markdown in Split Preview")
             wait(lambda: shown("Live preview"), "live preview beside original file")
 
@@ -223,7 +223,7 @@ def main():
             wait(lambda: shown("Markdown source"), "current Markdown source mode")
             command("Plugins: Toggle Preview Source / Reading")
             wait(lambda: shown("Live preview"), "reading mode restored")
-            command("Plugins: Format Preview Document")
+            command("Plugins: Format / Refresh Preview")
             formatted = "# 项目计划 👩‍💻\n\n## 准备\n\n- [ ] 编写文档\n- [x] 测试功能\n\n### 发布\n"
             wait(lambda: shown("Markdown formatted"), "fresh formatting applied")
             os.write(master, b"\x13")
@@ -235,7 +235,7 @@ def main():
                 lambda: notes.read_text() == original,
                 "formatting undoes in one transaction",
             )
-            command("Plugins: Close Formatting Preview")
+            command("Plugins: Close Preview")
             wait(lambda: not shown("Live preview"), "close right preview")
             if notes.read_text() != original:
                 raise AssertionError("closing preview changed the document")

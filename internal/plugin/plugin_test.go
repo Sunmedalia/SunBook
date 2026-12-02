@@ -134,9 +134,18 @@ func TestPluginHelper(t *testing.T) {
 				time.Sleep(time.Minute)
 			case "stall":
 				time.Sleep(time.Minute)
+			case "settings":
+				var inv Invocation
+				if err := json.Unmarshal(req.Params, &inv); err != nil {
+					os.Exit(2)
+				}
+				if len(inv.Settings) != 1 || inv.Document != nil {
+					os.Exit(2)
+				}
+				result = Result{Message: fmt.Sprint(inv.Settings["model"])}
 			case "edits":
 				result = Result{Edits: []Edit{{Start: 0, End: 1, Text: "X"}}}
-			case "preview", "bad-preview", "large-preview":
+			case "preview", "bad-preview", "large-preview", "static-preview", "static-edits", "bad-preview-mode":
 				preview := &Preview{Kind: "markdown", Text: "# Heading"}
 				if mode == "bad-preview" {
 					preview.Kind = "html"
@@ -144,7 +153,16 @@ func TestPluginHelper(t *testing.T) {
 				if mode == "large-preview" {
 					preview.Text = strings.Repeat("x", 1024*1024+1)
 				}
+				if mode == "static-preview" || mode == "static-edits" {
+					preview.Mode = "static"
+				}
+				if mode == "bad-preview-mode" {
+					preview.Mode = "invalid"
+				}
 				result = Result{Preview: preview}
+				if mode == "static-edits" {
+					result = Result{Preview: preview, Edits: []Edit{{Start: 0, End: 0, Text: "unsafe"}}}
+				}
 			case "log-flood":
 				fmt.Fprint(os.Stderr, strings.Repeat("x", 2*1024*1024))
 				result = Result{Message: "should be rejected"}

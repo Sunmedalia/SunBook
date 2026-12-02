@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
 
@@ -12,6 +13,7 @@ import (
 // and Git comparisons. The source always uses its real editor.View.
 type pluginSplitPreview struct {
 	Outcome                    *pluginOutcome
+	StaticBuffer               *text.Buffer
 	Reading                    bool
 	Top                        int
 	Left                       int
@@ -43,10 +45,80 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 		a.markdownPreview = p
 	}
 	p.Outcome = out
+	p.StaticBuffer = nil
+	if out.result.Preview.Mode == "static" {
+		p.StaticBuffer = text.New(out.result.Preview.Text)
+		p.RenderWidth = -1
+		p.Top, p.Left = 0, 0
+	}
 	a.keepDocument(out.doc)
 	a.focus = "editor"
 	a.completion, a.completionDue = nil, zeroTime
+	if p.StaticBuffer != nil {
+		a.schedulePluginSplitPoll(p, out)
+		a.notify("Read-only explanation · AI results update automatically · source remains editable")
+		return
+	}
 	a.notify("Live Markdown preview · edit on the left · Format applies one undo step")
+}
+
+// Queries retain the original invocation, including selections and settings.
+// Editing or switching files must never submit another snapshot as a new AI job.
+func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome) {
+	if !out.result.Pending || out.invocation == nil || out.polling || a.markdownPreview != p || p.Outcome != out {
+		return
+	}
+	out.polling = true
+	time.AfterFunc(250*time.Millisecond, func() {
+		a.post(func() {
+			if a.markdownPreview != p || p.Outcome != out {
+				out.polling = false
+				return
+			}
+			if time.Now().After(out.pollDeadline) {
+				out.polling = false
+				a.failPluginSplitPoll(p, out, "AI request exceeded 130 seconds. Restart the plugin or adjust the timeout, then retry.")
+				return
+			}
+			invocation := *out.invocation
+			go func() {
+				result, err := a.plugins.Invoke(a.ctx, out.id, invocation)
+				a.post(func() {
+					out.polling = false
+					if a.markdownPreview != p || p.Outcome != out {
+						return
+					}
+					if err != nil {
+						a.failPluginSplitPoll(p, out, err.Error())
+						return
+					}
+					if result.Preview == nil || result.Preview.Mode != "static" || len(result.Edits) > 0 {
+						a.failPluginSplitPoll(p, out, "AI result must be a read-only explanation preview.")
+						return
+					}
+					out.result = result
+					if p.StaticBuffer.String() != result.Preview.Text {
+						p.StaticBuffer = text.New(result.Preview.Text)
+						p.RenderWidth = -1
+						p.Due = zeroTime
+					}
+					if !result.Pending {
+						out.invocation = nil
+					}
+					a.schedulePluginSplitPoll(p, out)
+				})
+			}()
+		})
+	})
+}
+
+func (a *App) failPluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome, message string) {
+	out.result.Pending = false
+	out.result.Preview = &plugin.Preview{Kind: "markdown", Mode: "static", Text: "# AI 解释失败\n\n" + message + "\n\n修正配置后点击 Refresh 重试。"}
+	out.invocation = nil
+	p.StaticBuffer = text.New(out.result.Preview.Text)
+	p.RenderWidth = -1
+	p.Due = zeroTime
 }
 
 func (a *App) pluginPreview() *pluginSplitPreview {
@@ -70,6 +142,18 @@ func (a *App) applyPluginSplit() {
 		return
 	}
 	out := p.Outcome
+	if p.StaticBuffer != nil {
+		if out.result.Pending {
+			a.schedulePluginSplitPoll(p, out)
+			a.notify("AI explanation is running; result will appear automatically")
+			return
+		}
+		if out.id != "" && out.command != "" {
+			p.ApplyWhenReady = true
+			a.invokePluginCommand(out.id, out.command, p)
+		}
+		return
+	}
 	if out.doc.Buffer != out.buffer || out.doc.Buffer.Version != out.version {
 		// Formatting is explicit; obtain a fresh proposal after edits. The renderer
 		// does not invoke plugin processes for every keystroke.
@@ -101,8 +185,15 @@ func (a *App) togglePluginSplitMode() {
 	}
 }
 
+func (p *pluginSplitPreview) contentBuffer() *text.Buffer {
+	if p.StaticBuffer != nil {
+		return p.StaticBuffer
+	}
+	return p.Outcome.doc.Buffer
+}
+
 func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
-	b := p.Outcome.doc.Buffer
+	b := p.contentBuffer()
 	if p.Rendering || (p.RenderWidth == width && p.RenderBuffer == b && p.RenderVersion == b.Version) {
 		return
 	}
@@ -124,7 +215,7 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 				return
 			}
 			p.Rendering = false
-			if p.Outcome.doc.Buffer == b && b.Version == version {
+			if p.contentBuffer() == b && b.Version == version {
 				p.Rendered = lines
 			} else {
 				p.RenderWidth = -1
@@ -147,11 +238,24 @@ func (a *App) drawPluginSplit() {
 	if p.Reading {
 		label = "Live preview"
 	}
+	if p.StaticBuffer != nil {
+		label = p.Outcome.result.Title
+		if label == "" {
+			label = "Explanation"
+		}
+		if p.Outcome.doc.Buffer != p.Outcome.buffer || p.Outcome.doc.Buffer.Version != p.Outcome.version {
+			label += " · source changed"
+		}
+	}
 	a.put(r.X+1, 2, r.W-2, label, a.accent.Bold(true))
 	x := r.X
+	applyLabel, applyHint := "Format", "Format current document · one undo step"
+	if p.StaticBuffer != nil {
+		applyLabel, applyHint = "Refresh", "Run explanation command on current source / check AI result"
+	}
 	for _, action := range []struct{ label, id, hint string }{
-		{"Format", "plugins.previewApply", "Format current document · one undo step"},
-		{"Source/Read", "plugins.previewToggle", "Toggle Markdown source and live reading preview"},
+		{applyLabel, "plugins.previewApply", applyHint},
+		{"Source/Read", "plugins.previewToggle", "Toggle preview Markdown source and reading view"},
 		{"Close", "plugins.previewClose", "Close right preview"},
 	} {
 		width := text.Width(action.label, 4) + 2
@@ -170,7 +274,7 @@ func (a *App) drawPluginSplit() {
 	p.Top = max(0, min(p.Top, max(0, total-r.H)))
 	for y, index := r.Y, p.Top; y < r.Y+r.H && index < total; y, index = y+1, index+1 {
 		if !p.Reading {
-			b := p.Outcome.doc.Buffer
+			b := p.contentBuffer()
 			gutter := min(6, max(2, r.W/4))
 			a.put(r.X, y, gutter-1, lineNumber(index+1, gutter-1), a.muted)
 			a.drawComparisonLine(r.X+gutter, y, r.W-gutter-1, b.Line(index), b.LineStart(index), p.Left, nil, a.base)
@@ -215,7 +319,7 @@ func (a *App) pluginSplitTotal() int {
 	if p.Reading {
 		return len(p.Rendered)
 	}
-	return p.Outcome.doc.Buffer.LineCount()
+	return p.contentBuffer().LineCount()
 }
 
 func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {

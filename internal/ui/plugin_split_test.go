@@ -1,10 +1,15 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode"
 
@@ -388,5 +393,268 @@ func TestMarkdownTableNarrowFlowPreservesAllColumns(t *testing.T) {
 				t.Fatal("table dropped a column", width, value)
 			}
 		}
+	}
+}
+
+func TestStaticExplanationNeverRendersOrAppliesSource(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	source := "package main\n\nfunc main() {}\n// 中文 👩‍💻 é\n"
+	d.Buffer = text.New(source)
+	originalBuffer, version := d.Buffer, d.Buffer.Version
+	explanation := "# AI 解释\n\nmain 是入口函数。"
+	out := &pluginOutcome{name: "AI Explain", doc: d, buffer: d.Buffer, version: version,
+		result: plugin.Result{Title: "AI Explanation", Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: explanation}}}
+	a.openPluginSplit(out)
+	p := a.pluginPreview()
+	render := func() {
+		a.draw()
+		waitPluginUI(t, a, func() bool { a.draw(); return !p.Rendering && p.RenderBuffer == p.StaticBuffer })
+	}
+	render()
+	if !strings.Contains(renderedMarkdown(p), "入口函数") || strings.Contains(renderedMarkdown(p), "package main") {
+		t.Fatal("explanation replaced with source", renderedMarkdown(p))
+	}
+	for _, b := range a.buttons {
+		if b.Command == "plugins.previewApply" && !strings.Contains(b.Hint, "AI result") {
+			t.Fatal("static pane has a format button", b)
+		}
+	}
+	a.applyPluginSplit()
+	a.togglePluginSplitMode()
+	if p.contentBuffer().String() != explanation {
+		t.Fatal("source mode exposes wrong text")
+	}
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModCtrl), "ctrl+enter")
+	if d.Buffer != originalBuffer || d.Buffer.Version != version || d.Buffer.String() != source {
+		t.Fatal("explanation changed document")
+	}
+	a.focus = "editor"
+	a.view().Set(d.Buffer.Len(), false)
+	a.paste("// user edit\n")
+	a.togglePluginSplitMode()
+	render()
+	if !strings.Contains(renderedMarkdown(p), "入口函数") || strings.Contains(renderedMarkdown(p), "user edit") {
+		t.Fatal("editing replaced explanation")
+	}
+	a.execute("edit.undo")
+	if d.Buffer.String() != source {
+		t.Fatal("source undo failed")
+	}
+	other := editor.New()
+	a.addDocument(other)
+	if a.pluginPreview() != nil {
+		t.Fatal("explanation leaked across files")
+	}
+	a.activate(d)
+	if a.pluginPreview() != p {
+		t.Fatal("explanation lost on return")
+	}
+	out2 := *out
+	out2.result.Preview = &plugin.Preview{Kind: "markdown", Mode: "static", Text: "# New explanation"}
+	a.openPluginSplit(&out2)
+	render()
+	if !strings.Contains(renderedMarkdown(p), "New explanation") {
+		t.Fatal("refresh kept old explanation")
+	}
+	a.closePluginSplit()
+	if d.Buffer.String() != source {
+		t.Fatal("close changed source")
+	}
+}
+
+func TestAIExplainInstalledPluginHTTPAndSplit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Error("missing configured API key")
+		}
+		var payload struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload.Messages) != 2 {
+			t.Error("invalid AI request", err)
+			http.Error(w, "invalid", 400)
+			return
+		}
+		if payload.Messages[1].Content != "package main\nfunc main() {}\n" {
+			t.Error("wrong snapshot", payload.Messages[1].Content)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"# AI 解释\n\nmain 是程序入口。"}}]}`)
+	}))
+	defer server.Close()
+	a := examplePluginApp(t, "ai-explain")
+	status := a.pluginStatuses[0]
+	if status.Entry.Manifest.Allows(plugin.EditDocument) || !status.Entry.Manifest.Allows(plugin.Network) {
+		t.Fatal("AI plugin has wrong permissions")
+	}
+	if err := a.savePluginSetting(status.Entry.Manifest, "endpoint", server.URL+"/v1/chat/completions"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.savePluginSetting(status.Entry.Manifest, "model", "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.savePluginSetting(status.Entry.Manifest, "api-key", "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	entry := status.Entry
+	a.setPluginEnabled(plugin.Status{Entry: entry}, true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+	d := a.view().Doc
+	source := "package main\nfunc main() {}\n"
+	d.Buffer = text.New(source)
+	b, version := d.Buffer, d.Buffer.Version
+	a.execute("plugin.ai-explain/explain-file")
+	waitPluginUI(t, a, func() bool { return a.pluginPreview() != nil })
+	p := a.pluginPreview()
+	waitPluginUI(t, a, func() bool { return strings.Contains(p.StaticBuffer.String(), "程序入口") })
+	if !strings.Contains(p.StaticBuffer.String(), "程序入口") || calls.Load() != 1 {
+		t.Fatal("HTTP explanation did not reach split", p.StaticBuffer.String(), calls.Load())
+	}
+	a.togglePluginSplitMode()
+	a.applyPluginSplit()
+	waitPluginUI(t, a, func() bool { return !p.ApplyWhenReady })
+	if d.Buffer != b || d.Buffer.Version != version || d.Buffer.String() != source {
+		t.Fatal("AI explanation modified code")
+	}
+	// A refresh result must not reopen a pane closed during the request.
+	a.applyPluginSplit()
+	a.closePluginSplit()
+	waitPluginUI(t, a, func() bool { return !p.ApplyWhenReady })
+	if a.pluginPreview() != nil {
+		t.Fatal("late refresh reopened explanation")
+	}
+}
+
+func TestStaticRefreshCannotApplyLiveEdits(t *testing.T) {
+	a := examplePluginApp(t, "markdown-tools")
+	directory := a.pluginStatuses[0].Entry.Directory
+	source := `from sunbook_plugin import Plugin
+count = 0
+def run(doc):
+    global count
+    count += 1
+    if count == 1:
+        return {'preview': {'kind': 'markdown', 'mode': 'static', 'text': 'Explanation'}}
+    return {'preview': {'kind': 'markdown', 'text': 'replacement'}, 'edits': [{'start': 0, 'end': len(doc['text'].encode()), 'text': 'replacement'}]}
+Plugin({'format-preview': run}).run()
+`
+	if err := os.WriteFile(filepath.Join(directory, "main.py"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := plugin.ReadManifest(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.setPluginEnabled(plugin.Status{Entry: entry}, true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+	d := a.view().Doc
+	d.Buffer = text.New("Original 中文")
+	a.execute("plugin.markdown-tools/format-preview")
+	waitPluginUI(t, a, func() bool { return a.pluginPreview() != nil })
+	p := a.pluginPreview()
+	a.applyPluginSplit()
+	waitPluginUI(t, a, func() bool { return !p.ApplyWhenReady })
+	if d.Buffer.String() != "Original 中文" || !strings.Contains(a.message, "requires a read-only") || p.StaticBuffer.String() != "Explanation" {
+		t.Fatal("static refresh allowed document edits", d.Buffer.String(), a.message)
+	}
+}
+
+func TestAIExplanationAutomaticallySettlesOriginalSnapshot(t *testing.T) {
+	for _, scenario := range []string{"edited-and-hidden", "error", "closed"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			gate := make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(gate) }) }
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var payload struct {
+					Model    string `json:"model"`
+					Messages []struct {
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if payload.Model != "original-model" || len(payload.Messages) != 2 || payload.Messages[1].Content != "original code 中文" {
+					t.Error("AI request did not preserve original snapshot/config")
+				}
+				<-gate
+				if scenario == "error" {
+					w.WriteHeader(401)
+					fmt.Fprint(w, "private-service-error")
+					return
+				}
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"# 自动解释\nOriginal snapshot explained"}}]}`)
+			}))
+			defer server.Close()
+			defer release()
+			a := examplePluginApp(t, "ai-explain")
+			status := a.pluginStatuses[0]
+			a.savePluginSetting(status.Entry.Manifest, "endpoint", server.URL+"/v1/chat/completions")
+			a.savePluginSetting(status.Entry.Manifest, "model", "original-model")
+			a.setPluginEnabled(status, true)
+			waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+			d := a.view().Doc
+			d.Buffer = text.New("original code 中文")
+			a.execute("plugin.ai-explain/explain-file")
+			waitPluginUI(t, a, func() bool { return a.pluginPreview() != nil && calls.Load() == 1 })
+			p := a.pluginPreview()
+			out := p.Outcome
+			if !out.result.Pending || out.invocation == nil {
+				t.Fatal("pending preview lacks polling snapshot")
+			}
+			if scenario == "closed" {
+				a.closePluginSplit()
+				a.showText("Other dialog", "Keep this dialog")
+				current := a.modal
+				release()
+				waitPluginUI(t, a, func() bool { return !out.polling })
+				if a.markdownPreview != nil || a.modal != current {
+					t.Fatal("late explanation reopened or replaced UI")
+				}
+				return
+			}
+			if scenario == "edited-and-hidden" {
+				a.view().Set(d.Buffer.Len(), false)
+				a.paste(" user input")
+				a.savePluginSetting(status.Entry.Manifest, "model", "new-model")
+				// Refresh while pending must retain the original task.
+				a.applyPluginSplit()
+				other := editor.New()
+				a.addDocument(other)
+			}
+			focus := a.focus
+			release()
+			waitPluginUI(t, a, func() bool { return !out.result.Pending })
+			if a.focus != focus {
+				t.Fatal("automatic result stole focus")
+			}
+			if calls.Load() != 1 {
+				t.Fatal("polling started multiple network requests", calls.Load())
+			}
+			if scenario == "error" {
+				if !strings.Contains(p.StaticBuffer.String(), "HTTP 401") || strings.Contains(p.StaticBuffer.String(), "private-service-error") {
+					t.Fatal("error did not appear automatically", p.StaticBuffer.String())
+				}
+			} else {
+				if !strings.Contains(p.StaticBuffer.String(), "Original snapshot explained") || d.Buffer.String() != "original code 中文 user input" {
+					t.Fatal("automatic result lost source edits or explanation")
+				}
+				if a.pluginPreview() != nil {
+					t.Fatal("hidden explanation appeared on another file")
+				}
+				a.activate(d)
+				if a.pluginPreview() != p {
+					t.Fatal("returning to file lost completed explanation")
+				}
+			}
+		})
 	}
 }

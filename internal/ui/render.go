@@ -786,19 +786,23 @@ func (a *App) drawModal() {
 		fieldStyle := a.inputStyle(m.Open == nil || !m.Open.EditingPath)
 		a.fill(rect{x + 2, contentY, width - 4, 1}, fieldStyle)
 		inputWidth := max(1, width-4)
+		display, cursor := m.Input, m.Cursor
+		if m.Secret {
+			display = strings.Repeat("*", len(m.Input))
+		}
 		offset := 0
-		if text.Width(m.Input[:m.Cursor], a.cfg.TabSize) >= inputWidth {
-			offset = text.Offset(m.Input, text.Width(m.Input[:m.Cursor], a.cfg.TabSize)-inputWidth+1, a.cfg.TabSize)
+		if text.Width(display[:cursor], a.cfg.TabSize) >= inputWidth {
+			offset = text.Offset(display, text.Width(display[:cursor], a.cfg.TabSize)-inputWidth+1, a.cfg.TabSize)
 		}
 		if m.Input == "" && m.Placeholder != "" {
 			a.put(x+2, contentY, inputWidth, m.Placeholder, fieldStyle.Foreground(a.colors.muted))
 		} else {
-			a.put(x+2, contentY, inputWidth, m.Input[offset:], fieldStyle)
+			a.put(x+2, contentY, inputWidth, display[offset:], fieldStyle)
 		}
 		m.InputRect = rect{x + 2, contentY, inputWidth, 1}
 		m.InputOffset = offset
 		if m.Open == nil || !m.Open.EditingPath {
-			a.screen.ShowCursor(x+2+text.Width(m.Input[offset:m.Cursor], a.cfg.TabSize), contentY)
+			a.screen.ShowCursor(x+2+text.Width(display[offset:cursor], a.cfg.TabSize), contentY)
 		}
 		contentY += 2
 		if m.Compact {

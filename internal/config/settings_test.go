@@ -130,3 +130,68 @@ func TestPluginProxyPersistsAndPreservesSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginSettingsPersistOutsidePackageAndGeneralConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom.json")
+	original := []byte(`{"tabSize":2,"future":true}`)
+	if err := os.WriteFile(path, original, 0644); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]map[string]any{"ai-explain": {"endpoint": "https://example.invalid/v1/chat/completions", "api-key": "private-test-key", "max-tokens": 1024}, "other": {"option": "preserved"}}
+	if err := SavePluginSettings(path, values); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil || c.PluginSettings["ai-explain"]["api-key"] != "private-test-key" || c.TabSize != 2 {
+		t.Fatal("settings did not reload")
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != string(original) {
+		t.Fatal("general config changed")
+	}
+	info, err := os.Stat(PluginSettingsPath(path))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("credential file must be owner-only", err)
+	}
+	encoded, _ := json.Marshal(c)
+	if strings.Contains(string(encoded), "private-test-key") {
+		t.Fatal("secrets included in general config serialization")
+	}
+	// Even an existing permissive settings file is replaced with mode 0600.
+	if err := os.Chmod(PluginSettingsPath(path), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SavePluginSettings(path, values); err != nil {
+		t.Fatal(err)
+	}
+	info, _ = os.Stat(PluginSettingsPath(path))
+	if info.Mode().Perm() != 0600 {
+		t.Fatal("existing settings permissions not restricted")
+	}
+	// A custom config never shares credentials with an adjacent config.
+	other, err := Load(filepath.Join(filepath.Dir(path), "other.json"))
+	if err != nil || len(other.PluginSettings) != 0 {
+		t.Fatal("settings leaked to another config")
+	}
+}
+
+func TestPluginSettingsInvalidFileIsPreserved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	malformed := []byte(`{"plugins":{"secret":"private-test-key"}}`)
+	if err := os.WriteFile(PluginSettingsPath(path), malformed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || strings.Contains(err.Error(), "private-test-key") {
+		t.Fatal("invalid settings not rejected safely")
+	}
+	// Bad JSON must never be silently replaced.
+	malformed = []byte(`{"plugins":`)
+	os.WriteFile(PluginSettingsPath(path), malformed, 0600)
+	if err := SavePluginSettings(path, nil); err == nil {
+		t.Fatal("invalid JSON overwritten")
+	}
+	data, _ := os.ReadFile(PluginSettingsPath(path))
+	if string(data) != string(malformed) {
+		t.Fatal("invalid file changed")
+	}
+}

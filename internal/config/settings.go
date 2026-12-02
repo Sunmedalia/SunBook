@@ -21,6 +21,10 @@ func SaveIcons(path, files, activity string) error {
 // Merge only the requested fields, preserving unknown keys, permissions and
 // config symlinks. Atomic replacement also protects the first settings save.
 func saveSettings(path string, changes map[string]any) error {
+	return saveSettingsMode(path, changes, false)
+}
+
+func saveSettingsMode(path string, changes map[string]any, private bool) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
 	}
@@ -36,6 +40,9 @@ func saveSettings(path string, changes map[string]any) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	if private {
+		mode = 0600
 	}
 	if settings == nil {
 		settings = map[string]json.RawMessage{}
@@ -80,4 +87,29 @@ func SavePlugins(path string, preferences map[string]plugin.Preference) error {
 
 func SavePluginProxy(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"pluginUseGHProxy": enabled})
+}
+
+// Keep per-plugin configuration outside packages and the general config file.
+// API keys are stored as plaintext in an owner-only file, never in diagnostics.
+func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }
+
+func LoadPluginSettings(path string) (map[string]map[string]any, error) {
+	data, err := os.ReadFile(PluginSettingsPath(path))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read plugin settings: %w", err)
+	}
+	var settings struct {
+		Plugins map[string]map[string]any `json:"plugins"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return nil, fmt.Errorf("invalid plugin settings file")
+	}
+	return settings.Plugins, nil
+}
+
+func SavePluginSettings(path string, values map[string]map[string]any) error {
+	return saveSettingsMode(PluginSettingsPath(path), map[string]any{"plugins": values}, true)
 }

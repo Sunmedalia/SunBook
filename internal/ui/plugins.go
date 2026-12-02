@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
@@ -118,6 +119,9 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
+	if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
+		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Action: func() { a.configurePlugin(status.Entry.Manifest) }})
+	}
 	if status.State == plugin.Invalid && a.cfg.Plugins[id].Enabled {
 		items = append(items, item{Label: "Disable configured plugin", Action: func() { a.setPluginEnabled(status, false) }})
 	}
@@ -192,6 +196,12 @@ func (a *App) installPlugin() {
 func (a *App) runPluginCommand(id, command string) { a.invokePluginCommand(id, command, nil) }
 
 func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPreview) {
+	for _, status := range a.pluginStatuses {
+		if status.Entry.Manifest.ID == id && status.Entry.Manifest.IsSettingsTest(command) {
+			a.testPluginConfigurationCommand(status.Entry.Manifest, command)
+			return
+		}
+	}
 	started := false
 	defer func() {
 		if formatting != nil && !started {
@@ -229,10 +239,15 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			doc.Selections = append(doc.Selections, plugin.Position{Anchor: sel.Anchor, Head: sel.Head})
 		}
 	}
+	values, settingsErr := status.Entry.Manifest.ResolveSettings(a.cfg.PluginSettings[id])
+	if settingsErr != nil {
+		a.notify(settingsErr.Error())
+		return
+	}
 	a.notify("Running " + status.Entry.Manifest.Name + "…")
 	started = true
 	go func() {
-		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc})
+		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc, Settings: values})
 		var changes []text.Edit
 		if err == nil && len(result.Edits) > 0 {
 			changes, err = validatePluginEdits(doc.Text, result.Edits)
@@ -251,7 +266,11 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 					return
 				}
 				if d.Buffer != buffer || d.Buffer.Version != version || a.modal != nil {
-					a.notify("Document changed; formatting cancelled. Click Format to retry")
+					if formatting.StaticBuffer != nil {
+						a.notify("Document changed; explanation refresh cancelled. Click Refresh to retry")
+					} else {
+						a.notify("Document changed; formatting cancelled. Click Format to retry")
+					}
 					return
 				}
 			}
@@ -260,9 +279,21 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				return
 			}
 			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, result: result, edits: changes, path: doc.Path}
+			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
+				a.lastPluginResult.invocation = &plugin.Invocation{Command: command, Document: doc, Settings: values}
+				a.lastPluginResult.pollDeadline = time.Now().Add(130 * time.Second)
+			}
 			if formatting != nil {
 				if result.Preview == nil {
-					a.notify("Plugin did not return a formatting preview")
+					a.notify("Plugin did not return a preview")
+					return
+				}
+				if formatting.StaticBuffer != nil || result.Preview.Mode == "static" {
+					if result.Preview.Mode != "static" {
+						a.notify("Explanation refresh requires a read-only static preview")
+						return
+					}
+					a.openPluginSplit(a.lastPluginResult)
 					return
 				}
 				formatting.Outcome = a.lastPluginResult
@@ -283,6 +314,9 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 }
 
 type pluginOutcome struct {
+	invocation              *plugin.Invocation
+	pollDeadline            time.Time
+	polling                 bool
 	id, command, name, path string
 	doc                     *editor.Document
 	buffer                  *text.Buffer

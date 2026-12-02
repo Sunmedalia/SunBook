@@ -58,6 +58,8 @@ type modal struct {
 	Items, Visible               []item
 	Selected, Top                int
 	InputEnabled, Filter         bool
+	Secret                       bool
+	ClearSecret                  func()
 	Compact                      bool
 	AutoHeight                   bool
 	Body                         []string
@@ -506,7 +508,7 @@ func (a *App) openFile(path string, preview bool) error {
 	return nil
 }
 func (a *App) changed(d *editor.Document) {
-	if p := a.markdownPreview; p != nil && p.Outcome.doc == d {
+	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
 		p.Due = time.Now().Add(100 * time.Millisecond)
 	}
 	a.scheduleMaintenance(d)

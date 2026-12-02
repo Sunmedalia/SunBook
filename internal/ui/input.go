@@ -624,6 +624,10 @@ func (a *App) modalAccept() {
 }
 func (a *App) modalKey(e *tcell.EventKey, name string) {
 	m := a.modal
+	if m.Secret && name == "ctrl+d" && m.ClearSecret != nil {
+		m.ClearSecret()
+		return
+	}
 	if m.FindNavigate != nil {
 		switch name {
 		case "enter", "f3", "down":
@@ -804,7 +808,11 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			return
 		}
 		if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
-			m.Cursor = m.InputOffset + text.Offset(m.Input[m.InputOffset:], x-m.InputRect.X, a.cfg.TabSize)
+			if m.Secret {
+				m.Cursor = text.Snap(m.Input, min(len(m.Input), m.InputOffset+max(0, x-m.InputRect.X)))
+			} else {
+				m.Cursor = m.InputOffset + text.Offset(m.Input[m.InputOffset:], x-m.InputRect.X, a.cfg.TabSize)
+			}
 			return
 		}
 		if wheel != 0 {

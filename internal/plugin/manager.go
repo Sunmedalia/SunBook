@@ -149,9 +149,14 @@ func (m *Manager) Invoke(ctx context.Context, id string, inv Invocation) (Result
 	if !declared {
 		return Result{}, errors.New("plugin command is not declared")
 	}
-	if !r.entry.Manifest.Allows(ReadDocument) {
+	if !r.entry.Manifest.Allows(ReadDocument) || r.entry.Manifest.IsSettingsTest(inv.Command) {
 		inv.Document = nil
 	}
+	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
+	if err != nil {
+		return Result{}, err
+	}
+	inv.Settings = values
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return r.invoke(ctx, inv)

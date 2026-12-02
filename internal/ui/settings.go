@@ -22,6 +22,7 @@ func (a *App) settings() {
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
 			{Label: "File Icons…", Detail: files, Action: a.chooseFileIcons},
 			{Label: "Button & Sidebar Icons…", Detail: buttons, Action: a.chooseActionIcons},
+			{Label: "Plugin Settings…", Detail: "Configure installed plugins", Action: a.configurePlugins},
 			{Label: "Plugins…", Detail: "Install, enable and inspect health", Action: func() { a.showSidebar("Plugins"); a.refreshPlugins() }},
 		}})
 }

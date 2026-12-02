@@ -161,7 +161,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -200,9 +200,15 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			}
 			if err == nil && result.Preview != nil {
 				preview := result.Preview
-				if preview.Kind != "markdown" || len(preview.Text) > 1024*1024 || !utf8.ValidString(preview.Text) || strings.ContainsRune(preview.Text, 0) {
+				if (preview.Mode != "" && preview.Mode != "static") || preview.Kind != "markdown" || len(preview.Text) > 1024*1024 || !utf8.ValidString(preview.Text) || strings.ContainsRune(preview.Text, 0) {
 					err = errors.New("invalid Markdown preview; expected UTF-8 text up to 1 MiB without NUL")
 				}
+			}
+			if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
+				err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
+			}
+			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil) {
+				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits or previews"}
 			}
 			job.result <- callResult{result: result, err: err}
 			var applicationError *RPCError

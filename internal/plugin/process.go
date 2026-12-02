@@ -29,8 +29,9 @@ type Document struct {
 	Selections []Position `json:"selections"`
 }
 type Invocation struct {
-	Command  string    `json:"command"`
-	Document *Document `json:"document,omitempty"`
+	Command  string         `json:"command"`
+	Settings map[string]any `json:"settings,omitempty"`
+	Document *Document      `json:"document,omitempty"`
 }
 type Edit struct {
 	Start int    `json:"start"`
@@ -38,6 +39,7 @@ type Edit struct {
 	Text  string `json:"text"`
 }
 type Result struct {
+	Pending bool     `json:"pending,omitempty"`
 	Title   string   `json:"title,omitempty"`
 	Message string   `json:"message,omitempty"`
 	Body    string   `json:"body,omitempty"`
@@ -47,12 +49,14 @@ type Result struct {
 type Preview struct {
 	Kind string `json:"kind"`
 	Text string `json:"text"`
+	Mode string `json:"mode,omitempty"`
 }
 
 func (p *Preview) UnmarshalJSON(raw []byte) error {
 	var fields struct {
 		Kind *string `json:"kind"`
 		Text *string `json:"text"`
+		Mode string  `json:"mode"`
 	}
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
@@ -60,7 +64,7 @@ func (p *Preview) UnmarshalJSON(raw []byte) error {
 	if fields.Kind == nil || fields.Text == nil {
 		return errors.New("preview requires kind and text")
 	}
-	p.Kind, p.Text = *fields.Kind, *fields.Text
+	p.Kind, p.Text, p.Mode = *fields.Kind, *fields.Text, fields.Mode
 	return nil
 }
 

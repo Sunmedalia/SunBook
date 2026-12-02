@@ -151,6 +151,8 @@ Git 操作针对磁盘上已保存的文件；点击 Git 侧栏分支名称、�
 
 新增 [Markdown Tools](examples/markdown-tools)：Markdown 格式化、左右分屏阅读/源码预览，以及目录更新、待办进度和任务状态切换。F1 搜索 **Markdown Tools: Format Markdown in Split Preview**，直接在原文件右侧打开实时预览，左侧继续编辑；点击右侧 **Format** 单独应用格式化，**Close** 关闭，不新增标签。支持中文和多选区，修改可一次撤销，无需联网。
 
+新增 [AI Explain](examples/ai-explain)：整文件或选区 AI 解释，在源码右侧显示独立只读分屏，保留原代码内容。支持本机模型与云端聊天补全服务，后台生成、手动 Refresh 查看结果；本地安装后在插件详情 Configure… 中配置服务、模型与 API Key。
+
 ```sh
 go run ./cmd/sunbook --check-plugin examples/text-tools
 ```

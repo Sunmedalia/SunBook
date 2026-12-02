@@ -6,6 +6,7 @@
   "properties": {
     "title": {"type": "string", "maxLength": 200},
     "message": {"type": "string", "maxLength": 4096},
+    "pending": {"type": "boolean", "description": "Configuration test is running; host polls the test command."},
     "body": {"type": "string", "maxLength": 262144},
     "edits": {
       "type": ["array", "null"],
@@ -25,6 +26,7 @@
       "required": ["kind", "text"],
       "properties": {
         "kind": {"const": "markdown"},
+        "mode": {"enum": ["", "static"], "description": "Omit for live document rendering; static renders supplied text without edits."},
         "text": {"type": "string", "maxLength": 1048576, "pattern": "^[^\u0000]*$"}
       }
     }

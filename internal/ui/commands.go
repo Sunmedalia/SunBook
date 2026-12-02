@@ -31,11 +31,12 @@ func (a *App) registerCommands() {
 		{"app.quit", "Quit SunBook", "ctrl+q", a.confirmExit},
 		{"app.commands", "Show Command Palette", "ctrl+shift+p", a.palette},
 		{"app.help", "Help: Keyboard Shortcuts", "", a.help},
+		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
 		{"plugins.manage", "Plugins: Manage Installed Plugins", "", func() { a.showSidebar("Plugins") }},
 		{"plugins.lastResult", "Plugins: Show Last Result", "", a.showLastPluginResult},
-		{"plugins.previewApply", "Plugins: Format Preview Document", "", a.applyPluginSplit},
+		{"plugins.previewApply", "Plugins: Format / Refresh Preview", "", a.applyPluginSplit},
 		{"plugins.previewToggle", "Plugins: Toggle Preview Source / Reading", "", a.togglePluginSplitMode},
-		{"plugins.previewClose", "Plugins: Close Formatting Preview", "", func() {
+		{"plugins.previewClose", "Plugins: Close Preview", "", func() {
 			if a.pluginPreview() != nil {
 				a.closePluginSplit()
 			}

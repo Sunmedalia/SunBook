@@ -26,6 +26,7 @@ type Config struct {
 	PluginUseGHProxy bool                         `json:"pluginUseGHProxy,omitempty"`
 	PluginCatalogURL string                       `json:"pluginCatalogURL,omitempty"`
 	Plugins          map[string]plugin.Preference `json:"plugins,omitempty"`
+	PluginSettings   map[string]map[string]any    `json:"-"`
 	FilePath         string                       `json:"-"`
 	ActivityIcons    string                       `json:"activityIcons"`
 	FileIcons        string                       `json:"fileIcons"`
@@ -57,6 +58,11 @@ func Path() string {
 func Load(path string) (Config, error) {
 	c := Default()
 	c.FilePath, _ = filepath.Abs(path)
+	values, err := LoadPluginSettings(c.FilePath)
+	if err != nil {
+		return c, err
+	}
+	c.PluginSettings = values
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return c, nil

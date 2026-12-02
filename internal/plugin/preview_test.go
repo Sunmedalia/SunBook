@@ -39,3 +39,28 @@ func TestMarkdownPreviewProtocolAndBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestStaticPreviewProtocolAndEditRejection(t *testing.T) {
+	for _, mode := range []string{"static-preview", "static-edits", "bad-preview-mode"} {
+		t.Run(mode, func(t *testing.T) {
+			m, entry := fixture(t, mode, []string{ReadDocument, EditDocument})
+			enable(t, m, entry)
+			result, err := m.Invoke(context.Background(), "demo", Invocation{Command: "run"})
+			if mode == "static-preview" {
+				if err != nil || result.Preview == nil || result.Preview.Mode != "static" {
+					t.Fatal("static preview rejected", result, err)
+				}
+				waitState(t, m, Ready)
+			} else {
+				if err == nil {
+					t.Fatal("unsafe preview accepted", mode)
+				}
+				if mode == "static-edits" {
+					waitState(t, m, Ready)
+				} else {
+					waitState(t, m, Restarting)
+				}
+			}
+		})
+	}
+}

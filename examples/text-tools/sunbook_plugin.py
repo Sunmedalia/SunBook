@@ -31,6 +31,7 @@ class Plugin:
         self.commands = commands
         self.initialized = False
         self.capabilities = set()
+        self.settings = {}
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -47,9 +48,15 @@ class Plugin:
             command = params.get("command")
             if command not in self.commands:
                 raise PluginError("Unknown command", -32601)
+            settings = params.get("settings", {})
+            if not isinstance(settings, dict):
+                raise PluginError("settings must be an object", -32602)
+            self.settings = dict(settings)
             result = self.commands[command](params.get("document"))
             if not isinstance(result, dict):
                 raise PluginError("Command must return a result object")
+            if "pending" in result and type(result["pending"]) is not bool:
+                raise PluginError("pending must be a boolean")
             for key, limit in (("title", 200), ("message", 4096), ("body", 256 * 1024)):
                 if key in result and (not isinstance(result[key], str)
                                       or len(result[key].encode("utf-8")) > limit):
@@ -61,7 +68,12 @@ class Plugin:
                 preview = result["preview"]
                 if "preview.markdown" not in self.capabilities:
                     raise PluginError("Update SunBook to a version that supports split Markdown previews.")
-                if (not isinstance(preview, dict) or preview.get("kind") != "markdown"
+                if isinstance(preview, dict) and preview.get("mode") == "static":
+                    if "preview.markdown.static" not in self.capabilities:
+                        raise PluginError("Update SunBook to support read-only explanation splits.")
+                    if result.get("edits"):
+                        raise PluginError("Static previews cannot propose document edits")
+                if (not isinstance(preview, dict) or preview.get("mode", "") not in ("", "static") or preview.get("kind") != "markdown"
                         or not isinstance(preview.get("text"), str)
                         or len(preview["text"].encode("utf-8")) > 1024 * 1024
                         or "\0" in preview["text"]):
