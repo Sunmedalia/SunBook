@@ -297,15 +297,16 @@ func (a *App) drawPluginSplit() {
 			badge, badgeColor = "OUTDATED", a.colors.warning
 		}
 	}
+	font := a.fontDisplay()
 	titleMax := max(0, r.W-2)
 	badgeText := " " + badge + " "
 	badgeW := text.Width(badgeText, 4)
 	if r.W >= text.Width(label, 4)+badgeW+4 && badgeW < r.W-4 {
-		badgeStyle := a.chrome.Background(a.colors.raised).Foreground(badgeColor).Bold(true)
+		badgeStyle := styleChromeHeading(a.chrome.Background(a.colors.raised).Foreground(badgeColor), font)
 		a.put(r.X+r.W-1-badgeW, 2, badgeW, badgeText, badgeStyle)
 		titleMax = max(0, r.W-3-badgeW)
 	}
-	a.put(r.X+1, 2, titleMax, fitLabel(label, titleMax), a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	a.put(r.X+1, 2, titleMax, fitLabel(label, titleMax), styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), font))
 
 	x := r.X + 1
 	if r.W < 10 {
@@ -383,29 +384,9 @@ func (a *App) drawPluginSplit() {
 			continue
 		}
 		x := r.X + 1
+		accentFg := a.accent.GetForeground()
 		for _, run := range p.Rendered[index] {
-			style := a.base
-			if run.Role&mdMuted != 0 {
-				style = a.muted
-			}
-			if run.Role&mdHeading != 0 {
-				style = style.Foreground(a.accent.GetForeground())
-			}
-			if run.Role&mdLink != 0 {
-				style = style.Foreground(a.accent.GetForeground()).Underline(tcell.UnderlineStyleSolid, a.accent.GetForeground())
-			}
-			if run.Role&mdCode != 0 {
-				style = style.Background(a.colors.inset)
-			}
-			if run.Role&mdBold != 0 {
-				style = style.Bold(true)
-			}
-			if run.Role&mdItalic != 0 {
-				style = style.Italic(true)
-			}
-			if run.Role&mdStrike != 0 {
-				style = style.StrikeThrough(true)
-			}
+			style := styleMarkdownRun(a.base, run.Role, a.colors.muted, accentFg, a.colors.inset, font)
 			a.put(x, y, max(0, r.X+r.W-1-x), run.Text, style)
 			x += text.Width(run.Text, 4)
 		}

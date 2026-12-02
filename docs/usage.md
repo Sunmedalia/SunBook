@@ -25,8 +25,8 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   Nerd Font glyphs; choose a Nerd Font in your terminal (such as Maple Mono NF),
   or set `"activityIcons": "unicode"` for ordinary character icons. This setting
   applies to toolbar and panel action icons too.
-  The bottom-left **Settings** gear opens file icons, button/sidebar icons, and
-  color theme preferences. In narrow windows use **Preferences: Settings…** in F1.
+  The bottom-left **Settings** gear opens theme, file icons, button/sidebar icons,
+  plugin settings, word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
   Each opens a persistent left sidebar; clicking the active activity hides it.
   Ctrl+B hides/restores the sidebar while the activity bar stays visible.
   Drag file tabs to reorder them, or drop a tab on an editor's left/right edge
@@ -76,6 +76,16 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   in the editor also opens the picker. It shows palette swatches and supports filtering.
   Selecting a theme updates the workbench and syntax colors immediately and
   remembers it in your active config file, including a custom `--config` path.
+- Six font display presets (**Standard**, **Editorial Italic**, **Crisp Upright**,
+  **Quiet Minimal**, **High Contrast**, and **Soft Reading**). Open **Settings →
+  Font Display…**, **Preferences: Font Display…** in F1, or `Ctrl+K Ctrl+F`. On wide
+  terminals the picker renders a live side-by-side typography showcase (tabs,
+  breadcrumbs, terminal SGR attributes, syntax-highlighted Go code with ligatures
+  and CJK text, inline diagnostics/blame, Markdown reading prose, icons, and curly
+  underlines) that updates as you move through presets; `Ctrl+↑/↓` or the mouse
+  wheel scrolls the preview pane. Selecting a preset applies across editor syntax,
+  diffs, tabs, gutters, breadcrumbs, and Markdown previews and persists to the
+  active config file.
 - Explorer has an inline filename/path filter, including files in collapsed
   directories. Click the field, or press `/` / Ctrl+F
   while the Explorer is focused. Matching is case-insensitive and fuzzy.
@@ -334,10 +344,15 @@ the UI replaces those theme overrides and preserves other config settings.
 
 `fileIcons` accepts `expressive` (default mascots/type icons) or `classic`
 (original text icons). `activityIcons` accepts `nerd` (default) or `unicode`
-for toolbar/panel and activity icons. The Settings gear configures them separately;
+for toolbar/panel and activity icons. `fontDisplay` accepts `default` (Standard),
+`editorial` (Editorial Italic), `crisp` (Crisp Upright), `minimal` (Quiet Minimal),
+`contrast` (High Contrast), or `reading` (Soft Reading) to configure terminal
+typographic presentation across syntax highlighting, workbench chrome, gutters,
+and Markdown previews. The Settings gear configures them separately;
 selection applies immediately and is saved without changing other configuration
-fields. **Preferences: File Icon Theme…** and **Preferences: Button & Sidebar Icons…**
-also open the corresponding choices directly from F1.
+fields. **Preferences: File Icon Theme…**, **Preferences: Button & Sidebar Icons…**,
+and **Preferences: Font Display…** (`Ctrl+K Ctrl+F`) also open the corresponding
+choices directly from F1.
 
 Optional fields:
 

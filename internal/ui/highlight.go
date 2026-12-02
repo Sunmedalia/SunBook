@@ -8,11 +8,27 @@ import (
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/styles"
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/config"
 	"sunbook/internal/syntax"
 	"sunbook/internal/text"
 )
 
+func applyFontAttr(attr config.FontAttr, base bool) bool {
+	switch attr {
+	case config.FontAttrOn:
+		return true
+	case config.FontAttrOff:
+		return false
+	default:
+		return base
+	}
+}
+
 func resolveTokenStyleFunc(base tcell.Style, syntaxName string) func(chroma.TokenType) tcell.Style {
+	return resolveTokenStyleFuncWithFont(base, syntaxName, config.DefaultFontDisplay().Style)
+}
+
+func resolveTokenStyleFuncWithFont(base tcell.Style, syntaxName string, font config.FontDisplayStyle) func(chroma.TokenType) tcell.Style {
 	if syntaxName == "" {
 		syntaxName = "github-dark"
 	}
@@ -41,11 +57,45 @@ func resolveTokenStyleFunc(base tcell.Style, syntaxName string) func(chroma.Toke
 		if terminalPalette {
 			style = base.Foreground(terminalTokenColor(token))
 		}
-		if entry.Bold == chroma.Yes {
+		bold := entry.Bold == chroma.Yes
+		italic := entry.Italic == chroma.Yes
+		dim := false
+		underline := false
+		switch {
+		case token.InCategory(chroma.Comment):
+			italic = applyFontAttr(font.CommentItalic, italic)
+			dim = font.CommentDim
+		case token == chroma.KeywordType || token == chroma.NameClass || token == chroma.NameNamespace || token == chroma.NameBuiltinPseudo:
+			bold = applyFontAttr(font.TypeBold, bold)
+			italic = applyFontAttr(font.TypeItalic, italic)
+			underline = font.TypeUnderline
+		case token == chroma.NameFunction || token == chroma.NameFunctionMagic || token == chroma.NameBuiltin:
+			bold = applyFontAttr(font.FunctionBold, bold)
+		case token.InCategory(chroma.Keyword):
+			bold = applyFontAttr(font.KeywordBold, bold)
+			italic = applyFontAttr(font.KeywordItalic, italic)
+		case token == chroma.OperatorWord:
+			italic = applyFontAttr(font.OperatorItalic, italic)
+		case token.InCategory(chroma.Punctuation) || token.InCategory(chroma.Operator):
+			dim = font.PunctuationDim
+		}
+		if !font.AllowBold {
+			bold = false
+		}
+		if !font.AllowItalic {
+			italic = false
+		}
+		if bold {
 			style = style.Bold(true)
 		}
-		if entry.Italic == chroma.Yes {
+		if italic {
 			style = style.Italic(true)
+		}
+		if dim {
+			style = style.Dim(true)
+		}
+		if underline {
+			style = style.Underline(tcell.UnderlineStyleDotted)
 		}
 		resolved[token] = style
 		return style
@@ -53,10 +103,14 @@ func resolveTokenStyleFunc(base tcell.Style, syntaxName string) func(chroma.Toke
 }
 
 func styleSyntaxSpans(spans []syntax.Span, base tcell.Style, syntaxName string) []tokenSpan {
+	return styleSyntaxSpansWithFont(spans, base, syntaxName, config.DefaultFontDisplay().Style)
+}
+
+func styleSyntaxSpansWithFont(spans []syntax.Span, base tcell.Style, syntaxName string, font config.FontDisplayStyle) []tokenSpan {
 	if len(spans) == 0 {
 		return nil
 	}
-	tokenStyle := resolveTokenStyleFunc(base, syntaxName)
+	tokenStyle := resolveTokenStyleFuncWithFont(base, syntaxName, font)
 	out := make([]tokenSpan, len(spans))
 	for i, sp := range spans {
 		out[i] = tokenSpan{Start: sp.Start, End: sp.End, Style: tokenStyle(sp.Token)}
@@ -69,17 +123,21 @@ func styleSyntaxSpans(spans []syntax.Span, base tcell.Style, syntaxName string) 
 // languages fall back to Chroma. Stateless snapshots stay bounded at 2 MiB
 // (persistent incremental editor trees allow up to syntax.MaxFileBytes).
 func syntaxSpans(path, source string, base tcell.Style, syntaxName string) []tokenSpan {
+	return syntaxSpansWithFont(path, source, base, syntaxName, config.DefaultFontDisplay().Style)
+}
+
+func syntaxSpansWithFont(path, source string, base tcell.Style, syntaxName string, font config.FontDisplayStyle) []tokenSpan {
 	if len(source) == 0 || len(source) > 2*1024*1024 {
 		return nil
 	}
 	if spans, handled := syntax.HighlightSource(path, []byte(source)); handled {
-		return styleSyntaxSpans(spans, base, syntaxName)
+		return styleSyntaxSpansWithFont(spans, base, syntaxName, font)
 	}
 	iterator, err := chroma.Coalesce(matchLexer(path)).Tokenise(nil, source)
 	if err != nil {
 		return nil
 	}
-	tokenStyle := resolveTokenStyleFunc(base, syntaxName)
+	tokenStyle := resolveTokenStyleFuncWithFont(base, syntaxName, font)
 	var spans []tokenSpan
 	offset := 0
 	for token := iterator(); token != chroma.EOF; token = iterator() {

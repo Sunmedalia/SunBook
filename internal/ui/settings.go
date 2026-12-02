@@ -24,6 +24,7 @@ func (a *App) settings() {
 	if a.cfg.WordWrap == "on" {
 		wrap = "On"
 	}
+	fontDisplay := a.fontDisplayPreset().Label
 	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
@@ -32,6 +33,7 @@ func (a *App) settings() {
 			{Label: "Plugin Settings…", Detail: "Configure installed plugins", Action: a.configurePlugins},
 			{Label: "Plugins…", Detail: "Install, enable and inspect health", Action: func() { a.showSidebar("Plugins"); a.refreshPlugins() }},
 			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
+			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
 		}})
 }
 

@@ -35,6 +35,8 @@ func (a *App) actionIcon(id, label string) string {
 		nerd, plain = "\uf0ec", "⇄"
 	case "view.theme":
 		nerd, plain = "\uf1fc", "◐"
+	case "view.fontDisplay":
+		nerd, plain = "\uf031", "Aa"
 	case "view.problems", "search.error":
 		nerd, plain = "\uf071", "!"
 	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose":

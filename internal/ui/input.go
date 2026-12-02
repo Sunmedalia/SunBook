@@ -660,6 +660,7 @@ func (a *App) filterModal() {
 		m.Changed(m.Input)
 	}
 	a.syncPickerPreview(m)
+	resetFontPreviewScroll(m)
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
@@ -759,11 +760,19 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			a.scrollPickerPreview(m, -1)
 			return
 		}
+		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
+			a.scrollFontPreview(m, -1)
+			return
+		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
 		if m.Preview != nil && m.Preview.Rect.H > 0 {
 			a.scrollPickerPreview(m, 1)
+			return
+		}
+		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
+			a.scrollFontPreview(m, 1)
 			return
 		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
@@ -790,32 +799,48 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		return
 	case "up":
 		if len(m.Visible) > 0 {
+			prev := m.Selected
 			m.Selected = max(0, m.Selected-1)
 			a.syncPickerPreview(m)
+			if m.Selected != prev {
+				resetFontPreviewScroll(m)
+			}
 		} else {
 			m.Top = max(0, m.Top-1)
 		}
 		return
 	case "down":
 		if len(m.Visible) > 0 {
+			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+1)
 			a.syncPickerPreview(m)
+			if m.Selected != prev {
+				resetFontPreviewScroll(m)
+			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
 		}
 		return
 	case "pageup":
 		if len(m.Visible) > 0 {
+			prev := m.Selected
 			m.Selected = max(0, m.Selected-10)
 			a.syncPickerPreview(m)
+			if m.Selected != prev {
+				resetFontPreviewScroll(m)
+			}
 		} else {
 			m.Top = max(0, m.Top-10)
 		}
 		return
 	case "pagedown":
 		if len(m.Visible) > 0 {
+			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+10)
 			a.syncPickerPreview(m)
+			if m.Selected != prev {
+				resetFontPreviewScroll(m)
+			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)
 		}

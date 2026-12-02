@@ -218,10 +218,10 @@ func (a *App) applyTheme(theme config.Theme) {
 }
 
 func (a *App) rehighlightComparison(c *gitComparison) {
-	pair, base, syntax, seq := c.Pair, a.base, a.themeSyntax, a.themeSeq
+	pair, base, syntax, seq, font := c.Pair, a.base, a.themeSyntax, a.themeSeq, a.fontDisplay()
 	go func() {
 		view := &gitComparison{Pair: pair}
-		view.highlight(base, syntax)
+		view.highlightWithFont(base, syntax, font)
 		a.post(func() {
 			if a.comparison == c && a.themeSeq == seq {
 				c.Highlights = view.Highlights
