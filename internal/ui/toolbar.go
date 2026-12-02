@@ -19,7 +19,7 @@ func (a *App) buttonEnabled(id string) bool {
 	}
 	switch id {
 	case "explorer.delete":
-		return a.treeSelected >= 0 && a.treeSelected < len(a.tree) && !a.tree[a.treeSelected].Dir
+		return a.treeSelected >= 0 && a.treeSelected < len(a.tree)
 	case "file.delete":
 		return a.view().Doc.Path != ""
 	case "edit.undo":

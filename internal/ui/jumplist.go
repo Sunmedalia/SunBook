@@ -250,6 +250,7 @@ func (a *App) workspaceSymbols() {
 				Label:   label,
 				Detail:  detail,
 				Path:    path,
+				Line:    sym.Range.Start.Line + 1,
 				Matches: matches,
 				Action: func() {
 					if path == "" {
@@ -285,6 +286,7 @@ func (a *App) workspaceSymbols() {
 		default:
 			m.Subtitle = "No matching symbols"
 		}
+		a.syncPickerPreview(m)
 	}
 
 	fetch := func(query string) {
@@ -331,6 +333,7 @@ func (a *App) workspaceSymbols() {
 		InputEnabled: true,
 		Filter:       false,
 		Placeholder:  "Type symbol name…",
+		Preview:      newPickerPreview(),
 		Hint:         "Type to filter workspace symbols · Enter jumps · Esc closes",
 	}
 	m.Changed = func(q string) {

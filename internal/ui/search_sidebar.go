@@ -61,7 +61,7 @@ func (a *App) drawSearchSidebar() {
 		x += a.drawButton(x, r.Y+2, b.label, b.id, b.hint, b.active) + 1
 	}
 	x = r.X + 1
-	for _, b := range []struct{ label, id string }{{"Go", "search.run"}, {"Clear", "search.clear"}, {"Stop", "search.stop"}} {
+	for _, b := range []struct{ label, id string }{{"Go", "search.run"}, {"Clear", "search.clear"}, {"Stop", "search.stop"}, {"Replace", "search.workspaceReplace"}} {
 		label := a.actionLabel(b.id, b.label, b.id != "search.run")
 		if x+text.Width(label, 4)+2 > r.X+r.W {
 			continue

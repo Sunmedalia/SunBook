@@ -138,15 +138,24 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		return true
 	}
 	if wheel != 0 {
+		if m.Preview != nil && m.Preview.Rect.contains(x, y) {
+			a.scrollPickerPreview(m, wheel)
+			return true
+		}
 		if len(m.Body) > 0 && len(m.Items) > 0 {
 			m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
 		} else if len(m.Visible) > 0 {
 			m.Selected = max(0, min(m.Selected+wheel, len(m.Visible)-1))
+			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
 		}
 	}
-	if fresh && x > a.modalRect.X && x < a.modalRect.X+a.modalRect.W-1 && y >= m.ListY && y < m.ListY+m.ListH {
+	listRight := a.modalRect.X + a.modalRect.W - 1
+	if m.ListW > 0 {
+		listRight = a.modalRect.X + m.ListW
+	}
+	if fresh && x > a.modalRect.X && x < listRight && y >= m.ListY && y < m.ListY+m.ListH {
 		idx := y - m.ListY + m.Top
 		if idx >= 0 && idx < len(m.Visible) {
 			m.Selected = idx

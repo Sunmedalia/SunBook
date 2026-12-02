@@ -9,10 +9,15 @@ import (
 
 func (a *App) deleteExplorerFile() {
 	if a.treeSelected < 0 || a.treeSelected >= len(a.tree) {
-		a.notify("Select a file in Explorer to delete")
+		a.notify("Select a file or folder in Explorer to delete")
 		return
 	}
-	a.confirmDeleteFile(a.tree[a.treeSelected].Path)
+	path := a.tree[a.treeSelected].Path
+	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+		a.confirmDeleteFolder(path, info)
+		return
+	}
+	a.confirmDeleteFile(path)
 }
 
 func (a *App) confirmDeleteFile(path string) {

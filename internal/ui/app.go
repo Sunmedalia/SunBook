@@ -43,6 +43,7 @@ type button struct {
 type item struct {
 	Label, Detail string
 	Path          string
+	Line          int
 	Dir           bool
 	Action        func()
 	Swatch        [3]string
@@ -51,6 +52,7 @@ type item struct {
 type modal struct {
 	FindNavigate                 func(bool)
 	Open                         *openPicker
+	Preview                      *pickerPreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()
@@ -67,6 +69,7 @@ type modal struct {
 	AutoHeight                   bool
 	Body                         []string
 	BodyTop, BodyH, ListY, ListH int
+	ListW                        int
 	BodyLeft                     int
 	Submit                       func(string, int)
 	Changed                      func(string)
@@ -160,6 +163,8 @@ type App struct {
 	treeSeq                                               int
 	treeCancel                                            context.CancelFunc
 	modal                                                 *modal
+	pickerCache                                           *pickerPreviewCache
+	replaceSeq                                            int
 	overlays                                              overlayCompositor
 	commands                                              []command
 	bindings                                              map[string]string
@@ -324,7 +329,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 			cancel()
 			return nil, e
 		}
-	} else {
+	} else if !a.restoreSession() {
 		a.addDocument(editor.New())
 	}
 	return a, nil
@@ -718,6 +723,7 @@ func (a *App) saved(d *editor.Document) {
 	a.keepDocument(d)
 	a.rememberFile(d.Path)
 	a.notify("Saved " + d.Name())
+	a.invalidatePickerPreview(d.Path)
 	if c := a.opened[d]; c != nil {
 		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "text": d.Buffer.String()})
 	} else {
@@ -851,6 +857,7 @@ func (a *App) confirmExit() {
 	var next func(int)
 	next = func(i int) {
 		if i >= len(a.docs) {
+			_ = a.saveSession()
 			a.quit = true
 			return
 		}
@@ -882,6 +889,7 @@ func (a *App) switchWorkspace() {
 				a.confirmDocument(a.docs[i], func() { next(i + 1) })
 				return
 			}
+			_ = a.saveSession()
 			for _, c := range a.clients {
 				go c.Close()
 			}
@@ -968,7 +976,9 @@ func (a *App) switchWorkspace() {
 			a.split = false
 			a.active = 0
 			a.expanded = map[string]bool{path: true}
-			a.addDocument(editor.New())
+			if !a.restoreSession() {
+				a.addDocument(editor.New())
+			}
 			a.scanTree()
 			a.gitSeq++
 			a.gitBusy = false

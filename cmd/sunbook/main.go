@@ -26,6 +26,7 @@ func run() error {
 	path := flag.String("config", config.Path(), "configuration file")
 	checkPlugin := flag.String("check-plugin", "", "validate a local plugin handshake and health response")
 	doctor := flag.Bool("doctor", false, "check optional external dependencies")
+	noSession := flag.Bool("no-session", false, "do not restore or save workspace session")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Usage = func() { fmt.Fprintln(os.Stderr, "Usage: sunbook [options] [file|directory]"); flag.PrintDefaults() }
 	flag.Parse()
@@ -50,6 +51,9 @@ func run() error {
 	cfg, err := config.Load(*path)
 	if err != nil {
 		return err
+	}
+	if *noSession {
+		cfg.RestoreSession = false
 	}
 	if *doctor {
 		fmt.Print(config.Doctor(cfg))

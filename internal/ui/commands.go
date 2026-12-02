@@ -28,6 +28,8 @@ func (a *App) registerCommands() {
 		{"file.close", "File: Close Tab", "ctrl+w", func() { a.closeDocument(a.view().Doc) }},
 		{"file.rename", "File: Rename…", "", a.renameFile},
 		{"file.delete", "File: Delete Current File…", "", func() { a.confirmDeleteFile(a.view().Doc.Path) }},
+		{"explorer.rename", "Explorer: Rename Selected…", "", a.renameExplorerSelected},
+		{"explorer.move", "Explorer: Move / Copy Selected…", "", a.moveOrCopyExplorerSelected},
 		{"explorer.delete", "Explorer: Delete Selected File…", "", a.deleteExplorerFile},
 		{"file.reload", "File: Reload from Disk", "", a.reload},
 		{"app.quit", "Quit SunBook", "ctrl+q", a.confirmExit},
@@ -50,6 +52,7 @@ func (a *App) registerCommands() {
 		{"plugins.refresh", "Plugins: Refresh Installed Plugins", "", a.refreshPlugins},
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
+		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
 		{"app.doctor", "Help: Dependency Check", "", func() { a.showText("Dependencies", config.Doctor(a.cfg)) }},
@@ -75,6 +78,7 @@ func (a *App) registerCommands() {
 		{"edit.outdent", "Edit: Outdent Lines", "shift+tab", func() { a.indent(true) }},
 		{"edit.moveUp", "Edit: Move Lines Up", "alt+up", func() { a.moveLines(-1) }},
 		{"edit.moveDown", "Edit: Move Lines Down", "alt+down", func() { a.moveLines(1) }},
+		{"edit.autoPairs", "Edit: Toggle Auto-Pairs", "", a.toggleAutoPairs},
 		{"edit.expandSelection", "Selection: Expand Selection", "alt+shift+right", a.expandSelection},
 		{"edit.shrinkSelection", "Selection: Shrink Selection", "alt+shift+left", a.shrinkSelection},
 		{"search.find", "Search: Find in File", "ctrl+f", func() { a.find(false) }},
@@ -82,6 +86,7 @@ func (a *App) registerCommands() {
 		{"search.previous", "Search: Previous Match", "shift+f3", func() { a.repeatFind(true) }},
 		{"search.replace", "Search: Replace in File", "ctrl+h", func() { a.find(true) }},
 		{"search.workspace", "Search: Find in Workspace", "ctrl+shift+f", a.workspaceSearch},
+		{"search.workspaceReplace", "Search: Replace in Workspace…", "", a.workspaceReplace},
 		{"navigate.line", "Go to Line…", "ctrl+g", a.goLine},
 		{"navigate.back", "Navigate: Jump Back", "alt+left", a.jumpBack},
 		{"navigate.forward", "Navigate: Jump Forward", "alt+right", a.jumpForward},
@@ -290,7 +295,8 @@ Single / double click    Preview file / keep file open
 Edit / save preview      Keep file open automatically
 / or Ctrl+F (Explorer)   Focus the filename filter
 Up / Down + Enter        Select and open a result
-Delete (Explorer)        Delete selected file, after confirmation
+Delete (Explorer)        Delete selected file or folder, after confirmation
+F2 (Explorer)            Rename selected file or folder
 New / Ctrl+N             Create file in selected folder (Tab toggles folder)
 Ctrl+Shift+N             Create new folder in selected folder / file's parent
 Click workspace name     Use workspace root for new files

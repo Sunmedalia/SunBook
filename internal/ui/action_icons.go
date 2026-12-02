@@ -29,8 +29,10 @@ func (a *App) actionIcon(id, label string) string {
 		nerd, plain = "\uf059", "?"
 	case "app.settings", "view.fileIcons", "view.actionIcons":
 		nerd, plain = "\uf013", "⚙"
-	case "file.rename", "language.rename":
+	case "file.rename", "language.rename", "explorer.rename":
 		nerd, plain = "\uf040", "✎"
+	case "explorer.move", "search.workspaceReplace":
+		nerd, plain = "\uf0ec", "⇄"
 	case "view.theme":
 		nerd, plain = "\uf1fc", "◐"
 	case "view.problems", "search.error":
