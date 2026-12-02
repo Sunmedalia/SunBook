@@ -76,6 +76,23 @@ Linux amd64（4 核 Xeon 2.3 GHz）、Go 1.26.2；除注明外每项 3 次取中
 - 正则查询仍逐行扫描，提速只来自多线程，在 4 核机器上约 154 MB/s。
 - 撤销/重做会把恢复的文本再次追加到存储，反复撤销和重做大段文本会更早触发后台压缩。
 
+## AVL Piece Tree 与纯 Go 增量 Tree-sitter（2026-12-02）
+
+Apple M4、macOS arm64、Go 1.26.2，每项 3 次取中位数。
+
+| 场景 | 改造前 | 改造后 | 变化 |
+| --- | --- | --- | --- |
+| 十万行插入并撤销（`BenchmarkEditLargeDocument`） | 26.0 µs；589 B | 0.42 µs；318 B | 约快 60 倍，消除 O(行数) 行索引平移 |
+| 3.4 MB 分散编辑 1000 次保留堆（`BenchmarkScatteredEditHistory`） | 3.6 MB | 1.99 MB | 约降低 45% |
+| 4 KB Go 语法高亮（冷启动） | 6.16 ms | 2.34 ms | 约快 2.6 倍 |
+| 120 KB Go 语法高亮（冷启动） | 199 ms | 51.9 ms | 约快 3.8 倍 |
+| 120 KB Go 增量编辑 + 视口高亮（`BenchmarkTreeSitter120KBGoIncremental`） | 199 ms（全量重扫） | ~2.1 ms / 键 | 约快 95 倍，高亮上限放宽至 16 MiB |
+| 5 万文件 Quick Open 边界打分 + 命中高亮（`BenchmarkQuickOpenTyping`） | 43 ms（8 键） | 41.4 ms（8 键，约 5.1 ms/键） | 保持零回归，同时支持命中字符高亮 |
+
+- `internal/text` 改用 Join-Based AVL Piece Tree，节点维护子树字节数与换行数，顺序输入原地合并免分配；大批量多光标编辑采用单趟合并与连续节点 slab 构造。`FuzzBufferHistory` 8.5 万次执行零失败。
+- `internal/syntax` 接入纯 Go 零 CGo 的 `gotreesitter`（支持 Go、Python、JS/TS/TSX、JSON、Rust、Bash、YAML、C、TOML）实现增量 `InputEdit` 解析、视口范围高亮查询与 AST 折叠区间提取；其余语言继续回退 Chroma，保持全主题一致。
+- 软换行与代码折叠通过 `internal/editor/display_map.go` 仅按当前视口高度惰性构建 `DisplayRow`，未开启时走原有零分配快速路径。
+
 ## 行为与兼容
 
 - LSP 仍顺序发送消息，使用异步响应等待；每客户端最多 8 个在途请求、1024 条待发送消息。普通请求最多等待 8 秒，写入传输另设 8 秒保护。取消补全不会终止正常写入。请求拥塞时立即失败；文档通知无法入队时关闭客户端并提示重启，避免状态不同步。
