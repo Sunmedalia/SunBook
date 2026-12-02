@@ -18,20 +18,21 @@ type openEntry struct {
 	Dir        bool
 }
 type openPicker struct {
-	Quick                    bool
-	Dir, ReadDir, Error      string
-	Index                    fileIndex
-	Entries                  []openEntry
-	Loading                  bool
-	Seq                      int
-	Path                     string
-	PathCursor, PathOffset   int
-	EditingPath, SelectPath  bool
-	PathRect, UpRect, GoRect rect
+	Quick                                bool
+	FolderOnly                           bool
+	Dir, ReadDir, Error                  string
+	Index                                fileIndex
+	Entries                              []openEntry
+	Loading                              bool
+	Seq                                  int
+	Path                                 string
+	PathCursor, PathOffset               int
+	EditingPath, SelectPath              bool
+	PathRect, UpRect, GoRect, FolderRect rect
 }
 
 func (a *App) quickOpen() {
-	m := a.openModal(true)
+	m := a.openBrowserModal(true, false)
 	if a.treeIndexReady {
 		m.Open.Index = a.treeFiles
 		a.updateOpenModal(m)
@@ -41,15 +42,23 @@ func (a *App) quickOpen() {
 		a.loadTreeIndex()
 	}
 }
-func (a *App) fileOpen() { a.openModal(false) }
+func (a *App) fileOpen()   { a.openBrowserModal(false, false) }
+func (a *App) openFolder() { a.openBrowserModal(false, true) }
 func (a *App) openModal(quick bool) *modal {
-	title := "Open File"
-	hint := "Ctrl+L edits path · Tab completes · Alt+↑ parent · Ctrl+Enter split · Esc closes"
+	return a.openBrowserModal(quick, false)
+}
+func (a *App) openBrowserModal(quick, folderOnly bool) *modal {
+	title := "Open File / Folder"
+	placeholder := "File or folder name, or path…"
+	hint := a.openModalHint(quick, folderOnly)
 	if quick {
 		title = "Quick Open"
-		hint = "Type filename · :line:column jumps · Ctrl+Enter opens in split"
+		placeholder = "File name or path…"
+	} else if folderOnly {
+		title = "Open Folder"
+		placeholder = "Folder name or path…"
 	}
-	m := &modal{Title: title, InputEnabled: true, Hint: hint, Placeholder: "File name or path…", Open: &openPicker{Quick: quick, Dir: a.root, Path: a.root, PathCursor: len(a.root)}}
+	m := &modal{Title: title, InputEnabled: true, Hint: hint, Placeholder: placeholder, Open: &openPicker{Quick: quick, FolderOnly: folderOnly, Dir: a.root, Path: a.root, PathCursor: len(a.root)}}
 	if quick {
 		m.Preview = newPickerPreview()
 	}
@@ -58,6 +67,15 @@ func (a *App) openModal(quick bool) *modal {
 	m.Parent = func() { a.openParent(m) }
 	a.setModal(m)
 	return m
+}
+func (a *App) openModalHint(quick, folderOnly bool) string {
+	if quick {
+		return "Type filename · :line:column jumps · Ctrl+Enter opens in split"
+	}
+	if folderOnly {
+		return "Enter opens folder · Tab browses inside · Ctrl+L path · Alt+↑ up · Esc closes"
+	}
+	return "Ctrl+L path · Tab complete · Alt+↑ up · Ctrl+Enter open folder/split · Alt+Enter open folder · Esc closes"
 }
 func splitOpenLocation(s string) (string, int, int) {
 	parts := strings.Split(s, ":")
@@ -492,6 +510,9 @@ func (a *App) updateOpenModal(m *modal) {
 		}
 		var scores []int
 		for _, entry := range s.Entries {
+			if s.FolderOnly && !entry.Dir {
+				continue
+			}
 			if _, ok := rank(entry.Name); !ok {
 				continue
 			}
@@ -526,11 +547,17 @@ func (a *App) updateOpenModal(m *modal) {
 			m.Visible = sorted
 		}
 		m.Empty = "Folder is empty"
+		if s.FolderOnly {
+			m.Empty = "No subfolders · Enter or Open Folder opens this folder"
+			if leaf != "" {
+				m.Empty = "No matching folders"
+			}
+		}
 		if s.Loading {
 			m.Empty = "Reading folder…"
 		} else if s.Error != "" {
 			m.Empty = s.Error
-		} else if len(m.Visible) == 0 && leaf != "" {
+		} else if !s.FolderOnly && len(m.Visible) == 0 && leaf != "" {
 			m.Visible = []item{{Label: "New file: " + leaf, Detail: "unsaved buffer", Path: expanded}}
 		}
 	}
@@ -602,8 +629,52 @@ func (a *App) completeOpen(m *modal) {
 	m.Cursor = len(m.Input)
 	a.updateOpenModal(m)
 }
+func (a *App) openFolderFromModal(m *modal, target string) {
+	if err := a.openWorkspaceFolder(target); err != nil {
+		m.Hint = err.Error()
+	}
+}
+
+func (a *App) openCurrentFolderFromModal(m *modal) {
+	s := m.Open
+	if s == nil || s.Quick {
+		return
+	}
+	base := s.ReadDir
+	if base == "" {
+		base = s.Dir
+	}
+	target := base
+	if s.EditingPath {
+		target = openPath(base, s.Path)
+	}
+	a.openFolderFromModal(m, target)
+}
+
 func (a *App) acceptOpen(m *modal, split bool) {
 	s := m.Open
+	if s.FolderOnly {
+		trimmed := strings.TrimSpace(m.Input)
+		target := ""
+		if m.Selected >= 0 && m.Selected < len(m.Visible) && m.Visible[m.Selected].Dir {
+			target = m.Visible[m.Selected].Path
+		}
+		if trimmed != "" {
+			literal := openPath(s.Dir, trimmed)
+			if st, e := os.Stat(literal); e == nil && st.IsDir() {
+				target = literal
+			} else if target == "" {
+				target = literal
+			}
+		} else if target == "" {
+			target = s.ReadDir
+			if target == "" {
+				target = s.Dir
+			}
+		}
+		a.openFolderFromModal(m, target)
+		return
+	}
 	path := ""
 	if m.Selected >= 0 && m.Selected < len(m.Visible) {
 		path = m.Visible[m.Selected].Path
@@ -615,14 +686,24 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		line, col = 0, 0
 	}
 	literal := openPath(s.Dir, strings.TrimSpace(m.Input))
-	if st, e := os.Stat(literal); m.Input != "" && e == nil && !st.IsDir() {
-		path = literal
-		line, col = 0, 0
+	if st, e := os.Stat(literal); m.Input != "" && e == nil {
+		if st.IsDir() && split && !s.Quick {
+			a.openFolderFromModal(m, literal)
+			return
+		}
+		if !st.IsDir() {
+			path = literal
+			line, col = 0, 0
+		}
 	}
 	if path == "" {
 		candidate := openPath(s.Dir, query)
 		if st, e := os.Stat(candidate); query != "" && e == nil {
 			if st.IsDir() {
+				if split && !s.Quick {
+					a.openFolderFromModal(m, candidate)
+					return
+				}
 				a.enterOpenDirectory(m, candidate)
 				return
 			}
@@ -630,10 +711,22 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		}
 	}
 	if path == "" {
-		m.Hint = "Choose a file or enter a path · Esc closes"
+		if split && !s.Quick {
+			a.openCurrentFolderFromModal(m)
+			return
+		}
+		if s.Quick {
+			m.Hint = "Choose a file or enter a path · Esc closes"
+		} else {
+			m.Hint = "Click Open Folder or press Alt+Enter to open this folder · Esc closes"
+		}
 		return
 	}
 	if st, e := os.Stat(path); e == nil && st.IsDir() {
+		if split && !s.Quick {
+			a.openFolderFromModal(m, path)
+			return
+		}
 		a.enterOpenDirectory(m, path)
 		return
 	}
@@ -714,7 +807,7 @@ func (a *App) enterOpenDirectory(m *modal, dir string) {
 	s.SelectPath = false
 	m.Input = ""
 	m.Cursor = 0
-	m.Hint = "Ctrl+L edits path · Tab completes · Alt+↑ parent · Ctrl+Enter split · Esc closes"
+	m.Hint = a.openModalHint(s.Quick, s.FolderOnly)
 	a.updateOpenModal(m)
 }
 func (a *App) openParent(m *modal) {
@@ -775,6 +868,9 @@ func (a *App) openPathKey(m *modal, e *tcell.EventKey, name string) bool {
 	case "alt+up":
 		a.openParent(m)
 		return true
+	case "alt+enter":
+		a.openCurrentFolderFromModal(m)
+		return true
 	}
 	if !s.EditingPath {
 		if name == "shift+tab" {
@@ -786,8 +882,10 @@ func (a *App) openPathKey(m *modal, e *tcell.EventKey, name string) bool {
 		return false
 	}
 	switch name {
-	case "enter", "ctrl+enter":
+	case "enter":
 		a.submitOpenPath(m)
+	case "ctrl+enter":
+		a.openCurrentFolderFromModal(m)
 	case "escape":
 		s.EditingPath = false
 		s.SelectPath = false
@@ -857,6 +955,8 @@ func (a *App) openNavigationMouse(m *modal, x, y int, fresh bool) bool {
 		a.openParent(m)
 	case s.GoRect.contains(x, y):
 		a.submitOpenPath(m)
+	case s.FolderRect.contains(x, y):
+		a.openCurrentFolderFromModal(m)
 	case s.PathRect.contains(x, y):
 		s.EditingPath = true
 		s.SelectPath = false
@@ -875,6 +975,7 @@ func (a *App) drawOpenNavigation(m *modal, r rect) {
 	s := m.Open
 	s.UpRect = rect{}
 	s.GoRect = rect{}
+	s.FolderRect = rect{}
 	s.PathRect = rect{}
 	if r.W < 14 {
 		return
@@ -884,18 +985,49 @@ func (a *App) drawOpenNavigation(m *modal, r rect) {
 		upWidth = 3
 	}
 	s.UpRect = rect{r.X, r.Y, upWidth, 1}
-	s.GoRect = rect{r.X + r.W - 4, r.Y, 4, 1}
-	s.PathRect = rect{r.X + upWidth + 1, r.Y, max(1, r.W-upWidth-6), 1}
-	for _, b := range []struct {
+	folderLabel := ""
+	folderWidth := 0
+	if r.W >= 54 {
+		folderLabel, folderWidth = "Open Folder", 13
+	} else if r.W >= 38 {
+		folderLabel, folderWidth = "Folder", 8
+	} else if r.W >= 28 {
+		folderLabel, folderWidth = "Open", 6
+	}
+	if folderWidth > 0 {
+		s.FolderRect = rect{r.X + r.W - folderWidth, r.Y, folderWidth, 1}
+		s.GoRect = rect{s.FolderRect.X - 5, r.Y, 4, 1}
+		s.PathRect = rect{r.X + upWidth + 1, r.Y, max(1, s.GoRect.X-(r.X+upWidth+1)-1), 1}
+	} else {
+		s.GoRect = rect{r.X + r.W - 4, r.Y, 4, 1}
+		s.PathRect = rect{r.X + upWidth + 1, r.Y, max(1, r.W-upWidth-6), 1}
+	}
+	navButtons := []struct {
 		r        rect
 		label    string
 		disabled bool
-	}{{s.UpRect, "↑ Up", filepath.Dir(s.ReadDir) == s.ReadDir}, {s.GoRect, "Go", false}} {
+		primary  bool
+	}{
+		{s.UpRect, "↑ Up", filepath.Dir(s.ReadDir) == s.ReadDir, false},
+		{s.GoRect, "Go", false, false},
+	}
+	if folderWidth > 0 {
+		navButtons = append(navButtons, struct {
+			r        rect
+			label    string
+			disabled bool
+			primary  bool
+		}{s.FolderRect, folderLabel, false, true})
+	}
+	for _, b := range navButtons {
 		label := b.label
 		if b.r.W == 3 {
 			label = "↑"
 		}
 		st := a.base.Background(a.colors.raised)
+		if b.primary {
+			st = st.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+		}
 		if b.disabled {
 			st = a.chrome.Foreground(a.colors.disabled)
 		}

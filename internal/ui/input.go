@@ -252,12 +252,18 @@ func (a *App) key(e *tcell.EventKey) {
 				a.toggleGitGroup(a.gitGroupFocus)
 			}
 		case "s", "shift+s":
+			if a.requireWritable() {
+				return
+			}
 			if e.Str() == "S" || name == "shift+s" {
 				a.gitAllAction(true)
 			} else {
 				a.gitAction(true)
 			}
 		case "u", "shift+u":
+			if a.requireWritable() {
+				return
+			}
 			if e.Str() == "U" || name == "shift+u" {
 				a.gitAllAction(false)
 			} else {
@@ -346,14 +352,26 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		v.Set(p, selecting)
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
+		if a.requireWritable() {
+			return
+		}
 		changed = a.deleteBackspace(word)
 	case tcell.KeyDelete:
+		if a.requireWritable() {
+			return
+		}
 		changed = v.Delete(false, word)
 	case tcell.KeyEnter:
+		if a.requireWritable() {
+			return
+		}
 		a.typeInput("\n")
 		a.reveal()
 		return
 	case tcell.KeyTab:
+		if a.requireWritable() {
+			return
+		}
 		hasSelection := false
 		for _, s := range v.Selections {
 			if !s.Empty() {
@@ -370,11 +388,17 @@ func (a *App) key(e *tcell.EventKey) {
 			changed = v.Insert(pad)
 		}
 	case tcell.KeyBacktab:
+		if a.requireWritable() {
+			return
+		}
 		a.indent(true)
 	case tcell.KeyEsc:
 		v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
+			if a.requireWritable() {
+				return
+			}
 			a.typeInput(e.Str())
 			a.reveal()
 			return
@@ -386,6 +410,9 @@ func (a *App) key(e *tcell.EventKey) {
 	a.reveal()
 }
 func (a *App) typeInput(s string) {
+	if a.requireWritable() {
+		return
+	}
 	v := a.view()
 	b := v.Doc.Buffer
 	v.Selections = text.NormalizeSelections(v.Selections)

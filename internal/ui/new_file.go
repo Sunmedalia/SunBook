@@ -18,6 +18,9 @@ func (a *App) newFolder() {
 }
 
 func (a *App) openNewModal(folder bool) {
+	if a.requireWritable() {
+		return
+	}
 	dir := a.newFileDirectory()
 	dirLabel := a.directoryLabel(dir)
 	const fileHint = "Enter creates · Tab Folder · blank = Untitled"
@@ -173,6 +176,9 @@ func (a *App) expandAncestors(path string) {
 }
 
 func (a *App) newUntitled(dir string) {
+	if a.requireWritable() {
+		return
+	}
 	d := editor.New()
 	if a.newFileDirs == nil {
 		a.newFileDirs = map[*editor.Document]string{}

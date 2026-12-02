@@ -74,6 +74,9 @@ func formatSearchOptionsSummary(opts searchOptions) string {
 }
 
 func (a *App) workspaceReplace() {
+	if a.requireWritable() {
+		return
+	}
 	query := a.searchQuery
 	if query != "" {
 		a.promptWorkspaceReplace(query)

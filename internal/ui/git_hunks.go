@@ -31,6 +31,9 @@ func (c *gitComparison) activeHunkIndex() int {
 }
 
 func (a *App) comparisonHunkAction(discard bool) {
+	if a.requireWritable() {
+		return
+	}
 	c := a.comparison
 	if c == nil || !c.Active || c.Pair.Binary {
 		return
@@ -93,6 +96,9 @@ func (a *App) comparisonHunkAction(discard bool) {
 }
 
 func (a *App) stashManager() {
+	if a.requireWritable() {
+		return
+	}
 	if a.git.Root == "" {
 		a.notify("Open a Git repository first")
 		return

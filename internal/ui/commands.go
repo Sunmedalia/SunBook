@@ -19,7 +19,7 @@ func (a *App) registerCommands() {
 		{"file.new", "File: New File…", "ctrl+n", a.newFile},
 		{"file.newFolder", "File: New Folder…", "ctrl+shift+n", a.newFolder},
 		{"file.newUntitled", "File: New Untitled File", "", func() { a.newUntitled(a.newFileDirectory()) }},
-		{"file.open", "File: Open File…", "ctrl+o", a.fileOpen},
+		{"file.open", "File: Open File or Folder…", "ctrl+o", a.fileOpen},
 		{"file.quickOpen", "File: Quick Open…", "ctrl+p", a.quickOpen},
 		{"file.folder", "File: Open Folder…", "", a.switchWorkspace},
 		{"file.save", "File: Save", "ctrl+s", func() { a.save(a.view().Doc, nil) }},
@@ -187,6 +187,9 @@ func (a *App) registerCommands() {
 		{"git.nextChange", "Git: Next Change", "alt+]", func() { a.navigateGitChange(1) }},
 		{"git.prevChange", "Git: Previous Change", "alt+[", func() { a.navigateGitChange(-1) }},
 		{"git.blame", "Git: Toggle Inline Blame", "", a.toggleGitBlame},
+		{"workspace.trust", "Workspace: Trust Current Folder…", "", a.trustCurrentFolder},
+		{"workspace.readOnly", "Workspace: Toggle Read-Only Mode", "", a.toggleReadOnlyMode},
+		{"workspace.trustedFolders", "Workspace: Manage Trusted Folders…", "", a.manageTrustedFolders},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
@@ -221,6 +224,10 @@ func (a *App) execute(id string) {
 			a.notify("Read-only comparison · press o to open the working file")
 			return
 		}
+	}
+	if a.readOnly && readOnlyBlockedCommand(id) {
+		a.requireWritable()
+		return
 	}
 	for _, cmd := range a.commands {
 		if cmd.ID == id {
@@ -284,9 +291,10 @@ Double-click file tab    Keep preview open (italic filename = preview)
 OPEN / QUICK OPEN
 Ctrl+L                   Edit folder path in Open
 Enter / Go               Navigate the edited folder path
+Open Folder / Alt+Enter  Open current folder as workspace (prompts trust if new)
+Ctrl+Enter               Open selected folder as workspace / file in split
 Alt+Up / Up button       Browse the parent folder
 Tab                      Complete file / folder; leave path field
-Ctrl+Enter               Open selected file in the other editor
 file:line:column         Jump when opening, e.g. main.go:20:5
 Esc                      Cancel path edit, then close the picker
 
@@ -522,6 +530,9 @@ func (a *App) paste(s string) {
 	if a.comparing() {
 		return
 	}
+	if a.focus == "editor" && a.requireWritable() {
+		return
+	}
 	if a.focus == "editor" && a.view().Insert(s) {
 		a.changed(a.view().Doc)
 		a.reveal()
@@ -751,6 +762,9 @@ func (a *App) reload() {
 	}
 }
 func (a *App) renameFile() {
+	if a.requireWritable() {
+		return
+	}
 	d := a.view().Doc
 	if d.Path == "" {
 		a.saveAs(d, nil)

@@ -229,6 +229,15 @@ func (a *App) drawStatus(width, y int) {
 		a.buttons = append(a.buttons, button{rect: rect{1, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
 	}
 	badgeX := 1 + text.Width(left, 4) + 2
+	if a.readOnly {
+		roLabel := "READ-ONLY"
+		roW := text.Width(roLabel, 4)
+		if badgeX+roW < rightX-1 {
+			a.put(badgeX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
+			badgeX += roW + 2
+		}
+	}
 	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
 		errPart, warnPart := "", ""
 		errW, warnW, gapW := 0, 0, 0

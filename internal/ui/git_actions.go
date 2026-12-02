@@ -80,6 +80,9 @@ func (a *App) refreshGit() {
 	}()
 }
 func (a *App) mutateGit(label string, run func(context.Context, string) error, done func()) {
+	if a.requireWritable() {
+		return
+	}
 	if a.gitBusy {
 		a.notify("Git operation in progress")
 		return
@@ -239,6 +242,9 @@ func (a *App) readGitText(title string, read func(context.Context, string) (stri
 	}()
 }
 func (a *App) focusGitMessage() {
+	if a.requireWritable() {
+		return
+	}
 	a.sidebar = true
 	a.sidebarView = "Git"
 	a.focus = "gitMessage"
@@ -281,6 +287,9 @@ func (a *App) commit() {
 	})
 }
 func (a *App) gitMore() {
+	if a.requireWritable() {
+		return
+	}
 	staged, changed, _ := a.gitCounts()
 	var items []item
 	items = append(items, item{Label: "Branches…", Detail: a.git.Branch, Action: a.branchManager})

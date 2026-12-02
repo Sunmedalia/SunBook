@@ -235,6 +235,9 @@ func (a *App) runHighlight(d *editor.Document) {
 	}()
 }
 func (a *App) startLanguage(d *editor.Document) {
+	if a.readOnly {
+		return
+	}
 	key, lang := config.Language(d.Path)
 	if key == "" || d.Path == "" {
 		return
@@ -423,6 +426,9 @@ func (a *App) requestCompletion(manual bool) {
 	})
 }
 func (a *App) acceptCompletion() {
+	if a.requireWritable() {
+		return
+	}
 	c := a.completion
 	if c == nil {
 		return
@@ -845,6 +851,9 @@ func (a *App) previewWorkspaceEdit(ws lsp.WorkspaceEdit) {
 }
 
 func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
+	if a.requireWritable() {
+		return
+	}
 	if title == "" {
 		title = "Edit"
 	}

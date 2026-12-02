@@ -12,6 +12,9 @@ import (
 )
 
 func (a *App) branchManager() {
+	if a.requireWritable() {
+		return
+	}
 	if a.gitBusy {
 		a.notify("Wait for the current Git operation")
 		return

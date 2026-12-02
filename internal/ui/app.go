@@ -105,6 +105,8 @@ type App struct {
 	screen                                                tcell.Screen
 	cfg                                                   config.Config
 	root                                                  string
+	readOnly                                              bool
+	sessionTrusted                                        []string
 	plugins                                               *plugin.Manager
 	pluginStatuses                                        []plugin.Status
 	pluginSelected, pluginTop                             int
@@ -310,7 +312,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, root: root, sessionTrusted: []string{root}, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
 	for i := range a.viewCache {
 		a.viewCache[i] = map[*editor.Document]*editor.View{}
 	}
@@ -356,7 +358,7 @@ func (a *App) Run() error {
 	a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
-	a.screen.SetTitle("SunBook — " + filepath.Base(a.root))
+	a.updateWindowTitle()
 	a.screen.SetCursorStyle(tcell.CursorStyleSteadyBar)
 	a.scanTree()
 	a.refreshPlugins()
@@ -601,6 +603,9 @@ func (a *App) changed(d *editor.Document) {
 	}
 }
 func (a *App) apply(edits []text.Edit) bool {
+	if a.requireWritable() {
+		return false
+	}
 	edits = append([]text.Edit(nil), edits...)
 	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
 	v := a.view()
@@ -681,6 +686,9 @@ func (a *App) startTerminal() {
 	a.newTerminal()
 }
 func (a *App) save(d *editor.Document, done func()) {
+	if a.requireWritable() {
+		return
+	}
 	if d.Path == "" {
 		a.saveAs(d, done)
 		return
@@ -708,6 +716,9 @@ func (a *App) save(d *editor.Document, done func()) {
 	}
 }
 func (a *App) saveForce(d *editor.Document, done func()) {
+	if a.requireWritable() {
+		return
+	}
 	if e := d.Save(true); e != nil {
 		a.showError(e)
 		return
@@ -734,6 +745,9 @@ func (a *App) saved(d *editor.Document) {
 	a.refreshGit()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
+	if a.requireWritable() {
+		return
+	}
 	dir := a.root
 	if d.Path == "" && a.newFileDirs[d] != "" {
 		dir = a.newFileDirs[d]
@@ -866,127 +880,7 @@ func (a *App) confirmExit() {
 	next(0)
 }
 func (a *App) switchWorkspace() {
-	a.prompt("Open Folder", a.root, func(path string) {
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(a.root, path)
-		}
-		path = filepath.Clean(path)
-		st, e := os.Stat(path)
-		if e != nil {
-			a.showError(e)
-			return
-		}
-		if !st.IsDir() {
-			a.notify("Choose a directory")
-			return
-		}
-		if real, err := filepath.EvalSymlinks(path); err == nil {
-			path = real
-		}
-		var next func(int)
-		next = func(i int) {
-			if i < len(a.docs) {
-				a.confirmDocument(a.docs[i], func() { next(i + 1) })
-				return
-			}
-			_ = a.saveSession()
-			for _, c := range a.clients {
-				go c.Close()
-			}
-			a.languageSeq++
-			a.lastPluginResult = nil
-			a.markdownPreview = nil
-			a.clients = map[string]*lsp.Client{}
-			a.starting = map[string]bool{}
-			a.serverErrors = map[string]string{}
-			a.opened = map[*editor.Document]*lsp.Client{}
-			a.diagnostics = map[string]lsp.Diagnostics{}
-			a.diagnosticCache = nil
-			a.fileStates = nil
-			a.maintenanceDue = nil
-			a.highlight = map[*editor.Document]highlights{}
-			a.highlightPending = map[*editor.Document]int{}
-			a.highlightDue = map[*editor.Document]time.Time{}
-			a.highlightRunning = map[*editor.Document]bool{}
-			for _, st := range a.syntaxDocs {
-				st.closed = true
-				if st.doc != nil {
-					st.doc.Close()
-					st.doc = nil
-				}
-			}
-			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
-			a.overlays = newOverlayCompositor()
-			a.clearLSPFloats()
-			a.cancelLSPNavigation()
-			a.jumpList = jumpHistory{}
-			a.semanticSel = semanticSelectionState{}
-			a.closeTerminals()
-			a.root = path
-			a.clearWorkspaceSearch()
-			a.git = gitservice.Status{}
-			a.gitError = ""
-			a.gitSelected = 0
-			a.gitTop = 0
-			a.gitGroupFocus = ""
-			a.gitCollapsed = nil
-			a.gitMessageTop = 0
-			a.gitMessage, a.gitFilter, a.gitActionError = "", "", ""
-			a.gitMessageCursor, a.gitFilterCursor = 0, 0
-			a.gitViewSeq++
-			a.comparison = nil
-			a.gitLogSeq++
-			a.gitLog = nil
-			a.gitLogNode = ""
-			a.gitLogOpen = nil
-			a.gitLogCollapsed = nil
-			a.gitLogPath = ""
-			a.gitLogError = ""
-			a.gitLogSelected = 0
-			a.gitLogTop = 0
-			a.gitLogReading = false
-			a.gitLogLoaded = false
-			a.gitLogRefreshed = zeroTime
-			a.gitLogExpanded = false
-			a.resetGitUX()
-			if a.treeIndexCancel != nil {
-				a.treeIndexCancel()
-			}
-			a.treeIndexSeq++
-			a.treeIndexReady = false
-			a.treeIndexLoading = false
-			a.setTreeIndex(fileIndex{})
-			a.treeIndexReady = false
-			a.treeAll = nil
-			a.tree = nil
-			a.treeQuery = ""
-			a.treeQueryCursor = 0
-			a.treeTop = 0
-			a.treeSelected = 0
-			a.treePath, a.newFileDir = "", ""
-			a.newFileDirs = nil
-			a.docs = nil
-			a.fileStates = nil
-			a.preview = nil
-			a.fileClick = fileClick{}
-			a.views = [2]*editor.View{}
-			for j := range a.viewCache {
-				a.viewCache[j] = map[*editor.Document]*editor.View{}
-			}
-			a.split = false
-			a.active = 0
-			a.expanded = map[string]bool{path: true}
-			if !a.restoreSession() {
-				a.addDocument(editor.New())
-			}
-			a.scanTree()
-			a.gitSeq++
-			a.gitBusy = false
-			a.gitReading = false
-			a.refreshGit()
-		}
-		next(0)
-	})
+	a.openFolder()
 }
 func (a *App) status() string {
 	v := a.view()

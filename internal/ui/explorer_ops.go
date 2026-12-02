@@ -104,6 +104,9 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 }
 
 func (a *App) renameExplorerSelected() {
+	if a.requireWritable() {
+		return
+	}
 	if a.treeSelected < 0 || a.treeSelected >= len(a.tree) {
 		a.notify("Select a file or folder in Explorer to rename")
 		return
@@ -217,6 +220,9 @@ func (a *App) renameExplorerSelected() {
 }
 
 func (a *App) moveOrCopyExplorerSelected() {
+	if a.requireWritable() {
+		return
+	}
 	a.openExplorerMoveModal(false)
 }
 
@@ -436,6 +442,9 @@ func countFolderEntries(root string, limit int) (int, bool) {
 }
 
 func (a *App) confirmDeleteFolder(path string, info os.FileInfo) {
+	if a.requireWritable() {
+		return
+	}
 	if path == "" || path == a.root || !a.withinRoot(path) {
 		a.notify("Cannot delete workspace root")
 		return
