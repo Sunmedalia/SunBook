@@ -1,11 +1,14 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/config"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
@@ -280,5 +283,175 @@ func TestStartAndDeliverPreservesFocusFalse(t *testing.T) {
 	if a.focus != "editor" {
 		t.Fatalf("focus: false did not preserve editor focus after starting terminal; got %q", a.focus)
 	}
+	a.closeTerminals()
+}
+
+func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
+	a := examplePluginApp(t, "send-to-terminal")
+	a.cfg.Shell = "/bin/sh"
+	tty, ok := a.screen.Tty()
+	if !ok {
+		t.Fatal("expected mock tty")
+	}
+	mt := tty.(vt.MockTerm)
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+
+	const sendCmdID = "plugin.send-to-terminal/send"
+	topButton := func(cmd string) (button, bool) {
+		a.draw()
+		for _, b := range a.buttons {
+			if b.Y == 0 && b.Command == cmd {
+				return b, true
+			}
+		}
+		return button{}, false
+	}
+
+	// Open a file while the plugin is still disabled: Find appears, Send must NOT appear yet.
+	filePath := filepath.Join(a.root, "notes.go")
+	writeOpenFixture(t, filePath, "package demo\nfunc hello() {}\n")
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := topButton("search.find"); !ok {
+		t.Fatal("expected Find button when file is focused")
+	}
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send toolbar button must not appear while plugin is disabled")
+	}
+
+	// Enable send-to-terminal plugin.
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// With file focused in editor, Send appears directly beside Find on the top-right toolbar.
+	a.focus = "editor"
+	sendBtn, hasSend := topButton(sendCmdID)
+	findBtn, hasFind := topButton("search.find")
+	moreBtn, hasMore := topButton("app.commands")
+	if !hasSend || !hasFind || !hasMore {
+		t.Fatalf("expected Send, Find, and More buttons on row 0: send=%v find=%v more=%v buttons=%+v", hasSend, hasFind, hasMore, a.buttons)
+	}
+	if sendBtn.X+sendBtn.W >= findBtn.X || findBtn.X-(sendBtn.X+sendBtn.W) != 1 || findBtn.X+findBtn.W >= moreBtn.X {
+		t.Fatalf("expected Send directly left of Find and Find left of More: send=%+v find=%+v more=%+v", sendBtn, findBtn, moreBtn)
+	}
+	if !strings.Contains(sendBtn.Hint, "Send to Terminal:") {
+		t.Fatalf("unexpected Send toolbar hint: %q", sendBtn.Hint)
+	}
+
+	// Leaving editor focus hides Send alongside Find.
+	for _, focus := range []string{"tree", "plugins", "terminal"} {
+		a.focus = focus
+		a.panelVisible = true
+		if _, ok := topButton(sendCmdID); ok {
+			t.Fatalf("Send button visible while focus=%q", focus)
+		}
+	}
+
+	// Empty startup untitled buffer has neither Find nor Send.
+	a.focus = "editor"
+	a.closeDocument(a.view().Doc)
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send button visible in empty startup editor")
+	}
+
+	// Re-open the saved file (no text selected) and verify responsive layout across widths, icons, and themes.
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, iconMode := range []string{"nerd", "unicode"} {
+		a.cfg.ActivityIcons = iconMode
+		for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
+			preset, ok := config.FindTheme(themeName)
+			if !ok {
+				t.Fatalf("missing theme %s", themeName)
+			}
+			a.applyTheme(preset.Theme)
+			for _, width := range []int{120, 110, 80, 60, 45, 24} {
+				mt.SetSize(vt.Coord{X: vt.Col(width), Y: 32})
+				a.screen.Sync()
+				a.draw()
+				assertButtonsValid(t, a, fmt.Sprintf("send-toolbar-%s-%s-%d", iconMode, themeName, width))
+				if themeName == "terminal-default" {
+					assertTerminalBackgrounds(t, a)
+				}
+				var sb, fb button
+				for _, b := range a.buttons {
+					if b.Y == 0 && b.Command == sendCmdID {
+						sb = b
+					}
+					if b.Y == 0 && b.Command == "search.find" {
+						fb = b
+					}
+				}
+				if sb.W == 0 || fb.W == 0 || sb.X+sb.W >= fb.X {
+					t.Fatalf("width %d (%s/%s): invalid Send/Find layout send=%+v find=%+v", width, iconMode, themeName, sb, fb)
+				}
+			}
+		}
+	}
+
+	// Reset to wide layout and launch a mock Claude Code agent in Terminal 1.
+	a.cfg.ActivityIcons = "nerd"
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+	agentDir := t.TempDir()
+	agentPath, err := mockAgentScript(agentDir, "claude", "Claude Code", "TOOLBAR_AGENT_READY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.newTerminal()
+	agentTab := a.terminalActive
+	agentTab.session.Paste(agentPath + "\n")
+	waitUpdates(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "TOOLBAR_AGENT_READY") })
+
+	// 1. Click Send with NO text selected -> delivers @file reference directly into agent input box.
+	a.focus = "editor"
+	a.view().Selections = []text.Selection{{Anchor: 0, Head: 0}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "AGENT_BOX_1:") })
+	unwrapped := strings.ReplaceAll(strings.ReplaceAll(agentTab.session.VT.String(), "\r", ""), "\n", "")
+	if !strings.Contains(unwrapped, "AGENT_BOX_1:@"+filePath+" |CR=False") {
+		t.Fatalf("clicking Send without selection did not deliver @file reference:\n%s", agentTab.session.VT.String())
+	}
+
+	// 2. Click Send WITH text selected -> delivers formatted selection to agent input box.
+	a.focus = "editor"
+	src := a.view().Doc.Buffer.String()
+	selStart := strings.Index(src, "func hello")
+	a.view().Selections = []text.Selection{{Anchor: selStart, Head: len(src)}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "AGENT_BOX_2:") })
+	unwrapped = strings.ReplaceAll(strings.ReplaceAll(agentTab.session.VT.String(), "\r", ""), "\n", "")
+	if !strings.Contains(unwrapped, "AGENT_BOX_2:`"+filePath+":L2`") || !strings.Contains(unwrapped, "func hello() {}") || !strings.Contains(unwrapped, "|CR=False") {
+		t.Fatalf("clicking Send with selection did not deliver formatted selection:\n%s", agentTab.session.VT.String())
+	}
+
+	// 3. Start plain shell in Terminal 2 and click Send without selection -> inserts shell file path without Enter.
+	a.newTerminal()
+	shellTab := a.terminalActive
+	a.focus = "editor"
+	a.view().Selections = []text.Selection{{Anchor: 0, Head: 0}}
+	a.draw()
+	clickCommand(t, a, sendCmdID)
+	waitPluginUI(t, a, func() bool { return strings.Contains(a.message, "notes.go path") })
+	if a.modal != nil {
+		t.Fatalf("single-line shell path unexpectedly prompted confirmation: %+v", a.modal)
+	}
+	if a.terminalActive != shellTab || a.focus != "terminal" {
+		t.Fatalf("expected active shell tab focused after clicking Send, active=%v focus=%q", a.terminalActive == shellTab, a.focus)
+	}
+
+	// Disabling the plugin removes the Send button from beside Find.
+	a.focus = "editor"
+	a.setPluginEnabled(a.pluginStatuses[0], false)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Disabled })
+	if _, ok := topButton(sendCmdID); ok {
+		t.Fatal("Send button remained visible after disabling plugin")
+	}
+
 	a.closeTerminals()
 }

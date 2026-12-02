@@ -161,7 +161,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")

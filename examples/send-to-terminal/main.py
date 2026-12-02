@@ -8,6 +8,7 @@ submitting it.
 """
 import os
 import re
+import shlex
 
 from sunbook_plugin import MAX_TERMINAL_TEXT, Plugin, PluginError, selected_text
 
@@ -321,45 +322,37 @@ def make_plugin():
     def running_terminals():
         return [t for t in plugin.terminals if not t.get("exited")]
 
-    def send_chunks(document, chunks, cfg, force_agent=False, force_choose=False, submit=False, reference_only=False):
+    def deliver_payloads(
+        build_terminal_payload,
+        build_agent_payload,
+        summary,
+        cfg,
+        force_agent=False,
+        force_choose=False,
+        submit=False,
+        choose_title="Send Selection to Terminal / Agent",
+        agent_title="Send Selection to Agent Input",
+        agent_summary=None,
+        terminal_summary=None,
+    ):
         ensure_capability()
         running = running_terminals()
         active = next((t for t in running if t.get("active")), None)
         agents = [t for t in running if is_agent_terminal(t, cfg["patterns"])]
         agent_ids = [t["id"] for t in agents]
-
-        def build_agent_payload():
-            if reference_only:
-                payload = format_chunks(document, chunks, "reference", require_path_for_reference=True)
-            elif submit:
-                payload = format_chunks(document, chunks, "raw")
-            else:
-                payload = format_chunks(document, chunks, cfg["agent_format"])
-            check_payload_size(payload, cfg["max_bytes"])
-            return payload
-
-        def build_terminal_payload():
-            if reference_only:
-                payload = format_chunks(document, chunks, "reference", require_path_for_reference=True)
-            elif submit:
-                payload = format_chunks(document, chunks, "raw")
-            else:
-                payload = format_chunks(document, chunks, cfg["terminal_format"])
-            check_payload_size(payload, cfg["max_bytes"])
-            return payload
+        agent_desc = agent_summary or summary
+        term_desc = terminal_summary or summary
 
         def with_agent_ids(action):
             if agent_ids:
                 action["agentTerminalIds"] = agent_ids
             return action
 
-        summary = selection_summary(chunks)
-
         if force_choose:
             terminal_payload = build_terminal_payload()
             agent_payload = build_agent_payload()
             return {
-                "title": "Choose Terminal & Send Selection",
+                "title": choose_title,
                 "terminal": with_agent_ids({
                     "text": terminal_payload,
                     "agentText": agent_payload,
@@ -377,7 +370,7 @@ def make_plugin():
             if active_agent is not None:
                 label = agent_display_name(active_agent, cfg["patterns"])
                 return {
-                    "message": f"Sent {summary} to {label} input box (Terminal {active_agent['id']})",
+                    "message": f"Sent {agent_desc} to {label} input box (Terminal {active_agent['id']})",
                     "terminal": {
                         "terminalId": active_agent["id"],
                         "text": agent_payload,
@@ -390,7 +383,7 @@ def make_plugin():
                 target = agents[0]
                 label = agent_display_name(target, cfg["patterns"])
                 return {
-                    "message": f"Sent {summary} to {label} input box (Terminal {target['id']})",
+                    "message": f"Sent {agent_desc} to {label} input box (Terminal {target['id']})",
                     "terminal": {
                         "terminalId": target["id"],
                         "text": agent_payload,
@@ -401,7 +394,7 @@ def make_plugin():
                 }
             if len(agents) > 1 or len(running) > 0:
                 return {
-                    "title": "Send Selection to Agent Input",
+                    "title": agent_title,
                     "terminal": with_agent_ids({
                         "text": agent_payload,
                         "agentText": agent_payload,
@@ -416,13 +409,13 @@ def make_plugin():
                 "message": "No running SunBook terminal with an agent. Press F4 to open a terminal and start your agent.",
             }
 
-        # General send (send-selection / send-and-run / send-file).
+        # General send (send / send-selection / send-and-run / send-file).
         strategy = cfg["strategy"]
         if strategy == "ask" and len(running) > 1:
             terminal_payload = build_terminal_payload()
             agent_payload = build_agent_payload()
             return {
-                "title": "Send Selection to Terminal / Agent",
+                "title": choose_title,
                 "terminal": with_agent_ids({
                     "text": terminal_payload,
                     "agentText": agent_payload,
@@ -443,7 +436,7 @@ def make_plugin():
                 target = agents[0]
             else:
                 return {
-                    "title": "Send Selection to Agent Input",
+                    "title": agent_title,
                     "terminal": with_agent_ids({
                         "text": agent_payload,
                         "agentText": agent_payload,
@@ -457,7 +450,7 @@ def make_plugin():
             label = agent_display_name(target, cfg["patterns"])
             verb = "Sent & submitted" if submit else "Sent"
             return {
-                "message": f"{verb} {summary} to {label} input box (Terminal {target['id']})",
+                "message": f"{verb} {agent_desc} to {label} input box (Terminal {target['id']})",
                 "terminal": {
                     "terminalId": target["id"],
                     "text": agent_payload,
@@ -480,7 +473,7 @@ def make_plugin():
                 label = agent_display_name(target, cfg["patterns"])
                 verb = "Sent & submitted" if submit else "Sent"
                 return {
-                    "message": f"{verb} {summary} to {label} input box (Terminal {target['id']})",
+                    "message": f"{verb} {agent_desc} to {label} input box (Terminal {target['id']})",
                     "terminal": {
                         "terminalId": target["id"],
                         "text": agent_payload,
@@ -493,7 +486,7 @@ def make_plugin():
             verb = "Sent & ran" if submit else "Sent"
             fg = target.get("foreground") or target.get("shell") or "terminal"
             return {
-                "message": f"{verb} {summary} to Terminal {target['id']} ({fg})",
+                "message": f"{verb} {term_desc} to Terminal {target['id']} ({fg})",
                 "terminal": {
                     "terminalId": target["id"],
                     "text": terminal_payload,
@@ -514,6 +507,79 @@ def make_plugin():
                 "targetMode": "auto",
             },
         }
+
+    def send_chunks(document, chunks, cfg, force_agent=False, force_choose=False, submit=False, reference_only=False):
+        def build_agent_payload():
+            if reference_only:
+                payload = format_chunks(document, chunks, "reference", require_path_for_reference=True)
+            elif submit:
+                payload = format_chunks(document, chunks, "raw")
+            else:
+                payload = format_chunks(document, chunks, cfg["agent_format"])
+            check_payload_size(payload, cfg["max_bytes"])
+            return payload
+
+        def build_terminal_payload():
+            if reference_only:
+                payload = format_chunks(document, chunks, "reference", require_path_for_reference=True)
+            elif submit:
+                payload = format_chunks(document, chunks, "raw")
+            else:
+                payload = format_chunks(document, chunks, cfg["terminal_format"])
+            check_payload_size(payload, cfg["max_bytes"])
+            return payload
+
+        choose_title = "Choose Terminal & Send Selection" if force_choose else "Send Selection to Terminal / Agent"
+        return deliver_payloads(
+            build_terminal_payload,
+            build_agent_payload,
+            selection_summary(chunks),
+            cfg,
+            force_agent=force_agent,
+            force_choose=force_choose,
+            submit=submit,
+            choose_title=choose_title,
+        )
+
+    def send_file_path(document, cfg):
+        path = (document.get("path") or "").strip()
+        basename = os.path.basename(path) or path
+
+        def build_agent_payload():
+            payload = f"@{path} "
+            check_payload_size(payload, cfg["max_bytes"])
+            return payload
+
+        def build_terminal_payload():
+            payload = f"{shlex.quote(path)} "
+            check_payload_size(payload, cfg["max_bytes"])
+            return payload
+
+        return deliver_payloads(
+            build_terminal_payload,
+            build_agent_payload,
+            basename,
+            cfg,
+            choose_title="Send File to Terminal / Agent",
+            agent_title="Send File Reference to Agent Input",
+            agent_summary=f"@{basename} reference",
+            terminal_summary=f"{basename} path",
+        )
+
+    def cmd_send(document):
+        if document is None:
+            raise PluginError("Open a document first.")
+        cfg = parse_config(plugin.settings)
+        chunks = extract_selections(document, "require")
+        if chunks:
+            return send_chunks(document, chunks, cfg)
+        path = (document.get("path") or "").strip()
+        if path:
+            return send_file_path(document, cfg)
+        chunks = extract_whole_file(document)
+        if chunks:
+            return send_chunks(document, chunks, cfg)
+        return {"message": "Open a file or select text first."}
 
     def cmd_send_selection(document):
         cfg = parse_config(plugin.settings)
@@ -558,6 +624,7 @@ def make_plugin():
         return send_chunks(document, chunks, cfg)
 
     plugin = Plugin({
+        "send": cmd_send,
         "send-selection": cmd_send_selection,
         "send-to-agent": cmd_send_to_agent,
         "send-reference-to-agent": cmd_send_reference_to_agent,

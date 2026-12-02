@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Added smart one-click `send` command (**Send Selection or File to Terminal / Agent**) with an editor toolbar **Send** button displayed beside **Find** once the plugin is enabled and a file is active (`toolbar.editor.v1`).
+- When text is selected, clicking **Send** sends the selection using the configured Agent/Terminal format; when no text is selected, it sends an `@path ` reference to AI agent input boxes or a shell-quoted file path to regular terminals (falling back to buffer content for unsaved untitled buffers).
+
 ## 1.0.0
 
 - Initial release of Send to Terminal for SunBook API v1 (`terminal.write.v1`).

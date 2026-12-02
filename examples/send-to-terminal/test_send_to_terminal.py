@@ -253,10 +253,109 @@ class SendToTerminalTests(unittest.TestCase):
         })
         self.assertEqual(res["terminal"]["agentTerminalIds"], [2, 3])
 
+    def test_smart_send_selection_or_file_path_and_reference(self):
+        plugin = self.make_ready_plugin()
+        text = "package main\nfunc main() {}\n"
+        sel_start = text.index("func")
+        sel_end = len(text)
+
+        # 1. With text selected -> sends formatted selection to active agent or raw to shell.
+        doc_selected = {
+            "path": "/ws/main.go",
+            "version": 1,
+            "text": text,
+            "selections": [{"anchor": sel_start, "head": sel_end}],
+        }
+        agent_term = [{"id": 2, "active": True, "exited": False, "shell": "zsh",
+                       "foreground": "claude", "agent": "claude", "agentName": "Claude Code"}]
+        shell_term = [{"id": 1, "active": True, "exited": False, "shell": "zsh", "foreground": "zsh"}]
+
+        res_sel_agent = plugin.dispatch("execute", {"command": "send", "document": doc_selected, "terminals": agent_term})
+        self.assertEqual(res_sel_agent["terminal"]["terminalId"], 2)
+        self.assertIn("`/ws/main.go:L2`\n```go\nfunc main() {}\n```", res_sel_agent["terminal"]["text"])
+
+        res_sel_shell = plugin.dispatch("execute", {"command": "send", "document": doc_selected, "terminals": shell_term})
+        self.assertEqual(res_sel_shell["terminal"]["terminalId"], 1)
+        self.assertEqual(res_sel_shell["terminal"]["text"], "func main() {}\n")
+
+        # 2. Without text selected on a saved file -> sends @file reference to agent, shell-quoted path to shell.
+        doc_file = {
+            "path": "/ws/my project/main.go",
+            "version": 1,
+            "text": text,
+            "selections": [{"anchor": 0, "head": 0}],
+        }
+        res_file_agent = plugin.dispatch("execute", {"command": "send", "document": doc_file, "terminals": agent_term})
+        self.assertEqual(res_file_agent["terminal"]["terminalId"], 2)
+        self.assertEqual(res_file_agent["terminal"]["targetMode"], "agent")
+        self.assertEqual(res_file_agent["terminal"]["text"], "@/ws/my project/main.go ")
+        self.assertFalse(res_file_agent["terminal"]["submit"])
+        self.assertIn("@main.go reference", res_file_agent["message"])
+
+        res_file_shell = plugin.dispatch("execute", {"command": "send", "document": doc_file, "terminals": shell_term})
+        self.assertEqual(res_file_shell["terminal"]["terminalId"], 1)
+        self.assertEqual(res_file_shell["terminal"]["targetMode"], "shell")
+        self.assertEqual(res_file_shell["terminal"]["text"], "'/ws/my project/main.go' ")
+        self.assertFalse(res_file_shell["terminal"]["submit"])
+        self.assertIn("main.go path", res_file_shell["message"])
+
+        # Clean path without spaces stays unquoted for shell.
+        doc_clean = {"path": "/ws/empty.md", "version": 1, "text": "", "selections": [{"anchor": 0, "head": 0}]}
+        res_clean_shell = plugin.dispatch("execute", {"command": "send", "document": doc_clean, "terminals": shell_term})
+        self.assertEqual(res_clean_shell["terminal"]["text"], "/ws/empty.md ")
+
+        # 3. target-strategy: ask provides both shell path and agent @file reference; prefer-agent picks agent.
+        both_terms = [
+            {"id": 1, "active": True, "exited": False, "shell": "zsh", "foreground": "zsh"},
+            {"id": 2, "active": False, "exited": False, "shell": "zsh", "foreground": "claude",
+             "agent": "claude", "agentName": "Claude Code"},
+        ]
+        res_ask = plugin.dispatch("execute", {
+            "command": "send",
+            "document": doc_file,
+            "settings": {"target-strategy": "ask"},
+            "terminals": both_terms,
+        })
+        self.assertTrue(res_ask["terminal"]["chooseTarget"])
+        self.assertEqual(res_ask["terminal"]["text"], "'/ws/my project/main.go' ")
+        self.assertEqual(res_ask["terminal"]["agentText"], "@/ws/my project/main.go ")
+        self.assertEqual(res_ask["terminal"]["agentTerminalIds"], [2])
+
+        res_prefer = plugin.dispatch("execute", {
+            "command": "send",
+            "document": doc_file,
+            "settings": {"target-strategy": "prefer-agent"},
+            "terminals": both_terms,
+        })
+        self.assertEqual(res_prefer["terminal"]["terminalId"], 2)
+        self.assertEqual(res_prefer["terminal"]["text"], "@/ws/my project/main.go ")
+
+        # 4. Unsaved untitled buffer without selection falls back to buffer content; empty untitled prompts.
+        doc_untitled = {"path": "", "version": 1, "text": "echo hi", "selections": [{"anchor": 0, "head": 0}]}
+        res_untitled = plugin.dispatch("execute", {"command": "send", "document": doc_untitled, "terminals": shell_term})
+        self.assertEqual(res_untitled["terminal"]["text"], "echo hi")
+
+        doc_empty = {"path": "", "version": 1, "text": "", "selections": [{"anchor": 0, "head": 0}]}
+        res_empty = plugin.dispatch("execute", {"command": "send", "document": doc_empty, "terminals": shell_term})
+        self.assertNotIn("terminal", res_empty)
+        self.assertIn("Open a file", res_empty["message"])
+
+        # 5. Enforces max-bytes on file path / reference payload.
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {
+                "command": "send",
+                "document": doc_file,
+                "settings": {"max-bytes": 4},
+                "terminals": agent_term,
+            })
+
     def test_manifest_matches_schema_basics(self):
         manifest = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text())
         self.assertEqual(manifest["id"], "send-to-terminal")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["permissions"], ["document.read", "terminal.write"])
+        send_cmd = next(c for c in manifest["commands"] if c["id"] == "send")
+        self.assertEqual(send_cmd["toolbar"], {"location": "editor", "label": "Send", "icon": "send"})
 
 
 if __name__ == "__main__":

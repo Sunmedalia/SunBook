@@ -93,7 +93,19 @@ def main():
             return text in screen.text
 
         def shown_unwrapped(text):
-            return text in screen.text.replace("\r", "").replace("\n", "")
+            parts = []
+            for line in screen.text.splitlines():
+                if "│" in line:
+                    parts.append(line.split("│", 1)[1].rstrip())
+                else:
+                    parts.append(line.rstrip())
+            return text in "".join(parts)
+
+        def row0():
+            return "".join(screen.cells.get((0, x), " ") for x in range(120))
+
+        def click(x, y):
+            os.write(master, f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
 
         def paste(text):
             os.write(master, b"\x1b[200~" + text.encode() + b"\x1b[201~")
@@ -107,6 +119,9 @@ def main():
 
         try:
             wait(lambda: shown("SUNBOOK") and shown("demo.py"), "startup")
+            if "Send" in row0():
+                raise AssertionError("Send toolbar button appeared before plugin installation: " + row0())
+
             # Install and enable send-to-terminal plugin.
             command("Plugins: Install Local Plugin")
             wait(lambda: shown("Install Plugin Folder"), "folder prompt")
@@ -126,13 +141,26 @@ def main():
             paste(str(agent_path) + "\n")
             wait(lambda: shown("PTY_AGENT_UP"), "mock agent ready")
 
-            # Return focus to editor (F4), select all (Ctrl+A), and send to agent input box.
+            # Return focus to editor (F4): Send toolbar button must appear directly beside Find.
             os.write(master, b"\x1bOS")  # F4 back to editor
-            time.sleep(0.1)
+            wait(lambda: "Send" in row0() and "Find" in row0() and row0().index("Send") < row0().index("Find"),
+                 "Send toolbar button beside Find")
+
+            # 1. Click Send toolbar button with NO text selected -> delivers @file reference to agent.
+            send_col = row0().index("Send") + 1
+            click(send_col, 1)
+            wait(lambda: shown_unwrapped("GOT_INPUT:@" + str(code_file.resolve())) and shown("GOT_CR=False"),
+                 "clicking Send toolbar button delivered @file reference into agent input box")
+
+            # 2. Return to editor (F4), select all (Ctrl+A), and click Send -> delivers formatted selection.
+            os.write(master, b"\x1bOS")  # F4 back to editor
+            wait(lambda: "Send" in row0() and "Find" in row0(), "Send button visible again")
             os.write(master, b"\x01")  # Ctrl+A select all
-            command("Send to Terminal: Send Selection to Agent Input")
-            wait(lambda: shown_unwrapped("GOT_INPUT:") and shown_unwrapped("demo.py:L1") and shown("GOT_CR=False"),
-                 "formatted selection delivered into agent input box without premature submit")
+            time.sleep(0.05)
+            send_col = row0().index("Send") + 1
+            click(send_col, 1)
+            wait(lambda: shown_unwrapped("demo.py:L1") and shown("GOT_CR=False"),
+                 "clicking Send with selection delivered formatted code block into agent input box")
 
             # Quit cleanly (F4 back to editor, Ctrl+Q).
             os.write(master, b"\x1bOS")

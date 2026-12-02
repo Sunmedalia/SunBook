@@ -26,13 +26,13 @@
     {
       "id": "send-to-terminal",
       "name": "Send to Terminal",
-      "version": "1.0.0",
-      "description": "Send selected file content or code context to a SunBook terminal, or directly into a running AI agent's input box.",
+      "version": "1.1.0",
+      "description": "Send selected code, file paths, @file references, or full files to a SunBook terminal or directly into a running AI agent's input box.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.0.0.zip",
-      "sha256": "27d42700588a0ebe2a2d3aa35da189a79e492e5848051581d3d9977200efd8c2"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.0.zip",
+      "sha256": "a32c5fd724a4c0c54cce1209c6b89a99137a3019547b42d4a608380444aa8f66"
     },
     {
       "id": "text-tools",

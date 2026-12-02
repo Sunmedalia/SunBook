@@ -1,5 +1,7 @@
 package ui
 
+import "strings"
+
 // Keep action symbols in one place so toolbar, sidebar, panel, and palette use
 // the same visual vocabulary. Unicode mode also applies to these controls.
 func (a *App) actionIcon(id, label string) string {
@@ -119,4 +121,43 @@ func (a *App) actionLabel(id, label string, compact bool) string {
 		return icon
 	}
 	return icon + " " + label
+}
+
+func (a *App) pluginToolbarIcon(icon string) string {
+	nerd, plain := "\uf0e7", "▶"
+	switch icon {
+	case "terminal":
+		nerd, plain = "\uf120", ">_"
+	case "send":
+		nerd, plain = "\uf1d8", "↗"
+	case "play":
+		nerd, plain = "\uf04b", "▶"
+	case "spark":
+		nerd, plain = "\uf0d0", "✦"
+	case "code":
+		nerd, plain = "\uf121", "<>"
+	case "file":
+		nerd, plain = "\uf016", "▤"
+	case "search":
+		nerd, plain = "\uf002", "/"
+	}
+	if a.cfg.ActivityIcons == "unicode" {
+		return plain
+	}
+	return nerd
+}
+
+func (a *App) pluginToolbarLabel(icon, label string, compact bool) string {
+	label = strings.TrimSpace(label)
+	if a.cfg.ActivityIcons == "unicode" && !compact {
+		return label
+	}
+	glyph := a.pluginToolbarIcon(icon)
+	if glyph == "" {
+		return label
+	}
+	if compact {
+		return glyph
+	}
+	return glyph + " " + label
 }

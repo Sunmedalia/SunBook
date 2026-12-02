@@ -87,3 +87,107 @@ func TestWasmManifestRejectsTerminalWritePermission(t *testing.T) {
 		t.Fatalf("expected wasm manifest with terminal.write to be rejected, got %v", err)
 	}
 }
+
+func TestManifestEditorToolbarValidation(t *testing.T) {
+	writeManifest := func(t *testing.T, id string, m Manifest) (Entry, error) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), id)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return ReadManifest(dir)
+	}
+
+	valid := Manifest{
+		ID:         "toolbar-ok",
+		Name:       "Toolbar OK",
+		Version:    "1.0.0",
+		APIVersion: 1,
+		Command:    []string{"/bin/true"},
+		Commands: []Command{
+			{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "Send", Icon: "send"}},
+			{ID: "run", Title: "Run", Toolbar: &ToolbarAction{Location: "editor", Label: "Run", Icon: "terminal"}},
+		},
+	}
+	entry, err := writeManifest(t, "toolbar-ok", valid)
+	if err != nil {
+		t.Fatalf("valid editor toolbar manifest rejected: %v", err)
+	}
+	if entry.Manifest.Commands[0].Toolbar == nil || entry.Manifest.Commands[0].Toolbar.Label != "Send" {
+		t.Fatalf("unexpected parsed toolbar: %+v", entry.Manifest.Commands[0].Toolbar)
+	}
+
+	cases := []struct {
+		name     string
+		manifest Manifest
+		wantErr  string
+	}{
+		{
+			name: "unsupported location",
+			manifest: Manifest{
+				ID: "bad-loc", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "status", Label: "Send"}}},
+			},
+			wantErr: "unsupported toolbar location",
+		},
+		{
+			name: "empty label",
+			manifest: Manifest{
+				ID: "bad-label", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "   "}}},
+			},
+			wantErr: "invalid toolbar button label",
+		},
+		{
+			name: "too long label",
+			manifest: Manifest{
+				ID: "long-label", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "123456789012345678901"}}},
+			},
+			wantErr: "invalid toolbar button label",
+		},
+		{
+			name: "unsupported icon",
+			manifest: Manifest{
+				ID: "bad-icon", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{{ID: "send", Title: "Send", Toolbar: &ToolbarAction{Location: "editor", Label: "Send", Icon: "rocket"}}},
+			},
+			wantErr: "unsupported toolbar icon",
+		},
+		{
+			name: "settings test command cannot declare toolbar",
+			manifest: Manifest{
+				ID: "test-toolbar", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Settings: []Setting{{ID: "k", Title: "K", Type: "string", Default: ""}},
+				Commands: []Command{{ID: "diag", Title: "Diag", SettingsTest: true, Toolbar: &ToolbarAction{Location: "editor", Label: "Diag"}}},
+			},
+			wantErr: "settings test commands cannot declare editor toolbar buttons",
+		},
+		{
+			name: "more than two editor toolbar buttons",
+			manifest: Manifest{
+				ID: "too-many", Name: "Bad", Version: "1.0.0", APIVersion: 1, Command: []string{"/bin/true"},
+				Commands: []Command{
+					{ID: "a", Title: "A", Toolbar: &ToolbarAction{Location: "editor", Label: "A"}},
+					{ID: "b", Title: "B", Toolbar: &ToolbarAction{Location: "editor", Label: "B"}},
+					{ID: "c", Title: "C", Toolbar: &ToolbarAction{Location: "editor", Label: "C"}},
+				},
+			},
+			wantErr: "at most 2 editor toolbar buttons",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := writeManifest(t, tc.manifest.ID, tc.manifest); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("case %s: err = %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}

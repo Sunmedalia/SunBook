@@ -1,9 +1,9 @@
 {
   "id": "send-to-terminal",
   "name": "Send to Terminal",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "apiVersion": 1,
-  "description": "Send selected file content or code context to a SunBook terminal, or directly into a running AI agent's input box.",
+  "description": "Send selected code, file paths, @file references, or full files to a SunBook terminal or directly into a running AI agent's input box.",
   "command": [
     "python3",
     "-B",
@@ -14,6 +14,15 @@
     "terminal.write"
   ],
   "commands": [
+    {
+      "id": "send",
+      "title": "Send Selection or File to Terminal / Agent",
+      "toolbar": {
+        "location": "editor",
+        "label": "Send",
+        "icon": "send"
+      }
+    },
     {
       "id": "send-selection",
       "title": "Send Selection to Terminal / Agent"

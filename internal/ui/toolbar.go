@@ -147,6 +147,47 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 	a.buttons = append(a.buttons, button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
 	return width
 }
+
+type editorToolbarPluginButton struct {
+	CommandID string
+	Label     string
+	Icon      string
+	Hint      string
+	Active    bool
+}
+
+const maxEditorToolbarPluginButtons = 3
+
+func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
+	var out []editorToolbarPluginButton
+	for _, s := range a.pluginStatuses {
+		if s.State != plugin.Ready && s.State != plugin.Busy {
+			continue
+		}
+		for _, c := range s.Entry.Manifest.Commands {
+			if c.Toolbar == nil || c.Toolbar.Location != "editor" || s.Entry.Manifest.IsSettingsTest(c.ID) {
+				continue
+			}
+			cmdID := pluginCommandID(s.Entry.Manifest.ID, c.ID)
+			hint := s.Entry.Manifest.Name + ": " + c.Title
+			if keys := a.commandKeys(cmdID); len(keys) > 0 {
+				hint += " (" + strings.Join(keys, " / ") + ")"
+			}
+			out = append(out, editorToolbarPluginButton{
+				CommandID: cmdID,
+				Label:     strings.TrimSpace(c.Toolbar.Label),
+				Icon:      c.Toolbar.Icon,
+				Hint:      hint,
+				Active:    s.State == plugin.Busy,
+			})
+			if len(out) >= maxEditorToolbarPluginButtons {
+				return out
+			}
+		}
+	}
+	return out
+}
+
 func (a *App) showFindButton() bool {
 	v := a.view()
 	return a.focus == "editor" && !a.comparing() && v != nil &&
@@ -165,11 +206,31 @@ func (a *App) drawToolbar() {
 	moreLabel := a.actionLabel("app.commands", "More", true)
 	helpX := w - text.Width(helpLabel, 4) - 3
 	moreX := helpX - text.Width(moreLabel, 4) - 3
-	findX := moreX
+	rightX := moreX
 	if a.showFindButton() {
 		findLabel := a.actionLabel("search.find", "Find", false)
-		findX -= text.Width(findLabel, 4) + 3
-		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
+		rightX -= text.Width(findLabel, 4) + 3
+		a.drawButton(rightX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
+		pluginButtons := a.editorToolbarPluginButtons()
+		for i := len(pluginButtons) - 1; i >= 0; i-- {
+			pb := pluginButtons[i]
+			compact := w < 64
+			label := a.pluginToolbarLabel(pb.Icon, pb.Label, compact)
+			btnW := text.Width(label, 4) + 2
+			candidateX := rightX - btnW - 1
+			if candidateX < x {
+				if !compact {
+					label = a.pluginToolbarLabel(pb.Icon, pb.Label, true)
+					btnW = text.Width(label, 4) + 2
+					candidateX = rightX - btnW - 1
+				}
+				if candidateX < x {
+					break
+				}
+			}
+			rightX = candidateX
+			a.drawButton(rightX, 0, label, pb.CommandID, pb.Hint, pb.Active)
+		}
 	}
 	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
 	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)
@@ -203,7 +264,7 @@ func (a *App) drawToolbar() {
 		}
 		label := a.actionLabel(action.id, action.label, compact)
 		width := text.Width(label, 4) + 2
-		if x+width >= findX {
+		if x+width >= rightX {
 			continue
 		}
 		x += a.drawButton(x, 0, label, action.id, action.hint, action.active) + 1
