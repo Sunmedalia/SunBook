@@ -14,6 +14,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -162,7 +163,7 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	a.modal.AutoHeight = true
 	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription()}
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
-		body = append(body, "Terminal: can inspect running terminal sessions and send input to them")
+		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
 	}
 	body = append(body, status.Entry.Manifest.Description, "Package changes require review. Enable trusted code only.")
 	a.modal.Body = body
@@ -257,8 +258,9 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 	started = true
 	go func() {
 		var terminals []plugin.TerminalInfo
+		var inspections map[int]terminal.Inspection
 		if len(termSnaps) > 0 {
-			terminals = inspectPluginTerminals(termSnaps)
+			terminals, inspections = inspectPluginTerminals(termSnaps)
 		}
 		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc, Settings: values, Terminals: terminals})
 		var changes []text.Edit
@@ -291,7 +293,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.notify(status.Entry.Manifest.Name + ": " + err.Error())
 				return
 			}
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, result: result, edits: changes, path: doc.Path}
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
 			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
 				a.lastPluginResult.invocation = &plugin.Invocation{Command: command, Document: doc, Settings: values}
 				a.lastPluginResult.pollDeadline = time.Now().Add(130 * time.Second)
@@ -336,6 +338,7 @@ type pluginOutcome struct {
 	version                 int
 	result                  plugin.Result
 	edits                   []text.Edit
+	terminalInspections     map[int]terminal.Inspection
 }
 
 func (a *App) showLastPluginResult() {

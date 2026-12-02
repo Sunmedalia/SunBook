@@ -44,7 +44,8 @@ def main():
             "        e = buf.index(b\"\\x1b[201~\", s)\n"
             "        text = buf[s:e].decode(\"utf-8\", \"replace\")\n"
             "        has_cr = b\"\\r\" in buf[e+6:]\n"
-            "        sys.stdout.write(\"GOT_INPUT:\" + text.replace(\"\\n\", \"|\") + f\"|CR={has_cr}\\r\\n\")\n"
+            "        sys.stdout.write(\"GOT_INPUT:\" + text.replace(\"\\n\", \"|\") + \"\\r\\n\")\n"
+            "        sys.stdout.write(f\"GOT_CR={has_cr}\\r\\n\")\n"
             "        del buf[:e+6]\n"
             "'\n"
         )
@@ -91,6 +92,9 @@ def main():
         def shown(text):
             return text in screen.text
 
+        def shown_unwrapped(text):
+            return text in screen.text.replace("\r", "").replace("\n", "")
+
         def paste(text):
             os.write(master, b"\x1b[200~" + text.encode() + b"\x1b[201~")
 
@@ -127,7 +131,7 @@ def main():
             time.sleep(0.1)
             os.write(master, b"\x01")  # Ctrl+A select all
             command("Send to Terminal: Send Selection to Agent Input")
-            wait(lambda: shown("GOT_INPUT:") and shown("demo.py:L1") and shown("CR=False"),
+            wait(lambda: shown_unwrapped("GOT_INPUT:") and shown_unwrapped("demo.py:L1") and shown("GOT_CR=False"),
                  "formatted selection delivered into agent input box without premature submit")
 
             # Quit cleanly (F4 back to editor, Ctrl+Q).

@@ -105,6 +105,10 @@ class Plugin:
                 terminal_id = terminal.get("terminalId", 0)
                 if type(terminal_id) is not int or terminal_id < 0:
                     raise PluginError("terminal.terminalId must be a non-negative integer")
+                agent_ids = terminal.get("agentTerminalIds")
+                if agent_ids is not None and (not isinstance(agent_ids, list) or len(agent_ids) > 64
+                                              or any(type(item) is not int or item <= 0 for item in agent_ids)):
+                    raise PluginError("terminal.agentTerminalIds must be an array of at most 64 positive integers")
                 for flag in ("submit", "focus", "chooseTarget", "startIfNeeded"):
                     if flag in terminal and type(terminal[flag]) is not bool:
                         raise PluginError(f"terminal.{flag} must be a boolean")

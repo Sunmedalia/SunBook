@@ -49,7 +49,7 @@
 ## 权限与安全说明
 
 - `document.read`：读取当前文档快照与选区（支持多选区、反向选区、中文、Emoji 与组合字符的 UTF-8 字节偏移）。
-- `terminal.write`：仅接收 SunBook 内置终端的会话元信息（编号、前台进程、Agent 识别结果、标题与 Bracketed Paste 状态），**不读取终端输出或历史记录**；发送前宿主会剥离原始 ESC 序列、`\x1b[200~`/`\x1b[201~` 逃逸标记与不安全控制字符。
+- `terminal.write`：仅接收 SunBook 内置终端的会话元信息（编号、前台进程、Agent 识别结果、标题与 Bracketed Paste 状态），**不读取终端输出或历史记录**；发送前宿主会剥离原始 ESC 序列、`\x1b[200~`/`\x1b[201~` 逃逸标记与不安全控制字符；对回车提交（`submit`）、自动新建非沙箱 Shell 以及未开启 Bracketed Paste 终端的多行输入，宿主会先弹出带载荷预览的确认窗。
 - 无 `document.edit` 与 `network` 权限，在 macOS Seatbelt / Linux Landlock 沙箱下离线运行。
 
 ## 开发验证

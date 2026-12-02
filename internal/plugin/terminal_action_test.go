@@ -2,6 +2,9 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -46,8 +49,8 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 		t.Fatalf("expected combination error, got %v", err)
 	}
 
-	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode).
-	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode"} {
+	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode/agentTerminalIds).
+	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode", "terminal-bad-agent-ids"} {
 		t.Run(mode, func(t *testing.T) {
 			m, entry := fixture(t, mode, []string{WriteTerminal})
 			enable(t, m, entry)
@@ -55,5 +58,32 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 				t.Fatalf("mode %s unexpectedly succeeded", mode)
 			}
 		})
+	}
+}
+
+func TestWasmManifestRejectsTerminalWritePermission(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "wasm-term")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.wasm"), []byte("\x00asm\x01\x00\x00\x00"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := Manifest{
+		ID:          "wasm-term",
+		Name:        "WASM Term",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Runtime:     "wasm",
+		Module:      "plugin.wasm",
+		Permissions: []string{WriteTerminal},
+		Commands:    []Command{{ID: "run", Title: "Run"}},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifest(dir); err == nil || !strings.Contains(err.Error(), WriteTerminal) {
+		t.Fatalf("expected wasm manifest with terminal.write to be rejected, got %v", err)
 	}
 }

@@ -213,6 +213,46 @@ class SendToTerminalTests(unittest.TestCase):
         self.assertIn("error", responses[2])
         self.assertEqual(responses[3]["result"], {})
 
+    def test_unused_alternate_payload_does_not_fail_max_bytes(self):
+        plugin = self.make_ready_plugin()
+        big = ("line\n" * 20000)  # 100 KB > default 65536
+        doc = {"path": "/ws/big.py", "version": 1, "text": big, "selections": [{"anchor": 0, "head": len(big)}]}
+        # Sending a compact @reference to an agent must succeed even though raw selection > max-bytes.
+        res_ref = plugin.dispatch("execute", {
+            "command": "send-to-agent",
+            "document": doc,
+            "settings": {"agent-format": "reference", "max-bytes": 65536},
+            "terminals": [{"id": 2, "active": True, "exited": False, "agent": "claude", "agentName": "Claude Code"}],
+        })
+        self.assertEqual(res_ref["terminal"]["text"], "@/ws/big.py:L1-L20000 ")
+
+        # Sending an exact max-bytes raw selection to a plain shell must succeed
+        # even though the unused code-block agent wrapper would exceed max-bytes.
+        exact = "a" * 32
+        doc_small = {"path": "/ws/exact.py", "version": 1, "text": exact, "selections": [{"anchor": 0, "head": 32}]}
+        res_shell = plugin.dispatch("execute", {
+            "command": "send-selection",
+            "document": doc_small,
+            "settings": {"terminal-format": "raw", "agent-format": "code-block", "max-bytes": 32},
+            "terminals": [{"id": 1, "active": True, "exited": False, "shell": "zsh", "foreground": "zsh"}],
+        })
+        self.assertEqual(res_shell["terminal"]["text"], exact)
+
+    def test_chooser_emits_agent_terminal_ids_including_custom_patterns(self):
+        plugin = self.make_ready_plugin()
+        doc = {"path": "/ws/a.go", "version": 1, "text": "x := 1", "selections": [{"anchor": 0, "head": 6}]}
+        res = plugin.dispatch("execute", {
+            "command": "choose-terminal",
+            "document": doc,
+            "settings": {"agent-patterns": "my-agent"},
+            "terminals": [
+                {"id": 1, "active": True, "exited": False, "shell": "zsh", "foreground": "zsh"},
+                {"id": 2, "active": False, "exited": False, "shell": "zsh", "foreground": "my-agent"},
+                {"id": 3, "active": False, "exited": False, "agent": "claude", "agentName": "Claude Code"},
+            ],
+        })
+        self.assertEqual(res["terminal"]["agentTerminalIds"], [2, 3])
+
     def test_manifest_matches_schema_basics(self):
         manifest = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text())
         self.assertEqual(manifest["id"], "send-to-terminal")

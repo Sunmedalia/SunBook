@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,7 +118,7 @@ func TestDetectAgentProcessesAndFalsePositives(t *testing.T) {
 			wantFG:    "node",
 		},
 		{
-			name:     "vim editing claude.md is NOT an agent",
+			name:     "vim editing claude.md is NOT an agent even with matching OSC title",
 			shellPID: 100,
 			fgPGID:   207,
 			procs: []ProcessInfo{{
@@ -125,6 +126,7 @@ func TestDetectAgentProcessesAndFalsePositives(t *testing.T) {
 				PGID: 207,
 				Args: []string{"vim", "claude.md"},
 			}},
+			title:     "claude.md - VIM",
 			wantAgent: "",
 			wantFG:    "vim",
 		},
@@ -176,6 +178,56 @@ func TestSanitizeInputStripsEscapeAndControlsPreservesUnicode(t *testing.T) {
 	want := "hello\nevil[31m中文👩‍💻\tline2\n"
 	if got != want {
 		t.Fatalf("SanitizeInput = %q, want %q", got, want)
+	}
+	if nested := stripBracketedPasteMarkers("\x1b\x1b[201~[201~safe\x1b\x1b[200~[200~"); nested != "safe" {
+		t.Fatalf("stripBracketedPasteMarkers did not strip nested markers: %q", nested)
+	}
+}
+
+func TestParseLinuxStatPGRP(t *testing.T) {
+	ppid, pgrp, ok := parseLinuxStatPGRP([]byte("4321 (my (weird) proc) S 1000 4300 1000 34816 4300"))
+	if !ok || ppid != 1000 || pgrp != 4300 {
+		t.Fatalf("parseLinuxStatPGRP = (%d, %d, %v), want (1000, 4300, true)", ppid, pgrp, ok)
+	}
+	if _, _, ok := parseLinuxStatPGRP([]byte("malformed")); ok {
+		t.Fatal("expected malformed stat to fail")
+	}
+}
+
+func TestSendInputRejectsUnbracketedMultilineAndExitsLoopOnShellExit(t *testing.T) {
+	exited := make(chan error, 1)
+	s, err := Start("/bin/sh", t.TempDir(), 80, 12, func([]byte) {}, func(e error) { exited <- e })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Without bracketed paste (?2004), multi-line input with Submit=false must fail closed.
+	err = s.SendInput("echo line1\necho line2", InputOptions{Sanitize: true, Submit: false})
+	if !errors.Is(err, ErrUnbracketedMultiline) {
+		t.Fatalf("expected ErrUnbracketedMultiline, got %v", err)
+	}
+	// Single-line (even with trailing newline) is trimmed and allowed.
+	if err := s.SendInput("echo safe\n", InputOptions{Sanitize: true, Submit: false}); err != nil {
+		t.Fatalf("expected single-line input to succeed, got %v", err)
+	}
+
+	// Exiting the shell must cause runSendLoop to exit promptly even before Close().
+	if err := s.SendInput("; exit", InputOptions{Sanitize: true, Submit: true}); err != nil {
+		t.Fatalf("submit exit failed: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shell did not exit")
+	}
+	select {
+	case <-s.sendDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSendLoop did not exit after shell exited")
+	}
+	if err := s.SendInput("echo after", InputOptions{Sanitize: true, Submit: false}); err == nil {
+		t.Fatal("expected SendInput to fail after session exited")
 	}
 }
 

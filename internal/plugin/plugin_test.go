@@ -183,6 +183,8 @@ func TestPluginHelper(t *testing.T) {
 				result = Result{Terminal: &TerminalAction{Text: "a\x00b"}}
 			case "terminal-large":
 				result = Result{Terminal: &TerminalAction{Text: strings.Repeat("x", MaxTerminalText+1)}}
+			case "terminal-bad-agent-ids":
+				result = Result{Terminal: &TerminalAction{Text: "hi", AgentTerminalIDs: []int{0}}}
 			case "terminal-with-edits":
 				result = Result{Terminal: &TerminalAction{Text: "hi"}, Edits: []Edit{{Start: 0, End: 0, Text: "x"}}}
 			case "log-flood":

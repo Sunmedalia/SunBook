@@ -35,6 +35,11 @@
       "required": ["text"],
       "properties": {
         "terminalId": {"type": "integer", "minimum": 0},
+        "agentTerminalIds": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"type": "integer", "minimum": 1}
+        },
         "text": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"},
         "agentText": {"type": "string", "maxLength": 262144, "pattern": "^[^\u0000]*$"},
         "submit": {"type": "boolean"},

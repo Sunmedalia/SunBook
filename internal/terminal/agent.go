@@ -1,7 +1,9 @@
 package terminal
 
 import (
+	"bytes"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -239,10 +241,11 @@ func DetectAgent(shellPID, fgPGID int, procs []ProcessInfo, title, shell string)
 
 	foreground = pickForegroundName(procs, shellPID, shell)
 
-	// Only consult the OSC terminal title when a child process is active (or
-	// when process inspection is unavailable). This prevents a stale title left
-	// behind after an agent exits from misclassifying an idle shell.
-	if !shellIdle && title != "" {
+	// Only consult the OSC terminal title when a child process is active and is
+	// either uninspected (empty procs) or a generic runtime wrapper (e.g. node,
+	// bun, python). This prevents stale titles on idle shells AND prevents tools
+	// like `vim claude.md` (title: "claude.md - VIM") from matching an agent.
+	if !shellIdle && title != "" && allowsOSCTitleFallback(procs, shellPID) {
 		if spec, ok := matchAgentTitle(title); ok {
 			if foreground == "" {
 				foreground = spec.id
@@ -252,6 +255,27 @@ func DetectAgent(shellPID, fgPGID int, procs []ProcessInfo, title, shell string)
 	}
 
 	return foreground, "", ""
+}
+
+func allowsOSCTitleFallback(procs []ProcessInfo, shellPID int) bool {
+	if len(procs) == 0 {
+		return true
+	}
+	sawNonShell := false
+	for _, p := range procs {
+		if p.PID == shellPID && shellPID > 0 {
+			continue
+		}
+		name := commandDisplayName(p)
+		if name == "" || isShellName(name) {
+			continue
+		}
+		sawNonShell = true
+		if !isRuntimeWrapper(name) {
+			return false
+		}
+	}
+	return sawNonShell || len(procs) > 0
 }
 
 func pickForegroundName(procs []ProcessInfo, shellPID int, shell string) string {
@@ -634,9 +658,35 @@ func SanitizeInput(text string) string {
 }
 
 func stripBracketedPasteMarkers(text string) string {
-	text = strings.ReplaceAll(text, "\x1b[200~", "")
-	text = strings.ReplaceAll(text, "\x1b[201~", "")
-	return text
+	for {
+		next := strings.ReplaceAll(text, "\x1b[200~", "")
+		next = strings.ReplaceAll(next, "\x1b[201~", "")
+		if next == text {
+			return text
+		}
+		text = next
+	}
+}
+
+// parseLinuxStatPGRP extracts (ppid, pgrp) from Linux /proc/<pid>/stat bytes.
+// The process comm field is enclosed in parentheses and may contain spaces or
+// literal ')' characters, so fields are parsed after the final ')'.
+func parseLinuxStatPGRP(stat []byte) (ppid, pgrp int, ok bool) {
+	rparen := bytes.LastIndexByte(stat, ')')
+	if rparen < 0 || rparen+1 >= len(stat) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(string(stat[rparen+1:]))
+	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5)
+	if len(fields) < 3 {
+		return 0, 0, false
+	}
+	pp, err1 := strconv.Atoi(fields[1])
+	pg, err2 := strconv.Atoi(fields[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return pp, pg, true
 }
 
 func sanitizeTitle(title string) string {

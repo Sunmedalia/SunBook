@@ -22,6 +22,11 @@ const (
 	inputChunkSize     = 1024
 )
 
+// ErrUnbracketedMultiline is returned when SendInput is asked to insert
+// multi-line text without submitting into a terminal that has not enabled
+// DEC ?2004 bracketed paste mode, unless AllowUnbracketedMultiline is set.
+var ErrUnbracketedMultiline = errors.New("target terminal does not have bracketed paste enabled; multi-line input would execute immediately")
+
 // InputOptions controls how programmatic text (such as plugin output) is
 // delivered to a running PTY session.
 type InputOptions struct {
@@ -36,6 +41,9 @@ type InputOptions struct {
 	// Sanitize strips raw ESC sequences and unsafe C0/C1 control characters while
 	// keeping tabs, newlines, and valid Unicode text.
 	Sanitize bool
+	// AllowUnbracketedMultiline permits sending multi-line text when Submit is
+	// false and bracketed paste is disabled (only after explicit user confirmation).
+	AllowUnbracketedMultiline bool
 }
 
 type inputJob struct {
@@ -152,6 +160,8 @@ func (s *Session) runSendLoop(w io.Writer) {
 		select {
 		case <-s.sendStop:
 			return
+		case <-s.done:
+			return
 		case job := <-s.sendCh:
 			if !s.writeChunked(w, job.payload) {
 				return
@@ -208,6 +218,8 @@ func (s *Session) SendInput(text string, opts InputOptions) error {
 		return errors.New("terminal session is closed")
 	case <-s.done:
 		return errors.New("terminal session has exited")
+	case <-s.sendDone:
+		return errors.New("terminal input stream is closed")
 	default:
 	}
 
@@ -229,6 +241,9 @@ func (s *Session) SendInput(text string, opts InputOptions) error {
 	} else if !useBracketed {
 		// Prevent trailing newlines from executing a command in a non-bracketed shell.
 		text = strings.TrimRight(text, "\n")
+		if !opts.AllowUnbracketedMultiline && strings.Contains(text, "\n") {
+			return ErrUnbracketedMultiline
+		}
 	}
 	if text == "" && !opts.Submit {
 		return errors.New("nothing to send after sanitizing input")
@@ -261,6 +276,8 @@ func (s *Session) SendInput(text string, opts InputOptions) error {
 		return errors.New("terminal session is closed")
 	case <-s.done:
 		return errors.New("terminal session has exited")
+	case <-s.sendDone:
+		return errors.New("terminal input stream is closed")
 	case s.sendCh <- job:
 		return nil
 	default:

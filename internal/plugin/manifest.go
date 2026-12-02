@@ -143,8 +143,8 @@ func ReadManifest(dir string) (Entry, error) {
 		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal {
 			return entry, fmt.Errorf("unknown permission %q", p)
 		}
-		if m.IsWasm() && p == Network {
-			return entry, errors.New("wasm plugins do not support the network permission")
+		if m.IsWasm() && (p == Network || p == WriteTerminal) {
+			return entry, fmt.Errorf("wasm plugins do not support the %s permission", p)
 		}
 		if permissions[p] {
 			return entry, errors.New("duplicate permission")

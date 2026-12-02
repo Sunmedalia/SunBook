@@ -216,7 +216,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 					err = &RPCError{Code: -32602, Message: "plugin lacks terminal.write permission"}
 				} else if len(result.Edits) > 0 || result.Preview != nil {
 					err = &RPCError{Code: -32602, Message: "terminal actions cannot be combined with document edits or previews"}
-				} else if act.TerminalID < 0 || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
+				} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
 					(act.AgentText != "" && (len(act.AgentText) > MaxTerminalText || !utf8.ValidString(act.AgentText) || strings.ContainsRune(act.AgentText, 0))) ||
 					(act.TargetMode != "" && act.TargetMode != "auto" && act.TargetMode != "agent" && act.TargetMode != "shell") {
 					err = errors.New("invalid terminal action; expected non-empty UTF-8 text up to 256 KiB without NUL")
@@ -241,4 +241,16 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			}
 		}
 	}
+}
+
+func validAgentTerminalIDs(ids []int) bool {
+	if len(ids) > 64 {
+		return false
+	}
+	for _, id := range ids {
+		if id <= 0 {
+			return false
+		}
+	}
+	return true
 }
