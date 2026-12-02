@@ -137,6 +137,10 @@ func (a *App) draw() {
 	a.searchGroupHits = nil
 	a.gitMessageRect = rect{}
 	a.gitFilterRect = rect{}
+	a.pluginFilterRect = rect{}
+	a.pluginListRect = rect{}
+	a.pluginListSlots = 0
+	a.pluginCommandHits = nil
 	a.sideHits = nil
 	a.modalRect = rect{}
 	if m := a.modal; m != nil {
@@ -146,6 +150,11 @@ func (a *App) draw() {
 		m.ListW = 0
 		if m.Preview != nil {
 			m.Preview.Rect = rect{}
+		}
+		if m.Store != nil {
+			m.Store.Tabs = nil
+			m.Store.Actions = nil
+			m.Store.DetailRect = rect{}
 		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
@@ -207,7 +216,9 @@ func (a *App) draw() {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
 		switch a.focus {
 		case "plugins":
-			hint = "Enter Actions · i Install plugin · r Refresh · Esc Editor"
+			hint = "Enter Actions · x/1-9 Run · e Enable/Disable · c Config · s Store · i Local · / Filter · Esc Editor"
+		case "pluginFilter":
+			hint = "Type to filter plugins · Enter List · Ctrl+U Clear · Esc Clear filter"
 		case "git":
 			hint = "Enter Diff/Fold · ←/→ Fold · s Stage · u Unstage · c Message · b Branches · / Filter"
 		case "gitMessage":
@@ -219,7 +230,11 @@ func (a *App) draw() {
 			hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
 		}
 		if a.focus == "markdown" {
-			hint = "Live preview · a Format · v Source/Read · Tab Editor · Esc Close"
+			if p := a.pluginPreview(); p != nil && p.StaticBuffer != nil {
+				hint = "Explanation · a Refresh · v Source/Read · c Copy · g Config · Tab Editor · Esc Close"
+			} else {
+				hint = "Live preview · a Format · v Source/Read · c Copy · Tab Editor · Esc Close"
+			}
 		}
 		if a.focus == "gitLog" {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
@@ -1188,9 +1203,11 @@ func (a *App) drawModal() {
 	m := a.modal
 	w, h := a.screen.Size()
 	splitPreview := a.pickerPreviewActive(m, w)
+	splitStore := a.pluginStoreSplitActive(m, w)
+	splitModal := splitPreview || splitStore
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
-	if splitPreview {
+	if splitModal {
 		width = max(1, min(124, w-4))
 		height = min(h-2, max(20, min(28, h-6)))
 	}
@@ -1246,8 +1263,15 @@ func (a *App) drawModal() {
 	leftTextW := width - 4
 	leftFillW := width - 2
 	leftDetailRight := x + width - 2
-	if splitPreview {
-		leftW := max(36, (width*42)/100)
+	if splitModal {
+		leftPct := 42
+		if splitStore {
+			leftPct = 44
+		}
+		leftW := max(34, (width*leftPct)/100)
+		if splitPreview {
+			leftW = max(36, (width*42)/100)
+		}
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
 		leftFillW = max(1, leftW-1)
@@ -1256,10 +1280,16 @@ func (a *App) drawModal() {
 		for row := y + 1; row < y+height-2; row++ {
 			a.put(x+leftW, row, 1, "│", border)
 		}
-		m.Preview.Rect = rect{X: x + leftW + 1, Y: y + 1, W: max(0, width-leftW-2), H: max(0, height-3)}
+		rightRect := rect{X: x + leftW + 1, Y: y + 1, W: max(0, width-leftW-2), H: max(0, height-3)}
+		if splitPreview {
+			m.Preview.Rect = rightRect
+		}
+		if splitStore {
+			m.Store.DetailRect = rightRect
+		}
 	}
 	titleWidth := width - 4
-	if splitPreview {
+	if splitModal {
 		titleWidth = max(1, m.ListW-3)
 	}
 	a.put(x+2, y, titleWidth, " "+fitLabel(m.Title, max(1, titleWidth-2))+" ", a.accent.Background(a.chrome.GetBackground()).Bold(true))
@@ -1267,8 +1297,12 @@ func (a *App) drawModal() {
 	if m.Open != nil && m.Open.Quick && m.Selected >= 0 && m.Selected < len(m.Visible) {
 		subtitle = m.Visible[m.Selected].Path
 	}
-	if subtitle != "" && (m.Open == nil || m.Open.Quick) {
-		a.put(x+2, y+1, leftTextW, tailLabel(subtitle, leftTextW), a.chrome.Foreground(a.colors.muted))
+	if subtitle != "" && !m.Compact && (m.Open == nil || m.Open.Quick) {
+		subText := fitLabel(subtitle, leftTextW)
+		if m.Open != nil {
+			subText = tailLabel(subtitle, leftTextW)
+		}
+		a.put(x+2, y+1, leftTextW, subText, a.chrome.Foreground(a.colors.muted))
 	}
 	contentY := y + 2
 	if m.Compact {
@@ -1305,6 +1339,13 @@ func (a *App) drawModal() {
 	}
 	if m.Open != nil && !m.Open.Quick {
 		a.drawOpenNavigation(m, rect{x + 2, y + 1, leftTextW, 1})
+	}
+	if m.Store != nil && contentY-1 < y+height-3 {
+		a.drawPluginStoreTabs(m, rect{x + 2, contentY - 1, leftTextW, 1})
+		if height >= 16 && contentY < y+height-3 {
+			a.put(x+2, contentY, leftTextW, strings.Repeat("─", max(0, leftTextW)), border)
+			contentY++
+		}
 	}
 	if len(m.Body) > 0 && len(m.Items) > 0 {
 		bodySpace := max(0, y+height-5-contentY)
@@ -1346,6 +1387,8 @@ func (a *App) drawModal() {
 			if idx == m.Selected {
 				if m.Open != nil {
 					style = a.drawFileSelection(rect{x + 1, contentY + i, leftFillW, 1}, !m.Open.EditingPath)
+				} else if m.Store != nil {
+					style = a.drawFileSelection(rect{x + 1, contentY + i, leftFillW, 1}, true)
 				} else {
 					style = a.selected
 					a.fill(rect{x + 1, contentY + i, leftFillW, 1}, style)
@@ -1354,13 +1397,39 @@ func (a *App) drawModal() {
 			labelWidth := leftTextW
 			if it.Detail != "" {
 				detailWidth := min(leftTextW/2, text.Width(it.Detail, 4))
-				if !splitPreview {
+				if !splitModal {
 					detailWidth = min(width/3, text.Width(it.Detail, 4))
 				}
 				labelWidth -= detailWidth + 2
-				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), style.Foreground(a.colors.muted))
+				detailStyle := style.Foreground(a.colors.muted)
+				if m.Store != nil {
+					switch it.BadgeKind {
+					case "ready":
+						detailStyle = style.Foreground(a.colors.success)
+					case "update":
+						detailStyle = style.Foreground(a.colors.warning)
+					}
+				}
+				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), detailStyle)
 			}
 			labelX := x + 2
+			if it.Badge != "" && labelWidth >= 4 {
+				badgeColor := a.colors.muted
+				switch it.BadgeKind {
+				case "ready":
+					badgeColor = a.colors.success
+				case "update", "warn":
+					badgeColor = a.colors.warning
+				case "available", "accent":
+					badgeColor = a.accent.GetForeground()
+				case "danger":
+					badgeColor = a.colors.danger
+				}
+				bw := text.Width(it.Badge, 4)
+				a.put(labelX, contentY+i, bw, it.Badge, style.Foreground(badgeColor).Bold(idx == m.Selected))
+				labelX += bw + 1
+				labelWidth -= bw + 1
+			}
 			if it.Swatch[0] != "" && labelWidth >= 14 {
 				for _, color := range it.Swatch {
 					a.put(labelX, contentY+i, 2, "██", style.Foreground(tcell.GetColor(color)))
@@ -1403,14 +1472,21 @@ func (a *App) drawModal() {
 			a.put(x+2, contentY+i, bodyWidth, line[offset:], style)
 		}
 		a.drawContentScrollbar(rect{x + 2, contentY, leftTextW, available}, &m.Top, len(m.Body), "modal", 0)
-	} else if m.Open != nil {
-		a.put(x+2, contentY, leftTextW, fitLabel(m.Empty, leftTextW), a.muted)
+	} else if m.Open != nil || m.Store != nil {
+		empty := m.Empty
+		if empty == "" {
+			empty = "No matches"
+		}
+		a.put(x+2, contentY, leftTextW, fitLabel(empty, leftTextW), a.muted)
 	} else if m.Filter {
 		a.put(x+2, contentY, leftTextW, "No matches", a.muted)
 	}
 	if splitPreview {
 		a.syncPickerPreview(m)
 		a.drawPickerPreview(m, m.Preview.Rect)
+	}
+	if splitStore {
+		a.drawPluginStorePreview(m, m.Store.DetailRect)
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
 }

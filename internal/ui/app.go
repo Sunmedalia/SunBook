@@ -42,6 +42,9 @@ type button struct {
 }
 type item struct {
 	Label, Detail string
+	Search        string
+	Badge         string
+	BadgeKind     string
 	Path          string
 	Line          int
 	Dir           bool
@@ -53,6 +56,7 @@ type modal struct {
 	FindNavigate                 func(bool)
 	Open                         *openPicker
 	Preview                      *pickerPreview
+	Store                        *pluginStoreModal
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()
@@ -111,12 +115,22 @@ type App struct {
 	pluginStatuses                                        []plugin.Status
 	pluginSelected, pluginTop                             int
 	pluginSelectID                                        string
+	pluginFilter                                          string
+	pluginFilterCursor, pluginFilterOffset                int
+	pluginFilterRect                                      rect
+	pluginListRect                                        rect
+	pluginListSlots                                       int
+	pluginCommandHits                                     []pluginCommandHit
+	pluginCommandHover                                    string
 	lastPluginResult                                      *pluginOutcome
 	markdownPreview                                       *pluginSplitPreview
 	pluginStoreCancel                                     context.CancelFunc
 	pluginStoreGeneration                                 uint64
 	pluginStoreLoading                                    bool
 	pluginStoreInstalling                                 bool
+	pluginStoreInstallingID                               string
+	pluginStoreFilter                                     string
+	pluginStoreError                                      string
 	pluginCatalog                                         []plugin.StorePlugin
 	pluginRefreshing                                      bool
 	pluginRefreshPending                                  bool

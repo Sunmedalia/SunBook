@@ -36,11 +36,14 @@ func (a *App) registerCommands() {
 		{"app.commands", "Show Command Palette", "ctrl+shift+p", a.palette},
 		{"app.help", "Help: Keyboard Shortcuts", "", a.help},
 		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
-		{"plugins.manage", "Plugins: Manage Installed Plugins", "", func() { a.showSidebar("Plugins") }},
+		{"plugins.run", "Plugins: Run Command…", "", a.runPluginLauncher},
+		{"plugins.manage", "Plugins: Manage Installed Plugins", "ctrl+shift+x", func() { a.showSidebar("Plugins") }},
 		{"plugins.lastResult", "Plugins: Show Last Result", "", a.showLastPluginResult},
 		{"plugins.reviewEdits", "Plugins: Review / Select Proposed Edits…", "", a.reviewPluginEditsCommand},
 		{"plugins.previewApply", "Plugins: Format / Refresh Preview", "", a.applyPluginSplit},
 		{"plugins.previewToggle", "Plugins: Toggle Preview Source / Reading", "", a.togglePluginSplitMode},
+		{"plugins.previewCopy", "Plugins: Copy Preview Content", "", a.copyPluginSplit},
+		{"plugins.previewConfigure", "Plugins: Configure Preview Plugin…", "", a.configurePluginSplit},
 		{"plugins.previewClose", "Plugins: Close Preview", "", func() {
 			if a.pluginPreview() != nil {
 				a.closePluginSplit()
@@ -50,6 +53,14 @@ func (a *App) registerCommands() {
 		{"plugins.store", "Plugins: Browse Store…", "", a.openPluginStore},
 		{"plugins.install", "Plugins: Install Local Plugin…", "", a.installPlugin},
 		{"plugins.refresh", "Plugins: Refresh Installed Plugins", "", a.refreshPlugins},
+		{"plugins.clearFilter", "Plugins: Clear Filter", "", func() { a.setPluginFilter(""); a.focus = "plugins" }},
+		{"plugins.selectedRun", "Plugins: Run Selected Plugin", "", a.selectedPluginRun},
+		{"plugins.selectedToggle", "Plugins: Enable / Disable Selected Plugin", "", a.selectedPluginToggle},
+		{"plugins.selectedConfigure", "Plugins: Configure Selected Plugin", "", a.selectedPluginConfigure},
+		{"plugins.selectedRestart", "Plugins: Restart Selected Plugin", "", a.selectedPluginRestart},
+		{"plugins.selectedLogs", "Plugins: View Health & Logs", "", a.selectedPluginLogs},
+		{"plugins.selectedRemove", "Plugins: Remove Selected Plugin…", "", a.selectedPluginRemove},
+		{"plugins.selectedDetails", "Plugins: Open Plugin Menu", "", a.pluginDetails},
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
@@ -331,10 +342,15 @@ b                        Manage local and remote branches
 m                        More Git actions
 
 PLUGINS
+Ctrl+Shift+X             Open Plugins sidebar
 Enter (Plugins sidebar)  Open plugin actions and commands
-i / r (Plugins sidebar)  Install a local folder / refresh installed plugins
-Enable plugin            Review permissions and start a trusted local process
-Restart plugin           Recover a quarantined plugin; reset retry circuit
+x / Space / 1-9          Run selected plugin command directly
+e / c / R / l / d        Enable/disable, configure, restart, logs, remove
+/ or Ctrl+F              Filter installed plugins
+s / i / r                Browse Plugin Store / install local folder / refresh
+Tab / Ctrl+D (Store)     Switch store filter tab / quick install or manage
+Ctrl+G / Ctrl+R (Store)  Toggle gh-proxy / refresh GitHub catalog
+a / v / c / g (Preview)  Format/Refresh, Source/Read, Copy, Configure preview
 Plugin edits             Preview before applying; Ctrl+Z undoes the transaction
 
 COMPARISON
@@ -513,6 +529,10 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "filter" {
 		a.insertTreeQuery(s)
+		return
+	}
+	if a.focus == "pluginFilter" {
+		a.insertPluginFilter(s)
 		return
 	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {

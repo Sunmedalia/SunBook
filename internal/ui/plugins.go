@@ -17,6 +17,13 @@ import (
 	"sunbook/internal/text"
 )
 
+type pluginCommandHit struct {
+	rect
+	PluginID  string
+	CommandID string
+	Title     string
+}
+
 func (a *App) pluginDirectory() string {
 	if a.cfg.FilePath != "" {
 		return filepath.Join(filepath.Dir(a.cfg.FilePath), "plugins")
@@ -58,6 +65,10 @@ func (a *App) updatePluginCommands() {
 		if a.pluginSelectID != "" {
 			for i, status := range snapshot {
 				if status.Entry.Manifest.ID == a.pluginSelectID {
+					if q := strings.TrimSpace(a.pluginFilter); q != "" && !pluginStatusMatches(status, q) {
+						a.setPluginFilter("")
+						a.invalidate()
+					}
 					if a.pluginSelected != i {
 						a.pluginSelected = i
 						a.invalidate()
@@ -69,6 +80,7 @@ func (a *App) updatePluginCommands() {
 		}
 		return
 	}
+	explicitSelect := a.pluginSelectID != ""
 	selectedID := a.pluginSelectID
 	if selectedID == "" && a.pluginSelected >= 0 && a.pluginSelected < len(a.pluginStatuses) {
 		selectedID = a.pluginStatuses[a.pluginSelected].Entry.Manifest.ID
@@ -76,6 +88,11 @@ func (a *App) updatePluginCommands() {
 	a.pluginStatuses = snapshot
 	for i, s := range snapshot {
 		if s.Entry.Manifest.ID == selectedID {
+			if explicitSelect {
+				if q := strings.TrimSpace(a.pluginFilter); q != "" && !pluginStatusMatches(s, q) {
+					a.setPluginFilter("")
+				}
+			}
 			a.pluginSelected = i
 			a.pluginSelectID = ""
 			break
@@ -106,12 +123,385 @@ func (a *App) updatePluginCommands() {
 	a.invalidate()
 }
 func pluginCommandID(id, command string) string { return "plugin." + id + "/" + command }
+func (a *App) readyPluginCount() int {
+	ready := 0
+	for _, s := range a.pluginStatuses {
+		if s.State == plugin.Ready || s.State == plugin.Busy {
+			ready++
+		}
+	}
+	return ready
+}
+
+func (a *App) visiblePlugins() []int {
+	q := strings.TrimSpace(a.pluginFilter)
+	out := make([]int, 0, len(a.pluginStatuses))
+	for i, s := range a.pluginStatuses {
+		if q == "" || pluginStatusMatches(s, q) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func pluginStatusMatches(s plugin.Status, query string) bool {
+	if fuzzy(s.Entry.Manifest.Name, query) || fuzzy(s.Entry.Manifest.ID, query) || fuzzy(string(s.State), query) || searchWordsMatch(s.Entry.Manifest.Description, query) {
+		return true
+	}
+	for _, c := range s.Entry.Manifest.Commands {
+		if fuzzy(c.Title, query) || fuzzy(c.ID, query) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) ensurePluginSelectionVisible() {
+	visible := a.visiblePlugins()
+	if len(visible) == 0 {
+		return
+	}
+	for _, idx := range visible {
+		if idx == a.pluginSelected {
+			return
+		}
+	}
+	a.pluginSelected = visible[0]
+}
+
 func (a *App) selectedPlugin() (plugin.Status, bool) {
+	if strings.TrimSpace(a.pluginFilter) != "" {
+		a.ensurePluginSelectionVisible()
+		visible := a.visiblePlugins()
+		if len(visible) == 0 {
+			return plugin.Status{}, false
+		}
+	}
 	if a.pluginSelected >= 0 && a.pluginSelected < len(a.pluginStatuses) {
 		return a.pluginStatuses[a.pluginSelected], true
 	}
 	return plugin.Status{}, false
 }
+
+func pluginRunnableCommands(m plugin.Manifest) []plugin.Command {
+	var primary, tests []plugin.Command
+	for _, c := range m.Commands {
+		if m.IsSettingsTest(c.ID) {
+			tests = append(tests, c)
+		} else {
+			primary = append(primary, c)
+		}
+	}
+	return append(primary, tests...)
+}
+
+func pluginPermissionSummary(m plugin.Manifest) string {
+	if len(m.Permissions) == 0 {
+		return "none"
+	}
+	short := make([]string, 0, len(m.Permissions))
+	for _, p := range m.Permissions {
+		switch p {
+		case plugin.ReadDocument:
+			short = append(short, "read")
+		case plugin.EditDocument:
+			short = append(short, "edit")
+		case plugin.Network:
+			short = append(short, "network")
+		default:
+			short = append(short, p)
+		}
+	}
+	return strings.Join(short, ", ")
+}
+
+func (a *App) focusPluginFilter() {
+	if len(a.pluginStatuses) == 0 {
+		return
+	}
+	a.focus = "pluginFilter"
+	a.pluginFilterCursor = len(a.pluginFilter)
+}
+
+func (a *App) setPluginFilter(q string) {
+	a.pluginFilter = q
+	a.pluginFilterCursor = text.Snap(q, min(a.pluginFilterCursor, len(q)))
+	a.pluginFilterOffset = 0
+	a.pluginTop = 0
+	a.ensurePluginSelectionVisible()
+}
+
+func (a *App) insertPluginFilter(s string) {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", " ")
+	a.pluginFilterCursor = text.Snap(a.pluginFilter, min(a.pluginFilterCursor, len(a.pluginFilter)))
+	a.pluginFilter = a.pluginFilter[:a.pluginFilterCursor] + s + a.pluginFilter[a.pluginFilterCursor:]
+	a.pluginFilterCursor += len(s)
+	a.pluginTop = 0
+	a.ensurePluginSelectionVisible()
+}
+
+func (a *App) pluginFilterKey(e *tcell.EventKey, name string) {
+	switch name {
+	case "escape":
+		if a.pluginFilter != "" {
+			a.setPluginFilter("")
+		}
+		a.focus = "plugins"
+	case "enter", "down", "tab":
+		a.focus = "plugins"
+		a.ensurePluginSelectionVisible()
+	case "up":
+		a.focus = "plugins"
+		a.movePluginSelection(-1)
+	case "ctrl+v":
+		a.readClipboard()
+	case "ctrl+u":
+		a.setPluginFilter("")
+	case "left":
+		a.pluginFilterCursor = text.Prev(a.pluginFilter, a.pluginFilterCursor)
+	case "right":
+		a.pluginFilterCursor = text.Next(a.pluginFilter, a.pluginFilterCursor)
+	case "home", "ctrl+a":
+		a.pluginFilterCursor = 0
+	case "end", "ctrl+e":
+		a.pluginFilterCursor = len(a.pluginFilter)
+	case "backspace", "backspace2":
+		p := text.Prev(a.pluginFilter, a.pluginFilterCursor)
+		a.pluginFilter = a.pluginFilter[:p] + a.pluginFilter[a.pluginFilterCursor:]
+		a.pluginFilterCursor = p
+		a.pluginFilterOffset = text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
+		a.pluginTop = 0
+		a.ensurePluginSelectionVisible()
+	case "delete":
+		p := text.Next(a.pluginFilter, a.pluginFilterCursor)
+		a.pluginFilter = a.pluginFilter[:a.pluginFilterCursor] + a.pluginFilter[p:]
+		a.pluginFilterOffset = text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
+		a.pluginTop = 0
+		a.ensurePluginSelectionVisible()
+	default:
+		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
+			a.insertPluginFilter(e.Str())
+		}
+	}
+}
+
+func (a *App) movePluginSelection(delta int) {
+	visible := a.visiblePlugins()
+	if len(visible) == 0 {
+		return
+	}
+	pos := 0
+	for i, idx := range visible {
+		if idx == a.pluginSelected {
+			pos = i
+			break
+		}
+	}
+	pos = max(0, min(len(visible)-1, pos+delta))
+	a.pluginSelected = visible[pos]
+}
+
+func (a *App) runPluginLauncher() {
+	var items []item
+	readyPlugins, readyCmds := 0, 0
+	var disabled []plugin.Status
+	hasSettings := false
+	for _, status := range a.pluginStatuses {
+		if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
+			hasSettings = true
+		}
+		if status.State != plugin.Ready && status.State != plugin.Busy {
+			if status.State == plugin.Disabled || status.State == plugin.Review {
+				disabled = append(disabled, status)
+			}
+			continue
+		}
+		readyPlugins++
+		id := status.Entry.Manifest.ID
+		name := status.Entry.Manifest.Name
+		for _, c := range pluginRunnableCommands(status.Entry.Manifest) {
+			cmd := c
+			readyCmds++
+			badge, kind, detail := "▶", "ready", "run command"
+			if status.Entry.Manifest.IsSettingsTest(cmd.ID) {
+				badge, kind, detail = "⚙", "muted", "settings test"
+			}
+			items = append(items, item{
+				Label:     name + ": " + cmd.Title,
+				Detail:    detail,
+				Search:    id + " " + cmd.ID + " " + status.Entry.Manifest.Description,
+				Badge:     badge,
+				BadgeKind: kind,
+				Action:    func() { a.runPluginCommand(id, cmd.ID) },
+			})
+		}
+	}
+	if readyCmds == 0 {
+		for _, s := range disabled {
+			st := s
+			items = append(items, item{
+				Label:     "Enable " + st.Entry.Manifest.Name + "…",
+				Detail:    string(st.State) + " · review permissions",
+				Search:    st.Entry.Manifest.ID + " " + st.Entry.Manifest.Description,
+				Badge:     "●",
+				BadgeKind: "warn",
+				Action:    func() { a.reviewPlugin(st) },
+			})
+		}
+	}
+	items = append(items,
+		item{Label: "Browse Plugin Store…", Detail: "discover & install from GitHub", Badge: "⊞", BadgeKind: "accent", Action: a.openPluginStore},
+		item{Label: "Manage Installed Plugins", Detail: fmt.Sprintf("%d installed", len(a.pluginStatuses)), Badge: "◇", BadgeKind: "muted", Action: func() { a.showSidebar("Plugins") }},
+	)
+	if hasSettings {
+		items = append(items, item{Label: "Configure Plugin…", Detail: "endpoints, models and keys", Badge: "⚙", BadgeKind: "muted", Action: a.configurePlugins})
+	}
+	sub := fmt.Sprintf("%d ready plugin(s) · %d command(s)", readyPlugins, readyCmds)
+	if readyCmds == 0 {
+		if len(a.pluginStatuses) == 0 {
+			sub = "No plugins installed · browse Store or install a local folder"
+		} else {
+			sub = "No enabled plugins ready · enable a plugin or browse Store"
+		}
+	}
+	a.setModal(&modal{
+		Title:        "Plugin Commands",
+		Subtitle:     sub,
+		Items:        items,
+		InputEnabled: true,
+		Filter:       true,
+		Placeholder:  "Search plugin commands…",
+		Hint:         "↑/↓ choose · Enter runs · Esc closes",
+	})
+}
+
+func (a *App) selectedPluginRun() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	if status.State == plugin.Disabled || status.State == plugin.Review {
+		a.reviewPlugin(status)
+		return
+	}
+	if status.State != plugin.Ready && status.State != plugin.Busy {
+		a.pluginDetails()
+		return
+	}
+	cmds := pluginRunnableCommands(status.Entry.Manifest)
+	if len(cmds) == 0 {
+		a.notify(status.Entry.Manifest.Name + " declares no commands")
+		return
+	}
+	id := status.Entry.Manifest.ID
+	if len(cmds) == 1 {
+		a.runPluginCommand(id, cmds[0].ID)
+		return
+	}
+	items := make([]item, 0, len(cmds))
+	for _, c := range cmds {
+		cmd := c
+		badge, kind, detail := "▶", "ready", "run command"
+		if status.Entry.Manifest.IsSettingsTest(cmd.ID) {
+			badge, kind, detail = "⚙", "muted", "settings test"
+		}
+		items = append(items, item{
+			Label:     cmd.Title,
+			Detail:    detail,
+			Badge:     badge,
+			BadgeKind: kind,
+			Action:    func() { a.runPluginCommand(id, cmd.ID) },
+		})
+	}
+	a.setModal(&modal{
+		Title:      status.Entry.Manifest.Name + " · Run Command",
+		Subtitle:   fmt.Sprintf("%d command(s) · %s", len(cmds), status.Entry.Manifest.Version),
+		Items:      items,
+		AutoHeight: true,
+		Hint:       "↑/↓ choose · Enter runs · Esc cancels",
+	})
+}
+
+func (a *App) selectedPluginToggle() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	id := status.Entry.Manifest.ID
+	if status.State == plugin.Invalid {
+		if a.cfg.Plugins[id].Enabled {
+			a.setPluginEnabled(status, false)
+		}
+		return
+	}
+	if status.State == plugin.Disabled || status.State == plugin.Review {
+		a.reviewPlugin(status)
+		return
+	}
+	a.setPluginEnabled(status, false)
+}
+
+func (a *App) selectedPluginConfigure() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	if len(status.Entry.Manifest.Settings) == 0 || status.Entry.Error != "" {
+		a.notify(status.Entry.Manifest.Name + " has no configurable settings")
+		return
+	}
+	a.configurePlugin(status.Entry.Manifest)
+}
+
+func (a *App) selectedPluginRestart() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	if status.State == plugin.Disabled || status.State == plugin.Review || status.State == plugin.Invalid {
+		return
+	}
+	id := status.Entry.Manifest.ID
+	a.notify("Restarting " + status.Entry.Manifest.Name + "…")
+	go func() {
+		err := a.plugins.Restart(id)
+		a.post(func() {
+			a.showError(err)
+			a.updatePluginCommands()
+		})
+	}()
+}
+
+func (a *App) selectedPluginLogs() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	a.showText(status.Entry.Manifest.Name+" · "+string(status.State), fmt.Sprintf("Version: %s\nState: %s\nIsolation: %s\nRecent failures: %d\nNext restart: %v\nDirectory: %s\n\n%s\n\nRecent stderr (up to 16 KiB):\n%s", status.Entry.Manifest.Version, status.State, plugin.IsolationDescription(status.Entry.Manifest), status.Failures, status.RetryAt, status.Entry.Directory, status.Error, status.Log))
+}
+
+func (a *App) selectedPluginRemove() {
+	status, ok := a.selectedPlugin()
+	if !ok {
+		return
+	}
+	if status.State != plugin.Disabled && status.State != plugin.Invalid && status.State != plugin.Review {
+		a.notify("Disable " + status.Entry.Manifest.Name + " before removing it")
+		return
+	}
+	id := status.Entry.Manifest.ID
+	a.choose("Remove "+status.Entry.Manifest.Name+"?", []item{{Label: "Remove local plugin files", Detail: "only the installed copy", Action: func() {
+		go func() {
+			err := a.plugins.Remove(id)
+			a.post(func() {
+				a.showError(err)
+				a.updatePluginCommands()
+			})
+		}()
+	}}, {Label: "Cancel"}})
+	a.modal.AutoHeight = true
+}
+
 func (a *App) pluginDetails() {
 	status, ok := a.selectedPlugin()
 	if !ok {
@@ -120,38 +510,48 @@ func (a *App) pluginDetails() {
 	id := status.Entry.Manifest.ID
 	var items []item
 	if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
-		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Action: func() { a.configurePlugin(status.Entry.Manifest) }})
+		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Badge: "⚙", BadgeKind: "accent", Action: func() { a.configurePlugin(status.Entry.Manifest) }})
 	}
 	if status.State == plugin.Invalid && a.cfg.Plugins[id].Enabled {
-		items = append(items, item{Label: "Disable configured plugin", Action: func() { a.setPluginEnabled(status, false) }})
+		items = append(items, item{Label: "Disable configured plugin", Badge: "⏸", BadgeKind: "warn", Action: func() { a.setPluginEnabled(status, false) }})
 	}
 	if status.State == plugin.Disabled || status.State == plugin.Review {
-		items = append(items, item{Label: "Enable plugin…", Detail: "review local code and permissions", Action: func() { a.reviewPlugin(status) }})
+		items = append(items, item{Label: "Enable plugin…", Detail: "review local code and permissions", Badge: "▶", BadgeKind: "ready", Action: func() { a.reviewPlugin(status) }})
 	} else if status.State != plugin.Invalid {
-		items = append(items, item{Label: "Disable plugin", Action: func() { a.setPluginEnabled(status, false) }}, item{Label: "Restart plugin", Detail: "reset failure circuit", Action: func() { go func() { err := a.plugins.Restart(id); a.post(func() { a.showError(err) }) }() }})
+		items = append(items,
+			item{Label: "Disable plugin", Badge: "⏸", BadgeKind: "muted", Action: func() { a.setPluginEnabled(status, false) }},
+			item{Label: "Restart plugin", Detail: "reset failure circuit", Badge: "↻", BadgeKind: "muted", Action: func() { go func() { err := a.plugins.Restart(id); a.post(func() { a.showError(err) }) }() }},
+		)
 	}
 	if status.State == plugin.Ready || status.State == plugin.Busy {
 		for _, command := range status.Entry.Manifest.Commands {
 			c := command
-			items = append(items, item{Label: c.Title, Action: func() { a.runPluginCommand(id, c.ID) }})
+			detail, badge, kind := "run command", "▶", "ready"
+			if status.Entry.Manifest.IsSettingsTest(c.ID) {
+				detail, badge, kind = "settings test", "⚙", "muted"
+			}
+			items = append(items, item{Label: c.Title, Detail: detail, Badge: badge, BadgeKind: kind, Action: func() { a.runPluginCommand(id, c.ID) }})
 		}
 	}
-	items = append(items, item{Label: "Health and logs", Action: func() {
-		a.showText(status.Entry.Manifest.Name+" · "+string(status.State), fmt.Sprintf("Version: %s\nState: %s\nIsolation: %s\nRecent failures: %d\nNext restart: %v\nDirectory: %s\n\n%s\n\nRecent stderr (up to 16 KiB):\n%s", status.Entry.Manifest.Version, status.State, plugin.IsolationDescription(status.Entry.Manifest), status.Failures, status.RetryAt, status.Entry.Directory, status.Error, status.Log))
-	}})
+	items = append(items, item{Label: "Health and logs", Badge: "ℹ", BadgeKind: "muted", Action: a.selectedPluginLogs})
 	if status.State == plugin.Disabled || status.State == plugin.Invalid || status.State == plugin.Review {
-		items = append(items, item{Label: "Remove plugin…", Action: func() {
-			a.choose("Remove "+status.Entry.Manifest.Name+"?", []item{{Label: "Remove local plugin files", Detail: "only the installed copy", Action: func() {
-				go func() { err := a.plugins.Remove(id); a.post(func() { a.showError(err); a.updatePluginCommands() }) }()
-			}}, {Label: "Cancel"}})
-		}})
+		items = append(items, item{Label: "Remove plugin…", Badge: "⌫", BadgeKind: "danger", Action: a.selectedPluginRemove})
 	}
 	if a.lastPluginResult != nil && a.lastPluginResult.id == id {
-		items = append(items, item{Label: "Last command result", Action: a.showLastPluginResult})
+		items = append(items, item{Label: "Last command result", Badge: "◇", BadgeKind: "accent", Action: a.showLastPluginResult})
 	}
 	a.choose(status.Entry.Manifest.Name, items)
 	a.modal.AutoHeight = true
 	a.modal.Subtitle = string(status.State) + " · " + status.Entry.Manifest.Version
+	var body []string
+	if status.Entry.Manifest.Description != "" {
+		body = append(body, status.Entry.Manifest.Description)
+	}
+	body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	if status.Error != "" {
+		body = append(body, "Error: "+status.Error)
+	}
+	a.modal.Body = body
 }
 func (a *App) reviewPlugin(status plugin.Status) {
 	permissions := strings.Join(status.Entry.Manifest.Permissions, ", ")
@@ -185,6 +585,7 @@ func (a *App) installPlugin() {
 					a.showError(err)
 					return
 				}
+				a.setPluginFilter("")
 				a.pluginSelectID = id
 				a.notify("Installed " + id + "; review and enable it in Plugins")
 				a.showSidebar("Plugins")
@@ -450,84 +851,555 @@ func pluginEditPreview(d *editor.Document, edits []text.Edit) []string {
 func (a *App) pluginKey(e *tcell.EventKey, name string) {
 	switch name {
 	case "up":
-		a.pluginSelected = max(0, a.pluginSelected-1)
+		a.movePluginSelection(-1)
 	case "down":
-		a.pluginSelected = min(len(a.pluginStatuses)-1, a.pluginSelected+1)
+		a.movePluginSelection(1)
 	case "enter":
 		a.pluginDetails()
 	case "pageup":
-		a.pluginSelected = max(0, a.pluginSelected-max(1, (a.sideRect.H-4)/3))
+		a.movePluginSelection(-max(1, (a.sideRect.H-6)/3))
 	case "pagedown":
-		a.pluginSelected = min(len(a.pluginStatuses)-1, a.pluginSelected+max(1, (a.sideRect.H-4)/3))
+		a.movePluginSelection(max(1, (a.sideRect.H-6)/3))
 	case "home":
-		a.pluginSelected = 0
+		if visible := a.visiblePlugins(); len(visible) > 0 {
+			a.pluginSelected = visible[0]
+		}
 	case "end":
-		a.pluginSelected = max(0, len(a.pluginStatuses)-1)
+		if visible := a.visiblePlugins(); len(visible) > 0 {
+			a.pluginSelected = visible[len(visible)-1]
+		}
+	case "/", "ctrl+f":
+		a.focusPluginFilter()
+	case "x", "space":
+		a.selectedPluginRun()
+	case "e":
+		a.selectedPluginToggle()
+	case "c":
+		a.selectedPluginConfigure()
+	case "shift+r":
+		a.selectedPluginRestart()
+	case "l":
+		a.selectedPluginLogs()
+	case "d", "delete":
+		a.selectedPluginRemove()
 	case "r":
-		a.refreshPlugins()
+		if e.Str() == "R" {
+			a.selectedPluginRestart()
+		} else {
+			a.refreshPlugins()
+		}
 	case "s":
 		a.openPluginStore()
 	case "i":
 		a.installPlugin()
 	case "escape":
-		a.focus = "editor"
-	}
-}
-func (a *App) drawPlugins() {
-	r := a.sideRect
-	a.drawSidebarHeader("PLUGINS", 4)
-	a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("plugins.refresh", "Refresh", true), "plugins.refresh", "Reload installed plugin manifests", false)
-	band := a.sidebarBand(r.Y + 1)
-	ready := 0
-	for _, s := range a.pluginStatuses {
-		if s.State == plugin.Ready || s.State == plugin.Busy {
-			ready++
+		if a.pluginFilter != "" {
+			a.setPluginFilter("")
+		} else {
+			a.focus = "editor"
+		}
+	default:
+		if len(name) == 1 && name[0] >= '1' && name[0] <= '9' && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
+			if status, ok := a.selectedPlugin(); ok && (status.State == plugin.Ready || status.State == plugin.Busy) {
+				cmds := pluginRunnableCommands(status.Entry.Manifest)
+				idx := int(name[0] - '1')
+				if idx >= 0 && idx < len(cmds) {
+					a.runPluginCommand(status.Entry.Manifest.ID, cmds[idx].ID)
+				}
+			}
 		}
 	}
-	a.put(r.X+1, r.Y+1, r.W-2, fmt.Sprintf("%d ready / %d installed", ready, len(a.pluginStatuses)), band)
-	if r.H > 3 {
-		a.drawButton(r.X+1, r.Y+2, "Local…", "plugins.install", "Install a local plugin folder (i)", false)
+}
+
+func (a *App) pluginStateColor(state plugin.State) tcell.Color {
+	switch state {
+	case plugin.Ready:
+		return a.colors.success
+	case plugin.Busy, plugin.Starting, plugin.Restarting, plugin.Review:
+		return a.accent.GetForeground()
+	case plugin.Quarantined, plugin.Invalid:
+		return a.colors.danger
+	default:
+		return a.colors.muted
 	}
-	if r.H > 3 {
-		a.drawButton(r.X+11, r.Y+2, "Store…", "plugins.store", "Browse GitHub plugin store (s)", false)
+}
+
+// wrapText wraps s into lines that each fit within maxWidth display cells,
+// preserving grapheme clusters and breaking cleanly on spaces or wide glyphs.
+func wrapText(s string, maxWidth int) []string {
+	if maxWidth <= 0 {
+		return nil
 	}
+	if s == "" {
+		return []string{""}
+	}
+	var lines []string
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if para == "" {
+			lines = append(lines, "")
+			continue
+		}
+		var cur strings.Builder
+		curW := 0
+		lastSpaceIdx := -1
+		lastSpaceW := 0
+		g := uniseg.NewGraphemes(para)
+		for g.Next() {
+			ch := g.Str()
+			if ch == "\t" {
+				ch = " "
+			}
+			w := max(1, g.Width())
+			if curW+w > maxWidth && curW > 0 {
+				textSoFar := cur.String()
+				if lastSpaceIdx > 0 && curW-lastSpaceW < maxWidth/2+4 {
+					lines = append(lines, strings.TrimRight(textSoFar[:lastSpaceIdx], " "))
+					rem := strings.TrimLeft(textSoFar[lastSpaceIdx:], " ")
+					cur.Reset()
+					cur.WriteString(rem)
+					curW = text.Width(rem, 4)
+				} else {
+					lines = append(lines, strings.TrimRight(textSoFar, " "))
+					cur.Reset()
+					curW = 0
+				}
+				lastSpaceIdx = -1
+				lastSpaceW = 0
+				if ch == " " && curW == 0 {
+					continue
+				}
+			}
+			if ch == " " {
+				lastSpaceIdx = cur.Len()
+				lastSpaceW = curW
+			}
+			cur.WriteString(ch)
+			curW += w
+		}
+		if cur.Len() > 0 || len(lines) == 0 {
+			lines = append(lines, strings.TrimRight(cur.String(), " "))
+		}
+	}
+	return lines
+}
+
+func (a *App) drawFittedButton(x, y, maxRight int, id, fullLabel, plainLabel, hint string, active bool) int {
+	if maxRight-x < 3 {
+		return 0
+	}
+	candidates := []string{
+		a.actionLabel(id, fullLabel, false),
+		plainLabel,
+		a.actionLabel(id, fullLabel, true),
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		w := text.Width(c, 4) + 2
+		if x+w <= maxRight {
+			return a.drawButton(x, y, c, id, hint, active)
+		}
+	}
+	return 0
+}
+
+func (a *App) drawPlugins() {
+	r := a.sideRect
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	a.drawSidebarHeader("PLUGINS", 4)
+	if r.W >= 6 {
+		a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("plugins.refresh", "Refresh", true), "plugins.refresh", "Reload installed plugin manifests (r)", false)
+	}
+	if r.H <= 1 {
+		return
+	}
+
+	visible := a.visiblePlugins()
+	a.ensurePluginSelectionVisible()
+
+	// Row r.Y+1: Semantic health summary band + right-aligned count pill.
+	band := a.sidebarBand(r.Y + 1)
+	ready, review, failed := 0, 0, 0
+	for _, s := range a.pluginStatuses {
+		switch s.State {
+		case plugin.Ready, plugin.Busy:
+			ready++
+		case plugin.Review:
+			review++
+		case plugin.Invalid, plugin.Quarantined:
+			failed++
+		}
+	}
+	countLabel := fmt.Sprint(len(a.pluginStatuses))
+	if strings.TrimSpace(a.pluginFilter) != "" {
+		countLabel = fmt.Sprintf("%d/%d", len(visible), len(a.pluginStatuses))
+	}
+	countX := r.X + r.W - 1
+	if r.W >= 12 {
+		countX = a.sidebarCount(r.X+r.W-1, r.Y+1, countLabel, band)
+	}
+	summaryStyle := band.Foreground(a.colors.muted)
+	summary := "No plugins installed"
+	switch {
+	case a.pluginRefreshing:
+		summary = "Refreshing plugins…"
+		summaryStyle = band.Foreground(a.accent.GetForeground())
+	case failed > 0:
+		noun := "issue"
+		if failed > 1 {
+			noun = "issues"
+		}
+		summary = fmt.Sprintf("%d ready · !%d %s", ready, failed, noun)
+		summaryStyle = band.Foreground(a.colors.danger)
+	case review > 0:
+		summary = fmt.Sprintf("%d ready · %d review", ready, review)
+		summaryStyle = band.Foreground(a.colors.warning)
+	case len(a.pluginStatuses) > 0:
+		if ready == len(a.pluginStatuses) {
+			summary = fmt.Sprintf("%d ready", ready)
+			summaryStyle = band.Foreground(a.colors.success)
+		} else {
+			summary = fmt.Sprintf("%d ready · %d off", ready, len(a.pluginStatuses)-ready)
+			if ready > 0 {
+				summaryStyle = band.Foreground(a.colors.success)
+			}
+		}
+	}
+	a.put(r.X+1, r.Y+1, max(0, countX-r.X-2), fitLabel(summary, max(0, countX-r.X-2)), summaryStyle)
+
+	curY := r.Y + 2
+	// Row r.Y+2: Top action bar (Store, Local, Run launcher).
+	if curY < r.Y+r.H {
+		x := r.X + 1
+		maxRight := r.X + r.W
+		if w := a.drawFittedButton(x, curY, maxRight, "plugins.store", "Store", "Store", "Browse GitHub plugin store (s)", a.modal != nil && a.modal.Store != nil); w > 0 {
+			x += w + 1
+		}
+		if w := a.drawFittedButton(x, curY, maxRight, "plugins.install", "Local", "Local", "Install a local plugin folder (i)", false); w > 0 {
+			x += w + 1
+		}
+		if ready > 0 && x+3 <= maxRight {
+			runLabel := a.actionLabel("plugins.run", "Cmds", true)
+			if x+text.Width(a.actionLabel("plugins.run", "Cmds", false), 4)+2 <= maxRight {
+				runLabel = a.actionLabel("plugins.run", "Cmds", false)
+			}
+			a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", a.modal != nil && a.modal.Title == "Plugin Commands")
+		}
+		curY++
+	}
+
 	if len(a.pluginStatuses) == 0 {
-		a.put(r.X+1, r.Y+4, r.W-2, "No plugins installed", a.accent)
-		if r.H > 7 {
-			a.put(r.X+1, r.Y+6, r.W-2, "Browse Store (s) or install", a.muted)
-			a.put(r.X+1, r.Y+7, r.W-2, "then review permissions.", a.muted)
+		if curY+1 < r.Y+r.H {
+			a.put(r.X+1, curY+1, r.W-2, fitLabel("◇ No plugins installed", r.W-2), a.accent.Bold(true))
+		}
+		if curY+3 < r.Y+r.H {
+			a.put(r.X+1, curY+3, r.W-2, fitLabel("Browse Store (s) or install", r.W-2), a.muted)
+		}
+		if curY+4 < r.Y+r.H {
+			a.put(r.X+1, curY+4, r.W-2, fitLabel("a local folder (i), then", r.W-2), a.muted)
+		}
+		if curY+5 < r.Y+r.H {
+			a.put(r.X+1, curY+5, r.W-2, fitLabel("review permissions to enable.", r.W-2), a.muted)
 		}
 		return
 	}
-	height := max(1, (r.H-4)/3)
-	if a.pluginSelected < a.pluginTop {
-		a.pluginTop = a.pluginSelected
+
+	// Filter input row when sidebar has vertical room.
+	if r.H >= 14 && curY < r.Y+r.H {
+		filterW := r.W - 2
+		if a.pluginFilter != "" && r.W >= 8 {
+			filterW = r.W - 6
+			a.drawButton(r.X+r.W-4, curY, a.actionLabel("plugins.clearFilter", "Clear", true), "plugins.clearFilter", "Clear plugin filter (Esc)", false)
+		}
+		a.pluginFilterRect = rect{r.X + 1, curY, max(1, filterW), 1}
+		a.pluginFilterOffset = a.drawSidebarInput(a.pluginFilterRect, a.pluginFilter, a.pluginFilterCursor, "Filter plugins… (/)", "pluginFilter")
+		curY++
+	} else if a.focus == "pluginFilter" {
+		a.focus = "plugins"
 	}
-	if a.pluginSelected >= a.pluginTop+height {
-		a.pluginTop = a.pluginSelected - height + 1
+
+	// Contextual action bar for the currently selected plugin.
+	sel, hasSel := a.selectedPlugin()
+	if hasSel && r.H >= 11 && curY < r.Y+r.H {
+		x := r.X + 1
+		maxRight := r.X + r.W
+		configurable := len(sel.Entry.Manifest.Settings) > 0 && sel.Entry.Error == ""
+		name := sel.Entry.Manifest.Name
+		switch sel.State {
+		case plugin.Ready, plugin.Busy:
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRun", "Run", "Run", "Run command from "+name+" (x)", false); w > 0 {
+				x += w + 1
+			}
+			if configurable {
+				if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedConfigure", "Config", "", "Configure "+name+" (c)", false); w > 0 {
+					x += w + 1
+				}
+			}
+			if x+3 <= maxRight {
+				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
+			}
+			if x+3 <= maxRight {
+				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedRestart", "Restart", true), "plugins.selectedRestart", "Restart "+name+" (R)", false) + 1
+			}
+			if x+3 <= maxRight {
+				a.drawButton(x, curY, a.actionLabel("plugins.selectedDetails", "More", true), "plugins.selectedDetails", "All actions & logs (Enter)", false)
+			}
+		case plugin.Disabled, plugin.Review:
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedToggle", "Enable", "Enable", "Review permissions and enable "+name+" (e)", false); w > 0 {
+				x += w + 1
+			}
+			if configurable {
+				if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedConfigure", "Config", "", "Configure "+name+" (c)", false); w > 0 {
+					x += w + 1
+				}
+			}
+			if x+3 <= maxRight {
+				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedLogs", "Logs", true), "plugins.selectedLogs", "Health and logs (l)", false) + 1
+			}
+			if x+3 <= maxRight {
+				a.drawButton(x, curY, a.actionLabel("plugins.selectedRemove", "Remove", true), "plugins.selectedRemove", "Remove local plugin files (d)", false)
+			}
+		case plugin.Quarantined, plugin.Starting, plugin.Restarting:
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRestart", "Restart", "Restart", "Restart "+name+" and reset retry circuit (R)", false); w > 0 {
+				x += w + 1
+			}
+			if x+3 <= maxRight {
+				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
+			}
+			if x+3 <= maxRight {
+				a.drawButton(x, curY, a.actionLabel("plugins.selectedLogs", "Logs", true), "plugins.selectedLogs", "Health and logs (l)", false)
+			}
+		default: // Invalid
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedLogs", "Logs", "Logs", "Inspect manifest error (l)", false); w > 0 {
+				x += w + 1
+			}
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRemove", "Remove", "Del", "Remove broken plugin files (d)", false); w > 0 {
+				x += w + 1
+			}
+			if a.cfg.Plugins[sel.Entry.Manifest.ID].Enabled && x+3 <= maxRight {
+				a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable configured plugin (e)", false)
+			}
+		}
+		curY++
 	}
-	a.pluginTop = max(0, a.pluginTop)
-	for i, y := a.pluginTop, r.Y+4; i < len(a.pluginStatuses) && y+1 < r.Y+r.H; i, y = i+1, y+3 {
-		s := a.pluginStatuses[i]
+
+	if len(visible) == 0 {
+		if curY+1 < r.Y+r.H {
+			a.put(r.X+1, curY+1, r.W-2, fitLabel("No matching plugins", r.W-2), a.muted)
+		}
+		if curY+2 < r.Y+r.H {
+			a.put(r.X+1, curY+2, r.W-2, fitLabel("Press Esc to clear filter", r.W-2), a.muted)
+		}
+		return
+	}
+
+	// Reserve a bottom inspector / quick-commands drawer when height allows.
+	listY := curY + 1
+	if r.Y+r.H-curY < 6 {
+		listY = curY
+	}
+	availH := max(0, r.Y+r.H-listY)
+	drawerH := 0
+	if hasSel && availH >= 10 {
+		if sel.State == plugin.Ready || sel.State == plugin.Busy {
+			cmds := pluginRunnableCommands(sel.Entry.Manifest)
+			if len(cmds) > 0 {
+				desired := 1 + min(len(cmds), 5)
+				drawerH = min(desired, max(3, availH-4))
+			}
+		} else {
+			drawerH = min(5, max(4, availH-4))
+		}
+	}
+	listH := max(0, availH-drawerH)
+	rowStride := 3
+	if listH < 6 {
+		rowStride = 2
+	}
+	visibleSlots := max(1, (listH+rowStride-2)/rowStride)
+	a.pluginListRect = rect{r.X, listY, r.W, listH}
+	a.pluginListSlots = visibleSlots
+
+	// Keep selected plugin scrolled into view.
+	selPos := 0
+	for i, idx := range visible {
+		if idx == a.pluginSelected {
+			selPos = i
+			break
+		}
+	}
+	if selPos < a.pluginTop {
+		a.pluginTop = selPos
+	}
+	if selPos >= a.pluginTop+visibleSlots {
+		a.pluginTop = selPos - visibleSlots + 1
+	}
+	maxTop := max(0, len(visible)-visibleSlots)
+	a.pluginTop = max(0, min(a.pluginTop, maxTop))
+
+	needScroll := len(visible) > visibleSlots && listH >= 2
+	cardW := r.W
+	if needScroll {
+		cardW = max(1, r.W-1)
+	}
+	for pos, y := a.pluginTop, listY; pos < len(visible) && y+1 < listY+listH; pos, y = pos+1, y+rowStride {
+		idx := visible[pos]
+		s := a.pluginStatuses[idx]
 		style := a.chrome
-		if i == a.pluginSelected {
-			style = a.drawFileSelection(rect{r.X, y, r.W, 2}, a.focus == "plugins")
+		if idx == a.pluginSelected {
+			style = a.drawFileSelection(rect{r.X, y, cardW, 2}, a.focus == "plugins")
 		}
-		color := a.colors.muted
-		switch s.State {
-		case plugin.Ready:
-			color = a.colors.success
-		case plugin.Busy, plugin.Starting, plugin.Restarting, plugin.Review:
-			color = a.accent.GetForeground()
-		case plugin.Quarantined, plugin.Invalid:
-			color = a.colors.danger
-		}
+		color := a.pluginStateColor(s.State)
 		a.put(r.X+1, y, 1, "●", style.Foreground(color))
-		a.put(r.X+3, y, r.W-4, fitLabel(s.Entry.Manifest.Name, r.W-4), style.Bold(true))
-		a.put(r.X+3, y+1, r.W-4, fitLabel(string(s.State)+" · "+s.Entry.Manifest.Version, r.W-4), style.Foreground(color))
-		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, r.W, 2}, Index: i})
+
+		// Right-aligned compact tags (command count / settings gear / wasm).
+		rightTag := ""
+		if (s.State == plugin.Ready || s.State == plugin.Busy) && len(s.Entry.Manifest.Commands) > 0 {
+			rightTag = fmt.Sprintf("▶%d", len(s.Entry.Manifest.Commands))
+			if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" && cardW >= 24 {
+				rightTag = "⚙ " + rightTag
+			}
+		} else if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" {
+			rightTag = "⚙"
+		} else if s.Entry.Manifest.IsWasm() {
+			rightTag = "wasm"
+		}
+		nameLimit := cardW - 4
+		if rightTag != "" && cardW >= 16 {
+			tw := text.Width(rightTag, 4)
+			if tw+8 <= cardW-4 {
+				tagStyle := style.Foreground(a.colors.muted)
+				if s.State == plugin.Ready || s.State == plugin.Busy {
+					tagStyle = style.Foreground(a.accent.GetForeground())
+				}
+				a.put(r.X+cardW-1-tw, y, tw, rightTag, tagStyle)
+				nameLimit = cardW - 5 - tw
+			}
+		}
+		a.put(r.X+3, y, max(0, nameLimit), fitLabel(s.Entry.Manifest.Name, max(0, nameLimit)), style.Bold(true))
+
+		meta := string(s.State) + " · " + s.Entry.Manifest.Version
+		if s.State == plugin.Review {
+			meta += " · changed"
+		} else if s.Error != "" {
+			meta += " · !"
+		}
+		a.put(r.X+3, y+1, max(0, cardW-4), fitLabel(meta, max(0, cardW-4)), style.Foreground(color))
+		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
+	}
+	if needScroll {
+		a.drawScrollTrack(rect{r.X, listY, r.W, listH}, a.pluginTop, visibleSlots, len(visible), a.chrome)
+	}
+
+	if drawerH > 0 && hasSel {
+		a.drawSelectedPluginDrawer(rect{r.X, listY + listH, r.W, drawerH}, sel)
 	}
 }
+
+func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
+	if r.H <= 0 || r.W <= 2 {
+		return
+	}
+	if sel.State == plugin.Ready || sel.State == plugin.Busy {
+		cmds := pluginRunnableCommands(sel.Entry.Manifest)
+		a.sidebarGroup(r.Y, "COMMANDS", fmt.Sprint(len(cmds)), 0)
+		rows := r.H - 1
+		if rows <= 0 {
+			return
+		}
+		id := sel.Entry.Manifest.ID
+		overflow := len(cmds) > rows
+		shownCount := min(len(cmds), rows)
+		if overflow && rows > 1 {
+			shownCount = rows - 1
+		}
+		for i := 0; i < shownCount; i++ {
+			c := cmds[i]
+			y := r.Y + 1 + i
+			hitKey := id + "/" + c.ID
+			st := a.chrome
+			if a.pluginCommandHover == hitKey {
+				st = a.chrome.Background(a.colors.hover)
+				a.fill(rect{r.X, y, r.W, 1}, st)
+			}
+			prefix := fmt.Sprintf("%d", i+1)
+			icon := "▶"
+			iconColor := a.colors.success
+			if sel.Entry.Manifest.IsSettingsTest(c.ID) {
+				icon = "⚙"
+				iconColor = a.colors.muted
+			}
+			if i < 9 {
+				a.put(r.X+1, y, 1, prefix, st.Foreground(a.colors.muted))
+				a.put(r.X+3, y, 1, icon, st.Foreground(iconColor))
+				a.put(r.X+5, y, max(0, r.W-6), fitLabel(c.Title, max(0, r.W-6)), st)
+			} else {
+				a.put(r.X+1, y, 1, icon, st.Foreground(iconColor))
+				a.put(r.X+3, y, max(0, r.W-4), fitLabel(c.Title, max(0, r.W-4)), st)
+			}
+			a.pluginCommandHits = append(a.pluginCommandHits, pluginCommandHit{
+				rect:      rect{r.X, y, r.W, 1},
+				PluginID:  id,
+				CommandID: c.ID,
+				Title:     c.Title,
+			})
+		}
+		if overflow && rows > 1 {
+			moreY := r.Y + r.H - 1
+			moreLabel := fmt.Sprintf("… +%d more (Enter)", len(cmds)-shownCount)
+			a.put(r.X+1, moreY, r.W-2, fitLabel(moreLabel, r.W-2), a.chrome.Foreground(a.colors.muted))
+			a.buttons = append(a.buttons, button{rect: rect{r.X, moreY, r.W, 1}, Command: "plugins.selectedDetails", Hint: "Open all actions and commands for " + sel.Entry.Manifest.Name})
+		}
+		return
+	}
+
+	// Non-ready plugin inspector drawer: permissions, description/error, and next step.
+	a.sidebarGroup(r.Y, "DETAILS", string(sel.State), 0)
+	y := r.Y + 1
+	endY := r.Y + r.H
+	if y < endY {
+		runtimeTag := "sandbox"
+		if sel.Entry.Manifest.IsWasm() {
+			runtimeTag = "wasm"
+		}
+		permLine := pluginPermissionSummary(sel.Entry.Manifest) + " · " + runtimeTag
+		a.put(r.X+1, y, r.W-2, fitLabel(permLine, r.W-2), a.chrome.Foreground(a.colors.muted))
+		y++
+	}
+	if sel.Error != "" {
+		for _, line := range wrapText(sel.Error, max(1, r.W-2)) {
+			if y >= endY-1 {
+				break
+			}
+			a.put(r.X+1, y, r.W-2, fitLabel(line, r.W-2), a.chrome.Foreground(a.colors.danger))
+			y++
+		}
+	} else if sel.Entry.Manifest.Description != "" {
+		for _, line := range wrapText(sel.Entry.Manifest.Description, max(1, r.W-2)) {
+			if y >= endY-1 {
+				break
+			}
+			a.put(r.X+1, y, r.W-2, fitLabel(line, r.W-2), a.chrome)
+			y++
+		}
+	}
+	if y < endY {
+		actionHint := "e Enable · Enter Actions"
+		switch sel.State {
+		case plugin.Review:
+			actionHint = "Changed · e Review"
+		case plugin.Quarantined, plugin.Starting, plugin.Restarting:
+			actionHint = "R Restart · l Logs"
+		case plugin.Invalid:
+			actionHint = "l Logs · d Remove"
+		}
+		a.put(r.X+1, endY-1, r.W-2, fitLabel(actionHint, r.W-2), a.chrome.Foreground(a.accent.GetForeground()))
+	}
+}
+
 func (a *App) pluginStatusLabel() (string, bool) {
 	ready, failed := 0, 0
 	for _, s := range a.pluginStatuses {

@@ -129,6 +129,9 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 	if a.openNavigationMouse(m, x, y, fresh) {
 		return true
 	}
+	if a.pluginStoreMouse(m, x, y, fresh, wheel) {
+		return true
+	}
 	if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
 		if m.Secret {
 			m.Cursor = text.Snap(m.Input, min(len(m.Input), m.InputOffset+max(0, x-m.InputRect.X)))
@@ -145,7 +148,11 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		if len(m.Body) > 0 && len(m.Items) > 0 {
 			m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
 		} else if len(m.Visible) > 0 {
+			prev := m.Selected
 			m.Selected = max(0, min(m.Selected+wheel, len(m.Visible)-1))
+			if m.Store != nil && m.Selected != prev {
+				m.Store.DetailTop = 0
+			}
 			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
