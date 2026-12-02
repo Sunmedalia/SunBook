@@ -219,11 +219,19 @@ func (a *App) draw() {
 func (a *App) drawTree() {
 	r := a.sideRect
 	a.fill(r, a.chrome)
-	a.drawSidebarHeader("EXPLORER", 12)
-	if r.W >= 20 {
-		a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
+	if r.W >= 24 {
+		a.drawSidebarHeader("EXPLORER", 16)
+		a.drawButton(r.X+r.W-16, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
+		a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.newFolder", "New Folder", true), "file.newFolder", "New folder in selected folder (Ctrl+Shift+N)", false)
 		a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
 		a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
+	} else {
+		a.drawSidebarHeader("EXPLORER", 12)
+		if r.W >= 20 {
+			a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
+			a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
+			a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
+		}
 	}
 	rootStyle := a.sidebarBand(r.Y + 1)
 	if a.treePath == a.root {

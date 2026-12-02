@@ -42,13 +42,18 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   the operation and shortcut. Narrow windows use icon buttons for more actions;
   all actions remain available under More/F1. Raised button faces show hover,
   press, active, and disabled states; hover shows an action hint.
-- **New** / Ctrl+N opens a single compact filename input. Leave it empty and
-  press Enter to create an untitled draft, or enter a workspace-relative or
-  absolute filename to create an empty named file. Relative names use the selected
-  Explorer folder, or the parent of the selected file. Click the workspace heading
-  to select the root. The input shows the destination, and untitled drafts remember
-  this directory for their first Save even if the Explorer selection later changes.
-  Existing files are never overwritten by New. The parent directory must already exist.
+- **New** / Ctrl+N opens a single compact input. Leave it empty and
+  press Enter to create an untitled draft, enter a workspace-relative or
+  absolute filename to create an empty named file, or press **Tab** (or end the
+  path with `/`) to create a folder. **File: New Folder…** (Ctrl+Shift+N or the
+  Explorer header's New Folder icon) opens the input directly in folder mode and
+  supports nested paths (such as `src/utils`); newly created folders are expanded
+  and selected in Explorer so a follow-up New creates files inside them. Relative
+  names use the selected Explorer folder, or the parent of the selected file.
+  Click the workspace heading to select the root. The input shows the destination,
+  and untitled drafts remember this directory for their first Save even if the
+  Explorer selection later changes. Existing files and folders are never
+  overwritten by New. For file creation, the parent directory must already exist.
   **Save** on an untitled draft opens a single-line
   filename prompt; Esc keeps its text and tab intact. Named files save directly.
 - Explorer's trash button or **Delete** while its file list has focus opens a compact
@@ -131,7 +136,7 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | --- | --- |
 | F1 / Ctrl+Shift+P | Command palette (all actions) |
 | Ctrl+P / Ctrl+O | Quick open / browse and open files |
-| Ctrl+N / Ctrl+W | New file / close tab |
+| Ctrl+N / Ctrl+Shift+N / Ctrl+W | New file (`Tab` toggles folder) / new folder / close tab |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |

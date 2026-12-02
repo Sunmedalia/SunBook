@@ -10,25 +10,52 @@ import (
 )
 
 func (a *App) newFile() {
+	a.openNewModal(false)
+}
+
+func (a *App) newFolder() {
+	a.openNewModal(true)
+}
+
+func (a *App) openNewModal(folder bool) {
 	dir := a.newFileDirectory()
-	const hint = "Enter creates · blank = Untitled · Esc cancels"
-	m := &modal{Title: "New File", InputEnabled: true, Compact: true,
-		Placeholder: "Filename in " + a.directoryLabel(dir) + " (optional)", Hint: hint}
-	m.Changed = func(string) { m.Hint = hint }
+	dirLabel := a.directoryLabel(dir)
+	const fileHint = "Enter creates · Tab Folder · blank = Untitled"
+	const folderHint = "Enter creates folder · Tab File · Esc cancels"
+	m := &modal{InputEnabled: true, Compact: true}
+	applyMode := func() {
+		if folder {
+			m.Title = "New Folder"
+			m.Placeholder = "Folder name in " + dirLabel
+			m.Hint = folderHint
+		} else {
+			m.Title = "New File"
+			m.Placeholder = "Filename in " + dirLabel + " (optional)"
+			m.Hint = fileHint
+		}
+	}
+	applyMode()
+	m.Changed = func(string) { applyMode() }
+	m.Complete = func() {
+		folder = !folder
+		applyMode()
+	}
 	m.Accept = func(bool) {
-		path := m.Input
-		if strings.TrimSpace(path) == "" {
+		if folder {
+			a.createFolder(m, dir, m.Input)
+			return
+		}
+		raw := m.Input
+		if strings.TrimSpace(raw) == "" {
 			a.modal = nil
 			a.newUntitled(dir)
 			return
 		}
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(dir, path)
+		if hasTrailingPathSeparator(raw) {
+			a.createFolder(m, dir, raw)
+			return
 		}
-		path = filepath.Clean(path)
-		if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-			path = filepath.Join(parent, filepath.Base(path))
-		}
+		path := resolveTargetPath(dir, raw)
 		for _, d := range a.docs {
 			if d.Path == path {
 				m.Hint = "That file is already open; choose another name"
@@ -54,17 +81,95 @@ func (a *App) newFile() {
 			return
 		}
 		a.modal = nil
-		for parent := filepath.Dir(path); parent != a.root && parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
-			if rel, err := filepath.Rel(a.root, parent); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				break
-			}
-			a.expanded[parent] = true
-		}
+		a.expandAncestors(filepath.Dir(path))
 		a.scanTree()
 		a.refreshGit()
 		a.notify("Created " + filepath.Base(path))
 	}
 	a.setModal(m)
+}
+
+func (a *App) createFolder(m *modal, dir, raw string) {
+	if strings.TrimSpace(raw) == "" {
+		m.Hint = "Enter a folder name"
+		return
+	}
+	path := resolveTargetPath(dir, raw)
+	if info, err := os.Lstat(path); err == nil {
+		if info.IsDir() {
+			m.Hint = "Folder already exists; choose another name"
+		} else {
+			m.Hint = "A file with that name already exists; choose another name"
+		}
+		return
+	}
+	if err := os.MkdirAll(path, 0755); err != nil {
+		m.Hint = "Could not create folder; check the path and permissions"
+		a.showError(fmt.Errorf("create folder: %w", err))
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	a.modal = nil
+	if a.withinRoot(path) {
+		a.expandAncestors(path)
+		a.treePath = path
+		a.newFileDir = path
+	}
+	a.scanTree()
+	a.notify("Created folder " + filepath.Base(path))
+}
+
+func hasTrailingPathSeparator(path string) bool {
+	if strings.HasSuffix(path, "/") {
+		return true
+	}
+	return os.PathSeparator != '/' && strings.HasSuffix(path, string(os.PathSeparator))
+}
+
+func resolveTargetPath(dir, raw string) string {
+	path := raw
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	clean := filepath.Clean(path)
+	if clean == filepath.Dir(clean) {
+		return clean
+	}
+	cur := filepath.Dir(clean)
+	tail := []string{filepath.Base(clean)}
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (a *App) withinRoot(path string) bool {
+	rel, err := filepath.Rel(a.root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (a *App) expandAncestors(path string) {
+	for parent := path; parent != a.root && parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if !a.withinRoot(parent) {
+			break
+		}
+		a.expanded[parent] = true
+	}
 }
 
 func (a *App) newUntitled(dir string) {

@@ -84,6 +84,68 @@ func TestNewUsesClickedFolderAndUntitledSaveKeepsItsDirectory(t *testing.T) {
 	}
 }
 
+func TestNewFolderUsesClickedDirectoryAndSelectsCreatedFolder(t *testing.T) {
+	a, _ := testApp(t)
+	parent := filepath.Join(a.root, "src")
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	a.scanTree()
+	waitUpdates(t, a, func() bool { return treeContains(a, parent) })
+	clickExplorerPath(t, a, parent)
+
+	// Verify Explorer header New File / New Folder buttons do not overlap in either icon mode.
+	for _, mode := range []string{"nerd", "unicode"} {
+		a.cfg.ActivityIcons = mode
+		a.draw()
+		var newFileBtn, newFolderBtn, deleteBtn button
+		for _, b := range a.buttons {
+			if b.Y != a.sideRect.Y {
+				continue
+			}
+			switch b.Command {
+			case "file.new":
+				newFileBtn = b
+			case "file.newFolder":
+				newFolderBtn = b
+			case "explorer.delete":
+				deleteBtn = b
+			}
+		}
+		if newFileBtn.W == 0 || newFolderBtn.W == 0 || deleteBtn.W == 0 {
+			t.Fatalf("missing Explorer header buttons in %s mode: %+v %+v %+v", mode, newFileBtn, newFolderBtn, deleteBtn)
+		}
+		if newFileBtn.X+newFileBtn.W > newFolderBtn.X || newFolderBtn.X+newFolderBtn.W > deleteBtn.X {
+			t.Fatalf("Explorer header buttons overlap in %s mode: %+v %+v %+v", mode, newFileBtn, newFolderBtn, deleteBtn)
+		}
+	}
+
+	// Click the Explorer header New Folder button.
+	clickCommand(t, a, "file.newFolder")
+	if a.modal == nil || a.modal.Title != "New Folder" || !strings.Contains(a.modal.Placeholder, "src") {
+		t.Fatal("Explorer New Folder button did not target the selected folder")
+	}
+	a.paste("components")
+	a.modalAccept()
+
+	createdDir := filepath.Join(parent, "components")
+	if info, err := os.Stat(createdDir); err != nil || !info.IsDir() {
+		t.Fatal("New Folder did not create directory inside clicked folder", err)
+	}
+	waitUpdates(t, a, func() bool { return treeContains(a, createdDir) && a.treePath == createdDir })
+
+	// Follow-up New File defaults to the newly created folder.
+	clickCommand(t, a, "file.new")
+	if a.modal == nil || !strings.Contains(a.modal.Placeholder, "src/components") {
+		t.Fatal("follow-up New File did not target the newly created folder", a.modal)
+	}
+	a.paste("button.go")
+	a.modalAccept()
+	if a.view().Doc.Path != filepath.Join(createdDir, "button.go") {
+		t.Fatal("follow-up New File created file in wrong directory", a.view().Doc.Path)
+	}
+}
+
 func TestExplorerDeleteCancelsAndClosesCleanSplitFile(t *testing.T) {
 	a := gitTestWorkspace(t)
 	path := filepath.Join(a.root, "delete-me.txt")

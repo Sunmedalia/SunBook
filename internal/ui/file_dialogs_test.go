@@ -101,3 +101,96 @@ func TestNewSingleInputCreatesUntitledOrNamedFileWithoutOverwriting(t *testing.T
 		t.Fatal("whitespace-only input should create an unnamed file")
 	}
 }
+
+func TestNewFolderCommandTabToggleAndTrailingSlash(t *testing.T) {
+	a, _ := testApp(t)
+	initial := a.view().Doc
+
+	// Direct New Folder command opens compact folder prompt and rejects blank input.
+	a.execute("file.newFolder")
+	a.draw()
+	if a.modal == nil || !a.modal.Compact || !a.modal.InputEnabled || a.modal.Title != "New Folder" || a.modalRect.H != 4 {
+		t.Fatal("New Folder should open a compact folder prompt")
+	}
+	a.modalAccept()
+	if a.modal == nil || !strings.Contains(a.modal.Hint, "Enter a folder name") || a.view().Doc != initial {
+		t.Fatal("empty New Folder input must stay in prompt without opening a tab")
+	}
+
+	// Existing file and existing directory collisions are rejected safely.
+	existingFile := filepath.Join(a.root, "keep.txt")
+	if err := os.WriteFile(existingFile, []byte("stay"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a.paste("keep.txt")
+	a.modalAccept()
+	if a.modal == nil || !strings.Contains(a.modal.Hint, "already exists") {
+		t.Fatal("New Folder did not reject colliding file name")
+	}
+	if data, err := os.ReadFile(existingFile); err != nil || string(data) != "stay" {
+		t.Fatal("New Folder damaged colliding file", err)
+	}
+
+	// Cancel creates nothing.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	a.paste("cancelled-dir")
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if a.modal != nil {
+		t.Fatal("Esc did not close New Folder")
+	}
+	if _, err := os.Stat(filepath.Join(a.root, "cancelled-dir")); !os.IsNotExist(err) {
+		t.Fatal("cancelling New Folder created a directory", err)
+	}
+
+	// Nested Unicode folder creation works and rejects duplicate creation afterwards.
+	a.execute("file.newFolder")
+	a.paste("目录/嵌套-📁")
+	a.modalAccept()
+	nestedDir := filepath.Join(a.root, "目录", "嵌套-📁")
+	if a.modal != nil {
+		t.Fatal("New Folder did not close after creating nested directory")
+	}
+	if info, err := os.Stat(nestedDir); err != nil || !info.IsDir() {
+		t.Fatal("New Folder did not create nested directory", err)
+	}
+	a.selectTree(-1) // Reset back to workspace root.
+	a.execute("file.newFolder")
+	a.paste("目录")
+	a.modalAccept()
+	if a.modal == nil || !strings.Contains(a.modal.Hint, "already exists") {
+		t.Fatal("New Folder did not reject existing directory")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	// Tab inside New File toggles to New Folder (and back) while preserving typed text.
+	clickCommand(t, a, "file.new")
+	a.paste("toggled-dir")
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if a.modal == nil || a.modal.Title != "New Folder" || a.modal.Input != "toggled-dir" {
+		t.Fatal("Tab did not toggle New File to New Folder while preserving input")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if a.modal.Title != "New File" || a.modal.Input != "toggled-dir" {
+		t.Fatal("second Tab did not toggle back to New File")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a.modalAccept()
+	if info, err := os.Stat(filepath.Join(a.root, "toggled-dir")); err != nil || !info.IsDir() {
+		t.Fatal("Tab-toggled New Folder did not create directory", err)
+	}
+
+	// Trailing slash in New File creates a folder directly without pressing Tab.
+	a.selectTree(-1)
+	clickCommand(t, a, "file.new")
+	a.paste("via-slash/sub/")
+	a.modalAccept()
+	if a.modal != nil {
+		t.Fatal("trailing slash folder creation left modal open")
+	}
+	if info, err := os.Stat(filepath.Join(a.root, "via-slash", "sub")); err != nil || !info.IsDir() {
+		t.Fatal("trailing slash in New File did not create folder", err)
+	}
+	if a.view().Doc != initial {
+		t.Fatal("creating a folder unexpectedly changed the active editor document")
+	}
+}

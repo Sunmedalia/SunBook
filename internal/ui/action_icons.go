@@ -7,6 +7,8 @@ func (a *App) actionIcon(id, label string) string {
 	switch id {
 	case "file.new", "file.newUntitled":
 		nerd, plain = "\uf016", "+"
+	case "file.newFolder":
+		nerd, plain = "\uf114", "⊞"
 	case "file.open", "file.quickOpen", "git.open":
 		nerd, plain = "\uf07c", "/"
 	case "file.save", "file.saveAs", "file.saveAll":

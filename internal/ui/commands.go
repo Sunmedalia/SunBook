@@ -17,6 +17,7 @@ import (
 func (a *App) registerCommands() {
 	a.commands = []command{
 		{"file.new", "File: New File…", "ctrl+n", a.newFile},
+		{"file.newFolder", "File: New Folder…", "ctrl+shift+n", a.newFolder},
 		{"file.newUntitled", "File: New Untitled File", "", func() { a.newUntitled(a.newFileDirectory()) }},
 		{"file.open", "File: Open File…", "ctrl+o", a.fileOpen},
 		{"file.quickOpen", "File: Quick Open…", "ctrl+p", a.quickOpen},
@@ -275,7 +276,8 @@ Edit / save preview      Keep file open automatically
 / or Ctrl+F (Explorer)   Focus the filename filter
 Up / Down + Enter        Select and open a result
 Delete (Explorer)        Delete selected file, after confirmation
-New / Ctrl+N             Create in the selected folder / file's parent
+New / Ctrl+N             Create file in selected folder (Tab toggles folder)
+Ctrl+Shift+N             Create new folder in selected folder / file's parent
 Click workspace name     Use workspace root for new files
 Esc (Explorer filter)    Clear the filter
 Tab (Search results)     Return to search input
@@ -324,7 +326,7 @@ Hide                     Hide terminal while keeping shell running
 Kill                     Close current session; switch to another if available
 Ordinary terminal keys   Sent to the shell, including Ctrl+C
 Ctrl+U (input)           Clear input
-New / Ctrl+N             Enter filename, or leave blank for Untitled
+New / Ctrl+N             Enter name (Tab or trailing / = folder; blank = Untitled)
 Save an untitled file    Enter filename; Esc keeps the draft
 Up / Down / Enter        Choose / accept a dialog item
 Esc                      Close a dialog
