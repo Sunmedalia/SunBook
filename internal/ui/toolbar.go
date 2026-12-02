@@ -1,8 +1,11 @@
 package ui
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
+	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
 
@@ -11,13 +14,38 @@ func (a *App) buttonEnabled(id string) bool {
 		p := a.pluginPreview()
 		return p != nil && !p.ApplyWhenReady
 	}
-	if id == "plugins.previewToggle" || id == "plugins.previewClose" {
+	if id == "plugins.previewToggle" || id == "plugins.previewClose" || id == "plugins.previewCopy" {
 		return a.pluginPreview() != nil
+	}
+	if id == "plugins.previewConfigure" {
+		return a.pluginPreviewHasSettings()
 	}
 	if a.comparing() && comparisonReadOnlyCommand(id) {
 		return false
 	}
 	switch id {
+	case "plugins.refresh":
+		return !a.pluginRefreshing
+	case "plugins.clearFilter":
+		return a.pluginFilter != ""
+	case "plugins.selectedRun":
+		s, ok := a.selectedPlugin()
+		return ok && (s.State == plugin.Ready || s.State == plugin.Busy) && len(s.Entry.Manifest.Commands) > 0
+	case "plugins.selectedToggle":
+		s, ok := a.selectedPlugin()
+		return ok && (s.State != plugin.Invalid || a.cfg.Plugins[s.Entry.Manifest.ID].Enabled)
+	case "plugins.selectedConfigure":
+		s, ok := a.selectedPlugin()
+		return ok && len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == ""
+	case "plugins.selectedRestart":
+		s, ok := a.selectedPlugin()
+		return ok && s.State != plugin.Disabled && s.State != plugin.Review && s.State != plugin.Invalid
+	case "plugins.selectedLogs", "plugins.selectedDetails":
+		_, ok := a.selectedPlugin()
+		return ok
+	case "plugins.selectedRemove":
+		s, ok := a.selectedPlugin()
+		return ok && (s.State == plugin.Disabled || s.State == plugin.Invalid || s.State == plugin.Review)
 	case "explorer.delete":
 		return a.treeSelected >= 0 && a.treeSelected < len(a.tree)
 	case "file.delete":
@@ -73,7 +101,15 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 	width := text.Width(label, 4) + 2
 	enabled := a.buttonEnabled(id)
 	style := a.base.Background(a.colors.raised)
-	primary := id == "file.save" || id == "git.commit" || id == "search.run"
+	primary := id == "file.save" || id == "git.commit" || id == "search.run" ||
+		id == "plugins.previewApply" || id == "plugins.selectedRun" ||
+		(id == "plugins.selectedToggle" && strings.Contains(label, "Enable")) ||
+		(id == "plugins.store" && len(a.pluginStatuses) == 0)
+	if id == "plugins.selectedRestart" {
+		if s, ok := a.selectedPlugin(); ok && s.State == plugin.Quarantined {
+			primary = true
+		}
+	}
 	if primary {
 		style = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
 	}
@@ -145,6 +181,17 @@ func (a *App) drawToolbar() {
 		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true},
 		{"Split", "view.split", "Toggle split editor (Ctrl+\\)", a.split, false},
 		{"Terminal", "view.showTerminal", "Show terminal", a.panelVisible && a.panel == "Terminal", false},
+	}
+	if ready := a.readyPluginCount(); ready > 0 {
+		pluginLabel := "Plugins"
+		if w >= 112 {
+			pluginLabel = fmt.Sprintf("Plugins (%d)", ready)
+		}
+		pluginHint := fmt.Sprintf("Run commands from %d ready plugin(s) or browse store", ready)
+		actions = append(actions, struct {
+			label, id, hint  string
+			active, iconOnly bool
+		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false})
 	}
 	for _, action := range actions {
 		compact := w < 100 || action.iconOnly

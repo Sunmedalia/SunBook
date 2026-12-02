@@ -37,11 +37,11 @@ func (a *App) actionIcon(id, label string) string {
 		nerd, plain = "\uf1fc", "◐"
 	case "view.problems", "search.error":
 		nerd, plain = "\uf071", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose":
 		nerd, plain = "\uf00d", "×"
 	case "terminal.kill":
 		nerd, plain = "\uf1f8", "DEL"
-	case "file.delete", "explorer.delete":
+	case "file.delete", "explorer.delete", "plugins.selectedRemove":
 		nerd, plain = "\uf1f8", "⌫"
 	case "terminal.new":
 		nerd, plain = "+", "+"
@@ -52,10 +52,34 @@ func (a *App) actionIcon(id, label string) string {
 		}
 	case "plugins.manage", "plugins.install", "activity.plugins":
 		nerd, plain = "\uf12e", "◇"
+	case "plugins.store", "plugins.store.show":
+		nerd, plain = "\uf290", "⊞"
+	case "plugins.run", "plugins.selectedRun":
+		nerd, plain = "\uf0e7", "▶"
+	case "plugins.configure", "plugins.selectedConfigure", "plugins.previewConfigure":
+		nerd, plain = "\uf013", "⚙"
+	case "plugins.selectedToggle":
+		nerd, plain = "\uf04c", "⏸"
+		if label == "Enable" {
+			nerd, plain = "\uf04b", "▶"
+		}
+	case "plugins.selectedLogs":
+		nerd, plain = "\uf05a", "ℹ"
+	case "plugins.selectedDetails":
+		nerd, plain = "\uf141", "…"
+	case "plugins.previewApply":
+		nerd, plain = "\uf0d0", "✦"
+		if label == "Refresh" || label == "Working…" {
+			nerd, plain = "\uf021", "↻"
+		}
+	case "plugins.previewToggle":
+		nerd, plain = "\uf06e", "◫"
+	case "plugins.previewCopy":
+		nerd, plain = "\uf0c5", "⧉"
 	case "git.branches":
 		nerd, plain = "\uf126", "⎇"
-	case "plugins.refresh", "git.refresh", "explorer.refresh", "file.reload":
-		nerd, plain = "\uf021", "R"
+	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload":
+		nerd, plain = "\uf021", "↻"
 	case "git.commit":
 		nerd, plain = "\uf00c", "✓"
 	case "git.history", "git.fileHistory":

@@ -99,7 +99,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" {
 		a.execute(id)
 		return
 	}
@@ -148,6 +148,14 @@ func (a *App) key(e *tcell.EventKey) {
 	}
 	if a.focus == "filter" {
 		a.treeFilterKey(e, name)
+		return
+	}
+	if a.focus == "pluginFilter" {
+		a.pluginFilterKey(e, name)
+		return
+	}
+	if a.focus == "plugins" && (name == "ctrl+f" || name == "/") {
+		a.focusPluginFilter()
 		return
 	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
@@ -580,6 +588,20 @@ func fuzzyLower(hay, needle string) bool {
 	}
 	return needle == ""
 }
+func searchWordsMatch(hay, query string) bool {
+	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(words) == 0 {
+		return true
+	}
+	hay = strings.ToLower(hay)
+	for _, w := range words {
+		if !strings.Contains(hay, w) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) filterModal() {
 	m := a.modal
 	if m == nil {
@@ -591,8 +613,10 @@ func (a *App) filterModal() {
 	}
 	m.Visible = nil
 	for _, it := range m.Items {
-		if !m.Filter || fuzzy(it.Label, m.Input) {
-			if m.Filter && strings.TrimSpace(m.Input) != "" {
+		labelMatch := !m.Filter || fuzzy(it.Label, m.Input)
+		searchMatch := m.Filter && it.Search != "" && searchWordsMatch(it.Label+" "+it.Search, m.Input)
+		if labelMatch || searchMatch {
+			if m.Filter && strings.TrimSpace(m.Input) != "" && labelMatch {
 				it.Matches = fuzzyMatchPositions(it.Label, m.Input)
 			} else {
 				it.Matches = nil
@@ -602,6 +626,9 @@ func (a *App) filterModal() {
 	}
 	m.Selected = max(0, min(m.Selected, len(m.Visible)-1))
 	m.Top = 0
+	if m.Store != nil {
+		m.Store.DetailTop = 0
+	}
 	if m.Changed != nil {
 		m.Changed(m.Input)
 	}
@@ -656,6 +683,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		}
 	}
 	if a.openPathKey(m, e, name) {
+		return
+	}
+	if a.pluginStoreKey(m, e, name) {
 		return
 	}
 	switch name {
@@ -834,6 +864,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	a.hoverCommand = ""
 	a.hoverHint = ""
+	a.pluginCommandHover = ""
 	for _, b := range a.buttons {
 		if b.contains(x, y) {
 			a.hoverCommand = b.Command

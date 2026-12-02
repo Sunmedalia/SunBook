@@ -21,7 +21,7 @@ type gitEntry struct {
 }
 
 func sidebarFocus(f string) bool {
-	return f == "plugins" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
+	return f == "plugins" || f == "pluginFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
 }
 func (a *App) focusSidebar() {
 	switch a.sidebarView {
@@ -114,9 +114,29 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 	x, y := e.Position()
 	switch a.sidebarView {
 	case "Plugins":
+		a.pluginCommandHover = ""
+		if fresh && a.pluginFilterRect.contains(x, y) {
+			a.focus = "pluginFilter"
+			a.pluginFilterCursor = a.pluginFilterOffset + text.Offset(a.pluginFilter[a.pluginFilterOffset:], max(0, x-a.pluginFilterRect.X), a.cfg.TabSize)
+			return
+		}
+		for _, ch := range a.pluginCommandHits {
+			if ch.contains(x, y) {
+				a.pluginCommandHover = ch.PluginID + "/" + ch.CommandID
+				a.hoverHint = ch.Title + " · click to run command"
+				if fresh {
+					a.focus = "plugins"
+					a.runPluginCommand(ch.PluginID, ch.CommandID)
+				}
+				return
+			}
+		}
 		if wheel != 0 {
-			a.pluginTop = max(0, min(a.pluginTop+wheel, max(0, len(a.pluginStatuses)-1)))
-			a.pluginSelected = max(a.pluginTop, min(a.pluginSelected, a.pluginTop+max(1, (a.sideRect.H-4)/3)-1))
+			visible := a.visiblePlugins()
+			if len(visible) > 0 {
+				a.pluginTop = max(0, min(a.pluginTop+wheel, max(0, len(visible)-1)))
+				a.pluginSelected = visible[max(0, min(a.pluginTop, len(visible)-1))]
+			}
 		}
 		if fresh {
 			a.focus = "plugins"
@@ -125,16 +145,23 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 			if hit.contains(x, y) {
 				if hit.Index < len(a.pluginStatuses) {
 					status := a.pluginStatuses[hit.Index]
-					a.hoverHint = status.Entry.Manifest.Name + " · " + string(status.State)
+					a.hoverHint = status.Entry.Manifest.Name + " " + status.Entry.Manifest.Version + " · " + string(status.State)
 					if status.Error != "" {
 						a.hoverHint += " · " + status.Error
+					} else if hit.Index == a.pluginSelected {
+						a.hoverHint += " · click again or Enter for all actions"
+					} else {
+						a.hoverHint += " · click to select · Enter for actions"
 					}
 				}
 				if !fresh {
 					return
 				}
+				wasSelected := a.pluginSelected == hit.Index
 				a.pluginSelected = hit.Index
-				a.pluginDetails()
+				if wasSelected {
+					a.pluginDetails()
+				}
 				return
 			}
 		}

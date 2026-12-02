@@ -18,7 +18,7 @@ func (a *App) drawActivityBar() {
 		{"Explorer", "activity.explorer", "Explorer (Ctrl+Shift+E)", "\uf07b", "▤"},
 		{"Search", "activity.search", "Search workspace (Ctrl+Shift+F)", "\uf002", "⌕"},
 		{"Git", "activity.git", "Source Control (Ctrl+Shift+G)", "\uf126", "⎇"},
-		{"Plugins", "activity.plugins", "Plugins: install and manage extensions", "\uf12e", "◇"},
+		{"Plugins", "activity.plugins", "Plugins: install, run and manage extensions (Ctrl+Shift+X)", "\uf12e", "◇"},
 	}
 	for i, entry := range entries {
 		tile := rect{r.X, r.Y + i*3, r.W, 3}

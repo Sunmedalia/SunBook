@@ -185,6 +185,41 @@ func (a *App) togglePluginSplitMode() {
 	}
 }
 
+func (a *App) copyPluginSplit() {
+	p := a.pluginPreview()
+	if p == nil {
+		return
+	}
+	a.writeClipboard(p.contentBuffer().String(), false)
+}
+
+func (a *App) pluginPreviewManifest() (plugin.Manifest, bool) {
+	p := a.pluginPreview()
+	if p == nil || p.Outcome == nil || p.Outcome.id == "" {
+		return plugin.Manifest{}, false
+	}
+	for _, s := range a.pluginStatuses {
+		if s.Entry.Manifest.ID == p.Outcome.id && s.Entry.Error == "" {
+			return s.Entry.Manifest, true
+		}
+	}
+	return plugin.Manifest{}, false
+}
+
+func (a *App) pluginPreviewHasSettings() bool {
+	m, ok := a.pluginPreviewManifest()
+	return ok && len(m.Settings) > 0
+}
+
+func (a *App) configurePluginSplit() {
+	m, ok := a.pluginPreviewManifest()
+	if !ok || len(m.Settings) == 0 {
+		a.notify("This preview plugin declares no configurable settings")
+		return
+	}
+	a.configurePlugin(m)
+}
+
 func (p *pluginSplitPreview) contentBuffer() *text.Buffer {
 	if p.StaticBuffer != nil {
 		return p.StaticBuffer
@@ -229,43 +264,107 @@ func (a *App) drawPluginSplit() {
 	r := p.Rect
 	a.drawEditor(a.active)
 	source := a.rects[a.active]
+	if a.focus == "editor" && source.W > 0 {
+		a.put(source.X, 2, 1, "▎", a.accent.Background(a.base.GetBackground()).Bold(true))
+	}
 	a.put(source.X+1, 2, source.W-2, a.view().Doc.Name(), a.muted)
 	for y := 2; y < r.Y+r.H; y++ {
 		a.put(r.X-1, y, 1, "│", a.base.Foreground(a.colors.border))
 	}
 	a.fill(rect{r.X, 2, r.W, 2}, a.chrome)
+	if a.focus == "markdown" && r.W > 0 {
+		a.put(r.X, 2, 1, "▎", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	}
 	label := "Markdown source"
+	badge, badgeColor := "SOURCE", a.colors.muted
 	if p.Reading {
 		label = "Live preview"
+		badge, badgeColor = "LIVE", a.colors.success
 	}
 	if p.StaticBuffer != nil {
 		label = p.Outcome.result.Title
 		if label == "" {
 			label = "Explanation"
 		}
-		if p.Outcome.doc.Buffer != p.Outcome.buffer || p.Outcome.doc.Buffer.Version != p.Outcome.version {
+		badge, badgeColor = "READY", a.colors.success
+		if p.Outcome.result.Pending || p.ApplyWhenReady {
+			badge, badgeColor = "WORKING…", a.accent.GetForeground()
+		} else if p.Outcome.doc.Buffer != p.Outcome.buffer || p.Outcome.doc.Buffer.Version != p.Outcome.version {
 			label += " · source changed"
+			badge, badgeColor = "OUTDATED", a.colors.warning
 		}
 	}
-	a.put(r.X+1, 2, r.W-2, label, a.accent.Bold(true))
-	x := r.X
-	applyLabel, applyHint := "Format", "Format current document · one undo step"
+	titleMax := max(0, r.W-2)
+	badgeText := " " + badge + " "
+	badgeW := text.Width(badgeText, 4)
+	if r.W >= text.Width(label, 4)+badgeW+4 && badgeW < r.W-4 {
+		badgeStyle := a.chrome.Background(a.colors.raised).Foreground(badgeColor).Bold(true)
+		a.put(r.X+r.W-1-badgeW, 2, badgeW, badgeText, badgeStyle)
+		titleMax = max(0, r.W-3-badgeW)
+	}
+	a.put(r.X+1, 2, titleMax, fitLabel(label, titleMax), a.accent.Background(a.chrome.GetBackground()).Bold(true))
+
+	x := r.X + 1
+	if r.W < 10 {
+		x = r.X
+	}
+	applyLabel, applyHint := "Format", "Format current document · one undo step (a)"
+	if p.ApplyWhenReady && p.StaticBuffer == nil {
+		applyLabel = "Formatting…"
+	}
 	if p.StaticBuffer != nil {
-		applyLabel, applyHint = "Refresh", "Run explanation command on current source / check AI result"
+		applyLabel, applyHint = "Refresh", "Run explanation command on current source / check AI result (a)"
+		if p.ApplyWhenReady || p.Outcome.result.Pending {
+			applyLabel = "Working…"
+		}
 	}
-	for _, action := range []struct{ label, id, hint string }{
-		{applyLabel, "plugins.previewApply", applyHint},
-		{"Source/Read", "plugins.previewToggle", "Toggle preview Markdown source and reading view"},
-		{"Close", "plugins.previewClose", "Close right preview"},
-	} {
-		width := text.Width(action.label, 4) + 2
-		reserve := 0
-		if action.id != "plugins.previewClose" {
-			reserve = text.Width("Close", 4) + 3
+	toggleLabel := "Source"
+	if !p.Reading {
+		toggleLabel = "Read"
+	}
+	hasConfig := a.pluginPreviewHasSettings()
+	closeLabel := "Close"
+	if r.W >= 54 || (!hasConfig && r.W >= 38) {
+		closeLabel = a.actionLabel("plugins.previewClose", "Close", false)
+	}
+	closeW := text.Width(closeLabel, 4) + 2
+	compactCopy := r.W < 40 || (hasConfig && r.W < 50)
+	compactConfig := r.W < 50
+	type splitAction struct {
+		label, plain, id, hint string
+		active, compactOnly    bool
+	}
+	actions := []splitAction{
+		{a.actionLabel("plugins.previewApply", applyLabel, false), applyLabel, "plugins.previewApply", applyHint, false, false},
+		{a.actionLabel("plugins.previewToggle", toggleLabel, false), toggleLabel, "plugins.previewToggle", "Toggle preview Markdown source and reading view (v)", !p.Reading, false},
+		{a.actionLabel("plugins.previewCopy", "Copy", compactCopy), "Copy", "plugins.previewCopy", "Copy preview text to clipboard (c)", false, compactCopy},
+	}
+	if hasConfig {
+		actions = append(actions, splitAction{
+			a.actionLabel("plugins.previewConfigure", "Config", compactConfig), "Config", "plugins.previewConfigure", "Configure plugin settings (g)", false, compactConfig,
+		})
+	}
+	for _, act := range actions {
+		chosen := act.label
+		w := text.Width(chosen, 4) + 2
+		if x+w+closeW+1 > r.X+r.W && act.plain != "" && !act.compactOnly {
+			chosen = act.plain
+			w = text.Width(chosen, 4) + 2
 		}
-		if x+width+reserve <= r.X+r.W {
-			x += a.drawButton(x, 3, action.label, action.id, action.hint, false) + 1
+		if x+w+closeW+1 > r.X+r.W {
+			chosen = a.actionLabel(act.id, act.plain, true)
+			w = text.Width(chosen, 4) + 2
 		}
+		if chosen != "" && x+w+closeW+1 <= r.X+r.W {
+			x += a.drawButton(x, 3, chosen, act.id, act.hint, act.active) + 1
+		}
+	}
+	if x+closeW <= r.X+r.W {
+		closeX := x
+		if r.X+r.W-1-closeW >= x {
+			closeX = r.X + r.W - 1 - closeW
+		}
+		a.drawButton(closeX, 3, closeLabel, "plugins.previewClose", "Close right preview (Esc)", false)
 	}
 	if p.Reading {
 		a.prepareMarkdownLayout(p, max(1, r.W-3))
@@ -334,6 +433,10 @@ func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {
 		a.applyPluginSplit()
 	case "v":
 		a.togglePluginSplitMode()
+	case "c":
+		a.copyPluginSplit()
+	case "g":
+		a.configurePluginSplit()
 	case "escape", "ctrl+w":
 		a.closePluginSplit()
 	case "up":

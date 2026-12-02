@@ -217,6 +217,8 @@ func (a *App) drawStatus(width, y int) {
 		focus = "EXPLORER"
 	case "filter":
 		focus = "FILE FILTER"
+	case "pluginFilter":
+		focus = "PLUGIN FILTER"
 	}
 	left := "git: " + branch + "   " + focus
 	if a.zen {
@@ -262,10 +264,12 @@ func (a *App) drawStatus(width, y int) {
 	if badgeW > 0 && badgeX+badgeW < rightX-1 {
 		badgeStyle := style.Foreground(a.colors.muted)
 		if failed {
-			badgeStyle = badgeStyle.Foreground(a.colors.danger)
+			badgeStyle = badgeStyle.Foreground(a.colors.danger).Bold(true)
+		} else if a.readyPluginCount() > 0 {
+			badgeStyle = badgeStyle.Foreground(a.colors.success)
 		}
 		a.put(badgeX, y, badgeW, badge, badgeStyle)
-		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugin health; click to manage"})
+		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
 	}
 	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < rightX-2 {
