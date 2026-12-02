@@ -15,7 +15,7 @@ import (
 	"sunbook/internal/text"
 )
 
-func screenRowText(a *App, y, x0, x1 int) string {
+func lspScreenRowText(a *App, y, x0, x1 int) string {
 	var sb strings.Builder
 	for x := x0; x < x1; x++ {
 		ch, _, _ := a.screen.Get(x, y)
@@ -64,8 +64,8 @@ func TestInlineVirtualDiagnosticsRenderTruncateToggleAndTheme(t *testing.T) {
 	}
 	a.draw()
 	r := a.rects[0]
-	row0 := screenRowText(a, r.Y, r.X, r.X+r.W)
-	row1 := screenRowText(a, r.Y+1, r.X, r.X+r.W)
+	row0 := lspScreenRowText(a, r.Y, r.X, r.X+r.W)
+	row1 := lspScreenRowText(a, r.Y+1, r.X, r.X+r.W)
 	if !strings.Contains(row0, "undefined: alpha") || strings.Contains(row0, "unused warning") || strings.Contains(row0, "second detail") {
 		t.Fatalf("unexpected row 0 inline diagnostic: %q", row0)
 	}
@@ -76,8 +76,8 @@ func TestInlineVirtualDiagnosticsRenderTruncateToggleAndTheme(t *testing.T) {
 	// Move cursor to row 1: warning renders truncated with ellipsis inside viewport.
 	a.view().Set(d.Buffer.LineStart(1), false)
 	a.draw()
-	row0 = screenRowText(a, r.Y, r.X, r.X+r.W)
-	row1 = screenRowText(a, r.Y+1, r.X, r.X+r.W)
+	row0 = lspScreenRowText(a, r.Y, r.X, r.X+r.W)
+	row1 = lspScreenRowText(a, r.Y+1, r.X, r.X+r.W)
 	if strings.Contains(row0, "undefined: alpha") {
 		t.Fatalf("row 0 still showed inline diagnostic after cursor moved: %q", row0)
 	}
@@ -88,7 +88,7 @@ func TestInlineVirtualDiagnosticsRenderTruncateToggleAndTheme(t *testing.T) {
 	// Move cursor to row 2 (long code line): not enough space, cleanly skipped.
 	a.view().Set(d.Buffer.LineStart(2), false)
 	a.draw()
-	row2 := screenRowText(a, r.Y+2, r.X, r.X+r.W)
+	row2 := lspScreenRowText(a, r.Y+2, r.X, r.X+r.W)
 	if strings.Contains(row2, "should skip") {
 		t.Fatalf("cramped row 2 should skip inline diagnostic: %q", row2)
 	}
@@ -100,7 +100,7 @@ func TestInlineVirtualDiagnosticsRenderTruncateToggleAndTheme(t *testing.T) {
 		t.Fatal("view.inlineDiagnostics did not toggle off")
 	}
 	a.draw()
-	if got := screenRowText(a, r.Y, r.X, r.X+r.W); strings.Contains(got, "undefined: alpha") {
+	if got := lspScreenRowText(a, r.Y, r.X, r.X+r.W); strings.Contains(got, "undefined: alpha") {
 		t.Fatalf("inline diagnostic still rendered when disabled: %q", got)
 	}
 	a.execute("view.inlineDiagnostics")
@@ -111,7 +111,7 @@ func TestInlineVirtualDiagnosticsRenderTruncateToggleAndTheme(t *testing.T) {
 	// Word-wrap mode also renders inline diagnostic on cursor line.
 	a.cfg.WordWrap = "on"
 	a.draw()
-	if got := screenRowText(a, r.Y, r.X, r.X+r.W); !strings.Contains(got, "undefined: alpha") {
+	if got := lspScreenRowText(a, r.Y, r.X, r.X+r.W); !strings.Contains(got, "undefined: alpha") {
 		t.Fatalf("inline diagnostic missing in word-wrap mode: %q", got)
 	}
 	a.cfg.WordWrap = "off"
@@ -296,13 +296,13 @@ func TestCursorAnchoredMarkdownHoverFloatAndDismissal(t *testing.T) {
 	if cy >= hr.Y && cy < hr.Y+hr.H {
 		t.Fatalf("hover card %+v should not cover cursor row %d", hr, cy)
 	}
-	topBorder := screenRowText(a, hr.Y, hr.X, hr.X+hr.W)
+	topBorder := lspScreenRowText(a, hr.Y, hr.X, hr.X+hr.W)
 	if !strings.HasPrefix(topBorder, "╭") || !strings.HasSuffix(topBorder, "╮") || !strings.Contains(topBorder, "Hover") {
 		t.Fatalf("unexpected hover card top border: %q", topBorder)
 	}
 	var cardText strings.Builder
 	for y := hr.Y + 1; y < hr.Y+hr.H-1; y++ {
-		cardText.WriteString(screenRowText(a, y, hr.X+1, hr.X+hr.W-1))
+		cardText.WriteString(lspScreenRowText(a, y, hr.X+1, hr.X+hr.W-1))
 		cardText.WriteByte('\n')
 	}
 	rendered := cardText.String()
@@ -366,7 +366,7 @@ func TestSignatureHelpFloatingBarOverloadsAndAutoTrigger(t *testing.T) {
 	if sr.Y != cy-1 || sr.H != 1 {
 		t.Fatalf("signature bar rect = %+v, want Y=%d H=1", sr, cy-1)
 	}
-	barText := screenRowText(a, sr.Y, sr.X, sr.X+sr.W)
+	barText := lspScreenRowText(a, sr.Y, sr.X, sr.X+sr.W)
 	if !strings.Contains(barText, "1/2") || !strings.Contains(barText, "Fprintf(w io.Writer, format string, a ...any)") {
 		t.Fatalf("unexpected signature bar text: %q", barText)
 	}
@@ -383,7 +383,7 @@ func TestSignatureHelpFloatingBarOverloadsAndAutoTrigger(t *testing.T) {
 	// Ctrl+Down switches overload signature 1/2 -> 2/2.
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
 	a.draw()
-	barText2 := screenRowText(a, sr.Y, sr.X, a.sigFloat.Rect.X+a.sigFloat.Rect.W)
+	barText2 := lspScreenRowText(a, sr.Y, sr.X, a.sigFloat.Rect.X+a.sigFloat.Rect.W)
 	if !strings.Contains(barText2, "2/2") || !strings.Contains(barText2, "FprintfAlt") {
 		t.Fatalf("overload switch failed: %q", barText2)
 	}

@@ -37,6 +37,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 			add(t)
 		}
 	}
+	add(a.nextGitUXWake(now))
 	if a.repaint {
 		add(maxTime(now, a.lastDraw.Add(frameInterval)))
 	}
@@ -69,6 +70,7 @@ func (a *App) runScheduled(now time.Time) {
 		a.refreshGit()
 	}
 	a.flushHighlights()
+	a.runScheduledGitUX(now)
 	a.flushMaintenance(now)
 	if !a.searchDue.IsZero() && !now.Before(a.searchDue) {
 		a.startWorkspaceSearch()

@@ -111,18 +111,20 @@ func (a *App) inlineDiagnosticStyle(lineStyle tcell.Style, severity int) tcell.S
 }
 
 // drawInlineDiagnostic renders the highest-severity diagnostic on the cursor line
-// as muted/severity-colored virtual text after the line contents.
-func (a *App) drawInlineDiagnostic(r rect, y, gutter, lineCols, left, textRight int, lineStyle tcell.Style, diags *diagnosticCache, row int) {
+// as muted/severity-colored virtual text after the line contents. It reports
+// whether virtual diagnostic text was drawn so other end-of-line annotations
+// (such as inline Git blame) avoid overlapping it.
+func (a *App) drawInlineDiagnostic(r rect, y, gutter, lineCols, left, textRight int, lineStyle tcell.Style, diags *diagnosticCache, row int) bool {
 	if !a.inlineDiagnosticsEnabled() || diags == nil {
-		return
+		return false
 	}
 	diag, ok := diags.highestForRow(row)
 	if !ok {
-		return
+		return false
 	}
 	msg := sanitizeInlineDiagnostic(diag.Message)
 	if msg == "" {
-		return
+		return false
 	}
 	endX := r.X + gutter + lineCols - left
 	if endX < r.X+gutter {
@@ -131,10 +133,11 @@ func (a *App) drawInlineDiagnostic(r rect, y, gutter, lineCols, left, textRight 
 	vx := endX + 2
 	avail := textRight - vx
 	if avail < minInlineDiagnosticWidth {
-		return
+		return false
 	}
 	label := fitLabel(a.inlineDiagnosticPrefix(diag.Severity)+msg, avail)
 	a.put(vx, y, avail, label, a.inlineDiagnosticStyle(lineStyle, diag.Severity))
+	return true
 }
 
 func (a *App) clearLSPFloats() {
@@ -317,8 +320,14 @@ func (a *App) drawHoverFloat() {
 	contentH := min(len(h.Lines), maxContentH)
 	boxH := contentH + 2
 
-	spaceAbove := max(0, cy-1)
-	spaceBelow := max(0, (sh-2)-(cy+1))
+	topBound := 1
+	bottomBound := sh - 2
+	if a.zen {
+		topBound = 0
+		bottomBound = sh - 1
+	}
+	spaceAbove := max(0, cy-topBound)
+	spaceBelow := max(0, bottomBound-(cy+1))
 	preferBelow := a.sigFloat != nil
 	var y int
 	switch {
@@ -339,9 +348,9 @@ func (a *App) drawHoverFloat() {
 		contentH = boxH - 2
 		y = cy + 1
 	default:
-		boxH = min(boxH, max(3, sh-3))
+		boxH = min(boxH, max(3, bottomBound-topBound))
 		contentH = max(1, boxH-2)
-		y = max(1, min(cy+1, sh-2-boxH))
+		y = max(topBound, min(cy+1, bottomBound-boxH))
 	}
 	x := max(1, min(cx, w-boxW-1))
 	h.Rect = rect{X: x, Y: y, W: boxW, H: boxH}
@@ -349,7 +358,7 @@ func (a *App) drawHoverFloat() {
 	h.Top = max(0, min(h.Top, max(0, len(h.Lines)-contentH)))
 
 	// Soft shadow, card fill, and rounded border.
-	if x+1+boxW <= w && y+1+boxH <= sh-1 {
+	if !a.usesTerminalPalette() && x+1+boxW <= w && y+1+boxH <= sh-1 {
 		a.fill(rect{x + 1, y + 1, boxW, boxH}, a.base.Background(a.colors.shadow))
 	}
 	a.fill(h.Rect, a.chrome)
@@ -598,9 +607,15 @@ func (a *App) drawSignatureFloat() {
 	// Bar layout: "▎ " + prefix + label + " "
 	barW := min(maxBarW, 2+prefixW+labelW+1)
 	x := max(1, min(cx, w-barW-1))
+	topBound := 1
+	maxY := sh - 3
+	if a.zen {
+		topBound = 0
+		maxY = sh - 2
+	}
 	y := cy - 1
-	if y < 1 {
-		y = min(sh-3, cy+1)
+	if y < topBound {
+		y = min(maxY, cy+1)
 	}
 	s.Rect = rect{X: x, Y: y, W: barW, H: 1}
 

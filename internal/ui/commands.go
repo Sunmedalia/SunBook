@@ -90,6 +90,7 @@ func (a *App) registerCommands() {
 		{"view.inlineDiagnostics", "View: Toggle Inline Diagnostics", "", a.toggleInlineDiagnostics},
 		{"view.fold", "View: Toggle Fold at Cursor", "ctrl+shift+[", a.toggleFold},
 		{"view.unfoldAll", "View: Unfold All", "ctrl+shift+]", a.unfoldAll},
+		{"view.zen", "View: Toggle Zen Mode", "ctrl+k z", a.toggleZenMode},
 		{"view.theme", "Preferences: Color Theme…", "ctrl+k ctrl+t", a.chooseTheme},
 		{"view.explorer", "View: Explorer", "ctrl+shift+e", func() { a.showSidebar("Explorer") }},
 		{"activity.explorer", "Activity: Toggle Explorer", "", func() { a.toggleSidebarView("Explorer") }},
@@ -178,6 +179,9 @@ func (a *App) registerCommands() {
 				a.focus = "gitLog"
 			}
 		}},
+		{"git.nextChange", "Git: Next Change", "alt+]", func() { a.navigateGitChange(1) }},
+		{"git.prevChange", "Git: Previous Change", "alt+[", func() { a.navigateGitChange(-1) }},
+		{"git.blame", "Git: Toggle Inline Blame", "", a.toggleGitBlame},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {

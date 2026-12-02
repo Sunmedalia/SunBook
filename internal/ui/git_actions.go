@@ -40,6 +40,7 @@ func (a *App) refreshGit() {
 			if err != nil {
 				a.gitError = err.Error()
 				a.git = gitservice.Status{}
+				a.onGitStatusUpdated(true)
 				return
 			}
 			oldPath := ""
@@ -71,6 +72,7 @@ func (a *App) refreshGit() {
 				a.gitGroupFocus = ""
 			}
 			a.gitTop = max(0, min(a.gitTop, max(0, len(a.gitRows())-1)))
+			a.onGitStatusUpdated(headChanged)
 			if headChanged || !a.gitLogReading && (!a.gitLogLoaded || time.Since(a.gitLogRefreshed) >= time.Minute) {
 				a.refreshGitLog()
 			}

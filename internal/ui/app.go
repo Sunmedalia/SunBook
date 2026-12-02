@@ -90,6 +90,7 @@ type docSyntaxState struct {
 	pendingEdits []gotreesitter.InputEdit
 	needsFull    bool
 	folds        []syntax.FoldRange
+	lastSymbols  []syntax.SymbolCrumb
 	closed       bool
 }
 type completionState struct {
@@ -129,6 +130,7 @@ type App struct {
 	active                                                int
 	split                                                 bool
 	splitRatio                                            float64
+	zen, zenSavedSidebar, zenSavedPanel                   bool
 	sidebar                                               bool
 	sidebarView                                           string
 	activityRect                                          rect
@@ -219,6 +221,7 @@ type App struct {
 	gitLogReading, gitLogLoaded, gitLogExpanded           bool
 	gitLogRefreshed                                       time.Time
 	gitChangesRect, gitLogRect, gitLogHeader              rect
+	gitUX                                                 *gitUXState
 	term                                                  *terminal.Session
 	termOffset                                            int
 	termExited                                            bool
@@ -488,6 +491,7 @@ func (a *App) activate(d *editor.Document) {
 	a.views[a.active] = v
 	a.focus = "editor"
 	a.completion = nil
+	a.onGitDocumentActivated(d)
 }
 func (a *App) open(path string) error {
 	return a.openFile(path, false)
@@ -585,6 +589,7 @@ func (a *App) changed(d *editor.Document) {
 		}
 	}
 	a.scheduleHighlight(d)
+	a.onGitDocumentChanged(d)
 	a.completion = nil
 	if a.focus == "editor" {
 		a.completionDue = time.Now().Add(450 * time.Millisecond)
@@ -719,6 +724,7 @@ func (a *App) saved(d *editor.Document) {
 		a.startLanguage(d)
 	}
 	a.scanTree()
+	a.onGitDocumentSaved(d)
 	a.refreshGit()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
@@ -821,6 +827,7 @@ func (a *App) closeDocument(d *editor.Document) {
 		delete(a.maintenanceDue, d)
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
+		a.onGitDocumentClosed(d)
 		for i := range a.viewCache {
 			delete(a.viewCache[i], d)
 		}
@@ -933,6 +940,7 @@ func (a *App) switchWorkspace() {
 			a.gitLogLoaded = false
 			a.gitLogRefreshed = zeroTime
 			a.gitLogExpanded = false
+			a.resetGitUX()
 			if a.treeIndexCancel != nil {
 				a.treeIndexCancel()
 			}
@@ -983,8 +991,8 @@ func (a *App) status() string {
 		mode += " · LSP unavailable"
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.cfg.TabSize))
-	if len(v.Selections) > 1 {
-		position += fmt.Sprintf(" · %d cursors", len(v.Selections))
+	if summary := selectionStatusSummary(v); summary != "" {
+		position += " · " + summary
 	}
 	_, language := config.Language(v.Doc.Path)
 	if language == "" {

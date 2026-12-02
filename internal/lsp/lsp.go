@@ -59,6 +59,7 @@ type Location struct {
 }
 type Completion struct {
 	Label            string `json:"label"`
+	Kind             int    `json:"kind,omitempty"`
 	Detail           string `json:"detail"`
 	InsertText       string `json:"insertText"`
 	InsertTextFormat int    `json:"insertTextFormat"`
