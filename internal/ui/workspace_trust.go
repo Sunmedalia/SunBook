@@ -78,10 +78,10 @@ func appendTrustedPath(list []string, dir string) ([]string, bool) {
 	return filtered, true
 }
 
-func (a *App) trustFolder(dir string) {
+func (a *App) trustFolder(dir string) error {
 	dir = canonicalFolderPath(dir)
 	if dir == "" {
-		return
+		return nil
 	}
 	a.sessionTrusted, _ = appendTrustedPath(a.sessionTrusted, dir)
 	updated, changed := appendTrustedPath(a.cfg.TrustedFolders, dir)
@@ -89,22 +89,24 @@ func (a *App) trustFolder(dir string) {
 		a.cfg.TrustedFolders = updated
 		if a.cfg.FilePath != "" {
 			if err := config.SaveTrustedFolders(a.cfg.FilePath, a.cfg.TrustedFolders); err != nil {
-				a.notify("Trusted for this session (could not save: " + err.Error() + ")")
+				return err
 			}
 		}
 	}
+	return nil
 }
 
-func (a *App) revokeTrustedFolder(target string) {
+func (a *App) revokeTrustedFolder(target string) error {
 	target = canonicalFolderPath(target)
 	if target == "" {
-		return
+		return nil
 	}
 	filter := func(in []string) ([]string, bool) {
 		out := make([]string, 0, len(in))
 		removed := false
 		for _, p := range in {
-			if canonicalFolderPath(p) == target {
+			canon := canonicalFolderPath(p)
+			if canon == target || isPathWithin(target, canon) {
 				removed = true
 				continue
 			}
@@ -114,22 +116,25 @@ func (a *App) revokeTrustedFolder(target string) {
 	}
 	a.sessionTrusted, _ = filter(a.sessionTrusted)
 	nextCfg, changed := filter(a.cfg.TrustedFolders)
+	var saveErr error
 	if changed {
 		a.cfg.TrustedFolders = nextCfg
 		if a.cfg.FilePath != "" {
-			if err := config.SaveTrustedFolders(a.cfg.FilePath, a.cfg.TrustedFolders); err != nil {
-				a.notify("Trust removed for session (could not save: " + err.Error() + ")")
-			}
+			saveErr = config.SaveTrustedFolders(a.cfg.FilePath, a.cfg.TrustedFolders)
 		}
 	}
 	if !a.isFolderTrusted(a.root) && !a.readOnly {
 		a.setReadOnly(true)
 	}
+	return saveErr
 }
+
+const gitReadOnlyDisabledMessage = "Git is disabled in Read-Only mode · trust folder to enable"
 
 func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
 	if ro {
+		a.replaceSeq++
 		a.languageSeq++
 		for _, c := range a.clients {
 			go c.Close()
@@ -138,8 +143,32 @@ func (a *App) setReadOnly(ro bool) {
 		a.starting = map[string]bool{}
 		a.serverErrors = map[string]string{}
 		a.opened = map[*editor.Document]*lsp.Client{}
+		a.diagnostics = map[string]lsp.Diagnostics{}
+		a.diagnosticCache = nil
+		a.cancelCompletion()
+		a.clearLSPFloats()
+		a.cancelLSPNavigation()
 		a.completion = nil
 		a.completionDue = zeroTime
+		a.gitSeq++
+		a.git = gitservice.Status{}
+		a.gitError = gitReadOnlyDisabledMessage
+		a.gitReading = false
+		a.gitViewSeq++
+		a.comparison = nil
+		a.gitLogSeq++
+		a.gitLog = nil
+		a.gitLogReading = false
+		a.gitLogLoaded = false
+		a.gitLogError = ""
+		a.resetGitUX()
+		if a.focus == "gitMessage" {
+			a.focus = "git"
+		} else if a.focus == "diff" {
+			a.focus = "editor"
+		}
+	} else if a.gitError == gitReadOnlyDisabledMessage {
+		a.gitError = ""
 	}
 	a.updateWindowTitle()
 	a.invalidate()
@@ -178,7 +207,7 @@ func readOnlyBlockedCommand(id string) bool {
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
 		"git.branches", "git.stash", "git.more",
-		"plugins.previewApply", "plugins.reviewEdits":
+		"plugins.reviewEdits":
 		return true
 	}
 	return false
@@ -216,7 +245,10 @@ func (a *App) manageTrustedFolders() {
 			Action: func() {
 				a.choose("Remove trust for "+filepath.Base(canon)+"?", []item{
 					{Label: "Remove trust", Detail: canon, Action: func() {
-						a.revokeTrustedFolder(canon)
+						if err := a.revokeTrustedFolder(canon); err != nil {
+							a.notify("Removed trust for " + filepath.Base(canon) + " (session only: " + err.Error() + ")")
+							return
+						}
 						a.notify("Removed trust for " + filepath.Base(canon))
 					}},
 					{Label: "Cancel"},
@@ -291,10 +323,15 @@ func (a *App) promptTrustFolder(dir string, current bool) {
 			Detail: "Trust folder & subfolders · full editing, LSP, Git",
 			Action: func() {
 				if current {
-					a.trustFolder(dir)
+					saveErr := a.trustFolder(dir)
 					a.setReadOnly(false)
+					a.refreshGit()
 					for _, d := range a.docs {
 						a.startLanguage(d)
+					}
+					if saveErr != nil {
+						a.notify("Trusted " + name + " for this session (could not save config: " + saveErr.Error() + ")")
+						return
 					}
 					a.notify("Trusted " + name + " · Edit mode enabled")
 					return
@@ -326,8 +363,8 @@ func (a *App) promptTrustFolder(dir string, current bool) {
 		Body: []string{
 			dir,
 			"Do you trust this folder and its subfolders?",
-			"Trust & Edit: enables editing, saving, Git changes, and language servers.",
-			"Read-Only: browse and view files safely without modifying files.",
+			"Trust & Edit: enables editing, saving, Git, and language servers.",
+			"Read-Only: view files safely; skips Git and LSP and blocks file edits.",
 		},
 		Items: items,
 		Hint:  "↑/↓ choose · Enter accepts · Esc cancels",
@@ -342,20 +379,22 @@ func (a *App) confirmAndSwitchWorkspace(path string, readOnly, recordTrust bool)
 			a.confirmDocument(a.docs[i], func() { next(i + 1) })
 			return
 		}
+		var saveErr error
 		if recordTrust {
-			a.trustFolder(path)
+			saveErr = a.trustFolder(path)
 		}
-		a.applySwitchWorkspace(path, readOnly)
+		a.applySwitchWorkspace(path, readOnly, saveErr)
 	}
 	next(0)
 }
 
-func (a *App) applySwitchWorkspace(path string, readOnly bool) {
+func (a *App) applySwitchWorkspace(path string, readOnly bool, trustSaveErr error) {
 	_ = a.saveSession()
 	for _, c := range a.clients {
 		go c.Close()
 	}
 	a.languageSeq++
+	a.replaceSeq++
 	a.lastPluginResult = nil
 	a.markdownPreview = nil
 	a.clients = map[string]*lsp.Client{}
@@ -450,6 +489,8 @@ func (a *App) applySwitchWorkspace(path string, readOnly bool) {
 	a.refreshGit()
 	if readOnly {
 		a.notify("Opened folder " + filepath.Base(path) + " (Read-Only · click READ-ONLY to trust)")
+	} else if trustSaveErr != nil {
+		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode · session trust only: " + trustSaveErr.Error() + ")")
 	} else {
 		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode)")
 	}

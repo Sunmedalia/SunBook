@@ -65,7 +65,8 @@ func sameSlice[T comparable](a, b []T) bool {
 }
 
 func Run(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-C", dir}, args...)...)
+	prefix := []string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", dir}
+	cmd := exec.CommandContext(ctx, "git", append(prefix, args...)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git: %s (%w)", strings.TrimSpace(string(out)), err)

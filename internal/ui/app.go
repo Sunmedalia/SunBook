@@ -312,7 +312,10 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, root: root, sessionTrusted: []string{root}, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	if !a.isFolderTrusted(root) {
+		a.sessionTrusted = []string{canonicalFolderPath(root)}
+	}
 	for i := range a.viewCache {
 		a.viewCache[i] = map[*editor.Document]*editor.View{}
 	}
@@ -805,6 +808,25 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 func (a *App) confirmDocument(d *editor.Document, done func()) {
 	if !d.Dirty() {
 		done()
+		return
+	}
+	if a.readOnly {
+		a.choose("Discard unsaved changes to "+d.Name()+"? (Read-Only)", []item{
+			{Label: "Discard", Detail: "continue without saving", Action: done},
+			{Label: "Trust & Save", Detail: "trust folder, save file, and continue", Action: func() {
+				saveErr := a.trustFolder(a.root)
+				a.setReadOnly(false)
+				a.refreshGit()
+				for _, doc := range a.docs {
+					a.startLanguage(doc)
+				}
+				if saveErr != nil {
+					a.notify("Trusted for this session (could not save config: " + saveErr.Error() + ")")
+				}
+				a.save(d, done)
+			}},
+			{Label: "Cancel"},
+		})
 		return
 	}
 	a.choose("Save changes to "+d.Name()+"?", []item{{Label: "Save", Action: func() { a.save(d, done) }}, {Label: "Discard", Action: done}, {Label: "Cancel"}})

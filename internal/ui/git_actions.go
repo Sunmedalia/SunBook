@@ -10,6 +10,14 @@ import (
 )
 
 func (a *App) refreshGit() {
+	if a.readOnly {
+		a.gitSeq++
+		a.git = gitservice.Status{}
+		a.gitError = gitReadOnlyDisabledMessage
+		a.gitReading = false
+		a.resetGitUX()
+		return
+	}
 	if a.gitBusy || a.gitReading {
 		return
 	}
@@ -22,7 +30,7 @@ func (a *App) refreshGit() {
 		defer cancel()
 		status, err := gitservice.ReadStatus(ctx, root)
 		a.postQuiet(func() {
-			if seq != a.gitSeq || a.root != root {
+			if seq != a.gitSeq || a.root != root || a.readOnly {
 				return
 			}
 			a.gitReading = false
@@ -251,6 +259,9 @@ func (a *App) focusGitMessage() {
 	a.gitMessageCursor = len(a.gitMessage)
 }
 func (a *App) commit() {
+	if a.requireWritable() {
+		return
+	}
 	staged, _, conflicts := a.gitCounts()
 	if a.gitBusy {
 		a.notify("Git operation in progress")

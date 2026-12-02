@@ -552,12 +552,14 @@ func (a *App) updateOpenModal(m *modal) {
 			if leaf != "" {
 				m.Empty = "No matching folders"
 			}
+		} else if a.readOnly && leaf != "" {
+			m.Empty = "No matching files (Read-Only)"
 		}
 		if s.Loading {
 			m.Empty = "Reading folder…"
 		} else if s.Error != "" {
 			m.Empty = s.Error
-		} else if !s.FolderOnly && len(m.Visible) == 0 && leaf != "" {
+		} else if !s.FolderOnly && !a.readOnly && len(m.Visible) == 0 && leaf != "" {
 			m.Visible = []item{{Label: "New file: " + leaf, Detail: "unsaved buffer", Path: expanded}}
 		}
 	}
@@ -656,15 +658,18 @@ func (a *App) acceptOpen(m *modal, split bool) {
 	if s.FolderOnly {
 		trimmed := strings.TrimSpace(m.Input)
 		target := ""
-		if m.Selected >= 0 && m.Selected < len(m.Visible) && m.Visible[m.Selected].Dir {
+		if !s.Loading && m.Selected >= 0 && m.Selected < len(m.Visible) && m.Visible[m.Selected].Dir {
 			target = m.Visible[m.Selected].Path
 		}
 		if trimmed != "" {
 			literal := openPath(s.Dir, trimmed)
-			if st, e := os.Stat(literal); e == nil && st.IsDir() {
-				target = literal
-			} else if target == "" {
-				target = literal
+			explicitDir := hasTrailingPathSeparator(trimmed) || trimmed == ".." || trimmed == "." || trimmed == "~"
+			if target == "" || explicitDir {
+				if st, e := os.Stat(literal); e == nil && st.IsDir() {
+					target = literal
+				} else if target == "" {
+					target = literal
+				}
 			}
 		} else if target == "" {
 			target = s.ReadDir
@@ -685,13 +690,15 @@ func (a *App) acceptOpen(m *modal, split bool) {
 	if path != "" && (m.Input == path || m.Input == filepath.Base(path) || m.Input == rel) {
 		line, col = 0, 0
 	}
-	literal := openPath(s.Dir, strings.TrimSpace(m.Input))
-	if st, e := os.Stat(literal); m.Input != "" && e == nil {
-		if st.IsDir() && split && !s.Quick {
-			a.openFolderFromModal(m, literal)
-			return
-		}
-		if !st.IsDir() {
+	trimmedInput := strings.TrimSpace(m.Input)
+	literal := openPath(s.Dir, trimmedInput)
+	if st, e := os.Stat(literal); trimmedInput != "" && e == nil {
+		if st.IsDir() {
+			if split && !s.Quick && (path == "" || s.Loading || hasTrailingPathSeparator(trimmedInput)) {
+				a.openFolderFromModal(m, literal)
+				return
+			}
+		} else if path == "" || s.Loading || m.Selected == 0 || path == literal {
 			path = literal
 			line, col = 0, 0
 		}
@@ -737,7 +744,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		m.Hint = "Parent path is not a folder"
 		return
 	}
-	if s.Quick {
+	if s.Quick || a.readOnly {
 		if _, err := os.Stat(path); err != nil {
 			openBuffer := false
 			for _, d := range a.docs {
@@ -747,7 +754,11 @@ func (a *App) acceptOpen(m *modal, split bool) {
 				}
 			}
 			if !openBuffer {
-				m.Hint = err.Error()
+				if !s.Quick && a.readOnly && os.IsNotExist(err) {
+					m.Hint = "Read-Only mode · cannot create new file"
+				} else {
+					m.Hint = err.Error()
+				}
 				return
 			}
 		}

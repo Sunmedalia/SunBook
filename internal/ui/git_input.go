@@ -27,6 +27,9 @@ func (a *App) insertGitInput(s string) {
 	s = normalizeGitMessage(s)
 	value, cursor := &a.gitMessage, &a.gitMessageCursor
 	filter := a.focus == "gitFilter"
+	if !filter && a.requireWritable() {
+		return
+	}
 	if filter {
 		s = strings.ReplaceAll(s, "\n", " ")
 		value, cursor = &a.gitFilter, &a.gitFilterCursor
@@ -42,6 +45,11 @@ func (a *App) insertGitInput(s string) {
 }
 func (a *App) gitInputKey(e *tcell.EventKey, name string) {
 	filter := a.focus == "gitFilter"
+	if !filter && a.readOnly && name != "escape" && name != "ctrl+q" {
+		a.focus = "git"
+		a.requireWritable()
+		return
+	}
 	value, cursor := &a.gitMessage, &a.gitMessageCursor
 	if filter {
 		value, cursor = &a.gitFilter, &a.gitFilterCursor

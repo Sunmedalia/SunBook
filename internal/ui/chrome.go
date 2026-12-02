@@ -222,22 +222,25 @@ func (a *App) drawStatus(width, y int) {
 	if a.zen {
 		left += "   ZEN"
 	}
-	a.put(1, y, max(0, rightX-3), fitLabel(left, rightX-3), style.Foreground(a.colors.muted))
-	a.put(rightX, y, width-rightX-1, right, style)
-	if a.git.Root != "" && rightX > 8 {
-		branchWidth := min(text.Width("git: "+branch, 4), rightX-3)
-		a.buttons = append(a.buttons, button{rect: rect{1, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
-	}
-	badgeX := 1 + text.Width(left, 4) + 2
+	leftX := 1
 	if a.readOnly {
 		roLabel := "READ-ONLY"
 		roW := text.Width(roLabel, 4)
-		if badgeX+roW < rightX-1 {
-			a.put(badgeX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
-			badgeX += roW + 2
+		if leftX+roW < rightX-1 {
+			a.put(leftX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
+			leftX += roW + 2
 		}
 	}
+	leftAvail := max(0, rightX-leftX-2)
+	leftShown := fitLabel(left, leftAvail)
+	a.put(leftX, y, leftAvail, leftShown, style.Foreground(a.colors.muted))
+	a.put(rightX, y, width-rightX-1, right, style)
+	if a.git.Root != "" && leftAvail > 6 {
+		branchWidth := min(text.Width("git: "+branch, 4), leftAvail)
+		a.buttons = append(a.buttons, button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
+	}
+	badgeX := leftX + text.Width(leftShown, 4) + 2
 	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
 		errPart, warnPart := "", ""
 		errW, warnW, gapW := 0, 0, 0

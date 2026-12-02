@@ -9,7 +9,7 @@ import (
 func (a *App) buttonEnabled(id string) bool {
 	if id == "plugins.previewApply" {
 		p := a.pluginPreview()
-		return p != nil && !p.ApplyWhenReady
+		return p != nil && !p.ApplyWhenReady && (!a.readOnly || p.StaticBuffer != nil)
 	}
 	if id == "plugins.previewToggle" || id == "plugins.previewClose" {
 		return a.pluginPreview() != nil

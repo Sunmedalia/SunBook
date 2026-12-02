@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,10 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/plugin"
+	"sunbook/internal/text"
 )
 
 func testAppAt(t *testing.T, root, cfgPath string) (*App, vt.MockTerm) {
@@ -230,7 +235,6 @@ func TestWorkspaceTrustInheritanceAcrossSubfoldersAndRePromptForNewSibling(t *te
 	if a.view().Doc.Buffer.String() != "Z" {
 		t.Fatalf("editing failed after trusting folder: %q", a.view().Doc.Buffer.String())
 	}
-	a.view().Doc.Buffer = a.view().Doc.Buffer // discard dirty before switch
 	a.view().Undo(false)
 
 	// 4. After trusting projB, subB, deepB, and projB itself NEVER prompt again!
@@ -469,5 +473,328 @@ func TestOpenNavigationLayoutBoundsAndSymlinkEscapePrevented(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestRevokeSavedParentTrustWhenStartedInSubfolder(t *testing.T) {
+	parent := t.TempDir()
+	subA := filepath.Join(parent, "subA")
+	subB := filepath.Join(parent, "subB")
+	writeOpenFixture(t, filepath.Join(subA, "a.txt"), "a\n")
+	writeOpenFixture(t, filepath.Join(subB, "b.txt"), "b\n")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := config.SaveTrustedFolders(cfgPath, []string{canonicalFolderPath(parent)}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := testAppAt(t, subA, cfgPath)
+	if len(a.sessionTrusted) != 0 {
+		t.Fatalf("expected startup inside saved trusted parent to skip sessionTrusted, got %v", a.sessionTrusted)
+	}
+	// Even if a descendant was also recorded in sessionTrusted, revoking parent clears it too.
+	a.sessionTrusted = append(a.sessionTrusted, canonicalFolderPath(subB))
+	if err := a.revokeTrustedFolder(parent); err != nil {
+		t.Fatal(err)
+	}
+	if a.isFolderTrusted(subA) || a.isFolderTrusted(subB) || !a.readOnly {
+		t.Fatalf("revoking parent failed: subA=%v subB=%v readOnly=%v", a.isFolderTrusted(subA), a.isFolderTrusted(subB), a.readOnly)
+	}
+}
+
+func TestReadOnlySkipsAutomaticGitExecutionAndHardensFsmonitor(t *testing.T) {
+	parent := t.TempDir()
+	projA := filepath.Join(parent, "projA")
+	projB := filepath.Join(parent, "projB")
+	writeOpenFixture(t, filepath.Join(projA, "a.txt"), "a\n")
+	writeOpenFixture(t, filepath.Join(projB, "b.txt"), "b\n")
+
+	ctx := context.Background()
+	if _, err := gitservice.Run(ctx, projB, "init"); err != nil {
+		t.Skip("git unavailable:", err)
+	}
+	marker := filepath.Join(parent, "fsmonitor-ran")
+	if _, err := gitservice.Run(ctx, projB, "config", "core.fsmonitor", "touch "+marker); err != nil {
+		t.Fatal(err)
+	}
+
+	a, _ := testAppAt(t, projA, "")
+	if err := a.openWorkspaceFolder(projB); err != nil {
+		t.Fatal(err)
+	}
+	a.modal.Selected = 1 // Open Read-Only
+	a.modalAccept()
+	if !a.readOnly || a.git.Root != "" || a.gitError != gitReadOnlyDisabledMessage {
+		t.Fatalf("expected git disabled in Read-Only mode: ro=%v root=%q err=%q", a.readOnly, a.git.Root, a.gitError)
+	}
+	a.refreshGit()
+	a.refreshGitLog()
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("Read-Only mode executed repository core.fsmonitor")
+	}
+	// Even direct gitservice.ReadStatus disables core.fsmonitor via -c core.fsmonitor=false.
+	if _, err := gitservice.ReadStatus(ctx, projB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("gitservice.ReadStatus executed repository core.fsmonitor")
+	}
+}
+
+func TestPluginPreviewApplyReadOnlyDistinguishesFormatAndStaticRefresh(t *testing.T) {
+	a, _ := testApp(t)
+	a.typeInput("#   hello\n")
+	d := a.view().Doc
+	out := &pluginOutcome{
+		doc:     d,
+		buffer:  d.Buffer,
+		version: d.Buffer.Version,
+		edits:   []text.Edit{{Start: 0, End: d.Buffer.Len(), Text: "# hello\n"}},
+		result:  plugin.Result{Title: "Markdown Preview", Preview: &plugin.Preview{Kind: "markdown", Text: "# hello\n", Mode: "reading"}},
+	}
+	a.markdownPreview = &pluginSplitPreview{Outcome: out, Reading: true}
+	a.setReadOnly(true)
+
+	// Write-back format preview must be disabled and blocked via both button and keybinding.
+	if a.buttonEnabled("plugins.previewApply") {
+		t.Fatal("write-back Format button should be disabled in Read-Only mode")
+	}
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyRune, "a", 0), "a")
+	if d.Buffer.String() != "#   hello\n" {
+		t.Fatalf("plugin split shortcut modified document in Read-Only mode: %q", d.Buffer.String())
+	}
+	if !strings.Contains(a.message, "Read-Only") {
+		t.Fatalf("expected Read-Only notice, got %q", a.message)
+	}
+
+	// Read-only static preview (e.g. AI Explain) keeps Refresh enabled in Read-Only mode.
+	a.markdownPreview.StaticBuffer = text.New("# Explanation\n")
+	if !a.buttonEnabled("plugins.previewApply") {
+		t.Fatal("static preview Refresh button should remain enabled in Read-Only mode")
+	}
+}
+
+func TestReadOnlyBlocksWorkspaceReplaceCleansLSPAndAvoidsDirtyDeadlock(t *testing.T) {
+	a, _ := testApp(t)
+	file1 := filepath.Join(a.root, "one.txt")
+	file2 := filepath.Join(a.root, "two.txt")
+	writeOpenFixture(t, file1, "hello\n")
+	writeOpenFixture(t, file2, "hello\n")
+	if err := a.open(file1); err != nil {
+		t.Fatal(err)
+	}
+	a.typeInput("X") // make dirty
+
+	// Seed LSP diagnostics/floats and confirm setReadOnly(true) clears them and bumps replaceSeq.
+	a.diagnostics[lsp.URI(file1)] = lsp.Diagnostics{URI: lsp.URI(file1), Diagnostics: []lsp.Diagnostic{{Message: "err"}}}
+	a.hoverFloat = &hoverFloatState{Markdown: "hover"}
+	a.sigFloat = &signatureFloatState{Help: &lsp.SignatureHelp{}}
+	prevSeq := a.replaceSeq
+	a.setReadOnly(true)
+	if a.replaceSeq == prevSeq {
+		t.Fatal("setReadOnly(true) did not invalidate replaceSeq")
+	}
+	if len(a.diagnostics) != 0 || a.hoverFloat != nil || a.sigFloat != nil {
+		t.Fatalf("setReadOnly(true) left stale LSP state: diags=%d hover=%v sig=%v", len(a.diagnostics), a.hoverFloat, a.sigFloat)
+	}
+
+	// Direct applyWorkspaceReplace is blocked in Read-Only mode.
+	plan := workspaceReplacePlan{
+		Query:       "hello",
+		Replacement: "world",
+		Files:       []workspaceReplaceFile{{Path: file2, Rel: "two.txt", Matches: 1, NewContent: "world\n"}},
+	}
+	a.applyWorkspaceReplace(plan, true)
+	raw, _ := os.ReadFile(file2)
+	if string(raw) != "hello\n" {
+		t.Fatalf("applyWorkspaceReplace wrote file in Read-Only mode: %q", string(raw))
+	}
+
+	// Dirty buffer close in Read-Only mode offers Discard (no deadlock) and Trust & Save.
+	dirtyDoc := a.view().Doc
+	a.closeDocument(dirtyDoc)
+	if a.modal == nil || len(a.modal.Items) != 3 || a.modal.Items[0].Label != "Discard" || a.modal.Items[1].Label != "Trust & Save" {
+		t.Fatalf("unexpected Read-Only confirmDocument modal: %+v", a.modal)
+	}
+	a.modal.Selected = 0 // Discard
+	a.modalAccept()
+	if a.modal != nil || a.view().Doc == dirtyDoc {
+		t.Fatal("Discard in Read-Only mode failed to close dirty tab")
+	}
+
+	// Trust & Save flow saves file and leaves Read-Only mode cleanly.
+	a.setReadOnly(false)
+	if err := a.open(file2); err != nil {
+		t.Fatal(err)
+	}
+	a.typeInput("!")
+	dirty2 := a.view().Doc
+	a.setReadOnly(true)
+	a.closeDocument(dirty2)
+	a.modal.Selected = 1 // Trust & Save
+	a.modalAccept()
+	if a.readOnly {
+		t.Fatal("Trust & Save did not exit Read-Only mode")
+	}
+	raw, _ = os.ReadFile(file2)
+	if string(raw) != "!hello\n" {
+		t.Fatalf("Trust & Save did not persist dirty buffer: %q", string(raw))
+	}
+}
+
+func TestOpenPrefixMatchHonorsSelectedAndClickedSubfolder(t *testing.T) {
+	parent := t.TempDir()
+	projA := filepath.Join(parent, "projA")
+	sub := filepath.Join(projA, "sub")
+	sub2 := filepath.Join(projA, "sub2")
+	subFile := filepath.Join(projA, "sub.txt")
+	writeOpenFixture(t, filepath.Join(sub, "a.txt"), "a\n")
+	writeOpenFixture(t, filepath.Join(sub2, "b.txt"), "b\n")
+	writeOpenFixture(t, subFile, "file content\n")
+
+	// Untrust sub & sub2 by starting in parent/other and browsing into projA.
+	other := filepath.Join(parent, "other")
+	writeOpenFixture(t, filepath.Join(other, "o.txt"), "o\n")
+	a, _ := testAppAt(t, other, "")
+
+	// 1. Open Folder: browse to projA, type "sub", select "sub2", Enter -> opens sub2 (not sub).
+	a.openFolder()
+	waitPicker(t, a)
+	a.enterOpenDirectory(a.modal, projA)
+	waitPicker(t, a)
+	openInput(a, "sub")
+	idxSub2 := -1
+	for i, it := range a.modal.Visible {
+		if it.Label == "sub2" {
+			idxSub2 = i
+			break
+		}
+	}
+	if idxSub2 < 0 {
+		t.Fatalf("sub2 missing from filtered Open Folder list: %+v", a.modal.Visible)
+	}
+	a.modal.Selected = idxSub2
+	a.modalAccept()
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Trust folder sub2") {
+		t.Fatalf("expected Trust folder sub2, got %+v", a.modal)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	// 2. Open Folder mouse click on sub2 while input is "sub" -> opens sub2 (not sub).
+	a.openFolder()
+	waitPicker(t, a)
+	a.enterOpenDirectory(a.modal, projA)
+	waitPicker(t, a)
+	openInput(a, "sub")
+	a.draw()
+	click(a, a.modalRect.X+6, a.modal.ListY+idxSub2)
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Trust folder sub2") {
+		t.Fatalf("mouse click on sub2 opened wrong folder: %+v", a.modal)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	// 3. Ctrl+O: type "sub", select "sub2", Ctrl+Enter -> opens sub2 (not sub).
+	a.fileOpen()
+	waitPicker(t, a)
+	a.enterOpenDirectory(a.modal, projA)
+	waitPicker(t, a)
+	openInput(a, "sub")
+	idxSub2, idxFile := -1, -1
+	for i, it := range a.modal.Visible {
+		if it.Label == "sub2" {
+			idxSub2 = i
+		}
+		if it.Label == "sub.txt" {
+			idxFile = i
+		}
+	}
+	if idxSub2 < 0 || idxFile < 0 {
+		t.Fatalf("expected sub2 and sub.txt in Ctrl+O list: %+v", a.modal.Visible)
+	}
+	a.modal.Selected = idxSub2
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModCtrl))
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Trust folder sub2") {
+		t.Fatalf("Ctrl+O Ctrl+Enter on sub2 opened wrong folder: %+v", a.modal)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	// 4. Ctrl+O: type "sub", select file "sub.txt", Ctrl+Enter -> opens sub.txt in split (not folder sub).
+	a.fileOpen()
+	waitPicker(t, a)
+	a.enterOpenDirectory(a.modal, projA)
+	waitPicker(t, a)
+	openInput(a, "sub")
+	a.modal.Selected = idxFile
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModCtrl))
+	if a.modal != nil || !a.split || canonicalFolderPath(a.view().Doc.Path) != canonicalFolderPath(subFile) {
+		t.Fatalf("Ctrl+O Ctrl+Enter on sub.txt failed to open split file: modal=%+v split=%v path=%q", a.modal, a.split, a.view().Doc.Path)
+	}
+}
+
+func TestReadOnlyPolishSaveErrorsGitCommitNewFileAndNarrowBadge(t *testing.T) {
+	parent := t.TempDir()
+	projA := filepath.Join(parent, "projA")
+	projB := filepath.Join(parent, "projB")
+	writeOpenFixture(t, filepath.Join(projA, "a.txt"), "a\n")
+	writeOpenFixture(t, filepath.Join(projB, "b.txt"), "b\n")
+
+	a, mt := testAppAt(t, projA, "")
+	// Point cfg.FilePath to an existing directory so SaveTrustedFolders returns an error.
+	badCfgDir := t.TempDir()
+	a.cfg.FilePath = badCfgDir
+
+	if err := a.openWorkspaceFolder(projB); err != nil {
+		t.Fatal(err)
+	}
+	a.modal.Selected = 0 // Trust & Edit
+	a.modalAccept()
+	if !strings.Contains(a.message, "session trust only") {
+		t.Fatalf("trust save failure notice was overwritten: %q", a.message)
+	}
+
+	// Switch to Read-Only and verify Git commit click/commit, Ctrl+O non-existent file, and narrow READ-ONLY badge.
+	a.setReadOnly(true)
+	a.gitMessageRect = rect{X: 2, Y: 5, W: 20, H: 3}
+	a.gitMessageMouse(4, 6, true)
+	if a.focus == "gitMessage" {
+		t.Fatal("Read-Only mode allowed focusing Git commit message box via mouse")
+	}
+	a.message = ""
+	a.commit()
+	if !strings.Contains(a.message, "Read-Only") {
+		t.Fatalf("commit() in Read-Only mode returned wrong notice: %q", a.message)
+	}
+
+	// Ctrl+O in Read-Only must not synthesize "New file: ..." or create an unsaved buffer.
+	a.fileOpen()
+	waitPicker(t, a)
+	openInput(a, "does-not-exist.txt")
+	if len(a.modal.Visible) != 0 {
+		t.Fatalf("Read-Only Ctrl+O offered New file item: %+v", a.modal.Visible)
+	}
+	a.modalAccept()
+	if a.modal == nil {
+		t.Fatal("Read-Only Ctrl+O closed and created a non-existent file")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	// Narrow 80-col terminal + long branch name must still display clickable READ-ONLY badge.
+	mt.SetSize(vt.Coord{X: 80, Y: 24})
+	a.screen.Sync()
+	a.git.Branch = "feat/very-long-branch-name-that-would-otherwise-overflow-status-bar"
+	a.draw()
+	statusLine := trustModalScreenRow(a, 23)
+	if !strings.Contains(statusLine, "READ-ONLY") {
+		t.Fatalf("READ-ONLY badge hidden on narrow terminal with long branch: %q", statusLine)
+	}
+	foundBadge := false
+	for _, b := range a.buttons {
+		if b.Command == "workspace.trust" {
+			foundBadge = true
+			break
+		}
+	}
+	if !foundBadge {
+		t.Fatal("READ-ONLY status button missing on narrow terminal")
 	}
 }

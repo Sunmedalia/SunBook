@@ -91,6 +91,9 @@ func (a *App) gitMessageMouse(x, y int, fresh bool) bool {
 	}
 	a.hoverHint = "Commit message · Enter Commit · Ctrl+J New line · Tab Filter"
 	if fresh {
+		if a.requireWritable() {
+			return true
+		}
 		a.focus = "gitMessage"
 		lines := gitMessageLines(a.gitMessage, r.W)
 		line := lines[min(len(lines)-1, a.gitMessageTop+y-r.Y)]
