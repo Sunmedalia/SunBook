@@ -87,6 +87,16 @@ func (a *App) key(e *tcell.EventKey) {
 		return
 	}
 	if a.overlays.HandleKey(a, e, name) {
+		a.termPrefix = ""
+		return
+	}
+	if a.focus != "terminal" {
+		a.termPrefix = ""
+	} else if a.matchTerminalToggleShortcut(name) {
+		return
+	}
+	if a.focus == "terminal" && a.activeTerminalShortcutsDisabled() {
+		a.handleTerminalKey(e, name)
 		return
 	}
 	if name == "f1" || name == "f4" || name == "f6" {
@@ -531,13 +541,71 @@ func isTerminalAllowedBinding(id string) bool {
 	switch id {
 	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
 		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
-		"terminal.scrollToBottom", "view.panelMaximize":
+		"terminal.scrollToBottom", "terminal.toggleShortcuts", "view.panelMaximize":
+		return true
+	}
+	return false
+}
+
+func (a *App) hasTerminalToggleShortcutPrefix(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	want := prefix + " "
+	for key, id := range a.bindings {
+		if id == "terminal.toggleShortcuts" && strings.HasPrefix(key, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) matchTerminalToggleShortcut(name string) bool {
+	if name == "" {
+		a.termPrefix = ""
+		return false
+	}
+	if a.termPrefix != "" {
+		seq := a.termPrefix + " " + name
+		if a.bindings[seq] == "terminal.toggleShortcuts" {
+			a.termPrefix = ""
+			a.execute("terminal.toggleShortcuts")
+			return true
+		}
+		if a.hasTerminalToggleShortcutPrefix(seq) {
+			a.termPrefix = seq
+			a.notify(seq + " …")
+			return true
+		}
+		a.termPrefix = ""
+	}
+	if a.bindings[name] == "terminal.toggleShortcuts" {
+		a.execute("terminal.toggleShortcuts")
+		return true
+	}
+	if a.hasTerminalToggleShortcutPrefix(name) {
+		a.termPrefix = name
+		a.notify(name + " …")
 		return true
 	}
 	return false
 }
 
 func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
+	if a.activeTerminalShortcutsDisabled() {
+		if a.termExited {
+			if name == "enter" || name == "r" {
+				a.restartTerminal(a.terminalActive)
+			}
+			return
+		}
+		if a.term != nil {
+			a.clearTerminalSelection(a.terminalActive)
+			a.scrollTerminalToBottom()
+			a.term.Key(terminalKey(e))
+		}
+		return
+	}
 	if id := a.bindings[name]; isTerminalAllowedBinding(id) {
 		a.execute(id)
 		return
@@ -1023,6 +1091,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	fresh := press && a.lastButtons&tcell.Button1 == 0
 	if fresh {
 		a.mouseClicks++
+		a.termPrefix = ""
 	}
 	if buttons&(tcell.WheelUp|tcell.WheelDown) != 0 {
 		a.fileClick = fileClick{}
