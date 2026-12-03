@@ -442,7 +442,7 @@ def main():
                 wait_for(lambda: has_text(b"Settings"), "Settings opens from activity gear")
                 clear_output()
                 os.write(master, b"\x1b[B\r")  # File Icons is below Theme.
-                wait_for(lambda: has_text(b"File Icon Theme") and has_text(b"EXPLORER & SEMANTIC FOLDERS"),
+                wait_for(lambda: has_text(b"File Icon Theme") and has_text(b"FILES & SEMANTIC FOLDERS"),
                          "file icon picker opens with live split preview")
                 os.write(master, arrows + b"\r")
                 wait_for(lambda: json.loads(config.read_text()).get("fileIcons") == icon_theme,

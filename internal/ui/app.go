@@ -211,6 +211,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	starting                                              map[string]bool
 	languageSeq                                           int
@@ -274,6 +275,8 @@ type App struct {
 	terminalActive                                        *terminalTab
 	terminalMenu                                          *terminalMenu
 	termFind                                              *terminalFind
+	termPasteReady                                        bool
+	termCopySeq                                           int
 	termFocusedSession                                    *terminal.Session
 	termInspecting                                        bool
 	termWake                                              chan struct{}
