@@ -294,14 +294,15 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 			out := make([]ui.DaemonInfo, 0, len(list))
 			for _, item := range list {
 				out = append(out, ui.DaemonInfo{
-					ID:        item.ID,
-					PID:       item.PID,
-					Root:      item.Root,
-					Attached:  item.Attached,
-					OpenDocs:  item.OpenDocs,
-					DirtyDocs: item.DirtyDocs,
-					Terminals: item.Terminals,
-					StartedAt: item.StartedAt,
+					ID:           item.ID,
+					PID:          item.PID,
+					Root:         item.Root,
+					Attached:     item.Attached,
+					OpenDocs:     item.OpenDocs,
+					DirtyDocs:    item.DirtyDocs,
+					Terminals:    item.Terminals,
+					StartedAt:    item.StartedAt,
+					SafeShutdown: item.SafeShutdown,
 				})
 			}
 			return out, nil
@@ -320,6 +321,12 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 							return &ui.DaemonUnsavedError{
 								Root:      ue.Root,
 								DirtyDocs: ue.DirtyDocs,
+							}
+						}
+						if errors.Is(stopErr, daemon.ErrShutdownRefused) {
+							return &ui.DaemonForceRequiredError{
+								Root:    item.Root,
+								Message: stopErr.Error(),
 							}
 						}
 					}
@@ -349,7 +356,7 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	srvMu.Unlock()
 
 	server.SetShutdownHandler(func(force bool) error {
-		err := app.RequestDaemonShutdown(force)
+		err := app.RequestDaemonShutdown(force, 2*time.Second)
 		if err == nil {
 			return nil
 		}
@@ -360,6 +367,14 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				DirtyDocs: ue.DirtyDocs,
 				Message:   ue.Error(),
 			}
+		}
+		var inProg *ui.DaemonShutdownInProgressError
+		if errors.As(err, &inProg) {
+			return &daemon.ShutdownInProgressError{Message: inProg.Error()}
+		}
+		var timedOut *ui.DaemonShutdownTimeoutError
+		if errors.As(err, &timedOut) {
+			return &daemon.ShutdownTimeoutError{Message: timedOut.Error()}
 		}
 		return err
 	})

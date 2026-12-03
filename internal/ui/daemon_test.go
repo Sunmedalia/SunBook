@@ -318,7 +318,7 @@ func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
 		}
 	}()
 
-	err = a.RequestDaemonShutdown(false)
+	err = a.RequestDaemonShutdown(false, time.Second)
 	var ue *DaemonUnsavedError
 	if !errors.As(err, &ue) || ue.DirtyDocs != 1 {
 		t.Fatalf("expected DaemonUnsavedError(DirtyDocs=1), got %v", err)
@@ -327,7 +327,7 @@ func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
 		t.Fatal("daemon must not quit when RequestDaemonShutdown(false) is refused")
 	}
 
-	if err := a.RequestDaemonShutdown(true); err != nil {
+	if err := a.RequestDaemonShutdown(true, time.Second); err != nil {
 		t.Fatalf("expected forced shutdown to succeed, got %v", err)
 	}
 	if !a.quit {
@@ -335,10 +335,156 @@ func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
 	}
 }
 
+func TestDaemonRequestShutdownTimeoutInvalidatesQueuedCallback(t *testing.T) {
+	root := t.TempDir()
+	host := &DaemonHost{
+		SelfID:     "tmo00001",
+		AttachCh:   make(chan AttachEvent, 2),
+		ShutdownCh: make(chan struct{}),
+	}
+	a, err := NewDaemon(config.Default(), root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Case 1: Callback enqueued while UI loop is delayed; deadline expires before UI drains a.updates.
+	err = a.RequestDaemonShutdown(false, 40*time.Millisecond)
+	var tmo *DaemonShutdownTimeoutError
+	if !errors.As(err, &tmo) {
+		t.Fatalf("expected DaemonShutdownTimeoutError while UI delayed, got %v", err)
+	}
+
+	// Now drain all queued callbacks on the UI loop; expired shutdown request MUST be a no-op.
+	drained := 0
+	for {
+		select {
+		case f := <-a.updates:
+			f()
+			drained++
+		default:
+			goto checked
+		}
+	}
+checked:
+	if drained == 0 {
+		t.Fatal("expected queued shutdown callback to have been enqueued and drained")
+	}
+	if a.quit || a.ctx.Err() != nil {
+		t.Fatalf("expired queued shutdown callback must not quit daemon (quit=%v ctxErr=%v)", a.quit, a.ctx.Err())
+	}
+
+	// Case 2: Enqueue itself shares the same deadline when a.updates is completely full.
+	for range cap(a.updates) {
+		a.updates <- func() {}
+	}
+	start := time.Now()
+	err = a.RequestDaemonShutdown(false, 40*time.Millisecond)
+	elapsed := time.Since(start)
+	if !errors.As(err, &tmo) {
+		t.Fatalf("expected DaemonShutdownTimeoutError when updates queue is full, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("enqueue timeout blocked too long: %v", elapsed)
+	}
+	for range cap(a.updates) {
+		f := <-a.updates
+		f()
+	}
+	if a.quit {
+		t.Fatal("full-queue timed-out shutdown must not quit daemon")
+	}
+}
+
+type blockingFiniScreen struct {
+	tcell.Screen
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingFiniScreen) Fini() {
+	close(s.entered)
+	<-s.release
+	s.Screen.Fini()
+}
+
+func TestDaemonRequestShutdownInProgressDistinctFromTimeout(t *testing.T) {
+	root := t.TempDir()
+	host := &DaemonHost{
+		SelfID:     "inp00001",
+		AttachCh:   make(chan AttachEvent, 2),
+		ShutdownCh: make(chan struct{}),
+	}
+	a, err := NewDaemon(config.Default(), root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	baseScreen := newMockScreen(t, 100, 30)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	slow := &blockingFiniScreen{Screen: baseScreen, entered: entered, release: release}
+	a.attachClient(AttachEvent{Screen: slow, Handle: &stubClientHandle{}, TargetDir: root})
+
+	stopPump := make(chan struct{})
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		for {
+			select {
+			case <-stopPump:
+				return
+			case f := <-a.updates:
+				f()
+			}
+		}
+	}()
+	defer func() {
+		close(stopPump)
+		<-pumpDone
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- a.RequestDaemonShutdown(false, 50*time.Millisecond)
+	}()
+
+	// Wait until shutdownFromDaemon has committed and entered Fini().
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for shutdown to commit")
+	}
+
+	// Wait for caller's 50ms timeout while Fini() is still blocked.
+	select {
+	case reqErr := <-errCh:
+		var inProg *DaemonShutdownInProgressError
+		if !errors.As(reqErr, &inProg) {
+			t.Fatalf("expected DaemonShutdownInProgressError when shutdown already started, got %v", reqErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for RequestDaemonShutdown to report in-progress")
+	}
+
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var inProg *DaemonShutdownInProgressError
+		if err := a.RequestDaemonShutdown(false, 200*time.Millisecond); errors.As(err, &inProg) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected subsequent RequestDaemonShutdown after commit to report DaemonShutdownInProgressError")
+}
+
 func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
 	root := t.TempDir()
 	otherDirty := t.TempDir()
 	otherRacy := t.TempDir()
+	otherLegacy := t.TempDir()
 	var killCalls []struct {
 		id    string
 		force bool
@@ -350,8 +496,9 @@ func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
 		ShutdownCh: make(chan struct{}),
 		ListDaemons: func() ([]DaemonInfo, error) {
 			return []DaemonInfo{
-				{ID: "dirty001", PID: 1001, Root: otherDirty, OpenDocs: 1, DirtyDocs: 2},
-				{ID: "racy0001", PID: 1002, Root: otherRacy, OpenDocs: 1, DirtyDocs: 0},
+				{ID: "dirty001", PID: 1001, Root: otherDirty, OpenDocs: 1, DirtyDocs: 2, SafeShutdown: true},
+				{ID: "racy0001", PID: 1002, Root: otherRacy, OpenDocs: 1, DirtyDocs: 0, SafeShutdown: true},
+				{ID: "old00001", PID: 1003, Root: otherLegacy, OpenDocs: 1, DirtyDocs: 1, SafeShutdown: false},
 			}, nil
 		},
 		KillDaemon: func(id string, force bool) error {
@@ -418,6 +565,14 @@ func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
 	mu.Unlock()
 	if gotRacy.id != "racy0001" || gotRacy.force {
 		t.Fatalf("expected initial non-force stop attempt for racy0001, got %+v", gotRacy)
+	}
+
+	// Older daemon lacking SafeShutdown immediately prompts explicit force stop with Cancel default.
+	a.manageBackgroundDaemons()
+	a.modal.Selected = 2
+	a.modalAccept()
+	if a.modal == nil || !strings.HasPrefix(a.modal.Title, "Force stop older daemon ") || a.modal.Selected != 0 || a.modal.Items[0].Label != "Cancel" {
+		t.Fatalf("expected explicit force-stop warning modal for legacy daemon, got %+v", a.modal)
 	}
 }
 

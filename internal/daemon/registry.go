@@ -51,6 +51,7 @@ type Info struct {
 	StartedAt       time.Time
 	LastAttachedAt  time.Time
 	ProtocolVersion int
+	SafeShutdown    bool
 }
 
 // CanonicalPath returns an absolute, clean path with symlinks resolved on the
@@ -282,17 +283,41 @@ func Ping(sockPath string, timeout time.Duration) (WelcomeResponse, error) {
 }
 
 // RequestShutdown asks a live daemon to save its session and exit cleanly.
-// When force is false, the daemon refuses if any open buffer has unsaved edits.
+// When force is false, it first verifies via Ping that the daemon advertises
+// SafeShutdown so older daemons lacking unsaved-change checks cannot lose drafts.
 func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
-	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	deadline := time.Now().Add(timeout)
+	if !force {
+		pingResp, err := Ping(sockPath, time.Until(deadline))
+		if err != nil {
+			return err
+		}
+		if !pingResp.SafeShutdown {
+			if pingResp.DirtyDocs > 0 {
+				return &UnsavedChangesError{
+					Root:      pingResp.Root,
+					DirtyDocs: pingResp.DirtyDocs,
+					Message:   fmt.Sprintf("cannot safely stop older daemon for %s (%d unsaved file(s)): daemon does not support unsaved-change checks; reattach to save or retry with --force", pingResp.Root, pingResp.DirtyDocs),
+				}
+			}
+			return &ShutdownRefusedError{
+				Message: fmt.Sprintf("cannot safely stop older daemon for %s: daemon does not support unsaved-change checks; reattach to save or retry with --force", pingResp.Root),
+			}
+		}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return &ShutdownTimeoutError{}
+	}
+	conn, err := net.DialTimeout("unix", sockPath, remaining)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	_ = conn.SetDeadline(deadline)
 	req := HelloRequest{
 		ProtocolVersion: ProtocolVersion,
 		Mode:            ModeShutdown,
@@ -313,14 +338,20 @@ func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 		return err
 	}
 	if !resp.OK {
-		if resp.Code == CodeUnsavedChanges {
+		switch resp.Code {
+		case CodeUnsavedChanges:
 			return &UnsavedChangesError{
 				Root:      resp.Root,
 				DirtyDocs: resp.DirtyDocs,
 				Message:   resp.Error,
 			}
+		case CodeShutdownInProgress:
+			return &ShutdownInProgressError{Message: resp.Error}
+		case CodeShutdownTimeout:
+			return &ShutdownTimeoutError{Message: resp.Error}
+		default:
+			return &ShutdownRefusedError{Message: resp.Error}
 		}
-		return &ShutdownRefusedError{Message: resp.Error}
 	}
 	return nil
 }
@@ -400,6 +431,7 @@ func ListInDir(dir string) ([]Info, error) {
 			StartedAt:       started,
 			LastAttachedAt:  meta.LastAttachedAt,
 			ProtocolVersion: resp.ProtocolVersion,
+			SafeShutdown:    resp.SafeShutdown,
 		})
 	}
 	// Clean up orphaned sockets that have no matching metadata file.
@@ -465,17 +497,24 @@ func FindBestMatch(list []Info, targetDir string) (Info, bool) {
 }
 
 // StopDaemon gracefully stops a daemon via RPC. When force is false, an explicit
-// refusal (e.g. unsaved changes) or unreachable socket skips SIGTERM fallback so
-// unsaved buffers are never silently discarded.
+// refusal (e.g. unsaved changes or an older daemon without safe-shutdown support),
+// a pre-commit timeout, or an unreachable socket skips SIGTERM fallback so unsaved
+// buffers are never silently discarded.
 func StopDaemon(info Info, force bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
 	reqErr := RequestShutdown(info.SocketPath, force, minDuration(timeout, 2*time.Second))
 	if reqErr != nil {
-		if errors.Is(reqErr, ErrUnsavedChanges) || errors.Is(reqErr, ErrShutdownRefused) {
+		if errors.Is(reqErr, ErrUnsavedChanges) || errors.Is(reqErr, ErrShutdownRefused) || errors.Is(reqErr, ErrShutdownTimeout) {
 			return reqErr
 		}
+		if errors.Is(reqErr, ErrShutdownInProgress) {
+			// Shutdown already committed on the daemon; wait for exit below.
+			reqErr = nil
+		}
+	}
+	if reqErr != nil {
 		if !processAlive(info.PID) {
 			RemoveFiles(info.SocketPath, info.MetaPath)
 			return nil

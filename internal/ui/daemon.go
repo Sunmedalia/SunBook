@@ -6,12 +6,43 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
 	"sunbook/internal/config"
 )
+
+// DaemonShutdownTimeoutError indicates a shutdown check timed out before the
+// UI loop started shutting down; the daemon remains alive.
+type DaemonShutdownTimeoutError struct{}
+
+func (e *DaemonShutdownTimeoutError) Error() string {
+	return "timed out waiting for workspace shutdown check"
+}
+
+// DaemonShutdownInProgressError indicates shutdown already committed on the UI
+// loop and is actively finishing teardown.
+type DaemonShutdownInProgressError struct{}
+
+func (e *DaemonShutdownInProgressError) Error() string {
+	return "workspace daemon shutdown already in progress"
+}
+
+// DaemonForceRequiredError indicates an explicit force stop is required (e.g.
+// an older daemon that lacks unsaved-change checks).
+type DaemonForceRequiredError struct {
+	Root    string
+	Message string
+}
+
+func (e *DaemonForceRequiredError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return "explicit force stop required"
+}
 
 // DaemonUnsavedError is returned when a daemon shutdown is refused because
 // one or more open documents have unsaved edits.
@@ -102,14 +133,15 @@ type DaemonSnapshot struct {
 
 // DaemonInfo describes a running background daemon for UI management dialogs.
 type DaemonInfo struct {
-	ID        string
-	PID       int
-	Root      string
-	Attached  bool
-	OpenDocs  int
-	DirtyDocs int
-	Terminals int
-	StartedAt time.Time
+	ID           string
+	PID          int
+	Root         string
+	Attached     bool
+	OpenDocs     int
+	DirtyDocs    int
+	Terminals    int
+	StartedAt    time.Time
+	SafeShutdown bool
 }
 
 // DaemonHost connects App to a background daemon server. When nil, App runs in
@@ -301,12 +333,38 @@ func (a *App) shutdownFromDaemon(message string) {
 	a.quit = true
 }
 
+const (
+	shutdownStatePending    int32 = 0
+	shutdownStateExpired    int32 = 1
+	shutdownStateRefused    int32 = 2
+	shutdownStateCommitting int32 = 3
+)
+
 // RequestDaemonShutdown atomically checks for unsaved buffers on the UI event
-// loop and either refuses with *DaemonUnsavedError (when force is false) or
-// initiates clean daemon shutdown.
-func (a *App) RequestDaemonShutdown(force bool) error {
+// loop using a single deadline covering both enqueue and wait. If the deadline
+// expires before shutdown commits, the queued callback is invalidated so it
+// will never shut down the daemon later. If shutdown already committed when
+// the wait expires, *DaemonShutdownInProgressError is returned to distinguish
+// in-progress teardown from refusal or timeout.
+func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var state atomic.Int32
 	respCh := make(chan error, 1)
 	check := func() {
+		if state.Load() != shutdownStatePending {
+			return
+		}
+		if a.quit {
+			if state.CompareAndSwap(shutdownStatePending, shutdownStateCommitting) {
+				respCh <- &DaemonShutdownInProgressError{}
+			}
+			return
+		}
 		if !force {
 			var dirty []string
 			for _, d := range a.docs {
@@ -315,29 +373,53 @@ func (a *App) RequestDaemonShutdown(force bool) error {
 				}
 			}
 			if len(dirty) > 0 {
-				respCh <- &DaemonUnsavedError{
-					Root:      a.root,
-					DirtyDocs: len(dirty),
-					Files:     dirty,
+				if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
+					respCh <- &DaemonUnsavedError{
+						Root:      a.root,
+						DirtyDocs: len(dirty),
+						Files:     dirty,
+					}
 				}
 				return
 			}
 		}
+		if !state.CompareAndSwap(shutdownStatePending, shutdownStateCommitting) {
+			return
+		}
 		a.shutdownFromDaemon("SunBook daemon stopped")
 		respCh <- nil
 	}
+
 	select {
 	case a.updates <- check:
 	case <-a.ctx.Done():
-		return nil
+		return &DaemonShutdownInProgressError{}
+	case <-timer.C:
+		return &DaemonShutdownTimeoutError{}
 	}
+
 	select {
 	case err := <-respCh:
 		return err
 	case <-a.ctx.Done():
-		return nil
-	case <-time.After(2 * time.Second):
-		return errors.New("timed out waiting for workspace shutdown check")
+		return &DaemonShutdownInProgressError{}
+	case <-timer.C:
+		if state.CompareAndSwap(shutdownStatePending, shutdownStateExpired) {
+			return &DaemonShutdownTimeoutError{}
+		}
+		switch state.Load() {
+		case shutdownStateRefused:
+			return <-respCh
+		case shutdownStateCommitting:
+			select {
+			case err := <-respCh:
+				return err
+			default:
+				return &DaemonShutdownInProgressError{}
+			}
+		default:
+			return &DaemonShutdownTimeoutError{}
+		}
 	}
 }
 
@@ -474,7 +556,7 @@ func (a *App) manageBackgroundDaemons() {
 					a.promptDaemonExit()
 					return
 				}
-				a.promptStopOtherDaemon(info, info.DirtyDocs > 0)
+				a.promptStopOtherDaemon(info, info.DirtyDocs > 0 || !info.SafeShutdown)
 			},
 		})
 	}
@@ -511,6 +593,13 @@ func (a *App) promptStopOtherDaemon(info DaemonInfo, forcePrompt bool) {
 						a.promptStopOtherDaemon(updated, true)
 						return
 					}
+					var fe *DaemonForceRequiredError
+					if !force && errors.As(killErr, &fe) {
+						updated := info
+						updated.SafeShutdown = false
+						a.promptStopOtherDaemon(updated, true)
+						return
+					}
 					a.showError(killErr)
 					return
 				}
@@ -519,19 +608,35 @@ func (a *App) promptStopOtherDaemon(info DaemonInfo, forcePrompt bool) {
 		}()
 	}
 	if forcePrompt {
-		dirty := max(1, info.DirtyDocs)
-		unit := "files"
-		if dirty == 1 {
-			unit = "file"
-		}
-		a.setModal(&modal{
-			Title:      "Unsaved changes in " + label,
-			AutoHeight: true,
-			Body: []string{
-				"Project: " + info.Root,
+		title := "Unsaved changes in " + label
+		body := []string{"Project: " + info.Root}
+		if !info.SafeShutdown {
+			title = "Force stop older daemon " + label + "?"
+			if info.DirtyDocs > 0 {
+				unit := "files"
+				if info.DirtyDocs == 1 {
+					unit = "file"
+				}
+				body = append(body, fmt.Sprintf("This older daemon has %d unsaved %s and lacks safe-shutdown checks.", info.DirtyDocs, unit))
+			} else {
+				body = append(body, "This older daemon does not support unsaved-change checks on stop.")
+			}
+			body = append(body, "Reattach to this project to save drafts safely, or force stop to discard them.")
+		} else {
+			dirty := max(1, info.DirtyDocs)
+			unit := "files"
+			if dirty == 1 {
+				unit = "file"
+			}
+			body = append(body,
 				fmt.Sprintf("This background daemon has %d unsaved %s.", dirty, unit),
 				"Force stopping will permanently discard those unsaved changes.",
-			},
+			)
+		}
+		a.setModal(&modal{
+			Title:      title,
+			AutoHeight: true,
+			Body:       body,
 			Items: []item{
 				{Label: "Cancel", Detail: "Keep daemon running in background"},
 				{

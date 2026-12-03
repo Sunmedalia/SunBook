@@ -168,6 +168,7 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		DirtyDocs:       st.DirtyDocs,
 		Terminals:       st.Terminals,
 		StartedAt:       s.startedAt,
+		SafeShutdown:    true,
 	}
 }
 
@@ -269,12 +270,19 @@ func (s *Server) handleShutdown(conn net.Conn, force bool) {
 	}
 	if err != nil {
 		resp := s.currentWelcome(false, err.Error())
-		if errors.Is(err, ErrUnsavedChanges) {
+		switch {
+		case errors.Is(err, ErrUnsavedChanges):
 			resp.Code = CodeUnsavedChanges
 			var ue *UnsavedChangesError
 			if errors.As(err, &ue) && ue.DirtyDocs > 0 {
 				resp.DirtyDocs = ue.DirtyDocs
 			}
+		case errors.Is(err, ErrShutdownInProgress):
+			resp.Code = CodeShutdownInProgress
+		case errors.Is(err, ErrShutdownTimeout):
+			resp.Code = CodeShutdownTimeout
+		default:
+			resp.Code = CodeShutdownRefused
 		}
 		_ = WriteJSONFrame(conn, FrameWelcome, resp)
 		return

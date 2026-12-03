@@ -34,10 +34,18 @@ var (
 	ErrUnsavedChanges = errors.New("background daemon has unsaved changes")
 	// ErrShutdownRefused indicates the daemon explicitly refused a shutdown request.
 	ErrShutdownRefused = errors.New("background daemon refused shutdown")
+	// ErrShutdownTimeout indicates the shutdown check expired before shutdown started.
+	ErrShutdownTimeout = errors.New("timed out waiting for background daemon shutdown check")
+	// ErrShutdownInProgress indicates the daemon already committed to shutting down
+	// and is finishing teardown.
+	ErrShutdownInProgress = errors.New("background daemon shutdown already in progress")
 )
 
 const (
-	CodeUnsavedChanges = "unsaved_changes"
+	CodeUnsavedChanges    = "unsaved_changes"
+	CodeShutdownRefused   = "shutdown_refused"
+	CodeShutdownTimeout   = "shutdown_timeout"
+	CodeShutdownInProgress = "shutdown_in_progress"
 )
 
 // UnsavedChangesError describes a daemon shutdown refusal caused by dirty buffers.
@@ -72,6 +80,36 @@ func (e *ShutdownRefusedError) Error() string {
 }
 
 func (e *ShutdownRefusedError) Unwrap() error { return ErrShutdownRefused }
+
+// ShutdownTimeoutError indicates a shutdown request expired before the daemon
+// began shutting down; the daemon remains running.
+type ShutdownTimeoutError struct {
+	Message string
+}
+
+func (e *ShutdownTimeoutError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrShutdownTimeout.Error()
+}
+
+func (e *ShutdownTimeoutError) Unwrap() error { return ErrShutdownTimeout }
+
+// ShutdownInProgressError indicates the daemon already started shutting down
+// before the caller's RPC wait deadline elapsed.
+type ShutdownInProgressError struct {
+	Message string
+}
+
+func (e *ShutdownInProgressError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrShutdownInProgress.Error()
+}
+
+func (e *ShutdownInProgressError) Unwrap() error { return ErrShutdownInProgress }
 
 const (
 	ModeAttach   = "attach"
@@ -111,6 +149,7 @@ type WelcomeResponse struct {
 	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
 	Terminals       int       `json:"terminals,omitempty"`
 	StartedAt       time.Time `json:"startedAt,omitempty"`
+	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
 }
 
 type ResizePayload struct {

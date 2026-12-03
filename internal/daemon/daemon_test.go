@@ -542,3 +542,162 @@ func TestServerInitialAttachWatchdog(t *testing.T) {
 		t.Fatal("expected watchdog to trigger shutdown when no client ever attaches")
 	}
 }
+
+func TestLegacyDaemonWithoutSafeShutdownRefusedUnlessForced(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	dir := shortTestDir(t)
+	root := CanonicalPath(t.TempDir())
+	sockPath := filepath.Join(dir, "old00001.sock")
+	metaPath := filepath.Join(dir, "old00001.json")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := WriteMetadata(metaPath, Metadata{
+		ProtocolVersion: ProtocolVersion,
+		ID:              "old00001",
+		PID:             os.Getpid(),
+		Root:            root,
+		SocketPath:      sockPath,
+		StartedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var dirtyDocs atomic.Int32
+	dirtyDocs.Store(1)
+	var shutdownCalls atomic.Int32
+	var forcedShutdowns atomic.Int32
+
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				typ, payload, rerr := ReadFrame(c)
+				if rerr != nil || typ != FrameHello {
+					return
+				}
+				var req HelloRequest
+				if err := DecodeJSONFrame(payload, &req); err != nil {
+					return
+				}
+				// Legacy f64c829 server: ProtocolVersion=1, omits SafeShutdown (false).
+				resp := WelcomeResponse{
+					OK:              true,
+					ProtocolVersion: ProtocolVersion,
+					ID:              "old00001",
+					PID:             os.Getpid(),
+					Root:            root,
+					DirtyDocs:       int(dirtyDocs.Load()),
+					OpenDocs:        1,
+					StartedAt:       time.Now().UTC(),
+				}
+				if req.Mode == ModeShutdown {
+					shutdownCalls.Add(1)
+					if req.Force {
+						forcedShutdowns.Add(1)
+					}
+				}
+				_ = WriteJSONFrame(c, FrameWelcome, resp)
+			}(conn)
+		}
+	}()
+
+	list, err := ListInDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].SafeShutdown || list[0].DirtyDocs != 1 {
+		t.Fatalf("unexpected legacy daemon info: %+v", list)
+	}
+	// Normal attach lookup must still match legacy ProtocolVersion=1 daemon so users can reattach and save drafts.
+	if match, ok := FindBestMatch(list, root); !ok || match.ID != "old00001" {
+		t.Fatalf("expected FindBestMatch to preserve reattach path for legacy daemon, got %+v ok=%v", match, ok)
+	}
+
+	// Non-force shutdown MUST refuse via Ping capability check without sending ModeShutdown or SIGTERM.
+	if err := RequestShutdown(sockPath, false, time.Second); !errors.Is(err, ErrUnsavedChanges) {
+		t.Fatalf("expected ErrUnsavedChanges for dirty legacy daemon, got %v", err)
+	}
+	if err := StopDaemon(list[0], false, time.Second); !errors.Is(err, ErrUnsavedChanges) {
+		t.Fatalf("expected StopDaemon(force=false) to refuse dirty legacy daemon, got %v", err)
+	}
+	if shutdownCalls.Load() != 0 {
+		t.Fatalf("must not send ModeShutdown to legacy daemon without force, got %d calls", shutdownCalls.Load())
+	}
+
+	// Even when Ping reports 0 dirty docs, legacy daemon lacks atomic unsaved check -> refuse non-force stop.
+	dirtyDocs.Store(0)
+	if err := RequestShutdown(sockPath, false, time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected ErrShutdownRefused for clean legacy daemon lacking safeShutdown, got %v", err)
+	}
+	if shutdownCalls.Load() != 0 {
+		t.Fatalf("must not send ModeShutdown to legacy daemon without force, got %d calls", shutdownCalls.Load())
+	}
+
+	// Explicit --force sends ModeShutdown{Force: true} and succeeds.
+	if err := RequestShutdown(sockPath, true, time.Second); err != nil {
+		t.Fatalf("expected forced shutdown of legacy daemon to succeed, got %v", err)
+	}
+	if forcedShutdowns.Load() != 1 {
+		t.Fatalf("expected 1 forced shutdown call, got %d", forcedShutdowns.Load())
+	}
+}
+
+func TestServerShutdownTimeoutAndInProgressCodes(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	dir := shortTestDir(t)
+	sockPath := filepath.Join(dir, "code0001.sock")
+	metaPath := filepath.Join(dir, "code0001.json")
+	srv, err := NewServer("code0001", sockPath, metaPath, filepath.Join(dir, "cfg.json"), "test", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Start(5 * time.Second)
+	defer srv.Close()
+
+	// 1. Pre-commit timeout maps to ErrShutdownTimeout and leaves daemon running (no SIGTERM fallback).
+	srv.SetShutdownHandler(func(bool) error {
+		return &ShutdownTimeoutError{}
+	})
+	if err := RequestShutdown(sockPath, false, time.Second); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("expected ErrShutdownTimeout, got %v", err)
+	}
+	if errors.Is(err, ErrShutdownInProgress) || errors.Is(err, ErrUnsavedChanges) {
+		t.Fatalf("timeout error must stay distinct from in-progress and unsaved errors")
+	}
+	list, err := ListInDir(dir)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("expected daemon still listed after timeout, list=%+v err=%v", list, err)
+	}
+	if err := StopDaemon(list[0], false, time.Second); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("expected StopDaemon(force=false) to return ErrShutdownTimeout without SIGTERM, got %v", err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+		t.Fatal("daemon must remain alive after pre-commit timeout")
+	default:
+	}
+
+	// 2. In-progress shutdown maps to ErrShutdownInProgress, distinct from refusal and timeout.
+	srv.SetShutdownHandler(func(bool) error {
+		return &ShutdownInProgressError{}
+	})
+	err = RequestShutdown(sockPath, false, time.Second)
+	if !errors.Is(err, ErrShutdownInProgress) {
+		t.Fatalf("expected ErrShutdownInProgress, got %v", err)
+	}
+	if errors.Is(err, ErrShutdownRefused) || errors.Is(err, ErrUnsavedChanges) || errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("in-progress error must stay distinct from refusal and timeout: %v", err)
+	}
+}
