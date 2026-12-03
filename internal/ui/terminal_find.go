@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/text"
@@ -123,23 +124,29 @@ func (a *App) refreshTerminalFind(jump bool) {
 			continue
 		}
 		hay := snap.Text
+		var origStart, origEnd []int
 		if !f.CaseSensitive {
-			hay = strings.ToLower(hay)
+			hay, origStart, origEnd = foldTextWithOriginMap(snap.Text)
 		}
 		for pos := 0; pos <= len(hay)-len(needle) && len(f.Matches) < maxTerminalFindMatches; {
 			idx := strings.Index(hay[pos:], needle)
 			if idx < 0 {
 				break
 			}
-			byteStart := pos + idx
-			byteEnd := byteStart + len(needle)
+			matchStart := pos + idx
+			matchEnd := matchStart + len(needle)
+			byteStart, byteEnd := matchStart, matchEnd
+			if !f.CaseSensitive && matchEnd > matchStart && matchEnd <= len(origEnd) {
+				byteStart = origStart[matchStart]
+				byteEnd = origEnd[matchEnd-1]
+			}
 			startCol, endCol := byteSpanToTerminalCols(snap, byteStart, byteEnd)
 			f.Matches = append(f.Matches, termMatch{
 				Row:      row,
 				StartCol: startCol,
 				EndCol:   endCol,
 			})
-			pos = byteStart + max(1, len(needle))
+			pos = matchStart + max(1, len(needle))
 		}
 	}
 
@@ -162,6 +169,35 @@ func (a *App) refreshTerminalFind(jump bool) {
 	} else if f.Current >= len(f.Matches) {
 		f.Current = len(f.Matches) - 1
 	}
+}
+
+func foldTextWithOriginMap(src string) (folded string, origStart, origEnd []int) {
+	var b strings.Builder
+	b.Grow(len(src))
+	origStart = make([]int, 0, len(src))
+	origEnd = make([]int, 0, len(src))
+	for i := 0; i < len(src); {
+		if src[i] < utf8.RuneSelf {
+			c := src[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+			origStart = append(origStart, i)
+			origEnd = append(origEnd, i+1)
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(src[i:])
+		low := strings.ToLower(src[i : i+size])
+		b.WriteString(low)
+		for range len(low) {
+			origStart = append(origStart, i)
+			origEnd = append(origEnd, i+size)
+		}
+		i += size
+	}
+	return b.String(), origStart, origEnd
 }
 
 func byteSpanToTerminalCols(snap terminalLineSnapshot, byteStart, byteEnd int) (int, int) {
@@ -253,9 +289,6 @@ func (a *App) drawTerminalFind() {
 	boxW := min(48, r.W-2)
 	boxH := 3
 	x := r.X + r.W - boxW - 1
-	if terminalScrollbackLen(a.term) > 0 {
-		x = max(r.X, x-1) // keep clear of the 1-column terminal scrollbar
-	}
 	y := r.Y
 	f.Rect = rect{x, y, boxW, boxH}
 

@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unsafe"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/terminal"
 )
@@ -31,7 +33,84 @@ type terminalTab struct {
 	foreground   string
 	unreadOutput bool
 	bell         bool
+	pendingMore  bool
 	selection    termSelection
+}
+
+type scrollbackAnchor struct {
+	valid   bool
+	prevSB  int
+	prevTop int
+	idx     int
+	ptr     *uv.Cell
+}
+
+func captureScrollbackAnchor(s *terminal.Session, offset int) scrollbackAnchor {
+	if s == nil || s.VT == nil || s.AltScreen || offset <= 0 {
+		return scrollbackAnchor{}
+	}
+	sb := s.VT.Scrollback()
+	if sb == nil {
+		return scrollbackAnchor{}
+	}
+	lines := sb.Lines()
+	prevSB := len(lines)
+	if prevSB == 0 {
+		return scrollbackAnchor{}
+	}
+	prevTop := max(0, min(prevSB-1, prevSB-offset))
+	a := scrollbackAnchor{
+		valid:   true,
+		prevSB:  prevSB,
+		prevTop: prevTop,
+		idx:     -1,
+	}
+	for i := prevTop; i < prevSB; i++ {
+		if len(lines[i]) > 0 {
+			a.idx = i
+			a.ptr = unsafe.SliceData(lines[i])
+			return a
+		}
+	}
+	for i := prevTop - 1; i >= 0; i-- {
+		if len(lines[i]) > 0 {
+			a.idx = i
+			a.ptr = unsafe.SliceData(lines[i])
+			return a
+		}
+	}
+	return a
+}
+
+func resolveScrollbackOffset(s *terminal.Session, offset int, a scrollbackAnchor) (newOffset, evicted int) {
+	if !a.valid || s == nil || s.VT == nil || s.AltScreen {
+		return 0, 0
+	}
+	sb := s.VT.Scrollback()
+	if sb == nil {
+		return 0, 0
+	}
+	newLines := sb.Lines()
+	newSB := len(newLines)
+	if newSB == 0 {
+		return 0, a.prevSB
+	}
+	if a.idx >= 0 && a.ptr != nil {
+		for i := min(a.idx, newSB-1); i >= 0; i-- {
+			if len(newLines[i]) > 0 && unsafe.SliceData(newLines[i]) == a.ptr {
+				evicted = a.idx - i
+				newTop := a.prevTop - evicted
+				if newTop < 0 {
+					return newSB, evicted
+				}
+				return newSB - newTop, evicted
+			}
+		}
+		// Anchor was evicted or scrollback was cleared.
+		return newSB, a.idx + 1
+	}
+	pushed := max(0, newSB-a.prevSB)
+	return min(newSB, offset+pushed), 0
 }
 
 func (tab *terminalTab) displayName(defaultShell string) string {
@@ -131,12 +210,16 @@ func (a *App) startSessionForTab(tab *terminalTab, dir string) (*terminal.Sessio
 		DefaultFG:       fg,
 		DefaultBG:       bg,
 		OnDataReady: func() {
-			a.postQuiet(func() {
+			a.wakeTerminals()
+			select {
+			case a.updates <- func() {
 				if tab.closed || tab.session != sessionRef {
 					return
 				}
 				a.drainTerminalTab(tab)
-			})
+			}:
+			default:
+			}
 		},
 		OnExited: func(info terminal.ExitInfo) {
 			a.post(func() {
@@ -200,6 +283,28 @@ func (a *App) startSessionForTab(tab *terminalTab, dir string) (*terminal.Sessio
 	return s, nil
 }
 
+func (a *App) wakeTerminals() {
+	if a.termWake == nil {
+		return
+	}
+	select {
+	case a.termWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) drainPendingTerminals() {
+	tabs := append([]*terminalTab(nil), a.terminals...)
+	for _, tab := range tabs {
+		if tab == nil || tab.closed || tab.session == nil {
+			continue
+		}
+		if tab.pendingMore || tab.session.HasPendingOutput() {
+			a.drainTerminalTab(tab)
+		}
+	}
+}
+
 func (a *App) drainTerminalTab(tab *terminalTab) {
 	if tab == nil || tab.closed || tab.session == nil {
 		return
@@ -209,21 +314,34 @@ func (a *App) drainTerminalTab(tab *terminalTab) {
 		a.feedTerminalTab(tab, data)
 	}
 	if more {
+		tab.pendingMore = true
+		// Never block the UI thread on a.updates when other producers fill the queue.
+		a.wakeTerminals()
 		sessionRef := tab.session
-		a.postQuiet(func() {
+		select {
+		case a.updates <- func() {
 			if tab.closed || tab.session != sessionRef {
 				return
 			}
 			a.drainTerminalTab(tab)
-		})
+		}:
+		default:
+		}
+	} else {
+		tab.pendingMore = false
 	}
 }
 
 func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 	s := tab.session
 	prevTitle := s.Title
-	prevSB := terminalScrollbackLen(s)
 	wasAlt := s.AltScreen
+	active := a.terminalActive == tab
+	offset := tab.offset
+	if active {
+		offset = a.termOffset
+	}
+	anchor := captureScrollbackAnchor(s, offset)
 
 	s.Feed(data)
 
@@ -231,21 +349,25 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		tab.cwd = s.CWD
 	}
 
-	// Keep the user's viewport pinned to the lines they are reading when scrolled up.
-	active := a.terminalActive == tab
-	offset := tab.offset
-	if active {
-		offset = a.termOffset
-	}
+	// Keep the user's viewport pinned to the lines they are reading even when
+	// the scrollback buffer is full and evicts older lines.
 	if s.AltScreen {
 		offset = 0
 		if !wasAlt {
 			tab.selection = termSelection{}
 		}
 	} else if offset > 0 {
-		newSB := s.VT.ScrollbackLen()
-		if newSB > prevSB {
-			offset = min(newSB, offset+(newSB-prevSB))
+		var evicted int
+		offset, evicted = resolveScrollbackOffset(s, offset, anchor)
+		if evicted > 0 && tab.selection.Active {
+			tab.selection.Anchor.Row -= evicted
+			tab.selection.Head.Row -= evicted
+			if tab.selection.Anchor.Row < 0 && tab.selection.Head.Row < 0 {
+				tab.selection = termSelection{}
+			} else {
+				tab.selection.Anchor.Row = max(0, tab.selection.Anchor.Row)
+				tab.selection.Head.Row = max(0, tab.selection.Head.Row)
+			}
 		}
 	}
 	tab.offset = offset

@@ -1144,7 +1144,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			}
 		}
 	}
-	if a.panelVisible && a.panelRect.contains(x, y) {
+	if a.panelVisible && (a.panelRect.contains(x, y) || (wheel != 0 && a.panelScrollRect.contains(x, y))) {
 		a.panelMouse(e, fresh, wheel, previous)
 		return
 	}

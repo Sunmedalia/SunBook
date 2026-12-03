@@ -260,7 +260,9 @@ type App struct {
 	termFind                                              *terminalFind
 	termFocusedSession                                    *terminal.Session
 	termInspecting                                        bool
+	termWake                                              chan struct{}
 	panelMaximized                                        bool
+	panelHeaderRect, panelScrollRect                      rect
 	windowFocused                                         bool
 	lastCursorStyle                                       tcell.CursorStyle
 	closingTerminals                                      sync.WaitGroup
@@ -340,7 +342,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{canonicalFolderPath(root)}
 	}
@@ -424,6 +426,8 @@ func (a *App) Run() error {
 			a.updatePluginCommands()
 		case f := <-a.updates:
 			f()
+		case <-a.termWake:
+			a.drainPendingTerminals()
 		case <-timer.C:
 		case ev, ok := <-a.screen.EventQ():
 			if !ok {

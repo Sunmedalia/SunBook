@@ -409,6 +409,17 @@ func (s *Session) DrainOutput(maxBytes int) ([]byte, bool) {
 	return chunk, more
 }
 
+// HasPendingOutput reports whether coalesced PTY output bytes are currently queued.
+func (s *Session) HasPendingOutput() bool {
+	if s == nil {
+		return false
+	}
+	s.outMu.Lock()
+	has := len(s.outBuf) > 0
+	s.outMu.Unlock()
+	return has
+}
+
 func (s *Session) runSendLoop(w io.Writer) {
 	defer close(s.sendDone)
 	for {

@@ -335,11 +335,11 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 			m.Mod |= uv.ModAlt
 		}
 		switch {
-		case buttons&tcell.Button1 != 0:
+		case buttons&tcell.ButtonPrimary != 0:
 			m.Button = uv.MouseLeft
-		case buttons&tcell.Button2 != 0:
+		case buttons&tcell.ButtonMiddle != 0:
 			m.Button = uv.MouseMiddle
-		case buttons&tcell.Button3 != 0:
+		case buttons&tcell.ButtonSecondary != 0:
 			m.Button = uv.MouseRight
 		case wheel < 0:
 			m.Button = uv.MouseWheelUp
@@ -349,10 +349,10 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 		switch {
 		case wheel != 0:
 			a.term.Mouse(uv.MouseWheelEvent(m))
-		case buttons == 0 && previous&(tcell.Button1|tcell.Button2|tcell.Button3) != 0:
-			if previous&tcell.Button1 != 0 {
+		case buttons == 0 && previous&(tcell.ButtonPrimary|tcell.ButtonMiddle|tcell.ButtonSecondary) != 0:
+			if previous&tcell.ButtonPrimary != 0 {
 				m.Button = uv.MouseLeft
-			} else if previous&tcell.Button2 != 0 {
+			} else if previous&tcell.ButtonMiddle != 0 {
 				m.Button = uv.MouseMiddle
 			} else {
 				m.Button = uv.MouseRight
@@ -396,8 +396,8 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 		}
 	}
 
-	// Right-click: copy active selection if present, else paste from clipboard.
-	if buttons&tcell.Button3 != 0 && previous&tcell.Button3 == 0 {
+	// Right-click (ButtonSecondary): copy active selection if present, else paste from clipboard.
+	if buttons&tcell.ButtonSecondary != 0 && previous&tcell.ButtonSecondary == 0 {
 		a.focus = "terminal"
 		if a.terminalActive != nil && a.terminalActive.selection.Active {
 			a.copyTerminalSelection()

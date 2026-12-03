@@ -81,22 +81,34 @@ func (a *App) layout() {
 		a.panelMaximized = false
 	}
 	a.panelRect = rect{}
+	a.panelHeaderRect = rect{}
+	a.panelScrollRect = rect{}
 	a.panelDivider = rect{}
 	if a.panelVisible && h >= 14 {
+		var outer rect
 		if a.panelMaximized {
 			ph := max(3, h-topChrome-bottomChrome-1)
-			a.panelRect = rect{start, topChrome + 1, width, ph}
+			outer = rect{start, topChrome + 1, width, ph}
 			bottom = topChrome
 		} else if a.panelDock == "right" && width >= 64 {
 			pw := max(28, min(a.panelWidth, width-31))
 			width -= pw + 1
-			a.panelRect = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
+			outer = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
 			a.panelDivider = rect{start + width, topChrome, 1, max(0, h-topChrome-bottomChrome)}
 		} else {
 			ph := max(3, min(a.panelHeight, h-9))
-			a.panelRect = rect{start, h - bottomChrome - ph, width, ph}
-			bottom = a.panelRect.Y - 1
+			outer = rect{start, h - bottomChrome - ph, width, ph}
+			bottom = outer.Y - 1
 			a.panelDivider = rect{start, bottom, width, 1}
+		}
+		a.panelHeaderRect = rect{outer.X, outer.Y - 1, outer.W, 1}
+		if a.panel == "Terminal" && outer.W > 2 {
+			// Reserve a dedicated 1-column scrollbar track outside the PTY grid so
+			// scrollbars never obscure the terminal's rightmost column or cursor.
+			a.panelRect = rect{outer.X, outer.Y, outer.W - 1, outer.H}
+			a.panelScrollRect = rect{outer.X + outer.W - 1, outer.Y, 1, outer.H}
+		} else {
+			a.panelRect = outer
 		}
 	}
 	a.editorArea = rect{start, topChrome, width, max(0, bottom-topChrome)}
@@ -849,8 +861,11 @@ func matchingBrackets(s string, head int) (int, int) {
 	return -1, -1
 }
 func (a *App) drawPanel() {
-	r := a.panelRect
-	a.fill(rect{r.X, r.Y - 1, r.W, 1}, a.chrome)
+	r := a.panelHeaderRect
+	if r.W <= 0 {
+		r = rect{a.panelRect.X, a.panelRect.Y - 1, a.panelRect.W, 1}
+	}
+	a.fill(r, a.chrome)
 	right := r.X + r.W - 1
 	action := func(label, id, hint string, compact bool, minLeft int) bool {
 		label = a.actionLabel(id, label, compact)
@@ -859,7 +874,7 @@ func (a *App) drawPanel() {
 			return false
 		}
 		right -= width
-		a.drawButton(right, r.Y-1, label, id, hint, false)
+		a.drawButton(right, r.Y, label, id, hint, false)
 		right--
 		return true
 	}
@@ -916,11 +931,11 @@ func (a *App) drawPanel() {
 		if x+width > limit {
 			continue
 		}
-		x += a.drawButton(x, r.Y-1, label, v.id, "Show "+v.name, a.panel == v.name) + 1
+		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
 		if x+3 <= right {
-			x += a.drawButton(x, r.Y-1, "+", "terminal.new", "New terminal session", false) + 1
+			x += a.drawButton(x, r.Y, "+", "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
 			name := tab.displayName(a.cfg.Shell)
@@ -947,11 +962,11 @@ func (a *App) drawPanel() {
 					}
 				}
 			}
-			a.drawButton(x, r.Y-1, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
+			a.drawButton(x, r.Y, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
 		}
 	}
 	if x == r.X+1 {
-		a.put(x, r.Y-1, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
+		a.put(x, r.Y, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
 	}
 	switch a.panel {
 	case "Terminal":
@@ -1032,11 +1047,8 @@ func (a *App) drawTerminal() {
 	}
 	a.termScrollTop = max(0, sbLen-a.termOffset)
 
-	hasScrollbar := sbLen > 0 && !a.term.AltScreen && r.W > 2
+	hasScrollbar := sbLen > 0 && !a.term.AltScreen && a.panelScrollRect.W == 1
 	contentW := r.W
-	if hasScrollbar {
-		contentW = r.W - 1
-	}
 
 	tab := a.terminalActive
 	selActive := tab != nil && tab.selection.Active
@@ -1171,7 +1183,7 @@ func (a *App) drawTerminal() {
 	}
 
 	if hasScrollbar {
-		a.drawContentScrollbar(r, &a.termScrollTop, sbLen+r.H, "terminal", 0)
+		a.drawContentScrollbar(rect{r.X, r.Y, r.W + a.panelScrollRect.W, r.H}, &a.termScrollTop, sbLen+r.H, "terminal", 0)
 	}
 	if a.termOffset > 0 && !a.term.AltScreen && a.termFind == nil && contentW >= 18 {
 		pill := fmt.Sprintf("↑ %d/%d · End", a.termOffset, sbLen)

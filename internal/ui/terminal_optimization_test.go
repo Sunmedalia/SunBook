@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,5 +373,260 @@ func TestTerminalHeaderButtonsNoOverlapAcrossAllSizesAndStates(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestTerminalDrainContinuationDoesNotDeadlockWhenUpdatesFull(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	tab := a.terminalActive
+
+	// Emit >200 KiB from the PTY so a single 128 KiB drain leaves more buffered bytes.
+	tab.session.Paste("python3 -c 'import sys; sys.stdout.write(\"A\"*200000 + \"\\nDRAIN_END\\n\")'\n")
+	deadline := time.After(4 * time.Second)
+	for !tab.session.HasPendingOutput() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for PTY output")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// Let the PTY buffer accumulate more than one drain slice.
+	time.Sleep(80 * time.Millisecond)
+
+	// Fill a.updates completely to simulate saturated producers.
+	for len(a.updates) < cap(a.updates) {
+		a.updates <- func() {}
+	}
+
+	// Drain directly on the UI goroutine: must NOT block/deadlock on full a.updates.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.drainTerminalTab(tab)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainTerminalTab deadlocked when a.updates was full")
+	}
+
+	// Clear dummy queue entries and drain remaining output via termWake/drainPendingTerminals.
+	for len(a.updates) > 0 {
+		<-a.updates
+	}
+	waitDeadline := time.After(4 * time.Second)
+	for !strings.Contains(tab.session.VT.String(), "DRAIN_END") {
+		select {
+		case <-a.termWake:
+			a.drainPendingTerminals()
+		case u := <-a.updates:
+			u()
+		case <-waitDeadline:
+			t.Fatal("failed to finish draining remaining terminal output")
+		}
+	}
+}
+
+func TestTerminalAsyncPasteCancelledOnSessionSwitchOrRestart(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	first := a.terminalActive
+	a.newTerminal()
+	second := a.terminalActive
+	a.selectTerminal(first)
+	for len(a.updates) > 0 {
+		(<-a.updates)()
+	}
+
+	// 1. Switch from first to second while clipboard read is in flight.
+	a.clipboard.SetInternal("echo WRONG_TARGET_SWITCH\n")
+	a.message = ""
+	a.readClipboard()
+	a.selectTerminal(second)
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Paste cancelled") })
+	time.Sleep(80 * time.Millisecond)
+	for len(a.updates) > 0 {
+		(<-a.updates)()
+	}
+	if strings.Contains(second.session.VT.String(), "WRONG_TARGET_SWITCH") {
+		t.Fatal("async paste leaked into newly switched terminal session")
+	}
+
+	// 2. Restart active terminal while clipboard read is in flight.
+	a.clipboard.SetInternal("echo WRONG_TARGET_RESTART\n")
+	a.message = ""
+	a.readClipboard()
+	a.restartTerminal(second)
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Paste cancelled") })
+	time.Sleep(80 * time.Millisecond)
+	for len(a.updates) > 0 {
+		(<-a.updates)()
+	}
+	if strings.Contains(second.session.VT.String(), "WRONG_TARGET_RESTART") {
+		t.Fatal("async paste leaked into restarted terminal session")
+	}
+}
+
+func TestTerminalScrollbarDoesNotObscureLastColumnOrCursor(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	if a.panelScrollRect.W != 1 || a.term.VT.Width() != a.panelRect.W {
+		t.Fatalf("expected dedicated scrollbar column and matching PTY width: scroll=%+v panel=%+v vtW=%d", a.panelScrollRect, a.panelRect, a.term.VT.Width())
+	}
+	w := a.term.VT.Width()
+	// Populate scrollback and fill an entire visible line all the way to the rightmost VT column.
+	fullLine := strings.Repeat("a", w-1) + "Z"
+	a.term.Feed([]byte(strings.Repeat("scroll line\r\n", 40) + "\x1b[2J\x1b[H" + fullLine))
+	a.draw()
+
+	// Verify VT holds 'Z' in its last column and the screen renders 'Z' right there,
+	// while the scrollbar occupies its own column immediately to the right.
+	cell := a.term.VT.CellAt(w-1, 0)
+	if cell == nil || cell.Content != "Z" {
+		t.Fatalf("VT last column missing Z: %+v", cell)
+	}
+	ch, _, _ := a.screen.Get(a.panelRect.X+w-1, a.panelRect.Y)
+	if ch != "Z" {
+		t.Fatalf("scrollbar obscured VT last column: got %q, want %q", ch, "Z")
+	}
+	sbCh, _, _ := a.screen.Get(a.panelScrollRect.X, a.panelScrollRect.Y)
+	if sbCh != "│" && sbCh != "▐" {
+		t.Fatalf("expected scrollbar glyph in dedicated track, got %q", sbCh)
+	}
+}
+
+func TestTerminalRightClickUsesButtonSecondaryAndForwardsCorrectly(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	a.term.Feed([]byte("\x1b[2J\x1b[Hcopy_target rest"))
+	a.draw()
+	r := a.panelRect
+
+	// Select "copy_target" via double-click.
+	click(a, r.X+2, r.Y)
+	click(a, r.X+2, r.Y)
+	if !a.terminalActive.selection.Active {
+		t.Fatal("double-click did not select word")
+	}
+
+	// Middle click (ButtonMiddle) must NOT trigger right-click copy.
+	a.message = ""
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.ButtonMiddle, 0))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y, 0, 0))
+	if !a.terminalActive.selection.Active {
+		t.Fatal("middle click unexpectedly triggered right-click copy")
+	}
+
+	// Right click (ButtonSecondary) copies selection and clears it.
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.ButtonSecondary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y, 0, 0))
+	if a.terminalActive.selection.Active {
+		t.Fatal("ButtonSecondary right click did not copy and clear selection")
+	}
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if a.clipboard.Text != "copy_target" {
+		t.Fatalf("right click copied %q, want %q", a.clipboard.Text, "copy_target")
+	}
+
+	// Child mouse reporting: ButtonSecondary -> SGR right button (2), ButtonMiddle -> middle (1).
+	a.term.Paste("stty raw -echo; printf 'MOUSE_%s\\n' READY; dd bs=1 count=18 2>/dev/null | od -An -tx1; stty sane\n")
+	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), "MOUSE_READY") })
+	a.term.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonSecondary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, 0, 0))
+	waitUpdates(t, a, func() bool {
+		out := strings.Join(strings.Fields(a.term.VT.String()), " ")
+		// "\x1b[<2;3;2M" = 1b 5b 3c 32 3b 33 3b 32 4d and release "...6d"
+		return strings.Contains(out, "1b 5b 3c 32 3b 33 3b 32 4d") && strings.Contains(out, "1b 5b 3c 32 3b 33 3b 32 6d")
+	})
+}
+
+func TestTerminalScrollbackAnchorStableAtMaxCapacity(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	// Use a small scrollback cap to exercise full-buffer eviction deterministically.
+	a.term.VT.SetScrollbackSize(10)
+	var initLines strings.Builder
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&initLines, "HIST_%02d\r\n", i)
+	}
+	a.feedTerminalTab(a.terminalActive, []byte(initLines.String()))
+	if a.term.VT.ScrollbackLen() != 10 {
+		t.Fatalf("expected full scrollback of 10, got %d", a.term.VT.ScrollbackLen())
+	}
+
+	// Pin viewport top at scrollback index 6 (offset = 10 - 6 = 4).
+	a.termOffset = 4
+	a.terminalActive.offset = 4
+	wantTop := snapshotTerminalLine(a.term, 6).Text
+	if wantTop == "" {
+		t.Fatal("expected non-empty line at scrollback index 6")
+	}
+
+	// Append 1 line while scrollback is full: line 0 evicts, target moves to index 5, offset must become 5.
+	a.feedTerminalTab(a.terminalActive, []byte("HIST_30\r\n"))
+	viewTop := a.term.VT.ScrollbackLen() - a.termOffset
+	if got := snapshotTerminalLine(a.term, viewTop).Text; got != wantTop {
+		t.Fatalf("viewport jumped after 1 full-buffer line: got %q at row %d, want %q", got, viewTop, wantTop)
+	}
+
+	// Append 3 more lines: viewport must remain pinned on the exact same line.
+	a.feedTerminalTab(a.terminalActive, []byte("HIST_31\r\nHIST_32\r\nHIST_33\r\n"))
+	viewTop = a.term.VT.ScrollbackLen() - a.termOffset
+	if got := snapshotTerminalLine(a.term, viewTop).Text; got != wantTop {
+		t.Fatalf("viewport jumped after 3 more lines: got %q at row %d, want %q", got, viewTop, wantTop)
+	}
+
+	// Append 20 more lines to evict the anchored line completely: offset must clamp to oldest row (0).
+	var burst strings.Builder
+	for i := 34; i < 54; i++ {
+		fmt.Fprintf(&burst, "HIST_%02d\r\n", i)
+	}
+	a.feedTerminalTab(a.terminalActive, []byte(burst.String()))
+	if a.termOffset != a.term.VT.ScrollbackLen() {
+		t.Fatalf("evicted anchor did not clamp to oldest visible line: offset=%d sb=%d", a.termOffset, a.term.VT.ScrollbackLen())
+	}
+}
+
+func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	// '\u212a' (Kelvin Sign 'K', 3 UTF-8 bytes) folds to 'k' (1 byte).
+	// '\u0130' (Latin Capital I With Dot Above 'İ', 2 UTF-8 bytes) folds to "i\u0307" (3 bytes).
+	a.term.Feed([]byte("\x1b[2J\x1b[H\u212aX\r\n\u0130X\r\n"))
+	a.draw()
+
+	a.openTerminalFind()
+	a.insertTerminalFind("x")
+	if len(a.termFind.Matches) != 2 {
+		t.Fatalf("expected 2 matches for 'x', got %d: %+v", len(a.termFind.Matches), a.termFind.Matches)
+	}
+	for i, m := range a.termFind.Matches {
+		if m.StartCol != 1 || m.EndCol != 1 {
+			t.Fatalf("match %d highlighted wrong columns (%d..%d), want (1..1) for 'X'", i, m.StartCol, m.EndCol)
+		}
+	}
+
+	// Searching 'k' must match '\u212a' at col 0.
+	a.termFind.Query, a.termFind.Cursor = "", 0
+	a.insertTerminalFind("k")
+	if len(a.termFind.Matches) != 1 || a.termFind.Matches[0].StartCol != 0 || a.termFind.Matches[0].EndCol != 0 {
+		t.Fatalf("expected 'k' to match Kelvin sign at col 0..0, got %+v", a.termFind.Matches)
 	}
 }
