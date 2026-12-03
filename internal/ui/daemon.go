@@ -111,6 +111,7 @@ func canonicalFSPath(path string) string {
 type DaemonClientHandle interface {
 	SetDetachNotice(reason, message string, exitCode int)
 	SetWriteDeadline(t time.Time) error
+	Disconnected() <-chan struct{}
 }
 
 // AttachEvent delivers a newly initialized remote screen to App's event loop.
@@ -147,12 +148,13 @@ type DaemonInfo struct {
 // DaemonHost connects App to a background daemon server. When nil, App runs in
 // standalone foreground mode.
 type DaemonHost struct {
-	SelfID        string
-	AttachCh      <-chan AttachEvent
-	ShutdownCh    <-chan struct{}
-	OnStateChange func(DaemonSnapshot)
-	ListDaemons   func() ([]DaemonInfo, error)
-	KillDaemon    func(id string, force bool) error
+	SelfID          string
+	AttachCh        <-chan AttachEvent
+	ShutdownCh      <-chan struct{}
+	OnStateChange   func(DaemonSnapshot)
+	OnShutdownBegin func()
+	ListDaemons     func() ([]DaemonInfo, error)
+	KillDaemon      func(id string, force bool) error
 }
 
 // NewDaemon constructs an App backed by a lightweight detached screen, ready to
@@ -274,6 +276,14 @@ func (a *App) attachClient(ev AttachEvent) {
 func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async bool) {
 	oldScreen := a.screen
 	oldHandle := a.clientHandle
+	if oldHandle != nil {
+		oldHandle.SetDetachNotice(reason, message, exitCode)
+		if async {
+			_ = oldHandle.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		} else {
+			_ = oldHandle.SetWriteDeadline(time.Now().Add(1500 * time.Millisecond))
+		}
+	}
 	if oldScreen != nil && oldScreen != a.detachedScreen {
 		w, h := oldScreen.Size()
 		if a.detachedScreen != nil && w > 0 && h > 0 {
@@ -296,14 +306,6 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	if oldScreen == nil || oldScreen == a.detachedScreen {
 		return
 	}
-	if oldHandle != nil {
-		oldHandle.SetDetachNotice(reason, message, exitCode)
-		if async {
-			_ = oldHandle.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		} else {
-			_ = oldHandle.SetWriteDeadline(time.Now().Add(1500 * time.Millisecond))
-		}
-	}
 	if async {
 		go oldScreen.Fini()
 	} else {
@@ -314,6 +316,23 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 func (a *App) detachClient(reason, message string, exitCode int, async bool) {
 	a.releaseAttachedScreen(reason, message, exitCode, async)
 	a.syncDaemonState(true)
+}
+
+func (a *App) detachIfClientDisconnected() bool {
+	if a.daemon == nil || !a.attached || a.clientHandle == nil {
+		return false
+	}
+	dis := a.clientHandle.Disconnected()
+	if dis == nil {
+		return false
+	}
+	select {
+	case <-dis:
+		a.detachClient("disconnect", "", 0, true)
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) detachToBackground() {
@@ -328,6 +347,9 @@ func (a *App) detachToBackground() {
 func (a *App) shutdownFromDaemon(message string) {
 	a.shuttingDown.Store(true)
 	a.quit = true
+	if a.daemon != nil && a.daemon.OnShutdownBegin != nil {
+		a.daemon.OnShutdownBegin()
+	}
 	_ = a.saveSession()
 	if a.attached {
 		a.detachClient("shutdown", message, 0, false)

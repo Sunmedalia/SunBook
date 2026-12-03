@@ -14,14 +14,54 @@ import (
 	"time"
 )
 
+// SpawnHelperArg is an internal argument used to double-exec the daemon so it
+// is immediately reparented to PID 1 and never becomes a zombie while the
+// launching client process is still running.
+const SpawnHelperArg = "--daemon-spawn-helper"
+
 // IgnoreSIGHUP detaches the daemon process from terminal hangup signals.
 func IgnoreSIGHUP() {
 	signal.Ignore(syscall.SIGHUP)
 }
 
-// SpawnAndWait launches a detached sunbook daemon process with Setsid=true and
-// waits on an anonymous startup pipe (child fd 3) until the daemon reports READY
-// or an explicit startup error.
+// RunSpawnHelper runs in the short-lived intermediate launcher process to start
+// the actual Setsid daemon grandchild and exit immediately.
+func RunSpawnHelper(args []string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		SignalReady(3, err)
+		return err
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		SignalReady(3, err)
+		return err
+	}
+	defer devNull.Close()
+
+	readyFile := os.NewFile(3, "daemon-ready")
+	if readyFile == nil {
+		return errors.New("missing daemon ready pipe fd 3")
+	}
+	defer readyFile.Close()
+
+	cmd := exec.Command(exe, args...)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.ExtraFiles = []*os.File{readyFile}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(readyFile, "ERR:%s\n", strings.ReplaceAll(err.Error(), "\n", " "))
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
+}
+
+// SpawnAndWait launches a detached sunbook daemon process via an intermediate
+// helper (double-exec) so the daemon is reparented to PID 1 with Setsid=true,
+// and waits on an anonymous startup pipe (child fd 3) until READY or error.
 func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -39,21 +79,18 @@ func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 	}
 	defer devNull.Close()
 
-	fullArgs := append([]string{"--daemon-ready-fd=3"}, args...)
+	fullArgs := append([]string{SpawnHelperArg, "--daemon-ready-fd=3"}, args...)
 	cmd := exec.Command(exe, fullArgs...)
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.ExtraFiles = []*os.File{w}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := cmd.Start(); err != nil {
 		_ = w.Close()
 		return err
 	}
 	_ = w.Close()
-	// Release parent handle so the detached daemon can outlive this client.
-	_ = cmd.Process.Release()
 
 	type result struct {
 		line string
@@ -65,6 +102,10 @@ func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 		line, err := reader.ReadString('\n')
 		ch <- result{line: strings.TrimSpace(line), err: err}
 	}()
+
+	// Reap the short-lived intermediate helper immediately so the daemon
+	// grandchild is adopted by PID 1 and never turns into a zombie under us.
+	_ = cmd.Wait()
 
 	select {
 	case res := <-ch:

@@ -44,10 +44,11 @@ type Server struct {
 
 	listener net.Listener
 
-	attachCh   chan AttachConnection
-	shutdownCh chan struct{}
-	shutOnce   sync.Once
-	closeOnce  sync.Once
+	attachCh          chan AttachConnection
+	shutdownCh        chan struct{}
+	shutOnce          sync.Once
+	beginShutdownOnce sync.Once
+	closeOnce         sync.Once
 
 	firstAttachCh   chan struct{}
 	firstAttachOnce sync.Once
@@ -108,6 +109,19 @@ func (s *Server) RequestShutdown() {
 	s.shutOnce.Do(func() { close(s.shutdownCh) })
 }
 
+// BeginShutdown stops accepting new connections and removes socket/metadata
+// files immediately (without waiting for in-flight RPC handlers) so new
+// clients never discover or attach to a daemon that is already shutting down.
+func (s *Server) BeginShutdown() {
+	s.beginShutdownOnce.Do(func() {
+		s.RequestShutdown()
+		_ = s.listener.Close()
+		s.stateMu.Lock()
+		RemoveFiles(s.sockPath, s.metaPath)
+		s.stateMu.Unlock()
+	})
+}
+
 // SetShutdownHandler installs a synchronous callback invoked when a client
 // sends ModeShutdown. Returning ErrUnsavedChanges (or any error) rejects the
 // shutdown request and keeps the daemon running.
@@ -129,7 +143,11 @@ func (s *Server) UpdateState(st StateSnapshot) {
 	if st.Attached && !wasAttached {
 		s.lastAttachedAt = time.Now().UTC()
 	}
-	_ = s.writeMetadataLocked()
+	select {
+	case <-s.shutdownCh:
+	default:
+		_ = s.writeMetadataLocked()
+	}
 	s.stateMu.Unlock()
 }
 
@@ -297,6 +315,13 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 }
 
 func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
+	select {
+	case <-s.shutdownCh:
+		_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(false, "SunBook daemon is shutting down"))
+		_ = conn.Close()
+		return
+	default:
+	}
 	_ = conn.SetReadDeadline(time.Time{})
 	// Send Welcome BEFORE Screen.Init so the client enters raw mode and starts
 	// proxying terminal capability probe replies back to tcell.
@@ -342,8 +367,7 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 // Close stops accepting new connections and removes socket and metadata files.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
-		s.RequestShutdown()
-		_ = s.listener.Close()
+		s.BeginShutdown()
 		s.wg.Wait()
 		// Drain any unconsumed attach connections so no client hangs.
 		for {

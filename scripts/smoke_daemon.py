@@ -345,7 +345,35 @@ def main():
             raise AssertionError("trailing-space clean quit failed")
         s_space.close_master()
 
-        print("Daemon PTY smoke passed: Ctrl+Q keep-in-background modal, unsaved draft protection on --kill-daemon/--kill-all-daemons (+ --force), --no-session isolation, trailing-space filename preservation, unsaved buffer & PTY shell persistence, parent daemon reuse from subdirectory with Explorer reveal, multi-terminal takeover, unexpected disconnect protection, Quit completely dirty-doc chain, --list-daemons")
+        # 8. P2 regression: stalled client 1 (stops reading PTY while embedded shell floods output)
+        # must NOT block client 2 takeover or normal --kill-daemon.
+        s_stall = PtySession(binary, config, other_ws, env, args=(str(plain_file),))
+        sessions.append(s_stall)
+        s_stall.wait_for(lambda: "PLAIN_TARGET" in s_stall.screen.text, "stalled-client initial screen")
+        s_stall.write(b"\x1bOS")  # F4: open embedded shell
+        s_stall.wait_for(lambda: "\uf1f8" in s_stall.screen.text or "Kill" in s_stall.screen.text, "stalled-client terminal")
+        s_stall.paste("i=0; while [ $i -lt 4000 ]; do printf 'FLOOD_%04d 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\\n' \"$i\"; i=$((i+1)); done\n")
+        # Intentionally STOP reading s_stall.master while keeping s_stall.proc alive so
+        # its PTY and Unix socket output buffers saturate.
+        time.sleep(0.6)
+
+        s_takeover = PtySession(binary, config, other_ws, env)
+        sessions.append(s_takeover)
+        s_takeover.wait_for(
+            lambda: "PLAIN_TARGET" in s_takeover.screen.text and "FLOOD_" in s_takeover.screen.text,
+            "client 2 takes over while client 1 stops reading output",
+            timeout=8,
+        )
+        # Normal --kill-daemon must succeed promptly even while client 1 never resumed reading.
+        killed_stalled = run_cli(binary, config, env, "--kill-daemon", other_ws)
+        if killed_stalled.returncode != 0 or "Stopped SunBook daemon" not in killed_stalled.stdout:
+            raise AssertionError(f"--kill-daemon failed after stalled client takeover: rc={killed_stalled.returncode} out={killed_stalled.stdout!r} err={killed_stalled.stderr!r}")
+        if s_takeover.wait_exit() != 0:
+            raise AssertionError("client 2 did not exit cleanly after --kill-daemon")
+        s_takeover.close_master()
+        s_stall.cleanup()
+
+        print("Daemon PTY smoke passed: Ctrl+Q keep-in-background modal, unsaved draft protection on --kill-daemon/--kill-all-daemons (+ --force), --no-session isolation, trailing-space filename preservation, stalled-client takeover & shutdown, unsaved buffer & PTY shell persistence, parent daemon reuse from subdirectory with Explorer reveal, multi-terminal takeover, unexpected disconnect protection, Quit completely dirty-doc chain, --list-daemons")
     finally:
         for s in sessions:
             try:

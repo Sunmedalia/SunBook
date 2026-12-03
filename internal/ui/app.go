@@ -429,8 +429,13 @@ func (a *App) Run() error {
 		now := time.Now()
 		a.runScheduled(now)
 		a.paintIfDue(now)
+		a.detachIfClientDisconnected()
 		timer.Reset(time.Until(a.nextWake(time.Now())))
 		screenEvents := a.screen.EventQ()
+		var clientDisc <-chan struct{}
+		if a.attached && a.clientHandle != nil {
+			clientDisc = a.clientHandle.Disconnected()
+		}
 		select {
 		case <-a.ctx.Done():
 			return nil
@@ -438,6 +443,8 @@ func (a *App) Run() error {
 			a.attachClient(ev)
 		case <-shutdownCh:
 			a.shutdownFromDaemon("SunBook daemon stopped")
+		case <-clientDisc:
+			a.detachClient("disconnect", "", 0, true)
 		case <-sigs:
 			if a.daemon != nil {
 				a.shutdownFromDaemon("SunBook daemon stopped")
@@ -509,11 +516,18 @@ func (a *App) Run() error {
 				_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
 			}
 			a.refreshTerminalTheme()
+			a.detachIfClientDisconnected()
 		}
 		a.syncDaemonState(false)
 	}
-	if a.daemon != nil && a.attached {
-		a.detachClient("shutdown", "", 0, false)
+	if a.daemon != nil {
+		a.shuttingDown.Store(true)
+		if a.daemon.OnShutdownBegin != nil {
+			a.daemon.OnShutdownBegin()
+		}
+		if a.attached {
+			a.detachClient("shutdown", "", 0, false)
+		}
 	}
 	return nil
 }

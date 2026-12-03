@@ -38,6 +38,8 @@ func (h *stubClientHandle) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+func (h *stubClientHandle) Disconnected() <-chan struct{} { return nil }
+
 func (h *stubClientHandle) snapshot() (string, string, int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -249,6 +249,72 @@ func TestRemoteTtyDrainPreservesTeardownOutputOrder(t *testing.T) {
 	}
 }
 
+func TestRemoteTtyWriteTimeoutAndLockFreeSetWriteDeadline(t *testing.T) {
+	// 1. Bounded per-write timeout automatically disconnects a peer that never reads.
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	rt := NewRemoteTty(serverConn, tty.WindowSize{Width: 80, Height: 24})
+	rt.SetWriteTimeout(80 * time.Millisecond)
+
+	start := time.Now()
+	if _, err := rt.Write([]byte("blocked output")); err == nil {
+		t.Fatal("expected write timeout when peer never reads")
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("write timeout took too long: %v", elapsed)
+	}
+	select {
+	case <-rt.Disconnected():
+	default:
+		t.Fatal("expected Disconnected() closed immediately after write timeout")
+	}
+	// Subsequent writes in the same frame must fail immediately without waiting again.
+	start = time.Now()
+	if _, err := rt.Write([]byte("second write")); err != io.ErrClosedPipe {
+		t.Fatalf("expected io.ErrClosedPipe on subsequent write, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("subsequent write after failure should return immediately, took %v", elapsed)
+	}
+	_ = rt.Close()
+
+	// 2. SetWriteDeadline from another goroutine interrupts a blocked Write without
+	// deadlocking on writeMu.
+	serverConn2, clientConn2 := net.Pipe()
+	defer clientConn2.Close()
+	rt2 := NewRemoteTty(serverConn2, tty.WindowSize{Width: 80, Height: 24})
+	rt2.SetWriteTimeout(5 * time.Second)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := rt2.Write([]byte("stuck in write"))
+		writeDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	deadlineDone := make(chan error, 1)
+	go func() {
+		deadlineDone <- rt2.SetWriteDeadline(time.Now())
+	}()
+	select {
+	case err := <-deadlineDone:
+		if err != nil {
+			t.Fatalf("SetWriteDeadline failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("SetWriteDeadline deadlocked waiting on writeMu")
+	}
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked Write to fail after SetWriteDeadline(now)")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked Write did not unblock after SetWriteDeadline(now)")
+	}
+	_ = rt2.Close()
+}
+
 type fakeLocalTty struct {
 	mu       sync.Mutex
 	ws       tty.WindowSize
@@ -700,4 +766,79 @@ func TestServerShutdownTimeoutAndInProgressCodes(t *testing.T) {
 	if errors.Is(err, ErrShutdownRefused) || errors.Is(err, ErrUnsavedChanges) || errors.Is(err, ErrShutdownTimeout) {
 		t.Fatalf("in-progress error must stay distinct from refusal and timeout: %v", err)
 	}
+}
+
+func TestInitRemoteScreenInputFloodDoesNotDeadlock(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("TCELL_NEGOTIATE", "disable")
+	t.Setenv("TCELL_KEYBOARD_PROTOCOL", "legacy")
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	// Drain client side output so Init/EnableMouse/Fini writes succeed while we
+	// blast a large stdin burst (>256 events) before anyone reads EventQ().
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			if _, _, err := ReadFrame(clientConn); err != nil {
+				return
+			}
+		}
+	}()
+
+	rt := NewRemoteTty(serverConn, tty.WindowSize{Width: 80, Height: 24})
+	floodStop := make(chan struct{})
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		chunk := bytes.Repeat([]byte("a"), 512)
+		for range 16 {
+			select {
+			case <-floodStop:
+				return
+			default:
+			}
+			if err := WriteFrame(clientConn, FrameStdin, chunk); err != nil {
+				return
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		screen, _, err := InitRemoteScreen(rt, map[string]string{
+			"TERM":                    "xterm-256color",
+			"TCELL_NEGOTIATE":         "disable",
+			"TCELL_KEYBOARD_PROTOCOL": "legacy",
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		// Give the stdin burst time to arrive before EnableMouse/Fini without reading EventQ.
+		time.Sleep(50 * time.Millisecond)
+		screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
+		screen.EnablePaste()
+		screen.Fini()
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("InitRemoteScreen failed under input flood: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("InitRemoteScreen/EnableMouse/Fini deadlocked under stdin flood")
+	}
+	close(floodStop)
+	_ = clientConn.Close()
+	<-floodDone
+	<-drainDone
 }

@@ -24,6 +24,12 @@ import (
 var version = "0.4.0"
 
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == daemon.SpawnHelperArg {
+		if err := daemon.RunSpawnHelper(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	code, err := run()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sunbook:", err)
@@ -230,8 +236,8 @@ func runWithDaemon(cfgPath string, targetArg string) (int, error) {
 		if attachErr == nil {
 			break
 		}
-		// Retry once if an existing daemon exited between lock release and dial.
-		if attempt == 0 && matchedExisting && (errors.Is(attachErr, syscall.ECONNREFUSED) || os.IsNotExist(attachErr)) {
+		// Retry once if an existing daemon exited or started shutting down between lock release and dial.
+		if attempt == 0 && matchedExisting && (errors.Is(attachErr, syscall.ECONNREFUSED) || errors.Is(attachErr, syscall.ECONNRESET) || os.IsNotExist(attachErr) || strings.Contains(attachErr.Error(), "shutting down")) {
 			continue
 		}
 		break
@@ -285,6 +291,14 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				DirtyDocs: snap.DirtyDocs,
 				Terminals: snap.Terminals,
 			})
+		},
+		OnShutdownBegin: func() {
+			srvMu.RLock()
+			s := srv
+			srvMu.RUnlock()
+			if s != nil {
+				s.BeginShutdown()
+			}
 		},
 		ListDaemons: func() ([]ui.DaemonInfo, error) {
 			list, err := daemon.List(cfgPath)

@@ -4,28 +4,39 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v3/tty"
 )
+
+const defaultRemoteWriteTimeout = 500 * time.Millisecond
 
 // RemoteTty implements tcell.Tty over a framed Unix domain socket connection
 // to an attached sunbook client process.
 type RemoteTty struct {
 	conn net.Conn
 
-	writeMu      sync.Mutex
-	writesClosed bool
-	detachSent   bool
+	writeMu          sync.Mutex
+	writesClosed     bool
+	detachSent       bool
+	writeTimeoutNano atomic.Int64
+	hardDeadlineNano atomic.Int64
+
+	noticeMu     sync.Mutex
 	detachNotice DetachPayload
 
 	wsMu     sync.Mutex
 	ws       tty.WindowSize
 	resizeCh chan<- bool
 
-	readMu  sync.Mutex
-	pending []byte
-	stdinCh chan []byte
+	readMu        sync.Mutex
+	pending       []byte
+	stdinCh       chan []byte
+	initReadLimit atomic.Int64
+	initBytesRead int
+	initReleased  chan struct{}
+	initRelOnce   sync.Once
 
 	drainCh   chan struct{}
 	drainOnce sync.Once
@@ -48,13 +59,24 @@ func NewRemoteTty(conn net.Conn, initialWS tty.WindowSize) *RemoteTty {
 		conn:         conn,
 		ws:           initialWS,
 		stdinCh:      make(chan []byte, 64),
+		initReleased: make(chan struct{}),
 		drainCh:      make(chan struct{}),
 		eofCh:        make(chan struct{}),
 		readLoopDone: make(chan struct{}),
 		detachNotice: DetachPayload{Reason: DetachDisconnect},
 	}
+	rt.writeTimeoutNano.Store(int64(defaultRemoteWriteTimeout))
 	go rt.readLoop()
 	return rt
+}
+
+// SetWriteTimeout overrides the per-write deadline used to prevent a stalled
+// client from blocking the daemon's UI event loop indefinitely.
+func (r *RemoteTty) SetWriteTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultRemoteWriteTimeout
+	}
+	r.writeTimeoutNano.Store(int64(d))
 }
 
 func (r *RemoteTty) readLoop() {
@@ -94,7 +116,12 @@ func (r *RemoteTty) readLoop() {
 }
 
 func (r *RemoteTty) markEOF() {
-	r.eofOnce.Do(func() { close(r.eofCh) })
+	r.eofOnce.Do(func() {
+		r.wsMu.Lock()
+		r.resizeCh = nil
+		r.wsMu.Unlock()
+		close(r.eofCh)
+	})
 }
 
 // Disconnected returns a channel closed when the remote client disconnects.
@@ -120,26 +147,74 @@ func (r *RemoteTty) Start() error {
 }
 
 func (r *RemoteTty) Drain() error {
+	r.wsMu.Lock()
+	r.resizeCh = nil
+	r.wsMu.Unlock()
 	r.drainOnce.Do(func() { close(r.drainCh) })
 	return nil
 }
 
+// SetInitReadLimit caps the total bytes Read returns until ReleaseInitReadLimit
+// is called. This keeps tcell's internal input channels below capacity during
+// Screen.Init() so inputParser.post() cannot block while holding its mutex.
+func (r *RemoteTty) SetInitReadLimit(maxBytes int) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	r.initReadLimit.Store(int64(maxBytes))
+}
+
+// ReleaseInitReadLimit lifts any init read limit set by SetInitReadLimit.
+func (r *RemoteTty) ReleaseInitReadLimit() {
+	r.initReadLimit.Store(0)
+	r.initRelOnce.Do(func() { close(r.initReleased) })
+}
+
 // SetDetachNotice configures the FrameDetach payload sent when Stop/Close runs.
+// Uses its own mutex so callers never wait on a blocked Write().
 func (r *RemoteTty) SetDetachNotice(reason, message string, exitCode int) {
-	r.writeMu.Lock()
+	r.noticeMu.Lock()
 	r.detachNotice = DetachPayload{
 		Reason:   reason,
 		Message:  message,
 		ExitCode: exitCode,
 	}
-	r.writeMu.Unlock()
+	r.noticeMu.Unlock()
 }
 
-// SetWriteDeadline bounds teardown writes when detaching a stalled client.
+// SetWriteDeadline bounds teardown writes or interrupts a stalled Write without
+// acquiring writeMu (net.Conn.SetWriteDeadline is safe for concurrent use).
+// Clearing the hard deadline (t.IsZero()) never removes the per-write timeout.
 func (r *RemoteTty) SetWriteDeadline(t time.Time) error {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
+	if t.IsZero() {
+		r.hardDeadlineNano.Store(0)
+		return nil
+	}
+	r.hardDeadlineNano.Store(t.UnixNano())
 	return r.conn.SetWriteDeadline(t)
+}
+
+func (r *RemoteTty) effectiveWriteDeadline() time.Time {
+	timeout := time.Duration(r.writeTimeoutNano.Load())
+	if timeout <= 0 {
+		timeout = defaultRemoteWriteTimeout
+	}
+	dl := time.Now().Add(timeout)
+	if hard := r.hardDeadlineNano.Load(); hard > 0 {
+		hardTime := time.Unix(0, hard)
+		if hardTime.Before(dl) {
+			return hardTime
+		}
+	}
+	return dl
+}
+
+func (r *RemoteTty) failWriteLocked() {
+	r.writesClosed = true
+	r.markEOF()
+	r.closeOnce.Do(func() {
+		_ = r.conn.Close()
+	})
 }
 
 func (r *RemoteTty) Stop() error {
@@ -150,10 +225,13 @@ func (r *RemoteTty) Stop() error {
 		_ = r.Drain()
 		r.writeMu.Lock()
 		if !r.detachSent && !r.writesClosed {
+			r.noticeMu.Lock()
 			notice := r.detachNotice
+			r.noticeMu.Unlock()
 			if notice.Reason == "" {
 				notice.Reason = DetachDisconnect
 			}
+			_ = r.conn.SetWriteDeadline(r.effectiveWriteDeadline())
 			_ = WriteJSONFrame(r.conn, FrameDetach, notice)
 			r.detachSent = true
 		}
@@ -186,9 +264,31 @@ func (r *RemoteTty) Read(p []byte) (int, error) {
 	default:
 	}
 
+	maxN := len(p)
+	limit := int(r.initReadLimit.Load())
+	if limit > 0 {
+		rem := limit - r.initBytesRead
+		if rem <= 0 {
+			select {
+			case <-r.initReleased:
+				limit = 0
+			case <-r.drainCh:
+				return 0, io.EOF
+			case <-r.eofCh:
+				return 0, io.EOF
+			}
+		} else if rem < maxN {
+			maxN = rem
+		}
+	}
+	target := p[:maxN]
+
 	if len(r.pending) > 0 {
-		n := copy(p, r.pending)
+		n := copy(target, r.pending)
 		r.pending = r.pending[n:]
+		if limit > 0 {
+			r.initBytesRead += n
+		}
 		return n, nil
 	}
 
@@ -196,17 +296,23 @@ func (r *RemoteTty) Read(p []byte) (int, error) {
 	case <-r.drainCh:
 		return 0, io.EOF
 	case chunk := <-r.stdinCh:
-		n := copy(p, chunk)
+		n := copy(target, chunk)
 		if n < len(chunk) {
 			r.pending = append(r.pending[:0], chunk[n:]...)
+		}
+		if limit > 0 {
+			r.initBytesRead += n
 		}
 		return n, nil
 	case <-r.eofCh:
 		select {
 		case chunk := <-r.stdinCh:
-			n := copy(p, chunk)
+			n := copy(target, chunk)
 			if n < len(chunk) {
 				r.pending = append(r.pending[:0], chunk[n:]...)
+			}
+			if limit > 0 {
+				r.initBytesRead += n
 			}
 			return n, nil
 		default:
@@ -224,7 +330,9 @@ func (r *RemoteTty) Write(p []byte) (int, error) {
 	if r.writesClosed {
 		return 0, io.ErrClosedPipe
 	}
+	_ = r.conn.SetWriteDeadline(r.effectiveWriteDeadline())
 	if err := WriteFrame(r.conn, FrameStdout, p); err != nil {
+		r.failWriteLocked()
 		return 0, err
 	}
 	return len(p), nil
