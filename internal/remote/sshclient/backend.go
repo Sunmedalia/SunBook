@@ -39,6 +39,10 @@ type RemoteBackend struct {
 	runner *sshRunner
 	logs   *LogBuffer
 
+	reconnectSem    chan struct{} // cap 1; serializes manual & automatic reconnects
+	reconnectDelays []time.Duration
+	closeCh         chan struct{}
+
 	mu            sync.RWMutex
 	target        workspace.Target
 	boot          bootstrapResult
@@ -47,13 +51,17 @@ type RemoteBackend struct {
 	muxSess       *mux.Session
 	rpcConn       *jsonrpc2.Conn
 	tunnelCancel  context.CancelFunc
+	connGen       uint64
 	closed        bool
 	reconnecting  bool
+	autoReconn    bool
 
 	searchSeq atomic.Uint64
 	searchMu  sync.Mutex
 	searches  map[uint64]*searchWaiter
 }
+
+var defaultReconnectDelays = []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
 
 // NewRemoteBackendFromConn connects a RemoteBackend directly over an existing
 // io.ReadWriteCloser (such as a Unix socket to a local server.Start instance).
@@ -62,14 +70,17 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 	logs := NewLogBuffer(200, nil)
 	boot := bootstrapResult{Token: token}
 	rb := &RemoteBackend{
-		logs:     logs,
-		target:   target,
-		boot:     boot,
-		state:    workspace.StateConnecting,
-		searches: make(map[uint64]*searchWaiter),
+		logs:            logs,
+		reconnectSem:    make(chan struct{}, 1),
+		reconnectDelays: defaultReconnectDelays,
+		closeCh:         make(chan struct{}),
+		target:          target,
+		boot:            boot,
+		state:           workspace.StateConnecting,
+		searches:        make(map[uint64]*searchWaiter),
 	}
 	rb.target.IsRemote = true
-	if err := rb.attachTransport(ctx, rw, nil, token, buildID); err != nil {
+	if err := rb.attachTransport(ctx, rw, nil, token, buildID, nil); err != nil {
 		return nil, err
 	}
 	return rb, nil
@@ -77,8 +88,11 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 
 func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, boot bootstrapResult, runner *sshRunner, logs *LogBuffer) (*RemoteBackend, error) {
 	rb := &RemoteBackend{
-		runner: runner,
-		logs:   logs,
+		runner:          runner,
+		logs:            logs,
+		reconnectSem:    make(chan struct{}, 1),
+		reconnectDelays: defaultReconnectDelays,
+		closeCh:         make(chan struct{}),
 		target: workspace.Target{
 			IsRemote:    true,
 			Host:        runner.opts.Target.Host,
@@ -96,13 +110,25 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 		stateListener: runner.opts.OnState,
 		searches:      make(map[uint64]*searchWaiter),
 	}
-	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID); err != nil {
+	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID, nil); err != nil {
 		return nil, err
 	}
 	return rb, nil
 }
 
-func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, token, buildID string) error {
+func retireTransport(conn *jsonrpc2.Conn, m *mux.Session, cancel context.CancelFunc) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if m != nil {
+		_ = m.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, token, buildID string, newBoot *bootstrapResult) error {
 	m := mux.NewClient(rw)
 	rpcStream := jsonrpc2.NewBufferedStream(m.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
 	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(r))
@@ -122,9 +148,22 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	}
 
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		retireTransport(rpcConn, m, tunnelCancel)
+		return ErrRemoteDisconnected
+	}
+	oldConn := r.rpcConn
+	oldMux := r.muxSess
+	oldCancel := r.tunnelCancel
+
 	r.muxSess = m
 	r.rpcConn = rpcConn
 	r.tunnelCancel = tunnelCancel
+	r.connGen++
+	if newBoot != nil {
+		r.boot = *newBoot
+	}
 	r.target.OS = hello.OS
 	r.target.Arch = hello.Arch
 	if hello.Home != "" {
@@ -138,6 +177,11 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	r.state = workspace.StateConnected
 	listener := r.stateListener
 	r.mu.Unlock()
+
+	// Retire the replaced transport AFTER installing the authenticated replacement.
+	// Because r.muxSess already points to m, oldMux's OnClose callback ignores this
+	// intentional retirement.
+	retireTransport(oldConn, oldMux, oldCancel)
 
 	if listener != nil {
 		listener(workspace.StateConnected, "")
@@ -156,90 +200,174 @@ func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
 		r.mu.Unlock()
 		return
 	}
+	oldConn := r.rpcConn
+	oldCancel := r.tunnelCancel
 	r.rpcConn = nil
 	r.muxSess = nil
-	if r.tunnelCancel != nil {
-		r.tunnelCancel()
-		r.tunnelCancel = nil
-	}
-	canReconnect := r.runner != nil && !r.reconnecting
-	if canReconnect {
-		r.reconnecting = true
+	r.tunnelCancel = nil
+	lostGen := r.connGen
+	startAuto := r.runner != nil && !r.autoReconn
+	if startAuto {
+		r.autoReconn = true
+		r.state = workspace.StateReconnecting
+	} else if r.reconnecting || r.autoReconn {
 		r.state = workspace.StateReconnecting
 	} else {
 		r.state = workspace.StateDisconnected
 	}
+	stateAfter := r.state
 	listener := r.stateListener
 	r.mu.Unlock()
 
+	retireTransport(oldConn, nil, oldCancel)
 	r.failPendingSearches(ErrRemoteDisconnected)
 	if r.logs != nil && err != nil {
 		r.logs.Add("Remote transport closed: " + err.Error())
 	}
 	if listener != nil {
-		if canReconnect {
+		if stateAfter == workspace.StateReconnecting {
 			listener(workspace.StateReconnecting, "Connection lost; reconnecting…")
 		} else {
 			listener(workspace.StateDisconnected, "Disconnected from remote host")
 		}
 	}
-	if canReconnect {
-		go r.reconnectLoop()
+	if startAuto {
+		go r.reconnectLoop(lostGen)
 	}
 }
 
-func (r *RemoteBackend) reconnectLoop() {
-	delays := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
-	for i, delay := range delays {
-		time.Sleep(delay)
-		r.mu.RLock()
-		closed := r.closed
-		r.mu.RUnlock()
-		if closed {
-			return
+func (r *RemoteBackend) reconnectLoop(lostGen uint64) {
+	for {
+		delays := r.reconnectDelays
+		if len(delays) == 0 {
+			delays = defaultReconnectDelays
 		}
-		if r.logs != nil {
-			r.logs.Add(fmt.Sprintf("Reconnect attempt %d/%d…", i+1, len(delays)))
+		for i, delay := range delays {
+			timer := time.NewTimer(delay)
+			select {
+			case <-r.closeCh:
+				timer.Stop()
+				r.mu.Lock()
+				r.autoReconn = false
+				r.mu.Unlock()
+				return
+			case <-timer.C:
+			}
+
+			r.mu.RLock()
+			closed := r.closed
+			restored := r.state == workspace.StateConnected && r.muxSess != nil && r.connGen > lostGen
+			r.mu.RUnlock()
+			if closed || restored {
+				break
+			}
+			if r.logs != nil {
+				r.logs.Add(fmt.Sprintf("Reconnect attempt %d/%d…", i+1, len(delays)))
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := r.reconnect(ctx, lostGen, true)
+			cancel()
+			if err == nil {
+				break
+			}
+			if r.logs != nil {
+				r.logs.Add("Reconnect attempt failed: " + err.Error())
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := r.Reconnect(ctx)
-		cancel()
-		if err == nil {
-			return
+
+		r.mu.Lock()
+		if !r.closed && r.muxSess == nil && r.connGen > lostGen {
+			// A newer transport installed after lostGen also dropped before we exited;
+			// continue auto-reconnecting without losing the disconnect event.
+			lostGen = r.connGen
+			r.mu.Unlock()
+			continue
 		}
-		if r.logs != nil {
-			r.logs.Add("Reconnect attempt failed: " + err.Error())
+		r.autoReconn = false
+		stillDisconnected := !r.closed && (r.state != workspace.StateConnected || r.muxSess == nil) && !r.reconnecting
+		if stillDisconnected {
+			r.state = workspace.StateDisconnected
 		}
-	}
-	r.mu.Lock()
-	r.reconnecting = false
-	if !r.closed && r.state != workspace.StateConnected {
-		r.state = workspace.StateDisconnected
 		listener := r.stateListener
 		r.mu.Unlock()
-		if listener != nil {
+		if stillDisconnected && listener != nil {
 			listener(workspace.StateDisconnected, "Reconnect failed; click SSH badge to retry")
 		}
 		return
 	}
-	r.mu.Unlock()
 }
 
 // Reconnect re-attaches to the running remote server daemon (restarting it via
-// bootstrap if the daemon exited).
+// bootstrap if the daemon exited). Manual and automatic reconnect attempts are
+// serialized, and the previous transport is retired once the replacement is
+// authenticated and installed.
 func (r *RemoteBackend) Reconnect(ctx context.Context) error {
+	return r.reconnect(ctx, 0, false)
+}
+
+func (r *RemoteBackend) reconnect(ctx context.Context, lostGen uint64, skipIfRestored bool) error {
 	if r.runner == nil {
 		return errors.New("reconnect unsupported on direct connection")
 	}
+
+	select {
+	case r.reconnectSem <- struct{}{}:
+		defer func() { <-r.reconnectSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.closeCh:
+		return ErrRemoteDisconnected
+	}
+
+	opCtx, opCancel := context.WithCancel(ctx)
+	defer opCancel()
+	go func() {
+		select {
+		case <-r.closeCh:
+			opCancel()
+		case <-opCtx.Done():
+		}
+	}()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return ErrRemoteDisconnected
 	}
+	if skipIfRestored && r.state == workspace.StateConnected && r.muxSess != nil && r.connGen > lostGen {
+		r.mu.Unlock()
+		return nil
+	}
+	r.reconnecting = true
+	hadHealthy := r.muxSess != nil && r.state == workspace.StateConnected
 	r.state = workspace.StateReconnecting
 	boot := r.boot
 	listener := r.stateListener
 	r.mu.Unlock()
+
+	defer func() {
+		r.mu.Lock()
+		r.reconnecting = false
+		var notifyState workspace.ConnState
+		var notifyDetail string
+		if !r.closed && r.state == workspace.StateReconnecting {
+			if r.muxSess != nil && hadHealthy {
+				r.state = workspace.StateConnected
+				notifyState = workspace.StateConnected
+				notifyDetail = "Reconnect failed; kept existing connection"
+			} else if !r.autoReconn {
+				r.state = workspace.StateDisconnected
+				notifyState = workspace.StateDisconnected
+				notifyDetail = "Reconnect failed; click SSH badge to retry"
+			}
+		}
+		cb := r.stateListener
+		r.mu.Unlock()
+		if cb != nil && notifyState != "" {
+			cb(notifyState, notifyDetail)
+		}
+	}()
+
 	if listener != nil {
 		listener(workspace.StateReconnecting, "Reconnecting…")
 	}
@@ -247,7 +375,7 @@ func (r *RemoteBackend) Reconnect(ctx context.Context) error {
 	var broker *askpass.Broker
 	if r.runner.opts.AskpassHandler != nil {
 		var err error
-		broker, err = askpass.StartBroker(ctx, r.runner.opts.Executable, r.runner.opts.AskpassHandler)
+		broker, err = askpass.StartBroker(opCtx, r.runner.opts.Executable, r.runner.opts.AskpassHandler)
 		if err != nil {
 			return err
 		}
@@ -255,26 +383,32 @@ func (r *RemoteBackend) Reconnect(ctx context.Context) error {
 	}
 
 	// Fast path: re-attach directly to the still-running daemon socket.
-	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
-	tunnel, err := r.runner.openAttachTunnel(tunnelCtx, boot.Bin, boot.Socket, broker)
-	if err != nil {
-		tunnelCancel()
-	} else {
-		if err2 := r.attachTransport(ctx, tunnel, tunnelCancel, boot.Token, r.runner.opts.ServerBuildID); err2 == nil {
-			r.mu.Lock()
-			r.reconnecting = false
-			r.mu.Unlock()
-			if r.logs != nil {
-				r.logs.Add("Reconnected to existing remote server daemon")
+	if boot.Bin != "" && boot.Socket != "" && boot.Token != "" {
+		tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
+		tunnel, err := r.runner.openAttachTunnel(tunnelCtx, boot.Bin, boot.Socket, broker)
+		if err != nil {
+			tunnelCancel()
+		} else {
+			if err2 := r.attachTransport(opCtx, tunnel, tunnelCancel, boot.Token, r.runner.opts.ServerBuildID, nil); err2 == nil {
+				if r.logs != nil {
+					r.logs.Add("Reconnected to existing remote server daemon")
+				}
+				return nil
 			}
-			return nil
+			_ = tunnel.Close()
+			tunnelCancel()
 		}
-		_ = tunnel.Close()
-		tunnelCancel()
+	}
+
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return ErrRemoteDisconnected
 	}
 
 	// Slow path: re-run bootstrap to restart the remote daemon.
-	newBoot, err := r.runner.bootstrapAndStart(ctx, broker)
+	newBoot, err := r.runner.bootstrapAndStart(opCtx, broker)
 	if err != nil {
 		return err
 	}
@@ -284,17 +418,11 @@ func (r *RemoteBackend) Reconnect(ctx context.Context) error {
 		tunnelCancel2()
 		return err
 	}
-	r.mu.Lock()
-	r.boot = newBoot
-	r.mu.Unlock()
-	if err := r.attachTransport(ctx, tunnel2, tunnelCancel2, newBoot.Token, r.runner.opts.ServerBuildID); err != nil {
+	if err := r.attachTransport(opCtx, tunnel2, tunnelCancel2, newBoot.Token, r.runner.opts.ServerBuildID, &newBoot); err != nil {
 		_ = tunnel2.Close()
 		tunnelCancel2()
 		return err
 	}
-	r.mu.Lock()
-	r.reconnecting = false
-	r.mu.Unlock()
 	if r.logs != nil {
 		r.logs.Add("Reconnected via fresh remote server daemon")
 	}
@@ -422,6 +550,7 @@ func (r *RemoteBackend) Close() error {
 		return nil
 	}
 	r.closed = true
+	close(r.closeCh)
 	r.state = workspace.StateDisconnected
 	conn := r.rpcConn
 	m := r.muxSess
@@ -432,15 +561,7 @@ func (r *RemoteBackend) Close() error {
 	r.mu.Unlock()
 
 	r.failPendingSearches(ErrRemoteDisconnected)
-	if conn != nil {
-		_ = conn.Close()
-	}
-	if m != nil {
-		_ = m.Close()
-	}
-	if cancel != nil {
-		cancel()
-	}
+	retireTransport(conn, m, cancel)
 	return nil
 }
 

@@ -150,12 +150,12 @@ func (r *sshRunner) baseArgs(useControl bool) []string {
 }
 
 func (r *sshRunner) runRemoteShell(ctx context.Context, script string, stdin io.Reader, broker *askpass.Broker) (stdout, stderr string, err error) {
-	args := append(r.baseArgs(true), "/bin/sh", "-s")
+	args := append(r.baseArgs(true), "/bin/sh -s")
 	out, errOut, err := r.execSSH(ctx, args, script, stdin, broker)
 	if err != nil && r.controlSock != "" && strings.Contains(strings.ToLower(errOut), "control") {
 		r.logs.Add("ControlMaster unavailable; retrying without ControlMaster")
 		r.controlSock = ""
-		args = append(r.baseArgs(false), "/bin/sh", "-s")
+		args = append(r.baseArgs(false), "/bin/sh -s")
 		return r.execSSH(ctx, args, script, stdin, broker)
 	}
 	return out, errOut, err
@@ -206,8 +206,8 @@ func (t *sshTunnel) Close() error {
 }
 
 func (r *sshRunner) openAttachTunnel(ctx context.Context, remoteBin, remoteSock string, broker *askpass.Broker) (*sshTunnel, error) {
-	remoteCmd := fmt.Sprintf("%s --server-attach --socket %s", shellQuote(remoteBin), shellQuote(remoteSock))
-	args := append(r.baseArgs(true), "/bin/sh", "-c", remoteCmd)
+	remoteCmd := buildAttachCommand(remoteBin, remoteSock)
+	args := append(r.baseArgs(true), remoteCmd)
 	cmd := exec.CommandContext(ctx, r.binary(), args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -337,8 +337,8 @@ func (r *sshRunner) uploadBinary(ctx context.Context, localBin, remoteBinDir, di
 	}
 	defer f.Close()
 
-	uploadCmd := buildUploadScript(remoteBinDir, digest, r.opts.ServerBuildID)
-	args := append(r.baseArgs(true), "/bin/sh", "-c", uploadCmd)
+	uploadCmd := buildUploadCommand(remoteBinDir, digest, r.opts.ServerBuildID)
+	args := append(r.baseArgs(true), uploadCmd)
 	_, stderr, err := r.execSSH(ctx, args, "", f, broker)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)

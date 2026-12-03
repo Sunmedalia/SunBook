@@ -6,11 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"sunbook/internal/config"
+	"sunbook/internal/remote/mux"
 	"sunbook/internal/remote/sshcfg"
+	"sunbook/internal/workspace"
 )
 
 func TestParseBootstrapOutputIgnoresNoisyMOTD(t *testing.T) {
@@ -80,12 +83,17 @@ func TestMockSSHFullBootstrapDeployAttachReuseAndKill(t *testing.T) {
 		t.Fatalf("unexpected server-id: %q", serverID)
 	}
 
-	// Create an isolated fake remote HOME & TMPDIR so ~/.sunbook-server stays inside temp dir.
-	remoteHome, err := os.MkdirTemp("", "sb-rhome-")
+	// Create an isolated fake remote HOME (with a space to exercise shell quoting)
+	// & TMPDIR so ~/.sunbook-server stays inside temp dir.
+	remoteHomeBase, err := os.MkdirTemp("", "sb-rhome-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(remoteHome)
+	defer os.RemoveAll(remoteHomeBase)
+	remoteHome := filepath.Join(remoteHomeBase, "remote home")
+	if err := os.MkdirAll(remoteHome, 0755); err != nil {
+		t.Fatal(err)
+	}
 	remoteTmp, err := os.MkdirTemp("", "sb-rtmp-")
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +103,8 @@ func TestMockSSHFullBootstrapDeployAttachReuseAndKill(t *testing.T) {
 	invocationsLog := filepath.Join(binDir, "ssh_calls.log")
 	mockSSH := filepath.Join(binDir, "mock-ssh")
 	mockScript := `#!/bin/sh
-# Parse OpenSSH flags up to "--", skip destination host, then execute remote command under isolated HOME.
+# Parse OpenSSH flags up to "--", skip destination host, then join remaining
+# arguments with spaces and invoke /bin/sh -c just like real OpenSSH/sshd.
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -109,10 +118,12 @@ done
 if [ "$#" -gt 0 ]; then
   shift
 fi
-printf '%s\n' "$*" >> ` + shellQuote(invocationsLog) + `
+IFS=' '
+cmd="$*"
+printf '%s\n' "$cmd" >> ` + shellQuote(invocationsLog) + `
 export HOME=` + shellQuote(remoteHome) + `
 export TMPDIR=` + shellQuote(remoteTmp) + `
-exec "$@"
+exec /bin/sh -c "$cmd"
 `
 	if err := os.WriteFile(mockSSH, []byte(mockScript), 0755); err != nil {
 		t.Fatal(err)
@@ -158,12 +169,26 @@ exec "$@"
 		t.Fatalf("remote Stat over tunnel failed: %v", err)
 	}
 
-	// Verify reconnect re-attaches to the SAME running server daemon.
+	// Verify reconnect re-attaches to the SAME running server daemon AND retires the old transport.
+	rb1.mu.RLock()
+	oldMux := rb1.muxSess
+	oldRPC := rb1.rpcConn
+	rb1.mu.RUnlock()
 	if err := rb1.Reconnect(ctx); err != nil {
 		t.Fatalf("Reconnect failed: %v", err)
 	}
 	if rb1.Target().ServerPID != pid1 {
 		t.Fatalf("expected Reconnect to reuse PID %d, got %d", pid1, rb1.Target().ServerPID)
+	}
+	select {
+	case <-oldMux.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("previous mux session remained alive after manual Reconnect")
+	}
+	select {
+	case <-oldRPC.DisconnectNotify():
+	case <-time.After(3 * time.Second):
+		t.Fatal("previous RPC connection remained alive after manual Reconnect")
 	}
 	_ = rb1.Close()
 
@@ -187,5 +212,212 @@ exec "$@"
 	// 3. KillRemoteServer stops the remote daemon cleanly.
 	if err := KillRemoteServer(ctx, opts); err != nil {
 		t.Fatalf("KillRemoteServer failed: %v", err)
+	}
+}
+
+func TestReconnectRetiresOldTransportAndSerializesConcurrentDisconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	binDir := t.TempDir()
+	builtBin := filepath.Join(binDir, "sunbook")
+	repoRoot := findSunBookSourceRoot("")
+	if repoRoot == "" {
+		t.Skip("sunbook source root not found")
+	}
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID=testreconn", "-o", builtBin, "./cmd/sunbook")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build sunbook failed: %s (%v)", string(out), err)
+	}
+
+	remoteHome, err := os.MkdirTemp("", "sb-reconn-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(remoteHome)
+	remoteTmp, err := os.MkdirTemp("/tmp", "sb-rc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(remoteTmp)
+
+	gateFile := filepath.Join(binDir, "attach.gate")
+	enteredFile := filepath.Join(binDir, "attach.entered")
+	attachLog := filepath.Join(binDir, "attach.log")
+	mockSSH := filepath.Join(binDir, "mock-ssh")
+	mockScript := `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -o|-p|-F) shift 2 ;;
+    -T|-A|-q|-v) shift ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+IFS=' '
+cmd="$*"
+case "$cmd" in
+  *--server-attach*)
+    printf '%s\n' "$$" >> ` + shellQuote(attachLog) + `
+    if [ -f ` + shellQuote(gateFile) + ` ]; then
+      printf '%s\n' "$$" > ` + shellQuote(enteredFile) + `
+      while [ -f ` + shellQuote(gateFile) + ` ]; do
+        sleep 0.02
+      done
+    fi
+    ;;
+esac
+export HOME=` + shellQuote(remoteHome) + `
+export TMPDIR=` + shellQuote(remoteTmp) + `
+exec /bin/sh -c "$cmd"
+`
+	if err := os.WriteFile(mockSSH, []byte(mockScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.SSH.Binary = mockSSH
+	cfg.SSH.ServerDownload = "local"
+	f := false
+	cfg.SSH.UseControlMaster = &f
+
+	opts := ConnectOptions{
+		Target:        sshcfg.Target{Host: "mockbox"},
+		Config:        cfg,
+		Version:       "0.4.0",
+		RawBuildID:    "testreconn",
+		ServerBuildID: "0.4.0-testreconn",
+		Executable:    builtBin,
+		CacheDir:      filepath.Join(binDir, "cache"),
+	}
+	defer func() {
+		kctx, kcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer kcancel()
+		_ = KillRemoteServer(kctx, opts)
+	}()
+
+	rb, err := Connect(ctx, opts)
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer rb.Close()
+	rb.reconnectDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond}
+
+	// 1. Manual reconnect while healthy retires the old transport cleanly.
+	rb.mu.RLock()
+	mux1 := rb.muxSess
+	rb.mu.RUnlock()
+	if err := rb.Reconnect(ctx); err != nil {
+		t.Fatalf("first manual Reconnect failed: %v", err)
+	}
+	select {
+	case <-mux1.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("mux1 was not retired after healthy manual Reconnect")
+	}
+
+	// 2. Concurrent disconnect while a manual reconnect is in flight:
+	// Pause the replacement attach tunnel at gateFile, close the active mux2
+	// so onTransportLost triggers auto reconnectLoop, let auto-reconnect contend
+	// on reconnectSem, then release gateFile.
+	rb.mu.RLock()
+	mux2 := rb.muxSess
+	rb.mu.RUnlock()
+	if err := os.WriteFile(gateFile, []byte("hold"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	manualErr := make(chan error, 1)
+	go func() {
+		manualErr <- rb.Reconnect(ctx)
+	}()
+
+	// Wait until manual Reconnect has spawned its attach tunnel and hit the gate.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(enteredFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = os.Remove(gateFile)
+			t.Fatal("timed out waiting for manual Reconnect to reach attach gate")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Forcefully drop the active transport concurrently and give auto-reconnect
+	// time to wake up and block on the serialized reconnect semaphore.
+	_ = mux2.Close()
+	time.Sleep(80 * time.Millisecond)
+
+	// Release the gate so manual Reconnect completes.
+	_ = os.Remove(gateFile)
+	if err := <-manualErr; err != nil {
+		t.Fatalf("manual Reconnect during concurrent disconnect failed: %v", err)
+	}
+
+	// Allow any queued auto-reconnect waiter to observe the restored generation and exit.
+	time.Sleep(150 * time.Millisecond)
+
+	rb.mu.RLock()
+	mux3 := rb.muxSess
+	state := rb.state
+	autoActive := rb.autoReconn
+	rb.mu.RUnlock()
+	if state != workspace.StateConnected || mux3 == nil || mux3 == mux2 {
+		t.Fatalf("expected connected replacement transport after concurrent disconnect, state=%v mux3==mux2:%v", state, mux3 == mux2)
+	}
+	if autoActive {
+		t.Fatal("expected auto-reconnect loop to exit after manual reconnect restored transport")
+	}
+
+	// Ensure no redundant attach was spawned by auto-reconnect:
+	// 1 (initial Connect) + 1 (manual Reconnect #1) + 1 (manual Reconnect #2) = 3.
+	rawAttach, _ := os.ReadFile(attachLog)
+	lines := strings.Split(strings.TrimSpace(string(rawAttach)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected exactly 3 serialized attach tunnels (no duplicate auto-reconnect), got %d: %v", len(lines), lines)
+	}
+
+	// Verify RPC works on the restored transport.
+	if _, err := rb.Stat(ctx, remoteHome); err != nil {
+		t.Fatalf("Stat failed after concurrent reconnect: %v", err)
+	}
+
+	// 3. Concurrent manual Reconnect calls serialize and retire every superseded mux.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = rb.Reconnect(ctx)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent manual Reconnect %d failed: %v", i, err)
+		}
+	}
+	select {
+	case <-mux3.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("mux3 was not retired after concurrent manual reconnects")
+	}
+	var finalMux *mux.Session
+	rb.mu.RLock()
+	finalMux = rb.muxSess
+	rb.mu.RUnlock()
+	if finalMux == nil || finalMux == mux3 {
+		t.Fatal("expected fresh final mux after concurrent manual reconnects")
+	}
+	if _, err := rb.Stat(ctx, remoteHome); err != nil {
+		t.Fatalf("Stat failed after concurrent manual reconnects: %v", err)
 	}
 }

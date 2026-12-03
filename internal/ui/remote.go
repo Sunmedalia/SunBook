@@ -547,6 +547,9 @@ func (a *App) handleSSHAskpass(ctx context.Context, seq int, host string, prompt
 
 func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.Target, trustExplicit bool) {
 	a.modal = nil
+	// Save the outgoing workspace session once with its original backend before
+	// swapping a.ws to the new SSH backend.
+	_ = a.saveSession()
 	oldWS := a.ws
 	if !a.isRemote() && a.root != "" {
 		a.localRoot = a.root
@@ -610,11 +613,11 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 		if !a.isFolderTrusted(remotePath) {
 			a.sessionTrusted, _ = appendTrustedPath(a.sessionTrusted, a.trustKey(remotePath))
 		}
-		a.applySwitchWorkspace(remotePath, false, nil)
+		a.applySwitchWorkspaceNoSave(remotePath, false, nil)
 	} else {
 		// Connect into Read-Only safely first and immediately offer Trust & Edit prompt.
 		readOnly = true
-		a.applySwitchWorkspace(remotePath, true, nil)
+		a.applySwitchWorkspaceNoSave(remotePath, true, nil)
 		a.promptTrustFolder(remotePath, true)
 	}
 
@@ -651,7 +654,7 @@ func (a *App) disconnectRemote() {
 		if targetRoot == "" {
 			targetRoot, _ = os.Getwd()
 		}
-		a.applySwitchWorkspace(targetRoot, false, nil)
+		a.applySwitchWorkspaceNoSave(targetRoot, false, nil)
 		a.notify("Disconnected from SSH · returned to local workspace")
 	}
 	next(0)

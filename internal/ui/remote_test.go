@@ -279,3 +279,151 @@ func TestRemoteBackendInAppEditingAndDisconnect(t *testing.T) {
 		t.Fatal("expected app to return to local mode after disconnect")
 	}
 }
+
+func TestRemoteSessionRoundTripLocalSSHLocal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ui-sess-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.4.0",
+		BuildID:      "0.4.0-sess-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	dialRemote := func() *sshclient.RemoteBackend {
+		t.Helper()
+		conn, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, err := sshclient.NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.4.0-sess-test", workspace.Target{
+			IsRemote:    true,
+			Host:        "devbox",
+			DisplayHost: "devbox",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rb
+	}
+
+	localDir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(localDir); err == nil {
+		localDir = real
+	}
+	remoteDir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(remoteDir); err == nil {
+		remoteDir = real
+	}
+	alphaPath := filepath.Join(localDir, "alpha.txt")
+	betaPath := filepath.Join(localDir, "beta.txt")
+	remoteFile := filepath.Join(remoteDir, "remote.txt")
+	if err := os.WriteFile(alphaPath, []byte("alpha line one\nalpha line two\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(betaPath, []byte("beta first line\nbeta second line\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(remoteFile, []byte("remote file contents\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgDir := t.TempDir()
+	cfg := config.Default()
+	cfg.FilePath = filepath.Join(cfgDir, "config.json")
+	cfg.RestoreSession = true
+
+	s := newRemoteTestScreen(t, 120, 32)
+	a, err := New(s, cfg, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Open two local tabs with distinct cursor positions and leave beta.txt active.
+	if err := a.open(alphaPath); err != nil {
+		t.Fatal(err)
+	}
+	a.view().Set(7, false)
+	if err := a.open(betaPath); err != nil {
+		t.Fatal(err)
+	}
+	a.view().Set(13, false)
+
+	localSessPath := sessionFilePath(cfg.FilePath, a.workspace().SessionKey(localDir))
+
+	// Connect to SSH: outgoing local session must be saved under the local backend key
+	// (and NOT written under ssh://devbox:<localDir>).
+	rb1 := dialRemote()
+	bogusRemoteLocalKeyPath := sessionFilePath(cfg.FilePath, rb1.SessionKey(localDir))
+	remoteSessPath := sessionFilePath(cfg.FilePath, rb1.SessionKey(remoteDir))
+
+	a.activateRemoteBackend(rb1, sshcfg.Target{Host: "devbox", Path: remoteDir}, true)
+	if !a.isRemote() {
+		t.Fatal("expected app to enter remote mode")
+	}
+	if _, err := os.Stat(localSessPath); err != nil {
+		t.Fatalf("expected local session file at %s after switching to SSH: %v", localSessPath, err)
+	}
+	if _, err := os.Stat(bogusRemoteLocalKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("unexpected session file created under new SSH backend for outgoing local root: %s", bogusRemoteLocalKeyPath)
+	}
+
+	// Open a remote file and move its cursor.
+	if err := a.open(remoteFile); err != nil {
+		t.Fatal(err)
+	}
+	a.view().Set(9, false)
+
+	// Disconnect back to local: outgoing SSH session must be saved once under the SSH key,
+	// and the original local tabs + active tab + cursors must be restored.
+	a.disconnectRemote()
+	if a.isRemote() {
+		t.Fatal("expected app to return to local mode")
+	}
+	if _, err := os.Stat(remoteSessPath); err != nil {
+		t.Fatalf("expected remote session file at %s after disconnecting: %v", remoteSessPath, err)
+	}
+	if len(a.docs) != 2 {
+		t.Fatalf("expected 2 restored local tabs, got %d", len(a.docs))
+	}
+	if a.view().Doc.Path != betaPath {
+		t.Fatalf("expected restored active tab %q, got %q", betaPath, a.view().Doc.Path)
+	}
+	if a.view().Head() != 13 {
+		t.Fatalf("expected restored cursor on beta.txt = 13, got %d", a.view().Head())
+	}
+	var alphaDocFound bool
+	for _, d := range a.docs {
+		if d.Path == alphaPath {
+			alphaDocFound = true
+			a.activate(d)
+			if a.view().Head() != 7 {
+				t.Fatalf("expected restored cursor on alpha.txt = 7, got %d", a.view().Head())
+			}
+		}
+	}
+	if !alphaDocFound {
+		t.Fatalf("expected %q to be restored in local tabs", alphaPath)
+	}
+
+	// Reconnecting to SSH restores the saved remote session tab and cursor too.
+	rb2 := dialRemote()
+	a.activateRemoteBackend(rb2, sshcfg.Target{Host: "devbox", Path: remoteDir}, true)
+	if a.view().Doc.Path != remoteFile || a.view().Head() != 9 {
+		t.Fatalf("expected restored remote tab %q at cursor 9, got %q at %d", remoteFile, a.view().Doc.Path, a.view().Head())
+	}
+}

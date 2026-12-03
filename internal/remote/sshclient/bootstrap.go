@@ -240,9 +240,14 @@ SOCK="$RUN_DIR/s-${BUILD_HASH}.sock"
 if [ "${#SOCK}" -gt 90 ]; then
   UID_NUM=$(id -u 2>/dev/null || echo 0)
   SHORT_RUN="${TMPDIR:-/tmp}/sb-srv-${UID_NUM}"
+  CAND="${SHORT_RUN}/s-${BUILD_HASH}.sock"
+  if [ "${#CAND}" -gt 90 ]; then
+    SHORT_RUN="/tmp/sb-srv-${UID_NUM}"
+    CAND="${SHORT_RUN}/s-${BUILD_HASH}.sock"
+  fi
   mkdir -p "$SHORT_RUN" || fail "cannot create $SHORT_RUN"
   chmod 700 "$SHORT_RUN" 2>/dev/null || true
-  SOCK="$SHORT_RUN/s-${BUILD_HASH}.sock"
+  SOCK="$CAND"
 fi
 TOK="$RUN_DIR/s-${BUILD_HASH}.token"
 PIDF="$RUN_DIR/s-${BUILD_HASH}.pid"
@@ -364,38 +369,21 @@ func parseBootstrapOutput(raw, nonce string) (bootstrapResult, error) {
 	return res, nil
 }
 
-func buildUploadScript(remoteBinDir, expectedSHA256, buildID string) string {
-	var b strings.Builder
-	b.WriteString("set -eu\n")
-	fmt.Fprintf(&b, "BIN_DIR=%s\n", shellQuote(remoteBinDir))
-	fmt.Fprintf(&b, "EXPECTED=%s\n", shellQuote(expectedSHA256))
-	fmt.Fprintf(&b, "BUILD_ID=%s\n", shellQuote(buildID))
-	b.WriteString(`
-mkdir -p "$BIN_DIR"
-TMP="$BIN_DIR/.sunbook.upload.$$"
-trap 'rm -f "$TMP"' EXIT INT TERM
-cat > "$TMP"
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL=$(sha256sum "$TMP" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL=$(shasum -a 256 "$TMP" | awk '{print $1}')
-else
-  ACTUAL="$EXPECTED"
-fi
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-  echo "uploaded binary SHA-256 mismatch: expected=$EXPECTED actual=$ACTUAL" >&2
-  exit 1
-fi
-chmod 755 "$TMP"
-GOT=$("$TMP" --server-id 2>/dev/null || true)
-if [ "$GOT" != "$BUILD_ID" ]; then
-  echo "uploaded binary server-id mismatch: expected=$BUILD_ID actual=$GOT" >&2
-  exit 1
-fi
-mv -f "$TMP" "$BIN_DIR/sunbook"
-trap - EXIT
-`)
-	return b.String()
+func buildAttachCommand(remoteBin, remoteSock string) string {
+	return fmt.Sprintf("exec %s --server-attach --socket %s", shellQuote(remoteBin), shellQuote(remoteSock))
+}
+
+func buildUploadCommand(remoteBinDir, expectedSHA256, buildID string) string {
+	// Pass a single complete remote command string to OpenSSH, keeping the
+	// /bin/sh -c body free of single quotes, backslashes, newlines, and '!'
+	// so any remote login shell (sh/bash/zsh/fish/csh/tcsh) preserves it verbatim.
+	const script = `set -eu; BIN_DIR="$1"; EXPECTED="$2"; BUILD_ID="$3"; mkdir -p "$BIN_DIR"; TMP="$BIN_DIR/.sunbook.upload.$$"; cleanup() { rm -f "$TMP"; }; trap cleanup EXIT INT TERM; cat > "$TMP"; if command -v sha256sum >/dev/null 2>&1; then ACTUAL=$(sha256sum "$TMP" | (h=""; read h _ || true; printf "%s" "$h")); elif command -v shasum >/dev/null 2>&1; then ACTUAL=$(shasum -a 256 "$TMP" | (h=""; read h _ || true; printf "%s" "$h")); else ACTUAL="$EXPECTED"; fi; if [ "$ACTUAL" = "$EXPECTED" ]; then :; else echo "uploaded binary SHA-256 mismatch: expected=$EXPECTED actual=$ACTUAL" >&2; exit 1; fi; chmod 755 "$TMP"; GOT=$("$TMP" --server-id 2>/dev/null || true); if [ "$GOT" = "$BUILD_ID" ]; then :; else echo "uploaded binary server-id mismatch: expected=$BUILD_ID actual=$GOT" >&2; exit 1; fi; mv -f "$TMP" "$BIN_DIR/sunbook"; trap - EXIT`
+	return fmt.Sprintf("/bin/sh -c %s _ %s %s %s",
+		shellQuote(script),
+		shellQuote(remoteBinDir),
+		shellQuote(expectedSHA256),
+		shellQuote(buildID),
+	)
 }
 
 func buildKillServerScript(buildID string) string {
@@ -417,7 +405,7 @@ if [ -f "$PIDF" ]; then
   fi
 fi
 UID_NUM=$(id -u 2>/dev/null || echo 0)
-rm -f "$PIDF" "$SOCK" "$TOK" "${TMPDIR:-/tmp}/sb-srv-${UID_NUM}/s-${BUILD_HASH}.sock" 2>/dev/null || true
+rm -f "$PIDF" "$SOCK" "$TOK" "${TMPDIR:-/tmp}/sb-srv-${UID_NUM}/s-${BUILD_HASH}.sock" "/tmp/sb-srv-${UID_NUM}/s-${BUILD_HASH}.sock" 2>/dev/null || true
 echo "OK"
 `)
 	return b.String()

@@ -445,6 +445,9 @@ type Stream struct {
 	winNotify   chan struct{}
 	localClosed bool
 	writeErr    error
+
+	sendMu    sync.Mutex
+	closeSent bool
 }
 
 func newStream(s *Session, id uint32, control bool) *Stream {
@@ -582,6 +585,16 @@ func (st *Stream) Read(p []byte) (int, error) {
 		select {
 		case <-st.readNotify:
 		case <-st.session.closeCh:
+			st.readMu.Lock()
+			avail := len(st.readBuf) - st.readOffset
+			err := st.readErr
+			st.readMu.Unlock()
+			if avail > 0 {
+				continue
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return 0, err
+			}
 			return 0, io.EOF
 		}
 	}
@@ -632,7 +645,14 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 		payload := make([]byte, chunk)
 		copy(payload, p[:chunk])
-		if err := st.session.enqueue(frame{typ: FrameData, streamID: st.id, payload: payload}, st.control); err != nil {
+		st.sendMu.Lock()
+		if st.closeSent {
+			st.sendMu.Unlock()
+			return written, ErrStreamClosed
+		}
+		err := st.session.enqueue(frame{typ: FrameData, streamID: st.id, payload: payload}, st.control)
+		st.sendMu.Unlock()
+		if err != nil {
 			return written, err
 		}
 		written += chunk
@@ -643,16 +663,22 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 func (st *Stream) Close() error {
 	st.writeMu.Lock()
-	already := st.localClosed
 	st.localClosed = true
 	st.writeMu.Unlock()
-	if !already {
-		_ = st.session.enqueue(frame{typ: FrameClose, streamID: st.id}, true)
-		select {
-		case st.winNotify <- struct{}{}:
-		default:
-		}
+	select {
+	case st.winNotify <- struct{}{}:
+	default:
 	}
+
+	st.sendMu.Lock()
+	if !st.closeSent {
+		st.closeSent = true
+		// Enqueue FrameClose at the same priority as FrameData so EOF can never
+		// overtake queued data frames for this stream.
+		_ = st.session.enqueue(frame{typ: FrameClose, streamID: st.id}, st.control)
+	}
+	st.sendMu.Unlock()
+
 	st.readMu.Lock()
 	st.remoteEOF = true
 	st.readMu.Unlock()

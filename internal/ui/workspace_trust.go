@@ -453,7 +453,17 @@ func (a *App) confirmAndSwitchWorkspace(path string, readOnly, recordTrust bool)
 }
 
 func (a *App) applySwitchWorkspace(path string, readOnly bool, trustSaveErr error) {
-	_ = a.saveSession()
+	a.applySwitchWorkspaceInternal(path, readOnly, trustSaveErr, true)
+}
+
+func (a *App) applySwitchWorkspaceNoSave(path string, readOnly bool, trustSaveErr error) {
+	a.applySwitchWorkspaceInternal(path, readOnly, trustSaveErr, false)
+}
+
+func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSaveErr error, saveOutgoing bool) {
+	if saveOutgoing {
+		_ = a.saveSession()
+	}
 	for _, c := range a.clients {
 		go c.Close()
 	}

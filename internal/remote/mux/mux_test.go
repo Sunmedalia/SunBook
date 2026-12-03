@@ -144,3 +144,132 @@ func TestMuxHeartbeatTimeout(t *testing.T) {
 		t.Fatal("heartbeat did not expire dead transport")
 	}
 }
+
+type pauseableConn struct {
+	io.ReadWriteCloser
+	mu       sync.Mutex
+	paused   bool
+	unpaused chan struct{}
+	hitPause chan struct{}
+}
+
+func newPauseableConn(rw io.ReadWriteCloser) *pauseableConn {
+	return &pauseableConn{
+		ReadWriteCloser: rw,
+		hitPause:        make(chan struct{}, 1),
+	}
+}
+
+func (p *pauseableConn) PauseWrites() {
+	p.mu.Lock()
+	if !p.paused {
+		p.paused = true
+		p.unpaused = make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
+func (p *pauseableConn) ResumeWrites() {
+	p.mu.Lock()
+	if p.paused {
+		p.paused = false
+		close(p.unpaused)
+		p.unpaused = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *pauseableConn) Close() error {
+	p.ResumeWrites()
+	return p.ReadWriteCloser.Close()
+}
+
+func (p *pauseableConn) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	ch := p.unpaused
+	p.mu.Unlock()
+	if ch != nil {
+		select {
+		case p.hitPause <- struct{}{}:
+		default:
+		}
+		<-ch
+	}
+	return p.ReadWriteCloser.Write(b)
+}
+
+func TestMuxStreamDeliversQueuedDataBeforeEOF(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	pausedConn := newPauseableConn(cConn)
+	client := NewClient(pausedConn)
+	server := NewServer(sConn)
+	defer client.Close()
+	defer server.Close()
+
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvSt, err := server.GetOrCreateStream(st.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure stream setup is flushed, then pause the transport writer before the
+	// final write + immediate Close so both FrameData and FrameClose queue up.
+	if err := client.Ping(2 * time.Second); err != nil {
+		t.Fatalf("initial ping failed: %v", err)
+	}
+
+	pausedConn.PauseWrites()
+	defer pausedConn.ResumeWrites()
+
+	// Trigger writeLoop to enter Write() and block on the pause gate via a
+	// control write, guaranteeing subsequent data+close frames queue in loWrite.
+	if _, err := client.ControlStream().Write([]byte("gate")); err != nil {
+		t.Fatalf("control gate write failed: %v", err)
+	}
+	select {
+	case <-pausedConn.hitPause:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for transport writer to pause")
+	}
+
+	payload := bytes.Repeat([]byte("final-pty-output-line\n"), 200)
+	if _, err := st.Write(payload); err != nil {
+		t.Fatalf("final Write failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Drain control gate bytes on server in background so net.Pipe never blocks.
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = server.ControlStream().Read(buf)
+	}()
+
+	pausedConn.ResumeWrites()
+
+	gotCh := make(chan []byte, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		got, err := io.ReadAll(srvSt)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		gotCh <- got
+	}()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("ReadAll failed: %v", err)
+	case got := <-gotCh:
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("delivered payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream data before EOF")
+	}
+}
