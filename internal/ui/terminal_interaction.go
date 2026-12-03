@@ -331,6 +331,7 @@ func (a *App) copyTerminalSelection() bool {
 	}
 	a.writeClipboard(selected, false)
 	a.clearTerminalSelection(tab)
+	a.termPasteReady = true
 	return true
 }
 

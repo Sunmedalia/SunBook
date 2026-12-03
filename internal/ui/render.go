@@ -341,7 +341,7 @@ func (a *App) drawTree() {
 	if len(placed) > 0 {
 		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
 	}
-	a.drawSidebarHeader("EXPLORER", reserved)
+	a.drawSidebarHeader("", reserved)
 	for i := len(placed) - 1; i >= 0; i-- {
 		p := placed[i]
 		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
@@ -944,6 +944,8 @@ func (a *App) drawPanel() {
 			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, minLeft)
 		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
 			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, minLeft)
+		} else if a.termPasteReady {
+			action("Paste", "terminal.paste", "Paste clipboard into terminal (Ctrl+Shift+V)", true, minLeft)
 		}
 	}
 	x := r.X + 1

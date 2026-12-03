@@ -750,3 +750,76 @@ func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 		a.refreshTerminalFind(false)
 	}
 }
+
+func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	findButton := func(id string) *button {
+		for i := range a.buttons {
+			if a.buttons[i].Command == id {
+				return &a.buttons[i]
+			}
+		}
+		return nil
+	}
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown before anything was copied")
+	}
+
+	a.term.Feed([]byte("\x1b[2J\x1b[Hcopy_me other"))
+	a.draw()
+	r := a.panelRect
+	click(a, r.X+2, r.Y)
+	click(a, r.X+2, r.Y)
+	a.draw()
+	if findButton("terminal.copy") == nil || findButton("terminal.paste") != nil {
+		t.Fatal("expected Copy (not Paste) while a selection is active")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	a.draw()
+	b := findButton("terminal.paste")
+	if b == nil {
+		t.Fatal("paste button missing after copy")
+	}
+	if b.rect.Y != a.panelRect.Y-1 || b.rect.X < a.panelRect.X+a.panelRect.W/2 {
+		t.Fatalf("paste button not in the panel's top-right header: %+v panel=%+v", b.rect, a.panelRect)
+	}
+
+	a.message = ""
+	a.focus = "editor"
+	click(a, b.rect.X+1, b.rect.Y)
+	if a.focus != "terminal" {
+		t.Fatalf("clicking paste did not focus terminal: %q", a.focus)
+	}
+	for deadline := time.After(300 * time.Millisecond); ; {
+		select {
+		case update := <-a.updates:
+			update()
+			continue
+		case <-deadline:
+		}
+		break
+	}
+	if strings.Contains(a.message, "cancelled") {
+		t.Fatalf("paste was cancelled: %q", a.message)
+	}
+}
+
+func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
+	a, _ := testApp(t)
+	a.showSidebar("Explorer")
+	a.draw()
+	r := a.sideRect
+	var row strings.Builder
+	for x := r.X; x < r.X+r.W; x++ {
+		ch, _, _ := a.screen.Get(x, r.Y)
+		row.WriteString(ch)
+	}
+	if strings.Contains(strings.ToUpper(row.String()), "EXPLORER") {
+		t.Fatalf("explorer header still shows title: %q", row.String())
+	}
+}
