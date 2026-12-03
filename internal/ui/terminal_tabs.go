@@ -522,6 +522,7 @@ func (a *App) selectTerminal(tab *terminalTab) {
 	if tab == nil || tab.closed {
 		return
 	}
+	a.termPrefix = ""
 	a.terminalMenu = nil
 	if a.terminalActive != nil {
 		a.terminalActive.offset = a.termOffset
@@ -558,6 +559,7 @@ func (a *App) removeTerminal(tab *terminalTab) {
 	if tab == nil {
 		return
 	}
+	a.termPrefix = ""
 	tab.closed = true
 	if a.termFocusedSession == tab.session {
 		a.termFocusedSession = nil
@@ -584,6 +586,7 @@ func (a *App) removeTerminal(tab *terminalTab) {
 }
 
 func (a *App) closeTerminals() {
+	a.termPrefix = ""
 	a.terminalMenu = nil
 	a.termFind = nil
 	a.termFocusedSession = nil

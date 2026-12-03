@@ -214,8 +214,8 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 		}
 		addBlank()
 
-		// Section 1: Explorer & Semantic Folders
-		addSection("EXPLORER & SEMANTIC FOLDERS")
+		// Section 1: Files & Semantic Folders
+		addSection("FILES & SEMANTIC FOLDERS")
 		type treeSample struct {
 			path, name       string
 			depth            int
@@ -391,7 +391,7 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 		})
 		addBlank()
 
-		addSection("ACTIVITY BAR & EXPLORER")
+		addSection("ACTIVITY BAR & FILE ACTIONS")
 		rows = append(rows, func(y int) {
 			x := innerX
 			for i, act := range []struct{ id, label string }{
@@ -462,6 +462,8 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 			{"view.problems", "Problems", false, false},
 			{"terminal.new", "New", true, false},
 			{"terminal.kill", "Kill", true, false},
+			{"terminal.copy", "Copy", true, false},
+			{"terminal.paste", "Paste", true, false},
 			{"view.panelDock", "Right", false, false},
 			{"view.hidePanel", "Hide", true, false},
 		})

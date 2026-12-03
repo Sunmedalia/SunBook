@@ -118,9 +118,9 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 		{"app.help", "Help"}, {"file.rename", "Rename"}, {"explorer.move", "Move"},
 		{"search.workspaceReplace", "Replace"}, {"view.theme", "Theme"}, {"view.fontDisplay", "Font"},
 		{"view.problems", "Problems"}, {"view.hidePanel", "Hide"}, {"terminal.kill", "Kill"},
-		{"explorer.delete", "Delete"}, {"terminal.new", "New"},
+		{"explorer.delete", "Delete"}, {"terminal.new", "New"}, {"view.panelDock", "Right"},
+		{"terminal.copy", "Copy"}, {"terminal.paste", "Paste"},
 		{"terminal.toggleShortcuts", "Keys"}, {"terminal.toggleShortcuts", "Keys Off"},
-		{"view.panelDock", "Right"},
 		{"view.panelDock", "Bottom"}, {"plugins.manage", "Plugins"}, {"plugins.store", "Store"},
 		{"plugins.run", "Run"}, {"plugins.selectedToggle", "Disable"}, {"plugins.selectedToggle", "Enable"},
 		{"plugins.selectedLogs", "Logs"}, {"plugins.previewApply", "Format"},
@@ -361,7 +361,7 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 		t.Fatalf("expected wide File Icon Theme live preview, got %+v", a.modal)
 	}
 	dump := fullScreenDump(a)
-	for _, want := range []string{"Auto → Expressive", "Apple Terminal", "TERMINAL COMPATIBILITY", "EXPLORER & SEMANTIC FOLDERS", "LANGUAGES & SPECIAL FILES"} {
+	for _, want := range []string{"Auto → Expressive", "Apple Terminal", "TERMINAL COMPATIBILITY", "FILES & SEMANTIC FOLDERS", "LANGUAGES & SPECIAL FILES"} {
 		if !strings.Contains(dump, want) {
 			t.Fatalf("file icon preview missing %q:\n%s", want, dump)
 		}
@@ -433,7 +433,7 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 	a.chooseActionIcons()
 	a.draw()
 	dump = fullScreenDump(a)
-	for _, want := range []string{"Auto → Unicode", "TOP TOOLBAR", "ACTIVITY BAR & EXPLORER", "SOURCE CONTROL & PANEL", "TERMINAL COMPATIBILITY"} {
+	for _, want := range []string{"Auto → Unicode", "TOP TOOLBAR", "ACTIVITY BAR & FILE ACTIONS", "SOURCE CONTROL & PANEL", "TERMINAL COMPATIBILITY"} {
 		if !strings.Contains(dump, want) {
 			t.Fatalf("action icon preview missing %q:\n%s", want, dump)
 		}

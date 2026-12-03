@@ -352,7 +352,7 @@ func (a *App) drawTree() {
 	if len(placed) > 0 {
 		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
 	}
-	a.drawSidebarHeader("EXPLORER", reserved)
+	a.drawSidebarHeader("", reserved)
 	for i := len(placed) - 1; i >= 0; i-- {
 		p := placed[i]
 		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
@@ -952,6 +952,21 @@ func (a *App) drawPanel() {
 	if a.panel == "Terminal" && a.term != nil {
 		action("Find", "terminal.find", "Find in terminal output and scrollback", true, false, minLeft)
 		keysDisabled := a.activeTerminalShortcutsDisabled()
+		if a.termExited {
+			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, false, minLeft)
+		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
+			copyHint := "Copy terminal selection (Ctrl+Shift+C)"
+			if keysDisabled {
+				copyHint = "Copy terminal selection"
+			}
+			action("Copy", "terminal.copy", copyHint, true, false, minLeft)
+		} else if a.termPasteReady && a.termFind == nil {
+			pasteHint := "Paste clipboard into terminal (Ctrl+Shift+V)"
+			if keysDisabled {
+				pasteHint = "Paste clipboard into terminal"
+			}
+			action("Paste", "terminal.paste", pasteHint, true, false, minLeft)
+		}
 		keysLabel := "Keys"
 		keysHint := "Disable SunBook shortcuts in this terminal (send all keys to shell/agent)"
 		if keysDisabled {
@@ -959,12 +974,7 @@ func (a *App) drawPanel() {
 			keysHint = "SunBook shortcuts disabled in this terminal · click to re-enable"
 		}
 		if r.W < 64 || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
-			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 15))
-		}
-		if a.termExited {
-			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, false, minLeft)
-		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
-			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, false, minLeft)
+			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 14))
 		}
 	}
 	x := r.X + 1

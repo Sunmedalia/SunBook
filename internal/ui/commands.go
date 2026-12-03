@@ -498,42 +498,73 @@ func (a *App) saveAll() {
 	}
 	next(0)
 }
-func (a *App) writeClipboard(s string, cut bool) {
-	a.clipboard.SetInternal(s)
-	oscSent := false
-	if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-		a.screen.SetClipboard([]byte(s))
-		oscSent = true
+
+// Clipboard jobs start on the UI loop in submission order. Each job runs its
+// blocking I/O in the background and finishes on the UI loop before the next
+// job starts, including any OSC 52 fallback.
+func (a *App) enqueueClipboardJob(start func()) {
+	a.clipboardJobs = append(a.clipboardJobs, start)
+	if len(a.clipboardJobs) == 1 {
+		start()
 	}
-	go func() {
-		ok := a.clipboard.Write(s)
-		a.post(func() {
-			sent := oscSent
-			if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-				a.screen.SetClipboard([]byte(s))
-				sent = true
-			}
-			if ok {
-				if !cut {
-					a.notify("Copied")
+}
+
+func (a *App) finishClipboardJob() {
+	a.clipboardJobs[0] = nil
+	a.clipboardJobs = a.clipboardJobs[1:]
+	if len(a.clipboardJobs) > 0 {
+		a.clipboardJobs[0]()
+	}
+}
+
+func (a *App) writeClipboard(s string, cut bool) {
+	a.writeClipboardThen(s, cut, nil)
+}
+
+// writeClipboardThen runs done on the UI loop once the clipboard write has
+// finished, whichever path (system, OSC 52 or internal) it ended up using.
+func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	a.enqueueClipboardJob(func() {
+		a.clipboard.SetInternal(s)
+		oscSent := false
+		if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+			a.screen.SetClipboard([]byte(s))
+			oscSent = true
+		}
+		go func() {
+			ok := a.clipboard.Write(s)
+			a.post(func() {
+				defer a.finishClipboardJob()
+				if done != nil {
+					defer done()
 				}
-				return
-			}
-			if sent {
+				sent := oscSent
+				if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+					a.screen.SetClipboard([]byte(s))
+					sent = true
+				}
+				if ok {
+					if !cut {
+						a.notify("Copied")
+					}
+					return
+				}
+				if sent {
+					if cut {
+						a.notify("Cut (terminal clipboard)")
+					} else {
+						a.notify("Copied (terminal clipboard)")
+					}
+					return
+				}
 				if cut {
-					a.notify("Cut (terminal clipboard)")
+					a.notify("Cut to internal clipboard")
 				} else {
-					a.notify("Copied (terminal clipboard)")
+					a.notify("Copied to internal clipboard (system clipboard unavailable)")
 				}
-				return
-			}
-			if cut {
-				a.notify("Cut to internal clipboard")
-			} else {
-				a.notify("Copied to internal clipboard (system clipboard unavailable)")
-			}
-		})
-	}()
+			})
+		}()
+	})
 }
 func (a *App) copy() {
 	a.writeClipboard(a.view().SelectedText(), false)
@@ -569,28 +600,31 @@ func (a *App) readClipboard() {
 	termSess := a.term
 	termFind := a.termFind
 	termMenu := a.terminalMenu
-	go func() {
-		s, system := a.clipboard.Read()
-		a.post(func() {
-			if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
-				a.notify("Paste cancelled because focus or dialog changed")
-				return
-			}
-			if focus == "terminal" && m == nil && termFind == nil {
-				if a.terminalActive != termTab || a.term != termSess || termSess == nil || a.termExited {
-					a.notify("Paste cancelled because target terminal changed")
+	a.enqueueClipboardJob(func() {
+		go func() {
+			s, system := a.clipboard.Read()
+			a.post(func() {
+				defer a.finishClipboardJob()
+				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
+					a.notify("Paste cancelled because focus or dialog changed")
 					return
 				}
-			} else if a.view() != v || v.Doc.Buffer.Version != version {
-				a.notify("Paste cancelled because focus or document changed")
-				return
-			}
-			a.paste(s)
-			if !system {
-				a.notify("Pasted internal clipboard")
-			}
-		})
-	}()
+				if focus == "terminal" && m == nil && termFind == nil {
+					if a.terminalActive != termTab || a.term != termSess || termSess == nil || a.termExited {
+						a.notify("Paste cancelled because target terminal changed")
+						return
+					}
+				} else if a.view() != v || v.Doc.Buffer.Version != version {
+					a.notify("Paste cancelled because focus or document changed")
+					return
+				}
+				a.paste(s)
+				if !system {
+					a.notify("Pasted internal clipboard")
+				}
+			})
+		}()
+	})
 }
 func (a *App) paste(s string) {
 	if s == "" {

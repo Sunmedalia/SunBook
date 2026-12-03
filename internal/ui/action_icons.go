@@ -124,6 +124,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "terminal.copy":
 		nerd, uni, asc = "\uf0c5", "⧉", "C"
+	case "terminal.paste":
+		nerd, uni, asc = "\uf0ea", "⎘", "V"
 	case "terminal.clear":
 		nerd, uni, asc = "\uf12d", "⌫", "c"
 	case "terminal.rename":
@@ -131,7 +133,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 	case "terminal.toggleShortcuts":
 		nerd, uni, asc = "\uf11c", "⌘", "K"
 		if label == "Keys Off" {
-			nerd, uni, asc = "\uf05e", "⊘", "K!"
+			nerd, uni, asc = "\uf05e", "⊘", "~"
 		}
 	case "view.panelMaximize":
 		nerd, uni, asc = "\uf077", "⤢", "^"
@@ -274,7 +276,7 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"plugins.refresh", "plugins.selectedRestart", "plugins.selectedLogs",
 		"plugins.previewToggle", "plugins.previewCopy", "git.selectedDiff",
 		"git.diff", "git.stagedDiff", "git.history", "git.fileHistory", "explorer.move",
-		"terminal.find", "terminal.copy", "terminal.toggleShortcuts", "view.panelMaximize":
+		"terminal.find", "terminal.copy", "terminal.paste", "terminal.toggleShortcuts", "view.panelMaximize":
 		return a.colors.info
 	case "file.save", "file.saveAs", "file.saveAll", "view.terminal", "view.showTerminal",
 		"terminal.new", "terminal.restart", "git.stage", "git.stageAll", "git.stageCHANGES", "git.stageUNTRACKED",

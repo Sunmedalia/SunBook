@@ -6,6 +6,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/text"
 )
 
 func TestTerminalShortcutToggleDisablesAndRestoresSunBookShortcuts(t *testing.T) {
@@ -207,6 +208,189 @@ func TestTerminalShortcutDisableForwardsKeysToShellAndIsPerSession(t *testing.T)
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if first.exited || first.session == oldSession || !first.shortcutsDisabled {
 		t.Fatalf("exited restart with shortcuts disabled failed: exited=%v same=%v disabled=%v", first.exited, first.session == oldSession, first.shortcutsDisabled)
+	}
+}
+
+func TestTerminalShortcutChordRestoresAndTogglesWithoutMatchingOtherChords(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	tab := a.terminalActive
+
+	a.bindings["ctrl+k ctrl+k"] = "terminal.toggleShortcuts"
+
+	// Enter Keys Off via header button, then press Ctrl+K twice to re-enable.
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	if !tab.shortcutsDisabled {
+		t.Fatal("expected shortcutsDisabled after button click")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	if !tab.shortcutsDisabled || a.termPrefix != "ctrl+k" {
+		t.Fatalf("first chord key did not arm termPrefix: disabled=%v prefix=%q", tab.shortcutsDisabled, a.termPrefix)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	if tab.shortcutsDisabled || a.termPrefix != "" {
+		t.Fatalf("Ctrl+K Ctrl+K did not restore shortcuts: disabled=%v prefix=%q", tab.shortcutsDisabled, a.termPrefix)
+	}
+
+	// Press Ctrl+K twice again from normal mode to disable shortcuts.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	if !tab.shortcutsDisabled {
+		t.Fatal("Ctrl+K Ctrl+K did not disable shortcuts from normal terminal mode")
+	}
+
+	// Non-toggle chord (default "ctrl+k z" -> view.zen) must NOT fire in terminal.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "z", 0))
+	if a.zen || a.termPrefix != "" || !tab.shortcutsDisabled {
+		t.Fatalf("non-toggle chord fired or left stale prefix: zen=%v prefix=%q disabled=%v", a.zen, a.termPrefix, tab.shortcutsDisabled)
+	}
+
+	// Aborted prefix followed by Ctrl+J in Keys Off must not toggle panel.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyCtrlJ, "", tcell.ModCtrl))
+	if !a.panelVisible || a.focus != "terminal" || a.termPrefix != "" {
+		t.Fatalf("aborted chord followed by Ctrl+J toggled panel: visible=%v focus=%q prefix=%q", a.panelVisible, a.focus, a.termPrefix)
+	}
+
+	// Switching focus away clears pending terminal prefix.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.focus = "editor"
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	if a.termPrefix != "" || !tab.shortcutsDisabled {
+		t.Fatalf("terminal chord triggered while editor had focus: prefix=%q disabled=%v", a.termPrefix, tab.shortcutsDisabled)
+	}
+}
+
+func TestTerminalShortcutButtonNarrow31ColClickRoundTrip(t *testing.T) {
+	a, mt := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.cfg.ActivityIcons = "ascii"
+	a.panelDock = "right"
+	a.panelWidth = 31
+	mt.SetSize(vt.Coord{X: 110, Y: 32})
+	a.screen.Sync()
+	a.showTerminal()
+	a.draw()
+
+	hasButton := func(cmd string) bool {
+		for _, b := range a.buttons {
+			if b.Command == cmd {
+				return true
+			}
+		}
+		return false
+	}
+
+	// At 31 columns in ASCII mode, clicking to disable must keep the button visible so clicking again re-enables.
+	if !hasButton("terminal.toggleShortcuts") {
+		t.Fatal("expected toggle button to be visible at 31-col ASCII right dock")
+	}
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	a.draw()
+	if !a.terminalActive.shortcutsDisabled {
+		t.Fatal("clicking toggle at 31 cols did not disable shortcuts")
+	}
+	if !hasButton("terminal.toggleShortcuts") {
+		t.Fatal("toggle button disappeared after disabling shortcuts at 31-col ASCII right dock")
+	}
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	a.draw()
+	if a.terminalActive.shortcutsDisabled {
+		t.Fatal("second click at 31 cols did not re-enable shortcuts")
+	}
+
+	// Compact icon widths must be identical for enabled and disabled states across all icon modes.
+	for _, mode := range []string{"nerd", "unicode", "ascii"} {
+		on := a.actionLabelForMode(mode, "terminal.toggleShortcuts", "Keys", true)
+		off := a.actionLabelForMode(mode, "terminal.toggleShortcuts", "Keys Off", true)
+		if on == "" || off == "" {
+			t.Fatalf("empty compact icon in mode %s: on=%q off=%q", mode, on, off)
+		}
+		if text.Width(on, 4) != text.Width(off, 4) {
+			t.Fatalf("compact icon widths differ in mode %s: on=%q (%d) off=%q (%d)", mode, on, text.Width(on, 4), off, text.Width(off, 4))
+		}
+		// Ensure every right-dock width where Keys is shown also keeps Keys Off shown.
+		a.cfg.ActivityIcons = mode
+		for pw := 28; pw <= 64; pw++ {
+			a.panelWidth = pw
+			a.terminalActive.shortcutsDisabled = false
+			a.draw()
+			shownBefore := hasButton("terminal.toggleShortcuts")
+			a.terminalActive.shortcutsDisabled = true
+			a.draw()
+			shownAfter := hasButton("terminal.toggleShortcuts")
+			if shownBefore && !shownAfter {
+				t.Fatalf("toggle button vanished after disabling (mode=%s panelWidth=%d)", mode, pw)
+			}
+		}
+	}
+}
+
+func TestTerminalHeaderPreservesCopyRestartPasteAt42ColRightDock(t *testing.T) {
+	a, mt := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.panelDock = "right"
+	a.panelWidth = 42
+	mt.SetSize(vt.Coord{X: 110, Y: 32})
+	a.screen.Sync()
+	a.showTerminal()
+
+	assertButtonPresentAndNoOverlap := func(ctx, wantCmd string) {
+		t.Helper()
+		a.draw()
+		foundWant := false
+		foundToggle := false
+		w, h := a.screen.Size()
+		for i, b := range a.buttons {
+			if b.Command == wantCmd {
+				foundWant = true
+			}
+			if b.Command == "terminal.toggleShortcuts" {
+				foundToggle = true
+			}
+			if b.X < 0 || b.Y < 0 || b.X+b.W > w || b.Y >= h {
+				t.Fatalf("%s: button outside screen: %+v", ctx, b)
+			}
+			for _, other := range a.buttons[:i] {
+				if b.Y == other.Y && b.X < other.X+other.W && b.X+b.W > other.X {
+					t.Fatalf("%s: overlapping buttons %+v vs %+v", ctx, b, other)
+				}
+			}
+		}
+		if !foundWant {
+			t.Fatalf("%s: expected button %q at 42-col right dock", ctx, wantCmd)
+		}
+		if !foundToggle {
+			t.Fatalf("%s: expected toggle button alongside %q at 42-col right dock", ctx, wantCmd)
+		}
+	}
+
+	for _, mode := range []string{"ascii", "unicode", "nerd"} {
+		a.cfg.ActivityIcons = mode
+		for _, disabled := range []bool{false, true} {
+			a.terminalActive.shortcutsDisabled = disabled
+
+			// Selection state -> Copy button must stay available.
+			a.termExited = false
+			a.terminalActive.exited = false
+			a.termPasteReady = false
+			a.terminalActive.selection = termSelection{Active: true, Anchor: termPos{0, 0}, Head: termPos{0, 4}}
+			assertButtonPresentAndNoOverlap("copy/"+mode, "terminal.copy")
+
+			// Clipboard ready state -> Paste button must stay available.
+			a.terminalActive.selection = termSelection{}
+			a.termPasteReady = true
+			a.termFind = nil
+			assertButtonPresentAndNoOverlap("paste/"+mode, "terminal.paste")
+
+			// Exited shell state -> Restart button must stay available.
+			a.termPasteReady = false
+			a.termExited = true
+			a.terminalActive.exited = true
+			assertButtonPresentAndNoOverlap("restart/"+mode, "terminal.restart")
+		}
 	}
 }
 
