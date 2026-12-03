@@ -211,6 +211,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	starting                                              map[string]bool
 	languageSeq                                           int
