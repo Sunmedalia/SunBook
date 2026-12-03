@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"image/color"
 	"strings"
 	"testing"
 	"time"
@@ -95,4 +96,42 @@ func TestPTYMouseReporting(t *testing.T) {
 	if s.MouseReporting {
 		t.Fatal("mouse reporting not disabled")
 	}
+}
+
+func TestSessionDefaultColorsAnswerOSC11Query(t *testing.T) {
+	out := make(chan []byte, 128)
+	s, err := StartWithOptions(StartOptions{
+		Shell:     "/bin/sh",
+		Dir:       t.TempDir(),
+		Width:     80,
+		Height:    12,
+		DefaultFG: color.RGBA{R: 0x24, G: 0x29, B: 0x2e, A: 0xff},
+		DefaultBG: color.RGBA{R: 0xf8, G: 0xf8, B: 0xf8, A: 0xff},
+		OnOutput:  func(p []byte) { out <- p },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	wait := func(needle string) {
+		t.Helper()
+		var raw strings.Builder
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case p := <-out:
+				s.Feed(p)
+				raw.Write(p)
+				if strings.Contains(strings.Join(strings.Fields(raw.String()), " "), needle) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("missing %q in %q", needle, raw.String())
+			}
+		}
+	}
+	s.Paste("stty raw -echo; printf 'READY_OSC11\\n'; printf '\\033]11;?\\007'; dd bs=1 count=24 2>/dev/null | od -An -tx1; stty sane\n")
+	wait("READY_OSC11")
+	// 0xf8 scaled to 16-bit hex is f8f8; verify reply contains f8f8/f8f8/f8f8 (hex 66 38 66 38).
+	wait("66 38 66 38")
 }

@@ -2,51 +2,280 @@ package ui
 
 import (
 	"fmt"
+	"image/color"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 
+	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/terminal"
 )
+
+const maxTerminalDrainBytesPerTick = 128 * 1024
 
 // Session callbacks retain their tab, so background shells keep receiving output
 // and a late exit from a closed shell cannot affect its replacement.
 type terminalTab struct {
-	id      int
-	session *terminal.Session
-	offset  int
-	exited  bool
-	closed  bool
+	id           int
+	session      *terminal.Session
+	offset       int
+	exited       bool
+	exitCode     int
+	exitErr      string
+	closed       bool
+	customName   string
+	cwd          string
+	agent        string
+	agentName    string
+	foreground   string
+	unreadOutput bool
+	bell         bool
+	selection    termSelection
 }
 
-func (a *App) newTerminal() {
-	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
-	a.layout()
+func (tab *terminalTab) displayName(defaultShell string) string {
+	if tab == nil {
+		return filepath.Base(defaultShell)
+	}
+	if tab.customName != "" {
+		return tab.customName
+	}
+	if tab.agentName != "" {
+		return tab.agentName
+	}
+	shellBase := filepath.Base(defaultShell)
+	if tab.session != nil && tab.session.Title != "" && !strings.EqualFold(tab.session.Title, shellBase) {
+		return tab.session.Title
+	}
+	if tab.foreground != "" && !strings.EqualFold(tab.foreground, shellBase) {
+		return tab.foreground
+	}
+	return shellBase
+}
+
+func (a *App) terminalThemeColors() (fg, bg color.Color) {
+	fgCol := a.base.GetForeground()
+	bgCol := a.base.GetBackground()
+	if !fgCol.Valid() || fgCol == tcell.ColorDefault {
+		if a.terminalColors.Foreground.Valid() {
+			fgCol = a.terminalColors.Foreground
+		}
+	}
+	if !bgCol.Valid() || bgCol == tcell.ColorDefault {
+		if a.terminalColors.Background.Valid() {
+			bgCol = a.terminalColors.Background
+		}
+	}
+	if fgCol.Valid() && fgCol != tcell.ColorDefault {
+		r, g, b := fgCol.RGB()
+		fg = color.RGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 0xff}
+	} else {
+		fg = color.White
+	}
+	if bgCol.Valid() && bgCol != tcell.ColorDefault {
+		r, g, b := bgCol.RGB()
+		bg = color.RGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 0xff}
+	} else {
+		bg = color.Black
+	}
+	return fg, bg
+}
+
+func (a *App) syncTerminalThemeColors() {
+	fg, bg := a.terminalThemeColors()
+	for _, tab := range a.terminals {
+		if tab != nil && !tab.closed && tab.session != nil {
+			tab.session.SetDefaultColors(fg, bg)
+		}
+	}
+}
+
+func (a *App) syncTerminalFocus() {
+	var desired *terminal.Session
+	if a.windowFocused && a.focus == "terminal" && a.panelVisible && a.panel == "Terminal" &&
+		a.modal == nil && a.terminalMenu == nil && a.termFind == nil &&
+		a.term != nil && !a.termExited {
+		desired = a.term
+	}
+	if desired == a.termFocusedSession {
+		return
+	}
+	if a.termFocusedSession != nil {
+		a.termFocusedSession.Blur()
+	}
+	a.termFocusedSession = desired
+	if desired != nil {
+		desired.Focus()
+	}
+}
+
+func (a *App) startSessionForTab(tab *terminalTab, dir string) (*terminal.Session, error) {
 	r := a.panelRect
-	a.termSeq++
-	tab := &terminalTab{id: a.termSeq}
-	s, err := terminal.Start(a.cfg.Shell, a.root, max(1, r.W), max(1, r.H), func(data []byte) {
-		a.postQuiet(func() {
-			if !tab.closed {
-				tab.session.Feed(data)
-				if a.panelVisible && a.panel == "Terminal" && a.terminalActive == tab {
+	fg, bg := a.terminalThemeColors()
+	if dir == "" {
+		dir = a.root
+	} else if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		dir = a.root
+	}
+	tab.cwd = dir
+
+	var sessionRef *terminal.Session
+	s, err := terminal.StartWithOptions(terminal.StartOptions{
+		Shell:           a.cfg.Shell,
+		Args:            a.cfg.ShellArgs,
+		Dir:             dir,
+		Width:           max(1, r.W),
+		Height:          max(1, r.H),
+		ScrollbackLines: a.cfg.TerminalScrollback,
+		DefaultFG:       fg,
+		DefaultBG:       bg,
+		OnDataReady: func() {
+			a.postQuiet(func() {
+				if tab.closed || tab.session != sessionRef {
+					return
+				}
+				a.drainTerminalTab(tab)
+			})
+		},
+		OnExited: func(info terminal.ExitInfo) {
+			a.post(func() {
+				if tab.closed || tab.session != sessionRef {
+					return
+				}
+				// Drain any final bytes buffered before exit so nothing is lost.
+				for {
+					data, more := tab.session.DrainOutput(maxTerminalDrainBytesPerTick)
+					if len(data) > 0 {
+						a.feedTerminalTab(tab, data)
+					}
+					if !more {
+						break
+					}
+				}
+				tab.exited = true
+				tab.exitCode = info.Code
+				if info.Err != nil {
+					tab.exitErr = info.Err.Error()
+				} else {
+					tab.exitErr = ""
+				}
+				if a.terminalActive == tab {
+					a.termExited = true
+					if info.Err != nil {
+						a.notify("Shell exited: " + info.Err.Error())
+					} else {
+						a.notify("Shell exited")
+					}
+				} else {
+					tab.unreadOutput = true
+				}
+				a.syncTerminalFocus()
+			})
+		},
+		OnBell: func() {
+			// Invoked on the UI thread during Feed().
+			if tab.closed || tab.session != sessionRef {
+				return
+			}
+			if a.terminalActive != tab || !a.panelVisible || a.panel != "Terminal" {
+				tab.bell = true
+				if a.panelVisible && a.panel == "Terminal" {
 					a.invalidate()
 				}
 			}
-		})
-	}, func(err error) {
-		a.post(func() {
-			if tab.closed {
+		},
+		OnClipboard: func(copied string) {
+			// Invoked on the UI thread during Feed().
+			if tab.closed || tab.session != sessionRef || copied == "" {
 				return
 			}
-			tab.exited = true
-			if a.terminalActive == tab {
-				a.termExited = true
-				if err != nil {
-					a.notify("Shell exited: " + err.Error())
-				} else {
-					a.notify("Shell exited")
-				}
-			}
-		})
+			a.writeClipboard(copied, false)
+		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	sessionRef = s
+	return s, nil
+}
+
+func (a *App) drainTerminalTab(tab *terminalTab) {
+	if tab == nil || tab.closed || tab.session == nil {
+		return
+	}
+	data, more := tab.session.DrainOutput(maxTerminalDrainBytesPerTick)
+	if len(data) > 0 {
+		a.feedTerminalTab(tab, data)
+	}
+	if more {
+		sessionRef := tab.session
+		a.postQuiet(func() {
+			if tab.closed || tab.session != sessionRef {
+				return
+			}
+			a.drainTerminalTab(tab)
+		})
+	}
+}
+
+func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
+	s := tab.session
+	prevTitle := s.Title
+	prevSB := terminalScrollbackLen(s)
+	wasAlt := s.AltScreen
+
+	s.Feed(data)
+
+	if s.CWD != "" {
+		tab.cwd = s.CWD
+	}
+
+	// Keep the user's viewport pinned to the lines they are reading when scrolled up.
+	active := a.terminalActive == tab
+	offset := tab.offset
+	if active {
+		offset = a.termOffset
+	}
+	if s.AltScreen {
+		offset = 0
+		if !wasAlt {
+			tab.selection = termSelection{}
+		}
+	} else if offset > 0 {
+		newSB := s.VT.ScrollbackLen()
+		if newSB > prevSB {
+			offset = min(newSB, offset+(newSB-prevSB))
+		}
+	}
+	tab.offset = offset
+	if active {
+		a.termOffset = offset
+		a.termScrollTop = max(0, terminalScrollbackLen(s)-offset)
+		if a.termFind != nil && a.termFind.Query != "" {
+			a.refreshTerminalFind(false)
+		}
+	} else {
+		tab.unreadOutput = true
+	}
+
+	if a.panelVisible && a.panel == "Terminal" {
+		if active || prevTitle != s.Title || tab.bell {
+			a.invalidate()
+		}
+	}
+}
+
+func (a *App) newTerminal() {
+	a.newTerminalInDir(a.root)
+}
+
+func (a *App) newTerminalInDir(dir string) {
+	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.layout()
+	a.termSeq++
+	tab := &terminalTab{id: a.termSeq, cwd: dir}
+	s, err := a.startSessionForTab(tab, dir)
 	if err != nil {
 		tab.closed = true
 		a.showError(err)
@@ -58,6 +287,83 @@ func (a *App) newTerminal() {
 	a.selectTerminal(tab)
 }
 
+func (a *App) newTerminalInFileDir() {
+	dir := a.root
+	if v := a.view(); v != nil && v.Doc != nil && v.Doc.Path != "" {
+		dir = filepath.Dir(v.Doc.Path)
+	}
+	a.newTerminalInDir(dir)
+}
+
+func (a *App) restartTerminal(tab *terminalTab) {
+	if tab == nil || tab.closed {
+		a.newTerminal()
+		return
+	}
+	old := tab.session
+	dir := tab.cwd
+	if dir == "" {
+		dir = a.root
+	}
+	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.layout()
+	s, err := a.startSessionForTab(tab, dir)
+	if err != nil {
+		a.showError(err)
+		return
+	}
+	if old != nil {
+		if a.termFocusedSession == old {
+			a.termFocusedSession = nil
+		}
+		a.reapTerminalAsync(old)
+	}
+	tab.session = s
+	tab.exited = false
+	tab.exitCode = 0
+	tab.exitErr = ""
+	tab.offset = 0
+	tab.unreadOutput = false
+	tab.bell = false
+	tab.agent, tab.agentName, tab.foreground = "", "", ""
+	tab.selection = termSelection{}
+	a.termFind = nil
+	a.selectTerminal(tab)
+	a.notify(fmt.Sprintf("Terminal %d restarted", tab.id))
+}
+
+func (a *App) clearTerminal() {
+	tab := a.terminalActive
+	if tab == nil || tab.session == nil {
+		return
+	}
+	a.clearTerminalSelection(tab)
+	a.termFind = nil
+	tab.session.ClearScrollback()
+	a.scrollTerminalToBottom()
+	if !tab.exited && !tab.session.AltScreen && tab.session.IsShellIdle() {
+		tab.session.Key(terminalKeyCtrlL())
+	} else if tab.exited {
+		tab.session.Feed([]byte("\x1b[2J\x1b[H"))
+	}
+	a.invalidate()
+}
+
+func (a *App) renameTerminal(tab *terminalTab) {
+	if tab == nil || tab.closed {
+		return
+	}
+	a.terminalMenu = nil
+	a.prompt(fmt.Sprintf("Rename Terminal %d (blank for auto)", tab.id), tab.customName, func(name string) {
+		if tab.closed {
+			return
+		}
+		tab.customName = strings.TrimSpace(name)
+		a.focus = "terminal"
+		a.invalidate()
+	})
+}
+
 func (a *App) selectTerminal(tab *terminalTab) {
 	if tab == nil || tab.closed {
 		return
@@ -67,8 +373,31 @@ func (a *App) selectTerminal(tab *terminalTab) {
 		a.terminalActive.offset = a.termOffset
 	}
 	a.terminalActive = tab
+	tab.unreadOutput = false
+	tab.bell = false
 	a.term, a.termOffset, a.termExited = tab.session, tab.offset, tab.exited
+	if a.term != nil {
+		a.termScrollTop = max(0, terminalScrollbackLen(a.term)-a.termOffset)
+	} else {
+		a.termScrollTop = 0
+	}
+	if a.termFind != nil {
+		a.refreshTerminalFind(false)
+	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.syncTerminalFocus()
+}
+
+func (a *App) reapTerminalAsync(s *terminal.Session) {
+	if s == nil {
+		return
+	}
+	done := s.CloseAsync()
+	a.closingTerminals.Add(1)
+	go func() {
+		defer a.closingTerminals.Done()
+		<-done
+	}()
 }
 
 func (a *App) removeTerminal(tab *terminalTab) {
@@ -76,6 +405,9 @@ func (a *App) removeTerminal(tab *terminalTab) {
 		return
 	}
 	tab.closed = true
+	if a.termFocusedSession == tab.session {
+		a.termFocusedSession = nil
+	}
 	for i, candidate := range a.terminals {
 		if candidate != tab {
 			continue
@@ -83,7 +415,8 @@ func (a *App) removeTerminal(tab *terminalTab) {
 		a.terminals = append(a.terminals[:i], a.terminals[i+1:]...)
 		if a.terminalActive == tab {
 			a.terminalActive = nil
-			a.term, a.termOffset, a.termExited = nil, 0, false
+			a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
+			a.termFind = nil
 			if len(a.terminals) > 0 {
 				a.selectTerminal(a.terminals[min(i, len(a.terminals)-1)])
 			} else if a.panel == "Terminal" {
@@ -92,18 +425,34 @@ func (a *App) removeTerminal(tab *terminalTab) {
 		}
 		break
 	}
-	tab.session.Close()
+	a.reapTerminalAsync(tab.session)
 	a.notify(fmt.Sprintf("Terminal %d closed", tab.id))
 }
 
 func (a *App) closeTerminals() {
 	a.terminalMenu = nil
+	a.termFind = nil
+	a.termFocusedSession = nil
+	sessions := make([]*terminal.Session, 0, len(a.terminals))
 	for _, tab := range a.terminals {
 		tab.closed = true
-		tab.session.Close()
+		if tab.session != nil {
+			sessions = append(sessions, tab.session)
+		}
 	}
 	a.terminals, a.terminalActive = nil, nil
-	a.term, a.termOffset, a.termExited = nil, 0, false
+	a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
+
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		wg.Add(1)
+		go func(sess *terminal.Session) {
+			defer wg.Done()
+			sess.Close()
+		}(s)
+	}
+	wg.Wait()
+	a.closingTerminals.Wait()
 }
 
 func (a *App) chooseTerminal() {
@@ -125,6 +474,8 @@ func (a *App) chooseTerminal() {
 	a.scrollDrag, a.tabDrag, a.completion = nil, nil, nil
 	a.completionDue = zeroTime
 	a.terminalMenu = &terminalMenu{Selected: selected}
+	a.refreshTerminalMetadata()
+	a.syncTerminalFocus()
 }
 
 func (a *App) nextTerminal(dir int) {
@@ -135,4 +486,49 @@ func (a *App) nextTerminal(dir int) {
 		}
 	}
 	a.showTerminal()
+}
+
+func (a *App) refreshTerminalMetadata() {
+	if a.termInspecting || len(a.terminals) == 0 {
+		return
+	}
+	snaps := a.snapshotTerminalsForPlugin()
+	if len(snaps) == 0 {
+		return
+	}
+	a.termInspecting = true
+	go func() {
+		_, inspections := inspectPluginTerminals(snaps)
+		a.postQuiet(func() {
+			a.termInspecting = false
+			changed := false
+			for _, tab := range a.terminals {
+				if tab == nil || tab.closed || tab.exited {
+					continue
+				}
+				insp, ok := inspections[tab.id]
+				if !ok {
+					continue
+				}
+				if tab.agent != insp.Agent || tab.agentName != insp.AgentName || tab.foreground != insp.Foreground {
+					tab.agent = insp.Agent
+					tab.agentName = insp.AgentName
+					tab.foreground = insp.Foreground
+					changed = true
+				}
+			}
+			if changed && a.panelVisible && a.panel == "Terminal" {
+				a.invalidate()
+			}
+		})
+	}()
+}
+
+func (a *App) hasBackgroundTerminalAlert() bool {
+	for _, tab := range a.terminals {
+		if tab != nil && !tab.closed && tab != a.terminalActive && (tab.bell || tab.unreadOutput || tab.exited) {
+			return true
+		}
+	}
+	return false
 }

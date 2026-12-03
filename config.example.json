@@ -4,6 +4,7 @@
   "fileIcons": "expressive",
   "fontDisplay": "default",
   "insertSpaces": true,
+  "terminalScrollback": 10000,
   "theme": {
     "name": "sunbook"
   },

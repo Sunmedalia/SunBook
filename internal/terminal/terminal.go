@@ -1,8 +1,11 @@
 package terminal
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"os"
 	"os/exec"
@@ -18,14 +21,43 @@ import (
 )
 
 const (
-	defaultSubmitDelay = 60 * time.Millisecond
-	inputChunkSize     = 1024
+	defaultSubmitDelay    = 60 * time.Millisecond
+	inputChunkSize        = 1024
+	defaultScrollbackSize = 10000
+	maxPendingOutputBytes = 512 * 1024
+	maxOSC52DecodedBytes  = 1024 * 1024
+	decModeAltScroll      = ansi.DECMode(1007)
 )
 
 // ErrUnbracketedMultiline is returned when SendInput is asked to insert
 // multi-line text without submitting into a terminal that has not enabled
 // DEC ?2004 bracketed paste mode, unless AllowUnbracketedMultiline is set.
 var ErrUnbracketedMultiline = errors.New("target terminal does not have bracketed paste enabled; multi-line input would execute immediately")
+
+// ExitInfo captures a terminal shell's exit code and wait error.
+type ExitInfo struct {
+	Code int
+	Err  error
+}
+
+// StartOptions configures a new PTY-backed terminal session.
+type StartOptions struct {
+	Shell           string
+	Args            []string
+	Dir             string
+	Width, Height   int
+	ScrollbackLines int
+	DefaultFG       color.Color
+	DefaultBG       color.Color
+	// OnDataReady is invoked at most once per coalesced output batch when bytes
+	// are buffered and waiting for DrainOutput. Mutually exclusive with OnOutput.
+	OnDataReady func()
+	// OnOutput delivers raw output chunks directly (legacy callback mode).
+	OnOutput    func([]byte)
+	OnExited    func(ExitInfo)
+	OnBell      func()
+	OnClipboard func(string)
+}
 
 // InputOptions controls how programmatic text (such as plugin output) is
 // delivered to a running PTY session.
@@ -63,57 +95,157 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// Session owns the PTY and emulator. The UI applies output through Feed, so
-// rendering and emulator mutations are serialized on the UI event loop.
+// Session owns the PTY and emulator. The UI applies output through Feed or
+// DrainOutput, so rendering and emulator mutations stay serialized on the UI loop.
 type Session struct {
-	VT             *vt.Emulator
-	file           *os.File
-	cmd            *exec.Cmd
-	done           chan struct{}
-	inputDone      chan struct{}
-	sendCh         chan inputJob
-	sendStop       chan struct{}
-	sendDone       chan struct{}
-	once           sync.Once
-	writeMu        sync.Mutex
-	fdMu           sync.RWMutex
-	fdClosed       bool
-	Width, Height  int
-	MouseReporting bool
-	BracketedPaste bool
-	AltScreen      bool
-	Title          string
-	mouseModes     map[ansi.Mode]bool
+	VT              *vt.Emulator
+	file            *os.File
+	cmd             *exec.Cmd
+	done            chan struct{}
+	inputDone       chan struct{}
+	sendCh          chan inputJob
+	sendStop        chan struct{}
+	sendDone        chan struct{}
+	reapDone        chan struct{}
+	once            sync.Once
+	reapOnce        sync.Once
+	writeMu         sync.Mutex
+	fdMu            sync.RWMutex
+	fdClosed        bool
+	outMu           sync.Mutex
+	outCond         *sync.Cond
+	outBuf          []byte
+	outPending      bool
+	outClosed       bool
+	Width, Height   int
+	MouseReporting  bool
+	BracketedPaste  bool
+	AltScreen       bool
+	AltScroll       bool
+	AppCursorKeys   bool
+	FocusReporting  bool
+	Title           string
+	CWD             string
+	mouseModes      map[ansi.Mode]bool
+	kittyStacks     [2]kittyStack
+	modifyOtherKeys int
+	onBell          func()
+	onClipboard     func(string)
 }
 
+// Start launches a shell session using the legacy streaming output callback.
 func Start(shell, dir string, w, h int, output func([]byte), exited func(error)) (*Session, error) {
-	cmd := exec.Command(shell)
-	cmd.Dir = dir
+	return StartWithOptions(StartOptions{
+		Shell:    shell,
+		Dir:      dir,
+		Width:    w,
+		Height:   h,
+		OnOutput: output,
+		OnExited: func(info ExitInfo) {
+			if exited != nil {
+				exited(info.Err)
+			}
+		},
+	})
+}
+
+// StartWithOptions launches a PTY-backed terminal session with full configuration.
+func StartWithOptions(opts StartOptions) (*Session, error) {
+	w := max(1, opts.Width)
+	h := max(1, opts.Height)
+	if w > 65535 {
+		w = 65535
+	}
+	if h > 65535 {
+		h = 65535
+	}
+	shell := opts.Shell
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	scrollback := opts.ScrollbackLines
+	if scrollback <= 0 {
+		scrollback = defaultScrollbackSize
+	}
+
+	cmd := exec.Command(shell, opts.Args...)
+	cmd.Dir = opts.Dir
 	for _, v := range os.Environ() {
-		if len(v) >= 5 && v[:5] == "TERM=" {
+		if strings.HasPrefix(v, "TERM=") || strings.HasPrefix(v, "COLORTERM=") || strings.HasPrefix(v, "TERM_PROGRAM=") {
 			continue
 		}
 		cmd.Env = append(cmd.Env, v)
 	}
-	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
+
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 	if err != nil {
 		return nil, err
 	}
+
 	s := &Session{
-		VT:         vt.NewEmulator(w, h),
-		file:       f,
-		cmd:        cmd,
-		done:       make(chan struct{}),
-		inputDone:  make(chan struct{}),
-		sendCh:     make(chan inputJob, 32),
-		sendStop:   make(chan struct{}),
-		sendDone:   make(chan struct{}),
-		Width:      w,
-		Height:     h,
-		mouseModes: map[ansi.Mode]bool{},
+		VT:          vt.NewEmulator(w, h),
+		file:        f,
+		cmd:         cmd,
+		done:        make(chan struct{}),
+		inputDone:   make(chan struct{}),
+		sendCh:      make(chan inputJob, 256),
+		sendStop:    make(chan struct{}),
+		sendDone:    make(chan struct{}),
+		reapDone:    make(chan struct{}),
+		Width:       w,
+		Height:      h,
+		AltScroll:   true,
+		CWD:         opts.Dir,
+		mouseModes:  map[ansi.Mode]bool{},
+		onBell:      opts.OnBell,
+		onClipboard: opts.OnClipboard,
 	}
-	s.VT.SetScrollbackSize(10000)
+	s.outCond = sync.NewCond(&s.outMu)
+	s.VT.SetScrollbackSize(scrollback)
+	if opts.DefaultFG != nil || opts.DefaultBG != nil {
+		s.SetDefaultColors(opts.DefaultFG, opts.DefaultBG)
+	}
+	s.registerHandlers()
+
+	writer := lockedWriter{mu: &s.writeMu, w: f}
+	// Replies, mouse reports, and VT responses are emitted by the VT through Read.
+	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
+	go s.runSendLoop(writer)
+	go func() {
+		buf := make([]byte, 32768)
+		for {
+			n, e := f.Read(buf)
+			if n > 0 {
+				if opts.OnOutput != nil {
+					opts.OnOutput(append([]byte(nil), buf[:n]...))
+				} else {
+					s.enqueueOutput(buf[:n], opts.OnDataReady)
+				}
+			}
+			if e != nil {
+				break
+			}
+		}
+		waitErr := cmd.Wait()
+		code := 0
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		close(s.done)
+		if opts.OnExited != nil {
+			opts.OnExited(ExitInfo{Code: code, Err: waitErr})
+		}
+	}()
+	return s, nil
+}
+
+func (s *Session) registerHandlers() {
 	setMode := func(mode ansi.Mode, enabled bool) {
 		switch mode {
 		case ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight, ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent:
@@ -124,6 +256,12 @@ func Start(shell, dir string, w, h int, output func([]byte), exited func(error))
 			}
 		case ansi.ModeBracketedPaste:
 			s.BracketedPaste = enabled
+		case ansi.ModeCursorKeys:
+			s.AppCursorKeys = enabled
+		case ansi.ModeFocusEvent:
+			s.FocusReporting = enabled
+		case decModeAltScroll:
+			s.AltScroll = enabled
 		}
 	}
 	s.VT.SetCallbacks(vt.Callbacks{
@@ -131,27 +269,144 @@ func Start(shell, dir string, w, h int, output func([]byte), exited func(error))
 		DisableMode: func(mode ansi.Mode) { setMode(mode, false) },
 		AltScreen:   func(enabled bool) { s.AltScreen = enabled },
 		Title:       func(title string) { s.Title = sanitizeTitle(title) },
+		WorkingDirectory: func(raw string) {
+			if p := ParseOSC7Path(raw); p != "" {
+				s.CWD = p
+			}
+		},
+		Bell: func() {
+			if s.onBell != nil {
+				s.onBell()
+			}
+		},
 	})
-	writer := lockedWriter{mu: &s.writeMu, w: f}
-	// Replies, key encodings and bracketed paste are emitted by the VT through Read.
-	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
-	go s.runSendLoop(writer)
-	go func() {
-		buf := make([]byte, 32768)
-		for {
-			n, e := f.Read(buf)
-			if n > 0 {
-				output(append([]byte(nil), buf[:n]...))
-			}
-			if e != nil {
-				break
-			}
+
+	// Kitty Keyboard Protocol CSI handlers (main and alt screens have separate stacks).
+	activeKitty := func() *kittyStack {
+		if s.AltScreen {
+			return &s.kittyStacks[1]
 		}
-		err := cmd.Wait()
-		close(s.done)
-		exited(err)
-	}()
-	return s, nil
+		return &s.kittyStacks[0]
+	}
+	s.VT.RegisterCsiHandler(ansi.Command('>', 0, 'u'), func(params ansi.Params) bool {
+		flags, _, _ := params.Param(0, 0)
+		activeKitty().push(flags)
+		return true
+	})
+	s.VT.RegisterCsiHandler(ansi.Command('<', 0, 'u'), func(params ansi.Params) bool {
+		n, _, _ := params.Param(0, 1)
+		activeKitty().pop(n)
+		return true
+	})
+	s.VT.RegisterCsiHandler(ansi.Command('=', 0, 'u'), func(params ansi.Params) bool {
+		flags, _, _ := params.Param(0, 0)
+		mode, _, _ := params.Param(1, 1)
+		activeKitty().set(flags, mode)
+		return true
+	})
+	s.VT.RegisterCsiHandler(ansi.Command('?', 0, 'u'), func(ansi.Params) bool {
+		flags := activeKitty().current()
+		s.VT.SendText(fmt.Sprintf("\x1b[?%du", flags))
+		return true
+	})
+	// XTerm modifyOtherKeys: CSI > 4 ; level m
+	s.VT.RegisterCsiHandler(ansi.Command('>', 0, 'm'), func(params ansi.Params) bool {
+		resource, _, ok := params.Param(0, -1)
+		if !ok || resource != 4 {
+			return false
+		}
+		level, _, _ := params.Param(1, 0)
+		if level < 0 {
+			level = 0
+		}
+		s.modifyOtherKeys = level
+		return true
+	})
+	// Reset custom keyboard protocol state on RIS (ESC c), falling through to vt's fullReset.
+	s.VT.RegisterEscHandler('c', func() bool {
+		s.kittyStacks[0].reset()
+		s.kittyStacks[1].reset()
+		s.modifyOtherKeys = 0
+		s.AppCursorKeys = false
+		s.FocusReporting = false
+		s.AltScroll = true
+		return false
+	})
+	// OSC 52 write-only clipboard support (never answer '?' read queries).
+	s.VT.RegisterOscHandler(52, func(data []byte) bool {
+		if s.onClipboard == nil {
+			return true
+		}
+		parts := bytes.SplitN(data, []byte{';'}, 3)
+		if len(parts) != 3 {
+			return true
+		}
+		payload := bytes.TrimSpace(parts[2])
+		if len(payload) == 0 || bytes.Equal(payload, []byte("?")) {
+			return true
+		}
+		if base64.StdEncoding.DecodedLen(len(payload)) > maxOSC52DecodedBytes {
+			return true
+		}
+		decoded, err := base64.StdEncoding.DecodeString(string(payload))
+		if err != nil || len(decoded) == 0 || len(decoded) > maxOSC52DecodedBytes {
+			return true
+		}
+		s.onClipboard(string(decoded))
+		return true
+	})
+}
+
+func (s *Session) enqueueOutput(data []byte, onReady func()) {
+	notify := false
+	s.outMu.Lock()
+	for len(s.outBuf) >= maxPendingOutputBytes && !s.outClosed {
+		s.outCond.Wait()
+	}
+	if !s.outClosed {
+		s.outBuf = append(s.outBuf, data...)
+		if !s.outPending {
+			s.outPending = true
+			notify = true
+		}
+	}
+	s.outMu.Unlock()
+	if notify && onReady != nil {
+		onReady()
+	}
+}
+
+// DrainOutput returns up to maxBytes of coalesced PTY output waiting to be fed
+// into the VT emulator, along with whether additional buffered bytes remain.
+func (s *Session) DrainOutput(maxBytes int) ([]byte, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxPendingOutputBytes
+	}
+	s.outMu.Lock()
+	if len(s.outBuf) == 0 {
+		s.outPending = false
+		s.outMu.Unlock()
+		return nil, false
+	}
+	var chunk []byte
+	var more bool
+	if len(s.outBuf) <= maxBytes {
+		chunk = s.outBuf
+		s.outBuf = nil
+		s.outPending = false
+	} else {
+		chunk = append([]byte(nil), s.outBuf[:maxBytes]...)
+		remaining := copy(s.outBuf, s.outBuf[maxBytes:])
+		s.outBuf = s.outBuf[:remaining]
+		s.outPending = true
+		more = true
+	}
+	s.outCond.Broadcast()
+	s.outMu.Unlock()
+	return chunk, more
 }
 
 func (s *Session) runSendLoop(w io.Writer) {
@@ -203,6 +458,33 @@ func (s *Session) writeChunked(w io.Writer, data []byte) bool {
 		data = data[n:]
 	}
 	return true
+}
+
+func (s *Session) enqueueJob(job inputJob) error {
+	if s == nil {
+		return errors.New("terminal session is unavailable")
+	}
+	select {
+	case <-s.sendStop:
+		return errors.New("terminal session is closed")
+	case <-s.done:
+		return errors.New("terminal session has exited")
+	case <-s.sendDone:
+		return errors.New("terminal input stream is closed")
+	default:
+	}
+	select {
+	case <-s.sendStop:
+		return errors.New("terminal session is closed")
+	case <-s.done:
+		return errors.New("terminal session has exited")
+	case <-s.sendDone:
+		return errors.New("terminal input stream is closed")
+	case s.sendCh <- job:
+		return nil
+	default:
+		return errors.New("terminal input queue is full")
+	}
 }
 
 // SendInput safely delivers text to the running PTY without blocking the UI
@@ -266,29 +548,115 @@ func (s *Session) SendInput(text string, opts InputOptions) error {
 		delay = defaultSubmitDelay
 	}
 
-	job := inputJob{
+	return s.enqueueJob(inputJob{
 		payload:     payload,
 		submit:      opts.Submit,
 		submitDelay: delay,
+	})
+}
+
+// KeyEncodingState returns the current key-encoding mode state for this session.
+func (s *Session) KeyEncodingState() KeyEncodingState {
+	flags := s.kittyStacks[0].current()
+	if s.AltScreen {
+		flags = s.kittyStacks[1].current()
 	}
-	select {
-	case <-s.sendStop:
-		return errors.New("terminal session is closed")
-	case <-s.done:
-		return errors.New("terminal session has exited")
-	case <-s.sendDone:
-		return errors.New("terminal input stream is closed")
-	case s.sendCh <- job:
-		return nil
-	default:
-		return errors.New("terminal input queue is full")
+	return KeyEncodingState{
+		AppCursorKeys:   s.AppCursorKeys,
+		KittyFlags:      flags,
+		ModifyOtherKeys: s.modifyOtherKeys,
 	}
 }
 
-func (s *Session) Feed(p []byte)         { _, _ = s.VT.Write(p) }
-func (s *Session) Key(k uv.Key)          { s.VT.SendKey(uv.KeyPressEvent(k)) }
-func (s *Session) Paste(text string)     { s.VT.Paste(text) }
+func (s *Session) Feed(p []byte) { _, _ = s.VT.Write(p) }
+
+// Key encodes and enqueues an interactive key press without blocking the UI loop.
+func (s *Session) Key(k uv.Key) {
+	if s == nil {
+		return
+	}
+	seq := EncodeKey(k, s.KeyEncodingState())
+	if seq == "" {
+		return
+	}
+	_ = s.enqueueJob(inputJob{payload: []byte(seq)})
+}
+
+// Paste enqueues user-pasted text asynchronously, wrapping with bracketed paste
+// markers when DEC ?2004 is enabled.
+func (s *Session) Paste(text string) {
+	if s == nil || text == "" {
+		return
+	}
+	var payload []byte
+	if s.BracketedPaste {
+		clean := stripBracketedPasteMarkers(text)
+		payload = make([]byte, 0, len(ansi.BracketedPasteStart)+len(clean)+len(ansi.BracketedPasteEnd))
+		payload = append(payload, ansi.BracketedPasteStart...)
+		payload = append(payload, clean...)
+		payload = append(payload, ansi.BracketedPasteEnd...)
+	} else {
+		payload = []byte(text)
+	}
+	_ = s.enqueueJob(inputJob{payload: payload})
+}
+
 func (s *Session) Mouse(m uv.MouseEvent) { s.VT.SendMouse(m) }
+
+// Focus notifies the child terminal of focus gain if DEC ?1004 is active.
+func (s *Session) Focus() {
+	if s != nil && s.FocusReporting {
+		_ = s.enqueueJob(inputJob{payload: []byte(ansi.Focus)})
+	}
+}
+
+// Blur notifies the child terminal of focus loss if DEC ?1004 is active.
+func (s *Session) Blur() {
+	if s != nil && s.FocusReporting {
+		_ = s.enqueueJob(inputJob{payload: []byte(ansi.Blur)})
+	}
+}
+
+// SetDefaultColors updates the VT emulator's default foreground and background
+// colors so OSC 10/11 queries from child TUIs match the active SunBook theme.
+func (s *Session) SetDefaultColors(fg, bg color.Color) {
+	if s == nil || s.VT == nil {
+		return
+	}
+	if fg != nil {
+		s.VT.SetDefaultForegroundColor(fg)
+	}
+	if bg != nil {
+		s.VT.SetDefaultBackgroundColor(bg)
+	}
+}
+
+// ClearScrollback wipes the main-screen scrollback buffer.
+func (s *Session) ClearScrollback() {
+	if s != nil && s.VT != nil {
+		s.VT.ClearScrollback()
+	}
+}
+
+// IsShellIdle reports whether the shell itself currently owns the PTY foreground
+// process group (fast single TIOCGPGRP ioctl, no process-table scan).
+func (s *Session) IsShellIdle() bool {
+	if s == nil || s.cmd == nil || s.cmd.Process == nil {
+		return false
+	}
+	shellPID := s.cmd.Process.Pid
+	if shellPID <= 0 {
+		return false
+	}
+	s.fdMu.RLock()
+	var pgid int
+	if !s.fdClosed && s.file != nil {
+		pgid = foregroundPGID(s.file.Fd())
+	}
+	s.fdMu.RUnlock()
+	return pgid > 0 && pgid == shellPID
+}
+
 func (s *Session) Resize(w, h int) error {
 	w = max(1, w)
 	h = max(1, h)
@@ -301,16 +669,39 @@ func (s *Session) Resize(w, h int) error {
 	s.Width = w
 	s.Height = h
 	s.VT.Resize(w, h)
-	return pty.Setsize(s.file, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	s.fdMu.RLock()
+	closed := s.fdClosed
+	file := s.file
+	s.fdMu.RUnlock()
+	if closed || file == nil {
+		return nil
+	}
+	return pty.Setsize(file, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 }
-func (s *Session) Close() {
+
+func (s *Session) detachIO() {
 	s.once.Do(func() {
 		close(s.sendStop)
-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+		s.outMu.Lock()
+		s.outClosed = true
+		s.outBuf = nil
+		s.outPending = false
+		s.outCond.Broadcast()
+		s.outMu.Unlock()
+
+		select {
+		case <-s.done:
+		default:
+			if s.cmd != nil && s.cmd.Process != nil && s.cmd.Process.Pid > 0 {
+				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+			}
+		}
+
 		s.fdMu.Lock()
 		s.fdClosed = true
 		_ = s.file.Close()
 		s.fdMu.Unlock()
+
 		// Close the pipe before the emulator: vt.Read checks its closed flag
 		// without synchronization, so no reader may remain during vt.Close.
 		if pipe, ok := s.VT.InputPipe().(io.Closer); ok {
@@ -319,14 +710,52 @@ func (s *Session) Close() {
 		<-s.inputDone
 		<-s.sendDone
 		_ = s.VT.Close()
+	})
+}
+
+func (s *Session) reapProcess() {
+	s.reapOnce.Do(func() {
+		defer close(s.reapDone)
 		select {
 		case <-s.done:
+			return
 		case <-time.After(500 * time.Millisecond):
-			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+			select {
+			case <-s.done:
+				return
+			default:
+			}
+			if s.cmd != nil && s.cmd.Process != nil && s.cmd.Process.Pid > 0 {
+				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+			}
 			select {
 			case <-s.done:
 			case <-time.After(time.Second):
 			}
 		}
 	})
+}
+
+// Close detaches I/O, closes the VT emulator, and synchronously waits for the
+// shell process group to exit (escalating to SIGKILL after 500ms).
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.detachIO()
+	s.reapProcess()
+}
+
+// CloseAsync immediately detaches I/O and closes the VT emulator so the UI
+// stays responsive, then finishes SIGHUP/SIGKILL process reaping in the background.
+// The returned channel closes once reaping finishes.
+func (s *Session) CloseAsync() <-chan struct{} {
+	if s == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	s.detachIO()
+	go s.reapProcess()
+	return s.reapDone
 }

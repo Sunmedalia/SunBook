@@ -49,6 +49,21 @@ func (a *App) actionIcon(id, label string) string {
 		nerd, plain = "\uf1f8", "⌫"
 	case "terminal.new":
 		nerd, plain = "+", "+"
+	case "terminal.find":
+		nerd, plain = "\uf002", "/"
+	case "terminal.restart":
+		nerd, plain = "\uf021", "↻"
+	case "terminal.copy":
+		nerd, plain = "\uf0c5", "⧉"
+	case "terminal.clear":
+		nerd, plain = "\uf12d", "⌫"
+	case "terminal.rename":
+		nerd, plain = "\uf040", "✎"
+	case "view.panelMaximize":
+		nerd, plain = "\uf077", "⤢"
+		if label == "Restore" {
+			nerd, plain = "\uf078", "⤡"
+		}
 	case "view.panelDock":
 		nerd, plain = "\uf061", "→"
 		if label == "Bottom" {

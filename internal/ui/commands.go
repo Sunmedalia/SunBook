@@ -140,9 +140,23 @@ func (a *App) registerCommands() {
 				a.panelDock = "right"
 			}
 		}},
+		{"view.panelMaximize", "View: Toggle Maximize Panel", "", a.togglePanelMaximize},
 		{"view.hidePanel", "View: Hide Bottom Panel", "", a.hidePanel},
 		{"terminal.kill", "Terminal: Kill Shell Session", "", a.killTerminal},
 		{"terminal.new", "Terminal: New Terminal", "", a.newTerminal},
+		{"terminal.newInFileDir", "Terminal: New Terminal in Current File Folder", "", a.newTerminalInFileDir},
+		{"terminal.restart", "Terminal: Restart Session", "", func() { a.restartTerminal(a.terminalActive) }},
+		{"terminal.clear", "Terminal: Clear Buffer", "", a.clearTerminal},
+		{"terminal.rename", "Terminal: Rename Session…", "", func() { a.renameTerminal(a.terminalActive) }},
+		{"terminal.find", "Terminal: Find in Output…", "", a.openTerminalFind},
+		{"terminal.copy", "Terminal: Copy Selection", "", func() { a.copyTerminalSelection() }},
+		{"terminal.paste", "Terminal: Paste", "", func() {
+			if a.term != nil && !a.termExited {
+				a.focus = "terminal"
+				a.readClipboard()
+			}
+		}},
+		{"terminal.scrollToBottom", "Terminal: Scroll to Bottom", "", a.scrollTerminalToBottom},
 		{"terminal.switch", "Terminal: Switch Session…", "", a.chooseTerminal},
 		{"terminal.next", "Terminal: Next Session", "", func() { a.nextTerminal(1) }},
 		{"terminal.previous", "Terminal: Previous Session", "", func() { a.nextTerminal(-1) }},
@@ -366,11 +380,16 @@ TERMINAL & DIALOGS
 F4                       Open terminal / switch shell and editor focus
 Ctrl+J                   Show / hide panel; keep all shells running
 Terminal +               Create an independent shell session
-Session number / name    Dropdown: click or ↑/↓ + Enter to switch
-Right / Bottom           Dock panel; drag its divider to resize
+Session number / name    Dropdown: ↑/↓ + Enter switch, d Kill, F2 Rename, n New
+Right / Bottom / Max     Dock or maximize panel; drag divider to resize
+Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
+Drag / 2x / 3x click     Select chars / word / line (Shift bypasses app mouse)
+Ctrl+Shift+C / V         Copy terminal selection / paste clipboard (or right-click)
+Find / Alt+Click         Search scrollback output / open file:line:col in editor
+Enter / R (exited)       Restart exited shell in-place; Kill closes session
 Hide                     Hide terminal while keeping shell running
 Kill                     Close current session; switch to another if available
-Ordinary terminal keys   Sent to the shell, including Ctrl+C
+Ordinary terminal keys   Sent to the shell, including Ctrl+C and Shift+Enter
 Ctrl+U (input)           Clear input
 New / Ctrl+N             Enter name (Tab or trailing / = folder; blank = Untitled)
 Save an untitled file    Enter filename; Esc keeps the draft
@@ -522,8 +541,14 @@ func (a *App) paste(s string) {
 		}
 		return
 	}
+	if a.termFind != nil {
+		a.insertTerminalFind(s)
+		return
+	}
 	if a.focus == "terminal" {
 		if a.term != nil && !a.termExited {
+			a.clearTerminalSelection(a.terminalActive)
+			a.scrollTerminalToBottom()
 			a.term.Paste(s)
 		}
 		return
