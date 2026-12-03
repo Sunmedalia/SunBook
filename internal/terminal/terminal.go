@@ -110,43 +110,46 @@ type Backend interface {
 // Session owns the PTY and emulator. The UI applies output through Feed or
 // DrainOutput, so rendering and emulator mutations stay serialized on the UI loop.
 type Session struct {
-	VT              *vt.Emulator
-	file            *os.File
-	cmd             *exec.Cmd
-	backend         Backend
-	done            chan struct{}
-	inputDone       chan struct{}
-	sendCh          chan inputJob
-	sendStop        chan struct{}
-	sendDone        chan struct{}
-	reapDone        chan struct{}
-	once            sync.Once
-	reapOnce        sync.Once
-	writeMu         sync.Mutex
-	fdMu            sync.RWMutex
-	fdClosed        bool
-	closeFGPGID     int
-	closeStart      time.Time
-	closeAlive      bool
-	outMu           sync.Mutex
-	outCond         *sync.Cond
-	outBuf          []byte
-	outPending      bool
-	outClosed       bool
-	Width, Height   int
-	MouseReporting  bool
-	BracketedPaste  bool
-	AltScreen       bool
-	AltScroll       bool
-	AppCursorKeys   bool
-	FocusReporting  bool
-	Title           string
-	CWD             string
-	mouseModes      map[ansi.Mode]bool
-	kittyStacks     [2]kittyStack
-	modifyOtherKeys int
-	onBell          func()
-	onClipboard     func(string)
+	VT               *vt.Emulator
+	file             *os.File
+	cmd              *exec.Cmd
+	backend          Backend
+	done             chan struct{}
+	inputDone        chan struct{}
+	sendCh           chan inputJob
+	sendStop         chan struct{}
+	sendDone         chan struct{}
+	reapDone         chan struct{}
+	once             sync.Once
+	reapOnce         sync.Once
+	writeMu          sync.Mutex
+	fdMu             sync.RWMutex
+	fdClosed         bool
+	closeFGPGID      int
+	closeStart       time.Time
+	closeAlive       bool
+	closeReapSession bool
+	exitSurvivors    map[int]int64
+	exitTTYDev       int64
+	outMu            sync.Mutex
+	outCond          *sync.Cond
+	outBuf           []byte
+	outPending       bool
+	outClosed        bool
+	Width, Height    int
+	MouseReporting   bool
+	BracketedPaste   bool
+	AltScreen        bool
+	AltScroll        bool
+	AppCursorKeys    bool
+	FocusReporting   bool
+	Title            string
+	CWD              string
+	mouseModes       map[ansi.Mode]bool
+	kittyStacks      [2]kittyStack
+	modifyOtherKeys  int
+	onBell           func()
+	onClipboard      func(string)
 }
 
 // Start launches a shell session using the legacy streaming output callback.
@@ -297,6 +300,25 @@ func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions)
 			waitErr = backend.Wait()
 		} else if cmd != nil {
 			waitErr = cmd.Wait()
+			// Snapshot any surviving processes still belonging to this POSIX session
+			// right as cmd.Wait() reaps the shell (before closing s.done) so a later
+			// Kill/Restart on an already-exited tab can confirm original session
+			// ownership without risking PID reuse.
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				shellPID := cmd.Process.Pid
+				if survivors := listSessionMembers(shellPID); len(survivors) > 0 {
+					s.exitSurvivors = make(map[int]int64, len(survivors))
+					for _, m := range survivors {
+						if m.pid == shellPID {
+							continue
+						}
+						s.exitSurvivors[m.pid] = m.startTime
+						if s.exitTTYDev <= 0 && m.ttyDev > 0 {
+							s.exitTTYDev = m.ttyDev
+						}
+					}
+				}
+			}
 			// Allow trailing PTY output to drain on normal shell exit without letting
 			// an orphaned process holding the slave tty block exit notification forever.
 			select {
@@ -806,8 +828,18 @@ func (s *Session) detachIO() {
 			s.closeStart = time.Now()
 			select {
 			case <-s.done:
+				// Shell already exited before Kill/Restart. While our PTY master fd is
+				// still open, check whether any survivors recorded at shell exit still
+				// belong to this original POSIX session and start graceful SIGHUP.
+				if shellPID > 0 && len(s.exitSurvivors) > 0 {
+					if confirmed := filterConfirmedSessionMembers(shellPID, listSessionMembers(shellPID), s.exitSurvivors, s.exitTTYDev); len(confirmed) > 0 {
+						s.closeReapSession = true
+						signalMembers(confirmed, syscall.SIGHUP)
+					}
+				}
 			default:
 				s.closeAlive = true
+				s.closeReapSession = true
 				if shellPID > 0 {
 					_ = syscall.Kill(-shellPID, syscall.SIGHUP)
 				}
@@ -836,13 +868,37 @@ func (s *Session) detachIO() {
 }
 
 type sessionMember struct {
-	pid  int
-	ppid int
-	pgrp int
+	pid       int
+	ppid      int
+	pgrp      int
+	startTime int64 // opaque per-OS kernel creation timestamp (0 if unavailable)
+	ttyDev    int64 // controlling terminal device ID (<=0 if none/unavailable)
 }
 
-func hasSessionMembers(sid int) bool {
-	return len(listSessionMembers(sid)) > 0
+// filterConfirmedSessionMembers verifies that current members of session sid
+// still belong to the original terminal session after its shell leader already
+// exited. It rejects the session if pid==sid reappeared (leader PID recycled)
+// or if no member matches either a recorded (pid, startTime) survivor or the
+// original PTY controlling terminal device.
+func filterConfirmedSessionMembers(sid int, members []sessionMember, knownSurvivors map[int]int64, knownTTYDev int64) []sessionMember {
+	if sid <= 0 || len(members) == 0 || len(knownSurvivors) == 0 {
+		return nil
+	}
+	confirmed := false
+	for _, m := range members {
+		if m.pid == sid {
+			return nil
+		}
+		if wantStart, ok := knownSurvivors[m.pid]; ok && wantStart > 0 && m.startTime == wantStart {
+			confirmed = true
+		} else if knownTTYDev > 0 && m.ttyDev == knownTTYDev {
+			confirmed = true
+		}
+	}
+	if !confirmed {
+		return nil
+	}
+	return members
 }
 
 func orderSessionMembersParentsFirst(members []sessionMember) []sessionMember {
@@ -880,26 +936,40 @@ func orderSessionMembersParentsFirst(members []sessionMember) []sessionMember {
 	return ordered
 }
 
-// signalSessionMembers delivers sig to every live non-zombie process in POSIX
-// session sid (signaling process groups first in parent-before-child order so a
-// parent shell cannot react to a child dying before being signaled itself).
-// Reports whether any live members were found.
-func signalSessionMembers(sid int, sig syscall.Signal) bool {
-	members := orderSessionMembersParentsFirst(listSessionMembers(sid))
-	if len(members) == 0 {
+// signalMembers delivers sig to the given session members (signaling process
+// groups first in parent-before-child order so a parent shell cannot react to
+// a child dying before being signaled itself).
+func signalMembers(members []sessionMember, sig syscall.Signal) bool {
+	ordered := orderSessionMembersParentsFirst(members)
+	if len(ordered) == 0 {
 		return false
 	}
-	seenPGRP := make(map[int]bool, len(members))
-	for _, m := range members {
+	seenPGRP := make(map[int]bool, len(ordered))
+	for _, m := range ordered {
 		if m.pgrp > 0 && !seenPGRP[m.pgrp] {
 			seenPGRP[m.pgrp] = true
 			_ = syscall.Kill(-m.pgrp, sig)
 		}
 	}
-	for _, m := range members {
+	for _, m := range ordered {
 		_ = syscall.Kill(m.pid, sig)
 	}
 	return true
+}
+
+func activeSessionMembers(sid int, shellExited bool) []sessionMember {
+	members := listSessionMembers(sid)
+	if len(members) == 0 {
+		return nil
+	}
+	if shellExited {
+		for _, m := range members {
+			if m.pid == sid {
+				return nil
+			}
+		}
+	}
+	return members
 }
 
 func (s *Session) reapProcess() {
@@ -916,7 +986,7 @@ func (s *Session) reapProcess() {
 		if s.cmd != nil && s.cmd.Process != nil {
 			shellPID = s.cmd.Process.Pid
 		}
-		if shellPID <= 0 || !s.closeAlive {
+		if shellPID <= 0 || !s.closeReapSession {
 			select {
 			case <-s.done:
 			case <-time.After(time.Second):
@@ -924,16 +994,17 @@ func (s *Session) reapProcess() {
 			return
 		}
 
-		// Deliver SIGHUP to any remaining background process groups in this
-		// session as well (detachIO already signaled -shellPID and -fgPGID).
-		signalSessionMembers(shellPID, syscall.SIGHUP)
-
 		graceDeadline := s.closeStart.Add(500 * time.Millisecond)
-		shellExited := false
-		select {
-		case <-s.done:
-			shellExited = true
-		default:
+		shellExited := !s.closeAlive
+		if !shellExited {
+			select {
+			case <-s.done:
+				shellExited = true
+			default:
+			}
+			// Deliver SIGHUP to any remaining background process groups in this
+			// session as well (detachIO already signaled -shellPID and -fgPGID).
+			signalMembers(activeSessionMembers(shellPID, shellExited), syscall.SIGHUP)
 		}
 
 		// Wait up to the SIGHUP grace period for both the shell (s.done) and all
@@ -956,7 +1027,7 @@ func (s *Session) reapProcess() {
 					break
 				}
 			}
-			if !hasSessionMembers(shellPID) {
+			if len(activeSessionMembers(shellPID, true)) == 0 {
 				return
 			}
 			remaining := time.Until(graceDeadline)
@@ -983,7 +1054,7 @@ func (s *Session) reapProcess() {
 					_ = syscall.Kill(-s.closeFGPGID, syscall.SIGKILL)
 				}
 			}
-			alive := signalSessionMembers(shellPID, syscall.SIGKILL)
+			alive := signalMembers(activeSessionMembers(shellPID, shellExited), syscall.SIGKILL)
 			if shellExited && !alive {
 				return
 			}

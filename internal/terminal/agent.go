@@ -706,28 +706,37 @@ func parseLinuxStatPGRP(stat []byte) (ppid, pgrp int, ok bool) {
 
 // parseLinuxStatIDs extracts (ppid, pgrp, session) from Linux /proc/<pid>/stat bytes.
 func parseLinuxStatIDs(stat []byte) (ppid, pgrp, session int, ok bool) {
-	_, pp, pg, sid, ok := parseLinuxStatSession(stat)
+	_, pp, pg, sid, _, _, ok := parseLinuxStatSession(stat)
 	return pp, pg, sid, ok
 }
 
-// parseLinuxStatSession extracts (state, ppid, pgrp, session) from Linux /proc/<pid>/stat bytes.
-func parseLinuxStatSession(stat []byte) (state byte, ppid, pgrp, session int, ok bool) {
+// parseLinuxStatSession extracts (state, ppid, pgrp, session, ttyNr, startTime)
+// from Linux /proc/<pid>/stat bytes. ttyNr (field 7) and startTime (field 22)
+// default to 0 if absent in truncated inputs.
+func parseLinuxStatSession(stat []byte) (state byte, ppid, pgrp, session int, ttyNr, startTime int64, ok bool) {
 	rparen := bytes.LastIndexByte(stat, ')')
 	if rparen < 0 || rparen+1 >= len(stat) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, false
 	}
 	fields := strings.Fields(string(stat[rparen+1:]))
-	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5), fields[3]=session (field 6)
+	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5),
+	// fields[3]=session (field 6), fields[4]=tty_nr (field 7), fields[19]=starttime (field 22).
 	if len(fields) < 4 || len(fields[0]) == 0 {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, false
 	}
 	pp, err1 := strconv.Atoi(fields[1])
 	pg, err2 := strconv.Atoi(fields[2])
 	sid, err3 := strconv.Atoi(fields[3])
 	if err1 != nil || err2 != nil || err3 != nil {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, false
 	}
-	return fields[0][0], pp, pg, sid, true
+	if len(fields) > 4 {
+		ttyNr, _ = strconv.ParseInt(fields[4], 10, 64)
+	}
+	if len(fields) > 19 {
+		startTime, _ = strconv.ParseInt(fields[19], 10, 64)
+	}
+	return fields[0][0], pp, pg, sid, ttyNr, startTime, true
 }
 
 func sanitizeTitle(title string) string {

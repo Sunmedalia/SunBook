@@ -179,14 +179,16 @@ func listSessionMembers(sid int) []sessionMember {
 		if err != nil {
 			continue
 		}
-		state, ppid, pgrp, session, ok := parseLinuxStatSession(statData)
+		state, ppid, pgrp, session, ttyNr, startTime, ok := parseLinuxStatSession(statData)
 		if !ok || session != sid || state == 'Z' || state == 'X' || state == 'x' {
 			continue
 		}
 		members = append(members, sessionMember{
-			pid:  pid,
-			ppid: ppid,
-			pgrp: pgrp,
+			pid:       pid,
+			ppid:      ppid,
+			pgrp:      pgrp,
+			startTime: startTime,
+			ttyDev:    ttyNr,
 		})
 	}
 	return members

@@ -345,6 +345,98 @@ func TestSessionCloseKillsSIGHUPIgnoringBackgroundChildAfterShellExits(t *testin
 	}
 }
 
+func TestSessionCloseAfterShellAlreadyExitedKillsLingeringBackgroundChild(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "bg.pid")
+	markerFile := filepath.Join(dir, "marker.txt")
+
+	ready := make(chan struct{}, 16)
+	exited := make(chan ExitInfo, 1)
+	s, err := StartWithOptions(StartOptions{
+		Shell:  "/bin/sh",
+		Dir:    dir,
+		Width:  80,
+		Height: 12,
+		OnDataReady: func() {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		},
+		OnExited: func(info ExitInfo) { exited <- info },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a SIGHUP-ignoring background child, wait until it records its PID,
+	// then exit the shell cleanly BEFORE CloseAsync() is ever called (matching
+	// Kill or Restart on an already-exited terminal tab).
+	cmd := "sh -c 'trap \"\" HUP; echo $$ > \"$1\"; sleep 1.2; echo LEAKED > \"$2\"' _ bg.pid marker.txt </dev/null >/dev/null 2>&1 &\n" +
+		"while [ ! -s bg.pid ]; do sleep 0.02; done; exit 0\n"
+	s.Paste(cmd)
+
+	select {
+	case <-exited:
+	case <-time.After(4 * time.Second):
+		s.Close()
+		t.Fatal("shell did not exit before CloseAsync")
+	}
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		s.Close()
+		t.Fatalf("failed reading bg.pid: %v", err)
+	}
+	bgPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || bgPID <= 0 {
+		s.Close()
+		t.Fatalf("invalid bg.pid %q: %v", string(pidBytes), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(bgPID, syscall.SIGKILL)
+	})
+	if err := syscall.Kill(bgPID, 0); err != nil {
+		s.Close()
+		t.Fatalf("background child %d is not running after shell exit: %v", bgPID, err)
+	}
+	if s.cmd == nil || s.cmd.Process == nil {
+		s.Close()
+		t.Fatal("missing shell process")
+	}
+	if members := activeSessionMembers(s.cmd.Process.Pid, true); len(members) == 0 {
+		s.Close()
+		t.Fatalf("expected background child %d to remain in old POSIX session %d", bgPID, s.cmd.Process.Pid)
+	}
+
+	start := time.Now()
+	reaped := s.CloseAsync()
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("CloseAsync blocked for %v", elapsed)
+	}
+	select {
+	case <-reaped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background reaper did not finish for already-exited session")
+	}
+	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+		t.Fatalf("reaped finished too early (%v); post-exit SIGHUP-ignoring background child should require SIGKILL escalation", elapsed)
+	}
+	if err := syscall.Kill(bgPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("background child %d still alive after post-exit CloseAsync (kill(0)=%v)", bgPID, err)
+	}
+
+	// Wait past the child's 1.2s sleep window to confirm it never wrote the marker.
+	if rem := time.Until(start.Add(1500 * time.Millisecond)); rem > 0 {
+		time.Sleep(rem)
+	}
+	if data, err := os.ReadFile(markerFile); err == nil {
+		t.Fatalf("background child survived post-exit CloseAsync and wrote marker: %q", string(data))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected error checking marker file: %v", err)
+	}
+}
+
 func TestOrderSessionMembersParentsFirstAndLinuxStatSession(t *testing.T) {
 	members := []sessionMember{
 		{pid: 300, ppid: 200, pgrp: 300}, // grandchild
@@ -356,9 +448,48 @@ func TestOrderSessionMembersParentsFirstAndLinuxStatSession(t *testing.T) {
 		t.Fatalf("expected parent-before-child order [100 200 300], got %+v", ordered)
 	}
 
-	stat := []byte("4242 (my (weird) proc) Z 1 4240 4200 0 -1 4194304")
-	state, ppid, pgrp, sid, ok := parseLinuxStatSession(stat)
-	if !ok || state != 'Z' || ppid != 1 || pgrp != 4240 || sid != 4200 {
-		t.Fatalf("parseLinuxStatSession unexpected result: state=%q ppid=%d pgrp=%d sid=%d ok=%v", state, ppid, pgrp, sid, ok)
+	stat := []byte("4242 (my (weird) proc) Z 1 4240 4200 34819 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 0")
+	state, ppid, pgrp, sid, ttyNr, startTime, ok := parseLinuxStatSession(stat)
+	if !ok || state != 'Z' || ppid != 1 || pgrp != 4240 || sid != 4200 || ttyNr != 34819 || startTime != 987654321 {
+		t.Fatalf("parseLinuxStatSession unexpected result: state=%q ppid=%d pgrp=%d sid=%d tty=%d start=%d ok=%v", state, ppid, pgrp, sid, ttyNr, startTime, ok)
+	}
+}
+
+func TestConfirmSessionMembersRejectsRecycledSession(t *testing.T) {
+	known := map[int]int64{200: 11111}
+	const ttyDev int64 = 34819
+
+	// Exact (pid, startTime) match confirms the session including newly spawned grandchildren.
+	got := filterConfirmedSessionMembers(100, []sessionMember{
+		{pid: 200, ppid: 1, pgrp: 200, startTime: 11111, ttyDev: ttyDev},
+		{pid: 201, ppid: 200, pgrp: 200, startTime: 22222, ttyDev: ttyDev},
+	}, known, ttyDev)
+	if len(got) != 2 {
+		t.Fatalf("expected confirmed session with 2 members, got %+v", got)
+	}
+
+	// Grandchild still attached to our open PTY ttyDev confirms the session even if original survivor exited.
+	got = filterConfirmedSessionMembers(100, []sessionMember{
+		{pid: 201, ppid: 1, pgrp: 201, startTime: 22222, ttyDev: ttyDev},
+	}, known, ttyDev)
+	if len(got) != 1 {
+		t.Fatalf("expected ttyDev-confirmed grandchild, got %+v", got)
+	}
+
+	// Recycled leader (pid == sid) must always be rejected.
+	got = filterConfirmedSessionMembers(100, []sessionMember{
+		{pid: 100, ppid: 1, pgrp: 100, startTime: 99999, ttyDev: 999},
+		{pid: 200, ppid: 100, pgrp: 100, startTime: 11111, ttyDev: ttyDev},
+	}, known, ttyDev)
+	if len(got) != 0 {
+		t.Fatalf("expected recycled session leader to be rejected, got %+v", got)
+	}
+
+	// Unrelated survivor with mismatched startTime and ttyDev must be rejected.
+	got = filterConfirmedSessionMembers(100, []sessionMember{
+		{pid: 200, ppid: 1, pgrp: 200, startTime: 55555, ttyDev: 999},
+	}, known, ttyDev)
+	if len(got) != 0 {
+		t.Fatalf("expected mismatched recycled process to be rejected, got %+v", got)
 	}
 }

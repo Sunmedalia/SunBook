@@ -148,9 +148,11 @@ func listSessionMembers(sid int) []sessionMember {
 			continue
 		}
 		members = append(members, sessionMember{
-			pid:  pid,
-			ppid: int(kp.Eproc.Ppid),
-			pgrp: int(kp.Eproc.Pgid),
+			pid:       pid,
+			ppid:      int(kp.Eproc.Ppid),
+			pgrp:      int(kp.Eproc.Pgid),
+			startTime: int64(kp.Proc.P_starttime.Sec)*1_000_000 + int64(kp.Proc.P_starttime.Usec),
+			ttyDev:    int64(kp.Eproc.Tdev),
 		})
 	}
 	return members
