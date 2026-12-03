@@ -19,22 +19,23 @@ const maxTerminalDrainBytesPerTick = 128 * 1024
 // Session callbacks retain their tab, so background shells keep receiving output
 // and a late exit from a closed shell cannot affect its replacement.
 type terminalTab struct {
-	id           int
-	session      *terminal.Session
-	offset       int
-	exited       bool
-	exitCode     int
-	exitErr      string
-	closed       bool
-	customName   string
-	cwd          string
-	agent        string
-	agentName    string
-	foreground   string
-	unreadOutput bool
-	bell         bool
-	pendingMore  bool
-	selection    termSelection
+	id                int
+	session           *terminal.Session
+	offset            int
+	exited            bool
+	exitCode          int
+	exitErr           string
+	closed            bool
+	customName        string
+	cwd               string
+	agent             string
+	agentName         string
+	foreground        string
+	unreadOutput      bool
+	bell              bool
+	pendingMore       bool
+	shortcutsDisabled bool
+	selection         termSelection
 }
 
 type scrollbackAnchor struct {
@@ -684,4 +685,24 @@ func (a *App) hasBackgroundTerminalAlert() bool {
 		}
 	}
 	return false
+}
+
+func (a *App) activeTerminalShortcutsDisabled() bool {
+	return a.terminalActive != nil && !a.terminalActive.closed && a.terminalActive.shortcutsDisabled
+}
+
+func (a *App) toggleTerminalShortcuts() {
+	if a.terminalActive == nil || a.terminalActive.closed {
+		a.notify("No active terminal session")
+		return
+	}
+	a.terminalActive.shortcutsDisabled = !a.terminalActive.shortcutsDisabled
+	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.syncTerminalFocus()
+	if a.terminalActive.shortcutsDisabled {
+		a.notify("Terminal shortcuts disabled · all keys sent to shell (click Keys Off to re-enable)")
+	} else {
+		a.notify("Terminal shortcuts enabled")
+	}
+	a.invalidate()
 }

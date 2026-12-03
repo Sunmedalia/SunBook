@@ -160,6 +160,7 @@ func (a *App) registerCommands() {
 			}
 		}},
 		{"terminal.scrollToBottom", "Terminal: Scroll to Bottom", "", a.scrollTerminalToBottom},
+		{"terminal.toggleShortcuts", "Terminal: Toggle SunBook Shortcuts", "", a.toggleTerminalShortcuts},
 		{"terminal.switch", "Terminal: Switch Session…", "", a.chooseTerminal},
 		{"terminal.next", "Terminal: Next Session", "", func() { a.nextTerminal(1) }},
 		{"terminal.previous", "Terminal: Previous Session", "", func() { a.nextTerminal(-1) }},
@@ -426,6 +427,7 @@ Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
 Drag / 2x / 3x click     Select chars / word / line (Shift bypasses app mouse)
 Ctrl+Shift+C / V         Copy terminal selection / paste clipboard (or right-click)
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
+Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
 Enter / R (exited)       Restart exited shell in-place; Kill closes session
 Hide                     Hide terminal while keeping shell running
 Kill                     Close current session; switch to another if available

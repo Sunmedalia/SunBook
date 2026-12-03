@@ -229,6 +229,10 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REMOTE"
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
+	case "terminal":
+		if a.activeTerminalShortcutsDisabled() {
+			focus = "TERMINAL (KEYS OFF)"
+		}
 	}
 	branchIcon := ""
 	branchPrefix := "git: "

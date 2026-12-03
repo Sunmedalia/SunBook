@@ -89,6 +89,10 @@ func (a *App) key(e *tcell.EventKey) {
 	if a.overlays.HandleKey(a, e, name) {
 		return
 	}
+	if a.focus == "terminal" && a.activeTerminalShortcutsDisabled() {
+		a.handleTerminalKey(e, name)
+		return
+	}
 	if name == "f1" || name == "f4" || name == "f6" {
 		if id := a.bindings[name]; id != "" {
 			a.execute(id)
@@ -531,13 +535,31 @@ func isTerminalAllowedBinding(id string) bool {
 	switch id {
 	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
 		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
-		"terminal.scrollToBottom", "view.panelMaximize":
+		"terminal.scrollToBottom", "terminal.toggleShortcuts", "view.panelMaximize":
 		return true
 	}
 	return false
 }
 
 func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
+	if a.activeTerminalShortcutsDisabled() {
+		if id := a.bindings[name]; id == "terminal.toggleShortcuts" {
+			a.execute(id)
+			return
+		}
+		if a.termExited {
+			if name == "enter" || name == "r" {
+				a.restartTerminal(a.terminalActive)
+			}
+			return
+		}
+		if a.term != nil {
+			a.clearTerminalSelection(a.terminalActive)
+			a.scrollTerminalToBottom()
+			a.term.Key(terminalKey(e))
+		}
+		return
+	}
 	if id := a.bindings[name]; isTerminalAllowedBinding(id) {
 		a.execute(id)
 		return

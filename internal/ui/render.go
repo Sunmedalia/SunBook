@@ -257,6 +257,7 @@ func (a *App) draw() {
 		case "gitFilter":
 			hint = "Type to filter changes · Enter File list · Esc Clear filter"
 		case "terminal":
+			shortcutsDisabled := a.activeTerminalShortcutsDisabled()
 			switch {
 			case a.termFind != nil:
 				hint = "Terminal Find · Enter/⇧Enter Next/Prev · Alt+C Case · Esc Close"
@@ -267,9 +268,19 @@ func (a *App) draw() {
 				}
 				hint = fmt.Sprintf("Shell exited%s · Enter/R Restart · Kill Close · Drag Select", codeInfo)
 			case a.terminalActive != nil && a.terminalActive.selection.Active:
-				hint = "Terminal selection · Ctrl+Shift+C / Right-click Copy · Click Clear"
+				if shortcutsDisabled {
+					hint = "Terminal selection · Right-click or Copy button · Click Clear"
+				} else {
+					hint = "Terminal selection · Ctrl+Shift+C / Right-click Copy · Click Clear"
+				}
 			case a.termOffset > 0 && a.term != nil:
-				hint = fmt.Sprintf("Scrollback ↑ %d/%d · Shift+PgUp/PgDn Scroll · Shift+End Bottom · Find Output", a.termOffset, terminalScrollbackLen(a.term))
+				if shortcutsDisabled {
+					hint = fmt.Sprintf("Scrollback ↑ %d/%d · Wheel/Scrollbar Scroll · Click End for Bottom", a.termOffset, terminalScrollbackLen(a.term))
+				} else {
+					hint = fmt.Sprintf("Scrollback ↑ %d/%d · Shift+PgUp/PgDn Scroll · Shift+End Bottom · Find Output", a.termOffset, terminalScrollbackLen(a.term))
+				}
+			case shortcutsDisabled:
+				hint = "Terminal (SunBook shortcuts disabled) · All keys sent to shell · Click Keys Off to re-enable"
 			default:
 				hint = "Terminal · F4 Editor · Ctrl+J Panel · Shift+PgUp/PgDn Scroll · Ctrl+Shift+C/V Copy/Paste · Alt+Click Path"
 			}
@@ -908,26 +919,26 @@ func (a *App) drawPanel() {
 	}
 	a.fill(r, a.chrome)
 	right := r.X + r.W - 1
-	action := func(label, id, hint string, compact bool, minLeft int) bool {
+	action := func(label, id, hint string, compact, active bool, minLeft int) bool {
 		label = a.actionLabel(id, label, compact)
 		width := text.Width(label, 4) + 2
 		if right-width < r.X+minLeft {
 			return false
 		}
 		right -= width
-		a.drawButton(right, r.Y, label, id, hint, false)
+		a.drawButton(right, r.Y, label, id, hint, active)
 		right--
 		return true
 	}
-	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true, 2)
+	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true, false, 2)
 	if a.panel == "Terminal" && a.term != nil {
-		action("Kill", "terminal.kill", "Close the current shell session", true, 2)
+		action("Kill", "terminal.kill", "Close the current shell session", true, false, 2)
 	}
 	label, hint := "Right", "Right: move panel to the right; keep the shell session"
 	if a.panelDock == "right" {
 		label, hint = "Bottom", "Bottom: move panel below the editor; keep the shell session"
 	}
-	action(label, "view.panelDock", hint, r.W < 45, 2)
+	action(label, "view.panelDock", hint, r.W < 45, false, 2)
 	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
 	minLeft := 14
 	if a.panel == "Terminal" {
@@ -937,13 +948,23 @@ func (a *App) drawPanel() {
 	if a.panelMaximized {
 		maxLabel, maxHint = "Restore", "Restore panel size"
 	}
-	action(maxLabel, "view.panelMaximize", maxHint, true, minLeft)
+	action(maxLabel, "view.panelMaximize", maxHint, true, false, minLeft)
 	if a.panel == "Terminal" && a.term != nil {
-		action("Find", "terminal.find", "Find in terminal output and scrollback", true, minLeft)
+		action("Find", "terminal.find", "Find in terminal output and scrollback", true, false, minLeft)
+		keysDisabled := a.activeTerminalShortcutsDisabled()
+		keysLabel := "Keys"
+		keysHint := "Disable SunBook shortcuts in this terminal (send all keys to shell/agent)"
+		if keysDisabled {
+			keysLabel = "Keys Off"
+			keysHint = "SunBook shortcuts disabled in this terminal · click to re-enable"
+		}
+		if r.W < 64 || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
+			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 15))
+		}
 		if a.termExited {
-			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, minLeft)
+			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, false, minLeft)
 		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
-			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, minLeft)
+			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, false, minLeft)
 		}
 	}
 	x := r.X + 1
