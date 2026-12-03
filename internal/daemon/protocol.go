@@ -29,7 +29,49 @@ var (
 	ErrUnsupported = errors.New("background daemon mode is not supported on this platform")
 	// ErrProtocolMismatch indicates client and daemon speak incompatible protocol versions.
 	ErrProtocolMismatch = errors.New("sunbook daemon protocol version mismatch")
+	// ErrUnsavedChanges indicates the daemon refused a shutdown request because
+	// one or more open buffers have unsaved modifications.
+	ErrUnsavedChanges = errors.New("background daemon has unsaved changes")
+	// ErrShutdownRefused indicates the daemon explicitly refused a shutdown request.
+	ErrShutdownRefused = errors.New("background daemon refused shutdown")
 )
+
+const (
+	CodeUnsavedChanges = "unsaved_changes"
+)
+
+// UnsavedChangesError describes a daemon shutdown refusal caused by dirty buffers.
+type UnsavedChangesError struct {
+	Root      string
+	DirtyDocs int
+	Message   string
+}
+
+func (e *UnsavedChangesError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Root != "" {
+		return fmt.Sprintf("cannot stop daemon for %s: %d unsaved file(s); reattach to save or retry with --force", e.Root, e.DirtyDocs)
+	}
+	return fmt.Sprintf("cannot stop daemon: %d unsaved file(s); reattach to save or retry with --force", e.DirtyDocs)
+}
+
+func (e *UnsavedChangesError) Unwrap() error { return ErrUnsavedChanges }
+
+// ShutdownRefusedError describes any non-unsaved explicit daemon shutdown refusal.
+type ShutdownRefusedError struct {
+	Message string
+}
+
+func (e *ShutdownRefusedError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrShutdownRefused.Error()
+}
+
+func (e *ShutdownRefusedError) Unwrap() error { return ErrShutdownRefused }
 
 const (
 	ModeAttach   = "attach"
@@ -46,6 +88,7 @@ const (
 type HelloRequest struct {
 	ProtocolVersion int               `json:"protocolVersion"`
 	Mode            string            `json:"mode"`
+	Force           bool              `json:"force,omitempty"`
 	TargetDir       string            `json:"targetDir,omitempty"`
 	TargetFile      string            `json:"targetFile,omitempty"`
 	Width           int               `json:"width,omitempty"`
@@ -57,6 +100,7 @@ type HelloRequest struct {
 
 type WelcomeResponse struct {
 	OK              bool      `json:"ok"`
+	Code            string    `json:"code,omitempty"`
 	Error           string    `json:"error,omitempty"`
 	ProtocolVersion int       `json:"protocolVersion"`
 	ID              string    `json:"id,omitempty"`

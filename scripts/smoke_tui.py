@@ -506,7 +506,7 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
-            subprocess.run([binary, "--config", str(config), "--kill-all-daemons"],
+            subprocess.run([binary, "--config", str(config), "--kill-all-daemons", "--force"],
                            capture_output=True, check=False)
 
 

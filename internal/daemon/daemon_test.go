@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -450,14 +451,76 @@ func TestServerAttachDetachPingAndCleanup(t *testing.T) {
 		t.Fatalf("expected client output to include alt-screen exit escape sequence")
 	}
 
-	// Shutdown RPC should trigger server ShutdownCh.
-	if err := RequestShutdown(sockPath, time.Second); err != nil {
+	// Shutdown RPC should refuse when dirty without force, then succeed with force.
+	if err := RequestShutdown(sockPath, false, time.Second); !errors.Is(err, ErrUnsavedChanges) {
+		t.Fatalf("expected ErrUnsavedChanges when DirtyDocs=1 and force=false, got %v", err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+		t.Fatal("daemon must not shut down when RequestShutdown refused unsaved changes")
+	default:
+	}
+	// StopDaemon without force must also refuse and NOT fall back to SIGTERM.
+	info := list[0]
+	if err := StopDaemon(info, false, time.Second); !errors.Is(err, ErrUnsavedChanges) {
+		t.Fatalf("expected StopDaemon(force=false) to return ErrUnsavedChanges, got %v", err)
+	}
+	if _, err := Ping(sockPath, time.Second); err != nil {
+		t.Fatalf("daemon must stay reachable after refused StopDaemon: %v", err)
+	}
+
+	// Explicit force shutdown succeeds.
+	if err := RequestShutdown(sockPath, true, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-srv.ShutdownCh():
 	case <-time.After(time.Second):
-		t.Fatal("expected ShutdownCh to close after RequestShutdown")
+		t.Fatal("expected ShutdownCh to close after forced RequestShutdown")
+	}
+}
+
+func TestTrailingSpacePathsPreserved(t *testing.T) {
+	base := CanonicalPath(t.TempDir())
+	plain := filepath.Join(base, "trailing.txt")
+	spaced := filepath.Join(base, "trailing.txt ")
+	spacedDir := filepath.Join(base, "folder ")
+	if err := os.WriteFile(plain, []byte("plain\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spaced, []byte("spaced\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(spacedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := CanonicalPath(spaced); got != spaced {
+		t.Fatalf("CanonicalPath stripped trailing space: got %q want %q", got, spaced)
+	}
+	dir, file, err := ResolveTarget(spaced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != base || file != spaced {
+		t.Fatalf("ResolveTarget(%q) = (%q, %q), want (%q, %q)", spaced, dir, file, base, spaced)
+	}
+	dir2, file2, err := ResolveTarget(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir2 != base || file2 != plain {
+		t.Fatalf("ResolveTarget(%q) = (%q, %q), want (%q, %q)", plain, dir2, file2, base, plain)
+	}
+	sDir, sFile, err := ResolveTarget(spacedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sDir != spacedDir || sFile != "" {
+		t.Fatalf("ResolveTarget(%q) = (%q, %q), want (%q, \"\")", spacedDir, sDir, sFile, spacedDir)
+	}
+	if !IsPathWithin(base, spacedDir) {
+		t.Fatalf("expected %q within %q", spacedDir, base)
 	}
 }
 

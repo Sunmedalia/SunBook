@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -285,5 +286,194 @@ func TestStandaloneConfirmExitUnchanged(t *testing.T) {
 	a.confirmExit()
 	if !a.quit || a.modal != nil {
 		t.Fatalf("expected standalone clean confirmExit to quit without modal, quit=%v modal=%+v", a.quit, a.modal)
+	}
+}
+
+func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
+	root := t.TempDir()
+	host := &DaemonHost{
+		SelfID:     "prot0001",
+		AttachCh:   make(chan AttachEvent, 2),
+		ShutdownCh: make(chan struct{}),
+	}
+	a, err := NewDaemon(config.Default(), root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	a.view().Insert("unsaved draft")
+	a.changed(a.view().Doc)
+
+	stopPump := make(chan struct{})
+	defer close(stopPump)
+	go func() {
+		for {
+			select {
+			case <-stopPump:
+				return
+			case f := <-a.updates:
+				f()
+			}
+		}
+	}()
+
+	err = a.RequestDaemonShutdown(false)
+	var ue *DaemonUnsavedError
+	if !errors.As(err, &ue) || ue.DirtyDocs != 1 {
+		t.Fatalf("expected DaemonUnsavedError(DirtyDocs=1), got %v", err)
+	}
+	if a.quit {
+		t.Fatal("daemon must not quit when RequestDaemonShutdown(false) is refused")
+	}
+
+	if err := a.RequestDaemonShutdown(true); err != nil {
+		t.Fatalf("expected forced shutdown to succeed, got %v", err)
+	}
+	if !a.quit {
+		t.Fatal("expected a.quit=true after forced shutdown")
+	}
+}
+
+func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
+	root := t.TempDir()
+	otherDirty := t.TempDir()
+	otherRacy := t.TempDir()
+	var killCalls []struct {
+		id    string
+		force bool
+	}
+	var mu sync.Mutex
+	host := &DaemonHost{
+		SelfID:     "self0001",
+		AttachCh:   make(chan AttachEvent, 2),
+		ShutdownCh: make(chan struct{}),
+		ListDaemons: func() ([]DaemonInfo, error) {
+			return []DaemonInfo{
+				{ID: "dirty001", PID: 1001, Root: otherDirty, OpenDocs: 1, DirtyDocs: 2},
+				{ID: "racy0001", PID: 1002, Root: otherRacy, OpenDocs: 1, DirtyDocs: 0},
+			}, nil
+		},
+		KillDaemon: func(id string, force bool) error {
+			mu.Lock()
+			killCalls = append(killCalls, struct {
+				id    string
+				force bool
+			}{id: id, force: force})
+			mu.Unlock()
+			if id == "racy0001" && !force {
+				return &DaemonUnsavedError{Root: otherRacy, DirtyDocs: 1}
+			}
+			return nil
+		},
+	}
+	a, err := NewDaemon(config.Default(), root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Dirty daemon immediately opens warning modal with Cancel as safe default.
+	a.manageBackgroundDaemons()
+	if a.modal == nil || a.modal.Title != "Background Daemons" {
+		t.Fatalf("expected Background Daemons modal, got %+v", a.modal)
+	}
+	a.modal.Selected = 0
+	a.modalAccept()
+	if a.modal == nil || !strings.HasPrefix(a.modal.Title, "Unsaved changes in ") {
+		t.Fatalf("expected unsaved warning modal for dirty daemon, got %+v", a.modal)
+	}
+	if len(a.modal.Items) != 2 || a.modal.Items[0].Label != "Cancel" || a.modal.Selected != 0 {
+		t.Fatalf("expected Cancel selected by default, got selected=%d items=%+v", a.modal.Selected, a.modal.Items)
+	}
+	// Choosing Force stop invokes KillDaemon(dirty001, true).
+	a.modal.Selected = 1
+	a.modalAccept()
+	ok := drainUpdates(a, time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(killCalls) == 1
+	})
+	if !ok || killCalls[0].id != "dirty001" || !killCalls[0].force {
+		t.Fatalf("expected forced kill for dirty001, got %+v", killCalls)
+	}
+
+	// Clean-looking daemon that gained unsaved changes escalates to force confirmation instead of force killing.
+	a.manageBackgroundDaemons()
+	a.modal.Selected = 1
+	a.modalAccept()
+	if a.modal == nil || !strings.HasPrefix(a.modal.Title, "Stop background daemon") {
+		t.Fatalf("expected standard stop modal for clean daemon, got %+v", a.modal)
+	}
+	a.modal.Selected = 0 // Stop daemon (force=false)
+	a.modalAccept()
+	ok = drainUpdates(a, time.Second, func() bool {
+		return a.modal != nil && strings.HasPrefix(a.modal.Title, "Unsaved changes in ")
+	})
+	if !ok {
+		t.Fatalf("expected refused non-force stop to escalate to unsaved warning modal, got %+v", a.modal)
+	}
+	mu.Lock()
+	gotRacy := killCalls[1]
+	mu.Unlock()
+	if gotRacy.id != "racy0001" || gotRacy.force {
+		t.Fatalf("expected initial non-force stop attempt for racy0001, got %+v", gotRacy)
+	}
+}
+
+func TestDaemonAttachPreservesTrailingSpaceFilename(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "trailing.txt")
+	spaced := filepath.Join(root, "trailing.txt ")
+	if err := os.WriteFile(plain, []byte("plain content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spaced, []byte("spaced content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	host := &DaemonHost{
+		SelfID:     "spc00001",
+		AttachCh:   make(chan AttachEvent, 2),
+		ShutdownCh: make(chan struct{}),
+	}
+	a, err := NewDaemon(config.Default(), root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	s1 := newMockScreen(t, 110, 24)
+	a.attachClient(AttachEvent{
+		Screen:     s1,
+		Handle:     &stubClientHandle{},
+		TargetDir:  root,
+		TargetFile: spaced,
+	})
+	wantSpaced := canonicalFSPath(spaced)
+	if a.view().Doc.Path != wantSpaced {
+		t.Fatalf("opened wrong file: got %q want %q", a.view().Doc.Path, wantSpaced)
+	}
+	if got := a.view().Doc.Buffer.String(); got != "spaced content\n" {
+		t.Fatalf("expected spaced content, got %q", got)
+	}
+
+	a.view().Insert("updated ")
+	a.changed(a.view().Doc)
+	a.save(a.view().Doc, nil)
+
+	spacedDisk, err := os.ReadFile(spaced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainDisk, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(spacedDisk) != "updated spaced content\n" {
+		t.Fatalf("expected trailing-space file saved, got %q", string(spacedDisk))
+	}
+	if string(plainDisk) != "plain content\n" {
+		t.Fatalf("plain file was clobbered: got %q", string(plainDisk))
 	}
 }

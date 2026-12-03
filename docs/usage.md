@@ -330,10 +330,12 @@ By default on macOS and Linux, SunBook runs each project workspace in a per-dire
 - CLI flags and Command Palette helpers:
 
 ```sh
-sunbook --list-daemons          # list running background project daemons
-sunbook --kill-daemon [dir]     # stop the daemon matching current or given directory
-sunbook --kill-all-daemons      # stop all running background daemons
-sunbook --no-daemon [path]      # run directly in the foreground without daemon mode
+sunbook --list-daemons                  # list running background project daemons
+sunbook --kill-daemon [dir]             # stop daemon (refuses if buffers have unsaved edits)
+sunbook --kill-daemon --force [dir]     # force stop daemon and discard unsaved edits
+sunbook --kill-all-daemons [--force]    # stop all running background daemons
+sunbook --no-daemon [path]              # run directly in the foreground without daemon mode
+sunbook --no-session [path]             # isolated foreground session without restoring/reusing daemons
 ```
 
 Command Palette (`F1`) also provides **Session: Detach to Background**, **Session: Quit Completely (Stop Daemon)**, and **Session: Manage Background Daemons…**.

@@ -181,6 +181,31 @@ def main():
         if listed.returncode != 0 or "background" not in listed.stdout or "1 unsaved" not in listed.stdout:
             raise AssertionError(f"expected background daemon in --list-daemons, got rc={listed.returncode} out={listed.stdout!r} err={listed.stderr!r}")
 
+        # 1b. P1 regression: --kill-daemon and --kill-all-daemons refuse when unsaved drafts exist (no SIGTERM kill).
+        refused_one = run_cli(binary, config, env, "--kill-daemon", workspace)
+        if refused_one.returncode == 0 or "unsaved" not in (refused_one.stderr + refused_one.stdout).lower():
+            raise AssertionError(f"expected --kill-daemon to refuse unsaved draft, got rc={refused_one.returncode} out={refused_one.stdout!r} err={refused_one.stderr!r}")
+        refused_all = run_cli(binary, config, env, "--kill-all-daemons")
+        if refused_all.returncode == 0 or "unsaved" not in (refused_all.stderr + refused_all.stdout).lower():
+            raise AssertionError(f"expected --kill-all-daemons to refuse unsaved draft, got rc={refused_all.returncode} out={refused_all.stdout!r} err={refused_all.stderr!r}")
+        listed_after_refusal = run_cli(binary, config, env, "--list-daemons")
+        if "background" not in listed_after_refusal.stdout or "1 unsaved" not in listed_after_refusal.stdout:
+            raise AssertionError(f"daemon with unsaved draft should survive refused kill, got: {listed_after_refusal.stdout!r}")
+
+        # 1c. P2 regression: --no-session must NOT reuse/take over an existing daemon or show its drafts.
+        s_nosess = PtySession(binary, config, workspace, env, args=("--no-session", str(root_file)))
+        sessions.append(s_nosess)
+        s_nosess.wait_for(lambda: "SUNBOOK" in s_nosess.screen.text and "root content" in s_nosess.screen.text, "--no-session standalone launch")
+        if "DAEMON_DRAFT_LINE" in s_nosess.screen.text:
+            raise AssertionError("--no-session reused background daemon draft instead of starting isolated session")
+        s_nosess.write(b"\x11")  # Standalone Ctrl+Q exits directly without daemon prompt
+        if s_nosess.wait_exit() != 0:
+            raise AssertionError("--no-session standalone exit failed")
+        s_nosess.close_master()
+        listed_after_nosess = run_cli(binary, config, env, "--list-daemons")
+        if "background" not in listed_after_nosess.stdout or "1 unsaved" not in listed_after_nosess.stdout:
+            raise AssertionError(f"--no-session disturbed existing background daemon: {listed_after_nosess.stdout!r}")
+
         # 2. Launch from a subdirectory without args -> attaches to parent daemon & reveals subdir in Explorer.
         s2 = PtySession(binary, config, deep, env)
         sessions.append(s2)
@@ -264,6 +289,8 @@ def main():
         p2 = PtySession(binary, config, other_ws, env)
         sessions.append(p2)
         p2.wait_for(lambda: "SUNBOOK" in p2.screen.text, "proj2 start")
+        p2.paste("UNSAVED_IN_PROJ2")
+        p2.wait_for(lambda: "UNSAVED_IN_PROJ2" in p2.screen.text, "proj2 dirty buffer")
         p2.write(b"\x11")
         p2.wait_for(lambda: "Exit SunBook" in p2.screen.text, "proj2 exit modal")
         p2.write(b"\r")
@@ -275,7 +302,7 @@ def main():
         if Path(workspace).name not in listed.stdout or Path(other_ws).name not in listed.stdout:
             raise AssertionError(f"expected both independent project daemons, got:\n{listed.stdout}")
 
-        # Kill proj1 using its subdirectory path to verify parent matching on --kill-daemon.
+        # Kill clean proj1 using its subdirectory path to verify parent matching on --kill-daemon.
         killed = run_cli(binary, config, env, "--kill-daemon", str(deep))
         if killed.returncode != 0 or "Stopped SunBook daemon" not in killed.stdout:
             raise AssertionError(f"--kill-daemon failed: rc={killed.returncode} out={killed.stdout!r} err={killed.stderr!r}")
@@ -284,15 +311,41 @@ def main():
         if Path(workspace).name in listed.stdout or Path(other_ws).name not in listed.stdout:
             raise AssertionError(f"expected only other_ws remaining after --kill-daemon, got:\n{listed.stdout}")
 
-        killed_all = run_cli(binary, config, env, "--kill-all-daemons")
+        # Non-force --kill-all-daemons refuses dirty proj2, then --force stops it.
+        refused_p2 = run_cli(binary, config, env, "--kill-all-daemons")
+        if refused_p2.returncode == 0:
+            raise AssertionError(f"expected --kill-all-daemons without --force to refuse dirty proj2: {refused_p2.stdout!r}")
+        killed_all = run_cli(binary, config, env, "--kill-all-daemons", "--force")
         if killed_all.returncode != 0 or "Stopped SunBook daemon" not in killed_all.stdout:
-            raise AssertionError(f"--kill-all-daemons failed: rc={killed_all.returncode} out={killed_all.stdout!r} err={killed_all.stderr!r}")
+            raise AssertionError(f"--kill-all-daemons --force failed: rc={killed_all.returncode} out={killed_all.stdout!r} err={killed_all.stderr!r}")
 
         listed = run_cli(binary, config, env, "--list-daemons")
         if "No background SunBook daemons running" not in listed.stdout:
-            raise AssertionError(f"expected zero daemons after --kill-all-daemons, got:\n{listed.stdout}")
+            raise AssertionError(f"expected zero daemons after --kill-all-daemons --force, got:\n{listed.stdout}")
 
-        print("Daemon PTY smoke passed: Ctrl+Q keep-in-background modal, unsaved buffer & PTY shell persistence, parent daemon reuse from subdirectory with Explorer reveal, multi-terminal takeover, unexpected disconnect protection, Quit completely dirty-doc chain, --list-daemons, --kill-daemon, --kill-all-daemons")
+        # 7. P2 regression: trailing-space filenames must not collapse onto sibling without trailing space.
+        plain_file = Path(other_ws) / "trailing.txt"
+        spaced_file = Path(other_ws) / "trailing.txt "
+        plain_file.write_text("PLAIN_TARGET\n", encoding="utf-8")
+        spaced_file.write_text("SPACED_TARGET\n", encoding="utf-8")
+        s_space = PtySession(binary, config, other_ws, env, args=("trailing.txt ",))
+        sessions.append(s_space)
+        s_space.wait_for(lambda: "SPACED_TARGET" in s_space.screen.text, "trailing-space file opened in daemon mode")
+        if "PLAIN_TARGET" in s_space.screen.text:
+            raise AssertionError("opened trailing.txt instead of 'trailing.txt '")
+        s_space.paste("SAVED_SPACE ")
+        s_space.write(b"\x13")  # Ctrl+S
+        s_space.wait_for(lambda: spaced_file.read_text(encoding="utf-8") == "SAVED_SPACE SPACED_TARGET\n", "trailing-space file saved")
+        if plain_file.read_text(encoding="utf-8") != "PLAIN_TARGET\n":
+            raise AssertionError(f"trailing.txt was overwritten: {plain_file.read_text(encoding='utf-8')!r}")
+        s_space.write(b"\x11")
+        s_space.wait_for(lambda: "Exit SunBook" in s_space.screen.text, "trailing-space exit modal")
+        s_space.write(b"\x1b[B\r")  # Quit completely
+        if s_space.wait_exit() != 0:
+            raise AssertionError("trailing-space clean quit failed")
+        s_space.close_master()
+
+        print("Daemon PTY smoke passed: Ctrl+Q keep-in-background modal, unsaved draft protection on --kill-daemon/--kill-all-daemons (+ --force), --no-session isolation, trailing-space filename preservation, unsaved buffer & PTY shell persistence, parent daemon reuse from subdirectory with Explorer reveal, multi-terminal takeover, unexpected disconnect protection, Quit completely dirty-doc chain, --list-daemons")
     finally:
         for s in sessions:
             try:
@@ -300,7 +353,7 @@ def main():
             except Exception:
                 pass
         try:
-            run_cli(binary, config, env, "--kill-all-daemons")
+            run_cli(binary, config, env, "--kill-all-daemons", "--force")
         except Exception:
             pass
         shutil.rmtree(daemon_dir, ignore_errors=True)

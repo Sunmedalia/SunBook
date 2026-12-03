@@ -1,15 +1,79 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
 	"sunbook/internal/config"
 )
+
+// DaemonUnsavedError is returned when a daemon shutdown is refused because
+// one or more open documents have unsaved edits.
+type DaemonUnsavedError struct {
+	Root      string
+	DirtyDocs int
+	Files     []string
+}
+
+func (e *DaemonUnsavedError) Error() string {
+	unit := "files"
+	if e.DirtyDocs == 1 {
+		unit = "file"
+	}
+	detail := ""
+	if len(e.Files) > 0 {
+		shown := e.Files
+		more := 0
+		if len(shown) > 3 {
+			more = len(shown) - 3
+			shown = shown[:3]
+		}
+		detail = " (" + strings.Join(shown, ", ")
+		if more > 0 {
+			detail += fmt.Sprintf(" +%d more", more)
+		}
+		detail += ")"
+	}
+	if e.Root != "" {
+		return fmt.Sprintf("cannot stop daemon for %s: %d unsaved %s%s; reattach to save or retry with --force", e.Root, e.DirtyDocs, unit, detail)
+	}
+	return fmt.Sprintf("cannot stop daemon: %d unsaved %s%s; reattach to save or retry with --force", e.DirtyDocs, unit, detail)
+}
+
+func canonicalFSPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	path = filepath.Clean(path)
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(real)
+	}
+	cur := path
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return filepath.Clean(real)
+		}
+	}
+}
 
 // DaemonClientHandle allows App to configure detach notices and write deadlines
 // on an attached remote client without importing internal/daemon.
@@ -56,7 +120,7 @@ type DaemonHost struct {
 	ShutdownCh    <-chan struct{}
 	OnStateChange func(DaemonSnapshot)
 	ListDaemons   func() ([]DaemonInfo, error)
-	KillDaemon    func(id string) error
+	KillDaemon    func(id string, force bool) error
 }
 
 // NewDaemon constructs an App backed by a lightweight detached screen, ready to
@@ -145,8 +209,8 @@ func (a *App) attachClient(ev AttachEvent) {
 		a.modal = nil
 	}
 
-	targetDir := canonicalFolderPath(ev.TargetDir)
-	targetFile := canonicalFolderPath(ev.TargetFile)
+	targetDir := canonicalFSPath(ev.TargetDir)
+	targetFile := canonicalFSPath(ev.TargetFile)
 	revealedSubdir := false
 	if targetDir != "" && targetDir != a.root && a.withinRoot(targetDir) {
 		revealedSubdir = a.revealSubdirectory(targetDir, targetFile == "")
@@ -237,6 +301,46 @@ func (a *App) shutdownFromDaemon(message string) {
 	a.quit = true
 }
 
+// RequestDaemonShutdown atomically checks for unsaved buffers on the UI event
+// loop and either refuses with *DaemonUnsavedError (when force is false) or
+// initiates clean daemon shutdown.
+func (a *App) RequestDaemonShutdown(force bool) error {
+	respCh := make(chan error, 1)
+	check := func() {
+		if !force {
+			var dirty []string
+			for _, d := range a.docs {
+				if d != nil && d.Dirty() {
+					dirty = append(dirty, d.Name())
+				}
+			}
+			if len(dirty) > 0 {
+				respCh <- &DaemonUnsavedError{
+					Root:      a.root,
+					DirtyDocs: len(dirty),
+					Files:     dirty,
+				}
+				return
+			}
+		}
+		a.shutdownFromDaemon("SunBook daemon stopped")
+		respCh <- nil
+	}
+	select {
+	case a.updates <- check:
+	case <-a.ctx.Done():
+		return nil
+	}
+	select {
+	case err := <-respCh:
+		return err
+	case <-a.ctx.Done():
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("timed out waiting for workspace shutdown check")
+	}
+}
+
 func (a *App) daemonSessionSummary() string {
 	snap := a.daemonSnapshot()
 	filePart := fmt.Sprintf("%d open file", snap.OpenDocs)
@@ -291,7 +395,7 @@ func (a *App) promptDaemonExit() {
 }
 
 func (a *App) revealSubdirectory(dir string, focusTree bool) bool {
-	dir = canonicalFolderPath(dir)
+	dir = canonicalFSPath(dir)
 	if dir == "" || dir == a.root || !a.withinRoot(dir) {
 		return false
 	}
@@ -356,7 +460,11 @@ func (a *App) manageBackgroundDaemons() {
 		if label == "" || label == "." {
 			label = info.Root
 		}
-		detail := fmt.Sprintf("%s · pid %d · %d files · %d terms · %s", state, info.PID, info.OpenDocs, info.Terminals, info.Root)
+		docsDetail := fmt.Sprintf("%d files", info.OpenDocs)
+		if info.DirtyDocs > 0 {
+			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
+		}
+		detail := fmt.Sprintf("%s · pid %d · %s · %d terms · %s", state, info.PID, docsDetail, info.Terminals, info.Root)
 		items = append(items, item{
 			Label:  label,
 			Detail: detail,
@@ -366,28 +474,7 @@ func (a *App) manageBackgroundDaemons() {
 					a.promptDaemonExit()
 					return
 				}
-				a.choose("Stop background daemon for "+label+"?", []item{
-					{
-						Label:  "Stop daemon",
-						Detail: info.Root,
-						Action: func() {
-							if a.daemon.KillDaemon == nil {
-								return
-							}
-							go func() {
-								killErr := a.daemon.KillDaemon(info.ID)
-								a.post(func() {
-									if killErr != nil {
-										a.showError(killErr)
-										return
-									}
-									a.notify("Stopped background daemon for " + label)
-								})
-							}()
-						},
-					},
-					{Label: "Cancel"},
-				})
+				a.promptStopOtherDaemon(info, info.DirtyDocs > 0)
 			},
 		})
 	}
@@ -399,6 +486,71 @@ func (a *App) manageBackgroundDaemons() {
 		Placeholder:  "Filter running project daemons…",
 		Items:        items,
 		Hint:         "Enter manages daemon · Esc closes",
+	})
+}
+
+func (a *App) promptStopOtherDaemon(info DaemonInfo, forcePrompt bool) {
+	label := filepath.Base(info.Root)
+	if label == "" || label == "." {
+		label = info.Root
+	}
+	runStop := func(force bool) {
+		if a.daemon == nil || a.daemon.KillDaemon == nil {
+			return
+		}
+		go func() {
+			killErr := a.daemon.KillDaemon(info.ID, force)
+			a.post(func() {
+				if killErr != nil {
+					var ue *DaemonUnsavedError
+					if !force && errors.As(killErr, &ue) {
+						updated := info
+						if ue.DirtyDocs > 0 {
+							updated.DirtyDocs = ue.DirtyDocs
+						}
+						a.promptStopOtherDaemon(updated, true)
+						return
+					}
+					a.showError(killErr)
+					return
+				}
+				a.notify("Stopped background daemon for " + label)
+			})
+		}()
+	}
+	if forcePrompt {
+		dirty := max(1, info.DirtyDocs)
+		unit := "files"
+		if dirty == 1 {
+			unit = "file"
+		}
+		a.setModal(&modal{
+			Title:      "Unsaved changes in " + label,
+			AutoHeight: true,
+			Body: []string{
+				"Project: " + info.Root,
+				fmt.Sprintf("This background daemon has %d unsaved %s.", dirty, unit),
+				"Force stopping will permanently discard those unsaved changes.",
+			},
+			Items: []item{
+				{Label: "Cancel", Detail: "Keep daemon running in background"},
+				{
+					Label:  "Force stop (discard unsaved changes)",
+					Detail: info.Root,
+					Action: func() { runStop(true) },
+				},
+			},
+			Hint: "↑/↓ choose · Enter accepts · Esc cancels",
+		})
+		return
+	}
+	a.choose("Stop background daemon for "+label+"?", []item{
+		{
+			Label:  "Stop daemon",
+			Detail: info.Root,
+			Action: func() { runStop(false) },
+		},
+		{Label: "Cancel"},
 	})
 }
 

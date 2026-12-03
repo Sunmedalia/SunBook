@@ -384,9 +384,10 @@ BACKGROUND DAEMON
 Ctrl+Q                   Choose Keep in background, Quit completely, or Cancel
 Re-run sunbook           Reattaches to project daemon; subfolders reveal in Explorer
 --list-daemons           List running background project daemons
---kill-daemon [dir]      Stop the daemon matching the current or given directory
---kill-all-daemons       Stop all running background daemons
+--kill-daemon [dir]      Stop daemon (refuses unsaved edits; add --force to discard)
+--kill-all-daemons       Stop all daemons (add --force to discard unsaved edits)
 --no-daemon              Run directly in the foreground without daemon mode
+--no-session             Run standalone without restoring/saving or reusing daemons
 
 All actions are available under More / the command palette.
 Settings gear            Theme, file/button icons, plugins, word wrap and font display

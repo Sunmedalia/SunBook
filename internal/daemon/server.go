@@ -52,9 +52,10 @@ type Server struct {
 	firstAttachCh   chan struct{}
 	firstAttachOnce sync.Once
 
-	stateMu        sync.RWMutex
-	state          StateSnapshot
-	lastAttachedAt time.Time
+	stateMu         sync.RWMutex
+	state           StateSnapshot
+	lastAttachedAt  time.Time
+	shutdownHandler func(force bool) error
 
 	wg sync.WaitGroup
 }
@@ -105,6 +106,15 @@ func (s *Server) ShutdownCh() <-chan struct{}        { return s.shutdownCh }
 
 func (s *Server) RequestShutdown() {
 	s.shutOnce.Do(func() { close(s.shutdownCh) })
+}
+
+// SetShutdownHandler installs a synchronous callback invoked when a client
+// sends ModeShutdown. Returning ErrUnsavedChanges (or any error) rejects the
+// shutdown request and keeps the daemon running.
+func (s *Server) SetShutdownHandler(fn func(force bool) error) {
+	s.stateMu.Lock()
+	s.shutdownHandler = fn
+	s.stateMu.Unlock()
 }
 
 func (s *Server) UpdateState(st StateSnapshot) {
@@ -231,9 +241,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	case ModeShutdown:
-		_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(true, ""))
-		_ = conn.Close()
-		s.RequestShutdown()
+		s.handleShutdown(conn, hello.Force)
 		return
 	case ModeAttach:
 		s.handleAttach(conn, hello)
@@ -241,6 +249,38 @@ func (s *Server) handleConn(conn net.Conn) {
 		_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(false, "unknown mode: "+hello.Mode))
 		_ = conn.Close()
 	}
+}
+
+func (s *Server) handleShutdown(conn net.Conn, force bool) {
+	defer conn.Close()
+	s.stateMu.RLock()
+	handler := s.shutdownHandler
+	st := s.state
+	s.stateMu.RUnlock()
+
+	var err error
+	if handler != nil {
+		err = handler(force)
+	} else if !force && st.DirtyDocs > 0 {
+		err = &UnsavedChangesError{
+			Root:      st.Root,
+			DirtyDocs: st.DirtyDocs,
+		}
+	}
+	if err != nil {
+		resp := s.currentWelcome(false, err.Error())
+		if errors.Is(err, ErrUnsavedChanges) {
+			resp.Code = CodeUnsavedChanges
+			var ue *UnsavedChangesError
+			if errors.As(err, &ue) && ue.DirtyDocs > 0 {
+				resp.DirtyDocs = ue.DirtyDocs
+			}
+		}
+		_ = WriteJSONFrame(conn, FrameWelcome, resp)
+		return
+	}
+	_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(true, ""))
+	s.RequestShutdown()
 }
 
 func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {

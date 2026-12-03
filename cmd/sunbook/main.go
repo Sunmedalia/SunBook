@@ -41,11 +41,12 @@ func run() (int, error) {
 	path := flag.String("config", config.Path(), "configuration file")
 	checkPlugin := flag.String("check-plugin", "", "validate a local plugin handshake and health response")
 	doctor := flag.Bool("doctor", false, "check optional external dependencies")
-	noSession := flag.Bool("no-session", false, "do not restore or save workspace session")
+	noSession := flag.Bool("no-session", false, "do not restore or save workspace session (runs standalone without attaching to background daemons)")
 	noDaemon := flag.Bool("no-daemon", false, "run directly in the foreground without background daemon mode")
 	listDaemons := flag.Bool("list-daemons", false, "list running background project daemons")
 	killDaemon := flag.Bool("kill-daemon", false, "stop the background daemon matching the current or given directory")
 	killAllDaemons := flag.Bool("kill-all-daemons", false, "stop all running background daemons")
+	force := flag.Bool("force", false, "force stop background daemon(s) even when buffers have unsaved changes")
 	showVersion := flag.Bool("version", false, "print version")
 
 	// Internal flags used when launching the detached daemon server process.
@@ -115,10 +116,10 @@ func run() (int, error) {
 		return 0, runListDaemons(cfgPath)
 	}
 	if *killDaemon {
-		return 0, runKillDaemon(cfgPath, flag.Arg(0))
+		return 0, runKillDaemon(cfgPath, flag.Arg(0), *force)
 	}
 	if *killAllDaemons {
-		return 0, runKillAllDaemons(cfgPath)
+		return 0, runKillAllDaemons(cfgPath, *force)
 	}
 
 	cfg, err := config.Load(cfgPath)
@@ -134,10 +135,10 @@ func run() (int, error) {
 		return 0, nil
 	}
 
-	if *noDaemon || !daemon.Supported() {
+	if *noDaemon || *noSession || !daemon.Supported() {
 		return 0, runStandalone(cfg, flag.Arg(0))
 	}
-	return runWithDaemon(cfgPath, *noSession, flag.Arg(0))
+	return runWithDaemon(cfgPath, flag.Arg(0))
 }
 
 func runStandalone(cfg config.Config, target string) error {
@@ -164,7 +165,7 @@ func runStandalone(cfg config.Config, target string) error {
 	return app.Run()
 }
 
-func runWithDaemon(cfgPath string, noSession bool, targetArg string) (int, error) {
+func runWithDaemon(cfgPath string, targetArg string) (int, error) {
 	// Validate TTY availability before spawning a background daemon.
 	devTty, err := tcell.NewDevTty()
 	if err != nil {
@@ -212,9 +213,6 @@ func runWithDaemon(cfgPath string, noSession bool, targetArg string) (int, error
 				"--daemon-sock", sockPath,
 				"--daemon-meta", metaPath,
 				"--config", cfgPath,
-			}
-			if noSession {
-				spawnArgs = append(spawnArgs, "--no-session")
 			}
 			if targetFile != "" {
 				spawnArgs = append(spawnArgs, targetFile)
@@ -308,14 +306,24 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 			}
 			return out, nil
 		},
-		KillDaemon: func(targetID string) error {
+		KillDaemon: func(targetID string, force bool) error {
 			list, err := daemon.List(cfgPath)
 			if err != nil {
 				return err
 			}
 			for _, item := range list {
 				if item.ID == targetID {
-					return daemon.StopDaemon(item, 4*time.Second)
+					stopErr := daemon.StopDaemon(item, force, 4*time.Second)
+					if stopErr != nil {
+						var ue *daemon.UnsavedChangesError
+						if errors.As(stopErr, &ue) {
+							return &ui.DaemonUnsavedError{
+								Root:      ue.Root,
+								DirtyDocs: ue.DirtyDocs,
+							}
+						}
+					}
+					return stopErr
 				}
 			}
 			return fmt.Errorf("daemon %s is no longer running", targetID)
@@ -339,6 +347,22 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	srvMu.Lock()
 	srv = server
 	srvMu.Unlock()
+
+	server.SetShutdownHandler(func(force bool) error {
+		err := app.RequestDaemonShutdown(force)
+		if err == nil {
+			return nil
+		}
+		var ue *ui.DaemonUnsavedError
+		if errors.As(err, &ue) {
+			return &daemon.UnsavedChangesError{
+				Root:      ue.Root,
+				DirtyDocs: ue.DirtyDocs,
+				Message:   ue.Error(),
+			}
+		}
+		return err
+	})
 
 	server.Start(10 * time.Second)
 	bridgeDone := make(chan struct{})
@@ -414,7 +438,7 @@ func runListDaemons(cfgPath string) error {
 	return tw.Flush()
 }
 
-func runKillDaemon(cfgPath, targetArg string) error {
+func runKillDaemon(cfgPath, targetArg string, force bool) error {
 	targetDir, _, err := daemon.ResolveTarget(targetArg)
 	if err != nil {
 		return err
@@ -427,14 +451,14 @@ func runKillDaemon(cfgPath, targetArg string) error {
 	if !ok {
 		return fmt.Errorf("no background daemon running for %s", targetDir)
 	}
-	if err := daemon.StopDaemon(match, 4*time.Second); err != nil {
+	if err := daemon.StopDaemon(match, force, 4*time.Second); err != nil {
 		return err
 	}
 	fmt.Printf("Stopped SunBook daemon %s (pid %d) for %s\n", match.ID, match.PID, match.Root)
 	return nil
 }
 
-func runKillAllDaemons(cfgPath string) error {
+func runKillAllDaemons(cfgPath string, force bool) error {
 	list, err := daemon.List(cfgPath)
 	if err != nil {
 		return err
@@ -445,7 +469,7 @@ func runKillAllDaemons(cfgPath string) error {
 	}
 	var firstErr error
 	for _, info := range list {
-		if err := daemon.StopDaemon(info, 4*time.Second); err != nil {
+		if err := daemon.StopDaemon(info, force, 4*time.Second); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

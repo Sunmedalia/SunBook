@@ -55,9 +55,8 @@ type Info struct {
 
 // CanonicalPath returns an absolute, clean path with symlinks resolved on the
 // longest existing prefix so /tmp and /private/tmp (or non-existent files inside
-// symlinked dirs) always compare equal.
+// symlinked dirs) always compare equal. Filesystem whitespace is preserved verbatim.
 func CanonicalPath(path string) string {
-	path = strings.TrimSpace(path)
 	if path == "" {
 		return ""
 	}
@@ -89,8 +88,9 @@ func CanonicalPath(path string) string {
 
 // ResolveTarget resolves an optional CLI path argument into the canonical
 // project directory and optional file path, matching ui.New semantics.
+// Only an empty string is treated as omitted; whitespace in filenames is preserved.
 func ResolveTarget(arg string) (targetDir, targetFile string, err error) {
-	if strings.TrimSpace(arg) == "" {
+	if arg == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return "", "", err
@@ -151,7 +151,7 @@ func RuntimeDir(configPath string) (string, error) {
 	if !Supported() {
 		return "", ErrUnsupported
 	}
-	if custom := strings.TrimSpace(os.Getenv("SUNBOOK_DAEMON_DIR")); custom != "" {
+	if custom := os.Getenv("SUNBOOK_DAEMON_DIR"); custom != "" {
 		dir := CanonicalPath(custom)
 		if err := ensurePrivateDir(dir); err != nil {
 			return "", err
@@ -161,10 +161,10 @@ func RuntimeDir(configPath string) (string, error) {
 	key := configNamespaceKey(configPath)
 	uid := os.Getuid()
 	var candidates []string
-	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
 		candidates = append(candidates, filepath.Join(xdg, "sb-"+key))
 	}
-	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+	if tmp := os.TempDir(); tmp != "" {
 		candidates = append(candidates, filepath.Join(tmp, fmt.Sprintf("sb-%d-%s", uid, key)))
 	}
 	candidates = append(candidates, filepath.Join("/tmp", fmt.Sprintf("sb-%d-%s", uid, key)))
@@ -282,7 +282,8 @@ func Ping(sockPath string, timeout time.Duration) (WelcomeResponse, error) {
 }
 
 // RequestShutdown asks a live daemon to save its session and exit cleanly.
-func RequestShutdown(sockPath string, timeout time.Duration) error {
+// When force is false, the daemon refuses if any open buffer has unsaved edits.
+func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
@@ -295,6 +296,7 @@ func RequestShutdown(sockPath string, timeout time.Duration) error {
 	req := HelloRequest{
 		ProtocolVersion: ProtocolVersion,
 		Mode:            ModeShutdown,
+		Force:           force,
 	}
 	if err := WriteJSONFrame(conn, FrameHello, req); err != nil {
 		return err
@@ -310,8 +312,15 @@ func RequestShutdown(sockPath string, timeout time.Duration) error {
 	if err := DecodeJSONFrame(payload, &resp); err != nil {
 		return err
 	}
-	if !resp.OK && resp.Error != "" {
-		return errors.New(resp.Error)
+	if !resp.OK {
+		if resp.Code == CodeUnsavedChanges {
+			return &UnsavedChangesError{
+				Root:      resp.Root,
+				DirtyDocs: resp.DirtyDocs,
+				Message:   resp.Error,
+			}
+		}
+		return &ShutdownRefusedError{Message: resp.Error}
 	}
 	return nil
 }
@@ -455,19 +464,40 @@ func FindBestMatch(list []Info, targetDir string) (Info, bool) {
 	return best, found
 }
 
-// StopDaemon gracefully stops a daemon via RPC, falling back to SIGTERM if needed.
-func StopDaemon(info Info, timeout time.Duration) error {
+// StopDaemon gracefully stops a daemon via RPC. When force is false, an explicit
+// refusal (e.g. unsaved changes) or unreachable socket skips SIGTERM fallback so
+// unsaved buffers are never silently discarded.
+func StopDaemon(info Info, force bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
-	_ = RequestShutdown(info.SocketPath, minDuration(timeout, 1500*time.Millisecond))
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	reqErr := RequestShutdown(info.SocketPath, force, minDuration(timeout, 2*time.Second))
+	if reqErr != nil {
+		if errors.Is(reqErr, ErrUnsavedChanges) || errors.Is(reqErr, ErrShutdownRefused) {
+			return reqErr
+		}
 		if !processAlive(info.PID) {
 			RemoveFiles(info.SocketPath, info.MetaPath)
 			return nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		if !force {
+			if info.DirtyDocs > 0 {
+				return &UnsavedChangesError{
+					Root:      info.Root,
+					DirtyDocs: info.DirtyDocs,
+				}
+			}
+			return fmt.Errorf("could not gracefully stop daemon %s (pid %d): %w (retry with --force to terminate)", info.ID, info.PID, reqErr)
+		}
+	} else {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if !processAlive(info.PID) {
+				RemoveFiles(info.SocketPath, info.MetaPath)
+				return nil
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
 	if err := terminateProcess(info.PID); err != nil && processAlive(info.PID) {
 		return err
