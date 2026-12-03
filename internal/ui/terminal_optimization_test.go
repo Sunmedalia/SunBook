@@ -750,3 +750,209 @@ func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 		a.refreshTerminalFind(false)
 	}
 }
+
+func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	findButton := func(id string) *button {
+		a.draw()
+		for i := range a.buttons {
+			if a.buttons[i].Command == id {
+				return &a.buttons[i]
+			}
+		}
+		return nil
+	}
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown before anything was copied")
+	}
+
+	const marker = "pastemarker7f3q"
+	a.term.Feed([]byte("\x1b[2J\x1b[H" + marker + " other"))
+	a.draw()
+	r := a.panelRect
+	click(a, r.X+2, r.Y)
+	click(a, r.X+2, r.Y)
+	if findButton("terminal.copy") == nil || findButton("terminal.paste") != nil {
+		t.Fatal("expected Copy (not Paste) while a selection is active")
+	}
+	a.message = ""
+	a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	// The clipboard write is asynchronous: Paste must not be offered until it
+	// has completed, or an immediate click could read the previous contents.
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown before the clipboard write completed")
+	}
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	b := findButton("terminal.paste")
+	if b == nil {
+		t.Fatal("paste button missing after copy")
+	}
+	if b.rect.Y != a.panelRect.Y-1 || b.rect.X < a.panelRect.X+a.panelRect.W/2 {
+		t.Fatalf("paste button not in the panel's top-right header: %+v panel=%+v", b.rect, a.panelRect)
+	}
+
+	// While terminal Find is open, paste would go into the search query, so the
+	// button is hidden.
+	a.openTerminalFind()
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown while terminal Find is open")
+	}
+	a.closeTerminalFind()
+
+	// Clicking Paste must deliver the copied text to the shell, which echoes it.
+	a.term.Feed([]byte("\x1b[2J\x1b[H"))
+	if strings.Contains(a.term.VT.String(), marker) {
+		t.Fatal("screen still shows the marker before pasting")
+	}
+	b = findButton("terminal.paste")
+	if b == nil {
+		t.Fatal("paste button missing after closing Find")
+	}
+	a.message = ""
+	a.focus = "editor"
+	click(a, b.rect.X+1, b.rect.Y)
+	if a.focus != "terminal" {
+		t.Fatalf("clicking paste did not focus terminal: %q", a.focus)
+	}
+	waitUpdates(t, a, func() bool {
+		if strings.Contains(a.message, "cancelled") {
+			t.Fatalf("paste was cancelled: %q", a.message)
+		}
+		return strings.Contains(a.term.VT.String(), marker)
+	})
+}
+
+func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
+	a, _ := testApp(t)
+	a.showSidebar("Explorer")
+	a.draw()
+	r := a.sideRect
+	var row strings.Builder
+	for x := r.X; x < r.X+r.W; x++ {
+		ch, _, _ := a.screen.Get(x, r.Y)
+		row.WriteString(ch)
+	}
+	if strings.Contains(strings.ToUpper(row.String()), "EXPLORER") {
+		t.Fatalf("explorer header still shows title: %q", row.String())
+	}
+}
+
+func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	hasPaste := func() bool {
+		a.draw()
+		for _, b := range a.buttons {
+			if b.Command == "terminal.paste" {
+				return true
+			}
+		}
+		return false
+	}
+	copyWord := func(word string) {
+		a.term.Feed([]byte("\x1b[2J\x1b[H" + word + " other"))
+		a.draw()
+		r := a.panelRect
+		a.clickTime = time.Time{}
+		click(a, r.X+2, r.Y)
+		click(a, r.X+2, r.Y)
+		if got := extractTerminalSelection(a.terminalActive); got != word {
+			t.Fatalf("selected %q, want %q", got, word)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	}
+
+	// First copy completes: Paste is offered.
+	a.message = ""
+	copyWord("first_value")
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if !hasPaste() {
+		t.Fatal("paste button missing after first copy completed")
+	}
+
+	// Second copy: Paste must disappear until this newer write has finished,
+	// even though the first copy already enabled it.
+	a.message = ""
+	copyWord("second_value")
+	if hasPaste() {
+		t.Fatal("paste button still offered while the second copy is in flight")
+	}
+
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if !hasPaste() {
+		t.Fatal("paste button missing after second copy completed")
+	}
+	if got := a.clipboard.Text; got != "second_value" {
+		t.Fatalf("clipboard = %q, want second_value", got)
+	}
+}
+
+func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
+	// Use a private system clipboard through the same helpers as the app.
+	bin := t.TempDir()
+	systemClipboard := filepath.Join(bin, "clipboard")
+	t.Setenv("SUNBOOK_TEST_CLIPBOARD", systemClipboard)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WAYLAND_DISPLAY", "sunbook-test")
+	t.Setenv("SSH_CONNECTION", "")
+	t.Setenv("SSH_TTY", "")
+	write := "#!/bin/sh\ncat > \"$SUNBOOK_TEST_CLIPBOARD\"\n"
+	read := "#!/bin/sh\ncat \"$SUNBOOK_TEST_CLIPBOARD\"\n"
+	for name, script := range map[string]string{
+		"pbcopy": write, "pbpaste": read, "wl-copy": write, "wl-paste": read,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+
+	const latest = "second_value"
+	for _, value := range []string{"first_value", latest} {
+		a.term.Feed([]byte("\x1b[2J\x1b[H" + value))
+		row := terminalScrollbackLen(a.term)
+		a.terminalActive.selection = termSelection{
+			Active: true,
+			Anchor: termPos{Row: row},
+			Head:   termPos{Row: row, Col: len(value) - 1},
+		}
+		if !a.copyTerminalSelection() {
+			t.Fatalf("failed to copy %q", value)
+		}
+	}
+
+	a.message = ""
+	waitUpdates(t, a, func() bool { return a.message == "Copied" })
+	if a.termPasteReady {
+		t.Fatal("the first copy completion made Paste available")
+	}
+	a.message = ""
+	waitUpdates(t, a, func() bool { return a.message == "Copied" })
+	if !a.termPasteReady {
+		t.Fatal("Paste unavailable after both copies finished")
+	}
+	data, err := os.ReadFile(systemClipboard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != latest {
+		t.Fatalf("system clipboard = %q, want %q", data, latest)
+	}
+
+	a.term.Feed([]byte("\x1b[2J\x1b[H"))
+	if strings.Contains(a.term.VT.String(), latest) {
+		t.Fatal("screen still shows the copied text before pasting")
+	}
+	clickCommand(t, a, "terminal.paste")
+	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), latest) })
+}

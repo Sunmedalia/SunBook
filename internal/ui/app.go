@@ -208,9 +208,11 @@ type App struct {
 	bindings                                              map[string]string
 	message                                               string
 	prefix                                                string
+	termPrefix                                            string
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	starting                                              map[string]bool
 	languageSeq                                           int
@@ -274,6 +276,8 @@ type App struct {
 	terminalActive                                        *terminalTab
 	terminalMenu                                          *terminalMenu
 	termFind                                              *terminalFind
+	termPasteReady                                        bool
+	termCopySeq                                           int
 	termFocusedSession                                    *terminal.Session
 	termInspecting                                        bool
 	termWake                                              chan struct{}
@@ -826,6 +830,7 @@ func (a *App) setCursorStyle(cs tcell.CursorStyle) {
 }
 
 func (a *App) toggleTerminal() {
+	a.termPrefix = ""
 	a.panelVisible = true
 	a.panel = "Terminal"
 	if a.focus == "terminal" {
@@ -846,6 +851,7 @@ func (a *App) showTerminal() {
 	a.syncTerminalFocus()
 }
 func (a *App) hidePanel() {
+	a.termPrefix = ""
 	a.panelVisible = false
 	a.panelMaximized = false
 	a.termFind = nil
