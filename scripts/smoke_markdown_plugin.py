@@ -74,7 +74,7 @@ def main():
             TCELL_NEGOTIATE="disable",
         )
         proc = subprocess.Popen(
-            [binary, "--config", str(config), str(notes)],
+            [binary, "--no-daemon", "--config", str(config), str(notes)],
             stdin=slave,
             stdout=slave,
             stderr=slave,

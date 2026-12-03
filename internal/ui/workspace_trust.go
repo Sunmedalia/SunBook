@@ -467,6 +467,7 @@ func (a *App) applySwitchWorkspace(path string, readOnly bool, trustSaveErr erro
 	a.treeTop = 0
 	a.treeSelected = 0
 	a.treePath, a.newFileDir = "", ""
+	a.treeRevealPath = ""
 	a.newFileDirs = nil
 	a.docs = nil
 	a.fileStates = nil
@@ -487,6 +488,7 @@ func (a *App) applySwitchWorkspace(path string, readOnly bool, trustSaveErr erro
 	a.gitBusy = false
 	a.gitReading = false
 	a.refreshGit()
+	a.syncDaemonState(true)
 	if readOnly {
 		a.notify("Opened folder " + filepath.Base(path) + " (Read-Only · click READ-ONLY to trust)")
 	} else if trustSaveErr != nil {

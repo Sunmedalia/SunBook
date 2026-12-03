@@ -1,0 +1,467 @@
+package ui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/color"
+	"sunbook/internal/config"
+)
+
+// DaemonClientHandle allows App to configure detach notices and write deadlines
+// on an attached remote client without importing internal/daemon.
+type DaemonClientHandle interface {
+	SetDetachNotice(reason, message string, exitCode int)
+	SetWriteDeadline(t time.Time) error
+}
+
+// AttachEvent delivers a newly initialized remote screen to App's event loop.
+type AttachEvent struct {
+	Screen        tcell.Screen
+	RequestColors func()
+	Handle        DaemonClientHandle
+	TargetDir     string
+	TargetFile    string
+}
+
+// DaemonSnapshot summarizes live workspace state reported to the daemon server.
+type DaemonSnapshot struct {
+	Root      string
+	Attached  bool
+	OpenDocs  int
+	DirtyDocs int
+	Terminals int
+}
+
+// DaemonInfo describes a running background daemon for UI management dialogs.
+type DaemonInfo struct {
+	ID        string
+	PID       int
+	Root      string
+	Attached  bool
+	OpenDocs  int
+	DirtyDocs int
+	Terminals int
+	StartedAt time.Time
+}
+
+// DaemonHost connects App to a background daemon server. When nil, App runs in
+// standalone foreground mode.
+type DaemonHost struct {
+	SelfID        string
+	AttachCh      <-chan AttachEvent
+	ShutdownCh    <-chan struct{}
+	OnStateChange func(DaemonSnapshot)
+	ListDaemons   func() ([]DaemonInfo, error)
+	KillDaemon    func(id string) error
+}
+
+// NewDaemon constructs an App backed by a lightweight detached screen, ready to
+// accept remote client attachments over host.
+func NewDaemon(cfg config.Config, path string, host *DaemonHost) (*App, error) {
+	ds := newDetachedScreen(110, 32)
+	a, err := New(ds, cfg, path)
+	if err != nil {
+		return nil, err
+	}
+	a.detachedScreen = ds
+	a.daemon = host
+	a.attached = false
+	a.syncDaemonState(true)
+	return a, nil
+}
+
+func (a *App) isDetached() bool {
+	return a.daemon != nil && !a.attached
+}
+
+func (a *App) daemonSnapshot() DaemonSnapshot {
+	dirty := 0
+	for _, d := range a.docs {
+		if d != nil && d.Dirty() {
+			dirty++
+		}
+	}
+	terms := 0
+	for _, t := range a.terminals {
+		if t != nil && !t.closed && !t.exited {
+			terms++
+		}
+	}
+	return DaemonSnapshot{
+		Root:      a.root,
+		Attached:  a.attached,
+		OpenDocs:  len(a.docs),
+		DirtyDocs: dirty,
+		Terminals: terms,
+	}
+}
+
+func (a *App) syncDaemonState(force bool) {
+	if a.daemon == nil || a.daemon.OnStateChange == nil {
+		return
+	}
+	snap := a.daemonSnapshot()
+	if !force && snap == a.lastDaemonSnap {
+		return
+	}
+	a.lastDaemonSnap = snap
+	a.daemon.OnStateChange(snap)
+}
+
+func (a *App) attachClient(ev AttachEvent) {
+	if ev.Screen == nil {
+		return
+	}
+	if a.attached && a.screen != nil && a.screen != a.detachedScreen {
+		a.releaseAttachedScreen("takeover", "SunBook detached: session opened in another terminal", 0, true)
+	}
+	wasAttachedBefore := a.hasEverAttached
+	a.hasEverAttached = true
+	a.screen = ev.Screen
+	a.attached = true
+	a.clientHandle = ev.Handle
+	a.inPaste = false
+	a.pasteBuf.Reset()
+	a.tabDrag = nil
+	a.scrollDrag = nil
+	a.fileClick = fileClick{}
+
+	a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
+	a.screen.EnablePaste()
+	a.screen.EnableFocus()
+	a.screen.SetCursorStyle(tcell.CursorStyleSteadyBar)
+	a.screen.SetStyle(a.base)
+	a.updateWindowTitle()
+	if ev.RequestColors != nil {
+		ev.RequestColors()
+	}
+
+	// Dismiss a stale exit confirmation modal if the previous client disconnected while it was open.
+	if a.modal != nil && a.modal.ExitPrompt {
+		a.modal = nil
+	}
+
+	targetDir := canonicalFolderPath(ev.TargetDir)
+	targetFile := canonicalFolderPath(ev.TargetFile)
+	revealedSubdir := false
+	if targetDir != "" && targetDir != a.root && a.withinRoot(targetDir) {
+		revealedSubdir = a.revealSubdirectory(targetDir, targetFile == "")
+	}
+	if targetFile != "" {
+		a.showError(a.open(targetFile))
+	}
+	if revealedSubdir {
+		a.notify("Attached to " + filepath.Base(a.root) + " · Explorer: " + a.directoryLabel(targetDir))
+	} else if wasAttachedBefore {
+		a.notify("Reattached to " + filepath.Base(a.root))
+	}
+
+	a.nextDisk = time.Now().Add(2 * time.Second)
+	a.checkFiles()
+	a.refreshGit()
+	a.refreshTerminalTheme()
+	a.layout()
+	if a.term != nil && a.panel == "Terminal" && a.panelRect.H > 0 {
+		_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
+	}
+	a.screen.Sync()
+	a.draw()
+	a.repaint = false
+	a.lastDraw = time.Now()
+	a.syncDaemonState(true)
+}
+
+func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async bool) {
+	oldScreen := a.screen
+	oldHandle := a.clientHandle
+	if oldScreen != nil && oldScreen != a.detachedScreen {
+		w, h := oldScreen.Size()
+		if a.detachedScreen != nil && w > 0 && h > 0 {
+			a.detachedScreen.SetSize(w, h)
+		}
+	}
+	if a.detachedScreen != nil {
+		a.screen = a.detachedScreen
+	}
+	a.attached = false
+	a.clientHandle = nil
+	a.repaint = false
+	a.inPaste = false
+	a.pasteBuf.Reset()
+	a.tabDrag = nil
+	a.scrollDrag = nil
+	if a.modal != nil && a.modal.ExitPrompt {
+		a.modal = nil
+	}
+	if oldScreen == nil || oldScreen == a.detachedScreen {
+		return
+	}
+	if oldHandle != nil {
+		oldHandle.SetDetachNotice(reason, message, exitCode)
+		if async {
+			_ = oldHandle.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		} else {
+			_ = oldHandle.SetWriteDeadline(time.Now().Add(1500 * time.Millisecond))
+		}
+	}
+	if async {
+		go oldScreen.Fini()
+	} else {
+		oldScreen.Fini()
+	}
+}
+
+func (a *App) detachClient(reason, message string, exitCode int, async bool) {
+	a.releaseAttachedScreen(reason, message, exitCode, async)
+	a.syncDaemonState(true)
+}
+
+func (a *App) detachToBackground() {
+	if a.daemon == nil {
+		a.notify("Background daemon mode is disabled (started with --no-daemon)")
+		return
+	}
+	msg := "SunBook kept running in background for " + a.root
+	a.detachClient("background", msg, 0, false)
+}
+
+func (a *App) shutdownFromDaemon(message string) {
+	_ = a.saveSession()
+	if a.attached {
+		a.detachClient("shutdown", message, 0, false)
+	}
+	a.quit = true
+}
+
+func (a *App) daemonSessionSummary() string {
+	snap := a.daemonSnapshot()
+	filePart := fmt.Sprintf("%d open file", snap.OpenDocs)
+	if snap.OpenDocs != 1 {
+		filePart += "s"
+	}
+	if snap.DirtyDocs > 0 {
+		filePart += fmt.Sprintf(" (%d unsaved)", snap.DirtyDocs)
+	}
+	if snap.Terminals == 0 {
+		return filePart
+	}
+	termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
+	if snap.Terminals != 1 {
+		termPart += "s"
+	}
+	return filePart + " · " + termPart
+}
+
+func (a *App) promptDaemonExit() {
+	name := filepath.Base(a.root)
+	if name == "" || name == "." {
+		name = a.root
+	}
+	a.setModal(&modal{
+		Title:      "Exit SunBook",
+		AutoHeight: true,
+		ExitPrompt: true,
+		Body: []string{
+			"Project: " + a.root,
+			"Session: " + a.daemonSessionSummary(),
+			"Keeping " + name + " in the background preserves open tabs, terminals, and LSP.",
+		},
+		Items: []item{
+			{
+				Label:  "Keep in background",
+				Detail: "Detach and keep session running for this project",
+				Action: a.detachToBackground,
+			},
+			{
+				Label:  "Quit completely",
+				Detail: "Close session and stop background daemon",
+				Action: a.confirmQuitDocuments,
+			},
+			{
+				Label:  "Cancel",
+				Detail: "Return to SunBook",
+			},
+		},
+		Hint: "↑/↓ choose · Enter accepts · Esc cancels",
+	})
+}
+
+func (a *App) revealSubdirectory(dir string, focusTree bool) bool {
+	dir = canonicalFolderPath(dir)
+	if dir == "" || dir == a.root || !a.withinRoot(dir) {
+		return false
+	}
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	if a.zen {
+		a.zen = false
+	}
+	a.sidebar = true
+	a.sidebarView = "Explorer"
+	a.completion = nil
+	a.treeQuery = ""
+	a.treeQueryCursor = 0
+	a.treeQueryOffset = 0
+	a.expandAncestors(dir)
+	a.treePath = dir
+	a.newFileDir = dir
+	a.treeRevealPath = dir
+	if focusTree {
+		a.focus = "tree"
+	}
+	a.scanTree()
+	return true
+}
+
+func (a *App) scrollTreeToSelected() {
+	if a.treeSelected < 0 || len(a.tree) == 0 {
+		return
+	}
+	a.layout()
+	available := max(1, a.sideRect.H-3)
+	maxTop := max(0, len(a.tree)-available)
+	a.treeTop = max(0, min(a.treeSelected-2, maxTop))
+}
+
+func (a *App) manageBackgroundDaemons() {
+	if a.daemon == nil || a.daemon.ListDaemons == nil {
+		a.notify("Background daemon mode is disabled (started with --no-daemon)")
+		return
+	}
+	list, err := a.daemon.ListDaemons()
+	if err != nil {
+		a.showError(err)
+		return
+	}
+	if len(list) == 0 {
+		a.notify("No background daemons running")
+		return
+	}
+	items := make([]item, 0, len(list))
+	for _, info := range list {
+		info := info
+		state := "background"
+		if info.ID == a.daemon.SelfID {
+			state = "current"
+		} else if info.Attached {
+			state = "attached"
+		}
+		label := filepath.Base(info.Root)
+		if label == "" || label == "." {
+			label = info.Root
+		}
+		detail := fmt.Sprintf("%s · pid %d · %d files · %d terms · %s", state, info.PID, info.OpenDocs, info.Terminals, info.Root)
+		items = append(items, item{
+			Label:  label,
+			Detail: detail,
+			Search: info.Root + " " + info.ID + " " + state,
+			Action: func() {
+				if info.ID == a.daemon.SelfID {
+					a.promptDaemonExit()
+					return
+				}
+				a.choose("Stop background daemon for "+label+"?", []item{
+					{
+						Label:  "Stop daemon",
+						Detail: info.Root,
+						Action: func() {
+							if a.daemon.KillDaemon == nil {
+								return
+							}
+							go func() {
+								killErr := a.daemon.KillDaemon(info.ID)
+								a.post(func() {
+									if killErr != nil {
+										a.showError(killErr)
+										return
+									}
+									a.notify("Stopped background daemon for " + label)
+								})
+							}()
+						},
+					},
+					{Label: "Cancel"},
+				})
+			},
+		})
+	}
+	a.setModal(&modal{
+		Title:        "Background Daemons",
+		AutoHeight:   true,
+		InputEnabled: true,
+		Filter:       true,
+		Placeholder:  "Filter running project daemons…",
+		Items:        items,
+		Hint:         "Enter manages daemon · Esc closes",
+	})
+}
+
+// detachedScreen is a minimal no-op tcell.Screen used while the daemon has no
+// client terminal attached. It preserves the last known viewport size so layout
+// and embedded PTYs remain stable and never spin the event loop.
+type detachedScreen struct {
+	w, h int
+}
+
+func newDetachedScreen(w, h int) *detachedScreen {
+	if w <= 0 {
+		w = 110
+	}
+	if h <= 0 {
+		h = 32
+	}
+	return &detachedScreen{w: w, h: h}
+}
+
+func (s *detachedScreen) Init() error                                     { return nil }
+func (s *detachedScreen) Fini()                                           {}
+func (s *detachedScreen) Clear()                                          {}
+func (s *detachedScreen) Fill(rune, tcell.Style)                          {}
+func (s *detachedScreen) FillArea(int, int, int, int, rune, tcell.Style)  {}
+func (s *detachedScreen) Put(int, int, string, tcell.Style) (string, int) { return "", 0 }
+func (s *detachedScreen) PutStr(int, int, string)                         {}
+func (s *detachedScreen) PutStrStyled(int, int, string, tcell.Style)      {}
+func (s *detachedScreen) Get(int, int) (string, tcell.Style, int)         { return " ", tcell.StyleDefault, 1 }
+func (s *detachedScreen) SetContent(int, int, rune, []rune, tcell.Style)  {}
+func (s *detachedScreen) SetStyle(tcell.Style)                            {}
+func (s *detachedScreen) ShowCursor(int, int)                             {}
+func (s *detachedScreen) HideCursor()                                     {}
+func (s *detachedScreen) SetCursorStyle(tcell.CursorStyle, ...color.Color) {}
+func (s *detachedScreen) Size() (int, int)                                { return s.w, s.h }
+func (s *detachedScreen) EventQ() chan tcell.Event                        { return nil }
+func (s *detachedScreen) EnableMouse(...tcell.MouseFlags)                 {}
+func (s *detachedScreen) DisableMouse()                                   {}
+func (s *detachedScreen) EnablePaste()                                    {}
+func (s *detachedScreen) DisablePaste()                                   {}
+func (s *detachedScreen) EnableFocus()                                    {}
+func (s *detachedScreen) DisableFocus()                                   {}
+func (s *detachedScreen) Colors() int                                     { return 256 }
+func (s *detachedScreen) Show()                                           {}
+func (s *detachedScreen) Sync()                                           {}
+func (s *detachedScreen) CharacterSet() string                            { return "UTF-8" }
+func (s *detachedScreen) RegisterRuneFallback(rune, string)               {}
+func (s *detachedScreen) UnregisterRuneFallback(rune)                     {}
+func (s *detachedScreen) Resize(int, int, int, int)                       {}
+func (s *detachedScreen) Suspend() error                                  { return nil }
+func (s *detachedScreen) Resume() error                                   { return nil }
+func (s *detachedScreen) Beep() error                                     { return nil }
+func (s *detachedScreen) SetSize(w, h int) {
+	if w > 0 && h > 0 {
+		s.w, s.h = w, h
+	}
+}
+func (s *detachedScreen) LockRegion(int, int, int, int, bool)  {}
+func (s *detachedScreen) Tty() (tcell.Tty, bool)               { return nil, false }
+func (s *detachedScreen) SetTitle(string)                      {}
+func (s *detachedScreen) SetClipboard([]byte)                  {}
+func (s *detachedScreen) GetClipboard()                        {}
+func (s *detachedScreen) HasClipboard() bool                   { return false }
+func (s *detachedScreen) ShowNotification(string, string)      {}
+func (s *detachedScreen) KeyboardProtocol() tcell.KeyProtocol  { return tcell.LegacyKeyboard }
+func (s *detachedScreen) Terminal() (string, string)           { return "detached", "" }

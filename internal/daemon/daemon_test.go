@@ -1,0 +1,481 @@
+package daemon
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/tty"
+)
+
+func TestFrameRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, FrameStdin, []byte("hello world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&buf, FrameClientBye, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteJSONFrame(&buf, FrameResize, ResizePayload{Width: 120, Height: 40}); err != nil {
+		t.Fatal(err)
+	}
+
+	typ, data, err := ReadFrame(&buf)
+	if err != nil || typ != FrameStdin || string(data) != "hello world" {
+		t.Fatalf("got (%d, %q, %v)", typ, data, err)
+	}
+	typ, data, err = ReadFrame(&buf)
+	if err != nil || typ != FrameClientBye || len(data) != 0 {
+		t.Fatalf("got (%d, %v, %v)", typ, data, err)
+	}
+	typ, data, err = ReadFrame(&buf)
+	if err != nil || typ != FrameResize {
+		t.Fatalf("got (%d, %v)", typ, err)
+	}
+	var rp ResizePayload
+	if err := DecodeJSONFrame(data, &rp); err != nil || rp.Width != 120 || rp.Height != 40 {
+		t.Fatalf("unexpected resize payload: %+v err=%v", rp, err)
+	}
+}
+
+func TestFindBestMatchAndPrefixSafety(t *testing.T) {
+	base := CanonicalPath(t.TempDir())
+	repo := filepath.Join(base, "repo")
+	repo2 := filepath.Join(base, "repo2")
+	sub := filepath.Join(repo, "services", "api")
+	deep := filepath.Join(sub, "cmd")
+	for _, d := range []string{repo, repo2, deep} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if IsPathWithin(repo, repo2) {
+		t.Fatalf("sibling prefix %s must not match %s", repo2, repo)
+	}
+	if !IsPathWithin(repo, deep) {
+		t.Fatalf("expected %s within %s", deep, repo)
+	}
+
+	t1 := time.Now().Add(-2 * time.Minute)
+	t2 := time.Now().Add(-1 * time.Minute)
+	entries := []Info{
+		{ID: "parent", Root: base, StartedAt: t1, ProtocolVersion: ProtocolVersion},
+		{ID: "repo", Root: repo, StartedAt: t1, ProtocolVersion: ProtocolVersion},
+		{ID: "sub-old", Root: sub, StartedAt: t1, LastAttachedAt: t1, ProtocolVersion: ProtocolVersion},
+		{ID: "sub-new", Root: sub, StartedAt: t1, LastAttachedAt: t2, ProtocolVersion: ProtocolVersion},
+	}
+
+	// Nearest ancestor wins, and among equal roots the most recently attached wins.
+	best, ok := FindBestMatch(entries, deep)
+	if !ok || best.ID != "sub-new" {
+		t.Fatalf("expected sub-new for %s, got %+v ok=%v", deep, best, ok)
+	}
+
+	// Inside repo2 should fall back to base, not repo.
+	best, ok = FindBestMatch(entries, repo2)
+	if !ok || best.ID != "parent" {
+		t.Fatalf("expected parent for %s, got %+v ok=%v", repo2, best, ok)
+	}
+
+	// Unrelated directory matches nothing.
+	other := CanonicalPath(t.TempDir())
+	if _, ok := FindBestMatch(entries, other); ok {
+		t.Fatalf("expected no match for unrelated dir %s", other)
+	}
+}
+
+func TestRuntimeDirLengthAndIsolation(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	t.Setenv("SUNBOOK_DAEMON_DIR", "")
+	dirA, err := RuntimeDir("/some/very/long/path/to/configA/sunbook/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirB, err := RuntimeDir("/some/very/long/path/to/configB/sunbook/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dirA)
+		_ = os.RemoveAll(dirB)
+	})
+	if dirA == dirB {
+		t.Fatalf("expected distinct runtime dirs for distinct configs, both %s", dirA)
+	}
+	sampleSock := filepath.Join(dirA, "12345678.sock")
+	if len(sampleSock) >= 100 {
+		t.Fatalf("socket path too long for unix sun_path: %d (%s)", len(sampleSock), sampleSock)
+	}
+}
+
+func TestWithRegistryLockSerializesCallers(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	dir := t.TempDir()
+	var active atomic.Int32
+	var overlap atomic.Bool
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := WithRegistryLock(dir, func() error {
+				if active.Add(1) > 1 {
+					overlap.Store(true)
+				}
+				time.Sleep(15 * time.Millisecond)
+				active.Add(-1)
+				return nil
+			})
+			if err != nil {
+				t.Errorf("lock error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if overlap.Load() {
+		t.Fatal("expected WithRegistryLock to serialize callers")
+	}
+}
+
+func TestRemoteTtyDrainPreservesTeardownOutputOrder(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+
+	rt := NewRemoteTty(serverConn, tty.WindowSize{Width: 100, Height: 30})
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Collect all frames received on client side in exact wire order.
+	type frame struct {
+		typ     byte
+		payload []byte
+	}
+	var got []frame
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			typ, payload, err := ReadFrame(clientConn)
+			if err != nil {
+				return
+			}
+			got = append(got, frame{typ: typ, payload: payload})
+		}
+	}()
+
+	// Send input + resize from client.
+	if err := WriteFrame(clientConn, FrameStdin, []byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	resizeCh := make(chan bool, 1)
+	rt.NotifyResize(resizeCh)
+	if err := WriteJSONFrame(clientConn, FrameResize, ResizePayload{Width: 120, Height: 40}); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 8)
+	n, err := rt.Read(buf)
+	if err != nil || string(buf[:n]) != "abc" {
+		t.Fatalf("expected abc, got %q err=%v", buf[:n], err)
+	}
+	select {
+	case <-resizeCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for resize notification")
+	}
+	if ws, _ := rt.WindowSize(); ws.Width != 120 || ws.Height != 40 {
+		t.Fatalf("unexpected window size: %+v", ws)
+	}
+
+	// Simulate tcell disengage order: Drain -> Read unblocks -> Write exitCA -> Stop -> Close.
+	readUnblocked := make(chan error, 1)
+	go func() {
+		_, rerr := rt.Read(buf)
+		readUnblocked <- rerr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	if err := rt.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rerr := <-readUnblocked:
+		if rerr != io.EOF {
+			t.Fatalf("expected EOF after Drain, got %v", rerr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Read did not unblock on Drain")
+	}
+
+	// Teardown escapes written AFTER Drain must still reach the client before FrameDetach.
+	rt.SetDetachNotice(DetachBackground, "kept running", 0)
+	if _, err := rt.Write([]byte("\x1b[?1049l")); err != nil {
+		t.Fatalf("Write after Drain failed: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	<-done
+
+	if len(got) != 2 {
+		t.Fatalf("expected 2 frames (stdout then detach), got %d: %+v", len(got), got)
+	}
+	if got[0].typ != FrameStdout || string(got[0].payload) != "\x1b[?1049l" {
+		t.Fatalf("unexpected first frame: %+v", got[0])
+	}
+	if got[1].typ != FrameDetach {
+		t.Fatalf("expected FrameDetach second, got type %d", got[1].typ)
+	}
+	var notice DetachPayload
+	if err := DecodeJSONFrame(got[1].payload, &notice); err != nil {
+		t.Fatal(err)
+	}
+	if notice.Reason != DetachBackground || notice.Message != "kept running" {
+		t.Fatalf("unexpected detach notice: %+v", notice)
+	}
+}
+
+type fakeLocalTty struct {
+	mu       sync.Mutex
+	ws       tty.WindowSize
+	resizeCh chan<- bool
+	inCh     chan []byte
+	drainCh  chan struct{}
+	drainOne sync.Once
+	outBuf   bytes.Buffer
+	started  bool
+	stopped  bool
+	closed   bool
+}
+
+func newFakeLocalTty(w, h int) *fakeLocalTty {
+	return &fakeLocalTty{
+		ws:      tty.WindowSize{Width: w, Height: h},
+		inCh:    make(chan []byte, 16),
+		drainCh: make(chan struct{}),
+	}
+}
+
+func (f *fakeLocalTty) Start() error {
+	f.mu.Lock()
+	f.started = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeLocalTty) Drain() error {
+	f.drainOne.Do(func() { close(f.drainCh) })
+	return nil
+}
+
+func (f *fakeLocalTty) Stop() error {
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeLocalTty) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeLocalTty) Read(p []byte) (int, error) {
+	select {
+	case <-f.drainCh:
+		return 0, io.EOF
+	case chunk := <-f.inCh:
+		return copy(p, chunk), nil
+	}
+}
+
+func (f *fakeLocalTty) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.outBuf.Write(p)
+}
+
+func (f *fakeLocalTty) NotifyResize(ch chan<- bool) {
+	f.mu.Lock()
+	f.resizeCh = ch
+	f.mu.Unlock()
+}
+
+func (f *fakeLocalTty) WindowSize() (tty.WindowSize, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ws, nil
+}
+
+func (f *fakeLocalTty) Output() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.outBuf.String()
+}
+
+func shortTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "sb-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestServerAttachDetachPingAndCleanup(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("TCELL_NEGOTIATE", "disable")
+	t.Setenv("TCELL_KEYBOARD_PROTOCOL", "legacy")
+
+	dir := shortTestDir(t)
+	root := CanonicalPath(t.TempDir())
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop a stale dead-PID entry to verify ListInDir cleans it up.
+	staleSock := filepath.Join(dir, "dead0001.sock")
+	staleMeta := filepath.Join(dir, "dead0001.json")
+	_ = os.WriteFile(staleSock, nil, 0600)
+	_ = WriteMetadata(staleMeta, Metadata{
+		ProtocolVersion: ProtocolVersion,
+		ID:              "dead0001",
+		PID:             99999999,
+		Root:            root,
+		SocketPath:      staleSock,
+	})
+
+	sockPath := filepath.Join(dir, "live0001.sock")
+	metaPath := filepath.Join(dir, "live0001.json")
+	srv, err := NewServer("live0001", sockPath, metaPath, filepath.Join(root, "config.json"), "test", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Start(5 * time.Second)
+	defer srv.Close()
+
+	srv.UpdateState(StateSnapshot{Root: root, OpenDocs: 2, DirtyDocs: 1, Terminals: 1})
+
+	list, err := ListInDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != "live0001" || list[0].OpenDocs != 2 || list[0].Terminals != 1 {
+		t.Fatalf("unexpected daemon list: %+v", list)
+	}
+	if _, err := os.Stat(staleMeta); !os.IsNotExist(err) {
+		t.Fatalf("expected stale metadata to be cleaned up, err=%v", err)
+	}
+
+	// Attach a fake client targeting subdirectory `sub`.
+	localTty := newFakeLocalTty(90, 28)
+	type attachRes struct {
+		notice DetachPayload
+		err    error
+	}
+	done := make(chan attachRes, 1)
+	go func() {
+		notice, err := Attach(sockPath, sub, "", localTty)
+		done <- attachRes{notice: notice, err: err}
+	}()
+
+	var ac AttachConnection
+	select {
+	case ac = <-srv.AttachCh():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server attach")
+	}
+	if ac.TargetDir != sub {
+		t.Fatalf("expected TargetDir %s, got %s", sub, ac.TargetDir)
+	}
+	w, h := ac.Screen.Size()
+	if w != 90 || h != 28 {
+		t.Fatalf("expected screen 90x28, got %dx%d", w, h)
+	}
+
+	// Deliver a keystroke from client to daemon's tcell.Screen.
+	localTty.inCh <- []byte("x")
+	gotKey := false
+	deadline := time.After(2 * time.Second)
+	for !gotKey {
+		select {
+		case ev := <-ac.Screen.EventQ():
+			if ke, ok := ev.(*tcell.EventKey); ok && ke.Str() == "x" {
+				gotKey = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for keystroke 'x' on remote screen")
+		}
+	}
+
+	// Detach cleanly to background.
+	ac.RemoteTTY.SetDetachNotice(DetachBackground, "kept in background", 0)
+	ac.Screen.Fini()
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("client Attach error: %v", res.err)
+		}
+		if res.notice.Reason != DetachBackground || !strings.Contains(res.notice.Message, "kept in background") {
+			t.Fatalf("unexpected detach notice: %+v", res.notice)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("client did not exit after detach")
+	}
+	if !localTty.stopped || !localTty.closed {
+		t.Fatalf("expected local tty stopped & closed, got stopped=%v closed=%v", localTty.stopped, localTty.closed)
+	}
+	if !strings.Contains(localTty.Output(), "\x1b[?1049l") {
+		t.Fatalf("expected client output to include alt-screen exit escape sequence")
+	}
+
+	// Shutdown RPC should trigger server ShutdownCh.
+	if err := RequestShutdown(sockPath, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+	case <-time.After(time.Second):
+		t.Fatal("expected ShutdownCh to close after RequestShutdown")
+	}
+}
+
+func TestServerInitialAttachWatchdog(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	dir := shortTestDir(t)
+	srv, err := NewServer("wd000001", filepath.Join(dir, "wd000001.sock"), filepath.Join(dir, "wd000001.json"), filepath.Join(dir, "cfg.json"), "test", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Start(80 * time.Millisecond)
+	defer srv.Close()
+
+	select {
+	case <-srv.ShutdownCh():
+	case <-time.After(time.Second):
+		t.Fatal("expected watchdog to trigger shutdown when no client ever attaches")
+	}
+}

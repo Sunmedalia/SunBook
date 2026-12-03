@@ -84,8 +84,15 @@ func (a *App) scanTree() {
 			if seq != a.treeSeq || root != a.root {
 				return
 			}
+			if a.treeRevealPath != "" {
+				a.treePath = a.treeRevealPath
+			}
 			a.treeAll = entries
 			a.applyTreeFilter()
+			if a.treeRevealPath != "" {
+				a.scrollTreeToSelected()
+				a.treeRevealPath = ""
+			}
 			if truncated {
 				a.notify("Explorer limited to 10000 entries; use Quick Open to find other files")
 			}
