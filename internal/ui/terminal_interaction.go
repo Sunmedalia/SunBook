@@ -329,9 +329,10 @@ func (a *App) copyTerminalSelection() bool {
 		a.clearTerminalSelection(tab)
 		return false
 	}
-	a.writeClipboard(selected, false)
+	// Only offer Paste once the write has landed, so an immediate click cannot
+	// read the previous clipboard contents.
+	a.writeClipboardThen(selected, false, func() { a.termPasteReady = true })
 	a.clearTerminalSelection(tab)
-	a.termPasteReady = true
 	return true
 }
 

@@ -944,7 +944,7 @@ func (a *App) drawPanel() {
 			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, minLeft)
 		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
 			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, minLeft)
-		} else if a.termPasteReady {
+		} else if a.termPasteReady && a.termFind == nil {
 			action("Paste", "terminal.paste", "Paste clipboard into terminal (Ctrl+Shift+V)", true, minLeft)
 		}
 	}

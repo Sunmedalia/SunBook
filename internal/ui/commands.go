@@ -497,6 +497,12 @@ func (a *App) saveAll() {
 	next(0)
 }
 func (a *App) writeClipboard(s string, cut bool) {
+	a.writeClipboardThen(s, cut, nil)
+}
+
+// writeClipboardThen runs done on the UI loop once the clipboard write has
+// finished, whichever path (system, OSC 52 or internal) it ended up using.
+func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 	a.clipboard.SetInternal(s)
 	oscSent := false
 	if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
@@ -506,6 +512,9 @@ func (a *App) writeClipboard(s string, cut bool) {
 	go func() {
 		ok := a.clipboard.Write(s)
 		a.post(func() {
+			if done != nil {
+				done()
+			}
 			sent := oscSent
 			if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
 				a.screen.SetClipboard([]byte(s))

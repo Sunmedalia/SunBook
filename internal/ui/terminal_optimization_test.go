@@ -758,6 +758,7 @@ func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 	a.draw()
 
 	findButton := func(id string) *button {
+		a.draw()
 		for i := range a.buttons {
 			if a.buttons[i].Command == id {
 				return &a.buttons[i]
@@ -769,18 +770,23 @@ func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 		t.Fatal("paste button shown before anything was copied")
 	}
 
-	a.term.Feed([]byte("\x1b[2J\x1b[Hcopy_me other"))
+	const marker = "pastemarker7f3q"
+	a.term.Feed([]byte("\x1b[2J\x1b[H" + marker + " other"))
 	a.draw()
 	r := a.panelRect
 	click(a, r.X+2, r.Y)
 	click(a, r.X+2, r.Y)
-	a.draw()
 	if findButton("terminal.copy") == nil || findButton("terminal.paste") != nil {
 		t.Fatal("expected Copy (not Paste) while a selection is active")
 	}
+	a.message = ""
 	a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	// The clipboard write is asynchronous: Paste must not be offered until it
+	// has completed, or an immediate click could read the previous contents.
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown before the clipboard write completed")
+	}
 	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
-	a.draw()
 	b := findButton("terminal.paste")
 	if b == nil {
 		t.Fatal("paste button missing after copy")
@@ -789,24 +795,35 @@ func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 		t.Fatalf("paste button not in the panel's top-right header: %+v panel=%+v", b.rect, a.panelRect)
 	}
 
+	// While terminal Find is open, paste would go into the search query, so the
+	// button is hidden.
+	a.openTerminalFind()
+	if findButton("terminal.paste") != nil {
+		t.Fatal("paste button shown while terminal Find is open")
+	}
+	a.closeTerminalFind()
+
+	// Clicking Paste must deliver the copied text to the shell, which echoes it.
+	a.term.Feed([]byte("\x1b[2J\x1b[H"))
+	if strings.Contains(a.term.VT.String(), marker) {
+		t.Fatal("screen still shows the marker before pasting")
+	}
+	b = findButton("terminal.paste")
+	if b == nil {
+		t.Fatal("paste button missing after closing Find")
+	}
 	a.message = ""
 	a.focus = "editor"
 	click(a, b.rect.X+1, b.rect.Y)
 	if a.focus != "terminal" {
 		t.Fatalf("clicking paste did not focus terminal: %q", a.focus)
 	}
-	for deadline := time.After(300 * time.Millisecond); ; {
-		select {
-		case update := <-a.updates:
-			update()
-			continue
-		case <-deadline:
+	waitUpdates(t, a, func() bool {
+		if strings.Contains(a.message, "cancelled") {
+			t.Fatalf("paste was cancelled: %q", a.message)
 		}
-		break
-	}
-	if strings.Contains(a.message, "cancelled") {
-		t.Fatalf("paste was cancelled: %q", a.message)
-	}
+		return strings.Contains(a.term.VT.String(), marker)
+	})
 }
 
 func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
