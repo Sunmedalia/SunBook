@@ -134,6 +134,7 @@ func (a *App) savePluginSetting(manifest plugin.Manifest, key string, value any)
 		}
 	}
 	a.cfg.PluginSettings = all
+	a.refreshPluginStatusBarsFor(manifest.ID)
 	return nil
 }
 

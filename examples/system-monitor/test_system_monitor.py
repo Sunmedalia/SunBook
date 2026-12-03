@@ -1,0 +1,295 @@
+"""Unit tests for System Monitor metrics collection, formatting, and plugin RPC."""
+
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+import main
+import metrics
+from sunbook_plugin import PluginError
+
+
+SAMPLE_SNAPSHOT = {
+    "timestamp": "2026-12-03 10:30:00",
+    "platform": "Darwin 25.0.0 (arm64)",
+    "cpu": {
+        "percent": 24.6,
+        "userPercent": 17.2,
+        "systemPercent": 7.4,
+        "idlePercent": 75.4,
+        "logicalCores": 10,
+        "physicalCores": 10,
+        "model": "Mac16,10",
+        "loadAvg": (2.15, 1.98, 1.75),
+        "estimated": False,
+        "perCore": [
+            {"core": 0, "percent": 35.0, "userPercent": 25.0, "systemPercent": 10.0, "idlePercent": 65.0},
+            {"core": 1, "percent": 14.2, "userPercent": 9.4, "systemPercent": 4.8, "idlePercent": 85.8},
+        ],
+    },
+    "memory": {
+        "totalBytes": 16 * 1024**3,
+        "usedBytes": int(10.4 * 1024**3),
+        "availableBytes": int(5.6 * 1024**3),
+        "percent": 65.0,
+        "appBytes": int(5.2 * 1024**3),
+        "wiredBytes": int(2.4 * 1024**3),
+        "compressedBytes": int(2.8 * 1024**3),
+        "cachedBytes": int(3.1 * 1024**3),
+        "swapTotalBytes": 0,
+        "swapUsedBytes": 0,
+        "source": "mach",
+    },
+    "disks": [
+        {
+            "path": "/",
+            "totalBytes": 250 * 1024**3,
+            "usedBytes": 180 * 1024**3,
+            "availableBytes": 70 * 1024**3,
+            "percent": 72.0,
+        },
+        {
+            "path": "/Volumes/Data",
+            "totalBytes": 500 * 1024**3,
+            "usedBytes": 100 * 1024**3,
+            "availableBytes": 400 * 1024**3,
+            "percent": 20.0,
+        },
+    ],
+}
+
+
+class FakeCollector:
+    def __init__(self, snapshots):
+        self.snapshots = list(snapshots)
+        self.calls = []
+
+    def collect(self, disk_paths=None):
+        self.calls.append(disk_paths)
+        idx = min(len(self.calls) - 1, len(self.snapshots) - 1)
+        return self.snapshots[idx]
+
+
+class MetricsParsingTests(unittest.TestCase):
+    def test_darwin_cpu_delta_and_uint32_wrap(self):
+        prev = [(0xFFFFFFF0, 100, 1000, 0), (500, 200, 1000, 0)]
+        cur = [(0x00000010, 110, 1058, 0), (540, 210, 1050, 0)]
+        # Core 0: du=32, ds=10, di=58 -> total=100, busy=42%
+        # Core 1: du=40, ds=10, di=50 -> total=100, busy=50%
+        got = metrics.compute_darwin_cpu_delta(prev, cur)
+        self.assertEqual(got["percent"], 46.0)
+        self.assertEqual(got["userPercent"], 36.0)
+        self.assertEqual(got["systemPercent"], 10.0)
+        self.assertEqual(got["idlePercent"], 54.0)
+        self.assertEqual(got["perCore"][0]["percent"], 42.0)
+        self.assertEqual(got["perCore"][1]["percent"], 50.0)
+
+    def test_linux_proc_stat_parsing_and_delta(self):
+        t1 = (
+            "cpu  1000 100 300 4000 200 10 20 0\n"
+            "cpu0 500 50 150 2000 100 5 10 0\n"
+            "cpu1 500 50 150 2000 100 5 10 0\n"
+        )
+        t2 = (
+            "cpu  1060 100 320 4120 200 10 20 0\n"
+            "cpu0 540 50 160 2050 100 5 10 0\n"
+            "cpu1 520 50 160 2070 100 5 10 0\n"
+        )
+        got = metrics.compute_linux_cpu_delta(metrics.parse_proc_stat(t1), metrics.parse_proc_stat(t2))
+        self.assertEqual(got["percent"], 40.0)
+        self.assertEqual(got["perCore"][0]["percent"], 50.0)
+        self.assertEqual(got["perCore"][1]["percent"], 30.0)
+
+    def test_vm_stat_and_proc_meminfo_parsers(self):
+        vm_out = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free: 1000.\n"
+            "Pages wired down: 2000.\n"
+            "Pages purgeable: 500.\n"
+            "File-backed pages: 1500.\n"
+            "Anonymous pages: 5500.\n"
+            "Pages occupied by compressor: 1000.\n"
+        )
+        # Used = ((5500-500) + 2000 + 1000) * 16384 = 8000 * 16384
+        total = 16000 * 16384
+        mem = metrics.parse_vm_stat(vm_out, total)
+        self.assertEqual(mem["percent"], 50.0)
+        self.assertEqual(mem["appBytes"], 5000 * 16384)
+        self.assertEqual(mem["wiredBytes"], 2000 * 16384)
+        self.assertEqual(mem["compressedBytes"], 1000 * 16384)
+        self.assertEqual(mem["cachedBytes"], 2000 * 16384)
+
+        proc_mem = (
+            "MemTotal:       16000000 kB\n"
+            "MemFree:         2000000 kB\n"
+            "MemAvailable:    6000000 kB\n"
+            "Buffers:          500000 kB\n"
+            "Cached:          3500000 kB\n"
+            "SwapTotal:       2000000 kB\n"
+            "SwapFree:        1500000 kB\n"
+        )
+        lmem = metrics.parse_proc_meminfo(proc_mem)
+        self.assertEqual(lmem["percent"], 62.5)
+        self.assertEqual(lmem["swapTotalBytes"], 2000000 * 1024)
+        self.assertEqual(lmem["swapUsedBytes"], 500000 * 1024)
+
+    def test_mount_parsers_filter_virtual_and_system_mounts(self):
+        df_out = (
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "/dev/disk3s1s1 239362496 13320000 33120000 29% /\n"
+            "devfs 230 230 0 100% /dev\n"
+            "/dev/disk3s5 239362496 175600000 33120000 85% /System/Volumes/Data\n"
+            "map auto_home 0 0 0 100% /System/Volumes/Data/home\n"
+            "/dev/disk7s1 488278872 100800000 386800000 21% /Volumes/l\n"
+            "/dev/disk9s1 632072 624000 4400 99% /Volumes/My Disk\n"
+        )
+        self.assertEqual(metrics.parse_df_mounts_darwin(df_out), ["/", "/Volumes/l", "/Volumes/My Disk"])
+
+        mounts_out = (
+            "proc /proc proc rw 0 0\n"
+            "tmpfs /run tmpfs rw 0 0\n"
+            "/dev/nvme0n1p2 / ext4 rw 0 0\n"
+            "/dev/sda1 /mnt/my\\040drive ext4 rw 0 0\n"
+            "overlay /var/lib/docker/overlay2 overlay rw 0 0\n"
+        )
+        self.assertEqual(metrics.parse_linux_mounts(mounts_out), ["/", "/mnt/my drive"])
+
+    def test_real_host_collection_returns_valid_metrics(self):
+        collector = metrics.MetricsCollector(initial_sample_delay=0.05)
+        snap = collector.collect()
+        self.assertIsNotNone(snap["cpu"]["percent"])
+        self.assertGreaterEqual(snap["cpu"]["percent"], 0.0)
+        self.assertLessEqual(snap["cpu"]["percent"], 100.0)
+        self.assertIsNotNone(snap["memory"]["percent"])
+        self.assertGreater(snap["memory"]["totalBytes"], 0)
+        self.assertTrue(len(snap["disks"]) >= 1)
+        self.assertIsNotNone(snap["disks"][0]["percent"])
+
+
+class SystemMonitorPluginTests(unittest.TestCase):
+    def _init_plugin(self, snapshots=None, clock=None, capabilities=None):
+        collector = FakeCollector(snapshots or [SAMPLE_SNAPSHOT])
+        plugin, app = main.create_plugin(collector=collector, clock=clock)
+        caps = ["commands", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "statusbar.v1"]
+        if capabilities is not None:
+            caps = capabilities
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": caps})
+        return plugin, app, collector
+
+    def test_status_bar_formats_and_threshold_tones(self):
+        plugin, _, _ = self._init_plugin()
+        res = plugin.dispatch("execute", {"command": "status-bar"})
+        sb = res["statusBar"]
+        self.assertEqual(sb["text"], "CPU 25% · MEM 65% · DISK 72%")
+        self.assertEqual(sb["shortText"], "C:25% M:65% D:72%")
+        self.assertEqual(sb["tone"], "normal")
+        self.assertEqual(sb["intervalSeconds"], 2)
+        self.assertIn("Click for dashboard", sb["tooltip"])
+
+        # Warning threshold hit on disk (72% >= 70%)
+        res_warn = plugin.dispatch("execute", {
+            "command": "status-bar",
+            "settings": {"warn-threshold": 70, "crit-threshold": 90, "status-format": "compact", "refresh-interval": 5},
+        })
+        self.assertEqual(res_warn["statusBar"]["text"], "C:25% M:65% D:72%")
+        self.assertEqual(res_warn["statusBar"]["tone"], "warning")
+        self.assertEqual(res_warn["statusBar"]["intervalSeconds"], 5)
+
+        # cpu-mem format excludes disk from tone check
+        res_cm = plugin.dispatch("execute", {
+            "command": "status-bar",
+            "settings": {"warn-threshold": 70, "crit-threshold": 90, "status-format": "cpu-mem"},
+        })
+        self.assertEqual(res_cm["statusBar"]["text"], "CPU 25% · MEM 65%")
+        self.assertEqual(res_cm["statusBar"]["tone"], "normal")
+
+        # Critical tone
+        high = dict(SAMPLE_SNAPSHOT, cpu=dict(SAMPLE_SNAPSHOT["cpu"], percent=93.4))
+        plugin2, _, _ = self._init_plugin(snapshots=[high])
+        res_crit = plugin2.dispatch("execute", {"command": "status-bar"})
+        self.assertEqual(res_crit["statusBar"]["tone"], "danger")
+
+    def test_dashboard_and_snapshot_output(self):
+        plugin, _, _ = self._init_plugin()
+        dash = plugin.dispatch("execute", {"command": "dashboard"})
+        self.assertEqual(dash["preview"]["mode"], "static")
+        md = dash["preview"]["text"]
+        self.assertIn("# System Monitor", md)
+        self.assertIn("## Overview", md)
+        self.assertIn("CPU 0", md)
+        self.assertIn("App Memory", md)
+        self.assertIn("/Volumes/Data", md)
+        self.assertEqual(dash["statusBar"]["text"], "CPU 25% · MEM 65% · DISK 72%")
+
+        # Per-core disabled
+        dash_no_core = plugin.dispatch("execute", {"command": "dashboard", "settings": {"show-per-core": "no"}})
+        self.assertNotIn("| CPU 0 |", dash_no_core["preview"]["text"])
+
+        snap = plugin.dispatch("execute", {"command": "snapshot"})
+        self.assertIn("CPU:", snap["body"])
+        self.assertIn("Memory:", snap["body"])
+        self.assertIn("/Volumes/Data", snap["body"])
+
+    def test_live_dashboard_polls_and_pauses_before_host_deadline(self):
+        now = [100.0]
+        plugin, _, collector = self._init_plugin(clock=lambda: now[0])
+
+        r1 = plugin.dispatch("execute", {"command": "live-dashboard", "settings": {"refresh-interval": 2, "live-duration": 10}})
+        self.assertTrue(r1["pending"])
+        self.assertEqual(len(collector.calls), 1)
+
+        # Within refresh-interval (0.5s later): returns cached snapshot without re-sampling
+        now[0] = 100.5
+        r2 = plugin.dispatch("execute", {"command": "live-dashboard", "settings": {"refresh-interval": 2, "live-duration": 10}})
+        self.assertTrue(r2["pending"])
+        self.assertEqual(len(collector.calls), 1)
+
+        # After refresh-interval (2.5s later): samples fresh snapshot
+        now[0] = 102.5
+        r3 = plugin.dispatch("execute", {"command": "live-dashboard", "settings": {"refresh-interval": 2, "live-duration": 10}})
+        self.assertTrue(r3["pending"])
+        self.assertEqual(len(collector.calls), 2)
+
+        # Reached live-duration (10s): stops cleanly with pending=False
+        now[0] = 110.1
+        r4 = plugin.dispatch("execute", {"command": "live-dashboard", "settings": {"refresh-interval": 2, "live-duration": 10}})
+        self.assertFalse(r4["pending"])
+        self.assertIn("Live watch paused", r4["preview"]["text"])
+
+    def test_invalid_settings_and_missing_capabilities_keep_ping_alive(self):
+        plugin, _, _ = self._init_plugin(capabilities=["commands"])
+        # Without preview.markdown.static / statusbar.v1, dashboard falls back to body modal cleanly.
+        res = plugin.dispatch("execute", {"command": "dashboard"})
+        self.assertIn("body", res)
+        self.assertNotIn("preview", res)
+        self.assertNotIn("statusBar", res)
+
+        with self.assertRaises(PluginError):
+            plugin.dispatch("execute", {"command": "status-bar", "settings": {"status-format": "bogus"}})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
+    def test_custom_disk_path_error_handling(self):
+        disks = metrics.read_disks(["/nonexistent-sunbook-mount-path-xyz"])
+        self.assertEqual(len(disks), 1)
+        self.assertIn("error", disks[0])
+        self.assertIsNone(disks[0]["percent"])
+
+    def test_linux_sandbox_fallback_when_proc_stat_blocked(self):
+        collector = metrics.MetricsCollector(initial_sample_delay=0.0)
+        with patch.object(metrics.sys, "platform", "linux"), \
+             patch("builtins.open", side_effect=PermissionError("Landlock denied")), \
+             patch.object(metrics.os, "getloadavg", return_value=(2.0, 1.5, 1.0)), \
+             patch.object(metrics.os, "cpu_count", return_value=4):
+            cpu = collector._collect_cpu()
+        self.assertTrue(cpu["estimated"])
+        self.assertEqual(cpu["percent"], 50.0)
+        self.assertIn("restricted", cpu["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

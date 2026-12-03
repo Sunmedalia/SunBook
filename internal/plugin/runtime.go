@@ -51,6 +51,8 @@ type runtime struct {
 	failures []time.Time
 }
 
+var ErrPluginBusy = errors.New("plugin is busy")
+
 var retryDelays = []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second}
 
 func newRuntime(parent context.Context, entry Entry, changed func()) *runtime {
@@ -93,6 +95,38 @@ func (r *runtime) invoke(ctx context.Context, inv Invocation) (Result, error) {
 	case r.jobs <- job:
 	default:
 		return Result{}, errors.New("plugin command queue is full")
+	}
+	select {
+	case got := <-job.result:
+		return got.result, got.err
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case <-r.ctx.Done():
+		return Result{}, errors.New("plugin stopped")
+	}
+}
+func (r *runtime) invokeStatusBar(ctx context.Context, inv Invocation) (Result, error) {
+	state := r.snapshot().State
+	if state == Busy {
+		return Result{}, ErrPluginBusy
+	}
+	if state != Ready {
+		return Result{}, fmt.Errorf("plugin is %s", state)
+	}
+	inv.statusBarPoll = true
+	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
+	select {
+	case <-r.ctx.Done():
+		return Result{}, errors.New("plugin stopped")
+	default:
+	}
+	if len(r.jobs) > 0 {
+		return Result{}, ErrPluginBusy
+	}
+	select {
+	case r.jobs <- job:
+	default:
+		return Result{}, ErrPluginBusy
 	}
 	select {
 	case got := <-job.result:
@@ -161,7 +195,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -185,8 +219,13 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				job.result <- callResult{err: fmt.Errorf("plugin is %s", r.snapshot().State)}
 				continue
 			}
-			r.set(Busy, nil, p, time.Time{})
-			ctx, cancel := context.WithTimeout(job.ctx, 5*time.Second)
+			timeout := 5 * time.Second
+			if job.invocation.statusBarPoll {
+				timeout = 2 * time.Second
+			} else {
+				r.set(Busy, nil, p, time.Time{})
+			}
+			ctx, cancel := context.WithTimeout(job.ctx, timeout)
 			stop := context.AfterFunc(r.ctx, cancel)
 			var result Result
 			err := p.call(ctx, "execute", job.invocation, &result)
@@ -207,8 +246,16 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
 				err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
 			}
-			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
-				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews or terminal actions"}
+			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil) {
+				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, terminal or status bar actions"}
+			}
+			if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
+				err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews or terminal actions"}
+			}
+			if err == nil && result.StatusBar != nil {
+				if sbErr := validateStatusBarResult(result.StatusBar); sbErr != nil {
+					err = sbErr
+				}
 			}
 			if err == nil && result.Terminal != nil {
 				act := result.Terminal
@@ -226,7 +273,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 			var applicationError *RPCError
 			if err != nil && !errors.As(err, &applicationError) {
 				scheduleFault(err)
-			} else {
+			} else if !job.invocation.statusBarPoll {
 				r.set(Ready, nil, p, time.Time{})
 			}
 		case <-health.C:
@@ -253,4 +300,28 @@ func validAgentTerminalIDs(ids []int) bool {
 		}
 	}
 	return true
+}
+
+func validateStatusBarResult(sb *StatusBarResult) error {
+	if sb == nil {
+		return nil
+	}
+	if !validStatusBarText(sb.Text, 160, 64) {
+		return errors.New("invalid statusBar text; expected single-line UTF-8 up to 64 columns without control characters")
+	}
+	if sb.ShortText != "" && !validStatusBarText(sb.ShortText, 80, 32) {
+		return errors.New("invalid statusBar shortText; expected single-line UTF-8 up to 32 columns without control characters")
+	}
+	if sb.Tooltip != "" && !validStatusBarText(sb.Tooltip, 200, 200) {
+		return errors.New("invalid statusBar tooltip; expected single-line UTF-8 up to 200 bytes without control characters")
+	}
+	switch sb.Tone {
+	case "", "normal", "muted", "accent", "success", "warning", "danger":
+	default:
+		return errors.New("invalid statusBar tone")
+	}
+	if sb.IntervalSeconds < 0 || sb.IntervalSeconds > 300 {
+		return errors.New("invalid statusBar intervalSeconds; expected 1–300")
+	}
+	return nil
 }

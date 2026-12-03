@@ -164,6 +164,32 @@ func (m *Manager) Invoke(ctx context.Context, id string, inv Invocation) (Result
 	defer cancel()
 	return r.invoke(ctx, inv)
 }
+
+// InvokeStatusBar runs a declared status bar refresh command without document
+// or terminal payloads, using a shorter timeout and without queueing behind
+// active commands.
+func (m *Manager) InvokeStatusBar(ctx context.Context, id, command string, settings map[string]any) (Result, error) {
+	m.mu.Lock()
+	p := m.plugins[id]
+	var r *runtime
+	if p != nil {
+		r = p.runtime
+	}
+	m.mu.Unlock()
+	if r == nil {
+		return Result{}, errors.New("plugin is not enabled or requires review")
+	}
+	if !r.entry.Manifest.IsStatusBarCommand(command) {
+		return Result{}, errors.New("status bar command is not declared")
+	}
+	values, err := r.entry.Manifest.ResolveSettings(settings)
+	if err != nil {
+		return Result{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return r.invokeStatusBar(ctx, Invocation{Command: command, Settings: values})
+}
 func (m *Manager) Restart(id string) error {
 	m.control.Lock()
 	defer m.control.Unlock()

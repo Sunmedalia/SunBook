@@ -30,6 +30,14 @@ func TestBuildLinuxSandboxPolicyBoundaries(t *testing.T) {
 	if slices.Contains(pol.ROFiles, "/etc/resolv.conf") {
 		t.Fatal("DNS config should not be added when network is disabled")
 	}
+	for _, procFile := range []string{"/proc/stat", "/proc/meminfo", "/proc/loadavg"} {
+		if !slices.Contains(pol.ROFiles, procFile) {
+			t.Fatalf("expected aggregate system metric file %s in ROFiles: %v", procFile, pol.ROFiles)
+		}
+	}
+	if slices.Contains(pol.RODirs, "/proc") {
+		t.Fatal("/proc root directory must never be exposed in RODirs")
+	}
 	encoded, err := pol.encode()
 	if err != nil {
 		t.Fatal(err)

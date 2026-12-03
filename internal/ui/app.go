@@ -125,6 +125,7 @@ type App struct {
 	pluginListSlots                                       int
 	pluginCommandHits                                     []pluginCommandHit
 	pluginCommandHover                                    string
+	pluginStatusBars                                      map[pluginStatusBarKey]*pluginStatusBarState
 	lastPluginResult                                      *pluginOutcome
 	markdownPreview                                       *pluginSplitPreview
 	pluginStoreCancel                                     context.CancelFunc
@@ -343,6 +344,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.searchOptions.Regex = true
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
 	a.overlays = newOverlayCompositor()
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
