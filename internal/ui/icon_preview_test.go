@@ -111,7 +111,7 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 	// 4. Action icons across nerd / unicode / ascii.
 	actionIDs := []struct{ id, label string }{
 		{"activity.explorer", "Explorer"}, {"activity.search", "Search"}, {"activity.git", "Git"},
-		{"activity.plugins", "Plugins"}, {"app.settings", "Settings"},
+		{"activity.plugins", "Plugins"}, {"activity.remote", "Remote"}, {"app.settings", "Settings"},
 		{"file.new", "New"}, {"file.newFolder", "New Folder"}, {"file.open", "Open"},
 		{"file.save", "Save"}, {"search.find", "Find"}, {"edit.undo", "Undo"}, {"edit.redo", "Redo"},
 		{"view.split", "Split"}, {"view.showTerminal", "Terminal"}, {"app.commands", "More"},

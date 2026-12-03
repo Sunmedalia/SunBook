@@ -1,0 +1,416 @@
+// Package server implements the headless remote SunBook server daemon launched
+// on remote SSH hosts (under ~/.sunbook-server/bin/<id>/sunbook --server).
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/workspace"
+)
+
+// Options configures a headless remote server instance.
+type Options struct {
+	SocketPath   string
+	TokenFile    string
+	Token        string // optional pre-set token (mainly for tests)
+	PIDFile      string
+	Version      string
+	BuildID      string
+	IdleTimeout  time.Duration
+	SkipEnvProbe bool
+}
+
+// Server owns the Unix socket listener and active remote client sessions.
+type Server struct {
+	opts   Options
+	token  string
+	local  *workspace.LocalBackend
+	ln     net.Listener
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu          sync.Mutex
+	activeConns int
+	idleTimer   *time.Timer
+	sessions    map[*clientSession]struct{}
+}
+
+// Start launches the server listening on opts.SocketPath in the background.
+// Call Wait() to block until shutdown or Close() to stop immediately.
+func Start(parent context.Context, opts Options) (*Server, error) {
+	if opts.SocketPath == "" {
+		return nil, errors.New("server socket path is required")
+	}
+	if !opts.SkipEnvProbe {
+		enrichLoginPATH()
+	}
+	if opts.Version == "" {
+		opts.Version = "dev"
+	}
+	if opts.BuildID == "" {
+		opts.BuildID = opts.Version
+	}
+
+	sockDir := filepath.Dir(opts.SocketPath)
+	if err := os.MkdirAll(sockDir, 0700); err != nil {
+		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	_ = os.Chmod(sockDir, 0700)
+
+	// Remove stale socket if no live server answers on it.
+	if _, err := os.Lstat(opts.SocketPath); err == nil {
+		if Ping(opts.SocketPath) == nil {
+			return nil, fmt.Errorf("another sunbook server is already running on %s", opts.SocketPath)
+		}
+		_ = os.Remove(opts.SocketPath)
+	}
+
+	token, err := prepareToken(opts.Token, opts.TokenFile)
+	if err != nil {
+		return nil, err
+	}
+
+	ln, err := net.Listen("unix", opts.SocketPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen unix %s: %w", opts.SocketPath, err)
+	}
+	_ = os.Chmod(opts.SocketPath, 0600)
+
+	if opts.PIDFile != "" {
+		_ = os.MkdirAll(filepath.Dir(opts.PIDFile), 0700)
+		_ = os.WriteFile(opts.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	s := &Server{
+		opts:     opts,
+		token:    token,
+		local:    workspace.NewLocalBackend(),
+		ln:       ln,
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		sessions: make(map[*clientSession]struct{}),
+	}
+
+	if opts.IdleTimeout > 0 {
+		s.mu.Lock()
+		s.idleTimer = time.AfterFunc(opts.IdleTimeout, func() {
+			s.mu.Lock()
+			idle := s.activeConns == 0
+			s.mu.Unlock()
+			if idle {
+				s.Close()
+			}
+		})
+		s.mu.Unlock()
+	}
+
+	go s.acceptLoop()
+	return s, nil
+}
+
+// Run starts the server and blocks until SIGINT/SIGTERM, idle timeout, or RPC shutdown.
+func Run(opts Options) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	srv, err := Start(ctx, opts)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		srv.Close()
+	case <-srv.Done():
+	}
+	return nil
+}
+
+// Token returns the active authentication token for this server.
+func (s *Server) Token() string { return s.token }
+
+// SocketPath returns the listening Unix socket path.
+func (s *Server) SocketPath() string { return s.opts.SocketPath }
+
+// Done is closed once the server has stopped and cleaned up its socket.
+func (s *Server) Done() <-chan struct{} { return s.done }
+
+// Close gracefully stops the listener, all client sessions, and cleans up files.
+func (s *Server) Close() {
+	s.cancel()
+	_ = s.ln.Close()
+	s.mu.Lock()
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	sessions := make([]*clientSession, 0, len(s.sessions))
+	for cs := range s.sessions {
+		sessions = append(sessions, cs)
+	}
+	s.mu.Unlock()
+	for _, cs := range sessions {
+		cs.close()
+	}
+	<-s.done
+}
+
+func (s *Server) acceptLoop() {
+	defer func() {
+		_ = s.ln.Close()
+		_ = os.Remove(s.opts.SocketPath)
+		if s.opts.PIDFile != "" {
+			_ = os.Remove(s.opts.PIDFile)
+		}
+		if s.opts.TokenFile != "" {
+			_ = os.Remove(s.opts.TokenFile)
+		}
+		close(s.done)
+	}()
+
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			if s.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		go s.serveConn(conn)
+	}
+}
+
+func (s *Server) serveConn(conn net.Conn) {
+	muxSess := mux.NewServer(conn)
+	cs := newClientSession(s, muxSess)
+
+	s.mu.Lock()
+	s.sessions[cs] = struct{}{}
+	s.activeConns++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	s.mu.Unlock()
+
+	defer func() {
+		cs.close()
+		s.mu.Lock()
+		delete(s.sessions, cs)
+		s.activeConns--
+		if s.activeConns == 0 && s.opts.IdleTimeout > 0 && s.ctx.Err() == nil {
+			if s.idleTimer != nil {
+				s.idleTimer.Reset(s.opts.IdleTimeout)
+			}
+		}
+		s.mu.Unlock()
+	}()
+
+	rpcStream := jsonrpc2.NewBufferedStream(muxSess.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
+	rpcConn := jsonrpc2.NewConn(cs.ctx, rpcStream, jsonrpc2.AsyncHandler(cs), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	cs.setRPCConn(rpcConn)
+
+	select {
+	case <-rpcConn.DisconnectNotify():
+	case <-muxSess.Done():
+	case <-s.ctx.Done():
+	}
+}
+
+func prepareToken(explicit, tokenFile string) (string, error) {
+	if explicit != "" {
+		if tokenFile != "" {
+			_ = os.MkdirAll(filepath.Dir(tokenFile), 0700)
+			if err := os.WriteFile(tokenFile, []byte(explicit+"\n"), 0600); err != nil {
+				return "", err
+			}
+		}
+		return explicit, nil
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	tok := hex.EncodeToString(raw[:])
+	if tokenFile != "" {
+		if err := os.MkdirAll(filepath.Dir(tokenFile), 0700); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(tokenFile, []byte(tok+"\n"), 0600); err != nil {
+			return "", fmt.Errorf("write token file: %w", err)
+		}
+		_ = os.Chmod(tokenFile, 0600)
+	}
+	return tok, nil
+}
+
+type managedPTY struct {
+	id     uint64
+	shell  string
+	cmd    *exec.Cmd
+	ptmx   *os.File
+	stream *mux.Stream
+	mu     sync.Mutex
+	closed bool
+	done   chan struct{}
+}
+
+type managedLSP struct {
+	id     uint64
+	cmd    *exec.Cmd
+	stdin  *os.File
+	stream *mux.Stream
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type clientSession struct {
+	srv     *Server
+	mux     *mux.Session
+	ctx     context.Context
+	cancel  context.CancelFunc
+	rpcMu   sync.RWMutex
+	rpcConn *jsonrpc2.Conn
+
+	authed atomic.Bool
+
+	mu       sync.Mutex
+	closed   bool
+	searches map[uint64]context.CancelFunc
+	nextID   uint64
+	ptys     map[uint64]*managedPTY
+	lsps     map[uint64]*managedLSP
+}
+
+func newClientSession(srv *Server, m *mux.Session) *clientSession {
+	ctx, cancel := context.WithCancel(srv.ctx)
+	return &clientSession{
+		srv:      srv,
+		mux:      m,
+		ctx:      ctx,
+		cancel:   cancel,
+		searches: make(map[uint64]context.CancelFunc),
+		ptys:     make(map[uint64]*managedPTY),
+		lsps:     make(map[uint64]*managedLSP),
+	}
+}
+
+func (c *clientSession) setRPCConn(conn *jsonrpc2.Conn) {
+	c.rpcMu.Lock()
+	c.rpcConn = conn
+	c.rpcMu.Unlock()
+}
+
+func (c *clientSession) notify(method string, params any) {
+	c.rpcMu.RLock()
+	conn := c.rpcConn
+	c.rpcMu.RUnlock()
+	if conn != nil {
+		_ = conn.Notify(c.ctx, method, params)
+	}
+}
+
+func (c *clientSession) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	for _, cancel := range c.searches {
+		cancel()
+	}
+	clear(c.searches)
+	ptys := make([]*managedPTY, 0, len(c.ptys))
+	for _, p := range c.ptys {
+		ptys = append(ptys, p)
+	}
+	clear(c.ptys)
+	lsps := make([]*managedLSP, 0, len(c.lsps))
+	for _, l := range c.lsps {
+		lsps = append(lsps, l)
+	}
+	clear(c.lsps)
+	c.mu.Unlock()
+
+	c.cancel()
+	for _, p := range ptys {
+		p.stop()
+	}
+	for _, l := range lsps {
+		l.stop()
+	}
+	// Closing c.mux tears down ControlStream so jsonrpc2's readMessages loop
+	// closes c.rpcConn on its own goroutine without racing with incoming replies.
+	_ = c.mux.Close()
+}
+
+func (p *managedPTY) stop() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)
+	}
+	if p.ptmx != nil {
+		_ = p.ptmx.Close()
+	}
+	if p.stream != nil {
+		_ = p.stream.Close()
+	}
+	select {
+	case <-p.done:
+	case <-time.After(300 * time.Millisecond):
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}
+}
+
+func (l *managedLSP) stop() {
+	if l.cancel != nil {
+		l.cancel()
+	}
+	if l.stream != nil {
+		_ = l.stream.Close()
+	}
+	if l.cmd != nil && l.cmd.Process != nil {
+		select {
+		case <-l.done:
+		case <-time.After(300 * time.Millisecond):
+			_ = l.cmd.Process.Kill()
+		}
+	}
+}
+
+func formatServerDoctor(cfgDoctor string, opts Options) string {
+	host, _ := os.Hostname()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Remote SunBook Server (%s · PID %d · %s)\n\n", opts.BuildID, os.Getpid(), host)
+	b.WriteString(cfgDoctor)
+	return b.String()
+}

@@ -99,7 +99,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
 		a.execute(id)
 		return
 	}
@@ -154,8 +154,16 @@ func (a *App) key(e *tcell.EventKey) {
 		a.pluginFilterKey(e, name)
 		return
 	}
+	if a.focus == "remoteFilter" {
+		a.remoteFilterKey(e, name)
+		return
+	}
 	if a.focus == "plugins" && (name == "ctrl+f" || name == "/") {
 		a.focusPluginFilter()
+		return
+	}
+	if a.focus == "remote" && (name == "ctrl+f" || name == "/") {
+		a.focusRemoteFilter()
 		return
 	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
@@ -205,6 +213,10 @@ func (a *App) key(e *tcell.EventKey) {
 	}
 	if a.focus == "plugins" {
 		a.pluginKey(e, name)
+		return
+	}
+	if a.focus == "remote" {
+		a.remoteKey(e, name)
 		return
 	}
 	if a.focus == "tree" {
@@ -787,13 +799,13 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
 		return
 	case "escape":
-		a.modal = nil
+		a.dismissModal()
 		return
 	case "enter":
 		if len(m.Items) > 0 || m.Submit != nil || m.Accept != nil {
 			a.modalAccept()
 		} else {
-			a.modal = nil
+			a.dismissModal()
 		}
 		return
 	case "ctrl+v":

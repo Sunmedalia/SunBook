@@ -140,6 +140,37 @@ class PluginSDKTests(unittest.TestCase):
             plugin.dispatch("execute", {"command": "send", "terminals": "bad"})
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
+    def test_status_bar_result_requires_capability_and_valid_payload(self):
+        plugin = sdk.Plugin({"status": lambda doc: {"statusBar": {"text": "CPU 12% · MEM 48%", "shortText": "C:12% M:48%", "tone": "normal", "intervalSeconds": 2}}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "status"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["statusbar.v1"]})
+        got = plugin.dispatch("execute", {"command": "status"})
+        self.assertEqual(got["statusBar"]["text"], "CPU 12% · MEM 48%")
+        for bad in (
+            "not-an-object",
+            {},
+            {"text": "line1\nline2"},
+            {"text": "bad\u200bzwsp"},
+            {"text": "x" * 161},
+            {"text": "ok", "shortText": "x" * 81},
+            {"text": "ok", "shortText": "a\tb"},
+            {"text": "ok", "tooltip": "x" * 201},
+            {"text": "ok", "tone": "neon"},
+            {"text": "ok", "intervalSeconds": 0},
+            {"text": "ok", "intervalSeconds": 301},
+            {"text": "ok", "intervalSeconds": True},
+        ):
+            plugin.commands["status"] = lambda doc, b=bad: {"statusBar": b}
+            with self.assertRaises(sdk.PluginError):
+                plugin.dispatch("execute", {"command": "status"})
+        # Empty text is allowed to temporarily hide the status bar item.
+        plugin.commands["status"] = lambda doc: {"statusBar": {"text": ""}}
+        self.assertEqual(plugin.dispatch("execute", {"command": "status"})["statusBar"]["text"], "")
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
     def test_vendored_example_sdk_matches(self):
         canonical = (ROOT / "sdk/python/sunbook_plugin.py").read_bytes()
         for vendored in (ROOT / "examples").glob("*/sunbook_plugin.py"):

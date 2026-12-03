@@ -66,6 +66,12 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf126", "⎇", "G"
 	case "activity.plugins":
 		nerd, uni, asc = "\uf12e", "❖", "P"
+	case "activity.remote", "remote.sidebar", "remote.menu":
+		nerd, uni, asc = "\uf233", "⇄", "R"
+	case "remote.connect":
+		nerd, uni, asc = "+", "+", "+"
+	case "remote.log":
+		nerd, uni, asc = "\uf05a", "ℹ", "i"
 	case "file.new", "file.newUntitled":
 		nerd, uni, asc = "\uea7f", "+", "+"
 	case "file.newFolder":
@@ -89,7 +95,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 	case "app.help":
 		nerd, uni, asc = "\uf059", "?", "?"
 	case "app.settings", "view.fileIcons", "view.actionIcons",
-		"plugins.configure", "plugins.selectedConfigure", "plugins.previewConfigure":
+		"plugins.configure", "plugins.selectedConfigure", "plugins.previewConfigure",
+		"remote.openConfig", "remote.settings":
 		nerd, uni, asc = "\uf013", "⚙", "*"
 	case "file.rename", "language.rename", "explorer.rename":
 		nerd, uni, asc = "\uf040", "✎", "R"
@@ -103,9 +110,9 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf031", "Aa", "Aa"
 	case "view.problems", "search.error":
 		nerd, uni, asc = "\uf071", "⚠", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect":
 		nerd, uni, asc = "\uf00d", "×", "x"
-	case "terminal.kill":
+	case "terminal.kill", "remote.killServer":
 		nerd, uni, asc = "\uf1f8", "⌫", "X"
 	case "file.delete", "explorer.delete", "plugins.selectedRemove":
 		nerd, uni, asc = "\uf1f8", "⌫", "x"
@@ -140,7 +147,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf0c5", "⧉", "C"
 	case "git.branches":
 		nerd, uni, asc = "\uf126", "⎇", "B"
-	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload":
+	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect":
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "git.commit":
 		nerd, uni, asc = "\uf00c", "✓", "ok"

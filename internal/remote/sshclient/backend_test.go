@@ -1,0 +1,607 @@
+package sshclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	"sunbook/internal/lsp"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
+	"sunbook/internal/remote/server"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+	"sunbook/internal/text"
+	"sunbook/internal/workspace"
+)
+
+func TestRemoteBackendEndToEndWithRealServer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("", "sb-srv-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+	tokPath := filepath.Join(sockDir, "s.token")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		TokenFile:    tokPath,
+		Version:      "0.4.0",
+		BuildID:      "0.4.0-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Verify server.Ping works.
+	if err := server.Ping(sockPath); err != nil {
+		t.Fatalf("server.Ping failed: %v", err)
+	}
+
+	// Wrong token must fail auth.hello.
+	badConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRemoteBackendFromConn(ctx, badConn, "bad-token", "0.4.0-test", workspace.Target{Host: "testhost"}); err == nil {
+		t.Fatal("expected auth error with wrong token")
+	}
+	_ = badConn.Close()
+
+	// Valid connection.
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.4.0-test", workspace.Target{Host: "testhost", DisplayHost: "testhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if !rb.Target().IsRemote || rb.Target().ServerVersion != "0.4.0" || rb.Target().ServerPID <= 0 {
+		t.Fatalf("unexpected remote target metadata: %+v", rb.Target())
+	}
+
+	// Prepare temp workspace directory with files & git repo.
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	helloPath := filepath.Join(root, "hello.txt")
+	if err := os.WriteFile(helloPath, []byte("hello remote world\nsecond line\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Open, edit, save, and conflict detection via Remote FileStore.
+	doc, err := editor.OpenWith(rb.FileStore(), helloPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Buffer.String() != "hello remote world\nsecond line\n" {
+		t.Fatalf("unexpected open content: %q", doc.Buffer.String())
+	}
+	doc.Buffer.Apply([]text.Edit{{Start: 0, End: 5, Text: "HELLO"}}, nil, nil)
+	if err := doc.Save(false); err != nil {
+		t.Fatalf("remote save failed: %v", err)
+	}
+	onDisk, _ := os.ReadFile(helloPath)
+	if string(onDisk) != "HELLO remote world\nsecond line\n" {
+		t.Fatalf("remote disk mismatch: %q", string(onDisk))
+	}
+
+	// External disk change must trigger ErrConflict on next save.
+	if err := os.WriteFile(helloPath, []byte("external change\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := doc.Save(false); !errors.Is(err, editor.ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+
+	// 2. BatchInspectDisk detects external change.
+	insp, err := rb.BatchInspectDisk(ctx, []workspace.DiskInspectRequest{{Path: helloPath, Previous: doc.DiskState(), Full: true}})
+	if err != nil || len(insp) != 1 || insp[0].Error != "" {
+		t.Fatalf("BatchInspectDisk failed: %v %+v", err, insp)
+	}
+	if doc.MatchesDisk(insp[0].State) {
+		t.Fatal("expected BatchInspectDisk to report hash change")
+	}
+
+	// 3. FS operations: CreateFile, MkdirAll, ReadTree, Copy, Rename, Remove, CountEntries.
+	subDir := filepath.Join(root, "sub")
+	if err := rb.MkdirAll(ctx, subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	created := filepath.Join(subDir, "new.txt")
+	if err := rb.CreateFile(ctx, created); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.CreateFile(ctx, created); !os.IsExist(err) {
+		t.Fatalf("expected os.IsExist error on duplicate CreateFile, got %v", err)
+	}
+	entries, truncated, err := rb.ReadTree(ctx, root, map[string]bool{root: true, subDir: true}, 100)
+	if err != nil || truncated || len(entries) < 3 {
+		t.Fatalf("ReadTree unexpected: len=%d trunc=%v err=%v", len(entries), truncated, err)
+	}
+	copied := filepath.Join(subDir, "copied.txt")
+	if err := rb.Copy(ctx, helloPath, copied, nil); err != nil {
+		t.Fatal(err)
+	}
+	renamed := filepath.Join(subDir, "renamed.txt")
+	info, err := rb.Lstat(ctx, copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.Rename(ctx, copied, renamed, &info); err != nil {
+		t.Fatal(err)
+	}
+	cnt, capped, err := rb.CountEntries(ctx, subDir, 100)
+	if err != nil || capped || cnt != 2 {
+		t.Fatalf("CountEntries = %d, %v, %v; want 2", cnt, capped, err)
+	}
+
+	// 4. Search & Replace over RPC.
+	hits, _, err := rb.Search(ctx, root, "external", search.Options{Regex: false}, nil)
+	if err != nil || len(hits) < 2 {
+		t.Fatalf("Search unexpected: hits=%+v err=%v", hits, err)
+	}
+	plan, err := rb.BuildReplacePlan(ctx, root, "external", "REPLACED", search.Options{Regex: false}, nil)
+	if err != nil || len(plan) < 2 {
+		t.Fatalf("BuildReplacePlan unexpected: len=%d err=%v", len(plan), err)
+	}
+	outcomes, err := rb.BatchReplaceWrite(ctx, []workspace.ReplaceWriteFile{{
+		Path:    plan[0].Path,
+		Hash:    plan[0].Hash,
+		Content: []byte(plan[0].NewContent),
+		Mode:    os.FileMode(plan[0].Mode),
+	}})
+	if err != nil || len(outcomes) != 1 || outcomes[0].Status != "applied" {
+		t.Fatalf("BatchReplaceWrite unexpected: %+v err=%v", outcomes, err)
+	}
+
+	// 5. Git over RPC (if git is installed).
+	if _, err := exec.LookPath("git"); err == nil {
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %s (%v)", args, string(out), err)
+			}
+		}
+		runGit("init")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test")
+		st, err := rb.GitReadStatus(ctx, root)
+		if err != nil || st.Root == "" || len(st.Files) == 0 {
+			t.Fatalf("GitReadStatus unexpected: %+v err=%v", st, err)
+		}
+		if err := rb.GitStageAll(ctx, st.Root); err != nil {
+			t.Fatal(err)
+		}
+		if err := rb.GitCommit(ctx, st.Root, "initial commit"); err != nil {
+			t.Fatal(err)
+		}
+		logEntries, err := rb.GitLog(ctx, st.Root, "")
+		if err != nil || len(logEntries) != 1 || logEntries[0].Subject != "initial commit" {
+			t.Fatalf("GitLog unexpected: %+v err=%v", logEntries, err)
+		}
+	}
+
+	// 6. Remote PTY terminal over mux stream.
+	var ptyOut bytes.Buffer
+	gotMarker := make(chan struct{}, 1)
+	sess, err := rb.StartTerminal(ctx, "/bin/sh", root, 80, 24, func(data []byte) {
+		ptyOut.Write(data)
+		if strings.Contains(ptyOut.String(), "SUNBOOK_REMOTE_PTY_OK") {
+			select {
+			case gotMarker <- struct{}{}:
+			default:
+			}
+		}
+	}, func(error) {})
+	if err != nil {
+		t.Fatalf("StartTerminal failed: %v", err)
+	}
+	if err := sess.SendInput("echo SUNBOOK_REMOTE_PTY_OK", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatalf("PTY SendInput failed: %v", err)
+	}
+	select {
+	case <-gotMarker:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for remote PTY output, got %q", ptyOut.String())
+	}
+	if err := sess.Resize(100, 30); err != nil {
+		t.Fatalf("PTY resize failed: %v", err)
+	}
+	sess.Close()
+
+	// 7. Doctor over RPC.
+	docOut, err := rb.Doctor(ctx, config.Default())
+	if err != nil || !strings.Contains(docOut, "Remote SunBook Server") {
+		t.Fatalf("Doctor unexpected: %q err=%v", docOut, err)
+	}
+}
+
+type fakeLSPStdio struct {
+	io.Reader
+	io.Writer
+}
+
+func (fakeLSPStdio) Close() error { return nil }
+
+// TestFakeLSPHelper acts as a minimal stdio LSP server subprocess when
+// SUNBOOK_TEST_REMOTE_LSP=1 is set.
+func TestFakeLSPHelper(t *testing.T) {
+	if os.Getenv("SUNBOOK_TEST_REMOTE_LSP") != "1" {
+		return
+	}
+	stream := jsonrpc2.NewBufferedStream(fakeLSPStdio{os.Stdin, os.Stdout}, jsonrpc2.VSCodeObjectCodec{})
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{
+				"capabilities": map[string]any{
+					"completionProvider": map[string]any{},
+					"textDocumentSync":   1,
+				},
+			}, nil
+		case "textDocument/completion":
+			return []lsp.Completion{{Label: "RemoteAlive"}}, nil
+		case "shutdown":
+			return nil, nil
+		case "exit":
+			os.Exit(0)
+		}
+		return nil, nil
+	})
+	conn := jsonrpc2.NewConn(context.Background(), stream, handler)
+	<-conn.DisconnectNotify()
+	os.Exit(0)
+}
+
+func TestRemoteTerminalAndLSPRPCsScopedToCreatingTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-scope-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.4.0",
+		BuildID:      "0.4.0-scope-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	rb, err := NewRemoteBackendFromConn(ctx, dial(), srv.Token(), "0.4.0-scope-test", workspace.Target{Host: "testhost", DisplayHost: "testhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	root := t.TempDir()
+	testFile := filepath.Join(root, "main.go")
+	if err := os.WriteFile(testFile, []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a small wrapper script that launches this test binary as the fake LSP helper.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspWrapper := filepath.Join(root, "fake-lsp.sh")
+	lspScript := "#!/bin/sh\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspWrapper, []byte(lspScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lspCfg := config.Server{Command: lspWrapper}
+
+	// 1. Open PTY #1 and LSP #1 on transport 1.
+	var mu1 sync.Mutex
+	var out1 bytes.Buffer
+	got1 := make(chan struct{}, 1)
+	exit1 := make(chan struct{}, 1)
+	term1, err := rb.StartTerminal(ctx, "/bin/sh", root, 80, 24, func(data []byte) {
+		mu1.Lock()
+		out1.Write(data)
+		ok := strings.Contains(out1.String(), "TERM1_READY")
+		mu1.Unlock()
+		if ok {
+			select {
+			case got1 <- struct{}{}:
+			default:
+			}
+		}
+	}, func(error) {
+		select {
+		case exit1 <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartTerminal #1 failed: %v", err)
+	}
+	if err := term1.SendInput("echo TERM1_READY", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for term1 output")
+	}
+
+	lsp1, err := rb.StartLSP(ctx, root, lspCfg, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP #1 failed: %v", err)
+	}
+
+	// 2. Simulate reconnect by installing a fresh authenticated transport on rb.
+	// The server creates a new clientSession whose PTY and LSP IDs start at 1 again.
+	if err := rb.attachTransport(ctx, dial(), nil, srv.Token(), "0.4.0-scope-test", nil); err != nil {
+		t.Fatalf("attachTransport replacement failed: %v", err)
+	}
+	select {
+	case <-exit1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected stale term1 to observe exit when transport 1 was retired")
+	}
+
+	// 3. Open PTY #2 and LSP #2 on transport 2 (both receive session-local ID 1).
+	var mu2 sync.Mutex
+	var out2 bytes.Buffer
+	got2Before := make(chan struct{}, 1)
+	got2After := make(chan struct{}, 1)
+	exit2 := make(chan struct{}, 1)
+	term2, err := rb.StartTerminal(ctx, "/bin/sh", root, 80, 24, func(data []byte) {
+		mu2.Lock()
+		out2.Write(data)
+		s := out2.String()
+		mu2.Unlock()
+		if strings.Contains(s, "TERM2_BEFORE") {
+			select {
+			case got2Before <- struct{}{}:
+			default:
+			}
+		}
+		if strings.Contains(s, "TERM2_AFTER_STALE_CLOSE") {
+			select {
+			case got2After <- struct{}{}:
+			default:
+			}
+		}
+	}, func(error) {
+		select {
+		case exit2 <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartTerminal #2 failed: %v", err)
+	}
+	defer term2.Close()
+
+	if err := term2.SendInput("echo TERM2_BEFORE", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got2Before:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for term2 initial output")
+	}
+
+	lsp2, err := rb.StartLSP(ctx, root, lspCfg, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP #2 failed: %v", err)
+	}
+	defer lsp2.Close()
+
+	// 4. Close (and resize) the stale handles from transport 1. Neither may affect
+	// transport 2's active PTY or LSP that happen to share session-local ID 1.
+	_ = term1.Resize(40, 10)
+	term1.Close()
+	lsp1.Close()
+
+	// Give any erroneously forwarded close RPC time to take effect if regression existed.
+	select {
+	case <-exit2:
+		t.Fatal("closing stale term1 killed active term2 on replacement transport")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := term2.Resize(100, 30); err != nil {
+		t.Fatalf("term2 Resize failed after closing stale term1: %v", err)
+	}
+	if err := term2.SendInput("echo TERM2_AFTER_STALE_CLOSE", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatalf("term2 SendInput failed after closing stale term1: %v", err)
+	}
+	select {
+	case <-got2After:
+	case <-exit2:
+		t.Fatal("term2 exited unexpectedly after closing stale term1")
+	case <-time.After(5 * time.Second):
+		mu2.Lock()
+		got := out2.String()
+		mu2.Unlock()
+		t.Fatalf("timed out waiting for term2 output after closing stale term1; got %q", got)
+	}
+
+	// Verify lsp2 is still responsive (and its Done channel hasn't closed) after closing stale lsp1.
+	select {
+	case <-lsp2.Done():
+		t.Fatal("closing stale lsp1 killed active lsp2 on replacement transport")
+	default:
+	}
+	lspResCh := make(chan []lsp.Completion, 1)
+	lspErrCh := make(chan error, 1)
+	lsp2.Request(ctx, "textDocument/completion", map[string]any{
+		"textDocument": map[string]any{"uri": "file://" + testFile},
+	}, func(raw json.RawMessage, err error) {
+		if err != nil {
+			lspErrCh <- err
+			return
+		}
+		var items []lsp.Completion
+		if uerr := json.Unmarshal(raw, &items); uerr != nil {
+			lspErrCh <- uerr
+			return
+		}
+		lspResCh <- items
+	})
+	select {
+	case err := <-lspErrCh:
+		t.Fatalf("lsp2 completion request failed after closing stale lsp1: %v", err)
+	case items := <-lspResCh:
+		if len(items) != 1 || items[0].Label != "RemoteAlive" {
+			t.Fatalf("unexpected lsp2 completion items: %+v", items)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for lsp2 completion response after closing stale lsp1")
+	}
+}
+
+func TestRemoteSearchUnblocksOnTransportReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	startMockSearchServer := func(sendDone bool, matchFile string) (net.Conn, func()) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		srvMux := mux.NewServer(serverConn)
+		handler := jsonrpc2.HandlerWithError(func(hctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+			switch req.Method {
+			case protocol.MethodAuthHello:
+				return protocol.AuthHelloResult{
+					ProtocolVersion: protocol.ProtocolVersion,
+					ServerVersion:   "0.4.0",
+					ServerBuildID:   "0.4.0-search-test",
+					OS:              "linux",
+					Arch:            "amd64",
+					Home:            "/remote",
+					PID:             42,
+				}, nil
+			case protocol.MethodSearchStart:
+				var p protocol.SearchStartParams
+				if req.Params != nil {
+					_ = json.Unmarshal(*req.Params, &p)
+				}
+				hit := search.Hit{Path: matchFile, Line: 1, Column: 1, Text: "needle"}
+				go func() {
+					_ = conn.Notify(hctx, protocol.NotifySearchBatch, protocol.SearchBatchNotification{
+						SearchID: p.SearchID,
+						Hits:     []search.Hit{hit},
+					})
+					if sendDone {
+						_ = conn.Notify(hctx, protocol.NotifySearchDone, protocol.SearchDoneNotification{
+							SearchID: p.SearchID,
+							Hits:     []search.Hit{hit},
+						})
+					}
+				}()
+				return protocol.BoolResult{Value: true}, nil
+			}
+			return nil, nil
+		})
+		rpcStream := jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
+		_ = jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(handler))
+		cleanup := func() {
+			_ = srvMux.Close()
+		}
+		return clientConn, cleanup
+	}
+
+	// Transport 1 sends a first search batch and intentionally stays open without search.done.
+	c1, cleanup1 := startMockSearchServer(false, "/remote/first.txt")
+	defer cleanup1()
+
+	rb, err := NewRemoteBackendFromConn(ctx, c1, "tok", "0.4.0-search-test", workspace.Target{Host: "testhost", DisplayHost: "testhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	gotBatch := make(chan struct{}, 1)
+	searchDone := make(chan error, 1)
+	go func() {
+		// Use context.Background() (no deadline), matching the UI caller.
+		_, _, err := rb.Search(context.Background(), "/remote", "needle", search.Options{}, func(hits []search.Hit) {
+			if len(hits) > 0 {
+				select {
+				case gotBatch <- struct{}{}:
+				default:
+				}
+			}
+		})
+		searchDone <- err
+	}()
+
+	select {
+	case <-gotBatch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first search batch")
+	}
+
+	// Replace the transport via attachTransport (simulating a healthy manual reconnect
+	// where r.muxSess is swapped before retiring the old mux, so onTransportLost is skipped).
+	c2, cleanup2 := startMockSearchServer(true, "/remote/second.txt")
+	defer cleanup2()
+	if err := rb.attachTransport(ctx, c2, nil, "tok", "0.4.0-search-test", nil); err != nil {
+		t.Fatalf("attachTransport replacement failed: %v", err)
+	}
+
+	select {
+	case err := <-searchDone:
+		if !errors.Is(err, ErrRemoteDisconnected) {
+			t.Fatalf("expected ErrRemoteDisconnected after transport reconnect, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight Search remained pending after creating transport was replaced and closed")
+	}
+
+	// Verify a fresh search on the replacement transport completes normally.
+	hits, _, err := rb.Search(ctx, "/remote", "needle", search.Options{}, nil)
+	if err != nil {
+		t.Fatalf("Search on replacement transport failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Path != "/remote/second.txt" {
+		t.Fatalf("unexpected replacement search hits: %+v", hits)
+	}
+}

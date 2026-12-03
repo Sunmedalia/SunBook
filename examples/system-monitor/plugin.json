@@ -1,0 +1,100 @@
+{
+  "id": "system-monitor",
+  "name": "System Monitor",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Live CPU, memory, and disk usage in the SunBook status bar with an interactive read-only Markdown monitor dashboard.",
+  "command": [
+    "python3",
+    "-B",
+    "main.py"
+  ],
+  "permissions": [],
+  "commands": [
+    {
+      "id": "dashboard",
+      "title": "Open System Monitor Dashboard"
+    },
+    {
+      "id": "live-dashboard",
+      "title": "Live System Monitor Dashboard (Auto-Refresh)"
+    },
+    {
+      "id": "snapshot",
+      "title": "Show Quick System Usage Snapshot"
+    },
+    {
+      "id": "status-bar",
+      "title": "Refresh Status Bar Metrics"
+    }
+  ],
+  "statusBar": [
+    {
+      "id": "usage",
+      "command": "status-bar",
+      "onClick": "dashboard",
+      "intervalSeconds": 2,
+      "placeholder": "CPU … · MEM … · DISK …",
+      "priority": 10
+    }
+  ],
+  "settings": [
+    {
+      "id": "refresh-interval",
+      "title": "Refresh Interval (seconds)",
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 60,
+      "description": "Status bar and live dashboard sampling interval in seconds (1–60)"
+    },
+    {
+      "id": "disk-paths",
+      "title": "Monitored Disk Paths",
+      "type": "string",
+      "default": "",
+      "description": "Optional comma-separated mount paths (e.g. /,/Volumes/Data); empty auto-detects primary and mounted volumes"
+    },
+    {
+      "id": "show-per-core",
+      "title": "Show Per-Core CPU Breakdown",
+      "type": "string",
+      "default": "yes",
+      "description": "Include per-core CPU utilization rows in the Markdown dashboard: yes or no"
+    },
+    {
+      "id": "warn-threshold",
+      "title": "Warning Threshold (%)",
+      "type": "integer",
+      "default": 75,
+      "minimum": 10,
+      "maximum": 99,
+      "description": "Usage percentage above which the status bar highlights in warning tone"
+    },
+    {
+      "id": "crit-threshold",
+      "title": "Critical Threshold (%)",
+      "type": "integer",
+      "default": 90,
+      "minimum": 15,
+      "maximum": 100,
+      "description": "Usage percentage above which the status bar highlights in danger tone"
+    },
+    {
+      "id": "status-format",
+      "title": "Status Bar Format",
+      "type": "string",
+      "default": "full",
+      "description": "Display style in the bottom status bar: full, compact, or cpu-mem"
+    },
+    {
+      "id": "live-duration",
+      "title": "Live Dashboard Duration (seconds)",
+      "type": "integer",
+      "default": 60,
+      "minimum": 10,
+      "maximum": 110,
+      "description": "How long Live Dashboard auto-refreshes before pausing safely below the host poll limit (10–110)"
+    }
+  ]
+}

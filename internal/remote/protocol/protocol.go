@@ -1,0 +1,445 @@
+// Package protocol defines the JSON-RPC 2.0 wire schema, method names, and
+// structured error codes shared between SunBook clients and remote servers.
+package protocol
+
+import (
+	"errors"
+	"os"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+	"sunbook/internal/workspace"
+)
+
+const ProtocolVersion = 1
+
+// Structured JSON-RPC error codes preserving OS and editor sentinel semantics.
+const (
+	CodeNotExist         int64 = -32001
+	CodeExist            int64 = -32002
+	CodeConflict         int64 = -32003
+	CodeFileReplaced     int64 = -32004
+	CodeUnauthorized     int64 = -32005
+	CodeProtocolMismatch int64 = -32006
+	CodePermission       int64 = -32007
+)
+
+// Method names on Stream 0 JSON-RPC 2.0.
+const (
+	MethodAuthHello      = "auth.hello"
+	MethodServerPing     = "server.ping"
+	MethodServerShutdown = "server.shutdown"
+	MethodDoctorCheck    = "doctor.check"
+
+	MethodFSStat             = "fs.stat"
+	MethodFSLstat            = "fs.lstat"
+	MethodFSEvalSymlinks     = "fs.evalSymlinks"
+	MethodFSReadDir          = "fs.readDir"
+	MethodFSReadTree         = "fs.readTree"
+	MethodFSListFiles        = "fs.listFiles"
+	MethodFSOpenFile         = "fs.openFile"
+	MethodFSSaveFile         = "fs.saveFile"
+	MethodFSReadPreview      = "fs.readPreview"
+	MethodFSBatchInspectDisk = "fs.batchInspectDisk"
+	MethodFSCreateFile       = "fs.createFile"
+	MethodFSMkdirAll         = "fs.mkdirAll"
+	MethodFSRename           = "fs.rename"
+	MethodFSCopy             = "fs.copy"
+	MethodFSRemove           = "fs.remove"
+	MethodFSRemoveAll        = "fs.removeAll"
+	MethodFSCountEntries     = "fs.countEntries"
+
+	MethodSearchStart       = "search.start"
+	MethodSearchCancel      = "search.cancel"
+	NotifySearchBatch       = "search.batch"
+	NotifySearchDone        = "search.done"
+	MethodReplaceBuildPlan  = "replace.buildPlan"
+	MethodReplaceBatchWrite = "replace.batchWrite"
+
+	MethodGitReadStatus      = "git.readStatus"
+	MethodGitBranches        = "git.branches"
+	MethodGitValidateBranch  = "git.validateBranch"
+	MethodGitCreateBranch    = "git.createBranch"
+	MethodGitSwitchBranch    = "git.switchBranch"
+	MethodGitRenameBranch    = "git.renameBranch"
+	MethodGitDeleteBranch    = "git.deleteBranch"
+	MethodGitMergeBranch     = "git.mergeBranch"
+	MethodGitAbortMerge      = "git.abortMerge"
+	MethodGitMergeInProgress = "git.mergeInProgress"
+	MethodGitSetUpstream     = "git.setUpstream"
+	MethodGitStageFile       = "git.stageFile"
+	MethodGitStageFiles      = "git.stageFiles"
+	MethodGitStageAll        = "git.stageAll"
+	MethodGitUnstageFile     = "git.unstageFile"
+	MethodGitUnstageAll      = "git.unstageAll"
+	MethodGitCommit          = "git.commit"
+	MethodGitDiff            = "git.diff"
+	MethodGitCompare         = "git.compare"
+	MethodGitCompareRevision = "git.compareRevision"
+	MethodGitLog             = "git.log"
+	MethodGitCommitFiles     = "git.commitFiles"
+	MethodGitShow            = "git.show"
+	MethodGitReadBaseContent = "git.readBaseContent"
+	MethodGitBlameFile       = "git.blameFile"
+	MethodGitStageHunk       = "git.stageHunk"
+	MethodGitUnstageHunk     = "git.unstageHunk"
+	MethodGitDiscardHunk     = "git.discardHunk"
+	MethodGitListStashes     = "git.listStashes"
+	MethodGitStashPush       = "git.stashPush"
+	MethodGitStashPop        = "git.stashPop"
+	MethodGitStashApply      = "git.stashApply"
+	MethodGitStashDrop       = "git.stashDrop"
+
+	MethodLSPOpen    = "lsp.open"
+	MethodLSPClose   = "lsp.close"
+	MethodFormatRuff = "format.ruff"
+
+	MethodPTYOpen    = "pty.open"
+	MethodPTYResize  = "pty.resize"
+	MethodPTYClose   = "pty.close"
+	MethodPTYInspect = "pty.inspect"
+)
+
+// EncodeError maps Go sentinel errors to structured jsonrpc2.Error values.
+func EncodeError(err error) *jsonrpc2.Error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *jsonrpc2.Error
+	if errors.As(err, &rpcErr) {
+		return rpcErr
+	}
+	code := int64(jsonrpc2.CodeInternalError)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		code = CodeNotExist
+	case errors.Is(err, os.ErrExist):
+		code = CodeExist
+	case errors.Is(err, os.ErrPermission):
+		code = CodePermission
+	case errors.Is(err, editor.ErrConflict):
+		code = CodeConflict
+	case errors.Is(err, workspace.ErrFileReplaced):
+		code = CodeFileReplaced
+	}
+	return &jsonrpc2.Error{Code: code, Message: err.Error()}
+}
+
+// DecodeError restores Go sentinel errors from a jsonrpc2.Error response.
+func DecodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *jsonrpc2.Error
+	if !errors.As(err, &rpcErr) {
+		return err
+	}
+	switch rpcErr.Code {
+	case CodeNotExist:
+		return &os.PathError{Op: "remote", Path: rpcErr.Message, Err: os.ErrNotExist}
+	case CodeExist:
+		return &os.PathError{Op: "remote", Path: rpcErr.Message, Err: os.ErrExist}
+	case CodePermission:
+		return &os.PathError{Op: "remote", Path: rpcErr.Message, Err: os.ErrPermission}
+	case CodeConflict:
+		return editor.ErrConflict
+	case CodeFileReplaced:
+		return workspace.ErrFileReplaced
+	}
+	return errors.New(rpcErr.Message)
+}
+
+// Handshake
+type AuthHelloParams struct {
+	ProtocolVersion int    `json:"protocolVersion"`
+	ClientBuildID   string `json:"clientBuildID"`
+	Token           string `json:"token"`
+}
+
+type AuthHelloResult struct {
+	ProtocolVersion int    `json:"protocolVersion"`
+	ServerVersion   string `json:"serverVersion"`
+	ServerBuildID   string `json:"serverBuildID"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+	Home            string `json:"home"`
+	Shell           string `json:"shell"`
+	Hostname        string `json:"hostname"`
+	PID             int    `json:"pid"`
+}
+
+// Filesystem payloads
+type PathParams struct {
+	Path string `json:"path"`
+}
+
+type StringResult struct {
+	Value string `json:"value"`
+}
+
+type BoolResult struct {
+	Value bool `json:"value"`
+}
+
+type ReadTreeParams struct {
+	Root     string          `json:"root"`
+	Expanded map[string]bool `json:"expanded"`
+	Limit    int             `json:"limit"`
+}
+
+type ReadTreeResult struct {
+	Entries   []workspace.TreeEntry `json:"entries"`
+	Truncated bool                  `json:"truncated"`
+}
+
+type ListFilesResult struct {
+	Files []string `json:"files"`
+}
+
+type OpenFileResult struct {
+	ResolvedPath string           `json:"resolvedPath"`
+	Data         []byte           `json:"data"`
+	Exists       bool             `json:"exists"`
+	State        editor.DiskState `json:"state"`
+}
+
+type SaveFileParams struct {
+	Path         string   `json:"path"`
+	Content      []byte   `json:"content"`
+	ExpectedHash [32]byte `json:"expectedHash"`
+	Existed      bool     `json:"existed"`
+	Force        bool     `json:"force"`
+}
+
+type SaveFileResult struct {
+	State editor.DiskState `json:"state"`
+}
+
+type ReadPreviewParams struct {
+	Path     string `json:"path"`
+	MaxBytes int64  `json:"maxBytes"`
+}
+
+type BatchInspectDiskParams struct {
+	Requests []workspace.DiskInspectRequest `json:"requests"`
+}
+
+type BatchInspectDiskResult struct {
+	Results []workspace.DiskInspectResult `json:"results"`
+}
+
+type MkdirAllParams struct {
+	Path string      `json:"path"`
+	Perm os.FileMode `json:"perm"`
+}
+
+type SrcDstExpectedParams struct {
+	Src      string              `json:"src"`
+	Dst      string              `json:"dst"`
+	Expected *workspace.FileInfo `json:"expected,omitempty"`
+}
+
+type PathExpectedParams struct {
+	Path     string              `json:"path"`
+	Expected *workspace.FileInfo `json:"expected,omitempty"`
+}
+
+type CountEntriesParams struct {
+	Root  string `json:"root"`
+	Limit int    `json:"limit"`
+}
+
+type CountEntriesResult struct {
+	Count  int  `json:"count"`
+	Capped bool `json:"capped"`
+}
+
+// Search & Replace payloads
+type SearchStartParams struct {
+	SearchID uint64         `json:"searchID"`
+	Root     string         `json:"root"`
+	Query    string         `json:"query"`
+	Options  search.Options `json:"options"`
+}
+
+type SearchCancelParams struct {
+	SearchID uint64 `json:"searchID"`
+}
+
+type SearchBatchNotification struct {
+	SearchID uint64       `json:"searchID"`
+	Hits     []search.Hit `json:"hits"`
+}
+
+type SearchDoneNotification struct {
+	SearchID  uint64       `json:"searchID"`
+	Hits      []search.Hit `json:"hits"`
+	Truncated bool         `json:"truncated"`
+	Error     string       `json:"error,omitempty"`
+}
+
+type ReplaceBuildPlanParams struct {
+	Root        string            `json:"root"`
+	Query       string            `json:"query"`
+	Replacement string            `json:"replacement"`
+	Options     search.Options    `json:"options"`
+	DirtyOpen   map[string]string `json:"dirtyOpen,omitempty"`
+}
+
+type ReplaceBuildPlanResult struct {
+	Files []search.ReplaceFile `json:"files"`
+}
+
+type ReplaceBatchWriteParams struct {
+	Files []workspace.ReplaceWriteFile `json:"files"`
+}
+
+type ReplaceBatchWriteResult struct {
+	Outcomes []workspace.ReplaceWriteOutcome `json:"outcomes"`
+}
+
+// Git payloads
+type GitRootParams struct {
+	Root string `json:"root"`
+}
+
+type GitNameParams struct {
+	Root string `json:"root"`
+	Name string `json:"name"`
+}
+
+type GitCreateBranchParams struct {
+	Root     string `json:"root"`
+	Name     string `json:"name"`
+	From     string `json:"from"`
+	SwitchTo bool   `json:"switchTo"`
+	Track    bool   `json:"track"`
+}
+
+type GitRenameBranchParams struct {
+	Root    string `json:"root"`
+	OldName string `json:"oldName"`
+	NewName string `json:"newName"`
+}
+
+type GitSetUpstreamParams struct {
+	Root     string `json:"root"`
+	Name     string `json:"name"`
+	Upstream string `json:"upstream"`
+}
+
+type GitFileParams struct {
+	Root   string          `json:"root"`
+	File   gitservice.File `json:"file"`
+	Staged bool            `json:"staged,omitempty"`
+}
+
+type GitFilesParams struct {
+	Root  string            `json:"root"`
+	Files []gitservice.File `json:"files"`
+}
+
+type GitCommitParams struct {
+	Root    string `json:"root"`
+	Message string `json:"message"`
+}
+
+type GitCompareRevisionParams struct {
+	Root string                `json:"root"`
+	Hash string                `json:"hash"`
+	File gitservice.CommitFile `json:"file"`
+}
+
+type GitLogParams struct {
+	Root string `json:"root"`
+	Path string `json:"path"`
+}
+
+type GitShowParams struct {
+	Root string `json:"root"`
+	Hash string `json:"hash"`
+	Path string `json:"path"`
+}
+
+type GitRelPathParams struct {
+	Root    string `json:"root"`
+	RelPath string `json:"relPath"`
+}
+
+type GitReadBaseResult struct {
+	Content string `json:"content"`
+	Tracked bool   `json:"tracked"`
+}
+
+type GitHunkParams struct {
+	Root string          `json:"root"`
+	Hunk gitservice.Hunk `json:"hunk"`
+}
+
+type GitStashRefParams struct {
+	Root string `json:"root"`
+	Ref  string `json:"ref"`
+}
+
+// LSP & Format payloads
+type LSPOpenParams struct {
+	StreamID uint32        `json:"streamID"`
+	Root     string        `json:"root"`
+	Server   config.Server `json:"server"`
+}
+
+type LSPOpenResult struct {
+	ID uint64 `json:"id"`
+}
+
+type LSPCloseParams struct {
+	ID uint64 `json:"id"`
+}
+
+type FormatRuffParams struct {
+	Root     string `json:"root"`
+	Filename string `json:"filename"`
+	Content  string `json:"content"`
+}
+
+// PTY payloads
+type PTYOpenParams struct {
+	StreamID uint32 `json:"streamID"`
+	Shell    string `json:"shell"`
+	Dir      string `json:"dir"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+}
+
+type PTYOpenResult struct {
+	ID    uint64 `json:"id"`
+	Shell string `json:"shell"`
+}
+
+type PTYResizeParams struct {
+	ID     uint64 `json:"id"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
+type PTYCloseParams struct {
+	ID uint64 `json:"id"`
+}
+
+type PTYInspectParams struct {
+	ID    uint64 `json:"id"`
+	Shell string `json:"shell"`
+}
+
+type PTYInspectResult struct {
+	Inspection terminal.Inspection `json:"inspection"`
+}
+
+// Doctor
+type DoctorParams struct {
+	Config config.Config `json:"config"`
+}

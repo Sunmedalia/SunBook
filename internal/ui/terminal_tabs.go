@@ -22,7 +22,7 @@ func (a *App) newTerminal() {
 	r := a.panelRect
 	a.termSeq++
 	tab := &terminalTab{id: a.termSeq}
-	s, err := terminal.Start(a.cfg.Shell, a.root, max(1, r.W), max(1, r.H), func(data []byte) {
+	s, err := a.workspace().StartTerminal(a.ctx, a.effectiveShell(), a.root, max(1, r.W), max(1, r.H), func(data []byte) {
 		a.postQuiet(func() {
 			if !tab.closed {
 				tab.session.Feed(data)

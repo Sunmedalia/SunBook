@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- 更新 Python SDK，兼容宿主 `statusbar.v1` 协议扩展，现有文本命令行为不变。
+
 ## 1.0.4
 
 - 更新 Python SDK，兼容宿主 `terminal.write.v1` 协议扩展，现有文本命令行为不变。

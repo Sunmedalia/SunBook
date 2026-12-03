@@ -133,6 +133,47 @@
         }
       }
     },
+    "statusBar": {
+      "type": "array",
+      "maxItems": 2,
+      "description": "Optional persistent status bar widgets refreshed periodically without document content (statusbar.v1).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "command"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+          },
+          "command": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+          },
+          "onClick": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+          },
+          "intervalSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300
+          },
+          "placeholder": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100
+          }
+        }
+      }
+    },
     "settings": {
       "type": "array",
       "maxItems": 32,

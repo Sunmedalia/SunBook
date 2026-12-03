@@ -1,0 +1,117 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+)
+
+// SSHRecentTarget remembers a recently opened remote host and folder.
+type SSHRecentTarget struct {
+	Host     string `json:"host"`
+	User     string `json:"user,omitempty"`
+	Port     int    `json:"port,omitempty"`
+	Path     string `json:"path,omitempty"`
+	LastUsed string `json:"lastUsed,omitempty"`
+}
+
+// SSHHostConfig holds per-host overrides keyed by SSH config alias or hostname.
+type SSHHostConfig struct {
+	Shell        string `json:"shell,omitempty"`
+	ServerBinary string `json:"serverBinary,omitempty"`
+	ForwardAgent bool   `json:"forwardAgent,omitempty"`
+}
+
+// SSHConfig configures Remote-SSH transport and remote SunBook server deployment.
+type SSHConfig struct {
+	ConfigFile           string                   `json:"configFile,omitempty"`
+	Binary               string                   `json:"binary,omitempty"`
+	ServerDownload       string                   `json:"serverDownload,omitempty"` // auto | local | remote | off
+	UseGHProxy           *bool                    `json:"useGHProxy,omitempty"`
+	LocalServerBinary    string                   `json:"localServerBinary,omitempty"`
+	AllowDevCrossBuild   *bool                    `json:"allowDevCrossBuild,omitempty"`
+	ConnectTimeoutSec    int                      `json:"connectTimeoutSec,omitempty"`
+	ServerIdleTimeoutSec int                      `json:"serverIdleTimeoutSec,omitempty"`
+	UseControlMaster     *bool                    `json:"useControlMaster,omitempty"`
+	RecentTargets        []SSHRecentTarget        `json:"recentTargets,omitempty"`
+	Hosts                map[string]SSHHostConfig `json:"hosts,omitempty"`
+}
+
+func defaultSSHConfig() SSHConfig {
+	t := true
+	return SSHConfig{
+		Binary:               "ssh",
+		ServerDownload:       "auto",
+		AllowDevCrossBuild:   &t,
+		ConnectTimeoutSec:    20,
+		ServerIdleTimeoutSec: 1800,
+		UseControlMaster:     &t,
+		Hosts:                map[string]SSHHostConfig{},
+	}
+}
+
+func (c *Config) normalizeSSH() error {
+	if strings.TrimSpace(c.SSH.Binary) == "" {
+		c.SSH.Binary = "ssh"
+	}
+	if strings.TrimSpace(c.SSH.ServerDownload) == "" {
+		c.SSH.ServerDownload = "auto"
+	}
+	switch c.SSH.ServerDownload {
+	case "auto", "local", "remote", "off":
+	default:
+		return fmt.Errorf("ssh.serverDownload must be auto, local, remote, or off")
+	}
+	if c.SSH.ConnectTimeoutSec <= 0 {
+		c.SSH.ConnectTimeoutSec = 20
+	}
+	if c.SSH.ConnectTimeoutSec > 300 {
+		return fmt.Errorf("ssh.connectTimeoutSec must be between 1 and 300")
+	}
+	if c.SSH.ServerIdleTimeoutSec < 0 {
+		return fmt.Errorf("ssh.serverIdleTimeoutSec must be >= 0")
+	}
+	if c.SSH.ServerIdleTimeoutSec == 0 {
+		c.SSH.ServerIdleTimeoutSec = 1800
+	}
+	if c.SSH.UseControlMaster == nil {
+		t := true
+		c.SSH.UseControlMaster = &t
+	}
+	if c.SSH.AllowDevCrossBuild == nil {
+		t := true
+		c.SSH.AllowDevCrossBuild = &t
+	}
+	if c.SSH.Hosts == nil {
+		c.SSH.Hosts = map[string]SSHHostConfig{}
+	}
+	return nil
+}
+
+// EffectiveSSHUseGHProxy returns ssh.useGHProxy if set, else pluginUseGHProxy.
+func (c Config) EffectiveSSHUseGHProxy() bool {
+	if c.SSH.UseGHProxy != nil {
+		return *c.SSH.UseGHProxy
+	}
+	return c.PluginUseGHProxy
+}
+
+// EffectiveSSHControlMaster reports whether OpenSSH ControlMaster reuse is enabled.
+func (c Config) EffectiveSSHControlMaster() bool {
+	if c.SSH.UseControlMaster == nil {
+		return true
+	}
+	return *c.SSH.UseControlMaster
+}
+
+// EffectiveSSHAllowDevCrossBuild reports whether dev builds may cross-compile locally.
+func (c Config) EffectiveSSHAllowDevCrossBuild() bool {
+	if c.SSH.AllowDevCrossBuild == nil {
+		return true
+	}
+	return *c.SSH.AllowDevCrossBuild
+}
+
+// SaveSSHConfig persists the SSH configuration section atomically.
+func SaveSSHConfig(path string, sshCfg SSHConfig) error {
+	return saveSettings(path, map[string]any{"ssh": sshCfg})
+}
