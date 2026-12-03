@@ -47,7 +47,7 @@ func attachFakeLSP(t *testing.T, a *App, caps map[string]any, handle func(string
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), uiFakeCompletionLSP{caps: caps, handle: handle})
+	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(uiFakeCompletionLSP{caps: caps, handle: handle}))
 	t.Cleanup(func() {
 		cancel()
 		_ = srv.Close()
@@ -303,4 +303,182 @@ func TestCompletionMouseWheelAndClick(t *testing.T) {
 	if d.Buffer.String() != "fmt.Println" {
 		t.Fatalf("expected fmt.Println after click, got %q", d.Buffer.String())
 	}
+}
+
+func drainCompletionUpdate(t *testing.T, a *App, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		select {
+		case fn := <-a.updates:
+			fn()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if !cond() {
+		t.Fatal("timed out waiting for completion update")
+	}
+}
+
+func TestLSPCompletionEditMappingBackspaceInsertAndSameLineAdditionalEdits(t *testing.T) {
+	newTextEdit := func(startChar, endChar int, newText string) *struct {
+		Range   *lsp.Range `json:"range"`
+		Insert  *lsp.Range `json:"insert"`
+		Replace *lsp.Range `json:"replace"`
+		NewText string     `json:"newText"`
+	} {
+		return &struct {
+			Range   *lsp.Range `json:"range"`
+			Insert  *lsp.Range `json:"insert"`
+			Replace *lsp.Range `json:"replace"`
+			NewText string     `json:"newText"`
+		}{
+			Range:   &lsp.Range{Start: lsp.Position{Line: 0, Character: startChar}, End: lsp.Position{Line: 0, Character: endChar}},
+			NewText: newText,
+		}
+	}
+
+	t.Run("backspace_preserves_closing_paren", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "fo)")
+		a.view().Set(2, false)
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				return []lsp.Completion{{Label: "foo", TextEdit: newTextEdit(0, 2, "foo")}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		// Backspace from "fo|)" to "f|)" then accept with Tab -> must preserve ')'.
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		if a.completion == nil {
+			t.Fatal("expected completion popup to stay open after backspace inside prefix")
+		}
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		if got := d.Buffer.String(); got != "foo)" {
+			t.Fatalf("backspace + Tab ate text after caret: got %q, want %q", got, "foo)")
+		}
+	})
+
+	t.Run("insert_preserves_closing_paren", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "fo)")
+		a.view().Set(2, false)
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				return []lsp.Completion{{Label: "foobar", TextEdit: newTextEdit(0, 2, "foobar")}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		if got := d.Buffer.String(); got != "foobar)" {
+			t.Fatalf("insert + Tab corrupted suffix: got %q, want %q", got, "foobar)")
+		}
+	})
+
+	t.Run("same_line_additional_edit_after_cursor_shifts_with_backspace_and_insert", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "fo) // old")
+		a.view().Set(2, false)
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				return []lsp.Completion{{
+					Label:    "foobar",
+					TextEdit: newTextEdit(0, 2, "foobar"),
+					AdditionalTextEdits: []lsp.TextEdit{{
+						Range:   lsp.Range{Start: lsp.Position{Line: 0, Character: 4}, End: lsp.Position{Line: 0, Character: 10}},
+						NewText: "// new",
+					}},
+				}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		// Backspace -> "f|) // old", then insert 'o', 'b' -> "fob|) // old", then Tab.
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyRune, "o", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		if got := d.Buffer.String(); got != "foobar) // new" {
+			t.Fatalf("same-line additionalTextEdit shifted wrongly: got %q, want %q", got, "foobar) // new")
+		}
+	})
+
+	t.Run("in_flight_typing_maps_request_version_ranges", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "fo) // old")
+		a.view().Set(2, false)
+		gate := make(chan struct{})
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				<-gate
+				return []lsp.Completion{{
+					Label:    "foobar",
+					TextEdit: newTextEdit(0, 2, "foobar"),
+					AdditionalTextEdits: []lsp.TextEdit{{
+						Range:   lsp.Range{Start: lsp.Position{Line: 0, Character: 4}, End: lsp.Position{Line: 0, Character: 10}},
+						NewText: "// new",
+					}},
+				}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		// Type 'b' while request is still in-flight -> buffer becomes "fob) // old".
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		close(gate)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		if got := d.Buffer.String(); got != "foobar) // new" {
+			t.Fatalf("in-flight range mapping failed: got %q, want %q", got, "foobar) // new")
+		}
+	})
+
+	t.Run("unmappable_edit_discards_stale_and_schedules_refetch", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "ab)")
+		a.view().Set(2, false)
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				// TextEdit starts at byte 1 (not 0), so backspacing past byte 1 is unmappable.
+				return []lsp.Completion{{Label: "abc", TextEdit: newTextEdit(1, 2, "bc")}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		// First backspace deletes 'b' ([1,2) -> [1,1)), still valid.
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		// Second backspace deletes 'a' ([0,1)), which is before mStart=1 -> unmappable!
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		if a.completion != nil {
+			t.Fatalf("expected unmappable completion to be discarded, got %+v", a.completion.Items)
+		}
+		if a.completionDue.IsZero() {
+			t.Fatal("expected unmappable completion to schedule a refetch")
+		}
+	})
 }

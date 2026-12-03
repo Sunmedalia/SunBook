@@ -1,19 +1,20 @@
 """AI inline ghost-text completion provider for SunBook (completion.inline.v1).
 
-Python 3.9+ standard library only. Network calls run in a background worker thread
-so the JSON-RPC loop stays responsive and never trips the host 2s poll timeout.
+Python 3.9+ standard library only. Network calls run on a single bounded worker
+thread with a latest-only pending slot and active socket cancellation so rapid
+typing never accumulates concurrent HTTP requests or trips the 2s poll timeout.
 """
 from collections import OrderedDict
 import hashlib
+import http.client
+import inspect
 import json
 import socket
 import ssl
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from sunbook_plugin import (
     MAX_INLINE_COMPLETION_LINES,
@@ -26,9 +27,47 @@ MAX_RESPONSE = 512 * 1024
 CACHE_LIMIT = 32
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class _RequestCancelled(Exception):
+    pass
+
+
+class CancelToken:
+    """Thread-safe cooperative + callback cancellation handle for in-flight HTTP."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._callbacks = []
+
+    def is_cancelled(self):
+        with self._lock:
+            return self._cancelled
+
+    def on_cancel(self, fn):
+        call_now = False
+        with self._lock:
+            if self._cancelled:
+                call_now = True
+            else:
+                self._callbacks.append(fn)
+        if call_now:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def cancel(self):
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for fn in callbacks:
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 def parse_settings(values=None):
@@ -114,25 +153,87 @@ def sanitize_completion_text(text, suffix=""):
     return text
 
 
-def post_json(cfg, payload):
-    headers = {"Content-Type": "application/json"}
+def _abort_connection(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def post_json(cfg, payload, cancel_token=None):
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise _RequestCancelled()
+    url = urllib.parse.urlsplit(cfg["endpoint"])
+    path = url.path or "/"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "Connection": "close",
+    }
     if cfg.get("apiKey"):
         headers["Authorization"] = "Bearer " + cfg["apiKey"]
-    req = urllib.request.Request(
-        cfg["endpoint"],
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    if url.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            url.hostname,
+            url.port,
+            timeout=cfg["timeoutSeconds"],
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            url.hostname,
+            url.port,
+            timeout=cfg["timeoutSeconds"],
+        )
+
+    if cancel_token is not None:
+        cancel_token.on_cancel(lambda: _abort_connection(conn))
+        if cancel_token.is_cancelled():
+            _abort_connection(conn)
+            raise _RequestCancelled()
+
     try:
-        with opener.open(req, timeout=cfg["timeoutSeconds"]) as resp:
-            raw = resp.read(MAX_RESPONSE + 1)
-        if len(raw) > MAX_RESPONSE:
-            raise PluginError("AI response exceeds 512 KiB.")
-        return json.loads(raw)
-    except urllib.error.HTTPError as exc:
-        exc.close()
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        raw = resp.read(MAX_RESPONSE + 1)
+    except (TimeoutError, socket.timeout):
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise _RequestCancelled() from None
+        raise PluginError("Request timed out; check service availability or timeout-seconds.") from None
+    except ssl.SSLError:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise _RequestCancelled() from None
+        raise PluginError("TLS certificate validation failed; check endpoint certificates.") from None
+    except socket.gaierror:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise _RequestCancelled() from None
+        raise PluginError("DNS lookup failed; check endpoint hostname.") from None
+    except (http.client.HTTPException, OSError):
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise _RequestCancelled() from None
+        raise PluginError("Cannot connect to AI service; check endpoint and whether it is running.") from None
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise _RequestCancelled()
+    if status < 200 or status >= 300:
         hints = {
             400: "Request rejected; check model, api-mode, and max-tokens.",
             401: "Authentication failed; check API Key.",
@@ -140,27 +241,16 @@ def post_json(cfg, payload):
             404: "Endpoint or model not found; check API Endpoint and Model.",
             429: "Rate limit or quota exceeded; retry later.",
         }
-        raise PluginError(f"HTTP {exc.code}: {hints.get(exc.code, 'AI service error.')}") from None
-    except urllib.error.URLError as exc:
-        reason = exc.reason
-        if isinstance(reason, ssl.SSLError):
-            msg = "TLS certificate validation failed; check endpoint certificates."
-        elif isinstance(reason, (TimeoutError, socket.timeout)):
-            msg = "Request timed out; check service availability or timeout-seconds."
-        elif isinstance(reason, socket.gaierror):
-            msg = "DNS lookup failed; check endpoint hostname."
-        else:
-            msg = "Cannot connect to AI service; check endpoint and whether it is running."
-        raise PluginError(msg) from None
-    except (TimeoutError, socket.timeout):
-        raise PluginError("Request timed out; check service availability or timeout-seconds.") from None
-    except ssl.SSLError:
-        raise PluginError("TLS connection failed; check endpoint certificates.") from None
-    except (OSError, ValueError, TypeError):
+        raise PluginError(f"HTTP {status}: {hints.get(status, 'AI service error.')}")
+    if len(raw) > MAX_RESPONSE:
+        raise PluginError("AI response exceeds 512 KiB.")
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
         raise PluginError("AI service returned an invalid JSON response.") from None
 
 
-def request_inline_completion(cfg, ctx):
+def request_inline_completion(cfg, ctx, cancel_token=None):
     prefix = ctx.get("prefix", "")
     suffix = ctx.get("suffix", "")
     language = ctx.get("language", "") or "code"
@@ -174,7 +264,7 @@ def request_inline_completion(cfg, ctx):
                 "stream": False,
                 "options": {"num_predict": cfg["maxTokens"], "temperature": 0.1},
             }
-            data = post_json(cfg, payload)
+            data = post_json(cfg, payload, cancel_token=cancel_token)
             raw_text = data.get("response", "")
         else:
             payload = {
@@ -185,7 +275,7 @@ def request_inline_completion(cfg, ctx):
                 "temperature": 0.1,
                 "stream": False,
             }
-            data = post_json(cfg, payload)
+            data = post_json(cfg, payload, cancel_token=cancel_token)
             choices = data.get("choices") or []
             raw_text = choices[0].get("text", "") if choices and isinstance(choices[0], dict) else ""
     else:
@@ -205,7 +295,7 @@ def request_inline_completion(cfg, ctx):
                 {"role": "user", "content": user_msg},
             ],
         }
-        data = post_json(cfg, payload)
+        data = post_json(cfg, payload, cancel_token=cancel_token)
         choices = data.get("choices") or []
         raw_text = ""
         if choices and isinstance(choices[0], dict):
@@ -218,15 +308,36 @@ def request_inline_completion(cfg, ctx):
     return [{"text": cleaned}]
 
 
+def _requester_accepts_cancel(requester):
+    try:
+        sig = inspect.signature(requester)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 3 or "cancel_token" in sig.parameters
+
+
 class CompletionService:
     def __init__(self, requester=request_inline_completion):
         self.requester = requester
+        self._accepts_cancel = _requester_accepts_cancel(requester)
         self.lock = threading.Lock()
         self.cache = OrderedDict()
         self.active_req_id = 0
         self.active_done = False
         self.active_items = []
         self.active_error = None
+        # Single-concurrency worker state: at most 1 in-flight request + 1 latest pending slot.
+        self.worker_running = False
+        self.pending_job = None
+        self.in_flight_req_id = 0
+        self.in_flight_cancel = None
         self.test_running = False
         self.test_result = None
 
@@ -257,6 +368,53 @@ class CompletionService:
         while len(self.cache) > CACHE_LIMIT:
             self.cache.popitem(last=False)
 
+    def _call_requester(self, cfg, ctx, cancel_token):
+        if self._accepts_cancel:
+            return self.requester(cfg, ctx, cancel_token)
+        return self.requester(cfg, ctx)
+
+    def _worker_loop(self):
+        while True:
+            with self.lock:
+                if self.pending_job is None:
+                    self.worker_running = False
+                    self.in_flight_req_id = 0
+                    self.in_flight_cancel = None
+                    return
+                req_id, cfg_copy, ctx_copy, key = self.pending_job
+                self.pending_job = None
+                token = CancelToken()
+                self.in_flight_req_id = req_id
+                self.in_flight_cancel = token
+
+            items = []
+            err_msg = None
+            cancelled = False
+            try:
+                items = self._call_requester(cfg_copy, ctx_copy, token)
+            except _RequestCancelled:
+                cancelled = True
+            except PluginError as exc:
+                if token.is_cancelled():
+                    cancelled = True
+                else:
+                    err_msg = str(exc)
+            except Exception:
+                if token.is_cancelled():
+                    cancelled = True
+                else:
+                    err_msg = "Unexpected inline completion failure."
+
+            with self.lock:
+                self.in_flight_req_id = 0
+                self.in_flight_cancel = None
+                if not cancelled and err_msg is None:
+                    self._cache_put(key, items)
+                if not cancelled and self.active_req_id == req_id:
+                    self.active_items = items
+                    self.active_error = err_msg
+                    self.active_done = True
+
     def handle_inline_complete(self, plugin):
         if "completion.inline.v1" not in plugin.capabilities:
             raise PluginError("Update SunBook to a version supporting completion.inline.v1.")
@@ -267,11 +425,22 @@ class CompletionService:
         req_id = ctx.get("requestId", 0)
         key = self._cache_key(cfg, ctx)
 
+        stale_cancel = None
+        start_worker = False
         with self.lock:
             cached = self._cache_get(key)
             if cached is not None:
-                return {"inlineCompletion": {"items": cached}}
-            if req_id and req_id == self.active_req_id:
+                if req_id and req_id != self.active_req_id:
+                    self.active_req_id = req_id
+                    self.active_done = True
+                    self.active_items = list(cached)
+                    self.active_error = None
+                    self.pending_job = None
+                    if self.in_flight_cancel is not None and self.in_flight_req_id != req_id:
+                        stale_cancel = self.in_flight_cancel
+                else:
+                    return {"inlineCompletion": {"items": cached}}
+            elif req_id and req_id == self.active_req_id:
                 if not self.active_done:
                     return {"pending": True}
                 err = self.active_error
@@ -279,33 +448,25 @@ class CompletionService:
                 if err is not None:
                     raise PluginError(err)
                 return {"inlineCompletion": {"items": items}}
-            # Supersede any older in-flight request.
-            self.active_req_id = req_id
-            self.active_done = False
-            self.active_items = []
-            self.active_error = None
+            else:
+                # Replace any queued job with the latest request and cancel stale in-flight I/O.
+                self.active_req_id = req_id
+                self.active_done = False
+                self.active_items = []
+                self.active_error = None
+                self.pending_job = (req_id, dict(cfg), dict(ctx), key)
+                if self.in_flight_cancel is not None and self.in_flight_req_id != req_id:
+                    stale_cancel = self.in_flight_cancel
+                if not self.worker_running:
+                    self.worker_running = True
+                    start_worker = True
 
-        ctx_copy = dict(ctx)
-        cfg_copy = dict(cfg)
-
-        def worker():
-            items = []
-            err_msg = None
-            try:
-                items = self.requester(cfg_copy, ctx_copy)
-            except PluginError as exc:
-                err_msg = str(exc)
-            except Exception:
-                err_msg = "Unexpected inline completion failure."
-            with self.lock:
-                if err_msg is None:
-                    self._cache_put(key, items)
-                if self.active_req_id == req_id:
-                    self.active_items = items
-                    self.active_error = err_msg
-                    self.active_done = True
-
-        threading.Thread(target=worker, daemon=True).start()
+        if stale_cancel is not None:
+            stale_cancel.cancel()
+        if cached is not None:
+            return {"inlineCompletion": {"items": cached}}
+        if start_worker:
+            threading.Thread(target=self._worker_loop, daemon=True).start()
         return {"pending": True}
 
     def handle_test_connection(self, plugin):
@@ -325,7 +486,7 @@ class CompletionService:
             started = time.monotonic()
             try:
                 probe_ctx = {"language": "go", "prefix": "func add(a, b int) int {\n\treturn ", "suffix": "\n}"}
-                items = self.requester(cfg_copy, probe_ctx)
+                items = self._call_requester(cfg_copy, probe_ctx, CancelToken())
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 preview = items[0]["text"].splitlines()[0][:60] if items else "(empty suggestion)"
                 if cfg_copy["apiKey"]:

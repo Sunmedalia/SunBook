@@ -24,6 +24,10 @@ class FakeAIHandler(http.server.BaseHTTPRequestHandler):
             time.sleep(type(self).delay)
         if self.path.endswith("/v1/completions"):
             resp = {"choices": [{"text": "a + b"}]}
+        elif self.path.endswith("/v1/slow"):
+            if "slow-1" in body.get("prompt", ""):
+                time.sleep(3.0)
+            resp = {"choices": [{"text": "fast-ok"}]}
         elif self.path.endswith("/api/generate"):
             resp = {"response": "return err\n}"}
         elif self.path.endswith("/v1/chat/completions"):
@@ -145,6 +149,113 @@ class AICompleteTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertIn("Connection test passed", res["body"])
         self.assertNotIn("sk-secret", res["body"])
+
+    def test_bounded_concurrency_coalesces_burst_and_cancels_stale(self):
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        started_ids = []
+        first_entered = threading.Event()
+        first_cancelled = threading.Event()
+        release_first = threading.Event()
+
+        def blocking_requester(cfg, ctx, cancel_token):
+            nonlocal active, max_active
+            req_id = ctx["requestId"]
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                started_ids.append(req_id)
+            try:
+                if req_id == 1:
+                    cancel_token.on_cancel(first_cancelled.set)
+                    first_entered.set()
+                    release_first.wait(timeout=2)
+                return [{"text": f"reply-{req_id}"}]
+            finally:
+                with lock:
+                    active -= 1
+
+        plugin, _ = ai_complete.create_plugin(requester=blocking_requester)
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["completion.inline.v1"]})
+
+        settings = {"endpoint": f"http://127.0.0.1:{self.port}/v1/completions", "api-mode": "fim"}
+        res = plugin.dispatch("execute", {
+            "command": "inline-complete",
+            "settings": settings,
+            "inlineCompletion": {"language": "go", "prefix": "p1", "suffix": "", "requestId": 1},
+        })
+        self.assertTrue(res.get("pending"))
+        self.assertTrue(first_entered.wait(timeout=2))
+
+        # Burst 11 more distinct requests (requestId 2..12) while request 1 is blocked.
+        for req_id in range(2, 13):
+            r = plugin.dispatch("execute", {
+                "command": "inline-complete",
+                "settings": settings,
+                "inlineCompletion": {"language": "go", "prefix": f"p{req_id}", "suffix": "", "requestId": req_id},
+            })
+            self.assertTrue(r.get("pending"))
+
+        # Stale in-flight request 1 must have its cancel token triggered and concurrency stays 1.
+        self.assertTrue(first_cancelled.wait(timeout=1))
+        with lock:
+            self.assertEqual(max_active, 1)
+            self.assertEqual(started_ids, [1])
+
+        release_first.set()
+        final = None
+        for _ in range(100):
+            final = plugin.dispatch("execute", {
+                "command": "inline-complete",
+                "settings": settings,
+                "inlineCompletion": {"language": "go", "prefix": "p12", "suffix": "", "requestId": 12},
+            })
+            if not final.get("pending"):
+                break
+            time.sleep(0.01)
+        self.assertFalse(final.get("pending"))
+        self.assertEqual(final["inlineCompletion"]["items"], [{"text": "reply-12"}])
+        # Intermediate requests 2..11 were coalesced and never executed.
+        with lock:
+            self.assertEqual(max_active, 1)
+            self.assertEqual(started_ids, [1, 12])
+
+    def test_real_http_cancellation_aborts_stale_socket(self):
+        plugin, _ = ai_complete.create_plugin()
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["completion.inline.v1"]})
+        settings = {"endpoint": f"http://127.0.0.1:{self.port}/v1/slow", "api-mode": "fim", "timeout-seconds": 10}
+
+        # Start slow request 1 (would block 3s if not aborted).
+        r1 = plugin.dispatch("execute", {
+            "command": "inline-complete",
+            "settings": settings,
+            "inlineCompletion": {"language": "go", "prefix": "slow-1", "suffix": "", "requestId": 101},
+        })
+        self.assertTrue(r1.get("pending"))
+        time.sleep(0.05)
+
+        # Immediately supersede with fast request 2; stale socket abort lets req 2 finish well under 3s.
+        t0 = time.monotonic()
+        r2 = plugin.dispatch("execute", {
+            "command": "inline-complete",
+            "settings": settings,
+            "inlineCompletion": {"language": "go", "prefix": "fast-2", "suffix": "", "requestId": 102},
+        })
+        self.assertTrue(r2.get("pending"))
+        for _ in range(150):
+            r2 = plugin.dispatch("execute", {
+                "command": "inline-complete",
+                "settings": settings,
+                "inlineCompletion": {"language": "go", "prefix": "fast-2", "suffix": "", "requestId": 102},
+            })
+            if not r2.get("pending"):
+                break
+            time.sleep(0.01)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(r2.get("pending"))
+        self.assertEqual(r2["inlineCompletion"]["items"], [{"text": "fast-ok"}])
+        self.assertLess(elapsed, 1.5, f"expected stale HTTP socket abort, took {elapsed:.2f}s")
 
 
 if __name__ == "__main__":

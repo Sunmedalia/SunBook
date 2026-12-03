@@ -1179,11 +1179,33 @@ func (a *App) offsetAt(group, x, y int) int {
 	r := a.rects[group]
 	gutter := a.gutter(v)
 	dy := y - r.Y
-	if span := a.ghostVirtual[group]; span.Count > 0 {
-		if dy >= span.StartDY && dy < span.StartDY+span.Count {
-			dy = max(0, span.StartDY-1)
-		} else if dy >= span.StartDY+span.Count {
-			dy -= span.Count
+	screenCol := x - (r.X + gutter)
+	if span := a.ghostVirtual[group]; span.Active {
+		if dy == span.CursorDY {
+			if screenCol < 0 {
+				screenCol = 0
+			}
+			if screenCol < len(span.CursorRowCols) && span.CursorRowCols[screenCol] >= 0 {
+				return span.CursorRowCols[screenCol]
+			}
+			return span.CursorRowEndOffset
+		}
+		if span.Count > 0 {
+			if dy >= span.StartDY && dy < span.StartDY+span.Count {
+				if dy == span.LastVirtualDY && len(span.LastRowCols) > 0 {
+					if screenCol < 0 {
+						screenCol = 0
+					}
+					if screenCol < len(span.LastRowCols) && span.LastRowCols[screenCol] >= 0 {
+						return span.LastRowCols[screenCol]
+					}
+					return span.LastRowEndOffset
+				}
+				return span.CursorOffset
+			}
+			if dy >= span.StartDY+span.Count {
+				dy -= span.Count
+			}
 		}
 	}
 	if rows := a.editorRows[group]; len(rows) > 0 {

@@ -40,27 +40,43 @@ const (
 )
 
 type completionCandidate struct {
-	Item     lsp.Completion
-	Source   completionSource
-	Distance int
+	Item            lsp.Completion
+	Source          completionSource
+	Distance        int
+	Resolved        bool
+	HasMainEdit     bool
+	MainEdit        text.Edit
+	AdditionalEdits []text.Edit
+	InvalidEdit     bool
+}
+
+type completionRequestState struct {
+	Doc        *editor.Document
+	Version    int
+	Anchor     int
+	Head       int
+	Snapshot   *text.Buffer
+	Edits      []text.Edit
+	Unmappable bool
 }
 
 type completionState struct {
-	Doc         *editor.Document
-	Version     int
-	Head        int
-	Selected    int
-	Items       []lsp.Completion
-	Anchor      int
-	HasAnchor   bool
-	FetchHead   int
-	Top         int
-	Matches     [][]int
-	AllItems    []completionCandidate
-	Incomplete  bool
-	FromLSP     bool
-	TriggerChar string
-	Rect        rect
+	Doc               *editor.Document
+	Version           int
+	Head              int
+	Selected          int
+	Items             []lsp.Completion
+	VisibleCandidates []completionCandidate
+	Anchor            int
+	HasAnchor         bool
+	FetchHead         int
+	Top               int
+	Matches           [][]int
+	AllItems          []completionCandidate
+	Incomplete        bool
+	FromLSP           bool
+	TriggerChar       string
+	Rect              rect
 }
 
 func (a *App) cancelCompletion() {
@@ -68,6 +84,7 @@ func (a *App) cancelCompletion() {
 		a.completionCancel()
 		a.completionCancel = nil
 	}
+	a.completionReq = nil
 }
 
 func (a *App) dismissCompletion() {
@@ -158,9 +175,20 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 	a.cancelCompletion()
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.completionCancel = cancel
+	reqState := &completionRequestState{
+		Doc:      d,
+		Version:  version,
+		Anchor:   anchor,
+		Head:     head,
+		Snapshot: d.Buffer.Snapshot(),
+	}
+	a.completionReq = reqState
 	memberCtx := isMemberTriggerContext(d.Buffer, head, triggerChar)
 	c.Completion(ctx, d.Path, lsp.At(d.Buffer, head), triggerKind, triggerChar, func(list lsp.CompletionList, err error) {
 		a.post(func() {
+			if a.completionReq == reqState {
+				a.completionReq = nil
+			}
 			if err != nil {
 				if manual {
 					if a.cfg.LocalCompletionFallback() && !memberCtx {
@@ -179,10 +207,14 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 				return
 			}
 			// Allow results to apply smoothly if the user kept typing identifier chars
-			// after the request started, as long as cursor is still in the same prefix.
+			// after the request started, as long as edits since the request version
+			// can be reliably mapped.
 			curAnchor := completionPrefixAnchor(d.Buffer, curHead)
 			if d.Buffer.Version != version {
-				if curAnchor != anchor || curHead < anchor {
+				if reqState.Unmappable || curAnchor != anchor || curHead < anchor {
+					if a.cfg.AutoTriggerCompletion() {
+						a.scheduleCompletion(completionTriggerDelay, 1, "")
+					}
 					return
 				}
 				curRow, _ := d.Buffer.Position(curHead)
@@ -195,11 +227,27 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			}
 
 			candidates := make([]completionCandidate, 0, len(list.Items))
+			anyUnmappable := false
 			for _, it := range list.Items {
 				if it.Label == "" {
 					continue
 				}
-				candidates = append(candidates, completionCandidate{Item: it, Source: completionSrcLSP})
+				cand := completionCandidate{Item: it, Source: completionSrcLSP}
+				resolveCompletionCandidate(&cand, reqState.Snapshot, anchor, head)
+				if len(reqState.Edits) > 0 {
+					if !mapCandidateThroughEdits(&cand, reqState.Edits) {
+						anyUnmappable = true
+						continue
+					}
+				}
+				candidates = append(candidates, cand)
+			}
+			if anyUnmappable && len(candidates) == 0 {
+				a.completion = nil
+				if a.cfg.AutoTriggerCompletion() {
+					a.scheduleCompletion(completionTriggerDelay, 1, "")
+				}
+				return
 			}
 			if len(candidates) == 0 && a.cfg.LocalCompletionFallback() && !memberCtx {
 				a.applyLocalCompletion(d, curHead, curAnchor, manual)
@@ -220,7 +268,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 				HasAnchor:   true,
 				FetchHead:   head,
 				AllItems:    candidates,
-				Incomplete:  list.IsIncomplete,
+				Incomplete:  list.IsIncomplete || anyUnmappable,
 				FromLSP:     true,
 				TriggerChar: triggerChar,
 			}
@@ -234,6 +282,150 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			}
 		})
 	})
+}
+
+func resolveCompletionCandidate(cand *completionCandidate, b *text.Buffer, anchor, head int) {
+	if cand == nil || b == nil {
+		return
+	}
+	cand.Resolved = true
+	it := cand.Item
+	if it.TextEdit != nil {
+		rng := it.TextEdit.Range
+		if rng == nil {
+			rng = it.TextEdit.Replace
+		}
+		if rng == nil {
+			rng = it.TextEdit.Insert
+		}
+		if rng != nil {
+			edits, err := lsp.Edits(b, []lsp.TextEdit{{Range: *rng, NewText: it.TextEdit.NewText}})
+			if err != nil || len(edits) != 1 {
+				cand.InvalidEdit = true
+				return
+			}
+			cand.HasMainEdit = true
+			cand.MainEdit = edits[0]
+		} else {
+			cand.HasMainEdit = true
+			cand.MainEdit = text.Edit{Start: anchor, End: head, Text: it.TextEdit.NewText}
+		}
+	}
+	if len(it.AdditionalTextEdits) > 0 {
+		edits, err := lsp.Edits(b, it.AdditionalTextEdits)
+		if err != nil {
+			cand.InvalidEdit = true
+			return
+		}
+		cand.AdditionalEdits = edits
+	}
+}
+
+func mapCandidateThroughEdits(cand *completionCandidate, userEdits []text.Edit) bool {
+	if cand == nil || !cand.Resolved || cand.InvalidEdit || len(userEdits) == 0 {
+		return cand != nil && !cand.InvalidEdit
+	}
+	delta := 0
+	for _, raw := range userEdits {
+		uStart := raw.Start + delta
+		uEnd := raw.End + delta
+		uDelta := len(raw.Text) - (uEnd - uStart)
+		origMStart, origMEnd := -1, -1
+		if cand.HasMainEdit {
+			origMStart, origMEnd = cand.MainEdit.Start, cand.MainEdit.End
+			if uStart < origMStart || uEnd > origMEnd {
+				return false
+			}
+			newEnd := origMEnd + uDelta
+			if newEnd < origMStart {
+				return false
+			}
+			cand.MainEdit.End = newEnd
+		}
+		for i := range cand.AdditionalEdits {
+			ae := &cand.AdditionalEdits[i]
+			switch {
+			case ae.End < uStart || (ae.End == uStart && (!cand.HasMainEdit || ae.End <= origMStart)):
+				// Strictly before user edit: unchanged.
+			case ae.Start > uEnd || (ae.Start == uEnd && (!cand.HasMainEdit || ae.Start >= origMEnd)):
+				// Strictly after user edit: shift by delta.
+				ae.Start += uDelta
+				ae.End += uDelta
+			default:
+				// Overlaps user edit: cannot reliably map.
+				return false
+			}
+		}
+		delta += uDelta
+	}
+	return true
+}
+
+func (a *App) onCompletionBufferChanged(d *editor.Document) {
+	if d == nil || d.Buffer == nil {
+		return
+	}
+	lastEdits := d.Buffer.LastEdits
+	if req := a.completionReq; req != nil {
+		if req.Doc != d || len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
+			req.Unmappable = true
+			a.cancelCompletion()
+		} else {
+			e := lastEdits[0]
+			if e.Start < req.Anchor || e.End > req.Head {
+				req.Unmappable = true
+				a.cancelCompletion()
+			} else {
+				req.Edits = append(req.Edits, e)
+				req.Head += len(e.Text) - (e.End - e.Start)
+			}
+		}
+	}
+	c := a.completion
+	if c == nil || c.Doc != d {
+		return
+	}
+	if !a.completionPreserving {
+		a.completion = nil
+		return
+	}
+	if len(lastEdits) == 0 {
+		return
+	}
+	if !c.FromLSP {
+		return
+	}
+	// Map every resolved LSP candidate's primary & additional edits through the
+	// buffer transaction. If any candidate cannot be reliably mapped, drop it; if
+	// none remain (or edits became unmappable), discard stale popup and refetch.
+	mapped := c.AllItems[:0]
+	dropped := false
+	for _, cand := range c.AllItems {
+		if !cand.Resolved {
+			// Directly injected test state without a request snapshot: resolve now if still unedited.
+			mapped = append(mapped, cand)
+			continue
+		}
+		cp := cand
+		if len(cand.AdditionalEdits) > 0 {
+			cp.AdditionalEdits = append([]text.Edit(nil), cand.AdditionalEdits...)
+		}
+		if mapCandidateThroughEdits(&cp, lastEdits) {
+			mapped = append(mapped, cp)
+		} else {
+			dropped = true
+		}
+	}
+	c.AllItems = mapped
+	if dropped {
+		c.Incomplete = true
+	}
+	if len(c.AllItems) == 0 {
+		a.completion = nil
+		if a.cfg.AutoTriggerCompletion() {
+			a.scheduleCompletion(completionTriggerDelay, 1, "")
+		}
+	}
 }
 
 func (a *App) applyLocalCompletion(d *editor.Document, head, anchor int, manual bool) {
@@ -665,6 +857,13 @@ func (a *App) refilterCompletion() {
 			c.AllItems[i] = completionCandidate{Item: it, Source: completionSrcLSP}
 		}
 	}
+	if c.FromLSP && c.Version == b.Version {
+		for i := range c.AllItems {
+			if !c.AllItems[i].Resolved {
+				resolveCompletionCandidate(&c.AllItems[i], b, c.Anchor, c.Head)
+			}
+		}
+	}
 	if head < c.Anchor || head > b.Len() {
 		a.completion = nil
 		return
@@ -727,10 +926,12 @@ func (a *App) refilterCompletion() {
 	}
 
 	items := make([]lsp.Completion, len(scored))
+	visibleCands := make([]completionCandidate, len(scored))
 	matches := make([][]int, len(scored))
 	newSelected := 0
 	for i, sc := range scored {
 		items[i] = sc.cand.Item
+		visibleCands[i] = sc.cand
 		if prefix != "" {
 			matches[i] = fuzzyMatchPositions(sc.cand.Item.Label, prefix)
 		}
@@ -746,6 +947,7 @@ func (a *App) refilterCompletion() {
 	c.Version = b.Version
 	c.Head = head
 	c.Items = items
+	c.VisibleCandidates = visibleCands
 	c.Matches = matches
 	c.Selected = newSelected
 	if c.Selected < c.Top {
@@ -936,6 +1138,10 @@ func (a *App) acceptCompletion() {
 		return
 	}
 	it := c.Items[c.Selected]
+	if it.InsertTextFormat == 2 {
+		a.notify("Server returned a snippet despite snippetSupport=false; completion skipped")
+		return
+	}
 	s := it.InsertText
 	if s == "" {
 		s = it.Label
@@ -947,40 +1153,56 @@ func (a *App) acceptCompletion() {
 		lo = completionPrefixAnchor(b, hi)
 	}
 	edit := text.Edit{Start: lo, End: hi, Text: s}
-	if it.TextEdit != nil {
-		rng := it.TextEdit.Range
-		if rng == nil {
-			rng = it.TextEdit.Replace
+	var edits []text.Edit
+	var cand completionCandidate
+	if c.Selected < len(c.VisibleCandidates) {
+		cand = c.VisibleCandidates[c.Selected]
+	}
+	if cand.Resolved {
+		if cand.InvalidEdit {
+			a.notify("Completion contained an invalid edit range")
+			return
 		}
-		if rng == nil {
-			rng = it.TextEdit.Insert
+		if cand.HasMainEdit {
+			edit = cand.MainEdit
 		}
-		if rng != nil {
-			edit.Start = lsp.Offset(b, rng.Start)
-			edit.End = lsp.Offset(b, rng.End)
-			// If the user typed additional identifier characters after the LSP response
-			// was fetched, extend edit.End to the current caret so we don't leave trailing
-			// duplicate prefix characters behind.
-			if c.HasAnchor && c.Head > c.FetchHead && edit.End <= c.Head {
-				anchorRow, _ := b.Position(edit.End)
-				headRow, _ := b.Position(c.Head)
-				if anchorRow == headRow {
-					edit.End = c.Head
+		if len(cand.AdditionalEdits) > 0 {
+			edits = append(edits, cand.AdditionalEdits...)
+		}
+	} else {
+		if it.TextEdit != nil {
+			rng := it.TextEdit.Range
+			if rng == nil {
+				rng = it.TextEdit.Replace
+			}
+			if rng == nil {
+				rng = it.TextEdit.Insert
+			}
+			if rng != nil {
+				resolved, err := lsp.Edits(b, []lsp.TextEdit{{Range: *rng, NewText: it.TextEdit.NewText}})
+				if err != nil {
+					a.showError(err)
+					return
 				}
+				edit = resolved[0]
+			} else {
+				edit.Text = it.TextEdit.NewText
 			}
 		}
-		edit.Text = it.TextEdit.NewText
-	}
-	if it.InsertTextFormat == 2 {
-		a.notify("Server returned a snippet despite snippetSupport=false; completion skipped")
-		return
-	}
-	edits, e := lsp.Edits(b, it.AdditionalTextEdits)
-	if e != nil {
-		a.showError(e)
-		return
+		var e error
+		edits, e = lsp.Edits(b, it.AdditionalTextEdits)
+		if e != nil {
+			a.showError(e)
+			return
+		}
 	}
 	edits = append(edits, edit)
+	for _, ed := range edits {
+		if ed.Start < 0 || ed.End < ed.Start || ed.End > b.Len() {
+			a.notify("Completion edit range is out of date")
+			return
+		}
+	}
 	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
 	if !a.apply(edits) {
 		a.notify("Completion contained conflicting edits")

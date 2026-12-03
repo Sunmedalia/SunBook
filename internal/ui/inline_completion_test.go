@@ -103,7 +103,155 @@ func TestInlineGhostTextMultiLineVirtualRowsAndMouseMapping(t *testing.T) {
 			if row != 1 {
 				t.Fatalf("expected click below virtual ghost block to map to logical row 1, got row %d", row)
 			}
+			// Clicking on virtual ghost row 1 itself must land on the caret offset (15).
+			ghostOff := a.offsetAt(a.active, r.X+a.gutter(a.view())+4, r.Y+1)
+			if ghostOff != 15 {
+				t.Fatalf("expected click on virtual ghost line to land on caret 15, got %d", ghostOff)
+			}
 		})
+	}
+}
+
+func TestInlineGhostTextSingleLineClickGhostAndShiftedSuffix(t *testing.T) {
+	for _, wrap := range []string{"off", "on"} {
+		t.Run("wrap_"+wrap, func(t *testing.T) {
+			a, _ := testApp(t)
+			a.cfg.WordWrap = wrap
+			insertSource(a, "abCDxy")
+			// Caret at byte 2: "ab|CDxy", suggestion "123" renders as "ab123CDxy".
+			a.view().Set(2, false)
+			d := a.view().Doc
+			a.inlineCompletion = &inlineCompletionState{
+				Doc:     d,
+				Version: d.Buffer.Version,
+				Head:    2,
+				Items:   []string{"123"},
+			}
+			a.draw()
+
+			r := a.rects[a.active]
+			baseX := r.X + a.gutter(a.view())
+			checks := []struct {
+				name string
+				col  int
+				want int
+			}{
+				{"before_a", 0, 0},
+				{"before_b", 1, 1},
+				{"ghost_1", 2, 2},
+				{"ghost_2", 3, 2},
+				{"ghost_3", 4, 2},
+				{"shifted_C", 5, 2},
+				{"shifted_D", 6, 3},
+				{"shifted_x", 7, 4},
+				{"shifted_y", 8, 5},
+				{"after_end", 12, 6},
+			}
+			for _, tc := range checks {
+				if got := a.offsetAt(a.active, baseX+tc.col, r.Y); got != tc.want {
+					t.Errorf("%s (col %d): offsetAt = %d, want %d", tc.name, tc.col, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestInlineGhostTextMultiLineDeferredTailClickMapping(t *testing.T) {
+	a, _ := testApp(t)
+	insertSource(a, "abCDxy\nnext\n")
+	a.view().Set(2, false)
+	d := a.view().Doc
+	// Multi-line ghost "12\n34" renders row 0: "ab12", row 1: "34CDxy", row 2: "next".
+	a.inlineCompletion = &inlineCompletionState{
+		Doc:     d,
+		Version: d.Buffer.Version,
+		Head:    2,
+		Items:   []string{"12\n34"},
+	}
+	a.draw()
+	r := a.rects[a.active]
+	baseX := r.X + a.gutter(a.view())
+	// Click ghost '1' on row 0 -> caret (2).
+	if got := a.offsetAt(a.active, baseX+2, r.Y); got != 2 {
+		t.Fatalf("row0 ghost click = %d, want 2", got)
+	}
+	// Click ghost '3' on virtual row 1 -> caret (2).
+	if got := a.offsetAt(a.active, baseX+0, r.Y+1); got != 2 {
+		t.Fatalf("row1 ghost click = %d, want 2", got)
+	}
+	// Click deferred tail 'C' (col 2), 'D' (col 3), 'x' (col 4) on virtual row 1 -> offsets 2, 3, 4.
+	if got := a.offsetAt(a.active, baseX+2, r.Y+1); got != 2 {
+		t.Fatalf("row1 tail 'C' click = %d, want 2", got)
+	}
+	if got := a.offsetAt(a.active, baseX+3, r.Y+1); got != 3 {
+		t.Fatalf("row1 tail 'D' click = %d, want 3", got)
+	}
+	if got := a.offsetAt(a.active, baseX+4, r.Y+1); got != 4 {
+		t.Fatalf("row1 tail 'x' click = %d, want 4", got)
+	}
+}
+
+func TestInlineGhostTextTypeThroughTrimsAllCandidatesAndPreservesSelection(t *testing.T) {
+	// Reviewer repro: buffer "f", candidates ["oo", "or"], type 'o', switch to 2nd, Tab -> "for".
+	a, _ := testApp(t)
+	insertSource(a, "f")
+	a.view().Set(1, false)
+	d := a.view().Doc
+	a.inlineCompletion = &inlineCompletionState{
+		Doc:     d,
+		Version: d.Buffer.Version,
+		Head:    1,
+		Items:   []string{"oo", "or"},
+		Index:   0,
+	}
+
+	a.key(tcell.NewEventKey(tcell.KeyRune, "o", tcell.ModNone))
+	if a.inlineCompletion == nil || len(a.inlineCompletion.Items) != 2 || a.inlineCompletion.Items[0] != "o" || a.inlineCompletion.Items[1] != "r" {
+		t.Fatalf("expected all matching candidates trimmed to [o r], got %+v", a.inlineCompletion)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModAlt))
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if got := d.Buffer.String(); got != "for" {
+		t.Fatalf("expected 'for' after type-through + cycle + Tab, got %q", got)
+	}
+
+	// Non-matching candidates are dropped while preserving selected item index.
+	a2, _ := testApp(t)
+	insertSource(a2, "f")
+	a2.view().Set(1, false)
+	d2 := a2.view().Doc
+	a2.inlineCompletion = &inlineCompletionState{
+		Doc:     d2,
+		Version: d2.Buffer.Version,
+		Head:    1,
+		Items:   []string{"oo", "ar", "or"},
+		Index:   2, // "or" selected
+	}
+	a2.key(tcell.NewEventKey(tcell.KeyRune, "o", tcell.ModNone))
+	if a2.inlineCompletion == nil || len(a2.inlineCompletion.Items) != 2 || a2.inlineCompletion.Items[0] != "o" || a2.inlineCompletion.Items[1] != "r" || a2.inlineCompletion.Index != 1 {
+		t.Fatalf("expected [o r] with selected Index=1 preserved, got %+v", a2.inlineCompletion)
+	}
+
+	// Word-accept also trims all shared-prefix candidates cleanly.
+	a3, _ := testApp(t)
+	insertSource(a3, "")
+	a3.view().Set(0, false)
+	d3 := a3.view().Doc
+	a3.inlineCompletion = &inlineCompletionState{
+		Doc:     d3,
+		Version: d3.Buffer.Version,
+		Head:    0,
+		Items:   []string{"computeValue(x)", "computeValue(y)"},
+		Index:   0,
+	}
+	a3.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModCtrl))
+	if a3.inlineCompletion == nil || len(a3.inlineCompletion.Items) != 2 || a3.inlineCompletion.Items[0] != "(x)" || a3.inlineCompletion.Items[1] != "(y)" {
+		t.Fatalf("expected word-accept to preserve trimmed sibling candidates [(x) (y)], got %+v", a3.inlineCompletion)
+	}
+	a3.key(tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModAlt))
+	a3.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if got := d3.Buffer.String(); got != "computeValue(y)" {
+		t.Fatalf("expected 'computeValue(y)', got %q", got)
 	}
 }
 

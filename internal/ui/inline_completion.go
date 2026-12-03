@@ -37,8 +37,16 @@ var defaultInlineCompletionExcludes = []string{
 }
 
 type ghostVirtualSpan struct {
-	StartDY int
-	Count   int
+	Active             bool
+	CursorDY           int
+	CursorOffset       int
+	CursorRowCols      []int
+	CursorRowEndOffset int
+	StartDY            int
+	Count              int
+	LastVirtualDY      int
+	LastRowCols        []int
+	LastRowEndOffset   int
 }
 
 type inlineCompletionState struct {
@@ -420,8 +428,47 @@ func (a *App) runScheduledInlineCompletion(now time.Time) {
 	}
 }
 
+func trimInlineCandidatesByPrefix(items []string, selectedIdx int, prefix string) ([]string, int, bool) {
+	if prefix == "" || len(items) == 0 {
+		return nil, 0, false
+	}
+	if selectedIdx < 0 || selectedIdx >= len(items) {
+		selectedIdx = 0
+	}
+	kept := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	nextIndex := 0
+	foundSelected := false
+	for i, item := range items {
+		if !strings.HasPrefix(item, prefix) {
+			continue
+		}
+		rest := item[len(prefix):]
+		if rest == "" {
+			if i == selectedIdx {
+				return nil, 0, true
+			}
+			continue
+		}
+		if seen[rest] {
+			continue
+		}
+		seen[rest] = true
+		if i == selectedIdx {
+			nextIndex = len(kept)
+			foundSelected = true
+		}
+		kept = append(kept, rest)
+	}
+	if !foundSelected {
+		nextIndex = 0
+	}
+	return kept, nextIndex, false
+}
+
 // handleInlineCompletionAfterType advances active ghost text in-place when the
-// user types a matching prefix (zero flicker, zero re-request), or reschedules.
+// user types a matching prefix (zero flicker, zero re-request), trimming all
+// matching candidates, dropping non-matching ones, and preserving selection.
 func (a *App) handleInlineCompletionAfterType(typed string) {
 	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.readOnly {
 		a.clearInlineCompletion()
@@ -433,19 +480,17 @@ func (a *App) handleInlineCompletionAfterType(typed string) {
 		return
 	}
 	s := a.inlineCompletion
-	if s != nil && s.Doc == v.Doc && typed != "" {
-		cur := s.currentText()
-		if v.Head() == s.Head+len(typed) && strings.HasPrefix(cur, typed) {
-			rest := cur[len(typed):]
-			if rest == "" {
-				a.clearInlineCompletion()
-			} else {
-				s.Items[s.Index] = rest
-				s.Version = v.Doc.Buffer.Version
-				s.Head = v.Head()
-				a.invalidate()
-				return
-			}
+	if s != nil && s.Doc == v.Doc && typed != "" && v.Head() == s.Head+len(typed) {
+		kept, nextIdx, completedSelected := trimInlineCandidatesByPrefix(s.Items, s.Index, typed)
+		if completedSelected {
+			a.clearInlineCompletion()
+		} else if len(kept) > 0 {
+			s.Items = kept
+			s.Index = nextIdx
+			s.Version = v.Doc.Buffer.Version
+			s.Head = v.Head()
+			a.invalidate()
+			return
 		} else {
 			a.clearInlineCompletion()
 		}
@@ -563,7 +608,7 @@ func (a *App) acceptInlineCompletionWord() bool {
 		return a.acceptInlineCompletion()
 	}
 	head := s.Head
-	rest := cur[len(chunk):]
+	kept, nextIdx, _ := trimInlineCandidatesByPrefix(s.Items, s.Index, chunk)
 	doc := s.Doc
 	pluginID := s.PluginID
 	reqID := s.RequestID
@@ -573,14 +618,16 @@ func (a *App) acceptInlineCompletionWord() bool {
 	}
 	newHead := head + len(chunk)
 	a.view().Set(newHead, false)
-	a.inlineCompletion = &inlineCompletionState{
-		Doc:       doc,
-		Version:   doc.Buffer.Version,
-		Head:      newHead,
-		PluginID:  pluginID,
-		RequestID: reqID,
-		Items:     []string{rest},
-		Index:     0,
+	if len(kept) > 0 {
+		a.inlineCompletion = &inlineCompletionState{
+			Doc:       doc,
+			Version:   doc.Buffer.Version,
+			Head:      newHead,
+			PluginID:  pluginID,
+			RequestID: reqID,
+			Items:     kept,
+			Index:     nextIdx,
+		}
 	}
 	a.reveal()
 	a.invalidate()

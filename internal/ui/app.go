@@ -217,6 +217,7 @@ type App struct {
 	highlightRunning                                      map[*editor.Document]bool
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	completionCancel                                      context.CancelFunc
+	completionReq                                         *completionRequestState
 	completion                                            *completionState
 	completionDue                                         time.Time
 	completionTriggerKind                                 int
@@ -641,7 +642,6 @@ func (a *App) changed(d *editor.Document) {
 		p.Due = time.Now().Add(100 * time.Millisecond)
 	}
 	a.scheduleMaintenance(d)
-	a.cancelCompletion()
 	a.hoverFloat = nil
 	a.semanticSel = semanticSelectionState{}
 	a.keepDocument(d)
@@ -680,9 +680,7 @@ func (a *App) changed(d *editor.Document) {
 	}
 	a.scheduleHighlight(d)
 	a.onGitDocumentChanged(d)
-	if !a.completionPreserving || (a.completion != nil && a.completion.Doc != d) {
-		a.completion = nil
-	}
+	a.onCompletionBufferChanged(d)
 	if !a.inlineCompletionPreserving || (a.inlineCompletion != nil && a.inlineCompletion.Doc != d) {
 		a.clearInlineCompletion()
 	}
