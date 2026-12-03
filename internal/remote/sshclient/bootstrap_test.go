@@ -69,7 +69,9 @@ func TestMockSSHFullBootstrapDeployAttachReuseAndKill(t *testing.T) {
 	if repoRoot == "" {
 		t.Skip("sunbook source root not found")
 	}
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID=testmock", "-o", builtBin, "./cmd/sunbook")
+	buildTag := "testmock-" + randomNonce()[:8]
+	expectedServerID := "0.4.0-" + buildTag
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID="+buildTag, "-o", builtBin, "./cmd/sunbook")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build sunbook failed: %s (%v)", string(out), err)
@@ -79,8 +81,8 @@ func TestMockSSHFullBootstrapDeployAttachReuseAndKill(t *testing.T) {
 		t.Fatalf("sunbook --server-id failed: %v", err)
 	}
 	serverID := strings.TrimSpace(string(idOut))
-	if serverID != "0.4.0-testmock" {
-		t.Fatalf("unexpected server-id: %q", serverID)
+	if serverID != expectedServerID {
+		t.Fatalf("unexpected server-id: %q (want %q)", serverID, expectedServerID)
 	}
 
 	// Create an isolated fake remote HOME (with a space to exercise shell quoting)
@@ -139,7 +141,7 @@ exec /bin/sh -c "$cmd"
 		Target:        sshcfg.Target{Host: "mockbox"},
 		Config:        cfg,
 		Version:       "0.4.0",
-		RawBuildID:    "testmock",
+		RawBuildID:    buildTag,
 		ServerBuildID: serverID,
 		Executable:    builtBin,
 		CacheDir:      filepath.Join(binDir, "cache"),
@@ -225,7 +227,9 @@ func TestReconnectRetiresOldTransportAndSerializesConcurrentDisconnect(t *testin
 	if repoRoot == "" {
 		t.Skip("sunbook source root not found")
 	}
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID=testreconn", "-o", builtBin, "./cmd/sunbook")
+	buildTag := "testreconn-" + randomNonce()[:8]
+	serverID := "0.4.0-" + buildTag
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID="+buildTag, "-o", builtBin, "./cmd/sunbook")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build sunbook failed: %s (%v)", string(out), err)
@@ -290,8 +294,8 @@ exec /bin/sh -c "$cmd"
 		Target:        sshcfg.Target{Host: "mockbox"},
 		Config:        cfg,
 		Version:       "0.4.0",
-		RawBuildID:    "testreconn",
-		ServerBuildID: "0.4.0-testreconn",
+		RawBuildID:    buildTag,
+		ServerBuildID: serverID,
 		Executable:    builtBin,
 		CacheDir:      filepath.Join(binDir, "cache"),
 	}
@@ -419,5 +423,162 @@ exec /bin/sh -c "$cmd"
 	}
 	if _, err := rb.Stat(ctx, remoteHome); err != nil {
 		t.Fatalf("Stat failed after concurrent manual reconnects: %v", err)
+	}
+}
+
+func TestFallbackSocketsIsolatedAcrossLongRemoteHomes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	binDir := t.TempDir()
+	builtBin := filepath.Join(binDir, "sunbook")
+	repoRoot := findSunBookSourceRoot("")
+	if repoRoot == "" {
+		t.Skip("sunbook source root not found")
+	}
+	buildTag := "testfb-" + randomNonce()[:8]
+	serverID := "0.4.0-" + buildTag
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X main.version=0.4.0 -X main.buildID="+buildTag, "-o", builtBin, "./cmd/sunbook")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build sunbook failed: %s (%v)", string(out), err)
+	}
+
+	makeMockHost := func(name string) (string, ConnectOptions) {
+		t.Helper()
+		// Create deliberately long HOME and TMPDIR (> 70 chars each) so both hosts
+		// are forced onto the /tmp/sb-srv-<uid>/ fallback socket path.
+		base := t.TempDir()
+		longHome := filepath.Join(base, strings.Repeat(name+"_home_segment_", 4), "home")
+		longTmp := filepath.Join(base, strings.Repeat(name+"_tmp_segment_", 4), "tmp")
+		if err := os.MkdirAll(longHome, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(longTmp, 0755); err != nil {
+			t.Fatal(err)
+		}
+		mockSSH := filepath.Join(binDir, "mock-ssh-"+name)
+		mockScript := `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -o|-p|-F) shift 2 ;;
+    -T|-A|-q|-v) shift ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+IFS=' '
+cmd="$*"
+export HOME=` + shellQuote(longHome) + `
+export TMPDIR=` + shellQuote(longTmp) + `
+exec /bin/sh -c "$cmd"
+`
+		if err := os.WriteFile(mockSSH, []byte(mockScript), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.SSH.Binary = mockSSH
+		cfg.SSH.ServerDownload = "local"
+		f := false
+		cfg.SSH.UseControlMaster = &f
+		opts := ConnectOptions{
+			Target:        sshcfg.Target{Host: "mock-" + name},
+			Config:        cfg,
+			Version:       "0.4.0",
+			RawBuildID:    buildTag,
+			ServerBuildID: serverID,
+			Executable:    builtBin,
+			CacheDir:      filepath.Join(binDir, "cache-"+name),
+		}
+		t.Cleanup(func() {
+			kctx, kcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer kcancel()
+			_ = KillRemoteServer(kctx, opts)
+		})
+		return longHome, opts
+	}
+
+	homeA, optsA := makeMockHost("alpha")
+	homeB, optsB := makeMockHost("beta")
+
+	// Connect both long-HOME hosts concurrently using the exact same ServerBuildID.
+	type connRes struct {
+		rb  *RemoteBackend
+		err error
+	}
+	chA := make(chan connRes, 1)
+	chB := make(chan connRes, 1)
+	go func() {
+		rb, err := Connect(ctx, optsA)
+		chA <- connRes{rb, err}
+	}()
+	go func() {
+		rb, err := Connect(ctx, optsB)
+		chB <- connRes{rb, err}
+	}()
+
+	resA, resB := <-chA, <-chB
+	if resA.err != nil {
+		t.Fatalf("Connect alpha failed: %v", resA.err)
+	}
+	defer resA.rb.Close()
+	if resB.err != nil {
+		t.Fatalf("Connect beta failed: %v", resB.err)
+	}
+	defer resB.rb.Close()
+
+	resA.rb.mu.RLock()
+	sockA := resA.rb.boot.Socket
+	resA.rb.mu.RUnlock()
+	resB.rb.mu.RLock()
+	sockB := resB.rb.boot.Socket
+	resB.rb.mu.RUnlock()
+
+	if !strings.HasPrefix(sockA, "/tmp/sb-srv-") || !strings.HasPrefix(sockB, "/tmp/sb-srv-") {
+		t.Fatalf("expected both hosts to use /tmp fallback socket, got sockA=%q sockB=%q", sockA, sockB)
+	}
+	if sockA == sockB {
+		t.Fatalf("distinct remote homes collided on fallback socket %q", sockA)
+	}
+	if resA.rb.Target().ServerPID == resB.rb.Target().ServerPID {
+		t.Fatalf("distinct remote homes shared server PID %d", resA.rb.Target().ServerPID)
+	}
+
+	// Both daemons work independently.
+	fileA := filepath.Join(homeA, "a.txt")
+	fileB := filepath.Join(homeB, "b.txt")
+	if err := resA.rb.CreateFile(ctx, fileA); err != nil {
+		t.Fatalf("alpha CreateFile failed: %v", err)
+	}
+	if err := resB.rb.CreateFile(ctx, fileB); err != nil {
+		t.Fatalf("beta CreateFile failed: %v", err)
+	}
+
+	// Killing alpha removes alpha's fallback socket while leaving beta's daemon and socket intact.
+	_ = resA.rb.Close()
+	if err := KillRemoteServer(ctx, optsA); err != nil {
+		t.Fatalf("KillRemoteServer alpha failed: %v", err)
+	}
+	if _, err := os.Stat(sockA); !os.IsNotExist(err) {
+		t.Fatalf("expected alpha fallback socket %q to be removed, stat err=%v", sockA, err)
+	}
+	if _, err := os.Stat(sockB); err != nil {
+		t.Fatalf("expected beta fallback socket %q to remain after killing alpha: %v", sockB, err)
+	}
+	if _, err := resB.rb.Stat(ctx, fileB); err != nil {
+		t.Fatalf("beta Stat failed after killing alpha: %v", err)
+	}
+
+	// Killing beta removes beta's fallback socket cleanly.
+	_ = resB.rb.Close()
+	if err := KillRemoteServer(ctx, optsB); err != nil {
+		t.Fatalf("KillRemoteServer beta failed: %v", err)
+	}
+	if _, err := os.Stat(sockB); !os.IsNotExist(err) {
+		t.Fatalf("expected beta fallback socket %q to be removed, stat err=%v", sockB, err)
 	}
 }

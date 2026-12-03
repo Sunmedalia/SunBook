@@ -3,17 +3,22 @@ package sshclient
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	"sunbook/internal/lsp"
 	"sunbook/internal/remote/server"
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
@@ -232,5 +237,261 @@ func TestRemoteBackendEndToEndWithRealServer(t *testing.T) {
 	docOut, err := rb.Doctor(ctx, config.Default())
 	if err != nil || !strings.Contains(docOut, "Remote SunBook Server") {
 		t.Fatalf("Doctor unexpected: %q err=%v", docOut, err)
+	}
+}
+
+type fakeLSPStdio struct {
+	io.Reader
+	io.Writer
+}
+
+func (fakeLSPStdio) Close() error { return nil }
+
+// TestFakeLSPHelper acts as a minimal stdio LSP server subprocess when
+// SUNBOOK_TEST_REMOTE_LSP=1 is set.
+func TestFakeLSPHelper(t *testing.T) {
+	if os.Getenv("SUNBOOK_TEST_REMOTE_LSP") != "1" {
+		return
+	}
+	stream := jsonrpc2.NewBufferedStream(fakeLSPStdio{os.Stdin, os.Stdout}, jsonrpc2.VSCodeObjectCodec{})
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{
+				"capabilities": map[string]any{
+					"completionProvider": map[string]any{},
+					"textDocumentSync":   1,
+				},
+			}, nil
+		case "textDocument/completion":
+			return []lsp.Completion{{Label: "RemoteAlive"}}, nil
+		case "shutdown":
+			return nil, nil
+		case "exit":
+			os.Exit(0)
+		}
+		return nil, nil
+	})
+	conn := jsonrpc2.NewConn(context.Background(), stream, handler)
+	<-conn.DisconnectNotify()
+	os.Exit(0)
+}
+
+func TestRemoteTerminalAndLSPRPCsScopedToCreatingTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-scope-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.4.0",
+		BuildID:      "0.4.0-scope-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	rb, err := NewRemoteBackendFromConn(ctx, dial(), srv.Token(), "0.4.0-scope-test", workspace.Target{Host: "testhost", DisplayHost: "testhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	root := t.TempDir()
+	testFile := filepath.Join(root, "main.go")
+	if err := os.WriteFile(testFile, []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a small wrapper script that launches this test binary as the fake LSP helper.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspWrapper := filepath.Join(root, "fake-lsp.sh")
+	lspScript := "#!/bin/sh\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspWrapper, []byte(lspScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lspCfg := config.Server{Command: lspWrapper}
+
+	// 1. Open PTY #1 and LSP #1 on transport 1.
+	var mu1 sync.Mutex
+	var out1 bytes.Buffer
+	got1 := make(chan struct{}, 1)
+	exit1 := make(chan struct{}, 1)
+	term1, err := rb.StartTerminal(ctx, "/bin/sh", root, 80, 24, func(data []byte) {
+		mu1.Lock()
+		out1.Write(data)
+		ok := strings.Contains(out1.String(), "TERM1_READY")
+		mu1.Unlock()
+		if ok {
+			select {
+			case got1 <- struct{}{}:
+			default:
+			}
+		}
+	}, func(error) {
+		select {
+		case exit1 <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartTerminal #1 failed: %v", err)
+	}
+	if err := term1.SendInput("echo TERM1_READY", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for term1 output")
+	}
+
+	lsp1, err := rb.StartLSP(ctx, root, lspCfg, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP #1 failed: %v", err)
+	}
+
+	// 2. Simulate reconnect by installing a fresh authenticated transport on rb.
+	// The server creates a new clientSession whose PTY and LSP IDs start at 1 again.
+	if err := rb.attachTransport(ctx, dial(), nil, srv.Token(), "0.4.0-scope-test", nil); err != nil {
+		t.Fatalf("attachTransport replacement failed: %v", err)
+	}
+	select {
+	case <-exit1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected stale term1 to observe exit when transport 1 was retired")
+	}
+
+	// 3. Open PTY #2 and LSP #2 on transport 2 (both receive session-local ID 1).
+	var mu2 sync.Mutex
+	var out2 bytes.Buffer
+	got2Before := make(chan struct{}, 1)
+	got2After := make(chan struct{}, 1)
+	exit2 := make(chan struct{}, 1)
+	term2, err := rb.StartTerminal(ctx, "/bin/sh", root, 80, 24, func(data []byte) {
+		mu2.Lock()
+		out2.Write(data)
+		s := out2.String()
+		mu2.Unlock()
+		if strings.Contains(s, "TERM2_BEFORE") {
+			select {
+			case got2Before <- struct{}{}:
+			default:
+			}
+		}
+		if strings.Contains(s, "TERM2_AFTER_STALE_CLOSE") {
+			select {
+			case got2After <- struct{}{}:
+			default:
+			}
+		}
+	}, func(error) {
+		select {
+		case exit2 <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartTerminal #2 failed: %v", err)
+	}
+	defer term2.Close()
+
+	if err := term2.SendInput("echo TERM2_BEFORE", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got2Before:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for term2 initial output")
+	}
+
+	lsp2, err := rb.StartLSP(ctx, root, lspCfg, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP #2 failed: %v", err)
+	}
+	defer lsp2.Close()
+
+	// 4. Close (and resize) the stale handles from transport 1. Neither may affect
+	// transport 2's active PTY or LSP that happen to share session-local ID 1.
+	_ = term1.Resize(40, 10)
+	term1.Close()
+	lsp1.Close()
+
+	// Give any erroneously forwarded close RPC time to take effect if regression existed.
+	select {
+	case <-exit2:
+		t.Fatal("closing stale term1 killed active term2 on replacement transport")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := term2.Resize(100, 30); err != nil {
+		t.Fatalf("term2 Resize failed after closing stale term1: %v", err)
+	}
+	if err := term2.SendInput("echo TERM2_AFTER_STALE_CLOSE", terminal.InputOptions{Submit: true}); err != nil {
+		t.Fatalf("term2 SendInput failed after closing stale term1: %v", err)
+	}
+	select {
+	case <-got2After:
+	case <-exit2:
+		t.Fatal("term2 exited unexpectedly after closing stale term1")
+	case <-time.After(5 * time.Second):
+		mu2.Lock()
+		got := out2.String()
+		mu2.Unlock()
+		t.Fatalf("timed out waiting for term2 output after closing stale term1; got %q", got)
+	}
+
+	// Verify lsp2 is still responsive (and its Done channel hasn't closed) after closing stale lsp1.
+	select {
+	case <-lsp2.Done():
+		t.Fatal("closing stale lsp1 killed active lsp2 on replacement transport")
+	default:
+	}
+	lspResCh := make(chan []lsp.Completion, 1)
+	lspErrCh := make(chan error, 1)
+	lsp2.Request(ctx, "textDocument/completion", map[string]any{
+		"textDocument": map[string]any{"uri": "file://" + testFile},
+	}, func(raw json.RawMessage, err error) {
+		if err != nil {
+			lspErrCh <- err
+			return
+		}
+		var items []lsp.Completion
+		if uerr := json.Unmarshal(raw, &items); uerr != nil {
+			lspErrCh <- uerr
+			return
+		}
+		lspResCh <- items
+	})
+	select {
+	case err := <-lspErrCh:
+		t.Fatalf("lsp2 completion request failed after closing stale lsp1: %v", err)
+	case items := <-lspResCh:
+		if len(items) != 1 || items[0].Label != "RemoteAlive" {
+			t.Fatalf("unexpected lsp2 completion items: %+v", items)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for lsp2 completion response after closing stale lsp1")
 	}
 }

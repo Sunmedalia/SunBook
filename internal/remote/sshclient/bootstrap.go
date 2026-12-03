@@ -64,6 +64,46 @@ func shortHash(s string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+// resolveSocketShellSnippet computes RUN_DIR, CANON_HOME, HOME_HASH, SOCK,
+// SHORT_RUN, FALLBACK_TMP_SOCK, TOK, PIDF, and LOGF identically in both the
+// bootstrap and kill scripts so long HOME/TMPDIR fallback sockets stay isolated
+// per canonical remote home and are cleaned up with the same path calculation.
+const resolveSocketShellSnippet = `
+CANON_HOME=$(cd "$HOME_DIR" 2>/dev/null && pwd -P 2>/dev/null || printf '%s' "$HOME_DIR")
+RUN_DIR="$HOME_DIR/.sunbook-server/run"
+hash_home() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print substr($1, 1, 12)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print substr($1, 1, 12)}'
+  elif command -v cksum >/dev/null 2>&1; then
+    printf '%s' "$1" | cksum | awk '{printf "%s-%s", $1, $2}'
+  else
+    printf '0'
+  fi
+}
+HOME_HASH=$(hash_home "$CANON_HOME")
+UID_NUM=$(id -u 2>/dev/null || echo 0)
+SOCK="$RUN_DIR/s-${BUILD_HASH}.sock"
+SHORT_RUN=""
+FALLBACK_TMP_SOCK="/tmp/sb-srv-${UID_NUM}/s-${HOME_HASH}-${BUILD_HASH}.sock"
+if [ "${#SOCK}" -gt 90 ]; then
+  TMP_BASE="${TMPDIR:-/tmp}"
+  TMP_BASE="${TMP_BASE%/}"
+  [ -n "$TMP_BASE" ] || TMP_BASE="/tmp"
+  SHORT_RUN="${TMP_BASE}/sb-srv-${UID_NUM}"
+  CAND="${SHORT_RUN}/s-${HOME_HASH}-${BUILD_HASH}.sock"
+  if [ "${#CAND}" -gt 90 ]; then
+    SHORT_RUN="/tmp/sb-srv-${UID_NUM}"
+    CAND="$FALLBACK_TMP_SOCK"
+  fi
+  SOCK="$CAND"
+fi
+TOK="$RUN_DIR/s-${BUILD_HASH}.token"
+PIDF="$RUN_DIR/s-${BUILD_HASH}.pid"
+LOGF="$RUN_DIR/s-${BUILD_HASH}.log"
+`
+
 func buildBootstrapScript(p bootstrapParams) (string, error) {
 	if !validBuildIDRe.MatchString(p.BuildID) {
 		return "", fmt.Errorf("invalid server build ID %q", p.BuildID)
@@ -236,22 +276,11 @@ if ! bin_valid; then
 fi
 
 # Choose a Unix socket path safely under the ~104-byte sun_path limit.
-SOCK="$RUN_DIR/s-${BUILD_HASH}.sock"
-if [ "${#SOCK}" -gt 90 ]; then
-  UID_NUM=$(id -u 2>/dev/null || echo 0)
-  SHORT_RUN="${TMPDIR:-/tmp}/sb-srv-${UID_NUM}"
-  CAND="${SHORT_RUN}/s-${BUILD_HASH}.sock"
-  if [ "${#CAND}" -gt 90 ]; then
-    SHORT_RUN="/tmp/sb-srv-${UID_NUM}"
-    CAND="${SHORT_RUN}/s-${BUILD_HASH}.sock"
-  fi
+` + resolveSocketShellSnippet + `
+if [ -n "$SHORT_RUN" ]; then
   mkdir -p "$SHORT_RUN" || fail "cannot create $SHORT_RUN"
   chmod 700 "$SHORT_RUN" 2>/dev/null || true
-  SOCK="$CAND"
 fi
-TOK="$RUN_DIR/s-${BUILD_HASH}.token"
-PIDF="$RUN_DIR/s-${BUILD_HASH}.pid"
-LOGF="$RUN_DIR/s-${BUILD_HASH}.log"
 
 if [ "$START_SRV" = "1" ]; then
   ALIVE=0
@@ -392,10 +421,7 @@ func buildKillServerScript(buildID string) string {
 	fmt.Fprintf(&b, "BUILD_HASH=%s\n", shellQuote(shortHash(buildID)))
 	b.WriteString(`
 HOME_DIR="${HOME:-$(eval echo ~ 2>/dev/null || pwd)}"
-RUN_DIR="$HOME_DIR/.sunbook-server/run"
-PIDF="$RUN_DIR/s-${BUILD_HASH}.pid"
-SOCK="$RUN_DIR/s-${BUILD_HASH}.sock"
-TOK="$RUN_DIR/s-${BUILD_HASH}.token"
+` + resolveSocketShellSnippet + `
 if [ -f "$PIDF" ]; then
   PID=$(cat "$PIDF" 2>/dev/null | tr -d '\r\n' || true)
   if [ -n "$PID" ]; then
@@ -404,8 +430,7 @@ if [ -f "$PIDF" ]; then
     kill -9 "$PID" 2>/dev/null || true
   fi
 fi
-UID_NUM=$(id -u 2>/dev/null || echo 0)
-rm -f "$PIDF" "$SOCK" "$TOK" "${TMPDIR:-/tmp}/sb-srv-${UID_NUM}/s-${BUILD_HASH}.sock" "/tmp/sb-srv-${UID_NUM}/s-${BUILD_HASH}.sock" 2>/dev/null || true
+rm -f "$PIDF" "$SOCK" "$TOK" "$FALLBACK_TMP_SOCK" 2>/dev/null || true
 echo "OK"
 `)
 	return b.String()

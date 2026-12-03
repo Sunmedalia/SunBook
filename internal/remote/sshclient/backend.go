@@ -478,12 +478,8 @@ func (r *RemoteBackend) failPendingSearches(err error) {
 	}
 }
 
-func (r *RemoteBackend) rpc(ctx context.Context, method string, params, result any) error {
-	r.mu.RLock()
-	conn := r.rpcConn
-	st := r.state
-	r.mu.RUnlock()
-	if conn == nil || st != workspace.StateConnected {
+func rpcOnConn(ctx context.Context, conn *jsonrpc2.Conn, method string, params, result any) error {
+	if conn == nil {
 		return ErrRemoteDisconnected
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -497,15 +493,31 @@ func (r *RemoteBackend) rpc(ctx context.Context, method string, params, result a
 	return nil
 }
 
-func (r *RemoteBackend) openStream() (*mux.Stream, error) {
+func (r *RemoteBackend) rpc(ctx context.Context, method string, params, result any) error {
 	r.mu.RLock()
-	m := r.muxSess
+	conn := r.rpcConn
 	st := r.state
 	r.mu.RUnlock()
-	if m == nil || st != workspace.StateConnected {
-		return nil, ErrRemoteDisconnected
+	if conn == nil || st != workspace.StateConnected {
+		return ErrRemoteDisconnected
 	}
-	return m.OpenStream()
+	return rpcOnConn(ctx, conn, method, params, result)
+}
+
+func (r *RemoteBackend) openStreamWithConn() (*mux.Stream, *jsonrpc2.Conn, error) {
+	r.mu.RLock()
+	m := r.muxSess
+	conn := r.rpcConn
+	st := r.state
+	r.mu.RUnlock()
+	if m == nil || conn == nil || st != workspace.StateConnected {
+		return nil, nil, ErrRemoteDisconnected
+	}
+	stStream, err := m.OpenStream()
+	if err != nil {
+		return nil, nil, err
+	}
+	return stStream, conn, nil
 }
 
 // Target / Lifecycle
@@ -704,7 +716,15 @@ func (r *RemoteBackend) Search(ctx context.Context, root, query string, opts sea
 		r.searchMu.Unlock()
 	}()
 
-	if err := r.rpc(ctx, protocol.MethodSearchStart, protocol.SearchStartParams{
+	r.mu.RLock()
+	conn := r.rpcConn
+	st := r.state
+	r.mu.RUnlock()
+	if conn == nil || st != workspace.StateConnected {
+		return nil, false, ErrRemoteDisconnected
+	}
+
+	if err := rpcOnConn(ctx, conn, protocol.MethodSearchStart, protocol.SearchStartParams{
 		SearchID: id,
 		Root:     root,
 		Query:    query,
@@ -716,7 +736,7 @@ func (r *RemoteBackend) Search(ctx context.Context, root, query string, opts sea
 	select {
 	case <-ctx.Done():
 		cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = r.rpc(cancelCtx, protocol.MethodSearchCancel, protocol.SearchCancelParams{SearchID: id}, nil)
+		_ = rpcOnConn(cancelCtx, conn, protocol.MethodSearchCancel, protocol.SearchCancelParams{SearchID: id}, nil)
 		cancel()
 		return nil, false, ctx.Err()
 	case done := <-w.done:
@@ -875,12 +895,12 @@ func (r *RemoteBackend) GitStashDrop(ctx context.Context, root, ref string) erro
 
 // LSP & Formatting RPCs
 func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
-	st, err := r.openStream()
+	st, conn, err := r.openStreamWithConn()
 	if err != nil {
 		return nil, err
 	}
 	var res protocol.LSPOpenResult
-	if err := r.rpc(ctx, protocol.MethodLSPOpen, protocol.LSPOpenParams{
+	if err := rpcOnConn(ctx, conn, protocol.MethodLSPOpen, protocol.LSPOpenParams{
 		StreamID: st.ID(),
 		Root:     root,
 		Server:   server,
@@ -890,7 +910,7 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 	}
 	closeExtra := func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = r.rpc(cctx, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
+		_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
 		cancel()
 		_ = st.Close()
 	}
@@ -910,7 +930,7 @@ func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content 
 
 // Remote PTY Backend
 type remotePTYBackend struct {
-	r      *RemoteBackend
+	conn   *jsonrpc2.Conn
 	id     uint64
 	stream *mux.Stream
 	once   sync.Once
@@ -922,13 +942,13 @@ func (b *remotePTYBackend) Wait() error                 { return nil }
 func (b *remotePTYBackend) Resize(w, h int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return b.r.rpc(ctx, protocol.MethodPTYResize, protocol.PTYResizeParams{ID: b.id, Width: w, Height: h}, nil)
+	return rpcOnConn(ctx, b.conn, protocol.MethodPTYResize, protocol.PTYResizeParams{ID: b.id, Width: w, Height: h}, nil)
 }
 func (b *remotePTYBackend) Inspect(shell string) (terminal.Inspection, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var res protocol.PTYInspectResult
-	if err := b.r.rpc(ctx, protocol.MethodPTYInspect, protocol.PTYInspectParams{ID: b.id, Shell: shell}, &res); err != nil {
+	if err := rpcOnConn(ctx, b.conn, protocol.MethodPTYInspect, protocol.PTYInspectParams{ID: b.id, Shell: shell}, &res); err != nil {
 		return terminal.Inspection{}, false
 	}
 	return res.Inspection, true
@@ -936,7 +956,7 @@ func (b *remotePTYBackend) Inspect(shell string) (terminal.Inspection, bool) {
 func (b *remotePTYBackend) Close() error {
 	b.once.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = b.r.rpc(ctx, protocol.MethodPTYClose, protocol.PTYCloseParams{ID: b.id}, nil)
+		_ = rpcOnConn(ctx, b.conn, protocol.MethodPTYClose, protocol.PTYCloseParams{ID: b.id}, nil)
 		cancel()
 		_ = b.stream.Close()
 	})
@@ -944,12 +964,12 @@ func (b *remotePTYBackend) Close() error {
 }
 
 func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error) {
-	st, err := r.openStream()
+	st, conn, err := r.openStreamWithConn()
 	if err != nil {
 		return nil, err
 	}
 	var res protocol.PTYOpenResult
-	if err := r.rpc(ctx, protocol.MethodPTYOpen, protocol.PTYOpenParams{
+	if err := rpcOnConn(ctx, conn, protocol.MethodPTYOpen, protocol.PTYOpenParams{
 		StreamID: st.ID(),
 		Shell:    shell,
 		Dir:      dir,
@@ -959,7 +979,7 @@ func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w,
 		_ = st.Close()
 		return nil, err
 	}
-	be := &remotePTYBackend{r: r, id: res.ID, stream: st}
+	be := &remotePTYBackend{conn: conn, id: res.ID, stream: st}
 	return terminal.StartBackend(be, w, h, onOutput, onExit)
 }
 
