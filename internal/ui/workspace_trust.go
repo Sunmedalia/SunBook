@@ -2,7 +2,7 @@ package ui
 
 import (
 	"fmt"
-	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,8 +14,17 @@ import (
 )
 
 func canonicalFolderPath(path string) string {
-	if strings.TrimSpace(path) == "" {
+	path = strings.TrimSpace(path)
+	if path == "" {
 		return ""
+	}
+	if strings.HasPrefix(path, "ssh://") {
+		rest := strings.TrimPrefix(path, "ssh://")
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return "ssh://" + rest
+		}
+		return "ssh://" + rest[:slash] + stdpath.Clean(rest[slash:])
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
@@ -27,11 +36,63 @@ func canonicalFolderPath(path string) string {
 	return path
 }
 
+func (a *App) canonicalFolderPath(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if strings.HasPrefix(dir, "ssh://") {
+		return canonicalFolderPath(dir)
+	}
+	if a.isRemote() {
+		clean := stdpath.Clean(dir)
+		if real, err := a.workspace().EvalSymlinks(a.ctx, clean); err == nil && real != "" {
+			clean = stdpath.Clean(real)
+		}
+		return clean
+	}
+	return canonicalFolderPath(dir)
+}
+
+func (a *App) trustKey(dir string) string {
+	if strings.HasPrefix(dir, "ssh://") {
+		return canonicalFolderPath(dir)
+	}
+	canon := a.canonicalFolderPath(dir)
+	if canon == "" {
+		return ""
+	}
+	return a.workspace().TrustKey(canon)
+}
+
 func isPathWithin(base, target string) bool {
 	base = canonicalFolderPath(base)
 	target = canonicalFolderPath(target)
 	if base == "" || target == "" {
 		return false
+	}
+	baseRemote := strings.HasPrefix(base, "ssh://")
+	targetRemote := strings.HasPrefix(target, "ssh://")
+	if baseRemote != targetRemote {
+		return false
+	}
+	if baseRemote {
+		bRest := strings.TrimPrefix(base, "ssh://")
+		tRest := strings.TrimPrefix(target, "ssh://")
+		bSlash := strings.IndexByte(bRest, '/')
+		tSlash := strings.IndexByte(tRest, '/')
+		if bSlash < 0 || tSlash < 0 || bRest[:bSlash] != tRest[:tSlash] {
+			return false
+		}
+		bPath := stdpath.Clean(bRest[bSlash:])
+		tPath := stdpath.Clean(tRest[tSlash:])
+		if bPath == tPath {
+			return true
+		}
+		if bPath == "/" {
+			return strings.HasPrefix(tPath, "/")
+		}
+		return strings.HasPrefix(tPath, bPath+"/")
 	}
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
@@ -41,7 +102,7 @@ func isPathWithin(base, target string) bool {
 }
 
 func (a *App) isFolderTrusted(dir string) bool {
-	target := canonicalFolderPath(dir)
+	target := a.trustKey(dir)
 	if target == "" {
 		return false
 	}
@@ -79,7 +140,7 @@ func appendTrustedPath(list []string, dir string) ([]string, bool) {
 }
 
 func (a *App) trustFolder(dir string) error {
-	dir = canonicalFolderPath(dir)
+	dir = a.trustKey(dir)
 	if dir == "" {
 		return nil
 	}
@@ -179,6 +240,9 @@ func (a *App) updateWindowTitle() {
 		return
 	}
 	title := "SunBook — " + filepath.Base(a.root)
+	if t := a.workspace().Target(); t.IsRemote {
+		title += " [SSH: " + t.Authority() + "]"
+	}
 	if a.readOnly {
 		title += " [Read-Only]"
 	}
@@ -278,16 +342,16 @@ func (a *App) manageTrustedFolders() {
 }
 
 func (a *App) openWorkspaceFolder(path string) error {
-	resolved := openPath(a.root, strings.TrimSpace(path))
-	st, err := os.Stat(resolved)
+	resolved := a.resolveOpenPath(a.root, strings.TrimSpace(path))
+	st, err := a.workspace().Stat(a.ctx, resolved)
 	if err != nil {
 		return err
 	}
-	if !st.IsDir() {
+	if !st.IsDir {
 		return fmt.Errorf("choose a folder")
 	}
-	resolved = canonicalFolderPath(resolved)
-	if resolved == canonicalFolderPath(a.root) {
+	resolved = a.canonicalFolderPath(resolved)
+	if resolved == a.canonicalFolderPath(a.root) {
 		if !a.readOnly {
 			a.modal = nil
 			a.notify("Already open: " + filepath.Base(resolved))
@@ -306,7 +370,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 }
 
 func (a *App) promptTrustFolder(dir string, current bool) {
-	dir = canonicalFolderPath(dir)
+	dir = a.canonicalFolderPath(dir)
 	name := filepath.Base(dir)
 	if name == "" || name == "." {
 		name = dir
@@ -372,7 +436,7 @@ func (a *App) promptTrustFolder(dir string, current bool) {
 }
 
 func (a *App) confirmAndSwitchWorkspace(path string, readOnly, recordTrust bool) {
-	path = canonicalFolderPath(path)
+	path = a.canonicalFolderPath(path)
 	var next func(int)
 	next = func(i int) {
 		if i < len(a.docs) {
@@ -480,7 +544,14 @@ func (a *App) applySwitchWorkspace(path string, readOnly bool, trustSaveErr erro
 	a.active = 0
 	a.expanded = map[string]bool{path: true}
 	if !a.restoreSession() {
-		a.addDocument(editor.New())
+		d := editor.New()
+		d.SetStore(a.workspace().FileStore())
+		a.addDocument(d)
+	}
+	if a.isRemote() {
+		a.recordRecentRemote(a.workspace().Target(), path)
+	} else {
+		a.localRoot = path
 	}
 	a.scanTree()
 	a.gitSeq++

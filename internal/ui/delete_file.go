@@ -1,10 +1,11 @@
 package ui
 
 import (
-	"os"
+	"errors"
 	"path/filepath"
 
 	"sunbook/internal/editor"
+	"sunbook/internal/workspace"
 )
 
 func (a *App) deleteExplorerFile() {
@@ -16,7 +17,7 @@ func (a *App) deleteExplorerFile() {
 		return
 	}
 	path := a.tree[a.treeSelected].Path
-	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+	if info, err := a.workspace().Lstat(a.ctx, path); err == nil && info.IsDir {
 		a.confirmDeleteFolder(path, info)
 		return
 	}
@@ -31,12 +32,13 @@ func (a *App) confirmDeleteFile(path string) {
 		a.notify("Untitled files have no file on disk to delete")
 		return
 	}
-	info, err := os.Lstat(path)
+	ws := a.workspace()
+	info, err := ws.Lstat(a.ctx, path)
 	if err != nil {
 		a.showError(err)
 		return
 	}
-	if info.IsDir() {
+	if info.IsDir {
 		a.notify("Select a file to delete")
 		return
 	}
@@ -48,16 +50,11 @@ func (a *App) confirmDeleteFile(path string) {
 	}
 	a.setModal(&modal{Title: "Delete " + a.directoryLabel(path) + "?", Compact: true, Hint: hint,
 		Items: []item{{Label: "Delete from disk", Action: func() {
-			current, err := os.Lstat(path)
-			if err != nil {
-				a.showError(err)
-				return
-			}
-			if !os.SameFile(info, current) {
-				a.notify("File was replaced; select it again before deleting")
-				return
-			}
-			if err := os.Remove(path); err != nil {
+			if err := ws.Remove(a.ctx, path, &info); err != nil {
+				if errors.Is(err, workspace.ErrFileReplaced) {
+					a.notify("File was replaced; select it again before deleting")
+					return
+				}
 				a.showError(err)
 				return
 			}

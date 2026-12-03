@@ -28,13 +28,14 @@ func (a *App) refreshGitLog() {
 	seq := a.gitLogSeq
 	a.gitLogReading = true
 	hasCommits := a.git.HasCommits
+	ws := a.workspace()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
 		var revisions []gitservice.Revision
 		var err error
 		if hasCommits {
-			revisions, err = gitservice.Log(ctx, root, path)
+			revisions, err = ws.GitLog(ctx, root, path)
 		}
 		a.postQuiet(func() {
 			if seq != a.gitLogSeq || workspace != a.root || a.readOnly {
@@ -195,7 +196,8 @@ func (a *App) openGitRevision() {
 		return
 	}
 	r := a.gitLog[a.gitLogSelected]
-	a.readGitText("Diff: Commit "+r.Hash, func(ctx context.Context, root string) (string, error) { return gitservice.Show(ctx, root, r.Hash, "") })
+	ws := a.workspace()
+	a.readGitText("Diff: Commit "+r.Hash, func(ctx context.Context, root string) (string, error) { return ws.GitShow(ctx, root, r.Hash, "") })
 }
 
 func (a *App) gitLogKey(e *tcell.EventKey, name string) {

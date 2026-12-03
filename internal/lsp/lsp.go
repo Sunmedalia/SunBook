@@ -230,6 +230,7 @@ type syncedBuffer struct {
 type Client struct {
 	conn          *jsonrpc2.Conn
 	cmd           *exec.Cmd
+	closeExtra    func()
 	ctx           context.Context
 	cancel        context.CancelFunc
 	queueMu       sync.Mutex
@@ -252,10 +253,8 @@ type Client struct {
 
 func Start(parent context.Context, root string, s config.Server, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	c := &Client{ctx: ctx, cancel: cancel, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
 	cmd := exec.CommandContext(ctx, s.Command, s.Args...)
 	cmd.Dir = root
-	c.cmd = cmd
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		cancel()
@@ -274,15 +273,36 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		cancel()
 		return nil, e
 	}
-	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(&transport{ReadCloser: out, writer: in}, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c))
+	return startClient(ctx, cancel, root, s, cmd, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+}
+
+// StartStream initializes an LSP client over an already-connected bidirectional
+// byte stream (for example, a multiplexed stream to a remote SunBook server).
+func StartStream(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	ctx, cancel := context.WithCancel(parent)
+	return startClient(ctx, cancel, root, s, nil, rw, wait, closeExtra, false, onDiagnostics, onMessage)
+}
+
+func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	c := &Client{ctx: ctx, cancel: cancel, cmd: cmd, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
+	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c))
 	go func() {
-		err := cmd.Wait()
+		var err error
+		if wait != nil {
+			err = wait()
+		} else {
+			<-c.conn.DisconnectNotify()
+		}
 		unexpected := ctx.Err() == nil
 		cancel()
 		close(c.done)
 		_ = c.conn.Close()
 		if unexpected {
-			onMessage(fmt.Sprintf("%s exited: %v", s.Command, err))
+			if err != nil {
+				onMessage(fmt.Sprintf("%s exited: %v", s.Command, err))
+			} else {
+				onMessage(fmt.Sprintf("%s exited", s.Command))
+			}
 		}
 	}()
 	initCtx, initCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -290,7 +310,11 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 	var result struct {
 		Capabilities map[string]json.RawMessage `json:"capabilities"`
 	}
-	params := map[string]any{"processId": os.Getpid(), "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
+	var processID any
+	if localPID {
+		processID = os.Getpid()
+	}
+	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
 		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}},
 		"textDocument": map[string]any{
@@ -320,7 +344,7 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 	if s.InitializationOptions != nil {
 		params["initializationOptions"] = s.InitializationOptions
 	}
-	if e = c.conn.Call(initCtx, "initialize", params, &result); e != nil {
+	if e := c.conn.Call(initCtx, "initialize", params, &result); e != nil {
 		c.Close()
 		return nil, fmt.Errorf("initialize %s: %w", s.Command, e)
 	}
@@ -330,7 +354,7 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		c.Close()
 		return nil, errors.New("language server did not select UTF-16 positions")
 	}
-	if e = c.conn.Notify(ctx, "initialized", map[string]any{}); e != nil {
+	if e := c.conn.Notify(ctx, "initialized", map[string]any{}); e != nil {
 		c.Close()
 		return nil, e
 	}
@@ -608,6 +632,9 @@ func (c *Client) Close() {
 		c.cancel()
 		if c.conn != nil {
 			_ = c.conn.Close()
+		}
+		if c.closeExtra != nil {
+			c.closeExtra()
 		}
 		if c.cmd != nil && c.cmd.Process != nil {
 			select {

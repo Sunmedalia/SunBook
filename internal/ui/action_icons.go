@@ -103,6 +103,22 @@ func (a *App) actionIcon(id, label string) string {
 		nerd, plain = "\uf04b", "▶"
 	case "search.stop":
 		nerd, plain = "\uf04d", "■"
+	case "activity.remote", "remote.sidebar", "remote.menu":
+		nerd, plain = "\uf233", "⇄"
+	case "remote.connect":
+		nerd, plain = "+", "+"
+	case "remote.refresh":
+		nerd, plain = "\uf021", "↻"
+	case "remote.openConfig", "remote.settings":
+		nerd, plain = "\uf013", "⚙"
+	case "remote.disconnect":
+		nerd, plain = "\uf00d", "×"
+	case "remote.reconnect":
+		nerd, plain = "\uf021", "↻"
+	case "remote.log":
+		nerd, plain = "\uf05a", "ℹ"
+	case "remote.killServer":
+		nerd, plain = "\uf1f8", "⌫"
 	}
 	if a.cfg.ActivityIcons == "unicode" {
 		return plain

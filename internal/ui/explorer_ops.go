@@ -1,14 +1,15 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/workspace"
 )
 
 func isPathOrChild(path, root string) bool {
@@ -116,12 +117,13 @@ func (a *App) renameExplorerSelected() {
 		a.notify("Cannot rename workspace root")
 		return
 	}
-	info, err := os.Lstat(src)
+	ws := a.workspace()
+	info, err := ws.Lstat(a.ctx, src)
 	if err != nil {
 		a.showError(err)
 		return
 	}
-	isDir := info.IsDir()
+	isDir := info.IsDir
 	const defaultHint = "Enter renames · Ctrl+U clears · Esc cancels"
 	m := &modal{
 		Title:        "Rename " + filepath.Base(src),
@@ -138,7 +140,7 @@ func (a *App) renameExplorerSelected() {
 			m.Hint = "Enter a new name"
 			return
 		}
-		dst := resolveTargetPath(filepath.Dir(src), raw)
+		dst := a.resolveTargetPath(filepath.Dir(src), raw)
 		if dst == src {
 			a.modal = nil
 			return
@@ -151,11 +153,11 @@ func (a *App) renameExplorerSelected() {
 			m.Hint = "Cannot rename a folder into itself"
 			return
 		}
-		if dstInfo, err := os.Lstat(dst); err == nil {
+		if dstInfo, err := ws.Lstat(a.ctx, dst); err == nil {
 			caseOnly := filepath.Dir(src) == filepath.Dir(dst) &&
 				strings.EqualFold(filepath.Base(src), filepath.Base(dst)) &&
 				filepath.Base(src) != filepath.Base(dst) &&
-				os.SameFile(info, dstInfo)
+				info.SameFile(dstInfo)
 			if !caseOnly {
 				m.Hint = "Destination already exists; choose another name"
 				return
@@ -175,27 +177,17 @@ func (a *App) renameExplorerSelected() {
 				return
 			}
 		}
-		current, err := os.Lstat(src)
-		if err != nil {
-			a.showError(err)
-			return
-		}
-		if !os.SameFile(info, current) {
-			m.Hint = "Selected item changed on disk; reopen rename"
-			return
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-			m.Hint = "Could not create parent folder"
-			a.showError(err)
-			return
-		}
-		if err := os.Rename(src, dst); err != nil {
+		if err := ws.Rename(a.ctx, src, dst, &info); err != nil {
+			if errors.Is(err, workspace.ErrFileReplaced) {
+				m.Hint = "Selected item changed on disk; reopen rename"
+				return
+			}
 			m.Hint = "Rename failed; check path and permissions"
 			a.showError(err)
 			return
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			if resolved, err := filepath.EvalSymlinks(dst); err == nil {
+		if !info.IsSymlink {
+			if resolved, err := ws.EvalSymlinks(a.ctx, dst); err == nil {
 				dst = resolved
 			}
 		}
@@ -236,12 +228,13 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 		a.notify("Cannot move or copy workspace root")
 		return
 	}
-	info, err := os.Lstat(src)
+	ws := a.workspace()
+	info, err := ws.Lstat(a.ctx, src)
 	if err != nil {
 		a.showError(err)
 		return
 	}
-	isDir := info.IsDir()
+	isDir := info.IsDir
 	initial := filepath.Base(src)
 	if rel, err := filepath.Rel(a.root, src); err == nil {
 		initial = filepath.ToSlash(rel)
@@ -276,10 +269,10 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			return
 		}
 		trailingSep := hasTrailingPathSeparator(raw)
-		dst := resolveTargetPath(a.root, raw)
+		dst := a.resolveTargetPath(a.root, raw)
 		if trailingSep {
 			dst = filepath.Join(dst, filepath.Base(src))
-		} else if st, err := os.Stat(dst); err == nil && st.IsDir() && dst != src {
+		} else if st, err := ws.Stat(a.ctx, dst); err == nil && st.IsDir && dst != src {
 			dst = filepath.Join(dst, filepath.Base(src))
 		}
 		if !a.withinRoot(dst) || dst == a.root {
@@ -294,7 +287,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			m.Hint = "Cannot move or copy a folder into itself"
 			return
 		}
-		if _, err := os.Lstat(dst); err == nil {
+		if _, err := ws.Lstat(a.ctx, dst); err == nil {
 			m.Hint = "Destination already exists; choose another path"
 			return
 		} else if !os.IsNotExist(err) {
@@ -312,35 +305,29 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 				return
 			}
 		}
-		current, err := os.Lstat(src)
-		if err != nil {
-			a.showError(err)
-			return
-		}
-		if !os.SameFile(info, current) {
-			m.Hint = "Selected item changed on disk; try again"
-			return
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-			m.Hint = "Could not create destination folder"
-			a.showError(err)
-			return
-		}
 		if copyMode {
-			if err := copyPathExclusive(src, dst); err != nil {
+			if err := ws.Copy(a.ctx, src, dst, &info); err != nil {
+				if errors.Is(err, workspace.ErrFileReplaced) {
+					m.Hint = "Selected item changed on disk; try again"
+					return
+				}
 				m.Hint = "Copy failed; check destination and permissions"
 				a.showError(err)
 				return
 			}
 		} else {
-			if err := os.Rename(src, dst); err != nil {
+			if err := ws.Rename(a.ctx, src, dst, &info); err != nil {
+				if errors.Is(err, workspace.ErrFileReplaced) {
+					m.Hint = "Selected item changed on disk; try again"
+					return
+				}
 				m.Hint = "Move failed; check destination and permissions"
 				a.showError(err)
 				return
 			}
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			if resolved, err := filepath.EvalSymlinks(dst); err == nil {
+		if !info.IsSymlink {
+			if resolved, err := ws.EvalSymlinks(a.ctx, dst); err == nil {
 				dst = resolved
 			}
 		}
@@ -371,77 +358,10 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 }
 
 func copyPathExclusive(src, dst string) error {
-	info, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		return os.Symlink(target, dst)
-	}
-	if info.IsDir() {
-		if err := os.Mkdir(dst, info.Mode().Perm()); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(src)
-		if err != nil {
-			_ = os.RemoveAll(dst)
-			return err
-		}
-		for _, entry := range entries {
-			if err := copyPathExclusive(filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())); err != nil {
-				_ = os.RemoveAll(dst)
-				return err
-			}
-		}
-		return nil
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("cannot copy special file %s", filepath.Base(src))
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	return out.Close()
+	return workspace.CopyPathExclusive(src, dst)
 }
 
-func countFolderEntries(root string, limit int) (int, bool) {
-	count := 0
-	capped := false
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || path == root {
-			return nil
-		}
-		count++
-		if count >= limit {
-			capped = true
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return count, capped
-}
-
-func (a *App) confirmDeleteFolder(path string, info os.FileInfo) {
+func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 	if a.requireWritable() {
 		return
 	}
@@ -449,7 +369,8 @@ func (a *App) confirmDeleteFolder(path string, info os.FileInfo) {
 		a.notify("Cannot delete workspace root")
 		return
 	}
-	count, capped := countFolderEntries(path, 1000)
+	ws := a.workspace()
+	count, capped, _ := ws.CountEntries(a.ctx, path, 1000)
 	dirtyCount := 0
 	for _, d := range a.docs {
 		if isPathOrChild(d.Path, path) && d.Dirty() {
@@ -478,16 +399,11 @@ func (a *App) confirmDeleteFolder(path string, info os.FileInfo) {
 		Hint:    hint,
 		Items: []item{
 			{Label: actionLabel, Action: func() {
-				current, err := os.Lstat(path)
-				if err != nil {
-					a.showError(err)
-					return
-				}
-				if !current.IsDir() || !os.SameFile(info, current) {
-					a.notify("Folder was replaced; select it again before deleting")
-					return
-				}
-				if err := os.RemoveAll(path); err != nil {
+				if err := ws.RemoveAll(a.ctx, path, &info); err != nil {
+					if errors.Is(err, workspace.ErrFileReplaced) {
+						a.notify("Folder was replaced; select it again before deleting")
+						return
+					}
 					a.showError(err)
 					return
 				}

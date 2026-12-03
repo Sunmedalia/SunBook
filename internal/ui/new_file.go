@@ -58,7 +58,7 @@ func (a *App) openNewModal(folder bool) {
 			a.createFolder(m, dir, raw)
 			return
 		}
-		path := resolveTargetPath(dir, raw)
+		path := a.resolveTargetPath(dir, raw)
 		for _, d := range a.docs {
 			if d.Path == path {
 				m.Hint = "That file is already open; choose another name"
@@ -66,10 +66,7 @@ func (a *App) openNewModal(folder bool) {
 			}
 		}
 		// Exclusive creation keeps existing files and symlinks intact.
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		if err == nil {
-			err = f.Close()
-		}
+		err := a.workspace().CreateFile(a.ctx, path)
 		if err != nil {
 			if os.IsExist(err) {
 				m.Hint = "File already exists; choose another name or use Open"
@@ -97,21 +94,22 @@ func (a *App) createFolder(m *modal, dir, raw string) {
 		m.Hint = "Enter a folder name"
 		return
 	}
-	path := resolveTargetPath(dir, raw)
-	if info, err := os.Lstat(path); err == nil {
-		if info.IsDir() {
+	path := a.resolveTargetPath(dir, raw)
+	ws := a.workspace()
+	if info, err := ws.Lstat(a.ctx, path); err == nil {
+		if info.IsDir {
 			m.Hint = "Folder already exists; choose another name"
 		} else {
 			m.Hint = "A file with that name already exists; choose another name"
 		}
 		return
 	}
-	if err := os.MkdirAll(path, 0755); err != nil {
+	if err := ws.MkdirAll(a.ctx, path, 0755); err != nil {
 		m.Hint = "Could not create folder; check the path and permissions"
 		a.showError(fmt.Errorf("create folder: %w", err))
 		return
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if resolved, err := ws.EvalSymlinks(a.ctx, path); err == nil {
 		path = resolved
 	}
 	a.modal = nil
@@ -131,7 +129,7 @@ func hasTrailingPathSeparator(path string) bool {
 	return os.PathSeparator != '/' && strings.HasSuffix(path, string(os.PathSeparator))
 }
 
-func resolveTargetPath(dir, raw string) string {
+func (a *App) resolveTargetPath(dir, raw string) string {
 	path := raw
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(dir, path)
@@ -140,10 +138,11 @@ func resolveTargetPath(dir, raw string) string {
 	if clean == filepath.Dir(clean) {
 		return clean
 	}
+	ws := a.workspace()
 	cur := filepath.Dir(clean)
 	tail := []string{filepath.Base(clean)}
 	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, err := ws.EvalSymlinks(a.ctx, cur); err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])
 			}
@@ -180,6 +179,7 @@ func (a *App) newUntitled(dir string) {
 		return
 	}
 	d := editor.New()
+	d.SetStore(a.workspace().FileStore())
 	if a.newFileDirs == nil {
 		a.newFileDirs = map[*editor.Document]string{}
 	}
@@ -189,7 +189,7 @@ func (a *App) newUntitled(dir string) {
 
 func (a *App) newFileDirectory() string {
 	if a.newFileDir != "" {
-		if info, err := os.Stat(a.newFileDir); err == nil && info.IsDir() {
+		if info, err := a.workspace().Stat(a.ctx, a.newFileDir); err == nil && info.IsDir {
 			return a.newFileDir
 		}
 	}

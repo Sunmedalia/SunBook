@@ -1,29 +1,19 @@
 package ui
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/search"
 	"sunbook/internal/text"
 )
 
-type searchOptions struct {
-	Regex, Case, Word bool
-	Include, Exclude  string
-}
+type searchOptions = search.Options
 
-type searchHit struct {
-	Path, Text   string
-	Line, Column int
-	End          int
-}
+type searchHit = search.Hit
 
 func (a *App) workspaceSearch() { a.showSidebar("Search") }
 func (a *App) stopWorkspaceSearch() {
@@ -80,104 +70,15 @@ func (a *App) startWorkspaceSearch() {
 	seq := a.searchSeq
 	root, query := a.root, a.searchQuery
 	options := a.searchOptions
+	ws := a.workspace()
 	go func() {
 		defer cancel()
-		if _, err := exec.LookPath("rg"); err != nil {
-			a.builtinWorkspaceSearch(ctx, seq, root, query, options)
-			return
-		}
-		args := []string{"--no-config", "--json"}
-		if options.Case {
-			args = append(args, "--case-sensitive")
-		} else {
-			args = append(args, "--smart-case")
-		}
-		if !options.Regex {
-			args = append(args, "--fixed-strings")
-		}
-		if options.Word {
-			args = append(args, "--word-regexp")
-		}
-		for _, g := range strings.Split(options.Include, ",") {
-			if g = strings.TrimSpace(g); g != "" {
-				args = append(args, "--glob", g)
-			}
-		}
-		for _, g := range strings.Split(options.Exclude, ",") {
-			if g = strings.TrimSpace(g); g != "" {
-				args = append(args, "--glob", "!"+g)
-			}
-		}
-		args = append(args, "--", query, ".")
-		cmd := exec.CommandContext(ctx, "rg", args...)
-		cmd.Dir = root
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-		pipe, err := cmd.StdoutPipe()
-		if err != nil {
-			a.finishSearch(seq, root, nil, err.Error())
-			return
-		}
-		if err = cmd.Start(); err != nil {
-			a.finishSearch(seq, root, nil, "ripgrep unavailable: "+err.Error())
-			return
-		}
-		scanner := bufio.NewScanner(pipe)
-		scanner.Buffer(make([]byte, 4096), 4*1024*1024)
-		var results []searchHit
-		truncated := false
-		lastPublish := time.Now()
-		for scanner.Scan() {
-			var row struct {
-				Type string `json:"type"`
-				Data struct {
-					Path struct {
-						Text string `json:"text"`
-					} `json:"path"`
-					Lines struct {
-						Text string `json:"text"`
-					} `json:"lines"`
-					Line       int `json:"line_number"`
-					Submatches []struct {
-						Start int `json:"start"`
-						End   int `json:"end"`
-					} `json:"submatches"`
-				} `json:"data"`
-			}
-			if json.Unmarshal(scanner.Bytes(), &row) != nil || row.Type != "match" || row.Data.Path.Text == "" {
-				continue
-			}
-			for _, match := range row.Data.Submatches {
-				results = append(results, searchHit{Path: filepath.Join(root, row.Data.Path.Text), Text: row.Data.Lines.Text, Line: row.Data.Line - 1, Column: match.Start, End: match.End})
-				if len(results) >= searchLimit {
-					break
-				}
-			}
-			if len(results)%64 == 0 || time.Since(lastPublish) > 100*time.Millisecond {
-				a.publishSearch(seq, root, results, "", false, false)
-				lastPublish = time.Now()
-			}
-			if len(results) >= searchLimit {
-				truncated = true
-				cancel()
-				break
-			}
-		}
-		scanErr := scanner.Err()
-		if scanErr != nil {
-			cancel()
-		}
-		err = cmd.Wait()
+		results, truncated, err := ws.Search(ctx, root, query, options, func(partial []searchHit) {
+			a.publishSearch(seq, root, partial, "", false, false)
+		})
 		message := ""
-		if scanErr != nil {
-			message = scanErr.Error()
-		} else if err != nil && ctx.Err() == nil {
-			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-				message = strings.TrimSpace(stderr.String())
-				if message == "" {
-					message = err.Error()
-				}
-			}
+		if err != nil && ctx.Err() == nil {
+			message = err.Error()
 		}
 		a.publishSearch(seq, root, results, message, true, truncated)
 	}()

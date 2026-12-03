@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -113,7 +112,7 @@ func (a *App) selectedGitDiff() {
 func (a *App) openGitFile() {
 	if entry, ok := a.selectedGitEntry(); ok {
 		path := filepath.Join(a.git.Root, a.git.Files[entry.File].Path)
-		if _, e := os.Stat(path); e != nil {
+		if _, e := a.workspace().Stat(a.ctx, path); e != nil {
 			a.showError(e)
 			return
 		}

@@ -1,0 +1,856 @@
+package sshclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/remote/askpass"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+	"sunbook/internal/workspace"
+)
+
+var ErrRemoteDisconnected = errors.New("remote SSH connection lost")
+
+type searchWaiter struct {
+	onBatch func([]search.Hit)
+	done    chan protocol.SearchDoneNotification
+}
+
+// RemoteBackend implements workspace.Backend over a multiplexed JSON-RPC 2.0
+// session connected to a remote SunBook Server daemon.
+type RemoteBackend struct {
+	runner *sshRunner
+	logs   *LogBuffer
+
+	mu            sync.RWMutex
+	target        workspace.Target
+	boot          bootstrapResult
+	state         workspace.ConnState
+	stateListener func(workspace.ConnState, string)
+	muxSess       *mux.Session
+	rpcConn       *jsonrpc2.Conn
+	tunnelCancel  context.CancelFunc
+	closed        bool
+	reconnecting  bool
+
+	searchSeq atomic.Uint64
+	searchMu  sync.Mutex
+	searches  map[uint64]*searchWaiter
+}
+
+// NewRemoteBackendFromConn connects a RemoteBackend directly over an existing
+// io.ReadWriteCloser (such as a Unix socket to a local server.Start instance).
+// Useful for end-to-end integration tests without spawning OpenSSH.
+func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token, buildID string, target workspace.Target) (*RemoteBackend, error) {
+	logs := NewLogBuffer(200, nil)
+	boot := bootstrapResult{Token: token}
+	rb := &RemoteBackend{
+		logs:     logs,
+		target:   target,
+		boot:     boot,
+		state:    workspace.StateConnecting,
+		searches: make(map[uint64]*searchWaiter),
+	}
+	rb.target.IsRemote = true
+	if err := rb.attachTransport(ctx, rw, nil, token, buildID); err != nil {
+		return nil, err
+	}
+	return rb, nil
+}
+
+func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, boot bootstrapResult, runner *sshRunner, logs *LogBuffer) (*RemoteBackend, error) {
+	rb := &RemoteBackend{
+		runner: runner,
+		logs:   logs,
+		target: workspace.Target{
+			IsRemote:    true,
+			Host:        runner.opts.Target.Host,
+			DisplayHost: runner.opts.Target.Display(),
+			User:        runner.opts.Target.User,
+			Port:        runner.opts.Target.Port,
+			OS:          boot.OS,
+			Arch:        boot.Arch,
+			Home:        boot.Home,
+			Shell:       boot.Shell,
+			ServerPID:   boot.PID,
+		},
+		boot:          boot,
+		state:         workspace.StateConnecting,
+		stateListener: runner.opts.OnState,
+		searches:      make(map[uint64]*searchWaiter),
+	}
+	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID); err != nil {
+		return nil, err
+	}
+	return rb, nil
+}
+
+func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, token, buildID string) error {
+	m := mux.NewClient(rw)
+	rpcStream := jsonrpc2.NewBufferedStream(m.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
+	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(r))
+
+	helloCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var hello protocol.AuthHelloResult
+	err := rpcConn.Call(helloCtx, protocol.MethodAuthHello, protocol.AuthHelloParams{
+		ProtocolVersion: protocol.ProtocolVersion,
+		ClientBuildID:   buildID,
+		Token:           token,
+	}, &hello)
+	if err != nil {
+		_ = rpcConn.Close()
+		_ = m.Close()
+		return protocol.DecodeError(err)
+	}
+
+	r.mu.Lock()
+	r.muxSess = m
+	r.rpcConn = rpcConn
+	r.tunnelCancel = tunnelCancel
+	r.target.OS = hello.OS
+	r.target.Arch = hello.Arch
+	if hello.Home != "" {
+		r.target.Home = hello.Home
+	}
+	if hello.Shell != "" {
+		r.target.Shell = hello.Shell
+	}
+	r.target.ServerVersion = hello.ServerVersion
+	r.target.ServerPID = hello.PID
+	r.state = workspace.StateConnected
+	listener := r.stateListener
+	r.mu.Unlock()
+
+	if listener != nil {
+		listener(workspace.StateConnected, "")
+	}
+
+	m.StartHeartbeat(15*time.Second, 10*time.Second)
+	m.SetOnClose(func(closeErr error) {
+		r.onTransportLost(m, closeErr)
+	})
+	return nil
+}
+
+func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
+	r.mu.Lock()
+	if r.closed || r.muxSess != lost {
+		r.mu.Unlock()
+		return
+	}
+	r.rpcConn = nil
+	r.muxSess = nil
+	if r.tunnelCancel != nil {
+		r.tunnelCancel()
+		r.tunnelCancel = nil
+	}
+	canReconnect := r.runner != nil && !r.reconnecting
+	if canReconnect {
+		r.reconnecting = true
+		r.state = workspace.StateReconnecting
+	} else {
+		r.state = workspace.StateDisconnected
+	}
+	listener := r.stateListener
+	r.mu.Unlock()
+
+	r.failPendingSearches(ErrRemoteDisconnected)
+	if r.logs != nil && err != nil {
+		r.logs.Add("Remote transport closed: " + err.Error())
+	}
+	if listener != nil {
+		if canReconnect {
+			listener(workspace.StateReconnecting, "Connection lost; reconnecting…")
+		} else {
+			listener(workspace.StateDisconnected, "Disconnected from remote host")
+		}
+	}
+	if canReconnect {
+		go r.reconnectLoop()
+	}
+}
+
+func (r *RemoteBackend) reconnectLoop() {
+	delays := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
+	for i, delay := range delays {
+		time.Sleep(delay)
+		r.mu.RLock()
+		closed := r.closed
+		r.mu.RUnlock()
+		if closed {
+			return
+		}
+		if r.logs != nil {
+			r.logs.Add(fmt.Sprintf("Reconnect attempt %d/%d…", i+1, len(delays)))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := r.Reconnect(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		if r.logs != nil {
+			r.logs.Add("Reconnect attempt failed: " + err.Error())
+		}
+	}
+	r.mu.Lock()
+	r.reconnecting = false
+	if !r.closed && r.state != workspace.StateConnected {
+		r.state = workspace.StateDisconnected
+		listener := r.stateListener
+		r.mu.Unlock()
+		if listener != nil {
+			listener(workspace.StateDisconnected, "Reconnect failed; click SSH badge to retry")
+		}
+		return
+	}
+	r.mu.Unlock()
+}
+
+// Reconnect re-attaches to the running remote server daemon (restarting it via
+// bootstrap if the daemon exited).
+func (r *RemoteBackend) Reconnect(ctx context.Context) error {
+	if r.runner == nil {
+		return errors.New("reconnect unsupported on direct connection")
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return ErrRemoteDisconnected
+	}
+	r.state = workspace.StateReconnecting
+	boot := r.boot
+	listener := r.stateListener
+	r.mu.Unlock()
+	if listener != nil {
+		listener(workspace.StateReconnecting, "Reconnecting…")
+	}
+
+	var broker *askpass.Broker
+	if r.runner.opts.AskpassHandler != nil {
+		var err error
+		broker, err = askpass.StartBroker(ctx, r.runner.opts.Executable, r.runner.opts.AskpassHandler)
+		if err != nil {
+			return err
+		}
+		defer broker.Close()
+	}
+
+	// Fast path: re-attach directly to the still-running daemon socket.
+	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
+	tunnel, err := r.runner.openAttachTunnel(tunnelCtx, boot.Bin, boot.Socket, broker)
+	if err != nil {
+		tunnelCancel()
+	} else {
+		if err2 := r.attachTransport(ctx, tunnel, tunnelCancel, boot.Token, r.runner.opts.ServerBuildID); err2 == nil {
+			r.mu.Lock()
+			r.reconnecting = false
+			r.mu.Unlock()
+			if r.logs != nil {
+				r.logs.Add("Reconnected to existing remote server daemon")
+			}
+			return nil
+		}
+		_ = tunnel.Close()
+		tunnelCancel()
+	}
+
+	// Slow path: re-run bootstrap to restart the remote daemon.
+	newBoot, err := r.runner.bootstrapAndStart(ctx, broker)
+	if err != nil {
+		return err
+	}
+	tunnelCtx2, tunnelCancel2 := context.WithCancel(context.Background())
+	tunnel2, err := r.runner.openAttachTunnel(tunnelCtx2, newBoot.Bin, newBoot.Socket, broker)
+	if err != nil {
+		tunnelCancel2()
+		return err
+	}
+	r.mu.Lock()
+	r.boot = newBoot
+	r.mu.Unlock()
+	if err := r.attachTransport(ctx, tunnel2, tunnelCancel2, newBoot.Token, r.runner.opts.ServerBuildID); err != nil {
+		_ = tunnel2.Close()
+		tunnelCancel2()
+		return err
+	}
+	r.mu.Lock()
+	r.reconnecting = false
+	r.mu.Unlock()
+	if r.logs != nil {
+		r.logs.Add("Reconnected via fresh remote server daemon")
+	}
+	return nil
+}
+
+// Logs returns the SSH & server connection log transcript.
+func (r *RemoteBackend) Logs() string { return r.logs.String() }
+
+// Handle processes server-to-client notifications (streaming search results).
+func (r *RemoteBackend) Handle(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Params == nil {
+		return
+	}
+	switch req.Method {
+	case protocol.NotifySearchBatch:
+		var n protocol.SearchBatchNotification
+		if json.Unmarshal(*req.Params, &n) == nil {
+			r.searchMu.Lock()
+			w := r.searches[n.SearchID]
+			r.searchMu.Unlock()
+			if w != nil && w.onBatch != nil {
+				w.onBatch(n.Hits)
+			}
+		}
+	case protocol.NotifySearchDone:
+		var n protocol.SearchDoneNotification
+		if json.Unmarshal(*req.Params, &n) == nil {
+			r.searchMu.Lock()
+			w := r.searches[n.SearchID]
+			delete(r.searches, n.SearchID)
+			r.searchMu.Unlock()
+			if w != nil {
+				select {
+				case w.done <- n:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (r *RemoteBackend) failPendingSearches(err error) {
+	r.searchMu.Lock()
+	pending := r.searches
+	r.searches = make(map[uint64]*searchWaiter)
+	r.searchMu.Unlock()
+	for id, w := range pending {
+		select {
+		case w.done <- protocol.SearchDoneNotification{SearchID: id, Error: err.Error()}:
+		default:
+		}
+	}
+}
+
+func (r *RemoteBackend) rpc(ctx context.Context, method string, params, result any) error {
+	r.mu.RLock()
+	conn := r.rpcConn
+	st := r.state
+	r.mu.RUnlock()
+	if conn == nil || st != workspace.StateConnected {
+		return ErrRemoteDisconnected
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	if err := conn.Call(ctx, method, params, result); err != nil {
+		return protocol.DecodeError(err)
+	}
+	return nil
+}
+
+func (r *RemoteBackend) openStream() (*mux.Stream, error) {
+	r.mu.RLock()
+	m := r.muxSess
+	st := r.state
+	r.mu.RUnlock()
+	if m == nil || st != workspace.StateConnected {
+		return nil, ErrRemoteDisconnected
+	}
+	return m.OpenStream()
+}
+
+// Target / Lifecycle
+func (r *RemoteBackend) Target() workspace.Target {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.target
+}
+
+func (r *RemoteBackend) ConnState() workspace.ConnState {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.state
+}
+
+func (r *RemoteBackend) SetStateListener(fn func(workspace.ConnState, string)) {
+	r.mu.Lock()
+	r.stateListener = fn
+	r.mu.Unlock()
+}
+
+func (r *RemoteBackend) SessionKey(root string) string {
+	return "ssh://" + r.Target().Authority() + ":" + path.Clean(root)
+}
+
+func (r *RemoteBackend) TrustKey(dir string) string {
+	return "ssh://" + r.Target().Authority() + path.Clean(dir)
+}
+
+func (r *RemoteBackend) HomeDir(context.Context) (string, error) {
+	home := r.Target().Home
+	if home == "" {
+		return "/", nil
+	}
+	return home, nil
+}
+
+func (r *RemoteBackend) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	r.state = workspace.StateDisconnected
+	conn := r.rpcConn
+	m := r.muxSess
+	cancel := r.tunnelCancel
+	r.rpcConn = nil
+	r.muxSess = nil
+	r.tunnelCancel = nil
+	r.mu.Unlock()
+
+	r.failPendingSearches(ErrRemoteDisconnected)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if m != nil {
+		_ = m.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// FileStore implementation for editor.Document
+func (r *RemoteBackend) FileStore() editor.FileStore { return remoteFileStore{r: r} }
+
+type remoteFileStore struct{ r *RemoteBackend }
+
+func (s remoteFileStore) OpenData(p string) (string, []byte, bool, editor.DiskState, error) {
+	var res protocol.OpenFileResult
+	if err := s.r.rpc(context.Background(), protocol.MethodFSOpenFile, protocol.PathParams{Path: p}, &res); err != nil {
+		return "", nil, false, editor.DiskState{}, err
+	}
+	return res.ResolvedPath, res.Data, res.Exists, res.State, nil
+}
+
+func (s remoteFileStore) InspectDisk(p string, previous editor.DiskState, full bool) (editor.DiskState, error) {
+	results, err := s.r.BatchInspectDisk(context.Background(), []workspace.DiskInspectRequest{{Path: p, Previous: previous, Full: full}})
+	if err != nil {
+		return editor.DiskState{}, err
+	}
+	if len(results) == 0 {
+		return editor.DiskState{}, errors.New("empty inspect response")
+	}
+	res := results[0]
+	if res.NotExist {
+		return editor.DiskState{}, os.ErrNotExist
+	}
+	if res.Conflict {
+		return editor.DiskState{}, editor.ErrConflict
+	}
+	if res.Error != "" {
+		return editor.DiskState{}, errors.New(res.Error)
+	}
+	return res.State, nil
+}
+
+func (s remoteFileStore) SaveData(p string, content []byte, expectedHash [32]byte, existed bool, force bool) (editor.DiskState, error) {
+	var res protocol.SaveFileResult
+	err := s.r.rpc(context.Background(), protocol.MethodFSSaveFile, protocol.SaveFileParams{
+		Path:         p,
+		Content:      content,
+		ExpectedHash: expectedHash,
+		Existed:      existed,
+		Force:        force,
+	}, &res)
+	return res.State, err
+}
+
+// Filesystem RPCs
+func (r *RemoteBackend) Stat(ctx context.Context, p string) (workspace.FileInfo, error) {
+	var res workspace.FileInfo
+	err := r.rpc(ctx, protocol.MethodFSStat, protocol.PathParams{Path: p}, &res)
+	return res, err
+}
+
+func (r *RemoteBackend) Lstat(ctx context.Context, p string) (workspace.FileInfo, error) {
+	var res workspace.FileInfo
+	err := r.rpc(ctx, protocol.MethodFSLstat, protocol.PathParams{Path: p}, &res)
+	return res, err
+}
+
+func (r *RemoteBackend) EvalSymlinks(ctx context.Context, p string) (string, error) {
+	var res protocol.StringResult
+	err := r.rpc(ctx, protocol.MethodFSEvalSymlinks, protocol.PathParams{Path: p}, &res)
+	return res.Value, err
+}
+
+func (r *RemoteBackend) ReadDir(ctx context.Context, dir string) ([]workspace.DirEntry, error) {
+	var res []workspace.DirEntry
+	err := r.rpc(ctx, protocol.MethodFSReadDir, protocol.PathParams{Path: dir}, &res)
+	return res, err
+}
+
+func (r *RemoteBackend) ReadTree(ctx context.Context, root string, expanded map[string]bool, limit int) ([]workspace.TreeEntry, bool, error) {
+	var res protocol.ReadTreeResult
+	err := r.rpc(ctx, protocol.MethodFSReadTree, protocol.ReadTreeParams{Root: root, Expanded: expanded, Limit: limit}, &res)
+	return res.Entries, res.Truncated, err
+}
+
+func (r *RemoteBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
+	var res protocol.ListFilesResult
+	err := r.rpc(ctx, protocol.MethodFSListFiles, protocol.PathParams{Path: root}, &res)
+	return res.Files, err
+}
+
+func (r *RemoteBackend) ReadPreview(ctx context.Context, p string, maxBytes int64) (workspace.PreviewData, error) {
+	var res workspace.PreviewData
+	err := r.rpc(ctx, protocol.MethodFSReadPreview, protocol.ReadPreviewParams{Path: p, MaxBytes: maxBytes}, &res)
+	return res, err
+}
+
+func (r *RemoteBackend) BatchInspectDisk(ctx context.Context, reqs []workspace.DiskInspectRequest) ([]workspace.DiskInspectResult, error) {
+	var res protocol.BatchInspectDiskResult
+	err := r.rpc(ctx, protocol.MethodFSBatchInspectDisk, protocol.BatchInspectDiskParams{Requests: reqs}, &res)
+	return res.Results, err
+}
+
+func (r *RemoteBackend) CreateFile(ctx context.Context, p string) error {
+	return r.rpc(ctx, protocol.MethodFSCreateFile, protocol.PathParams{Path: p}, nil)
+}
+
+func (r *RemoteBackend) MkdirAll(ctx context.Context, p string, perm os.FileMode) error {
+	return r.rpc(ctx, protocol.MethodFSMkdirAll, protocol.MkdirAllParams{Path: p, Perm: perm}, nil)
+}
+
+func (r *RemoteBackend) Rename(ctx context.Context, src, dst string, expected *workspace.FileInfo) error {
+	return r.rpc(ctx, protocol.MethodFSRename, protocol.SrcDstExpectedParams{Src: src, Dst: dst, Expected: expected}, nil)
+}
+
+func (r *RemoteBackend) Copy(ctx context.Context, src, dst string, expected *workspace.FileInfo) error {
+	return r.rpc(ctx, protocol.MethodFSCopy, protocol.SrcDstExpectedParams{Src: src, Dst: dst, Expected: expected}, nil)
+}
+
+func (r *RemoteBackend) Remove(ctx context.Context, p string, expected *workspace.FileInfo) error {
+	return r.rpc(ctx, protocol.MethodFSRemove, protocol.PathExpectedParams{Path: p, Expected: expected}, nil)
+}
+
+func (r *RemoteBackend) RemoveAll(ctx context.Context, p string, expected *workspace.FileInfo) error {
+	return r.rpc(ctx, protocol.MethodFSRemoveAll, protocol.PathExpectedParams{Path: p, Expected: expected}, nil)
+}
+
+func (r *RemoteBackend) CountEntries(ctx context.Context, root string, limit int) (int, bool, error) {
+	var res protocol.CountEntriesResult
+	err := r.rpc(ctx, protocol.MethodFSCountEntries, protocol.CountEntriesParams{Root: root, Limit: limit}, &res)
+	return res.Count, res.Capped, err
+}
+
+// Search & Replace RPCs
+func (r *RemoteBackend) Search(ctx context.Context, root, query string, opts search.Options, onBatch func([]search.Hit)) ([]search.Hit, bool, error) {
+	id := r.searchSeq.Add(1)
+	w := &searchWaiter{onBatch: onBatch, done: make(chan protocol.SearchDoneNotification, 1)}
+	r.searchMu.Lock()
+	r.searches[id] = w
+	r.searchMu.Unlock()
+
+	defer func() {
+		r.searchMu.Lock()
+		delete(r.searches, id)
+		r.searchMu.Unlock()
+	}()
+
+	if err := r.rpc(ctx, protocol.MethodSearchStart, protocol.SearchStartParams{
+		SearchID: id,
+		Root:     root,
+		Query:    query,
+		Options:  opts,
+	}, nil); err != nil {
+		return nil, false, err
+	}
+
+	select {
+	case <-ctx.Done():
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = r.rpc(cancelCtx, protocol.MethodSearchCancel, protocol.SearchCancelParams{SearchID: id}, nil)
+		cancel()
+		return nil, false, ctx.Err()
+	case done := <-w.done:
+		var err error
+		if done.Error != "" {
+			err = errors.New(done.Error)
+		}
+		return done.Hits, done.Truncated, err
+	}
+}
+
+func (r *RemoteBackend) BuildReplacePlan(ctx context.Context, root, query, replacement string, opts search.Options, dirtyOpen map[string]string) ([]search.ReplaceFile, error) {
+	var res protocol.ReplaceBuildPlanResult
+	err := r.rpc(ctx, protocol.MethodReplaceBuildPlan, protocol.ReplaceBuildPlanParams{
+		Root:        root,
+		Query:       query,
+		Replacement: replacement,
+		Options:     opts,
+		DirtyOpen:   dirtyOpen,
+	}, &res)
+	return res.Files, err
+}
+
+func (r *RemoteBackend) BatchReplaceWrite(ctx context.Context, files []workspace.ReplaceWriteFile) ([]workspace.ReplaceWriteOutcome, error) {
+	var res protocol.ReplaceBatchWriteResult
+	err := r.rpc(ctx, protocol.MethodReplaceBatchWrite, protocol.ReplaceBatchWriteParams{Files: files}, &res)
+	return res.Outcomes, err
+}
+
+// Git RPCs
+func (r *RemoteBackend) GitReadStatus(ctx context.Context, dir string) (gitservice.Status, error) {
+	var res gitservice.Status
+	err := r.rpc(ctx, protocol.MethodGitReadStatus, protocol.GitRootParams{Root: dir}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitBranches(ctx context.Context, root string) ([]gitservice.Branch, error) {
+	var res []gitservice.Branch
+	err := r.rpc(ctx, protocol.MethodGitBranches, protocol.GitRootParams{Root: root}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitValidateBranch(ctx context.Context, root, name string) error {
+	return r.rpc(ctx, protocol.MethodGitValidateBranch, protocol.GitNameParams{Root: root, Name: name}, nil)
+}
+func (r *RemoteBackend) GitCreateBranch(ctx context.Context, root, name, from string, switchTo, track bool) error {
+	return r.rpc(ctx, protocol.MethodGitCreateBranch, protocol.GitCreateBranchParams{Root: root, Name: name, From: from, SwitchTo: switchTo, Track: track}, nil)
+}
+func (r *RemoteBackend) GitSwitchBranch(ctx context.Context, root, name string) error {
+	return r.rpc(ctx, protocol.MethodGitSwitchBranch, protocol.GitNameParams{Root: root, Name: name}, nil)
+}
+func (r *RemoteBackend) GitRenameBranch(ctx context.Context, root, oldName, newName string) error {
+	return r.rpc(ctx, protocol.MethodGitRenameBranch, protocol.GitRenameBranchParams{Root: root, OldName: oldName, NewName: newName}, nil)
+}
+func (r *RemoteBackend) GitDeleteBranch(ctx context.Context, root, name string) error {
+	return r.rpc(ctx, protocol.MethodGitDeleteBranch, protocol.GitNameParams{Root: root, Name: name}, nil)
+}
+func (r *RemoteBackend) GitMergeBranch(ctx context.Context, root, ref string) error {
+	return r.rpc(ctx, protocol.MethodGitMergeBranch, protocol.GitNameParams{Root: root, Name: ref}, nil)
+}
+func (r *RemoteBackend) GitAbortMerge(ctx context.Context, root string) error {
+	return r.rpc(ctx, protocol.MethodGitAbortMerge, protocol.GitRootParams{Root: root}, nil)
+}
+func (r *RemoteBackend) GitMergeInProgress(ctx context.Context, root string) bool {
+	var res protocol.BoolResult
+	if err := r.rpc(ctx, protocol.MethodGitMergeInProgress, protocol.GitRootParams{Root: root}, &res); err != nil {
+		return false
+	}
+	return res.Value
+}
+func (r *RemoteBackend) GitSetUpstream(ctx context.Context, root, name, upstream string) error {
+	return r.rpc(ctx, protocol.MethodGitSetUpstream, protocol.GitSetUpstreamParams{Root: root, Name: name, Upstream: upstream}, nil)
+}
+func (r *RemoteBackend) GitStageFile(ctx context.Context, root string, f gitservice.File) error {
+	return r.rpc(ctx, protocol.MethodGitStageFile, protocol.GitFileParams{Root: root, File: f}, nil)
+}
+func (r *RemoteBackend) GitStageFiles(ctx context.Context, root string, files []gitservice.File) error {
+	return r.rpc(ctx, protocol.MethodGitStageFiles, protocol.GitFilesParams{Root: root, Files: files}, nil)
+}
+func (r *RemoteBackend) GitStageAll(ctx context.Context, root string) error {
+	return r.rpc(ctx, protocol.MethodGitStageAll, protocol.GitRootParams{Root: root}, nil)
+}
+func (r *RemoteBackend) GitUnstageFile(ctx context.Context, root string, f gitservice.File) error {
+	return r.rpc(ctx, protocol.MethodGitUnstageFile, protocol.GitFileParams{Root: root, File: f}, nil)
+}
+func (r *RemoteBackend) GitUnstageAll(ctx context.Context, root string) error {
+	return r.rpc(ctx, protocol.MethodGitUnstageAll, protocol.GitRootParams{Root: root}, nil)
+}
+func (r *RemoteBackend) GitCommit(ctx context.Context, root, message string) error {
+	return r.rpc(ctx, protocol.MethodGitCommit, protocol.GitCommitParams{Root: root, Message: message}, nil)
+}
+func (r *RemoteBackend) GitDiff(ctx context.Context, root string, f gitservice.File, staged bool) (string, error) {
+	var res protocol.StringResult
+	err := r.rpc(ctx, protocol.MethodGitDiff, protocol.GitFileParams{Root: root, File: f, Staged: staged}, &res)
+	return res.Value, err
+}
+func (r *RemoteBackend) GitCompare(ctx context.Context, root string, f gitservice.File, staged bool) (gitservice.Comparison, error) {
+	var res gitservice.Comparison
+	err := r.rpc(ctx, protocol.MethodGitCompare, protocol.GitFileParams{Root: root, File: f, Staged: staged}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitCompareRevision(ctx context.Context, root, hash string, f gitservice.CommitFile) (gitservice.Comparison, error) {
+	var res gitservice.Comparison
+	err := r.rpc(ctx, protocol.MethodGitCompareRevision, protocol.GitCompareRevisionParams{Root: root, Hash: hash, File: f}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitLog(ctx context.Context, root, p string) ([]gitservice.Revision, error) {
+	var res []gitservice.Revision
+	err := r.rpc(ctx, protocol.MethodGitLog, protocol.GitLogParams{Root: root, Path: p}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitCommitFiles(ctx context.Context, root, hash string) ([]gitservice.CommitFile, error) {
+	var res []gitservice.CommitFile
+	err := r.rpc(ctx, protocol.MethodGitCommitFiles, protocol.GitNameParams{Root: root, Name: hash}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitShow(ctx context.Context, root, hash, p string) (string, error) {
+	var res protocol.StringResult
+	err := r.rpc(ctx, protocol.MethodGitShow, protocol.GitShowParams{Root: root, Hash: hash, Path: p}, &res)
+	return res.Value, err
+}
+func (r *RemoteBackend) GitReadBaseContent(ctx context.Context, root, relPath string) (string, bool, error) {
+	var res protocol.GitReadBaseResult
+	err := r.rpc(ctx, protocol.MethodGitReadBaseContent, protocol.GitRelPathParams{Root: root, RelPath: relPath}, &res)
+	return res.Content, res.Tracked, err
+}
+func (r *RemoteBackend) GitBlameFile(ctx context.Context, root, relPath string) ([]gitservice.BlameLine, error) {
+	var res []gitservice.BlameLine
+	err := r.rpc(ctx, protocol.MethodGitBlameFile, protocol.GitRelPathParams{Root: root, RelPath: relPath}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitStageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return r.rpc(ctx, protocol.MethodGitStageHunk, protocol.GitHunkParams{Root: root, Hunk: h}, nil)
+}
+func (r *RemoteBackend) GitUnstageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return r.rpc(ctx, protocol.MethodGitUnstageHunk, protocol.GitHunkParams{Root: root, Hunk: h}, nil)
+}
+func (r *RemoteBackend) GitDiscardHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return r.rpc(ctx, protocol.MethodGitDiscardHunk, protocol.GitHunkParams{Root: root, Hunk: h}, nil)
+}
+func (r *RemoteBackend) GitListStashes(ctx context.Context, root string) ([]gitservice.StashEntry, error) {
+	var res []gitservice.StashEntry
+	err := r.rpc(ctx, protocol.MethodGitListStashes, protocol.GitRootParams{Root: root}, &res)
+	return res, err
+}
+func (r *RemoteBackend) GitStashPush(ctx context.Context, root, message string) error {
+	return r.rpc(ctx, protocol.MethodGitStashPush, protocol.GitCommitParams{Root: root, Message: message}, nil)
+}
+func (r *RemoteBackend) GitStashPop(ctx context.Context, root, ref string) error {
+	return r.rpc(ctx, protocol.MethodGitStashPop, protocol.GitStashRefParams{Root: root, Ref: ref}, nil)
+}
+func (r *RemoteBackend) GitStashApply(ctx context.Context, root, ref string) error {
+	return r.rpc(ctx, protocol.MethodGitStashApply, protocol.GitStashRefParams{Root: root, Ref: ref}, nil)
+}
+func (r *RemoteBackend) GitStashDrop(ctx context.Context, root, ref string) error {
+	return r.rpc(ctx, protocol.MethodGitStashDrop, protocol.GitStashRefParams{Root: root, Ref: ref}, nil)
+}
+
+// LSP & Formatting RPCs
+func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	st, err := r.openStream()
+	if err != nil {
+		return nil, err
+	}
+	var res protocol.LSPOpenResult
+	if err := r.rpc(ctx, protocol.MethodLSPOpen, protocol.LSPOpenParams{
+		StreamID: st.ID(),
+		Root:     root,
+		Server:   server,
+	}, &res); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	closeExtra := func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = r.rpc(cctx, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
+		cancel()
+		_ = st.Close()
+	}
+	client, err := lsp.StartStream(ctx, root, server, st, nil, closeExtra, onDiagnostics, onMessage)
+	if err != nil {
+		closeExtra()
+		return nil, err
+	}
+	return client, nil
+}
+
+func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
+	var res protocol.StringResult
+	err := r.rpc(ctx, protocol.MethodFormatRuff, protocol.FormatRuffParams{Root: root, Filename: filename, Content: content}, &res)
+	return res.Value, err
+}
+
+// Remote PTY Backend
+type remotePTYBackend struct {
+	r      *RemoteBackend
+	id     uint64
+	stream *mux.Stream
+	once   sync.Once
+}
+
+func (b *remotePTYBackend) Read(p []byte) (int, error)  { return b.stream.Read(p) }
+func (b *remotePTYBackend) Write(p []byte) (int, error) { return b.stream.Write(p) }
+func (b *remotePTYBackend) Wait() error                 { return nil }
+func (b *remotePTYBackend) Resize(w, h int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return b.r.rpc(ctx, protocol.MethodPTYResize, protocol.PTYResizeParams{ID: b.id, Width: w, Height: h}, nil)
+}
+func (b *remotePTYBackend) Inspect(shell string) (terminal.Inspection, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var res protocol.PTYInspectResult
+	if err := b.r.rpc(ctx, protocol.MethodPTYInspect, protocol.PTYInspectParams{ID: b.id, Shell: shell}, &res); err != nil {
+		return terminal.Inspection{}, false
+	}
+	return res.Inspection, true
+}
+func (b *remotePTYBackend) Close() error {
+	b.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = b.r.rpc(ctx, protocol.MethodPTYClose, protocol.PTYCloseParams{ID: b.id}, nil)
+		cancel()
+		_ = b.stream.Close()
+	})
+	return nil
+}
+
+func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error) {
+	st, err := r.openStream()
+	if err != nil {
+		return nil, err
+	}
+	var res protocol.PTYOpenResult
+	if err := r.rpc(ctx, protocol.MethodPTYOpen, protocol.PTYOpenParams{
+		StreamID: st.ID(),
+		Shell:    shell,
+		Dir:      dir,
+		Width:    w,
+		Height:   h,
+	}, &res); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	be := &remotePTYBackend{r: r, id: res.ID, stream: st}
+	return terminal.StartBackend(be, w, h, onOutput, onExit)
+}
+
+func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {
+	var res protocol.StringResult
+	remoteCfg := cfg
+	remoteCfg.Shell = r.Target().Shell
+	if err := r.rpc(ctx, protocol.MethodDoctorCheck, protocol.DoctorParams{Config: remoteCfg}, &res); err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "Remote SSH Target: %s (%s/%s)\n\n", r.Target().Authority(), r.Target().OS, r.Target().Arch)
+	out.WriteString(res.Value)
+	return out.String(), nil
+}

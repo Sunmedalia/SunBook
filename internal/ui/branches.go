@@ -23,15 +23,16 @@ func (a *App) branchManager() {
 	seq, workspace := a.branchSeq, a.root
 	a.setModal(&modal{Title: "Branches", Body: []string{"Reading local and remote branches…"}, Hint: "Esc closes"})
 	m := a.modal
+	ws := a.workspace()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
-		status, err := gitservice.ReadStatus(ctx, workspace)
+		status, err := ws.GitReadStatus(ctx, workspace)
 		var branches []gitservice.Branch
 		merging := false
 		if err == nil {
-			branches, err = gitservice.Branches(ctx, status.Root)
-			merging = gitservice.MergeInProgress(ctx, status.Root)
+			branches, err = ws.GitBranches(ctx, status.Root)
+			merging = ws.GitMergeInProgress(ctx, status.Root)
 		}
 		a.post(func() {
 			if a.root != workspace || a.branchSeq != seq || a.modal != m {
@@ -73,25 +74,26 @@ func (a *App) showBranchList() {
 	a.setModal(&modal{Title: "Branches", Subtitle: a.git.Branch + " · " + filepath.Base(a.git.Root), AutoHeight: true, Placeholder: "Find a local or remote branch…", InputEnabled: true, Filter: true, Items: items, Hint: "Type to filter · Enter actions · Esc closes"})
 }
 func (a *App) branchActions(b gitservice.Branch) {
+	ws := a.workspace()
 	var items []item
 	if b.Remote {
 		items = append(items, item{Label: "Create tracking branch…", Detail: b.Name, Action: func() { a.createBranchFrom(b.Ref, true) }})
 	} else {
 		if !b.Current && b.Worktree == "" {
 			items = append(items, item{Label: "Switch to branch", Detail: b.Name, Action: func() {
-				a.changeBranches("Switching to "+b.Name, func(ctx context.Context, root string) error { return gitservice.SwitchBranch(ctx, root, b.Name) })
+				a.changeBranches("Switching to "+b.Name, func(ctx context.Context, root string) error { return ws.GitSwitchBranch(ctx, root, b.Name) })
 			}})
 		}
 		items = append(items, item{Label: "Rename branch…", Action: func() {
 			a.compactPrompt("Rename "+b.Name, b.Name, "New branch name", func(name string) {
-				a.mutateGit("Renaming branch", func(ctx context.Context, root string) error { return gitservice.RenameBranch(ctx, root, b.Name, name) }, a.branchMutationDone)
+				a.mutateGit("Renaming branch", func(ctx context.Context, root string) error { return ws.GitRenameBranch(ctx, root, b.Name, name) }, a.branchMutationDone)
 			})
 		}})
 		items = append(items, item{Label: "Set upstream…", Detail: b.Upstream, Action: func() { a.branchUpstream(b.Name) }})
 		if !b.Current && b.Worktree == "" {
 			items = append(items, item{Label: "Delete merged branch…", Detail: "keeps unmerged work", Action: func() {
 				a.branchChoose("Delete branch "+b.Name+"?", []item{{Label: "Delete merged branch", Action: func() {
-					a.mutateGit("Deleting branch", func(ctx context.Context, root string) error { return gitservice.DeleteBranch(ctx, root, b.Name) }, a.branchMutationDone)
+					a.mutateGit("Deleting branch", func(ctx context.Context, root string) error { return ws.GitDeleteBranch(ctx, root, b.Name) }, a.branchMutationDone)
 				}}, {Label: "Cancel"}})
 			}})
 		}
@@ -99,7 +101,7 @@ func (a *App) branchActions(b gitservice.Branch) {
 	if !b.Current && a.git.HasCommits && !a.git.Detached && !a.mergeInProgress {
 		items = append(items, item{Label: "Merge into " + a.git.Branch + "…", Detail: b.Name, Action: func() {
 			a.branchChoose("Merge "+b.Name+" into "+a.git.Branch+"?", []item{{Label: "Merge branch", Detail: "conflicts remain available to resolve", Action: func() {
-				a.changeBranches("Merging "+b.Name, func(ctx context.Context, root string) error { return gitservice.MergeBranch(ctx, root, b.Ref) })
+				a.changeBranches("Merging "+b.Name, func(ctx context.Context, root string) error { return ws.GitMergeBranch(ctx, root, b.Ref) })
 			}}, {Label: "Cancel"}})
 		}})
 	}
@@ -117,19 +119,21 @@ func (a *App) createBranchFrom(ref string, track bool) {
 			initial = parts[1]
 		}
 	}
+	ws := a.workspace()
 	a.compactPrompt("New branch name", initial, "Branch name, for example feature/search", func(name string) {
 		a.changeBranches("Creating "+name, func(ctx context.Context, root string) error {
-			return gitservice.CreateBranch(ctx, root, name, ref, true, track)
+			return ws.GitCreateBranch(ctx, root, name, ref, true, track)
 		})
 	})
 }
 func (a *App) branchUpstream(name string) {
+	ws := a.workspace()
 	var items []item
 	for _, b := range a.branches {
 		if b.Remote {
 			ref := b.Ref
 			items = append(items, item{Label: b.Name, Action: func() {
-				a.mutateGit("Setting upstream", func(ctx context.Context, root string) error { return gitservice.SetUpstream(ctx, root, name, ref) }, a.branchMutationDone)
+				a.mutateGit("Setting upstream", func(ctx context.Context, root string) error { return ws.GitSetUpstream(ctx, root, name, ref) }, a.branchMutationDone)
 			}})
 		}
 	}
@@ -144,9 +148,10 @@ func (a *App) changeBranches(label string, run func(context.Context, string) err
 	if expected.Root == "" {
 		expected = a.git
 	}
+	ws := a.workspace()
 	a.saveBeforeBranchChange(func() {
 		a.mutateGit(label, func(ctx context.Context, root string) error {
-			current, err := gitservice.ReadStatus(ctx, root)
+			current, err := ws.GitReadStatus(ctx, root)
 			if err != nil {
 				return err
 			}
@@ -188,7 +193,8 @@ func (a *App) branchMutationDone() {
 	a.scanTree()
 }
 func (a *App) abortBranchMerge() {
-	a.branchChoose("Abort merge?", []item{{Label: "Abort merge", Detail: "discard this merge's conflict resolution", Action: func() { a.changeBranches("Aborting merge", gitservice.AbortMerge) }}, {Label: "Cancel"}})
+	ws := a.workspace()
+	a.branchChoose("Abort merge?", []item{{Label: "Abort merge", Detail: "discard this merge's conflict resolution", Action: func() { a.changeBranches("Aborting merge", ws.GitAbortMerge) }}, {Label: "Cancel"}})
 }
 
 func (a *App) branchChoose(title string, items []item) {
