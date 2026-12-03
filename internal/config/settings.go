@@ -120,6 +120,13 @@ func SaveInlineCompletionPlugin(path, pluginID string) error {
 	return saveSettings(path, map[string]any{"inlineCompletionPlugin": pluginID})
 }
 
+// SaveMouseCapture records whether SunBook captures the mouse. Turning it off
+// lets the host terminal (for example a browser terminal without OSC 52) do
+// its own text selection and copy.
+func SaveMouseCapture(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"mouseCapture": enabled})
+}
+
 func SaveTrustedFolders(path string, folders []string) error {
 	if folders == nil {
 		folders = []string{}

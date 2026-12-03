@@ -106,6 +106,9 @@ func (a *App) drawTerminalMenu() {
 			} else {
 				badge = "exited"
 			}
+		} else if tab.shortcutsDisabled {
+			badge = "keys off"
+			badgeColor = a.accent.GetForeground()
 		} else if tab.cwd != "" && filepath.Clean(tab.cwd) != filepath.Clean(a.root) {
 			badge = filepath.Base(tab.cwd)
 		}

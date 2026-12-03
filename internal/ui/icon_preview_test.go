@@ -120,6 +120,7 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 		{"view.problems", "Problems"}, {"view.hidePanel", "Hide"}, {"terminal.kill", "Kill"},
 		{"explorer.delete", "Delete"}, {"terminal.new", "New"}, {"view.panelDock", "Right"},
 		{"terminal.copy", "Copy"}, {"terminal.paste", "Paste"},
+		{"terminal.toggleShortcuts", "Keys"}, {"terminal.toggleShortcuts", "Keys Off"},
 		{"view.panelDock", "Bottom"}, {"plugins.manage", "Plugins"}, {"plugins.store", "Store"},
 		{"plugins.run", "Run"}, {"plugins.selectedToggle", "Disable"}, {"plugins.selectedToggle", "Enable"},
 		{"plugins.selectedLogs", "Logs"}, {"plugins.previewApply", "Format"},

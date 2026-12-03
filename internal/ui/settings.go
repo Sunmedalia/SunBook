@@ -38,6 +38,7 @@ func (a *App) settings() {
 			{Label: "Plugins…", Detail: "Install, enable and inspect health", Action: func() { a.showSidebar("Plugins"); a.refreshPlugins() }},
 			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
 			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
+			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 		}})

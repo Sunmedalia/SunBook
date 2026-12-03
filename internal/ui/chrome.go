@@ -229,6 +229,10 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REMOTE"
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
+	case "terminal":
+		if a.activeTerminalShortcutsDisabled() {
+			focus = "TERMINAL (KEYS OFF)"
+		}
 	}
 	branchIcon := ""
 	branchPrefix := "git: "
@@ -239,6 +243,9 @@ func (a *App) drawStatus(width, y int) {
 	left := branchPrefix + branch + "   " + focus
 	if a.zen {
 		left += "   ZEN"
+	}
+	if !a.cfg.MouseCapture {
+		left += "   MOUSE OFF"
 	}
 	leftX := 0
 	// VS Code-style bottom-left Remote-SSH indicator badge.
