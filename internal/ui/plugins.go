@@ -58,6 +58,9 @@ func (a *App) refreshPlugins() {
 				a.refreshPlugins()
 				return
 			}
+			if a.modal != nil && a.modal.Store != nil {
+				a.refreshOpenPluginStore()
+			}
 			if a.pluginReviewAfterRefresh != "" {
 				reviewID := a.pluginReviewAfterRefresh
 				a.pluginReviewAfterRefresh = ""
@@ -523,18 +526,16 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
-	if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
-		detail := fmt.Sprintf("Store %s · verify SHA-256 & keep settings", upd.Version)
-		if status.Entry.Manifest.Version != "" {
-			detail = fmt.Sprintf("Store %s → %s · verify SHA-256 & keep settings", status.Entry.Manifest.Version, upd.Version)
+	if status.State != plugin.Invalid {
+		if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
+			items = append(items, item{
+				Label:     "Update to " + upd.Version + "…",
+				Detail:    fmt.Sprintf("Store %s → %s · verify SHA-256 & keep settings", status.Entry.Manifest.Version, upd.Version),
+				Badge:     "↑",
+				BadgeKind: "update",
+				Action:    func() { a.updateStorePlugin(upd, status.Entry.Manifest.Version) },
+			})
 		}
-		items = append(items, item{
-			Label:     "Update to " + upd.Version + "…",
-			Detail:    detail,
-			Badge:     "↑",
-			BadgeKind: "update",
-			Action:    func() { a.updateStorePlugin(upd, status.Entry.Manifest.Version) },
-		})
 	}
 	if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
 		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Badge: "⚙", BadgeKind: "accent", Action: func() { a.configurePlugin(status.Entry.Manifest) }})

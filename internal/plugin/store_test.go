@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type storeTransport func(*http.Request) (*http.Response, error)
@@ -413,4 +415,214 @@ func TestStoreSafeUpdateAtomicReplaceAndFailurePreservesOld(t *testing.T) {
 	if len(proxyURLs) != 1 || proxyURLs[0] != GHProxyPrefix+pNew.URL {
 		t.Fatalf("unexpected proxy URLs: %v", proxyURLs)
 	}
+}
+
+func TestManagerUpdateRollbackStatesBackupAndRunningWorker(t *testing.T) {
+	makeSource := func(t *testing.T, id, version string) string {
+		t.Helper()
+		src := filepath.Join(t.TempDir(), id)
+		if err := os.Mkdir(src, 0700); err != nil {
+			t.Fatal(err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest := Manifest{
+			ID:          id,
+			Name:        "Demo",
+			Version:     version,
+			APIVersion:  1,
+			Command:     []string{exe, "-test.run=TestPluginHelper", "--", "ok"},
+			Permissions: []string{ReadDocument},
+			Commands:    []Command{{ID: "run", Title: "Run demo"}},
+		}
+		raw, _ := json.Marshal(manifest)
+		if err := os.WriteFile(filepath.Join(src, "plugin.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+
+	t.Run("failed_store_update_keeps_running_worker_uninterrupted", func(t *testing.T) {
+		m, entry := fixture(t, "ok", []string{ReadDocument})
+		enable(t, m, entry)
+		badPkg := StorePlugin{
+			ID:          "demo",
+			Name:        "Demo",
+			Version:     "2.0.0",
+			Description: "Demo v2",
+			Author:      "Sunmedalia",
+			Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+			Runtime:     "test",
+			URL:         "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/demo-2.0.0.zip",
+			SHA256:      strings.Repeat("0", 64),
+		}
+		store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("not-matching-bytes")), Header: make(http.Header), Request: r}, nil
+		})}}
+		if _, err := store.Update(context.Background(), m, badPkg); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+			t.Fatalf("expected SHA-256 mismatch error, got %v", err)
+		}
+		snap := m.Snapshot()
+		if len(snap) != 1 || snap[0].State != Ready || snap[0].Entry.Manifest.Version != "1.0.0" {
+			t.Fatalf("failed update disrupted running worker: %+v", snap)
+		}
+		if res, err := m.Invoke(context.Background(), "demo", Invocation{Command: "run", Document: &Document{Text: "hi"}}); err != nil || res.Message == "" {
+			t.Fatalf("running worker failed to respond after failed update: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("rename_failure_rolls_back_and_restarts_active_worker", func(t *testing.T) {
+		m, entry := fixture(t, "ok", []string{ReadDocument})
+		enable(t, m, entry)
+		srcV2 := makeSource(t, "demo", "2.0.0")
+
+		origRename := renamePluginPath
+		defer func() { renamePluginPath = origRename }()
+		calls := 0
+		renamePluginPath = func(oldpath, newpath string) error {
+			calls++
+			if calls == 2 {
+				return errors.New("injected replace failure")
+			}
+			return origRename(oldpath, newpath)
+		}
+
+		if _, err := m.Update(srcV2); err == nil || !strings.Contains(err.Error(), "injected replace failure") {
+			t.Fatalf("expected injected replace failure, got %v", err)
+		}
+		waitState(t, m, Ready)
+		snap := m.Snapshot()
+		if len(snap) != 1 || snap[0].Entry.Manifest.Version != "1.0.0" {
+			t.Fatalf("rollback did not preserve v1.0.0: %+v", snap)
+		}
+		entries, _ := os.ReadDir(m.Directory)
+		if len(entries) != 1 || entries[0].Name() != "demo" {
+			t.Fatalf("leftover staging/backup dirs after clean rollback: %v", entries)
+		}
+		if _, err := m.Invoke(context.Background(), "demo", Invocation{Command: "run", Document: &Document{Text: "hi"}}); err != nil {
+			t.Fatalf("restarted worker failed after rollback: %v", err)
+		}
+	})
+
+	t.Run("rename_failure_preserves_review_invalid_and_quarantined_states", func(t *testing.T) {
+		srcV2 := makeSource(t, "demo", "2.0.0")
+
+		// Review state preserved.
+		mRev, _ := fixture(t, "ok", []string{ReadDocument})
+		if err := mRev.Refresh(map[string]Preference{"demo": {Enabled: true, Fingerprint: "stale-fp"}}); err != nil {
+			t.Fatal(err)
+		}
+		if mRev.Snapshot()[0].State != Review {
+			t.Fatalf("expected Review setup, got %+v", mRev.Snapshot())
+		}
+		origRename := renamePluginPath
+		defer func() { renamePluginPath = origRename }()
+		renamePluginPath = func(oldpath, newpath string) error {
+			return errors.New("injected backup rename failure")
+		}
+		if _, err := mRev.Update(srcV2); err == nil {
+			t.Fatal("expected injected rename error")
+		}
+		if got := mRev.Snapshot()[0].State; got != Review {
+			t.Fatalf("expected Review state restored after rename failure, got %s", got)
+		}
+
+		// Invalid state preserved.
+		mInv, entryInv := fixture(t, "ok", []string{ReadDocument})
+		if err := os.WriteFile(filepath.Join(entryInv.Directory, "plugin.json"), []byte("{bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := mInv.Refresh(nil); err != nil {
+			t.Fatal(err)
+		}
+		if mInv.Snapshot()[0].State != Invalid {
+			t.Fatalf("expected Invalid setup, got %+v", mInv.Snapshot())
+		}
+		if _, err := mInv.Update(srcV2); err == nil {
+			t.Fatal("expected injected rename error")
+		}
+		if got := mInv.Snapshot()[0].State; got != Invalid {
+			t.Fatalf("expected Invalid state restored after rename failure, got %s", got)
+		}
+
+		// Quarantined state preserved without restarting worker.
+		origDelays := retryDelays
+		retryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+		defer func() { retryDelays = origDelays }()
+		mQ, entryQ := fixture(t, "bad-version", nil)
+		if err := mQ.Refresh(map[string]Preference{"demo": {Enabled: true, Fingerprint: entryQ.Fingerprint}}); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, mQ, Quarantined)
+		if _, err := mQ.Update(srcV2); err == nil {
+			t.Fatal("expected injected rename error")
+		}
+		if got := mQ.Snapshot()[0].State; got != Quarantined {
+			t.Fatalf("expected Quarantined state preserved without restarting worker, got %s", got)
+		}
+	})
+
+	t.Run("rollback_failure_preserves_backup_and_does_not_restart_worker", func(t *testing.T) {
+		m, entry := fixture(t, "ok", []string{ReadDocument})
+		enable(t, m, entry)
+		srcV2 := makeSource(t, "demo", "2.0.0")
+
+		origRename := renamePluginPath
+		defer func() { renamePluginPath = origRename }()
+		calls := 0
+		renamePluginPath = func(oldpath, newpath string) error {
+			calls++
+			switch calls {
+			case 1:
+				return origRename(oldpath, newpath) // target -> backupTarget succeeds
+			case 2:
+				return errors.New("injected replace fail")
+			default:
+				return errors.New("injected rollback fail")
+			}
+		}
+
+		_, err := m.Update(srcV2)
+		if err == nil || !strings.Contains(err.Error(), "injected replace fail") ||
+			!strings.Contains(err.Error(), "injected rollback fail") ||
+			!strings.Contains(err.Error(), "backup preserved at") {
+			t.Fatalf("expected combined replace+rollback+backup error, got %v", err)
+		}
+		// Backup directory must still exist on disk with the original v1.0.0 manifest.
+		entries, _ := os.ReadDir(m.Directory)
+		foundBackup := false
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".backup-") {
+				if _, statErr := os.Stat(filepath.Join(m.Directory, e.Name(), "demo", "plugin.json")); statErr == nil {
+					foundBackup = true
+				}
+			}
+		}
+		if !foundBackup {
+			t.Fatalf("backup directory was deleted despite rollback failure; entries=%v", entries)
+		}
+		// Worker must NOT be restarted against a missing target directory.
+		if got := m.Snapshot()[0].State; got != Invalid {
+			t.Fatalf("expected Invalid state when target missing after rollback failure, got %s", got)
+		}
+	})
+
+	t.Run("closed_manager_aborts_update_before_rename", func(t *testing.T) {
+		m, entry := fixture(t, "ok", []string{ReadDocument})
+		if err := m.Refresh(nil); err != nil {
+			t.Fatal(err)
+		}
+		srcV2 := makeSource(t, "demo", "2.0.0")
+		m.Close()
+		if _, err := m.Update(srcV2); err == nil || !strings.Contains(err.Error(), "stopped") {
+			t.Fatalf("expected stopped error on closed manager, got %v", err)
+		}
+		// Original v1.0.0 directory must remain untouched.
+		got, err := ReadManifest(entry.Directory)
+		if err != nil || got.Manifest.Version != "1.0.0" {
+			t.Fatalf("closed manager update modified target: %+v err=%v", got, err)
+		}
+	})
 }

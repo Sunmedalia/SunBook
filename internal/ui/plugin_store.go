@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -81,7 +82,21 @@ func compareSemver(a, b string) int {
 }
 
 func storeHasUpdate(installedVersion, storeVersion string) bool {
+	if strings.TrimSpace(installedVersion) == "" || strings.TrimSpace(storeVersion) == "" {
+		return false
+	}
 	return compareSemver(storeVersion, installedVersion) > 0
+}
+
+func pluginInstalledOnDisk(status plugin.Status) bool {
+	if status.State != plugin.Invalid {
+		return true
+	}
+	if status.Entry.Directory == "" {
+		return false
+	}
+	_, err := os.Lstat(status.Entry.Directory)
+	return err == nil
 }
 
 type pluginStoreTab struct {
@@ -228,6 +243,9 @@ func (a *App) showPluginStore() {
 	installedPlugins := a.plugins.Snapshot()
 	installedMap := make(map[string]plugin.Status, len(installedPlugins))
 	for _, s := range installedPlugins {
+		if !pluginInstalledOnDisk(s) {
+			continue
+		}
 		installedMap[s.Entry.Manifest.ID] = s
 	}
 	storeState := &pluginStoreModal{
@@ -274,7 +292,10 @@ func (a *App) showPluginStore() {
 		badge, badgeKind := "◇", "available"
 		detail := "v" + p.Version + " · " + p.Author
 		if isInstalled {
-			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			if inst.Entry.Manifest.Version == "" {
+				badge, badgeKind = "!", "danger"
+				detail = fmt.Sprintf("Installed (%s)", inst.State)
+			} else if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				badge, badgeKind = "↑", "update"
 				detail = "Installed " + inst.Entry.Manifest.Version + " ↑"
 			} else {
@@ -343,6 +364,33 @@ func (a *App) showPluginStore() {
 		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+D install/update · Ctrl+G proxy · Ctrl+R refresh · Esc close",
 		Store:        storeState,
 	})
+}
+
+func (a *App) refreshOpenPluginStore() {
+	if a.modal == nil || a.modal.Store == nil {
+		return
+	}
+	input := a.modal.Input
+	cursor := a.modal.Cursor
+	selectedID := ""
+	if p, ok := a.selectedStorePlugin(a.modal); ok {
+		selectedID = p.ID
+	}
+	a.showPluginStore()
+	if a.modal == nil {
+		return
+	}
+	a.modal.Input = input
+	a.modal.Cursor = min(cursor, len(input))
+	a.filterModal()
+	if selectedID != "" {
+		for i, it := range a.modal.Visible {
+			if it.Path == selectedID {
+				a.modal.Selected = i
+				break
+			}
+		}
+	}
 }
 
 func (a *App) setPluginStoreFilter(filter string) {
@@ -649,7 +697,10 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 			}
 			statusStyle = a.accent.Bold(true)
 		} else if installed {
-			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			if inst.Entry.Manifest.Version == "" {
+				statusText = fmt.Sprintf("● Installed (%s) · open Manage to inspect or remove", inst.State)
+				statusStyle = a.base.Foreground(a.pluginStateColor(inst.State)).Bold(true)
+			} else if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 				statusText = fmt.Sprintf("↑ Update available · Installed %s → Store %s", inst.Entry.Manifest.Version, p.Version)
 				statusStyle = a.base.Foreground(a.colors.warning).Bold(true)
 			} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
@@ -694,7 +745,11 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		addMeta("Source", shortRepoLabel(p.Repository), a.base.Foreground(a.colors.info))
 		addMeta("SHA-256", shortSHA256(p.SHA256), a.muted)
 		if installed {
-			addMeta("Local", fmt.Sprintf("v%s · %s", inst.Entry.Manifest.Version, inst.State), a.base.Foreground(a.pluginStateColor(inst.State)))
+			localMeta := string(inst.State)
+			if inst.Entry.Manifest.Version != "" {
+				localMeta = fmt.Sprintf("v%s · %s", inst.Entry.Manifest.Version, inst.State)
+			}
+			addMeta("Local", localMeta, a.base.Foreground(a.pluginStateColor(inst.State)))
 			if len(inst.Entry.Manifest.Permissions) > 0 {
 				addMeta("Perms", pluginPermissionSummary(inst.Entry.Manifest), a.muted)
 			}
@@ -828,7 +883,7 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 				}
 			} else {
 				lbl := "Install"
-				if a.pluginStoreInstalling {
+				if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
 					lbl = "Installing…"
 				}
 				buttons = append(buttons, pluginStoreAction{ID: "install", Label: lbl, Primary: true, Disabled: a.pluginStoreInstalling})
@@ -862,7 +917,7 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	var inst plugin.Status
 	installed := false
 	for _, s := range a.plugins.Snapshot() {
-		if s.Entry.Manifest.ID == p.ID {
+		if s.Entry.Manifest.ID == p.ID && pluginInstalledOnDisk(s) {
 			inst = s
 			installed = true
 			break
@@ -890,11 +945,15 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	a.modal.AutoHeight = true
 	statusLine := "Status: Not installed"
 	if installed {
-		statusLine = fmt.Sprintf("Status: Installed %s (%s)", inst.Entry.Manifest.Version, inst.State)
-		if hasUpdate {
-			statusLine += " · Update " + p.Version
-		} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
-			statusLine += " · Store " + p.Version
+		if inst.Entry.Manifest.Version == "" {
+			statusLine = fmt.Sprintf("Status: Installed (%s)", inst.State)
+		} else {
+			statusLine = fmt.Sprintf("Status: Installed %s (%s)", inst.Entry.Manifest.Version, inst.State)
+			if hasUpdate {
+				statusLine += " · Update " + p.Version
+			} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
+				statusLine += " · Store " + p.Version
+			}
 		}
 	}
 	a.modal.Subtitle = statusLine + " · " + p.Author
@@ -917,7 +976,7 @@ func (a *App) installStorePlugin(p plugin.StorePlugin) {
 		return
 	}
 	for _, status := range a.plugins.Snapshot() {
-		if status.Entry.Manifest.ID == p.ID {
+		if status.Entry.Manifest.ID == p.ID && pluginInstalledOnDisk(status) {
 			a.notify("Plugin already installed; use Update in Store or disable and remove it first")
 			return
 		}
@@ -948,8 +1007,11 @@ func (a *App) installStorePlugin(p plugin.StorePlugin) {
 			}
 			a.setPluginFilter("")
 			a.pluginSelectID = id
-			a.showSidebar("Plugins")
-			a.refreshPlugins()
+			if a.modal == nil {
+				a.showSidebar("Plugins")
+			} else {
+				a.refreshPlugins()
+			}
 			a.notify("Installed " + p.Name + "; review permissions to enable it")
 		})
 	}()
@@ -962,7 +1024,7 @@ func (a *App) updateStorePlugin(p plugin.StorePlugin, installedVersion string) {
 	}
 	found := false
 	for _, status := range a.plugins.Snapshot() {
-		if status.Entry.Manifest.ID == p.ID {
+		if status.Entry.Manifest.ID == p.ID && pluginInstalledOnDisk(status) {
 			found = true
 			if installedVersion == "" {
 				installedVersion = status.Entry.Manifest.Version
@@ -991,15 +1053,17 @@ func (a *App) updateStorePlugin(p plugin.StorePlugin, installedVersion string) {
 				a.showError(err)
 				return
 			}
+			if a.lastPluginResult != nil && a.lastPluginResult.id == id {
+				a.lastPluginResult = nil
+			}
 			// Keep existing config intact until the update succeeds; once the
 			// new package is swapped in, persist disabled state so fresh
 			// permission approval is required even across restarts.
 			prefs := a.pluginPreferences()
 			prefs[id] = plugin.Preference{}
+			var saveErr error
 			if a.cfg.FilePath != "" {
-				if saveErr := config.SavePlugins(a.cfg.FilePath, prefs); saveErr != nil {
-					a.showError(saveErr)
-				}
+				saveErr = config.SavePlugins(a.cfg.FilePath, prefs)
 			}
 			a.cfg.Plugins = prefs
 			a.setPluginFilter("")
@@ -1010,7 +1074,11 @@ func (a *App) updateStorePlugin(p plugin.StorePlugin, installedVersion string) {
 			} else {
 				a.refreshPlugins()
 			}
-			a.notify(fmt.Sprintf("Updated %s to %s; review permissions to enable it", p.Name, p.Version))
+			if saveErr != nil {
+				a.notify(fmt.Sprintf("Updated %s to %s (could not save config: %v); review permissions to enable it", p.Name, p.Version, saveErr))
+			} else {
+				a.notify(fmt.Sprintf("Updated %s to %s; review permissions to enable it", p.Name, p.Version))
+			}
 		})
 	}()
 }

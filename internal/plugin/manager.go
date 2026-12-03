@@ -345,10 +345,13 @@ func (m *Manager) Install(source string) (string, error) {
 	return entry.Manifest.ID, nil
 }
 
+var renamePluginPath = os.Rename
+
 // Update atomically replaces an already-installed plugin directory with a
 // validated package from source. Any running worker for the plugin is stopped
 // only after the new package is staged and verified; on rename failure the
-// previous directory (and worker, if it was running) is restored.
+// previous directory and plugin state (and active worker, if not quarantined)
+// are restored, and if rollback itself fails the backup directory is preserved.
 func (m *Manager) Update(source string) (string, error) {
 	m.control.Lock()
 	defer m.control.Unlock()
@@ -382,46 +385,86 @@ func (m *Manager) Update(source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(backupRoot)
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.RemoveAll(backupRoot)
+		}
+	}()
 	backupTarget := filepath.Join(backupRoot, entry.Manifest.ID)
 
 	id := entry.Manifest.ID
-	var oldRuntime *runtime
+	var (
+		hadManaged bool
+		oldState   State
+		oldRuntime *runtime
+		wasActive  bool
+	)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return "", errors.New("plugin manager stopped")
 	}
 	if p := m.plugins[id]; p != nil {
+		hadManaged = true
+		oldState = p.state
 		oldRuntime = p.runtime
+		if oldRuntime != nil {
+			rtState := oldRuntime.snapshot().State
+			oldState = rtState
+			wasActive = rtState != Quarantined
+		}
 		p.runtime = nil
 		p.state = Disabled
 	}
 	m.mu.Unlock()
 	stopRuntime(oldRuntime)
 
-	restoreOldRuntime := func() {
-		if oldRuntime == nil {
+	m.mu.Lock()
+	closed = m.closed
+	m.mu.Unlock()
+	if closed {
+		return "", errors.New("plugin manager stopped")
+	}
+
+	restoreOldState := func() {
+		if !hadManaged {
 			return
 		}
 		m.mu.Lock()
 		if !m.closed {
 			if p := m.plugins[id]; p != nil && p.runtime == nil {
-				p.state = Starting
-				p.runtime = newRuntime(m.ctx, p.entry, m.changed)
+				if wasActive {
+					p.state = Starting
+					p.runtime = newRuntime(m.ctx, p.entry, m.changed)
+				} else {
+					p.state = oldState
+				}
 			}
 		}
 		m.mu.Unlock()
 		m.changed()
 	}
 
-	if err = os.Rename(target, backupTarget); err != nil {
-		restoreOldRuntime()
+	if err = renamePluginPath(target, backupTarget); err != nil {
+		restoreOldState()
 		return "", err
 	}
-	if err = os.Rename(temp, target); err != nil {
-		_ = os.Rename(backupTarget, target)
-		restoreOldRuntime()
+	if err = renamePluginPath(temp, target); err != nil {
+		if rollbackErr := renamePluginPath(backupTarget, target); rollbackErr != nil {
+			keepBackup = true
+			m.mu.Lock()
+			if !m.closed {
+				if p := m.plugins[id]; p != nil {
+					p.state = Invalid
+					p.entry.Error = fmt.Sprintf("plugin update rollback failed; backup preserved at %s", backupTarget)
+				}
+			}
+			m.mu.Unlock()
+			m.changed()
+			return "", fmt.Errorf("replace plugin %s: %w (rollback failed: %v; backup preserved at %s)", id, err, rollbackErr, backupTarget)
+		}
+		restoreOldState()
 		return "", err
 	}
 	if realTarget, e := filepath.EvalSymlinks(target); e == nil {
@@ -430,6 +473,10 @@ func (m *Manager) Update(source string) (string, error) {
 		entry.Directory = target
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return "", errors.New("plugin manager stopped")
+	}
 	m.plugins[id] = &managed{entry: entry, state: Disabled}
 	m.mu.Unlock()
 	m.changed()
