@@ -103,6 +103,9 @@ func (a *App) unfoldAll() {
 }
 
 func (a *App) fileIconsSummary() string {
+	if a.iconCaps.ExplicitOverride {
+		return fileIconModeLabel(a.effectiveFileIcons()) + " (" + a.iconCaps.Reason + ")"
+	}
 	switch a.cfg.FileIcons {
 	case "auto":
 		return "Auto → " + fileIconModeLabel(a.effectiveFileIcons())
@@ -116,6 +119,9 @@ func (a *App) fileIconsSummary() string {
 }
 
 func (a *App) activityIconsSummary() string {
+	if a.iconCaps.ExplicitOverride {
+		return actionIconModeLabel(a.effectiveActivityIcons()) + " (" + a.iconCaps.Reason + ")"
+	}
 	switch a.cfg.ActivityIcons {
 	case "auto":
 		return "Auto → " + actionIconModeLabel(a.effectiveActivityIcons())
@@ -209,6 +215,10 @@ func (a *App) rememberIcons(message string) {
 			a.notify("Icons applied for this session; could not save: " + err.Error())
 			return
 		}
+	}
+	if a.iconCaps.ExplicitOverride {
+		a.notify(message + " (saved; " + a.iconCaps.Reason + " active in this session)")
+		return
 	}
 	a.notify(message)
 }

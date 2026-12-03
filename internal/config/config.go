@@ -28,6 +28,9 @@ func ValidActivityIconMode(mode string) bool {
 }
 
 func ResolveFileIcons(mode string, caps terminal.IconCapabilities) string {
+	if caps.ExplicitOverride && (caps.FileIcons == "nerd" || caps.FileIcons == "expressive" || caps.FileIcons == "classic") {
+		return caps.FileIcons
+	}
 	switch mode {
 	case "nerd", "expressive", "classic":
 		return mode
@@ -39,6 +42,9 @@ func ResolveFileIcons(mode string, caps terminal.IconCapabilities) string {
 }
 
 func ResolveActivityIcons(mode string, caps terminal.IconCapabilities) string {
+	if caps.ExplicitOverride && (caps.ActivityIcons == "nerd" || caps.ActivityIcons == "unicode" || caps.ActivityIcons == "ascii") {
+		return caps.ActivityIcons
+	}
 	switch mode {
 	case "nerd", "unicode", "ascii":
 		return mode
@@ -241,9 +247,16 @@ func Doctor(c Config) string {
 	}
 	out += "\nIcons:\n"
 	out += fmt.Sprintf("  Terminal:       %s\n", termDesc)
-	out += fmt.Sprintf("  File icons:     %s (effective: %s)\n", c.FileIcons, ResolveFileIcons(c.FileIcons, caps))
-	out += fmt.Sprintf("  Button icons:   %s (effective: %s)\n", c.ActivityIcons, ResolveActivityIcons(c.ActivityIcons, caps))
-	out += "  Override:       SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii (or Settings)\n"
+	effFiles := ResolveFileIcons(c.FileIcons, caps)
+	effButtons := ResolveActivityIcons(c.ActivityIcons, caps)
+	if caps.ExplicitOverride {
+		out += fmt.Sprintf("  File icons:     %s (effective: %s via %s)\n", c.FileIcons, effFiles, caps.Reason)
+		out += fmt.Sprintf("  Button icons:   %s (effective: %s via %s)\n", c.ActivityIcons, effButtons, caps.Reason)
+	} else {
+		out += fmt.Sprintf("  File icons:     %s (effective: %s)\n", c.FileIcons, effFiles)
+		out += fmt.Sprintf("  Button icons:   %s (effective: %s)\n", c.ActivityIcons, effButtons)
+	}
+	out += "  Override:       SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii (takes precedence over config)\n"
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }

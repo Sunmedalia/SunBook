@@ -102,7 +102,7 @@ func (a *App) buttonEnabled(id string) bool {
 }
 
 func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
-	return a.drawButtonForMode(a.cfg.ActivityIcons, x, y, label, id, hint, active, true)
+	return a.drawButtonForMode(a.effectiveActivityIcons(), x, y, label, id, hint, active, true)
 }
 
 func (a *App) drawButtonForMode(mode string, x, y int, label, id, hint string, active, interactive bool) int {

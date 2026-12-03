@@ -9,13 +9,14 @@ import (
 // IconCapabilities describes what icon glyphs the host terminal is expected to
 // render reliably without missing-glyph tofu boxes.
 type IconCapabilities struct {
-	Terminal      string
-	Reason        string
-	NerdFont      bool
-	Emoji         bool
-	Unicode       bool
-	FileIcons     string // Resolved auto mode: "nerd", "expressive", or "classic"
-	ActivityIcons string // Resolved auto mode: "nerd", "unicode", or "ascii"
+	Terminal         string
+	Reason           string
+	NerdFont         bool
+	Emoji            bool
+	Unicode          bool
+	ExplicitOverride bool   // True when SUNBOOK_ICONS explicitly requests a session override.
+	FileIcons        string // Resolved auto/override mode: "nerd", "expressive", or "classic"
+	ActivityIcons    string // Resolved auto/override mode: "nerd", "unicode", or "ascii"
 }
 
 // DetectCurrentIconCapabilities inspects the active process environment.
@@ -37,36 +38,42 @@ func DetectIconCapabilities(getenv func(string) string, goos string) IconCapabil
 	term := strings.ToLower(get("TERM"))
 	name := detectTerminalName(get, term)
 
-	// Explicit user environment override takes highest precedence.
+	// Explicit user environment override takes highest precedence over both auto
+	// detection and saved config values (reverting automatically once unset).
 	switch strings.ToLower(get("SUNBOOK_ICONS")) {
 	case "nerd":
 		return IconCapabilities{
 			Terminal: name, Reason: "SUNBOOK_ICONS=nerd",
 			NerdFont: true, Emoji: true, Unicode: true,
-			FileIcons: "nerd", ActivityIcons: "nerd",
+			ExplicitOverride: true,
+			FileIcons:        "nerd", ActivityIcons: "nerd",
 		}
 	case "expressive":
 		return IconCapabilities{
 			Terminal: name, Reason: "SUNBOOK_ICONS=expressive",
 			Emoji: true, Unicode: true,
-			FileIcons: "expressive", ActivityIcons: "unicode",
+			ExplicitOverride: true,
+			FileIcons:        "expressive", ActivityIcons: "unicode",
 		}
 	case "unicode":
 		return IconCapabilities{
 			Terminal: name, Reason: "SUNBOOK_ICONS=unicode",
-			Unicode:   true,
-			FileIcons: "classic", ActivityIcons: "unicode",
+			Unicode:          true,
+			ExplicitOverride: true,
+			FileIcons:        "classic", ActivityIcons: "unicode",
 		}
 	case "classic":
 		return IconCapabilities{
 			Terminal: name, Reason: "SUNBOOK_ICONS=classic",
-			Unicode:   true,
-			FileIcons: "classic", ActivityIcons: "unicode",
+			Unicode:          true,
+			ExplicitOverride: true,
+			FileIcons:        "classic", ActivityIcons: "unicode",
 		}
 	case "ascii":
 		return IconCapabilities{
 			Terminal: name, Reason: "SUNBOOK_ICONS=ascii",
-			FileIcons: "classic", ActivityIcons: "ascii",
+			ExplicitOverride: true,
+			FileIcons:        "classic", ActivityIcons: "ascii",
 		}
 	}
 

@@ -12,10 +12,11 @@ func (a *App) effectiveActivityIcons() string {
 }
 
 func (a *App) resolveActivityIconMode(mode string) string {
-	if mode == "" || mode == "auto" {
-		return config.ResolveActivityIcons("auto", a.iconCaps)
+	switch mode {
+	case "nerd", "unicode", "ascii":
+		return mode
 	}
-	return config.ResolveActivityIcons(mode, a.iconCaps)
+	return config.ResolveActivityIcons("auto", a.iconCaps)
 }
 
 func isNerdGlyph(s string) bool {
@@ -51,7 +52,7 @@ func iconWithLabel(icon, label string) string {
 // sidebar headers, panels, status bar, and command palette share the same
 // vocabulary across Nerd Font, Unicode, and 7-bit ASCII modes.
 func (a *App) actionIcon(id, label string) string {
-	return a.actionIconForMode(a.cfg.ActivityIcons, id, label)
+	return a.actionIconForMode(a.effectiveActivityIcons(), id, label)
 }
 
 func (a *App) actionIconForMode(mode, id, label string) string {
@@ -172,7 +173,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 }
 
 func (a *App) actionLabel(id, label string, compact bool) string {
-	return a.actionLabelForMode(a.cfg.ActivityIcons, id, label, compact)
+	return a.actionLabelForMode(a.effectiveActivityIcons(), id, label, compact)
 }
 
 func (a *App) actionLabelForMode(mode, id, label string, compact bool) string {
@@ -187,7 +188,7 @@ func (a *App) actionLabelForMode(mode, id, label string, compact bool) string {
 }
 
 func (a *App) pluginToolbarIcon(icon string) string {
-	return a.pluginToolbarIconForMode(a.cfg.ActivityIcons, icon)
+	return a.pluginToolbarIconForMode(a.effectiveActivityIcons(), icon)
 }
 
 func (a *App) pluginToolbarIconForMode(mode, icon string) string {
@@ -219,7 +220,7 @@ func (a *App) pluginToolbarIconForMode(mode, icon string) string {
 }
 
 func (a *App) pluginToolbarLabel(icon, label string, compact bool) string {
-	return a.pluginToolbarLabelForMode(a.cfg.ActivityIcons, icon, label, compact)
+	return a.pluginToolbarLabelForMode(a.effectiveActivityIcons(), icon, label, compact)
 }
 
 func (a *App) pluginToolbarLabelForMode(mode, icon, label string, compact bool) string {

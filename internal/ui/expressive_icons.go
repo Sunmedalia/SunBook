@@ -25,7 +25,7 @@ var expressiveLanguageMarks = map[string]string{
 }
 
 func (a *App) fileIcon(path string, folder, expanded bool) (string, tcell.Color) {
-	return a.fileIconForMode(a.cfg.FileIcons, path, folder, expanded)
+	return a.fileIconForMode(a.effectiveFileIcons(), path, folder, expanded)
 }
 
 func (a *App) fileIconForMode(mode, path string, folder, expanded bool) (string, tcell.Color) {

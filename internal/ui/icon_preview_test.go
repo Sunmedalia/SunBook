@@ -449,3 +449,82 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 		}
 	}
 }
+
+func TestSunbookIconsEnvOverrideAppliesOverSavedConfigWithoutBreakingPreview(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FileIcons = "expressive"
+	a.cfg.ActivityIcons = "nerd"
+	a.iconCaps = terminal.DetectIconCapabilities(func(k string) string {
+		if k == "SUNBOOK_ICONS" {
+			return "ascii"
+		}
+		return ""
+	}, "darwin")
+
+	if got, _ := a.fileIcon("main.go", false, false); got != "Go" {
+		t.Fatalf("expected SUNBOOK_ICONS=ascii to override saved expressive file icons to Go, got %q", got)
+	}
+	if got := a.actionIcon("view.showTerminal", "Terminal"); got != ">_" {
+		t.Fatalf("expected SUNBOOK_ICONS=ascii to override saved nerd action icons to >_, got %q", got)
+	}
+	if got := a.actionIcon("file.open", "Open"); got != "O" {
+		t.Fatalf("expected SUNBOOK_ICONS=ascii to override saved nerd file.open to O, got %q", got)
+	}
+	// Settings live preview still accurately renders concrete themes like Nerd Font or Expressive.
+	if got, _ := a.fileIconForMode("expressive", "main.go", false, false); got != "🐹" {
+		t.Fatalf("previewing expressive under SUNBOOK_ICONS=ascii failed: got %q", got)
+	}
+	if got := a.actionIconForMode("nerd", "file.open", "Open"); got != "\uf07c" {
+		t.Fatalf("previewing nerd under SUNBOOK_ICONS=ascii failed: got %q", got)
+	}
+
+	// Clearing SUNBOOK_ICONS restores the saved explicit settings.
+	a.iconCaps = terminal.DetectIconCapabilities(func(string) string { return "" }, "darwin")
+	if got, _ := a.fileIcon("main.go", false, false); got != "🐹" {
+		t.Fatalf("unsetting SUNBOOK_ICONS did not restore expressive file icon: got %q", got)
+	}
+	if got := a.actionIcon("file.open", "Open"); got != "\uf07c" {
+		t.Fatalf("unsetting SUNBOOK_ICONS did not restore nerd action icon: got %q", got)
+	}
+}
+
+func TestCommandPaletteRendersMultiCellIconsWithoutTruncation(t *testing.T) {
+	a, _ := testApp(t)
+	cases := []struct {
+		mode      string
+		query     string
+		wantIcon  string
+		wantLabel string
+	}{
+		{"unicode", "show terminal", ">_", "Terminal: Show Terminal"},
+		{"ascii", "show terminal", ">_", "Terminal: Show Terminal"},
+		{"unicode", "font display", "Aa", "Preferences: Font Display…"},
+		{"ascii", "replace in workspace", "<>", "Search: Replace in Workspace…"},
+		{"nerd", "show terminal", "\uf120", "Terminal: Show Terminal"},
+	}
+	for _, tc := range cases {
+		a.cfg.ActivityIcons = tc.mode
+		a.palette()
+		a.modalInsert(tc.query)
+		a.draw()
+		if len(a.modal.Visible) == 0 {
+			t.Fatalf("mode %s query %q produced no visible commands", tc.mode, tc.query)
+		}
+		rowY := a.modal.ListY
+		line := screenRowSlice(a, a.modalRect.X+1, rowY, a.modalRect.W-2)
+		wantIconW := text.Width(tc.wantIcon, 4)
+		gotIcon := strings.TrimRight(screenRowSlice(a, a.modalRect.X+2, rowY, wantIconW), " ")
+		if gotIcon != tc.wantIcon {
+			t.Fatalf("mode %s query %q truncated icon: got %q, want %q (row=%q)", tc.mode, tc.query, gotIcon, tc.wantIcon, line)
+		}
+		// Ensure at least one gap cell separates icon from command label and full label appears.
+		gapCell, _, _ := a.screen.Get(a.modalRect.X+2+wantIconW, rowY)
+		if gapCell != " " {
+			t.Fatalf("mode %s query %q missing gap after icon %q: cell=%q (row=%q)", tc.mode, tc.query, tc.wantIcon, gapCell, line)
+		}
+		if !strings.Contains(line, tc.wantLabel) {
+			t.Fatalf("mode %s query %q missing command label %q in row %q", tc.mode, tc.query, tc.wantLabel, line)
+		}
+		a.modal = nil
+	}
+}

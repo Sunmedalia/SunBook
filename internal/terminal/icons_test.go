@@ -15,6 +15,7 @@ func TestDetectIconCapabilities(t *testing.T) {
 		wantActivity string
 		wantNerd     bool
 		wantUnicode  bool
+		wantOverride bool
 	}{
 		{
 			name:         "ghostty bundles nerd font",
@@ -123,6 +124,7 @@ func TestDetectIconCapabilities(t *testing.T) {
 			wantActivity: "nerd",
 			wantNerd:     true,
 			wantUnicode:  true,
+			wantOverride: true,
 		},
 		{
 			name:         "SUNBOOK_ICONS=ascii overrides ghostty",
@@ -132,6 +134,7 @@ func TestDetectIconCapabilities(t *testing.T) {
 			wantActivity: "ascii",
 			wantNerd:     false,
 			wantUnicode:  false,
+			wantOverride: true,
 		},
 		{
 			name:         "NERD_FONT=0 disables bundled nerd detection",
@@ -156,8 +159,8 @@ func TestDetectIconCapabilities(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := DetectIconCapabilities(envFrom(tc.env), tc.goos)
-			if got.FileIcons != tc.wantFile || got.ActivityIcons != tc.wantActivity || got.NerdFont != tc.wantNerd || got.Unicode != tc.wantUnicode {
-				t.Fatalf("got %+v, want file=%q activity=%q nerd=%v unicode=%v", got, tc.wantFile, tc.wantActivity, tc.wantNerd, tc.wantUnicode)
+			if got.FileIcons != tc.wantFile || got.ActivityIcons != tc.wantActivity || got.NerdFont != tc.wantNerd || got.Unicode != tc.wantUnicode || got.ExplicitOverride != tc.wantOverride {
+				t.Fatalf("got %+v, want file=%q activity=%q nerd=%v unicode=%v override=%v", got, tc.wantFile, tc.wantActivity, tc.wantNerd, tc.wantUnicode, tc.wantOverride)
 			}
 			if got.Terminal == "" || got.Reason == "" {
 				t.Fatalf("expected non-empty terminal and reason, got %+v", got)

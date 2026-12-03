@@ -116,11 +116,15 @@ func (a *App) effectiveFileIcons() string {
 	return config.ResolveFileIcons(a.cfg.FileIcons, a.iconCaps)
 }
 
+// resolveFileIconMode resolves an explicit preview/render mode directly while
+// routing ""/"auto" through terminal detection (ignoring ExplicitOverride only
+// when previewing a concrete theme so Settings can preview every option).
 func (a *App) resolveFileIconMode(mode string) string {
-	if mode == "" || mode == "auto" {
-		return config.ResolveFileIcons("auto", a.iconCaps)
+	switch mode {
+	case "nerd", "expressive", "classic":
+		return mode
 	}
-	return config.ResolveFileIcons(mode, a.iconCaps)
+	return config.ResolveFileIcons("auto", a.iconCaps)
 }
 
 func classifyFolder(path string) folderKind {
@@ -424,7 +428,7 @@ func (a *App) fileIconSlotWidthForMode(mode string) int {
 }
 
 func (a *App) fileIconSlotWidth() int {
-	return a.fileIconSlotWidthForMode(a.cfg.FileIcons)
+	return a.fileIconSlotWidthForMode(a.effectiveFileIcons())
 }
 
 func (a *App) fileIconSpanForMode(mode, path string, folder, expanded bool) int {
@@ -437,7 +441,7 @@ func (a *App) fileIconSpanForMode(mode, path string, folder, expanded bool) int 
 }
 
 func (a *App) fileIconSpan(path string, folder, expanded bool) int {
-	return a.fileIconSpanForMode(a.cfg.FileIcons, path, folder, expanded)
+	return a.fileIconSpanForMode(a.effectiveFileIcons(), path, folder, expanded)
 }
 
 func (a *App) tintFileIconColor(color tcell.Color) tcell.Color {
@@ -450,7 +454,7 @@ func (a *App) tintFileIconColor(color tcell.Color) tcell.Color {
 // drawFileIcon renders a file or folder icon inside a fixed-width column so
 // filenames stay vertically aligned in Explorer, Open, Git, and Search lists.
 func (a *App) drawFileIcon(x, y, width int, path string, folder, expanded bool, style tcell.Style) int {
-	return a.drawFileIconForMode(a.cfg.FileIcons, x, y, width, path, folder, expanded, style)
+	return a.drawFileIconForMode(a.effectiveFileIcons(), x, y, width, path, folder, expanded, style)
 }
 
 func (a *App) drawFileIconForMode(mode string, x, y, width int, path string, folder, expanded bool, style tcell.Style) int {
@@ -467,7 +471,7 @@ func (a *App) drawFileIconForMode(mode string, x, y, width int, path string, fol
 
 // drawTabFileIcon renders a compact icon slot for editor tabs.
 func (a *App) drawTabFileIcon(x, y, width int, path string, folder, expanded bool, style tcell.Style) int {
-	return a.drawTabFileIconForMode(a.cfg.FileIcons, x, y, width, path, folder, expanded, style)
+	return a.drawTabFileIconForMode(a.effectiveFileIcons(), x, y, width, path, folder, expanded, style)
 }
 
 func (a *App) drawTabFileIconForMode(mode string, x, y, width int, path string, folder, expanded bool, style tcell.Style) int {

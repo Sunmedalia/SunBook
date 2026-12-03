@@ -43,9 +43,10 @@ def main():
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
         env = dict(os.environ, TERM="xterm-256color", TERM_PROGRAM="ghostty",
-                   LANG="en_US.UTF-8", COLORTERM="truecolor",
+                   LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8", COLORTERM="truecolor",
                    NO_COLOR="", TCELL_TRUECOLOR="enable",
                    TCELL_KEYBOARD_PROTOCOL="legacy", TCELL_NEGOTIATE="disable")
+        env.pop("LC_CTYPE", None)
         env.pop("SUNBOOK_ICONS", None)
         env.pop("NERD_FONT", None)
         proc = subprocess.Popen([binary, "--config", str(config), str(path)], stdin=slave, stdout=slave,

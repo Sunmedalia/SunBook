@@ -261,14 +261,21 @@ func (a *App) execute(id string) {
 	a.notify("Unknown command: " + id)
 }
 func (a *App) palette() {
-	slot := 2
-	if a.effectiveActivityIcons() == "nerd" {
-		slot = 3
+	mode := a.effectiveActivityIcons()
+	maxIconW := 1
+	for _, cmd := range a.commands {
+		if icon := a.actionIconForMode(mode, cmd.ID, cmd.Label); icon != "" {
+			maxIconW = max(maxIconW, text.Width(icon, 4))
+		}
+	}
+	slot := maxIconW + 1
+	if mode == "nerd" {
+		slot = max(3, maxIconW+2)
 	}
 	var items []item
 	for _, cmd := range a.commands {
 		cmd := cmd
-		icon := a.actionIcon(cmd.ID, cmd.Label)
+		icon := a.actionIconForMode(mode, cmd.ID, cmd.Label)
 		items = append(items, item{
 			Label:     cmd.Label,
 			Icon:      icon,
