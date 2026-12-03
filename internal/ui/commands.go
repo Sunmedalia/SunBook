@@ -67,6 +67,7 @@ func (a *App) registerCommands() {
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
+		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+m", a.toggleMouseCapture},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
 		{"app.doctor", "Help: Dependency Check", "", a.showDoctor},
@@ -426,6 +427,7 @@ Right / Bottom / Max     Dock or maximize panel; drag divider to resize
 Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
 Drag / 2x / 3x click     Select chars / word / line (Shift bypasses app mouse)
 Ctrl+Shift+C / V         Copy terminal selection / paste clipboard (or right-click)
+Alt+M                    Toggle mouse capture; off = host terminal selects/copies
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
 Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
 Enter / R (exited)       Restart exited shell in-place; Kill closes session

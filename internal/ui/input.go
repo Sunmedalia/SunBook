@@ -86,6 +86,9 @@ func (a *App) key(e *tcell.EventKey) {
 		a.hoverHint = ""
 		return
 	}
+	if a.mouseCaptureShortcut(e, name) {
+		return
+	}
 	if a.overlays.HandleKey(a, e, name) {
 		a.termPrefix = ""
 		return
@@ -1083,6 +1086,11 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 }
 
 func (a *App) mouse(e *tcell.EventMouse) {
+	if !a.cfg.MouseCapture {
+		// Events queued before reporting was disabled must not revive drag or
+		// button state that applyMouseCapture just cleared.
+		return
+	}
 	a.cancelCompletion()
 	x, y := e.Position()
 	buttons := e.Buttons()

@@ -244,6 +244,9 @@ func (a *App) drawStatus(width, y int) {
 	if a.zen {
 		left += "   ZEN"
 	}
+	if !a.cfg.MouseCapture {
+		left += "   MOUSE OFF"
+	}
 	leftX := 0
 	// VS Code-style bottom-left Remote-SSH indicator badge.
 	{

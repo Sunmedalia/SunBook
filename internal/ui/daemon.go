@@ -233,7 +233,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.scrollDrag = nil
 	a.fileClick = fileClick{}
 
-	a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
+	a.applyMouseCapture()
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
 	a.lastCursorStyle = tcell.CursorStyleSteadyBar

@@ -449,7 +449,7 @@ func (a *App) showError(err error) {
 }
 func (a *App) Run() error {
 	defer a.Close()
-	a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
+	a.applyMouseCapture()
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
 	a.updateWindowTitle()
