@@ -355,8 +355,8 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	srv = server
 	srvMu.Unlock()
 
-	server.SetShutdownHandler(func(force bool) error {
-		err := app.RequestDaemonShutdown(force, 2*time.Second)
+	server.SetShutdownHandler(func(force bool, timeout time.Duration) error {
+		err := app.RequestDaemonShutdown(force, timeout)
 		if err == nil {
 			return nil
 		}

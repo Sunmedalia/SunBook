@@ -55,7 +55,7 @@ type Server struct {
 	stateMu         sync.RWMutex
 	state           StateSnapshot
 	lastAttachedAt  time.Time
-	shutdownHandler func(force bool) error
+	shutdownHandler func(force bool, timeout time.Duration) error
 
 	wg sync.WaitGroup
 }
@@ -111,7 +111,7 @@ func (s *Server) RequestShutdown() {
 // SetShutdownHandler installs a synchronous callback invoked when a client
 // sends ModeShutdown. Returning ErrUnsavedChanges (or any error) rejects the
 // shutdown request and keeps the daemon running.
-func (s *Server) SetShutdownHandler(fn func(force bool) error) {
+func (s *Server) SetShutdownHandler(fn func(force bool, timeout time.Duration) error) {
 	s.stateMu.Lock()
 	s.shutdownHandler = fn
 	s.stateMu.Unlock()
@@ -242,7 +242,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	case ModeShutdown:
-		s.handleShutdown(conn, hello.Force)
+		s.handleShutdown(conn, hello)
 		return
 	case ModeAttach:
 		s.handleAttach(conn, hello)
@@ -252,17 +252,22 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 }
 
-func (s *Server) handleShutdown(conn net.Conn, force bool) {
+func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 	defer conn.Close()
 	s.stateMu.RLock()
 	handler := s.shutdownHandler
 	st := s.state
 	s.stateMu.RUnlock()
 
+	checkTimeout := 1500 * time.Millisecond
+	if hello.TimeoutMs > 0 {
+		checkTimeout = time.Duration(hello.TimeoutMs) * time.Millisecond
+	}
+
 	var err error
 	if handler != nil {
-		err = handler(force)
-	} else if !force && st.DirtyDocs > 0 {
+		err = handler(hello.Force, checkTimeout)
+	} else if !hello.Force && st.DirtyDocs > 0 {
 		err = &UnsavedChangesError{
 			Root:      st.Root,
 			DirtyDocs: st.DirtyDocs,

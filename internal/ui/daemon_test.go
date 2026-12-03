@@ -306,8 +306,9 @@ func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
 	a.changed(a.view().Doc)
 
 	stopPump := make(chan struct{})
-	defer close(stopPump)
+	pumpDone := make(chan struct{})
 	go func() {
+		defer close(pumpDone)
 		for {
 			select {
 			case <-stopPump:
@@ -321,15 +322,23 @@ func TestDaemonRequestShutdownProtectsDirtyBuffers(t *testing.T) {
 	err = a.RequestDaemonShutdown(false, time.Second)
 	var ue *DaemonUnsavedError
 	if !errors.As(err, &ue) || ue.DirtyDocs != 1 {
+		close(stopPump)
+		<-pumpDone
 		t.Fatalf("expected DaemonUnsavedError(DirtyDocs=1), got %v", err)
 	}
-	if a.quit {
-		t.Fatal("daemon must not quit when RequestDaemonShutdown(false) is refused")
+	if a.shuttingDown.Load() {
+		close(stopPump)
+		<-pumpDone
+		t.Fatal("daemon must not start shutting down when RequestDaemonShutdown(false) is refused")
 	}
 
 	if err := a.RequestDaemonShutdown(true, time.Second); err != nil {
+		close(stopPump)
+		<-pumpDone
 		t.Fatalf("expected forced shutdown to succeed, got %v", err)
 	}
+	close(stopPump)
+	<-pumpDone
 	if !a.quit {
 		t.Fatal("expected a.quit=true after forced shutdown")
 	}
@@ -450,34 +459,31 @@ func TestDaemonRequestShutdownInProgressDistinctFromTimeout(t *testing.T) {
 		errCh <- a.RequestDaemonShutdown(false, 50*time.Millisecond)
 	}()
 
-	// Wait until shutdownFromDaemon has committed and entered Fini().
+	// Wait until shutdownFromDaemon has committed and entered slow Fini().
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for shutdown to commit")
 	}
 
-	// Wait for caller's 50ms timeout while Fini() is still blocked.
+	// First request MUST return nil immediately upon commit, BEFORE slow Fini() unblocks.
 	select {
 	case reqErr := <-errCh:
-		var inProg *DaemonShutdownInProgressError
-		if !errors.As(reqErr, &inProg) {
-			t.Fatalf("expected DaemonShutdownInProgressError when shutdown already started, got %v", reqErr)
+		if reqErr != nil {
+			t.Fatalf("expected committed shutdown to reply nil immediately before slow Fini finishes, got %v", reqErr)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for RequestDaemonShutdown to report in-progress")
+		t.Fatal("timed out waiting for committed RequestDaemonShutdown to return")
+	}
+
+	// While slow Fini() is STILL blocked, a concurrent shutdown request must report
+	// DaemonShutdownInProgressError immediately (NOT timeout and NOT refusal).
+	var inProg *DaemonShutdownInProgressError
+	if err := a.RequestDaemonShutdown(false, 50*time.Millisecond); !errors.As(err, &inProg) {
+		t.Fatalf("expected DaemonShutdownInProgressError while slow teardown is in progress, got %v", err)
 	}
 
 	close(release)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		var inProg *DaemonShutdownInProgressError
-		if err := a.RequestDaemonShutdown(false, 200*time.Millisecond); errors.As(err, &inProg) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("expected subsequent RequestDaemonShutdown after commit to report DaemonShutdownInProgressError")
 }
 
 func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {

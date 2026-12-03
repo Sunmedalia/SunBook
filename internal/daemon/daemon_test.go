@@ -667,7 +667,7 @@ func TestServerShutdownTimeoutAndInProgressCodes(t *testing.T) {
 	defer srv.Close()
 
 	// 1. Pre-commit timeout maps to ErrShutdownTimeout and leaves daemon running (no SIGTERM fallback).
-	srv.SetShutdownHandler(func(bool) error {
+	srv.SetShutdownHandler(func(bool, time.Duration) error {
 		return &ShutdownTimeoutError{}
 	})
 	if err := RequestShutdown(sockPath, false, time.Second); !errors.Is(err, ErrShutdownTimeout) {
@@ -690,7 +690,7 @@ func TestServerShutdownTimeoutAndInProgressCodes(t *testing.T) {
 	}
 
 	// 2. In-progress shutdown maps to ErrShutdownInProgress, distinct from refusal and timeout.
-	srv.SetShutdownHandler(func(bool) error {
+	srv.SetShutdownHandler(func(bool, time.Duration) error {
 		return &ShutdownInProgressError{}
 	})
 	err = RequestShutdown(sockPath, false, time.Second)

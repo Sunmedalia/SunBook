@@ -326,11 +326,12 @@ func (a *App) detachToBackground() {
 }
 
 func (a *App) shutdownFromDaemon(message string) {
+	a.shuttingDown.Store(true)
+	a.quit = true
 	_ = a.saveSession()
 	if a.attached {
 		a.detachClient("shutdown", message, 0, false)
 	}
-	a.quit = true
 }
 
 const (
@@ -341,14 +342,17 @@ const (
 )
 
 // RequestDaemonShutdown atomically checks for unsaved buffers on the UI event
-// loop using a single deadline covering both enqueue and wait. If the deadline
-// expires before shutdown commits, the queued callback is invalidated so it
-// will never shut down the daemon later. If shutdown already committed when
-// the wait expires, *DaemonShutdownInProgressError is returned to distinguish
-// in-progress teardown from refusal or timeout.
+// loop using a single deadline covering both enqueue and wait. Once shutdown
+// commits, it marks shuttingDown, replies immediately (before any slow screen
+// teardown runs), and lets the client wait for daemon process exit. If the
+// deadline expires before commit, the queued callback is invalidated so it
+// will never shut down the daemon later.
 func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
+	if a.shuttingDown.Load() {
+		return &DaemonShutdownInProgressError{}
+	}
 	if timeout <= 0 {
-		timeout = 2 * time.Second
+		timeout = 1500 * time.Millisecond
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -359,7 +363,7 @@ func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
 		if state.Load() != shutdownStatePending {
 			return
 		}
-		if a.quit {
+		if a.quit || a.shuttingDown.Load() {
 			if state.CompareAndSwap(shutdownStatePending, shutdownStateCommitting) {
 				respCh <- &DaemonShutdownInProgressError{}
 			}
@@ -386,8 +390,13 @@ func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
 		if !state.CompareAndSwap(shutdownStatePending, shutdownStateCommitting) {
 			return
 		}
-		a.shutdownFromDaemon("SunBook daemon stopped")
+		// Mark shutdown committed and reply immediately before running slow
+		// session save / screen teardown so the shutdown RPC never times out
+		// while detaching a slow or stalled terminal.
+		a.shuttingDown.Store(true)
+		a.quit = true
 		respCh <- nil
+		a.shutdownFromDaemon("SunBook daemon stopped")
 	}
 
 	select {
@@ -395,6 +404,9 @@ func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
 	case <-a.ctx.Done():
 		return &DaemonShutdownInProgressError{}
 	case <-timer.C:
+		if a.shuttingDown.Load() {
+			return &DaemonShutdownInProgressError{}
+		}
 		return &DaemonShutdownTimeoutError{}
 	}
 
@@ -405,6 +417,9 @@ func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
 		return &DaemonShutdownInProgressError{}
 	case <-timer.C:
 		if state.CompareAndSwap(shutdownStatePending, shutdownStateExpired) {
+			if a.shuttingDown.Load() {
+				return &DaemonShutdownInProgressError{}
+			}
 			return &DaemonShutdownTimeoutError{}
 		}
 		switch state.Load() {

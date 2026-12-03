@@ -127,6 +127,7 @@ type HelloRequest struct {
 	ProtocolVersion int               `json:"protocolVersion"`
 	Mode            string            `json:"mode"`
 	Force           bool              `json:"force,omitempty"`
+	TimeoutMs       int               `json:"timeoutMs,omitempty"`
 	TargetDir       string            `json:"targetDir,omitempty"`
 	TargetFile      string            `json:"targetFile,omitempty"`
 	Width           int               `json:"width,omitempty"`

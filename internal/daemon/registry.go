@@ -318,10 +318,20 @@ func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(deadline)
+	// Leave headroom so the server's structured timeout/status frame always
+	// arrives before this socket's read deadline expires.
+	serverBudget := time.Until(deadline) - 300*time.Millisecond
+	if serverBudget <= 0 {
+		serverBudget = time.Until(deadline) / 2
+	}
+	if serverBudget < 20*time.Millisecond {
+		serverBudget = 20 * time.Millisecond
+	}
 	req := HelloRequest{
 		ProtocolVersion: ProtocolVersion,
 		Mode:            ModeShutdown,
 		Force:           force,
+		TimeoutMs:       int(serverBudget / time.Millisecond),
 	}
 	if err := WriteJSONFrame(conn, FrameHello, req); err != nil {
 		return err
@@ -504,7 +514,7 @@ func StopDaemon(info Info, force bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
-	reqErr := RequestShutdown(info.SocketPath, force, minDuration(timeout, 2*time.Second))
+	reqErr := RequestShutdown(info.SocketPath, force, minDuration(timeout, 2500*time.Millisecond))
 	if reqErr != nil {
 		if errors.Is(reqErr, ErrUnsavedChanges) || errors.Is(reqErr, ErrShutdownRefused) || errors.Is(reqErr, ErrShutdownTimeout) {
 			return reqErr

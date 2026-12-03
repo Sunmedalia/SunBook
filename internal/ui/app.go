@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -308,6 +309,7 @@ type App struct {
 	detachedScreen                        *detachedScreen
 	attached                              bool
 	hasEverAttached                       bool
+	shuttingDown                          atomic.Bool
 	clientHandle                          DaemonClientHandle
 	lastDaemonSnap                        DaemonSnapshot
 	treeRevealPath                        string
@@ -516,6 +518,7 @@ func (a *App) Run() error {
 	return nil
 }
 func (a *App) Close() {
+	a.shuttingDown.Store(true)
 	a.cancel()
 	if a.plugins != nil {
 		a.plugins.Close()
@@ -966,6 +969,7 @@ func (a *App) confirmQuitDocuments() {
 	var next func(int)
 	next = func(i int) {
 		if i >= len(a.docs) {
+			a.shuttingDown.Store(true)
 			_ = a.saveSession()
 			a.quit = true
 			return
