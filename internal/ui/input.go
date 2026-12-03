@@ -86,11 +86,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.hoverHint = ""
 		return
 	}
-	// The mouse-capture toggle comes before overlays, modals and the terminal:
-	// with capture off it is the only way back to mouse control, so no dialog
-	// or terminal Find may swallow it.
-	if a.bindings[name] == "view.mouseCapture" {
-		a.execute("view.mouseCapture")
+	if a.mouseCaptureShortcut(e, name) {
 		return
 	}
 	if a.overlays.HandleKey(a, e, name) {

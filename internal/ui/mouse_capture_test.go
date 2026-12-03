@@ -200,3 +200,62 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 		t.Fatal("custom binding did not toggle capture while terminal Find was open")
 	}
 }
+
+// With mouse capture on, a Keys Off terminal owns every key: the default
+// Alt+M and a custom plain-character binding both reach the shell. With
+// capture off the shortcut stays the one way back to mouse control.
+func TestMouseCaptureShortcutRespectsTerminalKeysOff(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	tab := a.terminalActive
+	tab.session.Paste("stty raw -echo; printf 'RDY_%s\\n' OK; dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\nFIN_%s\\n' OK\n")
+	waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "RDY_OK") })
+
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	if !a.activeTerminalShortcutsDisabled() || a.focus != "terminal" {
+		t.Fatal("Keys Off did not engage for the terminal")
+	}
+	a.bindings["x"] = "view.mouseCapture"
+	a.key(altM())
+	a.key(tcell.NewEventKey(tcell.KeyRune, "x", tcell.ModNone))
+	waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "FIN_OK") })
+	if !strings.Contains(tab.session.VT.String(), "1b6d78") {
+		t.Fatalf("Alt+M (1b 6d) and x (78) did not reach the Keys Off shell:\n%s", tab.session.VT.String())
+	}
+	if !a.cfg.MouseCapture {
+		t.Fatal("Keys Off terminal key toggled mouse capture")
+	}
+
+	a.toggleMouseCapture()
+	a.focus = "terminal"
+	a.key(altM())
+	if !a.cfg.MouseCapture {
+		t.Fatal("Alt+M did not restore capture from a Keys Off terminal while capture was off")
+	}
+}
+
+// With capture on, a plain-character binding must not steal typing from an
+// input, and a pending chord keeps its second key.
+func TestMouseCaptureShortcutLeavesTypingAndChordsAlone(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.bindings["x"] = "view.mouseCapture"
+	a.bindings["z"] = "view.mouseCapture"
+
+	a.palette()
+	a.key(tcell.NewEventKey(tcell.KeyRune, "x", tcell.ModNone))
+	if !a.cfg.MouseCapture || a.modal == nil || a.modal.Input != "x" {
+		t.Fatalf("plain binding stole palette typing: capture=%v input=%q", a.cfg.MouseCapture, a.modal.Input)
+	}
+	a.modal = nil
+
+	a.focus = "editor"
+	zen := a.zen
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
+	if a.zen == zen || !a.cfg.MouseCapture {
+		t.Fatalf("Ctrl+K Z chord lost its second key: zen %v -> %v, capture=%v", zen, a.zen, a.cfg.MouseCapture)
+	}
+}

@@ -82,3 +82,36 @@ func (a *App) refreshSettingsMouseCapture() {
 		}
 	}
 }
+
+// mouseCaptureShortcut runs the view.mouseCapture binding ahead of overlays,
+// modals and the terminal when that is the only way back to mouse control.
+// With capture off it always wins, so no dialog, terminal Find or Keys Off
+// terminal can leave the user without keyboard or mouse. With capture on the
+// key keeps its normal routing: a Keys Off terminal receives it, and a plain
+// text binding never steals typing from inputs.
+func (a *App) mouseCaptureShortcut(e *tcell.EventKey, name string) bool {
+	if a.bindings[name] != "view.mouseCapture" {
+		return false
+	}
+	// A pending chord owns its next key.
+	if a.prefix != "" && a.bindings[a.prefix+" "+name] != "" {
+		return false
+	}
+	if a.focus == "terminal" && a.termPrefix != "" {
+		seq := a.termPrefix + " " + name
+		if a.bindings[seq] == "terminal.toggleShortcuts" || a.hasTerminalToggleShortcutPrefix(seq) {
+			return false
+		}
+	}
+	if a.cfg.MouseCapture {
+		if a.focus == "terminal" && a.activeTerminalShortcutsDisabled() {
+			return false
+		}
+		if e.Key() == tcell.KeyRune && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt) == 0 {
+			return false
+		}
+	}
+	a.termPrefix = ""
+	a.execute("view.mouseCapture")
+	return true
+}
