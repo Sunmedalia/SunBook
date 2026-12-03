@@ -12,6 +12,8 @@ class Screen:
     def __init__(self):
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.cells = {}
+        self.bgs = {}
+        self.bg = None
         self.x = self.y = 0
         self.state = "text"
         self.sequence = ""
@@ -65,8 +67,10 @@ class Screen:
                 width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
                 self.dirty = True
                 self.cells[self.y, self.x] = char
+                self.bgs[self.y, self.x] = self.bg
                 if width == 2:
                     self.cells[self.y, self.x + 1] = ""
+                    self.bgs[self.y, self.x + 1] = self.bg
                 self.x += width
 
         if self.dirty and not self.synchronized:
@@ -88,10 +92,15 @@ class Screen:
         if sequence.startswith(("?", ">", "=")):
             if sequence == "?1049" and final == "h":
                 self.cells.clear()
+                self.bgs.clear()
+                self.bg = None
             return
         if any(c not in "0123456789;" for c in sequence):
             return
         values = [int(n) if n else 0 for n in sequence.split(";")]
+        if final == "m":
+            self._apply_sgr(values)
+            return
         n = values[0] or 1
         if final in ("H", "f"):
             self.y = max(0, values[0] - 1)
@@ -114,6 +123,7 @@ class Screen:
             for y, x in list(self.cells):
                 if mode == 2 or (mode == 0 and (y, x) >= (self.y, self.x)) or (mode == 1 and (y, x) <= (self.y, self.x)):
                     del self.cells[y, x]
+                    self.bgs.pop((y, x), None)
         elif final in ("K", "X"):
             self.dirty = True
             mode = values[0]
@@ -121,6 +131,29 @@ class Screen:
                 if y == self.y and ((final == "X" and self.x <= x < self.x + n) or
                                    (final == "K" and (mode == 2 or (mode == 0 and x >= self.x) or (mode == 1 and x <= self.x)))):
                     del self.cells[y, x]
+                    self.bgs.pop((y, x), None)
+
+    def _apply_sgr(self, values):
+        i = 0
+        while i < len(values):
+            code = values[i]
+            if code in (0, 49):
+                self.bg = None
+            elif (40 <= code <= 47) or (100 <= code <= 107):
+                self.bg = ("ansi", code)
+            elif code == 48 and i + 1 < len(values):
+                if values[i + 1] == 5 and i + 2 < len(values):
+                    self.bg = ("256", values[i + 2])
+                    i += 2
+                elif values[i + 1] == 2 and i + 4 < len(values):
+                    self.bg = ("rgb", values[i + 2], values[i + 3], values[i + 4])
+                    i += 4
+            elif code == 38 and i + 1 < len(values):
+                if values[i + 1] == 5 and i + 2 < len(values):
+                    i += 2
+                elif values[i + 1] == 2 and i + 4 < len(values):
+                    i += 4
+            i += 1
 
     def render(self):
         rows = {}

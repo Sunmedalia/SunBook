@@ -30,12 +30,13 @@ var themeShowcaseCodeLines = []string{
 }
 
 type themePreview struct {
-	Rect       rect
-	ScrollTop  int
-	MaxScroll  int
-	cacheKey   string
-	codeSpans  []tokenSpan
-	lineStarts []int
+	Rect         rect
+	ScrollTop    int
+	MaxScroll    int
+	lastSelected string
+	cacheKey     string
+	codeSpans    []tokenSpan
+	lineStarts   []int
 }
 
 func (a *App) themePreviewActive(m *modal, w, h int) bool {
@@ -71,10 +72,48 @@ func (a *App) selectedThemePreset(m *modal) (config.ThemePreset, bool) {
 	return config.ThemePresets()[0], false
 }
 
-func resetThemePreviewScroll(m *modal) {
-	if m != nil && m.ThemePreview != nil {
-		m.ThemePreview.ScrollTop = 0
+func (a *App) syncThemePreview(m *modal) {
+	if m == nil || m.ThemePreview == nil {
+		return
 	}
+	m.ThemePreview.ScrollTop = 0
+	selected := ""
+	if m.Selected >= 0 && m.Selected < len(m.Visible) {
+		selected = m.Visible[m.Selected].ThemePreset
+	}
+	prev := m.ThemePreview.lastSelected
+	m.ThemePreview.lastSelected = selected
+	if a.previewingTerminalTheme() {
+		if selected != prev {
+			a.requestTerminalColors()
+		}
+		a.refreshTerminalTheme()
+	}
+}
+
+// previewStyle prevents real tcell screens from substituting the active theme's
+// SetStyle default when previewing Terminal Default (or ANSI fallback Auto)
+// inside a fixed RGB theme. When the active theme already uses the terminal
+// palette, ColorDefault stays intact for workbenchStyle invariants.
+func (a *App) previewStyle(style tcell.Style) tcell.Style {
+	if a.usesTerminalPalette() {
+		return style
+	}
+	if style.GetForeground() == tcell.ColorDefault {
+		style = style.Foreground(tcell.ColorReset)
+	}
+	if style.GetBackground() == tcell.ColorDefault {
+		style = style.Background(tcell.ColorReset)
+	}
+	return style
+}
+
+func (a *App) putPreview(x, y, width int, s string, style tcell.Style) {
+	a.put(x, y, width, s, a.previewStyle(style))
+}
+
+func (a *App) fillPreview(r rect, style tcell.Style) {
+	a.fill(r, a.previewStyle(style))
 }
 
 func (a *App) scrollThemePreview(m *modal, delta int) bool {
@@ -118,14 +157,14 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 
 	preset, _ := a.selectedThemePreset(m)
 	rt := resolveThemeStyle(preset.Theme, a.terminalColors)
-	a.fill(r, rt.base)
+	a.fillPreview(r, rt.base)
 
 	// Header bar in previewed theme's chrome.
 	headerBg := rt.chrome
 	if rt.terminalPalette {
 		headerBg = rt.base
 	}
-	a.fill(rect{r.X, r.Y, r.W, 1}, headerBg)
+	a.fillPreview(rect{r.X, r.Y, r.W, 1}, headerBg)
 	headerTitle := preset.Label + " · " + preset.Description
 	headerAvail := max(0, r.W-2)
 	if a.cfg.Theme == preset.Theme && r.W >= 24 {
@@ -135,10 +174,10 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 		if rt.terminalPalette || a.usesTerminalPalette() {
 			badgeStyle = rt.accent.Reverse(true)
 		}
-		a.put(r.X+r.W-1-bw, r.Y, bw, badge, styleChromeHeading(badgeStyle, font))
+		a.putPreview(r.X+r.W-1-bw, r.Y, bw, badge, styleChromeHeading(badgeStyle, font))
 		headerAvail = max(0, r.W-bw-3)
 	}
-	a.put(r.X+1, r.Y, headerAvail, fitLabel(headerTitle, headerAvail), styleChromeHeading(headerBg.Foreground(rt.accent.GetForeground()), font))
+	a.putPreview(r.X+1, r.Y, headerAvail, fitLabel(headerTitle, headerAvail), styleChromeHeading(headerBg.Foreground(rt.accent.GetForeground()), font))
 
 	bodyY := r.Y + 1
 	bodyH := r.H - 1
@@ -158,7 +197,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 		var rows []func(y int)
 		addSection := func(title string) {
 			rows = append(rows, func(y int) {
-				a.put(innerX, y, innerW, fitLabel(title, innerW), sectionStyle)
+				a.putPreview(innerX, y, innerW, fitLabel(title, innerW), sectionStyle)
 			})
 		}
 		addBlank := func() {
@@ -167,7 +206,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 
 		if a.usesTerminalPalette() && !rt.terminalPalette {
 			rows = append(rows, func(y int) {
-				a.put(innerX, y, innerW, fitLabel("Active terminal-default hides RGB backgrounds · Enter applies", innerW), rt.muted)
+				a.putPreview(innerX, y, innerW, fitLabel("Active terminal-default hides RGB backgrounds · Enter applies", innerW), rt.muted)
 			})
 			addBlank()
 		}
@@ -182,7 +221,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 				}
 				rem := innerW - col
 				lbl := fitLabel(s, rem)
-				a.put(innerX+col, y, rem, lbl, st)
+				a.putPreview(innerX+col, y, rem, lbl, st)
 				col += text.Width(lbl, 4)
 			}
 			if preset.Theme.Name == "auto" || preset.Theme.Name == "terminal-default" {
@@ -220,7 +259,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 				}
 				rem := innerW - col
 				lbl := fitLabel(s, rem)
-				a.put(innerX+col, y, rem, lbl, st)
+				a.putPreview(innerX+col, y, rem, lbl, st)
 				col += text.Width(lbl, 4)
 			}
 			for _, sem := range []struct {
@@ -253,7 +292,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 			if rt.terminalPalette {
 				barStyle = rt.base
 			}
-			a.fill(rect{innerX, y, innerW, 1}, barStyle)
+			a.fillPreview(rect{innerX, y, innerW, 1}, barStyle)
 			col := 0
 			putSeg := func(s string, st tcell.Style) {
 				if col >= innerW {
@@ -261,7 +300,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 				}
 				rem := innerW - col
 				lbl := fitLabel(s, rem)
-				a.put(innerX+col, y, rem, lbl, st)
+				a.putPreview(innerX+col, y, rem, lbl, st)
 				col += text.Width(lbl, 4)
 			}
 			putSeg("▎", rt.base.Foreground(accentFg).Bold(font.AllowBold))
@@ -294,15 +333,15 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 						numStyle = styleLineNumber(rt.accent, true, font)
 					} else {
 						lineStyle = rt.base.Background(rt.colors.line)
-						a.fill(rect{innerX, y, innerW, 1}, lineStyle)
+						a.fillPreview(rect{innerX, y, innerW, 1}, lineStyle)
 						numStyle = styleLineNumber(lineStyle.Foreground(accentFg), true, font)
 					}
 				}
-				a.put(innerX, y, codeGutter-1, lineNumber(rowIdx+1, codeGutter-2), numStyle)
+				a.putPreview(innerX, y, codeGutter-1, lineNumber(rowIdx+1, codeGutter-2), numStyle)
 				if rowIdx == 2 {
-					a.put(innerX+codeGutter-1, y, 1, "▎", lineStyle.Foreground(rt.colors.info))
+					a.putPreview(innerX+codeGutter-1, y, 1, "▎", lineStyle.Foreground(rt.colors.info))
 				} else if isCur {
-					a.put(innerX+codeGutter-1, y, 1, "▎", lineStyle.Foreground(rt.colors.success))
+					a.putPreview(innerX+codeGutter-1, y, 1, "▎", lineStyle.Foreground(rt.colors.success))
 				}
 				codeX := innerX + codeGutter + 1
 				codeW := max(0, innerW-codeGutter-1)
@@ -332,7 +371,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 							st = st.Background(rt.colors.line)
 						}
 					}
-					a.put(codeX+col, y, gw, str, st)
+					a.putPreview(codeX+col, y, gw, str, st)
 					col += gw
 				}
 			})
@@ -345,26 +384,26 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 			addBg := rt.base
 			if !rt.terminalPalette {
 				addBg = rt.base.Background(mix(rt.base.GetBackground(), rt.colors.success, 14))
-				a.fill(rect{innerX, y, innerW, 1}, addBg)
+				a.fillPreview(rect{innerX, y, innerW, 1}, addBg)
 			}
-			a.put(innerX, y, 2, "+ ", addBg.Foreground(rt.colors.success).Bold(font.AllowBold))
-			a.put(innerX+2, y, max(0, innerW-2), fitLabel(`theme := Apply(Palette{Name: "`+preset.Theme.Name+`"}, 1)`, max(0, innerW-2)), addBg)
+			a.putPreview(innerX, y, 2, "+ ", addBg.Foreground(rt.colors.success).Bold(font.AllowBold))
+			a.putPreview(innerX+2, y, max(0, innerW-2), fitLabel(`theme := Apply(Palette{Name: "`+preset.Theme.Name+`"}, 1)`, max(0, innerW-2)), addBg)
 		})
 		rows = append(rows, func(y int) {
 			delBg := rt.base
 			if !rt.terminalPalette {
 				delBg = rt.base.Background(mix(rt.base.GetBackground(), rt.colors.danger, 14))
-				a.fill(rect{innerX, y, innerW, 1}, delBg)
+				a.fillPreview(rect{innerX, y, innerW, 1}, delBg)
 			}
-			a.put(innerX, y, 2, "- ", delBg.Foreground(rt.colors.danger).Bold(font.AllowBold))
-			a.put(innerX+2, y, max(0, innerW-2), fitLabel(`theme := oldTheme()`, max(0, innerW-2)), delBg.Foreground(rt.colors.muted))
+			a.putPreview(innerX, y, 2, "- ", delBg.Foreground(rt.colors.danger).Bold(font.AllowBold))
+			a.putPreview(innerX+2, y, max(0, innerW-2), fitLabel(`theme := oldTheme()`, max(0, innerW-2)), delBg.Foreground(rt.colors.muted))
 		})
 		rows = append(rows, func(y int) {
 			barStyle := rt.chrome
 			if rt.terminalPalette {
 				barStyle = rt.base
 			}
-			a.fill(rect{innerX, y, innerW, 1}, barStyle)
+			a.fillPreview(rect{innerX, y, innerW, 1}, barStyle)
 			col := 0
 			putSeg := func(s string, st tcell.Style) {
 				if col >= innerW {
@@ -372,7 +411,7 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 				}
 				rem := innerW - col
 				lbl := fitLabel(s, rem)
-				a.put(innerX+col, y, rem, lbl, st)
+				a.putPreview(innerX+col, y, rem, lbl, st)
 				col += text.Width(lbl, 4)
 			}
 			putSeg(" main ", barStyle.Foreground(accentFg).Bold(font.AllowBold))

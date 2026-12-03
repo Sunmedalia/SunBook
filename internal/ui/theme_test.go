@@ -13,6 +13,8 @@ import (
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/terminal"
 )
 
 func TestThemePickerFiltersAppliesAndPersists(t *testing.T) {
@@ -356,6 +358,208 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 	a.paste("Catppuccin Mocha")
 	a.draw()
 	assertTerminalBackgrounds(t, a)
+}
+
+func TestNewThemesSemanticContrastAcrossActualSurfaces(t *testing.T) {
+	a, _ := testApp(t)
+	newThemes := []string{
+		"catppuccin-mocha", "one-dark", "monokai", "rose-pine", "solarized-dark", "github-dark", "evergarden",
+		"catppuccin-latte", "tokyo-night-day", "gruvbox-light", "rose-pine-dawn", "solarized-light",
+	}
+	for _, name := range newThemes {
+		t.Run(name, func(t *testing.T) {
+			preset, ok := config.FindTheme(name)
+			if !ok {
+				t.Fatalf("missing preset %q", name)
+			}
+			a.applyTheme(preset.Theme)
+			surfaces := []struct {
+				name  string
+				color tcell.Color
+			}{
+				{"base", a.base.GetBackground()},
+				{"chrome", a.chrome.GetBackground()},
+				{"line", a.colors.line},
+				{"selection", a.selected.GetBackground()},
+				{"unfocusedSelection", mix(a.chrome.GetBackground(), a.accent.GetForeground(), 16)},
+			}
+			semantics := []struct {
+				name  string
+				color tcell.Color
+			}{
+				{"folder", a.colors.folder},
+				{"success", a.colors.success},
+				{"warning", a.colors.warning},
+				{"info", a.colors.info},
+				{"danger", a.colors.danger},
+			}
+			for _, sem := range semantics {
+				for _, surf := range surfaces {
+					if cr := contrastRatio(sem.color, surf.color); cr < 4.5 {
+						t.Fatalf("%s semantic %s on %s contrast too low: %.2f", name, sem.name, surf.name, cr)
+					}
+				}
+			}
+
+			// Verify actual Problems panel error/warning/info labels on selected & unselected rows.
+			docPath := filepath.Join(a.root, "main.go")
+			a.diagnostics[docPath] = lsp.Diagnostics{Diagnostics: []lsp.Diagnostic{
+				{Severity: 1, Message: "broken", Range: lsp.Range{Start: lsp.Position{Line: 0, Character: 0}}},
+				{Severity: 2, Message: "careful", Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 0}}},
+				{Severity: 3, Message: "note", Range: lsp.Range{Start: lsp.Position{Line: 2, Character: 0}}},
+			}}
+			a.panel = "Problems"
+			a.panelVisible = true
+			for sel := 0; sel < 3; sel++ {
+				a.problemSelected = sel
+				a.draw()
+				for row := 0; row < 3; row++ {
+					_, st, _ := a.screen.Get(a.panelRect.X+1, a.panelRect.Y+row)
+					if cr := contrastRatio(st.GetForeground(), st.GetBackground()); cr < 4.5 {
+						t.Fatalf("%s Problems row %d (selected=%d) contrast too low: %.2f", name, row, sel, cr)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTerminalDefaultPreviewFromFixedThemeUsesColorReset(t *testing.T) {
+	a, screen := testApp(t)
+	screen.SetSize(vt.Coord{X: 110, Y: 32})
+	a.screen.Sync()
+	if a.cfg.Theme.Name != "sunbook" {
+		t.Fatalf("expected sunbook default theme, got %q", a.cfg.Theme.Name)
+	}
+
+	a.chooseTheme()
+	a.paste("Terminal Default")
+	a.draw()
+
+	pr := a.modal.ThemePreview.Rect
+	if pr.W <= 0 || pr.H <= 0 {
+		t.Fatal("expected active split theme preview")
+	}
+	sawPlainText := false
+	sawWhitespace := false
+	for y := pr.Y; y < pr.Y+pr.H; y++ {
+		for x := pr.X; x < pr.X+pr.W; x++ {
+			ch, st, _ := a.screen.Get(x, y)
+			if st == tcell.StyleDefault {
+				t.Fatalf("preview cell (%d,%d) %q used bare StyleDefault which inherits active SetStyle background", x, y, ch)
+			}
+			if st.GetBackground() != tcell.ColorReset {
+				t.Fatalf("preview cell (%d,%d) %q background = %v, want ColorReset", x, y, ch, st.GetBackground())
+			}
+			if st.GetForeground().IsRGB() {
+				t.Fatalf("preview cell (%d,%d) %q leaked RGB foreground %v", x, y, ch, st.GetForeground())
+			}
+			if ch == " " && st.GetForeground() == tcell.ColorReset {
+				sawWhitespace = true
+			}
+			if ch != " " && st.GetForeground() == tcell.ColorReset {
+				sawPlainText = true
+			}
+		}
+	}
+	if !sawWhitespace || !sawPlainText {
+		t.Fatalf("expected both whitespace (%v) and plain text (%v) cells with ColorReset", sawWhitespace, sawPlainText)
+	}
+}
+
+type fakeColorTty struct {
+	tcell.Tty
+	colors   terminal.DefaultColors
+	requests int
+}
+
+func (f *fakeColorTty) DefaultColors() terminal.DefaultColors { return f.colors }
+func (f *fakeColorTty) RequestColors()                        { f.requests++ }
+
+func TestAutoThemePreviewQueriesAndRefreshesHostColorsWithoutMutatingActiveTheme(t *testing.T) {
+	t.Setenv("COLORFGBG", "")
+	mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+	tty := &fakeColorTty{
+		Tty: mt,
+		colors: terminal.DefaultColors{
+			Foreground: tcell.NewRGBColor(0x20, 0x20, 0x20),
+			Background: tcell.NewRGBColor(0xf8, 0xf8, 0xf8),
+		},
+	}
+	screen, err := tcell.NewTerminfoScreenFromTty(tty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = screen.Init(); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	initialConfig := `{"tabSize":2,"theme":{"name":"sunbook"}}`
+	if err := os.WriteFile(cfgPath, []byte(initialConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(screen, cfg, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close(); screen.Fini() })
+	a.draw()
+
+	// Host switches from light to dark while SunBook remains active.
+	tty.colors = terminal.DefaultColors{
+		Foreground: tcell.NewRGBColor(0xee, 0xee, 0xee),
+		Background: tcell.NewRGBColor(0x12, 0x12, 0x12),
+	}
+	requestsBefore := tty.requests
+
+	a.chooseTheme()
+	if tty.requests != requestsBefore {
+		t.Fatal("opening picker on SunBook should not query terminal colors before highlighting Auto/Terminal Default")
+	}
+	a.paste("Auto")
+	if tty.requests <= requestsBefore {
+		t.Fatal("highlighting Auto in theme picker did not request fresh terminal colors")
+	}
+	a.draw()
+	pr := a.modal.ThemePreview.Rect
+	_, darkPreview, _ := a.screen.Get(pr.X+1, pr.Y+2)
+	if darkPreview.GetBackground() != tcell.NewRGBColor(0x12, 0x12, 0x12) {
+		t.Fatalf("Auto preview used stale light terminal color, got bg %v", darkPreview.GetBackground())
+	}
+
+	// While Auto preview stays open, host switches back to light and focus/poll refreshes preview only.
+	tty.colors = terminal.DefaultColors{
+		Foreground: tcell.NewRGBColor(0x20, 0x20, 0x20),
+		Background: tcell.NewRGBColor(0xf8, 0xf8, 0xf8),
+	}
+	reqBeforeFocus := tty.requests
+	a.requestTerminalColors()
+	a.refreshTerminalTheme()
+	if tty.requests <= reqBeforeFocus {
+		t.Fatal("requestTerminalColors did not query while Auto preview is open")
+	}
+	a.draw()
+	_, lightPreview, _ := a.screen.Get(pr.X+1, pr.Y+2)
+	if lightPreview.GetBackground() != tcell.NewRGBColor(0xf8, 0xf8, 0xf8) {
+		t.Fatalf("Auto preview did not refresh to updated light host color, got bg %v", lightPreview.GetBackground())
+	}
+	if a.cfg.Theme.Name != "sunbook" || a.base.GetBackground() != tcell.GetColor("#161e2b") {
+		t.Fatal("Auto preview refresh mutated active SunBook theme")
+	}
+
+	// Esc cancels without mutating active theme or persisted config.
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if a.modal != nil || a.cfg.Theme.Name != "sunbook" || a.base.GetBackground() != tcell.GetColor("#161e2b") {
+		t.Fatal("Esc after Auto preview altered active theme")
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil || string(raw) != initialConfig {
+		t.Fatalf("Auto preview modified config file on disk: %q err=%v", string(raw), err)
+	}
 }
 
 func nextThemeUpdate(t *testing.T, a *App) func() {

@@ -63,15 +63,15 @@ func resolveThemeStyle(theme config.Theme, termColors terminal.DefaultColors) re
 		colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#0969da"), tcell.GetColor("#1a7f37"), tcell.GetColor("#9a6700"), tcell.GetColor("#0969da"), tcell.GetColor("#cf222e")
 		switch theme.Name {
 		case "catppuccin-latte":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#117c82"), tcell.GetColor("#2f8520"), tcell.GetColor("#a86400"), tcell.GetColor("#1e66f5"), tcell.GetColor("#d20f39")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#0d5f64"), tcell.GetColor("#226217"), tcell.GetColor("#7c4a00"), tcell.GetColor("#174ebc"), tcell.GetColor("#ac0c2e")
 		case "tokyo-night-day":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#00678a"), tcell.GetColor("#486b2d"), tcell.GetColor("#7d5d2f"), tcell.GetColor("#1f5ec4"), tcell.GetColor("#b83232")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#005572"), tcell.GetColor("#3a5624"), tcell.GetColor("#644a25"), tcell.GetColor("#184b9c"), tcell.GetColor("#912727")
 		case "gruvbox-light":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#076678"), tcell.GetColor("#65630a"), tcell.GetColor("#9c6209"), tcell.GetColor("#076678"), tcell.GetColor("#9d0006")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#065d6e"), tcell.GetColor("#595808"), tcell.GetColor("#784b06"), tcell.GetColor("#065d6e"), tcell.GetColor("#9d0006")
 		case "rose-pine-dawn":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#286983"), tcell.GetColor("#286983"), tcell.GetColor("#a6680a"), tcell.GetColor("#785f99"), tcell.GetColor("#9e4c64")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#245f77"), tcell.GetColor("#245f77"), tcell.GetColor("#7c4e07"), tcell.GetColor("#644f80"), tcell.GetColor("#894257")
 		case "solarized-light":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#1b8078"), tcell.GetColor("#657a00"), tcell.GetColor("#996d00"), tcell.GetColor("#1d72b8"), tcell.GetColor("#cb2c29")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#15655e"), tcell.GetColor("#506100"), tcell.GetColor("#775500"), tcell.GetColor("#175d96"), tcell.GetColor("#ac2522")
 		}
 	} else {
 		switch theme.Name {
@@ -84,19 +84,19 @@ func resolveThemeStyle(theme config.Theme, termColors terminal.DefaultColors) re
 		case "gruvbox-dark":
 			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#83a598"), tcell.GetColor("#b8bb26"), tcell.GetColor("#fabd2f"), tcell.GetColor("#83a598"), tcell.GetColor("#fb4934")
 		case "catppuccin-mocha":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#89dceb"), tcell.GetColor("#a6e3a1"), tcell.GetColor("#f9e2af"), tcell.GetColor("#89b4fa"), tcell.GetColor("#f38ba8")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#89dceb"), tcell.GetColor("#a6e3a1"), tcell.GetColor("#f9e2af"), tcell.GetColor("#89b4fa"), tcell.GetColor("#f598b2")
 		case "one-dark":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#56b6c2"), tcell.GetColor("#98c379"), tcell.GetColor("#e5c07b"), tcell.GetColor("#61afef"), tcell.GetColor("#e06c75")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#68c7d4"), tcell.GetColor("#9cc57e"), tcell.GetColor("#e5c07b"), tcell.GetColor("#7ec0f7"), tcell.GetColor("#f4a1a8")
 		case "monokai":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#66d9ef"), tcell.GetColor("#a6e22e"), tcell.GetColor("#e6db74"), tcell.GetColor("#66d9ef"), tcell.GetColor("#f92672")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#66d9ef"), tcell.GetColor("#a6e22e"), tcell.GetColor("#e6db74"), tcell.GetColor("#66d9ef"), tcell.GetColor("#ffa6c4")
 		case "rose-pine":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#9ccfd8"), tcell.GetColor("#9ccfd8"), tcell.GetColor("#f6c177"), tcell.GetColor("#c4a7e7"), tcell.GetColor("#eb6f92")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#9ccfd8"), tcell.GetColor("#9ccfd8"), tcell.GetColor("#f6c177"), tcell.GetColor("#c4a7e7"), tcell.GetColor("#f497b2")
 		case "solarized-dark":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#2aa198"), tcell.GetColor("#859900"), tcell.GetColor("#b58900"), tcell.GetColor("#268bd2"), tcell.GetColor("#e0524f")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#5cd1c7"), tcell.GetColor("#b5cc2e"), tcell.GetColor("#e0b83e"), tcell.GetColor("#7ec4f7"), tcell.GetColor("#f79f9c")
 		case "github-dark":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#79c0ff"), tcell.GetColor("#3fb950"), tcell.GetColor("#d29922"), tcell.GetColor("#58a6ff"), tcell.GetColor("#f85149")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#79c0ff"), tcell.GetColor("#3fb950"), tcell.GetColor("#d29922"), tcell.GetColor("#58a6ff"), tcell.GetColor("#ff7b72")
 		case "evergarden":
-			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#83c092"), tcell.GetColor("#b2c98f"), tcell.GetColor("#dbbc7f"), tcell.GetColor("#7fbbb3"), tcell.GetColor("#e67e80")
+			colors.folder, colors.success, colors.warning, colors.info, colors.danger = tcell.GetColor("#97cca3"), tcell.GetColor("#b2c98f"), tcell.GetColor("#dbbc7f"), tcell.GetColor("#94cbc3"), tcell.GetColor("#f5adae")
 		}
 	}
 	r, g, b := accent.RGB()
@@ -168,8 +168,27 @@ func (a *App) readTerminalColors() terminal.DefaultColors {
 	return colors
 }
 
+func isTerminalAdaptiveTheme(name string) bool {
+	return name == "auto" || name == "terminal-default"
+}
+
+func (a *App) previewingTerminalTheme() bool {
+	m := a.modal
+	if m == nil || m.ThemePreview == nil || len(m.Visible) == 0 {
+		return false
+	}
+	w, h := a.screen.Size()
+	if !a.themePreviewActive(m, w, h) {
+		return false
+	}
+	if m.Selected < 0 || m.Selected >= len(m.Visible) {
+		return false
+	}
+	return isTerminalAdaptiveTheme(m.Visible[m.Selected].ThemePreset)
+}
+
 func (a *App) requestTerminalColors() {
-	if a.cfg.Theme.Name != "auto" && a.cfg.Theme.Name != "terminal-default" {
+	if !isTerminalAdaptiveTheme(a.cfg.Theme.Name) && !a.previewingTerminalTheme() {
 		return
 	}
 	if tty, ok := a.screen.Tty(); ok {
@@ -180,9 +199,21 @@ func (a *App) requestTerminalColors() {
 }
 
 func (a *App) refreshTerminalTheme() {
-	if (a.cfg.Theme.Name == "auto" || a.cfg.Theme.Name == "terminal-default") && a.readTerminalColors() != a.terminalColors {
-		a.applyTheme(a.cfg.Theme)
+	activeAdaptive := isTerminalAdaptiveTheme(a.cfg.Theme.Name)
+	previewAdaptive := a.previewingTerminalTheme()
+	if !activeAdaptive && !previewAdaptive {
+		return
 	}
+	actual := a.readTerminalColors()
+	if actual == a.terminalColors {
+		return
+	}
+	if activeAdaptive {
+		a.applyTheme(a.cfg.Theme)
+		return
+	}
+	a.terminalColors = actual
+	a.invalidate()
 }
 
 func (a *App) usesTerminalPalette() bool {

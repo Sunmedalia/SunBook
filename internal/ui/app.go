@@ -428,6 +428,9 @@ func (a *App) Run() error {
 				a.tabDrag = nil
 				a.scrollDrag = nil
 				a.screen.Sync()
+				if a.previewingTerminalTheme() {
+					a.requestTerminalColors()
+				}
 			case *tcell.EventPaste:
 				if e.Start() {
 					inPaste = true

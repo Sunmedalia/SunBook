@@ -164,7 +164,7 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
-				resetThemePreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
