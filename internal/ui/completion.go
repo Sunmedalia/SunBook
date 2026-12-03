@@ -56,7 +56,7 @@ type completionRequestState struct {
 	Anchor     int
 	Head       int
 	Snapshot   *text.Buffer
-	Edits      []text.Edit
+	Txns       [][]text.Edit
 	Unmappable bool
 }
 
@@ -234,11 +234,16 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 				}
 				cand := completionCandidate{Item: it, Source: completionSrcLSP}
 				resolveCompletionCandidate(&cand, reqState.Snapshot, anchor, head)
-				if len(reqState.Edits) > 0 {
-					if !mapCandidateThroughEdits(&cand, reqState.Edits) {
-						anyUnmappable = true
-						continue
+				mappedOK := true
+				for _, txn := range reqState.Txns {
+					if !mapCandidateThroughEdits(&cand, txn) {
+						mappedOK = false
+						break
 					}
+				}
+				if !mappedOK {
+					anyUnmappable = true
+					continue
 				}
 				candidates = append(candidates, cand)
 			}
@@ -376,7 +381,7 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 				req.Unmappable = true
 				a.cancelCompletion()
 			} else {
-				req.Edits = append(req.Edits, e)
+				req.Txns = append(req.Txns, append([]text.Edit(nil), lastEdits...))
 				req.Head += len(e.Text) - (e.End - e.Start)
 			}
 		}

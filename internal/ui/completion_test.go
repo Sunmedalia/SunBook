@@ -454,6 +454,41 @@ func TestLSPCompletionEditMappingBackspaceInsertAndSameLineAdditionalEdits(t *te
 		}
 	})
 
+	t.Run("in_flight_consecutive_typing_replays_per_transaction", func(t *testing.T) {
+		// Reviewer repro: at "f|)" request range [0,1) -> "fobaz", type 'o' then 'b'
+		// before LSP replies -> popup must stay valid and Tab must produce "fobaz) // new".
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "f) // old")
+		a.view().Set(1, false)
+		gate := make(chan struct{})
+		attachFakeLSP(t, a, map[string]any{"completionProvider": map[string]any{}}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				<-gate
+				return []lsp.Completion{{
+					Label:    "fobaz",
+					TextEdit: newTextEdit(0, 1, "fobaz"),
+					AdditionalTextEdits: []lsp.TextEdit{{
+						Range:   lsp.Range{Start: lsp.Position{Line: 0, Character: 3}, End: lsp.Position{Line: 0, Character: 9}},
+						NewText: "// new",
+					}},
+				}}, nil
+			}
+			return nil, nil
+		})
+		a.requestCompletion(true)
+		a.key(tcell.NewEventKey(tcell.KeyRune, "o", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		close(gate)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil })
+
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		if got := d.Buffer.String(); got != "fobaz) // new" {
+			t.Fatalf("consecutive in-flight typing failed: got %q, want %q", got, "fobaz) // new")
+		}
+	})
+
 	t.Run("unmappable_edit_discards_stale_and_schedules_refetch", func(t *testing.T) {
 		a, _ := testApp(t)
 		d := a.view().Doc

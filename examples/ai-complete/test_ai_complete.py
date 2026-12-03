@@ -12,6 +12,8 @@ class FakeAIHandler(http.server.BaseHTTPRequestHandler):
     mode = "fim"
     last_payload = None
     delay = 0.0
+    body_headers_sent = None
+    body_release = None
 
     def log_message(self, format, *args):
         return
@@ -28,6 +30,26 @@ class FakeAIHandler(http.server.BaseHTTPRequestHandler):
             if "slow-1" in body.get("prompt", ""):
                 time.sleep(3.0)
             resp = {"choices": [{"text": "fast-ok"}]}
+        elif self.path.endswith("/v1/slow-body"):
+            if "slow-body-1" in body.get("prompt", ""):
+                raw = json.dumps({"choices": [{"text": "stale-body"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.flush()
+                if type(self).body_headers_sent is not None:
+                    type(self).body_headers_sent.set()
+                if type(self).body_release is not None:
+                    type(self).body_release.wait(timeout=4.0)
+                try:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
+            resp = {"choices": [{"text": "after-body-abort"}]}
         elif self.path.endswith("/api/generate"):
             resp = {"response": "return err\n}"}
         elif self.path.endswith("/v1/chat/completions"):
@@ -256,6 +278,53 @@ class AICompleteTests(unittest.TestCase):
         self.assertFalse(r2.get("pending"))
         self.assertEqual(r2["inlineCompletion"]["items"], [{"text": "fast-ok"}])
         self.assertLess(elapsed, 1.5, f"expected stale HTTP socket abort, took {elapsed:.2f}s")
+
+    def test_real_http_cancellation_aborts_blocked_body_with_connection_close(self):
+        headers_sent = threading.Event()
+        body_release = threading.Event()
+        FakeAIHandler.body_headers_sent = headers_sent
+        FakeAIHandler.body_release = body_release
+        try:
+            plugin, _ = ai_complete.create_plugin()
+            plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["completion.inline.v1"]})
+            settings = {"endpoint": f"http://127.0.0.1:{self.port}/v1/slow-body", "api-mode": "fim", "timeout-seconds": 10}
+
+            # Request 1 receives "200 OK" + "Connection: close" headers, then blocks in resp.read().
+            r1 = plugin.dispatch("execute", {
+                "command": "inline-complete",
+                "settings": settings,
+                "inlineCompletion": {"language": "go", "prefix": "slow-body-1", "suffix": "", "requestId": 201},
+            })
+            self.assertTrue(r1.get("pending"))
+            self.assertTrue(headers_sent.wait(timeout=2.0), "server did not send headers")
+            # Give client a brief moment to complete getresponse() and enter resp.read().
+            time.sleep(0.05)
+
+            # Submit request 2 BEFORE releasing request 1's response body.
+            t0 = time.monotonic()
+            r2 = plugin.dispatch("execute", {
+                "command": "inline-complete",
+                "settings": settings,
+                "inlineCompletion": {"language": "go", "prefix": "fast-body-2", "suffix": "", "requestId": 202},
+            })
+            self.assertTrue(r2.get("pending"))
+            for _ in range(150):
+                r2 = plugin.dispatch("execute", {
+                    "command": "inline-complete",
+                    "settings": settings,
+                    "inlineCompletion": {"language": "go", "prefix": "fast-body-2", "suffix": "", "requestId": 202},
+                })
+                if not r2.get("pending"):
+                    break
+                time.sleep(0.01)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(r2.get("pending"))
+            self.assertEqual(r2["inlineCompletion"]["items"], [{"text": "after-body-abort"}])
+            self.assertLess(elapsed, 1.5, f"expected blocked Connection: close body read to abort, took {elapsed:.2f}s")
+        finally:
+            body_release.set()
+            FakeAIHandler.body_headers_sent = None
+            FakeAIHandler.body_release = None
 
 
 if __name__ == "__main__":

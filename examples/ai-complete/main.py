@@ -153,19 +153,36 @@ def sanitize_completion_text(text, suffix=""):
     return text
 
 
+def _shutdown_socket(sock):
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 def _abort_connection(conn):
-    sock = getattr(conn, "sock", None)
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            sock.close()
-        except OSError:
-            pass
+    _shutdown_socket(getattr(conn, "sock", None))
     try:
         conn.close()
+    except OSError:
+        pass
+
+
+def _close_response(resp):
+    if resp is None:
+        return
+    fp = getattr(resp, "fp", None)
+    if fp is not None:
+        raw = getattr(fp, "raw", None)
+        _shutdown_socket(getattr(raw, "_sock", None))
+    try:
+        resp.close()
     except OSError:
         pass
 
@@ -198,6 +215,8 @@ def post_json(cfg, payload, cancel_token=None):
             timeout=cfg["timeoutSeconds"],
         )
 
+    raw_sock = None
+    resp = None
     if cancel_token is not None:
         cancel_token.on_cancel(lambda: _abort_connection(conn))
         if cancel_token.is_cancelled():
@@ -205,8 +224,25 @@ def post_json(cfg, payload, cancel_token=None):
             raise _RequestCancelled()
 
     try:
+        conn.connect()
+        # Capture the live socket before getresponse(): when the server sends
+        # "Connection: close", http.client moves socket ownership to HTTPResponse
+        # and clears conn.sock, so keeping raw_sock lets cancellation interrupt
+        # a blocked resp.read() immediately.
+        raw_sock = conn.sock
+        if cancel_token is not None:
+            cancel_token.on_cancel(lambda s=raw_sock: _shutdown_socket(s))
+            if cancel_token.is_cancelled():
+                _shutdown_socket(raw_sock)
+                raise _RequestCancelled()
         conn.request("POST", path, body=body, headers=headers)
         resp = conn.getresponse()
+        if cancel_token is not None:
+            cancel_token.on_cancel(lambda r=resp: _close_response(r))
+            if cancel_token.is_cancelled():
+                _close_response(resp)
+                _shutdown_socket(raw_sock)
+                raise _RequestCancelled()
         status = resp.status
         raw = resp.read(MAX_RESPONSE + 1)
     except (TimeoutError, socket.timeout):
@@ -226,6 +262,8 @@ def post_json(cfg, payload, cancel_token=None):
             raise _RequestCancelled() from None
         raise PluginError("Cannot connect to AI service; check endpoint and whether it is running.") from None
     finally:
+        _close_response(resp)
+        _shutdown_socket(raw_sock)
         try:
             conn.close()
         except OSError:

@@ -10,7 +10,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.0.0.zip",
-      "sha256": "c0c473a4dc13057b1f69248d12daf5040375b40059fd53905fa7a119a3f3cdd9"
+      "sha256": "b6999badca443fe40990126d835d16ec5345facab10bd4bdfd328abf9ce34a71"
     },
     {
       "id": "ai-explain",
