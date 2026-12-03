@@ -99,7 +99,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" || id == "view.mouseCapture" {
 		a.execute(id)
 		return
 	}
