@@ -187,7 +187,7 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | F12 / Shift+F12 | Definition / references |
 | F2 / Alt+H / Alt+Shift+F | Rename symbol / hover / format |
 | Esc | Dismiss popup or reduce to one cursor |
-| Ctrl+Q | Quit (prompts for unsaved changes) |
+| Ctrl+Q | Exit dialog: Keep in background, Quit completely, or Cancel |
 
 In the shell, ordinary keys including Ctrl+C and modified keys (such as
 Ctrl+Left/Right, Shift+Enter under Kitty/modifyOtherKeys TUIs, and Ctrl+Delete)
@@ -333,6 +333,30 @@ scrolling reads history. It is one session per workspace, using `$SHELL` (or
 `/bin/sh`) in the workspace directory. Mouse events are forwarded when a child
 program enables mouse reporting; Shift+wheel always scrolls terminal history.
 Selection/copy of shell scrollback is left to the host terminal in this release.
+
+## Background daemon sessions
+
+By default on macOS and Linux, SunBook runs each project workspace in a per-directory background daemon so open tabs, unsaved drafts, embedded terminal shells, language servers, and plugins can survive closing the terminal:
+
+- Press **Ctrl+Q** to open **Exit SunBook** with three options:
+  1. **Keep in background** (default): detaches the current terminal and returns you to your shell while keeping all open buffers, running terminals, and LSP servers alive.
+  2. **Quit completely**: runs the normal unsaved-file confirmation, saves the workspace session, and stops the daemon.
+  3. **Cancel**: stays in SunBook.
+- Closing a terminal window or losing an SSH connection automatically detaches the session into the background instead of killing it.
+- Running `sunbook` again in the same project directory reconnects directly to its background daemon. If a parent directory already has a running daemon and you launch `sunbook` from a subdirectory, SunBook attaches to the nearest parent daemon and automatically opens, expands, highlights, and scrolls Explorer to that subdirectory.
+- If another terminal is currently attached to the same project daemon, launching `sunbook` in a new terminal seamlessly takes over the session and cleanly detaches the previous terminal.
+- CLI flags and Command Palette helpers:
+
+```sh
+sunbook --list-daemons                  # list running background project daemons
+sunbook --kill-daemon [dir]             # stop daemon (refuses if buffers have unsaved edits)
+sunbook --kill-daemon --force [dir]     # force stop daemon and discard unsaved edits
+sunbook --kill-all-daemons [--force]    # stop all running background daemons
+sunbook --no-daemon [path]              # run directly in the foreground without daemon mode
+sunbook --no-session [path]             # isolated foreground session without restoring/reusing daemons
+```
+
+Command Palette (`F1`) also provides **Session: Detach to Background**, **Session: Quit Completely (Stop Daemon)**, and **Session: Manage Background Daemons…**.
 
 ## Configuration
 

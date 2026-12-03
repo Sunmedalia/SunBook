@@ -591,7 +591,10 @@ def main():
             # Resize the host terminal while the split editor is active.
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
             clear_output()
-            os.write(master, b"\x11")  # Ctrl+Q: clean exit
+            os.write(master, b"\x11")  # Ctrl+Q: opens daemon exit choice modal
+            wait_for(lambda: has_text(b"Exit SunBook") and has_text(b"Keep in background") and has_text(b"Quit completely"),
+                     "Ctrl+Q exit confirmation modal")
+            os.write(master, b"\x1b[B\r")  # Choose Quit completely
             deadline = time.monotonic() + 5
             while proc.poll() is None and time.monotonic() < deadline:
                 readable, _, _ = select.select([master], [], [], .05)
@@ -615,6 +618,8 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+            subprocess.run([binary, "--config", str(config), "--kill-all-daemons", "--force"],
+                           capture_output=True, check=False)
 
 
 if __name__ == "__main__":

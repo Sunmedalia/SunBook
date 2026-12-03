@@ -33,6 +33,9 @@ func (a *App) registerCommands() {
 		{"explorer.delete", "Explorer: Delete Selected File…", "", a.deleteExplorerFile},
 		{"file.reload", "File: Reload from Disk", "", a.reload},
 		{"app.quit", "Quit SunBook", "ctrl+q", a.confirmExit},
+		{"session.detach", "Session: Detach to Background", "", a.detachToBackground},
+		{"session.quitCompletely", "Session: Quit Completely (Stop Daemon)", "", a.confirmQuitDocuments},
+		{"session.daemons", "Session: Manage Background Daemons…", "", a.manageBackgroundDaemons},
 		{"app.commands", "Show Command Palette", "ctrl+shift+p", a.palette},
 		{"app.help", "Help: Keyboard Shortcuts", "", a.help},
 		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
@@ -432,6 +435,15 @@ New / Ctrl+N             Enter name (Tab or trailing / = folder; blank = Untitle
 Save an untitled file    Enter filename; Esc keeps the draft
 Up / Down / Enter        Choose / accept a dialog item
 Esc                      Close a dialog
+
+BACKGROUND DAEMON
+Ctrl+Q                   Choose Keep in background, Quit completely, or Cancel
+Re-run sunbook           Reattaches to project daemon; subfolders reveal in Explorer
+--list-daemons           List running background project daemons
+--kill-daemon [dir]      Stop daemon (refuses unsaved edits; add --force to discard)
+--kill-all-daemons       Stop all daemons (add --force to discard unsaved edits)
+--no-daemon              Run directly in the foreground without daemon mode
+--no-session             Run standalone without restoring/saving or reusing daemons
 
 All actions are available under More / the command palette.
 Settings gear            Theme, file/button icons, plugins, word wrap and font display

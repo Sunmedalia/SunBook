@@ -16,6 +16,7 @@ check:
 smoke: build
 	python3 -m unittest discover -s scripts -p 'test_*.py'
 	python3 scripts/smoke_tui.py ./sunbook
+	python3 scripts/smoke_daemon.py ./sunbook
 	python3 scripts/smoke_markdown_plugin.py ./sunbook
 	python3 scripts/smoke_ai_explain_plugin.py ./sunbook
 	python3 scripts/smoke_send_to_terminal_plugin.py ./sunbook
