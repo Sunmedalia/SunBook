@@ -179,6 +179,9 @@ func (a *App) draw() {
 		if m.FontPreview != nil {
 			m.FontPreview.Rect = rect{}
 		}
+		if m.IconPreview != nil {
+			m.IconPreview.Rect = rect{}
+		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -302,26 +305,54 @@ func (a *App) draw() {
 func (a *App) drawTree() {
 	r := a.sideRect
 	a.fill(r, a.chrome)
+	type headerAction struct{ id, label, hint string }
+	headerActions := []headerAction{
+		{"explorer.refresh", "Refresh", "Refresh Explorer"},
+		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
+	}
 	if r.W >= 24 {
-		a.drawSidebarHeader("EXPLORER", 16)
-		a.drawButton(r.X+r.W-16, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
-		a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.newFolder", "New Folder", true), "file.newFolder", "New folder in selected folder (Ctrl+Shift+N)", false)
-		a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
-		a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
-	} else {
-		a.drawSidebarHeader("EXPLORER", 12)
-		if r.W >= 20 {
-			a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
-			a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
-			a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
+		headerActions = append(headerActions, headerAction{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"})
+	}
+	headerActions = append(headerActions, headerAction{"file.new", "New", "New file in selected folder (Ctrl+N)"})
+	type placedHeaderAction struct {
+		x     int
+		label string
+		act   headerAction
+	}
+	var placed []placedHeaderAction
+	if r.W >= 20 {
+		right := r.X + r.W - 1
+		minLeft := r.X + 8
+		for _, act := range headerActions {
+			lbl := a.actionLabel(act.id, act.label, true)
+			btnW := text.Width(lbl, 4) + 2
+			bx := right - btnW
+			if bx < minLeft {
+				break
+			}
+			placed = append(placed, placedHeaderAction{x: bx, label: lbl, act: act})
+			right = bx - 1
 		}
+	}
+	reserved := 0
+	if len(placed) > 0 {
+		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
+	}
+	a.drawSidebarHeader("EXPLORER", reserved)
+	for i := len(placed) - 1; i >= 0; i-- {
+		p := placed[i]
+		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
 	}
 	rootStyle := a.sidebarBand(r.Y + 1)
 	if a.treePath == a.root {
 		rootStyle = a.drawFileSelection(rect{r.X, r.Y + 1, r.W, 1}, a.focus == "tree")
 	}
 	countX := a.sidebarCount(r.X+r.W-1, r.Y+1, fmt.Sprint(len(a.tree)), rootStyle)
-	a.put(r.X+1, r.Y+1, countX-r.X-2, fitLabel(filepath.Base(a.root), countX-r.X-2), styleChromeHeading(rootStyle, a.fontDisplay()))
+	rootNameX := r.X + 1
+	if countX-rootNameX >= 6 {
+		rootNameX += a.drawFileIcon(rootNameX, r.Y+1, countX-rootNameX-1, a.root, true, true, rootStyle)
+	}
+	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(filepath.Base(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
 	a.treeFilterRect = rect{r.X + 1, r.Y + 2, max(1, r.W-6), 1}
 	field := a.treeFilterRect
 	a.treeQueryOffset = a.drawSidebarInput(field, a.treeQuery, a.treeQueryCursor, "Filter files (/)", "filter")
@@ -357,16 +388,23 @@ func (a *App) drawTree() {
 			}
 		}
 		style := a.chrome
+		quiet := isQuietExplorerEntry(e.Name, e.Dir)
 		if e.Dir {
-			style = style.Foreground(a.colors.folder).Bold(true)
+			if quiet {
+				style = style.Foreground(a.colors.muted)
+			} else {
+				style = style.Foreground(a.colors.folder).Bold(true)
+			}
+		} else if quiet {
+			style = style.Foreground(a.colors.muted)
 		}
 		if idx == a.treeSelected {
 			style = a.drawFileSelection(rect{r.X, r.Y + 3 + i, r.W, 1}, a.focus == "tree" || a.focus == "filter")
 		}
 		for depth := 0; depth < e.Depth; depth++ {
-			gx := r.X + 2 + depth*2
+			gx := r.X + 1 + depth*2
 			if gx < r.X+r.W-1 {
-				a.put(gx, r.Y+3+i, 1, "│", style.Foreground(a.colors.border))
+				a.put(gx, r.Y+3+i, 1, indentGuideGlyph, style.Foreground(a.colors.border))
 			}
 		}
 		x := r.X + 1 + e.Depth*2
@@ -934,8 +972,9 @@ func (a *App) drawPanel() {
 		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
-		if x+3 <= right {
-			x += a.drawButton(x, r.Y, "+", "terminal.new", "New terminal session", false) + 1
+		newTermLabel := a.actionLabel("terminal.new", "New", true)
+		if x+text.Width(newTermLabel, 4)+2 <= right {
+			x += a.drawButton(x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
 			name := tab.displayName(a.effectiveShell())
@@ -1464,15 +1503,19 @@ func (a *App) drawModal() {
 	splitPreview := a.pickerPreviewActive(m, w)
 	splitStore := a.pluginStoreSplitActive(m, w)
 	splitFont := a.fontPreviewActive(m, w, h)
-	splitModal := splitPreview || splitStore || splitFont
+	splitIcon := a.iconPreviewActive(m, w, h)
+	splitModal := splitPreview || splitStore || splitFont || splitIcon
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
 	if splitModal {
 		width = max(1, min(124, w-4))
 		height = min(h-2, max(20, min(28, h-6)))
-		if splitFont {
+		if splitFont || splitIcon {
 			height = min(h-2, max(20, min(28, h-4)))
 		}
+	} else if m.IconPreview != nil {
+		width = max(1, min(64, w-4))
+		height = min(h-2, max(7, 5+len(m.Visible)))
 	}
 	if m.AutoHeight && !m.Compact {
 		height = 5 + min(10, len(m.Items))
@@ -1534,8 +1577,8 @@ func (a *App) drawModal() {
 		leftW := max(34, (width*leftPct)/100)
 		if splitPreview {
 			leftW = max(36, (width*42)/100)
-		} else if splitFont {
-			leftW = max(38, (width*40)/100)
+		} else if splitFont || splitIcon {
+			leftW = max(36, (width*38)/100)
 		}
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
@@ -1554,6 +1597,9 @@ func (a *App) drawModal() {
 		}
 		if splitFont {
 			m.FontPreview.Rect = rightRect
+		}
+		if splitIcon {
+			m.IconPreview.Rect = rightRect
 		}
 	}
 	titleWidth := width - 4
@@ -1712,6 +1758,19 @@ func (a *App) drawModal() {
 				labelX += bw + 1
 				labelWidth -= bw + 1
 			}
+			if it.IconSlot > 0 && labelWidth > it.IconSlot {
+				if it.Icon != "" {
+					iconStyle := style
+					if it.IconColor.Valid() && idx != m.Selected {
+						iconStyle = style.Foreground(it.IconColor)
+					} else if it.IconColor.Valid() {
+						iconStyle = style.Foreground(it.IconColor).Bold(true)
+					}
+					a.put(labelX, contentY+i, min(max(1, it.IconSlot-1), labelWidth), it.Icon, iconStyle)
+				}
+				labelX += it.IconSlot
+				labelWidth -= it.IconSlot
+			}
 			if m.Open != nil {
 				n := a.drawFileIcon(labelX, contentY+i, labelWidth, it.Path, it.Dir, false, style)
 				labelX += n
@@ -1761,6 +1820,8 @@ func (a *App) drawModal() {
 		a.drawPickerPreview(m, m.Preview.Rect)
 	} else if splitFont {
 		a.drawFontDisplayPreview(m, m.FontPreview.Rect)
+	} else if splitIcon {
+		a.drawIconPreview(m, m.IconPreview.Rect)
 	}
 	if splitStore {
 		a.drawPluginStorePreview(m, m.Store.DetailRect)

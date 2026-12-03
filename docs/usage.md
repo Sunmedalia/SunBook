@@ -20,12 +20,17 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 
 ## Editor
 
-- VS Code style activity bar with compact folder, magnifier, branch, and plugin icons
-  for Explorer, Search, and Source Control. Icons highlight on hover and
-  selection; hover shows the panel name and shortcut. The default icons use
-  Nerd Font glyphs; choose a Nerd Font in your terminal (such as Maple Mono NF),
-  or set `"activityIcons": "unicode"` for ordinary character icons. This setting
-  applies to toolbar and panel action icons too.
+- VS Code style activity bar with compact Explorer, Search, Source Control, and
+  Plugins icons. Icons highlight on hover and selection; hover shows the panel
+  name and shortcut. Both `activityIcons` and `fileIcons` default to `"auto"` so
+  SunBook adapts to your terminal without missing-glyph tofu boxes: terminals
+  with built-in Nerd Font symbols (Ghostty, WezTerm, Warp, Rio) automatically use
+  Nerd Font, standard macOS/Windows terminals fall back to BMP Unicode buttons
+  and pure width-2 Expressive file icons, SSH/generic Linux falls back to Classic
+  + Unicode, and minimal consoles (`TERM=linux`/`dumb`) use Classic + 7-bit ASCII.
+  Override via `SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii`, inspect with
+  `sunbook --doctor`, or switch interactively in **Settings** with a live
+  side-by-side preview and terminal glyph check.
   The bottom-left **Settings** gear opens theme, file icons, button/sidebar icons,
   plugin settings, word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
   Each opens a persistent left sidebar; clicking the active activity hides it.
@@ -96,18 +101,19 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   Normal expanded folders are restored when the filter is cleared. With
   ripgrep installed, filtering respects ignore rules; the fallback skips
   `.git`, `node_modules`, and `vendor` and lists up to 20,000 files.
-- File type icons appear in Explorer, Open / Quick Open, editor tabs, Search,
-  and Git file lists. Folders show separate open/closed marks; source files,
-  documents, settings, images, and archives have distinct colors and symbols.
-  **Expressive** is the default: Python 🐍, Rust 🦀, Go 🐹, Java ☕, Ruby 💎,
-  PHP 🐘, Docker 🐳, and distinct symbols for other source and file types.
-  JSX, TSX and TypeScript declarations keep distinct marks. Project files such
-  as Cargo.toml, pyproject.toml, package.json, lockfiles and README also have
-  specific icons. Matching is case-insensitive. **Classic** keeps the original
-  text marks (`Go`, `Py`, `Rs`, `JS`, `C++`, etc.) and original folder icons.
-  Choose either under **Settings → File Icons…**; switching applies across
-  every file surface and persists to the active configuration. Emoji appearance
-  depends on the terminal; Classic needs no emoji or patched-font support.
+- File and semantic folder icons appear in Explorer, Open / Quick Open, editor
+  tabs, Search, and Git file lists with fixed-width icon columns so filenames
+  align vertically. Common semantic directories (`.git`, `src`/`internal`/`pkg`,
+  `docs`, `tests`, `.config`, `scripts`, `assets`, `plugins`, `node_modules`,
+  `dist`/`build`, hidden folders) show distinct open/closed marks and colors, and
+  quiet entries (dotfiles, dependencies, build output) subtly recede.
+  **Auto** selects the safest theme for your terminal; **Nerd Font** uses
+  high-compatibility BMP Devicons/Seti/FontAwesome glyphs; **Expressive** uses
+  pure width-2 native Emoji with no `U+FE0F` width ambiguity; **Classic** uses
+  universal text marks (`Go`, `Py`, `Rs`, `JS`, `C++`, etc.) and crisp geometric
+  folders (`■`/`□`) with zero Nerd Font or Emoji requirements. Choose any mode
+  under **Settings → File Icons…** with a live split-pane preview; switching
+  applies immediately and persists to the active configuration.
 - Single-click a file in Explorer or a Search result to preview it in an italic
   tab. Selecting another file reuses that preview tab. Double-click the file or
   its tab to keep it open; editing, saving, or dragging the tab also keeps it.
@@ -347,9 +353,12 @@ override a preset's `background`, `foreground`, `accent`, or `syntax` fields;
 existing configs with just custom colors continue to work. Picking a theme in
 the UI replaces those theme overrides and preserves other config settings.
 
-`fileIcons` accepts `expressive` (default mascots/type icons) or `classic`
-(original text icons). `activityIcons` accepts `nerd` (default) or `unicode`
-for toolbar/panel and activity icons. `fontDisplay` accepts `default` (Standard),
+`fileIcons` accepts `auto` (default terminal-aware selection), `nerd` (BMP Nerd
+Font Devicons/Seti + semantic folders), `expressive` (pure width-2 native Emoji),
+or `classic` (universal text + geometric folders). `activityIcons` accepts
+`auto` (default), `nerd`, `unicode` (standard BMP symbols), or `ascii` (7-bit
+safe) for toolbar, activity bar, panel, and status bar controls. `fontDisplay`
+accepts `default` (Standard),
 `editorial` (Editorial Italic), `crisp` (Crisp Upright), `minimal` (Quiet Minimal),
 `contrast` (High Contrast), or `reading` (Soft Reading) to configure terminal
 typographic presentation across syntax highlighting, workbench chrome, gutters,

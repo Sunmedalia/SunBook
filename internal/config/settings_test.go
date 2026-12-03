@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"testing"
 )
 
@@ -15,8 +16,8 @@ func TestIconSettingsPreserveThemeAndUnrelatedValuesAcrossReloads(t *testing.T) 
 	if err := os.WriteFile(path, []byte(initial), 0640); err != nil {
 		t.Fatal(err)
 	}
-	for _, files := range []string{"classic", "expressive"} {
-		for _, buttons := range []string{"unicode", "nerd"} {
+	for _, files := range []string{"auto", "nerd", "classic", "expressive"} {
+		for _, buttons := range []string{"auto", "ascii", "unicode", "nerd"} {
 			if err := SaveIcons(path, files, buttons); err != nil {
 				t.Fatal(err)
 			}
@@ -56,10 +57,10 @@ func TestIconSettingsValidateAndKeepInvalidConfigIntact(t *testing.T) {
 	if string(data) != string(bad) {
 		t.Fatal("failed save changed invalid config")
 	}
-	for _, input := range []string{`{"fileIcons":"unknown"}`, `{"fileIcons":""}`} {
+	for _, input := range []string{`{"fileIcons":"unknown"}`, `{"fileIcons":""}`, `{"activityIcons":"unknown"}`, `{"activityIcons":""}`} {
 		os.WriteFile(path, []byte(input), 0600)
 		if _, err := Load(path); err == nil {
-			t.Fatal("invalid file icon theme accepted", input)
+			t.Fatal("invalid icon theme accepted", input)
 		}
 	}
 	if err := SaveIcons(path, "unknown", "nerd"); err == nil {
@@ -85,6 +86,58 @@ func TestIconSettingsValidateAndKeepInvalidConfigIntact(t *testing.T) {
 	}
 	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("icon save replaced the config symlink", err)
+	}
+}
+
+func TestSunbookIconsEnvOverridesSavedConfigAndRevertsWhenUnset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	saved := `{"fileIcons":"expressive","activityIcons":"nerd"}`
+	if err := os.WriteFile(path, []byte(saved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FileIcons != "expressive" || cfg.ActivityIcons != "nerd" {
+		t.Fatalf("unexpected loaded icons: %+v", cfg)
+	}
+
+	// Explicit SUNBOOK_ICONS overrides saved explicit values in both resolution and Doctor().
+	t.Setenv("SUNBOOK_ICONS", "ascii")
+	caps := terminal.DetectCurrentIconCapabilities()
+	if !caps.ExplicitOverride {
+		t.Fatalf("expected ExplicitOverride=true for SUNBOOK_ICONS=ascii, got %+v", caps)
+	}
+	if got := ResolveFileIcons(cfg.FileIcons, caps); got != "classic" {
+		t.Fatalf("ResolveFileIcons = %q, want classic under SUNBOOK_ICONS=ascii", got)
+	}
+	if got := ResolveActivityIcons(cfg.ActivityIcons, caps); got != "ascii" {
+		t.Fatalf("ResolveActivityIcons = %q, want ascii under SUNBOOK_ICONS=ascii", got)
+	}
+	doc := Doctor(cfg)
+	if !strings.Contains(doc, "File icons:     expressive (effective: classic via SUNBOOK_ICONS=ascii)") {
+		t.Fatalf("Doctor did not report overridden file icons:\n%s", doc)
+	}
+	if !strings.Contains(doc, "Button icons:   nerd (effective: ascii via SUNBOOK_ICONS=ascii)") {
+		t.Fatalf("Doctor did not report overridden button icons:\n%s", doc)
+	}
+
+	// Removing SUNBOOK_ICONS immediately restores the saved config values without modifying disk.
+	t.Setenv("SUNBOOK_ICONS", "")
+	caps = terminal.DetectCurrentIconCapabilities()
+	if caps.ExplicitOverride {
+		t.Fatalf("expected ExplicitOverride=false once SUNBOOK_ICONS is unset, got %+v", caps)
+	}
+	if got := ResolveFileIcons(cfg.FileIcons, caps); got != "expressive" {
+		t.Fatalf("ResolveFileIcons did not restore saved expressive mode: %q", got)
+	}
+	if got := ResolveActivityIcons(cfg.ActivityIcons, caps); got != "nerd" {
+		t.Fatalf("ResolveActivityIcons did not restore saved nerd mode: %q", got)
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != saved {
+		t.Fatalf("config file modified by env override: %q", string(raw))
 	}
 }
 

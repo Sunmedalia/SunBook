@@ -28,10 +28,13 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 	if a.modal == nil || a.modal.Title != "File Icon Theme" {
 		t.Fatal("Settings did not open file icons")
 	}
+	// File Icon Theme choices: 0=Auto, 1=Nerd Font, 2=Expressive, 3=Classic.
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.cfg.FileIcons != "classic" || a.modal != nil {
-		t.Fatal("Classic selection did not apply")
+		t.Fatal("Classic selection did not apply", a.cfg.FileIcons)
 	}
 	cfg, err := config.Load(a.cfg.FilePath)
 	if err != nil || cfg.FileIcons != "classic" || cfg.ActivityIcons != a.cfg.ActivityIcons || cfg.Theme.Name != "nord" || cfg.TabSize != 2 {
@@ -43,6 +46,8 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 	clickCommand(t, a, "app.settings")
 	a.modal.Selected = 2
 	a.modalAccept()
+	// Button & Sidebar Icons choices: 0=Auto, 1=Nerd Font, 2=Unicode, 3=ASCII.
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	cfg, err = config.Load(a.cfg.FilePath)
@@ -50,10 +55,11 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 		t.Fatal("action icons cannot be saved independently", cfg, err)
 	}
 	a.execute("view.fileIcons")
+	// Currently selected is 3 (Classic); move up once to 2 (Expressive).
 	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
 	a.modalAccept()
 	if a.cfg.FileIcons != "expressive" || a.cfg.ActivityIcons != "unicode" {
-		t.Fatal("changing file icons changed button icons")
+		t.Fatal("changing file icons changed button icons", a.cfg.FileIcons, a.cfg.ActivityIcons)
 	}
 	if a.view().Doc != doc || a.view().Head() != head || doc.Buffer.String() != "draft 👩‍💻" || !doc.Dirty() {
 		t.Fatal("switching icon settings changed the editor")
@@ -105,31 +111,37 @@ func TestSettingsThemeEntryShowsCurrentThemeAndPersistsSelection(t *testing.T) {
 
 func TestFileIconThemesKeepOriginalAndRenderDistinctMeasuredMascots(t *testing.T) {
 	a, _ := testApp(t)
-	cases := []struct{ path, classic, expressive string }{
-		{"main.PY", "Py", "🐍"}, {"stub.pyi", "Py", "🐍"}, {"main.rs", "Rs", "🦀"},
-		{"app.go", "Go", "🐹"}, {"App.java", "Jav", "☕"}, {"app.rb", "Rb", "💎"},
-		{"app.php", "PHP", "🐘"}, {"App.swift", "Sw", "🐦"}, {"Dockerfile", "Dkr", "🐳"},
-		{"Cargo.toml", "Tom", "🦀"}, {"pyproject.toml", "Tom", "🐍"},
-		{"README.md", "Md", "📖"}, {"package.json", "{}", "📦"}, {"package-lock.json", "{}", "🔒"},
-		{"index.ts", "TS", "🔷"}, {"index.tsx", "TSX", "⚛️T"}, {"types.d.ts", "dTS", "d🔷"},
-		{"data.sqlite", "DB", "🗃️"}, {"report.csv", "▤", "📊"}, {"unknown.bin", "▤", "📄"},
+	cases := []struct{ path, classic, expressive, nerd string }{
+		{"main.PY", "Py", "🐍", "\ue73c"}, {"stub.pyi", "Py", "🐍", "\ue73c"}, {"main.rs", "Rs", "🦀", "\ue7a8"},
+		{"app.go", "Go", "🐹", "\ue627"}, {"App.java", "Jav", "☕", "\ue738"}, {"app.rb", "Rb", "💎", "\ue739"},
+		{"app.php", "PHP", "🐘", "\ue73d"}, {"App.swift", "Sw", "🐦", "\ue755"}, {"Dockerfile", "Dkr", "🐳", "\uf308"},
+		{"Cargo.toml", "Tom", "🦀", "\ue7a8"}, {"pyproject.toml", "Tom", "🐍", "\ue73c"},
+		{"README.md", "Md", "📖", "\uf02d"}, {"package.json", "{}", "📦", "\ue71e"}, {"package-lock.json", "{}", "🔒", "\uf023"},
+		{"index.ts", "TS", "🔷", "\ue628"}, {"index.tsx", "TSX", "🌊", "\ue628"}, {"types.d.ts", "dTS", "📐", "\ue628"},
+		{"data.sqlite", "DB", "💾", "\uf1c0"}, {"report.csv", "CSV", "📊", "\uf1c3"}, {"unknown.bin", "▤", "📄", "\uf15b"},
 	}
 	for _, tc := range cases {
-		for _, theme := range []string{"classic", "expressive"} {
+		for _, theme := range []string{"classic", "expressive", "nerd"} {
 			a.cfg.FileIcons = theme
 			mark, _ := a.fileIcon(tc.path, false, false)
 			want := tc.classic
 			if theme == "expressive" {
 				want = tc.expressive
+			} else if theme == "nerd" {
+				want = tc.nerd
 			}
-			if mark != want || a.fileIconSpan(tc.path, false, false) != text.Width(mark, 4)+1 || text.Width(mark, 4) > fileIconWidth-1 {
+			wantSpan := text.Width(mark, 4) + 1
+			if theme == "nerd" {
+				wantSpan = 3
+			}
+			if mark != want || a.fileIconSpan(tc.path, false, false) != wantSpan || text.Width(mark, 4) > fileIconWidth-1 {
 				t.Fatal("icon theme lost a file mapping or overlaps its filename", tc.path, theme, mark, want)
 			}
 		}
 	}
 	for _, mark := range expressiveLanguageMarks {
-		if text.Width(mark, 4) > fileIconWidth-1 {
-			t.Fatal("language icon overflows file slot", mark)
+		if strings.ContainsRune(mark, '\ufe0f') || text.Width(mark, 4) != 2 {
+			t.Fatal("expressive language icon must be pure width-2 without FE0F", mark)
 		}
 	}
 }
@@ -141,7 +153,7 @@ func TestIconSettingsSaveFailureStillAppliesForSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.chooseFileIcons()
-	a.modal.Selected = 1
+	a.modal.Selected = 3
 	a.modalAccept()
 	if a.cfg.FileIcons != "classic" || !strings.Contains(a.message, "could not save") {
 		t.Fatal("save failure lost the chosen icons or did not report persistence failure")

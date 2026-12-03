@@ -12,14 +12,8 @@ func (a *App) settings() {
 	} else if theme == "" {
 		theme = "Custom"
 	}
-	files := "Expressive · 🐍 🦀"
-	if a.cfg.FileIcons == "classic" {
-		files = "Classic · Py Rs Go"
-	}
-	buttons := "Nerd Font"
-	if a.cfg.ActivityIcons == "unicode" {
-		buttons = "Unicode"
-	}
+	files := a.fileIconsSummary()
+	buttons := a.activityIconsSummary()
 	wrap := "Off"
 	if a.cfg.WordWrap == "on" {
 		wrap = "On"
@@ -109,46 +103,125 @@ func (a *App) unfoldAll() {
 	}
 }
 
+func (a *App) fileIconsSummary() string {
+	if a.iconCaps.ExplicitOverride {
+		return fileIconModeLabel(a.effectiveFileIcons()) + " (" + a.iconCaps.Reason + ")"
+	}
+	switch a.cfg.FileIcons {
+	case "auto":
+		return "Auto → " + fileIconModeLabel(a.effectiveFileIcons())
+	case "nerd":
+		return "Nerd Font · Devicons"
+	case "classic":
+		return "Classic · Go Py Rs"
+	default:
+		return "Expressive · 🐍 🦀"
+	}
+}
+
+func (a *App) activityIconsSummary() string {
+	if a.iconCaps.ExplicitOverride {
+		return actionIconModeLabel(a.effectiveActivityIcons()) + " (" + a.iconCaps.Reason + ")"
+	}
+	switch a.cfg.ActivityIcons {
+	case "auto":
+		return "Auto → " + actionIconModeLabel(a.effectiveActivityIcons())
+	case "nerd":
+		return "Nerd Font"
+	case "ascii":
+		return "ASCII · 7-bit safe"
+	default:
+		return "Unicode · BMP"
+	}
+}
+
+func (a *App) iconPickerText(subtitle, effective string) (string, string) {
+	if a.iconCaps.ExplicitOverride {
+		return effective + " via " + a.iconCaps.Reason, "↑/↓ preview · Ctrl+↑/↓ scroll · Enter saves · Esc cancels"
+	}
+	return subtitle, "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels"
+}
+
 func (a *App) chooseFileIcons() {
+	subtitle, hint := a.iconPickerText("Files & semantic folders · live preview", fileIconModeLabel(a.effectiveFileIcons()))
 	var choices []item
 	selected := 0
+	autoDetail := "Smart · " + fileIconModeLabel(a.resolveFileIconMode("auto"))
 	for _, choice := range []struct{ name, label, detail string }{
-		{"expressive", "Expressive  🐍 🦀 ☕ 🐹", "Language mascots"},
-		{"classic", "Classic  Py Rs Jav Go", "Original text icons"},
+		{"auto", "Auto", autoDetail},
+		{"nerd", "Nerd Font", "Devicons & Seti"},
+		{"expressive", "Expressive", "Pure width-2 Emoji"},
+		{"classic", "Classic", "Universal text"},
 	} {
-		label := choice.label
+		choice := choice
+		label, detail := choice.label, choice.detail
 		if a.cfg.FileIcons == choice.name {
-			label += " · current"
+			if a.iconCaps.ExplicitOverride {
+				detail = "Saved · " + detail
+			} else {
+				label += " · current"
+			}
 			selected = len(choices)
 		}
-		choices = append(choices, item{Label: label, Detail: choice.detail, Action: func() {
-			a.cfg.FileIcons = choice.name
-			a.rememberIcons("File icons: " + choice.name)
-		}})
+		choices = append(choices, item{
+			Label:     label,
+			Detail:    detail,
+			IconTheme: choice.name,
+			Action: func() {
+				a.cfg.FileIcons = choice.name
+				a.rememberIcons("File icons: " + fileIconModeLabel(choice.name))
+			},
+		})
 	}
-	a.setModal(&modal{Title: "File Icon Theme", Compact: true, Items: choices, Selected: selected,
-		Hint: "↑/↓ choose · Enter applies and saves · Esc cancels"})
+	a.setModal(&modal{
+		Title:       "File Icon Theme",
+		Subtitle:    subtitle,
+		Items:       choices,
+		Selected:    selected,
+		IconPreview: &iconPreview{Kind: "file"},
+		Hint:        hint,
+	})
 }
 
 func (a *App) chooseActionIcons() {
+	subtitle, hint := a.iconPickerText("Toolbar, activity bar & panels · live preview", actionIconModeLabel(a.effectiveActivityIcons()))
 	var choices []item
 	selected := 0
+	autoDetail := "Smart · " + actionIconModeLabel(a.resolveActivityIconMode("auto"))
 	for _, choice := range []struct{ name, label, detail string }{
-		{"nerd", "Nerd Font", "Original patched-font icons"},
-		{"unicode", "Unicode", "Standard characters"},
+		{"auto", "Auto", autoDetail},
+		{"nerd", "Nerd Font", "Patched-font BMP"},
+		{"unicode", "Unicode", "Standard BMP"},
+		{"ascii", "ASCII", "7-bit safe"},
 	} {
-		label := choice.label
+		choice := choice
+		label, detail := choice.label, choice.detail
 		if a.cfg.ActivityIcons == choice.name {
-			label += " · current"
+			if a.iconCaps.ExplicitOverride {
+				detail = "Saved · " + detail
+			} else {
+				label += " · current"
+			}
 			selected = len(choices)
 		}
-		choices = append(choices, item{Label: label, Detail: choice.detail, Action: func() {
-			a.cfg.ActivityIcons = choice.name
-			a.rememberIcons("Button and sidebar icons: " + choice.label)
-		}})
+		choices = append(choices, item{
+			Label:     label,
+			Detail:    detail,
+			IconTheme: choice.name,
+			Action: func() {
+				a.cfg.ActivityIcons = choice.name
+				a.rememberIcons("Button and sidebar icons: " + actionIconModeLabel(choice.name))
+			},
+		})
 	}
-	a.setModal(&modal{Title: "Button & Sidebar Icons", Compact: true, Items: choices, Selected: selected,
-		Hint: "↑/↓ choose · Enter applies and saves · Esc cancels"})
+	a.setModal(&modal{
+		Title:       "Button & Sidebar Icons",
+		Subtitle:    subtitle,
+		Items:       choices,
+		Selected:    selected,
+		IconPreview: &iconPreview{Kind: "action"},
+		Hint:        hint,
+	})
 }
 
 func (a *App) rememberIcons(message string) {
@@ -157,9 +230,17 @@ func (a *App) rememberIcons(message string) {
 	a.fileClick = fileClick{}
 	if a.cfg.FilePath != "" {
 		if err := config.SaveIcons(a.cfg.FilePath, a.cfg.FileIcons, a.cfg.ActivityIcons); err != nil {
+			if a.iconCaps.ExplicitOverride {
+				a.notify("Could not save icon preferences: " + err.Error())
+				return
+			}
 			a.notify("Icons applied for this session; could not save: " + err.Error())
 			return
 		}
+	}
+	if a.iconCaps.ExplicitOverride {
+		a.notify(message + " (saved; " + a.iconCaps.Reason + " active in this session)")
+		return
 	}
 	a.notify(message)
 }
