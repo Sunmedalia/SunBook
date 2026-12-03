@@ -126,6 +126,7 @@ type App struct {
 	pluginCommandHits                                     []pluginCommandHit
 	pluginCommandHover                                    string
 	pluginStatusBars                                      map[pluginStatusBarKey]*pluginStatusBarState
+	pluginSettingsVersion                                 map[string]uint64
 	lastPluginResult                                      *pluginOutcome
 	markdownPreview                                       *pluginSplitPreview
 	pluginStoreCancel                                     context.CancelFunc
@@ -345,6 +346,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
+	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()

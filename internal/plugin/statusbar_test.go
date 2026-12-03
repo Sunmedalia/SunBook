@@ -183,6 +183,9 @@ def poll(doc):
         return {"preview": {"kind": "markdown", "mode": "static", "text": "# no"}}
     if mode == "bad-tone":
         return {"statusBar": {"text": "CPU 1%", "tone": "bogus"}}
+    if mode == "slow-poll":
+        time.sleep(0.45)
+        return {"statusBar": {"text": "CPU 15% · MEM 50%", "tone": "normal"}}
     return {
         "statusBar": {
             "text": "CPU 12% · MEM 48%",
@@ -288,6 +291,55 @@ drained:
 	}
 	if err := <-doneSlow; err != nil {
 		t.Fatalf("slow command failed: %v", err)
+	}
+
+	// Drain Ready notification from slow foreground command.
+	for {
+		select {
+		case <-mgr.Changes:
+		default:
+			goto drainedAfterSlow
+		}
+	}
+drainedAfterSlow:
+
+	// Concurrent second background status bar poll while the first background poll
+	// is already executing must return ErrPluginBusy immediately (not queue) while
+	// keeping the plugin silently in Ready state.
+	firstDone := make(chan error, 1)
+	go func() {
+		r, e := mgr.InvokeStatusBar(context.Background(), "sb-worker", "poll", map[string]any{"mode": "slow-poll"})
+		if e == nil && (r.StatusBar == nil || r.StatusBar.Text != "CPU 15% · MEM 50%") {
+			e = errors.New("unexpected first poll result")
+		}
+		firstDone <- e
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	if snap := mgr.Snapshot(); len(snap) != 1 || snap[0].State != Ready {
+		t.Fatalf("expected plugin to remain silently Ready during background poll, got %+v", snap)
+	}
+	select {
+	case <-mgr.Changes:
+		t.Fatal("background poll unexpectedly emitted state change notification")
+	default:
+	}
+
+	start := time.Now()
+	_, secondErr := mgr.InvokeStatusBar(context.Background(), "sb-worker", "poll", map[string]any{"mode": "ok"})
+	elapsed := time.Since(start)
+	if !errors.Is(secondErr, ErrPluginBusy) {
+		t.Fatalf("expected concurrent status bar poll to return ErrPluginBusy, got %v", secondErr)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("concurrent status bar poll waited %v instead of failing fast with ErrPluginBusy", elapsed)
+	}
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first slow background poll failed: %v", err)
+	}
+	// Immediately after the first poll returns, a sequential poll must succeed.
+	if res, err := mgr.InvokeStatusBar(context.Background(), "sb-worker", "poll", map[string]any{"mode": "ok"}); err != nil || res.StatusBar == nil {
+		t.Fatalf("sequential poll after completion failed: res=%+v err=%v", res, err)
 	}
 }
 

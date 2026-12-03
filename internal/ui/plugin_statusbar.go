@@ -37,6 +37,10 @@ func (a *App) ensurePluginStatusBarsMap() {
 	}
 }
 
+func (a *App) pluginSettingsGen(pluginID string) uint64 {
+	return a.pluginSettingsVersion[pluginID]
+}
+
 func (a *App) syncPluginStatusBars() {
 	a.ensurePluginStatusBarsMap()
 	active := make(map[pluginStatusBarKey]plugin.StatusBarItem)
@@ -95,8 +99,8 @@ func (a *App) refreshPluginStatusBarsFor(pluginID string) {
 	}
 }
 
-func (a *App) applyPluginStatusBarResult(pluginID, command string, sb *plugin.StatusBarResult) {
-	if sb == nil {
+func (a *App) applyPluginStatusBarResult(pluginID, command string, settingsGen uint64, sb *plugin.StatusBarResult) {
+	if sb == nil || settingsGen != a.pluginSettingsGen(pluginID) {
 		return
 	}
 	a.ensurePluginStatusBarsMap()
@@ -149,20 +153,7 @@ func (a *App) applyPluginStatusBarResult(pluginID, command string, sb *plugin.St
 	}
 }
 
-func (a *App) nextPluginStatusBarWake(now time.Time) time.Time {
-	var due time.Time
-	for _, st := range a.pluginStatusBars {
-		if st.InFlight || st.NextPoll.IsZero() {
-			continue
-		}
-		if due.IsZero() || st.NextPoll.Before(due) {
-			due = st.NextPoll
-		}
-	}
-	return due
-}
-
-func (a *App) runScheduledPluginStatusBars(now time.Time) {
+func (a *App) forEachPollableStatusBar(fn func(status plugin.Status, item plugin.StatusBarItem, key pluginStatusBarKey, st *pluginStatusBarState)) {
 	if a.plugins == nil || len(a.pluginStatusBars) == 0 {
 		return
 	}
@@ -174,69 +165,94 @@ func (a *App) runScheduledPluginStatusBars(now time.Time) {
 		for _, item := range s.Entry.Manifest.StatusBar {
 			key := pluginStatusBarKey{PluginID: id, ItemID: item.ID}
 			st := a.pluginStatusBars[key]
-			if st == nil || st.InFlight || st.NextPoll.IsZero() || now.Before(st.NextPoll) {
+			if st == nil || st.InFlight || st.NextPoll.IsZero() {
 				continue
 			}
-			values, err := s.Entry.Manifest.ResolveSettings(a.cfg.PluginSettings[id])
-			if err != nil {
-				st.FailCount++
-				st.NextPoll = now.Add(statusBarBackoff(item.EffectiveInterval(), st.FailCount))
-				continue
-			}
-			st.InFlight = true
-			gen := st.Generation
-			defaultInterval := item.EffectiveInterval()
-			cmd := item.Command
-			go func() {
-				res, invokeErr := a.plugins.InvokeStatusBar(a.ctx, id, cmd, values)
-				a.postQuiet(func() {
-					cur := a.pluginStatusBars[key]
-					if cur == nil || cur.Generation != gen {
-						return
-					}
-					cur.InFlight = false
-					if errors.Is(invokeErr, plugin.ErrPluginBusy) {
-						retry := cur.Interval
-						if retry <= 0 || retry > 2*time.Second {
-							retry = 2 * time.Second
-						}
-						cur.NextPoll = time.Now().Add(retry)
-						return
-					}
-					if invokeErr != nil || res.StatusBar == nil {
-						cur.FailCount++
-						cur.NextPoll = time.Now().Add(statusBarBackoff(defaultInterval, cur.FailCount))
-						if cur.FailCount >= 3 && cur.HasValue {
-							cur.HasValue = false
-							cur.Text = ""
-							cur.ShortText = ""
-							cur.Tooltip = ""
-							cur.Tone = ""
-							a.invalidate()
-						}
-						return
-					}
-					sb := res.StatusBar
-					cur.FailCount = 0
-					interval := defaultInterval
-					if sb.IntervalSeconds > 0 {
-						interval = time.Duration(sb.IntervalSeconds) * time.Second
-					}
-					cur.Interval = interval
-					cur.NextPoll = time.Now().Add(interval)
-					changed := !cur.HasValue || cur.Text != sb.Text || cur.ShortText != sb.ShortText || cur.Tooltip != sb.Tooltip || cur.Tone != sb.Tone
-					cur.Text = sb.Text
-					cur.ShortText = sb.ShortText
-					cur.Tooltip = sb.Tooltip
-					cur.Tone = sb.Tone
-					cur.HasValue = true
-					if changed {
-						a.invalidate()
-					}
-				})
-			}()
+			fn(s, item, key, st)
 		}
 	}
+}
+
+func (a *App) nextPluginStatusBarWake(now time.Time) time.Time {
+	var due time.Time
+	a.forEachPollableStatusBar(func(_ plugin.Status, _ plugin.StatusBarItem, _ pluginStatusBarKey, st *pluginStatusBarState) {
+		if due.IsZero() || st.NextPoll.Before(due) {
+			due = st.NextPoll
+		}
+	})
+	return due
+}
+
+func (a *App) runScheduledPluginStatusBars(now time.Time) {
+	a.forEachPollableStatusBar(func(s plugin.Status, item plugin.StatusBarItem, key pluginStatusBarKey, st *pluginStatusBarState) {
+		if now.Before(st.NextPoll) {
+			return
+		}
+		id := s.Entry.Manifest.ID
+		values, err := s.Entry.Manifest.ResolveSettings(a.cfg.PluginSettings[id])
+		if err != nil {
+			st.FailCount++
+			st.NextPoll = now.Add(statusBarBackoff(item.EffectiveInterval(), st.FailCount))
+			return
+		}
+		st.InFlight = true
+		gen := st.Generation
+		settingsGen := a.pluginSettingsGen(id)
+		defaultInterval := item.EffectiveInterval()
+		cmd := item.Command
+		go func() {
+			res, invokeErr := a.plugins.InvokeStatusBar(a.ctx, id, cmd, values)
+			a.postQuiet(func() {
+				cur := a.pluginStatusBars[key]
+				if cur == nil || cur.Generation != gen {
+					return
+				}
+				cur.InFlight = false
+				if settingsGen != a.pluginSettingsGen(id) {
+					cur.NextPoll = time.Now()
+					return
+				}
+				if errors.Is(invokeErr, plugin.ErrPluginBusy) {
+					retry := cur.Interval
+					if retry <= 0 || retry > 2*time.Second {
+						retry = 2 * time.Second
+					}
+					cur.NextPoll = time.Now().Add(retry)
+					return
+				}
+				if invokeErr != nil || res.StatusBar == nil {
+					cur.FailCount++
+					cur.NextPoll = time.Now().Add(statusBarBackoff(defaultInterval, cur.FailCount))
+					if cur.FailCount >= 3 && cur.HasValue {
+						cur.HasValue = false
+						cur.Text = ""
+						cur.ShortText = ""
+						cur.Tooltip = ""
+						cur.Tone = ""
+						a.invalidate()
+					}
+					return
+				}
+				sb := res.StatusBar
+				cur.FailCount = 0
+				interval := defaultInterval
+				if sb.IntervalSeconds > 0 {
+					interval = time.Duration(sb.IntervalSeconds) * time.Second
+				}
+				cur.Interval = interval
+				cur.NextPoll = time.Now().Add(interval)
+				changed := !cur.HasValue || cur.Text != sb.Text || cur.ShortText != sb.ShortText || cur.Tooltip != sb.Tooltip || cur.Tone != sb.Tone
+				cur.Text = sb.Text
+				cur.ShortText = sb.ShortText
+				cur.Tooltip = sb.Tooltip
+				cur.Tone = sb.Tone
+				cur.HasValue = true
+				if changed {
+					a.invalidate()
+				}
+			})
+		}()
+	})
 }
 
 func statusBarBackoff(base time.Duration, fails int) time.Duration {

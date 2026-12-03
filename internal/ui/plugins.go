@@ -680,6 +680,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		a.notify(settingsErr.Error())
 		return
 	}
+	settingsGen := a.pluginSettingsGen(id)
 	var termSnaps []pluginTerminalSnapshot
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		termSnaps = a.snapshotTerminalsForPlugin()
@@ -725,10 +726,10 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				return
 			}
 			if result.StatusBar != nil {
-				a.applyPluginStatusBarResult(id, command, result.StatusBar)
+				a.applyPluginStatusBarResult(id, command, settingsGen, result.StatusBar)
 			}
 			docIndependent := !status.Entry.Manifest.Allows(plugin.ReadDocument)
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
 			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
 				a.lastPluginResult.invocation = &plugin.Invocation{Command: command, Document: doc, Settings: values}
 				a.lastPluginResult.pollDeadline = time.Now().Add(130 * time.Second)
@@ -772,6 +773,7 @@ type pluginOutcome struct {
 	buffer                  *text.Buffer
 	version                 int
 	docIndependent          bool
+	settingsGen             uint64
 	result                  plugin.Result
 	edits                   []text.Edit
 	terminalInspections     map[int]terminal.Inspection

@@ -1,7 +1,11 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -163,7 +167,7 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 
 	// Identical subsequent poll must NOT unnecessarily flip a.repaint.
 	a.repaint = false
-	a.applyPluginStatusBarResult("system-monitor", "status-bar", &plugin.StatusBarResult{
+	a.applyPluginStatusBarResult("system-monitor", "status-bar", a.pluginSettingsGen("system-monitor"), &plugin.StatusBarResult{
 		Text:      a.pluginStatusBars[key].Text,
 		ShortText: a.pluginStatusBars[key].ShortText,
 		Tooltip:   a.pluginStatusBars[key].Tooltip,
@@ -185,4 +189,183 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 	if strings.Contains(statusBarRowText(a), "C:") || strings.Contains(statusBarRowText(a), "CPU ") {
 		t.Fatalf("disabled plugin status bar text remained visible: %q", statusBarRowText(a))
 	}
+}
+
+func TestStatusBarWakeSkipsBusyPluginAndResumesWhenReady(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.plugins.Close()
+	a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+
+	srcDir := filepath.Join(t.TempDir(), "busy-sb")
+	if err := os.Mkdir(srcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sdkBytes, err := os.ReadFile("../../sdk/python/sunbook_plugin.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sunbook_plugin.py"), sdkBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `import time
+from sunbook_plugin import Plugin
+
+count = 0
+
+def poll(doc):
+    global count
+    count += 1
+    return {"statusBar": {"text": f"POLL #{count}", "tone": "normal"}}
+
+def slow(doc):
+    time.sleep(0.45)
+    return {"message": "slow finished"}
+
+Plugin({"poll": poll, "slow": slow}).run()
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugin.Manifest{
+		ID:         "busy-sb",
+		Name:       "Busy SB",
+		Version:    "1.0.0",
+		APIVersion: 1,
+		Command:    []string{python, "-B", "main.py"},
+		Commands: []plugin.Command{
+			{ID: "poll", Title: "Poll"},
+			{ID: "slow", Title: "Slow"},
+		},
+		StatusBar: []plugin.StatusBarItem{
+			{ID: "usage", Command: "poll", IntervalSeconds: 2},
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.plugins.Install(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	key := pluginStatusBarKey{PluginID: "busy-sb", ItemID: "usage"}
+	a.runScheduled(time.Now().Add(time.Second))
+	waitPluginUI(t, a, func() bool {
+		st := a.pluginStatusBars[key]
+		return st != nil && st.HasValue && st.Text == "POLL #1"
+	})
+
+	// Launch a slow foreground command so the plugin enters Busy while NextPoll expires.
+	a.execute("plugin.busy-sb/slow")
+	waitPluginUI(t, a, func() bool { return a.pluginStatuses[0].State == plugin.Busy })
+
+	now := time.Now()
+	a.nextDisk = now.Add(2 * time.Second)
+	a.nextPluginScan = now.Add(30 * time.Second)
+	a.message = ""
+	a.repaint = false
+	a.pluginStatusBars[key].NextPoll = now.Add(-time.Second)
+
+	if wake := a.nextPluginStatusBarWake(now); !wake.IsZero() {
+		t.Fatalf("expected zero status bar wake while plugin is Busy, got %v", wake)
+	}
+	if wake := a.nextWake(now); !wake.After(now) {
+		t.Fatalf("busy status bar plugin caused expired UI timer wake: wake=%v now=%v", wake, now)
+	}
+	a.runScheduled(now)
+	if a.pluginStatusBars[key].InFlight {
+		t.Fatal("status bar poll should not start while plugin is Busy")
+	}
+
+	// Once the foreground command completes and the plugin returns to Ready, the
+	// expired status bar poll must become schedulable and run immediately.
+	waitPluginUI(t, a, func() bool {
+		return a.pluginStatuses[0].State == plugin.Ready && strings.Contains(a.message, "slow finished")
+	})
+	afterReady := time.Now()
+	if wake := a.nextPluginStatusBarWake(afterReady); wake.IsZero() || wake.After(afterReady) {
+		t.Fatalf("expected expired status bar poll to become immediately due once Ready, got %v", wake)
+	}
+	a.runScheduled(afterReady)
+	waitPluginUI(t, a, func() bool {
+		st := a.pluginStatusBars[key]
+		return st != nil && !st.InFlight && st.Text == "POLL #2"
+	})
+}
+
+func TestLiveDashboardStaleSettingsDoNotOverwriteStatusBar(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	key := pluginStatusBarKey{PluginID: "system-monitor", ItemID: "usage"}
+
+	// Open Live Dashboard with default status-format="full".
+	a.execute("plugin.system-monitor/live-dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && p.Outcome.invocation != nil
+	})
+	p := a.pluginPreview()
+	if p.Outcome.invocation.Settings["status-format"] != "full" {
+		t.Fatalf("expected live dashboard snapshot settings to capture full format, got %v", p.Outcome.invocation.Settings)
+	}
+	if st := a.pluginStatusBars[key]; st == nil || !strings.HasPrefix(st.Text, "CPU ") {
+		t.Fatalf("expected initial full status bar text, got %+v", st)
+	}
+
+	// Change status-format to compact while Live Dashboard stays open and keeps polling.
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "status-format", "compact"); err != nil {
+		t.Fatal(err)
+	}
+	a.runScheduled(time.Now().Add(time.Second))
+	waitPluginUI(t, a, func() bool {
+		st := a.pluginStatusBars[key]
+		return st != nil && !st.InFlight && st.HasValue && strings.HasPrefix(st.Text, "C:")
+	})
+	savedNextPoll := a.pluginStatusBars[key].NextPoll
+
+	// Let multiple 250ms Live Dashboard poll ticks complete using its original "full" snapshot.
+	deadline := time.Now().Add(700 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case f := <-a.updates:
+			f()
+		case <-a.plugins.Changes:
+			a.updatePluginCommands()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	// Live Dashboard still retains its original captured invocation settings snapshot.
+	if p.Outcome.invocation == nil || p.Outcome.invocation.Settings["status-format"] != "full" {
+		t.Fatalf("expected live dashboard to retain its original settings snapshot, got %+v", p.Outcome.invocation)
+	}
+	// Stale Live Dashboard polls must NOT overwrite compact status bar text or push NextPoll forward.
+	st := a.pluginStatusBars[key]
+	if !strings.HasPrefix(st.Text, "C:") {
+		t.Fatalf("stale live dashboard poll overwrote newly saved compact status bar text: %q", st.Text)
+	}
+	if !st.NextPoll.Equal(savedNextPoll) {
+		t.Fatalf("stale live dashboard poll pushed status bar NextPoll from %v to %v", savedNextPoll, st.NextPoll)
+	}
+	// Direct stale apply must also be ignored, while current settingsGen applies normally.
+	a.applyPluginStatusBarResult("system-monitor", "live-dashboard", p.Outcome.settingsGen, &plugin.StatusBarResult{
+		Text: "CPU 99% · MEM 99% · DISK 99%",
+	})
+	if !strings.HasPrefix(a.pluginStatusBars[key].Text, "C:") {
+		t.Fatalf("stale settingsGen unexpectedly updated status bar: %q", a.pluginStatusBars[key].Text)
+	}
+	a.closePluginSplit()
 }

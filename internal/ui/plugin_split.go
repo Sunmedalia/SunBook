@@ -109,7 +109,7 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 						return
 					}
 					if result.StatusBar != nil {
-						a.applyPluginStatusBarResult(out.id, out.command, result.StatusBar)
+						a.applyPluginStatusBarResult(out.id, out.command, out.settingsGen, result.StatusBar)
 					}
 					out.result = result
 					if p.StaticBuffer.String() != result.Preview.Text {

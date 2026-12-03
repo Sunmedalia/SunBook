@@ -134,6 +134,10 @@ func (a *App) savePluginSetting(manifest plugin.Manifest, key string, value any)
 		}
 	}
 	a.cfg.PluginSettings = all
+	if a.pluginSettingsVersion == nil {
+		a.pluginSettingsVersion = make(map[string]uint64)
+	}
+	a.pluginSettingsVersion[manifest.ID]++
 	a.refreshPluginStatusBarsFor(manifest.ID)
 	return nil
 }
