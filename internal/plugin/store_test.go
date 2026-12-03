@@ -263,3 +263,154 @@ func TestStoreProxyRedirects(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreSafeUpdateAtomicReplaceAndFailurePreservesOld(t *testing.T) {
+	readPkg := func(rel, id, name, ver string) (StorePlugin, []byte) {
+		t.Helper()
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		return StorePlugin{
+			ID:          id,
+			Name:        name,
+			Version:     ver,
+			Description: "Text tools",
+			Author:      "Sunmedalia",
+			Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+			Runtime:     "Python 3.9+",
+			URL:         "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/" + filepath.Base(rel),
+			SHA256:      hex.EncodeToString(sum[:]),
+		}, data
+	}
+
+	pOld, dataOld := readPkg("../../marketplace/packages/text-tools-1.0.0.zip", "text-tools", "Text Tools", "1.0.0")
+	pNew, dataNew := readPkg("../../marketplace/packages/text-tools-1.0.4.zip", "text-tools", "Text Tools", "1.0.4")
+
+	serve := map[string][]byte{
+		pOld.URL: dataOld,
+		pNew.URL: dataNew,
+	}
+	store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+		body, ok := serve[r.URL.String()]
+		if !ok {
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header), Request: r}, nil
+	})}}
+
+	m := NewManager(context.Background(), filepath.Join(t.TempDir(), "plugins"))
+	defer m.Close()
+
+	// Updating a plugin that is not installed yet must fail cleanly.
+	if _, err := store.Update(context.Background(), m, pNew); err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("expected not-installed error, got %v", err)
+	}
+
+	// Install v1.0.0 and record its fingerprint.
+	if _, err := store.Install(context.Background(), m, pOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(nil); err != nil {
+		t.Fatal(err)
+	}
+	oldSnap := m.Snapshot()
+	if len(oldSnap) != 1 || oldSnap[0].Entry.Manifest.Version != "1.0.0" {
+		t.Fatalf("unexpected initial snapshot: %+v", oldSnap)
+	}
+	oldFP := oldSnap[0].Entry.Fingerprint
+
+	// Tampered hash, mismatched version, and HTTP error must leave v1.0.0 untouched with no leftover staging dirs.
+	for _, tc := range []struct {
+		name string
+		mod  func(*StorePlugin)
+	}{
+		{"hash", func(p *StorePlugin) { p.SHA256 = strings.Repeat("a", 64) }},
+		{"version", func(p *StorePlugin) { p.Version = "9.9.9" }},
+		{"http404", func(p *StorePlugin) {
+			p.URL = "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/missing.zip"
+		}},
+	} {
+		t.Run("failure_"+tc.name, func(t *testing.T) {
+			bad := pNew
+			tc.mod(&bad)
+			if _, err := store.Update(context.Background(), m, bad); err == nil {
+				t.Fatalf("case %s unexpectedly succeeded", tc.name)
+			}
+			if err := m.Refresh(nil); err != nil {
+				t.Fatal(err)
+			}
+			snap := m.Snapshot()
+			if len(snap) != 1 || snap[0].Entry.Manifest.Version != "1.0.0" || snap[0].Entry.Fingerprint != oldFP {
+				t.Fatalf("failed update altered installed plugin: %+v", snap)
+			}
+			entries, _ := os.ReadDir(m.Directory)
+			if len(entries) != 1 || entries[0].Name() != "text-tools" {
+				t.Fatalf("leftover temp dirs after failed update: %v", entries)
+			}
+		})
+	}
+
+	// Valid update atomically replaces v1.0.0 -> v1.0.4 and keeps it disabled.
+	id, err := store.Update(context.Background(), m, pNew)
+	if err != nil || id != "text-tools" {
+		t.Fatalf("valid update failed: id=%q err=%v", id, err)
+	}
+	snap := m.Snapshot()
+	if len(snap) != 1 || snap[0].Entry.Manifest.Version != "1.0.4" || snap[0].State != Disabled {
+		t.Fatalf("unexpected post-update snapshot: %+v", snap)
+	}
+	entries, _ := os.ReadDir(m.Directory)
+	if len(entries) != 1 || entries[0].Name() != "text-tools" {
+		t.Fatalf("leftover temp/backup dirs after update: %v", entries)
+	}
+
+	// Defense in depth: even if old preferences with old fingerprint are still
+	// on disk (e.g. crash before config save), Refresh must require review and
+	// never auto-run the updated code.
+	if err := m.Refresh(map[string]Preference{"text-tools": {Enabled: true, Fingerprint: oldFP}}); err != nil {
+		t.Fatal(err)
+	}
+	snap = m.Snapshot()
+	if len(snap) != 1 || snap[0].State != Review {
+		t.Fatalf("expected Review state for old fingerprint after update, got %+v", snap)
+	}
+
+	// Symlink target directory must be rejected by Manager.Update.
+	symMgr := NewManager(context.Background(), filepath.Join(t.TempDir(), "plugins"))
+	defer symMgr.Close()
+	if err := os.MkdirAll(symMgr.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realOutside := t.TempDir()
+	if err := os.Symlink(realOutside, filepath.Join(symMgr.Directory, "text-tools")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(context.Background(), symMgr, pNew); err == nil || !strings.Contains(err.Error(), "regular directory") {
+		t.Fatalf("expected symlink target to be rejected, got %v", err)
+	}
+
+	// Verify Store.Update routes through gh-proxy when enabled and still checks SHA-256.
+	proxyStore := store
+	proxyStore.UseGHProxy = true
+	var proxyURLs []string
+	proxyStore.Client = &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+		proxyURLs = append(proxyURLs, r.URL.String())
+		if !strings.HasPrefix(r.URL.String(), GHProxyPrefix) {
+			t.Fatalf("update bypassed gh-proxy: %s", r.URL)
+		}
+		rawURL := strings.TrimPrefix(r.URL.String(), GHProxyPrefix)
+		body, ok := serve[rawURL]
+		if !ok {
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header), Request: r}, nil
+	})}
+	if _, err := proxyStore.Update(context.Background(), m, pNew); err != nil {
+		t.Fatalf("gh-proxy update failed: %v", err)
+	}
+	if len(proxyURLs) != 1 || proxyURLs[0] != GHProxyPrefix+pNew.URL {
+		t.Fatalf("unexpected proxy URLs: %v", proxyURLs)
+	}
+}

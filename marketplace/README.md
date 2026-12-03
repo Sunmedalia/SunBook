@@ -10,4 +10,4 @@ GitHub 托管仓库：https://github.com/Sunmedalia/SunBook-plugins
 
 目录采用 `schemaVersion: 1`，每个条目包含 id、name、version、description、author、repository、runtime、url、sha256。目录和包下载仅接受 HTTPS GitHub 地址；不提供签名发行方验证，目录维护者是信任来源。下载不会执行代码，安装后用户需另行审核权限并启用。
 
-商店不自动更新或覆盖现有插件。需要更换版本时先禁用、移除，再重新下载。网络不可用时可继续使用本地插件或从本地目录安装。
+商店不会在后台静默自动更新插件。检测到更高版本时，可在 Plugin Store 点击 **Update** 安全更新：先下载并校验 SHA-256 与清单，再停用旧进程并原子替换目录（失败回滚、保留插件配置），新版本保持禁用直到用户完成权限审核后启用。网络不可用时可继续使用本地插件或从本地目录安装。

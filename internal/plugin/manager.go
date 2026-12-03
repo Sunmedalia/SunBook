@@ -240,36 +240,39 @@ func Check(ctx context.Context, dir string) error {
 	}
 	return p.ping(ctx)
 }
-func (m *Manager) Install(source string) (string, error) {
-	m.control.Lock()
-	defer m.control.Unlock()
+func (m *Manager) validateInstallSource(source string) (string, Entry, error) {
 	source, err := filepath.Abs(source)
 	if err != nil {
-		return "", err
+		return "", Entry{}, err
 	}
 	source, err = filepath.EvalSymlinks(source)
 	if err != nil {
-		return "", err
+		return "", Entry{}, err
 	}
 	entry, err := ReadManifest(source)
 	if err != nil {
-		return "", err
+		return "", Entry{}, err
 	}
 	if rel, e := filepath.Rel(source, m.Directory); e == nil && (rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
-		return "", errors.New("plugin source cannot contain its installation directory")
+		return "", Entry{}, errors.New("plugin source cannot contain its installation directory")
 	}
-	if err = os.MkdirAll(m.Directory, 0700); err != nil {
+	return source, entry, nil
+}
+
+func (m *Manager) stagePackage(source string, entry Entry, tempPrefix string) (string, error) {
+	if err := os.MkdirAll(m.Directory, 0700); err != nil {
 		return "", err
 	}
-	target := filepath.Join(m.Directory, entry.Manifest.ID)
-	if _, err = os.Lstat(target); !os.IsNotExist(err) {
-		return "", errors.New("plugin already installed; disable and remove it before installing an update")
-	}
-	temp, err := os.MkdirTemp(m.Directory, ".install-*")
+	temp, err := os.MkdirTemp(m.Directory, tempPrefix)
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(temp)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(temp)
+		}
+	}()
 	count := 0
 	var size int64
 	err = filepath.WalkDir(source, func(path string, d os.DirEntry, err error) error {
@@ -316,10 +319,121 @@ func (m *Manager) Install(source string) (string, error) {
 	if fingerprint != entry.Fingerprint {
 		return "", errors.New("plugin package changed during installation; try again")
 	}
+	cleanup = false
+	return temp, nil
+}
+
+func (m *Manager) Install(source string) (string, error) {
+	m.control.Lock()
+	defer m.control.Unlock()
+	source, entry, err := m.validateInstallSource(source)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(m.Directory, entry.Manifest.ID)
+	if _, err = os.Lstat(target); !os.IsNotExist(err) {
+		return "", errors.New("plugin already installed; disable and remove it before installing an update")
+	}
+	temp, err := m.stagePackage(source, entry, ".install-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(temp)
 	if err = os.Rename(temp, target); err != nil {
 		return "", err
 	}
 	return entry.Manifest.ID, nil
+}
+
+// Update atomically replaces an already-installed plugin directory with a
+// validated package from source. Any running worker for the plugin is stopped
+// only after the new package is staged and verified; on rename failure the
+// previous directory (and worker, if it was running) is restored.
+func (m *Manager) Update(source string) (string, error) {
+	m.control.Lock()
+	defer m.control.Unlock()
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return "", errors.New("plugin manager stopped")
+	}
+	source, entry, err := m.validateInstallSource(source)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(m.Directory, entry.Manifest.ID)
+	info, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		return "", errors.New("plugin is not installed; install it instead")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("plugin directory is not a regular directory")
+	}
+	temp, err := m.stagePackage(source, entry, ".update-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(temp)
+	backupRoot, err := os.MkdirTemp(m.Directory, ".backup-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(backupRoot)
+	backupTarget := filepath.Join(backupRoot, entry.Manifest.ID)
+
+	id := entry.Manifest.ID
+	var oldRuntime *runtime
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return "", errors.New("plugin manager stopped")
+	}
+	if p := m.plugins[id]; p != nil {
+		oldRuntime = p.runtime
+		p.runtime = nil
+		p.state = Disabled
+	}
+	m.mu.Unlock()
+	stopRuntime(oldRuntime)
+
+	restoreOldRuntime := func() {
+		if oldRuntime == nil {
+			return
+		}
+		m.mu.Lock()
+		if !m.closed {
+			if p := m.plugins[id]; p != nil && p.runtime == nil {
+				p.state = Starting
+				p.runtime = newRuntime(m.ctx, p.entry, m.changed)
+			}
+		}
+		m.mu.Unlock()
+		m.changed()
+	}
+
+	if err = os.Rename(target, backupTarget); err != nil {
+		restoreOldRuntime()
+		return "", err
+	}
+	if err = os.Rename(temp, target); err != nil {
+		_ = os.Rename(backupTarget, target)
+		restoreOldRuntime()
+		return "", err
+	}
+	if realTarget, e := filepath.EvalSymlinks(target); e == nil {
+		entry.Directory = realTarget
+	} else {
+		entry.Directory = target
+	}
+	m.mu.Lock()
+	m.plugins[id] = &managed{entry: entry, state: Disabled}
+	m.mu.Unlock()
+	m.changed()
+	return id, nil
 }
 func (m *Manager) Remove(id string) error {
 	m.control.Lock()

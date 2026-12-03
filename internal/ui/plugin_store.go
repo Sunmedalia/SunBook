@@ -91,7 +91,7 @@ type pluginStoreTab struct {
 }
 
 type pluginStoreAction struct {
-	ID       string // "install", "manage", "proxy", "refresh"
+	ID       string // "install", "update", "manage", "proxy", "refresh"
 	Label    string
 	Primary  bool
 	Active   bool
@@ -122,7 +122,16 @@ func (a *App) pluginStoreSplitActive(m *modal, w int) bool {
 }
 
 func (a *App) pluginStoreClient() plugin.Store {
-	return plugin.Store{UseGHProxy: a.cfg.PluginUseGHProxy}
+	return plugin.Store{Client: a.pluginStoreHTTP, UseGHProxy: a.cfg.PluginUseGHProxy}
+}
+
+func (a *App) storeUpdateForPlugin(id, installedVersion string) (plugin.StorePlugin, bool) {
+	for _, p := range a.pluginCatalog {
+		if p.ID == id && storeHasUpdate(installedVersion, p.Version) {
+			return p, true
+		}
+	}
+	return plugin.StorePlugin{}, false
 }
 
 func (a *App) openPluginStore() {
@@ -331,7 +340,7 @@ func (a *App) showPluginStore() {
 		Filter:       true,
 		Placeholder:  "Search name, author, description…",
 		Empty:        empty,
-		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+D install · Ctrl+G proxy · Ctrl+R refresh · Esc close",
+		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+D install/update · Ctrl+G proxy · Ctrl+R refresh · Esc close",
 		Store:        storeState,
 	})
 }
@@ -382,22 +391,35 @@ func (a *App) selectedStorePlugin(m *modal) (plugin.StorePlugin, bool) {
 	return p, ok
 }
 
+func (a *App) openInstalledPluginFromStore(id string) {
+	a.modal = nil
+	a.setPluginFilter("")
+	a.pluginSelectID = id
+	a.showSidebar("Plugins")
+	a.updatePluginCommands()
+	a.pluginDetails()
+}
+
 func (a *App) triggerStorePrimaryAction(m *modal) {
 	p, ok := a.selectedStorePlugin(m)
 	if !ok {
 		return
 	}
-	if _, installed := m.Store.Installed[p.ID]; installed {
-		a.modal = nil
-		a.setPluginFilter("")
-		a.pluginSelectID = p.ID
-		a.showSidebar("Plugins")
-		a.updatePluginCommands()
-		a.pluginDetails()
+	if inst, installed := m.Store.Installed[p.ID]; installed {
+		if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			if a.pluginStoreInstalling {
+				a.notify("A store operation is already in progress")
+				return
+			}
+			a.modal = nil
+			a.updateStorePlugin(p, inst.Entry.Manifest.Version)
+			return
+		}
+		a.openInstalledPluginFromStore(p.ID)
 		return
 	}
 	if a.pluginStoreInstalling {
-		a.notify("A store installation is already in progress")
+		a.notify("A store operation is already in progress")
 		return
 	}
 	a.modal = nil
@@ -467,8 +489,12 @@ func (a *App) pluginStoreMouse(m *modal, x, y int, fresh bool, wheel int) bool {
 				return true
 			}
 			switch act.ID {
-			case "install", "manage":
+			case "install", "update":
 				a.triggerStorePrimaryAction(m)
+			case "manage":
+				if p, ok := a.selectedStorePlugin(m); ok {
+					a.openInstalledPluginFromStore(p.ID)
+				}
 			case "proxy":
 				a.togglePluginProxy(a.openPluginStore)
 			case "refresh":
@@ -616,7 +642,11 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		statusText := "◇ Available from GitHub · SHA-256 verified"
 		statusStyle := a.base.Foreground(a.colors.info)
 		if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
-			statusText = "◌ Downloading and verifying SHA-256…"
+			if installed {
+				statusText = "◌ Downloading update and verifying SHA-256…"
+			} else {
+				statusText = "◌ Downloading and verifying SHA-256…"
+			}
 			statusStyle = a.accent.Bold(true)
 		} else if installed {
 			if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
@@ -677,7 +707,11 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 			}
 		}
 		lines = append(lines, detailLine{style: a.base})
-		addMeta("Security", "Installs disabled; review local code and permissions before enabling.", a.muted)
+		securityNote := "Installs disabled; review local code and permissions before enabling."
+		if installed && storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			securityNote = "Verifies SHA-256 first; keeps settings; review permissions before enabling."
+		}
+		addMeta("Security", securityNote, a.muted)
 	} else {
 		// Store overview / connection card when a utility row is highlighted or catalog is empty.
 		a.put(r.X+1, r.Y, r.W-2, fitLabel("⊞ GitHub Plugin Marketplace", r.W-2), headerStyle.Foreground(a.accent.GetForeground()).Bold(true))
@@ -779,8 +813,19 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		a.put(r.X+1, actionRow-1, r.W-2, strings.Repeat("─", max(0, r.W-2)), a.base.Foreground(a.colors.border))
 		var buttons []pluginStoreAction
 		if hasPlugin {
-			if _, installed := s.Installed[p.ID]; installed {
-				buttons = append(buttons, pluginStoreAction{ID: "manage", Label: "Manage", Primary: true})
+			if inst, installed := s.Installed[p.ID]; installed {
+				if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+					lbl := "Update"
+					if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
+						lbl = "Updating…"
+					}
+					buttons = append(buttons,
+						pluginStoreAction{ID: "update", Label: lbl, Primary: true, Disabled: a.pluginStoreInstalling},
+						pluginStoreAction{ID: "manage", Label: "Manage", Primary: false},
+					)
+				} else {
+					buttons = append(buttons, pluginStoreAction{ID: "manage", Label: "Manage", Primary: true})
+				}
 			} else {
 				lbl := "Install"
 				if a.pluginStoreInstalling {
@@ -823,15 +868,21 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 			break
 		}
 	}
+	hasUpdate := installed && storeHasUpdate(inst.Entry.Manifest.Version, p.Version)
 	if !installed {
 		items = append(items, item{Label: "Install from GitHub", Detail: "download and verify; remains disabled", Badge: "↓", BadgeKind: "ready", Action: func() { a.installStorePlugin(p) }})
 	} else {
-		items = append(items, item{Label: "Manage installed plugin", Detail: "disable and remove before installing another version", Badge: "◇", BadgeKind: "accent", Action: func() {
-			a.setPluginFilter("")
-			a.pluginSelectID = p.ID
-			a.showSidebar("Plugins")
-			a.updatePluginCommands()
-			a.pluginDetails()
+		if hasUpdate {
+			items = append(items, item{
+				Label:     "Update to " + p.Version + " from GitHub",
+				Detail:    "verify SHA-256, replace safely, keep settings, review before enabling",
+				Badge:     "↑",
+				BadgeKind: "update",
+				Action:    func() { a.updateStorePlugin(p, inst.Entry.Manifest.Version) },
+			})
+		}
+		items = append(items, item{Label: "Manage installed plugin", Detail: "view commands, settings, logs or remove", Badge: "◇", BadgeKind: "accent", Action: func() {
+			a.openInstalledPluginFromStore(p.ID)
 		}})
 	}
 	items = append(items, a.pluginProxyItem(func() { a.storePluginDetails(p) }), item{Label: "Back to store", Badge: "←", BadgeKind: "muted", Action: a.showPluginStore})
@@ -840,30 +891,34 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	statusLine := "Status: Not installed"
 	if installed {
 		statusLine = fmt.Sprintf("Status: Installed %s (%s)", inst.Entry.Manifest.Version, inst.State)
-		if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+		if hasUpdate {
 			statusLine += " · Update " + p.Version
 		} else if compareSemver(inst.Entry.Manifest.Version, p.Version) > 0 {
 			statusLine += " · Store " + p.Version
 		}
 	}
 	a.modal.Subtitle = statusLine + " · " + p.Author
+	footer := "Review installed code and permissions before enabling."
+	if hasUpdate {
+		footer = "Verifies SHA-256 before replacing; keeps plugin settings; requires permission review before enabling."
+	}
 	a.modal.Body = []string{
 		p.Description,
 		"Author: " + p.Author + " · Requires: " + p.Runtime,
 		"Source: " + p.Repository,
 		"SHA-256: " + p.SHA256,
-		"Review installed code and permissions before enabling.",
+		footer,
 	}
 }
 
 func (a *App) installStorePlugin(p plugin.StorePlugin) {
 	if a.pluginStoreInstalling {
-		a.notify("A store installation is already in progress")
+		a.notify("A store operation is already in progress")
 		return
 	}
 	for _, status := range a.plugins.Snapshot() {
 		if status.Entry.Manifest.ID == p.ID {
-			a.notify("Plugin already installed; disable and remove it before reinstalling")
+			a.notify("Plugin already installed; use Update in Store or disable and remove it first")
 			return
 		}
 	}
@@ -896,6 +951,66 @@ func (a *App) installStorePlugin(p plugin.StorePlugin) {
 			a.showSidebar("Plugins")
 			a.refreshPlugins()
 			a.notify("Installed " + p.Name + "; review permissions to enable it")
+		})
+	}()
+}
+
+func (a *App) updateStorePlugin(p plugin.StorePlugin, installedVersion string) {
+	if a.pluginStoreInstalling {
+		a.notify("A store operation is already in progress")
+		return
+	}
+	found := false
+	for _, status := range a.plugins.Snapshot() {
+		if status.Entry.Manifest.ID == p.ID {
+			found = true
+			if installedVersion == "" {
+				installedVersion = status.Entry.Manifest.Version
+			}
+			break
+		}
+	}
+	if !found {
+		a.installStorePlugin(p)
+		return
+	}
+	a.pluginStoreInstalling = true
+	a.pluginStoreInstallingID = p.ID
+	if installedVersion != "" {
+		a.notify(fmt.Sprintf("Updating %s (%s → %s)…", p.Name, installedVersion, p.Version))
+	} else {
+		a.notify(fmt.Sprintf("Updating %s to %s…", p.Name, p.Version))
+	}
+	store := a.pluginStoreClient()
+	go func() {
+		id, err := store.Update(a.ctx, a.plugins, p)
+		a.post(func() {
+			a.pluginStoreInstalling = false
+			a.pluginStoreInstallingID = ""
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			// Keep existing config intact until the update succeeds; once the
+			// new package is swapped in, persist disabled state so fresh
+			// permission approval is required even across restarts.
+			prefs := a.pluginPreferences()
+			prefs[id] = plugin.Preference{}
+			if a.cfg.FilePath != "" {
+				if saveErr := config.SavePlugins(a.cfg.FilePath, prefs); saveErr != nil {
+					a.showError(saveErr)
+				}
+			}
+			a.cfg.Plugins = prefs
+			a.setPluginFilter("")
+			a.pluginSelectID = id
+			a.pluginReviewAfterRefresh = id
+			if a.modal == nil {
+				a.showSidebar("Plugins")
+			} else {
+				a.refreshPlugins()
+			}
+			a.notify(fmt.Sprintf("Updated %s to %s; review permissions to enable it", p.Name, p.Version))
 		})
 	}()
 }

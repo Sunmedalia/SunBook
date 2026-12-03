@@ -56,6 +56,19 @@ func (a *App) refreshPlugins() {
 			if a.pluginRefreshPending {
 				a.pluginRefreshPending = false
 				a.refreshPlugins()
+				return
+			}
+			if a.pluginReviewAfterRefresh != "" {
+				reviewID := a.pluginReviewAfterRefresh
+				a.pluginReviewAfterRefresh = ""
+				if a.modal == nil {
+					for _, s := range a.pluginStatuses {
+						if s.Entry.Manifest.ID == reviewID && (s.State == plugin.Disabled || s.State == plugin.Review) && s.Entry.Error == "" {
+							a.reviewPlugin(s)
+							break
+						}
+					}
+				}
 			}
 		})
 	}()
@@ -510,6 +523,19 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
+	if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
+		detail := fmt.Sprintf("Store %s · verify SHA-256 & keep settings", upd.Version)
+		if status.Entry.Manifest.Version != "" {
+			detail = fmt.Sprintf("Store %s → %s · verify SHA-256 & keep settings", status.Entry.Manifest.Version, upd.Version)
+		}
+		items = append(items, item{
+			Label:     "Update to " + upd.Version + "…",
+			Detail:    detail,
+			Badge:     "↑",
+			BadgeKind: "update",
+			Action:    func() { a.updateStorePlugin(upd, status.Entry.Manifest.Version) },
+		})
+	}
 	if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
 		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Badge: "⚙", BadgeKind: "accent", Action: func() { a.configurePlugin(status.Entry.Manifest) }})
 	}
@@ -561,6 +587,7 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	}
 	a.choose("Enable "+status.Entry.Manifest.Name+"?", []item{{Label: "Enable trusted local plugin", Detail: "starts a separate process", Action: func() { a.setPluginEnabled(status, true) }}, {Label: "Cancel"}})
 	a.modal.AutoHeight = true
+	a.modal.Subtitle = "v" + status.Entry.Manifest.Version + " · review permissions before enabling"
 	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription()}
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
