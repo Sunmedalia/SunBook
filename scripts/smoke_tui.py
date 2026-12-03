@@ -370,6 +370,38 @@ def main():
                     raise AssertionError(
                         f"Terminal Default preview text/whitespace at ({y_code},{x}) inherited bg {screen.bgs.get((y_code, x))}")
 
+            # At 100x16 height the preview renders a scrollbar; its track & thumb must
+            # also use the host terminal background instead of SunBook's #161e2b.
+            clear_output()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 100, 0, 0))
+            wait_for(lambda: (row := find_row("ANSI terminal palette")) is not None
+                     and row[2].rfind("│") > row[1]
+                     and row[2][row[2].rfind("│") - 1] in ("▐", "│"),
+                     "Terminal Default preview shows scrollbar at 100x16")
+            y_short_pal, x_short_pal, line_short_pal = find_row("ANSI terminal palette")
+            short_border = line_short_pal.rfind("│")
+            bar_x = short_border - 1
+            saw_thumb = False
+            saw_track = False
+            for y, line in enumerate(screen.text.splitlines()):
+                if y < y_short_pal - 1 or bar_x >= len(line):
+                    continue
+                ch = line[bar_x]
+                if ch == "▐":
+                    saw_thumb = True
+                elif ch == "│" and short_border < len(line) and line[short_border] == "│":
+                    saw_track = True
+                else:
+                    continue
+                if screen.bgs.get((y, bar_x)) is not None:
+                    raise AssertionError(
+                        f"Terminal Default preview scrollbar cell ({y},{bar_x}) {ch!r} inherited bg {screen.bgs.get((y, bar_x))}")
+            if not saw_thumb or not saw_track:
+                raise AssertionError(f"expected scrollbar thumb ({saw_thumb}) and track ({saw_track}) at 100x16")
+            clear_output()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+            wait_for(lambda: find_row("DIFF & STATUS") is not None, "restore 110x32 after scrollable preview check")
+
             # Change host palette from dark -> light while SunBook is active, then highlight Auto.
             host_colors[b"10"], host_colors[b"11"] = b"rgb:2020/2020/2020", b"rgb:f8f8/f8f8/f8f8"
             clear_output()

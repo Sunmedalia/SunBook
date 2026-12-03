@@ -437,6 +437,10 @@ func (a *App) drawThemePreview(m *modal, r rect) {
 		rows[p.ScrollTop+i](bodyY + i)
 	}
 	if needsScrollbar {
-		a.drawContentScrollbar(rect{r.X, bodyY, r.W, bodyH}, &p.ScrollTop, len(rows), "modalBase", 0)
+		a.drawContentScrollbarStyled(rect{r.X, bodyY, r.W, bodyH}, &p.ScrollTop, len(rows), "modalBase", 0, scrollbarStyle{
+			track: rt.base.Foreground(rt.colors.border),
+			thumb: rt.base.Foreground(rt.colors.muted),
+			drag:  rt.base.Foreground(accentFg),
+		}, a.putPreview)
 	}
 }

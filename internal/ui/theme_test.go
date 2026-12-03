@@ -425,46 +425,95 @@ func TestNewThemesSemanticContrastAcrossActualSurfaces(t *testing.T) {
 }
 
 func TestTerminalDefaultPreviewFromFixedThemeUsesColorReset(t *testing.T) {
-	a, screen := testApp(t)
-	screen.SetSize(vt.Coord{X: 110, Y: 32})
-	a.screen.Sync()
-	if a.cfg.Theme.Name != "sunbook" {
-		t.Fatalf("expected sunbook default theme, got %q", a.cfg.Theme.Name)
-	}
-
-	a.chooseTheme()
-	a.paste("Terminal Default")
-	a.draw()
-
-	pr := a.modal.ThemePreview.Rect
-	if pr.W <= 0 || pr.H <= 0 {
-		t.Fatal("expected active split theme preview")
-	}
-	sawPlainText := false
-	sawWhitespace := false
-	for y := pr.Y; y < pr.Y+pr.H; y++ {
-		for x := pr.X; x < pr.X+pr.W; x++ {
-			ch, st, _ := a.screen.Get(x, y)
-			if st == tcell.StyleDefault {
-				t.Fatalf("preview cell (%d,%d) %q used bare StyleDefault which inherits active SetStyle background", x, y, ch)
-			}
-			if st.GetBackground() != tcell.ColorReset {
-				t.Fatalf("preview cell (%d,%d) %q background = %v, want ColorReset", x, y, ch, st.GetBackground())
-			}
-			if st.GetForeground().IsRGB() {
-				t.Fatalf("preview cell (%d,%d) %q leaked RGB foreground %v", x, y, ch, st.GetForeground())
-			}
-			if ch == " " && st.GetForeground() == tcell.ColorReset {
-				sawWhitespace = true
-			}
-			if ch != " " && st.GetForeground() == tcell.ColorReset {
-				sawPlainText = true
+	assertPreviewUsesColorReset := func(t *testing.T, a *App, expectScrollbar bool) {
+		t.Helper()
+		pr := a.modal.ThemePreview.Rect
+		if pr.W <= 0 || pr.H <= 0 {
+			t.Fatal("expected active split theme preview")
+		}
+		if expectScrollbar && a.modal.ThemePreview.MaxScroll <= 0 {
+			t.Fatalf("expected scrollable theme preview, MaxScroll=%d", a.modal.ThemePreview.MaxScroll)
+		}
+		sawPlainText := false
+		sawWhitespace := false
+		sawThumb := false
+		sawTrack := false
+		barX := pr.X + pr.W - 1
+		for y := pr.Y; y < pr.Y+pr.H; y++ {
+			for x := pr.X; x < pr.X+pr.W; x++ {
+				ch, st, _ := a.screen.Get(x, y)
+				if st == tcell.StyleDefault {
+					t.Fatalf("preview cell (%d,%d) %q used bare StyleDefault which inherits active SetStyle background", x, y, ch)
+				}
+				if st.GetBackground() != tcell.ColorReset {
+					t.Fatalf("preview cell (%d,%d) %q background = %v, want ColorReset", x, y, ch, st.GetBackground())
+				}
+				if st.GetForeground().IsRGB() {
+					t.Fatalf("preview cell (%d,%d) %q leaked RGB foreground %v", x, y, ch, st.GetForeground())
+				}
+				if ch == " " && st.GetForeground() == tcell.ColorReset {
+					sawWhitespace = true
+				}
+				if ch != " " && st.GetForeground() == tcell.ColorReset {
+					sawPlainText = true
+				}
+				if x == barX && y > pr.Y {
+					if ch == "▐" {
+						sawThumb = true
+					} else if ch == "│" {
+						sawTrack = true
+					}
+				}
 			}
 		}
+		if !sawWhitespace || !sawPlainText {
+			t.Fatalf("expected both whitespace (%v) and plain text (%v) cells with ColorReset", sawWhitespace, sawPlainText)
+		}
+		if expectScrollbar && (!sawThumb || !sawTrack) {
+			t.Fatalf("expected scrollbar thumb (%v) and track (%v) on column %d", sawThumb, sawTrack, barX)
+		}
 	}
-	if !sawWhitespace || !sawPlainText {
-		t.Fatalf("expected both whitespace (%v) and plain text (%v) cells with ColorReset", sawWhitespace, sawPlainText)
-	}
+
+	t.Run("wide-no-scrollbar", func(t *testing.T) {
+		a, screen := testApp(t)
+		screen.SetSize(vt.Coord{X: 110, Y: 32})
+		a.screen.Sync()
+		if a.cfg.Theme.Name != "sunbook" {
+			t.Fatalf("expected sunbook default theme, got %q", a.cfg.Theme.Name)
+		}
+		a.chooseTheme()
+		a.paste("Terminal Default")
+		a.draw()
+		assertPreviewUsesColorReset(t, a, false)
+	})
+
+	t.Run("short-with-scrollbar-and-drag", func(t *testing.T) {
+		a, screen := testApp(t)
+		screen.SetSize(vt.Coord{X: 100, Y: 16})
+		a.screen.Sync()
+		a.chooseTheme()
+		a.paste("Terminal Default")
+		a.draw()
+		assertPreviewUsesColorReset(t, a, true)
+
+		// Also verify scrollbar active drag style preserves ColorReset background and non-RGB foreground.
+		pr := a.modal.ThemePreview.Rect
+		barX := pr.X + pr.W - 1
+		a.mouse(tcell.NewEventMouse(barX, pr.Y+1, tcell.Button1, 0))
+		a.draw()
+		assertPreviewUsesColorReset(t, a, true)
+		a.mouse(tcell.NewEventMouse(barX, pr.Y+1, 0, 0))
+
+		// Verify RGB theme preview scrollbar uses the previewed theme's background, not active SunBook.
+		a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+		a.paste("Catppuccin Latte")
+		a.draw()
+		pr = a.modal.ThemePreview.Rect
+		_, barStyle, _ := a.screen.Get(pr.X+pr.W-1, pr.Y+1)
+		if barStyle.GetBackground() != tcell.GetColor("#eff1f5") {
+			t.Fatalf("RGB theme preview scrollbar bg = %v, want Catppuccin Latte #eff1f5", barStyle.GetBackground())
+		}
+	})
 }
 
 type fakeColorTty struct {
