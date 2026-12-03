@@ -86,6 +86,13 @@ func (a *App) key(e *tcell.EventKey) {
 		a.hoverHint = ""
 		return
 	}
+	// The mouse-capture toggle comes before overlays, modals and the terminal:
+	// with capture off it is the only way back to mouse control, so no dialog
+	// or terminal Find may swallow it.
+	if a.bindings[name] == "view.mouseCapture" {
+		a.execute("view.mouseCapture")
+		return
+	}
 	if a.overlays.HandleKey(a, e, name) {
 		return
 	}
@@ -99,7 +106,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" || id == "view.mouseCapture" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
 		a.execute(id)
 		return
 	}
@@ -1015,6 +1022,11 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 }
 
 func (a *App) mouse(e *tcell.EventMouse) {
+	if !a.cfg.MouseCapture {
+		// Events queued before reporting was disabled must not revive drag or
+		// button state that applyMouseCapture just cleared.
+		return
+	}
 	a.cancelCompletion()
 	x, y := e.Position()
 	buttons := e.Buttons()

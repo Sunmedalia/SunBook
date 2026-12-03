@@ -20,6 +20,11 @@ func (a *App) applyMouseCapture() {
 	}
 	a.screen.DisableMouse()
 	// No further mouse events will arrive to finish an in-progress gesture.
+	// Reset every drag and button state too: the release happens in the host
+	// terminal, so a later re-enable must not treat the next click as the
+	// continuation of a stale drag.
+	a.drag = ""
+	a.lastButtons = 0
 	a.tabDrag = nil
 	a.scrollDrag = nil
 	a.fileClick = fileClick{}
@@ -38,6 +43,13 @@ func (a *App) toggleMouseCapture() {
 	a.cfg.MouseCapture = !a.cfg.MouseCapture
 	a.applyMouseCapture()
 	a.invalidate()
+	if m := a.modal; m != nil && m.Title == "Settings" {
+		for i := range m.Items {
+			if m.Items[i].Label == "Mouse Capture" {
+				m.Items[i].Detail = a.mouseCaptureLabel()
+			}
+		}
+	}
 	state := "on"
 	if !a.cfg.MouseCapture {
 		state = "off: select and copy with your terminal; " + a.mouseCaptureToggleHint() + " turns it back on"
