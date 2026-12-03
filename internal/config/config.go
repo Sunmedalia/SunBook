@@ -42,6 +42,7 @@ type Config struct {
 	Theme            Theme                        `json:"theme"`
 	Keybindings      map[string]string            `json:"keybindings"`
 	Servers          map[string]Server            `json:"servers"`
+	SSH              SSHConfig                    `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -51,7 +52,7 @@ func Default() Config {
 	}
 	return Config{ActivityIcons: "nerd", FileIcons: "expressive", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}}
+	}, SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -134,6 +135,9 @@ func Load(path string) (Config, error) {
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
 	}
+	if err = c.normalizeSSH(); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 func Language(path string) (string, string) {
@@ -163,7 +167,7 @@ func Doctor(c Config) string {
 		}
 		out += fmt.Sprintf("%-27s %s\n", s.Command, p)
 	}
-	for _, name := range []string{"git", "rg", "ruff", c.Shell} {
+	for _, name := range []string{"git", "rg", "ruff", "ssh", c.Shell} {
 		p, e := exec.LookPath(name)
 		if e != nil {
 			p = "MISSING"

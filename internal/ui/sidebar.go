@@ -21,12 +21,14 @@ type gitEntry struct {
 }
 
 func sidebarFocus(f string) bool {
-	return f == "plugins" || f == "pluginFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
+	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
 }
 func (a *App) focusSidebar() {
 	switch a.sidebarView {
 	case "Plugins":
 		a.focus = "plugins"
+	case "Remote":
+		a.focus = "remote"
 	case "Search":
 		a.focus = "searchInput"
 		a.searchCursor = len(a.searchQuery)
@@ -43,6 +45,9 @@ func (a *App) showSidebar(view string) {
 	a.focusSidebar()
 	if view == "Plugins" {
 		a.refreshPlugins()
+	}
+	if view == "Remote" {
+		a.reloadSSHHosts()
 	}
 	if view == "Git" {
 		a.refreshGit()
@@ -66,6 +71,8 @@ func (a *App) drawSidebar() {
 	switch a.sidebarView {
 	case "Plugins":
 		a.drawPlugins()
+	case "Remote":
+		a.drawRemoteSidebar()
 	case "Search":
 		a.drawSearchSidebar()
 	case "Git":
@@ -113,6 +120,9 @@ func revealList(top *int, rows []sidebarRow, selected, height int) {
 func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 	x, y := e.Position()
 	switch a.sidebarView {
+	case "Remote":
+		a.remoteMouse(x, y, wheel, fresh)
+		return
 	case "Plugins":
 		a.pluginCommandHover = ""
 		if fresh && a.pluginFilterRect.contains(x, y) {

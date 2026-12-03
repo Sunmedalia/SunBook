@@ -56,15 +56,16 @@ func (a *App) comparisonHunkAction(discard bool) {
 	hunk := c.Hunks[idx]
 	path := c.Pair.Path
 	root := c.Pair.Root
+	ws := a.workspace()
 	reopen := func() {
 		a.readGitComparison(root, func(ctx context.Context, r string) (gitservice.Comparison, error) {
-			status, err := gitservice.ReadStatus(ctx, r)
+			status, err := ws.GitReadStatus(ctx, r)
 			if err != nil {
 				return gitservice.Comparison{}, err
 			}
 			for _, f := range status.Files {
 				if f.Path == path {
-					return gitservice.Compare(ctx, r, f, staged)
+					return ws.GitCompare(ctx, r, f, staged)
 				}
 			}
 			return gitservice.Comparison{Root: r, Path: path, OldLabel: c.Pair.OldLabel, NewLabel: c.Pair.NewLabel}, nil
@@ -74,7 +75,7 @@ func (a *App) comparisonHunkAction(discard bool) {
 		a.choose(fmt.Sprintf("Discard hunk %d/%d in %s?", idx+1, len(c.Hunks), path), []item{
 			{Label: "Discard hunk from worktree", Detail: hunk.Header, Action: func() {
 				a.mutateGit("Discarding hunk in "+path, func(ctx context.Context, r string) error {
-					return gitservice.DiscardHunk(ctx, r, hunk)
+					return ws.GitDiscardHunk(ctx, r, hunk)
 				}, func() {
 					a.checkFiles()
 					reopen()
@@ -86,12 +87,12 @@ func (a *App) comparisonHunkAction(discard bool) {
 	}
 	if staged {
 		a.mutateGit("Unstaging hunk in "+path, func(ctx context.Context, r string) error {
-			return gitservice.UnstageHunk(ctx, r, hunk)
+			return ws.GitUnstageHunk(ctx, r, hunk)
 		}, reopen)
 		return
 	}
 	a.mutateGit("Staging hunk in "+path, func(ctx context.Context, r string) error {
-		return gitservice.StageHunk(ctx, r, hunk)
+		return ws.GitStageHunk(ctx, r, hunk)
 	}, reopen)
 }
 
@@ -104,11 +105,12 @@ func (a *App) stashManager() {
 		return
 	}
 	root, workspace := a.git.Root, a.root
+	ws := a.workspace()
 	a.notify("Loading stashes…")
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
-		stashes, err := gitservice.ListStashes(ctx, root)
+		stashes, err := ws.GitListStashes(ctx, root)
 		a.post(func() {
 			if a.root != workspace {
 				return
@@ -122,7 +124,7 @@ func (a *App) stashManager() {
 				{Label: "Stash Current Changes…", Detail: "git stash push", Action: func() {
 					a.prompt("Stash Message (optional)", "", func(msg string) {
 						a.mutateGit("Stashing changes", func(ctx context.Context, r string) error {
-							return gitservice.StashPush(ctx, r, msg)
+							return ws.GitStashPush(ctx, r, msg)
 						}, func() { a.checkFiles() })
 					})
 				}},
@@ -147,22 +149,23 @@ func (a *App) stashManager() {
 }
 
 func (a *App) stashActions(st gitservice.StashEntry) {
+	ws := a.workspace()
 	a.choose(st.Ref+" · "+st.Message, []item{
 		{Label: "Pop stash", Detail: "apply and drop", Action: func() {
 			a.mutateGit("Popping "+st.Ref, func(ctx context.Context, r string) error {
-				return gitservice.StashPop(ctx, r, st.Ref)
+				return ws.GitStashPop(ctx, r, st.Ref)
 			}, func() { a.checkFiles() })
 		}},
 		{Label: "Apply stash", Detail: "keep stash entry", Action: func() {
 			a.mutateGit("Applying "+st.Ref, func(ctx context.Context, r string) error {
-				return gitservice.StashApply(ctx, r, st.Ref)
+				return ws.GitStashApply(ctx, r, st.Ref)
 			}, func() { a.checkFiles() })
 		}},
 		{Label: "Drop stash", Detail: "permanently delete", Action: func() {
 			a.choose("Permanently drop "+st.Ref+"?", []item{
 				{Label: "Drop " + st.Ref, Action: func() {
 					a.mutateGit("Dropping "+st.Ref, func(ctx context.Context, r string) error {
-						return gitservice.StashDrop(ctx, r, st.Ref)
+						return ws.GitStashDrop(ctx, r, st.Ref)
 					}, nil)
 				}},
 				{Label: "Cancel"},

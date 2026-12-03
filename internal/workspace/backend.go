@@ -1,0 +1,206 @@
+// Package workspace abstracts local and remote SSH workspaces behind a single
+// Backend interface so the UI event loop, editor buffers, explorer, search,
+// git, LSP, and terminal tabs operate identically over local or remote hosts.
+package workspace
+
+import (
+	"context"
+	"os"
+	"time"
+
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+)
+
+// ConnState describes the live connection state of a workspace backend.
+type ConnState string
+
+const (
+	StateLocal        ConnState = "local"
+	StateConnecting   ConnState = "connecting"
+	StateConnected    ConnState = "connected"
+	StateReconnecting ConnState = "reconnecting"
+	StateDisconnected ConnState = "disconnected"
+)
+
+// Target identifies where a workspace runs.
+type Target struct {
+	IsRemote      bool   `json:"isRemote,omitempty"`
+	Host          string `json:"host,omitempty"`
+	DisplayHost   string `json:"displayHost,omitempty"`
+	User          string `json:"user,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	OS            string `json:"os,omitempty"`
+	Arch          string `json:"arch,omitempty"`
+	Home          string `json:"home,omitempty"`
+	Shell         string `json:"shell,omitempty"`
+	ServerVersion string `json:"serverVersion,omitempty"`
+	ServerPID     int    `json:"serverPID,omitempty"`
+}
+
+// Authority returns a canonical host identifier suitable for session and
+// workspace trust key namespacing (e.g., "alice@devbox:2222" or "devbox").
+func (t Target) Authority() string {
+	if !t.IsRemote {
+		return ""
+	}
+	if t.DisplayHost != "" {
+		return t.DisplayHost
+	}
+	return t.Host
+}
+
+// FileInfo is a serializable snapshot of os.FileInfo.
+type FileInfo struct {
+	Name            string          `json:"name"`
+	Size            int64           `json:"size"`
+	Mode            os.FileMode     `json:"mode"`
+	ModTimeUnixNano int64           `json:"modTimeUnixNano"`
+	IsDir           bool            `json:"isDir"`
+	IsSymlink       bool            `json:"isSymlink"`
+	IsRegular       bool            `json:"isRegular"`
+	Meta            editor.FileMeta `json:"meta"`
+}
+
+func (fi FileInfo) ModTime() time.Time { return time.Unix(0, fi.ModTimeUnixNano) }
+
+func (fi FileInfo) SameFile(other FileInfo) bool {
+	return editor.NewDiskState(fi.Meta, [32]byte{}).SameMetadata(editor.NewDiskState(other.Meta, [32]byte{}))
+}
+
+// DirEntry describes one child returned by ReadDir.
+type DirEntry struct {
+	Name      string      `json:"name"`
+	IsDir     bool        `json:"isDir"`
+	IsSymlink bool        `json:"isSymlink"`
+	Mode      os.FileMode `json:"mode"`
+}
+
+// TreeEntry describes one flattened row of the Explorer tree.
+type TreeEntry struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	Depth int    `json:"depth"`
+	Dir   bool   `json:"dir"`
+}
+
+// PreviewData holds bounded file content for Quick Open / Symbols / References preview.
+type PreviewData struct {
+	Data            []byte `json:"data"`
+	Truncated       bool   `json:"truncated"`
+	Size            int64  `json:"size"`
+	ModTimeUnixNano int64  `json:"modTimeUnixNano"`
+}
+
+// DiskInspectRequest requests metadata or full hash inspection for one open file.
+type DiskInspectRequest struct {
+	Path     string           `json:"path"`
+	Previous editor.DiskState `json:"previous"`
+	Full     bool             `json:"full"`
+}
+
+// DiskInspectResult holds the inspection outcome for one open file.
+type DiskInspectResult struct {
+	State    editor.DiskState `json:"state"`
+	NotExist bool             `json:"notExist,omitempty"`
+	Conflict bool             `json:"conflict,omitempty"`
+	Error    string           `json:"error,omitempty"`
+}
+
+// ReplaceWriteFile describes one closed file to replace atomically if its hash matches.
+type ReplaceWriteFile struct {
+	Path    string      `json:"path"`
+	Hash    [32]byte    `json:"hash"`
+	Content []byte      `json:"content"`
+	Mode    os.FileMode `json:"mode"`
+}
+
+// ReplaceWriteOutcome reports per-file status from BatchReplaceWrite.
+type ReplaceWriteOutcome struct {
+	Path   string `json:"path"`
+	Status string `json:"status"` // "applied", "stale", "failed"
+	Error  string `json:"error,omitempty"`
+}
+
+// Backend defines every host-side capability required by the SunBook UI.
+type Backend interface {
+	Target() Target
+	ConnState() ConnState
+	SetStateListener(fn func(ConnState, string))
+	SessionKey(root string) string
+	TrustKey(dir string) string
+	HomeDir(ctx context.Context) (string, error)
+	Close() error
+
+	// Filesystem & Document storage
+	FileStore() editor.FileStore
+	Stat(ctx context.Context, path string) (FileInfo, error)
+	Lstat(ctx context.Context, path string) (FileInfo, error)
+	EvalSymlinks(ctx context.Context, path string) (string, error)
+	ReadDir(ctx context.Context, dir string) ([]DirEntry, error)
+	ReadTree(ctx context.Context, root string, expanded map[string]bool, limit int) ([]TreeEntry, bool, error)
+	ListFiles(ctx context.Context, root string) ([]string, error)
+	ReadPreview(ctx context.Context, path string, maxBytes int64) (PreviewData, error)
+	BatchInspectDisk(ctx context.Context, reqs []DiskInspectRequest) ([]DiskInspectResult, error)
+	CreateFile(ctx context.Context, path string) error
+	MkdirAll(ctx context.Context, path string, perm os.FileMode) error
+	Rename(ctx context.Context, src, dst string, expected *FileInfo) error
+	Copy(ctx context.Context, src, dst string, expected *FileInfo) error
+	Remove(ctx context.Context, path string, expected *FileInfo) error
+	RemoveAll(ctx context.Context, path string, expected *FileInfo) error
+	CountEntries(ctx context.Context, root string, limit int) (int, bool, error)
+
+	// Workspace Search & Replace
+	Search(ctx context.Context, root, query string, opts search.Options, onBatch func([]search.Hit)) ([]search.Hit, bool, error)
+	BuildReplacePlan(ctx context.Context, root, query, replacement string, opts search.Options, dirtyOpen map[string]string) ([]search.ReplaceFile, error)
+	BatchReplaceWrite(ctx context.Context, files []ReplaceWriteFile) ([]ReplaceWriteOutcome, error)
+
+	// Git
+	GitReadStatus(ctx context.Context, dir string) (gitservice.Status, error)
+	GitBranches(ctx context.Context, root string) ([]gitservice.Branch, error)
+	GitValidateBranch(ctx context.Context, root, name string) error
+	GitCreateBranch(ctx context.Context, root, name, from string, switchTo, track bool) error
+	GitSwitchBranch(ctx context.Context, root, name string) error
+	GitRenameBranch(ctx context.Context, root, oldName, newName string) error
+	GitDeleteBranch(ctx context.Context, root, name string) error
+	GitMergeBranch(ctx context.Context, root, ref string) error
+	GitAbortMerge(ctx context.Context, root string) error
+	GitMergeInProgress(ctx context.Context, root string) bool
+	GitSetUpstream(ctx context.Context, root, name, upstream string) error
+	GitStageFile(ctx context.Context, root string, f gitservice.File) error
+	GitStageFiles(ctx context.Context, root string, files []gitservice.File) error
+	GitStageAll(ctx context.Context, root string) error
+	GitUnstageFile(ctx context.Context, root string, f gitservice.File) error
+	GitUnstageAll(ctx context.Context, root string) error
+	GitCommit(ctx context.Context, root, message string) error
+	GitDiff(ctx context.Context, root string, f gitservice.File, staged bool) (string, error)
+	GitCompare(ctx context.Context, root string, f gitservice.File, staged bool) (gitservice.Comparison, error)
+	GitCompareRevision(ctx context.Context, root, hash string, f gitservice.CommitFile) (gitservice.Comparison, error)
+	GitLog(ctx context.Context, root, path string) ([]gitservice.Revision, error)
+	GitCommitFiles(ctx context.Context, root, hash string) ([]gitservice.CommitFile, error)
+	GitShow(ctx context.Context, root, hash, path string) (string, error)
+	GitReadBaseContent(ctx context.Context, root, relPath string) (string, bool, error)
+	GitBlameFile(ctx context.Context, root, relPath string) ([]gitservice.BlameLine, error)
+	GitStageHunk(ctx context.Context, root string, h gitservice.Hunk) error
+	GitUnstageHunk(ctx context.Context, root string, h gitservice.Hunk) error
+	GitDiscardHunk(ctx context.Context, root string, h gitservice.Hunk) error
+	GitListStashes(ctx context.Context, root string) ([]gitservice.StashEntry, error)
+	GitStashPush(ctx context.Context, root, message string) error
+	GitStashPop(ctx context.Context, root, ref string) error
+	GitStashApply(ctx context.Context, root, ref string) error
+	GitStashDrop(ctx context.Context, root, ref string) error
+
+	// Language Servers & Formatting
+	StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
+	FormatRuff(ctx context.Context, root, filename, content string) (string, error)
+
+	// Integrated Terminal
+	StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error)
+
+	// Dependency & Environment Check
+	Doctor(ctx context.Context, cfg config.Config) (string, error)
+}

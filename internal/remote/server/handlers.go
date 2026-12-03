@@ -1,0 +1,785 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+
+	"github.com/creack/pty"
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/remote/protocol"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+)
+
+func unmarshalParams(req *jsonrpc2.Request, dst any) error {
+	if req.Params == nil {
+		return errors.New("missing params")
+	}
+	return json.Unmarshal(*req.Params, dst)
+}
+
+// Handle dispatches JSON-RPC 2.0 requests on Stream 0.
+func (c *clientSession) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	result, err := c.dispatch(ctx, req)
+	if req.Notif {
+		return
+	}
+	if err != nil {
+		_ = conn.ReplyWithError(ctx, req.ID, protocol.EncodeError(err))
+		return
+	}
+	_ = conn.Reply(ctx, req.ID, result)
+}
+
+func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	switch req.Method {
+	case protocol.MethodServerPing:
+		return protocol.BoolResult{Value: true}, nil
+	case protocol.MethodAuthHello:
+		var p protocol.AuthHelloParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeInvalidParams, Message: err.Error()}
+		}
+		if p.ProtocolVersion != protocol.ProtocolVersion {
+			return nil, &jsonrpc2.Error{
+				Code:    protocol.CodeProtocolMismatch,
+				Message: fmt.Sprintf("protocol mismatch: client=%d server=%d", p.ProtocolVersion, protocol.ProtocolVersion),
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(p.Token), []byte(c.srv.token)) != 1 {
+			return nil, &jsonrpc2.Error{Code: protocol.CodeUnauthorized, Message: "invalid server authentication token"}
+		}
+		c.authed.Store(true)
+		home, _ := os.UserHomeDir()
+		host, _ := os.Hostname()
+		return protocol.AuthHelloResult{
+			ProtocolVersion: protocol.ProtocolVersion,
+			ServerVersion:   c.srv.opts.Version,
+			ServerBuildID:   c.srv.opts.BuildID,
+			OS:              runtime.GOOS,
+			Arch:            runtime.GOARCH,
+			Home:            home,
+			Shell:           defaultShell(),
+			Hostname:        host,
+			PID:             os.Getpid(),
+		}, nil
+	}
+
+	if !c.authed.Load() {
+		return nil, &jsonrpc2.Error{Code: protocol.CodeUnauthorized, Message: "authentication required"}
+	}
+
+	local := c.srv.local
+	switch req.Method {
+	case protocol.MethodServerShutdown:
+		go c.srv.Close()
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodDoctorCheck:
+		var p protocol.DoctorParams
+		_ = unmarshalParams(req, &p)
+		if p.Config.Shell == "" {
+			p.Config.Shell = defaultShell()
+		}
+		text, err := local.Doctor(ctx, p.Config)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.StringResult{Value: formatServerDoctor(text, c.srv.opts)}, nil
+
+	// Filesystem
+	case protocol.MethodFSStat:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.Stat(ctx, p.Path)
+
+	case protocol.MethodFSLstat:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.Lstat(ctx, p.Path)
+
+	case protocol.MethodFSEvalSymlinks:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		v, err := local.EvalSymlinks(ctx, p.Path)
+		return protocol.StringResult{Value: v}, err
+
+	case protocol.MethodFSReadDir:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.ReadDir(ctx, p.Path)
+
+	case protocol.MethodFSReadTree:
+		var p protocol.ReadTreeParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		entries, truncated, err := local.ReadTree(ctx, p.Root, p.Expanded, p.Limit)
+		return protocol.ReadTreeResult{Entries: entries, Truncated: truncated}, err
+
+	case protocol.MethodFSListFiles:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		files, err := local.ListFiles(ctx, p.Path)
+		return protocol.ListFilesResult{Files: files}, err
+
+	case protocol.MethodFSOpenFile:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		resolved, data, exists, state, err := local.FileStore().OpenData(p.Path)
+		return protocol.OpenFileResult{ResolvedPath: resolved, Data: data, Exists: exists, State: state}, err
+
+	case protocol.MethodFSSaveFile:
+		var p protocol.SaveFileParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		state, err := local.FileStore().SaveData(p.Path, p.Content, p.ExpectedHash, p.Existed, p.Force)
+		return protocol.SaveFileResult{State: state}, err
+
+	case protocol.MethodFSReadPreview:
+		var p protocol.ReadPreviewParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.ReadPreview(ctx, p.Path, p.MaxBytes)
+
+	case protocol.MethodFSBatchInspectDisk:
+		var p protocol.BatchInspectDiskParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		results, err := local.BatchInspectDisk(ctx, p.Requests)
+		return protocol.BatchInspectDiskResult{Results: results}, err
+
+	case protocol.MethodFSCreateFile:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.CreateFile(ctx, p.Path)
+
+	case protocol.MethodFSMkdirAll:
+		var p protocol.MkdirAllParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.MkdirAll(ctx, p.Path, p.Perm)
+
+	case protocol.MethodFSRename:
+		var p protocol.SrcDstExpectedParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.Rename(ctx, p.Src, p.Dst, p.Expected)
+
+	case protocol.MethodFSCopy:
+		var p protocol.SrcDstExpectedParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.Copy(ctx, p.Src, p.Dst, p.Expected)
+
+	case protocol.MethodFSRemove:
+		var p protocol.PathExpectedParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.Remove(ctx, p.Path, p.Expected)
+
+	case protocol.MethodFSRemoveAll:
+		var p protocol.PathExpectedParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.RemoveAll(ctx, p.Path, p.Expected)
+
+	case protocol.MethodFSCountEntries:
+		var p protocol.CountEntriesParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		count, capped, err := local.CountEntries(ctx, p.Root, p.Limit)
+		return protocol.CountEntriesResult{Count: count, Capped: capped}, err
+
+	// Search & Replace
+	case protocol.MethodSearchStart:
+		var p protocol.SearchStartParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.startSearch(p)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodSearchCancel:
+		var p protocol.SearchCancelParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.cancelSearch(p.SearchID)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodReplaceBuildPlan:
+		var p protocol.ReplaceBuildPlanParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		files, err := local.BuildReplacePlan(ctx, p.Root, p.Query, p.Replacement, p.Options, p.DirtyOpen)
+		return protocol.ReplaceBuildPlanResult{Files: files}, err
+
+	case protocol.MethodReplaceBatchWrite:
+		var p protocol.ReplaceBatchWriteParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		outcomes, err := local.BatchReplaceWrite(ctx, p.Files)
+		return protocol.ReplaceBatchWriteResult{Outcomes: outcomes}, err
+
+	// Git
+	case protocol.MethodGitReadStatus:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitReadStatus(ctx, p.Root)
+
+	case protocol.MethodGitBranches:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitBranches(ctx, p.Root)
+
+	case protocol.MethodGitValidateBranch:
+		var p protocol.GitNameParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitValidateBranch(ctx, p.Root, p.Name)
+
+	case protocol.MethodGitCreateBranch:
+		var p protocol.GitCreateBranchParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitCreateBranch(ctx, p.Root, p.Name, p.From, p.SwitchTo, p.Track)
+
+	case protocol.MethodGitSwitchBranch:
+		var p protocol.GitNameParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitSwitchBranch(ctx, p.Root, p.Name)
+
+	case protocol.MethodGitRenameBranch:
+		var p protocol.GitRenameBranchParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitRenameBranch(ctx, p.Root, p.OldName, p.NewName)
+
+	case protocol.MethodGitDeleteBranch:
+		var p protocol.GitNameParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitDeleteBranch(ctx, p.Root, p.Name)
+
+	case protocol.MethodGitMergeBranch:
+		var p protocol.GitNameParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitMergeBranch(ctx, p.Root, p.Name)
+
+	case protocol.MethodGitAbortMerge:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitAbortMerge(ctx, p.Root)
+
+	case protocol.MethodGitMergeInProgress:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return protocol.BoolResult{Value: local.GitMergeInProgress(ctx, p.Root)}, nil
+
+	case protocol.MethodGitSetUpstream:
+		var p protocol.GitSetUpstreamParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitSetUpstream(ctx, p.Root, p.Name, p.Upstream)
+
+	case protocol.MethodGitStageFile:
+		var p protocol.GitFileParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStageFile(ctx, p.Root, p.File)
+
+	case protocol.MethodGitStageFiles:
+		var p protocol.GitFilesParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStageFiles(ctx, p.Root, p.Files)
+
+	case protocol.MethodGitStageAll:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStageAll(ctx, p.Root)
+
+	case protocol.MethodGitUnstageFile:
+		var p protocol.GitFileParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitUnstageFile(ctx, p.Root, p.File)
+
+	case protocol.MethodGitUnstageAll:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitUnstageAll(ctx, p.Root)
+
+	case protocol.MethodGitCommit:
+		var p protocol.GitCommitParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitCommit(ctx, p.Root, p.Message)
+
+	case protocol.MethodGitDiff:
+		var p protocol.GitFileParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		v, err := local.GitDiff(ctx, p.Root, p.File, p.Staged)
+		return protocol.StringResult{Value: v}, err
+
+	case protocol.MethodGitCompare:
+		var p protocol.GitFileParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitCompare(ctx, p.Root, p.File, p.Staged)
+
+	case protocol.MethodGitCompareRevision:
+		var p protocol.GitCompareRevisionParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitCompareRevision(ctx, p.Root, p.Hash, p.File)
+
+	case protocol.MethodGitLog:
+		var p protocol.GitLogParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitLog(ctx, p.Root, p.Path)
+
+	case protocol.MethodGitCommitFiles:
+		var p protocol.GitNameParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitCommitFiles(ctx, p.Root, p.Name)
+
+	case protocol.MethodGitShow:
+		var p protocol.GitShowParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		v, err := local.GitShow(ctx, p.Root, p.Hash, p.Path)
+		return protocol.StringResult{Value: v}, err
+
+	case protocol.MethodGitReadBaseContent:
+		var p protocol.GitRelPathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		content, tracked, err := local.GitReadBaseContent(ctx, p.Root, p.RelPath)
+		return protocol.GitReadBaseResult{Content: content, Tracked: tracked}, err
+
+	case protocol.MethodGitBlameFile:
+		var p protocol.GitRelPathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitBlameFile(ctx, p.Root, p.RelPath)
+
+	case protocol.MethodGitStageHunk:
+		var p protocol.GitHunkParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStageHunk(ctx, p.Root, p.Hunk)
+
+	case protocol.MethodGitUnstageHunk:
+		var p protocol.GitHunkParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitUnstageHunk(ctx, p.Root, p.Hunk)
+
+	case protocol.MethodGitDiscardHunk:
+		var p protocol.GitHunkParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitDiscardHunk(ctx, p.Root, p.Hunk)
+
+	case protocol.MethodGitListStashes:
+		var p protocol.GitRootParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return local.GitListStashes(ctx, p.Root)
+
+	case protocol.MethodGitStashPush:
+		var p protocol.GitCommitParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStashPush(ctx, p.Root, p.Message)
+
+	case protocol.MethodGitStashPop:
+		var p protocol.GitStashRefParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStashPop(ctx, p.Root, p.Ref)
+
+	case protocol.MethodGitStashApply:
+		var p protocol.GitStashRefParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStashApply(ctx, p.Root, p.Ref)
+
+	case protocol.MethodGitStashDrop:
+		var p protocol.GitStashRefParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, local.GitStashDrop(ctx, p.Root, p.Ref)
+
+	// LSP & Formatting
+	case protocol.MethodLSPOpen:
+		var p protocol.LSPOpenParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.openLSP(p)
+
+	case protocol.MethodLSPClose:
+		var p protocol.LSPCloseParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.closeLSP(p.ID)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodFormatRuff:
+		var p protocol.FormatRuffParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		out, err := local.FormatRuff(ctx, p.Root, p.Filename, p.Content)
+		return protocol.StringResult{Value: out}, err
+
+	// PTY
+	case protocol.MethodPTYOpen:
+		var p protocol.PTYOpenParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.openPTY(p)
+
+	case protocol.MethodPTYResize:
+		var p protocol.PTYResizeParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return nil, c.resizePTY(p)
+
+	case protocol.MethodPTYClose:
+		var p protocol.PTYCloseParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.closePTY(p.ID)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodPTYInspect:
+		var p protocol.PTYInspectParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.inspectPTY(p)
+	}
+
+	return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
+}
+
+func (c *clientSession) startSearch(p protocol.SearchStartParams) {
+	sctx, cancel := context.WithCancel(c.ctx)
+	c.mu.Lock()
+	if old, ok := c.searches[p.SearchID]; ok {
+		old()
+	}
+	c.searches[p.SearchID] = cancel
+	c.mu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			c.mu.Lock()
+			delete(c.searches, p.SearchID)
+			c.mu.Unlock()
+		}()
+		hits, truncated, err := c.srv.local.Search(sctx, p.Root, p.Query, p.Options, func(batch []search.Hit) {
+			c.notify(protocol.NotifySearchBatch, protocol.SearchBatchNotification{
+				SearchID: p.SearchID,
+				Hits:     batch,
+			})
+		})
+		errMsg := ""
+		if err != nil && sctx.Err() == nil {
+			errMsg = err.Error()
+		}
+		c.notify(protocol.NotifySearchDone, protocol.SearchDoneNotification{
+			SearchID:  p.SearchID,
+			Hits:      hits,
+			Truncated: truncated,
+			Error:     errMsg,
+		})
+	}()
+}
+
+func (c *clientSession) cancelSearch(id uint64) {
+	c.mu.Lock()
+	cancel := c.searches[id]
+	delete(c.searches, id)
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResult, error) {
+	if p.StreamID == 0 || strings.TrimSpace(p.Server.Command) == "" {
+		return protocol.LSPOpenResult{}, errors.New("invalid lsp.open parameters")
+	}
+	st, err := c.mux.GetOrCreateStream(p.StreamID)
+	if err != nil {
+		return protocol.LSPOpenResult{}, err
+	}
+	lctx, cancel := context.WithCancel(c.ctx)
+	cmd := exec.CommandContext(lctx, p.Server.Command, p.Server.Args...)
+	cmd.Dir = p.Root
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		_ = st.Close()
+		return protocol.LSPOpenResult{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		cancel()
+		_ = st.Close()
+		return protocol.LSPOpenResult{}, err
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		cancel()
+		_ = st.Close()
+		return protocol.LSPOpenResult{}, err
+	}
+
+	c.mu.Lock()
+	c.nextID++
+	id := c.nextID
+	ml := &managedLSP{id: id, cmd: cmd, stream: st, cancel: cancel, done: make(chan struct{})}
+	c.lsps[id] = ml
+	c.mu.Unlock()
+
+	go func() {
+		_, _ = io.Copy(stdin, st)
+		_ = stdin.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(st, stdout)
+		_ = cmd.Wait()
+		close(ml.done)
+		_ = st.Close()
+		c.mu.Lock()
+		delete(c.lsps, id)
+		c.mu.Unlock()
+	}()
+
+	return protocol.LSPOpenResult{ID: id}, nil
+}
+
+func (c *clientSession) closeLSP(id uint64) {
+	c.mu.Lock()
+	ml := c.lsps[id]
+	delete(c.lsps, id)
+	c.mu.Unlock()
+	if ml != nil {
+		ml.stop()
+	}
+}
+
+func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResult, error) {
+	if p.StreamID == 0 {
+		return protocol.PTYOpenResult{}, errors.New("invalid pty.open streamID")
+	}
+	st, err := c.mux.GetOrCreateStream(p.StreamID)
+	if err != nil {
+		return protocol.PTYOpenResult{}, err
+	}
+	shell := strings.TrimSpace(p.Shell)
+	if shell == "" {
+		shell = defaultShell()
+	}
+	if _, err := exec.LookPath(shell); err != nil {
+		shell = defaultShell()
+	}
+	w := max(1, p.Width)
+	h := max(1, p.Height)
+	cmd := exec.Command(shell)
+	if p.Dir != "" {
+		cmd.Dir = p.Dir
+	}
+	for _, v := range os.Environ() {
+		if strings.HasPrefix(v, "TERM=") {
+			continue
+		}
+		cmd.Env = append(cmd.Env, v)
+	}
+	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	if err != nil {
+		_ = st.Close()
+		return protocol.PTYOpenResult{}, err
+	}
+
+	c.mu.Lock()
+	c.nextID++
+	id := c.nextID
+	mp := &managedPTY{
+		id:     id,
+		shell:  shell,
+		cmd:    cmd,
+		ptmx:   ptmx,
+		stream: st,
+		done:   make(chan struct{}),
+	}
+	c.ptys[id] = mp
+	c.mu.Unlock()
+
+	go func() {
+		_, _ = io.Copy(ptmx, st)
+	}()
+	go func() {
+		buf := make([]byte, 32768)
+		for {
+			n, err := ptmx.Read(buf)
+			if n > 0 {
+				if _, werr := st.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		_ = cmd.Wait()
+		close(mp.done)
+		_ = st.Close()
+		_ = ptmx.Close()
+		c.mu.Lock()
+		delete(c.ptys, id)
+		c.mu.Unlock()
+	}()
+
+	return protocol.PTYOpenResult{ID: id, Shell: shell}, nil
+}
+
+func (c *clientSession) resizePTY(p protocol.PTYResizeParams) error {
+	c.mu.Lock()
+	mp := c.ptys[p.ID]
+	c.mu.Unlock()
+	if mp == nil {
+		return errors.New("pty session not found")
+	}
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	if mp.closed || mp.ptmx == nil {
+		return errors.New("pty session closed")
+	}
+	w := max(1, min(p.Width, 65535))
+	h := max(1, min(p.Height, 65535))
+	return pty.Setsize(mp.ptmx, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+}
+
+func (c *clientSession) closePTY(id uint64) {
+	c.mu.Lock()
+	mp := c.ptys[id]
+	delete(c.ptys, id)
+	c.mu.Unlock()
+	if mp != nil {
+		mp.stop()
+	}
+}
+
+func (c *clientSession) inspectPTY(p protocol.PTYInspectParams) (protocol.PTYInspectResult, error) {
+	c.mu.Lock()
+	mp := c.ptys[p.ID]
+	c.mu.Unlock()
+	if mp == nil {
+		return protocol.PTYInspectResult{}, errors.New("pty session not found")
+	}
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	if mp.closed || mp.ptmx == nil || mp.cmd == nil || mp.cmd.Process == nil {
+		return protocol.PTYInspectResult{}, errors.New("pty session closed")
+	}
+	sh := p.Shell
+	if sh == "" {
+		sh = mp.shell
+	}
+	return protocol.PTYInspectResult{
+		Inspection: terminal.InspectPTY(mp.ptmx.Fd(), mp.cmd.Process.Pid, sh),
+	}, nil
+}

@@ -104,6 +104,18 @@ func openPath(base, path string) string {
 	}
 	return filepath.Clean(path)
 }
+
+func (a *App) resolveOpenPath(base, path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		if home, e := a.workspace().HomeDir(a.ctx); e == nil && home != "" {
+			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+		}
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(base, path)
+	}
+	return filepath.Clean(path)
+}
 func fileRank(path, query string) (int, bool) {
 	path = strings.ToLower(filepath.ToSlash(path))
 	return newFileRanker(query).rank(path, filepath.Base(path))
@@ -490,7 +502,7 @@ func (a *App) updateOpenModal(m *modal) {
 		}
 	} else {
 		path := query
-		expanded := openPath(s.Dir, path)
+		expanded := a.resolveOpenPath(s.Dir, path)
 		dir, leaf := filepath.Dir(expanded), filepath.Base(expanded)
 		if path == "" {
 			dir, leaf = s.Dir, ""
@@ -581,18 +593,13 @@ func (a *App) readOpenDirectory(m *modal, dir string) {
 	s.Entries = nil
 	m.Visible = nil
 	m.Empty = "Reading folder…"
+	ws := a.workspace()
 	go func() {
-		entries, e := os.ReadDir(dir)
+		entries, e := ws.ReadDir(a.ctx, dir)
 		var files []openEntry
 		if e == nil {
 			for _, d := range entries {
-				isDir := d.IsDir()
-				if d.Type()&os.ModeSymlink != 0 {
-					if st, e := os.Stat(filepath.Join(dir, d.Name())); e == nil {
-						isDir = st.IsDir()
-					}
-				}
-				files = append(files, openEntry{d.Name(), filepath.Join(dir, d.Name()), isDir})
+				files = append(files, openEntry{d.Name, filepath.Join(dir, d.Name), d.IsDir})
 			}
 		}
 		a.post(func() {
@@ -648,13 +655,14 @@ func (a *App) openCurrentFolderFromModal(m *modal) {
 	}
 	target := base
 	if s.EditingPath {
-		target = openPath(base, s.Path)
+		target = a.resolveOpenPath(base, s.Path)
 	}
 	a.openFolderFromModal(m, target)
 }
 
 func (a *App) acceptOpen(m *modal, split bool) {
 	s := m.Open
+	ws := a.workspace()
 	if s.FolderOnly {
 		trimmed := strings.TrimSpace(m.Input)
 		target := ""
@@ -662,10 +670,10 @@ func (a *App) acceptOpen(m *modal, split bool) {
 			target = m.Visible[m.Selected].Path
 		}
 		if trimmed != "" {
-			literal := openPath(s.Dir, trimmed)
+			literal := a.resolveOpenPath(s.Dir, trimmed)
 			explicitDir := hasTrailingPathSeparator(trimmed) || trimmed == ".." || trimmed == "." || trimmed == "~"
 			if target == "" || explicitDir {
-				if st, e := os.Stat(literal); e == nil && st.IsDir() {
+				if st, e := ws.Stat(a.ctx, literal); e == nil && st.IsDir {
 					target = literal
 				} else if target == "" {
 					target = literal
@@ -691,9 +699,9 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		line, col = 0, 0
 	}
 	trimmedInput := strings.TrimSpace(m.Input)
-	literal := openPath(s.Dir, trimmedInput)
-	if st, e := os.Stat(literal); trimmedInput != "" && e == nil {
-		if st.IsDir() {
+	literal := a.resolveOpenPath(s.Dir, trimmedInput)
+	if st, e := ws.Stat(a.ctx, literal); trimmedInput != "" && e == nil {
+		if st.IsDir {
 			if split && !s.Quick && (path == "" || s.Loading || hasTrailingPathSeparator(trimmedInput)) {
 				a.openFolderFromModal(m, literal)
 				return
@@ -704,9 +712,9 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		}
 	}
 	if path == "" {
-		candidate := openPath(s.Dir, query)
-		if st, e := os.Stat(candidate); query != "" && e == nil {
-			if st.IsDir() {
+		candidate := a.resolveOpenPath(s.Dir, query)
+		if st, e := ws.Stat(a.ctx, candidate); query != "" && e == nil {
+			if st.IsDir {
 				if split && !s.Quick {
 					a.openFolderFromModal(m, candidate)
 					return
@@ -729,7 +737,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		}
 		return
 	}
-	if st, e := os.Stat(path); e == nil && st.IsDir() {
+	if st, e := ws.Stat(a.ctx, path); e == nil && st.IsDir {
 		if split && !s.Quick {
 			a.openFolderFromModal(m, path)
 			return
@@ -737,15 +745,15 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		a.enterOpenDirectory(m, path)
 		return
 	}
-	if st, e := os.Stat(filepath.Dir(path)); e != nil {
+	if st, e := ws.Stat(a.ctx, filepath.Dir(path)); e != nil {
 		m.Hint = e.Error()
 		return
-	} else if !st.IsDir() {
+	} else if !st.IsDir {
 		m.Hint = "Parent path is not a folder"
 		return
 	}
 	if s.Quick || a.readOnly {
-		if _, err := os.Stat(path); err != nil {
+		if _, err := ws.Stat(a.ctx, path); err != nil {
 			openBuffer := false
 			for _, d := range a.docs {
 				if d.Path == path {
@@ -840,14 +848,14 @@ func (a *App) submitOpenPath(m *modal) {
 	if base == "" {
 		base = s.Dir
 	}
-	dir := openPath(base, s.Path)
-	st, err := os.Stat(dir)
+	dir := a.resolveOpenPath(base, s.Path)
+	st, err := a.workspace().Stat(a.ctx, dir)
 	if err != nil {
 		m.Hint = err.Error()
 		s.EditingPath = true
 		return
 	}
-	if !st.IsDir() {
+	if !st.IsDir {
 		m.Hint = "Choose a folder for the path; use the file field to open a file"
 		s.EditingPath = true
 		return

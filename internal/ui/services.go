@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,46 +16,23 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/syntax"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 // readTree checks cancellation and the limit for every entry, including flat directories.
 func readTree(ctx context.Context, root string, expanded map[string]bool, limit int) ([]treeEntry, bool) {
-	var entries []treeEntry
-	truncated := false
-	var walk func(string, int)
-	walk = func(dir string, depth int) {
-		if ctx.Err() != nil || truncated || depth > 30 {
-			return
-		}
-		files, err := os.ReadDir(dir)
-		if err != nil || ctx.Err() != nil {
-			return
-		}
-		sort.SliceStable(files, func(i, j int) bool {
-			if files[i].IsDir() != files[j].IsDir() {
-				return files[i].IsDir()
-			}
-			return strings.ToLower(files[i].Name()) < strings.ToLower(files[j].Name())
-		})
-		for _, f := range files {
-			if ctx.Err() != nil || truncated {
-				return
-			}
-			if f.Name() == ".git" {
-				continue
-			}
-			if len(entries) >= limit {
-				truncated = true
-				return
-			}
-			path := filepath.Join(dir, f.Name())
-			entries = append(entries, treeEntry{path, f.Name(), depth, f.IsDir()})
-			if f.IsDir() && expanded[path] {
-				walk(path, depth+1)
-			}
-		}
+	return readTreeBackend(ctx, workspace.NewLocalBackend(), root, expanded, limit)
+}
+
+func readTreeBackend(ctx context.Context, ws workspace.Backend, root string, expanded map[string]bool, limit int) ([]treeEntry, bool) {
+	raw, truncated, err := ws.ReadTree(ctx, root, expanded, limit)
+	if err != nil {
+		return nil, false
 	}
-	walk(root, 0)
+	entries := make([]treeEntry, len(raw))
+	for i, e := range raw {
+		entries[i] = treeEntry{Path: e.Path, Name: e.Name, Depth: e.Depth, Dir: e.Dir}
+	}
 	return entries, truncated
 }
 func (a *App) scanTree() {
@@ -70,13 +45,14 @@ func (a *App) scanTree() {
 	a.treeCancel = cancel
 	a.treeSeq++
 	seq, root := a.treeSeq, a.root
+	ws := a.workspace()
 	expanded := map[string]bool{}
 	for p, v := range a.expanded {
 		expanded[p] = v
 	}
 	go func() {
 		defer cancel()
-		entries, truncated := readTree(ctx, root, expanded, 10000)
+		entries, truncated := readTreeBackend(ctx, ws, root, expanded, 10000)
 		if ctx.Err() != nil {
 			return
 		}
@@ -276,8 +252,9 @@ func (a *App) startLanguage(d *editor.Document) {
 	a.starting[key] = true
 	root := a.root
 	seq := a.languageSeq
+	ws := a.workspace()
 	go func() {
-		client, err := lsp.Start(a.ctx, root, server, func(diag lsp.Diagnostics) {
+		client, err := ws.StartLSP(a.ctx, root, server, func(diag lsp.Diagnostics) {
 			a.post(func() {
 				if a.root != root || a.languageSeq != seq {
 					return
@@ -556,27 +533,23 @@ func (a *App) format() {
 		version := d.Buffer.Version
 		path := d.Path
 		root := a.root
+		ws := a.workspace()
 		a.notify("Formatting…")
 		go func() {
 			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "ruff", "format", "--stdin-filename", path, "-")
-			cmd.Dir = root
-			cmd.Stdin = strings.NewReader(s)
-			var stderr strings.Builder
-			cmd.Stderr = &stderr
-			out, e := cmd.Output()
+			out, e := ws.FormatRuff(ctx, root, path, s)
 			a.post(func() {
 				if e != nil {
-					a.notify("ruff format: " + stderr.String() + e.Error())
+					a.notify(e.Error())
 					return
 				}
 				if a.view().Doc != d || d.Buffer.Version != version {
 					a.notify("Document changed; formatting ignored")
 					return
 				}
-				if string(out) != s {
-					a.apply([]text.Edit{{Start: 0, End: d.Buffer.Len(), Text: string(out)}})
+				if out != s {
+					a.apply([]text.Edit{{Start: 0, End: d.Buffer.Len(), Text: out}})
 				}
 			})
 		}()
@@ -902,7 +875,7 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 		}
 		if d == nil {
 			var e error
-			d, e = editor.Open(path)
+			d, e = editor.OpenWith(a.workspace().FileStore(), path)
 			if e != nil {
 				a.showError(e)
 				return

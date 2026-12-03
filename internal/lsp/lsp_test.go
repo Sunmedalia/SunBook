@@ -1,14 +1,19 @@
 package lsp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -602,5 +607,180 @@ func TestSyncBufferSkipsUnchangedVersions(t *testing.T) {
 	c.CloseDocument("a")
 	if len(c.synced) != 0 {
 		t.Fatal("closed document still retains its buffer")
+	}
+}
+
+func readLSPFrame(br *bufio.Reader) (map[string]any, error) {
+	contentLen := -1
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Content-Length") {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return nil, err
+			}
+			contentLen = n
+		}
+	}
+	if contentLen < 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	body := make([]byte, contentLen)
+	if _, err := io.ReadFull(br, body); err != nil {
+		return nil, err
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func formatLSPFrame(payload any) []byte {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "Content-Length: %d\r\n\r\n", len(body))
+	buf.Write(body)
+	return buf.Bytes()
+}
+
+func TestCloseWithInFlightReplyDoesNotPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		replyToShutdown bool
+	}{
+		{name: "shutdown_timeout_closes_transport", replyToShutdown: false},
+		{name: "shutdown_reply_then_close", replyToShutdown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientRW, serverRW := net.Pipe()
+			defer serverRW.Close()
+
+			pausedOnFirst := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var pauseOnce sync.Once
+			var firstIDMu sync.Mutex
+			var firstID string
+
+			prevOpts := testConnOpts
+			testConnOpts = []jsonrpc2.ConnOpt{
+				jsonrpc2.OnRecv(func(_ *jsonrpc2.Request, resp *jsonrpc2.Response) {
+					if resp == nil {
+						return
+					}
+					firstIDMu.Lock()
+					want := firstID
+					firstIDMu.Unlock()
+					if want != "" && resp.ID.IsString && resp.ID.Str == want {
+						pauseOnce.Do(func() { close(pausedOnFirst) })
+						<-releaseFirst
+					}
+				}),
+			}
+			defer func() { testConnOpts = prevOpts }()
+
+			serverErr := make(chan error, 1)
+			go func() {
+				br := bufio.NewReader(serverRW)
+				var firstReqID, secondReqID any
+				for {
+					msg, err := readLSPFrame(br)
+					if err != nil {
+						serverErr <- nil
+						return
+					}
+					method, _ := msg["method"].(string)
+					switch method {
+					case "initialize":
+						resp := formatLSPFrame(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      msg["id"],
+							"result":  map[string]any{"capabilities": map[string]any{"positionEncoding": "utf-16"}},
+						})
+						if _, err := serverRW.Write(resp); err != nil {
+							serverErr <- err
+							return
+						}
+					case "test/first":
+						firstReqID = msg["id"]
+						if s, ok := firstReqID.(string); ok {
+							firstIDMu.Lock()
+							firstID = s
+							firstIDMu.Unlock()
+						}
+					case "test/second":
+						secondReqID = msg["id"]
+						// Write both responses in a single Write so bufio.Reader buffers
+						// resp2 in memory while readMessages pauses on resp1.
+						combined := append(
+							formatLSPFrame(map[string]any{"jsonrpc": "2.0", "id": firstReqID, "result": "one"}),
+							formatLSPFrame(map[string]any{"jsonrpc": "2.0", "id": secondReqID, "result": "two"})...,
+						)
+						if _, err := serverRW.Write(combined); err != nil {
+							serverErr <- err
+							return
+						}
+					case "shutdown":
+						if tc.replyToShutdown {
+							resp := formatLSPFrame(map[string]any{"jsonrpc": "2.0", "id": msg["id"], "result": nil})
+							_, _ = serverRW.Write(resp)
+						}
+					}
+				}
+			}()
+
+			c, err := StartStream(context.Background(), t.TempDir(), config.Server{Command: "fake-lsp"}, clientRW, nil, nil, func(Diagnostics) {}, func(string) {})
+			if err != nil {
+				t.Fatalf("StartStream failed: %v", err)
+			}
+
+			c.Request(context.Background(), "test/first", nil, func(json.RawMessage, error) {})
+			c.Request(context.Background(), "test/second", nil, func(json.RawMessage, error) {})
+
+			select {
+			case <-pausedOnFirst:
+			case <-time.After(3 * time.Second):
+				close(releaseFirst)
+				t.Fatal("timed out waiting for readMessages to pause with buffered reply in flight")
+			}
+
+			// Close client while readMessages is paused on resp1 and resp2 is already
+			// buffered in jsonrpc2's bufio.Reader (pending in c.conn.pending).
+			closeDone := make(chan struct{})
+			go func() {
+				c.Close()
+				close(closeDone)
+			}()
+			select {
+			case <-closeDone:
+			case <-time.After(3 * time.Second):
+				close(releaseFirst)
+				t.Fatal("Client.Close blocked while readMessages was paused")
+			}
+
+			// Release readMessages: previously this panicked with "send on closed channel"
+			// when delivering the buffered resp2.
+			close(releaseFirst)
+
+			select {
+			case <-c.Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("client did not finish teardown after releasing readMessages")
+			}
+			_ = serverRW.Close()
+			if err := <-serverErr; err != nil {
+				t.Fatalf("mock server write error: %v", err)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"sunbook/internal/editor"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 type filePollState struct {
@@ -33,7 +34,11 @@ func (a *App) pollFiles(force bool) {
 	}
 	a.fileCheck = true
 	now := time.Now()
+	ws := a.workspace()
+	store := ws.FileStore()
 	checks := make([]fileCheckResult, 0, len(a.docs))
+	reqs := make([]workspace.DiskInspectRequest, 0, len(a.docs))
+	fullFlags := make([]bool, 0, len(a.docs))
 	for _, d := range a.docs {
 		if d.Path == "" {
 			continue
@@ -42,38 +47,58 @@ func (a *App) pollFiles(force bool) {
 		if !ok || previous.generation != d.SaveGeneration() {
 			previous = filePollState{disk: d.DiskState(), lastFull: now, generation: d.SaveGeneration()}
 		}
+		full := force || now.Sub(previous.lastFull) >= 30*time.Second
 		checks = append(checks, fileCheckResult{doc: d, snapshot: *d, buffer: d.Buffer, version: d.Buffer.Version, poll: previous})
+		reqs = append(reqs, workspace.DiskInspectRequest{Path: d.Path, Previous: previous.disk, Full: full})
+		fullFlags = append(fullFlags, full)
 	}
 	go func() {
+		var batch []workspace.DiskInspectResult
+		var batchErr error
+		if len(reqs) > 0 {
+			batch, batchErr = ws.BatchInspectDisk(a.ctx, reqs)
+		}
 		for i := range checks {
 			c := &checks[i]
-			full := force || now.Sub(c.poll.lastFull) >= 30*time.Second
-			state, err := editor.InspectDisk(c.snapshot.Path, c.poll.disk, full)
-			if full {
+			if batchErr != nil {
+				// Avoid spamming transient remote disconnect errors on periodic polls.
+				if !ws.Target().IsRemote {
+					c.err = batchErr
+				}
+				continue
+			}
+			if i >= len(batch) {
+				continue
+			}
+			res := batch[i]
+			if fullFlags[i] {
 				c.poll.lastFull = now
 			}
-			c.poll.disk = state
-			if errors.Is(err, os.ErrNotExist) {
+			c.poll.disk = res.State
+			if res.NotExist {
 				c.changed = c.snapshot.Exists
-			} else if err != nil {
-				c.err = err
+			} else if res.Conflict {
+				c.err = editor.ErrConflict
+				continue
+			} else if res.Error != "" {
+				c.err = errors.New(res.Error)
 				continue
 			} else {
-				c.changed = !c.snapshot.MatchesDisk(state)
+				c.changed = !c.snapshot.MatchesDisk(res.State)
 			}
 			if !c.changed {
 				continue
 			}
-			c.fresh, c.err = editor.Open(c.snapshot.Path)
+			c.fresh, c.err = editor.OpenWith(store, c.snapshot.Path)
 			if c.err != nil {
 				continue
 			}
 			// A second metadata check validates the reload entirely off the UI thread.
-			final, err := editor.InspectDisk(c.snapshot.Path, state, false)
+			final, err := store.InspectDisk(c.snapshot.Path, res.State, false)
 			if errors.Is(err, os.ErrNotExist) && !c.fresh.Exists {
 				continue
 			}
-			if err != nil || !state.SameMetadata(final) || !c.fresh.MatchesDisk(state) {
+			if err != nil || !res.State.SameMetadata(final) || !c.fresh.MatchesDisk(res.State) {
 				c.err = editor.ErrConflict
 			}
 		}
@@ -97,8 +122,6 @@ func (a *App) pollFiles(force bool) {
 					continue
 				}
 				if c.err != nil {
-					// Concurrent disk writers are retried next poll; don't attach a hash to
-					// metadata that may belong to another version of the file.
 					if !errors.Is(c.err, editor.ErrConflict) {
 						a.notify("External change: " + c.err.Error())
 					}
@@ -118,8 +141,6 @@ func (a *App) pollFiles(force bool) {
 				}
 				*c.doc = *c.fresh
 				c.doc.Buffer.Version = c.version + 1
-				// A fresh document starts a new storage/history lineage; don't reuse polls
-				// from the previous buffer, even when its save generation happens to match.
 				delete(a.fileStates, c.doc)
 				for _, cache := range a.viewCache {
 					if v := cache[c.doc]; v != nil {

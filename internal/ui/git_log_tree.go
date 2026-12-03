@@ -210,8 +210,9 @@ func (a *App) activateGitLogRow() {
 		key := hash + "\x00" + row.Path
 		a.gitLogCollapsed[key] = !a.gitLogCollapsed[key]
 	case "file":
+		ws := a.workspace()
 		a.readGitComparison(a.git.Root, func(ctx context.Context, root string) (gitservice.Comparison, error) {
-			return gitservice.CompareRevision(ctx, root, hash, row.File)
+			return ws.GitCompareRevision(ctx, root, hash, row.File)
 		})
 	}
 }

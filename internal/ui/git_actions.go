@@ -23,12 +23,13 @@ func (a *App) refreshGit() {
 	}
 	a.gitReading = true
 	root := a.root
+	ws := a.workspace()
 	a.gitSeq++
 	seq := a.gitSeq
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
-		status, err := gitservice.ReadStatus(ctx, root)
+		status, err := ws.GitReadStatus(ctx, root)
 		a.postQuiet(func() {
 			if seq != a.gitSeq || a.root != root || a.readOnly {
 				return
@@ -146,11 +147,12 @@ func (a *App) gitAction(stage bool) {
 	if !stage {
 		label = "Unstaging " + f.Path
 	}
+	ws := a.workspace()
 	a.mutateGit(label, func(ctx context.Context, root string) error {
 		if stage {
-			return gitservice.StageFile(ctx, root, f)
+			return ws.GitStageFile(ctx, root, f)
 		}
-		return gitservice.UnstageFile(ctx, root, f)
+		return ws.GitUnstageFile(ctx, root, f)
 	}, nil)
 }
 func (a *App) gitAllAction(stage bool) {
@@ -159,10 +161,11 @@ func (a *App) gitAllAction(stage bool) {
 		a.notify("No matching changes")
 		return
 	}
+	ws := a.workspace()
 	if stage {
-		a.mutateGit("Staging all repository changes", gitservice.StageAll, nil)
+		a.mutateGit("Staging all repository changes", ws.GitStageAll, nil)
 	} else {
-		a.mutateGit("Unstaging all files", gitservice.UnstageAll, nil)
+		a.mutateGit("Unstaging all files", ws.GitUnstageAll, nil)
 	}
 }
 func (a *App) gitStageGroup(group string) {
@@ -175,7 +178,8 @@ func (a *App) gitStageGroup(group string) {
 	if len(files) == 0 {
 		return
 	}
-	a.mutateGit(fmt.Sprintf("Staging %d files", len(files)), func(ctx context.Context, root string) error { return gitservice.StageFiles(ctx, root, files) }, nil)
+	ws := a.workspace()
+	a.mutateGit(fmt.Sprintf("Staging %d files", len(files)), func(ctx context.Context, root string) error { return ws.GitStageFiles(ctx, root, files) }, nil)
 }
 func (a *App) gitDiff(staged bool) {
 	e, ok := a.selectedGitEntry()
@@ -183,8 +187,9 @@ func (a *App) gitDiff(staged bool) {
 		return
 	}
 	f := a.git.Files[e.File]
+	ws := a.workspace()
 	a.readGitComparison(a.git.Root, func(ctx context.Context, root string) (gitservice.Comparison, error) {
-		return gitservice.Compare(ctx, root, f, staged)
+		return ws.GitCompare(ctx, root, f, staged)
 	})
 }
 func (a *App) readGitComparison(root string, read func(context.Context, string) (gitservice.Comparison, error)) {
@@ -281,7 +286,8 @@ func (a *App) commit() {
 		return
 	}
 	msg := a.gitMessage
-	a.mutateGit("Committing staged changes", func(ctx context.Context, root string) error { return gitservice.Commit(ctx, root, msg) }, func() {
+	ws := a.workspace()
+	a.mutateGit("Committing staged changes", func(ctx context.Context, root string) error { return ws.GitCommit(ctx, root, msg) }, func() {
 		if a.gitMessage == msg {
 			a.gitMessage = ""
 			a.gitMessageCursor = 0

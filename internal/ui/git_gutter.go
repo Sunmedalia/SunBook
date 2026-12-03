@@ -322,10 +322,11 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 	st.fetchSeq = seq
 
 	root := a.git.Root
+	ws := a.workspace()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel()
-		base, tracked, err := gitservice.ReadBaseContent(ctx, root, relPath)
+		base, tracked, err := ws.GitReadBaseContent(ctx, root, relPath)
 		var baseLines []string
 		if err == nil && tracked {
 			baseLines = gitservice.SplitGutterLines(base)
@@ -608,10 +609,11 @@ func (a *App) ensureGitBlame(d *editor.Document) *gitBlameDoc {
 	}
 	ux.blameDocs[d] = st
 	root := a.git.Root
+	ws := a.workspace()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
-		lines, err := gitservice.BlameFile(ctx, root, relPath)
+		lines, err := ws.GitBlameFile(ctx, root, relPath)
 		a.postQuiet(func() {
 			if a.gitUX == nil || !a.hasOpenDoc(d) {
 				return
