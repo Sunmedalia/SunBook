@@ -14,6 +14,7 @@ import (
 const (
 	darwinCtlKern       = 1
 	darwinKernProcArgs2 = 49
+	darwinSZOMB         = 5 // <sys/proc.h> SZOMB: awaiting collection by parent
 )
 
 func foregroundPGID(fd uintptr) int {
@@ -129,28 +130,28 @@ func parseDarwinProcArgs2(raw []byte) (string, []string, bool) {
 	return execPath, args, true
 }
 
-func killSessionMembers(sid int, sig syscall.Signal) {
+func listSessionMembers(sid int) []sessionMember {
 	if sid <= 0 {
-		return
+		return nil
 	}
 	kprocs, err := unix.SysctlKinfoProcSlice("kern.proc.all", 0)
 	if err != nil {
-		return
+		return nil
 	}
-	seenPGRP := map[int]bool{sid: true}
+	var members []sessionMember
 	for _, kp := range kprocs {
 		pid := int(kp.Proc.P_pid)
-		if pid <= 0 {
+		if pid <= 0 || kp.Proc.P_stat == darwinSZOMB {
 			continue
 		}
 		if s, err := unix.Getsid(pid); err != nil || s != sid {
 			continue
 		}
-		pgrp := int(kp.Eproc.Pgid)
-		if pgrp > 0 && !seenPGRP[pgrp] {
-			seenPGRP[pgrp] = true
-			_ = syscall.Kill(-pgrp, sig)
-		}
-		_ = syscall.Kill(pid, sig)
+		members = append(members, sessionMember{
+			pid:  pid,
+			ppid: int(kp.Eproc.Ppid),
+			pgrp: int(kp.Eproc.Pgid),
+		})
 	}
+	return members
 }

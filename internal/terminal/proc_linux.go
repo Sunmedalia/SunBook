@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -159,15 +158,15 @@ func readLinuxChildren(pid int) ([]int, bool) {
 	return children, readable
 }
 
-func killSessionMembers(sid int, sig syscall.Signal) {
+func listSessionMembers(sid int) []sessionMember {
 	if sid <= 0 {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return
+		return nil
 	}
-	seenPGRP := map[int]bool{sid: true}
+	var members []sessionMember
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -180,14 +179,15 @@ func killSessionMembers(sid int, sig syscall.Signal) {
 		if err != nil {
 			continue
 		}
-		_, pgrp, session, ok := parseLinuxStatIDs(statData)
-		if !ok || session != sid {
+		state, ppid, pgrp, session, ok := parseLinuxStatSession(statData)
+		if !ok || session != sid || state == 'Z' || state == 'X' || state == 'x' {
 			continue
 		}
-		if pgrp > 0 && !seenPGRP[pgrp] {
-			seenPGRP[pgrp] = true
-			_ = syscall.Kill(-pgrp, sig)
-		}
-		_ = syscall.Kill(pid, sig)
+		members = append(members, sessionMember{
+			pid:  pid,
+			ppid: ppid,
+			pgrp: pgrp,
+		})
 	}
+	return members
 }

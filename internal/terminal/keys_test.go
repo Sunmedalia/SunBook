@@ -2,9 +2,13 @@ package terminal
 
 import (
 	"encoding/base64"
+	"errors"
 	"image/color"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -227,5 +231,134 @@ func TestSessionCoalescedOutputBackpressureAndAsyncClose(t *testing.T) {
 	case <-exited:
 	case <-time.After(2 * time.Second):
 		t.Fatal("exited callback did not fire after SIGKILL")
+	}
+}
+
+func TestSessionCloseKillsSIGHUPIgnoringBackgroundChildAfterShellExits(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "bg.pid")
+	markerFile := filepath.Join(dir, "marker.txt")
+
+	ready := make(chan struct{}, 16)
+	exited := make(chan ExitInfo, 1)
+	s, err := StartWithOptions(StartOptions{
+		Shell:  "/bin/sh",
+		Dir:    dir,
+		Width:  80,
+		Height: 12,
+		OnDataReady: func() {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		},
+		OnExited: func(info ExitInfo) { exited <- info },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Launch a SIGHUP-ignoring background child with stdio detached while leaving
+	// the interactive shell itself sensitive to SIGHUP so cmd.Wait() returns first.
+	cmd := "sh -c 'trap \"\" HUP; echo $$ > \"$1\"; sleep 1; echo LEAKED > \"$2\"' _ bg.pid marker.txt </dev/null >/dev/null 2>&1 &\n" +
+		"while [ ! -s bg.pid ]; do sleep 0.02; done; printf 'BG_%s\\n' READY\n"
+	s.Paste(cmd)
+
+	var all strings.Builder
+	deadline := time.After(4 * time.Second)
+	for !strings.Contains(all.String(), "BG_READY") {
+		select {
+		case <-ready:
+			for {
+				chunk, more := s.DrainOutput(8192)
+				if len(chunk) > 0 {
+					s.Feed(chunk)
+					all.Write(chunk)
+				}
+				if !more {
+					break
+				}
+			}
+		case <-deadline:
+			s.Close()
+			t.Fatalf("timed out waiting for background child startup; output=%q", all.String())
+		}
+	}
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		s.Close()
+		t.Fatalf("failed reading bg.pid: %v", err)
+	}
+	bgPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || bgPID <= 0 {
+		s.Close()
+		t.Fatalf("invalid bg.pid %q: %v", string(pidBytes), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(bgPID, syscall.SIGKILL)
+	})
+	if s.cmd != nil && s.cmd.Process != nil && bgPID == s.cmd.Process.Pid {
+		s.Close()
+		t.Fatalf("background child PID %d unexpectedly matches shell PID", bgPID)
+	}
+	if err := syscall.Kill(bgPID, 0); err != nil {
+		s.Close()
+		t.Fatalf("background child %d is not running before CloseAsync: %v", bgPID, err)
+	}
+
+	start := time.Now()
+	reaped := s.CloseAsync()
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("CloseAsync blocked for %v", elapsed)
+	}
+
+	// Shell exit notification must still fire promptly when the shell honors SIGHUP.
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shell exit callback did not fire")
+	}
+
+	// Reap completion must wait until lingering session descendants are terminated too.
+	select {
+	case <-reaped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background reaper did not finish")
+	}
+	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+		t.Fatalf("reaped finished too early (%v); SIGHUP-ignoring background child should require SIGKILL escalation", elapsed)
+	}
+
+	if err := syscall.Kill(bgPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("background child %d still alive after CloseAsync reaped (kill(0)=%v)", bgPID, err)
+	}
+
+	// Wait past the child's original 1s sleep window to prove it did not survive and write the marker.
+	if rem := time.Until(start.Add(1300 * time.Millisecond)); rem > 0 {
+		time.Sleep(rem)
+	}
+	if data, err := os.ReadFile(markerFile); err == nil {
+		t.Fatalf("background child survived CloseAsync and wrote marker: %q", string(data))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected error checking marker file: %v", err)
+	}
+}
+
+func TestOrderSessionMembersParentsFirstAndLinuxStatSession(t *testing.T) {
+	members := []sessionMember{
+		{pid: 300, ppid: 200, pgrp: 300}, // grandchild
+		{pid: 200, ppid: 100, pgrp: 200}, // child
+		{pid: 100, ppid: 1, pgrp: 100},   // root in session
+	}
+	ordered := orderSessionMembersParentsFirst(members)
+	if len(ordered) != 3 || ordered[0].pid != 100 || ordered[1].pid != 200 || ordered[2].pid != 300 {
+		t.Fatalf("expected parent-before-child order [100 200 300], got %+v", ordered)
+	}
+
+	stat := []byte("4242 (my (weird) proc) Z 1 4240 4200 0 -1 4194304")
+	state, ppid, pgrp, sid, ok := parseLinuxStatSession(stat)
+	if !ok || state != 'Z' || ppid != 1 || pgrp != 4240 || sid != 4200 {
+		t.Fatalf("parseLinuxStatSession unexpected result: state=%q ppid=%d pgrp=%d sid=%d ok=%v", state, ppid, pgrp, sid, ok)
 	}
 }

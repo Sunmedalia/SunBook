@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -125,6 +126,8 @@ type Session struct {
 	fdMu            sync.RWMutex
 	fdClosed        bool
 	closeFGPGID     int
+	closeStart      time.Time
+	closeAlive      bool
 	outMu           sync.Mutex
 	outCond         *sync.Cond
 	outBuf          []byte
@@ -800,9 +803,11 @@ func (s *Session) detachIO() {
 			s.closeFGPGID = fgPGID
 			s.fdMu.Unlock()
 
+			s.closeStart = time.Now()
 			select {
 			case <-s.done:
 			default:
+				s.closeAlive = true
 				if shellPID > 0 {
 					_ = syscall.Kill(-shellPID, syscall.SIGHUP)
 				}
@@ -830,6 +835,73 @@ func (s *Session) detachIO() {
 	})
 }
 
+type sessionMember struct {
+	pid  int
+	ppid int
+	pgrp int
+}
+
+func hasSessionMembers(sid int) bool {
+	return len(listSessionMembers(sid)) > 0
+}
+
+func orderSessionMembersParentsFirst(members []sessionMember) []sessionMember {
+	if len(members) <= 1 {
+		return members
+	}
+	byPID := make(map[int]sessionMember, len(members))
+	for _, m := range members {
+		byPID[m.pid] = m
+	}
+	depth := func(pid int) int {
+		d := 0
+		cur := pid
+		for d < len(members) {
+			m, ok := byPID[cur]
+			if !ok || m.ppid <= 0 || m.ppid == cur {
+				break
+			}
+			if _, parentInSession := byPID[m.ppid]; !parentInSession {
+				break
+			}
+			cur = m.ppid
+			d++
+		}
+		return d
+	}
+	ordered := append([]sessionMember(nil), members...)
+	sort.Slice(ordered, func(i, j int) bool {
+		di, dj := depth(ordered[i].pid), depth(ordered[j].pid)
+		if di != dj {
+			return di < dj
+		}
+		return ordered[i].pid < ordered[j].pid
+	})
+	return ordered
+}
+
+// signalSessionMembers delivers sig to every live non-zombie process in POSIX
+// session sid (signaling process groups first in parent-before-child order so a
+// parent shell cannot react to a child dying before being signaled itself).
+// Reports whether any live members were found.
+func signalSessionMembers(sid int, sig syscall.Signal) bool {
+	members := orderSessionMembersParentsFirst(listSessionMembers(sid))
+	if len(members) == 0 {
+		return false
+	}
+	seenPGRP := make(map[int]bool, len(members))
+	for _, m := range members {
+		if m.pgrp > 0 && !seenPGRP[m.pgrp] {
+			seenPGRP[m.pgrp] = true
+			_ = syscall.Kill(-m.pgrp, sig)
+		}
+	}
+	for _, m := range members {
+		_ = syscall.Kill(m.pid, sig)
+	}
+	return true
+}
+
 func (s *Session) reapProcess() {
 	s.reapOnce.Do(func() {
 		defer close(s.reapDone)
@@ -840,26 +912,96 @@ func (s *Session) reapProcess() {
 			}
 			return
 		}
-		select {
-		case <-s.done:
-			return
-		case <-time.After(500 * time.Millisecond):
+		shellPID := 0
+		if s.cmd != nil && s.cmd.Process != nil {
+			shellPID = s.cmd.Process.Pid
+		}
+		if shellPID <= 0 || !s.closeAlive {
 			select {
 			case <-s.done:
-				return
-			default:
+			case <-time.After(time.Second):
 			}
-			if s.cmd != nil && s.cmd.Process != nil && s.cmd.Process.Pid > 0 {
-				shellPID := s.cmd.Process.Pid
+			return
+		}
+
+		// Deliver SIGHUP to any remaining background process groups in this
+		// session as well (detachIO already signaled -shellPID and -fgPGID).
+		signalSessionMembers(shellPID, syscall.SIGHUP)
+
+		graceDeadline := s.closeStart.Add(500 * time.Millisecond)
+		shellExited := false
+		select {
+		case <-s.done:
+			shellExited = true
+		default:
+		}
+
+		// Wait up to the SIGHUP grace period for both the shell (s.done) and all
+		// session descendants to exit cleanly. Shell exit notification alone does
+		// not finish cleanup if background processes remain in the session.
+		for {
+			if !shellExited {
+				remaining := time.Until(graceDeadline)
+				if remaining <= 0 {
+					break
+				}
+				timer := time.NewTimer(remaining)
+				select {
+				case <-s.done:
+					timer.Stop()
+					shellExited = true
+				case <-timer.C:
+				}
+				if !shellExited {
+					break
+				}
+			}
+			if !hasSessionMembers(shellPID) {
+				return
+			}
+			remaining := time.Until(graceDeadline)
+			if remaining <= 0 {
+				break
+			}
+			time.Sleep(min(25*time.Millisecond, remaining))
+		}
+
+		// Grace period expired with either the shell or session descendants still
+		// alive: escalate to SIGKILL and wait until the entire session is gone.
+		killDeadline := time.Now().Add(time.Second)
+		for {
+			if !shellExited {
+				select {
+				case <-s.done:
+					shellExited = true
+				default:
+				}
+			}
+			if !shellExited {
 				_ = syscall.Kill(-shellPID, syscall.SIGKILL)
 				if s.closeFGPGID > 0 && s.closeFGPGID != shellPID {
 					_ = syscall.Kill(-s.closeFGPGID, syscall.SIGKILL)
 				}
-				killSessionMembers(shellPID, syscall.SIGKILL)
 			}
-			select {
-			case <-s.done:
-			case <-time.After(time.Second):
+			alive := signalSessionMembers(shellPID, syscall.SIGKILL)
+			if shellExited && !alive {
+				return
+			}
+			remaining := time.Until(killDeadline)
+			if remaining <= 0 {
+				return
+			}
+			step := min(20*time.Millisecond, remaining)
+			if !shellExited {
+				timer := time.NewTimer(step)
+				select {
+				case <-s.done:
+					timer.Stop()
+					shellExited = true
+				case <-timer.C:
+				}
+			} else {
+				time.Sleep(step)
 			}
 		}
 	})
