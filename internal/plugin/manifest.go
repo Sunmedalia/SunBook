@@ -126,16 +126,16 @@ type Command struct {
 	Toolbar      *ToolbarAction `json:"toolbar,omitempty"`
 }
 type Manifest struct {
-	Schema              string          `json:"$schema,omitempty"`
-	ID                  string          `json:"id"`
-	Name                string          `json:"name"`
-	Version             string          `json:"version"`
-	APIVersion          int             `json:"apiVersion"`
-	Description         string          `json:"description,omitempty"`
-	Runtime             string          `json:"runtime,omitempty"`
-	Module              string          `json:"module,omitempty"`
-	Command             []string        `json:"command,omitempty"`
-	Permissions         []string        `json:"permissions"`
+	Schema              string                  `json:"$schema,omitempty"`
+	ID                  string                  `json:"id"`
+	Name                string                  `json:"name"`
+	Version             string                  `json:"version"`
+	APIVersion          int                     `json:"apiVersion"`
+	Description         string                  `json:"description,omitempty"`
+	Runtime             string                  `json:"runtime,omitempty"`
+	Module              string                  `json:"module,omitempty"`
+	Command             []string                `json:"command,omitempty"`
+	Permissions         []string                `json:"permissions"`
 	Commands            []Command               `json:"commands"`
 	StatusBar           []StatusBarItem         `json:"statusBar,omitempty"`
 	InlineCompletion    *InlineCompletionConfig `json:"inlineCompletion,omitempty"`

@@ -71,15 +71,15 @@ func (s *inlineCompletionState) currentText() string {
 }
 
 type inlineCompletionPending struct {
-	PluginID   string
-	Command    string
-	Doc        *editor.Document
-	Version    int
-	Head       int
-	RequestID  uint64
-	Context    plugin.InlineCompletionContext
-	StartedAt  time.Time
-	Manual     bool
+	PluginID  string
+	Command   string
+	Doc       *editor.Document
+	Version   int
+	Head      int
+	RequestID uint64
+	Context   plugin.InlineCompletionContext
+	StartedAt time.Time
+	Manual    bool
 }
 
 func (a *App) inlineCompletionActive() bool {
@@ -777,8 +777,13 @@ func (a *App) chooseInlineCompletionProvider() {
 	}
 	items := make([]item, 0, len(providers)+1)
 	items = append(items, item{
-		Label:  "Auto (first ready provider)",
-		Detail: func() string { if a.cfg.InlineCompletionPlugin == "" { return "active" }; return "" }(),
+		Label: "Auto (first ready provider)",
+		Detail: func() string {
+			if a.cfg.InlineCompletionPlugin == "" {
+				return "active"
+			}
+			return ""
+		}(),
 		Action: func() {
 			a.cfg.InlineCompletionPlugin = ""
 			if a.cfg.FilePath != "" {
