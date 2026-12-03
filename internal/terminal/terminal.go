@@ -63,12 +63,24 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// Backend abstracts the underlying PTY stream so local PTYs and remote SSH
+// server PTYs share the exact same VT emulator and UI session behavior.
+type Backend interface {
+	io.ReadWriteCloser
+	Resize(w, h int) error
+	Wait() error
+	// Inspect returns foreground process metadata for remote backends; local
+	// backends return ok=false and use the local OS process table instead.
+	Inspect(shell string) (Inspection, bool)
+}
+
 // Session owns the PTY and emulator. The UI applies output through Feed, so
 // rendering and emulator mutations are serialized on the UI event loop.
 type Session struct {
 	VT             *vt.Emulator
 	file           *os.File
 	cmd            *exec.Cmd
+	backend        Backend
 	done           chan struct{}
 	inputDone      chan struct{}
 	sendCh         chan inputJob
@@ -100,10 +112,26 @@ func Start(shell, dir string, w, h int, output func([]byte), exited func(error))
 	if err != nil {
 		return nil, err
 	}
+	return startSession(f, cmd, nil, w, h, output, exited), nil
+}
+
+// StartBackend attaches a Session to a custom PTY Backend (such as a remote
+// PTY multiplexed over SSH).
+func StartBackend(b Backend, w, h int, output func([]byte), exited func(error)) (*Session, error) {
+	if b == nil {
+		return nil, errors.New("terminal backend is nil")
+	}
+	return startSession(nil, nil, b, w, h, output, exited), nil
+}
+
+func startSession(f *os.File, cmd *exec.Cmd, backend Backend, w, h int, output func([]byte), exited func(error)) *Session {
+	w = max(1, w)
+	h = max(1, h)
 	s := &Session{
 		VT:         vt.NewEmulator(w, h),
 		file:       f,
 		cmd:        cmd,
+		backend:    backend,
 		done:       make(chan struct{}),
 		inputDone:  make(chan struct{}),
 		sendCh:     make(chan inputJob, 32),
@@ -132,14 +160,18 @@ func Start(shell, dir string, w, h int, output func([]byte), exited func(error))
 		AltScreen:   func(enabled bool) { s.AltScreen = enabled },
 		Title:       func(title string) { s.Title = sanitizeTitle(title) },
 	})
-	writer := lockedWriter{mu: &s.writeMu, w: f}
+	var rw io.ReadWriter = f
+	if backend != nil {
+		rw = backend
+	}
+	writer := lockedWriter{mu: &s.writeMu, w: rw}
 	// Replies, key encodings and bracketed paste are emitted by the VT through Read.
 	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
 	go s.runSendLoop(writer)
 	go func() {
 		buf := make([]byte, 32768)
 		for {
-			n, e := f.Read(buf)
+			n, e := rw.Read(buf)
 			if n > 0 {
 				output(append([]byte(nil), buf[:n]...))
 			}
@@ -147,11 +179,16 @@ func Start(shell, dir string, w, h int, output func([]byte), exited func(error))
 				break
 			}
 		}
-		err := cmd.Wait()
+		var err error
+		if backend != nil {
+			err = backend.Wait()
+		} else if cmd != nil {
+			err = cmd.Wait()
+		}
 		close(s.done)
 		exited(err)
 	}()
-	return s, nil
+	return s
 }
 
 func (s *Session) runSendLoop(w io.Writer) {
@@ -301,16 +338,27 @@ func (s *Session) Resize(w, h int) error {
 	s.Width = w
 	s.Height = h
 	s.VT.Resize(w, h)
+	if s.backend != nil {
+		return s.backend.Resize(w, h)
+	}
 	return pty.Setsize(s.file, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 }
 func (s *Session) Close() {
 	s.once.Do(func() {
 		close(s.sendStop)
-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
-		s.fdMu.Lock()
-		s.fdClosed = true
-		_ = s.file.Close()
-		s.fdMu.Unlock()
+		if s.backend != nil {
+			_ = s.backend.Close()
+		} else {
+			if s.cmd != nil && s.cmd.Process != nil {
+				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+			}
+			s.fdMu.Lock()
+			s.fdClosed = true
+			if s.file != nil {
+				_ = s.file.Close()
+			}
+			s.fdMu.Unlock()
+		}
 		// Close the pipe before the emulator: vt.Read checks its closed flag
 		// without synchronization, so no reader may remain during vt.Close.
 		if pipe, ok := s.VT.InputPipe().(io.Closer); ok {
@@ -319,10 +367,19 @@ func (s *Session) Close() {
 		<-s.inputDone
 		<-s.sendDone
 		_ = s.VT.Close()
+		if s.backend != nil {
+			select {
+			case <-s.done:
+			case <-time.After(time.Second):
+			}
+			return
+		}
 		select {
 		case <-s.done:
 		case <-time.After(500 * time.Millisecond):
-			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+			if s.cmd != nil && s.cmd.Process != nil {
+				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+			}
 			select {
 			case <-s.done:
 			case <-time.After(time.Second):

@@ -360,7 +360,7 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 	if err := a.openFile(filePath, false); err != nil {
 		t.Fatal(err)
 	}
-	for _, iconMode := range []string{"nerd", "unicode"} {
+	for _, iconMode := range []string{"auto", "nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = iconMode
 		for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
 			preset, ok := config.FindTheme(themeName)

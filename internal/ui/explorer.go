@@ -2,57 +2,19 @@ package ui
 
 import (
 	"context"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/search"
 	"sunbook/internal/text"
 )
 
 // File indexing is lazy and independent of expanded directories. Filtering must
 // find a file even if none of its ancestor directories have been expanded.
 func workspaceFiles(ctx context.Context, root string) ([]string, error) {
-	out, err := exec.CommandContext(ctx, "rg", "--no-config", "--files", "--null", "--hidden", "-g", "!.git", root).Output()
-	// Exit 1 means no visible files, not failure; falling back would leak ignored files.
-	exit, noFiles := err.(*exec.ExitError)
-	if err == nil || (noFiles && exit.ExitCode() == 1) {
-		var paths []string
-		for _, p := range strings.Split(string(out), "\x00") {
-			if p != "" {
-				paths = append(paths, p)
-			}
-		}
-		return paths, nil
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	var paths []string
-	err = filepath.WalkDir(root, func(path string, d os.DirEntry, e error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if e != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if path != root && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Type().IsRegular() || d.Type()&os.ModeSymlink != 0 {
-			paths = append(paths, path)
-		}
-		if len(paths) >= 20000 {
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return paths, err
+	return search.ListFiles(ctx, root)
 }
 func (a *App) focusTreeFilter() {
 	a.showSidebar("Explorer")
@@ -141,9 +103,10 @@ func (a *App) loadTreeIndex() {
 	a.treeIndexSeq++
 	seq := a.treeIndexSeq
 	root := a.root
+	ws := a.workspace()
 	go func() {
 		defer cancel()
-		files, err := workspaceFiles(ctx, root)
+		files, err := ws.ListFiles(ctx, root)
 		sort.Strings(files)
 		index := newFileIndex(root, files)
 		a.post(func() {

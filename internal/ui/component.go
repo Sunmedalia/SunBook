@@ -149,6 +149,10 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			a.scrollFontPreview(m, wheel)
 			return true
 		}
+		if m.IconPreview != nil && m.IconPreview.Rect.contains(x, y) {
+			a.scrollIconPreview(m, wheel)
+			return true
+		}
 		if m.ThemePreview != nil && m.ThemePreview.Rect.contains(x, y) {
 			a.scrollThemePreview(m, wheel)
 			return true
@@ -164,6 +168,7 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
+				resetIconPreviewScroll(m)
 				a.syncThemePreview(m)
 			}
 		} else {

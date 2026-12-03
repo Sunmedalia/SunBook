@@ -43,10 +43,11 @@ type TerminalInfo struct {
 	AltScreen      bool   `json:"altScreen,omitempty"`
 }
 type Invocation struct {
-	Command   string         `json:"command"`
-	Settings  map[string]any `json:"settings,omitempty"`
-	Document  *Document      `json:"document,omitempty"`
-	Terminals []TerminalInfo `json:"terminals,omitempty"`
+	Command       string         `json:"command"`
+	Settings      map[string]any `json:"settings,omitempty"`
+	Document      *Document      `json:"document,omitempty"`
+	Terminals     []TerminalInfo `json:"terminals,omitempty"`
+	statusBarPoll bool
 }
 type Edit struct {
 	Start int    `json:"start"`
@@ -98,14 +99,45 @@ func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type StatusBarResult struct {
+	Text            string `json:"text"`
+	ShortText       string `json:"shortText,omitempty"`
+	Tooltip         string `json:"tooltip,omitempty"`
+	Tone            string `json:"tone,omitempty"`
+	IntervalSeconds int    `json:"intervalSeconds,omitempty"`
+}
+
+func (s *StatusBarResult) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		Text            *string `json:"text"`
+		ShortText       string  `json:"shortText"`
+		Tooltip         string  `json:"tooltip"`
+		Tone            string  `json:"tone"`
+		IntervalSeconds int     `json:"intervalSeconds"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if fields.Text == nil {
+		return errors.New("statusBar result requires text")
+	}
+	s.Text = *fields.Text
+	s.ShortText = fields.ShortText
+	s.Tooltip = fields.Tooltip
+	s.Tone = fields.Tone
+	s.IntervalSeconds = fields.IntervalSeconds
+	return nil
+}
+
 type Result struct {
-	Pending  bool            `json:"pending,omitempty"`
-	Title    string          `json:"title,omitempty"`
-	Message  string          `json:"message,omitempty"`
-	Body     string          `json:"body,omitempty"`
-	Edits    []Edit          `json:"edits,omitempty"`
-	Preview  *Preview        `json:"preview,omitempty"`
-	Terminal *TerminalAction `json:"terminal,omitempty"`
+	Pending   bool             `json:"pending,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Message   string           `json:"message,omitempty"`
+	Body      string           `json:"body,omitempty"`
+	Edits     []Edit           `json:"edits,omitempty"`
+	Preview   *Preview         `json:"preview,omitempty"`
+	Terminal  *TerminalAction  `json:"terminal,omitempty"`
+	StatusBar *StatusBarResult `json:"statusBar,omitempty"`
 }
 type Preview struct {
 	Kind string `json:"kind"`

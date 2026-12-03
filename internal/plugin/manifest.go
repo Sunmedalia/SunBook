@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -31,6 +32,26 @@ type ToolbarAction struct {
 	Icon     string `json:"icon,omitempty"`
 }
 
+type StatusBarItem struct {
+	ID              string `json:"id"`
+	Command         string `json:"command"`
+	OnClick         string `json:"onClick,omitempty"`
+	IntervalSeconds int    `json:"intervalSeconds,omitempty"`
+	Placeholder     string `json:"placeholder,omitempty"`
+	Priority        int    `json:"priority,omitempty"`
+}
+
+func (s StatusBarItem) EffectiveInterval() time.Duration {
+	secs := s.IntervalSeconds
+	if secs <= 0 {
+		secs = 2
+	}
+	if secs > 300 {
+		secs = 300
+	}
+	return time.Duration(secs) * time.Second
+}
+
 type Command struct {
 	ID           string         `json:"id"`
 	Title        string         `json:"title"`
@@ -38,22 +59,35 @@ type Command struct {
 	Toolbar      *ToolbarAction `json:"toolbar,omitempty"`
 }
 type Manifest struct {
-	Schema              string    `json:"$schema,omitempty"`
-	ID                  string    `json:"id"`
-	Name                string    `json:"name"`
-	Version             string    `json:"version"`
-	APIVersion          int       `json:"apiVersion"`
-	Description         string    `json:"description,omitempty"`
-	Runtime             string    `json:"runtime,omitempty"`
-	Module              string    `json:"module,omitempty"`
-	Command             []string  `json:"command,omitempty"`
-	Permissions         []string  `json:"permissions"`
-	Commands            []Command `json:"commands"`
-	Settings            []Setting `json:"settings,omitempty"`
-	SettingsTestCommand string    `json:"settingsTestCommand,omitempty"`
+	Schema              string          `json:"$schema,omitempty"`
+	ID                  string          `json:"id"`
+	Name                string          `json:"name"`
+	Version             string          `json:"version"`
+	APIVersion          int             `json:"apiVersion"`
+	Description         string          `json:"description,omitempty"`
+	Runtime             string          `json:"runtime,omitempty"`
+	Module              string          `json:"module,omitempty"`
+	Command             []string        `json:"command,omitempty"`
+	Permissions         []string        `json:"permissions"`
+	Commands            []Command       `json:"commands"`
+	StatusBar           []StatusBarItem `json:"statusBar,omitempty"`
+	Settings            []Setting       `json:"settings,omitempty"`
+	SettingsTestCommand string          `json:"settingsTestCommand,omitempty"`
 }
 
 func (m Manifest) IsWasm() bool { return m.Runtime == "wasm" }
+
+func (m Manifest) IsStatusBarCommand(command string) bool {
+	if command == "" {
+		return false
+	}
+	for _, sb := range m.StatusBar {
+		if sb.Command == command {
+			return true
+		}
+	}
+	return false
+}
 
 type Preference struct {
 	Enabled     bool   `json:"enabled"`
@@ -195,8 +229,60 @@ func ReadManifest(dir string) (Entry, error) {
 	if err = m.validateSettings(); err != nil {
 		return entry, err
 	}
+	if err = m.validateStatusBar(seen); err != nil {
+		return entry, err
+	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func (m Manifest) validateStatusBar(declaredCommands map[string]bool) error {
+	if len(m.StatusBar) > 2 {
+		return errors.New("declare at most 2 status bar items")
+	}
+	seenIDs := map[string]bool{}
+	for _, sb := range m.StatusBar {
+		if !identifier.MatchString(sb.ID) || seenIDs[sb.ID] {
+			return errors.New("invalid or duplicate status bar item id")
+		}
+		seenIDs[sb.ID] = true
+		if !declaredCommands[sb.Command] {
+			return fmt.Errorf("status bar item %q references undeclared command %q", sb.ID, sb.Command)
+		}
+		if m.IsSettingsTest(sb.Command) {
+			return errors.New("status bar command cannot reference a settings test command")
+		}
+		if sb.OnClick != "" {
+			if !declaredCommands[sb.OnClick] {
+				return fmt.Errorf("status bar item %q onClick references undeclared command %q", sb.ID, sb.OnClick)
+			}
+			if m.IsSettingsTest(sb.OnClick) {
+				return errors.New("status bar onClick cannot reference a settings test command")
+			}
+		}
+		if sb.IntervalSeconds < 0 || sb.IntervalSeconds > 300 {
+			return errors.New("status bar intervalSeconds must be between 1 and 300")
+		}
+		if sb.Priority < -100 || sb.Priority > 100 {
+			return errors.New("status bar priority must be between -100 and 100")
+		}
+		if sb.Placeholder != "" && !validStatusBarText(sb.Placeholder, 120, 40) {
+			return errors.New("invalid status bar placeholder text")
+		}
+	}
+	return nil
+}
+
+func validStatusBarText(s string, maxBytes, maxWidth int) bool {
+	if len(s) > maxBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return uniseg.StringWidth(s) <= maxWidth
 }
 
 func validToolbarLabel(s string) bool {

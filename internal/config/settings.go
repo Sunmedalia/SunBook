@@ -9,11 +9,11 @@ import (
 )
 
 func SaveIcons(path, files, activity string) error {
-	if files != "classic" && files != "expressive" {
-		return fmt.Errorf("fileIcons must be classic or expressive")
+	if !ValidFileIconMode(files) {
+		return fmt.Errorf("fileIcons must be auto, nerd, expressive, or classic")
 	}
-	if activity != "nerd" && activity != "unicode" {
-		return fmt.Errorf("activityIcons must be nerd or unicode")
+	if !ValidActivityIconMode(activity) {
+		return fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
 	}
 	return saveSettings(path, map[string]any{"fileIcons": files, "activityIcons": activity})
 }

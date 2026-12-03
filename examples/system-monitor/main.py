@@ -1,0 +1,432 @@
+"""System Monitor plugin for SunBook API v1 (statusbar.v1 + preview.markdown.static)."""
+
+import time
+
+from metrics import MetricsCollector, format_bytes, render_bar
+from sunbook_plugin import Plugin, PluginError
+
+
+def parse_settings(values=None):
+    values = values or {}
+    refresh = values.get("refresh-interval", 2)
+    if type(refresh) is not int or not 1 <= refresh <= 60:
+        raise PluginError("refresh-interval must be an integer between 1 and 60")
+
+    warn = values.get("warn-threshold", 75)
+    if type(warn) is not int or not 10 <= warn <= 99:
+        raise PluginError("warn-threshold must be an integer between 10 and 99")
+
+    crit = values.get("crit-threshold", 90)
+    if type(crit) is not int or not 15 <= crit <= 100:
+        raise PluginError("crit-threshold must be an integer between 15 and 100")
+    if crit < warn:
+        crit = warn
+
+    live_duration = values.get("live-duration", 60)
+    if type(live_duration) is not int or not 10 <= live_duration <= 110:
+        raise PluginError("live-duration must be an integer between 10 and 110")
+
+    raw_paths = values.get("disk-paths", "")
+    if not isinstance(raw_paths, str):
+        raise PluginError("disk-paths must be a comma-separated string")
+    disk_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+
+    show_per_core = str(values.get("show-per-core", "yes")).strip().lower()
+    if show_per_core not in ("yes", "no"):
+        raise PluginError("show-per-core must be 'yes' or 'no'")
+
+    status_format = str(values.get("status-format", "full")).strip().lower()
+    if status_format not in ("full", "compact", "cpu-mem"):
+        raise PluginError("status-format must be 'full', 'compact', or 'cpu-mem'")
+
+    return {
+        "refreshInterval": refresh,
+        "diskPaths": disk_paths,
+        "showPerCore": show_per_core == "yes",
+        "warnThreshold": warn,
+        "critThreshold": crit,
+        "statusFormat": status_format,
+        "liveDuration": live_duration,
+    }
+
+
+def _primary_disk(snapshot):
+    for disk in snapshot.get("disks", []):
+        if disk.get("percent") is not None:
+            return disk
+    return None
+
+
+def _fmt_pct(value, decimals=0):
+    if value is None:
+        return "N/A"
+    return f"{value:.{decimals}f}%"
+
+
+def _status_level(percent, cfg):
+    if percent is None:
+        return "N/A"
+    if percent >= cfg["critThreshold"]:
+        return "HIGH"
+    if percent >= cfg["warnThreshold"]:
+        return "WARN"
+    return "OK"
+
+
+def _compute_tone(percentages, cfg):
+    valid = [p for p in percentages if p is not None]
+    if not valid:
+        return "muted"
+    peak = max(valid)
+    if peak >= cfg["critThreshold"]:
+        return "danger"
+    if peak >= cfg["warnThreshold"]:
+        return "warning"
+    return "normal"
+
+
+def _truncate_utf8(text, max_bytes):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix = "…"
+    limit = max_bytes - len(suffix.encode("utf-8"))
+    out = raw[:limit].decode("utf-8", "ignore").rstrip()
+    return out + suffix
+
+
+def build_status_bar(snapshot, cfg):
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    disk = _primary_disk(snapshot)
+
+    cpu_pct = cpu.get("percent")
+    mem_pct = mem.get("percent")
+    disk_pct = disk.get("percent") if disk else None
+
+    c_str = _fmt_pct(cpu_pct, 0)
+    m_str = _fmt_pct(mem_pct, 0)
+    d_str = _fmt_pct(disk_pct, 0)
+
+    fmt = cfg["statusFormat"]
+    if fmt == "compact":
+        text = f"C:{c_str} M:{m_str} D:{d_str}"
+        short_text = f"C:{c_str} M:{m_str}"
+    elif fmt == "cpu-mem":
+        text = f"CPU {c_str} · MEM {m_str}"
+        short_text = f"C:{c_str} M:{m_str}"
+    else:
+        text = f"CPU {c_str} · MEM {m_str} · DISK {d_str}"
+        short_text = f"C:{c_str} M:{m_str} D:{d_str}"
+
+    relevant = [cpu_pct, mem_pct]
+    if fmt != "cpu-mem":
+        relevant.append(disk_pct)
+    tone = _compute_tone(relevant, cfg)
+
+    tip_parts = [f"CPU {_fmt_pct(cpu_pct, 1)}"]
+    if cpu.get("loadAvg"):
+        tip_parts[-1] += f" (load {cpu['loadAvg'][0]:.2f})"
+    if mem.get("totalBytes"):
+        tip_parts.append(f"Mem {format_bytes(mem['usedBytes'])}/{format_bytes(mem['totalBytes'])} ({_fmt_pct(mem_pct, 1)})")
+    else:
+        tip_parts.append(f"Mem {_fmt_pct(mem_pct, 1)}")
+    if disk:
+        tip_parts.append(f"Disk {disk['path']} {format_bytes(disk['usedBytes'])}/{format_bytes(disk['totalBytes'])} ({_fmt_pct(disk_pct, 1)})")
+    tip_parts.append("Click for dashboard")
+    tooltip = _truncate_utf8(" · ".join(tip_parts), 196)
+
+    return {
+        "text": text,
+        "shortText": short_text,
+        "tooltip": tooltip,
+        "tone": tone,
+        "intervalSeconds": cfg["refreshInterval"],
+    }
+
+
+def render_dashboard_markdown(snapshot, cfg, live_note=""):
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    disks = snapshot.get("disks", [])
+    primary = _primary_disk(snapshot)
+
+    lines = [
+        "# System Monitor",
+        "",
+        f"Updated: `{snapshot['timestamp']}` · Host: `{snapshot['platform']}`",
+    ]
+    if live_note:
+        lines.extend(["", f"> {live_note}"])
+
+    lines.extend([
+        "",
+        "## Overview",
+        "",
+        "| Metric | Usage | Detail |",
+        "| --- | ---: | --- |",
+    ])
+
+    cpu_detail = f"{cpu.get('logicalCores', '?')}L"
+    if cpu.get("physicalCores"):
+        cpu_detail = f"{cpu['physicalCores']}P/{cpu['logicalCores']}L"
+    if cpu.get("loadAvg"):
+        cpu_detail += f" · load {cpu['loadAvg'][0]:.2f}"
+    lines.append(
+        f"| **CPU** | {_fmt_pct(cpu.get('percent'), 1)} | `{render_bar(cpu.get('percent'), 10)}` {_status_level(cpu.get('percent'), cfg)} · {cpu_detail} |"
+    )
+
+    if mem.get("totalBytes"):
+        mem_detail = f"{format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])}"
+    else:
+        mem_detail = mem.get("error", "Unavailable")
+    lines.append(
+        f"| **Memory** | {_fmt_pct(mem.get('percent'), 1)} | `{render_bar(mem.get('percent'), 10)}` {_status_level(mem.get('percent'), cfg)} · {mem_detail} |"
+    )
+
+    if primary:
+        disk_detail = f"`{primary['path']}` {format_bytes(primary['usedBytes'])} / {format_bytes(primary['totalBytes'])}"
+        lines.append(
+            f"| **Disk** | {_fmt_pct(primary.get('percent'), 1)} | `{render_bar(primary.get('percent'), 10)}` {_status_level(primary.get('percent'), cfg)} · {disk_detail} |"
+        )
+    else:
+        lines.append("| **Disk** | N/A | `░░░░░░░░░░` N/A · No readable mount |")
+
+    # CPU section
+    lines.extend(["", "## CPU", ""])
+    if cpu.get("note"):
+        lines.extend([f"- Note: {cpu['note']}"])
+    if cpu.get("model"):
+        lines.append(f"- Hardware: `{cpu['model']}`")
+    if cpu.get("userPercent") is not None:
+        lines.append(
+            f"- Breakdown: User **{_fmt_pct(cpu['userPercent'], 1)}** · System **{_fmt_pct(cpu['systemPercent'], 1)}** · Idle **{_fmt_pct(cpu['idlePercent'], 1)}**"
+        )
+    if cpu.get("loadAvg"):
+        l1, l5, l15 = cpu["loadAvg"]
+        lines.append(f"- Load Average: `1m {l1:.2f}` · `5m {l5:.2f}` · `15m {l15:.2f}`")
+
+    per_core = cpu.get("perCore") or []
+    if cfg["showPerCore"] and per_core:
+        lines.extend([
+            "",
+            "| Core | Usage | Breakdown |",
+            "| --- | ---: | --- |",
+        ])
+        for entry in per_core:
+            lines.append(
+                f"| CPU {entry['core']} | {entry['percent']:.1f}% | `{render_bar(entry['percent'], 10)}` U {entry['userPercent']:.1f}% · S {entry['systemPercent']:.1f}% |"
+            )
+
+    # Memory section
+    lines.extend(["", "## Memory", ""])
+    if mem.get("totalBytes"):
+        lines.extend([
+            "| Metric | Size | Share |",
+            "| --- | ---: | ---: |",
+            f"| Total | {format_bytes(mem['totalBytes'])} | 100.0% |",
+            f"| Used | {format_bytes(mem['usedBytes'])} | {_fmt_pct(mem['percent'], 1)} |",
+            f"| Available | {format_bytes(mem['availableBytes'])} | {_fmt_pct((mem['availableBytes'] / mem['totalBytes']) * 100.0, 1)} |",
+        ])
+        if mem.get("appBytes") and (mem.get("wiredBytes") or mem.get("compressedBytes")):
+            tot = mem["totalBytes"]
+            lines.append(f"| App Memory | {format_bytes(mem['appBytes'])} | {_fmt_pct((mem['appBytes'] / tot) * 100.0, 1)} |")
+            lines.append(f"| Wired Memory | {format_bytes(mem['wiredBytes'])} | {_fmt_pct((mem['wiredBytes'] / tot) * 100.0, 1)} |")
+            lines.append(f"| Compressed | {format_bytes(mem['compressedBytes'])} | {_fmt_pct((mem['compressedBytes'] / tot) * 100.0, 1)} |")
+        if mem.get("cachedBytes"):
+            tot = mem["totalBytes"]
+            lines.append(f"| Cached Files | {format_bytes(mem['cachedBytes'])} | {_fmt_pct((mem['cachedBytes'] / tot) * 100.0, 1)} |")
+        if mem.get("swapTotalBytes"):
+            swap_pct = (mem["swapUsedBytes"] / mem["swapTotalBytes"]) * 100.0
+            lines.append(f"| Swap Used | {format_bytes(mem['swapUsedBytes'])} / {format_bytes(mem['swapTotalBytes'])} | {_fmt_pct(swap_pct, 1)} |")
+    else:
+        lines.append(f"Memory details unavailable: {mem.get('error', 'unknown error')}")
+
+    # Disk section
+    lines.extend(["", "## Disks", ""])
+    if disks:
+        lines.extend([
+            "| Mount | Usage | Space |",
+            "| --- | ---: | --- |",
+        ])
+        for disk in disks:
+            if disk.get("error"):
+                lines.append(f"| `{disk['path']}` | Error | {disk['error']} |")
+            else:
+                lines.append(
+                    f"| `{disk['path']}` | {_fmt_pct(disk['percent'], 1)} | `{render_bar(disk['percent'], 10)}` {format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} (free {format_bytes(disk['availableBytes'])}) |"
+                )
+    else:
+        lines.append("No readable disk mounts found.")
+
+    lines.extend([
+        "",
+        "---",
+        f"Thresholds: Warning ≥ `{cfg['warnThreshold']}%` · Critical ≥ `{cfg['critThreshold']}%` · Interval `{cfg['refreshInterval']}s` · Press `a` to Refresh, `g` to Configure, `Esc` to Close.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_snapshot_body(snapshot, cfg):
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    disks = snapshot.get("disks", [])
+    lines = [
+        f"Updated:  {snapshot['timestamp']}",
+        f"Platform: {snapshot['platform']}",
+        "",
+        f"CPU:      {_fmt_pct(cpu.get('percent'), 1):>6}  [{render_bar(cpu.get('percent'), 20)}]  ({_status_level(cpu.get('percent'), cfg)})",
+    ]
+    if cpu.get("userPercent") is not None:
+        lines.append(
+            f"          User {cpu['userPercent']:.1f}% · System {cpu['systemPercent']:.1f}% · Idle {cpu['idlePercent']:.1f}%"
+        )
+    if cpu.get("loadAvg"):
+        l1, l5, l15 = cpu["loadAvg"]
+        lines.append(f"          Load average: {l1:.2f}, {l5:.2f}, {l15:.2f} ({cpu.get('logicalCores', '?')} cores)")
+    if cpu.get("note"):
+        lines.append(f"          Note: {cpu['note']}")
+
+    lines.append("")
+    if mem.get("totalBytes"):
+        lines.append(
+            f"Memory:   {_fmt_pct(mem.get('percent'), 1):>6}  [{render_bar(mem.get('percent'), 20)}]  ({_status_level(mem.get('percent'), cfg)})"
+        )
+        lines.append(
+            f"          Used {format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])} · Available {format_bytes(mem['availableBytes'])}"
+        )
+        if mem.get("cachedBytes"):
+            lines.append(f"          Cached {format_bytes(mem['cachedBytes'])}")
+    else:
+        lines.append(f"Memory:   Unavailable ({mem.get('error', 'unknown')})")
+
+    lines.append("")
+    lines.append("Disks:")
+    for disk in disks:
+        if disk.get("error"):
+            lines.append(f"  {disk['path']}: error ({disk['error']})")
+        else:
+            lines.append(
+                f"  {disk['path']:<18} {_fmt_pct(disk['percent'], 1):>6}  [{render_bar(disk['percent'], 16)}]  "
+                f"{format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} (free {format_bytes(disk['availableBytes'])})"
+            )
+    return "\n".join(lines)
+
+
+class SystemMonitorApp:
+    def __init__(self, collector=None, clock=None):
+        self.collector = collector or MetricsCollector()
+        self.clock = clock or time.monotonic
+        self.plugin = None
+        self._live_started = None
+        self._live_last_sample = 0.0
+        self._live_cached = None
+
+    def _with_status_bar(self, result, snapshot, cfg):
+        if self.plugin is not None and "statusbar.v1" in self.plugin.capabilities:
+            result["statusBar"] = build_status_bar(snapshot, cfg)
+        return result
+
+    def status_bar(self, _document):
+        cfg = parse_settings(self.plugin.settings if self.plugin else {})
+        snapshot = self.collector.collect(cfg["diskPaths"])
+        sb = build_status_bar(snapshot, cfg)
+        result = {"message": sb["text"]}
+        if self.plugin is None or "statusbar.v1" in self.plugin.capabilities:
+            result["statusBar"] = sb
+        return result
+
+    def snapshot(self, _document):
+        cfg = parse_settings(self.plugin.settings if self.plugin else {})
+        snapshot = self.collector.collect(cfg["diskPaths"])
+        result = {
+            "title": "System Usage Snapshot",
+            "body": render_snapshot_body(snapshot, cfg),
+        }
+        return self._with_status_bar(result, snapshot, cfg)
+
+    def dashboard(self, _document):
+        cfg = parse_settings(self.plugin.settings if self.plugin else {})
+        self._live_started = None
+        self._live_cached = None
+        snapshot = self.collector.collect(cfg["diskPaths"])
+        if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
+            result = {
+                "title": "System Monitor",
+                "body": render_snapshot_body(snapshot, cfg),
+            }
+            return self._with_status_bar(result, snapshot, cfg)
+        sb = build_status_bar(snapshot, cfg)
+        result = {
+            "title": "System Monitor",
+            "message": sb["text"],
+            "preview": {
+                "kind": "markdown",
+                "mode": "static",
+                "text": render_dashboard_markdown(snapshot, cfg),
+            },
+        }
+        return self._with_status_bar(result, snapshot, cfg)
+
+    def live_dashboard(self, _document):
+        cfg = parse_settings(self.plugin.settings if self.plugin else {})
+        if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
+            return self.snapshot(_document)
+
+        now = self.clock()
+        if self._live_started is None:
+            self._live_started = now
+            self._live_last_sample = 0.0
+            self._live_cached = None
+
+        elapsed = now - self._live_started
+        duration = cfg["liveDuration"]
+        should_stop = elapsed >= duration
+        can_poll = self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
+
+        if self._live_cached is None or (now - self._live_last_sample) >= cfg["refreshInterval"] or should_stop:
+            self._live_cached = self.collector.collect(cfg["diskPaths"])
+            self._live_last_sample = now
+
+        snapshot = self._live_cached
+        if not can_poll:
+            note = "Live polling requires a newer SunBook host · press `a` to Refresh manually."
+            pending = False
+            self._live_started = None
+        elif should_stop:
+            note = f"Live watch paused after {duration}s · click **Refresh** (`a`) to start another live window."
+            pending = False
+            self._live_started = None
+        else:
+            remaining = max(1, int(round(duration - elapsed)))
+            note = f"Live watch active (every `{cfg['refreshInterval']}s`, `{remaining}s` remaining) · press `Esc` to close."
+            pending = True
+
+        result = {
+            "title": "System Monitor (Live)",
+            "pending": pending,
+            "preview": {
+                "kind": "markdown",
+                "mode": "static",
+                "text": render_dashboard_markdown(snapshot, cfg, live_note=note),
+            },
+        }
+        return self._with_status_bar(result, snapshot, cfg)
+
+
+def create_plugin(collector=None, clock=None):
+    app = SystemMonitorApp(collector=collector, clock=clock)
+    plugin = Plugin({
+        "dashboard": app.dashboard,
+        "live-dashboard": app.live_dashboard,
+        "snapshot": app.snapshot,
+        "status-bar": app.status_bar,
+    })
+    app.plugin = plugin
+    return plugin, app
+
+
+if __name__ == "__main__":
+    plugin, _ = create_plugin()
+    plugin.run()

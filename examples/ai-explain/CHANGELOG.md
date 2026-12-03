@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- 更新 Python SDK，兼容宿主 `statusbar.v1` 协议扩展，现有 AI 解释命令行为不变。
+
 ## 1.3.2
 
 - 更新 Python SDK，兼容宿主 `terminal.write.v1` 协议扩展，现有 AI 解释命令行为不变。

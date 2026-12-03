@@ -11,6 +11,7 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func fitLabel(s string, width int) string {
@@ -84,7 +85,7 @@ func (a *App) drawTabs(start, width int) {
 		if active {
 			a.put(x, 1, 1, "▎", a.accent)
 		}
-		n := a.drawFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
+		n := a.drawTabFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
 		labelStyle := style
 		if d != nil && d == a.preview {
 			labelStyle = stylePreviewTab(labelStyle, a.colors.muted, font)
@@ -224,12 +225,58 @@ func (a *App) drawStatus(width, y int) {
 		focus = "FILE FILTER"
 	case "pluginFilter":
 		focus = "PLUGIN FILTER"
+	case "remote":
+		focus = "REMOTE"
+	case "remoteFilter":
+		focus = "REMOTE FILTER"
 	}
-	left := "git: " + branch + "   " + focus
+	branchIcon := ""
+	branchPrefix := "git: "
+	if a.effectiveActivityIcons() != "ascii" {
+		branchIcon = a.actionIcon("git.branches", "Branches")
+		branchPrefix = branchIcon + iconGap(branchIcon)
+	}
+	left := branchPrefix + branch + "   " + focus
 	if a.zen {
 		left += "   ZEN"
 	}
-	leftX := 1
+	leftX := 0
+	// VS Code-style bottom-left Remote-SSH indicator badge.
+	{
+		ws := a.workspace()
+		t := ws.Target()
+		remoteLabel := " >< "
+		remoteHint := "Open a Remote-SSH window (connect to SSH host)"
+		remoteStyle := style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
+		if t.IsRemote {
+			st := ws.ConnState()
+			hostText := " >< SSH: " + t.Authority() + " "
+			remoteStyle = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+			remoteHint = "SSH: " + t.Authority() + " (" + string(st) + ") · click for remote actions"
+			switch st {
+			case workspace.StateReconnecting:
+				hostText = " >< SSH: " + t.Authority() + " (Reconnecting…) "
+				remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
+			case workspace.StateDisconnected:
+				hostText = " >< SSH: " + t.Authority() + " (Disconnected) "
+				remoteStyle = style.Background(a.colors.danger).Foreground(a.colors.onAccent).Bold(true)
+			}
+			maxRemoteW := max(6, min(32, rightX-14))
+			remoteLabel = fitLabel(hostText, maxRemoteW)
+		} else if a.remote != nil && a.remote.connecting {
+			remoteLabel = fitLabel(" >< SSH: "+a.remote.connectHost+"… ", max(6, min(28, rightX-14)))
+			remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
+			remoteHint = "Connecting to SSH host…"
+		}
+		rw := text.Width(remoteLabel, 4)
+		if rw > 0 && leftX+rw < rightX-1 {
+			a.put(leftX, y, rw, remoteLabel, remoteStyle)
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, rw, 1}, Command: "remote.menu", Hint: remoteHint})
+			leftX += rw + 1
+		} else {
+			leftX = 1
+		}
+	}
 	if a.readOnly {
 		roLabel := "READ-ONLY"
 		roW := text.Width(roLabel, 4)
@@ -242,21 +289,29 @@ func (a *App) drawStatus(width, y int) {
 	leftAvail := max(0, rightX-leftX-2)
 	leftShown := fitLabel(left, leftAvail)
 	a.put(leftX, y, leftAvail, leftShown, style.Foreground(a.colors.muted))
+	if branchIcon != "" && strings.HasPrefix(leftShown, branchIcon) && leftAvail > 0 {
+		iconW := text.Width(branchIcon, 4)
+		a.put(leftX, y, min(iconW, leftAvail), branchIcon, style.Foreground(a.colors.folder))
+	}
 	a.put(rightX, y, width-rightX-1, right, style)
 	if a.git.Root != "" && leftAvail > 6 {
-		branchWidth := min(text.Width("git: "+branch, 4), leftAvail)
+		branchWidth := min(text.Width(branchPrefix+branch, 4), leftAvail)
 		a.buttons = append(a.buttons, button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
 	}
 	badgeX := leftX + text.Width(leftShown, 4) + 2
 	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
 		errPart, warnPart := "", ""
 		errW, warnW, gapW := 0, 0, 0
+		errPrefix, warnPrefix := "✕ ", "⚠ "
+		if a.effectiveActivityIcons() == "ascii" {
+			errPrefix, warnPrefix = "E ", "W "
+		}
 		if errCount > 0 {
-			errPart = "✕ " + strconv.Itoa(errCount)
+			errPart = errPrefix + strconv.Itoa(errCount)
 			errW = text.Width(errPart, 4)
 		}
 		if warnCount > 0 {
-			warnPart = "⚠ " + strconv.Itoa(warnCount)
+			warnPart = warnPrefix + strconv.Itoa(warnCount)
 			warnW = text.Width(warnPart, 4)
 		}
 		if errW > 0 && warnW > 0 {
@@ -289,8 +344,8 @@ func (a *App) drawStatus(width, y int) {
 		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
 	}
-	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < rightX-2 {
-		a.put(badgeX, y, rightX-2-badgeX, fitLabel(a.message, rightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
+	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
+	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
+		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}
-	a.put(0, y, 1, "▎", style.Foreground(a.accent.GetForeground()))
 }

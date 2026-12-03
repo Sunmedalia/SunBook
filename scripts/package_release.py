@@ -32,7 +32,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sunbook-release-") as temp:
         binary = Path(temp) / "sunbook"
         subprocess.run([
-            "go", "build", "-trimpath", "-ldflags", f"-s -w -X main.version={version}",
+            "go", "build", "-trimpath", "-ldflags", f"-s -w -X main.version={version} -X main.buildID=release",
             "-o", str(binary), "./cmd/sunbook",
         ], cwd=root, env=env, check=True)
         binary.chmod(0o755)

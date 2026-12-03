@@ -278,3 +278,30 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - `label`（必填）：1–20 字符（终端显示宽度不超过 20 列）的简短按钮文案，不含控制字符或零宽格式字符；窄屏下优先保留左侧核心按钮，插件按钮按声明顺序自动折叠为纯图标或在空间不足时隐藏，避免与左侧工具栏重叠。
 - `icon`（可选）：宿主内置安全图标标识之一：`terminal`、`send`、`play`、`spark`、`code`、`file`、`search`（自动适配 Nerd Font 与 Unicode 图标模式）。
 - 单个插件最多声明 2 个编辑器工具栏按钮，且 `settingsTest` / `settingsTestCommand` 诊断命令不得声明工具栏按钮；宿主最多同时展示 3 个插件工具栏按钮。旧宿主未支持 `toolbar.editor.v1` 时会拒绝含 `toolbar` 字段的清单，需要升级宿主。
+
+### 底部状态栏常驻项（可选能力 statusbar.v1）
+
+宿主初始化时声明 `statusbar.v1`。插件可在清单顶层声明 `statusBar` 数组（每个插件最多 2 项；宿主同时最多渲染 4 个已启用插件的状态栏项），用于在底部状态栏紧邻行列信息左侧常驻展示实时指标或状态，并支持点击触发交互命令：
+
+```json
+"statusBar": [
+  {
+    "id": "usage",
+    "command": "status-bar",
+    "onClick": "dashboard",
+    "intervalSeconds": 2,
+    "placeholder": "CPU … · MEM … · DISK …",
+    "priority": 10
+  }
+]
+```
+
+- `id`（必填）：插件内唯一标识（同命令 ID 规则）。
+- `command`（必填）：必须指向已声明的非 `settingsTest` 命令。宿主按间隔静默轮询该命令，**不传递 `document` 或 `terminals`**，超时为 2 秒，若插件当前正忙于执行用户命令则自动跳过本轮而不堆积队列，且轮询期间不闪烁侧边栏运行状态。轮询响应不得包含 `edits`、`preview` 或 `terminal`。
+- `onClick`（可选）：必须指向已声明的非 `settingsTest` 命令；设置后状态栏项支持鼠标悬停高亮提示与左键点击直接触发该命令。
+- `intervalSeconds`（可选）：默认 `2`，合法范围 `1`–`300` 秒；插件也可在响应中返回 `intervalSeconds` 按用户配置动态调整下次轮询间隔。
+- `placeholder`（可选）：首次采样完成前的占位文本（无控制/零宽格式字符，显示宽度不超过 40 列）。
+- `priority`（可选）：`-100` 到 `100`，数值越大在窄终端下越优先保留。
+- 响应对象可含 `statusBar`：`text`（必填，单行 UTF-8，无控制/零宽字符，≤160 字节且显示宽度 ≤64 列；为空字符串时隐藏）、`shortText`（可选，窄屏紧凑替代文本，≤80 字节且 ≤32 列）、`tooltip`（可选，悬停说明，≤200 字节）、`tone`（可选语义色：`normal` / `muted` / `accent` / `success` / `warning` / `danger`）与 `intervalSeconds`（可选 `1`–`300`）。仅当可见文本或色调变化时宿主才重绘界面；用户保存插件配置后会立即触发一次刷新。极窄窗口下状态栏项自动降级为 `shortText` 或省略，绝不遮挡左侧 Git/插件状态与右侧行列号。旧宿主未支持 `statusbar.v1` 时会拒绝含 `statusBar` 字段的清单，需要升级宿主。
+
+[System Monitor](../examples/system-monitor) 是零权限（`permissions: []`）示例插件，在底部状态栏常驻显示 CPU、内存和磁盘占用率，点击即可在右侧打开只读 Markdown 系统监控仪表盘（支持总览进度条、每核 CPU、内存细分、挂载磁盘卷与可配置刷新/告警阈值）。macOS 下直接在现有 Seatbelt 沙箱内通过 Mach 接口与 `statvfs`/`df` 采集；Linux 下在 Landlock 只读策略中开放全局聚合只读文件 `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`（仍严格隔离 `/proc/<pid>` 与用户目录），并在受限环境下自动降级到 `sysinfo(2)` 与 `getloadavg()`。

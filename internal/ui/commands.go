@@ -66,7 +66,7 @@ func (a *App) registerCommands() {
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
-		{"app.doctor", "Help: Dependency Check", "", func() { a.showText("Dependencies", config.Doctor(a.cfg)) }},
+		{"app.doctor", "Help: Dependency Check", "", a.showDoctor},
 		{"edit.undo", "Edit: Undo", "ctrl+z", func() {
 			if a.view().Undo(false) {
 				a.changed(a.view().Doc)
@@ -202,6 +202,18 @@ func (a *App) registerCommands() {
 		{"workspace.trust", "Workspace: Trust Current Folder…", "", a.trustCurrentFolder},
 		{"workspace.readOnly", "Workspace: Toggle Read-Only Mode", "", a.toggleReadOnlyMode},
 		{"workspace.trustedFolders", "Workspace: Manage Trusted Folders…", "", a.manageTrustedFolders},
+		{"activity.remote", "Activity: Toggle Remote-SSH", "", func() { a.toggleSidebarView("Remote") }},
+		{"remote.sidebar", "Remote-SSH: Show Remote Explorer", "ctrl+shift+r", func() { a.showSidebar("Remote") }},
+		{"remote.menu", "Remote-SSH: Open Remote Menu…", "", a.remoteMenu},
+		{"remote.connect", "Remote-SSH: Connect to Host…", "", a.remoteConnectPrompt},
+		{"remote.refresh", "Remote-SSH: Refresh SSH Hosts", "", func() { a.reloadSSHHosts(); a.notify("Reloaded SSH hosts") }},
+		{"remote.openConfig", "Remote-SSH: Open SSH Configuration File", "", a.openSSHConfig},
+		{"remote.disconnect", "Remote-SSH: Close Remote Connection", "", a.disconnectRemote},
+		{"remote.reconnect", "Remote-SSH: Reconnect", "", a.reconnectRemote},
+		{"remote.log", "Remote-SSH: Show Connection Log", "", a.remoteShowLog},
+		{"remote.killServer", "Remote-SSH: Kill Remote Server on Host…", "", a.remoteKillServerPrompt},
+		{"remote.settings", "Remote-SSH: Settings…", "", a.remoteSettingsMenu},
+		{"remote.downloadMode", "Remote-SSH: Server Download Strategy…", "", a.chooseRemoteDownloadStrategy},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
@@ -261,10 +273,29 @@ func (a *App) execute(id string) {
 	a.notify("Unknown command: " + id)
 }
 func (a *App) palette() {
+	mode := a.effectiveActivityIcons()
+	maxIconW := 1
+	for _, cmd := range a.commands {
+		if icon := a.actionIconForMode(mode, cmd.ID, cmd.Label); icon != "" {
+			maxIconW = max(maxIconW, text.Width(icon, 4))
+		}
+	}
+	slot := maxIconW + 1
+	if mode == "nerd" {
+		slot = max(3, maxIconW+2)
+	}
 	var items []item
 	for _, cmd := range a.commands {
 		cmd := cmd
-		items = append(items, item{Label: a.actionLabel(cmd.ID, cmd.Label, false), Detail: strings.Join(a.commandKeys(cmd.ID), " / "), Action: func() { a.execute(cmd.ID) }})
+		icon := a.actionIconForMode(mode, cmd.ID, cmd.Label)
+		items = append(items, item{
+			Label:     cmd.Label,
+			Icon:      icon,
+			IconColor: a.actionIconColor(cmd.ID),
+			IconSlot:  slot,
+			Detail:    strings.Join(a.commandKeys(cmd.ID), " / "),
+			Action:    func() { a.execute(cmd.ID) },
+		})
 	}
 	a.setModal(&modal{Title: "Command Palette", InputEnabled: true, Filter: true, Items: items, Hint: "Type a command · Enter runs · Esc closes"})
 }
@@ -344,6 +375,12 @@ m                        More Git actions
 
 PLUGINS
 Ctrl+Shift+X             Open Plugins sidebar
+
+REMOTE-SSH
+Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
+Status bar >< badge      Open Remote-SSH menu / switch or close host
+Enter / Space (Remote)   Connect to host / expand recent remote folders
+n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
 Enter (Plugins sidebar)  Open plugin actions and commands
 x / Space / 1-9          Run selected plugin command directly
 e / c / R / l / d        Enable/disable, configure, restart, logs, remove
@@ -534,6 +571,10 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "pluginFilter" {
 		a.insertPluginFilter(s)
+		return
+	}
+	if a.focus == "remoteFilter" {
+		a.insertRemoteFilter(s)
 		return
 	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {
@@ -766,7 +807,7 @@ func (a *App) reload() {
 		return
 	}
 	reload := func() {
-		fresh, e := editor.Open(d.Path)
+		fresh, e := editor.OpenWith(a.workspace().FileStore(), d.Path)
 		if e != nil {
 			a.showError(e)
 			return
@@ -799,7 +840,8 @@ func (a *App) renameFile() {
 		if path == d.Path {
 			return
 		}
-		if _, e := os.Lstat(path); !os.IsNotExist(e) {
+		ws := a.workspace()
+		if _, e := ws.Lstat(a.ctx, path); !os.IsNotExist(e) {
 			a.notify("Destination already exists or cannot be accessed")
 			return
 		}
@@ -811,7 +853,7 @@ func (a *App) renameFile() {
 		}
 		func() {
 			old := d.Path
-			if e := os.Rename(old, path); e != nil {
+			if e := ws.Rename(a.ctx, old, path, nil); e != nil {
 				a.showError(e)
 				return
 			}

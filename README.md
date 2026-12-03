@@ -23,6 +23,7 @@
 | 工作区搜索 | 优先使用 ripgrep，无需安装依赖的内置 Go 引擎自动兜底；支持匹配高亮、文件分组、大小写、整词、正则、路径过滤，以及带预览确认的工作区批量替换 |
 | Git | 编辑器实时 Git 边栏变更标记（`▎`/`▁`）、变更块跳转、可选行尾 Inline Blame、Explorer 状态徽标；双栏对比支持词级行内差异高亮、Hunk 暂存/丢弃、分支与 Stash 管理，以及可展开目录树的 Git Log |
 | 插件 | GitHub 插件商店、在线/本地安装、权限审核、命令扩展、修改预览；独立进程、健康检查、自动重启与熔断 |
+| 远程开发（Remote-SSH） | 对标 VS Code Remote-SSH 的前后端分离架构：调用本机 OpenSSH（完整兼容 `~/.ssh/config`、`ProxyJump`、`ControlMaster` 与弹窗鉴权），自动部署 `~/.sunbook-server` 守护进程，本地零延迟渲染编辑、远端提供 FS/搜索/Git/LSP/PTY 终端，支持断线自动重连 |
 | 内置终端 | 真实 PTY、滚动历史；可在底部和右侧之间切换，隐藏后保留 Shell 会话 |
 | 语言服务 | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片、参数签名提示、行内虚拟诊断、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题与字体展示 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）与 6 套终端字体排版展示风格，均支持宽屏实时预览并自动记住选择 |
@@ -81,11 +82,13 @@ sunbook path/to/main.go       # 打开文件，以其父目录作为工作区
 sunbook --doctor             # 检查可选依赖和配置路径
 sunbook --no-session .       # 启动时不恢复/覆盖上次工作区会话
 sunbook --config config.json .
+sunbook --remote ssh://user@host/path/to/repo  # 通过 SSH 连接远程主机（自动部署 server）
+sunbook ssh://devbox/srv/app                   # 快捷 URI 形式（读取 ~/.ssh/config 别名）
 ```
 
-使用支持 UTF-8、真彩色和鼠标事件的终端。默认按钮图标使用 Nerd Font，请在终端选择例如 **Maple Mono NF** 的字体；普通字体可在配置中设置 `"activityIcons": "unicode"`。
+使用支持 UTF-8、真彩色和鼠标事件的终端。图标默认采用 **`auto` 自适应模式**，按终端环境自动选择最合适的图标集（避免未安装 Nerd Font 时出现乱码方框）：内置 Nerd Font 符号的终端（Ghostty、WezTerm、Warp、Rio）自动启用 **Nerd Font**；macOS / Windows 普通终端自动回退为纯净 **Expressive** 文件图标 + 标准 **Unicode** 按键图标；SSH 或通用 Linux 终端自动回退为 **Classic** + **Unicode**；极简控制台/非 UTF-8 环境自动使用 **Classic** + **ASCII**。可通过 `SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii` 或 `sunbook --doctor` 检查与覆盖；若在 iTerm2 / VS Code 等终端配置了 **Maple Mono NF** 等补丁字体，可在 Settings 中一键切换为 **Nerd Font**。
 
-左下角 **⚙ Settings** 可配置主题、文件图标、按钮/侧栏图标、自动换行与**字体展示（Font Display）**，选择后即时生效并保存。文件图标默认使用 **Expressive**：🐍 Python、🦀 Rust、🐹 Go、☕ Java、💎 Ruby、🐘 PHP、🐳 Docker；文件夹、文档、媒体和锁文件也有对应图标。**Classic** 完整保留原来的 `Py / Rs / Go` 文字图标，随时可切回。文件图标不依赖 Nerd Font，Emoji 的显示样式由宿主终端决定。
+左下角 **⚙ Settings** 可配置主题、文件图标、按钮/侧栏图标、自动换行与**字体展示（Font Display）**，选择后即时生效并保存。**File Icons…** 与 **Button & Sidebar Icons…** 均在宽终端提供**左右分栏实时预览**与**字形自检条**（高亮即预览、Esc 安全取消）。文件与文件夹图标在所有列表采用**固定等宽对齐列**，并区分 `.git`、`src`/`internal`、`docs`、`tests`、`.config`、`scripts`、`plugins`、`node_modules` 等常见语义目录的折叠/展开态与色彩；功能按键采用双色图标层次与 Nerd Font 防粘连间距保护。
 
 - **打开文件与文件夹（信任与只读保护）**：点击顶部 **Open** 或按 `Ctrl+O` 打开 **Open File / Folder**，不仅可浏览并打开文件，还可点击导航栏 **Open Folder** 按钮、在选中文件夹上按 `Ctrl+Enter`、按 `Alt+Enter`（或在 `Ctrl+L` 路径栏按 `Ctrl+Enter`），以及通过 `F1 → File: Open Folder…` 打开新文件夹作为工作区。打开尚未信任的新文件夹（如新同级目录）时会弹出信任确认，可选择 **Trust & Edit**（信任并进入编辑模式）或 **Open Read-Only**（只读模式安全浏览：禁止编辑/保存/新建/删除/重命名/工作区替换、跳过自动执行 Git 与自动启动 LSP、禁止写回类插件修改；内置终端不会自动启动，手动打开时以当前用户 Shell 权限运行；状态栏始终优先显示可点击的 `READ-ONLY` 徽标以随时升级信任）。一旦信任某文件夹，该文件夹及其所有子文件夹都无需再次信任；打开其他未信任的新文件夹时会再次确认。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理或撤销已信任目录。
 - **找文件与实时预览**：点击 Explorer，或按 `Ctrl+P` 搜索路径。宽终端（宽度 ≥ 100）下 `Ctrl+P`、`Ctrl+Shift+O`（符号跳转）和 `Shift+F12`（查找引用）自动显示右侧语法高亮代码预览，窄终端自动回退单栏。单击文件使用斜体预览标签，双击文件或标签将其固定；编辑、保存、拖动时也会自动固定。
@@ -108,6 +111,7 @@ sunbook --config config.json .
 | `Ctrl+F` / `Ctrl+H` | 文件内查找 / 替换 |
 | `F3` / `Shift+F3` | 下一个 / 上一个匹配；Ctrl+F 实时查找框内用 Enter / Shift+Enter 跳转 |
 | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` | Explorer / Search / Git |
+| `Ctrl+Shift+X` / `Ctrl+Shift+R` | Plugins / Remote-SSH Explorer |
 | `Ctrl+B` / `Ctrl+J` | 显示或隐藏侧边栏 / 面板 |
 | `Ctrl+\` | 切换编辑器分屏 |
 | `Ctrl+K`，再 `Ctrl+O` | 聚焦另一编辑器 |
@@ -196,8 +200,8 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 ```json
 {
   "theme": { "name": "nord" },
-  "activityIcons": "nerd",
-  "fileIcons": "expressive",
+  "activityIcons": "auto",
+  "fileIcons": "auto",
   "fontDisplay": "default",
   "tabSize": 4,
   "insertSpaces": true,
@@ -209,7 +213,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 主题名称支持深色：`sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`；浅色：`github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`；以及 `auto`、`terminal-default`。可覆盖 `background`、`foreground`、`accent`、`syntax`。在界面选择主题会替换主题覆盖项，保留其他配置。快捷键设为空字符串可禁用；组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔。
 
-`fileIcons` 支持 `expressive`（语言/类型图标）和 `classic`（原有文字图标）；`activityIcons` 支持 `nerd` 和 `unicode`，控制按钮及侧栏；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
+`fileIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font Devicons/Seti BMP 核心与语义文件夹）、`expressive`（无变体选择符的纯宽 2 Emoji 与语义文件夹）和 `classic`（零依赖文字标识与几何文件夹）；`activityIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font BMP 核心）、`unicode`（标准 BMP 符号）和 `ascii`（纯 7-bit 安全符号），统一控制顶栏、侧栏活动条、面板与状态栏图标；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换并实时预览，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
 
 | 可选工具 | 用途 |
 | --- | --- |
@@ -237,7 +241,15 @@ python3 scripts/verify_release.py dist/*.tar.gz
 
 发布记录见 [CHANGELOG.md](CHANGELOG.md)。项目结构与可选集成测试见 [详细操作手册](docs/usage.md#development-and-verification)。
 
-基础编辑支持 macOS/Linux；暂不支持 Windows、DAP 调试、远程开发和 Vim 模式。二进制及非 UTF-8 文件会拒绝打开，超过 2 MiB 的内容关闭语法高亮。
+基础编辑支持 macOS/Linux；暂不支持 Windows、DAP 调试和 Vim 模式。二进制及非 UTF-8 文件会拒绝打开，超过 2 MiB 的内容关闭语法高亮。
+
+### Remote-SSH 远程开发
+
+支持通过 CLI（`sunbook --remote ssh://[user@]host[:port][/path]` 或 `sunbook ssh://...`）、活动栏 **Remote** 侧栏（`Ctrl+Shift+R`）、状态栏左下角 `><` 远程徽标，或 `F1 → Remote-SSH: Connect to Host…` 连接任意 Linux/macOS 远程主机：
+
+- **自动部署与版本隔离**：连接时自动检测远端 OS/架构（`linux`/`darwin` × `amd64`/`arm64`），并在远端 `~/.sunbook-server/bin/<build-id>/sunbook` 安装或复用对应版本守护进程；优先复用远端缓存，缺失时支持远端从 GitHub Releases 下载并校验 SHA-256（兼容 `gh-proxy`），无外网或开发版时自动回退到本地下载缓存上传、同平台直接上传本机二进制，或使用 `ssh.localServerBinary` 指定路径。
+- **原生 OpenSSH 与 TUI 鉴权弹窗**：直接复用本机 `ssh` 与 `~/.ssh/config`（含 `Include`、`ProxyJump`、`IdentityFile`、`ControlMaster`），密码、私钥口令与首次连接主机指纹确认均通过 `SSH_ASKPASS` 在 SunBook 模态框内安全完成。
+- **本地零延迟 + 远端全栈服务**：界面渲染、输入编辑、语法高亮、主题/字体排版、剪贴板与沙箱插件均在本地运行；文件系统、目录树、工作区搜索/替换、Git、LSP 与内置 PTY 终端通过多路复用 SSH 通道运行在远端守护进程中，支持心跳保活、断线自动重连以及按 `ssh://<host>/path` 隔离的会话恢复与工作区信任。
 
 ### 内置搜索
 

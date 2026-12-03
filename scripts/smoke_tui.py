@@ -42,9 +42,13 @@ def main():
                        check=True, capture_output=True)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
-        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor",
+        env = dict(os.environ, TERM="xterm-256color", TERM_PROGRAM="ghostty",
+                   LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8", COLORTERM="truecolor",
                    NO_COLOR="", TCELL_TRUECOLOR="enable",
                    TCELL_KEYBOARD_PROTOCOL="legacy", TCELL_NEGOTIATE="disable")
+        env.pop("LC_CTYPE", None)
+        env.pop("SUNBOOK_ICONS", None)
+        env.pop("NERD_FONT", None)
         proc = subprocess.Popen([binary, "--config", str(config), str(path)], stdin=slave, stdout=slave,
                                 stderr=slave, cwd=workspace, env=env, start_new_session=True,
                                 preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
@@ -103,8 +107,8 @@ def main():
 
         try:
             wait_for(lambda: has_text(b"SUNBOOK"), "first screen")
-            wait_for(lambda: has_text("🐍".encode()) and has_text("🦀".encode()),
-                     "Python and Rust use mascot icons in Explorer")
+            wait_for(lambda: has_text("\ue73c".encode()) and has_text("\ue7a8".encode()),
+                     "Python and Rust use Nerd Font auto icons in Explorer")
             # Bracketed paste is one edit and must preserve all UTF-8 graphemes.
             prefix = "你好 👩‍💻\n"
             os.write(master, b"\x1b[200~" + prefix.encode() + b"\x1b[201~\x13")
@@ -128,7 +132,7 @@ def main():
             paste("SUNBOOK_KEEP=retained; printf 'SHELL_%s\\n' READY\n")
             wait_for(lambda: has_text(b"SHELL_READY"), "shell command")
             clear_output()
-            click(61, 18)  # Terminal + creates a separate shell.
+            click(63, 18)  # Terminal + creates a separate shell.
             paste("SUNBOOK_SECOND=second; printf 'SECOND_%s\\n' \"${SUNBOOK_KEEP-unset}\"\n")
             wait_for(lambda: has_text(b"SECOND_unset"), "new terminal has independent environment")
             clear_output()
@@ -431,20 +435,23 @@ def main():
             if ("rgb", 22, 30, 43) not in screen.bgs.values() or ("rgb", 18, 18, 18) in screen.bgs.values():
                 raise AssertionError("Auto preview cancel did not keep active SunBook theme background")
 
-            # Settings keeps the original icon set and persists each selection.
-            for icon_theme, arrow in [("classic", b"\x1b[B"), ("expressive", b"\x1b[A")]:
+            # Settings live icon preview supports Auto, Nerd Font, Expressive, and Classic and persists each selection.
+            for icon_theme, arrows in [("classic", b"\x1b[B\x1b[B\x1b[B"), ("expressive", b"\x1b[A"), ("nerd", b"\x1b[A"), ("auto", b"\x1b[A")]:
                 clear_output()
                 click(3, 29)  # Bottom-left Settings gear at 110x32.
                 wait_for(lambda: has_text(b"Settings"), "Settings opens from activity gear")
                 clear_output()
                 os.write(master, b"\x1b[B\r")  # File Icons is below Theme.
-                wait_for(lambda: has_text(b"File Icon Theme"),
-                         "file icon picker retains original icons")
-                os.write(master, arrow + b"\r")
+                wait_for(lambda: has_text(b"File Icon Theme") and has_text(b"EXPLORER & SEMANTIC FOLDERS"),
+                         "file icon picker opens with live split preview")
+                os.write(master, arrows + b"\r")
                 wait_for(lambda: json.loads(config.read_text()).get("fileIcons") == icon_theme,
                          f"Settings persists {icon_theme} icons")
+                if icon_theme == "expressive":
+                    wait_for(lambda: has_text("📄".encode()),
+                             "Expressive file icons render pure width-2 file pictograms")
             saved_icons = json.loads(config.read_text())
-            if saved_icons.get("activityIcons") != "nerd" or saved_icons.get("theme", {}).get("name") != "sunbook":
+            if saved_icons.get("activityIcons") != "auto" or saved_icons.get("theme", {}).get("name") != "sunbook":
                 raise AssertionError("file icons overwrote theme or button icons")
 
             # New uses one optional filename input; blank creates an untitled draft.
