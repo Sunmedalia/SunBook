@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -115,19 +116,62 @@ func (a *App) refreshTerminalFind(jump bool) {
 	if !f.CaseSensitive {
 		needle = strings.ToLower(needle)
 	}
+	needleBytes := []byte(needle)
+	needleASCII := isASCIIString(needle)
 	sbLen := terminalScrollbackLen(a.term)
 	totalRows := sbLen + a.term.VT.Height()
+	lineBuf := make([]byte, 0, max(64, a.term.VT.Width()*2))
 
 	for row := 0; row < totalRows && len(f.Matches) < maxTerminalFindMatches; row++ {
-		snap := snapshotTerminalLine(a.term, row)
-		if snap.Text == "" {
+		raw := extractTerminalLineText(a.term, row, lineBuf[:0])
+		lineBuf = raw
+		if len(raw) == 0 {
 			continue
 		}
-		hay := snap.Text
-		var origStart, origEnd []int
-		if !f.CaseSensitive {
-			hay, origStart, origEnd = foldTextWithOriginMap(snap.Text)
+		if f.CaseSensitive {
+			if bytes.Index(raw, needleBytes) < 0 {
+				continue
+			}
+			snap := snapshotTerminalLine(a.term, row)
+			for pos := 0; pos <= len(snap.Text)-len(needle) && len(f.Matches) < maxTerminalFindMatches; {
+				idx := strings.Index(snap.Text[pos:], needle)
+				if idx < 0 {
+					break
+				}
+				byteStart := pos + idx
+				byteEnd := byteStart + len(needle)
+				startCol, endCol := byteSpanToTerminalCols(snap, byteStart, byteEnd)
+				f.Matches = append(f.Matches, termMatch{Row: row, StartCol: startCol, EndCol: endCol})
+				pos = byteStart + max(1, len(needle))
+			}
+			continue
 		}
+
+		// Zero-allocation fast path for ASCII lines with ASCII queries (the common log case).
+		if needleASCII && isASCIIBytes(raw) {
+			first := indexFoldASCII(raw, 0, needle)
+			if first < 0 {
+				continue
+			}
+			snap := snapshotTerminalLine(a.term, row)
+			snapBytes := []byte(snap.Text)
+			for pos := first; pos >= 0 && pos <= len(snapBytes)-len(needle) && len(f.Matches) < maxTerminalFindMatches; {
+				byteStart := pos
+				byteEnd := byteStart + len(needle)
+				startCol, endCol := byteSpanToTerminalCols(snap, byteStart, byteEnd)
+				f.Matches = append(f.Matches, termMatch{Row: row, StartCol: startCol, EndCol: endCol})
+				pos = indexFoldASCII(snapBytes, byteStart+max(1, len(needle)), needle)
+			}
+			continue
+		}
+
+		// Unicode fallback: only build origin byte maps when the line actually matches.
+		lowered := strings.ToLower(string(raw))
+		if !strings.Contains(lowered, needle) {
+			continue
+		}
+		snap := snapshotTerminalLine(a.term, row)
+		hay, origStart, origEnd := foldTextWithOriginMap(snap.Text)
 		for pos := 0; pos <= len(hay)-len(needle) && len(f.Matches) < maxTerminalFindMatches; {
 			idx := strings.Index(hay[pos:], needle)
 			if idx < 0 {
@@ -136,16 +180,12 @@ func (a *App) refreshTerminalFind(jump bool) {
 			matchStart := pos + idx
 			matchEnd := matchStart + len(needle)
 			byteStart, byteEnd := matchStart, matchEnd
-			if !f.CaseSensitive && matchEnd > matchStart && matchEnd <= len(origEnd) {
+			if matchEnd > matchStart && matchEnd <= len(origEnd) {
 				byteStart = origStart[matchStart]
 				byteEnd = origEnd[matchEnd-1]
 			}
 			startCol, endCol := byteSpanToTerminalCols(snap, byteStart, byteEnd)
-			f.Matches = append(f.Matches, termMatch{
-				Row:      row,
-				StartCol: startCol,
-				EndCol:   endCol,
-			})
+			f.Matches = append(f.Matches, termMatch{Row: row, StartCol: startCol, EndCol: endCol})
 			pos = matchStart + max(1, len(needle))
 		}
 	}
@@ -169,6 +209,66 @@ func (a *App) refreshTerminalFind(jump bool) {
 	} else if f.Current >= len(f.Matches) {
 		f.Current = len(f.Matches) - 1
 	}
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// indexFoldASCII finds lowerNeedle (already lowercased ASCII) inside ASCII hay
+// starting at start, with zero allocations.
+func indexFoldASCII(hay []byte, start int, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return start
+	}
+	limit := len(hay) - n
+	if start < 0 || start > limit {
+		return -1
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	for i := start; i <= limit; i++ {
+		c := hay[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(hay[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 func foldTextWithOriginMap(src string) (folded string, origStart, origEnd []int) {
@@ -208,7 +308,10 @@ func byteSpanToTerminalCols(snap terminalLineSnapshot, byteStart, byteEnd int) (
 	startCol := 0
 	for c := 0; c < w; c++ {
 		if snap.ColByte[c] <= byteStart {
-			startCol = c
+			// Preserve the leading primary cell when wide characters share ColByte across continuation cells.
+			if c == 0 || snap.ColByte[c] > snap.ColByte[startCol] {
+				startCol = c
+			}
 		} else {
 			break
 		}

@@ -630,3 +630,123 @@ func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
 		t.Fatalf("expected 'k' to match Kelvin sign at col 0..0, got %+v", a.termFind.Matches)
 	}
 }
+
+func TestTerminalSelectionClearedWhenEvictionCountUnknown(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	// Fill a 5-line scrollback buffer with distinct lines ending in "5".
+	a.term.VT.SetScrollbackSize(5)
+	var initLines strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&initLines, "%d\r\n", i)
+	}
+	a.feedTerminalTab(a.terminalActive, []byte(initLines.String()))
+	if a.term.VT.ScrollbackLen() != 5 {
+		t.Fatalf("expected 5 scrollback lines, got %d", a.term.VT.ScrollbackLen())
+	}
+
+	// Scroll to top (anchor at row 0) and select text on row 4 (the newest scrollback row).
+	a.termOffset = 5
+	a.terminalActive.offset = 5
+	origText := snapshotTerminalLine(a.term, 4).Text
+	a.terminalActive.selection = termSelection{
+		Active: true,
+		Anchor: termPos{Row: 4, Col: 0},
+		Head:   termPos{Row: 4, Col: max(0, len(origText)-1)},
+	}
+	if got := extractTerminalSelection(a.terminalActive); got != origText {
+		t.Fatalf("initial selection = %q, want %q", got, origText)
+	}
+
+	// Exact 1-line eviction shifts selection cleanly from row 4 to row 3, preserving exact text.
+	a.feedTerminalTab(a.terminalActive, []byte("next_one\r\n"))
+	if !a.terminalActive.selection.Active {
+		t.Fatal("exact 1-line eviction unexpectedly cleared still-present selection")
+	}
+	if got := extractTerminalSelection(a.terminalActive); got != origText {
+		t.Fatalf("selection after 1-line eviction = %q, want %q", got, origText)
+	}
+
+	// Replace the entire 5-line scrollback in one batch (anchor evicted -> exact count unknown).
+	var replace strings.Builder
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(&replace, "new_line_%d\r\n", i)
+	}
+	a.feedTerminalTab(a.terminalActive, []byte(replace.String()))
+	if a.terminalActive.selection.Active {
+		t.Fatalf("selection remained active with overwritten text %q after full eviction", extractTerminalSelection(a.terminalActive))
+	}
+	if a.copyTerminalSelection() {
+		t.Fatal("copyTerminalSelection should not copy anything after selection cleared")
+	}
+}
+
+func TestTerminalFindHighlightsWideCharacters(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	a.term.Feed([]byte("\x1b[2J\x1b[H中X\r\na中X\r\n😀X\r\n"))
+	a.draw()
+
+	// Search single CJK wide character "中": primary cell must be highlighted on screen.
+	a.openTerminalFind()
+	a.insertTerminalFind("中")
+	if len(a.termFind.Matches) != 2 {
+		t.Fatalf("expected 2 matches for '中', got %d: %+v", len(a.termFind.Matches), a.termFind.Matches)
+	}
+	if m0 := a.termFind.Matches[0]; m0.StartCol != 0 || m0.EndCol != 1 {
+		t.Fatalf("row 0 '中' match cols = %d..%d, want 0..1", m0.StartCol, m0.EndCol)
+	}
+	if m1 := a.termFind.Matches[1]; m1.StartCol != 1 || m1.EndCol != 2 {
+		t.Fatalf("row 1 'a中X' match cols = %d..%d, want 1..2", m1.StartCol, m1.EndCol)
+	}
+
+	// Draw and verify the primary cell of "中" on row 0 actually receives highlight styling.
+	a.termFind.Current = 0
+	a.draw()
+	r := a.panelRect
+	ch, st, _ := a.screen.Get(r.X, r.Y)
+	if ch != "中" || st.GetBackground() != a.colors.warning {
+		t.Fatalf("primary cell of '中' was not highlighted: ch=%q bg=%v want=%v", ch, st.GetBackground(), a.colors.warning)
+	}
+
+	// Search trailing ASCII "X" after wide char: must land on col 2 (not col 1).
+	a.termFind.Query, a.termFind.Cursor = "", 0
+	a.insertTerminalFind("x")
+	if len(a.termFind.Matches) != 3 || a.termFind.Matches[0].StartCol != 2 || a.termFind.Matches[0].EndCol != 2 {
+		t.Fatalf("unexpected matches for 'x' after wide chars: %+v", a.termFind.Matches)
+	}
+
+	// Search wide Emoji "😀": must cover cols 0..1.
+	a.termFind.Query, a.termFind.Cursor = "", 0
+	a.insertTerminalFind("😀")
+	if len(a.termFind.Matches) != 1 || a.termFind.Matches[0].StartCol != 0 || a.termFind.Matches[0].EndCol != 1 {
+		t.Fatalf("emoji match cols = %+v, want 0..1", a.termFind.Matches)
+	}
+}
+
+func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
+	a, _ := testApp(b)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	var logData strings.Builder
+	for i := 0; i < 10050; i++ {
+		fmt.Fprintf(&logData, "2026-12-03T12:00:00Z INFO worker=%02d processed request id=%06d latency=1.2ms\r\n", i%16, i)
+	}
+	a.term.Feed([]byte(logData.String()))
+	a.openTerminalFind()
+	a.termFind.Query = "nonexistent_needle_xyz"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		a.refreshTerminalFind(false)
+	}
+}

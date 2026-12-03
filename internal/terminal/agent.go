@@ -672,21 +672,28 @@ func stripBracketedPasteMarkers(text string) string {
 // The process comm field is enclosed in parentheses and may contain spaces or
 // literal ')' characters, so fields are parsed after the final ')'.
 func parseLinuxStatPGRP(stat []byte) (ppid, pgrp int, ok bool) {
+	pp, pg, _, ok := parseLinuxStatIDs(stat)
+	return pp, pg, ok
+}
+
+// parseLinuxStatIDs extracts (ppid, pgrp, session) from Linux /proc/<pid>/stat bytes.
+func parseLinuxStatIDs(stat []byte) (ppid, pgrp, session int, ok bool) {
 	rparen := bytes.LastIndexByte(stat, ')')
 	if rparen < 0 || rparen+1 >= len(stat) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	fields := strings.Fields(string(stat[rparen+1:]))
-	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5)
-	if len(fields) < 3 {
-		return 0, 0, false
+	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5), fields[3]=session (field 6)
+	if len(fields) < 4 {
+		return 0, 0, 0, false
 	}
 	pp, err1 := strconv.Atoi(fields[1])
 	pg, err2 := strconv.Atoi(fields[2])
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
+	sid, err3 := strconv.Atoi(fields[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
 	}
-	return pp, pg, true
+	return pp, pg, sid, true
 }
 
 func sanitizeTitle(title string) string {

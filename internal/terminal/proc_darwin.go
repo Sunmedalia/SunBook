@@ -128,3 +128,29 @@ func parseDarwinProcArgs2(raw []byte) (string, []string, bool) {
 	}
 	return execPath, args, true
 }
+
+func killSessionMembers(sid int, sig syscall.Signal) {
+	if sid <= 0 {
+		return
+	}
+	kprocs, err := unix.SysctlKinfoProcSlice("kern.proc.all", 0)
+	if err != nil {
+		return
+	}
+	seenPGRP := map[int]bool{sid: true}
+	for _, kp := range kprocs {
+		pid := int(kp.Proc.P_pid)
+		if pid <= 0 {
+			continue
+		}
+		if s, err := unix.Getsid(pid); err != nil || s != sid {
+			continue
+		}
+		pgrp := int(kp.Eproc.Pgid)
+		if pgrp > 0 && !seenPGRP[pgrp] {
+			seenPGRP[pgrp] = true
+			_ = syscall.Kill(-pgrp, sig)
+		}
+		_ = syscall.Kill(pid, sig)
+	}
+}

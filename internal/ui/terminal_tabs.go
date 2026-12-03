@@ -45,8 +45,8 @@ type scrollbackAnchor struct {
 	ptr     *uv.Cell
 }
 
-func captureScrollbackAnchor(s *terminal.Session, offset int) scrollbackAnchor {
-	if s == nil || s.VT == nil || s.AltScreen || offset <= 0 {
+func captureScrollbackAnchor(s *terminal.Session, offset int, selectionActive bool) scrollbackAnchor {
+	if s == nil || s.VT == nil || s.AltScreen || (offset <= 0 && !selectionActive) {
 		return scrollbackAnchor{}
 	}
 	sb := s.VT.Scrollback()
@@ -58,21 +58,19 @@ func captureScrollbackAnchor(s *terminal.Session, offset int) scrollbackAnchor {
 	if prevSB == 0 {
 		return scrollbackAnchor{}
 	}
-	prevTop := max(0, min(prevSB-1, prevSB-offset))
+	prevTop := prevSB - 1
+	if offset > 0 {
+		prevTop = max(0, min(prevSB-1, prevSB-offset))
+	}
 	a := scrollbackAnchor{
 		valid:   true,
 		prevSB:  prevSB,
 		prevTop: prevTop,
 		idx:     -1,
 	}
-	for i := prevTop; i < prevSB; i++ {
-		if len(lines[i]) > 0 {
-			a.idx = i
-			a.ptr = unsafe.SliceData(lines[i])
-			return a
-		}
-	}
-	for i := prevTop - 1; i >= 0; i-- {
+	// Anchor on the newest non-empty scrollback line so eviction counts stay
+	// exact as long as any pre-existing scrollback line survives.
+	for i := prevSB - 1; i >= 0; i-- {
 		if len(lines[i]) > 0 {
 			a.idx = i
 			a.ptr = unsafe.SliceData(lines[i])
@@ -82,35 +80,51 @@ func captureScrollbackAnchor(s *terminal.Session, offset int) scrollbackAnchor {
 	return a
 }
 
-func resolveScrollbackOffset(s *terminal.Session, offset int, a scrollbackAnchor) (newOffset, evicted int) {
+func resolveScrollbackOffset(s *terminal.Session, offset int, a scrollbackAnchor) (newOffset, evicted int, exact bool) {
 	if !a.valid || s == nil || s.VT == nil || s.AltScreen {
-		return 0, 0
+		return 0, 0, false
 	}
 	sb := s.VT.Scrollback()
 	if sb == nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	newLines := sb.Lines()
 	newSB := len(newLines)
 	if newSB == 0 {
-		return 0, a.prevSB
+		return 0, a.prevSB, a.prevSB == 0
 	}
 	if a.idx >= 0 && a.ptr != nil {
 		for i := min(a.idx, newSB-1); i >= 0; i-- {
 			if len(newLines[i]) > 0 && unsafe.SliceData(newLines[i]) == a.ptr {
 				evicted = a.idx - i
+				if offset <= 0 {
+					return 0, evicted, true
+				}
 				newTop := a.prevTop - evicted
 				if newTop < 0 {
-					return newSB, evicted
+					return newSB, evicted, true
 				}
-				return newSB - newTop, evicted
+				return newSB - newTop, evicted, true
 			}
 		}
-		// Anchor was evicted or scrollback was cleared.
-		return newSB, a.idx + 1
+		// Anchor was evicted or scrollback was cleared: eviction count is a lower
+		// bound only, so report exact=false so selections are cleared rather than shifted.
+		if offset <= 0 {
+			return 0, 0, false
+		}
+		return newSB, 0, false
 	}
-	pushed := max(0, newSB-a.prevSB)
-	return min(newSB, offset+pushed), 0
+	// All pre-Feed scrollback lines were blank; exact only when buffer stayed below capacity.
+	if newSB >= a.prevSB && newSB < sb.MaxLines() {
+		if offset <= 0 {
+			return 0, 0, true
+		}
+		return min(newSB, offset+(newSB-a.prevSB)), 0, true
+	}
+	if offset <= 0 {
+		return 0, 0, false
+	}
+	return newSB, 0, false
 }
 
 func (tab *terminalTab) displayName(defaultShell string) string {
@@ -341,7 +355,7 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 	if active {
 		offset = a.termOffset
 	}
-	anchor := captureScrollbackAnchor(s, offset)
+	anchor := captureScrollbackAnchor(s, offset, tab.selection.Active)
 
 	s.Feed(data)
 
@@ -356,17 +370,28 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		if !wasAlt {
 			tab.selection = termSelection{}
 		}
-	} else if offset > 0 {
-		var evicted int
-		offset, evicted = resolveScrollbackOffset(s, offset, anchor)
-		if evicted > 0 && tab.selection.Active {
-			tab.selection.Anchor.Row -= evicted
-			tab.selection.Head.Row -= evicted
-			if tab.selection.Anchor.Row < 0 && tab.selection.Head.Row < 0 {
+	} else if offset > 0 || tab.selection.Active {
+		newOffset, evicted, exact := resolveScrollbackOffset(s, offset, anchor)
+		if offset > 0 {
+			offset = newOffset
+		}
+		if tab.selection.Active {
+			if !anchor.valid {
+				// Scrollback was empty before Feed; if it now hit capacity, eviction
+				// may have shifted rows unpredictably, so clear the selection.
+				if sb := s.VT.Scrollback(); sb != nil && sb.Len() >= sb.MaxLines() {
+					tab.selection = termSelection{}
+				}
+			} else if !exact {
+				// Eviction count cannot be determined exactly; clear selection so
+				// copy never returns overwritten new output.
 				tab.selection = termSelection{}
-			} else {
-				tab.selection.Anchor.Row = max(0, tab.selection.Anchor.Row)
-				tab.selection.Head.Row = max(0, tab.selection.Head.Row)
+			} else if evicted > 0 {
+				tab.selection.Anchor.Row -= evicted
+				tab.selection.Head.Row -= evicted
+				if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
+					tab.selection = termSelection{}
+				}
 			}
 		}
 	}

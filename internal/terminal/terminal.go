@@ -112,6 +112,7 @@ type Session struct {
 	writeMu         sync.Mutex
 	fdMu            sync.RWMutex
 	fdClosed        bool
+	closeFGPGID     int
 	outMu           sync.Mutex
 	outCond         *sync.Cond
 	outBuf          []byte
@@ -212,7 +213,9 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 	// Replies, mouse reports, and VT responses are emitted by the VT through Read.
 	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
 	go s.runSendLoop(writer)
+	readDone := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		buf := make([]byte, 32768)
 		for {
 			n, e := f.Read(buf)
@@ -227,6 +230,8 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 				break
 			}
 		}
+	}()
+	go func() {
 		waitErr := cmd.Wait()
 		code := 0
 		if waitErr != nil {
@@ -236,6 +241,13 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 			} else {
 				code = -1
 			}
+		}
+		// Allow trailing PTY output to drain on normal shell exit without letting
+		// an orphaned process holding the slave tty block exit notification forever.
+		select {
+		case <-readDone:
+		case <-s.sendStop:
+		case <-time.After(100 * time.Millisecond):
 		}
 		close(s.done)
 		if opts.OnExited != nil {
@@ -700,11 +712,26 @@ func (s *Session) detachIO() {
 		s.outCond.Broadcast()
 		s.outMu.Unlock()
 
+		var shellPID, fgPGID int
+		if s.cmd != nil && s.cmd.Process != nil {
+			shellPID = s.cmd.Process.Pid
+		}
+
+		s.fdMu.Lock()
+		if !s.fdClosed && s.file != nil {
+			fgPGID = foregroundPGID(s.file.Fd())
+		}
+		s.closeFGPGID = fgPGID
+		s.fdMu.Unlock()
+
 		select {
 		case <-s.done:
 		default:
-			if s.cmd != nil && s.cmd.Process != nil && s.cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+			if shellPID > 0 {
+				_ = syscall.Kill(-shellPID, syscall.SIGHUP)
+			}
+			if fgPGID > 0 && fgPGID != shellPID {
+				_ = syscall.Kill(-fgPGID, syscall.SIGHUP)
 			}
 		}
 
@@ -737,7 +764,12 @@ func (s *Session) reapProcess() {
 			default:
 			}
 			if s.cmd != nil && s.cmd.Process != nil && s.cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+				shellPID := s.cmd.Process.Pid
+				_ = syscall.Kill(-shellPID, syscall.SIGKILL)
+				if s.closeFGPGID > 0 && s.closeFGPGID != shellPID {
+					_ = syscall.Kill(-s.closeFGPGID, syscall.SIGKILL)
+				}
+				killSessionMembers(shellPID, syscall.SIGKILL)
 			}
 			select {
 			case <-s.done:

@@ -126,6 +126,62 @@ func snapshotTerminalLine(s *terminal.Session, absRow int) terminalLineSnapshot 
 	}
 }
 
+// extractTerminalLineText appends trimmed line text into buf without heap allocations
+// so scrollback searches can skip non-matching rows cheaply.
+func extractTerminalLineText(s *terminal.Session, absRow int, buf []byte) []byte {
+	buf = buf[:0]
+	if s == nil || s.VT == nil || absRow < 0 {
+		return buf
+	}
+	sbLen := terminalScrollbackLen(s)
+	lastNonSpace := 0
+	if absRow < sbLen {
+		line := s.VT.Scrollback().Line(absRow)
+		for i := 0; i < len(line); i++ {
+			cell := &line[i]
+			if cell.Width == 0 {
+				continue
+			}
+			if cell.Content == "" {
+				buf = append(buf, ' ')
+			} else {
+				buf = append(buf, cell.Content...)
+				if cell.Content != " " {
+					lastNonSpace = len(buf)
+				}
+			}
+			if cell.Width > 1 {
+				i += cell.Width - 1
+			}
+		}
+		return buf[:lastNonSpace]
+	}
+	scrRow := absRow - sbLen
+	w := s.VT.Width()
+	for col := 0; col < w; col++ {
+		cell := s.VT.CellAt(col, scrRow)
+		if cell == nil {
+			buf = append(buf, ' ')
+			continue
+		}
+		if cell.Width == 0 {
+			continue
+		}
+		if cell.Content == "" {
+			buf = append(buf, ' ')
+		} else {
+			buf = append(buf, cell.Content...)
+			if cell.Content != " " {
+				lastNonSpace = len(buf)
+			}
+		}
+		if cell.Width > 1 {
+			col += cell.Width - 1
+		}
+	}
+	return buf[:lastNonSpace]
+}
+
 func isTermWordRune(r rune) bool {
 	if unicode.IsLetter(r) || unicode.IsDigit(r) {
 		return true
