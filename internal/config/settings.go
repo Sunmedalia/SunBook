@@ -104,6 +104,22 @@ func SaveRestoreSession(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"restoreSession": enabled})
 }
 
+func SaveCompletionAutoTrigger(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"completionAutoTrigger": enabled})
+}
+
+func SaveCompletionLocalFallback(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"completionLocalFallback": enabled})
+}
+
+func SaveInlineCompletion(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"inlineCompletion": enabled})
+}
+
+func SaveInlineCompletionPlugin(path, pluginID string) error {
+	return saveSettings(path, map[string]any{"inlineCompletionPlugin": pluginID})
+}
+
 // SaveMouseCapture records whether SunBook captures the mouse. Turning it off
 // lets the host terminal (for example a browser terminal without OSC 52) do
 // its own text selection and copy.

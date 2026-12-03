@@ -77,7 +77,12 @@ func keyName(e *tcell.EventKey) string {
 	return prefix + name
 }
 func (a *App) key(e *tcell.EventKey) {
-	a.cancelCompletion()
+	keepInFlight := a.focus == "editor" && a.modal == nil && e.Str() != "" &&
+		e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 &&
+		isCompletionIdentRuneString(e.Str())
+	if !keepInFlight {
+		a.cancelCompletion()
+	}
 	a.scrollDrag = nil
 	a.fileClick = fileClick{}
 	name := keyName(e)
@@ -184,23 +189,15 @@ func (a *App) key(e *tcell.EventKey) {
 		a.renameExplorerSelected()
 		return
 	}
+	preserveCompletion := false
 	if a.completion != nil {
-		switch name {
-		case "escape":
-			a.completion = nil
-			return
-		case "up":
-			a.completion.Selected = (a.completion.Selected - 1 + len(a.completion.Items)) % len(a.completion.Items)
-			return
-		case "down":
-			a.completion.Selected = (a.completion.Selected + 1) % len(a.completion.Items)
-			return
-		case "enter", "tab":
-			a.acceptCompletion()
-			a.reveal()
+		handled, preserve := a.handleCompletionKey(e, name)
+		if handled {
 			return
 		}
-		a.completion = nil
+		preserveCompletion = preserve
+	} else if a.handleInlineCompletionKey(name) {
+		return
 	}
 	if a.prefix != "" {
 		id := a.bindings[a.prefix+" "+name]
@@ -356,18 +353,25 @@ func (a *App) key(e *tcell.EventKey) {
 	changed := false
 	switch e.Key() {
 	case tcell.KeyLeft:
+		a.clearInlineCompletion()
 		v.Move(-1, 0, selecting, word, a.cfg.TabSize)
 	case tcell.KeyRight:
+		a.clearInlineCompletion()
 		v.Move(1, 0, selecting, word, a.cfg.TabSize)
 	case tcell.KeyUp:
+		a.clearInlineCompletion()
 		v.Move(0, -1, selecting, false, a.cfg.TabSize)
 	case tcell.KeyDown:
+		a.clearInlineCompletion()
 		v.Move(0, 1, selecting, false, a.cfg.TabSize)
 	case tcell.KeyPgUp:
+		a.clearInlineCompletion()
 		v.Move(0, -max(1, a.rects[a.active].H-2), selecting, false, a.cfg.TabSize)
 	case tcell.KeyPgDn:
+		a.clearInlineCompletion()
 		v.Move(0, max(1, a.rects[a.active].H-2), selecting, false, a.cfg.TabSize)
 	case tcell.KeyHome:
+		a.clearInlineCompletion()
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineStart(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {
@@ -375,6 +379,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		v.Set(p, selecting)
 	case tcell.KeyEnd:
+		a.clearInlineCompletion()
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineEnd(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {
@@ -385,7 +390,19 @@ func (a *App) key(e *tcell.EventKey) {
 		if a.requireWritable() {
 			return
 		}
+		a.completionPreserving = preserveCompletion && !word
 		changed = a.deleteBackspace(word)
+		if changed {
+			a.changed(v.Doc)
+		}
+		a.completionPreserving = false
+		if changed && !word {
+			a.handleCompletionAfterBackspace()
+		} else {
+			a.dismissCompletion()
+		}
+		a.reveal()
+		return
 	case tcell.KeyDelete:
 		if a.requireWritable() {
 			return
@@ -429,7 +446,9 @@ func (a *App) key(e *tcell.EventKey) {
 			if a.requireWritable() {
 				return
 			}
+			a.completionPreserving = preserveCompletion
 			a.typeInput(e.Str())
+			a.completionPreserving = false
 			a.reveal()
 			return
 		}
@@ -507,11 +526,19 @@ func (a *App) typeInput(s string) {
 	}
 	if len(edits) > 0 && b.Apply(edits, before, after) {
 		v.Selections = after
+		a.inlineCompletionPreserving = true
 		a.changed(v.Doc)
+		a.inlineCompletionPreserving = false
 	} else if len(edits) == 0 {
 		v.Selections = after
 	}
 	a.handleSignatureAfterType(s)
+	a.handleCompletionAfterType(s)
+	inlineTyped := s
+	if len(edits) == 1 && edits[0].Text != s {
+		inlineTyped = ""
+	}
+	a.handleInlineCompletionAfterType(inlineTyped)
 }
 func (a *App) cycleFocus() {
 	if a.focus == "editor" || a.focus == "diff" {
@@ -754,6 +781,7 @@ func (a *App) setModal(m *modal) {
 	a.gitViewSeq++
 	a.completion = nil
 	a.completionDue = zeroTime
+	a.clearInlineCompletion()
 	a.modal = m
 	m.Cursor = len(m.Input)
 	a.filterModal()
@@ -1291,6 +1319,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.focus = "editor"
 		a.completion = nil
 		p := a.offsetAt(i, x, y)
+		a.clearInlineCompletion()
 		if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 			a.clickCount = a.clickCount%3 + 1
 		} else {
@@ -1330,8 +1359,38 @@ func (a *App) offsetAt(group, x, y int) int {
 	v := a.views[group]
 	r := a.rects[group]
 	gutter := a.gutter(v)
+	dy := y - r.Y
+	screenCol := x - (r.X + gutter)
+	if span := a.ghostVirtual[group]; span.Active {
+		if dy == span.CursorDY {
+			if screenCol < 0 {
+				screenCol = 0
+			}
+			if screenCol < len(span.CursorRowCols) && span.CursorRowCols[screenCol] >= 0 {
+				return span.CursorRowCols[screenCol]
+			}
+			return span.CursorRowEndOffset
+		}
+		if span.Count > 0 {
+			if dy >= span.StartDY && dy < span.StartDY+span.Count {
+				if dy == span.LastVirtualDY && len(span.LastRowCols) > 0 {
+					if screenCol < 0 {
+						screenCol = 0
+					}
+					if screenCol < len(span.LastRowCols) && span.LastRowCols[screenCol] >= 0 {
+						return span.LastRowCols[screenCol]
+					}
+					return span.LastRowEndOffset
+				}
+				return span.CursorOffset
+			}
+			if dy >= span.StartDY+span.Count {
+				dy -= span.Count
+			}
+		}
+	}
 	if rows := a.editorRows[group]; len(rows) > 0 {
-		dy := max(0, min(y-r.Y, len(rows)-1))
+		dy = max(0, min(dy, len(rows)-1))
 		dr := rows[dy]
 		left := v.Left
 		if a.cfg.WordWrap == "on" {
@@ -1341,7 +1400,7 @@ func (a *App) offsetAt(group, x, y int) int {
 		line := v.Doc.Buffer.Line(dr.LogicalRow)
 		return v.Doc.Buffer.LineStart(dr.LogicalRow) + editor.DisplayOffsetAtCol(line, dr, col, a.cfg.TabSize)
 	}
-	row := max(0, min(v.Top+y-r.Y, v.Doc.Buffer.LineCount()-1))
+	row := max(0, min(v.Top+dy, v.Doc.Buffer.LineCount()-1))
 	col := max(0, x-r.X-gutter+v.Left)
 	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)
 }

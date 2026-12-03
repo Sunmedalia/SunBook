@@ -66,6 +66,7 @@ text-tools/
 | `document.edit` | 允许返回当前快照的文本修改；必须同时声明 `document.read` |
 | `network` | 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。macOS 通过 Seatbelt 强制执行；Linux 在 Landlock ABI v4+（内核 ≥ 6.7）上拦截未授权 TCP，旧内核上界面会显式标注网络未受限 |
 | `terminal.write` | 向插件提供 SunBook 内置终端的会话元信息（不含终端输出正文），并允许返回 `terminal` 动作向内置终端或其中运行的 Agent 输入框发送文本 |
+| `completion.inline` | 允许声明 `inlineCompletion` 提供方；在用户输入停顿或手动触发（`Alt+\`）时仅提供光标前后有界窗口上下文（`prefix`/`suffix`），不向普通命令暴露完整文档，也不绕过采纳交互自动修改文件 |
 
 ### macOS 文件与网络沙箱
 
@@ -305,3 +306,28 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - 响应对象可含 `statusBar`：`text`（必填，单行 UTF-8，无控制/零宽字符，≤160 字节且显示宽度 ≤64 列；为空字符串时隐藏）、`shortText`（可选，窄屏紧凑替代文本，≤80 字节且 ≤32 列）、`tooltip`（可选，悬停说明，≤200 字节）、`tone`（可选语义色：`normal` / `muted` / `accent` / `success` / `warning` / `danger`）与 `intervalSeconds`（可选 `1`–`300`）。仅当可见文本或色调变化时宿主才重绘界面；用户保存插件配置后会立即触发一次刷新。极窄窗口下状态栏项自动降级为 `shortText` 或省略，绝不遮挡左侧 Git/插件状态与右侧行列号。旧宿主未支持 `statusbar.v1` 时会拒绝含 `statusBar` 字段的清单，需要升级宿主。
 
 [System Monitor](../examples/system-monitor) 是零权限（`permissions: []`）示例插件，在底部状态栏常驻显示 CPU、内存和磁盘占用率，点击即可在右侧打开只读 Markdown 系统监控仪表盘（支持总览进度条、每核 CPU、内存细分、挂载磁盘卷与可配置刷新/告警阈值）。macOS 下直接在现有 Seatbelt 沙箱内通过 Mach 接口与 `statvfs`/`df` 采集；Linux 下在 Landlock 只读策略中开放全局聚合只读文件 `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`（仍严格隔离 `/proc/<pid>` 与用户目录），并在受限环境下自动降级到 `sysinfo(2)` 与 `getloadavg()`。
+
+### 行内幽灵文本代码补全（可选能力 completion.inline.v1）
+
+宿主初始化时声明 `completion.inline.v1`。需要提供 AI 或本地行内补全（Ghost Text）的插件须在清单中同时声明 `"completion.inline"` 权限与顶层 `inlineCompletion` 配置对象：
+
+```json
+"permissions": ["completion.inline", "network"],
+"inlineCompletion": {
+  "command": "inline-complete",
+  "debounceMs": 400,
+  "maxPrefixBytes": 12288,
+  "maxSuffixBytes": 4096,
+  "languages": ["go", "python", "typescript"]
+}
+```
+
+- `command`（必填）：必须指向已声明的普通命令（不得为 `settingsTest`、`statusBar` 或带 `toolbar` 按钮的命令）；宿主不将其暴露在 F1 插件命令列表中，而是由编辑器防抖或 `Alt+\`（`Inline Completion: Trigger`）静默调度。
+- `debounceMs`（可选）：默认 `400`，合法范围 `150`–`3000` 毫秒。
+- `maxPrefixBytes`（可选）：光标前窗口字节上限，默认 `12288`（`256`–`65536`）；`maxSuffixBytes`（可选）：光标后窗口字节上限，默认 `4096`（`0`–`32768`）。宿主按 UTF-8 字素边界裁剪，不会发送整篇大文件。
+- `languages`（可选）：留空表示所有语言，否则最多 64 个小写语言标识。
+- 隐私与安全边界：未信任/只读工作区默认禁用；默认排除 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`、`*secret*`、`*credentials*` 与 `*.plugin-settings.json`（可通过 `inlineCompletionExclude` 配置追加）。用户可在 Settings → Code Completion… 一键开关。
+- 调用与异步轮询：宿主通过 `execute` 传入 `inlineCompletion` 上下文（`path`、`language`、`version`、`line`、`column`、`prefix`、`suffix`、`triggerKind`、`requestId`），不传 `document` 与 `terminals`，单次超时 2 秒；若插件正在执行用户命令则返回忙并静默跳过。耗时 HTTP 模型调用应在插件后台线程执行，新 `requestId` 自动取代旧任务并立即返回 `{"pending":true}`，宿主约每 150ms 静默轮询（总等待上限约 12 秒，期间用户按键立即取消）。
+- 响应对象：`{"inlineCompletion":{"items":[{"text":"return err\n}"}]}}`，最多 3 条候选；每条 `text` 须为合法 UTF-8，无 NUL 与不安全控制/零宽格式字符（仅允许 `\n` 与 `\t`），上限 8 KiB、32 行，不得与 `edits`、`preview`、`terminal` 或 `statusBar` 同时返回。
+
+[AI Complete](../examples/ai-complete) 是可安装示例插件，支持 OpenAI-compatible FIM（`/v1/completions`）与 Chat Completions 双模式、本地 32 条 LRU 缓存、后台线程非阻塞轮询与连接测试。

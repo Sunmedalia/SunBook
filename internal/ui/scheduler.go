@@ -26,6 +26,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	}
 	add(a.searchDue)
 	add(a.completionDue)
+	add(a.nextInlineCompletionWake())
 	if a.message != "" {
 		add(a.messageUntil)
 	}
@@ -93,9 +94,9 @@ func (a *App) runScheduled(now time.Time) {
 		a.startWorkspaceSearch()
 	}
 	if !a.completionDue.IsZero() && !now.Before(a.completionDue) {
-		a.completionDue = time.Time{}
-		a.requestCompletion(false)
+		a.runScheduledCompletion()
 	}
+	a.runScheduledInlineCompletion(now)
 	if a.message != "" && !now.Before(a.messageUntil) {
 		a.message = ""
 		a.invalidate()

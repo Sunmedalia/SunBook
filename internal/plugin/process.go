@@ -19,6 +19,9 @@ import (
 )
 
 const MaxTerminalText = 256 * 1024
+const MaxInlineCompletionText = 8 * 1024
+const MaxInlineCompletionLines = 32
+const MaxInlineCompletionItems = 3
 
 type Position struct {
 	Anchor int `json:"anchor"`
@@ -42,12 +45,26 @@ type TerminalInfo struct {
 	BracketedPaste bool   `json:"bracketedPaste,omitempty"`
 	AltScreen      bool   `json:"altScreen,omitempty"`
 }
+type InlineCompletionContext struct {
+	Path        string `json:"path"`
+	Language    string `json:"language"`
+	Version     int    `json:"version"`
+	Line        int    `json:"line"`
+	Column      int    `json:"column"`
+	Prefix      string `json:"prefix"`
+	Suffix      string `json:"suffix"`
+	TriggerKind string `json:"triggerKind"`
+	RequestID   uint64 `json:"requestId"`
+}
+
 type Invocation struct {
-	Command       string         `json:"command"`
-	Settings      map[string]any `json:"settings,omitempty"`
-	Document      *Document      `json:"document,omitempty"`
-	Terminals     []TerminalInfo `json:"terminals,omitempty"`
-	statusBarPoll bool
+	Command              string                   `json:"command"`
+	Settings             map[string]any           `json:"settings,omitempty"`
+	Document             *Document                `json:"document,omitempty"`
+	Terminals            []TerminalInfo           `json:"terminals,omitempty"`
+	InlineCompletion     *InlineCompletionContext `json:"inlineCompletion,omitempty"`
+	statusBarPoll        bool
+	inlineCompletionPoll bool
 }
 type Edit struct {
 	Start int    `json:"start"`
@@ -129,15 +146,52 @@ func (s *StatusBarResult) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type InlineCompletionItem struct {
+	Text string `json:"text"`
+}
+
+func (i *InlineCompletionItem) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		Text *string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if fields.Text == nil {
+		return errors.New("inlineCompletion item requires text")
+	}
+	i.Text = *fields.Text
+	return nil
+}
+
+type InlineCompletionResult struct {
+	Items []InlineCompletionItem `json:"items"`
+}
+
+func (r *InlineCompletionResult) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		Items *[]InlineCompletionItem `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if fields.Items == nil {
+		return errors.New("inlineCompletion result requires items")
+	}
+	r.Items = *fields.Items
+	return nil
+}
+
 type Result struct {
-	Pending   bool             `json:"pending,omitempty"`
-	Title     string           `json:"title,omitempty"`
-	Message   string           `json:"message,omitempty"`
-	Body      string           `json:"body,omitempty"`
-	Edits     []Edit           `json:"edits,omitempty"`
-	Preview   *Preview         `json:"preview,omitempty"`
-	Terminal  *TerminalAction  `json:"terminal,omitempty"`
-	StatusBar *StatusBarResult `json:"statusBar,omitempty"`
+	Pending          bool                    `json:"pending,omitempty"`
+	Title            string                  `json:"title,omitempty"`
+	Message          string                  `json:"message,omitempty"`
+	Body             string                  `json:"body,omitempty"`
+	Edits            []Edit                  `json:"edits,omitempty"`
+	Preview          *Preview                `json:"preview,omitempty"`
+	Terminal         *TerminalAction         `json:"terminal,omitempty"`
+	StatusBar        *StatusBarResult        `json:"statusBar,omitempty"`
+	InlineCompletion *InlineCompletionResult `json:"inlineCompletion,omitempty"`
 }
 type Preview struct {
 	Kind string `json:"kind"`

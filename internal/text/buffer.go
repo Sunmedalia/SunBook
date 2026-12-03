@@ -66,6 +66,28 @@ func New(s string) *Buffer {
 	}
 }
 
+// Snapshot returns a lightweight read-only view of b's current text state.
+// It clones the piece tree topology (O(pieces), zero text byte copying) so
+// subsequent in-place tree edits on b cannot mutate the snapshot.
+func (b *Buffer) Snapshot() *Buffer {
+	if b == nil {
+		return nil
+	}
+	var root *ptNode
+	if b.root != nil {
+		root = buildBalancedTree(collectPieces(b.root, nil))
+	}
+	return &Buffer{
+		length:     b.length,
+		original:   b.original,
+		origLines:  b.origLines,
+		added:      b.added[:len(b.added):len(b.added)],
+		addedLines: b.addedLines[:len(b.addedLines):len(b.addedLines)],
+		root:       root,
+		Version:    b.Version,
+	}
+}
+
 func (b *Buffer) writeNode(n *ptNode, out *strings.Builder) {
 	if n == nil {
 		return

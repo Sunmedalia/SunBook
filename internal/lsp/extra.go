@@ -265,6 +265,60 @@ func ParseWorkspaceSymbols(raw json.RawMessage) ([]WorkspaceSymbol, error) {
 	return out, nil
 }
 
+// CompletionTriggerCharacters returns the server-advertised trigger characters
+// for textDocument/completion.
+func (c *Client) CompletionTriggerCharacters() []string {
+	if c == nil {
+		return nil
+	}
+	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	var opts struct {
+		TriggerCharacters []string `json:"triggerCharacters"`
+	}
+	if json.Unmarshal(raw, &opts) != nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(opts.TriggerCharacters))
+	var out []string
+	for _, ch := range opts.TriggerCharacters {
+		if ch != "" && !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+// Completion issues a textDocument/completion request with proper CompletionContext
+// and delivers the parsed CompletionList (preserving isIncomplete).
+func (c *Client) Completion(ctx context.Context, path string, pos Position, triggerKind int, triggerChar string, cb func(CompletionList, error)) {
+	if triggerKind < 1 || triggerKind > 3 {
+		triggerKind = 1
+	}
+	contextObj := map[string]any{
+		"triggerKind": triggerKind,
+	}
+	if triggerKind == 2 && triggerChar != "" {
+		contextObj["triggerCharacter"] = triggerChar
+	}
+	params := map[string]any{
+		"textDocument": map[string]string{"uri": URI(path)},
+		"position":     pos,
+		"context":      contextObj,
+	}
+	c.Request(ctx, "textDocument/completion", params, func(raw json.RawMessage, err error) {
+		if err != nil {
+			cb(CompletionList{}, err)
+			return
+		}
+		list, parseErr := ParseCompletionList(raw)
+		cb(list, parseErr)
+	})
+}
+
 // SignatureTriggerCharacters returns the server-advertised trigger and retrigger
 // characters for textDocument/signatureHelp.
 func (c *Client) SignatureTriggerCharacters() []string {

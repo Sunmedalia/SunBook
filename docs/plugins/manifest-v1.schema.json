@@ -69,7 +69,8 @@
           "document.read",
           "document.edit",
           "network",
-          "terminal.write"
+          "terminal.write",
+          "completion.inline"
         ]
       }
     },
@@ -174,6 +175,44 @@
         }
       }
     },
+    "inlineCompletion": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional inline ghost-text completion provider receiving bounded cursor context windows (completion.inline.v1). Requires completion.inline permission.",
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+        },
+        "debounceMs": {
+          "type": "integer",
+          "minimum": 150,
+          "maximum": 3000
+        },
+        "maxPrefixBytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 65536
+        },
+        "maxSuffixBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "languages": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+          }
+        }
+      }
+    },
     "settings": {
       "type": "array",
       "maxItems": 32,
@@ -257,6 +296,26 @@
             }
           }
         }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "inlineCompletion"
+        ]
+      },
+      "then": {
+        "properties": {
+          "permissions": {
+            "type": "array",
+            "contains": {
+              "const": "completion.inline"
+            }
+          }
+        },
+        "required": [
+          "permissions"
+        ]
       }
     }
   ]

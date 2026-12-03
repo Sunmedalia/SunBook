@@ -19,6 +19,16 @@ func (a *App) settings() {
 		wrap = "On"
 	}
 	fontDisplay := a.fontDisplayPreset().Label
+	compSummary := "Auto"
+	if !a.cfg.AutoTriggerCompletion() {
+		compSummary = "Manual"
+	}
+	if a.cfg.LocalCompletionFallback() {
+		compSummary += " · Local"
+	}
+	if a.cfg.InlineCompletionEnabled() && len(a.inlineCompletionProviders()) > 0 {
+		compSummary += " · Inline"
+	}
 	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
@@ -30,6 +40,7 @@ func (a *App) settings() {
 			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
 			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
+			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 		}})
 }
 

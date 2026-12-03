@@ -62,6 +62,10 @@ type Completion struct {
 	Label            string `json:"label"`
 	Kind             int    `json:"kind,omitempty"`
 	Detail           string `json:"detail"`
+	FilterText       string `json:"filterText,omitempty"`
+	SortText         string `json:"sortText,omitempty"`
+	Preselect        bool   `json:"preselect,omitempty"`
+	Deprecated       bool   `json:"deprecated,omitempty"`
 	InsertText       string `json:"insertText"`
 	InsertTextFormat int    `json:"insertTextFormat"`
 	TextEdit         *struct {
@@ -71,6 +75,10 @@ type Completion struct {
 		NewText string `json:"newText"`
 	} `json:"textEdit"`
 	AdditionalTextEdits []TextEdit `json:"additionalTextEdits"`
+}
+type CompletionList struct {
+	IsIncomplete bool         `json:"isIncomplete"`
+	Items        []Completion `json:"items"`
 }
 type WorkspaceEdit struct {
 	Changes         map[string][]TextEdit `json:"changes"`
@@ -727,20 +735,22 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	}
 }
 
-func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
-	var items []Completion
+func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return items, nil
+		return CompletionList{}, nil
 	}
 	if raw[0] == '[' {
+		var items []Completion
 		err := json.Unmarshal(raw, &items)
-		return items, err
+		return CompletionList{Items: items}, err
 	}
-	var list struct {
-		Items []Completion `json:"items"`
-	}
+	var list CompletionList
 	e := json.Unmarshal(raw, &list)
-	return list.Items, e
+	return list, e
+}
+func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
+	list, err := ParseCompletionList(raw)
+	return list.Items, err
 }
 func ParseLocations(raw json.RawMessage) ([]Location, error) {
 	if string(raw) == "null" || len(raw) == 0 {

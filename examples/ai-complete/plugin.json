@@ -1,0 +1,80 @@
+{
+  "id": "ai-complete",
+  "name": "AI Complete",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "AI inline ghost-text code completion (FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
+  "command": [
+    "python3",
+    "-B",
+    "main.py"
+  ],
+  "permissions": [
+    "completion.inline",
+    "network"
+  ],
+  "commands": [
+    {
+      "id": "inline-complete",
+      "title": "Inline Complete"
+    },
+    {
+      "id": "test-connection",
+      "title": "Test Connection"
+    }
+  ],
+  "inlineCompletion": {
+    "command": "inline-complete",
+    "debounceMs": 400,
+    "maxPrefixBytes": 12288,
+    "maxSuffixBytes": 4096
+  },
+  "settings": [
+    {
+      "id": "endpoint",
+      "title": "API Endpoint",
+      "type": "string",
+      "default": "http://127.0.0.1:11434/v1/completions",
+      "description": "Full HTTP(S) URL for /v1/completions (FIM), /api/generate (Ollama), or /v1/chat/completions; remote services require HTTPS"
+    },
+    {
+      "id": "api-mode",
+      "title": "API Mode (fim / chat)",
+      "type": "string",
+      "default": "fim",
+      "description": "Use 'fim' for /v1/completions or Ollama /api/generate with suffix, or 'chat' for /v1/chat/completions"
+    },
+    {
+      "id": "model",
+      "title": "Model",
+      "type": "string",
+      "default": "qwen2.5-coder:1.5b",
+      "description": "Model ID provided by your local or cloud AI service"
+    },
+    {
+      "id": "api-key",
+      "title": "API Key",
+      "type": "string",
+      "default": "",
+      "secret": true,
+      "description": "Optional for local services; sent as Bearer authorization"
+    },
+    {
+      "id": "max-tokens",
+      "title": "Maximum Output Tokens",
+      "type": "integer",
+      "default": 128,
+      "minimum": 16,
+      "maximum": 512
+    },
+    {
+      "id": "timeout-seconds",
+      "title": "Request Timeout (seconds)",
+      "type": "integer",
+      "default": 10,
+      "minimum": 2,
+      "maximum": 30
+    }
+  ],
+  "settingsTestCommand": "test-connection"
+}

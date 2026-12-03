@@ -155,6 +155,7 @@ func (m *Manager) Invoke(ctx context.Context, id string, inv Invocation) (Result
 	if !r.entry.Manifest.Allows(WriteTerminal) || r.entry.Manifest.IsSettingsTest(inv.Command) {
 		inv.Terminals = nil
 	}
+	inv.InlineCompletion = nil
 	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
 	if err != nil {
 		return Result{}, err
@@ -189,6 +190,41 @@ func (m *Manager) InvokeStatusBar(ctx context.Context, id, command string, setti
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	return r.invokeStatusBar(ctx, Invocation{Command: command, Settings: values})
+}
+
+// InvokeInlineCompletion runs a declared inline completion command with a
+// bounded cursor window (never full document snapshots or terminal metadata),
+// using a short timeout and returning ErrPluginBusy instead of queueing behind
+// explicit user commands.
+func (m *Manager) InvokeInlineCompletion(ctx context.Context, id, command string, settings map[string]any, req InlineCompletionContext) (Result, error) {
+	m.mu.Lock()
+	p := m.plugins[id]
+	var r *runtime
+	if p != nil {
+		r = p.runtime
+	}
+	m.mu.Unlock()
+	if r == nil {
+		return Result{}, errors.New("plugin is not enabled or requires review")
+	}
+	if !r.entry.Manifest.Allows(InlineCompletion) {
+		return Result{}, errors.New("plugin lacks completion.inline permission")
+	}
+	if !r.entry.Manifest.IsInlineCompletionCommand(command) {
+		return Result{}, errors.New("inline completion command is not declared")
+	}
+	values, err := r.entry.Manifest.ResolveSettings(settings)
+	if err != nil {
+		return Result{}, err
+	}
+	reqCopy := req
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return r.invokeInlineCompletion(ctx, Invocation{
+		Command:          command,
+		Settings:         values,
+		InlineCompletion: &reqCopy,
+	})
 }
 func (m *Manager) Restart(id string) error {
 	m.control.Lock()

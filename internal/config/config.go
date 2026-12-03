@@ -69,29 +69,35 @@ type Theme struct {
 	Syntax     string `json:"syntax,omitempty"`
 }
 type Config struct {
-	PluginUseGHProxy   bool                         `json:"pluginUseGHProxy,omitempty"`
-	PluginCatalogURL   string                       `json:"pluginCatalogURL,omitempty"`
-	Plugins            map[string]plugin.Preference `json:"plugins,omitempty"`
-	PluginSettings     map[string]map[string]any    `json:"-"`
-	FilePath           string                       `json:"-"`
-	ActivityIcons      string                       `json:"activityIcons"`
-	FileIcons          string                       `json:"fileIcons"`
-	FontDisplay        string                       `json:"fontDisplay,omitempty"`
-	WordWrap           string                       `json:"wordWrap,omitempty"`
-	AutoPairs          bool                         `json:"autoPairs"`
-	RestoreSession     bool                         `json:"restoreSession"`
-	MouseCapture       bool                         `json:"mouseCapture"`
-	TrustedFolders     []string                     `json:"trustedFolders,omitempty"`
-	TabSize            int                          `json:"tabSize"`
-	InsertSpaces       bool                         `json:"insertSpaces"`
-	Shell              string                       `json:"shell"`
-	ShellArgs          []string                     `json:"shellArgs,omitempty"`
-	TerminalScrollback int                          `json:"terminalScrollback,omitempty"`
-	PythonPath         string                       `json:"pythonPath"`
-	Theme              Theme                        `json:"theme"`
-	Keybindings        map[string]string            `json:"keybindings"`
-	Servers            map[string]Server            `json:"servers"`
-	SSH                SSHConfig                    `json:"ssh,omitempty"`
+	PluginUseGHProxy           bool                         `json:"pluginUseGHProxy,omitempty"`
+	PluginCatalogURL           string                       `json:"pluginCatalogURL,omitempty"`
+	Plugins                    map[string]plugin.Preference `json:"plugins,omitempty"`
+	PluginSettings             map[string]map[string]any    `json:"-"`
+	FilePath                   string                       `json:"-"`
+	ActivityIcons              string                       `json:"activityIcons"`
+	FileIcons                  string                       `json:"fileIcons"`
+	FontDisplay                string                       `json:"fontDisplay,omitempty"`
+	WordWrap                   string                       `json:"wordWrap,omitempty"`
+	AutoPairs                  bool                         `json:"autoPairs"`
+	RestoreSession             bool                         `json:"restoreSession"`
+	MouseCapture               bool                         `json:"mouseCapture"`
+	CompletionAutoTrigger      *bool                        `json:"completionAutoTrigger,omitempty"`
+	CompletionLocalFallback    *bool                        `json:"completionLocalFallback,omitempty"`
+	InlineCompletion           *bool                        `json:"inlineCompletion,omitempty"`
+	InlineCompletionDebounceMs int                          `json:"inlineCompletionDebounceMs,omitempty"`
+	InlineCompletionExclude    []string                     `json:"inlineCompletionExclude,omitempty"`
+	InlineCompletionPlugin     string                       `json:"inlineCompletionPlugin,omitempty"`
+	TrustedFolders             []string                     `json:"trustedFolders,omitempty"`
+	TabSize                    int                          `json:"tabSize"`
+	InsertSpaces               bool                         `json:"insertSpaces"`
+	Shell                      string                       `json:"shell"`
+	ShellArgs                  []string                     `json:"shellArgs,omitempty"`
+	TerminalScrollback         int                          `json:"terminalScrollback,omitempty"`
+	PythonPath                 string                       `json:"pythonPath"`
+	Theme                      Theme                        `json:"theme"`
+	Keybindings                map[string]string            `json:"keybindings"`
+	Servers                    map[string]Server            `json:"servers"`
+	SSH                        SSHConfig                    `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -181,6 +187,9 @@ func Load(path string) (Config, error) {
 	if c.TabSize < 1 || c.TabSize > 16 {
 		return c, fmt.Errorf("tabSize must be between 1 and 16")
 	}
+	if c.InlineCompletionDebounceMs != 0 && (c.InlineCompletionDebounceMs < 150 || c.InlineCompletionDebounceMs > 3000) {
+		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
+	}
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
 	}
@@ -195,6 +204,20 @@ func Load(path string) (Config, error) {
 	}
 	return c, nil
 }
+func (c Config) AutoTriggerCompletion() bool {
+	return c.CompletionAutoTrigger == nil || *c.CompletionAutoTrigger
+}
+
+func (c Config) LocalCompletionFallback() bool {
+	return c.CompletionLocalFallback == nil || *c.CompletionLocalFallback
+}
+
+func (c Config) InlineCompletionEnabled() bool {
+	return c.InlineCompletion == nil || *c.InlineCompletion
+}
+
+func BoolPtr(v bool) *bool { return &v }
+
 func Language(path string) (string, string) {
 	switch filepath.Ext(path) {
 	case ".go":
