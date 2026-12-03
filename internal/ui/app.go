@@ -52,6 +52,7 @@ type item struct {
 	Action        func()
 	Swatch        [3]string
 	FontPreset    string
+	ThemePreset   string
 	Matches       []int
 }
 type modal struct {
@@ -60,6 +61,7 @@ type modal struct {
 	Preview                      *pickerPreview
 	Store                        *pluginStoreModal
 	FontPreview                  *fontDisplayPreview
+	ThemePreview                 *themePreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()

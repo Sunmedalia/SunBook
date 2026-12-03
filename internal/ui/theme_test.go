@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/alecthomas/chroma/v2/styles"
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 )
@@ -147,13 +149,213 @@ func TestAllThemesRenderWithMatchingSyntaxAndReadableSurfaces(t *testing.T) {
 					t.Fatal("surface lost configured theme", panel)
 				}
 			}
-			if preset.Theme.Name == "github-light" {
+			if preset.Tone() == "light" {
 				if !lightBackground(a.base.GetBackground()) || a.colors.success == tcell.GetColor("#9BC99A") || a.colors.inset == mix(a.base.GetBackground(), tcell.ColorBlack, 18) {
 					t.Fatal("light theme reused low-contrast dark surfaces")
 				}
 			}
+			if preset.Tone() == "dark" {
+				if lightBackground(a.base.GetBackground()) {
+					t.Fatal("dark theme resolved as light background")
+				}
+			}
+			if preset.Tone() == "dark" || preset.Tone() == "light" {
+				bg := a.base.GetBackground()
+				fg := a.base.GetForeground()
+				acc := a.accent.GetForeground()
+				if cr := contrastRatio(fg, bg); cr < 4.5 {
+					t.Fatalf("%s fg/bg contrast too low: %.2f", preset.Theme.Name, cr)
+				}
+				if cr := contrastRatio(acc, bg); cr < 4.5 {
+					t.Fatalf("%s accent/bg contrast too low: %.2f", preset.Theme.Name, cr)
+				}
+				if cr := contrastRatio(a.colors.onAccent, acc); cr < 4.5 {
+					t.Fatalf("%s onAccent/accent contrast too low: %.2f", preset.Theme.Name, cr)
+				}
+			}
 		})
 	}
+}
+
+func contrastRatio(a, b tcell.Color) float64 {
+	lum := func(c tcell.Color) float64 {
+		r, g, bl := c.RGB()
+		lin := func(v int32) float64 {
+			f := float64(v) / 255.0
+			if f <= 0.03928 {
+				return f / 12.92
+			}
+			return math.Pow((f+0.055)/1.055, 2.4)
+		}
+		return 0.2126*lin(r) + 0.7152*lin(g) + 0.0722*lin(bl)
+	}
+	l1, l2 := lum(a), lum(b)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+func TestLightThemesKeepDistinctSemanticPalettesAndRespectCustomBackgroundPolarity(t *testing.T) {
+	a, _ := testApp(t)
+	ghLight, _ := config.FindTheme("github-light")
+	a.applyTheme(ghLight.Theme)
+	ghSuccess := a.colors.success
+
+	for _, name := range []string{"catppuccin-latte", "tokyo-night-day", "gruvbox-light", "rose-pine-dawn", "solarized-light"} {
+		preset, ok := config.FindTheme(name)
+		if !ok {
+			t.Fatalf("missing preset %q", name)
+		}
+		a.applyTheme(preset.Theme)
+		if !lightBackground(a.base.GetBackground()) {
+			t.Fatalf("%s did not register as light background", name)
+		}
+		if a.colors.success == ghSuccess {
+			t.Fatalf("%s semantic palette was overwritten by generic light defaults", name)
+		}
+		if a.colors.inset != mix(a.base.GetBackground(), a.base.GetForeground(), 4) {
+			t.Fatalf("%s did not use light inset surface", name)
+		}
+	}
+
+	// Overriding a dark theme with a light background must switch to high-contrast light semantics.
+	dracula, _ := config.FindTheme("dracula")
+	overriddenLight := dracula.Theme
+	overriddenLight.Background = "#ffffff"
+	a.applyTheme(overriddenLight)
+	if a.colors.warning == tcell.GetColor("#f1fa8c") || a.colors.inset == mix(a.base.GetBackground(), tcell.ColorBlack, 18) {
+		t.Fatal("dark theme with light custom background kept dark low-contrast surfaces")
+	}
+
+	// Overriding a light theme with a dark background must switch to dark semantics.
+	latte, _ := config.FindTheme("catppuccin-latte")
+	overriddenDark := latte.Theme
+	overriddenDark.Background = "#11111b"
+	a.applyTheme(overriddenDark)
+	if a.colors.danger == tcell.GetColor("#d20f39") || a.colors.inset != mix(a.base.GetBackground(), tcell.ColorBlack, 18) {
+		t.Fatal("light theme with dark custom background kept light surfaces")
+	}
+}
+
+func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T) {
+	a, screen := testApp(t)
+	screen.SetSize(vt.Coord{X: 110, Y: 32})
+	a.screen.Sync()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	originalTheme := a.cfg.Theme
+
+	a.chooseTheme()
+	a.draw()
+	if a.modal == nil || a.modal.ThemePreview == nil || a.modal.ThemePreview.Rect.W <= 0 || a.modal.ThemePreview.Rect.H <= 0 {
+		t.Fatal("wide terminal did not activate split theme preview")
+	}
+	if !strings.Contains(a.modal.Subtitle, "themes") {
+		t.Fatalf("expected theme count subtitle, got %q", a.modal.Subtitle)
+	}
+
+	// ASCII filter "rose" must match accented Rosé Pine themes via Search metadata.
+	a.paste("rose")
+	if len(a.modal.Visible) != 2 {
+		t.Fatalf("expected 2 Rosé Pine matches for 'rose', got %d: %+v", len(a.modal.Visible), a.modal.Visible)
+	}
+	a.draw()
+	pr := a.modal.ThemePreview.Rect
+	_, cellStyle, _ := a.screen.Get(pr.X+1, pr.Y+2)
+	if cellStyle.GetBackground() != tcell.GetColor("#191724") {
+		t.Fatalf("preview did not render Rosé Pine background, got %v", cellStyle.GetBackground())
+	}
+
+	// Moving down previews Rosé Pine Dawn live without mutating active theme.
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	a.draw()
+	_, dawnStyle, _ := a.screen.Get(pr.X+1, pr.Y+2)
+	if dawnStyle.GetBackground() != tcell.GetColor("#faf4ed") {
+		t.Fatalf("preview did not update to Rosé Pine Dawn background, got %v", dawnStyle.GetBackground())
+	}
+	if a.cfg.Theme != originalTheme {
+		t.Fatal("browsing themes mutated the active theme before confirmation")
+	}
+
+	// Clicking inside the preview pane must not accept or close the modal.
+	click(a, pr.X+2, pr.Y+2)
+	if a.modal == nil || a.cfg.Theme != originalTheme {
+		t.Fatal("clicking theme preview pane unexpectedly accepted selection")
+	}
+
+	// Filter by tone ("light") and verify all light themes appear.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	a.paste("light")
+	if len(a.modal.Visible) < 6 {
+		t.Fatalf("expected at least 6 matches for 'light', got %d", len(a.modal.Visible))
+	}
+
+	// Empty filter state renders cleanly without panic.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	a.paste("no-such-theme-xyz")
+	a.draw()
+	if len(a.modal.Visible) != 0 || a.modal.ThemePreview.MaxScroll != 0 {
+		t.Fatal("empty theme filter state not handled cleanly")
+	}
+
+	// Clear filter and verify scrolling on a shorter screen resets on theme switch.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	screen.SetSize(vt.Coord{X: 100, Y: 16})
+	a.screen.Sync()
+	a.draw()
+	if a.modal.ThemePreview.MaxScroll <= 0 {
+		t.Fatalf("expected scrollable theme preview on 100x16 screen, MaxScroll=%d", a.modal.ThemePreview.MaxScroll)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
+	if a.modal.ThemePreview.ScrollTop != 1 {
+		t.Fatalf("Ctrl+Down did not scroll theme preview, ScrollTop=%d", a.modal.ThemePreview.ScrollTop)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModCtrl))
+	if a.modal.ThemePreview.ScrollTop != 0 {
+		t.Fatalf("Ctrl+Up did not scroll theme preview back, ScrollTop=%d", a.modal.ThemePreview.ScrollTop)
+	}
+	a.draw()
+	pr = a.modal.ThemePreview.Rect
+	a.mouse(tcell.NewEventMouse(pr.X+2, pr.Y+2, tcell.WheelDown, 0))
+	if a.modal.ThemePreview.ScrollTop == 0 {
+		t.Fatal("mouse wheel over preview pane did not scroll theme preview")
+	}
+	a.draw()
+	barX := pr.X + pr.W - 1
+	barBottomY := pr.Y + pr.H - 1
+	a.mouse(tcell.NewEventMouse(barX, barBottomY, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(barX, barBottomY, 0, 0))
+	if a.modal.ThemePreview.ScrollTop != a.modal.ThemePreview.MaxScroll {
+		t.Fatalf("clicking bottom of theme preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.ThemePreview.ScrollTop, a.modal.ThemePreview.MaxScroll)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	if a.modal.ThemePreview.ScrollTop != 0 {
+		t.Fatal("switching selected theme did not reset preview scroll")
+	}
+
+	// Narrow screen disables split preview gracefully.
+	screen.SetSize(vt.Coord{X: 72, Y: 22})
+	a.screen.Sync()
+	a.draw()
+	if a.modal.ThemePreview.Rect.W != 0 {
+		t.Fatal("narrow terminal should disable split theme preview")
+	}
+
+	// Esc cancels without mutating theme.
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if a.modal != nil || a.cfg.Theme != originalTheme {
+		t.Fatal("cancelling theme picker did not preserve original theme")
+	}
+
+	// In terminal-default mode, opening the theme preview must never paint RGB backgrounds.
+	screen.SetSize(vt.Coord{X: 110, Y: 32})
+	a.screen.Sync()
+	termPreset, _ := config.FindTheme("terminal-default")
+	a.applyTheme(termPreset.Theme)
+	a.chooseTheme()
+	a.paste("Catppuccin Mocha")
+	a.draw()
+	assertTerminalBackgrounds(t, a)
 }
 
 func nextThemeUpdate(t *testing.T, a *App) func() {

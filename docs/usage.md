@@ -69,11 +69,18 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   dialogs, and a compact status bar. Long file tabs keep their close button
   visible. The configured background, foreground, and accent also shape the
   surrounding surfaces and selection colors.
-- Six color themes: SunBook, Tokyo Night, Dracula, Nord, Gruvbox Dark, and
-  GitHub Light, plus **Auto** and **Terminal Default** modes.
+- Eighteen built-in color themes (12 dark: SunBook, Tokyo Night, Dracula, Nord,
+  Gruvbox Dark, Catppuccin Mocha, One Dark, Monokai, Rosé Pine, Solarized Dark,
+  GitHub Dark, Evergarden; 6 light: GitHub Light, Catppuccin Latte, Tokyo Night
+  Day, Gruvbox Light, Rosé Pine Dawn, Solarized Light), plus **Auto** and
+  **Terminal Default** modes.
   Open the bottom-left **Settings → Theme…**; the first Settings row shows
   the current theme. **Preferences: Color Theme…** in F1 or Ctrl+K then Ctrl+T
-  in the editor also opens the picker. It shows palette swatches and supports filtering.
+  in the editor also opens the picker. It shows palette swatches, supports
+  filtering by name or tone (`dark` / `light`), and on wide terminals renders a
+  live side-by-side preview of the highlighted theme's palette, workbench tabs,
+  syntax highlighting, and Git diff styles (`Ctrl+↑/↓` or wheel scrolls the
+  preview pane).
   Selecting a theme updates the workbench and syntax colors immediately and
   remembers it in your active config file, including a custom `--config` path.
 - Six font display presets (**Standard**, **Editorial Italic**, **Crisp Upright**,
@@ -329,9 +336,12 @@ keys are `go`, `python`, and `typescript`. Keybindings map lowercase key names
 to command IDs; set an ID to `""` to disable a binding. The modifier order is
 `ctrl+alt+shift+key`; chords use a space, such as `ctrl+k ctrl+o`.
 
-Set a theme with `"theme": {"name": "nord"}`. Available names are `sunbook`,
-`tokyo-night`, `dracula`, `nord`, `gruvbox-dark`, `github-light`, `auto`, and
-`terminal-default`. Auto queries the host terminal's default foreground/background
+Set a theme with `"theme": {"name": "nord"}`. Available dark names are `sunbook`,
+`tokyo-night`, `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `one-dark`,
+`monokai`, `rose-pine`, `solarized-dark`, `github-dark`, and `evergarden`;
+available light names are `github-light`, `catppuccin-latte`, `tokyo-night-day`,
+`gruvbox-light`, `rose-pine-dawn`, and `solarized-light`; adaptive terminal modes
+are `auto` and `terminal-default`. Auto queries the host terminal's default foreground/background
 with OSC 10/11 and selects matching light/dark syntax colors. It rechecks on focus
 and every two seconds. Unsupported terminals fall back to `COLORFGBG`, then
 terminal defaults. Terminal Default leaves every workbench background unset,

@@ -305,7 +305,9 @@ def main():
             wait_for(lambda: has_text(b"\x1b[?25h"), "Help closes and restores editor cursor")
 
             # Theme selection applies live and preserves the active config.
-            for theme, label in [("github-light", "GitHub Light"), ("auto", "Auto"),
+            for theme, label in [("catppuccin-mocha", "Catppuccin Mocha"),
+                                 ("gruvbox-light", "Gruvbox Light"),
+                                 ("github-light", "GitHub Light"), ("auto", "Auto"),
                                  ("terminal-default", "Terminal Default"), ("sunbook", "SunBook")]:
                 clear_output()
                 click(3, 29)  # Settings gear: Theme is the first entry.
