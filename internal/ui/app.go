@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -133,9 +134,11 @@ type App struct {
 	pluginStoreInstallingID                               string
 	pluginStoreFilter                                     string
 	pluginStoreError                                      string
+	pluginStoreHTTP                                       *http.Client
 	pluginCatalog                                         []plugin.StorePlugin
 	pluginRefreshing                                      bool
 	pluginRefreshPending                                  bool
+	pluginReviewAfterRefresh                              string
 	ctx                                                   context.Context
 	cancel                                                context.CancelFunc
 	updates                                               chan func()

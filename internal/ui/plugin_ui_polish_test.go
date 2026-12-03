@@ -389,8 +389,8 @@ func TestPluginStoreTwoPaneShowcaseTabsActionsAndThemes(t *testing.T) {
 		t.Fatalf("clicking unselected plugin row should preview it: modalSame=%v sel=%d", a2.modal == m, m.Selected)
 	}
 	dump = fullScreenDump(a2)
-	if !strings.Contains(dump, "Update available") || !strings.Contains(dump, "Manage") {
-		t.Fatalf("previewing installed plugin with newer store version missing update banner/Manage:\n%s", dump)
+	if !strings.Contains(dump, "Update available") || !strings.Contains(dump, "Update") || !strings.Contains(dump, "Manage") {
+		t.Fatalf("previewing installed plugin with newer store version missing update banner/Update/Manage:\n%s", dump)
 	}
 
 	// Pressing Tab cycles filter tabs: all -> available -> installed -> updates -> all.

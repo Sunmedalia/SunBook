@@ -145,38 +145,64 @@ func (s Store) Fetch(ctx context.Context, source string) (Catalog, error) {
 	}
 	return catalog, nil
 }
-func (s Store) Install(ctx context.Context, manager *Manager, p StorePlugin) (string, error) {
+func (s Store) downloadAndExtract(ctx context.Context, p StorePlugin) (string, string, error) {
 	if err := p.validate(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	data, err := s.download(ctx, p.URL, maxDownload)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	digest := sha256.Sum256(data)
 	if !strings.EqualFold(hex.EncodeToString(digest[:]), p.SHA256) {
-		return "", errors.New("plugin download SHA-256 mismatch")
+		return "", "", errors.New("plugin download SHA-256 mismatch")
 	}
 	root, err := os.MkdirTemp("", "sunbook-download-*")
+	if err != nil {
+		return "", "", err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(root)
+		}
+	}()
+	dir := filepath.Join(root, p.ID)
+	if err = extractPluginZip(ctx, data, dir, p.ID); err != nil {
+		return "", "", err
+	}
+	entry, err := ReadManifest(dir)
+	if err != nil {
+		return "", "", err
+	}
+	if entry.Manifest.ID != p.ID || entry.Manifest.Version != p.Version || entry.Manifest.Name != p.Name {
+		return "", "", errors.New("downloaded plugin does not match catalog identity/version")
+	}
+	if err = ctx.Err(); err != nil {
+		return "", "", err
+	}
+	cleanup = false
+	return root, dir, nil
+}
+func (s Store) Install(ctx context.Context, manager *Manager, p StorePlugin) (string, error) {
+	root, dir, err := s.downloadAndExtract(ctx, p)
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(root)
-	dir := filepath.Join(root, p.ID)
-	if err = extractPluginZip(ctx, data, dir, p.ID); err != nil {
-		return "", err
-	}
-	entry, err := ReadManifest(dir)
+	return manager.Install(dir)
+}
+
+// Update downloads and verifies a store package before replacing an already
+// installed copy. Any network, checksum, archive, or manifest failure leaves
+// the existing installation untouched.
+func (s Store) Update(ctx context.Context, manager *Manager, p StorePlugin) (string, error) {
+	root, dir, err := s.downloadAndExtract(ctx, p)
 	if err != nil {
 		return "", err
 	}
-	if entry.Manifest.ID != p.ID || entry.Manifest.Version != p.Version || entry.Manifest.Name != p.Name {
-		return "", errors.New("downloaded plugin does not match catalog identity/version")
-	}
-	if err = ctx.Err(); err != nil {
-		return "", err
-	}
-	return manager.Install(dir)
+	defer os.RemoveAll(root)
+	return manager.Update(dir)
 }
 
 // Packages have exactly one top-level directory named after the plugin ID.

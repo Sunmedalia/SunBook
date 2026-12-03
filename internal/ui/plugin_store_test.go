@@ -1,11 +1,20 @@
 package ui
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"testing"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
-	"testing"
 )
 
 func TestPluginStoreSearchAndInstalledDetails(t *testing.T) {
@@ -65,4 +74,436 @@ func TestPluginProxySaveFailureKeepsSelection(t *testing.T) {
 	if a.cfg.PluginUseGHProxy {
 		t.Fatal("failed save changed proxy")
 	}
+}
+
+type uiStoreRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f uiStoreRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPluginStoreOneClickUpdatePreservesSettingsReviewsAndHandlesFailure(t *testing.T) {
+	pkg100, err := os.ReadFile("../../marketplace/packages/send-to-terminal-1.0.0.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg110, err := os.ReadFile("../../marketplace/packages/send-to-terminal-1.1.0.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum100 := sha256.Sum256(pkg100)
+	sum110 := sha256.Sum256(pkg110)
+
+	const url100 = "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.0.0.zip"
+	const url110 = "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.0.zip"
+
+	p100 := plugin.StorePlugin{
+		ID:          "send-to-terminal",
+		Name:        "Send to Terminal",
+		Version:     "1.0.0",
+		Description: "Send selected code to terminal.",
+		Author:      "Sunmedalia",
+		Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+		Runtime:     "Python 3.9+ (python3)",
+		URL:         url100,
+		SHA256:      hex.EncodeToString(sum100[:]),
+	}
+	p110 := p100
+	p110.Version = "1.1.0"
+	p110.URL = url110
+	p110.SHA256 = hex.EncodeToString(sum110[:])
+
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+	a.plugins.Close()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+	a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case url100:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg100)), Header: make(http.Header), Request: r}, nil
+		case url110:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg110)), Header: make(http.Header), Request: r}, nil
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header), Request: r}, nil
+		}
+	})}
+
+	// 1. Install v1.0.0 via Store, enable it, and persist custom user settings.
+	if _, err := a.pluginStoreClient().Install(a.ctx, a.plugins, p100); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	if a.pluginStatuses[0].Entry.Manifest.Version != "1.0.0" {
+		t.Fatalf("expected v1.0.0 installed, got %+v", a.pluginStatuses[0])
+	}
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	savedSettings := map[string]map[string]any{
+		"send-to-terminal": {
+			"agent-patterns":  "my-custom-agent",
+			"target-strategy": "prefer-agent",
+		},
+	}
+	if err := config.SavePluginSettings(a.cfg.FilePath, savedSettings); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.PluginSettings = savedSettings
+
+	// 2. Failed update (bad SHA-256) must preserve running v1.0.0, config, and settings.
+	bad110 := p110
+	bad110.SHA256 = strings.Repeat("0", 64)
+	a.pluginCatalog = []plugin.StorePlugin{bad110}
+	a.showPluginStore()
+	a.draw()
+
+	// Two-pane Store shows Update (primary) and Manage (secondary).
+	var updateAct, manageAct pluginStoreAction
+	for _, act := range a.modal.Store.Actions {
+		if act.ID == "update" {
+			updateAct = act
+		}
+		if act.ID == "manage" {
+			manageAct = act
+		}
+	}
+	if updateAct.Rect.W == 0 || !updateAct.Primary || manageAct.Rect.W == 0 || manageAct.Primary {
+		t.Fatalf("expected primary Update and secondary Manage actions, got %+v", a.modal.Store.Actions)
+	}
+
+	// Clicking Manage opens plugin details with Update entry at top.
+	click(a, manageAct.Rect.X+1, manageAct.Rect.Y)
+	if a.modal == nil || a.modal.Title != "Send to Terminal" || len(a.modal.Items) == 0 || !strings.Contains(a.modal.Items[0].Label, "Update to 1.1.0") {
+		t.Fatalf("expected Manage details to offer Update to 1.1.0: %+v", a.modal)
+	}
+	a.modal = nil
+
+	// Trigger failed update via Store Ctrl+D.
+	a.showPluginStore()
+	a.draw()
+	a.key(tcell.NewEventKey(tcell.KeyCtrlD, "", tcell.ModCtrl))
+	waitPluginUI(t, a, func() bool { return !a.pluginStoreInstalling && strings.Contains(a.message, "SHA-256") })
+	if a.pluginStatuses[0].State != plugin.Ready || a.pluginStatuses[0].Entry.Manifest.Version != "1.0.0" {
+		t.Fatalf("failed update disrupted running v1.0.0: %+v", a.pluginStatuses[0])
+	}
+	cfgAfterFail, err := config.Load(a.cfg.FilePath)
+	if err != nil || !cfgAfterFail.Plugins["send-to-terminal"].Enabled {
+		t.Fatalf("failed update altered enabled preference: %+v err=%v", cfgAfterFail.Plugins, err)
+	}
+
+	// 3. Valid one-click update from Store button replaces v1.0.0 -> v1.1.0,
+	// persists disabled state, preserves .plugin-settings.json, and opens permission review.
+	a.pluginCatalog = []plugin.StorePlugin{p110}
+	a.storePluginDetails(p110)
+	if len(a.modal.Items) < 2 || !strings.Contains(a.modal.Items[0].Label, "Update to 1.1.0 from GitHub") || a.modal.Items[1].Label != "Manage installed plugin" {
+		t.Fatalf("unexpected details modal items for updateable plugin: %+v", a.modal.Items)
+	}
+	a.modal = nil
+
+	a.showPluginStore()
+	a.draw()
+	updateAct = pluginStoreAction{}
+	for _, act := range a.modal.Store.Actions {
+		if act.ID == "update" {
+			updateAct = act
+			break
+		}
+	}
+	click(a, updateAct.Rect.X+1, updateAct.Rect.Y)
+
+	// Wait until update finishes, refreshes, and opens the permission review modal for v1.1.0.
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginStoreInstalling && !a.pluginRefreshing &&
+			len(a.pluginStatuses) == 1 &&
+			a.pluginStatuses[0].Entry.Manifest.Version == "1.1.0" &&
+			a.pluginStatuses[0].State == plugin.Disabled &&
+			a.modal != nil && a.modal.Title == "Enable Send to Terminal?"
+	})
+	if !strings.Contains(a.modal.Subtitle, "v1.1.0") {
+		t.Fatalf("expected v1.1.0 in review subtitle, got %q", a.modal.Subtitle)
+	}
+
+	// Verify disabled state persisted on disk and user plugin settings were preserved.
+	cfgAfterUpdate, err := config.Load(a.cfg.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgAfterUpdate.Plugins["send-to-terminal"].Enabled {
+		t.Fatal("updated plugin must remain disabled on disk until reviewed")
+	}
+	if cfgAfterUpdate.PluginSettings["send-to-terminal"]["agent-patterns"] != "my-custom-agent" ||
+		cfgAfterUpdate.PluginSettings["send-to-terminal"]["target-strategy"] != "prefer-agent" {
+		t.Fatalf("update did not preserve user plugin settings: %+v", cfgAfterUpdate.PluginSettings)
+	}
+
+	// 4. Accepting the review modal enables v1.1.0 and exposes the new toolbar Send button beside Find.
+	a.modalAccept()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	filePath := filepath.Join(a.root, "demo.go")
+	writeOpenFixture(t, filePath, "package demo\n")
+	if err := a.openFile(filePath, false); err != nil {
+		t.Fatal(err)
+	}
+	a.draw()
+	foundSend := false
+	for _, b := range a.buttons {
+		if b.Y == 0 && b.Command == "plugin.send-to-terminal/send" {
+			foundSend = true
+			break
+		}
+	}
+	if !foundSend {
+		t.Fatalf("updated send-to-terminal v1.1.0 did not expose editor toolbar Send button: %+v", a.buttons)
+	}
+
+	// 5. While an update finishes, an unrelated open modal must not be interrupted.
+	a.pluginReviewAfterRefresh = "send-to-terminal"
+	a.setPluginEnabled(a.pluginStatuses[0], false)
+	a.palette()
+	paletteModal := a.modal
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Disabled })
+	if a.modal != paletteModal {
+		t.Fatalf("background refresh interrupted open modal: got %+v", a.modal)
+	}
+}
+
+func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
+	pkg100, err := os.ReadFile("../../marketplace/packages/send-to-terminal-1.0.0.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg110, err := os.ReadFile("../../marketplace/packages/send-to-terminal-1.1.0.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum100 := sha256.Sum256(pkg100)
+	sum110 := sha256.Sum256(pkg110)
+
+	const url100 = "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.0.0.zip"
+	const url110 = "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.0.zip"
+
+	p100 := plugin.StorePlugin{
+		ID:          "send-to-terminal",
+		Name:        "Send to Terminal",
+		Version:     "1.0.0",
+		Description: "Send selected code to terminal.",
+		Author:      "Sunmedalia",
+		Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+		Runtime:     "Python 3.9+ (python3)",
+		URL:         url100,
+		SHA256:      hex.EncodeToString(sum100[:]),
+	}
+	p110 := p100
+	p110.Version = "1.1.0"
+	p110.URL = url110
+	p110.SHA256 = hex.EncodeToString(sum110[:])
+
+	otherPlugin := plugin.StorePlugin{
+		ID:          "text-tools",
+		Name:        "Text Tools",
+		Version:     "1.0.4",
+		Description: "Count words.",
+		Author:      "Sunmedalia",
+		Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+		Runtime:     "Python 3.9+ (python3)",
+		URL:         "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.4.zip",
+		SHA256:      strings.Repeat("b", 64),
+	}
+
+	t.Run("OpenStoreSyncsAfterUpdateAndKeepsOtherInstallLabelAndClearsLastResult", func(t *testing.T) {
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 120, Y: 34})
+		a.screen.Sync()
+		a.plugins.Close()
+		a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+		a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+
+		downloadStarted := make(chan struct{}, 1)
+		releaseDownload := make(chan struct{})
+		a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.String() {
+			case url100:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg100)), Header: make(http.Header), Request: r}, nil
+			case url110:
+				select {
+				case downloadStarted <- struct{}{}:
+				default:
+				}
+				<-releaseDownload
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg110)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+			}
+		})}
+
+		if _, err := a.pluginStoreClient().Install(a.ctx, a.plugins, p100); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+		a.lastPluginResult = &pluginOutcome{id: "send-to-terminal", name: "Send to Terminal"}
+
+		// Kick off update, then re-open Store while download is in progress.
+		a.pluginCatalog = []plugin.StorePlugin{p110, otherPlugin}
+		a.updateStorePlugin(p110, "1.0.0")
+		<-downloadStarted
+
+		a.showPluginStore()
+		// Highlight uninstalled Text Tools while Send to Terminal is updating:
+		// its button must stay "Install" (disabled), NOT "Installing…".
+		a.modal.Selected = 1
+		a.draw()
+		for _, act := range a.modal.Store.Actions {
+			if act.ID == "install" && (act.Label != "Install" || !act.Disabled) {
+				t.Fatalf("unrelated plugin button during another plugin's update = %+v, want disabled 'Install'", act)
+			}
+		}
+
+		// Filter to Send to Terminal and keep Store open until update completes.
+		a.modal.Input = "Send"
+		a.modal.Cursor = len(a.modal.Input)
+		a.filterModal()
+		a.modal.Selected = 0
+		a.draw()
+		if !strings.Contains(fullScreenDump(a), "Updating…") {
+			t.Fatalf("expected Updating… while update in progress:\n%s", fullScreenDump(a))
+		}
+
+		close(releaseDownload)
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginStoreInstalling && !a.pluginRefreshing &&
+				a.modal != nil && a.modal.Store != nil &&
+				a.modal.Store.Counts.Updates == 0
+		})
+		if a.modal.Input != "Send" {
+			t.Fatalf("Store refresh lost search query: %q", a.modal.Input)
+		}
+		if a.lastPluginResult != nil {
+			t.Fatalf("stale lastPluginResult for updated plugin was not cleared: %+v", a.lastPluginResult)
+		}
+		a.draw()
+		dump := fullScreenDump(a)
+		if strings.Contains(dump, "Update available") || !strings.Contains(dump, "Installed 1.1.0") {
+			t.Fatalf("open Store modal did not refresh to v1.1.0:\n%s", dump)
+		}
+		for _, act := range a.modal.Store.Actions {
+			if act.ID == "update" {
+				t.Fatalf("stale Update button remained after update completed: %+v", a.modal.Store.Actions)
+			}
+		}
+	})
+
+	t.Run("InvalidAndMissingDirectoryPluginsNeverMisclassifiedAsUpdatable", func(t *testing.T) {
+		if storeHasUpdate("", "1.1.0") || storeHasUpdate("1.0.0", "") {
+			t.Fatal("storeHasUpdate must return false for empty version")
+		}
+
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 120, Y: 34})
+		a.screen.Sync()
+		a.plugins.Close()
+		a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+		a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+		a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() == url110 {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg110)), Header: make(http.Header), Request: r}, nil
+			}
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		})}
+		a.pluginCatalog = []plugin.StorePlugin{p110}
+
+		// Case 1: Missing directory for an enabled plugin -> treated as available to reinstall.
+		a.cfg.Plugins = map[string]plugin.Preference{"send-to-terminal": {Enabled: true, Fingerprint: "old"}}
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Invalid
+		})
+
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Installed != 0 || a.modal.Store.Counts.Updates != 0 || a.modal.Store.Counts.Available != 1 {
+			t.Fatalf("missing-dir plugin misclassified in Store counts: %+v", a.modal.Store.Counts)
+		}
+		a.storePluginDetails(p110)
+		if a.modal.Items[0].Label != "Install from GitHub" {
+			t.Fatalf("missing-dir plugin details should offer Install from GitHub, got %+v", a.modal.Items)
+		}
+		a.modal = nil
+		a.pluginSelected = 0
+		a.pluginDetails()
+		for _, it := range a.modal.Items {
+			if strings.Contains(it.Label, "Update to") {
+				t.Fatalf("Invalid missing-dir pluginDetails unexpectedly offered Update: %+v", a.modal.Items)
+			}
+		}
+		a.modal = nil
+
+		// Clicking Install from Store succeeds and reinstalls cleanly.
+		a.installStorePlugin(p110)
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginStoreInstalling && !a.pluginRefreshing &&
+				len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Disabled &&
+				a.pluginStatuses[0].Entry.Manifest.Version == "1.1.0"
+		})
+
+		// Case 2: Corrupted plugin.json on disk (folder exists, Version == "") ->
+		// counted as installed, NOT updatable, and no broken empty-version strings.
+		if err := os.WriteFile(filepath.Join(a.pluginDirectory(), "send-to-terminal", "plugin.json"), []byte("{bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Invalid })
+
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 0 {
+			t.Fatalf("corrupt-manifest plugin misclassified in Store counts: %+v", a.modal.Store.Counts)
+		}
+		dump := fullScreenDump(a)
+		if !strings.Contains(dump, "Installed (invalid)") || strings.Contains(dump, "Installed  ↑") || strings.Contains(dump, "v · invalid") {
+			t.Fatalf("unexpected Store rendering for invalid plugin:\n%s", dump)
+		}
+		a.storePluginDetails(p110)
+		if !strings.Contains(a.modal.Subtitle, "Status: Installed (invalid)") || a.modal.Items[0].Label != "Manage installed plugin" {
+			t.Fatalf("unexpected details modal for invalid plugin: sub=%q items=%+v", a.modal.Subtitle, a.modal.Items)
+		}
+	})
+
+	t.Run("ConfigSaveFailurePreservedInUpdateNotification", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.plugins.Close()
+		a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+		a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+		a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.String() {
+			case url100:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg100)), Header: make(http.Header), Request: r}, nil
+			case url110:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg110)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+			}
+		})}
+
+		if _, err := a.pluginStoreClient().Install(a.ctx, a.plugins, p100); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+
+		// Break config.json so config.SavePlugins fails after the update swap succeeds.
+		if err := os.WriteFile(a.cfg.FilePath, []byte(`{"broken":`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.updateStorePlugin(p110, "1.0.0")
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginStoreInstalling && !a.pluginRefreshing &&
+				len(a.pluginStatuses) == 1 && a.pluginStatuses[0].Entry.Manifest.Version == "1.1.0"
+		})
+		if !strings.Contains(a.message, "could not save config") || !strings.Contains(a.message, "Updated Send to Terminal to 1.1.0") {
+			t.Fatalf("config save failure was overwritten in notification: %q", a.message)
+		}
+	})
 }
