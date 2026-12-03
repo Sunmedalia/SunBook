@@ -93,11 +93,11 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 	a.fill(rect{r.X, r.Y, r.W, 1}, headerStyle)
 
 	isAction := p.Kind == "action"
-	active := selectedMode == a.cfg.FileIcons
+	saved := selectedMode == a.cfg.FileIcons
 	title := fileIconModeLabel(selectedMode)
 	resolved := a.resolveFileIconMode(selectedMode)
 	if isAction {
-		active = selectedMode == a.cfg.ActivityIcons
+		saved = selectedMode == a.cfg.ActivityIcons
 		title = actionIconModeLabel(selectedMode)
 		resolved = a.resolveActivityIconMode(selectedMode)
 	}
@@ -111,7 +111,9 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 
 	badge := " PREVIEW "
 	badgeStyle := headerStyle.Background(a.colors.raised).Foreground(a.base.GetForeground()).Bold(true)
-	if active {
+	if saved && a.iconCaps.ExplicitOverride {
+		badge = " SAVED "
+	} else if saved {
 		badge = " ACTIVE "
 		badgeStyle = headerStyle.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
 		if a.usesTerminalPalette() {

@@ -134,7 +134,15 @@ func (a *App) activityIconsSummary() string {
 	}
 }
 
+func (a *App) iconPickerText(subtitle, effective string) (string, string) {
+	if a.iconCaps.ExplicitOverride {
+		return effective + " via " + a.iconCaps.Reason, "↑/↓ preview · Ctrl+↑/↓ scroll · Enter saves · Esc cancels"
+	}
+	return subtitle, "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels"
+}
+
 func (a *App) chooseFileIcons() {
+	subtitle, hint := a.iconPickerText("Files & semantic folders · live preview", fileIconModeLabel(a.effectiveFileIcons()))
 	var choices []item
 	selected := 0
 	autoDetail := "Smart · " + fileIconModeLabel(a.resolveFileIconMode("auto"))
@@ -145,14 +153,18 @@ func (a *App) chooseFileIcons() {
 		{"classic", "Classic", "Universal text"},
 	} {
 		choice := choice
-		label := choice.label
+		label, detail := choice.label, choice.detail
 		if a.cfg.FileIcons == choice.name {
-			label += " · current"
+			if a.iconCaps.ExplicitOverride {
+				detail = "Saved · " + detail
+			} else {
+				label += " · current"
+			}
 			selected = len(choices)
 		}
 		choices = append(choices, item{
 			Label:     label,
-			Detail:    choice.detail,
+			Detail:    detail,
 			IconTheme: choice.name,
 			Action: func() {
 				a.cfg.FileIcons = choice.name
@@ -162,15 +174,16 @@ func (a *App) chooseFileIcons() {
 	}
 	a.setModal(&modal{
 		Title:       "File Icon Theme",
-		Subtitle:    "Files & semantic folders · live preview",
+		Subtitle:    subtitle,
 		Items:       choices,
 		Selected:    selected,
 		IconPreview: &iconPreview{Kind: "file"},
-		Hint:        "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
+		Hint:        hint,
 	})
 }
 
 func (a *App) chooseActionIcons() {
+	subtitle, hint := a.iconPickerText("Toolbar, activity bar & panels · live preview", actionIconModeLabel(a.effectiveActivityIcons()))
 	var choices []item
 	selected := 0
 	autoDetail := "Smart · " + actionIconModeLabel(a.resolveActivityIconMode("auto"))
@@ -181,14 +194,18 @@ func (a *App) chooseActionIcons() {
 		{"ascii", "ASCII", "7-bit safe"},
 	} {
 		choice := choice
-		label := choice.label
+		label, detail := choice.label, choice.detail
 		if a.cfg.ActivityIcons == choice.name {
-			label += " · current"
+			if a.iconCaps.ExplicitOverride {
+				detail = "Saved · " + detail
+			} else {
+				label += " · current"
+			}
 			selected = len(choices)
 		}
 		choices = append(choices, item{
 			Label:     label,
-			Detail:    choice.detail,
+			Detail:    detail,
 			IconTheme: choice.name,
 			Action: func() {
 				a.cfg.ActivityIcons = choice.name
@@ -198,11 +215,11 @@ func (a *App) chooseActionIcons() {
 	}
 	a.setModal(&modal{
 		Title:       "Button & Sidebar Icons",
-		Subtitle:    "Toolbar, activity bar & panels · live preview",
+		Subtitle:    subtitle,
 		Items:       choices,
 		Selected:    selected,
 		IconPreview: &iconPreview{Kind: "action"},
-		Hint:        "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
+		Hint:        hint,
 	})
 }
 
@@ -212,6 +229,10 @@ func (a *App) rememberIcons(message string) {
 	a.fileClick = fileClick{}
 	if a.cfg.FilePath != "" {
 		if err := config.SaveIcons(a.cfg.FilePath, a.cfg.FileIcons, a.cfg.ActivityIcons); err != nil {
+			if a.iconCaps.ExplicitOverride {
+				a.notify("Could not save icon preferences: " + err.Error())
+				return
+			}
 			a.notify("Icons applied for this session; could not save: " + err.Error())
 			return
 		}

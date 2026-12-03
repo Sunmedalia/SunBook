@@ -451,7 +451,7 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 }
 
 func TestSunbookIconsEnvOverrideAppliesOverSavedConfigWithoutBreakingPreview(t *testing.T) {
-	a, _ := testApp(t)
+	a, mt := testApp(t)
 	a.cfg.FileIcons = "expressive"
 	a.cfg.ActivityIcons = "nerd"
 	a.iconCaps = terminal.DetectIconCapabilities(func(k string) string {
@@ -476,6 +476,41 @@ func TestSunbookIconsEnvOverrideAppliesOverSavedConfigWithoutBreakingPreview(t *
 	}
 	if got := a.actionIconForMode("nerd", "file.open", "Open"); got != "\uf07c" {
 		t.Fatalf("previewing nerd under SUNBOOK_ICONS=ascii failed: got %q", got)
+	}
+
+	pickers := []struct {
+		open      func()
+		saved     string
+		effective string
+	}{
+		{a.chooseFileIcons, "Expressive", "Classic"},
+		{a.chooseActionIcons, "Nerd Font", "ASCII"},
+	}
+	for _, size := range []vt.Coord{{X: 110, Y: 32}, {X: 70, Y: 16}} {
+		mt.SetSize(size)
+		a.screen.Sync()
+		for _, picker := range pickers {
+			picker.open()
+			a.draw()
+			dump := fullScreenDump(a)
+			for _, want := range []string{picker.effective + " via SUNBOOK_ICONS=ascii", "Enter saves"} {
+				if !strings.Contains(dump, want) {
+					t.Fatalf("picker at %dx%d is missing %q:\n%s", size.X, size.Y, want, dump)
+				}
+			}
+			y := a.modal.ListY + a.modal.Selected - a.modal.Top
+			row := screenRowText(a, y)
+			if !strings.Contains(row, picker.saved) || !strings.Contains(row, "Saved ·") {
+				t.Fatalf("selected row does not identify the saved mode: %q", row)
+			}
+			if r := a.modal.IconPreview.Rect; r.W > 0 {
+				header := screenRowSlice(a, r.X, r.Y, r.W)
+				if !strings.Contains(header, " SAVED ") || strings.Contains(header, " ACTIVE ") {
+					t.Fatalf("preview header mislabels saved mode: %q", header)
+				}
+			}
+			a.modal = nil
+		}
 	}
 
 	// Clearing SUNBOOK_ICONS restores the saved explicit settings.
