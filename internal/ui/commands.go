@@ -273,10 +273,29 @@ func (a *App) execute(id string) {
 	a.notify("Unknown command: " + id)
 }
 func (a *App) palette() {
+	mode := a.effectiveActivityIcons()
+	maxIconW := 1
+	for _, cmd := range a.commands {
+		if icon := a.actionIconForMode(mode, cmd.ID, cmd.Label); icon != "" {
+			maxIconW = max(maxIconW, text.Width(icon, 4))
+		}
+	}
+	slot := maxIconW + 1
+	if mode == "nerd" {
+		slot = max(3, maxIconW+2)
+	}
 	var items []item
 	for _, cmd := range a.commands {
 		cmd := cmd
-		items = append(items, item{Label: a.actionLabel(cmd.ID, cmd.Label, false), Detail: strings.Join(a.commandKeys(cmd.ID), " / "), Action: func() { a.execute(cmd.ID) }})
+		icon := a.actionIconForMode(mode, cmd.ID, cmd.Label)
+		items = append(items, item{
+			Label:     cmd.Label,
+			Icon:      icon,
+			IconColor: a.actionIconColor(cmd.ID),
+			IconSlot:  slot,
+			Detail:    strings.Join(a.commandKeys(cmd.ID), " / "),
+			Action:    func() { a.execute(cmd.ID) },
+		})
 	}
 	a.setModal(&modal{Title: "Command Palette", InputEnabled: true, Filter: true, Items: items, Hint: "Type a command · Enter runs · Esc closes"})
 }

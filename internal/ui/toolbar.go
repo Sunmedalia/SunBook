@@ -102,8 +102,33 @@ func (a *App) buttonEnabled(id string) bool {
 }
 
 func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
+	return a.drawButtonForMode(a.effectiveActivityIcons(), x, y, label, id, hint, active, true)
+}
+
+func (a *App) drawButtonForMode(mode string, x, y int, label, id, hint string, active, interactive bool) int {
+	icon, rest, hasIcon := a.splitButtonIcon(mode, id, label)
+	return a.drawButtonParts(x, y, label, icon, rest, hasIcon, id, hint, active, interactive)
+}
+
+func (a *App) drawPluginButton(x, y int, glyph, textLabel, id, hint string, active bool) int {
+	label := textLabel
+	icon, rest, hasIcon := "", textLabel, false
+	if glyph != "" {
+		if textLabel == "" {
+			label = glyph
+			icon, rest, hasIcon = glyph, "", true
+		} else {
+			gap := iconGap(glyph)
+			label = glyph + gap + textLabel
+			icon, rest, hasIcon = glyph, gap+textLabel, true
+		}
+	}
+	return a.drawButtonParts(x, y, label, icon, rest, hasIcon, id, hint, active, true)
+}
+
+func (a *App) drawButtonParts(x, y int, label, icon, rest string, hasIcon bool, id, hint string, active, interactive bool) int {
 	width := text.Width(label, 4) + 2
-	enabled := a.buttonEnabled(id)
+	enabled := !interactive || a.buttonEnabled(id)
 	style := a.base.Background(a.colors.raised)
 	primary := id == "file.save" || id == "git.commit" || id == "search.run" ||
 		id == "plugins.previewApply" || id == "plugins.selectedRun" ||
@@ -120,13 +145,14 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 	if active {
 		style = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
 	}
-	if a.hoverCommand == id && enabled {
+	hovered := interactive && a.hoverCommand == id && enabled
+	if hovered {
 		style = style.Background(a.colors.hover).Bold(true)
 		if primary {
 			style = style.Background(mix(a.accent.GetForeground(), a.base.GetForeground(), 20))
 		}
 	}
-	pressed := enabled && a.pressedCommand == id && time.Now().Before(a.pressedUntil)
+	pressed := interactive && enabled && a.pressedCommand == id && time.Now().Before(a.pressedUntil)
 	if pressed {
 		style = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
 	}
@@ -135,17 +161,36 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 		hint += " · unavailable"
 	}
 	a.fill(rect{x, y, width, 1}, style)
-	a.put(x+1, y, width-2, label, style)
+	if hasIcon && enabled && !primary && !active && !pressed {
+		iconColor := a.actionIconColor(id)
+		if hovered && iconColor == a.colors.muted {
+			iconColor = a.base.GetForeground()
+		}
+		iconW := text.Width(icon, 4)
+		a.put(x+1, y, min(width-2, iconW), icon, style.Foreground(iconColor))
+		if rest != "" && width-2-iconW > 0 {
+			a.put(x+1+iconW, y, width-2-iconW, rest, style)
+		}
+	} else {
+		a.put(x+1, y, width-2, label, style)
+	}
 	// Thin opposing edges suggest a raised face without taking another row.
+	// Compact icon-only Nerd Font buttons keep their trailing cell blank so
+	// proportional Nerd Font glyphs expand naturally instead of colliding with ▕.
 	if enabled {
 		left, right := mix(style.GetBackground(), a.base.GetForeground(), 26), a.colors.shadow
 		if pressed {
 			left, right = right, left
 		}
 		a.put(x, y, 1, "▏", style.Foreground(left))
-		a.put(x+width-1, y, 1, "▕", style.Foreground(right))
+		compactNerd := hasIcon && rest == "" && isNerdGlyph(icon)
+		if !compactNerd {
+			a.put(x+width-1, y, 1, "▕", style.Foreground(right))
+		}
 	}
-	a.buttons = append(a.buttons, button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
+	if interactive {
+		a.buttons = append(a.buttons, button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
+	}
 	return width
 }
 
@@ -194,9 +239,12 @@ func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
 }
 
 type placedPluginToolbarButton struct {
-	button editorToolbarPluginButton
-	label  string
-	width  int
+	button  editorToolbarPluginButton
+	glyph   string
+	text    string
+	label   string
+	width   int
+	compact bool
 }
 
 func (a *App) placeEditorToolbarPluginButtons(w, leftFullX, leftCoreX, findX int) ([]placedPluginToolbarButton, int) {
@@ -211,13 +259,18 @@ func (a *App) placeEditorToolbarPluginButtons(w, leftFullX, leftCoreX, findX int
 		placed := make([]placedPluginToolbarButton, 0, len(pluginButtons))
 		total := 0
 		for _, pb := range pluginButtons {
+			glyph := a.pluginToolbarIcon(pb.Icon)
+			textLabel := strings.TrimSpace(pb.Label)
+			if compact {
+				textLabel = ""
+			}
 			label := a.pluginToolbarLabel(pb.Icon, pb.Label, compact)
 			btnW := text.Width(label, 4) + 2
 			need := btnW + 1
 			if total+need > budget {
 				break
 			}
-			placed = append(placed, placedPluginToolbarButton{button: pb, label: label, width: btnW})
+			placed = append(placed, placedPluginToolbarButton{button: pb, glyph: glyph, text: textLabel, label: label, width: btnW, compact: compact})
 			total += need
 		}
 		return placed, total
@@ -248,7 +301,11 @@ func (a *App) drawToolbar() {
 	x := 1
 	if w >= 60 {
 		a.put(x, 0, 8, "SUNBOOK", a.accent.Bold(true))
-		x = 10
+		if w >= 100 {
+			x = 10
+		} else {
+			x = 9
+		}
 	}
 	actions := []struct {
 		label, id, hint        string
@@ -304,7 +361,7 @@ func (a *App) drawToolbar() {
 			rightX = findX - totalW
 			px := rightX
 			for _, item := range placed {
-				px += a.drawButton(px, 0, item.label, item.button.CommandID, item.button.Hint, item.button.Active) + 1
+				px += a.drawPluginButton(px, 0, item.glyph, item.text, item.button.CommandID, item.button.Hint, item.button.Active) + 1
 			}
 		}
 	}

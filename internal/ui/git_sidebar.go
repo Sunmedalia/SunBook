@@ -154,8 +154,10 @@ func (a *App) drawGitSidebar() {
 		}
 		a.buttons = append(a.buttons, button{rect: rect{r.X, r.Y + 1, r.W, 1}, Command: "git.branches", Hint: "Manage branches: switch, create, rename, merge and delete (b)", Disabled: a.gitBusy})
 	}
-	a.put(r.X+1, r.Y+1, 2, a.actionIcon("git.branches", "Branches"), branchStyle.Foreground(a.colors.folder))
-	a.put(r.X+3, r.Y+1, r.W-4, fitLabel(branch, max(0, r.W-6-text.Width(suffix, 4))), branchStyle.Bold(true))
+	branchIcon := a.actionIcon("git.branches", "Branches")
+	branchIconSpan := text.Width(branchIcon+iconGap(branchIcon), 4)
+	a.put(r.X+1, r.Y+1, min(branchIconSpan, max(0, r.W-2)), branchIcon, branchStyle.Foreground(a.colors.folder))
+	a.put(r.X+1+branchIconSpan, r.Y+1, max(0, r.W-2-branchIconSpan), fitLabel(branch, max(0, r.W-4-branchIconSpan-text.Width(suffix, 4))), branchStyle.Bold(true))
 	if a.git.Root != "" {
 		a.put(r.X+r.W-3-text.Width(suffix, 4), r.Y+1, 1, "▾", branchStyle.Foreground(a.colors.muted))
 	}
@@ -192,6 +194,8 @@ func (a *App) drawGitSidebar() {
 	}
 	if a.gitBusy {
 		label = "Working…"
+	} else if withIcon := a.actionLabel("git.commit", label, false); text.Width(withIcon, 4) <= max(0, commitWidth-2) {
+		label = withIcon
 	}
 	label = fitLabel(label, max(0, commitWidth-2))
 	padding := max(0, commitWidth-2-text.Width(label, 4))

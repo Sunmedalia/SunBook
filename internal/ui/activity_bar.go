@@ -6,20 +6,20 @@ import (
 	"sunbook/internal/text"
 )
 
-// Nerd Font symbols keep the activities compact and visually consistent.
-// Unicode mode is available for terminals using an unpatched font.
+// Activity bar icons route through actionIcon so Nerd Font, Unicode, and ASCII
+// modes stay consistent across the entire workbench.
 func (a *App) drawActivityBar() {
 	r := a.activityRect
 	if r.W == 0 {
 		return
 	}
 	a.fill(r, a.base.Background(a.colors.inset))
-	entries := []struct{ view, id, hint, icon, fallback string }{
-		{"Explorer", "activity.explorer", "Explorer (Ctrl+Shift+E)", "\uf07b", "▤"},
-		{"Search", "activity.search", "Search workspace (Ctrl+Shift+F)", "\uf002", "⌕"},
-		{"Git", "activity.git", "Source Control (Ctrl+Shift+G)", "\uf126", "⎇"},
-		{"Plugins", "activity.plugins", "Plugins: install, run and manage extensions (Ctrl+Shift+X)", "\uf12e", "◇"},
-		{"Remote", "activity.remote", "Remote-SSH: connect to remote hosts (Ctrl+Shift+R)", "\uf233", "⇄"},
+	entries := []struct{ view, id, hint string }{
+		{"Explorer", "activity.explorer", "Explorer (Ctrl+Shift+E)"},
+		{"Search", "activity.search", "Search workspace (Ctrl+Shift+F)"},
+		{"Git", "activity.git", "Source Control (Ctrl+Shift+G)"},
+		{"Plugins", "activity.plugins", "Plugins: install, run and manage extensions (Ctrl+Shift+X)"},
+		{"Remote", "activity.remote", "Remote-SSH: connect to remote hosts (Ctrl+Shift+R)"},
 	}
 	for i, entry := range entries {
 		tile := rect{r.X, r.Y + i*3, r.W, 3}
@@ -40,10 +40,7 @@ func (a *App) drawActivityBar() {
 			style = style.Background(a.colors.selection).Foreground(a.accent.GetForeground())
 		}
 		a.fill(face, style)
-		icon := entry.icon
-		if a.cfg.ActivityIcons == "unicode" {
-			icon = entry.fallback
-		}
+		icon := a.actionIcon(entry.id, entry.view)
 		iconWidth := text.Width(icon, 4)
 		x := face.X + max(0, (face.W-iconWidth)/2)
 		a.put(x, face.Y, iconWidth, icon, style)
@@ -58,7 +55,7 @@ func (a *App) drawActivityBar() {
 		if a.hoverCommand == "app.settings" {
 			style = style.Background(a.colors.hover).Foreground(a.accent.GetForeground())
 		}
-		if a.modal != nil && (a.modal.Title == "Settings" || a.modal.Title == "Color Theme" || a.modal.Title == "File Icon Theme" || a.modal.Title == "Button & Sidebar Icons") {
+		if a.modal != nil && (a.modal.Title == "Settings" || a.modal.Title == "Color Theme" || a.modal.Title == "File Icon Theme" || a.modal.Title == "Button & Sidebar Icons" || a.modal.Title == "Font Display") {
 			style = style.Background(a.colors.selection).Foreground(a.accent.GetForeground())
 		}
 		face := rect{tile.X + 1, tile.Y + 1, tile.W - 2, 1}

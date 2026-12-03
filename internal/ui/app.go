@@ -47,12 +47,16 @@ type item struct {
 	Search        string
 	Badge         string
 	BadgeKind     string
+	Icon          string
+	IconColor     tcell.Color
+	IconSlot      int
 	Path          string
 	Line          int
 	Dir           bool
 	Action        func()
 	Swatch        [3]string
 	FontPreset    string
+	IconTheme     string
 	Matches       []int
 }
 type modal struct {
@@ -61,6 +65,7 @@ type modal struct {
 	Preview                      *pickerPreview
 	Store                        *pluginStoreModal
 	FontPreview                  *fontDisplayPreview
+	IconPreview                  *iconPreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()
@@ -264,6 +269,7 @@ type App struct {
 	terminalMenu                                          *terminalMenu
 	themeSyntax                                           string
 	terminalColors                                        terminal.DefaultColors
+	iconCaps                                              terminal.IconCapabilities
 	themeColorCache                                       map[tcell.Color]tcell.Color
 	fileCheck                                             bool
 	fileCheckForce                                        bool
@@ -353,6 +359,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
 	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
+	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)

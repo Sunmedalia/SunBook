@@ -193,7 +193,7 @@ func TestToolbarClicksSaveUndoRedoFindAndSplit(t *testing.T) {
 func TestButtonsStayWithinScreenAndAvoidOverlap(t *testing.T) {
 	a, mt := testApp(t)
 	a.panelVisible = true
-	for _, icons := range []string{"nerd", "unicode"} {
+	for _, icons := range []string{"auto", "nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = icons
 		for _, size := range []vt.Coord{{X: 140, Y: 40}, {X: 110, Y: 32}, {X: 100, Y: 28}, {X: 80, Y: 24}, {X: 45, Y: 20}, {X: 24, Y: 10}, {X: 6, Y: 3}} {
 			mt.SetSize(size)
