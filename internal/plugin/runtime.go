@@ -47,9 +47,12 @@ type runtime struct {
 	done     chan struct{}
 	mu       sync.Mutex
 	status   Status
+	inFlight int
 	changed  func()
 	failures []time.Time
 }
+
+var ErrPluginBusy = errors.New("plugin is busy")
 
 var retryDelays = []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second}
 
@@ -79,21 +82,63 @@ func (r *runtime) set(state State, err error, p pluginWorker, retry time.Time) {
 	r.changed()
 }
 func (r *runtime) invoke(ctx context.Context, inv Invocation) (Result, error) {
-	state := r.snapshot().State
+	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
+	r.mu.Lock()
+	state := r.status.State
 	if state != Ready && state != Busy {
+		r.mu.Unlock()
 		return Result{}, fmt.Errorf("plugin is %s", state)
 	}
-	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
 	select {
 	case <-r.ctx.Done():
+		r.mu.Unlock()
 		return Result{}, errors.New("plugin stopped")
 	default:
 	}
 	select {
 	case r.jobs <- job:
+		r.inFlight++
 	default:
+		r.mu.Unlock()
 		return Result{}, errors.New("plugin command queue is full")
 	}
+	r.mu.Unlock()
+	select {
+	case got := <-job.result:
+		return got.result, got.err
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case <-r.ctx.Done():
+		return Result{}, errors.New("plugin stopped")
+	}
+}
+func (r *runtime) invokeStatusBar(ctx context.Context, inv Invocation) (Result, error) {
+	inv.statusBarPoll = true
+	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
+	r.mu.Lock()
+	state := r.status.State
+	if state == Busy || (state == Ready && r.inFlight > 0) {
+		r.mu.Unlock()
+		return Result{}, ErrPluginBusy
+	}
+	if state != Ready {
+		r.mu.Unlock()
+		return Result{}, fmt.Errorf("plugin is %s", state)
+	}
+	select {
+	case <-r.ctx.Done():
+		r.mu.Unlock()
+		return Result{}, errors.New("plugin stopped")
+	default:
+	}
+	select {
+	case r.jobs <- job:
+		r.inFlight++
+	default:
+		r.mu.Unlock()
+		return Result{}, ErrPluginBusy
+	}
+	r.mu.Unlock()
 	select {
 	case got := <-job.result:
 		return got.result, got.err
@@ -161,7 +206,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -177,58 +222,92 @@ func (r *runtime) loop(healthEvery time.Duration) {
 		case <-exited:
 			scheduleFault(errors.New("plugin process exited"))
 		case job := <-r.jobs:
-			if job.ctx.Err() != nil {
-				job.result <- callResult{err: job.ctx.Err()}
-				continue
-			}
-			if p == nil {
-				job.result <- callResult{err: fmt.Errorf("plugin is %s", r.snapshot().State)}
-				continue
-			}
-			r.set(Busy, nil, p, time.Time{})
-			ctx, cancel := context.WithTimeout(job.ctx, 5*time.Second)
-			stop := context.AfterFunc(r.ctx, cancel)
-			var result Result
-			err := p.call(ctx, "execute", job.invocation, &result)
-			stop()
-			cancel()
-			if err == nil && (len(result.Body) > 256*1024 || len(result.Message) > 4096 || len(result.Title) > 200 || len(result.Edits) > 10000) {
-				err = errors.New("plugin result exceeds display or edit limits")
-			}
-			if err == nil && !r.entry.Manifest.Allows(EditDocument) && len(result.Edits) > 0 {
-				err = &RPCError{Code: -32602, Message: "plugin lacks document.edit permission"}
-			}
-			if err == nil && result.Preview != nil {
-				preview := result.Preview
-				if (preview.Mode != "" && preview.Mode != "static") || preview.Kind != "markdown" || len(preview.Text) > 1024*1024 || !utf8.ValidString(preview.Text) || strings.ContainsRune(preview.Text, 0) {
-					err = errors.New("invalid Markdown preview; expected UTF-8 text up to 1 MiB without NUL")
+			finished := false
+			finish := func() {
+				if finished {
+					return
 				}
-			}
-			if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
-				err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
-			}
-			if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
-				err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews or terminal actions"}
-			}
-			if err == nil && result.Terminal != nil {
-				act := result.Terminal
-				if !r.entry.Manifest.Allows(WriteTerminal) {
-					err = &RPCError{Code: -32602, Message: "plugin lacks terminal.write permission"}
-				} else if len(result.Edits) > 0 || result.Preview != nil {
-					err = &RPCError{Code: -32602, Message: "terminal actions cannot be combined with document edits or previews"}
-				} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
-					(act.AgentText != "" && (len(act.AgentText) > MaxTerminalText || !utf8.ValidString(act.AgentText) || strings.ContainsRune(act.AgentText, 0))) ||
-					(act.TargetMode != "" && act.TargetMode != "auto" && act.TargetMode != "agent" && act.TargetMode != "shell") {
-					err = errors.New("invalid terminal action; expected non-empty UTF-8 text up to 256 KiB without NUL")
+				finished = true
+				r.mu.Lock()
+				if r.inFlight > 0 {
+					r.inFlight--
 				}
+				r.mu.Unlock()
 			}
-			job.result <- callResult{result: result, err: err}
-			var applicationError *RPCError
-			if err != nil && !errors.As(err, &applicationError) {
-				scheduleFault(err)
-			} else {
-				r.set(Ready, nil, p, time.Time{})
-			}
+			func() {
+				defer finish()
+				if job.ctx.Err() != nil {
+					finish()
+					job.result <- callResult{err: job.ctx.Err()}
+					return
+				}
+				if p == nil {
+					finish()
+					job.result <- callResult{err: fmt.Errorf("plugin is %s", r.snapshot().State)}
+					return
+				}
+				timeout := 5 * time.Second
+				if job.invocation.statusBarPoll {
+					timeout = 2 * time.Second
+				} else {
+					r.set(Busy, nil, p, time.Time{})
+				}
+				ctx, cancel := context.WithTimeout(job.ctx, timeout)
+				stop := context.AfterFunc(r.ctx, cancel)
+				var result Result
+				err := p.call(ctx, "execute", job.invocation, &result)
+				stop()
+				cancel()
+				if err == nil && (len(result.Body) > 256*1024 || len(result.Message) > 4096 || len(result.Title) > 200 || len(result.Edits) > 10000) {
+					err = errors.New("plugin result exceeds display or edit limits")
+				}
+				if err == nil && !r.entry.Manifest.Allows(EditDocument) && len(result.Edits) > 0 {
+					err = &RPCError{Code: -32602, Message: "plugin lacks document.edit permission"}
+				}
+				if err == nil && result.Preview != nil {
+					preview := result.Preview
+					if (preview.Mode != "" && preview.Mode != "static") || preview.Kind != "markdown" || len(preview.Text) > 1024*1024 || !utf8.ValidString(preview.Text) || strings.ContainsRune(preview.Text, 0) {
+						err = errors.New("invalid Markdown preview; expected UTF-8 text up to 1 MiB without NUL")
+					}
+				}
+				if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
+					err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
+				}
+				if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil) {
+					err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, terminal or status bar actions"}
+				}
+				if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
+					err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews or terminal actions"}
+				}
+				if err == nil && result.StatusBar != nil {
+					if sbErr := validateStatusBarResult(result.StatusBar); sbErr != nil {
+						err = sbErr
+					}
+				}
+				if err == nil && result.Terminal != nil {
+					act := result.Terminal
+					if !r.entry.Manifest.Allows(WriteTerminal) {
+						err = &RPCError{Code: -32602, Message: "plugin lacks terminal.write permission"}
+					} else if len(result.Edits) > 0 || result.Preview != nil {
+						err = &RPCError{Code: -32602, Message: "terminal actions cannot be combined with document edits or previews"}
+					} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
+						(act.AgentText != "" && (len(act.AgentText) > MaxTerminalText || !utf8.ValidString(act.AgentText) || strings.ContainsRune(act.AgentText, 0))) ||
+						(act.TargetMode != "" && act.TargetMode != "auto" && act.TargetMode != "agent" && act.TargetMode != "shell") {
+						err = errors.New("invalid terminal action; expected non-empty UTF-8 text up to 256 KiB without NUL")
+					}
+				}
+				var applicationError *RPCError
+				if err != nil && !errors.As(err, &applicationError) {
+					finish()
+					scheduleFault(err)
+				} else {
+					finish()
+					if !job.invocation.statusBarPoll {
+						r.set(Ready, nil, p, time.Time{})
+					}
+				}
+				job.result <- callResult{result: result, err: err}
+			}()
 		case <-health.C:
 			if p == nil {
 				continue
@@ -253,4 +332,28 @@ func validAgentTerminalIDs(ids []int) bool {
 		}
 	}
 	return true
+}
+
+func validateStatusBarResult(sb *StatusBarResult) error {
+	if sb == nil {
+		return nil
+	}
+	if !validStatusBarText(sb.Text, 160, 64) {
+		return errors.New("invalid statusBar text; expected single-line UTF-8 up to 64 columns without control characters")
+	}
+	if sb.ShortText != "" && !validStatusBarText(sb.ShortText, 80, 32) {
+		return errors.New("invalid statusBar shortText; expected single-line UTF-8 up to 32 columns without control characters")
+	}
+	if sb.Tooltip != "" && !validStatusBarText(sb.Tooltip, 200, 200) {
+		return errors.New("invalid statusBar tooltip; expected single-line UTF-8 up to 200 bytes without control characters")
+	}
+	switch sb.Tone {
+	case "", "normal", "muted", "accent", "success", "warning", "danger":
+	default:
+		return errors.New("invalid statusBar tone")
+	}
+	if sb.IntervalSeconds < 0 || sb.IntervalSeconds > 300 {
+		return errors.New("invalid statusBar intervalSeconds; expected 1–300")
+	}
+	return nil
 }

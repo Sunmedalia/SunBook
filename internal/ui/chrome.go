@@ -289,8 +289,9 @@ func (a *App) drawStatus(width, y int) {
 		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
 	}
-	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < rightX-2 {
-		a.put(badgeX, y, rightX-2-badgeX, fitLabel(a.message, rightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
+	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
+	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
+		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}
 	a.put(0, y, 1, "▎", style.Foreground(a.accent.GetForeground()))
 }

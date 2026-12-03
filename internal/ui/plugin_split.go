@@ -56,6 +56,14 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 	a.completion, a.completionDue = nil, zeroTime
 	if p.StaticBuffer != nil {
 		a.schedulePluginSplitPoll(p, out)
+		if out.docIndependent {
+			if out.result.Message != "" {
+				a.notify(out.result.Message)
+			} else {
+				a.notify("Read-only plugin panel · click Refresh (a) to update · source remains editable")
+			}
+			return
+		}
 		a.notify("Read-only explanation · AI results update automatically · source remains editable")
 		return
 	}
@@ -77,7 +85,11 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 			}
 			if time.Now().After(out.pollDeadline) {
 				out.polling = false
-				a.failPluginSplitPoll(p, out, "AI request exceeded 130 seconds. Restart the plugin or adjust the timeout, then retry.")
+				if out.docIndependent {
+					a.failPluginSplitPoll(p, out, "Live refresh reached the 130-second limit. Click Refresh to resume.")
+				} else {
+					a.failPluginSplitPoll(p, out, "AI request exceeded 130 seconds. Restart the plugin or adjust the timeout, then retry.")
+				}
 				return
 			}
 			invocation := *out.invocation
@@ -93,8 +105,11 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 						return
 					}
 					if result.Preview == nil || result.Preview.Mode != "static" || len(result.Edits) > 0 {
-						a.failPluginSplitPoll(p, out, "AI result must be a read-only explanation preview.")
+						a.failPluginSplitPoll(p, out, "Preview update must be a read-only static Markdown preview.")
 						return
+					}
+					if result.StatusBar != nil {
+						a.applyPluginStatusBarResult(out.id, out.command, out.settingsGen, result.StatusBar)
 					}
 					out.result = result
 					if p.StaticBuffer.String() != result.Preview.Text {
@@ -114,7 +129,20 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 
 func (a *App) failPluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome, message string) {
 	out.result.Pending = false
-	out.result.Preview = &plugin.Preview{Kind: "markdown", Mode: "static", Text: "# AI 解释失败\n\n" + message + "\n\n修正配置后点击 Refresh 重试。"}
+	heading := "# AI 解释失败\n\n"
+	footer := "\n\n修正配置后点击 Refresh 重试。"
+	if out.docIndependent {
+		title := out.result.Title
+		if title == "" {
+			title = out.name
+		}
+		if title == "" {
+			title = "Plugin Preview"
+		}
+		heading = "# " + title + " — Refresh Failed\n\n"
+		footer = "\n\nClick Refresh (a) to retry."
+	}
+	out.result.Preview = &plugin.Preview{Kind: "markdown", Mode: "static", Text: heading + message + footer}
 	out.invocation = nil
 	p.StaticBuffer = text.New(out.result.Preview.Text)
 	p.RenderWidth = -1
@@ -145,7 +173,11 @@ func (a *App) applyPluginSplit() {
 	if p.StaticBuffer != nil {
 		if out.result.Pending {
 			a.schedulePluginSplitPoll(p, out)
-			a.notify("AI explanation is running; result will appear automatically")
+			if out.docIndependent {
+				a.notify("Live refresh is already running")
+			} else {
+				a.notify("AI explanation is running; result will appear automatically")
+			}
 			return
 		}
 		if out.id != "" && out.command != "" {
@@ -292,7 +324,7 @@ func (a *App) drawPluginSplit() {
 		badge, badgeColor = "READY", a.colors.success
 		if p.Outcome.result.Pending || p.ApplyWhenReady {
 			badge, badgeColor = "WORKING…", a.accent.GetForeground()
-		} else if p.Outcome.doc.Buffer != p.Outcome.buffer || p.Outcome.doc.Buffer.Version != p.Outcome.version {
+		} else if !p.Outcome.docIndependent && (p.Outcome.doc.Buffer != p.Outcome.buffer || p.Outcome.doc.Buffer.Version != p.Outcome.version) {
 			label += " · source changed"
 			badge, badgeColor = "OUTDATED", a.colors.warning
 		}
@@ -317,7 +349,10 @@ func (a *App) drawPluginSplit() {
 		applyLabel = "Formatting…"
 	}
 	if p.StaticBuffer != nil {
-		applyLabel, applyHint = "Refresh", "Run explanation command on current source / check AI result (a)"
+		applyLabel, applyHint = "Refresh", "Refresh panel (a)"
+		if !p.Outcome.docIndependent {
+			applyHint = "Run explanation command on current source / check AI result (a)"
+		}
 		if p.ApplyWhenReady || p.Outcome.result.Pending {
 			applyLabel = "Working…"
 		}

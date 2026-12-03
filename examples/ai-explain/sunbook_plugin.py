@@ -7,10 +7,22 @@ and TMPDIR directories. macOS denies networking unless declared in plugin.json.
 """
 import json
 import sys
+import unicodedata
 
 API_VERSION = 1
 MAX_MESSAGE = 4 * 1024 * 1024
 MAX_TERMINAL_TEXT = 256 * 1024
+STATUS_BAR_TONES = ("", "normal", "muted", "accent", "success", "warning", "danger")
+
+
+def _valid_status_bar_text(value, max_bytes):
+    if not isinstance(value, str) or len(value.encode("utf-8")) > max_bytes:
+        return False
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf"):
+            return False
+    return True
 
 
 class PluginError(Exception):
@@ -116,6 +128,26 @@ class Plugin:
                     raise PluginError("terminal.bracketedPaste must be a boolean")
                 if terminal.get("targetMode", "") not in ("", "auto", "agent", "shell"):
                     raise PluginError("terminal.targetMode must be auto, agent or shell")
+            if "statusBar" in result:
+                sb = result["statusBar"]
+                if "statusbar.v1" not in self.capabilities:
+                    raise PluginError("Update SunBook to a version that supports plugin status bar items.")
+                if not isinstance(sb, dict):
+                    raise PluginError("statusBar must be an object")
+                if "text" not in sb or not _valid_status_bar_text(sb["text"], 160):
+                    raise PluginError("statusBar.text must be single-line UTF-8 up to 160 bytes without control characters")
+                short_text = sb.get("shortText")
+                if short_text is not None and not _valid_status_bar_text(short_text, 80):
+                    raise PluginError("statusBar.shortText must be single-line UTF-8 up to 80 bytes without control characters")
+                tooltip = sb.get("tooltip")
+                if tooltip is not None and not _valid_status_bar_text(tooltip, 200):
+                    raise PluginError("statusBar.tooltip must be single-line UTF-8 up to 200 bytes without control characters")
+                tone = sb.get("tone", "")
+                if not isinstance(tone, str) or tone not in STATUS_BAR_TONES:
+                    raise PluginError("statusBar.tone must be normal, muted, accent, success, warning or danger")
+                interval = sb.get("intervalSeconds")
+                if interval is not None and (type(interval) is not int or not 1 <= interval <= 300):
+                    raise PluginError("statusBar.intervalSeconds must be an integer between 1 and 300")
             return result
         raise PluginError("Unknown method", -32601)
 

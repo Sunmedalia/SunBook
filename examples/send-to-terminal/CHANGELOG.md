@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Updated vendored Python SDK to support host `statusbar.v1` protocol capability; existing Send to Terminal commands are unchanged.
+
 ## 1.1.0
 
 - Added smart one-click `send` command (**Send Selection or File to Terminal / Agent**) with an editor toolbar **Send** button displayed beside **Find** once the plugin is enabled and a file is active (`toolbar.editor.v1`).
