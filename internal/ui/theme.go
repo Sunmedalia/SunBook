@@ -321,6 +321,7 @@ func (a *App) applyTheme(theme config.Theme) {
 	a.themeSeq++
 	a.initTheme()
 	a.requestTerminalColors()
+	a.syncTerminalThemeColors()
 	a.screen.SetStyle(a.base)
 	a.highlight = map[*editor.Document]highlights{}
 	a.highlightPending = map[*editor.Document]int{}

@@ -21,3 +21,32 @@ func TestPartialOverrides(t *testing.T) {
 		t.Fatal("invalid tab size")
 	}
 }
+
+func TestTerminalConfigOptions(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"shellArgs":["-l"],"terminalScrollback":25000}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TerminalScrollback != 25000 || len(c.ShellArgs) != 1 || c.ShellArgs[0] != "-l" {
+		t.Fatalf("unexpected terminal config: scrollback=%d args=%v", c.TerminalScrollback, c.ShellArgs)
+	}
+	if err := os.WriteFile(p, []byte(`{"terminalScrollback":0}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(p)
+	if err != nil || c.TerminalScrollback != 10000 {
+		t.Fatalf("expected 0 scrollback to default to 10000, got %d err=%v", c.TerminalScrollback, err)
+	}
+	for _, raw := range []string{`{"terminalScrollback":100}`, `{"terminalScrollback":200000}`} {
+		if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error for %s", raw)
+		}
+	}
+}

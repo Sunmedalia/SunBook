@@ -187,34 +187,39 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | F12 / Shift+F12 | Definition / references |
 | F2 / Alt+H / Alt+Shift+F | Rename symbol / hover / format |
 | Esc | Dismiss popup or reduce to one cursor |
-| Ctrl+Q | Quit (prompts for unsaved changes) |
+| Ctrl+Q | Exit dialog: Keep in background, Quit completely, or Cancel |
 
-In the shell, ordinary keys including Ctrl+C go to the child process. F1, F4,
-and F6 remain editor focus controls; sidebar shortcuts also work with shell
-focus. Ctrl+J toggles the bottom panel even with shell
-focus. Click **Hide** in the panel header to hide it and keep the shell running.
-Click **Right** in the panel header to dock it on the right, and **Bottom** to
-return it below the editor. Drag the divider to resize its width or height.
-The panel uses an X icon to hide and a trash icon to end the shell; hover
-shows the action before clicking. Position, size, output, and the shell session
-survive switching and hiding.
-Narrow windows temporarily use the bottom layout and restore the right dock
-when there is enough room. The command palette also includes **View: Toggle
-Panel Position (Bottom / Right)**.
-Click **Terminal +** to create an independent shell. Click the session number/name
-to open a dropdown directly below the button; click a session, or use arrows and
-Enter to switch. Esc or an outside click dismisses the list. Long lists scroll,
-and each session keeps its environment, output, and scroll position.
-Inactive shells continue running. The command palette also offers New Terminal,
-Switch Session, Next Session, and Previous Session. Click **Kill** to close only
-the current session and switch to another; closing the last one hides the panel.
-F4 switches focus
-between the visible shell and the editor, and opens a hidden terminal again.
-Opening a terminal tab is lazy: it does not execute
-a shell on editor startup. After the shell exits, F4 starts a fresh session.
-Exited sessions retain their output until closed. Help contains the terminal
-shortcuts; the panel header shows session controls. Closing SunBook or switching
-workspaces closes all terminal sessions.
+In the shell, ordinary keys including Ctrl+C and modified keys (such as
+Ctrl+Left/Right, Shift+Enter under Kitty/modifyOtherKeys TUIs, and Ctrl+Delete)
+go to the child process. F1, F4, and F6 remain editor focus controls; sidebar
+shortcuts and Ctrl+J also work with shell focus.
+Click **Hide** in the panel header to hide it and keep all shells running.
+Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
+the panel over the editor area and restore it again. Drag the divider to resize
+its width or height.
+Click **Terminal +** to create an independent shell (or use **Terminal: New
+Terminal in Current File Folder** from F1). Click the session switcher to open
+a dropdown displaying live titles, detected AI agents, working folders, and
+background bell/activity markers; use arrows + Enter to switch, `d`/`Delete` or
+`×` to kill a session, `F2`/`r` to rename, and `n` to open a new one.
+Scrollback supports a draggable one-column scrollbar, mouse wheel, and
+Shift+PgUp/PgDn/Home/End; while reading history, incoming output keeps the
+current lines pinned and a top-right badge jumps back to the bottom. In
+alternate-screen apps (such as `less` or `man`), the mouse wheel translates to
+Up/Down scrolling without leaking main scrollback.
+Drag, double-click (word), or triple-click (line) to select terminal text (hold
+Shift to bypass child mouse reporting), then copy with Ctrl+Shift+C or
+right-click; paste with Ctrl+Shift+V or right-click. Use the header **Find**
+button (**Terminal: Find in Output…**) to search screen and scrollback output,
+and Alt+Click / Ctrl+Click a `file:line:col` path in terminal output to open it
+directly in the editor.
+Exited sessions retain their output and exit status for inspection and copying;
+press Enter or `r` (or click **Restart**) to restart in-place keeping the same
+tab slot, name, and working directory, or click **Kill** to close.
+Optional `config.json` keys: `"terminalScrollback"` (`500`–`100000`, default
+`10000`) and `"shellArgs"` (for example `["-l"]`). Quitting completely or
+switching workspaces closes the integrated terminals. Detaching from a local
+background daemon keeps its terminals running.
 
 Traditional terminals cannot distinguish some combinations (for example,
 Ctrl+H and Backspace, or Ctrl+Space and NUL), and may reserve Cmd/Alt shortcuts.
@@ -323,12 +328,71 @@ The query, results, and scroll position remain when switching sidebars.
 Explorer's filter and Git selection also keep their state. Terminal and
 Problems stay in the independent bottom panel.
 
-The terminal uses a real Unix PTY and a VT emulator, with colors, cursor
-addressing, alternate screen, resize, and 10,000 lines of scrollback. Wheel
-scrolling reads history. It is one session per workspace, using `$SHELL` (or
-`/bin/sh`) in the workspace directory. Mouse events are forwarded when a child
-program enables mouse reporting; Shift+wheel always scrolls terminal history.
-Selection/copy of shell scrollback is left to the host terminal in this release.
+The terminal panel runs real Unix PTY sessions (multiple independent tabs per
+workspace, defaulting to `$SHELL` or `/bin/sh` in the workspace directory) with
+the full VT emulator, keyboard protocols, mouse selection/copy, scrollback
+search, clickable `file:line:col` links, and session controls described in the
+Keys section above.
+
+## Background daemon sessions
+
+By default on macOS and Linux, SunBook runs each project workspace in a per-directory background daemon so open tabs, unsaved drafts, embedded terminal shells, language servers, and plugins can survive closing the terminal:
+
+- Press **Ctrl+Q** to open **Exit SunBook** with three options:
+  1. **Keep in background** (default): detaches the current terminal and returns you to your shell while keeping all open buffers, running terminals, and LSP servers alive.
+  2. **Quit completely**: runs the normal unsaved-file confirmation, saves the workspace session, and stops the daemon.
+  3. **Cancel**: stays in SunBook.
+- Closing a terminal window or losing an SSH connection automatically detaches the session into the background instead of killing it.
+- Running `sunbook` again in the same project directory reconnects directly to its background daemon. If a parent directory already has a running daemon and you launch `sunbook` from a subdirectory, SunBook attaches to the nearest parent daemon and automatically opens, expands, highlights, and scrolls Explorer to that subdirectory.
+- If another terminal is currently attached to the same project daemon, launching `sunbook` in a new terminal seamlessly takes over the session and cleanly detaches the previous terminal.
+- CLI flags and Command Palette helpers:
+
+```sh
+sunbook --list-daemons                  # list running background project daemons
+sunbook --kill-daemon [dir]             # stop daemon (refuses if buffers have unsaved edits)
+sunbook --kill-daemon --force [dir]     # force stop daemon and discard unsaved edits
+sunbook --kill-all-daemons [--force]    # stop all running background daemons
+sunbook --no-daemon [path]              # run directly in the foreground without daemon mode
+sunbook --no-session [path]             # foreground without restoring or saving the workspace session
+```
+
+Command Palette (`F1`) also provides **Session: Detach to Background**, **Session: Quit Completely (Stop Daemon)**, and **Session: Manage Background Daemons…**.
+
+Use the same `--config` path to manage daemons started with a custom config.
+`--no-daemon` runs in the foreground with normal session persistence.
+`--no-session` also runs in the foreground and skips session restore and save.
+
+## Remote-SSH workspaces
+
+Open **Remote** (Ctrl+Shift+R), choose **Remote-SSH: Connect to Host…** from F1,
+or use an SSH URL:
+
+```sh
+sunbook ssh://devbox/srv/app
+sunbook --remote ssh://alice@example.org:2222/home/alice/app
+```
+
+SunBook uses the local OpenSSH client and your `~/.ssh/config`, including host
+aliases, identity files, and jump hosts. The app can prompt for credentials and
+host-key confirmation. Editing and rendering run locally. File operations,
+workspace search, Git, language servers, and integrated shells run on the remote
+host, using the tools installed there.
+
+SunBook installs or reuses a compatible server under
+`~/.sunbook-server/bin/<build-id>/sunbook` on macOS or Linux (AMD64 or ARM64).
+Use **Remote-SSH: Server Download Strategy…** to configure deployment:
+
+| Strategy | Deployment when the remote server binary is missing |
+| --- | --- |
+| `auto` (default) | Try a verified release download on the remote host, then prepare and upload a binary from the client if needed. |
+| `local` | Prepare and upload the binary from the client. |
+| `remote` | Require the remote host to download and verify the release. |
+| `off` | Require a compatible binary to be present on the remote host. |
+
+For offline deployment, set `ssh.localServerBinary` to a compatible local
+binary. A development checkout can also cross-build with Go when
+`ssh.allowDevCrossBuild` is enabled. For connection issues use
+**Remote-SSH: Show Connection Log** or **Remote-SSH: Reconnect**.
 
 ## Configuration
 
@@ -413,10 +477,14 @@ preservation, mouse hit testing, split synchronization, modal save decisions,
 Git operations in temporary repositories, and shell ANSI/resize/interrupt.
 CI runs race tests, vet, and the PTY smoke test on macOS and Linux.
 
-Code is divided into `text` (piece table/history), `editor` (documents/views),
-`ui` (event loop/rendering/commands), `lsp`, `git`, `terminal`, `clipboard`, and
-`config`. The UI event loop owns mutable editor state. Workers post immutable,
-version-checked results. SunBook does not provide DAP debugging, remote development, Vim modes, or VS Code configuration imports.
+Code is divided into `text` (AVL piece tree/extmarks/history), `editor`
+(documents/views/display map), `syntax` (incremental Tree-sitter/Chroma),
+`ui` (event loop/rendering/commands), `daemon` (per-project background sessions),
+`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt/WASI),
+`search`, `lsp`, `git`, `terminal`, `clipboard`, and `config`. The UI event loop
+owns mutable editor state. Workers post immutable, version-checked results.
+SunBook does not provide Windows support, DAP debugging, Vim modes, or VS Code
+configuration imports.
 
 
 ## Branch management
@@ -431,12 +499,12 @@ Open the puzzle activity or **Plugins: Manage Installed Plugins**. **Install…*
 
 Enable a trusted plugin to contribute F1 commands; disable it to stop its process and remove those commands. Text edits are previewed, version-checked, applied atomically to the active buffer, and undone in one step. Plugin output is shown in a scrollable result view. The status bar and sidebar show readiness, restart attempts and quarantine states. Ordinary command errors do not crash an extension; crashes, timeouts and protocol errors trigger bounded automatic restarts. **Restart plugin** clears a quarantine circuit. The host monitors health and installed package contents every 30 seconds; changing code or the manifest requires reapproval. The approval dialog shows platform protection; Ctrl+↑/↓ scrolls its details and ←/→ pans long permission lines on narrow screens.
 
-API v1 uses JSON-RPC over newline-delimited stdio and keeps plugins out of the editor process. On macOS, a required OS sandbox limits filesystem access and denies networking by default; declaring `network` explicitly allows it after review. A sandbox failure never falls back to unrestricted execution. Linux currently provides process isolation with normal OS user file/network permissions. Both platforms filter inherited environment variables and use a disposable private HOME/TMPDIR, removed on shutdown/restart. See [Plugin development and release rules](plugins.md), including the deprecated macOS backend and runtime boundaries, the [manifest schema](plugins/manifest-v1.schema.json), [Python SDK](../sdk/python/sunbook_plugin.py) and [installable example](../examples/text-tools).
+API v1 uses JSON-RPC over newline-delimited stdio and keeps plugins out of the editor process. On macOS, a required OS sandbox limits filesystem access and denies networking by default; declaring `network` explicitly allows it after review. A sandbox failure never falls back to unrestricted execution. On Linux, kernels with Landlock LSM (≥ 5.13; ABI v4+ adds TCP restriction and ABI v6+ adds IPC scoping) enforce unprivileged kernel sandboxing, while older kernels report process-only isolation explicitly in the review modal. Both platforms filter inherited environment variables and use a disposable private HOME/TMPDIR, removed on shutdown/restart. Pure-Go `wazero` WebAssembly WASI plugins (`"runtime": "wasm"`) are also supported with a 64 MiB memory limit and no host filesystem or network access. See [Plugin development and release rules](plugins.md), the [manifest schema](plugins/manifest-v1.schema.json), [Python SDK](../sdk/python/sunbook_plugin.py), and the installable examples under `examples/`.
 
 ```sh
 sunbook --check-plugin /absolute/path/to/text-tools
 ```
 
-This check starts local plugin code and verifies initialization and ping without running contributed commands. Install any required Python/Node runtime yourself. There is no marketplace or automatic download/update. Release v0.2.0 includes branch management and local plugins. Archives contain installable examples in `examples/text-tools` and `examples/markdown-tools`, plus the Python SDK in `sdk/python`.
+This check starts local plugin code and verifies initialization and ping without running contributed commands. Install any required Python/Node runtime yourself. **Plugins → Store…** (`F1 → Plugins: Browse Store…`) provides online browsing, SHA-256 verified installation, optional `gh-proxy` acceleration, and SemVer-checked safe one-click updates (with atomic swap, rollback on failure, preserved `.plugin-settings.json`, and mandatory re-approval before enabling) for the official plugins (`ai-explain`, `markdown-tools`, `send-to-terminal`, `system-monitor`, and `text-tools`). Release archives contain only the standalone `sunbook` binary; installable plugin sources and the Python SDK live in the main repository under `examples/` and `sdk/python`.
 
 The installable **Markdown Tools** example adds **Format Markdown in Split Preview**. Run it from F1 to open a live reading pane immediately to the right of the original file, without adding a tab. Keep editing, pasting, saving and undoing in the left editor; unsaved Markdown renders in the background after a roughly 100 ms pause. Click **Format** (or F1 → **Plugins: Format / Refresh Preview**) to explicitly format the current source with one-step undo, then Ctrl+S to save. Formatting never replaces edits made while the plugin is running. **Source/Read** switches the right pane to the current Markdown source; **Close** removes it. With focus in the right pane, `a` / Ctrl+Enter formats, `v` toggles, Tab returns to editing, and Esc closes. Drag the divider to resize; panes scroll independently. Switching files hides the preview until you return to its source. Existing editor groups are preserved. Code, HTML blocks and front matter are preserved by the formatter; the terminal reading view does not execute HTML or load images. See the [plugin README](../examples/markdown-tools) for formatting rules and limitations.

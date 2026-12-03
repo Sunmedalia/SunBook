@@ -200,6 +200,7 @@ type Backend interface {
 
 	// Integrated Terminal
 	StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error)
+	StartTerminalWithOptions(ctx context.Context, opts terminal.StartOptions) (*terminal.Session, error)
 
 	// Dependency & Environment Check
 	Doctor(ctx context.Context, cfg config.Config) (string, error)

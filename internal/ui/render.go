@@ -9,6 +9,7 @@ import (
 	"time"
 
 	uv "github.com/charmbracelet/ultraviolet"
+	xvt "github.com/charmbracelet/x/vt"
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
@@ -76,19 +77,38 @@ func (a *App) layout() {
 	if zenEditor {
 		bottom = max(1, h-1)
 	}
+	if a.panelMaximized && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown") {
+		a.panelMaximized = false
+	}
 	a.panelRect = rect{}
+	a.panelHeaderRect = rect{}
+	a.panelScrollRect = rect{}
 	a.panelDivider = rect{}
 	if a.panelVisible && h >= 14 {
-		if a.panelDock == "right" && width >= 64 {
+		var outer rect
+		if a.panelMaximized {
+			ph := max(3, h-topChrome-bottomChrome-1)
+			outer = rect{start, topChrome + 1, width, ph}
+			bottom = topChrome
+		} else if a.panelDock == "right" && width >= 64 {
 			pw := max(28, min(a.panelWidth, width-31))
 			width -= pw + 1
-			a.panelRect = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
+			outer = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
 			a.panelDivider = rect{start + width, topChrome, 1, max(0, h-topChrome-bottomChrome)}
 		} else {
 			ph := max(3, min(a.panelHeight, h-9))
-			a.panelRect = rect{start, h - bottomChrome - ph, width, ph}
-			bottom = a.panelRect.Y - 1
+			outer = rect{start, h - bottomChrome - ph, width, ph}
+			bottom = outer.Y - 1
 			a.panelDivider = rect{start, bottom, width, 1}
+		}
+		a.panelHeaderRect = rect{outer.X, outer.Y - 1, outer.W, 1}
+		if a.panel == "Terminal" && outer.W > 2 {
+			// Reserve a dedicated 1-column scrollbar track outside the PTY grid so
+			// scrollbars never obscure the terminal's rightmost column or cursor.
+			a.panelRect = rect{outer.X, outer.Y, outer.W - 1, outer.H}
+			a.panelScrollRect = rect{outer.X + outer.W - 1, outer.Y, 1, outer.H}
+		} else {
+			a.panelRect = outer
 		}
 	}
 	a.editorArea = rect{start, topChrome, width, max(0, bottom-topChrome)}
@@ -190,22 +210,24 @@ func (a *App) draw() {
 		}
 	}
 	start := a.editorArea.X
-	if !zenEditor {
-		a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
-		a.drawTabs(start, a.editorArea.W)
-	}
-	if a.comparing() {
-		a.drawComparison()
-	} else if a.pluginPreview() != nil {
-		a.drawPluginSplit()
-	} else {
-		a.drawBreadcrumbs()
-		a.drawEditor(0)
-		if a.split && a.rects[1].W > 0 {
-			for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
-				a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
+	if a.editorArea.H > 0 {
+		if !zenEditor {
+			a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
+			a.drawTabs(start, a.editorArea.W)
+		}
+		if a.comparing() {
+			a.drawComparison()
+		} else if a.pluginPreview() != nil {
+			a.drawPluginSplit()
+		} else {
+			a.drawBreadcrumbs()
+			a.drawEditor(0)
+			if a.split && a.rects[1].W > 0 {
+				for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
+					a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
+				}
+				a.drawEditor(1)
 			}
-			a.drawEditor(1)
 		}
 	}
 	if a.panelRect.H > 0 {
@@ -234,6 +256,23 @@ func (a *App) draw() {
 			hint = "Enter Commit staged · Ctrl+J New line · Tab Filter · Ctrl+U Clear · Esc File list"
 		case "gitFilter":
 			hint = "Type to filter changes · Enter File list · Esc Clear filter"
+		case "terminal":
+			switch {
+			case a.termFind != nil:
+				hint = "Terminal Find · Enter/⇧Enter Next/Prev · Alt+C Case · Esc Close"
+			case a.termExited:
+				codeInfo := ""
+				if a.terminalActive != nil && a.terminalActive.exitCode != 0 {
+					codeInfo = fmt.Sprintf(" (code %d)", a.terminalActive.exitCode)
+				}
+				hint = fmt.Sprintf("Shell exited%s · Enter/R Restart · Kill Close · Drag Select", codeInfo)
+			case a.terminalActive != nil && a.terminalActive.selection.Active:
+				hint = "Terminal selection · Ctrl+Shift+C / Right-click Copy · Click Clear"
+			case a.termOffset > 0 && a.term != nil:
+				hint = fmt.Sprintf("Scrollback ↑ %d/%d · Shift+PgUp/PgDn Scroll · Shift+End Bottom · Find Output", a.termOffset, terminalScrollbackLen(a.term))
+			default:
+				hint = "Terminal · F4 Editor · Ctrl+J Panel · Shift+PgUp/PgDn Scroll · Ctrl+Shift+C/V Copy/Paste · Alt+Click Path"
+			}
 		}
 		if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 			hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
@@ -260,6 +299,9 @@ func (a *App) draw() {
 		a.put(1, h-2, w-2, hint, style)
 	}
 	a.drawStatus(w, h-1)
+	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || a.termExited || a.termOffset > 0 {
+		a.setCursorStyle(tcell.CursorStyleSteadyBar)
+	}
 	a.overlays.Render(a)
 	a.screen.Show()
 }
@@ -299,7 +341,7 @@ func (a *App) drawTree() {
 	if len(placed) > 0 {
 		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
 	}
-	a.drawSidebarHeader("EXPLORER", reserved)
+	a.drawSidebarHeader("", reserved)
 	for i := len(placed) - 1; i >= 0; i-- {
 		p := placed[i]
 		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
@@ -1062,29 +1104,52 @@ func matchingBrackets(s string, head int) (int, int) {
 	return -1, -1
 }
 func (a *App) drawPanel() {
-	r := a.panelRect
-	a.fill(rect{r.X, r.Y - 1, r.W, 1}, a.chrome)
+	r := a.panelHeaderRect
+	if r.W <= 0 {
+		r = rect{a.panelRect.X, a.panelRect.Y - 1, a.panelRect.W, 1}
+	}
+	a.fill(r, a.chrome)
 	right := r.X + r.W - 1
-	action := func(label, id, hint string, compact bool) bool {
+	action := func(label, id, hint string, compact bool, minLeft int) bool {
 		label = a.actionLabel(id, label, compact)
 		width := text.Width(label, 4) + 2
-		if right-width < r.X+2 {
+		if right-width < r.X+minLeft {
 			return false
 		}
 		right -= width
-		a.drawButton(right, r.Y-1, label, id, hint, false)
+		a.drawButton(right, r.Y, label, id, hint, false)
 		right--
 		return true
 	}
-	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true)
+	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true, 2)
 	if a.panel == "Terminal" && a.term != nil {
-		action("Kill", "terminal.kill", "Close the current shell session", true)
+		action("Kill", "terminal.kill", "Close the current shell session", true, 2)
 	}
 	label, hint := "Right", "Right: move panel to the right; keep the shell session"
 	if a.panelDock == "right" {
 		label, hint = "Bottom", "Bottom: move panel below the editor; keep the shell session"
 	}
-	action(label, "view.panelDock", hint, r.W < 45)
+	action(label, "view.panelDock", hint, r.W < 45, 2)
+	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
+	minLeft := 14
+	if a.panel == "Terminal" {
+		minLeft = 18
+	}
+	maxLabel, maxHint := "Maximize", "Maximize panel"
+	if a.panelMaximized {
+		maxLabel, maxHint = "Restore", "Restore panel size"
+	}
+	action(maxLabel, "view.panelMaximize", maxHint, true, minLeft)
+	if a.panel == "Terminal" && a.term != nil {
+		action("Find", "terminal.find", "Find in terminal output and scrollback", true, minLeft)
+		if a.termExited {
+			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, minLeft)
+		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
+			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, minLeft)
+		} else if a.termPasteReady && a.termFind == nil {
+			action("Paste", "terminal.paste", "Paste clipboard into terminal (Ctrl+Shift+V)", true, minLeft)
+		}
+	}
 	x := r.X + 1
 	choices := []struct{ name, id string }{{"Problems", "view.problems"}, {"Terminal", "view.showTerminal"}}
 	if r.W < 60 {
@@ -1111,29 +1176,43 @@ func (a *App) drawPanel() {
 		if x+width > limit {
 			continue
 		}
-		x += a.drawButton(x, r.Y-1, label, v.id, "Show "+v.name, a.panel == v.name) + 1
+		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
 		newTermLabel := a.actionLabel("terminal.new", "New", true)
 		if x+text.Width(newTermLabel, 4)+2 <= right {
-			x += a.drawButton(x, r.Y-1, newTermLabel, "terminal.new", "New terminal session", false) + 1
+			x += a.drawButton(x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
-			label := fmt.Sprintf("%d · %s ▾", tab.id, filepath.Base(a.cfg.Shell))
-			if tab.exited {
-				label = fmt.Sprintf("%d · exited ▾", tab.id)
+			name := tab.displayName(a.effectiveShell())
+			alert := ""
+			if a.hasBackgroundTerminalAlert() {
+				alert = "•"
 			}
-			if text.Width(label, 4)+2 > right-x {
-				label = fmt.Sprintf("%d▾", tab.id)
-				if text.Width(label, 4)+2 > right-x {
-					label = fitLabel(fmt.Sprint(tab.id), right-x-2)
+			label := fmt.Sprintf("%d · %s%s ▾", tab.id, name, alert)
+			if tab.exited {
+				if tab.exitCode != 0 {
+					label = fmt.Sprintf("%d · exit %d%s ▾", tab.id, tab.exitCode, alert)
+				} else {
+					label = fmt.Sprintf("%d · exited%s ▾", tab.id, alert)
 				}
 			}
-			a.drawButton(x, r.Y-1, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
+			if text.Width(label, 4)+2 > right-x {
+				maxName := right - x - text.Width(fmt.Sprintf("%d · %s ▾", tab.id, alert), 4) - 2
+				if maxName >= 4 {
+					label = fmt.Sprintf("%d · %s%s ▾", tab.id, fitLabel(name, maxName), alert)
+				} else {
+					label = fmt.Sprintf("%d%s▾", tab.id, alert)
+					if text.Width(label, 4)+2 > right-x {
+						label = fitLabel(fmt.Sprint(tab.id), right-x-2)
+					}
+				}
+			}
+			a.drawButton(x, r.Y, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
 		}
 	}
 	if x == r.X+1 {
-		a.put(x, r.Y-1, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
+		a.put(x, r.Y, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
 	}
 	switch a.panel {
 	case "Terminal":
@@ -1142,6 +1221,62 @@ func (a *App) drawPanel() {
 		a.drawProblems()
 	}
 }
+
+func mapTerminalCursorStyle(cs xvt.CursorStyle, blink bool) tcell.CursorStyle {
+	switch cs {
+	case xvt.CursorUnderline:
+		if blink {
+			return tcell.CursorStyleBlinkingUnderline
+		}
+		return tcell.CursorStyleSteadyUnderline
+	case xvt.CursorBar:
+		if blink {
+			return tcell.CursorStyleBlinkingBar
+		}
+		return tcell.CursorStyleSteadyBar
+	default:
+		if blink {
+			return tcell.CursorStyleBlinkingBlock
+		}
+		return tcell.CursorStyleSteadyBlock
+	}
+}
+
+func mapTerminalUnderline(ul uv.Underline) tcell.UnderlineStyle {
+	switch ul {
+	case uv.UnderlineSingle:
+		return tcell.UnderlineStyleSolid
+	case uv.UnderlineDouble:
+		return tcell.UnderlineStyleDouble
+	case uv.UnderlineCurly:
+		return tcell.UnderlineStyleCurly
+	case uv.UnderlineDotted:
+		return tcell.UnderlineStyleDotted
+	case uv.UnderlineDashed:
+		return tcell.UnderlineStyleDashed
+	default:
+		return tcell.UnderlineStyleNone
+	}
+}
+
+func sanitizeTerminalCellContent(s string) string {
+	if len(s) == 0 {
+		return " "
+	}
+	if len(s) == 1 {
+		if s[0] < 0x20 || s[0] == 0x7f {
+			return " "
+		}
+		return s
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return " "
+		}
+	}
+	return s
+}
+
 func (a *App) drawTerminal() {
 	r := a.panelRect
 	if a.term == nil {
@@ -1150,43 +1285,166 @@ func (a *App) drawTerminal() {
 	}
 	_ = a.term.Resize(max(1, r.W), max(1, r.H))
 	vt := a.term.VT
-	a.termOffset = max(0, min(a.termOffset, vt.ScrollbackLen()))
+	sbLen := terminalScrollbackLen(a.term)
+	if a.term.AltScreen {
+		a.termOffset = 0
+	} else {
+		a.termOffset = max(0, min(a.termOffset, sbLen))
+	}
+	a.termScrollTop = max(0, sbLen-a.termOffset)
+
+	hasScrollbar := sbLen > 0 && !a.term.AltScreen && a.panelScrollRect.W == 1
+	contentW := r.W
+
+	tab := a.terminalActive
+	selActive := tab != nil && tab.selection.Active
+	findActive := a.termFind != nil && len(a.termFind.Matches) > 0
+	useTermPalette := a.usesTerminalPalette()
+	matchBg := mix(a.base.GetBackground(), a.colors.warning, 28)
+	activeMatchStyle := a.base.Background(a.colors.warning).Foreground(a.colors.onAccent)
+
 	for y := 0; y < r.H; y++ {
-		for x := 0; x < r.W; x++ {
-			var cellContent string
-			style := a.base
-			row := y - a.termOffset
-			cell := vt.CellAt(x, row)
-			if row < 0 {
-				cell = vt.ScrollbackCellAt(x, vt.ScrollbackLen()+row)
+		absRow := sbLen - a.termOffset + y
+		inSB := absRow < sbLen
+		scrRow := absRow - sbLen
+		for x := 0; x < contentW; x++ {
+			var cell *uv.Cell
+			if inSB {
+				cell = vt.ScrollbackCellAt(x, absRow)
+			} else {
+				cell = vt.CellAt(x, scrRow)
+			}
+			isSel := selActive && tab.selection.contains(absRow, x)
+			isMatch, isCurMatch := false, false
+			if findActive {
+				isMatch, isCurMatch = a.terminalFindHighlightAt(absRow, x)
 			}
 			if cell == nil {
+				if !isSel && !isMatch {
+					continue
+				}
+				st := a.base
+				if isCurMatch {
+					st = activeMatchStyle
+				} else if isMatch {
+					if useTermPalette {
+						st = st.Reverse(true)
+					} else {
+						st = st.Background(matchBg)
+					}
+				}
+				if isSel {
+					if useTermPalette {
+						st = st.Reverse(true)
+					} else {
+						st = st.Background(a.colors.selection)
+					}
+				}
+				a.screen.Put(r.X+x, r.Y+y, " ", st)
 				continue
 			}
 			if cell.Width == 0 {
 				continue
 			}
-			cellContent = cell.Content
-			if cellContent == "" {
-				cellContent = " "
+			content := cell.Content
+			// Fast path: screen was pre-filled with (' ', a.base), so skip unstyled empty cells.
+			if (content == "" || content == " ") &&
+				cell.Style.Fg == nil && cell.Style.Bg == nil &&
+				cell.Style.Attrs == 0 && cell.Style.Underline == 0 &&
+				cell.Link.URL == "" && !isSel && !isMatch {
+				continue
 			}
+			if cell.Style.Attrs&uv.AttrConceal != 0 {
+				content = " "
+			} else {
+				content = sanitizeTerminalCellContent(content)
+			}
+			style := a.base
 			if cell.Style.Fg != nil {
 				style = style.Foreground(tcell.FromImageColor(cell.Style.Fg))
 			}
 			if cell.Style.Bg != nil {
 				style = style.Background(tcell.FromImageColor(cell.Style.Bg))
 			}
-			style = style.Bold(cell.Style.Attrs&uv.AttrBold != 0).Italic(cell.Style.Attrs&uv.AttrItalic != 0).Reverse(cell.Style.Attrs&uv.AttrReverse != 0)
-			if cell.Style.Underline != 0 {
-				style = style.Underline(true)
+			attrs := cell.Style.Attrs
+			if attrs != 0 {
+				if attrs&uv.AttrBold != 0 {
+					style = style.Bold(true)
+				}
+				if attrs&uv.AttrFaint != 0 {
+					style = style.Dim(true)
+				}
+				if attrs&uv.AttrItalic != 0 {
+					style = style.Italic(true)
+				}
+				if attrs&(uv.AttrBlink|uv.AttrRapidBlink) != 0 {
+					style = style.Blink(true)
+				}
+				if attrs&uv.AttrReverse != 0 {
+					style = style.Reverse(true)
+				}
+				if attrs&uv.AttrStrikethrough != 0 {
+					style = style.StrikeThrough(true)
+				}
 			}
-			a.putCell(r.X+x, r.Y+y, cell.Width, cellContent, style)
-			x += max(0, cell.Width-1)
+			if ul := mapTerminalUnderline(cell.Style.Underline); ul != tcell.UnderlineStyleNone {
+				if cell.Style.UnderlineColor != nil {
+					style = style.Underline(ul, tcell.FromImageColor(cell.Style.UnderlineColor))
+				} else {
+					style = style.Underline(ul)
+				}
+			}
+			if cell.Link.URL != "" {
+				style = style.Url(cell.Link.URL)
+			}
+			if isCurMatch {
+				if useTermPalette {
+					style = style.Reverse(true).Bold(true)
+				} else {
+					style = style.Background(a.colors.warning).Foreground(a.colors.onAccent)
+				}
+			} else if isMatch {
+				if useTermPalette {
+					style = style.Reverse(true)
+				} else {
+					style = style.Background(matchBg)
+				}
+			}
+			if isSel {
+				if useTermPalette {
+					style = style.Reverse(true)
+				} else {
+					style = style.Background(a.colors.selection)
+				}
+			}
+			if cell.Width > 1 && x+cell.Width > contentW {
+				a.screen.Put(r.X+x, r.Y+y, " ", style)
+				break
+			}
+			a.screen.Put(r.X+x, r.Y+y, content, style)
+			if cell.Width > 1 {
+				x += cell.Width - 1
+			}
 		}
 	}
-	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+
+	if hasScrollbar {
+		a.drawContentScrollbar(rect{r.X, r.Y, r.W + a.panelScrollRect.W, r.H}, &a.termScrollTop, sbLen+r.H, "terminal", 0)
+	}
+	if a.termOffset > 0 && !a.term.AltScreen && a.termFind == nil && contentW >= 18 {
+		pill := fmt.Sprintf("↑ %d/%d · End", a.termOffset, sbLen)
+		pw := text.Width(pill, 4) + 2
+		if pw < contentW-1 {
+			a.drawButton(r.X+contentW-pw-1, r.Y, pill, "terminal.scrollToBottom", "Return to bottom of terminal (Shift+End)", false)
+		}
+	}
+	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+		cs, blink := vt.CursorStyle()
+		a.setCursorStyle(mapTerminalCursorStyle(cs, blink))
 		p := vt.CursorPosition()
-		a.screen.ShowCursor(r.X+p.X, r.Y+p.Y)
+		cx := max(0, min(p.X, max(0, contentW-1)))
+		cy := max(0, min(p.Y, max(0, r.H-1)))
+		a.screen.ShowCursor(r.X+cx, r.Y+cy)
 	}
 }
 

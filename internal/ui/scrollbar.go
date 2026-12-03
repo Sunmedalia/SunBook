@@ -112,6 +112,8 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 			a.comparison.Pane, a.focus = bar.Group, "diff"
 		case "pluginPreview":
 			a.focus = "markdown"
+		case "terminal":
+			a.focus = "terminal"
 		}
 		return true
 	}
@@ -123,4 +125,11 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	travel := bar.H - size
 	position := max(0, min(travel, y-bar.Y-grab))
 	*bar.Top = position * max(0, bar.Total-bar.H) / max(1, travel)
+	if bar.Kind == "terminal" && a.term != nil {
+		sbLen := terminalScrollbackLen(a.term)
+		a.termOffset = max(0, min(sbLen, sbLen-*bar.Top))
+		if a.terminalActive != nil {
+			a.terminalActive.offset = a.termOffset
+		}
+	}
 }

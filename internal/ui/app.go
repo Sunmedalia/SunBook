@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -82,6 +84,7 @@ type modal struct {
 	ClearSecret                  func()
 	Compact                      bool
 	AutoHeight                   bool
+	ExitPrompt                   bool
 	Body                         []string
 	BodyTop, BodyH, ListY, ListH int
 	ListW                        int
@@ -204,6 +207,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	starting                                              map[string]bool
 	languageSeq                                           int
@@ -272,11 +276,23 @@ type App struct {
 	gitUX                                                 *gitUXState
 	term                                                  *terminal.Session
 	termOffset                                            int
+	termScrollTop                                         int
 	termExited                                            bool
 	termSeq                                               int
 	terminals                                             []*terminalTab
 	terminalActive                                        *terminalTab
 	terminalMenu                                          *terminalMenu
+	termFind                                              *terminalFind
+	termPasteReady                                        bool
+	termCopySeq                                           int
+	termFocusedSession                                    *terminal.Session
+	termInspecting                                        bool
+	termWake                                              chan struct{}
+	panelMaximized                                        bool
+	panelHeaderRect, panelScrollRect                      rect
+	windowFocused                                         bool
+	lastCursorStyle                                       tcell.CursorStyle
+	closingTerminals                                      sync.WaitGroup
 	themeSyntax                                           string
 	terminalColors                                        terminal.DefaultColors
 	iconCaps                                              terminal.IconCapabilities
@@ -324,9 +340,21 @@ type App struct {
 	themeSeq                              int
 	scrollbars                            []contentScrollbar
 	scrollDrag                            *scrollbarDrag
+	daemon                                *DaemonHost
+	detachedScreen                        *detachedScreen
+	attached                              bool
+	hasEverAttached                       bool
+	shuttingDown                          atomic.Bool
+	clientHandle                          DaemonClientHandle
+	lastDaemonSnap                        DaemonSnapshot
+	treeRevealPath                        string
+	inPaste                               bool
+	pasteBuf                              strings.Builder
 	base, muted, accent, chrome, selected tcell.Style
 	colors                                palette
 }
+
+func (a *App) Root() string { return a.root }
 
 func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	root, e := os.Getwd()
@@ -354,7 +382,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -432,7 +460,7 @@ func (a *App) Run() error {
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
 	a.updateWindowTitle()
-	a.screen.SetCursorStyle(tcell.CursorStyleSteadyBar)
+	a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	a.scanTree()
 	a.refreshPlugins()
 	a.refreshGit()
@@ -447,32 +475,67 @@ func (a *App) Run() error {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigs)
-	a.draw()
-	a.repaint = false
-	a.lastDraw = time.Now()
+	if !a.isDetached() {
+		a.draw()
+		a.repaint = false
+		a.lastDraw = time.Now()
+	}
 	a.startPendingRemoteConnect()
-	var paste strings.Builder
-	inPaste := false
+	var attachCh <-chan AttachEvent
+	var shutdownCh <-chan struct{}
+	if a.daemon != nil {
+		attachCh = a.daemon.AttachCh
+		shutdownCh = a.daemon.ShutdownCh
+	}
+	pasteOverflow := false
 	for !a.quit {
 		now := time.Now()
 		a.runScheduled(now)
 		a.paintIfDue(now)
+		a.detachIfClientDisconnected()
 		timer.Reset(time.Until(a.nextWake(time.Now())))
+		screenEvents := a.screen.EventQ()
+		var clientDisc <-chan struct{}
+		if a.attached && a.clientHandle != nil {
+			clientDisc = a.clientHandle.Disconnected()
+		}
 		select {
 		case <-a.ctx.Done():
 			return nil
+		case ev := <-attachCh:
+			a.attachClient(ev)
+		case <-shutdownCh:
+			a.shutdownFromDaemon("SunBook daemon stopped")
+		case <-clientDisc:
+			a.detachClient("disconnect", "", 0, true)
 		case <-sigs:
-			a.confirmExit()
+			if a.daemon != nil {
+				a.shutdownFromDaemon("SunBook daemon stopped")
+			} else {
+				a.confirmExit()
+			}
 		case <-a.plugins.Changes:
 			a.updatePluginCommands()
 		case f := <-a.updates:
 			f()
+		case <-a.termWake:
+			a.drainPendingTerminals()
 		case <-timer.C:
-		case ev, ok := <-a.screen.EventQ():
+		case ev, ok := <-screenEvents:
 			if !ok {
+				if a.daemon != nil {
+					a.detachClient("disconnect", "", 0, true)
+					continue
+				}
 				return nil
 			}
 			switch e := ev.(type) {
+			case *tcell.EventError:
+				if a.daemon != nil {
+					a.detachClient("disconnect", "", 0, true)
+					continue
+				}
+				return nil
 			case *tcell.EventResize:
 				a.invalidate()
 				a.tabDrag = nil
@@ -481,23 +544,33 @@ func (a *App) Run() error {
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
 				}
+			case *terminal.EventInputOverflow:
+				if a.inPaste {
+					pasteOverflow = true
+				} else {
+					a.notify("Terminal input exceeded capacity. Some keys were dropped.")
+				}
 			case *tcell.EventPaste:
 				if e.Start() {
-					inPaste = true
-					paste.Reset()
+					pasteOverflow = false
+					a.inPaste = true
+					a.pasteBuf.Reset()
 				}
 				if e.End() {
-					inPaste = false
-					a.paste(paste.String())
+					a.inPaste = false
+					a.paste(a.pasteBuf.String())
+					if pasteOverflow {
+						a.notify("Paste exceeded input capacity. Check for missing text before saving.")
+					}
 					a.invalidate()
-					paste.Reset()
+					a.pasteBuf.Reset()
 				}
 			case *tcell.EventKey:
 				if !e.Pressed() {
 					break
 				}
-				if inPaste {
-					paste.WriteString(pasteText(e))
+				if a.inPaste {
+					a.pasteBuf.WriteString(pasteText(e))
 				} else {
 					a.key(e)
 					a.invalidate()
@@ -506,24 +579,41 @@ func (a *App) Run() error {
 				a.mouse(e)
 				a.invalidate()
 			case *tcell.EventFocus:
+				a.windowFocused = e.Focused
 				a.cancelCompletion()
 				if e.Focused {
 					a.requestTerminalColors()
 					a.checkFiles()
 				}
+				a.syncTerminalFocus()
 			}
 		}
-		// Keep PTY dimensions in step with layout before the next input event;
-		// frame coalescing must not delay shell resize behind subsequent keys.
-		a.layout()
-		if a.term != nil && a.panel == "Terminal" && a.panelRect.H > 0 {
-			_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
+		if !a.isDetached() {
+			// Keep PTY dimensions in step with layout before the next input event;
+			// frame coalescing must not delay shell resize behind subsequent keys.
+			a.layout()
+			if a.term != nil && a.panel == "Terminal" && a.panelRect.H > 0 {
+				_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
+			}
+			a.syncTerminalFocus()
+			a.refreshTerminalTheme()
+			a.detachIfClientDisconnected()
 		}
-		a.refreshTerminalTheme()
+		a.syncDaemonState(false)
+	}
+	if a.daemon != nil {
+		a.shuttingDown.Store(true)
+		if a.daemon.OnShutdownBegin != nil {
+			a.daemon.OnShutdownBegin()
+		}
+		if a.attached {
+			a.detachClient("shutdown", "", 0, false)
+		}
 	}
 	return nil
 }
 func (a *App) Close() {
+	a.shuttingDown.Store(true)
 	a.cancel()
 	if a.plugins != nil {
 		a.plugins.Close()
@@ -737,33 +827,58 @@ func (a *App) splitEditor() {
 	}
 	a.focus = "editor"
 }
+func (a *App) setCursorStyle(cs tcell.CursorStyle) {
+	if a.lastCursorStyle == cs {
+		return
+	}
+	a.lastCursorStyle = cs
+	a.screen.SetCursorStyle(cs)
+}
+
 func (a *App) toggleTerminal() {
 	a.panelVisible = true
 	a.panel = "Terminal"
 	if a.focus == "terminal" {
+		a.panelMaximized = false
+		a.termFind = nil
 		a.focus = "editor"
 	} else {
 		a.focus = "terminal"
 		a.startTerminal()
 	}
+	a.syncTerminalFocus()
 }
 func (a *App) showTerminal() {
 	a.panelVisible = true
 	a.panel = "Terminal"
 	a.focus = "terminal"
 	a.startTerminal()
+	a.syncTerminalFocus()
 }
 func (a *App) hidePanel() {
 	a.panelVisible = false
+	a.panelMaximized = false
+	a.termFind = nil
 	if a.focus == "terminal" || a.focus == "problems" {
 		a.focus = "editor"
 	}
+	a.syncTerminalFocus()
+}
+func (a *App) togglePanelMaximize() {
+	if !a.panelVisible {
+		a.panelVisible = true
+	}
+	a.panelMaximized = !a.panelMaximized
+	if a.panelMaximized && a.panel == "Terminal" {
+		a.focus = "terminal"
+	}
+	a.invalidate()
 }
 func (a *App) killTerminal() {
 	a.removeTerminal(a.terminalActive)
 }
 func (a *App) startTerminal() {
-	if a.term != nil && !a.termExited {
+	if a.term != nil {
 		return
 	}
 	a.newTerminal()
@@ -971,9 +1086,17 @@ func (a *App) closeDocument(d *editor.Document) {
 	})
 }
 func (a *App) confirmExit() {
+	if a.daemon != nil && a.attached {
+		a.promptDaemonExit()
+		return
+	}
+	a.confirmQuitDocuments()
+}
+func (a *App) confirmQuitDocuments() {
 	var next func(int)
 	next = func(i int) {
 		if i >= len(a.docs) {
+			a.shuttingDown.Store(true)
 			_ = a.saveSession()
 			a.quit = true
 			return

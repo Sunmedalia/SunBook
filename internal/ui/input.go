@@ -109,10 +109,7 @@ func (a *App) key(e *tcell.EventKey) {
 		return
 	}
 	if a.focus == "terminal" {
-		if a.term != nil && !a.termExited {
-			a.termOffset = 0
-			a.term.Key(terminalKey(e))
-		}
+		a.handleTerminalKey(e, name)
 		return
 	}
 	if id := a.bindings[name]; id == "file.open" || id == "file.quickOpen" {
@@ -553,6 +550,66 @@ func (a *App) cycleFocus() {
 	}
 	a.focus = "editor"
 }
+func terminalKeyCtrlL() uv.Key {
+	return uv.Key{Code: 'l', Mod: uv.ModCtrl}
+}
+
+func isTerminalAllowedBinding(id string) bool {
+	switch id {
+	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
+		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
+		"terminal.scrollToBottom", "view.panelMaximize":
+		return true
+	}
+	return false
+}
+
+func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
+	if id := a.bindings[name]; isTerminalAllowedBinding(id) {
+		a.execute(id)
+		return
+	}
+	if name == "ctrl+shift+c" {
+		a.copyTerminalSelection()
+		return
+	}
+	if name == "ctrl+shift+v" {
+		if a.term != nil && !a.termExited {
+			a.readClipboard()
+		}
+		return
+	}
+	// Keyboard scrollback navigation outside AltScreen.
+	if a.term != nil && !a.term.AltScreen {
+		page := max(1, a.panelRect.H-1)
+		switch name {
+		case "shift+pageup":
+			a.scrollTerminal(page)
+			return
+		case "shift+pagedown":
+			a.scrollTerminal(-page)
+			return
+		case "shift+home":
+			a.scrollTerminalToTop()
+			return
+		case "shift+end":
+			a.scrollTerminalToBottom()
+			return
+		}
+	}
+	if a.termExited {
+		if name == "enter" || name == "r" {
+			a.restartTerminal(a.terminalActive)
+		}
+		return
+	}
+	if a.term != nil {
+		a.clearTerminalSelection(a.terminalActive)
+		a.scrollTerminalToBottom()
+		a.term.Key(terminalKey(e))
+	}
+}
+
 func terminalKey(e *tcell.EventKey) uv.Key {
 	k := uv.Key{Text: e.Str()}
 	m := e.Modifiers()
@@ -571,29 +628,74 @@ func terminalKey(e *tcell.EventKey) uv.Key {
 		k.Text = ""
 		return k
 	}
-	keys := map[tcell.Key]rune{tcell.KeyEnter: uv.KeyEnter, tcell.KeyTab: uv.KeyTab, tcell.KeyBacktab: uv.KeyTab, tcell.KeyBackspace: uv.KeyBackspace, tcell.KeyBackspace2: uv.KeyBackspace, tcell.KeyEsc: uv.KeyEscape, tcell.KeyUp: uv.KeyUp, tcell.KeyDown: uv.KeyDown, tcell.KeyLeft: uv.KeyLeft, tcell.KeyRight: uv.KeyRight, tcell.KeyHome: uv.KeyHome, tcell.KeyEnd: uv.KeyEnd, tcell.KeyPgUp: uv.KeyPgUp, tcell.KeyPgDn: uv.KeyPgDown, tcell.KeyDelete: uv.KeyDelete, tcell.KeyInsert: uv.KeyInsert}
+	keys := map[tcell.Key]rune{
+		tcell.KeyEnter:      uv.KeyEnter,
+		tcell.KeyTab:        uv.KeyTab,
+		tcell.KeyBacktab:    uv.KeyTab,
+		tcell.KeyBackspace:  uv.KeyBackspace,
+		tcell.KeyBackspace2: uv.KeyBackspace,
+		tcell.KeyEsc:        uv.KeyEscape,
+		tcell.KeyUp:         uv.KeyUp,
+		tcell.KeyDown:       uv.KeyDown,
+		tcell.KeyLeft:       uv.KeyLeft,
+		tcell.KeyRight:      uv.KeyRight,
+		tcell.KeyHome:       uv.KeyHome,
+		tcell.KeyEnd:        uv.KeyEnd,
+		tcell.KeyPgUp:       uv.KeyPgUp,
+		tcell.KeyPgDn:       uv.KeyPgDown,
+		tcell.KeyDelete:     uv.KeyDelete,
+		tcell.KeyInsert:     uv.KeyInsert,
+	}
 	if code, ok := keys[e.Key()]; ok {
 		k.Code = code
 		k.Text = ""
 		if e.Key() == tcell.KeyBacktab {
 			k.Mod |= uv.ModShift
 		}
-	} else if e.Key() >= tcell.KeyF1 && e.Key() <= tcell.KeyF63 {
+		return k
+	}
+	if e.Key() >= tcell.KeyF1 && e.Key() <= tcell.KeyF63 {
 		k.Code = uv.KeyF1 + rune(e.Key()-tcell.KeyF1)
 		k.Text = ""
-	} else if e.Key() == tcell.KeyNUL {
+		return k
+	}
+	switch e.Key() {
+	case tcell.KeyNUL:
 		k.Code = ' '
 		k.Mod |= uv.ModCtrl
 		k.Text = ""
-	} else {
-		r, _ := utf8.DecodeRuneInString(e.Str())
-		k.Code = r
-		if e.Str() == "" && e.Key() >= 32 && e.Key() < 127 {
-			k.Code = rune(e.Key())
+		return k
+	case tcell.KeyFS:
+		k.Code = '\\'
+		k.Mod |= uv.ModCtrl
+		k.Text = ""
+		return k
+	case tcell.KeyGS:
+		k.Code = ']'
+		k.Mod |= uv.ModCtrl
+		k.Text = ""
+		return k
+	case tcell.KeyRS:
+		k.Code = '^'
+		k.Mod |= uv.ModCtrl
+		k.Text = ""
+		return k
+	case tcell.KeyUS:
+		k.Code = '_'
+		k.Mod |= uv.ModCtrl
+		k.Text = ""
+		return k
+	}
+	r, _ := utf8.DecodeRuneInString(e.Str())
+	k.Code = r
+	if e.Str() == "" && e.Key() >= 32 && e.Key() < 127 {
+		k.Code = rune(e.Key())
+	}
+	if k.Mod&uv.ModCtrl != 0 {
+		if k.Code >= 'A' && k.Code <= 'Z' {
+			k.Code = k.Code - 'A' + 'a'
 		}
-		if k.Mod&uv.ModCtrl != 0 {
-			k.Text = ""
-		}
+		k.Text = ""
 	}
 	return k
 }
@@ -1024,6 +1126,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			}
 		case "gitLogResize":
 			a.resizeGitLog(y)
+		case "termSelect":
+			a.dragTerminalSelection(x, y)
 		case "select":
 			a.active = a.dragGroup
 			v := a.view()
@@ -1106,7 +1210,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			}
 		}
 	}
-	if a.panelVisible && a.panelRect.contains(x, y) {
+	if a.panelVisible && (a.panelRect.contains(x, y) || (wheel != 0 && a.panelScrollRect.contains(x, y))) {
 		a.panelMouse(e, fresh, wheel, previous)
 		return
 	}
@@ -1224,58 +1328,10 @@ func (a *App) offsetAt(group, x, y int) int {
 	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)
 }
 func (a *App) panelMouse(e *tcell.EventMouse, fresh bool, wheel int, previous tcell.ButtonMask) {
-	x, y := e.Position()
+	_, y := e.Position()
 	switch a.panel {
 	case "Terminal":
-		if a.term != nil && !a.termExited && a.term.MouseReporting && e.Modifiers()&tcell.ModShift == 0 {
-			a.focus = "terminal"
-			a.termOffset = 0
-			m := uv.Mouse{X: x - a.panelRect.X, Y: y - a.panelRect.Y}
-			if e.Modifiers()&tcell.ModCtrl != 0 {
-				m.Mod |= uv.ModCtrl
-			}
-			if e.Modifiers()&tcell.ModAlt != 0 {
-				m.Mod |= uv.ModAlt
-			}
-			buttons := e.Buttons()
-			switch {
-			case buttons&tcell.Button1 != 0:
-				m.Button = uv.MouseLeft
-			case buttons&tcell.Button2 != 0:
-				m.Button = uv.MouseMiddle
-			case buttons&tcell.Button3 != 0:
-				m.Button = uv.MouseRight
-			case wheel < 0:
-				m.Button = uv.MouseWheelUp
-			case wheel > 0:
-				m.Button = uv.MouseWheelDown
-			}
-			switch {
-			case wheel != 0:
-				a.term.Mouse(uv.MouseWheelEvent(m))
-			case buttons == 0 && previous&(tcell.Button1|tcell.Button2|tcell.Button3) != 0:
-				if previous&tcell.Button1 != 0 {
-					m.Button = uv.MouseLeft
-				} else if previous&tcell.Button2 != 0 {
-					m.Button = uv.MouseMiddle
-				} else {
-					m.Button = uv.MouseRight
-				}
-				a.term.Mouse(uv.MouseReleaseEvent(m))
-			case fresh || buttons != previous:
-				a.term.Mouse(uv.MouseClickEvent(m))
-			default:
-				a.term.Mouse(uv.MouseMotionEvent(m))
-			}
-			return
-		}
-		if wheel != 0 && a.term != nil {
-			a.termOffset = max(0, min(a.term.VT.ScrollbackLen(), a.termOffset-wheel))
-		}
-		if fresh {
-			a.focus = "terminal"
-			a.startTerminal()
-		}
+		a.terminalMouse(e, fresh, wheel, previous)
 	case "Problems":
 		if wheel != 0 {
 			a.problemTop = max(0, a.problemTop+wheel)

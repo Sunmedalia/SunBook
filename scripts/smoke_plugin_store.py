@@ -30,7 +30,7 @@ def main():
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 38, 140, 0, 0))
         env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor",
                    TCELL_KEYBOARD_PROTOCOL="legacy", TCELL_NEGOTIATE="disable")
-        proc = subprocess.Popen([binary, "--config", str(config), workspace],
+        proc = subprocess.Popen([binary, "--no-daemon", "--config", str(config), workspace],
                                 stdin=slave, stdout=slave, stderr=slave,
                                 cwd=workspace, env=env, start_new_session=True,
                                 preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))

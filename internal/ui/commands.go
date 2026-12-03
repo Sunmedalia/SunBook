@@ -33,6 +33,9 @@ func (a *App) registerCommands() {
 		{"explorer.delete", "Explorer: Delete Selected File…", "", a.deleteExplorerFile},
 		{"file.reload", "File: Reload from Disk", "", a.reload},
 		{"app.quit", "Quit SunBook", "ctrl+q", a.confirmExit},
+		{"session.detach", "Session: Detach to Background", "", a.detachToBackground},
+		{"session.quitCompletely", "Session: Quit Completely (Stop Daemon)", "", a.confirmQuitDocuments},
+		{"session.daemons", "Session: Manage Background Daemons…", "", a.manageBackgroundDaemons},
 		{"app.commands", "Show Command Palette", "ctrl+shift+p", a.palette},
 		{"app.help", "Help: Keyboard Shortcuts", "", a.help},
 		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
@@ -140,9 +143,23 @@ func (a *App) registerCommands() {
 				a.panelDock = "right"
 			}
 		}},
+		{"view.panelMaximize", "View: Toggle Maximize Panel", "", a.togglePanelMaximize},
 		{"view.hidePanel", "View: Hide Bottom Panel", "", a.hidePanel},
 		{"terminal.kill", "Terminal: Kill Shell Session", "", a.killTerminal},
 		{"terminal.new", "Terminal: New Terminal", "", a.newTerminal},
+		{"terminal.newInFileDir", "Terminal: New Terminal in Current File Folder", "", a.newTerminalInFileDir},
+		{"terminal.restart", "Terminal: Restart Session", "", func() { a.restartTerminal(a.terminalActive) }},
+		{"terminal.clear", "Terminal: Clear Buffer", "", a.clearTerminal},
+		{"terminal.rename", "Terminal: Rename Session…", "", func() { a.renameTerminal(a.terminalActive) }},
+		{"terminal.find", "Terminal: Find in Output…", "", a.openTerminalFind},
+		{"terminal.copy", "Terminal: Copy Selection", "", func() { a.copyTerminalSelection() }},
+		{"terminal.paste", "Terminal: Paste", "", func() {
+			if a.term != nil && !a.termExited {
+				a.focus = "terminal"
+				a.readClipboard()
+			}
+		}},
+		{"terminal.scrollToBottom", "Terminal: Scroll to Bottom", "", a.scrollTerminalToBottom},
 		{"terminal.switch", "Terminal: Switch Session…", "", a.chooseTerminal},
 		{"terminal.next", "Terminal: Next Session", "", func() { a.nextTerminal(1) }},
 		{"terminal.previous", "Terminal: Previous Session", "", func() { a.nextTerminal(-1) }},
@@ -388,12 +405,6 @@ m                        More Git actions
 
 PLUGINS
 Ctrl+Shift+X             Open Plugins sidebar
-
-REMOTE-SSH
-Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
-Status bar >< badge      Open Remote-SSH menu / switch or close host
-Enter / Space (Remote)   Connect to host / expand recent remote folders
-n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
 Enter (Plugins sidebar)  Open plugin actions and commands
 x / Space / 1-9          Run selected plugin command directly
 e / c / R / l / d        Enable/disable, configure, restart, logs, remove
@@ -403,6 +414,12 @@ Tab / Ctrl+D (Store)     Switch store filter tab / quick install or manage
 Ctrl+G / Ctrl+R (Store)  Toggle gh-proxy / refresh GitHub catalog
 a / v / c / g (Preview)  Format/Refresh, Source/Read, Copy, Configure preview
 Plugin edits             Preview before applying; Ctrl+Z undoes the transaction
+
+REMOTE-SSH
+Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
+Status bar >< badge      Open Remote-SSH menu / switch or close host
+Enter / Space (Remote)   Connect to host / expand recent remote folders
+n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
 
 COMPARISON
 Tab                      Switch comparison pane
@@ -416,16 +433,30 @@ TERMINAL & DIALOGS
 F4                       Open terminal / switch shell and editor focus
 Ctrl+J                   Show / hide panel; keep all shells running
 Terminal +               Create an independent shell session
-Session number / name    Dropdown: click or ↑/↓ + Enter to switch
-Right / Bottom           Dock panel; drag its divider to resize
+Session number / name    Dropdown: ↑/↓ + Enter switch, d Kill, F2 Rename, n New
+Right / Bottom / Max     Dock or maximize panel; drag divider to resize
+Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
+Drag / 2x / 3x click     Select chars / word / line (Shift bypasses app mouse)
+Ctrl+Shift+C / V         Copy terminal selection / paste clipboard (or right-click)
+Find / Alt+Click         Search scrollback output / open file:line:col in editor
+Enter / R (exited)       Restart exited shell in-place; Kill closes session
 Hide                     Hide terminal while keeping shell running
 Kill                     Close current session; switch to another if available
-Ordinary terminal keys   Sent to the shell, including Ctrl+C
+Ordinary terminal keys   Sent to the shell, including Ctrl+C and Shift+Enter
 Ctrl+U (input)           Clear input
 New / Ctrl+N             Enter name (Tab or trailing / = folder; blank = Untitled)
 Save an untitled file    Enter filename; Esc keeps the draft
 Up / Down / Enter        Choose / accept a dialog item
 Esc                      Close a dialog
+
+BACKGROUND DAEMON
+Ctrl+Q                   Choose Keep in background, Quit completely, or Cancel
+Re-run sunbook           Reattaches to project daemon; subfolders reveal in Explorer
+--list-daemons           List running background project daemons
+--kill-daemon [dir]      Stop daemon (refuses unsaved edits; add --force to discard)
+--kill-all-daemons       Stop all daemons (add --force to discard unsaved edits)
+--no-daemon              Run directly in the foreground without daemon mode
+--no-session             Run standalone without restoring/saving or reusing daemons
 
 All actions are available under More / the command palette.
 Settings gear            Theme, file/button icons, plugins, word wrap and font display
@@ -478,42 +509,73 @@ func (a *App) saveAll() {
 	}
 	next(0)
 }
-func (a *App) writeClipboard(s string, cut bool) {
-	a.clipboard.SetInternal(s)
-	oscSent := false
-	if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-		a.screen.SetClipboard([]byte(s))
-		oscSent = true
+
+// Clipboard jobs start on the UI loop in submission order. Each job runs its
+// blocking I/O in the background and finishes on the UI loop before the next
+// job starts, including any OSC 52 fallback.
+func (a *App) enqueueClipboardJob(start func()) {
+	a.clipboardJobs = append(a.clipboardJobs, start)
+	if len(a.clipboardJobs) == 1 {
+		start()
 	}
-	go func() {
-		ok := a.clipboard.Write(s)
-		a.post(func() {
-			sent := oscSent
-			if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-				a.screen.SetClipboard([]byte(s))
-				sent = true
-			}
-			if ok {
-				if !cut {
-					a.notify("Copied")
+}
+
+func (a *App) finishClipboardJob() {
+	a.clipboardJobs[0] = nil
+	a.clipboardJobs = a.clipboardJobs[1:]
+	if len(a.clipboardJobs) > 0 {
+		a.clipboardJobs[0]()
+	}
+}
+
+func (a *App) writeClipboard(s string, cut bool) {
+	a.writeClipboardThen(s, cut, nil)
+}
+
+// writeClipboardThen runs done on the UI loop once the clipboard write has
+// finished, whichever path (system, OSC 52 or internal) it ended up using.
+func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	a.enqueueClipboardJob(func() {
+		a.clipboard.SetInternal(s)
+		oscSent := false
+		if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+			a.screen.SetClipboard([]byte(s))
+			oscSent = true
+		}
+		go func() {
+			ok := a.clipboard.Write(s)
+			a.post(func() {
+				defer a.finishClipboardJob()
+				if done != nil {
+					defer done()
 				}
-				return
-			}
-			if sent {
+				sent := oscSent
+				if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+					a.screen.SetClipboard([]byte(s))
+					sent = true
+				}
+				if ok {
+					if !cut {
+						a.notify("Copied")
+					}
+					return
+				}
+				if sent {
+					if cut {
+						a.notify("Cut (terminal clipboard)")
+					} else {
+						a.notify("Copied (terminal clipboard)")
+					}
+					return
+				}
 				if cut {
-					a.notify("Cut (terminal clipboard)")
+					a.notify("Cut to internal clipboard")
 				} else {
-					a.notify("Copied (terminal clipboard)")
+					a.notify("Copied to internal clipboard (system clipboard unavailable)")
 				}
-				return
-			}
-			if cut {
-				a.notify("Cut to internal clipboard")
-			} else {
-				a.notify("Copied to internal clipboard (system clipboard unavailable)")
-			}
-		})
-	}()
+			})
+		}()
+	})
 }
 func (a *App) copy() {
 	a.writeClipboard(a.view().SelectedText(), false)
@@ -545,19 +607,35 @@ func (a *App) readClipboard() {
 	version := v.Doc.Buffer.Version
 	focus := a.focus
 	editingOpenPath := m != nil && m.Open != nil && m.Open.EditingPath
-	go func() {
-		s, system := a.clipboard.Read()
-		a.post(func() {
-			if a.modal != m || a.focus != focus || a.view() != v || v.Doc.Buffer.Version != version || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
-				a.notify("Paste cancelled because focus or document changed")
-				return
-			}
-			a.paste(s)
-			if !system {
-				a.notify("Pasted internal clipboard")
-			}
-		})
-	}()
+	termTab := a.terminalActive
+	termSess := a.term
+	termFind := a.termFind
+	termMenu := a.terminalMenu
+	a.enqueueClipboardJob(func() {
+		go func() {
+			s, system := a.clipboard.Read()
+			a.post(func() {
+				defer a.finishClipboardJob()
+				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
+					a.notify("Paste cancelled because focus or dialog changed")
+					return
+				}
+				if focus == "terminal" && m == nil && termFind == nil {
+					if a.terminalActive != termTab || a.term != termSess || termSess == nil || a.termExited {
+						a.notify("Paste cancelled because target terminal changed")
+						return
+					}
+				} else if a.view() != v || v.Doc.Buffer.Version != version {
+					a.notify("Paste cancelled because focus or document changed")
+					return
+				}
+				a.paste(s)
+				if !system {
+					a.notify("Pasted internal clipboard")
+				}
+			})
+		}()
+	})
 }
 func (a *App) paste(s string) {
 	if s == "" {
@@ -572,8 +650,14 @@ func (a *App) paste(s string) {
 		}
 		return
 	}
+	if a.termFind != nil {
+		a.insertTerminalFind(s)
+		return
+	}
 	if a.focus == "terminal" {
 		if a.term != nil && !a.termExited {
+			a.clearTerminalSelection(a.terminalActive)
+			a.scrollTerminalToBottom()
 			a.term.Paste(s)
 		}
 		return

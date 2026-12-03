@@ -39,11 +39,16 @@ func (a *App) nextWake(now time.Time) time.Time {
 		}
 	}
 	add(a.nextGitUXWake(now))
-	add(a.nextPluginStatusBarWake(now))
-	if a.repaint {
-		add(maxTime(now, a.lastDraw.Add(frameInterval)))
+	if !a.isDetached() {
+		add(a.nextPluginStatusBarWake(now))
+		if a.repaint {
+			add(maxTime(now, a.lastDraw.Add(frameInterval)))
+		}
 	}
 	if due.IsZero() {
+		if a.isDetached() {
+			return now.Add(15 * time.Second)
+		}
 		return now.Add(2 * time.Second)
 	}
 	return due
@@ -65,15 +70,25 @@ func (a *App) runScheduled(now time.Time) {
 		a.refreshPlugins()
 	}
 	if !a.nextDisk.IsZero() && !now.Before(a.nextDisk) {
-		a.nextDisk = now.Add(2 * time.Second)
-		a.requestTerminalColors()
-		a.refreshTerminalTheme()
-		a.pollFiles(false)
-		a.refreshGit()
+		if a.isDetached() {
+			a.nextDisk = now.Add(15 * time.Second)
+			a.pollFiles(false)
+		} else {
+			a.nextDisk = now.Add(2 * time.Second)
+			a.requestTerminalColors()
+			a.refreshTerminalTheme()
+			a.pollFiles(false)
+			a.refreshGit()
+			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
+				a.refreshTerminalMetadata()
+			}
+		}
 	}
 	a.flushHighlights()
 	a.runScheduledGitUX(now)
-	a.runScheduledPluginStatusBars(now)
+	if !a.isDetached() {
+		a.runScheduledPluginStatusBars(now)
+	}
 	a.flushMaintenance(now)
 	if !a.searchDue.IsZero() && !now.Before(a.searchDue) {
 		a.startWorkspaceSearch()
@@ -92,6 +107,10 @@ func (a *App) runScheduled(now time.Time) {
 	}
 }
 func (a *App) paintIfDue(now time.Time) bool {
+	if a.isDetached() {
+		a.repaint = false
+		return false
+	}
 	if !a.repaint || now.Before(a.lastDraw.Add(frameInterval)) {
 		return false
 	}

@@ -118,6 +118,23 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf1f8", "⌫", "x"
 	case "terminal.new":
 		nerd, uni, asc = "\uf067", "+", "+"
+	case "terminal.find":
+		nerd, uni, asc = "\uf002", "⌕", "/"
+	case "terminal.restart":
+		nerd, uni, asc = "\uf021", "↻", "r"
+	case "terminal.copy":
+		nerd, uni, asc = "\uf0c5", "⧉", "C"
+	case "terminal.paste":
+		nerd, uni, asc = "\uf0ea", "⎘", "V"
+	case "terminal.clear":
+		nerd, uni, asc = "\uf12d", "⌫", "c"
+	case "terminal.rename":
+		nerd, uni, asc = "\uf040", "✎", "R"
+	case "view.panelMaximize":
+		nerd, uni, asc = "\uf077", "⤢", "^"
+		if label == "Restore" {
+			nerd, uni, asc = "\uf078", "⤡", "v"
+		}
 	case "view.panelDock":
 		nerd, uni, asc = "\uf061", "→", ">"
 		if label == "Bottom" {
@@ -253,16 +270,17 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"view.split", "app.help", "explorer.refresh", "file.reload", "git.refresh",
 		"plugins.refresh", "plugins.selectedRestart", "plugins.selectedLogs",
 		"plugins.previewToggle", "plugins.previewCopy", "git.selectedDiff",
-		"git.diff", "git.stagedDiff", "git.history", "git.fileHistory", "explorer.move":
+		"git.diff", "git.stagedDiff", "git.history", "git.fileHistory", "explorer.move",
+		"terminal.find", "terminal.copy", "terminal.paste", "view.panelMaximize":
 		return a.colors.info
 	case "file.save", "file.saveAs", "file.saveAll", "view.terminal", "view.showTerminal",
-		"terminal.new", "git.stage", "git.stageAll", "git.stageCHANGES", "git.stageUNTRACKED",
+		"terminal.new", "terminal.restart", "git.stage", "git.stageAll", "git.stageCHANGES", "git.stageUNTRACKED",
 		"git.stageCONFLICTS", "git.commit", "search.run":
 		return a.colors.success
 	case "file.delete", "explorer.delete", "terminal.kill", "plugins.selectedRemove", "search.stop":
 		return a.colors.danger
 	case "view.problems", "search.error", "file.rename", "language.rename", "explorer.rename",
-		"git.unstage", "git.unstageAll", "search.workspaceReplace":
+		"terminal.rename", "terminal.clear", "git.unstage", "git.unstageAll", "search.workspaceReplace":
 		return a.colors.warning
 	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
 		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay":
@@ -284,6 +302,8 @@ func (a *App) splitButtonIcon(mode, id, label string) (icon, rest string, ok boo
 	switch id {
 	case "view.panelDock":
 		candidates = append(candidates, a.actionIconForMode(mode, id, "Bottom"))
+	case "view.panelMaximize":
+		candidates = append(candidates, a.actionIconForMode(mode, id, "Restore"))
 	case "plugins.selectedToggle":
 		candidates = append(candidates, a.actionIconForMode(mode, id, "Enable"))
 	case "plugins.previewApply":

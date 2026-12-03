@@ -346,7 +346,7 @@ func (a *App) confirmTerminalDelivery(rt runningTerminal, payload, clean string,
 }
 
 func (a *App) confirmStartAndDeliver(act *plugin.TerminalAction, out *pluginOutcome, chosenManually bool, originFocus string) {
-	shellName := filepath.Base(a.cfg.Shell)
+	shellName := filepath.Base(a.effectiveShell())
 	payload := act.Text
 	clean := terminal.SanitizeInput(payload)
 	useBracketed := act.BracketedPaste != nil && *act.BracketedPaste
@@ -421,7 +421,7 @@ func (a *App) startAndDeliverToTerminal(payload string, act *plugin.TerminalActi
 		a.notify(out.name + ": Failed to start a SunBook terminal")
 		return
 	}
-	shellName := filepath.Base(a.cfg.Shell)
+	shellName := filepath.Base(a.effectiveShell())
 	info := terminal.Inspection{
 		Shell:          shellName,
 		Foreground:     shellName,
