@@ -3,6 +3,7 @@
   "activityIcons": "auto",
   "fileIcons": "auto",
   "fontDisplay": "default",
+  "compactUI": true,
   "insertSpaces": true,
   "terminalScrollback": 10000,
   "theme": {

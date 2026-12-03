@@ -99,18 +99,28 @@ func TestTextDialogScrollbarDoesNotScrollUnderlyingEditor(t *testing.T) {
 
 func TestSplitButtonKeepsItsTextLabel(t *testing.T) {
 	a, _ := testApp(t)
-	for _, button := range a.buttons {
-		if button.Command == "view.split" {
-			var label strings.Builder
-			for x := button.X; x < button.X+button.W; x++ {
-				s, _, _ := a.screen.Get(x, button.Y)
-				label.WriteString(s)
+	readSplit := func() string {
+		for _, button := range a.buttons {
+			if button.Command == "view.split" {
+				var label strings.Builder
+				for x := button.X; x < button.X+button.W; x++ {
+					s, _, _ := a.screen.Get(x, button.Y)
+					label.WriteString(s)
+				}
+				return label.String()
 			}
-			if !strings.Contains(label.String(), "Split") {
-				t.Fatal("Split button has only an icon", label.String())
-			}
-			return
 		}
+		t.Fatal("Split button is not visible")
+		return ""
 	}
-	t.Fatal("Split button is not visible")
+	// Compact UI (default) keeps the Split button icon-only.
+	if got := readSplit(); strings.Contains(got, "Split") {
+		t.Fatalf("Split button kept text label in Compact UI mode: %q", got)
+	}
+	// Turning Compact UI off restores the explicit Split text label.
+	a.cfg.CompactUI = false
+	a.draw()
+	if got := readSplit(); !strings.Contains(got, "Split") {
+		t.Fatalf("Split button missing text label with Compact UI off: %q", got)
+	}
 }

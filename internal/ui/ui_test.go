@@ -182,7 +182,17 @@ func TestPanelHeaderMouseAndPreview(t *testing.T) {
 	a.panel = "Problems"
 	a.draw()
 	r := a.panelRect
-	click(a, r.X+16, r.Y-1)
+	clicked := false
+	for _, b := range a.buttons {
+		if b.Command == "view.showTerminal" && b.Y == r.Y-1 {
+			click(a, b.X+1, b.Y)
+			clicked = true
+			break
+		}
+	}
+	if !clicked {
+		t.Fatal("panel header missing Terminal button")
+	}
 	if a.panel != "Terminal" || a.drag != "" {
 		t.Fatal("panel click interpreted as drag", a.panel, a.drag)
 	}
