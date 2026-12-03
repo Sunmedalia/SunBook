@@ -118,7 +118,7 @@ func (a *App) drawTerminalMenu() {
 		}
 
 		labelWidth := max(1, rightLimit-(x+4))
-		label := fmt.Sprintf("%d · %s", tab.id, tab.displayName(a.cfg.Shell))
+		label := fmt.Sprintf("%d · %s", tab.id, tab.displayName(a.effectiveShell()))
 		a.put(x+4, y+row+1, labelWidth, fitLabel(label, labelWidth), style)
 	}
 }

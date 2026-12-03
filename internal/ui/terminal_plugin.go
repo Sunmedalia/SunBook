@@ -29,7 +29,8 @@ func (a *App) snapshotTerminalsForPlugin() []pluginTerminalSnapshot {
 		return nil
 	}
 	snaps := make([]pluginTerminalSnapshot, 0, len(a.terminals))
-	shellName := filepath.Base(a.cfg.Shell)
+	shell := a.effectiveShell()
+	shellName := filepath.Base(shell)
 	for _, tab := range a.terminals {
 		if tab == nil || tab.closed {
 			continue
@@ -41,7 +42,7 @@ func (a *App) snapshotTerminalsForPlugin() []pluginTerminalSnapshot {
 			meta:   terminal.MetadataSnapshot{Shell: shellName},
 		}
 		if !tab.exited && tab.session != nil {
-			snap.meta = tab.session.SnapshotMetadata(a.cfg.Shell)
+			snap.meta = tab.session.SnapshotMetadata(shell)
 		}
 		snaps = append(snaps, snap)
 	}
@@ -74,7 +75,7 @@ func inspectPluginTerminals(snaps []pluginTerminalSnapshot) ([]plugin.TerminalIn
 }
 
 func (a *App) runningTerminalsFromCache(cached map[int]terminal.Inspection) []runningTerminal {
-	shellName := filepath.Base(a.cfg.Shell)
+	shellName := filepath.Base(a.effectiveShell())
 	var out []runningTerminal
 	for _, tab := range a.terminals {
 		if tab == nil || tab.closed || tab.exited || tab.session == nil {
@@ -345,7 +346,7 @@ func (a *App) confirmTerminalDelivery(rt runningTerminal, payload, clean string,
 }
 
 func (a *App) confirmStartAndDeliver(act *plugin.TerminalAction, out *pluginOutcome, chosenManually bool, originFocus string) {
-	shellName := filepath.Base(a.cfg.Shell)
+	shellName := filepath.Base(a.effectiveShell())
 	payload := act.Text
 	clean := terminal.SanitizeInput(payload)
 	useBracketed := act.BracketedPaste != nil && *act.BracketedPaste
@@ -420,7 +421,7 @@ func (a *App) startAndDeliverToTerminal(payload string, act *plugin.TerminalActi
 		a.notify(out.name + ": Failed to start a SunBook terminal")
 		return
 	}
-	shellName := filepath.Base(a.cfg.Shell)
+	shellName := filepath.Base(a.effectiveShell())
 	info := terminal.Inspection{
 		Shell:          shellName,
 		Foreground:     shellName,

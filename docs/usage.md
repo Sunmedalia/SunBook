@@ -8,9 +8,10 @@ macOS and Linux. 中文、Emoji 与组合字符按字素编辑，支持鼠标和
 
 ```sh
 go build -o sunbook ./cmd/sunbook
-./sunbook .                 # workspace
-./sunbook path/to/file.go    # file, with its parent as the workspace
-./sunbook --doctor          # external dependency report; no TUI required
+./sunbook .                              # workspace
+./sunbook path/to/file.go                # file, with its parent as the workspace
+./sunbook --remote ssh://devbox/srv/app  # Remote-SSH workspace (auto-deploys server)
+./sunbook --doctor                       # external dependency report; no TUI required
 ```
 
 Requires Go 1.26.2 or newer to build. Optional: `go install ./cmd/sunbook` to put

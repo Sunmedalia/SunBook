@@ -2,7 +2,9 @@ package terminal
 
 import (
 	"image/color"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,4 +136,106 @@ func TestSessionDefaultColorsAnswerOSC11Query(t *testing.T) {
 	wait("READY_OSC11")
 	// 0xf8 scaled to 16-bit hex is f8f8; verify reply contains f8f8/f8f8/f8f8 (hex 66 38 66 38).
 	wait("66 38 66 38")
+}
+
+type stubPTYBackend struct {
+	r       *io.PipeReader
+	w       *io.PipeWriter
+	inR     *io.PipeReader
+	inW     *io.PipeWriter
+	mu      sync.Mutex
+	resized [][2]int
+	closed  bool
+}
+
+func newStubPTYBackend() *stubPTYBackend {
+	r, w := io.Pipe()
+	inR, inW := io.Pipe()
+	return &stubPTYBackend{r: r, w: w, inR: inR, inW: inW}
+}
+
+func (b *stubPTYBackend) Read(p []byte) (int, error)  { return b.r.Read(p) }
+func (b *stubPTYBackend) Write(p []byte) (int, error) { return b.inW.Write(p) }
+func (b *stubPTYBackend) Wait() error                 { return nil }
+func (b *stubPTYBackend) Resize(w, h int) error {
+	b.mu.Lock()
+	b.resized = append(b.resized, [2]int{w, h})
+	b.mu.Unlock()
+	return nil
+}
+func (b *stubPTYBackend) Inspect(shell string) (Inspection, bool) {
+	return Inspection{Shell: shell, Foreground: "remote-cmd"}, true
+}
+func (b *stubPTYBackend) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	_ = b.w.Close()
+	_ = b.r.Close()
+	_ = b.inW.Close()
+	_ = b.inR.Close()
+	return nil
+}
+
+func TestStartBackendWithOptionsCoalescedLifecycle(t *testing.T) {
+	be := newStubPTYBackend()
+	ready := make(chan struct{}, 4)
+	exited := make(chan ExitInfo, 1)
+
+	s, err := StartBackendWithOptions(be, StartOptions{
+		Dir:         "/srv/app",
+		Width:       80,
+		Height:      24,
+		OnDataReady: func() { ready <- struct{}{} },
+		OnExited:    func(info ExitInfo) { exited <- info },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Ensure Wait() returning nil does not prematurely exit before stream EOF.
+	select {
+	case info := <-exited:
+		t.Fatalf("backend exited prematurely before EOF: %+v", info)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if _, err := be.w.Write([]byte("REMOTE_HELLO\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnDataReady did not fire for backend output")
+	}
+	chunk, _ := s.DrainOutput(4096)
+	s.Feed(chunk)
+	if !strings.Contains(s.VT.String(), "REMOTE_HELLO") {
+		t.Fatalf("expected REMOTE_HELLO in VT, got %q", s.VT.String())
+	}
+	if err := s.Resize(100, 30); err != nil {
+		t.Fatal(err)
+	}
+	be.mu.Lock()
+	resized := append([][2]int(nil), be.resized...)
+	be.mu.Unlock()
+	if len(resized) != 1 || resized[0] != [2]int{100, 30} {
+		t.Fatalf("unexpected backend resize calls: %v", resized)
+	}
+	if insp := s.Inspect("/bin/bash"); insp.Foreground != "remote-cmd" {
+		t.Fatalf("expected remote Inspect foreground, got %+v", insp)
+	}
+
+	done := s.CloseAsync()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseAsync did not complete for backend")
+	}
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnExited did not fire after backend close")
+	}
 }

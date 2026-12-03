@@ -48,6 +48,9 @@ func buildLinuxSandboxPolicy(entry Entry, executable, scratch string) linuxSandb
 		"/dev/random",
 		"/dev/urandom",
 		"/dev/zero",
+		"/proc/stat",
+		"/proc/meminfo",
+		"/proc/loadavg",
 	}
 	if resolved, err := filepath.EvalSymlinks(executable); err == nil && resolved != executable {
 		roFiles = append(roFiles, resolved)

@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
@@ -142,8 +144,15 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 	if candidate == "" {
 		return ""
 	}
+	remote := a.isRemote()
 	if strings.HasPrefix(candidate, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		var home string
+		if remote {
+			home = a.workspace().Target().Home
+		} else if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+		if home != "" {
 			candidate = filepath.Join(home, candidate[2:])
 		}
 	}
@@ -152,6 +161,15 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 			return ""
 		}
 		clean := filepath.Clean(p)
+		if remote {
+			ctx, cancel := context.WithTimeout(a.ctx, 1500*time.Millisecond)
+			st, err := a.workspace().Stat(ctx, clean)
+			cancel()
+			if err != nil || !st.IsRegular {
+				return ""
+			}
+			return clean
+		}
 		st, err := os.Stat(clean)
 		if err != nil || !st.Mode().IsRegular() {
 			return ""

@@ -23,6 +23,7 @@
 | 工作区搜索 | 优先使用 ripgrep，无需安装依赖的内置 Go 引擎自动兜底；支持匹配高亮、文件分组、大小写、整词、正则、路径过滤，以及带预览确认的工作区批量替换 |
 | Git | 编辑器实时 Git 边栏变更标记（`▎`/`▁`）、变更块跳转、可选行尾 Inline Blame、Explorer 状态徽标；双栏对比支持词级行内差异高亮、Hunk 暂存/丢弃、分支与 Stash 管理，以及可展开目录树的 Git Log |
 | 插件 | GitHub 插件商店、在线/本地安装、权限审核、命令扩展、修改预览；独立进程、健康检查、自动重启与熔断 |
+| 远程开发（Remote-SSH） | 对标 VS Code Remote-SSH 的前后端分离架构：调用本机 OpenSSH（完整兼容 `~/.ssh/config`、`ProxyJump`、`ControlMaster` 与弹窗鉴权），自动部署 `~/.sunbook-server` 守护进程，本地零延迟渲染编辑、远端提供 FS/搜索/Git/LSP/PTY 终端，支持断线自动重连 |
 | 内置终端 | 真实 PTY、Kitty/XTerm 修饰键协议、完整 SGR/光标/主题同步、原生鼠标选区复制、滚动条与历史查找、`file:line` 点击跳转、多会话管理与面板最大化 |
 | 语言服务 | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片、参数签名提示、行内虚拟诊断、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题与字体展示 | 6 套深浅主题（含 Auto / Terminal Default）与 6 套终端字体排版展示风格，带实时预览并自动记住选择 |
@@ -81,6 +82,8 @@ sunbook path/to/main.go       # 打开文件，以其父目录作为工作区
 sunbook --doctor             # 检查可选依赖和配置路径
 sunbook --no-session .       # 启动时不恢复/覆盖上次工作区会话
 sunbook --config config.json .
+sunbook --remote ssh://user@host/path/to/repo  # 通过 SSH 连接远程主机（自动部署 server）
+sunbook ssh://devbox/srv/app                   # 快捷 URI 形式（读取 ~/.ssh/config 别名）
 ```
 
 使用支持 UTF-8、真彩色和鼠标事件的终端。默认按钮图标使用 Nerd Font，请在终端选择例如 **Maple Mono NF** 的字体；普通字体可在配置中设置 `"activityIcons": "unicode"`。
@@ -108,6 +111,7 @@ sunbook --config config.json .
 | `Ctrl+F` / `Ctrl+H` | 文件内查找 / 替换 |
 | `F3` / `Shift+F3` | 下一个 / 上一个匹配；Ctrl+F 实时查找框内用 Enter / Shift+Enter 跳转 |
 | `Ctrl+Shift+E` / `Ctrl+Shift+F` / `Ctrl+Shift+G` | Explorer / Search / Git |
+| `Ctrl+Shift+X` / `Ctrl+Shift+R` | Plugins / Remote-SSH Explorer |
 | `Ctrl+B` / `Ctrl+J` | 显示或隐藏侧边栏 / 面板 |
 | `Ctrl+\` | 切换编辑器分屏 |
 | `Ctrl+K`，再 `Ctrl+O` | 聚焦另一编辑器 |
@@ -234,7 +238,15 @@ python3 scripts/verify_release.py dist/*.tar.gz
 
 发布记录见 [CHANGELOG.md](CHANGELOG.md)。项目结构与可选集成测试见 [详细操作手册](docs/usage.md#development-and-verification)。
 
-基础编辑支持 macOS/Linux；暂不支持 Windows、DAP 调试、远程开发和 Vim 模式。二进制及非 UTF-8 文件会拒绝打开，超过 2 MiB 的内容关闭语法高亮。
+基础编辑支持 macOS/Linux；暂不支持 Windows、DAP 调试和 Vim 模式。二进制及非 UTF-8 文件会拒绝打开，超过 2 MiB 的内容关闭语法高亮。
+
+### Remote-SSH 远程开发
+
+支持通过 CLI（`sunbook --remote ssh://[user@]host[:port][/path]` 或 `sunbook ssh://...`）、活动栏 **Remote** 侧栏（`Ctrl+Shift+R`）、状态栏左下角 `><` 远程徽标，或 `F1 → Remote-SSH: Connect to Host…` 连接任意 Linux/macOS 远程主机：
+
+- **自动部署与版本隔离**：连接时自动检测远端 OS/架构（`linux`/`darwin` × `amd64`/`arm64`），并在远端 `~/.sunbook-server/bin/<build-id>/sunbook` 安装或复用对应版本守护进程；优先复用远端缓存，缺失时支持远端从 GitHub Releases 下载并校验 SHA-256（兼容 `gh-proxy`），无外网或开发版时自动回退到本地下载缓存上传、同平台直接上传本机二进制，或使用 `ssh.localServerBinary` 指定路径。
+- **原生 OpenSSH 与 TUI 鉴权弹窗**：直接复用本机 `ssh` 与 `~/.ssh/config`（含 `Include`、`ProxyJump`、`IdentityFile`、`ControlMaster`），密码、私钥口令与首次连接主机指纹确认均通过 `SSH_ASKPASS` 在 SunBook 模态框内安全完成。
+- **本地零延迟 + 远端全栈服务**：界面渲染、输入编辑、语法高亮、主题/字体排版、剪贴板与沙箱插件均在本地运行；文件系统、目录树、工作区搜索/替换、Git、LSP 与内置 PTY 终端通过多路复用 SSH 通道运行在远端守护进程中，支持心跳保活、断线自动重连以及按 `ssh://<host>/path` 隔离的会话恢复与工作区信任。
 
 ### 内置搜索
 

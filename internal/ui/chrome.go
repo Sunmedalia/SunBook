@@ -11,6 +11,7 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func fitLabel(s string, width int) string {
@@ -224,12 +225,52 @@ func (a *App) drawStatus(width, y int) {
 		focus = "FILE FILTER"
 	case "pluginFilter":
 		focus = "PLUGIN FILTER"
+	case "remote":
+		focus = "REMOTE"
+	case "remoteFilter":
+		focus = "REMOTE FILTER"
 	}
 	left := "git: " + branch + "   " + focus
 	if a.zen {
 		left += "   ZEN"
 	}
-	leftX := 1
+	leftX := 0
+	// VS Code-style bottom-left Remote-SSH indicator badge.
+	{
+		ws := a.workspace()
+		t := ws.Target()
+		remoteLabel := " >< "
+		remoteHint := "Open a Remote-SSH window (connect to SSH host)"
+		remoteStyle := style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
+		if t.IsRemote {
+			st := ws.ConnState()
+			hostText := " >< SSH: " + t.Authority() + " "
+			remoteStyle = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+			remoteHint = "SSH: " + t.Authority() + " (" + string(st) + ") · click for remote actions"
+			switch st {
+			case workspace.StateReconnecting:
+				hostText = " >< SSH: " + t.Authority() + " (Reconnecting…) "
+				remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
+			case workspace.StateDisconnected:
+				hostText = " >< SSH: " + t.Authority() + " (Disconnected) "
+				remoteStyle = style.Background(a.colors.danger).Foreground(a.colors.onAccent).Bold(true)
+			}
+			maxRemoteW := max(6, min(32, rightX-14))
+			remoteLabel = fitLabel(hostText, maxRemoteW)
+		} else if a.remote != nil && a.remote.connecting {
+			remoteLabel = fitLabel(" >< SSH: "+a.remote.connectHost+"… ", max(6, min(28, rightX-14)))
+			remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
+			remoteHint = "Connecting to SSH host…"
+		}
+		rw := text.Width(remoteLabel, 4)
+		if rw > 0 && leftX+rw < rightX-1 {
+			a.put(leftX, y, rw, remoteLabel, remoteStyle)
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, rw, 1}, Command: "remote.menu", Hint: remoteHint})
+			leftX += rw + 1
+		} else {
+			leftX = 1
+		}
+	}
 	if a.readOnly {
 		roLabel := "READ-ONLY"
 		roW := text.Width(roLabel, 4)
@@ -289,8 +330,8 @@ func (a *App) drawStatus(width, y int) {
 		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
 	}
-	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < rightX-2 {
-		a.put(badgeX, y, rightX-2-badgeX, fitLabel(a.message, rightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
+	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
+	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
+		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}
-	a.put(0, y, 1, "▎", style.Foreground(a.accent.GetForeground()))
 }

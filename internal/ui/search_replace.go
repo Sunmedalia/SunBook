@@ -1,20 +1,15 @@
 package ui
 
 import (
-	"bytes"
-	"context"
-	"crypto/sha256"
 	"fmt"
 	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 const workspaceReplaceMaxFileBytes = 16 << 20
@@ -142,15 +137,16 @@ func (a *App) promptWorkspaceReplace(query string) {
 }
 
 func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searchOptions) {
-	pattern, err := searchPattern(query, opts)
-	if err != nil {
+	if _, err := searchPattern(query, opts); err != nil {
 		a.notify("Replace: " + err.Error())
 		return
 	}
 	a.replaceSeq++
 	seq := a.replaceSeq
 	root := a.root
+	ws := a.workspace()
 	openSnaps := make(map[string]openReplaceSnapshot, len(a.docs))
+	dirtyOpen := make(map[string]string)
 	for _, d := range a.docs {
 		if d.Path == "" {
 			continue
@@ -162,12 +158,41 @@ func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searc
 		}
 		if snap.Dirty {
 			snap.Content = d.Buffer.String()
+			dirtyOpen[d.Path] = snap.Content
 		}
 		openSnaps[d.Path] = snap
 	}
 	a.notify("Scanning workspace for replacements…")
 	go func() {
-		plan, err := buildWorkspaceReplacePlan(a.ctx, root, query, replacement, opts, pattern, openSnaps)
+		rawFiles, err := ws.BuildReplacePlan(a.ctx, root, query, replacement, opts, dirtyOpen)
+		plan := workspaceReplacePlan{
+			Query:       query,
+			Replacement: replacement,
+			Options:     opts,
+		}
+		if err == nil {
+			plan.Files = make([]workspaceReplaceFile, 0, len(rawFiles))
+			for _, rf := range rawFiles {
+				f := workspaceReplaceFile{
+					Path:       rf.Path,
+					Rel:        rf.Rel,
+					Hash:       rf.Hash,
+					Mode:       os.FileMode(rf.Mode),
+					BOM:        rf.BOM,
+					CRLF:       rf.CRLF,
+					Matches:    rf.Matches,
+					NewContent: rf.NewContent,
+					Edits:      rf.Edits,
+					Samples:    rf.Samples,
+					Dirty:      rf.Dirty,
+				}
+				if snap, ok := openSnaps[rf.Path]; ok {
+					f.Doc = snap.Doc
+					f.DocVersion = snap.Version
+				}
+				plan.Files = append(plan.Files, f)
+			}
+		}
 		a.post(func() {
 			if seq != a.replaceSeq || root != a.root || a.readOnly {
 				return
@@ -179,172 +204,6 @@ func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searc
 			a.showWorkspaceReplaceConfirm(plan)
 		})
 	}()
-}
-
-func computeContentReplacements(source string, pattern *regexp.Regexp, replacement string, opts searchOptions) (string, []text.Edit, []string, int) {
-	lines := strings.Split(source, "\n")
-	var out strings.Builder
-	out.Grow(len(source))
-	var edits []text.Edit
-	var samples []string
-	matches := 0
-	lineStart := 0
-	for row, line := range lines {
-		if row > 0 {
-			out.WriteByte('\n')
-		}
-		found := pattern.FindAllStringSubmatchIndex(line, -1)
-		if len(found) == 0 {
-			out.WriteString(line)
-			lineStart += len(line) + 1
-			continue
-		}
-		pos := 0
-		for _, m := range found {
-			start, end := m[0], m[1]
-			if opts.Word && !searchWholeWord(line, start, end) {
-				continue
-			}
-			rep := replacement
-			if opts.Regex {
-				rep = string(pattern.ExpandString(nil, replacement, line, m))
-			}
-			out.WriteString(line[pos:start])
-			out.WriteString(rep)
-			edits = append(edits, text.Edit{
-				Start: lineStart + start,
-				End:   lineStart + end,
-				Text:  rep,
-			})
-			if len(samples) < 3 {
-				samples = append(samples, fmt.Sprintf("  L%d: %q → %q", row+1, line[start:end], rep))
-			}
-			matches++
-			pos = end
-		}
-		out.WriteString(line[pos:])
-		lineStart += len(line) + 1
-	}
-	return out.String(), edits, samples, matches
-}
-
-func buildWorkspaceReplacePlan(
-	ctx context.Context,
-	root, query, replacement string,
-	opts searchOptions,
-	pattern *regexp.Regexp,
-	openSnaps map[string]openReplaceSnapshot,
-) (workspaceReplacePlan, error) {
-	plan := workspaceReplacePlan{
-		Query:       query,
-		Replacement: replacement,
-		Options:     opts,
-	}
-	var walk func(dir string, inherited []searchIgnore) error
-	walk = func(dir string, inherited []searchIgnore) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		rules := readSearchIgnores(dir, inherited)
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			filename := filepath.Join(dir, name)
-			if searchIgnored(filename, name, entry.IsDir(), rules) {
-				continue
-			}
-			if entry.IsDir() {
-				if err := walk(filename, rules); err != nil {
-					return err
-				}
-				continue
-			}
-			if !entry.Type().IsRegular() {
-				continue
-			}
-			rel, err := filepath.Rel(root, filename)
-			if err != nil {
-				continue
-			}
-			relSlash := filepath.ToSlash(rel)
-			if !searchPathAllowed(relSlash, opts) {
-				continue
-			}
-			snap, isOpen := openSnaps[filename]
-			if isOpen && snap.Dirty {
-				updated, edits, samples, count := computeContentReplacements(snap.Content, pattern, replacement, opts)
-				if count > 0 {
-					plan.Files = append(plan.Files, workspaceReplaceFile{
-						Path:       filename,
-						Rel:        relSlash,
-						Matches:    count,
-						NewContent: updated,
-						Edits:      edits,
-						Samples:    samples,
-						Dirty:      true,
-						Doc:        snap.Doc,
-						DocVersion: snap.Version,
-					})
-				}
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil || info.Size() > workspaceReplaceMaxFileBytes {
-				continue
-			}
-			raw, err := os.ReadFile(filename)
-			if err != nil {
-				continue
-			}
-			if bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0 || !utf8.Valid(raw) {
-				continue
-			}
-			hash := sha256.Sum256(raw)
-			bom := bytes.HasPrefix(raw, []byte{0xef, 0xbb, 0xbf})
-			body := raw
-			if bom {
-				body = body[3:]
-			}
-			crlf := bytes.Contains(body, []byte("\r\n"))
-			normalized := strings.ReplaceAll(string(body), "\r\n", "\n")
-			updated, edits, samples, count := computeContentReplacements(normalized, pattern, replacement, opts)
-			if count == 0 {
-				continue
-			}
-			f := workspaceReplaceFile{
-				Path:       filename,
-				Rel:        relSlash,
-				Hash:       hash,
-				Mode:       info.Mode().Perm(),
-				BOM:        bom,
-				CRLF:       crlf,
-				Matches:    count,
-				NewContent: updated,
-				Edits:      edits,
-				Samples:    samples,
-			}
-			if isOpen {
-				f.Doc = snap.Doc
-				f.DocVersion = snap.Version
-			}
-			plan.Files = append(plan.Files, f)
-		}
-		return nil
-	}
-	if err := walk(root, nil); err != nil {
-		return plan, err
-	}
-	sort.Slice(plan.Files, func(i, j int) bool { return plan.Files[i].Rel < plan.Files[j].Rel })
-	return plan, nil
 }
 
 func (a *App) showWorkspaceReplaceConfirm(plan workspaceReplacePlan) {
@@ -452,31 +311,7 @@ func (a *App) applyDocumentEdits(doc *editor.Document, edits []text.Edit) bool {
 }
 
 func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
-	if mode == 0 {
-		mode = 0644
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".sunbook-replace-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err := f.Chmod(mode); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if _, err := f.Write(content); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return workspace.WriteFileAtomic(path, content, mode)
 }
 
 func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMemory bool) {
@@ -488,6 +323,9 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 	skippedDirty := 0
 	skippedStale := 0
 	failed := 0
+
+	var closedBatch []workspace.ReplaceWriteFile
+	var closedMeta []workspaceReplaceFile
 
 	for _, f := range plan.Files {
 		doc := a.openDocByPath(f.Path)
@@ -537,20 +375,6 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 			skippedStale++
 			continue
 		}
-		st, err := os.Lstat(f.Path)
-		if err != nil || !st.Mode().IsRegular() {
-			skippedStale++
-			continue
-		}
-		currentRaw, err := os.ReadFile(f.Path)
-		if err != nil {
-			failed++
-			continue
-		}
-		if sha256.Sum256(currentRaw) != f.Hash {
-			skippedStale++
-			continue
-		}
 		out := f.NewContent
 		if f.CRLF {
 			out = strings.ReplaceAll(out, "\n", "\r\n")
@@ -558,13 +382,33 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 		if f.BOM {
 			out = "\ufeff" + out
 		}
-		if err := writeFileAtomic(f.Path, []byte(out), st.Mode().Perm()); err != nil {
-			failed++
-			continue
+		closedBatch = append(closedBatch, workspace.ReplaceWriteFile{
+			Path:    f.Path,
+			Hash:    f.Hash,
+			Content: []byte(out),
+			Mode:    f.Mode,
+		})
+		closedMeta = append(closedMeta, f)
+	}
+
+	if len(closedBatch) > 0 {
+		outcomes, err := a.workspace().BatchReplaceWrite(a.ctx, closedBatch)
+		if err != nil {
+			failed += len(closedBatch)
+		} else {
+			for i, outcome := range outcomes {
+				switch outcome.Status {
+				case "applied":
+					a.invalidatePickerPreview(closedMeta[i].Path)
+					appliedFiles++
+					appliedMatches += closedMeta[i].Matches
+				case "stale":
+					skippedStale++
+				default:
+					failed++
+				}
+			}
 		}
-		a.invalidatePickerPreview(f.Path)
-		appliedFiles++
-		appliedMatches += f.Matches
 	}
 
 	a.refreshGit()

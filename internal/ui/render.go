@@ -938,7 +938,7 @@ func (a *App) drawPanel() {
 			x += a.drawButton(x, r.Y, "+", "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
-			name := tab.displayName(a.cfg.Shell)
+			name := tab.displayName(a.effectiveShell())
 			alert := ""
 			if a.hasBackgroundTerminalAlert() {
 				alert = "•"

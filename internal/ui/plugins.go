@@ -137,6 +137,7 @@ func (a *App) updatePluginCommands() {
 		}
 	}
 	a.pluginSelected = max(0, min(a.pluginSelected, len(a.pluginStatuses)-1))
+	a.syncPluginStatusBars()
 	a.invalidate()
 }
 func pluginCommandID(id, command string) string { return "plugin." + id + "/" + command }
@@ -679,6 +680,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		a.notify(settingsErr.Error())
 		return
 	}
+	settingsGen := a.pluginSettingsGen(id)
 	var termSnaps []pluginTerminalSnapshot
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		termSnaps = a.snapshotTerminalsForPlugin()
@@ -709,7 +711,8 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				if a.pluginPreview() != formatting {
 					return
 				}
-				if d.Buffer != buffer || d.Buffer.Version != version || a.modal != nil {
+				docSensitive := formatting.Outcome == nil || !formatting.Outcome.docIndependent
+				if (docSensitive && (d.Buffer != buffer || d.Buffer.Version != version)) || a.modal != nil {
 					if formatting.StaticBuffer != nil {
 						a.notify("Document changed; explanation refresh cancelled. Click Refresh to retry")
 					} else {
@@ -722,7 +725,11 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.notify(status.Entry.Manifest.Name + ": " + err.Error())
 				return
 			}
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
+			if result.StatusBar != nil {
+				a.applyPluginStatusBarResult(id, command, settingsGen, result.StatusBar)
+			}
+			docIndependent := !status.Entry.Manifest.Allows(plugin.ReadDocument)
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
 			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
 				a.lastPluginResult.invocation = &plugin.Invocation{Command: command, Document: doc, Settings: values}
 				a.lastPluginResult.pollDeadline = time.Now().Add(130 * time.Second)
@@ -765,6 +772,8 @@ type pluginOutcome struct {
 	doc                     *editor.Document
 	buffer                  *text.Buffer
 	version                 int
+	docIndependent          bool
+	settingsGen             uint64
 	result                  plugin.Result
 	edits                   []text.Edit
 	terminalInspections     map[int]terminal.Inspection

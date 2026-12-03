@@ -2,10 +2,8 @@ package editor
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -25,6 +23,7 @@ type Document struct {
 	saveGeneration uint64
 	Exists         bool
 	dirty          dirtyCache
+	store          FileStore
 }
 
 // Tabs ask every frame; one comparison per buffer version and save is enough.
@@ -36,44 +35,45 @@ type dirtyCache struct {
 }
 
 func New() *Document { return &Document{Buffer: text.New("")} }
+
+func (d *Document) fileStore() FileStore {
+	if d.store != nil {
+		return d.store
+	}
+	return LocalFileStore{}
+}
+
+// SetStore binds a FileStore (such as a remote SSH workspace store) to d.
+func (d *Document) SetStore(store FileStore) { d.store = store }
+
 func Open(path string) (*Document, error) {
-	path, err := filepath.Abs(path)
+	return OpenWith(LocalFileStore{}, path)
+}
+
+func OpenWith(store FileStore, path string) (*Document, error) {
+	if store == nil {
+		store = LocalFileStore{}
+	}
+	resolved, data, exists, state, err := store.OpenData(path)
 	if err != nil {
 		return nil, err
 	}
-	// Resolve existing symlinks so an atomic save never replaces the link itself.
-	if resolved, e := filepath.EvalSymlinks(path); e == nil {
-		path = resolved
-	}
-	var before os.FileInfo
-	if st, e := os.Stat(path); e == nil && !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
-	} else if e != nil && !os.IsNotExist(e) {
-		return nil, e
-	} else {
-		before = st
-	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	if !exists {
 		d := New()
-		d.Path = path
+		d.Path = resolved
+		d.store = store
 		return d, nil
 	}
-	if err != nil {
-		return nil, err
-	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return nil, fmt.Errorf("%s is binary or not UTF-8", filepath.Base(path))
+		return nil, fmt.Errorf("%s is binary or not UTF-8", filepath.Base(resolved))
 	}
-	d := &Document{Path: path, Exists: true, diskHash: sha256.Sum256(data)}
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
+	d := &Document{
+		Path:      resolved,
+		Exists:    true,
+		diskHash:  state.Hash,
+		diskState: state,
+		store:     store,
 	}
-	if !(DiskState{info: before}).SameMetadata(DiskState{info: st}) {
-		return nil, ErrConflict
-	}
-	d.diskState = DiskState{info: st, Hash: d.diskHash}
 	d.BOM = bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	if d.BOM {
 		data = data[3:]
@@ -102,7 +102,7 @@ func (d *Document) DiskChanged() bool {
 	if d.Path == "" {
 		return false
 	}
-	state, err := InspectDisk(d.Path, DiskState{}, true)
+	state, err := d.fileStore().InspectDisk(d.Path, DiskState{}, true)
 	if err != nil {
 		return d.Exists
 	}
@@ -112,12 +112,6 @@ func (d *Document) Save(force bool) error {
 	if d.Path == "" {
 		return errors.New("choose a path with Save As")
 	}
-	if st, e := os.Lstat(d.Path); e == nil && !st.Mode().IsRegular() {
-		return errors.New("save target is no longer a regular file; reopen the target")
-	}
-	if !force && d.DiskChanged() {
-		return ErrConflict
-	}
 	s := d.Buffer.String()
 	out := s
 	if d.CRLF {
@@ -126,49 +120,15 @@ func (d *Document) Save(force bool) error {
 	if d.BOM {
 		out = "\ufeff" + out
 	}
-	mode := os.FileMode(0644)
-	if st, err := os.Stat(d.Path); err == nil {
-		mode = st.Mode().Perm()
-		if mode&0222 == 0 {
-			return errors.New("file is read-only")
-		}
-	}
-	f, err := os.CreateTemp(filepath.Dir(d.Path), ".sunbook-save-*")
+	state, err := d.fileStore().SaveData(d.Path, []byte(out), d.diskHash, d.Exists, force)
 	if err != nil {
 		return err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	if err = f.Chmod(mode); err == nil {
-		_, err = f.WriteString(out)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if !force && d.DiskChanged() {
-		return ErrConflict
-	}
-	if err = os.Rename(name, d.Path); err != nil {
-		return err
-	}
-	if dir, e := os.Open(filepath.Dir(d.Path)); e == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
 	}
 	d.saved = s
-	d.diskHash = sha256.Sum256([]byte(out))
+	d.diskHash = state.Hash
 	d.Exists = true
 	d.saveGeneration++
-	if st, e := os.Stat(d.Path); e == nil {
-		d.diskState = DiskState{info: st, Hash: d.diskHash}
-	}
+	d.diskState = state
 	return nil
 }
 

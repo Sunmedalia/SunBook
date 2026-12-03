@@ -208,15 +208,21 @@ func (a *App) startSessionForTab(tab *terminalTab, dir string) (*terminal.Sessio
 	fg, bg := a.terminalThemeColors()
 	if dir == "" {
 		dir = a.root
-	} else if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		dir = a.root
+	} else if !a.isRemote() {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			dir = a.root
+		}
 	}
 	tab.cwd = dir
 
+	var args []string
+	if !a.isRemote() {
+		args = a.cfg.ShellArgs
+	}
 	var sessionRef *terminal.Session
-	s, err := terminal.StartWithOptions(terminal.StartOptions{
-		Shell:           a.cfg.Shell,
-		Args:            a.cfg.ShellArgs,
+	s, err := a.workspace().StartTerminalWithOptions(a.ctx, terminal.StartOptions{
+		Shell:           a.effectiveShell(),
+		Args:            args,
 		Dir:             dir,
 		Width:           max(1, r.W),
 		Height:          max(1, r.H),

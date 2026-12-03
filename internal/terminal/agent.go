@@ -28,6 +28,7 @@ type MetadataSnapshot struct {
 	Title          string
 	BracketedPaste bool
 	AltScreen      bool
+	RemoteInspect  func(shell string) (Inspection, bool)
 }
 
 // Inspection holds the resolved foreground process and AI agent detection
@@ -186,6 +187,11 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 		BracketedPaste: s.BracketedPaste,
 		AltScreen:      s.AltScreen,
 	}
+	if s.backend != nil {
+		b := s.backend
+		snap.RemoteInspect = func(sh string) (Inspection, bool) { return b.Inspect(sh) }
+		return snap
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		snap.ShellPID = s.cmd.Process.Pid
 	}
@@ -200,6 +206,17 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 // InspectSnapshot resolves the foreground process group and agent identity for
 // a previously captured MetadataSnapshot. Safe to invoke on a background goroutine.
 func InspectSnapshot(snap MetadataSnapshot) Inspection {
+	if snap.RemoteInspect != nil {
+		if insp, ok := snap.RemoteInspect(snap.Shell); ok {
+			insp.Title = snap.Title
+			insp.BracketedPaste = snap.BracketedPaste
+			insp.AltScreen = snap.AltScreen
+			if insp.Shell == "" {
+				insp.Shell = snap.Shell
+			}
+			return insp
+		}
+	}
 	var procs []ProcessInfo
 	if snap.ForegroundPGID > 0 {
 		procs = processGroupMembers(snap.ForegroundPGID)
@@ -224,6 +241,17 @@ func InspectSnapshot(snap MetadataSnapshot) Inspection {
 // agent status.
 func (s *Session) Inspect(shell string) Inspection {
 	return InspectSnapshot(s.SnapshotMetadata(shell))
+}
+
+// InspectPTY resolves the foreground process group and AI agent identity for a
+// raw PTY master file descriptor and shell PID (used by the remote server).
+func InspectPTY(ptyFd uintptr, shellPID int, shell string) Inspection {
+	snap := MetadataSnapshot{
+		ShellPID:       shellPID,
+		ForegroundPGID: foregroundPGID(ptyFd),
+		Shell:          filepath.Base(shell),
+	}
+	return InspectSnapshot(snap)
 }
 
 // DetectAgent classifies the foreground process group and optional OSC title

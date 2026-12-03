@@ -95,12 +95,24 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// Backend abstracts the underlying PTY stream so local PTYs and remote SSH
+// server PTYs share the exact same VT emulator and UI session behavior.
+type Backend interface {
+	io.ReadWriteCloser
+	Resize(w, h int) error
+	Wait() error
+	// Inspect returns foreground process metadata for remote backends; local
+	// backends return ok=false and use the local OS process table instead.
+	Inspect(shell string) (Inspection, bool)
+}
+
 // Session owns the PTY and emulator. The UI applies output through Feed or
 // DrainOutput, so rendering and emulator mutations stay serialized on the UI loop.
 type Session struct {
 	VT              *vt.Emulator
 	file            *os.File
 	cmd             *exec.Cmd
+	backend         Backend
 	done            chan struct{}
 	inputDone       chan struct{}
 	sendCh          chan inputJob
@@ -183,11 +195,51 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	return startSession(f, cmd, nil, opts), nil
+}
+
+// StartBackend attaches a Session to a custom PTY Backend (such as a remote
+// PTY multiplexed over SSH) using the legacy streaming output callback.
+func StartBackend(b Backend, w, h int, output func([]byte), exited func(error)) (*Session, error) {
+	return StartBackendWithOptions(b, StartOptions{
+		Width:    w,
+		Height:   h,
+		OnOutput: output,
+		OnExited: func(info ExitInfo) {
+			if exited != nil {
+				exited(info.Err)
+			}
+		},
+	})
+}
+
+// StartBackendWithOptions attaches a Session to a custom PTY Backend with full configuration.
+func StartBackendWithOptions(b Backend, opts StartOptions) (*Session, error) {
+	if b == nil {
+		return nil, errors.New("terminal backend is nil")
+	}
+	return startSession(nil, nil, b, opts), nil
+}
+
+func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions) *Session {
+	w := max(1, opts.Width)
+	h := max(1, opts.Height)
+	if w > 65535 {
+		w = 65535
+	}
+	if h > 65535 {
+		h = 65535
+	}
+	scrollback := opts.ScrollbackLines
+	if scrollback <= 0 {
+		scrollback = defaultScrollbackSize
+	}
 
 	s := &Session{
 		VT:          vt.NewEmulator(w, h),
 		file:        f,
 		cmd:         cmd,
+		backend:     backend,
 		done:        make(chan struct{}),
 		inputDone:   make(chan struct{}),
 		sendCh:      make(chan inputJob, 256),
@@ -209,7 +261,11 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 	}
 	s.registerHandlers()
 
-	writer := lockedWriter{mu: &s.writeMu, w: f}
+	var rw io.ReadWriter = f
+	if backend != nil {
+		rw = backend
+	}
+	writer := lockedWriter{mu: &s.writeMu, w: rw}
 	// Replies, mouse reports, and VT responses are emitted by the VT through Read.
 	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
 	go s.runSendLoop(writer)
@@ -218,7 +274,7 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 		defer close(readDone)
 		buf := make([]byte, 32768)
 		for {
-			n, e := f.Read(buf)
+			n, e := rw.Read(buf)
 			if n > 0 {
 				if opts.OnOutput != nil {
 					opts.OnOutput(append([]byte(nil), buf[:n]...))
@@ -232,7 +288,22 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 		}
 	}()
 	go func() {
-		waitErr := cmd.Wait()
+		var waitErr error
+		if backend != nil {
+			<-readDone
+			waitErr = backend.Wait()
+		} else if cmd != nil {
+			waitErr = cmd.Wait()
+			// Allow trailing PTY output to drain on normal shell exit without letting
+			// an orphaned process holding the slave tty block exit notification forever.
+			select {
+			case <-readDone:
+			case <-s.sendStop:
+			case <-time.After(100 * time.Millisecond):
+			}
+		} else {
+			<-readDone
+		}
 		code := 0
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -242,19 +313,12 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 				code = -1
 			}
 		}
-		// Allow trailing PTY output to drain on normal shell exit without letting
-		// an orphaned process holding the slave tty block exit notification forever.
-		select {
-		case <-readDone:
-		case <-s.sendStop:
-		case <-time.After(100 * time.Millisecond):
-		}
 		close(s.done)
 		if opts.OnExited != nil {
 			opts.OnExited(ExitInfo{Code: code, Err: waitErr})
 		}
 	}()
-	return s, nil
+	return s
 }
 
 func (s *Session) registerHandlers() {
@@ -292,7 +356,6 @@ func (s *Session) registerHandlers() {
 			}
 		},
 	})
-
 	// Kitty Keyboard Protocol CSI handlers (main and alt screens have separate stacks).
 	activeKitty := func() *kittyStack {
 		if s.AltScreen {
@@ -695,8 +758,15 @@ func (s *Session) Resize(w, h int) error {
 	s.fdMu.RLock()
 	closed := s.fdClosed
 	file := s.file
+	backend := s.backend
 	s.fdMu.RUnlock()
-	if closed || file == nil {
+	if closed {
+		return nil
+	}
+	if backend != nil {
+		return backend.Resize(w, h)
+	}
+	if file == nil {
 		return nil
 	}
 	return pty.Setsize(file, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
@@ -712,33 +782,42 @@ func (s *Session) detachIO() {
 		s.outCond.Broadcast()
 		s.outMu.Unlock()
 
-		var shellPID, fgPGID int
-		if s.cmd != nil && s.cmd.Process != nil {
-			shellPID = s.cmd.Process.Pid
-		}
-
-		s.fdMu.Lock()
-		if !s.fdClosed && s.file != nil {
-			fgPGID = foregroundPGID(s.file.Fd())
-		}
-		s.closeFGPGID = fgPGID
-		s.fdMu.Unlock()
-
-		select {
-		case <-s.done:
-		default:
-			if shellPID > 0 {
-				_ = syscall.Kill(-shellPID, syscall.SIGHUP)
+		if s.backend != nil {
+			s.fdMu.Lock()
+			s.fdClosed = true
+			s.fdMu.Unlock()
+			_ = s.backend.Close()
+		} else {
+			var shellPID, fgPGID int
+			if s.cmd != nil && s.cmd.Process != nil {
+				shellPID = s.cmd.Process.Pid
 			}
-			if fgPGID > 0 && fgPGID != shellPID {
-				_ = syscall.Kill(-fgPGID, syscall.SIGHUP)
-			}
-		}
 
-		s.fdMu.Lock()
-		s.fdClosed = true
-		_ = s.file.Close()
-		s.fdMu.Unlock()
+			s.fdMu.Lock()
+			if !s.fdClosed && s.file != nil {
+				fgPGID = foregroundPGID(s.file.Fd())
+			}
+			s.closeFGPGID = fgPGID
+			s.fdMu.Unlock()
+
+			select {
+			case <-s.done:
+			default:
+				if shellPID > 0 {
+					_ = syscall.Kill(-shellPID, syscall.SIGHUP)
+				}
+				if fgPGID > 0 && fgPGID != shellPID {
+					_ = syscall.Kill(-fgPGID, syscall.SIGHUP)
+				}
+			}
+
+			s.fdMu.Lock()
+			s.fdClosed = true
+			if s.file != nil {
+				_ = s.file.Close()
+			}
+			s.fdMu.Unlock()
+		}
 
 		// Close the pipe before the emulator: vt.Read checks its closed flag
 		// without synchronization, so no reader may remain during vt.Close.
@@ -754,6 +833,13 @@ func (s *Session) detachIO() {
 func (s *Session) reapProcess() {
 	s.reapOnce.Do(func() {
 		defer close(s.reapDone)
+		if s.backend != nil {
+			select {
+			case <-s.done:
+			case <-time.After(time.Second):
+			}
+			return
+		}
 		select {
 		case <-s.done:
 			return
