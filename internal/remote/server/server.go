@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -224,7 +226,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	}()
 
 	rpcStream := jsonrpc2.NewBufferedStream(muxSess.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
-	rpcConn := jsonrpc2.NewConn(cs.ctx, rpcStream, jsonrpc2.AsyncHandler(cs))
+	rpcConn := jsonrpc2.NewConn(cs.ctx, rpcStream, jsonrpc2.AsyncHandler(cs), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	cs.setRPCConn(rpcConn)
 
 	select {
@@ -357,12 +359,8 @@ func (c *clientSession) close() {
 	for _, l := range lsps {
 		l.stop()
 	}
-	c.rpcMu.RLock()
-	conn := c.rpcConn
-	c.rpcMu.RUnlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
+	// Closing c.mux tears down ControlStream so jsonrpc2's readMessages loop
+	// closes c.rpcConn on its own goroutine without racing with incoming replies.
 	_ = c.mux.Close()
 }
 

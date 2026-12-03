@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path"
 	"strings"
@@ -116,10 +117,13 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 	return rb, nil
 }
 
-func retireTransport(conn *jsonrpc2.Conn, m *mux.Session, cancel context.CancelFunc) {
-	if conn != nil {
-		_ = conn.Close()
-	}
+// retireTransport closes the mux session and cancels the tunnel context.
+// It intentionally closes m instead of calling jsonrpc2.Conn.Close concurrently
+// with jsonrpc2's readMessages loop (working around a send-on-closed-channel
+// race in sourcegraph/jsonrpc2@v0.2.1 when Close races with an incoming reply):
+// closing m tears down ControlStream so readMessages observes EOF/close and
+// closes the jsonrpc2.Conn safely on its own goroutine.
+func retireTransport(m *mux.Session, cancel context.CancelFunc) {
 	if m != nil {
 		_ = m.Close()
 	}
@@ -131,7 +135,7 @@ func retireTransport(conn *jsonrpc2.Conn, m *mux.Session, cancel context.CancelF
 func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, token, buildID string, newBoot *bootstrapResult) error {
 	m := mux.NewClient(rw)
 	rpcStream := jsonrpc2.NewBufferedStream(m.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
-	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(r))
+	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(r), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 
 	helloCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -142,7 +146,6 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 		Token:           token,
 	}, &hello)
 	if err != nil {
-		_ = rpcConn.Close()
 		_ = m.Close()
 		return protocol.DecodeError(err)
 	}
@@ -150,10 +153,9 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		retireTransport(rpcConn, m, tunnelCancel)
+		retireTransport(m, tunnelCancel)
 		return ErrRemoteDisconnected
 	}
-	oldConn := r.rpcConn
 	oldMux := r.muxSess
 	oldCancel := r.tunnelCancel
 
@@ -181,7 +183,7 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	// Retire the replaced transport AFTER installing the authenticated replacement.
 	// Because r.muxSess already points to m, oldMux's OnClose callback ignores this
 	// intentional retirement.
-	retireTransport(oldConn, oldMux, oldCancel)
+	retireTransport(oldMux, oldCancel)
 
 	if listener != nil {
 		listener(workspace.StateConnected, "")
@@ -200,7 +202,6 @@ func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
 		r.mu.Unlock()
 		return
 	}
-	oldConn := r.rpcConn
 	oldCancel := r.tunnelCancel
 	r.rpcConn = nil
 	r.muxSess = nil
@@ -219,7 +220,7 @@ func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
 	listener := r.stateListener
 	r.mu.Unlock()
 
-	retireTransport(oldConn, nil, oldCancel)
+	retireTransport(nil, oldCancel)
 	r.failPendingSearches(ErrRemoteDisconnected)
 	if r.logs != nil && err != nil {
 		r.logs.Add("Remote transport closed: " + err.Error())
@@ -564,7 +565,6 @@ func (r *RemoteBackend) Close() error {
 	r.closed = true
 	close(r.closeCh)
 	r.state = workspace.StateDisconnected
-	conn := r.rpcConn
 	m := r.muxSess
 	cancel := r.tunnelCancel
 	r.rpcConn = nil
@@ -573,7 +573,7 @@ func (r *RemoteBackend) Close() error {
 	r.mu.Unlock()
 
 	r.failPendingSearches(ErrRemoteDisconnected)
-	retireTransport(conn, m, cancel)
+	retireTransport(m, cancel)
 	return nil
 }
 
