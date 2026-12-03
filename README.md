@@ -24,12 +24,12 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 搜索与预览 | `Ctrl+P` 模糊查找文件（支持 `file:line:column`）；宽屏下 Quick Open、符号跳转与查找引用提供右侧语法高亮实时预览；工作区搜索优先 ripgrep、内置 Go RE2 引擎自动兜底，支持路径过滤与带预览确认的批量替换 |
 | Git 对比与工作流 | 编辑区实时 Git 边栏标记（`▎`/`▁`）、变更块跳转（`Alt+]`/`Alt+[`）、可选行尾 Inline Blame；双栏对比支持词级行内差异与 Hunk 暂存/丢弃（`s`/`r`）；内置分支、Stash 管理与可展开目录树的 Git Log |
 | 内置终端 | 真实 PTY、Kitty/`modifyOtherKeys` 修饰键、完整 SGR/OSC 8/主题色同步、原生鼠标拖选/双击/三击复制粘贴、滚动条与历史锚定、浮动 **Find** 输出搜索、`file:line` 点击跳转、多会话管理（含 AI Agent 识别与响铃提示）、面板最大化与退出后原地重启 |
-| 插件与商店 | 两栏式 GitHub 插件商店（`All`/`Avail`/`Inst`/`Upd`、支持 `gh-proxy`）与 SemVer **一键安全在线更新**（SHA-256 校验、原子替换、失败回滚、重新审核）；商店提供 5 款官方插件，覆盖 Markdown 实时分屏、AI 解释、AI Agent 终端发送与状态栏系统监控；支持 macOS Seatbelt、Linux Landlock 与纯 Go WASI 沙箱 |
-| 语言服务（LSP） | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片（`Alt+H`）、参数签名提示、行内虚拟诊断、Code Actions（`Alt+.`）、文件/工作区符号跳转、跳转历史、重命名与格式化 |
+| 插件与商店 | 两栏式 GitHub 插件商店（`All`/`Avail`/`Inst`/`Upd`、支持 `gh-proxy`）与 SemVer **一键安全在线更新**（SHA-256 校验、原子替换、失败回滚、重新审核）；商店提供 6 款官方插件，覆盖 Markdown 实时分屏、AI 解释和行内补全、AI Agent 终端发送与状态栏系统监控；支持 macOS Seatbelt、Linux Landlock 与纯 Go WASI 沙箱 |
+| 语言服务（LSP） | 支持 LSP 和本地代码补全，可安装 AI Complete 提供行内补全；语言服务支持定义、引用、Markdown 悬浮卡片（`Alt+H`）、参数签名提示、行内虚拟诊断、Code Actions（`Alt+.`）、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-本版新增功能和升级说明见 [v0.5.0 发布说明](docs/releases/v0.5.0.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.5.1 发布说明](docs/releases/v0.5.1.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
@@ -37,27 +37,27 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook` 单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
 
-| 平台 | v0.5.0 安装包 |
+| 平台 | v0.5.1 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.5.0_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.5.0_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.5.0_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.5.0_linux_arm64.tar.gz` |
+| macOS · Apple Silicon | `sunbook_0.5.1_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.5.1_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.5.1_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.5.1_linux_arm64.tar.gz` |
 
 例如在 Apple Silicon Mac 上下载、校验并安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.0/sunbook_0.5.0_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.0/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.1/sunbook_0.5.1_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.1/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.5.0_darwin_arm64.tar.gz
+tar -xzf sunbook_0.5.1_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
 ```
 
-将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
+将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
 
 ### 从源码构建
 
@@ -286,7 +286,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 make build                  # 构建本机程序
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.5.0 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.5.1 --os darwin --arch arm64
 python3 scripts/verify_release.py dist/*.tar.gz
 ```
 
