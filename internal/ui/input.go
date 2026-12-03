@@ -89,6 +89,10 @@ func (a *App) key(e *tcell.EventKey) {
 	if a.overlays.HandleKey(a, e, name) {
 		return
 	}
+	if a.focus == "terminal" && a.terminalActive != nil && a.terminalActive.shortcutsDisabled {
+		a.sendTerminalKey(e, name)
+		return
+	}
 	if name == "f1" || name == "f4" || name == "f6" {
 		if id := a.bindings[name]; id != "" {
 			a.execute(id)
@@ -570,6 +574,10 @@ func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
 			return
 		}
 	}
+	a.sendTerminalKey(e, name)
+}
+
+func (a *App) sendTerminalKey(e *tcell.EventKey, name string) {
 	if a.termExited {
 		if name == "enter" || name == "r" {
 			a.restartTerminal(a.terminalActive)

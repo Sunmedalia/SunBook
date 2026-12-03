@@ -6,6 +6,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/config"
 )
 
 func TestTerminalSessionsKeepIndependentShellsOutputAndScrollback(t *testing.T) {
@@ -117,6 +118,85 @@ func TestTerminalDropdownAnchorsScrollsAndConsumesInput(t *testing.T) {
 	click(a, a.rects[0].X+5, a.rects[0].Y+2)
 	if a.terminalMenu != nil || a.modal != nil || a.terminalActive != last || a.focus != "terminal" {
 		t.Fatal("outside click did not just dismiss the dropdown")
+	}
+}
+
+func TestTerminalShortcutToggleRoutesKeysToActiveSession(t *testing.T) {
+	a, mt := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.bindings["ctrl+g"] = "terminal.find"
+	a.showTerminal()
+	first := a.terminalActive
+	f1 := tcell.NewEventKey(tcell.KeyF1, "", 0)
+	ctrlG := tcell.NewEventKey(tcell.KeyCtrlG, "", 0)
+	a.key(f1)
+	if a.modal == nil {
+		t.Fatal("default terminal shortcuts did not open the command palette")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	a.key(ctrlG)
+	if a.termFind == nil {
+		t.Fatal("default terminal shortcuts did not run a configured terminal command")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	if !first.shortcutsDisabled {
+		t.Fatal("clicking Keys On did not disable SunBook shortcuts")
+	}
+	first.session.Paste("stty raw -echo; printf 'INPUT_%s\\r\\n' ready; " +
+		"dd bs=1 count=21 2>/dev/null | od -An -tx1 | tr -d '[:space:]'; printf '\\r\\n'; stty sane\n")
+	waitUpdates(t, a, func() bool { return strings.Contains(first.session.VT.String(), "INPUT_ready") })
+
+	for _, key := range []*tcell.EventKey{
+		f1,
+		tcell.NewEventKey(tcell.KeyF4, "", 0),
+		tcell.NewEventKey(tcell.KeyF6, "", 0),
+		tcell.NewEventKey(tcell.KeyCtrlJ, "", 0),
+		tcell.NewEventKey(tcell.KeyCtrlB, "", 0),
+		ctrlG,
+		tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift),
+		tcell.NewEventKey(tcell.KeyPgUp, "", tcell.ModShift),
+	} {
+		a.key(key)
+	}
+	if a.modal != nil || a.termFind != nil || a.focus != "terminal" || !a.panelVisible {
+		t.Fatal("a forwarded key triggered a SunBook action")
+	}
+	const inputHex = "1b4f501b4f531b5b31377e0a0207031b5b353b327e"
+	waitUpdates(t, a, func() bool { return strings.Contains(first.session.VT.String(), inputHex) })
+
+	clickCommand(t, a, "terminal.new")
+	a.key(f1)
+	if a.terminalActive.shortcutsDisabled || a.modal == nil {
+		t.Fatal("new session did not keep SunBook shortcuts enabled")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	a.selectTerminal(first)
+	if !first.shortcutsDisabled {
+		t.Fatal("switching back lost the session's shortcut setting")
+	}
+
+	a.draw()
+	editor := a.rects[a.active]
+	click(a, editor.X+a.gutter(a.view()), editor.Y)
+	a.key(f1)
+	if a.focus != "editor" || a.modal == nil {
+		t.Fatal("disabling shortcuts in the terminal affected editor shortcuts")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	a.selectTerminal(first)
+
+	// Exercise the compact toggle in a narrow right dock with a light theme.
+	light, _ := config.FindTheme("github-light")
+	a.applyTheme(light.Theme)
+	a.panelDock, a.panelWidth = "right", 28
+	mt.SetSize(vt.Coord{X: 140, Y: 32})
+	a.screen.Sync()
+	clickCommand(t, a, "terminal.toggleShortcuts")
+	a.key(f1)
+	if first.shortcutsDisabled || a.modal == nil {
+		t.Fatal("clicking Keys Off did not restore SunBook shortcuts")
 	}
 }
 

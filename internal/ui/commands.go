@@ -146,6 +146,7 @@ func (a *App) registerCommands() {
 		{"view.panelMaximize", "View: Toggle Maximize Panel", "", a.togglePanelMaximize},
 		{"view.hidePanel", "View: Hide Bottom Panel", "", a.hidePanel},
 		{"terminal.kill", "Terminal: Kill Shell Session", "", a.killTerminal},
+		{"terminal.toggleShortcuts", "Terminal: Toggle SunBook Shortcuts", "", a.toggleTerminalShortcuts},
 		{"terminal.new", "Terminal: New Terminal", "", a.newTerminal},
 		{"terminal.newInFileDir", "Terminal: New Terminal in Current File Folder", "", a.newTerminalInFileDir},
 		{"terminal.restart", "Terminal: Restart Session", "", func() { a.restartTerminal(a.terminalActive) }},
@@ -420,6 +421,7 @@ TERMINAL & DIALOGS
 F4                       Open terminal / switch shell and editor focus
 Ctrl+J                   Show / hide panel; keep all shells running
 Terminal +               Create an independent shell session
+Keys On / Keys Off       Toggle SunBook shortcuts for the current session
 Session number / name    Dropdown: ↑/↓ + Enter switch, d Kill, F2 Rename, n New
 Right / Bottom / Max     Dock or maximize panel; drag divider to resize
 Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom

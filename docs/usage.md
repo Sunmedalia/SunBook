@@ -191,8 +191,12 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 
 In the shell, ordinary keys including Ctrl+C and modified keys (such as
 Ctrl+Left/Right, Shift+Enter under Kitty/modifyOtherKeys TUIs, and Ctrl+Delete)
-go to the child process. F1, F4, and F6 remain editor focus controls; sidebar
-shortcuts and Ctrl+J also work with shell focus.
+go to the child process. By default, SunBook handles F1, F4, F6, Ctrl+J, and
+sidebar shortcuts while the terminal has focus.
+Click **Keys On** (**K+** in a narrow panel) in the terminal header to pass
+SunBook shortcuts through to the child process while this session has focus.
+Click **Keys Off** (**K-**) to restore them. Each new session starts with
+SunBook shortcuts enabled.
 Click **Hide** in the panel header to hide it and keep all shells running.
 Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
 the panel over the editor area and restore it again. Drag the divider to resize

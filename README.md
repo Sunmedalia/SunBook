@@ -154,7 +154,7 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 | `Alt+Shift+F` | 格式化文档 |
 | `Ctrl+Q` | 退出弹窗：后台驻留（Keep in background） / 完整退出 / 取消 |
 
-终端可能截获部分组合键，可使用 `F1` 查找对应命令或在 `config.json` 中自定义快捷键。内置终端聚焦时，`Ctrl+C` 等按键直接发送给子进程；`F1`、`F4`、`F6`、`Ctrl+J` 和侧边栏快捷键仍由编辑器处理。
+终端可能截获部分组合键，可使用 `F1` 查找对应命令或在 `config.json` 中自定义快捷键。内置终端聚焦时，`Ctrl+C` 等按键直接发送给子进程；默认由编辑器处理 `F1`、`F4`、`F6`、`Ctrl+J` 和侧边栏快捷键。
 
 ## 主题
 
@@ -208,6 +208,7 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 
 按 `F4` 打开或切换终端焦点，`Ctrl+J` 或 `×` 隐藏面板并保持全部会话后台运行；支持底部/右侧停靠与**面板最大化/还原**：
 
+- **暂停 SunBook 快捷键**：在终端里运行 Agent 时，点击顶栏 **Keys On**（窄面板显示 **K+**），当前会话聚焦时就会把快捷键直接交给子进程。点击 **Keys Off**（**K-**）可恢复。每个会话独立控制，新会话默认启用快捷键。
 - **完整现代终端协议**：真实 Unix PTY，支持 Kitty / `modifyOtherKeys` 修饰键（`Ctrl+←/→`、`Shift+Enter`、`Ctrl+Delete` 等）、Dim/删除线/波浪下划线、OSC 8 超链接、光标形状同步，以及自动同步当前主题前/背景色（OSC 10/11）。
 - **原生选区、历史查找与代码跳转**：终端内原生支持鼠标拖选/双击选词/三击选行（按住 `Shift` 绕过子程序鼠标报告）、`Ctrl+Shift+C/V` 与右键复制粘贴；提供可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 历史翻页（阅读历史时自动锚定当前行并提示回到底部）；右上角浮动 **Find** 支持实时搜索屏幕与滚动历史；`Alt+Click` 或 `Ctrl+Click` 输出中的 `file:line:col` 直接跳转到编辑器对应位置。
 - **多会话与 AI Agent 友好**：顶栏下拉列表展示实时标题、识别出的 AI Agent 徽标、工作目录及后台响铃/活动提醒，支持列表内 `d` 关闭、`F2` 重命名、`n` 新建；进程退出后保留输出并支持按 `Enter`/`r` 原地重启。可在 `config.json` 中配置 `terminalScrollback`（`500`–`100000`，默认 `10000`）与 `shellArgs`。

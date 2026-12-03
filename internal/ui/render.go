@@ -928,6 +928,16 @@ func (a *App) drawPanel() {
 		label, hint = "Bottom", "Bottom: move panel below the editor; keep the shell session"
 	}
 	action(label, "view.panelDock", hint, r.W < 45, 2)
+	if a.panel == "Terminal" && a.terminalActive != nil {
+		const id = "terminal.toggleShortcuts"
+		label, compact, hint := "Keys On", "K+", "Disable SunBook shortcuts for this terminal session"
+		if a.terminalActive.shortcutsDisabled {
+			label, compact, hint = "Keys Off", "K-", "Enable SunBook shortcuts for this terminal session"
+		}
+		if !action(label, id, hint, false, 10) && !action(compact, id, hint, false, 9) {
+			action(compact, id, hint, false, 5)
+		}
+	}
 	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
 	minLeft := 14
 	if a.panel == "Terminal" {

@@ -35,6 +35,8 @@ type terminalTab struct {
 	bell         bool
 	pendingMore  bool
 	selection    termSelection
+
+	shortcutsDisabled bool
 }
 
 type scrollbackAnchor struct {
@@ -421,6 +423,16 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 
 func (a *App) newTerminal() {
 	a.newTerminalInDir(a.root)
+}
+
+func (a *App) toggleTerminalShortcuts() {
+	tab := a.terminalActive
+	if tab == nil {
+		a.notify("No active terminal session")
+		return
+	}
+	tab.shortcutsDisabled = !tab.shortcutsDisabled
+	a.prefix = ""
 }
 
 func (a *App) newTerminalInDir(dir string) {
