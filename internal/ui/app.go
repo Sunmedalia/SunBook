@@ -275,6 +275,7 @@ type App struct {
 	terminalMenu                                          *terminalMenu
 	termFind                                              *terminalFind
 	termPasteReady                                        bool
+	termCopySeq                                           int
 	termFocusedSession                                    *terminal.Session
 	termInspecting                                        bool
 	termWake                                              chan struct{}

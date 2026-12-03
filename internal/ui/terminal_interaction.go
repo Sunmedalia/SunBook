@@ -329,9 +329,17 @@ func (a *App) copyTerminalSelection() bool {
 		a.clearTerminalSelection(tab)
 		return false
 	}
-	// Only offer Paste once the write has landed, so an immediate click cannot
-	// read the previous clipboard contents.
-	a.writeClipboardThen(selected, false, func() { a.termPasteReady = true })
+	// Only offer Paste once the latest write has landed, so an immediate click
+	// cannot read the previous clipboard contents. Hide it while any newer copy
+	// is still in flight; an older write finishing must not re-enable it.
+	a.termCopySeq++
+	seq := a.termCopySeq
+	a.termPasteReady = false
+	a.writeClipboardThen(selected, false, func() {
+		if seq == a.termCopySeq {
+			a.termPasteReady = true
+		}
+	})
 	a.clearTerminalSelection(tab)
 	return true
 }

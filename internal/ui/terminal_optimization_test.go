@@ -840,3 +840,66 @@ func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
 		t.Fatalf("explorer header still shows title: %q", row.String())
 	}
 }
+
+func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	hasPaste := func() bool {
+		a.draw()
+		for _, b := range a.buttons {
+			if b.Command == "terminal.paste" {
+				return true
+			}
+		}
+		return false
+	}
+	copyWord := func(word string) {
+		a.term.Feed([]byte("\x1b[2J\x1b[H" + word + " other"))
+		a.draw()
+		r := a.panelRect
+		a.clickTime = time.Time{}
+		click(a, r.X+2, r.Y)
+		click(a, r.X+2, r.Y)
+		if got := extractTerminalSelection(a.terminalActive); got != word {
+			t.Fatalf("selected %q, want %q", got, word)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	}
+
+	// First copy completes: Paste is offered.
+	a.message = ""
+	copyWord("first_value")
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if !hasPaste() {
+		t.Fatal("paste button missing after first copy completed")
+	}
+
+	// Second copy: Paste must disappear until this newer write has finished,
+	// even though the first copy already enabled it.
+	a.message = ""
+	copyWord("second_value")
+	if hasPaste() {
+		t.Fatal("paste button still offered while the second copy is in flight")
+	}
+
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if !hasPaste() {
+		t.Fatal("paste button missing after second copy completed")
+	}
+	if got := a.clipboard.Text; got != "second_value" {
+		t.Fatalf("clipboard = %q, want second_value", got)
+	}
+
+	// A late completion from an older copy must not re-enable Paste while a
+	// newer copy (simulated by bumping the sequence) is still in flight.
+	a.message = ""
+	copyWord("third_value")
+	a.termCopySeq++
+	waitUpdates(t, a, func() bool { return strings.Contains(a.message, "Copied") })
+	if hasPaste() {
+		t.Fatal("stale copy completion re-enabled the paste button")
+	}
+}
