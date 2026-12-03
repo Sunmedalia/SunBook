@@ -309,7 +309,9 @@ def main():
             wait_for(lambda: has_text(b"\x1b[?25h"), "Help closes and restores editor cursor")
 
             # Theme selection applies live and preserves the active config.
-            for theme, label in [("github-light", "GitHub Light"), ("auto", "Auto"),
+            for theme, label in [("catppuccin-mocha", "Catppuccin Mocha"),
+                                 ("gruvbox-light", "Gruvbox Light"),
+                                 ("github-light", "GitHub Light"), ("auto", "Auto"),
                                  ("terminal-default", "Terminal Default"), ("sunbook", "SunBook")]:
                 clear_output()
                 click(3, 29)  # Settings gear: Theme is the first entry.
@@ -329,6 +331,109 @@ def main():
                     wait_for(lambda: has_text(b"48;2;18;18;18"), "Auto follows terminal palette changes")
             if json.loads(config.read_text())["shell"] != "/bin/sh":
                 raise AssertionError("theme selection overwrote shell configuration")
+
+            # Live preview from fixed SunBook theme: Terminal Default must use host
+            # terminal background for whitespace & plain text, and Auto must track host
+            # color changes without mutating active SunBook theme or config on Esc.
+            def find_row(needle):
+                for y, line in enumerate(screen.text.splitlines()):
+                    x = line.find(needle)
+                    if x >= 0:
+                        return y, x, line
+                return None
+
+            clear_output()
+            click(3, 29)  # Settings gear -> Theme…
+            wait_for(lambda: has_text(b"Settings"), "theme preview Settings entry")
+            clear_output()
+            os.write(master, b"\r")
+            wait_for(lambda: has_text(b"Gruvbox"), "theme preview picker opens")
+            paste("Terminal Default")
+            wait_for(lambda: find_row("ANSI terminal palette") is not None
+                     and find_row("DIFF & STATUS") is not None
+                     and find_row("theme := Apply") is not None,
+                     "Terminal Default live preview renders")
+            y_pal, x_pal, line_pal = find_row("ANSI terminal palette")
+            right_border = line_pal.rfind("│")
+            if right_border <= x_pal:
+                raise AssertionError(f"could not locate preview right border in {line_pal!r}")
+            for x in range(x_pal + len("ANSI terminal palette"), right_border):
+                if screen.bgs.get((y_pal, x)) is not None:
+                    raise AssertionError(
+                        f"Terminal Default preview whitespace at ({y_pal},{x}) inherited bg {screen.bgs.get((y_pal, x))}")
+            y_diff, _, _ = find_row("DIFF & STATUS")
+            y_blank = y_diff - 1
+            for x in range(x_pal, right_border):
+                if screen.bgs.get((y_blank, x)) is not None:
+                    raise AssertionError(
+                        f"Terminal Default preview blank row at ({y_blank},{x}) inherited bg {screen.bgs.get((y_blank, x))}")
+            y_code, x_code, line_code = find_row("theme := Apply")
+            code_border = line_code.rfind("│")
+            for x in range(x_code, code_border):
+                if screen.bgs.get((y_code, x)) is not None:
+                    raise AssertionError(
+                        f"Terminal Default preview text/whitespace at ({y_code},{x}) inherited bg {screen.bgs.get((y_code, x))}")
+
+            # At 100x16 height the preview renders a scrollbar; its track & thumb must
+            # also use the host terminal background instead of SunBook's #161e2b.
+            clear_output()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 100, 0, 0))
+            wait_for(lambda: (row := find_row("ANSI terminal palette")) is not None
+                     and row[2].rfind("│") > row[1]
+                     and row[2][row[2].rfind("│") - 1] in ("▐", "│"),
+                     "Terminal Default preview shows scrollbar at 100x16")
+            y_short_pal, x_short_pal, line_short_pal = find_row("ANSI terminal palette")
+            short_border = line_short_pal.rfind("│")
+            bar_x = short_border - 1
+            saw_thumb = False
+            saw_track = False
+            for y, line in enumerate(screen.text.splitlines()):
+                if y < y_short_pal - 1 or bar_x >= len(line):
+                    continue
+                ch = line[bar_x]
+                if ch == "▐":
+                    saw_thumb = True
+                elif ch == "│" and short_border < len(line) and line[short_border] == "│":
+                    saw_track = True
+                else:
+                    continue
+                if screen.bgs.get((y, bar_x)) is not None:
+                    raise AssertionError(
+                        f"Terminal Default preview scrollbar cell ({y},{bar_x}) {ch!r} inherited bg {screen.bgs.get((y, bar_x))}")
+            if not saw_thumb or not saw_track:
+                raise AssertionError(f"expected scrollbar thumb ({saw_thumb}) and track ({saw_track}) at 100x16")
+            clear_output()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+            wait_for(lambda: find_row("DIFF & STATUS") is not None, "restore 110x32 after scrollable preview check")
+
+            # Change host palette from dark -> light while SunBook is active, then highlight Auto.
+            host_colors[b"10"], host_colors[b"11"] = b"rgb:2020/2020/2020", b"rgb:f8f8/f8f8/f8f8"
+            clear_output()
+            os.write(master, b"\x15")  # Ctrl+U clears filter
+            paste("Auto")
+            wait_for(lambda: (row := find_row("SYNTAX · GITHUB")) is not None
+                     and "SYNTAX · GITHUB-DARK" not in screen.text
+                     and screen.bgs.get((row[0], row[1])) == ("rgb", 248, 248, 248),
+                     "Auto preview queries and syncs to updated light host palette")
+
+            # Change host palette from light -> dark while Auto preview stays open.
+            host_colors[b"10"], host_colors[b"11"] = b"rgb:eeee/eeee/eeee", b"rgb:1212/1212/1212"
+            clear_output()
+            os.write(master, b"\x1b[I")  # Focus triggers terminal color query/refresh.
+            wait_for(lambda: (row := find_row("SYNTAX · GITHUB-DARK")) is not None
+                     and screen.bgs.get((row[0], row[1])) == ("rgb", 18, 18, 18),
+                     "Auto preview refreshes live when host terminal switches light to dark")
+
+            # Esc closes preview without changing active SunBook theme or saved config.
+            clear_output()
+            os.write(master, b"\x1b")
+            wait_for(lambda: "Color Theme" not in screen.text and has_text(b"\x1b[?25h"),
+                     "Esc cancels Auto preview cleanly")
+            after_esc = json.loads(config.read_text())
+            if after_esc.get("theme", {}).get("name") != "sunbook" or after_esc.get("shell") != "/bin/sh":
+                raise AssertionError(f"Auto preview cancel altered saved config: {after_esc!r}")
+            if ("rgb", 22, 30, 43) not in screen.bgs.values() or ("rgb", 18, 18, 18) in screen.bgs.values():
+                raise AssertionError("Auto preview cancel did not keep active SunBook theme background")
 
             # Settings live icon preview supports Auto, Nerd Font, Expressive, and Classic and persists each selection.
             for icon_theme, arrows in [("classic", b"\x1b[B\x1b[B\x1b[B"), ("expressive", b"\x1b[A"), ("nerd", b"\x1b[A"), ("auto", b"\x1b[A")]:

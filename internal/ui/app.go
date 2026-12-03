@@ -57,6 +57,7 @@ type item struct {
 	Swatch        [3]string
 	FontPreset    string
 	IconTheme     string
+	ThemePreset   string
 	Matches       []int
 }
 type modal struct {
@@ -66,6 +67,7 @@ type modal struct {
 	Store                        *pluginStoreModal
 	FontPreview                  *fontDisplayPreview
 	IconPreview                  *iconPreview
+	ThemePreview                 *themePreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()
@@ -468,6 +470,9 @@ func (a *App) Run() error {
 				a.tabDrag = nil
 				a.scrollDrag = nil
 				a.screen.Sync()
+				if a.previewingTerminalTheme() {
+					a.requestTerminalColors()
+				}
 			case *tcell.EventPaste:
 				if e.Start() {
 					inPaste = true

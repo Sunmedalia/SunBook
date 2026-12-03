@@ -153,6 +153,10 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			a.scrollIconPreview(m, wheel)
 			return true
 		}
+		if m.ThemePreview != nil && m.ThemePreview.Rect.contains(x, y) {
+			a.scrollThemePreview(m, wheel)
+			return true
+		}
 		if len(m.Body) > 0 && len(m.Items) > 0 {
 			m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
 		} else if len(m.Visible) > 0 {
@@ -165,6 +169,7 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
 				resetIconPreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
