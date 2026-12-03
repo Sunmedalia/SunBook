@@ -19,6 +19,8 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/remote/server"
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
@@ -493,5 +495,113 @@ func TestRemoteTerminalAndLSPRPCsScopedToCreatingTransport(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for lsp2 completion response after closing stale lsp1")
+	}
+}
+
+func TestRemoteSearchUnblocksOnTransportReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	startMockSearchServer := func(sendDone bool, matchFile string) (net.Conn, func()) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		srvMux := mux.NewServer(serverConn)
+		handler := jsonrpc2.HandlerWithError(func(hctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+			switch req.Method {
+			case protocol.MethodAuthHello:
+				return protocol.AuthHelloResult{
+					ProtocolVersion: protocol.ProtocolVersion,
+					ServerVersion:   "0.4.0",
+					ServerBuildID:   "0.4.0-search-test",
+					OS:              "linux",
+					Arch:            "amd64",
+					Home:            "/remote",
+					PID:             42,
+				}, nil
+			case protocol.MethodSearchStart:
+				var p protocol.SearchStartParams
+				if req.Params != nil {
+					_ = json.Unmarshal(*req.Params, &p)
+				}
+				hit := search.Hit{Path: matchFile, Line: 1, Column: 1, Text: "needle"}
+				go func() {
+					_ = conn.Notify(hctx, protocol.NotifySearchBatch, protocol.SearchBatchNotification{
+						SearchID: p.SearchID,
+						Hits:     []search.Hit{hit},
+					})
+					if sendDone {
+						_ = conn.Notify(hctx, protocol.NotifySearchDone, protocol.SearchDoneNotification{
+							SearchID: p.SearchID,
+							Hits:     []search.Hit{hit},
+						})
+					}
+				}()
+				return protocol.BoolResult{Value: true}, nil
+			}
+			return nil, nil
+		})
+		rpcStream := jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
+		_ = jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(handler))
+		cleanup := func() {
+			_ = srvMux.Close()
+		}
+		return clientConn, cleanup
+	}
+
+	// Transport 1 sends a first search batch and intentionally stays open without search.done.
+	c1, cleanup1 := startMockSearchServer(false, "/remote/first.txt")
+	defer cleanup1()
+
+	rb, err := NewRemoteBackendFromConn(ctx, c1, "tok", "0.4.0-search-test", workspace.Target{Host: "testhost", DisplayHost: "testhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	gotBatch := make(chan struct{}, 1)
+	searchDone := make(chan error, 1)
+	go func() {
+		// Use context.Background() (no deadline), matching the UI caller.
+		_, _, err := rb.Search(context.Background(), "/remote", "needle", search.Options{}, func(hits []search.Hit) {
+			if len(hits) > 0 {
+				select {
+				case gotBatch <- struct{}{}:
+				default:
+				}
+			}
+		})
+		searchDone <- err
+	}()
+
+	select {
+	case <-gotBatch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first search batch")
+	}
+
+	// Replace the transport via attachTransport (simulating a healthy manual reconnect
+	// where r.muxSess is swapped before retiring the old mux, so onTransportLost is skipped).
+	c2, cleanup2 := startMockSearchServer(true, "/remote/second.txt")
+	defer cleanup2()
+	if err := rb.attachTransport(ctx, c2, nil, "tok", "0.4.0-search-test", nil); err != nil {
+		t.Fatalf("attachTransport replacement failed: %v", err)
+	}
+
+	select {
+	case err := <-searchDone:
+		if !errors.Is(err, ErrRemoteDisconnected) {
+			t.Fatalf("expected ErrRemoteDisconnected after transport reconnect, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight Search remained pending after creating transport was replaced and closed")
+	}
+
+	// Verify a fresh search on the replacement transport completes normally.
+	hits, _, err := rb.Search(ctx, "/remote", "needle", search.Options{}, nil)
+	if err != nil {
+		t.Fatalf("Search on replacement transport failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Path != "/remote/second.txt" {
+		t.Fatalf("unexpected replacement search hits: %+v", hits)
 	}
 }

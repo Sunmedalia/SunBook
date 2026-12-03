@@ -221,7 +221,6 @@ func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
 	r.mu.Unlock()
 
 	retireTransport(nil, oldCancel)
-	r.failPendingSearches(ErrRemoteDisconnected)
 	if r.logs != nil && err != nil {
 		r.logs.Add("Remote transport closed: " + err.Error())
 	}
@@ -466,19 +465,6 @@ func (r *RemoteBackend) Handle(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc
 	}
 }
 
-func (r *RemoteBackend) failPendingSearches(err error) {
-	r.searchMu.Lock()
-	pending := r.searches
-	r.searches = make(map[uint64]*searchWaiter)
-	r.searchMu.Unlock()
-	for id, w := range pending {
-		select {
-		case w.done <- protocol.SearchDoneNotification{SearchID: id, Error: err.Error()}:
-		default:
-		}
-	}
-}
-
 func rpcOnConn(ctx context.Context, conn *jsonrpc2.Conn, method string, params, result any) error {
 	if conn == nil {
 		return ErrRemoteDisconnected
@@ -572,7 +558,6 @@ func (r *RemoteBackend) Close() error {
 	r.tunnelCancel = nil
 	r.mu.Unlock()
 
-	r.failPendingSearches(ErrRemoteDisconnected)
 	retireTransport(m, cancel)
 	return nil
 }
@@ -739,6 +724,19 @@ func (r *RemoteBackend) Search(ctx context.Context, root, query string, opts sea
 		_ = rpcOnConn(cancelCtx, conn, protocol.MethodSearchCancel, protocol.SearchCancelParams{SearchID: id}, nil)
 		cancel()
 		return nil, false, ctx.Err()
+	case <-conn.DisconnectNotify():
+		// Prefer delivering a final search.done that arrived just before
+		// disconnect; otherwise unblock the caller immediately.
+		select {
+		case done := <-w.done:
+			var err error
+			if done.Error != "" {
+				err = errors.New(done.Error)
+			}
+			return done.Hits, done.Truncated, err
+		default:
+			return nil, false, ErrRemoteDisconnected
+		}
 	case done := <-w.done:
 		var err error
 		if done.Error != "" {
@@ -908,11 +906,14 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		_ = st.Close()
 		return nil, err
 	}
+	var closeOnce sync.Once
 	closeExtra := func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
-		cancel()
-		_ = st.Close()
+		closeOnce.Do(func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
+			cancel()
+			_ = st.Close()
+		})
 	}
 	client, err := lsp.StartStream(ctx, root, server, st, nil, closeExtra, onDiagnostics, onMessage)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -229,6 +230,7 @@ type syncedBuffer struct {
 }
 type Client struct {
 	conn          *jsonrpc2.Conn
+	rw            io.ReadWriteCloser
 	cmd           *exec.Cmd
 	closeExtra    func()
 	ctx           context.Context
@@ -283,9 +285,15 @@ func StartStream(parent context.Context, root string, s config.Server, rw io.Rea
 	return startClient(ctx, cancel, root, s, nil, rw, wait, closeExtra, false, onDiagnostics, onMessage)
 }
 
+// testConnOpts allows white-box tests to attach jsonrpc2.ConnOpt hooks.
+var testConnOpts []jsonrpc2.ConnOpt
+
 func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	c := &Client{ctx: ctx, cancel: cancel, cmd: cmd, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
-	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c))
+	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
+	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
+	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	opts = append(opts, testConnOpts...)
+	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c), opts...)
 	go func() {
 		var err error
 		if wait != nil {
@@ -296,7 +304,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 		unexpected := ctx.Err() == nil
 		cancel()
 		close(c.done)
-		_ = c.conn.Close()
+		c.closeTransport()
 		if unexpected {
 			if err != nil {
 				onMessage(fmt.Sprintf("%s exited: %v", s.Command, err))
@@ -444,12 +452,26 @@ func (c *Client) nextJob() (job, bool) {
 	c.jobs = c.jobs[1:]
 	return j, true
 }
+
+// closeTransport closes the underlying transport stream so jsonrpc2's
+// readMessages loop observes EOF/close and owns JSON-RPC teardown. Calling
+// jsonrpc2.Conn.Close concurrently with readMessages can trigger a
+// send-on-closed-channel panic in sourcegraph/jsonrpc2@v0.2.1 when a reply is
+// in flight.
+func (c *Client) closeTransport() {
+	if c.rw != nil {
+		_ = c.rw.Close()
+		return
+	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
 func (c *Client) fail(message string) {
 	c.failure.Do(func() {
 		c.cancel()
-		if c.conn != nil {
-			_ = c.conn.Close()
-		}
+		c.closeTransport()
 		if c.onMessage != nil {
 			go c.onMessage(message + "; use Restart Language Servers")
 		}
@@ -623,16 +645,14 @@ func (c *Client) Close() {
 	c.once.Do(func() {
 		if c.conn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+			stop := context.AfterFunc(ctx, func() { c.closeTransport() })
 			_ = c.conn.Call(ctx, "shutdown", nil, nil)
 			_ = c.conn.Notify(ctx, "exit", nil)
 			stop()
 			cancel()
 		}
 		c.cancel()
-		if c.conn != nil {
-			_ = c.conn.Close()
-		}
+		c.closeTransport()
 		if c.closeExtra != nil {
 			c.closeExtra()
 		}
