@@ -83,9 +83,9 @@ sunbook --no-session .       # 启动时不恢复/覆盖上次工作区会话
 sunbook --config config.json .
 ```
 
-使用支持 UTF-8、真彩色和鼠标事件的终端。默认按钮图标使用 Nerd Font，请在终端选择例如 **Maple Mono NF** 的字体；普通字体可在配置中设置 `"activityIcons": "unicode"`。
+使用支持 UTF-8、真彩色和鼠标事件的终端。图标默认采用 **`auto` 自适应模式**，按终端环境自动选择最合适的图标集（避免未安装 Nerd Font 时出现乱码方框）：内置 Nerd Font 符号的终端（Ghostty、WezTerm、Warp、Rio）自动启用 **Nerd Font**；macOS / Windows 普通终端自动回退为纯净 **Expressive** 文件图标 + 标准 **Unicode** 按键图标；SSH 或通用 Linux 终端自动回退为 **Classic** + **Unicode**；极简控制台/非 UTF-8 环境自动使用 **Classic** + **ASCII**。可通过 `SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii` 或 `sunbook --doctor` 检查与覆盖；若在 iTerm2 / VS Code 等终端配置了 **Maple Mono NF** 等补丁字体，可在 Settings 中一键切换为 **Nerd Font**。
 
-左下角 **⚙ Settings** 可配置主题、文件图标、按钮/侧栏图标、自动换行与**字体展示（Font Display）**，选择后即时生效并保存。文件图标默认使用 **Expressive**：🐍 Python、🦀 Rust、🐹 Go、☕ Java、💎 Ruby、🐘 PHP、🐳 Docker；文件夹、文档、媒体和锁文件也有对应图标。**Classic** 完整保留原来的 `Py / Rs / Go` 文字图标，随时可切回。文件图标不依赖 Nerd Font，Emoji 的显示样式由宿主终端决定。
+左下角 **⚙ Settings** 可配置主题、文件图标、按钮/侧栏图标、自动换行与**字体展示（Font Display）**，选择后即时生效并保存。**File Icons…** 与 **Button & Sidebar Icons…** 均在宽终端提供**左右分栏实时预览**与**字形自检条**（高亮即预览、Esc 安全取消）。文件与文件夹图标在所有列表采用**固定等宽对齐列**，并区分 `.git`、`src`/`internal`、`docs`、`tests`、`.config`、`scripts`、`plugins`、`node_modules` 等常见语义目录的折叠/展开态与色彩；功能按键采用双色图标层次与 Nerd Font 防粘连间距保护。
 
 - **打开文件与文件夹（信任与只读保护）**：点击顶部 **Open** 或按 `Ctrl+O` 打开 **Open File / Folder**，不仅可浏览并打开文件，还可点击导航栏 **Open Folder** 按钮、在选中文件夹上按 `Ctrl+Enter`、按 `Alt+Enter`（或在 `Ctrl+L` 路径栏按 `Ctrl+Enter`），以及通过 `F1 → File: Open Folder…` 打开新文件夹作为工作区。打开尚未信任的新文件夹（如新同级目录）时会弹出信任确认，可选择 **Trust & Edit**（信任并进入编辑模式）或 **Open Read-Only**（只读模式安全浏览：禁止编辑/保存/新建/删除/重命名/工作区替换、跳过自动执行 Git 与自动启动 LSP、禁止写回类插件修改；内置终端不会自动启动，手动打开时以当前用户 Shell 权限运行；状态栏始终优先显示可点击的 `READ-ONLY` 徽标以随时升级信任）。一旦信任某文件夹，该文件夹及其所有子文件夹都无需再次信任；打开其他未信任的新文件夹时会再次确认。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理或撤销已信任目录。
 - **找文件与实时预览**：点击 Explorer，或按 `Ctrl+P` 搜索路径。宽终端（宽度 ≥ 100）下 `Ctrl+P`、`Ctrl+Shift+O`（符号跳转）和 `Shift+F12`（查找引用）自动显示右侧语法高亮代码预览，窄终端自动回退单栏。单击文件使用斜体预览标签，双击文件或标签将其固定；编辑、保存、拖动时也会自动固定。
@@ -193,8 +193,8 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 ```json
 {
   "theme": { "name": "nord" },
-  "activityIcons": "nerd",
-  "fileIcons": "expressive",
+  "activityIcons": "auto",
+  "fileIcons": "auto",
   "fontDisplay": "default",
   "tabSize": 4,
   "insertSpaces": true,
@@ -206,7 +206,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 主题名称为 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`github-light`；可覆盖 `background`、`foreground`、`accent`、`syntax`。在界面选择主题会替换主题覆盖项，保留其他配置。快捷键设为空字符串可禁用；组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔。
 
-`fileIcons` 支持 `expressive`（语言/类型图标）和 `classic`（原有文字图标）；`activityIcons` 支持 `nerd` 和 `unicode`，控制按钮及侧栏；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
+`fileIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font Devicons/Seti BMP 核心与语义文件夹）、`expressive`（无变体选择符的纯宽 2 Emoji 与语义文件夹）和 `classic`（零依赖文字标识与几何文件夹）；`activityIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font BMP 核心）、`unicode`（标准 BMP 符号）和 `ascii`（纯 7-bit 安全符号），统一控制顶栏、侧栏活动条、面板与状态栏图标；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换并实时预览，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
 
 | 可选工具 | 用途 |
 | --- | --- |

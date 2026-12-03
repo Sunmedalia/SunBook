@@ -1,7 +1,7 @@
 {
   "tabSize": 4,
-  "activityIcons": "nerd",
-  "fileIcons": "expressive",
+  "activityIcons": "auto",
+  "fileIcons": "auto",
   "fontDisplay": "default",
   "insertSpaces": true,
   "theme": {

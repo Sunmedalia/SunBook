@@ -183,7 +183,7 @@ func TestSidebarAndDockButtonsStayWithinBounds(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		a.git.Files = append(a.git.Files, gitservice.File{Path: fmt.Sprintf("src/file%d.go", i), Index: " ", Worktree: "M"})
 	}
-	for _, icons := range []string{"nerd", "unicode"} {
+	for _, icons := range []string{"auto", "nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = icons
 		for _, size := range []vt.Coord{{X: 140, Y: 40}, {X: 110, Y: 32}, {X: 80, Y: 24}, {X: 60, Y: 14}, {X: 45, Y: 10}, {X: 24, Y: 7}} {
 			mt.SetSize(size)

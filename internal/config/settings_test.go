@@ -15,8 +15,8 @@ func TestIconSettingsPreserveThemeAndUnrelatedValuesAcrossReloads(t *testing.T) 
 	if err := os.WriteFile(path, []byte(initial), 0640); err != nil {
 		t.Fatal(err)
 	}
-	for _, files := range []string{"classic", "expressive"} {
-		for _, buttons := range []string{"unicode", "nerd"} {
+	for _, files := range []string{"auto", "nerd", "classic", "expressive"} {
+		for _, buttons := range []string{"auto", "ascii", "unicode", "nerd"} {
 			if err := SaveIcons(path, files, buttons); err != nil {
 				t.Fatal(err)
 			}
@@ -56,10 +56,10 @@ func TestIconSettingsValidateAndKeepInvalidConfigIntact(t *testing.T) {
 	if string(data) != string(bad) {
 		t.Fatal("failed save changed invalid config")
 	}
-	for _, input := range []string{`{"fileIcons":"unknown"}`, `{"fileIcons":""}`} {
+	for _, input := range []string{`{"fileIcons":"unknown"}`, `{"fileIcons":""}`, `{"activityIcons":"unknown"}`, `{"activityIcons":""}`} {
 		os.WriteFile(path, []byte(input), 0600)
 		if _, err := Load(path); err == nil {
-			t.Fatal("invalid file icon theme accepted", input)
+			t.Fatal("invalid icon theme accepted", input)
 		}
 	}
 	if err := SaveIcons(path, "unknown", "nerd"); err == nil {

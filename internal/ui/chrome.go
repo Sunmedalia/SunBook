@@ -84,7 +84,7 @@ func (a *App) drawTabs(start, width int) {
 		if active {
 			a.put(x, 1, 1, "▎", a.accent)
 		}
-		n := a.drawFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
+		n := a.drawTabFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
 		labelStyle := style
 		if d != nil && d == a.preview {
 			labelStyle = stylePreviewTab(labelStyle, a.colors.muted, font)
@@ -225,7 +225,13 @@ func (a *App) drawStatus(width, y int) {
 	case "pluginFilter":
 		focus = "PLUGIN FILTER"
 	}
-	left := "git: " + branch + "   " + focus
+	branchIcon := ""
+	branchPrefix := "git: "
+	if a.effectiveActivityIcons() != "ascii" {
+		branchIcon = a.actionIcon("git.branches", "Branches")
+		branchPrefix = branchIcon + iconGap(branchIcon)
+	}
+	left := branchPrefix + branch + "   " + focus
 	if a.zen {
 		left += "   ZEN"
 	}
@@ -242,21 +248,29 @@ func (a *App) drawStatus(width, y int) {
 	leftAvail := max(0, rightX-leftX-2)
 	leftShown := fitLabel(left, leftAvail)
 	a.put(leftX, y, leftAvail, leftShown, style.Foreground(a.colors.muted))
+	if branchIcon != "" && strings.HasPrefix(leftShown, branchIcon) && leftAvail > 0 {
+		iconW := text.Width(branchIcon, 4)
+		a.put(leftX, y, min(iconW, leftAvail), branchIcon, style.Foreground(a.colors.folder))
+	}
 	a.put(rightX, y, width-rightX-1, right, style)
 	if a.git.Root != "" && leftAvail > 6 {
-		branchWidth := min(text.Width("git: "+branch, 4), leftAvail)
+		branchWidth := min(text.Width(branchPrefix+branch, 4), leftAvail)
 		a.buttons = append(a.buttons, button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
 	}
 	badgeX := leftX + text.Width(leftShown, 4) + 2
 	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
 		errPart, warnPart := "", ""
 		errW, warnW, gapW := 0, 0, 0
+		errPrefix, warnPrefix := "✕ ", "⚠ "
+		if a.effectiveActivityIcons() == "ascii" {
+			errPrefix, warnPrefix = "E ", "W "
+		}
 		if errCount > 0 {
-			errPart = "✕ " + strconv.Itoa(errCount)
+			errPart = errPrefix + strconv.Itoa(errCount)
 			errW = text.Width(errPart, 4)
 		}
 		if warnCount > 0 {
-			warnPart = "⚠ " + strconv.Itoa(warnCount)
+			warnPart = warnPrefix + strconv.Itoa(warnCount)
 			warnW = text.Width(warnPart, 4)
 		}
 		if errW > 0 && warnW > 0 {

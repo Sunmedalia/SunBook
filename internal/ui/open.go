@@ -1013,13 +1013,17 @@ func (a *App) drawOpenNavigation(m *modal, r rect) {
 		s.GoRect = rect{r.X + r.W - 4, r.Y, 4, 1}
 		s.PathRect = rect{r.X + upWidth + 1, r.Y, max(1, r.W-upWidth-6), 1}
 	}
+	upLabel, upCompact := "↑ Up", "↑"
+	if a.effectiveActivityIcons() == "ascii" {
+		upLabel, upCompact = "^ Up", "^"
+	}
 	navButtons := []struct {
 		r        rect
 		label    string
 		disabled bool
 		primary  bool
 	}{
-		{s.UpRect, "↑ Up", filepath.Dir(s.ReadDir) == s.ReadDir, false},
+		{s.UpRect, upLabel, filepath.Dir(s.ReadDir) == s.ReadDir, false},
 		{s.GoRect, "Go", false, false},
 	}
 	if folderWidth > 0 {
@@ -1033,7 +1037,7 @@ func (a *App) drawOpenNavigation(m *modal, r rect) {
 	for _, b := range navButtons {
 		label := b.label
 		if b.r.W == 3 {
-			label = "↑"
+			label = upCompact
 		}
 		st := a.base.Background(a.colors.raised)
 		if b.primary {

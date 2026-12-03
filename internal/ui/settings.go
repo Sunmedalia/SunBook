@@ -12,14 +12,8 @@ func (a *App) settings() {
 	} else if theme == "" {
 		theme = "Custom"
 	}
-	files := "Expressive · 🐍 🦀"
-	if a.cfg.FileIcons == "classic" {
-		files = "Classic · Py Rs Go"
-	}
-	buttons := "Nerd Font"
-	if a.cfg.ActivityIcons == "unicode" {
-		buttons = "Unicode"
-	}
+	files := a.fileIconsSummary()
+	buttons := a.activityIconsSummary()
 	wrap := "Off"
 	if a.cfg.WordWrap == "on" {
 		wrap = "On"
@@ -108,46 +102,102 @@ func (a *App) unfoldAll() {
 	}
 }
 
+func (a *App) fileIconsSummary() string {
+	switch a.cfg.FileIcons {
+	case "auto":
+		return "Auto → " + fileIconModeLabel(a.effectiveFileIcons())
+	case "nerd":
+		return "Nerd Font · Devicons"
+	case "classic":
+		return "Classic · Go Py Rs"
+	default:
+		return "Expressive · 🐍 🦀"
+	}
+}
+
+func (a *App) activityIconsSummary() string {
+	switch a.cfg.ActivityIcons {
+	case "auto":
+		return "Auto → " + actionIconModeLabel(a.effectiveActivityIcons())
+	case "nerd":
+		return "Nerd Font"
+	case "ascii":
+		return "ASCII · 7-bit safe"
+	default:
+		return "Unicode · BMP"
+	}
+}
+
 func (a *App) chooseFileIcons() {
 	var choices []item
 	selected := 0
+	autoDetail := "Smart · " + fileIconModeLabel(a.resolveFileIconMode("auto"))
 	for _, choice := range []struct{ name, label, detail string }{
-		{"expressive", "Expressive  🐍 🦀 ☕ 🐹", "Language mascots"},
-		{"classic", "Classic  Py Rs Jav Go", "Original text icons"},
+		{"auto", "Auto", autoDetail},
+		{"nerd", "Nerd Font", "Devicons & Seti"},
+		{"expressive", "Expressive", "Pure width-2 Emoji"},
+		{"classic", "Classic", "Universal text"},
 	} {
+		choice := choice
 		label := choice.label
 		if a.cfg.FileIcons == choice.name {
 			label += " · current"
 			selected = len(choices)
 		}
-		choices = append(choices, item{Label: label, Detail: choice.detail, Action: func() {
-			a.cfg.FileIcons = choice.name
-			a.rememberIcons("File icons: " + choice.name)
-		}})
+		choices = append(choices, item{
+			Label:     label,
+			Detail:    choice.detail,
+			IconTheme: choice.name,
+			Action: func() {
+				a.cfg.FileIcons = choice.name
+				a.rememberIcons("File icons: " + fileIconModeLabel(choice.name))
+			},
+		})
 	}
-	a.setModal(&modal{Title: "File Icon Theme", Compact: true, Items: choices, Selected: selected,
-		Hint: "↑/↓ choose · Enter applies and saves · Esc cancels"})
+	a.setModal(&modal{
+		Title:       "File Icon Theme",
+		Subtitle:    "Files & semantic folders · live preview",
+		Items:       choices,
+		Selected:    selected,
+		IconPreview: &iconPreview{Kind: "file"},
+		Hint:        "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
+	})
 }
 
 func (a *App) chooseActionIcons() {
 	var choices []item
 	selected := 0
+	autoDetail := "Smart · " + actionIconModeLabel(a.resolveActivityIconMode("auto"))
 	for _, choice := range []struct{ name, label, detail string }{
-		{"nerd", "Nerd Font", "Original patched-font icons"},
-		{"unicode", "Unicode", "Standard characters"},
+		{"auto", "Auto", autoDetail},
+		{"nerd", "Nerd Font", "Patched-font BMP"},
+		{"unicode", "Unicode", "Standard BMP"},
+		{"ascii", "ASCII", "7-bit safe"},
 	} {
+		choice := choice
 		label := choice.label
 		if a.cfg.ActivityIcons == choice.name {
 			label += " · current"
 			selected = len(choices)
 		}
-		choices = append(choices, item{Label: label, Detail: choice.detail, Action: func() {
-			a.cfg.ActivityIcons = choice.name
-			a.rememberIcons("Button and sidebar icons: " + choice.label)
-		}})
+		choices = append(choices, item{
+			Label:     label,
+			Detail:    choice.detail,
+			IconTheme: choice.name,
+			Action: func() {
+				a.cfg.ActivityIcons = choice.name
+				a.rememberIcons("Button and sidebar icons: " + actionIconModeLabel(choice.name))
+			},
+		})
 	}
-	a.setModal(&modal{Title: "Button & Sidebar Icons", Compact: true, Items: choices, Selected: selected,
-		Hint: "↑/↓ choose · Enter applies and saves · Esc cancels"})
+	a.setModal(&modal{
+		Title:       "Button & Sidebar Icons",
+		Subtitle:    "Toolbar, activity bar & panels · live preview",
+		Items:       choices,
+		Selected:    selected,
+		IconPreview: &iconPreview{Kind: "action"},
+		Hint:        "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
+	})
 }
 
 func (a *App) rememberIcons(message string) {

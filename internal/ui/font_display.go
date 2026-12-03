@@ -431,14 +431,14 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 			putSeg(" ", a.base)
 			goMark, goColor := a.fileIcon("render.go", false, false)
 			if goMark != "" {
-				putSeg(goMark+" ", a.base.Foreground(goColor))
+				putSeg(goMark+iconGap(goMark), a.base.Foreground(a.tintFileIconColor(goColor)))
 			}
 			putSeg("render.go", styleActiveTab(a.base, accentFg, font))
 			putSeg("  ·  ", a.muted)
 			// Preview tab sample
 			mdMark, mdColor := a.fileIcon("preview.md", false, false)
 			if mdMark != "" {
-				putSeg(mdMark+" ", a.base.Foreground(mdColor))
+				putSeg(mdMark+iconGap(mdMark), a.base.Foreground(a.tintFileIconColor(mdColor)))
 			}
 			putSeg("preview.md", stylePreviewTab(a.base.Foreground(a.colors.muted), a.colors.muted, font))
 			// Breadcrumb sample if room allows
@@ -617,7 +617,7 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 			} {
 				mark, color := a.fileIcon(sample.file, false, false)
 				if mark != "" {
-					putSeg(mark+" ", a.base.Foreground(color))
+					putSeg(mark+iconGap(mark), a.base.Foreground(a.tintFileIconColor(color)))
 				}
 				putSeg(sample.label+"  ", a.base)
 			}

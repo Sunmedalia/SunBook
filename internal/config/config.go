@@ -6,8 +6,48 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 )
+
+func ValidFileIconMode(mode string) bool {
+	switch mode {
+	case "auto", "nerd", "expressive", "classic":
+		return true
+	}
+	return false
+}
+
+func ValidActivityIconMode(mode string) bool {
+	switch mode {
+	case "auto", "nerd", "unicode", "ascii":
+		return true
+	}
+	return false
+}
+
+func ResolveFileIcons(mode string, caps terminal.IconCapabilities) string {
+	switch mode {
+	case "nerd", "expressive", "classic":
+		return mode
+	}
+	if caps.FileIcons == "nerd" || caps.FileIcons == "expressive" || caps.FileIcons == "classic" {
+		return caps.FileIcons
+	}
+	return "classic"
+}
+
+func ResolveActivityIcons(mode string, caps terminal.IconCapabilities) string {
+	switch mode {
+	case "nerd", "unicode", "ascii":
+		return mode
+	}
+	if caps.ActivityIcons == "nerd" || caps.ActivityIcons == "unicode" || caps.ActivityIcons == "ascii" {
+		return caps.ActivityIcons
+	}
+	return "unicode"
+}
 
 type Server struct {
 	Command               string         `json:"command"`
@@ -49,7 +89,7 @@ func Default() Config {
 	if sh == "" {
 		sh = "/bin/sh"
 	}
-	return Config{ActivityIcons: "nerd", FileIcons: "expressive", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
+	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}}
 }
@@ -113,11 +153,11 @@ func Load(path string) (Config, error) {
 		}
 		c.Servers[key] = server
 	}
-	if c.ActivityIcons != "nerd" && c.ActivityIcons != "unicode" {
-		return c, fmt.Errorf("activityIcons must be nerd or unicode")
+	if !ValidActivityIconMode(c.ActivityIcons) {
+		return c, fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
 	}
-	if c.FileIcons != "classic" && c.FileIcons != "expressive" {
-		return c, fmt.Errorf("fileIcons must be classic or expressive")
+	if !ValidFileIconMode(c.FileIcons) {
+		return c, fmt.Errorf("fileIcons must be auto, nerd, expressive, or classic")
 	}
 	if _, ok := FindFontDisplay(c.FontDisplay); !ok {
 		return c, fmt.Errorf("unknown fontDisplay %q", c.FontDisplay)
@@ -194,6 +234,16 @@ func Doctor(c Config) string {
 		}
 		out += fmt.Sprintf("  %s %s · %s\n", entry.Manifest.ID, entry.Manifest.Version, state)
 	}
+	caps := terminal.DetectCurrentIconCapabilities()
+	termDesc := caps.Reason
+	if !strings.HasPrefix(strings.ToLower(termDesc), strings.ToLower(caps.Terminal)) {
+		termDesc = fmt.Sprintf("%s (%s)", caps.Terminal, caps.Reason)
+	}
+	out += "\nIcons:\n"
+	out += fmt.Sprintf("  Terminal:       %s\n", termDesc)
+	out += fmt.Sprintf("  File icons:     %s (effective: %s)\n", c.FileIcons, ResolveFileIcons(c.FileIcons, caps))
+	out += fmt.Sprintf("  Button icons:   %s (effective: %s)\n", c.ActivityIcons, ResolveActivityIcons(c.ActivityIcons, caps))
+	out += "  Override:       SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii (or Settings)\n"
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }

@@ -12,6 +12,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -28,6 +29,16 @@ func testApp(t testing.TB) (*App, vt.MockTerm) {
 	a, e := New(screen, config.Default(), t.TempDir())
 	if e != nil {
 		t.Fatal(e)
+	}
+	// Keep unit tests independent of the host terminal environment.
+	a.iconCaps = terminal.IconCapabilities{
+		Terminal:      "Ghostty",
+		Reason:        "Ghostty built-in Nerd Font symbols",
+		NerdFont:      true,
+		Emoji:         true,
+		Unicode:       true,
+		FileIcons:     "nerd",
+		ActivityIcons: "nerd",
 	}
 	t.Cleanup(func() { a.Close(); screen.Fini() })
 	a.draw()

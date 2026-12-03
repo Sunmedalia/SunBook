@@ -680,7 +680,7 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		if icon == "" {
 			icon = "◇"
 		}
-		headerTitle := icon + " " + p.Name
+		headerTitle := iconWithLabel(icon, p.Name)
 		a.put(r.X+1, r.Y, titleMax, fitLabel(headerTitle, titleMax), headerStyle.Foreground(a.accent.GetForeground()).Bold(true))
 		if verW < r.W-4 {
 			a.put(r.X+r.W-1-verW, r.Y, verW, verPill, headerStyle.Background(a.colors.raised).Foreground(a.base.GetForeground()).Bold(true))
