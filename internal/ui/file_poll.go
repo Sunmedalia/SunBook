@@ -147,7 +147,7 @@ func (a *App) pollFiles(force bool) {
 						v.Clamp()
 					}
 				}
-				a.changed(c.doc)
+				a.reloadedDocument(c.doc)
 				a.notify(c.doc.Name() + " reloaded")
 			}
 			if a.fileCheckForce {

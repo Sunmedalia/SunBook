@@ -162,6 +162,8 @@ type App struct {
 	maintenanceRunning                                    map[*text.Buffer]bool
 	docs                                                  []*editor.Document
 	preview                                               *editor.Document
+	previewSourcePath                                     string
+	previewSearch                                         previewSearchHit
 	views                                                 [2]*editor.View
 	viewCache                                             [2]map[*editor.Document]*editor.View
 	active                                                int
@@ -337,7 +339,6 @@ type App struct {
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
 	mouseClicks                           uint64
-	fileClick                             fileClick
 	themeSeq                              int
 	scrollbars                            []contentScrollbar
 	scrollDrag                            *scrollbarDrag
@@ -678,20 +679,20 @@ func (a *App) open(path string) error {
 	return a.openFile(path, false)
 }
 func (a *App) openFile(path string, preview bool) error {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(a.root, path)
-	}
-	path = filepath.Clean(path)
+	return a.openResolvedFile(a.resolveOpenDocPath(path), preview)
+}
+func (a *App) openResolvedFile(path string, preview bool) error {
 	ws := a.workspace()
-	if real, e := ws.EvalSymlinks(a.ctx, path); e == nil {
-		path = real
-	}
 	for _, d := range a.docs {
 		if d.Path == path {
+			wasPreview := a.isPreviewDoc(d)
 			if !preview {
 				a.keepDocument(d)
 			}
 			a.activate(d)
+			if !preview && wasPreview {
+				a.notifyPreviewPromoted(d)
+			}
 			return nil
 		}
 	}
@@ -724,18 +725,28 @@ func (a *App) openFile(path string, preview bool) error {
 			a.reorderDocument(d, slot)
 		}
 		a.preview = d
+		a.previewSourcePath = path
+		a.previewSearch = previewSearchHit{}
 	}
 	a.startLanguage(d)
 	return nil
 }
 func (a *App) changed(d *editor.Document) {
+	a.syncDocumentChange(d, true)
+}
+func (a *App) reloadedDocument(d *editor.Document) {
+	a.syncDocumentChange(d, false)
+}
+func (a *App) syncDocumentChange(d *editor.Document, keepPreview bool) {
 	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
 		p.Due = time.Now().Add(100 * time.Millisecond)
 	}
 	a.scheduleMaintenance(d)
 	a.hoverFloat = nil
 	a.semanticSel = semanticSelectionState{}
-	a.keepDocument(d)
+	if keepPreview {
+		a.keepDocument(d)
+	}
 	for _, cache := range a.viewCache {
 		if v := cache[d]; v != nil {
 			if v != a.view() {
@@ -777,7 +788,7 @@ func (a *App) changed(d *editor.Document) {
 	}
 }
 func (a *App) apply(edits []text.Edit) bool {
-	if a.requireWritable() {
+	if a.requireEditorWritable() {
 		return false
 	}
 	edits = append([]text.Edit(nil), edits...)
@@ -887,7 +898,7 @@ func (a *App) startTerminal() {
 	a.newTerminal()
 }
 func (a *App) save(d *editor.Document, done func()) {
-	if a.requireWritable() {
+	if a.requireDocumentWritable(d) {
 		return
 	}
 	if d.Path == "" {
@@ -917,7 +928,7 @@ func (a *App) save(d *editor.Document, done func()) {
 	}
 }
 func (a *App) saveForce(d *editor.Document, done func()) {
-	if a.requireWritable() {
+	if a.requireDocumentWritable(d) {
 		return
 	}
 	if e := d.Save(true); e != nil {
@@ -946,7 +957,7 @@ func (a *App) saved(d *editor.Document) {
 	a.refreshGit()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
-	if a.requireWritable() {
+	if a.requireDocumentWritable(d) {
 		return
 	}
 	dir := a.root

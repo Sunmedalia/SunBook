@@ -239,7 +239,6 @@ func (a *App) chooseActionIcons() {
 func (a *App) rememberIcons(message string) {
 	a.hoverCommand, a.hoverHint = "", ""
 	a.pressedCommand = ""
-	a.fileClick = fileClick{}
 	if a.cfg.FilePath != "" {
 		if err := config.SaveIcons(a.cfg.FilePath, a.cfg.FileIcons, a.cfg.ActivityIcons); err != nil {
 			if a.iconCaps.ExplicitOverride {

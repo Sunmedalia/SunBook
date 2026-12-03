@@ -26,6 +26,7 @@ func (a *App) registerCommands() {
 		{"file.saveAs", "File: Save As…", "ctrl+shift+s", func() { a.saveAs(a.view().Doc, nil) }},
 		{"file.saveAll", "File: Save All", "", a.saveAll},
 		{"file.close", "File: Close Tab", "ctrl+w", func() { a.closeDocument(a.view().Doc) }},
+		{"file.editPreview", "File: Edit Preview Tab", "", a.editPreviewDocument},
 		{"file.rename", "File: Rename…", "", a.renameFile},
 		{"file.delete", "File: Delete Current File…", "", func() { a.confirmDeleteFile(a.view().Doc.Path) }},
 		{"explorer.rename", "Explorer: Rename Selected…", "", a.renameExplorerSelected},
@@ -72,11 +73,17 @@ func (a *App) registerCommands() {
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
 		{"app.doctor", "Help: Dependency Check", "", a.showDoctor},
 		{"edit.undo", "Edit: Undo", "ctrl+z", func() {
+			if a.requireEditorWritable() {
+				return
+			}
 			if a.view().Undo(false) {
 				a.changed(a.view().Doc)
 			}
 		}},
 		{"edit.redo", "Edit: Redo", "ctrl+y", func() {
+			if a.requireEditorWritable() {
+				return
+			}
 			if a.view().Undo(true) {
 				a.changed(a.view().Doc)
 			}
@@ -282,6 +289,12 @@ func (a *App) execute(id string) {
 		a.requireWritable()
 		return
 	}
+	if a.isActivePreview() && previewReadOnlyCommand(id) {
+		if id != "edit.paste" || a.focus == "editor" {
+			a.requireEditorWritable()
+			return
+		}
+	}
 	for _, cmd := range a.commands {
 		if cmd.ID == id {
 			a.completion = nil
@@ -361,7 +374,7 @@ Alt+click                Add cursor
 Mouse wheel              Scroll; drag borders to resize panes
 Content scrollbar        Click or drag the one-column track to scroll
 Drag file tab            Reorder tabs; drop on editor edge to split
-Double-click file tab    Keep preview open (italic filename = preview)
+Click preview tab        Unlock read-only preview for editing (italic = preview)
 
 OPEN / QUICK OPEN
 Ctrl+L                   Edit folder path in Open
@@ -374,8 +387,8 @@ file:line:column         Jump when opening, e.g. main.go:20:5
 Esc                      Cancel path edit, then close the picker
 
 EXPLORER & SEARCH
-Single / double click    Preview file / keep file open
-Edit / save preview      Keep file open automatically
+Single click             Open file as a read-only preview
+Click file again         Unlock the read-only preview for editing
 / or Ctrl+F (Explorer)   Focus the filename filter
 Up / Down + Enter        Select and open a result
 Delete (Explorer)        Delete selected file or folder, after confirmation
@@ -585,6 +598,9 @@ func (a *App) copy() {
 	a.writeClipboard(a.view().SelectedText(), false)
 }
 func (a *App) cut() {
+	if a.requireEditorWritable() {
+		return
+	}
 	v := a.view()
 	s := v.SelectedText()
 	b := v.Doc.Buffer
@@ -693,7 +709,7 @@ func (a *App) paste(s string) {
 	if a.comparing() {
 		return
 	}
-	if a.focus == "editor" && a.requireWritable() {
+	if a.focus == "editor" && a.requireEditorWritable() {
 		return
 	}
 	if a.focus == "editor" && a.view().Insert(s) {
@@ -802,6 +818,9 @@ func (a *App) toggleComment() {
 	a.apply(edits)
 }
 func (a *App) moveLines(dir int) {
+	if a.requireEditorWritable() {
+		return
+	}
 	v := a.view()
 	b := v.Doc.Buffer
 	rows := a.selectedRows()
@@ -852,6 +871,9 @@ func (a *App) find(replace bool) {
 		a.showFind(initial)
 		return
 	}
+	if a.requireDocumentWritable(d) {
+		return
+	}
 	a.prompt("Find in File", initial, func(needle string) {
 		a.findQuery = needle
 		if needle == "" {
@@ -859,12 +881,18 @@ func (a *App) find(replace bool) {
 		}
 		a.prompt("Replace With", "", func(replacement string) {
 			a.choose("Replace "+fmt.Sprintf("%q", needle), []item{{Label: "Replace next", Action: func() {
+				if a.requireDocumentWritable(d) {
+					return
+				}
 				if a.findNext(needle) {
 					if a.view().Insert(replacement) {
 						a.changed(d)
 					}
 				}
 			}}, {Label: "Replace all", Action: func() {
+				if a.requireDocumentWritable(d) {
+					return
+				}
 				var edits []text.Edit
 				s := d.Buffer.String()
 				for pos := 0; pos <= len(s)-len(needle); {
@@ -876,8 +904,9 @@ func (a *App) find(replace bool) {
 					edits = append(edits, text.Edit{Start: i, End: i + len(needle), Text: replacement})
 					pos = i + len(needle)
 				}
-				a.apply(edits)
-				a.notify(fmt.Sprintf("Replaced %d occurrence(s)", len(edits)))
+				if a.apply(edits) {
+					a.notify(fmt.Sprintf("Replaced %d occurrence(s)", len(edits)))
+				}
 			}}, {Label: "Cancel"}})
 		})
 	})
@@ -916,7 +945,7 @@ func (a *App) reload() {
 		version := d.Buffer.Version
 		*d = *fresh
 		d.Buffer.Version = version + 1
-		a.changed(d)
+		a.reloadedDocument(d)
 	}
 	if d.Dirty() {
 		a.choose("Discard changes and reload?", []item{{Label: "Reload", Action: reload}, {Label: "Cancel"}})

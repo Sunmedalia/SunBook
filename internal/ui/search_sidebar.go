@@ -189,7 +189,14 @@ func (a *App) openSearchResultMode(preview bool) {
 		return
 	}
 	h := a.searchResults[a.searchSelected]
-	if err := a.openFile(h.Path, preview); err != nil {
+	a.openSearchResultResolved(a.resolveOpenDocPath(h.Path), preview)
+}
+func (a *App) openSearchResultResolved(resolved string, preview bool) {
+	if a.searchSelected < 0 || a.searchSelected >= len(a.searchResults) {
+		return
+	}
+	h := a.searchResults[a.searchSelected]
+	if err := a.openResolvedFile(resolved, preview); err != nil {
 		a.showError(err)
 		return
 	}

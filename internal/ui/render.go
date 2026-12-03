@@ -245,6 +245,9 @@ func (a *App) draw() {
 	a.drawTabDrop()
 	if !zenEditor {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
+		if a.focus == "editor" && !a.comparing() && a.isActivePreview() && !a.readOnly {
+			hint = "Read-only preview · click file or tab again to edit · Ctrl+C Copy · Ctrl+F Find"
+		}
 		switch a.focus {
 		case "plugins":
 			hint = "Enter Actions · x/1-9 Run · e Enable/Disable · c Config · s Store · i Local · / Filter · Esc Editor"
@@ -316,45 +319,112 @@ func (a *App) draw() {
 	a.overlays.Render(a)
 	a.screen.Show()
 }
+
+type explorerHeaderAction struct {
+	id, label, hint string
+}
+
+type placedExplorerHeaderAction struct {
+	x     int
+	w     int
+	label string
+	act   explorerHeaderAction
+}
+
+func (a *App) placeExplorerHeaderActions(r rect) []placedExplorerHeaderAction {
+	leftActions := []explorerHeaderAction{
+		{"file.new", "New", "New file in selected folder (Ctrl+N)"},
+		{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"},
+	}
+	rightActions := []explorerHeaderAction{
+		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
+		{"explorer.refresh", "Refresh", "Refresh Explorer"},
+	}
+	measure := func(actions []explorerHeaderAction) []placedExplorerHeaderAction {
+		out := make([]placedExplorerHeaderAction, len(actions))
+		for i, act := range actions {
+			lbl := a.actionLabel(act.id, act.label, true)
+			out[i] = placedExplorerHeaderAction{
+				w:     text.Width(lbl, 4) + 2,
+				label: lbl,
+				act:   act,
+			}
+		}
+		return out
+	}
+	left := measure(leftActions)
+	right := measure(rightActions)
+	groupWidth := func(items []placedExplorerHeaderAction, gap int) int {
+		total := 0
+		for i, it := range items {
+			if i > 0 {
+				total += gap
+			}
+			total += it.w
+		}
+		return total
+	}
+	placeSplit := func(start, end, gap, minBetween int) ([]placedExplorerHeaderAction, bool) {
+		lw := groupWidth(left, gap)
+		rw := groupWidth(right, gap)
+		if start+lw+minBetween+rw > end {
+			return nil, false
+		}
+		placed := make([]placedExplorerHeaderAction, 0, len(left)+len(right))
+		x := start
+		for i, it := range left {
+			if i > 0 {
+				x += gap
+			}
+			it.x = x
+			placed = append(placed, it)
+			x += it.w
+		}
+		x = end - rw
+		for i, it := range right {
+			if i > 0 {
+				x += gap
+			}
+			it.x = x
+			placed = append(placed, it)
+			x += it.w
+		}
+		return placed, true
+	}
+
+	// With no EXPLORER title, group creation buttons on the left and delete /
+	// refresh on the right so all 4 actions stay balanced and visible even at
+	// the minimum sidebar width.
+	if placed, ok := placeSplit(r.X+2, r.X+r.W-1, 1, 1); ok {
+		return placed
+	}
+	if placed, ok := placeSplit(r.X+1, r.X+r.W, 1, 1); ok {
+		return placed
+	}
+	if placed, ok := placeSplit(r.X+1, r.X+r.W, 0, 0); ok {
+		return placed
+	}
+	all := append(left, right...)
+	placed := make([]placedExplorerHeaderAction, 0, len(all))
+	x := r.X + 1
+	end := r.X + r.W
+	for _, it := range all {
+		if x+it.w > end {
+			break
+		}
+		it.x = x
+		placed = append(placed, it)
+		x += it.w
+	}
+	return placed
+}
+
 func (a *App) drawTree() {
 	r := a.sideRect
 	a.fill(r, a.chrome)
-	type headerAction struct{ id, label, hint string }
-	headerActions := []headerAction{
-		{"explorer.refresh", "Refresh", "Refresh Explorer"},
-		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
-	}
-	if r.W >= 24 {
-		headerActions = append(headerActions, headerAction{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"})
-	}
-	headerActions = append(headerActions, headerAction{"file.new", "New", "New file in selected folder (Ctrl+N)"})
-	type placedHeaderAction struct {
-		x     int
-		label string
-		act   headerAction
-	}
-	var placed []placedHeaderAction
-	if r.W >= 20 {
-		right := r.X + r.W - 1
-		minLeft := r.X + 8
-		for _, act := range headerActions {
-			lbl := a.actionLabel(act.id, act.label, true)
-			btnW := text.Width(lbl, 4) + 2
-			bx := right - btnW
-			if bx < minLeft {
-				break
-			}
-			placed = append(placed, placedHeaderAction{x: bx, label: lbl, act: act})
-			right = bx - 1
-		}
-	}
-	reserved := 0
-	if len(placed) > 0 {
-		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
-	}
-	a.drawSidebarHeader("", reserved)
-	for i := len(placed) - 1; i >= 0; i-- {
-		p := placed[i]
+	placed := a.placeExplorerHeaderActions(r)
+	a.drawSidebarHeader("", 0)
+	for _, p := range placed {
 		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
 	}
 	rootStyle := a.sidebarBand(r.Y + 1)

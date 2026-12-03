@@ -186,7 +186,7 @@ func (a *App) applyPluginSplit() {
 		}
 		return
 	}
-	if a.requireWritable() {
+	if a.requireDocumentWritable(out.doc) {
 		return
 	}
 	if out.doc.Buffer != out.buffer || out.doc.Buffer.Version != out.version {
