@@ -182,6 +182,9 @@ func (a *App) draw() {
 		if m.IconPreview != nil {
 			m.IconPreview.Rect = rect{}
 		}
+		if m.ThemePreview != nil {
+			m.ThemePreview.Rect = rect{}
+		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -1504,13 +1507,14 @@ func (a *App) drawModal() {
 	splitStore := a.pluginStoreSplitActive(m, w)
 	splitFont := a.fontPreviewActive(m, w, h)
 	splitIcon := a.iconPreviewActive(m, w, h)
-	splitModal := splitPreview || splitStore || splitFont || splitIcon
+	splitTheme := a.themePreviewActive(m, w, h)
+	splitModal := splitPreview || splitStore || splitFont || splitIcon || splitTheme
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
 	if splitModal {
 		width = max(1, min(124, w-4))
 		height = min(h-2, max(20, min(28, h-6)))
-		if splitFont || splitIcon {
+		if splitFont || splitIcon || splitTheme {
 			height = min(h-2, max(20, min(28, h-4)))
 		}
 	} else if m.IconPreview != nil {
@@ -1579,6 +1583,8 @@ func (a *App) drawModal() {
 			leftW = max(36, (width*42)/100)
 		} else if splitFont || splitIcon {
 			leftW = max(36, (width*38)/100)
+		} else if splitTheme {
+			leftW = max(38, (width*44)/100)
 		}
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
@@ -1600,6 +1606,9 @@ func (a *App) drawModal() {
 		}
 		if splitIcon {
 			m.IconPreview.Rect = rightRect
+		}
+		if splitTheme {
+			m.ThemePreview.Rect = rightRect
 		}
 	}
 	titleWidth := width - 4
@@ -1709,10 +1718,14 @@ func (a *App) drawModal() {
 				}
 			}
 			labelWidth := leftTextW
-			if it.Detail != "" {
-				detailWidth := min(leftTextW/2, text.Width(it.Detail, 4))
+			detail := it.Detail
+			if splitTheme && it.ThemePreset != "" {
+				detail = themeToneBadge(it.ThemePreset)
+			}
+			if detail != "" {
+				detailWidth := min(leftTextW/2, text.Width(detail, 4))
 				if !splitModal {
-					detailWidth = min(width/3, text.Width(it.Detail, 4))
+					detailWidth = min(width/3, text.Width(detail, 4))
 				}
 				labelWidth -= detailWidth + 2
 				detailStyle := style.Foreground(a.colors.muted)
@@ -1724,7 +1737,7 @@ func (a *App) drawModal() {
 						detailStyle = style.Foreground(a.colors.warning)
 					}
 				}
-				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), detailStyle)
+				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(detail, detailWidth), detailStyle)
 			}
 			labelX := x + 2
 			if it.Badge != "" && labelWidth >= 4 {
@@ -1822,6 +1835,8 @@ func (a *App) drawModal() {
 		a.drawFontDisplayPreview(m, m.FontPreview.Rect)
 	} else if splitIcon {
 		a.drawIconPreview(m, m.IconPreview.Rect)
+	} else if splitTheme {
+		a.drawThemePreview(m, m.ThemePreview.Rect)
 	}
 	if splitStore {
 		a.drawPluginStorePreview(m, m.Store.DetailRect)

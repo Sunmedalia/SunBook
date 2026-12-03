@@ -4,8 +4,68 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestThemePresetsInvariantsAndTones(t *testing.T) {
+	presets := ThemePresets()
+	if len(presets) < 18 {
+		t.Fatalf("expected expanded theme preset list, got %d", len(presets))
+	}
+	if presets[0].Theme.Name != "sunbook" {
+		t.Fatalf("default theme preset must remain sunbook, got %q", presets[0].Theme.Name)
+	}
+	seenName := map[string]bool{}
+	seenLabel := map[string]bool{}
+	tones := map[string]int{}
+	isHex := func(s string) bool {
+		if len(s) != 7 || s[0] != '#' {
+			return false
+		}
+		for _, r := range s[1:] {
+			if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, preset := range presets {
+		if preset.Label == "" || preset.Description == "" || preset.Theme.Name == "" || preset.Theme.Syntax == "" {
+			t.Fatalf("theme preset has empty required metadata: %+v", preset)
+		}
+		if seenName[preset.Theme.Name] {
+			t.Fatalf("duplicate theme preset name %q", preset.Theme.Name)
+		}
+		seenName[preset.Theme.Name] = true
+		if seenLabel[preset.Label] {
+			t.Fatalf("duplicate theme preset label %q", preset.Label)
+		}
+		seenLabel[preset.Label] = true
+		if !isHex(preset.Theme.Background) || !isHex(preset.Theme.Foreground) || !isHex(preset.Theme.Accent) {
+			t.Fatalf("theme preset %q has invalid hex color: %+v", preset.Theme.Name, preset.Theme)
+		}
+		tone := preset.Tone()
+		if tone != "dark" && tone != "light" && tone != "terminal" {
+			t.Fatalf("unexpected tone %q for %q", tone, preset.Theme.Name)
+		}
+		tones[tone]++
+		if found, ok := FindTheme(preset.Theme.Name); !ok || found != preset {
+			t.Fatalf("FindTheme(%q) failed: ok=%v got=%+v", preset.Theme.Name, ok, found)
+		}
+	}
+	if tones["dark"] < 12 || tones["light"] < 6 || tones["terminal"] != 2 {
+		t.Fatalf("unexpected tone distribution: %+v", tones)
+	}
+	for _, name := range []string{
+		"catppuccin-mocha", "one-dark", "monokai", "rose-pine", "solarized-dark", "github-dark", "evergarden",
+		"catppuccin-latte", "tokyo-night-day", "gruvbox-light", "rose-pine-dawn", "solarized-light",
+	} {
+		if _, ok := FindTheme(name); !ok {
+			t.Fatalf("missing expected new theme preset %q", name)
+		}
+	}
+}
 
 func TestLoadNamedThemesAndColorOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")

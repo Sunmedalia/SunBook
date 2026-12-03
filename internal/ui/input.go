@@ -776,6 +776,7 @@ func (a *App) filterModal() {
 	a.syncPickerPreview(m)
 	resetFontPreviewScroll(m)
 	resetIconPreviewScroll(m)
+	a.syncThemePreview(m)
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
@@ -883,6 +884,10 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			a.scrollIconPreview(m, -1)
 			return
 		}
+		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
+			a.scrollThemePreview(m, -1)
+			return
+		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
@@ -896,6 +901,10 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		}
 		if m.IconPreview != nil && m.IconPreview.Rect.H > 0 {
 			a.scrollIconPreview(m, 1)
+			return
+		}
+		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
+			a.scrollThemePreview(m, 1)
 			return
 		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
@@ -928,6 +937,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
 				resetIconPreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = max(0, m.Top-1)
@@ -941,6 +951,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
 				resetIconPreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
@@ -954,6 +965,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
 				resetIconPreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = max(0, m.Top-10)
@@ -967,6 +979,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
 				resetIconPreviewScroll(m)
+				a.syncThemePreview(m)
 			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)

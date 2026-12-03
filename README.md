@@ -26,7 +26,7 @@
 | 远程开发（Remote-SSH） | 对标 VS Code Remote-SSH 的前后端分离架构：调用本机 OpenSSH（完整兼容 `~/.ssh/config`、`ProxyJump`、`ControlMaster` 与弹窗鉴权），自动部署 `~/.sunbook-server` 守护进程，本地零延迟渲染编辑、远端提供 FS/搜索/Git/LSP/PTY 终端，支持断线自动重连 |
 | 内置终端 | 真实 PTY、Kitty/XTerm 修饰键协议、完整 SGR/光标/主题同步、原生鼠标选区复制、滚动条与历史查找、`file:line` 点击跳转、多会话管理与面板最大化 |
 | 语言服务 | Go、Python、JS/TS 的补全、定义、引用、Markdown 悬浮卡片、参数签名提示、行内虚拟诊断、文件/工作区符号跳转、跳转历史、重命名与格式化 |
-| 主题与字体展示 | 6 套深浅主题（含 Auto / Terminal Default）与 6 套终端字体排版展示风格，带实时预览并自动记住选择 |
+| 主题与字体展示 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）与 6 套终端字体排版展示风格，均支持宽屏实时预览并自动记住选择 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 和文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
 v0.4.0 升级 AVL Piece Tree 与纯 Go 增量 Tree-sitter，新增软换行/代码折叠、TUI 视觉抛光（缩进参考线、AST 面包屑、Zen 模式）、Git 边栏/词级对比/Hunk 操作/Stash、LSP 行内诊断/悬浮卡片/工作区导航、Explorer 文件操作/宽屏实时预览/工作区替换/自动配对/会话恢复，以及 Linux Landlock 与 WebAssembly WASI 插件沙箱。完整变更见 [v0.4.0 发布说明](docs/releases/v0.4.0.md)。
@@ -135,11 +135,14 @@ sunbook ssh://devbox/srv/app                   # 快捷 URI 形式（读取 ~/.s
 
 ## 主题
 
-提供 **SunBook、Tokyo Night、Dracula、Nord、Gruvbox Dark、GitHub Light**。
+提供 **18 套深浅主题**（12 套深色 + 6 套浅色）：
+
+- **深色主题**：SunBook、Tokyo Night、Dracula、Nord、Gruvbox Dark、Catppuccin Mocha、One Dark、Monokai、Rosé Pine、Solarized Dark、GitHub Dark、Evergarden
+- **浅色主题**：GitHub Light、Catppuccin Latte、Tokyo Night Day、Gruvbox Light、Rosé Pine Dawn、Solarized Light
 
 另外提供 **Auto** 和 **Terminal Default**：Auto 读取终端的默认前景、背景色，自动匹配深浅色高亮；终端不支持颜色查询时，优先读取 `COLORFGBG`，否则使用终端默认色。Terminal Default 不填充界面背景，保留宿主终端的背景色或透明效果，文字与高亮也使用终端默认色和 ANSI 调色板。选中行通过反色保持可见，子终端程序主动设置的颜色仍会保留。
 
-通过左下角 **⚙ Settings → Theme…** 选择；Settings 第一项显示当前主题，支持名称过滤和配色预览。界面、代码高亮和 Git 对比同步切换，选择保存到当前配置文件。也可通过 **F1 → Preferences: Color Theme…** 或 `Ctrl+K Ctrl+T` 快速打开。
+通过左下角 **⚙ Settings → Theme…** 选择；Settings 第一项显示当前主题，支持按名称、深浅模式（`dark` / `light`）和配色关键词过滤；宽终端右侧实时预览当前高亮主题的调色板、标签/侧栏界面、代码语法高亮与 Git 差异样式（`Ctrl+↑/↓` 或鼠标滚轮可滚动预览）。界面、代码高亮和 Git 对比同步切换，选择保存到当前配置文件。也可通过 **F1 → Preferences: Color Theme…** 或 `Ctrl+K Ctrl+T` 快速打开。
 
 ![六套主题的界面预览](docs/images/themes.png)
 
@@ -208,7 +211,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 }
 ```
 
-主题名称为 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`github-light`；可覆盖 `background`、`foreground`、`accent`、`syntax`。在界面选择主题会替换主题覆盖项，保留其他配置。快捷键设为空字符串可禁用；组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔。
+主题名称支持深色：`sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`；浅色：`github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`；以及 `auto`、`terminal-default`。可覆盖 `background`、`foreground`、`accent`、`syntax`。在界面选择主题会替换主题覆盖项，保留其他配置。快捷键设为空字符串可禁用；组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔。
 
 `fileIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font Devicons/Seti BMP 核心与语义文件夹）、`expressive`（无变体选择符的纯宽 2 Emoji 与语义文件夹）和 `classic`（零依赖文字标识与几何文件夹）；`activityIcons` 支持 `auto`（默认，按终端自动适配）、`nerd`（Nerd Font BMP 核心）、`unicode`（标准 BMP 符号）和 `ascii`（纯 7-bit 安全符号），统一控制顶栏、侧栏活动条、面板与状态栏图标；`fontDisplay` 支持 `default`、`editorial`、`crisp`、`minimal`、`contrast`、`reading`，控制代码语法、界面标签/面包屑/行号与 Markdown 预览的字形展示风格。这几项均可在 Settings 单独切换并实时预览，保存到当前配置文件，包括自定义 `--config` 路径。窄窗口也可以通过 `F1 → Preferences: Settings…` 进入设置。
 
