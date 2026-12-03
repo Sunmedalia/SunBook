@@ -32,6 +32,7 @@ func buildLinuxSandboxPolicy(entry Entry, executable, scratch string) linuxSandb
 		"/lib64",
 		"/lib32",
 		"/etc/ssl",
+		"/etc/pki",
 		"/etc/ca-certificates",
 		"/etc/alternatives",
 		"/etc/ld.so.conf.d",

@@ -20,7 +20,7 @@ SunBook 插件是通过标准输入、标准输出通信的独立进程，适合
 
 商店和插件详情提供 **[ ] Use gh-proxy for downloads** 勾选项，默认关闭。启用后目录及安装包均通过 `https://gh-proxy.com/` 加速，重启后保留选择，也可配置 `"pluginUseGHProxy": true`。目录加载前即可勾选，切换时取消旧目录请求并按新方式重新加载；下载中的安装任务保持开始时的下载方式。代理失败会提示错误，可重试或取消勾选切回直连。代理下载继续执行 SHA-256 及安装包校验；该选项仅用于公开插件下载，不修改 Git 或系统代理设置。
 
-默认目录与 ZIP 安装包托管于 [SunBook-plugins](https://github.com/Sunmedalia/SunBook-plugins)，首批提供 Text Tools、Markdown Tools，均需要用户安装 Python 3.9+。`F1 → Plugins: Show Store` 可重新打开已加载目录。安装在后台执行，编辑器可继续使用；HTTP 错误、超时、包校验失败会显示错误，可重新打开商店重试。
+默认目录（`schemaVersion: 2`，`index-v2.json`）与多平台 ZIP 安装包托管于 [SunBook-plugins](https://github.com/Sunmedalia/SunBook-plugins)，官方 6 款插件（AI Complete、AI Explain、Markdown Tools、Send to Terminal、System Monitor、Text Tools）均已提供**零外部运行时依赖的原生 Go 可执行文件**（按宿主 `GOOS/GOARCH` 自动匹配 `darwin/arm64`、`darwin/amd64`、`linux/arm64`、`linux/amd64`）。若默认 `index-v2.json` 尚未发布（HTTP 404），宿主会自动回退至旧版 `index.json`（`schemaVersion: 1`），旧版客户端与自定义 v1 目录保持完全兼容。`F1 → Plugins: Show Store` 可重新打开已加载目录。安装在后台执行，编辑器可继续使用；HTTP 错误、超时、包校验失败会显示错误，可重新打开商店重试。
 
 下载只接受 HTTPS GitHub 地址及受限重定向，目录上限 1MiB，ZIP 下载及解压总量分别最多 64MiB；校验 SHA-256 后拒绝路径穿越、符号链接、特殊文件、重复路径和超量条目，再校验插件 ID、名称、版本与 API。临时目录自动清理，最终安装复用本地安装的原子目录切换和完整包审核。下载安装不会执行插件、安装 Python 依赖或自动启用。
 
@@ -148,9 +148,52 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 {"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Select text before running this command"}}
 ```
 
-## Python SDK
+## Go SDK（推荐，零外部依赖）
 
-[sdk/python/sunbook_plugin.py](../sdk/python/sunbook_plugin.py) 只依赖 Python 3.9+ 标准库。将该文件放入插件目录，与插件代码一同发布；示例插件包含同版本副本，CI 校验两者一致。
+[sdk/go](../sdk/go) 是独立 Go 模块（`github.com/Sunmedalia/SunBook/sdk/go`），仅依赖 Go 标准库、零第三方依赖，不传递引入任何编辑器本体包。官方 6 款原生 Go 插件源码位于 [plugins/](../plugins/)，使用纯 Go 构建工具一键编译后即可开箱运行，无需用户安装 Python 或 Node：
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Sunmedalia/SunBook/sdk/go/sunbookplugin"
+)
+
+func main() {
+	sunbookplugin.New(map[string]sunbookplugin.Handler{
+		"word-count": func(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, error) {
+			if ctx.Document == nil {
+				return sunbookplugin.Result{}, sunbookplugin.NewError("Open a document first")
+			}
+			return sunbookplugin.Result{
+				Body: fmt.Sprintf("Words: %d", len(strings.Fields(ctx.Document.Text))),
+			}, nil
+		},
+	}).Run()
+}
+```
+
+本地构建与握手检查：
+
+```sh
+make build-plugins
+./sunbook --check-plugin dist/plugins/text-tools
+```
+
+生成多平台 ZIP 与 `schemaVersion: 2` 商店目录：
+
+```sh
+go run ./cmd/pluginpack package --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 --output dist/marketplace
+```
+
+`sunbookplugin.SelectedText(doc, sel)` 自动规范化反向选区并校验 UTF-8 字节边界；SDK 内置 4 MiB 帧校验、能力/结果校验与 handler `panic` 恢复（写入 `stderr` 而不污染 `stdout` 协议流）。
+
+## Python SDK（第三方多语言参考）
+
+[sdk/python/sunbook_plugin.py](../sdk/python/sunbook_plugin.py) 只依赖 Python 3.9+ 标准库，继续保留用于第三方 Python 进程插件兼容与多语言参考实现（`examples/`）。将该文件放入插件目录，与插件代码一同发布；示例插件包含同版本副本，CI 校验两者一致。
 
 ```python
 from sunbook_plugin import Plugin, PluginError, selected_text

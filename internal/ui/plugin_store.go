@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -306,7 +307,7 @@ func (a *App) showPluginStore() {
 		items = append(items, item{
 			Label:     p.Name,
 			Detail:    detail,
-			Search:    p.ID + " " + p.Author + " " + p.Runtime + " " + p.Description,
+			Search:    p.ID + " " + p.Author + " " + p.EffectiveRuntime() + " " + p.Description,
 			Badge:     badge,
 			BadgeKind: badgeKind,
 			Path:      p.ID,
@@ -455,6 +456,10 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 	}
 	if inst, installed := m.Store.Installed[p.ID]; installed {
 		if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
+			if !p.SupportsCurrentPlatform() {
+				a.notify(fmt.Sprintf("%s %s has no package for %s/%s", p.Name, p.Version, runtime.GOOS, runtime.GOARCH))
+				return
+			}
 			if a.pluginStoreInstalling {
 				a.notify("A store operation is already in progress")
 				return
@@ -464,6 +469,10 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 			return
 		}
 		a.openInstalledPluginFromStore(p.ID)
+		return
+	}
+	if !p.SupportsCurrentPlatform() {
+		a.notify(fmt.Sprintf("%s has no package for %s/%s", p.Name, runtime.GOOS, runtime.GOARCH))
 		return
 	}
 	if a.pluginStoreInstalling {
@@ -687,9 +696,13 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		}
 
 		// Status banner on r.Y+1.
+		supported := p.SupportsCurrentPlatform()
 		statusText := "◇ Available from GitHub · SHA-256 verified"
 		statusStyle := a.base.Foreground(a.colors.info)
-		if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
+		if !supported {
+			statusText = fmt.Sprintf("✕ Unavailable for %s/%s", runtime.GOOS, runtime.GOARCH)
+			statusStyle = a.base.Foreground(a.colors.danger).Bold(true)
+		} else if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
 			if installed {
 				statusText = "◌ Downloading update and verifying SHA-256…"
 			} else {
@@ -741,9 +754,14 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		}
 		addMeta("Author", p.Author, a.base)
 		addMeta("ID", p.ID, a.muted)
-		addMeta("Runtime", p.Runtime, a.base)
+		addMeta("Runtime", p.EffectiveRuntime(), a.base)
+		if plats := p.SupportedPlatforms(); len(plats) > 0 {
+			addMeta("Platforms", strings.Join(plats, ", "), a.muted)
+		}
 		addMeta("Source", shortRepoLabel(p.Repository), a.base.Foreground(a.colors.info))
-		addMeta("SHA-256", shortSHA256(p.SHA256), a.muted)
+		if sha := p.CurrentSHA256(); sha != "" {
+			addMeta("SHA-256", shortSHA256(sha), a.muted)
+		}
 		if installed {
 			localMeta := string(inst.State)
 			if inst.Entry.Manifest.Version != "" {
@@ -868,25 +886,30 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 		a.put(r.X+1, actionRow-1, r.W-2, strings.Repeat("─", max(0, r.W-2)), a.base.Foreground(a.colors.border))
 		var buttons []pluginStoreAction
 		if hasPlugin {
+			supported := p.SupportsCurrentPlatform()
 			if inst, installed := s.Installed[p.ID]; installed {
 				if storeHasUpdate(inst.Entry.Manifest.Version, p.Version) {
 					lbl := "Update"
-					if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
+					if !supported {
+						lbl = "Unavailable"
+					} else if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
 						lbl = "Updating…"
 					}
 					buttons = append(buttons,
-						pluginStoreAction{ID: "update", Label: lbl, Primary: true, Disabled: a.pluginStoreInstalling},
-						pluginStoreAction{ID: "manage", Label: "Manage", Primary: false},
+						pluginStoreAction{ID: "update", Label: lbl, Primary: supported, Disabled: a.pluginStoreInstalling || !supported},
+						pluginStoreAction{ID: "manage", Label: "Manage", Primary: !supported},
 					)
 				} else {
 					buttons = append(buttons, pluginStoreAction{ID: "manage", Label: "Manage", Primary: true})
 				}
 			} else {
 				lbl := "Install"
-				if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
+				if !supported {
+					lbl = "Unavailable"
+				} else if a.pluginStoreInstalling && a.pluginStoreInstallingID == p.ID {
 					lbl = "Installing…"
 				}
-				buttons = append(buttons, pluginStoreAction{ID: "install", Label: lbl, Primary: true, Disabled: a.pluginStoreInstalling})
+				buttons = append(buttons, pluginStoreAction{ID: "install", Label: lbl, Primary: supported, Disabled: a.pluginStoreInstalling || !supported})
 			}
 		}
 		proxyLbl := "Proxy: Off"
@@ -924,10 +947,13 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 		}
 	}
 	hasUpdate := installed && storeHasUpdate(inst.Entry.Manifest.Version, p.Version)
+	supported := p.SupportsCurrentPlatform()
 	if !installed {
-		items = append(items, item{Label: "Install from GitHub", Detail: "download and verify; remains disabled", Badge: "↓", BadgeKind: "ready", Action: func() { a.installStorePlugin(p) }})
+		if supported {
+			items = append(items, item{Label: "Install from GitHub", Detail: "download and verify; remains disabled", Badge: "↓", BadgeKind: "ready", Action: func() { a.installStorePlugin(p) }})
+		}
 	} else {
-		if hasUpdate {
+		if hasUpdate && supported {
 			items = append(items, item{
 				Label:     "Update to " + p.Version + " from GitHub",
 				Detail:    "verify SHA-256, replace safely, keep settings, review before enabling",
@@ -944,6 +970,9 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	a.choose(p.Name+" · "+p.Version, items)
 	a.modal.AutoHeight = true
 	statusLine := "Status: Not installed"
+	if !supported {
+		statusLine = fmt.Sprintf("Status: Unavailable for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
 	if installed {
 		if inst.Entry.Manifest.Version == "" {
 			statusLine = fmt.Sprintf("Status: Installed (%s)", inst.State)
@@ -961,13 +990,19 @@ func (a *App) storePluginDetails(p plugin.StorePlugin) {
 	if hasUpdate {
 		footer = "Verifies SHA-256 before replacing; keeps plugin settings; requires permission review before enabling."
 	}
-	a.modal.Body = []string{
+	bodyLines := []string{
 		p.Description,
-		"Author: " + p.Author + " · Requires: " + p.Runtime,
-		"Source: " + p.Repository,
-		"SHA-256: " + p.SHA256,
-		footer,
+		"Author: " + p.Author + " · Requires: " + p.EffectiveRuntime(),
 	}
+	if plats := p.SupportedPlatforms(); len(plats) > 0 {
+		bodyLines = append(bodyLines, "Platforms: "+strings.Join(plats, ", "))
+	}
+	bodyLines = append(bodyLines, "Source: "+p.Repository)
+	if sha := p.CurrentSHA256(); sha != "" {
+		bodyLines = append(bodyLines, "SHA-256: "+sha)
+	}
+	bodyLines = append(bodyLines, footer)
+	a.modal.Body = bodyLines
 }
 
 func (a *App) installStorePlugin(p plugin.StorePlugin) {

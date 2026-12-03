@@ -21,6 +21,9 @@ func TestBuildLinuxSandboxPolicyBoundaries(t *testing.T) {
 	if !slices.Contains(pol.RODirs, entry.Directory) {
 		t.Fatal("plugin directory missing from RO dirs")
 	}
+	if !slices.Contains(pol.RODirs, "/etc/pki") {
+		t.Fatal("/etc/pki missing from RO dirs for native Go TLS roots")
+	}
 	if slices.Contains(pol.RWDirs, entry.Directory) {
 		t.Fatal("plugin directory must not be writable")
 	}

@@ -1,0 +1,99 @@
+name: Package Native Go Plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag on SunBook-plugins (e.g. plugins-v2.0.0)"
+        required: true
+        default: "plugins-v2.0.0"
+  push:
+    tags: ["plugins-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Package Linux amd64 & arm64 native Go plugins
+        env:
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          go run ./cmd/pluginpack package \
+            --targets linux/amd64,linux/arm64 \
+            --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
+            --output dist/marketplace-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins-linux
+          path: dist/marketplace-linux
+          if-no-files-found: error
+          retention-days: 7
+
+  build-darwin:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Package macOS arm64 & amd64 native Go plugins (with Mach CGo for system-monitor)
+        env:
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          go run ./cmd/pluginpack package \
+            --targets darwin/arm64,darwin/amd64 \
+            --darwin-cgo \
+            --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
+            --output dist/marketplace-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins-darwin
+          path: dist/marketplace-darwin
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugins-linux
+          path: dist/marketplace-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugins-darwin
+          path: dist/marketplace-darwin
+      - name: Merge Schema v2 catalog and checksums
+        run: |
+          mkdir -p dist/marketplace/packages
+          cp dist/marketplace-linux/packages/*.zip dist/marketplace/packages/
+          cp dist/marketplace-darwin/packages/*.zip dist/marketplace/packages/
+          go run ./cmd/pluginpack merge-catalog \
+            --inputs dist/marketplace-linux/index-v2.json,dist/marketplace-darwin/index-v2.json \
+            --output dist/marketplace/index-v2.json
+          cat dist/marketplace-linux/SHA256SUMS dist/marketplace-darwin/SHA256SUMS | sort > dist/marketplace/SHA256SUMS
+          (cd dist/marketplace && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunbook-plugins-marketplace-v2
+          path: dist/marketplace
+          if-no-files-found: error
+          retention-days: 14

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func fixtureStore(t *testing.T) (Store, StorePlugin, []byte) {
 	catalog, _ := json.Marshal(Catalog{SchemaVersion: 1, Plugins: []StorePlugin{p}})
 	store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
 		body := data
-		if strings.HasSuffix(r.URL.Path, "index.json") {
+		if strings.HasSuffix(r.URL.Path, ".json") {
 			body = catalog
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header), Request: r}, nil
@@ -206,7 +207,7 @@ func TestStoreProxyCatalogAndInstall(t *testing.T) {
 			t.Fatalf("proxy bypass: %s", r.URL)
 		}
 		body := data
-		if strings.HasSuffix(r.URL.Path, "index.json") {
+		if strings.HasSuffix(r.URL.Path, ".json") {
 			body = catalog
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header), Request: r}, nil
@@ -623,6 +624,158 @@ func TestManagerUpdateRollbackStatesBackupAndRunningWorker(t *testing.T) {
 		got, err := ReadManifest(entry.Directory)
 		if err != nil || got.Manifest.Version != "1.0.0" {
 			t.Fatalf("closed manager update modified target: %+v err=%v", got, err)
+		}
+	})
+}
+
+func TestStoreSchemaV2MultiPlatformAndLegacyFallback(t *testing.T) {
+	_, legacyPlugin, zipData := fixtureStore(t)
+	sum := sha256.Sum256(zipData)
+	hexSum := hex.EncodeToString(sum[:])
+	curPlat := goruntime.GOOS + "/" + goruntime.GOARCH
+	otherPlat := "plan9/mips"
+
+	t.Run("resolves_exact_platform_artifact_and_installs", func(t *testing.T) {
+		platURL := "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.0.0/text-tools-1.0.0-" + goruntime.GOOS + "-" + goruntime.GOARCH + ".zip"
+		otherURL := "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.0.0/text-tools-1.0.0-plan9-mips.zip"
+		p := StorePlugin{
+			ID:          "text-tools",
+			Name:        "Text Tools",
+			Version:     "1.0.0",
+			Description: "Native Go text tools",
+			Author:      "Sunmedalia",
+			Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+			Runtime:     "Native Go binary",
+			Platforms: map[string]StoreArtifact{
+				curPlat:   {URL: platURL, SHA256: hexSum, Runtime: "Native Go (" + curPlat + ")"},
+				otherPlat: {URL: otherURL, SHA256: strings.Repeat("b", 64)},
+			},
+		}
+		rawCatalog, err := json.Marshal(Catalog{SchemaVersion: 2, Plugins: []StorePlugin{p}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fetched []string
+		store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+			fetched = append(fetched, r.URL.String())
+			switch r.URL.String() {
+			case DefaultCatalogURL:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(rawCatalog)), Header: make(http.Header), Request: r}, nil
+			case platURL:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(zipData)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+			}
+		})}}
+		cat, err := store.Fetch(context.Background(), DefaultCatalogURL)
+		if err != nil || cat.SchemaVersion != 2 || len(cat.Plugins) != 1 {
+			t.Fatalf("unexpected v2 catalog fetch: cat=%+v err=%v", cat, err)
+		}
+		got := cat.Plugins[0]
+		if !got.SupportsCurrentPlatform() || got.EffectiveRuntime() != "Native Go ("+curPlat+")" || got.CurrentSHA256() != hexSum {
+			t.Fatalf("unexpected resolved metadata: runtime=%q sha=%q", got.EffectiveRuntime(), got.CurrentSHA256())
+		}
+		m := NewManager(context.Background(), filepath.Join(t.TempDir(), "plugins"))
+		defer m.Close()
+		if id, err := store.Install(context.Background(), m, got); err != nil || id != "text-tools" {
+			t.Fatalf("v2 install failed: id=%q err=%v", id, err)
+		}
+		if len(fetched) != 2 || fetched[1] != platURL {
+			t.Fatalf("expected download from %s, got %v", platURL, fetched)
+		}
+	})
+
+	t.Run("unsupported_platform_rejected_cleanly", func(t *testing.T) {
+		p := StorePlugin{
+			ID:          "text-tools",
+			Name:        "Text Tools",
+			Version:     "1.0.0",
+			Description: "Native Go text tools",
+			Author:      "Sunmedalia",
+			Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+			Runtime:     "Native Go binary",
+			Platforms: map[string]StoreArtifact{
+				otherPlat: {URL: "https://github.com/Sunmedalia/SunBook-plugins/releases/download/v2/other.zip", SHA256: hexSum},
+			},
+		}
+		if p.SupportsCurrentPlatform() {
+			t.Fatal("expected unsupported platform")
+		}
+		m := NewManager(context.Background(), filepath.Join(t.TempDir(), "plugins"))
+		defer m.Close()
+		store := Store{Client: &http.Client{}}
+		if _, err := store.Install(context.Background(), m, p); err == nil || !strings.Contains(err.Error(), "does not provide a package for") {
+			t.Fatalf("expected unsupported platform error, got %v", err)
+		}
+	})
+
+	t.Run("default_url_404_falls_back_to_legacy_v1_catalog", func(t *testing.T) {
+		rawLegacy, _ := json.Marshal(Catalog{SchemaVersion: 1, Plugins: []StorePlugin{legacyPlugin}})
+		var urls []string
+		store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+			urls = append(urls, r.URL.String())
+			if r.URL.String() == LegacyCatalogURL {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(rawLegacy)), Header: make(http.Header), Request: r}, nil
+			}
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header), Request: r}, nil
+		})}}
+		cat, err := store.Fetch(context.Background(), DefaultCatalogURL)
+		if err != nil || cat.SchemaVersion != 1 || len(cat.Plugins) != 1 {
+			t.Fatalf("expected legacy fallback catalog, got cat=%+v err=%v", cat, err)
+		}
+		if len(urls) != 2 || urls[0] != DefaultCatalogURL || urls[1] != LegacyCatalogURL {
+			t.Fatalf("unexpected fallback request sequence: %v", urls)
+		}
+	})
+
+	t.Run("schema_validation_enforces_v1_and_v2_invariants", func(t *testing.T) {
+		// Schema 1 must reject platforms field.
+		badV1 := Catalog{
+			SchemaVersion: 1,
+			Plugins: []StorePlugin{{
+				ID: "demo", Name: "Demo", Version: "1.0.0", Description: "d", Author: "a",
+				Repository: "https://github.com/o/r", Runtime: "Go",
+				URL: "https://github.com/o/r/releases/download/v1/demo.zip", SHA256: hexSum,
+				Platforms: map[string]StoreArtifact{
+					curPlat: {URL: "https://github.com/o/r/releases/download/v1/demo.zip", SHA256: hexSum},
+				},
+			}},
+		}
+		// Schema 2 must reject invalid platform key and missing artifacts.
+		badPlatKey := Catalog{
+			SchemaVersion: 2,
+			Plugins: []StorePlugin{{
+				ID: "demo", Name: "Demo", Version: "1.0.0", Description: "d", Author: "a",
+				Repository: "https://github.com/o/r", Runtime: "Go",
+				Platforms: map[string]StoreArtifact{
+					"../evil": {URL: "https://github.com/o/r/releases/download/v1/demo.zip", SHA256: hexSum},
+				},
+			}},
+		}
+		noArtifacts := Catalog{
+			SchemaVersion: 2,
+			Plugins: []StorePlugin{{
+				ID: "demo", Name: "Demo", Version: "1.0.0", Description: "d", Author: "a",
+				Repository: "https://github.com/o/r", Runtime: "Go",
+			}},
+		}
+		for _, tc := range []struct {
+			name string
+			cat  Catalog
+		}{
+			{"v1_with_platforms", badV1},
+			{"v2_bad_platform_key", badPlatKey},
+			{"v2_no_artifacts", noArtifacts},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, _ := json.Marshal(tc.cat)
+				store := Store{Client: &http.Client{Transport: storeTransport(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw)), Header: make(http.Header), Request: r}, nil
+				})}}
+				if _, err := store.Fetch(context.Background(), DefaultCatalogURL); err == nil {
+					t.Fatalf("case %s unexpectedly accepted", tc.name)
+				}
+			})
 		}
 	})
 }
