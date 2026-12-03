@@ -69,26 +69,28 @@ type Theme struct {
 	Syntax     string `json:"syntax,omitempty"`
 }
 type Config struct {
-	PluginUseGHProxy bool                         `json:"pluginUseGHProxy,omitempty"`
-	PluginCatalogURL string                       `json:"pluginCatalogURL,omitempty"`
-	Plugins          map[string]plugin.Preference `json:"plugins,omitempty"`
-	PluginSettings   map[string]map[string]any    `json:"-"`
-	FilePath         string                       `json:"-"`
-	ActivityIcons    string                       `json:"activityIcons"`
-	FileIcons        string                       `json:"fileIcons"`
-	FontDisplay      string                       `json:"fontDisplay,omitempty"`
-	WordWrap         string                       `json:"wordWrap,omitempty"`
-	AutoPairs        bool                         `json:"autoPairs"`
-	RestoreSession   bool                         `json:"restoreSession"`
-	TrustedFolders   []string                     `json:"trustedFolders,omitempty"`
-	TabSize          int                          `json:"tabSize"`
-	InsertSpaces     bool                         `json:"insertSpaces"`
-	Shell            string                       `json:"shell"`
-	PythonPath       string                       `json:"pythonPath"`
-	Theme            Theme                        `json:"theme"`
-	Keybindings      map[string]string            `json:"keybindings"`
-	Servers          map[string]Server            `json:"servers"`
-	SSH              SSHConfig                    `json:"ssh,omitempty"`
+	PluginUseGHProxy   bool                         `json:"pluginUseGHProxy,omitempty"`
+	PluginCatalogURL   string                       `json:"pluginCatalogURL,omitempty"`
+	Plugins            map[string]plugin.Preference `json:"plugins,omitempty"`
+	PluginSettings     map[string]map[string]any    `json:"-"`
+	FilePath           string                       `json:"-"`
+	ActivityIcons      string                       `json:"activityIcons"`
+	FileIcons          string                       `json:"fileIcons"`
+	FontDisplay        string                       `json:"fontDisplay,omitempty"`
+	WordWrap           string                       `json:"wordWrap,omitempty"`
+	AutoPairs          bool                         `json:"autoPairs"`
+	RestoreSession     bool                         `json:"restoreSession"`
+	TrustedFolders     []string                     `json:"trustedFolders,omitempty"`
+	TabSize            int                          `json:"tabSize"`
+	InsertSpaces       bool                         `json:"insertSpaces"`
+	Shell              string                       `json:"shell"`
+	ShellArgs          []string                     `json:"shellArgs,omitempty"`
+	TerminalScrollback int                          `json:"terminalScrollback,omitempty"`
+	PythonPath         string                       `json:"pythonPath"`
+	Theme              Theme                        `json:"theme"`
+	Keybindings        map[string]string            `json:"keybindings"`
+	Servers            map[string]Server            `json:"servers"`
+	SSH                SSHConfig                    `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -96,7 +98,7 @@ func Default() Config {
 	if sh == "" {
 		sh = "/bin/sh"
 	}
-	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
+	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}, SSH: defaultSSHConfig()}
 }
@@ -180,6 +182,12 @@ func Load(path string) (Config, error) {
 	}
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
+	}
+	if c.TerminalScrollback == 0 {
+		c.TerminalScrollback = 10000
+	}
+	if c.TerminalScrollback < 500 || c.TerminalScrollback > 100000 {
+		return c, fmt.Errorf("terminalScrollback must be between 500 and 100000")
 	}
 	if err = c.normalizeSSH(); err != nil {
 		return c, err

@@ -541,6 +541,10 @@ func (l *LocalBackend) StartTerminal(_ context.Context, shell, dir string, w, h 
 	return terminal.Start(shell, dir, w, h, onOutput, onExit)
 }
 
+func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal.StartOptions) (*terminal.Session, error) {
+	return terminal.StartWithOptions(opts)
+}
+
 func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
 	return config.Doctor(cfg), nil
 }

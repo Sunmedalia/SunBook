@@ -157,3 +157,39 @@ func readLinuxChildren(pid int) ([]int, bool) {
 	}
 	return children, readable
 }
+
+func listSessionMembers(sid int) []sessionMember {
+	if sid <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var members []sessionMember
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		statData, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		state, ppid, pgrp, session, ttyNr, startTime, ok := parseLinuxStatSession(statData)
+		if !ok || session != sid || state == 'Z' || state == 'X' || state == 'x' {
+			continue
+		}
+		members = append(members, sessionMember{
+			pid:       pid,
+			ppid:      ppid,
+			pgrp:      pgrp,
+			startTime: startTime,
+			ttyDev:    ttyNr,
+		})
+	}
+	return members
+}

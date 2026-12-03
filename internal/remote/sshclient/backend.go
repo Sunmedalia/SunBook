@@ -965,6 +965,23 @@ func (b *remotePTYBackend) Close() error {
 }
 
 func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error) {
+	return r.StartTerminalWithOptions(ctx, terminal.StartOptions{
+		Shell:    shell,
+		Dir:      dir,
+		Width:    w,
+		Height:   h,
+		OnOutput: onOutput,
+		OnExited: func(info terminal.ExitInfo) {
+			if onExit != nil {
+				onExit(info.Err)
+			}
+		},
+	})
+}
+
+func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts terminal.StartOptions) (*terminal.Session, error) {
+	w := max(1, opts.Width)
+	h := max(1, opts.Height)
 	st, conn, err := r.openStreamWithConn()
 	if err != nil {
 		return nil, err
@@ -972,8 +989,8 @@ func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w,
 	var res protocol.PTYOpenResult
 	if err := rpcOnConn(ctx, conn, protocol.MethodPTYOpen, protocol.PTYOpenParams{
 		StreamID: st.ID(),
-		Shell:    shell,
-		Dir:      dir,
+		Shell:    opts.Shell,
+		Dir:      opts.Dir,
 		Width:    w,
 		Height:   h,
 	}, &res); err != nil {
@@ -981,7 +998,9 @@ func (r *RemoteBackend) StartTerminal(ctx context.Context, shell, dir string, w,
 		return nil, err
 	}
 	be := &remotePTYBackend{conn: conn, id: res.ID, stream: st}
-	return terminal.StartBackend(be, w, h, onOutput, onExit)
+	opts.Width = w
+	opts.Height = h
+	return terminal.StartBackendWithOptions(be, opts)
 }
 
 func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {

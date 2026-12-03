@@ -189,32 +189,36 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | Esc | Dismiss popup or reduce to one cursor |
 | Ctrl+Q | Quit (prompts for unsaved changes) |
 
-In the shell, ordinary keys including Ctrl+C go to the child process. F1, F4,
-and F6 remain editor focus controls; sidebar shortcuts also work with shell
-focus. Ctrl+J toggles the bottom panel even with shell
-focus. Click **Hide** in the panel header to hide it and keep the shell running.
-Click **Right** in the panel header to dock it on the right, and **Bottom** to
-return it below the editor. Drag the divider to resize its width or height.
-The panel uses an X icon to hide and a trash icon to end the shell; hover
-shows the action before clicking. Position, size, output, and the shell session
-survive switching and hiding.
-Narrow windows temporarily use the bottom layout and restore the right dock
-when there is enough room. The command palette also includes **View: Toggle
-Panel Position (Bottom / Right)**.
-Click **Terminal +** to create an independent shell. Click the session number/name
-to open a dropdown directly below the button; click a session, or use arrows and
-Enter to switch. Esc or an outside click dismisses the list. Long lists scroll,
-and each session keeps its environment, output, and scroll position.
-Inactive shells continue running. The command palette also offers New Terminal,
-Switch Session, Next Session, and Previous Session. Click **Kill** to close only
-the current session and switch to another; closing the last one hides the panel.
-F4 switches focus
-between the visible shell and the editor, and opens a hidden terminal again.
-Opening a terminal tab is lazy: it does not execute
-a shell on editor startup. After the shell exits, F4 starts a fresh session.
-Exited sessions retain their output until closed. Help contains the terminal
-shortcuts; the panel header shows session controls. Closing SunBook or switching
-workspaces closes all terminal sessions.
+In the shell, ordinary keys including Ctrl+C and modified keys (such as
+Ctrl+Left/Right, Shift+Enter under Kitty/modifyOtherKeys TUIs, and Ctrl+Delete)
+go to the child process. F1, F4, and F6 remain editor focus controls; sidebar
+shortcuts and Ctrl+J also work with shell focus.
+Click **Hide** in the panel header to hide it and keep all shells running.
+Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
+the panel over the editor area and restore it again. Drag the divider to resize
+its width or height.
+Click **Terminal +** to create an independent shell (or use **Terminal: New
+Terminal in Current File Folder** from F1). Click the session switcher to open
+a dropdown displaying live titles, detected AI agents, working folders, and
+background bell/activity markers; use arrows + Enter to switch, `d`/`Delete` or
+`×` to kill a session, `F2`/`r` to rename, and `n` to open a new one.
+Scrollback supports a draggable one-column scrollbar, mouse wheel, and
+Shift+PgUp/PgDn/Home/End; while reading history, incoming output keeps the
+current lines pinned and a top-right badge jumps back to the bottom. In
+alternate-screen apps (such as `less` or `man`), the mouse wheel translates to
+Up/Down scrolling without leaking main scrollback.
+Drag, double-click (word), or triple-click (line) to select terminal text (hold
+Shift to bypass child mouse reporting), then copy with Ctrl+Shift+C or
+right-click; paste with Ctrl+Shift+V or right-click. Use the header **Find**
+button (**Terminal: Find in Output…**) to search screen and scrollback output,
+and Alt+Click / Ctrl+Click a `file:line:col` path in terminal output to open it
+directly in the editor.
+Exited sessions retain their output and exit status for inspection and copying;
+press Enter or `r` (or click **Restart**) to restart in-place keeping the same
+tab slot, name, and working directory, or click **Kill** to close.
+Optional `config.json` keys: `"terminalScrollback"` (`500`–`100000`, default
+`10000`) and `"shellArgs"` (for example `["-l"]`). Closing SunBook or switching
+workspaces closes all terminal sessions cleanly.
 
 Traditional terminals cannot distinguish some combinations (for example,
 Ctrl+H and Backspace, or Ctrl+Space and NUL), and may reserve Cmd/Alt shortcuts.
