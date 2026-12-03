@@ -150,6 +150,11 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 	a.toggleMouseCapture()
 
 	a.settings()
+	a.draw()
+	if !screenContains(a, "Off · native") {
+		t.Fatal("Settings does not show mouse capture as off")
+	}
+	selected, top := a.modal.Selected, a.modal.Top
 	a.key(altM())
 	if !a.cfg.MouseCapture {
 		t.Fatal("Alt+M did not restore capture while Settings was open")
@@ -157,10 +162,17 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 	if a.modal == nil || a.modal.Title != "Settings" {
 		t.Fatal("Alt+M should toggle capture without closing Settings")
 	}
-	for _, it := range a.modal.Items {
+	if a.modal.Selected != selected || a.modal.Top != top {
+		t.Fatalf("Alt+M moved the Settings selection/scroll: %d/%d -> %d/%d", selected, top, a.modal.Selected, a.modal.Top)
+	}
+	for _, it := range a.modal.Visible {
 		if it.Label == "Mouse Capture" && it.Detail != "On" {
 			t.Fatalf("open Settings still shows %q after Alt+M", it.Detail)
 		}
+	}
+	a.draw()
+	if screenContains(a, "Off · native") {
+		t.Fatal("rendered Settings still shows the old Mouse Capture state")
 	}
 	a.modal = nil
 

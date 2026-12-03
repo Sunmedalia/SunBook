@@ -43,13 +43,7 @@ func (a *App) toggleMouseCapture() {
 	a.cfg.MouseCapture = !a.cfg.MouseCapture
 	a.applyMouseCapture()
 	a.invalidate()
-	if m := a.modal; m != nil && m.Title == "Settings" {
-		for i := range m.Items {
-			if m.Items[i].Label == "Mouse Capture" {
-				m.Items[i].Detail = a.mouseCaptureLabel()
-			}
-		}
-	}
+	a.refreshSettingsMouseCapture()
 	state := "on"
 	if !a.cfg.MouseCapture {
 		state = "off: select and copy with your terminal; " + a.mouseCaptureToggleHint() + " turns it back on"
@@ -69,4 +63,22 @@ func (a *App) mouseCaptureToggleHint() string {
 		return keys[0]
 	}
 	return "F1 → Toggle Mouse Capture"
+}
+
+// refreshSettingsMouseCapture updates an open Settings dialog in place when
+// the shortcut toggles capture. Rendering reads m.Visible, which holds copies
+// of m.Items, so both are updated; selection and scroll stay where they are.
+func (a *App) refreshSettingsMouseCapture() {
+	m := a.modal
+	if m == nil || m.Title != "Settings" {
+		return
+	}
+	detail := a.mouseCaptureLabel()
+	for _, items := range [][]item{m.Items, m.Visible} {
+		for i := range items {
+			if items[i].Label == "Mouse Capture" {
+				items[i].Detail = detail
+			}
+		}
+	}
 }
