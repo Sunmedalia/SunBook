@@ -28,6 +28,7 @@ type MetadataSnapshot struct {
 	Title          string
 	BracketedPaste bool
 	AltScreen      bool
+	RemoteInspect  func(shell string) (Inspection, bool)
 }
 
 // Inspection holds the resolved foreground process and AI agent detection
@@ -186,6 +187,11 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 		BracketedPaste: s.BracketedPaste,
 		AltScreen:      s.AltScreen,
 	}
+	if s.backend != nil {
+		b := s.backend
+		snap.RemoteInspect = func(sh string) (Inspection, bool) { return b.Inspect(sh) }
+		return snap
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		snap.ShellPID = s.cmd.Process.Pid
 	}
@@ -200,6 +206,17 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 // InspectSnapshot resolves the foreground process group and agent identity for
 // a previously captured MetadataSnapshot. Safe to invoke on a background goroutine.
 func InspectSnapshot(snap MetadataSnapshot) Inspection {
+	if snap.RemoteInspect != nil {
+		if insp, ok := snap.RemoteInspect(snap.Shell); ok {
+			insp.Title = snap.Title
+			insp.BracketedPaste = snap.BracketedPaste
+			insp.AltScreen = snap.AltScreen
+			if insp.Shell == "" {
+				insp.Shell = snap.Shell
+			}
+			return insp
+		}
+	}
 	var procs []ProcessInfo
 	if snap.ForegroundPGID > 0 {
 		procs = processGroupMembers(snap.ForegroundPGID)
@@ -224,6 +241,17 @@ func InspectSnapshot(snap MetadataSnapshot) Inspection {
 // agent status.
 func (s *Session) Inspect(shell string) Inspection {
 	return InspectSnapshot(s.SnapshotMetadata(shell))
+}
+
+// InspectPTY resolves the foreground process group and AI agent identity for a
+// raw PTY master file descriptor and shell PID (used by the remote server).
+func InspectPTY(ptyFd uintptr, shellPID int, shell string) Inspection {
+	snap := MetadataSnapshot{
+		ShellPID:       shellPID,
+		ForegroundPGID: foregroundPGID(ptyFd),
+		Shell:          filepath.Base(shell),
+	}
+	return InspectSnapshot(snap)
 }
 
 // DetectAgent classifies the foreground process group and optional OSC title
@@ -672,21 +700,43 @@ func stripBracketedPasteMarkers(text string) string {
 // The process comm field is enclosed in parentheses and may contain spaces or
 // literal ')' characters, so fields are parsed after the final ')'.
 func parseLinuxStatPGRP(stat []byte) (ppid, pgrp int, ok bool) {
+	pp, pg, _, ok := parseLinuxStatIDs(stat)
+	return pp, pg, ok
+}
+
+// parseLinuxStatIDs extracts (ppid, pgrp, session) from Linux /proc/<pid>/stat bytes.
+func parseLinuxStatIDs(stat []byte) (ppid, pgrp, session int, ok bool) {
+	_, pp, pg, sid, _, _, ok := parseLinuxStatSession(stat)
+	return pp, pg, sid, ok
+}
+
+// parseLinuxStatSession extracts (state, ppid, pgrp, session, ttyNr, startTime)
+// from Linux /proc/<pid>/stat bytes. ttyNr (field 7) and startTime (field 22)
+// default to 0 if absent in truncated inputs.
+func parseLinuxStatSession(stat []byte) (state byte, ppid, pgrp, session int, ttyNr, startTime int64, ok bool) {
 	rparen := bytes.LastIndexByte(stat, ')')
 	if rparen < 0 || rparen+1 >= len(stat) {
-		return 0, 0, false
+		return 0, 0, 0, 0, 0, 0, false
 	}
 	fields := strings.Fields(string(stat[rparen+1:]))
-	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5)
-	if len(fields) < 3 {
-		return 0, 0, false
+	// fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5),
+	// fields[3]=session (field 6), fields[4]=tty_nr (field 7), fields[19]=starttime (field 22).
+	if len(fields) < 4 || len(fields[0]) == 0 {
+		return 0, 0, 0, 0, 0, 0, false
 	}
 	pp, err1 := strconv.Atoi(fields[1])
 	pg, err2 := strconv.Atoi(fields[2])
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
+	sid, err3 := strconv.Atoi(fields[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, 0, 0, 0, false
 	}
-	return pp, pg, true
+	if len(fields) > 4 {
+		ttyNr, _ = strconv.ParseInt(fields[4], 10, 64)
+	}
+	if len(fields) > 19 {
+		startTime, _ = strconv.ParseInt(fields[19], 10, 64)
+	}
+	return fields[0][0], pp, pg, sid, ttyNr, startTime, true
 }
 
 func sanitizeTitle(title string) string {

@@ -189,8 +189,12 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 			terms++
 		}
 	}
+	root := a.root
+	if a.isRemote() {
+		root = a.localRoot
+	}
 	return DaemonSnapshot{
-		Root:      a.root,
+		Root:      root,
 		Attached:  a.attached,
 		OpenDocs:  len(a.docs),
 		DirtyDocs: dirty,
@@ -220,6 +224,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	wasAttachedBefore := a.hasEverAttached
 	a.hasEverAttached = true
 	a.screen = ev.Screen
+	a.windowFocused = true
 	a.attached = true
 	a.clientHandle = ev.Handle
 	a.inPaste = false
@@ -231,7 +236,8 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
-	a.screen.SetCursorStyle(tcell.CursorStyleSteadyBar)
+	a.lastCursorStyle = tcell.CursorStyleSteadyBar
+	a.screen.SetCursorStyle(a.lastCursorStyle)
 	a.screen.SetStyle(a.base)
 	a.updateWindowTitle()
 	if ev.RequestColors != nil {
@@ -245,17 +251,22 @@ func (a *App) attachClient(ev AttachEvent) {
 
 	targetDir := canonicalFSPath(ev.TargetDir)
 	targetFile := canonicalFSPath(ev.TargetFile)
-	revealedSubdir := false
-	if targetDir != "" && targetDir != a.root && a.withinRoot(targetDir) {
-		revealedSubdir = a.revealSubdirectory(targetDir, targetFile == "")
-	}
-	if targetFile != "" {
-		a.showError(a.open(targetFile))
-	}
-	if revealedSubdir {
-		a.notify("Attached to " + filepath.Base(a.root) + " · Explorer: " + a.directoryLabel(targetDir))
-	} else if wasAttachedBefore {
-		a.notify("Reattached to " + filepath.Base(a.root))
+	if a.isRemote() {
+		if targetFile != "" || (targetDir != "" && targetDir != a.localRoot) {
+			a.notify("SSH workspace is active. Disconnect to open local paths.")
+		} else if wasAttachedBefore {
+			a.notify("Reattached to " + filepath.Base(a.root))
+		}
+	} else {
+		revealedSubdir := targetDir != "" && targetDir != a.root && a.revealSubdirectory(targetDir, targetFile == "")
+		if targetFile != "" {
+			a.showError(a.open(targetFile))
+		}
+		if revealedSubdir {
+			a.notify("Attached to " + filepath.Base(a.root) + " · Explorer: " + a.directoryLabel(targetDir))
+		} else if wasAttachedBefore {
+			a.notify("Reattached to " + filepath.Base(a.root))
+		}
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
@@ -294,6 +305,8 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 		a.screen = a.detachedScreen
 	}
 	a.attached = false
+	a.windowFocused = false
+	a.syncTerminalFocus()
 	a.clientHandle = nil
 	a.repaint = false
 	a.inPaste = false
@@ -713,49 +726,49 @@ func newDetachedScreen(w, h int) *detachedScreen {
 	return &detachedScreen{w: w, h: h}
 }
 
-func (s *detachedScreen) Init() error                                     { return nil }
-func (s *detachedScreen) Fini()                                           {}
-func (s *detachedScreen) Clear()                                          {}
-func (s *detachedScreen) Fill(rune, tcell.Style)                          {}
-func (s *detachedScreen) FillArea(int, int, int, int, rune, tcell.Style)  {}
-func (s *detachedScreen) Put(int, int, string, tcell.Style) (string, int) { return "", 0 }
-func (s *detachedScreen) PutStr(int, int, string)                         {}
-func (s *detachedScreen) PutStrStyled(int, int, string, tcell.Style)      {}
-func (s *detachedScreen) Get(int, int) (string, tcell.Style, int)         { return " ", tcell.StyleDefault, 1 }
-func (s *detachedScreen) SetContent(int, int, rune, []rune, tcell.Style)  {}
-func (s *detachedScreen) SetStyle(tcell.Style)                            {}
-func (s *detachedScreen) ShowCursor(int, int)                             {}
-func (s *detachedScreen) HideCursor()                                     {}
+func (s *detachedScreen) Init() error                                      { return nil }
+func (s *detachedScreen) Fini()                                            {}
+func (s *detachedScreen) Clear()                                           {}
+func (s *detachedScreen) Fill(rune, tcell.Style)                           {}
+func (s *detachedScreen) FillArea(int, int, int, int, rune, tcell.Style)   {}
+func (s *detachedScreen) Put(int, int, string, tcell.Style) (string, int)  { return "", 0 }
+func (s *detachedScreen) PutStr(int, int, string)                          {}
+func (s *detachedScreen) PutStrStyled(int, int, string, tcell.Style)       {}
+func (s *detachedScreen) Get(int, int) (string, tcell.Style, int)          { return " ", tcell.StyleDefault, 1 }
+func (s *detachedScreen) SetContent(int, int, rune, []rune, tcell.Style)   {}
+func (s *detachedScreen) SetStyle(tcell.Style)                             {}
+func (s *detachedScreen) ShowCursor(int, int)                              {}
+func (s *detachedScreen) HideCursor()                                      {}
 func (s *detachedScreen) SetCursorStyle(tcell.CursorStyle, ...color.Color) {}
-func (s *detachedScreen) Size() (int, int)                                { return s.w, s.h }
-func (s *detachedScreen) EventQ() chan tcell.Event                        { return nil }
-func (s *detachedScreen) EnableMouse(...tcell.MouseFlags)                 {}
-func (s *detachedScreen) DisableMouse()                                   {}
-func (s *detachedScreen) EnablePaste()                                    {}
-func (s *detachedScreen) DisablePaste()                                   {}
-func (s *detachedScreen) EnableFocus()                                    {}
-func (s *detachedScreen) DisableFocus()                                   {}
-func (s *detachedScreen) Colors() int                                     { return 256 }
-func (s *detachedScreen) Show()                                           {}
-func (s *detachedScreen) Sync()                                           {}
-func (s *detachedScreen) CharacterSet() string                            { return "UTF-8" }
-func (s *detachedScreen) RegisterRuneFallback(rune, string)               {}
-func (s *detachedScreen) UnregisterRuneFallback(rune)                     {}
-func (s *detachedScreen) Resize(int, int, int, int)                       {}
-func (s *detachedScreen) Suspend() error                                  { return nil }
-func (s *detachedScreen) Resume() error                                   { return nil }
-func (s *detachedScreen) Beep() error                                     { return nil }
+func (s *detachedScreen) Size() (int, int)                                 { return s.w, s.h }
+func (s *detachedScreen) EventQ() chan tcell.Event                         { return nil }
+func (s *detachedScreen) EnableMouse(...tcell.MouseFlags)                  {}
+func (s *detachedScreen) DisableMouse()                                    {}
+func (s *detachedScreen) EnablePaste()                                     {}
+func (s *detachedScreen) DisablePaste()                                    {}
+func (s *detachedScreen) EnableFocus()                                     {}
+func (s *detachedScreen) DisableFocus()                                    {}
+func (s *detachedScreen) Colors() int                                      { return 256 }
+func (s *detachedScreen) Show()                                            {}
+func (s *detachedScreen) Sync()                                            {}
+func (s *detachedScreen) CharacterSet() string                             { return "UTF-8" }
+func (s *detachedScreen) RegisterRuneFallback(rune, string)                {}
+func (s *detachedScreen) UnregisterRuneFallback(rune)                      {}
+func (s *detachedScreen) Resize(int, int, int, int)                        {}
+func (s *detachedScreen) Suspend() error                                   { return nil }
+func (s *detachedScreen) Resume() error                                    { return nil }
+func (s *detachedScreen) Beep() error                                      { return nil }
 func (s *detachedScreen) SetSize(w, h int) {
 	if w > 0 && h > 0 {
 		s.w, s.h = w, h
 	}
 }
-func (s *detachedScreen) LockRegion(int, int, int, int, bool)  {}
-func (s *detachedScreen) Tty() (tcell.Tty, bool)               { return nil, false }
-func (s *detachedScreen) SetTitle(string)                      {}
-func (s *detachedScreen) SetClipboard([]byte)                  {}
-func (s *detachedScreen) GetClipboard()                        {}
-func (s *detachedScreen) HasClipboard() bool                   { return false }
-func (s *detachedScreen) ShowNotification(string, string)      {}
-func (s *detachedScreen) KeyboardProtocol() tcell.KeyProtocol  { return tcell.LegacyKeyboard }
-func (s *detachedScreen) Terminal() (string, string)           { return "detached", "" }
+func (s *detachedScreen) LockRegion(int, int, int, int, bool) {}
+func (s *detachedScreen) Tty() (tcell.Tty, bool)              { return nil, false }
+func (s *detachedScreen) SetTitle(string)                     {}
+func (s *detachedScreen) SetClipboard([]byte)                 {}
+func (s *detachedScreen) GetClipboard()                       {}
+func (s *detachedScreen) HasClipboard() bool                  { return false }
+func (s *detachedScreen) ShowNotification(string, string)     {}
+func (s *detachedScreen) KeyboardProtocol() tcell.KeyProtocol { return tcell.LegacyKeyboard }
+func (s *detachedScreen) Terminal() (string, string)          { return "detached", "" }

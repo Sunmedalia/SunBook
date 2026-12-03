@@ -139,9 +139,9 @@ func TestBlockedTransportDoesNotBlockUIAndCancels(t *testing.T) {
 	defer right.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c := &Client{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), writeTimeout: 50 * time.Millisecond, onMessage: func(string) {}}
+	c := &Client{rw: left, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), writeTimeout: 50 * time.Millisecond, onMessage: func(string) {}}
 	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(left, jsonrpc2.VSCodeObjectCodec{}), &fakeServer{})
-	defer c.conn.Close()
+	defer left.Close()
 	go c.loop()
 	requestCtx, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()
@@ -169,9 +169,9 @@ func TestUserCancellationDoesNotCloseWritingTransport(t *testing.T) {
 	defer right.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c := &Client{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), onMessage: func(string) {}}
+	c := &Client{rw: left, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), onMessage: func(string) {}}
 	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(left, jsonrpc2.VSCodeObjectCodec{}), &fakeServer{})
-	defer c.conn.Close()
+	defer left.Close()
 	go c.loop()
 	requestCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
@@ -196,9 +196,9 @@ func TestNotificationOverflowTerminatesDesynchronizedClient(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	messages := make(chan string, 1)
-	c := &Client{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), jobs: make([]job, 1024), onMessage: func(s string) { messages <- s }}
+	c := &Client{rw: left, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), jobs: make([]job, 1024), onMessage: func(s string) { messages <- s }}
 	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(left, jsonrpc2.VSCodeObjectCodec{}), &fakeServer{})
-	defer c.conn.Close()
+	defer left.Close()
 	c.Notify("textDocument/didSave", nil)
 	if c.ctx.Err() == nil {
 		t.Fatal("dropped notification left client running")

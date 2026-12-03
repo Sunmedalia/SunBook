@@ -1,0 +1,550 @@
+package workspace
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/search"
+	"sunbook/internal/terminal"
+)
+
+// ErrFileReplaced indicates a guarded file operation failed because the target
+// changed identity on disk between selection and execution.
+var ErrFileReplaced = errors.New("file changed on disk; try again")
+
+// LocalBackend executes all workspace operations directly on the local OS.
+type LocalBackend struct{}
+
+func NewLocalBackend() *LocalBackend { return &LocalBackend{} }
+
+func (l *LocalBackend) Target() Target {
+	home, _ := os.UserHomeDir()
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	return Target{
+		IsRemote: false,
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		Home:     home,
+		Shell:    shell,
+	}
+}
+
+func (l *LocalBackend) ConnState() ConnState                        { return StateLocal }
+func (l *LocalBackend) SetStateListener(fn func(ConnState, string)) {}
+func (l *LocalBackend) SessionKey(root string) string               { return filepath.Clean(root) }
+func (l *LocalBackend) TrustKey(dir string) string                  { return filepath.Clean(dir) }
+func (l *LocalBackend) HomeDir(context.Context) (string, error)     { return os.UserHomeDir() }
+func (l *LocalBackend) Close() error                                { return nil }
+func (l *LocalBackend) FileStore() editor.FileStore                 { return editor.LocalFileStore{} }
+
+func fileInfoFromOS(info os.FileInfo) FileInfo {
+	mode := info.Mode()
+	return FileInfo{
+		Name:            info.Name(),
+		Size:            info.Size(),
+		Mode:            mode,
+		ModTimeUnixNano: info.ModTime().UnixNano(),
+		IsDir:           info.IsDir(),
+		IsSymlink:       mode&os.ModeSymlink != 0,
+		IsRegular:       mode.IsRegular(),
+		Meta:            editor.FileMetaFromInfo(info),
+	}
+}
+
+func (l *LocalBackend) Stat(_ context.Context, path string) (FileInfo, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return fileInfoFromOS(st), nil
+}
+
+func (l *LocalBackend) Lstat(_ context.Context, path string) (FileInfo, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return fileInfoFromOS(st), nil
+}
+
+func (l *LocalBackend) EvalSymlinks(_ context.Context, path string) (string, error) {
+	return filepath.EvalSymlinks(path)
+}
+
+func (l *LocalBackend) ReadDir(_ context.Context, dir string) ([]DirEntry, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DirEntry, 0, len(entries))
+	for _, e := range entries {
+		isDir := e.IsDir()
+		isSym := e.Type()&os.ModeSymlink != 0
+		if isSym {
+			if st, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		out = append(out, DirEntry{
+			Name:      e.Name(),
+			IsDir:     isDir,
+			IsSymlink: isSym,
+			Mode:      e.Type(),
+		})
+	}
+	return out, nil
+}
+
+func (l *LocalBackend) ReadTree(ctx context.Context, root string, expanded map[string]bool, limit int) ([]TreeEntry, bool, error) {
+	var entries []TreeEntry
+	truncated := false
+	var walk func(string, int)
+	walk = func(dir string, depth int) {
+		if ctx.Err() != nil || truncated || depth > 30 {
+			return
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		sort.SliceStable(files, func(i, j int) bool {
+			if files[i].IsDir() != files[j].IsDir() {
+				return files[i].IsDir()
+			}
+			return strings.ToLower(files[i].Name()) < strings.ToLower(files[j].Name())
+		})
+		for _, f := range files {
+			if ctx.Err() != nil || truncated {
+				return
+			}
+			if f.Name() == ".git" {
+				continue
+			}
+			if len(entries) >= limit {
+				truncated = true
+				return
+			}
+			p := filepath.Join(dir, f.Name())
+			entries = append(entries, TreeEntry{Path: p, Name: f.Name(), Depth: depth, Dir: f.IsDir()})
+			if f.IsDir() && expanded[p] {
+				walk(p, depth+1)
+			}
+		}
+	}
+	walk(root, 0)
+	return entries, truncated, ctx.Err()
+}
+
+func (l *LocalBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
+	return search.ListFiles(ctx, root)
+}
+
+func (l *LocalBackend) ReadPreview(_ context.Context, path string, maxBytes int64) (PreviewData, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return PreviewData{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return PreviewData{}, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return PreviewData{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return PreviewData{}, err
+	}
+	truncated := int64(len(data)) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
+	}
+	return PreviewData{
+		Data:            data,
+		Truncated:       truncated,
+		Size:            st.Size(),
+		ModTimeUnixNano: st.ModTime().UnixNano(),
+	}, nil
+}
+
+func (l *LocalBackend) BatchInspectDisk(ctx context.Context, reqs []DiskInspectRequest) ([]DiskInspectResult, error) {
+	results := make([]DiskInspectResult, len(reqs))
+	for i, req := range reqs {
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
+		state, err := editor.InspectDisk(req.Path, req.Previous, req.Full)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				results[i] = DiskInspectResult{NotExist: true}
+			} else if errors.Is(err, editor.ErrConflict) {
+				results[i] = DiskInspectResult{Conflict: true, Error: err.Error()}
+			} else {
+				results[i] = DiskInspectResult{Error: err.Error()}
+			}
+			continue
+		}
+		results[i] = DiskInspectResult{State: state}
+	}
+	return results, nil
+}
+
+func (l *LocalBackend) CreateFile(_ context.Context, path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func (l *LocalBackend) MkdirAll(_ context.Context, path string, perm os.FileMode) error {
+	if perm == 0 {
+		perm = 0755
+	}
+	return os.MkdirAll(path, perm)
+}
+
+func verifyExpected(path string, expected *FileInfo) error {
+	if expected == nil {
+		return nil
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	current := fileInfoFromOS(st)
+	if !expected.SameFile(current) {
+		return ErrFileReplaced
+	}
+	return nil
+}
+
+func (l *LocalBackend) Rename(_ context.Context, src, dst string, expected *FileInfo) error {
+	if err := verifyExpected(src, expected); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
+func (l *LocalBackend) Copy(_ context.Context, src, dst string, expected *FileInfo) error {
+	if err := verifyExpected(src, expected); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	return CopyPathExclusive(src, dst)
+}
+
+// CopyPathExclusive recursively copies src to dst without overwriting existing targets.
+func CopyPathExclusive(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, dst)
+	}
+	if info.IsDir() {
+		if err := os.Mkdir(dst, info.Mode().Perm()); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			_ = os.RemoveAll(dst)
+			return err
+		}
+		for _, entry := range entries {
+			if err := CopyPathExclusive(filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())); err != nil {
+				_ = os.RemoveAll(dst)
+				return err
+			}
+		}
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot copy special file %s", filepath.Base(src))
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func (l *LocalBackend) Remove(_ context.Context, path string, expected *FileInfo) error {
+	if err := verifyExpected(path, expected); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+func (l *LocalBackend) RemoveAll(_ context.Context, path string, expected *FileInfo) error {
+	if err := verifyExpected(path, expected); err != nil {
+		return err
+	}
+	return os.RemoveAll(path)
+}
+
+func (l *LocalBackend) CountEntries(ctx context.Context, root string, limit int) (int, bool, error) {
+	count := 0
+	capped := false
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || p == root {
+			return nil
+		}
+		count++
+		if count >= limit {
+			capped = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return count, capped, err
+}
+
+func (l *LocalBackend) Search(ctx context.Context, root, query string, opts search.Options, onBatch func([]search.Hit)) ([]search.Hit, bool, error) {
+	return search.Run(ctx, root, query, opts, onBatch)
+}
+
+func (l *LocalBackend) BuildReplacePlan(ctx context.Context, root, query, replacement string, opts search.Options, dirtyOpen map[string]string) ([]search.ReplaceFile, error) {
+	return search.BuildReplacePlan(ctx, root, query, replacement, opts, dirtyOpen)
+}
+
+func (l *LocalBackend) BatchReplaceWrite(ctx context.Context, files []ReplaceWriteFile) ([]ReplaceWriteOutcome, error) {
+	outcomes := make([]ReplaceWriteOutcome, len(files))
+	for i, f := range files {
+		if ctx.Err() != nil {
+			return outcomes, ctx.Err()
+		}
+		st, err := os.Lstat(f.Path)
+		if err != nil || !st.Mode().IsRegular() {
+			outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "stale"}
+			continue
+		}
+		currentRaw, err := os.ReadFile(f.Path)
+		if err != nil {
+			outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "failed", Error: err.Error()}
+			continue
+		}
+		if sha256.Sum256(currentRaw) != f.Hash {
+			outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "stale"}
+			continue
+		}
+		mode := st.Mode().Perm()
+		if mode == 0 {
+			mode = 0644
+		}
+		if err := WriteFileAtomic(f.Path, f.Content, mode); err != nil {
+			outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "failed", Error: err.Error()}
+			continue
+		}
+		outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "applied"}
+	}
+	return outcomes, nil
+}
+
+// WriteFileAtomic writes content to a sibling temporary file, fsyncs, and renames over path.
+func WriteFileAtomic(path string, content []byte, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0644
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".sunbook-replace-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// Git delegation
+func (l *LocalBackend) GitReadStatus(ctx context.Context, dir string) (gitservice.Status, error) {
+	return gitservice.ReadStatus(ctx, dir)
+}
+func (l *LocalBackend) GitBranches(ctx context.Context, root string) ([]gitservice.Branch, error) {
+	return gitservice.Branches(ctx, root)
+}
+func (l *LocalBackend) GitValidateBranch(ctx context.Context, root, name string) error {
+	return gitservice.ValidateBranch(ctx, root, name)
+}
+func (l *LocalBackend) GitCreateBranch(ctx context.Context, root, name, from string, switchTo, track bool) error {
+	return gitservice.CreateBranch(ctx, root, name, from, switchTo, track)
+}
+func (l *LocalBackend) GitSwitchBranch(ctx context.Context, root, name string) error {
+	return gitservice.SwitchBranch(ctx, root, name)
+}
+func (l *LocalBackend) GitRenameBranch(ctx context.Context, root, oldName, newName string) error {
+	return gitservice.RenameBranch(ctx, root, oldName, newName)
+}
+func (l *LocalBackend) GitDeleteBranch(ctx context.Context, root, name string) error {
+	return gitservice.DeleteBranch(ctx, root, name)
+}
+func (l *LocalBackend) GitMergeBranch(ctx context.Context, root, ref string) error {
+	return gitservice.MergeBranch(ctx, root, ref)
+}
+func (l *LocalBackend) GitAbortMerge(ctx context.Context, root string) error {
+	return gitservice.AbortMerge(ctx, root)
+}
+func (l *LocalBackend) GitMergeInProgress(ctx context.Context, root string) bool {
+	return gitservice.MergeInProgress(ctx, root)
+}
+func (l *LocalBackend) GitSetUpstream(ctx context.Context, root, name, upstream string) error {
+	return gitservice.SetUpstream(ctx, root, name, upstream)
+}
+func (l *LocalBackend) GitStageFile(ctx context.Context, root string, f gitservice.File) error {
+	return gitservice.StageFile(ctx, root, f)
+}
+func (l *LocalBackend) GitStageFiles(ctx context.Context, root string, files []gitservice.File) error {
+	return gitservice.StageFiles(ctx, root, files)
+}
+func (l *LocalBackend) GitStageAll(ctx context.Context, root string) error {
+	return gitservice.StageAll(ctx, root)
+}
+func (l *LocalBackend) GitUnstageFile(ctx context.Context, root string, f gitservice.File) error {
+	return gitservice.UnstageFile(ctx, root, f)
+}
+func (l *LocalBackend) GitUnstageAll(ctx context.Context, root string) error {
+	return gitservice.UnstageAll(ctx, root)
+}
+func (l *LocalBackend) GitCommit(ctx context.Context, root, message string) error {
+	return gitservice.Commit(ctx, root, message)
+}
+func (l *LocalBackend) GitDiff(ctx context.Context, root string, f gitservice.File, staged bool) (string, error) {
+	return gitservice.Diff(ctx, root, f, staged)
+}
+func (l *LocalBackend) GitCompare(ctx context.Context, root string, f gitservice.File, staged bool) (gitservice.Comparison, error) {
+	return gitservice.Compare(ctx, root, f, staged)
+}
+func (l *LocalBackend) GitCompareRevision(ctx context.Context, root, hash string, f gitservice.CommitFile) (gitservice.Comparison, error) {
+	return gitservice.CompareRevision(ctx, root, hash, f)
+}
+func (l *LocalBackend) GitLog(ctx context.Context, root, path string) ([]gitservice.Revision, error) {
+	return gitservice.Log(ctx, root, path)
+}
+func (l *LocalBackend) GitCommitFiles(ctx context.Context, root, hash string) ([]gitservice.CommitFile, error) {
+	return gitservice.CommitFiles(ctx, root, hash)
+}
+func (l *LocalBackend) GitShow(ctx context.Context, root, hash, path string) (string, error) {
+	return gitservice.Show(ctx, root, hash, path)
+}
+func (l *LocalBackend) GitReadBaseContent(ctx context.Context, root, relPath string) (string, bool, error) {
+	return gitservice.ReadBaseContent(ctx, root, relPath)
+}
+func (l *LocalBackend) GitBlameFile(ctx context.Context, root, relPath string) ([]gitservice.BlameLine, error) {
+	return gitservice.BlameFile(ctx, root, relPath)
+}
+func (l *LocalBackend) GitStageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return gitservice.StageHunk(ctx, root, h)
+}
+func (l *LocalBackend) GitUnstageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return gitservice.UnstageHunk(ctx, root, h)
+}
+func (l *LocalBackend) GitDiscardHunk(ctx context.Context, root string, h gitservice.Hunk) error {
+	return gitservice.DiscardHunk(ctx, root, h)
+}
+func (l *LocalBackend) GitListStashes(ctx context.Context, root string) ([]gitservice.StashEntry, error) {
+	return gitservice.ListStashes(ctx, root)
+}
+func (l *LocalBackend) GitStashPush(ctx context.Context, root, message string) error {
+	return gitservice.StashPush(ctx, root, message)
+}
+func (l *LocalBackend) GitStashPop(ctx context.Context, root, ref string) error {
+	return gitservice.StashPop(ctx, root, ref)
+}
+func (l *LocalBackend) GitStashApply(ctx context.Context, root, ref string) error {
+	return gitservice.StashApply(ctx, root, ref)
+}
+func (l *LocalBackend) GitStashDrop(ctx context.Context, root, ref string) error {
+	return gitservice.StashDrop(ctx, root, ref)
+}
+
+func (l *LocalBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return lsp.Start(ctx, root, server, onDiagnostics, onMessage)
+}
+
+func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
+	cmd := exec.CommandContext(ctx, "ruff", "format", "--stdin-filename", filename, "-")
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(content)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("ruff format: %s (%w)", msg, err)
+		}
+		return "", fmt.Errorf("ruff format: %w", err)
+	}
+	return string(out), nil
+}
+
+func (l *LocalBackend) StartTerminal(_ context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error) {
+	return terminal.Start(shell, dir, w, h, onOutput, onExit)
+}
+
+func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal.StartOptions) (*terminal.Session, error) {
+	return terminal.StartWithOptions(opts)
+}
+
+func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
+	return config.Doctor(cfg), nil
+}

@@ -14,6 +14,7 @@ import (
 const (
 	darwinCtlKern       = 1
 	darwinKernProcArgs2 = 49
+	darwinSZOMB         = 5 // <sys/proc.h> SZOMB: awaiting collection by parent
 )
 
 func foregroundPGID(fd uintptr) int {
@@ -127,4 +128,32 @@ func parseDarwinProcArgs2(raw []byte) (string, []string, bool) {
 		i += end + 1
 	}
 	return execPath, args, true
+}
+
+func listSessionMembers(sid int) []sessionMember {
+	if sid <= 0 {
+		return nil
+	}
+	kprocs, err := unix.SysctlKinfoProcSlice("kern.proc.all", 0)
+	if err != nil {
+		return nil
+	}
+	var members []sessionMember
+	for _, kp := range kprocs {
+		pid := int(kp.Proc.P_pid)
+		if pid <= 0 || kp.Proc.P_stat == darwinSZOMB {
+			continue
+		}
+		if s, err := unix.Getsid(pid); err != nil || s != sid {
+			continue
+		}
+		members = append(members, sessionMember{
+			pid:       pid,
+			ppid:      int(kp.Eproc.Ppid),
+			pgrp:      int(kp.Eproc.Pgid),
+			startTime: int64(kp.Proc.P_starttime.Sec)*1_000_000 + int64(kp.Proc.P_starttime.Usec),
+			ttyDev:    int64(kp.Eproc.Tdev),
+		})
+	}
+	return members
 }

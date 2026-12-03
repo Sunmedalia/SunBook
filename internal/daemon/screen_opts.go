@@ -90,6 +90,7 @@ func (s *safeRemoteScreen) runPump(rawQ <-chan tcell.Event) {
 	defer close(s.pumpDone)
 	defer close(s.outQ)
 	var queue []tcell.Event
+	overflowReported := false
 	for {
 		if len(queue) == 0 {
 			select {
@@ -110,13 +111,24 @@ func (s *safeRemoteScreen) runPump(rawQ <-chan tcell.Event) {
 			if !ok {
 				return
 			}
+			if paste, ok := ev.(*tcell.EventPaste); ok && paste.Start() {
+				overflowReported = false
+			}
 			if len(queue) < maxBufferedScreenEvents || isCriticalScreenEvent(ev) {
 				queue = append(queue, ev)
+				continue
+			}
+			if _, isKey := ev.(*tcell.EventKey); isKey && !overflowReported {
+				notice := &terminal.EventInputOverflow{}
+				notice.SetEventNow()
+				queue = append(queue, notice)
+				overflowReported = true
 			}
 		case s.outQ <- queue[0]:
 			queue[0] = nil
 			queue = queue[1:]
 			if len(queue) == 0 {
+				overflowReported = false
 				if cap(queue) > 256 {
 					queue = nil
 				} else {

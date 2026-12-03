@@ -1,9 +1,10 @@
 {
   "tabSize": 4,
-  "activityIcons": "nerd",
-  "fileIcons": "expressive",
+  "activityIcons": "auto",
+  "fileIcons": "auto",
   "fontDisplay": "default",
   "insertSpaces": true,
+  "terminalScrollback": 10000,
   "theme": {
     "name": "sunbook"
   },
@@ -31,5 +32,13 @@
     }
   },
   "pluginUseGHProxy": false,
-  "plugins": {}
+  "plugins": {},
+  "ssh": {
+    "binary": "ssh",
+    "serverDownload": "auto",
+    "useControlMaster": true,
+    "connectTimeoutSec": 20,
+    "serverIdleTimeoutSec": 1800,
+    "hosts": {}
+  }
 }

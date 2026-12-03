@@ -9,6 +9,7 @@ import (
 	"time"
 
 	uv "github.com/charmbracelet/ultraviolet"
+	xvt "github.com/charmbracelet/x/vt"
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
@@ -76,19 +77,38 @@ func (a *App) layout() {
 	if zenEditor {
 		bottom = max(1, h-1)
 	}
+	if a.panelMaximized && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown") {
+		a.panelMaximized = false
+	}
 	a.panelRect = rect{}
+	a.panelHeaderRect = rect{}
+	a.panelScrollRect = rect{}
 	a.panelDivider = rect{}
 	if a.panelVisible && h >= 14 {
-		if a.panelDock == "right" && width >= 64 {
+		var outer rect
+		if a.panelMaximized {
+			ph := max(3, h-topChrome-bottomChrome-1)
+			outer = rect{start, topChrome + 1, width, ph}
+			bottom = topChrome
+		} else if a.panelDock == "right" && width >= 64 {
 			pw := max(28, min(a.panelWidth, width-31))
 			width -= pw + 1
-			a.panelRect = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
+			outer = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
 			a.panelDivider = rect{start + width, topChrome, 1, max(0, h-topChrome-bottomChrome)}
 		} else {
 			ph := max(3, min(a.panelHeight, h-9))
-			a.panelRect = rect{start, h - bottomChrome - ph, width, ph}
-			bottom = a.panelRect.Y - 1
+			outer = rect{start, h - bottomChrome - ph, width, ph}
+			bottom = outer.Y - 1
 			a.panelDivider = rect{start, bottom, width, 1}
+		}
+		a.panelHeaderRect = rect{outer.X, outer.Y - 1, outer.W, 1}
+		if a.panel == "Terminal" && outer.W > 2 {
+			// Reserve a dedicated 1-column scrollbar track outside the PTY grid so
+			// scrollbars never obscure the terminal's rightmost column or cursor.
+			a.panelRect = rect{outer.X, outer.Y, outer.W - 1, outer.H}
+			a.panelScrollRect = rect{outer.X + outer.W - 1, outer.Y, 1, outer.H}
+		} else {
+			a.panelRect = outer
 		}
 	}
 	a.editorArea = rect{start, topChrome, width, max(0, bottom-topChrome)}
@@ -159,6 +179,12 @@ func (a *App) draw() {
 		if m.FontPreview != nil {
 			m.FontPreview.Rect = rect{}
 		}
+		if m.IconPreview != nil {
+			m.IconPreview.Rect = rect{}
+		}
+		if m.ThemePreview != nil {
+			m.ThemePreview.Rect = rect{}
+		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -184,22 +210,24 @@ func (a *App) draw() {
 		}
 	}
 	start := a.editorArea.X
-	if !zenEditor {
-		a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
-		a.drawTabs(start, a.editorArea.W)
-	}
-	if a.comparing() {
-		a.drawComparison()
-	} else if a.pluginPreview() != nil {
-		a.drawPluginSplit()
-	} else {
-		a.drawBreadcrumbs()
-		a.drawEditor(0)
-		if a.split && a.rects[1].W > 0 {
-			for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
-				a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
+	if a.editorArea.H > 0 {
+		if !zenEditor {
+			a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
+			a.drawTabs(start, a.editorArea.W)
+		}
+		if a.comparing() {
+			a.drawComparison()
+		} else if a.pluginPreview() != nil {
+			a.drawPluginSplit()
+		} else {
+			a.drawBreadcrumbs()
+			a.drawEditor(0)
+			if a.split && a.rects[1].W > 0 {
+				for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
+					a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
+				}
+				a.drawEditor(1)
 			}
-			a.drawEditor(1)
 		}
 	}
 	if a.panelRect.H > 0 {
@@ -228,6 +256,23 @@ func (a *App) draw() {
 			hint = "Enter Commit staged · Ctrl+J New line · Tab Filter · Ctrl+U Clear · Esc File list"
 		case "gitFilter":
 			hint = "Type to filter changes · Enter File list · Esc Clear filter"
+		case "terminal":
+			switch {
+			case a.termFind != nil:
+				hint = "Terminal Find · Enter/⇧Enter Next/Prev · Alt+C Case · Esc Close"
+			case a.termExited:
+				codeInfo := ""
+				if a.terminalActive != nil && a.terminalActive.exitCode != 0 {
+					codeInfo = fmt.Sprintf(" (code %d)", a.terminalActive.exitCode)
+				}
+				hint = fmt.Sprintf("Shell exited%s · Enter/R Restart · Kill Close · Drag Select", codeInfo)
+			case a.terminalActive != nil && a.terminalActive.selection.Active:
+				hint = "Terminal selection · Ctrl+Shift+C / Right-click Copy · Click Clear"
+			case a.termOffset > 0 && a.term != nil:
+				hint = fmt.Sprintf("Scrollback ↑ %d/%d · Shift+PgUp/PgDn Scroll · Shift+End Bottom · Find Output", a.termOffset, terminalScrollbackLen(a.term))
+			default:
+				hint = "Terminal · F4 Editor · Ctrl+J Panel · Shift+PgUp/PgDn Scroll · Ctrl+Shift+C/V Copy/Paste · Alt+Click Path"
+			}
 		}
 		if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 			hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
@@ -254,32 +299,63 @@ func (a *App) draw() {
 		a.put(1, h-2, w-2, hint, style)
 	}
 	a.drawStatus(w, h-1)
+	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || a.termExited || a.termOffset > 0 {
+		a.setCursorStyle(tcell.CursorStyleSteadyBar)
+	}
 	a.overlays.Render(a)
 	a.screen.Show()
 }
 func (a *App) drawTree() {
 	r := a.sideRect
 	a.fill(r, a.chrome)
+	type headerAction struct{ id, label, hint string }
+	headerActions := []headerAction{
+		{"explorer.refresh", "Refresh", "Refresh Explorer"},
+		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
+	}
 	if r.W >= 24 {
-		a.drawSidebarHeader("EXPLORER", 16)
-		a.drawButton(r.X+r.W-16, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
-		a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.newFolder", "New Folder", true), "file.newFolder", "New folder in selected folder (Ctrl+Shift+N)", false)
-		a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
-		a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
-	} else {
-		a.drawSidebarHeader("EXPLORER", 12)
-		if r.W >= 20 {
-			a.drawButton(r.X+r.W-12, r.Y, a.actionLabel("file.new", "New", true), "file.new", "New file in selected folder (Ctrl+N)", false)
-			a.drawButton(r.X+r.W-8, r.Y, a.actionLabel("explorer.delete", "Delete", true), "explorer.delete", "Delete selected file (Delete in Explorer)", false)
-			a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("explorer.refresh", "Refresh", true), "explorer.refresh", "Refresh Explorer", false)
+		headerActions = append(headerActions, headerAction{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"})
+	}
+	headerActions = append(headerActions, headerAction{"file.new", "New", "New file in selected folder (Ctrl+N)"})
+	type placedHeaderAction struct {
+		x     int
+		label string
+		act   headerAction
+	}
+	var placed []placedHeaderAction
+	if r.W >= 20 {
+		right := r.X + r.W - 1
+		minLeft := r.X + 8
+		for _, act := range headerActions {
+			lbl := a.actionLabel(act.id, act.label, true)
+			btnW := text.Width(lbl, 4) + 2
+			bx := right - btnW
+			if bx < minLeft {
+				break
+			}
+			placed = append(placed, placedHeaderAction{x: bx, label: lbl, act: act})
+			right = bx - 1
 		}
+	}
+	reserved := 0
+	if len(placed) > 0 {
+		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
+	}
+	a.drawSidebarHeader("EXPLORER", reserved)
+	for i := len(placed) - 1; i >= 0; i-- {
+		p := placed[i]
+		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
 	}
 	rootStyle := a.sidebarBand(r.Y + 1)
 	if a.treePath == a.root {
 		rootStyle = a.drawFileSelection(rect{r.X, r.Y + 1, r.W, 1}, a.focus == "tree")
 	}
 	countX := a.sidebarCount(r.X+r.W-1, r.Y+1, fmt.Sprint(len(a.tree)), rootStyle)
-	a.put(r.X+1, r.Y+1, countX-r.X-2, fitLabel(filepath.Base(a.root), countX-r.X-2), styleChromeHeading(rootStyle, a.fontDisplay()))
+	rootNameX := r.X + 1
+	if countX-rootNameX >= 6 {
+		rootNameX += a.drawFileIcon(rootNameX, r.Y+1, countX-rootNameX-1, a.root, true, true, rootStyle)
+	}
+	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(filepath.Base(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
 	a.treeFilterRect = rect{r.X + 1, r.Y + 2, max(1, r.W-6), 1}
 	field := a.treeFilterRect
 	a.treeQueryOffset = a.drawSidebarInput(field, a.treeQuery, a.treeQueryCursor, "Filter files (/)", "filter")
@@ -315,16 +391,23 @@ func (a *App) drawTree() {
 			}
 		}
 		style := a.chrome
+		quiet := isQuietExplorerEntry(e.Name, e.Dir)
 		if e.Dir {
-			style = style.Foreground(a.colors.folder).Bold(true)
+			if quiet {
+				style = style.Foreground(a.colors.muted)
+			} else {
+				style = style.Foreground(a.colors.folder).Bold(true)
+			}
+		} else if quiet {
+			style = style.Foreground(a.colors.muted)
 		}
 		if idx == a.treeSelected {
 			style = a.drawFileSelection(rect{r.X, r.Y + 3 + i, r.W, 1}, a.focus == "tree" || a.focus == "filter")
 		}
 		for depth := 0; depth < e.Depth; depth++ {
-			gx := r.X + 2 + depth*2
+			gx := r.X + 1 + depth*2
 			if gx < r.X+r.W-1 {
-				a.put(gx, r.Y+3+i, 1, "│", style.Foreground(a.colors.border))
+				a.put(gx, r.Y+3+i, 1, indentGuideGlyph, style.Foreground(a.colors.border))
 			}
 		}
 		x := r.X + 1 + e.Depth*2
@@ -819,29 +902,50 @@ func matchingBrackets(s string, head int) (int, int) {
 	return -1, -1
 }
 func (a *App) drawPanel() {
-	r := a.panelRect
-	a.fill(rect{r.X, r.Y - 1, r.W, 1}, a.chrome)
+	r := a.panelHeaderRect
+	if r.W <= 0 {
+		r = rect{a.panelRect.X, a.panelRect.Y - 1, a.panelRect.W, 1}
+	}
+	a.fill(r, a.chrome)
 	right := r.X + r.W - 1
-	action := func(label, id, hint string, compact bool) bool {
+	action := func(label, id, hint string, compact bool, minLeft int) bool {
 		label = a.actionLabel(id, label, compact)
 		width := text.Width(label, 4) + 2
-		if right-width < r.X+2 {
+		if right-width < r.X+minLeft {
 			return false
 		}
 		right -= width
-		a.drawButton(right, r.Y-1, label, id, hint, false)
+		a.drawButton(right, r.Y, label, id, hint, false)
 		right--
 		return true
 	}
-	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true)
+	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true, 2)
 	if a.panel == "Terminal" && a.term != nil {
-		action("Kill", "terminal.kill", "Close the current shell session", true)
+		action("Kill", "terminal.kill", "Close the current shell session", true, 2)
 	}
 	label, hint := "Right", "Right: move panel to the right; keep the shell session"
 	if a.panelDock == "right" {
 		label, hint = "Bottom", "Bottom: move panel below the editor; keep the shell session"
 	}
-	action(label, "view.panelDock", hint, r.W < 45)
+	action(label, "view.panelDock", hint, r.W < 45, 2)
+	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
+	minLeft := 14
+	if a.panel == "Terminal" {
+		minLeft = 18
+	}
+	maxLabel, maxHint := "Maximize", "Maximize panel"
+	if a.panelMaximized {
+		maxLabel, maxHint = "Restore", "Restore panel size"
+	}
+	action(maxLabel, "view.panelMaximize", maxHint, true, minLeft)
+	if a.panel == "Terminal" && a.term != nil {
+		action("Find", "terminal.find", "Find in terminal output and scrollback", true, minLeft)
+		if a.termExited {
+			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, minLeft)
+		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
+			action("Copy", "terminal.copy", "Copy terminal selection (Ctrl+Shift+C)", true, minLeft)
+		}
+	}
 	x := r.X + 1
 	choices := []struct{ name, id string }{{"Problems", "view.problems"}, {"Terminal", "view.showTerminal"}}
 	if r.W < 60 {
@@ -868,28 +972,43 @@ func (a *App) drawPanel() {
 		if x+width > limit {
 			continue
 		}
-		x += a.drawButton(x, r.Y-1, label, v.id, "Show "+v.name, a.panel == v.name) + 1
+		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
-		if x+3 <= right {
-			x += a.drawButton(x, r.Y-1, "+", "terminal.new", "New terminal session", false) + 1
+		newTermLabel := a.actionLabel("terminal.new", "New", true)
+		if x+text.Width(newTermLabel, 4)+2 <= right {
+			x += a.drawButton(x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
-			label := fmt.Sprintf("%d · %s ▾", tab.id, filepath.Base(a.cfg.Shell))
-			if tab.exited {
-				label = fmt.Sprintf("%d · exited ▾", tab.id)
+			name := tab.displayName(a.effectiveShell())
+			alert := ""
+			if a.hasBackgroundTerminalAlert() {
+				alert = "•"
 			}
-			if text.Width(label, 4)+2 > right-x {
-				label = fmt.Sprintf("%d▾", tab.id)
-				if text.Width(label, 4)+2 > right-x {
-					label = fitLabel(fmt.Sprint(tab.id), right-x-2)
+			label := fmt.Sprintf("%d · %s%s ▾", tab.id, name, alert)
+			if tab.exited {
+				if tab.exitCode != 0 {
+					label = fmt.Sprintf("%d · exit %d%s ▾", tab.id, tab.exitCode, alert)
+				} else {
+					label = fmt.Sprintf("%d · exited%s ▾", tab.id, alert)
 				}
 			}
-			a.drawButton(x, r.Y-1, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
+			if text.Width(label, 4)+2 > right-x {
+				maxName := right - x - text.Width(fmt.Sprintf("%d · %s ▾", tab.id, alert), 4) - 2
+				if maxName >= 4 {
+					label = fmt.Sprintf("%d · %s%s ▾", tab.id, fitLabel(name, maxName), alert)
+				} else {
+					label = fmt.Sprintf("%d%s▾", tab.id, alert)
+					if text.Width(label, 4)+2 > right-x {
+						label = fitLabel(fmt.Sprint(tab.id), right-x-2)
+					}
+				}
+			}
+			a.drawButton(x, r.Y, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
 		}
 	}
 	if x == r.X+1 {
-		a.put(x, r.Y-1, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
+		a.put(x, r.Y, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
 	}
 	switch a.panel {
 	case "Terminal":
@@ -898,6 +1017,62 @@ func (a *App) drawPanel() {
 		a.drawProblems()
 	}
 }
+
+func mapTerminalCursorStyle(cs xvt.CursorStyle, blink bool) tcell.CursorStyle {
+	switch cs {
+	case xvt.CursorUnderline:
+		if blink {
+			return tcell.CursorStyleBlinkingUnderline
+		}
+		return tcell.CursorStyleSteadyUnderline
+	case xvt.CursorBar:
+		if blink {
+			return tcell.CursorStyleBlinkingBar
+		}
+		return tcell.CursorStyleSteadyBar
+	default:
+		if blink {
+			return tcell.CursorStyleBlinkingBlock
+		}
+		return tcell.CursorStyleSteadyBlock
+	}
+}
+
+func mapTerminalUnderline(ul uv.Underline) tcell.UnderlineStyle {
+	switch ul {
+	case uv.UnderlineSingle:
+		return tcell.UnderlineStyleSolid
+	case uv.UnderlineDouble:
+		return tcell.UnderlineStyleDouble
+	case uv.UnderlineCurly:
+		return tcell.UnderlineStyleCurly
+	case uv.UnderlineDotted:
+		return tcell.UnderlineStyleDotted
+	case uv.UnderlineDashed:
+		return tcell.UnderlineStyleDashed
+	default:
+		return tcell.UnderlineStyleNone
+	}
+}
+
+func sanitizeTerminalCellContent(s string) string {
+	if len(s) == 0 {
+		return " "
+	}
+	if len(s) == 1 {
+		if s[0] < 0x20 || s[0] == 0x7f {
+			return " "
+		}
+		return s
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return " "
+		}
+	}
+	return s
+}
+
 func (a *App) drawTerminal() {
 	r := a.panelRect
 	if a.term == nil {
@@ -906,43 +1081,166 @@ func (a *App) drawTerminal() {
 	}
 	_ = a.term.Resize(max(1, r.W), max(1, r.H))
 	vt := a.term.VT
-	a.termOffset = max(0, min(a.termOffset, vt.ScrollbackLen()))
+	sbLen := terminalScrollbackLen(a.term)
+	if a.term.AltScreen {
+		a.termOffset = 0
+	} else {
+		a.termOffset = max(0, min(a.termOffset, sbLen))
+	}
+	a.termScrollTop = max(0, sbLen-a.termOffset)
+
+	hasScrollbar := sbLen > 0 && !a.term.AltScreen && a.panelScrollRect.W == 1
+	contentW := r.W
+
+	tab := a.terminalActive
+	selActive := tab != nil && tab.selection.Active
+	findActive := a.termFind != nil && len(a.termFind.Matches) > 0
+	useTermPalette := a.usesTerminalPalette()
+	matchBg := mix(a.base.GetBackground(), a.colors.warning, 28)
+	activeMatchStyle := a.base.Background(a.colors.warning).Foreground(a.colors.onAccent)
+
 	for y := 0; y < r.H; y++ {
-		for x := 0; x < r.W; x++ {
-			var cellContent string
-			style := a.base
-			row := y - a.termOffset
-			cell := vt.CellAt(x, row)
-			if row < 0 {
-				cell = vt.ScrollbackCellAt(x, vt.ScrollbackLen()+row)
+		absRow := sbLen - a.termOffset + y
+		inSB := absRow < sbLen
+		scrRow := absRow - sbLen
+		for x := 0; x < contentW; x++ {
+			var cell *uv.Cell
+			if inSB {
+				cell = vt.ScrollbackCellAt(x, absRow)
+			} else {
+				cell = vt.CellAt(x, scrRow)
+			}
+			isSel := selActive && tab.selection.contains(absRow, x)
+			isMatch, isCurMatch := false, false
+			if findActive {
+				isMatch, isCurMatch = a.terminalFindHighlightAt(absRow, x)
 			}
 			if cell == nil {
+				if !isSel && !isMatch {
+					continue
+				}
+				st := a.base
+				if isCurMatch {
+					st = activeMatchStyle
+				} else if isMatch {
+					if useTermPalette {
+						st = st.Reverse(true)
+					} else {
+						st = st.Background(matchBg)
+					}
+				}
+				if isSel {
+					if useTermPalette {
+						st = st.Reverse(true)
+					} else {
+						st = st.Background(a.colors.selection)
+					}
+				}
+				a.screen.Put(r.X+x, r.Y+y, " ", st)
 				continue
 			}
 			if cell.Width == 0 {
 				continue
 			}
-			cellContent = cell.Content
-			if cellContent == "" {
-				cellContent = " "
+			content := cell.Content
+			// Fast path: screen was pre-filled with (' ', a.base), so skip unstyled empty cells.
+			if (content == "" || content == " ") &&
+				cell.Style.Fg == nil && cell.Style.Bg == nil &&
+				cell.Style.Attrs == 0 && cell.Style.Underline == 0 &&
+				cell.Link.URL == "" && !isSel && !isMatch {
+				continue
 			}
+			if cell.Style.Attrs&uv.AttrConceal != 0 {
+				content = " "
+			} else {
+				content = sanitizeTerminalCellContent(content)
+			}
+			style := a.base
 			if cell.Style.Fg != nil {
 				style = style.Foreground(tcell.FromImageColor(cell.Style.Fg))
 			}
 			if cell.Style.Bg != nil {
 				style = style.Background(tcell.FromImageColor(cell.Style.Bg))
 			}
-			style = style.Bold(cell.Style.Attrs&uv.AttrBold != 0).Italic(cell.Style.Attrs&uv.AttrItalic != 0).Reverse(cell.Style.Attrs&uv.AttrReverse != 0)
-			if cell.Style.Underline != 0 {
-				style = style.Underline(true)
+			attrs := cell.Style.Attrs
+			if attrs != 0 {
+				if attrs&uv.AttrBold != 0 {
+					style = style.Bold(true)
+				}
+				if attrs&uv.AttrFaint != 0 {
+					style = style.Dim(true)
+				}
+				if attrs&uv.AttrItalic != 0 {
+					style = style.Italic(true)
+				}
+				if attrs&(uv.AttrBlink|uv.AttrRapidBlink) != 0 {
+					style = style.Blink(true)
+				}
+				if attrs&uv.AttrReverse != 0 {
+					style = style.Reverse(true)
+				}
+				if attrs&uv.AttrStrikethrough != 0 {
+					style = style.StrikeThrough(true)
+				}
 			}
-			a.putCell(r.X+x, r.Y+y, cell.Width, cellContent, style)
-			x += max(0, cell.Width-1)
+			if ul := mapTerminalUnderline(cell.Style.Underline); ul != tcell.UnderlineStyleNone {
+				if cell.Style.UnderlineColor != nil {
+					style = style.Underline(ul, tcell.FromImageColor(cell.Style.UnderlineColor))
+				} else {
+					style = style.Underline(ul)
+				}
+			}
+			if cell.Link.URL != "" {
+				style = style.Url(cell.Link.URL)
+			}
+			if isCurMatch {
+				if useTermPalette {
+					style = style.Reverse(true).Bold(true)
+				} else {
+					style = style.Background(a.colors.warning).Foreground(a.colors.onAccent)
+				}
+			} else if isMatch {
+				if useTermPalette {
+					style = style.Reverse(true)
+				} else {
+					style = style.Background(matchBg)
+				}
+			}
+			if isSel {
+				if useTermPalette {
+					style = style.Reverse(true)
+				} else {
+					style = style.Background(a.colors.selection)
+				}
+			}
+			if cell.Width > 1 && x+cell.Width > contentW {
+				a.screen.Put(r.X+x, r.Y+y, " ", style)
+				break
+			}
+			a.screen.Put(r.X+x, r.Y+y, content, style)
+			if cell.Width > 1 {
+				x += cell.Width - 1
+			}
 		}
 	}
-	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+
+	if hasScrollbar {
+		a.drawContentScrollbar(rect{r.X, r.Y, r.W + a.panelScrollRect.W, r.H}, &a.termScrollTop, sbLen+r.H, "terminal", 0)
+	}
+	if a.termOffset > 0 && !a.term.AltScreen && a.termFind == nil && contentW >= 18 {
+		pill := fmt.Sprintf("↑ %d/%d · End", a.termOffset, sbLen)
+		pw := text.Width(pill, 4) + 2
+		if pw < contentW-1 {
+			a.drawButton(r.X+contentW-pw-1, r.Y, pill, "terminal.scrollToBottom", "Return to bottom of terminal (Shift+End)", false)
+		}
+	}
+	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+		cs, blink := vt.CursorStyle()
+		a.setCursorStyle(mapTerminalCursorStyle(cs, blink))
 		p := vt.CursorPosition()
-		a.screen.ShowCursor(r.X+p.X, r.Y+p.Y)
+		cx := max(0, min(p.X, max(0, contentW-1)))
+		cy := max(0, min(p.Y, max(0, r.H-1)))
+		a.screen.ShowCursor(r.X+cx, r.Y+cy)
 	}
 }
 
@@ -1208,15 +1506,20 @@ func (a *App) drawModal() {
 	splitPreview := a.pickerPreviewActive(m, w)
 	splitStore := a.pluginStoreSplitActive(m, w)
 	splitFont := a.fontPreviewActive(m, w, h)
-	splitModal := splitPreview || splitStore || splitFont
+	splitIcon := a.iconPreviewActive(m, w, h)
+	splitTheme := a.themePreviewActive(m, w, h)
+	splitModal := splitPreview || splitStore || splitFont || splitIcon || splitTheme
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
 	if splitModal {
 		width = max(1, min(124, w-4))
 		height = min(h-2, max(20, min(28, h-6)))
-		if splitFont {
+		if splitFont || splitIcon || splitTheme {
 			height = min(h-2, max(20, min(28, h-4)))
 		}
+	} else if m.IconPreview != nil {
+		width = max(1, min(64, w-4))
+		height = min(h-2, max(7, 5+len(m.Visible)))
 	}
 	if m.AutoHeight && !m.Compact {
 		height = 5 + min(10, len(m.Items))
@@ -1278,8 +1581,10 @@ func (a *App) drawModal() {
 		leftW := max(34, (width*leftPct)/100)
 		if splitPreview {
 			leftW = max(36, (width*42)/100)
-		} else if splitFont {
-			leftW = max(38, (width*40)/100)
+		} else if splitFont || splitIcon {
+			leftW = max(36, (width*38)/100)
+		} else if splitTheme {
+			leftW = max(38, (width*44)/100)
 		}
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
@@ -1298,6 +1603,12 @@ func (a *App) drawModal() {
 		}
 		if splitFont {
 			m.FontPreview.Rect = rightRect
+		}
+		if splitIcon {
+			m.IconPreview.Rect = rightRect
+		}
+		if splitTheme {
+			m.ThemePreview.Rect = rightRect
 		}
 	}
 	titleWidth := width - 4
@@ -1407,10 +1718,14 @@ func (a *App) drawModal() {
 				}
 			}
 			labelWidth := leftTextW
-			if it.Detail != "" {
-				detailWidth := min(leftTextW/2, text.Width(it.Detail, 4))
+			detail := it.Detail
+			if splitTheme && it.ThemePreset != "" {
+				detail = themeToneBadge(it.ThemePreset)
+			}
+			if detail != "" {
+				detailWidth := min(leftTextW/2, text.Width(detail, 4))
 				if !splitModal {
-					detailWidth = min(width/3, text.Width(it.Detail, 4))
+					detailWidth = min(width/3, text.Width(detail, 4))
 				}
 				labelWidth -= detailWidth + 2
 				detailStyle := style.Foreground(a.colors.muted)
@@ -1422,7 +1737,7 @@ func (a *App) drawModal() {
 						detailStyle = style.Foreground(a.colors.warning)
 					}
 				}
-				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(it.Detail, detailWidth), detailStyle)
+				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(detail, detailWidth), detailStyle)
 			}
 			labelX := x + 2
 			if it.Badge != "" && labelWidth >= 4 {
@@ -1455,6 +1770,19 @@ func (a *App) drawModal() {
 				a.put(labelX, contentY+i, bw, badge, a.stylePresetSpecimen(style, it.FontPreset))
 				labelX += bw + 1
 				labelWidth -= bw + 1
+			}
+			if it.IconSlot > 0 && labelWidth > it.IconSlot {
+				if it.Icon != "" {
+					iconStyle := style
+					if it.IconColor.Valid() && idx != m.Selected {
+						iconStyle = style.Foreground(it.IconColor)
+					} else if it.IconColor.Valid() {
+						iconStyle = style.Foreground(it.IconColor).Bold(true)
+					}
+					a.put(labelX, contentY+i, min(max(1, it.IconSlot-1), labelWidth), it.Icon, iconStyle)
+				}
+				labelX += it.IconSlot
+				labelWidth -= it.IconSlot
 			}
 			if m.Open != nil {
 				n := a.drawFileIcon(labelX, contentY+i, labelWidth, it.Path, it.Dir, false, style)
@@ -1505,6 +1833,10 @@ func (a *App) drawModal() {
 		a.drawPickerPreview(m, m.Preview.Rect)
 	} else if splitFont {
 		a.drawFontDisplayPreview(m, m.FontPreview.Rect)
+	} else if splitIcon {
+		a.drawIconPreview(m, m.IconPreview.Rect)
+	} else if splitTheme {
+		a.drawThemePreview(m, m.ThemePreview.Rect)
 	}
 	if splitStore {
 		a.drawPluginStorePreview(m, m.Store.DetailRect)

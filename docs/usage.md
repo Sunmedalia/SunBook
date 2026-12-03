@@ -8,9 +8,10 @@ macOS and Linux. 中文、Emoji 与组合字符按字素编辑，支持鼠标和
 
 ```sh
 go build -o sunbook ./cmd/sunbook
-./sunbook .                 # workspace
-./sunbook path/to/file.go    # file, with its parent as the workspace
-./sunbook --doctor          # external dependency report; no TUI required
+./sunbook .                              # workspace
+./sunbook path/to/file.go                # file, with its parent as the workspace
+./sunbook --remote ssh://devbox/srv/app  # Remote-SSH workspace (auto-deploys server)
+./sunbook --doctor                       # external dependency report; no TUI required
 ```
 
 Requires Go 1.26.2 or newer to build. Optional: `go install ./cmd/sunbook` to put
@@ -19,12 +20,17 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 
 ## Editor
 
-- VS Code style activity bar with compact folder, magnifier, branch, and plugin icons
-  for Explorer, Search, and Source Control. Icons highlight on hover and
-  selection; hover shows the panel name and shortcut. The default icons use
-  Nerd Font glyphs; choose a Nerd Font in your terminal (such as Maple Mono NF),
-  or set `"activityIcons": "unicode"` for ordinary character icons. This setting
-  applies to toolbar and panel action icons too.
+- VS Code style activity bar with compact Explorer, Search, Source Control, and
+  Plugins icons. Icons highlight on hover and selection; hover shows the panel
+  name and shortcut. Both `activityIcons` and `fileIcons` default to `"auto"` so
+  SunBook adapts to your terminal without missing-glyph tofu boxes: terminals
+  with built-in Nerd Font symbols (Ghostty, WezTerm, Warp, Rio) automatically use
+  Nerd Font, standard macOS/Windows terminals fall back to BMP Unicode buttons
+  and pure width-2 Expressive file icons, SSH/generic Linux falls back to Classic
+  + Unicode, and minimal consoles (`TERM=linux`/`dumb`) use Classic + 7-bit ASCII.
+  Override via `SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii`, inspect with
+  `sunbook --doctor`, or switch interactively in **Settings** with a live
+  side-by-side preview and terminal glyph check.
   The bottom-left **Settings** gear opens theme, file icons, button/sidebar icons,
   plugin settings, word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
   Each opens a persistent left sidebar; clicking the active activity hides it.
@@ -69,11 +75,18 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   dialogs, and a compact status bar. Long file tabs keep their close button
   visible. The configured background, foreground, and accent also shape the
   surrounding surfaces and selection colors.
-- Six color themes: SunBook, Tokyo Night, Dracula, Nord, Gruvbox Dark, and
-  GitHub Light, plus **Auto** and **Terminal Default** modes.
+- Eighteen built-in color themes (12 dark: SunBook, Tokyo Night, Dracula, Nord,
+  Gruvbox Dark, Catppuccin Mocha, One Dark, Monokai, Rosé Pine, Solarized Dark,
+  GitHub Dark, Evergarden; 6 light: GitHub Light, Catppuccin Latte, Tokyo Night
+  Day, Gruvbox Light, Rosé Pine Dawn, Solarized Light), plus **Auto** and
+  **Terminal Default** modes.
   Open the bottom-left **Settings → Theme…**; the first Settings row shows
   the current theme. **Preferences: Color Theme…** in F1 or Ctrl+K then Ctrl+T
-  in the editor also opens the picker. It shows palette swatches and supports filtering.
+  in the editor also opens the picker. It shows palette swatches, supports
+  filtering by name or tone (`dark` / `light`), and on wide terminals renders a
+  live side-by-side preview of the highlighted theme's palette, workbench tabs,
+  syntax highlighting, and Git diff styles (`Ctrl+↑/↓` or wheel scrolls the
+  preview pane).
   Selecting a theme updates the workbench and syntax colors immediately and
   remembers it in your active config file, including a custom `--config` path.
 - Six font display presets (**Standard**, **Editorial Italic**, **Crisp Upright**,
@@ -95,18 +108,19 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   Normal expanded folders are restored when the filter is cleared. With
   ripgrep installed, filtering respects ignore rules; the fallback skips
   `.git`, `node_modules`, and `vendor` and lists up to 20,000 files.
-- File type icons appear in Explorer, Open / Quick Open, editor tabs, Search,
-  and Git file lists. Folders show separate open/closed marks; source files,
-  documents, settings, images, and archives have distinct colors and symbols.
-  **Expressive** is the default: Python 🐍, Rust 🦀, Go 🐹, Java ☕, Ruby 💎,
-  PHP 🐘, Docker 🐳, and distinct symbols for other source and file types.
-  JSX, TSX and TypeScript declarations keep distinct marks. Project files such
-  as Cargo.toml, pyproject.toml, package.json, lockfiles and README also have
-  specific icons. Matching is case-insensitive. **Classic** keeps the original
-  text marks (`Go`, `Py`, `Rs`, `JS`, `C++`, etc.) and original folder icons.
-  Choose either under **Settings → File Icons…**; switching applies across
-  every file surface and persists to the active configuration. Emoji appearance
-  depends on the terminal; Classic needs no emoji or patched-font support.
+- File and semantic folder icons appear in Explorer, Open / Quick Open, editor
+  tabs, Search, and Git file lists with fixed-width icon columns so filenames
+  align vertically. Common semantic directories (`.git`, `src`/`internal`/`pkg`,
+  `docs`, `tests`, `.config`, `scripts`, `assets`, `plugins`, `node_modules`,
+  `dist`/`build`, hidden folders) show distinct open/closed marks and colors, and
+  quiet entries (dotfiles, dependencies, build output) subtly recede.
+  **Auto** selects the safest theme for your terminal; **Nerd Font** uses
+  high-compatibility BMP Devicons/Seti/FontAwesome glyphs; **Expressive** uses
+  pure width-2 native Emoji with no `U+FE0F` width ambiguity; **Classic** uses
+  universal text marks (`Go`, `Py`, `Rs`, `JS`, `C++`, etc.) and crisp geometric
+  folders (`■`/`□`) with zero Nerd Font or Emoji requirements. Choose any mode
+  under **Settings → File Icons…** with a live split-pane preview; switching
+  applies immediately and persists to the active configuration.
 - Single-click a file in Explorer or a Search result to preview it in an italic
   tab. Selecting another file reuses that preview tab. Double-click the file or
   its tab to keep it open; editing, saving, or dragging the tab also keeps it.
@@ -175,32 +189,36 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | Esc | Dismiss popup or reduce to one cursor |
 | Ctrl+Q | Exit dialog: Keep in background, Quit completely, or Cancel |
 
-In the shell, ordinary keys including Ctrl+C go to the child process. F1, F4,
-and F6 remain editor focus controls; sidebar shortcuts also work with shell
-focus. Ctrl+J toggles the bottom panel even with shell
-focus. Click **Hide** in the panel header to hide it and keep the shell running.
-Click **Right** in the panel header to dock it on the right, and **Bottom** to
-return it below the editor. Drag the divider to resize its width or height.
-The panel uses an X icon to hide and a trash icon to end the shell; hover
-shows the action before clicking. Position, size, output, and the shell session
-survive switching and hiding.
-Narrow windows temporarily use the bottom layout and restore the right dock
-when there is enough room. The command palette also includes **View: Toggle
-Panel Position (Bottom / Right)**.
-Click **Terminal +** to create an independent shell. Click the session number/name
-to open a dropdown directly below the button; click a session, or use arrows and
-Enter to switch. Esc or an outside click dismisses the list. Long lists scroll,
-and each session keeps its environment, output, and scroll position.
-Inactive shells continue running. The command palette also offers New Terminal,
-Switch Session, Next Session, and Previous Session. Click **Kill** to close only
-the current session and switch to another; closing the last one hides the panel.
-F4 switches focus
-between the visible shell and the editor, and opens a hidden terminal again.
-Opening a terminal tab is lazy: it does not execute
-a shell on editor startup. After the shell exits, F4 starts a fresh session.
-Exited sessions retain their output until closed. Help contains the terminal
-shortcuts; the panel header shows session controls. Closing SunBook or switching
-workspaces closes all terminal sessions.
+In the shell, ordinary keys including Ctrl+C and modified keys (such as
+Ctrl+Left/Right, Shift+Enter under Kitty/modifyOtherKeys TUIs, and Ctrl+Delete)
+go to the child process. F1, F4, and F6 remain editor focus controls; sidebar
+shortcuts and Ctrl+J also work with shell focus.
+Click **Hide** in the panel header to hide it and keep all shells running.
+Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
+the panel over the editor area and restore it again. Drag the divider to resize
+its width or height.
+Click **Terminal +** to create an independent shell (or use **Terminal: New
+Terminal in Current File Folder** from F1). Click the session switcher to open
+a dropdown displaying live titles, detected AI agents, working folders, and
+background bell/activity markers; use arrows + Enter to switch, `d`/`Delete` or
+`×` to kill a session, `F2`/`r` to rename, and `n` to open a new one.
+Scrollback supports a draggable one-column scrollbar, mouse wheel, and
+Shift+PgUp/PgDn/Home/End; while reading history, incoming output keeps the
+current lines pinned and a top-right badge jumps back to the bottom. In
+alternate-screen apps (such as `less` or `man`), the mouse wheel translates to
+Up/Down scrolling without leaking main scrollback.
+Drag, double-click (word), or triple-click (line) to select terminal text (hold
+Shift to bypass child mouse reporting), then copy with Ctrl+Shift+C or
+right-click; paste with Ctrl+Shift+V or right-click. Use the header **Find**
+button (**Terminal: Find in Output…**) to search screen and scrollback output,
+and Alt+Click / Ctrl+Click a `file:line:col` path in terminal output to open it
+directly in the editor.
+Exited sessions retain their output and exit status for inspection and copying;
+press Enter or `r` (or click **Restart**) to restart in-place keeping the same
+tab slot, name, and working directory, or click **Kill** to close.
+Optional `config.json` keys: `"terminalScrollback"` (`500`–`100000`, default
+`10000`) and `"shellArgs"` (for example `["-l"]`). Closing SunBook or switching
+workspaces closes all terminal sessions cleanly.
 
 Traditional terminals cannot distinguish some combinations (for example,
 Ctrl+H and Backspace, or Ctrl+Space and NUL), and may reserve Cmd/Alt shortcuts.
@@ -353,9 +371,12 @@ keys are `go`, `python`, and `typescript`. Keybindings map lowercase key names
 to command IDs; set an ID to `""` to disable a binding. The modifier order is
 `ctrl+alt+shift+key`; chords use a space, such as `ctrl+k ctrl+o`.
 
-Set a theme with `"theme": {"name": "nord"}`. Available names are `sunbook`,
-`tokyo-night`, `dracula`, `nord`, `gruvbox-dark`, `github-light`, `auto`, and
-`terminal-default`. Auto queries the host terminal's default foreground/background
+Set a theme with `"theme": {"name": "nord"}`. Available dark names are `sunbook`,
+`tokyo-night`, `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `one-dark`,
+`monokai`, `rose-pine`, `solarized-dark`, `github-dark`, and `evergarden`;
+available light names are `github-light`, `catppuccin-latte`, `tokyo-night-day`,
+`gruvbox-light`, `rose-pine-dawn`, and `solarized-light`; adaptive terminal modes
+are `auto` and `terminal-default`. Auto queries the host terminal's default foreground/background
 with OSC 10/11 and selects matching light/dark syntax colors. It rechecks on focus
 and every two seconds. Unsupported terminals fall back to `COLORFGBG`, then
 terminal defaults. Terminal Default leaves every workbench background unset,
@@ -366,9 +387,12 @@ override a preset's `background`, `foreground`, `accent`, or `syntax` fields;
 existing configs with just custom colors continue to work. Picking a theme in
 the UI replaces those theme overrides and preserves other config settings.
 
-`fileIcons` accepts `expressive` (default mascots/type icons) or `classic`
-(original text icons). `activityIcons` accepts `nerd` (default) or `unicode`
-for toolbar/panel and activity icons. `fontDisplay` accepts `default` (Standard),
+`fileIcons` accepts `auto` (default terminal-aware selection), `nerd` (BMP Nerd
+Font Devicons/Seti + semantic folders), `expressive` (pure width-2 native Emoji),
+or `classic` (universal text + geometric folders). `activityIcons` accepts
+`auto` (default), `nerd`, `unicode` (standard BMP symbols), or `ascii` (7-bit
+safe) for toolbar, activity bar, panel, and status bar controls. `fontDisplay`
+accepts `default` (Standard),
 `editorial` (Editorial Italic), `crisp` (Crisp Upright), `minimal` (Quiet Minimal),
 `contrast` (High Contrast), or `reading` (Soft Reading) to configure terminal
 typographic presentation across syntax highlighting, workbench chrome, gutters,

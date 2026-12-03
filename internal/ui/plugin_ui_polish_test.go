@@ -104,7 +104,7 @@ func TestPluginSidebarManagementControlsFilterAndDrawer(t *testing.T) {
 	a.pluginSelected = 0
 
 	// Verify layout, button bounds, and terminal-default safety across sizes, themes, and icon modes.
-	for _, iconMode := range []string{"nerd", "unicode"} {
+	for _, iconMode := range []string{"auto", "nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = iconMode
 		for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
 			preset, ok := config.FindTheme(themeName)

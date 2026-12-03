@@ -95,7 +95,7 @@ func TestNewFolderUsesClickedDirectoryAndSelectsCreatedFolder(t *testing.T) {
 	clickExplorerPath(t, a, parent)
 
 	// Verify Explorer header New File / New Folder buttons do not overlap in either icon mode.
-	for _, mode := range []string{"nerd", "unicode"} {
+	for _, mode := range []string{"auto", "nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = mode
 		a.draw()
 		var newFileBtn, newFolderBtn, deleteBtn button

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,13 +20,109 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/daemon"
 	"sunbook/internal/plugin"
+	"sunbook/internal/remote/askpass"
+	"sunbook/internal/remote/server"
+	"sunbook/internal/remote/sshcfg"
 	"sunbook/internal/terminal"
 	"sunbook/internal/ui"
 )
 
-var version = "0.4.0"
+var (
+	version = "0.4.0"
+	buildID = "dev"
+)
+
+func computeBuildInfo() ui.BuildInfo {
+	if buildID == "release" {
+		return ui.BuildInfo{
+			Version:        version,
+			RawBuildID:     buildID,
+			ServerBuildID:  version,
+			ReleaseVersion: version,
+		}
+	}
+	id := buildID
+	if id == "" || id == "dev" {
+		suffix := ""
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			var rev string
+			var dirty bool
+			for _, s := range bi.Settings {
+				switch s.Key {
+				case "vcs.revision":
+					if len(s.Value) >= 8 {
+						rev = s.Value[:8]
+					} else {
+						rev = s.Value
+					}
+				case "vcs.modified":
+					dirty = s.Value == "true"
+				}
+			}
+			if rev != "" {
+				suffix = rev
+				if dirty {
+					suffix += "-dirty"
+				}
+			}
+		}
+		if suffix == "" || strings.HasSuffix(suffix, "-dirty") {
+			// Compute a fast, content-derived fingerprint (size + head/tail chunks)
+			// that stays identical after uploading the binary to a remote host.
+			if short := fastBinaryFingerprint(); short != "" {
+				if suffix == "" {
+					suffix = short
+				} else {
+					suffix = strings.TrimSuffix(suffix, "-dirty") + "-" + short
+				}
+			}
+		}
+		if suffix != "" {
+			id = "dev-" + suffix
+		} else {
+			id = "dev"
+		}
+	}
+	return ui.BuildInfo{
+		Version:       version,
+		RawBuildID:    id,
+		ServerBuildID: version + "-" + id,
+	}
+}
+
+func fastBinaryFingerprint() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s:%d:", version, st.Size())
+	buf := make([]byte, 64*1024)
+	if n, err := f.ReadAt(buf, 0); n > 0 && (err == nil || err.Error() == "EOF") {
+		_, _ = h.Write(buf[:n])
+	}
+	if st.Size() > int64(len(buf)) {
+		if n, err := f.ReadAt(buf, st.Size()-int64(len(buf))); n > 0 && (err == nil || err.Error() == "EOF") {
+			_, _ = h.Write(buf[:n])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:4])
+}
 
 func main() {
+	// Early SSH_ASKPASS helper dispatch: must execute before flag.Parse or TTY init.
+	if askpass.IsHelperProcess() {
+		os.Exit(askpass.RunHelper(os.Args[1:]))
+	}
 	if len(os.Args) >= 3 && os.Args[1] == daemon.SpawnHelperArg {
 		if err := daemon.RunSpawnHelper(os.Args[2:]); err != nil {
 			os.Exit(1)
@@ -54,6 +153,17 @@ func run() (int, error) {
 	killAllDaemons := flag.Bool("kill-all-daemons", false, "stop all running background daemons")
 	force := flag.Bool("force", false, "force stop background daemon(s) even when buffers have unsaved changes")
 	showVersion := flag.Bool("version", false, "print version")
+	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
+
+	// Remote headless server flags (invoked automatically by Remote-SSH bootstrap).
+	serverMode := flag.Bool("server", false, "run headless remote SunBook server daemon")
+	serverAttach := flag.Bool("server-attach", false, "bridge stdin/stdout to a running remote SunBook server socket")
+	serverPing := flag.Bool("server-ping", false, "check health of a running remote SunBook server socket")
+	serverIDFlag := flag.Bool("server-id", false, "print server protocol compatibility build ID")
+	serverSocket := flag.String("socket", "", "Unix socket path for --server / --server-attach / --server-ping")
+	serverTokenFile := flag.String("token-file", "", "token file path for --server")
+	serverPIDFile := flag.String("pid-file", "", "PID file path for --server")
+	serverIdleTimeout := flag.Duration("idle-timeout", 30*time.Minute, "idle shutdown duration for --server")
 
 	// Internal flags used when launching the detached daemon server process.
 	daemonServe := flag.Bool("daemon-serve", false, "")
@@ -63,7 +173,7 @@ func run() (int, error) {
 	daemonReadyFD := flag.Int("daemon-ready-fd", -1, "")
 
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: sunbook [options] [file|directory]")
+		fmt.Fprintln(os.Stderr, "Usage: sunbook [options] [file|directory|ssh://[user@]host[:port][/path]]")
 		flag.VisitAll(func(f *flag.Flag) {
 			if strings.HasPrefix(f.Name, "daemon-") {
 				return
@@ -87,12 +197,36 @@ func run() (int, error) {
 	}
 	flag.Parse()
 
+	binfo := computeBuildInfo()
+	ui.SetBuildInfo(binfo)
+
 	if *showVersion {
 		fmt.Println("SunBook", version)
 		return 0, nil
 	}
+	if *serverIDFlag {
+		fmt.Println(binfo.ServerBuildID)
+		return 0, nil
+	}
+	if *serverMode {
+		return 0, server.Run(server.Options{
+			SocketPath:  *serverSocket,
+			TokenFile:   *serverTokenFile,
+			PIDFile:     *serverPIDFile,
+			Version:     binfo.Version,
+			BuildID:     binfo.ServerBuildID,
+			IdleTimeout: *serverIdleTimeout,
+		})
+	}
+	if *serverAttach {
+		return 0, server.Attach(*serverSocket)
+	}
+	if *serverPing {
+		return 0, server.Ping(*serverSocket)
+	}
+
 	if flag.NArg() > 1 {
-		err := fmt.Errorf("expected at most one file or directory")
+		err := fmt.Errorf("expected at most one file, directory, or ssh:// target")
 		if *daemonServe {
 			daemon.SignalReady(*daemonReadyFD, err)
 		}
@@ -141,13 +275,31 @@ func run() (int, error) {
 		return 0, nil
 	}
 
-	if *noDaemon || *noSession || !daemon.Supported() {
-		return 0, runStandalone(cfg, flag.Arg(0))
+	rawRemote := strings.TrimSpace(*remoteSpec)
+	posArg := flag.Arg(0)
+	if rawRemote == "" && strings.HasPrefix(posArg, "ssh://") {
+		rawRemote = posArg
+		posArg = ""
 	}
-	return runWithDaemon(cfgPath, flag.Arg(0))
+	var remoteTarget *sshcfg.Target
+	if rawRemote != "" {
+		t, err := sshcfg.ParseTarget(rawRemote)
+		if err != nil {
+			return 1, err
+		}
+		if posArg != "" && t.Path == "" {
+			t.Path = posArg
+		}
+		remoteTarget = &t
+	}
+
+	if remoteTarget != nil || *noDaemon || *noSession || !daemon.Supported() {
+		return 0, runStandalone(cfg, posArg, remoteTarget)
+	}
+	return runWithDaemon(cfgPath, posArg)
 }
 
-func runStandalone(cfg config.Config, target string) error {
+func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target) error {
 	tty, err := tcell.NewDevTty()
 	if err != nil {
 		return err
@@ -164,7 +316,13 @@ func runStandalone(cfg config.Config, target string) error {
 	}
 	defer screen.Fini()
 	colorTTY.RequestColors()
-	app, err := ui.New(screen, cfg, target)
+
+	var app *ui.App
+	if remoteTarget != nil {
+		app, err = ui.NewRemote(screen, cfg, *remoteTarget)
+	} else {
+		app, err = ui.New(screen, cfg, target)
+	}
 	if err != nil {
 		return err
 	}

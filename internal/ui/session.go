@@ -66,13 +66,15 @@ func (a *App) saveSession() error {
 	if !a.sessionEnabled() {
 		return nil
 	}
-	path := sessionFilePath(a.cfg.FilePath, a.root)
+	ws := a.workspace()
+	sessionKey := ws.SessionKey(a.root)
+	path := sessionFilePath(a.cfg.FilePath, sessionKey)
 	if path == "" {
 		return nil
 	}
 	sess := workspaceSession{
 		Version:     workspaceSessionVersion,
-		Root:        filepath.Clean(a.root),
+		Root:        sessionKey,
 		Split:       a.split,
 		SplitRatio:  a.splitRatio,
 		ActiveGroup: a.active,
@@ -81,8 +83,8 @@ func (a *App) saveSession() error {
 		if d.Path == "" {
 			continue
 		}
-		st, err := os.Stat(d.Path)
-		if err != nil || !st.Mode().IsRegular() {
+		st, err := ws.Stat(a.ctx, d.Path)
+		if err != nil || !st.IsRegular {
 			continue
 		}
 		tab := sessionTab{Path: d.Path}
@@ -131,7 +133,9 @@ func (a *App) restoreSession() bool {
 	if !a.sessionEnabled() {
 		return false
 	}
-	path := sessionFilePath(a.cfg.FilePath, a.root)
+	ws := a.workspace()
+	sessionKey := ws.SessionKey(a.root)
+	path := sessionFilePath(a.cfg.FilePath, sessionKey)
 	if path == "" {
 		return false
 	}
@@ -143,7 +147,7 @@ func (a *App) restoreSession() bool {
 	if err := json.Unmarshal(raw, &sess); err != nil {
 		return false
 	}
-	if sess.Version != workspaceSessionVersion || filepath.Clean(sess.Root) != filepath.Clean(a.root) || len(sess.Tabs) == 0 {
+	if sess.Version != workspaceSessionVersion || (sess.Root != sessionKey && filepath.Clean(sess.Root) != filepath.Clean(sessionKey)) || len(sess.Tabs) == 0 {
 		return false
 	}
 	opened := map[string]*editor.Document{}
@@ -151,8 +155,8 @@ func (a *App) restoreSession() bool {
 		if tab.Path == "" || opened[tab.Path] != nil {
 			continue
 		}
-		st, err := os.Stat(tab.Path)
-		if err != nil || !st.Mode().IsRegular() {
+		st, err := ws.Stat(a.ctx, tab.Path)
+		if err != nil || !st.IsRegular {
 			continue
 		}
 		if err := a.open(tab.Path); err != nil {

@@ -33,6 +33,16 @@ class ScreenTests(unittest.TestCase):
         screen.feed(b"old\x1b[2J\x1b]0;ignore\x07\x1b[1;1Habc\x08X\x1b[?2026l")
         self.assertEqual(screen.text, "abX")
 
+    def test_sgr_background_tracking_and_reset(self):
+        screen = Screen()
+        screen.feed(b"\x1b[1;1H\x1b[38;2;212;222;234;48;2;22;30;43mA\x1b[m B\x1b[34mC\x1b[48;2;18;18;18mD\x1b[49mE\x1b[?2026l")
+        self.assertEqual(screen.bgs[(0, 0)], ("rgb", 22, 30, 43))
+        self.assertIsNone(screen.bgs[(0, 1)])
+        self.assertIsNone(screen.bgs[(0, 2)])
+        self.assertIsNone(screen.bgs[(0, 3)])
+        self.assertEqual(screen.bgs[(0, 4)], ("rgb", 18, 18, 18))
+        self.assertIsNone(screen.bgs[(0, 5)])
+
 
 if __name__ == "__main__":
     unittest.main()

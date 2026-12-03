@@ -1138,12 +1138,14 @@ func (a *App) drawPlugins() {
 		if w := a.drawFittedButton(x, curY, maxRight, "plugins.install", "Local", "Local", "Install a local plugin folder (i)", false); w > 0 {
 			x += w + 1
 		}
-		if ready > 0 && x+3 <= maxRight {
+		if ready > 0 {
 			runLabel := a.actionLabel("plugins.run", "Cmds", true)
 			if x+text.Width(a.actionLabel("plugins.run", "Cmds", false), 4)+2 <= maxRight {
 				runLabel = a.actionLabel("plugins.run", "Cmds", false)
 			}
-			a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", a.modal != nil && a.modal.Title == "Plugin Commands")
+			if x+text.Width(runLabel, 4)+2 <= maxRight {
+				a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", a.modal != nil && a.modal.Title == "Plugin Commands")
+			}
 		}
 		curY++
 	}
@@ -1195,14 +1197,14 @@ func (a *App) drawPlugins() {
 					x += w + 1
 				}
 			}
-			if x+3 <= maxRight {
-				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
+			if lbl := a.actionLabel("plugins.selectedToggle", "Disable", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				x += a.drawButton(x, curY, lbl, "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
 			}
-			if x+3 <= maxRight {
-				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedRestart", "Restart", true), "plugins.selectedRestart", "Restart "+name+" (R)", false) + 1
+			if lbl := a.actionLabel("plugins.selectedRestart", "Restart", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				x += a.drawButton(x, curY, lbl, "plugins.selectedRestart", "Restart "+name+" (R)", false) + 1
 			}
-			if x+3 <= maxRight {
-				a.drawButton(x, curY, a.actionLabel("plugins.selectedDetails", "More", true), "plugins.selectedDetails", "All actions & logs (Enter)", false)
+			if lbl := a.actionLabel("plugins.selectedDetails", "More", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				a.drawButton(x, curY, lbl, "plugins.selectedDetails", "All actions & logs (Enter)", false)
 			}
 		case plugin.Disabled, plugin.Review:
 			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedToggle", "Enable", "Enable", "Review permissions and enable "+name+" (e)", false); w > 0 {
@@ -1213,21 +1215,21 @@ func (a *App) drawPlugins() {
 					x += w + 1
 				}
 			}
-			if x+3 <= maxRight {
-				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedLogs", "Logs", true), "plugins.selectedLogs", "Health and logs (l)", false) + 1
+			if lbl := a.actionLabel("plugins.selectedLogs", "Logs", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				x += a.drawButton(x, curY, lbl, "plugins.selectedLogs", "Health and logs (l)", false) + 1
 			}
-			if x+3 <= maxRight {
-				a.drawButton(x, curY, a.actionLabel("plugins.selectedRemove", "Remove", true), "plugins.selectedRemove", "Remove local plugin files (d)", false)
+			if lbl := a.actionLabel("plugins.selectedRemove", "Remove", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				a.drawButton(x, curY, lbl, "plugins.selectedRemove", "Remove local plugin files (d)", false)
 			}
 		case plugin.Quarantined, plugin.Starting, plugin.Restarting:
 			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRestart", "Restart", "Restart", "Restart "+name+" and reset retry circuit (R)", false); w > 0 {
 				x += w + 1
 			}
-			if x+3 <= maxRight {
-				x += a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
+			if lbl := a.actionLabel("plugins.selectedToggle", "Disable", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				x += a.drawButton(x, curY, lbl, "plugins.selectedToggle", "Disable "+name+" (e)", false) + 1
 			}
-			if x+3 <= maxRight {
-				a.drawButton(x, curY, a.actionLabel("plugins.selectedLogs", "Logs", true), "plugins.selectedLogs", "Health and logs (l)", false)
+			if lbl := a.actionLabel("plugins.selectedLogs", "Logs", true); x+text.Width(lbl, 4)+2 <= maxRight {
+				a.drawButton(x, curY, lbl, "plugins.selectedLogs", "Health and logs (l)", false)
 			}
 		default: // Invalid
 			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedLogs", "Logs", "Logs", "Inspect manifest error (l)", false); w > 0 {
@@ -1236,8 +1238,8 @@ func (a *App) drawPlugins() {
 			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRemove", "Remove", "Del", "Remove broken plugin files (d)", false); w > 0 {
 				x += w + 1
 			}
-			if a.cfg.Plugins[sel.Entry.Manifest.ID].Enabled && x+3 <= maxRight {
-				a.drawButton(x, curY, a.actionLabel("plugins.selectedToggle", "Disable", true), "plugins.selectedToggle", "Disable configured plugin (e)", false)
+			if lbl := a.actionLabel("plugins.selectedToggle", "Disable", true); a.cfg.Plugins[sel.Entry.Manifest.ID].Enabled && x+text.Width(lbl, 4)+2 <= maxRight {
+				a.drawButton(x, curY, lbl, "plugins.selectedToggle", "Disable configured plugin (e)", false)
 			}
 		}
 		curY++

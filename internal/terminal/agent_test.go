@@ -189,6 +189,10 @@ func TestParseLinuxStatPGRP(t *testing.T) {
 	if !ok || ppid != 1000 || pgrp != 4300 {
 		t.Fatalf("parseLinuxStatPGRP = (%d, %d, %v), want (1000, 4300, true)", ppid, pgrp, ok)
 	}
+	ppid, pgrp, sid, ok := parseLinuxStatIDs([]byte("4321 (my (weird) proc) S 1000 4300 1000 34816 4300"))
+	if !ok || ppid != 1000 || pgrp != 4300 || sid != 1000 {
+		t.Fatalf("parseLinuxStatIDs = (%d, %d, %d, %v), want (1000, 4300, 1000, true)", ppid, pgrp, sid, ok)
+	}
 	if _, _, ok := parseLinuxStatPGRP([]byte("malformed")); ok {
 		t.Fatal("expected malformed stat to fail")
 	}

@@ -6,8 +6,54 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 )
+
+func ValidFileIconMode(mode string) bool {
+	switch mode {
+	case "auto", "nerd", "expressive", "classic":
+		return true
+	}
+	return false
+}
+
+func ValidActivityIconMode(mode string) bool {
+	switch mode {
+	case "auto", "nerd", "unicode", "ascii":
+		return true
+	}
+	return false
+}
+
+func ResolveFileIcons(mode string, caps terminal.IconCapabilities) string {
+	if caps.ExplicitOverride && (caps.FileIcons == "nerd" || caps.FileIcons == "expressive" || caps.FileIcons == "classic") {
+		return caps.FileIcons
+	}
+	switch mode {
+	case "nerd", "expressive", "classic":
+		return mode
+	}
+	if caps.FileIcons == "nerd" || caps.FileIcons == "expressive" || caps.FileIcons == "classic" {
+		return caps.FileIcons
+	}
+	return "classic"
+}
+
+func ResolveActivityIcons(mode string, caps terminal.IconCapabilities) string {
+	if caps.ExplicitOverride && (caps.ActivityIcons == "nerd" || caps.ActivityIcons == "unicode" || caps.ActivityIcons == "ascii") {
+		return caps.ActivityIcons
+	}
+	switch mode {
+	case "nerd", "unicode", "ascii":
+		return mode
+	}
+	if caps.ActivityIcons == "nerd" || caps.ActivityIcons == "unicode" || caps.ActivityIcons == "ascii" {
+		return caps.ActivityIcons
+	}
+	return "unicode"
+}
 
 type Server struct {
 	Command               string         `json:"command"`
@@ -23,25 +69,28 @@ type Theme struct {
 	Syntax     string `json:"syntax,omitempty"`
 }
 type Config struct {
-	PluginUseGHProxy bool                         `json:"pluginUseGHProxy,omitempty"`
-	PluginCatalogURL string                       `json:"pluginCatalogURL,omitempty"`
-	Plugins          map[string]plugin.Preference `json:"plugins,omitempty"`
-	PluginSettings   map[string]map[string]any    `json:"-"`
-	FilePath         string                       `json:"-"`
-	ActivityIcons    string                       `json:"activityIcons"`
-	FileIcons        string                       `json:"fileIcons"`
-	FontDisplay      string                       `json:"fontDisplay,omitempty"`
-	WordWrap         string                       `json:"wordWrap,omitempty"`
-	AutoPairs        bool                         `json:"autoPairs"`
-	RestoreSession   bool                         `json:"restoreSession"`
-	TrustedFolders   []string                     `json:"trustedFolders,omitempty"`
-	TabSize          int                          `json:"tabSize"`
-	InsertSpaces     bool                         `json:"insertSpaces"`
-	Shell            string                       `json:"shell"`
-	PythonPath       string                       `json:"pythonPath"`
-	Theme            Theme                        `json:"theme"`
-	Keybindings      map[string]string            `json:"keybindings"`
-	Servers          map[string]Server            `json:"servers"`
+	PluginUseGHProxy   bool                         `json:"pluginUseGHProxy,omitempty"`
+	PluginCatalogURL   string                       `json:"pluginCatalogURL,omitempty"`
+	Plugins            map[string]plugin.Preference `json:"plugins,omitempty"`
+	PluginSettings     map[string]map[string]any    `json:"-"`
+	FilePath           string                       `json:"-"`
+	ActivityIcons      string                       `json:"activityIcons"`
+	FileIcons          string                       `json:"fileIcons"`
+	FontDisplay        string                       `json:"fontDisplay,omitempty"`
+	WordWrap           string                       `json:"wordWrap,omitempty"`
+	AutoPairs          bool                         `json:"autoPairs"`
+	RestoreSession     bool                         `json:"restoreSession"`
+	TrustedFolders     []string                     `json:"trustedFolders,omitempty"`
+	TabSize            int                          `json:"tabSize"`
+	InsertSpaces       bool                         `json:"insertSpaces"`
+	Shell              string                       `json:"shell"`
+	ShellArgs          []string                     `json:"shellArgs,omitempty"`
+	TerminalScrollback int                          `json:"terminalScrollback,omitempty"`
+	PythonPath         string                       `json:"pythonPath"`
+	Theme              Theme                        `json:"theme"`
+	Keybindings        map[string]string            `json:"keybindings"`
+	Servers            map[string]Server            `json:"servers"`
+	SSH                SSHConfig                    `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -49,9 +98,9 @@ func Default() Config {
 	if sh == "" {
 		sh = "/bin/sh"
 	}
-	return Config{ActivityIcons: "nerd", FileIcons: "expressive", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
+	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}}
+	}, SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -113,11 +162,11 @@ func Load(path string) (Config, error) {
 		}
 		c.Servers[key] = server
 	}
-	if c.ActivityIcons != "nerd" && c.ActivityIcons != "unicode" {
-		return c, fmt.Errorf("activityIcons must be nerd or unicode")
+	if !ValidActivityIconMode(c.ActivityIcons) {
+		return c, fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
 	}
-	if c.FileIcons != "classic" && c.FileIcons != "expressive" {
-		return c, fmt.Errorf("fileIcons must be classic or expressive")
+	if !ValidFileIconMode(c.FileIcons) {
+		return c, fmt.Errorf("fileIcons must be auto, nerd, expressive, or classic")
 	}
 	if _, ok := FindFontDisplay(c.FontDisplay); !ok {
 		return c, fmt.Errorf("unknown fontDisplay %q", c.FontDisplay)
@@ -133,6 +182,15 @@ func Load(path string) (Config, error) {
 	}
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
+	}
+	if c.TerminalScrollback == 0 {
+		c.TerminalScrollback = 10000
+	}
+	if c.TerminalScrollback < 500 || c.TerminalScrollback > 100000 {
+		return c, fmt.Errorf("terminalScrollback must be between 500 and 100000")
+	}
+	if err = c.normalizeSSH(); err != nil {
+		return c, err
 	}
 	return c, nil
 }
@@ -163,7 +221,7 @@ func Doctor(c Config) string {
 		}
 		out += fmt.Sprintf("%-27s %s\n", s.Command, p)
 	}
-	for _, name := range []string{"git", "rg", "ruff", c.Shell} {
+	for _, name := range []string{"git", "rg", "ruff", "ssh", c.Shell} {
 		p, e := exec.LookPath(name)
 		if e != nil {
 			p = "MISSING"
@@ -194,6 +252,23 @@ func Doctor(c Config) string {
 		}
 		out += fmt.Sprintf("  %s %s · %s\n", entry.Manifest.ID, entry.Manifest.Version, state)
 	}
+	caps := terminal.DetectCurrentIconCapabilities()
+	termDesc := caps.Reason
+	if !strings.HasPrefix(strings.ToLower(termDesc), strings.ToLower(caps.Terminal)) {
+		termDesc = fmt.Sprintf("%s (%s)", caps.Terminal, caps.Reason)
+	}
+	out += "\nIcons:\n"
+	out += fmt.Sprintf("  Terminal:       %s\n", termDesc)
+	effFiles := ResolveFileIcons(c.FileIcons, caps)
+	effButtons := ResolveActivityIcons(c.ActivityIcons, caps)
+	if caps.ExplicitOverride {
+		out += fmt.Sprintf("  File icons:     %s (effective: %s via %s)\n", c.FileIcons, effFiles, caps.Reason)
+		out += fmt.Sprintf("  Button icons:   %s (effective: %s via %s)\n", c.ActivityIcons, effButtons, caps.Reason)
+	} else {
+		out += fmt.Sprintf("  File icons:     %s (effective: %s)\n", c.FileIcons, effFiles)
+		out += fmt.Sprintf("  Button icons:   %s (effective: %s)\n", c.ActivityIcons, effButtons)
+	}
+	out += "  Override:       SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii (takes precedence over config)\n"
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }

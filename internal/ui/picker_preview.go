@@ -2,8 +2,7 @@ package ui
 
 import (
 	"bytes"
-	"io"
-	"os"
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	"sunbook/internal/workspace"
 )
 
 const (
@@ -157,32 +157,18 @@ func trimUTF8Boundary(raw []byte) []byte {
 	return raw
 }
 
-func loadPickerPreviewFile(path string, base tcell.Style, syntaxName string, themeSeq int, font config.FontDisplayStyle) *pickerPreviewData {
+func loadPickerPreviewFile(ctx context.Context, ws workspace.Backend, path string, base tcell.Style, syntaxName string, themeSeq int, font config.FontDisplayStyle) *pickerPreviewData {
 	data := &pickerPreviewData{Path: path, ThemeSeq: themeSeq, ThemeSyntax: syntaxName}
-	st, err := os.Stat(path)
+	preview, err := ws.ReadPreview(ctx, path, pickerPreviewMaxBytes)
 	if err != nil {
 		data.Err = err.Error()
 		return data
 	}
-	if !st.Mode().IsRegular() {
-		data.Err = "Not a regular file"
-		return data
-	}
-	data.ModTime = st.ModTime()
-	data.Size = st.Size()
-	f, err := os.Open(path)
-	if err != nil {
-		data.Err = err.Error()
-		return data
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, pickerPreviewMaxBytes+1))
-	if err != nil {
-		data.Err = err.Error()
-		return data
-	}
-	if len(raw) > pickerPreviewMaxBytes {
-		raw = trimUTF8Boundary(raw[:pickerPreviewMaxBytes])
+	data.ModTime = time.Unix(0, preview.ModTimeUnixNano)
+	data.Size = preview.Size
+	raw := preview.Data
+	if preview.Truncated {
+		raw = trimUTF8Boundary(raw)
 		data.Truncated = true
 	}
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
@@ -308,8 +294,9 @@ func (a *App) syncPickerPreview(m *modal) {
 		p.Data = nil
 	}
 	base, syntaxName, themeSeq, font := a.base, a.themeSyntax, a.themeSeq, a.fontDisplay()
+	ws := a.workspace()
 	go func() {
-		loaded := loadPickerPreviewFile(path, base, syntaxName, themeSeq, font)
+		loaded := loadPickerPreviewFile(a.ctx, ws, path, base, syntaxName, themeSeq, font)
 		a.post(func() {
 			if a.pickerCache == nil {
 				a.pickerCache = &pickerPreviewCache{}

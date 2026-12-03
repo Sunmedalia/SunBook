@@ -78,6 +78,9 @@ func (a *App) runScheduled(now time.Time) {
 			a.refreshTerminalTheme()
 			a.pollFiles(false)
 			a.refreshGit()
+			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
+				a.refreshTerminalMetadata()
+			}
 		}
 	}
 	a.flushHighlights()

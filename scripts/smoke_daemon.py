@@ -153,7 +153,7 @@ def main():
 
         # Start embedded terminal (F4) and set shell state.
         s1.write(b"\x1bOS")
-        s1.wait_for(lambda: "\uf1f8" in s1.screen.text or "Kill" in s1.screen.text, "terminal opened")
+        s1.wait_for(lambda: "Terminal · F4 Editor" in s1.screen.text, "terminal opened")
         s1.paste("export DAEMON_KEEP=ALIVE_42; printf 'TERM_%s\\n' \"$DAEMON_KEEP\"\n")
         s1.wait_for(lambda: "TERM_ALIVE_42" in s1.screen.text, "terminal command output")
 
@@ -351,7 +351,7 @@ def main():
         sessions.append(s_stall)
         s_stall.wait_for(lambda: "PLAIN_TARGET" in s_stall.screen.text, "stalled-client initial screen")
         s_stall.write(b"\x1bOS")  # F4: open embedded shell
-        s_stall.wait_for(lambda: "\uf1f8" in s_stall.screen.text or "Kill" in s_stall.screen.text, "stalled-client terminal")
+        s_stall.wait_for(lambda: "Terminal · F4 Editor" in s_stall.screen.text, "stalled-client terminal")
         s_stall.paste("i=0; while [ $i -lt 4000 ]; do printf 'FLOOD_%04d 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\\n' \"$i\"; i=$((i+1)); done\n")
         # Intentionally STOP reading s_stall.master while keeping s_stall.proc alive so
         # its PTY and Unix socket output buffers saturate.

@@ -1,5 +1,7 @@
 package ui
 
+import "github.com/gdamore/tcell/v3"
+
 type contentScrollbar struct {
 	rect
 	Top   *int
@@ -11,6 +13,12 @@ type contentScrollbar struct {
 type scrollbarDrag struct {
 	Top  *int
 	Grab int
+}
+
+type scrollbarStyle struct {
+	track tcell.Style
+	thumb tcell.Style
+	drag  tcell.Style
 }
 
 func scrollbarThumb(height, total, top int) (int, int) {
@@ -29,6 +37,18 @@ func (a *App) editorScrollbarWidth(group int) int {
 }
 
 func (a *App) drawContentScrollbar(area rect, top *int, total int, kind string, group int) {
+	base := a.base
+	if kind == "modal" || kind == "search" {
+		base = a.chrome
+	}
+	a.drawContentScrollbarStyled(area, top, total, kind, group, scrollbarStyle{
+		track: base.Foreground(a.colors.border),
+		thumb: base.Foreground(a.colors.muted),
+		drag:  base.Foreground(a.accent.GetForeground()),
+	}, a.put)
+}
+
+func (a *App) drawContentScrollbarStyled(area rect, top *int, total int, kind string, group int, styles scrollbarStyle, put func(x, y, width int, s string, style tcell.Style)) {
 	if area.W <= 1 || area.H <= 0 || total <= area.H {
 		return
 	}
@@ -36,17 +56,14 @@ func (a *App) drawContentScrollbar(area rect, top *int, total int, kind string, 
 	a.scrollbars = append(a.scrollbars, bar)
 	start, size := scrollbarThumb(bar.H, total, *top)
 	for row := 0; row < bar.H; row++ {
-		glyph, style := "│", a.base.Foreground(a.colors.border)
-		if kind == "modal" || kind == "search" {
-			style = a.chrome.Foreground(a.colors.border)
-		}
+		glyph, style := "│", styles.track
 		if row >= start && row < start+size {
-			glyph, style = "▐", style.Foreground(a.colors.muted)
+			glyph, style = "▐", styles.thumb
 			if a.scrollDrag != nil && a.scrollDrag.Top == top {
-				style = style.Foreground(a.accent.GetForeground())
+				style = styles.drag
 			}
 		}
-		a.put(bar.X, bar.Y+row, 1, glyph, style)
+		put(bar.X, bar.Y+row, 1, glyph, style)
 	}
 }
 
@@ -95,6 +112,8 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 			a.comparison.Pane, a.focus = bar.Group, "diff"
 		case "pluginPreview":
 			a.focus = "markdown"
+		case "terminal":
+			a.focus = "terminal"
 		}
 		return true
 	}
@@ -106,4 +125,11 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	travel := bar.H - size
 	position := max(0, min(travel, y-bar.Y-grab))
 	*bar.Top = position * max(0, bar.Total-bar.H) / max(1, travel)
+	if bar.Kind == "terminal" && a.term != nil {
+		sbLen := terminalScrollbackLen(a.term)
+		a.termOffset = max(0, min(sbLen, sbLen-*bar.Top))
+		if a.terminalActive != nil {
+			a.terminalActive.offset = a.termOffset
+		}
+	}
 }
