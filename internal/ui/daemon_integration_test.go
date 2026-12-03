@@ -2,6 +2,7 @@ package ui_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,3 +435,235 @@ func TestRealSocketStalledClientDoesNotBlockTakeoverOrShutdown(t *testing.T) {
 		t.Fatal("daemon app.Run did not exit cleanly")
 	}
 }
+
+type mouseStateScreen struct {
+	tcell.Screen
+	mu       sync.Mutex
+	snapshot string
+	enabled  atomic.Int32
+	disabled atomic.Int32
+	lastOn   atomic.Bool
+}
+
+func (s *mouseStateScreen) EnableMouse(flags ...tcell.MouseFlags) {
+	s.enabled.Add(1)
+	s.lastOn.Store(true)
+	s.Screen.EnableMouse(flags...)
+}
+
+func (s *mouseStateScreen) DisableMouse() {
+	s.disabled.Add(1)
+	s.lastOn.Store(false)
+	s.Screen.DisableMouse()
+}
+
+func (s *mouseStateScreen) captureSnapshotLocked() {
+	w, h := s.Screen.Size()
+	var b strings.Builder
+	for y := range h {
+		for x := range w {
+			str, _, _ := s.Screen.Get(x, y)
+			if str == "" {
+				b.WriteByte(' ')
+			} else {
+				b.WriteString(str)
+			}
+		}
+		b.WriteByte('\n')
+	}
+	s.snapshot = b.String()
+}
+
+func (s *mouseStateScreen) textSnapshot() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot
+}
+
+func (s *mouseStateScreen) Show() {
+	s.Screen.Show()
+	s.mu.Lock()
+	s.captureSnapshotLocked()
+	s.mu.Unlock()
+}
+
+func (s *mouseStateScreen) Sync() {
+	s.Screen.Sync()
+	s.mu.Lock()
+	s.captureSnapshotLocked()
+	s.mu.Unlock()
+}
+
+func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
+	if !daemon.Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "sb-mcsync-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	type daemonInstance struct {
+		app      *ui.App
+		srv      *daemon.Server
+		attachCh chan ui.AttachEvent
+		runDone  chan struct{}
+	}
+	startDaemon := func(id string) *daemonInstance {
+		t.Helper()
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := daemon.CanonicalPath(t.TempDir())
+		attachCh := make(chan ui.AttachEvent, 4)
+		reloadCh := make(chan struct{}, 1)
+		shutdownCh := make(chan struct{})
+		host := &ui.DaemonHost{
+			SelfID:         id,
+			AttachCh:       attachCh,
+			ReloadConfigCh: reloadCh,
+			ShutdownCh:     shutdownCh,
+			NotifyConfigChanged: func(ctx context.Context) {
+				daemon.NotifyConfigChangedInDir(ctx, sockDir, cfgPath, id)
+			},
+		}
+		app, err := ui.NewDaemon(cfg, root, host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockPath := filepath.Join(sockDir, id+".sock")
+		metaPath := filepath.Join(sockDir, id+".json")
+		srv, err := daemon.NewServer(id, sockPath, metaPath, cfgPath, "test", app.Root())
+		if err != nil {
+			app.Close()
+			t.Fatal(err)
+		}
+		wireShutdownHandler(srv, app)
+		srv.Start(10 * time.Second)
+
+		bridgeDone := make(chan struct{})
+		go func() {
+			defer close(bridgeDone)
+			defer close(shutdownCh)
+			for {
+				select {
+				case <-srv.ShutdownCh():
+					return
+				case <-srv.ReloadCh():
+					select {
+					case reloadCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			_ = app.Run()
+		}()
+		t.Cleanup(func() {
+			srv.Close()
+			<-bridgeDone
+			select {
+			case <-runDone:
+			case <-time.After(3 * time.Second):
+				t.Errorf("daemon %s did not exit cleanly", id)
+			}
+		})
+		return &daemonInstance{app: app, srv: srv, attachCh: attachCh, runDone: runDone}
+	}
+
+	newScreen := func() *mouseStateScreen {
+		t.Helper()
+		mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+		sc, err := tcell.NewTerminfoScreenFromTty(mt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.Init(); err != nil {
+			t.Fatal(err)
+		}
+		return &mouseStateScreen{Screen: sc}
+	}
+
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	dA := startDaemon("daemonA1")
+	dB := startDaemon("daemonB1")
+
+	screenA := newScreen()
+	screenB := newScreen()
+	discB := make(chan struct{})
+	dA.attachCh <- ui.AttachEvent{Screen: screenA, Handle: noopClientHandle{}}
+	dB.attachCh <- ui.AttachEvent{Screen: screenB, Handle: disconnectableClientHandle{disc: discB}}
+
+	waitCond("initial mouse enable on daemon A and B", func() bool {
+		return screenA.enabled.Load() >= 1 && screenB.enabled.Load() >= 1
+	})
+
+	// 1. Toggle Mouse Capture OFF in daemon A via Alt+M; sibling daemon B must
+	// immediately disable mouse capture and show MOUSE OFF in its status bar.
+	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
+	waitCond("daemon B disables mouse capture after daemon A Alt+M", func() bool {
+		return screenA.disabled.Load() >= 1 && screenB.disabled.Load() >= 1 && !screenB.lastOn.Load()
+	})
+	waitCond("daemon B status bar shows MOUSE OFF", func() bool {
+		return strings.Contains(screenB.textSnapshot(), "MOUSE OFF")
+	})
+
+	// 2. Toggle Mouse Capture back ON in daemon B via Alt+M; daemon A must
+	// immediately re-enable mouse capture and clear MOUSE OFF.
+	enABefore := screenA.enabled.Load()
+	screenB.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
+	waitCond("daemon A re-enables mouse capture after daemon B Alt+M", func() bool {
+		return screenA.enabled.Load() > enABefore && screenA.lastOn.Load()
+	})
+	waitCond("daemon A status bar clears MOUSE OFF", func() bool {
+		return !strings.Contains(screenA.textSnapshot(), "MOUSE OFF")
+	})
+
+	// 3. Detach daemon B into the background, toggle Mouse Capture OFF on
+	// daemon A, then reattach a fresh screen to daemon B and verify it starts
+	// directly with mouse capture disabled (no stale EnableMouse call).
+	close(discB)
+	time.Sleep(50 * time.Millisecond)
+	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
+	waitCond("daemon A disables mouse capture again", func() bool {
+		return !screenA.lastOn.Load()
+	})
+	screenB2 := newScreen()
+	dB.attachCh <- ui.AttachEvent{Screen: screenB2, Handle: noopClientHandle{}}
+	waitCond("reattached daemon B starts with mouse capture disabled", func() bool {
+		return screenB2.disabled.Load() >= 1
+	})
+	if screenB2.enabled.Load() != 0 {
+		t.Fatalf("reattached daemon B enabled mouse capture before disabling it: enabled=%d disabled=%d", screenB2.enabled.Load(), screenB2.disabled.Load())
+	}
+}
+
+type disconnectableClientHandle struct {
+	disc <-chan struct{}
+}
+
+func (disconnectableClientHandle) SetDetachNotice(string, string, int) {}
+func (disconnectableClientHandle) SetWriteDeadline(time.Time) error    { return nil }
+func (h disconnectableClientHandle) Disconnected() <-chan struct{}     { return h.disc }

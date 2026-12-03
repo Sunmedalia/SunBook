@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -841,4 +842,68 @@ func TestInitRemoteScreenInputFloodDoesNotDeadlock(t *testing.T) {
 	_ = clientConn.Close()
 	<-floodDone
 	<-drainDone
+}
+
+func TestReloadConfigBroadcastScopesByConfigAndExcludesSender(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon unsupported on this platform")
+	}
+	dir, err := os.MkdirTemp("/tmp", "sb-reload-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	cfgA := filepath.Join(t.TempDir(), "config-a.json")
+	cfgB := filepath.Join(t.TempDir(), "config-b.json")
+	rootA1 := t.TempDir()
+	rootA2 := t.TempDir()
+	rootB := t.TempDir()
+
+	srvA1, err := NewServer("sender01", filepath.Join(dir, "sender01.sock"), filepath.Join(dir, "sender01.json"), cfgA, "test", rootA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvA1.Start(5 * time.Second)
+	defer srvA1.Close()
+
+	srvA2, err := NewServer("siblin01", filepath.Join(dir, "siblin01.sock"), filepath.Join(dir, "siblin01.json"), cfgA, "test", rootA2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvA2.Start(5 * time.Second)
+	defer srvA2.Close()
+
+	srvB, err := NewServer("otherc01", filepath.Join(dir, "otherc01.sock"), filepath.Join(dir, "otherc01.json"), cfgB, "test", rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB.Start(5 * time.Second)
+	defer srvB.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	NotifyConfigChangedInDir(ctx, dir, cfgA, "sender01")
+
+	select {
+	case <-srvA2.ReloadCh():
+	case <-time.After(time.Second):
+		t.Fatal("sibling daemon sharing config A did not receive reload signal")
+	}
+	select {
+	case <-srvA1.ReloadCh():
+		t.Fatal("sender daemon should have been excluded from reload broadcast")
+	default:
+	}
+	select {
+	case <-srvB.ReloadCh():
+		t.Fatal("daemon using different config B should not receive config A reload")
+	default:
+	}
+
+	// Reload requests are rejected once a daemon begins shutting down.
+	srvA2.BeginShutdown()
+	if err := RequestReloadConfig(ctx, srvA2.SocketPath(), 300*time.Millisecond); err == nil {
+		t.Fatal("expected RequestReloadConfig to fail after BeginShutdown")
+	}
 }

@@ -112,9 +112,10 @@ func (e *ShutdownInProgressError) Error() string {
 func (e *ShutdownInProgressError) Unwrap() error { return ErrShutdownInProgress }
 
 const (
-	ModeAttach   = "attach"
-	ModePing     = "ping"
-	ModeShutdown = "shutdown"
+	ModeAttach       = "attach"
+	ModePing         = "ping"
+	ModeShutdown     = "shutdown"
+	ModeReloadConfig = "reload_config"
 
 	DetachBackground = "background"
 	DetachTakeover   = "takeover"

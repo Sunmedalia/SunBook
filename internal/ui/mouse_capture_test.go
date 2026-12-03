@@ -1,13 +1,17 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
+	"sunbook/internal/text"
 )
 
 type mouseRecordingScreen struct {
@@ -257,5 +261,180 @@ func TestMouseCaptureShortcutLeavesTypingAndChordsAlone(t *testing.T) {
 	a.key(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
 	if a.zen == zen || !a.cfg.MouseCapture {
 		t.Fatalf("Ctrl+K Z chord lost its second key: zen %v -> %v, capture=%v", zen, a.zen, a.cfg.MouseCapture)
+	}
+}
+
+func TestMouseCaptureSyncsFromExternalConfigAndScheduledPoll(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.FilePath = cfgPath
+	a.initMouseCaptureSync()
+	rec := &mouseRecordingScreen{Screen: a.screen}
+	a.screen = rec
+
+	// Open Settings so we verify cross-instance sync also refreshes it in place.
+	a.settings()
+	a.draw()
+
+	if err := config.SaveMouseCapture(cfgPath, false); err != nil {
+		t.Fatal(err)
+	}
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+
+	if a.cfg.MouseCapture || rec.disabled != 1 {
+		t.Fatalf("scheduled poll did not sync mouseCapture=false: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
+	}
+	if !strings.Contains(a.message, "synced from config") {
+		t.Fatalf("expected sync notification, got %q", a.message)
+	}
+	a.draw()
+	if !strings.Contains(statusBarRowText(a), "MOUSE OFF") {
+		t.Fatal("status bar did not update to MOUSE OFF after external config sync")
+	}
+	if !screenContains(a, "Off · native") {
+		t.Fatal("open Settings dialog did not refresh after external config sync")
+	}
+
+	// Malformed JSON mid-edit must not clobber the active setting.
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if a.syncMouseCaptureFromDisk(false, true) || a.cfg.MouseCapture {
+		t.Fatalf("malformed config.json changed mouseCapture unexpectedly: capture=%v", a.cfg.MouseCapture)
+	}
+
+	// Removing config.json restores the default (on) cleanly.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if !a.syncMouseCaptureFromDisk(false, true) || !a.cfg.MouseCapture || rec.enabled != 1 {
+		t.Fatalf("removing config.json did not restore default mouseCapture=true: capture=%v enabled=%d", a.cfg.MouseCapture, rec.enabled)
+	}
+}
+
+func TestMouseCaptureSyncsWhenSavingConfigFileInEditorAndNotifiesSiblings(t *testing.T) {
+	a, _ := testApp(t)
+	dir := a.root
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte("{\n  \"mouseCapture\": true\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.FilePath = cfgPath
+	a.initMouseCaptureSync()
+	rec := &mouseRecordingScreen{Screen: a.screen}
+	a.screen = rec
+
+	notified := make(chan struct{}, 2)
+	a.SetConfigChangeNotifier(func(context.Context) {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+	})
+
+	if err := a.open(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+	doc.Buffer.Apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: "{\n  \"mouseCapture\": false\n}\n"}}, nil, nil)
+	a.save(doc, nil)
+
+	if a.cfg.MouseCapture || rec.disabled != 1 {
+		t.Fatalf("saving config.json in editor did not disable mouse capture: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
+	}
+	select {
+	case <-notified:
+	case <-time.After(time.Second):
+		t.Fatal("saving config.json in editor did not notify sibling daemons")
+	}
+}
+
+func TestMouseCaptureReloadsOnDaemonAttachAndPreservesFailedSaveOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &DaemonHost{SelfID: "d-attach"}
+	a, err := NewDaemon(cfg, dir, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Another SunBook instance turns mouseCapture off in config.json while this
+	// daemon is running detached in the background.
+	if err := config.SaveMouseCapture(cfgPath, false); err != nil {
+		t.Fatal(err)
+	}
+
+	newTestScreen := func() *mouseRecordingScreen {
+		t.Helper()
+		mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+		sc, err := tcell.NewTerminfoScreenFromTty(mt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.Init(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sc.Fini)
+		return &mouseRecordingScreen{Screen: sc}
+	}
+
+	rec := newTestScreen()
+	a.attachClient(AttachEvent{Screen: rec})
+
+	if a.cfg.MouseCapture {
+		t.Fatal("daemon attach did not reload mouseCapture=false from config.json")
+	}
+	if rec.disabled != 1 || rec.enabled != 0 {
+		t.Fatalf("expected exactly one DisableMouse call on attach, got enabled=%d disabled=%d", rec.enabled, rec.disabled)
+	}
+
+	// If config.json becomes malformed so saving fails on toggle, keep the
+	// session toggle across polls and re-attaches until disk changes again.
+	if err := os.WriteFile(cfgPath, []byte(`{broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	notified := make(chan struct{}, 1)
+	host.NotifyConfigChanged = func(context.Context) {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+	}
+	a.toggleMouseCapture()
+	if !a.cfg.MouseCapture || !a.mouseCaptureSaveFailed {
+		t.Fatalf("expected session toggle on with save failure recorded: capture=%v saveFailed=%v", a.cfg.MouseCapture, a.mouseCaptureSaveFailed)
+	}
+	select {
+	case <-notified:
+		t.Fatal("failed save must not notify sibling daemons")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	rec2 := newTestScreen()
+	a.attachClient(AttachEvent{Screen: rec2})
+	if !a.cfg.MouseCapture || rec2.enabled != 1 || rec2.disabled != 0 {
+		t.Fatalf("failed-save session toggle was clobbered on reattach: capture=%v enabled=%d disabled=%d", a.cfg.MouseCapture, rec2.enabled, rec2.disabled)
+	}
+
+	// Once config.json is replaced with valid JSON, reattach syncs again.
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := newTestScreen()
+	a.attachClient(AttachEvent{Screen: rec3})
+	if a.cfg.MouseCapture || rec3.disabled != 1 || rec3.enabled != 0 {
+		t.Fatalf("reattach after valid disk update did not sync: capture=%v enabled=%d disabled=%d", a.cfg.MouseCapture, rec3.enabled, rec3.disabled)
 	}
 }

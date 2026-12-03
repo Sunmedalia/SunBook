@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,6 +44,7 @@ type Info struct {
 	ID              string
 	PID             int
 	Root            string
+	ConfigPath      string
 	SocketPath      string
 	MetaPath        string
 	Attached        bool
@@ -282,6 +285,121 @@ func Ping(sockPath string, timeout time.Duration) (WelcomeResponse, error) {
 	return resp, nil
 }
 
+// RequestReloadConfig notifies a running daemon that shared configuration on
+// disk has changed and should be synchronized into its live UI state.
+func RequestReloadConfig(ctx context.Context, sockPath string, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = pingTimeout
+	}
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	req := HelloRequest{
+		ProtocolVersion: ProtocolVersion,
+		Mode:            ModeReloadConfig,
+	}
+	if err := WriteJSONFrame(conn, FrameHello, req); err != nil {
+		return err
+	}
+	typ, payload, err := ReadFrame(conn)
+	if err != nil {
+		return err
+	}
+	if typ != FrameWelcome {
+		return fmt.Errorf("unexpected reload response frame %d", typ)
+	}
+	var resp WelcomeResponse
+	if err := DecodeJSONFrame(payload, &resp); err != nil {
+		return err
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		return errors.New("daemon rejected config reload")
+	}
+	return nil
+}
+
+// NotifyConfigChanged best-effort notifies all sibling running daemons sharing
+// configPath (excluding excludeID) so global settings such as mouseCapture
+// apply immediately across every SunBook workspace.
+func NotifyConfigChanged(ctx context.Context, configPath, excludeID string) {
+	if !Supported() || configPath == "" {
+		return
+	}
+	dir, err := RuntimeDir(configPath)
+	if err != nil {
+		return
+	}
+	NotifyConfigChangedInDir(ctx, dir, configPath, excludeID)
+}
+
+// NotifyConfigChangedInDir broadcasts ModeReloadConfig to sibling daemons
+// registered inside dir whose configPath matches.
+func NotifyConfigChangedInDir(ctx context.Context, dir, configPath, excludeID string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	wantCfg := CanonicalPath(configPath)
+	var sockets []string
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		meta, err := ReadMetadata(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if excludeID != "" && meta.ID == excludeID {
+			continue
+		}
+		if wantCfg != "" && meta.ConfigPath != "" && CanonicalPath(meta.ConfigPath) != wantCfg {
+			continue
+		}
+		sockPath := meta.SocketPath
+		if sockPath == "" {
+			sockPath = filepath.Join(dir, strings.TrimSuffix(name, ".json")+".sock")
+		}
+		if seen[sockPath] {
+			continue
+		}
+		seen[sockPath] = true
+		sockets = append(sockets, sockPath)
+	}
+	if len(sockets) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, sockPath := range sockets {
+		wg.Add(1)
+		go func(sock string) {
+			defer wg.Done()
+			_ = RequestReloadConfig(ctx, sock, pingTimeout)
+		}(sockPath)
+	}
+	wg.Wait()
+}
+
 // RequestShutdown asks a live daemon to save its session and exit cleanly.
 // When force is false, it first verifies via Ping that the daemon advertises
 // SafeShutdown so older daemons lacking unsaved-change checks cannot lose drafts.
@@ -432,6 +550,7 @@ func ListInDir(dir string) ([]Info, error) {
 			ID:              id,
 			PID:             pid,
 			Root:            CanonicalPath(root),
+			ConfigPath:      CanonicalPath(meta.ConfigPath),
 			SocketPath:      sockPath,
 			MetaPath:        metaPath,
 			Attached:        resp.Attached,

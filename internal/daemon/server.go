@@ -45,6 +45,7 @@ type Server struct {
 	listener net.Listener
 
 	attachCh          chan AttachConnection
+	reloadCh          chan struct{}
 	shutdownCh        chan struct{}
 	shutOnce          sync.Once
 	beginShutdownOnce sync.Once
@@ -85,6 +86,7 @@ func NewServer(id, sockPath, metaPath, configPath, version, initialRoot string) 
 		startedAt:     now,
 		listener:      ln,
 		attachCh:      make(chan AttachConnection, 4),
+		reloadCh:      make(chan struct{}, 1),
 		shutdownCh:    make(chan struct{}),
 		firstAttachCh: make(chan struct{}),
 		state: StateSnapshot{
@@ -103,6 +105,7 @@ func (s *Server) ID() string                        { return s.id }
 func (s *Server) SocketPath() string                { return s.sockPath }
 func (s *Server) MetaPath() string                  { return s.metaPath }
 func (s *Server) AttachCh() <-chan AttachConnection { return s.attachCh }
+func (s *Server) ReloadCh() <-chan struct{}         { return s.reloadCh }
 func (s *Server) ShutdownCh() <-chan struct{}       { return s.shutdownCh }
 
 func (s *Server) RequestShutdown() {
@@ -262,6 +265,9 @@ func (s *Server) handleConn(conn net.Conn) {
 	case ModeShutdown:
 		s.handleShutdown(conn, hello)
 		return
+	case ModeReloadConfig:
+		s.handleReloadConfig(conn)
+		return
 	case ModeAttach:
 		s.handleAttach(conn, hello)
 	default:
@@ -312,6 +318,21 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 	}
 	_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(true, ""))
 	s.RequestShutdown()
+}
+
+func (s *Server) handleReloadConfig(conn net.Conn) {
+	defer conn.Close()
+	select {
+	case <-s.shutdownCh:
+		_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(false, "SunBook daemon is shutting down"))
+		return
+	default:
+	}
+	select {
+	case s.reloadCh <- struct{}{}:
+	default:
+	}
+	_ = WriteJSONFrame(conn, FrameWelcome, s.currentWelcome(true, ""))
 }
 
 func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {

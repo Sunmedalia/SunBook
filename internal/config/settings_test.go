@@ -279,3 +279,76 @@ func TestSaveTrustedFoldersPreservesOtherSettings(t *testing.T) {
 		t.Fatalf("expected cleared TrustedFolders, got %v", loaded.TrustedFolders)
 	}
 }
+
+func TestLoadMouseCaptureAndDoctor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	// Missing file falls back to default (true).
+	got, err := LoadMouseCapture(path)
+	if err != nil || !got {
+		t.Fatalf("missing file: got (%v, %v), want (true, nil)", got, err)
+	}
+
+	// Empty path falls back to default (true).
+	got, err = LoadMouseCapture("")
+	if err != nil || !got {
+		t.Fatalf("empty path: got (%v, %v), want (true, nil)", got, err)
+	}
+
+	// Omitted field or null falls back to default (true).
+	for _, body := range []string{`{}`, `{"tabSize":2}`, `{"mouseCapture":null}`} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err = LoadMouseCapture(path)
+		if err != nil || !got {
+			t.Fatalf("%s: got (%v, %v), want (true, nil)", body, got, err)
+		}
+	}
+
+	// Explicit false and true persist and reload cleanly, even through symlinks.
+	link := filepath.Join(dir, "linked-config.json")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveMouseCapture(link, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadMouseCapture(path)
+	if err != nil || got {
+		t.Fatalf("saved false: got (%v, %v), want (false, nil)", got, err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc := Doctor(cfg); !strings.Contains(doc, "Mouse capture:  off (native terminal select & copy)") {
+		t.Fatalf("Doctor did not report mouse capture off:\n%s", doc)
+	}
+
+	if err := SaveMouseCapture(link, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadMouseCapture(link)
+	if err != nil || !got {
+		t.Fatalf("saved true: got (%v, %v), want (true, nil)", got, err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc := Doctor(cfg); !strings.Contains(doc, "Mouse capture:  on") {
+		t.Fatalf("Doctor did not report mouse capture on:\n%s", doc)
+	}
+
+	// Invalid JSON, non-object JSON, and non-boolean values return errors.
+	for _, bad := range []string{`{`, `null`, `[]`, `{"mouseCapture":"off"}`, `{"mouseCapture":0}`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadMouseCapture(path); err == nil {
+			t.Fatalf("expected error for %s", bad)
+		}
+	}
+}

@@ -127,6 +127,43 @@ func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
 }
 
+// LoadMouseCapture reads only the mouseCapture setting from path, falling back
+// to Default().MouseCapture when the file or field is absent. Invalid JSON or
+// non-boolean values return an error so callers can keep their current state
+// while the file is being edited.
+func LoadMouseCapture(path string) (bool, error) {
+	defaultVal := Default().MouseCapture
+	if path == "" {
+		return defaultVal, nil
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return defaultVal, nil
+	}
+	if err != nil {
+		return defaultVal, err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return defaultVal, fmt.Errorf("config: %w", err)
+	}
+	if raw == nil {
+		return defaultVal, fmt.Errorf("config: expected JSON object")
+	}
+	field, ok := raw["mouseCapture"]
+	if !ok {
+		return defaultVal, nil
+	}
+	var enabled *bool
+	if err := json.Unmarshal(field, &enabled); err != nil {
+		return defaultVal, fmt.Errorf("config: mouseCapture: %w", err)
+	}
+	if enabled == nil {
+		return defaultVal, nil
+	}
+	return *enabled, nil
+}
+
 func SaveTrustedFolders(path string, folders []string) error {
 	if folders == nil {
 		folders = []string{}

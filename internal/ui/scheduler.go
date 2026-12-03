@@ -75,6 +75,7 @@ func (a *App) runScheduled(now time.Time) {
 			a.pollFiles(false)
 		} else {
 			a.nextDisk = now.Add(2 * time.Second)
+			a.syncMouseCaptureFromDisk(false, true)
 			a.requestTerminalColors()
 			a.refreshTerminalTheme()
 			a.pollFiles(false)
