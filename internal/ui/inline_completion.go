@@ -1,0 +1,768 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	"sunbook/internal/plugin"
+	"sunbook/internal/syntax"
+	"sunbook/internal/text"
+)
+
+const (
+	inlineCompletionPollInterval = 150 * time.Millisecond
+	inlineCompletionMaxWait      = 12 * time.Second
+)
+
+var defaultInlineCompletionExcludes = []string{
+	".env",
+	".env.*",
+	"*.pem",
+	"*.key",
+	"id_rsa",
+	"id_rsa.*",
+	"id_ed25519",
+	"id_ed25519.*",
+	"*secret*",
+	"*credentials*",
+	"*.plugin-settings.json",
+}
+
+type ghostVirtualSpan struct {
+	StartDY int
+	Count   int
+}
+
+type inlineCompletionState struct {
+	Doc       *editor.Document
+	Version   int
+	Head      int
+	PluginID  string
+	RequestID uint64
+	Items     []string
+	Index     int
+}
+
+func (s *inlineCompletionState) currentText() string {
+	if s == nil || len(s.Items) == 0 {
+		return ""
+	}
+	idx := s.Index
+	if idx < 0 || idx >= len(s.Items) {
+		idx = 0
+	}
+	return s.Items[idx]
+}
+
+type inlineCompletionPending struct {
+	PluginID   string
+	Command    string
+	Doc        *editor.Document
+	Version    int
+	Head       int
+	RequestID  uint64
+	Context    plugin.InlineCompletionContext
+	StartedAt  time.Time
+	Manual     bool
+}
+
+func (a *App) inlineCompletionActive() bool {
+	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.readOnly {
+		return false
+	}
+	s := a.inlineCompletion
+	v := a.view()
+	if s == nil || v == nil || v.Doc != s.Doc || v.Doc.Buffer.Version != s.Version {
+		return false
+	}
+	if len(v.Selections) != 1 || !v.Selections[0].Empty() || v.Head() != s.Head {
+		return false
+	}
+	return s.currentText() != ""
+}
+
+func (a *App) clearInlineCompletion() {
+	changed := a.inlineCompletion != nil
+	a.inlineCompletion = nil
+	a.inlineCompletionDue = zeroTime
+	a.inlineCompletionPollDue = zeroTime
+	a.inlineCompletionPending = nil
+	a.inlineCompletionInFlight = false
+	a.ghostVirtual = [2]ghostVirtualSpan{}
+	if changed {
+		a.invalidate()
+	}
+}
+
+func (a *App) inlineCompletionProviderFor(lang string) (plugin.Status, bool) {
+	if a.plugins == nil && len(a.pluginStatuses) == 0 {
+		return plugin.Status{}, false
+	}
+	preferred := a.cfg.InlineCompletionPlugin
+	var fallback plugin.Status
+	hasFallback := false
+	for _, s := range a.pluginStatuses {
+		if s.State != plugin.Ready && s.State != plugin.Busy {
+			continue
+		}
+		m := s.Entry.Manifest
+		if m.InlineCompletion == nil || !m.Allows(plugin.InlineCompletion) {
+			continue
+		}
+		if !m.InlineCompletion.SupportsLanguage(lang) {
+			continue
+		}
+		if preferred != "" && m.ID == preferred {
+			return s, true
+		}
+		if !hasFallback {
+			fallback = s
+			hasFallback = true
+		}
+	}
+	return fallback, hasFallback
+}
+
+func (a *App) inlineCompletionProviders() []plugin.Status {
+	var out []plugin.Status
+	for _, s := range a.pluginStatuses {
+		if s.State != plugin.Ready && s.State != plugin.Busy {
+			continue
+		}
+		m := s.Entry.Manifest
+		if m.InlineCompletion != nil && m.Allows(plugin.InlineCompletion) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isInlineCompletionExcluded(path string, extraPatterns []string) bool {
+	if path == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(path))
+	slash := strings.ToLower(filepath.ToSlash(path))
+	matchPattern := func(pat string) bool {
+		pat = strings.ToLower(strings.TrimSpace(pat))
+		if pat == "" {
+			return false
+		}
+		if ok, _ := filepath.Match(pat, base); ok {
+			return true
+		}
+		if strings.Contains(pat, "/") {
+			if ok, _ := filepath.Match(pat, slash); ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pat := range defaultInlineCompletionExcludes {
+		if matchPattern(pat) {
+			return true
+		}
+	}
+	for _, pat := range extraPatterns {
+		if matchPattern(pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildInlineCompletionContext(d *editor.Document, head int, cfg *plugin.InlineCompletionConfig, triggerKind string, reqID uint64) plugin.InlineCompletionContext {
+	b := d.Buffer
+	maxPrefix := cfg.EffectiveMaxPrefix()
+	maxSuffix := cfg.EffectiveMaxSuffix()
+	prefixStart := max(0, head-maxPrefix)
+	if prefixStart > 0 {
+		prefixStart = b.Next(prefixStart)
+	}
+	if prefixStart > head {
+		prefixStart = head
+	}
+	suffixEnd := min(b.Len(), head+maxSuffix)
+	if suffixEnd < b.Len() {
+		suffixEnd = b.Prev(suffixEnd)
+	}
+	if suffixEnd < head {
+		suffixEnd = head
+	}
+	row, col := b.Position(head)
+	return plugin.InlineCompletionContext{
+		Path:        d.Path,
+		Language:    syntax.LanguageID(d.Path),
+		Version:     b.Version,
+		Line:        row,
+		Column:      col,
+		Prefix:      b.Slice(prefixStart, head),
+		Suffix:      b.Slice(head, suffixEnd),
+		TriggerKind: triggerKind,
+		RequestID:   reqID,
+	}
+}
+
+func (a *App) effectiveInlineDebounce(cfg *plugin.InlineCompletionConfig) time.Duration {
+	if a.cfg.InlineCompletionDebounceMs >= 150 && a.cfg.InlineCompletionDebounceMs <= 3000 {
+		return time.Duration(a.cfg.InlineCompletionDebounceMs) * time.Millisecond
+	}
+	return cfg.EffectiveDebounce()
+}
+
+func (a *App) scheduleInlineCompletion() {
+	if a.focus != "editor" || a.modal != nil || a.readOnly || a.comparing() || a.view() == nil {
+		return
+	}
+	if !a.cfg.InlineCompletionEnabled() {
+		return
+	}
+	v := a.view()
+	if len(v.Selections) != 1 || !v.Selections[0].Empty() {
+		return
+	}
+	d := v.Doc
+	if d == nil || d.Buffer == nil || d.Buffer.Len() == 0 {
+		return
+	}
+	if isInlineCompletionExcluded(d.Path, a.cfg.InlineCompletionExclude) {
+		return
+	}
+	lang := syntax.LanguageID(d.Path)
+	provider, ok := a.inlineCompletionProviderFor(lang)
+	if !ok {
+		return
+	}
+	delay := a.effectiveInlineDebounce(provider.Entry.Manifest.InlineCompletion)
+	a.inlineCompletionDue = time.Now().Add(delay)
+}
+
+func (a *App) triggerInlineCompletion(manual bool) {
+	if a.focus != "editor" || a.modal != nil || a.comparing() || a.view() == nil {
+		return
+	}
+	if a.readOnly {
+		if manual {
+			a.requireWritable()
+		}
+		return
+	}
+	if !manual && !a.cfg.InlineCompletionEnabled() {
+		return
+	}
+	if !manual && a.completion != nil {
+		return
+	}
+	v := a.view()
+	if len(v.Selections) != 1 || !v.Selections[0].Empty() {
+		return
+	}
+	d := v.Doc
+	if d == nil || d.Buffer == nil {
+		return
+	}
+	if isInlineCompletionExcluded(d.Path, a.cfg.InlineCompletionExclude) {
+		if manual {
+			a.notify("Inline completion skipped for excluded/sensitive file")
+		}
+		return
+	}
+	lang := syntax.LanguageID(d.Path)
+	provider, ok := a.inlineCompletionProviderFor(lang)
+	if !ok {
+		if manual {
+			a.notify("No enabled inline completion plugin for this file; install or enable one in Plugins")
+		}
+		return
+	}
+	if a.plugins == nil {
+		return
+	}
+	head := v.Head()
+	version := d.Buffer.Version
+	a.inlineCompletionReqID++
+	reqID := a.inlineCompletionReqID
+	triggerKind := "auto"
+	if manual {
+		triggerKind = "manual"
+	}
+	icCfg := provider.Entry.Manifest.InlineCompletion
+	ctxPayload := buildInlineCompletionContext(d, head, icCfg, triggerKind, reqID)
+	pending := &inlineCompletionPending{
+		PluginID:  provider.Entry.Manifest.ID,
+		Command:   icCfg.Command,
+		Doc:       d,
+		Version:   version,
+		Head:      head,
+		RequestID: reqID,
+		Context:   ctxPayload,
+		StartedAt: time.Now(),
+		Manual:    manual,
+	}
+	a.inlineCompletionDue = zeroTime
+	a.inlineCompletionPollDue = zeroTime
+	a.inlineCompletionPending = pending
+	a.dispatchInlineCompletionPoll(pending)
+}
+
+func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
+	if pending == nil || a.plugins == nil || a.inlineCompletionInFlight {
+		return
+	}
+	if time.Since(pending.StartedAt) > inlineCompletionMaxWait {
+		if pending.Manual {
+			a.notify("Inline completion timed out")
+		}
+		a.inlineCompletionPending = nil
+		a.inlineCompletionPollDue = zeroTime
+		return
+	}
+	settings := a.cfg.PluginSettings[pending.PluginID]
+	a.inlineCompletionInFlight = true
+	reqID := pending.RequestID
+	pluginID := pending.PluginID
+	cmd := pending.Command
+	reqCtx := pending.Context
+	go func() {
+		res, err := a.plugins.InvokeInlineCompletion(a.ctx, pluginID, cmd, settings, reqCtx)
+		a.postQuiet(func() {
+			a.inlineCompletionInFlight = false
+			cur := a.inlineCompletionPending
+			if cur == nil || cur.RequestID != reqID {
+				return
+			}
+			v := a.view()
+			if v == nil || v.Doc != cur.Doc || v.Doc.Buffer.Version != cur.Version || v.Head() != cur.Head || a.focus != "editor" || a.modal != nil || a.readOnly {
+				a.inlineCompletionPending = nil
+				a.inlineCompletionPollDue = zeroTime
+				return
+			}
+			if errors.Is(err, plugin.ErrPluginBusy) {
+				a.inlineCompletionPollDue = time.Now().Add(inlineCompletionPollInterval)
+				return
+			}
+			if err != nil {
+				a.inlineCompletionPending = nil
+				a.inlineCompletionPollDue = zeroTime
+				if cur.Manual {
+					a.notify("Inline completion: " + err.Error())
+				}
+				return
+			}
+			if res.Pending {
+				a.inlineCompletionPollDue = time.Now().Add(inlineCompletionPollInterval)
+				return
+			}
+			a.inlineCompletionPending = nil
+			a.inlineCompletionPollDue = zeroTime
+			if res.InlineCompletion == nil || len(res.InlineCompletion.Items) == 0 {
+				if cur.Manual {
+					a.notify("No inline completion suggested")
+				}
+				return
+			}
+			items := make([]string, 0, len(res.InlineCompletion.Items))
+			for _, it := range res.InlineCompletion.Items {
+				if it.Text != "" {
+					items = append(items, it.Text)
+				}
+			}
+			if len(items) == 0 {
+				if cur.Manual {
+					a.notify("No inline completion suggested")
+				}
+				return
+			}
+			a.inlineCompletion = &inlineCompletionState{
+				Doc:       cur.Doc,
+				Version:   cur.Version,
+				Head:      cur.Head,
+				PluginID:  cur.PluginID,
+				RequestID: cur.RequestID,
+				Items:     items,
+				Index:     0,
+			}
+			a.invalidate()
+		})
+	}()
+}
+
+func (a *App) nextInlineCompletionWake() time.Time {
+	var due time.Time
+	add := func(t time.Time) {
+		if !t.IsZero() && (due.IsZero() || t.Before(due)) {
+			due = t
+		}
+	}
+	add(a.inlineCompletionDue)
+	if a.inlineCompletionPending != nil && !a.inlineCompletionInFlight {
+		add(a.inlineCompletionPollDue)
+	}
+	return due
+}
+
+func (a *App) runScheduledInlineCompletion(now time.Time) {
+	if !a.inlineCompletionDue.IsZero() && !now.Before(a.inlineCompletionDue) {
+		a.inlineCompletionDue = zeroTime
+		a.triggerInlineCompletion(false)
+	}
+	if a.inlineCompletionPending != nil && !a.inlineCompletionInFlight && !a.inlineCompletionPollDue.IsZero() && !now.Before(a.inlineCompletionPollDue) {
+		a.inlineCompletionPollDue = zeroTime
+		a.dispatchInlineCompletionPoll(a.inlineCompletionPending)
+	}
+}
+
+// handleInlineCompletionAfterType advances active ghost text in-place when the
+// user types a matching prefix (zero flicker, zero re-request), or reschedules.
+func (a *App) handleInlineCompletionAfterType(typed string) {
+	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.readOnly {
+		a.clearInlineCompletion()
+		return
+	}
+	v := a.view()
+	if len(v.Selections) != 1 || !v.Selections[0].Empty() {
+		a.clearInlineCompletion()
+		return
+	}
+	s := a.inlineCompletion
+	if s != nil && s.Doc == v.Doc && typed != "" {
+		cur := s.currentText()
+		if v.Head() == s.Head+len(typed) && strings.HasPrefix(cur, typed) {
+			rest := cur[len(typed):]
+			if rest == "" {
+				a.clearInlineCompletion()
+			} else {
+				s.Items[s.Index] = rest
+				s.Version = v.Doc.Buffer.Version
+				s.Head = v.Head()
+				a.invalidate()
+				return
+			}
+		} else {
+			a.clearInlineCompletion()
+		}
+	} else {
+		a.clearInlineCompletion()
+	}
+	if a.completion == nil {
+		a.scheduleInlineCompletion()
+	}
+}
+
+func (a *App) handleInlineCompletionKey(name string) bool {
+	if !a.inlineCompletionActive() {
+		return false
+	}
+	switch name {
+	case "tab":
+		return a.acceptInlineCompletion()
+	case "ctrl+right", "alt+right":
+		return a.acceptInlineCompletionWord()
+	case "escape":
+		a.clearInlineCompletion()
+		return true
+	case "alt+n":
+		if len(a.inlineCompletion.Items) > 1 {
+			a.cycleInlineCompletion(1)
+			return true
+		}
+	case "alt+p":
+		if len(a.inlineCompletion.Items) > 1 {
+			a.cycleInlineCompletion(-1)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) acceptInlineCompletion() bool {
+	if !a.inlineCompletionActive() {
+		return false
+	}
+	if a.requireWritable() {
+		return true
+	}
+	s := a.inlineCompletion
+	txt := s.currentText()
+	head := s.Head
+	a.clearInlineCompletion()
+	if !a.apply([]text.Edit{{Start: head, End: head, Text: txt}}) {
+		return false
+	}
+	a.view().Set(head+len(txt), false)
+	a.reveal()
+	return true
+}
+
+func nextInlineWordChunk(s string) string {
+	if s == "" {
+		return ""
+	}
+	i := 0
+	// Consume leading spaces/tabs on the current line.
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) {
+		return s
+	}
+	// If the next rune is a newline, take leading spaces + newline (and indent of next line).
+	if s[i] == '\n' {
+		i++
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		return s[:i]
+	}
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	if isIdentContinueRune(r) {
+		i += sz
+		for i < len(s) {
+			r2, sz2 := utf8.DecodeRuneInString(s[i:])
+			if !isIdentContinueRune(r2) {
+				break
+			}
+			i += sz2
+		}
+		return s[:i]
+	}
+	// Non-identifier punctuation/operator run (e.g. "==", ":=", "(", ".").
+	i += sz
+	for i < len(s) {
+		r2, sz2 := utf8.DecodeRuneInString(s[i:])
+		if r2 == '\n' || unicode.IsSpace(r2) || isIdentContinueRune(r2) {
+			break
+		}
+		i += sz2
+	}
+	return s[:i]
+}
+
+func (a *App) acceptInlineCompletionWord() bool {
+	if !a.inlineCompletionActive() {
+		return false
+	}
+	if a.requireWritable() {
+		return true
+	}
+	s := a.inlineCompletion
+	cur := s.currentText()
+	chunk := nextInlineWordChunk(cur)
+	if chunk == "" {
+		return false
+	}
+	if chunk == cur {
+		return a.acceptInlineCompletion()
+	}
+	head := s.Head
+	rest := cur[len(chunk):]
+	doc := s.Doc
+	pluginID := s.PluginID
+	reqID := s.RequestID
+	a.clearInlineCompletion()
+	if !a.apply([]text.Edit{{Start: head, End: head, Text: chunk}}) {
+		return false
+	}
+	newHead := head + len(chunk)
+	a.view().Set(newHead, false)
+	a.inlineCompletion = &inlineCompletionState{
+		Doc:       doc,
+		Version:   doc.Buffer.Version,
+		Head:      newHead,
+		PluginID:  pluginID,
+		RequestID: reqID,
+		Items:     []string{rest},
+		Index:     0,
+	}
+	a.reveal()
+	a.invalidate()
+	return true
+}
+
+func (a *App) cycleInlineCompletion(delta int) {
+	if !a.inlineCompletionActive() || len(a.inlineCompletion.Items) <= 1 {
+		return
+	}
+	n := len(a.inlineCompletion.Items)
+	a.inlineCompletion.Index = (a.inlineCompletion.Index + delta%n + n) % n
+	a.invalidate()
+}
+
+func (a *App) activeGhostLinesFor(group int) ([]string, bool) {
+	if group != a.active || !a.inlineCompletionActive() {
+		return nil, false
+	}
+	txt := a.inlineCompletion.currentText()
+	if txt == "" {
+		return nil, false
+	}
+	return strings.Split(txt, "\n"), true
+}
+
+func (a *App) inlineGhostStyle(base tcell.Style) tcell.Style {
+	fg := a.colors.muted
+	if !a.usesTerminalPalette() {
+		fg = mix(a.colors.muted, a.base.GetBackground(), 20)
+	}
+	return styleInlineGhostText(base.Foreground(fg), a.fontDisplay())
+}
+
+func (a *App) inlineCompletionStatusHint() string {
+	if !a.inlineCompletionActive() {
+		return ""
+	}
+	if len(a.inlineCompletion.Items) > 1 {
+		return fmt.Sprintf("Ghost %d/%d · Tab accept · Ctrl+→ word · Alt+N/P · Esc", a.inlineCompletion.Index+1, len(a.inlineCompletion.Items))
+	}
+	return "Tab accept · Ctrl+→ word · Esc"
+}
+
+func (a *App) toggleAutoTriggerCompletion() {
+	next := !a.cfg.AutoTriggerCompletion()
+	a.cfg.CompletionAutoTrigger = config.BoolPtr(next)
+	if !next {
+		a.dismissCompletion()
+	}
+	state := "off"
+	if next {
+		state = "on"
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveCompletionAutoTrigger(a.cfg.FilePath, next); err != nil {
+			a.notify("Auto Completion " + state + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Auto Completion: " + state)
+}
+
+func (a *App) toggleLocalCompletionFallback() {
+	next := !a.cfg.LocalCompletionFallback()
+	a.cfg.CompletionLocalFallback = config.BoolPtr(next)
+	state := "off"
+	if next {
+		state = "on"
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveCompletionLocalFallback(a.cfg.FilePath, next); err != nil {
+			a.notify("Local Completion Fallback " + state + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Local Completion Fallback: " + state)
+}
+
+func (a *App) toggleInlineCompletion() {
+	next := !a.cfg.InlineCompletionEnabled()
+	a.cfg.InlineCompletion = config.BoolPtr(next)
+	if !next {
+		a.clearInlineCompletion()
+	}
+	state := "off"
+	if next {
+		state = "on"
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveInlineCompletion(a.cfg.FilePath, next); err != nil {
+			a.notify("Inline Completion " + state + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Inline Completion: " + state)
+}
+
+func (a *App) completionSettingsMenu() {
+	autoLabel := "Off"
+	if a.cfg.AutoTriggerCompletion() {
+		autoLabel = "On"
+	}
+	localLabel := "Off"
+	if a.cfg.LocalCompletionFallback() {
+		localLabel = "On"
+	}
+	inlineLabel := "Off"
+	if a.cfg.InlineCompletionEnabled() {
+		inlineLabel = "On"
+	}
+	providers := a.inlineCompletionProviders()
+	providerDetail := "None enabled (install in Plugins)"
+	if len(providers) > 0 {
+		active := providers[0]
+		for _, p := range providers {
+			if p.Entry.Manifest.ID == a.cfg.InlineCompletionPlugin {
+				active = p
+				break
+			}
+		}
+		providerDetail = active.Entry.Manifest.Name
+		if len(providers) > 1 {
+			providerDetail += fmt.Sprintf(" (%d available)", len(providers))
+		}
+	}
+	items := []item{
+		{Label: "Auto-Trigger Popup Completion", Detail: autoLabel, Action: a.toggleAutoTriggerCompletion},
+		{Label: "Local Fallback (AST / Buffer / Keywords)", Detail: localLabel, Action: a.toggleLocalCompletionFallback},
+		{Label: "AI / Plugin Inline Completion (Ghost Text)", Detail: inlineLabel, Action: a.toggleInlineCompletion},
+		{Label: "Inline Completion Provider…", Detail: providerDetail, Action: a.chooseInlineCompletionProvider},
+	}
+	a.setModal(&modal{
+		Title:      "Code Completion Settings",
+		Compact:    true,
+		AutoHeight: true,
+		Hint:       "↑/↓ choose · Enter toggles · Esc closes",
+		Items:      items,
+	})
+}
+
+func (a *App) chooseInlineCompletionProvider() {
+	providers := a.inlineCompletionProviders()
+	if len(providers) == 0 {
+		a.notify("No enabled inline completion plugins; browse Plugins to install one")
+		return
+	}
+	items := make([]item, 0, len(providers)+1)
+	items = append(items, item{
+		Label:  "Auto (first ready provider)",
+		Detail: func() string { if a.cfg.InlineCompletionPlugin == "" { return "active" }; return "" }(),
+		Action: func() {
+			a.cfg.InlineCompletionPlugin = ""
+			if a.cfg.FilePath != "" {
+				_ = config.SaveInlineCompletionPlugin(a.cfg.FilePath, "")
+			}
+			a.notify("Inline Completion Provider: Auto")
+		},
+	})
+	for _, p := range providers {
+		st := p
+		detail := st.Entry.Manifest.ID
+		if a.cfg.InlineCompletionPlugin == st.Entry.Manifest.ID {
+			detail += " · active"
+		}
+		items = append(items, item{
+			Label:  st.Entry.Manifest.Name,
+			Detail: detail,
+			Action: func() {
+				a.cfg.InlineCompletionPlugin = st.Entry.Manifest.ID
+				if a.cfg.FilePath != "" {
+					_ = config.SaveInlineCompletionPlugin(a.cfg.FilePath, st.Entry.Manifest.ID)
+				}
+				a.notify("Inline Completion Provider: " + st.Entry.Manifest.Name)
+			},
+		})
+	}
+	a.setModal(&modal{
+		Title:      "Inline Completion Provider",
+		Compact:    true,
+		AutoHeight: true,
+		Hint:       "↑/↓ choose · Enter saves · Esc cancels",
+		Items:      items,
+	})
+}

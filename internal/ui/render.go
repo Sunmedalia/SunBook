@@ -393,6 +393,8 @@ func (a *App) drawEditor(group int) {
 		return
 	}
 	a.editorRows[group] = nil
+	a.ghostVirtual[group] = ghostVirtualSpan{}
+	ghostLines, hasGhost := a.activeGhostLinesFor(group)
 	b := v.Doc.Buffer
 	textRight := r.X + r.W - a.editorScrollbarWidth(group)
 	gutter := a.gutter(v)
@@ -428,8 +430,7 @@ func (a *App) drawEditor(group int) {
 	}
 	scope := a.activeIndentScope(group)
 	tabSize := a.indentTabSize()
-	for dy := 0; dy < r.H; dy++ {
-		row := v.Top + dy
+	for dy, row := 0, v.Top; dy < r.H; dy, row = dy+1, row+1 {
 		y := r.Y + dy
 		if row >= b.LineCount() {
 			a.put(r.X, y, gutter, "  ·", a.base.Foreground(a.colors.border))
@@ -460,11 +461,23 @@ func (a *App) drawEditor(group int) {
 		}
 		col := 0
 		inLeadingWS := true
+		rowHasGhost := hasGhost && row == current
+		ghostDrawn := false
+		ghostTail := ""
+		ghostStyle := a.inlineGhostStyle(lineStyle)
 		g := uniseg.NewGraphemes(line)
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > offset })
 		for g.Next() {
 			lo, hi := g.Positions()
 			p := offset + lo
+			if rowHasGhost && !ghostDrawn && p >= head {
+				ghostDrawn = true
+				col = a.drawGhostRun(r, y, gutter, col, v.Left, textRight, tabSize, ghostLines[0], ghostStyle)
+				if len(ghostLines) > 1 {
+					ghostTail = line[lo:]
+					break
+				}
+			}
 			str := g.Str()
 			gw := max(1, g.Width())
 			tab := str == "\t"
@@ -527,7 +540,10 @@ func (a *App) drawEditor(group int) {
 				break
 			}
 		}
-		if inLeadingWS {
+		if rowHasGhost && !ghostDrawn {
+			col = a.drawGhostRun(r, y, gutter, col, v.Left, textRight, tabSize, ghostLines[0], ghostStyle)
+		}
+		if inLeadingWS && !rowHasGhost {
 			a.drawBlankIndentGuides(b, row, y, r.X, gutter, v.Left, textRight, col, lineStyle, scope)
 		}
 		for _, sel := range rowSelections {
@@ -545,10 +561,13 @@ func (a *App) drawEditor(group int) {
 				}
 			}
 		}
-		if group == a.active && row == current {
+		if group == a.active && row == current && !rowHasGhost {
 			if !a.drawInlineDiagnostic(r, y, gutter, col, v.Left, textRight, lineStyle, diags, row) && blameText != "" {
 				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
 			}
+		}
+		if rowHasGhost && len(ghostLines) > 1 {
+			a.drawGhostVirtualLines(group, r, &dy, gutter, v.Left, textRight, tabSize, ghostLines, ghostTail)
 		}
 	}
 	if a.editorScrollbarWidth(group) > 0 {
@@ -578,6 +597,8 @@ func (a *App) drawEditorDisplayMap(group int) {
 	}
 	rows := editor.BuildVisibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
 	a.editorRows[group] = rows
+	a.ghostVirtual[group] = ghostVirtualSpan{}
+	ghostLines, hasGhost := a.activeGhostLinesFor(group)
 
 	current, currentColByte := b.Position(v.Head())
 	hl := a.highlight[v.Doc]
@@ -611,13 +632,13 @@ func (a *App) drawEditorDisplayMap(group int) {
 	scope := a.activeIndentScope(group)
 	tabSize := a.indentTabSize()
 	cursorX, cursorY := -1, -1
-	for dy := 0; dy < r.H; dy++ {
+	for dy, rowIdx := 0, 0; dy < r.H; dy, rowIdx = dy+1, rowIdx+1 {
 		y := r.Y + dy
-		if dy >= len(rows) {
+		if rowIdx >= len(rows) {
 			a.put(r.X, y, gutter, "  ·", a.base.Foreground(a.colors.border))
 			continue
 		}
-		dr := rows[dy]
+		dr := rows[rowIdx]
 		row := dr.LogicalRow
 		lineStyle := a.base
 		if group == a.active && row == current {
@@ -663,6 +684,13 @@ func (a *App) drawEditorDisplayMap(group int) {
 			}
 		}
 
+		hasNextCont := rowIdx+1 < len(rows) && rows[rowIdx+1].LogicalRow == row && rows[rowIdx+1].Continuation
+		inCursorSeg := row == current && currentColByte >= dr.StartByte && (currentColByte < dr.EndByte || (!hasNextCont && currentColByte <= dr.EndByte))
+		segHasGhost := hasGhost && inCursorSeg && dr.FoldedLines == 0
+		ghostDrawn := false
+		ghostTail := ""
+		ghostStyle := a.inlineGhostStyle(lineStyle)
+
 		col := 0
 		inLeadingWS := !dr.Continuation && dr.StartByte == 0
 		g := uniseg.NewGraphemes(seg)
@@ -670,6 +698,14 @@ func (a *App) drawEditorDisplayMap(group int) {
 		for g.Next() {
 			lo, hi := g.Positions()
 			p := segOffset + lo
+			if segHasGhost && !ghostDrawn && p >= head {
+				ghostDrawn = true
+				col = a.drawGhostRun(r, y, gutter, col, left, textRight, tabSize, ghostLines[0], ghostStyle)
+				if len(ghostLines) > 1 {
+					ghostTail = seg[lo:]
+					break
+				}
+			}
 			str := g.Str()
 			gw := max(1, g.Width())
 			tab := str == "\t"
@@ -732,7 +768,10 @@ func (a *App) drawEditorDisplayMap(group int) {
 				break
 			}
 		}
-		if inLeadingWS && dr.EndByte == len(line) {
+		if segHasGhost && !ghostDrawn {
+			col = a.drawGhostRun(r, y, gutter, col, left, textRight, tabSize, ghostLines[0], ghostStyle)
+		}
+		if inLeadingWS && dr.EndByte == len(line) && !segHasGhost {
 			a.drawBlankIndentGuides(b, row, y, r.X, gutter, left, textRight, col, lineStyle, scope)
 		}
 
@@ -768,21 +807,20 @@ func (a *App) drawEditorDisplayMap(group int) {
 					}
 				}
 			}
-			if group == a.active && row == current && dr.FoldedLines == 0 {
+			if group == a.active && row == current && dr.FoldedLines == 0 && !segHasGhost {
 				if !a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row) && blameText != "" {
 					a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
 				}
 			}
 		}
 
-		if row == current && cursorX < 0 {
-			hasNextCont := dy+1 < len(rows) && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
-			inSeg := currentColByte >= dr.StartByte && (currentColByte < dr.EndByte || (!hasNextCont && currentColByte <= dr.EndByte))
-			if inSeg {
-				relCol := text.Column(seg, currentColByte-dr.StartByte, a.cfg.TabSize)
-				cursorX = r.X + gutter + relCol - left
-				cursorY = y
-			}
+		if inCursorSeg && cursorX < 0 {
+			relCol := text.Column(seg, currentColByte-dr.StartByte, a.cfg.TabSize)
+			cursorX = r.X + gutter + relCol - left
+			cursorY = y
+		}
+		if segHasGhost && len(ghostLines) > 1 {
+			a.drawGhostVirtualLines(group, r, &dy, gutter, left, textRight, tabSize, ghostLines, ghostTail)
 		}
 	}
 
@@ -791,6 +829,62 @@ func (a *App) drawEditorDisplayMap(group int) {
 	}
 	if group == a.active && a.focus == "editor" && a.modal == nil && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y && cursorY < r.Y+r.H {
 		a.screen.ShowCursor(cursorX, cursorY)
+	}
+}
+
+func (a *App) drawGhostRun(r rect, y, gutter, col, left, textRight, tabSize int, s string, style tcell.Style) int {
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		str := g.Str()
+		gw := max(1, g.Width())
+		if str == "\t" {
+			gw = tabSize - col%tabSize
+			for dx := 0; dx < gw; dx++ {
+				xx := r.X + gutter + col - left + dx
+				if xx >= r.X+gutter && xx < textRight {
+					a.put(xx, y, 1, " ", style)
+				}
+			}
+		} else {
+			xx := r.X + gutter + col - left
+			if xx >= r.X+gutter && xx+gw <= textRight {
+				a.put(xx, y, gw, str, style)
+			}
+		}
+		col += gw
+		if r.X+gutter+col-left >= textRight {
+			break
+		}
+	}
+	return col
+}
+
+func (a *App) drawGhostVirtualLines(group int, r rect, dy *int, gutter, left, textRight, tabSize int, ghostLines []string, tail string) {
+	if len(ghostLines) <= 1 || *dy+1 >= r.H {
+		return
+	}
+	startDY := *dy + 1
+	count := 0
+	ghostStyle := a.inlineGhostStyle(a.base)
+	gutterStyle := a.base.Foreground(a.colors.border)
+	for gi := 1; gi < len(ghostLines) && *dy+1 < r.H; gi++ {
+		*dy++
+		count++
+		y := r.Y + *dy
+		a.put(r.X+gutter-1, y, 1, "┆", gutterStyle)
+		col := a.drawGhostRun(r, y, gutter, 0, left, textRight, tabSize, ghostLines[gi], ghostStyle)
+		if gi == len(ghostLines)-1 && tail != "" {
+			a.drawGhostRun(r, y, gutter, col, left, textRight, tabSize, tail, a.base)
+		} else if *dy == r.H-1 && gi < len(ghostLines)-1 {
+			rem := fmt.Sprintf(" … (+%d lines)", len(ghostLines)-1-gi)
+			rx := r.X + gutter + col - left
+			if rx >= r.X+gutter && rx < textRight {
+				a.put(rx, y, textRight-rx, fitLabel(rem, textRight-rx), a.base.Foreground(a.colors.muted).Dim(true))
+			}
+		}
+	}
+	if count > 0 {
+		a.ghostVirtual[group] = ghostVirtualSpan{StartDY: startDY, Count: count}
 	}
 }
 
@@ -1146,7 +1240,15 @@ func (a *App) drawCompletion() {
 	visibleRows := min(8, len(c.Items), max(1, h-4))
 	boxH := visibleRows + 2
 	sel := max(0, min(c.Selected, len(c.Items)-1))
-	top := max(0, sel-visibleRows+1)
+	c.Selected = sel
+	maxTop := max(0, len(c.Items)-visibleRows)
+	top := max(0, min(c.Top, maxTop))
+	if sel < top {
+		top = sel
+	} else if sel >= top+visibleRows {
+		top = sel - visibleRows + 1
+	}
+	c.Top = top
 
 	maxW := min(64, max(4, w-2))
 	minW := min(28, maxW)
@@ -1188,7 +1290,8 @@ func (a *App) drawCompletion() {
 			a.fill(rect{x + 1, y + 1, sw, sh}, a.base.Background(a.colors.shadow))
 		}
 	}
-	a.fill(rect{x, y, width, boxH}, a.chrome)
+	c.Rect = rect{x, y, width, boxH}
+	a.fill(c.Rect, a.chrome)
 	border := a.chrome.Foreground(a.colors.border)
 	a.put(x, y, width, "╭"+strings.Repeat("─", max(0, width-2))+"╮", border)
 	a.put(x, y+boxH-1, width, "╰"+strings.Repeat("─", max(0, width-2))+"╯", border)
@@ -1241,7 +1344,16 @@ func (a *App) drawCompletion() {
 		if idx == sel {
 			labelStyle = labelStyle.Bold(true)
 		}
-		a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)
+		var matches []int
+		if idx < len(c.Matches) {
+			matches = c.Matches[idx]
+		}
+		if len(matches) > 0 {
+			hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+			a.putMatchedLabel(labelX, rowY, labelW, it.Label, matches, labelStyle, hiStyle)
+		} else {
+			a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)
+		}
 	}
 }
 func (a *App) drawModal() {

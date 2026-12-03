@@ -109,13 +109,9 @@ type docSyntaxState struct {
 	pendingEdits []gotreesitter.InputEdit
 	needsFull    bool
 	folds        []syntax.FoldRange
+	symbols      []syntax.CompletionSymbol
 	lastSymbols  []syntax.SymbolCrumb
 	closed       bool
-}
-type completionState struct {
-	Doc                     *editor.Document
-	Version, Head, Selected int
-	Items                   []lsp.Completion
 }
 type App struct {
 	screen                                                tcell.Screen
@@ -223,6 +219,17 @@ type App struct {
 	completionCancel                                      context.CancelFunc
 	completion                                            *completionState
 	completionDue                                         time.Time
+	completionTriggerKind                                 int
+	completionTriggerChar                                 string
+	completionPreserving                                  bool
+	inlineCompletion                                      *inlineCompletionState
+	inlineCompletionDue                                   time.Time
+	inlineCompletionPollDue                               time.Time
+	inlineCompletionPending                               *inlineCompletionPending
+	inlineCompletionInFlight                              bool
+	inlineCompletionReqID                                 uint64
+	inlineCompletionPreserving                            bool
+	ghostVirtual                                          [2]ghostVirtualSpan
 	inlineDiagnosticsDisabled                             bool
 	hoverFloat                                            *hoverFloatState
 	sigFloat                                              *signatureFloatState
@@ -673,9 +680,11 @@ func (a *App) changed(d *editor.Document) {
 	}
 	a.scheduleHighlight(d)
 	a.onGitDocumentChanged(d)
-	a.completion = nil
-	if a.focus == "editor" {
-		a.completionDue = time.Now().Add(450 * time.Millisecond)
+	if !a.completionPreserving || (a.completion != nil && a.completion.Doc != d) {
+		a.completion = nil
+	}
+	if !a.inlineCompletionPreserving || (a.inlineCompletion != nil && a.inlineCompletion.Doc != d) {
+		a.clearInlineCompletion()
 	}
 }
 func (a *App) apply(edits []text.Edit) bool {
@@ -998,7 +1007,11 @@ func (a *App) status() string {
 	if language == "" {
 		language = "Plain text"
 	}
-	return fmt.Sprintf("%s   %s · %s   %s", position, mode, eol, language)
+	base := fmt.Sprintf("%s   %s · %s   %s", position, mode, eol, language)
+	if hint := a.inlineCompletionStatusHint(); hint != "" {
+		return hint + "   " + base
+	}
+	return base
 }
 
 func positionLabel(row, col int) string { return fmt.Sprintf("Ln %d, Col %d", row+1, col+1) }

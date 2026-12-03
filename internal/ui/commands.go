@@ -158,6 +158,16 @@ func (a *App) registerCommands() {
 		{"search.paths", "Search: Include / Exclude Files", "", a.toggleSearchPaths},
 		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.searchError) }},
 		{"language.complete", "Language: Trigger Completion", "ctrl+space", func() { a.requestCompletion(true) }},
+		{"completion.settings", "Completion: Settings…", "", a.completionSettingsMenu},
+		{"completion.toggleAuto", "Completion: Toggle Auto-Trigger", "", a.toggleAutoTriggerCompletion},
+		{"completion.toggleLocalFallback", "Completion: Toggle Local Fallback", "", a.toggleLocalCompletionFallback},
+		{"inlineCompletion.toggle", "Completion: Toggle Inline Ghost Text", "", a.toggleInlineCompletion},
+		{"inlineCompletion.trigger", "Inline Completion: Trigger", "alt+\\", func() { a.triggerInlineCompletion(true) }},
+		{"inlineCompletion.accept", "Inline Completion: Accept", "", func() { a.acceptInlineCompletion() }},
+		{"inlineCompletion.acceptWord", "Inline Completion: Accept Next Word", "", func() { a.acceptInlineCompletionWord() }},
+		{"inlineCompletion.next", "Inline Completion: Next Suggestion", "", func() { a.cycleInlineCompletion(1) }},
+		{"inlineCompletion.prev", "Inline Completion: Previous Suggestion", "", func() { a.cycleInlineCompletion(-1) }},
+		{"inlineCompletion.dismiss", "Inline Completion: Dismiss", "", a.clearInlineCompletion},
 		{"language.hover", "Language: Hover", "alt+h", a.hover},
 		{"language.signatureHelp", "Language: Signature Help", "alt+shift+h", a.signatureHelp},
 		{"language.definition", "Language: Go to Definition", "f12", func() { a.definition(false) }},
@@ -257,6 +267,9 @@ func (a *App) execute(id string) {
 		if cmd.ID == id {
 			a.completion = nil
 			a.completionDue = zeroTime
+			if !strings.HasPrefix(id, "inlineCompletion.") {
+				a.clearInlineCompletion()
+			}
 			a.hoverFloat = nil
 			if id != "language.signatureHelp" && id != "language.hover" && id != "view.inlineDiagnostics" {
 				a.clearSignatureHelp()

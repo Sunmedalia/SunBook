@@ -171,6 +171,43 @@ class PluginSDKTests(unittest.TestCase):
         self.assertEqual(plugin.dispatch("execute", {"command": "status"})["statusBar"]["text"], "")
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
+    def test_inline_completion_requires_capability_and_valid_payload(self):
+        plugin = sdk.Plugin({"complete": lambda doc: {"inlineCompletion": {"items": [{"text": "return err\n}"}]}}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "complete"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["completion.inline.v1"]})
+        got = plugin.dispatch("execute", {
+            "command": "complete",
+            "inlineCompletion": {"path": "/app/main.go", "language": "go", "prefix": "if err != nil {\n\t", "suffix": "", "requestId": 7},
+        })
+        self.assertEqual(got["inlineCompletion"]["items"][0]["text"], "return err\n}")
+        self.assertEqual(plugin.inline_completion["requestId"], 7)
+        # Context resets per invocation.
+        plugin.dispatch("execute", {"command": "complete"})
+        self.assertIsNone(plugin.inline_completion)
+        for bad in (
+            "not-an-object",
+            {},
+            {"items": "bad"},
+            {"items": [{"text": "a"}, {"text": "b"}, {"text": "c"}, {"text": "d"}]},
+            {"items": [{}]},
+            {"items": [{"text": "bad\x1b[31m"}]},
+            {"items": [{"text": "bad\0nul"}]},
+            {"items": [{"text": "x" * (8 * 1024 + 1)}]},
+            {"items": [{"text": "\n".join(["x"] * 33)}]},
+        ):
+            plugin.commands["complete"] = lambda doc, b=bad: {"inlineCompletion": b}
+            with self.assertRaises(sdk.PluginError):
+                plugin.dispatch("execute", {"command": "complete"})
+        plugin.commands["complete"] = lambda doc: {"inlineCompletion": {"items": [{"text": "ok"}]}, "edits": [{"start": 0, "end": 0, "text": "x"}]}
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "complete"})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "complete", "inlineCompletion": []})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
     def test_vendored_example_sdk_matches(self):
         canonical = (ROOT / "sdk/python/sunbook_plugin.py").read_bytes()
         for vendored in (ROOT / "examples").glob("*/sunbook_plugin.py"):

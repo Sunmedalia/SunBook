@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -114,6 +115,15 @@ func (r *runtime) invoke(ctx context.Context, inv Invocation) (Result, error) {
 }
 func (r *runtime) invokeStatusBar(ctx context.Context, inv Invocation) (Result, error) {
 	inv.statusBarPoll = true
+	return r.invokeNonBlocking(ctx, inv)
+}
+
+func (r *runtime) invokeInlineCompletion(ctx context.Context, inv Invocation) (Result, error) {
+	inv.inlineCompletionPoll = true
+	return r.invokeNonBlocking(ctx, inv)
+}
+
+func (r *runtime) invokeNonBlocking(ctx context.Context, inv Invocation) (Result, error) {
 	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
 	r.mu.Lock()
 	state := r.status.State
@@ -206,7 +216,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1", "completion.inline.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -246,8 +256,9 @@ func (r *runtime) loop(healthEvery time.Duration) {
 					job.result <- callResult{err: fmt.Errorf("plugin is %s", r.snapshot().State)}
 					return
 				}
+				quietPoll := job.invocation.statusBarPoll || job.invocation.inlineCompletionPoll
 				timeout := 5 * time.Second
-				if job.invocation.statusBarPoll {
+				if quietPoll {
 					timeout = 2 * time.Second
 				} else {
 					r.set(Busy, nil, p, time.Time{})
@@ -273,11 +284,22 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
 					err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
 				}
-				if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil) {
-					err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, terminal or status bar actions"}
+				if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil || result.InlineCompletion != nil) {
+					err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, terminal, status bar or inline completion actions"}
 				}
-				if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil) {
-					err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews or terminal actions"}
+				if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.InlineCompletion != nil) {
+					err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews, terminal or inline completion actions"}
+				}
+				if err == nil && job.invocation.inlineCompletionPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil) {
+					err = &RPCError{Code: -32602, Message: "inline completion calls cannot return document edits, previews, terminal or status bar actions"}
+				}
+				if err == nil && !job.invocation.inlineCompletionPoll && result.InlineCompletion != nil {
+					err = &RPCError{Code: -32602, Message: "inlineCompletion results are only valid for inline completion invocations"}
+				}
+				if err == nil && result.InlineCompletion != nil {
+					if icErr := validateInlineCompletionResult(result.InlineCompletion); icErr != nil {
+						err = icErr
+					}
 				}
 				if err == nil && result.StatusBar != nil {
 					if sbErr := validateStatusBarResult(result.StatusBar); sbErr != nil {
@@ -302,7 +324,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 					scheduleFault(err)
 				} else {
 					finish()
-					if !job.invocation.statusBarPoll {
+					if !quietPoll {
 						r.set(Ready, nil, p, time.Time{})
 					}
 				}
@@ -354,6 +376,39 @@ func validateStatusBarResult(sb *StatusBarResult) error {
 	}
 	if sb.IntervalSeconds < 0 || sb.IntervalSeconds > 300 {
 		return errors.New("invalid statusBar intervalSeconds; expected 1–300")
+	}
+	return nil
+}
+
+func validateInlineCompletionResult(ic *InlineCompletionResult) error {
+	if ic == nil {
+		return nil
+	}
+	if len(ic.Items) > MaxInlineCompletionItems {
+		return fmt.Errorf("inlineCompletion returned more than %d items", MaxInlineCompletionItems)
+	}
+	for i := range ic.Items {
+		txt := ic.Items[i].Text
+		if !utf8.ValidString(txt) || strings.ContainsRune(txt, 0) {
+			return errors.New("invalid inlineCompletion text; expected UTF-8 without NUL")
+		}
+		txt = strings.ReplaceAll(txt, "\r\n", "\n")
+		txt = strings.ReplaceAll(txt, "\r", "\n")
+		if len(txt) > MaxInlineCompletionText {
+			return fmt.Errorf("inlineCompletion item exceeds %d bytes", MaxInlineCompletionText)
+		}
+		if strings.Count(txt, "\n")+1 > MaxInlineCompletionLines {
+			return fmt.Errorf("inlineCompletion item exceeds %d lines", MaxInlineCompletionLines)
+		}
+		for _, r := range txt {
+			if unicode.IsControl(r) && r != '\n' && r != '\t' {
+				return errors.New("invalid inlineCompletion text; disallowed control characters")
+			}
+			if unicode.Is(unicode.Cf, r) {
+				return errors.New("invalid inlineCompletion text; disallowed format characters")
+			}
+		}
+		ic.Items[i].Text = txt
 	}
 	return nil
 }

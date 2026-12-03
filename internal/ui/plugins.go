@@ -204,6 +204,9 @@ func (a *App) selectedPlugin() (plugin.Status, bool) {
 func pluginRunnableCommands(m plugin.Manifest) []plugin.Command {
 	var primary, tests []plugin.Command
 	for _, c := range m.Commands {
+		if m.IsInlineCompletionCommand(c.ID) {
+			continue
+		}
 		if m.IsSettingsTest(c.ID) {
 			tests = append(tests, c)
 		} else {
@@ -226,6 +229,8 @@ func pluginPermissionSummary(m plugin.Manifest) string {
 			short = append(short, "edit")
 		case plugin.Network:
 			short = append(short, "network")
+		case plugin.InlineCompletion:
+			short = append(short, "inline-complete")
 		default:
 			short = append(short, p)
 		}
@@ -593,6 +598,13 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription()}
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
+	}
+	if status.Entry.Manifest.Allows(plugin.InlineCompletion) {
+		note := "Inline Completion: receives a bounded window of code around the cursor automatically after typing pauses to suggest ghost text (never edits files without Tab/accept)"
+		if status.Entry.Manifest.Allows(plugin.Network) {
+			note += "; with network enabled, cursor snippets may be sent to your configured AI service"
+		}
+		body = append(body, note)
 	}
 	body = append(body, status.Entry.Manifest.Description, "Package changes require review. Enable trusted code only.")
 	a.modal.Body = body

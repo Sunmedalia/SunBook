@@ -194,6 +194,13 @@ func styleInlineBlame(base tcell.Style, font config.FontDisplayStyle) tcell.Styl
 	return base
 }
 
+func styleInlineGhostText(base tcell.Style, font config.FontDisplayStyle) tcell.Style {
+	if font.AllowItalic {
+		base = base.Italic(true)
+	}
+	return base.Dim(true)
+}
+
 func styleChromeHeading(base tcell.Style, font config.FontDisplayStyle) tcell.Style {
 	if font.ChromeHeadingBold && font.AllowBold {
 		return base.Bold(true)

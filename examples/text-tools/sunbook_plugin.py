@@ -12,6 +12,9 @@ import unicodedata
 API_VERSION = 1
 MAX_MESSAGE = 4 * 1024 * 1024
 MAX_TERMINAL_TEXT = 256 * 1024
+MAX_INLINE_COMPLETION_TEXT = 8 * 1024
+MAX_INLINE_COMPLETION_LINES = 32
+MAX_INLINE_COMPLETION_ITEMS = 3
 STATUS_BAR_TONES = ("", "normal", "muted", "accent", "success", "warning", "danger")
 
 
@@ -21,6 +24,23 @@ def _valid_status_bar_text(value, max_bytes):
     for ch in value:
         cat = unicodedata.category(ch)
         if cat in ("Cc", "Cf"):
+            return False
+    return True
+
+
+def _valid_inline_completion_text(value):
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    if len(normalized.encode("utf-8")) > MAX_INLINE_COMPLETION_TEXT:
+        return False
+    if normalized.count("\n") + 1 > MAX_INLINE_COMPLETION_LINES:
+        return False
+    for ch in normalized:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            return False
+        if cat == "Cc" and ch not in ("\n", "\t"):
             return False
     return True
 
@@ -46,6 +66,7 @@ class Plugin:
         self.capabilities = set()
         self.settings = {}
         self.terminals = []
+        self.inline_completion = None
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -68,8 +89,12 @@ class Plugin:
             terminals = params.get("terminals", [])
             if not isinstance(terminals, list) or any(not isinstance(item, dict) for item in terminals):
                 raise PluginError("terminals must be an array of objects", -32602)
+            inline_ctx = params.get("inlineCompletion")
+            if inline_ctx is not None and not isinstance(inline_ctx, dict):
+                raise PluginError("inlineCompletion must be an object", -32602)
             self.settings = dict(settings)
             self.terminals = [dict(item) for item in terminals]
+            self.inline_completion = dict(inline_ctx) if inline_ctx is not None else None
             result = self.commands[command](params.get("document"))
             if not isinstance(result, dict):
                 raise PluginError("Command must return a result object")
@@ -148,6 +173,19 @@ class Plugin:
                 interval = sb.get("intervalSeconds")
                 if interval is not None and (type(interval) is not int or not 1 <= interval <= 300):
                     raise PluginError("statusBar.intervalSeconds must be an integer between 1 and 300")
+            if "inlineCompletion" in result:
+                ic = result["inlineCompletion"]
+                if "completion.inline.v1" not in self.capabilities:
+                    raise PluginError("Update SunBook to a version that supports inline completion plugins.")
+                if result.get("edits") or result.get("preview") is not None or result.get("terminal") is not None or result.get("statusBar") is not None:
+                    raise PluginError("inlineCompletion cannot be combined with edits, preview, terminal or statusBar")
+                if not isinstance(ic, dict) or not isinstance(ic.get("items"), list):
+                    raise PluginError("inlineCompletion.items must be an array")
+                if len(ic["items"]) > MAX_INLINE_COMPLETION_ITEMS:
+                    raise PluginError(f"inlineCompletion.items allows at most {MAX_INLINE_COMPLETION_ITEMS} entries")
+                for item in ic["items"]:
+                    if not isinstance(item, dict) or "text" not in item or not _valid_inline_completion_text(item["text"]):
+                        raise PluginError("inlineCompletion item text must be UTF-8 up to 8 KiB and 32 lines without control characters")
             return result
         raise PluginError("Unknown method", -32601)
 

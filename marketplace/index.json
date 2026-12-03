@@ -2,6 +2,17 @@
   "schemaVersion": 1,
   "plugins": [
     {
+      "id": "ai-complete",
+      "name": "AI Complete",
+      "version": "1.0.0",
+      "description": "AI inline ghost-text code completion (FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
+      "author": "Sunmedalia",
+      "repository": "https://github.com/Sunmedalia/SunBook-plugins",
+      "runtime": "Python 3.9+ (python3)",
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.0.0.zip",
+      "sha256": "3378d8ba78d2a442922bd766d382a2a3f404dbfc1bb44368916bda019311ec4b"
+    },
+    {
       "id": "ai-explain",
       "name": "AI Explain",
       "version": "1.3.3",
@@ -10,7 +21,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.3.zip",
-      "sha256": "81be9235fba8c0eff429d78a8e93eacf6cd4c46f6e3601944b6a1c988011da8e"
+      "sha256": "0b70bd984f9ac8e022a2220753b0ad215b12a7617cbaa8bce1092582b44c977c"
     },
     {
       "id": "markdown-tools",
@@ -21,7 +32,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.5.zip",
-      "sha256": "f6f8551ed441593f8e74468ea62af90a694af603ea354c30638ae276759125f4"
+      "sha256": "0eab4badfc75670a7a731a98f2c0069a40bb29355f13df3f75668d4bb388663b"
     },
     {
       "id": "send-to-terminal",
@@ -32,7 +43,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.1.zip",
-      "sha256": "8fa1a561ca2456aec512da0f89f2af00e95dbda68dc99f946664b36562477bdb"
+      "sha256": "e816ffd37f6441436698abbf73523e8474847c8242988f95ac76f321f05b1e3f"
     },
     {
       "id": "system-monitor",
@@ -43,7 +54,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.0.0.zip",
-      "sha256": "a8c387cf4e36b569e0ac9f3c47740a92b1fed39d856d0fd2051027fdc9876c8e"
+      "sha256": "a9b52ddebd4739c59cd5dea0515820df38d86f20b9e7d0f602955e72ef89690e"
     },
     {
       "id": "text-tools",
@@ -54,7 +65,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.5.zip",
-      "sha256": "be8fc0bba42a7f958be8b929461228271c491a28693fa66e30edbc9556ad23ad"
+      "sha256": "0ceda531404ade654d8e62ad785c5871c7eb7f99b6524173ed809c3ac09f88f8"
     }
   ]
 }

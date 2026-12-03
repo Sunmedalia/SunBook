@@ -211,6 +211,7 @@ func (a *App) setReadOnly(ro bool) {
 		a.cancelLSPNavigation()
 		a.completion = nil
 		a.completionDue = zeroTime
+		a.clearInlineCompletion()
 		a.gitSeq++
 		a.git = gitservice.Status{}
 		a.gitError = gitReadOnlyDisabledMessage
@@ -267,6 +268,7 @@ func readOnlyBlockedCommand(id string) bool {
 		"edit.comment", "edit.indent", "edit.outdent", "edit.moveUp", "edit.moveDown",
 		"search.replace", "search.workspaceReplace",
 		"language.complete", "language.codeAction", "language.rename", "language.format", "language.restart",
+		"inlineCompletion.trigger", "inlineCompletion.accept", "inlineCompletion.acceptWord",
 		"git.stage", "git.unstage", "git.commit",
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",

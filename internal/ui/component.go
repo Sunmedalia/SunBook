@@ -95,6 +95,9 @@ func (c *overlayCompositor) HandleTopMouse(a *App, x, y int, fresh bool, wheel i
 		if (signatureFloatOverlay{}).Active(a) && (signatureFloatOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
 			return true
 		}
+		if (completionOverlay{}).Active(a) && (completionOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
+			return true
+		}
 	}
 	return false
 }
@@ -114,7 +117,9 @@ func (completionOverlay) HandleKey(a *App, _ *tcell.EventKey, _ string) bool {
 	// Completion keys are handled within editorKey so typing updates the buffer.
 	return false
 }
-func (completionOverlay) HandleMouse(*App, int, int, bool, int) bool { return false }
+func (completionOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	return a.handleCompletionMouse(x, y, fresh, wheel)
+}
 
 type modalOverlay struct{}
 

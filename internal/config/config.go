@@ -77,10 +77,16 @@ type Config struct {
 	ActivityIcons    string                       `json:"activityIcons"`
 	FileIcons        string                       `json:"fileIcons"`
 	FontDisplay      string                       `json:"fontDisplay,omitempty"`
-	WordWrap         string                       `json:"wordWrap,omitempty"`
-	AutoPairs        bool                         `json:"autoPairs"`
-	RestoreSession   bool                         `json:"restoreSession"`
-	TrustedFolders   []string                     `json:"trustedFolders,omitempty"`
+	WordWrap                   string                       `json:"wordWrap,omitempty"`
+	AutoPairs                  bool                         `json:"autoPairs"`
+	RestoreSession             bool                         `json:"restoreSession"`
+	CompletionAutoTrigger      *bool                        `json:"completionAutoTrigger,omitempty"`
+	CompletionLocalFallback    *bool                        `json:"completionLocalFallback,omitempty"`
+	InlineCompletion           *bool                        `json:"inlineCompletion,omitempty"`
+	InlineCompletionDebounceMs int                          `json:"inlineCompletionDebounceMs,omitempty"`
+	InlineCompletionExclude    []string                     `json:"inlineCompletionExclude,omitempty"`
+	InlineCompletionPlugin     string                       `json:"inlineCompletionPlugin,omitempty"`
+	TrustedFolders             []string                     `json:"trustedFolders,omitempty"`
 	TabSize          int                          `json:"tabSize"`
 	InsertSpaces     bool                         `json:"insertSpaces"`
 	Shell            string                       `json:"shell"`
@@ -178,6 +184,9 @@ func Load(path string) (Config, error) {
 	if c.TabSize < 1 || c.TabSize > 16 {
 		return c, fmt.Errorf("tabSize must be between 1 and 16")
 	}
+	if c.InlineCompletionDebounceMs != 0 && (c.InlineCompletionDebounceMs < 150 || c.InlineCompletionDebounceMs > 3000) {
+		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
+	}
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
 	}
@@ -186,6 +195,20 @@ func Load(path string) (Config, error) {
 	}
 	return c, nil
 }
+func (c Config) AutoTriggerCompletion() bool {
+	return c.CompletionAutoTrigger == nil || *c.CompletionAutoTrigger
+}
+
+func (c Config) LocalCompletionFallback() bool {
+	return c.CompletionLocalFallback == nil || *c.CompletionLocalFallback
+}
+
+func (c Config) InlineCompletionEnabled() bool {
+	return c.InlineCompletion == nil || *c.InlineCompletion
+}
+
+func BoolPtr(v bool) *bool { return &v }
+
 func Language(path string) (string, string) {
 	switch filepath.Ext(path) {
 	case ".go":

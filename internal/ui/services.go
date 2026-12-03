@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -157,9 +155,11 @@ func (a *App) runHighlight(d *editor.Document) {
 			}
 			var rawSpans []syntax.Span
 			var folds []syntax.FoldRange
+			var symbols []syntax.CompletionSymbol
 			if doc != nil {
 				rawSpans = doc.HighlightAll()
 				folds = doc.FoldRanges()
+				symbols = doc.CompletionSymbols()
 			}
 			spans := styleSyntaxSpansWithFont(rawSpans, bg, syntaxName, font)
 			a.post(func() {
@@ -172,6 +172,7 @@ func (a *App) runHighlight(d *editor.Document) {
 				}
 				st.doc = doc
 				st.folds = folds
+				st.symbols = symbols
 				if themeSeq != a.themeSeq {
 					return
 				}
@@ -346,127 +347,6 @@ func (a *App) request(method, capability string, extra map[string]any, done func
 			done(d, raw)
 		})
 	})
-}
-func (a *App) requestCompletion(manual bool) {
-	if a.focus != "editor" || a.modal != nil {
-		return
-	}
-	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil || !c.Supports("completionProvider") {
-		if manual {
-			a.notify("Completion unavailable; check language server")
-		}
-		return
-	}
-	head := a.view().Head()
-	if len(a.view().Selections) != 1 || !a.view().Selections[0].Empty() {
-		return
-	}
-	if !manual {
-		if head == 0 {
-			return
-		}
-		prev := d.Buffer.ByteAt(head - 1)
-		if prev != '.' && !(prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev == '_') {
-			return
-		}
-	}
-	version := d.Buffer.Version
-	a.cancelCompletion()
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.completionCancel = cancel
-	c.Request(ctx, "textDocument/completion", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "position": lsp.At(d.Buffer, head), "context": map[string]int{"triggerKind": 1}}, func(raw json.RawMessage, err error) {
-		a.post(func() {
-			if err != nil {
-				if manual {
-					a.showError(err)
-				}
-				return
-			}
-			if a.view().Doc != d || d.Buffer.Version != version || a.view().Head() != head || a.modal != nil || a.focus != "editor" {
-				return
-			}
-			items, e := lsp.ParseCompletion(raw)
-			if e != nil {
-				a.showError(e)
-				return
-			}
-			if len(items) > 200 {
-				items = items[:200]
-			}
-			if len(items) > 0 {
-				a.completion = &completionState{Doc: d, Version: version, Head: head, Items: items}
-			} else if manual {
-				a.notify("No completions")
-			}
-		})
-	})
-}
-func (a *App) acceptCompletion() {
-	if a.requireWritable() {
-		return
-	}
-	c := a.completion
-	if c == nil {
-		return
-	}
-	a.completion = nil
-	if c.Doc != a.view().Doc || c.Version != c.Doc.Buffer.Version {
-		return
-	}
-	it := c.Items[c.Selected]
-	s := it.InsertText
-	if s == "" {
-		s = it.Label
-	}
-	lo, hi := c.Head, c.Head
-	b := c.Doc.Buffer
-	for lo > 0 {
-		p := b.Prev(lo)
-		r, _ := utf8.DecodeRuneInString(b.Slice(p, lo))
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
-			break
-		}
-		lo = p
-	}
-	edit := text.Edit{Start: lo, End: hi, Text: s}
-	if it.TextEdit != nil {
-		rng := it.TextEdit.Range
-		if rng == nil {
-			rng = it.TextEdit.Replace
-		}
-		if rng == nil {
-			rng = it.TextEdit.Insert
-		}
-		if rng != nil {
-			edit.Start = lsp.Offset(c.Doc.Buffer, rng.Start)
-			edit.End = lsp.Offset(c.Doc.Buffer, rng.End)
-		}
-		edit.Text = it.TextEdit.NewText
-	}
-	if it.InsertTextFormat == 2 {
-		a.notify("Server returned a snippet despite snippetSupport=false; completion skipped")
-		return
-	}
-	edits, e := lsp.Edits(c.Doc.Buffer, it.AdditionalTextEdits)
-	if e != nil {
-		a.showError(e)
-		return
-	}
-	edits = append(edits, edit)
-	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
-	if !a.apply(edits) {
-		a.notify("Completion contained conflicting edits")
-		return
-	}
-	pos := edit.Start + len(edit.Text)
-	for _, e := range edits {
-		if e.Start < edit.Start {
-			pos += len(e.Text) - (e.End - e.Start)
-		}
-	}
-	a.view().Set(pos, false)
 }
 func (a *App) definition(references bool) {
 	method, capability := "textDocument/definition", "definitionProvider"
@@ -927,11 +807,4 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 		a.notify(title + " applied. Use Save All to write changes.")
 	}}, {Label: "Cancel"}})
 	a.modal.Body = body
-}
-
-func (a *App) cancelCompletion() {
-	if a.completionCancel != nil {
-		a.completionCancel()
-		a.completionCancel = nil
-	}
 }

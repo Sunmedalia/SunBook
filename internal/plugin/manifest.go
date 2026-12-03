@@ -25,6 +25,7 @@ const ReadDocument = "document.read"
 const EditDocument = "document.edit"
 const Network = "network"
 const WriteTerminal = "terminal.write"
+const InlineCompletion = "completion.inline"
 
 type ToolbarAction struct {
 	Location string `json:"location"`
@@ -52,6 +53,72 @@ func (s StatusBarItem) EffectiveInterval() time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
+type InlineCompletionConfig struct {
+	Command        string   `json:"command"`
+	DebounceMs     int      `json:"debounceMs,omitempty"`
+	MaxPrefixBytes int      `json:"maxPrefixBytes,omitempty"`
+	MaxSuffixBytes int      `json:"maxSuffixBytes,omitempty"`
+	Languages      []string `json:"languages,omitempty"`
+}
+
+func (c *InlineCompletionConfig) EffectiveDebounce() time.Duration {
+	if c == nil || c.DebounceMs <= 0 {
+		return 400 * time.Millisecond
+	}
+	ms := c.DebounceMs
+	if ms < 150 {
+		ms = 150
+	}
+	if ms > 3000 {
+		ms = 3000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func (c *InlineCompletionConfig) EffectiveMaxPrefix() int {
+	if c == nil || c.MaxPrefixBytes <= 0 {
+		return 12288
+	}
+	n := c.MaxPrefixBytes
+	if n < 256 {
+		n = 256
+	}
+	if n > 65536 {
+		n = 65536
+	}
+	return n
+}
+
+func (c *InlineCompletionConfig) EffectiveMaxSuffix() int {
+	if c == nil || c.MaxSuffixBytes <= 0 {
+		return 4096
+	}
+	n := c.MaxSuffixBytes
+	if n > 32768 {
+		n = 32768
+	}
+	return n
+}
+
+func (c *InlineCompletionConfig) SupportsLanguage(lang string) bool {
+	if c == nil {
+		return false
+	}
+	if len(c.Languages) == 0 {
+		return true
+	}
+	if lang == "" {
+		return false
+	}
+	lang = strings.ToLower(lang)
+	for _, allowed := range c.Languages {
+		if strings.ToLower(allowed) == lang {
+			return true
+		}
+	}
+	return false
+}
+
 type Command struct {
 	ID           string         `json:"id"`
 	Title        string         `json:"title"`
@@ -69,13 +136,18 @@ type Manifest struct {
 	Module              string          `json:"module,omitempty"`
 	Command             []string        `json:"command,omitempty"`
 	Permissions         []string        `json:"permissions"`
-	Commands            []Command       `json:"commands"`
-	StatusBar           []StatusBarItem `json:"statusBar,omitempty"`
-	Settings            []Setting       `json:"settings,omitempty"`
-	SettingsTestCommand string          `json:"settingsTestCommand,omitempty"`
+	Commands            []Command               `json:"commands"`
+	StatusBar           []StatusBarItem         `json:"statusBar,omitempty"`
+	InlineCompletion    *InlineCompletionConfig `json:"inlineCompletion,omitempty"`
+	Settings            []Setting               `json:"settings,omitempty"`
+	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
 }
 
 func (m Manifest) IsWasm() bool { return m.Runtime == "wasm" }
+
+func (m Manifest) IsInlineCompletionCommand(command string) bool {
+	return command != "" && m.InlineCompletion != nil && m.InlineCompletion.Command == command
+}
 
 func (m Manifest) IsStatusBarCommand(command string) bool {
 	if command == "" {
@@ -183,7 +255,7 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	permissions := map[string]bool{}
 	for _, p := range m.Permissions {
-		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal {
+		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal && p != InlineCompletion {
 			return entry, fmt.Errorf("unknown permission %q", p)
 		}
 		if m.IsWasm() && (p == Network || p == WriteTerminal) {
@@ -232,8 +304,55 @@ func ReadManifest(dir string) (Entry, error) {
 	if err = m.validateStatusBar(seen); err != nil {
 		return entry, err
 	}
+	if err = m.validateInlineCompletion(seen, permissions); err != nil {
+		return entry, err
+	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func (m Manifest) validateInlineCompletion(declaredCommands map[string]bool, permissions map[string]bool) error {
+	ic := m.InlineCompletion
+	if ic == nil {
+		return nil
+	}
+	if !permissions[InlineCompletion] {
+		return errors.New("inlineCompletion requires the completion.inline permission")
+	}
+	if !declaredCommands[ic.Command] {
+		return fmt.Errorf("inlineCompletion references undeclared command %q", ic.Command)
+	}
+	if m.IsSettingsTest(ic.Command) {
+		return errors.New("inlineCompletion command cannot reference a settings test command")
+	}
+	if m.IsStatusBarCommand(ic.Command) {
+		return errors.New("inlineCompletion command cannot reference a status bar command")
+	}
+	for _, cmd := range m.Commands {
+		if cmd.ID == ic.Command && cmd.Toolbar != nil {
+			return errors.New("inlineCompletion command cannot declare an editor toolbar button")
+		}
+	}
+	if ic.DebounceMs != 0 && (ic.DebounceMs < 150 || ic.DebounceMs > 3000) {
+		return errors.New("inlineCompletion debounceMs must be between 150 and 3000")
+	}
+	if ic.MaxPrefixBytes != 0 && (ic.MaxPrefixBytes < 256 || ic.MaxPrefixBytes > 65536) {
+		return errors.New("inlineCompletion maxPrefixBytes must be between 256 and 65536")
+	}
+	if ic.MaxSuffixBytes < 0 || ic.MaxSuffixBytes > 32768 {
+		return errors.New("inlineCompletion maxSuffixBytes must be between 0 and 32768")
+	}
+	if len(ic.Languages) > 64 {
+		return errors.New("inlineCompletion languages supports at most 64 entries")
+	}
+	seenLang := map[string]bool{}
+	for _, lang := range ic.Languages {
+		if !identifier.MatchString(lang) || seenLang[lang] {
+			return fmt.Errorf("invalid or duplicate inlineCompletion language %q", lang)
+		}
+		seenLang[lang] = true
+	}
+	return nil
 }
 
 func (m Manifest) validateStatusBar(declaredCommands map[string]bool) error {
