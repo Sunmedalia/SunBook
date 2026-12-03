@@ -42,9 +42,9 @@ var (
 )
 
 const (
-	CodeUnsavedChanges    = "unsaved_changes"
-	CodeShutdownRefused   = "shutdown_refused"
-	CodeShutdownTimeout   = "shutdown_timeout"
+	CodeUnsavedChanges     = "unsaved_changes"
+	CodeShutdownRefused    = "shutdown_refused"
+	CodeShutdownTimeout    = "shutdown_timeout"
 	CodeShutdownInProgress = "shutdown_in_progress"
 )
 

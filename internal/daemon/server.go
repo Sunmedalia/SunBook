@@ -99,11 +99,11 @@ func NewServer(id, sockPath, metaPath, configPath, version, initialRoot string) 
 	return s, nil
 }
 
-func (s *Server) ID() string                         { return s.id }
-func (s *Server) SocketPath() string                 { return s.sockPath }
-func (s *Server) MetaPath() string                   { return s.metaPath }
-func (s *Server) AttachCh() <-chan AttachConnection  { return s.attachCh }
-func (s *Server) ShutdownCh() <-chan struct{}        { return s.shutdownCh }
+func (s *Server) ID() string                        { return s.id }
+func (s *Server) SocketPath() string                { return s.sockPath }
+func (s *Server) MetaPath() string                  { return s.metaPath }
+func (s *Server) AttachCh() <-chan AttachConnection { return s.attachCh }
+func (s *Server) ShutdownCh() <-chan struct{}       { return s.shutdownCh }
 
 func (s *Server) RequestShutdown() {
 	s.shutOnce.Do(func() { close(s.shutdownCh) })

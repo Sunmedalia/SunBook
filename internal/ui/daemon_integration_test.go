@@ -237,11 +237,11 @@ func newCaptureLocalTty(w, h int) *captureLocalTty {
 	}
 }
 
-func (f *captureLocalTty) Start() error                     { return nil }
-func (f *captureLocalTty) Drain() error                     { f.drainOne.Do(func() { close(f.drainCh) }); return nil }
-func (f *captureLocalTty) Stop() error                      { return nil }
-func (f *captureLocalTty) Close() error                     { return nil }
-func (f *captureLocalTty) NotifyResize(chan<- bool)         {}
+func (f *captureLocalTty) Start() error                        { return nil }
+func (f *captureLocalTty) Drain() error                        { f.drainOne.Do(func() { close(f.drainCh) }); return nil }
+func (f *captureLocalTty) Stop() error                         { return nil }
+func (f *captureLocalTty) Close() error                        { return nil }
+func (f *captureLocalTty) NotifyResize(chan<- bool)            {}
 func (f *captureLocalTty) WindowSize() (tty.WindowSize, error) { return f.ws, nil }
 func (f *captureLocalTty) Read(p []byte) (int, error) {
 	select {

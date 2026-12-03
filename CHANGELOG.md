@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0
+
+### 后台守护进程模式（Background Daemon）
+- 新增按项目目录隔离的后台守护进程模式（macOS/Linux 默认启用）：按 `Ctrl+Q` 弹出 **Exit SunBook**，支持 **Keep in background**（后台驻留并保留所有标签、未保存草稿、内置终端、LSP 与插件）、**Quit completely**（完整保存会话并退出）和 **Cancel**；关闭终端窗口或 SSH 断线时自动转入后台。
+- 再次在同目录运行 `sunbook` 自动重连既有守护进程；从子目录启动时自动附着到最近的父级项目守护进程并在 Explorer 中展开、高亮并滚动定位该子目录；另一终端连接同一项目时无缝接管并干净断开旧客户端。
+- 新增守护进程管理 CLI 与命令面板操作：`--list-daemons`、`--kill-daemon [dir]`、`--kill-all-daemons`、`--force`、`--no-daemon`、`--no-session`（隔离前台运行），以及 `F1` 中的 **Session: Detach to Background**、**Session: Quit Completely (Stop Daemon)**、**Session: Manage Background Daemons…**；存在未保存修改时拒绝无 `--force` 停止，并对卡死客户端设置写入超时与孤儿进程防僵尸保护。
+
+### Remote-SSH 远程开发
+- 新增对标 VS Code Remote-SSH 的前后端分离远程开发架构，支持 CLI（`sunbook --remote ssh://[user@]host[:port][/path]` / `sunbook ssh://...`）、活动栏 **Remote** 侧边栏（`Ctrl+Shift+R`）、状态栏 `><` 远程徽标与 `F1 → Remote-SSH: Connect to Host…`。
+- 自动检测远端 OS/架构（`linux`/`darwin` × `amd64`/`arm64`），在远端 `~/.sunbook-server/bin/<build-id>/sunbook` 按版本隔离部署并复用无头守护进程；支持远端从 GitHub Releases 下载并校验 SHA-256（兼容 `gh-proxy`），缺失或离线/开发版时自动回退到本地缓存上传、同平台二进制上传或本地交叉编译。
+- 原生调用本机 OpenSSH（兼容 `~/.ssh/config`、`Include`、`ProxyJump`、`IdentityFile`、`ControlMaster`），通过 `SSH_ASKPASS` 在 TUI 模态框安全处理密码、私钥口令与首次连接主机指纹确认；本地渲染和编辑，远端提供 FS、工作区搜索/替换、Git、LSP 与 PTY 终端，支持心跳保活、断线自动重连及按远程路径隔离的会话恢复与工作区信任。
+
+### 内置终端全面优化
+- 升级终端按键与渲染协议：支持 Kitty / `modifyOtherKeys` 修饰键（如 `Ctrl+←/→`、`Shift+Enter`、`Ctrl+Delete`）、Dim/删除线/波浪下划线、OSC 8 超链接、光标形状同步，以及跟随当前主题自动同步 OSC 10/11 前/背景色。
+- 增强交互与输出检索：支持终端内原生鼠标拖选/双击选词/三击选行（按住 Shift 绕过子程序鼠标捕获）、`Ctrl+Shift+C/V` 与右键复制粘贴、可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 翻页（浏览历史时自动锚定当前行）、右上角浮动 **Find** 输出搜索（含宽字符高亮与快速 ASCII 匹配），以及 `Alt+Click` / `Ctrl+Click` 跳转输出中的 `file:line:col`。
+- 升级多会话体验与稳定性：支持终端面板最大化/还原、顶栏会话下拉菜单（实时标题、AI Agent 标识、工作目录、后台响铃/活动提示、`d` 关闭、`F2` 重命名、`n` 新建）、退出后保留输出并支持 `Enter`/`r` 原地重启、`terminalScrollback`（默认 `10000`）与 `shellArgs` 配置，以及 Linux/macOS PTY 会话残留进程可靠回收与高吞吐输出合并。
+
+### 主题、字体展示与自适应图标
+- 内置配色主题扩展至 **18 套深浅主题**（新增 12 套，含 12 深色 + 6 浅色，另保留 **Auto** 与 **Terminal Default**），主题选择器支持按名称/深浅模式（`dark`/`light`）过滤与宽屏左右分栏实时预览（调色板、标签/侧栏、语法高亮与 Git 差异）。
+- 新增 **6 套字体排版展示预设（Font Display）**：Standard、Editorial Italic、Crisp Upright、Quiet Minimal、High Contrast、Soft Reading，可通过 `Settings → Font Display…` 或 `Ctrl+K Ctrl+F` 在宽屏实时对比预览并即时生效。
+- 文件与界面图标默认升级为 **`auto` 终端自适应模式**，按终端能力自动在 Nerd Font（Ghostty/WezTerm/Warp/Rio）、Expressive + Unicode（macOS/Windows 常见终端）、Classic + Unicode（SSH/通用 Linux）与 Classic + ASCII（极简控制台）间切换；支持 `SUNBOOK_ICONS` 环境变量覆盖、`--doctor` 能力诊断、语义目录折叠/展开图标、等宽对齐列，以及 Settings 左右分栏实时预览与字形自检条。
+
+### 工作区信任与打开文件夹
+- `Ctrl+O`（Open File / Folder）支持直接打开目录作为工作区（支持导航栏 **Open Folder** 按钮、文件夹上 `Ctrl+Enter`、`Alt+Enter` 及 `F1 → File: Open Folder…`）。
+- 打开未信任的新目录时弹出工作区信任确认，可选 **Trust & Edit** 或 **Open Read-Only**（只读模式禁止编辑/保存/文件增删改/工作区替换、跳过自动 Git/LSP 与写回插件，状态栏优先显示可点击的 `READ-ONLY` 徽标随时升级信任）；信任自动覆盖子目录，支持 `F1 → Workspace: Manage Trusted Folders…` 管理。
+
+### 插件生态、商店安全更新与新能力
+- 重设计 **Plugins** 侧边栏（语义健康摘要、`/` 实时过滤、上下文操作栏、单键快捷操作 `x`/`1-9`/`e`/`c`/`R`/`l`/`d`、快捷键 `Ctrl+Shift+X`）、顶栏 `Plugins (N)` 快捷运行入口与**两栏式 Plugin Store 展示弹窗**（`All`/`Avail`/`Inst`/`Upd` 分类过滤与详情预览）。
+- Plugin Store 新增**安全一键在线更新**：基于 SemVer 识别新版本，在 `Upd` 分类、预览区 **Update**（`Ctrl+D`）或插件详情触发；先下载并校验 SHA-256 与清单完整性，再停用旧进程并原子替换目录（失败自动回滚、保留 `.plugin-settings.json`），新版本保持禁用直至完成权限重新审核。
+- 新增 `terminal.write.v1` 与 `toolbar.editor.v1` 插件能力及 **Send to Terminal** 插件（v1.1.1）：自动识别内置终端内运行的 AI Agent（Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose 等），通过 Bracketed Paste 安全将选中代码、`@file:L1-L2` 引用或整文件写入终端/Agent 输入框（回车提交、新建 Shell 与非 Bracketed 多行输入均需预览确认），并在编辑器右上角 **Find** 旁提供一键 **Send** 快捷按钮。
+- 新增 `statusbar.v1` 插件能力及零权限 **System Monitor** 插件（v1.0.0）：在底部状态栏常驻展示实时 CPU、内存与磁盘占用率（含窄屏自适应与告警色调），点击即可在右侧打开只读 Markdown 系统监控仪表盘（支持总览进度条、每核 CPU、内存细分、磁盘卷与自动刷新）。
+
 ## 0.4.0
 
 ### 核心引擎与性能
