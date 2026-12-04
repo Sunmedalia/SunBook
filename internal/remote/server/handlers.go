@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
@@ -504,7 +506,7 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		if err := unmarshalParams(req, &p); err != nil {
 			return nil, err
 		}
-		c.closeLSP(p.ID)
+		c.closeLSP(p.ID, p.StreamID)
 		return protocol.BoolResult{Value: true}, nil
 
 	case protocol.MethodFormatRuff:
@@ -601,23 +603,69 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	if strings.HasPrefix(strings.TrimSpace(p.Server.Command), "./") {
 		return protocol.LSPOpenResult{}, errors.New("plugin-bundled relative LSP command is not supported on Remote-SSH; configure a remote binary path")
 	}
+
+	lctx, cancel := context.WithCancel(c.ctx)
+	op := &openingLSPState{cancel: cancel, done: make(chan struct{})}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		cancel()
+		return protocol.LSPOpenResult{}, context.Canceled
+	}
+	if _, canceled := c.canceledLSPStreams[p.StreamID]; canceled {
+		delete(c.canceledLSPStreams, p.StreamID)
+		c.mu.Unlock()
+		cancel()
+		return protocol.LSPOpenResult{}, context.Canceled
+	}
+	if c.openingLSP == nil {
+		c.openingLSP = make(map[uint32]*openingLSPState)
+	}
+	if c.lspsByStream == nil {
+		c.lspsByStream = make(map[uint32]*managedLSP)
+	}
+	c.openingLSP[p.StreamID] = op
+	c.mu.Unlock()
+
+	openingCleared := false
+	finishOpening := func() {
+		if !openingCleared {
+			openingCleared = true
+			c.mu.Lock()
+			if c.openingLSP[p.StreamID] == op {
+				delete(c.openingLSP, p.StreamID)
+			}
+			c.mu.Unlock()
+		}
+		close(op.done)
+	}
+	defer finishOpening()
+
 	expanded, cacheDir, err := config.ExpandServerTemplates(p.Root, p.Server, "")
 	if err != nil {
+		cancel()
 		return protocol.LSPOpenResult{}, err
 	}
 	if cacheDir != "" {
 		if err := os.MkdirAll(cacheDir, 0700); err != nil {
+			cancel()
 			return protocol.LSPOpenResult{}, fmt.Errorf("create remote LSP cache directory: %w", err)
 		}
 	}
 	p.Server = expanded
 	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
+		cancel()
 		return protocol.LSPOpenResult{}, err
 	}
-	lctx, cancel := context.WithCancel(c.ctx)
+	if st.IsRemoteClosed() || lctx.Err() != nil {
+		cancel()
+		_ = st.Close()
+		return protocol.LSPOpenResult{}, context.Canceled
+	}
 	cmd := exec.CommandContext(lctx, p.Server.Command, p.Server.Args...)
 	cmd.Dir = p.Root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -641,15 +689,56 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	}
 
 	c.mu.Lock()
+	aborted := c.closed || op.canceled || lctx.Err() != nil || st.IsRemoteClosed()
+	if aborted {
+		if c.openingLSP[p.StreamID] == op {
+			delete(c.openingLSP, p.StreamID)
+		}
+		openingCleared = true
+		c.mu.Unlock()
+		cancel()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = st.Close()
+		if cmd.Process != nil {
+			pid := cmd.Process.Pid
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
+		}
+		waitDone := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return protocol.LSPOpenResult{}, context.Canceled
+	}
 	c.nextID++
 	id := c.nextID
-	ml := &managedLSP{id: id, cmd: cmd, stream: st, cancel: cancel, done: make(chan struct{})}
+	ml := &managedLSP{
+		id:       id,
+		streamID: p.StreamID,
+		cmd:      cmd,
+		stream:   st,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		stopped:  make(chan struct{}),
+	}
 	c.lsps[id] = ml
+	c.lspsByStream[p.StreamID] = ml
+	if c.openingLSP[p.StreamID] == op {
+		delete(c.openingLSP, p.StreamID)
+	}
+	openingCleared = true
 	c.mu.Unlock()
 
 	go func() {
 		_, _ = io.Copy(stdin, st)
 		_ = stdin.Close()
+		ml.stop()
 	}()
 	go func() {
 		_, _ = io.Copy(st, stdout)
@@ -657,21 +746,80 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		close(ml.done)
 		_ = st.Close()
 		c.mu.Lock()
-		delete(c.lsps, id)
+		if c.lsps[id] == ml {
+			delete(c.lsps, id)
+		}
+		if c.lspsByStream[p.StreamID] == ml {
+			delete(c.lspsByStream, p.StreamID)
+		}
 		c.mu.Unlock()
 	}()
 
 	return protocol.LSPOpenResult{ID: id}, nil
 }
 
-func (c *clientSession) closeLSP(id uint64) {
-	c.mu.Lock()
-	ml := c.lsps[id]
-	delete(c.lsps, id)
-	c.mu.Unlock()
-	if ml != nil {
-		ml.stop()
+func (c *clientSession) closeLSP(id uint64, streamID uint32) {
+	if id != 0 {
+		c.mu.Lock()
+		ml := c.lsps[id]
+		if ml != nil {
+			delete(c.lsps, id)
+			if c.lspsByStream[ml.streamID] == ml {
+				delete(c.lspsByStream, ml.streamID)
+			}
+		}
+		c.mu.Unlock()
+		if ml != nil {
+			ml.stop()
+		}
+		return
 	}
+	if streamID == 0 {
+		return
+	}
+	c.mu.Lock()
+	if ml := c.lspsByStream[streamID]; ml != nil {
+		delete(c.lspsByStream, streamID)
+		if c.lsps[ml.id] == ml {
+			delete(c.lsps, ml.id)
+		}
+		c.mu.Unlock()
+		ml.stop()
+		return
+	}
+	if op := c.openingLSP[streamID]; op != nil {
+		op.canceled = true
+		cancel := op.cancel
+		done := op.done
+		c.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		<-done
+		// In case openLSP transitioned into lspsByStream just before cancellation,
+		// ensure it is stopped as well.
+		c.mu.Lock()
+		ml := c.lspsByStream[streamID]
+		if ml != nil {
+			delete(c.lspsByStream, streamID)
+			if c.lsps[ml.id] == ml {
+				delete(c.lsps, ml.id)
+			}
+		}
+		c.mu.Unlock()
+		if ml != nil {
+			ml.stop()
+		}
+		return
+	}
+	if c.canceledLSPStreams == nil {
+		c.canceledLSPStreams = make(map[uint32]struct{})
+	}
+	if len(c.canceledLSPStreams) >= 256 {
+		clear(c.canceledLSPStreams)
+	}
+	c.canceledLSPStreams[streamID] = struct{}{}
+	c.mu.Unlock()
 }
 
 func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResult, error) {

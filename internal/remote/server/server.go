@@ -275,12 +275,21 @@ type managedPTY struct {
 }
 
 type managedLSP struct {
-	id     uint64
-	cmd    *exec.Cmd
-	stdin  *os.File
-	stream *mux.Stream
-	cancel context.CancelFunc
-	done   chan struct{}
+	id       uint64
+	streamID uint32
+	cmd      *exec.Cmd
+	stdin    *os.File
+	stream   *mux.Stream
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
+	stopped  chan struct{}
+}
+
+type openingLSPState struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	canceled bool
 }
 
 type clientSession struct {
@@ -293,24 +302,30 @@ type clientSession struct {
 
 	authed atomic.Bool
 
-	mu       sync.Mutex
-	closed   bool
-	searches map[uint64]context.CancelFunc
-	nextID   uint64
-	ptys     map[uint64]*managedPTY
-	lsps     map[uint64]*managedLSP
+	mu                 sync.Mutex
+	closed             bool
+	searches           map[uint64]context.CancelFunc
+	nextID             uint64
+	ptys               map[uint64]*managedPTY
+	lsps               map[uint64]*managedLSP
+	lspsByStream       map[uint32]*managedLSP
+	openingLSP         map[uint32]*openingLSPState
+	canceledLSPStreams map[uint32]struct{}
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
 	ctx, cancel := context.WithCancel(srv.ctx)
 	return &clientSession{
-		srv:      srv,
-		mux:      m,
-		ctx:      ctx,
-		cancel:   cancel,
-		searches: make(map[uint64]context.CancelFunc),
-		ptys:     make(map[uint64]*managedPTY),
-		lsps:     make(map[uint64]*managedLSP),
+		srv:                srv,
+		mux:                m,
+		ctx:                ctx,
+		cancel:             cancel,
+		searches:           make(map[uint64]context.CancelFunc),
+		ptys:               make(map[uint64]*managedPTY),
+		lsps:               make(map[uint64]*managedLSP),
+		lspsByStream:       make(map[uint32]*managedLSP),
+		openingLSP:         make(map[uint32]*openingLSPState),
+		canceledLSPStreams: make(map[uint32]struct{}),
 	}
 }
 
@@ -350,14 +365,29 @@ func (c *clientSession) close() {
 		lsps = append(lsps, l)
 	}
 	clear(c.lsps)
+	clear(c.lspsByStream)
+	opening := make([]*openingLSPState, 0, len(c.openingLSP))
+	for _, op := range c.openingLSP {
+		op.canceled = true
+		opening = append(opening, op)
+	}
+	clear(c.canceledLSPStreams)
 	c.mu.Unlock()
 
 	c.cancel()
+	for _, op := range opening {
+		if op.cancel != nil {
+			op.cancel()
+		}
+	}
 	for _, p := range ptys {
 		p.stop()
 	}
 	for _, l := range lsps {
 		l.stop()
+	}
+	for _, op := range opening {
+		<-op.done
 	}
 	// Closing c.mux tears down ControlStream so jsonrpc2's readMessages loop
 	// closes c.rpcConn on its own goroutine without racing with incoming replies.
@@ -392,23 +422,30 @@ func (p *managedPTY) stop() {
 }
 
 func (l *managedLSP) stop() {
-	if l.cancel != nil {
-		l.cancel()
-	}
-	if l.stream != nil {
-		_ = l.stream.Close()
-	}
-	if l.cmd != nil && l.cmd.Process != nil {
-		select {
-		case <-l.done:
-		case <-time.After(300 * time.Millisecond):
-			_ = l.cmd.Process.Kill()
+	l.stopOnce.Do(func() {
+		defer close(l.stopped)
+		if l.cancel != nil {
+			l.cancel()
+		}
+		if l.stream != nil {
+			_ = l.stream.Close()
+		}
+		if l.cmd != nil && l.cmd.Process != nil {
+			pid := l.cmd.Process.Pid
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
 			select {
 			case <-l.done:
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(300 * time.Millisecond):
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = l.cmd.Process.Kill()
+				select {
+				case <-l.done:
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
 		}
-	}
+	})
+	<-l.stopped
 }
 
 func formatServerDoctor(cfgDoctor string, opts Options) string {
