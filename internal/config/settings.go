@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sunbook/internal/plugin"
 )
 
@@ -48,10 +49,16 @@ func saveSettingsMode(path string, changes map[string]any, private bool) error {
 		settings = map[string]json.RawMessage{}
 	}
 	for key, value := range changes {
-		settings[key], err = json.Marshal(value)
+		encoded, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
+		for existing := range settings {
+			if existing != key && strings.EqualFold(existing, key) {
+				delete(settings, existing)
+			}
+		}
+		settings[key] = encoded
 	}
 	data, err = json.MarshalIndent(settings, "", "  ")
 	if err != nil {
@@ -125,6 +132,48 @@ func SaveInlineCompletionPlugin(path, pluginID string) error {
 // its own text selection and copy.
 func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
+}
+
+// ParseMouseCapture reads only the mouseCapture setting from raw config.json
+// bytes, matching Load's case-insensitive key matching and null semantics while
+// rejecting non-object top-level JSON values.
+func ParseMouseCapture(data []byte) (bool, error) {
+	defaultVal := Default().MouseCapture
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return defaultVal, fmt.Errorf("config: %w", err)
+	}
+	if raw == nil {
+		return defaultVal, fmt.Errorf("config: expected JSON object")
+	}
+	partial := struct {
+		MouseCapture bool `json:"mouseCapture"`
+	}{
+		MouseCapture: defaultVal,
+	}
+	if err := json.Unmarshal(data, &partial); err != nil {
+		return defaultVal, fmt.Errorf("config: %w", err)
+	}
+	return partial.MouseCapture, nil
+}
+
+// LoadMouseCapture reads only the mouseCapture setting from path, falling back
+// to Default().MouseCapture when the file or field is absent. Invalid JSON or
+// non-boolean values return an error so callers can keep their current state
+// while the file is being edited.
+func LoadMouseCapture(path string) (bool, error) {
+	defaultVal := Default().MouseCapture
+	if path == "" {
+		return defaultVal, nil
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return defaultVal, nil
+	}
+	if err != nil {
+		return defaultVal, err
+	}
+	return ParseMouseCapture(data)
 }
 
 // SaveCompactUI records whether SunBook uses compact icon-only toolbar/panel

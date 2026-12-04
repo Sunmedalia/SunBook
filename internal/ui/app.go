@@ -349,6 +349,10 @@ type App struct {
 	shuttingDown                          atomic.Bool
 	clientHandle                          DaemonClientHandle
 	lastDaemonSnap                        DaemonSnapshot
+	configChangeNotifier                  func(context.Context)
+	mouseCaptureSync                      mouseCaptureFileState
+	mouseCaptureSaveFailed                bool
+	mouseCaptureFailedDisk                mouseCaptureFileState
 	treeRevealPath                        string
 	inPaste                               bool
 	pasteBuf                              strings.Builder
@@ -357,6 +361,13 @@ type App struct {
 }
 
 func (a *App) Root() string { return a.root }
+
+// SetConfigChangeNotifier installs a callback invoked after saving shared
+// configuration so standalone and Remote-SSH instances can notify sibling
+// background daemons immediately.
+func (a *App) SetConfigChangeNotifier(fn func(context.Context)) {
+	a.configChangeNotifier = fn
+}
 
 func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	root, e := os.Getwd()
@@ -458,6 +469,7 @@ func (a *App) showError(err error) {
 }
 func (a *App) Run() error {
 	defer a.Close()
+	a.reloadMouseCaptureFromDisk(false)
 	a.applyMouseCapture()
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
@@ -484,9 +496,11 @@ func (a *App) Run() error {
 	}
 	a.startPendingRemoteConnect()
 	var attachCh <-chan AttachEvent
+	var reloadConfigCh <-chan struct{}
 	var shutdownCh <-chan struct{}
 	if a.daemon != nil {
 		attachCh = a.daemon.AttachCh
+		reloadConfigCh = a.daemon.ReloadConfigCh
 		shutdownCh = a.daemon.ShutdownCh
 	}
 	pasteOverflow := false
@@ -506,6 +520,8 @@ func (a *App) Run() error {
 			return nil
 		case ev := <-attachCh:
 			a.attachClient(ev)
+		case <-reloadConfigCh:
+			a.syncMouseCaptureFromDisk(true, true)
 		case <-shutdownCh:
 			a.shutdownFromDaemon("SunBook daemon stopped")
 		case <-clientDisc:
@@ -584,6 +600,7 @@ func (a *App) Run() error {
 				a.windowFocused = e.Focused
 				a.cancelCompletion()
 				if e.Focused {
+					a.syncMouseCaptureFromDisk(false, true)
 					a.requestTerminalColors()
 					a.checkFiles()
 				}
@@ -968,6 +985,12 @@ func (a *App) saved(d *editor.Document) {
 	a.scanTree()
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
+	if a.isConfigFilePath(d.Path) {
+		a.mouseCaptureSaveFailed = false
+		a.mouseCaptureFailedDisk = mouseCaptureFileState{}
+		a.syncMouseCaptureFromDisk(true, true)
+		a.notifyConfigChanged()
+	}
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
 	if a.requireWritable() {

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -148,13 +149,15 @@ type DaemonInfo struct {
 // DaemonHost connects App to a background daemon server. When nil, App runs in
 // standalone foreground mode.
 type DaemonHost struct {
-	SelfID          string
-	AttachCh        <-chan AttachEvent
-	ShutdownCh      <-chan struct{}
-	OnStateChange   func(DaemonSnapshot)
-	OnShutdownBegin func()
-	ListDaemons     func() ([]DaemonInfo, error)
-	KillDaemon      func(id string, force bool) error
+	SelfID              string
+	AttachCh            <-chan AttachEvent
+	ReloadConfigCh      <-chan struct{}
+	ShutdownCh          <-chan struct{}
+	OnStateChange       func(DaemonSnapshot)
+	OnShutdownBegin     func()
+	NotifyConfigChanged func(context.Context)
+	ListDaemons         func() ([]DaemonInfo, error)
+	KillDaemon          func(id string, force bool) error
 }
 
 // NewDaemon constructs an App backed by a lightweight detached screen, ready to
@@ -232,6 +235,9 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.tabDrag = nil
 	a.scrollDrag = nil
 
+	if a.reloadMouseCaptureFromDisk(true) {
+		a.refreshSettingsMouseCapture()
+	}
 	a.applyMouseCapture()
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()

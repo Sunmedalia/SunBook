@@ -225,11 +225,14 @@ Copying reaches your desktop clipboard through a local helper (`pbcopy`,
 `wl-copy`, `xclip`, `xsel`) or the OSC 52 escape. Some browser/web terminals
 ignore OSC 52, so the text never leaves SunBook. For those, turn off
 **Settings → Mouse Capture** (or press Alt+M, or run **Preferences: Toggle
-Mouse Capture**): SunBook stops reading the mouse, the status bar shows
-`MOUSE OFF`, and the host terminal's own drag-select and copy work again.
-Press Alt+M (from any panel, including the terminal) to turn capture back
-on. While capture is on, a terminal with **Keys Off** sends Alt+M to the
-shell like any other key. The choice is saved as `"mouseCapture"` in `config.json`.
+Mouse Capture**): SunBook stops reading the mouse across the entire UI, the
+status bar shows `MOUSE OFF`, and the host terminal's own drag-select and copy
+work again. Press Alt+M (from any panel, including the terminal) to turn
+capture back on. While capture is on, a terminal with **Keys Off** sends Alt+M
+to the shell like any other key. The choice is saved as `"mouseCapture"` in
+`config.json` and automatically synced across all running SunBook windows and
+background daemons (including on daemon reattach and when editing `config.json`
+directly).
 Exited sessions retain their output and exit status for inspection and copying;
 press Enter or `r` (or click **Restart**) to restart in-place keeping the same
 tab slot, name, and working directory, or click **Kill** to close.

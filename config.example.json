@@ -5,6 +5,7 @@
   "fontDisplay": "default",
   "compactUI": true,
   "insertSpaces": true,
+  "mouseCapture": true,
   "terminalScrollback": 10000,
   "theme": {
     "name": "sunbook"

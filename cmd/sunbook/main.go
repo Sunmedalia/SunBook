@@ -326,6 +326,12 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 	if err != nil {
 		return err
 	}
+	if daemon.Supported() && cfg.FilePath != "" {
+		cfgPath := cfg.FilePath
+		app.SetConfigChangeNotifier(func(ctx context.Context) {
+			daemon.NotifyConfigChanged(ctx, cfgPath, "")
+		})
+	}
 	return app.Run()
 }
 
@@ -427,14 +433,19 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	}
 
 	uiAttachCh := make(chan ui.AttachEvent, 4)
+	uiReloadConfigCh := make(chan struct{}, 1)
 	uiShutdownCh := make(chan struct{})
 	var srvMu sync.RWMutex
 	var srv *daemon.Server
 
 	host := &ui.DaemonHost{
-		SelfID:     id,
-		AttachCh:   uiAttachCh,
-		ShutdownCh: uiShutdownCh,
+		SelfID:         id,
+		AttachCh:       uiAttachCh,
+		ReloadConfigCh: uiReloadConfigCh,
+		ShutdownCh:     uiShutdownCh,
+		NotifyConfigChanged: func(ctx context.Context) {
+			daemon.NotifyConfigChanged(ctx, cfgPath, id)
+		},
 		OnStateChange: func(snap ui.DaemonSnapshot) {
 			srvMu.RLock()
 			s := srv
@@ -560,6 +571,11 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 			select {
 			case <-server.ShutdownCh():
 				return
+			case <-server.ReloadCh():
+				select {
+				case uiReloadConfigCh <- struct{}{}:
+				default:
+				}
 			case ac := <-server.AttachCh():
 				ev := ui.AttachEvent{
 					Screen:        ac.Screen,

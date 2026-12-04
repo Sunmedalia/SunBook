@@ -294,6 +294,11 @@ func Doctor(c Config) string {
 		out += fmt.Sprintf("  Button icons:   %s (effective: %s)\n", c.ActivityIcons, effButtons)
 	}
 	out += "  Override:       SUNBOOK_ICONS=nerd|expressive|unicode|classic|ascii (takes precedence over config)\n"
+	mouseState := "on"
+	if !c.MouseCapture {
+		mouseState = "off (native terminal select & copy)"
+	}
+	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }
