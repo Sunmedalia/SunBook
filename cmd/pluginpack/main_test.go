@@ -4,10 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -157,7 +162,34 @@ func TestPluginPackSystemMonitorDarwinMachGuardAndMetrics(t *testing.T) {
 		t.Fatalf("default darwin system-monitor package failed: %v", err)
 	}
 
-	zipPath := filepath.Join(machOut, "packages", "system-monitor-2.0.0-"+runtime.GOOS+"-"+runtime.GOARCH+".zip")
+	rawIndex, err := os.ReadFile(filepath.Join(machOut, "index-v2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cat plugin.Catalog
+	if err := json.Unmarshal(rawIndex, &cat); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Plugins) != 1 || cat.Plugins[0].ID != "system-monitor" {
+		t.Fatalf("unexpected plugins in generated index-v2.json: %+v", cat.Plugins)
+	}
+	art, ok := cat.Plugins[0].CurrentArtifact()
+	if !ok {
+		t.Fatalf("generated catalog missing artifact for %s", curTarget)
+	}
+	parsedURL, err := url.Parse(art.URL)
+	if err != nil {
+		t.Fatalf("invalid artifact URL %q: %v", art.URL, err)
+	}
+	zipPath := filepath.Join(machOut, "packages", path.Base(parsedURL.Path))
+	rawZip, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawZip)
+	if hex.EncodeToString(sum[:]) != art.SHA256 {
+		t.Fatalf("packaged ZIP SHA-256 mismatch: got %x, catalog has %s", sum, art.SHA256)
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		t.Fatal(err)
