@@ -1,11 +1,16 @@
 package ui
 
 import (
+	"io"
 	"strings"
 	"testing"
+	"time"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/tty"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -435,6 +440,117 @@ func TestTerminalShortcutButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+type legacyAltPipeTTY struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func (p *legacyAltPipeTTY) Start() error             { return nil }
+func (p *legacyAltPipeTTY) Stop() error              { return nil }
+func (p *legacyAltPipeTTY) Drain() error             { _ = p.w.Close(); return nil }
+func (p *legacyAltPipeTTY) Close() error             { _ = p.r.Close(); return p.w.Close() }
+func (p *legacyAltPipeTTY) NotifyResize(chan<- bool) {}
+func (p *legacyAltPipeTTY) WindowSize() (tty.WindowSize, error) {
+	return tty.WindowSize{Width: 110, Height: 32}, nil
+}
+func (p *legacyAltPipeTTY) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *legacyAltPipeTTY) Write(b []byte) (int, error) { return len(b), nil }
+
+func TestTerminalLegacyAltEnterReachesLegacyAndKittyChildrenRegardlessOfShortcutsToggle(t *testing.T) {
+	pr, pw := io.Pipe()
+	raw := &legacyAltPipeTTY{r: pr, w: pw}
+	inputTTY := terminal.NewInputTty(raw, "xterm-256color")
+	colorTTY := terminal.NewColorTty(inputTTY)
+	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer scr.Fini()
+
+	readKey := func(seq string) *tcell.EventKey {
+		t.Helper()
+		go func() { _, _ = pw.Write([]byte(seq)) }()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case ev := <-scr.EventQ():
+				if ke, ok := ev.(*tcell.EventKey); ok {
+					return ke
+				}
+			case <-deadline:
+				t.Fatalf("timed out reading key for %q", seq)
+			}
+		}
+	}
+
+	evAltEnter := readKey("\x1b\r")
+	if keyName(evAltEnter) != "alt+enter" {
+		t.Fatalf("legacy ESC+CR keyName = %q, want %q", keyName(evAltEnter), "alt+enter")
+	}
+	evAltBackslash := readKey("\x1b\\")
+	if keyName(evAltBackslash) != `alt+\` {
+		t.Fatalf("legacy ESC+\\ keyName = %q, want %q", keyName(evAltBackslash), `alt+\`)
+	}
+
+	// Verify both Keys On and Keys Off forward legacy Alt+Enter properly to both
+	// legacy shells (\x1b\r) and Kitty-enabled agents like Claude Code/Codex (\x1b[13;3u).
+	for _, disableShortcuts := range []bool{false, true} {
+		a, _ := testApp(t)
+		a.cfg.Shell = "/bin/sh"
+		a.showTerminal()
+		tab := a.terminalActive
+		tab.shortcutsDisabled = disableShortcuts
+
+		// 1. Legacy shell mode expects 1b 0d (\x1b\r).
+		tab.session.Paste("stty raw -echo; printf 'LEG_%s\\n' RDY; dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\nLEG_%s\\n' END\n")
+		waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "LEG_RDY") })
+		a.key(readKey("\x1b\r"))
+		waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "LEG_END") })
+		if !strings.Contains(tab.session.VT.String(), "1b0d") {
+			t.Fatalf("disabled=%v legacy Alt+Enter did not reach legacy shell as 1b0d:\n%s", disableShortcuts, tab.session.VT.String())
+		}
+
+		// 2. Kitty mode (CSI > 5 u, matching Claude Code / Codex) expects \x1b[13;3u (1b 5b 31 33 3b 33 75).
+		tab.session.Feed([]byte("\x1b[>5u"))
+		tab.session.Paste("printf 'KIT_%s\\n' RDY; dd bs=1 count=7 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\nKIT_%s\\n' END\n")
+		waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "KIT_RDY") })
+		a.key(readKey("\x1b\r"))
+		waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "KIT_END") })
+		if !strings.Contains(tab.session.VT.String(), "1b5b31333b3375") {
+			t.Fatalf("disabled=%v legacy Alt+Enter did not reach Kitty child as \\x1b[13;3u:\n%s", disableShortcuts, tab.session.VT.String())
+		}
+	}
+}
+
+func TestTerminalKeyHandlesWin32AltAndIgnoresLoneModifierKeys(t *testing.T) {
+	// Win32 input mode reports Alt+A with Uc=0 as KeyCtrlA + ModAlt (without ModCtrl).
+	winAltA := tcell.NewEventKey(tcell.KeyCtrlA, "", tcell.ModAlt)
+	if got := keyName(winAltA); got != "alt+a" {
+		t.Fatalf("Win32 Alt+A keyName = %q, want %q", got, "alt+a")
+	}
+	uk := terminalKey(winAltA)
+	if uk.Code != 'a' || uk.Mod != uv.ModAlt {
+		t.Fatalf("Win32 Alt+A terminalKey = %+v, want {Code:'a' Mod:ModAlt}", uk)
+	}
+	if seq := terminal.EncodeKey(uk, terminal.KeyEncodingState{}); seq != "\x1ba" {
+		t.Fatalf("Win32 Alt+A legacy encode = %q, want %q", seq, "\x1ba")
+	}
+	if seq := terminal.EncodeKey(uk, terminal.KeyEncodingState{KittyFlags: 1}); seq != "\x1b[97;3u" {
+		t.Fatalf("Win32 Alt+A kitty encode = %q, want %q", seq, "\x1b[97;3u")
+	}
+
+	// Lone modifier keys must not decode "" to utf8.RuneError or emit bytes to the PTY.
+	for _, k := range []tcell.Key{tcell.KeyAlt, tcell.KeyShift, tcell.KeyCtrl, tcell.KeyMeta, tcell.KeyHyper} {
+		uk := terminalKey(tcell.NewEventKey(k, "", tcell.ModAlt))
+		if seq := terminal.EncodeKey(uk, terminal.KeyEncodingState{}); seq != "" {
+			t.Fatalf("lone modifier key %v emitted %q, want empty", k, seq)
 		}
 	}
 }

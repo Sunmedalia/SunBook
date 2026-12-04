@@ -34,7 +34,8 @@ func InitRemoteScreen(rt *RemoteTty, env map[string]string) (tcell.Screen, *term
 		opts = append(opts, tcell.OptTerm(termName))
 	}
 	rt.SetInitReadLimit(initRemoteReadLimit)
-	colorTTY := terminal.NewColorTty(rt)
+	inputTTY := terminal.NewInputTty(rt, env["TERM"])
+	colorTTY := terminal.NewColorTty(inputTTY)
 	screen, err := tcell.NewTerminfoScreenFromTty(colorTTY, opts...)
 	if err != nil {
 		rt.ReleaseInitReadLimit()

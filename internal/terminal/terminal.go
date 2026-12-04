@@ -422,6 +422,15 @@ func (s *Session) registerHandlers() {
 		s.modifyOtherKeys = level
 		return true
 	})
+	// XTerm modifyOtherKeys query: CSI ? 4 m -> CSI > 4 ; level m
+	s.VT.RegisterCsiHandler(ansi.Command('?', 0, 'm'), func(params ansi.Params) bool {
+		resource, _, ok := params.Param(0, -1)
+		if !ok || resource != 4 {
+			return false
+		}
+		s.VT.SendText(fmt.Sprintf("\x1b[>4;%dm", s.modifyOtherKeys))
+		return true
+	})
 	// Reset custom keyboard protocol state on RIS (ESC c), falling through to vt's fullReset.
 	s.VT.RegisterEscHandler('c', func() bool {
 		s.kittyStacks[0].reset()

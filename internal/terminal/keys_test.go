@@ -40,9 +40,18 @@ func TestEncodeKeyModifiedNavigationAndFunctionKeys(t *testing.T) {
 		{"ctrl+backslash", uv.Key{Code: '\\', Mod: uv.ModCtrl}, KeyEncodingState{}, "\x1c"},
 		{"ctrl+space", uv.Key{Code: ' ', Mod: uv.ModCtrl}, KeyEncodingState{}, "\x00"},
 		{"alt+b legacy", uv.Key{Code: 'b', Text: "b", Mod: uv.ModAlt}, KeyEncodingState{}, "\x1bb"},
+		{"alt+shift+b legacy", uv.Key{Code: 'b', Text: "b", Mod: uv.ModAlt | uv.ModShift}, KeyEncodingState{}, "\x1bB"},
+		{"alt+upper B kitty", uv.Key{Code: 'B', Text: "B", Mod: uv.ModAlt}, KeyEncodingState{KittyFlags: 1}, "\x1b[98;4u"},
 		{"alt+enter legacy", uv.Key{Code: uv.KeyEnter, Mod: uv.ModAlt}, KeyEncodingState{}, "\x1b\r"},
+		{"alt+shift+enter legacy", uv.Key{Code: uv.KeyEnter, Mod: uv.ModAlt | uv.ModShift}, KeyEncodingState{}, "\x1b\r"},
+		{"ctrl+alt+enter legacy", uv.Key{Code: uv.KeyEnter, Mod: uv.ModCtrl | uv.ModAlt}, KeyEncodingState{}, "\x1b\n"},
+		{"alt+enter kitty", uv.Key{Code: uv.KeyEnter, Mod: uv.ModAlt}, KeyEncodingState{KittyFlags: 5}, "\x1b[13;3u"},
+		{"alt+enter modifyOtherKeys", uv.Key{Code: uv.KeyEnter, Mod: uv.ModAlt}, KeyEncodingState{ModifyOtherKeys: 2}, "\x1b[27;3;13~"},
 		{"shift+tab legacy", uv.Key{Code: uv.KeyTab, Mod: uv.ModShift}, KeyEncodingState{}, "\x1b[Z"},
+		{"alt+tab legacy", uv.Key{Code: uv.KeyTab, Mod: uv.ModAlt}, KeyEncodingState{}, "\x1b\t"},
+		{"alt+shift+tab legacy", uv.Key{Code: uv.KeyTab, Mod: uv.ModAlt | uv.ModShift}, KeyEncodingState{}, "\x1b\x1b[Z"},
 		{"alt+backspace legacy", uv.Key{Code: uv.KeyBackspace, Mod: uv.ModAlt}, KeyEncodingState{}, "\x1b\x7f"},
+		{"alt+shift+backspace legacy", uv.Key{Code: uv.KeyBackspace, Mod: uv.ModAlt | uv.ModShift}, KeyEncodingState{}, "\x1b\x7f"},
 		{"ctrl+backspace legacy", uv.Key{Code: uv.KeyBackspace, Mod: uv.ModCtrl}, KeyEncodingState{}, "\x08"},
 		{"shift+enter kitty", uv.Key{Code: uv.KeyEnter, Mod: uv.ModShift}, KeyEncodingState{KittyFlags: 1}, "\x1b[13;2u"},
 		{"ctrl+enter kitty", uv.Key{Code: uv.KeyEnter, Mod: uv.ModCtrl}, KeyEncodingState{KittyFlags: 1}, "\x1b[13;5u"},
@@ -491,5 +500,55 @@ func TestConfirmSessionMembersRejectsRecycledSession(t *testing.T) {
 	}, known, ttyDev)
 	if len(got) != 0 {
 		t.Fatalf("expected mismatched recycled process to be rejected, got %+v", got)
+	}
+}
+
+type queryReplyBackend struct {
+	written chan string
+	done    chan struct{}
+}
+
+func (b *queryReplyBackend) Read(p []byte) (int, error) {
+	<-b.done
+	return 0, os.ErrClosed
+}
+func (b *queryReplyBackend) Write(p []byte) (int, error) {
+	select {
+	case b.written <- string(p):
+	default:
+	}
+	return len(p), nil
+}
+func (b *queryReplyBackend) Close() error {
+	select {
+	case <-b.done:
+	default:
+		close(b.done)
+	}
+	return nil
+}
+func (b *queryReplyBackend) Resize(w, h int) error             { return nil }
+func (b *queryReplyBackend) Wait() error                       { <-b.done; return nil }
+func (b *queryReplyBackend) Inspect(string) (Inspection, bool) { return Inspection{}, false }
+
+func TestSessionModifyOtherKeysQueryRepliesWithActiveLevel(t *testing.T) {
+	b := &queryReplyBackend{
+		written: make(chan string, 4),
+		done:    make(chan struct{}),
+	}
+	s, err := StartBackendWithOptions(b, StartOptions{Width: 80, Height: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.Feed([]byte("\x1b[>4;2m\x1b[?4m"))
+	select {
+	case got := <-b.written:
+		if got != "\x1b[>4;2m" {
+			t.Fatalf("CSI ?4m reply = %q, want %q", got, "\x1b[>4;2m")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for CSI ?4m reply")
 	}
 }

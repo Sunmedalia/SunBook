@@ -304,7 +304,8 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 	if err != nil {
 		return err
 	}
-	colorTTY := terminal.NewColorTty(tty)
+	inputTTY := terminal.NewInputTty(tty, os.Getenv("TERM"))
+	colorTTY := terminal.NewColorTty(inputTTY)
 	screen, err := tcell.NewTerminfoScreenFromTty(colorTTY)
 	if err != nil {
 		_ = tty.Close()
