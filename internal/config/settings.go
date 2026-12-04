@@ -127,6 +127,12 @@ func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
 }
 
+// SaveCompactUI records whether SunBook uses compact icon-only toolbar/panel
+// labels and abbreviated terminal session titles.
+func SaveCompactUI(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"compactUI": enabled})
+}
+
 func SaveTrustedFolders(path string, folders []string) error {
 	if folders == nil {
 		folders = []string{}

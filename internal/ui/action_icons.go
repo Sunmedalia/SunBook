@@ -94,7 +94,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf141", "…", ".."
 	case "app.help":
 		nerd, uni, asc = "\uf059", "?", "?"
-	case "app.settings", "view.fileIcons", "view.actionIcons",
+	case "app.settings", "view.fileIcons", "view.actionIcons", "view.compactUI",
 		"plugins.configure", "plugins.selectedConfigure", "plugins.previewConfigure",
 		"remote.openConfig", "remote.settings":
 		nerd, uni, asc = "\uf013", "⚙", "*"

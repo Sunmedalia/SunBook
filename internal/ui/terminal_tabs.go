@@ -12,9 +12,13 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/terminal"
+	"sunbook/internal/text"
 )
 
-const maxTerminalDrainBytesPerTick = 128 * 1024
+const (
+	maxTerminalDrainBytesPerTick = 128 * 1024
+	compactTerminalNameMaxWidth  = 16
+)
 
 // Session callbacks retain their tab, so background shells keep receiving output
 // and a late exit from a closed shell cannot affect its replacement.
@@ -146,6 +150,77 @@ func (tab *terminalTab) displayName(defaultShell string) string {
 		return tab.foreground
 	}
 	return shellBase
+}
+
+// abbreviateTerminalName keeps long shell titles concise in the panel header.
+// Path-like titles (including "user@host:/path/to/dir") prefer their trailing
+// directory segments so the project/folder stays recognizable instead of being
+// cut off after the host prefix.
+func abbreviateTerminalName(name string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	name = strings.TrimSpace(name)
+	if text.Width(name, 4) <= maxWidth {
+		return name
+	}
+	if idx := strings.IndexByte(name, ':'); idx > 0 && idx < len(name)-1 {
+		hostPart := strings.TrimSpace(name[:idx])
+		pathPart := strings.TrimSpace(name[idx+1:])
+		if !strings.ContainsAny(hostPart, " \t") && isTerminalPathLike(pathPart) {
+			return abbreviateTerminalPath(pathPart, maxWidth)
+		}
+	}
+	if isTerminalPathLike(name) {
+		return abbreviateTerminalPath(name, maxWidth)
+	}
+	return fitLabel(name, maxWidth)
+}
+
+func isTerminalPathLike(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+		return true
+	}
+	return !strings.ContainsAny(s, " \t") && strings.Contains(s, "/")
+}
+
+func abbreviateTerminalPath(p string, maxWidth int) string {
+	p = strings.TrimSpace(p)
+	if text.Width(p, 4) <= maxWidth {
+		return p
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	if trimmed == "~" {
+		return "~"
+	}
+	if slash := strings.LastIndexByte(trimmed, '/'); slash >= 0 {
+		base := trimmed[slash+1:]
+		if base != "" {
+			rest := trimmed[:slash]
+			if prevSlash := strings.LastIndexByte(rest, '/'); prevSlash >= 0 {
+				parent := rest[prevSlash+1:]
+				if parent != "" {
+					cand := parent + "/" + base
+					if text.Width(cand, 4) <= maxWidth {
+						return cand
+					}
+				}
+			} else if rest != "" && rest != "." {
+				cand := rest + "/" + base
+				if text.Width(cand, 4) <= maxWidth {
+					return cand
+				}
+			}
+			return fitLabel(base, maxWidth)
+		}
+	}
+	return fitLabel(trimmed, maxWidth)
 }
 
 func (a *App) terminalThemeColors() (fg, bg color.Color) {

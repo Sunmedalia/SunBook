@@ -259,12 +259,13 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
   "autoPairs": true,
   "restoreSession": true,
   "mouseCapture": true,
+  "compactUI": true,
   "terminalScrollback": 10000,
   "keybindings": { "f8": "language.format" }
 }
 ```
 
-- **主题与外观**：`theme.name` 支持深色 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`，浅色 `github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`，以及 `auto`、`terminal-default`，也可覆盖 `background`、`foreground`、`accent`、`syntax`；`fileIcons` 支持 `auto`/`nerd`/`expressive`/`classic`；`activityIcons` 支持 `auto`/`nerd`/`unicode`/`ascii`；`fontDisplay` 支持 `default`/`editorial`/`crisp`/`minimal`/`contrast`/`reading`。
+- **主题与外观**：`theme.name` 支持深色 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`，浅色 `github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`，以及 `auto`、`terminal-default`，也可覆盖 `background`、`foreground`、`accent`、`syntax`；`fileIcons` 支持 `auto`/`nerd`/`expressive`/`classic`；`activityIcons` 支持 `auto`/`nerd`/`unicode`/`ascii`；`fontDisplay` 支持 `default`/`editorial`/`crisp`/`minimal`/`contrast`/`reading`；`compactUI`（默认 `true`，可在 **Settings → Compact UI** 切换）控制顶栏按钮（如 Split/Find/Help）、面板标签（Problems/Terminal/Bottom）是否仅显示图标，以及自动简略展示过长的终端会话名称。
 - **快捷键、终端与 Remote-SSH**：快捷键设为空字符串可禁用，组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔；终端支持 `shell`、`shellArgs`、`terminalScrollback`（`500`–`100000`）；`ssh` 段支持 `binary`、`serverDownload`（`auto`/`local`/`remote`/`off`）、`useControlMaster`、`useGHProxy`、`localServerBinary`、`connectTimeoutSec`、`serverIdleTimeoutSec` 及按主机覆盖配置。
 
 | 可选工具 | 用途 |
