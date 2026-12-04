@@ -261,9 +261,14 @@ func (a *App) draw() {
 			hint = "Type to filter changes · Enter File list · Esc Clear filter"
 		case "terminal":
 			shortcutsDisabled := a.activeTerminalShortcutsDisabled()
+			selectMode := a.activeTerminalSelectMode()
 			switch {
 			case a.termFind != nil:
 				hint = "Terminal Find · Enter/⇧Enter Next/Prev · Alt+C Case · Esc Close"
+			case selectMode && a.terminalActive != nil && a.terminalActive.selection.Active:
+				hint = "Select Mode · Enter / y / Right-click / Copy to copy · Drag / Arrows adjust · Esc exit"
+			case selectMode:
+				hint = "Select Mode · Drag / 2x / 3x or Arrows+Space/v select · y/Enter copy line · Ctrl+A all · Esc exit"
 			case a.termExited:
 				codeInfo := ""
 				if a.terminalActive != nil && a.terminalActive.exitCode != 0 {
@@ -284,6 +289,8 @@ func (a *App) draw() {
 				}
 			case shortcutsDisabled:
 				hint = "Terminal (SunBook shortcuts disabled) · All keys sent to shell · Click Keys Off to re-enable"
+			case a.term != nil && a.term.MouseReporting:
+				hint = "Terminal (app mouse) · Click Select or Ctrl+Shift+C to select & copy · F4 Editor · Ctrl+J Panel"
 			default:
 				hint = "Terminal · F4 Editor · Ctrl+J Panel · Shift+PgUp/PgDn Scroll · Ctrl+Shift+C/V Copy/Paste · Alt+Click Path"
 			}
@@ -313,7 +320,7 @@ func (a *App) draw() {
 		a.put(1, h-2, w-2, hint, style)
 	}
 	a.drawStatus(w, h-1)
-	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || a.termExited || a.termOffset > 0 {
+	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || (a.termExited && !a.activeTerminalSelectMode()) || (a.termOffset > 0 && !a.activeTerminalSelectMode()) {
 		a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	}
 	a.overlays.Render(a)
@@ -1209,15 +1216,18 @@ func (a *App) drawPanel() {
 	if a.panel == "Terminal" && a.term != nil {
 		action("Find", "terminal.find", "Find in terminal output and scrollback", true, false, minLeft)
 		keysDisabled := a.activeTerminalShortcutsDisabled()
+		selectMode := a.activeTerminalSelectMode()
 		if a.termExited {
 			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, false, minLeft)
 		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
 			copyHint := "Copy terminal selection (Ctrl+Shift+C)"
-			if keysDisabled {
+			if selectMode {
+				copyHint = "Copy selection and exit Select Mode (Enter / Right-click)"
+			} else if keysDisabled {
 				copyHint = "Copy terminal selection"
 			}
 			action("Copy", "terminal.copy", copyHint, true, false, minLeft)
-		} else if a.termPasteReady && a.termFind == nil {
+		} else if a.termPasteReady && a.termFind == nil && !selectMode {
 			pasteHint := "Paste clipboard into terminal (Ctrl+Shift+V)"
 			if keysDisabled {
 				pasteHint = "Paste clipboard into terminal"
@@ -1233,6 +1243,18 @@ func (a *App) drawPanel() {
 		tryFullKeys := keysDisabled || (!a.cfg.CompactUI && r.W >= 64)
 		if !tryFullKeys || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
 			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 14))
+		}
+		if selectMode || (!a.termExited && a.term.MouseReporting) {
+			selLabel := "Select"
+			selHint := "Select Mode: select and copy terminal output (bypasses app mouse reporting)"
+			if selectMode {
+				selLabel = "Select On"
+				selHint = "Select Mode active · drag or arrows+Space to select · Enter/Copy · click or Esc to exit"
+			}
+			tryFullSelect := selectMode || (!a.cfg.CompactUI && r.W >= 76)
+			if !tryFullSelect || !action(selLabel, "terminal.selectMode", selHint, false, selectMode, minLeft) {
+				action(selLabel, "terminal.selectMode", selHint, true, selectMode, min(minLeft, 10))
+			}
 		}
 	}
 	x := r.X + 1
@@ -1418,10 +1440,16 @@ func (a *App) drawTerminal() {
 
 	tab := a.terminalActive
 	selActive := tab != nil && tab.selection.Active
+	selectMode := tab != nil && tab.selectMode
+	var selCur termPos
+	if selectMode {
+		selCur = clampTerminalPos(a.term, tab.selectCursor)
+	}
 	findActive := a.termFind != nil && len(a.termFind.Matches) > 0
 	useTermPalette := a.usesTerminalPalette()
 	matchBg := mix(a.base.GetBackground(), a.colors.warning, 28)
 	activeMatchStyle := a.base.Background(a.colors.warning).Foreground(a.colors.onAccent)
+	selectCursorStyle := a.base.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
 
 	for y := 0; y < r.H; y++ {
 		absRow := sbLen - a.termOffset + y
@@ -1434,13 +1462,14 @@ func (a *App) drawTerminal() {
 			} else {
 				cell = vt.CellAt(x, scrRow)
 			}
-			isSel := selActive && tab.selection.contains(absRow, x)
+			isSel := selActive && (tab.selection.contains(absRow, x) || (cell != nil && cell.Width > 1 && tab.selection.contains(absRow, x+cell.Width-1)))
+			isSelCur := selectMode && absRow == selCur.Row && (x == selCur.Col || (cell != nil && cell.Width > 1 && selCur.Col > x && selCur.Col < x+cell.Width))
 			isMatch, isCurMatch := false, false
 			if findActive {
 				isMatch, isCurMatch = a.terminalFindHighlightAt(absRow, x)
 			}
 			if cell == nil {
-				if !isSel && !isMatch {
+				if !isSel && !isMatch && !isSelCur {
 					continue
 				}
 				st := a.base
@@ -1460,6 +1489,13 @@ func (a *App) drawTerminal() {
 						st = st.Background(a.colors.selection)
 					}
 				}
+				if isSelCur {
+					if useTermPalette {
+						st = st.Reverse(true).Bold(true)
+					} else {
+						st = selectCursorStyle
+					}
+				}
 				a.screen.Put(r.X+x, r.Y+y, " ", st)
 				continue
 			}
@@ -1471,7 +1507,7 @@ func (a *App) drawTerminal() {
 			if (content == "" || content == " ") &&
 				cell.Style.Fg == nil && cell.Style.Bg == nil &&
 				cell.Style.Attrs == 0 && cell.Style.Underline == 0 &&
-				cell.Link.URL == "" && !isSel && !isMatch {
+				cell.Link.URL == "" && !isSel && !isMatch && !isSelCur {
 				continue
 			}
 			if cell.Style.Attrs&uv.AttrConceal != 0 {
@@ -1537,6 +1573,13 @@ func (a *App) drawTerminal() {
 					style = style.Background(a.colors.selection)
 				}
 			}
+			if isSelCur {
+				if useTermPalette {
+					style = style.Reverse(true).Bold(true)
+				} else {
+					style = selectCursorStyle
+				}
+			}
 			if cell.Width > 1 && x+cell.Width > contentW {
 				a.screen.Put(r.X+x, r.Y+y, " ", style)
 				break
@@ -1558,13 +1601,22 @@ func (a *App) drawTerminal() {
 			a.drawButton(r.X+contentW-pw-1, r.Y, pill, "terminal.scrollToBottom", "Return to bottom of terminal (Shift+End)", false)
 		}
 	}
-	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
-		cs, blink := vt.CursorStyle()
-		a.setCursorStyle(mapTerminalCursorStyle(cs, blink))
-		p := vt.CursorPosition()
-		cx := max(0, min(p.X, max(0, contentW-1)))
-		cy := max(0, min(p.Y, max(0, r.H-1)))
-		a.screen.ShowCursor(r.X+cx, r.Y+cy)
+	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil {
+		if selectMode {
+			vy := selCur.Row - (sbLen - a.termOffset)
+			if vy >= 0 && vy < r.H {
+				a.setCursorStyle(tcell.CursorStyleSteadyBlock)
+				cx := max(0, min(selCur.Col, max(0, contentW-1)))
+				a.screen.ShowCursor(r.X+cx, r.Y+vy)
+			}
+		} else if !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+			cs, blink := vt.CursorStyle()
+			a.setCursorStyle(mapTerminalCursorStyle(cs, blink))
+			p := vt.CursorPosition()
+			cx := max(0, min(p.X, max(0, contentW-1)))
+			cy := max(0, min(p.Y, max(0, r.H-1)))
+			a.screen.ShowCursor(r.X+cx, r.Y+cy)
+		}
 	}
 }
 

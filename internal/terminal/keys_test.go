@@ -552,3 +552,157 @@ func TestSessionModifyOtherKeysQueryRepliesWithActiveLevel(t *testing.T) {
 		t.Fatal("timed out waiting for CSI ?4m reply")
 	}
 }
+
+func TestSessionOSC52DecodingVariantsAndLimits(t *testing.T) {
+	var copied []string
+	b := &queryReplyBackend{
+		written: make(chan string, 4),
+		done:    make(chan struct{}),
+	}
+	s, err := StartBackendWithOptions(b, StartOptions{
+		Width:       80,
+		Height:      12,
+		OnClipboard: func(text string) { copied = append(copied, text) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Wrapped base64 with CR/LF and spaces.
+	want1 := "hello 中文输出"
+	enc1 := base64.StdEncoding.EncodeToString([]byte(want1))
+	withNewlines := enc1[:4] + "\r\n" + enc1[4:8] + " " + enc1[8:]
+	s.Feed([]byte("\x1b]52;c;" + withNewlines + "\x07"))
+
+	// Unpadded base64 (RawStdEncoding).
+	want2 := "pi output copy"
+	unpadded := base64.RawStdEncoding.EncodeToString([]byte(want2))
+	s.Feed([]byte("\x1b]52;c;" + unpadded + "\x1b\\"))
+
+	// Query '?' and empty payload must be ignored.
+	s.Feed([]byte("\x1b]52;c;?\x07\x1b]52;c;\x07"))
+
+	if len(copied) != 2 || copied[0] != want1 || copied[1] != want2 {
+		t.Fatalf("OSC 52 copied = %#v, want [%q %q]", copied, want1, want2)
+	}
+
+	// Verify maxOSC52DecodedBytes limit rejects oversized payloads without crashing.
+	oversized := strings.Repeat("A", base64.StdEncoding.EncodedLen(maxOSC52DecodedBytes)+4)
+	if _, ok := decodeOSC52Payload([]byte(oversized)); ok {
+		t.Fatal("expected oversized OSC 52 payload to be rejected")
+	}
+}
+
+func TestSessionMouseModeGatingAndRISReset(t *testing.T) {
+	b := &queryReplyBackend{
+		written: make(chan string, 16),
+		done:    make(chan struct{}),
+	}
+	s, err := StartBackendWithOptions(b, StartOptions{Width: 80, Height: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	drainNext := func(timeout time.Duration) (string, bool) {
+		select {
+		case got := <-b.written:
+			return got, true
+		case <-time.After(timeout):
+			return "", false
+		}
+	}
+
+	// Mode 1000 + SGR 1006: click and release forwarded; drag & hover motion suppressed.
+	s.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
+	s.Mouse(uv.MouseMotionEvent{X: 2, Y: 3, Button: uv.MouseNone})
+	s.Mouse(uv.MouseMotionEvent{X: 2, Y: 3, Button: uv.MouseLeft})
+	s.Mouse(uv.MouseClickEvent{X: 2, Y: 3, Button: uv.MouseLeft})
+	s.Mouse(uv.MouseReleaseEvent{X: 2, Y: 3, Button: uv.MouseLeft})
+
+	got, ok := drainNext(time.Second)
+	if !ok || got != "\x1b[<0;3;4M" {
+		t.Fatalf("mode 1000 first seq = %q (ok=%v), want click \\x1b[<0;3;4M", got, ok)
+	}
+	got, ok = drainNext(time.Second)
+	if !ok || got != "\x1b[<0;3;4m" {
+		t.Fatalf("mode 1000 second seq = %q (ok=%v), want release \\x1b[<0;3;4m", got, ok)
+	}
+	if extra, ok := drainNext(60 * time.Millisecond); ok {
+		t.Fatalf("mode 1000 unexpectedly forwarded motion: %q", extra)
+	}
+
+	// Mode 1002 (button-motion): drag motion forwarded; hover motion still suppressed.
+	s.Feed([]byte("\x1b[?1002h"))
+	s.Mouse(uv.MouseMotionEvent{X: 4, Y: 5, Button: uv.MouseNone})
+	s.Mouse(uv.MouseMotionEvent{X: 4, Y: 5, Button: uv.MouseLeft})
+	got, ok = drainNext(time.Second)
+	if !ok || got != "\x1b[<32;5;6M" {
+		t.Fatalf("mode 1002 seq = %q (ok=%v), want drag \\x1b[<32;5;6M", got, ok)
+	}
+
+	// Mode 1003 (any-motion): hover motion forwarded too.
+	s.Feed([]byte("\x1b[?1003h"))
+	s.Mouse(uv.MouseMotionEvent{X: 6, Y: 7, Button: uv.MouseNone})
+	got, ok = drainNext(time.Second)
+	if !ok || got != "\x1b[<35;7;8M" {
+		t.Fatalf("mode 1003 seq = %q (ok=%v), want hover \\x1b[<35;7;8M", got, ok)
+	}
+
+	// RIS (ESC c) must clear MouseReporting and suppress subsequent mouse reports.
+	s.Feed([]byte("\x1bc"))
+	if s.MouseReporting {
+		t.Fatal("RIS did not reset MouseReporting")
+	}
+	s.Mouse(uv.MouseClickEvent{X: 1, Y: 1, Button: uv.MouseLeft})
+	if extra, ok := drainNext(60 * time.Millisecond); ok {
+		t.Fatalf("mouse event forwarded after RIS: %q", extra)
+	}
+}
+
+func TestSessionSetsDefaultOSC52EnvAndRespectsOverride(t *testing.T) {
+	runEnvCheck := func(t *testing.T, preset string, hasPreset bool) string {
+		t.Helper()
+		if hasPreset {
+			t.Setenv("PI_CLIPBOARD_OSC52", preset)
+		} else {
+			// Clear if present in parent environment.
+			if orig, existed := os.LookupEnv("PI_CLIPBOARD_OSC52"); existed {
+				_ = os.Unsetenv("PI_CLIPBOARD_OSC52")
+				t.Cleanup(func() { _ = os.Setenv("PI_CLIPBOARD_OSC52", orig) })
+			}
+		}
+		outCh := make(chan string, 16)
+		s, err := StartWithOptions(StartOptions{
+			Shell:    "/bin/sh",
+			Args:     []string{"-c", `printf 'ENV:%s:%s\n' "$TERM_PROGRAM" "$PI_CLIPBOARD_OSC52"`},
+			Dir:      t.TempDir(),
+			Width:    80,
+			Height:   8,
+			OnOutput: func(b []byte) { outCh <- string(b) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		var buf strings.Builder
+		deadline := time.After(3 * time.Second)
+		for !strings.Contains(buf.String(), "ENV:") || !strings.Contains(buf.String(), "\n") {
+			select {
+			case chunk := <-outCh:
+				buf.WriteString(chunk)
+			case <-deadline:
+				t.Fatalf("timed out reading env output: %q", buf.String())
+			}
+		}
+		return buf.String()
+	}
+
+	if got := runEnvCheck(t, "", false); !strings.Contains(got, "ENV:SunBook:1") {
+		t.Fatalf("default PTY env = %q, want ENV:SunBook:1", got)
+	}
+	if got := runEnvCheck(t, "0", true); !strings.Contains(got, "ENV:SunBook:0") {
+		t.Fatalf("overridden PTY env = %q, want ENV:SunBook:0", got)
+	}
+}

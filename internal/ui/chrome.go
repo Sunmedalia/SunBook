@@ -230,7 +230,12 @@ func (a *App) drawStatus(width, y int) {
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
 	case "terminal":
-		if a.activeTerminalShortcutsDisabled() {
+		switch {
+		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():
+			focus = "TERMINAL (SELECT · KEYS OFF)"
+		case a.activeTerminalSelectMode():
+			focus = "TERMINAL (SELECT)"
+		case a.activeTerminalShortcutsDisabled():
 			focus = "TERMINAL (KEYS OFF)"
 		}
 	}

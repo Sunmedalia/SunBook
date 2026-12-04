@@ -681,13 +681,20 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	if p.Dir != "" {
 		cmd.Dir = p.Dir
 	}
+	hasPiOSC52 := false
 	for _, v := range os.Environ() {
-		if strings.HasPrefix(v, "TERM=") {
+		if strings.HasPrefix(v, "TERM=") || strings.HasPrefix(v, "COLORTERM=") || strings.HasPrefix(v, "TERM_PROGRAM=") {
 			continue
+		}
+		if strings.HasPrefix(v, "PI_CLIPBOARD_OSC52=") {
+			hasPiOSC52 = true
 		}
 		cmd.Env = append(cmd.Env, v)
 	}
-	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
+	if !hasPiOSC52 {
+		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
+	}
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 	if err != nil {
 		_ = st.Close()

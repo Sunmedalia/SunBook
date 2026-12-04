@@ -214,6 +214,7 @@ func (a *App) applyMouseCapture() {
 	// continuation of a stale drag.
 	a.drag = ""
 	a.lastButtons = 0
+	a.termMouseButtons = 0
 	a.tabDrag = nil
 	a.scrollDrag = nil
 	a.hoverCommand, a.hoverHint = "", ""

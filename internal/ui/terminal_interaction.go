@@ -313,10 +313,48 @@ func extractTerminalSelection(tab *terminalTab) string {
 	return strings.Join(lines, "\n")
 }
 
+const termMouseBtnMask = tcell.ButtonPrimary | tcell.ButtonMiddle | tcell.ButtonSecondary
+
+func (a *App) resetTerminalMouseDrag() {
+	if a.drag == "termMouse" {
+		a.drag = ""
+	}
+	a.termMouseButtons = 0
+}
+
+func clampTerminalPos(s *terminal.Session, pos termPos) termPos {
+	if s == nil || s.VT == nil {
+		return termPos{}
+	}
+	w := max(1, s.VT.Width())
+	maxRow := max(0, terminalScrollbackLen(s)+s.VT.Height()-1)
+	pos.Row = max(0, min(pos.Row, maxRow))
+	pos.Col = max(0, min(pos.Col, w-1))
+	return pos
+}
+
 func (a *App) clearTerminalSelection(tab *terminalTab) {
 	if tab != nil {
 		tab.selection = termSelection{}
 	}
+}
+
+func (a *App) copyTerminalText(text string) bool {
+	if text == "" {
+		return false
+	}
+	// Only offer Paste once the latest write has landed, so an immediate click
+	// cannot read the previous clipboard contents. Hide it while any newer copy
+	// is still in flight; an older write finishing must not re-enable it.
+	a.termCopySeq++
+	seq := a.termCopySeq
+	a.termPasteReady = false
+	a.writeClipboardThen(text, false, func() {
+		if seq == a.termCopySeq {
+			a.termPasteReady = true
+		}
+	})
+	return true
 }
 
 func (a *App) copyTerminalSelection() bool {
@@ -329,18 +367,448 @@ func (a *App) copyTerminalSelection() bool {
 		a.clearTerminalSelection(tab)
 		return false
 	}
-	// Only offer Paste once the latest write has landed, so an immediate click
-	// cannot read the previous clipboard contents. Hide it while any newer copy
-	// is still in flight; an older write finishing must not re-enable it.
-	a.termCopySeq++
-	seq := a.termCopySeq
-	a.termPasteReady = false
-	a.writeClipboardThen(selected, false, func() {
-		if seq == a.termCopySeq {
-			a.termPasteReady = true
-		}
-	})
+	a.copyTerminalText(selected)
 	a.clearTerminalSelection(tab)
+	if tab.selectMode {
+		tab.selectMode = false
+	}
+	return true
+}
+
+func (a *App) copyTerminalCommand() {
+	tab := a.terminalActive
+	if tab == nil || a.term == nil {
+		return
+	}
+	if tab.selection.Active {
+		a.copyTerminalSelection()
+		return
+	}
+	if tab.selectMode {
+		a.copyTerminalSelectCursorLine()
+		return
+	}
+	if a.term.MouseReporting && !a.termExited {
+		a.enterTerminalSelectMode()
+	}
+}
+
+func extractTerminalVisibleText(s *terminal.Session, offset int) string {
+	if s == nil || s.VT == nil {
+		return ""
+	}
+	sbLen := terminalScrollbackLen(s)
+	if s.AltScreen {
+		offset = 0
+	} else {
+		offset = max(0, min(offset, sbLen))
+	}
+	h := max(1, s.VT.Height())
+	startRow := max(0, sbLen-offset)
+	maxRow := sbLen + h - 1
+	lines := make([]string, 0, h)
+	var lineBuf []byte
+	for y := 0; y < h; y++ {
+		row := startRow + y
+		if row > maxRow {
+			break
+		}
+		raw := extractTerminalLineText(s, row, lineBuf[:0])
+		lineBuf = raw
+		lines = append(lines, string(raw))
+	}
+	lo := 0
+	for lo < len(lines) && lines[lo] == "" {
+		lo++
+	}
+	hi := len(lines)
+	for hi > lo && lines[hi-1] == "" {
+		hi--
+	}
+	if lo >= hi {
+		return ""
+	}
+	return strings.Join(lines[lo:hi], "\n")
+}
+
+func (a *App) copyTerminalVisible() {
+	if a.term == nil {
+		a.notify("No active terminal session")
+		return
+	}
+	text := extractTerminalVisibleText(a.term, a.termOffset)
+	if text == "" {
+		a.notify("Terminal output is empty")
+		return
+	}
+	a.copyTerminalText(text)
+	if a.terminalActive != nil {
+		a.clearTerminalSelection(a.terminalActive)
+		a.terminalActive.selectMode = false
+	}
+}
+
+func (a *App) defaultTerminalSelectCursor(s *terminal.Session) termPos {
+	if s == nil || s.VT == nil {
+		return termPos{}
+	}
+	sbLen := terminalScrollbackLen(s)
+	offset := a.termOffset
+	if s.AltScreen {
+		offset = 0
+	}
+	viewTop := max(0, sbLen-offset)
+	h := max(1, s.VT.Height())
+	if !s.AltScreen && offset == 0 {
+		cp := s.VT.CursorPosition()
+		return clampTerminalPos(s, termPos{Row: sbLen + cp.Y, Col: cp.X})
+	}
+	var buf []byte
+	for y := h - 1; y >= 0; y-- {
+		row := viewTop + y
+		if len(extractTerminalLineText(s, row, buf[:0])) > 0 {
+			return clampTerminalPos(s, termPos{Row: row, Col: 0})
+		}
+	}
+	return clampTerminalPos(s, termPos{Row: viewTop, Col: 0})
+}
+
+func (a *App) enterTerminalSelectMode() {
+	tab := a.terminalActive
+	if tab == nil || tab.closed || a.term == nil {
+		a.notify("No active terminal session")
+		return
+	}
+	a.resetTerminalMouseDrag()
+	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.terminalMenu = nil
+	a.termFind = nil
+	tab.selectMode = true
+	if tab.selection.Active {
+		tab.selectCursor = clampTerminalPos(a.term, tab.selection.Head)
+	} else {
+		tab.selectCursor = a.defaultTerminalSelectCursor(a.term)
+	}
+	a.notify("Select Mode · drag / 2x / 3x or arrows+Space to select · Enter / Right-click / Copy · Esc exit")
+	a.invalidate()
+}
+
+func (a *App) exitTerminalSelectMode(clearSel bool) {
+	tab := a.terminalActive
+	if tab == nil {
+		return
+	}
+	tab.selectMode = false
+	if clearSel {
+		a.clearTerminalSelection(tab)
+	}
+	a.invalidate()
+}
+
+func (a *App) toggleTerminalSelectMode() {
+	tab := a.terminalActive
+	if tab == nil || tab.closed || a.term == nil {
+		a.notify("No active terminal session")
+		return
+	}
+	if tab.selectMode {
+		a.exitTerminalSelectMode(true)
+		a.notify("Select Mode off")
+		return
+	}
+	a.enterTerminalSelectMode()
+}
+
+func (a *App) copyTerminalSelectCursorLine() bool {
+	tab := a.terminalActive
+	if tab == nil || a.term == nil || a.term.VT == nil {
+		return false
+	}
+	cur := clampTerminalPos(a.term, tab.selectCursor)
+	line := string(extractTerminalLineText(a.term, cur.Row, nil))
+	if line == "" {
+		a.notify("Current line is empty")
+		return false
+	}
+	a.copyTerminalText(line)
+	a.clearTerminalSelection(tab)
+	tab.selectMode = false
+	return true
+}
+
+func terminalLineNonSpaceBounds(s *terminal.Session, absRow int) (firstCol, lastCol int) {
+	if s == nil || s.VT == nil {
+		return 0, 0
+	}
+	w := max(1, s.VT.Width())
+	firstCol = -1
+	lastCol = 0
+	for col := 0; col < w; col++ {
+		cell := terminalCellAt(s, absRow, col)
+		if cell == nil || cell.Width == 0 {
+			continue
+		}
+		if cell.Content != "" && cell.Content != " " {
+			if firstCol < 0 {
+				firstCol = col
+			}
+			lastCol = col
+		}
+		if cell.Width > 1 {
+			col += cell.Width - 1
+		}
+	}
+	if firstCol < 0 {
+		return 0, 0
+	}
+	return firstCol, lastCol
+}
+
+func stepTerminalSelectWord(s *terminal.Session, pos termPos, dir int) termPos {
+	if s == nil || s.VT == nil || dir == 0 {
+		return pos
+	}
+	w := max(1, s.VT.Width())
+	maxRow := max(0, terminalScrollbackLen(s)+s.VT.Height()-1)
+	row, col := pos.Row, pos.Col
+	if dir > 0 {
+		_, hi := terminalWordBounds(s, row, col)
+		c := hi + 1
+		for {
+			for c < w {
+				cell := terminalCellAt(s, row, c)
+				if cell != nil && cell.Width == 0 {
+					c++
+					continue
+				}
+				if !unicode.IsSpace(cellFirstRune(cell)) {
+					return clampTerminalPos(s, termPos{Row: row, Col: c})
+				}
+				c++
+			}
+			if row >= maxRow {
+				_, last := terminalLineNonSpaceBounds(s, row)
+				return clampTerminalPos(s, termPos{Row: row, Col: last})
+			}
+			row++
+			c = 0
+		}
+	}
+	lo, _ := terminalWordBounds(s, row, col)
+	c := lo - 1
+	for {
+		for c >= 0 {
+			cell := terminalCellAt(s, row, c)
+			if cell != nil && cell.Width == 0 {
+				c--
+				continue
+			}
+			if !unicode.IsSpace(cellFirstRune(cell)) {
+				wlo, _ := terminalWordBounds(s, row, c)
+				return clampTerminalPos(s, termPos{Row: row, Col: wlo})
+			}
+			c--
+		}
+		if row <= 0 {
+			return clampTerminalPos(s, termPos{Row: 0, Col: 0})
+		}
+		row--
+		c = w - 1
+	}
+}
+
+func (a *App) revealTerminalSelectCursor(row int) {
+	if a.term == nil || a.term.VT == nil || a.term.AltScreen {
+		return
+	}
+	sbLen := a.term.VT.ScrollbackLen()
+	h := max(1, a.term.VT.Height())
+	viewTop := max(0, sbLen-a.termOffset)
+	viewBottom := viewTop + h - 1
+	if row < viewTop {
+		a.termOffset = max(0, min(sbLen, sbLen-row))
+	} else if row > viewBottom {
+		newTop := max(0, row-h+1)
+		a.termOffset = max(0, min(sbLen, sbLen-newTop))
+	}
+	a.termScrollTop = max(0, sbLen-a.termOffset)
+	if a.terminalActive != nil {
+		a.terminalActive.offset = a.termOffset
+	}
+}
+
+func (a *App) moveTerminalSelectCursor(tab *terminalTab, next termPos, extendShift bool) {
+	if tab == nil || a.term == nil || a.term.VT == nil {
+		return
+	}
+	w := max(1, a.term.VT.Width())
+	prev := clampTerminalPos(a.term, tab.selectCursor)
+	next = clampTerminalPos(a.term, next)
+	tab.selectCursor = next
+	a.revealTerminalSelectCursor(next.Row)
+
+	sel := &tab.selection
+	if extendShift && !sel.Active {
+		*sel = termSelection{
+			Active: true,
+			Anchor: prev,
+			Head:   next,
+			Mode:   0,
+		}
+		return
+	}
+	if !sel.Active {
+		return
+	}
+	if sel.Mode == 2 {
+		if next.Row < sel.Anchor.Row {
+			sel.Anchor.Col = w - 1
+			sel.Head = termPos{Row: next.Row, Col: 0}
+		} else {
+			sel.Anchor.Col = 0
+			sel.Head = termPos{Row: next.Row, Col: w - 1}
+		}
+		return
+	}
+	sel.Head = next
+}
+
+func (a *App) handleTerminalSelectKey(e *tcell.EventKey, name string) bool {
+	tab := a.terminalActive
+	if tab == nil || !tab.selectMode || a.term == nil || a.term.VT == nil {
+		return false
+	}
+	if a.bindings[name] == "terminal.selectMode" {
+		a.exitTerminalSelectMode(true)
+		a.notify("Select Mode off")
+		return true
+	}
+	if a.bindings[name] == "terminal.copyScreen" {
+		a.copyTerminalVisible()
+		return true
+	}
+	if !a.activeTerminalShortcutsDisabled() {
+		if name == "f1" || name == "f4" || name == "f6" || a.bindings[name] == "view.panel" || a.bindings[name] == "view.hidePanel" {
+			return false
+		}
+	}
+
+	s := a.term
+	w := max(1, s.VT.Width())
+	h := max(1, s.VT.Height())
+	sbLen := terminalScrollbackLen(s)
+	maxRow := max(0, sbLen+h-1)
+	cur := clampTerminalPos(s, tab.selectCursor)
+	tab.selectCursor = cur
+
+	switch {
+	case name == "escape" || name == "q":
+		a.exitTerminalSelectMode(true)
+		a.notify("Select Mode off")
+		return true
+	case name == "enter" || name == "y" || name == "c" || name == "ctrl+c" || name == "ctrl+shift+c":
+		if tab.selection.Active {
+			a.copyTerminalSelection()
+		} else {
+			a.copyTerminalSelectCursorLine()
+		}
+		return true
+	case name == "space" || (name == "v" && e.Str() != "V"):
+		if tab.selection.Active && tab.selection.Mode == 0 {
+			a.clearTerminalSelection(tab)
+		} else {
+			tab.selection = termSelection{
+				Active: true,
+				Anchor: cur,
+				Head:   cur,
+				Mode:   0,
+			}
+		}
+		return true
+	case name == "shift+v" || e.Str() == "V":
+		if tab.selection.Active && tab.selection.Mode == 2 {
+			a.clearTerminalSelection(tab)
+		} else {
+			tab.selection = termSelection{
+				Active: true,
+				Anchor: termPos{Row: cur.Row, Col: 0},
+				Head:   termPos{Row: cur.Row, Col: w - 1},
+				Mode:   2,
+			}
+		}
+		return true
+	case name == "ctrl+a":
+		viewTop := max(0, sbLen-a.termOffset)
+		viewBottom := min(maxRow, viewTop+h-1)
+		tab.selection = termSelection{
+			Active: true,
+			Anchor: termPos{Row: viewTop, Col: 0},
+			Head:   termPos{Row: viewBottom, Col: w - 1},
+			Mode:   2,
+		}
+		tab.selectCursor = tab.selection.Head
+		return true
+	case name == "up" || name == "k" || name == "shift+up":
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row - 1, Col: cur.Col}, name == "shift+up")
+		return true
+	case name == "down" || name == "j" || name == "shift+down":
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row + 1, Col: cur.Col}, name == "shift+down")
+		return true
+	case name == "left" || name == "h" || name == "shift+left":
+		nc := cur.Col - 1
+		if nc > 0 {
+			if cell := terminalCellAt(s, cur.Row, nc); cell != nil && cell.Width == 0 {
+				nc--
+			}
+		}
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row, Col: nc}, name == "shift+left")
+		return true
+	case name == "right" || name == "l" || name == "shift+right":
+		step := 1
+		if cell := terminalCellAt(s, cur.Row, cur.Col); cell != nil && cell.Width > 1 {
+			step = cell.Width
+		}
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row, Col: cur.Col + step}, name == "shift+right")
+		return true
+	case name == "home" || name == "0" || name == "shift+home":
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row, Col: 0}, name == "shift+home")
+		return true
+	case e.Str() == "^":
+		first, _ := terminalLineNonSpaceBounds(s, cur.Row)
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row, Col: first}, false)
+		return true
+	case name == "end" || e.Str() == "$" || name == "shift+end":
+		_, last := terminalLineNonSpaceBounds(s, cur.Row)
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row, Col: last}, name == "shift+end")
+		return true
+	case name == "w" || name == "ctrl+right" || name == "alt+right":
+		a.moveTerminalSelectCursor(tab, stepTerminalSelectWord(s, cur, 1), false)
+		return true
+	case name == "b" || name == "ctrl+left" || name == "alt+left":
+		a.moveTerminalSelectCursor(tab, stepTerminalSelectWord(s, cur, -1), false)
+		return true
+	case name == "pageup" || name == "ctrl+u" || name == "shift+pageup":
+		delta := max(1, h-1)
+		if name == "ctrl+u" {
+			delta = max(1, h/2)
+		}
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row - delta, Col: cur.Col}, name == "shift+pageup")
+		return true
+	case name == "pagedown" || name == "ctrl+d" || name == "shift+pagedown":
+		delta := max(1, h-1)
+		if name == "ctrl+d" {
+			delta = max(1, h/2)
+		}
+		a.moveTerminalSelectCursor(tab, termPos{Row: cur.Row + delta, Col: cur.Col}, name == "shift+pagedown")
+		return true
+	case name == "g" && e.Str() != "G":
+		a.moveTerminalSelectCursor(tab, termPos{Row: 0, Col: 0}, false)
+		return true
+	case name == "shift+g" || e.Str() == "G":
+		a.moveTerminalSelectCursor(tab, termPos{Row: maxRow, Col: 0}, false)
+		return true
+	}
+	// Consume other keys so stray keystrokes never leak into the child app while selecting.
 	return true
 }
 
@@ -384,58 +852,125 @@ func (a *App) scrollTerminalToTop() {
 	}
 }
 
+func terminalMouseEventBase(e *tcell.EventMouse, x, y int, r rect) uv.Mouse {
+	cx := max(r.X, min(x, r.X+max(1, r.W)-1))
+	cy := max(r.Y, min(y, r.Y+max(1, r.H)-1))
+	m := uv.Mouse{X: cx - r.X, Y: cy - r.Y}
+	if e.Modifiers()&tcell.ModCtrl != 0 {
+		m.Mod |= uv.ModCtrl
+	}
+	if e.Modifiers()&tcell.ModAlt != 0 {
+		m.Mod |= uv.ModAlt
+	}
+	if e.Modifiers()&tcell.ModShift != 0 {
+		m.Mod |= uv.ModShift
+	}
+	return m
+}
+
+func (a *App) forwardTerminalMouseButtons(base uv.Mouse, curBtns, prevBtns tcell.ButtonMask, wheel int) {
+	if a.term == nil {
+		return
+	}
+	if wheel != 0 {
+		wm := base
+		if wheel < 0 {
+			wm.Button = uv.MouseWheelUp
+		} else {
+			wm.Button = uv.MouseWheelDown
+		}
+		a.term.Mouse(uv.MouseWheelEvent(wm))
+	}
+	released := prevBtns &^ curBtns
+	pressed := curBtns &^ prevBtns
+	buttons := [...]struct {
+		mask tcell.ButtonMask
+		btn  uv.MouseButton
+	}{
+		{tcell.ButtonPrimary, uv.MouseLeft},
+		{tcell.ButtonMiddle, uv.MouseMiddle},
+		{tcell.ButtonSecondary, uv.MouseRight},
+	}
+	for _, b := range buttons {
+		if released&b.mask != 0 {
+			rm := base
+			rm.Button = b.btn
+			a.term.Mouse(uv.MouseReleaseEvent(rm))
+		}
+	}
+	for _, b := range buttons {
+		if pressed&b.mask != 0 {
+			pm := base
+			pm.Button = b.btn
+			a.term.Mouse(uv.MouseClickEvent(pm))
+		}
+	}
+	if wheel == 0 && released == 0 && pressed == 0 {
+		mm := base
+		switch {
+		case curBtns&tcell.ButtonPrimary != 0:
+			mm.Button = uv.MouseLeft
+		case curBtns&tcell.ButtonMiddle != 0:
+			mm.Button = uv.MouseMiddle
+		case curBtns&tcell.ButtonSecondary != 0:
+			mm.Button = uv.MouseRight
+		}
+		a.term.Mouse(uv.MouseMotionEvent(mm))
+	}
+}
+
+func (a *App) continueTerminalMouseDrag(e *tcell.EventMouse, wheel int) {
+	if a.term == nil || a.termExited || !a.term.MouseReporting || a.activeTerminalSelectMode() || !a.panelVisible || a.panel != "Terminal" {
+		a.resetTerminalMouseDrag()
+		return
+	}
+	x, y := e.Position()
+	curBtns := e.Buttons() & termMouseBtnMask
+	prevBtns := a.termMouseButtons
+	base := terminalMouseEventBase(e, x, y, a.panelRect)
+	a.forwardTerminalMouseButtons(base, curBtns, prevBtns, wheel)
+	a.termMouseButtons = curBtns
+	if curBtns == 0 {
+		a.drag = ""
+	}
+}
+
 func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous tcell.ButtonMask) {
 	x, y := e.Position()
 	r := a.panelRect
 	buttons := e.Buttons()
+	selectOverride := a.activeTerminalSelectMode() || e.Modifiers()&tcell.ModShift != 0
 
-	// Forward mouse events to child apps when mouse reporting is active, Shift is
-	// not held, and the user is at the live bottom of the terminal.
-	if a.term != nil && !a.termExited && a.term.MouseReporting && e.Modifiers()&tcell.ModShift == 0 && a.termOffset == 0 {
+	// Forward mouse events to child apps when mouse reporting is active, Select Mode
+	// and Shift are not overriding selection, and the user is at the live bottom.
+	if a.term != nil && !a.termExited && a.term.MouseReporting && !selectOverride && a.termOffset == 0 {
 		a.focus = "terminal"
-		m := uv.Mouse{X: x - r.X, Y: y - r.Y}
-		if e.Modifiers()&tcell.ModCtrl != 0 {
-			m.Mod |= uv.ModCtrl
-		}
-		if e.Modifiers()&tcell.ModAlt != 0 {
-			m.Mod |= uv.ModAlt
-		}
-		switch {
-		case buttons&tcell.ButtonPrimary != 0:
-			m.Button = uv.MouseLeft
-		case buttons&tcell.ButtonMiddle != 0:
-			m.Button = uv.MouseMiddle
-		case buttons&tcell.ButtonSecondary != 0:
-			m.Button = uv.MouseRight
-		case wheel < 0:
-			m.Button = uv.MouseWheelUp
-		case wheel > 0:
-			m.Button = uv.MouseWheelDown
-		}
-		switch {
-		case wheel != 0:
-			a.term.Mouse(uv.MouseWheelEvent(m))
-		case buttons == 0 && previous&(tcell.ButtonPrimary|tcell.ButtonMiddle|tcell.ButtonSecondary) != 0:
-			if previous&tcell.ButtonPrimary != 0 {
-				m.Button = uv.MouseLeft
-			} else if previous&tcell.ButtonMiddle != 0 {
-				m.Button = uv.MouseMiddle
-			} else {
-				m.Button = uv.MouseRight
-			}
-			a.term.Mouse(uv.MouseReleaseEvent(m))
-		case fresh || buttons != previous:
-			a.term.Mouse(uv.MouseClickEvent(m))
-		default:
-			a.term.Mouse(uv.MouseMotionEvent(m))
+		curBtns := buttons & termMouseBtnMask
+		prevBtns := a.termMouseButtons
+		base := terminalMouseEventBase(e, x, y, r)
+		a.forwardTerminalMouseButtons(base, curBtns, prevBtns, wheel)
+		if curBtns != 0 {
+			a.drag = "termMouse"
+			a.termMouseButtons = curBtns
+		} else {
+			a.resetTerminalMouseDrag()
 		}
 		return
 	}
 
-	// Mouse wheel: alternate scroll in AltScreen, scrollback in normal screen.
+	// Mouse wheel: forward to child/alternate scroll in AltScreen, scrollback in normal screen.
 	if wheel != 0 && a.term != nil {
 		if a.term.AltScreen {
-			if !a.termExited && a.term.AltScroll {
+			a.clearTerminalSelection(a.terminalActive)
+			if !a.termExited && a.term.MouseReporting {
+				wm := terminalMouseEventBase(e, x, y, r)
+				if wheel < 0 {
+					wm.Button = uv.MouseWheelUp
+				} else {
+					wm.Button = uv.MouseWheelDown
+				}
+				a.term.Mouse(uv.MouseWheelEvent(wm))
+			} else if !a.termExited && a.term.AltScroll {
 				keyCode := uv.KeyDown
 				if wheel < 0 {
 					keyCode = uv.KeyUp
@@ -462,11 +997,15 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 		}
 	}
 
-	// Right-click (ButtonSecondary): copy active selection if present, else paste from clipboard.
+	// Right-click (ButtonSecondary): copy active selection if present, else paste from clipboard
+	// (paste is suppressed while in Select Mode so right-clicking never injects into an agent).
 	if buttons&tcell.ButtonSecondary != 0 && previous&tcell.ButtonSecondary == 0 {
 		a.focus = "terminal"
 		if a.terminalActive != nil && a.terminalActive.selection.Active {
 			a.copyTerminalSelection()
+			return
+		}
+		if a.activeTerminalSelectMode() {
 			return
 		}
 		if a.term != nil && !a.termExited {
@@ -493,8 +1032,8 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 	col := max(0, min(x-r.X, max(0, a.term.Width-1)))
 	absRow := max(0, sbLen-a.termOffset+(y-r.Y))
 
-	// Ctrl+Click / Alt+Click / Meta+Click opens file:line:col or copies URL.
-	if e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) != 0 {
+	// Ctrl+Click / Alt+Click / Meta+Click opens file:line:col or copies URL (outside Select Mode).
+	if !tab.selectMode && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) != 0 {
 		if a.tryOpenTerminalLink(tab, absRow, col) {
 			return
 		}
@@ -533,6 +1072,9 @@ func (a *App) terminalMouse(e *tcell.EventMouse, fresh bool, wheel int, previous
 			Head:   pos,
 			Mode:   0,
 		}
+	}
+	if tab.selectMode {
+		tab.selectCursor = tab.selection.Head
 	}
 	a.drag = "termSelect"
 }
@@ -584,5 +1126,8 @@ func (a *App) dragTerminalSelection(x, y int) {
 		if pos != sel.Anchor {
 			sel.Active = true
 		}
+	}
+	if tab.selectMode {
+		tab.selectCursor = sel.Head
 	}
 }

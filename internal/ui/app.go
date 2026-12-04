@@ -336,6 +336,7 @@ type App struct {
 	drag                                  string
 	dragGroup                             int
 	lastButtons                           tcell.ButtonMask
+	termMouseButtons                      tcell.ButtonMask
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
 	mouseClicks                           uint64
@@ -558,6 +559,7 @@ func (a *App) Run() error {
 				a.invalidate()
 				a.tabDrag = nil
 				a.scrollDrag = nil
+				a.resetTerminalMouseDrag()
 				a.screen.Sync()
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
@@ -900,6 +902,7 @@ func (a *App) showTerminal() {
 }
 func (a *App) hidePanel() {
 	a.termPrefix = ""
+	a.resetTerminalMouseDrag()
 	a.panelVisible = false
 	a.panelMaximized = false
 	a.termFind = nil

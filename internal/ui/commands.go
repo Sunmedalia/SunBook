@@ -161,7 +161,9 @@ func (a *App) registerCommands() {
 		{"terminal.clear", "Terminal: Clear Buffer", "", a.clearTerminal},
 		{"terminal.rename", "Terminal: Rename Session…", "", func() { a.renameTerminal(a.terminalActive) }},
 		{"terminal.find", "Terminal: Find in Output…", "", a.openTerminalFind},
-		{"terminal.copy", "Terminal: Copy Selection", "", func() { a.copyTerminalSelection() }},
+		{"terminal.copy", "Terminal: Copy Selection", "", a.copyTerminalCommand},
+		{"terminal.copyScreen", "Terminal: Copy Visible Output", "", a.copyTerminalVisible},
+		{"terminal.selectMode", "Terminal: Toggle Select / Copy Mode", "", a.toggleTerminalSelectMode},
 		{"terminal.paste", "Terminal: Paste", "", func() {
 			if a.term != nil && !a.termExited {
 				a.focus = "terminal"
@@ -450,8 +452,9 @@ Terminal +               Create an independent shell session
 Session number / name    Dropdown: ↑/↓ + Enter switch, d Kill, F2 Rename, n New
 Right / Bottom / Max     Dock or maximize panel; drag divider to resize
 Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
-Drag / 2x / 3x click     Select chars / word / line (Shift bypasses app mouse)
-Ctrl+Shift+C / V         Copy terminal selection / paste clipboard (or right-click)
+Drag / 2x / 3x click     Select chars / word / line (Shift or Select Mode bypasses app mouse)
+Select / Select On       Copy Mode for mouse-reporting TUIs (pi, vim, tmux): drag or arrows+Space, Enter/y copy, Esc exit
+Ctrl+Shift+C / V         Copy terminal selection (or enter Select Mode in app-mouse TUIs) / paste clipboard (or right-click)
 Alt+M                    Toggle mouse capture; off = host terminal selects/copies
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
 Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
@@ -676,6 +679,9 @@ func (a *App) paste(s string) {
 	if a.focus == "terminal" {
 		if a.term != nil && !a.termExited {
 			a.clearTerminalSelection(a.terminalActive)
+			if a.terminalActive != nil {
+				a.terminalActive.selectMode = false
+			}
 			a.scrollTerminalToBottom()
 			a.term.Paste(s)
 		}

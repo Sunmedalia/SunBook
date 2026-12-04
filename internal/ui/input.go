@@ -104,6 +104,11 @@ func (a *App) key(e *tcell.EventKey) {
 	} else if a.matchTerminalToggleShortcut(name) {
 		return
 	}
+	if a.focus == "terminal" && a.activeTerminalSelectMode() {
+		if a.handleTerminalSelectKey(e, name) {
+			return
+		}
+	}
 	if a.focus == "terminal" && a.activeTerminalShortcutsDisabled() {
 		a.handleTerminalKey(e, name)
 		return
@@ -571,8 +576,9 @@ func terminalKeyCtrlL() uv.Key {
 func isTerminalAllowedBinding(id string) bool {
 	switch id {
 	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
-		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
-		"terminal.scrollToBottom", "terminal.toggleShortcuts", "view.panelMaximize":
+		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.copyScreen",
+		"terminal.selectMode", "terminal.paste", "terminal.scrollToBottom", "terminal.toggleShortcuts",
+		"view.panelMaximize":
 		return true
 	}
 	return false
@@ -642,7 +648,7 @@ func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
 		return
 	}
 	if name == "ctrl+shift+c" {
-		a.copyTerminalSelection()
+		a.copyTerminalCommand()
 		return
 	}
 	if name == "ctrl+shift+v" {
@@ -1155,6 +1161,10 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		if !press {
 			a.drag = ""
 		}
+		return
+	}
+	if a.drag == "termMouse" {
+		a.continueTerminalMouseDrag(e, wheel)
 		return
 	}
 	if a.overlays.HandleTopMouse(a, x, y, fresh, wheel) {

@@ -216,8 +216,18 @@ current lines pinned and a top-right badge jumps back to the bottom. In
 alternate-screen apps (such as `less` or `man`), the mouse wheel translates to
 Up/Down scrolling without leaking main scrollback.
 Drag, double-click (word), or triple-click (line) to select terminal text (hold
-Shift to bypass child mouse reporting), then copy with Ctrl+Shift+C or
-right-click; paste with Ctrl+Shift+V or right-click. Use the header **Find**
+Shift or use **Select Mode** to bypass child mouse reporting), then copy with
+Ctrl+Shift+C or right-click; paste with Ctrl+Shift+V or right-click. When a TUI
+app or AI agent (such as `pi`, `opencode`, `vim`, or `tmux`) enables terminal
+mouse reporting, click **Select** in the terminal header (or press Ctrl+Shift+C
+with no selection, or run **Terminal: Toggle Select / Copy Mode** from F1) to
+enter pane-bounded Select Mode: drag/double-click/triple-click with the mouse
+(wheel still scrolls alternate-screen transcripts) or navigate with arrows /
+`hjkl` / `Space` / `v` / `V` / `Ctrl+A`, then press Enter / `y` / right-click /
+**Copy** to copy and exit (Esc or `q` cancels). You can also run **Terminal:
+Copy Visible Output** to copy the current terminal viewport in one step, and
+child OSC 52 clipboard writes are forwarded automatically (including over
+Remote-SSH and daemon sessions). Use the header **Find**
 button (**Terminal: Find in Output…**) to search screen and scrollback output,
 and Alt+Click / Ctrl+Click a `file:line:col` path in terminal output to open it
 directly in the editor.
