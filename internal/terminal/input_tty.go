@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 )
@@ -78,6 +79,8 @@ type InputTty struct {
 	csiHasInterm  bool
 	inPaste       bool
 	pasteEndMatch int
+	utfBuf        [utf8.UTFMax]byte
+	utfLen        int
 
 	heldEsc   int // 0, 1, or 2 ground-state ESC bytes awaiting disambiguation
 	heldEscAt time.Time
@@ -153,6 +156,7 @@ func (t *InputTty) Start() error {
 	t.resetSequenceStateLocked()
 	t.inPaste = false
 	t.pasteEndMatch = 0
+	t.utfLen = 0
 	t.heldEsc = 0
 	t.heldEscAt = time.Time{}
 	t.pending = t.pending[:0]
@@ -383,6 +387,36 @@ func (t *InputTty) drainPendingLocked(p []byte) (int, error) {
 	return n, err
 }
 
+func (t *InputTty) applyDecodedHighRuneLocked(r rune, now time.Time) {
+	if r >= 0xA0 {
+		t.resetSequenceStateLocked()
+		return
+	}
+	if r < 0x80 {
+		return
+	}
+	// Match tcell/v3's ISO 2022 C1 handling (input.go:605-697): any rune in
+	// U+0080..U+009F enters istEsc and dispatches r-0x40 as the introducer byte.
+	t.resetSequenceStateLocked()
+	switch byte(r - 0x40) {
+	case '[':
+		t.state = inputStateCSI
+		t.stateTime = now
+	case 'O':
+		t.state = inputStateSS3
+		t.stateTime = now
+	case 'N':
+		t.state = inputStateSS2
+		t.stateTime = now
+	case ']', 'P', 'X', '^', '_':
+		t.state = inputStateString
+		t.stateTime = now
+	default:
+		// Includes ST (U+009C -> '\') and non-introducer C1 controls, which
+		// return tcell's parser to istInit.
+	}
+}
+
 func (t *InputTty) processLocked(raw []byte, now time.Time) {
 	if !t.inPaste && t.state != inputStateGround && !t.stateTime.IsZero() && now.Sub(t.stateTime) >= t.seqTimeout {
 		t.resetSequenceStateLocked()
@@ -394,6 +428,39 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 		if t.inPaste {
 			out = append(out, b)
 			t.advancePasteEndLocked(b)
+			continue
+		}
+
+		if t.utfLen > 0 {
+			if b&0xC0 == 0x80 {
+				out = append(out, b)
+				t.utfBuf[t.utfLen] = b
+				t.utfLen++
+				if utf8.FullRune(t.utfBuf[:t.utfLen]) || t.utfLen == len(t.utfBuf) {
+					r, size := utf8.DecodeRune(t.utfBuf[:t.utfLen])
+					t.utfLen = 0
+					if !(r == utf8.RuneError && size == 1) {
+						t.applyDecodedHighRuneLocked(r, now)
+					}
+				}
+				continue
+			}
+			// Truncated/invalid UTF-8 prefix before a non-continuation byte.
+			t.utfLen = 0
+		}
+
+		if b >= 0x80 {
+			for t.heldEsc > 0 {
+				out = append(out, 0x1b)
+				t.heldEsc--
+			}
+			out = append(out, b)
+			if b >= 0xC2 && b <= 0xF4 {
+				t.utfBuf[0] = b
+				t.utfLen = 1
+			} else if b < 0xA0 {
+				t.applyDecodedHighRuneLocked(rune(b), now)
+			}
 			continue
 		}
 
@@ -463,11 +530,6 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 				t.heldEscAt = now
 				continue
 			}
-			if b >= 0xC3 && b <= 0xF4 {
-				t.resetSequenceStateLocked()
-				out = append(out, b)
-				continue
-			}
 			out = append(out, b)
 			t.stateTime = now
 			if b == '$' && t.csiLen > 0 && t.csiBuf[0] != '?' {
@@ -506,11 +568,6 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 				t.heldEscAt = now
 				continue
 			}
-			if b >= 0xC3 && b <= 0xF4 {
-				t.resetSequenceStateLocked()
-				out = append(out, b)
-				continue
-			}
 			out = append(out, b)
 			if b >= 0x30 && b <= 0x3f {
 				t.stateTime = now
@@ -519,11 +576,6 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 			}
 
 		case inputStateString:
-			if b >= 0xC3 && b <= 0xF4 {
-				t.resetSequenceStateLocked()
-				out = append(out, b)
-				continue
-			}
 			out = append(out, b)
 			if b == 0x07 {
 				t.resetSequenceStateLocked()
@@ -535,11 +587,6 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 			}
 
 		case inputStateStringEsc:
-			if b >= 0xC3 && b <= 0xF4 {
-				t.resetSequenceStateLocked()
-				out = append(out, b)
-				continue
-			}
 			out = append(out, b)
 			if b == '\\' || b == 0x07 {
 				t.resetSequenceStateLocked()

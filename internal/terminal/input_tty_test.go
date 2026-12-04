@@ -213,6 +213,27 @@ func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T
 			want:   "\x1ba",
 			bufSz:  64,
 		},
+		{
+			name:   "split 0xC2 copyright resets incomplete string before alt+enter",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1bP"), {0xC2}, {0xA9}, []byte("\x1b\r")},
+			want:   "\x1bP\xc2\xa9\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "split UTF-8 C1 DCS preserves ST while resetting after ST",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1bP"), {0xC2}, {0x90}, []byte("foo\x1b\\"), []byte("\x1b\r")},
+			want:   "\x1bP\xc2\x90foo\x1b\\\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "split UTF-8 C1 CSI starts bracketed paste",
+			term:   "xterm-256color",
+			chunks: [][]byte{{0xC2}, {0x9B}, []byte("200~\x1b\r\x1b[201~\x1b\r")},
+			want:   "\xc2\x9b200~\x1b\r\x1b[201~\x1b[13;3u",
+			bufSz:  64,
+		},
 	}
 
 	for _, tc := range cases {
@@ -555,5 +576,139 @@ func TestInputTtySplitOscBeforeTimeoutPreservesST(t *testing.T) {
 	}
 	if got := string(buf[:n]); !strings.HasSuffix(got, "\x1b\\") || !strings.HasPrefix(got, "\x1b]10;") {
 		t.Fatalf("split OSC reply was mangled: %q", got)
+	}
+}
+
+func TestInputTtyResetsIncompleteStringOnDecodedUnicodeInTcell(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	cases := []struct {
+		name   string
+		chunks [][]byte
+		wantCh string
+	}{
+		{
+			name:   "single-write copyright U+00A9 (0xC2 0xA9)",
+			chunks: [][]byte{[]byte("©")},
+			wantCh: "©",
+		},
+		{
+			name:   "split copyright U+00A9 across reads",
+			chunks: [][]byte{{0xC2}, {0xA9}},
+			wantCh: "©",
+		},
+		{
+			name:   "split NBSP U+00A0 boundary across reads",
+			chunks: [][]byte{{0xC2}, {0xA0}},
+			wantCh: "\u00a0",
+		},
+		{
+			name:   "split 3-byte CJK across reads",
+			chunks: [][]byte{{0xE4}, {0xB8}, {0xAD}},
+			wantCh: "中",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := pw.Write([]byte("\x1bP")); err != nil {
+				t.Fatal(err)
+			}
+			for i, chunk := range tc.chunks {
+				if i > 0 {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if _, err := pw.Write(chunk); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			chEv := readNextKey(t, scr, 2*time.Second)
+			if chEv.Key() != tcell.KeyRune || chEv.Str() != tc.wantCh || chEv.Modifiers() != tcell.ModNone {
+				t.Fatalf("expected %q event, got key=%v str=%q mod=%v", tc.wantCh, chEv.Key(), chEv.Str(), chEv.Modifiers())
+			}
+
+			// Immediately send ESC CR (no 1-second wait).
+			if _, err := pw.Write([]byte("\x1b\r")); err != nil {
+				t.Fatal(err)
+			}
+			altEnter := readNextKey(t, scr, 2*time.Second)
+			if altEnter.Key() != tcell.KeyEnter || altEnter.Modifiers() != tcell.ModAlt {
+				t.Fatalf("Alt+Enter after %s parsed as key=%v str=%q mod=%v, want KeyEnter+ModAlt",
+					tc.name, altEnter.Key(), altEnter.Str(), altEnter.Modifiers())
+			}
+		})
+	}
+}
+
+func TestInputTtyMatchesTcellC1ControlHandlingInTcell(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	// 1. Split UTF-8 C1 OSC (U+009D = 0xC2 0x9D) keeps ST (\x1b\) intact and does not emit Alt+\.
+	go func() {
+		_, _ = pw.Write([]byte{0xC2})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x9D})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("10;rgb:1111/2222/3333\x1b\\"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b\r"))
+	}()
+	got := readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after split C1 OSC: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+
+	// 2. Split UTF-8 C1 DCS (U+0090 = 0xC2 0x90) inside ESC P stays in string state
+	// so its ST (\x1b\) is preserved instead of becoming Alt+\.
+	go func() {
+		_, _ = pw.Write([]byte("\x1bP"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0xC2})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x90})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte(">|test\x1b\\"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b\r"))
+	}()
+	got = readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after split C1 DCS: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+
+	// 3. Split UTF-8 C1 ST (U+009C = 0xC2 0x9C) terminates ESC P immediately.
+	go func() {
+		_, _ = pw.Write([]byte("\x1bP"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0xC2})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x9C})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b\r"))
+	}()
+	got = readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after split C1 ST: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+
+	// 4. Split non-introducer C1 (U+0081 = 0xC2 0x81 -> Alt+A) resets ESC P to ground.
+	go func() {
+		_, _ = pw.Write([]byte("\x1bP"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0xC2})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x81})
+	}()
+	altA := readNextKey(t, scr, 2*time.Second)
+	if altA.Key() != tcell.KeyRune || altA.Str() != "A" || altA.Modifiers() != tcell.ModAlt {
+		t.Fatalf("split C1 U+0081 parsed as key=%v str=%q mod=%v, want KeyRune(A)+ModAlt", altA.Key(), altA.Str(), altA.Modifiers())
+	}
+	if _, err := pw.Write([]byte("\x1b\r")); err != nil {
+		t.Fatal(err)
+	}
+	got = readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after split C1 U+0081: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
 	}
 }
