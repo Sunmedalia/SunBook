@@ -113,6 +113,83 @@ func TestPluginPackMergeCatalog(t *testing.T) {
 	}
 }
 
+func TestPluginPackDeclarativeLSPUniversalZipAndStoreRoundTrip(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(t.TempDir(), "mp-lsp")
+	const baseURL = "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.1.0"
+
+	for _, id := range []string{"lsp-rust", "lsp-clangd", "lsp-java"} {
+		subOut := filepath.Join(outDir, id)
+		if err := run([]string{
+			"package",
+			"--plugins-dir", pluginsDir,
+			"--plugin", id,
+			"--targets", "darwin/arm64,linux/amd64",
+			"--base-url", baseURL,
+			"--output", subOut,
+		}); err != nil {
+			t.Fatalf("pluginpack package %s failed: %v", id, err)
+		}
+	}
+
+	mergedPath := filepath.Join(outDir, "merged-index-v2.json")
+	if err := run([]string{
+		"merge-catalog",
+		"--inputs", strings.Join([]string{
+			filepath.Join(outDir, "lsp-rust", "index-v2.json"),
+			filepath.Join(outDir, "lsp-clangd", "index-v2.json"),
+			filepath.Join(outDir, "lsp-java", "index-v2.json"),
+		}, ","),
+		"--output", mergedPath,
+	}); err != nil {
+		t.Fatalf("merge-catalog failed: %v", err)
+	}
+
+	mergedRaw, err := os.ReadFile(mergedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := plugin.Store{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == plugin.DefaultCatalogURL {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(mergedRaw)), Header: make(http.Header), Request: r}, nil
+		}
+		if strings.HasPrefix(r.URL.String(), baseURL+"/") {
+			name := strings.TrimPrefix(r.URL.String(), baseURL+"/")
+			for _, id := range []string{"lsp-rust", "lsp-clangd", "lsp-java"} {
+				if data, rErr := os.ReadFile(filepath.Join(outDir, id, "packages", name)); rErr == nil {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header), Request: r}, nil
+				}
+			}
+		}
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header), Request: r}, nil
+	})}}
+
+	cat, err := store.Fetch(context.Background(), plugin.DefaultCatalogURL)
+	if err != nil || cat.SchemaVersion != 2 || len(cat.Plugins) != 3 {
+		t.Fatalf("Store.Fetch failed: cat=%+v err=%v", cat, err)
+	}
+
+	mgr := plugin.NewManager(context.Background(), filepath.Join(t.TempDir(), "plugins"))
+	defer mgr.Close()
+
+	for _, sp := range cat.Plugins {
+		if len(sp.Platforms) != 0 || sp.URL == "" || sp.SHA256 == "" {
+			t.Fatalf("expected universal declarative artifact without platforms for %s, got %+v", sp.ID, sp)
+		}
+		id, err := store.Install(context.Background(), mgr, sp)
+		if err != nil || id != sp.ID {
+			t.Fatalf("Store.Install(%s) failed: id=%q err=%v", sp.ID, id, err)
+		}
+		if err := plugin.Check(context.Background(), filepath.Join(mgr.Directory, id)); err != nil {
+			t.Fatalf("plugin.Check(%s) failed after store install: %v", id, err)
+		}
+	}
+}
+
 func TestPluginPackSystemMonitorDarwinMachGuardAndMetrics(t *testing.T) {
 	pluginsDir, err := filepath.Abs("../../plugins")
 	if err != nil {

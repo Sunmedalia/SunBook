@@ -77,10 +77,18 @@ func (m *Manager) refresh(preferences map[string]Preference) error {
 		} else if pref.Enabled && pref.Fingerprint != entry.Fingerprint {
 			state = Review
 		} else if pref.Enabled {
-			state = Starting
+			if entry.Manifest.IsDeclarative() {
+				state = Ready
+			} else {
+				state = Starting
+			}
 		}
 		old := m.plugins[id]
 		if old != nil && old.runtime != nil && state == Starting && old.entry.Fingerprint == entry.Fingerprint {
+			next[id] = old
+			continue
+		}
+		if old != nil && entry.Manifest.IsDeclarative() && state == Ready && old.state == Ready && old.entry.Fingerprint == entry.Fingerprint {
 			next[id] = old
 			continue
 		}
@@ -231,7 +239,20 @@ func (m *Manager) Restart(id string) error {
 	defer m.control.Unlock()
 	m.mu.Lock()
 	p := m.plugins[id]
-	if m.closed || p == nil || p.runtime == nil {
+	if m.closed || p == nil {
+		m.mu.Unlock()
+		return errors.New("enable and review the plugin before restarting")
+	}
+	if p.entry.Manifest.IsDeclarative() {
+		state := p.state
+		m.mu.Unlock()
+		if state != Ready {
+			return errors.New("enable and review the plugin before restarting")
+		}
+		m.changed()
+		return nil
+	}
+	if p.runtime == nil {
 		m.mu.Unlock()
 		return errors.New("enable and review the plugin before restarting")
 	}
@@ -283,6 +304,14 @@ func Check(ctx context.Context, dir string) error {
 	entry, err := ReadManifest(dir)
 	if err != nil {
 		return err
+	}
+	if entry.Manifest.IsDeclarative() {
+		for _, ls := range entry.Manifest.LanguageServers {
+			if _, err := ls.Resolve(entry.Directory, nil, entry.Manifest); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	p, err := startWorker(entry)
 	if err != nil {
@@ -556,7 +585,7 @@ func (m *Manager) Remove(id string) error {
 		m.mu.Unlock()
 		return errors.New("plugin not installed")
 	}
-	if p.runtime != nil {
+	if p.runtime != nil || p.state == Ready || p.state == Busy || p.state == Starting || p.state == Restarting {
 		m.mu.Unlock()
 		return errors.New("disable the plugin before removing it")
 	}

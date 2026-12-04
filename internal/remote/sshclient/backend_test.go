@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -603,5 +605,185 @@ func TestRemoteSearchUnblocksOnTransportReconnect(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].Path != "/remote/second.txt" {
 		t.Fatalf("unexpected replacement search hits: %+v", hits)
+	}
+}
+
+// delayLSPOpenReplyConn wraps a raw transport connection between a RemoteBackend
+// client and a real remote Server, delaying the first server->client mux FrameData
+// on Stream 0 that carries a JSON-RPC lsp.open result until releaseCh is closed.
+// All other frames (including FrameClose, lsp.close, and subsequent lsp.open calls)
+// pass straight through untouched.
+type delayLSPOpenReplyConn struct {
+	net.Conn
+	releaseCh  <-chan struct{}
+	delayedCh  chan struct{}
+	readBuf    bytes.Buffer
+	delayOnce  sync.Once
+	pendingFrm []byte
+}
+
+func (d *delayLSPOpenReplyConn) Read(p []byte) (int, error) {
+	if d.readBuf.Len() > 0 {
+		return d.readBuf.Read(p)
+	}
+	if len(d.pendingFrm) > 0 {
+		select {
+		case <-d.releaseCh:
+			d.readBuf.Write(d.pendingFrm)
+			d.pendingFrm = nil
+			return d.readBuf.Read(p)
+		default:
+		}
+	}
+	for {
+		var hdr [10]byte
+		if _, err := io.ReadFull(d.Conn, hdr[:]); err != nil {
+			return 0, err
+		}
+		typ := hdr[0]
+		streamID := uint32(hdr[2])<<24 | uint32(hdr[3])<<16 | uint32(hdr[4])<<8 | uint32(hdr[5])
+		n := uint32(hdr[6])<<24 | uint32(hdr[7])<<16 | uint32(hdr[8])<<8 | uint32(hdr[9])
+		payload := make([]byte, n)
+		if n > 0 {
+			if _, err := io.ReadFull(d.Conn, payload); err != nil {
+				return 0, err
+			}
+		}
+		full := append(append([]byte(nil), hdr[:]...), payload...)
+		shouldHold := false
+		if typ == mux.FrameData && streamID == 0 && bytes.Contains(payload, []byte(`"result":{"id":`)) {
+			d.delayOnce.Do(func() {
+				shouldHold = true
+				d.pendingFrm = full
+				if d.delayedCh != nil {
+					close(d.delayedCh)
+				}
+			})
+		}
+		if shouldHold {
+			continue
+		}
+		d.readBuf.Write(full)
+		return d.readBuf.Read(p)
+	}
+}
+
+func TestRemoteStartLSPCancelBeforeOpenReplyAndHotReconfigure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("", "sb-lsp-cancel-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+	tokPath := filepath.Join(sockDir, "s.token")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		TokenFile:    tokPath,
+		Version:      "0.5.3",
+		BuildID:      "0.5.3-cancel-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rawConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseReply := make(chan struct{})
+	defer close(releaseReply)
+	delayedReply := make(chan struct{})
+	wrappedConn := &delayLSPOpenReplyConn{
+		Conn:      rawConn,
+		releaseCh: releaseReply,
+		delayedCh: delayedReply,
+	}
+
+	rb, err := NewRemoteBackendFromConn(ctx, wrappedConn, srv.Token(), "0.5.3-cancel-test", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatalf("NewRemoteBackendFromConn failed: %v", err)
+	}
+	defer rb.Close()
+
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "old-lsp.pid")
+	overlapFile := filepath.Join(root, "overlap.err")
+
+	// StartLSP #1 launches a real remote process that ignores stdin EOF and writes its PID.
+	// Its lsp.open reply frame is held by delayLSPOpenReplyConn.
+	start1Ctx, start1Cancel := context.WithCancel(ctx)
+	start1ErrCh := make(chan error, 1)
+	go func() {
+		_, startErr := rb.StartLSP(start1Ctx, root, config.Server{
+			Command: "/bin/sh",
+			Args:    []string{"-c", `echo $$ > "$1"; exec sleep 30`, "_", pidFile},
+		}, func(lsp.Diagnostics) {}, func(string) {})
+		start1ErrCh <- startErr
+	}()
+
+	var oldPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				oldPID = pid
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if oldPID == 0 {
+		t.Fatal("timed out waiting for remote LSP #1 pid")
+	}
+	select {
+	case <-delayedReply:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server lsp.open reply to be intercepted")
+	}
+
+	// Simulate disabling or hot-reconfiguring the plugin BEFORE lsp.open reply arrives.
+	start1Cancel()
+	if err := <-start1ErrCh; err == nil {
+		t.Fatal("expected StartLSP #1 to return cancellation error")
+	}
+
+	// By the time StartLSP #1 returns, remote process #1 must ALREADY be dead and reaped.
+	if err := syscall.Kill(oldPID, 0); err == nil {
+		_ = syscall.Kill(-oldPID, syscall.SIGKILL)
+		_ = syscall.Kill(oldPID, syscall.SIGKILL)
+		t.Fatalf("remote LSP #1 (pid=%d) was still alive after StartLSP returned", oldPID)
+	}
+
+	// Immediately launch replacement StartLSP #2 (simulating hot reconfigure).
+	// It verifies oldPID is no longer alive (no cache overlap) before handing off
+	// to the in-binary fake LSP server.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script2 := filepath.Join(root, "fake-lsp2.sh")
+	scriptBody := "#!/bin/sh\nif kill -0 \"$(cat \"$1\")\" 2>/dev/null; then\n  echo OVERLAP > \"$2\"\nfi\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(script2, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	client2, err := rb.StartLSP(ctx, root, config.Server{
+		Command: script2,
+		Args:    []string{pidFile, overlapFile},
+	}, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("replacement StartLSP #2 failed: %v", err)
+	}
+	client2.Close()
+
+	if _, err := os.Stat(overlapFile); !os.IsNotExist(err) {
+		t.Fatal("replacement LSP #2 observed old remote LSP #1 still running (cache overlap)")
 	}
 }

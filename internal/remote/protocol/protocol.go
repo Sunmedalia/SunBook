@@ -397,7 +397,8 @@ type LSPOpenResult struct {
 }
 
 type LSPCloseParams struct {
-	ID uint64 `json:"id"`
+	ID       uint64 `json:"id,omitempty"`
+	StreamID uint32 `json:"streamID,omitempty"`
 }
 
 type FormatRuffParams struct {

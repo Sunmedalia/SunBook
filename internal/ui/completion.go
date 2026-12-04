@@ -22,6 +22,8 @@ const (
 	completionLSPDelay         = 120 * time.Millisecond
 	completionLocalDelay       = 80 * time.Millisecond
 	completionIncompleteDelay  = 80 * time.Millisecond
+	completionResolveDelay     = 60 * time.Millisecond
+	completionAcceptResolveMax = 400 * time.Millisecond
 	completionActiveWinRadius  = 128 * 1024
 	completionOtherDocMaxBytes = 64 * 1024
 	completionOtherDocMaxCount = 8
@@ -44,6 +46,7 @@ type completionCandidate struct {
 	Source          completionSource
 	Distance        int
 	Resolved        bool
+	ItemResolved    bool
 	HasMainEdit     bool
 	MainEdit        text.Edit
 	AdditionalEdits []text.Edit
@@ -67,6 +70,7 @@ type completionState struct {
 	Selected          int
 	Items             []lsp.Completion
 	VisibleCandidates []completionCandidate
+	VisibleAllIdx     []int
 	Anchor            int
 	HasAnchor         bool
 	FetchHead         int
@@ -77,9 +81,20 @@ type completionState struct {
 	FromLSP           bool
 	TriggerChar       string
 	Rect              rect
+	ResolveDue        time.Time
+	ResolveCancel     context.CancelFunc
+}
+
+func (a *App) cancelCompletionAccept() {
+	a.completionAcceptSeq++
+	if a.completionAcceptCancel != nil {
+		a.completionAcceptCancel()
+		a.completionAcceptCancel = nil
+	}
 }
 
 func (a *App) cancelCompletion() {
+	a.cancelCompletionAccept()
 	if a.completionCancel != nil {
 		a.completionCancel()
 		a.completionCancel = nil
@@ -89,6 +104,10 @@ func (a *App) cancelCompletion() {
 
 func (a *App) dismissCompletion() {
 	a.cancelCompletion()
+	if a.completion != nil && a.completion.ResolveCancel != nil {
+		a.completion.ResolveCancel()
+		a.completion.ResolveCancel = nil
+	}
 	a.completion = nil
 	a.completionDue = zeroTime
 	a.completionTriggerKind = 0
@@ -370,6 +389,7 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 	if d == nil || d.Buffer == nil {
 		return
 	}
+	a.cancelCompletionAccept()
 	lastEdits := d.Buffer.LastEdits
 	if req := a.completionReq; req != nil {
 		if req.Doc != d || len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
@@ -932,11 +952,13 @@ func (a *App) refilterCompletion() {
 
 	items := make([]lsp.Completion, len(scored))
 	visibleCands := make([]completionCandidate, len(scored))
+	visibleAllIdx := make([]int, len(scored))
 	matches := make([][]int, len(scored))
 	newSelected := 0
 	for i, sc := range scored {
 		items[i] = sc.cand.Item
 		visibleCands[i] = sc.cand
+		visibleAllIdx[i] = sc.order
 		if prefix != "" {
 			matches[i] = fuzzyMatchPositions(sc.cand.Item.Label, prefix)
 		}
@@ -953,11 +975,13 @@ func (a *App) refilterCompletion() {
 	c.Head = head
 	c.Items = items
 	c.VisibleCandidates = visibleCands
+	c.VisibleAllIdx = visibleAllIdx
 	c.Matches = matches
 	c.Selected = newSelected
 	if c.Selected < c.Top {
 		c.Top = c.Selected
 	}
+	a.scheduleCompletionResolve()
 	a.invalidate()
 }
 
@@ -1064,17 +1088,21 @@ func (a *App) handleCompletionKey(e *tcell.EventKey, name string) (bool, bool) {
 		return true, false
 	case "up":
 		c.Selected = (c.Selected - 1 + len(c.Items)) % len(c.Items)
+		a.scheduleCompletionResolve()
 		return true, false
 	case "down":
 		c.Selected = (c.Selected + 1) % len(c.Items)
+		a.scheduleCompletionResolve()
 		return true, false
 	case "pageup":
 		step := max(1, min(8, len(c.Items))-1)
 		c.Selected = max(0, c.Selected-step)
+		a.scheduleCompletionResolve()
 		return true, false
 	case "pagedown":
 		step := max(1, min(8, len(c.Items))-1)
 		c.Selected = min(len(c.Items)-1, c.Selected+step)
+		a.scheduleCompletionResolve()
 		return true, false
 	case "enter", "tab":
 		a.acceptCompletion()
@@ -1105,6 +1133,7 @@ func (a *App) handleCompletionMouse(x, y int, fresh bool, wheel int) bool {
 				delta = -1
 			}
 			c.Selected = max(0, min(len(c.Items)-1, c.Selected+delta))
+			a.scheduleCompletionResolve()
 			return true
 		}
 		if fresh {
@@ -1126,6 +1155,274 @@ func (a *App) handleCompletionMouse(x, y int, fresh bool, wheel int) bool {
 	return false
 }
 
+func (a *App) scheduleCompletionResolve() {
+	c := a.completion
+	if c == nil {
+		return
+	}
+	if c.ResolveCancel != nil {
+		c.ResolveCancel()
+		c.ResolveCancel = nil
+	}
+	c.ResolveDue = zeroTime
+	if !c.FromLSP || c.Selected < 0 || c.Selected >= len(c.VisibleCandidates) {
+		return
+	}
+	client := a.opened[c.Doc]
+	if client == nil || !client.SupportsCompletionResolve() {
+		return
+	}
+	cand := c.VisibleCandidates[c.Selected]
+	if cand.ItemResolved || len(cand.Item.Data) == 0 {
+		return
+	}
+	c.ResolveDue = time.Now().Add(completionResolveDelay)
+}
+
+func (a *App) nextCompletionResolveWake() time.Time {
+	if a.completion != nil && !a.completion.ResolveDue.IsZero() {
+		return a.completion.ResolveDue
+	}
+	return zeroTime
+}
+
+func (a *App) runScheduledCompletionResolve(now time.Time) {
+	c := a.completion
+	if c == nil || c.ResolveDue.IsZero() || now.Before(c.ResolveDue) {
+		return
+	}
+	c.ResolveDue = zeroTime
+	if !c.FromLSP || c.Selected < 0 || c.Selected >= len(c.VisibleCandidates) || c.Selected >= len(c.VisibleAllIdx) {
+		return
+	}
+	d := c.Doc
+	if d == nil || d.Buffer == nil {
+		return
+	}
+	client := a.opened[d]
+	if client == nil || !client.SupportsCompletionResolve() {
+		return
+	}
+	sel := c.Selected
+	allIdx := c.VisibleAllIdx[sel]
+	if allIdx < 0 || allIdx >= len(c.AllItems) {
+		return
+	}
+	cand := c.AllItems[allIdx]
+	if cand.ItemResolved || len(cand.Item.Data) == 0 {
+		return
+	}
+	version := d.Buffer.Version
+	anchor := c.Anchor
+	head := c.Head
+	if !c.HasAnchor {
+		anchor = completionPrefixAnchor(d.Buffer, head)
+	}
+	if c.ResolveCancel != nil {
+		c.ResolveCancel()
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	c.ResolveCancel = cancel
+	client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
+		a.postQuiet(func() {
+			cancel()
+			if a.completion != c || c.Doc != d || d.Buffer.Version != version {
+				return
+			}
+			if err != nil {
+				return
+			}
+			if allIdx < 0 || allIdx >= len(c.AllItems) {
+				return
+			}
+			merged := mergeResolvedCompletion(c.AllItems[allIdx].Item, resolved)
+			updated := c.AllItems[allIdx]
+			updated.Item = merged
+			updated.ItemResolved = true
+			updated.Resolved = false
+			updated.HasMainEdit = false
+			updated.AdditionalEdits = nil
+			updated.InvalidEdit = false
+			resolveCompletionCandidate(&updated, d.Buffer, anchor, head)
+			c.AllItems[allIdx] = updated
+			for i, idx := range c.VisibleAllIdx {
+				if idx == allIdx && i < len(c.Items) && i < len(c.VisibleCandidates) {
+					c.Items[i] = merged
+					c.VisibleCandidates[i] = updated
+				}
+			}
+			a.invalidate()
+		})
+	})
+}
+
+func mergeResolvedCompletion(orig, resolved lsp.Completion) lsp.Completion {
+	out := orig
+	if resolved.Detail != "" {
+		out.Detail = resolved.Detail
+	}
+	if resolved.InsertText != "" {
+		out.InsertText = resolved.InsertText
+	}
+	if resolved.InsertTextFormat != 0 {
+		out.InsertTextFormat = resolved.InsertTextFormat
+	}
+	if resolved.TextEdit != nil {
+		out.TextEdit = resolved.TextEdit
+	}
+	if len(resolved.AdditionalTextEdits) > 0 {
+		out.AdditionalTextEdits = resolved.AdditionalTextEdits
+	}
+	if len(resolved.Data) > 0 {
+		out.Data = resolved.Data
+	}
+	if len(resolved.Raw) > 0 {
+		out.Raw = resolved.Raw
+	}
+	return out
+}
+
+// stripLSPSnippet converts an LSP snippet string (insertTextFormat=2) into
+// plain text and returns the preferred byte offset for the cursor ($1 if
+// present, else $0, else end of plain text).
+func stripLSPSnippet(raw string) (string, int) {
+	var (
+		out        strings.Builder
+		bestStop   = -1 // lowest positive tabstop > 0 seen
+		bestPos    = -1
+		zeroPos    = -1
+		recordStop func(num, pos int)
+		parse      func(s string, inBrace bool) int
+	)
+	recordStop = func(num, pos int) {
+		if num == 0 {
+			zeroPos = pos
+			return
+		}
+		if num > 0 && (bestStop < 0 || num < bestStop) {
+			bestStop = num
+			bestPos = pos
+		}
+	}
+	parse = func(s string, inBrace bool) int {
+		i := 0
+		for i < len(s) {
+			ch := s[i]
+			if ch == '\\' && i+1 < len(s) {
+				next := s[i+1]
+				if next == '$' || next == '}' || next == '\\' {
+					out.WriteByte(next)
+					i += 2
+					continue
+				}
+			}
+			if inBrace && ch == '}' {
+				return i + 1
+			}
+			if ch == '$' && i+1 < len(s) {
+				next := s[i+1]
+				// $0, $1, $2 ...
+				if next >= '0' && next <= '9' {
+					j := i + 1
+					num := 0
+					for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+						num = num*10 + int(s[j]-'0')
+						j++
+					}
+					recordStop(num, out.Len())
+					i = j
+					continue
+				}
+				// ${...}
+				if next == '{' {
+					j := i + 2
+					if j < len(s) && s[j] >= '0' && s[j] <= '9' {
+						num := 0
+						for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+							num = num*10 + int(s[j]-'0')
+							j++
+						}
+						if j < len(s) && s[j] == '}' {
+							recordStop(num, out.Len())
+							i = j + 1
+							continue
+						}
+						if j < len(s) && s[j] == ':' {
+							consumed := parse(s[j+1:], true)
+							recordStop(num, out.Len())
+							i = j + 1 + consumed
+							continue
+						}
+						if j < len(s) && s[j] == '|' {
+							// Choice: ${1|one,two,three|} -> pick first option.
+							k := j + 1
+							var first strings.Builder
+							pickingFirst := true
+							closed := false
+							for k < len(s) {
+								if s[k] == '\\' && k+1 < len(s) && (s[k+1] == ',' || s[k+1] == '|' || s[k+1] == '\\') {
+									if pickingFirst {
+										first.WriteByte(s[k+1])
+									}
+									k += 2
+									continue
+								}
+								if s[k] == ',' && pickingFirst {
+									pickingFirst = false
+									k++
+									continue
+								}
+								if s[k] == '|' && k+1 < len(s) && s[k+1] == '}' {
+									k += 2
+									closed = true
+									break
+								}
+								if pickingFirst {
+									first.WriteByte(s[k])
+								}
+								k++
+							}
+							if closed {
+								out.WriteString(first.String())
+								recordStop(num, out.Len())
+								i = k
+								continue
+							}
+						}
+					} else if j < len(s) && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z') || s[j] == '_') {
+						// Variable: ${VAR} or ${VAR:default}
+						k := j
+						for k < len(s) && ((s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= 'a' && s[k] <= 'z') || (s[k] >= '0' && s[k] <= '9') || s[k] == '_') {
+							k++
+						}
+						if k < len(s) && s[k] == '}' {
+							i = k + 1
+							continue
+						}
+						if k < len(s) && s[k] == ':' {
+							consumed := parse(s[k+1:], true)
+							i = k + 1 + consumed
+							continue
+						}
+					}
+				}
+			}
+			out.WriteByte(ch)
+			i++
+		}
+		return i
+	}
+	parse(raw, false)
+	plain := out.String()
+	cursor := len(plain)
+	if bestPos >= 0 && bestPos <= len(plain) {
+		cursor = bestPos
+	} else if zeroPos >= 0 && zeroPos <= len(plain) {
+		cursor = zeroPos
+	}
+	return plain, cursor
+}
+
 func (a *App) acceptCompletion() {
 	if a.requireEditorWritable() {
 		return
@@ -1134,35 +1431,95 @@ func (a *App) acceptCompletion() {
 	if c == nil {
 		return
 	}
+	if c.ResolveCancel != nil {
+		c.ResolveCancel()
+		c.ResolveCancel = nil
+	}
 	a.completion = nil
 	a.completionDue = zeroTime
-	if a.view() == nil || c.Doc != a.view().Doc || c.Version != c.Doc.Buffer.Version {
+	origView := a.view()
+	if origView == nil || c.Doc != origView.Doc || c.Version != c.Doc.Buffer.Version {
+		return
+	}
+	if len(origView.Selections) != 1 || !origView.Selections[0].Empty() {
 		return
 	}
 	if c.Selected < 0 || c.Selected >= len(c.Items) {
 		return
 	}
-	it := c.Items[c.Selected]
-	if it.InsertTextFormat == 2 {
-		a.notify("Server returned a snippet despite snippetSupport=false; completion skipped")
+	var cand completionCandidate
+	if c.Selected < len(c.VisibleCandidates) {
+		cand = c.VisibleCandidates[c.Selected]
+	} else {
+		cand = completionCandidate{Item: c.Items[c.Selected], Source: completionSrcLSP}
+	}
+	d := c.Doc
+	version := c.Version
+	head := c.Head
+	origHead := origView.Head()
+	anchor := c.Anchor
+	hasAnchor := c.HasAnchor
+
+	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 && len(cand.Item.Data) > 0 {
+		if client := a.opened[d]; client != nil && client.SupportsCompletionResolve() {
+			a.cancelCompletionAccept()
+			acceptSeq := a.completionAcceptSeq
+			ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
+			a.completionAcceptCancel = cancel
+			client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
+				a.post(func() {
+					cancel()
+					if a.completionAcceptSeq != acceptSeq {
+						return
+					}
+					a.completionAcceptCancel = nil
+					curView := a.view()
+					if curView == nil || curView != origView || curView.Doc != d || d.Buffer.Version != version {
+						return
+					}
+					if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
+						return
+					}
+					if len(curView.Selections) != 1 || !curView.Selections[0].Empty() || curView.Head() != origHead {
+						return
+					}
+					finalCand := cand
+					if err == nil {
+						finalCand.Item = mergeResolvedCompletion(cand.Item, resolved)
+						finalCand.ItemResolved = true
+						finalCand.Resolved = false
+						finalCand.HasMainEdit = false
+						finalCand.AdditionalEdits = nil
+						finalCand.InvalidEdit = false
+					}
+					a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, finalCand)
+					a.reveal()
+				})
+			})
+			return
+		}
+	}
+
+	a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, cand)
+}
+
+func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head int, hasAnchor bool, cand completionCandidate) {
+	if a.view() == nil || d != a.view().Doc || version != d.Buffer.Version || a.isActiveDocReadOnly() {
 		return
 	}
+	it := cand.Item
 	s := it.InsertText
 	if s == "" {
 		s = it.Label
 	}
-	b := c.Doc.Buffer
-	hi := c.Head
-	lo := c.Anchor
-	if !c.HasAnchor {
+	b := d.Buffer
+	hi := head
+	lo := anchor
+	if !hasAnchor {
 		lo = completionPrefixAnchor(b, hi)
 	}
 	edit := text.Edit{Start: lo, End: hi, Text: s}
 	var edits []text.Edit
-	var cand completionCandidate
-	if c.Selected < len(c.VisibleCandidates) {
-		cand = c.VisibleCandidates[c.Selected]
-	}
 	if cand.Resolved {
 		if cand.InvalidEdit {
 			a.notify("Completion contained an invalid edit range")
@@ -1201,6 +1558,10 @@ func (a *App) acceptCompletion() {
 			return
 		}
 	}
+	cursorRel := len(edit.Text)
+	if it.InsertTextFormat == 2 {
+		edit.Text, cursorRel = stripLSPSnippet(edit.Text)
+	}
 	edits = append(edits, edit)
 	for _, ed := range edits {
 		if ed.Start < 0 || ed.End < ed.Start || ed.End > b.Len() {
@@ -1213,7 +1574,7 @@ func (a *App) acceptCompletion() {
 		a.notify("Completion contained conflicting edits")
 		return
 	}
-	pos := edit.Start + len(edit.Text)
+	pos := edit.Start + cursorRel
 	for _, e := range edits {
 		if e.Start < edit.Start {
 			pos += len(e.Text) - (e.End - e.Start)

@@ -67,6 +67,7 @@ text-tools/
 | `network` | 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。macOS 通过 Seatbelt 强制执行；Linux 在 Landlock ABI v4+（内核 ≥ 6.7）上拦截未授权 TCP，旧内核上界面会显式标注网络未受限 |
 | `terminal.write` | 向插件提供 SunBook 内置终端的会话元信息（不含终端输出正文），并允许返回 `terminal` 动作向内置终端或其中运行的 Agent 输入框发送文本 |
 | `completion.inline` | 允许声明 `inlineCompletion` 提供方；在用户输入停顿或手动触发（`Alt+\`）时仅提供光标前后有界窗口上下文（`prefix`/`suffix`），不向普通命令暴露完整文档，也不绕过采纳交互自动修改文件 |
+| `lsp.server` | 允许声明 `languageServers`，由宿主在**受信任工作区**以当前用户权限拉起外部 stdio 语言服务器（不经过插件沙箱，只读模式不启动；WASI 插件禁止声明） |
 
 ### macOS 文件与网络沙箱
 
@@ -250,7 +251,7 @@ Plugin({"word-count": count}).run()
 
 ### TUI 插件配置（可选能力 settings.v1）
 
-插件清单可声明 `settings` 字段列表，最多 32 项。每项含 `id`（规则同命令 ID）、`title`、`type`（`string` / `integer`）、`default`，可附 `description`、`secret` 和整数 `minimum` / `maximum`。字符串最多 4096 UTF-8 字节，无控制字符；整数需在声明范围内，边界限于 ±10亿。秘密字段仅允许字符串，默认必须为空。
+插件清单可声明 `settings` 字段列表，最多 32 项。每项含 `id`（规则同命令 ID）、`title`、`type`（`string` / `integer` / `boolean`）、`default`，可附 `description`、`secret` 和整数 `minimum` / `maximum`。字符串最多 4096 UTF-8 字节，无控制字符；整数需在声明范围内，边界限于 ±10亿；布尔值在设置列表中回车直接切换 `On` / `Off`。秘密字段仅允许字符串，默认必须为空。
 
 ```json
 "settings": [
@@ -374,3 +375,43 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - 响应对象：`{"inlineCompletion":{"items":[{"text":"return err\n}"}]}}`，最多 3 条候选；每条 `text` 须为合法 UTF-8，无 NUL 与不安全控制/零宽格式字符（仅允许 `\n` 与 `\t`），上限 8 KiB、32 行，不得与 `edits`、`preview`、`terminal` 或 `statusBar` 同时返回。
 
 [AI Complete](../examples/ai-complete)（以及零依赖原生 Go 版本 [plugins/ai-complete](../plugins/ai-complete)）是官方行内补全插件，支持 `auto` / `fim` / `chat` 模式（OpenAI-compatible `/v1/completions`、Ollama `/api/generate` 与 `/api/chat`、Chat Completions `/v1/chat/completions`）、推理模型 `<think>` 清洗、本地 32 条 LRU 缓存、后台线程非阻塞轮询与连接测试。
+
+### 声明式外部语言服务器插件（`runtime: "declarative"` + `lsp.server`）
+
+为支持按需导入 `rust-analyzer`、`clangd`、`jdtls` 等标准 stdio 语言服务器，插件清单支持 `"runtime": "declarative"` 与 `"lsp.server"` 权限，通过顶层 `languageServers` 数组声明外部语言服务，无需运行常驻插件子进程：
+
+```json
+{
+  "id": "lsp-rust",
+  "name": "Rust (rust-analyzer)",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "runtime": "declarative",
+  "permissions": ["lsp.server"],
+  "languageServers": [
+    {
+      "id": "rust",
+      "command": "rust-analyzer",
+      "commandSetting": "command",
+      "argsSetting": "extra-args",
+      "extensions": [".rs"],
+      "languageId": "rust",
+      "commentPrefix": "//",
+      "initTimeoutSeconds": 30,
+      "settingBindings": {
+        "rust-analyzer.checkOnSave": "check-on-save"
+      }
+    }
+  ],
+  "settings": [
+    {"id": "command", "title": "rust-analyzer Command", "type": "string", "default": "rust-analyzer"},
+    {"id": "extra-args", "title": "Extra Arguments", "type": "string", "default": ""},
+    {"id": "check-on-save", "title": "Cargo Check on Save", "type": "boolean", "default": true}
+  ]
+}
+```
+
+- **安全与信任边界**：与内置 `gopls` / `pyright` / `typescript-language-server` 一致，外部 LSP 需要读取工作区与系统工具链，不运行在插件沙箱内，且**绝不在未信任/只读工作区启动**。审核弹窗会列出每条语言服务器的完整命令、参数和扩展名；WASI 插件禁止声明 `lsp.server`。
+- **模板变量与 Remote-SSH**：`args` 中仅支持 `${workspaceRoot}` 与 `${cacheDir}` 两个安全模板变量（不经 Shell 展开），由实际执行主机（本地或 Remote-SSH 远端）自动展开并创建独立缓存目录（例如 `jdtls` 的 `-data ${cacheDir}`）。本地插件允许 `./binary` 相对路径（校验不逃逸插件目录且无符号链接）；Remote-SSH 模式下要求使用远端 `PATH` 或绝对路径。
+- **动态热启停与设置联动**：启用、禁用、重启或修改 `Plugins → Configure…` 中的配置项后，宿主会自动启动或重启受影响的 LSP 客户端，并实时作用于已打开的匹配标签页；已启用插件优先于内置语言映射，多插件冲突时按插件 ID 字典序生效并在详情页提示。
+- **官方语言插件**：仓库 [plugins/lsp-rust](../plugins/lsp-rust)、[plugins/lsp-clangd](../plugins/lsp-clangd) 与 [plugins/lsp-java](../plugins/lsp-java) 提供开箱即用的 Rust、C/C++ 与 Java 声明式插件，可直接通过 `Plugins → Local…` 导入，也可由 `pluginpack` 打包为单一全平台通用 ZIP。

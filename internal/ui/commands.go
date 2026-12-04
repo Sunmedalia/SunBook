@@ -815,9 +815,13 @@ func (a *App) indent(out bool) {
 func (a *App) toggleComment() {
 	b := a.view().Doc.Buffer
 	prefix := "//"
-	key, _ := config.Language(a.view().Doc.Path)
-	if key == "python" || filepath.Ext(a.view().Doc.Path) == ".sh" {
-		prefix = "#"
+	if rl, ok := a.resolveLanguage(a.view().Doc.Path); ok && rl.CommentPrefix != "" {
+		prefix = rl.CommentPrefix
+	} else {
+		key, _ := config.Language(a.view().Doc.Path)
+		if key == "python" || filepath.Ext(a.view().Doc.Path) == ".sh" {
+			prefix = "#"
+		}
 	}
 	rows := a.selectedRows()
 	all := true
@@ -1032,14 +1036,7 @@ func (a *App) renameFile() {
 	})
 }
 func (a *App) restartLanguages() {
-	a.languageSeq++
-	for _, c := range a.clients {
-		go c.Close()
-	}
-	a.clients = map[string]*lsp.Client{}
-	a.opened = map[*editor.Document]*lsp.Client{}
-	a.serverErrors = map[string]string{}
-	a.starting = map[string]bool{}
+	a.stopAllLanguageServers()
 	for _, d := range a.docs {
 		a.startLanguage(d)
 	}

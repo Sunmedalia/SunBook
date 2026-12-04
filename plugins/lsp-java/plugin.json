@@ -1,0 +1,45 @@
+{
+  "id": "lsp-java",
+  "name": "Java (jdtls)",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Full Java semantic completion, auto-imports, diagnostics, goto-definition, rename, and formatting powered by Eclipse JDT Language Server (jdtls).",
+  "runtime": "declarative",
+  "permissions": [
+    "lsp.server"
+  ],
+  "languageServers": [
+    {
+      "id": "java",
+      "command": "jdtls",
+      "args": [
+        "-data",
+        "${cacheDir}"
+      ],
+      "commandSetting": "command",
+      "argsSetting": "extra-args",
+      "extensions": [
+        ".java"
+      ],
+      "languageId": "java",
+      "commentPrefix": "//",
+      "initTimeoutSeconds": 60
+    }
+  ],
+  "settings": [
+    {
+      "id": "command",
+      "title": "jdtls Command",
+      "type": "string",
+      "default": "jdtls",
+      "description": "Executable name in PATH or absolute path to jdtls"
+    },
+    {
+      "id": "extra-args",
+      "title": "Extra Arguments",
+      "type": "string",
+      "default": "",
+      "description": "Optional CLI arguments (e.g. --jvm-arg=-Xmx2G)"
+    }
+  ]
+}

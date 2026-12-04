@@ -10,7 +10,6 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
-	"sunbook/internal/lsp"
 )
 
 func canonicalFolderPath(path string) string {
@@ -196,16 +195,7 @@ func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
 	if ro {
 		a.replaceSeq++
-		a.languageSeq++
-		for _, c := range a.clients {
-			go c.Close()
-		}
-		a.clients = map[string]*lsp.Client{}
-		a.starting = map[string]bool{}
-		a.serverErrors = map[string]string{}
-		a.opened = map[*editor.Document]*lsp.Client{}
-		a.diagnostics = map[string]lsp.Diagnostics{}
-		a.diagnosticCache = nil
+		a.stopAllLanguageServers()
 		a.cancelCompletion()
 		a.clearLSPFloats()
 		a.cancelLSPNavigation()
@@ -466,19 +456,10 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	if saveOutgoing {
 		_ = a.saveSession()
 	}
-	for _, c := range a.clients {
-		go c.Close()
-	}
-	a.languageSeq++
+	a.stopAllLanguageServers()
 	a.replaceSeq++
 	a.lastPluginResult = nil
 	a.markdownPreview = nil
-	a.clients = map[string]*lsp.Client{}
-	a.starting = map[string]bool{}
-	a.serverErrors = map[string]string{}
-	a.opened = map[*editor.Document]*lsp.Client{}
-	a.diagnostics = map[string]lsp.Diagnostics{}
-	a.diagnosticCache = nil
 	a.fileStates = nil
 	a.maintenanceDue = nil
 	a.highlight = map[*editor.Document]highlights{}

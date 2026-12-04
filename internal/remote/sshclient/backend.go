@@ -893,6 +893,9 @@ func (r *RemoteBackend) GitStashDrop(ctx context.Context, root, ref string) erro
 
 // LSP & Formatting RPCs
 func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	st, conn, err := r.openStreamWithConn()
 	if err != nil {
 		return nil, err
@@ -904,13 +907,16 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		Server:   server,
 	}, &res); err != nil {
 		_ = st.Close()
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{StreamID: st.ID()}, nil)
+		cancel()
 		return nil, err
 	}
 	var closeOnce sync.Once
 	closeExtra := func() {
 		closeOnce.Do(func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID}, nil)
+			_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID, StreamID: st.ID()}, nil)
 			cancel()
 			_ = st.Close()
 		})

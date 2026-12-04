@@ -26,6 +26,7 @@ const EditDocument = "document.edit"
 const Network = "network"
 const WriteTerminal = "terminal.write"
 const InlineCompletion = "completion.inline"
+const LSPServer = "lsp.server"
 
 type ToolbarAction struct {
 	Location string `json:"location"`
@@ -139,11 +140,14 @@ type Manifest struct {
 	Commands            []Command               `json:"commands"`
 	StatusBar           []StatusBarItem         `json:"statusBar,omitempty"`
 	InlineCompletion    *InlineCompletionConfig `json:"inlineCompletion,omitempty"`
+	LanguageServers     []LanguageServerConfig  `json:"languageServers,omitempty"`
 	Settings            []Setting               `json:"settings,omitempty"`
 	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
 }
 
-func (m Manifest) IsWasm() bool { return m.Runtime == "wasm" }
+func (m Manifest) IsWasm() bool             { return m.Runtime == "wasm" }
+func (m Manifest) IsDeclarative() bool      { return m.Runtime == "declarative" }
+func (m Manifest) HasLanguageServers() bool { return len(m.LanguageServers) > 0 }
 
 func (m Manifest) IsInlineCompletionCommand(command string) bool {
 	return command != "" && m.InlineCompletion != nil && m.InlineCompletion.Command == command
@@ -230,10 +234,32 @@ func ReadManifest(dir string) (Entry, error) {
 	if m.APIVersion != ProtocolVersion {
 		return entry, fmt.Errorf("unsupported plugin API %d; host supports %d", m.APIVersion, ProtocolVersion)
 	}
-	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "wasm" {
+	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "wasm" && m.Runtime != "declarative" {
 		return entry, fmt.Errorf("unsupported plugin runtime %q", m.Runtime)
 	}
-	if m.IsWasm() {
+	if m.IsDeclarative() {
+		if len(m.Command) != 0 {
+			return entry, errors.New("declarative plugins must not declare command")
+		}
+		if m.Module != "" {
+			return entry, errors.New("declarative plugins must not declare module")
+		}
+		if len(m.Commands) != 0 {
+			return entry, errors.New("declarative plugins must not declare commands")
+		}
+		if len(m.StatusBar) != 0 {
+			return entry, errors.New("declarative plugins must not declare statusBar")
+		}
+		if m.InlineCompletion != nil {
+			return entry, errors.New("declarative plugins must not declare inlineCompletion")
+		}
+		if m.SettingsTestCommand != "" {
+			return entry, errors.New("declarative plugins must not declare settingsTestCommand")
+		}
+		if len(m.LanguageServers) == 0 {
+			return entry, errors.New("declarative plugins must declare at least one languageServer")
+		}
+	} else if m.IsWasm() {
 		if len(m.Command) != 0 {
 			return entry, errors.New("wasm plugins must declare module instead of command")
 		}
@@ -255,10 +281,13 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	permissions := map[string]bool{}
 	for _, p := range m.Permissions {
-		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal && p != InlineCompletion {
+		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal && p != InlineCompletion && p != LSPServer {
 			return entry, fmt.Errorf("unknown permission %q", p)
 		}
-		if m.IsWasm() && (p == Network || p == WriteTerminal) {
+		if m.IsDeclarative() && p != LSPServer {
+			return entry, fmt.Errorf("declarative plugins do not support the %s permission", p)
+		}
+		if m.IsWasm() && (p == Network || p == WriteTerminal || p == LSPServer) {
 			return entry, fmt.Errorf("wasm plugins do not support the %s permission", p)
 		}
 		if permissions[p] {
@@ -269,7 +298,7 @@ func ReadManifest(dir string) (Entry, error) {
 	if permissions[EditDocument] && !permissions[ReadDocument] {
 		return entry, errors.New("document.edit also requires document.read")
 	}
-	if len(m.Commands) == 0 || len(m.Commands) > 64 {
+	if !m.IsDeclarative() && (len(m.Commands) == 0 || len(m.Commands) > 64) {
 		return entry, errors.New("declare 1–64 commands")
 	}
 	seen := map[string]bool{}
@@ -305,6 +334,9 @@ func ReadManifest(dir string) (Entry, error) {
 		return entry, err
 	}
 	if err = m.validateInlineCompletion(seen, permissions); err != nil {
+		return entry, err
+	}
+	if err = m.validateLanguageServers(dir, permissions); err != nil {
 		return entry, err
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)

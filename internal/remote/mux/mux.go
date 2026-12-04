@@ -467,6 +467,15 @@ func newStream(s *Session, id uint32, control bool) *Stream {
 
 func (st *Stream) ID() uint32 { return st.id }
 
+// IsRemoteClosed reports whether the remote peer has already closed or reset
+// this stream (or the underlying session has terminated).
+func (st *Stream) IsRemoteClosed() bool {
+	st.readMu.Lock()
+	closed := st.remoteEOF || st.readErr != nil
+	st.readMu.Unlock()
+	return closed
+}
+
 func (st *Stream) pushData(data []byte) {
 	if len(data) == 0 {
 		return

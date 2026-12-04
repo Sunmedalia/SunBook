@@ -1,0 +1,51 @@
+{
+  "id": "lsp-rust",
+  "name": "Rust (rust-analyzer)",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Full Rust semantic completion, auto-imports, diagnostics, goto-definition, rename, and formatting powered by rust-analyzer.",
+  "runtime": "declarative",
+  "permissions": [
+    "lsp.server"
+  ],
+  "languageServers": [
+    {
+      "id": "rust",
+      "command": "rust-analyzer",
+      "commandSetting": "command",
+      "argsSetting": "extra-args",
+      "extensions": [
+        ".rs"
+      ],
+      "languageId": "rust",
+      "commentPrefix": "//",
+      "initTimeoutSeconds": 30,
+      "settingBindings": {
+        "rust-analyzer.checkOnSave": "check-on-save"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "command",
+      "title": "rust-analyzer Command",
+      "type": "string",
+      "default": "rust-analyzer",
+      "description": "Executable name in PATH or absolute path to rust-analyzer"
+    },
+    {
+      "id": "extra-args",
+      "title": "Extra Arguments",
+      "type": "string",
+      "default": "",
+      "description": "Optional CLI arguments appended when launching rust-analyzer"
+    },
+    {
+      "id": "check-on-save",
+      "title": "Cargo Check on Save",
+      "type": "boolean",
+      "default": true,
+      "description": "Run cargo check diagnostics automatically on save"
+    }
+  ]
+}

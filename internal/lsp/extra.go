@@ -319,6 +319,53 @@ func (c *Client) Completion(ctx context.Context, path string, pos Position, trig
 	})
 }
 
+// SupportsCompletionResolve reports whether the server advertised
+// completionProvider.resolveProvider = true.
+func (c *Client) SupportsCompletionResolve() bool {
+	if c == nil {
+		return false
+	}
+	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	var opts struct {
+		ResolveProvider bool `json:"resolveProvider"`
+	}
+	return json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider
+}
+
+// ResolveCompletion issues a completionItem/resolve request for item, sending
+// the original lossless JSON payload when available so servers like
+// rust-analyzer and jdtls can compute deferred detail and additionalTextEdits.
+func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func(Completion, error)) {
+	var params any = item
+	if len(item.Raw) > 0 {
+		params = item.Raw
+	}
+	c.Request(ctx, "completionItem/resolve", params, func(raw json.RawMessage, err error) {
+		if err != nil {
+			cb(Completion{}, err)
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || string(trimmed) == "null" {
+			cb(item, nil)
+			return
+		}
+		var resolved Completion
+		if err := json.Unmarshal(trimmed, &resolved); err != nil {
+			cb(Completion{}, err)
+			return
+		}
+		resolved.Raw = append(json.RawMessage(nil), trimmed...)
+		if resolved.Label == "" {
+			resolved.Label = item.Label
+		}
+		cb(resolved, nil)
+	})
+}
+
 // SignatureTriggerCharacters returns the server-advertised trigger and retrigger
 // characters for textDocument/signatureHelp.
 func (c *Client) SignatureTriggerCharacters() []string {

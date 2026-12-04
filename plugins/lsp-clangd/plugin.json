@@ -1,0 +1,60 @@
+{
+  "id": "lsp-clangd",
+  "name": "C / C++ (clangd)",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Full C and C++ semantic completion, diagnostics, goto-definition, references, rename, and formatting powered by clangd.",
+  "runtime": "declarative",
+  "permissions": [
+    "lsp.server"
+  ],
+  "languageServers": [
+    {
+      "id": "clangd",
+      "command": "clangd",
+      "args": [
+        "--background-index"
+      ],
+      "commandSetting": "command",
+      "argsSetting": "extra-args",
+      "extensions": [
+        ".c",
+        ".h",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".hxx"
+      ],
+      "languageIds": {
+        ".c": "c",
+        ".h": "c",
+        ".cpp": "cpp",
+        ".cc": "cpp",
+        ".cxx": "cpp",
+        ".hpp": "cpp",
+        ".hh": "cpp",
+        ".hxx": "cpp"
+      },
+      "commentPrefix": "//",
+      "initTimeoutSeconds": 20
+    }
+  ],
+  "settings": [
+    {
+      "id": "command",
+      "title": "clangd Command",
+      "type": "string",
+      "default": "clangd",
+      "description": "Executable name in PATH or absolute path to clangd"
+    },
+    {
+      "id": "extra-args",
+      "title": "Extra Arguments",
+      "type": "string",
+      "default": "",
+      "description": "Optional CLI arguments (e.g. --compile-commands-dir=build --query-driver=/usr/bin/clang++)"
+    }
+  ]
+}

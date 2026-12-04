@@ -59,22 +59,24 @@ type Location struct {
 	TargetSelectionRange Range  `json:"targetSelectionRange"`
 }
 type Completion struct {
-	Label            string `json:"label"`
-	Kind             int    `json:"kind,omitempty"`
-	Detail           string `json:"detail"`
-	FilterText       string `json:"filterText,omitempty"`
-	SortText         string `json:"sortText,omitempty"`
-	Preselect        bool   `json:"preselect,omitempty"`
-	Deprecated       bool   `json:"deprecated,omitempty"`
-	InsertText       string `json:"insertText"`
-	InsertTextFormat int    `json:"insertTextFormat"`
+	Label            string          `json:"label"`
+	Kind             int             `json:"kind,omitempty"`
+	Detail           string          `json:"detail"`
+	FilterText       string          `json:"filterText,omitempty"`
+	SortText         string          `json:"sortText,omitempty"`
+	Preselect        bool            `json:"preselect,omitempty"`
+	Deprecated       bool            `json:"deprecated,omitempty"`
+	InsertText       string          `json:"insertText"`
+	InsertTextFormat int             `json:"insertTextFormat"`
+	Data             json.RawMessage `json:"data,omitempty"`
 	TextEdit         *struct {
 		Range   *Range `json:"range"`
 		Insert  *Range `json:"insert"`
 		Replace *Range `json:"replace"`
 		NewText string `json:"newText"`
 	} `json:"textEdit"`
-	AdditionalTextEdits []TextEdit `json:"additionalTextEdits"`
+	AdditionalTextEdits []TextEdit      `json:"additionalTextEdits"`
+	Raw                 json.RawMessage `json:"-"`
 }
 type CompletionList struct {
 	IsIncomplete bool         `json:"isIncomplete"`
@@ -236,10 +238,65 @@ type syncedBuffer struct {
 	buffer  *text.Buffer
 	version int
 }
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newTailBuffer(maxBytes int) *tailBuffer {
+	if maxBytes <= 0 {
+		maxBytes = 16 * 1024
+	}
+	return &tailBuffer{max: maxBytes}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if excess := len(b.buf) + len(p) - b.max; excess > 0 {
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:len(b.buf)-excess]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func lastNonEmptyLine(s string, maxChars int) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			if maxChars > 0 && len(line) > maxChars {
+				return line[:maxChars] + "…"
+			}
+			return line
+		}
+	}
+	return ""
+}
+
 type Client struct {
 	conn          *jsonrpc2.Conn
 	rw            io.ReadWriteCloser
 	cmd           *exec.Cmd
+	stderr        *tailBuffer
 	closeExtra    func()
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -261,7 +318,25 @@ type Client struct {
 	writeTimeout  time.Duration
 }
 
+// RecentStderr returns up to the last 16 KiB of stderr written by a local LSP process.
+func (c *Client) RecentStderr() string {
+	if c == nil || c.stderr == nil {
+		return ""
+	}
+	return c.stderr.String()
+}
+
 func Start(parent context.Context, root string, s config.Server, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	expanded, cacheDir, err := config.ExpandServerTemplates(root, s, "")
+	if err != nil {
+		return nil, err
+	}
+	if cacheDir != "" {
+		if err := os.MkdirAll(cacheDir, 0700); err != nil {
+			return nil, fmt.Errorf("create LSP cache directory: %w", err)
+		}
+	}
+	s = expanded
 	ctx, cancel := context.WithCancel(parent)
 	cmd := exec.CommandContext(ctx, s.Command, s.Args...)
 	cmd.Dir = root
@@ -276,28 +351,29 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		cancel()
 		return nil, e
 	}
-	cmd.Stderr = io.Discard
+	stderr := newTailBuffer(16 * 1024)
+	cmd.Stderr = stderr
 	if e = cmd.Start(); e != nil {
 		_ = in.Close()
 		_ = out.Close()
 		cancel()
 		return nil, e
 	}
-	return startClient(ctx, cancel, root, s, cmd, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	return startClient(ctx, cancel, root, s, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
 }
 
 // StartStream initializes an LSP client over an already-connected bidirectional
 // byte stream (for example, a multiplexed stream to a remote SunBook server).
 func StartStream(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	return startClient(ctx, cancel, root, s, nil, rw, wait, closeExtra, false, onDiagnostics, onMessage)
+	return startClient(ctx, cancel, root, s, nil, nil, rw, wait, closeExtra, false, onDiagnostics, onMessage)
 }
 
 // testConnOpts allows white-box tests to attach jsonrpc2.ConnOpt hooks.
 var testConnOpts []jsonrpc2.ConnOpt
 
-func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
+func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, stderr *tailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	opts = append(opts, testConnOpts...)
@@ -321,7 +397,18 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 			}
 		}
 	}()
-	initCtx, initCancel := context.WithTimeout(ctx, 15*time.Second)
+	initTimeout := 15 * time.Second
+	if s.InitTimeoutSec > 0 {
+		sec := s.InitTimeoutSec
+		if sec < 5 {
+			sec = 5
+		}
+		if sec > 120 {
+			sec = 120
+		}
+		initTimeout = time.Duration(sec) * time.Second
+	}
+	initCtx, initCancel := context.WithTimeout(ctx, initTimeout)
 	defer initCancel()
 	var result struct {
 		Capabilities map[string]json.RawMessage `json:"capabilities"`
@@ -362,6 +449,9 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	}
 	if e := c.conn.Call(initCtx, "initialize", params, &result); e != nil {
 		c.Close()
+		if hint := lastNonEmptyLine(c.RecentStderr(), 200); hint != "" {
+			return nil, fmt.Errorf("initialize %s: %w (%s)", s.Command, e, hint)
+		}
 		return nil, fmt.Errorf("initialize %s: %w", s.Command, e)
 	}
 	c.Capabilities = result.Capabilities
@@ -669,6 +759,10 @@ func (c *Client) Close() {
 			case <-c.done:
 			case <-time.After(300 * time.Millisecond):
 				_ = c.cmd.Process.Kill()
+				select {
+				case <-c.done:
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
 		}
 	})
@@ -719,6 +813,9 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "workspace/workspaceFolders":
 		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
 	case "window/workDoneProgress/create":
+	case "client/registerCapability", "client/unregisterCapability":
+		// Gracefully acknowledge dynamic registration requests from servers such
+		// as jdtls even though dynamicRegistration is disabled in client capabilities.
 	case "workspace/applyEdit":
 		result = map[string]any{"applied": false, "failureReason": "server initiated edits are not supported; use Rename or Format"}
 	default:
@@ -739,14 +836,35 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return CompletionList{}, nil
 	}
+	decodeItems := func(rawItems []json.RawMessage) ([]Completion, error) {
+		items := make([]Completion, 0, len(rawItems))
+		for _, ri := range rawItems {
+			var it Completion
+			if err := json.Unmarshal(ri, &it); err != nil {
+				return nil, err
+			}
+			it.Raw = append(json.RawMessage(nil), ri...)
+			items = append(items, it)
+		}
+		return items, nil
+	}
 	if raw[0] == '[' {
-		var items []Completion
-		err := json.Unmarshal(raw, &items)
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(raw, &rawItems); err != nil {
+			return CompletionList{}, err
+		}
+		items, err := decodeItems(rawItems)
 		return CompletionList{Items: items}, err
 	}
-	var list CompletionList
-	e := json.Unmarshal(raw, &list)
-	return list, e
+	var envelope struct {
+		IsIncomplete bool              `json:"isIncomplete"`
+		Items        []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return CompletionList{}, err
+	}
+	items, err := decodeItems(envelope.Items)
+	return CompletionList{IsIncomplete: envelope.IsIncomplete, Items: items}, err
 }
 func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
 	list, err := ParseCompletionList(raw)
