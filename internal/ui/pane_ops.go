@@ -766,6 +766,10 @@ func (a *App) relocatePane(src *pane, target *pane, edge string) {
 
 func (a *App) attachNewPanelPane(kind paneKind) *pane {
 	a.ensurePaneTree()
+	if a.nonHiddenPaneCount() >= maxTotalPanes {
+		a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+		return nil
+	}
 	p := a.newPane(kind)
 	axis := splitVertical
 	before := false
@@ -786,56 +790,111 @@ func (a *App) attachNewPanelPane(kind paneKind) *pane {
 
 func (a *App) ensurePanelPane(kind paneKind) *pane {
 	a.ensurePaneTree()
+	panelName := "Problems"
+	if kind == paneTerminal {
+		panelName = "Terminal"
+	}
 	// Prefer currently active panel pane, or first panel pane matching kind, or any panel pane.
 	if ap := a.findPane(a.activePaneID); ap != nil && ap.isPanel() {
-		ap.Hidden = false
-		ap.Kind = kind
-		if kind == paneTerminal {
-			ap.PanelKind = "Terminal"
-		} else {
-			ap.PanelKind = "Problems"
+		if ap.Hidden {
+			if a.nonHiddenPaneCount() >= maxTotalPanes {
+				a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+				return nil
+			}
+			ap.Hidden = false
 		}
+		ap.Kind = kind
+		ap.PanelKind = panelName
 		a.panelVisible = true
 		return ap
 	}
 	panels := a.panelPanes()
-	for _, pp := range panels {
-		pp.Hidden = false
-	}
-	for _, pp := range panels {
-		if pp.Kind == kind {
-			a.panelVisible = true
-			return pp
-		}
-	}
 	if len(panels) > 0 {
-		pp := panels[0]
-		pp.Kind = kind
-		if kind == paneTerminal {
-			pp.PanelKind = "Terminal"
-		} else {
-			pp.PanelKind = "Problems"
+		var chosen *pane
+		for _, pp := range panels {
+			if !pp.Hidden && pp.Kind == kind {
+				chosen = pp
+				break
+			}
 		}
+		if chosen == nil {
+			for _, pp := range panels {
+				if !pp.Hidden {
+					chosen = pp
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			for _, pp := range panels {
+				if pp.Kind == kind {
+					chosen = pp
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			chosen = panels[0]
+		}
+		if chosen.Hidden {
+			if a.nonHiddenPaneCount() >= maxTotalPanes {
+				a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+				return nil
+			}
+			chosen.Hidden = false
+		}
+		for _, pp := range panels {
+			if pp.Hidden && a.nonHiddenPaneCount() < maxTotalPanes {
+				pp.Hidden = false
+			}
+		}
+		chosen.Kind = kind
+		chosen.PanelKind = panelName
 		a.panelVisible = true
-		return pp
+		return chosen
+	}
+	p := a.attachNewPanelPane(kind)
+	if p == nil {
+		return nil
 	}
 	a.panelVisible = true
-	return a.attachNewPanelPane(kind)
+	return p
 }
 
 func (a *App) showPanelPanes() {
-	a.panelVisible = true
 	panels := a.panelPanes()
 	if len(panels) == 0 {
 		kind := paneTerminal
 		if a.panel == "Problems" {
 			kind = paneProblems
 		}
-		a.attachNewPanelPane(kind)
-	} else {
-		for _, pp := range panels {
-			pp.Hidden = false
+		if a.attachNewPanelPane(kind) == nil {
+			a.syncLegacyMirrors()
+			return
 		}
+		a.panelVisible = true
+	} else {
+		anyVisible := false
+		for _, pp := range panels {
+			if !pp.Hidden {
+				anyVisible = true
+			}
+		}
+		for _, pp := range panels {
+			if pp.Hidden {
+				if a.nonHiddenPaneCount() >= maxTotalPanes {
+					break
+				}
+				pp.Hidden = false
+				anyVisible = true
+			}
+		}
+		if !anyVisible {
+			a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+			a.syncLegacyMirrors()
+			return
+		}
+		a.panelVisible = true
 	}
 	a.syncLegacyMirrors()
 }
@@ -1015,7 +1074,7 @@ func (a *App) splitTerminalPaneWithExisting(tab *terminalTab, srcPane, targetPan
 }
 
 func (a *App) removeTermFromPaneOnly(p *pane, tab *terminalTab) bool {
-	if p == nil || p.Kind != paneTerminal || tab == nil {
+	if p == nil || !p.isPanel() || tab == nil {
 		return false
 	}
 	idx := -1
@@ -1026,6 +1085,7 @@ func (a *App) removeTermFromPaneOnly(p *pane, tab *terminalTab) bool {
 		}
 	}
 	if idx < 0 {
+		p.pruneClosedTerms()
 		return len(p.Terms) == 0
 	}
 	p.Terms = append(p.Terms[:idx], p.Terms[idx+1:]...)
@@ -1036,6 +1096,7 @@ func (a *App) removeTermFromPaneOnly(p *pane, tab *terminalTab) bool {
 			p.ActiveTerm = nil
 		}
 	}
+	p.pruneClosedTerms()
 	return len(p.Terms) == 0
 }
 
@@ -1083,9 +1144,12 @@ func (a *App) mergeTerminalPanes(srcPane, dstPane *pane) {
 }
 
 func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) {
-	if p == nil || p.Kind != paneTerminal || tab == nil || tab.closed {
+	if p == nil || !p.isPanel() || tab == nil || tab.closed {
 		return
 	}
+	p.Kind = paneTerminal
+	p.PanelKind = "Terminal"
+	p.pruneClosedTerms()
 	if !p.hasTerm(tab) {
 		p.Terms = append(p.Terms, tab)
 	}
@@ -1130,6 +1194,7 @@ func (a *App) openFileInTargetPane(raw string, targetPane *pane, edge string, sl
 			break
 		}
 	}
+	freshlyOpened := false
 	if doc == nil {
 		ws := a.workspace()
 		opened, err := editor.OpenWith(ws.FileStore(), resolved)
@@ -1138,6 +1203,7 @@ func (a *App) openFileInTargetPane(raw string, targetPane *pane, edge string, sl
 			return
 		}
 		doc = opened
+		freshlyOpened = true
 		a.docs = append(a.docs, doc)
 		a.scheduleHighlight(doc)
 		a.startLanguage(doc)
@@ -1158,7 +1224,12 @@ func (a *App) openFileInTargetPane(raw string, targetPane *pane, edge string, sl
 		case "bottom", "rootBottom":
 			axis, before = splitVertical, false
 		}
-		a.splitPaneWithDoc(targetPane, axis, before, doc, nil, rootDock)
+		if a.splitPaneWithDoc(targetPane, axis, before, doc, nil, rootDock) == nil {
+			if freshlyOpened && a.docOpenPaneCount(doc) == 0 {
+				a.closeDocument(doc)
+			}
+			return
+		}
 	default:
 		if targetPane == nil || targetPane.Kind != paneEditor {
 			targetPane = a.ensurePaneTree()

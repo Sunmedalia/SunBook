@@ -11,6 +11,7 @@ import (
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
 )
 
 func TestNestedBinarySplitTreeCommandsAndSpatialNavigation(t *testing.T) {
@@ -487,5 +488,212 @@ func TestSessionV2NestedTreeRoundTripAndV1BackwardCompatibility(t *testing.T) {
 	}
 	if a3.views[0].Doc.Path != f1 || a3.views[0].Head() != 5 || a3.views[1].Doc.Path != f2 || a3.views[1].Head() != 9 {
 		t.Fatalf("v1 restored view state mismatch: left=(%q,%d) right=(%q,%d)", a3.views[0].Doc.Path, a3.views[0].Head(), a3.views[1].Doc.Path, a3.views[1].Head())
+	}
+}
+
+func TestKillTerminalFromProblemsClearsPaneAndStartsFreshShell(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+	a.cfg.Shell = "/bin/sh"
+
+	a.execute("view.showTerminal")
+	a.draw()
+	oldTab := a.terminalActive
+	if oldTab == nil || oldTab.session == nil || oldTab.closed {
+		t.Fatal("initial terminal session did not start")
+	}
+	panelPane := a.paneForTerminalTab(oldTab)
+	if panelPane == nil || panelPane.Kind != paneTerminal {
+		t.Fatalf("expected live terminal pane, got %+v", panelPane)
+	}
+
+	// Switch the same panel pane to Problems, then kill the background shell session.
+	a.execute("view.problems")
+	a.draw()
+	if panelPane.Kind != paneProblems || a.focus != "problems" {
+		t.Fatalf("failed to switch panel pane to Problems: kind=%v focus=%q", panelPane.Kind, a.focus)
+	}
+
+	a.execute("terminal.kill")
+	a.draw()
+	if !oldTab.closed || len(a.terminals) != 0 {
+		t.Fatalf("terminal.kill did not close shell: closed=%v remaining=%d", oldTab.closed, len(a.terminals))
+	}
+	if len(panelPane.Terms) != 0 || panelPane.ActiveTerm != nil {
+		t.Fatalf("killing shell from Problems left closed tab on pane: terms=%d active=%v", len(panelPane.Terms), panelPane.ActiveTerm)
+	}
+	if a.terminalActive != nil || a.term != nil {
+		t.Fatalf("killing shell left stale active terminal references: active=%v term=%v", a.terminalActive, a.term)
+	}
+	if !a.panelVisible || panelPane.Kind != paneProblems {
+		t.Fatalf("killing background shell unexpectedly closed Problems panel: visible=%v kind=%v", a.panelVisible, panelPane.Kind)
+	}
+
+	// Switching back to Terminal must launch a fresh live shell rather than reusing the closed tab.
+	a.execute("view.showTerminal")
+	a.draw()
+	newTab := a.terminalActive
+	if newTab == nil || newTab == oldTab || newTab.closed || newTab.session == nil {
+		t.Fatalf("view.showTerminal did not start a fresh live shell: new=%v old=%v", newTab, oldTab)
+	}
+	if panelPane.Kind != paneTerminal || panelPane.ActiveTerm != newTab || len(panelPane.Terms) != 1 {
+		t.Fatalf("terminal pane did not adopt fresh live shell: kind=%v active=%v terms=%d", panelPane.Kind, panelPane.ActiveTerm, len(panelPane.Terms))
+	}
+
+	// Defense-in-depth: even if a closed tab lingers on the pane, startTerminalInPane rejects it.
+	stale := &terminalTab{id: 999, closed: true}
+	panelPane.Terms = []*terminalTab{stale}
+	panelPane.ActiveTerm = stale
+	a.terminalActive = stale
+	a.term = nil
+	a.startTerminalInPane(panelPane)
+	a.draw()
+	if a.terminalActive == nil || a.terminalActive == stale || a.terminalActive.closed || a.terminalActive.session == nil {
+		t.Fatalf("startTerminalInPane reused closed tab instead of spawning live shell: %+v", a.terminalActive)
+	}
+}
+
+func TestGitComparisonAfterVerticalSplitWithTopPaneActive(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+
+	a.docs[0].Path = filepath.Join(a.root, "top.go")
+	a.execute("view.splitDown")
+	a.draw()
+
+	eds := a.editorPanes()
+	if len(eds) != 2 {
+		t.Fatalf("expected 2 vertical editor panes, got %d", len(eds))
+	}
+	topPane, botPane := eds[0], eds[1]
+	if topPane.Rect.Y >= botPane.Rect.Y {
+		t.Fatalf("expected topPane above botPane: top=%+v bot=%+v", topPane.Rect, botPane.Rect)
+	}
+	oldSplitDivY := topPane.Rect.Y + topPane.Rect.H
+
+	// Focus the top pane and open a Git comparison.
+	a.setActivePane(topPane)
+	a.comparison = &gitComparison{
+		Active: true,
+		Ratio:  0.5,
+		Pair:   gitservice.Comparison{Path: "diff.go", OldLabel: "HEAD", NewLabel: "WORKTREE"},
+	}
+	a.draw()
+
+	if a.editorArea != a.workArea {
+		t.Fatalf("comparison editorArea should span full workArea when no panel is visible: got=%+v want=%+v", a.editorArea, a.workArea)
+	}
+	c := a.comparison
+	if c.Rects[0].Y != a.workArea.Y+2 || c.Rects[0].Y+c.Rects[0].H != a.workArea.Y+a.workArea.H {
+		t.Fatalf("comparison did not fill vertical split from top to bottom: rect=%+v workArea=%+v", c.Rects[0], a.workArea)
+	}
+	if div := a.dividerAt(a.workArea.X+5, oldSplitDivY); div != nil {
+		t.Fatalf("stale editor split divider remained interactive over comparison: %+v", div)
+	}
+	rowStr := screenRowText(a, oldSplitDivY)
+	if strings.Contains(rowStr, "───") {
+		t.Fatalf("stale horizontal editor divider was drawn across comparison: %q", rowStr)
+	}
+
+	// With a right-docked terminal and the top editor active, comparison must fill
+	// the entire editor subtree (both top and bottom halves) without overlapping the terminal.
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.dockPanelTo("right")
+	a.activeEditorID = topPane.ID
+	a.focus = "diff"
+	a.draw()
+
+	if a.editorArea.Y != a.workArea.Y || a.editorArea.H != a.workArea.H {
+		t.Fatalf("comparison with right-docked terminal did not span full editor height: editorArea=%+v workArea=%+v", a.editorArea, a.workArea)
+	}
+	if a.editorArea.X+a.editorArea.W != a.panelDivider.X || c.Rects[1].X+c.Rects[1].W > a.panelDivider.X {
+		t.Fatalf("comparison overlapped right-docked terminal: editorArea=%+v cRight=%+v panelDiv=%+v", a.editorArea, c.Rects[1], a.panelDivider)
+	}
+}
+
+func TestMaxPaneLimitEnforcedOnPanelCreation(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 200, Y: 60})
+	a.screen.Sync()
+	a.cfg.Shell = "/bin/sh"
+	a.draw()
+
+	// Split editor panes until reaching maxTotalPanes (8).
+	for i := 0; i < 32 && len(a.editorPanes()) < maxTotalPanes; i++ {
+		var split *pane
+		for _, ed := range a.editorPanes() {
+			a.setActivePane(ed)
+			a.draw()
+			if ok, _ := a.canSplitMore(ed, splitHorizontal); ok {
+				split = a.splitEditorAxis(splitHorizontal)
+				break
+			}
+			if ok, _ := a.canSplitMore(ed, splitVertical); ok {
+				split = a.splitEditorAxis(splitVertical)
+				break
+			}
+		}
+		if split == nil {
+			break
+		}
+		a.draw()
+	}
+	if len(a.editorPanes()) != maxTotalPanes || a.nonHiddenPaneCount() != maxTotalPanes {
+		t.Fatalf("failed to set up %d editor panes: editors=%d nonHidden=%d", maxTotalPanes, len(a.editorPanes()), a.nonHiddenPaneCount())
+	}
+
+	// Opening Terminal, Problems, or Toggle Panel must NOT exceed maxTotalPanes.
+	for _, cmd := range []string{"view.showTerminal", "view.problems", "view.panel"} {
+		a.execute(cmd)
+		a.draw()
+		if len(a.allPanes()) != maxTotalPanes || a.nonHiddenPaneCount() != maxTotalPanes {
+			t.Fatalf("%s exceeded maxTotalPanes: all=%d nonHidden=%d", cmd, len(a.allPanes()), a.nonHiddenPaneCount())
+		}
+		if a.panelVisible || a.focus != "editor" || len(a.terminals) != 0 {
+			t.Fatalf("%s mutated panel/focus state while at pane limit: visible=%v focus=%q terms=%d", cmd, a.panelVisible, a.focus, len(a.terminals))
+		}
+		if !strings.Contains(a.message, "Maximum of 8 panes reached") {
+			t.Fatalf("%s missing pane-limit notification: got %q", cmd, a.message)
+		}
+	}
+
+	// Closing one editor pane brings total to 7, allowing Terminal to open (8 panes total).
+	a.execute("view.closePane")
+	a.draw()
+	if a.nonHiddenPaneCount() != maxTotalPanes-1 {
+		t.Fatalf("expected %d panes after closing one, got %d", maxTotalPanes-1, a.nonHiddenPaneCount())
+	}
+	a.execute("view.showTerminal")
+	a.draw()
+	if !a.panelVisible || a.nonHiddenPaneCount() != maxTotalPanes || a.terminalActive == nil {
+		t.Fatalf("showTerminal failed after freeing a pane slot: visible=%v count=%d term=%v", a.panelVisible, a.nonHiddenPaneCount(), a.terminalActive)
+	}
+
+	// Hiding the terminal, splitting editors back to 8, then trying to unhide must also enforce the limit.
+	a.execute("view.panel")
+	a.draw()
+	for _, ed := range a.editorPanes() {
+		a.setActivePane(ed)
+		a.draw()
+		if ok, _ := a.canSplitMore(ed, splitHorizontal); ok {
+			a.splitEditorAxis(splitHorizontal)
+			break
+		}
+		if ok, _ := a.canSplitMore(ed, splitVertical); ok {
+			a.splitEditorAxis(splitVertical)
+			break
+		}
+	}
+	a.draw()
+	if a.nonHiddenPaneCount() != maxTotalPanes {
+		t.Fatalf("expected %d visible editor panes with hidden panel, got %d", maxTotalPanes, a.nonHiddenPaneCount())
+	}
+	a.execute("view.showTerminal")
+	a.draw()
+	if a.panelVisible || a.nonHiddenPaneCount() != maxTotalPanes {
+		t.Fatalf("unhiding hidden panel exceeded maxTotalPanes: visible=%v nonHidden=%d", a.panelVisible, a.nonHiddenPaneCount())
 	}
 }

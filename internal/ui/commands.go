@@ -189,6 +189,9 @@ func (a *App) registerCommands() {
 		{"view.nextFocus", "View: Focus Next Panel", "f6", a.cycleFocus},
 		{"view.problems", "View: Problems", "", func() {
 			p := a.ensurePanelPane(paneProblems)
+			if p == nil {
+				return
+			}
 			a.setActivePane(p)
 		}},
 		{"view.git", "View: Source Control", "ctrl+shift+g", func() { a.showSidebar("Git") }},

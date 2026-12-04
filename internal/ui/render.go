@@ -186,7 +186,19 @@ func (a *App) draw() {
 			a.drawComparison()
 		}
 		for _, p := range a.visiblePanes() {
-			if p.isPanel() {
+			if rectsOverlap(p.Rect, a.editorArea) {
+				continue
+			}
+			switch p.Kind {
+			case paneEditor:
+				if !zenEditor && p.TabBarRect.H > 0 {
+					a.drawPaneTabs(p)
+				}
+				if p.HeaderRect.H > 0 {
+					a.drawPaneBreadcrumbsFor(p)
+				}
+				a.drawEditorPane(p)
+			case paneTerminal, paneProblems:
 				a.drawPanelPane(p)
 			}
 		}

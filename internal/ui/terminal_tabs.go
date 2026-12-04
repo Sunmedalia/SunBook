@@ -485,7 +485,7 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 	}
 	tab.offset = offset
 	visiblePane := a.paneForTerminalTab(tab)
-	isVisible := visiblePane != nil && !visiblePane.Hidden && !visiblePane.Collapsed && visiblePane.ActiveTerm == tab
+	isVisible := visiblePane != nil && visiblePane.Kind == paneTerminal && !visiblePane.Hidden && !visiblePane.Collapsed && visiblePane.ActiveTerm == tab
 	if isVisible {
 		visiblePane.ScrollTop = max(0, terminalScrollbackLen(s)-offset)
 	}
@@ -512,12 +512,18 @@ func (a *App) newTerminal() {
 
 func (a *App) newTerminalInDir(dir string) {
 	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
 	a.newTerminalInPane(p, dir)
 }
 
 func (a *App) newTerminalInPane(p *pane, dir string) {
 	if p == nil || p.Kind != paneTerminal {
 		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
 	p.Hidden = false
@@ -566,6 +572,15 @@ func (a *App) restartTerminal(tab *terminalTab) {
 	p := a.paneForTerminalTab(tab)
 	if p == nil {
 		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
+	} else if p.Hidden {
+		if a.nonHiddenPaneCount() >= maxTotalPanes {
+			a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+			return
+		}
+		p.Hidden = false
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
 	p.Hidden = false
@@ -635,6 +650,15 @@ func (a *App) selectTerminal(tab *terminalTab) {
 	p := a.paneForTerminalTab(tab)
 	if p == nil {
 		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
+	} else if p.Hidden {
+		if a.nonHiddenPaneCount() >= maxTotalPanes {
+			a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+			return
+		}
+		p.Hidden = false
 	}
 	a.selectTerminalInPane(p, tab)
 }
@@ -661,8 +685,8 @@ func (a *App) removeTerminal(tab *terminalTab) {
 		a.termFocusedSession = nil
 	}
 	owner := a.paneForTerminalTab(tab)
-	if owner != nil {
-		a.removeTermFromPaneOnly(owner, tab)
+	for _, pp := range a.panelPanes() {
+		a.removeTermFromPaneOnly(pp, tab)
 	}
 	for i, candidate := range a.terminals {
 		if candidate != tab {
@@ -674,14 +698,19 @@ func (a *App) removeTerminal(tab *terminalTab) {
 			a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
 			a.termFind = nil
 		}
-		if owner != nil && len(owner.Terms) == 0 && len(a.panelPanes()) > 1 {
+		if owner != nil && owner.Kind == paneTerminal && len(owner.Terms) == 0 && len(a.panelPanes()) > 1 {
 			a.removePaneNode(owner.ID)
 		}
 		if a.terminalActive == nil {
-			if owner != nil && a.findPane(owner.ID) != nil && len(owner.Terms) > 0 {
+			if owner != nil && owner.Kind == paneTerminal && a.findPane(owner.ID) != nil && len(owner.Terms) > 0 {
 				a.selectTerminalInPane(owner, owner.ActiveTerm)
-			} else if len(a.terminals) > 0 {
+			} else if len(a.terminals) > 0 && a.panel == "Terminal" {
 				a.selectTerminal(a.terminals[min(i, len(a.terminals)-1)])
+			} else if len(a.terminals) > 0 {
+				// Keep a live fallback reference without stealing focus from Problems.
+				next := a.terminals[min(i, len(a.terminals)-1)]
+				a.terminalActive = next
+				a.term, a.termOffset, a.termExited = next.session, next.offset, next.exited
 			} else if a.panel == "Terminal" {
 				a.hidePanel()
 			}

@@ -285,3 +285,82 @@ func TestExplorerFileDragToSplitPreservesSourcePaneAndCancelsCleanly(t *testing.
 		t.Fatalf("Esc cancel on Explorer drag did not restore previous state: drag=%v active=%q panes=%d", a.tabDrag, rightPane.ActiveDoc.Path, len(a.editorPanes()))
 	}
 }
+
+func TestExplorerDragDefersPreviewAndPreservesPreviousPreviewOnEsc(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+
+	alphaPath := filepath.Join(a.root, "alpha.txt")
+	betaPath := filepath.Join(a.root, "beta.txt")
+	writeOpenFixture(t, alphaPath, "alpha preview line one\nline two\n")
+	writeOpenFixture(t, betaPath, "beta file contents\n")
+
+	a.scanTree()
+	waitUpdates(t, a, func() bool { return treeContains(a, alphaPath) && treeContains(a, betaPath) })
+	a.draw()
+
+	explorerRowFor := func(targetPath string) (int, int) {
+		a.draw()
+		for i, entry := range a.tree {
+			if entry.Path == targetPath {
+				return a.sideRect.X + 6, a.sideRect.Y + 3 + (i - a.treeTop)
+			}
+		}
+		t.Fatalf("file %q not found in Explorer tree", targetPath)
+		return 0, 0
+	}
+
+	// 1. Plain click alpha.txt -> opens preview on mouse-up, then move cursor inside preview.
+	ax, ay := explorerRowFor(alphaPath)
+	click(a, ax, ay)
+	a.draw()
+	alphaDoc := a.preview
+	if alphaDoc == nil || alphaDoc.Path != alphaPath || a.view().Doc != alphaDoc {
+		t.Fatalf("clicking alpha.txt did not open preview: preview=%v active=%v", alphaDoc, a.view().Doc)
+	}
+	a.view().Set(7, false)
+	if a.view().Head() != 7 {
+		t.Fatalf("failed to set preview cursor: head=%d", a.view().Head())
+	}
+
+	// 2. Mouse-down on beta.txt and drag past threshold -> must NOT replace alpha.txt preview yet!
+	bx, by := explorerRowFor(betaPath)
+	p0 := a.activeEditorPane()
+	a.mouse(tcell.NewEventMouse(bx, by, tcell.Button1, 0))
+	if a.preview != alphaDoc || a.view().Doc != alphaDoc || a.view().Head() != 7 || a.openDocByPath(betaPath) != nil {
+		t.Fatalf("mouse-down on beta.txt prematurely replaced alpha preview: preview=%v active=%v head=%d betaOpen=%v",
+			a.preview, a.view().Doc, a.view().Head(), a.openDocByPath(betaPath) != nil)
+	}
+
+	a.mouse(tcell.NewEventMouse(p0.BodyRect.X+p0.BodyRect.W/2, p0.BodyRect.Y+p0.BodyRect.H/2, tcell.Button1, 0))
+	a.draw()
+	if a.tabDrag == nil || !a.tabDrag.Moving {
+		t.Fatalf("expected active moving drag for beta.txt, got %+v", a.tabDrag)
+	}
+	if a.preview != alphaDoc || a.view().Doc != alphaDoc || a.view().Head() != 7 {
+		t.Fatalf("dragging beta.txt disturbed alpha preview: preview=%v active=%v head=%d", a.preview, a.view().Doc, a.view().Head())
+	}
+
+	// 3. Cancel with Esc and release mouse -> alpha.txt preview and cursor remain intact, beta.txt never opened!
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	a.mouse(tcell.NewEventMouse(p0.BodyRect.X+p0.BodyRect.W/2, p0.BodyRect.Y+p0.BodyRect.H/2, 0, 0))
+	a.draw()
+	if a.tabDrag != nil {
+		t.Fatalf("Esc did not cancel Explorer drag: %+v", a.tabDrag)
+	}
+	if a.preview != alphaDoc || a.view().Doc != alphaDoc || a.view().Head() != 7 {
+		t.Fatalf("Esc cancel lost alpha preview or cursor: preview=%v active=%v head=%d", a.preview, a.view().Doc, a.view().Head())
+	}
+	if a.openDocByPath(betaPath) != nil {
+		t.Fatal("cancelled Explorer drag left beta.txt open in workspace")
+	}
+
+	// 4. Plain click on beta.txt still opens beta.txt preview on mouse-up.
+	bx, by = explorerRowFor(betaPath)
+	click(a, bx, by)
+	a.draw()
+	if a.preview == nil || a.preview.Path != betaPath || a.view().Doc != a.preview {
+		t.Fatalf("plain click on beta.txt did not open preview on mouse-up: preview=%v active=%v", a.preview, a.view().Doc)
+	}
+}

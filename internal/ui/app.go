@@ -929,12 +929,18 @@ func (a *App) toggleTerminal() {
 		return
 	}
 	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
 	a.setActivePane(p)
 	a.startTerminalInPane(p)
 	a.syncTerminalFocus()
 }
 func (a *App) showTerminal() {
 	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
 	a.setActivePane(p)
 	a.startTerminalInPane(p)
 	a.syncTerminalFocus()
@@ -946,8 +952,11 @@ func (a *App) togglePanelMaximize() {
 	if !a.panelVisible {
 		a.showPanelPanes()
 	}
+	if !a.panelVisible {
+		return
+	}
 	p := a.activePanelPane()
-	if p == nil {
+	if p == nil || p.Hidden {
 		return
 	}
 	a.panelMaximized = !a.panelMaximized
@@ -968,21 +977,31 @@ func (a *App) killTerminal() {
 }
 func (a *App) startTerminal() {
 	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
 	a.startTerminalInPane(p)
 }
 func (a *App) startTerminalInPane(p *pane) {
-	if p != nil && p.Kind == paneTerminal && p.ActiveTerm != nil && p.ActiveTerm.session != nil {
+	if p == nil {
+		return
+	}
+	p.pruneClosedTerms()
+	if p.Kind == paneTerminal && p.ActiveTerm != nil && !p.ActiveTerm.closed && p.ActiveTerm.session != nil {
 		a.syncActiveTerminalFromPane(p)
 		return
 	}
-	if a.term != nil {
-		if p != nil && a.terminalActive != nil {
+	if a.terminalActive != nil && !a.terminalActive.closed && a.terminalActive.session != nil {
+		owner := a.paneForTerminalTab(a.terminalActive)
+		if owner == nil || owner == p {
 			if !p.hasTerm(a.terminalActive) {
 				p.Terms = append(p.Terms, a.terminalActive)
 			}
 			p.ActiveTerm = a.terminalActive
 			a.syncActiveTerminalFromPane(p)
+			return
 		}
+		a.selectTerminalInPane(owner, a.terminalActive)
 		return
 	}
 	a.newTerminalInPane(p, a.root)

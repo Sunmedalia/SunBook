@@ -106,6 +106,25 @@ func (p *pane) hasTerm(t *terminalTab) bool {
 	return false
 }
 
+func (p *pane) pruneClosedTerms() {
+	if p == nil || !p.isPanel() {
+		return
+	}
+	live := p.Terms[:0]
+	for _, tab := range p.Terms {
+		if tab != nil && !tab.closed {
+			live = append(live, tab)
+		}
+	}
+	p.Terms = live
+	if p.ActiveTerm != nil && (p.ActiveTerm.closed || !p.hasTerm(p.ActiveTerm)) {
+		p.ActiveTerm = nil
+	}
+	if p.ActiveTerm == nil && len(p.Terms) > 0 {
+		p.ActiveTerm = p.Terms[0]
+	}
+}
+
 func (p *pane) minSize(zen bool) (int, int) {
 	if p == nil {
 		return minEditorPaneW, minEditorPaneH
@@ -326,7 +345,7 @@ func (a *App) paneForTerminalTab(tab *terminalTab) *pane {
 	}
 	var found *pane
 	a.walkPanes(func(p *pane) {
-		if found == nil && p.Kind == paneTerminal && p.hasTerm(tab) {
+		if found == nil && p.isPanel() && p.hasTerm(tab) {
 			found = p
 		}
 	})
@@ -693,13 +712,28 @@ func (a *App) reconcileLegacyMutations() {
 			}
 			p := a.activePanelPane()
 			if p == nil {
-				a.attachNewPanelPane(kind)
-			} else {
-				for _, pp := range a.panelPanes() {
-					pp.Hidden = false
+				if a.attachNewPanelPane(kind) == nil {
+					a.panelVisible = false
 				}
-				p.Kind = kind
-				p.PanelKind = a.panel
+			} else {
+				anyVisible := !p.Hidden
+				if p.Hidden && a.nonHiddenPaneCount() < maxTotalPanes {
+					p.Hidden = false
+					anyVisible = true
+				}
+				for _, pp := range a.panelPanes() {
+					if pp.Hidden && a.nonHiddenPaneCount() < maxTotalPanes {
+						pp.Hidden = false
+						anyVisible = true
+					}
+				}
+				if !anyVisible {
+					a.panelVisible = false
+					a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+				} else {
+					p.Kind = kind
+					p.PanelKind = a.panel
+				}
 			}
 		} else {
 			for _, pp := range a.panelPanes() {
@@ -790,10 +824,9 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 	// Count total visible editors to decide whether Zen mode shows compact headers.
 	multiEditor := len(a.editorPanes()) > 1
 
-	// Track the bounding rect of the editor region (excluding root-level docked panels)
-	// so Git comparisons never overlap docked terminals.
-	editorRegion := workArea
-	editorRegionSet := false
+	// Record each laid-out node's bounds so editorArea (used by Git comparison
+	// and legacy callers) can be derived explicitly after layout completes.
+	nodeRects := make(map[*paneNode]rect, 16)
 
 	// Track root panel divider for backward-compatible a.panelDivider mirror.
 	var rootPanelDivider rect
@@ -803,6 +836,7 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 		if n == nil {
 			return
 		}
+		nodeRects[n] = r
 		if n.isLeaf() {
 			p := n.Pane
 			if p.Hidden || (p.isPanel() && !allowPanels) {
@@ -810,9 +844,6 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 				return
 			}
 			a.assignLeafRects(p, r, zenEditor, multiEditor)
-			if p.Kind == paneEditor && !editorRegionSet {
-				editorRegion = r
-			}
 			return
 		}
 		vis1 := nodeHasVisible(n.First, allowPanels)
@@ -893,13 +924,6 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 
 			if isRootPanelEdge {
 				rootPanelDivider = divRect
-				if firstIsEditors {
-					editorRegion = r1
-					editorRegionSet = true
-				} else if secondIsEditors {
-					editorRegion = r2
-					editorRegionSet = true
-				}
 			}
 			a.dividers = append(a.dividers, paneDivider{Node: n, Axis: effAxis, Rect: divRect, Bounds: r})
 			layoutNode(n.First, r1, false)
@@ -940,13 +964,6 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 
 		if isRootPanelEdge {
 			rootPanelDivider = divRect
-			if firstIsEditors {
-				editorRegion = r1
-				editorRegionSet = true
-			} else if secondIsEditors {
-				editorRegion = r2
-				editorRegionSet = true
-			}
 		}
 		a.dividers = append(a.dividers, paneDivider{Node: n, Axis: effAxis, Rect: divRect, Bounds: r})
 		layoutNode(n.First, r1, false)
@@ -967,10 +984,83 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 		}
 	}
 
-	a.editorArea = editorRegion
+	a.editorArea = deriveEditorArea(a.paneRoot, nodeRects, a.activeEditorID, workArea)
 	a.panelDivider = rootPanelDivider
 	a.countCollapsedPanes(allowPanels)
 	a.syncLegacyMirrors()
+}
+
+func rectsOverlap(a, b rect) bool {
+	if a.W <= 0 || a.H <= 0 || b.W <= 0 || b.H <= 0 {
+		return false
+	}
+	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+func nodeHasLaidOutKind(n *paneNode, panel bool) bool {
+	if n == nil {
+		return false
+	}
+	if n.isLeaf() {
+		p := n.Pane
+		if p == nil || p.Hidden || p.Collapsed || p.Rect.W <= 0 || p.Rect.H <= 0 {
+			return false
+		}
+		return p.isPanel() == panel
+	}
+	return nodeHasLaidOutKind(n.First, panel) || nodeHasLaidOutKind(n.Second, panel)
+}
+
+func nodeContainsLaidOutPane(n *paneNode, id int) bool {
+	if n == nil || id == 0 {
+		return false
+	}
+	if n.isLeaf() {
+		p := n.Pane
+		return p != nil && p.ID == id && !p.Hidden && !p.Collapsed && p.Rect.W > 0 && p.Rect.H > 0
+	}
+	return nodeContainsLaidOutPane(n.First, id) || nodeContainsLaidOutPane(n.Second, id)
+}
+
+// deriveEditorArea returns the bounds of the largest laid-out editor-only
+// subtree containing activeEditorID. With no visible panels this is workArea;
+// with a root-docked panel this is the full editor subtree; in mixed nested
+// layouts this stays inside the active editor subtree without overlapping any
+// visible panel.
+func deriveEditorArea(root *paneNode, nodeRects map[*paneNode]rect, activeEditorID int, fallback rect) rect {
+	if root == nil {
+		return fallback
+	}
+	var find func(n *paneNode, requireActive bool) (rect, bool)
+	find = func(n *paneNode, requireActive bool) (rect, bool) {
+		if n == nil || !nodeHasLaidOutKind(n, false) {
+			return rect{}, false
+		}
+		if r, ok := nodeRects[n]; ok && r.W > 0 && r.H > 0 {
+			if !nodeHasLaidOutKind(n, true) && (!requireActive || activeEditorID == 0 || nodeContainsLaidOutPane(n, activeEditorID)) {
+				return r, true
+			}
+		}
+		if n.isLeaf() {
+			return rect{}, false
+		}
+		if r, ok := find(n.First, requireActive); ok {
+			return r, true
+		}
+		if r, ok := find(n.Second, requireActive); ok {
+			return r, true
+		}
+		return rect{}, false
+	}
+	if r, ok := find(root, true); ok {
+		return r
+	}
+	if activeEditorID != 0 {
+		if r, ok := find(root, false); ok {
+			return r
+		}
+	}
+	return fallback
 }
 
 func (a *App) preferFirstBranch(n *paneNode, allowPanels bool) bool {
@@ -1119,16 +1209,13 @@ func (a *App) syncLegacyMirrors() {
 }
 
 func (a *App) syncActiveTerminalFromPane(p *pane) {
-	if p == nil || p.Kind != paneTerminal {
+	if p == nil || !p.isPanel() {
 		return
 	}
+	p.pruneClosedTerms()
 	tab := p.ActiveTerm
-	if tab == nil && len(p.Terms) > 0 {
-		tab = p.Terms[0]
-		p.ActiveTerm = tab
-	}
 	a.terminalActive = tab
-	if tab != nil {
+	if tab != nil && !tab.closed {
 		a.term = tab.session
 		a.termOffset = tab.offset
 		a.termExited = tab.exited
@@ -1157,6 +1244,9 @@ func (a *App) paneAt(x, y int) *pane {
 
 func (a *App) dividerAt(x, y int) *paneDivider {
 	for i := range a.dividers {
+		if a.comparing() && rectsOverlap(a.dividers[i].Rect, a.editorArea) {
+			continue
+		}
 		if a.dividers[i].Rect.contains(x, y) {
 			return &a.dividers[i]
 		}
@@ -1275,6 +1365,9 @@ func (a *App) drawPaneDividers() {
 	vertSet := make(map[cellPos]bool, len(a.dividers)*16)
 	horizSet := make(map[cellPos]bool, len(a.dividers)*16)
 	for _, d := range a.dividers {
+		if a.comparing() && rectsOverlap(d.Rect, a.editorArea) {
+			continue
+		}
 		isActive := a.drag == "paneDivider" && a.dragDivider == d.Node
 		isHover := a.hoverDivider == d.Node
 		if d.Axis == splitHorizontal {

@@ -63,14 +63,8 @@ func (a *App) cancelTabDrag() {
 	}
 	a.tabDrag = nil
 	a.hoverHint = ""
-	if (d.Kind == dragEditorTab || d.Kind == dragExplorerFile) && d.Previous != nil && d.Previous != d.Doc {
+	if d.Kind == dragEditorTab && d.Previous != nil && d.Previous != d.Doc {
 		if src := a.findPane(d.SourcePaneID); src != nil && src.Kind == paneEditor && src.hasDoc(d.Previous) {
-			if d.Kind == dragExplorerFile && d.Doc != nil && a.isPreviewDoc(d.Doc) && src.hasDoc(d.Doc) {
-				a.removeTabFromPaneOnly(src, d.Doc)
-				if a.docOpenPaneCount(d.Doc) == 0 {
-					a.closeDocument(d.Doc)
-				}
-			}
 			a.activateDocInPane(src, d.Previous)
 		}
 	}
@@ -91,12 +85,15 @@ func (a *App) moveTabDrag(x, y int, pressed bool) {
 	if !d.Moving {
 		if !pressed {
 			a.tabDrag = nil
+			a.hoverHint = ""
 			// A plain click on a terminal session button opens the session menu.
 			if d.Kind == dragTerminalTab {
 				if src := a.findPane(d.SourcePaneID); src != nil {
 					a.setActivePane(src)
 				}
 				a.chooseTerminal()
+			} else if d.Kind == dragExplorerFile && d.ExplorerPath != "" {
+				a.showError(a.openExplorerFile(d.ExplorerPath))
 			}
 		}
 		return
@@ -531,19 +528,6 @@ func (a *App) commitTabDrag(d *tabDragState) {
 	case dragExplorerFile:
 		if d.ExplorerPath == "" {
 			return
-		}
-		// If the mousedown opened a transient preview in the source pane, restore the
-		// source pane's previous document before opening/splitting at the drop target.
-		if d.Previous != nil && d.Doc != nil && d.Previous != d.Doc {
-			if src := a.findPane(d.SourcePaneID); src != nil && src.Kind == paneEditor && src.hasDoc(d.Previous) {
-				droppingElsewhere := d.RootDock ||
-					(d.Edge != "center" && d.Edge != "tabbar") ||
-					(targetPane != nil && targetPane.ID != src.ID)
-				if droppingElsewhere {
-					a.removeTabFromPaneOnly(src, d.Doc)
-					src.ActiveDoc = d.Previous
-				}
-			}
 		}
 		a.openFileInTargetPane(d.ExplorerPath, targetPane, d.Edge, d.Slot, d.RootDock)
 		return

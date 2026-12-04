@@ -383,8 +383,9 @@ func (a *App) comparisonMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) bo
 		return false
 	}
 	c := a.comparison
+	headerY := a.editorArea.Y + 1
 	for pane, r := range c.Rects {
-		if !r.contains(x, y) && !(y == 2 && x >= r.X && x < r.X+r.W) {
+		if !r.contains(x, y) && !(y == headerY && x >= r.X && x < r.X+r.W) {
 			continue
 		}
 		if fresh {
