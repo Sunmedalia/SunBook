@@ -1175,42 +1175,56 @@ func (a *App) drawPanel() {
 			keysLabel = "Keys Off"
 			keysHint = "SunBook shortcuts disabled in this terminal · click to re-enable"
 		}
-		compactKeys := a.cfg.CompactUI && !keysDisabled
-		if compactKeys || r.W < 64 || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
+		tryFullKeys := keysDisabled || (!a.cfg.CompactUI && r.W >= 64)
+		if !tryFullKeys || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
 			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 14))
 		}
 	}
 	x := r.X + 1
-	choices := []struct{ name, id string }{{"Problems", "view.problems"}, {"Terminal", "view.showTerminal"}}
-	singleChoiceWidth := 60
-	if a.cfg.CompactUI {
-		singleChoiceWidth = 36
+	limit := right
+	if a.panel == "Terminal" {
+		limit -= 4 // Keep the new-session button accessible in narrow docks.
+		if len(a.terminals) > 1 {
+			limit -= 4
+		}
 	}
-	if r.W < singleChoiceWidth {
+	type panelChoice struct {
+		name, id, label string
+		width           int
+	}
+	makeChoice := func(name, id string, compact bool) panelChoice {
+		lbl := a.actionLabel(id, name, compact)
+		return panelChoice{name: name, id: id, label: lbl, width: text.Width(lbl, 4) + 2}
+	}
+	probChoice := makeChoice("Problems", "view.problems", a.cfg.CompactUI)
+	termChoice := makeChoice("Terminal", "view.showTerminal", a.cfg.CompactUI)
+	availChoices := max(0, limit-x)
+
+	// Show both tabs when they fit; otherwise keep the active panel tab instead
+	// of letting an earlier inactive tab crowd it out.
+	var choices []panelChoice
+	if probChoice.width+1+termChoice.width <= availChoices {
+		choices = []panelChoice{probChoice, termChoice}
+	} else if !a.cfg.CompactUI && r.W >= 60 {
+		termCompact := makeChoice("Terminal", "view.showTerminal", true)
+		if probChoice.width+1+termCompact.width <= availChoices {
+			choices = []panelChoice{probChoice, termCompact}
+		}
+	}
+	if len(choices) == 0 {
+		active := probChoice
 		if a.panel == "Terminal" {
-			choices = choices[1:]
-		} else {
-			choices = choices[:1]
+			active = termChoice
+		}
+		if active.width > availChoices && !a.cfg.CompactUI {
+			active = makeChoice(active.name, active.id, true)
+		}
+		if active.width <= availChoices {
+			choices = []panelChoice{active}
 		}
 	}
 	for _, v := range choices {
-		label := a.actionLabel(v.id, v.name, a.cfg.CompactUI)
-		width := text.Width(label, 4) + 2
-		limit := right
-		if a.panel == "Terminal" {
-			limit -= 4 // Keep the new-session button accessible in narrow docks.
-			if len(a.terminals) > 1 {
-				limit -= 4
-			}
-		}
-		if x+width > limit && v.name == "Terminal" {
-			label = a.actionLabel(v.id, v.name, true)
-			width = text.Width(label, 4) + 2
-		}
-		if x+width > limit {
-			continue
-		}
-		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
+		x += a.drawButton(x, r.Y, v.label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
 		newTermLabel := a.actionLabel("terminal.new", "New", true)
@@ -1235,6 +1249,7 @@ func (a *App) drawPanel() {
 			if a.cfg.CompactUI && !tab.exited {
 				shownText = abbreviateTerminalName(displayText, compactTerminalNameMaxWidth)
 			}
+			showsFullName := !tab.exited && shownText == fullName
 			label := fmt.Sprintf("%d · %s%s ▾", tab.id, shownText, alert)
 			if text.Width(label, 4)+2 > right-x {
 				maxName := right - x - text.Width(fmt.Sprintf("%d · %s ▾", tab.id, alert), 4) - 2
@@ -1244,8 +1259,10 @@ func (a *App) drawPanel() {
 					} else {
 						shownText = abbreviateTerminalName(displayText, maxName)
 					}
+					showsFullName = !tab.exited && shownText == fullName
 					label = fmt.Sprintf("%d · %s%s ▾", tab.id, shownText, alert)
 				} else {
+					showsFullName = false
 					label = fmt.Sprintf("%d%s▾", tab.id, alert)
 					if text.Width(label, 4)+2 > right-x {
 						label = fitLabel(fmt.Sprint(tab.id), right-x-2)
@@ -1253,7 +1270,7 @@ func (a *App) drawPanel() {
 				}
 			}
 			switchHint := "Switch terminal session"
-			if fullName != "" && shownText != fullName {
+			if fullName != "" && !showsFullName {
 				switchHint = fmt.Sprintf("Terminal %d: %s · switch session", tab.id, fullName)
 			}
 			a.drawButton(x, r.Y, label, "terminal.switch", switchHint, a.terminalMenu != nil)

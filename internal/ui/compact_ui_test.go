@@ -311,3 +311,96 @@ func TestCompactUINoButtonOverlapsAcrossSizesAndDocks(t *testing.T) {
 	// Verify keyboard navigation still opens Settings and finds Compact UI cleanly.
 	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
 }
+
+func TestCompactUINarrowRightDockPrioritizesActivePanelTabAndShortNameHint(t *testing.T) {
+	a, mt := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.cfg.ActivityIcons = "ascii"
+	mt.SetSize(vt.Coord{X: 140, Y: 32})
+	a.screen.Sync()
+	a.showTerminal()
+	a.newTerminal()
+	a.terminalActive.customName = "dev"
+	a.panelDock = "right"
+
+	// Across 36..42 column right docks with two sessions in ASCII mode:
+	// - The active Terminal tab must never be dropped in favor of Problems.
+	// - When the session switcher degrades to an ID-only badge (e.g. "2▾"),
+	//   its hover hint must still include the full short session name ("dev").
+	sawDegradedNumberOnly := false
+	for pw := 36; pw <= 42; pw++ {
+		a.panelWidth = pw
+		a.draw()
+		panelRow := a.panelHeaderRect.Y
+		if _, _, ok := readButtonText(a, "view.showTerminal", panelRow); !ok {
+			t.Fatalf("width=%d active Terminal tab dropped on Terminal panel", pw)
+		}
+		if _, _, ok := readButtonText(a, "terminal.new", panelRow); !ok {
+			t.Fatalf("width=%d missing terminal.new button", pw)
+		}
+		btn, label, ok := readButtonText(a, "terminal.switch", panelRow)
+		if !ok {
+			t.Fatalf("width=%d missing terminal.switch button", pw)
+		}
+		if !strings.Contains(label, "dev") {
+			sawDegradedNumberOnly = true
+			if !strings.Contains(btn.Hint, "dev") {
+				t.Fatalf("width=%d degraded session button %q missing full name in hover hint: %q", pw, label, btn.Hint)
+			}
+		}
+	}
+	if !sawDegradedNumberOnly {
+		t.Fatal("expected at least one 36..42 width to exercise the ID-only session switcher branch")
+	}
+
+	// Switching to Problems in the same narrow dock prioritizes the Problems tab.
+	a.panel = "Problems"
+	a.panelWidth = 38
+	a.draw()
+	if _, _, ok := readButtonText(a, "view.problems", a.panelHeaderRect.Y); !ok {
+		t.Fatal("active Problems tab dropped in narrow right dock")
+	}
+}
+
+func TestCompactUIKeysOffKeepsTextLabelWhen56ColRightDockFits(t *testing.T) {
+	a, mt := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.cfg.ActivityIcons = "ascii"
+	mt.SetSize(vt.Coord{X: 140, Y: 32})
+	a.screen.Sync()
+	a.showTerminal()
+	a.panelDock = "right"
+	a.panelWidth = 56
+	a.draw()
+
+	// Resting state in Compact UI stays icon-only.
+	_, restingText, ok := readButtonText(a, "terminal.toggleShortcuts", a.panelHeaderRect.Y)
+	if !ok {
+		t.Fatal("missing resting terminal.toggleShortcuts button at 56 cols")
+	}
+	if strings.Contains(restingText, "Keys") {
+		t.Fatalf("expected compact icon for resting Keys at 56 cols, got %q", restingText)
+	}
+
+	// Disabling shortcuts keeps the explicit "Keys Off" text label whenever the available width fits.
+	a.terminalActive.shortcutsDisabled = true
+	a.draw()
+	_, offText, ok := readButtonText(a, "terminal.toggleShortcuts", a.panelHeaderRect.Y)
+	if !ok {
+		t.Fatal("missing Keys Off button at 56 cols")
+	}
+	if !strings.Contains(offText, "Keys Off") {
+		t.Fatalf("expected Keys Off text label at 56-col ASCII right dock, got %q", offText)
+	}
+
+	// In very tight docks (31 cols), Keys Off still falls back gracefully to its icon without overlap.
+	a.panelWidth = 31
+	a.draw()
+	_, narrowOffText, ok := readButtonText(a, "terminal.toggleShortcuts", a.panelHeaderRect.Y)
+	if !ok {
+		t.Fatal("missing fallback Keys Off icon button at 31 cols")
+	}
+	if strings.Contains(narrowOffText, "Keys Off") {
+		t.Fatalf("expected compact fallback icon at 31 cols, got %q", narrowOffText)
+	}
+}
