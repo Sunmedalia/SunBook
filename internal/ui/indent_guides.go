@@ -211,6 +211,18 @@ func (a *App) activeIndentScope(group int) indentScope {
 	return computeActiveIndentScope(v.Doc.Buffer, row, a.indentTabSize())
 }
 
+func (a *App) activeIndentScopeForPane(p *pane, isActivePane, multiEditor bool) indentScope {
+	if p == nil || p.Kind != paneEditor {
+		return indentScope{col: -1}
+	}
+	v := p.activeView()
+	if v == nil || (multiEditor && !isActivePane) {
+		return indentScope{col: -1}
+	}
+	row, _ := v.Doc.Buffer.Position(v.Head())
+	return computeActiveIndentScope(v.Doc.Buffer, row, a.indentTabSize())
+}
+
 func (a *App) indentGuideStyle(cellStyle tcell.Style, active bool) tcell.Style {
 	if a.usesTerminalPalette() {
 		if active {
@@ -243,14 +255,18 @@ func (a *App) drawBlankIndentGuides(b *text.Buffer, row, y, rX, gutter, left, te
 }
 
 func (a *App) lineNumberStyle(group int, isCurrent bool, lineStyle tcell.Style) tcell.Style {
+	return a.lineNumberStyleForPane(group == a.active, a.split, isCurrent, lineStyle)
+}
+
+func (a *App) lineNumberStyleForPane(isActivePane, multiEditor, isCurrent bool, lineStyle tcell.Style) tcell.Style {
 	font := a.fontDisplay()
-	if a.split && group != a.active {
+	if multiEditor && !isActivePane {
 		if a.usesTerminalPalette() {
 			return a.base.Foreground(a.colors.disabled).Dim(true)
 		}
 		return styleLineNumber(a.base.Foreground(a.colors.disabled), false, font)
 	}
-	if isCurrent && group == a.active {
+	if isCurrent && isActivePane {
 		return styleLineNumber(lineStyle.Foreground(a.accent.GetForeground()), true, font)
 	}
 	return styleLineNumber(a.muted, false, font)

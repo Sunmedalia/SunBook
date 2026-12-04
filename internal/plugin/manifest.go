@@ -145,9 +145,9 @@ type Manifest struct {
 	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
 }
 
-func (m Manifest) IsWasm() bool              { return m.Runtime == "wasm" }
-func (m Manifest) IsDeclarative() bool       { return m.Runtime == "declarative" }
-func (m Manifest) HasLanguageServers() bool  { return len(m.LanguageServers) > 0 }
+func (m Manifest) IsWasm() bool             { return m.Runtime == "wasm" }
+func (m Manifest) IsDeclarative() bool      { return m.Runtime == "declarative" }
+func (m Manifest) HasLanguageServers() bool { return len(m.LanguageServers) > 0 }
 
 func (m Manifest) IsInlineCompletionCommand(command string) bool {
 	return command != "" && m.InlineCompletion != nil && m.InlineCompletion.Command == command

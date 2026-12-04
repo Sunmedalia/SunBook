@@ -179,11 +179,14 @@ func (c *gitComparison) highlightWithFont(base tcell.Style, syntax string, font 
 func (a *App) comparing() bool { return a.comparison != nil && a.comparison.Active }
 func (a *App) drawComparison() {
 	c := a.comparison
-	r := a.rects[0]
-	width := a.editorArea.W
+	area := a.editorArea
+	width := area.W
+	headerY := area.Y + 1
+	bodyY := area.Y + 2
+	bodyH := max(0, area.H-2)
 	left := max(1, min(width-2, int(float64(width)*c.Ratio)))
-	c.Rects = [2]rect{{r.X, 3, left, r.H}, {r.X + left + 1, 3, max(0, width-left-1), r.H}}
-	c.Top = max(0, min(c.Top, max(0, len(c.Rows)-max(1, r.H))))
+	c.Rects = [2]rect{{area.X, bodyY, left, bodyH}, {area.X + left + 1, bodyY, max(0, width-left-1), bodyH}}
+	c.Top = max(0, min(c.Top, max(0, len(c.Rows)-max(1, bodyH))))
 	for pane, pr := range c.Rects {
 		contentWidth := pr.W
 		if len(c.Rows) > pr.H && pr.W > 1 {
@@ -197,8 +200,8 @@ func (a *App) drawComparison() {
 		if pane == c.Pane {
 			header = header.Foreground(a.accent.GetForeground())
 		}
-		a.fill(rect{pr.X, 2, pr.W, 1}, a.chrome)
-		a.put(pr.X+1, 2, pr.W-2, fitLabel(label+" · "+c.Pair.Path, pr.W-2), header)
+		a.fill(rect{pr.X, headerY, pr.W, 1}, a.chrome)
+		a.put(pr.X+1, headerY, pr.W-2, fitLabel(label+" · "+c.Pair.Path, pr.W-2), header)
 		gutter := len(strconv.Itoa(max(c.OldLines, c.NewLines))) + 2
 		gutter = min(gutter, max(1, pr.W/3))
 		for y, index := pr.Y, c.Top; y < pr.Y+pr.H && index < len(c.Rows); y, index = y+1, index+1 {
@@ -239,7 +242,7 @@ func (a *App) drawComparison() {
 		}
 		a.drawContentScrollbar(pr, &c.Top, len(c.Rows), "diff", pane)
 	}
-	for y := 2; y < r.Y+r.H; y++ {
+	for y := headerY; y < bodyY+bodyH; y++ {
 		a.put(c.Rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
 	}
 }
@@ -380,8 +383,9 @@ func (a *App) comparisonMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) bo
 		return false
 	}
 	c := a.comparison
+	headerY := a.editorArea.Y + 1
 	for pane, r := range c.Rects {
-		if !r.contains(x, y) && !(y == 2 && x >= r.X && x < r.X+r.W) {
+		if !r.contains(x, y) && !(y == headerY && x >= r.X && x < r.X+r.W) {
 			continue
 		}
 		if fresh {

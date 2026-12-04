@@ -49,7 +49,7 @@ func (s Setting) Validate(value any) (any, error) {
 			return invalid()
 		}
 		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < float64(s.Minimum) || n > float64(s.Maximum) {
-			return invalid()
+			return nil, fmt.Errorf("invalid value for %s (expected integer %d–%d)", s.Title, s.Minimum, s.Maximum)
 		}
 		return int(n), nil
 	case "boolean":

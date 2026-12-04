@@ -498,8 +498,12 @@ func (a *App) deliverToTerminal(tab *terminalTab, info terminal.Inspection, payl
 	a.selectTerminal(tab)
 	a.termOffset = 0
 	a.layout()
-	if a.panelRect.W > 0 && a.panelRect.H > 0 {
-		_ = tab.session.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
+	r := a.panelRect
+	if owner := a.paneForTerminalTab(tab); owner != nil && owner.BodyRect.W > 0 && owner.BodyRect.H > 0 {
+		r = owner.BodyRect
+	}
+	if r.W > 0 && r.H > 0 {
+		_ = tab.session.Resize(max(1, r.W), max(1, r.H))
 	}
 	if !act.Focus {
 		a.focus = originFocus

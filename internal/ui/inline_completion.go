@@ -20,7 +20,51 @@ import (
 const (
 	inlineCompletionPollInterval = 150 * time.Millisecond
 	inlineCompletionMaxWait      = 12 * time.Second
+	inlineCompletionMaxWaitLimit = 62 * time.Second
 )
+
+// inlineCompletionWaitBudget returns the host polling budget for a single
+// inline completion request. By convention (documented in docs/plugins.md), if
+// the provider's manifest explicitly declares an integer "timeout-seconds"
+// setting, the host aligns its wait budget to (timeout-seconds + 2s), clamped
+// to [12s, 62s]. Plugins that do not declare that setting always use 12s.
+func inlineCompletionWaitBudget(manifest plugin.Manifest, settings map[string]any) time.Duration {
+	var field *plugin.Setting
+	for i := range manifest.Settings {
+		if manifest.Settings[i].ID == "timeout-seconds" && manifest.Settings[i].Type == "integer" {
+			field = &manifest.Settings[i]
+			break
+		}
+	}
+	if field == nil {
+		return inlineCompletionMaxWait
+	}
+	raw := field.Default
+	if settings != nil {
+		if v, ok := settings[field.ID]; ok {
+			raw = v
+		}
+	}
+	checked, err := field.Validate(raw)
+	if err != nil {
+		checked, err = field.Validate(field.Default)
+		if err != nil {
+			return inlineCompletionMaxWait
+		}
+	}
+	sec, ok := checked.(int)
+	if !ok || sec <= 0 {
+		return inlineCompletionMaxWait
+	}
+	budget := time.Duration(sec)*time.Second + 2*time.Second
+	if budget < inlineCompletionMaxWait {
+		return inlineCompletionMaxWait
+	}
+	if budget > inlineCompletionMaxWaitLimit {
+		return inlineCompletionMaxWaitLimit
+	}
+	return budget
+}
 
 var defaultInlineCompletionExcludes = []string{
 	".env",
@@ -71,15 +115,16 @@ func (s *inlineCompletionState) currentText() string {
 }
 
 type inlineCompletionPending struct {
-	PluginID  string
-	Command   string
-	Doc       *editor.Document
-	Version   int
-	Head      int
-	RequestID uint64
-	Context   plugin.InlineCompletionContext
-	StartedAt time.Time
-	Manual    bool
+	PluginID   string
+	Command    string
+	Doc        *editor.Document
+	Version    int
+	Head       int
+	RequestID  uint64
+	Context    plugin.InlineCompletionContext
+	StartedAt  time.Time
+	WaitBudget time.Duration
+	Manual     bool
 }
 
 func (a *App) inlineCompletionActive() bool {
@@ -97,14 +142,29 @@ func (a *App) inlineCompletionActive() bool {
 	return s.currentText() != ""
 }
 
+func (a *App) inlineCompletionPendingActive() bool {
+	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.isActiveDocReadOnly() {
+		return false
+	}
+	p := a.inlineCompletionPending
+	v := a.view()
+	if p == nil || v == nil || v.Doc != p.Doc || v.Doc.Buffer.Version != p.Version {
+		return false
+	}
+	return len(v.Selections) == 1 && v.Selections[0].Empty() && v.Head() == p.Head
+}
+
 func (a *App) clearInlineCompletion() {
-	changed := a.inlineCompletion != nil
+	changed := a.inlineCompletion != nil || a.inlineCompletionPending != nil
 	a.inlineCompletion = nil
 	a.inlineCompletionDue = zeroTime
 	a.inlineCompletionPollDue = zeroTime
 	a.inlineCompletionPending = nil
 	a.inlineCompletionInFlight = false
 	a.ghostVirtual = [2]ghostVirtualSpan{}
+	for _, p := range a.editorPanes() {
+		p.GhostVirtual = ghostVirtualSpan{}
+	}
 	if changed {
 		a.invalidate()
 	}
@@ -305,19 +365,21 @@ func (a *App) triggerInlineCompletion(manual bool) {
 	icCfg := provider.Entry.Manifest.InlineCompletion
 	ctxPayload := buildInlineCompletionContext(d, head, icCfg, triggerKind, reqID)
 	pending := &inlineCompletionPending{
-		PluginID:  provider.Entry.Manifest.ID,
-		Command:   icCfg.Command,
-		Doc:       d,
-		Version:   version,
-		Head:      head,
-		RequestID: reqID,
-		Context:   ctxPayload,
-		StartedAt: time.Now(),
-		Manual:    manual,
+		PluginID:   provider.Entry.Manifest.ID,
+		Command:    icCfg.Command,
+		Doc:        d,
+		Version:    version,
+		Head:       head,
+		RequestID:  reqID,
+		Context:    ctxPayload,
+		StartedAt:  time.Now(),
+		WaitBudget: inlineCompletionWaitBudget(provider.Entry.Manifest, a.cfg.PluginSettings[provider.Entry.Manifest.ID]),
+		Manual:     manual,
 	}
 	a.inlineCompletionDue = zeroTime
 	a.inlineCompletionPollDue = zeroTime
 	a.inlineCompletionPending = pending
+	a.invalidate()
 	a.dispatchInlineCompletionPoll(pending)
 }
 
@@ -325,12 +387,17 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 	if pending == nil || a.plugins == nil || a.inlineCompletionInFlight {
 		return
 	}
-	if time.Since(pending.StartedAt) > inlineCompletionMaxWait {
+	waitBudget := pending.WaitBudget
+	if waitBudget <= 0 {
+		waitBudget = inlineCompletionMaxWait
+	}
+	if time.Since(pending.StartedAt) > waitBudget {
 		if pending.Manual {
 			a.notify("Inline completion timed out")
 		}
 		a.inlineCompletionPending = nil
 		a.inlineCompletionPollDue = zeroTime
+		a.invalidate()
 		return
 	}
 	settings := a.cfg.PluginSettings[pending.PluginID]
@@ -351,6 +418,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 			if v == nil || v.Doc != cur.Doc || v.Doc.Buffer.Version != cur.Version || v.Head() != cur.Head || a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
 				a.inlineCompletionPending = nil
 				a.inlineCompletionPollDue = zeroTime
+				a.invalidate()
 				return
 			}
 			if errors.Is(err, plugin.ErrPluginBusy) {
@@ -360,6 +428,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 			if err != nil {
 				a.inlineCompletionPending = nil
 				a.inlineCompletionPollDue = zeroTime
+				a.invalidate()
 				if cur.Manual {
 					a.notify("Inline completion: " + err.Error())
 				}
@@ -372,6 +441,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 			a.inlineCompletionPending = nil
 			a.inlineCompletionPollDue = zeroTime
 			if res.InlineCompletion == nil || len(res.InlineCompletion.Items) == 0 {
+				a.invalidate()
 				if cur.Manual {
 					a.notify("No inline completion suggested")
 				}
@@ -384,6 +454,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 				}
 			}
 			if len(items) == 0 {
+				a.invalidate()
 				if cur.Manual {
 					a.notify("No inline completion suggested")
 				}
@@ -654,6 +725,17 @@ func (a *App) activeGhostLinesFor(group int) ([]string, bool) {
 	return strings.Split(txt, "\n"), true
 }
 
+func (a *App) activeGhostLinesForPane(p *pane) ([]string, bool) {
+	if p == nil || p.ID != a.activeEditorID || !a.inlineCompletionActive() {
+		return nil, false
+	}
+	txt := a.inlineCompletion.currentText()
+	if txt == "" {
+		return nil, false
+	}
+	return strings.Split(txt, "\n"), true
+}
+
 func (a *App) inlineGhostStyle(base tcell.Style) tcell.Style {
 	fg := a.colors.muted
 	if !a.usesTerminalPalette() {
@@ -663,13 +745,16 @@ func (a *App) inlineGhostStyle(base tcell.Style) tcell.Style {
 }
 
 func (a *App) inlineCompletionStatusHint() string {
-	if !a.inlineCompletionActive() {
-		return ""
+	if a.inlineCompletionActive() {
+		if len(a.inlineCompletion.Items) > 1 {
+			return fmt.Sprintf("Ghost %d/%d · Tab accept · Ctrl+→ word · Alt+N/P · Esc", a.inlineCompletion.Index+1, len(a.inlineCompletion.Items))
+		}
+		return "Tab accept · Ctrl+→ word · Esc"
 	}
-	if len(a.inlineCompletion.Items) > 1 {
-		return fmt.Sprintf("Ghost %d/%d · Tab accept · Ctrl+→ word · Alt+N/P · Esc", a.inlineCompletion.Index+1, len(a.inlineCompletion.Items))
+	if a.inlineCompletionPendingActive() {
+		return "Completing…"
 	}
-	return "Tab accept · Ctrl+→ word · Esc"
+	return ""
 }
 
 func (a *App) toggleAutoTriggerCompletion() {

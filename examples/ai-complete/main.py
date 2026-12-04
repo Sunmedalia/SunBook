@@ -9,6 +9,8 @@ import hashlib
 import http.client
 import inspect
 import json
+import posixpath
+import re
 import socket
 import ssl
 import threading
@@ -17,6 +19,7 @@ import unicodedata
 import urllib.parse
 
 from sunbook_plugin import (
+    MAX_INLINE_COMPLETION_ITEMS,
     MAX_INLINE_COMPLETION_LINES,
     MAX_INLINE_COMPLETION_TEXT,
     Plugin,
@@ -25,6 +28,24 @@ from sunbook_plugin import (
 
 MAX_RESPONSE = 512 * 1024
 CACHE_LIMIT = 32
+MIN_MAX_TOKENS = 16
+MAX_MAX_TOKENS = 4096
+MIN_TIMEOUT_SEC = 2
+MAX_TIMEOUT_SEC = 60
+
+LEAKED_FIM_TOKENS = (
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|endoftext|>",
+    "<|eot_id|>",
+    "<|file_sep|>",
+    "<|EOT|>",
+)
+
+MARKUP_LANGUAGES = frozenset({"html", "xml", "svg", "jsx", "tsx", "vue", "svelte"})
+
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 
 
 class _RequestCancelled(Exception):
@@ -70,12 +91,21 @@ class CancelToken:
                 pass
 
 
+def resolve_api_mode(mode, endpoint):
+    if mode in ("fim", "chat"):
+        return mode
+    path = urllib.parse.urlsplit(endpoint).path.rstrip("/").lower()
+    if path.endswith("/chat/completions") or path.endswith("/api/chat"):
+        return "chat"
+    return "fim"
+
+
 def parse_settings(values=None):
     try:
         values = values or {}
         cfg = {
             "endpoint": values.get("endpoint", "http://127.0.0.1:11434/v1/completions"),
-            "apiMode": str(values.get("api-mode", "fim")).strip().lower() or "fim",
+            "apiMode": str(values.get("api-mode", "auto")).strip().lower() or "auto",
             "model": values.get("model", "qwen2.5-coder:1.5b"),
             "apiKey": values.get("api-key", ""),
             "maxTokens": values.get("max-tokens", 128),
@@ -96,16 +126,20 @@ def parse_settings(values=None):
             raise PluginError("API Endpoint must be an HTTP(S) URL without credentials, query or fragment.")
         if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise PluginError("API Endpoint: remote services must use HTTPS.")
-        if cfg["apiMode"] not in ("fim", "chat"):
-            raise PluginError("API Mode must be 'fim' or 'chat'.")
+        if cfg["apiMode"] not in ("auto", "fim", "chat"):
+            raise PluginError("API Mode must be 'auto', 'fim', or 'chat'.")
         if not isinstance(cfg["model"], str) or not cfg["model"].strip() or len(cfg["model"]) > 200:
             raise PluginError("Model must be a non-empty string up to 200 characters.")
         key = cfg["apiKey"]
         if not isinstance(key, str) or len(key) > 4096 or any(ord(c) < 32 or ord(c) > 126 for c in key):
             raise PluginError("API Key must contain printable ASCII characters without line breaks.")
-        for name, lo, hi in (("maxTokens", 16, 512), ("timeoutSeconds", 2, 30)):
+        for name, lo, hi in (
+            ("maxTokens", MIN_MAX_TOKENS, MAX_MAX_TOKENS),
+            ("timeoutSeconds", MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC),
+        ):
             if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
                 raise PluginError(f"{name}: expected integer between {lo} and {hi}.")
+        cfg["resolvedMode"] = resolve_api_mode(cfg["apiMode"], cfg["endpoint"])
         return cfg
     except PluginError:
         raise
@@ -113,16 +147,147 @@ def parse_settings(values=None):
         raise PluginError("Check Plugins -> AI Complete -> Configure.") from None
 
 
-def sanitize_completion_text(text, suffix=""):
+def _is_markup_language(language):
+    return (language or "").strip().lower() in MARKUP_LANGUAGES
+
+
+def _strip_think_blocks(text, language=""):
+    # Only strip reasoning blocks at the start of the completion so legitimate
+    # <think> / </think> tags inside HTML, XML, JSX, or code literals survive.
+    while True:
+        trimmed = text.lstrip(" \t\n")
+        if not trimmed[:7].lower() == "<think>":
+            break
+        rest = trimmed[7:]
+        m_close = _THINK_CLOSE_RE.search(rest)
+        if not m_close:
+            if not rest.strip():
+                return text
+            if _is_markup_language(language) and "<" in rest:
+                return text
+            return ""
+        after = rest[m_close.end() :].lstrip("\n")
+        if not after.strip():
+            if _is_markup_language(language):
+                return text
+            return ""
+        text = after
+    trimmed = text.lstrip(" \t\n")
+    if trimmed[:8].lower() == "</think>":
+        after = trimmed[8:].lstrip("\n")
+        if after.strip():
+            return after
+    return text
+
+
+def _strip_markdown_fences(text):
+    # Strip markdown code fences if a chat model wrapped the completion.
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return text
+    lines = stripped.split("\n")
+    if len(lines) == 1:
+        if stripped.endswith("```") and len(stripped) >= 6:
+            return stripped[3:-3].strip()
+        return ""
+    if lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1])
+    # Handle truncated fences where max_tokens cut off the closing ```.
+    return "\n".join(lines[1:])
+
+
+def _trim_leading_prefix_overlap(text, prefix, allow_partial_ident=False):
+    if not text or not prefix:
+        return text
+    cur_line = prefix.rsplit("\n", 1)[-1]
+    trimmed_cur = cur_line.lstrip(" \t")
+    if len(trimmed_cur) < 2:
+        return text
+    if text.startswith(cur_line):
+        return text[len(cur_line) :]
+    if text.startswith(trimmed_cur):
+        return text[len(trimmed_cur) :]
+    if not allow_partial_ident:
+        return text
+    i = len(cur_line)
+    while i > 0 and (cur_line[i - 1].isascii() and (cur_line[i - 1].isalnum() or cur_line[i - 1] == "_")):
+        i -= 1
+    ident = cur_line[i:]
+    if len(ident) >= 3 and text.startswith(ident) and len(text) > len(ident):
+        return text[len(ident) :]
+    return text
+
+
+def _excess_closing(text, opener, closer):
+    return text.count(closer) - text.count(opener)
+
+
+def _is_balanced_closer(ch, text):
+    if ch == ")":
+        return _excess_closing(text, "(", ")") <= 0
+    if ch == "]":
+        return _excess_closing(text, "[", "]") <= 0
+    if ch == "}":
+        return _excess_closing(text, "{", "}") <= 0
+    return False
+
+
+def _trim_trailing_suffix_overlap(text, suffix):
+    if not text or not suffix:
+        return text
+    if "\n" in suffix:
+        first_suffix, rest_suffix = suffix.split("\n", 1)
+        has_suffix_nl = True
+    else:
+        first_suffix, rest_suffix = suffix, ""
+        has_suffix_nl = False
+
+    if first_suffix:
+        max_len = min(len(text), len(first_suffix))
+        for k in range(max_len, 0, -1):
+            ov = first_suffix[:k]
+            if not text.endswith(ov):
+                continue
+            if k == 1 and ov != first_suffix and ov not in ")]};,\"'`":
+                continue
+            if _is_balanced_closer(ov[0], text):
+                continue
+            text = text[:-k]
+            break
+
+    if has_suffix_nl and "\n" in text:
+        text_lines = text.split("\n")
+        suffix_lines = rest_suffix.split("\n")
+        max_overlap = min(len(text_lines) - 1, len(suffix_lines))
+        for m in range(max_overlap, 0, -1):
+            tail = text_lines[-m:]
+            if tail != suffix_lines[:m] or not any(line.strip() for line in tail):
+                continue
+            tail_joined = "\n".join(tail)
+            safe = True
+            for opener, closer in (("(", ")"), ("[", "]"), ("{", "}")):
+                tail_closers = tail_joined.count(closer)
+                tail_openers = tail_joined.count(opener)
+                if tail_closers > tail_openers and _excess_closing(text, opener, closer) < (tail_closers - tail_openers):
+                    safe = False
+                    break
+            if not safe:
+                continue
+            text = "\n".join(text_lines[:-m])
+            break
+    return text
+
+
+def sanitize_completion_text(text, prefix="", suffix="", mode="chat", language="", cursor_marker=""):
     if not isinstance(text, str):
         return ""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Strip markdown code fences if a chat model wrapped the completion.
-    stripped = text.strip()
-    if stripped.startswith("```") and stripped.endswith("```"):
-        lines = stripped.split("\n")
-        if len(lines) >= 2:
-            text = "\n".join(lines[1:-1])
+    text = _strip_think_blocks(text, language=language)
+    for tok in LEAKED_FIM_TOKENS:
+        text = text.replace(tok, "")
+    if cursor_marker:
+        text = text.replace(cursor_marker, "")
+    text = _strip_markdown_fences(text)
     # Remove disallowed control/format characters (keep \n and \t).
     cleaned = []
     for ch in text:
@@ -135,22 +300,52 @@ def sanitize_completion_text(text, suffix=""):
             continue
         cleaned.append(ch)
     text = "".join(cleaned)
+    text = _trim_leading_prefix_overlap(text, prefix, allow_partial_ident=(mode == "chat"))
     # Trim trailing whitespace-only lines and cap line count.
     lines = text.split("\n")
     if len(lines) > MAX_INLINE_COMPLETION_LINES:
         lines = lines[:MAX_INLINE_COMPLETION_LINES]
+    while lines and not lines[-1].strip():
+        lines.pop()
     text = "\n".join(lines)
-    # Avoid duplicating immediate suffix on the same line (e.g. closing ')' or ';').
-    if suffix:
-        first_suffix = suffix.split("\n", 1)[0]
-        if first_suffix and text.endswith(first_suffix) and len(text) > len(first_suffix):
-            text = text[: -len(first_suffix)]
+    # Avoid duplicating immediate suffix on the same line (e.g. closing ')' or ';')
+    # or redundant closing lines that already follow the cursor.
+    text = _trim_trailing_suffix_overlap(text, suffix)
     if not text.strip():
         return ""
     encoded = text.encode("utf-8")
     if len(encoded) > MAX_INLINE_COMPLETION_TEXT:
         text = encoded[:MAX_INLINE_COMPLETION_TEXT].decode("utf-8", "ignore")
     return text
+
+
+def _extract_error_detail(raw, api_key=""):
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    msg = ""
+    err = parsed.get("error")
+    if isinstance(err, str):
+        msg = err
+    elif isinstance(err, dict) and isinstance(err.get("message"), str):
+        msg = err["message"]
+    if not msg:
+        for field in ("message", "detail"):
+            val = parsed.get(field)
+            if isinstance(val, str) and val:
+                msg = val
+                break
+    if not msg:
+        return ""
+    if api_key:
+        msg = msg.replace(api_key, "[redacted]")
+    msg = " ".join(ch for ch in "".join(" " if unicodedata.category(c) == "Cc" else c for c in msg).split())
+    if len(msg) > 160:
+        msg = msg[:160] + "…"
+    return msg
 
 
 def _shutdown_socket(sock):
@@ -279,7 +474,15 @@ def post_json(cfg, payload, cancel_token=None):
             404: "Endpoint or model not found; check API Endpoint and Model.",
             429: "Rate limit or quota exceeded; retry later.",
         }
-        raise PluginError(f"HTTP {status}: {hints.get(status, 'AI service error.')}")
+        hint = hints.get(status, "AI service error.")
+        if status in (400, 404) and cfg.get("apiMode") == "fim":
+            lower_path = path.rstrip("/").lower()
+            if lower_path.endswith("/chat/completions") or lower_path.endswith("/api/chat"):
+                hint += " Endpoint looks like a chat API; set api-mode to 'auto' or 'chat'."
+        detail = _extract_error_detail(raw, cfg.get("apiKey", ""))
+        if detail:
+            raise PluginError(f"HTTP {status}: {hint} ({detail})")
+        raise PluginError(f"HTTP {status}: {hint}")
     if len(raw) > MAX_RESPONSE:
         raise PluginError("AI response exceeds 512 KiB.")
     try:
@@ -288,62 +491,163 @@ def post_json(cfg, payload, cancel_token=None):
         raise PluginError("AI service returned an invalid JSON response.") from None
 
 
+def _safe_base_name(path_value):
+    if not isinstance(path_value, str) or not path_value:
+        return ""
+    base = posixpath.basename(path_value.replace("\\", "/"))
+    if not base or base in (".", "/") or len(base) > 120:
+        return ""
+    if any(unicodedata.category(c) == "Cc" for c in base):
+        return ""
+    return base
+
+
+def _has_non_empty(mapping, *keys):
+    if not isinstance(mapping, dict):
+        return False
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def _extract_choices(data, mode, is_ollama_generate):
+    raw_texts = []
+    reasoning_exhausted = False
+    if mode == "fim" and is_ollama_generate:
+        resp = data.get("response", "")
+        if isinstance(resp, str) and resp:
+            raw_texts.append(resp)
+        elif _has_non_empty(data, "thinking", "reasoning"):
+            if data.get("done_reason") == "length":
+                reasoning_exhausted = True
+        return raw_texts, reasoning_exhausted
+
+    if mode == "fim":
+        for choice in data.get("choices") or []:
+            if isinstance(choice, dict):
+                txt = choice.get("text", "")
+                if isinstance(txt, str) and txt:
+                    raw_texts.append(txt)
+        return raw_texts, False
+
+    choices = data.get("choices") or []
+    if choices:
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            msg = choice.get("message")
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, str) and content.strip():
+                raw_texts.append(content)
+            elif _has_non_empty(msg, "reasoning_content", "reasoning", "thinking"):
+                if choice.get("finish_reason") == "length":
+                    reasoning_exhausted = True
+        return raw_texts, reasoning_exhausted
+
+    msg = data.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content", "")
+        if isinstance(content, str) and content.strip():
+            raw_texts.append(content)
+        elif _has_non_empty(msg, "thinking", "reasoning_content", "reasoning"):
+            if data.get("done_reason") == "length":
+                reasoning_exhausted = True
+    return raw_texts, reasoning_exhausted
+
+
 def request_inline_completion(cfg, ctx, cancel_token=None):
     prefix = ctx.get("prefix", "")
     suffix = ctx.get("suffix", "")
     language = ctx.get("language", "") or "code"
-    if cfg["apiMode"] == "fim":
-        path = urllib.parse.urlsplit(cfg["endpoint"]).path.rstrip("/")
-        if path.endswith("/api/generate"):
+    resolved_mode = cfg.get("resolvedMode") or resolve_api_mode(cfg.get("apiMode", "auto"), cfg["endpoint"])
+    url_path = urllib.parse.urlsplit(cfg["endpoint"]).path.rstrip("/").lower()
+    is_ollama_generate = url_path.endswith("/api/generate")
+    is_ollama_chat = url_path.endswith("/api/chat")
+
+    cursor_marker = ""
+    if resolved_mode == "fim":
+        if is_ollama_generate:
             payload = {
                 "model": cfg["model"],
                 "prompt": prefix,
-                "suffix": suffix,
                 "stream": False,
                 "options": {"num_predict": cfg["maxTokens"], "temperature": 0.1},
             }
+            if suffix:
+                payload["suffix"] = suffix
             data = post_json(cfg, payload, cancel_token=cancel_token)
-            raw_text = data.get("response", "")
         else:
             payload = {
                 "model": cfg["model"],
                 "prompt": prefix,
-                "suffix": suffix,
                 "max_tokens": cfg["maxTokens"],
                 "temperature": 0.1,
                 "stream": False,
             }
+            if suffix:
+                payload["suffix"] = suffix
             data = post_json(cfg, payload, cancel_token=cancel_token)
-            choices = data.get("choices") or []
-            raw_text = choices[0].get("text", "") if choices and isinstance(choices[0], dict) else ""
     else:
+        cursor_marker = "<|CURSOR|>"
+        if cursor_marker in prefix or cursor_marker in suffix:
+            cursor_marker = "<|SUNBOOK_CURSOR|>"
+        base_name = _safe_base_name(ctx.get("path", ""))
+        file_hint = f" (file: {base_name})" if base_name else ""
         system = (
-            f"You are an inline code completion engine for {language}. "
-            "Output ONLY the exact code to insert at <CURSOR>, with no markdown fences, "
-            "no explanations, and no repetition of text already before or after <CURSOR>."
+            f"You are an inline code completion engine for {language}{file_hint}. "
+            f"Output ONLY the exact code to insert at {cursor_marker}. "
+            f"Do not repeat code already before or after {cursor_marker}. "
+            "Do not include markdown code fences, commentary, or explanations."
         )
-        user_msg = f"{prefix}<CURSOR>{suffix}"
-        payload = {
-            "model": cfg["model"],
-            "stream": False,
-            "temperature": 0.1,
-            "max_tokens": cfg["maxTokens"],
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_msg},
-            ],
-        }
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": f"{prefix}{cursor_marker}{suffix}"},
+        ]
+        if is_ollama_chat:
+            payload = {
+                "model": cfg["model"],
+                "stream": False,
+                "messages": messages,
+                "options": {"num_predict": cfg["maxTokens"], "temperature": 0.1},
+            }
+        else:
+            payload = {
+                "model": cfg["model"],
+                "stream": False,
+                "temperature": 0.1,
+                "max_tokens": cfg["maxTokens"],
+                "messages": messages,
+            }
         data = post_json(cfg, payload, cancel_token=cancel_token)
-        choices = data.get("choices") or []
-        raw_text = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message")
-            if isinstance(msg, dict):
-                raw_text = msg.get("content", "")
-    cleaned = sanitize_completion_text(raw_text, suffix=suffix)
-    if not cleaned:
-        return []
-    return [{"text": cleaned}]
+
+    raw_texts, reasoning_exhausted = _extract_choices(data, resolved_mode, is_ollama_generate)
+    items = []
+    seen = set()
+    for raw in raw_texts:
+        cleaned = sanitize_completion_text(
+            raw,
+            prefix=prefix,
+            suffix=suffix,
+            mode=resolved_mode,
+            language=ctx.get("language", ""),
+            cursor_marker=cursor_marker,
+        )
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        items.append({"text": cleaned})
+        if len(items) >= MAX_INLINE_COMPLETION_ITEMS:
+            break
+    if not items and reasoning_exhausted:
+        raise PluginError(
+            "Model used all output tokens on reasoning before emitting code; "
+            "increase Maximum Output Tokens or use a non-reasoning/FIM model."
+        )
+    return items
 
 
 def _requester_accepts_cancel(requester):
@@ -359,6 +663,12 @@ def _requester_accepts_cancel(requester):
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     return len(positional) >= 3 or "cancel_token" in sig.parameters
+
+
+def _format_mode_display(cfg):
+    if cfg["apiMode"] == "auto":
+        return f"auto ({cfg['resolvedMode']})"
+    return cfg["apiMode"]
 
 
 class CompletionService:
@@ -378,20 +688,37 @@ class CompletionService:
         self.in_flight_cancel = None
         self.test_running = False
         self.test_result = None
+        self.test_result_key = ""
 
     def _cache_key(self, cfg, ctx):
         h = hashlib.sha256()
-        h.update(cfg["endpoint"].encode("utf-8"))
-        h.update(b"\0")
-        h.update(cfg["apiMode"].encode("utf-8"))
-        h.update(b"\0")
-        h.update(cfg["model"].encode("utf-8"))
-        h.update(b"\0")
-        h.update(ctx.get("language", "").encode("utf-8"))
-        h.update(b"\0")
-        h.update(ctx.get("prefix", "")[-1024:].encode("utf-8"))
-        h.update(b"\0")
-        h.update(ctx.get("suffix", "")[:256].encode("utf-8"))
+        for part in (
+            cfg["endpoint"],
+            cfg["resolvedMode"],
+            cfg["model"],
+            str(cfg["maxTokens"]),
+            ctx.get("language", ""),
+            _safe_base_name(ctx.get("path", "")),
+            ctx.get("prefix", "")[-1024:],
+            ctx.get("suffix", "")[:256],
+        ):
+            h.update(part.encode("utf-8"))
+            h.update(b"\0")
+        return h.hexdigest()
+
+    def _config_fingerprint(self, cfg):
+        h = hashlib.sha256()
+        for part in (
+            cfg["endpoint"],
+            cfg["apiMode"],
+            cfg["resolvedMode"],
+            cfg["model"],
+            cfg["apiKey"],
+            str(cfg["maxTokens"]),
+            str(cfg["timeoutSeconds"]),
+        ):
+            h.update(part.encode("utf-8"))
+            h.update(b"\0")
         return h.hexdigest()
 
     def _cache_get(self, key):
@@ -401,6 +728,8 @@ class CompletionService:
         return None
 
     def _cache_put(self, key, items):
+        if not items:
+            return
         self.cache[key] = list(items)
         self.cache.move_to_end(key)
         while len(self.cache) > CACHE_LIMIT:
@@ -446,7 +775,7 @@ class CompletionService:
             with self.lock:
                 self.in_flight_req_id = 0
                 self.in_flight_cancel = None
-                if not cancelled and err_msg is None:
+                if not cancelled and err_msg is None and items:
                     self._cache_put(key, items)
                 if not cancelled and self.active_req_id == req_id:
                     self.active_items = items
@@ -462,23 +791,13 @@ class CompletionService:
         cfg = parse_settings(plugin.settings)
         req_id = ctx.get("requestId", 0)
         key = self._cache_key(cfg, ctx)
+        manual_trigger = str(ctx.get("triggerKind", "")).lower() == "manual"
 
         stale_cancel = None
         start_worker = False
+        cached = None
         with self.lock:
-            cached = self._cache_get(key)
-            if cached is not None:
-                if req_id and req_id != self.active_req_id:
-                    self.active_req_id = req_id
-                    self.active_done = True
-                    self.active_items = list(cached)
-                    self.active_error = None
-                    self.pending_job = None
-                    if self.in_flight_cancel is not None and self.in_flight_req_id != req_id:
-                        stale_cancel = self.in_flight_cancel
-                else:
-                    return {"inlineCompletion": {"items": cached}}
-            elif req_id and req_id == self.active_req_id:
+            if req_id and req_id == self.active_req_id:
                 if not self.active_done:
                     return {"pending": True}
                 err = self.active_error
@@ -486,8 +805,18 @@ class CompletionService:
                 if err is not None:
                     raise PluginError(err)
                 return {"inlineCompletion": {"items": items}}
+            if not manual_trigger:
+                cached = self._cache_get(key)
+            if cached is not None:
+                if req_id:
+                    self.active_req_id = req_id
+                    self.active_done = True
+                    self.active_items = list(cached)
+                    self.active_error = None
+                    self.pending_job = None
+                    if self.in_flight_cancel is not None and self.in_flight_req_id != req_id:
+                        stale_cancel = self.in_flight_cancel
             else:
-                # Replace any queued job with the latest request and cancel stale in-flight I/O.
                 self.active_req_id = req_id
                 self.active_done = False
                 self.active_items = []
@@ -509,11 +838,16 @@ class CompletionService:
 
     def handle_test_connection(self, plugin):
         cfg = parse_settings(plugin.settings)
+        fp = self._config_fingerprint(cfg)
         with self.lock:
             if self.test_result is not None:
-                res = self.test_result
+                if self.test_result_key == fp:
+                    res = self.test_result
+                    self.test_result = None
+                    self.test_result_key = ""
+                    return res
                 self.test_result = None
-                return res
+                self.test_result_key = ""
             if self.test_running:
                 return {"pending": True, "body": f"Testing {cfg['endpoint']} ({cfg['model']})..."}
             self.test_running = True
@@ -523,7 +857,12 @@ class CompletionService:
         def worker():
             started = time.monotonic()
             try:
-                probe_ctx = {"language": "go", "prefix": "func add(a, b int) int {\n\treturn ", "suffix": "\n}"}
+                probe_ctx = {
+                    "path": "probe.go",
+                    "language": "go",
+                    "prefix": "func add(a, b int) int {\n\treturn ",
+                    "suffix": "\n}",
+                }
                 items = self._call_requester(cfg_copy, probe_ctx, CancelToken())
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 preview = items[0]["text"].splitlines()[0][:60] if items else "(empty suggestion)"
@@ -534,8 +873,9 @@ class CompletionService:
                     "body": (
                         f"Connection test passed\n"
                         f"Endpoint: {cfg_copy['endpoint']}\n"
-                        f"Mode: {cfg_copy['apiMode']}\n"
+                        f"Mode: {_format_mode_display(cfg_copy)}\n"
                         f"Model: {cfg_copy['model']}\n"
+                        f"Max Tokens: {cfg_copy['maxTokens']}\n"
                         f"Elapsed: {elapsed_ms} ms\n"
                         f"Sample: {preview}"
                     ),
@@ -547,11 +887,18 @@ class CompletionService:
                     msg = msg.replace(cfg_copy["apiKey"], "[redacted]")
                 res = {
                     "title": "Connection test failed",
-                    "body": f"Connection test failed ({elapsed_ms} ms)\n{msg}",
+                    "body": (
+                        f"Connection test failed ({elapsed_ms} ms)\n"
+                        f"Endpoint: {cfg_copy['endpoint']}\n"
+                        f"Mode: {_format_mode_display(cfg_copy)}\n"
+                        f"Model: {cfg_copy['model']}\n"
+                        f"{msg}"
+                    ),
                 }
             with self.lock:
                 self.test_running = False
                 self.test_result = res
+                self.test_result_key = fp
 
         threading.Thread(target=worker, daemon=True).start()
         return {"pending": True, "body": f"Testing {cfg['endpoint']} ({cfg['model']})..."}

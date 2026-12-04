@@ -1287,12 +1287,12 @@ func mergeResolvedCompletion(orig, resolved lsp.Completion) lsp.Completion {
 // present, else $0, else end of plain text).
 func stripLSPSnippet(raw string) (string, int) {
 	var (
-		out         strings.Builder
-		bestStop    = -1 // lowest positive tabstop > 0 seen
-		bestPos     = -1
-		zeroPos     = -1
-		recordStop  func(num, pos int)
-		parse       func(s string, inBrace bool) int
+		out        strings.Builder
+		bestStop   = -1 // lowest positive tabstop > 0 seen
+		bestPos    = -1
+		zeroPos    = -1
+		recordStop func(num, pos int)
+		parse      func(s string, inBrace bool) int
 	)
 	recordStop = func(num, pos int) {
 		if num == 0 {

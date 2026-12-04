@@ -88,8 +88,7 @@ func (a *App) key(e *tcell.EventKey) {
 	a.scrollDrag = nil
 	name := keyName(e)
 	if a.tabDrag != nil && name == "escape" {
-		a.tabDrag = nil
-		a.hoverHint = ""
+		a.cancelTabDrag()
 		return
 	}
 	if a.mouseCaptureShortcut(e, name) {
@@ -367,10 +366,18 @@ func (a *App) key(e *tcell.EventKey) {
 		v.Move(0, 1, selecting, false, a.cfg.TabSize)
 	case tcell.KeyPgUp:
 		a.clearInlineCompletion()
-		v.Move(0, -max(1, a.rects[a.active].H-2), selecting, false, a.cfg.TabSize)
+		pageH := a.rects[a.active].H
+		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
+			pageH = ed.BodyRect.H
+		}
+		v.Move(0, -max(1, pageH-2), selecting, false, a.cfg.TabSize)
 	case tcell.KeyPgDn:
 		a.clearInlineCompletion()
-		v.Move(0, max(1, a.rects[a.active].H-2), selecting, false, a.cfg.TabSize)
+		pageH := a.rects[a.active].H
+		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
+			pageH = ed.BodyRect.H
+		}
+		v.Move(0, max(1, pageH-2), selecting, false, a.cfg.TabSize)
 	case tcell.KeyHome:
 		a.clearInlineCompletion()
 		r, _ := v.Doc.Buffer.Position(v.Head())
@@ -548,21 +555,41 @@ func (a *App) cycleFocus() {
 			return
 		}
 		if a.panelVisible {
+			if pp := a.activePanelPane(); pp != nil && !pp.Hidden {
+				a.setActivePane(pp)
+				if pp.Kind == paneTerminal {
+					a.startTerminalInPane(pp)
+				}
+				return
+			}
 			a.focus = strings.ToLower(a.panel)
 			if a.focus == "terminal" {
 				a.startTerminal()
 			}
+		} else if len(a.visiblePanes()) > 1 {
+			a.cycleVisiblePane(1)
 		}
 		return
 	}
 	if sidebarFocus(a.focus) && a.panelVisible {
+		if pp := a.activePanelPane(); pp != nil && !pp.Hidden {
+			a.setActivePane(pp)
+			if pp.Kind == paneTerminal {
+				a.startTerminalInPane(pp)
+			}
+			return
+		}
 		a.focus = strings.ToLower(a.panel)
 		if a.focus == "terminal" {
 			a.startTerminal()
 		}
 		return
 	}
-	a.focus = "editor"
+	if ed := a.activeEditorPane(); ed != nil {
+		a.setActivePane(ed)
+	} else {
+		a.focus = "editor"
+	}
 }
 func terminalKeyCtrlL() uv.Key {
 	return uv.Key{Code: 'l', Mod: uv.ModCtrl}
@@ -572,7 +599,8 @@ func isTerminalAllowedBinding(id string) bool {
 	switch id {
 	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
 		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
-		"terminal.scrollToBottom", "terminal.toggleShortcuts", "view.panelMaximize":
+		"terminal.scrollToBottom", "terminal.toggleShortcuts", "terminal.splitRight", "terminal.splitDown",
+		"view.panelMaximize", "view.paneMaximize":
 		return true
 	}
 	return false
@@ -792,6 +820,8 @@ func (a *App) setModal(m *modal) {
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil
+	a.dragDivider = nil
+	a.hoverDivider = nil
 	a.gitViewSeq++
 	a.completion = nil
 	a.completionDue = zeroTime
@@ -1172,7 +1202,21 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	a.hoverCommand = ""
 	a.hoverHint = ""
+	a.hoverPaneAction = ""
+	a.hoverDivider = nil
 	a.pluginCommandHover = ""
+	for _, act := range a.paneActions {
+		if act.contains(x, y) {
+			a.hoverPaneAction = strconv.Itoa(act.PaneID) + ":" + act.Action
+			a.hoverHint = act.Hint
+			if fresh {
+				a.drag = ""
+				a.executePaneAction(act.PaneID, act.Action)
+				return
+			}
+			break
+		}
+	}
 	for _, b := range a.buttons {
 		if b.contains(x, y) {
 			a.hoverCommand = b.Command
@@ -1180,6 +1224,31 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			if fresh {
 				a.drag = ""
 				if !b.Disabled && a.buttonEnabled(b.Command) {
+					if b.PaneID != 0 {
+						if p := a.findPane(b.PaneID); p != nil {
+							if b.Command == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
+								a.setActivePane(p)
+								a.tabDrag = &tabDragState{
+									Kind:         dragTerminalTab,
+									TermTab:      p.ActiveTerm,
+									Label:        paneDisplayLabel(p, a.effectiveShell()),
+									SourcePaneID: p.ID,
+									StartX:       x,
+									StartY:       y,
+									CursorX:      x,
+									CursorY:      y,
+									Slot:         -1,
+									Group:        -1,
+								}
+								return
+							}
+							if b.Command != "view.hidePanel" && b.Command != "view.problems" && b.Command != "view.showTerminal" {
+								a.setActivePane(p)
+							} else {
+								a.activePaneID = p.ID
+							}
+						}
+					}
 					a.pressedCommand = b.Command
 					a.pressedUntil = time.Now().Add(150 * time.Millisecond)
 					a.execute(b.Command)
@@ -1191,11 +1260,14 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	if !press {
 		a.drag = ""
+		a.dragDivider = nil
 	}
 	if press && a.drag != "" && !fresh {
 		switch a.drag {
 		case "sidebar":
 			a.sidebarWidth = max(20, x-a.sideRect.X)
+		case "paneDivider":
+			a.dragPaneDividerTo(x, y)
 		case "panel":
 			_, h := a.screen.Size()
 			a.panelHeight = max(4, h-y-2)
@@ -1203,12 +1275,17 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			w, _ := a.screen.Size()
 			a.panelWidth = max(28, w-x-1)
 		case "markdownSplit":
-			a.splitRatio = max(.2, min(.8, float64(x-a.editorArea.X)/float64(max(1, a.editorArea.W))))
+			p := a.pluginPreview()
+			baseX, baseW := a.editorArea.X, a.editorArea.W
+			if p != nil && p.HostRect.W > 0 {
+				baseX, baseW = p.HostRect.X, p.HostRect.W
+			}
+			a.splitRatio = max(.2, min(.8, float64(x-baseX)/float64(max(1, baseW))))
 		case "split":
 			start := a.rects[0].X
 			a.splitRatio = max(.2, min(.8, float64(x-start)/float64(max(1, a.editorArea.W))))
 		case "diffSplit":
-			start := a.rects[0].X
+			start := a.editorArea.X
 			if a.comparing() {
 				a.comparison.Ratio = max(.2, min(.8, float64(x-start)/float64(max(1, a.editorArea.W))))
 			}
@@ -1217,20 +1294,33 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		case "termSelect":
 			a.dragTerminalSelection(x, y)
 		case "select":
-			a.active = a.dragGroup
-			v := a.view()
-			r := a.rects[a.active]
-			if y < r.Y {
-				v.Top = max(0, v.Top-1)
-			} else if y >= r.Y+r.H {
-				v.Top = min(v.Doc.Buffer.LineCount()-1, v.Top+1)
+			p := a.findPane(a.dragPaneID)
+			if p == nil || p.Kind != paneEditor {
+				p = a.activeEditorPane()
 			}
-			v.Set(a.offsetAt(a.active, x, y), true)
+			if p != nil {
+				a.setActivePane(p)
+				v := p.activeView()
+				r := p.BodyRect
+				if y < r.Y {
+					v.Top = max(0, v.Top-1)
+				} else if y >= r.Y+r.H {
+					v.Top = min(v.Doc.Buffer.LineCount()-1, v.Top+1)
+				}
+				v.Set(a.offsetAtPane(p, x, y), true)
+			}
 		}
 		return
 	}
+	// Hover feedback for split dividers.
+	if !press && !a.comparing() && a.pluginPreview() == nil {
+		if div := a.dividerAt(x, y); div != nil {
+			a.hoverDivider = div.Node
+			a.hoverHint = "Drag divider to resize · Double-click to reset 50/50"
+		}
+	}
 	if fresh {
-		if a.sidebar && x == a.sideRect.X+a.sideRect.W {
+		if a.sidebar && x == a.sideRect.X+a.sideRect.W && y >= a.sideRect.Y && y < a.sideRect.Y+a.sideRect.H {
 			a.drag = "sidebar"
 			return
 		}
@@ -1239,23 +1329,34 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.hoverHint = "Drag up/down to resize Git log"
 			return
 		}
-		if a.panelVisible && a.panelDivider.contains(x, y) {
-			a.drag = "panel"
-			if a.panelDivider.W == 1 {
-				a.drag = "panelSide"
-			}
-			return
-		}
-		if a.comparing() && x == a.comparison.Rects[1].X-1 && y >= 2 {
+		if a.comparing() && x == a.comparison.Rects[1].X-1 && y >= a.editorArea.Y+1 && y < a.editorArea.Y+a.editorArea.H {
 			a.drag = "diffSplit"
 			return
 		}
-		if p := a.pluginPreview(); p != nil && x == p.Rect.X-1 && y >= 2 {
+		if p := a.pluginPreview(); p != nil && x == p.Rect.X-1 && y >= max(0, p.Rect.Y-2) && y < p.Rect.Y+p.Rect.H {
 			a.drag = "markdownSplit"
 			return
 		}
-		if a.pluginPreview() == nil && !a.comparing() && a.split && x == a.rects[1].X-1 {
-			a.drag = "split"
+		if div := a.dividerAt(x, y); div != nil {
+			if time.Since(a.dividerClickTime) < 400*time.Millisecond && a.dividerClickNode == div.Node {
+				div.Node.Ratio = 0.5
+				if div.Node.PanelSplit {
+					if div.Axis == splitHorizontal {
+						a.panelWidth = max(minRootRightPanelW, a.workArea.W/2)
+					} else {
+						a.panelHeight = max(4, a.workArea.H/2-1)
+					}
+				}
+				a.dividerClickTime = zeroTime
+				a.dividerClickNode = nil
+				a.syncLegacyMirrors()
+				a.notify("Reset split ratio to 50/50")
+				return
+			}
+			a.dividerClickTime = time.Now()
+			a.dividerClickNode = div.Node
+			a.drag = "paneDivider"
+			a.dragDivider = div.Node
 			return
 		}
 	}
@@ -1263,54 +1364,148 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.sidebarMouse(e, fresh, wheel)
 		return
 	}
-	if !a.zen && y == 1 {
-		for _, tab := range a.tabs {
-			if tab.contains(x, y) {
-				if tab.Doc != nil {
-					a.hoverHint = a.fileHintLabel(tab.Doc.Path)
-					if tab.Doc == a.preview {
-						if !a.comparing() && a.focus == "editor" && a.view() != nil && a.view().Doc == tab.Doc {
-							a.hoverHint += " · Read-only preview · click again to edit"
-						} else {
-							a.hoverHint += " · Read-only preview · click to focus, click again to edit"
-						}
-					}
-				}
-				if !fresh {
-					return
-				}
-				if tab.Doc == nil {
-					if x >= tab.X+tab.W-2 {
-						a.closeComparison()
-					} else {
-						a.comparison.Active = true
-						a.focus = "diff"
-					}
-					return
-				}
-				if x >= tab.X+tab.W-2 {
-					a.closeDocument(tab.Doc)
-				} else {
-					wasComparing := a.comparing()
-					wasEditorFocused := a.focus == "editor"
-					previousDoc := a.view().Doc
-					if !wasComparing && wasEditorFocused && previousDoc == tab.Doc && a.isPreviewDoc(tab.Doc) {
-						a.promotePreview(tab.Doc)
-					}
-					a.activate(tab.Doc)
-					a.hoverHint = a.fileHintLabel(tab.Doc.Path)
-					if tab.Doc == a.preview {
+	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.
+	if !a.zen {
+		for _, tab := range a.paneTabHits {
+			if !tab.contains(x, y) {
+				continue
+			}
+			if tab.Doc != nil {
+				a.hoverHint = a.fileHintLabel(tab.Doc.Path)
+				if tab.Doc == a.preview {
+					if !a.comparing() && a.focus == "editor" && a.view() != nil && a.view().Doc == tab.Doc {
 						a.hoverHint += " · Read-only preview · click again to edit"
+					} else {
+						a.hoverHint += " · Read-only preview · click to focus, click again to edit"
 					}
-					a.tabDrag = &tabDragState{Doc: tab.Doc, Previous: previousDoc, SourceGroup: a.active, StartX: x, StartY: y, Slot: -1, Group: -1}
+				}
+			}
+			if wheel != 0 && tab.PaneID != 0 {
+				if p := a.findPane(tab.PaneID); p != nil && p.Kind == paneEditor && len(p.Tabs) > 1 {
+					step := 1
+					if wheel < 0 {
+						step = -1
+					}
+					p.TabScroll = max(0, min(p.TabScroll+step, len(p.Tabs)-1))
 				}
 				return
 			}
+			if !fresh {
+				return
+			}
+			if tab.Doc == nil {
+				if x >= tab.X+tab.W-2 {
+					a.closeComparison()
+				} else {
+					a.comparison.Active = true
+					a.focus = "diff"
+				}
+				return
+			}
+			owner := a.findPane(tab.PaneID)
+			if owner == nil || owner.Kind != paneEditor {
+				owner = a.activeEditorPane()
+			}
+			if x >= tab.X+tab.W-2 {
+				a.closeTabInPane(owner, tab.Doc)
+			} else {
+				wasComparing := a.comparing()
+				wasEditorFocused := a.focus == "editor" && a.activeEditorID == owner.ID
+				previousDoc := owner.ActiveDoc
+				if !wasComparing && wasEditorFocused && previousDoc == tab.Doc && a.isPreviewDoc(tab.Doc) {
+					a.promotePreview(tab.Doc)
+				}
+				a.activateDocInPane(owner, tab.Doc)
+				a.hoverHint = a.fileHintLabel(tab.Doc.Path)
+				if tab.Doc == a.preview {
+					a.hoverHint += " · Read-only preview · click again to edit"
+				}
+				a.tabDrag = &tabDragState{
+					Kind:         dragEditorTab,
+					Doc:          tab.Doc,
+					Previous:     previousDoc,
+					Label:        tab.Doc.Name(),
+					SourcePaneID: owner.ID,
+					SourceGroup:  a.legacyGroupIndex(owner),
+					StartX:       x,
+					StartY:       y,
+					CursorX:      x,
+					CursorY:      y,
+					Slot:         -1,
+					Group:        -1,
+				}
+			}
+			return
+		}
+		// Clicking or dragging the empty space of an editor pane's tab bar focuses / drags the whole pane.
+		for _, p := range a.visiblePanes() {
+			if p.Kind != paneEditor || p.TabBarRect.H == 0 || !p.TabBarRect.contains(x, y) {
+				continue
+			}
+			if wheel != 0 && len(p.Tabs) > 1 {
+				step := 1
+				if wheel < 0 {
+					step = -1
+				}
+				p.TabScroll = max(0, min(p.TabScroll+step, len(p.Tabs)-1))
+				return
+			}
+			if !fresh {
+				if len(a.visiblePanes()) > 1 {
+					a.hoverHint = "Drag empty tab bar to move, swap, merge, or split pane"
+				}
+				return
+			}
+			a.setActivePane(p)
+			if len(a.visiblePanes()) > 1 {
+				a.tabDrag = &tabDragState{
+					Kind:         dragPane,
+					Label:        paneDisplayLabel(p, a.effectiveShell()),
+					SourcePaneID: p.ID,
+					SourceGroup:  a.legacyGroupIndex(p),
+					StartX:       x,
+					StartY:       y,
+					CursorX:      x,
+					CursorY:      y,
+					Slot:         -1,
+					Group:        -1,
+				}
+			}
+			return
 		}
 	}
-	if a.panelVisible && (a.panelRect.contains(x, y) || (wheel != 0 && a.panelScrollRect.contains(x, y))) {
-		a.panelMouse(e, fresh, wheel, previous)
+	// Terminal / Problems pane header drag (empty header space outside buttons).
+	for _, p := range a.visiblePanes() {
+		if !p.isPanel() || p.HeaderRect.H == 0 || !p.HeaderRect.contains(x, y) {
+			continue
+		}
+		if !fresh {
+			a.hoverHint = "Drag panel header to dock or split anywhere in the workspace"
+			return
+		}
+		a.setActivePane(p)
+		a.tabDrag = &tabDragState{
+			Kind:         dragPane,
+			Label:        paneDisplayLabel(p, a.effectiveShell()),
+			SourcePaneID: p.ID,
+			StartX:       x,
+			StartY:       y,
+			CursorX:      x,
+			CursorY:      y,
+			Slot:         -1,
+			Group:        -1,
+		}
 		return
+	}
+	// Terminal / Problems pane body and scrollbar wheel routing.
+	for _, p := range a.visiblePanes() {
+		if !p.isPanel() {
+			continue
+		}
+		if p.BodyRect.contains(x, y) || (wheel != 0 && p.ScrollRect.contains(x, y)) {
+			a.panelPaneMouse(p, e, fresh, wheel, previous)
+			return
+		}
 	}
 	if a.pluginSplitMouse(x, y, wheel, fresh, e.Modifiers()) {
 		return
@@ -1321,14 +1516,14 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	if a.breadcrumbMouse(x, y, fresh) {
 		return
 	}
-	for i, r := range a.rects {
-		if i == 1 && !a.split {
+	for _, p := range a.visiblePanes() {
+		if p.Kind != paneEditor || !p.BodyRect.contains(x, y) {
 			continue
 		}
-		if !r.contains(x, y) {
+		v := p.activeView()
+		if v == nil {
 			continue
 		}
-		v := a.views[i]
 		if wheel != 0 {
 			v.Top = max(0, min(max(0, v.Doc.Buffer.LineCount()-1), v.Top+wheel))
 			return
@@ -1336,10 +1531,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		if !fresh {
 			return
 		}
-		a.active = i
-		a.focus = "editor"
+		a.setActivePane(p)
 		a.completion = nil
-		p := a.offsetAt(i, x, y)
+		pos := a.offsetAtPane(p, x, y)
 		a.clearInlineCompletion()
 		if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 			a.clickCount = a.clickCount%3 + 1
@@ -1350,22 +1544,23 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.clickX = x
 		a.clickY = y
 		if e.Modifiers()&tcell.ModAlt != 0 {
-			v.Selections = append(v.Selections, text.Selection{Anchor: p, Head: p})
+			v.Selections = append(v.Selections, text.Selection{Anchor: pos, Head: pos})
 			v.Selections = text.NormalizeSelections(v.Selections)
 		} else if a.clickCount == 2 {
-			lo, hi := v.Doc.Buffer.WordRange(p)
+			lo, hi := v.Doc.Buffer.WordRange(pos)
 			v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
 		} else if a.clickCount == 3 {
-			row, _ := v.Doc.Buffer.Position(p)
+			row, _ := v.Doc.Buffer.Position(pos)
 			lo, hi := v.Doc.Buffer.LineStart(row), v.Doc.Buffer.LineEnd(row)
 			if hi < v.Doc.Buffer.Len() {
 				hi++
 			}
 			v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
 		} else {
-			v.Set(p, e.Modifiers()&tcell.ModShift != 0)
+			v.Set(pos, e.Modifiers()&tcell.ModShift != 0)
 			a.drag = "select"
-			a.dragGroup = i
+			a.dragPaneID = p.ID
+			a.dragGroup = max(0, a.legacyGroupIndex(p))
 		}
 		return
 	}
@@ -1377,12 +1572,25 @@ func abs(v int) int {
 	return v
 }
 func (a *App) offsetAt(group, x, y int) int {
-	v := a.views[group]
-	r := a.rects[group]
+	eds := a.editorPanes()
+	if group >= 0 && group < len(eds) {
+		return a.offsetAtPane(eds[group], x, y)
+	}
+	return a.offsetAtPane(a.activeEditorPane(), x, y)
+}
+func (a *App) offsetAtPane(p *pane, x, y int) int {
+	if p == nil || p.Kind != paneEditor {
+		return 0
+	}
+	v := p.activeView()
+	if v == nil {
+		return 0
+	}
+	r := p.BodyRect
 	gutter := a.gutter(v)
 	dy := y - r.Y
 	screenCol := x - (r.X + gutter)
-	if span := a.ghostVirtual[group]; span.Active {
+	if span := p.GhostVirtual; span.Active {
 		if dy == span.CursorDY {
 			if screenCol < 0 {
 				screenCol = 0
@@ -1410,7 +1618,7 @@ func (a *App) offsetAt(group, x, y int) int {
 			}
 		}
 	}
-	if rows := a.editorRows[group]; len(rows) > 0 {
+	if rows := p.EditorRows; len(rows) > 0 {
 		dy = max(0, min(dy, len(rows)-1))
 		dr := rows[dy]
 		left := v.Left
@@ -1426,7 +1634,29 @@ func (a *App) offsetAt(group, x, y int) int {
 	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)
 }
 func (a *App) panelMouse(e *tcell.EventMouse, fresh bool, wheel int, previous tcell.ButtonMask) {
+	a.panelPaneMouse(a.activePanelPane(), e, fresh, wheel, previous)
+}
+func (a *App) panelPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel int, previous tcell.ButtonMask) {
 	_, y := e.Position()
+	if p != nil && p.Kind == paneTerminal {
+		a.terminalPaneMouse(p, e, fresh, wheel, previous)
+		return
+	}
+	if p != nil && p.Kind == paneProblems {
+		if wheel != 0 {
+			a.problemTop = max(0, a.problemTop+wheel)
+		}
+		if fresh {
+			a.setActivePane(p)
+			i := y - p.BodyRect.Y + a.problemTop
+			probs := a.problems()
+			if i >= 0 && i < len(probs) {
+				a.problemSelected = i
+				probs[i].Action()
+			}
+		}
+		return
+	}
 	switch a.panel {
 	case "Terminal":
 		a.terminalMouse(e, fresh, wheel, previous)
@@ -1437,10 +1667,10 @@ func (a *App) panelMouse(e *tcell.EventMouse, fresh bool, wheel int, previous tc
 		if fresh {
 			a.focus = "problems"
 			i := y - a.panelRect.Y + a.problemTop
-			p := a.problems()
-			if i >= 0 && i < len(p) {
+			probs := a.problems()
+			if i >= 0 && i < len(probs) {
 				a.problemSelected = i
-				p[i].Action()
+				probs[i].Action()
 			}
 		}
 	}
@@ -1453,9 +1683,15 @@ func (a *App) reveal() {
 	b := v.Doc.Buffer
 	r, c := b.Position(v.Head())
 	v.Folds.UnfoldContaining(r)
+	ed := a.activeEditorPane()
 	area := a.rects[a.active]
+	sbW := a.editorScrollbarWidth(a.active)
+	if ed != nil && ed.BodyRect.W > 0 {
+		area = ed.BodyRect
+		sbW = a.editorScrollbarWidthForPane(ed)
+	}
 	h := max(1, area.H)
-	w := max(4, area.W-a.gutter(v)-a.editorScrollbarWidth(a.active))
+	w := max(4, area.W-a.gutter(v)-sbW)
 	if r < v.Top {
 		v.Top = r
 	}

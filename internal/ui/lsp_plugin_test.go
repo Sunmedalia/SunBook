@@ -545,11 +545,11 @@ func TestLSPPluginDisableCancelsInFlightInitAndReconfigureSerializes(t *testing.
 		Runtime:     "declarative",
 		Permissions: []string{plugin.LSPServer},
 		LanguageServers: []plugin.LanguageServerConfig{{
-			ID:         "rust",
-			Command:    "rust-analyzer",
+			ID:          "rust",
+			Command:     "rust-analyzer",
 			ArgsSetting: "extra-args",
-			Extensions: []string{".rs"},
-			LanguageID: "rust",
+			Extensions:  []string{".rs"},
+			LanguageID:  "rust",
 		}},
 		Settings: []plugin.Setting{
 			{ID: "extra-args", Title: "Extra Args", Type: "string", Default: ""},

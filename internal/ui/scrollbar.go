@@ -4,10 +4,11 @@ import "github.com/gdamore/tcell/v3"
 
 type contentScrollbar struct {
 	rect
-	Top   *int
-	Total int
-	Kind  string
-	Group int
+	Top    *int
+	Total  int
+	Kind   string
+	Group  int
+	PaneID int
 }
 
 type scrollbarDrag struct {
@@ -36,6 +37,25 @@ func (a *App) editorScrollbarWidth(group int) int {
 	return 0
 }
 
+func (a *App) editorScrollbarWidthForPane(p *pane) int {
+	if p == nil || p.Kind != paneEditor {
+		return 0
+	}
+	v, r := p.activeView(), p.BodyRect
+	if v != nil && r.W > a.gutter(v)+2 && r.H > 0 && v.Doc.Buffer.LineCount() > r.H {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) drawContentScrollbarForPane(area rect, top *int, total int, kind string, group, paneID int) {
+	n := len(a.scrollbars)
+	a.drawContentScrollbar(area, top, total, kind, group)
+	if len(a.scrollbars) > n {
+		a.scrollbars[len(a.scrollbars)-1].PaneID = paneID
+	}
+}
+
 func (a *App) drawContentScrollbar(area rect, top *int, total int, kind string, group int) {
 	base := a.base
 	if kind == "modal" || kind == "search" {
@@ -52,7 +72,7 @@ func (a *App) drawContentScrollbarStyled(area rect, top *int, total int, kind st
 	if area.W <= 1 || area.H <= 0 || total <= area.H {
 		return
 	}
-	bar := contentScrollbar{rect{area.X + area.W - 1, area.Y, 1, area.H}, top, total, kind, group}
+	bar := contentScrollbar{rect: rect{area.X + area.W - 1, area.Y, 1, area.H}, Top: top, Total: total, Kind: kind, Group: group}
 	a.scrollbars = append(a.scrollbars, bar)
 	start, size := scrollbarThumb(bar.H, total, *top)
 	for row := 0; row < bar.H; row++ {
@@ -107,12 +127,23 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 		case "search":
 			a.focus = "search"
 		case "editor":
-			a.active, a.focus = bar.Group, "editor"
+			if bar.PaneID != 0 {
+				if p := a.findPane(bar.PaneID); p != nil {
+					a.setActivePane(p)
+				}
+			} else {
+				a.active, a.focus = bar.Group, "editor"
+			}
 		case "diff":
 			a.comparison.Pane, a.focus = bar.Group, "diff"
 		case "pluginPreview":
 			a.focus = "markdown"
 		case "terminal":
+			if bar.PaneID != 0 {
+				if p := a.findPane(bar.PaneID); p != nil {
+					a.setActivePane(p)
+				}
+			}
 			a.focus = "terminal"
 		}
 		return true
@@ -125,11 +156,24 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	travel := bar.H - size
 	position := max(0, min(travel, y-bar.Y-grab))
 	*bar.Top = position * max(0, bar.Total-bar.H) / max(1, travel)
-	if bar.Kind == "terminal" && a.term != nil {
-		sbLen := terminalScrollbackLen(a.term)
-		a.termOffset = max(0, min(sbLen, sbLen-*bar.Top))
-		if a.terminalActive != nil {
-			a.terminalActive.offset = a.termOffset
+	if bar.Kind == "terminal" {
+		if bar.PaneID != 0 {
+			if p := a.findPane(bar.PaneID); p != nil && p.Kind == paneTerminal && p.ActiveTerm != nil && p.ActiveTerm.session != nil {
+				sbLen := terminalScrollbackLen(p.ActiveTerm.session)
+				p.ActiveTerm.offset = max(0, min(sbLen, sbLen-*bar.Top))
+				if p.ActiveTerm == a.terminalActive {
+					a.termOffset = p.ActiveTerm.offset
+					a.termScrollTop = *bar.Top
+				}
+				return
+			}
+		}
+		if a.term != nil {
+			sbLen := terminalScrollbackLen(a.term)
+			a.termOffset = max(0, min(sbLen, sbLen-*bar.Top))
+			if a.terminalActive != nil {
+				a.terminalActive.offset = a.termOffset
+			}
 		}
 	}
 }

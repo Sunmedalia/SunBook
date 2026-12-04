@@ -479,3 +479,65 @@ func TestAICompletePluginEndToEndGhostText(t *testing.T) {
 		t.Fatalf("unexpected buffer after Tab accept: %q", d.Buffer.String())
 	}
 }
+
+func TestInlineCompletionWaitBudgetAndPendingStatusHint(t *testing.T) {
+	undeclared := plugin.Manifest{ID: "local-complete"}
+	if got := inlineCompletionWaitBudget(undeclared, map[string]any{"timeout-seconds": 45}); got != inlineCompletionMaxWait {
+		t.Fatalf("undeclared timeout-seconds should stay at default %v, got %v", inlineCompletionMaxWait, got)
+	}
+	wrongType := plugin.Manifest{
+		ID:       "string-timeout",
+		Settings: []plugin.Setting{{ID: "timeout-seconds", Title: "Timeout", Type: "string", Default: "30"}},
+	}
+	if got := inlineCompletionWaitBudget(wrongType, map[string]any{"timeout-seconds": 45}); got != inlineCompletionMaxWait {
+		t.Fatalf("non-integer timeout-seconds should stay at default %v, got %v", inlineCompletionMaxWait, got)
+	}
+	declared := plugin.Manifest{
+		ID: "ai-complete",
+		Settings: []plugin.Setting{
+			{ID: "timeout-seconds", Title: "Request Timeout (seconds)", Type: "integer", Default: 10, Minimum: 2, Maximum: 60},
+		},
+	}
+	if got := inlineCompletionWaitBudget(declared, nil); got != inlineCompletionMaxWait {
+		t.Fatalf("default declared wait budget = %v, want %v", got, inlineCompletionMaxWait)
+	}
+	if got := inlineCompletionWaitBudget(declared, map[string]any{"timeout-seconds": 5}); got != inlineCompletionMaxWait {
+		t.Fatalf("short timeout budget = %v, want floor %v", got, inlineCompletionMaxWait)
+	}
+	if got := inlineCompletionWaitBudget(declared, map[string]any{"timeout-seconds": 25}); got != 27*time.Second {
+		t.Fatalf("25s timeout budget = %v, want 27s", got)
+	}
+	if got := inlineCompletionWaitBudget(declared, map[string]any{"timeout-seconds": 60}); got != inlineCompletionMaxWaitLimit {
+		t.Fatalf("60s timeout budget = %v, want %v", got, inlineCompletionMaxWaitLimit)
+	}
+	// Out-of-bounds stored value falls back safely to manifest default (10s -> 12s floor).
+	if got := inlineCompletionWaitBudget(declared, map[string]any{"timeout-seconds": 999}); got != inlineCompletionMaxWait {
+		t.Fatalf("out-of-range timeout budget = %v, want %v", got, inlineCompletionMaxWait)
+	}
+
+	a, _ := testApp(t)
+	insertSource(a, "func main() {\n\t")
+	d := a.view().Doc
+	a.view().Set(d.Buffer.Len(), false)
+	head := a.view().Head()
+	a.inlineCompletionPending = &inlineCompletionPending{
+		PluginID: "ai-complete",
+		Doc:      d,
+		Version:  d.Buffer.Version,
+		Head:     head,
+	}
+	if got := a.inlineCompletionStatusHint(); got != "Completing…" {
+		t.Fatalf("expected pending status hint 'Completing…', got %q", got)
+	}
+	// Narrow terminal must keep cursor position visible and drop the pending hint cleanly.
+	a.screen.SetSize(36, 12)
+	a.draw()
+	statusRow := screenRowText(a, 11)
+	if !strings.Contains(statusRow, "Ln 2, Col ") || strings.Contains(statusRow, "Completing…") {
+		t.Fatalf("narrow status row should preserve cursor position and drop pending hint, got %q", statusRow)
+	}
+	a.clearInlineCompletion()
+	if got := a.inlineCompletionStatusHint(); got != "" {
+		t.Fatalf("expected cleared status hint '', got %q", got)
+	}
+}

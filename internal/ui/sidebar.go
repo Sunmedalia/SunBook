@@ -306,7 +306,20 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 				if entry.Dir {
 					a.toggleTree()
 				} else {
-					a.showError(a.openExplorerFile(entry.Path))
+					// Defer opening the preview until mouse-up confirms a click
+					// (below drag threshold), so dragging or pressing Esc never
+					// disturbs an existing preview tab or its cursor.
+					a.tabDrag = &tabDragState{
+						Kind:         dragExplorerFile,
+						ExplorerPath: entry.Path,
+						Label:        entry.Name,
+						StartX:       x,
+						StartY:       y,
+						CursorX:      x,
+						CursorY:      y,
+						Slot:         -1,
+						Group:        -1,
+					}
 				}
 			}
 		}

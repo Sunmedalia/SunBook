@@ -344,7 +344,11 @@ func (a *App) revealTerminalFindMatch() {
 	}
 	m := f.Matches[f.Current]
 	sbLen := a.term.VT.ScrollbackLen()
-	h := max(1, a.panelRect.H)
+	r := a.panelRect
+	if p := a.paneForTerminalTab(a.terminalActive); p != nil && p.BodyRect.H > 0 {
+		r = p.BodyRect
+	}
+	h := max(1, r.H)
 	targetTop := max(0, min(sbLen, m.Row-h/2))
 	a.termOffset = max(0, min(sbLen, sbLen-targetTop))
 	a.termScrollTop = max(0, sbLen-a.termOffset)
@@ -386,6 +390,9 @@ func (a *App) drawTerminalFind() {
 		return
 	}
 	r := a.panelRect
+	if p := a.paneForTerminalTab(a.terminalActive); p != nil && p.BodyRect.W > 0 && p.BodyRect.H > 0 {
+		r = p.BodyRect
+	}
 	if r.W < 18 || r.H < 3 {
 		return
 	}

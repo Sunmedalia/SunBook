@@ -35,10 +35,17 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   plugin settings, word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
   Each opens a persistent left sidebar; clicking the active activity hides it.
   Ctrl+B hides/restores the sidebar while the activity bar stays visible.
-  Drag file tabs to reorder them, or drop a tab on an editor's left/right edge
-  to open it in a split. Existing groups accept dropped tabs; drafts and cursor
-  positions are preserved. A marker previews the drop; Esc cancels a drag.
-  Panel borders can be dragged to resize them.
+  Each editor pane has its own independent tab bar and breadcrumb header.
+  Drag file tabs to reorder them, move them across panes, or drop onto any
+  pane's left/right/top/bottom edge to create nested splits (up to 8 panes);
+  drop onto the outer workspace edge for a full-span dock. Drag a pane's
+  breadcrumb header, empty tab bar, or a terminal/panel header to swap, merge,
+  or re-dock panes (including parallel split terminals without restarting shells),
+  or drag files directly from Explorer into any pane or edge. Esc cancels any
+  drag and restores the original pane view. Drag any horizontal or vertical
+  divider to resize; double-click a divider to reset to 50/50. On narrow
+  terminals, inactive branches collapse non-destructively and restore automatically
+  when widened.
 - Clickable top toolbar: Open, Save, Find, Undo/Redo, Split, Terminal,
   More (command palette), and **Help** at the top right. Help opens a scrollable
   shortcut reference showing current keybindings and controls for each panel;
@@ -180,8 +187,12 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 | Ctrl+B / Ctrl+J | Toggle sidebar / panel |
 | Ctrl+Shift+E | Show Explorer sidebar |
 | Ctrl+Shift+G | Show Source Control sidebar |
-| Ctrl+\ | Toggle split editor |
-| Ctrl+K, Ctrl+O | Focus the other editor |
+| Ctrl+\ | Toggle split editor (merges tabs cleanly when collapsing) |
+| Ctrl+K, \ / Ctrl+K, - | Split active editor Right / Down (nested splits) |
+| Ctrl+K, Arrows / Ctrl+K, Ctrl+O | Focus pane Left/Right/Up/Down or cycle panes |
+| Ctrl+K, F / S / = / M | Flip split axis / swap pane / equalize sizes / maximize pane |
+| Ctrl+K, W / O / [ / ] | Close active pane / close other panes / resize narrower or wider |
+| Ctrl+K, Ctrl+M | Move active tab to next editor pane |
 | Ctrl+K, Ctrl+T | Choose color theme (editor) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous file tab |
 | F4 | Open shell / switch focus between shell and editor |

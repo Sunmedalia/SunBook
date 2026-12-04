@@ -234,6 +234,8 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
 	a.scrollDrag = nil
+	a.dragDivider = nil
+	a.hoverDivider = nil
 
 	if a.reloadMouseCaptureFromDisk(true) {
 		a.refreshSettingsMouseCapture()
@@ -279,9 +281,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.refreshGit()
 	a.refreshTerminalTheme()
 	a.layout()
-	if a.term != nil && a.panel == "Terminal" && a.panelRect.H > 0 {
-		_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
-	}
+	a.resizeAllVisibleTerminals()
 	a.screen.Sync()
 	a.draw()
 	a.repaint = false
@@ -318,6 +318,8 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
 	a.scrollDrag = nil
+	a.dragDivider = nil
+	a.hoverDivider = nil
 	if a.modal != nil && a.modal.ExitPrompt {
 		a.modal = nil
 	}

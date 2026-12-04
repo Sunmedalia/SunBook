@@ -132,6 +132,7 @@ func sanitizeCacheKey(raw string) string {
 	}
 	return res
 }
+
 type Theme struct {
 	Name       string `json:"name,omitempty"`
 	Background string `json:"background"`

@@ -1,0 +1,252 @@
+[
+  {
+    "name": "fenced_and_suffix_dedup",
+    "raw": "```go\na + b)\n```",
+    "prefix": "x := (",
+    "suffix": ")\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "a + b"
+  },
+  {
+    "name": "unclosed_fence_truncated_by_max_tokens",
+    "raw": "```go\nreturn a + b",
+    "prefix": "func add(a, b int) int {\n\t",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "return a + b"
+  },
+  {
+    "name": "think_block_stripped_preserving_indent",
+    "raw": "<think>\nLet me compute the sum.\n</think>\n\treturn a + b",
+    "prefix": "func add(a, b int) int {\n",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "\treturn a + b"
+  },
+  {
+    "name": "think_block_in_html_with_following_code_stripped",
+    "raw": "<think>build greeting</think>\n<p>hi</p>",
+    "prefix": "<div>\n",
+    "suffix": "\n</div>",
+    "mode": "chat",
+    "language": "html",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "<p>hi</p>"
+  },
+  {
+    "name": "html_legitimate_think_element_preserved",
+    "raw": "<think>\n  <p>hi</p>\n</think>",
+    "prefix": "<div>\n",
+    "suffix": "\n</div>",
+    "mode": "chat",
+    "language": "html",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "<think>\n  <p>hi</p>\n</think>"
+  },
+  {
+    "name": "xml_legitimate_think_element_preserved",
+    "raw": "<think>\n  <p>hi</p>\n</think>",
+    "prefix": "<root>\n",
+    "suffix": "\n</root>",
+    "mode": "chat",
+    "language": "xml",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "<think>\n  <p>hi</p>\n</think>"
+  },
+  {
+    "name": "inside_think_element_closing_tag_preserved",
+    "raw": "  text\n</think>",
+    "prefix": "<think>\n",
+    "suffix": "\n</div>",
+    "mode": "chat",
+    "language": "html",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "  text\n</think>"
+  },
+  {
+    "name": "jsx_opening_think_tag_preserved",
+    "raw": "<think>",
+    "prefix": "return (\n  ",
+    "suffix": "\n)",
+    "mode": "chat",
+    "language": "jsx",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "<think>"
+  },
+  {
+    "name": "standalone_closing_think_tag_preserved",
+    "raw": "</think>",
+    "prefix": "<think>hi",
+    "suffix": "",
+    "mode": "chat",
+    "language": "html",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "</think>"
+  },
+  {
+    "name": "go_source_containing_think_tag_literal_preserved",
+    "raw": "indexFoldASCII(text, \"</think>\")",
+    "prefix": "end := ",
+    "suffix": "\n",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "indexFoldASCII(text, \"</think>\")"
+  },
+  {
+    "name": "unclosed_think_prose_dropped_in_code",
+    "raw": "<think>still reasoning about this function...",
+    "prefix": "func add(a, b int) int {\n\treturn ",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": ""
+  },
+  {
+    "name": "leading_stray_closing_think_stripped",
+    "raw": "</think>\na + b",
+    "prefix": "func add(a, b int) int {\n\treturn ",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "a + b"
+  },
+  {
+    "name": "leaked_fim_tokens_stripped",
+    "raw": "<|fim_middle|>a + b<|endoftext|>",
+    "prefix": "\treturn ",
+    "suffix": "\n}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "a + b"
+  },
+  {
+    "name": "literal_cursor_preserved_in_fim_mode",
+    "raw": "template := \"insert at <CURSOR> here\"",
+    "prefix": "func prompt() {\n\t",
+    "suffix": "\n}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "template := \"insert at <CURSOR> here\""
+  },
+  {
+    "name": "active_chat_cursor_marker_stripped",
+    "raw": "a + b<|CURSOR|>",
+    "prefix": "\treturn ",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "a + b"
+  },
+  {
+    "name": "control_and_format_chars_stripped",
+    "raw": "ok\u001b[31m\u0000\u200b",
+    "prefix": "",
+    "suffix": "",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "ok[31m"
+  },
+  {
+    "name": "prefix_current_line_overlap_stripped",
+    "raw": "return a + b",
+    "prefix": "func add(a, b int) int {\n\treturn ",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "a + b"
+  },
+  {
+    "name": "prefix_partial_identifier_overlap_stripped_in_chat",
+    "raw": "Println(msg)",
+    "prefix": "\tfmt.Pri",
+    "suffix": "\n}",
+    "mode": "chat",
+    "language": "go",
+    "cursorMarker": "<|CURSOR|>",
+    "want": "ntln(msg)"
+  },
+  {
+    "name": "prefix_partial_identifier_overlap_not_applied_in_fim",
+    "raw": "Println(msg)",
+    "prefix": "\tfmt.Pri",
+    "suffix": "\n}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "Println(msg)"
+  },
+  {
+    "name": "balanced_call_parens_preserved_before_closing_paren",
+    "raw": "getName()",
+    "prefix": "fmt.Sprintf(",
+    "suffix": ")\n",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "getName()"
+  },
+  {
+    "name": "excess_closing_paren_stripped",
+    "raw": "getName())",
+    "prefix": "fmt.Sprintf(",
+    "suffix": ")\n",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "getName()"
+  },
+  {
+    "name": "partial_suffix_overlap_semicolon",
+    "raw": "a + b);",
+    "prefix": "compute(",
+    "suffix": "); // done\n",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "a + b"
+  },
+  {
+    "name": "multiline_excess_closing_brace_stripped",
+    "raw": "return err\n\t}\n}",
+    "prefix": "func f() error {\n\tif err != nil {\n\t\t",
+    "suffix": "\n\t}\n}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "return err"
+  },
+  {
+    "name": "multiline_balanced_block_keeps_own_brace",
+    "raw": "if ok {\n\t\treturn nil\n\t}",
+    "prefix": "func f() error {\n\t",
+    "suffix": "\n\t}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "if ok {\n\t\treturn nil\n\t}"
+  },
+  {
+    "name": "trailing_blank_lines_trimmed",
+    "raw": "\n\treturn a + b\n   \n\n",
+    "prefix": "func add(a, b int) int {",
+    "suffix": "\n}",
+    "mode": "fim",
+    "language": "go",
+    "cursorMarker": "",
+    "want": "\n\treturn a + b"
+  }
+]
