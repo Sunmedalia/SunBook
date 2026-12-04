@@ -479,3 +479,36 @@ func TestAICompletePluginEndToEndGhostText(t *testing.T) {
 		t.Fatalf("unexpected buffer after Tab accept: %q", d.Buffer.String())
 	}
 }
+
+func TestInlineCompletionWaitBudgetAndPendingStatusHint(t *testing.T) {
+	if got := inlineCompletionWaitBudget(nil); got != inlineCompletionMaxWait {
+		t.Fatalf("default wait budget = %v, want %v", got, inlineCompletionMaxWait)
+	}
+	if got := inlineCompletionWaitBudget(map[string]any{"timeout-seconds": 5}); got != inlineCompletionMaxWait {
+		t.Fatalf("short timeout budget = %v, want floor %v", got, inlineCompletionMaxWait)
+	}
+	if got := inlineCompletionWaitBudget(map[string]any{"timeout-seconds": 25}); got != 27*time.Second {
+		t.Fatalf("25s timeout budget = %v, want 27s", got)
+	}
+	if got := inlineCompletionWaitBudget(map[string]any{"timeout-seconds": 120}); got != inlineCompletionMaxWaitLimit {
+		t.Fatalf("capped timeout budget = %v, want %v", got, inlineCompletionMaxWaitLimit)
+	}
+
+	a, _ := testApp(t)
+	insertSource(a, "func main() {\n\t")
+	d := a.view().Doc
+	head := a.view().Head()
+	a.inlineCompletionPending = &inlineCompletionPending{
+		PluginID: "ai-complete",
+		Doc:      d,
+		Version:  d.Buffer.Version,
+		Head:     head,
+	}
+	if got := a.inlineCompletionStatusHint(); got != "AI completing…" {
+		t.Fatalf("expected pending status hint 'AI completing…', got %q", got)
+	}
+	a.clearInlineCompletion()
+	if got := a.inlineCompletionStatusHint(); got != "" {
+		t.Fatalf("expected cleared status hint '', got %q", got)
+	}
+}

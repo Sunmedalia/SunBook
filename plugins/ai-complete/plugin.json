@@ -1,9 +1,9 @@
 {
   "id": "ai-complete",
   "name": "AI Complete",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "apiVersion": 1,
-  "description": "AI inline ghost-text code completion (FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
+  "description": "AI inline ghost-text code completion (auto-detected FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
   "command": ["./ai-complete"],
   "permissions": [
     "completion.inline",
@@ -31,14 +31,14 @@
       "title": "API Endpoint",
       "type": "string",
       "default": "http://127.0.0.1:11434/v1/completions",
-      "description": "Full HTTP(S) URL for /v1/completions (FIM), /api/generate (Ollama), or /v1/chat/completions; remote services require HTTPS"
+      "description": "Full HTTP(S) URL for /v1/completions (FIM), /api/generate (Ollama), /api/chat, or /v1/chat/completions; remote services require HTTPS"
     },
     {
       "id": "api-mode",
-      "title": "API Mode (fim / chat)",
+      "title": "API Mode (auto / fim / chat)",
       "type": "string",
-      "default": "fim",
-      "description": "Use 'fim' for /v1/completions or Ollama /api/generate with suffix, or 'chat' for /v1/chat/completions"
+      "default": "auto",
+      "description": "Auto-detect from endpoint URL, or force 'fim' (/v1/completions, /api/generate) or 'chat' (/v1/chat/completions, /api/chat)"
     },
     {
       "id": "model",
@@ -61,7 +61,8 @@
       "type": "integer",
       "default": 128,
       "minimum": 16,
-      "maximum": 512
+      "maximum": 4096,
+      "description": "Maximum output tokens (16–4096; 128–256 recommended for fast FIM, 1024+ for reasoning models)"
     },
     {
       "id": "timeout-seconds",
@@ -69,7 +70,8 @@
       "type": "integer",
       "default": 10,
       "minimum": 2,
-      "maximum": 30
+      "maximum": 60,
+      "description": "HTTP request timeout in seconds (2–60)"
     }
   ],
   "settingsTestCommand": "test-connection"

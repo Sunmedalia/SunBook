@@ -51,9 +51,19 @@ class FakeAIHandler(http.server.BaseHTTPRequestHandler):
                 return
             resp = {"choices": [{"text": "after-body-abort"}]}
         elif self.path.endswith("/api/generate"):
-            resp = {"response": "return err\n}"}
+            resp = {"response": "a + b\n}"}
         elif self.path.endswith("/v1/chat/completions"):
-            resp = {"choices": [{"message": {"content": "```go\nreturn a + b\n```"}}]}
+            resp = {"choices": [{"message": {"content": "<think>sum</think>\n```go\nreturn a + b\n```"}}]}
+        elif self.path.endswith("/api/chat"):
+            resp = {"message": {"content": "", "thinking": "long reasoning"}, "done_reason": "length"}
+        elif self.path.endswith("/v1/err"):
+            raw = json.dumps({"error": {"message": "model 'bad' not found for sk-secret"}}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         else:
             self.send_response(404)
             self.end_headers()
@@ -85,33 +95,64 @@ class AICompleteTests(unittest.TestCase):
             "api-mode": "fim",
             "model": "deepseek-coder",
             "api-key": "sk-test",
-            "max-tokens": 128,
-            "timeout-seconds": 10,
+            "max-tokens": 2048,
+            "timeout-seconds": 45,
         })
         self.assertEqual(cfg["apiMode"], "fim")
+        self.assertEqual(cfg["resolvedMode"], "fim")
+        self.assertEqual(cfg["maxTokens"], 2048)
+        self.assertEqual(cfg["timeoutSeconds"], 45)
+        cfg_auto = ai_complete.parse_settings({
+            "endpoint": "https://api.example.com/v1/chat/completions",
+        })
+        self.assertEqual(cfg_auto["apiMode"], "auto")
+        self.assertEqual(cfg_auto["resolvedMode"], "chat")
         # Remote HTTP must be rejected.
         with self.assertRaises(PluginError):
             ai_complete.parse_settings({"endpoint": "http://api.example.com/v1/completions"})
         # Invalid mode rejected.
         with self.assertRaises(PluginError):
             ai_complete.parse_settings({"api-mode": "bogus"})
+        # Out-of-range max-tokens rejected.
+        with self.assertRaises(PluginError):
+            ai_complete.parse_settings({"max-tokens": 8192})
 
     def test_sanitize_fences_controls_and_suffix_dedup(self):
         self.assertEqual(ai_complete.sanitize_completion_text("```python\nx + 1\n```"), "x + 1")
+        self.assertEqual(ai_complete.sanitize_completion_text("```go\nreturn x"), "return x")
+        self.assertEqual(ai_complete.sanitize_completion_text("<think>abc</think>\n\treturn x"), "\treturn x")
+        self.assertEqual(ai_complete.sanitize_completion_text("<think>unclosed"), "")
+        self.assertEqual(ai_complete.sanitize_completion_text("<|fim_middle|>a + b<|endoftext|>"), "a + b")
         self.assertEqual(ai_complete.sanitize_completion_text("ok\x1b[31m\x00\u200b"), "ok[31m")
         self.assertEqual(ai_complete.sanitize_completion_text('"%s", name)', suffix=")\n"), '"%s", name')
+        self.assertEqual(ai_complete.sanitize_completion_text("getName()", suffix=")\n"), "getName()")
+        self.assertEqual(ai_complete.sanitize_completion_text("return a + b", prefix="\treturn ", suffix="\n}"), "a + b")
+        self.assertEqual(ai_complete.sanitize_completion_text("Println(x)", prefix="\tfmt.Pri"), "ntln(x)")
+        self.assertEqual(ai_complete.sanitize_completion_text("return err\n}", suffix="\n}"), "return err")
+        self.assertEqual(ai_complete.sanitize_completion_text("if ok {\n\treturn\n}", suffix="\n}"), "if ok {\n\treturn\n}")
 
     def test_fim_ollama_and_chat_modes(self):
-        ctx = {"language": "go", "prefix": "func add(a, b int) int {\n\treturn ", "suffix": "\n}"}
-        cfg_fim = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/completions", "api-mode": "fim"})
+        ctx = {"path": "/proj/math.go", "language": "go", "prefix": "func add(a, b int) int {\n\treturn ", "suffix": "\n}"}
+        cfg_fim = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/completions", "api-mode": "auto"})
         self.assertEqual(ai_complete.request_inline_completion(cfg_fim, ctx), [{"text": "a + b"}])
         self.assertEqual(FakeAIHandler.last_payload["suffix"], "\n}")
 
-        cfg_ollama = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/api/generate", "api-mode": "fim"})
-        self.assertEqual(ai_complete.request_inline_completion(cfg_ollama, ctx), [{"text": "return err\n}"}])
+        cfg_ollama = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/api/generate", "api-mode": "auto"})
+        self.assertEqual(ai_complete.request_inline_completion(cfg_ollama, ctx), [{"text": "a + b"}])
 
-        cfg_chat = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/chat/completions", "api-mode": "chat"})
-        self.assertEqual(ai_complete.request_inline_completion(cfg_chat, ctx), [{"text": "return a + b"}])
+        cfg_chat = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/chat/completions", "api-mode": "auto"})
+        self.assertEqual(ai_complete.request_inline_completion(cfg_chat, ctx), [{"text": "a + b"}])
+
+        cfg_reason = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/api/chat", "api-mode": "auto"})
+        with self.assertRaises(PluginError) as cm:
+            ai_complete.request_inline_completion(cfg_reason, ctx)
+        self.assertIn("Maximum Output Tokens", str(cm.exception))
+
+        cfg_err = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/err", "api-mode": "fim", "api-key": "sk-secret"})
+        with self.assertRaises(PluginError) as cm_err:
+            ai_complete.request_inline_completion(cfg_err, ctx)
+        self.assertIn("model 'bad' not found", str(cm_err.exception))
+        self.assertNotIn("sk-secret", str(cm_err.exception))
 
     def test_pending_poll_cache_and_supersede(self):
         calls = []
@@ -154,6 +195,25 @@ class AICompleteTests(unittest.TestCase):
         self.assertFalse(cached.get("pending"))
         self.assertEqual(cached["inlineCompletion"]["items"], [{"text": "reply-1"}])
         self.assertEqual(len(calls), 1)
+
+        # Manual trigger bypasses cache and runs a fresh completion.
+        base_params["inlineCompletion"] = {
+            "language": "go",
+            "prefix": "x := ",
+            "suffix": "",
+            "requestId": 3,
+            "triggerKind": "manual",
+        }
+        manual = plugin.dispatch("execute", base_params)
+        self.assertTrue(manual.get("pending"))
+        for _ in range(40):
+            manual = plugin.dispatch("execute", base_params)
+            if not manual.get("pending"):
+                break
+            time.sleep(0.01)
+        self.assertFalse(manual.get("pending"))
+        self.assertEqual(manual["inlineCompletion"]["items"], [{"text": "reply-3"}])
+        self.assertEqual(len(calls), 2)
 
     def test_connection_diagnostic_polling(self):
         plugin, _ = ai_complete.create_plugin()
