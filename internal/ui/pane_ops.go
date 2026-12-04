@@ -407,7 +407,7 @@ func (a *App) closePaneByID(paneID int) {
 		}
 		tabs := append([]*terminalTab(nil), p.Terms...)
 		for _, tab := range tabs {
-			a.removeTerminal(tab)
+			a.closeTerminalSession(tab)
 		}
 		if a.findPane(p.ID) != nil {
 			a.removePaneNode(p.ID)
@@ -430,6 +430,15 @@ func (a *App) closePaneByID(paneID int) {
 				a.setActivePane(ed)
 			} else {
 				a.focus = "editor"
+			}
+		}
+		if a.terminalActive == nil {
+			if survivingPanel != nil && survivingPanel.Kind == paneTerminal && survivingPanel.ActiveTerm != nil {
+				a.syncActiveTerminalFromPane(survivingPanel)
+			} else if len(a.terminals) > 0 {
+				next := a.terminals[len(a.terminals)-1]
+				a.terminalActive = next
+				a.term, a.termOffset, a.termExited = next.session, next.offset, next.exited
 			}
 		}
 		a.syncLegacyMirrors()

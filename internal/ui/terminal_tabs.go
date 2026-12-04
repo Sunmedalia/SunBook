@@ -666,51 +666,89 @@ func (a *App) reapTerminalAsync(s *terminal.Session) {
 	}()
 }
 
-func (a *App) removeTerminal(tab *terminalTab) {
+// closeTerminalSession marks tab closed, removes it from all panel panes and
+// a.terminals, clears active terminal mirrors if it was active, and reaps its PTY.
+// Callers decide how pane layout, visibility, and focus should update afterwards.
+func (a *App) closeTerminalSession(tab *terminalTab) (owner *pane, removedIdx int, removed bool) {
 	if tab == nil {
-		return
+		return nil, -1, false
 	}
 	a.termPrefix = ""
 	tab.closed = true
 	if a.termFocusedSession == tab.session {
 		a.termFocusedSession = nil
 	}
-	owner := a.paneForTerminalTab(tab)
+	owner = a.paneForTerminalTab(tab)
 	for _, pp := range a.panelPanes() {
 		a.removeTermFromPaneOnly(pp, tab)
 	}
+	removedIdx = -1
 	for i, candidate := range a.terminals {
 		if candidate != tab {
 			continue
 		}
 		a.terminals = append(a.terminals[:i], a.terminals[i+1:]...)
-		if a.terminalActive == tab {
-			a.terminalActive = nil
-			a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
-			a.termFind = nil
-		}
-		if owner != nil && owner.Kind == paneTerminal && len(owner.Terms) == 0 && len(a.panelPanes()) > 1 {
-			a.removePaneNode(owner.ID)
-		}
-		if a.terminalActive == nil {
-			if owner != nil && owner.Kind == paneTerminal && a.findPane(owner.ID) != nil && len(owner.Terms) > 0 {
-				a.selectTerminalInPane(owner, owner.ActiveTerm)
-			} else if len(a.terminals) > 0 && a.panel == "Terminal" {
-				a.selectTerminal(a.terminals[min(i, len(a.terminals)-1)])
-			} else if len(a.terminals) > 0 {
-				// Keep a live fallback reference without stealing focus from Problems.
-				next := a.terminals[min(i, len(a.terminals)-1)]
-				a.terminalActive = next
-				a.term, a.termOffset, a.termExited = next.session, next.offset, next.exited
+		removedIdx = i
+		removed = true
+		break
+	}
+	if a.terminalActive == tab {
+		a.terminalActive = nil
+		a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
+		a.termFind = nil
+	}
+	a.reapTerminalAsync(tab.session)
+	a.notify(fmt.Sprintf("Terminal %d closed", tab.id))
+	return owner, removedIdx, removed
+}
+
+func (a *App) removeTerminal(tab *terminalTab) {
+	if tab == nil {
+		return
+	}
+	owner, idx, removed := a.closeTerminalSession(tab)
+	if !removed {
+		a.syncLegacyMirrors()
+		return
+	}
+	ownerRemoved := false
+	ownerWasActive := owner != nil && a.activePaneID == owner.ID
+	if owner != nil && owner.Kind == paneTerminal && len(owner.Terms) == 0 && len(a.panelPanes()) > 1 {
+		ownerRemoved = a.removePaneNode(owner.ID)
+	}
+	if a.terminalActive == nil {
+		if owner != nil && owner.Kind == paneTerminal && !ownerRemoved && a.findPane(owner.ID) != nil && len(owner.Terms) > 0 {
+			a.selectTerminalInPane(owner, owner.ActiveTerm)
+		} else if len(a.terminals) > 0 && a.panel == "Terminal" {
+			a.selectTerminal(a.terminals[min(idx, len(a.terminals)-1)])
+		} else if len(a.terminals) > 0 {
+			// Keep a live fallback reference without stealing focus from Problems.
+			next := a.terminals[min(idx, len(a.terminals)-1)]
+			a.terminalActive = next
+			a.term, a.termOffset, a.termExited = next.session, next.offset, next.exited
+		} else {
+			// If collapsing an extra terminal split leaves a visible Problems pane,
+			// keep it visible and focus it rather than hiding the whole panel area.
+			var survivingProblems *pane
+			if ownerRemoved {
+				for _, sp := range a.panelPanes() {
+					if !sp.Hidden && sp.Kind == paneProblems {
+						survivingProblems = sp
+						break
+					}
+				}
+			}
+			if survivingProblems != nil {
+				if ownerWasActive || a.findPane(a.activePaneID) == nil {
+					a.setActivePane(survivingProblems)
+				}
 			} else if a.panel == "Terminal" {
 				a.hidePanel()
 			}
 		}
-		break
 	}
 	a.syncLegacyMirrors()
-	a.reapTerminalAsync(tab.session)
-	a.notify(fmt.Sprintf("Terminal %d closed", tab.id))
+	a.syncTerminalFocus()
 }
 
 func (a *App) closeTerminals() {

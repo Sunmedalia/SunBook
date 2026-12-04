@@ -854,3 +854,64 @@ func TestFallbackTerminalSelectionRespectsMaxPaneLimit(t *testing.T) {
 			p2.Hidden, a.nonHiddenPaneCount(), a.terminalActive, a.activePaneID)
 	}
 }
+
+func TestClosingLastShellSplitKeepsSurvivingProblemsPaneVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{name: "closeActivePane", cmd: "view.closePane"},
+		{name: "killLastShell", cmd: "terminal.kill"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, mt := testApp(t)
+			mt.SetSize(vt.Coord{X: 120, Y: 36})
+			a.screen.Sync()
+			a.cfg.Shell = "/bin/sh"
+
+			// 1. Open two split terminals (p1 owns t1, p2 owns t2).
+			a.execute("view.showTerminal")
+			a.draw()
+			t1 := a.terminalActive
+			p1 := a.paneForTerminalTab(t1)
+			a.execute("terminal.splitRight")
+			a.draw()
+			t2 := a.terminalActive
+			p2 := a.paneForTerminalTab(t2)
+			if p1 == nil || p2 == nil || p1 == p2 || t1 == nil || t2 == nil {
+				t.Fatal("failed to start two split terminal panes")
+			}
+
+			// 2. Switch p1 to Problems and kill its shell t1.
+			a.setActivePane(p1)
+			a.execute("view.problems")
+			a.draw()
+			a.execute("terminal.kill")
+			a.draw()
+			if !t1.closed || p1.Kind != paneProblems || p1.Hidden || !a.panelVisible {
+				t.Fatalf("expected p1 visible in Problems after killing t1: closed=%v kind=%v hidden=%v panelVis=%v",
+					t1.closed, p1.Kind, p1.Hidden, a.panelVisible)
+			}
+
+			// 3. Focus p2 (the only remaining shell) and close/kill it.
+			a.setActivePane(p2)
+			a.draw()
+			a.execute(tc.cmd)
+			a.draw()
+
+			if !t2.closed || len(a.terminals) != 0 {
+				t.Fatalf("%s did not close the second terminal shell: closed=%v remaining=%d", tc.cmd, t2.closed, len(a.terminals))
+			}
+			if a.findPane(p2.ID) != nil || len(a.panelPanes()) != 1 {
+				t.Fatalf("%s did not remove the second terminal pane: found=%v panels=%d", tc.cmd, a.findPane(p2.ID) != nil, len(a.panelPanes()))
+			}
+			if !a.panelVisible || p1.Hidden || p1.Kind != paneProblems {
+				t.Fatalf("%s hid surviving Problems pane: panelVis=%v p1.Hidden=%v kind=%v", tc.cmd, a.panelVisible, p1.Hidden, p1.Kind)
+			}
+			if a.activePaneID != p1.ID || a.focus != "problems" || a.panel != "Problems" {
+				t.Fatalf("%s did not focus surviving Problems pane: activePane=%d (want %d) focus=%q panel=%q",
+					tc.cmd, a.activePaneID, p1.ID, a.focus, a.panel)
+			}
+		})
+	}
+}
