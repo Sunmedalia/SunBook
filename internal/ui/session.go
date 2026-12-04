@@ -11,7 +11,7 @@ import (
 	"sunbook/internal/editor"
 )
 
-const workspaceSessionVersion = 1
+const workspaceSessionVersion = 2
 
 type sessionTab struct {
 	Path   string `json:"path"`
@@ -20,10 +20,27 @@ type sessionTab struct {
 	Left   int    `json:"left,omitempty"`
 }
 
+type sessionPaneNode struct {
+	Axis      string           `json:"axis,omitempty"` // "horizontal" | "vertical"
+	Ratio     float64          `json:"ratio,omitempty"`
+	First     *sessionPaneNode `json:"first,omitempty"`
+	Second    *sessionPaneNode `json:"second,omitempty"`
+	ID        int              `json:"id,omitempty"`
+	Tabs      []sessionTab     `json:"tabs,omitempty"`
+	ActiveTab string           `json:"activeTab,omitempty"`
+}
+
 type workspaceSession struct {
-	Version     int          `json:"version"`
-	Root        string       `json:"root"`
-	Tabs        []sessionTab `json:"tabs"`
+	Version      int              `json:"version"`
+	Root         string           `json:"root"`
+	Layout       *sessionPaneNode `json:"layout,omitempty"`
+	ActivePaneID int              `json:"activePaneId,omitempty"`
+	PanelDock    string           `json:"panelDock,omitempty"`
+	PanelWidth   int              `json:"panelWidth,omitempty"`
+	PanelHeight  int              `json:"panelHeight,omitempty"`
+
+	// Legacy v1 fields retained for backward-compatible loading.
+	Tabs        []sessionTab `json:"tabs,omitempty"`
 	ActiveTab   string       `json:"activeTab,omitempty"`
 	Split       bool         `json:"split,omitempty"`
 	SplitRatio  float64      `json:"splitRatio,omitempty"`
@@ -66,59 +83,130 @@ func (a *App) saveSession() error {
 	if !a.sessionEnabled() {
 		return nil
 	}
+	a.reconcileLegacyMutations()
 	ws := a.workspace()
 	sessionKey := ws.SessionKey(a.root)
 	path := sessionFilePath(a.cfg.FilePath, sessionKey)
 	if path == "" {
 		return nil
 	}
-	sess := workspaceSession{
-		Version:     workspaceSessionVersion,
-		Root:        sessionKey,
-		Split:       a.split,
-		SplitRatio:  a.splitRatio,
-		ActiveGroup: a.active,
-	}
-	for _, d := range a.docs {
-		if d.Path == "" {
-			continue
+
+	validPaths := map[string]bool{}
+	isRegularDoc := func(d *editor.Document) bool {
+		if d == nil || d.Path == "" {
+			return false
+		}
+		if ok, cached := validPaths[d.Path]; cached {
+			return ok
 		}
 		st, err := ws.Stat(a.ctx, d.Path)
-		if err != nil || !st.IsRegular {
+		ok := err == nil && st.IsRegular
+		validPaths[d.Path] = ok
+		return ok
+	}
+
+	var serialize func(n *paneNode) *sessionPaneNode
+	serialize = func(n *paneNode) *sessionPaneNode {
+		if n == nil {
+			return nil
+		}
+		if n.isLeaf() {
+			p := n.Pane
+			if p.Kind != paneEditor {
+				return nil
+			}
+			sn := &sessionPaneNode{ID: p.ID}
+			for _, d := range p.Tabs {
+				if !isRegularDoc(d) {
+					continue
+				}
+				tab := sessionTab{Path: d.Path}
+				if v := p.ViewCache[d]; v != nil {
+					tab.Cursor = v.Head()
+					tab.Top = v.Top
+					tab.Left = v.Left
+				}
+				sn.Tabs = append(sn.Tabs, tab)
+			}
+			if len(sn.Tabs) == 0 {
+				return nil
+			}
+			if p.ActiveDoc != nil && isRegularDoc(p.ActiveDoc) {
+				sn.ActiveTab = p.ActiveDoc.Path
+			} else {
+				sn.ActiveTab = sn.Tabs[0].Path
+			}
+			return sn
+		}
+		first := serialize(n.First)
+		second := serialize(n.Second)
+		if first == nil {
+			return second
+		}
+		if second == nil {
+			return first
+		}
+		axis := "horizontal"
+		if n.Axis == splitVertical {
+			axis = "vertical"
+		}
+		return &sessionPaneNode{
+			Axis:   axis,
+			Ratio:  clampRatio(n.Ratio),
+			First:  first,
+			Second: second,
+		}
+	}
+
+	layoutTree := serialize(a.paneRoot)
+
+	// Build flat master tab list too so any empty-session check and metadata remain consistent.
+	var flatTabs []sessionTab
+	for _, d := range a.docs {
+		if !isRegularDoc(d) {
 			continue
 		}
 		tab := sessionTab{Path: d.Path}
-		if v := a.viewCache[0][d]; v != nil {
-			tab.Cursor = v.Head()
-			tab.Top = v.Top
-			tab.Left = v.Left
-		} else if v := a.viewCache[1][d]; v != nil {
-			tab.Cursor = v.Head()
-			tab.Top = v.Top
-			tab.Left = v.Left
+		for _, p := range a.editorPanes() {
+			if v := p.ViewCache[d]; v != nil {
+				tab.Cursor = v.Head()
+				tab.Top = v.Top
+				tab.Left = v.Left
+				break
+			}
 		}
-		sess.Tabs = append(sess.Tabs, tab)
+		flatTabs = append(flatTabs, tab)
 	}
-	if len(sess.Tabs) == 0 {
+	if len(flatTabs) == 0 || layoutTree == nil {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
 	}
+
+	sess := workspaceSession{
+		Version:      workspaceSessionVersion,
+		Root:         sessionKey,
+		Layout:       layoutTree,
+		ActivePaneID: a.activeEditorID,
+		PanelDock:    a.panelDock,
+		PanelWidth:   a.panelWidth,
+		PanelHeight:  a.panelHeight,
+		Tabs:         flatTabs,
+		Split:        a.split,
+		SplitRatio:   a.splitRatio,
+		ActiveGroup:  a.active,
+	}
 	if a.views[0] != nil && a.views[0].Doc != nil && a.views[0].Doc.Path != "" {
 		sess.ActiveTab = a.views[0].Doc.Path
-	} else if a.view() != nil && a.view().Doc != nil && a.view().Doc.Path != "" {
-		sess.ActiveTab = a.view().Doc.Path
 	}
 	if a.split && a.views[1] != nil && a.views[1].Doc != nil && a.views[1].Doc.Path != "" {
 		sess.RightTab = a.views[1].Doc.Path
 		sess.RightCursor = a.views[1].Head()
 		sess.RightTop = a.views[1].Top
 		sess.RightLeft = a.views[1].Left
-	} else {
-		sess.Split = false
-		sess.ActiveGroup = 0
 	}
+
 	data, err := json.MarshalIndent(sess, "", "  ")
 	if err != nil {
 		return err
@@ -147,9 +235,141 @@ func (a *App) restoreSession() bool {
 	if err := json.Unmarshal(raw, &sess); err != nil {
 		return false
 	}
-	if sess.Version != workspaceSessionVersion || (sess.Root != sessionKey && filepath.Clean(sess.Root) != filepath.Clean(sessionKey)) || len(sess.Tabs) == 0 {
+	if sess.Root != sessionKey && filepath.Clean(sess.Root) != filepath.Clean(sessionKey) {
 		return false
 	}
+	if sess.Version == 2 && sess.Layout != nil {
+		return a.restoreSessionV2(sess)
+	}
+	if sess.Version == 1 && len(sess.Tabs) > 0 {
+		return a.restoreSessionV1(sess)
+	}
+	return false
+}
+
+func (a *App) restoreSessionV2(sess workspaceSession) bool {
+	ws := a.workspace()
+	opened := map[string]*editor.Document{}
+
+	openRegular := func(rawPath string) *editor.Document {
+		if rawPath == "" {
+			return nil
+		}
+		if d := opened[rawPath]; d != nil {
+			return d
+		}
+		resolved := a.resolveOpenDocPath(rawPath)
+		if d := opened[resolved]; d != nil {
+			opened[rawPath] = d
+			return d
+		}
+		st, err := ws.Stat(a.ctx, resolved)
+		if err != nil || !st.IsRegular {
+			return nil
+		}
+		d, err := editor.OpenWith(ws.FileStore(), resolved)
+		if err != nil {
+			return nil
+		}
+		a.docs = append(a.docs, d)
+		a.scheduleHighlight(d)
+		a.startLanguage(d)
+		opened[rawPath] = d
+		opened[resolved] = d
+		opened[d.Path] = d
+		return d
+	}
+
+	// Open master list first to preserve global document ordering.
+	for _, tab := range sess.Tabs {
+		openRegular(tab.Path)
+	}
+
+	idMap := map[int]int{}
+	var build func(sn *sessionPaneNode) *paneNode
+	build = func(sn *sessionPaneNode) *paneNode {
+		if sn == nil {
+			return nil
+		}
+		if sn.First != nil || sn.Second != nil {
+			first := build(sn.First)
+			second := build(sn.Second)
+			if first == nil {
+				return second
+			}
+			if second == nil {
+				return first
+			}
+			axis := splitHorizontal
+			if sn.Axis == "vertical" {
+				axis = splitVertical
+			}
+			ratio := sn.Ratio
+			if ratio < minSplitRatio || ratio > maxSplitRatio {
+				ratio = 0.5
+			}
+			return &paneNode{Axis: axis, Ratio: ratio, First: first, Second: second}
+		}
+		p := a.newPane(paneEditor)
+		for _, tab := range sn.Tabs {
+			d := openRegular(tab.Path)
+			if d == nil || p.hasDoc(d) {
+				continue
+			}
+			p.Tabs = append(p.Tabs, d)
+			v := editor.NewView(d)
+			v.Set(tab.Cursor, false)
+			v.Top = max(0, min(tab.Top, max(0, d.Buffer.LineCount()-1)))
+			v.Left = max(0, tab.Left)
+			p.ViewCache[d] = v
+		}
+		if len(p.Tabs) == 0 {
+			return nil
+		}
+		if ad := opened[sn.ActiveTab]; ad != nil && p.hasDoc(ad) {
+			p.ActiveDoc = ad
+		} else {
+			p.ActiveDoc = p.Tabs[0]
+		}
+		if sn.ID != 0 {
+			idMap[sn.ID] = p.ID
+		}
+		return &paneNode{Pane: p}
+	}
+
+	root := build(sess.Layout)
+	if root == nil || len(a.docs) == 0 {
+		a.docs = nil
+		a.initPaneTree()
+		return false
+	}
+
+	a.paneRoot = root
+	a.maximizedPaneID = 0
+	if mapped := idMap[sess.ActivePaneID]; mapped != 0 && a.findPane(mapped) != nil {
+		a.activeEditorID = mapped
+		a.activePaneID = mapped
+	} else if eds := a.editorPanes(); len(eds) > 0 {
+		a.activeEditorID = eds[0].ID
+		a.activePaneID = eds[0].ID
+	}
+	if sess.PanelDock == "bottom" || sess.PanelDock == "right" || sess.PanelDock == "left" || sess.PanelDock == "top" {
+		a.panelDock = sess.PanelDock
+	}
+	if sess.PanelWidth >= minRootRightPanelW {
+		a.panelWidth = sess.PanelWidth
+	}
+	if sess.PanelHeight >= 4 {
+		a.panelHeight = sess.PanelHeight
+	}
+	a.focus = "editor"
+	a.lastMirroredSplitRatio = a.splitRatio
+	a.syncLegacyMirrors()
+	return true
+}
+
+func (a *App) restoreSessionV1(sess workspaceSession) bool {
+	ws := a.workspace()
 	opened := map[string]*editor.Document{}
 	for _, tab := range sess.Tabs {
 		if tab.Path == "" || opened[tab.Path] != nil {
@@ -172,34 +392,43 @@ func (a *App) restoreSession() bool {
 	if len(a.docs) == 0 {
 		return false
 	}
-	a.active = 0
+	eds := a.editorPanes()
+	if len(eds) == 0 {
+		return false
+	}
+	leftPane := eds[0]
 	if doc := opened[sess.ActiveTab]; doc != nil {
-		a.activate(doc)
+		a.activateDocInPane(leftPane, doc)
 	} else {
-		a.activate(a.docs[0])
+		a.activateDocInPane(leftPane, a.docs[0])
 	}
 	if sess.Split {
-		if sess.SplitRatio >= 0.2 && sess.SplitRatio <= 0.8 {
-			a.splitRatio = sess.SplitRatio
-		}
 		rightDoc := opened[sess.RightTab]
 		if rightDoc == nil {
-			rightDoc = a.views[0].Doc
+			rightDoc = leftPane.ActiveDoc
 		}
-		a.split = true
-		a.active = 1
-		a.activate(rightDoc)
-		if rv := a.views[1]; rv != nil {
-			rv.Set(sess.RightCursor, false)
-			rv.Top = max(0, min(sess.RightTop, max(0, rv.Doc.Buffer.LineCount()-1)))
-			rv.Left = max(0, sess.RightLeft)
-		}
-		if sess.ActiveGroup == 0 || sess.ActiveGroup == 1 {
-			a.active = sess.ActiveGroup
-		} else {
-			a.active = 0
+		rightPane := a.splitEditorAxis(splitHorizontal)
+		if rightPane != nil {
+			if sess.SplitRatio >= minSplitRatio && sess.SplitRatio <= maxSplitRatio {
+				if n := a.primaryEditorSplitNode(); n != nil {
+					n.Ratio = sess.SplitRatio
+				}
+			}
+			a.activateDocInPane(rightPane, rightDoc)
+			if rv := rightPane.activeView(); rv != nil {
+				rv.Set(sess.RightCursor, false)
+				rv.Top = max(0, min(sess.RightTop, max(0, rv.Doc.Buffer.LineCount()-1)))
+				rv.Left = max(0, sess.RightLeft)
+			}
+			if sess.ActiveGroup == 1 {
+				a.setActivePane(rightPane)
+			} else {
+				a.setActivePane(leftPane)
+			}
 		}
 	}
 	a.focus = "editor"
+	a.lastMirroredSplitRatio = a.splitRatio
+	a.syncLegacyMirrors()
 	return true
 }

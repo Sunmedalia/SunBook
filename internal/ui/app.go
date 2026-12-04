@@ -43,6 +43,7 @@ type button struct {
 	rect
 	Command, Hint string
 	Disabled      bool
+	PaneID        int
 }
 type item struct {
 	Label, Detail string
@@ -169,6 +170,22 @@ type App struct {
 	active                                                int
 	split                                                 bool
 	splitRatio                                            float64
+	paneRoot                                              *paneNode
+	activePaneID, activeEditorID                          int
+	maximizedPaneID, nextPaneID                           int
+	workArea                                              rect
+	dividers                                              []paneDivider
+	paneTabHits                                           []paneTabHit
+	paneActions                                           []paneActionHit
+	hoverPaneAction                                       string
+	dragDivider, hoverDivider                             *paneNode
+	dividerClickTime                                      time.Time
+	dividerClickNode                                      *paneNode
+	collapsedPaneCount                                    int
+	lastMirroredActive                                    int
+	lastMirroredSplitRatio                                float64
+	lastMirroredPanelVis, lastMirroredPanelMax            bool
+	lastMirroredPanel, lastMirroredPanelDock              string
 	zen, zenSavedSidebar, zenSavedPanel                   bool
 	sidebar                                               bool
 	sidebarView                                           string
@@ -335,6 +352,7 @@ type App struct {
 	pressedUntil                          time.Time
 	drag                                  string
 	dragGroup                             int
+	dragPaneID                            int
 	lastButtons                           tcell.ButtonMask
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
@@ -402,6 +420,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	for i := range a.viewCache {
 		a.viewCache[i] = map[*editor.Document]*editor.View{}
 	}
+	a.initPaneTree()
 	a.highlightDue = map[*editor.Document]time.Time{}
 	a.sidebarView = "Explorer"
 	a.searchOptions.Regex = true
@@ -450,7 +469,30 @@ func (a *App) effectiveShell() string {
 	return a.cfg.Shell
 }
 
-func (a *App) view() *editor.View { return a.views[a.active] }
+func (a *App) reconcileLegacyActive() {
+	if a.paneRoot == nil {
+		return
+	}
+	eds := a.editorPanes()
+	if a.active != a.lastMirroredActive && a.active >= 0 && a.active < len(eds) {
+		a.activeEditorID = eds[a.active].ID
+		if a.focus == "editor" {
+			a.activePaneID = a.activeEditorID
+		}
+		a.lastMirroredActive = a.active
+	}
+}
+func (a *App) view() *editor.View {
+	if a.paneRoot != nil {
+		a.reconcileLegacyActive()
+		if ed := a.activeEditorPane(); ed != nil {
+			if v := ed.activeView(); v != nil {
+				return v
+			}
+		}
+	}
+	return a.views[a.active]
+}
 func (a *App) post(f func()) {
 	select {
 	case a.updates <- func() { f(); a.invalidate() }:
@@ -558,6 +600,8 @@ func (a *App) Run() error {
 				a.invalidate()
 				a.tabDrag = nil
 				a.scrollDrag = nil
+				a.dragDivider = nil
+				a.hoverDivider = nil
 				a.screen.Sync()
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
@@ -611,9 +655,7 @@ func (a *App) Run() error {
 			// Keep PTY dimensions in step with layout before the next input event;
 			// frame coalescing must not delay shell resize behind subsequent keys.
 			a.layout()
-			if a.term != nil && a.panel == "Terminal" && a.panelRect.H > 0 {
-				_ = a.term.Resize(max(1, a.panelRect.W), max(1, a.panelRect.H))
-			}
+			a.resizeAllVisibleTerminals()
 			a.syncTerminalFocus()
 			a.refreshTerminalTheme()
 			a.detachIfClientDisconnected()
@@ -666,31 +708,13 @@ func (a *App) Close() {
 	}
 }
 func (a *App) addDocument(d *editor.Document) {
-	a.docs = append(a.docs, d)
+	a.ensureDocInMasterList(d)
 	a.activate(d)
 	a.scheduleHighlight(d)
 }
 func (a *App) activate(d *editor.Document) {
-	a.cancelCompletion()
-	a.clearLSPFloats()
-	a.semanticSel = semanticSelectionState{}
-	if a.split && a.views[1-a.active] != nil && a.views[1-a.active].Doc == d {
-		a.keepDocument(d)
-	}
-	a.rememberFile(d.Path)
-	a.gitViewSeq++
-	if a.comparison != nil {
-		a.comparison.Active = false
-	}
-	v := a.viewCache[a.active][d]
-	if v == nil {
-		v = editor.NewView(d)
-		a.viewCache[a.active][d] = v
-	}
-	a.views[a.active] = v
-	a.focus = "editor"
-	a.completion = nil
-	a.onGitDocumentActivated(d)
+	a.reconcileLegacyActive()
+	a.activateDocInPane(a.ensurePaneTree(), d)
 }
 func (a *App) open(path string) error {
 	return a.openFile(path, false)
@@ -712,6 +736,8 @@ func (a *App) openNavigate(path string) error {
 	return a.openResolvedFile(resolved, false)
 }
 func (a *App) openResolvedFile(path string, preview bool) error {
+	a.reconcileLegacyActive()
+	targetPane := a.ensurePaneTree()
 	ws := a.workspace()
 	for _, d := range a.docs {
 		if d.Path == path {
@@ -719,7 +745,7 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 			if !preview {
 				a.keepDocument(d)
 			}
-			a.activate(d)
+			a.activateDocInPane(targetPane, d)
 			if !preview && wasPreview {
 				a.notifyPreviewPromoted(d)
 			}
@@ -732,27 +758,37 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 	}
 	// Read successfully before replacing a preview. A failed open must leave
 	// the current document and its selection intact.
-	old, slot := a.preview, len(a.docs)
+	old, slot := a.preview, len(targetPane.Tabs)
 	if preview && old != nil {
-		if old.Dirty() || a.split && a.views[1-a.active] != nil && a.views[1-a.active].Doc == old {
+		if old.Dirty() || a.docVisibleInOtherEditorPane(old, targetPane.ID) {
 			a.keepDocument(old)
 			old = nil
 		} else {
-			for i, doc := range a.docs {
+			foundSlot := false
+			for i, doc := range targetPane.Tabs {
 				if doc == old {
 					slot = i
+					foundSlot = true
 					break
+				}
+			}
+			if !foundSlot {
+				// Preview lives in a different pane; keep it unless unused.
+				if a.docOpenPaneCount(old) > 0 {
+					old = nil
 				}
 			}
 		}
 	}
-	a.addDocument(d)
+	a.ensureDocInMasterList(d)
+	a.activateDocInPane(targetPane, d)
+	a.scheduleHighlight(d)
 	if preview {
 		if old != nil {
 			// The new document is already active, so closing the clean preview
 			// neither prompts nor creates an intermediate untitled document.
 			a.closeDocument(old)
-			a.reorderDocument(d, slot)
+			a.reorderTabInPane(targetPane, d, slot)
 		}
 		a.preview = d
 		a.previewSourcePath = path
@@ -777,9 +813,12 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	if promotePreview {
 		a.keepDocument(d)
 	}
-	for _, cache := range a.viewCache {
-		if v := cache[d]; v != nil {
-			if v != a.view() {
+	curView := a.view()
+	seenViews := map[*editor.View]bool{}
+	for _, p := range a.editorPanes() {
+		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
+			seenViews[v] = true
+			if v != curView {
 				for i, s := range v.Selections {
 					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
 				}
@@ -858,14 +897,10 @@ func (a *App) splitEditor() {
 	if a.comparison != nil {
 		a.comparison.Active = false
 	}
-	if a.split {
-		a.split = false
-		a.active = 0
+	if len(a.editorPanes()) > 1 {
+		a.closeOtherPanes()
 	} else {
-		a.keepDocument(a.views[0].Doc)
-		a.split = true
-		a.active = 1
-		a.activate(a.views[0].Doc)
+		a.splitEditorAxis(splitHorizontal)
 	}
 	a.focus = "editor"
 }
@@ -879,53 +914,100 @@ func (a *App) setCursorStyle(cs tcell.CursorStyle) {
 
 func (a *App) toggleTerminal() {
 	a.termPrefix = ""
-	a.panelVisible = true
-	a.panel = "Terminal"
 	if a.focus == "terminal" {
 		a.panelMaximized = false
+		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
+			a.maximizedPaneID = 0
+		}
 		a.termFind = nil
+		if ed := a.activeEditorPane(); ed != nil {
+			a.activePaneID = ed.ID
+		}
 		a.focus = "editor"
-	} else {
-		a.focus = "terminal"
-		a.startTerminal()
+		a.syncLegacyMirrors()
+		a.syncTerminalFocus()
+		return
 	}
+	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
+	a.setActivePane(p)
+	a.startTerminalInPane(p)
 	a.syncTerminalFocus()
 }
 func (a *App) showTerminal() {
-	a.panelVisible = true
-	a.panel = "Terminal"
-	a.focus = "terminal"
-	a.startTerminal()
+	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
+	a.setActivePane(p)
+	a.startTerminalInPane(p)
 	a.syncTerminalFocus()
 }
 func (a *App) hidePanel() {
-	a.termPrefix = ""
-	a.panelVisible = false
-	a.panelMaximized = false
-	a.termFind = nil
-	if a.focus == "terminal" || a.focus == "problems" {
-		a.focus = "editor"
-	}
-	a.syncTerminalFocus()
+	a.hidePanelPanes()
 }
 func (a *App) togglePanelMaximize() {
 	if !a.panelVisible {
-		a.panelVisible = true
+		a.showPanelPanes()
+	}
+	if !a.panelVisible {
+		return
+	}
+	p := a.activePanelPane()
+	if p == nil || p.Hidden {
+		return
 	}
 	a.panelMaximized = !a.panelMaximized
-	if a.panelMaximized && a.panel == "Terminal" {
-		a.focus = "terminal"
+	if a.panelMaximized {
+		a.maximizedPaneID = p.ID
+		if p.Kind == paneTerminal {
+			a.activePaneID = p.ID
+			a.focus = "terminal"
+		}
+	} else if a.maximizedPaneID == p.ID {
+		a.maximizedPaneID = 0
 	}
+	a.syncLegacyMirrors()
 	a.invalidate()
 }
 func (a *App) killTerminal() {
 	a.removeTerminal(a.terminalActive)
 }
 func (a *App) startTerminal() {
-	if a.term != nil {
+	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
 		return
 	}
-	a.newTerminal()
+	a.startTerminalInPane(p)
+}
+func (a *App) startTerminalInPane(p *pane) {
+	if p == nil {
+		return
+	}
+	p.pruneClosedTerms()
+	if p.Kind == paneTerminal && p.ActiveTerm != nil && !p.ActiveTerm.closed && p.ActiveTerm.session != nil {
+		a.syncActiveTerminalFromPane(p)
+		return
+	}
+	if a.terminalActive != nil && !a.terminalActive.closed && a.terminalActive.session != nil {
+		owner := a.paneForTerminalTab(a.terminalActive)
+		if owner == nil || owner == p {
+			if !p.hasTerm(a.terminalActive) {
+				p.Terms = append(p.Terms, a.terminalActive)
+			}
+			p.ActiveTerm = a.terminalActive
+			a.syncActiveTerminalFromPane(p)
+			return
+		}
+		if a.selectTerminalInPane(owner, a.terminalActive) {
+			return
+		}
+		// Fallback owner is hidden and unhiding it would exceed maxTotalPanes;
+		// start a live shell in p (already visible) rather than bypassing the limit.
+	}
+	a.newTerminalInPane(p, a.root)
 }
 func (a *App) save(d *editor.Document, done func()) {
 	if a.requireDocumentWritable(d) {
@@ -1085,6 +1167,12 @@ func (a *App) confirmDocument(d *editor.Document, done func()) {
 	a.choose("Save changes to "+d.Name()+"?", []item{{Label: "Save", Action: func() { a.save(d, done) }}, {Label: "Discard", Action: done}, {Label: "Cancel"}})
 }
 func (a *App) closeDocument(d *editor.Document) {
+	a.closeDocumentInternal(nil, d, false)
+}
+func (a *App) closeDocumentFromPane(p *pane, d *editor.Document) {
+	a.closeDocumentInternal(p, d, true)
+}
+func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collapseEmptyOrigin bool) {
 	comparison := a.comparison
 	wasComparing := a.comparing()
 	a.confirmDocument(d, func() {
@@ -1129,14 +1217,35 @@ func (a *App) closeDocument(d *editor.Document) {
 		if len(a.docs) == 0 {
 			a.docs = append(a.docs, editor.New())
 		}
-		old := a.active
-		for i, v := range a.views {
-			if v != nil && v.Doc == d {
-				a.active = i
-				a.activate(a.docs[0])
+		oldEditorID := a.activeEditorID
+		eds := a.editorPanes()
+		for _, p := range eds {
+			emptied := a.removeTabFromPaneOnly(p, d)
+			if emptied {
+				if collapseEmptyOrigin && originPane != nil && p.ID == originPane.ID && len(a.editorPanes()) > 1 {
+					a.removePaneNode(p.ID)
+					continue
+				}
+				p.Tabs = []*editor.Document{a.docs[0]}
+				p.ActiveDoc = a.docs[0]
+				_ = p.activeView()
+			} else if p.ActiveDoc == nil && len(p.Tabs) > 0 {
+				p.ActiveDoc = p.Tabs[0]
+				_ = p.activeView()
 			}
 		}
-		a.active = old
+		if a.findPane(oldEditorID) != nil {
+			a.activeEditorID = oldEditorID
+			if a.focus == "editor" {
+				a.activePaneID = oldEditorID
+			}
+		} else if rem := a.editorPanes(); len(rem) > 0 {
+			a.activeEditorID = rem[0].ID
+			if a.focus == "editor" {
+				a.activePaneID = rem[0].ID
+			}
+		}
+		a.syncLegacyMirrors()
 		if wasComparing && comparison == a.comparison {
 			a.comparison.Active = true
 		}

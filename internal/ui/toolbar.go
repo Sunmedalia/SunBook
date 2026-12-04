@@ -108,6 +108,15 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 	return a.drawButtonForMode(a.effectiveActivityIcons(), x, y, label, id, hint, active, true)
 }
 
+func (a *App) drawPaneButton(paneID, x, y int, label, id, hint string, active bool) int {
+	n := len(a.buttons)
+	w := a.drawButton(x, y, label, id, hint, active)
+	if len(a.buttons) > n {
+		a.buttons[len(a.buttons)-1].PaneID = paneID
+	}
+	return w
+}
+
 func (a *App) drawButtonForMode(mode string, x, y int, label, id, hint string, active, interactive bool) int {
 	icon, rest, hasIcon := a.splitButtonIcon(mode, id, label)
 	return a.drawButtonParts(x, y, label, icon, rest, hasIcon, id, hint, active, interactive)

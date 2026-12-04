@@ -213,6 +213,9 @@ func (a *App) applyMouseCapture() {
 	// terminal, so a later re-enable must not treat the next click as the
 	// continuation of a stale drag.
 	a.drag = ""
+	a.dragDivider = nil
+	a.hoverDivider = nil
+	a.hoverPaneAction = ""
 	a.lastButtons = 0
 	a.tabDrag = nil
 	a.scrollDrag = nil

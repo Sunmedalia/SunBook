@@ -162,6 +162,9 @@ func (a *App) clearInlineCompletion() {
 	a.inlineCompletionPending = nil
 	a.inlineCompletionInFlight = false
 	a.ghostVirtual = [2]ghostVirtualSpan{}
+	for _, p := range a.editorPanes() {
+		p.GhostVirtual = ghostVirtualSpan{}
+	}
 	if changed {
 		a.invalidate()
 	}
@@ -713,6 +716,17 @@ func (a *App) cycleInlineCompletion(delta int) {
 
 func (a *App) activeGhostLinesFor(group int) ([]string, bool) {
 	if group != a.active || !a.inlineCompletionActive() {
+		return nil, false
+	}
+	txt := a.inlineCompletion.currentText()
+	if txt == "" {
+		return nil, false
+	}
+	return strings.Split(txt, "\n"), true
+}
+
+func (a *App) activeGhostLinesForPane(p *pane) ([]string, bool) {
+	if p == nil || p.ID != a.activeEditorID || !a.inlineCompletionActive() {
 		return nil, false
 	}
 	txt := a.inlineCompletion.currentText()

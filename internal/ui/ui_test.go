@@ -3,7 +3,6 @@ package ui
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -130,7 +129,7 @@ func TestCommandsAndDirtyClose(t *testing.T) {
 	}
 	a.palette()
 	a.modalInsert("split")
-	if len(a.modal.Visible) != 1 || !strings.Contains(a.modal.Visible[0].Label, "Split") {
+	if len(a.modal.Visible) < 1 || a.modal.Visible[0].Label != "View: Toggle Split Editor" {
 		t.Fatal(a.modal.Visible)
 	}
 	a.modalAccept()
