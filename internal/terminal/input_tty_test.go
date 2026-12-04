@@ -228,10 +228,24 @@ func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T
 			bufSz:  64,
 		},
 		{
-			name:   "split UTF-8 C1 CSI starts bracketed paste",
+			name:   "split UTF-8 C1 CSI starts and ends bracketed paste",
 			term:   "xterm-256color",
-			chunks: [][]byte{{0xC2}, {0x9B}, []byte("200~\x1b\r\x1b[201~\x1b\r")},
-			want:   "\xc2\x9b200~\x1b\r\x1b[201~\x1b[13;3u",
+			chunks: [][]byte{{0xC2}, {0x9B}, []byte("200~\x1b\r"), {0xC2}, {0x9B}, []byte("20"), []byte("1~\x1b\r")},
+			want:   "\xc2\x9b200~\x1b\r\xc2\x9b201~\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "UTF-8 continuation byte 0x9B inside paste does not end paste prematurely",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1b[200~⚛201~\x1b\r"), {0xC2}, {0x9B}, []byte("201~\x1b\r")},
+			want:   "\x1b[200~⚛201~\x1b\r\xc2\x9b201~\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "raw 8-bit C1 CSI starts and ends bracketed paste",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x9b200~\x1b\r\x9b201~\x1b\r")},
+			want:   "\x9b200~\x1b\r\x9b201~\x1b[13;3u",
 			bufSz:  64,
 		},
 	}
@@ -710,5 +724,84 @@ func TestInputTtyMatchesTcellC1ControlHandlingInTcell(t *testing.T) {
 	got = readNextKey(t, scr, 2*time.Second)
 	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
 		t.Fatalf("after split C1 U+0081: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+}
+
+func waitForPasteEvent(t *testing.T, scr tcell.Screen, wantStart bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case ev := <-scr.EventQ():
+			if pe, ok := ev.(*tcell.EventPaste); ok {
+				if pe.Start() != wantStart {
+					t.Fatalf("got EventPaste(start=%v), want start=%v", pe.Start(), wantStart)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for EventPaste(start=%v)", wantStart)
+		}
+	}
+}
+
+func TestInputTtyC1BracketedPasteEndResumesAltEnterInTcell(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	// 1. Single-write UTF-8 C1 paste start (U+009B 200~) and end (U+009B 201~).
+	go func() {
+		_, _ = pw.Write([]byte("\xc2\x9b200~hi\xc2\x9b201~"))
+	}()
+	waitForPasteEvent(t, scr, true, 2*time.Second)
+	waitForPasteEvent(t, scr, false, 2*time.Second)
+
+	if _, err := pw.Write([]byte("\x1b\r")); err != nil {
+		t.Fatal(err)
+	}
+	got := readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after C1 bracketed paste: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+
+	// 2. Split UTF-8 C1 paste start and end across reads, followed by both single and split Alt+Enter.
+	go func() {
+		parts := [][]byte{
+			{0xC2}, {0x9B}, []byte("200~"),
+			[]byte("⚛201~"), // ⚛ (0xE2 0x9A 0x9B) must not terminate paste prematurely
+			{0xC2}, {0x9B}, []byte("20"), []byte("1~"),
+		}
+		for i, part := range parts {
+			if i > 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, _ = pw.Write(part)
+		}
+	}()
+	waitForPasteEvent(t, scr, true, 2*time.Second)
+	// Confirm ⚛ and "201~" arrive inside the paste before EventPaste(false).
+	for _, want := range []string{"⚛", "2", "0", "1", "~"} {
+		ke := readNextKey(t, scr, 2*time.Second)
+		if ke.Key() != tcell.KeyRune || ke.Str() != want {
+			t.Fatalf("inside C1 paste: got key=%v str=%q, want %q", ke.Key(), ke.Str(), want)
+		}
+	}
+	waitForPasteEvent(t, scr, false, 2*time.Second)
+
+	if _, err := pw.Write([]byte("\x1b\r")); err != nil {
+		t.Fatal(err)
+	}
+	got = readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("after split C1 bracketed paste: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
+	}
+
+	go func() {
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\r'})
+	}()
+	got = readNextKey(t, scr, 2*time.Second)
+	if got.Key() != tcell.KeyEnter || got.Modifiers() != tcell.ModAlt {
+		t.Fatalf("split Alt+Enter after split C1 bracketed paste: got key=%v str=%q mod=%v, want KeyEnter+ModAlt", got.Key(), got.Str(), got.Modifiers())
 	}
 }

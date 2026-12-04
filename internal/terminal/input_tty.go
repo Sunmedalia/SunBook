@@ -25,9 +25,18 @@ const (
 	inputStateStringEsc // saw ESC inside string, waiting for '\' or BEL
 )
 
-const (
-	bracketedPasteEnd = "\x1b[201~"
+type pasteEndState int
 
+const (
+	pasteEndNone  pasteEndState = iota
+	pasteEndEsc                 // saw ESC, expecting '['
+	pasteEnd2                   // saw CSI introducer (ESC [ or U+009B), expecting '2'
+	pasteEnd0                   // saw "CSI 2", expecting '0'
+	pasteEnd1                   // saw "CSI 20", expecting '1'
+	pasteEndTilde               // saw "CSI 201", expecting '~'
+)
+
+const (
 	// Match tcell/v3's escape and incomplete-sequence timeouts (input.go).
 	defaultInputEscapeTimeout = 50 * time.Millisecond
 	windowsInputEscapeTimeout = 125 * time.Millisecond
@@ -71,16 +80,16 @@ type InputTty struct {
 	seqTimeout   time.Duration
 	nowFn        func() time.Time
 
-	state         inputScanState
-	stateTime     time.Time
-	csiBuf        [16]byte
-	csiLen        int
-	csiTrunc      bool
-	csiHasInterm  bool
-	inPaste       bool
-	pasteEndMatch int
-	utfBuf        [utf8.UTFMax]byte
-	utfLen        int
+	state        inputScanState
+	stateTime    time.Time
+	csiBuf       [16]byte
+	csiLen       int
+	csiTrunc     bool
+	csiHasInterm bool
+	inPaste      bool
+	pasteEnd     pasteEndState
+	utfBuf       [utf8.UTFMax]byte
+	utfLen       int
 
 	heldEsc   int // 0, 1, or 2 ground-state ESC bytes awaiting disambiguation
 	heldEscAt time.Time
@@ -155,7 +164,7 @@ func (t *InputTty) Start() error {
 	t.resetDrain()
 	t.resetSequenceStateLocked()
 	t.inPaste = false
-	t.pasteEndMatch = 0
+	t.pasteEnd = pasteEndNone
 	t.utfLen = 0
 	t.heldEsc = 0
 	t.heldEscAt = time.Time{}
@@ -425,11 +434,6 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 	out := t.pending
 	for i := 0; i < len(raw); i++ {
 		b := raw[i]
-		if t.inPaste {
-			out = append(out, b)
-			t.advancePasteEndLocked(b)
-			continue
-		}
 
 		if t.utfLen > 0 {
 			if b&0xC0 == 0x80 {
@@ -440,7 +444,11 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 					r, size := utf8.DecodeRune(t.utfBuf[:t.utfLen])
 					t.utfLen = 0
 					if !(r == utf8.RuneError && size == 1) {
-						t.applyDecodedHighRuneLocked(r, now)
+						if t.inPaste {
+							t.advancePasteEndHighRuneLocked(r)
+						} else {
+							t.applyDecodedHighRuneLocked(r, now)
+						}
 					}
 				}
 				continue
@@ -450,17 +458,31 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 		}
 
 		if b >= 0x80 {
-			for t.heldEsc > 0 {
-				out = append(out, 0x1b)
-				t.heldEsc--
+			if t.inPaste {
+				t.pasteEnd = pasteEndNone
+			} else {
+				for t.heldEsc > 0 {
+					out = append(out, 0x1b)
+					t.heldEsc--
+				}
 			}
 			out = append(out, b)
 			if b >= 0xC2 && b <= 0xF4 {
 				t.utfBuf[0] = b
 				t.utfLen = 1
 			} else if b < 0xA0 {
-				t.applyDecodedHighRuneLocked(rune(b), now)
+				if t.inPaste {
+					t.advancePasteEndHighRuneLocked(rune(b))
+				} else {
+					t.applyDecodedHighRuneLocked(rune(b), now)
+				}
 			}
+			continue
+		}
+
+		if t.inPaste {
+			out = append(out, b)
+			t.advancePasteEndASCIILocked(b)
 			continue
 		}
 
@@ -549,7 +571,7 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 				} else {
 					if !t.csiTrunc && !t.csiHasInterm && b == '~' && string(t.csiBuf[:t.csiLen]) == "200" {
 						t.inPaste = true
-						t.pasteEndMatch = 0
+						t.pasteEnd = pasteEndNone
 					}
 					t.resetSequenceStateLocked()
 				}
@@ -599,19 +621,47 @@ func (t *InputTty) processLocked(raw []byte, now time.Time) {
 	t.pending = out
 }
 
-func (t *InputTty) advancePasteEndLocked(b byte) {
-	if b == bracketedPasteEnd[t.pasteEndMatch] {
-		t.pasteEndMatch++
-		if t.pasteEndMatch == len(bracketedPasteEnd) {
-			t.inPaste = false
-			t.pasteEndMatch = 0
-			t.resetSequenceStateLocked()
-		}
+func (t *InputTty) advancePasteEndHighRuneLocked(r rune) {
+	if r == 0x9B {
+		t.pasteEnd = pasteEnd2
 		return
 	}
-	if b == bracketedPasteEnd[0] {
-		t.pasteEndMatch = 1
-	} else {
-		t.pasteEndMatch = 0
+	t.pasteEnd = pasteEndNone
+}
+
+func (t *InputTty) advancePasteEndASCIILocked(b byte) {
+	if b == 0x1b {
+		t.pasteEnd = pasteEndEsc
+		return
 	}
+	switch t.pasteEnd {
+	case pasteEndEsc:
+		if b == '[' {
+			t.pasteEnd = pasteEnd2
+			return
+		}
+	case pasteEnd2:
+		if b == '2' {
+			t.pasteEnd = pasteEnd0
+			return
+		}
+	case pasteEnd0:
+		if b == '0' {
+			t.pasteEnd = pasteEnd1
+			return
+		}
+	case pasteEnd1:
+		if b == '1' {
+			t.pasteEnd = pasteEndTilde
+			return
+		}
+	case pasteEndTilde:
+		if b == '~' {
+			t.inPaste = false
+			t.pasteEnd = pasteEndNone
+			t.resetSequenceStateLocked()
+			return
+		}
+	}
+	t.pasteEnd = pasteEndNone
 }
