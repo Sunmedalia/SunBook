@@ -167,17 +167,27 @@ func (a *App) editorCursorScreenPos() (int, int, bool) {
 	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
 		return 0, 0, false
 	}
+	ed := a.activeEditorPane()
 	r := a.rects[a.active]
+	var rows []editor.DisplayRow
+	sbW := a.editorScrollbarWidth(a.active)
+	if ed != nil && ed.BodyRect.W > 0 {
+		r = ed.BodyRect
+		rows = ed.EditorRows
+		sbW = a.editorScrollbarWidthForPane(ed)
+	} else {
+		rows = a.editorRows[a.active]
+	}
 	if r.W <= 0 || r.H <= 0 {
 		return 0, 0, false
 	}
 	b := v.Doc.Buffer
 	gutter := a.gutter(v)
-	textRight := r.X + r.W - a.editorScrollbarWidth(a.active)
+	textRight := r.X + r.W - sbW
 	row, colByte := b.Position(v.Head())
 	var cx, cy int
 	found := false
-	if rows := a.editorRows[a.active]; len(rows) > 0 {
+	if len(rows) > 0 {
 		left := v.Left
 		if a.cfg.WordWrap == "on" {
 			left = 0

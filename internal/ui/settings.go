@@ -75,9 +75,11 @@ func (a *App) toggleWordWrap() {
 		a.cfg.WordWrap = "off"
 	} else {
 		a.cfg.WordWrap = "on"
-		for _, v := range a.views {
-			if v != nil {
-				v.Left = 0
+		for _, p := range a.editorPanes() {
+			for _, v := range p.ViewCache {
+				if v != nil {
+					v.Left = 0
+				}
 			}
 		}
 	}

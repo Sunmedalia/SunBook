@@ -25,7 +25,7 @@ func (a *App) registerCommands() {
 		{"file.save", "File: Save", "ctrl+s", func() { a.save(a.view().Doc, nil) }},
 		{"file.saveAs", "File: Save As…", "ctrl+shift+s", func() { a.saveAs(a.view().Doc, nil) }},
 		{"file.saveAll", "File: Save All", "", a.saveAll},
-		{"file.close", "File: Close Tab", "ctrl+w", func() { a.closeDocument(a.view().Doc) }},
+		{"file.close", "File: Close Tab", "ctrl+w", func() { a.closeTabInPane(a.activeEditorPane(), a.view().Doc) }},
 		{"file.editPreview", "File: Edit Preview Tab", "", a.editPreviewDocument},
 		{"file.rename", "File: Rename…", "", a.renameFile},
 		{"file.delete", "File: Delete Current File…", "", func() { a.confirmDeleteFile(a.view().Doc.Path) }},
@@ -129,33 +129,46 @@ func (a *App) registerCommands() {
 		{"explorer.clearFilter", "Explorer: Clear Filter", "", func() { a.setTreeQuery(""); a.focus = "filter" }},
 		{"explorer.refresh", "Explorer: Refresh", "", a.scanTree},
 		{"view.split", "View: Toggle Split Editor", "ctrl+\\", a.splitEditor},
-		{"view.other", "View: Focus Other Editor", "ctrl+k ctrl+o", func() {
-			if a.split {
-				a.active = 1 - a.active
-			}
-			a.focus = "editor"
-		}},
+		{"view.splitRight", "View: Split Editor Right", "ctrl+k \\", func() { a.splitEditorAxis(splitHorizontal) }},
+		{"view.splitDown", "View: Split Editor Down", "ctrl+k -", func() { a.splitEditorAxis(splitVertical) }},
+		{"view.closePane", "View: Close Active Pane", "ctrl+k w", a.closeActivePane},
+		{"view.closeOtherPanes", "View: Close Other Panes", "ctrl+k o", a.closeOtherPanes},
+		{"view.other", "View: Focus Other Pane", "ctrl+k ctrl+o", func() { a.cycleVisiblePane(1); a.syncTerminalFocus() }},
+		{"view.focusLeft", "View: Focus Pane Left", "ctrl+k left", func() { a.focusPaneDirection("left") }},
+		{"view.focusRight", "View: Focus Pane Right", "ctrl+k right", func() { a.focusPaneDirection("right") }},
+		{"view.focusUp", "View: Focus Pane Up", "ctrl+k up", func() { a.focusPaneDirection("up") }},
+		{"view.focusDown", "View: Focus Pane Down", "ctrl+k down", func() { a.focusPaneDirection("down") }},
+		{"view.swapPane", "View: Swap Pane", "ctrl+k s", a.swapActivePane},
+		{"view.toggleSplitAxis", "View: Flip Split Orientation", "ctrl+k f", a.toggleSplitAxis},
+		{"view.equalizeSplits", "View: Reset Split Sizes (Equalize)", "ctrl+k =", a.equalizeSplits},
+		{"view.paneMaximize", "View: Toggle Maximize Active Pane", "ctrl+k m", a.toggleMaximizePane},
+		{"view.moveTabNextPane", "View: Move Tab to Next Pane", "ctrl+k ctrl+m", a.moveActiveTabToNextPane},
+		{"view.resizePaneWider", "View: Resize Pane Wider", "ctrl+k ]", func() { a.resizeActivePane(splitHorizontal, 0.05) }},
+		{"view.resizePaneNarrower", "View: Resize Pane Narrower", "ctrl+k [", func() { a.resizeActivePane(splitHorizontal, -0.05) }},
 		{"view.nextTab", "View: Next Tab", "ctrl+tab", func() { a.nextTab(1) }},
 		{"view.previousTab", "View: Previous Tab", "ctrl+shift+tab", func() { a.nextTab(-1) }},
 		{"view.panel", "View: Toggle Panel", "ctrl+j", func() {
-			a.panelVisible = !a.panelVisible
-			if !a.panelVisible {
-				a.focus = "editor"
+			if a.panelVisible {
+				a.hidePanelPanes()
+			} else {
+				a.showPanelPanes()
 			}
 		}},
 		{"view.terminal", "View: Focus Terminal", "f4", a.toggleTerminal},
 		{"view.showTerminal", "Terminal: Show Terminal", "", a.showTerminal},
 		{"view.panelDock", "View: Toggle Panel Position (Bottom / Right)", "", func() {
 			if a.panelDock == "right" {
-				a.panelDock = "bottom"
+				a.dockPanelTo("bottom")
 			} else {
-				a.panelDock = "right"
+				a.dockPanelTo("right")
 			}
 		}},
 		{"view.panelMaximize", "View: Toggle Maximize Panel", "", a.togglePanelMaximize},
 		{"view.hidePanel", "View: Hide Bottom Panel", "", a.hidePanel},
 		{"terminal.kill", "Terminal: Kill Shell Session", "", a.killTerminal},
 		{"terminal.new", "Terminal: New Terminal", "", a.newTerminal},
+		{"terminal.splitRight", "Terminal: Split Terminal Right", "", func() { a.splitTerminalPane(splitHorizontal) }},
+		{"terminal.splitDown", "Terminal: Split Terminal Down", "", func() { a.splitTerminalPane(splitVertical) }},
 		{"terminal.newInFileDir", "Terminal: New Terminal in Current File Folder", "", a.newTerminalInFileDir},
 		{"terminal.restart", "Terminal: Restart Session", "", func() { a.restartTerminal(a.terminalActive) }},
 		{"terminal.clear", "Terminal: Clear Buffer", "", a.clearTerminal},
@@ -174,7 +187,10 @@ func (a *App) registerCommands() {
 		{"terminal.next", "Terminal: Next Session", "", func() { a.nextTerminal(1) }},
 		{"terminal.previous", "Terminal: Previous Session", "", func() { a.nextTerminal(-1) }},
 		{"view.nextFocus", "View: Focus Next Panel", "f6", a.cycleFocus},
-		{"view.problems", "View: Problems", "", func() { a.panel = "Problems"; a.panelVisible = true; a.focus = "problems" }},
+		{"view.problems", "View: Problems", "", func() {
+			p := a.ensurePanelPane(paneProblems)
+			a.setActivePane(p)
+		}},
 		{"view.git", "View: Source Control", "ctrl+shift+g", func() { a.showSidebar("Git") }},
 		{"search.run", "Search: Run Workspace Search", "", a.startWorkspaceSearch},
 		{"search.clear", "Search: Clear Workspace Search", "", a.clearWorkspaceSearch},
@@ -370,9 +386,14 @@ Ctrl+Left / Right        Move by word
 Click / drag             Place cursor / select text
 Double / triple click    Select word / line
 Alt+click                Add cursor
-Mouse wheel              Scroll; drag borders to resize panes
+Mouse wheel              Scroll; drag borders to resize (2x click resets 50/50)
 Content scrollbar        Click or drag the one-column track to scroll
-Drag file tab            Reorder tabs; drop on editor edge to split
+Drag tab / pane header   Reorder, move across panes, swap, merge, or 4-way split
+Drag terminal / Explorer Drop onto any pane edge or workspace edge to combine
+Ctrl+K \ / Ctrl+K -      Split active editor Right / Down (nested splits)
+Ctrl+K Arrows / Ctrl+O   Focus pane Left/Right/Up/Down or cycle panes
+Ctrl+K F / S / = / M     Flip axis / Swap pane / Equalize / Maximize pane
+Ctrl+K W / O / [ / ]     Close pane / Close others / Resize narrower or wider
 Click preview tab        Unlock read-only preview for editing (italic = preview)
 
 OPEN / QUICK OPEN
@@ -481,12 +502,17 @@ Settings gear            Theme, file/button icons, plugins, word wrap and font d
 	a.modal.Hint = "↑/↓ or wheel scrolls · PgUp/PgDn pages · ←/→ pans · Esc closes"
 }
 func (a *App) nextTab(dir int) {
-	if len(a.docs) == 0 {
+	ed := a.activeEditorPane()
+	docs := a.docs
+	if ed != nil && len(ed.Tabs) > 0 {
+		docs = ed.Tabs
+	}
+	if len(docs) == 0 {
 		return
 	}
-	n := len(a.docs)
+	n := len(docs)
 	index := 0
-	for i, d := range a.docs {
+	for i, d := range docs {
 		if d == a.view().Doc {
 			index = i
 		}
@@ -498,11 +524,13 @@ func (a *App) nextTab(dir int) {
 		n++
 	}
 	index = (index + dir + n) % n
-	if index == len(a.docs) {
+	if index == len(docs) {
 		a.comparison.Active = true
 		a.focus = "diff"
+	} else if ed != nil {
+		a.activateDocInPane(ed, docs[index])
 	} else {
-		a.activate(a.docs[index])
+		a.activate(docs[index])
 	}
 }
 

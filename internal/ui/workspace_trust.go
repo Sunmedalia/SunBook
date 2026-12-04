@@ -554,6 +554,8 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.split = false
 	a.active = 0
+	a.initPaneTree()
+	a.syncLegacyMirrors()
 	a.expanded = map[string]bool{path: true}
 	if !a.restoreSession() {
 		d := editor.New()

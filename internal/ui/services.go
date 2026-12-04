@@ -822,7 +822,7 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 				return
 			}
 		}
-		old := a.active
+		oldEditor := a.activeEditorPane()
 		oldDoc := a.view().Doc
 		for _, p := range all {
 			if !p.opened {
@@ -834,8 +834,11 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 			a.activate(p.doc)
 			a.apply(p.edits)
 		}
-		a.active = old
-		a.activate(oldDoc)
+		if oldEditor != nil {
+			a.activateDocInPane(oldEditor, oldDoc)
+		} else {
+			a.activate(oldDoc)
+		}
 		a.notify(title + " applied. Use Save All to write changes.")
 	}}, {Label: "Cancel"}})
 	a.modal.Body = body

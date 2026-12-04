@@ -14,6 +14,7 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -73,73 +74,38 @@ func (a *App) layout() {
 		start += side + 1
 	}
 	width := max(0, w-start)
-	bottom := max(3, h-2)
-	if zenEditor {
-		bottom = max(1, h-1)
-	}
-	if a.panelMaximized && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown") {
-		a.panelMaximized = false
-	}
-	a.panelRect = rect{}
-	a.panelHeaderRect = rect{}
-	a.panelScrollRect = rect{}
-	a.panelDivider = rect{}
-	if a.panelVisible && h >= 14 {
-		var outer rect
-		if a.panelMaximized {
-			ph := max(3, h-topChrome-bottomChrome-1)
-			outer = rect{start, topChrome + 1, width, ph}
-			bottom = topChrome
-		} else if a.panelDock == "right" && width >= 64 {
-			pw := max(28, min(a.panelWidth, width-31))
-			width -= pw + 1
-			outer = rect{start + width + 1, topChrome + 1, pw, max(0, h-topChrome-bottomChrome-1)}
-			a.panelDivider = rect{start + width, topChrome, 1, max(0, h-topChrome-bottomChrome)}
-		} else {
-			ph := max(3, min(a.panelHeight, h-9))
-			outer = rect{start, h - bottomChrome - ph, width, ph}
-			bottom = outer.Y - 1
-			a.panelDivider = rect{start, bottom, width, 1}
-		}
-		a.panelHeaderRect = rect{outer.X, outer.Y - 1, outer.W, 1}
-		if a.panel == "Terminal" && outer.W > 2 {
-			// Reserve a dedicated 1-column scrollbar track outside the PTY grid so
-			// scrollbars never obscure the terminal's rightmost column or cursor.
-			a.panelRect = rect{outer.X, outer.Y, outer.W - 1, outer.H}
-			a.panelScrollRect = rect{outer.X + outer.W - 1, outer.Y, 1, outer.H}
-		} else {
-			a.panelRect = outer
-		}
-	}
-	a.editorArea = rect{start, topChrome, width, max(0, bottom-topChrome)}
-	editorTop := 3
-	if zenEditor {
-		editorTop = 0
-		if a.split && width >= 30 {
-			editorTop = 1
-		}
-	}
-	height := max(0, bottom-editorTop)
-	a.rects[0] = rect{start, editorTop, width, height}
-	a.rects[1] = rect{}
-	if a.split && width >= 30 {
-		left := max(12, min(width-13, int(float64(width)*a.splitRatio)))
-		a.rects[0].W = left
-		a.rects[1] = rect{start + left + 1, editorTop, width - left - 1, height}
-	}
+	workH := max(0, h-topChrome-bottomChrome)
+	a.layoutWorkArea(rect{start, topChrome, width, workH}, h)
+
 	if p := a.pluginPreview(); p != nil {
-		left := max(1, min(width-2, int(float64(width)*a.splitRatio)))
+		ed := a.activeEditorPane()
+		host := a.editorArea
+		if ed != nil && !ed.Collapsed && ed.Rect.W > 0 && ed.Rect.H > 0 {
+			host = ed.Rect
+		}
+		topY := host.Y + 1
+		if zenEditor {
+			topY = host.Y
+		}
+		left := max(1, min(host.W-2, int(float64(host.W)*a.splitRatio)))
+		p.HostRect = host
+		p.SourceRect = rect{host.X, topY + 1, left, max(0, host.Y+host.H-(topY+1))}
+		p.Rect = rect{host.X + left + 1, topY + 2, max(0, host.W-left-1), max(0, host.Y+host.H-(topY+2))}
+		if ed != nil {
+			ed.BodyRect = p.SourceRect
+		}
 		a.rects = [2]rect{}
-		a.rects[a.active] = rect{start, 3, left, max(0, bottom-3)}
-		p.Rect = rect{start + left + 1, 4, max(0, width-left-1), max(0, bottom-4)}
-	} else if a.rects[1].W == 0 {
-		a.active = 0
+		a.rects[a.active] = p.SourceRect
 	}
+
 	if sidebarFocus(a.focus) && side == 0 {
 		a.focus = "editor"
 	}
 	if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
 		a.focus = "editor"
+		if ed := a.activeEditorPane(); ed != nil {
+			a.activePaneID = ed.ID
+		}
 	}
 }
 func (a *App) draw() {
@@ -149,6 +115,8 @@ func (a *App) draw() {
 	a.screen.HideCursor()
 	a.buttons = nil
 	a.tabs = nil
+	a.paneTabHits = nil
+	a.paneActions = nil
 	a.scrollbars = nil
 	a.treeFilterRect = rect{}
 	a.searchInputRect = rect{}
@@ -209,39 +177,40 @@ func (a *App) draw() {
 			a.put(a.sideRect.X+a.sideRect.W, y, 1, "│", a.base.Foreground(a.colors.border))
 		}
 	}
-	start := a.editorArea.X
-	if a.editorArea.H > 0 {
-		if !zenEditor {
-			a.fill(rect{start, 1, a.editorArea.W, 1}, a.chrome)
-			a.drawTabs(start, a.editorArea.W)
-		}
-		if a.comparing() {
+	if a.comparing() {
+		if a.editorArea.H > 0 {
+			if !zenEditor {
+				a.fill(rect{a.editorArea.X, a.editorArea.Y, a.editorArea.W, 1}, a.chrome)
+				a.drawComparisonTabs(a.editorArea.X, a.editorArea.Y, a.editorArea.W)
+			}
 			a.drawComparison()
-		} else if a.pluginPreview() != nil {
-			a.drawPluginSplit()
-		} else {
-			a.drawBreadcrumbs()
-			a.drawEditor(0)
-			if a.split && a.rects[1].W > 0 {
-				for y := a.rects[1].Y; y < a.rects[1].Y+a.rects[1].H; y++ {
-					a.put(a.rects[1].X-1, y, 1, "│", a.base.Foreground(a.colors.border))
+		}
+		for _, p := range a.visiblePanes() {
+			if p.isPanel() {
+				a.drawPanelPane(p)
+			}
+		}
+	} else {
+		for _, p := range a.visiblePanes() {
+			switch p.Kind {
+			case paneEditor:
+				if !zenEditor && p.TabBarRect.H > 0 {
+					a.drawPaneTabs(p)
 				}
-				a.drawEditor(1)
+				if a.pluginPreview() != nil && p.ID == a.activeEditorID {
+					a.drawPluginSplitForPane(p)
+				} else {
+					if p.HeaderRect.H > 0 {
+						a.drawPaneBreadcrumbsFor(p)
+					}
+					a.drawEditorPane(p)
+				}
+			case paneTerminal, paneProblems:
+				a.drawPanelPane(p)
 			}
 		}
 	}
-	if a.panelRect.H > 0 {
-		if a.panelDivider.W == 1 {
-			st := a.base.Foreground(a.colors.border)
-			if a.drag == "panelSide" {
-				st = st.Foreground(a.accent.GetForeground())
-			}
-			for y := a.panelDivider.Y; y < a.panelDivider.Y+a.panelDivider.H; y++ {
-				a.put(a.panelDivider.X, y, 1, "│", st)
-			}
-		}
-		a.drawPanel()
-	}
+	a.drawPaneDividers()
 	a.drawTabDrop()
 	if !zenEditor {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
@@ -490,21 +459,45 @@ func (a *App) drawTree() {
 	a.sidebarScroll(rect{r.X, r.Y + 3, r.W, max(0, r.H-3)}, a.treeTop, len(a.tree))
 }
 func (a *App) drawEditor(group int) {
-	v := a.views[group]
-	r := a.rects[group]
+	eds := a.editorPanes()
+	if group >= 0 && group < len(eds) {
+		a.drawEditorPane(eds[group])
+	}
+}
+
+func (a *App) syncEditorRenderMirror(p *pane) {
+	if p == nil || p.Kind != paneEditor {
+		return
+	}
+	if g := a.legacyGroupIndex(p); g >= 0 && g < 2 {
+		a.editorRows[g] = p.EditorRows
+		a.ghostVirtual[g] = p.GhostVirtual
+	}
+}
+
+func (a *App) drawEditorPane(p *pane) {
+	if p == nil || p.Kind != paneEditor {
+		return
+	}
+	v := p.activeView()
+	r := p.BodyRect
 	if v == nil || r.W <= 0 || r.H <= 0 {
-		a.editorRows[group] = nil
+		p.EditorRows = nil
+		a.syncEditorRenderMirror(p)
 		return
 	}
 	if a.cfg.WordWrap == "on" || len(v.Folds.Folds) > 0 {
-		a.drawEditorDisplayMap(group)
+		a.drawEditorDisplayMapPane(p)
 		return
 	}
-	a.editorRows[group] = nil
-	a.ghostVirtual[group] = ghostVirtualSpan{}
-	ghostLines, hasGhost := a.activeGhostLinesFor(group)
+	isActivePane := p.ID == a.activeEditorID
+	multiEditor := len(a.editorPanes()) > 1
+	p.EditorRows = nil
+	p.GhostVirtual = ghostVirtualSpan{}
+	ghostLines, hasGhost := a.activeGhostLinesForPane(p)
 	b := v.Doc.Buffer
-	textRight := r.X + r.W - a.editorScrollbarWidth(group)
+	sbW := a.editorScrollbarWidthForPane(p)
+	textRight := r.X + r.W - sbW
 	gutter := a.gutter(v)
 	current, _ := b.Position(v.Head())
 	hl := a.highlight[v.Doc]
@@ -514,7 +507,7 @@ func (a *App) drawEditor(group int) {
 	diags := a.cachedDiagnostics(v.Doc)
 	gutterDiff := a.editorGitGutter(v.Doc)
 	blameText := ""
-	if group == a.active {
+	if isActivePane {
 		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
 	}
 	head := v.Head()
@@ -536,7 +529,7 @@ func (a *App) drawEditor(group int) {
 			}
 		}
 	}
-	scope := a.activeIndentScope(group)
+	scope := a.activeIndentScopeForPane(p, isActivePane, multiEditor)
 	tabSize := a.indentTabSize()
 	for dy, row := 0, v.Top; dy < r.H; dy, row = dy+1, row+1 {
 		y := r.Y + dy
@@ -545,11 +538,11 @@ func (a *App) drawEditor(group int) {
 			continue
 		}
 		lineStyle := a.base
-		if group == a.active && row == current {
+		if isActivePane && row == current {
 			lineStyle = lineStyle.Background(a.colors.line)
 			a.fill(rect{r.X, y, r.W, 1}, lineStyle)
 		}
-		numberStyle := a.lineNumberStyle(group, row == current, lineStyle)
+		numberStyle := a.lineNumberStyleForPane(isActivePane, multiEditor, row == current, lineStyle)
 		a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
 		rowDiagnostics := diags.row(row)
 		if rowDiagnostics.marker {
@@ -579,13 +572,13 @@ func (a *App) drawEditor(group int) {
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > offset })
 		for g.Next() {
 			lo, hi := g.Positions()
-			p := offset + lo
-			if rowHasGhost && !ghostDrawn && p >= head {
+			pos := offset + lo
+			if rowHasGhost && !ghostDrawn && pos >= head {
 				ghostDrawn = true
 				col = a.drawGhostRunMapped(r, y, gutter, col, v.Left, textRight, tabSize, ghostLines[0], ghostStyle, &rowCols, head)
 				if len(ghostLines) > 1 {
 					ghostTail = line[lo:]
-					ghostTailOffset = p
+					ghostTailOffset = pos
 					break
 				}
 			}
@@ -600,27 +593,27 @@ func (a *App) drawEditor(group int) {
 			}
 			screenX := r.X + gutter + col - v.Left
 			style := lineStyle
-			for spanIdx < len(hl.Spans) && hl.Spans[spanIdx].End <= p {
+			for spanIdx < len(hl.Spans) && hl.Spans[spanIdx].End <= pos {
 				spanIdx++
 			}
-			if spanIdx < len(hl.Spans) && hl.Spans[spanIdx].Start <= p {
+			if spanIdx < len(hl.Spans) && hl.Spans[spanIdx].Start <= pos {
 				style = hl.Spans[spanIdx].Style
-				if row == current && group == a.active {
+				if row == current && isActivePane {
 					style = style.Background(a.colors.line)
 				}
 			}
-			if sev := rowDiagnostics.severityAt(p); sev > 0 {
+			if sev := rowDiagnostics.severityAt(pos); sev > 0 {
 				style = style.Underline(tcell.UnderlineStyleCurly, a.diagnosticColor(sev))
 			}
-			if p == matchA || p == matchB {
+			if pos == matchA || pos == matchB {
 				style = style.Background(a.colors.selection).Bold(true)
 			}
 			for _, sel := range rowSelections {
 				loSel, z := sel.Range()
-				if p < z && offset+hi > loSel {
+				if pos < z && offset+hi > loSel {
 					style = style.Background(a.colors.selection)
 				}
-				if sel.Head == p && (group != a.active || a.focus != "editor" || sel.Head != head) {
+				if sel.Head == pos && (!isActivePane || a.focus != "editor" || sel.Head != head) {
 					style = style.Reverse(true)
 				}
 			}
@@ -636,7 +629,7 @@ func (a *App) drawEditor(group int) {
 						}
 						a.put(xx, y, 1, ch, cellStyle)
 						if rowHasGhost {
-							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, p)
+							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, pos)
 						}
 					}
 				}
@@ -649,7 +642,7 @@ func (a *App) drawEditor(group int) {
 				}
 				a.put(screenX, y, gw, ch, cellStyle)
 				if rowHasGhost {
-					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, p)
+					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, pos)
 				}
 			}
 			col += gw
@@ -665,7 +658,7 @@ func (a *App) drawEditor(group int) {
 			if len(ghostLines) > 1 {
 				endOff = head
 			}
-			a.ghostVirtual[group] = ghostVirtualSpan{
+			p.GhostVirtual = ghostVirtualSpan{
 				Active:             true,
 				CursorDY:           dy,
 				CursorOffset:       head,
@@ -684,26 +677,27 @@ func (a *App) drawEditor(group int) {
 					a.put(xx, y, 1, " ", a.selected)
 				}
 			}
-			if sel.Head == end && (len(v.Selections) > 1 || group != a.active) {
+			if sel.Head == end && (len(v.Selections) > 1 || !isActivePane) {
 				xx := r.X + gutter + col - v.Left
 				if xx >= r.X+gutter && xx < textRight {
 					a.put(xx, y, 1, " ", a.base.Reverse(true))
 				}
 			}
 		}
-		if group == a.active && row == current && !rowHasGhost {
+		if isActivePane && row == current && !rowHasGhost {
 			if !a.drawInlineDiagnostic(r, y, gutter, col, v.Left, textRight, lineStyle, diags, row) && blameText != "" {
 				a.drawInlineBlame(r.X+gutter, r.X+gutter+col-v.Left, textRight, y, lineStyle, blameText)
 			}
 		}
 		if rowHasGhost && len(ghostLines) > 1 {
-			a.drawGhostVirtualLines(group, r, &dy, gutter, v.Left, textRight, tabSize, ghostLines, ghostTail, ghostTailOffset, head)
+			a.drawGhostVirtualLinesPane(p, r, &dy, gutter, v.Left, textRight, tabSize, ghostLines, ghostTail, ghostTailOffset, head)
 		}
 	}
-	if a.editorScrollbarWidth(group) > 0 {
-		a.drawContentScrollbar(r, &v.Top, b.LineCount(), "editor", group)
+	if sbW > 0 {
+		a.drawContentScrollbarForPane(r, &v.Top, b.LineCount(), "editor", max(0, a.legacyGroupIndex(p)), p.ID)
 	}
-	if group == a.active && a.focus == "editor" && a.modal == nil {
+	a.syncEditorRenderMirror(p)
+	if isActivePane && a.focus == "editor" && a.modal == nil {
 		row, c := b.Position(v.Head())
 		x := r.X + gutter + text.Column(b.Line(row), c, a.cfg.TabSize) - v.Left
 		y := r.Y + row - v.Top
@@ -713,11 +707,14 @@ func (a *App) drawEditor(group int) {
 	}
 }
 
-func (a *App) drawEditorDisplayMap(group int) {
-	v := a.views[group]
-	r := a.rects[group]
+func (a *App) drawEditorDisplayMapPane(p *pane) {
+	v := p.activeView()
+	r := p.BodyRect
+	isActivePane := p.ID == a.activeEditorID
+	multiEditor := len(a.editorPanes()) > 1
 	b := v.Doc.Buffer
-	textRight := r.X + r.W - a.editorScrollbarWidth(group)
+	sbW := a.editorScrollbarWidthForPane(p)
+	textRight := r.X + r.W - sbW
 	gutter := a.gutter(v)
 	wrapWidth := max(1, textRight-r.X-gutter)
 	wrap := a.cfg.WordWrap == "on"
@@ -726,9 +723,9 @@ func (a *App) drawEditorDisplayMap(group int) {
 		left = 0
 	}
 	rows := editor.BuildVisibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
-	a.editorRows[group] = rows
-	a.ghostVirtual[group] = ghostVirtualSpan{}
-	ghostLines, hasGhost := a.activeGhostLinesFor(group)
+	p.EditorRows = rows
+	p.GhostVirtual = ghostVirtualSpan{}
+	ghostLines, hasGhost := a.activeGhostLinesForPane(p)
 
 	current, currentColByte := b.Position(v.Head())
 	hl := a.highlight[v.Doc]
@@ -738,7 +735,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 	diags := a.cachedDiagnostics(v.Doc)
 	gutterDiff := a.editorGitGutter(v.Doc)
 	blameText := ""
-	if group == a.active {
+	if isActivePane {
 		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
 	}
 	head := v.Head()
@@ -759,7 +756,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 		}
 	}
 
-	scope := a.activeIndentScope(group)
+	scope := a.activeIndentScopeForPane(p, isActivePane, multiEditor)
 	tabSize := a.indentTabSize()
 	cursorX, cursorY := -1, -1
 	for dy, rowIdx := 0, 0; dy < r.H; dy, rowIdx = dy+1, rowIdx+1 {
@@ -771,13 +768,13 @@ func (a *App) drawEditorDisplayMap(group int) {
 		dr := rows[rowIdx]
 		row := dr.LogicalRow
 		lineStyle := a.base
-		if group == a.active && row == current {
+		if isActivePane && row == current {
 			lineStyle = lineStyle.Background(a.colors.line)
 			a.fill(rect{r.X, y, r.W, 1}, lineStyle)
 		}
 		rowDiagnostics := diags.row(row)
 		if !dr.Continuation {
-			numberStyle := a.lineNumberStyle(group, row == current, lineStyle)
+			numberStyle := a.lineNumberStyleForPane(isActivePane, multiEditor, row == current, lineStyle)
 			a.put(r.X, y, gutter-1, lineNumber(row+1, gutter-2), numberStyle)
 			if rowDiagnostics.marker {
 				glyph, color := a.diagnosticMarker(rowDiagnostics.markerSeverity)
@@ -790,9 +787,9 @@ func (a *App) drawEditorDisplayMap(group int) {
 		} else {
 			contX := r.X + max(0, gutter-3)
 			contStyle := lineStyle.Foreground(a.colors.border)
-			if a.split && group != a.active {
-				contStyle = a.lineNumberStyle(group, false, lineStyle)
-			} else if row == current && group == a.active {
+			if multiEditor && !isActivePane {
+				contStyle = a.lineNumberStyleForPane(isActivePane, multiEditor, false, lineStyle)
+			} else if row == current && isActivePane {
 				contStyle = lineStyle.Foreground(a.colors.muted)
 			} else if a.usesTerminalPalette() {
 				contStyle = lineStyle.Foreground(a.colors.border).Dim(true)
@@ -829,13 +826,13 @@ func (a *App) drawEditorDisplayMap(group int) {
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > segOffset })
 		for g.Next() {
 			lo, hi := g.Positions()
-			p := segOffset + lo
-			if segHasGhost && !ghostDrawn && p >= head {
+			pos := segOffset + lo
+			if segHasGhost && !ghostDrawn && pos >= head {
 				ghostDrawn = true
 				col = a.drawGhostRunMapped(r, y, gutter, col, left, textRight, tabSize, ghostLines[0], ghostStyle, &rowCols, head)
 				if len(ghostLines) > 1 {
 					ghostTail = seg[lo:]
-					ghostTailOffset = p
+					ghostTailOffset = pos
 					break
 				}
 			}
@@ -850,27 +847,27 @@ func (a *App) drawEditorDisplayMap(group int) {
 			}
 			screenX := r.X + gutter + col - left
 			style := lineStyle
-			for spanIdx < len(hl.Spans) && hl.Spans[spanIdx].End <= p {
+			for spanIdx < len(hl.Spans) && hl.Spans[spanIdx].End <= pos {
 				spanIdx++
 			}
-			if spanIdx < len(hl.Spans) && hl.Spans[spanIdx].Start <= p {
+			if spanIdx < len(hl.Spans) && hl.Spans[spanIdx].Start <= pos {
 				style = hl.Spans[spanIdx].Style
-				if row == current && group == a.active {
+				if row == current && isActivePane {
 					style = style.Background(a.colors.line)
 				}
 			}
-			if sev := rowDiagnostics.severityAt(p); sev > 0 {
+			if sev := rowDiagnostics.severityAt(pos); sev > 0 {
 				style = style.Underline(tcell.UnderlineStyleCurly, a.diagnosticColor(sev))
 			}
-			if p == matchA || p == matchB {
+			if pos == matchA || pos == matchB {
 				style = style.Background(a.colors.selection).Bold(true)
 			}
 			for _, sel := range rowSelections {
 				loSel, z := sel.Range()
-				if p < z && segOffset+hi > loSel {
+				if pos < z && segOffset+hi > loSel {
 					style = style.Background(a.colors.selection)
 				}
-				if sel.Head == p && (group != a.active || a.focus != "editor" || sel.Head != head) {
+				if sel.Head == pos && (!isActivePane || a.focus != "editor" || sel.Head != head) {
 					style = style.Reverse(true)
 				}
 			}
@@ -886,7 +883,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 						}
 						a.put(xx, y, 1, ch, cellStyle)
 						if segHasGhost {
-							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, p)
+							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, pos)
 						}
 					}
 				}
@@ -899,7 +896,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 				}
 				a.put(screenX, y, gw, ch, cellStyle)
 				if segHasGhost {
-					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, p)
+					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, pos)
 				}
 			}
 			col += gw
@@ -915,7 +912,7 @@ func (a *App) drawEditorDisplayMap(group int) {
 			if len(ghostLines) > 1 {
 				endOff = head
 			}
-			a.ghostVirtual[group] = ghostVirtualSpan{
+			p.GhostVirtual = ghostVirtualSpan{
 				Active:             true,
 				CursorDY:           dy,
 				CursorOffset:       head,
@@ -952,14 +949,14 @@ func (a *App) drawEditorDisplayMap(group int) {
 						a.put(xx, y, 1, " ", a.selected)
 					}
 				}
-				if sel.Head == lineEnd && (len(v.Selections) > 1 || group != a.active) {
+				if sel.Head == lineEnd && (len(v.Selections) > 1 || !isActivePane) {
 					xx := r.X + gutter + col - left
 					if xx >= r.X+gutter && xx < textRight {
 						a.put(xx, y, 1, " ", a.base.Reverse(true))
 					}
 				}
 			}
-			if group == a.active && row == current && dr.FoldedLines == 0 && !segHasGhost {
+			if isActivePane && row == current && dr.FoldedLines == 0 && !segHasGhost {
 				if !a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row) && blameText != "" {
 					a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
 				}
@@ -972,14 +969,15 @@ func (a *App) drawEditorDisplayMap(group int) {
 			cursorY = y
 		}
 		if segHasGhost && len(ghostLines) > 1 {
-			a.drawGhostVirtualLines(group, r, &dy, gutter, left, textRight, tabSize, ghostLines, ghostTail, ghostTailOffset, head)
+			a.drawGhostVirtualLinesPane(p, r, &dy, gutter, left, textRight, tabSize, ghostLines, ghostTail, ghostTailOffset, head)
 		}
 	}
 
-	if a.editorScrollbarWidth(group) > 0 {
-		a.drawContentScrollbar(r, &v.Top, b.LineCount(), "editor", group)
+	if sbW > 0 {
+		a.drawContentScrollbarForPane(r, &v.Top, b.LineCount(), "editor", max(0, a.legacyGroupIndex(p)), p.ID)
 	}
-	if group == a.active && a.focus == "editor" && a.modal == nil && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y && cursorY < r.Y+r.H {
+	a.syncEditorRenderMirror(p)
+	if isActivePane && a.focus == "editor" && a.modal == nil && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y && cursorY < r.Y+r.H {
 		a.screen.ShowCursor(cursorX, cursorY)
 	}
 }
@@ -1063,7 +1061,7 @@ func (a *App) drawRealTailMapped(r rect, y, gutter, col, left, textRight, tabSiz
 	return col
 }
 
-func (a *App) drawGhostVirtualLines(group int, r rect, dy *int, gutter, left, textRight, tabSize int, ghostLines []string, tail string, tailBaseOffset, cursorOffset int) {
+func (a *App) drawGhostVirtualLinesPane(p *pane, r rect, dy *int, gutter, left, textRight, tabSize int, ghostLines []string, tail string, tailBaseOffset, cursorOffset int) {
 	if len(ghostLines) <= 1 || *dy+1 >= r.H {
 		return
 	}
@@ -1094,13 +1092,13 @@ func (a *App) drawGhostVirtualLines(group int, r rect, dy *int, gutter, left, te
 		}
 	}
 	if count > 0 {
-		sp := a.ghostVirtual[group]
+		sp := p.GhostVirtual
 		sp.StartDY = startDY
 		sp.Count = count
 		sp.LastVirtualDY = lastVirtualDY
 		sp.LastRowCols = lastRowCols
 		sp.LastRowEndOffset = tailBaseOffset + len(tail)
-		a.ghostVirtual[group] = sp
+		p.GhostVirtual = sp
 	}
 }
 
@@ -1169,12 +1167,23 @@ func matchingBrackets(s string, head int) (int, int) {
 	}
 	return -1, -1
 }
-func (a *App) drawPanel() {
-	r := a.panelHeaderRect
-	if r.W <= 0 {
-		r = rect{a.panelRect.X, a.panelRect.Y - 1, a.panelRect.W, 1}
+func (a *App) drawPanelPane(p *pane) {
+	if p == nil || p.HeaderRect.W <= 0 {
+		return
 	}
+	r := p.HeaderRect
 	a.fill(r, a.chrome)
+	isTerm := p.Kind == paneTerminal
+	tab := p.ActiveTerm
+	var sess *terminal.Session
+	if tab != nil {
+		sess = tab.session
+	}
+	panelFocused := p.ID == a.activePaneID && ((isTerm && a.focus == "terminal") || (!isTerm && a.focus == "problems"))
+	if panelFocused && len(a.visiblePanes()) > 1 {
+		a.put(r.X, r.Y, 1, "▎", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	}
+
 	right := r.X + r.W - 1
 	action := func(label, id, hint string, compact, active bool, minLeft int) bool {
 		label = a.actionLabel(id, label, compact)
@@ -1183,12 +1192,12 @@ func (a *App) drawPanel() {
 			return false
 		}
 		right -= width
-		a.drawButton(right, r.Y, label, id, hint, active)
+		a.drawPaneButton(p.ID, right, r.Y, label, id, hint, active)
 		right--
 		return true
 	}
 	action("Hide", "view.hidePanel", "Hide panel; keep shell sessions running", true, false, 2)
-	if a.panel == "Terminal" && a.term != nil {
+	if isTerm && sess != nil {
 		action("Kill", "terminal.kill", "Close the current shell session", true, false, 2)
 	}
 	label, hint := "Right", "Right: move panel to the right; keep the shell session"
@@ -1198,20 +1207,20 @@ func (a *App) drawPanel() {
 	action(label, "view.panelDock", hint, a.cfg.CompactUI || r.W < 45, false, 2)
 	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
 	minLeft := 14
-	if a.panel == "Terminal" {
+	if isTerm {
 		minLeft = 18
 	}
 	maxLabel, maxHint := "Maximize", "Maximize panel"
-	if a.panelMaximized {
+	if a.maximizedPaneID == p.ID || a.panelMaximized {
 		maxLabel, maxHint = "Restore", "Restore panel size"
 	}
 	action(maxLabel, "view.panelMaximize", maxHint, true, false, minLeft)
-	if a.panel == "Terminal" && a.term != nil {
+	if isTerm && sess != nil {
 		action("Find", "terminal.find", "Find in terminal output and scrollback", true, false, minLeft)
-		keysDisabled := a.activeTerminalShortcutsDisabled()
-		if a.termExited {
+		keysDisabled := tab != nil && !tab.closed && tab.shortcutsDisabled
+		if tab != nil && tab.exited {
 			action("Restart", "terminal.restart", "Restart exited shell session in-place (Enter/R)", true, false, minLeft)
-		} else if a.terminalActive != nil && a.terminalActive.selection.Active {
+		} else if tab != nil && tab.selection.Active {
 			copyHint := "Copy terminal selection (Ctrl+Shift+C)"
 			if keysDisabled {
 				copyHint = "Copy terminal selection"
@@ -1237,7 +1246,7 @@ func (a *App) drawPanel() {
 	}
 	x := r.X + 1
 	limit := right
-	if a.panel == "Terminal" {
+	if isTerm {
 		limit -= 4 // Keep the new-session button accessible in narrow docks.
 		if len(a.terminals) > 1 {
 			limit -= 4
@@ -1255,8 +1264,6 @@ func (a *App) drawPanel() {
 	termChoice := makeChoice("Terminal", "view.showTerminal", a.cfg.CompactUI)
 	availChoices := max(0, limit-x)
 
-	// Show both tabs when they fit; otherwise keep the active panel tab instead
-	// of letting an earlier inactive tab crowd it out.
 	var choices []panelChoice
 	if probChoice.width+1+termChoice.width <= availChoices {
 		choices = []panelChoice{probChoice, termChoice}
@@ -1268,7 +1275,7 @@ func (a *App) drawPanel() {
 	}
 	if len(choices) == 0 {
 		active := probChoice
-		if a.panel == "Terminal" {
+		if isTerm {
 			active = termChoice
 		}
 		if active.width > availChoices && !a.cfg.CompactUI {
@@ -1278,15 +1285,19 @@ func (a *App) drawPanel() {
 			choices = []panelChoice{active}
 		}
 	}
-	for _, v := range choices {
-		x += a.drawButton(x, r.Y, v.label, v.id, "Show "+v.name, a.panel == v.name) + 1
+	activeName := "Problems"
+	if isTerm {
+		activeName = "Terminal"
 	}
-	if a.panel == "Terminal" {
+	for _, v := range choices {
+		x += a.drawPaneButton(p.ID, x, r.Y, v.label, v.id, "Show "+v.name, activeName == v.name) + 1
+	}
+	if isTerm {
 		newTermLabel := a.actionLabel("terminal.new", "New", true)
 		if x+text.Width(newTermLabel, 4)+2 <= right {
-			x += a.drawButton(x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
+			x += a.drawPaneButton(p.ID, x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
 		}
-		if tab := a.terminalActive; tab != nil && right-x >= 3 {
+		if tab != nil && right-x >= 3 {
 			fullName := tab.displayName(a.effectiveShell())
 			alert := ""
 			if a.hasBackgroundTerminalAlert() {
@@ -1324,21 +1335,20 @@ func (a *App) drawPanel() {
 					}
 				}
 			}
-			switchHint := "Switch terminal session"
+			switchHint := "Switch terminal session · drag to split or move"
 			if fullName != "" && !showsFullName {
-				switchHint = fmt.Sprintf("Terminal %d: %s · switch session", tab.id, fullName)
+				switchHint = fmt.Sprintf("Terminal %d: %s · click to switch · drag to split", tab.id, fullName)
 			}
-			a.drawButton(x, r.Y, label, "terminal.switch", switchHint, a.terminalMenu != nil)
+			a.drawPaneButton(p.ID, x, r.Y, label, "terminal.switch", switchHint, a.terminalMenu != nil && a.activePaneID == p.ID)
 		}
 	}
 	if x == r.X+1 {
-		a.put(x, r.Y, max(0, right-x), fitLabel(a.panel, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
+		a.put(x, r.Y, max(0, right-x), fitLabel(activeName, right-x), styleChromeHeading(a.accent, a.fontDisplay()))
 	}
-	switch a.panel {
-	case "Terminal":
-		a.drawTerminal()
-	case "Problems":
-		a.drawProblems()
+	if isTerm {
+		a.drawTerminalPane(p)
+	} else {
+		a.drawProblemsPane(p)
 	}
 }
 
@@ -1397,34 +1407,48 @@ func sanitizeTerminalCellContent(s string) string {
 	return s
 }
 
-func (a *App) drawTerminal() {
-	r := a.panelRect
-	if a.term == nil {
+func (a *App) drawTerminalPane(p *pane) {
+	r := p.BodyRect
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	tab := p.ActiveTerm
+	if tab == nil || tab.session == nil {
 		a.put(r.X+1, r.Y+1, r.W-2, "Start a shell with Terminal +", a.muted)
 		return
 	}
-	_ = a.term.Resize(max(1, r.W), max(1, r.H))
-	vt := a.term.VT
-	sbLen := terminalScrollbackLen(a.term)
-	if a.term.AltScreen {
-		a.termOffset = 0
-	} else {
-		a.termOffset = max(0, min(a.termOffset, sbLen))
+	sess := tab.session
+	_ = sess.Resize(max(1, r.W), max(1, r.H))
+	vt := sess.VT
+	sbLen := terminalScrollbackLen(sess)
+	isActiveTerm := tab == a.terminalActive
+	offset := tab.offset
+	if isActiveTerm {
+		offset = a.termOffset
 	}
-	a.termScrollTop = max(0, sbLen-a.termOffset)
+	if sess.AltScreen {
+		offset = 0
+	} else {
+		offset = max(0, min(offset, sbLen))
+	}
+	tab.offset = offset
+	p.ScrollTop = max(0, sbLen-offset)
+	if isActiveTerm {
+		a.termOffset = offset
+		a.termScrollTop = p.ScrollTop
+	}
 
-	hasScrollbar := sbLen > 0 && !a.term.AltScreen && a.panelScrollRect.W == 1
+	hasScrollbar := sbLen > 0 && !sess.AltScreen && p.ScrollRect.W == 1
 	contentW := r.W
 
-	tab := a.terminalActive
-	selActive := tab != nil && tab.selection.Active
-	findActive := a.termFind != nil && len(a.termFind.Matches) > 0
+	selActive := tab.selection.Active
+	findActive := isActiveTerm && a.termFind != nil && len(a.termFind.Matches) > 0
 	useTermPalette := a.usesTerminalPalette()
 	matchBg := mix(a.base.GetBackground(), a.colors.warning, 28)
 	activeMatchStyle := a.base.Background(a.colors.warning).Foreground(a.colors.onAccent)
 
 	for y := 0; y < r.H; y++ {
-		absRow := sbLen - a.termOffset + y
+		absRow := sbLen - offset + y
 		inSB := absRow < sbLen
 		scrRow := absRow - sbLen
 		for x := 0; x < contentW; x++ {
@@ -1467,7 +1491,6 @@ func (a *App) drawTerminal() {
 				continue
 			}
 			content := cell.Content
-			// Fast path: screen was pre-filled with (' ', a.base), so skip unstyled empty cells.
 			if (content == "" || content == " ") &&
 				cell.Style.Fg == nil && cell.Style.Bg == nil &&
 				cell.Style.Attrs == 0 && cell.Style.Underline == 0 &&
@@ -1549,21 +1572,21 @@ func (a *App) drawTerminal() {
 	}
 
 	if hasScrollbar {
-		a.drawContentScrollbar(rect{r.X, r.Y, r.W + a.panelScrollRect.W, r.H}, &a.termScrollTop, sbLen+r.H, "terminal", 0)
+		a.drawContentScrollbarForPane(rect{r.X, r.Y, r.W + p.ScrollRect.W, r.H}, &p.ScrollTop, sbLen+r.H, "terminal", 0, p.ID)
 	}
-	if a.termOffset > 0 && !a.term.AltScreen && a.termFind == nil && contentW >= 18 {
-		pill := fmt.Sprintf("↑ %d/%d · End", a.termOffset, sbLen)
+	if offset > 0 && !sess.AltScreen && (!isActiveTerm || a.termFind == nil) && contentW >= 18 {
+		pill := fmt.Sprintf("↑ %d/%d · End", offset, sbLen)
 		pw := text.Width(pill, 4) + 2
 		if pw < contentW-1 {
-			a.drawButton(r.X+contentW-pw-1, r.Y, pill, "terminal.scrollToBottom", "Return to bottom of terminal (Shift+End)", false)
+			a.drawPaneButton(p.ID, r.X+contentW-pw-1, r.Y, pill, "terminal.scrollToBottom", "Return to bottom of terminal (Shift+End)", false)
 		}
 	}
-	if a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil && !a.termExited && a.termOffset == 0 && !vt.CursorHidden() {
+	if p.ID == a.activePaneID && a.focus == "terminal" && a.modal == nil && a.terminalMenu == nil && a.termFind == nil && !tab.exited && offset == 0 && !vt.CursorHidden() {
 		cs, blink := vt.CursorStyle()
 		a.setCursorStyle(mapTerminalCursorStyle(cs, blink))
-		p := vt.CursorPosition()
-		cx := max(0, min(p.X, max(0, contentW-1)))
-		cy := max(0, min(p.Y, max(0, r.H-1)))
+		pos := vt.CursorPosition()
+		cx := max(0, min(pos.X, max(0, contentW-1)))
+		cy := max(0, min(pos.Y, max(0, r.H-1)))
 		a.screen.ShowCursor(r.X+cx, r.Y+cy)
 	}
 }
@@ -1596,8 +1619,11 @@ func (a *App) problems() []item {
 	}
 	return items
 }
-func (a *App) drawProblems() {
-	r := a.panelRect
+func (a *App) drawProblemsPane(p *pane) {
+	r := p.BodyRect
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
 	items := a.problems()
 	if len(items) == 0 {
 		a.put(r.X+1, r.Y+1, r.W-2, "No problems reported.", a.muted)
@@ -1696,7 +1722,15 @@ func (a *App) drawCompletion() {
 		return
 	}
 	v := a.view()
+	ed := a.activeEditorPane()
 	r := a.rects[a.active]
+	var rows []editor.DisplayRow
+	if ed != nil && ed.BodyRect.W > 0 {
+		r = ed.BodyRect
+		rows = ed.EditorRows
+	} else {
+		rows = a.editorRows[a.active]
+	}
 	w, h := a.screen.Size()
 	if w < 6 || h < 4 || r.W <= 0 || r.H <= 0 {
 		return
@@ -1704,7 +1738,7 @@ func (a *App) drawCompletion() {
 	row, col := v.Doc.Buffer.Position(v.Head())
 	cursorX := r.X + a.gutter(v) + text.Column(v.Doc.Buffer.Line(row), col, a.cfg.TabSize) - v.Left
 	cursorY := r.Y + row - v.Top
-	if rows := a.editorRows[a.active]; len(rows) > 0 {
+	if len(rows) > 0 {
 		left := v.Left
 		if a.cfg.WordWrap == "on" {
 			left = 0
@@ -1892,6 +1926,9 @@ func (a *App) drawModal() {
 		// Anchor to the active pane, moving below a match near the top so
 		// the live result remains visible instead of hiding behind the field.
 		area := a.rects[a.active]
+		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.W > 0 {
+			area = ed.BodyRect
+		}
 		width = max(1, min(width, area.W-2))
 		x = max(0, area.X+area.W-width-1)
 		y = max(1, area.Y)

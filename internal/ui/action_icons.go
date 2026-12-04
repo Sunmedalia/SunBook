@@ -86,8 +86,18 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf0e2", "↶", "<"
 	case "edit.redo":
 		nerd, uni, asc = "\uf01e", "↷", ">"
-	case "view.split":
+	case "view.split", "view.splitRight", "terminal.splitRight":
 		nerd, uni, asc = "\uf0db", "◫", "|"
+	case "view.splitDown", "terminal.splitDown":
+		nerd, uni, asc = "\uf0db", "⬓", "-"
+	case "view.swapPane", "view.toggleSplitAxis":
+		nerd, uni, asc = "\uf0ec", "⇄", "<>"
+	case "view.equalizeSplits":
+		nerd, uni, asc = "\uf009", "⊞", "="
+	case "view.paneMaximize":
+		nerd, uni, asc = "\uf065", "⤢", "M"
+	case "view.closePane", "view.closeOtherPanes":
+		nerd, uni, asc = "\uf00d", "×", "x"
 	case "view.terminal", "view.showTerminal":
 		nerd, uni, asc = "\uf120", ">_", ">_"
 	case "app.commands", "git.more", "plugins.selectedDetails":

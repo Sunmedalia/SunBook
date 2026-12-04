@@ -2,6 +2,7 @@ package ui
 
 import (
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/editor"
 	"sunbook/internal/text"
 )
 
@@ -306,7 +307,45 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 				if entry.Dir {
 					a.toggleTree()
 				} else {
+					srcEd := a.activeEditorPane()
+					var prevDoc *editor.Document
+					srcPaneID := 0
+					if srcEd != nil {
+						srcPaneID = srcEd.ID
+						prevDoc = srcEd.ActiveDoc
+					}
+					wasOpenInSrc := srcEd != nil && func() bool {
+						res := a.resolveOpenDocPath(entry.Path)
+						for _, d := range srcEd.Tabs {
+							if d.Path == res {
+								return true
+							}
+						}
+						return false
+					}()
 					a.showError(a.openExplorerFile(entry.Path))
+					var openedDoc *editor.Document
+					if srcEd != nil {
+						openedDoc = srcEd.ActiveDoc
+					}
+					var restorePrev *editor.Document
+					if !wasOpenInSrc && prevDoc != nil && prevDoc != openedDoc {
+						restorePrev = prevDoc
+					}
+					a.tabDrag = &tabDragState{
+						Kind:         dragExplorerFile,
+						Doc:          openedDoc,
+						Previous:     restorePrev,
+						ExplorerPath: entry.Path,
+						Label:        entry.Name,
+						SourcePaneID: srcPaneID,
+						StartX:       x,
+						StartY:       y,
+						CursorX:      x,
+						CursorY:      y,
+						Slot:         -1,
+						Group:        -1,
+					}
 				}
 			}
 		}

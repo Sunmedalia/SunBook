@@ -772,17 +772,30 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		}
 	}
 	origin, hasOrigin := a.currentJumpLocation()
-	oldViews, oldActive, oldSplit, oldFocus := a.views, a.active, a.split, a.focus
+	oldActiveEditorID, oldActivePaneID, oldFocus := a.activeEditorID, a.activePaneID, a.focus
 	wasComparing := a.comparing()
+	var createdSplitPane *pane
 	if split {
-		if !a.split {
-			a.splitEditor()
+		eds := a.editorPanes()
+		if len(eds) <= 1 {
+			createdSplitPane = a.splitEditorAxis(splitHorizontal)
 		} else {
-			a.active = 1 - a.active
+			idx := 0
+			for i, ed := range eds {
+				if ed.ID == a.activeEditorID {
+					idx = i
+					break
+				}
+			}
+			a.setActivePane(eds[(idx+1)%len(eds)])
 		}
 	}
 	if e := a.open(path); e != nil {
-		a.views, a.active, a.split, a.focus = oldViews, oldActive, oldSplit, oldFocus
+		if createdSplitPane != nil {
+			a.removePaneNode(createdSplitPane.ID)
+		}
+		a.activeEditorID, a.activePaneID, a.focus = oldActiveEditorID, oldActivePaneID, oldFocus
+		a.syncLegacyMirrors()
 		if a.comparison != nil {
 			a.comparison.Active = wasComparing
 		}

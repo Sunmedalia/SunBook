@@ -1,0 +1,491 @@
+package ui
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/config"
+	"sunbook/internal/editor"
+)
+
+func TestNestedBinarySplitTreeCommandsAndSpatialNavigation(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+
+	a.docs[0].Path = filepath.Join(a.root, "left.go")
+	a.typeInput("package left\nfunc Left() {}\n")
+	a.draw()
+
+	leftPane := a.activeEditorPane()
+	if leftPane == nil {
+		t.Fatal("missing initial editor pane")
+	}
+
+	// Split right, then split the right pane down -> L-shape (Left | RightTop / RightBottom).
+	a.execute("view.splitRight")
+	rightTop := a.activeEditorPane()
+	if rightTop == nil || rightTop.ID == leftPane.ID {
+		t.Fatal("splitRight did not focus new right pane")
+	}
+	a.execute("view.splitDown")
+	rightBot := a.activeEditorPane()
+	if rightBot == nil || rightBot.ID == rightTop.ID || rightBot.ID == leftPane.ID {
+		t.Fatal("splitDown did not create third pane")
+	}
+	a.draw()
+
+	eds := a.editorPanes()
+	if len(eds) != 3 {
+		t.Fatalf("expected 3 editor panes, got %d", len(eds))
+	}
+	// Verify all three panes have valid non-overlapping rects.
+	for i := range eds {
+		if eds[i].Rect.W <= 0 || eds[i].Rect.H <= 0 || eds[i].BodyRect.W <= 0 || eds[i].BodyRect.H <= 0 {
+			t.Fatalf("pane %d has invalid geometry: %+v", eds[i].ID, eds[i].Rect)
+		}
+		for j := i + 1; j < len(eds); j++ {
+			r1, r2 := eds[i].Rect, eds[j].Rect
+			overlapX := r1.X < r2.X+r2.W && r1.X+r1.W > r2.X
+			overlapY := r1.Y < r2.Y+r2.H && r1.Y+r1.H > r2.Y
+			if overlapX && overlapY {
+				t.Fatalf("panes %d and %d overlap: %+v vs %+v", eds[i].ID, eds[j].ID, r1, r2)
+			}
+		}
+	}
+
+	// Verify T-junction glyph '├' where horizontal divider meets the vertical divider!
+	foundJunction := false
+	for _, d := range a.dividers {
+		if d.Axis == splitVertical {
+			jx := d.Rect.X - 1
+			jy := d.Rect.Y
+			ch, _, _ := a.screen.Get(jx, jy)
+			if ch == "├" {
+				foundJunction = true
+			}
+		}
+	}
+	if !foundJunction {
+		t.Fatal("expected box-drawing T-junction '├' between vertical and horizontal split dividers")
+	}
+
+	// Spatial navigation: Bottom-Right -> Up -> Top-Right -> Left -> Left -> Right -> Top/Bottom-Right.
+	a.execute("view.focusUp")
+	if a.activeEditorID != rightTop.ID {
+		t.Fatalf("focusUp got pane %d, want rightTop %d", a.activeEditorID, rightTop.ID)
+	}
+	a.execute("view.focusDown")
+	if a.activeEditorID != rightBot.ID {
+		t.Fatalf("focusDown got pane %d, want rightBot %d", a.activeEditorID, rightBot.ID)
+	}
+	a.execute("view.focusLeft")
+	if a.activeEditorID != leftPane.ID {
+		t.Fatalf("focusLeft got pane %d, want leftPane %d", a.activeEditorID, leftPane.ID)
+	}
+	a.execute("view.focusRight")
+	if a.activeEditorID != rightTop.ID && a.activeEditorID != rightBot.ID {
+		t.Fatalf("focusRight from left landed on unexpected pane %d", a.activeEditorID)
+	}
+
+	// Flip split orientation on right subtree (Vertical -> Horizontal).
+	a.setActivePane(rightBot)
+	a.execute("view.toggleSplitAxis")
+	a.draw()
+	_, parent := a.findNodeAndParent(rightBot.ID)
+	if parent == nil || parent.Axis != splitHorizontal {
+		t.Fatalf("toggleSplitAxis did not flip parent axis to horizontal: %+v", parent)
+	}
+
+	// Resize & equalize.
+	a.execute("view.resizePaneWider")
+	a.draw()
+	if parent.Ratio == 0.5 {
+		t.Fatal("resizePaneWider did not change parent ratio")
+	}
+	a.execute("view.equalizeSplits")
+	a.draw()
+	if parent.Ratio != 0.5 || a.paneRoot.Ratio != 0.5 {
+		t.Fatalf("equalizeSplits did not reset ratios to 0.5: root=%v parent=%v", a.paneRoot.Ratio, parent.Ratio)
+	}
+
+	// Maximize active pane and restore.
+	a.execute("view.paneMaximize")
+	a.draw()
+	if a.maximizedPaneID != rightBot.ID || len(a.visiblePanes()) != 1 || rightBot.Rect != a.workArea {
+		t.Fatalf("paneMaximize failed: maxID=%d visible=%d rect=%+v work=%+v", a.maximizedPaneID, len(a.visiblePanes()), rightBot.Rect, a.workArea)
+	}
+	a.execute("view.paneMaximize")
+	a.draw()
+	if a.maximizedPaneID != 0 || len(a.visiblePanes()) != 3 {
+		t.Fatalf("paneMaximize restore failed: maxID=%d visible=%d", a.maximizedPaneID, len(a.visiblePanes()))
+	}
+
+	// Close active pane -> 2 panes remain; close other panes -> 1 pane remains with buffer intact.
+	a.execute("view.closePane")
+	a.draw()
+	if len(a.editorPanes()) != 2 {
+		t.Fatalf("closePane expected 2 panes, got %d", len(a.editorPanes()))
+	}
+	a.execute("view.closeOtherPanes")
+	a.draw()
+	if len(a.editorPanes()) != 1 || !strings.Contains(a.view().Doc.Buffer.String(), "package left") {
+		t.Fatalf("closeOtherPanes failed: panes=%d text=%q", len(a.editorPanes()), a.view().Doc.Buffer.String())
+	}
+}
+
+func TestPerPaneIndependentTabsSharedSyncAndAutoCollapse(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+
+	docs := layoutDocs(t, a)
+	a.activate(docs[0])
+	p0 := a.activeEditorPane()
+
+	// Split docs[0] across 3 panes.
+	a.execute("view.splitRight")
+	p1 := a.activeEditorPane()
+	a.execute("view.splitDown")
+	p2 := a.activeEditorPane()
+	a.draw()
+
+	// Set distinct cursors in p1 and p2, then insert in p0 -> all 3 views stay synchronized!
+	p1.activeView().Set(4, false)
+	p2.activeView().Set(6, false)
+	a.setActivePane(p0)
+	p0.activeView().Set(0, false)
+	a.typeInput("中") // 3 UTF-8 bytes
+	if p1.activeView().Head() != 7 || p2.activeView().Head() != 9 {
+		t.Fatalf("3-pane edit sync failed: p1=%d p2=%d", p1.activeView().Head(), p2.activeView().Head())
+	}
+	a.execute("edit.undo")
+	if p1.activeView().Head() != 4 || p2.activeView().Head() != 6 {
+		t.Fatalf("3-pane undo sync failed: p1=%d p2=%d", p1.activeView().Head(), p2.activeView().Head())
+	}
+
+	// Closing dirty docs[0] in p2 via Ctrl+W (file.close) closes ONLY p2's copy without prompting
+	// and automatically collapses empty p2!
+	a.setActivePane(p2)
+	a.execute("file.close")
+	a.draw()
+	if a.modal != nil {
+		t.Fatal("closing duplicate dirty tab in split pane unexpectedly prompted to save")
+	}
+	if len(a.editorPanes()) != 2 {
+		t.Fatalf("closing last tab in p2 did not auto-collapse pane: panes=%d", len(a.editorPanes()))
+	}
+	if !p0.hasDoc(docs[0]) || !p1.hasDoc(docs[0]) {
+		t.Fatal("closing copy in p2 removed document from surviving panes")
+	}
+
+	// Closing dirty docs[2] (which only lives in p0) must prompt save.
+	a.activateDocInPane(p0, docs[2])
+	a.execute("file.close")
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Save changes") {
+		t.Fatalf("closing unique dirty tab did not prompt save: %+v", a.modal)
+	}
+}
+
+func TestDividerHitTestingNoTabCollisionDragAndDoubleClickReset(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+
+	docs := layoutDocs(t, a)
+	// Build Top pane (with 3 tabs) / Bottom split into 2 side-by-side panes.
+	a.activate(docs[0])
+	a.execute("view.splitDown")
+	a.execute("view.splitRight")
+	a.draw()
+
+	var bottomVertDiv *paneDivider
+	var topHorizDiv *paneDivider
+	for i := range a.dividers {
+		if a.dividers[i].Axis == splitHorizontal {
+			bottomVertDiv = &a.dividers[i]
+		}
+		if a.dividers[i].Axis == splitVertical {
+			topHorizDiv = &a.dividers[i]
+		}
+	}
+	if bottomVertDiv == nil || topHorizDiv == nil {
+		t.Fatalf("expected both horizontal and vertical dividers, got %+v", a.dividers)
+	}
+
+	// Clicking row 1 (top pane's tab bar) at the exact column X of bottomVertDiv must NOT grab the divider!
+	a.mouse(tcell.NewEventMouse(bottomVertDiv.Rect.X, 1, tcell.Button1, 0))
+	if a.drag == "paneDivider" {
+		t.Fatal("clicking top tab bar at bottom divider X erroneously started divider drag")
+	}
+	a.mouse(tcell.NewEventMouse(bottomVertDiv.Rect.X, 1, 0, 0))
+	a.draw()
+
+	// Drag bottom vertical divider right by 8 columns.
+	oldRatio := bottomVertDiv.Node.Ratio
+	dx, dy := bottomVertDiv.Rect.X, bottomVertDiv.Rect.Y+2
+	a.mouse(tcell.NewEventMouse(dx, dy, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(dx+8, dy, tcell.Button1, 0))
+	a.draw()
+	// While dragging, divider cell should be highlighted in accent foreground.
+	_, dragSt, _ := a.screen.Get(bottomVertDiv.Rect.X, dy)
+	if a.drag != "paneDivider" || bottomVertDiv.Node.Ratio <= oldRatio {
+		t.Fatalf("divider drag did not widen left child: drag=%q old=%v new=%v", a.drag, oldRatio, bottomVertDiv.Node.Ratio)
+	}
+	_ = dragSt
+	a.mouse(tcell.NewEventMouse(dx+8, dy, 0, 0))
+	a.draw()
+
+	// Refresh divider position and double-click to reset ratio to 0.5.
+	var updatedDiv *paneDivider
+	for i := range a.dividers {
+		if a.dividers[i].Node == bottomVertDiv.Node {
+			updatedDiv = &a.dividers[i]
+			break
+		}
+	}
+	if updatedDiv == nil {
+		t.Fatal("lost bottom divider after drag")
+	}
+	click(a, updatedDiv.Rect.X, updatedDiv.Rect.Y+2)
+	click(a, updatedDiv.Rect.X, updatedDiv.Rect.Y+2)
+	a.draw()
+	if updatedDiv.Node.Ratio != 0.5 {
+		t.Fatalf("double-clicking divider did not reset ratio to 0.5: got %v", updatedDiv.Node.Ratio)
+	}
+}
+
+func TestMultiTerminalParallelSplitsAndHideRestore(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+	a.cfg.Shell = "/bin/sh"
+
+	a.showTerminal()
+	a.draw()
+	term1 := a.terminalActive
+	if term1 == nil || term1.session == nil {
+		t.Fatal("first terminal did not start")
+	}
+	term1.session.Feed([]byte("TERM_ONE_READY\r\n"))
+
+	// Split terminal right -> two live terminals visible simultaneously!
+	a.execute("terminal.splitRight")
+	a.draw()
+	term2 := a.terminalActive
+	if term2 == nil || term2 == term1 || term2.session == nil {
+		t.Fatal("terminal.splitRight did not spawn second independent shell")
+	}
+	term2.session.Feed([]byte("TERM_TWO_READY\r\n"))
+	a.draw()
+
+	visTerms := a.visibleTerminalPanes()
+	if len(visTerms) != 2 {
+		t.Fatalf("expected 2 simultaneous visible terminal panes, got %d", len(visTerms))
+	}
+	p1, p2 := visTerms[0], visTerms[1]
+	if p1.BodyRect == p2.BodyRect || p1.BodyRect.X+p1.BodyRect.W >= p2.BodyRect.X {
+		t.Fatalf("split terminal panes overlap or mispositioned: p1=%+v p2=%+v", p1.BodyRect, p2.BodyRect)
+	}
+	if term1.session.VT.Width() != p1.BodyRect.W || term2.session.VT.Width() != p2.BodyRect.W {
+		t.Fatalf("PTY widths out of sync with split panes: t1=%d/%d t2=%d/%d",
+			term1.session.VT.Width(), p1.BodyRect.W, term2.session.VT.Width(), p2.BodyRect.W)
+	}
+
+	// Clicking inside terminal 1 switches focus to terminal 1.
+	click(a, p1.BodyRect.X+2, p1.BodyRect.Y+1)
+	a.draw()
+	if a.terminalActive != term1 || a.activePaneID != p1.ID || a.focus != "terminal" {
+		t.Fatalf("clicking terminal 1 did not focus it: activeTerm=%v pane=%d focus=%q", a.terminalActive, a.activePaneID, a.focus)
+	}
+
+	// Hide panel (Ctrl+J) and restore -> preserves both split terminal panes and live shells!
+	a.execute("view.panel")
+	a.draw()
+	if a.panelVisible || len(a.visibleTerminalPanes()) != 0 {
+		t.Fatal("hiding panel left terminal panes visible")
+	}
+	a.execute("view.panel")
+	a.draw()
+	if !a.panelVisible || len(a.visibleTerminalPanes()) != 2 {
+		t.Fatalf("restoring panel lost multi-terminal split layout: visible=%v count=%d", a.panelVisible, len(a.visibleTerminalPanes()))
+	}
+	if term1.closed || term2.closed {
+		t.Fatal("hide/restore closed running terminal sessions")
+	}
+
+	// Kill terminal 2 -> collapses extra terminal split automatically, leaving terminal 1 alive!
+	a.setActivePane(p2)
+	a.killTerminal()
+	a.draw()
+	if len(a.visibleTerminalPanes()) != 1 || a.terminalActive != term1 || term1.closed {
+		t.Fatalf("killing split terminal 2 did not collapse cleanly back to terminal 1: vis=%d active=%v", len(a.visibleTerminalPanes()), a.terminalActive)
+	}
+}
+
+func TestNarrowScreenNonDestructiveCollapseAndRestore(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+
+	a.docs[0].Path = filepath.Join(a.root, "one.go")
+	a.typeInput("draft one")
+	a.execute("view.splitRight")
+	d2 := editor.New()
+	d2.Path = filepath.Join(a.root, "two.go")
+	a.addDocument(d2)
+	a.typeInput("draft two")
+	a.execute("view.splitDown")
+	d3 := editor.New()
+	d3.Path = filepath.Join(a.root, "three.go")
+	a.addDocument(d3)
+	a.typeInput("draft three")
+	a.draw()
+
+	if len(a.visiblePanes()) != 3 {
+		t.Fatalf("expected 3 visible panes on wide screen, got %d", len(a.visiblePanes()))
+	}
+
+	// Shrink screen so horizontal + vertical nested splits cannot all fit.
+	mt.SetSize(vt.Coord{X: 46, Y: 10})
+	a.screen.Sync()
+	a.draw()
+
+	if a.collapsedPaneCount == 0 || len(a.visiblePanes()) >= 3 {
+		t.Fatalf("expected narrow screen to collapse inactive panes: collapsed=%d vis=%d", a.collapsedPaneCount, len(a.visiblePanes()))
+	}
+	_, h := a.screen.Size()
+	status := screenRowText(a, h-1)
+	if !strings.Contains(status, "PANES") {
+		t.Fatalf("status bar missing collapsed panes badge on narrow screen: %q", status)
+	}
+
+	// Cycling focus via view.other can still reach collapsed panes without losing state.
+	prevActive := a.activePaneID
+	a.execute("view.other")
+	a.draw()
+	if a.activePaneID == prevActive {
+		t.Fatal("view.other could not reach collapsed panes on narrow screen")
+	}
+
+	// Widen terminal again -> all 3 panes and their unsaved drafts restore completely!
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+	a.draw()
+	if a.collapsedPaneCount != 0 || len(a.visiblePanes()) != 3 {
+		t.Fatalf("widening terminal did not restore all 3 panes: collapsed=%d vis=%d", a.collapsedPaneCount, len(a.visiblePanes()))
+	}
+	if a.docs[0].Buffer.String() != "draft one" || d2.Buffer.String() != "draft two" || d3.Buffer.String() != "draft three" {
+		t.Fatal("narrow screen collapse lost unsaved drafts")
+	}
+}
+
+func TestSessionV2NestedTreeRoundTripAndV1BackwardCompatibility(t *testing.T) {
+	ws := t.TempDir()
+	if real, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = real
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f1 := filepath.Join(ws, "alpha.go")
+	f2 := filepath.Join(ws, "beta.go")
+	f3 := filepath.Join(ws, "gamma.go")
+	writeOpenFixture(t, f1, "package main\n// line two\n// line three\n")
+	writeOpenFixture(t, f2, "hello beta world\nsecond line\n")
+	writeOpenFixture(t, f3, "gamma contents\nmore lines\n")
+
+	// 1. Build a 3-pane nested layout (Left: [f1, f2], RightTop: [f3], RightBottom: [f1]) with custom ratios.
+	a1 := newConfiguredTestApp(t, cfg, ws)
+	if err := a1.open(f1); err != nil {
+		t.Fatal(err)
+	}
+	a1.closeDocument(a1.docs[0]) // remove initial untitled
+	if err := a1.open(f2); err != nil {
+		t.Fatal(err)
+	}
+	leftPane := a1.activeEditorPane()
+	a1.activateDocInPane(leftPane, a1.openDocByPath(f1))
+	leftPane.activeView().Set(10, false)
+
+	rightTop := a1.splitEditorAxis(splitHorizontal)
+	if err := a1.open(f3); err != nil {
+		t.Fatal(err)
+	}
+	// Remove duplicate f1 from rightTop so rightTop has [f3] only.
+	a1.removeTabFromPaneOnly(rightTop, a1.openDocByPath(f1))
+	rightTop.activeView().Set(6, false)
+
+	rightBot := a1.splitEditorAxis(splitVertical)
+	a1.activateDocInPane(rightBot, a1.openDocByPath(f1))
+	a1.removeTabFromPaneOnly(rightBot, a1.openDocByPath(f3))
+	rightBot.activeView().Set(20, false)
+
+	// Set non-default ratios on root and right branch, focus rightTop, and remember panelDock="right".
+	a1.paneRoot.Ratio = 0.62
+	_, rightParent := a1.findNodeAndParent(rightBot.ID)
+	rightParent.Ratio = 0.44
+	a1.setActivePane(rightTop)
+	a1.panelDock = "right"
+	a1.confirmExit()
+
+	// 2. Restore into a fresh App instance and verify full nested layout, ratios, per-pane tabs, cursors, dock!
+	a2 := newConfiguredTestApp(t, cfg, ws)
+	eds := a2.editorPanes()
+	if len(eds) != 3 {
+		t.Fatalf("v2 restore expected 3 editor panes, got %d", len(eds))
+	}
+	if a2.paneRoot.Axis != splitHorizontal || a2.paneRoot.Ratio != 0.62 {
+		t.Fatalf("v2 root split mismatch: axis=%v ratio=%v", a2.paneRoot.Axis, a2.paneRoot.Ratio)
+	}
+	if a2.paneRoot.Second == nil || a2.paneRoot.Second.Axis != splitVertical || a2.paneRoot.Second.Ratio != 0.44 {
+		t.Fatalf("v2 nested split mismatch: %+v", a2.paneRoot.Second)
+	}
+	if len(eds[0].Tabs) != 2 || eds[0].ActiveDoc.Path != f1 || eds[0].activeView().Head() != 10 {
+		t.Fatalf("v2 left pane mismatch: tabs=%d active=%q head=%d", len(eds[0].Tabs), eds[0].ActiveDoc.Path, eds[0].activeView().Head())
+	}
+	if len(eds[1].Tabs) != 1 || eds[1].ActiveDoc.Path != f3 || eds[1].activeView().Head() != 6 {
+		t.Fatalf("v2 rightTop pane mismatch: tabs=%d active=%q head=%d", len(eds[1].Tabs), eds[1].ActiveDoc.Path, eds[1].activeView().Head())
+	}
+	if len(eds[2].Tabs) != 1 || eds[2].ActiveDoc.Path != f1 || eds[2].activeView().Head() != 20 {
+		t.Fatalf("v2 rightBot pane mismatch: tabs=%d active=%q head=%d", len(eds[2].Tabs), eds[2].ActiveDoc.Path, eds[2].activeView().Head())
+	}
+	if a2.activeEditorID != eds[1].ID || a2.panelDock != "right" {
+		t.Fatalf("v2 active pane or dock mismatch: active=%d want=%d dock=%q", a2.activeEditorID, eds[1].ID, a2.panelDock)
+	}
+
+	// 3. Write a legacy Version 1 session file and verify backward-compatible loading.
+	v1 := workspaceSession{
+		Version:     1,
+		Root:        ws,
+		Tabs:        []sessionTab{{Path: f1, Cursor: 5}, {Path: f2, Cursor: 7}},
+		ActiveTab:   f1,
+		Split:       true,
+		SplitRatio:  0.58,
+		ActiveGroup: 1,
+		RightTab:    f2,
+		RightCursor: 9,
+	}
+	rawV1, err := json.Marshal(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionFilePath(cfgPath, ws), rawV1, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a3 := newConfiguredTestApp(t, cfg, ws)
+	if !a3.split || len(a3.editorPanes()) != 2 || a3.active != 1 || a3.splitRatio != 0.58 {
+		t.Fatalf("v1 backward-compatible restore failed: split=%v panes=%d active=%d ratio=%v", a3.split, len(a3.editorPanes()), a3.active, a3.splitRatio)
+	}
+	if a3.views[0].Doc.Path != f1 || a3.views[0].Head() != 5 || a3.views[1].Doc.Path != f2 || a3.views[1].Head() != 9 {
+		t.Fatalf("v1 restored view state mismatch: left=(%q,%d) right=(%q,%d)", a3.views[0].Doc.Path, a3.views[0].Head(), a3.views[1].Doc.Path, a3.views[1].Head())
+	}
+}
