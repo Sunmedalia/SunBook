@@ -69,7 +69,7 @@ func (a *App) requireEditorWritable() bool {
 
 func previewReadOnlyCommand(id string) bool {
 	switch id {
-	case "file.save", "file.saveAs",
+	case "file.save",
 		"edit.undo", "edit.redo", "edit.cut", "edit.paste",
 		"edit.comment", "edit.indent", "edit.outdent", "edit.moveUp", "edit.moveDown",
 		"search.replace",
@@ -81,12 +81,19 @@ func previewReadOnlyCommand(id string) bool {
 	return false
 }
 
+func (a *App) isPreviewCommandBlocked(id string) bool {
+	if !a.isActivePreview() || !previewReadOnlyCommand(id) {
+		return false
+	}
+	return id != "edit.paste" || a.focus == "editor"
+}
+
 func (a *App) notifyPreviewPromoted(d *editor.Document) {
 	if d == nil {
 		return
 	}
 	if a.readOnly {
-		a.notify("Kept " + d.Name() + " open (workspace is Read-Only)")
+		a.notify("Kept " + d.Name() + " open · workspace is Read-Only (click READ-ONLY to trust)")
 		return
 	}
 	a.notify("Editing " + d.Name())

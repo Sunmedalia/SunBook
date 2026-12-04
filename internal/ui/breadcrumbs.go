@@ -183,16 +183,9 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 	}
 	v := a.views[group]
 	if v != nil && a.isPreviewDoc(v.Doc) && !a.readOnly {
-		badge := ""
-		const fullBadge = "Read-Only · click file again to edit"
-		const shortBadge = "Read-Only"
-		if fullW := text.Width(fullBadge, 4); avail-fullW-2 >= 12 {
-			badge = fullBadge
-		} else if shortW := text.Width(shortBadge, 4); avail-shortW-2 >= 12 {
-			badge = shortBadge
-		}
-		if badge != "" {
-			badgeW := text.Width(badge, 4)
+		const badge = "Read-Only"
+		badgeW := text.Width(badge, 4)
+		if avail-badgeW-2 >= 12 {
 			bx := limit - badgeW
 			badgeStyle := headerBase.Foreground(a.colors.warning)
 			if split && !active {

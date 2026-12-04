@@ -681,6 +681,19 @@ func (a *App) open(path string) error {
 func (a *App) openFile(path string, preview bool) error {
 	return a.openResolvedFile(a.resolveOpenDocPath(path), preview)
 }
+
+// openNavigate jumps to path without promoting an already-open read-only
+// preview tab. Files that are not open yet are opened normally.
+func (a *App) openNavigate(path string) error {
+	resolved := a.resolveOpenDocPath(path)
+	for _, d := range a.docs {
+		if d.Path == resolved {
+			a.activate(d)
+			return nil
+		}
+	}
+	return a.openResolvedFile(resolved, false)
+}
 func (a *App) openResolvedFile(path string, preview bool) error {
 	ws := a.workspace()
 	for _, d := range a.docs {
@@ -737,14 +750,14 @@ func (a *App) changed(d *editor.Document) {
 func (a *App) reloadedDocument(d *editor.Document) {
 	a.syncDocumentChange(d, false)
 }
-func (a *App) syncDocumentChange(d *editor.Document, keepPreview bool) {
+func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
 		p.Due = time.Now().Add(100 * time.Millisecond)
 	}
 	a.scheduleMaintenance(d)
 	a.hoverFloat = nil
 	a.semanticSel = semanticSelectionState{}
-	if keepPreview {
+	if promotePreview {
 		a.keepDocument(d)
 	}
 	for _, cache := range a.viewCache {
@@ -957,7 +970,7 @@ func (a *App) saved(d *editor.Document) {
 	a.refreshGit()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
-	if a.requireDocumentWritable(d) {
+	if a.requireWritable() {
 		return
 	}
 	dir := a.root
@@ -972,6 +985,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			s = filepath.Join(dir, s)
 		}
 		s = filepath.Clean(s)
+		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
+			a.notify("Choose a new filename, or click the file or tab again to edit")
+			return
+		}
 		for _, other := range a.docs {
 			if other != d && other.Path == s {
 				a.notify("That file is already open")
@@ -979,6 +996,9 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			}
 		}
 		finish := func() {
+			if a.requireWritable() {
+				return
+			}
 			old := d.Path
 			oldExists := d.Exists
 			d.Path = s

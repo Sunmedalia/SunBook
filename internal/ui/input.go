@@ -1254,10 +1254,10 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				if tab.Doc != nil {
 					a.hoverHint = a.fileHintLabel(tab.Doc.Path)
 					if tab.Doc == a.preview {
-						if !a.comparing() && a.view() != nil && a.view().Doc == tab.Doc {
+						if !a.comparing() && a.focus == "editor" && a.view() != nil && a.view().Doc == tab.Doc {
 							a.hoverHint += " · Read-only preview · click again to edit"
 						} else {
-							a.hoverHint += " · Read-only preview · click to view, click again to edit"
+							a.hoverHint += " · Read-only preview · click to focus, click again to edit"
 						}
 					}
 				}
@@ -1277,8 +1277,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 					a.closeDocument(tab.Doc)
 				} else {
 					wasComparing := a.comparing()
+					wasEditorFocused := a.focus == "editor"
 					previousDoc := a.view().Doc
-					if !wasComparing && previousDoc == tab.Doc && a.isPreviewDoc(tab.Doc) {
+					if !wasComparing && wasEditorFocused && previousDoc == tab.Doc && a.isPreviewDoc(tab.Doc) {
 						a.promotePreview(tab.Doc)
 					}
 					a.activate(tab.Doc)

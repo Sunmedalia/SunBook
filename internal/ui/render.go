@@ -393,30 +393,15 @@ func (a *App) placeExplorerHeaderActions(r rect) []placedExplorerHeaderAction {
 	}
 
 	// With no EXPLORER title, group creation buttons on the left and delete /
-	// refresh on the right so all 4 actions stay balanced and visible even at
-	// the minimum sidebar width.
+	// refresh on the right so all 4 actions stay balanced and visible with
+	// 1-cell gaps at every supported sidebar width (layout minimum is 20 cols).
 	if placed, ok := placeSplit(r.X+2, r.X+r.W-1, 1, 1); ok {
 		return placed
 	}
 	if placed, ok := placeSplit(r.X+1, r.X+r.W, 1, 1); ok {
 		return placed
 	}
-	if placed, ok := placeSplit(r.X+1, r.X+r.W, 0, 0); ok {
-		return placed
-	}
-	all := append(left, right...)
-	placed := make([]placedExplorerHeaderAction, 0, len(all))
-	x := r.X + 1
-	end := r.X + r.W
-	for _, it := range all {
-		if x+it.w > end {
-			break
-		}
-		it.x = x
-		placed = append(placed, it)
-		x += it.w
-	}
-	return placed
+	return nil
 }
 
 func (a *App) drawTree() {
@@ -1566,7 +1551,7 @@ func (a *App) problems() []item {
 				severity = "info"
 			}
 			items = append(items, item{Label: fmt.Sprintf("%s  %s:%d:%d  %s", severity, rel, d.Range.Start.Line+1, d.Range.Start.Character+1, d.Message), Action: func() {
-				if a.open(path) == nil {
+				if a.openNavigate(path) == nil {
 					a.view().Set(lsp.Offset(a.view().Doc.Buffer, diag.Range.Start), false)
 					a.reveal()
 				}

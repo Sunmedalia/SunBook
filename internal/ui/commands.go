@@ -289,11 +289,9 @@ func (a *App) execute(id string) {
 		a.requireWritable()
 		return
 	}
-	if a.isActivePreview() && previewReadOnlyCommand(id) {
-		if id != "edit.paste" || a.focus == "editor" {
-			a.requireEditorWritable()
-			return
-		}
+	if a.isPreviewCommandBlocked(id) {
+		a.requireEditorWritable()
+		return
 	}
 	for _, cmd := range a.commands {
 		if cmd.ID == id {

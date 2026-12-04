@@ -27,7 +27,7 @@ func (a *App) buttonEnabled(id string) bool {
 	if a.readOnly && readOnlyBlockedCommand(id) {
 		return false
 	}
-	if a.isActivePreview() && previewReadOnlyCommand(id) {
+	if a.isPreviewCommandBlocked(id) {
 		return false
 	}
 	switch id {

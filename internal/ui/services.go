@@ -87,7 +87,7 @@ func (a *App) toggleTree() {
 	}
 }
 func (a *App) jump(path string, line, col int) {
-	if e := a.open(path); e != nil {
+	if e := a.openNavigate(path); e != nil {
 		a.showError(e)
 		return
 	}
@@ -380,7 +380,7 @@ func (a *App) definition(references bool) {
 				return
 			}
 			origin, hasOrigin := a.currentJumpLocation()
-			if e := a.open(p); e != nil {
+			if e := a.openNavigate(p); e != nil {
 				a.showError(e)
 				return
 			}
