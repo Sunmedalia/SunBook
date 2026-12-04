@@ -39,16 +39,16 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   to open it in a split. Existing groups accept dropped tabs; drafts and cursor
   positions are preserved. A marker previews the drop; Esc cancels a drag.
   Panel borders can be dragged to resize them.
-- Clickable top toolbar: New, Open, Save, Find, Undo/Redo, Split, Terminal,
+- Clickable top toolbar: Open, Save, Find, Undo/Redo, Split, Terminal,
   More (command palette), and **Help** at the top right. Help opens a scrollable
   shortcut reference showing current keybindings and controls for each panel;
   Esc closes it. Actions use the same icon family as the activity bar; wider
-  windows also show names for New, Open, Save, Find, Terminal, and Help.
+  windows also show names for Open, Save, Find, Terminal, and Help.
   The Split button includes its name. Undo, redo, refresh, and menu controls use compact icons. Hover shows
   the operation and shortcut. Narrow windows use icon buttons for more actions;
   all actions remain available under More/F1. Raised button faces show hover,
   press, active, and disabled states; hover shows an action hint.
-- **New** / Ctrl+N opens a single compact input. Leave it empty and
+- Explorer's **New** button / Ctrl+N opens a single compact input. Leave it empty and
   press Enter to create an untitled draft, enter a workspace-relative or
   absolute filename to create an empty named file, or press **Tab** (or end the
   path with `/`) to create a folder. **File: New Folder…** (Ctrl+Shift+N or the
@@ -201,7 +201,7 @@ Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
 the panel over the editor area and restore it again. Drag the divider to resize
 its width or height.
 By default **Settings → Compact UI** (`"compactUI": true` in `config.json`, or
-**Preferences: Toggle Compact UI** from F1) keeps the top toolbar (New, Open,
+**Preferences: Toggle Compact UI** from F1) keeps the top toolbar (Open,
 Save, Split, Terminal, Find, Help) and panel header controls (Problems, Terminal,
 Right/Bottom dock) icon-only and abbreviates long terminal session titles (hover
 to see the full title). Turn **Compact UI** off to display full text labels.

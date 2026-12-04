@@ -479,8 +479,12 @@ def main():
             if saved_icons.get("activityIcons") != "auto" or saved_icons.get("theme", {}).get("name") != "sunbook":
                 raise AssertionError("file icons overwrote theme or button icons")
 
-            # New uses one optional filename input; blank creates an untitled draft.
-            click_cell("\uea7f", "top New button", row=0)
+            # New lives in Explorer (and Ctrl+N globally), not duplicated on the top toolbar.
+            if find_cell("\uea7f", row=0) is not None:
+                raise AssertionError("duplicate New button appeared on top toolbar")
+            clear_output()
+            os.write(master, b"\x0e")  # Ctrl+N works even while Search is active.
+            wait_for(lambda: has_text(b"New File"), "Ctrl+N opens New File modal")
             paste("created-from-new.txt")
             os.write(master, b"\r")
             named_path = nested.parent / "created-from-new.txt"
@@ -492,8 +496,11 @@ def main():
             if nested.read_text() != "nested sample":
                 raise AssertionError("Delete affected a neighboring file")
             click(3, 3)  # Search was active; switch to Explorer.
+            wait_for(lambda: find_cell("\uea7f", row=1) is not None, "Explorer New button")
             click(9, 3)  # Workspace heading resets the creation directory.
-            click_cell("\uea7f", "top New button", row=0)
+            clear_output()
+            click_cell("\uea7f", "Explorer New button", row=1)
+            wait_for(lambda: has_text(b"New File"), "Explorer New button opens New File modal")
             os.write(master, b"\r")  # Empty filename creates an untitled file.
             draft = "toolbar draft\n" + "".join(f"scroll {i}\n" for i in range(80))
             paste(draft)
