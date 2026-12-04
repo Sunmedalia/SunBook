@@ -152,6 +152,32 @@ func runPackage(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read %s manifest: %w", id, err)
 		}
+		if manifest.IsDeclarative() {
+			bundleDir := filepath.Join(stageRoot, "universal", id)
+			if err := buildPluginBundle(absPlugins, id, targets[0], *darwinCGo, bundleDir); err != nil {
+				return fmt.Errorf("build %s (declarative): %w", id, err)
+			}
+			zipName := fmt.Sprintf("%s-%s.zip", manifest.ID, manifest.Version)
+			zipPath := filepath.Join(packagesDir, zipName)
+			sha, err := writeDeterministicZip(bundleDir, manifest.ID, zipPath)
+			if err != nil {
+				return fmt.Errorf("zip %s: %w", zipName, err)
+			}
+			checksumLines = append(checksumLines, fmt.Sprintf("%s  packages/%s", sha, zipName))
+			fmt.Printf("Packaged %s (universal declarative) sha256=%s\n", zipName, sha[:12])
+			storeEntries = append(storeEntries, plugin.StorePlugin{
+				ID:          manifest.ID,
+				Name:        manifest.Name,
+				Version:     manifest.Version,
+				Description: manifest.Description,
+				Author:      *author,
+				Repository:  *repository,
+				Runtime:     "Declarative LSP (uses system language server)",
+				URL:         trimmedBaseURL + "/" + zipName,
+				SHA256:      sha,
+			})
+			continue
+		}
 		platforms := make(map[string]plugin.StoreArtifact, len(targets))
 		for _, target := range targets {
 			bundleDir := filepath.Join(stageRoot, target.GOOS+"-"+target.GOARCH, id)
@@ -232,15 +258,29 @@ func runMergeCatalog(args []string) error {
 			existing, ok := mergedByID[item.ID]
 			if !ok {
 				copied := item
-				copied.Platforms = make(map[string]plugin.StoreArtifact, len(item.Platforms))
-				for k, v := range item.Platforms {
-					copied.Platforms[k] = v
+				if len(item.Platforms) > 0 {
+					copied.Platforms = make(map[string]plugin.StoreArtifact, len(item.Platforms))
+					for k, v := range item.Platforms {
+						copied.Platforms[k] = v
+					}
+				} else {
+					copied.Platforms = nil
 				}
 				mergedByID[item.ID] = copied
 				continue
 			}
 			if existing.Version != item.Version || existing.Name != item.Name {
 				return fmt.Errorf("conflicting metadata for plugin %s (%s vs %s)", item.ID, existing.Version, item.Version)
+			}
+			if item.URL != "" || item.SHA256 != "" {
+				if (existing.URL != "" || existing.SHA256 != "") && (existing.URL != item.URL || existing.SHA256 != item.SHA256) {
+					return fmt.Errorf("conflicting universal artifact for %s", item.ID)
+				}
+				existing.URL = item.URL
+				existing.SHA256 = item.SHA256
+			}
+			if len(item.Platforms) > 0 && existing.Platforms == nil {
+				existing.Platforms = make(map[string]plugin.StoreArtifact, len(item.Platforms))
 			}
 			for k, v := range item.Platforms {
 				if prev, dup := existing.Platforms[k]; dup && prev != v {
@@ -390,34 +430,36 @@ func buildPluginBundle(pluginsDir, id string, target targetPlatform, darwinCGo b
 		return err
 	}
 
-	binName := id
-	if target.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binOut := filepath.Join(destDir, binName)
-
-	useCGo := darwinCGo && id == "system-monitor" && target.GOOS == "darwin" && runtime.GOOS == "darwin"
-	env := filteredEnv(os.Environ(), "GOOS", "GOARCH", "CGO_ENABLED", "CGO_CFLAGS", "CGO_LDFLAGS")
-	env = append(env, "GOOS="+target.GOOS, "GOARCH="+target.GOARCH)
-	if useCGo {
-		env = append(env, "CGO_ENABLED=1")
-		clangArch := "arm64"
-		if target.GOARCH == "amd64" {
-			clangArch = "x86_64"
+	if !manifest.IsDeclarative() {
+		binName := id
+		if target.GOOS == "windows" {
+			binName += ".exe"
 		}
-		env = append(env, "CGO_CFLAGS=-arch "+clangArch, "CGO_LDFLAGS=-arch "+clangArch)
-	} else {
-		env = append(env, "CGO_ENABLED=0")
-	}
+		binOut := filepath.Join(destDir, binName)
 
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binOut, "./"+id)
-	cmd.Dir = pluginsDir
-	cmd.Env = env
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("go build failed: %w\n%s", err, string(out))
-	}
-	if err := os.Chmod(binOut, 0755); err != nil {
-		return err
+		useCGo := darwinCGo && id == "system-monitor" && target.GOOS == "darwin" && runtime.GOOS == "darwin"
+		env := filteredEnv(os.Environ(), "GOOS", "GOARCH", "CGO_ENABLED", "CGO_CFLAGS", "CGO_LDFLAGS")
+		env = append(env, "GOOS="+target.GOOS, "GOARCH="+target.GOARCH)
+		if useCGo {
+			env = append(env, "CGO_ENABLED=1")
+			clangArch := "arm64"
+			if target.GOARCH == "amd64" {
+				clangArch = "x86_64"
+			}
+			env = append(env, "CGO_CFLAGS=-arch "+clangArch, "CGO_LDFLAGS=-arch "+clangArch)
+		} else {
+			env = append(env, "CGO_ENABLED=0")
+		}
+
+		cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binOut, "./"+id)
+		cmd.Dir = pluginsDir
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("go build failed: %w\n%s", err, string(out))
+		}
+		if err := os.Chmod(binOut, 0755); err != nil {
+			return err
+		}
 	}
 
 	for _, name := range []string{"plugin.json", "README.md", "CHANGELOG.md"} {

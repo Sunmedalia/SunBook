@@ -201,7 +201,10 @@ func (a *App) setReadOnly(ro bool) {
 			go c.Close()
 		}
 		a.clients = map[string]*lsp.Client{}
+		a.clientConfigs = map[string]string{}
+		a.clientStderrs = map[string]string{}
 		a.starting = map[string]bool{}
+		a.languageKeySeq = map[string]int{}
 		a.serverErrors = map[string]string{}
 		a.opened = map[*editor.Document]*lsp.Client{}
 		a.diagnostics = map[string]lsp.Diagnostics{}
@@ -474,7 +477,10 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.lastPluginResult = nil
 	a.markdownPreview = nil
 	a.clients = map[string]*lsp.Client{}
+	a.clientConfigs = map[string]string{}
+	a.clientStderrs = map[string]string{}
 	a.starting = map[string]bool{}
+	a.languageKeySeq = map[string]int{}
 	a.serverErrors = map[string]string{}
 	a.opened = map[*editor.Document]*lsp.Client{}
 	a.diagnostics = map[string]lsp.Diagnostics{}

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/syntax"
@@ -223,9 +222,38 @@ func (a *App) startLanguage(d *editor.Document) {
 	if a.readOnly {
 		return
 	}
-	key, lang := config.Language(d.Path)
-	if key == "" || d.Path == "" {
+	if d == nil || d.Path == "" {
 		return
+	}
+	rl, ok := a.resolveLanguage(d.Path)
+	if !ok {
+		return
+	}
+	key, lang := rl.ServerKey, rl.LanguageID
+	if rl.ResolveErr != nil {
+		a.serverErrors[key] = rl.ResolveErr.Error()
+		return
+	}
+	if a.clients == nil {
+		a.clients = map[string]*lsp.Client{}
+	}
+	if a.starting == nil {
+		a.starting = map[string]bool{}
+	}
+	if a.serverErrors == nil {
+		a.serverErrors = map[string]string{}
+	}
+	if a.opened == nil {
+		a.opened = map[*editor.Document]*lsp.Client{}
+	}
+	if a.clientConfigs == nil {
+		a.clientConfigs = map[string]string{}
+	}
+	if a.clientStderrs == nil {
+		a.clientStderrs = map[string]string{}
+	}
+	if a.languageKeySeq == nil {
+		a.languageKeySeq = map[string]int{}
 	}
 	if c := a.clients[key]; c != nil {
 		if a.opened[d] != c {
@@ -237,7 +265,13 @@ func (a *App) startLanguage(d *editor.Document) {
 	if a.starting[key] || a.serverErrors[key] != "" {
 		return
 	}
-	server := a.cfg.Servers[key]
+	ws := a.workspace()
+	if rl.IsPluginRelativeCmd && ws.Target().IsRemote {
+		a.serverErrors[key] = "Plugin-bundled relative LSP command is not supported on Remote-SSH; configure a remote binary path in Plugin Settings"
+		a.notify("LSP: " + a.serverErrors[key])
+		return
+	}
+	server := rl.Server
 	if server.Command == "" {
 		a.serverErrors[key] = "No language server configured"
 		return
@@ -258,13 +292,14 @@ func (a *App) startLanguage(d *editor.Document) {
 		server.Settings = settings
 	}
 	a.starting[key] = true
+	a.clientConfigs[key] = rl.ConfigDigest
 	root := a.root
 	seq := a.languageSeq
-	ws := a.workspace()
+	keySeq := a.languageKeySeq[key]
 	go func() {
 		client, err := ws.StartLSP(a.ctx, root, server, func(diag lsp.Diagnostics) {
 			a.post(func() {
-				if a.root != root || a.languageSeq != seq {
+				if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
 					return
 				}
 				for _, d := range a.docs {
@@ -276,13 +311,13 @@ func (a *App) startLanguage(d *editor.Document) {
 			})
 		}, func(msg string) {
 			a.post(func() {
-				if a.root == root && a.languageSeq == seq {
+				if a.root == root && a.languageSeq == seq && a.languageKeySeq[key] == keySeq {
 					a.notify(msg)
 				}
 			})
 		})
 		a.post(func() {
-			if a.root != root || a.languageSeq != seq {
+			if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
 				if client != nil {
 					go client.Close()
 				}
@@ -295,14 +330,19 @@ func (a *App) startLanguage(d *editor.Document) {
 				return
 			}
 			a.clients[key] = client
+			delete(a.clientStderrs, key)
 			go func() {
 				select {
 				case <-client.Done():
+					stderrTail := client.RecentStderr()
 					a.post(func() {
-						if a.languageSeq != seq || a.clients[key] != client {
+						if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
 							return
 						}
 						delete(a.clients, key)
+						if stderrTail != "" {
+							a.clientStderrs[key] = stderrTail
+						}
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
 						for doc, c := range a.opened {
 							if c == client {
@@ -317,8 +357,7 @@ func (a *App) startLanguage(d *editor.Document) {
 			}()
 			delete(a.serverErrors, key)
 			for _, doc := range a.docs {
-				k, _ := config.Language(doc.Path)
-				if k == key {
+				if docRL, ok := a.resolveLanguage(doc.Path); ok && docRL.ServerKey == key {
 					a.startLanguage(doc)
 				}
 			}
@@ -417,8 +456,8 @@ func (a *App) format() {
 		return
 	}
 	d := a.view().Doc
-	key, _ := config.Language(d.Path)
-	if key == "python" {
+	rl, _ := a.resolveLanguage(d.Path)
+	if rl.ServerKey == "python" {
 		s := d.Buffer.String()
 		version := d.Buffer.Version
 		path := d.Path

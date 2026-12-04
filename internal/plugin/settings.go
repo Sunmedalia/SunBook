@@ -52,17 +52,33 @@ func (s Setting) Validate(value any) (any, error) {
 			return invalid()
 		}
 		return int(n), nil
+	case "boolean":
+		v, ok := value.(bool)
+		if !ok {
+			return invalid()
+		}
+		return v, nil
 	}
 	return invalid()
 }
 
 func (s Setting) Parse(input string) (any, error) {
-	if s.Type == "integer" {
+	switch s.Type {
+	case "integer":
 		n, err := strconv.Atoi(strings.TrimSpace(input))
 		if err != nil {
 			return nil, fmt.Errorf("%s must be an integer (%d–%d)", s.Title, s.Minimum, s.Maximum)
 		}
 		return s.Validate(n)
+	case "boolean":
+		switch strings.ToLower(strings.TrimSpace(input)) {
+		case "true", "1", "yes", "on":
+			return true, nil
+		case "false", "0", "no", "off":
+			return false, nil
+		default:
+			return nil, fmt.Errorf("%s must be true or false", s.Title)
+		}
 	}
 	return s.Validate(strings.TrimSpace(input))
 }
@@ -93,14 +109,17 @@ func (m Manifest) validateSettings() error {
 			return fmt.Errorf("invalid or duplicate plugin setting")
 		}
 		seen[s.ID] = true
-		if s.Type != "string" && s.Type != "integer" {
+		if s.Type != "string" && s.Type != "integer" && s.Type != "boolean" {
 			return fmt.Errorf("unsupported setting type")
 		}
 		if s.Type == "integer" && (s.Secret || s.Minimum > s.Maximum || s.Minimum < -1000000000 || s.Maximum > 1000000000) {
 			return fmt.Errorf("invalid integer setting bounds")
 		}
-		if s.Type == "string" && (s.Minimum != 0 || s.Maximum != 0) {
-			return fmt.Errorf("string setting cannot have numeric bounds")
+		if (s.Type == "string" || s.Type == "boolean") && (s.Minimum != 0 || s.Maximum != 0) {
+			return fmt.Errorf("%s setting cannot have numeric bounds", s.Type)
+		}
+		if s.Type == "boolean" && s.Secret {
+			return fmt.Errorf("boolean setting cannot be secret")
 		}
 		if s.Secret && s.Default != "" {
 			return fmt.Errorf("secret defaults must be empty")

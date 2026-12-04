@@ -212,8 +212,11 @@ type App struct {
 	clipboard                                             clipboard.Clipboard
 	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
+	clientConfigs                                         map[string]string
+	clientStderrs                                         map[string]string
 	starting                                              map[string]bool
 	languageSeq                                           int
+	languageKeySeq                                        map[string]int
 	serverErrors                                          map[string]string
 	opened                                                map[*editor.Document]*lsp.Client
 	diagnostics                                           map[string]lsp.Diagnostics
@@ -395,7 +398,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, starting: map[string]bool{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -1173,15 +1176,20 @@ func (a *App) status() string {
 		eol = "CRLF"
 	}
 	mode := "UTF-8"
-	key, _ := config.Language(v.Doc.Path)
-	if err := a.serverErrors[key]; err != "" {
-		mode += " · LSP unavailable"
+	rl, hasLang := a.resolveLanguage(v.Doc.Path)
+	if hasLang {
+		if err := a.serverErrors[rl.ServerKey]; err != "" {
+			mode += " · LSP unavailable"
+		}
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.cfg.TabSize))
 	if summary := selectionStatusSummary(v); summary != "" {
 		position += " · " + summary
 	}
-	_, language := config.Language(v.Doc.Path)
+	language := rl.LanguageID
+	if language == "" {
+		language = syntax.LanguageID(v.Doc.Path)
+	}
 	if language == "" {
 		language = "Plain text"
 	}

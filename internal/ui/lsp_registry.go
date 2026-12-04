@@ -1,0 +1,485 @@
+package ui
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"sunbook/internal/config"
+	"sunbook/internal/lsp"
+	"sunbook/internal/plugin"
+)
+
+type resolvedLanguage struct {
+	ServerKey           string
+	LanguageID          string
+	Server              config.Server
+	CommentPrefix       string
+	PluginID            string
+	PluginName          string
+	IsPluginRelativeCmd bool
+	ConfigDigest        string
+	ResolveErr          error
+}
+
+type pluginLSPEntry struct {
+	PluginID     string
+	PluginName   string
+	PluginDir    string
+	ServerKey    string
+	RawConfig    plugin.LanguageServerConfig
+	Resolved     plugin.ResolvedLanguageServer
+	Server       config.Server
+	ConfigDigest string
+	ResolveErr   error
+}
+
+func pluginLSPServerKey(pluginID, serverID string) string {
+	return "plugin:" + pluginID + "/" + serverID
+}
+
+func isPluginLSPKey(key string) bool {
+	return strings.HasPrefix(key, "plugin:")
+}
+
+func serverConfigDigest(s config.Server, isRel bool) string {
+	raw, _ := json.Marshal(struct {
+		Server config.Server `json:"server"`
+		IsRel  bool          `json:"isRel"`
+	}{Server: s, IsRel: isRel})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *App) activePluginLanguageServers() []pluginLSPEntry {
+	if len(a.pluginStatuses) == 0 {
+		return nil
+	}
+	statuses := append([]plugin.Status(nil), a.pluginStatuses...)
+	sort.SliceStable(statuses, func(i, j int) bool {
+		return statuses[i].Entry.Manifest.ID < statuses[j].Entry.Manifest.ID
+	})
+	var out []pluginLSPEntry
+	for _, s := range statuses {
+		if s.State != plugin.Ready && s.State != plugin.Busy {
+			continue
+		}
+		m := s.Entry.Manifest
+		if !m.Allows(plugin.LSPServer) || !m.HasLanguageServers() {
+			continue
+		}
+		userSettings := a.cfg.PluginSettings[m.ID]
+		for _, ls := range m.LanguageServers {
+			entry := pluginLSPEntry{
+				PluginID:   m.ID,
+				PluginName: m.Name,
+				PluginDir:  s.Entry.Directory,
+				ServerKey:  pluginLSPServerKey(m.ID, ls.ID),
+				RawConfig:  ls,
+			}
+			resolved, err := ls.Resolve(s.Entry.Directory, userSettings, m)
+			if err != nil {
+				entry.ResolveErr = err
+			} else {
+				entry.Resolved = resolved
+				srv := config.Server{
+					Command:               resolved.Command,
+					Args:                  resolved.Args,
+					Settings:              resolved.Settings,
+					InitializationOptions: resolved.InitializationOptions,
+					InitTimeoutSec:        resolved.InitTimeoutSeconds,
+					CacheKey:              m.ID + "-" + resolved.ID,
+				}
+				entry.Server = srv
+				entry.ConfigDigest = serverConfigDigest(srv, resolved.IsPluginRelativeCmd)
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func matchesRawLanguageServer(ls plugin.LanguageServerConfig, path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	base := filepath.Base(path)
+	lowerBase := strings.ToLower(base)
+	for _, fn := range ls.FileNames {
+		if base == fn || lowerBase == strings.ToLower(fn) {
+			if id := ls.LanguageIDs[fn]; id != "" {
+				return id, true
+			}
+			return ls.LanguageID, ls.LanguageID != ""
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != "" {
+		for _, allowed := range ls.Extensions {
+			if ext == allowed {
+				if id := ls.LanguageIDs[allowed]; id != "" {
+					return id, true
+				}
+				return ls.LanguageID, ls.LanguageID != ""
+			}
+		}
+	}
+	return "", false
+}
+
+// resolveLanguage finds the active LSP server configuration for path.
+// Enabled LSP plugins take precedence over built-in servers; among multiple
+// enabled plugins claiming the same extension, the lexicographically first
+// plugin ID wins deterministically.
+func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
+	if path == "" {
+		return resolvedLanguage{}, false
+	}
+	for _, entry := range a.activePluginLanguageServers() {
+		var (
+			langID string
+			ok     bool
+		)
+		if entry.ResolveErr == nil {
+			langID, ok = entry.Resolved.MatchesPath(path)
+		} else {
+			langID, ok = matchesRawLanguageServer(entry.RawConfig, path)
+		}
+		if !ok {
+			continue
+		}
+		return resolvedLanguage{
+			ServerKey:           entry.ServerKey,
+			LanguageID:          langID,
+			Server:              entry.Server,
+			CommentPrefix:       entry.RawConfig.CommentPrefix,
+			PluginID:            entry.PluginID,
+			PluginName:          entry.PluginName,
+			IsPluginRelativeCmd: entry.Resolved.IsPluginRelativeCmd,
+			ConfigDigest:        entry.ConfigDigest,
+			ResolveErr:          entry.ResolveErr,
+		}, true
+	}
+	key, lang := config.Language(path)
+	if key == "" {
+		return resolvedLanguage{}, false
+	}
+	commentPrefix := "//"
+	if key == "python" {
+		commentPrefix = "#"
+	}
+	srv := a.cfg.Servers[key]
+	return resolvedLanguage{
+		ServerKey:     key,
+		LanguageID:    lang,
+		Server:        srv,
+		CommentPrefix: commentPrefix,
+		ConfigDigest:  serverConfigDigest(srv, false),
+	}, true
+}
+
+func (a *App) stopLanguageServer(key string) {
+	if a.languageKeySeq == nil {
+		a.languageKeySeq = map[string]int{}
+	}
+	a.languageKeySeq[key]++
+	delete(a.starting, key)
+	delete(a.serverErrors, key)
+	delete(a.clientConfigs, key)
+	delete(a.clientStderrs, key)
+	c := a.clients[key]
+	if c == nil {
+		return
+	}
+	delete(a.clients, key)
+	for doc, openedClient := range a.opened {
+		if openedClient == c {
+			delete(a.opened, doc)
+			delete(a.diagnostics, lsp.URI(doc.Path))
+			if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
+				a.dismissCompletion()
+			}
+		}
+	}
+	a.diagnosticCache = nil
+	go c.Close()
+}
+
+// syncPluginLanguageServers reconciles running plugin-contributed LSP clients
+// with the current set of enabled LSP plugins and their settings.
+func (a *App) syncPluginLanguageServers() {
+	entries := a.activePluginLanguageServers()
+	desired := make(map[string]pluginLSPEntry, len(entries))
+	for _, entry := range entries {
+		desired[entry.ServerKey] = entry
+	}
+
+	tracked := map[string]bool{}
+	for key := range a.clients {
+		if isPluginLSPKey(key) {
+			tracked[key] = true
+		}
+	}
+	for key := range a.starting {
+		if isPluginLSPKey(key) {
+			tracked[key] = true
+		}
+	}
+	for key := range a.serverErrors {
+		if isPluginLSPKey(key) {
+			tracked[key] = true
+		}
+	}
+	for key := range a.clientConfigs {
+		if isPluginLSPKey(key) {
+			tracked[key] = true
+		}
+	}
+
+	for key := range tracked {
+		entry, ok := desired[key]
+		if !ok {
+			a.stopLanguageServer(key)
+			continue
+		}
+		if entry.ResolveErr != nil {
+			a.stopLanguageServer(key)
+			a.serverErrors[key] = entry.ResolveErr.Error()
+			continue
+		}
+		if prevDigest, hasDigest := a.clientConfigs[key]; hasDigest && prevDigest != entry.ConfigDigest {
+			a.stopLanguageServer(key)
+		}
+	}
+
+	// Rebind any open documents whose resolved server changed (e.g. a plugin
+	// began or stopped overriding a built-in extension).
+	for _, d := range a.docs {
+		if d == nil || d.Path == "" {
+			continue
+		}
+		openedClient := a.opened[d]
+		if openedClient == nil {
+			continue
+		}
+		rl, ok := a.resolveLanguage(d.Path)
+		if !ok || a.clients[rl.ServerKey] != openedClient {
+			openedClient.CloseDocument(d.Path)
+			delete(a.opened, d)
+			delete(a.diagnostics, lsp.URI(d.Path))
+			a.diagnosticCache = nil
+		}
+	}
+
+	if !a.readOnly {
+		for _, d := range a.docs {
+			if d != nil && d.Path != "" {
+				a.startLanguage(d)
+			}
+		}
+	}
+	a.invalidate()
+}
+
+func (a *App) restartPluginLanguageServers(pluginID string) {
+	prefix := "plugin:" + pluginID + "/"
+	keys := map[string]bool{}
+	for k := range a.clients {
+		if strings.HasPrefix(k, prefix) {
+			keys[k] = true
+		}
+	}
+	for k := range a.starting {
+		if strings.HasPrefix(k, prefix) {
+			keys[k] = true
+		}
+	}
+	for k := range a.serverErrors {
+		if strings.HasPrefix(k, prefix) {
+			keys[k] = true
+		}
+	}
+	for k := range a.clientConfigs {
+		if strings.HasPrefix(k, prefix) {
+			keys[k] = true
+		}
+	}
+	for k := range keys {
+		a.stopLanguageServer(k)
+	}
+	if !a.readOnly {
+		for _, d := range a.docs {
+			if d != nil && d.Path != "" {
+				a.startLanguage(d)
+			}
+		}
+	}
+	a.invalidate()
+}
+
+func (a *App) pluginLanguageServerConflicts() map[string][]string {
+	entries := a.activePluginLanguageServers()
+	if len(entries) < 2 {
+		return nil
+	}
+	ownerByPattern := map[string]string{}
+	conflicts := map[string][]string{}
+	record := func(pattern, pluginID string) {
+		if owner, exists := ownerByPattern[pattern]; exists && owner != pluginID {
+			conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s overridden by %s", pattern, owner))
+			conflicts[owner] = append(conflicts[owner], fmt.Sprintf("%s overrides %s", pattern, pluginID))
+			return
+		}
+		ownerByPattern[pattern] = pluginID
+	}
+	for _, entry := range entries {
+		for _, ext := range entry.RawConfig.Extensions {
+			record(ext, entry.PluginID)
+		}
+		for _, fn := range entry.RawConfig.FileNames {
+			record(fn, entry.PluginID)
+		}
+	}
+	return conflicts
+}
+
+func (a *App) languageServerStateText(key string) (state string, detail string, isErr bool) {
+	if a.readOnly {
+		return "read-only", "workspace is read-only; trust folder to enable LSP", false
+	}
+	if c := a.clients[key]; c != nil {
+		return "running", "connected", false
+	}
+	if a.starting[key] {
+		return "starting", "initializing…", false
+	}
+	if errMsg := a.serverErrors[key]; errMsg != "" {
+		return "error", errMsg, true
+	}
+	return "idle", "starts when a matching file is opened", false
+}
+
+func (a *App) languageServerRecentStderr(key string) string {
+	if c := a.clients[key]; c != nil {
+		if s := strings.TrimSpace(c.RecentStderr()); s != "" {
+			return s
+		}
+	}
+	return strings.TrimSpace(a.clientStderrs[key])
+}
+
+func formatLSPTargetPatterns(ls plugin.LanguageServerConfig) string {
+	parts := make([]string, 0, len(ls.Extensions)+len(ls.FileNames))
+	parts = append(parts, ls.Extensions...)
+	parts = append(parts, ls.FileNames...)
+	return strings.Join(parts, ", ")
+}
+
+func (a *App) pluginLanguageServerLogSection(s plugin.Status) string {
+	if !s.Entry.Manifest.HasLanguageServers() {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Language Servers:\n")
+	m := s.Entry.Manifest
+	conflicts := a.pluginLanguageServerConflicts()[m.ID]
+	for _, ls := range m.LanguageServers {
+		key := pluginLSPServerKey(m.ID, ls.ID)
+		st, detail, _ := a.languageServerStateText(key)
+		resolved, err := ls.Resolve(s.Entry.Directory, a.cfg.PluginSettings[m.ID], m)
+		cmdLine := ls.Command
+		if err == nil {
+			cmdLine = resolved.Command
+			if len(resolved.Args) > 0 {
+				cmdLine += " " + strings.Join(resolved.Args, " ")
+			}
+		} else {
+			st = "config error"
+			detail = err.Error()
+		}
+		fmt.Fprintf(&b, "  [%s] %s (%s)\n", ls.ID, st, formatLSPTargetPatterns(ls))
+		fmt.Fprintf(&b, "    Command: %s\n", cmdLine)
+		if detail != "" {
+			fmt.Fprintf(&b, "    Status:  %s\n", detail)
+		}
+		if stderr := a.languageServerRecentStderr(key); stderr != "" {
+			b.WriteString("    Recent LSP stderr:\n")
+			for _, line := range strings.Split(stderr, "\n") {
+				b.WriteString("      " + line + "\n")
+			}
+		}
+	}
+	if len(conflicts) > 0 {
+		b.WriteString("  Conflicts:\n")
+		for _, c := range conflicts {
+			b.WriteString("    - " + c + "\n")
+		}
+	}
+	return b.String()
+}
+
+func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
+	m := entry.Manifest
+	if !m.HasLanguageServers() {
+		a.notify(m.Name + " declares no language servers")
+		return
+	}
+	isRemote := a.workspace().Target().IsRemote
+	conflicts := a.pluginLanguageServerConflicts()[m.ID]
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plugin: %s v%s\n", m.Name, m.Version)
+	if isRemote {
+		fmt.Fprintf(&b, "Target: Remote-SSH (%s)\n\n", a.workspace().Target().Authority())
+	} else {
+		b.WriteString("Target: Local workspace\n\n")
+	}
+	for _, ls := range m.LanguageServers {
+		key := pluginLSPServerKey(m.ID, ls.ID)
+		resolved, err := ls.Resolve(entry.Directory, a.cfg.PluginSettings[m.ID], m)
+		fmt.Fprintf(&b, "Server: %s (%s)\n", ls.ID, formatLSPTargetPatterns(ls))
+		if err != nil {
+			fmt.Fprintf(&b, "  Config error: %v\n\n", err)
+			continue
+		}
+		cmdDisplay := resolved.Command
+		if len(resolved.Args) > 0 {
+			cmdDisplay += " " + strings.Join(resolved.Args, " ")
+		}
+		fmt.Fprintf(&b, "  Command: %s\n", cmdDisplay)
+		fmt.Fprintf(&b, "  Init timeout: %ds\n", resolved.InitTimeoutSeconds)
+		if isRemote {
+			if resolved.IsPluginRelativeCmd {
+				b.WriteString("  Binary:  UNSUPPORTED on Remote-SSH (configure a remote binary path)\n")
+			} else {
+				b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
+			}
+		} else {
+			if found, lookErr := exec.LookPath(resolved.Command); lookErr == nil {
+				fmt.Fprintf(&b, "  Binary:  OK (%s)\n", found)
+			} else {
+				fmt.Fprintf(&b, "  Binary:  MISSING (%v)\n", lookErr)
+			}
+		}
+		st, detail, _ := a.languageServerStateText(key)
+		fmt.Fprintf(&b, "  Runtime: %s · %s\n", st, detail)
+		if stderr := a.languageServerRecentStderr(key); stderr != "" {
+			b.WriteString("  Recent stderr:\n")
+			for _, line := range strings.Split(stderr, "\n") {
+				b.WriteString("    " + line + "\n")
+			}
+		}
+		b.WriteString("\n")
+	}
+	if len(conflicts) > 0 {
+		b.WriteString("Extension conflicts:\n")
+		for _, c := range conflicts {
+			b.WriteString("  - " + c + "\n")
+		}
+	}
+	a.showText(m.Name+" · Language Server Check", strings.TrimRight(b.String(), "\n"))
+}

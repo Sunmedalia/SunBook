@@ -40,16 +40,53 @@ func (a *App) configurePlugin(manifest plugin.Manifest) {
 	}
 	var items []item
 	for _, field := range manifest.Settings {
-		detail := fmt.Sprint(values[field.ID])
+		field := field
+		curVal := values[field.ID]
+		detail := fmt.Sprint(curVal)
+		if field.Type == "boolean" {
+			if b, ok := curVal.(bool); ok && b {
+				detail = "On"
+			} else {
+				detail = "Off"
+			}
+			items = append(items, item{Label: field.Title, Detail: detail, Action: func() {
+				next := true
+				if b, ok := curVal.(bool); ok {
+					next = !b
+				}
+				if err := a.savePluginSetting(manifest, field.ID, next); err != nil {
+					a.notify("Could not save plugin settings: " + err.Error())
+					return
+				}
+				a.configurePlugin(manifest)
+				if manifest.HasLanguageServers() {
+					a.notify("LSP setting updated; language server restarted if active")
+				} else {
+					a.notify("Plugin settings saved; used on next command / Refresh")
+				}
+			}})
+			continue
+		}
 		if field.Secret {
 			detail = "Not set"
-			if values[field.ID] != "" {
+			if curVal != "" {
 				detail = "•••••• · configured"
 			}
 		} else if detail == "" {
 			detail = "Not set"
 		}
-		items = append(items, item{Label: field.Title + "…", Detail: detail, Action: func() { a.editPluginSetting(manifest, field, values[field.ID]) }})
+		items = append(items, item{Label: field.Title + "…", Detail: detail, Action: func() { a.editPluginSetting(manifest, field, curVal) }})
+	}
+	if manifest.HasLanguageServers() {
+		var matchedEntry plugin.Entry
+		matchedEntry.Manifest = manifest
+		for _, s := range a.pluginStatuses {
+			if s.Entry.Manifest.ID == manifest.ID {
+				matchedEntry = s.Entry
+				break
+			}
+		}
+		items = append(items, item{Label: "Check Language Server…", Detail: "Verify binary path, runtime state and stderr", Action: func() { a.checkPluginLanguageServers(matchedEntry) }})
 	}
 	if manifest.SettingsTestCommand != "" {
 		items = append(items, item{Label: "Test Connection…", Detail: "Check saved settings; sends no document", Action: func() { a.testPluginConfiguration(manifest) }})
@@ -59,8 +96,12 @@ func (a *App) configurePlugin(manifest plugin.Manifest) {
 			items = append(items, item{Label: command.Title + "…", Detail: "Send a fixed prompt; sends no document", Action: func() { a.testPluginConfigurationCommand(manifest, command.ID) }})
 		}
 	}
+	hint := "Enter edits and saves · Esc closes · applies on next command"
+	if manifest.HasLanguageServers() {
+		hint = "Enter edits/toggles and saves · Esc closes · updates active LSP"
+	}
 	a.setModal(&modal{Title: manifest.Name + " · Configure", Compact: true, AutoHeight: true, Items: items,
-		Hint: "Enter edits and saves · Esc closes · applies on next command"})
+		Hint: hint})
 }
 
 func (a *App) editPluginSetting(manifest plugin.Manifest, field plugin.Setting, current any) {
@@ -88,7 +129,11 @@ func (a *App) editPluginSetting(manifest plugin.Manifest, field plugin.Setting, 
 			return
 		}
 		a.configurePlugin(manifest)
-		a.notify("Plugin settings saved; used on next command / Refresh")
+		if manifest.HasLanguageServers() {
+			a.notify("LSP settings saved; active language server updated")
+		} else {
+			a.notify("Plugin settings saved; used on next command / Refresh")
+		}
 	}
 	if field.Secret {
 		m.Hint = "Enter saves · empty keeps key · Ctrl+D clears saved key · plaintext (0600)"
@@ -139,6 +184,9 @@ func (a *App) savePluginSetting(manifest plugin.Manifest, key string, value any)
 	}
 	a.pluginSettingsVersion[manifest.ID]++
 	a.refreshPluginStatusBarsFor(manifest.ID)
+	if manifest.HasLanguageServers() {
+		a.syncPluginLanguageServers()
+	}
 	return nil
 }
 

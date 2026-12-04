@@ -20,7 +20,7 @@ test:
 test-plugins: build build-plugins
 	cd sdk/go && go test -race ./... && go vet ./...
 	cd plugins && go test -race ./... && go vet ./...
-	for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete; do \
+	for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete lsp-rust lsp-clangd lsp-java; do \
 		./sunbook --check-plugin "dist/plugins/$$id"; \
 	done
 

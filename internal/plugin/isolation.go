@@ -8,10 +8,17 @@ import (
 
 // IsolationDescription reports the active isolation boundary for manifest m.
 func IsolationDescription(m Manifest) string {
+	if m.IsDeclarative() {
+		return "Host-managed LSP (no plugin worker; external language server runs with user permissions in trusted workspaces)"
+	}
 	if m.IsWasm() {
 		return "WebAssembly WASI sandbox (64 MiB memory cap; no filesystem; no network)"
 	}
-	return platformIsolationDescription(m)
+	desc := platformIsolationDescription(m)
+	if m.Allows(LSPServer) {
+		desc += "; external LSP runs unsandboxed in trusted workspaces"
+	}
+	return desc
 }
 
 // Do not pass editor credentials, loader injection variables, shell startup

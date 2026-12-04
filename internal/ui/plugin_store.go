@@ -787,6 +787,13 @@ func (a *App) drawPluginStorePreview(m *modal, r rect) {
 				}
 				addMeta("Commands", strings.Join(names, " · "), a.muted)
 			}
+			if len(inst.Entry.Manifest.LanguageServers) > 0 {
+				var servers []string
+				for _, ls := range inst.Entry.Manifest.LanguageServers {
+					servers = append(servers, fmt.Sprintf("%s (%s) → %s", ls.ID, formatLSPTargetPatterns(ls), ls.Command))
+				}
+				addMeta("LSP", strings.Join(servers, " · "), a.muted)
+			}
 		}
 		lines = append(lines, detailLine{style: a.base})
 		securityNote := "Installs disabled; review local code and permissions before enabling."

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -60,6 +62,75 @@ type Server struct {
 	Args                  []string       `json:"args"`
 	Settings              map[string]any `json:"settings,omitempty"`
 	InitializationOptions map[string]any `json:"initializationOptions,omitempty"`
+	InitTimeoutSec        int            `json:"initTimeoutSec,omitempty"`
+	CacheKey              string         `json:"cacheKey,omitempty"`
+}
+
+// ExpandServerTemplates expands ${workspaceRoot} and ${cacheDir} placeholders
+// in s.Args without invoking a shell. When ${cacheDir} is referenced, the
+// resolved per-workspace cache directory path is returned so the caller can
+// ensure it exists on the execution host.
+func ExpandServerTemplates(root string, s Server, cacheBaseDir string) (Server, string, error) {
+	out := s
+	if len(s.Args) == 0 {
+		return out, "", nil
+	}
+	needsCache := false
+	for _, arg := range s.Args {
+		if strings.Contains(arg, "${cacheDir}") {
+			needsCache = true
+			break
+		}
+	}
+	cacheDir := ""
+	if needsCache {
+		base := cacheBaseDir
+		if base == "" {
+			if ucd, err := os.UserCacheDir(); err == nil && ucd != "" {
+				base = filepath.Join(ucd, "SunBook", "lsp")
+			} else {
+				base = filepath.Join(os.TempDir(), "sunbook-lsp-cache")
+			}
+		}
+		key := sanitizeCacheKey(s.CacheKey)
+		if key == "" {
+			key = sanitizeCacheKey(filepath.Base(s.Command))
+		}
+		if key == "" {
+			key = "default"
+		}
+		sum := sha256.Sum256([]byte(filepath.Clean(root)))
+		cacheDir = filepath.Join(base, key, hex.EncodeToString(sum[:])[:12])
+	}
+	args := make([]string, len(s.Args))
+	for i, arg := range s.Args {
+		replaced := strings.ReplaceAll(arg, "${workspaceRoot}", root)
+		if needsCache {
+			replaced = strings.ReplaceAll(replaced, "${cacheDir}", cacheDir)
+		}
+		args[i] = replaced
+	}
+	out.Args = args
+	return out, cacheDir, nil
+}
+
+func sanitizeCacheKey(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	res := strings.Trim(b.String(), "._")
+	if res == "" || res == "." || res == ".." {
+		return ""
+	}
+	return res
 }
 type Theme struct {
 	Name       string `json:"name,omitempty"`

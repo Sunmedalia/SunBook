@@ -138,6 +138,7 @@ func (a *App) updatePluginCommands() {
 	}
 	a.pluginSelected = max(0, min(a.pluginSelected, len(a.pluginStatuses)-1))
 	a.syncPluginStatusBars()
+	a.syncPluginLanguageServers()
 	a.invalidate()
 }
 func pluginCommandID(id, command string) string { return "plugin." + id + "/" + command }
@@ -169,6 +170,21 @@ func pluginStatusMatches(s plugin.Status, query string) bool {
 	for _, c := range s.Entry.Manifest.Commands {
 		if fuzzy(c.Title, query) || fuzzy(c.ID, query) {
 			return true
+		}
+	}
+	for _, ls := range s.Entry.Manifest.LanguageServers {
+		if fuzzy(ls.ID, query) || fuzzy(ls.Command, query) || fuzzy(ls.LanguageID, query) {
+			return true
+		}
+		for _, ext := range ls.Extensions {
+			if fuzzy(ext, query) {
+				return true
+			}
+		}
+		for _, fn := range ls.FileNames {
+			if fuzzy(fn, query) {
+				return true
+			}
 		}
 	}
 	return false
@@ -231,6 +247,8 @@ func pluginPermissionSummary(m plugin.Manifest) string {
 			short = append(short, "network")
 		case plugin.InlineCompletion:
 			short = append(short, "inline-complete")
+		case plugin.LSPServer:
+			short = append(short, "lsp")
 		default:
 			short = append(short, p)
 		}
@@ -413,6 +431,10 @@ func (a *App) selectedPluginRun() {
 	}
 	cmds := pluginRunnableCommands(status.Entry.Manifest)
 	if len(cmds) == 0 {
+		if status.Entry.Manifest.HasLanguageServers() {
+			a.checkPluginLanguageServers(status.Entry)
+			return
+		}
 		a.notify(status.Entry.Manifest.Name + " declares no commands")
 		return
 	}
@@ -485,6 +507,14 @@ func (a *App) selectedPluginRestart() {
 		return
 	}
 	id := status.Entry.Manifest.ID
+	if status.Entry.Manifest.IsDeclarative() {
+		a.restartPluginLanguageServers(id)
+		a.notify("Restarted language server(s) for " + status.Entry.Manifest.Name)
+		return
+	}
+	if status.Entry.Manifest.HasLanguageServers() {
+		a.restartPluginLanguageServers(id)
+	}
 	a.notify("Restarting " + status.Entry.Manifest.Name + "…")
 	go func() {
 		err := a.plugins.Restart(id)
@@ -500,7 +530,17 @@ func (a *App) selectedPluginLogs() {
 	if !ok {
 		return
 	}
-	a.showText(status.Entry.Manifest.Name+" · "+string(status.State), fmt.Sprintf("Version: %s\nState: %s\nIsolation: %s\nRecent failures: %d\nNext restart: %v\nDirectory: %s\n\n%s\n\nRecent stderr (up to 16 KiB):\n%s", status.Entry.Manifest.Version, status.State, plugin.IsolationDescription(status.Entry.Manifest), status.Failures, status.RetryAt, status.Entry.Directory, status.Error, status.Log))
+	body := fmt.Sprintf("Version: %s\nState: %s\nIsolation: %s\nRecent failures: %d\nNext restart: %v\nDirectory: %s", status.Entry.Manifest.Version, status.State, plugin.IsolationDescription(status.Entry.Manifest), status.Failures, status.RetryAt, status.Entry.Directory)
+	if status.Error != "" {
+		body += "\n\nError: " + status.Error
+	}
+	if lspSection := a.pluginLanguageServerLogSection(status); lspSection != "" {
+		body += "\n\n" + strings.TrimRight(lspSection, "\n")
+	}
+	if !status.Entry.Manifest.IsDeclarative() {
+		body += "\n\nRecent stderr (up to 16 KiB):\n" + status.Log
+	}
+	a.showText(status.Entry.Manifest.Name+" · "+string(status.State), body)
 }
 
 func (a *App) selectedPluginRemove() {
@@ -546,15 +586,33 @@ func (a *App) pluginDetails() {
 	if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
 		items = append(items, item{Label: "Configure…", Detail: "Service, model and plugin settings", Badge: "⚙", BadgeKind: "accent", Action: func() { a.configurePlugin(status.Entry.Manifest) }})
 	}
+	if status.Entry.Manifest.HasLanguageServers() && status.Entry.Error == "" {
+		entryCopy := status.Entry
+		items = append(items, item{Label: "Check Language Server…", Detail: "Verify binary path, runtime state and stderr", Badge: "✓", BadgeKind: "ready", Action: func() { a.checkPluginLanguageServers(entryCopy) }})
+	}
 	if status.State == plugin.Invalid && a.cfg.Plugins[id].Enabled {
 		items = append(items, item{Label: "Disable configured plugin", Badge: "⏸", BadgeKind: "warn", Action: func() { a.setPluginEnabled(status, false) }})
 	}
 	if status.State == plugin.Disabled || status.State == plugin.Review {
 		items = append(items, item{Label: "Enable plugin…", Detail: "review local code and permissions", Badge: "▶", BadgeKind: "ready", Action: func() { a.reviewPlugin(status) }})
 	} else if status.State != plugin.Invalid {
+		restartLabel, restartDetail := "Restart plugin", "reset failure circuit"
+		if status.Entry.Manifest.IsDeclarative() {
+			restartLabel, restartDetail = "Restart language server(s)", "reconnect LSP process(es)"
+		}
 		items = append(items,
 			item{Label: "Disable plugin", Badge: "⏸", BadgeKind: "muted", Action: func() { a.setPluginEnabled(status, false) }},
-			item{Label: "Restart plugin", Detail: "reset failure circuit", Badge: "↻", BadgeKind: "muted", Action: func() { go func() { err := a.plugins.Restart(id); a.post(func() { a.showError(err) }) }() }},
+			item{Label: restartLabel, Detail: restartDetail, Badge: "↻", BadgeKind: "muted", Action: func() {
+				if status.Entry.Manifest.IsDeclarative() {
+					a.restartPluginLanguageServers(id)
+					a.notify("Restarted language server(s) for " + status.Entry.Manifest.Name)
+					return
+				}
+				if status.Entry.Manifest.HasLanguageServers() {
+					a.restartPluginLanguageServers(id)
+				}
+				go func() { err := a.plugins.Restart(id); a.post(func() { a.showError(err) }) }()
+			}},
 		)
 	}
 	if status.State == plugin.Ready || status.State == plugin.Busy {
@@ -582,6 +640,17 @@ func (a *App) pluginDetails() {
 		body = append(body, status.Entry.Manifest.Description)
 	}
 	body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	if status.Entry.Manifest.HasLanguageServers() {
+		var parts []string
+		for _, ls := range status.Entry.Manifest.LanguageServers {
+			st, _, _ := a.languageServerStateText(pluginLSPServerKey(id, ls.ID))
+			parts = append(parts, fmt.Sprintf("%s (%s) [%s]", ls.Command, formatLSPTargetPatterns(ls), st))
+		}
+		body = append(body, "LSP: "+strings.Join(parts, "; "))
+		if conflicts := a.pluginLanguageServerConflicts()[id]; len(conflicts) > 0 {
+			body = append(body, "Conflicts: "+strings.Join(conflicts, "; "))
+		}
+	}
 	if status.Error != "" {
 		body = append(body, "Error: "+status.Error)
 	}
@@ -592,10 +661,29 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	if permissions == "" {
 		permissions = "No document access"
 	}
-	a.choose("Enable "+status.Entry.Manifest.Name+"?", []item{{Label: "Enable trusted local plugin", Detail: "starts a separate process", Action: func() { a.setPluginEnabled(status, true) }}, {Label: "Cancel"}})
+	confirmLabel := "Enable trusted local plugin"
+	confirmDetail := "starts a separate process"
+	if status.Entry.Manifest.IsDeclarative() {
+		confirmLabel = "Enable trusted language server plugin"
+		confirmDetail = "runs external LSP with your permissions in trusted workspaces"
+	}
+	a.choose("Enable "+status.Entry.Manifest.Name+"?", []item{{Label: confirmLabel, Detail: confirmDetail, Action: func() { a.setPluginEnabled(status, true) }}, {Label: "Cancel"}})
 	a.modal.AutoHeight = true
 	a.modal.Subtitle = "v" + status.Entry.Manifest.Version + " · review permissions before enabling"
-	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions, plugin.FileAccessDescription()}
+	body := []string{plugin.IsolationDescription(status.Entry.Manifest), "Permissions: " + permissions}
+	if !status.Entry.Manifest.IsDeclarative() {
+		body = append(body, plugin.FileAccessDescription())
+	}
+	if status.Entry.Manifest.Allows(plugin.LSPServer) {
+		body = append(body, "Language Server (unsandboxed): launches external LSP command(s) directly with your user permissions in trusted workspaces (never runs in Read-Only mode):")
+		for _, ls := range status.Entry.Manifest.LanguageServers {
+			cmdLine := ls.Command
+			if len(ls.Args) > 0 {
+				cmdLine += " " + strings.Join(ls.Args, " ")
+			}
+			body = append(body, fmt.Sprintf("  • %s → %s (%s)", ls.ID, cmdLine, formatLSPTargetPatterns(ls)))
+		}
+	}
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
 	}
@@ -1204,7 +1292,11 @@ func (a *App) drawPlugins() {
 		name := sel.Entry.Manifest.Name
 		switch sel.State {
 		case plugin.Ready, plugin.Busy:
-			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRun", "Run", "Run", "Run command from "+name+" (x)", false); w > 0 {
+			runLbl, runPlain, runHint := "Run", "Run", "Run command from "+name+" (x)"
+			if sel.Entry.Manifest.IsDeclarative() && sel.Entry.Manifest.HasLanguageServers() {
+				runLbl, runPlain, runHint = "Check", "Check", "Check language server status for "+name+" (x)"
+			}
+			if w := a.drawFittedButton(x, curY, maxRight, "plugins.selectedRun", runLbl, runPlain, runHint, false); w > 0 {
 				x += w + 1
 			}
 			if configurable {
@@ -1283,6 +1375,9 @@ func (a *App) drawPlugins() {
 			if len(cmds) > 0 {
 				desired := 1 + min(len(cmds), 5)
 				drawerH = min(desired, max(3, availH-4))
+			} else if sel.Entry.Manifest.HasLanguageServers() {
+				desired := 1 + min(len(sel.Entry.Manifest.LanguageServers), 4)
+				drawerH = min(desired, max(3, availH-4))
 			}
 		} else {
 			drawerH = min(5, max(4, availH-4))
@@ -1329,9 +1424,14 @@ func (a *App) drawPlugins() {
 		color := a.pluginStateColor(s.State)
 		a.put(r.X+1, y, 1, "●", style.Foreground(color))
 
-		// Right-aligned compact tags (command count / settings gear / wasm).
+		// Right-aligned compact tags (command count / settings gear / wasm / LSP).
 		rightTag := ""
-		if (s.State == plugin.Ready || s.State == plugin.Busy) && len(s.Entry.Manifest.Commands) > 0 {
+		if s.Entry.Manifest.IsDeclarative() && s.Entry.Manifest.HasLanguageServers() {
+			rightTag = "LSP"
+			if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" && cardW >= 24 {
+				rightTag = "⚙ LSP"
+			}
+		} else if (s.State == plugin.Ready || s.State == plugin.Busy) && len(s.Entry.Manifest.Commands) > 0 {
 			rightTag = fmt.Sprintf("▶%d", len(s.Entry.Manifest.Commands))
 			if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" && cardW >= 24 {
 				rightTag = "⚙ " + rightTag
@@ -1379,6 +1479,30 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 	}
 	if sel.State == plugin.Ready || sel.State == plugin.Busy {
 		cmds := pluginRunnableCommands(sel.Entry.Manifest)
+		if len(cmds) == 0 && sel.Entry.Manifest.HasLanguageServers() {
+			servers := sel.Entry.Manifest.LanguageServers
+			a.sidebarGroup(r.Y, "LSP SERVERS", fmt.Sprint(len(servers)), 0)
+			rows := r.H - 1
+			for i := 0; i < min(len(servers), rows); i++ {
+				ls := servers[i]
+				y := r.Y + 1 + i
+				key := pluginLSPServerKey(sel.Entry.Manifest.ID, ls.ID)
+				stText, _, isErr := a.languageServerStateText(key)
+				dotColor := a.colors.muted
+				switch {
+				case stText == "running":
+					dotColor = a.colors.success
+				case stText == "starting":
+					dotColor = a.accent.GetForeground()
+				case isErr:
+					dotColor = a.colors.danger
+				}
+				a.put(r.X+1, y, 1, "●", a.chrome.Foreground(dotColor))
+				label := fmt.Sprintf("%s (%s) · %s", ls.ID, formatLSPTargetPatterns(ls), stText)
+				a.put(r.X+3, y, max(0, r.W-4), fitLabel(label, max(0, r.W-4)), a.chrome)
+			}
+			return
+		}
 		a.sidebarGroup(r.Y, "COMMANDS", fmt.Sprint(len(cmds)), 0)
 		rows := r.H - 1
 		if rows <= 0 {
@@ -1438,6 +1562,8 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 		runtimeTag := "sandbox"
 		if sel.Entry.Manifest.IsWasm() {
 			runtimeTag = "wasm"
+		} else if sel.Entry.Manifest.IsDeclarative() {
+			runtimeTag = "lsp"
 		}
 		permLine := pluginPermissionSummary(sel.Entry.Manifest) + " · " + runtimeTag
 		a.put(r.X+1, y, r.W-2, fitLabel(permLine, r.W-2), a.chrome.Foreground(a.colors.muted))

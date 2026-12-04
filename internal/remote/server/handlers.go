@@ -14,6 +14,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/config"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
@@ -597,6 +598,19 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	if p.StreamID == 0 || strings.TrimSpace(p.Server.Command) == "" {
 		return protocol.LSPOpenResult{}, errors.New("invalid lsp.open parameters")
 	}
+	if strings.HasPrefix(strings.TrimSpace(p.Server.Command), "./") {
+		return protocol.LSPOpenResult{}, errors.New("plugin-bundled relative LSP command is not supported on Remote-SSH; configure a remote binary path")
+	}
+	expanded, cacheDir, err := config.ExpandServerTemplates(p.Root, p.Server, "")
+	if err != nil {
+		return protocol.LSPOpenResult{}, err
+	}
+	if cacheDir != "" {
+		if err := os.MkdirAll(cacheDir, 0700); err != nil {
+			return protocol.LSPOpenResult{}, fmt.Errorf("create remote LSP cache directory: %w", err)
+		}
+	}
+	p.Server = expanded
 	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
 		return protocol.LSPOpenResult{}, err

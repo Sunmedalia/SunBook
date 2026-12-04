@@ -26,6 +26,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	}
 	add(a.searchDue)
 	add(a.completionDue)
+	add(a.nextCompletionResolveWake())
 	add(a.nextInlineCompletionWake())
 	if a.message != "" {
 		add(a.messageUntil)
@@ -98,6 +99,7 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.completionDue.IsZero() && !now.Before(a.completionDue) {
 		a.runScheduledCompletion()
 	}
+	a.runScheduledCompletionResolve(now)
 	a.runScheduledInlineCompletion(now)
 	if a.message != "" && !now.Before(a.messageUntil) {
 		a.message = ""
