@@ -1,0 +1,140 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sunmedalia/SunBook/sdk/go/sunbookplugin"
+)
+
+type stubCollector struct {
+	snap systemSnapshot
+}
+
+func (s stubCollector) Collect(_ []string) systemSnapshot { return s.snap }
+
+func TestMetricParsersAndDeltas(t *testing.T) {
+	// Linux /proc/stat delta
+	p1 := parseProcStat("cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\n")
+	p2 := parseProcStat("cpu  150 0 75 975 0 0 0 0\ncpu0 75 0 50 475 0 0 0 0\n")
+	cpu, ok := computeLinuxCPUDelta(p1, p2)
+	if !ok || cpu.Percent == nil || *cpu.Percent != 37.5 || len(cpu.PerCore) != 1 || cpu.PerCore[0].Percent != 50.0 {
+		t.Fatalf("unexpected linux cpu delta: %+v ok=%v", cpu, ok)
+	}
+
+	// Darwin Mach tick delta
+	d1 := []darwinCoreTicks{{user: 100, system: 50, idle: 850, nice: 0}}
+	d2 := []darwinCoreTicks{{user: 150, system: 100, idle: 950, nice: 0}}
+	dcpu, ok := computeDarwinCPUDelta(d1, d2)
+	if !ok || dcpu.Percent == nil || *dcpu.Percent != 50.0 || len(dcpu.PerCore) != 1 {
+		t.Fatalf("unexpected darwin cpu delta: %+v ok=%v", dcpu, ok)
+	}
+
+	// Linux /proc/meminfo
+	mem, err := parseProcMeminfo("MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nCached:          1024000 kB\nSwapTotal:       2048000 kB\nSwapFree:        1024000 kB\n")
+	if err != nil || mem.Percent == nil || *mem.Percent != 50.0 || mem.SwapUsedBytes != 1024000*1024 {
+		t.Fatalf("unexpected proc meminfo: %+v err=%v", mem, err)
+	}
+
+	// Darwin vm_stat
+	vmText := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nAnonymous pages: 200000.\nPages purgeable: 10000.\nPages wired down: 50000.\nPages occupied by compressor: 10000.\nFile-backed pages: 40000.\n"
+	dmem := parseVMStat(vmText, 16*1024*1024*1024)
+	if dmem.UsedBytes == 0 || dmem.Percent == nil || dmem.Source != "vm_stat" {
+		t.Fatalf("unexpected vm_stat parse: %+v", dmem)
+	}
+
+	// Mount parsers
+	dMounts := parseDFMountsDarwin("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 100 50 50 50% /\ndevfs 1 1 0 100% /dev\n/dev/disk4s1 100 20 80 20% /Volumes/Data\n")
+	if len(dMounts) != 2 || dMounts[0] != "/" || dMounts[1] != "/Volumes/Data" {
+		t.Fatalf("unexpected darwin df mounts: %v", dMounts)
+	}
+	lMounts := parseLinuxMounts("/dev/nvme0n1p2 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sdb1 /mnt/My\\040Disk ext4 rw 0 0\n")
+	if len(lMounts) != 2 || lMounts[1] != "/mnt/My Disk" {
+		t.Fatalf("unexpected linux mounts: %v", lMounts)
+	}
+}
+
+func TestSystemMonitorCommandsAndLiveWindow(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	load := [3]float64{1.25, 1.10, 0.95}
+	snap := systemSnapshot{
+		Timestamp: "2026-12-04 10:00:00",
+		Platform:  "TestOS (arm64)",
+		CPU: cpuSnapshot{
+			Percent:       floatPtr(82.0),
+			UserPercent:   floatPtr(62.0),
+			SystemPercent: floatPtr(20.0),
+			IdlePercent:   floatPtr(18.0),
+			LogicalCores:  8,
+			PhysicalCores: 4,
+			LoadAvg:       &load,
+			PerCore:       []coreUsage{{Core: 0, Percent: 82.0, UserPercent: 62.0, SystemPercent: 20.0, IdlePercent: 18.0}},
+		},
+		Memory: memSnapshot{
+			TotalBytes:     16 << 30,
+			UsedBytes:      8 << 30,
+			AvailableBytes: 8 << 30,
+			Percent:        floatPtr(50.0),
+		},
+		Disks: []diskSnapshot{{
+			Path:           "/",
+			TotalBytes:     500 << 30,
+			UsedBytes:      250 << 30,
+			AvailableBytes: 250 << 30,
+			Percent:        floatPtr(50.0),
+		}},
+	}
+
+	p, _ := createPlugin(stubCollector{snap: snap}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Status bar should trigger warning tone at 82% (>= 75%).
+	rawSB, _ := json.Marshal(map[string]any{"command": "status-bar"})
+	gotSB, err := p.Dispatch("execute", rawSB)
+	if err != nil {
+		t.Fatalf("status-bar failed: %v", err)
+	}
+	resSB := gotSB.(sunbookplugin.Result)
+	if resSB.StatusBar == nil || resSB.StatusBar.Tone != "warning" || !strings.Contains(resSB.StatusBar.Text, "CPU 82%") {
+		t.Fatalf("unexpected status bar: %+v", resSB.StatusBar)
+	}
+
+	// Dashboard renders static Markdown split.
+	rawDash, _ := json.Marshal(map[string]any{"command": "dashboard"})
+	gotDash, err := p.Dispatch("execute", rawDash)
+	if err != nil {
+		t.Fatalf("dashboard failed: %v", err)
+	}
+	resDash := gotDash.(sunbookplugin.Result)
+	if resDash.Preview == nil || resDash.Preview.Mode != "static" || !strings.Contains(resDash.Preview.Text, "# System Monitor") {
+		t.Fatalf("unexpected dashboard: %+v", resDash)
+	}
+
+	// Live dashboard returns pending=true until live-duration elapses.
+	rawLive, _ := json.Marshal(map[string]any{"command": "live-dashboard", "settings": map[string]any{"live-duration": 10}})
+	gotLive1, err := p.Dispatch("execute", rawLive)
+	if err != nil || !gotLive1.(sunbookplugin.Result).Pending {
+		t.Fatalf("expected live pending=true: %+v err=%v", gotLive1, err)
+	}
+	now = now.Add(11 * time.Second)
+	gotLive2, err := p.Dispatch("execute", rawLive)
+	if err != nil || gotLive2.(sunbookplugin.Result).Pending {
+		t.Fatalf("expected live watch to pause after 10s: %+v err=%v", gotLive2, err)
+	}
+}
+
+func TestRealCollectorProducesMetrics(t *testing.T) {
+	col := newMetricsCollector(20 * time.Millisecond)
+	snap := col.Collect(nil)
+	if snap.CPU.LogicalCores < 1 || snap.Memory.TotalBytes == 0 || len(snap.Disks) == 0 {
+		t.Fatalf("real collector returned incomplete metrics: %+v", snap)
+	}
+}

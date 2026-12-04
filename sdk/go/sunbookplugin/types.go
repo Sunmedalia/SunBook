@@ -1,0 +1,244 @@
+// Package sunbookplugin implements the SunBook Plugin API v1 using only the Go
+// standard library.
+//
+// stdout is reserved for newline-delimited JSON-RPC 2.0 responses. Use stderr
+// for diagnostic logging. All document selection and edit offsets are UTF-8
+// byte offsets in the immutable document snapshot supplied by the host.
+package sunbookplugin
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+)
+
+const (
+	APIVersion = 1
+
+	MaxMessage               = 4 * 1024 * 1024
+	MaxTitleBytes            = 200
+	MaxMessageBytes          = 4096
+	MaxBodyBytes             = 256 * 1024
+	MaxEdits                 = 10000
+	MaxPreviewBytes          = 1024 * 1024
+	MaxTerminalText          = 256 * 1024
+	MaxAgentTerminalIDs      = 64
+	MaxStatusBarTextBytes    = 160
+	MaxStatusBarShortBytes   = 80
+	MaxStatusBarTooltipBytes = 200
+	MaxInlineCompletionText  = 8 * 1024
+	MaxInlineCompletionLines = 32
+	MaxInlineCompletionItems = 3
+)
+
+// Error represents a JSON-RPC 2.0 application or protocol error returned to
+// SunBook without terminating the plugin process.
+type Error struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// NewError constructs an application-level plugin error (JSON-RPC code -32000).
+func NewError(message string) *Error {
+	return &Error{Code: -32000, Message: message}
+}
+
+// NewErrorWithCode constructs a plugin error with an explicit JSON-RPC code.
+func NewErrorWithCode(code int, message string) *Error {
+	return &Error{Code: code, Message: message}
+}
+
+// Errorf formats an application-level plugin error (JSON-RPC code -32000).
+func Errorf(format string, args ...any) *Error {
+	return NewError(fmt.Sprintf(format, args...))
+}
+
+// Position identifies a UTF-8 byte selection range in a Document snapshot.
+// Anchor may be greater than Head for reversed selections.
+type Position struct {
+	Anchor int `json:"anchor"`
+	Head   int `json:"head"`
+}
+
+// Document is the immutable text snapshot provided by SunBook when the plugin
+// holds document.read permission.
+type Document struct {
+	Path       string     `json:"path"`
+	Version    int        `json:"version"`
+	Text       string     `json:"text"`
+	Selections []Position `json:"selections"`
+}
+
+// TerminalInfo describes metadata for a SunBook built-in terminal session
+// (never terminal output or scrollback) when terminal.write is granted.
+type TerminalInfo struct {
+	ID             int    `json:"id"`
+	Active         bool   `json:"active"`
+	Exited         bool   `json:"exited"`
+	Shell          string `json:"shell,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Foreground     string `json:"foreground,omitempty"`
+	Agent          string `json:"agent,omitempty"`
+	AgentName      string `json:"agentName,omitempty"`
+	BracketedPaste bool   `json:"bracketedPaste,omitempty"`
+	AltScreen      bool   `json:"altScreen,omitempty"`
+}
+
+// InlineCompletionContext provides bounded cursor context windows for
+// completion.inline.v1 providers.
+type InlineCompletionContext struct {
+	Path        string `json:"path"`
+	Language    string `json:"language"`
+	Version     int    `json:"version"`
+	Line        int    `json:"line"`
+	Column      int    `json:"column"`
+	Prefix      string `json:"prefix"`
+	Suffix      string `json:"suffix"`
+	TriggerKind string `json:"triggerKind"`
+	RequestID   uint64 `json:"requestId"`
+}
+
+// Edit replaces UTF-8 byte range [Start, End) in the supplied document snapshot.
+type Edit struct {
+	Start int    `json:"start"`
+	End   int    `json:"end"`
+	Text  string `json:"text"`
+}
+
+// Preview displays a split Markdown pane beside the source document.
+// Mode "" renders live edits; Mode "static" renders read-only independent Markdown.
+type Preview struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+	Mode string `json:"mode,omitempty"`
+}
+
+// TerminalAction sends sanitized text to a SunBook built-in terminal or agent.
+type TerminalAction struct {
+	TerminalID       int    `json:"terminalId,omitempty"`
+	AgentTerminalIDs []int  `json:"agentTerminalIds,omitempty"`
+	Text             string `json:"text"`
+	AgentText        string `json:"agentText,omitempty"`
+	Submit           bool   `json:"submit,omitempty"`
+	Focus            bool   `json:"focus,omitempty"`
+	BracketedPaste   *bool  `json:"bracketedPaste,omitempty"`
+	ChooseTarget     bool   `json:"chooseTarget,omitempty"`
+	StartIfNeeded    bool   `json:"startIfNeeded,omitempty"`
+	TargetMode       string `json:"targetMode,omitempty"`
+}
+
+// StatusBarResult updates a persistent bottom status bar widget (statusbar.v1).
+type StatusBarResult struct {
+	Text            string `json:"text"`
+	ShortText       string `json:"shortText,omitempty"`
+	Tooltip         string `json:"tooltip,omitempty"`
+	Tone            string `json:"tone,omitempty"`
+	IntervalSeconds int    `json:"intervalSeconds,omitempty"`
+}
+
+// InlineCompletionItem represents a single ghost-text completion suggestion.
+type InlineCompletionItem struct {
+	Text string `json:"text"`
+}
+
+// InlineCompletionResult returns 0..3 ghost-text completion candidates.
+type InlineCompletionResult struct {
+	Items []InlineCompletionItem `json:"items"`
+}
+
+// Result is returned from an execute command handler.
+type Result struct {
+	Pending          bool                    `json:"pending,omitempty"`
+	Title            string                  `json:"title,omitempty"`
+	Message          string                  `json:"message,omitempty"`
+	Body             string                  `json:"body,omitempty"`
+	Edits            []Edit                  `json:"edits,omitempty"`
+	Preview          *Preview                `json:"preview,omitempty"`
+	Terminal         *TerminalAction         `json:"terminal,omitempty"`
+	StatusBar        *StatusBarResult        `json:"statusBar,omitempty"`
+	InlineCompletion *InlineCompletionResult `json:"inlineCompletion,omitempty"`
+}
+
+// CallContext carries per-invocation immutable copies of capabilities, settings,
+// document snapshot, terminals metadata, and inline completion context.
+type CallContext struct {
+	Command          string
+	Capabilities     map[string]bool
+	Document         *Document
+	Settings         map[string]any
+	Terminals        []TerminalInfo
+	InlineCompletion *InlineCompletionContext
+}
+
+// HasCapability reports whether the host advertised capability cap during initialize.
+func (c *CallContext) HasCapability(cap string) bool {
+	if c == nil || c.Capabilities == nil {
+		return false
+	}
+	return c.Capabilities[cap]
+}
+
+// HasAllCapabilities reports whether the host advertised every listed capability.
+func (c *CallContext) HasAllCapabilities(caps ...string) bool {
+	for _, cap := range caps {
+		if !c.HasCapability(cap) {
+			return false
+		}
+	}
+	return true
+}
+
+// StringSetting returns a string setting value or fallback if absent.
+// If the setting exists with a non-string type, ok is false.
+func (c *CallContext) StringSetting(id, fallback string) (string, bool) {
+	if c == nil || c.Settings == nil {
+		return fallback, true
+	}
+	raw, exists := c.Settings[id]
+	if !exists || raw == nil {
+		return fallback, true
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	return s, true
+}
+
+// IntSetting returns an exact integer setting value or fallback if absent.
+// Booleans, strings, and non-integer numbers return ok=false.
+func (c *CallContext) IntSetting(id string, fallback int) (int, bool) {
+	if c == nil || c.Settings == nil {
+		return fallback, true
+	}
+	raw, exists := c.Settings[id]
+	if !exists || raw == nil {
+		return fallback, true
+	}
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case json.Number:
+		if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return int(n), true
+		}
+		return 0, false
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int(v), true
+	default:
+		return 0, false
+	}
+}

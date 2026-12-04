@@ -1,0 +1,578 @@
+package sunbookplugin
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Handler executes a single plugin command and returns a validated API v1 Result.
+type Handler func(ctx *CallContext) (Result, error)
+
+// Plugin serves SunBook JSON-RPC 2.0 requests over newline-delimited stdio.
+type Plugin struct {
+	mu           sync.RWMutex
+	commands     map[string]Handler
+	initialized  bool
+	capabilities map[string]bool
+}
+
+// New creates a Plugin serving the given command map.
+func New(commands map[string]Handler) *Plugin {
+	copied := make(map[string]Handler, len(commands))
+	for k, v := range commands {
+		copied[k] = v
+	}
+	return &Plugin{
+		commands:     copied,
+		capabilities: make(map[string]bool),
+	}
+}
+
+// SelectedText returns the selected substring and normalized UTF-8 byte offsets
+// [start, end) from doc. Reversed selections (anchor > head) are normalized.
+// Offsets outside the document or splitting a multi-byte UTF-8 sequence fail.
+func SelectedText(doc *Document, sel Position) (string, int, int, error) {
+	if doc == nil {
+		return "", 0, 0, NewError("Open a document first")
+	}
+	start, end := sel.Anchor, sel.Head
+	if start > end {
+		start, end = end, start
+	}
+	if start < 0 || end > len(doc.Text) {
+		return "", 0, 0, NewError("Selection outside document")
+	}
+	if start < len(doc.Text) && !utf8.RuneStart(doc.Text[start]) {
+		return "", 0, 0, NewError("Selection start is not on a UTF-8 character boundary")
+	}
+	if end < len(doc.Text) && !utf8.RuneStart(doc.Text[end]) {
+		return "", 0, 0, NewError("Selection end is not on a UTF-8 character boundary")
+	}
+	part := doc.Text[start:end]
+	if !utf8.ValidString(part) {
+		return "", 0, 0, NewError("Selection is not valid UTF-8")
+	}
+	return part, start, end, nil
+}
+
+// Dispatch processes a single JSON-RPC method and raw JSON object params.
+// This is exported so plugin unit tests can invoke commands directly without pipes.
+func (p *Plugin) Dispatch(method string, rawParams json.RawMessage) (any, *Error) {
+	paramsObj, rpcErr := decodeObject(rawParams)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	switch method {
+	case "initialize":
+		return p.handleInitialize(paramsObj)
+	case "ping":
+		p.mu.RLock()
+		init := p.initialized
+		p.mu.RUnlock()
+		if !init {
+			return nil, NewErrorWithCode(-32002, "Initialize first")
+		}
+		return map[string]any{}, nil
+	case "execute":
+		return p.handleExecute(paramsObj)
+	default:
+		p.mu.RLock()
+		init := p.initialized
+		p.mu.RUnlock()
+		if !init {
+			return nil, NewErrorWithCode(-32002, "Initialize first")
+		}
+		return nil, NewErrorWithCode(-32601, "Unknown method")
+	}
+}
+
+func (p *Plugin) handleInitialize(params map[string]json.RawMessage) (any, *Error) {
+	rawVer, ok := params["protocolVersion"]
+	if !ok {
+		return nil, NewErrorWithCode(-32602, "Unsupported protocol")
+	}
+	ver, ok := decodeExactInt(rawVer)
+	if !ok || ver != APIVersion {
+		return nil, NewErrorWithCode(-32602, "Unsupported protocol")
+	}
+	caps := make(map[string]bool)
+	if rawCaps, exists := params["capabilities"]; exists && !isJSONNull(rawCaps) {
+		var list []string
+		if err := json.Unmarshal(rawCaps, &list); err != nil {
+			return nil, NewErrorWithCode(-32602, "capabilities must be an array of strings")
+		}
+		for _, c := range list {
+			caps[c] = true
+		}
+	}
+	p.mu.Lock()
+	p.initialized = true
+	p.capabilities = caps
+	p.mu.Unlock()
+	return map[string]any{"protocolVersion": APIVersion}, nil
+}
+
+func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) {
+	p.mu.RLock()
+	init := p.initialized
+	capsCopy := make(map[string]bool, len(p.capabilities))
+	for k, v := range p.capabilities {
+		capsCopy[k] = v
+	}
+	p.mu.RUnlock()
+
+	if !init {
+		return nil, NewErrorWithCode(-32002, "Initialize first")
+	}
+
+	rawCmd, ok := params["command"]
+	if !ok {
+		return nil, NewErrorWithCode(-32601, "Unknown command")
+	}
+	var command string
+	if err := json.Unmarshal(rawCmd, &command); err != nil {
+		return nil, NewErrorWithCode(-32601, "Unknown command")
+	}
+	p.mu.RLock()
+	handler, exists := p.commands[command]
+	p.mu.RUnlock()
+	if !exists || handler == nil {
+		return nil, NewErrorWithCode(-32601, "Unknown command")
+	}
+
+	settings := make(map[string]any)
+	if rawSettings, has := params["settings"]; has && !isJSONNull(rawSettings) {
+		dec := json.NewDecoder(bytes.NewReader(rawSettings))
+		dec.UseNumber()
+		var parsed map[string]any
+		if err := dec.Decode(&parsed); err != nil || parsed == nil {
+			return nil, NewErrorWithCode(-32602, "settings must be an object")
+		}
+		settings = parsed
+	}
+
+	var doc *Document
+	if rawDoc, has := params["document"]; has && !isJSONNull(rawDoc) {
+		var d Document
+		if err := json.Unmarshal(rawDoc, &d); err != nil {
+			return nil, NewErrorWithCode(-32602, "document must be an object")
+		}
+		doc = &d
+	}
+
+	var terminals []TerminalInfo
+	if rawTerms, has := params["terminals"]; has && !isJSONNull(rawTerms) {
+		var rawList []json.RawMessage
+		if err := json.Unmarshal(rawTerms, &rawList); err != nil {
+			return nil, NewErrorWithCode(-32602, "terminals must be an array of objects")
+		}
+		terminals = make([]TerminalInfo, 0, len(rawList))
+		for _, item := range rawList {
+			if _, objErr := decodeObject(item); objErr != nil {
+				return nil, NewErrorWithCode(-32602, "terminals must be an array of objects")
+			}
+			var ti TerminalInfo
+			if err := json.Unmarshal(item, &ti); err != nil {
+				return nil, NewErrorWithCode(-32602, "terminals must be an array of objects")
+			}
+			terminals = append(terminals, ti)
+		}
+	}
+
+	var inlineCtx *InlineCompletionContext
+	if rawIC, has := params["inlineCompletion"]; has && !isJSONNull(rawIC) {
+		if _, objErr := decodeObject(rawIC); objErr != nil {
+			return nil, NewErrorWithCode(-32602, "inlineCompletion must be an object")
+		}
+		var ic InlineCompletionContext
+		if err := json.Unmarshal(rawIC, &ic); err != nil {
+			return nil, NewErrorWithCode(-32602, "inlineCompletion must be an object")
+		}
+		inlineCtx = &ic
+	}
+
+	ctx := &CallContext{
+		Command:          command,
+		Capabilities:     capsCopy,
+		Document:         doc,
+		Settings:         settings,
+		Terminals:        terminals,
+		InlineCompletion: inlineCtx,
+	}
+
+	res, err := handler(ctx)
+	if err != nil {
+		var pe *Error
+		if errors.As(err, &pe) {
+			return nil, pe
+		}
+		return nil, NewError(err.Error())
+	}
+	if valErr := validateResult(&res, capsCopy); valErr != nil {
+		return nil, valErr
+	}
+	return res, nil
+}
+
+func validateResult(res *Result, caps map[string]bool) *Error {
+	if len(res.Title) > MaxTitleBytes || !utf8.ValidString(res.Title) {
+		return NewError("title exceeds the host's text limit")
+	}
+	if len(res.Message) > MaxMessageBytes || !utf8.ValidString(res.Message) {
+		return NewError("message exceeds the host's text limit")
+	}
+	if len(res.Body) > MaxBodyBytes || !utf8.ValidString(res.Body) {
+		return NewError("body exceeds the host's text limit")
+	}
+	if len(res.Edits) > MaxEdits {
+		return NewError("edits must be an array of at most 10000 changes")
+	}
+	for _, ed := range res.Edits {
+		if ed.Start < 0 || ed.End < ed.Start || !utf8.ValidString(ed.Text) || strings.ContainsRune(ed.Text, 0) {
+			return NewError("edits contain invalid byte range or non-UTF-8/NUL text")
+		}
+	}
+	if res.Preview != nil {
+		pv := res.Preview
+		if !caps["preview.markdown"] {
+			return NewError("Update SunBook to a version that supports split Markdown previews.")
+		}
+		if pv.Mode == "static" {
+			if !caps["preview.markdown.static"] {
+				return NewError("Update SunBook to support read-only explanation splits.")
+			}
+			if len(res.Edits) > 0 {
+				return NewError("Static previews cannot propose document edits")
+			}
+		}
+		if (pv.Mode != "" && pv.Mode != "static") || pv.Kind != "markdown" ||
+			len(pv.Text) > MaxPreviewBytes || !utf8.ValidString(pv.Text) || strings.ContainsRune(pv.Text, 0) {
+			return NewError("preview must contain Markdown text up to 1 MiB without NUL")
+		}
+	}
+	if res.Terminal != nil {
+		t := res.Terminal
+		if !caps["terminal.write.v1"] {
+			return NewError("Update SunBook to a version that supports sending text to terminals.")
+		}
+		if len(res.Edits) > 0 || res.Preview != nil {
+			return NewError("Terminal actions cannot be combined with document edits or previews")
+		}
+		if t.Text == "" || len(t.Text) > MaxTerminalText || !utf8.ValidString(t.Text) || strings.ContainsRune(t.Text, 0) {
+			return NewError("terminal.text must be non-empty UTF-8 text up to 256 KiB without NUL")
+		}
+		if t.AgentText != "" && (len(t.AgentText) > MaxTerminalText || !utf8.ValidString(t.AgentText) || strings.ContainsRune(t.AgentText, 0)) {
+			return NewError("terminal.agentText must be UTF-8 text up to 256 KiB without NUL")
+		}
+		if t.TerminalID < 0 {
+			return NewError("terminal.terminalId must be a non-negative integer")
+		}
+		if len(t.AgentTerminalIDs) > MaxAgentTerminalIDs {
+			return NewError("terminal.agentTerminalIds must be an array of at most 64 positive integers")
+		}
+		for _, id := range t.AgentTerminalIDs {
+			if id <= 0 {
+				return NewError("terminal.agentTerminalIds must be an array of at most 64 positive integers")
+			}
+		}
+		switch t.TargetMode {
+		case "", "auto", "agent", "shell":
+		default:
+			return NewError("terminal.targetMode must be auto, agent or shell")
+		}
+	}
+	if res.StatusBar != nil {
+		sb := res.StatusBar
+		if !caps["statusbar.v1"] {
+			return NewError("Update SunBook to a version that supports plugin status bar items.")
+		}
+		if !validStatusBarText(sb.Text, MaxStatusBarTextBytes) {
+			return NewError("statusBar.text must be single-line UTF-8 up to 160 bytes without control characters")
+		}
+		if sb.ShortText != "" && !validStatusBarText(sb.ShortText, MaxStatusBarShortBytes) {
+			return NewError("statusBar.shortText must be single-line UTF-8 up to 80 bytes without control characters")
+		}
+		if sb.Tooltip != "" && !validStatusBarText(sb.Tooltip, MaxStatusBarTooltipBytes) {
+			return NewError("statusBar.tooltip must be single-line UTF-8 up to 200 bytes without control characters")
+		}
+		switch sb.Tone {
+		case "", "normal", "muted", "accent", "success", "warning", "danger":
+		default:
+			return NewError("statusBar.tone must be normal, muted, accent, success, warning or danger")
+		}
+		if sb.IntervalSeconds < 0 || sb.IntervalSeconds > 300 {
+			return NewError("statusBar.intervalSeconds must be an integer between 1 and 300")
+		}
+	}
+	if res.InlineCompletion != nil {
+		ic := res.InlineCompletion
+		if !caps["completion.inline.v1"] {
+			return NewError("Update SunBook to a version that supports inline completion plugins.")
+		}
+		if len(res.Edits) > 0 || res.Preview != nil || res.Terminal != nil || res.StatusBar != nil {
+			return NewError("inlineCompletion cannot be combined with edits, preview, terminal or statusBar")
+		}
+		if ic.Items == nil {
+			ic.Items = []InlineCompletionItem{}
+		}
+		if len(ic.Items) > MaxInlineCompletionItems {
+			return Errorf("inlineCompletion.items allows at most %d entries", MaxInlineCompletionItems)
+		}
+		for i := range ic.Items {
+			norm, ok := normalizeInlineCompletionText(ic.Items[i].Text)
+			if !ok {
+				return NewError("inlineCompletion item text must be UTF-8 up to 8 KiB and 32 lines without control characters")
+			}
+			ic.Items[i].Text = norm
+		}
+	}
+	return nil
+}
+
+func validStatusBarText(value string, maxBytes int) bool {
+	if len(value) > maxBytes || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeInlineCompletionText(value string) (string, bool) {
+	if !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+		return "", false
+	}
+	normalized := strings.ReplaceAll(value, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	if len(normalized) > MaxInlineCompletionText {
+		return "", false
+	}
+	if strings.Count(normalized, "\n")+1 > MaxInlineCompletionLines {
+		return "", false
+	}
+	for _, r := range normalized {
+		if unicode.Is(unicode.Cf, r) {
+			return "", false
+		}
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return "", false
+		}
+	}
+	return normalized, true
+}
+
+// Run serves JSON-RPC requests on os.Stdin and writes responses to os.Stdout,
+// sending diagnostic logs to os.Stderr.
+func (p *Plugin) Run() {
+	_ = p.Serve(os.Stdin, os.Stdout, os.Stderr)
+}
+
+type rpcEnvelope struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcResponse struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      any    `json:"id"`
+	Result  any    `json:"result,omitempty"`
+	Error   *Error `json:"error,omitempty"`
+}
+
+// Serve runs the JSON-RPC loop over arbitrary streams (useful for testing).
+func (p *Plugin) Serve(in io.Reader, out io.Writer, errOut io.Writer) error {
+	reader := bufio.NewReaderSize(in, 8192)
+	for {
+		line, tooLong, err := readLineBounded(reader, MaxMessage)
+		if tooLong {
+			if errOut != nil {
+				_, _ = fmt.Fprintln(errOut, "SunBook request exceeds 4 MiB")
+			}
+			return nil
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(line) == 0 {
+				return nil
+			}
+			if !errors.Is(err, io.EOF) {
+				return err
+			}
+		}
+		if len(line) == 0 {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+
+		resp := p.processLine(line, errOut)
+		encoded, encErr := encodeJSONLine(resp)
+		if encErr != nil {
+			encoded, _ = encodeJSONLine(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      resp.ID,
+				Error:   NewErrorWithCode(-32603, "Command result is not valid JSON/UTF-8"),
+			})
+		}
+		if len(encoded) > MaxMessage {
+			encoded, _ = encodeJSONLine(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      resp.ID,
+				Error:   NewError("Result exceeds 4 MiB"),
+			})
+		}
+		if _, wErr := out.Write(encoded); wErr != nil {
+			return wErr
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+	}
+}
+
+func (p *Plugin) processLine(line []byte, errOut io.Writer) (resp rpcResponse) {
+	resp = rpcResponse{JSONRPC: "2.0"}
+	defer func() {
+		if r := recover(); r != nil {
+			if errOut != nil {
+				_, _ = fmt.Fprintf(errOut, "sunbook plugin panic: %v\n%s\n", r, debug.Stack())
+			}
+			resp.Result = nil
+			resp.Error = NewErrorWithCode(-32603, "Internal plugin error")
+		}
+	}()
+
+	var env rpcEnvelope
+	if err := json.Unmarshal(line, &env); err != nil {
+		resp.Error = NewErrorWithCode(-32600, sanitizeErrMsg(err.Error()))
+		return resp
+	}
+	id, idOK := decodeExactInt64(env.ID)
+	if idOK {
+		resp.ID = id
+	}
+	if env.JSONRPC != "2.0" || !idOK {
+		resp.Error = NewErrorWithCode(-32600, "Invalid request")
+		return resp
+	}
+	if _, objErr := decodeObject(env.Params); objErr != nil {
+		resp.Error = NewErrorWithCode(-32600, "Invalid request")
+		return resp
+	}
+	result, rpcErr := p.Dispatch(env.Method, env.Params)
+	if rpcErr != nil {
+		resp.Error = &Error{
+			Code:    rpcErr.Code,
+			Message: sanitizeErrMsg(rpcErr.Message),
+		}
+		return resp
+	}
+	resp.Result = result
+	return resp
+}
+
+func encodeJSONLine(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func readLineBounded(r *bufio.Reader, limit int) ([]byte, bool, error) {
+	var out []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if len(out)+len(chunk) > limit {
+			return nil, true, nil
+		}
+		out = append(out, chunk...)
+		if err != nil {
+			return out, false, err
+		}
+		if !isPrefix {
+			return out, false, nil
+		}
+	}
+}
+
+func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, *Error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, NewErrorWithCode(-32600, "Invalid request")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, NewErrorWithCode(-32600, "Invalid request")
+	}
+	return obj, nil
+}
+
+func decodeExactInt(raw json.RawMessage) (int, bool) {
+	v, ok := decodeExactInt64(raw)
+	if !ok {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func decodeExactInt64(raw json.RawMessage) (int64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	// Reject booleans, strings, floats, and exponents.
+	s := string(trimmed)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if i == 0 && ch == '-' {
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func sanitizeErrMsg(msg string) string {
+	msg = strings.ToValidUTF8(msg, "\ufffd")
+	if len(msg) <= 2000 {
+		if msg == "" {
+			return "Plugin error"
+		}
+		return msg
+	}
+	cut := 2000
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
+}
