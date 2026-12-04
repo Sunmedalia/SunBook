@@ -38,7 +38,9 @@ func keyName(e *tcell.EventKey) string {
 	name := ""
 	if k >= tcell.KeyCtrlA && k <= tcell.KeyCtrlZ {
 		name = string(rune('a' + k - tcell.KeyCtrlA))
-		m |= tcell.ModCtrl
+		if m&tcell.ModAlt == 0 || m&tcell.ModCtrl != 0 {
+			m |= tcell.ModCtrl
+		}
 	} else if k == tcell.KeyRune {
 		name = strings.ToLower(e.Str())
 	} else if k >= 32 && k < 127 {
@@ -692,8 +694,18 @@ func terminalKey(e *tcell.EventKey) uv.Key {
 	if m&tcell.ModAlt != 0 {
 		k.Mod |= uv.ModAlt
 	}
+	switch e.Key() {
+	case tcell.KeyShift, tcell.KeyCtrl, tcell.KeyAlt, tcell.KeyMeta, tcell.KeyHyper,
+		tcell.KeyCapsLock, tcell.KeyNumLock, tcell.KeyScrollLock:
+		return uv.Key{}
+	}
 	if e.Key() >= tcell.KeyCtrlA && e.Key() <= tcell.KeyCtrlZ {
 		k.Code = rune('a' + e.Key() - tcell.KeyCtrlA)
+		if m&tcell.ModAlt != 0 && m&tcell.ModCtrl == 0 {
+			// Win32 input mode reports Alt+<letter> with Uc=0 as KeyCtrlA..Z + ModAlt (without ModCtrl).
+			k.Text = string(k.Code)
+			return k
+		}
 		k.Mod |= uv.ModCtrl
 		k.Text = ""
 		return k
@@ -756,9 +768,12 @@ func terminalKey(e *tcell.EventKey) uv.Key {
 		k.Text = ""
 		return k
 	}
-	r, _ := utf8.DecodeRuneInString(e.Str())
-	k.Code = r
-	if e.Str() == "" && e.Key() >= 32 && e.Key() < 127 {
+	if e.Str() != "" {
+		r, _ := utf8.DecodeRuneInString(e.Str())
+		if r != utf8.RuneError {
+			k.Code = r
+		}
+	} else if e.Key() >= 32 && e.Key() < 127 {
 		k.Code = rune(e.Key())
 	}
 	if k.Mod&uv.ModCtrl != 0 {

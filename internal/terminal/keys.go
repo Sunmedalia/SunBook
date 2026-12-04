@@ -183,10 +183,13 @@ func EncodeKey(k uv.Key, st KeyEncodingState) string {
 		if st.ModifyOtherKeys >= 2 {
 			return fmt.Sprintf("\x1b[27;%d;13~", modParam)
 		}
-		if mod == uv.ModAlt {
+		if mod&uv.ModAlt != 0 {
+			if mod&uv.ModCtrl != 0 {
+				return "\x1b\n"
+			}
 			return "\x1b\r"
 		}
-		if mod == uv.ModCtrl {
+		if mod&uv.ModCtrl != 0 {
 			return "\n"
 		}
 		return "\r"
@@ -207,7 +210,10 @@ func EncodeKey(k uv.Key, st KeyEncodingState) string {
 		if st.ModifyOtherKeys >= 2 {
 			return fmt.Sprintf("\x1b[27;%d;9~", modParam)
 		}
-		if mod == uv.ModAlt {
+		if mod&uv.ModAlt != 0 {
+			if mod&uv.ModShift != 0 {
+				return "\x1b\x1b[Z"
+			}
 			return "\x1b\t"
 		}
 		return "\t"
@@ -225,16 +231,16 @@ func EncodeKey(k uv.Key, st KeyEncodingState) string {
 		if st.ModifyOtherKeys >= 2 {
 			return fmt.Sprintf("\x1b[27;%d;127~", modParam)
 		}
-		switch mod {
-		case uv.ModAlt:
+		if mod&uv.ModAlt != 0 {
+			if mod&uv.ModCtrl != 0 {
+				return "\x1b\x08"
+			}
 			return "\x1b\x7f"
-		case uv.ModCtrl:
-			return "\x08"
-		case uv.ModCtrl | uv.ModAlt:
-			return "\x1b\x08"
-		default:
-			return "\x7f"
 		}
+		if mod&uv.ModCtrl != 0 {
+			return "\x08"
+		}
+		return "\x7f"
 
 	case uv.KeyEscape:
 		if kittyDisambig || kittyAll {
@@ -262,8 +268,16 @@ func EncodeKey(k uv.Key, st KeyEncodingState) string {
 			code = unicode.ToLower(code)
 		}
 		if kittyDisambig || kittyAll {
-			if code > 0 && code < 0x110000 {
-				return fmt.Sprintf("\x1b[%d;%du", code, modParam)
+			kittyCode := code
+			kittyMod := mod
+			if kittyCode >= 'A' && kittyCode <= 'Z' {
+				kittyCode = unicode.ToLower(kittyCode)
+				if kittyMod&uv.ModCtrl == 0 {
+					kittyMod |= uv.ModShift
+				}
+			}
+			if kittyCode > 0 && kittyCode < 0x110000 {
+				return fmt.Sprintf("\x1b[%d;%du", kittyCode, xtermModParam(kittyMod))
 			}
 		}
 		if mod&uv.ModCtrl != 0 {
@@ -280,9 +294,15 @@ func EncodeKey(k uv.Key, st KeyEncodingState) string {
 		}
 		// Alt without Ctrl: send ESC prefix before resolved text or rune.
 		if k.Text != "" {
+			if mod&uv.ModShift != 0 && len(k.Text) == 1 && k.Text[0] >= 'a' && k.Text[0] <= 'z' {
+				return "\x1b" + strings.ToUpper(k.Text)
+			}
 			return "\x1b" + k.Text
 		}
 		if code > 0 {
+			if mod&uv.ModShift != 0 && code >= 'a' && code <= 'z' {
+				code = unicode.ToUpper(code)
+			}
 			return "\x1b" + string(code)
 		}
 		return ""
