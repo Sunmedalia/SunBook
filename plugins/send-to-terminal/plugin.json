@@ -1,0 +1,100 @@
+{
+  "id": "send-to-terminal",
+  "name": "Send to Terminal",
+  "version": "2.0.0",
+  "apiVersion": 1,
+  "description": "Send selected code, file paths, @file references, or full files to a SunBook terminal or directly into a running AI agent's input box.",
+  "command": ["./send-to-terminal"],
+  "permissions": [
+    "document.read",
+    "terminal.write"
+  ],
+  "commands": [
+    {
+      "id": "send",
+      "title": "Send Selection or File to Terminal / Agent",
+      "toolbar": {
+        "location": "editor",
+        "label": "Send",
+        "icon": "send"
+      }
+    },
+    {
+      "id": "send-selection",
+      "title": "Send Selection to Terminal / Agent"
+    },
+    {
+      "id": "send-to-agent",
+      "title": "Send Selection to Agent Input"
+    },
+    {
+      "id": "send-reference-to-agent",
+      "title": "Send Selection Reference (@file:L1-L2) to Agent"
+    },
+    {
+      "id": "choose-terminal",
+      "title": "Choose Terminal & Send Selection…"
+    },
+    {
+      "id": "send-and-run",
+      "title": "Send Selection & Submit (Enter)"
+    },
+    {
+      "id": "send-file",
+      "title": "Send File to Terminal / Agent"
+    }
+  ],
+  "settings": [
+    {
+      "id": "agent-format",
+      "title": "Agent Input Format",
+      "type": "string",
+      "default": "code-block",
+      "description": "Format when sending to an AI agent input box: code-block, reference, or raw"
+    },
+    {
+      "id": "terminal-format",
+      "title": "Terminal Format",
+      "type": "string",
+      "default": "raw",
+      "description": "Format when sending to a regular shell/terminal: raw, code-block, or reference"
+    },
+    {
+      "id": "target-strategy",
+      "title": "Target Selection Strategy",
+      "type": "string",
+      "default": "auto",
+      "description": "auto (active terminal with smart agent formatting), prefer-agent (prefer running agent), or ask (choose when multiple terminals run)"
+    },
+    {
+      "id": "empty-selection",
+      "title": "Empty Selection Behavior",
+      "type": "string",
+      "default": "require",
+      "description": "When no text is selected in selection commands: require (prompt to select), current-line, or whole-file"
+    },
+    {
+      "id": "focus-terminal",
+      "title": "Focus Terminal After Send",
+      "type": "string",
+      "default": "yes",
+      "description": "Move focus to the target terminal or agent input box after sending: yes or no"
+    },
+    {
+      "id": "agent-patterns",
+      "title": "Custom Agent Patterns",
+      "type": "string",
+      "default": "",
+      "description": "Optional comma-separated extra process or title keywords treated as AI agents (e.g. my-agent,bot)"
+    },
+    {
+      "id": "max-bytes",
+      "title": "Maximum Payload (UTF-8 bytes)",
+      "type": "integer",
+      "default": 65536,
+      "minimum": 1,
+      "maximum": 262144,
+      "description": "Maximum UTF-8 bytes sent in a single command (1–262144)"
+    }
+  ]
+}

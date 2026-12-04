@@ -234,7 +234,6 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
 	a.scrollDrag = nil
-	a.fileClick = fileClick{}
 
 	if a.reloadMouseCaptureFromDisk(true) {
 		a.refreshSettingsMouseCapture()

@@ -547,8 +547,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.newFileDirs = nil
 	a.docs = nil
 	a.fileStates = nil
-	a.preview = nil
-	a.fileClick = fileClick{}
+	a.clearPreviewState()
 	a.views = [2]*editor.View{}
 	for j := range a.viewCache {
 		a.viewCache[j] = map[*editor.Document]*editor.View{}

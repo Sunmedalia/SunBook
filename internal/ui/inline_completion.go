@@ -83,7 +83,7 @@ type inlineCompletionPending struct {
 }
 
 func (a *App) inlineCompletionActive() bool {
-	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.readOnly {
+	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.isActiveDocReadOnly() {
 		return false
 	}
 	s := a.inlineCompletion
@@ -227,7 +227,7 @@ func (a *App) effectiveInlineDebounce(cfg *plugin.InlineCompletionConfig) time.D
 }
 
 func (a *App) scheduleInlineCompletion() {
-	if a.focus != "editor" || a.modal != nil || a.readOnly || a.comparing() || a.view() == nil {
+	if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() || a.comparing() || a.view() == nil {
 		return
 	}
 	if !a.cfg.InlineCompletionEnabled() {
@@ -257,9 +257,9 @@ func (a *App) triggerInlineCompletion(manual bool) {
 	if a.focus != "editor" || a.modal != nil || a.comparing() || a.view() == nil {
 		return
 	}
-	if a.readOnly {
+	if a.isActiveDocReadOnly() {
 		if manual {
-			a.requireWritable()
+			a.requireEditorWritable()
 		}
 		return
 	}
@@ -348,7 +348,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 				return
 			}
 			v := a.view()
-			if v == nil || v.Doc != cur.Doc || v.Doc.Buffer.Version != cur.Version || v.Head() != cur.Head || a.focus != "editor" || a.modal != nil || a.readOnly {
+			if v == nil || v.Doc != cur.Doc || v.Doc.Buffer.Version != cur.Version || v.Head() != cur.Head || a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
 				a.inlineCompletionPending = nil
 				a.inlineCompletionPollDue = zeroTime
 				return
@@ -470,7 +470,7 @@ func trimInlineCandidatesByPrefix(items []string, selectedIdx int, prefix string
 // user types a matching prefix (zero flicker, zero re-request), trimming all
 // matching candidates, dropping non-matching ones, and preserving selection.
 func (a *App) handleInlineCompletionAfterType(typed string) {
-	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.readOnly {
+	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.isActiveDocReadOnly() {
 		a.clearInlineCompletion()
 		return
 	}
@@ -532,7 +532,7 @@ func (a *App) acceptInlineCompletion() bool {
 	if !a.inlineCompletionActive() {
 		return false
 	}
-	if a.requireWritable() {
+	if a.requireEditorWritable() {
 		return true
 	}
 	s := a.inlineCompletion
@@ -595,7 +595,7 @@ func (a *App) acceptInlineCompletionWord() bool {
 	if !a.inlineCompletionActive() {
 		return false
 	}
-	if a.requireWritable() {
+	if a.requireEditorWritable() {
 		return true
 	}
 	s := a.inlineCompletion

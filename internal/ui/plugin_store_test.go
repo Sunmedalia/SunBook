@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -504,6 +505,173 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		})
 		if !strings.Contains(a.message, "could not save config") || !strings.Contains(a.message, "Updated Send to Terminal to 1.1.0") {
 			t.Fatalf("config save failure was overwritten in notification: %q", a.message)
+		}
+	})
+
+	t.Run("SchemaV2PlatformMetadataAndUnavailableGuard", func(t *testing.T) {
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 120, Y: 34})
+		a.screen.Sync()
+		curPlat := runtime.GOOS + "/" + runtime.GOARCH
+		a.pluginCatalog = []plugin.StorePlugin{
+			{
+				ID:          "native-go",
+				Name:        "Native Go Plugin",
+				Version:     "2.0.0",
+				Description: "Zero-dependency Go binary plugin.",
+				Author:      "Sunmedalia",
+				Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+				Runtime:     "Native Go binary",
+				Platforms: map[string]plugin.StoreArtifact{
+					curPlat: {
+						URL:     "https://github.com/Sunmedalia/SunBook-plugins/releases/download/v2/native-go.zip",
+						SHA256:  strings.Repeat("a", 64),
+						Runtime: "Native Go (" + curPlat + ")",
+					},
+				},
+			},
+			{
+				ID:          "other-arch",
+				Name:        "Other Arch Plugin",
+				Version:     "2.0.0",
+				Description: "Unsupported host arch plugin.",
+				Author:      "Sunmedalia",
+				Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+				Runtime:     "Native Go binary",
+				Platforms: map[string]plugin.StoreArtifact{
+					"plan9/mips": {
+						URL:    "https://github.com/Sunmedalia/SunBook-plugins/releases/download/v2/other.zip",
+						SHA256: strings.Repeat("b", 64),
+					},
+				},
+			},
+		}
+		a.showPluginStore()
+		a.draw()
+		dump := fullScreenDump(a)
+		if !strings.Contains(dump, "Native Go ("+curPlat+")") || !strings.Contains(dump, "Platforms") {
+			t.Fatalf("expected v2 platform runtime and platforms list in preview:\n%s", dump)
+		}
+
+		// Select the unsupported-platform plugin and confirm Install is disabled and guarded.
+		a.modal.Selected = 1
+		a.draw()
+		dump = fullScreenDump(a)
+		if !strings.Contains(dump, "Unavailable for "+curPlat) {
+			t.Fatalf("expected unavailable status banner for unsupported arch:\n%s", dump)
+		}
+		a.triggerStorePrimaryAction(a.modal)
+		if !strings.Contains(a.message, "has no package for "+curPlat) || a.pluginStoreInstalling {
+			t.Fatalf("expected unavailable guard notification, got msg=%q installing=%v", a.message, a.pluginStoreInstalling)
+		}
+	})
+
+	t.Run("PlatformAwareUpdateChecksAcrossStoreListInstalledDetailsAndUniversalFallback", func(t *testing.T) {
+		a, mt := testApp(t)
+		mt.SetSize(vt.Coord{X: 120, Y: 34})
+		a.screen.Sync()
+		a.plugins.Close()
+		a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+		a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+		a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() == url100 {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg100)), Header: make(http.Header), Request: r}, nil
+			}
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		})}
+
+		// Install v1.0.0 of send-to-terminal locally.
+		if _, err := a.pluginStoreClient().Install(a.ctx, a.plugins, p100); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+
+		// Case 1: Store v2.0.0 only provides another platform -> NOT updatable anywhere.
+		otherOnlyV2 := plugin.StorePlugin{
+			ID:          "send-to-terminal",
+			Name:        "Send to Terminal",
+			Version:     "2.0.0",
+			Description: "Native Go binary.",
+			Author:      "Sunmedalia",
+			Repository:  "https://github.com/Sunmedalia/SunBook-plugins",
+			Runtime:     "Native Go binary",
+			Platforms: map[string]plugin.StoreArtifact{
+				"plan9/mips": {
+					URL:    "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.0.0/send-to-terminal-2.0.0-plan9-mips.zip",
+					SHA256: strings.Repeat("c", 64),
+				},
+			},
+		}
+		a.pluginCatalog = []plugin.StorePlugin{otherOnlyV2}
+		if _, ok := a.storeUpdateForPlugin("send-to-terminal", "1.0.0"); ok {
+			t.Fatal("storeUpdateForPlugin must return false when newer version lacks current-platform artifact")
+		}
+
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 0 {
+			t.Fatalf("expected Installed=1 Updates=0 for unavailable platform update, got %+v", a.modal.Store.Counts)
+		}
+		if a.modal.Items[0].Badge == "↑" || strings.Contains(a.modal.Items[0].Detail, "↑") {
+			t.Fatalf("store list must not show update badge for unavailable platform: %+v", a.modal.Items[0])
+		}
+		dump := fullScreenDump(a)
+		curPlat := runtime.GOOS + "/" + runtime.GOARCH
+		if !strings.Contains(dump, "unavailable for "+curPlat) {
+			t.Fatalf("expected unavailable banner in preview:\n%s", dump)
+		}
+
+		// Store details modal must not offer Update and must explain unavailability.
+		a.storePluginDetails(otherOnlyV2)
+		for _, it := range a.modal.Items {
+			if strings.HasPrefix(it.Label, "Update to ") {
+				t.Fatalf("storePluginDetails unexpectedly offered update: %+v", it)
+			}
+		}
+		if !strings.Contains(a.modal.Subtitle, "unavailable for "+curPlat) {
+			t.Fatalf("storePluginDetails subtitle missing platform unavailability: %q", a.modal.Subtitle)
+		}
+
+		// Installed plugin details modal (plugins.go) must not offer Update either.
+		a.modal = nil
+		a.pluginSelected = 0
+		a.pluginDetails()
+		for _, it := range a.modal.Items {
+			if strings.HasPrefix(it.Label, "Update to ") {
+				t.Fatalf("installed pluginDetails unexpectedly offered unavailable update: %+v", it)
+			}
+		}
+
+		// Case 2: Store v2.0.0 has another platform entry PLUS top-level universal fallback -> updatable everywhere!
+		withUniversalFallback := otherOnlyV2
+		withUniversalFallback.URL = url110
+		withUniversalFallback.SHA256 = hex.EncodeToString(sum110[:])
+		a.pluginCatalog = []plugin.StorePlugin{withUniversalFallback}
+
+		if got, ok := a.storeUpdateForPlugin("send-to-terminal", "1.0.0"); !ok || got.Version != "2.0.0" {
+			t.Fatalf("expected universal fallback to be updatable, got ok=%v ver=%q", ok, got.Version)
+		}
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 1 {
+			t.Fatalf("expected Installed=1 Updates=1 for universal fallback update, got %+v", a.modal.Store.Counts)
+		}
+		if a.modal.Items[0].Badge != "↑" || !strings.Contains(a.modal.Items[0].Detail, "Installed 1.0.0 ↑") {
+			t.Fatalf("expected update badge in store list for universal fallback, got %+v", a.modal.Items[0])
+		}
+		a.modal = nil
+		a.pluginSelected = 0
+		a.pluginDetails()
+		foundUpdate := false
+		for _, it := range a.modal.Items {
+			if it.Label == "Update to 2.0.0…" {
+				foundUpdate = true
+				break
+			}
+		}
+		if !foundUpdate {
+			t.Fatalf("installed pluginDetails missing Update action for universal fallback: %+v", a.modal.Items)
 		}
 	})
 }

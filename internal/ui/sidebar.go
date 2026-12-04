@@ -220,11 +220,19 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 		}
 		for _, hit := range a.sideHits {
 			if hit.contains(x, y) && hit.Index < len(a.searchResults) {
-				a.hoverHint = a.searchResults[hit.Index].Path + " · click to preview · double-click to keep open"
 				if fresh {
-					a.searchSelected = hit.Index
-					keep := a.doubleFileClick("search", a.searchResults[hit.Index].Path, x, y)
-					a.openSearchResultMode(!keep)
+					a.openSearchClick(hit.Index)
+				}
+				if hit.Index < len(a.searchResults) {
+					h := a.searchResults[hit.Index]
+					label := a.fileHintLabel(h.Path)
+					if a.isActivePreviewDisplayPath(h.Path) && a.previewSearch.Valid && a.previewSearch.Line == h.Line && a.previewSearch.Column == h.Column {
+						a.hoverHint = label + " · Read-only preview · click again to edit"
+					} else if a.isOpenPermanentDisplayPath(h.Path) {
+						a.hoverHint = label + " · Open"
+					} else {
+						a.hoverHint = label + " · click to view (read-only) · click again to edit"
+					}
 				}
 				return
 			}
@@ -298,8 +306,21 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 				if entry.Dir {
 					a.toggleTree()
 				} else {
-					keep := a.doubleFileClick("explorer", entry.Path, x, y)
-					a.showError(a.openFile(entry.Path, !keep))
+					a.showError(a.openExplorerFile(entry.Path))
+				}
+			}
+		}
+		hoverIdx := a.treeTop + y - a.sideRect.Y - 3
+		if y >= a.sideRect.Y+3 && hoverIdx >= 0 && hoverIdx < len(a.tree) {
+			entry := a.tree[hoverIdx]
+			if !entry.Dir {
+				label := a.fileHintLabel(entry.Path)
+				if a.isActivePreviewDisplayPath(entry.Path) {
+					a.hoverHint = label + " · Read-only preview · click again to edit"
+				} else if a.isOpenPermanentDisplayPath(entry.Path) {
+					a.hoverHint = label + " · Open"
+				} else {
+					a.hoverHint = label + " · click to view (read-only) · click again to edit"
 				}
 			}
 		}

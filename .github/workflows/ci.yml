@@ -31,7 +31,7 @@ jobs:
       - name: Check Go formatting
         shell: bash
         run: |
-          files=$(gofmt -l cmd internal)
+          files=$(gofmt -l cmd internal sdk/go plugins)
           if [ -n "$files" ]; then
             echo "$files"
             exit 1
@@ -50,6 +50,18 @@ jobs:
           fi
       - run: go test -race ./...
       - run: go vet ./...
+      - name: Test and vet Go plugin SDK and native Go plugins
+        shell: bash
+        run: |
+          (cd sdk/go && go test -race ./... && go vet ./...)
+          (cd plugins && go test -race ./... && go vet ./...)
+      - name: Build and handshake-check all native Go plugins
+        shell: bash
+        run: |
+          make build build-plugins
+          for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete; do
+            ./sunbook --check-plugin "dist/plugins/$id"
+          done
       - run: make smoke
       - name: Verify standalone release package
         shell: bash

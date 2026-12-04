@@ -94,31 +94,57 @@ func TestNewFolderUsesClickedDirectoryAndSelectsCreatedFolder(t *testing.T) {
 	waitUpdates(t, a, func() bool { return treeContains(a, parent) })
 	clickExplorerPath(t, a, parent)
 
-	// Verify Explorer header New File / New Folder buttons do not overlap in either icon mode.
-	for _, mode := range []string{"auto", "nerd", "unicode", "ascii"} {
-		a.cfg.ActivityIcons = mode
-		a.draw()
-		var newFileBtn, newFolderBtn, deleteBtn button
-		for _, b := range a.buttons {
-			if b.Y != a.sideRect.Y {
-				continue
+	// Verify all 4 Explorer header buttons stay visible, grouped, and non-overlapping
+	// across narrow (minimum 20 cols) and wide sidebar widths in every icon mode.
+	origSidebarW := a.sidebarWidth
+	for _, width := range []int{20, 22, 24, 30} {
+		a.sidebarWidth = width
+		for _, mode := range []string{"auto", "nerd", "unicode", "ascii"} {
+			a.cfg.ActivityIcons = mode
+			a.draw()
+			if a.sideRect.W != width {
+				t.Fatalf("unexpected sideRect width %d, want %d", a.sideRect.W, width)
 			}
-			switch b.Command {
-			case "file.new":
-				newFileBtn = b
-			case "file.newFolder":
-				newFolderBtn = b
-			case "explorer.delete":
-				deleteBtn = b
+			var newFileBtn, newFolderBtn, deleteBtn, refreshBtn button
+			for _, b := range a.buttons {
+				if b.Y != a.sideRect.Y {
+					continue
+				}
+				switch b.Command {
+				case "file.new":
+					newFileBtn = b
+				case "file.newFolder":
+					newFolderBtn = b
+				case "explorer.delete":
+					deleteBtn = b
+				case "explorer.refresh":
+					refreshBtn = b
+				}
 			}
-		}
-		if newFileBtn.W == 0 || newFolderBtn.W == 0 || deleteBtn.W == 0 {
-			t.Fatalf("missing Explorer header buttons in %s mode: %+v %+v %+v", mode, newFileBtn, newFolderBtn, deleteBtn)
-		}
-		if newFileBtn.X+newFileBtn.W > newFolderBtn.X || newFolderBtn.X+newFolderBtn.W > deleteBtn.X {
-			t.Fatalf("Explorer header buttons overlap in %s mode: %+v %+v %+v", mode, newFileBtn, newFolderBtn, deleteBtn)
+			if newFileBtn.W == 0 || newFolderBtn.W == 0 || deleteBtn.W == 0 || refreshBtn.W == 0 {
+				t.Fatalf("missing Explorer header buttons at width=%d mode=%s: new=%+v folder=%+v del=%+v ref=%+v",
+					width, mode, newFileBtn, newFolderBtn, deleteBtn, refreshBtn)
+			}
+			if newFileBtn.X < a.sideRect.X+1 || refreshBtn.X+refreshBtn.W > a.sideRect.X+a.sideRect.W {
+				t.Fatalf("Explorer header buttons overflow sidebar at width=%d mode=%s: side=%+v new=%+v ref=%+v",
+					width, mode, a.sideRect, newFileBtn, refreshBtn)
+			}
+			if newFileBtn.X+newFileBtn.W >= newFolderBtn.X ||
+				newFolderBtn.X+newFolderBtn.W >= deleteBtn.X ||
+				deleteBtn.X+deleteBtn.W >= refreshBtn.X {
+				t.Fatalf("Explorer header buttons collide or lack spacing at width=%d mode=%s: new=%+v folder=%+v del=%+v ref=%+v",
+					width, mode, newFileBtn, newFolderBtn, deleteBtn, refreshBtn)
+			}
+			// Creation group stays anchored left; delete/refresh group stays anchored right.
+			if deleteBtn.X-(newFolderBtn.X+newFolderBtn.W) <= newFolderBtn.X-(newFileBtn.X+newFileBtn.W) {
+				t.Fatalf("expected wider separation between create and manage groups at width=%d mode=%s: folder=%+v del=%+v",
+					width, mode, newFolderBtn, deleteBtn)
+			}
 		}
 	}
+	a.sidebarWidth = origSidebarW
+	a.cfg.ActivityIcons = "auto"
+	a.draw()
 
 	// Click the Explorer header New Folder button.
 	clickCommand(t, a, "file.newFolder")

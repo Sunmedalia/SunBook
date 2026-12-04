@@ -121,10 +121,13 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   folders (`■`/`□`) with zero Nerd Font or Emoji requirements. Choose any mode
   under **Settings → File Icons…** with a live split-pane preview; switching
   applies immediately and persists to the active configuration.
-- Single-click a file in Explorer or a Search result to preview it in an italic
-  tab. Selecting another file reuses that preview tab. Double-click the file or
-  its tab to keep it open; editing, saving, or dragging the tab also keeps it.
-  Enter, Open / Quick Open, and opening in a split keep files open immediately.
+- Single-click a file in Explorer or a Search result to open it in an italic
+  **read-only preview** tab (preventing accidental edits while browsing; the
+  status bar and breadcrumb bar show a clickable `READ-ONLY` indicator).
+  Selecting another file reuses that preview tab. Click the active preview file,
+  the same Search match, the focused preview tab, or the `READ-ONLY` badge again
+  to unlock it for editing (dragging the tab also unlocks it). Enter,
+  Open / Quick Open, and opening in a split open files directly for editing.
   Existing open files and unsaved changes are preserved when browsing previews.
 - Click, drag, double-click a word, triple-click a line, scroll with the wheel.
 - Editor groups, comparison panes, and text dialogs have a one-column scrollbar
@@ -197,6 +200,11 @@ Click **Hide** in the panel header to hide it and keep all shells running.
 Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
 the panel over the editor area and restore it again. Drag the divider to resize
 its width or height.
+By default **Settings → Compact UI** (`"compactUI": true` in `config.json`, or
+**Preferences: Toggle Compact UI** from F1) keeps the top toolbar (New, Open,
+Save, Split, Terminal, Find, Help) and panel header controls (Problems, Terminal,
+Right/Bottom dock) icon-only and abbreviates long terminal session titles (hover
+to see the full title). Turn **Compact UI** off to display full text labels.
 Click **Terminal +** to create an independent shell (or use **Terminal: New
 Terminal in Current File Folder** from F1). Click the session switcher to open
 a dropdown displaying live titles, detected AI agents, working folders, and
@@ -511,12 +519,13 @@ Open the puzzle activity or **Plugins: Manage Installed Plugins**. **Install…*
 
 Enable a trusted plugin to contribute F1 commands; disable it to stop its process and remove those commands. Text edits are previewed, version-checked, applied atomically to the active buffer, and undone in one step. Plugin output is shown in a scrollable result view. The status bar and sidebar show readiness, restart attempts and quarantine states. Ordinary command errors do not crash an extension; crashes, timeouts and protocol errors trigger bounded automatic restarts. **Restart plugin** clears a quarantine circuit. The host monitors health and installed package contents every 30 seconds; changing code or the manifest requires reapproval. The approval dialog shows platform protection; Ctrl+↑/↓ scrolls its details and ←/→ pans long permission lines on narrow screens.
 
-API v1 uses JSON-RPC over newline-delimited stdio and keeps plugins out of the editor process. On macOS, a required OS sandbox limits filesystem access and denies networking by default; declaring `network` explicitly allows it after review. A sandbox failure never falls back to unrestricted execution. On Linux, kernels with Landlock LSM (≥ 5.13; ABI v4+ adds TCP restriction and ABI v6+ adds IPC scoping) enforce unprivileged kernel sandboxing, while older kernels report process-only isolation explicitly in the review modal. Both platforms filter inherited environment variables and use a disposable private HOME/TMPDIR, removed on shutdown/restart. Pure-Go `wazero` WebAssembly WASI plugins (`"runtime": "wasm"`) are also supported with a 64 MiB memory limit and no host filesystem or network access. See [Plugin development and release rules](plugins.md), the [manifest schema](plugins/manifest-v1.schema.json), [Python SDK](../sdk/python/sunbook_plugin.py), and the installable examples under `examples/`.
+API v1 uses JSON-RPC over newline-delimited stdio and keeps plugins out of the editor process. On macOS, a required OS sandbox limits filesystem access and denies networking by default; declaring `network` explicitly allows it after review. A sandbox failure never falls back to unrestricted execution. On Linux, kernels with Landlock LSM (≥ 5.13; ABI v4+ adds TCP restriction and ABI v6+ adds IPC scoping) enforce unprivileged kernel sandboxing, while older kernels report process-only isolation explicitly in the review modal. Both platforms filter inherited environment variables and use a disposable private HOME/TMPDIR, removed on shutdown/restart. Pure-Go `wazero` WebAssembly WASI plugins (`"runtime": "wasm"`) are also supported with a 64 MiB memory limit and no host filesystem or network access. See [Plugin development and release rules](plugins.md), the [manifest schema](plugins/manifest-v1.schema.json), the zero-dependency [Go SDK](../sdk/go) and native Go plugins under `plugins/`, or the [Python SDK](../sdk/python/sunbook_plugin.py) and reference examples under `examples/`.
 
 ```sh
-sunbook --check-plugin /absolute/path/to/text-tools
+make build-plugins
+sunbook --check-plugin /absolute/path/to/dist/plugins/text-tools
 ```
 
-This check starts local plugin code and verifies initialization and ping without running contributed commands. Install any required Python/Node runtime yourself. **Plugins → Store…** (`F1 → Plugins: Browse Store…`) provides online browsing, SHA-256 verified installation, optional `gh-proxy` acceleration, and SemVer-checked safe one-click updates (with atomic swap, rollback on failure, preserved `.plugin-settings.json`, and mandatory re-approval before enabling) for the official plugins (`ai-explain`, `markdown-tools`, `send-to-terminal`, `system-monitor`, and `text-tools`). Release archives contain only the standalone `sunbook` binary; installable plugin sources and the Python SDK live in the main repository under `examples/` and `sdk/python`.
+This check starts local plugin code and verifies initialization and ping without running contributed commands. Official native Go plugins require no external Python/Node runtime; third-party script plugins continue to work when their interpreter is installed. **Plugins → Store…** (`F1 → Plugins: Browse Store…`) supports both Catalog Schema v2 (per-platform native binaries via `platforms`) and legacy Schema v1 catalogs, with SHA-256 verified installation, optional `gh-proxy` acceleration, and SemVer-checked safe one-click updates (with atomic swap, rollback on failure, preserved `.plugin-settings.json`, and mandatory re-approval before enabling) for the official plugins (`ai-complete`, `ai-explain`, `markdown-tools`, `send-to-terminal`, `system-monitor`, and `text-tools`). Release archives contain only the standalone `sunbook` binary; official native Go plugin sources live under `plugins/` with the Go SDK under `sdk/go`.
 
 The installable **Markdown Tools** example adds **Format Markdown in Split Preview**. Run it from F1 to open a live reading pane immediately to the right of the original file, without adding a tab. Keep editing, pasting, saving and undoing in the left editor; unsaved Markdown renders in the background after a roughly 100 ms pause. Click **Format** (or F1 → **Plugins: Format / Refresh Preview**) to explicitly format the current source with one-step undo, then Ctrl+S to save. Formatting never replaces edits made while the plugin is running. **Source/Read** switches the right pane to the current Markdown source; **Close** removes it. With focus in the right pane, `a` / Ctrl+Enter formats, `v` toggles, Tab returns to editing, and Esc closes. Drag the divider to resize; panes scroll independently. Switching files hides the preview until you return to its source. Existing editor groups are preserved. Code, HTML blocks and front matter are preserved by the formatter; the terminal reading view does not execute HTML or load images. See the [plugin README](../examples/markdown-tools) for formatting rules and limitations.

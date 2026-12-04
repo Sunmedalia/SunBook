@@ -1,17 +1,34 @@
-.PHONY: build test check run smoke bench clean
+.PHONY: build build-plugins package-plugins test test-plugins check run smoke bench clean
 
 build:
 	go build -trimpath -o sunbook ./cmd/sunbook
+
+build-plugins:
+	go run ./cmd/pluginpack build --output dist/plugins
+
+package-plugins:
+	go run ./cmd/pluginpack package --output dist/marketplace
 
 run:
 	go run ./cmd/sunbook .
 
 test:
 	go test ./...
+	cd sdk/go && go test ./...
+	cd plugins && go test ./...
+
+test-plugins: build build-plugins
+	cd sdk/go && go test -race ./... && go vet ./...
+	cd plugins && go test -race ./... && go vet ./...
+	for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete; do \
+		./sunbook --check-plugin "dist/plugins/$$id"; \
+	done
 
 check:
 	go test -race ./...
 	go vet ./...
+	cd sdk/go && go test -race ./... && go vet ./...
+	cd plugins && go test -race ./... && go vet ./...
 
 smoke: build
 	python3 -m unittest discover -s scripts -p 'test_*.py'

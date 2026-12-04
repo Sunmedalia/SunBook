@@ -216,7 +216,6 @@ func (a *App) applyMouseCapture() {
 	a.lastButtons = 0
 	a.tabDrag = nil
 	a.scrollDrag = nil
-	a.fileClick = fileClick{}
 	a.hoverCommand, a.hoverHint = "", ""
 	a.pressedCommand = ""
 }

@@ -292,6 +292,14 @@ func (a *App) drawStatus(width, y int) {
 			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
 			leftX += roW + 2
 		}
+	} else if !a.comparing() && a.isActivePreview() {
+		roLabel := "READ-ONLY"
+		roW := text.Width(roLabel, 4)
+		if leftX+roW < rightX-1 {
+			a.put(leftX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
+			leftX += roW + 2
+		}
 	}
 	leftAvail := max(0, rightX-leftX-2)
 	leftShown := fitLabel(left, leftAvail)

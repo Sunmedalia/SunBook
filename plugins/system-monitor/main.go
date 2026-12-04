@@ -1,0 +1,536 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Sunmedalia/SunBook/sdk/go/sunbookplugin"
+)
+
+type monitorConfig struct {
+	refreshInterval int
+	diskPaths       []string
+	showPerCore     bool
+	warnThreshold   int
+	critThreshold   int
+	statusFormat    string
+	liveDuration    int
+}
+
+func parseSettings(ctx *sunbookplugin.CallContext) (monitorConfig, error) {
+	refresh, ok := ctx.IntSetting("refresh-interval", 2)
+	if !ok || refresh < 1 || refresh > 60 {
+		return monitorConfig{}, sunbookplugin.NewError("refresh-interval must be an integer between 1 and 60")
+	}
+	warn, ok := ctx.IntSetting("warn-threshold", 75)
+	if !ok || warn < 10 || warn > 99 {
+		return monitorConfig{}, sunbookplugin.NewError("warn-threshold must be an integer between 10 and 99")
+	}
+	crit, ok := ctx.IntSetting("crit-threshold", 90)
+	if !ok || crit < 15 || crit > 100 {
+		return monitorConfig{}, sunbookplugin.NewError("crit-threshold must be an integer between 15 and 100")
+	}
+	if crit < warn {
+		crit = warn
+	}
+	liveDuration, ok := ctx.IntSetting("live-duration", 60)
+	if !ok || liveDuration < 10 || liveDuration > 110 {
+		return monitorConfig{}, sunbookplugin.NewError("live-duration must be an integer between 10 and 110")
+	}
+	rawPaths, ok := ctx.StringSetting("disk-paths", "")
+	if !ok {
+		return monitorConfig{}, sunbookplugin.NewError("disk-paths must be a comma-separated string")
+	}
+	var diskPaths []string
+	for _, p := range strings.Split(rawPaths, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			diskPaths = append(diskPaths, t)
+		}
+	}
+	showPerCoreRaw, ok := ctx.StringSetting("show-per-core", "yes")
+	if !ok {
+		return monitorConfig{}, sunbookplugin.NewError("show-per-core must be 'yes' or 'no'")
+	}
+	showPerCoreRaw = strings.ToLower(strings.TrimSpace(showPerCoreRaw))
+	if showPerCoreRaw != "yes" && showPerCoreRaw != "no" {
+		return monitorConfig{}, sunbookplugin.NewError("show-per-core must be 'yes' or 'no'")
+	}
+	statusFmt, ok := ctx.StringSetting("status-format", "full")
+	if !ok {
+		return monitorConfig{}, sunbookplugin.NewError("status-format must be 'full', 'compact', or 'cpu-mem'")
+	}
+	statusFmt = strings.ToLower(strings.TrimSpace(statusFmt))
+	if statusFmt != "full" && statusFmt != "compact" && statusFmt != "cpu-mem" {
+		return monitorConfig{}, sunbookplugin.NewError("status-format must be 'full', 'compact', or 'cpu-mem'")
+	}
+	return monitorConfig{
+		refreshInterval: refresh,
+		diskPaths:       diskPaths,
+		showPerCore:     showPerCoreRaw == "yes",
+		warnThreshold:   warn,
+		critThreshold:   crit,
+		statusFormat:    statusFmt,
+		liveDuration:    liveDuration,
+	}, nil
+}
+
+func primaryDisk(snap systemSnapshot) *diskSnapshot {
+	for i := range snap.Disks {
+		if snap.Disks[i].Percent != nil {
+			return &snap.Disks[i]
+		}
+	}
+	return nil
+}
+
+func fmtPct(val *float64, decimals int) string {
+	if val == nil {
+		return "N/A"
+	}
+	if decimals == 0 {
+		return fmt.Sprintf("%.0f%%", *val)
+	}
+	return fmt.Sprintf("%.*f%%", decimals, *val)
+}
+
+func statusLevel(val *float64, cfg monitorConfig) string {
+	if val == nil {
+		return "N/A"
+	}
+	if *val >= float64(cfg.critThreshold) {
+		return "HIGH"
+	}
+	if *val >= float64(cfg.warnThreshold) {
+		return "WARN"
+	}
+	return "OK"
+}
+
+func computeTone(values []*float64, cfg monitorConfig) string {
+	hasValid := false
+	peak := 0.0
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		if !hasValid || *v > peak {
+			peak = *v
+			hasValid = true
+		}
+	}
+	if !hasValid {
+		return "muted"
+	}
+	if peak >= float64(cfg.critThreshold) {
+		return "danger"
+	}
+	if peak >= float64(cfg.warnThreshold) {
+		return "warning"
+	}
+	return "normal"
+}
+
+func truncateUTF8(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	const suffix = "…"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		return suffix
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return strings.TrimRight(text[:cut], " \t") + suffix
+}
+
+func buildStatusBar(snap systemSnapshot, cfg monitorConfig) *sunbookplugin.StatusBarResult {
+	disk := primaryDisk(snap)
+	cpuPct := snap.CPU.Percent
+	memPct := snap.Memory.Percent
+	var diskPct *float64
+	if disk != nil {
+		diskPct = disk.Percent
+	}
+	cStr := fmtPct(cpuPct, 0)
+	mStr := fmtPct(memPct, 0)
+	dStr := fmtPct(diskPct, 0)
+
+	var text, shortText string
+	switch cfg.statusFormat {
+	case "compact":
+		text = fmt.Sprintf("C:%s M:%s D:%s", cStr, mStr, dStr)
+		shortText = fmt.Sprintf("C:%s M:%s", cStr, mStr)
+	case "cpu-mem":
+		text = fmt.Sprintf("CPU %s · MEM %s", cStr, mStr)
+		shortText = fmt.Sprintf("C:%s M:%s", cStr, mStr)
+	default:
+		text = fmt.Sprintf("CPU %s · MEM %s · DISK %s", cStr, mStr, dStr)
+		shortText = fmt.Sprintf("C:%s M:%s D:%s", cStr, mStr, dStr)
+	}
+
+	relevant := []*float64{cpuPct, memPct}
+	if cfg.statusFormat != "cpu-mem" {
+		relevant = append(relevant, diskPct)
+	}
+	tone := computeTone(relevant, cfg)
+
+	cpuTip := "CPU " + fmtPct(cpuPct, 1)
+	if snap.CPU.LoadAvg != nil {
+		cpuTip += fmt.Sprintf(" (load %.2f)", snap.CPU.LoadAvg[0])
+	}
+	tipParts := []string{cpuTip}
+	if snap.Memory.TotalBytes > 0 {
+		tipParts = append(tipParts, fmt.Sprintf("Mem %s/%s (%s)", formatBytes(snap.Memory.UsedBytes), formatBytes(snap.Memory.TotalBytes), fmtPct(memPct, 1)))
+	} else {
+		tipParts = append(tipParts, "Mem "+fmtPct(memPct, 1))
+	}
+	if disk != nil {
+		tipParts = append(tipParts, fmt.Sprintf("Disk %s %s/%s (%s)", disk.Path, formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), fmtPct(diskPct, 1)))
+	}
+	tipParts = append(tipParts, "Click for dashboard")
+
+	return &sunbookplugin.StatusBarResult{
+		Text:            text,
+		ShortText:       shortText,
+		Tooltip:         truncateUTF8(strings.Join(tipParts, " · "), 196),
+		Tone:            tone,
+		IntervalSeconds: cfg.refreshInterval,
+	}
+}
+
+func renderDashboardMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote string) string {
+	cpu := snap.CPU
+	mem := snap.Memory
+	primary := primaryDisk(snap)
+
+	lines := []string{
+		"# System Monitor",
+		"",
+		fmt.Sprintf("Updated: `%s` · Host: `%s`", snap.Timestamp, snap.Platform),
+	}
+	if liveNote != "" {
+		lines = append(lines, "", "> "+liveNote)
+	}
+	lines = append(lines,
+		"",
+		"## Overview",
+		"",
+		"| Metric | Usage | Detail |",
+		"| --- | ---: | --- |",
+	)
+
+	cpuDetail := fmt.Sprintf("%dL", cpu.LogicalCores)
+	if cpu.PhysicalCores > 0 {
+		cpuDetail = fmt.Sprintf("%dP/%dL", cpu.PhysicalCores, cpu.LogicalCores)
+	}
+	if cpu.LoadAvg != nil {
+		cpuDetail += fmt.Sprintf(" · load %.2f", cpu.LoadAvg[0])
+	}
+	lines = append(lines, fmt.Sprintf("| **CPU** | %s | `%s` %s · %s |", fmtPct(cpu.Percent, 1), renderBar(cpu.Percent, 10), statusLevel(cpu.Percent, cfg), cpuDetail))
+
+	memDetail := mem.Error
+	if mem.TotalBytes > 0 {
+		memDetail = fmt.Sprintf("%s / %s", formatBytes(mem.UsedBytes), formatBytes(mem.TotalBytes))
+	} else if memDetail == "" {
+		memDetail = "Unavailable"
+	}
+	lines = append(lines, fmt.Sprintf("| **Memory** | %s | `%s` %s · %s |", fmtPct(mem.Percent, 1), renderBar(mem.Percent, 10), statusLevel(mem.Percent, cfg), memDetail))
+
+	if primary != nil {
+		diskDetail := fmt.Sprintf("`%s` %s / %s", primary.Path, formatBytes(primary.UsedBytes), formatBytes(primary.TotalBytes))
+		lines = append(lines, fmt.Sprintf("| **Disk** | %s | `%s` %s · %s |", fmtPct(primary.Percent, 1), renderBar(primary.Percent, 10), statusLevel(primary.Percent, cfg), diskDetail))
+	} else {
+		lines = append(lines, "| **Disk** | N/A | `░░░░░░░░░░` N/A · No readable mount |")
+	}
+
+	lines = append(lines, "", "## CPU", "")
+	if cpu.Note != "" {
+		lines = append(lines, "- Note: "+cpu.Note)
+	}
+	if cpu.Model != "" {
+		lines = append(lines, fmt.Sprintf("- Hardware: `%s`", cpu.Model))
+	}
+	if cpu.UserPercent != nil {
+		lines = append(lines, fmt.Sprintf("- Breakdown: User **%s** · System **%s** · Idle **%s**", fmtPct(cpu.UserPercent, 1), fmtPct(cpu.SystemPercent, 1), fmtPct(cpu.IdlePercent, 1)))
+	}
+	if cpu.LoadAvg != nil {
+		lines = append(lines, fmt.Sprintf("- Load Average: `1m %.2f` · `5m %.2f` · `15m %.2f`", cpu.LoadAvg[0], cpu.LoadAvg[1], cpu.LoadAvg[2]))
+	}
+	if cfg.showPerCore && len(cpu.PerCore) > 0 {
+		lines = append(lines, "", "| Core | Usage | Breakdown |", "| --- | ---: | --- |")
+		for _, entry := range cpu.PerCore {
+			p := entry.Percent
+			lines = append(lines, fmt.Sprintf("| CPU %d | %.1f%% | `%s` U %.1f%% · S %.1f%% |", entry.Core, entry.Percent, renderBar(&p, 10), entry.UserPercent, entry.SystemPercent))
+		}
+	}
+
+	lines = append(lines, "", "## Memory", "")
+	if mem.TotalBytes > 0 {
+		tot := float64(mem.TotalBytes)
+		availPct := floatPtr(float64(mem.AvailableBytes) / tot * 100.0)
+		lines = append(lines,
+			"| Metric | Size | Share |",
+			"| --- | ---: | ---: |",
+			fmt.Sprintf("| Total | %s | 100.0%% |", formatBytes(mem.TotalBytes)),
+			fmt.Sprintf("| Used | %s | %s |", formatBytes(mem.UsedBytes), fmtPct(mem.Percent, 1)),
+			fmt.Sprintf("| Available | %s | %s |", formatBytes(mem.AvailableBytes), fmtPct(availPct, 1)),
+		)
+		if mem.AppBytes > 0 && (mem.WiredBytes > 0 || mem.CompressedBytes > 0) {
+			lines = append(lines,
+				fmt.Sprintf("| App Memory | %s | %s |", formatBytes(mem.AppBytes), fmtPct(floatPtr(float64(mem.AppBytes)/tot*100.0), 1)),
+				fmt.Sprintf("| Wired Memory | %s | %s |", formatBytes(mem.WiredBytes), fmtPct(floatPtr(float64(mem.WiredBytes)/tot*100.0), 1)),
+				fmt.Sprintf("| Compressed | %s | %s |", formatBytes(mem.CompressedBytes), fmtPct(floatPtr(float64(mem.CompressedBytes)/tot*100.0), 1)),
+			)
+		}
+		if mem.CachedBytes > 0 {
+			lines = append(lines, fmt.Sprintf("| Cached Files | %s | %s |", formatBytes(mem.CachedBytes), fmtPct(floatPtr(float64(mem.CachedBytes)/tot*100.0), 1)))
+		}
+		if mem.SwapTotalBytes > 0 {
+			swapPct := floatPtr(float64(mem.SwapUsedBytes) / float64(mem.SwapTotalBytes) * 100.0)
+			lines = append(lines, fmt.Sprintf("| Swap Used | %s / %s | %s |", formatBytes(mem.SwapUsedBytes), formatBytes(mem.SwapTotalBytes), fmtPct(swapPct, 1)))
+		}
+	} else {
+		errText := mem.Error
+		if errText == "" {
+			errText = "unknown error"
+		}
+		lines = append(lines, "Memory details unavailable: "+errText)
+	}
+
+	lines = append(lines, "", "## Disks", "")
+	if len(snap.Disks) > 0 {
+		lines = append(lines, "| Mount | Usage | Space |", "| --- | ---: | --- |")
+		for _, disk := range snap.Disks {
+			if disk.Error != "" {
+				lines = append(lines, fmt.Sprintf("| `%s` | Error | %s |", disk.Path, disk.Error))
+			} else {
+				lines = append(lines, fmt.Sprintf("| `%s` | %s | `%s` %s / %s (free %s) |", disk.Path, fmtPct(disk.Percent, 1), renderBar(disk.Percent, 10), formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), formatBytes(disk.AvailableBytes)))
+			}
+		}
+	} else {
+		lines = append(lines, "No readable disk mounts found.")
+	}
+
+	lines = append(lines,
+		"",
+		"---",
+		fmt.Sprintf("Thresholds: Warning ≥ `%d%%` · Critical ≥ `%d%%` · Interval `%ds` · Press `a` to Refresh, `g` to Configure, `Esc` to Close.", cfg.warnThreshold, cfg.critThreshold, cfg.refreshInterval),
+		"",
+	)
+	return strings.Join(lines, "\n")
+}
+
+func renderSnapshotBody(snap systemSnapshot, cfg monitorConfig) string {
+	cpu := snap.CPU
+	mem := snap.Memory
+	lines := []string{
+		"Updated:  " + snap.Timestamp,
+		"Platform: " + snap.Platform,
+		"",
+		fmt.Sprintf("CPU:      %6s  [%s]  (%s)", fmtPct(cpu.Percent, 1), renderBar(cpu.Percent, 20), statusLevel(cpu.Percent, cfg)),
+	}
+	if cpu.UserPercent != nil {
+		lines = append(lines, fmt.Sprintf("          User %.1f%% · System %.1f%% · Idle %.1f%%", *cpu.UserPercent, *cpu.SystemPercent, *cpu.IdlePercent))
+	}
+	if cpu.LoadAvg != nil {
+		lines = append(lines, fmt.Sprintf("          Load average: %.2f, %.2f, %.2f (%d cores)", cpu.LoadAvg[0], cpu.LoadAvg[1], cpu.LoadAvg[2], cpu.LogicalCores))
+	}
+	if cpu.Note != "" {
+		lines = append(lines, "          Note: "+cpu.Note)
+	}
+	lines = append(lines, "")
+	if mem.TotalBytes > 0 {
+		lines = append(lines,
+			fmt.Sprintf("Memory:   %6s  [%s]  (%s)", fmtPct(mem.Percent, 1), renderBar(mem.Percent, 20), statusLevel(mem.Percent, cfg)),
+			fmt.Sprintf("          Used %s / %s · Available %s", formatBytes(mem.UsedBytes), formatBytes(mem.TotalBytes), formatBytes(mem.AvailableBytes)),
+		)
+		if mem.CachedBytes > 0 {
+			lines = append(lines, "          Cached "+formatBytes(mem.CachedBytes))
+		}
+	} else {
+		errText := mem.Error
+		if errText == "" {
+			errText = "unknown"
+		}
+		lines = append(lines, fmt.Sprintf("Memory:   Unavailable (%s)", errText))
+	}
+	lines = append(lines, "", "Disks:")
+	for _, disk := range snap.Disks {
+		if disk.Error != "" {
+			lines = append(lines, fmt.Sprintf("  %s: error (%s)", disk.Path, disk.Error))
+		} else {
+			lines = append(lines, fmt.Sprintf("  %-18s %6s  [%s]  %s / %s (free %s)",
+				disk.Path, fmtPct(disk.Percent, 1), renderBar(disk.Percent, 16),
+				formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), formatBytes(disk.AvailableBytes)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+type systemMonitorApp struct {
+	mu             sync.Mutex
+	collector      collector
+	now            func() time.Time
+	liveStarted    *time.Time
+	liveLastSample time.Time
+	liveCached     *systemSnapshot
+}
+
+func newSystemMonitorApp(col collector, clock func() time.Time) *systemMonitorApp {
+	if col == nil {
+		col = newMetricsCollector(150 * time.Millisecond)
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &systemMonitorApp{collector: col, now: clock}
+}
+
+func (a *systemMonitorApp) withStatusBar(ctx *sunbookplugin.CallContext, res sunbookplugin.Result, snap systemSnapshot, cfg monitorConfig) sunbookplugin.Result {
+	if ctx.HasCapability("statusbar.v1") {
+		res.StatusBar = buildStatusBar(snap, cfg)
+	}
+	return res
+}
+
+func (a *systemMonitorApp) statusBar(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, error) {
+	cfg, err := parseSettings(ctx)
+	if err != nil {
+		return sunbookplugin.Result{}, err
+	}
+	snap := a.collector.Collect(cfg.diskPaths)
+	sb := buildStatusBar(snap, cfg)
+	res := sunbookplugin.Result{Message: sb.Text}
+	if ctx.HasCapability("statusbar.v1") {
+		res.StatusBar = sb
+	}
+	return res, nil
+}
+
+func (a *systemMonitorApp) snapshot(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, error) {
+	cfg, err := parseSettings(ctx)
+	if err != nil {
+		return sunbookplugin.Result{}, err
+	}
+	snap := a.collector.Collect(cfg.diskPaths)
+	res := sunbookplugin.Result{
+		Title: "System Usage Snapshot",
+		Body:  renderSnapshotBody(snap, cfg),
+	}
+	return a.withStatusBar(ctx, res, snap, cfg), nil
+}
+
+func (a *systemMonitorApp) dashboard(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, error) {
+	cfg, err := parseSettings(ctx)
+	if err != nil {
+		return sunbookplugin.Result{}, err
+	}
+	a.mu.Lock()
+	a.liveStarted = nil
+	a.liveCached = nil
+	a.mu.Unlock()
+
+	snap := a.collector.Collect(cfg.diskPaths)
+	if !ctx.HasCapability("preview.markdown.static") {
+		res := sunbookplugin.Result{
+			Title: "System Monitor",
+			Body:  renderSnapshotBody(snap, cfg),
+		}
+		return a.withStatusBar(ctx, res, snap, cfg), nil
+	}
+	sb := buildStatusBar(snap, cfg)
+	res := sunbookplugin.Result{
+		Title:   "System Monitor",
+		Message: sb.Text,
+		Preview: &sunbookplugin.Preview{
+			Kind: "markdown",
+			Mode: "static",
+			Text: renderDashboardMarkdown(snap, cfg, ""),
+		},
+	}
+	return a.withStatusBar(ctx, res, snap, cfg), nil
+}
+
+func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, error) {
+	cfg, err := parseSettings(ctx)
+	if err != nil {
+		return sunbookplugin.Result{}, err
+	}
+	if !ctx.HasCapability("preview.markdown.static") {
+		return a.snapshot(ctx)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.now()
+	if a.liveStarted == nil {
+		t := now
+		a.liveStarted = &t
+		a.liveLastSample = time.Time{}
+		a.liveCached = nil
+	}
+	elapsed := now.Sub(*a.liveStarted).Seconds()
+	duration := float64(cfg.liveDuration)
+	shouldStop := elapsed >= duration
+	canPoll := ctx.HasCapability("preview.markdown.poll")
+
+	if a.liveCached == nil || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
+		s := a.collector.Collect(cfg.diskPaths)
+		a.liveCached = &s
+		a.liveLastSample = now
+	}
+	snap := *a.liveCached
+
+	var note string
+	var pending bool
+	if !canPoll {
+		note = "Live polling requires a newer SunBook host · press `a` to Refresh manually."
+		pending = false
+		a.liveStarted = nil
+	} else if shouldStop {
+		note = fmt.Sprintf("Live watch paused after %ds · click **Refresh** (`a`) to start another live window.", cfg.liveDuration)
+		pending = false
+		a.liveStarted = nil
+	} else {
+		remaining := int(math.Round(duration - elapsed))
+		if remaining < 1 {
+			remaining = 1
+		}
+		note = fmt.Sprintf("Live watch active (every `%ds`, `%ds` remaining) · press `Esc` to close.", cfg.refreshInterval, remaining)
+		pending = true
+	}
+
+	res := sunbookplugin.Result{
+		Title:   "System Monitor (Live)",
+		Pending: pending,
+		Preview: &sunbookplugin.Preview{
+			Kind: "markdown",
+			Mode: "static",
+			Text: renderDashboardMarkdown(snap, cfg, note),
+		},
+	}
+	return a.withStatusBar(ctx, res, snap, cfg), nil
+}
+
+func createPlugin(col collector, clock func() time.Time) (*sunbookplugin.Plugin, *systemMonitorApp) {
+	app := newSystemMonitorApp(col, clock)
+	p := sunbookplugin.New(map[string]sunbookplugin.Handler{
+		"dashboard":      app.dashboard,
+		"live-dashboard": app.liveDashboard,
+		"snapshot":       app.snapshot,
+		"status-bar":     app.statusBar,
+	})
+	return p, app
+}
+
+func main() {
+	p, _ := createPlugin(nil, nil)
+	p.Run()
+}

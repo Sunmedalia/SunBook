@@ -39,9 +39,35 @@ func (a *App) settings() {
 			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
 			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
 			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
+			{Label: "Compact UI", Detail: a.compactUILabel(), Action: a.toggleCompactUI},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 		}})
+}
+
+func (a *App) compactUILabel() string {
+	if a.cfg.CompactUI {
+		return "On · icons & short labels"
+	}
+	return "Off · full text labels"
+}
+
+func (a *App) toggleCompactUI() {
+	a.cfg.CompactUI = !a.cfg.CompactUI
+	a.hoverCommand, a.hoverHint = "", ""
+	a.pressedCommand = ""
+	a.invalidate()
+	state := "on"
+	if !a.cfg.CompactUI {
+		state = "off"
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveCompactUI(a.cfg.FilePath, a.cfg.CompactUI); err != nil {
+			a.notify("Compact UI " + state + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Compact UI: " + state)
 }
 
 func (a *App) toggleWordWrap() {
@@ -239,7 +265,6 @@ func (a *App) chooseActionIcons() {
 func (a *App) rememberIcons(message string) {
 	a.hoverCommand, a.hoverHint = "", ""
 	a.pressedCommand = ""
-	a.fileClick = fileClick{}
 	if a.cfg.FilePath != "" {
 		if err := config.SaveIcons(a.cfg.FilePath, a.cfg.FileIcons, a.cfg.ActivityIcons); err != nil {
 			if a.iconCaps.ExplicitOverride {

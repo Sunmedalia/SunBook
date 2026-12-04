@@ -253,6 +253,7 @@ func TestFixedColumnAlignmentAndSemanticFoldersAcrossThemes(t *testing.T) {
 func TestTwoToneButtonsPUASpacingAndDynamicExplorerHeader(t *testing.T) {
 	a, mt := testApp(t)
 	a.cfg.ActivityIcons = "nerd"
+	a.cfg.CompactUI = false
 	a.draw()
 
 	// 1. Resting icon+text button ("file.open") uses two-tone color and 2-space PUA gap.

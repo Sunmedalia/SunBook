@@ -811,7 +811,7 @@ func (a *App) showLastPluginResult() {
 		return
 	}
 	if len(changes) > 0 {
-		if a.requireWritable() {
+		if a.requireDocumentWritable(d) {
 			return
 		}
 		if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
@@ -819,6 +819,9 @@ func (a *App) showLastPluginResult() {
 			return
 		}
 		items := []item{{Label: fmt.Sprintf("Apply %d edit(s)", len(changes)), Detail: "one undo step · remains unsaved", Action: func() {
+			if a.requireDocumentWritable(d) {
+				return
+			}
 			if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
 				a.notify("Document changed; plugin edits cancelled")
 				return

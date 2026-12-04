@@ -84,7 +84,6 @@ func (a *App) key(e *tcell.EventKey) {
 		a.cancelCompletion()
 	}
 	a.scrollDrag = nil
-	a.fileClick = fileClick{}
 	name := keyName(e)
 	if a.tabDrag != nil && name == "escape" {
 		a.tabDrag = nil
@@ -387,7 +386,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		v.Set(p, selecting)
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
-		if a.requireWritable() {
+		if a.requireEditorWritable() {
 			return
 		}
 		a.completionPreserving = preserveCompletion && !word
@@ -404,19 +403,19 @@ func (a *App) key(e *tcell.EventKey) {
 		a.reveal()
 		return
 	case tcell.KeyDelete:
-		if a.requireWritable() {
+		if a.requireEditorWritable() {
 			return
 		}
 		changed = v.Delete(false, word)
 	case tcell.KeyEnter:
-		if a.requireWritable() {
+		if a.requireEditorWritable() {
 			return
 		}
 		a.typeInput("\n")
 		a.reveal()
 		return
 	case tcell.KeyTab:
-		if a.requireWritable() {
+		if a.requireEditorWritable() {
 			return
 		}
 		hasSelection := false
@@ -435,7 +434,7 @@ func (a *App) key(e *tcell.EventKey) {
 			changed = v.Insert(pad)
 		}
 	case tcell.KeyBacktab:
-		if a.requireWritable() {
+		if a.requireEditorWritable() {
 			return
 		}
 		a.indent(true)
@@ -443,7 +442,7 @@ func (a *App) key(e *tcell.EventKey) {
 		v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
-			if a.requireWritable() {
+			if a.requireEditorWritable() {
 				return
 			}
 			a.completionPreserving = preserveCompletion
@@ -459,7 +458,7 @@ func (a *App) key(e *tcell.EventKey) {
 	a.reveal()
 }
 func (a *App) typeInput(s string) {
-	if a.requireWritable() {
+	if a.requireEditorWritable() {
 		return
 	}
 	v := a.view()
@@ -1129,9 +1128,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.mouseClicks++
 		a.termPrefix = ""
 	}
-	if buttons&(tcell.WheelUp|tcell.WheelDown) != 0 {
-		a.fileClick = fileClick{}
-	}
 	wheel := 0
 	if buttons&tcell.WheelUp != 0 {
 		wheel = -3
@@ -1256,9 +1252,13 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		for _, tab := range a.tabs {
 			if tab.contains(x, y) {
 				if tab.Doc != nil {
-					a.hoverHint = tab.Doc.Path
+					a.hoverHint = a.fileHintLabel(tab.Doc.Path)
 					if tab.Doc == a.preview {
-						a.hoverHint += " · Preview · double-click to keep open"
+						if !a.comparing() && a.focus == "editor" && a.view() != nil && a.view().Doc == tab.Doc {
+							a.hoverHint += " · Read-only preview · click again to edit"
+						} else {
+							a.hoverHint += " · Read-only preview · click to focus, click again to edit"
+						}
 					}
 				}
 				if !fresh {
@@ -1276,11 +1276,17 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				if x >= tab.X+tab.W-2 {
 					a.closeDocument(tab.Doc)
 				} else {
+					wasComparing := a.comparing()
+					wasEditorFocused := a.focus == "editor"
 					previousDoc := a.view().Doc
-					if a.doubleFileClick("tab", tab.Doc.Path, x, y) {
-						a.keepDocument(tab.Doc)
+					if !wasComparing && wasEditorFocused && previousDoc == tab.Doc && a.isPreviewDoc(tab.Doc) {
+						a.promotePreview(tab.Doc)
 					}
 					a.activate(tab.Doc)
+					a.hoverHint = a.fileHintLabel(tab.Doc.Path)
+					if tab.Doc == a.preview {
+						a.hoverHint += " · Read-only preview · click again to edit"
+					}
 					a.tabDrag = &tabDragState{Doc: tab.Doc, Previous: previousDoc, SourceGroup: a.active, StartX: x, StartY: y, Slot: -1, Group: -1}
 				}
 				return

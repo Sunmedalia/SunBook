@@ -245,6 +245,9 @@ func (a *App) draw() {
 	a.drawTabDrop()
 	if !zenEditor {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
+		if a.focus == "editor" && !a.comparing() && a.isActivePreview() && !a.readOnly {
+			hint = "Read-only preview · click file or tab again to edit · Ctrl+C Copy · Ctrl+F Find"
+		}
 		switch a.focus {
 		case "plugins":
 			hint = "Enter Actions · x/1-9 Run · e Enable/Disable · c Config · s Store · i Local · / Filter · Esc Editor"
@@ -316,45 +319,97 @@ func (a *App) draw() {
 	a.overlays.Render(a)
 	a.screen.Show()
 }
+
+type explorerHeaderAction struct {
+	id, label, hint string
+}
+
+type placedExplorerHeaderAction struct {
+	x     int
+	w     int
+	label string
+	act   explorerHeaderAction
+}
+
+func (a *App) placeExplorerHeaderActions(r rect) []placedExplorerHeaderAction {
+	leftActions := []explorerHeaderAction{
+		{"file.new", "New", "New file in selected folder (Ctrl+N)"},
+		{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"},
+	}
+	rightActions := []explorerHeaderAction{
+		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
+		{"explorer.refresh", "Refresh", "Refresh Explorer"},
+	}
+	measure := func(actions []explorerHeaderAction) []placedExplorerHeaderAction {
+		out := make([]placedExplorerHeaderAction, len(actions))
+		for i, act := range actions {
+			lbl := a.actionLabel(act.id, act.label, true)
+			out[i] = placedExplorerHeaderAction{
+				w:     text.Width(lbl, 4) + 2,
+				label: lbl,
+				act:   act,
+			}
+		}
+		return out
+	}
+	left := measure(leftActions)
+	right := measure(rightActions)
+	groupWidth := func(items []placedExplorerHeaderAction, gap int) int {
+		total := 0
+		for i, it := range items {
+			if i > 0 {
+				total += gap
+			}
+			total += it.w
+		}
+		return total
+	}
+	placeSplit := func(start, end, gap, minBetween int) ([]placedExplorerHeaderAction, bool) {
+		lw := groupWidth(left, gap)
+		rw := groupWidth(right, gap)
+		if start+lw+minBetween+rw > end {
+			return nil, false
+		}
+		placed := make([]placedExplorerHeaderAction, 0, len(left)+len(right))
+		x := start
+		for i, it := range left {
+			if i > 0 {
+				x += gap
+			}
+			it.x = x
+			placed = append(placed, it)
+			x += it.w
+		}
+		x = end - rw
+		for i, it := range right {
+			if i > 0 {
+				x += gap
+			}
+			it.x = x
+			placed = append(placed, it)
+			x += it.w
+		}
+		return placed, true
+	}
+
+	// With no EXPLORER title, group creation buttons on the left and delete /
+	// refresh on the right so all 4 actions stay balanced and visible with
+	// 1-cell gaps at every supported sidebar width (layout minimum is 20 cols).
+	if placed, ok := placeSplit(r.X+2, r.X+r.W-1, 1, 1); ok {
+		return placed
+	}
+	if placed, ok := placeSplit(r.X+1, r.X+r.W, 1, 1); ok {
+		return placed
+	}
+	return nil
+}
+
 func (a *App) drawTree() {
 	r := a.sideRect
 	a.fill(r, a.chrome)
-	type headerAction struct{ id, label, hint string }
-	headerActions := []headerAction{
-		{"explorer.refresh", "Refresh", "Refresh Explorer"},
-		{"explorer.delete", "Delete", "Delete selected file (Delete in Explorer)"},
-	}
-	if r.W >= 24 {
-		headerActions = append(headerActions, headerAction{"file.newFolder", "New Folder", "New folder in selected folder (Ctrl+Shift+N)"})
-	}
-	headerActions = append(headerActions, headerAction{"file.new", "New", "New file in selected folder (Ctrl+N)"})
-	type placedHeaderAction struct {
-		x     int
-		label string
-		act   headerAction
-	}
-	var placed []placedHeaderAction
-	if r.W >= 20 {
-		right := r.X + r.W - 1
-		minLeft := r.X + 8
-		for _, act := range headerActions {
-			lbl := a.actionLabel(act.id, act.label, true)
-			btnW := text.Width(lbl, 4) + 2
-			bx := right - btnW
-			if bx < minLeft {
-				break
-			}
-			placed = append(placed, placedHeaderAction{x: bx, label: lbl, act: act})
-			right = bx - 1
-		}
-	}
-	reserved := 0
-	if len(placed) > 0 {
-		reserved = (r.X + r.W - 1) - placed[len(placed)-1].x + 1
-	}
-	a.drawSidebarHeader("", reserved)
-	for i := len(placed) - 1; i >= 0; i-- {
-		p := placed[i]
+	placed := a.placeExplorerHeaderActions(r)
+	a.drawSidebarHeader("", 0)
+	for _, p := range placed {
 		a.drawButton(p.x, r.Y, p.label, p.act.id, p.act.hint, false)
 	}
 	rootStyle := a.sidebarBand(r.Y + 1)
@@ -1140,7 +1195,7 @@ func (a *App) drawPanel() {
 	if a.panelDock == "right" {
 		label, hint = "Bottom", "Bottom: move panel below the editor; keep the shell session"
 	}
-	action(label, "view.panelDock", hint, r.W < 45, false, 2)
+	action(label, "view.panelDock", hint, a.cfg.CompactUI || r.W < 45, false, 2)
 	// Extra panel controls are placed to the left of Dock so existing Hide/Kill/Dock coordinates stay stable.
 	minLeft := 14
 	if a.panel == "Terminal" {
@@ -1175,37 +1230,56 @@ func (a *App) drawPanel() {
 			keysLabel = "Keys Off"
 			keysHint = "SunBook shortcuts disabled in this terminal · click to re-enable"
 		}
-		if r.W < 64 || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
+		tryFullKeys := keysDisabled || (!a.cfg.CompactUI && r.W >= 64)
+		if !tryFullKeys || !action(keysLabel, "terminal.toggleShortcuts", keysHint, false, keysDisabled, minLeft) {
 			action(keysLabel, "terminal.toggleShortcuts", keysHint, true, keysDisabled, min(minLeft, 14))
 		}
 	}
 	x := r.X + 1
-	choices := []struct{ name, id string }{{"Problems", "view.problems"}, {"Terminal", "view.showTerminal"}}
-	if r.W < 60 {
+	limit := right
+	if a.panel == "Terminal" {
+		limit -= 4 // Keep the new-session button accessible in narrow docks.
+		if len(a.terminals) > 1 {
+			limit -= 4
+		}
+	}
+	type panelChoice struct {
+		name, id, label string
+		width           int
+	}
+	makeChoice := func(name, id string, compact bool) panelChoice {
+		lbl := a.actionLabel(id, name, compact)
+		return panelChoice{name: name, id: id, label: lbl, width: text.Width(lbl, 4) + 2}
+	}
+	probChoice := makeChoice("Problems", "view.problems", a.cfg.CompactUI)
+	termChoice := makeChoice("Terminal", "view.showTerminal", a.cfg.CompactUI)
+	availChoices := max(0, limit-x)
+
+	// Show both tabs when they fit; otherwise keep the active panel tab instead
+	// of letting an earlier inactive tab crowd it out.
+	var choices []panelChoice
+	if probChoice.width+1+termChoice.width <= availChoices {
+		choices = []panelChoice{probChoice, termChoice}
+	} else if !a.cfg.CompactUI && r.W >= 60 {
+		termCompact := makeChoice("Terminal", "view.showTerminal", true)
+		if probChoice.width+1+termCompact.width <= availChoices {
+			choices = []panelChoice{probChoice, termCompact}
+		}
+	}
+	if len(choices) == 0 {
+		active := probChoice
 		if a.panel == "Terminal" {
-			choices = choices[1:]
-		} else {
-			choices = choices[:1]
+			active = termChoice
+		}
+		if active.width > availChoices && !a.cfg.CompactUI {
+			active = makeChoice(active.name, active.id, true)
+		}
+		if active.width <= availChoices {
+			choices = []panelChoice{active}
 		}
 	}
 	for _, v := range choices {
-		label := a.actionLabel(v.id, v.name, false)
-		width := text.Width(label, 4) + 2
-		limit := right
-		if a.panel == "Terminal" {
-			limit -= 4 // Keep the new-session button accessible in narrow docks.
-			if len(a.terminals) > 1 {
-				limit -= 4
-			}
-		}
-		if x+width > limit && v.name == "Terminal" {
-			label = a.actionLabel(v.id, v.name, true)
-			width = text.Width(label, 4) + 2
-		}
-		if x+width > limit {
-			continue
-		}
-		x += a.drawButton(x, r.Y, label, v.id, "Show "+v.name, a.panel == v.name) + 1
+		x += a.drawButton(x, r.Y, v.label, v.id, "Show "+v.name, a.panel == v.name) + 1
 	}
 	if a.panel == "Terminal" {
 		newTermLabel := a.actionLabel("terminal.new", "New", true)
@@ -1213,31 +1287,48 @@ func (a *App) drawPanel() {
 			x += a.drawButton(x, r.Y, newTermLabel, "terminal.new", "New terminal session", false) + 1
 		}
 		if tab := a.terminalActive; tab != nil && right-x >= 3 {
-			name := tab.displayName(a.effectiveShell())
+			fullName := tab.displayName(a.effectiveShell())
 			alert := ""
 			if a.hasBackgroundTerminalAlert() {
 				alert = "•"
 			}
-			label := fmt.Sprintf("%d · %s%s ▾", tab.id, name, alert)
+			displayText := fullName
 			if tab.exited {
 				if tab.exitCode != 0 {
-					label = fmt.Sprintf("%d · exit %d%s ▾", tab.id, tab.exitCode, alert)
+					displayText = fmt.Sprintf("exit %d", tab.exitCode)
 				} else {
-					label = fmt.Sprintf("%d · exited%s ▾", tab.id, alert)
+					displayText = "exited"
 				}
 			}
+			shownText := displayText
+			if a.cfg.CompactUI && !tab.exited {
+				shownText = abbreviateTerminalName(displayText, compactTerminalNameMaxWidth)
+			}
+			showsFullName := !tab.exited && shownText == fullName
+			label := fmt.Sprintf("%d · %s%s ▾", tab.id, shownText, alert)
 			if text.Width(label, 4)+2 > right-x {
 				maxName := right - x - text.Width(fmt.Sprintf("%d · %s ▾", tab.id, alert), 4) - 2
 				if maxName >= 4 {
-					label = fmt.Sprintf("%d · %s%s ▾", tab.id, fitLabel(name, maxName), alert)
+					if tab.exited {
+						shownText = fitLabel(displayText, maxName)
+					} else {
+						shownText = abbreviateTerminalName(displayText, maxName)
+					}
+					showsFullName = !tab.exited && shownText == fullName
+					label = fmt.Sprintf("%d · %s%s ▾", tab.id, shownText, alert)
 				} else {
+					showsFullName = false
 					label = fmt.Sprintf("%d%s▾", tab.id, alert)
 					if text.Width(label, 4)+2 > right-x {
 						label = fitLabel(fmt.Sprint(tab.id), right-x-2)
 					}
 				}
 			}
-			a.drawButton(x, r.Y, label, "terminal.switch", "Switch terminal session", a.terminalMenu != nil)
+			switchHint := "Switch terminal session"
+			if fullName != "" && !showsFullName {
+				switchHint = fmt.Sprintf("Terminal %d: %s · switch session", tab.id, fullName)
+			}
+			a.drawButton(x, r.Y, label, "terminal.switch", switchHint, a.terminalMenu != nil)
 		}
 	}
 	if x == r.X+1 {
@@ -1496,7 +1587,7 @@ func (a *App) problems() []item {
 				severity = "info"
 			}
 			items = append(items, item{Label: fmt.Sprintf("%s  %s:%d:%d  %s", severity, rel, d.Range.Start.Line+1, d.Range.Start.Character+1, d.Message), Action: func() {
-				if a.open(path) == nil {
+				if a.openNavigate(path) == nil {
 					a.view().Set(lsp.Offset(a.view().Doc.Buffer, diag.Range.Start), false)
 					a.reveal()
 				}

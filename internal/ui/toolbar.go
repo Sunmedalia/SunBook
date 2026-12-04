@@ -13,7 +13,7 @@ import (
 func (a *App) buttonEnabled(id string) bool {
 	if id == "plugins.previewApply" {
 		p := a.pluginPreview()
-		return p != nil && !p.ApplyWhenReady && (!a.readOnly || p.StaticBuffer != nil)
+		return p != nil && !p.ApplyWhenReady && (!a.isDocumentReadOnly(p.Outcome.doc) || p.StaticBuffer != nil)
 	}
 	if id == "plugins.previewToggle" || id == "plugins.previewClose" || id == "plugins.previewCopy" {
 		return a.pluginPreview() != nil
@@ -25,6 +25,9 @@ func (a *App) buttonEnabled(id string) bool {
 		return false
 	}
 	if a.readOnly && readOnlyBlockedCommand(id) {
+		return false
+	}
+	if a.isPreviewCommandBlocked(id) {
 		return false
 	}
 	switch id {
@@ -330,20 +333,20 @@ func (a *App) drawToolbar() {
 			active, iconOnly, core bool
 		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false, false})
 	}
-	helpLabel := a.actionLabel("app.help", "Help", w < 40)
+	helpLabel := a.actionLabel("app.help", "Help", a.cfg.CompactUI || w < 40)
 	moreLabel := a.actionLabel("app.commands", "More", true)
 	helpX := w - text.Width(helpLabel, 4) - 3
 	moreX := helpX - text.Width(moreLabel, 4) - 3
 	rightX := moreX
 	if a.showFindButton() {
-		findLabel := a.actionLabel("search.find", "Find", false)
+		findLabel := a.actionLabel("search.find", "Find", a.cfg.CompactUI)
 		findX := rightX - text.Width(findLabel, 4) - 3
 		rightX = findX
 		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
 		simX, leftCoreX := x, x
 		for _, action := range actions {
-			compact := w < 100 || action.iconOnly
-			if action.id == "view.split" {
+			compact := a.cfg.CompactUI || w < 100 || action.iconOnly
+			if action.id == "view.split" && !a.cfg.CompactUI {
 				compact = false
 			}
 			label := a.actionLabel(action.id, action.label, compact)
@@ -368,8 +371,8 @@ func (a *App) drawToolbar() {
 	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
 	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)
 	for _, action := range actions {
-		compact := w < 100 || action.iconOnly
-		if action.id == "view.split" {
+		compact := a.cfg.CompactUI || w < 100 || action.iconOnly
+		if action.id == "view.split" && !a.cfg.CompactUI {
 			compact = false
 		}
 		label := a.actionLabel(action.id, action.label, compact)

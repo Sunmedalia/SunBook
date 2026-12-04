@@ -181,7 +181,28 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 	if avail <= 0 {
 		return
 	}
-	segs := fitBreadcrumbSegments(a.breadcrumbSegments(a.views[group]), avail)
+	v := a.views[group]
+	if v != nil && a.isPreviewDoc(v.Doc) && !a.readOnly {
+		const badge = "Read-Only"
+		badgeW := text.Width(badge, 4)
+		if avail-badgeW-2 >= 12 {
+			bx := limit - badgeW
+			badgeStyle := headerBase.Foreground(a.colors.warning)
+			if split && !active {
+				badgeStyle = headerBase.Foreground(a.colors.muted)
+				if a.usesTerminalPalette() {
+					badgeStyle = badgeStyle.Dim(true)
+				}
+			}
+			a.put(bx, r.Y, badgeW, badge, badgeStyle)
+			if !split || active {
+				a.buttons = append(a.buttons, button{rect: rect{bx, r.Y, badgeW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
+			}
+			limit = bx - 2
+			avail = limit - x
+		}
+	}
+	segs := fitBreadcrumbSegments(a.breadcrumbSegments(v), avail)
 	if len(segs) == 0 {
 		return
 	}

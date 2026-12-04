@@ -90,7 +90,7 @@ sunbook --doctor                               # 检查可选依赖、插件隔�
 建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 可配置主题、字体展示、文件图标、按钮/侧栏图标、自动换行与插件设置（窄窗口可通过 `F1 → Preferences: Settings…` 打开），右上角 **Help** 随时查看当前快捷键，`F1` 打开包含全部操作的命令面板。
 
 - **打开文件与文件夹（工作区信任与只读保护）**：点击顶部 **Open** 或按 `Ctrl+O` 打开 **Open File / Folder**，可直接浏览打开文件，或通过导航栏 **Open Folder** 按钮、在选中文件夹上按 `Ctrl+Enter` / `Alt+Enter`（或 `F1 → File: Open Folder…`）切换工作区。打开未信任的新目录时会弹出信任确认，可选 **Trust & Edit** 或 **Open Read-Only**（只读模式禁止编辑/保存/文件增删改/工作区替换、跳过自动 Git 与 LSP 启动、禁止写回插件；状态栏始终优先显示可点击的 `READ-ONLY` 徽标以随时升级信任）。信任会自动覆盖子目录，可通过 `F1 → Workspace: Manage Trusted Folders…` 管理或撤销。
-- **查找文件与实时预览**：点击 Explorer 或按 `Ctrl+P` 模糊查找路径（支持 `file:line:column`）。宽终端（宽度 ≥ 100）下 `Ctrl+P`、`Ctrl+Shift+O`（符号跳转）和 `Shift+F12`（查找引用）自动在右侧展示语法高亮实时预览。单击文件使用斜体预览标签，双击文件/标签或编辑、保存、拖动时自动固定。
+- **查找文件与实时预览**：点击 Explorer 或按 `Ctrl+P` 模糊查找路径（支持 `file:line:column`）。宽终端（宽度 ≥ 100）下 `Ctrl+P`、`Ctrl+Shift+O`（符号跳转）和 `Shift+F12`（查找引用）自动在右侧展示语法高亮实时预览。单击文件以斜体**只读预览**标签打开（防止浏览时误改，状态栏与面包屑显示只读标识），再次单击该文件或点击其标签/只读徽标后转为可编辑的常驻标签；通过回车、`Ctrl+O` / `Ctrl+P` 打开或拖动标签也会直接进入可编辑状态。
 - **新建、重命名、移动/复制与删除**：`Ctrl+N` 紧凑输入框留空回车创建未命名草稿、输入名称创建文件，按 `Tab`（或路径末尾加 `/`）切换创建文件夹；`Ctrl+Shift+N` 或 Explorer 顶部按钮直达 **New Folder**（支持多级目录并自动展开选中）。在 Explorer 选中条目后按 `F2` 重命名（同步更新已打开标签）、`F1 → Explorer: Move / Copy Selected…` 安全移动/复制（`Tab` 切换模式）、`Delete` 或垃圾桶删除（非空目录需确认，保留未保存标签）。
 - **工作区替换、自动配对与会话恢复**：`F1 → Search: Replace in Workspace…` 支持字面与正则批量替换，先预览涉及文件与命中数再原子写入并保护未保存缓冲区。括号/引号自动配对（支持选区包裹、跳过闭合符与成对删除）默认开启，可通过 `F1 → Edit: Toggle Auto-Pairs` 或 `"autoPairs": false` 切换；正常退出保存标签、分屏与光标位置并在下次无显式文件参数启动时自动恢复（`--no-session` 或 `"restoreSession": false` 可关闭）。
 - **自由调整布局**：拖动侧边栏、面板和对比分割线调整尺寸；拖动文件标签排序，拖到编辑区左/右边缘即刻分屏。
@@ -259,12 +259,13 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
   "autoPairs": true,
   "restoreSession": true,
   "mouseCapture": true,
+  "compactUI": true,
   "terminalScrollback": 10000,
   "keybindings": { "f8": "language.format" }
 }
 ```
 
-- **主题、外观与鼠标捕获**：`theme.name` 支持深色 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`，浅色 `github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`，以及 `auto`、`terminal-default`，也可覆盖 `background`、`foreground`、`accent`、`syntax`；`fileIcons` 支持 `auto`/`nerd`/`expressive`/`classic`；`activityIcons` 支持 `auto`/`nerd`/`unicode`/`ascii`；`fontDisplay` 支持 `default`/`editorial`/`crisp`/`minimal`/`contrast`/`reading`；`mouseCapture`（默认 `true`）控制整个 SunBook 程序的鼠标捕获，并通过 `config.json` 与守护进程通知实时同步到所有运行中的 SunBook 实例及重连会话。
+- **主题、外观与鼠标捕获**：`theme.name` 支持深色 `sunbook`、`tokyo-night`、`dracula`、`nord`、`gruvbox-dark`、`catppuccin-mocha`、`one-dark`、`monokai`、`rose-pine`、`solarized-dark`、`github-dark`、`evergarden`，浅色 `github-light`、`catppuccin-latte`、`tokyo-night-day`、`gruvbox-light`、`rose-pine-dawn`、`solarized-light`，以及 `auto`、`terminal-default`，也可覆盖 `background`、`foreground`、`accent`、`syntax`；`fileIcons` 支持 `auto`/`nerd`/`expressive`/`classic`；`activityIcons` 支持 `auto`/`nerd`/`unicode`/`ascii`；`fontDisplay` 支持 `default`/`editorial`/`crisp`/`minimal`/`contrast`/`reading`；`compactUI`（默认 `true`，可在 **Settings → Compact UI** 切换）控制顶栏按钮（如 Split/Find/Help）、面板标签（Problems/Terminal/Bottom）是否仅显示图标，以及自动简略展示过长的终端会话名称；`mouseCapture`（默认 `true`）控制整个 SunBook 程序的鼠标捕获，并通过 `config.json` 与守护进程通知实时同步到所有运行中的 SunBook 实例及重连会话。
 - **快捷键、终端与 Remote-SSH**：快捷键设为空字符串可禁用，组合顺序为 `ctrl+alt+shift+key`，多段快捷键用空格分隔；终端支持 `shell`、`shellArgs`、`terminalScrollback`（`500`–`100000`）；`ssh` 段支持 `binary`、`serverDownload`（`auto`/`local`/`remote`/`off`）、`useControlMaster`、`useGHProxy`、`localServerBinary`、`connectTimeoutSec`、`serverIdleTimeoutSec` 及按主机覆盖配置。
 
 | 可选工具 | 用途 |
