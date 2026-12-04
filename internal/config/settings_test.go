@@ -279,3 +279,28 @@ func TestSaveTrustedFoldersPreservesOtherSettings(t *testing.T) {
 		t.Fatalf("expected cleared TrustedFolders, got %v", loaded.TrustedFolders)
 	}
 }
+
+func TestSaveCompactUIPersistsAndPreservesOtherSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"tabSize":2,"theme":{"name":"nord"},"future":true}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Missing key defaults to true.
+	loaded, err := Load(path)
+	if err != nil || !loaded.CompactUI {
+		t.Fatalf("expected default CompactUI=true, got %+v err=%v", loaded, err)
+	}
+	for _, enabled := range []bool{false, true} {
+		if err := SaveCompactUI(path, enabled); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err = Load(path)
+		if err != nil || loaded.CompactUI != enabled || loaded.TabSize != 2 || loaded.Theme.Name != "nord" {
+			t.Fatalf("CompactUI=%v did not persist or overwrote settings: %+v err=%v", enabled, loaded, err)
+		}
+		raw, _ := os.ReadFile(path)
+		if !strings.Contains(string(raw), `"future": true`) {
+			t.Fatal("unrelated config key was lost")
+		}
+	}
+}

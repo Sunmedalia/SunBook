@@ -200,6 +200,11 @@ Click **Hide** in the panel header to hide it and keep all shells running.
 Click **Right** / **Bottom** to switch dock position, or **Maximize** to expand
 the panel over the editor area and restore it again. Drag the divider to resize
 its width or height.
+By default **Settings → Compact UI** (`"compactUI": true` in `config.json`, or
+**Preferences: Toggle Compact UI** from F1) keeps the top toolbar (New, Open,
+Save, Split, Terminal, Find, Help) and panel header controls (Problems, Terminal,
+Right/Bottom dock) icon-only and abbreviates long terminal session titles (hover
+to see the full title). Turn **Compact UI** off to display full text labels.
 Click **Terminal +** to create an independent shell (or use **Terminal: New
 Terminal in Current File Folder** from F1). Click the session switcher to open
 a dropdown displaying live titles, detected AI agents, working folders, and

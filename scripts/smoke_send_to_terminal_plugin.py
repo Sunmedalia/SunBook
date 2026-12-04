@@ -146,8 +146,16 @@ def main():
             wait(lambda: shown("PTY_AGENT_UP"), "mock agent ready")
 
             # Return focus to editor (F4): Send toolbar button must appear directly beside Find.
+            def find_pos():
+                line = row0()
+                for token in ("Find", "⌕", "\uf002"):
+                    idx = line.find(token)
+                    if idx >= 0:
+                        return idx
+                return -1
+
             os.write(master, b"\x1bOS")  # F4 back to editor
-            wait(lambda: "Send" in row0() and "Find" in row0() and row0().index("Send") < row0().index("Find"),
+            wait(lambda: "Send" in row0() and find_pos() >= 0 and row0().index("Send") < find_pos(),
                  "Send toolbar button beside Find")
 
             # 1. Click Send toolbar button with NO text selected -> delivers @file reference to agent.
@@ -158,7 +166,7 @@ def main():
 
             # 2. Return to editor (F4), select all (Ctrl+A), and click Send -> delivers formatted selection.
             os.write(master, b"\x1bOS")  # F4 back to editor
-            wait(lambda: "Send" in row0() and "Find" in row0(), "Send button visible again")
+            wait(lambda: "Send" in row0() and find_pos() >= 0, "Send button visible again")
             os.write(master, b"\x01")  # Ctrl+A select all
             time.sleep(0.05)
             send_col = row0().index("Send") + 1

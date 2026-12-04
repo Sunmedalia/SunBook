@@ -105,6 +105,23 @@ def main():
         def click(x, y):
             os.write(master, f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
 
+        def find_cell(glyph, row=None, min_x=0):
+            matches = [
+                (x, y)
+                for (y, x), value in screen.cells.items()
+                if value == glyph and (row is None or y == row) and x >= min_x
+            ]
+            if not matches:
+                return None
+            x, y = min(matches, key=lambda pos: (pos[1], pos[0]))
+            return x + 1, y + 1  # 1-based SGR mouse coordinates
+
+        def click_cell(glyph, description, row=None, min_x=0):
+            wait_for(lambda: find_cell(glyph, row=row, min_x=min_x) is not None, description)
+            x, y = find_cell(glyph, row=row, min_x=min_x)
+            click(x, y)
+            return x, y
+
         try:
             wait_for(lambda: has_text(b"SUNBOOK"), "first screen")
             wait_for(lambda: has_text("\ue73c".encode()) and has_text("\ue7a8".encode()),
@@ -128,33 +145,36 @@ def main():
             # F4 focuses the shell. Ctrl+J and Hide must preserve its session.
             clear_output()
             os.write(master, b"\x1bOS")
-            wait_for(lambda: has_text("\uf1f8".encode()), "terminal controls")
+            wait_for(lambda: find_cell("\uf1f8", min_x=32) is not None, "terminal controls")
+            panel_row = find_cell("\uf1f8", min_x=32)[1] - 1
             paste("SUNBOOK_KEEP=retained; printf 'SHELL_%s\\n' READY\n")
             wait_for(lambda: has_text(b"SHELL_READY"), "shell command")
             clear_output()
-            click(63, 18)  # Terminal + creates a separate shell.
+            click_cell("\uf067", "terminal + button", row=panel_row, min_x=32)  # Terminal + creates a separate shell.
+            wait_for(lambda: has_text("2 ·".encode()), "second terminal session active")
             paste("SUNBOOK_SECOND=second; printf 'SECOND_%s\\n' \"${SUNBOOK_KEEP-unset}\"\n")
             wait_for(lambda: has_text(b"SECOND_unset"), "new terminal has independent environment")
             clear_output()
-            click(69, 18)  # Session selector.
+            sel_x, sel_y = click_cell("▾", "terminal session selector", row=panel_row, min_x=32)
             wait_for(lambda: has_text("✓".encode()), "terminal dropdown beneath its button")
-            click(69, 20)  # First session, directly below the selector.
+            click(sel_x, sel_y + 2)  # First session, directly below the selector.
             paste("printf 'FIRST_%s\\n' \"$SUNBOOK_KEEP\"\n")
             wait_for(lambda: has_text(b"FIRST_retained"), "switching restores original shell")
             clear_output()
-            click(69, 18)
+            sel_x, sel_y = click_cell("▾", "terminal session selector", row=panel_row, min_x=32)
             wait_for(lambda: has_text("✓".encode()), "terminal dropdown reopens")
-            click(69, 21)  # Second session.
-            click(104, 18)  # Kill only the second shell, automatically restoring the first.
+            click(sel_x, sel_y + 3)  # Second session.
+            click_cell("\uf1f8", "terminal kill button", row=panel_row, min_x=32)  # Kill only the second shell, automatically restoring the first.
             paste("printf 'SURVIVING_%s\\n' \"$SUNBOOK_KEEP\"\n")
             wait_for(lambda: has_text(b"SURVIVING_retained"), "Kill preserves other terminal sessions")
             clear_output()
-            click(96, 18)  # Right docking control in the bottom panel header
-            wait_for(lambda: has_text("\uf063".encode()), "right dock control")
+            click_cell("\uf061", "right dock button", row=panel_row, min_x=32)  # Right docking control in the bottom panel header
+            wait_for(lambda: find_cell("\uf063", row=1, min_x=32) is not None, "right dock control")
             paste('printf \'DOCK_%s\\n\' "$SUNBOOK_KEEP"\n')
             wait_for(lambda: has_text(b"DOCK_retained"), "right dock preserves shell session")
             clear_output()
-            click(100, 2)  # Bottom docking control in the right panel header
+            click_cell("\uf063", "bottom dock button", row=1, min_x=32)  # Bottom docking control in the right panel header
+            wait_for(lambda: find_cell("\uf061", row=panel_row, min_x=32) is not None, "bottom dock restored")
             paste('printf \'BOTTOM_%s\\n\' "$SUNBOOK_KEEP"\n')
             wait_for(lambda: has_text(b"BOTTOM_retained"), "bottom dock preserves shell session")
             clear_output()
@@ -162,12 +182,12 @@ def main():
             paste('printf \'SESSION_%s\\n\' "$SUNBOOK_KEEP"\n')
             wait_for(lambda: has_text(b"SESSION_retained"), "Ctrl+J preserves shell")
             clear_output()
-            click(107, 18)  # Hide in a 110x32 terminal, default 12-row panel
+            click_cell("\uf00d", "hide panel button", row=panel_row, min_x=32)  # Hide in a 110x32 terminal, default 12-row panel
             os.write(master, b"\x1bOS")
             paste('printf \'HIDDEN_%s\\n\' "$SUNBOOK_KEEP"\n')
             wait_for(lambda: has_text(b"HIDDEN_retained"), "Hide button preserves shell")
             clear_output()
-            click(104, 18)  # Kill, then F4 must create a new session
+            click_cell("\uf1f8", "terminal kill button", row=panel_row, min_x=32)  # Kill, then F4 must create a new session
             os.write(master, b"\x1bOS")
             paste('printf \'KILL_%s\\n\' "${SUNBOOK_KEEP-unset}"\n')
             wait_for(lambda: has_text(b"KILL_unset"), "Kill ends shell session")
@@ -276,7 +296,7 @@ def main():
 
             # Open browses folders; Quick Open reuses the workspace index and jumps.
             clear_output()
-            click(23, 1)  # top Open works regardless of sidebar focus
+            click_cell("\uf07c", "top Open button", row=0)  # top Open works regardless of sidebar focus
             wait_for(lambda: has_text(b"Open File"), "Open browser")
             os.write(master, b"\x0c")  # Ctrl+L: edit the directory path
             paste(str(nested.parent))
@@ -305,7 +325,7 @@ def main():
 
             # Help stays at the top right and closes without editing the file.
             clear_output()
-            click(107, 1)
+            click_cell("\uf059", "top Help button", row=0)
             wait_for(lambda: has_text(b"Keyboard Shortcuts") and has_text(b"ctrl+s"),
                      "Help button shows shortcuts")
             clear_output()
@@ -460,7 +480,7 @@ def main():
                 raise AssertionError("file icons overwrote theme or button icons")
 
             # New uses one optional filename input; blank creates an untitled draft.
-            click(13, 1)
+            click_cell("\uea7f", "top New button", row=0)
             paste("created-from-new.txt")
             os.write(master, b"\r")
             named_path = nested.parent / "created-from-new.txt"
@@ -473,7 +493,7 @@ def main():
                 raise AssertionError("Delete affected a neighboring file")
             click(3, 3)  # Search was active; switch to Explorer.
             click(9, 3)  # Workspace heading resets the creation directory.
-            click(13, 1)
+            click_cell("\uea7f", "top New button", row=0)
             os.write(master, b"\r")  # Empty filename creates an untitled file.
             draft = "toolbar draft\n" + "".join(f"scroll {i}\n" for i in range(80))
             paste(draft)

@@ -474,6 +474,7 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 
 func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) {
 	a, mt := testApp(t)
+	a.cfg.CompactUI = false
 	filePath := filepath.Join(a.root, "demo.go")
 	writeOpenFixture(t, filePath, "package demo\n")
 	if err := a.openFile(filePath, false); err != nil {
