@@ -72,6 +72,7 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.nextDisk.IsZero() && !now.Before(a.nextDisk) {
 		if a.isDetached() {
 			a.nextDisk = now.Add(15 * time.Second)
+			a.syncMouseCaptureFromDisk(false, false)
 			a.pollFiles(false)
 		} else {
 			a.nextDisk = now.Add(2 * time.Second)

@@ -236,7 +236,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.scrollDrag = nil
 	a.fileClick = fileClick{}
 
-	if a.reloadMouseCaptureFromDisk(!a.mouseCaptureSaveFailed) {
+	if a.reloadMouseCaptureFromDisk(true) {
 		a.refreshSettingsMouseCapture()
 	}
 	a.applyMouseCapture()

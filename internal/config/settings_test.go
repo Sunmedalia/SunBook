@@ -296,14 +296,31 @@ func TestLoadMouseCaptureAndDoctor(t *testing.T) {
 		t.Fatalf("empty path: got (%v, %v), want (true, nil)", got, err)
 	}
 
-	// Omitted field or null falls back to default (true).
-	for _, body := range []string{`{}`, `{"tabSize":2}`, `{"mouseCapture":null}`} {
-		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+	// Omitted field, case-insensitive keys, and null semantics must match Load.
+	parityCases := []struct {
+		body string
+		want bool
+	}{
+		{`{}`, true},
+		{`{"tabSize":2}`, true},
+		{`{"mouseCapture":null}`, true},
+		{`{"MouseCapture":false}`, false},
+		{`{"MOUSECAPTURE":false}`, false},
+		{`{"mouseCapture":false,"mouseCapture":null}`, false},
+		{`{"mouseCapture":true,"mouseCapture":null}`, true},
+		{`{"MouseCapture":false,"mouseCapture":true}`, true},
+	}
+	for _, tc := range parityCases {
+		if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
 			t.Fatal(err)
 		}
+		loaded, loadErr := Load(path)
+		if loadErr != nil {
+			t.Fatalf("%s: Load failed: %v", tc.body, loadErr)
+		}
 		got, err = LoadMouseCapture(path)
-		if err != nil || !got {
-			t.Fatalf("%s: got (%v, %v), want (true, nil)", body, got, err)
+		if err != nil || got != tc.want || got != loaded.MouseCapture {
+			t.Fatalf("%s: LoadMouseCapture=(%v, %v), Load=%v, want %v", tc.body, got, err, loaded.MouseCapture, tc.want)
 		}
 	}
 

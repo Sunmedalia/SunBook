@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"io"
 	"os"
 	"time"
 
@@ -54,20 +55,50 @@ func (prev mouseCaptureFileState) sameAs(cur mouseCaptureFileState) bool {
 	return true
 }
 
-func (a *App) initMouseCaptureSync() {
-	if a.cfg.FilePath == "" {
-		return
+func readMouseCaptureFile(resolvedPath string) (enabled bool, state mouseCaptureFileState, stable bool, err error) {
+	f, err := os.Open(resolvedPath)
+	if os.IsNotExist(err) {
+		return config.Default().MouseCapture, mouseCaptureFileState{
+			initialized: true,
+			path:        resolvedPath,
+			exists:      false,
+		}, true, nil
 	}
-	a.recordMouseCaptureFileState()
-}
+	if err != nil {
+		return config.Default().MouseCapture, mouseCaptureFileState{}, false, err
+	}
+	defer f.Close()
 
-func (a *App) recordMouseCaptureFileState() {
-	if a.cfg.FilePath == "" {
-		return
+	beforeInfo, err := f.Stat()
+	if err != nil {
+		return config.Default().MouseCapture, mouseCaptureFileState{}, false, err
 	}
-	if st, err := statMouseCaptureFile(a.cfg.FilePath); err == nil {
-		a.mouseCaptureSync = st
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return config.Default().MouseCapture, mouseCaptureFileState{}, false, err
 	}
+	afterInfo, afterErr := f.Stat()
+	pathInfo, pathErr := os.Stat(resolvedPath)
+
+	state = mouseCaptureFileState{
+		initialized: true,
+		path:        resolvedPath,
+		exists:      true,
+		modTime:     beforeInfo.ModTime(),
+		size:        beforeInfo.Size(),
+		info:        beforeInfo,
+	}
+	// Only cache the stat snapshot if the opened file was not modified or
+	// replaced at the path while we were reading it.
+	stable = afterErr == nil && pathErr == nil &&
+		beforeInfo.Size() == afterInfo.Size() &&
+		beforeInfo.ModTime().Equal(afterInfo.ModTime()) &&
+		os.SameFile(beforeInfo, pathInfo) &&
+		beforeInfo.Size() == pathInfo.Size() &&
+		beforeInfo.ModTime().Equal(pathInfo.ModTime())
+
+	enabled, err = config.ParseMouseCapture(data)
+	return enabled, state, stable, err
 }
 
 func (a *App) isConfigFilePath(path string) bool {
@@ -104,18 +135,37 @@ func (a *App) reloadMouseCaptureFromDisk(force bool) bool {
 	if err != nil {
 		return false
 	}
-	if !force && a.mouseCaptureSync.sameAs(cur) {
+	if a.mouseCaptureSaveFailed {
+		// Preserve the local session override across polls, focus, delayed
+		// reload broadcasts, and daemon reattaches until a new version appears
+		// on disk.
+		if a.mouseCaptureFailedDisk.sameAs(cur) {
+			return false
+		}
+	} else if !force && a.mouseCaptureSync.sameAs(cur) {
 		return false
 	}
-	enabled, err := config.LoadMouseCapture(cur.path)
+	enabled, state, stable, err := readMouseCaptureFile(cur.path)
 	if err != nil {
 		// Keep the current in-memory setting while config.json is malformed or
-		// mid-edit, and record the stat so we retry once it changes again.
-		a.mouseCaptureSync = cur
+		// mid-edit; only advance metadata when the file stayed stable during
+		// the read.
+		if stable {
+			if a.mouseCaptureSaveFailed {
+				a.mouseCaptureFailedDisk = state
+			} else {
+				a.mouseCaptureSync = state
+			}
+		}
 		return false
 	}
-	a.mouseCaptureSync = cur
+	if stable {
+		a.mouseCaptureSync = state
+	} else {
+		a.mouseCaptureSync = mouseCaptureFileState{}
+	}
 	a.mouseCaptureSaveFailed = false
+	a.mouseCaptureFailedDisk = mouseCaptureFileState{}
 	if enabled == a.cfg.MouseCapture {
 		return false
 	}
@@ -190,14 +240,20 @@ func (a *App) toggleMouseCapture() {
 	if a.cfg.FilePath != "" {
 		if err := config.SaveMouseCapture(a.cfg.FilePath, a.cfg.MouseCapture); err != nil {
 			a.mouseCaptureSaveFailed = true
-			if !a.mouseCaptureSync.initialized {
-				a.recordMouseCaptureFileState()
+			if st, statErr := statMouseCaptureFile(a.cfg.FilePath); statErr == nil {
+				a.mouseCaptureFailedDisk = st
+			} else {
+				a.mouseCaptureFailedDisk = mouseCaptureFileState{}
 			}
+			a.mouseCaptureSync = mouseCaptureFileState{}
 			a.notify("Mouse capture " + state + " (could not save: " + err.Error() + ")")
 			return
 		}
 		a.mouseCaptureSaveFailed = false
-		a.recordMouseCaptureFileState()
+		a.mouseCaptureFailedDisk = mouseCaptureFileState{}
+		// Leave sync metadata uninitialized so the next sync verifies disk by
+		// reading instead of blind-statting a concurrent sibling write.
+		a.mouseCaptureSync = mouseCaptureFileState{}
 		a.notifyConfigChanged()
 	}
 	a.notify("Mouse capture " + state)

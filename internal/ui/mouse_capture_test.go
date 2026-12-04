@@ -271,7 +271,7 @@ func TestMouseCaptureSyncsFromExternalConfigAndScheduledPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.cfg.FilePath = cfgPath
-	a.initMouseCaptureSync()
+	a.reloadMouseCaptureFromDisk(false)
 	rec := &mouseRecordingScreen{Screen: a.screen}
 	a.screen = rec
 
@@ -324,7 +324,7 @@ func TestMouseCaptureSyncsWhenSavingConfigFileInEditorAndNotifiesSiblings(t *tes
 		t.Fatal(err)
 	}
 	a.cfg.FilePath = cfgPath
-	a.initMouseCaptureSync()
+	a.reloadMouseCaptureFromDisk(false)
 	rec := &mouseRecordingScreen{Screen: a.screen}
 	a.screen = rec
 
@@ -436,5 +436,261 @@ func TestMouseCaptureReloadsOnDaemonAttachAndPreservesFailedSaveOverride(t *test
 	a.attachClient(AttachEvent{Screen: rec3})
 	if a.cfg.MouseCapture || rec3.disabled != 1 || rec3.enabled != 0 {
 		t.Fatalf("reattach after valid disk update did not sync: capture=%v enabled=%d disabled=%d", a.cfg.MouseCapture, rec3.enabled, rec3.disabled)
+	}
+}
+
+func TestMouseCaptureStartupAndPostSaveConcurrentWritesAreNotSkipped(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil || !cfg.MouseCapture {
+		t.Fatalf("initial config.Load failed: capture=%v err=%v", cfg.MouseCapture, err)
+	}
+
+	// Simulate another instance disabling mouseCapture after config.Load and
+	// before ui.New initializes.
+	if err := config.SaveMouseCapture(cfgPath, false); err != nil {
+		t.Fatal(err)
+	}
+	mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+	sc, err := tcell.NewTerminfoScreenFromTty(mt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.Fini)
+	rec := &mouseRecordingScreen{Screen: sc}
+	a, err := New(rec, cfg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Next poll must read the file rather than skipping it as already synced.
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+	if a.cfg.MouseCapture || rec.disabled != 1 {
+		t.Fatalf("startup race between config.Load and ui.New was missed: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
+	}
+
+	// After a successful local save, if another instance writes concurrently,
+	// the next sync must still read disk and converge instead of blind-caching.
+	a.toggleMouseCapture() // saves true
+	if !a.cfg.MouseCapture {
+		t.Fatal("toggle did not turn mouse capture on")
+	}
+	if err := config.SaveMouseCapture(cfgPath, false); err != nil {
+		t.Fatal(err)
+	}
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+	if a.cfg.MouseCapture || rec.disabled != 2 {
+		t.Fatalf("post-save concurrent write was skipped: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
+	}
+}
+
+func TestMouseCaptureDelayedReloadPreservesFailedSaveInReadOnlyDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permission checks")
+	}
+	root := t.TempDir()
+	cfgDir := filepath.Join(t.TempDir(), "readonly-cfg")
+	if err := os.MkdirAll(cfgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0700) })
+
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachCh := make(chan AttachEvent, 2)
+	reloadCh := make(chan struct{}, 1)
+	shutdownCh := make(chan struct{})
+	host := &DaemonHost{
+		SelfID:         "d-ro",
+		AttachCh:       attachCh,
+		ReloadConfigCh: reloadCh,
+		ShutdownCh:     shutdownCh,
+	}
+	a, err := NewDaemon(cfg, root, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = a.Run()
+	}()
+	t.Cleanup(func() {
+		close(shutdownCh)
+		select {
+		case <-runDone:
+		case <-time.After(3 * time.Second):
+			t.Error("daemon Run did not exit")
+		}
+	})
+
+	newRecScreen := func() *mouseRecordingScreen {
+		t.Helper()
+		mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+		sc, err := tcell.NewTerminfoScreenFromTty(mt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.Init(); err != nil {
+			t.Fatal(err)
+		}
+		return &mouseRecordingScreen{Screen: sc}
+	}
+
+	onUI := func(fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		a.post(func() {
+			defer close(done)
+			fn()
+		})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for UI loop")
+		}
+	}
+
+	waitEmpty := func(name string, length func() int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if length() == 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s to be consumed", name)
+	}
+
+	rec := newRecScreen()
+	attachCh <- AttachEvent{Screen: rec}
+	waitEmpty("attachCh (rec)", func() int { return len(attachCh) })
+	onUI(func() {}) // ensure attachClient finished
+
+	// Lock the config directory so saving fails while config.json remains valid JSON.
+	if err := os.Chmod(cfgDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	var capture, saveFailed bool
+	var enabledBefore, enabledAfter, disabledAfter int
+	onUI(func() {
+		a.toggleMouseCapture()
+		capture = a.cfg.MouseCapture
+		saveFailed = a.mouseCaptureSaveFailed
+		enabledBefore = rec.enabled
+		disabledAfter = rec.disabled
+	})
+	if capture || !saveFailed || disabledAfter != 1 {
+		t.Fatalf("expected failed-save local toggle off: capture=%v saveFailed=%v disabled=%d", capture, saveFailed, disabledAfter)
+	}
+
+	// Deliver a delayed reload broadcast through App.Run's event loop, run a
+	// scheduled poll, and reattach a new screen while disk still holds V1.
+	reloadCh <- struct{}{}
+	waitEmpty("reloadCh (stale)", func() int { return len(reloadCh) })
+	onUI(func() {
+		a.nextDisk = time.Now().Add(-time.Second)
+		a.runScheduled(time.Now())
+		capture = a.cfg.MouseCapture
+		saveFailed = a.mouseCaptureSaveFailed
+		enabledAfter = rec.enabled
+	})
+	if capture || !saveFailed || enabledAfter != enabledBefore {
+		t.Fatalf("delayed reload or poll undid failed-save override: capture=%v saveFailed=%v enabled=%d->%d", capture, saveFailed, enabledBefore, enabledAfter)
+	}
+
+	rec2 := newRecScreen()
+	attachCh <- AttachEvent{Screen: rec2}
+	waitEmpty("attachCh (rec2)", func() int { return len(attachCh) })
+	var rec2Enabled, rec2Disabled int
+	onUI(func() {
+		capture = a.cfg.MouseCapture
+		saveFailed = a.mouseCaptureSaveFailed
+		rec2Enabled = rec2.enabled
+		rec2Disabled = rec2.disabled
+	})
+	if capture || !saveFailed || rec2Enabled != 0 || rec2Disabled != 1 {
+		t.Fatalf("reattach undid failed-save override: capture=%v saveFailed=%v enabled=%d disabled=%d", capture, saveFailed, rec2Enabled, rec2Disabled)
+	}
+
+	// Once directory is writable and a new version is written to disk, a reload
+	// applies the new version and clears the failure flag.
+	if err := os.Chmod(cfgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveMouseCapture(cfgPath, true); err != nil {
+		t.Fatal(err)
+	}
+	reloadCh <- struct{}{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		onUI(func() {
+			capture = a.cfg.MouseCapture
+			saveFailed = a.mouseCaptureSaveFailed
+			rec2Enabled = rec2.enabled
+		})
+		if capture && !saveFailed && rec2Enabled == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !capture || saveFailed || rec2Enabled != 1 {
+		t.Fatalf("new disk version after failed save did not sync via reloadCh: capture=%v saveFailed=%v enabled=%d", capture, saveFailed, rec2Enabled)
+	}
+}
+
+func TestMouseCaptureDetachedDaemonSyncsOnScheduledPollWithoutBroadcast(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewDaemon(cfg, dir, &DaemonHost{SelfID: "d-detached"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	if !a.isDetached() || !a.cfg.MouseCapture {
+		t.Fatalf("expected detached daemon starting with mouseCapture=true, detached=%v capture=%v", a.isDetached(), a.cfg.MouseCapture)
+	}
+	// Prime initial disk state while detached, then edit config.json externally
+	// with no client attached and no reload broadcast.
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture": false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+
+	if a.cfg.MouseCapture {
+		t.Fatal("detached daemon did not sync external config.json edit during scheduled poll")
+	}
+	if a.message != "" {
+		t.Fatalf("detached daemon should not queue a stale UI notification, got %q", a.message)
 	}
 }

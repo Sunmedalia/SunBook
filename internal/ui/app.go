@@ -351,6 +351,7 @@ type App struct {
 	configChangeNotifier                  func(context.Context)
 	mouseCaptureSync                      mouseCaptureFileState
 	mouseCaptureSaveFailed                bool
+	mouseCaptureFailedDisk                mouseCaptureFileState
 	treeRevealPath                        string
 	inPaste                               bool
 	pasteBuf                              strings.Builder
@@ -411,7 +412,6 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
-	a.initMouseCaptureSync()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
 	if file != "" {
@@ -468,6 +468,7 @@ func (a *App) showError(err error) {
 }
 func (a *App) Run() error {
 	defer a.Close()
+	a.reloadMouseCaptureFromDisk(false)
 	a.applyMouseCapture()
 	a.screen.EnablePaste()
 	a.screen.EnableFocus()
@@ -961,6 +962,8 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	if a.isConfigFilePath(d.Path) {
+		a.mouseCaptureSaveFailed = false
+		a.mouseCaptureFailedDisk = mouseCaptureFileState{}
 		a.syncMouseCaptureFromDisk(true, true)
 		a.notifyConfigChanged()
 	}

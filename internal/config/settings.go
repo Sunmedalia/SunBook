@@ -127,6 +127,29 @@ func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
 }
 
+// ParseMouseCapture reads only the mouseCapture setting from raw config.json
+// bytes, matching Load's case-insensitive key matching and null semantics while
+// rejecting non-object top-level JSON values.
+func ParseMouseCapture(data []byte) (bool, error) {
+	defaultVal := Default().MouseCapture
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return defaultVal, fmt.Errorf("config: %w", err)
+	}
+	if raw == nil {
+		return defaultVal, fmt.Errorf("config: expected JSON object")
+	}
+	partial := struct {
+		MouseCapture bool `json:"mouseCapture"`
+	}{
+		MouseCapture: defaultVal,
+	}
+	if err := json.Unmarshal(data, &partial); err != nil {
+		return defaultVal, fmt.Errorf("config: %w", err)
+	}
+	return partial.MouseCapture, nil
+}
+
 // LoadMouseCapture reads only the mouseCapture setting from path, falling back
 // to Default().MouseCapture when the file or field is absent. Invalid JSON or
 // non-boolean values return an error so callers can keep their current state
@@ -143,25 +166,7 @@ func LoadMouseCapture(path string) (bool, error) {
 	if err != nil {
 		return defaultVal, err
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return defaultVal, fmt.Errorf("config: %w", err)
-	}
-	if raw == nil {
-		return defaultVal, fmt.Errorf("config: expected JSON object")
-	}
-	field, ok := raw["mouseCapture"]
-	if !ok {
-		return defaultVal, nil
-	}
-	var enabled *bool
-	if err := json.Unmarshal(field, &enabled); err != nil {
-		return defaultVal, fmt.Errorf("config: mouseCapture: %w", err)
-	}
-	if enabled == nil {
-		return defaultVal, nil
-	}
-	return *enabled, nil
+	return ParseMouseCapture(data)
 }
 
 func SaveTrustedFolders(path string, folders []string) error {
