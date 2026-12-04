@@ -368,11 +368,11 @@ type termSelectDragState struct {
 }
 
 func (a *App) clearTerminalMouseDrag() {
-	if a.termMouseDrag.buttons != 0 {
-		// Suppress any still-held buttons from a cancelled/switched drag until
-		// the host physically releases them so moving into another session never
-		// synthesizes a bogus press.
-		a.termMouseSuppressed |= a.termMouseDrag.buttons & termMouseBtnMask
+	if held := a.termMouseDrag.buttons & a.lastButtons & termMouseBtnMask; held != 0 {
+		// Suppress only buttons that the host still reports as physically held
+		// until their release, so a mouse-up that discovers a cancelled drag
+		// never masks the next fresh press.
+		a.termMouseSuppressed |= held
 	}
 	if a.drag == "termMouse" {
 		a.drag = ""

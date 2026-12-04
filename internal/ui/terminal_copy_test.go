@@ -2,14 +2,145 @@ package ui
 
 import (
 	"encoding/base64"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
+
+type recordingTermBackend struct {
+	mu      sync.Mutex
+	written []byte
+	notify  chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newRecordingTermBackend() *recordingTermBackend {
+	return &recordingTermBackend{
+		notify: make(chan struct{}, 1),
+		closed: make(chan struct{}),
+	}
+}
+
+func (b *recordingTermBackend) Read(p []byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *recordingTermBackend) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	b.written = append(b.written, p...)
+	b.mu.Unlock()
+	select {
+	case b.notify <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
+
+func (b *recordingTermBackend) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func (b *recordingTermBackend) Resize(w, h int) error { return nil }
+func (b *recordingTermBackend) Wait() error           { <-b.closed; return nil }
+func (b *recordingTermBackend) Inspect(string) (terminal.Inspection, bool) {
+	return terminal.Inspection{}, false
+}
+
+func (b *recordingTermBackend) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.written)
+}
+
+func (b *recordingTermBackend) waitFor(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		if strings.Contains(b.String(), want) {
+			return
+		}
+		select {
+		case <-b.notify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for backend bytes %q; got %q", want, b.String())
+		}
+	}
+}
+
+const vtDSRFence = "\x1b[?0n"
+
+// flushVT injects a DSR status query (\x1b[5n) into the session's VT and waits
+// for the \x1b[?0n reply on the backend. Because VT replies and mouse reports
+// share the same single VT-copy goroutine in FIFO order, returning from flushVT
+// guarantees every prior Mouse() report has already been written to the backend.
+// The returned string excludes the synthetic fence sequences.
+func (b *recordingTermBackend) flushVT(t *testing.T, s *terminal.Session) string {
+	t.Helper()
+	before := strings.Count(b.String(), vtDSRFence)
+	s.Feed([]byte("\x1b[5n"))
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		got := b.String()
+		if strings.Count(got, vtDSRFence) > before {
+			return strings.ReplaceAll(got, vtDSRFence, "")
+		}
+		select {
+		case <-b.notify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for VT DSR fence; got %q", b.String())
+		}
+	}
+}
+
+func attachRecordingBackend(t *testing.T, a *App, tab *terminalTab) *recordingTermBackend {
+	t.Helper()
+	old := tab.session
+	w, h := 80, 12
+	if old != nil {
+		if old.Width > 0 {
+			w = old.Width
+		}
+		if old.Height > 0 {
+			h = old.Height
+		}
+	}
+	rec := newRecordingTermBackend()
+	sess, err := terminal.StartBackendWithOptions(rec, terminal.StartOptions{
+		Width:  w,
+		Height: h,
+		OnClipboard: func(copied string) {
+			if !tab.closed && copied != "" {
+				a.copyTerminalText(copied)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartBackendWithOptions: %v", err)
+	}
+	if a.termFocusedSession == old {
+		a.termFocusedSession = sess
+	}
+	tab.session = sess
+	if a.terminalActive == tab {
+		a.term = sess
+	}
+	if old != nil {
+		old.Close()
+	}
+	return rec
+}
 
 func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) {
 	a, _ := testApp(t)
@@ -139,12 +270,8 @@ func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *te
 	a.cfg.Shell = "/bin/sh"
 	a.showTerminal()
 	a.draw()
+	rec := attachRecordingBackend(t, a, a.terminalActive)
 
-	// Capture 11 bytes: one WheelUp SGR sequence "\x1b[<64;3;2M" (10 bytes) followed immediately
-	// by sentinel 'Z' (0x5a). Any stray right-click release from exiting Select Mode would appear
-	// before 'Z' and fail the check.
-	a.term.Paste("stty raw -echo; printf 'SW_%s\\n' RDY; dd bs=1 count=11 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), "SW_RDY") })
 	a.feedTerminalTab(a.terminalActive, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[Hselect_me_word\r\n"))
 	a.draw()
 
@@ -176,13 +303,12 @@ func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *te
 		t.Fatalf("right-click copied %q, want %q", a.clipboard.Text, "select_me_word")
 	}
 
-	// Now send sentinel 'Z' to live terminal; od prints the hex onto the active AltScreen.
-	a.key(tcell.NewEventKey(tcell.KeyRune, "Z", 0))
-	waitUpdates(t, a, func() bool {
-		out := strings.Join(strings.Fields(a.term.VT.String()), " ")
-		// "\x1b[<64;3;2M" + "Z" = 1b 5b 3c 36 34 3b 33 3b 32 4d 5a
-		return strings.Contains(out, "1b 5b 3c 36 34 3b 33 3b 32 4d 5a")
-	})
+	// Flush the VT output pipe: only the WheelUp report must appear (no stray right-click release).
+	got := rec.flushVT(t, a.term)
+	want := "\x1b[<64;3;2M"
+	if got != want {
+		t.Fatalf("backend bytes = %q, want %q", got, want)
+	}
 }
 
 func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
@@ -324,11 +450,7 @@ func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 	a.cfg.Shell = "/bin/sh"
 	a.showTerminal()
 	a.draw()
-
-	// Capture 3 SGR mouse events (press + clamped drag + release) in raw hex.
-	// "\x1b[<0;3;2M" (9 bytes) + "\x1b[<32;1;1M" (10 bytes) + "\x1b[<0;1;1m" (9 bytes) = 28 bytes.
-	a.term.Paste("stty raw -echo; printf 'DRAG_%s\\n' RDY; dd bs=1 count=28 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), "DRAG_RDY") })
+	rec := attachRecordingBackend(t, a, a.terminalActive)
 	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 
 	r := a.panelRect
@@ -345,15 +467,11 @@ func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 		t.Fatalf("release outside panel did not end termMouse drag: drag=%q btns=%v", a.drag, a.termMouseDrag.buttons)
 	}
 
-	waitUpdates(t, a, func() bool {
-		out := strings.Join(strings.Fields(a.term.VT.String()), " ")
-		// \x1b[<0;3;2M = 1b 5b 3c 30 3b 33 3b 32 4d
-		// \x1b[<32;1;1M = 1b 5b 3c 33 32 3b 31 3b 31 4d
-		// \x1b[<0;1;1m = 1b 5b 3c 30 3b 31 3b 31 6d
-		return strings.Contains(out, "1b 5b 3c 30 3b 33 3b 32 4d") &&
-			strings.Contains(out, "1b 5b 3c 33 32 3b 31 3b 31 4d") &&
-			strings.Contains(out, "1b 5b 3c 30 3b 31 3b 31 6d")
-	})
+	got := rec.flushVT(t, a.term)
+	want := "\x1b[<0;3;2M\x1b[<32;1;1M\x1b[<0;1;1m"
+	if got != want {
+		t.Fatalf("backend bytes = %q, want %q", got, want)
+	}
 }
 
 func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
@@ -361,27 +479,19 @@ func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
 	a.cfg.Shell = "/bin/sh"
 	a.showTerminal()
 	a.draw()
-
-	// "\x1b[<64;3;2M" (10 bytes) + "\x1b[<35;4;2M" (10 bytes) = 20 bytes.
-	a.term.Paste("stty raw -echo; printf 'WHL_%s\\n' RDY; dd bs=1 count=20 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), "WHL_RDY") })
+	rec := attachRecordingBackend(t, a, a.terminalActive)
 	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 
 	r := a.panelRect
 	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.WheelUp, 0))
 	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, 0, 0))
 
-	waitUpdates(t, a, func() bool {
-		out := strings.Join(strings.Fields(a.term.VT.String()), " ")
-		// WheelUp: \x1b[<64;3;2M = 1b 5b 3c 36 34 3b 33 3b 32 4d
-		// Hover:   \x1b[<35;4;2M = 1b 5b 3c 33 35 3b 34 3b 32 4d
-		// Must NOT emit bogus click \x1b[<3;4;2M (1b 5b 3c 33 3b 34 3b 32 4d).
-		if strings.Contains(out, "1b 5b 3c 33 3b 34 3b 32 4d") {
-			t.Fatalf("bogus MouseClickEvent(MouseNone) emitted after wheel scroll: %s", out)
-		}
-		return strings.Contains(out, "1b 5b 3c 36 34 3b 33 3b 32 4d") &&
-			strings.Contains(out, "1b 5b 3c 33 35 3b 34 3b 32 4d")
-	})
+	got := rec.flushVT(t, a.term)
+	// WheelUp + Hover motion; must NOT emit bogus click \x1b[<3;4;2M.
+	want := "\x1b[<64;3;2M\x1b[<35;4;2M"
+	if got != want {
+		t.Fatalf("backend bytes = %q, want %q", got, want)
+	}
 }
 
 func TestTerminalOSC52CopyEnablesPasteButtonAndSyncsClipboard(t *testing.T) {
@@ -558,12 +668,7 @@ func TestTerminalEnterSelectModeCompletesActiveChildMouseDrag(t *testing.T) {
 	a.cfg.Shell = "/bin/sh"
 	a.showTerminal()
 	a.draw()
-
-	// Expect press "\x1b[<0;3;2M" (9 bytes) + drag "\x1b[<32;5;2M" (10 bytes) +
-	// release "\x1b[<0;5;2m" (9 bytes) + sentinel "Z" (1 byte) = 29 bytes.
-	// Physical mouse-up after entering Select Mode must not send a duplicate release.
-	a.term.Paste("stty raw -echo; printf 'MODE_%s\\n' RDY; dd bs=1 count=29 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(a.term.VT.String(), "MODE_RDY") })
+	rec := attachRecordingBackend(t, a, a.terminalActive)
 	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
 
 	r := a.panelRect
@@ -590,18 +695,11 @@ func TestTerminalEnterSelectModeCompletesActiveChildMouseDrag(t *testing.T) {
 		t.Fatalf("physical mouse-up after entering Select Mode mutated state: select=%v selActive=%v", a.activeTerminalSelectMode(), a.terminalActive.selection.Active)
 	}
 
-	// Exit Select Mode and send sentinel 'Z' so od flushes exact captured byte sequence.
-	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
-	a.key(tcell.NewEventKey(tcell.KeyRune, "Z", 0))
-
-	waitUpdates(t, a, func() bool {
-		out := strings.Join(strings.Fields(a.term.VT.String()), " ")
-		// "\x1b[<0;3;2M"  = 1b 5b 3c 30 3b 33 3b 32 4d
-		// "\x1b[<32;5;2M" = 1b 5b 3c 33 32 3b 35 3b 32 4d
-		// "\x1b[<0;5;2m"  = 1b 5b 3c 30 3b 35 3b 32 6d
-		// "Z"             = 5a
-		return strings.Contains(out, "1b 5b 3c 30 3b 33 3b 32 4d 1b 5b 3c 33 32 3b 35 3b 32 4d 1b 5b 3c 30 3b 35 3b 32 6d 5a")
-	})
+	got := rec.flushVT(t, a.term)
+	want := "\x1b[<0;3;2M\x1b[<32;5;2M\x1b[<0;5;2m"
+	if got != want {
+		t.Fatalf("backend bytes = %q, want %q", got, want)
+	}
 }
 
 func TestTerminalSplitPanesChildMouseDragAndReleaseTargetOriginatingPane(t *testing.T) {
@@ -628,14 +726,8 @@ func TestTerminalSplitPanesChildMouseDragAndReleaseTargetOriginatingPane(t *test
 		t.Fatalf("expected two distinct active terminal sessions in split panes")
 	}
 
-	// Capture 1 sentinel byte in pane1 (must receive ZERO mouse bytes before 'X')
-	// and 28 bytes (press + clamped drag + release) in pane2.
-	tab1.session.Paste("stty raw -echo; printf 'P1_%s\\n' RDY; dd bs=1 count=1 2>/dev/null | od -An -tx1; stty sane\n")
-	tab2.session.Paste("stty raw -echo; printf 'P2_%s\\n' RDY; dd bs=1 count=28 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool {
-		return strings.Contains(tab1.session.VT.String(), "P1_RDY") &&
-			strings.Contains(tab2.session.VT.String(), "P2_RDY")
-	})
+	rec1 := attachRecordingBackend(t, a, tab1)
+	rec2 := attachRecordingBackend(t, a, tab2)
 	tab1.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 	tab2.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 
@@ -657,17 +749,13 @@ func TestTerminalSplitPanesChildMouseDragAndReleaseTargetOriginatingPane(t *test
 		t.Fatalf("release over pane1 did not finish pane2 drag: drag=%q state=%+v", a.drag, a.termMouseDrag)
 	}
 
-	// Send sentinel 'X' (0x58) to pane1 to confirm no mouse bytes leaked into pane1.
-	a.setActivePane(pane1)
-	a.key(tcell.NewEventKey(tcell.KeyRune, "X", 0))
-
-	waitUpdates(t, a, func() bool {
-		out1 := strings.Join(strings.Fields(tab1.session.VT.String()), " ")
-		out2 := strings.Join(strings.Fields(tab2.session.VT.String()), " ")
-		// pane2 press (3,2), clamped drag (1,2), clamped release (1,2).
-		want2 := "1b 5b 3c 30 3b 33 3b 32 4d 1b 5b 3c 33 32 3b 31 3b 32 4d 1b 5b 3c 30 3b 31 3b 32 6d"
-		return strings.Contains(out1, "58") && !strings.Contains(out1, "1b") && strings.Contains(out2, want2)
-	})
+	if got1 := rec1.flushVT(t, tab1.session); got1 != "" {
+		t.Fatalf("pane1 unexpectedly received mouse bytes: %q", got1)
+	}
+	want2 := "\x1b[<0;3;2M\x1b[<32;1;2M\x1b[<0;1;2m"
+	if got2 := rec2.flushVT(t, tab2.session); got2 != want2 {
+		t.Fatalf("pane2 bytes = %q, want %q", got2, want2)
+	}
 }
 
 func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *testing.T) {
@@ -780,16 +868,8 @@ func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.
 		t.Fatalf("expected two distinct sessions in the same pane")
 	}
 
-	// tab1 captures press (9 bytes) + release (9 bytes) = 18 bytes.
-	// tab2 captures sentinel 'Z' (1 byte) + subsequent fresh press (9 bytes) + release (9 bytes) = 19 bytes.
-	// Any bogus press/drag/release delivered to tab2 while Left stays held after switching
-	// sessions will appear before 'Z' (0x5a) and fail the check.
-	tab1.session.Paste("stty raw -echo; printf 'S1_%s\\n' RDY; dd bs=1 count=18 2>/dev/null | od -An -tx1; stty sane\n")
-	tab2.session.Paste("stty raw -echo; printf 'S2_%s\\n' RDY; dd bs=1 count=19 2>/dev/null | od -An -tx1; stty sane\n")
-	waitUpdates(t, a, func() bool {
-		return strings.Contains(tab1.session.VT.String(), "S1_RDY") &&
-			strings.Contains(tab2.session.VT.String(), "S2_RDY")
-	})
+	rec1 := attachRecordingBackend(t, a, tab1)
+	rec2 := attachRecordingBackend(t, a, tab2)
 	tab1.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 	tab2.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
 
@@ -823,18 +903,75 @@ func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.
 		t.Fatalf("physical Left release did not clear suppression: %v", a.termMouseSuppressed)
 	}
 
-	// Send sentinel 'Z', then verify a fresh physical click + release works normally in tab2.
-	a.key(tcell.NewEventKey(tcell.KeyRune, "Z", 0))
+	// Flush both VT pipes BEFORE issuing a fresh click: proves tab1 received exactly press+release
+	// and tab2 received ZERO mouse bytes while Left remained held and released.
+	if got1 := rec1.flushVT(t, tab1.session); got1 != "\x1b[<0;3;2M\x1b[<0;3;2m" {
+		t.Fatalf("tab1 bytes = %q, want press+release", got1)
+	}
+	if got2 := rec2.flushVT(t, tab2.session); got2 != "" {
+		t.Fatalf("tab2 received unexpected bytes before fresh click: %q", got2)
+	}
+
+	// Now verify a subsequent fresh physical click + release works normally in tab2.
 	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, tcell.ButtonPrimary, 0))
 	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, 0, 0))
+	want2 := "\x1b[<0;4;2M\x1b[<0;4;2m"
+	if got2 := rec2.flushVT(t, tab2.session); got2 != want2 {
+		t.Fatalf("tab2 bytes after fresh click = %q, want %q", got2, want2)
+	}
+}
 
-	waitUpdates(t, a, func() bool {
-		out1 := strings.Join(strings.Fields(tab1.session.VT.String()), " ")
-		out2 := strings.Join(strings.Fields(tab2.session.VT.String()), " ")
-		// tab1: press (3,2) + release (3,2).
-		want1 := "1b 5b 3c 30 3b 33 3b 32 4d 1b 5b 3c 30 3b 33 3b 32 6d"
-		// tab2: 'Z' (5a) first, then fresh press (4,2) + release (4,2).
-		want2 := "5a 1b 5b 3c 30 3b 34 3b 32 4d 1b 5b 3c 30 3b 34 3b 32 6d"
-		return strings.Contains(out1, want1) && strings.Contains(out2, want2)
-	})
+func TestTerminalMouseUpDiscoveringCancelledCaptureDoesNotMaskNextClick(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+	rec := attachRecordingBackend(t, a, a.terminalActive)
+	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
+
+	r := a.panelRect
+	// Press Left with mouse reporting on.
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonPrimary, 0))
+	if a.drag != "termMouse" || a.termMouseDrag.buttons != tcell.ButtonPrimary {
+		t.Fatalf("expected active termMouse drag, got drag=%q state=%+v", a.drag, a.termMouseDrag)
+	}
+
+	// Child turns DEC mouse reporting off, then host delivers mouse-up without moving.
+	a.term.Feed([]byte("\x1b[?1000l\x1b[?1002l\x1b[?1006l"))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, 0, 0))
+	if a.drag != "" || a.termMouseDrag.buttons != 0 || a.termMouseSuppressed != 0 {
+		t.Fatalf("mouse-up discovering cancelled capture left stale state: drag=%q state=%+v suppressed=%v", a.drag, a.termMouseDrag, a.termMouseSuppressed)
+	}
+
+	// Child turns mouse reporting back on; next fresh Left click without intervening move must succeed.
+	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonPrimary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, 0, 0))
+
+	want := "\x1b[<0;3;2M\x1b[<0;3;2M\x1b[<0;3;2m"
+	if got := rec.flushVT(t, a.term); got != want {
+		t.Fatalf("backend bytes = %q, want %q", got, want)
+	}
+
+	// Chorded case: hold Left+Right, disable reporting, release ONLY Left (Right still held).
+	// Left must not be suppressed, while Right must remain suppressed until its physical release.
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonPrimary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonPrimary|tcell.ButtonSecondary, 0))
+	a.term.Feed([]byte("\x1b[?1000l\x1b[?1002l\x1b[?1006l"))
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonSecondary, 0))
+	if a.termMouseSuppressed != tcell.ButtonSecondary {
+		t.Fatalf("chorded partial release suppressed = %v, want %v", a.termMouseSuppressed, tcell.ButtonSecondary)
+	}
+	a.term.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
+	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, tcell.ButtonPrimary|tcell.ButtonSecondary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, 0, 0))
+	if a.termMouseSuppressed != 0 {
+		t.Fatalf("final release did not clear suppression: %v", a.termMouseSuppressed)
+	}
+	// After the first flush: Left press (3,2), Right press (3,2), [reporting off],
+	// then fresh Left press (4,2) + Left release (4,2) with no bogus Right press/release.
+	wantChord := want + "\x1b[<0;3;2M\x1b[<2;3;2M\x1b[<0;4;2M\x1b[<0;4;2m"
+	if got := rec.flushVT(t, a.term); got != wantChord {
+		t.Fatalf("chorded backend bytes = %q, want %q", got, wantChord)
+	}
 }
