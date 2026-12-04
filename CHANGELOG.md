@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3
+
+- **内置终端 `Alt` 组合键与 `Alt+Enter` 换行修复**：新增输入流规范化包装器 `InputTty` 并接入独立模式与后台守护进程模式，正确保留传统 `ESC` 前缀发送的 `Alt+Enter`、`Alt+Tab`（保留 `TERM=linux` 兼容）与 `Alt+\`（含跨 TTY `Read` 拆分场景），无论终端快捷键处于 `Keys` 还是 `Keys Off` 状态均可稳定送达 Shell 与启用 Kitty 键盘协议的子应用（如 Claude Code、Codex），且不增加单独按 `Esc` 的延迟。
+- **终端输入状态机与按键协议边界修复**：同步 `tcell/v3` 的 1 秒不完整控制序列超时、跨 `Read` UTF-8 解码与 ISO 2022 C1 控制字符（含 C1 括号粘贴起止标记 `\xC2\x9B200~` / `\xC2\x9B201~`）处理；修复 `Enter`/`Tab`/`Backspace` 的 `Alt` 组合回退编码与 `Alt+Shift+<letter>` 大小写一致性；支持响应 XTerm `CSI ? 4 m`（`modifyOtherKeys`）查询；修正 Win32 输入模式下 `Alt+<letter>` 解析并忽略单独修饰键。
+
 ## 0.5.2
 
 - **Mouse Capture 全程序实时同步**：切换 **Settings → Mouse Capture** / `Alt+M` 或直接编辑 `config.json` 后，立即同步至所有运行中的 SunBook 窗口与同配置后台守护进程（含后台定时轮询与重连加载），`sunbook --doctor` 新增鼠标捕获状态输出，并自动清理配置中的大小写别名。
