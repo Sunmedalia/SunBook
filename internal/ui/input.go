@@ -103,6 +103,11 @@ func (a *App) key(e *tcell.EventKey) {
 	} else if a.matchTerminalToggleShortcut(name) {
 		return
 	}
+	if a.focus == "terminal" && a.activeTerminalSelectMode() {
+		if a.handleTerminalSelectKey(e, name) {
+			return
+		}
+	}
 	if a.focus == "terminal" && a.activeTerminalShortcutsDisabled() {
 		a.handleTerminalKey(e, name)
 		return
@@ -598,9 +603,9 @@ func terminalKeyCtrlL() uv.Key {
 func isTerminalAllowedBinding(id string) bool {
 	switch id {
 	case "terminal.find", "terminal.new", "terminal.newInFileDir", "terminal.next", "terminal.previous",
-		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.paste",
-		"terminal.scrollToBottom", "terminal.toggleShortcuts", "terminal.splitRight", "terminal.splitDown",
-		"view.panelMaximize", "view.paneMaximize":
+		"terminal.clear", "terminal.rename", "terminal.restart", "terminal.copy", "terminal.copyScreen",
+		"terminal.selectMode", "terminal.paste", "terminal.scrollToBottom", "terminal.toggleShortcuts",
+		"terminal.splitRight", "terminal.splitDown", "view.panelMaximize", "view.paneMaximize":
 		return true
 	}
 	return false
@@ -670,7 +675,7 @@ func (a *App) handleTerminalKey(e *tcell.EventKey, name string) {
 		return
 	}
 	if name == "ctrl+shift+c" {
-		a.copyTerminalSelection()
+		a.copyTerminalCommand()
 		return
 	}
 	if name == "ctrl+shift+v" {
@@ -1181,10 +1186,19 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		wheel = 3
 	}
 	a.lastButtons = buttons
+	prevSuppressed := a.termMouseSuppressed
+	a.termMouseSuppressed &= buttons & termMouseBtnMask
 	if a.drag == "terminalMenu" {
 		if !press {
 			a.drag = ""
 		}
+		return
+	}
+	if a.drag == "termMouse" {
+		a.continueTerminalMouseDrag(e, wheel)
+		return
+	}
+	if a.drag == "" && wheel == 0 && buttons == 0 && prevSuppressed != 0 {
 		return
 	}
 	if a.overlays.HandleTopMouse(a, x, y, fresh, wheel) {
@@ -1259,8 +1273,13 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		}
 	}
 	if !press {
+		endedDrag := a.drag
 		a.drag = ""
 		a.dragDivider = nil
+		a.clearTerminalSelectDrag()
+		if endedDrag == "termSelect" && wheel == 0 {
+			return
+		}
 	}
 	if press && a.drag != "" && !fresh {
 		switch a.drag {

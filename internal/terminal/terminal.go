@@ -189,13 +189,22 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 
 	cmd := exec.Command(shell, opts.Args...)
 	cmd.Dir = opts.Dir
+	hasPiOSC52 := false
 	for _, v := range os.Environ() {
 		if strings.HasPrefix(v, "TERM=") || strings.HasPrefix(v, "COLORTERM=") || strings.HasPrefix(v, "TERM_PROGRAM=") {
 			continue
 		}
+		if strings.HasPrefix(v, "PI_CLIPBOARD_OSC52=") {
+			hasPiOSC52 = true
+		}
 		cmd.Env = append(cmd.Env, v)
 	}
 	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
+	if !hasPiOSC52 {
+		// SunBook intercepts child OSC 52 writes and syncs them to the active
+		// local/host clipboard (including daemon and web-terminal sessions).
+		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
+	}
 
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 	if err != nil {
@@ -431,14 +440,17 @@ func (s *Session) registerHandlers() {
 		s.VT.SendText(fmt.Sprintf("\x1b[>4;%dm", s.modifyOtherKeys))
 		return true
 	})
-	// Reset custom keyboard protocol state on RIS (ESC c), falling through to vt's fullReset.
+	// Reset custom protocol & mode mirror state on RIS (ESC c), falling through to vt's fullReset.
 	s.VT.RegisterEscHandler('c', func() bool {
 		s.kittyStacks[0].reset()
 		s.kittyStacks[1].reset()
 		s.modifyOtherKeys = 0
 		s.AppCursorKeys = false
 		s.FocusReporting = false
+		s.BracketedPaste = false
 		s.AltScroll = true
+		clear(s.mouseModes)
+		s.MouseReporting = false
 		return false
 	})
 	// OSC 52 write-only clipboard support (never answer '?' read queries).
@@ -450,18 +462,11 @@ func (s *Session) registerHandlers() {
 		if len(parts) != 3 {
 			return true
 		}
-		payload := bytes.TrimSpace(parts[2])
-		if len(payload) == 0 || bytes.Equal(payload, []byte("?")) {
+		decoded, ok := decodeOSC52Payload(parts[2])
+		if !ok {
 			return true
 		}
-		if base64.StdEncoding.DecodedLen(len(payload)) > maxOSC52DecodedBytes {
-			return true
-		}
-		decoded, err := base64.StdEncoding.DecodeString(string(payload))
-		if err != nil || len(decoded) == 0 || len(decoded) > maxOSC52DecodedBytes {
-			return true
-		}
-		s.onClipboard(string(decoded))
+		s.onClipboard(decoded)
 		return true
 	})
 }
@@ -721,7 +726,55 @@ func (s *Session) Paste(text string) {
 	_ = s.enqueueJob(inputJob{payload: payload})
 }
 
-func (s *Session) Mouse(m uv.MouseEvent) { s.VT.SendMouse(m) }
+func decodeOSC52Payload(raw []byte) (string, bool) {
+	maxEncoded := base64.StdEncoding.EncodedLen(maxOSC52DecodedBytes)
+	cleaned := make([]byte, 0, min(len(raw), maxEncoded))
+	for _, b := range raw {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		if len(cleaned) >= maxEncoded {
+			return "", false
+		}
+		cleaned = append(cleaned, b)
+	}
+	if len(cleaned) == 0 || bytes.Equal(cleaned, []byte("?")) {
+		return "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(string(cleaned))
+	if err != nil && !bytes.ContainsRune(cleaned, '=') {
+		decoded, err = base64.RawStdEncoding.DecodeString(string(cleaned))
+	}
+	if err != nil || len(decoded) == 0 || len(decoded) > maxOSC52DecodedBytes {
+		return "", false
+	}
+	return string(decoded), true
+}
+
+func (s *Session) Mouse(m uv.MouseEvent) {
+	if s == nil || s.VT == nil || !s.MouseReporting {
+		return
+	}
+	switch ev := m.(type) {
+	case uv.MouseReleaseEvent:
+		if !s.mouseModes[ansi.ModeMouseNormal] &&
+			!s.mouseModes[ansi.ModeMouseHighlight] &&
+			!s.mouseModes[ansi.ModeMouseButtonEvent] &&
+			!s.mouseModes[ansi.ModeMouseAnyEvent] {
+			return
+		}
+	case uv.MouseMotionEvent:
+		if ev.Button == uv.MouseNone {
+			if !s.mouseModes[ansi.ModeMouseAnyEvent] {
+				return
+			}
+		} else if !s.mouseModes[ansi.ModeMouseButtonEvent] && !s.mouseModes[ansi.ModeMouseAnyEvent] {
+			return
+		}
+	}
+	s.VT.SendMouse(m)
+}
 
 // Focus notifies the child terminal of focus gain if DEC ?1004 is active.
 func (s *Session) Focus() {

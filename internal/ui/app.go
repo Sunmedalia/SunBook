@@ -362,6 +362,9 @@ type App struct {
 	dragGroup                             int
 	dragPaneID                            int
 	lastButtons                           tcell.ButtonMask
+	termMouseDrag                         termMouseDragState
+	termMouseSuppressed                   tcell.ButtonMask
+	termSelectDrag                        termSelectDragState
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
 	mouseClicks                           uint64
@@ -608,6 +611,8 @@ func (a *App) Run() error {
 				a.invalidate()
 				a.tabDrag = nil
 				a.scrollDrag = nil
+				a.releaseTerminalMouseDrag()
+				a.clearTerminalSelectDrag()
 				a.dragDivider = nil
 				a.hoverDivider = nil
 				a.screen.Sync()

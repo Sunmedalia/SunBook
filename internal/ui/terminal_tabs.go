@@ -39,6 +39,8 @@ type terminalTab struct {
 	bell              bool
 	pendingMore       bool
 	shortcutsDisabled bool
+	selectMode        bool
+	selectCursor      termPos
 	selection         termSelection
 }
 
@@ -375,7 +377,7 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 			if tab.closed || tab.session != sessionRef || copied == "" {
 				return
 			}
-			a.writeClipboard(copied, false)
+			a.copyTerminalText(copied)
 		},
 	})
 	if err != nil {
@@ -443,7 +445,7 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 	if active {
 		offset = a.termOffset
 	}
-	anchor := captureScrollbackAnchor(s, offset, tab.selection.Active)
+	anchor := captureScrollbackAnchor(s, offset, tab.selection.Active || tab.selectMode)
 
 	s.Feed(data)
 
@@ -458,28 +460,45 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		if !wasAlt {
 			tab.selection = termSelection{}
 		}
-	} else if offset > 0 || tab.selection.Active {
-		newOffset, evicted, exact := resolveScrollbackOffset(s, offset, anchor)
-		if offset > 0 {
-			offset = newOffset
+		if tab.selectMode {
+			tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
 		}
-		if tab.selection.Active {
-			if !anchor.valid {
-				// Scrollback was empty before Feed; if it now hit capacity, eviction
-				// may have shifted rows unpredictably, so clear the selection.
-				if sb := s.VT.Scrollback(); sb != nil && sb.Len() >= sb.MaxLines() {
+	} else {
+		if wasAlt {
+			tab.selection = termSelection{}
+			if tab.selectMode {
+				tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
+			}
+		}
+		if offset > 0 || tab.selection.Active || tab.selectMode {
+			newOffset, evicted, exact := resolveScrollbackOffset(s, offset, anchor)
+			if offset > 0 {
+				offset = newOffset
+			}
+			if tab.selection.Active {
+				if !anchor.valid {
+					// Scrollback was empty before Feed; if it now hit capacity, eviction
+					// may have shifted rows unpredictably, so clear the selection.
+					if sb := s.VT.Scrollback(); sb != nil && sb.Len() >= sb.MaxLines() {
+						tab.selection = termSelection{}
+					}
+				} else if !exact {
+					// Eviction count cannot be determined exactly; clear selection so
+					// copy never returns overwritten new output.
 					tab.selection = termSelection{}
+				} else if evicted > 0 {
+					tab.selection.Anchor.Row -= evicted
+					tab.selection.Head.Row -= evicted
+					if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
+						tab.selection = termSelection{}
+					}
 				}
-			} else if !exact {
-				// Eviction count cannot be determined exactly; clear selection so
-				// copy never returns overwritten new output.
-				tab.selection = termSelection{}
-			} else if evicted > 0 {
-				tab.selection.Anchor.Row -= evicted
-				tab.selection.Head.Row -= evicted
-				if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
-					tab.selection = termSelection{}
+			}
+			if tab.selectMode {
+				if exact && evicted > 0 {
+					tab.selectCursor.Row -= evicted
 				}
+				tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
 			}
 		}
 	}
@@ -602,7 +621,15 @@ func (a *App) restartTerminal(tab *terminalTab) {
 	tab.unreadOutput = false
 	tab.bell = false
 	tab.agent, tab.agentName, tab.foreground = "", "", ""
+	tab.selectMode = false
+	tab.selectCursor = termPos{}
 	tab.selection = termSelection{}
+	if a.termMouseDrag.tab == tab {
+		a.clearTerminalMouseDrag()
+	}
+	if a.termSelectDrag.tab == tab {
+		a.clearTerminalSelectDrag()
+	}
 	a.termFind = nil
 	a.selectTerminal(tab)
 	a.notify(fmt.Sprintf("Terminal %d restarted", tab.id))
@@ -614,6 +641,7 @@ func (a *App) clearTerminal() {
 		return
 	}
 	a.clearTerminalSelection(tab)
+	tab.selectCursor = termPos{}
 	a.termFind = nil
 	tab.session.ClearScrollback()
 	a.scrollTerminalToBottom()
@@ -674,6 +702,12 @@ func (a *App) closeTerminalSession(tab *terminalTab) (owner *pane, removedIdx in
 		return nil, -1, false
 	}
 	a.termPrefix = ""
+	if a.termMouseDrag.tab == tab {
+		a.clearTerminalMouseDrag()
+	}
+	if a.termSelectDrag.tab == tab {
+		a.clearTerminalSelectDrag()
+	}
 	tab.closed = true
 	if a.termFocusedSession == tab.session {
 		a.termFocusedSession = nil
@@ -753,6 +787,8 @@ func (a *App) removeTerminal(tab *terminalTab) {
 
 func (a *App) closeTerminals() {
 	a.termPrefix = ""
+	a.clearTerminalMouseDrag()
+	a.clearTerminalSelectDrag()
 	a.terminalMenu = nil
 	a.termFind = nil
 	a.termFocusedSession = nil
@@ -867,6 +903,10 @@ func (a *App) hasBackgroundTerminalAlert() bool {
 
 func (a *App) activeTerminalShortcutsDisabled() bool {
 	return a.terminalActive != nil && !a.terminalActive.closed && a.terminalActive.shortcutsDisabled
+}
+
+func (a *App) activeTerminalSelectMode() bool {
+	return a.terminalActive != nil && !a.terminalActive.closed && a.terminalActive.selectMode
 }
 
 func (a *App) toggleTerminalShortcuts() {

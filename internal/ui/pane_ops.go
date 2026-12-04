@@ -920,6 +920,8 @@ func (a *App) showPanelPanes() {
 
 func (a *App) hidePanelPanes() {
 	a.termPrefix = ""
+	a.releaseTerminalMouseDrag()
+	a.clearTerminalSelectDrag()
 	a.panelVisible = false
 	a.panelMaximized = false
 	if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
@@ -1174,6 +1176,14 @@ func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) bool {
 	p.pruneClosedTerms()
 	if !p.hasTerm(tab) {
 		p.Terms = append(p.Terms, tab)
+	}
+	// If this pane is switching away from a tab that currently owns a mouse or
+	// selection drag, complete/clear that drag before changing ActiveTerm.
+	if a.termMouseDrag.paneID == p.ID && a.termMouseDrag.tab != nil && a.termMouseDrag.tab != tab {
+		a.releaseTerminalMouseDrag()
+	}
+	if a.termSelectDrag.paneID == p.ID && a.termSelectDrag.tab != nil && a.termSelectDrag.tab != tab {
+		a.clearTerminalSelectDrag()
 	}
 	// Persist previous active terminal's offset before switching.
 	if a.terminalActive != nil {
