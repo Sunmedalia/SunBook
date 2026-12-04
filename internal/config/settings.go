@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sunbook/internal/plugin"
 )
 
@@ -48,10 +49,16 @@ func saveSettingsMode(path string, changes map[string]any, private bool) error {
 		settings = map[string]json.RawMessage{}
 	}
 	for key, value := range changes {
-		settings[key], err = json.Marshal(value)
+		encoded, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
+		for existing := range settings {
+			if existing != key && strings.EqualFold(existing, key) {
+				delete(settings, existing)
+			}
+		}
+		settings[key] = encoded
 	}
 	data, err = json.MarshalIndent(settings, "", "  ")
 	if err != nil {

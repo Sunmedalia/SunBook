@@ -694,3 +694,64 @@ func TestMouseCaptureDetachedDaemonSyncsOnScheduledPollWithoutBroadcast(t *testi
 		t.Fatalf("detached daemon should not queue a stale UI notification, got %q", a.message)
 	}
 }
+
+func TestMouseCaptureCaseAliasConfigToggleSaveAndHotReload(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mousecapture": false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgA, err := config.Load(cfgPath)
+	if err != nil || cfgA.MouseCapture {
+		t.Fatalf("initial Load with alias failed: capture=%v err=%v", cfgA.MouseCapture, err)
+	}
+	cfgB, err := config.Load(cfgPath)
+	if err != nil || cfgB.MouseCapture {
+		t.Fatalf("sibling Load with alias failed: capture=%v err=%v", cfgB.MouseCapture, err)
+	}
+
+	newApp := func(cfg config.Config) (*App, *mouseRecordingScreen) {
+		t.Helper()
+		mt := vt.NewMockTerm(vt.MockOptSize{X: 110, Y: 32})
+		sc, err := tcell.NewTerminfoScreenFromTty(mt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.Init(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sc.Fini)
+		rec := &mouseRecordingScreen{Screen: sc}
+		app, err := New(rec, cfg, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(app.Close)
+		return app, rec
+	}
+
+	a, recA := newApp(cfgA)
+	b, recB := newApp(cfgB)
+
+	// Toggle ON via Alt+M in instance A; saving must strip "mousecapture" so
+	// subsequent polls in A, hot reloads in B, and fresh config.Load all see true.
+	a.key(altM())
+	if !a.cfg.MouseCapture || recA.enabled != 1 {
+		t.Fatalf("Alt+M did not enable mouse capture on alias config: capture=%v enabled=%d", a.cfg.MouseCapture, recA.enabled)
+	}
+
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+	if !a.cfg.MouseCapture || recA.disabled != 0 {
+		t.Fatalf("poll reverted mouseCapture back to false due to stale alias: capture=%v disabled=%d", a.cfg.MouseCapture, recA.disabled)
+	}
+
+	if !b.syncMouseCaptureFromDisk(true, true) || !b.cfg.MouseCapture || recB.enabled != 1 {
+		t.Fatalf("sibling hot reload did not observe mouseCapture=true: capture=%v enabled=%d", b.cfg.MouseCapture, recB.enabled)
+	}
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil || !reloaded.MouseCapture {
+		t.Fatalf("config.Load after alias toggle = (%v, %v), want true", reloaded.MouseCapture, err)
+	}
+}

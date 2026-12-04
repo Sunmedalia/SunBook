@@ -368,4 +368,40 @@ func TestLoadMouseCaptureAndDoctor(t *testing.T) {
 			t.Fatalf("expected error for %s", bad)
 		}
 	}
+
+	// Saving canonical mouseCapture removes case-folded aliases so sorted JSON
+	// output never leaves a trailing alias (e.g. "mousecapture": false) that
+	// overrides the newly saved value on reload.
+	if err := os.WriteFile(path, []byte(`{"mousecapture":false,"MOUSECAPTURE":false,"tabSize":2,"custom":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveMouseCapture(path, true); err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawMap["mousecapture"]; ok {
+		t.Fatalf("stale lowercase alias survived SaveMouseCapture:\n%s", string(rawBytes))
+	}
+	if _, ok := rawMap["MOUSECAPTURE"]; ok {
+		t.Fatalf("stale uppercase alias survived SaveMouseCapture:\n%s", string(rawBytes))
+	}
+	if _, ok := rawMap["mouseCapture"]; !ok {
+		t.Fatalf("canonical mouseCapture missing after SaveMouseCapture:\n%s", string(rawBytes))
+	}
+	if _, ok := rawMap["custom"]; !ok {
+		t.Fatalf("unrelated unknown key was lost:\n%s", string(rawBytes))
+	}
+	if loaded, err := Load(path); err != nil || !loaded.MouseCapture || loaded.TabSize != 2 {
+		t.Fatalf("Load after alias save = (%+v, %v), want MouseCapture=true TabSize=2", loaded, err)
+	}
+	if got, err := LoadMouseCapture(path); err != nil || !got {
+		t.Fatalf("LoadMouseCapture after alias save = (%v, %v), want (true, nil)", got, err)
+	}
 }
