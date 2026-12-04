@@ -291,6 +291,23 @@ func (a *App) nonHiddenPaneCount() int {
 	return count
 }
 
+// tryUnhidePane reveals a hidden pane only if doing so stays within maxTotalPanes.
+// Already-visible panes return true immediately.
+func (a *App) tryUnhidePane(p *pane) bool {
+	if p == nil {
+		return false
+	}
+	if !p.Hidden {
+		return true
+	}
+	if a.nonHiddenPaneCount() >= maxTotalPanes {
+		a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
+		return false
+	}
+	p.Hidden = false
+	return true
+}
+
 func (a *App) findPane(id int) *pane {
 	if id == 0 || a.paneRoot == nil {
 		return nil
@@ -352,9 +369,12 @@ func (a *App) paneForTerminalTab(tab *terminalTab) *pane {
 	return found
 }
 
-func (a *App) setActivePane(p *pane) {
+func (a *App) setActivePane(p *pane) bool {
 	if p == nil {
-		return
+		return false
+	}
+	if p.isPanel() && !a.tryUnhidePane(p) {
+		return false
 	}
 	a.activePaneID = p.ID
 	switch p.Kind {
@@ -370,7 +390,6 @@ func (a *App) setActivePane(p *pane) {
 	case paneTerminal:
 		a.panel = "Terminal"
 		a.panelVisible = true
-		p.Hidden = false
 		a.focus = "terminal"
 		if p.ActiveTerm != nil {
 			a.syncActiveTerminalFromPane(p)
@@ -378,10 +397,10 @@ func (a *App) setActivePane(p *pane) {
 	case paneProblems:
 		a.panel = "Problems"
 		a.panelVisible = true
-		p.Hidden = false
 		a.focus = "problems"
 	}
 	a.syncLegacyMirrors()
+	return true
 }
 
 func (a *App) findNodeAndParent(targetID int) (node, parent *paneNode) {

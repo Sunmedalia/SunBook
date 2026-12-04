@@ -1001,8 +1001,11 @@ func (a *App) startTerminalInPane(p *pane) {
 			a.syncActiveTerminalFromPane(p)
 			return
 		}
-		a.selectTerminalInPane(owner, a.terminalActive)
-		return
+		if a.selectTerminalInPane(owner, a.terminalActive) {
+			return
+		}
+		// Fallback owner is hidden and unhiding it would exceed maxTotalPanes;
+		// start a live shell in p (already visible) rather than bypassing the limit.
 	}
 	a.newTerminalInPane(p, a.root)
 }

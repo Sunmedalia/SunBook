@@ -697,3 +697,160 @@ func TestMaxPaneLimitEnforcedOnPanelCreation(t *testing.T) {
 		t.Fatalf("unhiding hidden panel exceeded maxTotalPanes: visible=%v nonHidden=%d", a.panelVisible, a.nonHiddenPaneCount())
 	}
 }
+
+func TestCloseProblemsSplitPaneClosesOwnedShells(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 36})
+	a.screen.Sync()
+	a.cfg.Shell = "/bin/sh"
+
+	a.execute("view.showTerminal")
+	a.draw()
+	t1 := a.terminalActive
+	p1 := a.paneForTerminalTab(t1)
+	if p1 == nil || t1 == nil || t1.session == nil {
+		t.Fatal("failed to start first terminal pane")
+	}
+
+	a.execute("terminal.splitRight")
+	a.draw()
+	t2 := a.terminalActive
+	p2 := a.paneForTerminalTab(t2)
+	if p2 == nil || p2 == p1 || t2 == nil || t2.session == nil {
+		t.Fatal("failed to start second split terminal pane")
+	}
+
+	// Add an additional shell tab to p2 so multiple owned sessions are tested.
+	a.newTerminalInPane(p2, a.root)
+	a.draw()
+	t3 := a.terminalActive
+	if t3 == nil || t3 == t2 || a.paneForTerminalTab(t3) != p2 {
+		t.Fatal("failed to create extra session in second terminal pane")
+	}
+
+	// Switch the second split pane to Problems, then close it via View: Close Active Pane.
+	a.execute("view.problems")
+	a.draw()
+	if p2.Kind != paneProblems || a.activePaneID != p2.ID || len(p2.Terms) != 2 {
+		t.Fatalf("expected second pane in Problems owning 2 sessions: kind=%v active=%d terms=%d", p2.Kind, a.activePaneID, len(p2.Terms))
+	}
+
+	a.execute("view.closePane")
+	a.draw()
+
+	if a.findPane(p2.ID) != nil || len(a.panelPanes()) != 1 {
+		t.Fatalf("closing Problems split pane did not remove pane: found=%v panels=%d", a.findPane(p2.ID) != nil, len(a.panelPanes()))
+	}
+	if !t2.closed || !t3.closed {
+		t.Fatalf("closing Problems split pane left owned PTYs alive: t2.closed=%v t3.closed=%v", t2.closed, t3.closed)
+	}
+	if len(a.terminals) != 1 || a.terminals[0] != t1 {
+		t.Fatalf("closed Problems split pane left orphan sessions in global switcher: terms=%d", len(a.terminals))
+	}
+	if t1.closed || t1.session == nil || a.activePaneID != p1.ID || a.focus != "terminal" || a.terminalActive != t1 {
+		t.Fatalf("surviving terminal pane did not stay live and focused: closed=%v activePane=%d focus=%q activeTerm=%v",
+			t1.closed, a.activePaneID, a.focus, a.terminalActive)
+	}
+}
+
+func TestFallbackTerminalSelectionRespectsMaxPaneLimit(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 200, Y: 60})
+	a.screen.Sync()
+	a.cfg.Shell = "/bin/sh"
+
+	// 1. Open two split terminals (p1 owns t1, p2 owns t2).
+	a.execute("view.showTerminal")
+	a.draw()
+	t1 := a.terminalActive
+	p1 := a.paneForTerminalTab(t1)
+	a.execute("terminal.splitRight")
+	a.draw()
+	t2 := a.terminalActive
+	p2 := a.paneForTerminalTab(t2)
+	if p1 == nil || p2 == nil || p1 == p2 || t1 == nil || t2 == nil {
+		t.Fatal("failed to set up two split terminal panes")
+	}
+
+	// 2. Focus p1, switch it to Problems, and kill its shell t1.
+	a.setActivePane(p1)
+	a.execute("view.problems")
+	a.draw()
+	a.execute("terminal.kill")
+	a.draw()
+	if !t1.closed || len(p1.Terms) != 0 || a.terminalActive != t2 || a.paneForTerminalTab(t2) != p2 {
+		t.Fatalf("unexpected state after killing p1 shell from Problems: t1.closed=%v p1.terms=%d active=%v", t1.closed, len(p1.Terms), a.terminalActive)
+	}
+
+	// 3. Hide both panels, create 7 editor panes, then toggle panels back on so only p1 fits (8th slot).
+	a.execute("view.panel")
+	a.draw()
+	if !p1.Hidden || !p2.Hidden || a.panelVisible {
+		t.Fatalf("hiding panels did not hide both panes: p1=%v p2=%v vis=%v", p1.Hidden, p2.Hidden, a.panelVisible)
+	}
+	for i := 0; i < 32 && len(a.editorPanes()) < maxTotalPanes-1; i++ {
+		var split *pane
+		for _, ed := range a.editorPanes() {
+			a.setActivePane(ed)
+			a.draw()
+			if ok, _ := a.canSplitMore(ed, splitHorizontal); ok {
+				split = a.splitEditorAxis(splitHorizontal)
+				break
+			}
+			if ok, _ := a.canSplitMore(ed, splitVertical); ok {
+				split = a.splitEditorAxis(splitVertical)
+				break
+			}
+		}
+		if split == nil {
+			break
+		}
+		a.draw()
+	}
+	if len(a.editorPanes()) != maxTotalPanes-1 || a.nonHiddenPaneCount() != maxTotalPanes-1 {
+		t.Fatalf("expected %d editor panes, got editors=%d nonHidden=%d", maxTotalPanes-1, len(a.editorPanes()), a.nonHiddenPaneCount())
+	}
+
+	a.execute("view.panel")
+	a.draw()
+	if a.nonHiddenPaneCount() != maxTotalPanes || p1.Hidden || !p2.Hidden {
+		t.Fatalf("toggling panels back on did not cap at %d panes: nonHidden=%d p1.Hidden=%v p2.Hidden=%v",
+			maxTotalPanes, a.nonHiddenPaneCount(), p1.Hidden, p2.Hidden)
+	}
+
+	// 4. Running Terminal: Show Terminal must NOT unhide p2 into a 9th pane!
+	a.execute("view.showTerminal")
+	a.draw()
+	if a.nonHiddenPaneCount() != maxTotalPanes || !p2.Hidden {
+		t.Fatalf("view.showTerminal unhid fallback pane beyond maxTotalPanes: nonHidden=%d p2.Hidden=%v", a.nonHiddenPaneCount(), p2.Hidden)
+	}
+	if p1.Kind != paneTerminal || p1.ActiveTerm == nil || p1.ActiveTerm.closed || p1.ActiveTerm.session == nil {
+		t.Fatalf("visible panel pane p1 did not start a live shell when fallback p2 stayed hidden: kind=%v active=%v", p1.Kind, p1.ActiveTerm)
+	}
+	if t2.closed || a.paneForTerminalTab(t2) != p2 {
+		t.Fatalf("hidden fallback terminal t2 was unexpectedly disrupted: closed=%v owner=%v", t2.closed, a.paneForTerminalTab(t2))
+	}
+
+	// 5. Direct fallback helpers (selectTerminalInPane, selectTerminal, setActivePane) also enforce the limit.
+	if a.selectTerminalInPane(p2, t2) || !p2.Hidden || a.nonHiddenPaneCount() != maxTotalPanes {
+		t.Fatalf("selectTerminalInPane bypassed pane limit: p2.Hidden=%v nonHidden=%d", p2.Hidden, a.nonHiddenPaneCount())
+	}
+	if a.setActivePane(p2) || !p2.Hidden || a.nonHiddenPaneCount() != maxTotalPanes {
+		t.Fatalf("setActivePane bypassed pane limit: p2.Hidden=%v nonHidden=%d", p2.Hidden, a.nonHiddenPaneCount())
+	}
+	a.selectTerminal(t2)
+	if !p2.Hidden || a.nonHiddenPaneCount() != maxTotalPanes || !strings.Contains(a.message, "Maximum of 8 panes reached") {
+		t.Fatalf("selectTerminal bypassed pane limit: p2.Hidden=%v nonHidden=%d msg=%q", p2.Hidden, a.nonHiddenPaneCount(), a.message)
+	}
+
+	// 6. Freeing one editor slot allows p2 to unhide cleanly on selectTerminal(t2).
+	a.setActivePane(a.editorPanes()[0])
+	a.execute("view.closePane")
+	a.draw()
+	a.selectTerminal(t2)
+	a.draw()
+	if p2.Hidden || a.nonHiddenPaneCount() != maxTotalPanes || a.terminalActive != t2 || a.activePaneID != p2.ID {
+		t.Fatalf("selectTerminal failed to unhide p2 after freeing a pane slot: hidden=%v nonHidden=%d activeTerm=%v activePane=%d",
+			p2.Hidden, a.nonHiddenPaneCount(), a.terminalActive, a.activePaneID)
+	}
+}

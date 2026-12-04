@@ -525,8 +525,10 @@ func (a *App) newTerminalInPane(p *pane, dir string) {
 			return
 		}
 	}
+	if !a.tryUnhidePane(p) {
+		return
+	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
-	p.Hidden = false
 	a.activePaneID = p.ID
 	a.layout()
 	a.termSeq++
@@ -575,15 +577,10 @@ func (a *App) restartTerminal(tab *terminalTab) {
 		if p == nil {
 			return
 		}
-	} else if p.Hidden {
-		if a.nonHiddenPaneCount() >= maxTotalPanes {
-			a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
-			return
-		}
-		p.Hidden = false
+	} else if !a.tryUnhidePane(p) {
+		return
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
-	p.Hidden = false
 	a.activePaneID = p.ID
 	a.layout()
 	s, err := a.startSessionForTabInRect(tab, dir, p.BodyRect)
@@ -653,12 +650,6 @@ func (a *App) selectTerminal(tab *terminalTab) {
 		if p == nil {
 			return
 		}
-	} else if p.Hidden {
-		if a.nonHiddenPaneCount() >= maxTotalPanes {
-			a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
-			return
-		}
-		p.Hidden = false
 	}
 	a.selectTerminalInPane(p, tab)
 }
@@ -766,6 +757,11 @@ func (a *App) chooseTerminal() {
 	for i, tab := range a.terminals {
 		if tab == a.terminalActive {
 			selected = i
+		}
+	}
+	if !a.panelVisible {
+		if a.ensurePanelPane(paneTerminal) == nil {
+			return
 		}
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"

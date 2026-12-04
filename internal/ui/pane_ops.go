@@ -392,12 +392,18 @@ func (a *App) closePaneByID(paneID int) {
 	if p == nil {
 		return
 	}
-	if p.Kind == paneTerminal {
-		// Kill/close sessions owned by this split terminal pane if user explicitly closes it,
-		// or hide if it's the only panel pane.
+	if p.isPanel() {
+		// Closing the only panel pane hides it (preserving its sessions); closing an
+		// extra split panel pane closes all sessions it owns regardless of whether it
+		// currently displays Terminal or Problems.
 		if len(a.panelPanes()) <= 1 {
 			a.hidePanel()
 			return
+		}
+		wasActive := a.activePaneID == p.ID
+		if a.maximizedPaneID == p.ID {
+			a.maximizedPaneID = 0
+			a.panelMaximized = false
 		}
 		tabs := append([]*terminalTab(nil), p.Terms...)
 		for _, tab := range tabs {
@@ -406,16 +412,28 @@ func (a *App) closePaneByID(paneID int) {
 		if a.findPane(p.ID) != nil {
 			a.removePaneNode(p.ID)
 		}
-		a.syncLegacyMirrors()
-		return
-	}
-	if p.Kind == paneProblems {
-		if len(a.panelPanes()) <= 1 {
-			a.hidePanel()
-			return
+		var survivingPanel *pane
+		for _, sp := range a.panelPanes() {
+			if !sp.Hidden {
+				survivingPanel = sp
+				break
+			}
 		}
-		a.removePaneNode(p.ID)
+		if survivingPanel == nil {
+			a.panelVisible = false
+			a.panelMaximized = false
+		}
+		if wasActive || a.findPane(a.activePaneID) == nil {
+			if survivingPanel != nil {
+				a.setActivePane(survivingPanel)
+			} else if ed := a.activeEditorPane(); ed != nil {
+				a.setActivePane(ed)
+			} else {
+				a.focus = "editor"
+			}
+		}
 		a.syncLegacyMirrors()
+		a.syncTerminalFocus()
 		return
 	}
 	eds := a.editorPanes()
@@ -796,12 +814,8 @@ func (a *App) ensurePanelPane(kind paneKind) *pane {
 	}
 	// Prefer currently active panel pane, or first panel pane matching kind, or any panel pane.
 	if ap := a.findPane(a.activePaneID); ap != nil && ap.isPanel() {
-		if ap.Hidden {
-			if a.nonHiddenPaneCount() >= maxTotalPanes {
-				a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
-				return nil
-			}
-			ap.Hidden = false
+		if !a.tryUnhidePane(ap) {
+			return nil
 		}
 		ap.Kind = kind
 		ap.PanelKind = panelName
@@ -836,12 +850,8 @@ func (a *App) ensurePanelPane(kind paneKind) *pane {
 		if chosen == nil {
 			chosen = panels[0]
 		}
-		if chosen.Hidden {
-			if a.nonHiddenPaneCount() >= maxTotalPanes {
-				a.notify(fmt.Sprintf("Maximum of %d panes reached", maxTotalPanes))
-				return nil
-			}
-			chosen.Hidden = false
+		if !a.tryUnhidePane(chosen) {
+			return nil
 		}
 		for _, pp := range panels {
 			if pp.Hidden && a.nonHiddenPaneCount() < maxTotalPanes {
@@ -1143,9 +1153,12 @@ func (a *App) mergeTerminalPanes(srcPane, dstPane *pane) {
 	a.resizeAllVisibleTerminals()
 }
 
-func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) {
+func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) bool {
 	if p == nil || !p.isPanel() || tab == nil || tab.closed {
-		return
+		return false
+	}
+	if !a.tryUnhidePane(p) {
+		return false
 	}
 	p.Kind = paneTerminal
 	p.PanelKind = "Terminal"
@@ -1158,7 +1171,6 @@ func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) {
 		a.terminalActive.offset = a.termOffset
 	}
 	p.ActiveTerm = tab
-	p.Hidden = false
 	tab.unreadOutput = false
 	tab.bell = false
 	a.termPrefix = ""
@@ -1173,6 +1185,7 @@ func (a *App) selectTerminalInPane(p *pane, tab *terminalTab) {
 	}
 	a.syncLegacyMirrors()
 	a.syncTerminalFocus()
+	return true
 }
 
 func (a *App) resizeAllVisibleTerminals() {
