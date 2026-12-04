@@ -390,7 +390,7 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 					if sb.W == 0 || sb.X+sb.W+1 != fb.X {
 						t.Fatalf("width %d (%s/%s): invalid Send/Find layout send=%+v find=%+v", width, iconMode, themeName, sb, fb)
 					}
-					for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+					for _, coreID := range []string{"file.open", "file.save"} {
 						if top[coreID].W == 0 {
 							t.Fatalf("width %d (%s/%s): plugin button starved core button %s: %+v", width, iconMode, themeName, coreID, top)
 						}
@@ -399,8 +399,8 @@ func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 					if sb.W != 0 {
 						t.Fatalf("width %d (%s/%s): expected Send button to hide at ultra-narrow width so core controls fit, got %+v", width, iconMode, themeName, sb)
 					}
-					if top["file.new"].W == 0 {
-						t.Fatalf("width %d (%s/%s): missing file.new button at ultra-narrow width: %+v", width, iconMode, themeName, top)
+					if top["file.open"].W == 0 {
+						t.Fatalf("width %d (%s/%s): missing file.open button at ultra-narrow width: %+v", width, iconMode, themeName, top)
 					}
 				}
 			}
@@ -546,7 +546,7 @@ func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) 
 	if _, hasFourth := byID["plugin.beta/fourth"]; hasFourth {
 		t.Fatal("host exceeded 3-button cap for editor toolbar plugin buttons")
 	}
-	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal", "plugins.run", "search.find"} {
+	for _, builtIn := range []string{"file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal", "plugins.run", "search.find"} {
 		if byID[builtIn].W == 0 {
 			t.Fatalf("width 160 missing built-in toolbar button %s", builtIn)
 		}
@@ -560,41 +560,41 @@ func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) 
 	if strings.Join(order, ",") != strings.Join(wantThree, ",") {
 		t.Fatalf("width 80 plugin buttons = %v, want %v", order, wantThree)
 	}
-	for _, builtIn := range []string{"file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"} {
+	for _, builtIn := range []string{"file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"} {
 		if byID[builtIn].W == 0 {
 			t.Fatalf("width 80 built-in button %s starved by plugin toolbar buttons: %+v", builtIn, byID)
 		}
 	}
 
-	// 3. Narrow 45-col layout: core buttons stay protected and higher-priority (earlier) plugin buttons survive truncation.
-	byID, order = row0Buttons(45)
-	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+	// 3. Narrow 41-col layout: core buttons stay protected and higher-priority (earlier) plugin buttons survive truncation.
+	byID, order = row0Buttons(41)
+	for _, coreID := range []string{"file.open", "file.save"} {
 		if byID[coreID].W == 0 {
-			t.Fatalf("width 45 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+			t.Fatalf("width 41 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
 		}
 	}
 	wantTwo := []string{"plugin.alpha/first", "plugin.alpha/second"}
 	if strings.Join(order, ",") != strings.Join(wantTwo, ",") {
-		t.Fatalf("width 45 expected forward-priority truncation to %v, got %v", wantTwo, order)
+		t.Fatalf("width 41 expected forward-priority truncation to %v, got %v", wantTwo, order)
 	}
 
-	// 4. Tight 35-col layout: only 1 plugin button fits -> must be the first (highest-priority) button.
-	byID, order = row0Buttons(35)
-	for _, coreID := range []string{"file.new", "file.open", "file.save"} {
+	// 4. Tight 31-col layout: only 1 plugin button fits -> must be the first (highest-priority) button.
+	byID, order = row0Buttons(31)
+	for _, coreID := range []string{"file.open", "file.save"} {
 		if byID[coreID].W == 0 {
-			t.Fatalf("width 35 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
+			t.Fatalf("width 31 core button %s starved by plugin toolbar buttons: %+v", coreID, byID)
 		}
 	}
 	if strings.Join(order, ",") != "plugin.alpha/first" {
-		t.Fatalf("width 35 expected highest-priority button [plugin.alpha/first], got %v", order)
+		t.Fatalf("width 31 expected highest-priority button [plugin.alpha/first], got %v", order)
 	}
 
-	// 5. Ultra-narrow 24-col layout: plugin buttons hide gracefully while core New + Find/More/Help remain.
+	// 5. Ultra-narrow 24-col layout: plugin buttons hide gracefully while core Open + Find/More/Help remain.
 	byID, order = row0Buttons(24)
 	if len(order) != 0 {
 		t.Fatalf("width 24 expected plugin buttons hidden, got %v", order)
 	}
-	for _, keep := range []string{"file.new", "search.find", "app.commands", "app.help"} {
+	for _, keep := range []string{"file.open", "search.find", "app.commands", "app.help"} {
 		if byID[keep].W == 0 {
 			t.Fatalf("width 24 missing button %s", keep)
 		}

@@ -377,7 +377,6 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 			})
 		}
 		drawBtnRow([]sampleBtn{
-			{"file.new", "New", false, false},
 			{"file.open", "Open", false, false},
 			{"file.save", "Save", false, false},
 			{"edit.undo", "Undo", true, false},

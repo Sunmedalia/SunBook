@@ -314,7 +314,6 @@ func (a *App) drawToolbar() {
 		label, id, hint        string
 		active, iconOnly, core bool
 	}{
-		{"New", "file.new", "New file or folder (Ctrl+N · Tab toggles)", false, false, true},
 		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false, true},
 		{"Save", "file.save", "Save file (Ctrl+S)", false, false, true},
 		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true, false},

@@ -668,7 +668,7 @@ func TestHardConstraintsToolbarCommandsAndSettingsPreserved(t *testing.T) {
 			topButtons = append(topButtons, b.Command)
 		}
 	}
-	wantPrefix := []string{"app.commands", "app.help", "file.new", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"}
+	wantPrefix := []string{"app.commands", "app.help", "file.open", "file.save", "edit.undo", "edit.redo", "view.split", "view.showTerminal"}
 	if len(topButtons) != len(wantPrefix) {
 		t.Fatalf("top toolbar buttons = %v, want %v", topButtons, wantPrefix)
 	}

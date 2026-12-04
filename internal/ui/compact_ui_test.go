@@ -53,11 +53,13 @@ func TestCompactUIDefaultToolbarAndPanelLabels(t *testing.T) {
 	for _, mode := range []string{"nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = mode
 		a.draw()
+		if _, _, ok := readButtonText(a, "file.new", 0); ok {
+			t.Fatalf("mode=%s unexpected duplicate file.new button on top toolbar", mode)
+		}
 		for _, tc := range []struct {
 			cmd       string
 			forbidden string
 		}{
-			{"file.new", "New"},
 			{"file.open", "Open"},
 			{"file.save", "Save"},
 			{"view.split", "Split"},

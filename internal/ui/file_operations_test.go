@@ -106,7 +106,14 @@ func TestNewFolderUsesClickedDirectoryAndSelectsCreatedFolder(t *testing.T) {
 				t.Fatalf("unexpected sideRect width %d, want %d", a.sideRect.W, width)
 			}
 			var newFileBtn, newFolderBtn, deleteBtn, refreshBtn button
+			newFileCount := 0
 			for _, b := range a.buttons {
+				if b.Command == "file.new" {
+					newFileCount++
+					if b.Y == 0 {
+						t.Fatalf("unexpected duplicate file.new button on top toolbar at width=%d mode=%s: %+v", width, mode, b)
+					}
+				}
 				if b.Y != a.sideRect.Y {
 					continue
 				}
@@ -120,6 +127,9 @@ func TestNewFolderUsesClickedDirectoryAndSelectsCreatedFolder(t *testing.T) {
 				case "explorer.refresh":
 					refreshBtn = b
 				}
+			}
+			if newFileCount != 1 {
+				t.Fatalf("expected exactly 1 file.new button (in Explorer), got %d at width=%d mode=%s", newFileCount, width, mode)
 			}
 			if newFileBtn.W == 0 || newFolderBtn.W == 0 || deleteBtn.W == 0 || refreshBtn.W == 0 {
 				t.Fatalf("missing Explorer header buttons at width=%d mode=%s: new=%+v folder=%+v del=%+v ref=%+v",
