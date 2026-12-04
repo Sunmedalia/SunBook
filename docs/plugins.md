@@ -183,10 +183,10 @@ make build-plugins
 ./sunbook --check-plugin dist/plugins/text-tools
 ```
 
-生成多平台 ZIP 与 `schemaVersion: 2` 商店目录：
+生成多平台 ZIP 与 `schemaVersion: 2` 商店目录（正式发布优先使用 `.github/workflows/plugins-release.yml`；本地手动打包全部 4 平台请在 macOS 上执行并传入 `--darwin-cgo` 以保证 `system-monitor` 包含原生 Mach 每核指标）：
 
 ```sh
-go run ./cmd/pluginpack package --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 --output dist/marketplace
+go run ./cmd/pluginpack package --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 --darwin-cgo --output dist/marketplace
 ```
 
 `sunbookplugin.SelectedText(doc, sel)` 自动规范化反向选区并校验 UTF-8 字节边界；SDK 内置 4 MiB 帧校验、能力/结果校验与 handler `panic` 恢复（写入 `stderr` 而不污染 `stdout` 协议流）。

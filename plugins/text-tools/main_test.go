@@ -70,3 +70,34 @@ func TestWordCountAndUppercaseUnicodeSelections(t *testing.T) {
 		t.Fatalf("unexpected empty-selection result: %+v err=%v", msgRes, err)
 	}
 }
+
+func TestFullUnicodeUppercaseExpansions(t *testing.T) {
+	p := newPlugin()
+	initRaw, _ := json.Marshal(map[string]any{"protocolVersion": 1})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatalf("initialize failed: %v", err)
+	}
+
+	// Verify German sharp s (ß -> SS), typographic ligatures (ﬃ -> FFI, ﬀ -> FF, ﬆ -> ST),
+	// Armenian ligature (և -> ԵՒ), and original UTF-8 byte range preservation.
+	prefix := "中 "
+	target := "Straße ﬃ ﬀ ﬁ ﬂ ﬄ ﬅ ﬆ և"
+	suffix := " 👩‍💻"
+	fullText := prefix + target + suffix
+	start := len(prefix)
+	end := start + len(target)
+
+	res, err := execTextTools(t, p, "uppercase-selection", &sunbookplugin.Document{
+		Path:       "/tmp/unicode.txt",
+		Version:    2,
+		Text:       fullText,
+		Selections: []sunbookplugin.Position{{Anchor: end, Head: start}},
+	})
+	if err != nil {
+		t.Fatalf("uppercase-selection failed: %v", err)
+	}
+	wantText := "STRASSE FFI FF FI FL FFL ST ST ԵՒ"
+	if len(res.Edits) != 1 || res.Edits[0] != (sunbookplugin.Edit{Start: start, End: end, Text: wantText}) {
+		t.Fatalf("unexpected full-unicode edit: got %+v, want {Start:%d End:%d Text:%q}", res.Edits, start, end, wantText)
+	}
+}

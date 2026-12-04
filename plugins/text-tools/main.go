@@ -37,7 +37,7 @@ func uppercaseSelection(ctx *sunbookplugin.CallContext) (sunbookplugin.Result, e
 			edits = append(edits, sunbookplugin.Edit{
 				Start: start,
 				End:   end,
-				Text:  strings.ToUpper(part),
+				Text:  fullUppercase(part),
 			})
 		}
 	}

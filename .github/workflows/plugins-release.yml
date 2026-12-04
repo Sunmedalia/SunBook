@@ -56,6 +56,21 @@ jobs:
             --darwin-cgo \
             --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
             --output dist/marketplace-darwin
+      - name: Verify packaged macOS system-monitor reports native Mach per-core metrics
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          unzip -q dist/marketplace-darwin/packages/system-monitor-*-darwin-arm64.zip -d "$tmp"
+          out=$(printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["statusbar.v1","preview.markdown","preview.markdown.static"]}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"execute","params":{"command":"dashboard"}}' \
+            | "$tmp/system-monitor/system-monitor")
+          echo "$out" | grep -q '| CPU 0 |'
+          if echo "$out" | grep -q 'Estimated from 1m load average'; then
+            echo "ERROR: packaged macOS system-monitor fell back to load-average estimate" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: plugins-darwin

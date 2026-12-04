@@ -7,16 +7,40 @@ GitHub 托管仓库：https://github.com/Sunmedalia/SunBook-plugins
 
 ## 原生 Go 插件打包与发布（Schema v2）
 
-官方原生 Go 插件源代码位于主仓库 `plugins/`，依赖零外部依赖的 `sdk/go`。使用纯 Go 打包工具生成确定性多平台 ZIP、`index-v2.json` 和 `SHA256SUMS`（产物输出到 `.gitignore` 忽略的 `dist/marketplace`，不提交二进制 ZIP 到主仓库 Git 历史）：
+官方原生 Go 插件源代码位于主仓库 `plugins/`，依赖零外部依赖的 `sdk/go`。
+
+### 推荐官方发布路径（CI 工作流）
+
+官方正式发布统一通过 [.github/workflows/plugins-release.yml](../.github/workflows/plugins-release.yml) 产出（`plugins-v*` tag 或手动 `workflow_dispatch`）：
+- `ubuntu-latest` 构建 `linux/amd64`、`linux/arm64`；
+- `macos-latest` 启用 `--darwin-cgo` 构建 `darwin/arm64`、`darwin/amd64`（确保 macOS 版 `system-monitor` 内含原生 Mach 每核 CPU 与内存指标），并自动解压校验 `dashboard` 输出包含每核指标行 `| CPU 0 |`；
+- `assemble` 任务合并生成全部 24 个 ZIP、`index-v2.json` 与 `SHA256SUMS`（产物不提交到主仓库 Git 历史）。
+
+### 手动打包（必须在 macOS 上执行以包含 Mach 指标）
+
+如需本地手动生成全部 4 平台发布包，请**在 macOS 主机**运行并显式传入 `--darwin-cgo`（在 macOS 上默认开启；在非 macOS 主机上打包 `darwin` 目标的 `system-monitor` 会直接拒绝，避免误发缺少每核指标的降级包）：
 
 ```sh
 go run ./cmd/pluginpack package \
   --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 \
+  --darwin-cgo \
   --base-url https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.0.0 \
   --output dist/marketplace
 ```
 
-发布时将 `dist/marketplace/packages/*.zip` 与 `SHA256SUMS` 上传至 `SunBook-plugins` 的 GitHub Release，仅提交 `index-v2.json` 到仓库主分支。CI 中的 `.github/workflows/plugins-release.yml` 会自动在 Linux 与 macOS（为 `system-monitor` 启用 Apple SDK Mach CGo）上分别构建并合并最终 `index-v2.json`。
+手动发布前请校验打包出的 macOS `system-monitor` ZIP 确实报告原生 Mach 每核指标而非负载均值估算：
+
+```sh
+tmp=$(mktemp -d)
+unzip -q dist/marketplace/packages/system-monitor-*-darwin-$(go env GOARCH).zip -d "$tmp"
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["statusbar.v1","preview.markdown","preview.markdown.static"]}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"execute","params":{"command":"dashboard"}}' \
+  | "$tmp/system-monitor/system-monitor" | grep -q '| CPU 0 |' && echo "Mach per-core metrics OK"
+rm -rf "$tmp"
+```
+
+发布时将 `dist/marketplace/packages/*.zip` 与 `SHA256SUMS` 上传至 `SunBook-plugins` 的 GitHub Release，仅提交 `index-v2.json` 到仓库主分支。
 
 `schemaVersion: 2` 条目新增可选 `platforms` 映射（如 `"darwin/arm64"` → `{ "url", "sha256", "runtime" }`），也允许继续提供顶层通用 `url` / `sha256`（用于脚本或 WASM 插件）。新客户端会按当前 `GOOS/GOARCH` 自动匹配产物；若默认 `index-v2.json` 返回 404，则自动回退读取 `index.json`。
 

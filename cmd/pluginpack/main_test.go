@@ -1,11 +1,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -103,5 +105,106 @@ func TestPluginPackMergeCatalog(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "linux/amd64") || !strings.Contains(string(raw), "darwin/arm64") {
 		t.Fatalf("merged catalog missing platforms:\n%s", string(raw))
+	}
+}
+
+func TestPluginPackSystemMonitorDarwinMachGuardAndMetrics(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuses packaging degraded darwin system-monitor without --darwin-cgo unless explicitly opted in.
+	if err := run([]string{
+		"package",
+		"--plugins-dir", pluginsDir,
+		"--plugin", "system-monitor",
+		"--targets", "darwin/arm64",
+		"--darwin-cgo=false",
+		"--output", filepath.Join(t.TempDir(), "blocked"),
+	}); err == nil || !strings.Contains(err.Error(), "Mach CGo") {
+		t.Fatalf("expected Mach CGo guard error, got %v", err)
+	}
+
+	// Explicitly opting in with --allow-darwin-nocgo allows cross-packaging for testing.
+	noCGoOut := filepath.Join(t.TempDir(), "nocgo")
+	if err := run([]string{
+		"package",
+		"--plugins-dir", pluginsDir,
+		"--plugin", "system-monitor",
+		"--targets", "darwin/arm64",
+		"--darwin-cgo=false",
+		"--allow-darwin-nocgo",
+		"--output", noCGoOut,
+	}); err != nil {
+		t.Fatalf("expected --allow-darwin-nocgo to succeed, got %v", err)
+	}
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+
+	// On macOS, default pluginpack package enables Mach CGo and produces per-core CPU rows.
+	curTarget := runtime.GOOS + "/" + runtime.GOARCH
+	machOut := filepath.Join(t.TempDir(), "mach")
+	if err := run([]string{
+		"package",
+		"--plugins-dir", pluginsDir,
+		"--plugin", "system-monitor",
+		"--targets", curTarget,
+		"--output", machOut,
+	}); err != nil {
+		t.Fatalf("default darwin system-monitor package failed: %v", err)
+	}
+
+	zipPath := filepath.Join(machOut, "packages", "system-monitor-2.0.0-"+runtime.GOOS+"-"+runtime.GOARCH+".zip")
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	extractDir := t.TempDir()
+	var binPath string
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(extractDir, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dest, data, f.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(dest) == "system-monitor" {
+			binPath = dest
+		}
+	}
+	if binPath == "" {
+		t.Fatal("system-monitor binary missing from packaged ZIP")
+	}
+
+	rpcInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["statusbar.v1","preview.markdown","preview.markdown.static"]}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"execute","params":{"command":"dashboard"}}`,
+	}, "\n") + "\n"
+	cmd := exec.Command(binPath)
+	cmd.Stdin = strings.NewReader(rpcInput)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("packaged system-monitor failed: %v\n%s", err, string(out))
+	}
+	output := string(out)
+	if !strings.Contains(output, "| CPU 0 |") {
+		t.Fatalf("packaged darwin system-monitor missing per-core Mach CPU rows:\n%s", output)
+	}
+	if strings.Contains(output, "Estimated from 1m load average") {
+		t.Fatalf("packaged darwin system-monitor fell back to load-average estimate:\n%s", output)
 	}
 }

@@ -106,7 +106,8 @@ func runPackage(args []string) error {
 	baseURL := fs.String("base-url", defaultRepository+"/releases/download/plugins-v2.0.0", "base HTTPS GitHub URL where ZIP archives will be hosted")
 	repository := fs.String("repository", defaultRepository, "source repository HTTPS URL")
 	author := fs.String("author", defaultAuthor, "catalog plugin author")
-	darwinCGo := fs.Bool("darwin-cgo", false, "enable CGo for system-monitor when building darwin targets on a macOS host")
+	darwinCGo := fs.Bool("darwin-cgo", runtime.GOOS == "darwin", "enable CGo for system-monitor when building darwin targets on a macOS host (required for native Mach per-core CPU metrics)")
+	allowDarwinNoCGo := fs.Bool("allow-darwin-nocgo", false, "explicitly allow packaging darwin system-monitor without Mach CGo (degrades CPU to load-average estimate)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -125,6 +126,9 @@ func runPackage(args []string) error {
 	}
 	ids, err := discoverPluginIDs(absPlugins, *onlyPlugin)
 	if err != nil {
+		return err
+	}
+	if err := validateDarwinCGoPolicy(ids, targets, *darwinCGo, *allowDarwinNoCGo); err != nil {
 		return err
 	}
 
@@ -272,6 +276,36 @@ func writeCatalogFile(dest string, cat plugin.Catalog) error {
 		return err
 	}
 	return os.WriteFile(dest, buf.Bytes(), 0644)
+}
+
+func validateDarwinCGoPolicy(ids []string, targets []targetPlatform, darwinCGo, allowDarwinNoCGo bool) error {
+	hasSystemMonitor := false
+	for _, id := range ids {
+		if id == "system-monitor" {
+			hasSystemMonitor = true
+			break
+		}
+	}
+	hasDarwin := false
+	for _, t := range targets {
+		if t.GOOS == "darwin" {
+			hasDarwin = true
+			break
+		}
+	}
+	if !hasSystemMonitor || !hasDarwin {
+		return nil
+	}
+	if darwinCGo {
+		if runtime.GOOS != "darwin" {
+			return errors.New("--darwin-cgo requires a macOS host to build darwin system-monitor with Mach per-core metrics; use .github/workflows/plugins-release.yml or package linux targets separately")
+		}
+		return nil
+	}
+	if !allowDarwinNoCGo {
+		return errors.New("refusing to package darwin system-monitor without Mach CGo (would degrade CPU to load-average estimate); run on macOS with --darwin-cgo, use .github/workflows/plugins-release.yml, or pass --allow-darwin-nocgo for non-release cross-compilation")
+	}
+	return nil
 }
 
 func parseTargets(raw string) ([]targetPlatform, error) {

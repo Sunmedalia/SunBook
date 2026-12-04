@@ -106,11 +106,11 @@ func TestNativeGoOfficialPluginsEndToEndInSandbox(t *testing.T) {
 		doc := &Document{
 			Path:       "/tmp/a.txt",
 			Version:    1,
-			Text:       "中 hello",
-			Selections: []Position{{Anchor: 4, Head: 9}},
+			Text:       "中 hello Straße ﬃ",
+			Selections: []Position{{Anchor: 4, Head: 9}, {Anchor: 10, Head: len("中 hello Straße ﬃ")}},
 		}
 		res, err := mgr.Invoke(context.Background(), "text-tools", Invocation{Command: "uppercase-selection", Document: doc})
-		if err != nil || len(res.Edits) != 1 || res.Edits[0].Text != "HELLO" {
+		if err != nil || len(res.Edits) != 2 || res.Edits[0].Text != "HELLO" || res.Edits[1].Text != "STRASSE FFI" {
 			t.Fatalf("text-tools uppercase failed: res=%+v err=%v", res, err)
 		}
 	})
@@ -143,6 +143,11 @@ func TestNativeGoOfficialPluginsEndToEndInSandbox(t *testing.T) {
 		dashRes, err := mgr.Invoke(context.Background(), "system-monitor", Invocation{Command: "dashboard"})
 		if err != nil || dashRes.Preview == nil || dashRes.Preview.Mode != "static" || !strings.Contains(dashRes.Preview.Text, "# System Monitor") {
 			t.Fatalf("system-monitor dashboard failed: res=%+v err=%v", dashRes, err)
+		}
+		if goruntime.GOOS == "darwin" {
+			if !strings.Contains(dashRes.Preview.Text, "| CPU 0 |") || strings.Contains(dashRes.Preview.Text, "Estimated from 1m load average") {
+				t.Fatalf("darwin system-monitor missing native Mach per-core metrics:\n%s", dashRes.Preview.Text)
+			}
 		}
 	})
 
