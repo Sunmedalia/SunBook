@@ -513,6 +513,7 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 		app      *ui.App
 		srv      *daemon.Server
 		attachCh chan ui.AttachEvent
+		attached *atomic.Bool
 		runDone  chan struct{}
 	}
 	startDaemon := func(id string) *daemonInstance {
@@ -525,11 +526,15 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 		attachCh := make(chan ui.AttachEvent, 4)
 		reloadCh := make(chan struct{}, 1)
 		shutdownCh := make(chan struct{})
+		attached := &atomic.Bool{}
 		host := &ui.DaemonHost{
 			SelfID:         id,
 			AttachCh:       attachCh,
 			ReloadConfigCh: reloadCh,
 			ShutdownCh:     shutdownCh,
+			OnStateChange: func(snap ui.DaemonSnapshot) {
+				attached.Store(snap.Attached)
+			},
 			NotifyConfigChanged: func(ctx context.Context) {
 				daemon.NotifyConfigChangedInDir(ctx, sockDir, cfgPath, id)
 			},
@@ -579,7 +584,7 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 				t.Errorf("daemon %s did not exit cleanly", id)
 			}
 		})
-		return &daemonInstance{app: app, srv: srv, attachCh: attachCh, runDone: runDone}
+		return &daemonInstance{app: app, srv: srv, attachCh: attachCh, attached: attached, runDone: runDone}
 	}
 
 	newScreen := func() *mouseStateScreen {
@@ -645,15 +650,21 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 	// daemon A, then reattach a fresh screen to daemon B and verify it starts
 	// directly with mouse capture disabled (no stale EnableMouse call).
 	close(discB)
-	time.Sleep(50 * time.Millisecond)
+	waitCond("daemon B detaches into background", func() bool {
+		return !dB.attached.Load()
+	})
 	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
-	waitCond("daemon A disables mouse capture again", func() bool {
-		return !screenA.lastOn.Load()
+	waitCond("daemon A persists mouseCapture=false to config.json", func() bool {
+		if screenA.lastOn.Load() {
+			return false
+		}
+		mc, err := config.LoadMouseCapture(cfgPath)
+		return err == nil && !mc
 	})
 	screenB2 := newScreen()
 	dB.attachCh <- ui.AttachEvent{Screen: screenB2, Handle: noopClientHandle{}}
 	waitCond("reattached daemon B starts with mouse capture disabled", func() bool {
-		return screenB2.disabled.Load() >= 1
+		return dB.attached.Load() && screenB2.disabled.Load() >= 1
 	})
 	if screenB2.enabled.Load() != 0 {
 		t.Fatalf("reattached daemon B enabled mouse capture before disabling it: enabled=%d disabled=%d", screenB2.enabled.Load(), screenB2.disabled.Load())
