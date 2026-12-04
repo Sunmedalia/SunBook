@@ -1,9 +1,13 @@
 package terminal
 
 import (
+	"io"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 )
@@ -12,14 +16,37 @@ type inputScanState int
 
 const (
 	inputStateGround inputScanState = iota
-	inputStateEscTrailing
 	inputStateCSI
-	inputStateSS3
-	inputStateString    // OSC (]), DCS (P), SOS (X), PM (^), APC (_)
-	inputStateStringEsc // saw ESC inside string, waiting for '\' (ST)
+	inputStateLnx       // Linux console F-key: ESC [ [ <byte>
+	inputStateSS2       // ESC N <byte>
+	inputStateSS3       // ESC O <params?> <byte>
+	inputStateString    // OSC (]), DCS/XDA (P), SOS (X), PM (^), APC (_)
+	inputStateStringEsc // saw ESC inside string, waiting for '\' or BEL
 )
 
-const bracketedPasteEnd = "\x1b[201~"
+const (
+	bracketedPasteEnd = "\x1b[201~"
+
+	// Match tcell/v3's escape and incomplete-sequence timeouts (input.go).
+	defaultInputEscapeTimeout = 50 * time.Millisecond
+	windowsInputEscapeTimeout = 125 * time.Millisecond
+	defaultInputSeqTimeout    = time.Second
+)
+
+func defaultEscapeTimeoutFor(goos string) time.Duration {
+	if delay, err := strconv.Atoi(os.Getenv("TCELL_ESCDELAY")); err == nil && delay > 0 {
+		return time.Duration(delay) * time.Millisecond
+	}
+	if goos == "windows" {
+		return windowsInputEscapeTimeout
+	}
+	return defaultInputEscapeTimeout
+}
+
+type inputReadResult struct {
+	data []byte
+	err  error
+}
 
 // InputTty wraps a tcell.Tty to normalize legacy ESC-prefixed Alt key
 // sequences that tcell/v3's VT parser otherwise misclassifies or discards:
@@ -27,22 +54,46 @@ const bracketedPasteEnd = "\x1b[201~"
 //   - ESC TAB (\x1b\t) -> CSI 9;3u  (Alt+Tab; tcell otherwise emits Shift+Tab, skipped on TERM=linux)
 //   - ESC \   (\x1b\)  -> CSI 92;3u (Alt+\; tcell otherwise drops it as an orphaned ST)
 //
-// Sequences inside CSI, SS3, OSC/DCS/SOS/PM/APC strings, or bracketed paste
-// (\x1b[200~ .. \x1b[201~) are never rewritten. Bare ESC at the end of a read is
-// forwarded immediately without blocking.
+// Sequences inside CSI, SS2/SS3, OSC/DCS/SOS/PM/APC strings, or bracketed paste
+// (\x1b[200~ .. \x1b[201~) are never rewritten. Ambiguous trailing ground-state
+// ESC bytes wait up to tcell's escape timeout before resolving to CSI 27 u
+// (or CSI 27;3u for double ESC), so split reads still normalize without adding
+// latency to standalone Escape. Incomplete escape sequences reset on tcell's
+// 1-second sequence timeout so keys sent after an incomplete introducer (such
+// as legacy Alt+Shift+P -> ESC P) resume normalizing once tcell recovers.
 type InputTty struct {
 	tcell.Tty
-	mu            sync.Mutex
-	linuxConsole  bool
+	mu sync.Mutex
+
+	linuxConsole bool
+	escTimeout   time.Duration
+	seqTimeout   time.Duration
+	nowFn        func() time.Time
+
 	state         inputScanState
+	stateTime     time.Time
 	csiBuf        [16]byte
 	csiLen        int
 	csiTrunc      bool
+	csiHasInterm  bool
 	inPaste       bool
 	pasteEndMatch int
-	rawBuf        []byte
-	pending       []byte
-	pendingErr    error
+
+	heldEsc   int // 0, 1, or 2 ground-state ESC bytes awaiting disambiguation
+	heldEscAt time.Time
+
+	rawBuf     []byte
+	pending    []byte
+	pendingErr error
+
+	// Single on-demand in-flight underlying read reused after ESC timeouts.
+	inFlight chan inputReadResult
+
+	// drainMu guards drainCh so Drain/Stop/Close can wake a waiting Read
+	// without acquiring mu.
+	drainMu sync.Mutex
+	drainCh chan struct{}
+	drained bool
 }
 
 // NewInputTty creates an InputTty normalizing legacy Alt key sequences for the
@@ -54,7 +105,76 @@ func NewInputTty(tty tcell.Tty, termName string) *InputTty {
 	return &InputTty{
 		Tty:          tty,
 		linuxConsole: termName == "linux" || strings.HasPrefix(termName, "linux-"),
+		escTimeout:   defaultEscapeTimeoutFor(runtime.GOOS),
+		seqTimeout:   defaultInputSeqTimeout,
+		nowFn:        time.Now,
+		drainCh:      make(chan struct{}),
 	}
+}
+
+func (t *InputTty) now() time.Time {
+	if t.nowFn != nil {
+		return t.nowFn()
+	}
+	return time.Now()
+}
+
+func (t *InputTty) drainChan() <-chan struct{} {
+	t.drainMu.Lock()
+	defer t.drainMu.Unlock()
+	if t.drainCh == nil {
+		t.drainCh = make(chan struct{})
+	}
+	return t.drainCh
+}
+
+func (t *InputTty) signalDrain() {
+	t.drainMu.Lock()
+	if t.drainCh == nil {
+		t.drainCh = make(chan struct{})
+	}
+	if !t.drained {
+		close(t.drainCh)
+		t.drained = true
+	}
+	t.drainMu.Unlock()
+}
+
+func (t *InputTty) resetDrain() {
+	t.drainMu.Lock()
+	t.drainCh = make(chan struct{})
+	t.drained = false
+	t.drainMu.Unlock()
+}
+
+func (t *InputTty) Start() error {
+	t.mu.Lock()
+	t.resetDrain()
+	t.resetSequenceStateLocked()
+	t.inPaste = false
+	t.pasteEndMatch = 0
+	t.heldEsc = 0
+	t.heldEscAt = time.Time{}
+	t.pending = t.pending[:0]
+	t.pendingErr = nil
+	t.inFlight = nil
+	t.mu.Unlock()
+	return t.Tty.Start()
+}
+
+func (t *InputTty) Drain() error {
+	t.signalDrain()
+	return t.Tty.Drain()
+}
+
+func (t *InputTty) Stop() error {
+	t.signalDrain()
+	return t.Tty.Stop()
+}
+
+func (t *InputTty) Close() error {
+	t.signalDrain()
+	return t.Tty.Close()
 }
 
 func (t *InputTty) Read(p []byte) (int, error) {
@@ -64,28 +184,187 @@ func (t *InputTty) Read(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if len(t.pending) > 0 {
-		return t.drainPendingLocked(p)
-	}
-	if t.pendingErr != nil {
-		err := t.pendingErr
-		t.pendingErr = nil
-		return 0, err
-	}
+	for {
+		if len(t.pending) > 0 {
+			return t.drainPendingLocked(p)
+		}
+		if t.pendingErr != nil {
+			if t.heldEsc > 0 {
+				t.flushRawEscLocked()
+				return t.drainPendingLocked(p)
+			}
+			err := t.pendingErr
+			t.pendingErr = nil
+			return 0, err
+		}
 
-	if cap(t.rawBuf) < len(p) {
-		t.rawBuf = make([]byte, len(p))
+		if t.heldEsc > 0 {
+			t.waitHeldEscLocked(len(p))
+			continue
+		}
+
+		data, err, drained := t.readNextLocked(len(p))
+		if drained {
+			return 0, io.EOF
+		}
+		if len(data) > 0 {
+			t.processLocked(data, t.now())
+		}
+		if err != nil {
+			t.pendingErr = err
+			if t.heldEsc > 0 {
+				t.flushRawEscLocked()
+			}
+			if len(t.pending) > 0 {
+				return t.drainPendingLocked(p)
+			}
+			t.pendingErr = nil
+			return 0, err
+		}
+		if len(t.pending) > 0 {
+			return t.drainPendingLocked(p)
+		}
+		if t.heldEsc > 0 {
+			continue
+		}
+		return 0, nil
 	}
-	raw := t.rawBuf[:len(p)]
+}
+
+func (t *InputTty) startInFlightLocked(maxBytes int) chan inputReadResult {
+	if t.inFlight != nil {
+		return t.inFlight
+	}
+	if maxBytes <= 0 {
+		maxBytes = 128
+	}
+	ch := make(chan inputReadResult, 1)
+	t.inFlight = ch
+	tty := t.Tty
+	go func() {
+		buf := make([]byte, maxBytes)
+		n, err := tty.Read(buf)
+		var data []byte
+		if n > 0 {
+			data = buf[:n]
+		}
+		ch <- inputReadResult{data: data, err: err}
+	}()
+	return ch
+}
+
+func (t *InputTty) readNextLocked(maxBytes int) (data []byte, err error, drained bool) {
+	drainCh := t.drainChan()
+	if t.inFlight != nil {
+		ch := t.inFlight
+		select {
+		case res := <-ch:
+			t.inFlight = nil
+			return res.data, res.err, false
+		case <-drainCh:
+			return nil, nil, true
+		}
+	}
+	select {
+	case <-drainCh:
+		return nil, nil, true
+	default:
+	}
+	if cap(t.rawBuf) < maxBytes {
+		t.rawBuf = make([]byte, maxBytes)
+	}
+	raw := t.rawBuf[:maxBytes]
 	n, err := t.Tty.Read(raw)
 	if n > 0 {
-		t.processLocked(raw[:n])
+		return raw[:n], err, false
 	}
-	if len(t.pending) > 0 {
-		t.pendingErr = err
-		return t.drainPendingLocked(p)
+	return nil, err, false
+}
+
+func (t *InputTty) waitHeldEscLocked(maxBytes int) {
+	drainCh := t.drainChan()
+	select {
+	case <-drainCh:
+		t.flushRawEscLocked()
+		return
+	default:
 	}
-	return 0, err
+
+	remaining := t.escTimeout - t.now().Sub(t.heldEscAt)
+	if remaining <= 0 {
+		t.flushTimedOutEscLocked()
+		return
+	}
+
+	ch := t.startInFlightLocked(maxBytes)
+	select {
+	case res := <-ch:
+		t.inFlight = nil
+		t.handleHeldEscResultLocked(res)
+		return
+	default:
+	}
+
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		t.inFlight = nil
+		t.handleHeldEscResultLocked(res)
+	case <-timer.C:
+		select {
+		case res := <-ch:
+			t.inFlight = nil
+			t.handleHeldEscResultLocked(res)
+		default:
+			t.flushTimedOutEscLocked()
+		}
+	case <-drainCh:
+		t.flushRawEscLocked()
+	}
+}
+
+func (t *InputTty) handleHeldEscResultLocked(res inputReadResult) {
+	if len(res.data) > 0 {
+		t.processLocked(res.data, t.now())
+	}
+	if res.err != nil {
+		t.pendingErr = res.err
+		if t.heldEsc > 0 {
+			t.flushRawEscLocked()
+		}
+		return
+	}
+	if len(res.data) == 0 && t.heldEsc > 0 {
+		// Underlying TTY returned (0, nil) (e.g. non-blocking drain); flush raw ESC.
+		t.flushRawEscLocked()
+	}
+}
+
+func (t *InputTty) flushTimedOutEscLocked() {
+	switch t.heldEsc {
+	case 1:
+		t.pending = append(t.pending, "\x1b[27u"...)
+	case 2:
+		t.pending = append(t.pending, "\x1b[27;3u"...)
+	}
+	t.heldEsc = 0
+}
+
+func (t *InputTty) flushRawEscLocked() {
+	for t.heldEsc > 0 {
+		t.pending = append(t.pending, 0x1b)
+		t.heldEsc--
+	}
+}
+
+func (t *InputTty) resetSequenceStateLocked() {
+	t.state = inputStateGround
+	t.stateTime = time.Time{}
+	t.csiLen = 0
+	t.csiTrunc = false
+	t.csiHasInterm = false
 }
 
 func (t *InputTty) drainPendingLocked(p []byte) (int, error) {
@@ -104,7 +383,11 @@ func (t *InputTty) drainPendingLocked(p []byte) (int, error) {
 	return n, err
 }
 
-func (t *InputTty) processLocked(raw []byte) {
+func (t *InputTty) processLocked(raw []byte, now time.Time) {
+	if !t.inPaste && t.state != inputStateGround && !t.stateTime.IsZero() && now.Sub(t.stateTime) >= t.seqTimeout {
+		t.resetSequenceStateLocked()
+	}
+
 	out := t.pending
 	for i := 0; i < len(raw); i++ {
 		b := raw[i]
@@ -113,126 +396,156 @@ func (t *InputTty) processLocked(raw []byte) {
 			t.advancePasteEndLocked(b)
 			continue
 		}
+
 		switch t.state {
 		case inputStateGround:
-			if b != 0x1b {
-				out = append(out, b)
+			if t.heldEsc == 0 {
+				if b != 0x1b {
+					out = append(out, b)
+					continue
+				}
+				t.heldEsc = 1
+				t.heldEscAt = now
 				continue
 			}
-			if i+1 >= len(raw) {
+			if b == 0x1b {
+				if t.heldEsc < 2 {
+					t.heldEsc++
+				} else {
+					out = append(out, "\x1b[27u"...)
+				}
+				t.heldEscAt = now
+				continue
+			}
+			escCount := t.heldEsc
+			t.heldEsc = 0
+			if escCount == 2 {
 				out = append(out, 0x1b)
-				t.state = inputStateEscTrailing
-				continue
 			}
-			next := raw[i+1]
-			switch next {
+			switch b {
 			case '\r':
 				out = append(out, "\x1b[13;3u"...)
-				i++
 			case '\t':
 				if !t.linuxConsole {
 					out = append(out, "\x1b[9;3u"...)
 				} else {
 					out = append(out, 0x1b, '\t')
 				}
-				i++
 			case '\\':
 				out = append(out, "\x1b[92;3u"...)
-				i++
 			case '[':
 				out = append(out, 0x1b, '[')
-				i++
 				t.state = inputStateCSI
+				t.stateTime = now
 				t.csiLen = 0
 				t.csiTrunc = false
+				t.csiHasInterm = false
 			case 'O':
 				out = append(out, 0x1b, 'O')
-				i++
 				t.state = inputStateSS3
+				t.stateTime = now
+			case 'N':
+				out = append(out, 0x1b, 'N')
+				t.state = inputStateSS2
+				t.stateTime = now
 			case ']', 'P', 'X', '^', '_':
-				out = append(out, 0x1b, next)
-				i++
+				out = append(out, 0x1b, b)
 				t.state = inputStateString
-			case 0x1b:
-				// Preserve leading ESC (e.g. ESC ESC [ D for Alt+Left) and let the
-				// next iteration inspect the second ESC normally.
-				out = append(out, 0x1b)
+				t.stateTime = now
 			default:
-				out = append(out, 0x1b, next)
-				i++
-			}
-
-		case inputStateEscTrailing:
-			if b == 0x1b {
-				t.state = inputStateGround
-				i--
-				continue
-			}
-			out = append(out, b)
-			switch b {
-			case '[':
-				t.state = inputStateCSI
-				t.csiLen = 0
-				t.csiTrunc = false
-			case 'O':
-				t.state = inputStateSS3
-			case ']', 'P', 'X', '^', '_':
-				t.state = inputStateString
-			default:
-				t.state = inputStateGround
+				out = append(out, 0x1b, b)
 			}
 
 		case inputStateCSI:
 			if b == 0x1b {
-				t.state = inputStateGround
-				i--
+				t.resetSequenceStateLocked()
+				t.heldEsc = 1
+				t.heldEscAt = now
+				continue
+			}
+			if b >= 0xC3 && b <= 0xF4 {
+				t.resetSequenceStateLocked()
+				out = append(out, b)
 				continue
 			}
 			out = append(out, b)
+			t.stateTime = now
 			if b == '$' && t.csiLen > 0 && t.csiBuf[0] != '?' {
-				t.state = inputStateGround
-			} else if (b >= 0x30 && b <= 0x3f) || (b >= 0x20 && b <= 0x2f) {
+				t.resetSequenceStateLocked()
+			} else if b >= 0x30 && b <= 0x3f {
 				if t.csiLen < len(t.csiBuf) {
 					t.csiBuf[t.csiLen] = b
 					t.csiLen++
 				} else {
 					t.csiTrunc = true
 				}
-			} else if b >= 0x40 && b <= 0x7e {
-				if !t.csiTrunc && b == '~' && string(t.csiBuf[:t.csiLen]) == "200" {
-					t.inPaste = true
-					t.pasteEndMatch = 0
+			} else if b >= 0x20 && b <= 0x2f {
+				t.csiHasInterm = true
+			} else if b >= 0x40 && b <= 0x7f {
+				if b == '[' && t.csiLen == 0 && !t.csiTrunc && !t.csiHasInterm {
+					t.state = inputStateLnx
+				} else {
+					if !t.csiTrunc && !t.csiHasInterm && b == '~' && string(t.csiBuf[:t.csiLen]) == "200" {
+						t.inPaste = true
+						t.pasteEndMatch = 0
+					}
+					t.resetSequenceStateLocked()
 				}
-				t.state = inputStateGround
 			} else {
-				t.state = inputStateGround
+				t.resetSequenceStateLocked()
 			}
+
+		case inputStateLnx, inputStateSS2:
+			out = append(out, b)
+			t.resetSequenceStateLocked()
 
 		case inputStateSS3:
 			if b == 0x1b {
-				t.state = inputStateGround
-				i--
+				t.resetSequenceStateLocked()
+				t.heldEsc = 1
+				t.heldEscAt = now
+				continue
+			}
+			if b >= 0xC3 && b <= 0xF4 {
+				t.resetSequenceStateLocked()
+				out = append(out, b)
 				continue
 			}
 			out = append(out, b)
-			if b < 0x30 || b > 0x3f {
-				t.state = inputStateGround
+			if b >= 0x30 && b <= 0x3f {
+				t.stateTime = now
+			} else {
+				t.resetSequenceStateLocked()
 			}
 
 		case inputStateString:
+			if b >= 0xC3 && b <= 0xF4 {
+				t.resetSequenceStateLocked()
+				out = append(out, b)
+				continue
+			}
 			out = append(out, b)
 			if b == 0x07 {
-				t.state = inputStateGround
+				t.resetSequenceStateLocked()
 			} else if b == 0x1b {
 				t.state = inputStateStringEsc
+				t.stateTime = now
+			} else {
+				t.stateTime = now
 			}
 
 		case inputStateStringEsc:
+			if b >= 0xC3 && b <= 0xF4 {
+				t.resetSequenceStateLocked()
+				out = append(out, b)
+				continue
+			}
 			out = append(out, b)
 			if b == '\\' || b == 0x07 {
-				t.state = inputStateGround
-			} else if b != 0x1b {
+				t.resetSequenceStateLocked()
+			} else {
 				t.state = inputStateString
+				t.stateTime = now
 			}
 		}
 	}
@@ -245,7 +558,7 @@ func (t *InputTty) advancePasteEndLocked(b byte) {
 		if t.pasteEndMatch == len(bracketedPasteEnd) {
 			t.inPaste = false
 			t.pasteEndMatch = 0
-			t.state = inputStateGround
+			t.resetSequenceStateLocked()
 		}
 		return
 	}

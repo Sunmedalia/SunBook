@@ -58,6 +58,43 @@ func readAllChunks(t *testing.T, r io.Reader, bufSize int) string {
 	}
 }
 
+func readNextKey(t *testing.T, scr tcell.Screen, timeout time.Duration) *tcell.EventKey {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case ev := <-scr.EventQ():
+			if ke, ok := ev.(*tcell.EventKey); ok {
+				return ke
+			}
+		case <-deadline:
+			t.Fatalf("timed out after %v waiting for EventKey", timeout)
+		}
+	}
+}
+
+func newPipeTcellScreen(t *testing.T, termName string) (tcell.Screen, *ColorTty, *InputTty, *io.PipeWriter) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	raw := &pipeTestTTY{r: pr, w: pw}
+	inputTTY := NewInputTty(raw, termName)
+	colorTTY := NewColorTty(inputTTY)
+
+	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		scr.Fini()
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	return scr, colorTTY, inputTTY, pw
+}
+
 func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -79,6 +116,41 @@ func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T
 			chunks: [][]byte{[]byte("\x1b\r")},
 			want:   "\x1b[13;3u",
 			bufSz:  3,
+		},
+		{
+			name:   "legacy alt+enter with 1-byte caller buffer",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1b\r")},
+			want:   "\x1b[13;3u",
+			bufSz:  1,
+		},
+		{
+			name:   "split legacy alt+enter across reads",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1b"), []byte("\r")},
+			want:   "\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "text followed by split legacy alt+enter",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("hi\x1b"), []byte("\r")},
+			want:   "hi\x1b[13;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "split legacy alt+tab across reads",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1b"), []byte("\t")},
+			want:   "\x1b[9;3u",
+			bufSz:  64,
+		},
+		{
+			name:   "split legacy alt+backslash across reads",
+			term:   "xterm-256color",
+			chunks: [][]byte{[]byte("\x1b"), []byte("\\")},
+			want:   "\x1b[92;3u",
+			bufSz:  64,
 		},
 		{
 			name:   "legacy alt+tab on xterm",
@@ -121,21 +193,21 @@ func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T
 			bufSz: 64,
 		},
 		{
-			name:   "bracketed paste untouched even with split markers",
+			name:   "bracketed paste untouched even with split markers and trailing split alt+enter",
 			term:   "xterm-256color",
-			chunks: [][]byte{[]byte("\x1b[20"), []byte("0~\x1b\r\x1b\t\x1b\\\x1b[20"), []byte("1~\x1b\r")},
+			chunks: [][]byte{[]byte("\x1b[20"), []byte("0~\x1b\r\x1b\t\x1b\\\x1b[20"), []byte("1~\x1b"), []byte("\r")},
 			want:   "\x1b[200~\x1b\r\x1b\t\x1b\\\x1b[201~\x1b[13;3u",
 			bufSz:  64,
 		},
 		{
-			name:   "double esc sequences preserved",
+			name:   "double esc sequences preserved across splits",
 			term:   "xterm-256color",
-			chunks: [][]byte{[]byte("\x1b\x1b[D"), []byte("\x1b\x1b")},
-			want:   "\x1b\x1b[D\x1b\x1b",
+			chunks: [][]byte{[]byte("\x1b"), []byte("\x1b[D"), []byte("\x1b\x1b"), []byte("\r"), []byte("\x1b\x1b")},
+			want:   "\x1b\x1b[D\x1b\x1b[13;3u\x1b\x1b",
 			bufSz:  64,
 		},
 		{
-			name:   "trailing bare esc returns immediately without rewrite",
+			name:   "split esc+letter passes through",
 			term:   "xterm-256color",
 			chunks: [][]byte{[]byte("\x1b"), []byte("a")},
 			want:   "\x1ba",
@@ -156,19 +228,7 @@ func TestInputTtyNormalizesLegacyAltKeysAndPreservesProtocolStrings(t *testing.T
 }
 
 func TestColorTtyWrappingInputTtyPreservesOSCColorsAndParsesLegacyAltKeys(t *testing.T) {
-	pr, pw := io.Pipe()
-	raw := &pipeTestTTY{r: pr, w: pw}
-	inputTTY := NewInputTty(raw, "xterm-256color")
-	colorTTY := NewColorTty(inputTTY)
-
-	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := scr.Init(); err != nil {
-		t.Fatal(err)
-	}
-	defer scr.Fini()
+	scr, colorTTY, _, pw := newPipeTcellScreen(t, "xterm-256color")
 
 	// Send OSC 10/11 replies terminated by ST (\x1b\), followed by legacy Alt+Enter, Alt+Tab, Alt+\.
 	go func() {
@@ -181,32 +241,282 @@ func TestColorTtyWrappingInputTtyPreservesOSCColorsAndParsesLegacyAltKeys(t *tes
 		_, _ = pw.Write([]byte("\x1b\\"))
 	}()
 
-	var got []*tcell.EventKey
-	deadline := time.After(2 * time.Second)
-	for len(got) < 3 {
-		select {
-		case ev := <-scr.EventQ():
-			if ke, ok := ev.(*tcell.EventKey); ok {
-				got = append(got, ke)
-			}
-		case <-deadline:
-			t.Fatalf("timed out waiting for 3 key events, got %d: %+v", len(got), got)
-		}
-	}
+	got0 := readNextKey(t, scr, 2*time.Second)
+	got1 := readNextKey(t, scr, 2*time.Second)
+	got2 := readNextKey(t, scr, 2*time.Second)
 
-	if got[0].Key() != tcell.KeyEnter || got[0].Modifiers() != tcell.ModAlt {
-		t.Fatalf("legacy Alt+Enter parsed as key=%v mod=%v str=%q, want KeyEnter+ModAlt", got[0].Key(), got[0].Modifiers(), got[0].Str())
+	if got0.Key() != tcell.KeyEnter || got0.Modifiers() != tcell.ModAlt {
+		t.Fatalf("legacy Alt+Enter parsed as key=%v mod=%v str=%q, want KeyEnter+ModAlt", got0.Key(), got0.Modifiers(), got0.Str())
 	}
-	if got[1].Key() != tcell.KeyTab || got[1].Modifiers() != tcell.ModAlt {
-		t.Fatalf("legacy Alt+Tab parsed as key=%v mod=%v str=%q, want KeyTab+ModAlt", got[1].Key(), got[1].Modifiers(), got[1].Str())
+	if got1.Key() != tcell.KeyTab || got1.Modifiers() != tcell.ModAlt {
+		t.Fatalf("legacy Alt+Tab parsed as key=%v mod=%v str=%q, want KeyTab+ModAlt", got1.Key(), got1.Modifiers(), got1.Str())
 	}
-	if got[2].Key() != tcell.KeyRune || got[2].Str() != `\` || got[2].Modifiers() != tcell.ModAlt {
-		t.Fatalf("legacy Alt+\\ parsed as key=%v mod=%v str=%q, want KeyRune(\\)+ModAlt", got[2].Key(), got[2].Modifiers(), got[2].Str())
+	if got2.Key() != tcell.KeyRune || got2.Str() != `\` || got2.Modifiers() != tcell.ModAlt {
+		t.Fatalf("legacy Alt+\\ parsed as key=%v mod=%v str=%q, want KeyRune(\\)+ModAlt", got2.Key(), got2.Modifiers(), got2.Str())
 	}
 
 	colors := colorTTY.DefaultColors()
 	if colors.Foreground != tcell.GetColor("#112233") || colors.Background != tcell.GetColor("#445566") {
 		t.Fatalf("ColorTty lost OSC 10/11 replies through InputTty: %+v", colors)
+	}
+}
+
+func TestInputTtySplitReadsNormalizeLegacyAltKeysInTcell(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	go func() {
+		// Split ESC and CR across consecutive writes (the exact stream split case).
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\r'})
+
+		time.Sleep(10 * time.Millisecond)
+		// Text ending in ESC followed by CR in the next write.
+		_, _ = pw.Write([]byte("a\x1b"))
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\r'})
+
+		time.Sleep(10 * time.Millisecond)
+		// Split ESC and TAB.
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\t'})
+
+		time.Sleep(10 * time.Millisecond)
+		// Split ESC and \.
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\\'})
+
+		time.Sleep(10 * time.Millisecond)
+		// Split CSI arrow sequence.
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("[A"))
+
+		time.Sleep(10 * time.Millisecond)
+		// Split double-ESC Alt+Left.
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte("[D"))
+	}()
+
+	checks := []struct {
+		name string
+		key  tcell.Key
+		str  string
+		mod  tcell.ModMask
+	}{
+		{"split Alt+Enter", tcell.KeyEnter, "", tcell.ModAlt},
+		{"preceding rune a", tcell.KeyRune, "a", tcell.ModNone},
+		{"trailing-ESC Alt+Enter", tcell.KeyEnter, "", tcell.ModAlt},
+		{"split Alt+Tab", tcell.KeyTab, "", tcell.ModAlt},
+		{"split Alt+\\", tcell.KeyRune, `\`, tcell.ModAlt},
+		{"split Up arrow", tcell.KeyUp, "", tcell.ModNone},
+		{"split double-ESC Alt+Left", tcell.KeyLeft, "", tcell.ModAlt},
+	}
+
+	for _, want := range checks {
+		got := readNextKey(t, scr, 2*time.Second)
+		if got.Key() != want.key || got.Str() != want.str || got.Modifiers() != want.mod {
+			t.Fatalf("%s: got key=%v str=%q mod=%v, want key=%v str=%q mod=%v",
+				want.name, got.Key(), got.Str(), got.Modifiers(), want.key, want.str, want.mod)
+		}
+	}
+}
+
+func TestInputTtyStandaloneEscapeRemainsResponsiveInTcell(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	start := time.Now()
+	if _, err := pw.Write([]byte{0x1b}); err != nil {
+		t.Fatal(err)
+	}
+
+	esc := readNextKey(t, scr, 500*time.Millisecond)
+	elapsed := time.Since(start)
+	if esc.Key() != tcell.KeyEscape || esc.Modifiers() != tcell.ModNone {
+		t.Fatalf("standalone ESC parsed as key=%v mod=%v str=%q, want KeyEscape+ModNone", esc.Key(), esc.Modifiers(), esc.Str())
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("standalone ESC took %v, want responsive delivery (<300ms)", elapsed)
+	}
+
+	// A plain Enter arriving after Escape must not be combined with the already-emitted ESC.
+	if _, err := pw.Write([]byte{'\r'}); err != nil {
+		t.Fatal(err)
+	}
+	enter := readNextKey(t, scr, 500*time.Millisecond)
+	if enter.Key() != tcell.KeyEnter || enter.Modifiers() != tcell.ModNone {
+		t.Fatalf("Enter after Escape parsed as key=%v mod=%v str=%q, want KeyEnter+ModNone", enter.Key(), enter.Modifiers(), enter.Str())
+	}
+
+	// Subsequent split Alt+Enter must still normalize via the reused reader path.
+	go func() {
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\r'})
+	}()
+	altEnter := readNextKey(t, scr, 500*time.Millisecond)
+	if altEnter.Key() != tcell.KeyEnter || altEnter.Modifiers() != tcell.ModAlt {
+		t.Fatalf("split Alt+Enter after Escape parsed as key=%v mod=%v str=%q, want KeyEnter+ModAlt", altEnter.Key(), altEnter.Modifiers(), altEnter.Str())
+	}
+}
+
+func TestInputTtyResetsIncompleteStringAfterTcellTimeout(t *testing.T) {
+	scr, _, _, pw := newPipeTcellScreen(t, "xterm-256color")
+
+	// Legacy Alt+Shift+P sends ESC P (DCS/XDA introducer). Wait for tcell's
+	// 1-second sequence timeout to emit Alt+P and reset its parser.
+	if _, err := pw.Write([]byte("\x1bP")); err != nil {
+		t.Fatal(err)
+	}
+	altP := readNextKey(t, scr, 3*time.Second)
+	if altP.Key() != tcell.KeyRune || altP.Str() != "P" || altP.Modifiers() != tcell.ModAlt {
+		t.Fatalf("timed-out ESC P parsed as key=%v str=%q mod=%v, want KeyRune(P)+ModAlt", altP.Key(), altP.Str(), altP.Modifiers())
+	}
+
+	// Immediately send single-write Alt+Enter, Alt+Tab, Alt+\, and split Alt+Enter.
+	go func() {
+		_, _ = pw.Write([]byte("\x1b\r"))
+		time.Sleep(10 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b\t"))
+		time.Sleep(10 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b\\"))
+		time.Sleep(10 * time.Millisecond)
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write([]byte{'\r'})
+	}()
+
+	checks := []struct {
+		name string
+		key  tcell.Key
+		str  string
+		mod  tcell.ModMask
+	}{
+		{"Alt+Enter after ESC P timeout", tcell.KeyEnter, "", tcell.ModAlt},
+		{"Alt+Tab after ESC P timeout", tcell.KeyTab, "", tcell.ModAlt},
+		{"Alt+\\ after ESC P timeout", tcell.KeyRune, `\`, tcell.ModAlt},
+		{"split Alt+Enter after ESC P timeout", tcell.KeyEnter, "", tcell.ModAlt},
+	}
+
+	for _, want := range checks {
+		got := readNextKey(t, scr, 2*time.Second)
+		if got.Key() != want.key || got.Str() != want.str || got.Modifiers() != want.mod {
+			t.Fatalf("%s: got key=%v str=%q mod=%v, want key=%v str=%q mod=%v",
+				want.name, got.Key(), got.Str(), got.Modifiers(), want.key, want.str, want.mod)
+		}
+	}
+}
+
+func TestInputTtyResetsAllIncompleteSequenceStatesOnTimeout(t *testing.T) {
+	introducers := []struct {
+		name string
+		seq  string
+	}{
+		{"DCS ESC P", "\x1bP"},
+		{"OSC ESC ]", "\x1b]"},
+		{"SOS ESC X", "\x1bX"},
+		{"PM ESC ^", "\x1b^"},
+		{"APC ESC _", "\x1b_"},
+		{"incomplete ST inside DCS", "\x1bPfoo\x1b"},
+		{"incomplete CSI", "\x1b[1"},
+		{"incomplete Linux F-key", "\x1b[["},
+		{"incomplete SS3", "\x1bO"},
+		{"incomplete SS2", "\x1bN"},
+	}
+
+	for _, tc := range introducers {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			raw := &chunkedTestTTY{chunks: [][]byte{[]byte(tc.seq), []byte("\x1b\r\x1b\t\x1b\\")}}
+			in := NewInputTty(raw, "xterm-256color")
+			in.nowFn = func() time.Time { return now }
+
+			buf := make([]byte, 64)
+			n, err := in.Read(buf)
+			if err != nil {
+				t.Fatalf("first Read failed: %v", err)
+			}
+			if got := string(buf[:n]); got != tc.seq {
+				t.Fatalf("first Read = %q, want %q", got, tc.seq)
+			}
+
+			// Advance past tcell's 1-second incomplete-sequence timeout.
+			now = now.Add(defaultInputSeqTimeout + time.Millisecond)
+
+			n, err = in.Read(buf)
+			if err != nil {
+				t.Fatalf("second Read failed: %v", err)
+			}
+			want := "\x1b[13;3u\x1b[9;3u\x1b[92;3u"
+			if got := string(buf[:n]); got != want {
+				t.Fatalf("after timeout Read = %q, want %q", got, want)
+			}
+		})
+	}
+
+	// Verify an OSC string that receives its ST *before* the timeout is still preserved.
+	now := time.Unix(2000, 0)
+	raw := &chunkedTestTTY{chunks: [][]byte{[]byte("\x1b]10;rgb:1111/2222/3333"), []byte("\x1b\\\x1b\r")}}
+	in := NewInputTty(raw, "xterm-256color")
+	in.nowFn = func() time.Time { return now }
+
+	buf := make([]byte, 64)
+	if _, err := in.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(defaultInputSeqTimeout / 2)
+	n, err := in.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n]); got != "\x1b\\\x1b[13;3u" {
+		t.Fatalf("in-window ST + Alt+Enter = %q, want %q", got, "\x1b\\\x1b[13;3u")
+	}
+}
+
+func TestInputTtyDrainUnblocksWaitingEscRead(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	raw := &pipeTestTTY{r: pr, w: pw}
+	in := NewInputTty(raw, "xterm-256color")
+	in.escTimeout = 2 * time.Second
+
+	go func() {
+		_, _ = pw.Write([]byte{0x1b})
+	}()
+
+	done := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 32)
+		n, _ := in.Read(buf)
+		done <- string(buf[:n])
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	_ = in.Drain()
+
+	select {
+	case got := <-done:
+		if got != "\x1b" {
+			t.Fatalf("drained waiting ESC read = %q, want raw ESC", got)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("InputTty.Drain did not unblock Read waiting on held ESC")
+	}
+}
+
+func TestInputTtyRespectsTcellEscDelayEnv(t *testing.T) {
+	t.Setenv("TCELL_ESCDELAY", "80")
+	in := NewInputTty(&chunkedTestTTY{}, "xterm-256color")
+	if in.escTimeout != 80*time.Millisecond {
+		t.Fatalf("escTimeout = %v, want 80ms", in.escTimeout)
 	}
 }
 
@@ -226,42 +536,24 @@ func (p *pipeTestTTY) WindowSize() (tty.WindowSize, error) {
 func (p *pipeTestTTY) Read(b []byte) (int, error)  { return p.r.Read(b) }
 func (p *pipeTestTTY) Write(b []byte) (int, error) { return len(b), nil }
 
-func TestInputTtyDoesNotBlockOnLoneTrailingEsc(t *testing.T) {
+func TestInputTtySplitOscBeforeTimeoutPreservesST(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pr.Close()
 	defer pw.Close()
 
 	in := NewInputTty(&pipeTestTTY{r: pr, w: pw}, "xterm-256color")
 	go func() {
-		_, _ = pw.Write([]byte("\x1b"))
-	}()
-
-	done := make(chan string, 1)
-	go func() {
-		buf := make([]byte, 32)
-		n, _ := in.Read(buf)
-		done <- string(buf[:n])
-	}()
-
-	select {
-	case s := <-done:
-		if s != "\x1b" {
-			t.Fatalf("got %q, want lone ESC", s)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("InputTty.Read blocked on lone ESC")
-	}
-
-	// Subsequent OSC reply starting with ']' after the split ESC must still be recognized as a string.
-	go func() {
+		_, _ = pw.Write([]byte{0x1b})
+		time.Sleep(5 * time.Millisecond)
 		_, _ = pw.Write([]byte("]10;rgb:0000/0000/0000\x1b\\"))
 	}()
+
 	buf := make([]byte, 64)
 	n, err := in.Read(buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(buf[:n]); !strings.HasSuffix(got, "\x1b\\") {
-		t.Fatalf("split OSC ST was rewritten: %q", got)
+	if got := string(buf[:n]); !strings.HasSuffix(got, "\x1b\\") || !strings.HasPrefix(got, "\x1b]10;") {
+		t.Fatalf("split OSC reply was mangled: %q", got)
 	}
 }
