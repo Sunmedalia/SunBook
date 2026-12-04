@@ -29,7 +29,7 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-本版新增功能和升级说明见 [v0.5.1 发布说明](docs/releases/v0.5.1.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.5.2 发布说明](docs/releases/v0.5.2.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
@@ -37,21 +37,21 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook` 单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
 
-| 平台 | v0.5.1 安装包 |
+| 平台 | v0.5.2 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.5.1_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.5.1_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.5.1_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.5.1_linux_arm64.tar.gz` |
+| macOS · Apple Silicon | `sunbook_0.5.2_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.5.2_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.5.2_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.5.2_linux_arm64.tar.gz` |
 
 例如在 Apple Silicon Mac 上下载、校验并安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.1/sunbook_0.5.1_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.1/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.2/sunbook_0.5.2_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.2/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.5.1_darwin_arm64.tar.gz
+tar -xzf sunbook_0.5.2_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -287,7 +287,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 make build                  # 构建本机程序
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.5.1 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.5.2 --os darwin --arch arm64
 python3 scripts/verify_release.py dist/*.tar.gz
 ```
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+- **Mouse Capture 全程序实时同步**：切换 **Settings → Mouse Capture** / `Alt+M` 或直接编辑 `config.json` 后，立即同步至所有运行中的 SunBook 窗口与同配置后台守护进程（含后台定时轮询与重连加载），`sunbook --doctor` 新增鼠标捕获状态输出，并自动清理配置中的大小写别名。
+- **原生 Go 插件与 Schema v2 多平台插件商店**：新增纯 Go 插件 SDK（`sdk/go/sunbookplugin`）与 6 款官方原生 Go 插件（`ai-complete`、`ai-explain`、`markdown-tools`、`send-to-terminal`、`system-monitor`、`text-tools`），无需 Python 运行时；插件商店升级至 Schema v2，支持多平台二进制包打包、平台感知更新检测与 SHA-256 校验。
+- **紧凑界面模式（Compact UI）**：新增 **Settings → Compact UI**（`"compactUI"`，默认开启），精简顶栏按钮、面板标签与长终端会话名称，在窄终端下保留更多工作空间。
+- **单击只读预览与 Explorer 顶栏优化**：在 Explorer 或搜索结果中单击文件默认以只读预览标签打开，再次单击文件、预览标签或 `READ-ONLY` 徽标即可切换为可编辑（定义/引用/问题列表/终端路径跳转不误解锁，支持只读预览下另存为）；Explorer 顶栏按钮重新按左右分组，窄栏下保持完整可见。
+
 ## 0.5.1
 
 - 新增智能代码补全弹窗。支持 LSP 触发字符、实时模糊筛选、键盘和鼠标选取，以及基于语法树、打开文件和语言关键字的本地补全。
