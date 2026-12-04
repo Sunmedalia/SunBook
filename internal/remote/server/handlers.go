@@ -700,8 +700,9 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = st.Close()
+		var pid int
 		if cmd.Process != nil {
-			pid := cmd.Process.Pid
+			pid = cmd.Process.Pid
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 		}
@@ -710,10 +711,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 			_ = cmd.Wait()
 			close(waitDone)
 		}()
-		select {
-		case <-waitDone:
-		case <-time.After(500 * time.Millisecond):
-		}
+		waitProcessGroupGone(pid, waitDone, 500*time.Millisecond)
 		return protocol.LSPOpenResult{}, context.Canceled
 	}
 	c.nextID++
@@ -744,7 +742,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		_, _ = io.Copy(st, stdout)
 		_ = cmd.Wait()
 		close(ml.done)
-		_ = st.Close()
+		ml.stop()
 		c.mu.Lock()
 		if c.lsps[id] == ml {
 			delete(c.lsps, id)

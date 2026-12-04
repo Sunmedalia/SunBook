@@ -421,11 +421,40 @@ func (p *managedPTY) stop() {
 	}
 }
 
+func processGroupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func waitProcessGroupGone(pgid int, leaderDone <-chan struct{}, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		leaderExited := leaderDone == nil
+		if !leaderExited {
+			select {
+			case <-leaderDone:
+				leaderExited = true
+			default:
+			}
+		}
+		if leaderExited && !processGroupAlive(pgid) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (l *managedLSP) stop() {
 	l.stopOnce.Do(func() {
 		defer close(l.stopped)
 		if l.cancel != nil {
-			l.cancel()
+			defer l.cancel()
 		}
 		if l.stream != nil {
 			_ = l.stream.Close()
@@ -433,15 +462,13 @@ func (l *managedLSP) stop() {
 		if l.cmd != nil && l.cmd.Process != nil {
 			pid := l.cmd.Process.Pid
 			_ = syscall.Kill(-pid, syscall.SIGTERM)
-			select {
-			case <-l.done:
-			case <-time.After(300 * time.Millisecond):
+			if !waitProcessGroupGone(pid, l.done, 300*time.Millisecond) {
+				if l.cancel != nil {
+					l.cancel()
+				}
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 				_ = l.cmd.Process.Kill()
-				select {
-				case <-l.done:
-				case <-time.After(200 * time.Millisecond):
-				}
+				waitProcessGroupGone(pid, l.done, 500*time.Millisecond)
 			}
 		}
 	})
