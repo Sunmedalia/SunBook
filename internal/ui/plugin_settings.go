@@ -69,6 +69,8 @@ func (a *App) editPluginSetting(manifest plugin.Manifest, field plugin.Setting, 
 	if field.Secret {
 		initial = ""
 		placeholder = "New API key (hidden); empty keeps current key"
+	} else if placeholder == "" && field.Type == "integer" {
+		placeholder = fmt.Sprintf("Integer (%d–%d)", field.Minimum, field.Maximum)
 	}
 	m := &modal{Title: manifest.Name + " · " + field.Title, Input: initial, Placeholder: placeholder,
 		InputEnabled: true, Secret: field.Secret, Compact: true,

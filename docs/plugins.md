@@ -370,7 +370,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - `maxPrefixBytes`（可选）：光标前窗口字节上限，默认 `12288`（`256`–`65536`）；`maxSuffixBytes`（可选）：光标后窗口字节上限，默认 `4096`（`0`–`32768`）。宿主按 UTF-8 字素边界裁剪，不会发送整篇大文件。
 - `languages`（可选）：留空表示所有语言，否则最多 64 个小写语言标识。
 - 隐私与安全边界：未信任/只读工作区默认禁用；默认排除 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`、`*secret*`、`*credentials*` 与 `*.plugin-settings.json`（可通过 `inlineCompletionExclude` 配置追加）。用户可在 Settings → Code Completion… 一键开关。
-- 调用与异步轮询：宿主通过 `execute` 传入 `inlineCompletion` 上下文（`path`、`language`、`version`、`line`、`column`、`prefix`、`suffix`、`triggerKind`、`requestId`），不传 `document` 与 `terminals`，单次超时 2 秒；若插件正在执行用户命令则返回忙并静默跳过。耗时 HTTP 模型调用应在插件后台线程执行，新 `requestId` 自动取代旧任务并立即返回 `{"pending":true}`，宿主约每 150ms 静默轮询（总等待上限约 12 秒，期间用户按键立即取消）。
+- 调用与异步轮询：宿主通过 `execute` 传入 `inlineCompletion` 上下文（`path`、`language`、`version`、`line`、`column`、`prefix`、`suffix`、`triggerKind`、`requestId`），不传 `document` 与 `terminals`，单次超时 2 秒；若插件正在执行用户命令则返回忙并静默跳过。耗时 HTTP 模型调用应在插件后台线程执行，新 `requestId` 自动取代旧任务并立即返回 `{"pending":true}`，宿主约每 150ms 静默轮询（默认总等待上限 12 秒，期间状态栏显示 `Completing…`，用户按键立即取消；若插件在清单 `settings` 中显式声明了整数类型的 `timeout-seconds` 设置，宿主会将总等待上限对齐为 `timeout-seconds + 2` 秒，并限制在 `12`–`62` 秒之间）。
 - 响应对象：`{"inlineCompletion":{"items":[{"text":"return err\n}"}]}}`，最多 3 条候选；每条 `text` 须为合法 UTF-8，无 NUL 与不安全控制/零宽格式字符（仅允许 `\n` 与 `\t`），上限 8 KiB、32 行，不得与 `edits`、`preview`、`terminal` 或 `statusBar` 同时返回。
 
-[AI Complete](../examples/ai-complete) 是可安装示例插件，支持 OpenAI-compatible FIM（`/v1/completions`）与 Chat Completions 双模式、本地 32 条 LRU 缓存、后台线程非阻塞轮询与连接测试。
+[AI Complete](../examples/ai-complete)（以及零依赖原生 Go 版本 [plugins/ai-complete](../plugins/ai-complete)）是官方行内补全插件，支持 `auto` / `fim` / `chat` 模式（OpenAI-compatible `/v1/completions`、Ollama `/api/generate` 与 `/api/chat`、Chat Completions `/v1/chat/completions`）、推理模型 `<think>` 清洗、本地 32 条 LRU 缓存、后台线程非阻塞轮询与连接测试。
