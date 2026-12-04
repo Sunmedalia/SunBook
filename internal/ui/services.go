@@ -87,7 +87,7 @@ func (a *App) toggleTree() {
 	}
 }
 func (a *App) jump(path string, line, col int) {
-	if e := a.open(path); e != nil {
+	if e := a.openNavigate(path); e != nil {
 		a.showError(e)
 		return
 	}
@@ -380,7 +380,7 @@ func (a *App) definition(references bool) {
 				return
 			}
 			origin, hasOrigin := a.currentJumpLocation()
-			if e := a.open(p); e != nil {
+			if e := a.openNavigate(p); e != nil {
 				a.showError(e)
 				return
 			}
@@ -413,6 +413,9 @@ func (a *App) definition(references bool) {
 	})
 }
 func (a *App) format() {
+	if a.requireEditorWritable() {
+		return
+	}
 	d := a.view().Doc
 	key, _ := config.Language(d.Path)
 	if key == "python" {
@@ -436,6 +439,9 @@ func (a *App) format() {
 					return
 				}
 				if out != s {
+					if a.requireDocumentWritable(d) {
+						return
+					}
 					a.apply([]text.Edit{{Start: 0, End: d.Buffer.Len(), Text: out}})
 				}
 			})
@@ -454,12 +460,20 @@ func (a *App) format() {
 			return
 		}
 		sort.Slice(changes, func(i, j int) bool { return changes[i].Start < changes[j].Start })
-		if len(changes) > 0 && !a.apply(changes) {
-			a.notify("Formatting returned overlapping edits")
+		if len(changes) > 0 {
+			if a.requireDocumentWritable(d) {
+				return
+			}
+			if !a.apply(changes) {
+				a.notify("Formatting returned overlapping edits")
+			}
 		}
 	})
 }
 func (a *App) renameSymbol() {
+	if a.requireEditorWritable() {
+		return
+	}
 	a.prompt("Rename Symbol", "", func(name string) {
 		if strings.TrimSpace(name) == "" {
 			return
@@ -476,6 +490,9 @@ func (a *App) renameSymbol() {
 }
 
 func (a *App) codeActions() {
+	if a.requireEditorWritable() {
+		return
+	}
 	d := a.view().Doc
 	c := a.opened[d]
 	if c == nil {
@@ -554,6 +571,9 @@ func (a *App) codeActions() {
 }
 
 func (a *App) runCodeAction(d *editor.Document, c *lsp.Client, version int, act lsp.CodeAction) {
+	if a.requireDocumentWritable(d) {
+		return
+	}
 	if a.view().Doc != d || d.Buffer.Version != version {
 		a.notify("Document changed; code action cancelled")
 		return
@@ -624,6 +644,9 @@ func (a *App) applyCodeActionEdit(d *editor.Document, title string, ws lsp.Works
 				a.notify("Code action contains overlapping edits")
 				return
 			}
+		}
+		if a.requireDocumentWritable(d) {
+			return
 		}
 		if !a.apply(edits) {
 			a.notify("Code action contains conflicting edits")
@@ -805,6 +828,8 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 			if !p.opened {
 				a.addDocument(p.doc)
 				a.startLanguage(p.doc)
+			} else {
+				a.keepDocument(p.doc)
 			}
 			a.activate(p.doc)
 			a.apply(p.edits)

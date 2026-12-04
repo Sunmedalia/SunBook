@@ -121,10 +121,13 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   folders (`■`/`□`) with zero Nerd Font or Emoji requirements. Choose any mode
   under **Settings → File Icons…** with a live split-pane preview; switching
   applies immediately and persists to the active configuration.
-- Single-click a file in Explorer or a Search result to preview it in an italic
-  tab. Selecting another file reuses that preview tab. Double-click the file or
-  its tab to keep it open; editing, saving, or dragging the tab also keeps it.
-  Enter, Open / Quick Open, and opening in a split keep files open immediately.
+- Single-click a file in Explorer or a Search result to open it in an italic
+  **read-only preview** tab (preventing accidental edits while browsing; the
+  status bar and breadcrumb bar show a clickable `READ-ONLY` indicator).
+  Selecting another file reuses that preview tab. Click the active preview file,
+  the same Search match, the focused preview tab, or the `READ-ONLY` badge again
+  to unlock it for editing (dragging the tab also unlocks it). Enter,
+  Open / Quick Open, and opening in a split open files directly for editing.
   Existing open files and unsaved changes are preserved when browsing previews.
 - Click, drag, double-click a word, triple-click a line, scroll with the wheel.
 - Editor groups, comparison panes, and text dialogs have a one-column scrollbar

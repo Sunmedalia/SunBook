@@ -13,7 +13,7 @@ import (
 func (a *App) buttonEnabled(id string) bool {
 	if id == "plugins.previewApply" {
 		p := a.pluginPreview()
-		return p != nil && !p.ApplyWhenReady && (!a.readOnly || p.StaticBuffer != nil)
+		return p != nil && !p.ApplyWhenReady && (!a.isDocumentReadOnly(p.Outcome.doc) || p.StaticBuffer != nil)
 	}
 	if id == "plugins.previewToggle" || id == "plugins.previewClose" || id == "plugins.previewCopy" {
 		return a.pluginPreview() != nil
@@ -25,6 +25,9 @@ func (a *App) buttonEnabled(id string) bool {
 		return false
 	}
 	if a.readOnly && readOnlyBlockedCommand(id) {
+		return false
+	}
+	if a.isPreviewCommandBlocked(id) {
 		return false
 	}
 	switch id {

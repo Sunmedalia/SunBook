@@ -96,7 +96,7 @@ func (a *App) dismissCompletion() {
 }
 
 func (a *App) scheduleCompletion(delay time.Duration, triggerKind int, triggerChar string) {
-	if a.focus != "editor" || a.modal != nil || a.readOnly {
+	if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
 		return
 	}
 	a.completionDue = time.Now().Add(delay)
@@ -124,9 +124,9 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 	if a.focus != "editor" || a.modal != nil || a.view() == nil {
 		return
 	}
-	if a.readOnly {
+	if a.isActiveDocReadOnly() {
 		if manual {
-			a.requireWritable()
+			a.requireEditorWritable()
 		}
 		return
 	}
@@ -963,7 +963,7 @@ func (a *App) refilterCompletion() {
 
 // handleCompletionAfterType updates or schedules popup completion after typing s.
 func (a *App) handleCompletionAfterType(typed string) {
-	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.readOnly {
+	if a.focus != "editor" || a.modal != nil || a.view() == nil || a.isActiveDocReadOnly() {
 		return
 	}
 	v := a.view()
@@ -1127,7 +1127,7 @@ func (a *App) handleCompletionMouse(x, y int, fresh bool, wheel int) bool {
 }
 
 func (a *App) acceptCompletion() {
-	if a.requireWritable() {
+	if a.requireEditorWritable() {
 		return
 	}
 	c := a.completion

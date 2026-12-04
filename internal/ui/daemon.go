@@ -231,7 +231,6 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
 	a.scrollDrag = nil
-	a.fileClick = fileClick{}
 
 	a.applyMouseCapture()
 	a.screen.EnablePaste()

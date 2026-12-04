@@ -81,16 +81,7 @@ func (a *App) recordJumpFrom(origin jumpLocation, ok bool) {
 
 func (a *App) restoreJumpLocation(loc jumpLocation) bool {
 	if loc.Path != "" {
-		var openDoc *editor.Document
-		for _, d := range a.docs {
-			if d.Path == loc.Path {
-				openDoc = d
-				break
-			}
-		}
-		if openDoc != nil {
-			a.activate(openDoc)
-		} else if err := a.open(loc.Path); err != nil {
+		if err := a.openNavigate(loc.Path); err != nil {
 			a.showError(err)
 			return false
 		}
@@ -258,7 +249,7 @@ func (a *App) workspaceSymbols() {
 						return
 					}
 					origin, hasOrigin := a.currentJumpLocation()
-					if err := a.open(path); err != nil {
+					if err := a.openNavigate(path); err != nil {
 						a.showError(err)
 						return
 					}

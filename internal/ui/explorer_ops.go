@@ -70,6 +70,10 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 		delete(a.highlightPending, d)
 		a.onGitDocumentClosed(d)
 		d.Path = updated
+		if a.isPreviewDoc(d) {
+			a.previewSourcePath = updated
+			a.previewSearch = previewSearchHit{}
+		}
 		if st := a.syntaxDocs[d]; st != nil {
 			st.needsFull = true
 			st.pendingEdits = nil
@@ -200,7 +204,6 @@ func (a *App) renameExplorerSelected() {
 		} else {
 			a.newFileDir = filepath.Dir(dst)
 		}
-		a.fileClick = fileClick{}
 		a.scanTree()
 		a.refreshGit()
 		if a.searchQuery != "" {
@@ -342,7 +345,6 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 		} else {
 			a.newFileDir = filepath.Dir(dst)
 		}
-		a.fileClick = fileClick{}
 		a.scanTree()
 		a.refreshGit()
 		if a.searchQuery != "" {
@@ -444,7 +446,6 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 					}
 				}
 				a.treePath = ""
-				a.fileClick = fileClick{}
 				a.scanTree()
 				a.refreshGit()
 				if a.searchQuery != "" {

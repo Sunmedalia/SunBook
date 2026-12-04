@@ -142,6 +142,9 @@ func (a *App) reviewPluginEditsCommand() {
 
 func (a *App) openPluginEditReview(out *pluginOutcome) {
 	d, buffer, version := out.doc, out.buffer, out.version
+	if a.requireDocumentWritable(d) {
+		return
+	}
 	if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
 		a.notify("Plugin edits are stale; run the command again")
 		return
@@ -166,6 +169,9 @@ func (a *App) openPluginEditReview(out *pluginOutcome) {
 			Label:  fmt.Sprintf("Apply selected (%d/%d hunk(s))", count, len(hunks)),
 			Detail: "one undo step · remains unsaved",
 			Action: func() {
+				if a.requireDocumentWritable(d) {
+					return
+				}
 				if d == nil || a.comparing() || a.view().Doc != d || d.Buffer != buffer || d.Buffer.Version != version {
 					a.notify("Document changed; plugin edits cancelled")
 					return

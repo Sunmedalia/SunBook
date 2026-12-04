@@ -77,7 +77,6 @@ func (a *App) confirmDeleteFile(path string) {
 				}
 			}
 			a.treePath = ""
-			a.fileClick = fileClick{}
 			a.scanTree()
 			a.refreshGit()
 			if a.searchQuery != "" {

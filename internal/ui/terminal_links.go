@@ -204,7 +204,7 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 }
 
 func (a *App) openResolvedTerminalFile(path string, line, col int) bool {
-	if err := a.open(path); err != nil {
+	if err := a.openNavigate(path); err != nil {
 		a.showError(err)
 		return true
 	}

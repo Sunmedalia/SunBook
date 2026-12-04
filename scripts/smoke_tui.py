@@ -193,19 +193,24 @@ def main():
             wait_for(lambda: has_text(b"KILL_unset"), "Kill ends shell session")
             os.write(master, b"\x0a")  # hide panel from shell focus
 
-            # Filter files in an unopened directory, preview, then keep a result.
+            # Filter files in an unopened directory, preview read-only, then re-click to edit.
             clear_output()
             click(8, 4)
             paste("needle")
             wait_for(lambda: has_text(b"nested/needle.txt"), "Explorer filter")
             clear_output()
             click(12, 5)
-            wait_for(lambda: has_text(b"nested sample") and has_text(b"PREVIEW"),
-                     "single click previews the filtered file")
+            wait_for(lambda: has_text(b"nested sample") and has_text(b"PREVIEW") and has_text(b"READ-ONLY"),
+                     "single click opens the filtered file as a read-only preview")
+            clear_output()
+            os.write(master, b"Z")
+            wait_for(lambda: has_text(b"click the file or tab again to edit"),
+                     "typing in read-only preview is blocked")
+            if nested.read_text(encoding="utf-8") != "nested sample":
+                raise AssertionError("read-only preview modified file on disk")
             clear_output()
             click(12, 5)
-            click(12, 5)
-            wait_for(lambda: has_text(b"EDITOR"), "double click keeps the preview open")
+            wait_for(lambda: has_text(b"EDITOR"), "clicking the preview file again unlocks editing")
 
             # Workspace Search and Git now live in persistent left sidebars.
             clear_output()
@@ -630,7 +635,7 @@ def main():
                 raise AssertionError(f"editor exited {proc.returncode}")
             if path.read_text(encoding="utf-8") != expected:
                 raise AssertionError("mouse or resize changed the document")
-            print("PTY smoke passed: Unicode save, terminal +/session switching/Hide/Kill, persistent Explorer/Search/Git sidebars, single-click preview, double-click keep, collapsible Git groups, multiline commit composer, commit/log auto-reveal, staging, Git log file tree and historic comparison, Open browser, Quick Open, Help, themes/Auto color detection/terminal defaults, Settings/Classic/Expressive icon persistence, branch creation/switching, plugin install/permission review/commands/disable/remove/quarantine recovery, content scrollbar, toolbar, dock switching, tab drag, Split, mouse, resize, exit")
+            print("PTY smoke passed: Unicode save, terminal +/session switching/Hide/Kill, persistent Explorer/Search/Git sidebars, single-click read-only preview, re-click to edit, collapsible Git groups, multiline commit composer, commit/log auto-reveal, staging, Git log file tree and historic comparison, Open browser, Quick Open, Help, themes/Auto color detection/terminal defaults, Settings/Classic/Expressive icon persistence, branch creation/switching, plugin install/permission review/commands/disable/remove/quarantine recovery, content scrollbar, toolbar, dock switching, tab drag, Split, mouse, resize, exit")
         finally:
             # Closing the PTY master first also releases a macOS child that is
             # exiting while its tty output is blocked after a failed assertion.
