@@ -230,30 +230,10 @@ func (a *App) startLanguage(d *editor.Document) {
 		return
 	}
 	key, lang := rl.ServerKey, rl.LanguageID
+	a.ensureLSPStateMaps()
 	if rl.ResolveErr != nil {
 		a.serverErrors[key] = rl.ResolveErr.Error()
 		return
-	}
-	if a.clients == nil {
-		a.clients = map[string]*lsp.Client{}
-	}
-	if a.starting == nil {
-		a.starting = map[string]bool{}
-	}
-	if a.serverErrors == nil {
-		a.serverErrors = map[string]string{}
-	}
-	if a.opened == nil {
-		a.opened = map[*editor.Document]*lsp.Client{}
-	}
-	if a.clientConfigs == nil {
-		a.clientConfigs = map[string]string{}
-	}
-	if a.clientStderrs == nil {
-		a.clientStderrs = map[string]string{}
-	}
-	if a.languageKeySeq == nil {
-		a.languageKeySeq = map[string]int{}
 	}
 	if c := a.clients[key]; c != nil {
 		if a.opened[d] != c {
@@ -267,12 +247,14 @@ func (a *App) startLanguage(d *editor.Document) {
 	}
 	ws := a.workspace()
 	if rl.IsPluginRelativeCmd && ws.Target().IsRemote {
+		a.clientConfigs[key] = rl.ConfigDigest
 		a.serverErrors[key] = "Plugin-bundled relative LSP command is not supported on Remote-SSH; configure a remote binary path in Plugin Settings"
 		a.notify("LSP: " + a.serverErrors[key])
 		return
 	}
 	server := rl.Server
 	if server.Command == "" {
+		a.clientConfigs[key] = rl.ConfigDigest
 		a.serverErrors[key] = "No language server configured"
 		return
 	}
@@ -291,13 +273,34 @@ func (a *App) startLanguage(d *editor.Document) {
 		settings["python"] = python
 		server.Settings = settings
 	}
+	startCtx, startCancel := context.WithCancel(a.ctx)
+	startDone := make(chan struct{})
+	prevDone := a.stopping[key]
 	a.starting[key] = true
 	a.clientConfigs[key] = rl.ConfigDigest
+	a.startCancels[key] = startCancel
+	a.startDones[key] = startDone
 	root := a.root
 	seq := a.languageSeq
 	keySeq := a.languageKeySeq[key]
 	go func() {
-		client, err := ws.StartLSP(a.ctx, root, server, func(diag lsp.Diagnostics) {
+		defer func() {
+			if prevDone != nil {
+				select {
+				case <-prevDone:
+				case <-a.ctx.Done():
+				}
+			}
+			close(startDone)
+		}()
+		if prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-startCtx.Done():
+				return
+			}
+		}
+		client, err := ws.StartLSP(startCtx, root, server, func(diag lsp.Diagnostics) {
 			a.post(func() {
 				if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
 					return
@@ -316,21 +319,36 @@ func (a *App) startLanguage(d *editor.Document) {
 				}
 			})
 		})
+		if startCtx.Err() != nil {
+			if client != nil {
+				client.Close()
+			}
+			return
+		}
+		if err != nil {
+			startCancel()
+		}
+		accepted := make(chan bool, 1)
 		a.post(func() {
 			if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
-				if client != nil {
-					go client.Close()
-				}
+				accepted <- false
 				return
 			}
 			a.starting[key] = false
+			delete(a.startDones, key)
+			if a.stopping[key] == prevDone {
+				delete(a.stopping, key)
+			}
 			if err != nil {
+				delete(a.startCancels, key)
 				a.serverErrors[key] = err.Error()
 				a.notify("LSP: " + err.Error() + " · editing remains available")
+				accepted <- true
 				return
 			}
 			a.clients[key] = client
 			delete(a.clientStderrs, key)
+			accepted <- true
 			go func() {
 				select {
 				case <-client.Done():
@@ -340,6 +358,8 @@ func (a *App) startLanguage(d *editor.Document) {
 							return
 						}
 						delete(a.clients, key)
+						delete(a.startCancels, key)
+						startCancel()
 						if stderrTail != "" {
 							a.clientStderrs[key] = stderrTail
 						}
@@ -362,6 +382,19 @@ func (a *App) startLanguage(d *editor.Document) {
 				}
 			}
 		})
+		select {
+		case ok := <-accepted:
+			if !ok {
+				startCancel()
+				if client != nil {
+					client.Close()
+				}
+			}
+		case <-startCtx.Done():
+			if client != nil {
+				client.Close()
+			}
+		}
 	}()
 }
 func (a *App) request(method, capability string, extra map[string]any, done func(*editor.Document, json.RawMessage)) {

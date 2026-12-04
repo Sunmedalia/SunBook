@@ -1005,17 +1005,7 @@ func (a *App) renameFile() {
 	})
 }
 func (a *App) restartLanguages() {
-	a.languageSeq++
-	for _, c := range a.clients {
-		go c.Close()
-	}
-	a.clients = map[string]*lsp.Client{}
-	a.clientConfigs = map[string]string{}
-	a.clientStderrs = map[string]string{}
-	a.opened = map[*editor.Document]*lsp.Client{}
-	a.serverErrors = map[string]string{}
-	a.starting = map[string]bool{}
-	a.languageKeySeq = map[string]int{}
+	a.stopAllLanguageServers()
 	for _, d := range a.docs {
 		a.startLanguage(d)
 	}

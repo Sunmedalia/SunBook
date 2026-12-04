@@ -759,6 +759,10 @@ func (c *Client) Close() {
 			case <-c.done:
 			case <-time.After(300 * time.Millisecond):
 				_ = c.cmd.Process.Kill()
+				select {
+				case <-c.done:
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
 		}
 	})

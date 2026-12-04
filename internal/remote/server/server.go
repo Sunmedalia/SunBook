@@ -403,6 +403,10 @@ func (l *managedLSP) stop() {
 		case <-l.done:
 		case <-time.After(300 * time.Millisecond):
 			_ = l.cmd.Process.Kill()
+			select {
+			case <-l.done:
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 	}
 }

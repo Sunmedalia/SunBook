@@ -85,7 +85,16 @@ type completionState struct {
 	ResolveCancel     context.CancelFunc
 }
 
+func (a *App) cancelCompletionAccept() {
+	a.completionAcceptSeq++
+	if a.completionAcceptCancel != nil {
+		a.completionAcceptCancel()
+		a.completionAcceptCancel = nil
+	}
+}
+
 func (a *App) cancelCompletion() {
+	a.cancelCompletionAccept()
 	if a.completionCancel != nil {
 		a.completionCancel()
 		a.completionCancel = nil
@@ -380,6 +389,7 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 	if d == nil || d.Buffer == nil {
 		return
 	}
+	a.cancelCompletionAccept()
 	lastEdits := d.Buffer.LastEdits
 	if req := a.completionReq; req != nil {
 		if req.Doc != d || len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
@@ -1427,7 +1437,11 @@ func (a *App) acceptCompletion() {
 	}
 	a.completion = nil
 	a.completionDue = zeroTime
-	if a.view() == nil || c.Doc != a.view().Doc || c.Version != c.Doc.Buffer.Version {
+	origView := a.view()
+	if origView == nil || c.Doc != origView.Doc || c.Version != c.Doc.Buffer.Version {
+		return
+	}
+	if len(origView.Selections) != 1 || !origView.Selections[0].Empty() {
 		return
 	}
 	if c.Selected < 0 || c.Selected >= len(c.Items) {
@@ -1442,16 +1456,31 @@ func (a *App) acceptCompletion() {
 	d := c.Doc
 	version := c.Version
 	head := c.Head
+	origHead := origView.Head()
 	anchor := c.Anchor
 	hasAnchor := c.HasAnchor
 
 	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 && len(cand.Item.Data) > 0 {
 		if client := a.opened[d]; client != nil && client.SupportsCompletionResolve() {
+			a.cancelCompletionAccept()
+			acceptSeq := a.completionAcceptSeq
 			ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
+			a.completionAcceptCancel = cancel
 			client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
 				a.post(func() {
 					cancel()
-					if a.view() == nil || a.view().Doc != d || d.Buffer.Version != version || a.isActiveDocReadOnly() {
+					if a.completionAcceptSeq != acceptSeq {
+						return
+					}
+					a.completionAcceptCancel = nil
+					curView := a.view()
+					if curView == nil || curView != origView || curView.Doc != d || d.Buffer.Version != version {
+						return
+					}
+					if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
+						return
+					}
+					if len(curView.Selections) != 1 || !curView.Selections[0].Empty() || curView.Head() != origHead {
 						return
 					}
 					finalCand := cand
@@ -1475,7 +1504,7 @@ func (a *App) acceptCompletion() {
 }
 
 func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head int, hasAnchor bool, cand completionCandidate) {
-	if a.view() == nil || d != a.view().Doc || version != d.Buffer.Version {
+	if a.view() == nil || d != a.view().Doc || version != d.Buffer.Version || a.isActiveDocReadOnly() {
 		return
 	}
 	it := cand.Item

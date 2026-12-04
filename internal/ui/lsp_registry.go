@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
 )
@@ -183,36 +185,139 @@ func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
 	}, true
 }
 
-func (a *App) stopLanguageServer(key string) {
+func (a *App) ensureLSPStateMaps() {
+	if a.clients == nil {
+		a.clients = map[string]*lsp.Client{}
+	}
+	if a.starting == nil {
+		a.starting = map[string]bool{}
+	}
+	if a.startCancels == nil {
+		a.startCancels = map[string]context.CancelFunc{}
+	}
+	if a.startDones == nil {
+		a.startDones = map[string]chan struct{}{}
+	}
+	if a.stopping == nil {
+		a.stopping = map[string]chan struct{}{}
+	}
+	if a.serverErrors == nil {
+		a.serverErrors = map[string]string{}
+	}
+	if a.opened == nil {
+		a.opened = map[*editor.Document]*lsp.Client{}
+	}
+	if a.diagnostics == nil {
+		a.diagnostics = map[string]lsp.Diagnostics{}
+	}
+	if a.clientConfigs == nil {
+		a.clientConfigs = map[string]string{}
+	}
+	if a.clientStderrs == nil {
+		a.clientStderrs = map[string]string{}
+	}
 	if a.languageKeySeq == nil {
 		a.languageKeySeq = map[string]int{}
 	}
+}
+
+func chainDone(first, second chan struct{}) chan struct{} {
+	if first == nil {
+		return second
+	}
+	if second == nil || first == second {
+		return first
+	}
+	merged := make(chan struct{})
+	go func() {
+		<-first
+		<-second
+		close(merged)
+	}()
+	return merged
+}
+
+func (a *App) stopLanguageServer(key string) {
+	a.ensureLSPStateMaps()
 	a.languageKeySeq[key]++
 	delete(a.starting, key)
 	delete(a.serverErrors, key)
 	delete(a.clientConfigs, key)
 	delete(a.clientStderrs, key)
-	c := a.clients[key]
-	if c == nil {
-		return
+	if cancel := a.startCancels[key]; cancel != nil {
+		delete(a.startCancels, key)
+		cancel()
 	}
-	delete(a.clients, key)
-	for doc, openedClient := range a.opened {
-		if openedClient == c {
-			delete(a.opened, doc)
-			delete(a.diagnostics, lsp.URI(doc.Path))
-			if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
-				a.dismissCompletion()
+	prev := a.stopping[key]
+	if inFlight := a.startDones[key]; inFlight != nil {
+		delete(a.startDones, key)
+		prev = chainDone(prev, inFlight)
+	}
+	c := a.clients[key]
+	if c != nil {
+		delete(a.clients, key)
+		for doc, openedClient := range a.opened {
+			if openedClient == c {
+				delete(a.opened, doc)
+				delete(a.diagnostics, lsp.URI(doc.Path))
+				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
+					a.dismissCompletion()
+				}
 			}
 		}
+		a.diagnosticCache = nil
+		closeDone := make(chan struct{})
+		go func(waitPrev <-chan struct{}, client *lsp.Client, done chan struct{}) {
+			defer close(done)
+			client.Close()
+			if waitPrev != nil {
+				<-waitPrev
+			}
+		}(prev, c, closeDone)
+		prev = closeDone
 	}
+	if prev != nil {
+		a.stopping[key] = prev
+	}
+}
+
+func (a *App) stopAllLanguageServers() {
+	a.ensureLSPStateMaps()
+	keys := map[string]bool{}
+	for k := range a.clients {
+		keys[k] = true
+	}
+	for k := range a.starting {
+		keys[k] = true
+	}
+	for k := range a.startCancels {
+		keys[k] = true
+	}
+	for k := range a.startDones {
+		keys[k] = true
+	}
+	for k := range a.serverErrors {
+		keys[k] = true
+	}
+	for k := range a.clientConfigs {
+		keys[k] = true
+	}
+	for k := range a.clientStderrs {
+		keys[k] = true
+	}
+	a.languageSeq++
+	for k := range keys {
+		a.stopLanguageServer(k)
+	}
+	a.opened = map[*editor.Document]*lsp.Client{}
+	a.diagnostics = map[string]lsp.Diagnostics{}
 	a.diagnosticCache = nil
-	go c.Close()
 }
 
 // syncPluginLanguageServers reconciles running plugin-contributed LSP clients
 // with the current set of enabled LSP plugins and their settings.
 func (a *App) syncPluginLanguageServers() {
+	a.ensureLSPStateMaps()
 	entries := a.activePluginLanguageServers()
 	desired := make(map[string]pluginLSPEntry, len(entries))
 	for _, entry := range entries {
@@ -226,6 +331,11 @@ func (a *App) syncPluginLanguageServers() {
 		}
 	}
 	for key := range a.starting {
+		if isPluginLSPKey(key) {
+			tracked[key] = true
+		}
+	}
+	for key := range a.startCancels {
 		if isPluginLSPKey(key) {
 			tracked[key] = true
 		}
@@ -248,11 +358,14 @@ func (a *App) syncPluginLanguageServers() {
 			continue
 		}
 		if entry.ResolveErr != nil {
-			a.stopLanguageServer(key)
-			a.serverErrors[key] = entry.ResolveErr.Error()
+			if a.clients[key] != nil || a.starting[key] || a.serverErrors[key] != entry.ResolveErr.Error() {
+				a.stopLanguageServer(key)
+				a.serverErrors[key] = entry.ResolveErr.Error()
+			}
 			continue
 		}
-		if prevDigest, hasDigest := a.clientConfigs[key]; hasDigest && prevDigest != entry.ConfigDigest {
+		prevDigest, hasDigest := a.clientConfigs[key]
+		if !hasDigest || prevDigest != entry.ConfigDigest {
 			a.stopLanguageServer(key)
 		}
 	}
@@ -295,6 +408,11 @@ func (a *App) restartPluginLanguageServers(pluginID string) {
 		}
 	}
 	for k := range a.starting {
+		if strings.HasPrefix(k, prefix) {
+			keys[k] = true
+		}
+	}
+	for k := range a.startCancels {
 		if strings.HasPrefix(k, prefix) {
 			keys[k] = true
 		}
