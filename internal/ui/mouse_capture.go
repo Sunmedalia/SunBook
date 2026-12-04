@@ -214,6 +214,7 @@ func (a *App) applyMouseCapture() {
 	// must not treat the next click as the continuation of a stale drag.
 	a.releaseTerminalMouseDrag()
 	a.clearTerminalSelectDrag()
+	a.termMouseSuppressed = 0
 	a.drag = ""
 	a.dragDivider = nil
 	a.hoverDivider = nil

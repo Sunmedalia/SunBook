@@ -765,3 +765,76 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 		t.Fatalf("right-click on pane2 copied %q, want %q", a.clipboard.Text, "PANE_TWO_OMEGA")
 	}
 }
+
+func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+	tab1 := a.terminalActive
+
+	a.newTerminal()
+	a.draw()
+	tab2 := a.terminalActive
+	if tab1 == nil || tab2 == nil || tab1 == tab2 || tab1.session == nil || tab2.session == nil {
+		t.Fatalf("expected two distinct sessions in the same pane")
+	}
+
+	// tab1 captures press (9 bytes) + release (9 bytes) = 18 bytes.
+	// tab2 captures sentinel 'Z' (1 byte) + subsequent fresh press (9 bytes) + release (9 bytes) = 19 bytes.
+	// Any bogus press/drag/release delivered to tab2 while Left stays held after switching
+	// sessions will appear before 'Z' (0x5a) and fail the check.
+	tab1.session.Paste("stty raw -echo; printf 'S1_%s\\n' RDY; dd bs=1 count=18 2>/dev/null | od -An -tx1; stty sane\n")
+	tab2.session.Paste("stty raw -echo; printf 'S2_%s\\n' RDY; dd bs=1 count=19 2>/dev/null | od -An -tx1; stty sane\n")
+	waitUpdates(t, a, func() bool {
+		return strings.Contains(tab1.session.VT.String(), "S1_RDY") &&
+			strings.Contains(tab2.session.VT.String(), "S2_RDY")
+	})
+	tab1.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
+	tab2.session.Feed([]byte("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"))
+
+	a.selectTerminal(tab1)
+	a.draw()
+	r := a.panelRect
+
+	// Press and hold Left in tab1 at (2, 1) -> 1-based (3, 2).
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonPrimary, 0))
+	if a.drag != "termMouse" || a.termMouseDrag.session != tab1.session || a.termMouseDrag.buttons != tcell.ButtonPrimary {
+		t.Fatalf("expected active termMouse drag on tab1, got drag=%q state=%+v", a.drag, a.termMouseDrag)
+	}
+
+	// Switch to tab2 in the same pane while Left is still physically held.
+	a.execute("terminal.next")
+	if a.terminalActive != tab2 {
+		t.Fatalf("terminal.next did not switch to tab2")
+	}
+	if a.drag != "" || a.termMouseDrag.buttons != 0 || a.termMouseSuppressed != tcell.ButtonPrimary {
+		t.Fatalf("session switch did not release and suppress held Left: drag=%q state=%+v suppressed=%v", a.drag, a.termMouseDrag, a.termMouseSuppressed)
+	}
+
+	// Move while Left is still held, then release Left without pressing again.
+	a.mouse(tcell.NewEventMouse(r.X+4, r.Y+1, tcell.ButtonPrimary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+5, r.Y+1, tcell.ButtonPrimary, 0))
+	if a.drag != "" || a.termMouseDrag.buttons != 0 {
+		t.Fatalf("moving with held Left after session switch started drag on tab2: drag=%q state=%+v", a.drag, a.termMouseDrag)
+	}
+	a.mouse(tcell.NewEventMouse(r.X+5, r.Y+1, 0, 0))
+	if a.termMouseSuppressed != 0 {
+		t.Fatalf("physical Left release did not clear suppression: %v", a.termMouseSuppressed)
+	}
+
+	// Send sentinel 'Z', then verify a fresh physical click + release works normally in tab2.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "Z", 0))
+	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, tcell.ButtonPrimary, 0))
+	a.mouse(tcell.NewEventMouse(r.X+3, r.Y+1, 0, 0))
+
+	waitUpdates(t, a, func() bool {
+		out1 := strings.Join(strings.Fields(tab1.session.VT.String()), " ")
+		out2 := strings.Join(strings.Fields(tab2.session.VT.String()), " ")
+		// tab1: press (3,2) + release (3,2).
+		want1 := "1b 5b 3c 30 3b 33 3b 32 4d 1b 5b 3c 30 3b 33 3b 32 6d"
+		// tab2: 'Z' (5a) first, then fresh press (4,2) + release (4,2).
+		want2 := "5a 1b 5b 3c 30 3b 34 3b 32 4d 1b 5b 3c 30 3b 34 3b 32 6d"
+		return strings.Contains(out1, want1) && strings.Contains(out2, want2)
+	})
+}

@@ -1186,6 +1186,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		wheel = 3
 	}
 	a.lastButtons = buttons
+	prevSuppressed := a.termMouseSuppressed
+	a.termMouseSuppressed &= buttons & termMouseBtnMask
 	if a.drag == "terminalMenu" {
 		if !press {
 			a.drag = ""
@@ -1194,6 +1196,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	if a.drag == "termMouse" {
 		a.continueTerminalMouseDrag(e, wheel)
+		return
+	}
+	if a.drag == "" && wheel == 0 && buttons == 0 && prevSuppressed != 0 {
 		return
 	}
 	if a.overlays.HandleTopMouse(a, x, y, fresh, wheel) {

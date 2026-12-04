@@ -368,6 +368,12 @@ type termSelectDragState struct {
 }
 
 func (a *App) clearTerminalMouseDrag() {
+	if a.termMouseDrag.buttons != 0 {
+		// Suppress any still-held buttons from a cancelled/switched drag until
+		// the host physically releases them so moving into another session never
+		// synthesizes a bogus press.
+		a.termMouseSuppressed |= a.termMouseDrag.buttons & termMouseBtnMask
+	}
 	if a.drag == "termMouse" {
 		a.drag = ""
 	}
@@ -1059,7 +1065,7 @@ func (a *App) continueTerminalMouseDrag(e *tcell.EventMouse, wheel int) {
 		return
 	}
 	x, y := e.Position()
-	curBtns := e.Buttons() & termMouseBtnMask
+	curBtns := e.Buttons() & termMouseBtnMask &^ a.termMouseSuppressed
 	prevBtns := d.buttons
 	base := terminalMouseEventBase(e, x, y, r)
 	a.forwardTerminalMouseButtons(d.session, base, curBtns, prevBtns, wheel)
@@ -1122,10 +1128,23 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	// Forward mouse events to child apps when mouse reporting is active, Select Mode
 	// and Shift are not overriding selection, and the user is at the live bottom.
 	if sess != nil && !exited && sess.MouseReporting && !selectOverride && offset == 0 {
-		if fresh || buttons&termMouseBtnMask != 0 {
+		curBtns := buttons & termMouseBtnMask &^ a.termMouseSuppressed
+		if a.termMouseDrag.session != sess {
+			// Require a fresh host press to start a new child capture: buttons that
+			// were already held before entering this session (e.g. from a cancelled
+			// drag or a drag started outside the terminal) stay suppressed until
+			// their physical release.
+			if staleHeld := curBtns & (previous & termMouseBtnMask); staleHeld != 0 {
+				a.termMouseSuppressed |= staleHeld
+				curBtns &^= staleHeld
+			}
+		}
+		if curBtns == 0 && wheel == 0 && buttons&termMouseBtnMask != 0 {
+			return
+		}
+		if curBtns != 0 {
 			activateTarget()
 		}
-		curBtns := buttons & termMouseBtnMask
 		if a.termMouseDrag.buttons != 0 && a.termMouseDrag.session != sess {
 			a.releaseTerminalMouseDrag()
 		}
