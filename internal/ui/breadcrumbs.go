@@ -160,7 +160,20 @@ func (a *App) drawBreadcrumbs() {
 	a.drawPaneBreadcrumbs(rect{a.editorArea.X, headerY, a.editorArea.W, 1}, a.active, true, false)
 }
 
+func (a *App) drawPaneBreadcrumbsFor(p *pane) {
+	if p == nil || p.Kind != paneEditor || p.HeaderRect.W <= 0 || p.HeaderRect.H <= 0 {
+		return
+	}
+	multiEditor := len(a.editorPanes()) > 1
+	isActive := p.ID == a.activeEditorID
+	a.drawPaneBreadcrumbsView(p.HeaderRect, p.activeView(), isActive, multiEditor)
+}
+
 func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
+	a.drawPaneBreadcrumbsView(r, a.views[group], active, split)
+}
+
+func (a *App) drawPaneBreadcrumbsView(r rect, v *editor.View, active, split bool) {
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
@@ -181,7 +194,6 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 	if avail <= 0 {
 		return
 	}
-	v := a.views[group]
 	if v != nil && a.isPreviewDoc(v.Doc) && !a.readOnly {
 		const badge = "Read-Only"
 		badgeW := text.Width(badge, 4)
@@ -249,20 +261,36 @@ func (a *App) drawPaneBreadcrumbs(r rect, group int, active, split bool) {
 }
 
 func (a *App) breadcrumbMouse(x, y int, fresh bool) bool {
-	if !fresh || a.comparing() || a.pluginPreview() != nil || !a.split || a.rects[1].W <= 0 {
+	if a.comparing() || a.pluginPreview() != nil {
 		return false
 	}
-	headerY := a.editorHeaderRow()
-	if headerY < 0 || y != headerY {
-		return false
-	}
-	for i := 0; i < 2; i++ {
-		if x >= a.rects[i].X && x < a.rects[i].X+a.rects[i].W {
-			a.active = i
-			a.focus = "editor"
-			a.completion = nil
+	for _, p := range a.visiblePanes() {
+		if p.Kind != paneEditor || p.HeaderRect.H == 0 || !p.HeaderRect.contains(x, y) {
+			continue
+		}
+		if !fresh {
+			if len(a.visiblePanes()) > 1 {
+				a.hoverHint = "Click to focus pane · Drag header to move, swap, or split pane"
+			}
 			return true
 		}
+		a.setActivePane(p)
+		a.completion = nil
+		if len(a.visiblePanes()) > 1 {
+			a.tabDrag = &tabDragState{
+				Kind:         dragPane,
+				Label:        paneDisplayLabel(p, a.effectiveShell()),
+				SourcePaneID: p.ID,
+				SourceGroup:  a.legacyGroupIndex(p),
+				StartX:       x,
+				StartY:       y,
+				CursorX:      x,
+				CursorY:      y,
+				Slot:         -1,
+				Group:        -1,
+			}
+		}
+		return true
 	}
 	return false
 }

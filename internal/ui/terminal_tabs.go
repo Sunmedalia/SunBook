@@ -282,7 +282,13 @@ func (a *App) syncTerminalFocus() {
 }
 
 func (a *App) startSessionForTab(tab *terminalTab, dir string) (*terminal.Session, error) {
-	r := a.panelRect
+	return a.startSessionForTabInRect(tab, dir, a.panelRect)
+}
+
+func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*terminal.Session, error) {
+	if r.W <= 0 || r.H <= 0 {
+		r = a.panelRect
+	}
 	fg, bg := a.terminalThemeColors()
 	if dir == "" {
 		dir = a.root
@@ -497,18 +503,23 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		}
 	}
 	tab.offset = offset
+	visiblePane := a.paneForTerminalTab(tab)
+	isVisible := visiblePane != nil && visiblePane.Kind == paneTerminal && !visiblePane.Hidden && !visiblePane.Collapsed && visiblePane.ActiveTerm == tab
+	if isVisible {
+		visiblePane.ScrollTop = max(0, terminalScrollbackLen(s)-offset)
+	}
 	if active {
 		a.termOffset = offset
 		a.termScrollTop = max(0, terminalScrollbackLen(s)-offset)
 		if a.termFind != nil && a.termFind.Query != "" {
 			a.refreshTerminalFind(false)
 		}
-	} else {
+	} else if !isVisible {
 		tab.unreadOutput = true
 	}
 
-	if a.panelVisible && a.panel == "Terminal" {
-		if active || prevTitle != s.Title || tab.bell {
+	if a.panelVisible {
+		if active || isVisible || prevTitle != s.Title || tab.bell {
 			a.invalidate()
 		}
 	}
@@ -519,20 +530,46 @@ func (a *App) newTerminal() {
 }
 
 func (a *App) newTerminalInDir(dir string) {
+	p := a.ensurePanelPane(paneTerminal)
+	if p == nil {
+		return
+	}
+	a.newTerminalInPane(p, dir)
+}
+
+func (a *App) newTerminalInPane(p *pane, dir string) {
+	if p == nil || p.Kind != paneTerminal {
+		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
+	}
+	if !a.tryUnhidePane(p) {
+		return
+	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.activePaneID = p.ID
 	a.layout()
 	a.termSeq++
 	tab := &terminalTab{id: a.termSeq, cwd: dir}
-	s, err := a.startSessionForTab(tab, dir)
+	s, err := a.startSessionForTabInRect(tab, dir, p.BodyRect)
 	if err != nil {
 		tab.closed = true
 		a.showError(err)
+		if len(p.Terms) == 0 && len(a.panelPanes()) > 1 {
+			a.removePaneNode(p.ID)
+		}
 		a.focus = "editor"
+		if ed := a.activeEditorPane(); ed != nil {
+			a.activePaneID = ed.ID
+		}
+		a.syncLegacyMirrors()
 		return
 	}
 	tab.session = s
 	a.terminals = append(a.terminals, tab)
-	a.selectTerminal(tab)
+	p.Terms = append(p.Terms, tab)
+	a.selectTerminalInPane(p, tab)
 }
 
 func (a *App) newTerminalInFileDir() {
@@ -553,9 +590,19 @@ func (a *App) restartTerminal(tab *terminalTab) {
 	if dir == "" {
 		dir = a.root
 	}
+	p := a.paneForTerminalTab(tab)
+	if p == nil {
+		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
+	} else if !a.tryUnhidePane(p) {
+		return
+	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
+	a.activePaneID = p.ID
 	a.layout()
-	s, err := a.startSessionForTab(tab, dir)
+	s, err := a.startSessionForTabInRect(tab, dir, p.BodyRect)
 	if err != nil {
 		a.showError(err)
 		return
@@ -577,7 +624,12 @@ func (a *App) restartTerminal(tab *terminalTab) {
 	tab.selectMode = false
 	tab.selectCursor = termPos{}
 	tab.selection = termSelection{}
-	a.resetTerminalMouseDrag()
+	if a.termMouseDrag.tab == tab {
+		a.clearTerminalMouseDrag()
+	}
+	if a.termSelectDrag.tab == tab {
+		a.clearTerminalSelectDrag()
+	}
 	a.termFind = nil
 	a.selectTerminal(tab)
 	a.notify(fmt.Sprintf("Terminal %d restarted", tab.id))
@@ -620,26 +672,14 @@ func (a *App) selectTerminal(tab *terminalTab) {
 	if tab == nil || tab.closed {
 		return
 	}
-	a.termPrefix = ""
-	a.resetTerminalMouseDrag()
-	a.terminalMenu = nil
-	if a.terminalActive != nil {
-		a.terminalActive.offset = a.termOffset
+	p := a.paneForTerminalTab(tab)
+	if p == nil {
+		p = a.ensurePanelPane(paneTerminal)
+		if p == nil {
+			return
+		}
 	}
-	a.terminalActive = tab
-	tab.unreadOutput = false
-	tab.bell = false
-	a.term, a.termOffset, a.termExited = tab.session, tab.offset, tab.exited
-	if a.term != nil {
-		a.termScrollTop = max(0, terminalScrollbackLen(a.term)-a.termOffset)
-	} else {
-		a.termScrollTop = 0
-	}
-	if a.termFind != nil {
-		a.refreshTerminalFind(false)
-	}
-	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
-	a.syncTerminalFocus()
+	a.selectTerminalInPane(p, tab)
 }
 
 func (a *App) reapTerminalAsync(s *terminal.Session) {
@@ -654,40 +694,101 @@ func (a *App) reapTerminalAsync(s *terminal.Session) {
 	}()
 }
 
-func (a *App) removeTerminal(tab *terminalTab) {
+// closeTerminalSession marks tab closed, removes it from all panel panes and
+// a.terminals, clears active terminal mirrors if it was active, and reaps its PTY.
+// Callers decide how pane layout, visibility, and focus should update afterwards.
+func (a *App) closeTerminalSession(tab *terminalTab) (owner *pane, removedIdx int, removed bool) {
 	if tab == nil {
-		return
+		return nil, -1, false
 	}
 	a.termPrefix = ""
-	a.resetTerminalMouseDrag()
+	if a.termMouseDrag.tab == tab {
+		a.clearTerminalMouseDrag()
+	}
+	if a.termSelectDrag.tab == tab {
+		a.clearTerminalSelectDrag()
+	}
 	tab.closed = true
 	if a.termFocusedSession == tab.session {
 		a.termFocusedSession = nil
 	}
+	owner = a.paneForTerminalTab(tab)
+	for _, pp := range a.panelPanes() {
+		a.removeTermFromPaneOnly(pp, tab)
+	}
+	removedIdx = -1
 	for i, candidate := range a.terminals {
 		if candidate != tab {
 			continue
 		}
 		a.terminals = append(a.terminals[:i], a.terminals[i+1:]...)
-		if a.terminalActive == tab {
-			a.terminalActive = nil
-			a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
-			a.termFind = nil
-			if len(a.terminals) > 0 {
-				a.selectTerminal(a.terminals[min(i, len(a.terminals)-1)])
+		removedIdx = i
+		removed = true
+		break
+	}
+	if a.terminalActive == tab {
+		a.terminalActive = nil
+		a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
+		a.termFind = nil
+	}
+	a.reapTerminalAsync(tab.session)
+	a.notify(fmt.Sprintf("Terminal %d closed", tab.id))
+	return owner, removedIdx, removed
+}
+
+func (a *App) removeTerminal(tab *terminalTab) {
+	if tab == nil {
+		return
+	}
+	owner, idx, removed := a.closeTerminalSession(tab)
+	if !removed {
+		a.syncLegacyMirrors()
+		return
+	}
+	ownerRemoved := false
+	ownerWasActive := owner != nil && a.activePaneID == owner.ID
+	if owner != nil && owner.Kind == paneTerminal && len(owner.Terms) == 0 && len(a.panelPanes()) > 1 {
+		ownerRemoved = a.removePaneNode(owner.ID)
+	}
+	if a.terminalActive == nil {
+		if owner != nil && owner.Kind == paneTerminal && !ownerRemoved && a.findPane(owner.ID) != nil && len(owner.Terms) > 0 {
+			a.selectTerminalInPane(owner, owner.ActiveTerm)
+		} else if len(a.terminals) > 0 && a.panel == "Terminal" {
+			a.selectTerminal(a.terminals[min(idx, len(a.terminals)-1)])
+		} else if len(a.terminals) > 0 {
+			// Keep a live fallback reference without stealing focus from Problems.
+			next := a.terminals[min(idx, len(a.terminals)-1)]
+			a.terminalActive = next
+			a.term, a.termOffset, a.termExited = next.session, next.offset, next.exited
+		} else {
+			// If collapsing an extra terminal split leaves a visible Problems pane,
+			// keep it visible and focus it rather than hiding the whole panel area.
+			var survivingProblems *pane
+			if ownerRemoved {
+				for _, sp := range a.panelPanes() {
+					if !sp.Hidden && sp.Kind == paneProblems {
+						survivingProblems = sp
+						break
+					}
+				}
+			}
+			if survivingProblems != nil {
+				if ownerWasActive || a.findPane(a.activePaneID) == nil {
+					a.setActivePane(survivingProblems)
+				}
 			} else if a.panel == "Terminal" {
 				a.hidePanel()
 			}
 		}
-		break
 	}
-	a.reapTerminalAsync(tab.session)
-	a.notify(fmt.Sprintf("Terminal %d closed", tab.id))
+	a.syncLegacyMirrors()
+	a.syncTerminalFocus()
 }
 
 func (a *App) closeTerminals() {
 	a.termPrefix = ""
-	a.resetTerminalMouseDrag()
+	a.clearTerminalMouseDrag()
+	a.clearTerminalSelectDrag()
 	a.terminalMenu = nil
 	a.termFind = nil
 	a.termFocusedSession = nil
@@ -697,6 +798,10 @@ func (a *App) closeTerminals() {
 		if tab.session != nil {
 			sessions = append(sessions, tab.session)
 		}
+	}
+	for _, p := range a.panelPanes() {
+		p.Terms = nil
+		p.ActiveTerm = nil
 	}
 	a.terminals, a.terminalActive = nil, nil
 	a.term, a.termOffset, a.termExited, a.termScrollTop = nil, 0, false, 0
@@ -726,6 +831,11 @@ func (a *App) chooseTerminal() {
 	for i, tab := range a.terminals {
 		if tab == a.terminalActive {
 			selected = i
+		}
+	}
+	if !a.panelVisible {
+		if a.ensurePanelPane(paneTerminal) == nil {
+			return
 		}
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"

@@ -209,12 +209,16 @@ func (a *App) applyMouseCapture() {
 	}
 	a.screen.DisableMouse()
 	// No further mouse events will arrive to finish an in-progress gesture.
-	// Reset every drag and button state too: the release happens in the host
-	// terminal, so a later re-enable must not treat the next click as the
-	// continuation of a stale drag.
+	// Complete any forwarded terminal drag before resetting drag/button state:
+	// the physical release happens in the host terminal, so a later re-enable
+	// must not treat the next click as the continuation of a stale drag.
+	a.releaseTerminalMouseDrag()
+	a.clearTerminalSelectDrag()
 	a.drag = ""
+	a.dragDivider = nil
+	a.hoverDivider = nil
+	a.hoverPaneAction = ""
 	a.lastButtons = 0
-	a.termMouseButtons = 0
 	a.tabDrag = nil
 	a.scrollDrag = nil
 	a.hoverCommand, a.hoverHint = "", ""

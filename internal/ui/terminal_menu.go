@@ -24,8 +24,13 @@ func (a *App) drawTerminalMenu() {
 	var anchor rect
 	for _, button := range a.buttons {
 		if button.Command == "terminal.switch" {
-			anchor = button.rect
-			break
+			if button.PaneID == a.activePaneID {
+				anchor = button.rect
+				break
+			}
+			if anchor.W == 0 {
+				anchor = button.rect
+			}
 		}
 	}
 	w, h := a.screen.Size()
@@ -53,11 +58,13 @@ func (a *App) drawTerminalMenu() {
 	a.put(x, y, width, "╭"+strings.Repeat("─", width-2)+"╮", border)
 	a.put(x, y+rows+1, width, "╰"+strings.Repeat("─", width-2)+"╯", border)
 	// Compact action hint embedded on the bottom border (adds zero extra height).
-	footerHint := " n New · d Kill · F2 Rename "
+	footerHint := " n New · s Split · d Kill · F2 Rename "
 	if width-4 >= text.Width(footerHint, 4) {
 		a.put(x+2, y+rows+1, text.Width(footerHint, 4), footerHint, a.chrome.Foreground(a.colors.muted))
-	} else if shortHint := " n New · d Kill "; width-4 >= text.Width(shortHint, 4) {
+	} else if shortHint := " n New · s Split · d Kill "; width-4 >= text.Width(shortHint, 4) {
 		a.put(x+2, y+rows+1, text.Width(shortHint, 4), shortHint, a.chrome.Foreground(a.colors.muted))
+	} else if tinyHint := " n New · d Kill "; width-4 >= text.Width(tinyHint, 4) {
+		a.put(x+2, y+rows+1, text.Width(tinyHint, 4), tinyHint, a.chrome.Foreground(a.colors.muted))
 	}
 	if m.Top > 0 {
 		a.put(x+width-3, y, 1, "↑", a.accent)
@@ -155,6 +162,17 @@ func (a *App) terminalMenuKey(name string) bool {
 	case "n", "+":
 		a.terminalMenu = nil
 		a.newTerminal()
+	case "s":
+		idx := max(0, min(m.Selected, len(a.terminals)-1))
+		target := a.terminals[idx]
+		a.terminalMenu = nil
+		srcPane := a.paneForTerminalTab(target)
+		activeP := a.activePanelPane()
+		if srcPane != nil && len(srcPane.Terms) > 1 {
+			a.splitTerminalPaneWithExisting(target, srcPane, activeP, splitHorizontal, false, false)
+		} else {
+			a.splitTerminalPane(splitHorizontal)
+		}
 	case "r", "f2":
 		idx := max(0, min(m.Selected, len(a.terminals)-1))
 		a.renameTerminal(a.terminals[idx])

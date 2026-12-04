@@ -339,7 +339,7 @@ func TestTwoToneButtonsPUASpacingAndDynamicExplorerHeader(t *testing.T) {
 	for _, mode := range []string{"nerd", "unicode", "ascii"} {
 		a.cfg.ActivityIcons = mode
 		a.palette()
-		a.modalInsert("split")
+		a.modalInsert("toggle split")
 		if len(a.modal.Visible) != 1 || a.modal.Visible[0].Label != "View: Toggle Split Editor" {
 			t.Fatalf("mode %s palette fuzzy match polluted: %+v", mode, a.modal.Visible)
 		}

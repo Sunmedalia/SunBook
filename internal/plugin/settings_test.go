@@ -59,6 +59,9 @@ func TestResolveSettingsBoundsAndIsolation(t *testing.T) {
 	if _, err := m.Settings[1].Parse("oops"); err == nil {
 		t.Fatal("invalid input accepted")
 	}
+	if _, err := m.Settings[1].Parse("999"); err == nil || !strings.Contains(err.Error(), "1–200") {
+		t.Fatalf("expected out-of-range integer error to include bounds (1–200), got %v", err)
+	}
 }
 
 func TestManagerOnlyForwardsDeclaredSettings(t *testing.T) {

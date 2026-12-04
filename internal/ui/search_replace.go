@@ -285,8 +285,8 @@ func (a *App) applyDocumentEdits(doc *editor.Document, edits []text.Edit) bool {
 	if v := a.view(); v != nil && v.Doc == doc {
 		primary = v
 	} else {
-		for _, cache := range a.viewCache {
-			if v := cache[doc]; v != nil {
+		for _, p := range a.editorPanes() {
+			if v := p.ViewCache[doc]; v != nil {
 				primary = v
 				break
 			}

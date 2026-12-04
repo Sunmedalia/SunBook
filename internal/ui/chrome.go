@@ -34,10 +34,92 @@ func fitLabel(s string, width int) string {
 }
 
 func (a *App) drawTabs(start, width int) {
-	a.tabs = nil
-	docs := append([]*editor.Document(nil), a.docs...)
-	if a.comparison != nil {
+	if ed := a.activeEditorPane(); ed != nil {
+		orig := ed.TabBarRect
+		ed.TabBarRect = rect{start, 1, width, 1}
+		a.drawPaneTabs(ed)
+		ed.TabBarRect = orig
+	}
+}
+
+func (a *App) drawComparisonTabs(start, y, width int) {
+	a.drawTabList(0, rect{start, y, width, 1}, a.docs, nil, true, true, false)
+}
+
+func (a *App) drawPaneTabs(p *pane) {
+	if p == nil || p.Kind != paneEditor || p.TabBarRect.W <= 0 || p.TabBarRect.H <= 0 {
+		return
+	}
+	r := p.TabBarRect
+	a.fill(r, a.chrome)
+
+	// Reserve compact right-aligned pane controls when width is comfortable.
+	tabLimit := r.X + r.W
+	if r.W >= 40 && !a.comparing() {
+		ascii := a.effectiveActivityIcons() == "ascii"
+		splitRIcon, splitDIcon, closeIcon := "◫", "⬓", "×"
+		if ascii {
+			splitRIcon, splitDIcon, closeIcon = "|", "-", "x"
+		}
+		type pAct struct {
+			action, glyph, hint string
+		}
+		acts := []pAct{
+			{"splitRight", splitRIcon, "Split pane right (Ctrl+K \\)"},
+			{"splitDown", splitDIcon, "Split pane down (Ctrl+K -)"},
+		}
+		if len(a.editorPanes()) > 1 {
+			acts = append(acts, pAct{"closePane", closeIcon, "Close pane (Ctrl+K W)"})
+		}
+		// Place right-to-left leaving a 1-col margin on the far right.
+		rx := r.X + r.W
+		placed := make([]paneActionHit, 0, len(acts))
+		for i := len(acts) - 1; i >= 0; i-- {
+			act := acts[i]
+			w := text.Width(act.glyph, 4) + 2
+			if rx-w <= r.X+18 {
+				break
+			}
+			rx -= w
+			placed = append(placed, paneActionHit{
+				rect:   rect{rx, r.Y, w, 1},
+				PaneID: p.ID,
+				Action: act.action,
+				Label:  act.glyph,
+				Hint:   act.hint,
+			})
+		}
+		for i := len(placed) - 1; i >= 0; i-- {
+			hit := placed[i]
+			st := a.chrome.Foreground(a.colors.muted)
+			key := fmt.Sprintf("%d:%s", hit.PaneID, hit.Action)
+			if a.hoverPaneAction == key {
+				st = a.base.Background(a.colors.hover).Foreground(a.accent.GetForeground()).Bold(true)
+			}
+			a.fill(hit.rect, st)
+			a.put(hit.X+1, hit.Y, hit.W-2, hit.Label, st)
+			a.paneActions = append(a.paneActions, hit)
+		}
+		if len(placed) > 0 {
+			tabLimit = rx - 1
+		}
+	}
+
+	isFocusedPane := p.ID == a.activeEditorID && (a.focus == "editor" || len(a.editorPanes()) == 1)
+	includeComparison := a.comparison != nil && p.ID == a.activeEditorID
+	a.drawTabList(p.ID, rect{r.X, r.Y, max(0, tabLimit-r.X), 1}, p.Tabs, p.ActiveDoc, isFocusedPane, includeComparison, true)
+}
+
+func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, activeDoc *editor.Document, focusedPane, includeComparison, trackScroll bool) {
+	if bar.W <= 0 || bar.H <= 0 {
+		return
+	}
+	docs := append([]*editor.Document(nil), docList...)
+	if includeComparison && a.comparison != nil {
 		docs = append(docs, nil)
+	}
+	if len(docs) == 0 {
+		return
 	}
 	name := func(d *editor.Document) string {
 		if d == nil {
@@ -52,59 +134,117 @@ func (a *App) drawTabs(start, width int) {
 		return a.comparison.Pair.Path
 	}
 	twidth := func(d *editor.Document) int {
-		return min(width, 28, text.Width(name(d), 4)+6+a.fileIconSpan(path(d), false, false))
+		return min(bar.W, 28, text.Width(name(d), 4)+6+a.fileIconSpan(path(d), false, false))
 	}
 	activeIndex := 0
 	for i, d := range docs {
-		if d == nil && a.comparing() || d != nil && !a.comparing() && d == a.view().Doc {
+		if d == nil && a.comparing() || d != nil && !a.comparing() && d == activeDoc {
 			activeIndex = i
 		}
 	}
-	first, used := 0, 0
-	for i := activeIndex; i >= 0; i-- {
-		tw := twidth(docs[i])
-		if used+tw > width {
-			first = i + 1
-			break
+	first := 0
+	if trackScroll {
+		if p := a.findPane(paneID); p != nil {
+			first = max(0, min(p.TabScroll, max(0, len(docs)-1)))
 		}
-		used += tw
 	}
-	x := start
-	for _, d := range docs[first:] {
-		tw := twidth(d)
-		if x+tw > start+width {
+	if activeIndex < first {
+		first = activeIndex
+	}
+	// Ensure activeIndex fits within bar.W starting from first.
+	for first < activeIndex {
+		used := 0
+		for i := first; i <= activeIndex; i++ {
+			used += twidth(docs[i])
+		}
+		if used <= bar.W {
 			break
 		}
-		active := d == nil && a.comparing() || d != nil && !a.comparing() && d == a.view().Doc
+		first++
+	}
+	// If there is spare room on the right, pull earlier tabs back in.
+	for first > 0 {
+		used := 0
+		for i := first - 1; i < len(docs); i++ {
+			used += twidth(docs[i])
+		}
+		if used <= bar.W {
+			first--
+		} else {
+			break
+		}
+	}
+	if trackScroll {
+		if p := a.findPane(paneID); p != nil {
+			p.TabScroll = first
+		}
+	}
+
+	x := bar.X
+	endX := bar.X + bar.W
+	if first > 0 && bar.W >= 6 {
+		a.put(x, bar.Y, 1, "‹", a.chrome.Foreground(a.colors.muted))
+		x++
+	}
+	overflowRight := false
+	for idx := first; idx < len(docs); idx++ {
+		d := docs[idx]
+		tw := twidth(d)
+		if x+tw > endX {
+			if idx == first && endX-x >= 5 {
+				tw = endX - x
+			} else {
+				overflowRight = true
+				break
+			}
+		}
+		active := d == nil && a.comparing() || d != nil && !a.comparing() && d == activeDoc
 		font := a.fontDisplay()
 		style := a.chrome.Foreground(a.colors.muted)
 		if active {
-			style = styleActiveTab(a.base, a.accent.GetForeground(), font)
+			if focusedPane {
+				style = styleActiveTab(a.base, a.accent.GetForeground(), font)
+			} else {
+				style = a.base.Foreground(a.colors.muted)
+			}
 		}
-		a.fill(rect{x, 1, tw, 1}, style)
+		a.fill(rect{x, bar.Y, tw, 1}, style)
 		if active {
-			a.put(x, 1, 1, "▎", a.accent)
+			if focusedPane {
+				a.put(x, bar.Y, 1, "▎", a.accent)
+			} else {
+				a.put(x, bar.Y, 1, "▎", style.Foreground(a.colors.border))
+			}
 		}
-		n := a.drawTabFileIcon(x+2, 1, max(0, tw-6), path(d), false, false, style)
+		n := a.drawTabFileIcon(x+2, bar.Y, max(0, tw-6), path(d), false, false, style)
 		labelStyle := style
 		if d != nil && d == a.preview {
 			labelStyle = stylePreviewTab(labelStyle, a.colors.muted, font)
 		}
-		a.put(x+2+n, 1, tw-6-n, fitLabel(name(d), tw-6-n), labelStyle)
-		if d != nil && d.Dirty() {
-			a.put(x+tw-4, 1, 1, "•", style.Foreground(a.accent.GetForeground()))
+		a.put(x+2+n, bar.Y, max(0, tw-6-n), fitLabel(name(d), max(0, tw-6-n)), labelStyle)
+		if d != nil && d.Dirty() && tw >= 6 {
+			a.put(x+tw-4, bar.Y, 1, "•", style.Foreground(a.accent.GetForeground()))
 		}
-		a.put(x+tw-2, 1, 1, "×", style.Foreground(a.colors.muted))
+		if tw >= 4 {
+			a.put(x+tw-2, bar.Y, 1, "×", style.Foreground(a.colors.muted))
+		}
+		hitRect := rect{x, bar.Y, tw, 1}
+		a.paneTabHits = append(a.paneTabHits, paneTabHit{rect: hitRect, PaneID: paneID, Doc: d})
 		a.tabs = append(a.tabs, struct {
 			rect
 			Doc *editor.Document
-		}{rect{x, 1, tw, 1}, d})
+		}{hitRect, d})
 		x += tw
+	}
+	if overflowRight && endX > bar.X {
+		a.put(endX-1, bar.Y, 1, "›", a.chrome.Foreground(a.colors.muted))
 	}
 }
 
 func (a *App) toggleZenMode() {
 	if !a.zen {
+		a.releaseTerminalMouseDrag()
+		a.clearTerminalSelectDrag()
 		a.zen = true
 		a.zenSavedSidebar = a.sidebar
 		a.zenSavedPanel = a.panelVisible
@@ -304,6 +444,27 @@ func (a *App) drawStatus(width, y int) {
 			a.put(leftX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
 			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
 			leftX += roW + 2
+		}
+	}
+	if a.maximizedPaneID != 0 {
+		zLabel := "ZOOM"
+		zW := text.Width(zLabel, 4)
+		if leftX+zW < rightX-1 {
+			a.put(leftX, y, zW, zLabel, style.Foreground(a.accent.GetForeground()).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, zW, 1}, Command: "view.paneMaximize", Hint: "Pane maximized · click or Ctrl+K M to restore split layout"})
+			leftX += zW + 2
+		}
+	} else if a.collapsedPaneCount > 0 {
+		visN := len(a.visiblePanes())
+		pLabel := fmt.Sprintf("%d/%d PANES", visN, visN+a.collapsedPaneCount)
+		if leftX+text.Width(pLabel, 4) >= rightX-1 {
+			pLabel = fmt.Sprintf("%d/%d", visN, visN+a.collapsedPaneCount)
+		}
+		pW := text.Width(pLabel, 4)
+		if leftX+pW < rightX-1 {
+			a.put(leftX, y, pW, pLabel, style.Foreground(a.accent.GetForeground()).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, pW, 1}, Command: "view.other", Hint: "Some panes collapsed on narrow screen · click or Ctrl+K Ctrl+O to switch pane"})
+			leftX += pW + 2
 		}
 	}
 	leftAvail := max(0, rightX-leftX-2)

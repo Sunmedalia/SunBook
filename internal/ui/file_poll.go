@@ -142,8 +142,8 @@ func (a *App) pollFiles(force bool) {
 				*c.doc = *c.fresh
 				c.doc.Buffer.Version = c.version + 1
 				delete(a.fileStates, c.doc)
-				for _, cache := range a.viewCache {
-					if v := cache[c.doc]; v != nil {
+				for _, p := range a.editorPanes() {
+					if v := p.ViewCache[c.doc]; v != nil {
 						v.Clamp()
 					}
 				}

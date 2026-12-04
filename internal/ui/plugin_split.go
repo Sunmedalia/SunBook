@@ -18,6 +18,8 @@ type pluginSplitPreview struct {
 	Top                        int
 	Left                       int
 	Rect                       rect
+	HostRect                   rect
+	SourceRect                 rect
 	RenderWidth, RenderVersion int
 	RenderBuffer               *text.Buffer
 	Rendered                   []markdownLine
@@ -295,20 +297,36 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 }
 
 func (a *App) drawPluginSplit() {
+	a.drawPluginSplitForPane(a.activeEditorPane())
+}
+
+func (a *App) drawPluginSplitForPane(ed *pane) {
 	p := a.pluginPreview()
-	r := p.Rect
-	a.drawEditor(a.active)
-	source := a.rects[a.active]
-	if a.focus == "editor" && source.W > 0 {
-		a.put(source.X, 2, 1, "▎", a.accent.Background(a.base.GetBackground()).Bold(true))
+	if p == nil {
+		return
 	}
-	a.put(source.X+1, 2, source.W-2, a.view().Doc.Name(), a.muted)
-	for y := 2; y < r.Y+r.H; y++ {
+	r := p.Rect
+	headerY := max(0, r.Y-2)
+	btnY := max(0, r.Y-1)
+	if ed != nil {
+		a.drawEditorPane(ed)
+	} else {
+		a.drawEditor(a.active)
+	}
+	source := p.SourceRect
+	if source.W == 0 {
+		source = a.rects[a.active]
+	}
+	if a.focus == "editor" && source.W > 0 {
+		a.put(source.X, headerY, 1, "▎", a.accent.Background(a.base.GetBackground()).Bold(true))
+	}
+	a.put(source.X+1, headerY, source.W-2, a.view().Doc.Name(), a.muted)
+	for y := headerY; y < r.Y+r.H; y++ {
 		a.put(r.X-1, y, 1, "│", a.base.Foreground(a.colors.border))
 	}
-	a.fill(rect{r.X, 2, r.W, 2}, a.chrome)
+	a.fill(rect{r.X, headerY, r.W, 2}, a.chrome)
 	if a.focus == "markdown" && r.W > 0 {
-		a.put(r.X, 2, 1, "▎", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+		a.put(r.X, headerY, 1, "▎", a.accent.Background(a.chrome.GetBackground()).Bold(true))
 	}
 	label := "Markdown source"
 	badge, badgeColor := "SOURCE", a.colors.muted
@@ -335,10 +353,10 @@ func (a *App) drawPluginSplit() {
 	badgeW := text.Width(badgeText, 4)
 	if r.W >= text.Width(label, 4)+badgeW+4 && badgeW < r.W-4 {
 		badgeStyle := styleChromeHeading(a.chrome.Background(a.colors.raised).Foreground(badgeColor), font)
-		a.put(r.X+r.W-1-badgeW, 2, badgeW, badgeText, badgeStyle)
+		a.put(r.X+r.W-1-badgeW, headerY, badgeW, badgeText, badgeStyle)
 		titleMax = max(0, r.W-3-badgeW)
 	}
-	a.put(r.X+1, 2, titleMax, fitLabel(label, titleMax), styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), font))
+	a.put(r.X+1, headerY, titleMax, fitLabel(label, titleMax), styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), font))
 
 	x := r.X + 1
 	if r.W < 10 {
@@ -395,7 +413,7 @@ func (a *App) drawPluginSplit() {
 			w = text.Width(chosen, 4) + 2
 		}
 		if chosen != "" && x+w+closeW+1 <= r.X+r.W {
-			x += a.drawButton(x, 3, chosen, act.id, act.hint, act.active) + 1
+			x += a.drawButton(x, btnY, chosen, act.id, act.hint, act.active) + 1
 		}
 	}
 	if x+closeW <= r.X+r.W {
@@ -403,7 +421,7 @@ func (a *App) drawPluginSplit() {
 		if r.X+r.W-1-closeW >= x {
 			closeX = r.X + r.W - 1 - closeW
 		}
-		a.drawButton(closeX, 3, closeLabel, "plugins.previewClose", "Close right preview (Esc)", false)
+		a.drawButton(closeX, btnY, closeLabel, "plugins.previewClose", "Close right preview (Esc)", false)
 	}
 	if p.Reading {
 		a.prepareMarkdownLayout(p, max(1, r.W-3))
@@ -491,7 +509,8 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 		return false
 	}
 	r := p.Rect
-	if !r.contains(x, y) && !(y >= 2 && y <= 3 && x >= r.X && x < r.X+r.W) {
+	headerY := max(0, r.Y-2)
+	if !r.contains(x, y) && !(y >= headerY && y < r.Y && x >= r.X && x < r.X+r.W) {
 		return false
 	}
 	if fresh {

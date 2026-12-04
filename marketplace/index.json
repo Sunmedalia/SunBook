@@ -4,13 +4,13 @@
     {
       "id": "ai-complete",
       "name": "AI Complete",
-      "version": "1.0.0",
-      "description": "AI inline ghost-text code completion (FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
+      "version": "1.1.0",
+      "description": "AI inline ghost-text code completion (auto-detected FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.0.0.zip",
-      "sha256": "b6999badca443fe40990126d835d16ec5345facab10bd4bdfd328abf9ce34a71"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.1.0.zip",
+      "sha256": "5f6e66a0adbac17c7697a946f4dee6c65738f5fd78c614cb06872a3ef29f9dae"
     },
     {
       "id": "ai-explain",
