@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,118 +55,32 @@ func pollUntilDone(t *testing.T, p *sunbookplugin.Plugin, payload map[string]any
 	}
 }
 
-func TestSanitizeCompletionTextEnhancements(t *testing.T) {
-	cases := []struct {
-		name   string
-		raw    string
-		prefix string
-		suffix string
-		want   string
-	}{
-		{
-			name:   "fenced_and_suffix_dedup",
-			raw:    "```go\na + b)\n```",
-			prefix: "x := (",
-			suffix: ")\n}",
-			want:   "a + b",
-		},
-		{
-			name:   "unclosed_fence_truncated_by_max_tokens",
-			raw:    "```go\nreturn a + b",
-			prefix: "func add(a, b int) int {\n\t",
-			suffix: "\n}",
-			want:   "return a + b",
-		},
-		{
-			name:   "think_block_stripped_preserving_indent",
-			raw:    "<think>\nLet me compute the sum.\n</think>\n\treturn a + b",
-			prefix: "func add(a, b int) int {\n",
-			suffix: "\n}",
-			want:   "\treturn a + b",
-		},
-		{
-			name:   "unclosed_think_block_dropped",
-			raw:    "<think>still reasoning about this function...",
-			prefix: "func add(a, b int) int {\n\treturn ",
-			suffix: "\n}",
-			want:   "",
-		},
-		{
-			name:   "stray_closing_think_tag",
-			raw:    "some thought\n</think>\na + b",
-			prefix: "func add(a, b int) int {\n\treturn ",
-			suffix: "\n}",
-			want:   "a + b",
-		},
-		{
-			name:   "leaked_fim_and_cursor_tokens",
-			raw:    "<|fim_middle|>a + b<|endoftext|>",
-			prefix: "\treturn ",
-			suffix: "\n}",
-			want:   "a + b",
-		},
-		{
-			name:   "prefix_current_line_overlap_stripped",
-			raw:    "return a + b",
-			prefix: "func add(a, b int) int {\n\treturn ",
-			suffix: "\n}",
-			want:   "a + b",
-		},
-		{
-			name:   "prefix_partial_identifier_overlap_stripped",
-			raw:    "Println(msg)",
-			prefix: "\tfmt.Pri",
-			suffix: "\n}",
-			want:   "ntln(msg)",
-		},
-		{
-			name:   "balanced_call_parens_preserved_before_closing_paren",
-			raw:    "getName()",
-			prefix: "fmt.Sprintf(",
-			suffix: ")\n",
-			want:   "getName()",
-		},
-		{
-			name:   "excess_closing_paren_stripped",
-			raw:    "getName())",
-			prefix: "fmt.Sprintf(",
-			suffix: ")\n",
-			want:   "getName()",
-		},
-		{
-			name:   "partial_suffix_overlap_semicolon",
-			raw:    "a + b);",
-			prefix: "compute(",
-			suffix: "); // done\n",
-			want:   "a + b",
-		},
-		{
-			name:   "multiline_excess_closing_brace_stripped",
-			raw:    "return err\n\t}\n}",
-			prefix: "func f() error {\n\tif err != nil {\n\t\t",
-			suffix: "\n\t}\n}",
-			want:   "return err",
-		},
-		{
-			name:   "multiline_balanced_block_keeps_own_brace",
-			raw:    "if ok {\n\t\treturn nil\n\t}",
-			prefix: "func f() error {\n\t",
-			suffix: "\n\t}",
-			want:   "if ok {\n\t\treturn nil\n\t}",
-		},
-		{
-			name:   "trailing_blank_lines_trimmed",
-			raw:    "\n\treturn a + b\n   \n\n",
-			prefix: "func add(a, b int) int {",
-			suffix: "\n}",
-			want:   "\n\treturn a + b",
-		},
+func TestSanitizeCompletionTextSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "ai_complete_sanitize_cases.json"))
+	if err != nil {
+		t.Fatalf("read shared sanitize fixture: %v", err)
+	}
+	var cases []struct {
+		Name         string `json:"name"`
+		Raw          string `json:"raw"`
+		Prefix       string `json:"prefix"`
+		Suffix       string `json:"suffix"`
+		Mode         string `json:"mode"`
+		Language     string `json:"language"`
+		CursorMarker string `json:"cursorMarker"`
+		Want         string `json:"want"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("parse shared sanitize fixture: %v", err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("shared sanitize fixture is empty")
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := sanitizeCompletionText(tc.raw, tc.prefix, tc.suffix)
-			if got != tc.want {
-				t.Fatalf("sanitizeCompletionText(%q) = %q, want %q", tc.raw, got, tc.want)
+		t.Run(tc.Name, func(t *testing.T) {
+			got := sanitizeCompletionText(tc.Raw, tc.Prefix, tc.Suffix, tc.Mode, tc.Language, tc.CursorMarker)
+			if got != tc.Want {
+				t.Fatalf("sanitizeCompletionText(%q) = %q, want %q", tc.Raw, got, tc.Want)
 			}
 		})
 	}
@@ -201,8 +117,12 @@ func TestAutoModeDetectionMaxTokensAndErrors(t *testing.T) {
 			})
 		case strings.HasSuffix(r.URL.Path, "/api/chat"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"message": map[string]any{"content": "", "thinking": "deep reasoning..."},
+				"message":     map[string]any{"content": "", "thinking": "deep reasoning..."},
 				"done_reason": "length",
+			})
+		case strings.HasSuffix(r.URL.Path, "/api/chat-no-reason"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]any{"content": "", "thinking": "some thinking"},
 			})
 		case strings.HasSuffix(r.URL.Path, "/v1/err"):
 			w.WriteHeader(http.StatusBadRequest)
@@ -253,7 +173,7 @@ func TestAutoModeDetectionMaxTokensAndErrors(t *testing.T) {
 		t.Fatalf("unexpected multi-choice chat items: %+v", res.InlineCompletion)
 	}
 
-	// 2. Reasoning token exhaustion returns clear actionable error.
+	// 2. Reasoning token exhaustion returns clear actionable error only on explicit length limit.
 	_, err = pollUntilDone(t, p, map[string]any{
 		"command": "inline-complete",
 		"settings": map[string]any{
@@ -271,6 +191,26 @@ func TestAutoModeDetectionMaxTokensAndErrors(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Message, "Maximum Output Tokens") {
 		t.Fatalf("expected reasoning exhaustion error, got %v", err)
+	}
+
+	// Missing finish_reason/done_reason must return empty instead of false length error.
+	emptyRes, err := pollUntilDone(t, p, map[string]any{
+		"command": "inline-complete",
+		"settings": map[string]any{
+			"endpoint":   "http://127.0.0.1:11434/api/chat-no-reason",
+			"api-mode":   "chat",
+			"model":      "deepseek-r1",
+			"max-tokens": 128,
+		},
+		"inlineCompletion": map[string]any{
+			"language":  "go",
+			"prefix":    "func f() {\n\t",
+			"suffix":    "\n}",
+			"requestId": 20,
+		},
+	})
+	if err != nil || emptyRes.InlineCompletion == nil || len(emptyRes.InlineCompletion.Items) != 0 {
+		t.Fatalf("expected empty result when done_reason is omitted, got res=%+v err=%v", emptyRes, err)
 	}
 
 	// 3. Upstream HTTP error extracts sanitized detail and redacts API key.

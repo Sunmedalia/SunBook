@@ -33,7 +33,7 @@ MAX_MAX_TOKENS = 4096
 MIN_TIMEOUT_SEC = 2
 MAX_TIMEOUT_SEC = 60
 
-LEAKED_SPECIAL_TOKENS = (
+LEAKED_FIM_TOKENS = (
     "<|fim_prefix|>",
     "<|fim_middle|>",
     "<|fim_suffix|>",
@@ -41,12 +41,10 @@ LEAKED_SPECIAL_TOKENS = (
     "<|eot_id|>",
     "<|file_sep|>",
     "<|EOT|>",
-    "<|CURSOR|>",
-    "<|SUNBOOK_CURSOR|>",
-    "<CURSOR>",
 )
 
-_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+MARKUP_LANGUAGES = frozenset({"html", "xml", "svg", "jsx", "tsx", "vue", "svelte"})
+
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 
 
@@ -149,26 +147,41 @@ def parse_settings(values=None):
         raise PluginError("Check Plugins -> AI Complete -> Configure.") from None
 
 
-def _strip_think_blocks(text):
+def _is_markup_language(language):
+    return (language or "").strip().lower() in MARKUP_LANGUAGES
+
+
+def _strip_think_blocks(text, language=""):
+    # Only strip reasoning blocks at the start of the completion so legitimate
+    # <think> / </think> tags inside HTML, XML, JSX, or code literals survive.
     while True:
-        m_open = _THINK_OPEN_RE.search(text)
-        if not m_open:
+        trimmed = text.lstrip(" \t\n")
+        if not trimmed[:7].lower() == "<think>":
             break
-        m_close = _THINK_CLOSE_RE.search(text, m_open.end())
+        rest = trimmed[7:]
+        m_close = _THINK_CLOSE_RE.search(rest)
         if not m_close:
-            text = text[: m_open.start()]
-            break
-        after = text[m_close.end() :]
-        if m_open.start() == 0:
-            after = after.lstrip("\n")
-        text = text[: m_open.start()] + after
-    m_close = _THINK_CLOSE_RE.search(text)
-    if m_close:
-        text = text[m_close.end() :].lstrip("\n")
+            if not rest.strip():
+                return text
+            if _is_markup_language(language) and "<" in rest:
+                return text
+            return ""
+        after = rest[m_close.end() :].lstrip("\n")
+        if not after.strip():
+            if _is_markup_language(language):
+                return text
+            return ""
+        text = after
+    trimmed = text.lstrip(" \t\n")
+    if trimmed[:8].lower() == "</think>":
+        after = trimmed[8:].lstrip("\n")
+        if after.strip():
+            return after
     return text
 
 
 def _strip_markdown_fences(text):
+    # Strip markdown code fences if a chat model wrapped the completion.
     stripped = text.strip()
     if not stripped.startswith("```"):
         return text
@@ -179,10 +192,11 @@ def _strip_markdown_fences(text):
         return ""
     if lines[-1].strip() == "```":
         return "\n".join(lines[1:-1])
+    # Handle truncated fences where max_tokens cut off the closing ```.
     return "\n".join(lines[1:])
 
 
-def _trim_leading_prefix_overlap(text, prefix):
+def _trim_leading_prefix_overlap(text, prefix, allow_partial_ident=False):
     if not text or not prefix:
         return text
     cur_line = prefix.rsplit("\n", 1)[-1]
@@ -193,6 +207,8 @@ def _trim_leading_prefix_overlap(text, prefix):
         return text[len(cur_line) :]
     if text.startswith(trimmed_cur):
         return text[len(trimmed_cur) :]
+    if not allow_partial_ident:
+        return text
     i = len(cur_line)
     while i > 0 and (cur_line[i - 1].isascii() and (cur_line[i - 1].isalnum() or cur_line[i - 1] == "_")):
         i -= 1
@@ -262,14 +278,17 @@ def _trim_trailing_suffix_overlap(text, suffix):
     return text
 
 
-def sanitize_completion_text(text, suffix="", prefix=""):
+def sanitize_completion_text(text, prefix="", suffix="", mode="chat", language="", cursor_marker=""):
     if not isinstance(text, str):
         return ""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _strip_think_blocks(text)
-    for tok in LEAKED_SPECIAL_TOKENS:
+    text = _strip_think_blocks(text, language=language)
+    for tok in LEAKED_FIM_TOKENS:
         text = text.replace(tok, "")
+    if cursor_marker:
+        text = text.replace(cursor_marker, "")
     text = _strip_markdown_fences(text)
+    # Remove disallowed control/format characters (keep \n and \t).
     cleaned = []
     for ch in text:
         if ch == "\0":
@@ -281,13 +300,16 @@ def sanitize_completion_text(text, suffix="", prefix=""):
             continue
         cleaned.append(ch)
     text = "".join(cleaned)
-    text = _trim_leading_prefix_overlap(text, prefix)
+    text = _trim_leading_prefix_overlap(text, prefix, allow_partial_ident=(mode == "chat"))
+    # Trim trailing whitespace-only lines and cap line count.
     lines = text.split("\n")
     if len(lines) > MAX_INLINE_COMPLETION_LINES:
         lines = lines[:MAX_INLINE_COMPLETION_LINES]
     while lines and not lines[-1].strip():
         lines.pop()
     text = "\n".join(lines)
+    # Avoid duplicating immediate suffix on the same line (e.g. closing ')' or ';')
+    # or redundant closing lines that already follow the cursor.
     text = _trim_trailing_suffix_overlap(text, suffix)
     if not text.strip():
         return ""
@@ -398,6 +420,10 @@ def post_json(cfg, payload, cancel_token=None):
 
     try:
         conn.connect()
+        # Capture the live socket before getresponse(): when the server sends
+        # "Connection: close", http.client moves socket ownership to HTTPResponse
+        # and clears conn.sock, so keeping raw_sock lets cancellation interrupt
+        # a blocked resp.read() immediately.
         raw_sock = conn.sock
         if cancel_token is not None:
             cancel_token.on_cancel(lambda s=raw_sock: _shutdown_socket(s))
@@ -494,8 +520,7 @@ def _extract_choices(data, mode, is_ollama_generate):
         if isinstance(resp, str) and resp:
             raw_texts.append(resp)
         elif _has_non_empty(data, "thinking", "reasoning"):
-            reason = data.get("done_reason", "")
-            if reason in ("length", ""):
+            if data.get("done_reason") == "length":
                 reasoning_exhausted = True
         return raw_texts, reasoning_exhausted
 
@@ -519,8 +544,7 @@ def _extract_choices(data, mode, is_ollama_generate):
             if isinstance(content, str) and content.strip():
                 raw_texts.append(content)
             elif _has_non_empty(msg, "reasoning_content", "reasoning", "thinking"):
-                reason = choice.get("finish_reason", "")
-                if reason in ("length", ""):
+                if choice.get("finish_reason") == "length":
                     reasoning_exhausted = True
         return raw_texts, reasoning_exhausted
 
@@ -530,8 +554,7 @@ def _extract_choices(data, mode, is_ollama_generate):
         if isinstance(content, str) and content.strip():
             raw_texts.append(content)
         elif _has_non_empty(msg, "thinking", "reasoning_content", "reasoning"):
-            reason = data.get("done_reason", "")
-            if reason in ("length", ""):
+            if data.get("done_reason") == "length":
                 reasoning_exhausted = True
     return raw_texts, reasoning_exhausted
 
@@ -545,6 +568,7 @@ def request_inline_completion(cfg, ctx, cancel_token=None):
     is_ollama_generate = url_path.endswith("/api/generate")
     is_ollama_chat = url_path.endswith("/api/chat")
 
+    cursor_marker = ""
     if resolved_mode == "fim":
         if is_ollama_generate:
             payload = {
@@ -568,20 +592,20 @@ def request_inline_completion(cfg, ctx, cancel_token=None):
                 payload["suffix"] = suffix
             data = post_json(cfg, payload, cancel_token=cancel_token)
     else:
-        marker = "<|CURSOR|>"
-        if marker in prefix or marker in suffix:
-            marker = "<|SUNBOOK_CURSOR|>"
+        cursor_marker = "<|CURSOR|>"
+        if cursor_marker in prefix or cursor_marker in suffix:
+            cursor_marker = "<|SUNBOOK_CURSOR|>"
         base_name = _safe_base_name(ctx.get("path", ""))
         file_hint = f" (file: {base_name})" if base_name else ""
         system = (
             f"You are an inline code completion engine for {language}{file_hint}. "
-            f"Output ONLY the exact code to insert at {marker}. "
-            f"Do not repeat code already before or after {marker}. "
+            f"Output ONLY the exact code to insert at {cursor_marker}. "
+            f"Do not repeat code already before or after {cursor_marker}. "
             "Do not include markdown code fences, commentary, or explanations."
         )
         messages = [
             {"role": "system", "content": system},
-            {"role": "user", "content": f"{prefix}{marker}{suffix}"},
+            {"role": "user", "content": f"{prefix}{cursor_marker}{suffix}"},
         ]
         if is_ollama_chat:
             payload = {
@@ -604,7 +628,14 @@ def request_inline_completion(cfg, ctx, cancel_token=None):
     items = []
     seen = set()
     for raw in raw_texts:
-        cleaned = sanitize_completion_text(raw, suffix=suffix, prefix=prefix)
+        cleaned = sanitize_completion_text(
+            raw,
+            prefix=prefix,
+            suffix=suffix,
+            mode=resolved_mode,
+            language=ctx.get("language", ""),
+            cursor_marker=cursor_marker,
+        )
         if not cleaned or cleaned in seen:
             continue
         seen.add(cleaned)

@@ -18,7 +18,7 @@ AI 行内幽灵文本代码补全插件（`completion.inline.v1`），仅依赖 
    ```
 2. 在 SunBook 中执行 `F1 → Plugins: Install Local Plugin…`，选择 `dist/plugins/ai-complete`（Go 原生版）或 `examples/ai-complete`（Python 版），在 Plugins 面板审核权限（`completion.inline`、`network`）并启用。
 3. 打开 **Plugins → AI Complete → Configure…**，填写 Endpoint / Model / API Key（可选），`max-tokens` 支持 `16`–`4096`（FIM 推荐 `128`–`256`，推理模型建议 `1024+`），`timeout-seconds` 支持 `2`–`60`，点击 **Test Connection…** 验证连通性。
-4. 在编辑器中输入并停顿即可看到灰色幽灵文本（状态栏会显示 `AI completing…`）：
+4. 在编辑器中输入并停顿即可看到灰色幽灵文本（状态栏会显示 `Completing…`）：
    - `Tab`：接受整段补全
    - `Ctrl+→` / `Alt+→`：逐词接受
    - `Alt+N` / `Alt+P`：切换多条候选

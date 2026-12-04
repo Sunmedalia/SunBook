@@ -37,7 +37,7 @@ const (
 
 var errCancelled = errors.New("inline completion request cancelled")
 
-var leakedSpecialTokens = []string{
+var leakedFIMTokens = []string{
 	"<|fim_prefix|>",
 	"<|fim_middle|>",
 	"<|fim_suffix|>",
@@ -45,9 +45,6 @@ var leakedSpecialTokens = []string{
 	"<|eot_id|>",
 	"<|file_sep|>",
 	"<|EOT|>",
-	"<|CURSOR|>",
-	"<|SUNBOOK_CURSOR|>",
-	"<CURSOR>",
 }
 
 type completeConfig struct {
@@ -176,26 +173,53 @@ func indexFoldASCII(s, needle string) int {
 	return -1
 }
 
-func stripThinkBlocks(text string) string {
-	for {
-		start := indexFoldASCII(text, "<think>")
-		if start < 0 {
-			break
-		}
-		relEnd := indexFoldASCII(text[start+7:], "</think>")
-		if relEnd < 0 {
-			text = text[:start]
-			break
-		}
-		end := start + 7 + relEnd + 8
-		after := text[end:]
-		if start == 0 {
-			after = strings.TrimLeft(after, "\n")
-		}
-		text = text[:start] + after
+func isMarkupLanguage(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "html", "xml", "svg", "jsx", "tsx", "vue", "svelte":
+		return true
+	default:
+		return false
 	}
-	if closeIdx := indexFoldASCII(text, "</think>"); closeIdx >= 0 {
-		text = strings.TrimLeft(text[closeIdx+8:], "\n")
+}
+
+func hasPrefixFoldASCII(s, prefix string) bool {
+	return len(s) >= len(prefix) && indexFoldASCII(s[:len(prefix)], prefix) == 0
+}
+
+func stripThinkBlocks(text, language string) string {
+	// Only strip reasoning blocks at the start of the completion so legitimate
+	// <think> / </think> tags inside HTML, XML, JSX, or code literals survive.
+	for {
+		trimmed := strings.TrimLeft(text, " \t\n")
+		if !hasPrefixFoldASCII(trimmed, "<think>") {
+			break
+		}
+		rest := trimmed[len("<think>"):]
+		end := indexFoldASCII(rest, "</think>")
+		if end < 0 {
+			if strings.TrimSpace(rest) == "" {
+				return text
+			}
+			if isMarkupLanguage(language) && strings.Contains(rest, "<") {
+				return text
+			}
+			return ""
+		}
+		after := strings.TrimLeft(rest[end+len("</think>"):], "\n")
+		if strings.TrimSpace(after) == "" {
+			if isMarkupLanguage(language) {
+				return text
+			}
+			return ""
+		}
+		text = after
+	}
+	trimmed := strings.TrimLeft(text, " \t\n")
+	if hasPrefixFoldASCII(trimmed, "</think>") {
+		after := strings.TrimLeft(trimmed[len("</think>"):], "\n")
+		if strings.TrimSpace(after) != "" {
+			return after
+		}
 	}
 	return text
 }
@@ -223,7 +247,7 @@ func isIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func trimLeadingPrefixOverlap(text, prefix string) string {
+func trimLeadingPrefixOverlap(text, prefix string, allowPartialIdent bool) string {
 	if text == "" || prefix == "" {
 		return text
 	}
@@ -241,7 +265,10 @@ func trimLeadingPrefixOverlap(text, prefix string) string {
 	if strings.HasPrefix(text, trimmedCur) {
 		return text[len(trimmedCur):]
 	}
-	// Partial trailing identifier overlap, e.g. prefix "fmt.Pri" + completion "Println()".
+	if !allowPartialIdent {
+		return text
+	}
+	// Partial trailing identifier overlap in chat mode, e.g. "fmt.Pri" + "Println()".
 	end := len(curLine)
 	start := end
 	for start > 0 && isIdentByte(curLine[start-1]) {
@@ -359,12 +386,15 @@ func trimTrailingSuffixOverlap(text, suffix string) string {
 	return text
 }
 
-func sanitizeCompletionText(text, prefix, suffix string) string {
+func sanitizeCompletionText(text, prefix, suffix, mode, language, cursorMarker string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
-	text = stripThinkBlocks(text)
-	for _, tok := range leakedSpecialTokens {
+	text = stripThinkBlocks(text, language)
+	for _, tok := range leakedFIMTokens {
 		text = strings.ReplaceAll(text, tok, "")
+	}
+	if cursorMarker != "" {
+		text = strings.ReplaceAll(text, cursorMarker, "")
 	}
 	text = stripMarkdownFences(text)
 
@@ -380,7 +410,7 @@ func sanitizeCompletionText(text, prefix, suffix string) string {
 		cleaned.WriteRune(r)
 	}
 	text = cleaned.String()
-	text = trimLeadingPrefixOverlap(text, prefix)
+	text = trimLeadingPrefixOverlap(text, prefix, mode == "chat")
 
 	lines := strings.Split(text, "\n")
 	if len(lines) > sunbookplugin.MaxInlineCompletionLines {
@@ -611,7 +641,7 @@ func extractChoices(data map[string]any, mode string, isOllamaGenerate bool) ([]
 		if s, ok := data["response"].(string); ok && s != "" {
 			rawTexts = append(rawTexts, s)
 		} else if hasNonEmptyString(data, "thinking", "reasoning") {
-			if reason, _ := data["done_reason"].(string); reason == "length" || reason == "" {
+			if reason, _ := data["done_reason"].(string); reason == "length" {
 				reasoningExhausted = true
 			}
 		}
@@ -648,7 +678,7 @@ func extractChoices(data map[string]any, mode string, isOllamaGenerate bool) ([]
 				continue
 			}
 			if hasNonEmptyString(msg, "reasoning_content", "reasoning", "thinking") {
-				if reason, _ := choice["finish_reason"].(string); reason == "length" || reason == "" {
+				if reason, _ := choice["finish_reason"].(string); reason == "length" {
 					reasoningExhausted = true
 				}
 			}
@@ -660,7 +690,7 @@ func extractChoices(data map[string]any, mode string, isOllamaGenerate bool) ([]
 		if strings.TrimSpace(content) != "" {
 			rawTexts = append(rawTexts, content)
 		} else if hasNonEmptyString(msg, "thinking", "reasoning_content", "reasoning") {
-			if reason, _ := data["done_reason"].(string); reason == "length" || reason == "" {
+			if reason, _ := data["done_reason"].(string); reason == "length" {
 				reasoningExhausted = true
 			}
 		}
@@ -682,6 +712,7 @@ func defaultRequestCompletion(ctx context.Context, cfg completeConfig, ic sunboo
 
 	var data map[string]any
 	var err error
+	cursorMarker := ""
 	if cfg.ResolvedMode == "fim" {
 		if isOllamaGenerate {
 			payload := map[string]any{
@@ -708,9 +739,9 @@ func defaultRequestCompletion(ctx context.Context, cfg completeConfig, ic sunboo
 			data, err = postJSON(ctx, cfg, payload)
 		}
 	} else {
-		marker := "<|CURSOR|>"
-		if strings.Contains(ic.Prefix, marker) || strings.Contains(ic.Suffix, marker) {
-			marker = "<|SUNBOOK_CURSOR|>"
+		cursorMarker = "<|CURSOR|>"
+		if strings.Contains(ic.Prefix, cursorMarker) || strings.Contains(ic.Suffix, cursorMarker) {
+			cursorMarker = "<|SUNBOOK_CURSOR|>"
 		}
 		fileHint := ""
 		if base := safeBaseName(ic.Path); base != "" {
@@ -721,11 +752,11 @@ func defaultRequestCompletion(ctx context.Context, cfg completeConfig, ic sunboo
 				"Output ONLY the exact code to insert at %s. "+
 				"Do not repeat code already before or after %s. "+
 				"Do not include markdown code fences, commentary, or explanations.",
-			lang, fileHint, marker, marker,
+			lang, fileHint, cursorMarker, cursorMarker,
 		)
 		messages := []map[string]string{
 			{"role": "system", "content": system},
-			{"role": "user", "content": ic.Prefix + marker + ic.Suffix},
+			{"role": "user", "content": ic.Prefix + cursorMarker + ic.Suffix},
 		}
 		var payload map[string]any
 		if isOllamaChat {
@@ -754,7 +785,7 @@ func defaultRequestCompletion(ctx context.Context, cfg completeConfig, ic sunboo
 	items := make([]sunbookplugin.InlineCompletionItem, 0, len(rawTexts))
 	seen := make(map[string]bool, len(rawTexts))
 	for _, raw := range rawTexts {
-		cleaned := sanitizeCompletionText(raw, ic.Prefix, ic.Suffix)
+		cleaned := sanitizeCompletionText(raw, ic.Prefix, ic.Suffix, cfg.ResolvedMode, ic.Language, cursorMarker)
 		if cleaned == "" || seen[cleaned] {
 			continue
 		}
@@ -798,7 +829,6 @@ type completionService struct {
 	inFlightReqID  uint64
 	inFlightCancel context.CancelFunc
 	testRunning    bool
-	testRunningKey string
 	testResult     *sunbookplugin.Result
 	testResultKey  string
 }
@@ -1057,7 +1087,6 @@ func (s *completionService) handleTestConnection(ctx *sunbookplugin.CallContext)
 		}, nil
 	}
 	s.testRunning = true
-	s.testRunningKey = fp
 	s.mu.Unlock()
 
 	go func(cfgCopy completeConfig, keyCopy string) {
@@ -1106,7 +1135,6 @@ func (s *completionService) handleTestConnection(ctx *sunbookplugin.CallContext)
 		}
 		s.mu.Lock()
 		s.testRunning = false
-		s.testRunningKey = ""
 		s.testResult = &res
 		s.testResultKey = keyCopy
 		s.mu.Unlock()

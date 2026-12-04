@@ -1,5 +1,6 @@
 import http.server
 import json
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -56,6 +57,8 @@ class FakeAIHandler(http.server.BaseHTTPRequestHandler):
             resp = {"choices": [{"message": {"content": "<think>sum</think>\n```go\nreturn a + b\n```"}}]}
         elif self.path.endswith("/api/chat"):
             resp = {"message": {"content": "", "thinking": "long reasoning"}, "done_reason": "length"}
+        elif self.path.endswith("/api/chat-no-reason"):
+            resp = {"message": {"content": "", "thinking": "long reasoning"}}
         elif self.path.endswith("/v1/err"):
             raw = json.dumps({"error": {"message": "model 'bad' not found for sk-secret"}}).encode("utf-8")
             self.send_response(400)
@@ -117,19 +120,21 @@ class AICompleteTests(unittest.TestCase):
         with self.assertRaises(PluginError):
             ai_complete.parse_settings({"max-tokens": 8192})
 
-    def test_sanitize_fences_controls_and_suffix_dedup(self):
-        self.assertEqual(ai_complete.sanitize_completion_text("```python\nx + 1\n```"), "x + 1")
-        self.assertEqual(ai_complete.sanitize_completion_text("```go\nreturn x"), "return x")
-        self.assertEqual(ai_complete.sanitize_completion_text("<think>abc</think>\n\treturn x"), "\treturn x")
-        self.assertEqual(ai_complete.sanitize_completion_text("<think>unclosed"), "")
-        self.assertEqual(ai_complete.sanitize_completion_text("<|fim_middle|>a + b<|endoftext|>"), "a + b")
-        self.assertEqual(ai_complete.sanitize_completion_text("ok\x1b[31m\x00\u200b"), "ok[31m")
-        self.assertEqual(ai_complete.sanitize_completion_text('"%s", name)', suffix=")\n"), '"%s", name')
-        self.assertEqual(ai_complete.sanitize_completion_text("getName()", suffix=")\n"), "getName()")
-        self.assertEqual(ai_complete.sanitize_completion_text("return a + b", prefix="\treturn ", suffix="\n}"), "a + b")
-        self.assertEqual(ai_complete.sanitize_completion_text("Println(x)", prefix="\tfmt.Pri"), "ntln(x)")
-        self.assertEqual(ai_complete.sanitize_completion_text("return err\n}", suffix="\n}"), "return err")
-        self.assertEqual(ai_complete.sanitize_completion_text("if ok {\n\treturn\n}", suffix="\n}"), "if ok {\n\treturn\n}")
+    def test_sanitize_shared_fixture(self):
+        fixture_path = Path(__file__).resolve().parents[2] / "testdata" / "ai_complete_sanitize_cases.json"
+        cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        for tc in cases:
+            with self.subTest(case=tc["name"]):
+                got = ai_complete.sanitize_completion_text(
+                    tc["raw"],
+                    prefix=tc["prefix"],
+                    suffix=tc["suffix"],
+                    mode=tc["mode"],
+                    language=tc["language"],
+                    cursor_marker=tc["cursorMarker"],
+                )
+                self.assertEqual(got, tc["want"])
 
     def test_fim_ollama_and_chat_modes(self):
         ctx = {"path": "/proj/math.go", "language": "go", "prefix": "func add(a, b int) int {\n\treturn ", "suffix": "\n}"}
@@ -147,6 +152,9 @@ class AICompleteTests(unittest.TestCase):
         with self.assertRaises(PluginError) as cm:
             ai_complete.request_inline_completion(cfg_reason, ctx)
         self.assertIn("Maximum Output Tokens", str(cm.exception))
+
+        cfg_no_reason = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/api/chat-no-reason", "api-mode": "chat"})
+        self.assertEqual(ai_complete.request_inline_completion(cfg_no_reason, ctx), [])
 
         cfg_err = ai_complete.parse_settings({"endpoint": f"http://127.0.0.1:{self.port}/v1/err", "api-mode": "fim", "api-key": "sk-secret"})
         with self.assertRaises(PluginError) as cm_err:

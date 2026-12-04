@@ -1,11 +1,9 @@
 package ui
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -25,31 +23,40 @@ const (
 	inlineCompletionMaxWaitLimit = 62 * time.Second
 )
 
-func inlineCompletionWaitBudget(settings map[string]any) time.Duration {
-	if settings == nil {
+// inlineCompletionWaitBudget returns the host polling budget for a single
+// inline completion request. By convention (documented in docs/plugins.md), if
+// the provider's manifest explicitly declares an integer "timeout-seconds"
+// setting, the host aligns its wait budget to (timeout-seconds + 2s), clamped
+// to [12s, 62s]. Plugins that do not declare that setting always use 12s.
+func inlineCompletionWaitBudget(manifest plugin.Manifest, settings map[string]any) time.Duration {
+	var field *plugin.Setting
+	for i := range manifest.Settings {
+		if manifest.Settings[i].ID == "timeout-seconds" && manifest.Settings[i].Type == "integer" {
+			field = &manifest.Settings[i]
+			break
+		}
+	}
+	if field == nil {
 		return inlineCompletionMaxWait
 	}
-	var sec float64
-	switch v := settings["timeout-seconds"].(type) {
-	case int:
-		sec = float64(v)
-	case int64:
-		sec = float64(v)
-	case float64:
-		sec = v
-	case json.Number:
-		n, err := strconv.ParseFloat(string(v), 64)
+	raw := field.Default
+	if settings != nil {
+		if v, ok := settings[field.ID]; ok {
+			raw = v
+		}
+	}
+	checked, err := field.Validate(raw)
+	if err != nil {
+		checked, err = field.Validate(field.Default)
 		if err != nil {
 			return inlineCompletionMaxWait
 		}
-		sec = n
-	default:
+	}
+	sec, ok := checked.(int)
+	if !ok || sec <= 0 {
 		return inlineCompletionMaxWait
 	}
-	if sec <= 0 {
-		return inlineCompletionMaxWait
-	}
-	budget := time.Duration(sec*float64(time.Second)) + 2*time.Second
+	budget := time.Duration(sec)*time.Second + 2*time.Second
 	if budget < inlineCompletionMaxWait {
 		return inlineCompletionMaxWait
 	}
@@ -108,15 +115,16 @@ func (s *inlineCompletionState) currentText() string {
 }
 
 type inlineCompletionPending struct {
-	PluginID  string
-	Command   string
-	Doc       *editor.Document
-	Version   int
-	Head      int
-	RequestID uint64
-	Context   plugin.InlineCompletionContext
-	StartedAt time.Time
-	Manual    bool
+	PluginID   string
+	Command    string
+	Doc        *editor.Document
+	Version    int
+	Head       int
+	RequestID  uint64
+	Context    plugin.InlineCompletionContext
+	StartedAt  time.Time
+	WaitBudget time.Duration
+	Manual     bool
 }
 
 func (a *App) inlineCompletionActive() bool {
@@ -354,15 +362,16 @@ func (a *App) triggerInlineCompletion(manual bool) {
 	icCfg := provider.Entry.Manifest.InlineCompletion
 	ctxPayload := buildInlineCompletionContext(d, head, icCfg, triggerKind, reqID)
 	pending := &inlineCompletionPending{
-		PluginID:  provider.Entry.Manifest.ID,
-		Command:   icCfg.Command,
-		Doc:       d,
-		Version:   version,
-		Head:      head,
-		RequestID: reqID,
-		Context:   ctxPayload,
-		StartedAt: time.Now(),
-		Manual:    manual,
+		PluginID:   provider.Entry.Manifest.ID,
+		Command:    icCfg.Command,
+		Doc:        d,
+		Version:    version,
+		Head:       head,
+		RequestID:  reqID,
+		Context:    ctxPayload,
+		StartedAt:  time.Now(),
+		WaitBudget: inlineCompletionWaitBudget(provider.Entry.Manifest, a.cfg.PluginSettings[provider.Entry.Manifest.ID]),
+		Manual:     manual,
 	}
 	a.inlineCompletionDue = zeroTime
 	a.inlineCompletionPollDue = zeroTime
@@ -375,8 +384,11 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 	if pending == nil || a.plugins == nil || a.inlineCompletionInFlight {
 		return
 	}
-	settings := a.cfg.PluginSettings[pending.PluginID]
-	if time.Since(pending.StartedAt) > inlineCompletionWaitBudget(settings) {
+	waitBudget := pending.WaitBudget
+	if waitBudget <= 0 {
+		waitBudget = inlineCompletionMaxWait
+	}
+	if time.Since(pending.StartedAt) > waitBudget {
 		if pending.Manual {
 			a.notify("Inline completion timed out")
 		}
@@ -385,6 +397,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 		a.invalidate()
 		return
 	}
+	settings := a.cfg.PluginSettings[pending.PluginID]
 	a.inlineCompletionInFlight = true
 	reqID := pending.RequestID
 	pluginID := pending.PluginID
@@ -725,7 +738,7 @@ func (a *App) inlineCompletionStatusHint() string {
 		return "Tab accept · Ctrl+→ word · Esc"
 	}
 	if a.inlineCompletionPendingActive() {
-		return "AI completing…"
+		return "Completing…"
 	}
 	return ""
 }

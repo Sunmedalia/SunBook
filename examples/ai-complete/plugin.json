@@ -6,6 +6,7 @@
   "description": "AI inline ghost-text code completion (auto-detected FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
   "command": [
     "python3",
+    "-B",
     "main.py"
   ],
   "permissions": [
