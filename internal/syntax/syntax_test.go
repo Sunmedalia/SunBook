@@ -148,6 +148,99 @@ func TestPatternPrecedenceAcrossGoPythonAndRust(t *testing.T) {
 	}
 }
 
+func TestHighlightRangeBoundariesAndClipping(t *testing.T) {
+	src := strings.Join([]string{
+		"package main",
+		"/* block",
+		"   comment",
+		"   end */",
+		"func demo() string {",
+		"\treturn \"hello\\nworld\"",
+		"}",
+	}, "\n") + "\n"
+	doc := Open("main.go", []byte(src))
+	if doc == nil {
+		t.Fatal("Open returned nil")
+	}
+	defer doc.Close()
+
+	// Empty / inverted / out-of-range queries must safely return nil.
+	var nilDoc *Document
+	if spans := nilDoc.HighlightRange(0, 10); len(spans) != 0 {
+		t.Fatalf("nil doc returned spans: %+v", spans)
+	}
+	for _, tc := range [][2]int{
+		{0, 0},
+		{10, 10},
+		{20, 10},
+		{-5, 0},
+		{-10, -2},
+		{len(src), len(src) + 10},
+		{len(src) + 5, len(src) + 20},
+	} {
+		if spans := doc.HighlightRange(tc[0], tc[1]); len(spans) != 0 {
+			t.Fatalf("HighlightRange(%d, %d) = %+v, want nil", tc[0], tc[1], spans)
+		}
+	}
+
+	// Negative start and past-EOF end clamp to [0, len(src)).
+	all := doc.HighlightAll()
+	clamped := doc.HighlightRange(-50, len(src)+100)
+	if len(clamped) != len(all) {
+		t.Fatalf("clamped HighlightRange len=%d, want %d", len(clamped), len(all))
+	}
+	for i := range all {
+		if clamped[i] != all[i] {
+			t.Fatalf("clamped span[%d]=%+v, want %+v", i, clamped[i], all[i])
+		}
+	}
+
+	// Query slicing straight through the middle of the multi-line block comment.
+	commentStart := strings.Index(src, "comment")
+	commentEnd := commentStart + len("comment")
+	midComment := doc.HighlightRange(commentStart, commentEnd)
+	if len(midComment) != 1 || midComment[0] != (Span{Start: commentStart, End: commentEnd, Token: chroma.Comment}) {
+		t.Fatalf("mid-comment range = %+v, want single clipped Comment [%d,%d)", midComment, commentStart, commentEnd)
+	}
+
+	// Query slicing into the string right at the escape sequence "\n":
+	// clipping the outer string must not make it beat the narrower escape capture.
+	escStart := strings.Index(src, `\n`)
+	escMid := doc.HighlightRange(escStart+1, escStart+2)
+	if len(escMid) != 1 || escMid[0] != (Span{Start: escStart + 1, End: escStart + 2, Token: chroma.LiteralStringEscape}) {
+		t.Fatalf("mid-escape range = %+v, want LiteralStringEscape [%d,%d)", escMid, escStart+1, escStart+2)
+	}
+
+	// Subrange results must match the clipped restriction of HighlightAll.
+	checkSubrange := func(start, end int) {
+		t.Helper()
+		got := doc.HighlightRange(start, end)
+		var want []Span
+		for _, sp := range all {
+			if sp.End <= start || sp.Start >= end {
+				continue
+			}
+			want = append(want, Span{Start: max(sp.Start, start), End: min(sp.End, end), Token: sp.Token})
+		}
+		if len(got) != len(want) {
+			t.Fatalf("HighlightRange(%d,%d) len=%d want=%d\ngot:  %+v\nwant: %+v", start, end, len(got), len(want), got, want)
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("HighlightRange(%d,%d)[%d]=%+v want=%+v", start, end, i, got[i], want[i])
+			}
+		}
+	}
+	for _, rng := range [][2]int{
+		{0, commentStart},
+		{commentStart, escStart + 1},
+		{escStart, len(src)},
+		{strings.Index(src, "func"), strings.Index(src, "world")},
+	} {
+		checkSubrange(rng[0], rng[1])
+	}
+}
+
 func BenchmarkTreeSitter120KBGoIncremental(b *testing.B) {
 	var sb strings.Builder
 	sb.WriteString("package big\n\n")

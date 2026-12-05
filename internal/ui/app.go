@@ -105,17 +105,23 @@ type tokenSpan struct {
 type highlights struct {
 	Version int
 	Spans   []tokenSpan
+	Start   int
+	End     int
 }
 type docSyntaxState struct {
 	doc          *syntax.Document
+	docVersion   int
+	docBuffer    *text.Buffer
 	path         string
 	buffer       *text.Buffer
 	pendingEdits []gotreesitter.InputEdit
 	needsFull    bool
+	rangePending bool
 	folds        []syntax.FoldRange
 	symbols      []syntax.CompletionSymbol
 	lastSymbols  []syntax.SymbolCrumb
 	closed       bool
+	parseCount   int
 }
 type App struct {
 	screen                                                tcell.Screen
@@ -846,7 +852,14 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
 	if hl := a.highlight[d]; hl.Version == d.Buffer.Version-1 && len(d.Buffer.LastEdits) > 0 {
-		a.highlight[d] = highlights{d.Buffer.Version, shiftSpans(hl.Spans, d.Buffer.LastEdits)}
+		start := max(0, min(mapOffset(hl.Start, d.Buffer.LastEdits), d.Buffer.Len()))
+		end := max(start, min(mapOffset(hl.End, d.Buffer.LastEdits), d.Buffer.Len()))
+		a.highlight[d] = highlights{
+			Version: d.Buffer.Version,
+			Spans:   shiftSpans(hl.Spans, d.Buffer.LastEdits),
+			Start:   start,
+			End:     end,
+		}
 	}
 	if st := a.syntaxDocs[d]; st != nil {
 		if st.buffer != d.Buffer || st.path != d.Path {
