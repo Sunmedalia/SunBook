@@ -765,6 +765,8 @@ func TestScanTreeSupersedesHungEnumerationAfterDeadline(t *testing.T) {
 	a.setTreeIndex(newFileIndex(a.root, []string{filepath.Join(a.root, "initial.txt")}))
 	latest := filepath.Join(a.root, "latest.txt")
 	started := make(chan struct{})
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
 	var calls atomic.Int32
 	base := a.workspace()
 	a.ws = &spyListFilesBackend{
@@ -772,9 +774,10 @@ func TestScanTreeSupersedesHungEnumerationAfterDeadline(t *testing.T) {
 		onReadTree: blockReadTreeUntilCancel,
 		onListFiles: func(ctx context.Context, root string) ([]string, error) {
 			if calls.Add(1) == 1 {
-				// Hung enumeration (e.g. unresponsive mount) that only stops on cancel.
+				// Hung enumeration (e.g. a read blocked on an unresponsive
+				// mount) that does not return even when canceled.
 				close(started)
-				<-ctx.Done()
+				<-unblock
 				return nil, ctx.Err()
 			}
 			return []string{latest}, nil
@@ -793,5 +796,43 @@ func TestScanTreeSupersedesHungEnumerationAfterDeadline(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("ListFiles calls = %d, want 2", calls.Load())
+	}
+}
+
+func TestInvalidateTreeIndexDoesNotWaitForBlockedEnumeration(t *testing.T) {
+	a, _ := testApp(t)
+	fresh := filepath.Join(a.root, "fresh.txt")
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	var calls atomic.Int32
+	base := a.workspace()
+	a.ws = &spyListFilesBackend{
+		Backend:    base,
+		onReadTree: blockReadTreeUntilCancel,
+		onListFiles: func(ctx context.Context, root string) ([]string, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-unblock // ignores cancellation
+				return nil, ctx.Err()
+			}
+			return []string{fresh}, nil
+		},
+	}
+	a.setTreeQuery("fresh")
+	waitStarted := func() {
+		select {
+		case <-started:
+		case <-time.After(4 * time.Second):
+			t.Fatal("first enumeration did not start")
+		}
+	}
+	waitStarted()
+	// A workspace change invalidates the index; the new load must start on a
+	// fresh worker instead of queueing behind the blocked read.
+	a.invalidateTreeIndex()
+	waitUpdates(t, a, func() bool { return a.treeIndexReady })
+	if !reflect.DeepEqual(a.treeFiles.Paths, []string{fresh}) {
+		t.Fatalf("index after invalidation = %v, want [%s]", a.treeFiles.Paths, fresh)
 	}
 }

@@ -173,10 +173,19 @@ func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
 			r.armed = cur
 			time.AfterFunc(treeIndexSupersedeAfter, func() {
 				treeIndexRunnersMu.Lock()
-				stuck := r.current == cur && r.pending != nil
+				var next *treeIndexRequest
+				var fresh *treeIndexRunner
+				if r.current == cur && r.pending != nil && treeIndexRunners[a] == r {
+					// Cancellation cannot interrupt a read blocked in the OS, so
+					// abandon this worker and run the latest request on a new one.
+					next, r.pending = r.pending, nil
+					fresh = &treeIndexRunner{running: true, current: next}
+					treeIndexRunners[a] = fresh
+				}
 				treeIndexRunnersMu.Unlock()
-				if stuck {
+				if fresh != nil {
 					cur.cancel()
+					go a.runTreeIndexWorker(fresh, next)
 				}
 			})
 		}
@@ -198,6 +207,13 @@ func (a *App) runTreeIndexWorker(r *treeIndexRunner, req *treeIndexRequest) {
 		req.cancel()
 
 		treeIndexRunnersMu.Lock()
+		if treeIndexRunners[a] != r {
+			// Abandoned after being superseded or canceled; its pending work
+			// (if any) was handed to a newer worker or canceled.
+			r.running, r.current, r.pending = false, nil, nil
+			treeIndexRunnersMu.Unlock()
+			return
+		}
 		next := r.pending
 		r.pending = nil
 		r.current = next
@@ -298,6 +314,10 @@ func (a *App) cancelTreeIndexWork() {
 	}
 	a.cancelTreeIndexRunner()
 }
+
+// cancelTreeIndexRunner cancels the running and pending builds and detaches
+// the worker, so the next request starts at once on a new worker instead of
+// waiting for a canceled read that may be blocked in the OS.
 func (a *App) cancelTreeIndexRunner() {
 	treeIndexRunnersMu.Lock()
 	var cancels []context.CancelFunc
@@ -307,6 +327,8 @@ func (a *App) cancelTreeIndexRunner() {
 				cancels = append(cancels, req.cancel)
 			}
 		}
+		r.pending = nil
+		delete(treeIndexRunners, a)
 	}
 	treeIndexRunnersMu.Unlock()
 	for _, cancel := range cancels {
