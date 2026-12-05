@@ -642,6 +642,22 @@ func TestScanTreeCoalescesPendingRefreshesAndCancelsBlockedPublish(t *testing.T)
 			t.Fatal("canceled refresh failed to abort blocked publish before starting next refresh")
 		}
 
+		// The canceled worker must exit while a.updates is still full, which
+		// only happens if its blocked publish aborted on cancellation.
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			treeIndexRunnersMu.Lock()
+			n := treeIndexAbandoned[a]
+			treeIndexRunnersMu.Unlock()
+			if n == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("canceled refresh stayed blocked publishing into the full updates channel")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
 		// Drain the dummy fillers, release the second refresh, and confirm only fresh arrives.
 		for range filled {
 			(<-a.updates)()
@@ -834,5 +850,58 @@ func TestInvalidateTreeIndexDoesNotWaitForBlockedEnumeration(t *testing.T) {
 	waitUpdates(t, a, func() bool { return a.treeIndexReady })
 	if !reflect.DeepEqual(a.treeFiles.Paths, []string{fresh}) {
 		t.Fatalf("index after invalidation = %v, want [%s]", a.treeFiles.Paths, fresh)
+	}
+}
+
+func TestTreeIndexAbandonedWorkersAreBounded(t *testing.T) {
+	old := treeIndexSupersedeAfter
+	treeIndexSupersedeAfter = 10 * time.Millisecond
+	t.Cleanup(func() { treeIndexSupersedeAfter = old })
+
+	a, _ := testApp(t)
+	unblock := make(chan struct{})
+	var blocked, maxBlocked atomic.Int32
+	base := a.workspace()
+	a.ws = &spyListFilesBackend{
+		Backend:    base,
+		onReadTree: blockReadTreeUntilCancel,
+		onListFiles: func(ctx context.Context, root string) ([]string, error) {
+			n := blocked.Add(1)
+			for {
+				m := maxBlocked.Load()
+				if n <= m || maxBlocked.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			<-unblock // a read that never honors cancellation
+			blocked.Add(-1)
+			return nil, ctx.Err()
+		},
+	}
+	a.setTreeIndex(newFileIndex(a.root, nil))
+	// Keep refreshing and invalidating while every read hangs.
+	for range 20 {
+		a.scanTree()
+		time.Sleep(15 * time.Millisecond)
+		a.setTreeQuery("x")
+		a.invalidateTreeIndex()
+	}
+	if got := maxBlocked.Load(); got > maxAbandonedTreeIndexWorkers+1 {
+		t.Fatalf("blocked ListFiles goroutines = %d, want <= %d", got, maxAbandonedTreeIndexWorkers+1)
+	}
+	close(unblock)
+	deadline := time.Now().Add(4 * time.Second)
+	for blocked.Load() != 0 || func() bool {
+		treeIndexRunnersMu.Lock()
+		defer treeIndexRunnersMu.Unlock()
+		return treeIndexAbandoned[a] != 0
+	}() {
+		if time.Now().After(deadline) {
+			t.Fatal("abandoned workers did not exit after reads returned")
+		}
+		for len(a.updates) > 0 {
+			(<-a.updates)()
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

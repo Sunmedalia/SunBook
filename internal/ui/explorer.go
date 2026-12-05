@@ -110,7 +110,8 @@ type treeIndexRunner struct {
 	pending *treeIndexRequest
 	running bool
 	// armed is the running request whose supersede deadline has been set.
-	armed *treeIndexRequest
+	armed     *treeIndexRequest
+	abandoned bool
 }
 
 // treeIndexSupersedeAfter bounds how long a newer refresh waits behind a
@@ -123,7 +124,30 @@ var treeIndexSupersedeAfter = 5 * time.Second
 var (
 	treeIndexRunnersMu sync.Mutex
 	treeIndexRunners   = map[*App]*treeIndexRunner{}
+	// treeIndexAbandoned counts detached workers still blocked in ListFiles.
+	treeIndexAbandoned = map[*App]int{}
 )
+
+// maxAbandonedTreeIndexWorkers caps detached workers per App, so a read
+// that never returns cannot accumulate goroutines; past the cap the latest
+// refresh waits behind the running one and the stale index keeps serving.
+const maxAbandonedTreeIndexWorkers = 2
+
+// detachTreeIndexRunnerLocked removes r from the table if the abandoned cap
+// allows it. Callers hold treeIndexRunnersMu.
+func (a *App) detachTreeIndexRunnerLocked(r *treeIndexRunner) bool {
+	if r.running && treeIndexAbandoned[a] >= maxAbandonedTreeIndexWorkers {
+		return false
+	}
+	if r.running {
+		r.abandoned = true
+		treeIndexAbandoned[a]++
+	}
+	if treeIndexRunners[a] == r {
+		delete(treeIndexRunners, a)
+	}
+	return true
+}
 
 func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
@@ -175,7 +199,7 @@ func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
 				treeIndexRunnersMu.Lock()
 				var next *treeIndexRequest
 				var fresh *treeIndexRunner
-				if r.current == cur && r.pending != nil && treeIndexRunners[a] == r {
+				if r.current == cur && r.pending != nil && treeIndexRunners[a] == r && a.detachTreeIndexRunnerLocked(r) {
 					// Cancellation cannot interrupt a read blocked in the OS, so
 					// abandon this worker and run the latest request on a new one.
 					next, r.pending = r.pending, nil
@@ -207,6 +231,11 @@ func (a *App) runTreeIndexWorker(r *treeIndexRunner, req *treeIndexRequest) {
 		req.cancel()
 
 		treeIndexRunnersMu.Lock()
+		if r.abandoned {
+			if treeIndexAbandoned[a]--; treeIndexAbandoned[a] <= 0 {
+				delete(treeIndexAbandoned, a)
+			}
+		}
 		if treeIndexRunners[a] != r {
 			// Abandoned after being superseded or canceled; its pending work
 			// (if any) was handed to a newer worker or canceled.
@@ -328,7 +357,9 @@ func (a *App) cancelTreeIndexRunner() {
 			}
 		}
 		r.pending = nil
-		delete(treeIndexRunners, a)
+		// Past the abandoned cap the canceled worker stays attached and the
+		// next request queues behind it.
+		a.detachTreeIndexRunnerLocked(r)
 	}
 	treeIndexRunnersMu.Unlock()
 	for _, cancel := range cancels {
