@@ -410,6 +410,10 @@ func buildLiteralPrefilter(lit requiredLiteral) (fn prefilterFunc, folded bool, 
 	var exotic [][]byte
 	var seenExotic map[rune]bool
 	hasFold := false
+	// Non-ASCII runes with no SimpleFold variants (e.g. CJK) only match their exact
+	// UTF-8 bytes under (?i); lowerASCII leaves bytes >= 0x80 untouched so
+	// containsFoldASCII compares them byte-for-byte safely. Only non-ASCII runes
+	// that actually have case-fold variants (e.g. é/É) disable prefiltering.
 	for _, r := range lit.text {
 		ascii := r < utf8.RuneSelf && unicode.IsLetter(r)
 		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {

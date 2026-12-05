@@ -19,6 +19,7 @@ func TestRegexPrefilterCases(t *testing.T) {
 		query       string
 		options     Options
 		wantEnabled bool
+		exactMatch  bool
 		mustAccept  []string
 		mustReject  []string
 	}{
@@ -159,6 +160,30 @@ func TestRegexPrefilterCases(t *testing.T) {
 			mustReject:  []string{"", "english", "中"},
 		},
 		{
+			name:        "mixed non-folding CJK and ASCII literal under (?i)",
+			query:       `(?i)中文abc`,
+			options:     Options{Regex: true, Case: true},
+			wantEnabled: true,
+			exactMatch:  true,
+			mustAccept:  []string{"中文ABC", "xx中文aBc yy", "中文abc"},
+			mustReject:  []string{"中文ab", "中abc", "中文 abc", ""},
+		},
+		{
+			name:        "mixed folding Unicode and ASCII literal (?i)éabc returns nil",
+			query:       `(?i)éabc`,
+			options:     Options{Regex: true, Case: true},
+			wantEnabled: false,
+		},
+		{
+			name:        "ASCII k literal (?i)kabc accepts Kelvin sign variant",
+			query:       `(?i)kabc`,
+			options:     Options{Regex: true, Case: true},
+			wantEnabled: true,
+			exactMatch:  true,
+			mustAccept:  []string{"kabc", "KABC", "\u212aabc", "xx\u212aaBc yy"},
+			mustReject:  []string{"", "abc", "kab"},
+		},
+		{
 			name:        "Unicode folding literal under (?i) falls back to nil",
 			query:       `café\d+`,
 			options:     Options{Regex: true},
@@ -293,6 +318,16 @@ func TestRegexPrefilterCases(t *testing.T) {
 				if pf([]byte(in)) {
 					t.Fatalf("prefilter(%q) unexpectedly accepted %q", tc.query, in)
 				}
+				if pat.MatchString(in) {
+					t.Fatalf("prefilter(%q) false negative on %q: regexp matched", tc.query, in)
+				}
+			}
+			if tc.exactMatch {
+				for _, in := range tc.mustAccept {
+					if !pat.MatchString(in) {
+						t.Fatalf("regexp(%q) did not match expected %q", tc.query, in)
+					}
+				}
 			}
 		})
 	}
@@ -333,6 +368,11 @@ func TestRegexPrefilterNoFalseNegativesDifferential(t *testing.T) {
 		`(?i)task\d*`,
 		`zzz[n]eedle`,
 		`中文\d*`,
+		`(?i)中文abc`,
+		`中文abc\d*`,
+		`(?i)éabc`,
+		`(?i)kabc`,
+		`kabc\d*`,
 		`café`,
 		`(?i)café`,
 		`café.*bar`,
@@ -346,8 +386,11 @@ func TestRegexPrefilterNoFalseNegativesDifferential(t *testing.T) {
 
 	tokens := []string{
 		"foo", "FOO", "Foo", "bar", "BAR", "needle", "NEEDLE", "zzzneedle", "ZZZNEEDLE",
-		"a", "b", "k", "K", "K", "s", "S", "ſ", "ks", "KS", "task", "TASK", "taſk", "tasK",
-		"中文", "中", "文", "café", "CAFÉ", "Café", "straße", "STRAẞE", "123", " ", "\t",
+		"a", "b", "c", "A", "B", "C", "abc", "ABC", "aBc",
+		"k", "K", "\u212a", "s", "S", "ſ", "ks", "KS", "task", "TASK", "taſk", "tas\u212a",
+		"kabc", "KABC", "\u212aabc", "\u212aaBc",
+		"中文", "中", "文", "中文abc", "中文ABC", "中文aBc",
+		"é", "É", "éabc", "ÉABC", "café", "CAFÉ", "Café", "straße", "STRAẞE", "123", " ", "\t",
 		"\n", "\r\n", "\r", "\xff", "\xfe", "\uFFFD",
 	}
 
@@ -364,7 +407,18 @@ func TestRegexPrefilterNoFalseNegativesDifferential(t *testing.T) {
 		[]byte("Kſ"),
 		[]byte("taſk9"),
 		[]byte("tasK9"),
+		[]byte("kabc"),
+		[]byte("KABC"),
+		[]byte("\u212aabc"),
+		[]byte("xx\u212aaBc yy"),
 		[]byte("中文123"),
+		[]byte("中文ABC"),
+		[]byte("xx中文aBc yy"),
+		[]byte("中文ab"),
+		[]byte("中abc"),
+		[]byte("中文 abc"),
+		[]byte("éabc"),
+		[]byte("ÉABC"),
 		[]byte("CAFÉ"),
 		[]byte("café bar"),
 		[]byte("CAFÉ BAR"),
@@ -387,7 +441,7 @@ func TestRegexPrefilterNoFalseNegativesDifferential(t *testing.T) {
 	}
 
 	// Also generate random composite regexes to broaden differential coverage.
-	atoms := []string{"foo", "BAR", "k", "s", "中文", "café", "[a-z]", `\d`, `.`, `^`, `$`, `\b`}
+	atoms := []string{"foo", "BAR", "abc", "k", "s", "\u212a", "ſ", "中", "文", "中文", "中文abc", "é", "É", "café", "[a-z]", `\d`, `.`, `^`, `$`, `\b`}
 	quants := []string{"", "*", "?", "+", "{0,2}", "{1,2}"}
 	for range 60 {
 		var sb strings.Builder
