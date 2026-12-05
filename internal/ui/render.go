@@ -542,7 +542,7 @@ func (a *App) drawEditorPane(p *pane) {
 	var visible, rowSelections []text.Selection
 	if lastRow := min(v.Top+r.H, b.LineCount()) - 1; lastRow >= v.Top {
 		first, last := b.LineStart(v.Top), b.LineEnd(lastRow)
-		a.ensureHighlightViewport(v.Doc, first, lineByteEnd(b, lastRow))
+		a.onEditorViewportRendered(p, v, []lineRange{{start: max(0, v.Top), end: lastRow}}, r.H, false, 0)
 		for _, sel := range v.Selections {
 			if lo, hi := sel.Range(); hi >= first && lo <= last {
 				visible = append(visible, sel)
@@ -769,7 +769,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 	if len(rows) > 0 {
 		first := b.LineStart(rows[0].LogicalRow)
 		last := b.LineEnd(rows[len(rows)-1].LogicalRow)
-		a.ensureHighlightViewportRanges(v.Doc, displayRowsByteRanges(b, rows))
+		a.onEditorViewportRendered(p, v, displayRowsLineSegments(rows), r.H, wrap, wrapWidth)
 		for _, sel := range v.Selections {
 			if lo, hi := sel.Range(); hi >= first && lo <= last {
 				visible = append(visible, sel)

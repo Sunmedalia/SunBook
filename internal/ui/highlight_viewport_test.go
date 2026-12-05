@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/syntax"
 	"sunbook/internal/text"
@@ -457,14 +458,15 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 		t.Fatal("expected highlight span at unfolded row 7500")
 	}
 
-	// Fold extending to EOF must not include hidden tail lines.
+	// Fold extending to EOF at Top=0 must not include hidden tail lines.
 	a.view().Top = 0
 	if !a.view().Folds.Fold(10, b.LineCount()-1) {
 		t.Fatal("Fold(10, EOF) failed")
 	}
-	segs := visibleLogicalLineSegments(b, a.view(), 30)
+	a.draw()
+	segs, _ := a.paneVisibleLineSegments(a.activeEditorPane(), a.view(), b)
 	if len(segs) != 1 || segs[0] != (lineRange{start: 0, end: 10}) {
-		t.Fatalf("visibleLogicalLineSegments with fold-to-EOF = %+v, want [{0 10}]", segs)
+		t.Fatalf("paneVisibleLineSegments with fold-to-EOF = %+v, want [{0 10}]", segs)
 	}
 
 	// Non-Tree-sitter (Chroma) files keep full-document highlighting with 0..len coverage.
@@ -490,5 +492,151 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 	}
 	if len(hl2.Spans) == 0 {
 		t.Fatal("expected non-empty Chroma spans")
+	}
+}
+
+func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "eof_fold.go")
+	src := strings.TrimSuffix(makeLargeGoSource(20000), "\n")
+	insertSource(a, src)
+
+	b := d.Buffer
+	lastRow := b.LineCount() - 1
+	if b.Line(lastRow) == "" {
+		t.Fatalf("expected non-empty last line without trailing newline")
+	}
+	if !a.view().Folds.Fold(10, lastRow) {
+		t.Fatalf("Fold(10, %d) failed", lastRow)
+	}
+	a.view().Top = 0
+	a.draw()
+
+	a.scheduleHighlight(d)
+	a.highlightDue[d] = time.Time{}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
+
+	st := a.syntaxDocs[d]
+	origDoc := st.doc
+	if st.parseCount != 1 || st.queryCount != 1 {
+		t.Fatalf("initial counts: parseCount=%d queryCount=%d, want 1/1", st.parseCount, st.queryCount)
+	}
+
+	// Scroll Top inside the collapsed EOF fold: BuildVisibleRows renders lastRow.
+	a.view().Top = 5000
+	a.draw()
+	p := a.activeEditorPane()
+	if len(p.EditorRows) == 0 || p.EditorRows[0].LogicalRow != lastRow {
+		t.Fatalf("expected BuildVisibleRows to render lastRow=%d, got %+v", lastRow, p.EditorRows)
+	}
+	if a.highlightDue[d].IsZero() {
+		t.Fatal("scrolling into fold-to-EOF did not schedule range requery for rendered last line")
+	}
+
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool {
+		return !a.highlightRunning[d] && st.queryCount == 2
+	})
+	if st.doc != origDoc || st.parseCount != 1 {
+		t.Fatalf("fold-to-EOF requery reparsed document: sameDoc=%v parseCount=%d", st.doc == origDoc, st.parseCount)
+	}
+	hl := a.highlight[d]
+	assertSpansWithinRange(t, hl)
+	if !byteRangesContain(hl.coveredRanges(), b.LineStart(lastRow), lineByteEnd(b, lastRow)) {
+		t.Fatalf("lastRow %d [%d,%d) still uncovered after requery: ranges=%+v", lastRow, b.LineStart(lastRow), lineByteEnd(b, lastRow), hl.Ranges)
+	}
+	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(lastRow)) {
+		t.Fatalf("expected syntax highlight span on rendered lastRow %d", lastRow)
+	}
+
+	// Stationary redraws must converge cleanly with zero further background queries.
+	for round := range 5 {
+		a.draw()
+		if !a.highlightDue[d].IsZero() {
+			t.Fatalf("round %d: stationary redraw rescheduled highlight query", round)
+		}
+		a.flushHighlights()
+		if a.highlightRunning[d] {
+			t.Fatalf("round %d: stationary flush launched unexpected worker", round)
+		}
+		if st.queryCount != 2 {
+			t.Fatalf("round %d: queryCount=%d, want 2", round, st.queryCount)
+		}
+	}
+
+	// Defense-in-depth dedup guard: even if called directly with an unsatisfied
+	// range while the computed viewport query matches lastQueryRanges, do not loop.
+	a.ensureHighlightViewportRanges(d, []syntax.ByteRange{{Start: 0, End: 7}})
+	if !a.highlightDue[d].IsZero() {
+		t.Fatal("anti-requery guard failed to block duplicate scheduling of identical query")
+	}
+}
+
+func TestViewportHighlightWordWrapLongLineBeforeLargeFold(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 60, Y: 20})
+	a.screen.Sync()
+	a.sidebar = false
+	a.cfg.WordWrap = "on"
+
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "wrapped_fold.go")
+	var sb strings.Builder
+	sb.WriteString("package wrap\n\n")
+	sb.WriteString("// " + strings.Repeat("longcommentword ", 250) + "\n")
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&sb, "func fn%d(x int) int { return x + %d }\n", i, i)
+	}
+	insertSource(a, sb.String())
+
+	b := d.Buffer
+	if !a.view().Folds.Fold(10, 15000) {
+		t.Fatal("Fold(10, 15000) failed")
+	}
+	a.view().Top = 0
+	a.draw()
+
+	p := a.activeEditorPane()
+	if len(p.EditorRows) == 0 {
+		t.Fatal("expected rendered wrapped display rows")
+	}
+	if lastRendered := p.EditorRows[len(p.EditorRows)-1].LogicalRow; lastRendered >= 10 {
+		t.Fatalf("test setup expected wrapped long line to fill viewport before fold at row 10, got lastRendered=%d", lastRendered)
+	}
+
+	a.scheduleHighlight(d)
+	a.highlightDue[d] = time.Time{}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
+
+	hl := a.highlight[d]
+	assertSpansWithinRange(t, hl)
+	if len(hl.Ranges) != 1 {
+		t.Fatalf("expected 1 contiguous range when wrapped long line hides fold, got %d: %+v", len(hl.Ranges), hl.Ranges)
+	}
+	if covered := totalCoveredBytes(hl.Ranges); covered >= b.Len()/10 {
+		t.Fatalf("wrapped viewport queried too much of file: covered=%d total=%d", covered, b.Len())
+	}
+	postFoldOff := b.LineStart(15001)
+	if byteRangesContain(hl.Ranges, postFoldOff, b.LineEnd(15001)) || hasSpanCoveringOffset(hl.Spans, postFoldOff) {
+		t.Fatalf("invisible post-fold row 15001 should not be queried or highlighted: ranges=%+v", hl.Ranges)
+	}
+	if !hasSpanCoveringOffset(hl.Spans, 0) {
+		t.Fatal("expected highlight span on visible row 0")
+	}
+
+	// Clearing cached render snapshots must produce the exact same BuildVisibleRows ranges.
+	a.highlightViews = nil
+	recomputed := a.highlightViewportRanges(d)
+	if len(recomputed) != len(hl.Ranges) || recomputed[0] != hl.Ranges[0] {
+		t.Fatalf("recomputed wrapped ranges=%+v != rendered ranges=%+v", recomputed, hl.Ranges)
+	}
+
+	// Subsequent redraws must remain stationary with no extra scheduling.
+	a.draw()
+	if !a.highlightDue[d].IsZero() {
+		t.Fatal("redraw after wrapped highlight scheduled redundant requery")
 	}
 }

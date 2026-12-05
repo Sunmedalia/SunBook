@@ -110,19 +110,25 @@ type highlights struct {
 	Ranges  []syntax.ByteRange
 }
 type docSyntaxState struct {
-	doc          *syntax.Document
-	docVersion   int
-	docBuffer    *text.Buffer
-	path         string
-	buffer       *text.Buffer
-	pendingEdits []gotreesitter.InputEdit
-	needsFull    bool
-	rangePending bool
-	folds        []syntax.FoldRange
-	symbols      []syntax.CompletionSymbol
-	lastSymbols  []syntax.SymbolCrumb
-	closed       bool
-	parseCount   int
+	doc               *syntax.Document
+	docVersion        int
+	docBuffer         *text.Buffer
+	path              string
+	buffer            *text.Buffer
+	pendingEdits      []gotreesitter.InputEdit
+	needsFull         bool
+	rangePending      bool
+	folds             []syntax.FoldRange
+	symbols           []syntax.CompletionSymbol
+	lastSymbols       []syntax.SymbolCrumb
+	closed            bool
+	parseCount        int
+	queryCount        int
+	lastQueryVersion  int
+	lastQueryBuffer   *text.Buffer
+	lastQueryPath     string
+	lastQueryThemeSeq int
+	lastQueryRanges   []syntax.ByteRange
 }
 type App struct {
 	screen                                                tcell.Screen
@@ -252,6 +258,7 @@ type App struct {
 	highlightPending                                      map[*editor.Document]int
 	highlightDue                                          map[*editor.Document]time.Time
 	highlightRunning                                      map[*editor.Document]bool
+	highlightViews                                        map[*editor.View]renderedHighlightView
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	completionCancel                                      context.CancelFunc
 	completionAcceptCancel                                context.CancelFunc
@@ -1226,6 +1233,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
 		delete(a.highlightDue, d)
+		a.clearHighlightViews(d)
 		if st := a.syntaxDocs[d]; st != nil {
 			st.closed = true
 			if st.doc != nil {

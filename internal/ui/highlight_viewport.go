@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -16,6 +17,22 @@ const (
 
 type lineRange struct {
 	start, end int
+}
+
+// renderedHighlightView caches the exact logical-line segments produced when
+// render.go drew a view so highlight queries and coverage checks share the
+// rendered viewport instead of re-estimating wrapped or folded rows.
+type renderedHighlightView struct {
+	doc       *editor.Document
+	buffer    *text.Buffer
+	version   int
+	top       int
+	height    int
+	wrap      bool
+	wrapWidth int
+	tabSize   int
+	folds     []editor.FoldRegion
+	segments  []lineRange
 }
 
 // lineByteEnd returns the exclusive UTF-8 byte offset immediately after row's
@@ -121,77 +138,138 @@ func (h highlights) coveredRanges() []syntax.ByteRange {
 	return nil
 }
 
-// visibleLogicalLineSegments returns contiguous runs of visible logical lines
-// that can appear in a viewport of height rows starting at v.Top, splitting
-// around collapsed folds so hidden fold interiors are excluded.
-func visibleLogicalLineSegments(b *text.Buffer, v *editor.View, height int) []lineRange {
-	lineCount := b.LineCount()
-	if lineCount <= 0 {
+// displayRowsLineSegments groups rendered DisplayRows into contiguous logical
+// line segments so wrapped continuations collapse and folded gaps stay split.
+func displayRowsLineSegments(rows []editor.DisplayRow) []lineRange {
+	if len(rows) == 0 {
 		return nil
 	}
-	if height <= 0 {
-		height = highlightDefaultViewportLines
-	}
-	top := 0
-	if v != nil {
-		top = v.Top
-	}
-	if top < 0 {
-		top = 0
-	}
-	if top >= lineCount {
-		top = lineCount - 1
-	}
-	if v == nil || len(v.Folds.Folds) == 0 {
-		return []lineRange{{start: top, end: min(lineCount-1, top+height-1)}}
-	}
-	row := v.Folds.NextVisibleLine(top, lineCount)
-	if v.Folds.IsHidden(row) {
-		return nil
-	}
-	segStart, cur := row, row
 	var segs []lineRange
-	for shown := 1; shown < height; shown++ {
-		next := cur + 1
-		if folded := v.Folds.FoldedCount(cur); folded > 0 {
-			next = cur + folded + 1
-		}
-		if next >= lineCount {
-			break
-		}
-		next = v.Folds.NextVisibleLine(next, lineCount)
-		if next <= cur || v.Folds.IsHidden(next) {
-			break
-		}
-		if next > cur+1 {
-			segs = append(segs, lineRange{start: segStart, end: cur})
-			segStart = next
-		}
-		cur = next
-	}
-	segs = append(segs, lineRange{start: segStart, end: cur})
-	return segs
-}
-
-// displayRowsByteRanges groups rendered DisplayRows into sorted, merged
-// contiguous logical-line byte intervals so folded gaps are not required to be
-// covered by highlights.
-func displayRowsByteRanges(b *text.Buffer, rows []editor.DisplayRow) []syntax.ByteRange {
-	if b == nil || b.Len() == 0 || len(rows) == 0 {
-		return nil
-	}
-	var out []syntax.ByteRange
 	segStart, segEnd := rows[0].LogicalRow, rows[0].LogicalRow
 	for _, dr := range rows[1:] {
 		if dr.LogicalRow == segEnd || dr.LogicalRow == segEnd+1 {
 			segEnd = dr.LogicalRow
 			continue
 		}
-		out = append(out, syntax.ByteRange{Start: b.LineStart(segStart), End: lineByteEnd(b, segEnd)})
+		segs = append(segs, lineRange{start: segStart, end: segEnd})
 		segStart, segEnd = dr.LogicalRow, dr.LogicalRow
 	}
-	out = append(out, syntax.ByteRange{Start: b.LineStart(segStart), End: lineByteEnd(b, segEnd)})
+	segs = append(segs, lineRange{start: segStart, end: segEnd})
+	return segs
+}
+
+func lineSegmentsToByteRanges(b *text.Buffer, segs []lineRange) []syntax.ByteRange {
+	if b == nil || b.Len() == 0 || len(segs) == 0 {
+		return nil
+	}
+	out := make([]syntax.ByteRange, 0, len(segs))
+	for _, seg := range segs {
+		out = append(out, syntax.ByteRange{
+			Start: b.LineStart(seg.start),
+			End:   lineByteEnd(b, seg.end),
+		})
+	}
 	return mergeByteRanges(out)
+}
+
+func (a *App) clearHighlightViews(d *editor.Document) {
+	if d == nil || len(a.highlightViews) == 0 {
+		return
+	}
+	for v, rec := range a.highlightViews {
+		if rec.doc == d {
+			delete(a.highlightViews, v)
+		}
+	}
+}
+
+func (a *App) paneHighlightWrapWidth(p *pane, v *editor.View) int {
+	if p == nil || v == nil || p.BodyRect.W <= 0 {
+		return 1
+	}
+	sbW := a.editorScrollbarWidthForPane(p)
+	textRight := p.BodyRect.X + p.BodyRect.W - sbW
+	gutter := a.gutter(v)
+	return max(1, textRight-p.BodyRect.X-gutter)
+}
+
+// onEditorViewportRendered records the exact logical-line segments rendered by
+// drawEditorPane or drawEditorDisplayMapPane and triggers a query-only refresh
+// when any rendered segment lies outside cached highlight coverage.
+func (a *App) onEditorViewportRendered(p *pane, v *editor.View, segs []lineRange, height int, wrap bool, wrapWidth int) {
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return
+	}
+	b := v.Doc.Buffer
+	if a.highlightViews == nil {
+		a.highlightViews = map[*editor.View]renderedHighlightView{}
+	}
+	if len(a.highlightViews) > len(a.docs)*4+16 {
+		for kv, rec := range a.highlightViews {
+			if !a.isDocumentOpen(rec.doc) {
+				delete(a.highlightViews, kv)
+			}
+		}
+	}
+	var foldsCopy []editor.FoldRegion
+	if len(v.Folds.Folds) > 0 {
+		foldsCopy = append([]editor.FoldRegion(nil), v.Folds.Folds...)
+	}
+	a.highlightViews[v] = renderedHighlightView{
+		doc:       v.Doc,
+		buffer:    b,
+		version:   b.Version,
+		top:       v.Top,
+		height:    height,
+		wrap:      wrap,
+		wrapWidth: wrapWidth,
+		tabSize:   a.cfg.TabSize,
+		folds:     foldsCopy,
+		segments:  append([]lineRange(nil), segs...),
+	}
+	a.ensureHighlightViewportRanges(v.Doc, lineSegmentsToByteRanges(b, segs))
+}
+
+// paneVisibleLineSegments returns the rendered logical-line segments for pane p
+// and view v. When the cached render snapshot matches current pane/view state it
+// is returned directly; otherwise it computes the exact same display rows using
+// the same layout, wrap, tab, and fold parameters as render.go.
+func (a *App) paneVisibleLineSegments(p *pane, v *editor.View, b *text.Buffer) ([]lineRange, int) {
+	if b == nil || b.LineCount() <= 0 {
+		return nil, 0
+	}
+	if p == nil || p.BodyRect.W <= 0 || p.BodyRect.H <= 0 || v == nil {
+		h := a.defaultHighlightViewportHeight()
+		return []lineRange{{start: 0, end: min(b.LineCount()-1, h-1)}}, h
+	}
+	height := p.BodyRect.H
+	wrap := a.cfg.WordWrap == "on"
+	useDisplayMap := wrap || len(v.Folds.Folds) > 0
+	wrapWidth := 0
+	if useDisplayMap {
+		wrapWidth = a.paneHighlightWrapWidth(p, v)
+	}
+	if rec, ok := a.highlightViews[v]; ok &&
+		rec.doc == v.Doc &&
+		rec.buffer == b &&
+		rec.version == b.Version &&
+		rec.top == v.Top &&
+		rec.height == height &&
+		rec.wrap == wrap &&
+		(!useDisplayMap || rec.wrapWidth == wrapWidth) &&
+		rec.tabSize == a.cfg.TabSize &&
+		slices.Equal(rec.folds, v.Folds.Folds) {
+		return rec.segments, height
+	}
+	if useDisplayMap {
+		rows := editor.BuildVisibleRows(b, v.Top, height, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
+		return displayRowsLineSegments(rows), height
+	}
+	lastRow := min(v.Top+height, b.LineCount()) - 1
+	if lastRow < v.Top {
+		return nil, height
+	}
+	return []lineRange{{start: max(0, v.Top), end: lastRow}}, height
 }
 
 func (a *App) defaultHighlightViewportHeight() int {
@@ -218,7 +296,8 @@ func (a *App) highlightVisibleRanges(d *editor.Document) []syntax.ByteRange {
 			continue
 		}
 		v := p.activeView()
-		for _, seg := range visibleLogicalLineSegments(b, v, p.BodyRect.H) {
+		segs, _ := a.paneVisibleLineSegments(p, v, b)
+		for _, seg := range segs {
 			raw = append(raw, syntax.ByteRange{
 				Start: b.LineStart(seg.start),
 				End:   lineByteEnd(b, seg.end),
@@ -230,25 +309,27 @@ func (a *App) highlightVisibleRanges(d *editor.Document) []syntax.ByteRange {
 
 // highlightViewportRanges computes the sorted, merged UTF-8 byte intervals to
 // query for Tree-sitter syntax highlighting across all views displaying d.
-// Each visible line segment (split by splits and folds) is padded independently
-// before merging so large gaps between split viewports or inside collapsed folds
-// are not queried. Must run on the UI thread before launching a worker.
+// Visible line segments come from the rendered display rows (or identical
+// BuildVisibleRows calculation), padded independently before merging so large
+// gaps between split viewports or inside collapsed folds are not queried.
+// Must run on the UI thread before launching a worker.
 func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 	if d == nil || d.Buffer == nil || d.Buffer.Len() == 0 {
 		return nil
 	}
 	b := d.Buffer
 	lineCount := b.LineCount()
-	fallbackH := a.defaultHighlightViewportHeight()
 
 	var raw []syntax.ByteRange
 	found := false
-	includeView := func(v *editor.View, height int) {
+	includeSegments := func(segs []lineRange, height int) {
+		if len(segs) == 0 {
+			return
+		}
 		if height <= 0 {
-			height = fallbackH
+			height = a.defaultHighlightViewportHeight()
 		}
 		margin := max(highlightViewportMarginLines, height)
-		segs := visibleLogicalLineSegments(b, v, height)
 		for _, seg := range segs {
 			lo := max(0, seg.start-margin)
 			hi := min(lineCount-1, seg.end+margin)
@@ -265,13 +346,15 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 		if p.Kind != paneEditor || p.ActiveDoc != d {
 			continue
 		}
-		includeView(p.activeView(), p.BodyRect.H)
+		segs, h := a.paneVisibleLineSegments(p, p.activeView(), b)
+		includeSegments(segs, h)
 	}
 	// Fall back to any non-hidden editor pane with d active (e.g. before first layout).
 	if !found {
 		for _, p := range a.editorPanes() {
 			if p.ActiveDoc == d {
-				includeView(p.activeView(), p.BodyRect.H)
+				segs, h := a.paneVisibleLineSegments(p, p.activeView(), b)
+				includeSegments(segs, h)
 			}
 		}
 	}
@@ -279,13 +362,15 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 	if !found {
 		for _, p := range a.editorPanes() {
 			if v := p.ViewCache[d]; v != nil {
-				includeView(v, p.BodyRect.H)
+				segs, h := a.paneVisibleLineSegments(p, v, b)
+				includeSegments(segs, h)
 			}
 		}
 	}
-	// Last resort: top of buffer plus margin.
+	// Conservative small default before first render when no view is attached.
 	if !found {
-		includeView(nil, fallbackH)
+		h := a.defaultHighlightViewportHeight()
+		includeSegments([]lineRange{{start: 0, end: min(lineCount-1, h-1)}}, h)
 	}
 	return mergeByteRanges(raw)
 }
@@ -302,6 +387,22 @@ func (a *App) isDocumentOpen(d *editor.Document) bool {
 	return false
 }
 
+// highlightQueryMatchesLast reports whether the next query-only viewport request
+// for d is identical to the last completed query for the same buffer, version,
+// path, and theme, preventing repeated scheduling on a stationary viewport.
+func (a *App) highlightQueryMatchesLast(d *editor.Document, st *docSyntaxState) bool {
+	if d == nil || d.Buffer == nil || st == nil {
+		return false
+	}
+	if st.lastQueryBuffer != d.Buffer ||
+		st.lastQueryVersion != d.Buffer.Version ||
+		st.lastQueryPath != d.Path ||
+		st.lastQueryThemeSeq != a.themeSeq {
+		return false
+	}
+	return slices.Equal(st.lastQueryRanges, a.highlightViewportRanges(d))
+}
+
 // highlightViewportNeedsRequery reports whether any currently visible segment
 // of d is not contained in the cached highlight coverage for d's buffer.
 func (a *App) highlightViewportNeedsRequery(d *editor.Document) bool {
@@ -314,16 +415,6 @@ func (a *App) highlightViewportNeedsRequery(d *editor.Document) bool {
 		return false
 	}
 	return !byteRangesContainAll(hl.coveredRanges(), needed)
-}
-
-// ensureHighlightViewport schedules a query-only background highlight refresh
-// when scrolling, jumping, folding, or resizing moves a visible range outside
-// the cached Tree-sitter highlight coverage while the document version is unchanged.
-func (a *App) ensureHighlightViewport(d *editor.Document, visStart, visEnd int) {
-	if visEnd <= visStart {
-		return
-	}
-	a.ensureHighlightViewportRanges(d, []syntax.ByteRange{{Start: visStart, End: visEnd}})
 }
 
 func (a *App) ensureHighlightViewportRanges(d *editor.Document, needed []syntax.ByteRange) {
@@ -355,6 +446,9 @@ func (a *App) ensureHighlightViewportRanges(d *editor.Document, needed []syntax.
 		return
 	}
 	if st.doc == nil || st.docBuffer != d.Buffer || st.docVersion != d.Buffer.Version {
+		return
+	}
+	if a.highlightQueryMatchesLast(d, st) {
 		return
 	}
 	if a.highlightDue[d].IsZero() {

@@ -227,7 +227,13 @@ func (a *App) runHighlight(d *editor.Document) {
 					End:     rangeEnd,
 					Ranges:  ranges,
 				}
-				if doc != nil && a.highlightViewportNeedsRequery(d) {
+				st.queryCount++
+				st.lastQueryVersion = version
+				st.lastQueryBuffer = buf
+				st.lastQueryPath = path
+				st.lastQueryThemeSeq = themeSeq
+				st.lastQueryRanges = ranges
+				if doc != nil && a.highlightViewportNeedsRequery(d) && !a.highlightQueryMatchesLast(d, st) {
 					a.highlightDue[d] = time.Now()
 				}
 			})
