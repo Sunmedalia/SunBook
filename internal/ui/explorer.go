@@ -223,13 +223,15 @@ func (a *App) refreshTreeIndex() {
 	a.invalidateTreeIndex()
 }
 func (a *App) invalidateTreeIndex() {
+	wasLoading := a.treeIndexLoading
 	if a.treeIndexCancel != nil {
 		a.treeIndexCancel()
+		a.treeIndexCancel = nil
 	}
 	a.treeIndexSeq++
 	a.treeIndexLoading = false
 	a.treeIndexReady = false
-	if strings.TrimSpace(a.treeQuery) != "" || (a.modal != nil && a.modal.Open != nil && a.modal.Open.Quick) {
+	if wasLoading || strings.TrimSpace(a.treeQuery) != "" {
 		a.loadTreeIndex()
 	}
 }

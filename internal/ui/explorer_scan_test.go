@@ -380,3 +380,113 @@ func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
 		}
 	})
 }
+
+func TestScanTreeUnreadyIndexWithQuickOpen(t *testing.T) {
+	t.Run("idle quick open after error does not trigger ListFiles", func(t *testing.T) {
+		a, _ := testApp(t)
+		file := filepath.Join(a.root, "notes.txt")
+		if err := os.WriteFile(file, []byte("hello"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var listCalls atomic.Int32
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend: base,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				listCalls.Add(1)
+				return nil, errors.New("initial list failed")
+			},
+		}
+
+		a.quickOpen()
+		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+		if a.modal == nil || a.modal.Open == nil || !a.modal.Open.Quick || a.modal.Open.Loading {
+			t.Fatalf("expected Quick Open settled in error state, modal=%+v", a.modal)
+		}
+		if a.modal.Open.Error == "" || a.treeIndexReady || a.treeIndexLoading || listCalls.Load() != 1 {
+			t.Fatalf("unexpected pre-scan state: err=%q ready=%v loading=%v calls=%d",
+				a.modal.Open.Error, a.treeIndexReady, a.treeIndexLoading, listCalls.Load())
+		}
+
+		// Explorer query is empty, index is unready, and no load is in flight: scanTree must not call ListFiles.
+		a.scanTree()
+		waitUpdates(t, a, func() bool { return len(a.treeAll) == 1 })
+		if listCalls.Load() != 1 || a.treeIndexReady || a.treeIndexLoading {
+			t.Fatalf("scanTree triggered unexpected ListFiles for idle Quick Open: calls=%d ready=%v loading=%v",
+				listCalls.Load(), a.treeIndexReady, a.treeIndexLoading)
+		}
+	})
+
+	t.Run("in-flight initial quick open load restarts on scanTree and settles", func(t *testing.T) {
+		a, _ := testApp(t)
+		first := filepath.Join(a.root, "first.txt")
+		second := filepath.Join(a.root, "second.txt")
+		if err := os.WriteFile(first, []byte("1"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var listCalls atomic.Int32
+		firstStarted := make(chan struct{})
+		firstCanceled := make(chan struct{})
+		secondStarted := make(chan struct{})
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend: base,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				call := listCalls.Add(1)
+				if call == 1 {
+					close(firstStarted)
+					<-ctx.Done()
+					close(firstCanceled)
+					return nil, ctx.Err()
+				}
+				if call == 2 {
+					close(secondStarted)
+				}
+				return base.ListFiles(ctx, root)
+			},
+		}
+
+		a.quickOpen()
+		select {
+		case <-firstStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("initial Quick Open ListFiles did not start")
+		}
+		if a.treeIndexReady || !a.treeIndexLoading || a.modal == nil || a.modal.Open == nil || !a.modal.Open.Loading {
+			t.Fatalf("expected Quick Open loading before scanTree: ready=%v loading=%v modal=%+v",
+				a.treeIndexReady, a.treeIndexLoading, a.modal)
+		}
+
+		if err := os.WriteFile(second, []byte("2"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		a.scanTree()
+		select {
+		case <-firstCanceled:
+		case <-time.After(4 * time.Second):
+			t.Fatal("scanTree did not cancel in-flight Quick Open ListFiles")
+		}
+		select {
+		case <-secondStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("scanTree did not restart canceled in-flight ListFiles")
+		}
+
+		waitUpdates(t, a, func() bool {
+			return a.treeIndexReady && !a.treeIndexLoading && a.modal != nil && a.modal.Open != nil && !a.modal.Open.Loading
+		})
+		if listCalls.Load() != 2 {
+			t.Fatalf("expected exactly 2 ListFiles calls, got %d", listCalls.Load())
+		}
+		want := []string{first, second}
+		if !reflect.DeepEqual(a.treeFiles.Paths, want) || !reflect.DeepEqual(a.modal.Open.Index.Paths, want) {
+			t.Fatalf("Quick Open did not receive refreshed index: treeFiles=%v modalIndex=%v want=%v",
+				a.treeFiles.Paths, a.modal.Open.Index.Paths, want)
+		}
+		if a.modal.Open.Error != "" || len(a.modal.Visible) != 2 {
+			t.Fatalf("unexpected Quick Open state after restart: err=%q visible=%+v", a.modal.Open.Error, a.modal.Visible)
+		}
+	})
+}
