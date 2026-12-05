@@ -638,3 +638,62 @@ func TestScanTreeCoalescesPendingRefreshesAndCancelsBlockedPublish(t *testing.T)
 		}
 	})
 }
+
+func TestScanTreeRefreshKeepsQuickOpenSelection(t *testing.T) {
+	for _, failRefresh := range []bool{false, true} {
+		name := "refresh succeeds"
+		if failRefresh {
+			name = "refresh fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, _ := testApp(t)
+			for _, n := range []string{"bravo.txt", "charlie.txt", "delta.txt"} {
+				if err := os.WriteFile(filepath.Join(a.root, n), []byte(n), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var mu sync.Mutex
+			calls := 0
+			base := a.workspace()
+			a.ws = &spyListFilesBackend{
+				Backend:    base,
+				onReadTree: blockReadTreeUntilCancel,
+				onListFiles: func(ctx context.Context, root string) ([]string, error) {
+					mu.Lock()
+					calls++
+					call := calls
+					mu.Unlock()
+					if call > 1 && failRefresh {
+						return nil, errors.New("refresh failed")
+					}
+					return base.ListFiles(ctx, root)
+				},
+			}
+			a.loadTreeIndex()
+			waitUpdates(t, a, func() bool { return a.treeIndexReady })
+			a.quickOpen()
+			m := a.modal
+			if m == nil || m.Open == nil || len(m.Visible) < 3 {
+				t.Fatalf("Quick Open entries = %+v", m)
+			}
+			m.Selected = len(m.Visible) - 1
+			selected := m.Visible[m.Selected].Path
+
+			// A new file that ranks first would shift indices if selection were reset or kept by index.
+			if err := os.WriteFile(filepath.Join(a.root, "alpha.txt"), []byte("a"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			a.scanTree()
+			waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+			if a.modal != m {
+				t.Fatal("Quick Open closed by refresh")
+			}
+			if m.Selected < 0 || m.Selected >= len(m.Visible) || m.Visible[m.Selected].Path != selected {
+				t.Fatalf("selection moved after background refresh: selected=%d visible=%+v want %s", m.Selected, m.Visible, selected)
+			}
+			if failRefresh && m.Open.Error != "" {
+				t.Fatalf("failed refresh replaced usable index with error %q", m.Open.Error)
+			}
+		})
+	}
+}

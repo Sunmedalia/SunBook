@@ -201,26 +201,56 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 		}
 		a.treeIndexLoading = false
 		if err != nil {
-			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+			// A failed background refresh keeps serving the ready index, so
+			// leave an open Quick Open (and its selection) untouched.
+			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick && !a.treeIndexReady {
 				m.Open.Loading = false
-				if !a.treeIndexReady {
-					m.Open.Index = index
-					m.Open.Error = err.Error()
-				}
+				m.Open.Index = index
+				m.Open.Error = err.Error()
 				a.updateOpenModal(m)
 			}
 			a.showError(err)
 			return
 		}
+		wasReady := a.treeIndexReady
 		a.setTreeIndex(index)
 		a.applyTreeFilter()
 		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
 			m.Open.Loading = false
 			m.Open.Error = ""
 			m.Open.Index = index
-			a.updateOpenModal(m)
+			if wasReady {
+				a.refreshOpenModalKeepingSelection(m)
+			} else {
+				a.updateOpenModal(m)
+			}
 		}
 	})
+}
+
+// refreshOpenModalKeepingSelection re-ranks Quick Open after a background
+// index refresh without moving the user's selection: updateOpenModal resets the
+// selection for typing, which must not happen when only the index changed.
+func (a *App) refreshOpenModalKeepingSelection(m *modal) {
+	selectedPath, top := "", m.Top
+	if m.Selected >= 0 && m.Selected < len(m.Visible) {
+		selectedPath = m.Visible[m.Selected].Path
+	}
+	a.updateOpenModal(m)
+	if a.modal != m || selectedPath == "" {
+		return
+	}
+	for i, it := range m.Visible {
+		if it.Path == selectedPath {
+			if i == m.Selected {
+				return
+			}
+			m.Selected = i
+			m.Top = max(0, min(top, i))
+			a.syncPickerPreview(m)
+			return
+		}
+	}
 }
 func (a *App) postTreeIndex(ctx context.Context, f func()) {
 	if ctx.Err() != nil {
