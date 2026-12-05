@@ -320,7 +320,6 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 	lineCount := b.LineCount()
 
 	var raw []syntax.ByteRange
-	found := false
 	includeSegments := func(segs []lineRange, height int) {
 		if len(segs) == 0 {
 			return
@@ -336,7 +335,6 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 				Start: b.LineStart(lo),
 				End:   lineByteEnd(b, hi),
 			})
-			found = true
 		}
 	}
 
@@ -348,18 +346,10 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 		segs, h := a.paneVisibleLineSegments(p, p.activeView(), b)
 		includeSegments(segs, h)
 	}
-	// Fall back to any non-hidden editor pane with d active (e.g. before first layout).
-	if !found {
-		for _, p := range a.editorPanes() {
-			if p.ActiveDoc == d {
-				segs, h := a.paneVisibleLineSegments(p, p.activeView(), b)
-				includeSegments(segs, h)
-			}
-		}
-	}
-	// A document shown in no pane (background tab, or a theme change that
-	// reschedules every open document) is parsed but not queried; drawing it
-	// later requests its visible ranges through onEditorViewportRendered.
+	// A document shown in no visible pane (background tab, a split collapsed
+	// by a narrow window, or before the first layout) is parsed but not
+	// queried; drawing it later requests its visible ranges through
+	// onEditorViewportRendered.
 	return mergeByteRanges(raw)
 }
 

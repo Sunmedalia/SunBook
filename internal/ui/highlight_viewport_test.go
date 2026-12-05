@@ -711,3 +711,36 @@ func TestViewportHighlightSkipsDocumentsWithoutVisibleView(t *testing.T) {
 		t.Fatalf("reparsed when the background tab became visible: parseCount=%d", st.parseCount)
 	}
 }
+
+func TestViewportHighlightSkipsCollapsedSplitPane(t *testing.T) {
+	a, _ := testApp(t)
+	shown := filepath.Join(a.root, "shown.go")
+	hidden := filepath.Join(a.root, "collapsed.go")
+	for _, p := range []string{shown, hidden} {
+		if err := os.WriteFile(p, []byte(makeLargeGoSource(500)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.open(hidden); err != nil {
+		t.Fatal(err)
+	}
+	dHidden := a.view().Doc
+	a.splitEditor()
+	panes := a.editorPanes()
+	if len(panes) != 2 {
+		t.Fatalf("expected 2 editor panes, got %d", len(panes))
+	}
+	if err := a.open(shown); err != nil {
+		t.Fatal(err)
+	}
+	a.draw()
+	// Collapse the pane still showing dHidden, as a too-narrow window does.
+	for _, p := range panes {
+		if p.ActiveDoc == dHidden {
+			p.Collapsed = true
+		}
+	}
+	if r := a.highlightViewportRanges(dHidden); len(r) != 0 {
+		t.Fatalf("document visible only in a collapsed pane got query ranges %v", r)
+	}
+}
