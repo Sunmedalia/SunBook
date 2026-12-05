@@ -1206,3 +1206,93 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestNavigateGitChangeDroppedAfterFocusLeavesEditor(t *testing.T) {
+	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
+	edited := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\n"
+	a := gitTestWorkspace(t)
+	path := setupCommittedGutterFile(t, a, "focus.txt", base)
+	refreshGitAndWait(t, a)
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+	waitGutterDiffSettled(t, a, doc)
+	v := a.view()
+	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
+	v.Set(doc.Buffer.LineStart(0), false)
+
+	a.navigateGitChange(1)
+	cb := nextUpdate(t, a)
+	// The user moves to the terminal or Problems panel; a.view() still
+	// returns the editor view, but the deferred jump must not act on it.
+	a.focus = "terminal"
+	cb()
+
+	if row, _ := doc.Buffer.Position(v.Head()); row != 0 {
+		t.Fatalf("deferred jump moved the editor cursor to row %d after focus left", row)
+	}
+	if a.focus != "terminal" {
+		t.Fatalf("deferred jump stole focus: %q", a.focus)
+	}
+}
+
+func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {
+	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\n"
+	edited := "row 0\nrow 1\nrow 2\nrow 3 changed\nrow 4\n"
+	a := gitTestWorkspace(t)
+	path := setupCommittedGutterFile(t, a, "idle_retry.txt", base)
+	if err := os.WriteFile(path, []byte(edited), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refreshGitAndWait(t, a)
+	realWS := a.workspace()
+	var fail atomic.Bool
+	var calls atomic.Int32
+	fail.Store(true)
+	a.ws = &spyGitBaseBackend{
+		Backend: realWS,
+		onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+			calls.Add(1)
+			if fail.Load() {
+				return "", false, errors.New("transient git read failure")
+			}
+			return realWS.GitReadBaseContent(ctx, root, relPath)
+		},
+	}
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+	waitUpdates(t, a, func() bool {
+		st := a.gitUX.gutterDocs[doc]
+		return st != nil && !st.loading && !st.baseRetryAt.IsZero()
+	})
+	st := a.gitUX.gutterDocs[doc]
+	retryAt := st.baseRetryAt
+	// The scheduler must wake for the retry even when nothing redraws.
+	if wake := a.nextGitUXWake(time.Now()); wake.IsZero() || wake.After(retryAt) {
+		t.Fatalf("nextGitUXWake = %v, want <= retry deadline %v", wake, retryAt)
+	}
+	a.runScheduledGitUX(retryAt.Add(-time.Millisecond))
+	if calls.Load() != 1 || st.loading {
+		t.Fatalf("scheduler retried before the deadline: calls=%d", calls.Load())
+	}
+	fail.Store(false)
+	// Fire at the deadline without calling editorGitGutter or draw.
+	for time.Now().Before(retryAt) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	a.runScheduledGitUX(time.Now())
+	if cur := a.gitUX.gutterDocs[doc]; cur == nil || !cur.loading {
+		t.Fatal("scheduler did not start a base read retry")
+	}
+	waitGutterDiffSettled(t, a, doc)
+	st = a.gitUX.gutterDocs[doc]
+	if calls.Load() != 2 {
+		t.Fatalf("base read calls = %d, want 2", calls.Load())
+	}
+	if !st.baseLoaded || !st.baseRetryAt.IsZero() {
+		t.Fatalf("base not recovered: loaded=%v retryAt=%v", st.baseLoaded, st.baseRetryAt)
+	}
+}
