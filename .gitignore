@@ -6,3 +6,7 @@
 /.artifacts/
 
 __pycache__/
+/.worktrees/
+/.team/
+.DS_Store
+/sunbook.exe

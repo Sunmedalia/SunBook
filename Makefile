@@ -1,7 +1,9 @@
 .PHONY: build build-plugins package-plugins test test-plugins check run smoke bench clean
 
+LDFLAGS ?= -s -w
+
 build:
-	go build -trimpath -o sunbook ./cmd/sunbook
+	go build -trimpath -ldflags "$(LDFLAGS)" -o sunbook ./cmd/sunbook
 
 build-plugins:
 	go run ./cmd/pluginpack build --output dist/plugins
