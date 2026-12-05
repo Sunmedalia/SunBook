@@ -91,3 +91,29 @@ func TestBuiltinSearchIgnoresLimitAndCancellation(t *testing.T) {
 		t.Fatal("cancelled search revived results")
 	}
 }
+
+func TestWorkspaceSearchDefaultsToLiteralMode(t *testing.T) {
+	a, _ := testApp(t)
+	if a.searchOptions.Regex {
+		t.Fatal("new App searchOptions.Regex defaulted to true, want false")
+	}
+	t.Setenv("PATH", t.TempDir())
+	writeOpenFixture(t, filepath.Join(a.root, "sample.txt"), "foo(1)\na.b axb\n[x]\n")
+	for _, tc := range []struct {
+		query string
+		count int
+	}{
+		{"foo(", 1},
+		{"a.b", 1},
+		{"[x]", 1},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			a.setSearchQuery(tc.query)
+			a.startWorkspaceSearch()
+			waitUpdates(t, a, func() bool { return !a.searchRunning })
+			if a.searchError != "" || len(a.searchResults) != tc.count {
+				t.Fatalf("query %q: err=%q count=%d hits=%+v", tc.query, a.searchError, len(a.searchResults), a.searchResults)
+			}
+		})
+	}
+}
