@@ -259,6 +259,7 @@ type App struct {
 	highlightDue                                          map[*editor.Document]time.Time
 	highlightRunning                                      map[*editor.Document]bool
 	highlightViews                                        map[*editor.View]renderedHighlightView
+	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	completionCancel                                      context.CancelFunc
 	completionAcceptCancel                                context.CancelFunc

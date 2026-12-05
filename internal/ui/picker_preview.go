@@ -12,6 +12,7 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	"sunbook/internal/syntax"
 	"sunbook/internal/workspace"
 )
 
@@ -238,7 +239,9 @@ func (a *App) syncPickerPreview(m *modal) {
 			LineStarts:  starts,
 			Truncated:   truncated,
 		}
-		if hl := a.highlight[doc]; hl.Version == doc.Buffer.Version && len(hl.Spans) > 0 && (!a.usesTerminalPalette() || a.themeSyntax == "terminal-dark" || a.themeSyntax == "terminal-light") {
+		// The editor highlights only its viewport ranges; reuse them only when
+		// they cover the whole preview source.
+		if hl := a.highlight[doc]; hl.Version == doc.Buffer.Version && len(hl.Spans) > 0 && byteRangesContainAll(hl.Ranges, []syntax.ByteRange{{Start: 0, End: len(source)}}) && (!a.usesTerminalPalette() || a.themeSyntax == "terminal-dark" || a.themeSyntax == "terminal-light") {
 			// Verify spans match current theme background before reusing.
 			if hl.Spans[0].Style.GetBackground() == a.base.GetBackground() && (!a.usesTerminalPalette() || !hl.Spans[0].Style.GetForeground().IsRGB()) {
 				data.Spans = hl.Spans

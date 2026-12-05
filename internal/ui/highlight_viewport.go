@@ -33,6 +33,9 @@ type renderedHighlightView struct {
 	tabSize   int
 	folds     []editor.FoldRegion
 	segments  []lineRange
+	// frame is the draw in which the view was rendered; only views rendered
+	// in the latest draw are on screen.
+	frame uint64
 }
 
 // lineByteEnd returns the exclusive UTF-8 byte offset immediately after row's
@@ -225,6 +228,7 @@ func (a *App) onEditorViewportRendered(p *pane, v *editor.View, segs []lineRange
 		tabSize:   a.cfg.TabSize,
 		folds:     foldsCopy,
 		segments:  append([]lineRange(nil), segs...),
+		frame:     a.highlightDrawFrame,
 	}
 	a.ensureHighlightViewportRanges(v.Doc, lineSegmentsToByteRanges(b, segs))
 }
@@ -329,6 +333,9 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 		}
 		margin := max(highlightViewportMarginLines, height)
 		for _, seg := range segs {
+			if seg.start >= lineCount {
+				continue
+			}
 			lo := max(0, seg.start-margin)
 			hi := min(lineCount-1, seg.end+margin)
 			raw = append(raw, syntax.ByteRange{
@@ -338,13 +345,13 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 		}
 	}
 
-	// Prefer all currently visible editor panes showing d.
-	for _, p := range a.visiblePanes() {
-		if p.Kind != paneEditor || p.ActiveDoc != d {
-			continue
+	// Use the views actually rendered in the latest draw. Layout alone is not
+	// enough: Git compare covers editor panes that keep their rectangles, and
+	// tiny windows or collapsed splits draw nothing.
+	for _, rec := range a.highlightViews {
+		if rec.doc == d && rec.buffer == b && rec.frame == a.highlightDrawFrame {
+			includeSegments(rec.segments, rec.height)
 		}
-		segs, h := a.paneVisibleLineSegments(p, p.activeView(), b)
-		includeSegments(segs, h)
 	}
 	// A document shown in no visible pane (background tab, a split collapsed
 	// by a narrow window, or before the first layout) is parsed but not

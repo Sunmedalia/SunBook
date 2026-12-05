@@ -628,11 +628,12 @@ func TestViewportHighlightWordWrapLongLineBeforeLargeFold(t *testing.T) {
 		t.Fatal("expected highlight span on visible row 0")
 	}
 
-	// Clearing cached render snapshots must produce the exact same BuildVisibleRows ranges.
+	// Redrawing from scratch records the same rendered rows and ranges.
 	a.highlightViews = nil
+	a.draw()
 	recomputed := a.highlightViewportRanges(d)
 	if len(recomputed) != len(hl.Ranges) || recomputed[0] != hl.Ranges[0] {
-		t.Fatalf("recomputed wrapped ranges=%+v != rendered ranges=%+v", recomputed, hl.Ranges)
+		t.Fatalf("re-rendered wrapped ranges=%+v != rendered ranges=%+v", recomputed, hl.Ranges)
 	}
 
 	// Subsequent redraws must remain stationary with no extra scheduling.
@@ -712,35 +713,46 @@ func TestViewportHighlightSkipsDocumentsWithoutVisibleView(t *testing.T) {
 	}
 }
 
-func TestViewportHighlightSkipsCollapsedSplitPane(t *testing.T) {
+func TestViewportHighlightSkipsEditorsCoveredByGitCompare(t *testing.T) {
 	a, _ := testApp(t)
-	shown := filepath.Join(a.root, "shown.go")
-	hidden := filepath.Join(a.root, "collapsed.go")
-	for _, p := range []string{shown, hidden} {
-		if err := os.WriteFile(p, []byte(makeLargeGoSource(500)), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := a.open(hidden); err != nil {
-		t.Fatal(err)
-	}
-	dHidden := a.view().Doc
-	a.splitEditor()
-	panes := a.editorPanes()
-	if len(panes) != 2 {
-		t.Fatalf("expected 2 editor panes, got %d", len(panes))
-	}
-	if err := a.open(shown); err != nil {
-		t.Fatal(err)
-	}
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "covered.go")
+	insertSource(a, makeLargeGoSource(500))
 	a.draw()
-	// Collapse the pane still showing dHidden, as a too-narrow window does.
-	for _, p := range panes {
-		if p.ActiveDoc == dHidden {
-			p.Collapsed = true
-		}
+	if r := a.highlightViewportRanges(d); len(r) == 0 {
+		t.Fatal("expected ranges for the drawn editor")
 	}
-	if r := a.highlightViewportRanges(dHidden); len(r) != 0 {
-		t.Fatalf("document visible only in a collapsed pane got query ranges %v", r)
+	// Simulate a draw in which the editor pane keeps its layout rectangle but
+	// is not rendered (Git compare covers it, or the window is too small).
+	a.highlightDrawFrame++
+	if r := a.highlightViewportRanges(d); len(r) != 0 {
+		t.Fatalf("editor not rendered in the latest draw still got query ranges %v", r)
+	}
+}
+
+func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
+	a, _ := testApp(t)
+	path := filepath.Join(a.root, "preview.go")
+	if err := os.WriteFile(path, []byte(makeLargeGoSource(2000)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+	b := d.Buffer
+	// The editor highlighted only a far viewport range.
+	far := b.LineStart(1500)
+	a.highlight[d] = highlights{Version: b.Version, Spans: []tokenSpan{{Start: far, End: far + 4, Style: a.base}}, Start: far, End: b.Len(), Ranges: []syntax.ByteRange{{Start: far, End: b.Len()}}}
+	m := a.openModal(true)
+	if m.Preview == nil {
+		t.Skip("picker preview unavailable")
+	}
+	m.Preview.Enabled = true
+	m.Visible = []item{{Label: "preview.go", Path: path}}
+	m.Selected = 0
+	a.syncPickerPreview(m)
+	if data := m.Preview.Data; data != nil && len(data.Spans) == 1 && data.Spans[0].Start == far {
+		t.Fatal("picker preview reused partial editor highlight that does not cover the preview")
 	}
 }

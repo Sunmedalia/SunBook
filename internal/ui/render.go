@@ -109,6 +109,7 @@ func (a *App) layout() {
 	}
 }
 func (a *App) draw() {
+	a.highlightDrawFrame++
 	a.layout()
 	w, h := a.screen.Size()
 	a.screen.Fill(' ', a.base)
