@@ -2,17 +2,32 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
+
+type spyGitBaseBackend struct {
+	workspace.Backend
+	onReadBase func(ctx context.Context, root, relPath string) (string, bool, error)
+}
+
+func (s *spyGitBaseBackend) GitReadBaseContent(ctx context.Context, root, relPath string) (string, bool, error) {
+	if s.onReadBase != nil {
+		return s.onReadBase(ctx, root, relPath)
+	}
+	return s.Backend.GitReadBaseContent(ctx, root, relPath)
+}
 
 func nextUpdate(t *testing.T, a *App) func() {
 	t.Helper()
@@ -32,6 +47,14 @@ func assertNoPendingUpdates(t *testing.T, a *App) {
 		t.Fatalf("unexpected extra background update queued: %p", fn)
 	default:
 	}
+}
+
+func refreshGitAndWait(t *testing.T, a *App) {
+	t.Helper()
+	a.refreshGit()
+	waitUpdates(t, a, func() bool {
+		return !a.gitReading && !a.gitLogReading && a.git.Root != ""
+	})
 }
 
 func waitGutterDiffSettled(t *testing.T, a *App, doc *editor.Document) *gitGutterDoc {
@@ -92,8 +115,7 @@ func TestGitGutterRenderDoesNotComputeSynchronouslyAndBaseLoadRunsImmediately(t 
 	if err := os.WriteFile(path, []byte(diskModified), 0644); err != nil {
 		t.Fatal(err)
 	}
-	a.refreshGit()
-	waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+	refreshGitAndWait(t, a)
 
 	if err := a.open(path); err != nil {
 		t.Fatal(err)
@@ -173,8 +195,7 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 	t.Run("version_stale_discarded", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "edits.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -229,8 +250,7 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		a := gitTestWorkspace(t)
 		bigBase := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\nrow 9\n"
 		path := setupCommittedGutterFile(t, a, "coalesce.txt", bigBase)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -291,8 +311,7 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		}
 
 		// Deliver the single coalesced rerun: must commit vFinal and jump to row 8.
-		cbFinal := nextUpdate(t, a)
-		cbFinal()
+		waitGutterDiffSettled(t, a, doc)
 		assertNoPendingUpdates(t, a)
 		if st.computing || !st.isDiffCurrent(doc) || st.diffVersion != vFinal {
 			t.Fatalf("final diff not current: computing=%v diffVersion=%d want %d", st.computing, st.diffVersion, vFinal)
@@ -318,8 +337,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 	t.Run("old_diff_arrives_before_new_base", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "refresh1.txt", baseV1)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -338,19 +356,38 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected settled B1 diff on row 2, got diffVersion=%d diff=%+v", st.diffVersion, st.diff)
 		}
 
-		// Make another edit and start an in-flight old-base diff (with an old-base pendingNav), holding its callback.
+		// Start an in-flight old-base diff (with an old-base pendingNav) and hold its callback.
 		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: bufContent}})
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
 		cbOldDiff := nextUpdate(t, a)
 		assertNoPendingUpdates(t, a)
 
+		// Gate B2's GitReadBaseContent explicitly via spy backend so B2 cannot complete until released.
+		baseEntered := make(chan struct{}, 1)
+		releaseBase := make(chan struct{})
+		realWS := a.workspace()
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				select {
+				case baseEntered <- struct{}{}:
+				default:
+				}
+				<-releaseBase
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
 		// Commit new base B2 and notify git status update (HEAD changed -> starts new base refresh).
 		newHead := commitGutterFileUpdate(t, a, "refresh1.txt", baseV2)
 		a.git.Head = newHead
 		a.onGitStatusUpdated(true)
-		cbNewBase := nextUpdate(t, a)
-		assertNoPendingUpdates(t, a)
+		select {
+		case <-baseEntered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for B2 GitReadBaseContent to start")
+		}
 
 		// Starting base refresh must invalidate old pendingNav and mark loading, while keeping last diff for rendering.
 		if !st.loading || st.loadedBaseGen == st.baseGen {
@@ -375,10 +412,13 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected pendingNav bound to new baseGen %d, got %+v", st.baseGen, a.gitUX.pendingNav)
 		}
 
-		// Deliver stale old-base diff BEFORE new base loads: must be discarded and must not jump or clear new pendingNav.
+		// Deliver stale old-base diff BEFORE B2 base loads: must be discarded and must not jump or clear new pendingNav.
 		cbOldDiff()
 		if st.computing {
 			t.Fatal("expected old-base in-flight slot released")
+		}
+		if !st.loading {
+			t.Fatal("expected B2 base fetch still loading while gated")
 		}
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("stale old-base diff unexpectedly moved cursor to row %d", row)
@@ -388,15 +428,17 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 		}
 		assertNoPendingUpdates(t, a)
 
-		// Deliver new base B2 callback: immediately launches diff against B2.
-		cbNewBase()
-		if st.loading || st.loadedBaseGen != st.baseGen || !st.computing {
-			t.Fatalf("expected B2 loaded and diff computing: loading=%v loaded=%d base=%d computing=%v", st.loading, st.loadedBaseGen, st.baseGen, st.computing)
+		// Release B2 base fetch and wait explicitly for B2 base load callback.
+		close(releaseBase)
+		waitUpdates(t, a, func() bool {
+			return !st.loading && st.loadedBaseGen == st.baseGen
+		})
+		if !st.computing {
+			t.Fatalf("expected B2 base load to start diff immediately: computing=%v", st.computing)
 		}
 
-		// Deliver B2 diff callback: commits B2 diff (row 7 modified, row 2 clean) and jumps to row 7.
-		cbNewDiff := nextUpdate(t, a)
-		cbNewDiff()
+		// Wait for B2 diff callback: commits B2 diff (row 7 modified, row 2 clean) and jumps to row 7.
+		waitGutterDiffSettled(t, a, doc)
 		if !st.isDiffCurrent(doc) || st.diffBaseGen != st.baseGen {
 			t.Fatalf("B2 diff not committed: diffBaseGen=%d baseGen=%d", st.diffBaseGen, st.baseGen)
 		}
@@ -411,8 +453,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 	t.Run("new_base_arrives_before_old_diff", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "refresh2.txt", baseV1)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -429,23 +470,42 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 		cbOldDiff := nextUpdate(t, a)
 		assertNoPendingUpdates(t, a)
 
-		// Start base refresh for B2 and hold cbNewBase.
+		// Gate B2 base fetch explicitly via spy backend.
+		baseEntered := make(chan struct{}, 1)
+		releaseBase := make(chan struct{})
+		realWS := a.workspace()
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				select {
+				case baseEntered <- struct{}{}:
+				default:
+				}
+				<-releaseBase
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
+		// Start base refresh for B2.
 		newHead := commitGutterFileUpdate(t, a, "refresh2.txt", baseV2)
 		a.git.Head = newHead
 		a.onGitStatusUpdated(true)
-		cbNewBase := nextUpdate(t, a)
-		assertNoPendingUpdates(t, a)
+		select {
+		case <-baseEntered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for B2 GitReadBaseContent to start")
+		}
 
 		// Queue navigation for B2 while loading.
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
 
-		// Deliver cbNewBase FIRST while cbOldDiff is still in-flight:
-		// must obey 1-in-flight bound (set rerunImmediate, spawn zero extra goroutines yet).
-		cbNewBase()
-		if st.loading || st.loadedBaseGen != st.baseGen {
-			t.Fatalf("expected B2 loaded: loading=%v loaded=%d base=%d", st.loading, st.loadedBaseGen, st.baseGen)
-		}
+		// Release and deliver B2 base callback FIRST while cbOldDiff is still held (in-flight):
+		// must obey 1-in-flight bound (set rerunImmediate, spawn zero extra diff goroutines yet).
+		close(releaseBase)
+		waitUpdates(t, a, func() bool {
+			return !st.loading && st.loadedBaseGen == st.baseGen
+		})
 		if !st.computing || !st.rerunImmediate {
 			t.Fatalf("expected single in-flight + rerunImmediate while old diff still active: computing=%v rerun=%v", st.computing, st.rerunImmediate)
 		}
@@ -460,9 +520,8 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected immediate B2 diff rerun: computing=%v computingBaseGen=%d want %d", st.computing, st.computingBaseGen, st.baseGen)
 		}
 
-		// Deliver B2 diff: commits B2 diff and jumps to row 7.
-		cbNewDiff := nextUpdate(t, a)
-		cbNewDiff()
+		// Wait for B2 diff: commits B2 diff and jumps to row 7.
+		waitGutterDiffSettled(t, a, doc)
 		if st.diff.LineKind(2) != gitservice.GutterNone || st.diff.LineKind(7) != gitservice.GutterModified {
 			t.Fatalf("expected B2 diff on row 7 only, got %+v", st.diff)
 		}
@@ -474,8 +533,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 	t.Run("fresh_buffer_nav_during_base_refresh_waits_for_new_base", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "refresh3.txt", baseV1)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -494,11 +552,31 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected settled B1 diff on row 2, got diffVersion=%d diff=%+v", st.diffVersion, st.diff)
 		}
 
+		// Gate B2 base fetch via spy backend so st.loading is guaranteed true during navigateGitChange.
+		baseEntered := make(chan struct{}, 1)
+		releaseBase := make(chan struct{})
+		realWS := a.workspace()
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				select {
+				case baseEntered <- struct{}{}:
+				default:
+				}
+				<-releaseBase
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
 		// Trigger B2 refresh without modifying the buffer.
 		newHead := commitGutterFileUpdate(t, a, "refresh3.txt", baseV2)
 		a.git.Head = newHead
 		a.onGitStatusUpdated(true)
-		cbNewBase := nextUpdate(t, a)
+		select {
+		case <-baseEntered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for B2 GitReadBaseContent to start")
+		}
 
 		// Even though st.diffVersion == doc.Buffer.Version, navigateGitChange must NOT jump to stale B1 row 2.
 		a.view().Set(doc.Buffer.LineStart(0), false)
@@ -510,7 +588,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("message = %q, want Computing Git changes…", a.message)
 		}
 
-		cbNewBase()
+		close(releaseBase)
 		waitGutterDiffSettled(t, a, doc)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 7 {
 			t.Fatalf("navigateGitChange landed on row %d, want B2 row 7", row)
@@ -522,8 +600,7 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	a := gitTestWorkspace(t)
 	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
 	path := setupCommittedGutterFile(t, a, "reset.txt", base)
-	a.refreshGit()
-	waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+	refreshGitAndWait(t, a)
 	if err := a.open(path); err != nil {
 		t.Fatal(err)
 	}
@@ -561,10 +638,30 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 		t.Fatalf("expected monotonic gutterSeq across reset: got %d < %d", a.gitUX.gutterSeq, oldSeq)
 	}
 
-	// Recover git status: starts fresh base load on the rebuilt gitUXState; hold its callback and queue a pendingNav on v1.
+	// Gate the rebuilt state's base read so we can deterministically deliver cbOldBase while rebuilt base is loading.
+	baseEntered := make(chan struct{}, 1)
+	releaseBase := make(chan struct{})
+	realWS := a.workspace()
+	a.ws = &spyGitBaseBackend{
+		Backend: realWS,
+		onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+			select {
+			case baseEntered <- struct{}{}:
+			default:
+			}
+			<-releaseBase
+			return realWS.GitReadBaseContent(ctx, root, relPath)
+		},
+	}
+
+	// Recover git status: starts fresh base load on the rebuilt gitUXState; queue a pendingNav on v1.
 	a.git = savedGit
 	a.onGitStatusUpdated(false)
-	cbNewBase := nextUpdate(t, a)
+	select {
+	case <-baseEntered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for rebuilt base fetch to start")
+	}
 	stNew := a.gitUX.gutterDocs[doc]
 	if stNew == nil || !stNew.loading {
 		t.Fatalf("expected fresh base load after recovery, got %+v", stNew)
@@ -582,7 +679,10 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	}
 
 	// Complete rebuilt base load -> immediately launches rebuilt diff for v1; hold cbNewDiff.
-	cbNewBase()
+	close(releaseBase)
+	waitUpdates(t, a, func() bool {
+		return !stNew.loading && stNew.baseLoaded && stNew.loadedBaseGen == stNew.baseGen
+	})
 	cbNewDiff := nextUpdate(t, a)
 	assertNoPendingUpdates(t, a)
 	if !stNew.computing || stNew.diffVersion != -1 {
@@ -618,6 +718,223 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	}
 }
 
+func TestGitGutterBaseReadFailureBackoffAndRecovery(t *testing.T) {
+	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\n"
+	editedRow4 := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\nrow 6\nrow 7\n"
+
+	t.Run("backoff_suppresses_per_frame_retry_and_recovers_after_deadline", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		path := setupCommittedGutterFile(t, a, "fail_backoff.txt", base)
+		if err := os.WriteFile(path, []byte(editedRow4), 0644); err != nil {
+			t.Fatal(err)
+		}
+		refreshGitAndWait(t, a)
+
+		realWS := a.workspace()
+		var failReads atomic.Bool
+		var readCalls atomic.Int32
+		failReads.Store(true)
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				readCalls.Add(1)
+				if failReads.Load() {
+					return "", false, errors.New("transient git read failure")
+				}
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
+		if err := a.open(path); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		waitUpdates(t, a, func() bool {
+			if a.gitUX == nil {
+				return false
+			}
+			st := a.gitUX.gutterDocs[doc]
+			return st != nil && !st.loading && !st.baseRetryAt.IsZero()
+		})
+		st := a.gitUX.gutterDocs[doc]
+		if st.baseLoaded || readCalls.Load() != 1 {
+			t.Fatalf("expected initial failure with 1 call, got baseLoaded=%v calls=%d", st.baseLoaded, readCalls.Load())
+		}
+
+		// Repeated render frames inside the backoff window must NOT re-spawn GitReadBaseContent.
+		for i := 0; i < 5; i++ {
+			_ = a.editorGitGutter(doc)
+			a.draw()
+		}
+		if readCalls.Load() != 1 || st.loading {
+			t.Fatalf("render retried base fetch during backoff: calls=%d loading=%v", readCalls.Load(), st.loading)
+		}
+
+		// After backoff expires under the EXACT same HEAD and indexStatus, render triggers a retry and recovers.
+		failReads.Store(false)
+		st.baseRetryAt = time.Now().Add(-time.Millisecond)
+		_ = a.editorGitGutter(doc)
+		if !st.loading {
+			t.Fatal("expected base fetch retry after backoff deadline")
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if readCalls.Load() != 2 || !st.baseRetryAt.IsZero() {
+			t.Fatalf("unexpected retry state: calls=%d baseRetryAt=%v", readCalls.Load(), st.baseRetryAt)
+		}
+		if got := a.editorGitGutter(doc); got.LineKind(4) != gitservice.GutterModified {
+			t.Fatalf("expected recovered gutter diff on row 4, got %+v", got)
+		}
+		a.view().Set(doc.Buffer.LineStart(0), false)
+		a.navigateGitChange(1)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
+			t.Fatalf("recovered navigateGitChange landed on row %d, want 4", row)
+		}
+	})
+
+	t.Run("explicit_navigation_retries_under_same_git_state", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		path := setupCommittedGutterFile(t, a, "fail_nav.txt", base)
+		if err := os.WriteFile(path, []byte(editedRow4), 0644); err != nil {
+			t.Fatal(err)
+		}
+		refreshGitAndWait(t, a)
+
+		realWS := a.workspace()
+		var failReads atomic.Bool
+		var readCalls atomic.Int32
+		failReads.Store(true)
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				readCalls.Add(1)
+				if failReads.Load() {
+					return "", false, errors.New("transient git read failure")
+				}
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
+		if err := a.open(path); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		waitUpdates(t, a, func() bool {
+			if a.gitUX == nil {
+				return false
+			}
+			st := a.gitUX.gutterDocs[doc]
+			return st != nil && !st.loading && !st.baseRetryAt.IsZero()
+		})
+		st := a.gitUX.gutterDocs[doc]
+		if readCalls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", readCalls.Load())
+		}
+
+		// Explicit navigation retries even inside backoff; if retry also fails, it notifies failure rather than stalling.
+		a.view().Set(doc.Buffer.LineStart(0), false)
+		a.navigateGitChange(1)
+		if !st.loading {
+			t.Fatal("expected navigateGitChange to retry failed base fetch")
+		}
+		waitUpdates(t, a, func() bool { return !st.loading })
+		if readCalls.Load() != 2 {
+			t.Fatalf("calls = %d, want 2", readCalls.Load())
+		}
+		if a.message != "Unable to load Git changes" {
+			t.Fatalf("message = %q, want %q", a.message, "Unable to load Git changes")
+		}
+		if a.gitUX.pendingNav != nil {
+			t.Fatalf("expected pendingNav cleared on retry failure, got %+v", a.gitUX.pendingNav)
+		}
+
+		// Render during backoff still does not trigger another fetch.
+		_ = a.editorGitGutter(doc)
+		if readCalls.Load() != 2 {
+			t.Fatalf("render unexpectedly retried during backoff: calls=%d", readCalls.Load())
+		}
+
+		// Now transient failure clears under the EXACT same HEAD and indexStatus:
+		// explicit navigation retries immediately, loads base, computes diff, and jumps to row 4.
+		failReads.Store(false)
+		a.navigateGitChange(1)
+		if !st.loading {
+			t.Fatal("expected second navigateGitChange to retry failed base fetch")
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if readCalls.Load() != 3 || !st.baseRetryAt.IsZero() {
+			t.Fatalf("unexpected recovery state: calls=%d baseRetryAt=%v", readCalls.Load(), st.baseRetryAt)
+		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
+			t.Fatalf("navigateGitChange after recovery landed on row %d, want 4", row)
+		}
+	})
+
+	t.Run("base_refresh_failure_recovers_under_same_head", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		baseV2 := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\nrow 6 upstream\nrow 7\n"
+		path := setupCommittedGutterFile(t, a, "fail_refresh.txt", base)
+		refreshGitAndWait(t, a)
+		if err := a.open(path); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		st := waitGutterDiffSettled(t, a, doc)
+
+		// Settle B1 diff (row 4 modified).
+		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: editedRow4}})
+		due, ok := a.gitUX.gutterDue[doc]
+		if !ok {
+			t.Fatal("expected debounce deadline")
+		}
+		a.runScheduledGitUX(due)
+		waitGutterDiffSettled(t, a, doc)
+
+		// Commit B2 (agrees on row 4, differs on row 6), but fail the first B2 base read.
+		realWS := a.workspace()
+		var failReads atomic.Bool
+		var readCalls atomic.Int32
+		failReads.Store(true)
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				readCalls.Add(1)
+				if failReads.Load() {
+					return "", false, errors.New("transient refresh failure")
+				}
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
+		newHead := commitGutterFileUpdate(t, a, "fail_refresh.txt", baseV2)
+		a.git.Head = newHead
+		a.onGitStatusUpdated(true)
+		waitUpdates(t, a, func() bool { return !st.loading && !st.baseRetryAt.IsZero() })
+
+		// Render keeps last completed markers without spamming retries during backoff.
+		if got := a.editorGitGutter(doc); got.LineKind(4) != gitservice.GutterModified {
+			t.Fatalf("expected last completed markers preserved after refresh failure, got %+v", got)
+		}
+		if readCalls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", readCalls.Load())
+		}
+
+		// Recovery under the same HEAD via explicit navigation must jump to B2 row 6 (not stale B1 row 4).
+		failReads.Store(false)
+		a.view().Set(doc.Buffer.LineStart(0), false)
+		a.navigateGitChange(1)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("navigateGitChange jumped to stale B1 row %d before B2 retry completed", row)
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if readCalls.Load() != 2 || st.diff.LineKind(4) != gitservice.GutterNone || st.diff.LineKind(6) != gitservice.GutterModified {
+			t.Fatalf("unexpected B2 recovery diff: calls=%d diff=%+v", readCalls.Load(), st.diff)
+		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 6 {
+			t.Fatalf("navigateGitChange landed on row %d, want B2 row 6", row)
+		}
+	})
+}
+
 func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\nrow 9\n"
 	editedTwoHunks := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\nrow 6\nrow 7\nrow 8 changed\nrow 9\n"
@@ -625,8 +942,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	t.Run("stale_diff_jumps_async_and_fresh_diff_jumps_immediately", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "nav.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -677,8 +993,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	t.Run("document_closed_while_computing_does_not_jump", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "close.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -726,8 +1041,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 		a := gitTestWorkspace(t)
 		pathA := setupCommittedGutterFile(t, a, "a.txt", base)
 		pathB := setupCommittedGutterFile(t, a, "b.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 
 		if err := a.open(pathA); err != nil {
 			t.Fatal(err)
@@ -774,8 +1088,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	t.Run("switched_active_pane_while_computing_does_not_jump", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "split.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -817,8 +1130,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	t.Run("edited_while_computing_discards_and_does_not_jump", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "stale_nav.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}
@@ -853,8 +1165,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	t.Run("oversized_file_clears_diff_without_computing", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "huge.txt", base)
-		a.refreshGit()
-		waitUpdates(t, a, func() bool { return !a.gitReading && a.git.Root != "" })
+		refreshGitAndWait(t, a)
 		if err := a.open(path); err != nil {
 			t.Fatal(err)
 		}

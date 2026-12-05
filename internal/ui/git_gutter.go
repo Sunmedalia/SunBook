@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	gutterDebounce = 80 * time.Millisecond
+	gutterDebounce         = 80 * time.Millisecond
+	gutterBaseRetryBackoff = 2 * time.Second
 )
 
 type gitGutterDoc struct {
@@ -29,6 +30,7 @@ type gitGutterDoc struct {
 	loading       bool
 	baseGen       uint64
 	loadedBaseGen uint64
+	baseRetryAt   time.Time
 	fetchSeq      uint64
 	baseLines     []string
 
@@ -333,6 +335,10 @@ func (a *App) completePendingNoChangesNav(d *editor.Document, baseGen uint64) {
 }
 
 func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
+	return a.ensureGitGutterWithRetry(d, false)
+}
+
+func (a *App) ensureGitGutterWithRetry(d *editor.Document, forceRetry bool) *gitGutterDoc {
 	if d == nil || d.Path == "" || a.git.Root == "" {
 		if a.gitUX != nil && d != nil {
 			delete(a.gitUX.gutterDocs, d)
@@ -383,7 +389,8 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 		return ux.gutterDocs[d]
 	}
 
-	needsFetch := st == nil || st.root != a.git.Root || st.relPath != relPath || st.head != a.git.Head || st.indexStatus != idxStatus
+	retryNeeded := st != nil && !st.loading && !st.baseRetryAt.IsZero() && (forceRetry || !time.Now().Before(st.baseRetryAt))
+	needsFetch := st == nil || st.root != a.git.Root || st.relPath != relPath || st.head != a.git.Head || st.indexStatus != idxStatus || retryNeeded
 	if !needsFetch {
 		return st
 	}
@@ -401,6 +408,7 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 	st.head = a.git.Head
 	st.indexStatus = idxStatus
 	st.loading = true
+	st.baseRetryAt = zeroTime
 	st.fetchSeq = fetchSeq
 	st.baseGen = fetchSeq
 	st.diffSeq = diffSeq
@@ -430,11 +438,18 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 			}
 			cur.loading = false
 			if err != nil {
-				if ux.pendingNav != nil && ux.pendingNav.doc == d && ux.pendingNav.baseGen == fetchSeq {
+				cur.baseRetryAt = time.Now().Add(gutterBaseRetryBackoff)
+				if nav := ux.pendingNav; nav != nil && nav.doc == d && nav.baseGen == fetchSeq {
 					ux.pendingNav = nil
+					if !a.comparing() && nav.buf == d.Buffer && nav.version == d.Buffer.Version {
+						if v := a.view(); v != nil && v == nav.view && v.Doc == d {
+							a.notify("Unable to load Git changes")
+						}
+					}
 				}
 				return
 			}
+			cur.baseRetryAt = zeroTime
 			cur.baseLoaded = true
 			cur.loadedBaseGen = fetchSeq
 			cur.tracked = tracked
@@ -734,7 +749,7 @@ func (a *App) navigateGitChange(dir int) {
 		a.notify("No Git repository for current file")
 		return
 	}
-	st := a.ensureGitGutter(d)
+	st := a.ensureGitGutterWithRetry(d, true)
 	if st == nil {
 		a.notify("File is outside the Git repository")
 		return
