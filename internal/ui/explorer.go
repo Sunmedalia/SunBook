@@ -105,6 +105,7 @@ type treeIndexRequest struct {
 }
 
 type treeIndexRunner struct {
+	current *treeIndexRequest
 	pending *treeIndexRequest
 	running bool
 }
@@ -118,14 +119,26 @@ func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
 		return
 	}
-	a.startTreeIndexLoad()
+	a.startTreeIndexLoad(true)
 }
-func (a *App) startTreeIndexLoad() {
-	if a.treeIndexCancel != nil {
-		a.treeIndexCancel()
+
+// startTreeIndexLoad queues an index build. A background refresh of a ready
+// index passes cancelInFlight=false: a running enumeration is left to finish
+// (its result is dropped by the seq check) and the refresh runs after it, so
+// remote servers, which keep enumerating after a client-side cancel, never see
+// more than one ListFiles per App at a time. Replaced pending requests are
+// still canceled before they start.
+func (a *App) startTreeIndexLoad(cancelInFlight bool) {
+	if cancelInFlight {
+		a.cancelTreeIndexWork()
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	a.treeIndexCancel = cancel
+	// Callers outside this file (workspace switch, shutdown) cancel through
+	// treeIndexCancel, so it must also stop a running build left in flight.
+	a.treeIndexCancel = func() {
+		cancel()
+		a.cancelTreeIndexRunner()
+	}
 	a.treeIndexLoading = true
 	a.treeIndexSeq++
 	req := &treeIndexRequest{
@@ -154,6 +167,7 @@ func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
 		return
 	}
 	r.running = true
+	r.current = req
 	treeIndexRunnersMu.Unlock()
 
 	go a.runTreeIndexWorker(r, req)
@@ -166,6 +180,7 @@ func (a *App) runTreeIndexWorker(r *treeIndexRunner, req *treeIndexRequest) {
 		treeIndexRunnersMu.Lock()
 		next := r.pending
 		r.pending = nil
+		r.current = next
 		if next == nil {
 			r.running = false
 			if treeIndexRunners[a] == r {
@@ -236,20 +251,46 @@ func (a *App) refreshOpenModalKeepingSelection(m *modal) {
 	if m.Selected >= 0 && m.Selected < len(m.Visible) {
 		selectedPath = m.Visible[m.Selected].Path
 	}
+	// Detach the preview while re-ranking so it is not retargeted at the first
+	// row (dropping its manual scroll) before the selection is restored.
+	preview := m.Preview
+	m.Preview = nil
 	a.updateOpenModal(m)
-	if a.modal != m || selectedPath == "" {
+	m.Preview = preview
+	if a.modal != m {
 		return
 	}
 	for i, it := range m.Visible {
-		if it.Path == selectedPath {
-			if i == m.Selected {
-				return
-			}
+		if selectedPath != "" && it.Path == selectedPath {
 			m.Selected = i
 			m.Top = max(0, min(top, i))
-			a.syncPickerPreview(m)
-			return
+			break
 		}
+	}
+	a.syncPickerPreview(m)
+}
+
+// cancelTreeIndexWork cancels the running and pending index builds.
+func (a *App) cancelTreeIndexWork() {
+	if a.treeIndexCancel != nil {
+		a.treeIndexCancel()
+		a.treeIndexCancel = nil
+	}
+	a.cancelTreeIndexRunner()
+}
+func (a *App) cancelTreeIndexRunner() {
+	treeIndexRunnersMu.Lock()
+	var cancels []context.CancelFunc
+	if r := treeIndexRunners[a]; r != nil {
+		for _, req := range []*treeIndexRequest{r.current, r.pending} {
+			if req != nil {
+				cancels = append(cancels, req.cancel)
+			}
+		}
+	}
+	treeIndexRunnersMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 func (a *App) postTreeIndex(ctx context.Context, f func()) {
@@ -357,17 +398,14 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 }
 func (a *App) refreshTreeIndex() {
 	if a.treeIndexReady {
-		a.startTreeIndexLoad()
+		a.startTreeIndexLoad(false)
 		return
 	}
 	a.invalidateTreeIndex()
 }
 func (a *App) invalidateTreeIndex() {
 	wasLoading := a.treeIndexLoading
-	if a.treeIndexCancel != nil {
-		a.treeIndexCancel()
-		a.treeIndexCancel = nil
-	}
+	a.cancelTreeIndexWork()
 	a.treeIndexSeq++
 	a.treeIndexLoading = false
 	a.treeIndexReady = false
