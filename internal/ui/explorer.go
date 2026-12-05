@@ -9,6 +9,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/search"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 // File indexing is lazy and independent of expanded directories. Filtering must
@@ -93,43 +94,126 @@ func (a *App) selectTree(index int) {
 		a.newFileDir = filepath.Dir(entry.Path)
 	}
 }
+
+type treeIndexRequest struct {
+	ctx  context.Context
+	seq  int
+	root string
+	ws   workspace.Backend
+}
+
 func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
 		return
+	}
+	a.startTreeIndexLoad()
+}
+
+// startTreeIndexLoad cancels any build in flight and starts a new one. While
+// a ready index is being refreshed it keeps serving until the new one lands.
+// A canceled build stops before sorting, between indexing chunks and while
+// waiting to publish; reads blocked in the OS and server-side enumeration on
+// Remote-SSH are not interruptible, as before this change.
+func (a *App) startTreeIndexLoad() {
+	if a.treeIndexCancel != nil {
+		a.treeIndexCancel()
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.treeIndexCancel = cancel
 	a.treeIndexLoading = true
 	a.treeIndexSeq++
-	seq := a.treeIndexSeq
-	root := a.root
-	ws := a.workspace()
+	req := &treeIndexRequest{ctx: ctx, seq: a.treeIndexSeq, root: a.root, ws: a.workspace()}
 	go func() {
 		defer cancel()
-		files, err := ws.ListFiles(ctx, root)
-		sort.Strings(files)
-		index := newFileIndex(root, files)
-		a.post(func() {
-			if seq != a.treeIndexSeq || root != a.root {
-				return
-			}
-			a.treeIndexLoading = false
-			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+		a.executeTreeIndexRequest(req)
+	}()
+}
+func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
+	if req.ctx.Err() != nil {
+		return
+	}
+	files, err := req.ws.ListFiles(req.ctx, req.root)
+	if req.ctx.Err() != nil {
+		return
+	}
+	var index fileIndex
+	if err == nil {
+		var ok bool
+		index, ok = buildFileIndex(req.ctx, req.root, files)
+		if !ok {
+			return
+		}
+	}
+	seq, root := req.seq, req.root
+	a.postTreeIndex(req.ctx, func() {
+		if seq != a.treeIndexSeq || root != a.root {
+			return
+		}
+		a.treeIndexLoading = false
+		if err != nil {
+			// A failed background refresh keeps serving the ready index, so
+			// leave an open Quick Open (and its selection) untouched.
+			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick && !a.treeIndexReady {
 				m.Open.Loading = false
 				m.Open.Index = index
-				if err != nil {
-					m.Open.Error = err.Error()
-				}
+				m.Open.Error = err.Error()
 				a.updateOpenModal(m)
 			}
-			if err != nil {
-				a.showError(err)
-				return
+			a.showError(err)
+			return
+		}
+		wasReady := a.treeIndexReady
+		a.setTreeIndex(index)
+		a.applyTreeFilter()
+		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+			m.Open.Loading = false
+			m.Open.Error = ""
+			m.Open.Index = index
+			if wasReady {
+				a.refreshOpenModalKeepingSelection(m)
+			} else {
+				a.updateOpenModal(m)
 			}
-			a.setTreeIndex(index)
-			a.applyTreeFilter()
-		})
-	}()
+		}
+	})
+}
+
+// refreshOpenModalKeepingSelection re-ranks Quick Open after a background
+// index refresh without moving the user's selection: updateOpenModal resets the
+// selection for typing, which must not happen when only the index changed.
+func (a *App) refreshOpenModalKeepingSelection(m *modal) {
+	selectedPath, top := "", m.Top
+	if m.Selected >= 0 && m.Selected < len(m.Visible) {
+		selectedPath = m.Visible[m.Selected].Path
+	}
+	// Detach the preview while re-ranking so it is not retargeted at the first
+	// row (dropping its manual scroll) before the selection is restored.
+	preview := m.Preview
+	m.Preview = nil
+	a.updateOpenModal(m)
+	m.Preview = preview
+	if a.modal != m {
+		return
+	}
+	for i, it := range m.Visible {
+		if selectedPath != "" && it.Path == selectedPath {
+			m.Selected = i
+			m.Top = max(0, min(top, i))
+			break
+		}
+	}
+	a.syncPickerPreview(m)
+}
+
+func (a *App) postTreeIndex(ctx context.Context, f func()) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case a.updates <- func() { f(); a.invalidate() }:
+	case <-ctx.Done():
+	case <-a.ctx.Done():
+	}
 }
 
 // fileIndex holds the workspace files with their relative forms computed once,
@@ -154,6 +238,33 @@ func newFileIndex(root string, paths []string) fileIndex {
 		index.Bases[i] = filepath.Base(index.Keys[i])
 	}
 	return index
+}
+
+func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex, bool) {
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	sort.Strings(paths)
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	n := len(paths)
+	index := fileIndex{Paths: paths, Rel: make([]string, n), Keys: make([]string, n), Names: make([]string, n), Bases: make([]string, n)}
+	for i, path := range paths {
+		if i&255 == 0 && ctx.Err() != nil {
+			return fileIndex{}, false
+		}
+		if rel, err := filepath.Rel(root, path); err == nil {
+			index.Rel[i] = rel
+			index.Keys[i] = strings.ToLower(filepath.ToSlash(rel))
+		}
+		index.Names[i] = filepath.Base(path)
+		index.Bases[i] = filepath.Base(index.Keys[i])
+	}
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	return index, true
 }
 
 func (a *App) setTreeIndex(index fileIndex) {
@@ -197,14 +308,23 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 	}
 	return tree
 }
+func (a *App) refreshTreeIndex() {
+	if a.treeIndexReady {
+		a.startTreeIndexLoad()
+		return
+	}
+	a.invalidateTreeIndex()
+}
 func (a *App) invalidateTreeIndex() {
+	wasLoading := a.treeIndexLoading
 	if a.treeIndexCancel != nil {
 		a.treeIndexCancel()
+		a.treeIndexCancel = nil
 	}
 	a.treeIndexSeq++
 	a.treeIndexLoading = false
 	a.treeIndexReady = false
-	if strings.TrimSpace(a.treeQuery) != "" {
+	if wasLoading || strings.TrimSpace(a.treeQuery) != "" {
 		a.loadTreeIndex()
 	}
 }

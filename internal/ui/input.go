@@ -245,7 +245,7 @@ func (a *App) key(e *tcell.EventKey) {
 			if a.treeSelected >= 0 && a.treeSelected < len(a.tree) {
 				p := a.tree[a.treeSelected].Path
 				a.expanded[p] = false
-				a.scanTree()
+				a.rescanTreeLayout()
 			}
 		case "escape":
 			if a.treeQuery != "" {
