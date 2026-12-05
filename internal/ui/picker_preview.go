@@ -240,8 +240,8 @@ func (a *App) syncPickerPreview(m *modal) {
 			Truncated:   truncated,
 		}
 		// The editor highlights only its viewport ranges; reuse them only when
-		// they cover the whole preview source.
-		if hl := a.highlight[doc]; hl.Version == doc.Buffer.Version && len(hl.Spans) > 0 && byteRangesContainAll(hl.Ranges, []syntax.ByteRange{{Start: 0, End: len(source)}}) && (!a.usesTerminalPalette() || a.themeSyntax == "terminal-dark" || a.themeSyntax == "terminal-light") {
+		// they cover the whole document, not just a truncated preview prefix.
+		if hl := a.highlight[doc]; hl.Version == doc.Buffer.Version && len(hl.Spans) > 0 && byteRangesContainAll(hl.Ranges, []syntax.ByteRange{{Start: 0, End: doc.Buffer.Len()}}) && (!a.usesTerminalPalette() || a.themeSyntax == "terminal-dark" || a.themeSyntax == "terminal-light") {
 			// Verify spans match current theme background before reusing.
 			if hl.Spans[0].Style.GetBackground() == a.base.GetBackground() && (!a.usesTerminalPalette() || !hl.Spans[0].Style.GetForeground().IsRGB()) {
 				data.Spans = hl.Spans

@@ -748,6 +748,66 @@ func TestViewportHighlightSkipsWhileDaemonDetached(t *testing.T) {
 	}
 }
 
+func TestViewportHighlightRecomputesSnapshotsFromBeforeEdit(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "edited.go")
+	insertSource(a, makeLargeGoSource(2000))
+	v := a.view()
+	v.Top = 1000
+	a.draw()
+	if r := a.highlightViewportRanges(d); len(r) == 0 {
+		t.Fatal("expected ranges for the drawn editor")
+	}
+	// Insert many lines above the viewport without drawing: the snapshot's
+	// rows describe the previous version, so querying them would cover text
+	// that has scrolled out of view.
+	if !d.Buffer.Apply([]text.Edit{{Start: 0, End: 0, Text: strings.Repeat("// note\n", 600)}}, v.Selections, v.Selections) {
+		t.Fatal("edit failed")
+	}
+	// The edit also scrolled the view (the cursor followed the insertion).
+	v.Top = 1600
+	got := a.highlightViewportRanges(d)
+	want := v.Top
+	if want >= d.Buffer.LineCount() {
+		t.Fatalf("top %d beyond document", want)
+	}
+	topByte := d.Buffer.LineStart(want)
+	if !byteRangesContainAll(got, []syntax.ByteRange{{Start: topByte, End: topByte + 1}}) {
+		t.Fatalf("ranges %v after edit do not cover current top line %d (byte %d)", got, want, topByte)
+	}
+}
+
+func TestPickerPreviewDoesNotReuseHighlightCoveringOnlyPreviewPrefix(t *testing.T) {
+	a, _ := testApp(t)
+	src := makeLargeGoSource(20000)
+	if len(src) <= 256*1024 {
+		t.Skipf("source too small to truncate: %d bytes", len(src))
+	}
+	path := filepath.Join(a.root, "big_preview.go")
+	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+	b := d.Buffer
+	prefixEnd := 256 * 1024
+	a.highlight[d] = highlights{Version: b.Version, Spans: []tokenSpan{{Start: 0, End: 4, Style: a.base}}, Start: 0, End: prefixEnd, Ranges: []syntax.ByteRange{{Start: 0, End: prefixEnd}}}
+	m := a.openModal(true)
+	if m.Preview == nil {
+		t.Skip("picker preview unavailable")
+	}
+	m.Preview.Enabled = true
+	m.Visible = []item{{Label: "big_preview.go", Path: path}}
+	m.Selected = 0
+	a.syncPickerPreview(m)
+	if data := m.Preview.Data; data != nil && len(data.Spans) == 1 && data.Spans[0].Start == 0 && data.Spans[0].End == 4 {
+		t.Fatal("picker preview reused editor highlight covering only the preview prefix")
+	}
+}
+
 func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
 	a, _ := testApp(t)
 	path := filepath.Join(a.root, "preview.go")

@@ -353,9 +353,23 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 	// Use the views actually rendered in the latest draw. Layout alone is not
 	// enough: Git compare covers editor panes that keep their rectangles, and
 	// tiny windows or collapsed splits draw nothing.
-	for _, rec := range a.highlightViews {
-		if rec.doc == d && rec.buffer == b && rec.frame == a.highlightDrawFrame {
+	for v, rec := range a.highlightViews {
+		if rec.doc != d || rec.buffer != b || rec.frame != a.highlightDrawFrame {
+			continue
+		}
+		if rec.version == b.Version {
 			includeSegments(rec.segments, rec.height)
+			continue
+		}
+		// The document changed since the draw, so the snapshot's folds and
+		// wrapping describe the old text. The view is still on screen;
+		// recompute its rows from the current state.
+		for _, p := range a.visiblePanes() {
+			if p.Kind == paneEditor && p.ActiveDoc == d && p.activeView() == v {
+				segs, height := a.paneVisibleLineSegments(p, v, b)
+				includeSegments(segs, height)
+				break
+			}
 		}
 	}
 	// A document shown in no visible pane (background tab, a split collapsed
