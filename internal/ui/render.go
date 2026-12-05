@@ -769,7 +769,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 	if len(rows) > 0 {
 		first := b.LineStart(rows[0].LogicalRow)
 		last := b.LineEnd(rows[len(rows)-1].LogicalRow)
-		a.ensureHighlightViewport(v.Doc, first, lineByteEnd(b, rows[len(rows)-1].LogicalRow))
+		a.ensureHighlightViewportRanges(v.Doc, displayRowsByteRanges(b, rows))
 		for _, sel := range v.Selections {
 			if lo, hi := sel.Range(); hi >= first && lo <= last {
 				visible = append(visible, sel)

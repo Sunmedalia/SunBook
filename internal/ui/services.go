@@ -153,7 +153,7 @@ func (a *App) runHighlight(d *editor.Document) {
 		st.needsFull = false
 		st.path = path
 		st.buffer = buf
-		rangeStart, rangeEnd := a.highlightViewportRange(d)
+		ranges := a.highlightViewportRanges(d)
 		// Transfer exclusive tree ownership to the worker while highlightRunning[d] is true.
 		treeDoc := st.doc
 		st.doc = nil
@@ -183,7 +183,9 @@ func (a *App) runHighlight(d *editor.Document) {
 			}
 			var rawSpans []syntax.Span
 			if doc != nil {
-				rawSpans = doc.HighlightRange(rangeStart, rangeEnd)
+				for _, r := range ranges {
+					rawSpans = append(rawSpans, doc.HighlightRange(r.Start, r.End)...)
+				}
 				if !queryOnly {
 					folds = doc.FoldRanges()
 					symbols = doc.CompletionSymbols()
@@ -217,11 +219,13 @@ func (a *App) runHighlight(d *editor.Document) {
 					a.highlightDue[d] = time.Now()
 					return
 				}
+				rangeStart, rangeEnd := byteRangesBounds(ranges)
 				a.highlight[d] = highlights{
 					Version: version,
 					Spans:   spans,
 					Start:   rangeStart,
 					End:     rangeEnd,
+					Ranges:  ranges,
 				}
 				if doc != nil && a.highlightViewportNeedsRequery(d) {
 					a.highlightDue[d] = time.Now()
@@ -249,11 +253,16 @@ func (a *App) runHighlight(d *editor.Document) {
 			if d.Buffer != buf || d.Buffer.Version != version || d.Path != path {
 				return
 			}
+			var fullRanges []syntax.ByteRange
+			if len(s) > 0 {
+				fullRanges = []syntax.ByteRange{{Start: 0, End: len(s)}}
+			}
 			a.highlight[d] = highlights{
 				Version: version,
 				Spans:   spans,
 				Start:   0,
 				End:     len(s),
+				Ranges:  fullRanges,
 			}
 		})
 	}()

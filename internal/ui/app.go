@@ -107,6 +107,7 @@ type highlights struct {
 	Spans   []tokenSpan
 	Start   int
 	End     int
+	Ranges  []syntax.ByteRange
 }
 type docSyntaxState struct {
 	doc          *syntax.Document
@@ -852,13 +853,14 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
 	if hl := a.highlight[d]; hl.Version == d.Buffer.Version-1 && len(d.Buffer.LastEdits) > 0 {
-		start := max(0, min(mapOffset(hl.Start, d.Buffer.LastEdits), d.Buffer.Len()))
-		end := max(start, min(mapOffset(hl.End, d.Buffer.LastEdits), d.Buffer.Len()))
+		ranges := shiftByteRanges(hl.coveredRanges(), d.Buffer.LastEdits, d.Buffer.Len())
+		start, end := byteRangesBounds(ranges)
 		a.highlight[d] = highlights{
 			Version: d.Buffer.Version,
 			Spans:   shiftSpans(hl.Spans, d.Buffer.LastEdits),
 			Start:   start,
 			End:     end,
+			Ranges:  ranges,
 		}
 	}
 	if st := a.syntaxDocs[d]; st != nil {

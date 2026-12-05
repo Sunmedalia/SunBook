@@ -22,14 +22,34 @@ func makeLargeGoSource(lines int) string {
 	return sb.String()
 }
 
+func totalCoveredBytes(ranges []syntax.ByteRange) int {
+	total := 0
+	for _, r := range ranges {
+		total += r.End - r.Start
+	}
+	return total
+}
+
 func assertSpansWithinRange(t *testing.T, hl highlights) {
 	t.Helper()
 	if hl.Start < 0 || hl.End < hl.Start {
 		t.Fatalf("invalid highlight coverage [%d, %d)", hl.Start, hl.End)
 	}
+	ranges := hl.coveredRanges()
+	for i, r := range ranges {
+		if r.Start < 0 || r.End <= r.Start {
+			t.Fatalf("invalid range[%d]=%+v", i, r)
+		}
+		if i > 0 && r.Start <= ranges[i-1].End {
+			t.Fatalf("ranges not strictly disjoint/merged: %+v vs %+v", ranges[i-1], r)
+		}
+	}
+	if len(ranges) > 0 && (hl.Start != ranges[0].Start || hl.End != ranges[len(ranges)-1].End) {
+		t.Fatalf("highlight bounds [%d, %d) != ranges envelope [%d, %d)", hl.Start, hl.End, ranges[0].Start, ranges[len(ranges)-1].End)
+	}
 	for i, sp := range hl.Spans {
-		if sp.Start < hl.Start || sp.End > hl.End || sp.End <= sp.Start {
-			t.Fatalf("span[%d]=%+v outside coverage [%d, %d)", i, sp, hl.Start, hl.End)
+		if sp.End <= sp.Start || !byteRangesContain(ranges, sp.Start, sp.End) {
+			t.Fatalf("span[%d]=%+v outside covered ranges %+v", i, sp, ranges)
 		}
 		if i > 0 && sp.Start < hl.Spans[i-1].End {
 			t.Fatalf("overlapping/unsorted spans: %+v vs %+v", hl.Spans[i-1], sp)
@@ -295,41 +315,92 @@ func TestViewportHighlightSplitViewsUnion(t *testing.T) {
 	a, _ := testApp(t)
 	d := a.view().Doc
 	d.Path = filepath.Join(a.root, "split.go")
-	insertSource(a, makeLargeGoSource(4000))
+	insertSource(a, makeLargeGoSource(20000))
 
 	a.splitEditor()
 	panes := a.editorPanes()
 	if len(panes) != 2 {
 		t.Fatalf("expected 2 editor panes after split, got %d", len(panes))
 	}
+	b := d.Buffer
+	bottomRow := b.LineCount() - 30
 	panes[0].activeView().Top = 0
-	panes[1].activeView().Top = 3000
+	panes[1].activeView().Top = bottomRow
 	a.draw()
 
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
+	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
 
-	b := d.Buffer
 	hl := a.highlight[d]
 	assertSpansWithinRange(t, hl)
-	if hl.Start != 0 || hl.End < b.LineEnd(3000) {
-		t.Fatalf("split union coverage [%d, %d) failed to cover both viewports (row 3000 end=%d)", hl.Start, hl.End, b.LineEnd(3000))
+	if len(hl.Ranges) != 2 {
+		t.Fatalf("expected 2 disjoint ranges for split panes at file ends, got %d: %+v", len(hl.Ranges), hl.Ranges)
 	}
-	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(0)) || !hasSpanCoveringOffset(hl.Spans, b.LineStart(3000)) {
+	covered := totalCoveredBytes(hl.Ranges)
+	if covered >= b.Len()/5 {
+		t.Fatalf("split ends queried too much of file: covered=%d bytes, total=%d bytes (want < 20%%)", covered, b.Len())
+	}
+	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(0)) || !hasSpanCoveringOffset(hl.Spans, b.LineStart(bottomRow)) {
 		t.Fatal("expected spans covering both split pane viewports")
+	}
+	midOff := b.LineStart(10000)
+	if byteRangesContain(hl.Ranges, midOff, b.LineEnd(10000)) || hasSpanCoveringOffset(hl.Spans, midOff) {
+		t.Fatalf("middle row 10000 should not be queried or highlighted between split ends: ranges=%+v", hl.Ranges)
+	}
+
+	// Re-drawing without scrolling must not schedule a redundant requery.
+	a.draw()
+	if !a.highlightDue[d].IsZero() {
+		t.Fatal("draw scheduled redundant requery when both split viewports were already covered")
+	}
+
+	// Editing at the top must shift every disjoint coverage interval cleanly.
+	st := a.syntaxDocs[d]
+	origDoc := st.doc
+	if !a.apply([]text.Edit{{Start: 0, End: 0, Text: "// top\n"}}) {
+		t.Fatal("apply edit failed")
+	}
+	shifted := a.highlight[d]
+	if len(shifted.Ranges) != 2 {
+		t.Fatalf("expected 2 shifted ranges after edit, got %+v", shifted.Ranges)
+	}
+	if shifted.Ranges[0].Start != len("// top\n") || shifted.Ranges[1].Start != hl.Ranges[1].Start+len("// top\n") {
+		t.Fatalf("unexpected shifted ranges: got %+v from %+v", shifted.Ranges, hl.Ranges)
+	}
+
+	// Flush incremental edit, then scroll pane 1 into the unqueried middle:
+	// must trigger a query-only refresh without reparsing.
+	a.highlightDue[d] = time.Time{}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool { return !a.highlightRunning[d] && st.parseCount == 2 })
+	panes[1].activeView().Top = 10000
+	a.draw()
+	if a.highlightDue[d].IsZero() {
+		t.Fatal("scrolling second split into uncovered middle did not schedule range requery")
+	}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool {
+		return byteRangesContain(a.highlight[d].coveredRanges(), b.LineStart(10000), b.LineEnd(10000))
+	})
+	if st.doc != origDoc || st.parseCount != 2 {
+		t.Fatalf("split scroll requery reparsed document: sameDoc=%v parseCount=%d", st.doc == origDoc, st.parseCount)
+	}
+	if !hasSpanCoveringOffset(a.highlight[d].Spans, b.LineStart(10000)) {
+		t.Fatal("expected highlight span at newly scrolled middle row 10000")
 	}
 }
 
 func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
-	// Folded Tree-sitter view must include lines made visible after a large collapsed fold.
+	// Large collapsed fold must exclude its hidden interior from HighlightRange queries
+	// while still highlighting visible lines both before and after the fold.
 	a, _ := testApp(t)
 	d := a.view().Doc
 	d.Path = filepath.Join(a.root, "folded.go")
-	insertSource(a, makeLargeGoSource(3000))
-	if !a.view().Folds.Fold(10, 2500) {
-		t.Fatal("Fold(10, 2500) failed")
+	insertSource(a, makeLargeGoSource(20000))
+	if !a.view().Folds.Fold(10, 15000) {
+		t.Fatal("Fold(10, 15000) failed")
 	}
 	a.draw()
 
@@ -341,11 +412,59 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 	b := d.Buffer
 	hl := a.highlight[d]
 	assertSpansWithinRange(t, hl)
-	if hl.End < b.LineEnd(2505) {
-		t.Fatalf("folded viewport coverage [%d, %d) missed visible post-fold row 2505 (end=%d)", hl.Start, hl.End, b.LineEnd(2505))
+	if len(hl.Ranges) != 2 {
+		t.Fatalf("expected 2 disjoint ranges around large fold, got %d: %+v", len(hl.Ranges), hl.Ranges)
 	}
-	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(2505)) {
-		t.Fatal("expected highlight span on visible post-fold row 2505")
+	if covered := totalCoveredBytes(hl.Ranges); covered >= b.Len()/5 {
+		t.Fatalf("large fold queried too much of file: covered=%d bytes, total=%d bytes (want < 20%%)", covered, b.Len())
+	}
+	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(0)) {
+		t.Fatal("expected highlight span before large fold at row 0")
+	}
+	if !hasSpanCoveringOffset(hl.Spans, b.LineStart(15005)) {
+		t.Fatal("expected highlight span on visible post-fold row 15005")
+	}
+	hiddenMid := b.LineStart(7500)
+	if byteRangesContain(hl.Ranges, hiddenMid, b.LineEnd(7500)) || hasSpanCoveringOffset(hl.Spans, hiddenMid) {
+		t.Fatalf("hidden fold interior row 7500 should not be queried or highlighted: ranges=%+v", hl.Ranges)
+	}
+
+	// Re-drawing the folded view must NOT schedule a redundant requery loop.
+	a.draw()
+	if !a.highlightDue[d].IsZero() {
+		t.Fatal("folded draw scheduled redundant requery despite all visible segments being covered")
+	}
+
+	// Unfolding and scrolling into the previously hidden middle triggers a query-only refresh.
+	st := a.syntaxDocs[d]
+	origDoc := st.doc
+	if !a.view().Folds.UnfoldAt(10) {
+		t.Fatal("UnfoldAt(10) failed")
+	}
+	a.view().Top = 7500
+	a.draw()
+	if a.highlightDue[d].IsZero() {
+		t.Fatal("unfolding and scrolling into previously hidden interior did not schedule requery")
+	}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool {
+		return byteRangesContain(a.highlight[d].coveredRanges(), b.LineStart(7500), b.LineEnd(7500))
+	})
+	if st.doc != origDoc || st.parseCount != 1 {
+		t.Fatalf("post-unfold scroll reparsed document: sameDoc=%v parseCount=%d", st.doc == origDoc, st.parseCount)
+	}
+	if !hasSpanCoveringOffset(a.highlight[d].Spans, b.LineStart(7500)) {
+		t.Fatal("expected highlight span at unfolded row 7500")
+	}
+
+	// Fold extending to EOF must not include hidden tail lines.
+	a.view().Top = 0
+	if !a.view().Folds.Fold(10, b.LineCount()-1) {
+		t.Fatal("Fold(10, EOF) failed")
+	}
+	segs := visibleLogicalLineSegments(b, a.view(), 30)
+	if len(segs) != 1 || segs[0] != (lineRange{start: 0, end: 10}) {
+		t.Fatalf("visibleLogicalLineSegments with fold-to-EOF = %+v, want [{0 10}]", segs)
 	}
 
 	// Non-Tree-sitter (Chroma) files keep full-document highlighting with 0..len coverage.
@@ -366,8 +485,8 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 	waitUpdates(t, a2, func() bool { return a2.highlight[d2].Version == d2.Buffer.Version })
 
 	hl2 := a2.highlight[d2]
-	if hl2.Start != 0 || hl2.End != d2.Buffer.Len() {
-		t.Fatalf("Chroma highlight coverage = [%d, %d), want [0, %d)", hl2.Start, hl2.End, d2.Buffer.Len())
+	if hl2.Start != 0 || hl2.End != d2.Buffer.Len() || len(hl2.Ranges) != 1 || hl2.Ranges[0] != (syntax.ByteRange{Start: 0, End: d2.Buffer.Len()}) {
+		t.Fatalf("Chroma highlight coverage = [%d, %d) ranges=%+v, want [0, %d)", hl2.Start, hl2.End, hl2.Ranges, d2.Buffer.Len())
 	}
 	if len(hl2.Spans) == 0 {
 		t.Fatal("expected non-empty Chroma spans")
