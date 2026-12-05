@@ -480,7 +480,9 @@ func (a *App) scheduleFollowupGutterDiff(d *editor.Document, st *gitGutterDoc) {
 	if a.gitUX == nil || st == nil || d == nil || d.Buffer == nil {
 		return
 	}
-	if !st.baseLoaded || !st.tracked || st.loading || st.loadedBaseGen != st.baseGen {
+	// After an in-place rename the next ensureGitGutter rebuilds this state for
+	// the new path; a diff against the old base would be discarded anyway.
+	if !st.baseLoaded || !st.tracked || st.loading || st.loadedBaseGen != st.baseGen || !a.gutterPathCurrent(d, st) {
 		st.rerunImmediate = false
 		return
 	}
