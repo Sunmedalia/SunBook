@@ -266,11 +266,14 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		if !st.computing {
 			t.Fatal("expected first navigateGitChange to launch in-flight diff")
 		}
+		if a.message != "Computing Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Computing Git changes… try again in a moment")
+		}
 		cb1 := nextUpdate(t, a)
 		assertNoPendingUpdates(t, a)
 
 		// Alternate edits and navigations many times while cb1 is still in-flight:
-		// no additional goroutines may be spawned, and only the latest request is retained.
+		// no additional goroutines may be spawned.
 		for i := 0; i < 8; i++ {
 			targetRow := 1 + (i % 6)
 			lines := strings.Split(strings.TrimSuffix(bigBase, "\n"), "\n")
@@ -291,11 +294,8 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
 		assertNoPendingUpdates(t, a)
-		if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.version != vFinal {
-			t.Fatalf("expected pendingNav for latest version %d, got %+v", vFinal, a.gitUX.pendingNav)
-		}
 
-		// Deliver stale cb1: must discard v1, NOT jump, and immediately launch the single coalesced rerun for vFinal.
+		// Deliver stale cb1: must discard v1, keep cursor at row 0, and immediately launch the single coalesced rerun for vFinal.
 		cb1()
 		if st.diffVersion == v1 {
 			t.Fatalf("stale v1 diff was committed: diffVersion=%d", st.diffVersion)
@@ -306,11 +306,8 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		if !st.computing || st.computingVersion != vFinal {
 			t.Fatalf("expected immediate coalesced rerun for vFinal=%d, got computing=%v computingVersion=%d", vFinal, st.computing, st.computingVersion)
 		}
-		if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.version != vFinal {
-			t.Fatalf("latest pendingNav lost after cb1: %+v", a.gitUX.pendingNav)
-		}
 
-		// Deliver the single coalesced rerun: must commit vFinal and jump to row 8.
+		// Deliver the single coalesced rerun: commits vFinal without jumping; subsequent navigateGitChange jumps immediately.
 		waitGutterDiffSettled(t, a, doc)
 		assertNoPendingUpdates(t, a)
 		if st.computing || !st.isDiffCurrent(doc) || st.diffVersion != vFinal {
@@ -319,11 +316,51 @@ func TestGitGutterContinuousEditsDiscardStaleResults(t *testing.T) {
 		if st.diff.LineKind(2) != gitservice.GutterNone || st.diff.LineKind(8) != gitservice.GutterModified {
 			t.Fatalf("unexpected final diff: %+v", st.diff)
 		}
-		if row, _ := doc.Buffer.Position(a.view().Head()); row != 8 {
-			t.Fatalf("coalesced navigateGitChange landed on row %d, want 8", row)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("background diff completion unexpectedly moved cursor to row %d", row)
 		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected pendingNav cleared after jump, got %+v", a.gitUX.pendingNav)
+		a.navigateGitChange(1)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 8 {
+			t.Fatalf("follow-up navigateGitChange landed on row %d, want 8", row)
+		}
+	})
+
+	t.Run("closed_document_discards_diff_callback", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		path := setupCommittedGutterFile(t, a, "closed_discard.txt", base)
+		refreshGitAndWait(t, a)
+		if err := a.open(path); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		waitGutterDiffSettled(t, a, doc)
+
+		edited := "line 0 edited\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
+		due, ok := a.gitUX.gutterDue[doc]
+		if !ok {
+			t.Fatal("expected debounce deadline")
+		}
+		a.runScheduledGitUX(due)
+		cb := nextUpdate(t, a)
+
+		// Close document (discarding unsaved changes) before diff callback runs.
+		a.closeDocument(doc)
+		if a.modal != nil {
+			for _, it := range a.modal.Items {
+				if it.Label == "Discard" && it.Action != nil {
+					a.modal = nil
+					it.Action()
+					break
+				}
+			}
+		}
+		if a.hasOpenDoc(doc) {
+			t.Fatal("expected document to be closed before callback runs")
+		}
+		cb()
+		if a.gitUX.gutterDocs[doc] != nil {
+			t.Fatal("closed document re-entered gutterDocs")
 		}
 	})
 }
@@ -356,7 +393,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected settled B1 diff on row 2, got diffVersion=%d diff=%+v", st.diffVersion, st.diff)
 		}
 
-		// Start an in-flight old-base diff (with an old-base pendingNav) and hold its callback.
+		// Start an in-flight old-base diff and hold its callback.
 		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: bufContent}})
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
@@ -389,30 +426,24 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatal("timed out waiting for B2 GitReadBaseContent to start")
 		}
 
-		// Starting base refresh must invalidate old pendingNav and mark loading, while keeping last diff for rendering.
+		// Starting base refresh marks loading with newer baseGen while keeping last diff for rendering.
 		if !st.loading || st.loadedBaseGen == st.baseGen {
 			t.Fatalf("expected loading with newer baseGen: loading=%v loadedBaseGen=%d baseGen=%d", st.loading, st.loadedBaseGen, st.baseGen)
-		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected old-base pendingNav invalidated on base refresh, got %+v", a.gitUX.pendingNav)
 		}
 		if rendered := a.editorGitGutter(doc); rendered.LineKind(2) != gitservice.GutterModified {
 			t.Fatalf("expected render to keep last completed markers during base refresh, got %+v", rendered)
 		}
 
-		// Request navigation during base refresh: must wait for new base B2 rather than jumping to stale B1 row 2.
+		// Request navigation during base refresh: must NOT jump to stale B1 row 2 and must prompt to retry.
 		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("navigateGitChange jumped to stale B1 row %d during base refresh", row)
 		}
-		if a.message != "Computing Git changes…" {
-			t.Fatalf("message = %q, want Computing Git changes…", a.message)
-		}
-		if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.baseGen != st.baseGen {
-			t.Fatalf("expected pendingNav bound to new baseGen %d, got %+v", st.baseGen, a.gitUX.pendingNav)
+		if a.message != "Loading Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Loading Git changes… try again in a moment")
 		}
 
-		// Deliver stale old-base diff BEFORE B2 base loads: must be discarded and must not jump or clear new pendingNav.
+		// Deliver stale old-base diff BEFORE B2 base loads: must be discarded and must not move cursor.
 		cbOldDiff()
 		if st.computing {
 			t.Fatal("expected old-base in-flight slot released")
@@ -422,9 +453,6 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 		}
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("stale old-base diff unexpectedly moved cursor to row %d", row)
-		}
-		if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.baseGen != st.baseGen {
-			t.Fatalf("new-base pendingNav was unexpectedly lost after old-base diff callback: %+v", a.gitUX.pendingNav)
 		}
 		assertNoPendingUpdates(t, a)
 
@@ -437,7 +465,7 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected B2 base load to start diff immediately: computing=%v", st.computing)
 		}
 
-		// Wait for B2 diff callback: commits B2 diff (row 7 modified, row 2 clean) and jumps to row 7.
+		// Wait for B2 diff callback: commits B2 diff (row 7 modified, row 2 clean) without jumping.
 		waitGutterDiffSettled(t, a, doc)
 		if !st.isDiffCurrent(doc) || st.diffBaseGen != st.baseGen {
 			t.Fatalf("B2 diff not committed: diffBaseGen=%d baseGen=%d", st.diffBaseGen, st.baseGen)
@@ -445,8 +473,13 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 		if st.diff.LineKind(2) != gitservice.GutterNone || st.diff.LineKind(7) != gitservice.GutterModified {
 			t.Fatalf("expected B2 diff on row 7 only, got %+v", st.diff)
 		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("B2 diff completion unexpectedly moved cursor to row %d", row)
+		}
+		// Subsequent navigateGitChange now jumps immediately to B2 row 7.
+		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 7 {
-			t.Fatalf("navigateGitChange landed on row %d, want new-base row 7", row)
+			t.Fatalf("follow-up navigateGitChange landed on row %d, want new-base row 7", row)
 		}
 	})
 
@@ -496,9 +529,11 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatal("timed out waiting for B2 GitReadBaseContent to start")
 		}
 
-		// Queue navigation for B2 while loading.
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
+		if a.message != "Loading Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Loading Git changes… try again in a moment")
+		}
 
 		// Release and deliver B2 base callback FIRST while cbOldDiff is still held (in-flight):
 		// must obey 1-in-flight bound (set rerunImmediate, spawn zero extra diff goroutines yet).
@@ -520,17 +555,21 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 			t.Fatalf("expected immediate B2 diff rerun: computing=%v computingBaseGen=%d want %d", st.computing, st.computingBaseGen, st.baseGen)
 		}
 
-		// Wait for B2 diff: commits B2 diff and jumps to row 7.
+		// Wait for B2 diff: commits B2 diff without moving cursor; follow-up navigateGitChange jumps to row 7.
 		waitGutterDiffSettled(t, a, doc)
 		if st.diff.LineKind(2) != gitservice.GutterNone || st.diff.LineKind(7) != gitservice.GutterModified {
 			t.Fatalf("expected B2 diff on row 7 only, got %+v", st.diff)
 		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("B2 diff completion unexpectedly moved cursor to row %d", row)
+		}
+		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 7 {
-			t.Fatalf("navigateGitChange landed on row %d, want new-base row 7", row)
+			t.Fatalf("follow-up navigateGitChange landed on row %d, want new-base row 7", row)
 		}
 	})
 
-	t.Run("fresh_buffer_nav_during_base_refresh_waits_for_new_base", func(t *testing.T) {
+	t.Run("fresh_buffer_nav_during_base_refresh_does_not_jump_to_stale_base", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "refresh3.txt", baseV1)
 		refreshGitAndWait(t, a)
@@ -584,14 +623,18 @@ func TestGitGutterBaseRefreshInvalidationAndCallbackOrder(t *testing.T) {
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("navigateGitChange jumped to stale B1 row %d despite active base refresh", row)
 		}
-		if a.message != "Computing Git changes…" {
-			t.Fatalf("message = %q, want Computing Git changes…", a.message)
+		if a.message != "Loading Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Loading Git changes… try again in a moment")
 		}
 
 		close(releaseBase)
 		waitGutterDiffSettled(t, a, doc)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("B2 diff completion unexpectedly moved cursor to row %d", row)
+		}
+		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 7 {
-			t.Fatalf("navigateGitChange landed on row %d, want B2 row 7", row)
+			t.Fatalf("follow-up navigateGitChange landed on row %d, want B2 row 7", row)
 		}
 	})
 }
@@ -654,7 +697,7 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 		},
 	}
 
-	// Recover git status: starts fresh base load on the rebuilt gitUXState; queue a pendingNav on v1.
+	// Recover git status: starts fresh base load on the rebuilt gitUXState.
 	a.git = savedGit
 	a.onGitStatusUpdated(false)
 	select {
@@ -665,11 +708,6 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	stNew := a.gitUX.gutterDocs[doc]
 	if stNew == nil || !stNew.loading {
 		t.Fatalf("expected fresh base load after recovery, got %+v", stNew)
-	}
-	a.view().Set(doc.Buffer.LineStart(0), false)
-	a.navigateGitChange(1)
-	if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.version != v1 {
-		t.Fatalf("expected pendingNav queued on rebuilt state for v1=%d, got %+v", v1, a.gitUX.pendingNav)
 	}
 
 	// Deliver pre-reset base callback while rebuilt base is loading: must be ignored.
@@ -690,7 +728,8 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	}
 
 	// Deliver pre-reset diff callback for the EXACT same (doc, buf, v1):
-	// must NOT commit diff, clear computing, or consume the rebuilt state's pendingNav.
+	// must NOT commit diff or clear computing on the rebuilt state.
+	a.view().Set(doc.Buffer.LineStart(0), false)
 	cbOldDiff()
 	if !stNew.computing {
 		t.Fatal("pre-reset diff callback cleared computing on rebuilt gitUXState")
@@ -698,14 +737,8 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	if stNew.diffVersion != -1 || len(stNew.diff.Hunks) != 0 {
 		t.Fatalf("pre-reset diff callback committed diff on rebuilt state: diffVersion=%d diff=%+v", stNew.diffVersion, stNew.diff)
 	}
-	if a.gitUX.pendingNav == nil || a.gitUX.pendingNav.version != v1 {
-		t.Fatalf("pre-reset diff callback consumed rebuilt pendingNav: %+v", a.gitUX.pendingNav)
-	}
-	if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
-		t.Fatalf("pre-reset diff callback moved cursor to row %d", row)
-	}
 
-	// Deliver rebuilt diff callback: commits v1 diff and jumps to row 4.
+	// Deliver rebuilt diff callback: commits v1 diff cleanly without moving cursor; navigateGitChange then jumps to row 4.
 	cbNewDiff()
 	if stNew.computing || !stNew.isDiffCurrent(doc) || stNew.diffVersion != v1 {
 		t.Fatalf("rebuilt diff did not complete cleanly: computing=%v diffVersion=%d want %d", stNew.computing, stNew.diffVersion, v1)
@@ -713,6 +746,10 @@ func TestGitGutterResetRejectsPreResetCallbacks(t *testing.T) {
 	if stNew.diff.LineKind(4) != gitservice.GutterModified {
 		t.Fatalf("unexpected rebuilt diff: %+v", stNew.diff)
 	}
+	if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+		t.Fatalf("rebuilt diff completion unexpectedly moved cursor to row %d", row)
+	}
+	a.navigateGitChange(1)
 	if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
 		t.Fatalf("rebuilt navigateGitChange landed on row %d, want 4", row)
 	}
@@ -830,21 +867,21 @@ func TestGitGutterBaseReadFailureBackoffAndRecovery(t *testing.T) {
 			t.Fatalf("calls = %d, want 1", readCalls.Load())
 		}
 
-		// Explicit navigation retries even inside backoff; if retry also fails, it notifies failure rather than stalling.
+		// Explicit navigation retries even inside backoff and prompts to try again without moving cursor.
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
 		if !st.loading {
 			t.Fatal("expected navigateGitChange to retry failed base fetch")
 		}
-		waitUpdates(t, a, func() bool { return !st.loading })
+		if a.message != "Loading Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Loading Git changes… try again in a moment")
+		}
+		waitUpdates(t, a, func() bool { return !st.loading && !st.baseRetryAt.IsZero() })
 		if readCalls.Load() != 2 {
 			t.Fatalf("calls = %d, want 2", readCalls.Load())
 		}
-		if a.message != "Unable to load Git changes" {
-			t.Fatalf("message = %q, want %q", a.message, "Unable to load Git changes")
-		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected pendingNav cleared on retry failure, got %+v", a.gitUX.pendingNav)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("failed retry moved cursor to row %d", row)
 		}
 
 		// Render during backoff still does not trigger another fetch.
@@ -854,7 +891,8 @@ func TestGitGutterBaseReadFailureBackoffAndRecovery(t *testing.T) {
 		}
 
 		// Now transient failure clears under the EXACT same HEAD and indexStatus:
-		// explicit navigation retries immediately, loads base, computes diff, and jumps to row 4.
+		// explicit navigation retries immediately, loads base and computes diff without jumping;
+		// calling navigateGitChange again then jumps immediately to row 4.
 		failReads.Store(false)
 		a.navigateGitChange(1)
 		if !st.loading {
@@ -864,6 +902,10 @@ func TestGitGutterBaseReadFailureBackoffAndRecovery(t *testing.T) {
 		if readCalls.Load() != 3 || !st.baseRetryAt.IsZero() {
 			t.Fatalf("unexpected recovery state: calls=%d baseRetryAt=%v", readCalls.Load(), st.baseRetryAt)
 		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("recovery completion unexpectedly moved cursor to row %d", row)
+		}
+		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
 			t.Fatalf("navigateGitChange after recovery landed on row %d, want 4", row)
 		}
@@ -918,19 +960,27 @@ func TestGitGutterBaseReadFailureBackoffAndRecovery(t *testing.T) {
 			t.Fatalf("calls = %d, want 1", readCalls.Load())
 		}
 
-		// Recovery under the same HEAD via explicit navigation must jump to B2 row 6 (not stale B1 row 4).
+		// Recovery under the same HEAD via explicit navigation retries B2 without jumping to stale B1 row 4;
+		// once B2 diff settles, calling navigateGitChange again jumps to B2 row 6.
 		failReads.Store(false)
 		a.view().Set(doc.Buffer.LineStart(0), false)
 		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("navigateGitChange jumped to stale B1 row %d before B2 retry completed", row)
 		}
+		if a.message != "Loading Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Loading Git changes… try again in a moment")
+		}
 		waitGutterDiffSettled(t, a, doc)
 		if readCalls.Load() != 2 || st.diff.LineKind(4) != gitservice.GutterNone || st.diff.LineKind(6) != gitservice.GutterModified {
 			t.Fatalf("unexpected B2 recovery diff: calls=%d diff=%+v", readCalls.Load(), st.diff)
 		}
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("B2 recovery completion unexpectedly moved cursor to row %d", row)
+		}
+		a.navigateGitChange(1)
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 6 {
-			t.Fatalf("navigateGitChange landed on row %d, want B2 row 6", row)
+			t.Fatalf("follow-up navigateGitChange landed on row %d, want B2 row 6", row)
 		}
 	})
 }
@@ -939,7 +989,7 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\nrow 9\n"
 	editedTwoHunks := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\nrow 6\nrow 7\nrow 8 changed\nrow 9\n"
 
-	t.Run("stale_diff_jumps_async_and_fresh_diff_jumps_immediately", func(t *testing.T) {
+	t.Run("stale_diff_computes_async_without_jumping_and_fresh_diff_jumps_immediately", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "nav.txt", base)
 		refreshGitAndWait(t, a)
@@ -952,88 +1002,43 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: editedTwoHunks}})
 		a.view().Set(doc.Buffer.LineStart(0), false)
 
-		// Diff is stale: navigateGitChange starts async diff and notifies immediately without jumping yet.
+		// Diff is stale: navigateGitChange starts async diff and prompts to try again without jumping.
 		a.execute("git.nextChange")
 		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
 			t.Fatalf("navigateGitChange jumped synchronously on stale diff to row %d, want 0", row)
 		}
-		if a.message != "Computing Git changes…" {
-			t.Fatalf("message = %q, want %q", a.message, "Computing Git changes…")
+		if a.message != "Computing Git changes… try again in a moment" {
+			t.Fatalf("message = %q, want %q", a.message, "Computing Git changes… try again in a moment")
 		}
-		if !st.computing || a.gitUX.pendingNav == nil {
-			t.Fatalf("expected async compute + pendingNav, got computing=%v pendingNav=%+v", st.computing, a.gitUX.pendingNav)
+		if !st.computing {
+			t.Fatal("expected stale navigateGitChange to launch async diff")
 		}
 
-		// Once background diff completes, pending navigation executes automatically.
+		// Background diff completion updates state but does NOT move the cursor.
 		waitGutterDiffSettled(t, a, doc)
-		if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
-			t.Fatalf("async navigateGitChange landed on row %d, want 4", row)
-		}
-		if !strings.Contains(a.message, "Git change 1/2") {
-			t.Fatalf("unexpected jump notification: %q", a.message)
-		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected pendingNav cleared after jump, got %+v", a.gitUX.pendingNav)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
+			t.Fatalf("background diff completion unexpectedly moved cursor to row %d, want 0", row)
 		}
 
-		// Now diff is up to date: navigateGitChange jumps immediately without spawning a new diff.
+		// Now diff is current: calling navigateGitChange jumps immediately without spawning a new diff.
 		seqBefore := st.diffSeq
 		a.execute("git.nextChange")
-		if row, _ := doc.Buffer.Position(a.view().Head()); row != 8 {
-			t.Fatalf("fresh navigateGitChange landed on row %d, want 8", row)
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 4 {
+			t.Fatalf("first fresh navigateGitChange landed on row %d, want 4", row)
 		}
 		if st.diffSeq != seqBefore || st.computing {
 			t.Fatalf("fresh navigateGitChange unexpectedly spawned async diff: seq %d->%d computing=%v", seqBefore, st.diffSeq, st.computing)
 		}
+		if !strings.Contains(a.message, "Git change 1/2") {
+			t.Fatalf("unexpected jump notification: %q", a.message)
+		}
+
+		a.execute("git.nextChange")
+		if row, _ := doc.Buffer.Position(a.view().Head()); row != 8 {
+			t.Fatalf("second fresh navigateGitChange landed on row %d, want 8", row)
+		}
 		if !strings.Contains(a.message, "Git change 2/2") {
 			t.Fatalf("unexpected second jump notification: %q", a.message)
-		}
-	})
-
-	t.Run("document_closed_while_computing_does_not_jump", func(t *testing.T) {
-		a := gitTestWorkspace(t)
-		path := setupCommittedGutterFile(t, a, "close.txt", base)
-		refreshGitAndWait(t, a)
-		if err := a.open(path); err != nil {
-			t.Fatal(err)
-		}
-		doc := a.view().Doc
-		viewClosed := a.view()
-		waitGutterDiffSettled(t, a, doc)
-
-		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: editedTwoHunks}})
-		viewClosed.Set(doc.Buffer.LineStart(0), false)
-
-		a.navigateGitChange(1)
-		if a.message != "Computing Git changes…" {
-			t.Fatalf("message = %q, want Computing Git changes…", a.message)
-		}
-		cb := nextUpdate(t, a)
-
-		// Close document (discarding unsaved changes) before async diff callback runs.
-		a.closeDocument(doc)
-		if a.modal != nil {
-			for _, it := range a.modal.Items {
-				if it.Label == "Discard" && it.Action != nil {
-					a.modal = nil
-					it.Action()
-					break
-				}
-			}
-		}
-		if a.hasOpenDoc(doc) {
-			t.Fatal("expected document to be closed before callback runs")
-		}
-		cb()
-
-		if a.gitUX.gutterDocs[doc] != nil {
-			t.Fatal("closed document re-entered gutterDocs")
-		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected pendingNav cleared on close, got %+v", a.gitUX.pendingNav)
-		}
-		if row, _ := doc.Buffer.Position(viewClosed.Head()); row != 0 {
-			t.Fatalf("closed document view unexpectedly jumped to row %d", row)
 		}
 	})
 
@@ -1085,83 +1090,6 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("switched_active_pane_while_computing_does_not_jump", func(t *testing.T) {
-		a := gitTestWorkspace(t)
-		path := setupCommittedGutterFile(t, a, "split.txt", base)
-		refreshGitAndWait(t, a)
-		if err := a.open(path); err != nil {
-			t.Fatal(err)
-		}
-		doc := a.view().Doc
-		waitGutterDiffSettled(t, a, doc)
-
-		a.splitEditor()
-		panes := a.editorPanes()
-		if len(panes) != 2 {
-			t.Fatalf("expected 2 editor panes, got %d", len(panes))
-		}
-		a.activateDocInPane(panes[0], doc)
-		view0 := a.view()
-
-		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: editedTwoHunks}})
-		view0.Set(doc.Buffer.LineStart(0), false)
-
-		a.navigateGitChange(1)
-		cb := nextUpdate(t, a)
-
-		// Switch active view to pane 1 (even viewing the same document, active view changed).
-		a.activateDocInPane(panes[1], doc)
-		view1 := a.view()
-		if view1 == view0 {
-			t.Fatal("expected distinct editor views across split panes")
-		}
-		view1.Set(doc.Buffer.LineStart(2), false)
-
-		cb()
-
-		if row, _ := doc.Buffer.Position(view0.Head()); row != 0 {
-			t.Fatalf("pane 0 view unexpectedly jumped to row %d", row)
-		}
-		if row, _ := doc.Buffer.Position(view1.Head()); row != 2 {
-			t.Fatalf("pane 1 view unexpectedly moved to row %d", row)
-		}
-	})
-
-	t.Run("edited_while_computing_discards_and_does_not_jump", func(t *testing.T) {
-		a := gitTestWorkspace(t)
-		path := setupCommittedGutterFile(t, a, "stale_nav.txt", base)
-		refreshGitAndWait(t, a)
-		if err := a.open(path); err != nil {
-			t.Fatal(err)
-		}
-		doc := a.view().Doc
-		st := waitGutterDiffSettled(t, a, doc)
-
-		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: editedTwoHunks}})
-		v1 := doc.Buffer.Version
-		a.view().Set(doc.Buffer.LineStart(0), false)
-
-		a.navigateGitChange(1)
-		cb1 := nextUpdate(t, a)
-
-		// Edit document again before cb1 runs and keep cursor at row 0.
-		v2Text := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8 only\nrow 9\n"
-		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: v2Text}})
-		a.view().Set(doc.Buffer.LineStart(0), false)
-
-		cb1()
-
-		if row, _ := doc.Buffer.Position(a.view().Head()); row != 0 {
-			t.Fatalf("stale nav result unexpectedly jumped to row %d", row)
-		}
-		if st.diffVersion == v1 {
-			t.Fatalf("stale v1 diff unexpectedly applied: diffVersion=%d", st.diffVersion)
-		}
-		if a.gitUX.pendingNav != nil {
-			t.Fatalf("expected pendingNav cleared on edit, got %+v", a.gitUX.pendingNav)
-		}
-	})
-
 	t.Run("oversized_file_clears_diff_without_computing", func(t *testing.T) {
 		a := gitTestWorkspace(t)
 		path := setupCommittedGutterFile(t, a, "huge.txt", base)
@@ -1201,40 +1129,123 @@ func TestNavigateGitChangeAsyncAndCancellation(t *testing.T) {
 		if a.message != "No Git changes in this file" {
 			t.Fatalf("message = %q, want %q", a.message, "No Git changes in this file")
 		}
-		if st.computing || a.gitUX.pendingNav != nil {
-			t.Fatalf("oversized navigateGitChange should not schedule async diff: computing=%v pendingNav=%+v", st.computing, a.gitUX.pendingNav)
+		if st.computing {
+			t.Fatal("oversized navigateGitChange should not schedule async diff")
 		}
 	})
 }
 
-func TestNavigateGitChangeDroppedAfterFocusLeavesEditor(t *testing.T) {
-	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
-	edited := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\n"
-	a := gitTestWorkspace(t)
-	path := setupCommittedGutterFile(t, a, "focus.txt", base)
-	refreshGitAndWait(t, a)
-	if err := a.open(path); err != nil {
-		t.Fatal(err)
-	}
-	doc := a.view().Doc
-	waitGutterDiffSettled(t, a, doc)
-	v := a.view()
-	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
-	v.Set(doc.Buffer.LineStart(0), false)
+func TestGitGutterRejectsResultsAfterRename(t *testing.T) {
+	t.Run("diff_callback_rejected_after_in_place_rename", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		oldPath := setupCommittedGutterFile(t, a, "old_name.txt", "a\nb\nc\n")
+		newPath := setupCommittedGutterFile(t, a, "new_name.txt", "x\ny\nz\n")
+		refreshGitAndWait(t, a)
 
-	a.navigateGitChange(1)
-	cb := nextUpdate(t, a)
-	// The user moves to the terminal or Problems panel; a.view() still
-	// returns the editor view, but the deferred jump must not act on it.
-	a.focus = "terminal"
-	cb()
+		if err := a.open(oldPath); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		stOld := waitGutterDiffSettled(t, a, doc)
+		v0 := stOld.diffVersion
 
-	if row, _ := doc.Buffer.Position(v.Head()); row != 0 {
-		t.Fatalf("deferred jump moved the editor cursor to row %d after focus left", row)
-	}
-	if a.focus != "terminal" {
-		t.Fatalf("deferred jump stole focus: %q", a.focus)
-	}
+		// Edit doc and launch background diff for old_name.txt, holding its callback.
+		a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: "a modified\nb\nc\n"}})
+		due, ok := a.gitUX.gutterDue[doc]
+		if !ok {
+			t.Fatal("expected debounce deadline")
+		}
+		a.runScheduledGitUX(due)
+		cbOldDiff := nextUpdate(t, a)
+		assertNoPendingUpdates(t, a)
+
+		// Simulate File: Rename… rewriting doc.Path in place to another path in the same repo.
+		doc.Path = newPath
+
+		// Delivering old path's diff callback must reject it without committing diffVersion/diff.
+		cbOldDiff()
+		if stOld.computing {
+			t.Fatal("expected computing cleared after rejected diff callback")
+		}
+		if stOld.diffVersion != v0 || len(stOld.diff.Hunks) != 0 {
+			t.Fatalf("renamed doc unexpectedly committed old-path diff: diffVersion=%d (want %d) diff=%+v", stOld.diffVersion, v0, stOld.diff)
+		}
+
+		// Subsequent ensureGitGutter detects the new path and starts a fresh base load for new_name.txt.
+		stNew := a.ensureGitGutter(doc)
+		if stNew == nil || stNew == stOld {
+			t.Fatalf("expected ensureGitGutter to allocate fresh state for renamed path, got %v", stNew)
+		}
+		if stNew.relPath != "new_name.txt" || !stNew.loading {
+			t.Fatalf("expected base load for new_name.txt, got relPath=%q loading=%v", stNew.relPath, stNew.loading)
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if stNew.relPath != "new_name.txt" || !stNew.baseLoaded || stNew.diff.LineKind(0) != gitservice.GutterModified || stNew.diff.LineKind(2) != gitservice.GutterModified {
+			t.Fatalf("expected diff against new_name.txt base, got relPath=%q diff=%+v", stNew.relPath, stNew.diff)
+		}
+	})
+
+	t.Run("base_callback_rejected_after_in_place_rename", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		oldPath := setupCommittedGutterFile(t, a, "old_base.txt", "a\nb\nc\n")
+		newPath := setupCommittedGutterFile(t, a, "new_base.txt", "x\ny\nz\n")
+		refreshGitAndWait(t, a)
+
+		baseEntered := make(chan struct{}, 1)
+		releaseBase := make(chan struct{})
+		realWS := a.workspace()
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				if relPath == "old_base.txt" {
+					select {
+					case baseEntered <- struct{}{}:
+					default:
+					}
+					<-releaseBase
+				}
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+
+		if err := a.open(oldPath); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		select {
+		case <-baseEntered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for old_base.txt GitReadBaseContent")
+		}
+		stOld := a.gitUX.gutterDocs[doc]
+		if stOld == nil || stOld.relPath != "old_base.txt" || !stOld.loading {
+			t.Fatalf("expected loading state for old_base.txt, got %+v", stOld)
+		}
+
+		// Release old_base.txt read and hold its callback before running it.
+		close(releaseBase)
+		cbOldBase := nextUpdate(t, a)
+		assertNoPendingUpdates(t, a)
+
+		// Rename doc.Path in place to new_base.txt before cbOldBase runs.
+		doc.Path = newPath
+
+		// Delivering old_base.txt callback must reject it without marking baseLoaded.
+		cbOldBase()
+		if stOld.baseLoaded || stOld.loadedBaseGen != 0 || len(stOld.baseLines) != 0 {
+			t.Fatalf("renamed doc unexpectedly committed old-path base: baseLoaded=%v loadedBaseGen=%d baseLines=%v", stOld.baseLoaded, stOld.loadedBaseGen, stOld.baseLines)
+		}
+
+		// ensureGitGutter now starts a fresh base load for new_base.txt and settles cleanly.
+		stNew := a.ensureGitGutter(doc)
+		if stNew == nil || stNew == stOld || stNew.relPath != "new_base.txt" || !stNew.loading {
+			t.Fatalf("expected fresh base load for new_base.txt, got %+v", stNew)
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if stNew.relPath != "new_base.txt" || !stNew.baseLoaded || stNew.diff.LineKind(0) != gitservice.GutterModified {
+			t.Fatalf("expected diff against new_base.txt base, got relPath=%q baseLoaded=%v diff=%+v", stNew.relPath, stNew.baseLoaded, stNew.diff)
+		}
+	})
 }
 
 func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {
@@ -1265,6 +1276,9 @@ func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {
 	}
 	doc := a.view().Doc
 	waitUpdates(t, a, func() bool {
+		if a.gitUX == nil {
+			return false
+		}
 		st := a.gitUX.gutterDocs[doc]
 		return st != nil && !st.loading && !st.baseRetryAt.IsZero()
 	})
@@ -1294,60 +1308,5 @@ func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {
 	}
 	if !st.baseLoaded || !st.baseRetryAt.IsZero() {
 		t.Fatalf("base not recovered: loaded=%v retryAt=%v", st.baseLoaded, st.baseRetryAt)
-	}
-}
-
-func TestNavigateGitChangeDroppedWhilePaletteOpen(t *testing.T) {
-	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
-	edited := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\n"
-	a := gitTestWorkspace(t)
-	path := setupCommittedGutterFile(t, a, "palette.txt", base)
-	refreshGitAndWait(t, a)
-	if err := a.open(path); err != nil {
-		t.Fatal(err)
-	}
-	doc := a.view().Doc
-	waitGutterDiffSettled(t, a, doc)
-	v := a.view()
-	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
-	v.Set(doc.Buffer.LineStart(0), false)
-
-	a.navigateGitChange(1)
-	cb := nextUpdate(t, a)
-	// The command palette takes the keyboard while focus and the active pane
-	// stay on the editor; the deferred jump must not move the cursor under it.
-	a.palette()
-	if a.modal == nil {
-		t.Fatal("palette did not open")
-	}
-	cb()
-	if row, _ := doc.Buffer.Position(v.Head()); row != 0 {
-		t.Fatalf("deferred jump moved the cursor to row %d under the palette", row)
-	}
-}
-
-func TestNavigateGitChangeDroppedWhenTerminalOverlayTakesKeyboard(t *testing.T) {
-	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
-	edited := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\n"
-	a := gitTestWorkspace(t)
-	path := setupCommittedGutterFile(t, a, "overlay.txt", base)
-	refreshGitAndWait(t, a)
-	if err := a.open(path); err != nil {
-		t.Fatal(err)
-	}
-	doc := a.view().Doc
-	waitGutterDiffSettled(t, a, doc)
-	v := a.view()
-	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
-	v.Set(doc.Buffer.LineStart(0), false)
-
-	a.navigateGitChange(1)
-	cb := nextUpdate(t, a)
-	// A terminal overlay opened since the request (focus, pane and modal
-	// unchanged) owns the keyboard, so the deferred jump must not run.
-	a.terminalMenu = &terminalMenu{}
-	cb()
-	if row, _ := doc.Buffer.Position(v.Head()); row != 0 {
-		t.Fatalf("deferred jump moved the cursor to row %d under a terminal overlay", row)
 	}
 }
