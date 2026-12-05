@@ -60,6 +60,9 @@ type pendingGitNav struct {
 	// a.view() still returns the last editor view then.
 	focus string
 	pane  int
+	// modal is the overlay open at start (normally nil); a palette or picker
+	// opened since then owns the keyboard, so the jump is dropped.
+	modal *modal
 }
 
 // pendingGitNavTarget reports whether a deferred Git navigation may still act
@@ -68,7 +71,7 @@ func (a *App) pendingGitNavTarget(nav *pendingGitNav, d *editor.Document) (*edit
 	if a.comparing() || nav.buf != d.Buffer || nav.version != d.Buffer.Version {
 		return nil, false
 	}
-	if a.focus != nav.focus || a.activePaneID != nav.pane {
+	if a.focus != nav.focus || a.activePaneID != nav.pane || a.modal != nav.modal {
 		return nil, false
 	}
 	v := a.view()
@@ -792,6 +795,7 @@ func (a *App) navigateGitChange(dir int) {
 			dir:     dir,
 			focus:   a.focus,
 			pane:    a.activePaneID,
+			modal:   a.modal,
 		}
 		if !st.baseLoaded {
 			a.notify("Loading Git changes…")
@@ -834,6 +838,7 @@ func (a *App) navigateGitChange(dir int) {
 		dir:     dir,
 		focus:   a.focus,
 		pane:    a.activePaneID,
+		modal:   a.modal,
 	}
 	a.notify("Computing Git changes…")
 }

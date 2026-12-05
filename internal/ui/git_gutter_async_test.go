@@ -1296,3 +1296,32 @@ func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {
 		t.Fatalf("base not recovered: loaded=%v retryAt=%v", st.baseLoaded, st.baseRetryAt)
 	}
 }
+
+func TestNavigateGitChangeDroppedWhilePaletteOpen(t *testing.T) {
+	base := "row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\n"
+	edited := "row 0\nrow 1\nrow 2\nrow 3\nrow 4 changed\nrow 5\n"
+	a := gitTestWorkspace(t)
+	path := setupCommittedGutterFile(t, a, "palette.txt", base)
+	refreshGitAndWait(t, a)
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+	waitGutterDiffSettled(t, a, doc)
+	v := a.view()
+	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
+	v.Set(doc.Buffer.LineStart(0), false)
+
+	a.navigateGitChange(1)
+	cb := nextUpdate(t, a)
+	// The command palette takes the keyboard while focus and the active pane
+	// stay on the editor; the deferred jump must not move the cursor under it.
+	a.palette()
+	if a.modal == nil {
+		t.Fatal("palette did not open")
+	}
+	cb()
+	if row, _ := doc.Buffer.Position(v.Head()); row != 0 {
+		t.Fatalf("deferred jump moved the cursor to row %d under the palette", row)
+	}
+}
