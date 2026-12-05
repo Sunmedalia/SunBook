@@ -803,9 +803,25 @@ func TestPickerPreviewDoesNotReuseHighlightCoveringOnlyPreviewPrefix(t *testing.
 	m.Visible = []item{{Label: "big_preview.go", Path: path}}
 	m.Selected = 0
 	a.syncPickerPreview(m)
-	if data := m.Preview.Data; data != nil && len(data.Spans) == 1 && data.Spans[0].Start == 0 && data.Spans[0].End == 4 {
-		t.Fatal("picker preview reused editor highlight covering only the preview prefix")
+	requirePreviewHighlightedIndependently(t, a, m, path, func(sp tokenSpan) bool { return sp.Start == 0 && sp.End == 4 })
+}
+
+// requirePreviewHighlightedIndependently checks that the picker built preview
+// data for path without reusing the sentinel editor span, and that the
+// fallback preview highlight actually produced spans.
+func requirePreviewHighlightedIndependently(t *testing.T, a *App, m *modal, path string, isSentinel func(tokenSpan) bool) {
+	t.Helper()
+	data := m.Preview.Data
+	if data == nil || data.Path != path || !data.FromDoc || len(data.Lines) == 0 {
+		t.Fatalf("picker preview did not build document data for %s: %+v", path, data)
 	}
+	if len(data.Spans) == 1 && isSentinel(data.Spans[0]) {
+		t.Fatal("picker preview reused a partial editor highlight")
+	}
+	waitUpdates(t, a, func() bool {
+		d := m.Preview.Data
+		return d != nil && d.Path == path && len(d.Spans) > 1
+	})
 }
 
 func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
@@ -830,7 +846,5 @@ func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
 	m.Visible = []item{{Label: "preview.go", Path: path}}
 	m.Selected = 0
 	a.syncPickerPreview(m)
-	if data := m.Preview.Data; data != nil && len(data.Spans) == 1 && data.Spans[0].Start == far {
-		t.Fatal("picker preview reused partial editor highlight that does not cover the preview")
-	}
+	requirePreviewHighlightedIndependently(t, a, m, path, func(sp tokenSpan) bool { return sp.Start == far && sp.End == far+4 })
 }
