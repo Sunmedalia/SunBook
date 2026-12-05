@@ -19,6 +19,7 @@ import (
 type spyListFilesBackend struct {
 	workspace.Backend
 	onListFiles func(ctx context.Context, root string) ([]string, error)
+	onReadTree  func(ctx context.Context, root string, expanded map[string]bool, limit int) ([]workspace.TreeEntry, bool, error)
 }
 
 func (s *spyListFilesBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
@@ -26,6 +27,18 @@ func (s *spyListFilesBackend) ListFiles(ctx context.Context, root string) ([]str
 		return s.onListFiles(ctx, root)
 	}
 	return s.Backend.ListFiles(ctx, root)
+}
+
+func (s *spyListFilesBackend) ReadTree(ctx context.Context, root string, expanded map[string]bool, limit int) ([]workspace.TreeEntry, bool, error) {
+	if s.onReadTree != nil {
+		return s.onReadTree(ctx, root, expanded, limit)
+	}
+	return s.Backend.ReadTree(ctx, root, expanded, limit)
+}
+
+func blockReadTreeUntilCancel(ctx context.Context, _ string, _ map[string]bool, _ int) ([]workspace.TreeEntry, bool, error) {
+	<-ctx.Done()
+	return nil, false, ctx.Err()
 }
 
 func waitQueuedUpdate(t *testing.T, a *App) {
@@ -240,7 +253,8 @@ func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
 
 		base := a.workspace()
 		a.ws = &spyListFilesBackend{
-			Backend: base,
+			Backend:    base,
+			onReadTree: blockReadTreeUntilCancel,
 			onListFiles: func(ctx context.Context, root string) ([]string, error) {
 				mu.Lock()
 				calls++
@@ -282,10 +296,9 @@ func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
 		case <-time.After(4 * time.Second):
 			t.Fatal("second refresh did not start")
 		}
-		// Drain the ReadTree update from call 2 before releasing ListFiles #2.
-		waitUpdates(t, a, func() bool { return len(a.treeAll) == 1 })
 
-		// Let call 2 finish and queue its UI callback while call 3 supersedes its seq.
+		// Let call 2 finish and queue its UI callback (ReadTree is isolated so the
+		// queued callback is guaranteed to be call 2's index update), then supersede its seq.
 		close(releaseSecond)
 		waitQueuedUpdate(t, a)
 		a.scanTree()
@@ -323,7 +336,8 @@ func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
 		releaseList := make(chan struct{})
 		base := a.workspace()
 		a.ws = &spyListFilesBackend{
-			Backend: base,
+			Backend:    base,
+			onReadTree: blockReadTreeUntilCancel,
 			onListFiles: func(ctx context.Context, root string) ([]string, error) {
 				close(listStarted)
 				<-releaseList
@@ -337,8 +351,6 @@ func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
 		case <-time.After(4 * time.Second):
 			t.Fatal("ListFiles did not start")
 		}
-		// Drain the ReadTree callback so the next queued update belongs to ListFiles.
-		waitUpdates(t, a, func() bool { return len(a.treeAll) == 1 })
 
 		// Simulate root change while keeping treeIndexSeq identical to exercise root guard directly.
 		newRoot := t.TempDir()
@@ -487,6 +499,142 @@ func TestScanTreeUnreadyIndexWithQuickOpen(t *testing.T) {
 		}
 		if a.modal.Open.Error != "" || len(a.modal.Visible) != 2 {
 			t.Fatalf("unexpected Quick Open state after restart: err=%q visible=%+v", a.modal.Open.Error, a.modal.Visible)
+		}
+	})
+}
+
+func TestScanTreeCoalescesPendingRefreshesAndCancelsBlockedPublish(t *testing.T) {
+	t.Run("bounds concurrency to one and coalesces queued refreshes to latest", func(t *testing.T) {
+		a, _ := testApp(t)
+		initial := filepath.Join(a.root, "initial.txt")
+		latest := filepath.Join(a.root, "latest.txt")
+		a.setTreeIndex(newFileIndex(a.root, []string{initial}))
+
+		var active atomic.Int32
+		var maxActive atomic.Int32
+		var calls atomic.Int32
+		firstStarted := make(chan struct{})
+		firstCanceled := make(chan struct{})
+		releaseFirst := make(chan struct{})
+
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend:    base,
+			onReadTree: blockReadTreeUntilCancel,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer active.Add(-1)
+
+				call := calls.Add(1)
+				if call == 1 {
+					close(firstStarted)
+					<-ctx.Done()
+					close(firstCanceled)
+					<-releaseFirst
+					return nil, ctx.Err()
+				}
+				return []string{latest}, nil
+			},
+		}
+
+		// First refresh starts and blocks; consecutive scanTree calls coalesce to the latest.
+		a.scanTree()
+		select {
+		case <-firstStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("first refresh did not start")
+		}
+		for range 5 {
+			a.scanTree()
+		}
+		select {
+		case <-firstCanceled:
+		case <-time.After(4 * time.Second):
+			t.Fatal("first refresh was not canceled")
+		}
+		// While the first worker call is still exiting, old index remains readable.
+		if !a.treeIndexReady || !reflect.DeepEqual(a.treeFiles.Paths, []string{initial}) {
+			t.Fatalf("stale index unavailable while coalesced refresh pending: ready=%v paths=%v", a.treeIndexReady, a.treeFiles.Paths)
+		}
+
+		close(releaseFirst)
+		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+		if maxActive.Load() != 1 {
+			t.Fatalf("expected bounded concurrency of 1, got maxActive=%d", maxActive.Load())
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 5 queued refreshes to coalesce into 1 follow-up ListFiles (total 2), got %d", calls.Load())
+		}
+		if !reflect.DeepEqual(a.treeFiles.Paths, []string{latest}) {
+			t.Fatalf("coalesced latest refresh not applied: got %v, want [%s]", a.treeFiles.Paths, latest)
+		}
+	})
+
+	t.Run("canceled refresh aborts blocked publish when updates channel is full", func(t *testing.T) {
+		a, _ := testApp(t)
+		initial := filepath.Join(a.root, "initial.txt")
+		stale := filepath.Join(a.root, "stale.txt")
+		fresh := filepath.Join(a.root, "fresh.txt")
+		a.setTreeIndex(newFileIndex(a.root, []string{initial}))
+
+		var calls atomic.Int32
+		firstReturned := make(chan struct{})
+		secondStarted := make(chan struct{})
+		releaseSecond := make(chan struct{})
+
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend:    base,
+			onReadTree: blockReadTreeUntilCancel,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				if calls.Add(1) == 1 {
+					defer close(firstReturned)
+					return []string{stale}, nil
+				}
+				close(secondStarted)
+				<-releaseSecond
+				return []string{fresh}, nil
+			},
+		}
+
+		// Fill a.updates completely so publishing the first result blocks.
+		filled := 0
+		for len(a.updates) < cap(a.updates) {
+			a.updates <- func() {}
+			filled++
+		}
+
+		a.scanTree()
+		select {
+		case <-firstReturned:
+		case <-time.After(4 * time.Second):
+			t.Fatal("first ListFiles did not finish")
+		}
+
+		// Supersede the first refresh while a.updates is still completely full.
+		// The single worker can only start the second refresh if the first aborts
+		// its blocked publish on cancellation.
+		a.scanTree()
+		select {
+		case <-secondStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("canceled refresh failed to abort blocked publish before starting next refresh")
+		}
+
+		// Drain the dummy fillers, release the second refresh, and confirm only fresh arrives.
+		for range filled {
+			(<-a.updates)()
+		}
+		close(releaseSecond)
+		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+		if !reflect.DeepEqual(a.treeFiles.Paths, []string{fresh}) {
+			t.Fatalf("unexpected final index after canceled publish: got %v, want [%s]", a.treeFiles.Paths, fresh)
 		}
 	})
 }

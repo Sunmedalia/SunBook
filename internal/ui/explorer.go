@@ -5,10 +5,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/search"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 // File indexing is lazy and independent of expanded directories. Filtering must
@@ -93,6 +95,25 @@ func (a *App) selectTree(index int) {
 		a.newFileDir = filepath.Dir(entry.Path)
 	}
 }
+
+type treeIndexRequest struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	seq    int
+	root   string
+	ws     workspace.Backend
+}
+
+type treeIndexRunner struct {
+	pending *treeIndexRequest
+	running bool
+}
+
+var (
+	treeIndexRunnersMu sync.Mutex
+	treeIndexRunners   = map[*App]*treeIndexRunner{}
+)
+
 func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
 		return
@@ -107,47 +128,109 @@ func (a *App) startTreeIndexLoad() {
 	a.treeIndexCancel = cancel
 	a.treeIndexLoading = true
 	a.treeIndexSeq++
-	seq := a.treeIndexSeq
-	root := a.root
-	ws := a.workspace()
-	go func() {
-		defer cancel()
-		files, err := ws.ListFiles(ctx, root)
-		if ctx.Err() != nil {
+	req := &treeIndexRequest{
+		ctx:    ctx,
+		cancel: cancel,
+		seq:    a.treeIndexSeq,
+		root:   a.root,
+		ws:     a.workspace(),
+	}
+	a.enqueueTreeIndex(req)
+}
+func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
+	treeIndexRunnersMu.Lock()
+	r := treeIndexRunners[a]
+	if r == nil {
+		r = &treeIndexRunner{}
+		treeIndexRunners[a] = r
+	}
+	if r.running {
+		prev := r.pending
+		r.pending = req
+		treeIndexRunnersMu.Unlock()
+		if prev != nil {
+			prev.cancel()
+		}
+		return
+	}
+	r.running = true
+	treeIndexRunnersMu.Unlock()
+
+	go a.runTreeIndexWorker(r, req)
+}
+func (a *App) runTreeIndexWorker(r *treeIndexRunner, req *treeIndexRequest) {
+	for {
+		a.executeTreeIndexRequest(req)
+		req.cancel()
+
+		treeIndexRunnersMu.Lock()
+		next := r.pending
+		r.pending = nil
+		if next == nil {
+			r.running = false
+			if treeIndexRunners[a] == r {
+				delete(treeIndexRunners, a)
+			}
+			treeIndexRunnersMu.Unlock()
 			return
 		}
-		var index fileIndex
-		if err == nil {
-			sort.Strings(files)
-			index = newFileIndex(root, files)
+		treeIndexRunnersMu.Unlock()
+		req = next
+	}
+}
+func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
+	if req.ctx.Err() != nil {
+		return
+	}
+	files, err := req.ws.ListFiles(req.ctx, req.root)
+	if req.ctx.Err() != nil {
+		return
+	}
+	var index fileIndex
+	if err == nil {
+		var ok bool
+		index, ok = buildFileIndex(req.ctx, req.root, files)
+		if !ok {
+			return
 		}
-		a.post(func() {
-			if seq != a.treeIndexSeq || root != a.root {
-				return
-			}
-			a.treeIndexLoading = false
-			if err != nil {
-				if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
-					m.Open.Loading = false
-					if !a.treeIndexReady {
-						m.Open.Index = index
-						m.Open.Error = err.Error()
-					}
-					a.updateOpenModal(m)
-				}
-				a.showError(err)
-				return
-			}
-			a.setTreeIndex(index)
-			a.applyTreeFilter()
+	}
+	seq, root := req.seq, req.root
+	a.postTreeIndex(req.ctx, func() {
+		if seq != a.treeIndexSeq || root != a.root {
+			return
+		}
+		a.treeIndexLoading = false
+		if err != nil {
 			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
 				m.Open.Loading = false
-				m.Open.Error = ""
-				m.Open.Index = index
+				if !a.treeIndexReady {
+					m.Open.Index = index
+					m.Open.Error = err.Error()
+				}
 				a.updateOpenModal(m)
 			}
-		})
-	}()
+			a.showError(err)
+			return
+		}
+		a.setTreeIndex(index)
+		a.applyTreeFilter()
+		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+			m.Open.Loading = false
+			m.Open.Error = ""
+			m.Open.Index = index
+			a.updateOpenModal(m)
+		}
+	})
+}
+func (a *App) postTreeIndex(ctx context.Context, f func()) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case a.updates <- func() { f(); a.invalidate() }:
+	case <-ctx.Done():
+	case <-a.ctx.Done():
+	}
 }
 
 // fileIndex holds the workspace files with their relative forms computed once,
@@ -172,6 +255,33 @@ func newFileIndex(root string, paths []string) fileIndex {
 		index.Bases[i] = filepath.Base(index.Keys[i])
 	}
 	return index
+}
+
+func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex, bool) {
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	sort.Strings(paths)
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	n := len(paths)
+	index := fileIndex{Paths: paths, Rel: make([]string, n), Keys: make([]string, n), Names: make([]string, n), Bases: make([]string, n)}
+	for i, path := range paths {
+		if i&255 == 0 && ctx.Err() != nil {
+			return fileIndex{}, false
+		}
+		if rel, err := filepath.Rel(root, path); err == nil {
+			index.Rel[i] = rel
+			index.Keys[i] = strings.ToLower(filepath.ToSlash(rel))
+		}
+		index.Names[i] = filepath.Base(path)
+		index.Bases[i] = filepath.Base(index.Keys[i])
+	}
+	if ctx.Err() != nil {
+		return fileIndex{}, false
+	}
+	return index, true
 }
 
 func (a *App) setTreeIndex(index fileIndex) {
