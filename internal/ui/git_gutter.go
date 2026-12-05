@@ -60,9 +60,26 @@ type pendingGitNav struct {
 	// a.view() still returns the last editor view then.
 	focus string
 	pane  int
-	// modal is the overlay open at start (normally nil); a palette or picker
-	// opened since then owns the keyboard, so the jump is dropped.
-	modal *modal
+	// overlays records which keyboard-capturing overlays were open at start;
+	// one opened since (palette, picker, terminal find or menu) owns the
+	// keyboard, so the jump is dropped.
+	overlays gitNavOverlays
+}
+
+type gitNavOverlays struct {
+	modal        *modal
+	terminalFind bool
+	terminalMenu bool
+}
+
+// gitNavKeyboardOverlays snapshots the overlays that take keyboard input away
+// from the focused pane (see overlayCompositor).
+func (a *App) gitNavKeyboardOverlays() gitNavOverlays {
+	return gitNavOverlays{
+		modal:        a.modal,
+		terminalFind: (terminalFindOverlay{}).Active(a),
+		terminalMenu: (terminalMenuOverlay{}).Active(a),
+	}
 }
 
 // pendingGitNavTarget reports whether a deferred Git navigation may still act
@@ -71,7 +88,7 @@ func (a *App) pendingGitNavTarget(nav *pendingGitNav, d *editor.Document) (*edit
 	if a.comparing() || nav.buf != d.Buffer || nav.version != d.Buffer.Version {
 		return nil, false
 	}
-	if a.focus != nav.focus || a.activePaneID != nav.pane || a.modal != nav.modal {
+	if a.focus != nav.focus || a.activePaneID != nav.pane || a.gitNavKeyboardOverlays() != nav.overlays {
 		return nil, false
 	}
 	v := a.view()
@@ -787,15 +804,15 @@ func (a *App) navigateGitChange(dir int) {
 	ux := a.ensureGitUX()
 	if st.loading {
 		ux.pendingNav = &pendingGitNav{
-			doc:     d,
-			view:    v,
-			buf:     d.Buffer,
-			version: d.Buffer.Version,
-			baseGen: st.baseGen,
-			dir:     dir,
-			focus:   a.focus,
-			pane:    a.activePaneID,
-			modal:   a.modal,
+			doc:      d,
+			view:     v,
+			buf:      d.Buffer,
+			version:  d.Buffer.Version,
+			baseGen:  st.baseGen,
+			dir:      dir,
+			focus:    a.focus,
+			pane:     a.activePaneID,
+			overlays: a.gitNavKeyboardOverlays(),
 		}
 		if !st.baseLoaded {
 			a.notify("Loading Git changes…")
@@ -830,15 +847,15 @@ func (a *App) navigateGitChange(dir int) {
 	}
 	a.startAsyncGutterDiff(d, st)
 	ux.pendingNav = &pendingGitNav{
-		doc:     d,
-		view:    v,
-		buf:     d.Buffer,
-		version: d.Buffer.Version,
-		baseGen: st.baseGen,
-		dir:     dir,
-		focus:   a.focus,
-		pane:    a.activePaneID,
-		modal:   a.modal,
+		doc:      d,
+		view:     v,
+		buf:      d.Buffer,
+		version:  d.Buffer.Version,
+		baseGen:  st.baseGen,
+		dir:      dir,
+		focus:    a.focus,
+		pane:     a.activePaneID,
+		overlays: a.gitNavKeyboardOverlays(),
 	}
 	a.notify("Computing Git changes…")
 }
