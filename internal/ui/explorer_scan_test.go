@@ -1,0 +1,382 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/workspace"
+)
+
+type spyListFilesBackend struct {
+	workspace.Backend
+	onListFiles func(ctx context.Context, root string) ([]string, error)
+}
+
+func (s *spyListFilesBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
+	if s.onListFiles != nil {
+		return s.onListFiles(ctx, root)
+	}
+	return s.Backend.ListFiles(ctx, root)
+}
+
+func waitQueuedUpdate(t *testing.T, a *App) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for len(a.updates) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for queued UI update")
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestExpandCollapseTreeKeepsReadyIndexWithoutListingFiles(t *testing.T) {
+	a, _ := testApp(t)
+	dir := filepath.Join(a.root, "sub")
+	nested := filepath.Join(dir, "nested.txt")
+	rootFile := filepath.Join(a.root, "root.txt")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("nested"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootFile, []byte("root"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var listCalls atomic.Int32
+	base := a.workspace()
+	a.ws = &spyListFilesBackend{
+		Backend: base,
+		onListFiles: func(ctx context.Context, root string) ([]string, error) {
+			listCalls.Add(1)
+			return base.ListFiles(ctx, root)
+		},
+	}
+
+	// Initial tree scan with no filter keeps file indexing lazy.
+	a.scanTree()
+	waitUpdates(t, a, func() bool { return len(a.treeAll) == 2 })
+	if listCalls.Load() != 0 || a.treeIndexReady {
+		t.Fatalf("expected lazy index before query, listCalls=%d ready=%v", listCalls.Load(), a.treeIndexReady)
+	}
+
+	// Populate the file index once.
+	a.loadTreeIndex()
+	waitUpdates(t, a, func() bool { return a.treeIndexReady })
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 ListFiles call, got %d", listCalls.Load())
+	}
+	beforeSeq := a.treeIndexSeq
+	beforePaths := append([]string(nil), a.treeFiles.Paths...)
+	if len(beforePaths) != 2 {
+		t.Fatalf("expected 2 indexed files, got %v", beforePaths)
+	}
+
+	findDir := func() int {
+		for i, e := range a.tree {
+			if e.Path == dir {
+				return i
+			}
+		}
+		t.Fatalf("directory %s not found in tree %+v", dir, a.tree)
+		return -1
+	}
+
+	// Expand directory via toggleTree.
+	a.selectTree(findDir())
+	a.toggleTree()
+	waitUpdates(t, a, func() bool { return len(a.treeAll) == 3 })
+	if !a.expanded[dir] {
+		t.Fatal("directory not expanded")
+	}
+	if !a.treeIndexReady || a.treeIndexLoading || a.treeIndexSeq != beforeSeq || !reflect.DeepEqual(a.treeFiles.Paths, beforePaths) || listCalls.Load() != 1 {
+		t.Fatalf("expand invalidated index: ready=%v loading=%v seq=%d/%d calls=%d paths=%v",
+			a.treeIndexReady, a.treeIndexLoading, a.treeIndexSeq, beforeSeq, listCalls.Load(), a.treeFiles.Paths)
+	}
+
+	// Collapse directory via toggleTree.
+	a.selectTree(findDir())
+	a.toggleTree()
+	waitUpdates(t, a, func() bool { return len(a.treeAll) == 2 })
+	if a.expanded[dir] {
+		t.Fatal("directory not collapsed")
+	}
+	if !a.treeIndexReady || a.treeIndexLoading || a.treeIndexSeq != beforeSeq || !reflect.DeepEqual(a.treeFiles.Paths, beforePaths) || listCalls.Load() != 1 {
+		t.Fatalf("collapse via toggleTree invalidated index: ready=%v loading=%v seq=%d/%d calls=%d",
+			a.treeIndexReady, a.treeIndexLoading, a.treeIndexSeq, beforeSeq, listCalls.Load())
+	}
+
+	// Expand again, then collapse via Left arrow in tree focus.
+	a.selectTree(findDir())
+	a.toggleTree()
+	waitUpdates(t, a, func() bool { return len(a.treeAll) == 3 })
+	a.focus = "tree"
+	a.selectTree(findDir())
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	waitUpdates(t, a, func() bool { return len(a.treeAll) == 2 })
+	if a.expanded[dir] {
+		t.Fatal("left key did not collapse directory")
+	}
+	if !a.treeIndexReady || a.treeIndexLoading || a.treeIndexSeq != beforeSeq || !reflect.DeepEqual(a.treeFiles.Paths, beforePaths) || listCalls.Load() != 1 {
+		t.Fatalf("collapse via left key invalidated index: ready=%v loading=%v seq=%d/%d calls=%d",
+			a.treeIndexReady, a.treeIndexLoading, a.treeIndexSeq, beforeSeq, listCalls.Load())
+	}
+}
+
+func TestScanTreeStaleWhileRevalidateKeepsOldIndexUntilRefreshCompletes(t *testing.T) {
+	a, _ := testApp(t)
+	first := filepath.Join(a.root, "alpha.txt")
+	second := filepath.Join(a.root, "alpha_new.txt")
+	if err := os.WriteFile(first, []byte("one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	calls := 0
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	base := a.workspace()
+	a.ws = &spyListFilesBackend{
+		Backend: base,
+		onListFiles: func(ctx context.Context, root string) ([]string, error) {
+			mu.Lock()
+			calls++
+			call := calls
+			mu.Unlock()
+			if call == 2 {
+				close(secondStarted)
+				select {
+				case <-releaseSecond:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return base.ListFiles(ctx, root)
+		},
+	}
+
+	// Build initial ready index.
+	a.loadTreeIndex()
+	waitUpdates(t, a, func() bool { return a.treeIndexReady })
+	a.setTreeQuery("alpha")
+	if len(a.tree) != 1 || a.tree[0].Path != first {
+		t.Fatalf("initial filter mismatch: %+v", a.tree)
+	}
+
+	// Simulate saving/creating a new file followed by scanTree().
+	if err := os.WriteFile(second, []byte("two"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a.scanTree()
+	select {
+	case <-secondStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for background index refresh to start")
+	}
+
+	// While refresh is in flight, old index remains ready and usable.
+	if !a.treeIndexReady || !a.treeIndexLoading {
+		t.Fatalf("expected ready=true loading=true during refresh, got ready=%v loading=%v", a.treeIndexReady, a.treeIndexLoading)
+	}
+	a.applyTreeFilter()
+	if len(a.tree) != 1 || a.tree[0].Path != first {
+		t.Fatalf("stale index unavailable during refresh: %+v", a.tree)
+	}
+	a.quickOpen()
+	if a.modal == nil || a.modal.Open == nil || a.modal.Open.Loading {
+		t.Fatalf("Quick Open should serve stale index without Loading state: %+v", a.modal)
+	}
+	if len(a.modal.Visible) != 1 || a.modal.Visible[0].Path != first {
+		t.Fatalf("Quick Open did not show stale index entry: %+v", a.modal.Visible)
+	}
+
+	// Complete the refresh and verify atomic replacement + filter/Quick Open update.
+	close(releaseSecond)
+	waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+	if !a.treeIndexReady {
+		t.Fatal("index not ready after refresh")
+	}
+	wantPaths := []string{first, second}
+	if !reflect.DeepEqual(a.treeFiles.Paths, wantPaths) {
+		t.Fatalf("refreshed index paths = %v, want %v", a.treeFiles.Paths, wantPaths)
+	}
+	if len(a.tree) != 2 || a.tree[0].Path != first || a.tree[1].Path != second {
+		t.Fatalf("Explorer filter did not update with new file: %+v", a.tree)
+	}
+	if len(a.modal.Visible) != 2 {
+		t.Fatalf("Quick Open modal did not refresh with new file: %+v", a.modal.Visible)
+	}
+}
+
+func TestScanTreeDiscardsStaleSeqAndRootResults(t *testing.T) {
+	t.Run("cancels in-flight refresh and ignores superseded seq", func(t *testing.T) {
+		a, _ := testApp(t)
+		initial := filepath.Join(a.root, "initial.txt")
+		stalePath := filepath.Join(a.root, "stale.txt")
+		freshPath := filepath.Join(a.root, "fresh.txt")
+		if err := os.WriteFile(initial, []byte("init"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		a.setTreeIndex(newFileIndex(a.root, []string{initial}))
+
+		var mu sync.Mutex
+		calls := 0
+		firstStarted := make(chan struct{})
+		firstCtxCanceled := make(chan struct{})
+		secondStarted := make(chan struct{})
+		releaseSecond := make(chan struct{})
+		releaseThird := make(chan struct{})
+
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend: base,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				mu.Lock()
+				calls++
+				call := calls
+				mu.Unlock()
+				switch call {
+				case 1:
+					close(firstStarted)
+					<-ctx.Done()
+					close(firstCtxCanceled)
+					return []string{stalePath}, nil
+				case 2:
+					close(secondStarted)
+					<-releaseSecond
+					return []string{stalePath}, nil
+				default:
+					<-releaseThird
+					return []string{freshPath}, nil
+				}
+			},
+		}
+
+		// Call 1 blocks in-flight; call 2 cancels call 1's context.
+		a.scanTree()
+		select {
+		case <-firstStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("first refresh did not start")
+		}
+
+		a.scanTree()
+		select {
+		case <-firstCtxCanceled:
+		case <-time.After(4 * time.Second):
+			t.Fatal("newer scanTree did not cancel in-flight refresh")
+		}
+		select {
+		case <-secondStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("second refresh did not start")
+		}
+		// Drain the ReadTree update from call 2 before releasing ListFiles #2.
+		waitUpdates(t, a, func() bool { return len(a.treeAll) == 1 })
+
+		// Let call 2 finish and queue its UI callback while call 3 supersedes its seq.
+		close(releaseSecond)
+		waitQueuedUpdate(t, a)
+		a.scanTree()
+
+		// Execute the queued stale callback from call 2; it must not overwrite index or clear loading.
+		select {
+		case fn := <-a.updates:
+			fn()
+		case <-time.After(4 * time.Second):
+			t.Fatal("missing queued callback")
+		}
+		if !a.treeIndexLoading || !reflect.DeepEqual(a.treeFiles.Paths, []string{initial}) {
+			t.Fatalf("superseded seq callback mutated state: loading=%v paths=%v", a.treeIndexLoading, a.treeFiles.Paths)
+		}
+
+		// Now let call 3 complete and verify the fresh index is installed.
+		close(releaseThird)
+		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+		want := []string{freshPath}
+		if !reflect.DeepEqual(a.treeFiles.Paths, want) {
+			t.Fatalf("fresh seq index not applied: got %v, want %v", a.treeFiles.Paths, want)
+		}
+	})
+
+	t.Run("ignores result when workspace root changed", func(t *testing.T) {
+		a, _ := testApp(t)
+		oldRoot := a.root
+		oldFile := filepath.Join(oldRoot, "old.txt")
+		if err := os.WriteFile(oldFile, []byte("old"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		a.setTreeIndex(newFileIndex(oldRoot, []string{oldFile}))
+
+		listStarted := make(chan struct{})
+		releaseList := make(chan struct{})
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend: base,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				close(listStarted)
+				<-releaseList
+				return []string{filepath.Join(root, "from_old_root.txt")}, nil
+			},
+		}
+
+		a.scanTree()
+		select {
+		case <-listStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("ListFiles did not start")
+		}
+		// Drain the ReadTree callback so the next queued update belongs to ListFiles.
+		waitUpdates(t, a, func() bool { return len(a.treeAll) == 1 })
+
+		// Simulate root change while keeping treeIndexSeq identical to exercise root guard directly.
+		newRoot := t.TempDir()
+		newFile := filepath.Join(newRoot, "new_root.txt")
+		a.root = newRoot
+		a.setTreeIndex(newFileIndex(newRoot, []string{newFile}))
+		a.treeIndexLoading = false
+
+		close(releaseList)
+		select {
+		case fn := <-a.updates:
+			fn()
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for stale root callback")
+		}
+		want := []string{newFile}
+		if !reflect.DeepEqual(a.treeFiles.Paths, want) {
+			t.Fatalf("old root refresh overwrote new root index: got %v, want %v", a.treeFiles.Paths, want)
+		}
+	})
+
+	t.Run("refresh error preserves existing ready index", func(t *testing.T) {
+		a, _ := testApp(t)
+		keep := filepath.Join(a.root, "keep.txt")
+		a.setTreeIndex(newFileIndex(a.root, []string{keep}))
+
+		base := a.workspace()
+		a.ws = &spyListFilesBackend{
+			Backend: base,
+			onListFiles: func(ctx context.Context, root string) ([]string, error) {
+				return nil, errors.New("temporary list error")
+			},
+		}
+
+		a.scanTree()
+		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+		if !a.treeIndexReady || !reflect.DeepEqual(a.treeFiles.Paths, []string{keep}) {
+			t.Fatalf("refresh error damaged ready index: ready=%v paths=%v", a.treeIndexReady, a.treeFiles.Paths)
+		}
+	})
+}

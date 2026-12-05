@@ -97,6 +97,12 @@ func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
 		return
 	}
+	a.startTreeIndexLoad()
+}
+func (a *App) startTreeIndexLoad() {
+	if a.treeIndexCancel != nil {
+		a.treeIndexCancel()
+	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.treeIndexCancel = cancel
 	a.treeIndexLoading = true
@@ -107,27 +113,39 @@ func (a *App) loadTreeIndex() {
 	go func() {
 		defer cancel()
 		files, err := ws.ListFiles(ctx, root)
-		sort.Strings(files)
-		index := newFileIndex(root, files)
+		if ctx.Err() != nil {
+			return
+		}
+		var index fileIndex
+		if err == nil {
+			sort.Strings(files)
+			index = newFileIndex(root, files)
+		}
 		a.post(func() {
 			if seq != a.treeIndexSeq || root != a.root {
 				return
 			}
 			a.treeIndexLoading = false
-			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
-				m.Open.Loading = false
-				m.Open.Index = index
-				if err != nil {
-					m.Open.Error = err.Error()
-				}
-				a.updateOpenModal(m)
-			}
 			if err != nil {
+				if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+					m.Open.Loading = false
+					if !a.treeIndexReady {
+						m.Open.Index = index
+						m.Open.Error = err.Error()
+					}
+					a.updateOpenModal(m)
+				}
 				a.showError(err)
 				return
 			}
 			a.setTreeIndex(index)
 			a.applyTreeFilter()
+			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
+				m.Open.Loading = false
+				m.Open.Error = ""
+				m.Open.Index = index
+				a.updateOpenModal(m)
+			}
 		})
 	}()
 }
@@ -197,6 +215,13 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 	}
 	return tree
 }
+func (a *App) refreshTreeIndex() {
+	if a.treeIndexReady {
+		a.startTreeIndexLoad()
+		return
+	}
+	a.invalidateTreeIndex()
+}
 func (a *App) invalidateTreeIndex() {
 	if a.treeIndexCancel != nil {
 		a.treeIndexCancel()
@@ -204,7 +229,7 @@ func (a *App) invalidateTreeIndex() {
 	a.treeIndexSeq++
 	a.treeIndexLoading = false
 	a.treeIndexReady = false
-	if strings.TrimSpace(a.treeQuery) != "" {
+	if strings.TrimSpace(a.treeQuery) != "" || (a.modal != nil && a.modal.Open != nil && a.modal.Open.Quick) {
 		a.loadTreeIndex()
 	}
 }

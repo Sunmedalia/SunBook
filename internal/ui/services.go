@@ -33,8 +33,11 @@ func readTreeBackend(ctx context.Context, ws workspace.Backend, root string, exp
 	return entries, truncated
 }
 func (a *App) scanTree() {
-	a.invalidateTreeIndex()
+	a.refreshTreeIndex()
 	a.invalidatePickerPreview("")
+	a.rescanTreeLayout()
+}
+func (a *App) rescanTreeLayout() {
 	if a.treeCancel != nil {
 		a.treeCancel()
 	}
@@ -80,7 +83,7 @@ func (a *App) toggleTree() {
 	a.selectTree(a.treeSelected)
 	if e.Dir {
 		a.expanded[e.Path] = !a.expanded[e.Path]
-		a.scanTree()
+		a.rescanTreeLayout()
 	} else {
 		a.showError(a.open(e.Path))
 	}
