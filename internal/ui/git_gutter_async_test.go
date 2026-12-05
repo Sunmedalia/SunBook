@@ -1246,6 +1246,48 @@ func TestGitGutterRejectsResultsAfterRename(t *testing.T) {
 			t.Fatalf("expected diff against new_base.txt base, got relPath=%q baseLoaded=%v diff=%+v", stNew.relPath, stNew.baseLoaded, stNew.diff)
 		}
 	})
+
+	t.Run("rename_away_and_back_while_loading_reloads", func(t *testing.T) {
+		a := gitTestWorkspace(t)
+		pathA := setupCommittedGutterFile(t, a, "a.txt", "a\nb\nc\n")
+		pathB := setupCommittedGutterFile(t, a, "b.txt", "x\ny\nz\n")
+		refreshGitAndWait(t, a)
+		entered := make(chan struct{}, 4)
+		release := make(chan struct{})
+		var holdFirst atomic.Bool
+		holdFirst.Store(true)
+		realWS := a.workspace()
+		a.ws = &spyGitBaseBackend{
+			Backend: realWS,
+			onReadBase: func(ctx context.Context, root, relPath string) (string, bool, error) {
+				if holdFirst.CompareAndSwap(true, false) {
+					entered <- struct{}{}
+					<-release
+				}
+				return realWS.GitReadBaseContent(ctx, root, relPath)
+			},
+		}
+		if err := a.open(pathA); err != nil {
+			t.Fatal(err)
+		}
+		doc := a.view().Doc
+		<-entered
+		close(release)
+		cb := nextUpdate(t, a)
+		// Rename A -> B, deliver A's base callback, then rename back to A before
+		// any ensureGitGutter rebuilds the state.
+		doc.Path = pathB
+		cb()
+		doc.Path = pathA
+		st := a.ensureGitGutter(doc)
+		if st == nil || !st.loading {
+			t.Fatalf("expected a fresh base load after renaming back, got %+v", st)
+		}
+		waitGutterDiffSettled(t, a, doc)
+		if st = a.gitUX.gutterDocs[doc]; st == nil || !st.baseLoaded || st.relPath != "a.txt" {
+			t.Fatalf("gutter stuck after renaming back: %+v", st)
+		}
+	})
 }
 
 func TestGitGutterBaseRetryRunsFromSchedulerWhileIdle(t *testing.T) {

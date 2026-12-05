@@ -279,7 +279,7 @@ func (a *App) runScheduledGitUX(now time.Time) {
 			continue
 		}
 		st := a.gitUX.gutterDocs[d]
-		if st == nil || !st.baseLoaded || !st.tracked || st.loading || st.loadedBaseGen != st.baseGen {
+		if st == nil || !st.baseLoaded || !st.tracked || st.loading || st.loadedBaseGen != st.baseGen || !a.gutterPathCurrent(d, st) {
 			delete(a.gitUX.gutterDue, d)
 			continue
 		}
@@ -398,7 +398,15 @@ func (a *App) ensureGitGutterWithRetry(d *editor.Document, forceRetry bool) *git
 				return
 			}
 			cur := ux.gutterDocs[d]
-			if cur != st || cur.fetchSeq != fetchSeq || a.git.Root != root || !a.gutterPathCurrent(d, cur) {
+			if cur != st || cur.fetchSeq != fetchSeq || a.git.Root != root {
+				return
+			}
+			if !a.gutterPathCurrent(d, cur) {
+				// Renamed in place while loading: drop the state so the next
+				// ensureGitGutter rebuilds it, even if the old path returns.
+				delete(ux.gutterDocs, d)
+				delete(ux.gutterDue, d)
+				a.invalidate()
 				return
 			}
 			cur.loading = false
