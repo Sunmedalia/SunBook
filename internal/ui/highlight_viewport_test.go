@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -638,5 +639,75 @@ func TestViewportHighlightWordWrapLongLineBeforeLargeFold(t *testing.T) {
 	a.draw()
 	if !a.highlightDue[d].IsZero() {
 		t.Fatal("redraw after wrapped highlight scheduled redundant requery")
+	}
+}
+
+func TestViewportHighlightViewSnapshotsDoNotLeakAcrossSplits(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "leak.go")
+	insertSource(a, makeLargeGoSource(500))
+	a.draw()
+	for range 10 {
+		a.splitEditor()
+		a.draw()
+		a.closeActivePane()
+		a.draw()
+	}
+	live := 0
+	for _, p := range a.editorPanes() {
+		live += len(p.ViewCache)
+		if p.activeView() != nil {
+			live++
+		}
+	}
+	if len(a.highlightViews) > live {
+		t.Fatalf("highlightViews holds %d snapshots, only %d views are attached to panes", len(a.highlightViews), live)
+	}
+}
+
+func TestViewportHighlightSkipsDocumentsWithoutVisibleView(t *testing.T) {
+	a, _ := testApp(t)
+	bg := filepath.Join(a.root, "background.go")
+	fg := filepath.Join(a.root, "foreground.go")
+	for _, p := range []string{bg, fg} {
+		if err := os.WriteFile(p, []byte(makeLargeGoSource(2000)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.open(bg); err != nil {
+		t.Fatal(err)
+	}
+	dBg := a.view().Doc
+	if err := a.open(fg); err != nil {
+		t.Fatal(err)
+	}
+	a.draw()
+
+	// A theme change reschedules every open document, including background tabs.
+	a.scheduleHighlight(dBg)
+	a.highlightDue[dBg] = time.Time{}
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool {
+		st := a.syntaxDocs[dBg]
+		return st != nil && !a.highlightRunning[dBg] && st.parseCount >= 1
+	})
+	if st := a.syntaxDocs[dBg]; st.queryCount != 0 || len(a.highlight[dBg].Spans) != 0 {
+		t.Fatalf("background tab was queried: queryCount=%d spans=%d", st.queryCount, len(a.highlight[dBg].Spans))
+	}
+
+	// Showing it again queries its visible ranges without reparsing.
+	if err := a.open(bg); err != nil {
+		t.Fatal(err)
+	}
+	a.draw()
+	a.flushHighlights()
+	waitUpdates(t, a, func() bool {
+		a.draw()
+		a.flushHighlights()
+		return len(a.highlight[dBg].Spans) > 0
+	})
+	if st := a.syntaxDocs[dBg]; st.parseCount != 1 {
+		t.Fatalf("reparsed when the background tab became visible: parseCount=%d", st.parseCount)
 	}
 }

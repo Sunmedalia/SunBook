@@ -227,7 +227,9 @@ func (a *App) runHighlight(d *editor.Document) {
 					End:     rangeEnd,
 					Ranges:  ranges,
 				}
-				st.queryCount++
+				if len(ranges) > 0 {
+					st.queryCount++
+				}
 				st.lastQueryVersion = version
 				st.lastQueryBuffer = buf
 				st.lastQueryPath = path

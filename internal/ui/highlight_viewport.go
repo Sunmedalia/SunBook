@@ -204,12 +204,11 @@ func (a *App) onEditorViewportRendered(p *pane, v *editor.View, segs []lineRange
 	if a.highlightViews == nil {
 		a.highlightViews = map[*editor.View]renderedHighlightView{}
 	}
-	if len(a.highlightViews) > len(a.docs)*4+16 {
-		for kv, rec := range a.highlightViews {
-			if !a.isDocumentOpen(rec.doc) {
-				delete(a.highlightViews, kv)
-			}
-		}
+	if _, known := a.highlightViews[v]; !known {
+		// New views appear only when panes or tabs are created, so pruning
+		// here bounds the cache to views still attached to a pane (closed
+		// splits leave their views behind while the document stays open).
+		a.pruneHighlightViews()
 	}
 	var foldsCopy []editor.FoldRegion
 	if len(v.Folds.Folds) > 0 {
@@ -358,21 +357,29 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 			}
 		}
 	}
-	// Fall back to cached views of d (e.g. background tab).
-	if !found {
-		for _, p := range a.editorPanes() {
-			if v := p.ViewCache[d]; v != nil {
-				segs, h := a.paneVisibleLineSegments(p, v, b)
-				includeSegments(segs, h)
-			}
+	// A document shown in no pane (background tab, or a theme change that
+	// reschedules every open document) is parsed but not queried; drawing it
+	// later requests its visible ranges through onEditorViewportRendered.
+	return mergeByteRanges(raw)
+}
+
+// pruneHighlightViews drops snapshots for views no longer attached to any
+// editor pane as the active view or a cached tab view.
+func (a *App) pruneHighlightViews() {
+	live := map[*editor.View]bool{}
+	for _, p := range a.editorPanes() {
+		if v := p.activeView(); v != nil {
+			live[v] = true
+		}
+		for _, v := range p.ViewCache {
+			live[v] = true
 		}
 	}
-	// Conservative small default before first render when no view is attached.
-	if !found {
-		h := a.defaultHighlightViewportHeight()
-		includeSegments([]lineRange{{start: 0, end: min(lineCount-1, h-1)}}, h)
+	for v := range a.highlightViews {
+		if !live[v] {
+			delete(a.highlightViews, v)
+		}
 	}
-	return mergeByteRanges(raw)
 }
 
 func (a *App) isDocumentOpen(d *editor.Document) bool {
