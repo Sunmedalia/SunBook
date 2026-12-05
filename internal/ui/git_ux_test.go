@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
@@ -50,7 +51,11 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 	}
 	doc := a.view().Doc
 	waitUpdates(t, a, func() bool {
-		return a.gitUX != nil && a.gitUX.gutterDocs[doc] != nil && a.gitUX.gutterDocs[doc].baseLoaded
+		if a.gitUX == nil {
+			return false
+		}
+		st := a.gitUX.gutterDocs[doc]
+		return st != nil && st.baseLoaded && !st.computing && st.diffBuffer == doc.Buffer && st.diffVersion == doc.Buffer.Version
 	})
 	fetchSeq := a.gitUX.gutterDocs[doc].fetchSeq
 
@@ -72,6 +77,11 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 	edited := "package demo\n\nfunc alpha() {\n\ta := 1\n\tx := 99\n\tb := 2\n\tc := 3\n}\n\nfunc beta() {\n\te := 5\n}\n"
 	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
 	a.view().Set(0, false)
+	a.runScheduledGitUX(time.Now().Add(gutterDebounce + time.Millisecond))
+	waitUpdates(t, a, func() bool {
+		st := a.gitUX.gutterDocs[doc]
+		return st != nil && !st.computing && st.diffBuffer == doc.Buffer && st.diffVersion == doc.Buffer.Version
+	})
 	a.draw()
 
 	if a.gitUX.gutterDocs[doc].fetchSeq != fetchSeq {

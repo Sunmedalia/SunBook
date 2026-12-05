@@ -15,26 +15,35 @@ import (
 )
 
 const (
-	gutterSyncMaxBytes = 256 * 1024
-	gutterSyncMaxLines = 4000
-	gutterDebounce     = 80 * time.Millisecond
+	gutterDebounce = 80 * time.Millisecond
 )
 
 type gitGutterDoc struct {
-	root        string
-	relPath     string
-	head        string
-	indexStatus string
-	baseLoaded  bool
-	tracked     bool
-	loading     bool
-	computing   bool
-	fetchSeq    uint64
-	diffSeq     uint64
-	baseLines   []string
-	diffBuffer  *text.Buffer
-	diffVersion int
-	diff        gitservice.GutterDiff
+	root             string
+	relPath          string
+	head             string
+	indexStatus      string
+	baseLoaded       bool
+	tracked          bool
+	loading          bool
+	computing        bool
+	computingBuffer  *text.Buffer
+	computingVersion int
+	fetchSeq         uint64
+	diffSeq          uint64
+	baseLines        []string
+	diffBuffer       *text.Buffer
+	diffVersion      int
+	diff             gitservice.GutterDiff
+}
+
+type pendingGitNav struct {
+	doc     *editor.Document
+	view    *editor.View
+	buf     *text.Buffer
+	version int
+	diffSeq uint64
+	dir     int
 }
 
 type gitBlameDoc struct {
@@ -67,6 +76,7 @@ type gitUXState struct {
 	gutterDocs map[*editor.Document]*gitGutterDoc
 	gutterDue  map[*editor.Document]time.Time
 	gutterSeq  uint64
+	pendingNav *pendingGitNav
 
 	blameEnabled bool
 	blameDocs    map[*editor.Document]*gitBlameDoc
@@ -158,6 +168,9 @@ func (a *App) gitFileIndexStatus(relPath string) string {
 }
 
 func (a *App) onGitDocumentActivated(d *editor.Document) {
+	if a.gitUX != nil && a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc != d {
+		a.gitUX.pendingNav = nil
+	}
 	if d == nil || d.Path == "" || a.git.Root == "" {
 		return
 	}
@@ -168,23 +181,21 @@ func (a *App) onGitDocumentActivated(d *editor.Document) {
 }
 
 func (a *App) onGitDocumentChanged(d *editor.Document) {
-	if a.gitUX == nil || d == nil {
+	if a.gitUX == nil || d == nil || d.Buffer == nil {
 		return
+	}
+	if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d {
+		a.gitUX.pendingNav = nil
 	}
 	st := a.gitUX.gutterDocs[d]
 	if st == nil || !st.baseLoaded || !st.tracked {
 		return
 	}
-	if d.Buffer.Len() > gutterSyncMaxBytes || d.Buffer.LineCount() > gutterSyncMaxLines {
-		if d.Buffer.Len() > gitservice.MaxGutterBytes || d.Buffer.LineCount() > gitservice.MaxGutterLines {
-			st.diff = gitservice.GutterDiff{}
-			st.diffBuffer = d.Buffer
-			st.diffVersion = d.Buffer.Version
-			delete(a.gitUX.gutterDue, d)
-			return
-		}
-		a.gitUX.gutterDue[d] = time.Now().Add(gutterDebounce)
+	if d.Buffer.Len() > gitservice.MaxGutterBytes || d.Buffer.LineCount() > gitservice.MaxGutterLines {
+		a.clearOversizedGutterDiff(d, st)
+		return
 	}
+	a.gitUX.gutterDue[d] = time.Now().Add(gutterDebounce)
 }
 
 func (a *App) onGitDocumentSaved(d *editor.Document) {
@@ -207,6 +218,9 @@ func (a *App) onGitDocumentClosed(d *editor.Document) {
 	delete(a.gitUX.gutterDocs, d)
 	delete(a.gitUX.gutterDue, d)
 	delete(a.gitUX.blameDocs, d)
+	if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d {
+		a.gitUX.pendingNav = nil
+	}
 }
 
 func (a *App) onGitStatusUpdated(headChanged bool) {
@@ -272,6 +286,9 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 		if a.gitUX != nil && d != nil {
 			delete(a.gitUX.gutterDocs, d)
 			delete(a.gitUX.gutterDue, d)
+			if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d {
+				a.gitUX.pendingNav = nil
+			}
 		}
 		return nil
 	}
@@ -280,6 +297,9 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 		if a.gitUX != nil {
 			delete(a.gitUX.gutterDocs, d)
 			delete(a.gitUX.gutterDue, d)
+			if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d {
+				a.gitUX.pendingNav = nil
+			}
 		}
 		return nil
 	}
@@ -291,14 +311,19 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 	if idxStatus == "?" {
 		if st == nil || st.root != a.git.Root || st.relPath != relPath || st.indexStatus != "?" || !st.baseLoaded {
 			ux.gutterDocs[d] = &gitGutterDoc{
-				root:        a.git.Root,
-				relPath:     relPath,
-				head:        a.git.Head,
-				indexStatus: "?",
-				baseLoaded:  true,
-				tracked:     false,
+				root:             a.git.Root,
+				relPath:          relPath,
+				head:             a.git.Head,
+				indexStatus:      "?",
+				baseLoaded:       true,
+				tracked:          false,
+				computingVersion: -1,
+				diffVersion:      -1,
 			}
 			delete(ux.gutterDue, d)
+			if ux.pendingNav != nil && ux.pendingNav.doc == d {
+				ux.pendingNav = nil
+			}
 		}
 		return ux.gutterDocs[d]
 	}
@@ -309,7 +334,7 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 	}
 
 	if st == nil || st.root != a.git.Root || st.relPath != relPath {
-		st = &gitGutterDoc{diffVersion: -1}
+		st = &gitGutterDoc{diffVersion: -1, computingVersion: -1}
 		ux.gutterDocs[d] = st
 	}
 	ux.gutterSeq++
@@ -346,22 +371,48 @@ func (a *App) ensureGitGutter(d *editor.Document) *gitGutterDoc {
 			cur.baseLoaded = true
 			cur.tracked = tracked
 			cur.baseLines = baseLines
+			cur.diffBuffer = nil
 			cur.diffVersion = -1
+			if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d {
+				a.gitUX.pendingNav = nil
+			}
 			if !tracked {
+				a.gitUX.gutterSeq++
+				cur.diffSeq = a.gitUX.gutterSeq
+				cur.computing = false
+				cur.computingBuffer = nil
+				cur.computingVersion = -1
+				delete(a.gitUX.gutterDue, d)
 				if len(cur.diff.Lines) > 0 || len(cur.diff.Hunks) > 0 {
 					cur.diff = gitservice.GutterDiff{}
 					a.invalidate()
 				}
 				return
 			}
-			a.recomputeGitGutter(d, cur, false)
+			a.recomputeGitGutter(d, cur, true)
 			a.invalidate()
 		})
 	}()
 	return st
 }
 
-func (a *App) recomputeGitGutter(d *editor.Document, st *gitGutterDoc, forceSync bool) {
+func (a *App) clearOversizedGutterDiff(d *editor.Document, st *gitGutterDoc) {
+	ux := a.ensureGitUX()
+	ux.gutterSeq++
+	st.diffSeq = ux.gutterSeq
+	st.computing = false
+	st.computingBuffer = nil
+	st.computingVersion = -1
+	st.diff = gitservice.GutterDiff{}
+	st.diffBuffer = d.Buffer
+	st.diffVersion = d.Buffer.Version
+	delete(ux.gutterDue, d)
+	if ux.pendingNav != nil && ux.pendingNav.doc == d {
+		ux.pendingNav = nil
+	}
+}
+
+func (a *App) recomputeGitGutter(d *editor.Document, st *gitGutterDoc, immediate bool) {
 	if st == nil || !st.baseLoaded || !st.tracked || d == nil || d.Buffer == nil {
 		return
 	}
@@ -369,26 +420,15 @@ func (a *App) recomputeGitGutter(d *editor.Document, st *gitGutterDoc, forceSync
 		return
 	}
 	if d.Buffer.Len() > gitservice.MaxGutterBytes || d.Buffer.LineCount() > gitservice.MaxGutterLines {
-		st.diff = gitservice.GutterDiff{}
-		st.diffBuffer = d.Buffer
-		st.diffVersion = d.Buffer.Version
-		if a.gitUX != nil {
-			delete(a.gitUX.gutterDue, d)
-		}
+		a.clearOversizedGutterDiff(d, st)
 		return
 	}
-	if forceSync || (d.Buffer.Len() <= gutterSyncMaxBytes && d.Buffer.LineCount() <= gutterSyncMaxLines) {
-		currLines := gitservice.SplitGutterLines(d.Buffer.String())
-		st.diff = gitservice.ComputeGutterDiffLines(st.baseLines, currLines)
-		st.diffBuffer = d.Buffer
-		st.diffVersion = d.Buffer.Version
-		if a.gitUX != nil {
-			delete(a.gitUX.gutterDue, d)
-		}
+	if immediate {
+		a.startAsyncGutterDiff(d, st)
 		return
 	}
 	ux := a.ensureGitUX()
-	if _, scheduled := ux.gutterDue[d]; !scheduled && !st.computing {
+	if _, scheduled := ux.gutterDue[d]; !scheduled && !(st.computing && st.computingBuffer == d.Buffer && st.computingVersion == d.Buffer.Version) {
 		ux.gutterDue[d] = time.Now().Add(gutterDebounce)
 	}
 }
@@ -401,19 +441,20 @@ func (a *App) startAsyncGutterDiff(d *editor.Document, st *gitGutterDoc) {
 		return
 	}
 	if d.Buffer.Len() > gitservice.MaxGutterBytes || d.Buffer.LineCount() > gitservice.MaxGutterLines {
-		st.diff = gitservice.GutterDiff{}
-		st.diffBuffer = d.Buffer
-		st.diffVersion = d.Buffer.Version
+		a.clearOversizedGutterDiff(d, st)
 		return
 	}
 	ux := a.ensureGitUX()
+	delete(ux.gutterDue, d)
 	ux.gutterSeq++
 	seq := ux.gutterSeq
-	st.computing = true
-	st.diffSeq = seq
-	baseLines := st.baseLines
 	buf := d.Buffer
 	version := buf.Version
+	st.computing = true
+	st.computingBuffer = buf
+	st.computingVersion = version
+	st.diffSeq = seq
+	baseLines := st.baseLines
 	snapshot := buf.String()
 	go func() {
 		diff := gitservice.ComputeGutterDiffLines(baseLines, gitservice.SplitGutterLines(snapshot))
@@ -422,16 +463,32 @@ func (a *App) startAsyncGutterDiff(d *editor.Document, st *gitGutterDoc) {
 				return
 			}
 			cur := a.gitUX.gutterDocs[d]
-			if cur == nil || cur.diffSeq != seq {
+			if cur == nil || cur.diffSeq != seq || !cur.baseLoaded || !cur.tracked {
 				return
 			}
 			cur.computing = false
+			cur.computingBuffer = nil
+			cur.computingVersion = -1
+			if d.Buffer != buf || d.Buffer.Version != version {
+				if a.gitUX.pendingNav != nil && a.gitUX.pendingNav.doc == d && a.gitUX.pendingNav.diffSeq == seq {
+					a.gitUX.pendingNav = nil
+				}
+				if _, scheduled := a.gitUX.gutterDue[d]; !scheduled {
+					a.gitUX.gutterDue[d] = time.Now()
+				}
+				return
+			}
 			cur.diff = diff
 			cur.diffBuffer = buf
 			cur.diffVersion = version
 			a.invalidate()
-			if d.Buffer != buf || d.Buffer.Version != version {
-				a.gitUX.gutterDue[d] = time.Now()
+			if nav := a.gitUX.pendingNav; nav != nil && nav.doc == d && nav.diffSeq == seq {
+				a.gitUX.pendingNav = nil
+				if !a.comparing() && nav.buf == d.Buffer && nav.version == d.Buffer.Version {
+					if v := a.view(); v != nil && v == nav.view && v.Doc == d {
+						a.jumpToGitChange(v, d, cur.diff.Hunks, nav.dir)
+					}
+				}
 			}
 		})
 	}()
@@ -509,31 +566,7 @@ func gutterHunkLabel(h gitservice.GutterHunk) string {
 	}
 }
 
-func (a *App) navigateGitChange(dir int) {
-	if a.comparing() {
-		a.nextComparisonChange(dir)
-		return
-	}
-	v := a.view()
-	if v == nil || v.Doc == nil {
-		return
-	}
-	d := v.Doc
-	if a.git.Root == "" || d.Path == "" {
-		a.notify("No Git repository for current file")
-		return
-	}
-	st := a.ensureGitGutter(d)
-	if st == nil {
-		a.notify("File is outside the Git repository")
-		return
-	}
-	if !st.baseLoaded {
-		a.notify("Loading Git changes…")
-		return
-	}
-	a.recomputeGitGutter(d, st, true)
-	hunks := st.diff.Hunks
+func (a *App) jumpToGitChange(v *editor.View, d *editor.Document, hunks []gitservice.GutterHunk, dir int) {
 	if len(hunks) == 0 {
 		a.notify("No Git changes in this file")
 		return
@@ -551,6 +584,63 @@ func (a *App) navigateGitChange(dir int) {
 	} else {
 		a.notify(fmt.Sprintf("Git change %d/%d (%s)", idx+1, len(hunks), label))
 	}
+}
+
+func (a *App) navigateGitChange(dir int) {
+	if a.comparing() {
+		a.nextComparisonChange(dir)
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return
+	}
+	d := v.Doc
+	if a.git.Root == "" || d.Path == "" {
+		a.notify("No Git repository for current file")
+		return
+	}
+	st := a.ensureGitGutter(d)
+	if st == nil {
+		a.notify("File is outside the Git repository")
+		return
+	}
+	if !st.baseLoaded {
+		a.notify("Loading Git changes…")
+		return
+	}
+	ux := a.ensureGitUX()
+	if !st.tracked {
+		if ux.pendingNav != nil && ux.pendingNav.doc == d {
+			ux.pendingNav = nil
+		}
+		a.notify("No Git changes in this file")
+		return
+	}
+	if d.Buffer.Len() > gitservice.MaxGutterBytes || d.Buffer.LineCount() > gitservice.MaxGutterLines {
+		a.clearOversizedGutterDiff(d, st)
+		a.notify("No Git changes in this file")
+		return
+	}
+	if st.diffBuffer == d.Buffer && st.diffVersion == d.Buffer.Version {
+		ux.pendingNav = nil
+		a.jumpToGitChange(v, d, st.diff.Hunks, dir)
+		return
+	}
+	if !(st.computing && st.computingBuffer == d.Buffer && st.computingVersion == d.Buffer.Version) {
+		a.startAsyncGutterDiff(d, st)
+	} else {
+		delete(ux.gutterDue, d)
+	}
+	ux.pendingNav = &pendingGitNav{
+		doc:     d,
+		view:    v,
+		buf:     d.Buffer,
+		version: d.Buffer.Version,
+		diffSeq: st.diffSeq,
+		dir:     dir,
+	}
+	a.notify("Computing Git changes…")
 }
 
 func (a *App) toggleGitBlame() {
