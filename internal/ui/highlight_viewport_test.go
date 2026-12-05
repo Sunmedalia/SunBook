@@ -730,6 +730,24 @@ func TestViewportHighlightSkipsEditorsCoveredByGitCompare(t *testing.T) {
 	}
 }
 
+func TestViewportHighlightSkipsWhileDaemonDetached(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "detached.go")
+	insertSource(a, makeLargeGoSource(500))
+	a.draw()
+	if r := a.highlightViewportRanges(d); len(r) == 0 {
+		t.Fatal("expected ranges for the drawn editor")
+	}
+	// Detach without a new draw: the scheduler skips painting but still
+	// flushes pending highlights.
+	a.daemon = &DaemonHost{}
+	a.attached = false
+	if r := a.highlightViewportRanges(d); len(r) != 0 {
+		t.Fatalf("detached daemon still got query ranges %v", r)
+	}
+}
+
 func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
 	a, _ := testApp(t)
 	path := filepath.Join(a.root, "preview.go")

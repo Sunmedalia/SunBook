@@ -320,6 +320,11 @@ func (a *App) highlightViewportRanges(d *editor.Document) []syntax.ByteRange {
 	if d == nil || d.Buffer == nil || d.Buffer.Len() == 0 {
 		return nil
 	}
+	// A detached daemon draws nothing, so snapshots from the last attached
+	// frame no longer describe a visible viewport.
+	if a.isDetached() {
+		return nil
+	}
 	b := d.Buffer
 	lineCount := b.LineCount()
 
