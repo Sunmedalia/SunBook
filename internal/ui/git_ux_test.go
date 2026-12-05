@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
@@ -55,7 +54,7 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 			return false
 		}
 		st := a.gitUX.gutterDocs[doc]
-		return st != nil && st.baseLoaded && !st.computing && st.diffBuffer == doc.Buffer && st.diffVersion == doc.Buffer.Version
+		return st != nil && !st.computing && st.isDiffCurrent(doc)
 	})
 	fetchSeq := a.gitUX.gutterDocs[doc].fetchSeq
 
@@ -77,10 +76,14 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 	edited := "package demo\n\nfunc alpha() {\n\ta := 1\n\tx := 99\n\tb := 2\n\tc := 3\n}\n\nfunc beta() {\n\te := 5\n}\n"
 	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
 	a.view().Set(0, false)
-	a.runScheduledGitUX(time.Now().Add(gutterDebounce + time.Millisecond))
+	due, ok := a.gitUX.gutterDue[doc]
+	if !ok {
+		t.Fatal("expected debounced gutter diff deadline after edit")
+	}
+	a.runScheduledGitUX(due)
 	waitUpdates(t, a, func() bool {
 		st := a.gitUX.gutterDocs[doc]
-		return st != nil && !st.computing && st.diffBuffer == doc.Buffer && st.diffVersion == doc.Buffer.Version
+		return st != nil && !st.computing && st.isDiffCurrent(doc)
 	})
 	a.draw()
 
