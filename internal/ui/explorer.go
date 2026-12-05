@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/search"
@@ -108,7 +109,16 @@ type treeIndexRunner struct {
 	current *treeIndexRequest
 	pending *treeIndexRequest
 	running bool
+	// armed is the running request whose supersede deadline has been set.
+	armed *treeIndexRequest
 }
+
+// treeIndexSupersedeAfter bounds how long a newer refresh waits behind a
+// running enumeration before canceling it. Waiting avoids stacking remote
+// server enumerations (they continue after a client-side cancel); the bound
+// keeps a hung enumeration (e.g. an unresponsive mount) from blocking the
+// latest refresh forever.
+var treeIndexSupersedeAfter = 5 * time.Second
 
 var (
 	treeIndexRunnersMu sync.Mutex
@@ -123,11 +133,10 @@ func (a *App) loadTreeIndex() {
 }
 
 // startTreeIndexLoad queues an index build. A background refresh of a ready
-// index passes cancelInFlight=false: a running enumeration is left to finish
-// (its result is dropped by the seq check) and the refresh runs after it, so
-// remote servers, which keep enumerating after a client-side cancel, never see
-// more than one ListFiles per App at a time. Replaced pending requests are
-// still canceled before they start.
+// index passes cancelInFlight=false: a running enumeration gets up to
+// treeIndexSupersedeAfter to finish (its result is dropped by the seq check)
+// before it is canceled, and the refresh runs after it. Replaced pending
+// requests are still canceled before they start.
 func (a *App) startTreeIndexLoad(cancelInFlight bool) {
 	if cancelInFlight {
 		a.cancelTreeIndexWork()
@@ -160,6 +169,17 @@ func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
 	if r.running {
 		prev := r.pending
 		r.pending = req
+		if cur := r.current; cur != nil && r.armed != cur {
+			r.armed = cur
+			time.AfterFunc(treeIndexSupersedeAfter, func() {
+				treeIndexRunnersMu.Lock()
+				stuck := r.current == cur && r.pending != nil
+				treeIndexRunnersMu.Unlock()
+				if stuck {
+					cur.cancel()
+				}
+			})
+		}
 		treeIndexRunnersMu.Unlock()
 		if prev != nil {
 			prev.cancel()

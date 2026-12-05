@@ -734,7 +734,11 @@ func TestTreeIndexCancelStopsRunningBackgroundRefresh(t *testing.T) {
 		},
 	}
 	a.scanTree()
-	<-started
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("first enumeration did not start")
+	}
 	// A second refresh queues behind the running one without canceling it.
 	a.scanTree()
 	select {
@@ -749,5 +753,45 @@ func TestTreeIndexCancelStopsRunningBackgroundRefresh(t *testing.T) {
 	case <-canceled:
 	case <-time.After(4 * time.Second):
 		t.Fatal("treeIndexCancel did not cancel the running enumeration")
+	}
+}
+
+func TestScanTreeSupersedesHungEnumerationAfterDeadline(t *testing.T) {
+	old := treeIndexSupersedeAfter
+	treeIndexSupersedeAfter = 50 * time.Millisecond
+	t.Cleanup(func() { treeIndexSupersedeAfter = old })
+
+	a, _ := testApp(t)
+	a.setTreeIndex(newFileIndex(a.root, []string{filepath.Join(a.root, "initial.txt")}))
+	latest := filepath.Join(a.root, "latest.txt")
+	started := make(chan struct{})
+	var calls atomic.Int32
+	base := a.workspace()
+	a.ws = &spyListFilesBackend{
+		Backend:    base,
+		onReadTree: blockReadTreeUntilCancel,
+		onListFiles: func(ctx context.Context, root string) ([]string, error) {
+			if calls.Add(1) == 1 {
+				// Hung enumeration (e.g. unresponsive mount) that only stops on cancel.
+				close(started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []string{latest}, nil
+		},
+	}
+	a.scanTree()
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("first enumeration did not start")
+	}
+	a.scanTree()
+	waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
+	if !reflect.DeepEqual(a.treeFiles.Paths, []string{latest}) {
+		t.Fatalf("latest refresh blocked behind hung enumeration: %v", a.treeFiles.Paths)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("ListFiles calls = %d, want 2", calls.Load())
 	}
 }
