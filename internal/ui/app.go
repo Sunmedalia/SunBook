@@ -434,7 +434,6 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.initPaneTree()
 	a.highlightDue = map[*editor.Document]time.Time{}
 	a.sidebarView = "Explorer"
-	a.searchOptions.Regex = true
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}

@@ -81,6 +81,7 @@ func TestSearchSidebarRunsAndJumpsWithUnicode(t *testing.T) {
 	if len(a.searchResults) != 2 || a.searchQuery != "needle" {
 		t.Fatal("results disappeared after switching")
 	}
+	a.searchOptions.Regex = true
 	a.setSearchQuery("[")
 	a.startWorkspaceSearch()
 	waitUpdates(t, a, func() bool { return !a.searchRunning })

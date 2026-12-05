@@ -101,10 +101,13 @@ func TestSearchPathFieldsMousePasteAndOptions(t *testing.T) {
 	if a.searchOptions.Exclude != "" || a.searchExcludeCursor != 0 {
 		t.Fatal("exclude clear")
 	}
+	if a.searchOptions.Regex {
+		t.Fatal("regex should default to false")
+	}
 	clickCommand(t, a, "search.case")
 	clickCommand(t, a, "search.word")
 	clickCommand(t, a, "search.regex")
-	if !a.searchOptions.Case || !a.searchOptions.Word || a.searchOptions.Regex {
+	if !a.searchOptions.Case || !a.searchOptions.Word || !a.searchOptions.Regex {
 		t.Fatal("toggle actions not wired")
 	}
 	clickCommand(t, a, "search.paths")
