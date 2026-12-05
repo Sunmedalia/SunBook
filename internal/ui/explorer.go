@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/search"
@@ -98,165 +96,37 @@ func (a *App) selectTree(index int) {
 }
 
 type treeIndexRequest struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	seq    int
-	root   string
-	ws     workspace.Backend
-}
-
-type treeIndexRunner struct {
-	current *treeIndexRequest
-	pending *treeIndexRequest
-	running bool
-	// armed is the running request whose supersede deadline has been set.
-	armed     *treeIndexRequest
-	abandoned bool
-}
-
-// treeIndexSupersedeAfter bounds how long a newer refresh waits behind a
-// running enumeration before canceling it. Waiting avoids stacking remote
-// server enumerations (they continue after a client-side cancel); the bound
-// keeps a hung enumeration (e.g. an unresponsive mount) from blocking the
-// latest refresh forever.
-var treeIndexSupersedeAfter = 5 * time.Second
-
-var (
-	treeIndexRunnersMu sync.Mutex
-	treeIndexRunners   = map[*App]*treeIndexRunner{}
-	// treeIndexAbandoned counts detached workers still blocked in ListFiles.
-	treeIndexAbandoned = map[*App]int{}
-)
-
-// maxAbandonedTreeIndexWorkers caps detached workers per App, so a read
-// that never returns cannot accumulate goroutines; past the cap the latest
-// refresh waits behind the running one and the stale index keeps serving.
-const maxAbandonedTreeIndexWorkers = 2
-
-// detachTreeIndexRunnerLocked removes r from the table if the abandoned cap
-// allows it. Callers hold treeIndexRunnersMu.
-func (a *App) detachTreeIndexRunnerLocked(r *treeIndexRunner) bool {
-	if r.running && treeIndexAbandoned[a] >= maxAbandonedTreeIndexWorkers {
-		return false
-	}
-	if r.running {
-		r.abandoned = true
-		treeIndexAbandoned[a]++
-	}
-	if treeIndexRunners[a] == r {
-		delete(treeIndexRunners, a)
-	}
-	return true
+	ctx  context.Context
+	seq  int
+	root string
+	ws   workspace.Backend
 }
 
 func (a *App) loadTreeIndex() {
 	if a.treeIndexReady || a.treeIndexLoading {
 		return
 	}
-	a.startTreeIndexLoad(true)
+	a.startTreeIndexLoad()
 }
 
-// startTreeIndexLoad queues an index build. A background refresh of a ready
-// index passes cancelInFlight=false: a running enumeration gets up to
-// treeIndexSupersedeAfter to finish (its result is dropped by the seq check)
-// before it is canceled, and the refresh runs after it. Replaced pending
-// requests are still canceled before they start.
-func (a *App) startTreeIndexLoad(cancelInFlight bool) {
-	if cancelInFlight {
-		a.cancelTreeIndexWork()
+// startTreeIndexLoad cancels any build in flight and starts a new one. While
+// a ready index is being refreshed it keeps serving until the new one lands.
+// A canceled build stops before sorting, between indexing chunks and while
+// waiting to publish; reads blocked in the OS and server-side enumeration on
+// Remote-SSH are not interruptible, as before this change.
+func (a *App) startTreeIndexLoad() {
+	if a.treeIndexCancel != nil {
+		a.treeIndexCancel()
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	// Callers outside this file (workspace switch, shutdown) cancel through
-	// treeIndexCancel, so it must also stop a running build left in flight.
-	a.treeIndexCancel = func() {
-		cancel()
-		a.cancelTreeIndexRunner()
-	}
+	a.treeIndexCancel = cancel
 	a.treeIndexLoading = true
 	a.treeIndexSeq++
-	req := &treeIndexRequest{
-		ctx:    ctx,
-		cancel: cancel,
-		seq:    a.treeIndexSeq,
-		root:   a.root,
-		ws:     a.workspace(),
-	}
-	a.enqueueTreeIndex(req)
-}
-func (a *App) enqueueTreeIndex(req *treeIndexRequest) {
-	treeIndexRunnersMu.Lock()
-	r := treeIndexRunners[a]
-	if r == nil {
-		r = &treeIndexRunner{}
-		treeIndexRunners[a] = r
-	}
-	if r.running {
-		prev := r.pending
-		r.pending = req
-		if cur := r.current; cur != nil && r.armed != cur {
-			r.armed = cur
-			time.AfterFunc(treeIndexSupersedeAfter, func() {
-				treeIndexRunnersMu.Lock()
-				var next *treeIndexRequest
-				var fresh *treeIndexRunner
-				if r.current == cur && r.pending != nil && treeIndexRunners[a] == r && a.detachTreeIndexRunnerLocked(r) {
-					// Cancellation cannot interrupt a read blocked in the OS, so
-					// abandon this worker and run the latest request on a new one.
-					next, r.pending = r.pending, nil
-					fresh = &treeIndexRunner{running: true, current: next}
-					treeIndexRunners[a] = fresh
-				}
-				treeIndexRunnersMu.Unlock()
-				if fresh != nil {
-					cur.cancel()
-					go a.runTreeIndexWorker(fresh, next)
-				}
-			})
-		}
-		treeIndexRunnersMu.Unlock()
-		if prev != nil {
-			prev.cancel()
-		}
-		return
-	}
-	r.running = true
-	r.current = req
-	treeIndexRunnersMu.Unlock()
-
-	go a.runTreeIndexWorker(r, req)
-}
-func (a *App) runTreeIndexWorker(r *treeIndexRunner, req *treeIndexRequest) {
-	for {
+	req := &treeIndexRequest{ctx: ctx, seq: a.treeIndexSeq, root: a.root, ws: a.workspace()}
+	go func() {
+		defer cancel()
 		a.executeTreeIndexRequest(req)
-		req.cancel()
-
-		treeIndexRunnersMu.Lock()
-		if r.abandoned {
-			if treeIndexAbandoned[a]--; treeIndexAbandoned[a] <= 0 {
-				delete(treeIndexAbandoned, a)
-			}
-		}
-		if treeIndexRunners[a] != r {
-			// Abandoned after being superseded or canceled; its pending work
-			// (if any) was handed to a newer worker or canceled.
-			r.running, r.current, r.pending = false, nil, nil
-			treeIndexRunnersMu.Unlock()
-			return
-		}
-		next := r.pending
-		r.pending = nil
-		r.current = next
-		if next == nil {
-			r.running = false
-			if treeIndexRunners[a] == r {
-				delete(treeIndexRunners, a)
-			}
-			treeIndexRunnersMu.Unlock()
-			return
-		}
-		treeIndexRunnersMu.Unlock()
-		req = next
-	}
+	}()
 }
 func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 	if req.ctx.Err() != nil {
@@ -335,37 +205,6 @@ func (a *App) refreshOpenModalKeepingSelection(m *modal) {
 	a.syncPickerPreview(m)
 }
 
-// cancelTreeIndexWork cancels the running and pending index builds.
-func (a *App) cancelTreeIndexWork() {
-	if a.treeIndexCancel != nil {
-		a.treeIndexCancel()
-		a.treeIndexCancel = nil
-	}
-	a.cancelTreeIndexRunner()
-}
-
-// cancelTreeIndexRunner cancels the running and pending builds and detaches
-// the worker, so the next request starts at once on a new worker instead of
-// waiting for a canceled read that may be blocked in the OS.
-func (a *App) cancelTreeIndexRunner() {
-	treeIndexRunnersMu.Lock()
-	var cancels []context.CancelFunc
-	if r := treeIndexRunners[a]; r != nil {
-		for _, req := range []*treeIndexRequest{r.current, r.pending} {
-			if req != nil {
-				cancels = append(cancels, req.cancel)
-			}
-		}
-		r.pending = nil
-		// Past the abandoned cap the canceled worker stays attached and the
-		// next request queues behind it.
-		a.detachTreeIndexRunnerLocked(r)
-	}
-	treeIndexRunnersMu.Unlock()
-	for _, cancel := range cancels {
-		cancel()
-	}
-}
 func (a *App) postTreeIndex(ctx context.Context, f func()) {
 	if ctx.Err() != nil {
 		return
@@ -471,14 +310,17 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 }
 func (a *App) refreshTreeIndex() {
 	if a.treeIndexReady {
-		a.startTreeIndexLoad(false)
+		a.startTreeIndexLoad()
 		return
 	}
 	a.invalidateTreeIndex()
 }
 func (a *App) invalidateTreeIndex() {
 	wasLoading := a.treeIndexLoading
-	a.cancelTreeIndexWork()
+	if a.treeIndexCancel != nil {
+		a.treeIndexCancel()
+		a.treeIndexCancel = nil
+	}
 	a.treeIndexSeq++
 	a.treeIndexLoading = false
 	a.treeIndexReady = false
