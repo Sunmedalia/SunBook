@@ -529,3 +529,22 @@ func TestSplitPaneInlayPartialFailureRetriesBoundedAndStopsOnPermanentError(t *t
 	}
 	permMu.Unlock()
 }
+
+func BenchmarkPaintUnwrappedLongLineWithHints(b *testing.B) {
+	a, _ := testApp(b)
+	a.cfg.WordWrap = "off"
+	line := strings.Repeat("x", 1<<20)
+	insertSource(a, line)
+	d := a.view().Doc
+	d.Buffer.Marks().ReplaceNamespace(inlayHintNamespace, buildInlayHintMarks(d.Buffer, []lsp.InlayHint{
+		{Position: lsp.Position{Character: 0}, Label: "first:"},
+		{Position: lsp.Position{Character: len(line)}, Label: "last:"},
+	}))
+	p := a.activeEditorPane()
+	a.drawEditorPane(p)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.drawEditorPane(p)
+	}
+}

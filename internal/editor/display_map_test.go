@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"strings"
 	"testing"
 
 	"sunbook/internal/text"
@@ -333,6 +334,75 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 			}
 			if totalInlays != tc.wantInlays {
 				t.Fatalf("rendered %d inlays across %d rows, want %d", totalInlays, len(rows), tc.wantInlays)
+			}
+		})
+	}
+}
+
+func TestClampInlaysForWidthLongLineAndUnicode(t *testing.T) {
+	// 1 MiB unwrapped line with normal width must skip clamping without scanning or allocating.
+	longLine := strings.Repeat("x", 1<<20)
+	hints := []InlineVirtual{
+		{ByteOffset: 0, Text: "first:", Kind: InlineVirtualInlayHint},
+		{ByteOffset: len(longLine), Text: "last:", Kind: InlineVirtualInlayHint},
+	}
+	gotNormal := clampInlaysForWidth(longLine, hints, 80, 4)
+	if len(gotNormal) != 2 || &gotNormal[0] != &hints[0] {
+		t.Fatalf("expected normal-width long line to reuse original slice without reallocating: %+v", gotNormal)
+	}
+
+	// Narrow width clamps only the leading hint and preserves the EOL hint.
+	gotNarrow := clampInlaysForWidth(longLine, []InlineVirtual{
+		{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint},
+		{ByteOffset: len(longLine), Text: "last:", Kind: InlineVirtualInlayHint},
+	}, 3, 4)
+	if len(gotNarrow) != 2 || gotNarrow[0].Text != "X…" || gotNarrow[1].Text != "last:" {
+		t.Fatalf("narrow long line clamp = %+v, want X… + last:", gotNarrow)
+	}
+
+	// Combining mark grapheme ("e\u0301", width 1) reserves 1 cell -> budget 2 -> "X…".
+	gotComb := clampInlaysForWidth("e\u0301z", []InlineVirtual{
+		{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint},
+	}, 3, 4)
+	if len(gotComb) != 1 || gotComb[0].Text != "X…" {
+		t.Fatalf("combining grapheme clamp = %+v, want X…", gotComb)
+	}
+
+	// Tab at byte 0 reserves 1 cell -> budget 2 -> "X…".
+	gotTab := clampInlaysForWidth("\tx", []InlineVirtual{
+		{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint},
+	}, 3, 4)
+	if len(gotTab) != 1 || gotTab[0].Text != "X…" {
+		t.Fatalf("tab grapheme clamp = %+v, want X…", gotTab)
+	}
+}
+
+func BenchmarkUnwrappedLongLineWithInlays(b *testing.B) {
+	for _, size := range []struct {
+		name  string
+		bytes int
+	}{{"4KiB", 4 << 10}, {"1MiB", 1 << 20}} {
+		b.Run(size.name, func(b *testing.B) {
+			line := strings.Repeat("x", size.bytes)
+			buf := text.New(line)
+			hints := []InlineVirtual{
+				{ByteOffset: 0, Text: "first:", Kind: InlineVirtualInlayHint},
+				{ByteOffset: len(line), Text: "last:", Kind: InlineVirtualInlayHint},
+			}
+			req := ViewportRequest{
+				Buffer: buf,
+				Height: 20,
+				Config: DisplayConfig{
+					WrapWidth: 80,
+					TabSize:   4,
+					Inlays:    func(int) []InlineVirtual { return hints },
+				},
+			}
+			rows := make([]DisplayRow, 0, 20)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows = BuildVisibleRowsInto(rows[:0], req)
 			}
 		})
 	}

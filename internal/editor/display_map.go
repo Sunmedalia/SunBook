@@ -472,11 +472,29 @@ func isSimpleASCII(s string) bool {
 	return true
 }
 
+func graphemeWidthAt(line string, off int) int {
+	if off < 0 || off >= len(line) {
+		return 1
+	}
+	b := line[off]
+	if b < 0x80 {
+		if b == '\t' {
+			return 1
+		}
+		// Printable/ASCII byte followed by another ASCII byte (or EOL) is a 1-cell grapheme.
+		if off+1 >= len(line) || line[off+1] < 0x80 {
+			return 1
+		}
+	}
+	_, _, w, _ := uniseg.FirstGraphemeClusterInString(line[off:], -1)
+	return max(1, w)
+}
+
 // clampInlaysForWidth ensures every non-EOL InlineVirtualInlayHint cluster
 // anchored at a grapheme of line fits within max(0, width - graphemeWidth)
 // cells so the source character following an inlay remains visible even in
-// narrow viewports. When nothing exceeds its budget, inlays is returned as-is
-// with zero allocations.
+// narrow viewports. Cost is O(len(inlays)) — never scanning line — and when
+// nothing exceeds its budget, inlays is returned as-is with zero allocations.
 func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int) []InlineVirtual {
 	if len(inlays) == 0 || width <= 0 || line == "" {
 		return inlays
@@ -484,63 +502,64 @@ func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int
 	if tabSize <= 0 {
 		tabSize = 4
 	}
-	hasNonEOLHint := false
-	for _, iv := range inlays {
-		if iv.Kind == InlineVirtualInlayHint && iv.ByteOffset < len(line) {
-			hasNonEOLHint = true
-			break
-		}
-	}
-	if !hasNonEOLHint {
-		return inlays
-	}
 
 	var out []InlineVirtual
 	copied := false
-	inlayIdx := 0
 
-	g := uniseg.NewGraphemes(line)
-	for g.Next() && inlayIdx < len(inlays) {
-		lo, _ := g.Positions()
-		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset < lo {
+	for i := 0; i < len(inlays); {
+		off := inlays[i].ByteOffset
+		groupStart := i
+		i++
+		for i < len(inlays) && inlays[i].ByteOffset == off {
+			i++
+		}
+		// Skip out-of-range and EOL inlays completely (they follow all source glyphs).
+		if off < 0 || off >= len(line) {
 			if copied {
-				out = append(out, inlays[inlayIdx])
+				out = append(out, inlays[groupStart:i]...)
 			}
-			inlayIdx++
-		}
-		groupStart := inlayIdx
-		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset == lo {
-			inlayIdx++
-		}
-		if groupStart == inlayIdx {
 			continue
 		}
-		gw := max(1, g.Width())
-		if g.Str() == "\t" {
-			gw = 1
-		}
-		budget := max(0, width-gw)
 
 		hintTotal := 0
-		for i := groupStart; i < inlayIdx; i++ {
-			if inlays[i].Kind == InlineVirtualInlayHint {
-				hintTotal += inlays[i].DisplayWidth(tabSize)
+		for j := groupStart; j < i; j++ {
+			if inlays[j].Kind == InlineVirtualInlayHint {
+				hintTotal += inlays[j].DisplayWidth(tabSize)
 			}
 		}
-		if hintTotal <= budget {
+		if hintTotal == 0 {
 			if copied {
-				out = append(out, inlays[groupStart:inlayIdx]...)
+				out = append(out, inlays[groupStart:i]...)
 			}
 			continue
 		}
+
+		// Terminal graphemes are at most 2 cells wide; skip line inspection entirely
+		// when the hint cluster clearly leaves room for any following grapheme.
+		if hintTotal+2 <= width {
+			if copied {
+				out = append(out, inlays[groupStart:i]...)
+			}
+			continue
+		}
+
+		gw := graphemeWidthAt(line, off)
+		budget := max(0, width-gw)
+		if hintTotal <= budget {
+			if copied {
+				out = append(out, inlays[groupStart:i]...)
+			}
+			continue
+		}
+
 		if !copied {
 			out = make([]InlineVirtual, 0, len(inlays))
 			out = append(out, inlays[:groupStart]...)
 			copied = true
 		}
 		rem := budget
-		for i := groupStart; i < inlayIdx; i++ {
-			iv := inlays[i]
+		for j := groupStart; j < i; j++ {
+			iv := inlays[j]
 			if iv.Kind != InlineVirtualInlayHint {
 				out = append(out, iv)
 				continue
@@ -559,7 +578,6 @@ func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int
 	if !copied {
 		return inlays
 	}
-	out = append(out, inlays[inlayIdx:]...)
 	return out
 }
 
