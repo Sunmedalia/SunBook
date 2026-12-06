@@ -80,7 +80,7 @@ func TestEditKeepsShiftedHighlightUntilRetokenized(t *testing.T) {
 	d.Path = "main.go"
 	insertSource(a, "package main\n\nfunc main() {}\n")
 	spans := syntaxSpans(d.Path, d.Buffer.String(), a.base, a.themeSyntax)
-	a.highlight[d] = highlights{d.Buffer.Version, spans}
+	a.highlight[d] = highlights{Version: d.Buffer.Version, Spans: spans, Start: 0, End: d.Buffer.Len()}
 	keyword := spans[0].Style
 	v.Selections = []text.Selection{{Anchor: 0, Head: 0}}
 	if !d.Buffer.Apply([]text.Edit{{Start: 0, End: 0, Text: "// note\n"}}, v.Selections, v.Selections) {
