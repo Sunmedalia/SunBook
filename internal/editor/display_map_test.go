@@ -312,6 +312,17 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 			},
 			wantInlays: 1,
 		},
+		{
+			name:   "tab inside direct InlineVirtual wraps consistently at non-zero column",
+			line:   "aQ",
+			inlays: []InlineVirtual{{ByteOffset: 1, Text: "abc\t", Kind: InlineVirtualInlayHint}},
+			width:  6,
+			wantSegs: []WrapSegment{
+				{StartByte: 0, EndByte: 1, Width: 1},
+				{StartByte: 1, EndByte: 2, Width: 5},
+			},
+			wantInlays: 1,
+		},
 	}
 
 	for _, tc := range cases {

@@ -335,6 +335,34 @@ func (iv InlineVirtual) DisplayWidth(tabSize int) int {
 	return w
 }
 
+// DisplayWidthAt returns the visual terminal cell width of iv when rendered
+// starting at visual column startCol, matching render.go's tab-stop expansion.
+func (iv InlineVirtual) DisplayWidthAt(startCol, tabSize int) int {
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	if strings.IndexByte(iv.Text, '\t') < 0 {
+		return iv.DisplayWidth(tabSize)
+	}
+	base := max(0, startCol)
+	col := base
+	if iv.PaddingLeft {
+		col++
+	}
+	g := uniseg.NewGraphemes(iv.Text)
+	for g.Next() {
+		if g.Str() == "\t" {
+			col += tabSize - col%tabSize
+		} else {
+			col += max(1, g.Width())
+		}
+	}
+	if iv.PaddingRight {
+		col++
+	}
+	return col - base
+}
+
 // DisplayRowKind distinguishes buffer-backed screen rows from virtual block rows.
 type DisplayRowKind uint8
 
@@ -640,7 +668,7 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 	if line == "" {
 		w := 0
 		for _, iv := range inlays {
-			w += iv.DisplayWidth(tabSize)
+			w += iv.DisplayWidthAt(w, tabSize)
 		}
 		return []WrapSegment{{StartByte: 0, EndByte: 0, Width: w}}
 	}
@@ -661,16 +689,24 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 		lo, hi := g.Positions()
 		// Any stray inlays strictly before lo belong to the preceding bytes of the current segment.
 		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset < lo {
-			col += inlays[inlayIdx].DisplayWidth(tabSize)
+			col += inlays[inlayIdx].DisplayWidthAt(col, tabSize)
 			inlayIdx++
 		}
 		// Inlays anchored at lo are owned by the segment containing lo (see sliceInlaysForSegment),
 		// so measure them together with the grapheme at lo as one indivisible cluster.
-		inlaysW := 0
+		groupStart := inlayIdx
 		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset == lo {
-			inlaysW += inlays[inlayIdx].DisplayWidth(tabSize)
 			inlayIdx++
 		}
+		groupEnd := inlayIdx
+		inlaysWidthAt := func(startCol int) int {
+			w := 0
+			for j := groupStart; j < groupEnd; j++ {
+				w += inlays[j].DisplayWidthAt(startCol+w, tabSize)
+			}
+			return w
+		}
+		inlaysW := inlaysWidthAt(col)
 		str := g.Str()
 		gw := max(1, g.Width())
 		if str == "\t" {
@@ -681,11 +717,12 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 			breakW := col
 			if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
 				carriedCol := segmentWidthWithInlays(line, lastSpaceByte, lo, inlays, tabSize)
+				carriedInlaysW := inlaysWidthAt(carriedCol)
 				carriedGW := gw
 				if str == "\t" {
-					carriedGW = tabSize - (carriedCol+inlaysW)%tabSize
+					carriedGW = tabSize - (carriedCol+carriedInlaysW)%tabSize
 				}
-				if carriedCol+inlaysW+carriedGW <= width {
+				if carriedCol+carriedInlaysW+carriedGW <= width {
 					breakAt = lastSpaceByte
 					breakW = lastSpaceWidth
 				}
@@ -699,6 +736,7 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 			} else {
 				col = 0
 			}
+			inlaysW = inlaysWidthAt(col)
 			if str == "\t" {
 				gw = tabSize - (col+inlaysW)%tabSize
 			}
@@ -710,7 +748,7 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 		}
 	}
 	for inlayIdx < len(inlays) {
-		col += inlays[inlayIdx].DisplayWidth(tabSize)
+		col += inlays[inlayIdx].DisplayWidthAt(col, tabSize)
 		inlayIdx++
 	}
 	segs = append(segs, WrapSegment{StartByte: segStart, EndByte: len(line), Width: col})
@@ -728,7 +766,7 @@ func segmentWidthWithInlays(line string, startByte, endByte int, inlays []Inline
 		lo, _ := g.Positions()
 		abs := startByte + lo
 		for idx < len(inlays) && inlays[idx].ByteOffset <= abs {
-			col += inlays[idx].DisplayWidth(tabSize)
+			col += inlays[idx].DisplayWidthAt(col, tabSize)
 			idx++
 		}
 		if g.Str() == "\t" {
@@ -738,7 +776,7 @@ func segmentWidthWithInlays(line string, startByte, endByte int, inlays []Inline
 		}
 	}
 	for idx < len(inlays) && inlays[idx].ByteOffset < endByte {
-		col += inlays[idx].DisplayWidth(tabSize)
+		col += inlays[idx].DisplayWidthAt(col, tabSize)
 		idx++
 	}
 	return col
@@ -1012,32 +1050,13 @@ func VisualColForOffset(line string, dr DisplayRow, byteInLine, tabSize int) int
 	}
 	col := 0
 	inlayIdx := 0
-	advanceInlays := func(pos int, inclusiveInlayHint bool) {
-		for inlayIdx < len(dr.Inlays) {
-			iv := dr.Inlays[inlayIdx]
-			if iv.ByteOffset > pos {
-				break
-			}
-			if iv.ByteOffset == pos {
-				if iv.Kind == InlineVirtualGhost {
-					if !inclusiveInlayHint {
-						break
-					}
-				} else if !inclusiveInlayHint {
-					break
-				}
-			}
-			col += iv.DisplayWidth(tabSize)
-			inlayIdx++
-		}
-	}
 	g := uniseg.NewGraphemes(line[dr.StartByte:target])
 	for g.Next() {
 		lo, _ := g.Positions()
 		abs := dr.StartByte + lo
 		// All inlays strictly at or before this consumed character precede the cursor.
 		for inlayIdx < len(dr.Inlays) && dr.Inlays[inlayIdx].ByteOffset <= abs {
-			col += dr.Inlays[inlayIdx].DisplayWidth(tabSize)
+			col += dr.Inlays[inlayIdx].DisplayWidthAt(col, tabSize)
 			inlayIdx++
 		}
 		if g.Str() == "\t" {
@@ -1051,13 +1070,12 @@ func VisualColForOffset(line string, dr DisplayRow, byteInLine, tabSize int) int
 	for inlayIdx < len(dr.Inlays) && dr.Inlays[inlayIdx].ByteOffset <= target {
 		iv := dr.Inlays[inlayIdx]
 		if iv.ByteOffset < target || (iv.Kind == InlineVirtualInlayHint && target < len(line)) {
-			col += iv.DisplayWidth(tabSize)
+			col += iv.DisplayWidthAt(col, tabSize)
 			inlayIdx++
 		} else {
 			break
 		}
 	}
-	_ = advanceInlays
 	return col
 }
 
@@ -1104,7 +1122,7 @@ func DisplayOffsetAtCol(line string, dr DisplayRow, targetCol, tabSize int) int 
 		lo, hi := g.Positions()
 		absLo := dr.StartByte + lo
 		for inlayIdx < len(dr.Inlays) && dr.Inlays[inlayIdx].ByteOffset <= absLo {
-			iw := dr.Inlays[inlayIdx].DisplayWidth(tabSize)
+			iw := dr.Inlays[inlayIdx].DisplayWidthAt(col, tabSize)
 			if targetCol < col+iw {
 				return absLo
 			}

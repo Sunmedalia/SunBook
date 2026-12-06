@@ -617,13 +617,15 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 	}
 }
 
+var inlayHintLabelReplacer = strings.NewReplacer("\r", "", "\n", " ", "\t", " ")
+
 func buildInlayHintMarks(b *text.Buffer, hints []lsp.InlayHint) []text.Mark {
 	if b == nil || len(hints) == 0 {
 		return nil
 	}
 	marks := make([]text.Mark, 0, len(hints))
 	for _, h := range hints {
-		label := strings.ReplaceAll(strings.ReplaceAll(h.Label, "\r", ""), "\n", " ")
+		label := inlayHintLabelReplacer.Replace(h.Label)
 		if strings.TrimSpace(label) == "" {
 			continue
 		}

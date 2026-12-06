@@ -375,6 +375,47 @@ func TestNarrowViewportLeadingInlayKeepsSourceCursorAndClickConsistent(t *testin
 			t.Fatalf("click on wide glyph %U mapped to %d, want 0", []rune(tc.glyph)[0], off)
 		}
 	}
+
+	// Tabs inside LSP inlay hint labels must be normalized so non-zero column wrap,
+	// rendering, cursor position, and click hit-testing all agree and never hide source text.
+	atab, _ := testApp(t)
+	atab.cfg.WordWrap = "on"
+	insertSource(atab, "aQ")
+	vtab := atab.view()
+	ptab := atab.activeEditorPane()
+	gtab := atab.gutter(vtab)
+	vtab.Doc.Buffer.Marks().ReplaceNamespace(inlayHintNamespace, buildInlayHintMarks(vtab.Doc.Buffer, []lsp.InlayHint{
+		{Position: lsp.Position{Character: 1}, Label: "abc\t"},
+	}))
+	// Width 6: "a" (1) + "abc " (4) + "Q" (1) fits on one row with Q at col 5.
+	ptab.BodyRect.W = gtab + atab.editorScrollbarWidthForPane(ptab) + 6
+	atab.drawEditorPane(ptab)
+	if got := screenRowSlice(atab, ptab.BodyRect.X+gtab, ptab.BodyRect.Y, 6); got != "aabc Q" {
+		t.Fatalf("width-6 tab hint rendered %q, want %q", got, "aabc Q")
+	}
+	if col := editor.VisualColForOffset("aQ", ptab.EditorRows[0], 1, atab.docTabSize(vtab.Doc)); col != 5 {
+		t.Fatalf("width-6 tab hint VisualColForOffset(1) = %d, want 5", col)
+	}
+	if off := atab.offsetAtPane(ptab, ptab.BodyRect.X+gtab+5, ptab.BodyRect.Y); off != 1 {
+		t.Fatalf("width-6 click on Q mapped to %d, want 1", off)
+	}
+	// Width 5: wraps cleanly onto row 1 ("abc Q") with click on row 1 col 4 -> byte 1 ('Q').
+	ptab.BodyRect.W = gtab + atab.editorScrollbarWidthForPane(ptab) + 5
+	atab.drawEditorPane(ptab)
+	if len(ptab.EditorRows) != 2 {
+		t.Fatalf("width-5 tab hint expected 2 wrapped rows, got %+v", ptab.EditorRows)
+	}
+	row0 := screenRowSlice(atab, ptab.BodyRect.X+gtab, ptab.BodyRect.Y, 5)
+	row1 := screenRowSlice(atab, ptab.BodyRect.X+gtab, ptab.BodyRect.Y+1, 5)
+	if !strings.HasPrefix(row0, "a") || row1 != "abc Q" {
+		t.Fatalf("width-5 wrapped tab hint rendered %q | %q, want a | abc Q", row0, row1)
+	}
+	if off := atab.offsetAtPane(ptab, ptab.BodyRect.X+gtab+4, ptab.BodyRect.Y+1); off != 1 {
+		t.Fatalf("width-5 wrapped click on Q mapped to %d, want 1", off)
+	}
+	if off := atab.offsetAtPane(ptab, ptab.BodyRect.X+gtab+5, ptab.BodyRect.Y+1); off != 2 {
+		t.Fatalf("width-5 wrapped click after Q mapped to %d, want 2", off)
+	}
 }
 
 func TestSplitPaneInlayPartialFailureRetriesBoundedAndStopsOnPermanentError(t *testing.T) {
