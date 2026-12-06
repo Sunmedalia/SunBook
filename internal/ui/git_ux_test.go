@@ -50,7 +50,11 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 	}
 	doc := a.view().Doc
 	waitUpdates(t, a, func() bool {
-		return a.gitUX != nil && a.gitUX.gutterDocs[doc] != nil && a.gitUX.gutterDocs[doc].baseLoaded
+		if a.gitUX == nil {
+			return false
+		}
+		st := a.gitUX.gutterDocs[doc]
+		return st != nil && !st.computing && st.isDiffCurrent(doc)
 	})
 	fetchSeq := a.gitUX.gutterDocs[doc].fetchSeq
 
@@ -72,6 +76,15 @@ func TestEditorGitGutterLiveEditsDiagnosticsAndNavigation(t *testing.T) {
 	edited := "package demo\n\nfunc alpha() {\n\ta := 1\n\tx := 99\n\tb := 2\n\tc := 3\n}\n\nfunc beta() {\n\te := 5\n}\n"
 	a.apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: edited}})
 	a.view().Set(0, false)
+	due, ok := a.gitUX.gutterDue[doc]
+	if !ok {
+		t.Fatal("expected debounced gutter diff deadline after edit")
+	}
+	a.runScheduledGitUX(due)
+	waitUpdates(t, a, func() bool {
+		st := a.gitUX.gutterDocs[doc]
+		return st != nil && !st.computing && st.isDiffCurrent(doc)
+	})
 	a.draw()
 
 	if a.gitUX.gutterDocs[doc].fetchSeq != fetchSeq {

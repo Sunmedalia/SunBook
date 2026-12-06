@@ -105,17 +105,30 @@ type tokenSpan struct {
 type highlights struct {
 	Version int
 	Spans   []tokenSpan
+	Start   int
+	End     int
+	Ranges  []syntax.ByteRange
 }
 type docSyntaxState struct {
-	doc          *syntax.Document
-	path         string
-	buffer       *text.Buffer
-	pendingEdits []gotreesitter.InputEdit
-	needsFull    bool
-	folds        []syntax.FoldRange
-	symbols      []syntax.CompletionSymbol
-	lastSymbols  []syntax.SymbolCrumb
-	closed       bool
+	doc               *syntax.Document
+	docVersion        int
+	docBuffer         *text.Buffer
+	path              string
+	buffer            *text.Buffer
+	pendingEdits      []gotreesitter.InputEdit
+	needsFull         bool
+	rangePending      bool
+	folds             []syntax.FoldRange
+	symbols           []syntax.CompletionSymbol
+	lastSymbols       []syntax.SymbolCrumb
+	closed            bool
+	parseCount        int
+	queryCount        int
+	lastQueryVersion  int
+	lastQueryBuffer   *text.Buffer
+	lastQueryPath     string
+	lastQueryThemeSeq int
+	lastQueryRanges   []syntax.ByteRange
 }
 type App struct {
 	screen                                                tcell.Screen
@@ -245,6 +258,8 @@ type App struct {
 	highlightPending                                      map[*editor.Document]int
 	highlightDue                                          map[*editor.Document]time.Time
 	highlightRunning                                      map[*editor.Document]bool
+	highlightViews                                        map[*editor.View]renderedHighlightView
+	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	completionCancel                                      context.CancelFunc
 	completionAcceptCancel                                context.CancelFunc
@@ -434,7 +449,6 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.initPaneTree()
 	a.highlightDue = map[*editor.Document]time.Time{}
 	a.sidebarView = "Explorer"
-	a.searchOptions.Regex = true
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
@@ -847,7 +861,15 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
 	if hl := a.highlight[d]; hl.Version == d.Buffer.Version-1 && len(d.Buffer.LastEdits) > 0 {
-		a.highlight[d] = highlights{d.Buffer.Version, shiftSpans(hl.Spans, d.Buffer.LastEdits)}
+		ranges := shiftByteRanges(hl.coveredRanges(), d.Buffer.LastEdits, d.Buffer.Len())
+		start, end := byteRangesBounds(ranges)
+		a.highlight[d] = highlights{
+			Version: d.Buffer.Version,
+			Spans:   shiftSpans(hl.Spans, d.Buffer.LastEdits),
+			Start:   start,
+			End:     end,
+			Ranges:  ranges,
+		}
 	}
 	if st := a.syntaxDocs[d]; st != nil {
 		if st.buffer != d.Buffer || st.path != d.Path {
@@ -1212,6 +1234,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
 		delete(a.highlightDue, d)
+		a.clearHighlightViews(d)
 		if st := a.syntaxDocs[d]; st != nil {
 			st.closed = true
 			if st.doc != nil {

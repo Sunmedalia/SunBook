@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"runtime"
 	"strings"
 	"sync"
@@ -202,8 +203,7 @@ func PathAllowed(rel string, options Options) bool {
 	return true
 }
 
-// CompilePattern builds the Go regexp matching query under options.
-func CompilePattern(query string, options Options) (*regexp.Regexp, error) {
+func patternString(query string, options Options) string {
 	pattern := query
 	if !options.Regex {
 		pattern = regexp.QuoteMeta(pattern)
@@ -211,7 +211,12 @@ func CompilePattern(query string, options Options) (*regexp.Regexp, error) {
 	if !options.Case && strings.IndexFunc(query, unicode.IsUpper) < 0 {
 		pattern = "(?i)" + pattern
 	}
-	return regexp.Compile(pattern)
+	return pattern
+}
+
+// CompilePattern builds the Go regexp matching query under options.
+func CompilePattern(query string, options Options) (*regexp.Regexp, error) {
+	return regexp.Compile(patternString(query, options))
 }
 
 func wordRune(r rune) bool {
@@ -355,9 +360,137 @@ func Builtin(ctx context.Context, root, query string, options Options, publish f
 
 type prefilterFunc func([]byte) bool
 
-func newPrefilter(query string, options Options, pattern *regexp.Regexp) prefilterFunc {
-	if options.Regex || query == "" {
+type requiredLiteral struct {
+	text     string
+	foldCase bool
+}
+
+func collectRequiredLiterals(re *syntax.Regexp, out *[]requiredLiteral) {
+	if re == nil {
+		return
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		if len(re.Rune) > 0 {
+			*out = append(*out, requiredLiteral{
+				text:     string(re.Rune),
+				foldCase: re.Flags&syntax.FoldCase != 0,
+			})
+		}
+	case syntax.OpCapture, syntax.OpPlus:
+		if len(re.Sub) == 1 {
+			collectRequiredLiterals(re.Sub[0], out)
+		}
+	case syntax.OpRepeat:
+		if re.Min >= 1 && len(re.Sub) == 1 {
+			collectRequiredLiterals(re.Sub[0], out)
+		}
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			collectRequiredLiterals(sub, out)
+		}
+	}
+}
+
+func buildLiteralPrefilter(lit requiredLiteral) (fn prefilterFunc, folded bool, exoticCount int, ok bool) {
+	if lit.text == "" {
+		return nil, false, 0, false
+	}
+	for _, r := range lit.text {
+		if r == utf8.RuneError {
+			return nil, false, 0, false
+		}
+	}
+	if !lit.foldCase {
+		needle := []byte(lit.text)
+		return func(data []byte) bool {
+			return bytes.Contains(data, needle)
+		}, false, 0, true
+	}
+	var exotic [][]byte
+	var seenExotic map[rune]bool
+	hasFold := false
+	// Non-ASCII runes with no SimpleFold variants (e.g. CJK) only match their exact
+	// UTF-8 bytes under (?i); lowerASCII leaves bytes >= 0x80 untouched so
+	// containsFoldASCII compares them byte-for-byte safely. Only non-ASCII runes
+	// that actually have case-fold variants (e.g. é/É) disable prefiltering.
+	for _, r := range lit.text {
+		ascii := r < utf8.RuneSelf && unicode.IsLetter(r)
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			hasFold = true
+			if !ascii {
+				return nil, false, 0, false
+			}
+			if f >= utf8.RuneSelf {
+				if seenExotic == nil {
+					seenExotic = make(map[rune]bool)
+				}
+				if !seenExotic[f] {
+					seenExotic[f] = true
+					exotic = append(exotic, []byte(string(f)))
+				}
+			}
+		}
+	}
+	if !hasFold {
+		needle := []byte(lit.text)
+		return func(data []byte) bool {
+			return bytes.Contains(data, needle)
+		}, false, 0, true
+	}
+	needle := []byte(lit.text)
+	for i, c := range needle {
+		needle[i] = lowerASCII(c)
+	}
+	return func(data []byte) bool {
+		for _, e := range exotic {
+			if bytes.Contains(data, e) {
+				return true
+			}
+		}
+		return containsFoldASCII(data, needle)
+	}, true, len(exotic), true
+}
+
+func newRegexPrefilter(query string, options Options) prefilterFunc {
+	re, err := syntax.Parse(patternString(query, options), syntax.Perl)
+	if err != nil {
 		return nil
+	}
+	var literals []requiredLiteral
+	collectRequiredLiterals(re, &literals)
+	var (
+		best       prefilterFunc
+		bestLen    int
+		bestFolded bool
+		bestExotic int
+	)
+	for _, lit := range literals {
+		fn, folded, exotic, ok := buildLiteralPrefilter(lit)
+		if !ok {
+			continue
+		}
+		n := len(lit.text)
+		better := best == nil ||
+			n > bestLen ||
+			(n == bestLen && !folded && bestFolded) ||
+			(n == bestLen && folded == bestFolded && exotic < bestExotic)
+		if better {
+			best = fn
+			bestLen = n
+			bestFolded = folded
+			bestExotic = exotic
+		}
+	}
+	return best
+}
+
+func newPrefilter(query string, options Options, pattern *regexp.Regexp) prefilterFunc {
+	if query == "" {
+		return nil
+	}
+	if options.Regex {
+		return newRegexPrefilter(query, options)
 	}
 	if options.Case || strings.IndexFunc(query, unicode.IsUpper) >= 0 {
 		return pattern.Match

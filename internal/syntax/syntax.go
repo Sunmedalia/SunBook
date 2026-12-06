@@ -226,6 +226,7 @@ func HighlightSource(path string, source []byte) ([]Span, bool) {
 
 type rawCapture struct {
 	start, end int
+	origLen    int
 	token      chroma.TokenType
 	pattern    int
 	order      int
@@ -248,7 +249,7 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 			if e <= minByte || s >= maxByte || e <= s {
 				continue
 			}
-			raw = append(raw, rawCapture{start: max(s, minByte), end: min(e, maxByte), token: tok, pattern: m.PatternIndex, order: order})
+			raw = append(raw, rawCapture{start: max(s, minByte), end: min(e, maxByte), origLen: e - s, token: tok, pattern: m.PatternIndex, order: order})
 			order++
 		}
 	}
@@ -261,7 +262,7 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 		if raw[i].start != raw[j].start {
 			return raw[i].start < raw[j].start
 		}
-		li, lj := raw[i].end-raw[i].start, raw[j].end-raw[j].start
+		li, lj := raw[i].origLen, raw[j].origLen
 		if li != lj {
 			return li < lj // narrower first
 		}
@@ -329,7 +330,7 @@ func collectSpans(cursor *gotreesitter.QueryCursor, minByte, maxByte int) []Span
 		}
 		best := active[0]
 		for _, a := range active[1:] {
-			al, bl := a.end-a.start, best.end-best.start
+			al, bl := a.origLen, best.origLen
 			if al < bl || (al == bl && (a.pattern > best.pattern || (a.pattern == best.pattern && a.order > best.order))) {
 				best = a
 			}

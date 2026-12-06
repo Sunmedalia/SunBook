@@ -310,6 +310,8 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 		a.screen = a.detachedScreen
 	}
 	a.attached = false
+	// Invalidate viewport snapshots from the last attached draw.
+	a.highlightDrawFrame++
 	a.windowFocused = false
 	a.syncTerminalFocus()
 	a.clientHandle = nil

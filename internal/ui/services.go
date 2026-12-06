@@ -33,8 +33,11 @@ func readTreeBackend(ctx context.Context, ws workspace.Backend, root string, exp
 	return entries, truncated
 }
 func (a *App) scanTree() {
-	a.invalidateTreeIndex()
+	a.refreshTreeIndex()
 	a.invalidatePickerPreview("")
+	a.rescanTreeLayout()
+}
+func (a *App) rescanTreeLayout() {
 	if a.treeCancel != nil {
 		a.treeCancel()
 	}
@@ -80,7 +83,7 @@ func (a *App) toggleTree() {
 	a.selectTree(a.treeSelected)
 	if e.Dir {
 		a.expanded[e.Path] = !a.expanded[e.Path]
-		a.scanTree()
+		a.rescanTreeLayout()
 	} else {
 		a.showError(a.open(e.Path))
 	}
@@ -110,20 +113,22 @@ func (a *App) flushHighlights() {
 			continue
 		}
 		delete(a.highlightDue, d)
-		a.highlightRunning[d] = true
 		a.runHighlight(d)
 	}
 }
 func (a *App) runHighlight(d *editor.Document) {
-	version := d.Buffer.Version
+	if d == nil || d.Buffer == nil || a.highlightRunning[d] {
+		return
+	}
+	buf := d.Buffer
+	version := buf.Version
 	path := d.Path
 	bg := a.base
 	syntaxName, themeSeq := a.themeSyntax, a.themeSeq
 	font := a.fontDisplay()
 	if syntax.Supported(path) {
-		if d.Buffer.Len() > syntax.MaxFileBytes {
+		if buf.Len() > syntax.MaxFileBytes {
 			delete(a.highlight, d)
-			delete(a.highlightRunning, d)
 			return
 		}
 		if a.syntaxDocs == nil {
@@ -131,22 +136,39 @@ func (a *App) runHighlight(d *editor.Document) {
 		}
 		st := a.syntaxDocs[d]
 		if st == nil {
-			st = &docSyntaxState{path: path, buffer: d.Buffer, needsFull: true}
+			st = &docSyntaxState{path: path, buffer: buf, needsFull: true}
 			a.syntaxDocs[d] = st
 		}
 		edits := st.pendingEdits
 		st.pendingEdits = nil
-		full := st.needsFull || st.doc == nil || st.path != path || st.buffer != d.Buffer
+		st.rangePending = false
+		queryOnly := st.doc != nil &&
+			!st.needsFull &&
+			len(edits) == 0 &&
+			st.path == path &&
+			st.buffer == buf &&
+			st.docBuffer == buf &&
+			st.docVersion == version
+		full := !queryOnly && (st.needsFull || st.doc == nil || st.path != path || st.buffer != buf || st.docBuffer != buf)
 		st.needsFull = false
 		st.path = path
-		st.buffer = d.Buffer
+		st.buffer = buf
+		ranges := a.highlightViewportRanges(d)
 		// Transfer exclusive tree ownership to the worker while highlightRunning[d] is true.
 		treeDoc := st.doc
 		st.doc = nil
-		s := d.Buffer.String()
+		a.highlightRunning[d] = true
+		var s string
+		if !queryOnly {
+			s = buf.String()
+		}
 		go func() {
 			var doc *syntax.Document
-			if full || treeDoc == nil {
+			var folds []syntax.FoldRange
+			var symbols []syntax.CompletionSymbol
+			if queryOnly {
+				doc = treeDoc
+			} else if full || treeDoc == nil {
 				if treeDoc != nil {
 					treeDoc.Close()
 				}
@@ -160,48 +182,72 @@ func (a *App) runHighlight(d *editor.Document) {
 				}
 			}
 			var rawSpans []syntax.Span
-			var folds []syntax.FoldRange
-			var symbols []syntax.CompletionSymbol
 			if doc != nil {
-				rawSpans = doc.HighlightAll()
-				folds = doc.FoldRanges()
-				symbols = doc.CompletionSymbols()
+				for _, r := range ranges {
+					rawSpans = append(rawSpans, doc.HighlightRange(r.Start, r.End)...)
+				}
+				if !queryOnly {
+					folds = doc.FoldRanges()
+					symbols = doc.CompletionSymbols()
+				}
 			}
 			spans := styleSyntaxSpansWithFont(rawSpans, bg, syntaxName, font)
 			a.post(func() {
 				delete(a.highlightRunning, d)
-				if st.closed {
+				if st.closed || a.syntaxDocs[d] != st {
 					if doc != nil {
 						doc.Close()
 					}
 					return
 				}
 				st.doc = doc
-				st.folds = folds
-				st.symbols = symbols
+				st.rangePending = false
+				if !queryOnly {
+					st.docVersion = version
+					st.docBuffer = buf
+					st.folds = folds
+					st.symbols = symbols
+					st.parseCount++
+				}
 				if themeSeq != a.themeSeq {
 					return
 				}
-				for _, open := range a.docs {
-					if open == d {
-						if d.Buffer.Version == version {
-							a.highlight[d] = highlights{version, spans}
-						} else {
-							a.highlightDue[d] = time.Now()
-						}
-						break
-					}
+				if !a.isDocumentOpen(d) {
+					return
+				}
+				if d.Buffer != buf || d.Buffer.Version != version || d.Path != path {
+					a.highlightDue[d] = time.Now()
+					return
+				}
+				rangeStart, rangeEnd := byteRangesBounds(ranges)
+				a.highlight[d] = highlights{
+					Version: version,
+					Spans:   spans,
+					Start:   rangeStart,
+					End:     rangeEnd,
+					Ranges:  ranges,
+				}
+				if len(ranges) > 0 {
+					st.queryCount++
+				}
+				st.lastQueryVersion = version
+				st.lastQueryBuffer = buf
+				st.lastQueryPath = path
+				st.lastQueryThemeSeq = themeSeq
+				st.lastQueryRanges = ranges
+				if doc != nil && a.highlightViewportNeedsRequery(d) && !a.highlightQueryMatchesLast(d, st) {
+					a.highlightDue[d] = time.Now()
 				}
 			})
 		}()
 		return
 	}
-	if d.Buffer.Len() > 2*1024*1024 {
+	if buf.Len() > 2*1024*1024 {
 		delete(a.highlight, d)
-		delete(a.highlightRunning, d)
 		return
 	}
-	s := d.Buffer.String()
+	a.highlightRunning[d] = true
+	s := buf.String()
 	go func() {
 		spans := syntaxSpansWithFont(path, s, bg, syntaxName, font)
 		a.post(func() {
@@ -209,11 +255,22 @@ func (a *App) runHighlight(d *editor.Document) {
 			if themeSeq != a.themeSeq {
 				return
 			}
-			for _, open := range a.docs {
-				if open == d && d.Buffer.Version == version {
-					a.highlight[d] = highlights{version, spans}
-					break
-				}
+			if !a.isDocumentOpen(d) {
+				return
+			}
+			if d.Buffer != buf || d.Buffer.Version != version || d.Path != path {
+				return
+			}
+			var fullRanges []syntax.ByteRange
+			if len(s) > 0 {
+				fullRanges = []syntax.ByteRange{{Start: 0, End: len(s)}}
+			}
+			a.highlight[d] = highlights{
+				Version: version,
+				Spans:   spans,
+				Start:   0,
+				End:     len(s),
+				Ranges:  fullRanges,
 			}
 		})
 	}()
