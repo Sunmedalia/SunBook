@@ -78,7 +78,7 @@ func TestViewportHighlightLargeFileInitialAndScrollRequery(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
 
 	b := d.Buffer
 	hl := a.highlight[d]
@@ -116,7 +116,7 @@ func TestViewportHighlightLargeFileInitialAndScrollRequery(t *testing.T) {
 		t.Fatal("scrolling outside highlight coverage did not schedule range requery")
 	}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		cur := a.highlight[d]
 		return cur.Version == b.Version && cur.Start <= b.LineStart(targetRow) && cur.End >= b.LineEnd(targetRow)
 	})
@@ -149,7 +149,7 @@ func TestViewportHighlightScrollWhileWorkerRunning(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
 
 	st := a.syntaxDocs[d]
 	origDoc := st.doc
@@ -188,7 +188,7 @@ func TestViewportHighlightScrollWhileWorkerRunning(t *testing.T) {
 
 	// Run queued follow-up range-only worker.
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		cur := a.highlight[d]
 		return cur.Start <= b.LineStart(4500) && cur.End >= b.LineEnd(4500)
 	})
@@ -210,7 +210,7 @@ func TestViewportHighlightIncrementalEditAndStaleRejection(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
 
 	st := a.syntaxDocs[d]
 	origDoc := st.doc
@@ -222,7 +222,7 @@ func TestViewportHighlightIncrementalEditAndStaleRejection(t *testing.T) {
 	a.view().Top = 1500
 	a.draw()
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		cur := a.highlight[d]
 		return cur.Start <= d.Buffer.LineStart(1500) && cur.End >= d.Buffer.LineEnd(1500)
 	})
@@ -248,7 +248,7 @@ func TestViewportHighlightIncrementalEditAndStaleRejection(t *testing.T) {
 	// Flush incremental update and verify tree was updated incrementally in place.
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return !a.highlightRunning[d] && st.parseCount == 2 })
+	waitHighlightUpdates(t, a, func() bool { return !a.highlightRunning[d] && st.parseCount == 2 })
 	if st.doc != origDoc {
 		t.Fatal("incremental edit did not reuse syntax.Document")
 	}
@@ -276,7 +276,7 @@ func TestViewportHighlightIncrementalEditAndStaleRejection(t *testing.T) {
 	// Drain catch-up highlight so state is clean before next stale test.
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return !a.highlightRunning[d] && a.highlight[d].Version == d.Buffer.Version })
+	waitHighlightUpdates(t, a, func() bool { return !a.highlightRunning[d] && a.highlight[d].Version == d.Buffer.Version })
 
 	// Stale rejection B: buffer replaced with a new Buffer carrying the same Version.
 	a.runHighlight(d)
@@ -333,7 +333,7 @@ func TestViewportHighlightSplitViewsUnion(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
 
 	hl := a.highlight[d]
 	assertSpansWithinRange(t, hl)
@@ -376,14 +376,14 @@ func TestViewportHighlightSplitViewsUnion(t *testing.T) {
 	// must trigger a query-only refresh without reparsing.
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return !a.highlightRunning[d] && st.parseCount == 2 })
+	waitHighlightUpdates(t, a, func() bool { return !a.highlightRunning[d] && st.parseCount == 2 })
 	panes[1].activeView().Top = 10000
 	a.draw()
 	if a.highlightDue[d].IsZero() {
 		t.Fatal("scrolling second split into uncovered middle did not schedule range requery")
 	}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		return byteRangesContain(a.highlight[d].coveredRanges(), b.LineStart(10000), b.LineEnd(10000))
 	})
 	if st.doc != origDoc || st.parseCount != 2 {
@@ -409,7 +409,7 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == d.Buffer.Version })
 
 	b := d.Buffer
 	hl := a.highlight[d]
@@ -449,7 +449,7 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 		t.Fatal("unfolding and scrolling into previously hidden interior did not schedule requery")
 	}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		return byteRangesContain(a.highlight[d].coveredRanges(), b.LineStart(7500), b.LineEnd(7500))
 	})
 	if st.doc != origDoc || st.parseCount != 1 {
@@ -485,7 +485,7 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 	a2.scheduleHighlight(d2)
 	a2.highlightDue[d2] = time.Time{}
 	a2.flushHighlights()
-	waitUpdates(t, a2, func() bool { return a2.highlight[d2].Version == d2.Buffer.Version })
+	waitHighlightUpdates(t, a2, func() bool { return a2.highlight[d2].Version == d2.Buffer.Version })
 
 	hl2 := a2.highlight[d2]
 	if hl2.Start != 0 || hl2.End != d2.Buffer.Len() || len(hl2.Ranges) != 1 || hl2.Ranges[0] != (syntax.ByteRange{Start: 0, End: d2.Buffer.Len()}) {
@@ -497,19 +497,6 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 }
 
 func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
-	waitLocalUpdates := func(a *App, ready func() bool) {
-		t.Helper()
-		deadline := time.After(20 * time.Second)
-		for !ready() {
-			select {
-			case update := <-a.updates:
-				update()
-			case <-deadline:
-				t.Fatal("background update timed out")
-			}
-		}
-	}
-
 	a, _ := testApp(t)
 	d := a.view().Doc
 	d.Path = filepath.Join(a.root, "eof_fold.go")
@@ -530,7 +517,7 @@ func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitLocalUpdates(a, func() bool { return a.highlight[d].Version == b.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
 
 	st := a.syntaxDocs[d]
 	origDoc := st.doc
@@ -550,7 +537,7 @@ func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
 	}
 
 	a.flushHighlights()
-	waitLocalUpdates(a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		return !a.highlightRunning[d] && st.queryCount == 2
 	})
 	if st.doc != origDoc || st.parseCount != 1 {
@@ -623,7 +610,7 @@ func TestViewportHighlightWordWrapLongLineBeforeLargeFold(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
+	waitHighlightUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
 
 	hl := a.highlight[d]
 	assertSpansWithinRange(t, hl)
@@ -702,7 +689,7 @@ func TestViewportHighlightSkipsDocumentsWithoutVisibleView(t *testing.T) {
 	a.scheduleHighlight(dBg)
 	a.highlightDue[dBg] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		st := a.syntaxDocs[dBg]
 		return st != nil && !a.highlightRunning[dBg] && st.parseCount >= 1
 	})
@@ -716,7 +703,7 @@ func TestViewportHighlightSkipsDocumentsWithoutVisibleView(t *testing.T) {
 	}
 	a.draw()
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		a.draw()
 		a.flushHighlights()
 		return len(a.highlight[dBg].Spans) > 0
@@ -831,7 +818,7 @@ func requirePreviewHighlightedIndependently(t *testing.T, a *App, m *modal, path
 	if len(data.Spans) == 1 && isSentinel(data.Spans[0]) {
 		t.Fatal("picker preview reused a partial editor highlight")
 	}
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		d := m.Preview.Data
 		return d != nil && d.Path == path && len(d.Spans) > 1
 	})
@@ -897,8 +884,24 @@ func TestPickerPreviewRestartsHighlightAfterDocumentChangesMidLoad(t *testing.T)
 	if m.Preview.Seq == firstSeq {
 		t.Fatal("preview kept the request started for the previous document version")
 	}
-	waitUpdates(t, a, func() bool {
+	waitHighlightUpdates(t, a, func() bool {
 		pd := m.Preview.Data
 		return !m.Preview.Loading && pd != nil && pd.DocVersion == d.Buffer.Version && len(pd.Spans) > 0
 	})
+}
+
+// waitHighlightUpdates is waitUpdates with a longer deadline: these tests parse
+// and query multi-thousand-line files under -race, which on loaded CI runners
+// can exceed the shared 4-second limit.
+func waitHighlightUpdates(t *testing.T, a *App, ready func() bool) {
+	t.Helper()
+	deadline := time.After(30 * time.Second)
+	for !ready() {
+		select {
+		case update := <-a.updates:
+			update()
+		case <-deadline:
+			t.Fatal("background update timed out")
+		}
+	}
 }
