@@ -497,6 +497,19 @@ func TestViewportHighlightFoldedViewAndChromaFull(t *testing.T) {
 }
 
 func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
+	waitLocalUpdates := func(a *App, ready func() bool) {
+		t.Helper()
+		deadline := time.After(20 * time.Second)
+		for !ready() {
+			select {
+			case update := <-a.updates:
+				update()
+			case <-deadline:
+				t.Fatal("background update timed out")
+			}
+		}
+	}
+
 	a, _ := testApp(t)
 	d := a.view().Doc
 	d.Path = filepath.Join(a.root, "eof_fold.go")
@@ -517,7 +530,7 @@ func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
 	a.scheduleHighlight(d)
 	a.highlightDue[d] = time.Time{}
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool { return a.highlight[d].Version == b.Version })
+	waitLocalUpdates(a, func() bool { return a.highlight[d].Version == b.Version })
 
 	st := a.syntaxDocs[d]
 	origDoc := st.doc
@@ -537,7 +550,7 @@ func TestViewportHighlightFoldToEOFNoTrailingNewlineConverges(t *testing.T) {
 	}
 
 	a.flushHighlights()
-	waitUpdates(t, a, func() bool {
+	waitLocalUpdates(a, func() bool {
 		return !a.highlightRunning[d] && st.queryCount == 2
 	})
 	if st.doc != origDoc || st.parseCount != 1 {

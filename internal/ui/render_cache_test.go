@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"github.com/rivo/uniseg"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
@@ -27,6 +29,7 @@ func TestSegmentLineGraphemesMatchesUniseg(t *testing.T) {
 		{"emoji_zwj", "👩‍💻👨‍👩‍👧‍👦🏳️‍🌈👍🏽🇺🇸🇯🇵⚠️✨"},
 		{"zero_width", "\u200bhello\u200dworld\u0301"},
 		{"invalid_utf8", "ok\xff\x80\xfeend"},
+		{"hangul_wide_cluster", strings.Repeat("\u1161", 300) + "X"},
 		{"mixed_all", "\t  var 中文 = \"e\u0301 👩‍💻\x01\r\x7f\" // 👨‍👩‍👧‍👦\t"},
 	}
 
@@ -49,9 +52,9 @@ func TestSegmentLineGraphemesMatchesUniseg(t *testing.T) {
 				}
 			}
 			want = append(want, cachedGrapheme{
-				start:   int32(lo),
-				end:     int32(hi),
-				width:   uint8(max(1, g.Width())),
+				start:   lo,
+				end:     hi,
+				width:   max(1, g.Width()),
 				isTab:   isTab,
 				hasCtrl: hasCtrl,
 			})
@@ -68,6 +71,13 @@ func TestSegmentLineGraphemesMatchesUniseg(t *testing.T) {
 
 	for _, tc := range cases {
 		assertMatchesUniseg(t, tc.name, tc.line)
+	}
+
+	// Explicitly verify lossless int width > 255 for the 300-jungseong Hangul cluster.
+	hangulLine := strings.Repeat("\u1161", 300) + "X"
+	hangulGot := segmentLineGraphemes(hangulLine)
+	if len(hangulGot) != 2 || hangulGot[0].width != 300 || hangulGot[1].width != 1 || hangulLine[hangulGot[1].start:hangulGot[1].end] != "X" {
+		t.Fatalf("unexpected hangul wide cluster segmentation: %+v", hangulGot)
 	}
 
 	// Verify every single ASCII byte 0x00..0x7F matches uniseg identically.
@@ -210,8 +220,36 @@ func TestIndentCacheInvalidatesOnVersionAndTabSize(t *testing.T) {
 	}
 }
 
+func TestWrapLineFromGraphemesMatchesEditorWrapLine(t *testing.T) {
+	lines := []string{
+		"",
+		"short",
+		strings.Repeat("word ", 20) + "tail",
+		"\t\tindented\twith\ttabs and中文👩‍💻 e\u0301 clusters",
+		strings.Repeat("中文日本語", 10),
+		strings.Repeat("\u1161", 300) + " X tail",
+	}
+	for _, line := range lines {
+		gs := segmentLineGraphemes(line)
+		for _, width := range []int{0, 5, 12, 24, 60} {
+			for _, tabSize := range []int{0, 2, 4, 8} {
+				got := wrapLineFromGraphemes(line, gs, width, tabSize)
+				want := editor.WrapLine(line, width, tabSize)
+				if len(got) != len(want) {
+					t.Fatalf("line=%q width=%d tabSize=%d: len(got)=%d want=%d\ngot=%+v\nwant=%+v", line, width, tabSize, len(got), len(want), got, want)
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("line=%q width=%d tabSize=%d seg[%d]: got=%+v want=%+v", line, width, tabSize, i, got[i], want[i])
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestConsecutiveFramesReuseCachedGraphemesAndIndent(t *testing.T) {
-	a, _ := testApp(t)
+	a, mt := testApp(t)
 	src := strings.Join([]string{
 		"package main",
 		"",
@@ -231,15 +269,15 @@ func TestConsecutiveFramesReuseCachedGraphemesAndIndent(t *testing.T) {
 
 	// Frame 1: cold cache populates graphemes, blank effective indent, and active scope.
 	a.draw()
-	if rc.stats.graphemeMisses == 0 || rc.stats.indentMisses == 0 || rc.stats.scopeMisses == 0 {
+	if rc.stats.totalLineSegmentations() == 0 || rc.stats.indentMisses == 0 || rc.stats.scopeMisses == 0 {
 		t.Fatalf("frame 1 expected cold misses, got %+v", rc.stats)
 	}
 
 	// Frame 2: unchanged state must perform zero new grapheme segmentations or indent scans.
 	rc.resetStats()
 	a.draw()
-	if rc.stats.graphemeMisses != 0 {
-		t.Fatalf("frame 2 re-segmented %d lines, want 0 (stats=%+v)", rc.stats.graphemeMisses, rc.stats)
+	if rc.stats.totalLineSegmentations() != 0 {
+		t.Fatalf("frame 2 performed %d line segmentations, want 0 (stats=%+v)", rc.stats.totalLineSegmentations(), rc.stats)
 	}
 	if rc.stats.indentMisses != 0 {
 		t.Fatalf("frame 2 recomputed %d effective indents, want 0 (stats=%+v)", rc.stats.indentMisses, rc.stats)
@@ -251,24 +289,102 @@ func TestConsecutiveFramesReuseCachedGraphemesAndIndent(t *testing.T) {
 		t.Fatalf("frame 2 expected cache hits, got %+v", rc.stats)
 	}
 
-	// Display-map mode (word wrap on with long line): frame 2 must also reuse cached graphemes & indent.
+	// Display-map mode (word wrap on with long line): frame 2 must reuse both
+	// the display layout and cached graphemes with zero actual line segmentations.
 	a.cfg.WordWrap = "on"
 	longSrc := src + "\t\t" + strings.Repeat("word中文👩‍💻 ", 25) + "\n\n\t\tend := true\n"
 	insertSource(a, longSrc)
 	a.view().Set(a.view().Doc.Buffer.LineStart(4)+4, false)
 	rc.reset()
 	a.draw()
-	if rc.stats.graphemeMisses == 0 || rc.stats.scopeMisses == 0 {
+	if rc.stats.totalLineSegmentations() == 0 || rc.stats.layoutMisses == 0 || rc.stats.scopeMisses == 0 {
 		t.Fatalf("wrap frame 1 expected cold misses, got %+v", rc.stats)
 	}
 	rc.resetStats()
 	a.draw()
-	if rc.stats.graphemeMisses != 0 || rc.stats.indentMisses != 0 || rc.stats.scopeMisses != 0 {
+	if rc.stats.totalLineSegmentations() != 0 || rc.stats.layoutMisses != 0 || rc.stats.indentMisses != 0 || rc.stats.scopeMisses != 0 {
 		t.Fatalf("wrap frame 2 unexpectedly recomputed: %+v", rc.stats)
 	}
-	if rc.stats.graphemeHits == 0 || rc.stats.scopeHits == 0 {
+	if rc.stats.graphemeHits == 0 || rc.stats.layoutHits == 0 || rc.stats.scopeHits == 0 {
 		t.Fatalf("wrap frame 2 expected cache hits: %+v", rc.stats)
 	}
+
+	assertDisplayRowsMatchBuild := func(label string) {
+		t.Helper()
+		p := a.activeEditorPane()
+		v := p.activeView()
+		r := p.BodyRect
+		sbW := a.editorScrollbarWidthForPane(p)
+		wrapWidth := max(1, r.X+r.W-sbW-r.X-a.gutter(v))
+		want := editor.BuildVisibleRows(v.Doc.Buffer, v.Top, r.H, wrapWidth, a.cfg.TabSize, a.cfg.WordWrap == "on", &v.Folds)
+		if len(p.EditorRows) != len(want) {
+			t.Fatalf("%s: len(EditorRows)=%d, want %d", label, len(p.EditorRows), len(want))
+		}
+		for i := range want {
+			if p.EditorRows[i] != want[i] {
+				t.Fatalf("%s: EditorRows[%d]=%+v, want %+v", label, i, p.EditorRows[i], want[i])
+			}
+		}
+	}
+
+	// Changing wrapWidth (terminal resize) updates layout while reusing cached line graphemes.
+	rc.resetStats()
+	mt.SetSize(vt.Coord{X: 72, Y: 32})
+	a.screen.Sync()
+	a.draw()
+	if rc.stats.layoutMisses == 0 {
+		t.Fatalf("expected layout miss after wrap width resize, stats=%+v", rc.stats)
+	}
+	if rc.stats.totalLineSegmentations() != 0 {
+		t.Fatalf("resize unexpectedly re-segmented cached lines: %+v", rc.stats)
+	}
+	assertDisplayRowsMatchBuild("after_resize")
+
+	// Changing tabSize updates wrap layout and indent caches without re-segmenting cached lines.
+	rc.resetStats()
+	a.cfg.TabSize = 2
+	a.draw()
+	if rc.stats.layoutMisses == 0 || rc.stats.scopeMisses == 0 {
+		t.Fatalf("expected layout/scope miss after tabSize change, stats=%+v", rc.stats)
+	}
+	if rc.stats.totalLineSegmentations() != 0 {
+		t.Fatalf("tabSize change unexpectedly re-segmented cached lines: %+v", rc.stats)
+	}
+	assertDisplayRowsMatchBuild("after_tabsize_change")
+
+	// Changing folds updates display layout cleanly.
+	unfoldedCount := len(a.activeEditorPane().EditorRows)
+	rc.resetStats()
+	if !a.view().Folds.Fold(3, 7) {
+		t.Fatal("Fold(3, 7) failed")
+	}
+	a.draw()
+	if rc.stats.layoutMisses == 0 {
+		t.Fatalf("expected layout miss after folding, stats=%+v", rc.stats)
+	}
+	if len(a.activeEditorPane().EditorRows) >= unfoldedCount {
+		t.Fatalf("expected fewer display rows after folding: got %d, unfolded %d", len(a.activeEditorPane().EditorRows), unfoldedCount)
+	}
+	assertDisplayRowsMatchBuild("after_fold")
+
+	rc.resetStats()
+	a.view().Folds.UnfoldAll()
+	a.draw()
+	if len(a.activeEditorPane().EditorRows) != unfoldedCount {
+		t.Fatalf("expected unfolded display row count %d, got %d", unfoldedCount, len(a.activeEditorPane().EditorRows))
+	}
+	assertDisplayRowsMatchBuild("after_unfold")
+
+	// Editing buffer text invalidates both layout and grapheme caches.
+	rc.resetStats()
+	b := a.view().Doc.Buffer
+	line9Start := b.LineStart(9)
+	b.Apply([]text.Edit{{Start: line9Start, End: line9Start, Text: "EXTRA "}}, nil, nil)
+	a.draw()
+	if rc.stats.layoutMisses == 0 || rc.stats.totalLineSegmentations() == 0 {
+		t.Fatalf("expected layout and grapheme misses after edit, stats=%+v", rc.stats)
+	}
+	assertDisplayRowsMatchBuild("after_edit")
 }
 
 type screenCell struct {
@@ -420,6 +536,19 @@ func TestRenderSnapshotIdenticalWithAndWithoutCache(t *testing.T) {
 	}
 	compareModes("displaymap_ghost")
 	a.inlineCompletion = nil
+
+	// 6. Grapheme cluster wider than 255 cells (300 Hangul U+1161) followed by 'X'
+	// with horizontal scroll Left=250 must render 'X' at relative column 50 identically.
+	a.cfg.WordWrap = "off"
+	a.view().Folds.UnfoldAll()
+	insertSource(a, strings.Repeat("\u1161", 300)+"X\n")
+	a.view().Left = 250
+	compareModes("hangul_wide_cluster_hscroll")
+	r := a.rects[0]
+	xPos := r.X + a.gutter(a.view()) + 50
+	if ch, _, _ := a.screen.Get(xPos, r.Y); ch != "X" {
+		t.Fatalf("expected 'X' at relative col 50 (screen x=%d), got %q", xPos, ch)
+	}
 }
 
 func TestRenderCacheBoundedAndPrunesClosedDocs(t *testing.T) {
@@ -484,6 +613,94 @@ func TestRenderCacheBoundedAndPrunesClosedDocs(t *testing.T) {
 			if len(e.activeScopes) > rc.maxIndentScopes {
 				t.Fatalf("active scopes %d > max %d", len(e.activeScopes), rc.maxIndentScopes)
 			}
+		}
+	})
+
+	t.Run("six_12kb_lines_default_capacity_zero_resegmentation", func(t *testing.T) {
+		a, _ := testApp(t)
+		var lines []string
+		for i := 0; i < 6; i++ {
+			lines = append(lines, fmt.Sprintf("L%d:%s", i, strings.Repeat("x", 11997)))
+		}
+		insertSource(a, strings.Join(lines, "\n")+"\n")
+		b := a.view().Doc.Buffer
+
+		rc := a.renderCache()
+		rc.reset()
+		a.draw()
+		e := rc.buffers[b]
+		if e == nil || len(e.graphemes) != 6 || e.totalGraphemes != 72000 {
+			t.Fatalf("frame 1 expected 6 cached 12KB rows (72000 graphemes), got entry=%v", e)
+		}
+
+		rc.resetStats()
+		a.draw()
+		if rc.stats.totalLineSegmentations() != 0 {
+			t.Fatalf("frame 2 re-segmented %d lines for six 12KB lines, want 0 (stats=%+v)", rc.stats.totalLineSegmentations(), rc.stats)
+		}
+		if rc.stats.graphemeHits != 6 {
+			t.Fatalf("frame 2 expected 6 grapheme hits, got %+v", rc.stats)
+		}
+	})
+
+	t.Run("over_budget_viewport_reuses_in_budget_rows", func(t *testing.T) {
+		a, _ := testApp(t)
+		// 7 lines of 120 ASCII chars each; with a 650-grapheme budget only 5 rows
+		// fit simultaneously (600 <= 650, 720 > 650), mirroring six 12KB lines
+		// exceeding the 65536-grapheme default budget on one screen.
+		var lines []string
+		for i := 0; i < 7; i++ {
+			lines = append(lines, fmt.Sprintf("L%d:%s", i, strings.Repeat("a", 117)))
+		}
+		insertSource(a, strings.Join(lines, "\n")+"\n")
+		b := a.view().Doc.Buffer
+
+		rc := a.renderCache()
+		rc.reset()
+		rc.maxGraphemesPerBuf = 650
+		rc.maxGraphemeRows = 512
+
+		// Shrink editor height indirectly via Top=0 drawing 7 visible lines (all 7 visible in 32-row terminal).
+		a.draw()
+		e := rc.buffers[b]
+		if e == nil {
+			t.Fatal("expected buffer cache entry after frame 1")
+		}
+		if e.totalGraphemes > rc.maxGraphemesPerBuf || len(e.graphemes) > rc.maxGraphemeRows {
+			t.Fatalf("frame 1 exceeded bounds: rows=%d graphemes=%d (maxRows=%d maxGraphemes=%d)",
+				len(e.graphemes), e.totalGraphemes, rc.maxGraphemeRows, rc.maxGraphemesPerBuf)
+		}
+		if len(e.graphemes) != 5 || e.totalGraphemes != 600 {
+			t.Fatalf("frame 1 expected 5 cached rows (600 graphemes), got rows=%d graphemes=%d", len(e.graphemes), e.totalGraphemes)
+		}
+
+		// Frame 2 (unchanged viewport): the 5 in-budget rows must be reused instead
+		// of thrashing the whole table.
+		rc.resetStats()
+		a.draw()
+		if e.totalGraphemes > rc.maxGraphemesPerBuf || len(e.graphemes) > rc.maxGraphemeRows {
+			t.Fatalf("frame 2 exceeded bounds: rows=%d graphemes=%d", len(e.graphemes), e.totalGraphemes)
+		}
+		if rc.stats.graphemeHits != 5 || rc.stats.totalLineSegmentations() != 2 {
+			t.Fatalf("frame 2 expected 5 cache hits and 2 overflow misses, got %+v", rc.stats)
+		}
+
+		// Scroll down 1 row (rows 1..6 visible): stale row 0 is evicted and row 5 is admitted.
+		rc.resetStats()
+		a.view().Top = 1
+		a.draw()
+		if rc.stats.evictedRows != 1 {
+			t.Fatalf("scrolled frame expected 1 stale row eviction, got %+v", rc.stats)
+		}
+		if e.totalGraphemes > rc.maxGraphemesPerBuf || len(e.graphemes) != 5 {
+			t.Fatalf("scrolled frame bounds mismatch: rows=%d graphemes=%d", len(e.graphemes), e.totalGraphemes)
+		}
+
+		// Stationary frame at Top=1 reuses rows 1..5 (5 hits, 1 miss for row 6).
+		rc.resetStats()
+		a.draw()
+		if rc.stats.graphemeHits != 5 || rc.stats.totalLineSegmentations() != 1 {
+			t.Fatalf("stationary scrolled frame expected 5 hits and 1 miss, got %+v", rc.stats)
 		}
 	})
 

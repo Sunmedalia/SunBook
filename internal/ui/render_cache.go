@@ -2,42 +2,92 @@ package ui
 
 import (
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"weak"
 
 	"github.com/rivo/uniseg"
+	"sunbook/internal/editor"
 	"sunbook/internal/text"
 )
 
 const (
 	defaultMaxCachedBuffers      = 16
 	defaultMaxGraphemeRowsPerBuf = 512
-	defaultMaxGraphemesPerBuf    = 65536
+	defaultMaxGraphemesPerBuf    = 131072
 	defaultMaxCachedLineBytes    = 16384
 	defaultMaxIndentRowsPerBuf   = 512
 	defaultMaxIndentScopesPerBuf = 64
+	defaultMaxDisplayLayoutsBuf  = 8
 )
 
 // cachedGrapheme stores one UAX #29 grapheme cluster's byte range within its
-// source line together with its base display width (before tab expansion) and
-// fast-path flags matching render.go/putCell semantics.
+// source line together with its lossless base display width (before tab
+// expansion) and fast-path flags matching render.go/putCell semantics.
 type cachedGrapheme struct {
-	start   int32
-	end     int32
-	width   uint8
+	start   int
+	end     int
+	width   int
 	isTab   bool
 	hasCtrl bool
 }
 
 type renderCacheStats struct {
-	graphemeHits   uint64
-	graphemeMisses uint64
-	indentHits     uint64
-	indentMisses   uint64
-	scopeHits      uint64
-	scopeMisses    uint64
-	evictedBuffers uint64
+	graphemeHits     uint64
+	graphemeMisses   uint64
+	rawSegmentations uint64
+	indentHits       uint64
+	indentMisses     uint64
+	scopeHits        uint64
+	scopeMisses      uint64
+	layoutHits       uint64
+	layoutMisses     uint64
+	evictedBuffers   uint64
+	evictedRows      uint64
+}
+
+func (s renderCacheStats) totalLineSegmentations() uint64 {
+	return s.graphemeMisses + s.rawSegmentations
+}
+
+type graphemeCacheEntry struct {
+	row       int
+	graphemes []cachedGrapheme
+	lastFrame uint64
+	prev      *graphemeCacheEntry
+	next      *graphemeCacheEntry
+}
+
+type indentCacheEntry struct {
+	row       int
+	indent    int
+	lastFrame uint64
+	prev      *indentCacheEntry
+	next      *indentCacheEntry
+}
+
+type scopeCacheEntry struct {
+	cursorRow int
+	scope     indentScope
+	lastFrame uint64
+	prev      *scopeCacheEntry
+	next      *scopeCacheEntry
+}
+
+type displayLayoutKey struct {
+	topLogical int
+	height     int
+	wrapWidth  int
+	tabSize    int
+	wrap       bool
+}
+
+type cachedDisplayLayout struct {
+	key     displayLayoutKey
+	folds   []editor.FoldRegion
+	rows    []editor.DisplayRow
+	lastUse uint64
 }
 
 type bufferRenderCache struct {
@@ -45,12 +95,24 @@ type bufferRenderCache struct {
 	version int
 	lastUse uint64
 
-	graphemes      map[int][]cachedGrapheme
+	// Per-row grapheme LRU (head = MRU, tail = LRU).
+	graphemes      map[int]*graphemeCacheEntry
+	graphemeHead   *graphemeCacheEntry
+	graphemeTail   *graphemeCacheEntry
 	totalGraphemes int
 
+	// Per-row indent and active-scope LRUs (invalidated on version or tabSize change).
 	indentTabSize   int
-	effectiveIndent map[int]int
-	activeScopes    map[int]indentScope
+	effectiveIndent map[int]*indentCacheEntry
+	indentHead      *indentCacheEntry
+	indentTail      *indentCacheEntry
+
+	activeScopes map[int]*scopeCacheEntry
+	scopeHead    *scopeCacheEntry
+	scopeTail    *scopeCacheEntry
+
+	// Bounded visible display-row layouts (invalidated on version change).
+	displayLayouts []cachedDisplayLayout
 }
 
 func newBufferRenderCache(b *text.Buffer, tick uint64) *bufferRenderCache {
@@ -58,20 +120,35 @@ func newBufferRenderCache(b *text.Buffer, tick uint64) *bufferRenderCache {
 		buf:             b,
 		version:         b.Version,
 		lastUse:         tick,
-		graphemes:       make(map[int][]cachedGrapheme),
-		effectiveIndent: make(map[int]int),
-		activeScopes:    make(map[int]indentScope),
+		graphemes:       make(map[int]*graphemeCacheEntry),
+		effectiveIndent: make(map[int]*indentCacheEntry),
+		activeScopes:    make(map[int]*scopeCacheEntry),
 	}
+}
+
+func (e *bufferRenderCache) clearGraphemes() {
+	clear(e.graphemes)
+	e.graphemeHead = nil
+	e.graphemeTail = nil
+	e.totalGraphemes = 0
+}
+
+func (e *bufferRenderCache) clearIndent() {
+	clear(e.effectiveIndent)
+	e.indentHead = nil
+	e.indentTail = nil
+	clear(e.activeScopes)
+	e.scopeHead = nil
+	e.scopeTail = nil
 }
 
 func (e *bufferRenderCache) syncVersion(version int) {
 	if e.version == version {
 		return
 	}
-	clear(e.graphemes)
-	e.totalGraphemes = 0
-	clear(e.effectiveIndent)
-	clear(e.activeScopes)
+	e.clearGraphemes()
+	e.clearIndent()
+	e.displayLayouts = e.displayLayouts[:0]
 	e.version = version
 	e.indentTabSize = 0
 }
@@ -80,14 +157,174 @@ func (e *bufferRenderCache) syncIndentTabSize(tabSize int) {
 	if e.indentTabSize == tabSize {
 		return
 	}
-	clear(e.effectiveIndent)
-	clear(e.activeScopes)
+	e.clearIndent()
 	e.indentTabSize = tabSize
 }
 
-// renderCache caches per-buffer grapheme segmentation and indentation analysis
-// for editor rendering. Each App owns an isolated renderCache used on its UI
-// event loop.
+func (e *bufferRenderCache) moveGraphemeToFront(ent *graphemeCacheEntry) {
+	if ent == nil || ent == e.graphemeHead {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.graphemeTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = e.graphemeHead
+	if e.graphemeHead != nil {
+		e.graphemeHead.prev = ent
+	} else {
+		e.graphemeTail = ent
+	}
+	e.graphemeHead = ent
+}
+
+func (e *bufferRenderCache) pushGraphemeFront(ent *graphemeCacheEntry) {
+	ent.prev = nil
+	ent.next = e.graphemeHead
+	if e.graphemeHead != nil {
+		e.graphemeHead.prev = ent
+	} else {
+		e.graphemeTail = ent
+	}
+	e.graphemeHead = ent
+	e.graphemes[ent.row] = ent
+	e.totalGraphemes += len(ent.graphemes)
+}
+
+func (e *bufferRenderCache) removeGraphemeEntry(ent *graphemeCacheEntry) {
+	if ent == nil {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	} else {
+		e.graphemeHead = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.graphemeTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = nil
+	delete(e.graphemes, ent.row)
+	e.totalGraphemes -= len(ent.graphemes)
+}
+
+func (e *bufferRenderCache) moveIndentToFront(ent *indentCacheEntry) {
+	if ent == nil || ent == e.indentHead {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.indentTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = e.indentHead
+	if e.indentHead != nil {
+		e.indentHead.prev = ent
+	} else {
+		e.indentTail = ent
+	}
+	e.indentHead = ent
+}
+
+func (e *bufferRenderCache) pushIndentFront(ent *indentCacheEntry) {
+	ent.prev = nil
+	ent.next = e.indentHead
+	if e.indentHead != nil {
+		e.indentHead.prev = ent
+	} else {
+		e.indentTail = ent
+	}
+	e.indentHead = ent
+	e.effectiveIndent[ent.row] = ent
+}
+
+func (e *bufferRenderCache) removeIndentEntry(ent *indentCacheEntry) {
+	if ent == nil {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	} else {
+		e.indentHead = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.indentTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = nil
+	delete(e.effectiveIndent, ent.row)
+}
+
+func (e *bufferRenderCache) moveScopeToFront(ent *scopeCacheEntry) {
+	if ent == nil || ent == e.scopeHead {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.scopeTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = e.scopeHead
+	if e.scopeHead != nil {
+		e.scopeHead.prev = ent
+	} else {
+		e.scopeTail = ent
+	}
+	e.scopeHead = ent
+}
+
+func (e *bufferRenderCache) pushScopeFront(ent *scopeCacheEntry) {
+	ent.prev = nil
+	ent.next = e.scopeHead
+	if e.scopeHead != nil {
+		e.scopeHead.prev = ent
+	} else {
+		e.scopeTail = ent
+	}
+	e.scopeHead = ent
+	e.activeScopes[ent.cursorRow] = ent
+}
+
+func (e *bufferRenderCache) removeScopeEntry(ent *scopeCacheEntry) {
+	if ent == nil {
+		return
+	}
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	} else {
+		e.scopeHead = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else {
+		e.scopeTail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = nil
+	delete(e.activeScopes, ent.cursorRow)
+}
+
+// renderCache caches per-buffer grapheme segmentation, display-map wrap
+// layouts, and indentation analysis for editor rendering. Each App owns an
+// isolated renderCache used on its UI event loop.
 type renderCache struct {
 	disabled bool
 
@@ -97,7 +334,9 @@ type renderCache struct {
 	maxLineBytes       int
 	maxIndentRows      int
 	maxIndentScopes    int
+	maxDisplayLayouts  int
 
+	frameID uint64
 	clock   uint64
 	buffers map[*text.Buffer]*bufferRenderCache
 	stats   renderCacheStats
@@ -111,8 +350,17 @@ func newRenderCache() *renderCache {
 		maxLineBytes:       defaultMaxCachedLineBytes,
 		maxIndentRows:      defaultMaxIndentRowsPerBuf,
 		maxIndentScopes:    defaultMaxIndentScopesPerBuf,
+		maxDisplayLayouts:  defaultMaxDisplayLayoutsBuf,
+		frameID:            1,
 		buffers:            make(map[*text.Buffer]*bufferRenderCache),
 	}
+}
+
+func (rc *renderCache) beginFrame() {
+	if rc == nil {
+		return
+	}
+	rc.frameID++
 }
 
 func (rc *renderCache) resetStats() {
@@ -187,7 +435,7 @@ func normalizeRenderTabSize(tabSize int) int {
 }
 
 // segmentLineGraphemes splits line into UAX #29 grapheme clusters and records
-// their byte boundaries and base display widths (max(1, uniseg.Width())).
+// their byte boundaries and lossless base display widths (max(1, uniseg.Width())).
 func segmentLineGraphemes(line string) []cachedGrapheme {
 	if len(line) == 0 {
 		return nil
@@ -206,8 +454,8 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 		out := make([]cachedGrapheme, len(line))
 		for i := 0; i < len(line); i++ {
 			out[i] = cachedGrapheme{
-				start: int32(i),
-				end:   int32(i + 1),
+				start: i,
+				end:   i + 1,
 				width: 1,
 				isTab: line[i] == '\t',
 			}
@@ -220,10 +468,6 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 	for g.Next() {
 		lo, hi := g.Positions()
 		str := g.Str()
-		w := max(1, g.Width())
-		if w > 255 {
-			w = 255
-		}
 		isTab := str == "\t"
 		hasCtrl := false
 		if !isTab {
@@ -235,14 +479,59 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 			}
 		}
 		out = append(out, cachedGrapheme{
-			start:   int32(lo),
-			end:     int32(hi),
-			width:   uint8(w),
+			start:   lo,
+			end:     hi,
+			width:   max(1, g.Width()),
 			isTab:   isTab,
 			hasCtrl: hasCtrl,
 		})
 	}
 	return out
+}
+
+// admitGraphemeRow attempts to insert (row, gs) into e while respecting both
+// maxGraphemeRows and maxGraphemesPerBuf. It evicts stale LRU rows (from prior
+// frames) one-by-one to make room; if all cached entries were already touched
+// in the current frame, it declines admission so an over-budget stationary
+// viewport keeps reusing its in-budget cached rows across frames instead of
+// thrashing every row on every frame.
+func (rc *renderCache) admitGraphemeRow(e *bufferRenderCache, row int, gs []cachedGrapheme) {
+	if rc.maxGraphemesPerBuf > 0 && len(gs) > rc.maxGraphemesPerBuf {
+		return
+	}
+	needRows := rc.maxGraphemeRows > 0 && len(e.graphemes) >= rc.maxGraphemeRows
+	needGraphemes := rc.maxGraphemesPerBuf > 0 && e.totalGraphemes+len(gs) > rc.maxGraphemesPerBuf
+	if needRows || needGraphemes {
+		// Check whether enough stale entries (lastFrame < rc.frameID) exist at
+		// the LRU tail to satisfy both caps without evicting current-frame rows.
+		reclaimRows := 0
+		reclaimGraphemes := 0
+		for cur := e.graphemeTail; cur != nil && cur.lastFrame < rc.frameID; cur = cur.prev {
+			reclaimRows++
+			reclaimGraphemes += len(cur.graphemes)
+			rowsOK := rc.maxGraphemeRows <= 0 || len(e.graphemes)-reclaimRows < rc.maxGraphemeRows
+			graphOK := rc.maxGraphemesPerBuf <= 0 || e.totalGraphemes-reclaimGraphemes+len(gs) <= rc.maxGraphemesPerBuf
+			if rowsOK && graphOK {
+				for i := 0; i < reclaimRows; i++ {
+					e.removeGraphemeEntry(e.graphemeTail)
+					rc.stats.evictedRows++
+				}
+				e.pushGraphemeFront(&graphemeCacheEntry{
+					row:       row,
+					graphemes: gs,
+					lastFrame: rc.frameID,
+				})
+				return
+			}
+		}
+		// Not enough stale entries: preserve current-frame rows by declining admission.
+		return
+	}
+	e.pushGraphemeFront(&graphemeCacheEntry{
+		row:       row,
+		graphemes: gs,
+		lastFrame: rc.frameID,
+	})
 }
 
 // lineGraphemes returns the cached grapheme segmentation for (b, b.Version, row).
@@ -259,35 +548,39 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 		return nil, false
 	}
 	e := rc.entryFor(b)
-	if gs, ok := e.graphemes[row]; ok {
+	if ent := e.graphemes[row]; ent != nil {
+		ent.lastFrame = rc.frameID
+		e.moveGraphemeToFront(ent)
 		rc.stats.graphemeHits++
-		return gs, true
+		return ent.graphemes, true
 	}
 	rc.stats.graphemeMisses++
 	gs := segmentLineGraphemes(line)
-	if (rc.maxGraphemeRows > 0 && len(e.graphemes) >= rc.maxGraphemeRows) ||
-		(rc.maxGraphemesPerBuf > 0 && e.totalGraphemes+len(gs) > rc.maxGraphemesPerBuf) {
-		clear(e.graphemes)
-		e.totalGraphemes = 0
-	}
-	if rc.maxGraphemesPerBuf <= 0 || len(gs) <= rc.maxGraphemesPerBuf {
-		e.graphemes[row] = gs
-		e.totalGraphemes += len(gs)
-	}
+	rc.admitGraphemeRow(e, row, gs)
 	return gs, true
 }
 
 func (rc *renderCache) effectiveLineIndentInEntry(e *bufferRenderCache, b *text.Buffer, row, tabSize int) int {
-	if ind, ok := e.effectiveIndent[row]; ok {
+	if ent := e.effectiveIndent[row]; ent != nil {
+		ent.lastFrame = rc.frameID
+		e.moveIndentToFront(ent)
 		rc.stats.indentHits++
-		return ind
+		return ent.indent
 	}
 	rc.stats.indentMisses++
 	ind := effectiveLineIndent(b, row, tabSize)
 	if rc.maxIndentRows > 0 && len(e.effectiveIndent) >= rc.maxIndentRows {
-		clear(e.effectiveIndent)
+		if e.indentTail != nil && e.indentTail.lastFrame < rc.frameID {
+			e.removeIndentEntry(e.indentTail)
+		} else {
+			return ind
+		}
 	}
-	e.effectiveIndent[row] = ind
+	e.pushIndentFront(&indentCacheEntry{
+		row:       row,
+		indent:    ind,
+		lastFrame: rc.frameID,
+	})
 	return ind
 }
 
@@ -314,34 +607,219 @@ func (rc *renderCache) activeIndentScope(b *text.Buffer, cursorRow, tabSize int)
 	}
 	e := rc.entryFor(b)
 	e.syncIndentTabSize(tabSize)
-	if sc, ok := e.activeScopes[cursorRow]; ok {
+	if ent := e.activeScopes[cursorRow]; ent != nil {
+		ent.lastFrame = rc.frameID
+		e.moveScopeToFront(ent)
 		rc.stats.scopeHits++
-		return sc
+		return ent.scope
 	}
 	rc.stats.scopeMisses++
 	sc := computeActiveIndentScopeWith(b, cursorRow, tabSize, func(row int) int {
 		return rc.effectiveLineIndentInEntry(e, b, row, tabSize)
 	})
 	if rc.maxIndentScopes > 0 && len(e.activeScopes) >= rc.maxIndentScopes {
-		clear(e.activeScopes)
+		if e.scopeTail != nil && e.scopeTail.lastFrame < rc.frameID {
+			e.removeScopeEntry(e.scopeTail)
+		} else {
+			return sc
+		}
 	}
-	e.activeScopes[cursorRow] = sc
+	e.pushScopeFront(&scopeCacheEntry{
+		cursorRow: cursorRow,
+		scope:     sc,
+		lastFrame: rc.frameID,
+	})
 	return sc
+}
+
+// wrapLineFromGraphemes produces the exact same visual wrap segments as
+// editor.WrapLine while reusing pre-segmented cachedGrapheme entries.
+func wrapLineFromGraphemes(line string, gs []cachedGrapheme, width, tabSize int) []editor.WrapSegment {
+	if width <= 0 || line == "" {
+		return []editor.WrapSegment{{StartByte: 0, EndByte: len(line)}}
+	}
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	var segs []editor.WrapSegment
+	segStartIdx := 0
+	segStart := 0
+	col := 0
+	lastSpaceIdx := -1
+	lastSpaceByte := -1
+	lastSpaceWidth := 0
+
+	for i, gr := range gs {
+		lo, hi := gr.start, gr.end
+		gw := gr.width
+		if gr.isTab {
+			gw = tabSize - col%tabSize
+		}
+		if col > 0 && col+gw > width {
+			breakIdx := i
+			breakAt := lo
+			breakW := col
+			if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
+				breakIdx = lastSpaceIdx
+				breakAt = lastSpaceByte
+				breakW = lastSpaceWidth
+			}
+			segs = append(segs, editor.WrapSegment{StartByte: segStart, EndByte: breakAt, Width: breakW})
+			segStartIdx = breakIdx
+			segStart = breakAt
+			lastSpaceIdx = -1
+			lastSpaceByte = -1
+			lastSpaceWidth = 0
+			col = 0
+			for k := segStartIdx; k < i; k++ {
+				if gs[k].isTab {
+					col += tabSize - col%tabSize
+				} else {
+					col += gs[k].width
+				}
+			}
+			if gr.isTab {
+				gw = tabSize - col%tabSize
+			}
+		}
+		col += gw
+		if gr.isTab || (hi-lo == 1 && line[lo] == ' ') {
+			lastSpaceIdx = i + 1
+			lastSpaceByte = hi
+			lastSpaceWidth = col
+		}
+	}
+	segs = append(segs, editor.WrapSegment{StartByte: segStart, EndByte: len(line), Width: col})
+	return segs
+}
+
+// visibleRows returns the visible display rows matching editor.BuildVisibleRows,
+// reusing both a bounded per-buffer layout cache and cached grapheme arrays
+// when wrapping lines.
+func (rc *renderCache) visibleRows(b *text.Buffer, topLogical, height, wrapWidth, tabSize int, wrap bool, folds *editor.FoldSet) []editor.DisplayRow {
+	if b == nil || height <= 0 {
+		return nil
+	}
+	tabSize = normalizeRenderTabSize(tabSize)
+	if rc == nil || rc.disabled {
+		if rc != nil {
+			rc.stats.layoutMisses++
+		}
+		return editor.BuildVisibleRows(b, topLogical, height, wrapWidth, tabSize, wrap, folds)
+	}
+	var foldSlice []editor.FoldRegion
+	if folds != nil {
+		foldSlice = folds.Folds
+	}
+	key := displayLayoutKey{
+		topLogical: topLogical,
+		height:     height,
+		wrapWidth:  wrapWidth,
+		tabSize:    tabSize,
+		wrap:       wrap,
+	}
+	e := rc.entryFor(b)
+	for i := range e.displayLayouts {
+		if e.displayLayouts[i].key == key && slices.Equal(e.displayLayouts[i].folds, foldSlice) {
+			e.displayLayouts[i].lastUse = rc.clock
+			rc.stats.layoutHits++
+			return e.displayLayouts[i].rows
+		}
+	}
+	rc.stats.layoutMisses++
+	rows := rc.buildVisibleRows(b, topLogical, height, wrapWidth, tabSize, wrap, folds)
+
+	if rc.maxDisplayLayouts > 0 {
+		var foldCopy []editor.FoldRegion
+		if len(foldSlice) > 0 {
+			foldCopy = append([]editor.FoldRegion(nil), foldSlice...)
+		}
+		entry := cachedDisplayLayout{
+			key:     key,
+			folds:   foldCopy,
+			rows:    rows,
+			lastUse: rc.clock,
+		}
+		if len(e.displayLayouts) < rc.maxDisplayLayouts {
+			e.displayLayouts = append(e.displayLayouts, entry)
+		} else {
+			oldestIdx := 0
+			for i := 1; i < len(e.displayLayouts); i++ {
+				if e.displayLayouts[i].lastUse < e.displayLayouts[oldestIdx].lastUse {
+					oldestIdx = i
+				}
+			}
+			e.displayLayouts[oldestIdx] = entry
+		}
+	}
+	return rows
+}
+
+func (rc *renderCache) buildVisibleRows(b *text.Buffer, topLogical, height, wrapWidth, tabSize int, wrap bool, folds *editor.FoldSet) []editor.DisplayRow {
+	lineCount := b.LineCount()
+	row := folds.NextVisibleLine(topLogical, lineCount)
+	out := make([]editor.DisplayRow, 0, height)
+	for len(out) < height && row < lineCount {
+		line := b.Line(row)
+		folded := folds.FoldedCount(row)
+		if !wrap || wrapWidth <= 0 {
+			out = append(out, editor.DisplayRow{
+				LogicalRow:  row,
+				StartByte:   0,
+				EndByte:     len(line),
+				FoldedLines: folded,
+			})
+		} else {
+			var segs []editor.WrapSegment
+			if gs, ok := rc.lineGraphemes(b, row, line); ok {
+				segs = wrapLineFromGraphemes(line, gs, wrapWidth, tabSize)
+			} else {
+				if len(line) > 0 {
+					rc.stats.rawSegmentations++
+				}
+				segs = editor.WrapLine(line, wrapWidth, tabSize)
+			}
+			for i, seg := range segs {
+				if len(out) >= height {
+					break
+				}
+				dr := editor.DisplayRow{
+					LogicalRow:   row,
+					StartByte:    seg.StartByte,
+					EndByte:      seg.EndByte,
+					Continuation: i > 0,
+				}
+				if i == len(segs)-1 {
+					dr.FoldedLines = folded
+				}
+				out = append(out, dr)
+			}
+		}
+		if folded > 0 {
+			row += folded + 1
+		} else {
+			row++
+		}
+		if row < lineCount {
+			row = folds.NextVisibleLine(row, lineCount)
+		}
+	}
+	return out
 }
 
 func sliceCachedGraphemes(gs []cachedGrapheme, startByte, endByte int) ([]cachedGrapheme, bool) {
 	if startByte >= endByte {
 		return nil, true
 	}
-	if startByte == 0 && len(gs) > 0 && int(gs[len(gs)-1].end) == endByte {
+	if startByte == 0 && len(gs) > 0 && gs[len(gs)-1].end == endByte {
 		return gs, true
 	}
-	i := sort.Search(len(gs), func(i int) bool { return int(gs[i].start) >= startByte })
-	if i >= len(gs) || int(gs[i].start) != startByte {
+	i := sort.Search(len(gs), func(i int) bool { return gs[i].start >= startByte })
+	if i >= len(gs) || gs[i].start != startByte {
 		return nil, false
 	}
-	j := sort.Search(len(gs)-i, func(k int) bool { return int(gs[i+k].start) >= endByte }) + i
-	if j == i || int(gs[j-1].end) != endByte {
+	j := sort.Search(len(gs)-i, func(k int) bool { return gs[i+k].start >= endByte }) + i
+	if j == i || gs[j-1].end != endByte {
 		return nil, false
 	}
 	return gs[i:j], true
@@ -376,6 +854,9 @@ func newGraphemeIter(rc *renderCache, b *text.Buffer, row int, line string, star
 			}
 		}
 	}
+	if rc != nil && startByte < endByte {
+		rc.stats.rawSegmentations++
+	}
 	return graphemeIter{
 		line:      line,
 		startByte: startByte,
@@ -391,9 +872,9 @@ func (it *graphemeIter) next() bool {
 		}
 		gr := it.cached[it.idx]
 		it.idx++
-		it.lo = int(gr.start)
-		it.hi = int(gr.end)
-		it.width = int(gr.width)
+		it.lo = gr.start
+		it.hi = gr.end
+		it.width = gr.width
 		it.isTab = gr.isTab
 		it.hasCtrl = gr.hasCtrl
 		return true
@@ -461,12 +942,15 @@ func (a *App) setRenderCacheDisabled(disabled bool) {
 	}
 }
 
-func (a *App) pruneRenderCache() {
+func (a *App) beginRenderFrame() {
 	rc := a.peekRenderCache()
-	if rc == nil || len(rc.buffers) == 0 {
+	if rc == nil {
 		return
 	}
-	rc.pruneBuffers(a.hasLiveBuffer)
+	rc.beginFrame()
+	if len(rc.buffers) > 0 {
+		rc.pruneBuffers(a.hasLiveBuffer)
+	}
 }
 
 func (a *App) hasLiveBuffer(b *text.Buffer) bool {

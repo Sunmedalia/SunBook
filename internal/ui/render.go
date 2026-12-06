@@ -116,7 +116,7 @@ func (a *App) layout() {
 }
 func (a *App) draw() {
 	a.highlightDrawFrame++
-	a.pruneRenderCache()
+	a.beginRenderFrame()
 	a.layout()
 	w, h := a.screen.Size()
 	a.screen.Fill(' ', a.base)
@@ -761,7 +761,8 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 	if wrap {
 		left = 0
 	}
-	rows := editor.BuildVisibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
+	rc := a.renderCache()
+	rows := rc.visibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
 	p.EditorRows = rows
 	p.GhostVirtual = ghostVirtualSpan{}
 	ghostLines, hasGhost := a.activeGhostLinesForPane(p)
@@ -796,7 +797,6 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 		}
 	}
 
-	rc := a.renderCache()
 	scope := a.activeIndentScopeForPaneWithCache(rc, p, isActivePane, multiEditor)
 	tabSize := a.indentTabSize()
 	cursorX, cursorY := -1, -1
