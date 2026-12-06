@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -550,12 +551,19 @@ type remoteLookPathResult struct {
 	Pending     bool
 	Unsupported bool
 	Interrupted bool
+	Stale       bool
 }
 
-func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool, authority string, editGlobal bool, remoteLookups map[string]remoteLookPathResult) string {
+func samePluginSettingMap(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool, authority string, editGlobal bool, settings map[string]any, remoteLookups map[string]remoteLookPathResult) string {
 	m := entry.Manifest
 	conflicts := a.pluginLanguageServerConflicts()[m.ID]
-	settings := a.pluginSettingsForScope(m.ID, editGlobal)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plugin: %s v%s\n", m.Name, m.Version)
 	if isRemote {
@@ -591,6 +599,8 @@ func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool,
 					b.WriteString("  Binary:  Checking on remote host…\n")
 				case res.Interrupted:
 					b.WriteString("  Binary:  INTERRUPTED (workspace connection changed; choose Check Again to retry)\n")
+				case res.Stale:
+					b.WriteString("  Binary:  OUTDATED (settings changed while checking; choose Check Again to retry)\n")
 				case res.Unsupported:
 					b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
 				case res.Err == nil:
@@ -666,12 +676,12 @@ func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal
 		a.setModal(dlg)
 		return dlg
 	}
+	settings := a.pluginSettingsForScope(m.ID, editGlobal)
 	if !isRemote {
-		openDialog(a.formatPluginLanguageServerCheck(entry, false, "", true, nil), baseItems)
+		openDialog(a.formatPluginLanguageServerCheck(entry, false, "", true, settings, nil), baseItems)
 		return
 	}
 
-	settings := a.pluginSettingsForScope(m.ID, editGlobal)
 	pendingLookups := make(map[string]remoteLookPathResult)
 	type probeTarget struct {
 		serverID string
@@ -687,7 +697,7 @@ func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal
 		toProbe = append(toProbe, probeTarget{serverID: ls.ID, command: resolved.Command})
 	}
 
-	dlg := openDialog(a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, pendingLookups), baseItems)
+	dlg := openDialog(a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, settings, pendingLookups), baseItems)
 	if len(toProbe) == 0 {
 		return
 	}
@@ -708,13 +718,9 @@ func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal
 			if a.modal != dlg {
 				return
 			}
-			if a.workspaceGen != wsGen {
-				interrupted := make(map[string]remoteLookPathResult, len(toProbe))
-				for _, pt := range toProbe {
-					interrupted[pt.serverID] = remoteLookPathResult{Interrupted: true}
-				}
-				body := a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, interrupted)
+			setRetryItems := func(body string) {
 				dlg.Body = strings.Split(body, "\n")
+				dlg.AutoHeight = true
 				dlg.BodyTop, dlg.Top = 0, 0
 				items := []item{{Label: "Check Again", Action: func() { a.checkPluginLanguageServersWithScope(entry, editGlobal, fromConfigure) }}}
 				if fromConfigure {
@@ -724,9 +730,25 @@ func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal
 				dlg.Hint = "↑/↓ choose · Enter retries · Esc closes"
 				a.filterModal()
 				a.invalidate()
+			}
+			if a.workspaceGen != wsGen {
+				interrupted := make(map[string]remoteLookPathResult, len(toProbe))
+				for _, pt := range toProbe {
+					interrupted[pt.serverID] = remoteLookPathResult{Interrupted: true}
+				}
+				setRetryItems(a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, settings, interrupted))
 				return
 			}
-			body := a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, results)
+			curSettings := a.pluginSettingsForScope(m.ID, editGlobal)
+			if !samePluginSettingMap(curSettings, settings) {
+				stale := make(map[string]remoteLookPathResult, len(m.LanguageServers))
+				for _, ls := range m.LanguageServers {
+					stale[ls.ID] = remoteLookPathResult{Stale: true}
+				}
+				setRetryItems(a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, curSettings, stale))
+				return
+			}
+			body := a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, settings, results)
 			dlg.Body = strings.Split(body, "\n")
 			a.invalidate()
 		})

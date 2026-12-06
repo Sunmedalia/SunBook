@@ -421,7 +421,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 
 插件始终在客户端本机受沙箱隔离运行（无需在远端服务器部署插件），同时宿主通过以下版本化可选能力与 Remote-SSH 远端协同：
 
-- **工作区上下文（`workspace.context.v1`）**：宿主在 `execute` 参数中附带 `workspace: {isRemote, host, os, arch, root}`，插件可据此区分本地与 Remote-SSH 目标（Go SDK：`ctx.Workspace`，Python SDK：`plugin.workspace`）。
+- **工作区上下文（`workspace.context.v1`）**：宿主在 `execute` 参数中附带 `workspace: {isRemote, host, os, arch, root, generation}`，插件可据此区分本地与 Remote-SSH 目标并在同一 SSH 主机重连导致 `generation` 递增时失效自身采样缓存（Go SDK：`ctx.Workspace`，Python SDK：`plugin.workspace`）。
 - **宿主指标注入（`host.metrics.v1` + `system.metrics` 权限）**：声明 `"system.metrics"` 权限的进程与 WASI 插件在连接 Remote-SSH（或本地 WASI 运行时）时，由宿主经远端 `sys.metrics` RPC 采集并注入 `hostMetrics` / `hostMetricsError`；本地原生进程插件仍保持直接 OS 采集（保留 macOS CGo Mach 每核采样）。清单可选配置 `"systemMetrics": {"diskPathsSetting": "<stringSettingId>"}` 将用户配置的挂载点传递给宿主。
 - **可选 SSH 远端网络路由（`network.proxy.v1`）**：声明 `"network"` 权限且用户显式配置 `use-ssh-network: "yes"`（默认 `"no"`）时，宿主在客户端本机启动仅监听 `127.0.0.1:0` 且带随机认证令牌的临时 HTTP/CONNECT 代理，并通过 `execute` 的 `networkProxy` 传入（底层的 TCP 连接通过远端 `sunbook --server` 的 `net.dial` 发起），从而在保持插件本机沙箱不变的前提下访问仅在远端内网或远端 `127.0.0.1`（如远端 Ollama）可达的 AI 服务。代理令牌绝不写入日志或错误提示。
 - **按 SSH 主机隔离插件配置**：在 Remote-SSH 下打开 `Configure…` 默认编辑当前主机的覆盖项（可在顶部 `Scope` 项切换到 Global 或一键 `Reset SSH Host Overrides`），以 `hostOverrides` 结构保存于 `0600` 权限的 `.plugin-settings.json` 中，适合为不同服务器分别指定 LSP 二进制路径、监控磁盘挂载点或 AI 端点。

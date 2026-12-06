@@ -536,13 +536,20 @@ func workspaceHostKey(ctx *sunbookplugin.CallContext) string {
 	if ctx == nil {
 		return "local"
 	}
+	var gen uint64
+	if ctx.Workspace != nil {
+		gen = ctx.Workspace.Generation
+	}
+	base := "local"
 	if ctx.HostMetrics != nil && ctx.HostMetrics.Remote {
-		return "ssh:" + ctx.HostMetrics.Target
+		base = "ssh:" + ctx.HostMetrics.Target
+	} else if ctx.Workspace != nil && ctx.Workspace.IsRemote {
+		base = "ssh:" + ctx.Workspace.Host
 	}
-	if ctx.Workspace != nil && ctx.Workspace.IsRemote {
-		return "ssh:" + ctx.Workspace.Host
+	if gen > 0 {
+		return fmt.Sprintf("%s#%d", base, gen)
 	}
-	return "local"
+	return base
 }
 
 func newSystemMonitorApp(col collector, clock func() time.Time) *systemMonitorApp {
@@ -646,7 +653,9 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 	shouldStop := elapsed >= duration
 	canPoll := ctx.HasCapability("preview.markdown.poll")
 
-	if a.liveCached == nil || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
+	remoteUnavailable := ctx != nil && (ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote && ctx.HostMetrics == nil))
+	remoteStateChanged := a.liveCached != nil && a.liveCached.Remote && (a.liveCached.Memory.Error != "") != remoteUnavailable
+	if a.liveCached == nil || remoteStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
 		s := a.collectSnapshot(ctx, cfg)
 		a.liveCached = &s
 		a.liveLastSample = now

@@ -228,3 +228,97 @@ func TestRemoteHostMetricsAndNoLocalFallback(t *testing.T) {
 		t.Fatalf("remote error dashboard missing explanation:\n%s", gotErrDash.(sunbookplugin.Result).Preview.Text)
 	}
 }
+
+func TestLiveDashboardInvalidatesCacheOnWorkspaceGenerationChange(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	p, _ := createPlugin(panickingCollector{}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	makePayload := func(gen uint64, cpu *float64, errMsg string) []byte {
+		payload := map[string]any{
+			"command":  "live-dashboard",
+			"settings": map[string]any{"refresh-interval": 60, "live-duration": 60},
+			"workspace": map[string]any{
+				"isRemote":   true,
+				"host":       "dev@gpu-node",
+				"os":         "linux",
+				"arch":       "amd64",
+				"generation": gen,
+			},
+		}
+		if cpu != nil {
+			payload["hostMetrics"] = map[string]any{
+				"timestamp": "2026-12-06 18:00:00",
+				"platform":  "linux/amd64",
+				"hostname":  "gpu-node",
+				"target":    "dev@gpu-node",
+				"remote":    true,
+				"cpu":       map[string]any{"percent": *cpu, "logicalCores": 16},
+				"memory":    map[string]any{"totalBytes": 32 << 30, "usedBytes": 16 << 30, "availableBytes": 16 << 30, "percent": 50.0},
+				"disks":     []map[string]any{{"path": "/", "totalBytes": 100 << 30, "usedBytes": 40 << 30, "availableBytes": 60 << 30, "percent": 40.0}},
+			}
+		}
+		if errMsg != "" {
+			payload["hostMetricsError"] = errMsg
+		}
+		raw, _ := json.Marshal(payload)
+		return raw
+	}
+
+	cpu77, cpu85, cpu91, cpu42 := 77.0, 85.0, 91.0, 42.0
+	r1, rpcErr := p.Dispatch("execute", makePayload(1, &cpu77, ""))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	res1 := r1.(sunbookplugin.Result)
+	if !strings.Contains(res1.Preview.Text, "77.0%") || res1.StatusBar == nil || !strings.Contains(res1.StatusBar.Text, "CPU 77%") {
+		t.Fatalf("unexpected initial live-dashboard result: sb=%+v\n%s", res1.StatusBar, res1.Preview.Text)
+	}
+
+	// Same generation within 60s refresh-interval keeps cached 77%.
+	now = now.Add(2 * time.Second)
+	r2, rpcErr := p.Dispatch("execute", makePayload(1, &cpu85, ""))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	res2 := r2.(sunbookplugin.Result)
+	if !strings.Contains(res2.Preview.Text, "77.0%") || res2.StatusBar == nil || !strings.Contains(res2.StatusBar.Text, "CPU 77%") {
+		t.Fatalf("expected steady-state refresh-interval cache within same generation, got sb=%+v", res2.StatusBar)
+	}
+
+	// Reconnect bumps workspace generation on the same SSH host -> immediate cache invalidation!
+	now = now.Add(250 * time.Millisecond)
+	r3, rpcErr := p.Dispatch("execute", makePayload(2, &cpu91, ""))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	res3 := r3.(sunbookplugin.Result)
+	if !strings.Contains(res3.Preview.Text, "91.0%") || strings.Contains(res3.Preview.Text, "77.0%") || res3.StatusBar == nil || !strings.Contains(res3.StatusBar.Text, "CPU 91%") {
+		t.Fatalf("reconnect generation bump failed to invalidate live cache: sb=%+v\n%s", res3.StatusBar, res3.Preview.Text)
+	}
+
+	// Remote metrics failure & subsequent recovery within refresh-interval update immediately.
+	r4, rpcErr := p.Dispatch("execute", makePayload(2, nil, "RPC timeout"))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	res4 := r4.(sunbookplugin.Result)
+	if !strings.Contains(res4.Preview.Text, "Remote metrics unavailable") || res4.StatusBar == nil || !strings.Contains(res4.StatusBar.Text, "CPU N/A") {
+		t.Fatalf("remote metrics error was masked by live cache: sb=%+v\n%s", res4.StatusBar, res4.Preview.Text)
+	}
+
+	r5, rpcErr := p.Dispatch("execute", makePayload(2, &cpu42, ""))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	res5 := r5.(sunbookplugin.Result)
+	if !strings.Contains(res5.Preview.Text, "42.0%") || res5.StatusBar == nil || !strings.Contains(res5.StatusBar.Text, "CPU 42%") {
+		t.Fatalf("remote metrics recovery was masked by cached error: sb=%+v\n%s", res5.StatusBar, res5.Preview.Text)
+	}
+}

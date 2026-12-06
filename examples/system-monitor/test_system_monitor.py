@@ -326,6 +326,65 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertEqual(err_res["statusBar"]["tone"], "muted")
         self.assertIn("Remote metrics unavailable: Remote server too old", err_res["preview"]["text"])
 
+    def test_live_dashboard_invalidates_cache_on_workspace_generation_change(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        now = [100.0]
+        plugin, _ = main.create_plugin(collector=_FailCollector(), clock=lambda: now[0])
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"],
+        })
+
+        def make_params(gen, cpu_pct=None, err_msg=""):
+            params = {
+                "command": "live-dashboard",
+                "settings": {"refresh-interval": 60, "live-duration": 60},
+                "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64", "generation": gen},
+            }
+            if cpu_pct is not None:
+                params["hostMetrics"] = {
+                    "timestamp": "2026-12-06 18:00:00",
+                    "platform": "linux/amd64",
+                    "hostname": "linux-box",
+                    "target": "dev@linux-box",
+                    "remote": True,
+                    "cpu": {"percent": cpu_pct, "logicalCores": 8},
+                    "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                    "disks": [{"path": "/", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+                }
+            if err_msg:
+                params["hostMetricsError"] = err_msg
+            return params
+
+        r1 = plugin.dispatch("execute", make_params(1, cpu_pct=77.0))
+        self.assertIn("77.0%", r1["preview"]["text"])
+        self.assertIn("CPU 77%", r1["statusBar"]["text"])
+
+        # Same generation within 60s refresh-interval retains cached 77%.
+        now[0] = 102.0
+        r2 = plugin.dispatch("execute", make_params(1, cpu_pct=85.0))
+        self.assertIn("77.0%", r2["preview"]["text"])
+        self.assertIn("CPU 77%", r2["statusBar"]["text"])
+
+        # Reconnect bumps workspace generation on same SSH host -> immediate refresh to 91%!
+        now[0] = 102.25
+        r3 = plugin.dispatch("execute", make_params(2, cpu_pct=91.0))
+        self.assertIn("91.0%", r3["preview"]["text"])
+        self.assertNotIn("77.0%", r3["preview"]["text"])
+        self.assertIn("CPU 91%", r3["statusBar"]["text"])
+
+        # Remote outage and recovery within refresh-interval update immediately.
+        r4 = plugin.dispatch("execute", make_params(2, err_msg="RPC timeout"))
+        self.assertIn("Remote metrics unavailable", r4["preview"]["text"])
+        self.assertIn("CPU N/A", r4["statusBar"]["text"])
+
+        r5 = plugin.dispatch("execute", make_params(2, cpu_pct=42.0))
+        self.assertIn("42.0%", r5["preview"]["text"])
+        self.assertIn("CPU 42%", r5["statusBar"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

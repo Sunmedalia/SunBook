@@ -74,18 +74,20 @@ func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
 	t := a.workspace().Target()
 	if !t.IsRemote {
 		return &plugin.WorkspaceContext{
-			IsRemote: false,
-			OS:       runtime.GOOS,
-			Arch:     runtime.GOARCH,
-			Root:     a.root,
+			IsRemote:   false,
+			OS:         runtime.GOOS,
+			Arch:       runtime.GOARCH,
+			Root:       a.root,
+			Generation: a.workspaceGen,
 		}
 	}
 	return &plugin.WorkspaceContext{
-		IsRemote: true,
-		Host:     t.Authority(),
-		OS:       t.OS,
-		Arch:     t.Arch,
-		Root:     a.root,
+		IsRemote:   true,
+		Host:       t.Authority(),
+		OS:         t.OS,
+		Arch:       t.Arch,
+		Root:       a.root,
+		Generation: a.workspaceGen,
 	}
 }
 

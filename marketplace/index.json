@@ -54,7 +54,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.1.0.zip",
-      "sha256": "aa6f6522a7c858e9db979638903e61d90db9841b3835248e890e9c8b5089a6bb"
+      "sha256": "cbf48a0ef02affe24c96718d8169f69e1ee523aae36ffed1db64bc701b5d4e50"
     },
     {
       "id": "text-tools",

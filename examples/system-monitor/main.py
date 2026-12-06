@@ -351,11 +351,20 @@ class SystemMonitorApp:
     def _host_key(self):
         if self.plugin is None:
             return "local"
+        gen = 0
+        if self.plugin.workspace:
+            try:
+                gen = int(self.plugin.workspace.get("generation") or 0)
+            except (TypeError, ValueError):
+                gen = 0
+        base = "local"
         if self.plugin.host_metrics and self.plugin.host_metrics.get("remote"):
-            return "ssh:" + str(self.plugin.host_metrics.get("target") or "")
-        if self.plugin.workspace and self.plugin.workspace.get("isRemote"):
-            return "ssh:" + str(self.plugin.workspace.get("host") or "")
-        return "local"
+            base = "ssh:" + str(self.plugin.host_metrics.get("target") or "")
+        elif self.plugin.workspace and self.plugin.workspace.get("isRemote"):
+            base = "ssh:" + str(self.plugin.workspace.get("host") or "")
+        if gen > 0:
+            return f"{base}#{gen}"
+        return base
 
     def _collect_snapshot(self, cfg):
         if self.plugin is not None:
@@ -463,7 +472,21 @@ class SystemMonitorApp:
         should_stop = elapsed >= duration
         can_poll = self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
 
-        if self._live_cached is None or (now - self._live_last_sample) >= cfg["refreshInterval"] or should_stop:
+        remote_unavailable = self.plugin is not None and (
+            bool(self.plugin.host_metrics_error)
+            or (bool(self.plugin.workspace and self.plugin.workspace.get("isRemote")) and self.plugin.host_metrics is None)
+        )
+        remote_state_changed = (
+            self._live_cached is not None
+            and bool(self._live_cached.get("remote"))
+            and bool((self._live_cached.get("memory") or {}).get("error")) != remote_unavailable
+        )
+        if (
+            self._live_cached is None
+            or remote_state_changed
+            or (now - self._live_last_sample) >= cfg["refreshInterval"]
+            or should_stop
+        ):
             self._live_cached = self._collect_snapshot(cfg)
             self._live_last_sample = now
 

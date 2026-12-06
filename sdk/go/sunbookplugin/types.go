@@ -170,11 +170,12 @@ type Result struct {
 // WorkspaceContext describes the active workspace (local or Remote-SSH)
 // supplied when the host advertises workspace.context.v1.
 type WorkspaceContext struct {
-	IsRemote bool   `json:"isRemote"`
-	Host     string `json:"host,omitempty"`
-	OS       string `json:"os,omitempty"`
-	Arch     string `json:"arch,omitempty"`
-	Root     string `json:"root,omitempty"`
+	IsRemote   bool   `json:"isRemote"`
+	Host       string `json:"host,omitempty"`
+	OS         string `json:"os,omitempty"`
+	Arch       string `json:"arch,omitempty"`
+	Root       string `json:"root,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // HostCoreUsage holds per-core CPU percentages in a HostMetrics snapshot.

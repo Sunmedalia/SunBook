@@ -620,27 +620,48 @@ func TestReconnectResumesLiveMetricsAndCancelsNonMetricsPendingSplit(t *testing.
 	a.ws = remoteWS
 	a.bumpWorkspaceGeneration()
 
-	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 1); err != nil {
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 60); err != nil {
 		t.Fatal(err)
 	}
 	a.runPluginCommand("system-monitor", "live-dashboard")
+	sbKey := pluginStatusBarKey{PluginID: "system-monitor", ItemID: "usage"}
 	waitPluginUI(t, a, func() bool {
 		p := a.pluginPreview()
-		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && strings.Contains(p.StaticBuffer.String(), "77.0%")
+		st := a.pluginStatusBars[sbKey]
+		return p != nil && p.Outcome != nil && p.Outcome.result.Pending &&
+			strings.Contains(p.StaticBuffer.String(), "77.0%") &&
+			st != nil && st.HasValue && strings.Contains(st.Text, "CPU 77%")
 	})
 
-	// Reconnect bumps workspaceGen while live-dashboard is open; it must adopt
-	// the new generation and re-sample fresh metrics instead of freezing.
+	// Reconnect bumps workspaceGen while live-dashboard is open with a 60s
+	// refresh-interval; the very first post-reconnect poll writeback must
+	// invalidate the plugin cache and refresh both preview and status bar with
+	// the new remote value (91%) instead of republishing 77%.
 	cpu91 := 91.0
 	remoteWS.mu.Lock()
 	remoteWS.snap.CPU.Percent = &cpu91
 	remoteWS.mu.Unlock()
 	a.bumpWorkspaceGeneration()
+	newGen := a.workspaceGen
+	if st := a.pluginStatusBars[sbKey]; st == nil || st.HasValue || st.Text != "" {
+		t.Fatalf("expected status bar cleared on reconnect, got %+v", st)
+	}
 
 	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
-		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "91.0%")
+		st := a.pluginStatusBars[sbKey]
+		return st != nil && st.HasValue
 	})
+	st := a.pluginStatusBars[sbKey]
+	p := a.pluginPreview()
+	if p == nil || p.Outcome == nil || p.Outcome.workspaceGen != newGen {
+		t.Fatalf("expected live preview on workspaceGen %d, got %+v", newGen, p)
+	}
+	if !strings.Contains(st.Text, "CPU 91%") || strings.Contains(st.Text, "CPU 77%") {
+		t.Fatalf("first post-reconnect status bar writeback published stale sample: %q", st.Text)
+	}
+	if p.StaticBuffer == nil || !strings.Contains(p.StaticBuffer.String(), "91.0%") || strings.Contains(p.StaticBuffer.String(), "77.0%") {
+		t.Fatalf("first post-reconnect preview published stale sample:\n%s", p.StaticBuffer.String())
+	}
 	a.closePluginSplit()
 
 	// Non-metrics pending split (e.g. AI Explain) must cleanly exit Pending with a retryable message on reconnect.

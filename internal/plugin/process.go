@@ -60,11 +60,12 @@ type InlineCompletionContext struct {
 }
 
 type WorkspaceContext struct {
-	IsRemote bool   `json:"isRemote"`
-	Host     string `json:"host,omitempty"`
-	OS       string `json:"os,omitempty"`
-	Arch     string `json:"arch,omitempty"`
-	Root     string `json:"root,omitempty"`
+	IsRemote   bool   `json:"isRemote"`
+	Host       string `json:"host,omitempty"`
+	OS         string `json:"os,omitempty"`
+	Arch       string `json:"arch,omitempty"`
+	Root       string `json:"root,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 type Invocation struct {

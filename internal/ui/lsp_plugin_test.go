@@ -1189,3 +1189,92 @@ func TestRemoteLSPCheckScopePreservationAndReconnectInterruption(t *testing.T) {
 		t.Fatalf("expected Check Again and Back to Configure items after interrupt, got %+v", app.modal.Items)
 	}
 }
+
+func TestRemoteLSPCheckDiscardsStaleResultOnConfigHotReload(t *testing.T) {
+	app, _ := testApp(t)
+	cfgDir := t.TempDir()
+	app.cfg.FilePath = filepath.Join(cfgDir, "config.json")
+	app.cfg.PluginSettings = map[string]map[string]any{}
+
+	manifest := plugin.Manifest{
+		ID:          "lsp-rust",
+		Name:        "Rust",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Runtime:     "declarative",
+		Permissions: []string{plugin.LSPServer},
+		LanguageServers: []plugin.LanguageServerConfig{{
+			ID:             "rust",
+			Command:        "rust-analyzer",
+			CommandSetting: "command",
+			Extensions:     []string{".rs"},
+			LanguageID:     "rust",
+		}},
+		Settings: []plugin.Setting{
+			{ID: "command", Title: "Command", Type: "string", Default: "rust-analyzer"},
+		},
+	}
+	entry := plugin.Entry{Directory: cfgDir, Manifest: manifest}
+	app.pluginStatuses = []plugin.Status{{Entry: entry, State: plugin.Ready}}
+	if err := app.savePluginSetting(manifest, "command", "/usr/bin/global-ra"); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	wsA := &mockRemoteLookPathBackend{
+		mockLSPBackend: &mockLSPBackend{LocalBackend: workspace.NewLocalBackend(), remote: true},
+		host:           "box-a",
+		lookPaths: map[string]string{
+			"/usr/bin/global-ra":   "/usr/bin/global-ra",
+			"/usr/bin/reloaded-ra": "/usr/bin/reloaded-ra",
+		},
+		lookGate:    gate,
+		lookEntered: entered,
+	}
+	app.ws = wsA
+	app.bumpWorkspaceGeneration()
+
+	// Start remote check with global scope while LookPath is blocked on gate.
+	app.checkPluginLanguageServersWithScope(entry, true, false)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for remote LookPath to start")
+	}
+
+	// Hot-reload config changing the global command while the probe is in flight.
+	nextCfg := app.cfg
+	nextCfg.PluginSettings = map[string]map[string]any{
+		"lsp-rust": {"command": "/usr/bin/reloaded-ra"},
+	}
+	if !app.applyReloadedConfig(nextCfg, false, false) {
+		t.Fatal("expected applyReloadedConfig to detect plugin settings change")
+	}
+	close(gate)
+
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && !strings.Contains(strings.Join(app.modal.Body, "\n"), "Checking on remote host")
+	})
+	body := strings.Join(app.modal.Body, "\n")
+	if !strings.Contains(body, "Command: /usr/bin/reloaded-ra") || !strings.Contains(body, "OUTDATED") {
+		t.Fatalf("expected outdated check modal with reloaded command, got:\n%s", body)
+	}
+	if strings.Contains(body, "OK (/usr/bin/global-ra)") {
+		t.Fatalf("stale LookPath result leaked alongside reloaded command:\n%s", body)
+	}
+	if len(app.modal.Items) == 0 || app.modal.Items[0].Label != "Check Again" {
+		t.Fatalf("expected Check Again button on outdated check modal, got %+v", app.modal.Items)
+	}
+
+	// Choosing Check Again probes the newly reloaded command and reports OK.
+	wsA.probeMu.Lock()
+	wsA.lookGate = nil
+	wsA.lookEntered = nil
+	wsA.probeMu.Unlock()
+	app.modal.Selected = 0
+	app.modalAccept()
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && strings.Contains(strings.Join(app.modal.Body, "\n"), "Binary:  OK (/usr/bin/reloaded-ra)")
+	})
+}

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -56,7 +57,7 @@ func (a *App) effectivePluginSettings(pluginID string) map[string]any {
 
 func (a *App) pluginSettingsForScope(pluginID string, editGlobal bool) map[string]any {
 	if editGlobal || a.remoteHostSettingsKey() == "" {
-		return a.cfg.PluginSettings[pluginID]
+		return maps.Clone(a.cfg.PluginSettings[pluginID])
 	}
 	return a.effectivePluginSettings(pluginID)
 }
