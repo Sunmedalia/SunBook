@@ -322,3 +322,115 @@ func TestLiveDashboardInvalidatesCacheOnWorkspaceGenerationChange(t *testing.T) 
 		t.Fatalf("remote metrics recovery was masked by cached error: sb=%+v\n%s", res5.StatusBar, res5.Preview.Text)
 	}
 }
+
+func TestLiveDashboardPartialMemoryErrorAndSameHostReconnectDeadline(t *testing.T) {
+	start := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	now := start
+	p, _ := createPlugin(panickingCollector{}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	makePayload := func(gen uint64, cpu *float64, memErr, rpcErrMsg string) []byte {
+		payload := map[string]any{
+			"command":  "live-dashboard",
+			"settings": map[string]any{"refresh-interval": 60, "live-duration": 60},
+			"workspace": map[string]any{
+				"isRemote":   true,
+				"host":       "dev@gpu-node",
+				"os":         "linux",
+				"arch":       "amd64",
+				"generation": gen,
+			},
+		}
+		if cpu != nil {
+			mem := map[string]any{"totalBytes": 32 << 30, "usedBytes": 16 << 30, "availableBytes": 16 << 30, "percent": 50.0}
+			if memErr != "" {
+				mem = map[string]any{"error": memErr}
+			}
+			payload["hostMetrics"] = map[string]any{
+				"timestamp": "2026-12-06 18:00:00",
+				"platform":  "linux/amd64",
+				"hostname":  "gpu-node",
+				"target":    "dev@gpu-node",
+				"remote":    true,
+				"cpu":       map[string]any{"percent": *cpu, "logicalCores": 16},
+				"memory":    mem,
+				"disks":     []map[string]any{{"path": "/", "totalBytes": 100 << 30, "usedBytes": 40 << 30, "availableBytes": 60 << 30, "percent": 40.0}},
+			}
+		}
+		if rpcErrMsg != "" {
+			payload["hostMetricsError"] = rpcErrMsg
+		}
+		raw, _ := json.Marshal(payload)
+		return raw
+	}
+
+	// 1. Successful RPC with partial memory collector error -> retains refresh-interval caching,
+	//    then immediately surfaces a real RPC timeout, then immediately recovers.
+	cpu77, cpu85, cpu42, cpu91, cpu95 := 77.0, 85.0, 42.0, 91.0, 95.0
+	r1, err := p.Dispatch("execute", makePayload(1, &cpu77, "read /proc/meminfo: permission denied", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1 := r1.(sunbookplugin.Result)
+	if res1.StatusBar == nil || res1.StatusBar.Text != "CPU 77% · MEM N/A · DISK 40%" {
+		t.Fatalf("unexpected partial-error status bar: %+v", res1.StatusBar)
+	}
+
+	now = start.Add(2 * time.Second)
+	r2, err := p.Dispatch("execute", makePayload(1, &cpu85, "read /proc/meminfo: permission denied", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2 := r2.(sunbookplugin.Result)
+	if res2.StatusBar == nil || res2.StatusBar.Text != "CPU 77% · MEM N/A · DISK 40%" {
+		t.Fatalf("partial memory error broke refresh-interval caching: %+v", res2.StatusBar)
+	}
+
+	now = start.Add(4 * time.Second)
+	r3, err := p.Dispatch("execute", makePayload(1, nil, "", "RPC timeout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3 := r3.(sunbookplugin.Result)
+	if res3.StatusBar == nil || res3.StatusBar.Text != "CPU N/A · MEM N/A · DISK N/A" || !strings.Contains(res3.Preview.Text, "Remote metrics unavailable: RPC timeout") {
+		t.Fatalf("real RPC timeout was masked by cached partial memory error: sb=%+v\n%s", res3.StatusBar, res3.Preview.Text)
+	}
+
+	now = start.Add(6 * time.Second)
+	r4, err := p.Dispatch("execute", makePayload(1, &cpu42, "read /proc/meminfo: permission denied", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res4 := r4.(sunbookplugin.Result)
+	if res4.StatusBar == nil || res4.StatusBar.Text != "CPU 42% · MEM N/A · DISK 40%" {
+		t.Fatalf("recovery after RPC timeout did not refresh immediately: %+v", res4.StatusBar)
+	}
+
+	// 2. Reconnect on the same SSH host at t=59s invalidates the cached sample
+	//    without extending live-duration (60s), so t=61s pauses cleanly.
+	now = start.Add(59 * time.Second)
+	r5, err := p.Dispatch("execute", makePayload(2, &cpu91, "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res5 := r5.(sunbookplugin.Result)
+	if !res5.Pending || res5.StatusBar == nil || !strings.Contains(res5.StatusBar.Text, "CPU 91%") || !strings.Contains(res5.Preview.Text, "`1s` remaining") {
+		t.Fatalf("reconnect at 59s should refresh sample and keep 1s remaining: pending=%v sb=%+v\n%s", res5.Pending, res5.StatusBar, res5.Preview.Text)
+	}
+
+	now = start.Add(61 * time.Second)
+	r6, err := p.Dispatch("execute", makePayload(2, &cpu95, "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res6 := r6.(sunbookplugin.Result)
+	if res6.Pending || !strings.Contains(res6.Preview.Text, "Live watch paused after 60s") {
+		t.Fatalf("expected live watch to pause at 61s after same-host reconnect at 59s: pending=%v\n%s", res6.Pending, res6.Preview.Text)
+	}
+}

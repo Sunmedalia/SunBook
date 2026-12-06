@@ -347,24 +347,30 @@ class SystemMonitorApp:
         self._live_last_sample = 0.0
         self._live_cached = None
         self._live_host_key = ""
+        self._live_workspace_gen = 0
+        self._live_cached_rpc_unavailable = False
 
     def _host_key(self):
         if self.plugin is None:
             return "local"
-        gen = 0
-        if self.plugin.workspace:
-            try:
-                gen = int(self.plugin.workspace.get("generation") or 0)
-            except (TypeError, ValueError):
-                gen = 0
-        base = "local"
         if self.plugin.host_metrics and self.plugin.host_metrics.get("remote"):
-            base = "ssh:" + str(self.plugin.host_metrics.get("target") or "")
-        elif self.plugin.workspace and self.plugin.workspace.get("isRemote"):
-            base = "ssh:" + str(self.plugin.workspace.get("host") or "")
-        if gen > 0:
-            return f"{base}#{gen}"
-        return base
+            return "ssh:" + str(self.plugin.host_metrics.get("target") or "")
+        if self.plugin.workspace and self.plugin.workspace.get("isRemote"):
+            return "ssh:" + str(self.plugin.workspace.get("host") or "")
+        return "local"
+
+    def _workspace_generation(self):
+        if self.plugin is None or not self.plugin.workspace:
+            return 0
+        try:
+            return int(self.plugin.workspace.get("generation") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _remote_rpc_unavailable(self):
+        if self.plugin is None or self.plugin.host_metrics is not None:
+            return False
+        return bool(self.plugin.host_metrics_error) or bool(self.plugin.workspace and self.plugin.workspace.get("isRemote"))
 
     def _collect_snapshot(self, cfg):
         if self.plugin is not None:
@@ -433,8 +439,11 @@ class SystemMonitorApp:
     def dashboard(self, _document):
         cfg = parse_settings(self.plugin.settings if self.plugin else {})
         self._live_started = None
+        self._live_last_sample = 0.0
         self._live_cached = None
         self._live_host_key = ""
+        self._live_workspace_gen = 0
+        self._live_cached_rpc_unavailable = False
         snapshot = self._collect_snapshot(cfg)
         if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
             result = {
@@ -461,44 +470,52 @@ class SystemMonitorApp:
 
         now = self.clock()
         host_key = self._host_key()
+        ws_gen = self._workspace_generation()
         if self._live_started is None or self._live_host_key != host_key:
             self._live_started = now
             self._live_last_sample = 0.0
             self._live_cached = None
             self._live_host_key = host_key
+            self._live_workspace_gen = ws_gen
+            self._live_cached_rpc_unavailable = False
+        elif self._live_workspace_gen != ws_gen:
+            self._live_last_sample = 0.0
+            self._live_cached = None
+            self._live_workspace_gen = ws_gen
+            self._live_cached_rpc_unavailable = False
 
         elapsed = now - self._live_started
         duration = cfg["liveDuration"]
         should_stop = elapsed >= duration
         can_poll = self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
 
-        remote_unavailable = self.plugin is not None and (
-            bool(self.plugin.host_metrics_error)
-            or (bool(self.plugin.workspace and self.plugin.workspace.get("isRemote")) and self.plugin.host_metrics is None)
-        )
-        remote_state_changed = (
-            self._live_cached is not None
-            and bool(self._live_cached.get("remote"))
-            and bool((self._live_cached.get("memory") or {}).get("error")) != remote_unavailable
-        )
+        rpc_unavailable = self._remote_rpc_unavailable()
+        rpc_state_changed = self._live_cached is not None and self._live_cached_rpc_unavailable != rpc_unavailable
         if (
             self._live_cached is None
-            or remote_state_changed
+            or rpc_state_changed
             or (now - self._live_last_sample) >= cfg["refreshInterval"]
             or should_stop
         ):
             self._live_cached = self._collect_snapshot(cfg)
             self._live_last_sample = now
+            self._live_cached_rpc_unavailable = rpc_unavailable
 
         snapshot = self._live_cached
         if not can_poll:
             note = "Live polling requires a newer SunBook host · press `a` to Refresh manually."
             pending = False
             self._live_started = None
+            self._live_cached = None
+            self._live_last_sample = 0.0
+            self._live_cached_rpc_unavailable = False
         elif should_stop:
             note = f"Live watch paused after {duration}s · click **Refresh** (`a`) to start another live window."
             pending = False
             self._live_started = None
+            self._live_cached = None
+            self._live_last_sample = 0.0
+            self._live_cached_rpc_unavailable = False
         else:
             remaining = max(1, int(round(duration - elapsed)))
             note = f"Live watch active (every `{cfg['refreshInterval']}s`, `{remaining}s` remaining) · press `Esc` to close."

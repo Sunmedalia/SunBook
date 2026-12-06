@@ -413,13 +413,15 @@ func renderSnapshotBody(snap systemSnapshot, cfg monitorConfig) string {
 }
 
 type systemMonitorApp struct {
-	mu             sync.Mutex
-	collector      collector
-	now            func() time.Time
-	liveStarted    *time.Time
-	liveLastSample time.Time
-	liveCached     *systemSnapshot
-	liveHostKey    string
+	mu                       sync.Mutex
+	collector                collector
+	now                      func() time.Time
+	liveStarted              *time.Time
+	liveLastSample           time.Time
+	liveCached               *systemSnapshot
+	liveHostKey              string
+	liveWorkspaceGen         uint64
+	liveCachedRPCUnavailable bool
 }
 
 func snapshotFromHostMetrics(hm *sunbookplugin.HostMetrics, ws *sunbookplugin.WorkspaceContext) systemSnapshot {
@@ -536,20 +538,27 @@ func workspaceHostKey(ctx *sunbookplugin.CallContext) string {
 	if ctx == nil {
 		return "local"
 	}
-	var gen uint64
-	if ctx.Workspace != nil {
-		gen = ctx.Workspace.Generation
-	}
-	base := "local"
 	if ctx.HostMetrics != nil && ctx.HostMetrics.Remote {
-		base = "ssh:" + ctx.HostMetrics.Target
-	} else if ctx.Workspace != nil && ctx.Workspace.IsRemote {
-		base = "ssh:" + ctx.Workspace.Host
+		return "ssh:" + ctx.HostMetrics.Target
 	}
-	if gen > 0 {
-		return fmt.Sprintf("%s#%d", base, gen)
+	if ctx.Workspace != nil && ctx.Workspace.IsRemote {
+		return "ssh:" + ctx.Workspace.Host
 	}
-	return base
+	return "local"
+}
+
+func workspaceGeneration(ctx *sunbookplugin.CallContext) uint64 {
+	if ctx == nil || ctx.Workspace == nil {
+		return 0
+	}
+	return ctx.Workspace.Generation
+}
+
+func isRemoteMetricsRPCUnavailable(ctx *sunbookplugin.CallContext) bool {
+	if ctx == nil || ctx.HostMetrics != nil {
+		return false
+	}
+	return ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote)
 }
 
 func newSystemMonitorApp(col collector, clock func() time.Time) *systemMonitorApp {
@@ -603,8 +612,11 @@ func (a *systemMonitorApp) dashboard(ctx *sunbookplugin.CallContext) (sunbookplu
 	}
 	a.mu.Lock()
 	a.liveStarted = nil
+	a.liveLastSample = time.Time{}
 	a.liveCached = nil
 	a.liveHostKey = ""
+	a.liveWorkspaceGen = 0
+	a.liveCachedRPCUnavailable = false
 	a.mu.Unlock()
 
 	snap := a.collectSnapshot(ctx, cfg)
@@ -641,24 +653,33 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 
 	now := a.now()
 	hostKey := workspaceHostKey(ctx)
+	wsGen := workspaceGeneration(ctx)
 	if a.liveStarted == nil || a.liveHostKey != hostKey {
 		t := now
 		a.liveStarted = &t
 		a.liveLastSample = time.Time{}
 		a.liveCached = nil
 		a.liveHostKey = hostKey
+		a.liveWorkspaceGen = wsGen
+		a.liveCachedRPCUnavailable = false
+	} else if a.liveWorkspaceGen != wsGen {
+		a.liveLastSample = time.Time{}
+		a.liveCached = nil
+		a.liveWorkspaceGen = wsGen
+		a.liveCachedRPCUnavailable = false
 	}
 	elapsed := now.Sub(*a.liveStarted).Seconds()
 	duration := float64(cfg.liveDuration)
 	shouldStop := elapsed >= duration
 	canPoll := ctx.HasCapability("preview.markdown.poll")
 
-	remoteUnavailable := ctx != nil && (ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote && ctx.HostMetrics == nil))
-	remoteStateChanged := a.liveCached != nil && a.liveCached.Remote && (a.liveCached.Memory.Error != "") != remoteUnavailable
-	if a.liveCached == nil || remoteStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
+	rpcUnavailable := isRemoteMetricsRPCUnavailable(ctx)
+	rpcStateChanged := a.liveCached != nil && a.liveCachedRPCUnavailable != rpcUnavailable
+	if a.liveCached == nil || rpcStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
 		s := a.collectSnapshot(ctx, cfg)
 		a.liveCached = &s
 		a.liveLastSample = now
+		a.liveCachedRPCUnavailable = rpcUnavailable
 	}
 	snap := *a.liveCached
 
@@ -668,10 +689,16 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 		note = "Live polling requires a newer SunBook host · press `a` to Refresh manually."
 		pending = false
 		a.liveStarted = nil
+		a.liveCached = nil
+		a.liveLastSample = time.Time{}
+		a.liveCachedRPCUnavailable = false
 	} else if shouldStop {
 		note = fmt.Sprintf("Live watch paused after %ds · click **Refresh** (`a`) to start another live window.", cfg.liveDuration)
 		pending = false
 		a.liveStarted = nil
+		a.liveCached = nil
+		a.liveLastSample = time.Time{}
+		a.liveCachedRPCUnavailable = false
 	} else {
 		remaining := int(math.Round(duration - elapsed))
 		if remaining < 1 {
