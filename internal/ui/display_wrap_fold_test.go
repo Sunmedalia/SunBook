@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/text"
 )
 
 func TestWordWrapToggleRenderClickAndPersistence(t *testing.T) {
@@ -95,5 +98,83 @@ func TestCodeFoldingASTIndentNavigationAndAutoUnfold(t *testing.T) {
 	a.unfoldAll()
 	if len(a.view().Folds.Folds) != 0 {
 		t.Fatalf("unfoldAll left folds: %+v", a.view().Folds.Folds)
+	}
+}
+
+func TestSoftWrapSubRowRevealAndFoldRemapInUI(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.WordWrap = "on"
+	// Create a long line that wraps into many visual rows taller than a short viewport.
+	longLine := strings.Repeat("abcdefghi ", 80) + "END"
+	insertSource(a, longLine+"\nsecond line\n")
+	a.draw()
+
+	// Move cursor to the end of line 0 and reveal: TopSubRow must advance so cursor is visible.
+	d := a.view().Doc
+	a.view().Set(d.Buffer.LineEnd(0), false)
+	a.reveal()
+	a.draw()
+	if a.view().Top != 0 || a.view().TopSubRow <= 0 {
+		// Only assert TopSubRow > 0 if the line wrapped taller than viewport height.
+		ed := a.activeEditorPane()
+		if ed != nil && len(ed.EditorRows) > 0 && ed.EditorRows[len(ed.EditorRows)-1].LogicalRow == 0 {
+			t.Fatalf("expected TopSubRow > 0 when revealing end of tall wrapped line, got top=%d sub=%d", a.view().Top, a.view().TopSubRow)
+		}
+	}
+
+	// Fold remapping across edits above the fold.
+	a.cfg.WordWrap = "off"
+	a.view().Top, a.view().TopSubRow = 0, 0
+	d.Buffer = a.view().Doc.Buffer
+	insertSource(a, "top\nfunc f() {\n\treturn\n}\n")
+	a.view().Folds.UnfoldAll()
+	if !a.view().Folds.Fold(1, 3) {
+		t.Fatal("Fold(1, 3) failed")
+	}
+	// Insert two lines above the fold header.
+	a.view().Set(0, false)
+	a.apply([]text.Edit{{Start: 0, End: 0, Text: "// a\n// b\n"}})
+	if len(a.view().Folds.Folds) != 1 || a.view().Folds.Folds[0].StartLine != 3 || a.view().Folds.Folds[0].EndLine != 5 {
+		t.Fatalf("fold did not remap after edit above it: %+v", a.view().Folds.Folds)
+	}
+}
+
+func TestDirtyInlineBlamePreservesLineMapping(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "blame.go")
+	insertSource(a, "line0\nline1\nline2\n")
+	a.git.Root = a.root
+	a.git.Head = "abc1234"
+	ux := a.ensureGitUX()
+	ux.blameEnabled = true
+	now := time.Now().Add(-2 * time.Hour)
+	ux.blameDocs[d] = &gitBlameDoc{
+		root:          a.root,
+		relPath:       "blame.go",
+		head:          "abc1234",
+		saveGen:       d.SaveGeneration(),
+		buffer:        d.Buffer,
+		bufferVersion: d.Buffer.Version,
+		trackedVer:    d.Buffer.Version,
+		loaded:        true,
+		lines: []gitservice.BlameLine{
+			{Hash: "11111111", Author: "Alice", AuthorTime: now, Summary: "first"},
+			{Hash: "22222222", Author: "Bob", AuthorTime: now, Summary: "second"},
+			{Hash: "33333333", Author: "Carol", AuthorTime: now, Summary: "third"},
+		},
+		tracker: editor.NewLineTracker(d.Buffer.LineCount()),
+	}
+
+	// Insert 2 new lines at line 0 without saving.
+	a.apply([]text.Edit{{Start: 0, End: 0, Text: "// new0\n// new1\n"}})
+	if got := a.editorInlineBlameText(d, 0, gitservice.GutterDiff{}); got != "Uncommitted changes" {
+		t.Fatalf("new row 0 blame = %q, want Uncommitted changes", got)
+	}
+	if got := a.editorInlineBlameText(d, 3, gitservice.GutterDiff{}); !strings.Contains(got, "Bob") {
+		t.Fatalf("shifted row 3 (orig line 1) blame = %q, want Bob", got)
+	}
+	if got := a.editorInlineBlameText(d, 4, gitservice.GutterDiff{}); !strings.Contains(got, "Carol") {
+		t.Fatalf("shifted row 4 (orig line 2) blame = %q, want Carol", got)
 	}
 }

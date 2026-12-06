@@ -168,7 +168,20 @@ func (a *App) removeTabFromPaneOnly(p *pane, doc *editor.Document) (emptied bool
 		return len(p.Tabs) == 0
 	}
 	p.Tabs = append(p.Tabs[:idx], p.Tabs[idx+1:]...)
+	removedView := p.ViewCache[doc]
 	delete(p.ViewCache, doc)
+	if removedView != nil {
+		stillUsed := false
+		for _, other := range a.editorPanes() {
+			if other != p && other.ViewCache != nil && other.ViewCache[doc] == removedView {
+				stillUsed = true
+				break
+			}
+		}
+		if !stillUsed {
+			removedView.Close()
+		}
+	}
 	if p.ActiveDoc == doc {
 		if len(p.Tabs) > 0 {
 			nextIdx := min(idx, len(p.Tabs)-1)
@@ -313,6 +326,7 @@ func (a *App) splitEditorAxis(axis splitAxis) *pane {
 		nv := newP.activeView()
 		nv.Selections = append([]text.Selection(nil), srcView.Selections...)
 		nv.Top = srcView.Top
+		nv.TopSubRow = srcView.TopSubRow
 		nv.Left = srcView.Left
 	}
 	a.syncLegacyMirrors()

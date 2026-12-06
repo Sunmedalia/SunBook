@@ -9,16 +9,20 @@ import (
 
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/text"
 )
 
 const (
 	maxJumpHistory      = 100
 	maxWorkspaceSymbols = 200
+	jumpMarkNamespace   = "ui.jumplist"
 )
 
 type jumpLocation struct {
 	Path   string
 	Doc    *editor.Document
+	Buffer *text.Buffer
+	MarkID uint64
 	Line   int
 	Col    int
 	Offset int
@@ -37,17 +41,31 @@ func sameJumpLocation(a, b jumpLocation) bool {
 	return sameJumpDoc(a, b) && a.Line == b.Line && a.Col == b.Col
 }
 
+func releaseJumpLocation(loc jumpLocation) {
+	if loc.MarkID != 0 && loc.Buffer != nil {
+		loc.Buffer.Marks().Delete(loc.MarkID)
+	}
+}
+
 func (h *jumpHistory) push(loc jumpLocation) {
 	if h.index < len(h.entries) {
+		for _, dropped := range h.entries[h.index:] {
+			releaseJumpLocation(dropped)
+		}
 		h.entries = h.entries[:h.index]
 	}
 	if len(h.entries) > 0 && sameJumpLocation(h.entries[len(h.entries)-1], loc) {
+		releaseJumpLocation(loc)
 		h.index = len(h.entries)
 		return
 	}
 	h.entries = append(h.entries, loc)
 	if len(h.entries) > maxJumpHistory {
-		h.entries = h.entries[len(h.entries)-maxJumpHistory:]
+		excess := len(h.entries) - maxJumpHistory
+		for _, dropped := range h.entries[:excess] {
+			releaseJumpLocation(dropped)
+		}
+		h.entries = h.entries[excess:]
 	}
 	h.index = len(h.entries)
 }
@@ -62,10 +80,24 @@ func (a *App) currentJumpLocation() (jumpLocation, bool) {
 	return jumpLocation{
 		Path:   v.Doc.Path,
 		Doc:    v.Doc,
+		Buffer: v.Doc.Buffer,
 		Line:   line,
 		Col:    col,
 		Offset: head,
 	}, true
+}
+
+func anchorJumpLocation(loc jumpLocation) jumpLocation {
+	if loc.Buffer != nil && loc.MarkID == 0 {
+		loc.MarkID = loc.Buffer.Marks().Add(text.Mark{
+			Namespace:       jumpMarkNamespace,
+			Start:           loc.Offset,
+			End:             loc.Offset,
+			RightGravity:    true,
+			EndRightGravity: true,
+		})
+	}
+	return loc
 }
 
 // recordJumpFrom pushes origin onto the jump list if the active location moved.
@@ -76,7 +108,7 @@ func (a *App) recordJumpFrom(origin jumpLocation, ok bool) {
 	if dest, destOK := a.currentJumpLocation(); destOK && sameJumpLocation(origin, dest) {
 		return
 	}
-	a.jumpList.push(origin)
+	a.jumpList.push(anchorJumpLocation(origin))
 }
 
 func (a *App) restoreJumpLocation(loc jumpLocation) bool {
@@ -106,9 +138,18 @@ func (a *App) restoreJumpLocation(loc jumpLocation) bool {
 		return false
 	}
 	b := v.Doc.Buffer
+	var offset int
+	if loc.MarkID != 0 && loc.Buffer == b {
+		if m, ok := b.Marks().Get(loc.MarkID); ok {
+			offset = b.Snap(m.Start)
+			v.Set(offset, false)
+			a.reveal()
+			return true
+		}
+	}
 	line := max(0, min(loc.Line, b.LineCount()-1))
 	col := max(0, min(loc.Col, len(b.Line(line))))
-	offset := b.Snap(b.LineStart(line) + col)
+	offset = b.Snap(b.LineStart(line) + col)
 	v.Set(offset, false)
 	a.reveal()
 	return true
@@ -124,16 +165,20 @@ func (a *App) jumpBack() {
 	if hasCur {
 		if a.jumpList.index == len(a.jumpList.entries) {
 			if !sameJumpLocation(a.jumpList.entries[a.jumpList.index-1], cur) {
-				a.jumpList.entries = append(a.jumpList.entries, cur)
+				a.jumpList.entries = append(a.jumpList.entries, anchorJumpLocation(cur))
 				savedTip = true
 				if len(a.jumpList.entries) > maxJumpHistory {
 					excess := len(a.jumpList.entries) - maxJumpHistory
+					for _, dropped := range a.jumpList.entries[:excess] {
+						releaseJumpLocation(dropped)
+					}
 					a.jumpList.entries = a.jumpList.entries[excess:]
 					a.jumpList.index = max(0, a.jumpList.index-excess)
 				}
 			}
 		} else if a.jumpList.index >= 0 && a.jumpList.index < len(a.jumpList.entries) && sameJumpDoc(a.jumpList.entries[a.jumpList.index], cur) {
-			a.jumpList.entries[a.jumpList.index] = cur
+			releaseJumpLocation(a.jumpList.entries[a.jumpList.index])
+			a.jumpList.entries[a.jumpList.index] = anchorJumpLocation(cur)
 		}
 	}
 	nextIdx := a.jumpList.index - 1
@@ -146,6 +191,7 @@ func (a *App) jumpBack() {
 		return
 	}
 	if savedTip && len(a.jumpList.entries) > 0 {
+		releaseJumpLocation(a.jumpList.entries[len(a.jumpList.entries)-1])
 		a.jumpList.entries = a.jumpList.entries[:len(a.jumpList.entries)-1]
 	}
 }
@@ -156,7 +202,8 @@ func (a *App) jumpForward() {
 		return
 	}
 	if cur, hasCur := a.currentJumpLocation(); hasCur && a.jumpList.index >= 0 && a.jumpList.index < len(a.jumpList.entries) && sameJumpDoc(a.jumpList.entries[a.jumpList.index], cur) {
-		a.jumpList.entries[a.jumpList.index] = cur
+		releaseJumpLocation(a.jumpList.entries[a.jumpList.index])
+		a.jumpList.entries[a.jumpList.index] = anchorJumpLocation(cur)
 	}
 	nextIdx := a.jumpList.index + 1
 	if a.restoreJumpLocation(a.jumpList.entries[nextIdx]) {

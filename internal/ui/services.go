@@ -38,6 +38,7 @@ func (a *App) scanTree() {
 	a.rescanTreeLayout()
 }
 func (a *App) rescanTreeLayout() {
+	a.syncWatchDirs()
 	if a.treeCancel != nil {
 		a.treeCancel()
 	}
@@ -296,6 +297,7 @@ func (a *App) startLanguage(d *editor.Document) {
 		if a.opened[d] != c {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.opened[d] = c
+			a.scheduleInlayHints(d, -1, -1, true, true)
 		}
 		return
 	}
@@ -365,6 +367,7 @@ func (a *App) startLanguage(d *editor.Document) {
 				for _, d := range a.docs {
 					if lsp.URI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
 						a.diagnostics[diag.URI] = diag
+						a.cachedDiagnostics(d)
 						break
 					}
 				}
@@ -405,6 +408,14 @@ func (a *App) startLanguage(d *editor.Document) {
 			}
 			a.clients[key] = client
 			delete(a.clientStderrs, key)
+			client.SetInlayRefreshHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					a.refreshAllInlayHints()
+				})
+			})
 			accepted <- true
 			go func() {
 				select {
@@ -425,6 +436,8 @@ func (a *App) startLanguage(d *editor.Document) {
 							if c == client {
 								delete(a.opened, doc)
 								delete(a.diagnostics, lsp.URI(doc.Path))
+								delete(a.diagnosticCache, doc)
+								a.clearInlayHints(doc)
 							}
 						}
 						a.notify(a.serverErrors[key])
@@ -577,7 +590,7 @@ func (a *App) format() {
 		}()
 		return
 	}
-	a.request("textDocument/formatting", "documentFormattingProvider", map[string]any{"options": map[string]any{"tabSize": a.cfg.TabSize, "insertSpaces": a.cfg.InsertSpaces}}, func(d *editor.Document, raw json.RawMessage) {
+	a.request("textDocument/formatting", "documentFormattingProvider", map[string]any{"options": map[string]any{"tabSize": a.docIndentSize(d), "insertSpaces": a.docInsertSpaces(d)}}, func(d *editor.Document, raw json.RawMessage) {
 		var edits []lsp.TextEdit
 		if e := json.Unmarshal(raw, &edits); e != nil {
 			a.showError(e)

@@ -295,29 +295,43 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn          *jsonrpc2.Conn
-	rw            io.ReadWriteCloser
-	cmd           *exec.Cmd
-	stderr        *TailBuffer
-	closeExtra    func()
-	ctx           context.Context
-	cancel        context.CancelFunc
-	queueMu       sync.Mutex
-	jobs          []job
-	wake          chan struct{}
-	active        chan struct{}
-	requestID     uint64
-	done          chan struct{}
-	root          string
-	settings      map[string]any
-	Capabilities  map[string]json.RawMessage
-	onDiagnostics func(Diagnostics)
-	onMessage     func(string)
-	incremental   bool
-	synced        map[string]syncedBuffer
-	once          sync.Once
-	failure       sync.Once
-	writeTimeout  time.Duration
+	conn           *jsonrpc2.Conn
+	rw             io.ReadWriteCloser
+	cmd            *exec.Cmd
+	stderr         *TailBuffer
+	closeExtra     func()
+	ctx            context.Context
+	cancel         context.CancelFunc
+	queueMu        sync.Mutex
+	jobs           []job
+	wake           chan struct{}
+	active         chan struct{}
+	requestID      uint64
+	done           chan struct{}
+	root           string
+	settings       map[string]any
+	Capabilities   map[string]json.RawMessage
+	onDiagnostics  func(Diagnostics)
+	onMessage      func(string)
+	handlerMu      sync.RWMutex
+	onInlayRefresh func()
+	watchedFiles   map[string][]FileSystemWatcher
+	incremental    bool
+	synced         map[string]syncedBuffer
+	once           sync.Once
+	failure        sync.Once
+	writeTimeout   time.Duration
+}
+
+// SetInlayRefreshHandler registers a callback invoked when the language server
+// sends a workspace/inlayHint/refresh request.
+func (c *Client) SetInlayRefreshHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onInlayRefresh = fn
+	c.handlerMu.Unlock()
 }
 
 // RecentStderr returns up to the last 16 KiB of stderr written by a local or remote LSP process.
@@ -427,11 +441,12 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	}
 	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
-		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}},
+		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
 			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
 			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint":       map[string]any{"dynamicRegistration": false},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -491,6 +506,31 @@ func syncKind(raw json.RawMessage) int {
 	_ = json.Unmarshal(raw, &options)
 	return options.Change
 }
+
+// IsPermanentError reports whether err indicates a non-retryable LSP failure
+// (such as unsupported method, invalid parameters, canceled context, or closed
+// transport) rather than a transient error worth retrying with backoff.
+func IsPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, jsonrpc2.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+	var rpcErr *jsonrpc2.Error
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case jsonrpc2.CodeParseError,
+			jsonrpc2.CodeInvalidRequest,
+			jsonrpc2.CodeMethodNotFound,
+			jsonrpc2.CodeInvalidParams:
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) Supports(key string) bool {
 	raw := c.Capabilities[key]
 	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
@@ -821,9 +861,21 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "workspace/workspaceFolders":
 		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
 	case "window/workDoneProgress/create":
-	case "client/registerCapability", "client/unregisterCapability":
-		// Gracefully acknowledge dynamic registration requests from servers such
-		// as jdtls even though dynamicRegistration is disabled in client capabilities.
+	case "workspace/inlayHint/refresh":
+		c.handlerMu.RLock()
+		fn := c.onInlayRefresh
+		c.handlerMu.RUnlock()
+		if fn != nil {
+			fn()
+		}
+	case "client/registerCapability":
+		if req.Params != nil {
+			c.registerCapability(*req.Params)
+		}
+	case "client/unregisterCapability":
+		if req.Params != nil {
+			c.unregisterCapability(*req.Params)
+		}
 	case "workspace/applyEdit":
 		result = map[string]any{"applied": false, "failureReason": "server initiated edits are not supported; use Rename or Format"}
 	default:

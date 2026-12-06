@@ -483,6 +483,8 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.closeTerminals()
 	a.root = path
 	a.readOnly = readOnly
+	a.invalidateEditorConfigCache()
+	a.syncWatchDirs()
 	a.updateWindowTitle()
 	a.clearWorkspaceSearch()
 	a.git = gitservice.Status{}

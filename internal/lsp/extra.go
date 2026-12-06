@@ -430,6 +430,109 @@ func (c *Client) WorkspaceSymbols(ctx context.Context, query string, cb func([]W
 	})
 }
 
+// InlayHintKind constants from the LSP 3.17 specification.
+const (
+	InlayHintKindType      = 1
+	InlayHintKindParameter = 2
+)
+
+// InlayHint represents a parsed LSP textDocument/inlayHint item.
+type InlayHint struct {
+	Position     Position
+	Label        string
+	Kind         int
+	PaddingLeft  bool
+	PaddingRight bool
+	Tooltip      string
+}
+
+// ParseInlayHints decodes an LSP textDocument/inlayHint response ([]InlayHint | null).
+func ParseInlayHints(raw json.RawMessage) ([]InlayHint, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	var wire []struct {
+		Position     Position        `json:"position"`
+		Label        json.RawMessage `json:"label"`
+		Kind         int             `json:"kind,omitempty"`
+		PaddingLeft  bool            `json:"paddingLeft,omitempty"`
+		PaddingRight bool            `json:"paddingRight,omitempty"`
+		Tooltip      json.RawMessage `json:"tooltip,omitempty"`
+	}
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]InlayHint, 0, len(wire))
+	for _, w := range wire {
+		label := parseInlayHintLabel(w.Label)
+		if label == "" {
+			continue
+		}
+		out = append(out, InlayHint{
+			Position:     w.Position,
+			Label:        label,
+			Kind:         w.Kind,
+			PaddingLeft:  w.PaddingLeft,
+			PaddingRight: w.PaddingRight,
+			Tooltip:      parseDocumentation(w.Tooltip),
+		})
+	}
+	return out, nil
+}
+
+func parseInlayHintLabel(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Value string `json:"value"`
+		}
+		if json.Unmarshal(trimmed, &parts) == nil {
+			var sb strings.Builder
+			for _, p := range parts {
+				sb.WriteString(p.Value)
+			}
+			return sb.String()
+		}
+	}
+	return ""
+}
+
+// InlayHints issues a viewport-scoped textDocument/inlayHint request for [startLine, endLine].
+func (c *Client) InlayHints(ctx context.Context, path string, startLine, endLine int, cb func([]InlayHint, error)) {
+	if startLine < 0 {
+		startLine = 0
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	params := map[string]any{
+		"textDocument": map[string]string{"uri": URI(path)},
+		"range": Range{
+			Start: Position{Line: startLine, Character: 0},
+			End:   Position{Line: endLine + 1, Character: 0},
+		},
+	}
+	c.Request(ctx, "textDocument/inlayHint", params, func(raw json.RawMessage, err error) {
+		if err != nil {
+			cb(nil, err)
+			return
+		}
+		hints, parseErr := ParseInlayHints(raw)
+		cb(hints, parseErr)
+	})
+}
+
 func parseDocumentation(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {

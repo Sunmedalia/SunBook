@@ -225,6 +225,7 @@ func (a *App) registerCommands() {
 		{"language.workspaceSymbols", "Language: Go to Symbol in Workspace…", "ctrl+t", a.workspaceSymbols},
 		{"language.rename", "Language: Rename Symbol", "f2", a.renameSymbol},
 		{"language.format", "Language: Format Document", "alt+shift+f", a.format},
+		{"language.toggleInlayHints", "LSP: Toggle Inlay Hints", "", a.toggleInlayHints},
 		{"language.restart", "Language: Restart Language Servers", "", a.restartLanguages},
 		{"git.branches", "Git: Manage Branches…", "", a.branchManager},
 		{"git.stash", "Git: Manage Stashes…", "", a.stashManager},
@@ -792,11 +793,13 @@ func (a *App) selectedRows() []int {
 	return rows
 }
 func (a *App) indent(out bool) {
-	b := a.view().Doc.Buffer
+	v := a.view()
+	b := v.Doc.Buffer
 	var edits []text.Edit
+	indentSize := a.docIndentSize(v.Doc)
 	pad := "\t"
-	if a.cfg.InsertSpaces {
-		pad = strings.Repeat(" ", a.cfg.TabSize)
+	if a.docInsertSpaces(v.Doc) {
+		pad = strings.Repeat(" ", indentSize)
 	}
 	for _, row := range a.selectedRows() {
 		start := b.LineStart(row)
@@ -807,7 +810,7 @@ func (a *App) indent(out bool) {
 			if strings.HasPrefix(s, "\t") {
 				e.End++
 			} else {
-				for i := 0; i < min(a.cfg.TabSize, len(s)) && s[i] == ' '; i++ {
+				for i := 0; i < min(indentSize, len(s)) && s[i] == ' '; i++ {
 					e.End++
 				}
 			}

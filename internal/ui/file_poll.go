@@ -28,6 +28,10 @@ type fileCheckResult struct {
 
 func (a *App) checkFiles() { a.pollFiles(true) }
 func (a *App) pollFiles(force bool) {
+	a.pollOpenDocs(a.docs, force)
+}
+
+func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 	if a.fileCheck {
 		a.fileCheckForce = a.fileCheckForce || force
 		return
@@ -36,11 +40,11 @@ func (a *App) pollFiles(force bool) {
 	now := time.Now()
 	ws := a.workspace()
 	store := ws.FileStore()
-	checks := make([]fileCheckResult, 0, len(a.docs))
-	reqs := make([]workspace.DiskInspectRequest, 0, len(a.docs))
-	fullFlags := make([]bool, 0, len(a.docs))
-	for _, d := range a.docs {
-		if d.Path == "" {
+	checks := make([]fileCheckResult, 0, len(targets))
+	reqs := make([]workspace.DiskInspectRequest, 0, len(targets))
+	fullFlags := make([]bool, 0, len(targets))
+	for _, d := range targets {
+		if d == nil || d.Path == "" {
 			continue
 		}
 		previous, ok := a.fileStates[d]

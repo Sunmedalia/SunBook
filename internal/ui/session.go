@@ -14,10 +14,11 @@ import (
 const workspaceSessionVersion = 2
 
 type sessionTab struct {
-	Path   string `json:"path"`
-	Cursor int    `json:"cursor"`
-	Top    int    `json:"top,omitempty"`
-	Left   int    `json:"left,omitempty"`
+	Path      string `json:"path"`
+	Cursor    int    `json:"cursor"`
+	Top       int    `json:"top,omitempty"`
+	TopSubRow int    `json:"topSubRow,omitempty"`
+	Left      int    `json:"left,omitempty"`
 }
 
 type sessionPaneNode struct {
@@ -124,6 +125,7 @@ func (a *App) saveSession() error {
 				if v := p.ViewCache[d]; v != nil {
 					tab.Cursor = v.Head()
 					tab.Top = v.Top
+					tab.TopSubRow = v.TopSubRow
 					tab.Left = v.Left
 				}
 				sn.Tabs = append(sn.Tabs, tab)
@@ -320,6 +322,7 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 			v := editor.NewView(d)
 			v.Set(tab.Cursor, false)
 			v.Top = max(0, min(tab.Top, max(0, d.Buffer.LineCount()-1)))
+			v.TopSubRow = max(0, tab.TopSubRow)
 			v.Left = max(0, tab.Left)
 			p.ViewCache[d] = v
 		}

@@ -161,6 +161,7 @@ type Config struct {
 	InlineCompletionDebounceMs int                                  `json:"inlineCompletionDebounceMs,omitempty"`
 	InlineCompletionExclude    []string                             `json:"inlineCompletionExclude,omitempty"`
 	InlineCompletionPlugin     string                               `json:"inlineCompletionPlugin,omitempty"`
+	InlayHints                 *bool                                `json:"inlayHints,omitempty"`
 	TrustedFolders             []string                             `json:"trustedFolders,omitempty"`
 	TabSize                    int                                  `json:"tabSize"`
 	InsertSpaces               bool                                 `json:"insertSpaces"`
@@ -289,6 +290,10 @@ func (c Config) LocalCompletionFallback() bool {
 
 func (c Config) InlineCompletionEnabled() bool {
 	return c.InlineCompletion == nil || *c.InlineCompletion
+}
+
+func (c Config) InlayHintsEnabled() bool {
+	return c.InlayHints == nil || *c.InlayHints
 }
 
 func BoolPtr(v bool) *bool { return &v }

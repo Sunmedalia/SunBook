@@ -577,3 +577,7 @@ func (l *LocalBackend) LookPath(_ context.Context, command string) (string, erro
 func (l *LocalBackend) RemoteProxyURL(_ context.Context) (string, error) {
 	return "", ErrUnsupported
 }
+
+func (l *LocalBackend) NewWatcher() (Watcher, error) {
+	return NewLocalWatcher()
+}

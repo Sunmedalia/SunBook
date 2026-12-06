@@ -156,6 +156,22 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	travel := bar.H - size
 	position := max(0, min(travel, y-bar.Y-grab))
 	*bar.Top = position * max(0, bar.Total-bar.H) / max(1, travel)
+	if bar.Kind == "editor" {
+		var p *pane
+		if bar.PaneID != 0 {
+			p = a.findPane(bar.PaneID)
+		} else if eds := a.editorPanes(); bar.Group >= 0 && bar.Group < len(eds) {
+			p = eds[bar.Group]
+		}
+		if p != nil {
+			if v := p.activeView(); v != nil && v.Doc != nil && v.Doc.Buffer != nil {
+				v.Folds.Sync(v.Doc.Buffer)
+				v.Top = v.Folds.NextVisibleLine(v.Top, v.Doc.Buffer.LineCount())
+				v.TopSubRow = 0
+			}
+		}
+		return
+	}
 	if bar.Kind == "terminal" {
 		if bar.PaneID != 0 {
 			if p := a.findPane(bar.PaneID); p != nil && p.Kind == paneTerminal && p.ActiveTerm != nil && p.ActiveTerm.session != nil {

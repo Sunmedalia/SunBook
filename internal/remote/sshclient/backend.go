@@ -1104,3 +1104,8 @@ func (r *RemoteBackend) LookPath(ctx context.Context, command string) (string, e
 	}
 	return res.Path, nil
 }
+
+func (r *RemoteBackend) NewWatcher() (workspace.Watcher, error) {
+	// Remote workspaces continue using adaptive remote polling until remote fs.watch is added.
+	return nil, nil
+}

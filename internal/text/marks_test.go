@@ -46,3 +46,73 @@ func TestMarkSetGravityShiftInvalidateAndCollapse(t *testing.T) {
 		t.Fatalf("expected 0 marks after ClearNamespace, got %d", set.Len())
 	}
 }
+
+func TestMarkSetNamespacePartitionBinarySearchAndBufferAutoUpdate(t *testing.T) {
+	b := New("line0\nline1\nline2\nline3\n")
+	m := b.Marks()
+	if m.HasMarks() {
+		t.Fatal("fresh MarkSet should report HasMarks=false")
+	}
+
+	// Populate many marks across namespaces and verify O(log M + K) Query matches linear scan.
+	for i := range 200 {
+		off := i * 5
+		m.Add(Mark{Namespace: "diag", Start: off, End: off + 3, Data: i})
+	}
+	longID := m.Add(Mark{Namespace: "diag", Start: 10, End: 500, Data: "long"})
+	ptID := m.Add(Mark{Namespace: "inlay", Start: 6, End: 6, RightGravity: true, EndRightGravity: true, Data: "hint"})
+
+	if got, ok := m.Get(longID); !ok || got.Data != "long" {
+		t.Fatalf("Get(longID) = %+v, %v", got, ok)
+	}
+	// Query near offset 400..410 must include the long spanning mark (10..500) and nearby marks.
+	hits := m.Query(400, 410, "diag")
+	foundLong := false
+	for _, h := range hits {
+		if h.ID == longID {
+			foundLong = true
+		}
+		if h.End <= 400 || h.Start >= 410 {
+			t.Fatalf("unexpected non-overlapping hit: %+v", h)
+		}
+	}
+	if !foundLong {
+		t.Fatalf("long mark spanning viewport missed by binary search query: %+v", hits)
+	}
+
+	// Buffer edits automatically update marks; Undo/Redo shift them back and forth.
+	if !b.Apply([]Edit{{Start: 0, End: 0, Text: "PREFIX\n"}}, nil, nil) {
+		t.Fatal("apply failed")
+	}
+	if got, ok := m.Get(ptID); !ok || got.Start != 6+len("PREFIX\n") {
+		t.Fatalf("mark did not shift on Buffer.Apply: %+v, %v", got, ok)
+	}
+	// Snapshot must NOT share mutable marks.
+	snap := b.Snapshot()
+	if snap.marks != nil {
+		t.Fatal("Buffer.Snapshot must not alias mutable MarkSet")
+	}
+
+	if _, ok := b.Undo(); !ok {
+		t.Fatal("undo failed")
+	}
+	if got, ok := m.Get(ptID); !ok || got.Start != 6 {
+		t.Fatalf("mark did not revert on Buffer.Undo: %+v, %v", got, ok)
+	}
+	if _, ok := b.Redo(); !ok {
+		t.Fatal("redo failed")
+	}
+	if got, ok := m.Get(ptID); !ok || got.Start != 6+len("PREFIX\n") {
+		t.Fatalf("mark did not re-shift on Buffer.Redo: %+v, %v", got, ok)
+	}
+
+	// ReplaceNamespace swaps cleanly.
+	m.ReplaceNamespace("diag", []Mark{{Start: 1, End: 4, Data: "only"}})
+	allDiag := m.All("diag")
+	if len(allDiag) != 1 || allDiag[0].Data != "only" || allDiag[0].Namespace != "diag" {
+		t.Fatalf("ReplaceNamespace failed: %+v", allDiag)
+	}
+	if !m.Delete(allDiag[0].ID) || len(m.All("diag")) != 0 {
+		t.Fatal("Delete failed")
+	}
+}
