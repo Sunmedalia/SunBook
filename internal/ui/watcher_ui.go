@@ -184,15 +184,15 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 
 	var (
-		reloadConfig    bool
-		reloadEC        bool
-		refreshGit      bool
-		refreshTree     bool
-		targetedDocs    []*editor.Document
-		seenDocs        = make(map[*editor.Document]bool)
-		createdPaths    []string
-		removedPaths    []string
-		lspEvents       []lsp.FileEvent
+		reloadConfig bool
+		reloadEC     bool
+		refreshGit   bool
+		refreshTree  bool
+		targetedDocs []*editor.Document
+		seenDocs     = make(map[*editor.Document]bool)
+		createdPaths []string
+		removedPaths []string
+		lspEvents    []lsp.FileEvent
 	)
 
 	for _, ev := range batch.Events {

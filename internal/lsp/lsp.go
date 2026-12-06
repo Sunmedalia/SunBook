@@ -293,32 +293,32 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn          *jsonrpc2.Conn
-	rw            io.ReadWriteCloser
-	cmd           *exec.Cmd
-	stderr        *tailBuffer
-	closeExtra    func()
-	ctx           context.Context
-	cancel        context.CancelFunc
-	queueMu       sync.Mutex
-	jobs          []job
-	wake          chan struct{}
-	active        chan struct{}
-	requestID     uint64
-	done          chan struct{}
-	root          string
-	settings      map[string]any
-	Capabilities  map[string]json.RawMessage
+	conn           *jsonrpc2.Conn
+	rw             io.ReadWriteCloser
+	cmd            *exec.Cmd
+	stderr         *tailBuffer
+	closeExtra     func()
+	ctx            context.Context
+	cancel         context.CancelFunc
+	queueMu        sync.Mutex
+	jobs           []job
+	wake           chan struct{}
+	active         chan struct{}
+	requestID      uint64
+	done           chan struct{}
+	root           string
+	settings       map[string]any
+	Capabilities   map[string]json.RawMessage
 	onDiagnostics  func(Diagnostics)
 	onMessage      func(string)
 	handlerMu      sync.RWMutex
 	onInlayRefresh func()
 	watchedFiles   map[string][]FileSystemWatcher
 	incremental    bool
-	synced        map[string]syncedBuffer
-	once          sync.Once
-	failure       sync.Once
-	writeTimeout  time.Duration
+	synced         map[string]syncedBuffer
+	once           sync.Once
+	failure        sync.Once
+	writeTimeout   time.Duration
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server
