@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.5
+
+- **Remote-SSH 插件生态与远端系统监控**：新增 `sys.metrics` RPC、`system.metrics` 插件权限与 `host.metrics.v1` / `workspace.context.v1` 能力，在 Remote-SSH 下 `System Monitor`（Go v2.1.0 / Python v1.1.0）实时采集并展示远端服务器的 CPU（含每核）、内存与磁盘指标并标注 `[SSH: <host>]`，远端不可用时显式呈现 `N/A` 而不误报本机指标；支持断线重连后自动恢复并刷新首轮样本，同时保留原有 `live-duration` 窗口倒计时。
+- **按 SSH 主机隔离插件配置、远端 LSP 诊断与网络代理**：插件设置新增 `hostOverrides`（`0600` 权限持久化、支持热加载），Remote-SSH 下可在 `Configure…` 切换 `SSH <host>` / `Global` 作用域并正确透传至 **Check Language Server…** 与 **Test Connection**；新增 `lsp.stderr` 顺序回传与 `host.lookPath` 异步远端二进制探测（探测期间配置热加载自动标记 `OUTDATED` 并提供重试）；远端 PTY `pty.inspect` 支持 OSC 标题回退识别 AI Agent；修正 SSH 下本地插件安装相对路径基准；为 `AI Complete`（v2.2.0）与 `AI Explain`（v2.1.0）新增默认关闭的 `use-ssh-network` 可选 SSH 远端网络代理（经 `net.dial` 仅访问远端内网或远端 Ollama）。
+- **核心编辑引擎与渲染架构升级（DisplayMap / MarkSet / 撤销合并）**：编辑渲染统一由 `DisplayMap` 驱动，支持软换行子行滚动、光标居中与上下移动对齐；`MarkSet` 按命名空间分区并在编辑/撤销/重做时自动锚定代码折叠、LSP 诊断、跳转历史与 Inlay Hints；新增多光标安全的输入/删除撤销合并（500ms 窗口与词边界拆分）及脏缓冲区 Inline Git Blame 行追踪。
+- **视口级 LSP Inlay Hints**：支持 `textDocument/inlayHint` 与 `workspace/inlayHint/refresh`，按视口防抖拉取、锚定行内渲染、对齐光标/鼠标点击并处理宽字符与制表符宽度；支持在 Settings 持久化开关及 **LSP: Toggle Inlay Hints** 命令。
+- **有界 `fsnotify` 文件监听与完整配置热重载**：本地工作区新增分层限额 `LocalWatcher`（事件合并与溢出回退、兼容 Git worktree），驱动目标文档重载、Quick Open 增量更新、防抖 Git/文件树刷新与 LSP `workspace/didChangeWatchedFiles`；`config.json` 与插件设置支持全量热重载，修复后台守护进程重连时的图标能力与主题色缓存刷新。
+- **纯 Go `.editorconfig` 支持**：在本地与 Remote-SSH 工作区自动解析 `.editorconfig`，按文件应用 `tab_width`/`indent_size`/`indent_style`/`end_of_line`/`charset` 以及保存前的 `trim_trailing_whitespace` 与 `insert_final_newline` 规范化。
+
 ## 0.5.4
 
 - **任意分屏与窗口拖放**：分屏改为二叉分屏树，支持任意横竖嵌套（最多 8 个窗格）、每个窗格独立标签栏、多个终端同时分屏；编辑器标签、整个窗格、终端会话与 Explorer 文件均可拖到任意窗格或边缘停靠。新增 `Ctrl+K` 窗格快捷键（`\` 右分屏、`-` 下分屏、方向键切换焦点、`F` 翻转、`S` 交换、`=` 均分、`M` 最大化、`W` 关闭等）；工作区会话升级为 v2 并兼容读取 v1。
