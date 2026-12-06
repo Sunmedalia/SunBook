@@ -381,7 +381,7 @@ func TestRegexPrefilterNoFalseNegativesDifferential(t *testing.T) {
 		`straße`,
 		`foo\nbar`,
 		`foo\r`,
-		`\uFFFD`,
+		`\x{FFFD}`,
 	}
 
 	tokens := []string{

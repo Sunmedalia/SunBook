@@ -1271,7 +1271,11 @@ func TestGitGutterRejectsResultsAfterRename(t *testing.T) {
 			t.Fatal(err)
 		}
 		doc := a.view().Doc
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("base read did not start")
+		}
 		close(release)
 		cb := nextUpdate(t, a)
 		// Rename A -> B, deliver A's base callback, then rename back to A before
