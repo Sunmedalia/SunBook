@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGitLifecycle(t *testing.T) {
@@ -155,5 +156,65 @@ func TestReadStatusFollowsRepositoryChanges(t *testing.T) {
 	}
 	if _, err := ReadStatus(ctx, inner); err == nil {
 		t.Fatal("status succeeded outside any repository")
+	}
+}
+
+func TestSlowRepoStatusPreservesPerFileUntrackedEntriesAndAvoidsFlapping(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if _, err := Run(ctx, dir, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"one.txt", "two.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, "new", name), []byte("content\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	initial, err := ReadStatus(ctx, dir)
+	if err != nil || len(initial.Files) != 2 {
+		t.Fatalf("initial=%+v err=%v", initial.Files, err)
+	}
+
+	// Marking the repo slow must NOT collapse untracked directories into "new/"
+	// or break per-file Compare/Diff.
+	markRepoSpeed(initial.Root, slowStatusThreshold)
+	if !IsSlowRepo(initial.Root) {
+		t.Fatal("expected IsSlowRepo true after slow status")
+	}
+	slow, err := ReadStatus(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slow.Files) != 2 {
+		t.Fatalf("per-file status rows collapsed on slow repo: %+v", slow.Files)
+	}
+	for _, f := range slow.Files {
+		if strings.HasSuffix(f.Path, "/") {
+			t.Fatalf("unexpected directory entry in ReadStatus: %q", f.Path)
+		}
+		if _, err := Compare(ctx, slow.Root, f, false); err != nil {
+			t.Fatalf("visible status entry %q cannot be diffed: %v", f.Path, err)
+		}
+	}
+
+	// Non-full fast timings must never clear slow status, and full recovery
+	// requires consecutive fast runs to prevent flapping.
+	markRepoSpeed(initial.Root, slowStatusThreshold)
+	recordRepoSpeed(initial.Root, time.Millisecond, false)
+	recordRepoSpeed(initial.Root, time.Millisecond, false)
+	if !IsSlowRepo(initial.Root) {
+		t.Fatal("non-full fast timings cleared slow repo state")
+	}
+	recordRepoSpeed(initial.Root, time.Millisecond, true)
+	if !IsSlowRepo(initial.Root) {
+		t.Fatal("single fast full run cleared slow repo state too eagerly")
+	}
+	recordRepoSpeed(initial.Root, time.Millisecond, true)
+	if IsSlowRepo(initial.Root) {
+		t.Fatal("expected consecutive fast full runs to recover slow repo state")
 	}
 }

@@ -371,6 +371,12 @@ func (c DisplayConfig) InlaysAt(row int) []InlineVirtual {
 	return c.Inlays(row)
 }
 
+// ClampedInlaysAt returns inline virtual text items for row with non-EOL inlay
+// hints budgeted against c.WrapWidth so source characters remain visible.
+func (c DisplayConfig) ClampedInlaysAt(line string, row int) []InlineVirtual {
+	return clampInlaysForWidth(line, c.InlaysAt(row), c.WrapWidth, c.tabSize())
+}
+
 func (c DisplayConfig) inlaysAt(row int) []InlineVirtual { return c.InlaysAt(row) }
 
 func (c DisplayConfig) tabSize() int {
@@ -466,6 +472,150 @@ func isSimpleASCII(s string) bool {
 	return true
 }
 
+// clampInlaysForWidth ensures every non-EOL InlineVirtualInlayHint cluster
+// anchored at a grapheme of line fits within max(0, width - graphemeWidth)
+// cells so the source character following an inlay remains visible even in
+// narrow viewports. When nothing exceeds its budget, inlays is returned as-is
+// with zero allocations.
+func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int) []InlineVirtual {
+	if len(inlays) == 0 || width <= 0 || line == "" {
+		return inlays
+	}
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	hasNonEOLHint := false
+	for _, iv := range inlays {
+		if iv.Kind == InlineVirtualInlayHint && iv.ByteOffset < len(line) {
+			hasNonEOLHint = true
+			break
+		}
+	}
+	if !hasNonEOLHint {
+		return inlays
+	}
+
+	var out []InlineVirtual
+	copied := false
+	inlayIdx := 0
+
+	g := uniseg.NewGraphemes(line)
+	for g.Next() && inlayIdx < len(inlays) {
+		lo, _ := g.Positions()
+		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset < lo {
+			if copied {
+				out = append(out, inlays[inlayIdx])
+			}
+			inlayIdx++
+		}
+		groupStart := inlayIdx
+		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset == lo {
+			inlayIdx++
+		}
+		if groupStart == inlayIdx {
+			continue
+		}
+		gw := max(1, g.Width())
+		if g.Str() == "\t" {
+			gw = 1
+		}
+		budget := max(0, width-gw)
+
+		hintTotal := 0
+		for i := groupStart; i < inlayIdx; i++ {
+			if inlays[i].Kind == InlineVirtualInlayHint {
+				hintTotal += inlays[i].DisplayWidth(tabSize)
+			}
+		}
+		if hintTotal <= budget {
+			if copied {
+				out = append(out, inlays[groupStart:inlayIdx]...)
+			}
+			continue
+		}
+		if !copied {
+			out = make([]InlineVirtual, 0, len(inlays))
+			out = append(out, inlays[:groupStart]...)
+			copied = true
+		}
+		rem := budget
+		for i := groupStart; i < inlayIdx; i++ {
+			iv := inlays[i]
+			if iv.Kind != InlineVirtualInlayHint {
+				out = append(out, iv)
+				continue
+			}
+			if rem <= 0 {
+				continue
+			}
+			fitted, ok := fitInlineVirtual(iv, rem, tabSize)
+			if !ok {
+				continue
+			}
+			out = append(out, fitted)
+			rem -= fitted.DisplayWidth(tabSize)
+		}
+	}
+	if !copied {
+		return inlays
+	}
+	out = append(out, inlays[inlayIdx:]...)
+	return out
+}
+
+func fitInlineVirtual(iv InlineVirtual, maxWidth, tabSize int) (InlineVirtual, bool) {
+	if maxWidth <= 0 {
+		return InlineVirtual{}, false
+	}
+	if iv.DisplayWidth(tabSize) <= maxWidth {
+		return iv, true
+	}
+	out := iv
+	if text.Width(out.Text, tabSize) <= maxWidth {
+		if out.PaddingRight && out.DisplayWidth(tabSize) > maxWidth {
+			out.PaddingRight = false
+		}
+		if out.PaddingLeft && out.DisplayWidth(tabSize) > maxWidth {
+			out.PaddingLeft = false
+		}
+		return out, true
+	}
+	out.PaddingLeft = false
+	out.PaddingRight = false
+	out.Text = truncateInlayText(out.Text, maxWidth, tabSize)
+	if out.Text == "" {
+		return InlineVirtual{}, false
+	}
+	return out, true
+}
+
+func truncateInlayText(s string, maxWidth, tabSize int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if maxWidth == 1 {
+		return "…"
+	}
+	var sb strings.Builder
+	w := 0
+	limit := maxWidth - 1
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		str := g.Str()
+		gw := max(1, g.Width())
+		if str == "\t" {
+			gw = tabSize - w%tabSize
+		}
+		if w+gw > limit {
+			break
+		}
+		sb.WriteString(str)
+		w += gw
+	}
+	sb.WriteString("…")
+	return sb.String()
+}
+
 // WrapLineWithInlays wraps line while accounting for the visual widths of inline
 // virtual text elements (such as LSP inlay hints) anchored within line.
 func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int) []WrapSegment {
@@ -484,6 +634,10 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 			w += iv.DisplayWidth(tabSize)
 		}
 		return []WrapSegment{{StartByte: 0, EndByte: 0, Width: w}}
+	}
+	inlays = clampInlaysForWidth(line, inlays, width, tabSize)
+	if len(inlays) == 0 {
+		return WrapLine(line, width, tabSize)
 	}
 
 	var segs []WrapSegment
@@ -517,8 +671,15 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 			breakAt := lo
 			breakW := col
 			if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
-				breakAt = lastSpaceByte
-				breakW = lastSpaceWidth
+				carriedCol := segmentWidthWithInlays(line, lastSpaceByte, lo, inlays, tabSize)
+				carriedGW := gw
+				if str == "\t" {
+					carriedGW = tabSize - (carriedCol+inlaysW)%tabSize
+				}
+				if carriedCol+inlaysW+carriedGW <= width {
+					breakAt = lastSpaceByte
+					breakW = lastSpaceWidth
+				}
 			}
 			segs = append(segs, WrapSegment{StartByte: segStart, EndByte: breakAt, Width: breakW})
 			segStart = breakAt
@@ -667,7 +828,7 @@ func BuildVisibleRowsInto(dst []DisplayRow, req ViewportRequest) []DisplayRow {
 	for len(out) < req.Height && row < lineCount {
 		line := b.Line(row)
 		folded := req.Config.Folds.FoldedCount(row)
-		inlays := req.Config.inlaysAt(row)
+		inlays := req.Config.ClampedInlaysAt(line, row)
 
 		ghostOnRow := req.Ghost != nil && req.Ghost.Row == row && len(req.Ghost.Lines) > 0 && folded == 0
 		ghostByte := 0
@@ -1131,7 +1292,7 @@ func MoveDisplayVertical(b *text.Buffer, pos, dy, goalCol int, cfg DisplayConfig
 			SubRow:     sub,
 			StartByte:  segs[sub].StartByte,
 			EndByte:    segs[sub].EndByte,
-			Inlays:     sliceInlaysForSegment(cfg.inlaysAt(r), segs[sub].StartByte, segs[sub].EndByte, sub == len(segs)-1),
+			Inlays:     sliceInlaysForSegment(cfg.ClampedInlaysAt(line, r), segs[sub].StartByte, segs[sub].EndByte, sub == len(segs)-1),
 		}
 		goalCol = VisualColForOffset(line, dr, colByte, cfg.tabSize())
 	}
@@ -1148,7 +1309,7 @@ func MoveDisplayVertical(b *text.Buffer, pos, dy, goalCol int, cfg DisplayConfig
 		SubRow:     targetSub,
 		StartByte:  seg.StartByte,
 		EndByte:    seg.EndByte,
-		Inlays:     sliceInlaysForSegment(cfg.inlaysAt(targetRow), seg.StartByte, seg.EndByte, targetSub == len(targetSegs)-1),
+		Inlays:     sliceInlaysForSegment(cfg.ClampedInlaysAt(targetLine, targetRow), seg.StartByte, seg.EndByte, targetSub == len(targetSegs)-1),
 	}
 	relByte := DisplayOffsetAtCol(targetLine, dr, goalCol, cfg.tabSize())
 	// If clicking/landing at the end of a non-final wrapped segment, keep the

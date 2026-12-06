@@ -196,28 +196,55 @@ func TestDisplayMapInlaysAndMultiLineGhostCoordinateMapping(t *testing.T) {
 
 func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 	cases := []struct {
-		name     string
-		line     string
-		inlays   []InlineVirtual
-		width    int
-		wantSegs []WrapSegment
+		name       string
+		line       string
+		inlays     []InlineVirtual
+		width      int
+		wantSegs   []WrapSegment
+		wantInlays int
 	}{
 		{
-			name:     "leading inlay equals wrap width stays on non-empty segment",
-			line:     "a",
-			inlays:   []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
-			width:    2,
-			wantSegs: []WrapSegment{{StartByte: 0, EndByte: 1, Width: 3}},
+			name:       "leading inlay equals wrap width clamps to keep source visible",
+			line:       "a",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:      2,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: 1, Width: 2}},
+			wantInlays: 1,
 		},
 		{
-			name:   "leading inlay wider than wrap width wraps second char cleanly",
+			name:   "leading inlay wider than wrap width clamps and wraps second char cleanly",
 			line:   "ab",
 			inlays: []InlineVirtual{{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint}},
 			width:  3,
 			wantSegs: []WrapSegment{
-				{StartByte: 0, EndByte: 1, Width: 5},
+				{StartByte: 0, EndByte: 1, Width: 3},
 				{StartByte: 1, EndByte: 2, Width: 1},
 			},
+			wantInlays: 1,
+		},
+		{
+			name:       "leading inlay omitted when viewport only fits source glyph",
+			line:       "Q",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint}},
+			width:      1,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: 1, Width: 1}},
+			wantInlays: 0,
+		},
+		{
+			name:       "wide CJK glyph reserves 2 cells against leading inlay",
+			line:       "中",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint}},
+			width:      3,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("中"), Width: 3}},
+			wantInlays: 1,
+		},
+		{
+			name:       "wide CJK glyph omits leading inlay when width equals 2",
+			line:       "中",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint}},
+			width:      2,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("中"), Width: 2}},
+			wantInlays: 0,
 		},
 		{
 			name:   "boundary inlay moves to next segment with accurate widths",
@@ -228,6 +255,7 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 				{StartByte: 0, EndByte: 1, Width: 1},
 				{StartByte: 1, EndByte: 2, Width: 3},
 			},
+			wantInlays: 1,
 		},
 		{
 			name:   "word-boundary wrap preserves inlay width on carried word",
@@ -238,6 +266,18 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 				{StartByte: 0, EndByte: 3, Width: 3},
 				{StartByte: 3, EndByte: 6, Width: 5},
 			},
+			wantInlays: 1,
+		},
+		{
+			name:   "mid-word inlay avoids word break that would still overflow carried char",
+			line:   "ab cd",
+			inlays: []InlineVirtual{{ByteOffset: 4, Text: "XXXX", Kind: InlineVirtualInlayHint}},
+			width:  5,
+			wantSegs: []WrapSegment{
+				{StartByte: 0, EndByte: 4, Width: 4},
+				{StartByte: 4, EndByte: 5, Width: 5},
+			},
+			wantInlays: 1,
 		},
 	}
 
@@ -256,7 +296,7 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 				}
 			}
 
-			// Verify BuildVisibleRowsInto assigns every inlay exactly once and matches VisualColForOffset/DisplayOffsetAtCol.
+			// Verify BuildVisibleRowsInto applies the exact same clamping rule and matches VisualColForOffset/DisplayOffsetAtCol.
 			b := text.New(tc.line)
 			rows := BuildVisibleRowsInto(nil, ViewportRequest{
 				Buffer: b,
@@ -291,8 +331,8 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 					t.Fatalf("row[%d] DisplayOffsetAtCol(0) = %d, want %d", i, off, dr.StartByte)
 				}
 			}
-			if totalInlays != len(tc.inlays) {
-				t.Fatalf("rendered %d inlays across %d rows, want %d", totalInlays, len(rows), len(tc.inlays))
+			if totalInlays != tc.wantInlays {
+				t.Fatalf("rendered %d inlays across %d rows, want %d", totalInlays, len(rows), tc.wantInlays)
 			}
 		})
 	}

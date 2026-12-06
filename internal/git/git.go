@@ -134,33 +134,67 @@ func forgetToplevel(dir string) {
 }
 
 // slowRepos remembers repository roots where a full `--untracked-files=all`
-// status crawl exceeded slowStatusThreshold so subsequent background status
-// checks safely downgrade to `--untracked-files=normal` without disabling the
-// `core.fsmonitor=false` security guard.
-const slowStatusThreshold = 600 * time.Millisecond
+// status crawl exceeded slowStatusThreshold so UI background polling/debouncing
+// can back off without collapsing untracked directories in ReadStatus (which
+// must keep file-level paths for open, Compare/Diff, and single-file Stage) or
+// disabling the `core.fsmonitor=false` security guard.
+const (
+	slowStatusThreshold    = 600 * time.Millisecond
+	slowStatusFastRecovery = 2
+)
+
+type slowRepoState struct {
+	slow       bool
+	fastStreak int
+}
 
 var slowRepos struct {
 	sync.Mutex
-	byRoot map[string]bool
+	byRoot map[string]slowRepoState
 }
 
-func isSlowRepo(root string) bool {
+// IsSlowRepo reports whether recent full status checks for root exceeded
+// slowStatusThreshold.
+func IsSlowRepo(root string) bool {
 	slowRepos.Lock()
 	defer slowRepos.Unlock()
-	return slowRepos.byRoot[root]
+	return slowRepos.byRoot[root].slow
 }
 
+func isSlowRepo(root string) bool { return IsSlowRepo(root) }
+
 func markRepoSpeed(root string, elapsed time.Duration) {
+	recordRepoSpeed(root, elapsed, true)
+}
+
+func recordRepoSpeed(root string, elapsed time.Duration, full bool) {
 	slowRepos.Lock()
+	defer slowRepos.Unlock()
 	if slowRepos.byRoot == nil {
-		slowRepos.byRoot = make(map[string]bool)
+		slowRepos.byRoot = make(map[string]slowRepoState)
 	}
+	st := slowRepos.byRoot[root]
 	if elapsed >= slowStatusThreshold {
-		slowRepos.byRoot[root] = true
-	} else if elapsed < slowStatusThreshold/3 {
-		delete(slowRepos.byRoot, root)
+		st.slow = true
+		st.fastStreak = 0
+		slowRepos.byRoot[root] = st
+		return
 	}
-	slowRepos.Unlock()
+	// Only full (--untracked-files=all) runs may clear slow status, and only
+	// after consecutive fast runs so borderline or non-full queries never flap.
+	if !full || !st.slow {
+		return
+	}
+	if elapsed < slowStatusThreshold/3 {
+		st.fastStreak++
+		if st.fastStreak >= slowStatusFastRecovery {
+			delete(slowRepos.byRoot, root)
+			return
+		}
+	} else {
+		st.fastStreak = 0
+	}
+	slowRepos.byRoot[root] = st
 }
 
 // One porcelain v2 status reports the branch, upstream counts and files, so
@@ -171,12 +205,8 @@ func ReadStatus(ctx context.Context, dir string) (Status, error) {
 		return Status{}, err
 	}
 	s := Status{Root: root}
-	untrackedFlag := "--untracked-files=all"
-	if isSlowRepo(s.Root) {
-		untrackedFlag = "--untracked-files=normal"
-	}
 	started := time.Now()
-	raw, err := Run(ctx, s.Root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", untrackedFlag)
+	raw, err := Run(ctx, s.Root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=all")
 	if err != nil {
 		forgetToplevel(dir)
 		return s, err

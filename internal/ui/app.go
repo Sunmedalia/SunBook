@@ -317,6 +317,7 @@ type App struct {
 	gitLogHeight                                          int
 	gitLogReading, gitLogLoaded, gitLogExpanded           bool
 	gitLogRefreshed                                       time.Time
+	gitStatusRefreshed                                    time.Time
 	gitChangesRect, gitLogRect, gitLogHeader              rect
 	gitUX                                                 *gitUXState
 	term                                                  *terminal.Session

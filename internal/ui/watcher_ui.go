@@ -9,12 +9,14 @@ import (
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/workspace"
 )
 
 const (
 	watchGitDebounce         = 200 * time.Millisecond
+	watchGitSlowRepoDebounce = 2 * time.Second
 	watchTreeDebounce        = 150 * time.Millisecond
 	watcherDiskPollInterval  = 30 * time.Second
 	watcherDetachedPollDelay = 60 * time.Second
@@ -288,7 +290,11 @@ func watchOpToLSPChangeType(op workspace.WatchOp) int {
 }
 
 func (a *App) scheduleWatchGitRefresh() {
-	a.watchGitDue = time.Now().Add(watchGitDebounce)
+	delay := watchGitDebounce
+	if root := a.resolvedGitRoot(); root != "" && gitservice.IsSlowRepo(root) {
+		delay = watchGitSlowRepoDebounce
+	}
+	a.watchGitDue = time.Now().Add(delay)
 }
 
 func (a *App) scheduleWatchTreeRefresh() {

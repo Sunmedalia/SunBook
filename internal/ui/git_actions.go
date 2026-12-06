@@ -35,6 +35,7 @@ func (a *App) refreshGit() {
 				return
 			}
 			a.gitReading = false
+			a.gitStatusRefreshed = time.Now()
 			nextError := ""
 			if err != nil {
 				nextError = err.Error()

@@ -1,6 +1,10 @@
 package ui
 
-import "time"
+import (
+	"time"
+
+	gitservice "sunbook/internal/git"
+)
 
 const frameInterval = 16 * time.Millisecond
 
@@ -111,7 +115,9 @@ func (a *App) runScheduled(now time.Time) {
 			a.requestTerminalColors()
 			a.refreshTerminalTheme()
 			a.pollFiles(false)
-			a.refreshGit()
+			if root := a.resolvedGitRoot(); root == "" || !gitservice.IsSlowRepo(root) || a.gitStatusRefreshed.IsZero() || now.Sub(a.gitStatusRefreshed) >= watcherDiskPollInterval {
+				a.refreshGit()
+			}
 			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
 				a.refreshTerminalMetadata()
 			}

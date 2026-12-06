@@ -1710,10 +1710,11 @@ func (a *App) reveal() {
 		sbW = a.editorScrollbarWidthForPane(ed)
 	}
 	h := max(1, area.H)
-	w := max(4, area.W-a.gutter(v)-sbW)
+	wrapW := max(1, area.W-a.gutter(v)-sbW)
+	w := max(4, wrapW)
 	tabSize := a.docTabSize(v.Doc)
 	dispCfg := editor.DisplayConfig{
-		WrapWidth: w,
+		WrapWidth: wrapW,
 		TabSize:   tabSize,
 		Wrap:      a.cfg.WordWrap == "on",
 		Folds:     &v.Folds,
@@ -1730,7 +1731,7 @@ func (a *App) reveal() {
 			LogicalRow: r,
 			StartByte:  0,
 			EndByte:    len(line),
-			Inlays:     dispCfg.InlaysAt(r),
+			Inlays:     dispCfg.ClampedInlaysAt(line, r),
 		}
 		column := editor.VisualColForOffset(line, dr, c, tabSize)
 		if column < v.Left {

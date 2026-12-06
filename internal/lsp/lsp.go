@@ -498,6 +498,31 @@ func syncKind(raw json.RawMessage) int {
 	_ = json.Unmarshal(raw, &options)
 	return options.Change
 }
+
+// IsPermanentError reports whether err indicates a non-retryable LSP failure
+// (such as unsupported method, invalid parameters, canceled context, or closed
+// transport) rather than a transient error worth retrying with backoff.
+func IsPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, jsonrpc2.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+	var rpcErr *jsonrpc2.Error
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case jsonrpc2.CodeParseError,
+			jsonrpc2.CodeInvalidRequest,
+			jsonrpc2.CodeMethodNotFound,
+			jsonrpc2.CodeInvalidParams:
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) Supports(key string) bool {
 	raw := c.Capabilities[key]
 	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"

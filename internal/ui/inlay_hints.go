@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -15,30 +16,36 @@ import (
 
 const (
 	inlayHintDebounce       = 250 * time.Millisecond
+	inlayHintRetryBaseDelay = 500 * time.Millisecond
+	inlayHintRetryMaxCount  = 3
 	inlayHintViewportMargin = 50
 	maxInlayHintLabelWidth  = 32
 	inlayHintNamespace      = "lsp.inlay"
 )
 
 type inlayHintDocState struct {
-	client        *lsp.Client
-	buffer        *text.Buffer
-	version       int
-	startLine     int
-	endLine       int
-	coveredRanges []lineRange
-	desiredRanges []lineRange
-	reqStart      int
-	reqEnd        int
-	reqRanges     []lineRange
-	frameRanges   []lineRange
-	lastDrawFrame uint64
-	covered       bool
-	due           time.Time
-	seq           uint64
-	inFlight      int
-	cancel        context.CancelFunc
-	forceFetch    bool
+	client          *lsp.Client
+	buffer          *text.Buffer
+	version         int
+	startLine       int
+	endLine         int
+	coveredRanges   []lineRange
+	pendingRanges   []lineRange
+	failedRanges    []lineRange
+	exhaustedRanges []lineRange
+	desiredRanges   []lineRange
+	reqStart        int
+	reqEnd          int
+	reqRanges       []lineRange
+	frameRanges     []lineRange
+	lastDrawFrame   uint64
+	covered         bool
+	due             time.Time
+	seq             uint64
+	inFlight        int
+	retryCount      int
+	cancel          context.CancelFunc
+	forceFetch      bool
 }
 
 func mergeLineRanges(ranges []lineRange) []lineRange {
@@ -335,15 +342,22 @@ func (a *App) onInlayHintsViewport(d *editor.Document, segs []lineRange) {
 	st.frameRanges = mergeLineRanges(append(st.frameRanges, segs...))
 
 	sameTarget := st.client == c && st.buffer == d.Buffer && st.version == d.Buffer.Version && !st.forceFetch
-	coveredNow := sameTarget && st.covered && lineRangesContainAll(st.coveredRanges, segs)
-	inFlightNow := sameTarget && st.inFlight > 0 && lineRangesContainAll(st.desiredRanges, segs)
-	if coveredNow || inFlightNow {
-		if !st.due.IsZero() {
-			lineCount := max(1, d.Buffer.LineCount())
-			st.reqRanges = padAndMergeLineRanges(st.frameRanges, lineCount, inlayHintViewportMargin)
-			st.reqStart, st.reqEnd = lineRangesBounds(st.reqRanges)
+	if sameTarget {
+		satisfied := make([]lineRange, 0, len(st.coveredRanges)+len(st.pendingRanges)+len(st.exhaustedRanges)+len(st.failedRanges))
+		satisfied = append(satisfied, st.coveredRanges...)
+		satisfied = append(satisfied, st.pendingRanges...)
+		satisfied = append(satisfied, st.exhaustedRanges...)
+		if !st.due.IsZero() && len(st.failedRanges) > 0 {
+			satisfied = append(satisfied, st.failedRanges...)
 		}
-		return
+		if lineRangesContainAll(mergeLineRanges(satisfied), segs) {
+			if !st.due.IsZero() {
+				lineCount := max(1, d.Buffer.LineCount())
+				st.reqRanges = padAndMergeLineRanges(st.frameRanges, lineCount, inlayHintViewportMargin)
+				st.reqStart, st.reqEnd = lineRangesBounds(st.reqRanges)
+			}
+			return
+		}
 	}
 	immediate := !st.covered || st.client != c
 	a.scheduleInlayHintsRanges(d, st.frameRanges, immediate, false)
@@ -490,10 +504,16 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 	var needed []lineRange
 	if sameState {
 		st.coveredRanges = intersectLineRanges(st.coveredRanges, desired)
+		st.exhaustedRanges = intersectLineRanges(st.exhaustedRanges, desired)
+		st.failedRanges = nil
 		pruneInlayHintMarksOutside(buf, desired)
-		needed = subtractLineRanges(desired, st.coveredRanges)
+		skip := mergeLineRanges(append(append([]lineRange(nil), st.coveredRanges...), st.exhaustedRanges...))
+		needed = subtractLineRanges(desired, skip)
 	} else {
 		st.coveredRanges = nil
+		st.exhaustedRanges = nil
+		st.failedRanges = nil
+		st.retryCount = 0
 		st.covered = false
 		needed = append([]lineRange(nil), desired...)
 	}
@@ -510,6 +530,7 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 
 	if len(needed) == 0 {
 		st.inFlight = 0
+		st.pendingRanges = nil
 		st.covered = len(st.coveredRanges) > 0
 		st.startLine, st.endLine = lineRangesBounds(st.coveredRanges)
 		return
@@ -518,6 +539,7 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 	reqCtx, cancel := context.WithTimeout(a.ctx, 4*time.Second)
 	st.cancel = cancel
 	st.inFlight = len(needed)
+	st.pendingRanges = append([]lineRange(nil), needed...)
 	var remaining atomic.Int32
 	remaining.Store(int32(len(needed)))
 
@@ -535,10 +557,11 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 				if cur.inFlight > 0 {
 					cur.inFlight--
 				}
-				if cur.inFlight == 0 {
-					cur.cancel = nil
-				}
-				if err != nil || !a.hasOpenDoc(d) || !a.inlayHintsEnabled() {
+				cur.pendingRanges = subtractLineRanges(cur.pendingRanges, []lineRange{seg})
+				if !a.hasOpenDoc(d) || !a.inlayHintsEnabled() {
+					if cur.inFlight == 0 {
+						cur.cancel = nil
+					}
 					return
 				}
 				if a.opened[d] != c || d.Buffer != buf || d.Buffer.Version != version {
@@ -549,15 +572,46 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 						cur.cancel = nil
 					}
 					cur.inFlight = 0
+					cur.pendingRanges = nil
+					cur.failedRanges = nil
 					a.scheduleInlayHints(d, -1, -1, false, true)
 					return
 				}
-				marks := buildInlayHintMarks(buf, hints)
-				replaceInlayHintMarksForRange(buf, cur.desiredRanges, seg, marks)
-				cur.coveredRanges = mergeLineRanges(append(cur.coveredRanges, seg))
-				cur.startLine, cur.endLine = lineRangesBounds(cur.coveredRanges)
-				cur.covered = len(cur.coveredRanges) > 0
-				a.invalidate()
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						if lsp.IsPermanentError(err) {
+							cur.exhaustedRanges = mergeLineRanges(append(cur.exhaustedRanges, seg))
+						} else {
+							cur.failedRanges = mergeLineRanges(append(cur.failedRanges, seg))
+						}
+					}
+				} else {
+					marks := buildInlayHintMarks(buf, hints)
+					replaceInlayHintMarksForRange(buf, cur.desiredRanges, seg, marks)
+					cur.coveredRanges = mergeLineRanges(append(cur.coveredRanges, seg))
+					cur.startLine, cur.endLine = lineRangesBounds(cur.coveredRanges)
+					cur.covered = len(cur.coveredRanges) > 0
+					a.invalidate()
+				}
+				if cur.inFlight == 0 {
+					cur.cancel = nil
+					if len(cur.failedRanges) > 0 {
+						if cur.retryCount < inlayHintRetryMaxCount {
+							delay := inlayHintRetryBaseDelay << cur.retryCount
+							cur.retryCount++
+							if cur.due.IsZero() {
+								cur.reqRanges = append([]lineRange(nil), cur.desiredRanges...)
+								cur.reqStart, cur.reqEnd = lineRangesBounds(cur.reqRanges)
+								cur.due = time.Now().Add(delay)
+							}
+						} else {
+							cur.exhaustedRanges = mergeLineRanges(append(cur.exhaustedRanges, cur.failedRanges...))
+							cur.failedRanges = nil
+						}
+					} else {
+						cur.retryCount = 0
+					}
+				}
 			})
 		})
 	}

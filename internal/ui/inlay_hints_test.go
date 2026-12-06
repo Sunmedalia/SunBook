@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
@@ -292,4 +296,236 @@ func TestCollapsedSoleDiagnosticStaysGoneAcrossEdits(t *testing.T) {
 	if c := a.cachedDiagnostics(d); len(c.spans) != 1 || c.spans[0].diag.Message != "fresh warning" {
 		t.Fatalf("fresh diagnostic batch was not applied: %+v", c.spans)
 	}
+}
+
+func TestNarrowViewportLeadingInlayKeepsSourceCursorAndClickConsistent(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.WordWrap = "on"
+	insertSource(a, "Q")
+	v := a.view()
+	v.Set(0, false)
+	p := a.activeEditorPane()
+	gutter := a.gutter(v)
+	p.BodyRect.W = gutter + a.editorScrollbarWidthForPane(p) + 3
+	v.Doc.Buffer.Marks().ReplaceNamespace(inlayHintNamespace, buildInlayHintMarks(v.Doc.Buffer, []lsp.InlayHint{
+		{Position: lsp.Position{}, Label: "XXXX"},
+	}))
+
+	a.drawEditorPane(p)
+	got := screenRowSlice(a, p.BodyRect.X+gutter, p.BodyRect.Y, 3)
+	if !strings.Contains(got, "Q") || got != "X…Q" {
+		t.Fatalf("narrow 3-col viewport = %q, want %q with source Q visible", got, "X…Q")
+	}
+	if len(p.EditorRows) != 1 {
+		t.Fatalf("expected 1 non-empty DisplayRow, got %+v", p.EditorRows)
+	}
+	// Cursor for byte 0 ('Q') must sit at visual col 2 (right on 'Q'), matching rendered cells.
+	if col := editor.VisualColForOffset("Q", p.EditorRows[0], 0, a.docTabSize(v.Doc)); col != 2 {
+		t.Fatalf("VisualColForOffset(0) = %d, want 2", col)
+	}
+	// Clicking truncated hint (cols 0..1) or 'Q' (col 2) maps to byte 0; col 3 maps to byte 1.
+	for col := 0; col <= 2; col++ {
+		if off := a.offsetAtPane(p, p.BodyRect.X+gutter+col, p.BodyRect.Y); off != 0 {
+			t.Fatalf("click col %d mapped to %d, want 0", col, off)
+		}
+	}
+	if off := a.offsetAtPane(p, p.BodyRect.X+gutter+3, p.BodyRect.Y); off != 1 {
+		t.Fatalf("click col 3 mapped to %d, want 1", off)
+	}
+
+	// Width 1 reserves the single cell for 'Q' and omits the leading inlay completely.
+	p.BodyRect.W = gutter + a.editorScrollbarWidthForPane(p) + 1
+	a.drawEditorPane(p)
+	if got1 := screenRowSlice(a, p.BodyRect.X+gutter, p.BodyRect.Y, 1); got1 != "Q" {
+		t.Fatalf("narrow 1-col viewport = %q, want %q", got1, "Q")
+	}
+	if col := editor.VisualColForOffset("Q", p.EditorRows[0], 0, a.docTabSize(v.Doc)); col != 0 {
+		t.Fatalf("1-col VisualColForOffset(0) = %d, want 0", col)
+	}
+}
+
+func TestSplitPaneInlayPartialFailureRetriesBoundedAndStopsOnPermanentError(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "retry.go")
+	insertSource(a, strings.Repeat("call(1)\n", 450))
+
+	var (
+		mu             sync.Mutex
+		topRequests    int
+		bottomRequests int
+		bottomFailLeft = 1
+		releaseBottom  = make(chan struct{})
+	)
+	defer func() {
+		select {
+		case <-releaseBottom:
+		default:
+			close(releaseBottom)
+		}
+	}()
+
+	attachFakeLSP(t, a, map[string]any{"inlayHintProvider": true}, func(method string, raw json.RawMessage) (any, error) {
+		if method != "textDocument/inlayHint" {
+			return nil, nil
+		}
+		var params struct {
+			Range lsp.Range `json:"range"`
+		}
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		if params.Range.Start.Line > 100 {
+			<-releaseBottom
+			mu.Lock()
+			bottomRequests++
+			shouldFail := bottomFailLeft > 0
+			if shouldFail {
+				bottomFailLeft--
+			}
+			mu.Unlock()
+			if shouldFail {
+				return nil, errors.New("transient LSP error")
+			}
+			return []lsp.InlayHint{{Position: lsp.Position{Line: 305, Character: 5}, Label: "bot:"}}, nil
+		}
+		mu.Lock()
+		topRequests++
+		mu.Unlock()
+		return []lsp.InlayHint{{Position: lsp.Position{Line: 15, Character: 5}, Label: "top:"}}, nil
+	})
+
+	top, bottom := []lineRange{{start: 10, end: 20}}, []lineRange{{start: 300, end: 310}}
+	a.onInlayHintsViewport(d, top)
+	a.onInlayHintsViewport(d, bottom)
+	a.runScheduledInlayHints(time.Now().Add(time.Second))
+	st := a.inlayHints[d]
+	waitUpdates(t, a, func() bool { return st.inFlight == 1 && st.covered })
+
+	// Redraw occurs while bottom is still in flight; then bottom fails with a transient error.
+	a.highlightDrawFrame++
+	a.onInlayHintsViewport(d, top)
+	a.onInlayHintsViewport(d, bottom)
+	a.repaint = false
+	close(releaseBottom)
+	waitUpdates(t, a, func() bool { return st.inFlight == 0 })
+
+	if st.due.IsZero() {
+		t.Fatalf("failed visible split was not scheduled for retry; covered=%+v desired=%+v", st.coveredRanges, st.desiredRanges)
+	}
+	if len(d.Buffer.Marks().All(inlayHintNamespace)) != 1 {
+		t.Fatalf("expected successful top hint preserved during retry backoff, got %d marks", len(d.Buffer.Marks().All(inlayHintNamespace)))
+	}
+
+	// Advancing to the retry deadline retries ONLY the failed bottom segment and recovers it.
+	a.runScheduledInlayHints(st.due.Add(time.Millisecond))
+	waitUpdates(t, a, func() bool { return st.inFlight == 0 && len(d.Buffer.Marks().All(inlayHintNamespace)) == 2 })
+	mu.Lock()
+	gotTop, gotBot := topRequests, bottomRequests
+	mu.Unlock()
+	if gotTop != 1 || gotBot != 2 {
+		t.Fatalf("unexpected request counts after partial retry: top=%d (want 1), bottom=%d (want 2)", gotTop, gotBot)
+	}
+
+	// Bounded retry cap: persistent transient errors stop after inlayHintRetryMaxCount retries.
+	a2, _ := testApp(t)
+	d2 := a2.view().Doc
+	d2.Path = filepath.Join(a2.root, "cap.go")
+	insertSource(a2, strings.Repeat("call(1)\n", 450))
+	var capReqs int
+	var capMu sync.Mutex
+	attachFakeLSP(t, a2, map[string]any{"inlayHintProvider": true}, func(method string, raw json.RawMessage) (any, error) {
+		if method != "textDocument/inlayHint" {
+			return nil, nil
+		}
+		var params struct {
+			Range lsp.Range `json:"range"`
+		}
+		_ = json.Unmarshal(raw, &params)
+		if params.Range.Start.Line > 100 {
+			capMu.Lock()
+			capReqs++
+			capMu.Unlock()
+			return nil, errors.New("persistent transient error")
+		}
+		return []lsp.InlayHint{{Position: lsp.Position{Line: 15, Character: 5}, Label: "top:"}}, nil
+	})
+	a2.onInlayHintsViewport(d2, top)
+	a2.onInlayHintsViewport(d2, bottom)
+	a2.runScheduledInlayHints(time.Now().Add(time.Second))
+	st2 := a2.inlayHints[d2]
+	waitUpdates(t, a2, func() bool { return st2.inFlight == 0 })
+	for i := 0; i < inlayHintRetryMaxCount+2 && !st2.due.IsZero(); i++ {
+		a2.runScheduledInlayHints(st2.due.Add(time.Millisecond))
+		waitUpdates(t, a2, func() bool { return st2.inFlight == 0 })
+	}
+	if !st2.due.IsZero() {
+		t.Fatalf("expected bounded backoff to stop retrying after %d retries", inlayHintRetryMaxCount)
+	}
+	capMu.Lock()
+	totalCapReqs := capReqs
+	capMu.Unlock()
+	if totalCapReqs != inlayHintRetryMaxCount+1 {
+		t.Fatalf("bottom retry count = %d attempts, want %d (1 initial + %d retries)", totalCapReqs, inlayHintRetryMaxCount+1, inlayHintRetryMaxCount)
+	}
+	// Further redraws on the same version must not restart an infinite retry loop.
+	a2.highlightDrawFrame++
+	a2.onInlayHintsViewport(d2, top)
+	a2.onInlayHintsViewport(d2, bottom)
+	if !st2.due.IsZero() {
+		t.Fatal("exhausted segment re-scheduled retry on redraw")
+	}
+	if len(d2.Buffer.Marks().All(inlayHintNamespace)) != 1 {
+		t.Fatal("expected top hint preserved after bottom retries exhausted")
+	}
+
+	// Permanent JSON-RPC error (MethodNotFound) must NOT retry at all.
+	a3, _ := testApp(t)
+	d3 := a3.view().Doc
+	d3.Path = filepath.Join(a3.root, "perm.go")
+	insertSource(a3, strings.Repeat("call(1)\n", 100))
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	var permReqs int
+	var permMu sync.Mutex
+	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		if req.Method == "initialize" {
+			return map[string]any{"capabilities": map[string]any{"inlayHintProvider": true}}, nil
+		}
+		if req.Method == "textDocument/inlayHint" {
+			permMu.Lock()
+			permReqs++
+			permMu.Unlock()
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "method not found"}
+		}
+		return nil, nil
+	})))
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		_ = serverConn.Close()
+	})
+	c3, err := lsp.StartStream(ctx, a3.root, config.Server{Command: "fake-lsp"}, clientConn, nil, nil, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c3.Close)
+	a3.opened[d3] = c3
+	a3.onInlayHintsViewport(d3, top)
+	a3.runScheduledInlayHints(time.Now().Add(time.Second))
+	st3 := a3.inlayHints[d3]
+	waitUpdates(t, a3, func() bool { return st3.inFlight == 0 })
+	if !st3.due.IsZero() {
+		t.Fatal("permanent MethodNotFound error scheduled retry")
+	}
+	a3.highlightDrawFrame++
+	a3.onInlayHintsViewport(d3, top)
+	if !st3.due.IsZero() {
+		t.Fatal("permanent MethodNotFound error re-scheduled on redraw")
+	}
+	permMu.Lock()
+	if permReqs != 1 {
+		t.Fatalf("permanent error sent %d requests, want 1", permReqs)
+	}
+	permMu.Unlock()
 }
