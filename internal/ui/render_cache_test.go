@@ -8,9 +8,7 @@ import (
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
-	"github.com/gdamore/tcell/v3/vt"
 	"github.com/rivo/uniseg"
-	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
@@ -220,64 +218,115 @@ func TestIndentCacheInvalidatesOnVersionAndTabSize(t *testing.T) {
 	}
 }
 
-func TestWrapLineFromGraphemesMatchesEditorWrapLine(t *testing.T) {
+func TestCachedLineColumnMatchesTextColumn(t *testing.T) {
 	lines := []string{
 		"",
-		"short",
-		strings.Repeat("word ", 20) + "tail",
-		"\t\tindented\twith\ttabs and中文👩‍💻 e\u0301 clusters",
-		strings.Repeat("中文日本語", 10),
-		strings.Repeat("\u1161", 300) + " X tail",
+		"plain ascii line",
+		"\t\tfoo\tbar\tbaz",
+		"中文日本語한글 mixed",
+		"e\u0301 a\u0300\u0323 cafe\u0301 நி",
+		"👩‍💻👨‍👩‍👧‍👦🏳️‍🌈👍🏽",
+		"ctrl\x01\r\x7fend",
+		strings.Repeat("\u1161", 300) + "X",
+		"\t  var 中文 = \"e\u0301 👩‍💻\x01\r\x7f\"\tend",
 	}
-	for _, line := range lines {
-		gs := segmentLineGraphemes(line)
-		for _, width := range []int{0, 5, 12, 24, 60} {
-			for _, tabSize := range []int{0, 2, 4, 8} {
-				got := wrapLineFromGraphemes(line, gs, width, tabSize)
-				want := editor.WrapLine(line, width, tabSize)
-				if len(got) != len(want) {
-					t.Fatalf("line=%q width=%d tabSize=%d: len(got)=%d want=%d\ngot=%+v\nwant=%+v", line, width, tabSize, len(got), len(want), got, want)
-				}
-				for i := range want {
-					if got[i] != want[i] {
-						t.Fatalf("line=%q width=%d tabSize=%d seg[%d]: got=%+v want=%+v", line, width, tabSize, i, got[i], want[i])
-					}
+	b := text.New(strings.Join(lines, "\n") + "\n")
+	rc := newRenderCache()
+
+	for row, line := range lines {
+		for _, tab := range []int{0, 1, 2, 4, 8} {
+			for off := -1; off <= len(line)+2; off++ {
+				got := rc.lineColumn(b, row, line, off, tab)
+				want := text.Column(line, off, tab)
+				if got != want {
+					t.Fatalf("row=%d line=%q off=%d tab=%d: lineColumn=%d, want %d", row, line, off, tab, got, want)
 				}
 			}
 		}
 	}
+
+	// Verify segmentColumn matches text.Column on grapheme-aligned sub-segments.
+	mixRow := len(lines) - 1
+	mixLine := lines[mixRow]
+	gs := segmentLineGraphemes(mixLine)
+	if len(gs) < 6 {
+		t.Fatalf("expected >=6 graphemes in mixed line, got %d", len(gs))
+	}
+	startByte := gs[2].start
+	endByte := gs[len(gs)-2].end
+	seg := mixLine[startByte:endByte]
+	for _, tab := range []int{0, 2, 4, 8} {
+		for rel := -1; rel <= len(seg)+1; rel++ {
+			got := rc.segmentColumn(b, mixRow, mixLine, startByte, endByte, rel, tab)
+			want := text.Column(seg, rel, tab)
+			if got != want {
+				t.Fatalf("segmentColumn(%d:%d, rel=%d, tab=%d) = %d, want %d", startByte, endByte, rel, tab, got, want)
+			}
+		}
+	}
+
+	// Verify cached reuse on repeated lookups (0 new segmentations).
+	rc.resetStats()
+	if got, want := rc.lineColumn(b, mixRow, mixLine, len(mixLine)/2, 4), text.Column(mixLine, len(mixLine)/2, 4); got != want {
+		t.Fatalf("cached lineColumn = %d, want %d", got, want)
+	}
+	if rc.stats.totalLineSegmentations() != 0 || rc.stats.graphemeHits == 0 {
+		t.Fatalf("expected cached column lookup with 0 segmentations, got %+v", rc.stats)
+	}
+
+	// Verify fallback to text.Column when line exceeds maxLineBytes.
+	rc.reset()
+	rc.maxLineBytes = 8
+	got := rc.lineColumn(b, mixRow, mixLine, len(mixLine)/2, 4)
+	want := text.Column(mixLine, len(mixLine)/2, 4)
+	if got != want {
+		t.Fatalf("fallback lineColumn = %d, want %d", got, want)
+	}
+	if rc.stats.rawSegmentations != 1 {
+		t.Fatalf("expected 1 raw segmentation on maxLineBytes fallback, got %+v", rc.stats)
+	}
 }
 
 func TestConsecutiveFramesReuseCachedGraphemesAndIndent(t *testing.T) {
-	a, mt := testApp(t)
+	a, _ := testApp(t)
 	src := strings.Join([]string{
 		"package main",
 		"",
 		"func demo() {",
 		"\tif ok {",
-		"\t\tmsg := \"中文 👩‍💻 e\u0301\"",
+		"\t\tmsg := \"中文 👩‍💻 e\u0301\" // tail",
 		"",
 		"\t\tprintln(msg)",
 		"\t}",
 		"}",
 	}, "\n") + "\n"
 	insertSource(a, src)
-	a.view().Set(a.view().Doc.Buffer.LineStart(4)+4, false)
+	// Place cursor mid-line after tabs, ASCII, CJK, and emoji ZWJ with cursor enabled.
+	b := a.view().Doc.Buffer
+	line4 := b.Line(4)
+	midOff := strings.Index(line4, "e\u0301")
+	if midOff <= 0 {
+		t.Fatalf("unexpected test line4: %q", line4)
+	}
+	a.focus = "editor"
+	a.modal = nil
+	a.view().Set(b.LineStart(4)+midOff, false)
 
 	rc := a.renderCache()
 	rc.reset()
 
-	// Frame 1: cold cache populates graphemes, blank effective indent, and active scope.
+	// Frame 1: cold cache populates graphemes (including cursor row), blank effective indent, and active scope.
 	a.draw()
 	if rc.stats.totalLineSegmentations() == 0 || rc.stats.indentMisses == 0 || rc.stats.scopeMisses == 0 {
 		t.Fatalf("frame 1 expected cold misses, got %+v", rc.stats)
 	}
 
-	// Frame 2: unchanged state must perform zero new grapheme segmentations or indent scans.
+	// Frame 2: unchanged state must perform zero new line segmentations across both
+	// row drawing and cursor column positioning, and zero indent/scope recomputations.
 	rc.resetStats()
 	a.draw()
 	if rc.stats.totalLineSegmentations() != 0 {
-		t.Fatalf("frame 2 performed %d line segmentations, want 0 (stats=%+v)", rc.stats.totalLineSegmentations(), rc.stats)
+		t.Fatalf("frame 2 performed %d line segmentations (including cursor column), want 0 (stats=%+v)", rc.stats.totalLineSegmentations(), rc.stats)
 	}
 	if rc.stats.indentMisses != 0 {
 		t.Fatalf("frame 2 recomputed %d effective indents, want 0 (stats=%+v)", rc.stats.indentMisses, rc.stats)
@@ -289,102 +338,28 @@ func TestConsecutiveFramesReuseCachedGraphemesAndIndent(t *testing.T) {
 		t.Fatalf("frame 2 expected cache hits, got %+v", rc.stats)
 	}
 
-	// Display-map mode (word wrap on with long line): frame 2 must reuse both
-	// the display layout and cached graphemes with zero actual line segmentations.
+	// Display-map mode (word wrap on with cursor inside a wrapped Unicode continuation line):
+	// frame 2 must perform zero line segmentations across both row drawing and cursor column positioning.
 	a.cfg.WordWrap = "on"
 	longSrc := src + "\t\t" + strings.Repeat("word中文👩‍💻 ", 25) + "\n\n\t\tend := true\n"
 	insertSource(a, longSrc)
-	a.view().Set(a.view().Doc.Buffer.LineStart(4)+4, false)
+	b = a.view().Doc.Buffer
+	wrapRow := 9
+	wrapLine := b.Line(wrapRow)
+	a.view().Set(b.LineStart(wrapRow)+len(wrapLine)/2, false)
 	rc.reset()
 	a.draw()
-	if rc.stats.totalLineSegmentations() == 0 || rc.stats.layoutMisses == 0 || rc.stats.scopeMisses == 0 {
+	if rc.stats.totalLineSegmentations() == 0 || rc.stats.scopeMisses == 0 {
 		t.Fatalf("wrap frame 1 expected cold misses, got %+v", rc.stats)
 	}
 	rc.resetStats()
 	a.draw()
-	if rc.stats.totalLineSegmentations() != 0 || rc.stats.layoutMisses != 0 || rc.stats.indentMisses != 0 || rc.stats.scopeMisses != 0 {
+	if rc.stats.totalLineSegmentations() != 0 || rc.stats.indentMisses != 0 || rc.stats.scopeMisses != 0 {
 		t.Fatalf("wrap frame 2 unexpectedly recomputed: %+v", rc.stats)
 	}
-	if rc.stats.graphemeHits == 0 || rc.stats.layoutHits == 0 || rc.stats.scopeHits == 0 {
+	if rc.stats.graphemeHits == 0 || rc.stats.scopeHits == 0 {
 		t.Fatalf("wrap frame 2 expected cache hits: %+v", rc.stats)
 	}
-
-	assertDisplayRowsMatchBuild := func(label string) {
-		t.Helper()
-		p := a.activeEditorPane()
-		v := p.activeView()
-		r := p.BodyRect
-		sbW := a.editorScrollbarWidthForPane(p)
-		wrapWidth := max(1, r.X+r.W-sbW-r.X-a.gutter(v))
-		want := editor.BuildVisibleRows(v.Doc.Buffer, v.Top, r.H, wrapWidth, a.cfg.TabSize, a.cfg.WordWrap == "on", &v.Folds)
-		if len(p.EditorRows) != len(want) {
-			t.Fatalf("%s: len(EditorRows)=%d, want %d", label, len(p.EditorRows), len(want))
-		}
-		for i := range want {
-			if p.EditorRows[i] != want[i] {
-				t.Fatalf("%s: EditorRows[%d]=%+v, want %+v", label, i, p.EditorRows[i], want[i])
-			}
-		}
-	}
-
-	// Changing wrapWidth (terminal resize) updates layout while reusing cached line graphemes.
-	rc.resetStats()
-	mt.SetSize(vt.Coord{X: 72, Y: 32})
-	a.screen.Sync()
-	a.draw()
-	if rc.stats.layoutMisses == 0 {
-		t.Fatalf("expected layout miss after wrap width resize, stats=%+v", rc.stats)
-	}
-	if rc.stats.totalLineSegmentations() != 0 {
-		t.Fatalf("resize unexpectedly re-segmented cached lines: %+v", rc.stats)
-	}
-	assertDisplayRowsMatchBuild("after_resize")
-
-	// Changing tabSize updates wrap layout and indent caches without re-segmenting cached lines.
-	rc.resetStats()
-	a.cfg.TabSize = 2
-	a.draw()
-	if rc.stats.layoutMisses == 0 || rc.stats.scopeMisses == 0 {
-		t.Fatalf("expected layout/scope miss after tabSize change, stats=%+v", rc.stats)
-	}
-	if rc.stats.totalLineSegmentations() != 0 {
-		t.Fatalf("tabSize change unexpectedly re-segmented cached lines: %+v", rc.stats)
-	}
-	assertDisplayRowsMatchBuild("after_tabsize_change")
-
-	// Changing folds updates display layout cleanly.
-	unfoldedCount := len(a.activeEditorPane().EditorRows)
-	rc.resetStats()
-	if !a.view().Folds.Fold(3, 7) {
-		t.Fatal("Fold(3, 7) failed")
-	}
-	a.draw()
-	if rc.stats.layoutMisses == 0 {
-		t.Fatalf("expected layout miss after folding, stats=%+v", rc.stats)
-	}
-	if len(a.activeEditorPane().EditorRows) >= unfoldedCount {
-		t.Fatalf("expected fewer display rows after folding: got %d, unfolded %d", len(a.activeEditorPane().EditorRows), unfoldedCount)
-	}
-	assertDisplayRowsMatchBuild("after_fold")
-
-	rc.resetStats()
-	a.view().Folds.UnfoldAll()
-	a.draw()
-	if len(a.activeEditorPane().EditorRows) != unfoldedCount {
-		t.Fatalf("expected unfolded display row count %d, got %d", unfoldedCount, len(a.activeEditorPane().EditorRows))
-	}
-	assertDisplayRowsMatchBuild("after_unfold")
-
-	// Editing buffer text invalidates both layout and grapheme caches.
-	rc.resetStats()
-	b := a.view().Doc.Buffer
-	line9Start := b.LineStart(9)
-	b.Apply([]text.Edit{{Start: line9Start, End: line9Start, Text: "EXTRA "}}, nil, nil)
-	a.draw()
-	if rc.stats.layoutMisses == 0 || rc.stats.totalLineSegmentations() == 0 {
-		t.Fatalf("expected layout and grapheme misses after edit, stats=%+v", rc.stats)
-	}
-	assertDisplayRowsMatchBuild("after_edit")
 }
 
 type screenCell struct {
@@ -421,7 +396,7 @@ func assertScreenSnapshotsEqual(t *testing.T, label string, w, h int, got, want 
 }
 
 func TestRenderSnapshotIdenticalWithAndWithoutCache(t *testing.T) {
-	a, _ := testApp(t)
+	a, mt := testApp(t)
 	d := a.view().Doc
 	d.Path = filepath.Join(a.root, "snapshot.go")
 	src := strings.Join([]string{
@@ -486,6 +461,7 @@ func TestRenderSnapshotIdenticalWithAndWithoutCache(t *testing.T) {
 		a.screen.Clear()
 		a.draw()
 		w, h, want := captureScreenSnapshot(a.screen)
+		wantPos := mt.Pos()
 
 		a.setRenderCacheDisabled(false)
 		a.renderCache().reset()
@@ -493,11 +469,17 @@ func TestRenderSnapshotIdenticalWithAndWithoutCache(t *testing.T) {
 		a.draw()
 		_, _, cold := captureScreenSnapshot(a.screen)
 		assertScreenSnapshotsEqual(t, label+" (cold)", w, h, cold, want)
+		if gotPos := mt.Pos(); gotPos != wantPos {
+			t.Fatalf("%s (cold): cursor pos = %+v, want %+v", label, gotPos, wantPos)
+		}
 
 		a.screen.Clear()
 		a.draw()
 		_, _, warm := captureScreenSnapshot(a.screen)
 		assertScreenSnapshotsEqual(t, label+" (warm)", w, h, warm, want)
+		if gotPos := mt.Pos(); gotPos != wantPos {
+			t.Fatalf("%s (warm): cursor pos = %+v, want %+v", label, gotPos, wantPos)
+		}
 	}
 
 	// 1. Standard editor pane (no wrap, Left=0).

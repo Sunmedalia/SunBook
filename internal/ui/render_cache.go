@@ -2,13 +2,11 @@ package ui
 
 import (
 	"runtime"
-	"slices"
 	"sort"
 	"sync"
 	"weak"
 
 	"github.com/rivo/uniseg"
-	"sunbook/internal/editor"
 	"sunbook/internal/text"
 )
 
@@ -19,7 +17,6 @@ const (
 	defaultMaxCachedLineBytes    = 16384
 	defaultMaxIndentRowsPerBuf   = 512
 	defaultMaxIndentScopesPerBuf = 64
-	defaultMaxDisplayLayoutsBuf  = 8
 )
 
 // cachedGrapheme stores one UAX #29 grapheme cluster's byte range within its
@@ -41,8 +38,6 @@ type renderCacheStats struct {
 	indentMisses     uint64
 	scopeHits        uint64
 	scopeMisses      uint64
-	layoutHits       uint64
-	layoutMisses     uint64
 	evictedBuffers   uint64
 	evictedRows      uint64
 }
@@ -75,21 +70,6 @@ type scopeCacheEntry struct {
 	next      *scopeCacheEntry
 }
 
-type displayLayoutKey struct {
-	topLogical int
-	height     int
-	wrapWidth  int
-	tabSize    int
-	wrap       bool
-}
-
-type cachedDisplayLayout struct {
-	key     displayLayoutKey
-	folds   []editor.FoldRegion
-	rows    []editor.DisplayRow
-	lastUse uint64
-}
-
 type bufferRenderCache struct {
 	buf     *text.Buffer
 	version int
@@ -110,9 +90,6 @@ type bufferRenderCache struct {
 	activeScopes map[int]*scopeCacheEntry
 	scopeHead    *scopeCacheEntry
 	scopeTail    *scopeCacheEntry
-
-	// Bounded visible display-row layouts (invalidated on version change).
-	displayLayouts []cachedDisplayLayout
 }
 
 func newBufferRenderCache(b *text.Buffer, tick uint64) *bufferRenderCache {
@@ -148,7 +125,6 @@ func (e *bufferRenderCache) syncVersion(version int) {
 	}
 	e.clearGraphemes()
 	e.clearIndent()
-	e.displayLayouts = e.displayLayouts[:0]
 	e.version = version
 	e.indentTabSize = 0
 }
@@ -322,9 +298,9 @@ func (e *bufferRenderCache) removeScopeEntry(ent *scopeCacheEntry) {
 	delete(e.activeScopes, ent.cursorRow)
 }
 
-// renderCache caches per-buffer grapheme segmentation, display-map wrap
-// layouts, and indentation analysis for editor rendering. Each App owns an
-// isolated renderCache used on its UI event loop.
+// renderCache caches per-buffer grapheme segmentation and indentation analysis
+// for editor rendering. Each App owns an isolated renderCache used on its UI
+// event loop.
 type renderCache struct {
 	disabled bool
 
@@ -334,7 +310,6 @@ type renderCache struct {
 	maxLineBytes       int
 	maxIndentRows      int
 	maxIndentScopes    int
-	maxDisplayLayouts  int
 
 	frameID uint64
 	clock   uint64
@@ -350,7 +325,6 @@ func newRenderCache() *renderCache {
 		maxLineBytes:       defaultMaxCachedLineBytes,
 		maxIndentRows:      defaultMaxIndentRowsPerBuf,
 		maxIndentScopes:    defaultMaxIndentScopesPerBuf,
-		maxDisplayLayouts:  defaultMaxDisplayLayoutsBuf,
 		frameID:            1,
 		buffers:            make(map[*text.Buffer]*bufferRenderCache),
 	}
@@ -560,6 +534,50 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 	return gs, true
 }
 
+func columnFromGraphemes(gs []cachedGrapheme, startByte, relOffset, tab int) int {
+	if relOffset <= 0 {
+		return 0
+	}
+	tab = max(1, tab)
+	limit := startByte + relOffset
+	col := 0
+	for _, gr := range gs {
+		if gr.start >= limit {
+			break
+		}
+		if gr.isTab {
+			col += tab - col%tab
+		} else {
+			col += gr.width
+		}
+	}
+	return col
+}
+
+// segmentColumn computes the visual column at byte offset relOffset within
+// line[startByte:endByte], matching text.Column semantics while reusing cached
+// line graphemes. When caching is disabled, the line exceeds maxLineBytes, or
+// the slice is not aligned to grapheme boundaries, it falls back to text.Column
+// and records a raw segmentation.
+func (rc *renderCache) segmentColumn(b *text.Buffer, row int, line string, startByte, endByte, relOffset, tab int) int {
+	if relOffset <= 0 || startByte >= endByte {
+		return 0
+	}
+	if gs, ok := rc.lineGraphemes(b, row, line); ok {
+		if sub, aligned := sliceCachedGraphemes(gs, startByte, endByte); aligned {
+			return columnFromGraphemes(sub, startByte, relOffset, tab)
+		}
+	}
+	if rc != nil {
+		rc.stats.rawSegmentations++
+	}
+	return text.Column(line[startByte:endByte], relOffset, tab)
+}
+
+func (rc *renderCache) lineColumn(b *text.Buffer, row int, line string, offset, tab int) int {
+	return rc.segmentColumn(b, row, line, 0, len(line), offset, tab)
+}
+
 func (rc *renderCache) effectiveLineIndentInEntry(e *bufferRenderCache, b *text.Buffer, row, tabSize int) int {
 	if ent := e.effectiveIndent[row]; ent != nil {
 		ent.lastFrame = rc.frameID
@@ -630,181 +648,6 @@ func (rc *renderCache) activeIndentScope(b *text.Buffer, cursorRow, tabSize int)
 		lastFrame: rc.frameID,
 	})
 	return sc
-}
-
-// wrapLineFromGraphemes produces the exact same visual wrap segments as
-// editor.WrapLine while reusing pre-segmented cachedGrapheme entries.
-func wrapLineFromGraphemes(line string, gs []cachedGrapheme, width, tabSize int) []editor.WrapSegment {
-	if width <= 0 || line == "" {
-		return []editor.WrapSegment{{StartByte: 0, EndByte: len(line)}}
-	}
-	if tabSize <= 0 {
-		tabSize = 4
-	}
-	var segs []editor.WrapSegment
-	segStartIdx := 0
-	segStart := 0
-	col := 0
-	lastSpaceIdx := -1
-	lastSpaceByte := -1
-	lastSpaceWidth := 0
-
-	for i, gr := range gs {
-		lo, hi := gr.start, gr.end
-		gw := gr.width
-		if gr.isTab {
-			gw = tabSize - col%tabSize
-		}
-		if col > 0 && col+gw > width {
-			breakIdx := i
-			breakAt := lo
-			breakW := col
-			if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
-				breakIdx = lastSpaceIdx
-				breakAt = lastSpaceByte
-				breakW = lastSpaceWidth
-			}
-			segs = append(segs, editor.WrapSegment{StartByte: segStart, EndByte: breakAt, Width: breakW})
-			segStartIdx = breakIdx
-			segStart = breakAt
-			lastSpaceIdx = -1
-			lastSpaceByte = -1
-			lastSpaceWidth = 0
-			col = 0
-			for k := segStartIdx; k < i; k++ {
-				if gs[k].isTab {
-					col += tabSize - col%tabSize
-				} else {
-					col += gs[k].width
-				}
-			}
-			if gr.isTab {
-				gw = tabSize - col%tabSize
-			}
-		}
-		col += gw
-		if gr.isTab || (hi-lo == 1 && line[lo] == ' ') {
-			lastSpaceIdx = i + 1
-			lastSpaceByte = hi
-			lastSpaceWidth = col
-		}
-	}
-	segs = append(segs, editor.WrapSegment{StartByte: segStart, EndByte: len(line), Width: col})
-	return segs
-}
-
-// visibleRows returns the visible display rows matching editor.BuildVisibleRows,
-// reusing both a bounded per-buffer layout cache and cached grapheme arrays
-// when wrapping lines.
-func (rc *renderCache) visibleRows(b *text.Buffer, topLogical, height, wrapWidth, tabSize int, wrap bool, folds *editor.FoldSet) []editor.DisplayRow {
-	if b == nil || height <= 0 {
-		return nil
-	}
-	tabSize = normalizeRenderTabSize(tabSize)
-	if rc == nil || rc.disabled {
-		if rc != nil {
-			rc.stats.layoutMisses++
-		}
-		return editor.BuildVisibleRows(b, topLogical, height, wrapWidth, tabSize, wrap, folds)
-	}
-	var foldSlice []editor.FoldRegion
-	if folds != nil {
-		foldSlice = folds.Folds
-	}
-	key := displayLayoutKey{
-		topLogical: topLogical,
-		height:     height,
-		wrapWidth:  wrapWidth,
-		tabSize:    tabSize,
-		wrap:       wrap,
-	}
-	e := rc.entryFor(b)
-	for i := range e.displayLayouts {
-		if e.displayLayouts[i].key == key && slices.Equal(e.displayLayouts[i].folds, foldSlice) {
-			e.displayLayouts[i].lastUse = rc.clock
-			rc.stats.layoutHits++
-			return e.displayLayouts[i].rows
-		}
-	}
-	rc.stats.layoutMisses++
-	rows := rc.buildVisibleRows(b, topLogical, height, wrapWidth, tabSize, wrap, folds)
-
-	if rc.maxDisplayLayouts > 0 {
-		var foldCopy []editor.FoldRegion
-		if len(foldSlice) > 0 {
-			foldCopy = append([]editor.FoldRegion(nil), foldSlice...)
-		}
-		entry := cachedDisplayLayout{
-			key:     key,
-			folds:   foldCopy,
-			rows:    rows,
-			lastUse: rc.clock,
-		}
-		if len(e.displayLayouts) < rc.maxDisplayLayouts {
-			e.displayLayouts = append(e.displayLayouts, entry)
-		} else {
-			oldestIdx := 0
-			for i := 1; i < len(e.displayLayouts); i++ {
-				if e.displayLayouts[i].lastUse < e.displayLayouts[oldestIdx].lastUse {
-					oldestIdx = i
-				}
-			}
-			e.displayLayouts[oldestIdx] = entry
-		}
-	}
-	return rows
-}
-
-func (rc *renderCache) buildVisibleRows(b *text.Buffer, topLogical, height, wrapWidth, tabSize int, wrap bool, folds *editor.FoldSet) []editor.DisplayRow {
-	lineCount := b.LineCount()
-	row := folds.NextVisibleLine(topLogical, lineCount)
-	out := make([]editor.DisplayRow, 0, height)
-	for len(out) < height && row < lineCount {
-		line := b.Line(row)
-		folded := folds.FoldedCount(row)
-		if !wrap || wrapWidth <= 0 {
-			out = append(out, editor.DisplayRow{
-				LogicalRow:  row,
-				StartByte:   0,
-				EndByte:     len(line),
-				FoldedLines: folded,
-			})
-		} else {
-			var segs []editor.WrapSegment
-			if gs, ok := rc.lineGraphemes(b, row, line); ok {
-				segs = wrapLineFromGraphemes(line, gs, wrapWidth, tabSize)
-			} else {
-				if len(line) > 0 {
-					rc.stats.rawSegmentations++
-				}
-				segs = editor.WrapLine(line, wrapWidth, tabSize)
-			}
-			for i, seg := range segs {
-				if len(out) >= height {
-					break
-				}
-				dr := editor.DisplayRow{
-					LogicalRow:   row,
-					StartByte:    seg.StartByte,
-					EndByte:      seg.EndByte,
-					Continuation: i > 0,
-				}
-				if i == len(segs)-1 {
-					dr.FoldedLines = folded
-				}
-				out = append(out, dr)
-			}
-		}
-		if folded > 0 {
-			row += folded + 1
-		} else {
-			row++
-		}
-		if row < lineCount {
-			row = folds.NextVisibleLine(row, lineCount)
-		}
-	}
-	return out
 }
 
 func sliceCachedGraphemes(gs []cachedGrapheme, startByte, endByte int) ([]cachedGrapheme, bool) {

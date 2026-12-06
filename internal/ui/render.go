@@ -738,10 +738,12 @@ func (a *App) drawEditorPane(p *pane) {
 	a.syncEditorRenderMirror(p)
 	if isActivePane && a.focus == "editor" && a.modal == nil {
 		row, c := b.Position(v.Head())
-		x := r.X + gutter + text.Column(b.Line(row), c, a.cfg.TabSize) - v.Left
 		y := r.Y + row - v.Top
-		if x >= r.X+gutter && x < textRight && y >= r.Y && y < r.Y+r.H {
-			a.screen.ShowCursor(x, y)
+		if y >= r.Y && y < r.Y+r.H {
+			x := r.X + gutter + rc.lineColumn(b, row, b.Line(row), c, a.cfg.TabSize) - v.Left
+			if x >= r.X+gutter && x < textRight {
+				a.screen.ShowCursor(x, y)
+			}
 		}
 	}
 }
@@ -762,7 +764,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 		left = 0
 	}
 	rc := a.renderCache()
-	rows := rc.visibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
+	rows := editor.BuildVisibleRows(b, v.Top, r.H, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
 	p.EditorRows = rows
 	p.GhostVirtual = ghostVirtualSpan{}
 	ghostLines, hasGhost := a.activeGhostLinesForPane(p)
@@ -842,7 +844,6 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 		line := b.Line(row)
 		lineOffset := b.LineStart(row)
 		lineEnd := b.LineEnd(row)
-		seg := line[dr.StartByte:dr.EndByte]
 		segOffset := lineOffset + dr.StartByte
 
 		rowSelections = rowSelections[:0]
@@ -1015,7 +1016,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 		}
 
 		if inCursorSeg && cursorX < 0 {
-			relCol := text.Column(seg, currentColByte-dr.StartByte, a.cfg.TabSize)
+			relCol := rc.segmentColumn(b, row, line, dr.StartByte, dr.EndByte, currentColByte-dr.StartByte, a.cfg.TabSize)
 			cursorX = r.X + gutter + relCol - left
 			cursorY = y
 		}
