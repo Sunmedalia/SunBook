@@ -136,6 +136,12 @@ func nearestNonBlankIndent(b *text.Buffer, fromRow, dir, tabSize int) (row, inde
 // computeActiveIndentScope resolves the active indent column and row span for
 // cursorRow so only the cursor's enclosing block guide is highlighted.
 func computeActiveIndentScope(b *text.Buffer, cursorRow, tabSize int) indentScope {
+	return computeActiveIndentScopeWith(b, cursorRow, tabSize, func(row int) int {
+		return effectiveLineIndent(b, row, tabSize)
+	})
+}
+
+func computeActiveIndentScopeWith(b *text.Buffer, cursorRow, tabSize int, effectiveIndent func(row int) int) indentScope {
 	none := indentScope{col: -1}
 	if b == nil || cursorRow < 0 || cursorRow >= b.LineCount() {
 		return none
@@ -163,7 +169,7 @@ func computeActiveIndentScope(b *text.Buffer, cursorRow, tabSize int) indentScop
 			anchorRow = cursorRow
 		}
 	} else {
-		eff := effectiveLineIndent(b, cursorRow, tabSize)
+		eff := effectiveIndent(cursorRow)
 		if eff > 0 {
 			activeCol = ((eff - 1) / tabSize) * tabSize
 			anchorRow = cursorRow
@@ -183,7 +189,7 @@ func computeActiveIndentScope(b *text.Buffer, cursorRow, tabSize int) indentScop
 				break
 			}
 			startRow = r
-		} else if effectiveLineIndent(b, r, tabSize) > activeCol {
+		} else if effectiveIndent(r) > activeCol {
 			startRow = r
 		}
 	}
@@ -195,7 +201,7 @@ func computeActiveIndentScope(b *text.Buffer, cursorRow, tabSize int) indentScop
 				break
 			}
 			endRow = r
-		} else if effectiveLineIndent(b, r, tabSize) > activeCol {
+		} else if effectiveIndent(r) > activeCol {
 			endRow = r
 		}
 	}
@@ -208,10 +214,14 @@ func (a *App) activeIndentScope(group int) indentScope {
 		return indentScope{col: -1}
 	}
 	row, _ := v.Doc.Buffer.Position(v.Head())
-	return computeActiveIndentScope(v.Doc.Buffer, row, a.indentTabSize())
+	return a.renderCache().activeIndentScope(v.Doc.Buffer, row, a.indentTabSize())
 }
 
 func (a *App) activeIndentScopeForPane(p *pane, isActivePane, multiEditor bool) indentScope {
+	return a.activeIndentScopeForPaneWithCache(a.renderCache(), p, isActivePane, multiEditor)
+}
+
+func (a *App) activeIndentScopeForPaneWithCache(rc *renderCache, p *pane, isActivePane, multiEditor bool) indentScope {
 	if p == nil || p.Kind != paneEditor {
 		return indentScope{col: -1}
 	}
@@ -220,7 +230,7 @@ func (a *App) activeIndentScopeForPane(p *pane, isActivePane, multiEditor bool) 
 		return indentScope{col: -1}
 	}
 	row, _ := v.Doc.Buffer.Position(v.Head())
-	return computeActiveIndentScope(v.Doc.Buffer, row, a.indentTabSize())
+	return rc.activeIndentScope(v.Doc.Buffer, row, a.indentTabSize())
 }
 
 func (a *App) indentGuideStyle(cellStyle tcell.Style, active bool) tcell.Style {
@@ -237,8 +247,12 @@ func (a *App) indentGuideStyle(cellStyle tcell.Style, active bool) tcell.Style {
 }
 
 func (a *App) drawBlankIndentGuides(b *text.Buffer, row, y, rX, gutter, left, textRight, startCol int, lineStyle tcell.Style, scope indentScope) {
+	a.drawBlankIndentGuidesWithCache(a.renderCache(), b, row, y, rX, gutter, left, textRight, startCol, lineStyle, scope)
+}
+
+func (a *App) drawBlankIndentGuidesWithCache(rc *renderCache, b *text.Buffer, row, y, rX, gutter, left, textRight, startCol int, lineStyle tcell.Style, scope indentScope) {
 	tabSize := a.indentTabSize()
-	eff := effectiveLineIndent(b, row, tabSize)
+	eff := rc.effectiveLineIndent(b, row, tabSize)
 	if eff <= startCol {
 		return
 	}
@@ -246,10 +260,16 @@ func (a *App) drawBlankIndentGuides(b *text.Buffer, row, y, rX, gutter, left, te
 	if startCol > 0 {
 		gc = ((startCol + tabSize - 1) / tabSize) * tabSize
 	}
+	useFastPut := rc != nil && !rc.disabled
 	for ; gc < eff; gc += tabSize {
 		screenX := rX + gutter + gc - left
 		if screenX >= rX+gutter && screenX < textRight {
-			a.put(screenX, y, 1, indentGuideGlyph, a.indentGuideStyle(lineStyle, scope.activeAt(row, gc)))
+			st := a.indentGuideStyle(lineStyle, scope.activeAt(row, gc))
+			if useFastPut {
+				a.putGrapheme(screenX, y, indentGuideGlyph, st)
+			} else {
+				a.put(screenX, y, 1, indentGuideGlyph, st)
+			}
 		}
 	}
 }

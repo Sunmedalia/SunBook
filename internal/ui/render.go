@@ -22,6 +22,12 @@ func (a *App) put(x, y, width int, s string, style tcell.Style) {
 	a.putCell(x, y, width, s, a.workbenchStyle(style))
 }
 
+// putGrapheme writes a single pre-segmented, pre-sanitized grapheme cluster
+// directly to the screen without re-running uniseg segmentation.
+func (a *App) putGrapheme(x, y int, s string, style tcell.Style) {
+	a.screen.Put(x, y, s, a.workbenchStyle(style))
+}
+
 func (a *App) putCell(x, y, width int, s string, style tcell.Style) {
 	if width <= 0 {
 		return
@@ -110,6 +116,7 @@ func (a *App) layout() {
 }
 func (a *App) draw() {
 	a.highlightDrawFrame++
+	a.pruneRenderCache()
 	a.layout()
 	w, h := a.screen.Size()
 	a.screen.Fill(' ', a.base)
@@ -550,7 +557,8 @@ func (a *App) drawEditorPane(p *pane) {
 			}
 		}
 	}
-	scope := a.activeIndentScopeForPane(p, isActivePane, multiEditor)
+	rc := a.renderCache()
+	scope := a.activeIndentScopeForPaneWithCache(rc, p, isActivePane, multiEditor)
 	tabSize := a.indentTabSize()
 	for dy, row := 0, v.Top; dy < r.H; dy, row = dy+1, row+1 {
 		y := r.Y + dy
@@ -589,10 +597,10 @@ func (a *App) drawEditorPane(p *pane) {
 		ghostTailOffset := head
 		ghostStyle := a.inlineGhostStyle(lineStyle)
 		var rowCols []int
-		g := uniseg.NewGraphemes(line)
+		it := newGraphemeIter(rc, b, row, line, 0, len(line))
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > offset })
-		for g.Next() {
-			lo, hi := g.Positions()
+		for it.next() {
+			lo, hi := it.lo, it.hi
 			pos := offset + lo
 			if rowHasGhost && !ghostDrawn && pos >= head {
 				ghostDrawn = true
@@ -603,9 +611,9 @@ func (a *App) drawEditorPane(p *pane) {
 					break
 				}
 			}
-			str := g.Str()
-			gw := max(1, g.Width())
-			tab := str == "\t"
+			str := line[lo:hi]
+			gw := it.width
+			tab := it.isTab
 			if tab {
 				gw = tabSize - col%tabSize
 			}
@@ -648,7 +656,11 @@ func (a *App) drawEditorPane(p *pane) {
 							ch = indentGuideGlyph
 							cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col+dx))
 						}
-						a.put(xx, y, 1, ch, cellStyle)
+						if !it.useRaw {
+							a.putGrapheme(xx, y, ch, cellStyle)
+						} else {
+							a.put(xx, y, 1, ch, cellStyle)
+						}
 						if rowHasGhost {
 							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, pos)
 						}
@@ -660,8 +672,14 @@ func (a *App) drawEditorPane(p *pane) {
 				if inLeadingWS && str == " " && col%tabSize == 0 {
 					ch = indentGuideGlyph
 					cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col))
+				} else if !it.useRaw && it.hasCtrl {
+					ch = " "
 				}
-				a.put(screenX, y, gw, ch, cellStyle)
+				if !it.useRaw {
+					a.putGrapheme(screenX, y, ch, cellStyle)
+				} else {
+					a.put(screenX, y, gw, ch, cellStyle)
+				}
 				if rowHasGhost {
 					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, pos)
 				}
@@ -688,7 +706,7 @@ func (a *App) drawEditorPane(p *pane) {
 			}
 		}
 		if inLeadingWS && !rowHasGhost {
-			a.drawBlankIndentGuides(b, row, y, r.X, gutter, v.Left, textRight, col, lineStyle, scope)
+			a.drawBlankIndentGuidesWithCache(rc, b, row, y, r.X, gutter, v.Left, textRight, col, lineStyle, scope)
 		}
 		for _, sel := range rowSelections {
 			loSel, z := sel.Range()
@@ -778,7 +796,8 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 		}
 	}
 
-	scope := a.activeIndentScopeForPane(p, isActivePane, multiEditor)
+	rc := a.renderCache()
+	scope := a.activeIndentScopeForPaneWithCache(rc, p, isActivePane, multiEditor)
 	tabSize := a.indentTabSize()
 	cursorX, cursorY := -1, -1
 	for dy, rowIdx := 0, 0; dy < r.H; dy, rowIdx = dy+1, rowIdx+1 {
@@ -844,23 +863,23 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 
 		col := 0
 		inLeadingWS := !dr.Continuation && dr.StartByte == 0
-		g := uniseg.NewGraphemes(seg)
+		it := newGraphemeIter(rc, b, row, line, dr.StartByte, dr.EndByte)
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > segOffset })
-		for g.Next() {
-			lo, hi := g.Positions()
-			pos := segOffset + lo
+		for it.next() {
+			lo, hi := it.lo, it.hi
+			pos := lineOffset + lo
 			if segHasGhost && !ghostDrawn && pos >= head {
 				ghostDrawn = true
 				col = a.drawGhostRunMapped(r, y, gutter, col, left, textRight, tabSize, ghostLines[0], ghostStyle, &rowCols, head)
 				if len(ghostLines) > 1 {
-					ghostTail = seg[lo:]
+					ghostTail = line[lo:dr.EndByte]
 					ghostTailOffset = pos
 					break
 				}
 			}
-			str := g.Str()
-			gw := max(1, g.Width())
-			tab := str == "\t"
+			str := line[lo:hi]
+			gw := it.width
+			tab := it.isTab
 			if tab {
 				gw = tabSize - col%tabSize
 			}
@@ -886,7 +905,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 			}
 			for _, sel := range rowSelections {
 				loSel, z := sel.Range()
-				if pos < z && segOffset+hi > loSel {
+				if pos < z && lineOffset+hi > loSel {
 					style = style.Background(a.colors.selection)
 				}
 				if sel.Head == pos && (!isActivePane || a.focus != "editor" || sel.Head != head) {
@@ -903,7 +922,11 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 							ch = indentGuideGlyph
 							cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col+dx))
 						}
-						a.put(xx, y, 1, ch, cellStyle)
+						if !it.useRaw {
+							a.putGrapheme(xx, y, ch, cellStyle)
+						} else {
+							a.put(xx, y, 1, ch, cellStyle)
+						}
 						if segHasGhost {
 							recordGhostRowCol(&rowCols, xx-(r.X+gutter), 1, pos)
 						}
@@ -915,8 +938,14 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 				if inLeadingWS && str == " " && col%tabSize == 0 {
 					ch = indentGuideGlyph
 					cellStyle = a.indentGuideStyle(style, scope.activeAt(row, col))
+				} else if !it.useRaw && it.hasCtrl {
+					ch = " "
 				}
-				a.put(screenX, y, gw, ch, cellStyle)
+				if !it.useRaw {
+					a.putGrapheme(screenX, y, ch, cellStyle)
+				} else {
+					a.put(screenX, y, gw, ch, cellStyle)
+				}
 				if segHasGhost {
 					recordGhostRowCol(&rowCols, screenX-(r.X+gutter), gw, pos)
 				}
@@ -943,7 +972,7 @@ func (a *App) drawEditorDisplayMapPane(p *pane) {
 			}
 		}
 		if inLeadingWS && dr.EndByte == len(line) && !segHasGhost {
-			a.drawBlankIndentGuides(b, row, y, r.X, gutter, left, textRight, col, lineStyle, scope)
+			a.drawBlankIndentGuidesWithCache(rc, b, row, y, r.X, gutter, left, textRight, col, lineStyle, scope)
 		}
 
 		if dr.FoldedLines > 0 {
