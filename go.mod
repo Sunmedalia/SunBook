@@ -8,6 +8,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.11.7
 	github.com/charmbracelet/x/vt v0.1.0
 	github.com/creack/pty v1.1.24
+	github.com/fsnotify/fsnotify v1.9.0
 	github.com/gdamore/tcell/v3 v3.6.0
 	github.com/landlock-lsm/go-landlock v0.11.2
 	github.com/odvcencio/gotreesitter v0.59.0

@@ -53,12 +53,15 @@ type gitBlameDoc struct {
 	relPath       string
 	head          string
 	saveGen       uint64
+	buffer        *text.Buffer
 	bufferVersion int
+	trackedVer    int
 	loaded        bool
 	loading       bool
 	unavailable   bool
 	fetchSeq      uint64
 	lines         []gitservice.BlameLine
+	tracker       *editor.LineTracker
 }
 
 type explorerGitBadge struct {
@@ -184,6 +187,16 @@ func (a *App) onGitDocumentChanged(d *editor.Document) {
 	if a.gitUX == nil || d == nil || d.Buffer == nil {
 		return
 	}
+	if bst := a.gitUX.blameDocs[d]; bst != nil && bst.tracker != nil && bst.buffer == d.Buffer && bst.trackedVer != d.Buffer.Version {
+		if len(d.Buffer.LastEdits) > 0 && len(d.Buffer.LastRemoved) == len(d.Buffer.LastEdits) && bst.trackedVer == d.Buffer.Version-1 {
+			bst.tracker.ApplyBuffer(d.Buffer)
+			bst.trackedVer = d.Buffer.Version
+		} else {
+			// Non-incremental reload or skipped version: drop stale tracker so we
+			// fall back safely until the next blame refresh.
+			bst.tracker = nil
+		}
+	}
 	st := a.gitUX.gutterDocs[d]
 	if st == nil || !st.baseLoaded || !st.tracked {
 		return
@@ -239,6 +252,7 @@ func (a *App) onGitStatusUpdated(headChanged bool) {
 			a.ensureGitBlame(v.Doc)
 		}
 	}
+	a.syncWatchDirs()
 }
 
 func (a *App) nextGitUXWake(now time.Time) time.Time {
@@ -784,9 +798,12 @@ func (a *App) ensureGitBlame(d *editor.Document) *gitBlameDoc {
 		relPath:       relPath,
 		head:          a.git.Head,
 		saveGen:       saveGen,
+		buffer:        d.Buffer,
 		bufferVersion: d.Buffer.Version,
+		trackedVer:    d.Buffer.Version,
 		loading:       true,
 		fetchSeq:      seq,
+		tracker:       editor.NewLineTracker(d.Buffer.LineCount()),
 	}
 	ux.blameDocs[d] = st
 	root := a.git.Root
@@ -826,16 +843,25 @@ func (a *App) editorInlineBlameText(d *editor.Document, row int, gutterDiff gits
 	if st == nil || !st.loaded || st.unavailable {
 		return ""
 	}
-	if d.Dirty() && d.Buffer.Version != st.bufferVersion {
-		kind := gutterDiff.LineKind(row)
-		if kind == gitservice.GutterAdded || kind == gitservice.GutterModified {
-			return "Uncommitted changes"
+	origRow := row
+	if d.Buffer != nil && (d.Buffer != st.buffer || d.Buffer.Version != st.bufferVersion) {
+		if st.tracker != nil && st.buffer == d.Buffer && st.trackedVer == d.Buffer.Version {
+			mapped, dirty := st.tracker.MapRow(row)
+			if dirty {
+				return "Uncommitted changes"
+			}
+			origRow = mapped
+		} else if d.Dirty() {
+			kind := gutterDiff.LineKind(row)
+			if kind == gitservice.GutterAdded || kind == gitservice.GutterModified {
+				return "Uncommitted changes"
+			}
 		}
 	}
-	if row < 0 || row >= len(st.lines) {
+	if origRow < 0 || origRow >= len(st.lines) {
 		return ""
 	}
-	return gitservice.FormatBlameVirtualText(st.lines[row], time.Now())
+	return gitservice.FormatBlameVirtualText(st.lines[origRow], time.Now())
 }
 
 func (a *App) drawInlineBlame(textLeft, lineEndX, textRight, y int, lineStyle tcell.Style, blame string) {

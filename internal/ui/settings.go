@@ -29,6 +29,10 @@ func (a *App) settings() {
 	if a.cfg.InlineCompletionEnabled() && len(a.inlineCompletionProviders()) > 0 {
 		compSummary += " · Inline"
 	}
+	inlayLabel := "On"
+	if !a.inlayHintsEnabled() {
+		inlayLabel = "Off"
+	}
 	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
@@ -42,6 +46,7 @@ func (a *App) settings() {
 			{Label: "Compact UI", Detail: a.compactUILabel(), Action: a.toggleCompactUI},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
+			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
 		}})
 }
 

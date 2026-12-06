@@ -337,7 +337,7 @@ func (a *App) drawStatus(width, y int) {
 	if text.Width(right, 4) > width-20 {
 		v := a.view()
 		row, col := v.Doc.Buffer.Position(v.Head())
-		right = positionLabel(row, text.Column(v.Doc.Buffer.Line(row), col, a.cfg.TabSize))
+		right = positionLabel(row, text.Column(v.Doc.Buffer.Line(row), col, a.docTabSize(v.Doc)))
 		if summary := selectionStatusSummary(v); summary != "" {
 			right += " · " + summary
 		}

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -132,17 +133,20 @@ func shouldAutoPair(b *text.Buffer, offset int, open byte) bool {
 
 func (a *App) deleteBackspace(word bool) bool {
 	v := a.view()
+	now := time.Now()
 	if word || a.autoPairsEnabled() {
-		return v.Delete(true, word)
+		return v.DeleteCoalesced(true, word, now)
 	}
 	b := v.Doc.Buffer
 	ranges := append([]text.Selection(nil), v.Selections...)
+	opts := text.ApplyOptions{Coalesce: text.CoalesceBackspace, Now: now}
 	for i, sel := range ranges {
 		if !sel.Empty() {
+			opts.Coalesce = text.CoalesceNone
 			continue
 		}
 		p := sel.Head
 		ranges[i] = text.Selection{Anchor: p, Head: b.Prev(p)}
 	}
-	return v.ReplaceRanges(ranges, "")
+	return v.ReplaceRangesWith(ranges, "", opts)
 }

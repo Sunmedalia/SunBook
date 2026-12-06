@@ -279,6 +279,8 @@ type App struct {
 	inlineCompletionPreserving                            bool
 	ghostVirtual                                          [2]ghostVirtualSpan
 	inlineDiagnosticsDisabled                             bool
+	inlayHintsDisabled                                    bool
+	inlayHints                                            map[*editor.Document]*inlayHintDocState
 	hoverFloat                                            *hoverFloatState
 	sigFloat                                              *signatureFloatState
 	sigCancel                                             context.CancelFunc
@@ -315,6 +317,7 @@ type App struct {
 	gitLogHeight                                          int
 	gitLogReading, gitLogLoaded, gitLogExpanded           bool
 	gitLogRefreshed                                       time.Time
+	gitStatusRefreshed                                    time.Time
 	gitChangesRect, gitLogRect, gitLogHeader              rect
 	gitUX                                                 *gitUXState
 	term                                                  *terminal.Session
@@ -397,6 +400,14 @@ type App struct {
 	mouseCaptureSync                      mouseCaptureFileState
 	mouseCaptureSaveFailed                bool
 	mouseCaptureFailedDisk                mouseCaptureFileState
+	configSync                            mouseCaptureFileState
+	pluginSettingsSync                    mouseCaptureFileState
+	configReloadFailedDisk                mouseCaptureFileState
+	watcher                               workspace.Watcher
+	watcherDegraded                       bool
+	watchGitDue                           time.Time
+	watchTreeDue                          time.Time
+	editorConfigCache                     map[string]editorConfigCacheEntry
 	treeRevealPath                        string
 	inPaste                               bool
 	pasteBuf                              strings.Builder
@@ -549,9 +560,15 @@ func (a *App) Run() error {
 		a.startLanguage(d)
 		a.scheduleHighlight(d)
 	}
+	a.initWorkspaceWatcher()
+	defer a.closeWorkspaceWatcher()
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
-	a.nextDisk = time.Now().Add(2 * time.Second)
+	if a.watcherActiveHealthy() {
+		a.nextDisk = time.Now().Add(watcherDiskPollInterval)
+	} else {
+		a.nextDisk = time.Now().Add(2 * time.Second)
+	}
 	a.nextPluginScan = time.Now().Add(30 * time.Second)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
@@ -582,17 +599,25 @@ func (a *App) Run() error {
 		if a.attached && a.clientHandle != nil {
 			clientDisc = a.clientHandle.Disconnected()
 		}
+		watchCh := a.watcherEvents()
 		select {
 		case <-a.ctx.Done():
 			return nil
 		case ev := <-attachCh:
 			a.attachClient(ev)
 		case <-reloadConfigCh:
-			a.syncMouseCaptureFromDisk(true, true)
+			a.reloadConfigFromDisk(true, true)
 		case <-shutdownCh:
 			a.shutdownFromDaemon("SunBook daemon stopped")
 		case <-clientDisc:
 			a.detachClient("disconnect", "", 0, true)
+		case batch, ok := <-watchCh:
+			if !ok {
+				a.watcher = nil
+				a.watcherDegraded = false
+			} else {
+				a.handleWatchBatch(batch)
+			}
 		case <-sigs:
 			if a.daemon != nil {
 				a.shutdownFromDaemon("SunBook daemon stopped")
@@ -670,10 +695,20 @@ func (a *App) Run() error {
 			case *tcell.EventFocus:
 				a.windowFocused = e.Focused
 				a.cancelCompletion()
+				if v := a.view(); v != nil && v.Doc != nil && v.Doc.Buffer != nil {
+					v.Doc.Buffer.BreakUndoGroup()
+				}
 				if e.Focused {
-					a.syncMouseCaptureFromDisk(false, true)
+					a.reloadConfigFromDisk(false, true)
+					if !a.isRemote() {
+						a.invalidateEditorConfigCache()
+						if a.refreshAllDocSettings() {
+							a.invalidate()
+						}
+					}
 					a.requestTerminalColors()
 					a.checkFiles()
+					a.refreshGit()
 				}
 				a.syncTerminalFocus()
 			}
@@ -702,6 +737,7 @@ func (a *App) Run() error {
 }
 func (a *App) Close() {
 	a.shuttingDown.Store(true)
+	a.closeWorkspaceWatcher()
 	a.cancel()
 	if a.plugins != nil {
 		a.plugins.Close()
@@ -735,6 +771,7 @@ func (a *App) Close() {
 	}
 }
 func (a *App) addDocument(d *editor.Document) {
+	a.applyDocSettings(d)
 	a.ensureDocInMasterList(d)
 	a.activate(d)
 	a.scheduleHighlight(d)
@@ -822,12 +859,17 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 		a.previewSearch = previewSearchHit{}
 	}
 	a.startLanguage(d)
+	a.applyDocSettings(d)
+	a.syncWatchDirs()
 	return nil
 }
 func (a *App) changed(d *editor.Document) {
 	a.syncDocumentChange(d, true)
 }
 func (a *App) reloadedDocument(d *editor.Document) {
+	delete(a.diagnostics, lsp.URI(d.Path))
+	delete(a.diagnosticCache, d)
+	a.clearInlayHints(d)
 	a.syncDocumentChange(d, false)
 }
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
@@ -856,8 +898,7 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	if c := a.opened[d]; c != nil {
 		c.SyncBuffer(d.Path, d.Buffer)
 	}
-	delete(a.diagnostics, lsp.URI(d.Path))
-	delete(a.diagnosticCache, d)
+	a.scheduleInlayHints(d, -1, -1, false, true)
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
 	if hl := a.highlight[d]; hl.Version == d.Buffer.Version-1 && len(d.Buffer.LastEdits) > 0 {
@@ -1052,7 +1093,8 @@ func (a *App) save(d *editor.Document, done func()) {
 		a.saveAs(d, done)
 		return
 	}
-	if e := d.Save(false); e == editor.ErrConflict {
+	normalized, edits := planEditorConfigSave(d, d.Settings)
+	if e := d.SaveText(normalized, false); e == editor.ErrConflict {
 		a.choose("File changed on disk", []item{{Label: "Reload disk version (discard buffer)", Action: func() {
 			fresh, err := editor.OpenWith(a.workspace().FileStore(), d.Path)
 			if err != nil {
@@ -1062,13 +1104,15 @@ func (a *App) save(d *editor.Document, done func()) {
 			version := d.Buffer.Version
 			*d = *fresh
 			d.Buffer.Version = version + 1
-			a.changed(d)
+			a.applyDocSettings(d)
+			a.reloadedDocument(d)
 		}}, {Label: "Overwrite disk with editor version", Action: func() { a.saveForce(d, done) }}, {Label: "Cancel"}})
 		return
 	} else if e != nil {
 		a.showError(e)
 		return
 	}
+	a.commitEditorConfigSaveEdits(d, edits)
 	a.saved(d)
 	if done != nil {
 		done()
@@ -1078,10 +1122,12 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 	if a.requireDocumentWritable(d) {
 		return
 	}
-	if e := d.Save(true); e != nil {
+	normalized, edits := planEditorConfigSave(d, d.Settings)
+	if e := d.SaveText(normalized, true); e != nil {
 		a.showError(e)
 		return
 	}
+	a.commitEditorConfigSaveEdits(d, edits)
 	a.saved(d)
 	if done != nil {
 		done()
@@ -1102,12 +1148,18 @@ func (a *App) saved(d *editor.Document) {
 	a.scanTree()
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
+	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
+	if filepath.Base(d.Path) == ".editorconfig" {
+		a.invalidateEditorConfigCache()
+		a.refreshAllDocSettings()
+	}
 	if a.isConfigFilePath(d.Path) {
 		a.mouseCaptureSaveFailed = false
 		a.mouseCaptureFailedDisk = mouseCaptureFileState{}
-		a.syncMouseCaptureFromDisk(true, true)
+		a.reloadConfigFromDisk(true, true)
 		a.notifyConfigChanged()
 	}
+	a.syncWatchDirs()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
 	if a.requireWritable() {
@@ -1141,14 +1193,27 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			}
 			old := d.Path
 			oldExists := d.Exists
+			oldStore := d.Store()
+			oldSettings := d.Settings
+			oldCRLF := d.CRLF
+			oldBOM := d.BOM
 			d.Path = s
 			d.Exists = false
 			d.SetStore(a.workspace().FileStore())
-			if e := d.Save(true); e != nil {
+			a.applyDocSettings(d)
+			normalized, edits := planEditorConfigSave(d, d.Settings)
+			if e := d.SaveText(normalized, true); e != nil {
 				d.Path = old
 				d.Exists = oldExists
+				d.SetStore(oldStore)
+				d.Settings = oldSettings
+				d.CRLF = oldCRLF
+				d.BOM = oldBOM
 				a.showError(e)
 				return
+			}
+			if oldSettings.TabSize != d.Settings.TabSize {
+				a.renderCache().reset()
 			}
 			if c := a.opened[d]; c != nil {
 				c.CloseDocument(old)
@@ -1156,7 +1221,9 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			}
 			delete(a.diagnostics, lsp.URI(old))
 			delete(a.diagnosticCache, d)
+			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
+			a.commitEditorConfigSaveEdits(d, edits)
 			a.scheduleHighlight(d)
 			a.saved(d)
 			if done != nil {
@@ -1231,6 +1298,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		}
 		delete(a.diagnostics, lsp.URI(d.Path))
 		delete(a.diagnosticCache, d)
+		a.clearInlayHints(d)
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
 		delete(a.highlightDue, d)
@@ -1324,7 +1392,7 @@ func (a *App) status() string {
 			mode += " · LSP unavailable"
 		}
 	}
-	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.cfg.TabSize))
+	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))
 	if summary := selectionStatusSummary(v); summary != "" {
 		position += " · " + summary
 	}
@@ -1335,7 +1403,15 @@ func (a *App) status() string {
 	if language == "" {
 		language = "Plain text"
 	}
-	base := fmt.Sprintf("%s   %s · %s   %s", position, mode, eol, language)
+	meta := fmt.Sprintf("%s · %s", mode, eol)
+	if v.Doc.Settings.FromEditorConfig {
+		indentLabel := fmt.Sprintf("Spaces: %d", a.docIndentSize(v.Doc))
+		if !a.docInsertSpaces(v.Doc) {
+			indentLabel = fmt.Sprintf("Tabs: %d", a.docTabSize(v.Doc))
+		}
+		meta = indentLabel + " · " + meta
+	}
+	base := fmt.Sprintf("%s   %s   %s", position, meta, language)
 	if hint := a.inlineCompletionStatusHint(); hint != "" {
 		return hint + "   " + base
 	}

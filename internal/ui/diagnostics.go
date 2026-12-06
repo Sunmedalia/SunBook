@@ -4,11 +4,15 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/text"
 )
+
+const diagnosticMarkNamespace = "lsp.diag"
 
 type diagnosticSpan struct {
 	start, end, first, last int
 	severity                int
+	diag                    lsp.Diagnostic
 }
 type diagnosticRow struct {
 	spans          []diagnosticSpan
@@ -16,10 +20,17 @@ type diagnosticRow struct {
 	markerSeverity int
 }
 type diagnosticCache struct {
-	version int
-	source  []lsp.Diagnostic
-	spans   []diagnosticSpan
-	rows    map[int]diagnosticRow
+	buffer   *text.Buffer
+	version  int
+	source   []lsp.Diagnostic
+	anchored bool
+	spans    []diagnosticSpan
+	rows     map[int]diagnosticRow
+}
+
+type diagMarkPayload struct {
+	diag     lsp.Diagnostic
+	severity int
 }
 
 func normalizeSeverity(s int) int {
@@ -42,25 +53,97 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	}
 	source := a.diagnostics[lsp.URI(d.Path)].Diagnostics
 	c := a.diagnosticCache[d]
-	same := c != nil && c.version == d.Buffer.Version && len(c.source) == len(source)
-	if same && len(source) > 0 {
-		same = &c.source[0] == &source[0]
+	sameSource := c != nil && c.buffer == d.Buffer && len(c.source) == len(source)
+	if sameSource && len(source) > 0 {
+		sameSource = &c.source[0] == &source[0]
 	}
-	if same {
+	if sameSource && c.version == d.Buffer.Version {
 		return c
 	}
-	c = &diagnosticCache{version: d.Buffer.Version, source: source, rows: make(map[int]diagnosticRow)}
+
+	b := d.Buffer
+	// If the same published diagnostic batch is still active on the same buffer
+	// across an edit (version changed), reconstruct spans from MarkSet so
+	// underlines and gutter markers shift smoothly without flickering, and
+	// diagnostics collapsed by deletions stay gone instead of resurrecting.
+	if sameSource && c.anchored && b != nil && len(source) > 0 {
+		marks := b.Marks().All(diagnosticMarkNamespace)
+		next := &diagnosticCache{
+			buffer:   b,
+			version:  b.Version,
+			source:   source,
+			anchored: true,
+			spans:    make([]diagnosticSpan, 0, len(marks)),
+			rows:     make(map[int]diagnosticRow),
+		}
+		for _, m := range marks {
+			payload, ok := m.Data.(diagMarkPayload)
+			if !ok {
+				continue
+			}
+			first, _ := b.Position(m.Start)
+			last, _ := b.Position(m.End)
+			next.spans = append(next.spans, diagnosticSpan{
+				start:    m.Start,
+				end:      m.End,
+				first:    first,
+				last:     last,
+				severity: payload.severity,
+				diag:     payload.diag,
+			})
+		}
+		a.diagnosticCache[d] = next
+		return next
+	}
+
+	// Fresh diagnostic batch (or fresh buffer): compute UTF-16 byte spans once
+	// and anchor them in Buffer.Marks() so future edits track them automatically.
+	next := &diagnosticCache{
+		buffer:   b,
+		version:  b.Version,
+		source:   source,
+		anchored: b != nil && len(source) > 0,
+		spans:    make([]diagnosticSpan, 0, len(source)),
+		rows:     make(map[int]diagnosticRow),
+	}
+	var marks []text.Mark
+	if len(source) > 0 {
+		marks = make([]text.Mark, 0, len(source))
+	}
 	for _, diag := range source {
-		c.spans = append(c.spans, diagnosticSpan{
-			start:    lsp.Offset(d.Buffer, diag.Range.Start),
-			end:      lsp.Offset(d.Buffer, diag.Range.End),
+		start := lsp.Offset(b, diag.Range.Start)
+		end := lsp.Offset(b, diag.Range.End)
+		if end < start {
+			end = start
+		}
+		sev := normalizeSeverity(diag.Severity)
+		next.spans = append(next.spans, diagnosticSpan{
+			start:    start,
+			end:      end,
 			first:    diag.Range.Start.Line,
 			last:     diag.Range.End.Line,
-			severity: normalizeSeverity(diag.Severity),
+			severity: sev,
+			diag:     diag,
+		})
+		marks = append(marks, text.Mark{
+			Namespace:       diagnosticMarkNamespace,
+			Start:           start,
+			End:             end,
+			RightGravity:    false,
+			EndRightGravity: true,
+			DropCollapsed:   true,
+			Data:            diagMarkPayload{diag: diag, severity: sev},
 		})
 	}
-	a.diagnosticCache[d] = c
-	return c
+	if b != nil {
+		if len(marks) > 0 {
+			b.Marks().ReplaceNamespace(diagnosticMarkNamespace, marks)
+		} else if b.Marks().HasMarks() {
+			b.Marks().ClearNamespace(diagnosticMarkNamespace)
+		}
+	}
+	a.diagnosticCache[d] = next
+	return next
 }
 
 func (c *diagnosticCache) row(row int) diagnosticRow {

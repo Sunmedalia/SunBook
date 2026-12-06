@@ -27,6 +27,7 @@ type renderedHighlightView struct {
 	buffer    *text.Buffer
 	version   int
 	top       int
+	topSubRow int
 	height    int
 	wrap      bool
 	wrapWidth int
@@ -222,15 +223,17 @@ func (a *App) onEditorViewportRendered(p *pane, v *editor.View, segs []lineRange
 		buffer:    b,
 		version:   b.Version,
 		top:       v.Top,
+		topSubRow: v.TopSubRow,
 		height:    height,
 		wrap:      wrap,
 		wrapWidth: wrapWidth,
-		tabSize:   a.cfg.TabSize,
+		tabSize:   a.docTabSize(v.Doc),
 		folds:     foldsCopy,
 		segments:  append([]lineRange(nil), segs...),
 		frame:     a.highlightDrawFrame,
 	}
 	a.ensureHighlightViewportRanges(v.Doc, lineSegmentsToByteRanges(b, segs))
+	a.onInlayHintsViewport(v.Doc, segs)
 }
 
 // paneVisibleLineSegments returns the rendered logical-line segments for pane p
@@ -252,20 +255,34 @@ func (a *App) paneVisibleLineSegments(p *pane, v *editor.View, b *text.Buffer) (
 	if useDisplayMap {
 		wrapWidth = a.paneHighlightWrapWidth(p, v)
 	}
+	tabSize := a.docTabSize(v.Doc)
 	if rec, ok := a.highlightViews[v]; ok &&
 		rec.doc == v.Doc &&
 		rec.buffer == b &&
 		rec.version == b.Version &&
 		rec.top == v.Top &&
+		rec.topSubRow == v.TopSubRow &&
 		rec.height == height &&
 		rec.wrap == wrap &&
 		(!useDisplayMap || rec.wrapWidth == wrapWidth) &&
-		rec.tabSize == a.cfg.TabSize &&
+		rec.tabSize == tabSize &&
 		slices.Equal(rec.folds, v.Folds.Folds) {
 		return rec.segments, height
 	}
 	if useDisplayMap {
-		rows := editor.BuildVisibleRows(b, v.Top, height, wrapWidth, a.cfg.TabSize, wrap, &v.Folds)
+		rows := editor.BuildVisibleRowsInto(nil, editor.ViewportRequest{
+			Buffer:     b,
+			TopLogical: v.Top,
+			TopSubRow:  v.TopSubRow,
+			Height:     height,
+			Config: editor.DisplayConfig{
+				WrapWidth: wrapWidth,
+				TabSize:   tabSize,
+				Wrap:      wrap,
+				Folds:     &v.Folds,
+				Inlays:    a.inlayProviderForDoc(v.Doc),
+			},
+		})
 		return displayRowsLineSegments(rows), height
 	}
 	lastRow := min(v.Top+height, b.LineCount()) - 1

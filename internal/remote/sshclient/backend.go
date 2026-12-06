@@ -1021,3 +1021,8 @@ func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, 
 	out.WriteString(res.Value)
 	return out.String(), nil
 }
+
+func (r *RemoteBackend) NewWatcher() (workspace.Watcher, error) {
+	// Remote workspaces continue using adaptive remote polling until remote fs.watch is added.
+	return nil, nil
+}

@@ -5,11 +5,33 @@ package text
 import (
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 )
+
+// DefaultUndoMergeWindow bounds how far apart two contiguous typing or deletion
+// edits may be and still coalesce into a single undo step.
+const DefaultUndoMergeWindow = 500 * time.Millisecond
+
+// EditCoalesce classifies an edit for undo-transaction coalescing.
+type EditCoalesce uint8
+
+const (
+	CoalesceNone EditCoalesce = iota
+	CoalesceInsert
+	CoalesceBackspace
+	CoalesceDelete
+)
+
+// ApplyOptions configures transaction coalescing for Buffer.ApplyWith.
+type ApplyOptions struct {
+	Coalesce    EditCoalesce
+	Now         time.Time
+	MergeWindow time.Duration
+}
 
 type Selection struct{ Anchor, Head int }
 
@@ -27,6 +49,8 @@ type Edit struct {
 type transaction struct {
 	Before, After     []Selection
 	Forward, Backward []Edit
+	coalesce          EditCoalesce
+	at                time.Time
 }
 
 type Buffer struct {
@@ -42,11 +66,28 @@ type Buffer struct {
 	valid             bool
 	history           []transaction
 	index             int
+	undoGroupBroken   bool
+	marks             *MarkSet
 	Version           int
 	LastEdits         []Edit
 	// LastRemoved[i] is the text LastEdits[i] replaced, so listeners such as
 	// incremental LSP sync can describe a change without the previous snapshot.
 	LastRemoved []string
+}
+
+// Marks returns b's buffer-anchored mark set, allocating it lazily on first use.
+// Marks are updated automatically on every Apply, ApplyWith, Undo, and Redo.
+func (b *Buffer) Marks() *MarkSet {
+	if b.marks == nil {
+		b.marks = &MarkSet{}
+	}
+	return b.marks
+}
+
+// BreakUndoGroup prevents the next edit from coalescing into the previous undo
+// transaction (for example after cursor movement, save, or focus change).
+func (b *Buffer) BreakUndoGroup() {
+	b.undoGroupBroken = true
 }
 
 func New(s string) *Buffer {
@@ -431,8 +472,16 @@ func (b *Buffer) applyBatch(edits []Edit) {
 }
 
 // Apply validates non-overlapping edits against the original document and commits
-// all of them as a single undo transaction. Callers pass the resulting selections.
+// all of them as a single standalone undo transaction. Callers pass the resulting selections.
 func (b *Buffer) Apply(edits []Edit, before, after []Selection) bool {
+	return b.ApplyWith(edits, before, after, ApplyOptions{})
+}
+
+// ApplyWith validates non-overlapping edits against the original document and
+// commits them, optionally coalescing contiguous typing or deletion edits into
+// the active undo transaction according to opts. Regardless of coalescing,
+// Version always increments and LastEdits/LastRemoved describe only this edit.
+func (b *Buffer) ApplyWith(edits []Edit, before, after []Selection, opts ApplyOptions) bool {
 	if len(edits) == 0 {
 		return false
 	}
@@ -446,22 +495,42 @@ func (b *Buffer) Apply(edits []Edit, before, after []Selection) bool {
 			return false
 		}
 	}
-	t := transaction{
-		Before:   append([]Selection(nil), before...),
-		After:    append([]Selection(nil), after...),
-		Forward:  edits,
-		Backward: make([]Edit, len(edits)),
-	}
+	curBackward := make([]Edit, len(edits))
 	delta := 0
 	for i, e := range edits {
 		edits[i].Text = strings.Clone(e.Text)
-		t.Backward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: b.Slice(e.Start, e.End)}
+		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: b.Slice(e.Start, e.End)}
 		delta += len(e.Text) - (e.End - e.Start)
 	}
 	b.applyBatch(edits)
 	b.Version++
 	b.LastEdits = edits
-	b.LastRemoved = removedTexts(t.Backward)
+	b.LastRemoved = removedTexts(curBackward)
+	if b.marks != nil && b.marks.HasMarks() {
+		b.marks.ApplyEdits(edits)
+	}
+
+	coalesce := opts.Coalesce
+	if coalesce != CoalesceNone && !isCoalesceableTransaction(coalesce, edits, curBackward) {
+		coalesce = CoalesceNone
+	}
+	if coalesce != CoalesceNone && !b.undoGroupBroken && b.index > 0 && b.index == len(b.history) {
+		if merged, ok := tryCoalesceTransaction(b.history[b.index-1], coalesce, edits, curBackward, before, after, opts); ok {
+			b.history[b.index-1] = merged
+			b.historyGeneration++
+			b.undoGroupBroken = false
+			return true
+		}
+	}
+
+	t := transaction{
+		Before:   append([]Selection(nil), before...),
+		After:    append([]Selection(nil), after...),
+		Forward:  edits,
+		Backward: curBackward,
+		coalesce: coalesce,
+		at:       opts.Now,
+	}
 	clear(b.history[b.index:])
 	b.history = append(b.history[:b.index], t)
 	b.historyGeneration++
@@ -470,7 +539,200 @@ func (b *Buffer) Apply(edits []Edit, before, after []Selection) bool {
 		b.history = b.history[1:]
 	}
 	b.index = len(b.history)
+	b.undoGroupBroken = coalesce == CoalesceNone
 	return true
+}
+
+func isCoalesceableTransaction(kind EditCoalesce, edits, backward []Edit) bool {
+	if len(edits) == 0 {
+		return false
+	}
+	switch kind {
+	case CoalesceInsert:
+		for _, e := range edits {
+			if len(e.Text) == 0 || strings.ContainsRune(e.Text, '\n') {
+				return false
+			}
+		}
+		return true
+	case CoalesceBackspace, CoalesceDelete:
+		for i, e := range edits {
+			if e.Text != "" || e.Start >= e.End || strings.ContainsRune(backward[i].Text, '\n') {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func endsWithSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(r)
+}
+
+func startsWithSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsSpace(r)
+}
+
+func tryCoalesceTransaction(prev transaction, kind EditCoalesce, edits, curBackward []Edit, before, after []Selection, opts ApplyOptions) (transaction, bool) {
+	if prev.coalesce != kind || len(prev.Forward) != len(edits) || len(prev.Backward) != len(edits) {
+		return transaction{}, false
+	}
+	if len(prev.After) != len(edits) || len(before) != len(edits) || len(after) != len(edits) {
+		return transaction{}, false
+	}
+	window := opts.MergeWindow
+	if window <= 0 {
+		window = DefaultUndoMergeWindow
+	}
+	if !opts.Now.IsZero() && !prev.at.IsZero() {
+		gap := opts.Now.Sub(prev.at)
+		if gap < 0 || gap > window {
+			return transaction{}, false
+		}
+	} else if opts.Now.IsZero() != prev.at.IsZero() {
+		return transaction{}, false
+	}
+
+	k := len(edits)
+	switch kind {
+	case CoalesceInsert:
+		// Split undo group when starting a new word after whitespace.
+		if endsWithSpace(prev.Forward[0].Text) && !startsWithSpace(edits[0].Text) {
+			return transaction{}, false
+		}
+		for i := range k {
+			if edits[i].Start != edits[i].End || len(edits[i].Text) == 0 {
+				return transaction{}, false
+			}
+			if !prev.After[i].Empty() || !before[i].Empty() || !after[i].Empty() {
+				return transaction{}, false
+			}
+			if edits[i].Start != prev.Backward[i].End || before[i].Head != edits[i].Start {
+				return transaction{}, false
+			}
+		}
+		mergedForward := make([]Edit, k)
+		mergedBackward := make([]Edit, k)
+		delta := 0
+		for i := range k {
+			f := prev.Forward[i]
+			f.Text = f.Text + edits[i].Text
+			mergedForward[i] = f
+			mergedBackward[i] = Edit{
+				Start: f.Start + delta,
+				End:   f.Start + delta + len(f.Text),
+				Text:  prev.Backward[i].Text,
+			}
+			delta += len(f.Text) - (f.End - f.Start)
+		}
+		return transaction{
+			Before:   prev.Before,
+			After:    append([]Selection(nil), after...),
+			Forward:  mergedForward,
+			Backward: mergedBackward,
+			coalesce: kind,
+			at:       opts.Now,
+		}, true
+
+	case CoalesceBackspace:
+		if startsWithSpace(prev.Backward[0].Text) && !endsWithSpace(curBackward[0].Text) {
+			return transaction{}, false
+		}
+		for i := range k {
+			if prev.Forward[i].Text != "" || edits[i].Text != "" || edits[i].Start >= edits[i].End {
+				return transaction{}, false
+			}
+			if !prev.After[i].Empty() || !before[i].Empty() || !after[i].Empty() {
+				return transaction{}, false
+			}
+			if edits[i].End != prev.Backward[i].Start || before[i].Head != edits[i].End {
+				return transaction{}, false
+			}
+		}
+		mergedForward := make([]Edit, k)
+		for i := range k {
+			delLen := edits[i].End - edits[i].Start
+			start := prev.Forward[i].Start - delLen
+			if start < 0 || (i > 0 && mergedForward[i-1].End >= start) {
+				return transaction{}, false
+			}
+			mergedForward[i] = Edit{Start: start, End: prev.Forward[i].End, Text: ""}
+		}
+		mergedBackward := make([]Edit, k)
+		delta := 0
+		for i := range k {
+			f := mergedForward[i]
+			mergedBackward[i] = Edit{
+				Start: f.Start + delta,
+				End:   f.Start + delta,
+				Text:  curBackward[i].Text + prev.Backward[i].Text,
+			}
+			delta -= f.End - f.Start
+		}
+		return transaction{
+			Before:   prev.Before,
+			After:    append([]Selection(nil), after...),
+			Forward:  mergedForward,
+			Backward: mergedBackward,
+			coalesce: kind,
+			at:       opts.Now,
+		}, true
+
+	case CoalesceDelete:
+		if endsWithSpace(prev.Backward[0].Text) && !startsWithSpace(curBackward[0].Text) {
+			return transaction{}, false
+		}
+		for i := range k {
+			if prev.Forward[i].Text != "" || edits[i].Text != "" || edits[i].Start >= edits[i].End {
+				return transaction{}, false
+			}
+			if !prev.After[i].Empty() || !before[i].Empty() || !after[i].Empty() {
+				return transaction{}, false
+			}
+			if edits[i].Start != prev.Backward[i].Start || before[i].Head != edits[i].Start {
+				return transaction{}, false
+			}
+		}
+		mergedForward := make([]Edit, k)
+		for i := range k {
+			delLen := edits[i].End - edits[i].Start
+			end := prev.Forward[i].End + delLen
+			if i+1 < k && end >= prev.Forward[i+1].Start {
+				return transaction{}, false
+			}
+			mergedForward[i] = Edit{Start: prev.Forward[i].Start, End: end, Text: ""}
+		}
+		mergedBackward := make([]Edit, k)
+		delta := 0
+		for i := range k {
+			f := mergedForward[i]
+			mergedBackward[i] = Edit{
+				Start: f.Start + delta,
+				End:   f.Start + delta,
+				Text:  prev.Backward[i].Text + curBackward[i].Text,
+			}
+			delta -= f.End - f.Start
+		}
+		return transaction{
+			Before:   prev.Before,
+			After:    append([]Selection(nil), after...),
+			Forward:  mergedForward,
+			Backward: mergedBackward,
+			coalesce: kind,
+			at:       opts.Now,
+		}, true
+	}
+	return transaction{}, false
 }
 
 // A transaction's inverse edits hold exactly the text its edits removed.
@@ -493,6 +755,10 @@ func (b *Buffer) Undo() ([]Selection, bool) {
 	b.LastRemoved = removedTexts(t.Forward)
 	b.applyBatch(t.Backward)
 	b.Version++
+	b.undoGroupBroken = true
+	if b.marks != nil && b.marks.HasMarks() {
+		b.marks.ApplyEdits(t.Backward)
+	}
 	return append([]Selection(nil), t.Before...), true
 }
 func (b *Buffer) Redo() ([]Selection, bool) {
@@ -505,6 +771,10 @@ func (b *Buffer) Redo() ([]Selection, bool) {
 	b.applyBatch(t.Forward)
 	b.Version++
 	b.index++
+	b.undoGroupBroken = true
+	if b.marks != nil && b.marks.HasMarks() {
+		b.marks.ApplyEdits(t.Forward)
+	}
 	return append([]Selection(nil), t.After...), true
 }
 
