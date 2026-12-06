@@ -98,7 +98,7 @@ def main():
             os.write(master, b"\r")
             wait(lambda: shown("Configure…") and shown("Enable plugin"), "plugin details")
             os.write(master, b"\x1b[B\r")  # Move past Configure… to Enable plugin…
-            wait(lambda: shown("No document access"), "zero-permission review")
+            wait(lambda: shown("system.metrics"), "system.metrics permission review")
             os.write(master, b"\r")
             wait(lambda: shown("ready"), "plugin ready")
 
@@ -122,7 +122,7 @@ def main():
             click(cols - 10, 10)
             time.sleep(0.1)
             os.write(master, b"\x1b[F")  # End key
-            wait(lambda: shown("Mount") and shown("Thresholds:"), "scrolled dashboard to Disks table")
+            wait(lambda: (shown("Mount") or shown("(free ")) and shown("Thresholds:"), "scrolled dashboard to Disks table")
 
             # Press 'a' to refresh dashboard, then refocus the split and press 'Esc' to close cleanly.
             os.write(master, b"a")

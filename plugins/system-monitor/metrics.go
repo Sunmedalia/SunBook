@@ -65,6 +65,9 @@ type diskSnapshot struct {
 type systemSnapshot struct {
 	Timestamp string
 	Platform  string
+	Hostname  string
+	Target    string
+	Remote    bool
 	CPU       cpuSnapshot
 	Memory    memSnapshot
 	Disks     []diskSnapshot

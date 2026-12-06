@@ -5,16 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
+	"sunbook/internal/workspace"
 )
 
 type resolvedLanguage struct {
@@ -75,7 +78,7 @@ func (a *App) activePluginLanguageServers() []pluginLSPEntry {
 		if !m.Allows(plugin.LSPServer) || !m.HasLanguageServers() {
 			continue
 		}
-		userSettings := a.cfg.PluginSettings[m.ID]
+		userSettings := a.effectivePluginSettings(m.ID)
 		for _, ls := range m.LanguageServers {
 			entry := pluginLSPEntry{
 				PluginID:   m.ID,
@@ -509,7 +512,7 @@ func (a *App) pluginLanguageServerLogSection(s plugin.Status) string {
 	for _, ls := range m.LanguageServers {
 		key := pluginLSPServerKey(m.ID, ls.ID)
 		st, detail, _ := a.languageServerStateText(key)
-		resolved, err := ls.Resolve(s.Entry.Directory, a.cfg.PluginSettings[m.ID], m)
+		resolved, err := ls.Resolve(s.Entry.Directory, a.effectivePluginSettings(m.ID), m)
 		cmdLine := ls.Command
 		if err == nil {
 			cmdLine = resolved.Command
@@ -541,24 +544,27 @@ func (a *App) pluginLanguageServerLogSection(s plugin.Status) string {
 	return b.String()
 }
 
-func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
+type remoteLookPathResult struct {
+	Path        string
+	Err         error
+	Pending     bool
+	Unsupported bool
+}
+
+func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool, authority string, remoteLookups map[string]remoteLookPathResult) string {
 	m := entry.Manifest
-	if !m.HasLanguageServers() {
-		a.notify(m.Name + " declares no language servers")
-		return
-	}
-	isRemote := a.workspace().Target().IsRemote
 	conflicts := a.pluginLanguageServerConflicts()[m.ID]
+	effective := a.effectivePluginSettings(m.ID)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plugin: %s v%s\n", m.Name, m.Version)
 	if isRemote {
-		fmt.Fprintf(&b, "Target: Remote-SSH (%s)\n\n", a.workspace().Target().Authority())
+		fmt.Fprintf(&b, "Target: Remote-SSH (%s)\n\n", authority)
 	} else {
 		b.WriteString("Target: Local workspace\n\n")
 	}
 	for _, ls := range m.LanguageServers {
 		key := pluginLSPServerKey(m.ID, ls.ID)
-		resolved, err := ls.Resolve(entry.Directory, a.cfg.PluginSettings[m.ID], m)
+		resolved, err := ls.Resolve(entry.Directory, effective, m)
 		fmt.Fprintf(&b, "Server: %s (%s)\n", ls.ID, formatLSPTargetPatterns(ls))
 		if err != nil {
 			fmt.Fprintf(&b, "  Config error: %v\n\n", err)
@@ -573,6 +579,17 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 		if isRemote {
 			if resolved.IsPluginRelativeCmd {
 				b.WriteString("  Binary:  UNSUPPORTED on Remote-SSH (configure a remote binary path)\n")
+			} else if res, ok := remoteLookups[ls.ID]; ok {
+				switch {
+				case res.Pending:
+					b.WriteString("  Binary:  Checking on remote host…\n")
+				case res.Unsupported:
+					b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
+				case res.Err == nil:
+					fmt.Fprintf(&b, "  Binary:  OK (%s)\n", res.Path)
+				default:
+					fmt.Fprintf(&b, "  Binary:  MISSING (%v)\n", res.Err)
+				}
 			} else {
 				b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
 			}
@@ -599,5 +616,65 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 			b.WriteString("  - " + c + "\n")
 		}
 	}
-	a.showText(m.Name+" · Language Server Check", strings.TrimRight(b.String(), "\n"))
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
+	m := entry.Manifest
+	if !m.HasLanguageServers() {
+		a.notify(m.Name + " declares no language servers")
+		return
+	}
+	ws := a.workspace()
+	target := ws.Target()
+	isRemote := target.IsRemote
+	authority := target.Authority()
+	if !isRemote {
+		a.showText(m.Name+" · Language Server Check", a.formatPluginLanguageServerCheck(entry, false, "", nil))
+		return
+	}
+
+	effective := a.effectivePluginSettings(m.ID)
+	pendingLookups := make(map[string]remoteLookPathResult)
+	type probeTarget struct {
+		serverID string
+		command  string
+	}
+	var toProbe []probeTarget
+	for _, ls := range m.LanguageServers {
+		resolved, err := ls.Resolve(entry.Directory, effective, m)
+		if err != nil || resolved.IsPluginRelativeCmd || strings.TrimSpace(resolved.Command) == "" {
+			continue
+		}
+		pendingLookups[ls.ID] = remoteLookPathResult{Pending: true}
+		toProbe = append(toProbe, probeTarget{serverID: ls.ID, command: resolved.Command})
+	}
+
+	a.showText(m.Name+" · Language Server Check", a.formatPluginLanguageServerCheck(entry, true, authority, pendingLookups))
+	if len(toProbe) == 0 {
+		return
+	}
+	dlg := a.modal
+	wsGen := a.workspaceGen
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		defer cancel()
+		results := make(map[string]remoteLookPathResult, len(toProbe))
+		for _, pt := range toProbe {
+			found, err := ws.LookPath(ctx, pt.command)
+			if errors.Is(err, workspace.ErrUnsupported) {
+				results[pt.serverID] = remoteLookPathResult{Unsupported: true}
+			} else {
+				results[pt.serverID] = remoteLookPathResult{Path: found, Err: err}
+			}
+		}
+		a.post(func() {
+			if a.modal != dlg || a.workspaceGen != wsGen {
+				return
+			}
+			body := a.formatPluginLanguageServerCheck(entry, true, authority, results)
+			dlg.Body = strings.Split(body, "\n")
+			a.invalidate()
+		})
+	}()
 }

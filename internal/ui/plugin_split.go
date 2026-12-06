@@ -81,7 +81,7 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 	out.polling = true
 	time.AfterFunc(250*time.Millisecond, func() {
 		a.post(func() {
-			if a.markdownPreview != p || p.Outcome != out {
+			if a.markdownPreview != p || p.Outcome != out || out.workspaceGen != a.workspaceGen {
 				out.polling = false
 				return
 			}
@@ -95,11 +95,27 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 				return
 			}
 			invocation := *out.invocation
+			ws := a.workspace()
+			wsGen := a.workspaceGen
+			wsCtx := a.workspaceContextForPlugin()
+			var manifest plugin.Manifest
+			for _, s := range a.pluginStatuses {
+				if s.Entry.Manifest.ID == out.id {
+					manifest = s.Entry.Manifest
+					break
+				}
+			}
 			go func() {
+				if manifest.Allows(plugin.SystemMetrics) {
+					hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, manifest, invocation.Settings, false)
+					invocation.Workspace = wsCtx
+					invocation.HostMetrics = hm
+					invocation.HostMetricsError = hmErr
+				}
 				result, err := a.plugins.Invoke(a.ctx, out.id, invocation)
 				a.post(func() {
 					out.polling = false
-					if a.markdownPreview != p || p.Outcome != out {
+					if a.markdownPreview != p || p.Outcome != out || a.workspaceGen != wsGen {
 						return
 					}
 					if err != nil {

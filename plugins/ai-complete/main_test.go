@@ -365,3 +365,58 @@ func TestAICompleteFIMCacheManualBypassAndCancellation(t *testing.T) {
 		t.Fatalf("unexpected test-connection result: %+v", res)
 	}
 }
+
+func TestUseSSHNetworkSettingAndProxyTransport(t *testing.T) {
+	// Invalid use-ssh-network value rejected.
+	if _, err := parseSettings(&sunbookplugin.CallContext{
+		Settings: map[string]any{"use-ssh-network": "maybe"},
+	}); err == nil {
+		t.Fatal("expected invalid use-ssh-network value to fail")
+	}
+
+	// Enabled on Remote-SSH without proxy must return clear error instead of dialing local loopback.
+	if _, err := parseSettings(&sunbookplugin.CallContext{
+		Settings:  map[string]any{"use-ssh-network": "yes"},
+		Workspace: &sunbookplugin.WorkspaceContext{IsRemote: true, Host: "dev@box"},
+	}); err == nil || !strings.Contains(err.Error(), "network proxy") {
+		t.Fatalf("expected missing proxy error on Remote-SSH, got %v", err)
+	}
+
+	// Enabled on local workspace stays direct (NetworkProxy empty).
+	cfgLocal, err := parseSettings(&sunbookplugin.CallContext{
+		Settings:  map[string]any{"use-ssh-network": "yes"},
+		Workspace: &sunbookplugin.WorkspaceContext{IsRemote: false},
+	})
+	if err != nil || cfgLocal.NetworkProxy != "" {
+		t.Fatalf("unexpected local config: %+v err=%v", cfgLocal, err)
+	}
+
+	// Enabled with loopback proxy URL configures transport Proxy cleanly.
+	proxyRaw := "http://sunbook:secret-tok@127.0.0.1:45678"
+	cfgRemote, err := parseSettings(&sunbookplugin.CallContext{
+		Settings:     map[string]any{"use-ssh-network": "yes"},
+		Workspace:    &sunbookplugin.WorkspaceContext{IsRemote: true, Host: "dev@box"},
+		NetworkProxy: proxyRaw,
+	})
+	if err != nil || cfgRemote.NetworkProxy != proxyRaw {
+		t.Fatalf("unexpected remote proxy config: %+v err=%v", cfgRemote, err)
+	}
+	tr, err := transportForConfig(cfgRemote)
+	if err != nil {
+		t.Fatalf("transportForConfig failed: %v", err)
+	}
+	httpTr, ok := tr.(*http.Transport)
+	if !ok || httpTr.Proxy == nil {
+		t.Fatalf("expected *http.Transport with Proxy configured, got %T", tr)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:11434/v1/completions", nil)
+	gotProxy, err := httpTr.Proxy(req)
+	if err != nil || gotProxy == nil || gotProxy.String() != proxyRaw {
+		t.Fatalf("transport proxy = (%v, %v), want %q", gotProxy, err, proxyRaw)
+	}
+
+	// Non-loopback proxy URL must be rejected.
+	if _, err := transportForConfig(completeConfig{NetworkProxy: "http://evil.example.com:8080"}); err == nil {
+		t.Fatal("expected non-loopback proxy URL to be rejected")
+	}
+}

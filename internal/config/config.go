@@ -141,36 +141,37 @@ type Theme struct {
 	Syntax     string `json:"syntax,omitempty"`
 }
 type Config struct {
-	PluginUseGHProxy           bool                         `json:"pluginUseGHProxy,omitempty"`
-	PluginCatalogURL           string                       `json:"pluginCatalogURL,omitempty"`
-	Plugins                    map[string]plugin.Preference `json:"plugins,omitempty"`
-	PluginSettings             map[string]map[string]any    `json:"-"`
-	FilePath                   string                       `json:"-"`
-	ActivityIcons              string                       `json:"activityIcons"`
-	FileIcons                  string                       `json:"fileIcons"`
-	FontDisplay                string                       `json:"fontDisplay,omitempty"`
-	WordWrap                   string                       `json:"wordWrap,omitempty"`
-	AutoPairs                  bool                         `json:"autoPairs"`
-	RestoreSession             bool                         `json:"restoreSession"`
-	MouseCapture               bool                         `json:"mouseCapture"`
-	CompactUI                  bool                         `json:"compactUI"`
-	CompletionAutoTrigger      *bool                        `json:"completionAutoTrigger,omitempty"`
-	CompletionLocalFallback    *bool                        `json:"completionLocalFallback,omitempty"`
-	InlineCompletion           *bool                        `json:"inlineCompletion,omitempty"`
-	InlineCompletionDebounceMs int                          `json:"inlineCompletionDebounceMs,omitempty"`
-	InlineCompletionExclude    []string                     `json:"inlineCompletionExclude,omitempty"`
-	InlineCompletionPlugin     string                       `json:"inlineCompletionPlugin,omitempty"`
-	TrustedFolders             []string                     `json:"trustedFolders,omitempty"`
-	TabSize                    int                          `json:"tabSize"`
-	InsertSpaces               bool                         `json:"insertSpaces"`
-	Shell                      string                       `json:"shell"`
-	ShellArgs                  []string                     `json:"shellArgs,omitempty"`
-	TerminalScrollback         int                          `json:"terminalScrollback,omitempty"`
-	PythonPath                 string                       `json:"pythonPath"`
-	Theme                      Theme                        `json:"theme"`
-	Keybindings                map[string]string            `json:"keybindings"`
-	Servers                    map[string]Server            `json:"servers"`
-	SSH                        SSHConfig                    `json:"ssh,omitempty"`
+	PluginUseGHProxy           bool                                 `json:"pluginUseGHProxy,omitempty"`
+	PluginCatalogURL           string                               `json:"pluginCatalogURL,omitempty"`
+	Plugins                    map[string]plugin.Preference         `json:"plugins,omitempty"`
+	PluginSettings             map[string]map[string]any            `json:"-"`
+	HostPluginSettings         map[string]map[string]map[string]any `json:"-"`
+	FilePath                   string                               `json:"-"`
+	ActivityIcons              string                               `json:"activityIcons"`
+	FileIcons                  string                               `json:"fileIcons"`
+	FontDisplay                string                               `json:"fontDisplay,omitempty"`
+	WordWrap                   string                               `json:"wordWrap,omitempty"`
+	AutoPairs                  bool                                 `json:"autoPairs"`
+	RestoreSession             bool                                 `json:"restoreSession"`
+	MouseCapture               bool                                 `json:"mouseCapture"`
+	CompactUI                  bool                                 `json:"compactUI"`
+	CompletionAutoTrigger      *bool                                `json:"completionAutoTrigger,omitempty"`
+	CompletionLocalFallback    *bool                                `json:"completionLocalFallback,omitempty"`
+	InlineCompletion           *bool                                `json:"inlineCompletion,omitempty"`
+	InlineCompletionDebounceMs int                                  `json:"inlineCompletionDebounceMs,omitempty"`
+	InlineCompletionExclude    []string                             `json:"inlineCompletionExclude,omitempty"`
+	InlineCompletionPlugin     string                               `json:"inlineCompletionPlugin,omitempty"`
+	TrustedFolders             []string                             `json:"trustedFolders,omitempty"`
+	TabSize                    int                                  `json:"tabSize"`
+	InsertSpaces               bool                                 `json:"insertSpaces"`
+	Shell                      string                               `json:"shell"`
+	ShellArgs                  []string                             `json:"shellArgs,omitempty"`
+	TerminalScrollback         int                                  `json:"terminalScrollback,omitempty"`
+	PythonPath                 string                               `json:"pythonPath"`
+	Theme                      Theme                                `json:"theme"`
+	Keybindings                map[string]string                    `json:"keybindings"`
+	Servers                    map[string]Server                    `json:"servers"`
+	SSH                        SSHConfig                            `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -192,11 +193,12 @@ func Path() string {
 func Load(path string) (Config, error) {
 	c := Default()
 	c.FilePath, _ = filepath.Abs(path)
-	values, err := LoadPluginSettings(c.FilePath)
+	values, hostValues, err := LoadAllPluginSettings(c.FilePath)
 	if err != nil {
 		return c, err
 	}
 	c.PluginSettings = values
+	c.HostPluginSettings = hostValues
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return c, nil

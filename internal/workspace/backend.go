@@ -13,6 +13,7 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/search"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 )
 
@@ -204,4 +205,9 @@ type Backend interface {
 
 	// Dependency & Environment Check
 	Doctor(ctx context.Context, cfg config.Config) (string, error)
+
+	// Host System Metrics, Binary Probing & Optional Remote Network Proxy
+	SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error)
+	LookPath(ctx context.Context, command string) (string, error)
+	RemoteProxyURL(ctx context.Context) (string, error)
 }

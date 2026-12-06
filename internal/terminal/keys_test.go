@@ -527,9 +527,9 @@ func (b *queryReplyBackend) Close() error {
 	}
 	return nil
 }
-func (b *queryReplyBackend) Resize(w, h int) error             { return nil }
-func (b *queryReplyBackend) Wait() error                       { <-b.done; return nil }
-func (b *queryReplyBackend) Inspect(string) (Inspection, bool) { return Inspection{}, false }
+func (b *queryReplyBackend) Resize(w, h int) error                     { return nil }
+func (b *queryReplyBackend) Wait() error                               { <-b.done; return nil }
+func (b *queryReplyBackend) Inspect(string, string) (Inspection, bool) { return Inspection{}, false }
 
 func TestSessionModifyOtherKeysQueryRepliesWithActiveLevel(t *testing.T) {
 	b := &queryReplyBackend{

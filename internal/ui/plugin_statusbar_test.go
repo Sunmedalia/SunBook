@@ -1,19 +1,23 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func statusBarRowText(a *App) string {
@@ -44,7 +48,7 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 	a.screen.Sync()
 
 	status := a.pluginStatuses[0]
-	if status.State != plugin.Disabled || len(status.Entry.Manifest.Permissions) != 0 {
+	if status.State != plugin.Disabled || !status.Entry.Manifest.Allows(plugin.SystemMetrics) {
 		t.Fatalf("unexpected initial system-monitor state/permissions: %+v", status)
 	}
 
@@ -368,4 +372,134 @@ func TestLiveDashboardStaleSettingsDoNotOverwriteStatusBar(t *testing.T) {
 		t.Fatalf("stale settingsGen unexpectedly updated status bar: %q", a.pluginStatusBars[key].Text)
 	}
 	a.closePluginSplit()
+}
+
+type mockRemoteMetricsBackend struct {
+	*workspace.LocalBackend
+	target workspace.Target
+
+	mu        sync.Mutex
+	snap      sysmetrics.Snapshot
+	err       error
+	calls     int
+	lastPaths []string
+}
+
+func (m *mockRemoteMetricsBackend) Target() workspace.Target { return m.target }
+
+func (m *mockRemoteMetricsBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	m.lastPaths = append([]string(nil), diskPaths...)
+	if m.err != nil {
+		return sysmetrics.Snapshot{}, m.err
+	}
+	return m.snap, nil
+}
+
+func TestSystemMonitorRemoteSSHMetricsLiveDashboardAndNoFallback(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	status := a.pluginStatuses[0]
+	a.setPluginEnabled(status, true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	cpu77 := 77.0
+	mem81 := 81.0
+	disk64 := 64.0
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			User:        "dev",
+			Host:        "prod-gpu",
+			DisplayHost: "dev@prod-gpu",
+			OS:          "linux",
+			Arch:        "amd64",
+		},
+		snap: sysmetrics.Snapshot{
+			Timestamp: "2026-12-06 18:30:00",
+			Platform:  "linux/amd64",
+			Hostname:  "prod-gpu",
+			Target:    "dev@prod-gpu",
+			Remote:    true,
+			CPU:       sysmetrics.CPUSnapshot{Percent: &cpu77, LogicalCores: 32},
+			Memory:    sysmetrics.MemSnapshot{TotalBytes: 64 << 30, UsedBytes: 52 << 30, AvailableBytes: 12 << 30, Percent: &mem81},
+			Disks:     []sysmetrics.DiskSnapshot{{Path: "/data", TotalBytes: 1000 << 30, UsedBytes: 640 << 30, AvailableBytes: 360 << 30, Percent: &disk64}},
+		},
+	}
+	a.ws = remoteWS
+	a.bumpWorkspaceGeneration()
+
+	// Configure a per-SSH-host disk-paths setting and verify host receives it.
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "disk-paths", "/data"); err != nil {
+		t.Fatal(err)
+	}
+	key := pluginStatusBarKey{PluginID: "system-monitor", ItemID: "usage"}
+	a.runScheduled(time.Now().Add(time.Second))
+	waitPluginUI(t, a, func() bool {
+		st := a.pluginStatusBars[key]
+		return st != nil && st.HasValue && st.Text == "CPU 77% · MEM 81% · DISK 64%"
+	})
+	if st := a.pluginStatusBars[key]; !strings.Contains(st.Tooltip, "[SSH: dev@prod-gpu]") {
+		t.Fatalf("expected SSH target in status bar tooltip, got %q", st.Tooltip)
+	}
+	remoteWS.mu.Lock()
+	gotPaths := append([]string(nil), remoteWS.lastPaths...)
+	remoteWS.mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "/data" {
+		t.Fatalf("expected disk-paths [/data] forwarded to SystemMetrics, got %v", gotPaths)
+	}
+
+	// Open Dashboard -> displays remote SSH host & /data mount.
+	a.runPluginCommand("system-monitor", "dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "SSH dev@prod-gpu")
+	})
+	if !strings.Contains(a.pluginPreview().StaticBuffer.String(), "`/data`") {
+		t.Fatalf("remote dashboard missing /data mount:\n%s", a.pluginPreview().StaticBuffer.String())
+	}
+	a.closePluginSplit()
+
+	// Live Dashboard polls refresh remote metrics when server value changes.
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 1); err != nil {
+		t.Fatal(err)
+	}
+	a.runPluginCommand("system-monitor", "live-dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && strings.Contains(p.StaticBuffer.String(), "77.0%")
+	})
+	cpu88 := 88.0
+	remoteWS.mu.Lock()
+	remoteWS.snap.CPU.Percent = &cpu88
+	remoteWS.mu.Unlock()
+	a.clearHostMetricsCache()
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "88.0%")
+	})
+	a.closePluginSplit()
+
+	// Remote ErrUnsupported must render N/A (never fall back to local metrics).
+	remoteWS.mu.Lock()
+	remoteWS.err = workspace.ErrUnsupported
+	remoteWS.mu.Unlock()
+	a.clearHostMetricsCache()
+	a.resetPluginStatusBars()
+	a.runScheduled(time.Now().Add(time.Second))
+	waitPluginUI(t, a, func() bool {
+		st := a.pluginStatusBars[key]
+		return st != nil && st.HasValue && st.Text == "CPU N/A · MEM N/A · DISK N/A" && st.Tone == "muted"
+	})
+
+	// Switching workspace resets status bar immediately so old SSH metrics never linger.
+	a.ws = workspace.NewLocalBackend()
+	a.bumpWorkspaceGeneration()
+	if st := a.pluginStatusBars[key]; st.HasValue || st.Text != "" {
+		t.Fatalf("expected status bar cleared on workspace switch, got %+v", st)
+	}
 }

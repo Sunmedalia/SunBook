@@ -122,3 +122,42 @@ func TestAIExplainLiveHTTPPollingAndRedaction(t *testing.T) {
 		t.Fatalf("secret was not redacted in test-prompt output:\n%s", promptRes.Body)
 	}
 }
+
+func TestAIExplainUseSSHNetworkSettingAndProxyTransport(t *testing.T) {
+	if _, err := parseSettings(&sunbookplugin.CallContext{
+		Settings: map[string]any{"use-ssh-network": "invalid"},
+	}); err == nil {
+		t.Fatal("expected invalid use-ssh-network to fail")
+	}
+	if _, err := parseSettings(&sunbookplugin.CallContext{
+		Settings:  map[string]any{"use-ssh-network": "yes"},
+		Workspace: &sunbookplugin.WorkspaceContext{IsRemote: true, Host: "dev@box"},
+	}); err == nil || !strings.Contains(err.Error(), "network proxy") {
+		t.Fatalf("expected missing proxy error on Remote-SSH, got %v", err)
+	}
+	proxyRaw := "http://sunbook:tok-explain@127.0.0.1:45679"
+	cfg, err := parseSettings(&sunbookplugin.CallContext{
+		Settings:     map[string]any{"use-ssh-network": "yes"},
+		Workspace:    &sunbookplugin.WorkspaceContext{IsRemote: true, Host: "dev@box"},
+		NetworkProxy: proxyRaw,
+	})
+	if err != nil || cfg.NetworkProxy != proxyRaw {
+		t.Fatalf("unexpected explain proxy config: %+v err=%v", cfg, err)
+	}
+	tr, err := transportForConfig(cfg)
+	if err != nil {
+		t.Fatalf("transportForConfig failed: %v", err)
+	}
+	httpTr, ok := tr.(*http.Transport)
+	if !ok || httpTr.Proxy == nil {
+		t.Fatalf("expected *http.Transport with Proxy configured, got %T", tr)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:11434/v1/chat/completions", nil)
+	gotProxy, err := httpTr.Proxy(req)
+	if err != nil || gotProxy == nil || gotProxy.String() != proxyRaw {
+		t.Fatalf("transport proxy = (%v, %v), want %q", gotProxy, err, proxyRaw)
+	}
+	if _, err := transportForConfig(explainConfig{NetworkProxy: "http://10.0.0.1:8080"}); err == nil {
+		t.Fatal("expected non-loopback proxy URL to be rejected")
+	}
+}

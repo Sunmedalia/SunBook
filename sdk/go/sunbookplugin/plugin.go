@@ -203,13 +203,55 @@ func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) 
 		inlineCtx = &ic
 	}
 
+	var workspaceCtx *WorkspaceContext
+	if rawWS, has := params["workspace"]; has && !isJSONNull(rawWS) {
+		if _, objErr := decodeObject(rawWS); objErr != nil {
+			return nil, NewErrorWithCode(-32602, "workspace must be an object")
+		}
+		var ws WorkspaceContext
+		if err := json.Unmarshal(rawWS, &ws); err != nil {
+			return nil, NewErrorWithCode(-32602, "workspace must be an object")
+		}
+		workspaceCtx = &ws
+	}
+
+	var hostMetrics *HostMetrics
+	if rawHM, has := params["hostMetrics"]; has && !isJSONNull(rawHM) {
+		if _, objErr := decodeObject(rawHM); objErr != nil {
+			return nil, NewErrorWithCode(-32602, "hostMetrics must be an object")
+		}
+		var hm HostMetrics
+		if err := json.Unmarshal(rawHM, &hm); err != nil {
+			return nil, NewErrorWithCode(-32602, "hostMetrics must be an object")
+		}
+		hostMetrics = &hm
+	}
+
+	var hostMetricsErr string
+	if rawHME, has := params["hostMetricsError"]; has && !isJSONNull(rawHME) {
+		if err := json.Unmarshal(rawHME, &hostMetricsErr); err != nil {
+			return nil, NewErrorWithCode(-32602, "hostMetricsError must be a string")
+		}
+	}
+
+	var networkProxy string
+	if rawNP, has := params["networkProxy"]; has && !isJSONNull(rawNP) {
+		if err := json.Unmarshal(rawNP, &networkProxy); err != nil {
+			return nil, NewErrorWithCode(-32602, "networkProxy must be a string")
+		}
+	}
+
 	ctx := &CallContext{
 		Command:          command,
 		Capabilities:     capsCopy,
+		Workspace:        workspaceCtx,
 		Document:         doc,
 		Settings:         settings,
 		Terminals:        terminals,
 		InlineCompletion: inlineCtx,
+		HostMetrics:      hostMetrics,
+		HostMetricsError: hostMetricsErr,
+		NetworkProxy:     networkProxy,
 	}
 
 	res, err := handler(ctx)

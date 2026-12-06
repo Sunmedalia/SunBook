@@ -12,12 +12,15 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/search"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 )
 
@@ -25,8 +28,15 @@ import (
 // changed identity on disk between selection and execution.
 var ErrFileReplaced = errors.New("file changed on disk; try again")
 
+// ErrUnsupported indicates a backend capability is not supported by the target
+// host (for example, an older remote sunbook-server daemon).
+var ErrUnsupported = errors.New("operation unsupported by workspace backend")
+
 // LocalBackend executes all workspace operations directly on the local OS.
-type LocalBackend struct{}
+type LocalBackend struct {
+	metricsOnce sync.Once
+	metrics     *sysmetrics.Collector
+}
 
 func NewLocalBackend() *LocalBackend { return &LocalBackend{} }
 
@@ -547,4 +557,23 @@ func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal
 
 func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
 	return config.Doctor(cfg), nil
+}
+
+func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
+	clean, err := sysmetrics.SanitizeDiskPaths(diskPaths)
+	if err != nil {
+		return sysmetrics.Snapshot{}, err
+	}
+	l.metricsOnce.Do(func() {
+		l.metrics = sysmetrics.NewCollector(150 * time.Millisecond)
+	})
+	return l.metrics.Collect(clean), nil
+}
+
+func (l *LocalBackend) LookPath(_ context.Context, command string) (string, error) {
+	return exec.LookPath(command)
+}
+
+func (l *LocalBackend) RemoteProxyURL(_ context.Context) (string, error) {
+	return "", ErrUnsupported
 }

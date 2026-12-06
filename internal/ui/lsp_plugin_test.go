@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -883,4 +884,173 @@ afterB:
 	if doc.Buffer.String() != initialSrc {
 		t.Fatalf("stale async resolve unexpectedly mutated buffer after view.Set:\n%s", doc.Buffer.String())
 	}
+}
+
+type mockRemoteLookPathBackend struct {
+	*mockLSPBackend
+	host      string
+	lookPaths map[string]string
+	lookErr   error
+}
+
+func (m *mockRemoteLookPathBackend) Target() workspace.Target {
+	return workspace.Target{
+		IsRemote: true,
+		User:     "dev",
+		Host:     m.host,
+		OS:       "linux",
+		Arch:     "amd64",
+	}
+}
+
+func (m *mockRemoteLookPathBackend) LookPath(_ context.Context, cmd string) (string, error) {
+	if m.lookErr != nil {
+		return "", m.lookErr
+	}
+	if found, ok := m.lookPaths[cmd]; ok {
+		return found, nil
+	}
+	return "", errors.New("executable file not found in $PATH")
+}
+
+func TestRemoteSSHHostPluginSettingsIsolationLookPathAndLocalInstall(t *testing.T) {
+	app, _ := testApp(t)
+	cfgDir := t.TempDir()
+	app.cfg.FilePath = filepath.Join(cfgDir, "config.json")
+	app.cfg.PluginSettings = map[string]map[string]any{}
+	app.plugins.Close()
+	app.plugins = plugin.NewManager(app.ctx, app.pluginDirectory())
+
+	manifest := plugin.Manifest{
+		ID:          "lsp-rust",
+		Name:        "Rust",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Runtime:     "declarative",
+		Permissions: []string{plugin.LSPServer},
+		LanguageServers: []plugin.LanguageServerConfig{{
+			ID:             "rust",
+			Command:        "rust-analyzer",
+			CommandSetting: "command",
+			Extensions:     []string{".rs"},
+			LanguageID:     "rust",
+		}},
+		Settings: []plugin.Setting{
+			{ID: "command", Title: "Command", Type: "string", Default: "rust-analyzer"},
+		},
+	}
+	entry := plugin.Entry{Directory: cfgDir, Manifest: manifest}
+	app.pluginStatuses = []plugin.Status{{Entry: entry, State: plugin.Ready}}
+
+	// Save global default locally.
+	if err := app.savePluginSetting(manifest, "command", "/usr/bin/global-ra"); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.effectivePluginSettings("lsp-rust")["command"]; got != "/usr/bin/global-ra" {
+		t.Fatalf("local effective command = %v, want /usr/bin/global-ra", got)
+	}
+
+	// Switch to SSH host-a and save host-scoped override.
+	wsA := &mockRemoteLookPathBackend{
+		mockLSPBackend: &mockLSPBackend{LocalBackend: workspace.NewLocalBackend(), remote: true},
+		host:           "box-a",
+		lookPaths:      map[string]string{"/opt/box-a/rust-analyzer": "/opt/box-a/rust-analyzer"},
+	}
+	app.localRoot = app.root
+	app.root = "/srv/remote-project"
+	app.ws = wsA
+	app.bumpWorkspaceGeneration()
+
+	// Configure modal on SSH defaults to SSH host scope with scope switcher.
+	app.configurePlugin(manifest)
+	if app.modal == nil || !strings.Contains(app.modal.Items[0].Label, "Scope: SSH box-a") {
+		t.Fatalf("expected SSH scope switcher as first configure item, got %+v", app.modal)
+	}
+	if err := app.savePluginSetting(manifest, "command", "/opt/box-a/rust-analyzer"); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.effectivePluginSettings("lsp-rust")["command"]; got != "/opt/box-a/rust-analyzer" {
+		t.Fatalf("box-a effective command = %v, want /opt/box-a/rust-analyzer", got)
+	}
+	if got := app.cfg.PluginSettings["lsp-rust"]["command"]; got != "/usr/bin/global-ra" {
+		t.Fatalf("global command was clobbered by host override: %v", got)
+	}
+
+	// Switch to SSH host-b: must inherit global default, not host-a override.
+	wsB := &mockRemoteLookPathBackend{
+		mockLSPBackend: &mockLSPBackend{LocalBackend: workspace.NewLocalBackend(), remote: true},
+		host:           "box-b",
+		lookErr:        workspace.ErrUnsupported,
+	}
+	app.ws = wsB
+	app.bumpWorkspaceGeneration()
+	if got := app.effectivePluginSettings("lsp-rust")["command"]; got != "/usr/bin/global-ra" {
+		t.Fatalf("box-b inherited wrong command: %v", got)
+	}
+
+	// Switch back to host-a and test async Check Language Server remote LookPath.
+	app.ws = wsA
+	app.bumpWorkspaceGeneration()
+	app.clientStderrs = map[string]string{pluginLSPServerKey("lsp-rust", "rust"): "remote rust-analyzer panic detail"}
+	app.checkPluginLanguageServers(entry)
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && strings.Contains(strings.Join(app.modal.Body, "\n"), "Binary:  OK (/opt/box-a/rust-analyzer)")
+	})
+	bodyA := strings.Join(app.modal.Body, "\n")
+	if !strings.Contains(bodyA, "remote rust-analyzer panic detail") {
+		t.Fatalf("expected remote LSP stderr in Check Language Server dialog:\n%s", bodyA)
+	}
+
+	// Older remote server (ErrUnsupported) degrades cleanly without error.
+	app.ws = wsB
+	app.bumpWorkspaceGeneration()
+	app.checkPluginLanguageServers(entry)
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && strings.Contains(strings.Join(app.modal.Body, "\n"), "Resolved on remote host PATH when opened")
+	})
+
+	// Reset host-a overrides and verify reload from disk.
+	app.ws = wsA
+	app.bumpWorkspaceGeneration()
+	if err := app.resetPluginHostOverrides(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.effectivePluginSettings("lsp-rust")["command"]; got != "/usr/bin/global-ra" {
+		t.Fatalf("expected global fallback after reset, got %v", got)
+	}
+	reloaded, err := config.Load(app.cfg.FilePath)
+	if err != nil || len(reloaded.HostPluginSettings) != 0 {
+		t.Fatalf("reloaded host settings = %+v err=%v", reloaded.HostPluginSettings, err)
+	}
+
+	// Install Plugin Folder while connected to Remote-SSH must resolve relative paths against localRoot.
+	localPlugDir := filepath.Join(app.localRoot, "rel-plugin")
+	if err := os.MkdirAll(localPlugDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localPlugDir, "plugin.json"), []byte(`{
+		"id": "rel-plugin",
+		"name": "Rel Plugin",
+		"version": "1.0.0",
+		"apiVersion": 1,
+		"runtime": "declarative",
+		"permissions": ["lsp.server"],
+		"languageServers": [{"id": "s", "command": "gopls", "extensions": [".go"], "languageId": "go"}]
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app.installPlugin()
+	if app.modal == nil || !strings.Contains(app.modal.Placeholder, "Local path") {
+		t.Fatalf("expected local path placeholder on Remote-SSH, got %+v", app.modal)
+	}
+	app.modal.Input = "rel-plugin"
+	app.modalAccept()
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		for _, s := range app.pluginStatuses {
+			if s.Entry.Manifest.ID == "rel-plugin" {
+				return true
+			}
+		}
+		return false
+	})
 }

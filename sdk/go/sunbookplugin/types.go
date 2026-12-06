@@ -167,15 +167,94 @@ type Result struct {
 	InlineCompletion *InlineCompletionResult `json:"inlineCompletion,omitempty"`
 }
 
+// WorkspaceContext describes the active workspace (local or Remote-SSH)
+// supplied when the host advertises workspace.context.v1.
+type WorkspaceContext struct {
+	IsRemote bool   `json:"isRemote"`
+	Host     string `json:"host,omitempty"`
+	OS       string `json:"os,omitempty"`
+	Arch     string `json:"arch,omitempty"`
+	Root     string `json:"root,omitempty"`
+}
+
+// HostCoreUsage holds per-core CPU percentages in a HostMetrics snapshot.
+type HostCoreUsage struct {
+	Core          int     `json:"core"`
+	Percent       float64 `json:"percent"`
+	UserPercent   float64 `json:"userPercent"`
+	SystemPercent float64 `json:"systemPercent"`
+	IdlePercent   float64 `json:"idlePercent"`
+}
+
+// HostCPUMetrics holds host-collected CPU utilization metrics.
+type HostCPUMetrics struct {
+	Percent       *float64        `json:"percent,omitempty"`
+	UserPercent   *float64        `json:"userPercent,omitempty"`
+	SystemPercent *float64        `json:"systemPercent,omitempty"`
+	IdlePercent   *float64        `json:"idlePercent,omitempty"`
+	PerCore       []HostCoreUsage `json:"perCore,omitempty"`
+	Estimated     bool            `json:"estimated,omitempty"`
+	LogicalCores  int             `json:"logicalCores"`
+	PhysicalCores int             `json:"physicalCores,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	LoadAvg       *[3]float64     `json:"loadAvg,omitempty"`
+	Note          string          `json:"note,omitempty"`
+}
+
+// HostMemMetrics holds host-collected memory and swap metrics.
+type HostMemMetrics struct {
+	TotalBytes      uint64   `json:"totalBytes"`
+	UsedBytes       uint64   `json:"usedBytes"`
+	AvailableBytes  uint64   `json:"availableBytes"`
+	Percent         *float64 `json:"percent,omitempty"`
+	AppBytes        uint64   `json:"appBytes,omitempty"`
+	WiredBytes      uint64   `json:"wiredBytes,omitempty"`
+	CompressedBytes uint64   `json:"compressedBytes,omitempty"`
+	CachedBytes     uint64   `json:"cachedBytes,omitempty"`
+	SwapTotalBytes  uint64   `json:"swapTotalBytes,omitempty"`
+	SwapUsedBytes   uint64   `json:"swapUsedBytes,omitempty"`
+	Source          string   `json:"source,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+// HostDiskMetrics holds host-collected filesystem usage metrics.
+type HostDiskMetrics struct {
+	Path           string   `json:"path"`
+	TotalBytes     uint64   `json:"totalBytes,omitempty"`
+	UsedBytes      uint64   `json:"usedBytes,omitempty"`
+	AvailableBytes uint64   `json:"availableBytes,omitempty"`
+	FreeBytes      uint64   `json:"freeBytes,omitempty"`
+	Percent        *float64 `json:"percent,omitempty"`
+	Error          string   `json:"error,omitempty"`
+}
+
+// HostMetrics carries a host-collected system metrics snapshot (host.metrics.v1)
+// when the plugin declares the system.metrics permission.
+type HostMetrics struct {
+	Timestamp string            `json:"timestamp"`
+	Platform  string            `json:"platform"`
+	Hostname  string            `json:"hostname,omitempty"`
+	Target    string            `json:"target,omitempty"`
+	Remote    bool              `json:"remote,omitempty"`
+	CPU       HostCPUMetrics    `json:"cpu"`
+	Memory    HostMemMetrics    `json:"memory"`
+	Disks     []HostDiskMetrics `json:"disks,omitempty"`
+}
+
 // CallContext carries per-invocation immutable copies of capabilities, settings,
-// document snapshot, terminals metadata, and inline completion context.
+// workspace context, document snapshot, terminals metadata, inline completion
+// context, host metrics, and optional SSH network proxy URL.
 type CallContext struct {
 	Command          string
 	Capabilities     map[string]bool
+	Workspace        *WorkspaceContext
 	Document         *Document
 	Settings         map[string]any
 	Terminals        []TerminalInfo
 	InlineCompletion *InlineCompletionContext
+	HostMetrics      *HostMetrics
+	HostMetricsError string
+	NetworkProxy     string
 }
 
 // HasCapability reports whether the host advertised capability cap during initialize.

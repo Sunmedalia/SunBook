@@ -193,23 +193,56 @@ func SaveTrustedFolders(path string, folders []string) error {
 // API keys are stored as plaintext in an owner-only file, never in diagnostics.
 func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }
 
-func LoadPluginSettings(path string) (map[string]map[string]any, error) {
+func LoadAllPluginSettings(path string) (map[string]map[string]any, map[string]map[string]map[string]any, error) {
 	data, err := os.ReadFile(PluginSettingsPath(path))
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read plugin settings: %w", err)
+		return nil, nil, fmt.Errorf("read plugin settings: %w", err)
 	}
 	var settings struct {
-		Plugins map[string]map[string]any `json:"plugins"`
+		Plugins       map[string]map[string]any            `json:"plugins"`
+		HostOverrides map[string]map[string]map[string]any `json:"hostOverrides"`
 	}
 	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, fmt.Errorf("invalid plugin settings file")
+		return nil, nil, fmt.Errorf("invalid plugin settings file")
 	}
-	return settings.Plugins, nil
+	return settings.Plugins, settings.HostOverrides, nil
+}
+
+func LoadPluginSettings(path string) (map[string]map[string]any, error) {
+	plugins, _, err := LoadAllPluginSettings(path)
+	return plugins, err
 }
 
 func SavePluginSettings(path string, values map[string]map[string]any) error {
 	return saveSettingsMode(PluginSettingsPath(path), map[string]any{"plugins": values}, true)
+}
+
+func SaveAllPluginSettings(path string, values map[string]map[string]any, hostOverrides map[string]map[string]map[string]any) error {
+	cleaned := make(map[string]map[string]map[string]any)
+	for host, byPlugin := range hostOverrides {
+		if strings.TrimSpace(host) == "" || len(byPlugin) == 0 {
+			continue
+		}
+		plugMap := make(map[string]map[string]any)
+		for pluginID, fields := range byPlugin {
+			if strings.TrimSpace(pluginID) == "" || len(fields) == 0 {
+				continue
+			}
+			copied := make(map[string]any, len(fields))
+			for k, v := range fields {
+				copied[k] = v
+			}
+			plugMap[pluginID] = copied
+		}
+		if len(plugMap) > 0 {
+			cleaned[host] = plugMap
+		}
+	}
+	return saveSettingsMode(PluginSettingsPath(path), map[string]any{
+		"plugins":       values,
+		"hostOverrides": cleaned,
+	}, true)
 }

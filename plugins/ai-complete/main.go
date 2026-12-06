@@ -55,6 +55,8 @@ type completeConfig struct {
 	APIKey         string
 	MaxTokens      int
 	TimeoutSeconds int
+	UseSSHNetwork  bool
+	NetworkProxy   string
 }
 
 func isPrintableASCII(s string) bool {
@@ -131,6 +133,26 @@ func parseSettings(ctx *sunbookplugin.CallContext) (completeConfig, error) {
 	if !ok || timeoutSeconds < minTimeoutSec || timeoutSeconds > maxTimeoutSec {
 		return completeConfig{}, sunbookplugin.Errorf("timeoutSeconds: expected integer between %d and %d.", minTimeoutSec, maxTimeoutSec)
 	}
+	useSSHRaw, ok := ctx.StringSetting("use-ssh-network", "no")
+	if !ok {
+		return completeConfig{}, sunbookplugin.NewError("use-ssh-network must be 'yes' or 'no'.")
+	}
+	useSSHRaw = strings.ToLower(strings.TrimSpace(useSSHRaw))
+	if useSSHRaw == "" {
+		useSSHRaw = "no"
+	}
+	if useSSHRaw != "yes" && useSSHRaw != "no" {
+		return completeConfig{}, sunbookplugin.NewError("use-ssh-network must be 'yes' or 'no'.")
+	}
+	useSSH := useSSHRaw == "yes"
+	networkProxy := ""
+	if useSSH {
+		if ctx.NetworkProxy != "" {
+			networkProxy = ctx.NetworkProxy
+		} else if ctx.Workspace != nil && ctx.Workspace.IsRemote {
+			return completeConfig{}, sunbookplugin.NewError("Route via SSH Server Network is enabled, but this Remote-SSH session does not provide a network proxy. Reconnect or update the remote SunBook server, or set use-ssh-network to 'no'.")
+		}
+	}
 	return completeConfig{
 		Endpoint:       endpoint,
 		APIMode:        mode,
@@ -139,6 +161,8 @@ func parseSettings(ctx *sunbookplugin.CallContext) (completeConfig, error) {
 		APIKey:         apiKey,
 		MaxTokens:      maxTokens,
 		TimeoutSeconds: timeoutSeconds,
+		UseSSHNetwork:  useSSH,
+		NetworkProxy:   networkProxy,
 	}, nil
 }
 
@@ -458,6 +482,40 @@ func newDefaultTransport() *http.Transport {
 
 var httpTransport http.RoundTripper = newDefaultTransport()
 
+var (
+	proxyTransportsMu sync.Mutex
+	proxyTransports   = map[string]*http.Transport{}
+)
+
+func transportForConfig(cfg completeConfig) (http.RoundTripper, error) {
+	if cfg.NetworkProxy == "" {
+		return httpTransport, nil
+	}
+	u, err := url.Parse(cfg.NetworkProxy)
+	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
+		return nil, sunbookplugin.NewError("Invalid SSH network proxy URL from host.")
+	}
+	h := u.Hostname()
+	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+		return nil, sunbookplugin.NewError("SSH network proxy must bind to loopback.")
+	}
+	proxyTransportsMu.Lock()
+	defer proxyTransportsMu.Unlock()
+	if tr, ok := proxyTransports[cfg.NetworkProxy]; ok {
+		return tr, nil
+	}
+	if len(proxyTransports) >= 8 {
+		for k, tr := range proxyTransports {
+			tr.CloseIdleConnections()
+			delete(proxyTransports, k)
+		}
+	}
+	tr := newDefaultTransport()
+	tr.Proxy = http.ProxyURL(u)
+	proxyTransports[cfg.NetworkProxy] = tr
+	return tr, nil
+}
+
 func extractErrorDetail(raw []byte, apiKey string) string {
 	var parsed map[string]any
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
@@ -525,8 +583,12 @@ func postJSON(ctx context.Context, cfg completeConfig, payload any) (map[string]
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	tr, trErr := transportForConfig(cfg)
+	if trErr != nil {
+		return nil, trErr
+	}
 	client := &http.Client{
-		Transport: httpTransport,
+		Transport: tr,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -859,6 +921,7 @@ func cacheKey(cfg completeConfig, ic sunbookplugin.InlineCompletionContext) stri
 		cfg.ResolvedMode,
 		cfg.Model,
 		strconv.Itoa(cfg.MaxTokens),
+		cfg.NetworkProxy,
 		ic.Language,
 		safeBaseName(ic.Path),
 		prefixTail,
@@ -880,6 +943,7 @@ func configFingerprint(cfg completeConfig) string {
 		cfg.APIKey,
 		strconv.Itoa(cfg.MaxTokens),
 		strconv.Itoa(cfg.TimeoutSeconds),
+		cfg.NetworkProxy,
 	} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
@@ -1100,6 +1164,10 @@ func (s *completionService) handleTestConnection(ctx *sunbookplugin.CallContext)
 		items, reqErr := s.requester(context.Background(), cfgCopy, probe)
 		elapsedMs := int(time.Since(started).Milliseconds())
 		var res sunbookplugin.Result
+		netLine := ""
+		if cfgCopy.NetworkProxy != "" {
+			netLine = "\nNetwork: routed via Remote-SSH server proxy"
+		}
 		if reqErr != nil {
 			msg := reqErr.Error()
 			if cfgCopy.APIKey != "" {
@@ -1108,8 +1176,8 @@ func (s *completionService) handleTestConnection(ctx *sunbookplugin.CallContext)
 			res = sunbookplugin.Result{
 				Title: "Connection test failed",
 				Body: fmt.Sprintf(
-					"Connection test failed (%d ms)\nEndpoint: %s\nMode: %s\nModel: %s\n%s",
-					elapsedMs, cfgCopy.Endpoint, formatModeDisplay(cfgCopy), cfgCopy.Model, msg,
+					"Connection test failed (%d ms)\nEndpoint: %s\nMode: %s\nModel: %s%s\n%s",
+					elapsedMs, cfgCopy.Endpoint, formatModeDisplay(cfgCopy), cfgCopy.Model, netLine, msg,
 				),
 			}
 		} else {
@@ -1128,8 +1196,8 @@ func (s *completionService) handleTestConnection(ctx *sunbookplugin.CallContext)
 			res = sunbookplugin.Result{
 				Title: "Connection test passed",
 				Body: fmt.Sprintf(
-					"Connection test passed\nEndpoint: %s\nMode: %s\nModel: %s\nMax Tokens: %d\nElapsed: %d ms\nSample: %s",
-					cfgCopy.Endpoint, formatModeDisplay(cfgCopy), cfgCopy.Model, cfgCopy.MaxTokens, elapsedMs, preview,
+					"Connection test passed\nEndpoint: %s\nMode: %s\nModel: %s\nMax Tokens: %d%s\nElapsed: %d ms\nSample: %s",
+					cfgCopy.Endpoint, formatModeDisplay(cfgCopy), cfgCopy.Model, cfgCopy.MaxTokens, netLine, elapsedMs, preview,
 				),
 			}
 		}

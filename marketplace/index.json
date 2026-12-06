@@ -10,7 +10,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.1.0.zip",
-      "sha256": "5f6e66a0adbac17c7697a946f4dee6c65738f5fd78c614cb06872a3ef29f9dae"
+      "sha256": "089826032939b334faf07a21da80440de3f83ffd551ad8554e4ecbdfc8eb70ff"
     },
     {
       "id": "ai-explain",
@@ -21,7 +21,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.3.zip",
-      "sha256": "0b70bd984f9ac8e022a2220753b0ad215b12a7617cbaa8bce1092582b44c977c"
+      "sha256": "c1099e727b68d45663a3efac391c94a5777117b97c81a8d3a2129ec714be4b45"
     },
     {
       "id": "markdown-tools",
@@ -32,7 +32,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.5.zip",
-      "sha256": "0eab4badfc75670a7a731a98f2c0069a40bb29355f13df3f75668d4bb388663b"
+      "sha256": "8f43f93b07e4516e2df7a649a6a35aea7455934542bff9a09a62ce48e5bd7299"
     },
     {
       "id": "send-to-terminal",
@@ -43,18 +43,18 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.1.zip",
-      "sha256": "e816ffd37f6441436698abbf73523e8474847c8242988f95ac76f321f05b1e3f"
+      "sha256": "6fe970d54acc4fe33eb17c823f3193b1ed2bfe3d50f64ec6f19d85fc351a0283"
     },
     {
       "id": "system-monitor",
       "name": "System Monitor",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "Live CPU, memory, and disk usage in the SunBook status bar with an interactive read-only Markdown monitor dashboard.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.0.0.zip",
-      "sha256": "a9b52ddebd4739c59cd5dea0515820df38d86f20b9e7d0f602955e72ef89690e"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.1.0.zip",
+      "sha256": "1e5c5d5830d3bce8d92693d947ed88197e042269149b942d260a638a383e5be5"
     },
     {
       "id": "text-tools",
@@ -65,7 +65,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.5.zip",
-      "sha256": "0ceda531404ade654d8e62ad785c5871c7eb7f99b6524173ed809c3ac09f88f8"
+      "sha256": "a9b315407121b76ea1cb07f9ff87e2095e5d998c2d368d18e89bf83eb074fec4"
     }
   ]
 }

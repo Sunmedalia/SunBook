@@ -138,3 +138,93 @@ func TestRealCollectorProducesMetrics(t *testing.T) {
 		t.Fatalf("real collector returned incomplete metrics: %+v", snap)
 	}
 }
+
+type panickingCollector struct{}
+
+func (panickingCollector) Collect(_ []string) systemSnapshot {
+	panic("local collector must not be called when Remote-SSH metrics are supplied or errored")
+}
+
+func TestRemoteHostMetricsAndNoLocalFallback(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	p, _ := createPlugin(panickingCollector{}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Remote hostMetrics renders SSH host data and labels without touching local collector.
+	remotePayload := map[string]any{
+		"command": "status-bar",
+		"workspace": map[string]any{
+			"isRemote": true,
+			"host":     "dev@gpu-node",
+			"os":       "linux",
+			"arch":     "amd64",
+		},
+		"hostMetrics": map[string]any{
+			"timestamp": "2026-12-06 18:00:00",
+			"platform":  "linux/amd64",
+			"hostname":  "gpu-node",
+			"target":    "dev@gpu-node",
+			"remote":    true,
+			"cpu":       map[string]any{"percent": 77.0, "logicalCores": 32},
+			"memory":    map[string]any{"totalBytes": 64 << 30, "usedBytes": 32 << 30, "availableBytes": 32 << 30, "percent": 50.0},
+			"disks":     []map[string]any{{"path": "/data", "totalBytes": 1000 << 30, "usedBytes": 640 << 30, "availableBytes": 360 << 30, "percent": 64.0}},
+		},
+	}
+	raw, _ := json.Marshal(remotePayload)
+	gotSB, rpcErr := p.Dispatch("execute", raw)
+	if rpcErr != nil {
+		t.Fatalf("remote status-bar failed: %v", rpcErr)
+	}
+	sb := gotSB.(sunbookplugin.Result).StatusBar
+	if sb == nil || sb.Text != "CPU 77% · MEM 50% · DISK 64%" || sb.Tone != "warning" || !strings.Contains(sb.Tooltip, "[SSH: dev@gpu-node]") {
+		t.Fatalf("unexpected remote status bar: %+v", sb)
+	}
+
+	remotePayload["command"] = "dashboard"
+	rawDash, _ := json.Marshal(remotePayload)
+	gotDash, rpcErr := p.Dispatch("execute", rawDash)
+	if rpcErr != nil {
+		t.Fatalf("remote dashboard failed: %v", rpcErr)
+	}
+	dashText := gotDash.(sunbookplugin.Result).Preview.Text
+	if !strings.Contains(dashText, "SSH dev@gpu-node") || !strings.Contains(dashText, "`/data`") {
+		t.Fatalf("remote dashboard missing SSH target or disk:\n%s", dashText)
+	}
+
+	// 2. Remote error or missing metrics on remote workspace must show N/A, never local metrics.
+	errPayload := map[string]any{
+		"command": "status-bar",
+		"workspace": map[string]any{
+			"isRemote": true,
+			"host":     "dev@old-box",
+			"os":       "linux",
+			"arch":     "amd64",
+		},
+		"hostMetricsError": "Remote SunBook server does not support system metrics",
+	}
+	rawErrSB, _ := json.Marshal(errPayload)
+	gotErrSB, rpcErr := p.Dispatch("execute", rawErrSB)
+	if rpcErr != nil {
+		t.Fatalf("remote error status-bar failed: %v", rpcErr)
+	}
+	errSB := gotErrSB.(sunbookplugin.Result).StatusBar
+	if errSB == nil || errSB.Text != "CPU N/A · MEM N/A · DISK N/A" || errSB.Tone != "muted" || !strings.Contains(errSB.Tooltip, "[SSH: dev@old-box]") {
+		t.Fatalf("unexpected remote error status bar: %+v", errSB)
+	}
+
+	errPayload["command"] = "dashboard"
+	rawErrDash, _ := json.Marshal(errPayload)
+	gotErrDash, rpcErr := p.Dispatch("execute", rawErrDash)
+	if rpcErr != nil {
+		t.Fatalf("remote error dashboard failed: %v", rpcErr)
+	}
+	if !strings.Contains(gotErrDash.(sunbookplugin.Result).Preview.Text, "Remote metrics unavailable") {
+		t.Fatalf("remote error dashboard missing explanation:\n%s", gotErrDash.(sunbookplugin.Result).Preview.Text)
+	}
+}

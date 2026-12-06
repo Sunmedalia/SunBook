@@ -435,6 +435,17 @@ binary. A development checkout can also cross-build with Go when
 `ssh.allowDevCrossBuild` is enabled. For connection issues use
 **Remote-SSH: Show Connection Log** or **Remote-SSH: Reconnect**.
 
+Plugins continue to run inside the client's local sandbox while integrating
+seamlessly with the connected SSH host: **System Monitor** (`system.metrics`)
+displays live CPU, memory, and disk usage from the remote SSH server;
+**Configure…** supports per-SSH-host settings overrides (`Scope: SSH <host>`)
+for remote LSP binary paths, mount paths, and AI endpoints; **Check Language
+Server…** probes binaries on the remote host's `PATH` and surfaces remote LSP
+stderr; **Send to Terminal** detects remote AI agents using process inspection
+plus OSC title fallback; and **AI Complete** / **AI Explain** provide an opt-in
+`use-ssh-network` setting (`yes` / `no`, default `no`) to route requests through
+the SSH server's network (such as Ollama running on the remote host).
+
 ## Configuration
 
 Defaults work without a config file. `--doctor` prints the default path:

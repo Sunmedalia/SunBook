@@ -238,20 +238,22 @@ type syncedBuffer struct {
 	buffer  *text.Buffer
 	version int
 }
-type tailBuffer struct {
+
+// TailBuffer retains up to max bytes of the most recent output written to it.
+type TailBuffer struct {
 	mu  sync.Mutex
 	max int
 	buf []byte
 }
 
-func newTailBuffer(maxBytes int) *tailBuffer {
+func NewTailBuffer(maxBytes int) *TailBuffer {
 	if maxBytes <= 0 {
 		maxBytes = 16 * 1024
 	}
-	return &tailBuffer{max: maxBytes}
+	return &TailBuffer{max: maxBytes}
 }
 
-func (b *tailBuffer) Write(p []byte) (int, error) {
+func (b *TailBuffer) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -269,7 +271,7 @@ func (b *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (b *tailBuffer) String() string {
+func (b *TailBuffer) String() string {
 	if b == nil {
 		return ""
 	}
@@ -296,7 +298,7 @@ type Client struct {
 	conn          *jsonrpc2.Conn
 	rw            io.ReadWriteCloser
 	cmd           *exec.Cmd
-	stderr        *tailBuffer
+	stderr        *TailBuffer
 	closeExtra    func()
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -318,7 +320,7 @@ type Client struct {
 	writeTimeout  time.Duration
 }
 
-// RecentStderr returns up to the last 16 KiB of stderr written by a local LSP process.
+// RecentStderr returns up to the last 16 KiB of stderr written by a local or remote LSP process.
 func (c *Client) RecentStderr() string {
 	if c == nil || c.stderr == nil {
 		return ""
@@ -351,7 +353,7 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		cancel()
 		return nil, e
 	}
-	stderr := newTailBuffer(16 * 1024)
+	stderr := NewTailBuffer(16 * 1024)
 	cmd.Stderr = stderr
 	if e = cmd.Start(); e != nil {
 		_ = in.Close()
@@ -365,14 +367,20 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 // StartStream initializes an LSP client over an already-connected bidirectional
 // byte stream (for example, a multiplexed stream to a remote SunBook server).
 func StartStream(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	return StartStreamWithStderr(parent, root, s, rw, nil, wait, closeExtra, onDiagnostics, onMessage)
+}
+
+// StartStreamWithStderr initializes a stream-backed LSP client while attaching
+// a shared bounded stderr TailBuffer populated by remote stderr notifications.
+func StartStreamWithStderr(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	return startClient(ctx, cancel, root, s, nil, nil, rw, wait, closeExtra, false, onDiagnostics, onMessage)
+	return startClient(ctx, cancel, root, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
 }
 
 // testConnOpts allows white-box tests to attach jsonrpc2.ConnOpt hooks.
 var testConnOpts []jsonrpc2.ConnOpt
 
-func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, stderr *tailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, stderr *TailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))

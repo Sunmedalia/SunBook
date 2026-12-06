@@ -290,6 +290,42 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertEqual(cpu["percent"], 50.0)
         self.assertIn("restricted", cpu["note"])
 
+    def test_remote_host_metrics_and_no_local_fallback(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        plugin, _ = main.create_plugin(collector=_FailCollector())
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"],
+        })
+        res = plugin.dispatch("execute", {
+            "command": "status-bar",
+            "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64"},
+            "hostMetrics": {
+                "timestamp": "2026-12-06 18:00:00",
+                "platform": "linux/amd64",
+                "hostname": "linux-box",
+                "target": "dev@linux-box",
+                "remote": True,
+                "cpu": {"percent": 65.0, "logicalCores": 8},
+                "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                "disks": [{"path": "/srv", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+            },
+        })
+        self.assertEqual(res["statusBar"]["text"], "CPU 65% · MEM 50% · DISK 40%")
+        self.assertIn("[SSH: dev@linux-box]", res["statusBar"]["tooltip"])
+
+        err_res = plugin.dispatch("execute", {
+            "command": "dashboard",
+            "workspace": {"isRemote": True, "host": "dev@old-box", "os": "linux", "arch": "amd64"},
+            "hostMetricsError": "Remote server too old",
+        })
+        self.assertEqual(err_res["statusBar"]["text"], "CPU N/A · MEM N/A · DISK N/A")
+        self.assertEqual(err_res["statusBar"]["tone"], "muted")
+        self.assertIn("Remote metrics unavailable: Remote server too old", err_res["preview"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

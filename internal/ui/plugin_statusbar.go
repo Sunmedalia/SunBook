@@ -99,6 +99,34 @@ func (a *App) refreshPluginStatusBarsFor(pluginID string) {
 	}
 }
 
+// resetPluginStatusBars clears rendered values and forces an immediate fresh
+// poll on workspace switch or SSH connect/disconnect/reconnect so metrics or
+// host-scoped widgets from a previous host never remain visible.
+func (a *App) resetPluginStatusBars() {
+	if len(a.pluginStatusBars) == 0 {
+		return
+	}
+	now := time.Now()
+	changed := false
+	for _, st := range a.pluginStatusBars {
+		if st.HasValue || st.Text != "" {
+			changed = true
+		}
+		st.Text = ""
+		st.ShortText = ""
+		st.Tooltip = ""
+		st.Tone = ""
+		st.HasValue = false
+		st.InFlight = false
+		st.FailCount = 0
+		st.Generation++
+		st.NextPoll = now
+	}
+	if changed {
+		a.invalidate()
+	}
+}
+
 func (a *App) applyPluginStatusBarResult(pluginID, command string, settingsGen uint64, sb *plugin.StatusBarResult) {
 	if sb == nil || settingsGen != a.pluginSettingsGen(pluginID) {
 		return
@@ -189,7 +217,8 @@ func (a *App) runScheduledPluginStatusBars(now time.Time) {
 			return
 		}
 		id := s.Entry.Manifest.ID
-		values, err := s.Entry.Manifest.ResolveSettings(a.cfg.PluginSettings[id])
+		manifest := s.Entry.Manifest
+		values, err := manifest.ResolveSettings(a.effectivePluginSettings(id))
 		if err != nil {
 			st.FailCount++
 			st.NextPoll = now.Add(statusBarBackoff(item.EffectiveInterval(), st.FailCount))
@@ -198,11 +227,24 @@ func (a *App) runScheduledPluginStatusBars(now time.Time) {
 		st.InFlight = true
 		gen := st.Generation
 		settingsGen := a.pluginSettingsGen(id)
+		wsGen := a.workspaceGen
+		ws := a.workspace()
+		wsCtx := a.workspaceContextForPlugin()
 		defaultInterval := item.EffectiveInterval()
 		cmd := item.Command
 		go func() {
-			res, invokeErr := a.plugins.InvokeStatusBar(a.ctx, id, cmd, values)
+			hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, manifest, values, false)
+			res, invokeErr := a.plugins.InvokeStatusBarWithContext(a.ctx, id, plugin.Invocation{
+				Command:          cmd,
+				Settings:         values,
+				Workspace:        wsCtx,
+				HostMetrics:      hm,
+				HostMetricsError: hmErr,
+			})
 			a.postQuiet(func() {
+				if a.workspaceGen != wsGen {
+					return
+				}
 				cur := a.pluginStatusBars[key]
 				if cur == nil || cur.Generation != gen {
 					return

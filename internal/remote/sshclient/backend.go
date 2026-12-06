@@ -23,6 +23,7 @@ import (
 	"sunbook/internal/remote/mux"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/search"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/workspace"
 )
@@ -60,6 +61,12 @@ type RemoteBackend struct {
 	searchSeq atomic.Uint64
 	searchMu  sync.Mutex
 	searches  map[uint64]*searchWaiter
+
+	lspStderrMu sync.Mutex
+	lspStderr   map[uint32]*lsp.TailBuffer
+
+	proxyMu sync.Mutex
+	proxy   *remoteProxy
 }
 
 var defaultReconnectDelays = []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
@@ -79,6 +86,7 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 		boot:            boot,
 		state:           workspace.StateConnecting,
 		searches:        make(map[uint64]*searchWaiter),
+		lspStderr:       make(map[uint32]*lsp.TailBuffer),
 	}
 	rb.target.IsRemote = true
 	if err := rb.attachTransport(ctx, rw, nil, token, buildID, nil); err != nil {
@@ -110,6 +118,7 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 		state:         workspace.StateConnecting,
 		stateListener: runner.opts.OnState,
 		searches:      make(map[uint64]*searchWaiter),
+		lspStderr:     make(map[uint32]*lsp.TailBuffer),
 	}
 	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID, nil); err != nil {
 		return nil, err
@@ -462,6 +471,16 @@ func (r *RemoteBackend) Handle(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc
 				}
 			}
 		}
+	case protocol.NotifyLSPStderr:
+		var n protocol.LSPStderrNotification
+		if json.Unmarshal(*req.Params, &n) == nil && n.Data != "" {
+			r.lspStderrMu.Lock()
+			buf := r.lspStderr[n.StreamID]
+			r.lspStderrMu.Unlock()
+			if buf != nil {
+				_, _ = buf.Write([]byte(n.Data))
+			}
+		}
 	}
 }
 
@@ -557,6 +576,14 @@ func (r *RemoteBackend) Close() error {
 	r.muxSess = nil
 	r.tunnelCancel = nil
 	r.mu.Unlock()
+
+	r.proxyMu.Lock()
+	prx := r.proxy
+	r.proxy = nil
+	r.proxyMu.Unlock()
+	if prx != nil {
+		prx.close()
+	}
 
 	retireTransport(m, cancel)
 	return nil
@@ -900,12 +927,29 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 	if err != nil {
 		return nil, err
 	}
+	stderrBuf := lsp.NewTailBuffer(16 * 1024)
+	r.lspStderrMu.Lock()
+	if r.lspStderr == nil {
+		r.lspStderr = make(map[uint32]*lsp.TailBuffer)
+	}
+	r.lspStderr[st.ID()] = stderrBuf
+	r.lspStderrMu.Unlock()
+
+	clearStderr := func() {
+		r.lspStderrMu.Lock()
+		if r.lspStderr[st.ID()] == stderrBuf {
+			delete(r.lspStderr, st.ID())
+		}
+		r.lspStderrMu.Unlock()
+	}
+
 	var res protocol.LSPOpenResult
 	if err := rpcOnConn(ctx, conn, protocol.MethodLSPOpen, protocol.LSPOpenParams{
 		StreamID: st.ID(),
 		Root:     root,
 		Server:   server,
 	}, &res); err != nil {
+		clearStderr()
 		_ = st.Close()
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{StreamID: st.ID()}, nil)
@@ -915,13 +959,14 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 	var closeOnce sync.Once
 	closeExtra := func() {
 		closeOnce.Do(func() {
+			defer clearStderr()
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = rpcOnConn(cctx, conn, protocol.MethodLSPClose, protocol.LSPCloseParams{ID: res.ID, StreamID: st.ID()}, nil)
 			cancel()
 			_ = st.Close()
 		})
 	}
-	client, err := lsp.StartStream(ctx, root, server, st, nil, closeExtra, onDiagnostics, onMessage)
+	client, err := lsp.StartStreamWithStderr(ctx, root, server, st, stderrBuf, nil, closeExtra, onDiagnostics, onMessage)
 	if err != nil {
 		closeExtra()
 		return nil, err
@@ -951,11 +996,11 @@ func (b *remotePTYBackend) Resize(w, h int) error {
 	defer cancel()
 	return rpcOnConn(ctx, b.conn, protocol.MethodPTYResize, protocol.PTYResizeParams{ID: b.id, Width: w, Height: h}, nil)
 }
-func (b *remotePTYBackend) Inspect(shell string) (terminal.Inspection, bool) {
+func (b *remotePTYBackend) Inspect(shell, title string) (terminal.Inspection, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var res protocol.PTYInspectResult
-	if err := rpcOnConn(ctx, b.conn, protocol.MethodPTYInspect, protocol.PTYInspectParams{ID: b.id, Shell: shell}, &res); err != nil {
+	if err := rpcOnConn(ctx, b.conn, protocol.MethodPTYInspect, protocol.PTYInspectParams{ID: b.id, Shell: shell, Title: title}, &res); err != nil {
 		return terminal.Inspection{}, false
 	}
 	return res.Inspection, true
@@ -1020,4 +1065,42 @@ func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, 
 	fmt.Fprintf(&out, "Remote SSH Target: %s (%s/%s)\n\n", r.Target().Authority(), r.Target().OS, r.Target().Arch)
 	out.WriteString(res.Value)
 	return out.String(), nil
+}
+
+func (r *RemoteBackend) SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
+	clean, err := sysmetrics.SanitizeDiskPaths(diskPaths)
+	if err != nil {
+		return sysmetrics.Snapshot{}, err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	var snap sysmetrics.Snapshot
+	if err := r.rpc(ctx, protocol.MethodSysMetrics, protocol.SysMetricsParams{DiskPaths: clean}, &snap); err != nil {
+		return sysmetrics.Snapshot{}, err
+	}
+	snap.Remote = true
+	snap.Target = r.Target().Authority()
+	return snap, nil
+}
+
+func (r *RemoteBackend) LookPath(ctx context.Context, command string) (string, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	var res protocol.LookPathResult
+	if err := r.rpc(ctx, protocol.MethodHostLookPath, protocol.PathParams{Path: command}, &res); err != nil {
+		return "", err
+	}
+	if !res.Found {
+		if res.Error != "" {
+			return "", errors.New(res.Error)
+		}
+		return "", fmt.Errorf("executable %q not found on remote PATH", command)
+	}
+	return res.Path, nil
 }

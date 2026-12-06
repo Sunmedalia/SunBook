@@ -124,15 +124,23 @@ def build_status_bar(snapshot, cfg):
         relevant.append(disk_pct)
     tone = _compute_tone(relevant, cfg)
 
-    tip_parts = [f"CPU {_fmt_pct(cpu_pct, 1)}"]
-    if cpu.get("loadAvg"):
-        tip_parts[-1] += f" (load {cpu['loadAvg'][0]:.2f})"
-    if mem.get("totalBytes"):
-        tip_parts.append(f"Mem {format_bytes(mem['usedBytes'])}/{format_bytes(mem['totalBytes'])} ({_fmt_pct(mem_pct, 1)})")
+    tip_parts = []
+    if snapshot.get("remote"):
+        target = snapshot.get("target") or ""
+        tip_parts.append(f"[SSH: {target}]" if target else "[SSH]")
+    if snapshot.get("remote") and cpu_pct is None and mem_pct is None and disk_pct is None and cpu.get("note"):
+        tip_parts.append(cpu["note"])
     else:
-        tip_parts.append(f"Mem {_fmt_pct(mem_pct, 1)}")
-    if disk:
-        tip_parts.append(f"Disk {disk['path']} {format_bytes(disk['usedBytes'])}/{format_bytes(disk['totalBytes'])} ({_fmt_pct(disk_pct, 1)})")
+        cpu_tip = f"CPU {_fmt_pct(cpu_pct, 1)}"
+        if cpu.get("loadAvg"):
+            cpu_tip += f" (load {cpu['loadAvg'][0]:.2f})"
+        tip_parts.append(cpu_tip)
+        if mem.get("totalBytes"):
+            tip_parts.append(f"Mem {format_bytes(mem['usedBytes'])}/{format_bytes(mem['totalBytes'])} ({_fmt_pct(mem_pct, 1)})")
+        else:
+            tip_parts.append(f"Mem {_fmt_pct(mem_pct, 1)}")
+        if disk:
+            tip_parts.append(f"Disk {disk['path']} {format_bytes(disk['usedBytes'])}/{format_bytes(disk['totalBytes'])} ({_fmt_pct(disk_pct, 1)})")
     tip_parts.append("Click for dashboard")
     tooltip = _truncate_utf8(" · ".join(tip_parts), 196)
 
@@ -145,6 +153,20 @@ def build_status_bar(snapshot, cfg):
     }
 
 
+def _format_host_label(snapshot):
+    if not snapshot.get("remote"):
+        return snapshot.get("platform", "")
+    target = snapshot.get("target") or ""
+    label = f"SSH {target}" if target else "SSH"
+    hostname = snapshot.get("hostname") or ""
+    if hostname and hostname != target:
+        label += f" ({hostname})"
+    platform = snapshot.get("platform") or ""
+    if platform:
+        label += f" · {platform}"
+    return label
+
+
 def render_dashboard_markdown(snapshot, cfg, live_note=""):
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
@@ -154,8 +176,10 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
     lines = [
         "# System Monitor",
         "",
-        f"Updated: `{snapshot['timestamp']}` · Host: `{snapshot['platform']}`",
+        f"Updated: `{snapshot['timestamp']}` · Host: `{_format_host_label(snapshot)}`",
     ]
+    if snapshot.get("remote") and cpu.get("percent") is None and mem.get("percent") is None and cpu.get("note"):
+        lines.extend(["", f"> Remote metrics unavailable: {cpu['note']}"])
     if live_note:
         lines.extend(["", f"> {live_note}"])
 
@@ -274,7 +298,7 @@ def render_snapshot_body(snapshot, cfg):
     disks = snapshot.get("disks", [])
     lines = [
         f"Updated:  {snapshot['timestamp']}",
-        f"Platform: {snapshot['platform']}",
+        f"Target:   {_format_host_label(snapshot)}" if snapshot.get("remote") else f"Platform: {snapshot['platform']}",
         "",
         f"CPU:      {_fmt_pct(cpu.get('percent'), 1):>6}  [{render_bar(cpu.get('percent'), 20)}]  ({_status_level(cpu.get('percent'), cfg)})",
     ]
@@ -322,6 +346,57 @@ class SystemMonitorApp:
         self._live_started = None
         self._live_last_sample = 0.0
         self._live_cached = None
+        self._live_host_key = ""
+
+    def _host_key(self):
+        if self.plugin is None:
+            return "local"
+        if self.plugin.host_metrics and self.plugin.host_metrics.get("remote"):
+            return "ssh:" + str(self.plugin.host_metrics.get("target") or "")
+        if self.plugin.workspace and self.plugin.workspace.get("isRemote"):
+            return "ssh:" + str(self.plugin.workspace.get("host") or "")
+        return "local"
+
+    def _collect_snapshot(self, cfg):
+        if self.plugin is not None:
+            hm = self.plugin.host_metrics
+            ws = self.plugin.workspace
+            if hm is not None:
+                remote = bool(hm.get("remote")) or bool(ws and ws.get("isRemote"))
+                target = hm.get("target") or (ws.get("host") if ws else "") or hm.get("hostname") or ""
+                return {
+                    "timestamp": hm.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "platform": hm.get("platform") or "remote",
+                    "hostname": hm.get("hostname") or "",
+                    "target": target,
+                    "remote": remote,
+                    "cpu": dict(hm.get("cpu") or {}),
+                    "memory": dict(hm.get("memory") or {}),
+                    "disks": list(hm.get("disks") or []),
+                }
+            if self.plugin.host_metrics_error or (ws and ws.get("isRemote")):
+                err_msg = (self.plugin.host_metrics_error or "").strip()
+                if not err_msg:
+                    err_msg = "Remote host metrics unavailable; update or reconnect the Remote-SSH server."
+                platform = "remote"
+                target = ""
+                if ws:
+                    target = ws.get("host") or ""
+                    os_name = ws.get("os") or ""
+                    arch = ws.get("arch") or ""
+                    if os_name or arch:
+                        platform = f"{os_name}/{arch}".strip("/")
+                return {
+                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "platform": platform,
+                    "hostname": "",
+                    "target": target,
+                    "remote": True,
+                    "cpu": {"note": err_msg},
+                    "memory": {"error": err_msg},
+                    "disks": [],
+                }
+        return self.collector.collect(cfg["diskPaths"])
 
     def _with_status_bar(self, result, snapshot, cfg):
         if self.plugin is not None and "statusbar.v1" in self.plugin.capabilities:
@@ -330,7 +405,7 @@ class SystemMonitorApp:
 
     def status_bar(self, _document):
         cfg = parse_settings(self.plugin.settings if self.plugin else {})
-        snapshot = self.collector.collect(cfg["diskPaths"])
+        snapshot = self._collect_snapshot(cfg)
         sb = build_status_bar(snapshot, cfg)
         result = {"message": sb["text"]}
         if self.plugin is None or "statusbar.v1" in self.plugin.capabilities:
@@ -339,7 +414,7 @@ class SystemMonitorApp:
 
     def snapshot(self, _document):
         cfg = parse_settings(self.plugin.settings if self.plugin else {})
-        snapshot = self.collector.collect(cfg["diskPaths"])
+        snapshot = self._collect_snapshot(cfg)
         result = {
             "title": "System Usage Snapshot",
             "body": render_snapshot_body(snapshot, cfg),
@@ -350,7 +425,8 @@ class SystemMonitorApp:
         cfg = parse_settings(self.plugin.settings if self.plugin else {})
         self._live_started = None
         self._live_cached = None
-        snapshot = self.collector.collect(cfg["diskPaths"])
+        self._live_host_key = ""
+        snapshot = self._collect_snapshot(cfg)
         if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
             result = {
                 "title": "System Monitor",
@@ -375,10 +451,12 @@ class SystemMonitorApp:
             return self.snapshot(_document)
 
         now = self.clock()
-        if self._live_started is None:
+        host_key = self._host_key()
+        if self._live_started is None or self._live_host_key != host_key:
             self._live_started = now
             self._live_last_sample = 0.0
             self._live_cached = None
+            self._live_host_key = host_key
 
         elapsed = now - self._live_started
         duration = cfg["liveDuration"]
@@ -386,7 +464,7 @@ class SystemMonitorApp:
         can_poll = self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
 
         if self._live_cached is None or (now - self._live_last_sample) >= cfg["refreshInterval"] or should_stop:
-            self._live_cached = self.collector.collect(cfg["diskPaths"])
+            self._live_cached = self._collect_snapshot(cfg)
             self._live_last_sample = now
 
         snapshot = self._live_cached

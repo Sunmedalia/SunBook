@@ -301,3 +301,80 @@ func TestServeRecoversPanicAndStaysAlive(t *testing.T) {
 		t.Fatalf("expected panic logged to stderr, got %q", errBuf.String())
 	}
 }
+
+func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
+	var gotCtx *CallContext
+	p := New(map[string]Handler{
+		"inspect": func(ctx *CallContext) (Result, error) {
+			gotCtx = ctx
+			return Result{Message: "ok"}, nil
+		},
+	})
+	if _, err := p.Dispatch("initialize", mustRaw(t, map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"host.metrics.v1", "workspace.context.v1", "network.proxy.v1"},
+	})); err != nil {
+		t.Fatalf("initialize failed: %v", err)
+	}
+
+	cpuPct := 42.5
+	_, rpcErr := p.Dispatch("execute", mustRaw(t, map[string]any{
+		"command": "inspect",
+		"workspace": map[string]any{
+			"isRemote": true,
+			"host":     "dev@gpu-01",
+			"os":       "linux",
+			"arch":     "amd64",
+			"root":     "/srv/app",
+		},
+		"hostMetrics": map[string]any{
+			"timestamp": "2026-12-06 18:00:00",
+			"platform":  "linux/amd64",
+			"hostname":  "gpu-01",
+			"target":    "dev@gpu-01",
+			"remote":    true,
+			"cpu": map[string]any{
+				"percent":      cpuPct,
+				"logicalCores": 16,
+			},
+			"memory": map[string]any{
+				"totalBytes":     16000000000,
+				"usedBytes":      8000000000,
+				"availableBytes": 8000000000,
+				"percent":        50.0,
+			},
+			"disks": []map[string]any{
+				{"path": "/data", "totalBytes": 1000, "usedBytes": 600, "availableBytes": 400, "percent": 60.0},
+			},
+		},
+		"hostMetricsError": "",
+		"networkProxy":     "http://sunbook:tok123@127.0.0.1:43210",
+	}))
+	if rpcErr != nil {
+		t.Fatalf("execute failed: %v", rpcErr)
+	}
+	if gotCtx == nil || gotCtx.Workspace == nil || !gotCtx.Workspace.IsRemote || gotCtx.Workspace.Host != "dev@gpu-01" {
+		t.Fatalf("unexpected workspace context: %+v", gotCtx)
+	}
+	if gotCtx.HostMetrics == nil || !gotCtx.HostMetrics.Remote || gotCtx.HostMetrics.CPU.Percent == nil || *gotCtx.HostMetrics.CPU.Percent != 42.5 {
+		t.Fatalf("unexpected hostMetrics: %+v", gotCtx.HostMetrics)
+	}
+	if len(gotCtx.HostMetrics.Disks) != 1 || gotCtx.HostMetrics.Disks[0].Path != "/data" {
+		t.Fatalf("unexpected hostMetrics disks: %+v", gotCtx.HostMetrics.Disks)
+	}
+	if gotCtx.NetworkProxy != "http://sunbook:tok123@127.0.0.1:43210" {
+		t.Fatalf("unexpected networkProxy: %q", gotCtx.NetworkProxy)
+	}
+
+	// Wrong types must fail with -32602.
+	for _, bad := range []map[string]any{
+		{"command": "inspect", "workspace": "bad"},
+		{"command": "inspect", "hostMetrics": []int{1, 2}},
+		{"command": "inspect", "hostMetricsError": 123},
+		{"command": "inspect", "networkProxy": true},
+	} {
+		if _, err := p.Dispatch("execute", mustRaw(t, bad)); err == nil || err.Code != -32602 {
+			t.Fatalf("expected -32602 for %+v, got %v", bad, err)
+		}
+	}
+}

@@ -24,6 +24,7 @@ import (
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/remote/mux"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/workspace"
 )
 
@@ -41,13 +42,14 @@ type Options struct {
 
 // Server owns the Unix socket listener and active remote client sessions.
 type Server struct {
-	opts   Options
-	token  string
-	local  *workspace.LocalBackend
-	ln     net.Listener
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	opts    Options
+	token   string
+	local   *workspace.LocalBackend
+	metrics *sysmetrics.Collector
+	ln      net.Listener
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
 
 	mu          sync.Mutex
 	activeConns int
@@ -106,6 +108,7 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 		opts:     opts,
 		token:    token,
 		local:    workspace.NewLocalBackend(),
+		metrics:  sysmetrics.NewCollector(150 * time.Millisecond),
 		ln:       ln,
 		ctx:      ctx,
 		cancel:   cancel,
@@ -292,6 +295,24 @@ type openingLSPState struct {
 	canceled bool
 }
 
+type managedTunnel struct {
+	streamID uint32
+	conn     net.Conn
+	stream   *mux.Stream
+	once     sync.Once
+}
+
+func (t *managedTunnel) stop() {
+	t.once.Do(func() {
+		if t.conn != nil {
+			_ = t.conn.Close()
+		}
+		if t.stream != nil {
+			_ = t.stream.Close()
+		}
+	})
+}
+
 type clientSession struct {
 	srv     *Server
 	mux     *mux.Session
@@ -311,6 +332,7 @@ type clientSession struct {
 	lspsByStream       map[uint32]*managedLSP
 	openingLSP         map[uint32]*openingLSPState
 	canceledLSPStreams map[uint32]struct{}
+	tunnels            map[uint32]*managedTunnel
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
@@ -326,6 +348,7 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		lspsByStream:       make(map[uint32]*managedLSP),
 		openingLSP:         make(map[uint32]*openingLSPState),
 		canceledLSPStreams: make(map[uint32]struct{}),
+		tunnels:            make(map[uint32]*managedTunnel),
 	}
 }
 
@@ -372,6 +395,11 @@ func (c *clientSession) close() {
 		opening = append(opening, op)
 	}
 	clear(c.canceledLSPStreams)
+	tunnels := make([]*managedTunnel, 0, len(c.tunnels))
+	for _, tun := range c.tunnels {
+		tunnels = append(tunnels, tun)
+	}
+	clear(c.tunnels)
 	c.mu.Unlock()
 
 	c.cancel()
@@ -385,6 +413,9 @@ func (c *clientSession) close() {
 	}
 	for _, l := range lsps {
 		l.stop()
+	}
+	for _, tun := range tunnels {
+		tun.stop()
 	}
 	for _, op := range opening {
 		<-op.done

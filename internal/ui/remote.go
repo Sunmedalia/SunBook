@@ -571,6 +571,7 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 				if detail == "" {
 					a.notify("Reconnected to SSH: " + rb.Target().Authority())
 				}
+				a.bumpWorkspaceGeneration()
 				a.scanTree()
 				a.refreshGit()
 			}
@@ -678,6 +679,7 @@ func (a *App) reconnectRemote() {
 				return
 			}
 			a.notify("Reconnected to " + rb.Target().Authority())
+			a.bumpWorkspaceGeneration()
 			a.scanTree()
 			a.refreshGit()
 		})

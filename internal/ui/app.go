@@ -25,6 +25,7 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
 	"sunbook/internal/syntax"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -130,10 +131,24 @@ type docSyntaxState struct {
 	lastQueryThemeSeq int
 	lastQueryRanges   []syntax.ByteRange
 }
+type hostMetricsCacheKey struct {
+	ws        workspace.Backend
+	diskPaths string
+}
+
+type hostMetricsCacheEntry struct {
+	snap      sysmetrics.Snapshot
+	err       error
+	fetchedAt time.Time
+}
+
 type App struct {
 	screen                                                tcell.Screen
 	cfg                                                   config.Config
 	ws                                                    workspace.Backend
+	workspaceGen                                          uint64
+	hostMetricsMu                                         sync.Mutex
+	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
 	localRoot                                             string
 	root                                                  string

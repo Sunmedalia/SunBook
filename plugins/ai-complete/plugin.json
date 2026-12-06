@@ -1,7 +1,7 @@
 {
   "id": "ai-complete",
   "name": "AI Complete",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "apiVersion": 1,
   "description": "AI inline ghost-text code completion (auto-detected FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
   "command": ["./ai-complete"],
@@ -72,6 +72,13 @@
       "minimum": 2,
       "maximum": 60,
       "description": "HTTP request timeout in seconds (2–60)"
+    },
+    {
+      "id": "use-ssh-network",
+      "title": "Route via SSH Server Network",
+      "type": "string",
+      "default": "no",
+      "description": "When connected to Remote-SSH, route API requests through the SSH server network (e.g. Ollama on the remote server): yes or no"
     }
   ],
   "settingsTestCommand": "test-connection"

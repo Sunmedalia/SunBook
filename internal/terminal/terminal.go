@@ -104,7 +104,7 @@ type Backend interface {
 	Wait() error
 	// Inspect returns foreground process metadata for remote backends; local
 	// backends return ok=false and use the local OS process table instead.
-	Inspect(shell string) (Inspection, bool)
+	Inspect(shell, title string) (Inspection, bool)
 }
 
 // Session owns the PTY and emulator. The UI applies output through Feed or

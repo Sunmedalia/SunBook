@@ -7,6 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -785,5 +788,167 @@ func TestRemoteStartLSPCancelBeforeOpenReplyAndHotReconfigure(t *testing.T) {
 
 	if _, err := os.Stat(overlapFile); !os.IsNotExist(err) {
 		t.Fatal("replacement LSP #2 observed old remote LSP #1 still running (cache overlap)")
+	}
+}
+
+func TestRemoteSystemMetricsLookPathLSPStderrAndNetworkProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-phase-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.5",
+		BuildID:      "0.5.5-phase-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.5-phase-test", workspace.Target{
+		IsRemote:    true,
+		User:        "dev",
+		Host:        "gpu-host",
+		DisplayHost: "dev@gpu-host",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	// 1. sys.metrics RPC returns remote host metrics and rejects relative paths.
+	snap, err := rb.SystemMetrics(ctx, []string{"/"})
+	if err != nil {
+		t.Fatalf("SystemMetrics failed: %v", err)
+	}
+	if !snap.Remote || snap.Target != "dev@gpu-host" || snap.CPU.LogicalCores < 1 || snap.Memory.TotalBytes == 0 || len(snap.Disks) != 1 {
+		t.Fatalf("unexpected remote metrics snapshot: %+v", snap)
+	}
+	if _, err := rb.SystemMetrics(ctx, []string{"relative/path"}); err == nil {
+		t.Fatal("expected relative disk path rejection")
+	}
+
+	// 2. host.lookPath RPC resolves existing commands and rejects missing ones.
+	shPath, err := rb.LookPath(ctx, "sh")
+	if err != nil || shPath == "" {
+		t.Fatalf("LookPath(sh) = (%q, %v)", shPath, err)
+	}
+	if _, err := rb.LookPath(ctx, "nonexistent-sunbook-binary-xyz"); err == nil {
+		t.Fatal("expected LookPath error for missing binary")
+	}
+
+	// 3. Remote LSP stderr streaming: startup failure captures remote stderr line in error.
+	root := t.TempDir()
+	_, err = rb.StartLSP(ctx, root, config.Server{
+		Command: "/bin/sh",
+		Args:    []string{"-c", `echo "remote lsp startup boom" >&2; exit 1`},
+	}, func(lsp.Diagnostics) {}, func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "remote lsp startup boom") {
+		t.Fatalf("expected remote startup stderr in StartLSP error, got: %v", err)
+	}
+
+	// 4. Remote LSP stderr streaming: running LSP streams stderr into client.RecentStderr().
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspScript := filepath.Join(root, "stderr-lsp.sh")
+	body := "#!/bin/sh\necho \"live remote lsp stderr marker\" >&2\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspScript, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client, err := rb.StartLSP(ctx, root, config.Server{Command: lspScript}, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP(stderr-lsp) failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(client.RecentStderr(), "live remote lsp stderr marker") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(client.RecentStderr(), "live remote lsp stderr marker") {
+		t.Fatalf("missing streamed remote LSP stderr, got %q", client.RecentStderr())
+	}
+	client.Close()
+
+	// 5. RemoteProxyURL: HTTP proxy, HTTPS CONNECT tunnel, and 407 auth rejection.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-via-ssh-http"))
+	}))
+	defer httpSrv.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-via-ssh-connect"))
+	}))
+	defer tlsSrv.Close()
+
+	proxyURLStr, err := rb.RemoteProxyURL(ctx)
+	if err != nil {
+		t.Fatalf("RemoteProxyURL failed: %v", err)
+	}
+	proxyURL, err := url.Parse(proxyURLStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Authenticated plain HTTP request through SSH proxy.
+	httpClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := httpClient.Get(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("proxied HTTP GET failed: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != "hello-via-ssh-http" {
+		t.Fatalf("proxied HTTP response = (%d, %q)", resp.StatusCode, string(b))
+	}
+
+	// Authenticated HTTPS CONNECT tunnel through SSH proxy.
+	tlsTransport := tlsSrv.Client().Transport.(*http.Transport).Clone()
+	tlsTransport.Proxy = http.ProxyURL(proxyURL)
+	tlsClient := &http.Client{Transport: tlsTransport, Timeout: 5 * time.Second}
+	respTLS, err := tlsClient.Get(tlsSrv.URL)
+	if err != nil {
+		t.Fatalf("proxied HTTPS GET failed: %v", err)
+	}
+	bTLS, _ := io.ReadAll(respTLS.Body)
+	respTLS.Body.Close()
+	if respTLS.StatusCode != 200 || string(bTLS) != "hello-via-ssh-connect" {
+		t.Fatalf("proxied HTTPS response = (%d, %q)", respTLS.StatusCode, string(bTLS))
+	}
+
+	// Unauthenticated request to the proxy must be rejected with 407.
+	unauthProxy := &url.URL{Scheme: "http", Host: proxyURL.Host}
+	unauthClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(unauthProxy)},
+		Timeout:   5 * time.Second,
+	}
+	resp407, err := unauthClient.Get(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("unauthenticated proxy request error: %v", err)
+	}
+	resp407.Body.Close()
+	if resp407.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("expected 407 for unauthenticated proxy request, got %d", resp407.StatusCode)
 	}
 }

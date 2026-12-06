@@ -430,3 +430,75 @@ func TestSaveCompactUIPersistsAndPreservesOtherSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestHostPluginSettingsPersistenceAndReset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"tabSize":4}`+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	global := map[string]map[string]any{
+		"lsp-rust":   {"command": "rust-analyzer"},
+		"ai-explain": {"endpoint": "http://127.0.0.1:11434/v1/chat/completions", "api-key": "global-secret"},
+	}
+	hosts := map[string]map[string]map[string]any{
+		"dev@box-a": {
+			"lsp-rust":   {"command": "/opt/rust/bin/rust-analyzer"},
+			"ai-explain": {"use-ssh-network": "yes", "api-key": "host-a-secret"},
+		},
+		"dev@box-b": {
+			"lsp-rust": {"command": "/usr/local/bin/rust-analyzer"},
+		},
+	}
+	if err := SaveAllPluginSettings(path, global, hosts); err != nil {
+		t.Fatalf("SaveAllPluginSettings failed: %v", err)
+	}
+	info, err := os.Stat(PluginSettingsPath(path))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("plugin settings file mode = %v, err = %v; want 0600", info.Mode().Perm(), err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.PluginSettings["lsp-rust"]["command"] != "rust-analyzer" {
+		t.Fatalf("unexpected global settings: %+v", loaded.PluginSettings)
+	}
+	if loaded.HostPluginSettings["dev@box-a"]["lsp-rust"]["command"] != "/opt/rust/bin/rust-analyzer" ||
+		loaded.HostPluginSettings["dev@box-a"]["ai-explain"]["use-ssh-network"] != "yes" ||
+		loaded.HostPluginSettings["dev@box-b"]["lsp-rust"]["command"] != "/usr/local/bin/rust-analyzer" {
+		t.Fatalf("unexpected host overrides: %+v", loaded.HostPluginSettings)
+	}
+	// General config serialization must never include host secrets.
+	encoded, _ := json.Marshal(loaded)
+	if strings.Contains(string(encoded), "host-a-secret") || strings.Contains(string(encoded), "global-secret") {
+		t.Fatal("secrets leaked into general config JSON")
+	}
+
+	// Saving global settings with SavePluginSettings must preserve hostOverrides on disk.
+	global["lsp-rust"]["command"] = "rust-analyzer-v2"
+	if err := SavePluginSettings(path, global); err != nil {
+		t.Fatalf("SavePluginSettings failed: %v", err)
+	}
+	loaded2, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after SavePluginSettings failed: %v", err)
+	}
+	if loaded2.PluginSettings["lsp-rust"]["command"] != "rust-analyzer-v2" {
+		t.Fatalf("global update did not persist: %+v", loaded2.PluginSettings)
+	}
+	if loaded2.HostPluginSettings["dev@box-a"]["lsp-rust"]["command"] != "/opt/rust/bin/rust-analyzer" {
+		t.Fatalf("SavePluginSettings clobbered hostOverrides: %+v", loaded2.HostPluginSettings)
+	}
+
+	// Resetting hostOverrides clears them on disk.
+	if err := SaveAllPluginSettings(path, global, nil); err != nil {
+		t.Fatalf("SaveAllPluginSettings reset failed: %v", err)
+	}
+	loaded3, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after reset failed: %v", err)
+	}
+	if len(loaded3.HostPluginSettings) != 0 {
+		t.Fatalf("expected empty HostPluginSettings after reset, got %+v", loaded3.HostPluginSettings)
+	}
+}
