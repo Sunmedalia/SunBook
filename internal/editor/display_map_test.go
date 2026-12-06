@@ -248,6 +248,38 @@ func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
 			wantInlays: 0,
 		},
 		{
+			name:       "three-cell U+2E3A glyph reserves 3 cells against leading inlay",
+			line:       "\u2e3a",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:      4,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("\u2e3a"), Width: 4}},
+			wantInlays: 1,
+		},
+		{
+			name:       "three-cell U+2E3A glyph omits leading inlay when width equals 3",
+			line:       "\u2e3a",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:      3,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("\u2e3a"), Width: 3}},
+			wantInlays: 0,
+		},
+		{
+			name:       "four-cell U+2E3B glyph reserves 4 cells against leading inlay",
+			line:       "\u2e3b",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:      5,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("\u2e3b"), Width: 5}},
+			wantInlays: 1,
+		},
+		{
+			name:       "four-cell U+2E3B glyph omits leading inlay when width equals 4",
+			line:       "\u2e3b",
+			inlays:     []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:      4,
+			wantSegs:   []WrapSegment{{StartByte: 0, EndByte: len("\u2e3b"), Width: 4}},
+			wantInlays: 0,
+		},
+		{
 			name:   "boundary inlay moves to next segment with accurate widths",
 			line:   "ab",
 			inlays: []InlineVirtual{{ByteOffset: 1, Text: "XX", Kind: InlineVirtualInlayHint}},
@@ -374,6 +406,25 @@ func TestClampInlaysForWidthLongLineAndUnicode(t *testing.T) {
 	}, 3, 4)
 	if len(gotTab) != 1 || gotTab[0].Text != "X…" {
 		t.Fatalf("tab grapheme clamp = %+v, want X…", gotTab)
+	}
+
+	// 3-cell U+2E3A and 4-cell U+2E3B graphemes reserve their exact widths.
+	got3 := clampInlaysForWidth("\u2e3a", []InlineVirtual{
+		{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint},
+	}, 4, 4)
+	if len(got3) != 1 || got3[0].Text != "…" {
+		t.Fatalf("U+2E3A width-4 clamp = %+v, want …", got3)
+	}
+	got4 := clampInlaysForWidth("\u2e3b", []InlineVirtual{
+		{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint},
+	}, 5, 4)
+	if len(got4) != 1 || got4[0].Text != "…" {
+		t.Fatalf("U+2E3B width-5 clamp = %+v, want …", got4)
+	}
+	if got4Omit := clampInlaysForWidth("\u2e3b", []InlineVirtual{
+		{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint},
+	}, 4, 4); len(got4Omit) != 0 {
+		t.Fatalf("U+2E3B width-4 clamp = %+v, want omitted", got4Omit)
 	}
 }
 

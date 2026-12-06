@@ -342,6 +342,39 @@ func TestNarrowViewportLeadingInlayKeepsSourceCursorAndClickConsistent(t *testin
 	if col := editor.VisualColForOffset("Q", p.EditorRows[0], 0, a.docTabSize(v.Doc)); col != 0 {
 		t.Fatalf("1-col VisualColForOffset(0) = %d, want 0", col)
 	}
+
+	// 3-cell (U+2E3A) and 4-cell (U+2E3B) glyphs must also remain visible after a leading inlay.
+	for _, tc := range []struct {
+		glyph     string
+		textWidth int
+		wantCol   int
+	}{
+		{glyph: "\u2e3a", textWidth: 4, wantCol: 1},
+		{glyph: "\u2e3b", textWidth: 5, wantCol: 1},
+	} {
+		a2, _ := testApp(t)
+		a2.cfg.WordWrap = "on"
+		insertSource(a2, tc.glyph)
+		v2 := a2.view()
+		v2.Set(0, false)
+		p2 := a2.activeEditorPane()
+		g2 := a2.gutter(v2)
+		p2.BodyRect.W = g2 + a2.editorScrollbarWidthForPane(p2) + tc.textWidth
+		v2.Doc.Buffer.Marks().ReplaceNamespace(inlayHintNamespace, buildInlayHintMarks(v2.Doc.Buffer, []lsp.InlayHint{
+			{Position: lsp.Position{}, Label: "XX"},
+		}))
+		a2.drawEditorPane(p2)
+		gotWide := screenRowSlice(a2, p2.BodyRect.X+g2, p2.BodyRect.Y, tc.textWidth)
+		if !strings.Contains(gotWide, tc.glyph) {
+			t.Fatalf("%d-col row hid wide source glyph %U: %q", tc.textWidth, []rune(tc.glyph)[0], gotWide)
+		}
+		if col := editor.VisualColForOffset(tc.glyph, p2.EditorRows[0], 0, a2.docTabSize(v2.Doc)); col != tc.wantCol {
+			t.Fatalf("wide glyph %U VisualColForOffset(0) = %d, want %d", []rune(tc.glyph)[0], col, tc.wantCol)
+		}
+		if off := a2.offsetAtPane(p2, p2.BodyRect.X+g2+tc.wantCol, p2.BodyRect.Y); off != 0 {
+			t.Fatalf("click on wide glyph %U mapped to %d, want 0", []rune(tc.glyph)[0], off)
+		}
+	}
 }
 
 func TestSplitPaneInlayPartialFailureRetriesBoundedAndStopsOnPermanentError(t *testing.T) {

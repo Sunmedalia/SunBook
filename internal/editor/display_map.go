@@ -534,15 +534,6 @@ func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int
 			continue
 		}
 
-		// Terminal graphemes are at most 2 cells wide; skip line inspection entirely
-		// when the hint cluster clearly leaves room for any following grapheme.
-		if hintTotal+2 <= width {
-			if copied {
-				out = append(out, inlays[groupStart:i]...)
-			}
-			continue
-		}
-
 		gw := graphemeWidthAt(line, off)
 		budget := max(0, width-gw)
 		if hintTotal <= budget {
