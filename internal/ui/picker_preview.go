@@ -13,6 +13,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/syntax"
+	"sunbook/internal/text"
 	"sunbook/internal/workspace"
 )
 
@@ -48,9 +49,13 @@ type pickerPreview struct {
 	LoadingPath  string
 	LoadingTheme int
 	LoadingSyntx string
-	Data         *pickerPreviewData
-	ManualTop    int
-	HasManual    bool
+	// LoadingBuf and LoadingDocVer identify the document version an in-flight
+	// open-document highlight was started for (nil for file loads).
+	LoadingBuf    *text.Buffer
+	LoadingDocVer int
+	Data          *pickerPreviewData
+	ManualTop     int
+	HasManual     bool
 }
 
 type pickerPreviewCache struct {
@@ -251,7 +256,7 @@ func (a *App) syncPickerPreview(m *modal) {
 			}
 		}
 		p.Data = data
-		if p.Loading && p.LoadingPath == path && p.LoadingTheme == a.themeSeq && p.LoadingSyntx == a.themeSyntax {
+		if p.Loading && p.LoadingPath == path && p.LoadingTheme == a.themeSeq && p.LoadingSyntx == a.themeSyntax && p.LoadingBuf == doc.Buffer && p.LoadingDocVer == doc.Buffer.Version {
 			return
 		}
 		p.Seq++
@@ -260,6 +265,8 @@ func (a *App) syncPickerPreview(m *modal) {
 		p.LoadingPath = path
 		p.LoadingTheme = a.themeSeq
 		p.LoadingSyntx = a.themeSyntax
+		p.LoadingBuf = doc.Buffer
+		p.LoadingDocVer = doc.Buffer.Version
 		base, syntaxName, themeSeq, docVer, font := a.base, a.themeSyntax, a.themeSeq, doc.Buffer.Version, a.fontDisplay()
 		go func() {
 			spans := syntaxSpansWithFont(path, source, base, syntaxName, font)
@@ -284,7 +291,7 @@ func (a *App) syncPickerPreview(m *modal) {
 		p.Loading = false
 		return
 	}
-	if p.Loading && p.LoadingPath == path && p.LoadingTheme == a.themeSeq && p.LoadingSyntx == a.themeSyntax {
+	if p.Loading && p.LoadingPath == path && p.LoadingTheme == a.themeSeq && p.LoadingSyntx == a.themeSyntax && p.LoadingBuf == nil {
 		return
 	}
 	p.Seq++
@@ -293,6 +300,8 @@ func (a *App) syncPickerPreview(m *modal) {
 	p.LoadingPath = path
 	p.LoadingTheme = a.themeSeq
 	p.LoadingSyntx = a.themeSyntax
+	p.LoadingBuf = nil
+	p.LoadingDocVer = 0
 	if p.Data != nil && (p.Data.Path != path || p.Data.ThemeSeq != a.themeSeq || p.Data.ThemeSyntax != a.themeSyntax) {
 		p.Data = nil
 	}

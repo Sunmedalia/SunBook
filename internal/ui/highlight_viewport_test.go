@@ -848,3 +848,44 @@ func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
 	a.syncPickerPreview(m)
 	requirePreviewHighlightedIndependently(t, a, m, path, func(sp tokenSpan) bool { return sp.Start == far && sp.End == far+4 })
 }
+
+func TestPickerPreviewRestartsHighlightAfterDocumentChangesMidLoad(t *testing.T) {
+	a, _ := testApp(t)
+	path := filepath.Join(a.root, "reload.go")
+	if err := os.WriteFile(path, []byte(makeLargeGoSource(2000)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(path); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+	m := a.openModal(true)
+	if m.Preview == nil {
+		t.Skip("picker preview unavailable")
+	}
+	m.Preview.Enabled = true
+	m.Visible = []item{{Label: "reload.go", Path: path}}
+	m.Selected = 0
+	// Start from a clean preview so exactly one request is in flight.
+	m.Preview.Data = nil
+	m.Preview.Loading = false
+	a.syncPickerPreview(m)
+	if !m.Preview.Loading {
+		t.Fatal("expected an in-flight preview highlight")
+	}
+	firstSeq := m.Preview.Seq
+	// The document changes (e.g. reloaded from disk) before that request
+	// finishes; the next sync must not treat the old request as current.
+	v := a.view()
+	if !d.Buffer.Apply([]text.Edit{{Start: 0, End: 0, Text: "// reloaded\n"}}, v.Selections, v.Selections) {
+		t.Fatal("edit failed")
+	}
+	a.syncPickerPreview(m)
+	if m.Preview.Seq == firstSeq {
+		t.Fatal("preview kept the request started for the previous document version")
+	}
+	waitUpdates(t, a, func() bool {
+		pd := m.Preview.Data
+		return !m.Preview.Loading && pd != nil && pd.DocVersion == d.Buffer.Version && len(pd.Spans) > 0
+	})
+}
