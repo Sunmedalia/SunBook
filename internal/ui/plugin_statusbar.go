@@ -233,7 +233,7 @@ func (a *App) runScheduledPluginStatusBars(now time.Time) {
 		defaultInterval := item.EffectiveInterval()
 		cmd := item.Command
 		go func() {
-			hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, manifest, values, false)
+			hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, values, false)
 			res, invokeErr := a.plugins.InvokeStatusBarWithContext(a.ctx, id, plugin.Invocation{
 				Command:          cmd,
 				Settings:         values,

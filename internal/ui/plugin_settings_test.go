@@ -15,6 +15,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func TestInstalledPluginTUISettingsPersistenceAndMasking(t *testing.T) {
@@ -257,4 +258,109 @@ func TestPromptDiagnosticShowsReplyAndRetriesSameCommand(t *testing.T) {
 	if calls.Load() != 2 || a.view().Doc.Buffer.String() != source {
 		t.Fatal("retry ran wrong test or changed source")
 	}
+}
+
+func TestConnectionTestRespectsGlobalSSHScopeAndReconnectCancel(t *testing.T) {
+	var globalHits, sshHits atomic.Int32
+	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		globalHits.Add(1)
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+	}))
+	defer globalSrv.Close()
+
+	blockCh := make(chan struct{})
+	sshEntered := make(chan struct{}, 2)
+	sshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sshHits.Add(1)
+		select {
+		case sshEntered <- struct{}{}:
+		default:
+		}
+		<-blockCh
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+	}))
+	defer sshSrv.Close()
+
+	a := examplePluginApp(t, "ai-explain")
+	manifest := a.pluginStatuses[0].Entry.Manifest
+	// Save Global endpoint locally.
+	if err := a.savePluginSetting(manifest, "endpoint", globalSrv.URL+"/v1/chat/completions"); err != nil {
+		t.Fatal(err)
+	}
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// Connect to SSH host and set a distinct host override endpoint.
+	a.ws = &mockRemoteLookPathBackend{
+		mockLSPBackend: &mockLSPBackend{LocalBackend: workspace.NewLocalBackend(), remote: true},
+		host:           "box-a",
+	}
+	a.bumpWorkspaceGeneration()
+	if err := a.savePluginSetting(manifest, "endpoint", sshSrv.URL+"/v1/chat/completions"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch Configure to Global scope and run Test Connection… -> must hit globalSrv, NOT sshSrv.
+	a.configurePlugin(manifest)
+	a.modal.Selected = 0 // Scope switcher -> Global
+	a.modalAccept()
+	testIdx := -1
+	for i, it := range a.modal.Items {
+		if it.Label == "Test Connection…" {
+			testIdx = i
+			break
+		}
+	}
+	if testIdx < 0 {
+		t.Fatal("missing Test Connection… item")
+	}
+	a.modal.Selected = testIdx
+	a.modalAccept()
+	waitPluginUI(t, a, func() bool {
+		return a.modal != nil && strings.Contains(strings.Join(a.modal.Body, "\n"), "Connection test passed")
+	})
+	if globalHits.Load() != 1 || sshHits.Load() != 0 {
+		t.Fatalf("expected Global scope test to hit globalSrv only, got global=%d ssh=%d", globalHits.Load(), sshHits.Load())
+	}
+	if !strings.Contains(a.modal.Subtitle, "Global") {
+		t.Fatalf("expected Global scope subtitle on test modal, got %q", a.modal.Subtitle)
+	}
+	// Back to Configure must preserve Global scope.
+	a.modal.Selected = 1 // Back to Configure
+	a.modalAccept()
+	if a.modal == nil || !strings.Contains(appSubtitle(a.modal), "global") {
+		t.Fatalf("Back to Configure lost Global scope: %+v", a.modal)
+	}
+
+	// Switch back to SSH scope and start Test Connection… against blocked sshSrv, then bump workspaceGen.
+	a.modal.Selected = 0 // Scope switcher -> SSH
+	a.modalAccept()
+	for i, it := range a.modal.Items {
+		if it.Label == "Test Connection…" {
+			a.modal.Selected = i
+			break
+		}
+	}
+	a.modalAccept()
+	select {
+	case <-sshEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sshSrv connection test request")
+	}
+	a.bumpWorkspaceGeneration()
+	close(blockCh)
+
+	waitPluginUI(t, a, func() bool {
+		return a.modal != nil && strings.Contains(strings.Join(a.modal.Body, "\n"), "Connection Test cancelled")
+	})
+	if len(a.modal.Items) < 2 || a.modal.Items[0].Label != "Test Again" || a.modal.Items[1].Label != "Back to Configure" {
+		t.Fatalf("expected retryable buttons after reconnect cancel, got %+v", a.modal.Items)
+	}
+}
+
+func appSubtitle(m *modal) string {
+	if m == nil {
+		return ""
+	}
+	return m.Subtitle
 }

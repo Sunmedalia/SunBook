@@ -161,6 +161,7 @@ func (a *App) clearInlineCompletion() {
 	a.inlineCompletionPollDue = zeroTime
 	a.inlineCompletionPending = nil
 	a.inlineCompletionInFlight = false
+	a.inlineCompletionInFlightReqID = 0
 	a.ghostVirtual = [2]ghostVirtualSpan{}
 	for _, p := range a.editorPanes() {
 		p.GhostVirtual = ghostVirtualSpan{}
@@ -410,6 +411,7 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 	}
 	a.inlineCompletionInFlight = true
 	reqID := pending.RequestID
+	a.inlineCompletionInFlightReqID = reqID
 	pluginID := pending.PluginID
 	cmd := pending.Command
 	reqCtx := pending.Context
@@ -432,14 +434,18 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 			NetworkProxy:     proxyURL,
 		})
 		a.postQuiet(func() {
-			a.inlineCompletionInFlight = false
-			if a.workspaceGen != wsGen {
-				a.inlineCompletionPending = nil
-				a.inlineCompletionPollDue = zeroTime
-				return
+			if a.inlineCompletionInFlightReqID == reqID {
+				a.inlineCompletionInFlight = false
+				a.inlineCompletionInFlightReqID = 0
 			}
 			cur := a.inlineCompletionPending
 			if cur == nil || cur.RequestID != reqID {
+				return
+			}
+			if a.workspaceGen != wsGen {
+				a.inlineCompletionPending = nil
+				a.inlineCompletionPollDue = zeroTime
+				a.invalidate()
 				return
 			}
 			v := a.view()

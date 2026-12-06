@@ -549,22 +549,28 @@ type remoteLookPathResult struct {
 	Err         error
 	Pending     bool
 	Unsupported bool
+	Interrupted bool
 }
 
-func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool, authority string, remoteLookups map[string]remoteLookPathResult) string {
+func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool, authority string, editGlobal bool, remoteLookups map[string]remoteLookPathResult) string {
 	m := entry.Manifest
 	conflicts := a.pluginLanguageServerConflicts()[m.ID]
-	effective := a.effectivePluginSettings(m.ID)
+	settings := a.pluginSettingsForScope(m.ID, editGlobal)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plugin: %s v%s\n", m.Name, m.Version)
 	if isRemote {
-		fmt.Fprintf(&b, "Target: Remote-SSH (%s)\n\n", authority)
+		fmt.Fprintf(&b, "Target: Remote-SSH (%s)\n", authority)
+		if editGlobal {
+			b.WriteString("Scope:  Global defaults\n\n")
+		} else {
+			fmt.Fprintf(&b, "Scope:  SSH %s (effective)\n\n", authority)
+		}
 	} else {
 		b.WriteString("Target: Local workspace\n\n")
 	}
 	for _, ls := range m.LanguageServers {
 		key := pluginLSPServerKey(m.ID, ls.ID)
-		resolved, err := ls.Resolve(entry.Directory, effective, m)
+		resolved, err := ls.Resolve(entry.Directory, settings, m)
 		fmt.Fprintf(&b, "Server: %s (%s)\n", ls.ID, formatLSPTargetPatterns(ls))
 		if err != nil {
 			fmt.Fprintf(&b, "  Config error: %v\n\n", err)
@@ -583,6 +589,8 @@ func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool,
 				switch {
 				case res.Pending:
 					b.WriteString("  Binary:  Checking on remote host…\n")
+				case res.Interrupted:
+					b.WriteString("  Binary:  INTERRUPTED (workspace connection changed; choose Check Again to retry)\n")
 				case res.Unsupported:
 					b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
 				case res.Err == nil:
@@ -620,6 +628,10 @@ func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool,
 }
 
 func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
+	a.checkPluginLanguageServersWithScope(entry, false, false)
+}
+
+func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal bool, fromConfigure bool) {
 	m := entry.Manifest
 	if !m.HasLanguageServers() {
 		a.notify(m.Name + " declares no language servers")
@@ -630,11 +642,36 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 	isRemote := target.IsRemote
 	authority := target.Authority()
 	if !isRemote {
-		a.showText(m.Name+" · Language Server Check", a.formatPluginLanguageServerCheck(entry, false, "", nil))
+		editGlobal = true
+	}
+	var baseItems []item
+	if fromConfigure {
+		baseItems = []item{
+			{Label: "Check Again", Action: func() { a.checkPluginLanguageServersWithScope(entry, editGlobal, true) }},
+			{Label: "Back to Configure", Action: func() { a.configurePluginWithScope(m, editGlobal) }},
+		}
+	}
+	openDialog := func(body string, items []item) *modal {
+		if len(items) == 0 {
+			a.showText(m.Name+" · Language Server Check", body)
+			return a.modal
+		}
+		dlg := &modal{
+			Title:      m.Name + " · Language Server Check",
+			AutoHeight: true,
+			Body:       strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n"),
+			Items:      items,
+			Hint:       "↑/↓ choose · Enter opens · Esc closes",
+		}
+		a.setModal(dlg)
+		return dlg
+	}
+	if !isRemote {
+		openDialog(a.formatPluginLanguageServerCheck(entry, false, "", true, nil), baseItems)
 		return
 	}
 
-	effective := a.effectivePluginSettings(m.ID)
+	settings := a.pluginSettingsForScope(m.ID, editGlobal)
 	pendingLookups := make(map[string]remoteLookPathResult)
 	type probeTarget struct {
 		serverID string
@@ -642,7 +679,7 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 	}
 	var toProbe []probeTarget
 	for _, ls := range m.LanguageServers {
-		resolved, err := ls.Resolve(entry.Directory, effective, m)
+		resolved, err := ls.Resolve(entry.Directory, settings, m)
 		if err != nil || resolved.IsPluginRelativeCmd || strings.TrimSpace(resolved.Command) == "" {
 			continue
 		}
@@ -650,11 +687,10 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 		toProbe = append(toProbe, probeTarget{serverID: ls.ID, command: resolved.Command})
 	}
 
-	a.showText(m.Name+" · Language Server Check", a.formatPluginLanguageServerCheck(entry, true, authority, pendingLookups))
+	dlg := openDialog(a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, pendingLookups), baseItems)
 	if len(toProbe) == 0 {
 		return
 	}
-	dlg := a.modal
 	wsGen := a.workspaceGen
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
@@ -669,10 +705,28 @@ func (a *App) checkPluginLanguageServers(entry plugin.Entry) {
 			}
 		}
 		a.post(func() {
-			if a.modal != dlg || a.workspaceGen != wsGen {
+			if a.modal != dlg {
 				return
 			}
-			body := a.formatPluginLanguageServerCheck(entry, true, authority, results)
+			if a.workspaceGen != wsGen {
+				interrupted := make(map[string]remoteLookPathResult, len(toProbe))
+				for _, pt := range toProbe {
+					interrupted[pt.serverID] = remoteLookPathResult{Interrupted: true}
+				}
+				body := a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, interrupted)
+				dlg.Body = strings.Split(body, "\n")
+				dlg.BodyTop, dlg.Top = 0, 0
+				items := []item{{Label: "Check Again", Action: func() { a.checkPluginLanguageServersWithScope(entry, editGlobal, fromConfigure) }}}
+				if fromConfigure {
+					items = append(items, item{Label: "Back to Configure", Action: func() { a.configurePluginWithScope(m, editGlobal) }})
+				}
+				dlg.Items = items
+				dlg.Hint = "↑/↓ choose · Enter retries · Esc closes"
+				a.filterModal()
+				a.invalidate()
+				return
+			}
+			body := a.formatPluginLanguageServerCheck(entry, true, authority, editGlobal, results)
 			dlg.Body = strings.Split(body, "\n")
 			a.invalidate()
 		})

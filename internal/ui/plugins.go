@@ -58,6 +58,7 @@ const hostMetricsCacheTTL = 800 * time.Millisecond
 
 func (a *App) clearHostMetricsCache() {
 	a.hostMetricsMu.Lock()
+	a.hostMetricsEpoch++
 	a.hostMetricsCache = nil
 	a.hostMetricsMu.Unlock()
 }
@@ -66,6 +67,7 @@ func (a *App) bumpWorkspaceGeneration() {
 	a.workspaceGen++
 	a.clearHostMetricsCache()
 	a.resetPluginStatusBars()
+	a.clearInlineCompletion()
 }
 
 func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
@@ -87,7 +89,7 @@ func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
 	}
 }
 
-func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backend, manifest plugin.Manifest, values map[string]any, bypassCache bool) (*sysmetrics.Snapshot, string) {
+func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache bool) (*sysmetrics.Snapshot, string) {
 	if ws == nil || !manifest.Allows(plugin.SystemMetrics) {
 		return nil, ""
 	}
@@ -105,10 +107,12 @@ func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backen
 	}
 	cacheKey := hostMetricsCacheKey{
 		ws:        ws,
+		wsGen:     wsGen,
 		diskPaths: strings.Join(diskPaths, "\x00"),
 	}
+	a.hostMetricsMu.Lock()
+	epoch := a.hostMetricsEpoch
 	if !bypassCache {
-		a.hostMetricsMu.Lock()
 		if entry, ok := a.hostMetricsCache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
 			a.hostMetricsMu.Unlock()
 			if entry.err != nil {
@@ -117,20 +121,22 @@ func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backen
 			snapCopy := entry.snap
 			return &snapCopy, ""
 		}
-		a.hostMetricsMu.Unlock()
 	}
+	a.hostMetricsMu.Unlock()
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	snap, err := ws.SystemMetrics(mctx, diskPaths)
 	a.hostMetricsMu.Lock()
-	if a.hostMetricsCache == nil {
-		a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
-	}
-	a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
-		snap:      snap,
-		err:       err,
-		fetchedAt: time.Now(),
+	if a.hostMetricsEpoch == epoch {
+		if a.hostMetricsCache == nil {
+			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
+		}
+		a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+			snap:      snap,
+			err:       err,
+			fetchedAt: time.Now(),
+		}
 	}
 	a.hostMetricsMu.Unlock()
 	if err != nil {
@@ -957,7 +963,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		if len(termSnaps) > 0 {
 			terminals, inspections = inspectPluginTerminals(termSnaps)
 		}
-		hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, manifest, values, true)
+		hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, values, true)
 		proxyURL := a.resolvePluginNetworkProxy(a.ctx, ws, manifest, values)
 		inv := plugin.Invocation{
 			Command:          command,
@@ -985,6 +991,9 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			if a.workspaceGen != wsGen {
 				if formatting != nil {
 					formatting.ApplyWhenReady = false
+					if a.pluginPreview() == formatting {
+						a.notify("Workspace connection changed; refresh cancelled. Click Refresh to retry")
+					}
 				}
 				return
 			}

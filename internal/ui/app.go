@@ -133,6 +133,7 @@ type docSyntaxState struct {
 }
 type hostMetricsCacheKey struct {
 	ws        workspace.Backend
+	wsGen     uint64
 	diskPaths string
 }
 
@@ -148,6 +149,7 @@ type App struct {
 	ws                                                    workspace.Backend
 	workspaceGen                                          uint64
 	hostMetricsMu                                         sync.Mutex
+	hostMetricsEpoch                                      uint64
 	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
 	localRoot                                             string
@@ -290,6 +292,7 @@ type App struct {
 	inlineCompletionPollDue                               time.Time
 	inlineCompletionPending                               *inlineCompletionPending
 	inlineCompletionInFlight                              bool
+	inlineCompletionInFlightReqID                         uint64
 	inlineCompletionReqID                                 uint64
 	inlineCompletionPreserving                            bool
 	ghostVirtual                                          [2]ghostVirtualSpan

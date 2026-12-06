@@ -35,6 +35,25 @@ type searchWaiter struct {
 	done    chan protocol.SearchDoneNotification
 }
 
+type lspStderrKey struct {
+	conn     *jsonrpc2.Conn
+	streamID uint32
+}
+
+type clientRPCHandler struct {
+	rb *RemoteBackend
+}
+
+func (h clientRPCHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	// Deliver LSP stderr chunks strictly in-order on the connection reader
+	// goroutine; TailBuffer.Write is bounded, in-memory, and never blocks.
+	if req.Method == protocol.NotifyLSPStderr {
+		h.rb.handleLSPStderr(conn, req)
+		return
+	}
+	go h.rb.Handle(ctx, conn, req)
+}
+
 // RemoteBackend implements workspace.Backend over a multiplexed JSON-RPC 2.0
 // session connected to a remote SunBook Server daemon.
 type RemoteBackend struct {
@@ -63,7 +82,7 @@ type RemoteBackend struct {
 	searches  map[uint64]*searchWaiter
 
 	lspStderrMu sync.Mutex
-	lspStderr   map[uint32]*lsp.TailBuffer
+	lspStderr   map[lspStderrKey]*lsp.TailBuffer
 
 	proxyMu sync.Mutex
 	proxy   *remoteProxy
@@ -86,7 +105,7 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 		boot:            boot,
 		state:           workspace.StateConnecting,
 		searches:        make(map[uint64]*searchWaiter),
-		lspStderr:       make(map[uint32]*lsp.TailBuffer),
+		lspStderr:       make(map[lspStderrKey]*lsp.TailBuffer),
 	}
 	rb.target.IsRemote = true
 	if err := rb.attachTransport(ctx, rw, nil, token, buildID, nil); err != nil {
@@ -118,7 +137,7 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 		state:         workspace.StateConnecting,
 		stateListener: runner.opts.OnState,
 		searches:      make(map[uint64]*searchWaiter),
-		lspStderr:     make(map[uint32]*lsp.TailBuffer),
+		lspStderr:     make(map[lspStderrKey]*lsp.TailBuffer),
 	}
 	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID, nil); err != nil {
 		return nil, err
@@ -144,7 +163,7 @@ func retireTransport(m *mux.Session, cancel context.CancelFunc) {
 func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel context.CancelFunc, token, buildID string, newBoot *bootstrapResult) error {
 	m := mux.NewClient(rw)
 	rpcStream := jsonrpc2.NewBufferedStream(m.ControlStream(), jsonrpc2.VSCodeObjectCodec{})
-	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, jsonrpc2.AsyncHandler(r), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	rpcConn := jsonrpc2.NewConn(context.Background(), rpcStream, clientRPCHandler{rb: r}, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 
 	helloCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -441,8 +460,8 @@ func (r *RemoteBackend) reconnect(ctx context.Context, lostGen uint64, skipIfRes
 // Logs returns the SSH & server connection log transcript.
 func (r *RemoteBackend) Logs() string { return r.logs.String() }
 
-// Handle processes server-to-client notifications (streaming search results).
-func (r *RemoteBackend) Handle(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) {
+// Handle processes server-to-client notifications (streaming search results and LSP stderr).
+func (r *RemoteBackend) Handle(_ context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
 	if req.Params == nil {
 		return
 	}
@@ -472,14 +491,22 @@ func (r *RemoteBackend) Handle(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc
 			}
 		}
 	case protocol.NotifyLSPStderr:
-		var n protocol.LSPStderrNotification
-		if json.Unmarshal(*req.Params, &n) == nil && n.Data != "" {
-			r.lspStderrMu.Lock()
-			buf := r.lspStderr[n.StreamID]
-			r.lspStderrMu.Unlock()
-			if buf != nil {
-				_, _ = buf.Write([]byte(n.Data))
-			}
+		r.handleLSPStderr(conn, req)
+	}
+}
+
+func (r *RemoteBackend) handleLSPStderr(conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Params == nil {
+		return
+	}
+	var n protocol.LSPStderrNotification
+	if json.Unmarshal(*req.Params, &n) == nil && n.Data != "" {
+		key := lspStderrKey{conn: conn, streamID: n.StreamID}
+		r.lspStderrMu.Lock()
+		buf := r.lspStderr[key]
+		r.lspStderrMu.Unlock()
+		if buf != nil {
+			_, _ = buf.Write([]byte(n.Data))
 		}
 	}
 }
@@ -928,17 +955,18 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		return nil, err
 	}
 	stderrBuf := lsp.NewTailBuffer(16 * 1024)
+	stderrKey := lspStderrKey{conn: conn, streamID: st.ID()}
 	r.lspStderrMu.Lock()
 	if r.lspStderr == nil {
-		r.lspStderr = make(map[uint32]*lsp.TailBuffer)
+		r.lspStderr = make(map[lspStderrKey]*lsp.TailBuffer)
 	}
-	r.lspStderr[st.ID()] = stderrBuf
+	r.lspStderr[stderrKey] = stderrBuf
 	r.lspStderrMu.Unlock()
 
 	clearStderr := func() {
 		r.lspStderrMu.Lock()
-		if r.lspStderr[st.ID()] == stderrBuf {
-			delete(r.lspStderr, st.ID())
+		if r.lspStderr[stderrKey] == stderrBuf {
+			delete(r.lspStderr, stderrKey)
 		}
 		r.lspStderrMu.Unlock()
 	}

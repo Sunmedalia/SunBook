@@ -54,6 +54,13 @@ func (a *App) effectivePluginSettings(pluginID string) map[string]any {
 	return merged
 }
 
+func (a *App) pluginSettingsForScope(pluginID string, editGlobal bool) map[string]any {
+	if editGlobal || a.remoteHostSettingsKey() == "" {
+		return a.cfg.PluginSettings[pluginID]
+	}
+	return a.effectivePluginSettings(pluginID)
+}
+
 func (a *App) hostOverrideKeysForPlugin(pluginID string) map[string]bool {
 	hostKey := a.remoteHostSettingsKey()
 	if hostKey == "" || a.cfg.HostPluginSettings == nil {
@@ -188,14 +195,15 @@ func (a *App) configurePluginWithScope(manifest plugin.Manifest, editGlobal bool
 				break
 			}
 		}
-		items = append(items, item{Label: "Check Language Server…", Detail: "Verify binary path, runtime state and stderr", Action: func() { a.checkPluginLanguageServers(matchedEntry) }})
+		items = append(items, item{Label: "Check Language Server…", Detail: "Verify binary path, runtime state and stderr", Action: func() { a.checkPluginLanguageServersWithScope(matchedEntry, editGlobal, true) }})
 	}
 	if manifest.SettingsTestCommand != "" {
-		items = append(items, item{Label: "Test Connection…", Detail: "Check saved settings; sends no document", Action: func() { a.testPluginConfiguration(manifest) }})
+		items = append(items, item{Label: "Test Connection…", Detail: "Check saved settings; sends no document", Action: func() { a.testPluginConfigurationCommandWithScope(manifest, manifest.SettingsTestCommand, editGlobal) }})
 	}
 	for _, command := range manifest.Commands {
 		if command.SettingsTest && command.ID != manifest.SettingsTestCommand {
-			items = append(items, item{Label: command.Title + "…", Detail: "Send a fixed prompt; sends no document", Action: func() { a.testPluginConfigurationCommand(manifest, command.ID) }})
+			cmdID := command.ID
+			items = append(items, item{Label: command.Title + "…", Detail: "Send a fixed prompt; sends no document", Action: func() { a.testPluginConfigurationCommandWithScope(manifest, cmdID, editGlobal) }})
 		}
 	}
 	hint := "Enter edits and saves · Esc closes · applies on next command"
@@ -413,16 +421,32 @@ func cloneHostPluginSettings(src map[string]map[string]map[string]any) map[strin
 // Poll only while this exact dialog is open. Configuration is captured once so
 // changing settings elsewhere cannot mix requests from different test runs.
 func (a *App) testPluginConfiguration(manifest plugin.Manifest) {
-	a.testPluginConfigurationCommand(manifest, manifest.SettingsTestCommand)
+	a.testPluginConfigurationCommandWithScope(manifest, manifest.SettingsTestCommand, false)
 }
 
 func (a *App) testPluginConfigurationCommand(manifest plugin.Manifest, command string) {
+	a.testPluginConfigurationCommandWithScope(manifest, command, false)
+}
+
+func (a *App) testPluginConfigurationCommandWithScope(manifest plugin.Manifest, command string, editGlobal bool) {
+	hostKey := a.remoteHostSettingsKey()
+	if hostKey == "" {
+		editGlobal = true
+	}
 	title := "Connection Test"
 	if command != manifest.SettingsTestCommand {
 		for _, c := range manifest.Commands {
 			if c.ID == command {
 				title = c.Title
 			}
+		}
+	}
+	subtitle := ""
+	if hostKey != "" {
+		if editGlobal {
+			subtitle = "Scope: Global defaults"
+		} else {
+			subtitle = "Scope: SSH " + hostKey
 		}
 	}
 	ready := false
@@ -432,12 +456,12 @@ func (a *App) testPluginConfigurationCommand(manifest plugin.Manifest, command s
 		}
 	}
 	if !ready {
-		a.setModal(&modal{Title: manifest.Name + " · " + title, Compact: true, AutoHeight: true,
+		a.setModal(&modal{Title: manifest.Name + " · " + title, Subtitle: subtitle, Compact: true, AutoHeight: true,
 			Body:  []string{"Enable the reviewed plugin before testing its connection."},
-			Items: []item{{Label: "Back to Configure", Action: func() { a.configurePlugin(manifest) }}}, Hint: "Enter returns · Esc closes"})
+			Items: []item{{Label: "Back to Configure", Action: func() { a.configurePluginWithScope(manifest, editGlobal) }}}, Hint: "Enter returns · Esc closes"})
 		return
 	}
-	values, err := manifest.ResolveSettings(a.effectivePluginSettings(manifest.ID))
+	values, err := manifest.ResolveSettings(a.pluginSettingsForScope(manifest.ID, editGlobal))
 	if err != nil {
 		a.notify(err.Error())
 		return
@@ -445,7 +469,7 @@ func (a *App) testPluginConfigurationCommand(manifest plugin.Manifest, command s
 	ws := a.workspace()
 	wsGen := a.workspaceGen
 	wsCtx := a.workspaceContextForPlugin()
-	m := &modal{Title: manifest.Name + " · " + title, AutoHeight: true,
+	m := &modal{Title: manifest.Name + " · " + title, Subtitle: subtitle, AutoHeight: true,
 		Body: []string{"Testing saved configuration…", "No document content is sent."}, Hint: "Esc closes; the current request may finish in the background"}
 	a.setModal(m)
 	deadline := time.Now().Add(130 * time.Second)
@@ -453,14 +477,18 @@ func (a *App) testPluginConfigurationCommand(manifest plugin.Manifest, command s
 	finish := func(body string) {
 		m.Body = strings.Split(body, "\n")
 		m.BodyTop, m.Top = 0, 0
-		m.Items = []item{{Label: "Test Again", Action: func() { a.testPluginConfigurationCommand(manifest, command) }},
-			{Label: "Back to Configure", Action: func() { a.configurePlugin(manifest) }}}
+		m.Items = []item{{Label: "Test Again", Action: func() { a.testPluginConfigurationCommandWithScope(manifest, command, editGlobal) }},
+			{Label: "Back to Configure", Action: func() { a.configurePluginWithScope(manifest, editGlobal) }}}
 		m.Hint = "↑/↓ choose · Enter opens · Esc closes"
 		a.filterModal()
 		a.invalidate()
 	}
 	poll = func() {
-		if a.modal != m || a.workspaceGen != wsGen {
+		if a.modal != m {
+			return
+		}
+		if a.workspaceGen != wsGen {
+			finish(title + " cancelled\n\nWorkspace connection changed while testing. Choose Test Again to retry.")
 			return
 		}
 		go func() {
@@ -472,7 +500,11 @@ func (a *App) testPluginConfigurationCommand(manifest plugin.Manifest, command s
 				NetworkProxy: proxyURL,
 			})
 			a.post(func() {
-				if a.modal != m || a.workspaceGen != wsGen {
+				if a.modal != m {
+					return
+				}
+				if a.workspaceGen != wsGen {
+					finish(title + " cancelled\n\nWorkspace connection changed while testing. Choose Test Again to retry.")
 					return
 				}
 				if err != nil {

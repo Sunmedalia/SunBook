@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -950,5 +951,107 @@ func TestRemoteSystemMetricsLookPathLSPStderrAndNetworkProxy(t *testing.T) {
 	resp407.Body.Close()
 	if resp407.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("expected 407 for unauthenticated proxy request, got %d", resp407.StatusCode)
+	}
+}
+
+func TestRemoteLSPStderrOrderedChunksAndConnIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-stderr-order-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.5",
+		BuildID:      "0.5.5-stderr-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.5-stderr-test", workspace.Target{
+		IsRemote:    true,
+		Host:        "stderr-box",
+		DisplayHost: "stderr-box",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	// 1. Multi-chunk ordered delivery: 40 numbered lines emitted by remote LSP must arrive in strict order.
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspScript := filepath.Join(root, "ordered-stderr-lsp.sh")
+	scriptBody := "#!/bin/sh\ni=0\nwhile [ $i -lt 40 ]; do\n  printf 'chunk-%02d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client, err := rb.StartLSP(ctx, root, config.Server{Command: lspScript}, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP failed: %v", err)
+	}
+	var expected strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&expected, "chunk-%02d\n", i)
+	}
+	want := expected.String()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(client.RecentStderr(), "chunk-39\n") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	got := client.RecentStderr()
+	if got != want {
+		t.Fatalf("multi-chunk LSP stderr out of order or truncated:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	client.Close()
+
+	// 2. Connection scoping: stale lsp.stderr notifications on an old *jsonrpc2.Conn
+	// reusing the same StreamID must NOT write into a new connection's TailBuffer.
+	oldConn := &jsonrpc2.Conn{}
+	newConn := &jsonrpc2.Conn{}
+	oldBuf := lsp.NewTailBuffer(1024)
+	newBuf := lsp.NewTailBuffer(1024)
+	const sharedStreamID uint32 = 3
+
+	rb.lspStderrMu.Lock()
+	rb.lspStderr[lspStderrKey{conn: oldConn, streamID: sharedStreamID}] = oldBuf
+	rb.lspStderr[lspStderrKey{conn: newConn, streamID: sharedStreamID}] = newBuf
+	rb.lspStderrMu.Unlock()
+
+	h := clientRPCHandler{rb: rb}
+	sendNote := func(c *jsonrpc2.Conn, data string) {
+		raw, _ := json.Marshal(protocol.LSPStderrNotification{StreamID: sharedStreamID, Data: data})
+		msg := json.RawMessage(raw)
+		h.Handle(ctx, c, &jsonrpc2.Request{Method: protocol.NotifyLSPStderr, Params: &msg})
+	}
+	sendNote(oldConn, "stale-old-conn-chunk\n")
+	sendNote(newConn, "new-conn-part-1\n")
+	sendNote(newConn, "new-conn-part-2\n")
+	sendNote(oldConn, "stale-old-conn-chunk-2\n")
+
+	if gotNew := newBuf.String(); gotNew != "new-conn-part-1\nnew-conn-part-2\n" {
+		t.Fatalf("new connection TailBuffer contaminated or out of order: %q", gotNew)
+	}
+	if gotOld := oldBuf.String(); gotOld != "stale-old-conn-chunk\nstale-old-conn-chunk-2\n" {
+		t.Fatalf("old connection TailBuffer unexpected: %q", gotOld)
 	}
 }

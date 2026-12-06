@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -501,5 +502,278 @@ func TestSystemMonitorRemoteSSHMetricsLiveDashboardAndNoFallback(t *testing.T) {
 	a.bumpWorkspaceGeneration()
 	if st := a.pluginStatusBars[key]; st.HasValue || st.Text != "" {
 		t.Fatalf("expected status bar cleared on workspace switch, got %+v", st)
+	}
+}
+
+type blockingMetricsBackend struct {
+	*workspace.LocalBackend
+	target workspace.Target
+
+	mu       sync.Mutex
+	snap     sysmetrics.Snapshot
+	err      error
+	gate     chan struct{}
+	entered  chan struct{}
+	calls    int
+	useGate1 bool
+}
+
+func (b *blockingMetricsBackend) Target() workspace.Target { return b.target }
+
+func (b *blockingMetricsBackend) SystemMetrics(_ context.Context, _ []string) (sysmetrics.Snapshot, error) {
+	b.mu.Lock()
+	b.calls++
+	callNum := b.calls
+	gate := b.gate
+	entered := b.entered
+	useGate := b.useGate1 && callNum == 1
+	b.mu.Unlock()
+
+	if useGate {
+		close(entered)
+		<-gate
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if callNum == 1 && useGate {
+		// Return stale pre-reconnect disconnect error / snapshot from call #1.
+		return b.snap, errors.New("stale pre-reconnect disconnect")
+	}
+	return b.snap, b.err
+}
+
+func TestHostMetricsCacheIgnoresStalePreReconnectWriteback(t *testing.T) {
+	a, _ := testApp(t)
+	cpu11 := 11.0
+	cpu92 := 92.0
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	ws := &blockingMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target:       workspace.Target{IsRemote: true, Host: "prod-box", DisplayHost: "dev@prod-box", OS: "linux", Arch: "amd64"},
+		snap:         sysmetrics.Snapshot{Remote: true, Target: "dev@prod-box", CPU: sysmetrics.CPUSnapshot{Percent: &cpu11, LogicalCores: 8}},
+		gate:         gate,
+		entered:      entered,
+		useGate1:     true,
+	}
+	a.ws = ws
+	manifest := plugin.Manifest{
+		ID:          "system-monitor",
+		Permissions: []string{plugin.SystemMetrics},
+	}
+
+	gen1 := a.workspaceGen
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		_, _ = a.fetchHostMetricsForPlugin(a.ctx, ws, gen1, manifest, nil, false)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gen1 SystemMetrics call")
+	}
+
+	// Simulate SSH reconnect on the same RemoteBackend pointer while gen1 fetch is in flight.
+	a.bumpWorkspaceGeneration()
+	ws.mu.Lock()
+	ws.snap = sysmetrics.Snapshot{Remote: true, Target: "dev@prod-box", CPU: sysmetrics.CPUSnapshot{Percent: &cpu92, LogicalCores: 8}}
+	ws.err = nil
+	ws.mu.Unlock()
+
+	// Release delayed gen1 call AFTER reconnect; it must NOT repopulate cache for gen2.
+	close(gate)
+	<-staleDone
+
+	got, gotErr := a.fetchHostMetricsForPlugin(a.ctx, ws, a.workspaceGen, manifest, nil, false)
+	if gotErr != "" || got == nil || got.CPU.Percent == nil || *got.CPU.Percent != 92.0 {
+		t.Fatalf("post-reconnect fetch read stale cached result: snap=%+v err=%q", got, gotErr)
+	}
+}
+
+func TestReconnectResumesLiveMetricsAndCancelsNonMetricsPendingSplit(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	cpu77 := 77.0
+	mem50 := 50.0
+	disk40 := 40.0
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target:       workspace.Target{IsRemote: true, Host: "prod-gpu", DisplayHost: "dev@prod-gpu", OS: "linux", Arch: "amd64"},
+		snap: sysmetrics.Snapshot{
+			Timestamp: "2026-12-06 18:30:00",
+			Platform:  "linux/amd64",
+			Hostname:  "prod-gpu",
+			Target:    "dev@prod-gpu",
+			Remote:    true,
+			CPU:       sysmetrics.CPUSnapshot{Percent: &cpu77, LogicalCores: 16},
+			Memory:    sysmetrics.MemSnapshot{TotalBytes: 32 << 30, UsedBytes: 16 << 30, AvailableBytes: 16 << 30, Percent: &mem50},
+			Disks:     []sysmetrics.DiskSnapshot{{Path: "/", TotalBytes: 100 << 30, UsedBytes: 40 << 30, AvailableBytes: 60 << 30, Percent: &disk40}},
+		},
+	}
+	a.ws = remoteWS
+	a.bumpWorkspaceGeneration()
+
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 1); err != nil {
+		t.Fatal(err)
+	}
+	a.runPluginCommand("system-monitor", "live-dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && strings.Contains(p.StaticBuffer.String(), "77.0%")
+	})
+
+	// Reconnect bumps workspaceGen while live-dashboard is open; it must adopt
+	// the new generation and re-sample fresh metrics instead of freezing.
+	cpu91 := 91.0
+	remoteWS.mu.Lock()
+	remoteWS.snap.CPU.Percent = &cpu91
+	remoteWS.mu.Unlock()
+	a.bumpWorkspaceGeneration()
+
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "91.0%")
+	})
+	a.closePluginSplit()
+
+	// Non-metrics pending split (e.g. AI Explain) must cleanly exit Pending with a retryable message on reconnect.
+	d := a.view().Doc
+	out := &pluginOutcome{
+		id:             "ai-explain",
+		command:        "explain-file",
+		name:           "AI Explain",
+		doc:            d,
+		buffer:         d.Buffer,
+		version:        d.Buffer.Version,
+		docIndependent: false,
+		workspaceGen:   a.workspaceGen,
+		invocation:     &plugin.Invocation{Command: "explain-file"},
+		pollDeadline:   time.Now().Add(30 * time.Second),
+		result: plugin.Result{
+			Pending: true,
+			Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "正在生成 AI 解释…"},
+		},
+	}
+	a.openPluginSplit(out)
+	a.bumpWorkspaceGeneration()
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPreview()
+		return p != nil && !p.Outcome.result.Pending && strings.Contains(p.StaticBuffer.String(), "Workspace connection changed")
+	})
+	a.closePluginSplit()
+}
+
+func TestInlineCompletionStaleCallbackRespectsRequestOwnership(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.plugins.Close()
+	a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+
+	srcDir := filepath.Join(t.TempDir(), "slow-ic")
+	if err := os.Mkdir(srcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sdkBytes, err := os.ReadFile("../../sdk/python/sunbook_plugin.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sunbook_plugin.py"), sdkBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `import time
+from sunbook_plugin import Plugin
+
+def complete(doc):
+    ic = p.inline_completion or {}
+    if ic.get("requestId") == 1:
+        time.sleep(0.25)
+        return {"inlineCompletion": {"items": [{"text": "stale"}]}}
+    return {"pending": True}
+
+p = Plugin({"complete": complete})
+p.run()
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugin.Manifest{
+		ID:          "slow-ic",
+		Name:        "Slow IC",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Command:     []string{python, "-B", "main.py"},
+		Permissions: []string{plugin.InlineCompletion},
+		Commands:    []plugin.Command{{ID: "complete", Title: "Complete"}},
+		InlineCompletion: &plugin.InlineCompletionConfig{
+			Command: "complete",
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.plugins.Install(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	d := a.view().Doc
+	d.Buffer = text.New("func main() {}")
+	req1 := &inlineCompletionPending{
+		PluginID:  "slow-ic",
+		Command:   "complete",
+		Doc:       d,
+		Version:   d.Buffer.Version,
+		Head:      0,
+		RequestID: 1,
+		Context:   plugin.InlineCompletionContext{RequestID: 1, Language: "go", Prefix: "func "},
+		StartedAt: time.Now(),
+	}
+	a.inlineCompletionPending = req1
+	a.dispatchInlineCompletionPoll(req1)
+
+	// Reconnect bumps workspaceGen and clears req1; a new req2 starts while req1's RPC is still running.
+	a.bumpWorkspaceGeneration()
+	req2 := &inlineCompletionPending{
+		PluginID:  "slow-ic",
+		Command:   "complete",
+		Doc:       d,
+		Version:   d.Buffer.Version,
+		Head:      0,
+		RequestID: 2,
+		Context:   plugin.InlineCompletionContext{RequestID: 2, Language: "go", Prefix: "func "},
+		StartedAt: time.Now(),
+	}
+	a.inlineCompletionPending = req2
+	a.inlineCompletionInFlight = true
+	a.inlineCompletionInFlightReqID = 2
+
+	// Drain req1's delayed callback (takes ~250ms).
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case fn := <-a.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	if a.inlineCompletionPending != req2 || !a.inlineCompletionInFlight || a.inlineCompletionInFlightReqID != 2 {
+		t.Fatalf("stale req1 callback clobbered req2 state: pending=%+v inFlight=%v inFlightReqID=%d",
+			a.inlineCompletionPending, a.inlineCompletionInFlight, a.inlineCompletionInFlightReqID)
 	}
 }

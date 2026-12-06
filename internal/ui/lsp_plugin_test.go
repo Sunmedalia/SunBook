@@ -888,9 +888,13 @@ afterB:
 
 type mockRemoteLookPathBackend struct {
 	*mockLSPBackend
-	host      string
-	lookPaths map[string]string
-	lookErr   error
+	host        string
+	lookPaths   map[string]string
+	lookErr     error
+	lookGate    chan struct{}
+	lookEntered chan struct{}
+	lastProbed  string
+	probeMu     sync.Mutex
 }
 
 func (m *mockRemoteLookPathBackend) Target() workspace.Target {
@@ -904,6 +908,20 @@ func (m *mockRemoteLookPathBackend) Target() workspace.Target {
 }
 
 func (m *mockRemoteLookPathBackend) LookPath(_ context.Context, cmd string) (string, error) {
+	m.probeMu.Lock()
+	m.lastProbed = cmd
+	gate := m.lookGate
+	entered := m.lookEntered
+	m.probeMu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		<-gate
+	}
 	if m.lookErr != nil {
 		return "", m.lookErr
 	}
@@ -1053,4 +1071,121 @@ func TestRemoteSSHHostPluginSettingsIsolationLookPathAndLocalInstall(t *testing.
 		}
 		return false
 	})
+}
+
+func TestRemoteLSPCheckScopePreservationAndReconnectInterruption(t *testing.T) {
+	app, _ := testApp(t)
+	cfgDir := t.TempDir()
+	app.cfg.FilePath = filepath.Join(cfgDir, "config.json")
+	app.cfg.PluginSettings = map[string]map[string]any{}
+
+	manifest := plugin.Manifest{
+		ID:          "lsp-rust",
+		Name:        "Rust",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Runtime:     "declarative",
+		Permissions: []string{plugin.LSPServer},
+		LanguageServers: []plugin.LanguageServerConfig{{
+			ID:             "rust",
+			Command:        "rust-analyzer",
+			CommandSetting: "command",
+			Extensions:     []string{".rs"},
+			LanguageID:     "rust",
+		}},
+		Settings: []plugin.Setting{
+			{ID: "command", Title: "Command", Type: "string", Default: "rust-analyzer"},
+		},
+	}
+	entry := plugin.Entry{Directory: cfgDir, Manifest: manifest}
+	app.pluginStatuses = []plugin.Status{{Entry: entry, State: plugin.Ready}}
+
+	// Save global command locally, then SSH host override on box-a.
+	if err := app.savePluginSetting(manifest, "command", "/usr/bin/global-ra"); err != nil {
+		t.Fatal(err)
+	}
+	wsA := &mockRemoteLookPathBackend{
+		mockLSPBackend: &mockLSPBackend{LocalBackend: workspace.NewLocalBackend(), remote: true},
+		host:           "box-a",
+		lookPaths: map[string]string{
+			"/usr/bin/global-ra":       "/usr/bin/global-ra",
+			"/opt/box-a/rust-analyzer": "/opt/box-a/rust-analyzer",
+		},
+	}
+	app.ws = wsA
+	app.bumpWorkspaceGeneration()
+	if err := app.savePluginSetting(manifest, "command", "/opt/box-a/rust-analyzer"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open Configure on SSH, switch to Global scope, then run Check Language Server…
+	app.configurePlugin(manifest)
+	app.modal.Selected = 0 // Scope switcher -> switches to Global
+	app.modalAccept()
+	if app.modal == nil || !strings.Contains(app.modal.Subtitle, "global") {
+		t.Fatalf("expected Global scope in Configure modal, got %+v", app.modal)
+	}
+	checkIdx := -1
+	for i, it := range app.modal.Items {
+		if it.Label == "Check Language Server…" {
+			checkIdx = i
+			break
+		}
+	}
+	if checkIdx < 0 {
+		t.Fatal("missing Check Language Server… item")
+	}
+	app.modal.Selected = checkIdx
+	app.modalAccept()
+
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && strings.Contains(strings.Join(app.modal.Body, "\n"), "Binary:  OK (/usr/bin/global-ra)")
+	})
+	body := strings.Join(app.modal.Body, "\n")
+	if !strings.Contains(body, "Scope:  Global defaults") || strings.Contains(body, "/opt/box-a/rust-analyzer") {
+		t.Fatalf("Global scope LSP check leaked SSH override:\n%s", body)
+	}
+	// Back to Configure must preserve Global scope.
+	backIdx := -1
+	for i, it := range app.modal.Items {
+		if it.Label == "Back to Configure" {
+			backIdx = i
+			break
+		}
+	}
+	if backIdx < 0 {
+		t.Fatal("missing Back to Configure item on Check modal")
+	}
+	app.modal.Selected = backIdx
+	app.modalAccept()
+	if app.modal == nil || !strings.Contains(app.modal.Subtitle, "global") {
+		t.Fatalf("Back to Configure lost Global scope: %+v", app.modal)
+	}
+
+	// Reconnect during an in-flight remote LookPath must transition from "Checking…" to retryable INTERRUPTED.
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	wsA.probeMu.Lock()
+	wsA.lookGate = gate
+	wsA.lookEntered = entered
+	wsA.probeMu.Unlock()
+
+	app.checkPluginLanguageServersWithScope(entry, true, true)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for remote LookPath to start")
+	}
+	app.bumpWorkspaceGeneration()
+	close(gate)
+
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.modal != nil && strings.Contains(strings.Join(app.modal.Body, "\n"), "INTERRUPTED")
+	})
+	if strings.Contains(strings.Join(app.modal.Body, "\n"), "Checking on remote host") {
+		t.Fatalf("interrupted LSP check stayed stuck on Checking:\n%s", strings.Join(app.modal.Body, "\n"))
+	}
+	if len(app.modal.Items) < 2 || app.modal.Items[0].Label != "Check Again" || app.modal.Items[1].Label != "Back to Configure" {
+		t.Fatalf("expected Check Again and Back to Configure items after interrupt, got %+v", app.modal.Items)
+	}
 }
