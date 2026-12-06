@@ -234,6 +234,8 @@ func TestCachedLineColumnMatchesTextColumn(t *testing.T) {
 	rc := newRenderCache()
 
 	for row, line := range lines {
+		// Drawing caches the row first; the column lookup only reuses it.
+		rc.lineGraphemes(b, row, line)
 		for _, tab := range []int{0, 1, 2, 4, 8} {
 			for off := -1; off <= len(line)+2; off++ {
 				got := rc.lineColumn(b, row, line, off, tab)
@@ -272,6 +274,19 @@ func TestCachedLineColumnMatchesTextColumn(t *testing.T) {
 	}
 	if rc.stats.totalLineSegmentations() != 0 || rc.stats.graphemeHits == 0 {
 		t.Fatalf("expected cached column lookup with 0 segmentations, got %+v", rc.stats)
+	}
+
+	// A row that drawing did not cache is not segmented or admitted by the
+	// column lookup; it falls back to text.Column over the prefix.
+	rc.reset()
+	if got, want := rc.lineColumn(b, mixRow, mixLine, 3, 4), text.Column(mixLine, 3, 4); got != want {
+		t.Fatalf("uncached lineColumn = %d, want %d", got, want)
+	}
+	if rc.stats.graphemeMisses != 0 || rc.stats.rawSegmentations != 1 {
+		t.Fatalf("column lookup on an uncached row segmented the line: %+v", rc.stats)
+	}
+	if e := rc.entryFor(b); len(e.graphemes) != 0 {
+		t.Fatalf("column lookup admitted %d rows into the cache", len(e.graphemes))
 	}
 
 	// Verify fallback to text.Column when line exceeds maxLineBytes.
@@ -802,4 +817,15 @@ func BenchmarkRenderCachedFrame(b *testing.B) {
 			a.draw()
 		}
 	})
+}
+
+func TestSegmentLineGraphemesTrimsCombiningHeavyLines(t *testing.T) {
+	line := "a" + strings.Repeat("\u0301", 8191)
+	gs := segmentLineGraphemes(line)
+	if len(gs) != 1 {
+		t.Fatalf("expected one grapheme, got %d", len(gs))
+	}
+	if cap(gs) != len(gs) {
+		t.Fatalf("cached graphemes retain cap %d for %d graphemes", cap(gs), len(gs))
+	}
 }

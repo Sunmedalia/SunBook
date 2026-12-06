@@ -460,6 +460,12 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 			hasCtrl: hasCtrl,
 		})
 	}
+	// out was sized for one grapheme per byte; combining-heavy lines hold far
+	// fewer graphemes, and the cache budget counts graphemes, so keep only
+	// what is used.
+	if cap(out) > len(out) {
+		out = append(make([]cachedGrapheme, 0, len(out)), out...)
+	}
 	return out
 }
 
@@ -534,6 +540,25 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 	return gs, true
 }
 
+// cachedLineGraphemes returns the graphemes for (b, b.Version, row) only when
+// they are already cached; it never segments or admits a line.
+func (rc *renderCache) cachedLineGraphemes(b *text.Buffer, row int, line string) ([]cachedGrapheme, bool) {
+	if rc == nil || rc.disabled || b == nil {
+		return nil, false
+	}
+	if len(line) == 0 {
+		return nil, true
+	}
+	e := rc.entryFor(b)
+	if ent := e.graphemes[row]; ent != nil {
+		ent.lastFrame = rc.frameID
+		e.moveGraphemeToFront(ent)
+		rc.stats.graphemeHits++
+		return ent.graphemes, true
+	}
+	return nil, false
+}
+
 func columnFromGraphemes(gs []cachedGrapheme, startByte, relOffset, tab int) int {
 	if relOffset <= 0 {
 		return 0
@@ -563,7 +588,9 @@ func (rc *renderCache) segmentColumn(b *text.Buffer, row int, line string, start
 	if relOffset <= 0 || startByte >= endByte {
 		return 0
 	}
-	if gs, ok := rc.lineGraphemes(b, row, line); ok {
+	// Reuse the row only if drawing already cached it; a row that was not
+	// admitted falls back to text.Column, which scans just the prefix.
+	if gs, ok := rc.cachedLineGraphemes(b, row, line); ok {
 		if sub, aligned := sliceCachedGraphemes(gs, startByte, endByte); aligned {
 			return columnFromGraphemes(sub, startByte, relOffset, tab)
 		}
