@@ -534,10 +534,37 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 		rc.stats.graphemeHits++
 		return ent.graphemes, true
 	}
+	// A line has at most len(line) graphemes. When even that bound may not fit
+	// without evicting rows drawn this frame, segmenting would build an array
+	// only to reject it; stream the line instead, stopping at the viewport edge.
+	if !rc.graphemeRoomFor(e, len(line)) {
+		return nil, false
+	}
 	rc.stats.graphemeMisses++
 	gs := segmentLineGraphemes(line)
 	rc.admitGraphemeRow(e, row, gs)
 	return gs, true
+}
+
+// graphemeRoomFor reports whether a row of n graphemes can be admitted into e,
+// counting stale (previous-frame) LRU rows as reclaimable, without changing e.
+func (rc *renderCache) graphemeRoomFor(e *bufferRenderCache, n int) bool {
+	if rc.maxGraphemesPerBuf > 0 && n > rc.maxGraphemesPerBuf {
+		return false
+	}
+	rows, total := len(e.graphemes), e.totalGraphemes
+	fits := func() bool {
+		return (rc.maxGraphemeRows <= 0 || rows < rc.maxGraphemeRows) &&
+			(rc.maxGraphemesPerBuf <= 0 || total+n <= rc.maxGraphemesPerBuf)
+	}
+	for cur := e.graphemeTail; !fits(); cur = cur.prev {
+		if cur == nil || cur.lastFrame >= rc.frameID {
+			return false
+		}
+		rows--
+		total -= len(cur.graphemes)
+	}
+	return true
 }
 
 // cachedLineGraphemes returns the graphemes for (b, b.Version, row) only when

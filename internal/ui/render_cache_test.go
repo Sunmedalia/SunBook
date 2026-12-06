@@ -829,3 +829,30 @@ func TestSegmentLineGraphemesTrimsCombiningHeavyLines(t *testing.T) {
 		t.Fatalf("cached graphemes retain cap %d for %d graphemes", cap(gs), len(gs))
 	}
 }
+
+func TestFullCacheStreamsLinesThatCannotBeAdmitted(t *testing.T) {
+	rc := newRenderCache()
+	rc.maxGraphemesPerBuf = 1000
+	line := strings.Repeat("x", 400)
+	b := text.New(strings.Repeat(line+"\n", 4))
+	rc.beginFrame()
+	for row := 0; row < 2; row++ {
+		if _, ok := rc.lineGraphemes(b, row, line); !ok {
+			t.Fatalf("row %d should be cached", row)
+		}
+	}
+	// Both cached rows were drawn this frame, so a third 400-grapheme row
+	// cannot be admitted; it must stream without being segmented.
+	rc.resetStats()
+	if gs, ok := rc.lineGraphemes(b, 2, line); ok || gs != nil {
+		t.Fatalf("row that cannot be admitted was segmented: ok=%v len=%d", ok, len(gs))
+	}
+	if rc.stats.graphemeMisses != 0 {
+		t.Fatalf("expected no segmentation for a rejected row, got %+v", rc.stats)
+	}
+	// In the next frame the old rows are stale and can be evicted.
+	rc.beginFrame()
+	if _, ok := rc.lineGraphemes(b, 2, line); !ok {
+		t.Fatal("row should be admitted once stale rows can be evicted")
+	}
+}
