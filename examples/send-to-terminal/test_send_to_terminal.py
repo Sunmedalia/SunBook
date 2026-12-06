@@ -352,7 +352,7 @@ class SendToTerminalTests(unittest.TestCase):
     def test_manifest_matches_schema_basics(self):
         manifest = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text())
         self.assertEqual(manifest["id"], "send-to-terminal")
-        self.assertEqual(manifest["version"], "1.1.1")
+        self.assertEqual(manifest["version"], "1.1.2")
         self.assertEqual(manifest["permissions"], ["document.read", "terminal.write"])
         send_cmd = next(c for c in manifest["commands"] if c["id"] == "send")
         self.assertEqual(send_cmd["toolbar"], {"location": "editor", "label": "Send", "icon": "send"})

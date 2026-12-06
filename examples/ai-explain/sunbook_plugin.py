@@ -67,6 +67,10 @@ class Plugin:
         self.settings = {}
         self.terminals = []
         self.inline_completion = None
+        self.workspace = None
+        self.host_metrics = None
+        self.host_metrics_error = ""
+        self.network_proxy = ""
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -92,9 +96,25 @@ class Plugin:
             inline_ctx = params.get("inlineCompletion")
             if inline_ctx is not None and not isinstance(inline_ctx, dict):
                 raise PluginError("inlineCompletion must be an object", -32602)
+            workspace_ctx = params.get("workspace")
+            if workspace_ctx is not None and not isinstance(workspace_ctx, dict):
+                raise PluginError("workspace must be an object", -32602)
+            host_metrics = params.get("hostMetrics")
+            if host_metrics is not None and not isinstance(host_metrics, dict):
+                raise PluginError("hostMetrics must be an object", -32602)
+            host_metrics_error = params.get("hostMetricsError", "")
+            if host_metrics_error is not None and not isinstance(host_metrics_error, str):
+                raise PluginError("hostMetricsError must be a string", -32602)
+            network_proxy = params.get("networkProxy", "")
+            if network_proxy is not None and not isinstance(network_proxy, str):
+                raise PluginError("networkProxy must be a string", -32602)
             self.settings = dict(settings)
             self.terminals = [dict(item) for item in terminals]
             self.inline_completion = dict(inline_ctx) if inline_ctx is not None else None
+            self.workspace = dict(workspace_ctx) if workspace_ctx is not None else None
+            self.host_metrics = dict(host_metrics) if host_metrics is not None else None
+            self.host_metrics_error = host_metrics_error or ""
+            self.network_proxy = network_proxy or ""
             result = self.commands[command](params.get("document"))
             if not isinstance(result, dict):
                 raise PluginError("Command must return a result object")

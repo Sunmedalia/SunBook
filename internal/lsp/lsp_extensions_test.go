@@ -49,7 +49,7 @@ func TestExpandServerTemplatesAndTailBuffer(t *testing.T) {
 		t.Fatal("ExpandServerTemplates mutated input Server.Args")
 	}
 
-	tb := newTailBuffer(8)
+	tb := NewTailBuffer(8)
 	_, _ = tb.Write([]byte("12345"))
 	_, _ = tb.Write([]byte("67890"))
 	if got := tb.String(); got != "34567890" {

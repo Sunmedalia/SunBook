@@ -80,6 +80,13 @@ func samePluginSettings(a, b map[string]map[string]any) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+func sameHostPluginSettings(a, b map[string]map[string]map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse bool) bool {
 	prev := a.cfg
 
@@ -93,7 +100,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	inlayChanged := prev.InlayHintsEnabled() != next.InlayHintsEnabled()
 	compactChanged := prev.CompactUI != next.CompactUI
 	scrollbackChanged := prev.TerminalScrollback != next.TerminalScrollback
-	pluginsChanged := !samePluginPrefs(prev.Plugins, next.Plugins) || !samePluginSettings(prev.PluginSettings, next.PluginSettings)
+	pluginsChanged := !samePluginPrefs(prev.Plugins, next.Plugins) ||
+		!samePluginSettings(prev.PluginSettings, next.PluginSettings) ||
+		!sameHostPluginSettings(prev.HostPluginSettings, next.HostPluginSettings)
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
 	otherChanged := prev.AutoPairs != next.AutoPairs ||
 		prev.RestoreSession != next.RestoreSession ||
@@ -173,6 +182,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		}
 	}
 	if pluginsChanged {
+		a.clearHostMetricsCache()
+		a.resetPluginStatusBars()
+		a.syncPluginLanguageServers()
 		if a.plugins != nil {
 			a.refreshPlugins()
 		}

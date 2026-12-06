@@ -181,18 +181,30 @@ func buildStatusBar(snap systemSnapshot, cfg monitorConfig) *sunbookplugin.Statu
 	}
 	tone := computeTone(relevant, cfg)
 
-	cpuTip := "CPU " + fmtPct(cpuPct, 1)
-	if snap.CPU.LoadAvg != nil {
-		cpuTip += fmt.Sprintf(" (load %.2f)", snap.CPU.LoadAvg[0])
+	var tipParts []string
+	if snap.Remote {
+		if snap.Target != "" {
+			tipParts = append(tipParts, "[SSH: "+snap.Target+"]")
+		} else {
+			tipParts = append(tipParts, "[SSH]")
+		}
 	}
-	tipParts := []string{cpuTip}
-	if snap.Memory.TotalBytes > 0 {
-		tipParts = append(tipParts, fmt.Sprintf("Mem %s/%s (%s)", formatBytes(snap.Memory.UsedBytes), formatBytes(snap.Memory.TotalBytes), fmtPct(memPct, 1)))
+	if snap.Remote && cpuPct == nil && memPct == nil && diskPct == nil && snap.CPU.Note != "" {
+		tipParts = append(tipParts, snap.CPU.Note)
 	} else {
-		tipParts = append(tipParts, "Mem "+fmtPct(memPct, 1))
-	}
-	if disk != nil {
-		tipParts = append(tipParts, fmt.Sprintf("Disk %s %s/%s (%s)", disk.Path, formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), fmtPct(diskPct, 1)))
+		cpuTip := "CPU " + fmtPct(cpuPct, 1)
+		if snap.CPU.LoadAvg != nil {
+			cpuTip += fmt.Sprintf(" (load %.2f)", snap.CPU.LoadAvg[0])
+		}
+		tipParts = append(tipParts, cpuTip)
+		if snap.Memory.TotalBytes > 0 {
+			tipParts = append(tipParts, fmt.Sprintf("Mem %s/%s (%s)", formatBytes(snap.Memory.UsedBytes), formatBytes(snap.Memory.TotalBytes), fmtPct(memPct, 1)))
+		} else {
+			tipParts = append(tipParts, "Mem "+fmtPct(memPct, 1))
+		}
+		if disk != nil {
+			tipParts = append(tipParts, fmt.Sprintf("Disk %s %s/%s (%s)", disk.Path, formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), fmtPct(diskPct, 1)))
+		}
 	}
 	tipParts = append(tipParts, "Click for dashboard")
 
@@ -205,6 +217,23 @@ func buildStatusBar(snap systemSnapshot, cfg monitorConfig) *sunbookplugin.Statu
 	}
 }
 
+func formatHostLabel(snap systemSnapshot) string {
+	if !snap.Remote {
+		return snap.Platform
+	}
+	label := "SSH"
+	if snap.Target != "" {
+		label = "SSH " + snap.Target
+	}
+	if snap.Hostname != "" && snap.Hostname != snap.Target {
+		label += " (" + snap.Hostname + ")"
+	}
+	if snap.Platform != "" {
+		label += " · " + snap.Platform
+	}
+	return label
+}
+
 func renderDashboardMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote string) string {
 	cpu := snap.CPU
 	mem := snap.Memory
@@ -213,7 +242,10 @@ func renderDashboardMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote st
 	lines := []string{
 		"# System Monitor",
 		"",
-		fmt.Sprintf("Updated: `%s` · Host: `%s`", snap.Timestamp, snap.Platform),
+		fmt.Sprintf("Updated: `%s` · Host: `%s`", snap.Timestamp, formatHostLabel(snap)),
+	}
+	if snap.Remote && cpu.Percent == nil && mem.Percent == nil && cpu.Note != "" {
+		lines = append(lines, "", "> Remote metrics unavailable: "+cpu.Note)
 	}
 	if liveNote != "" {
 		lines = append(lines, "", "> "+liveNote)
@@ -332,10 +364,16 @@ func renderSnapshotBody(snap systemSnapshot, cfg monitorConfig) string {
 	mem := snap.Memory
 	lines := []string{
 		"Updated:  " + snap.Timestamp,
-		"Platform: " + snap.Platform,
+	}
+	if snap.Remote {
+		lines = append(lines, "Target:   "+formatHostLabel(snap))
+	} else {
+		lines = append(lines, "Platform: "+snap.Platform)
+	}
+	lines = append(lines,
 		"",
 		fmt.Sprintf("CPU:      %6s  [%s]  (%s)", fmtPct(cpu.Percent, 1), renderBar(cpu.Percent, 20), statusLevel(cpu.Percent, cfg)),
-	}
+	)
 	if cpu.UserPercent != nil {
 		lines = append(lines, fmt.Sprintf("          User %.1f%% · System %.1f%% · Idle %.1f%%", *cpu.UserPercent, *cpu.SystemPercent, *cpu.IdlePercent))
 	}
@@ -375,12 +413,152 @@ func renderSnapshotBody(snap systemSnapshot, cfg monitorConfig) string {
 }
 
 type systemMonitorApp struct {
-	mu             sync.Mutex
-	collector      collector
-	now            func() time.Time
-	liveStarted    *time.Time
-	liveLastSample time.Time
-	liveCached     *systemSnapshot
+	mu                       sync.Mutex
+	collector                collector
+	now                      func() time.Time
+	liveStarted              *time.Time
+	liveLastSample           time.Time
+	liveCached               *systemSnapshot
+	liveHostKey              string
+	liveWorkspaceGen         uint64
+	liveCachedRPCUnavailable bool
+}
+
+func snapshotFromHostMetrics(hm *sunbookplugin.HostMetrics, ws *sunbookplugin.WorkspaceContext) systemSnapshot {
+	cores := make([]coreUsage, len(hm.CPU.PerCore))
+	for i, c := range hm.CPU.PerCore {
+		cores[i] = coreUsage{
+			Core:          c.Core,
+			Percent:       c.Percent,
+			UserPercent:   c.UserPercent,
+			SystemPercent: c.SystemPercent,
+			IdlePercent:   c.IdlePercent,
+		}
+	}
+	disks := make([]diskSnapshot, len(hm.Disks))
+	for i, d := range hm.Disks {
+		disks[i] = diskSnapshot{
+			Path:           d.Path,
+			TotalBytes:     d.TotalBytes,
+			UsedBytes:      d.UsedBytes,
+			AvailableBytes: d.AvailableBytes,
+			FreeBytes:      d.FreeBytes,
+			Percent:        d.Percent,
+			Error:          d.Error,
+		}
+	}
+	remote := hm.Remote || (ws != nil && ws.IsRemote)
+	target := hm.Target
+	if target == "" && ws != nil && ws.Host != "" {
+		target = ws.Host
+	}
+	if target == "" {
+		target = hm.Hostname
+	}
+	return systemSnapshot{
+		Timestamp: hm.Timestamp,
+		Platform:  hm.Platform,
+		Hostname:  hm.Hostname,
+		Target:    target,
+		Remote:    remote,
+		CPU: cpuSnapshot{
+			Percent:       hm.CPU.Percent,
+			UserPercent:   hm.CPU.UserPercent,
+			SystemPercent: hm.CPU.SystemPercent,
+			IdlePercent:   hm.CPU.IdlePercent,
+			PerCore:       cores,
+			Estimated:     hm.CPU.Estimated,
+			LogicalCores:  hm.CPU.LogicalCores,
+			PhysicalCores: hm.CPU.PhysicalCores,
+			Model:         hm.CPU.Model,
+			LoadAvg:       hm.CPU.LoadAvg,
+			Note:          hm.CPU.Note,
+		},
+		Memory: memSnapshot{
+			TotalBytes:      hm.Memory.TotalBytes,
+			UsedBytes:       hm.Memory.UsedBytes,
+			AvailableBytes:  hm.Memory.AvailableBytes,
+			Percent:         hm.Memory.Percent,
+			AppBytes:        hm.Memory.AppBytes,
+			WiredBytes:      hm.Memory.WiredBytes,
+			CompressedBytes: hm.Memory.CompressedBytes,
+			CachedBytes:     hm.Memory.CachedBytes,
+			SwapTotalBytes:  hm.Memory.SwapTotalBytes,
+			SwapUsedBytes:   hm.Memory.SwapUsedBytes,
+			Source:          hm.Memory.Source,
+			Error:           hm.Memory.Error,
+		},
+		Disks: disks,
+	}
+}
+
+func (a *systemMonitorApp) unavailableRemoteSnapshot(ctx *sunbookplugin.CallContext) systemSnapshot {
+	target := ""
+	platform := "remote"
+	if ctx != nil && ctx.Workspace != nil {
+		target = ctx.Workspace.Host
+		if ctx.Workspace.OS != "" || ctx.Workspace.Arch != "" {
+			platform = strings.Trim(ctx.Workspace.OS+"/"+ctx.Workspace.Arch, "/")
+		}
+	}
+	errMsg := ""
+	if ctx != nil {
+		errMsg = strings.TrimSpace(ctx.HostMetricsError)
+	}
+	if errMsg == "" {
+		errMsg = "Remote host metrics unavailable; update or reconnect the Remote-SSH server."
+	}
+	return systemSnapshot{
+		Timestamp: a.now().Format("2006-01-02 15:04:05"),
+		Platform:  platform,
+		Target:    target,
+		Remote:    true,
+		CPU: cpuSnapshot{
+			Note: errMsg,
+		},
+		Memory: memSnapshot{
+			Error: errMsg,
+		},
+	}
+}
+
+func (a *systemMonitorApp) collectSnapshot(ctx *sunbookplugin.CallContext, cfg monitorConfig) systemSnapshot {
+	if ctx != nil {
+		if ctx.HostMetrics != nil {
+			return snapshotFromHostMetrics(ctx.HostMetrics, ctx.Workspace)
+		}
+		if ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote) {
+			return a.unavailableRemoteSnapshot(ctx)
+		}
+	}
+	return a.collector.Collect(cfg.diskPaths)
+}
+
+func workspaceHostKey(ctx *sunbookplugin.CallContext) string {
+	if ctx == nil {
+		return "local"
+	}
+	if ctx.HostMetrics != nil && ctx.HostMetrics.Remote {
+		return "ssh:" + ctx.HostMetrics.Target
+	}
+	if ctx.Workspace != nil && ctx.Workspace.IsRemote {
+		return "ssh:" + ctx.Workspace.Host
+	}
+	return "local"
+}
+
+func workspaceGeneration(ctx *sunbookplugin.CallContext) uint64 {
+	if ctx == nil || ctx.Workspace == nil {
+		return 0
+	}
+	return ctx.Workspace.Generation
+}
+
+func isRemoteMetricsRPCUnavailable(ctx *sunbookplugin.CallContext) bool {
+	if ctx == nil || ctx.HostMetrics != nil {
+		return false
+	}
+	return ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote)
 }
 
 func newSystemMonitorApp(col collector, clock func() time.Time) *systemMonitorApp {
@@ -405,7 +583,7 @@ func (a *systemMonitorApp) statusBar(ctx *sunbookplugin.CallContext) (sunbookplu
 	if err != nil {
 		return sunbookplugin.Result{}, err
 	}
-	snap := a.collector.Collect(cfg.diskPaths)
+	snap := a.collectSnapshot(ctx, cfg)
 	sb := buildStatusBar(snap, cfg)
 	res := sunbookplugin.Result{Message: sb.Text}
 	if ctx.HasCapability("statusbar.v1") {
@@ -419,7 +597,7 @@ func (a *systemMonitorApp) snapshot(ctx *sunbookplugin.CallContext) (sunbookplug
 	if err != nil {
 		return sunbookplugin.Result{}, err
 	}
-	snap := a.collector.Collect(cfg.diskPaths)
+	snap := a.collectSnapshot(ctx, cfg)
 	res := sunbookplugin.Result{
 		Title: "System Usage Snapshot",
 		Body:  renderSnapshotBody(snap, cfg),
@@ -434,10 +612,14 @@ func (a *systemMonitorApp) dashboard(ctx *sunbookplugin.CallContext) (sunbookplu
 	}
 	a.mu.Lock()
 	a.liveStarted = nil
+	a.liveLastSample = time.Time{}
 	a.liveCached = nil
+	a.liveHostKey = ""
+	a.liveWorkspaceGen = 0
+	a.liveCachedRPCUnavailable = false
 	a.mu.Unlock()
 
-	snap := a.collector.Collect(cfg.diskPaths)
+	snap := a.collectSnapshot(ctx, cfg)
 	if !ctx.HasCapability("preview.markdown.static") {
 		res := sunbookplugin.Result{
 			Title: "System Monitor",
@@ -470,21 +652,34 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 	defer a.mu.Unlock()
 
 	now := a.now()
-	if a.liveStarted == nil {
+	hostKey := workspaceHostKey(ctx)
+	wsGen := workspaceGeneration(ctx)
+	if a.liveStarted == nil || a.liveHostKey != hostKey {
 		t := now
 		a.liveStarted = &t
 		a.liveLastSample = time.Time{}
 		a.liveCached = nil
+		a.liveHostKey = hostKey
+		a.liveWorkspaceGen = wsGen
+		a.liveCachedRPCUnavailable = false
+	} else if a.liveWorkspaceGen != wsGen {
+		a.liveLastSample = time.Time{}
+		a.liveCached = nil
+		a.liveWorkspaceGen = wsGen
+		a.liveCachedRPCUnavailable = false
 	}
 	elapsed := now.Sub(*a.liveStarted).Seconds()
 	duration := float64(cfg.liveDuration)
 	shouldStop := elapsed >= duration
 	canPoll := ctx.HasCapability("preview.markdown.poll")
 
-	if a.liveCached == nil || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
-		s := a.collector.Collect(cfg.diskPaths)
+	rpcUnavailable := isRemoteMetricsRPCUnavailable(ctx)
+	rpcStateChanged := a.liveCached != nil && a.liveCachedRPCUnavailable != rpcUnavailable
+	if a.liveCached == nil || rpcStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
+		s := a.collectSnapshot(ctx, cfg)
 		a.liveCached = &s
 		a.liveLastSample = now
+		a.liveCachedRPCUnavailable = rpcUnavailable
 	}
 	snap := *a.liveCached
 
@@ -494,10 +689,16 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 		note = "Live polling requires a newer SunBook host · press `a` to Refresh manually."
 		pending = false
 		a.liveStarted = nil
+		a.liveCached = nil
+		a.liveLastSample = time.Time{}
+		a.liveCachedRPCUnavailable = false
 	} else if shouldStop {
 		note = fmt.Sprintf("Live watch paused after %ds · click **Refresh** (`a`) to start another live window.", cfg.liveDuration)
 		pending = false
 		a.liveStarted = nil
+		a.liveCached = nil
+		a.liveLastSample = time.Time{}
+		a.liveCachedRPCUnavailable = false
 	} else {
 		remaining := int(math.Round(duration - elapsed))
 		if remaining < 1 {

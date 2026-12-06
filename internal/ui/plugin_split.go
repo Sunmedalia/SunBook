@@ -85,6 +85,22 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 				out.polling = false
 				return
 			}
+			var manifest plugin.Manifest
+			for _, s := range a.pluginStatuses {
+				if s.Entry.Manifest.ID == out.id {
+					manifest = s.Entry.Manifest
+					break
+				}
+			}
+			liveMetrics := manifest.Allows(plugin.SystemMetrics) && out.docIndependent
+			if out.workspaceGen != a.workspaceGen {
+				if !liveMetrics {
+					out.polling = false
+					a.failPluginSplitPoll(p, out, "Workspace connection changed during refresh. Click Refresh to retry.")
+					return
+				}
+				out.workspaceGen = a.workspaceGen
+			}
 			if time.Now().After(out.pollDeadline) {
 				out.polling = false
 				if out.docIndependent {
@@ -95,11 +111,29 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 				return
 			}
 			invocation := *out.invocation
+			ws := a.workspace()
+			wsGen := a.workspaceGen
+			wsCtx := a.workspaceContextForPlugin()
 			go func() {
+				if manifest.Allows(plugin.SystemMetrics) {
+					hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, invocation.Settings, false)
+					invocation.Workspace = wsCtx
+					invocation.HostMetrics = hm
+					invocation.HostMetricsError = hmErr
+				}
 				result, err := a.plugins.Invoke(a.ctx, out.id, invocation)
 				a.post(func() {
 					out.polling = false
 					if a.markdownPreview != p || p.Outcome != out {
+						return
+					}
+					if a.workspaceGen != wsGen {
+						if liveMetrics {
+							out.workspaceGen = a.workspaceGen
+							a.schedulePluginSplitPoll(p, out)
+							return
+						}
+						a.failPluginSplitPoll(p, out, "Workspace connection changed during refresh. Click Refresh to retry.")
 						return
 					}
 					if err != nil {

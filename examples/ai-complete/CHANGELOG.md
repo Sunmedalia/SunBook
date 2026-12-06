@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Updated vendored Python SDK to parse optional `workspace`, `hostMetrics`, `hostMetricsError`, and `networkProxy` fields; existing inline completion commands are unchanged.
+
 ## 1.1.0
 
 - Raised `max-tokens` limit to `16`–`4096` (default `128`) and `timeout-seconds` to `2`–`60` (default `10`), with clear setting descriptions.

@@ -161,6 +161,7 @@ func (a *App) clearInlineCompletion() {
 	a.inlineCompletionPollDue = zeroTime
 	a.inlineCompletionPending = nil
 	a.inlineCompletionInFlight = false
+	a.inlineCompletionInFlightReqID = 0
 	a.ghostVirtual = [2]ghostVirtualSpan{}
 	for _, p := range a.editorPanes() {
 		p.GhostVirtual = ghostVirtualSpan{}
@@ -373,7 +374,7 @@ func (a *App) triggerInlineCompletion(manual bool) {
 		RequestID:  reqID,
 		Context:    ctxPayload,
 		StartedAt:  time.Now(),
-		WaitBudget: inlineCompletionWaitBudget(provider.Entry.Manifest, a.cfg.PluginSettings[provider.Entry.Manifest.ID]),
+		WaitBudget: inlineCompletionWaitBudget(provider.Entry.Manifest, a.effectivePluginSettings(provider.Entry.Manifest.ID)),
 		Manual:     manual,
 	}
 	a.inlineCompletionDue = zeroTime
@@ -400,18 +401,51 @@ func (a *App) dispatchInlineCompletionPoll(pending *inlineCompletionPending) {
 		a.invalidate()
 		return
 	}
-	settings := a.cfg.PluginSettings[pending.PluginID]
+	settings := a.effectivePluginSettings(pending.PluginID)
+	var manifest plugin.Manifest
+	for _, s := range a.pluginStatuses {
+		if s.Entry.Manifest.ID == pending.PluginID {
+			manifest = s.Entry.Manifest
+			break
+		}
+	}
 	a.inlineCompletionInFlight = true
 	reqID := pending.RequestID
+	a.inlineCompletionInFlightReqID = reqID
 	pluginID := pending.PluginID
 	cmd := pending.Command
 	reqCtx := pending.Context
+	ws := a.workspace()
+	wsGen := a.workspaceGen
+	wsCtx := a.workspaceContextForPlugin()
 	go func() {
-		res, err := a.plugins.InvokeInlineCompletion(a.ctx, pluginID, cmd, settings, reqCtx)
+		resolvedSettings := settings
+		if len(manifest.Settings) > 0 {
+			if r, rErr := manifest.ResolveSettings(settings); rErr == nil {
+				resolvedSettings = r
+			}
+		}
+		proxyURL := a.resolvePluginNetworkProxy(a.ctx, ws, manifest, resolvedSettings)
+		res, err := a.plugins.InvokeInlineCompletionWithContext(a.ctx, pluginID, plugin.Invocation{
+			Command:          cmd,
+			Settings:         settings,
+			Workspace:        wsCtx,
+			InlineCompletion: &reqCtx,
+			NetworkProxy:     proxyURL,
+		})
 		a.postQuiet(func() {
-			a.inlineCompletionInFlight = false
+			if a.inlineCompletionInFlightReqID == reqID {
+				a.inlineCompletionInFlight = false
+				a.inlineCompletionInFlightReqID = 0
+			}
 			cur := a.inlineCompletionPending
 			if cur == nil || cur.RequestID != reqID {
+				return
+			}
+			if a.workspaceGen != wsGen {
+				a.inlineCompletionPending = nil
+				a.inlineCompletionPollDue = zeroTime
+				a.invalidate()
 				return
 			}
 			v := a.view()

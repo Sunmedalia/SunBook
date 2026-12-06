@@ -457,6 +457,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		_ = a.saveSession()
 	}
 	a.stopAllLanguageServers()
+	a.bumpWorkspaceGeneration()
 	a.replaceSeq++
 	a.lastPluginResult = nil
 	a.markdownPreview = nil
@@ -545,6 +546,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		d.SetStore(a.workspace().FileStore())
 		a.addDocument(d)
 	}
+	a.syncPluginLanguageServers()
 	if a.isRemote() {
 		a.recordRecentRemote(a.workspace().Target(), path)
 	} else {

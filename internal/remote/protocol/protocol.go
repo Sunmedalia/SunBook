@@ -4,6 +4,7 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/sourcegraph/jsonrpc2"
@@ -96,12 +97,17 @@ const (
 
 	MethodLSPOpen    = "lsp.open"
 	MethodLSPClose   = "lsp.close"
+	NotifyLSPStderr  = "lsp.stderr"
 	MethodFormatRuff = "format.ruff"
 
 	MethodPTYOpen    = "pty.open"
 	MethodPTYResize  = "pty.resize"
 	MethodPTYClose   = "pty.close"
 	MethodPTYInspect = "pty.inspect"
+
+	MethodSysMetrics   = "sys.metrics"
+	MethodHostLookPath = "host.lookPath"
+	MethodNetDial      = "net.dial"
 )
 
 // EncodeError maps Go sentinel errors to structured jsonrpc2.Error values.
@@ -139,6 +145,8 @@ func DecodeError(err error) error {
 		return err
 	}
 	switch rpcErr.Code {
+	case jsonrpc2.CodeMethodNotFound:
+		return fmt.Errorf("%s: %w", rpcErr.Message, workspace.ErrUnsupported)
 	case CodeNotExist:
 		return &os.PathError{Op: "remote", Path: rpcErr.Message, Err: os.ErrNotExist}
 	case CodeExist:
@@ -401,6 +409,11 @@ type LSPCloseParams struct {
 	StreamID uint32 `json:"streamID,omitempty"`
 }
 
+type LSPStderrNotification struct {
+	StreamID uint32 `json:"streamID"`
+	Data     string `json:"data"`
+}
+
 type FormatRuffParams struct {
 	Root     string `json:"root"`
 	Filename string `json:"filename"`
@@ -434,10 +447,28 @@ type PTYCloseParams struct {
 type PTYInspectParams struct {
 	ID    uint64 `json:"id"`
 	Shell string `json:"shell"`
+	Title string `json:"title,omitempty"`
 }
 
 type PTYInspectResult struct {
 	Inspection terminal.Inspection `json:"inspection"`
+}
+
+// Host System Metrics, Binary Probing & Network Forwarding payloads
+type SysMetricsParams struct {
+	DiskPaths []string `json:"diskPaths,omitempty"`
+}
+
+type LookPathResult struct {
+	Found bool   `json:"found"`
+	Path  string `json:"path,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type NetDialParams struct {
+	StreamID uint32 `json:"streamID"`
+	Network  string `json:"network"`
+	Address  string `json:"address"`
 }
 
 // Doctor

@@ -27,6 +27,7 @@ const Network = "network"
 const WriteTerminal = "terminal.write"
 const InlineCompletion = "completion.inline"
 const LSPServer = "lsp.server"
+const SystemMetrics = "system.metrics"
 
 type ToolbarAction struct {
 	Location string `json:"location"`
@@ -120,6 +121,10 @@ func (c *InlineCompletionConfig) SupportsLanguage(lang string) bool {
 	return false
 }
 
+type SystemMetricsConfig struct {
+	DiskPathsSetting string `json:"diskPathsSetting,omitempty"`
+}
+
 type Command struct {
 	ID           string         `json:"id"`
 	Title        string         `json:"title"`
@@ -140,6 +145,7 @@ type Manifest struct {
 	Commands            []Command               `json:"commands"`
 	StatusBar           []StatusBarItem         `json:"statusBar,omitempty"`
 	InlineCompletion    *InlineCompletionConfig `json:"inlineCompletion,omitempty"`
+	SystemMetrics       *SystemMetricsConfig    `json:"systemMetrics,omitempty"`
 	LanguageServers     []LanguageServerConfig  `json:"languageServers,omitempty"`
 	Settings            []Setting               `json:"settings,omitempty"`
 	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
@@ -253,6 +259,9 @@ func ReadManifest(dir string) (Entry, error) {
 		if m.InlineCompletion != nil {
 			return entry, errors.New("declarative plugins must not declare inlineCompletion")
 		}
+		if m.SystemMetrics != nil {
+			return entry, errors.New("declarative plugins must not declare systemMetrics")
+		}
 		if m.SettingsTestCommand != "" {
 			return entry, errors.New("declarative plugins must not declare settingsTestCommand")
 		}
@@ -281,7 +290,7 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	permissions := map[string]bool{}
 	for _, p := range m.Permissions {
-		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal && p != InlineCompletion && p != LSPServer {
+		if p != ReadDocument && p != EditDocument && p != Network && p != WriteTerminal && p != InlineCompletion && p != LSPServer && p != SystemMetrics {
 			return entry, fmt.Errorf("unknown permission %q", p)
 		}
 		if m.IsDeclarative() && p != LSPServer {
@@ -336,11 +345,40 @@ func ReadManifest(dir string) (Entry, error) {
 	if err = m.validateInlineCompletion(seen, permissions); err != nil {
 		return entry, err
 	}
+	if err = m.validateSystemMetrics(permissions); err != nil {
+		return entry, err
+	}
 	if err = m.validateLanguageServers(dir, permissions); err != nil {
 		return entry, err
 	}
 	entry.Fingerprint, err = fingerprintPackage(dir, raw)
 	return entry, err
+}
+
+func (m Manifest) validateSystemMetrics(permissions map[string]bool) error {
+	sm := m.SystemMetrics
+	if sm == nil {
+		return nil
+	}
+	if !permissions[SystemMetrics] {
+		return errors.New("systemMetrics requires the system.metrics permission")
+	}
+	if sm.DiskPathsSetting != "" {
+		found := false
+		for _, s := range m.Settings {
+			if s.ID == sm.DiskPathsSetting {
+				if s.Type != "string" {
+					return fmt.Errorf("systemMetrics diskPathsSetting %q must reference a declared string setting", sm.DiskPathsSetting)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("systemMetrics diskPathsSetting %q references undeclared setting", sm.DiskPathsSetting)
+		}
+	}
+	return nil
 }
 
 func (m Manifest) validateInlineCompletion(declaredCommands map[string]bool, permissions map[string]bool) error {

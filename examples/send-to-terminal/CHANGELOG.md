@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Updated vendored Python SDK to parse optional `workspace`, `hostMetrics`, `hostMetricsError`, and `networkProxy` fields; existing Send to Terminal commands are unchanged.
+
 ## 1.1.1
 
 - Updated vendored Python SDK to support host `statusbar.v1` protocol capability; existing Send to Terminal commands are unchanged.

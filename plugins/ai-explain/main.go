@@ -38,6 +38,8 @@ type explainConfig struct {
 	TimeoutSeconds int    `json:"timeoutSeconds"`
 	MaxCodeBytes   int    `json:"maxCodeBytes"`
 	MaxTokens      int    `json:"maxTokens"`
+	UseSSHNetwork  bool   `json:"useSSHNetwork,omitempty"`
+	NetworkProxy   string `json:"networkProxy,omitempty"`
 }
 
 func parseSettings(ctx *sunbookplugin.CallContext) (explainConfig, error) {
@@ -84,6 +86,26 @@ func parseSettings(ctx *sunbookplugin.CallContext) (explainConfig, error) {
 	if !ok || maxTokens < 1 || maxTokens > 16384 {
 		return explainConfig{}, sunbookplugin.NewError("maxTokens: expected an integer between 1 and 16384.")
 	}
+	useSSHRaw, ok := ctx.StringSetting("use-ssh-network", "no")
+	if !ok {
+		return explainConfig{}, sunbookplugin.NewError("use-ssh-network must be 'yes' or 'no'.")
+	}
+	useSSHRaw = strings.ToLower(strings.TrimSpace(useSSHRaw))
+	if useSSHRaw == "" {
+		useSSHRaw = "no"
+	}
+	if useSSHRaw != "yes" && useSSHRaw != "no" {
+		return explainConfig{}, sunbookplugin.NewError("use-ssh-network must be 'yes' or 'no'.")
+	}
+	useSSH := useSSHRaw == "yes"
+	networkProxy := ""
+	if useSSH {
+		if ctx.NetworkProxy != "" {
+			networkProxy = ctx.NetworkProxy
+		} else if ctx.Workspace != nil && ctx.Workspace.IsRemote {
+			return explainConfig{}, sunbookplugin.NewError("Route via SSH Server Network is enabled, but this Remote-SSH session does not provide a network proxy. Reconnect or update the remote SunBook server, or set use-ssh-network to 'no'.")
+		}
+	}
 	return explainConfig{
 		Endpoint:       endpoint,
 		Model:          model,
@@ -92,6 +114,8 @@ func parseSettings(ctx *sunbookplugin.CallContext) (explainConfig, error) {
 		TimeoutSeconds: timeoutSeconds,
 		MaxCodeBytes:   maxCodeBytes,
 		MaxTokens:      maxTokens,
+		UseSSHNetwork:  useSSH,
+		NetworkProxy:   networkProxy,
 	}, nil
 }
 
@@ -171,6 +195,41 @@ var httpTransport http.RoundTripper = &http.Transport{
 	Proxy: nil, // Never inherit ambient proxy settings for a local relay.
 }
 
+var (
+	proxyTransportsMu sync.Mutex
+	proxyTransports   = map[string]*http.Transport{}
+)
+
+func transportForConfig(cfg explainConfig) (http.RoundTripper, error) {
+	if cfg.NetworkProxy == "" {
+		return httpTransport, nil
+	}
+	u, err := url.Parse(cfg.NetworkProxy)
+	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
+		return nil, sunbookplugin.NewError("Invalid SSH network proxy URL from host.")
+	}
+	h := u.Hostname()
+	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+		return nil, sunbookplugin.NewError("SSH network proxy must bind to loopback.")
+	}
+	proxyTransportsMu.Lock()
+	defer proxyTransportsMu.Unlock()
+	if tr, ok := proxyTransports[cfg.NetworkProxy]; ok {
+		return tr, nil
+	}
+	if len(proxyTransports) >= 8 {
+		for k, tr := range proxyTransports {
+			tr.CloseIdleConnections()
+			delete(proxyTransports, k)
+		}
+	}
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(u),
+	}
+	proxyTransports[cfg.NetworkProxy] = tr
+	return tr, nil
+}
+
 func defaultRequestChat(cfg explainConfig, payload chatPayload) (string, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -188,8 +247,12 @@ func defaultRequestChat(cfg explainConfig, payload chatPayload) (string, error) 
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	tr, trErr := transportForConfig(cfg)
+	if trErr != nil {
+		return "", trErr
+	}
 	client := &http.Client{
-		Transport: httpTransport,
+		Transport: tr,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -443,11 +506,15 @@ func (e *explainer) runDiagWork(job *diagJob, cfg explainConfig, promptTest bool
 			if cfg.APIKey != "" {
 				auth = "Configured API Key was sent; the service accepted the request."
 			}
+			netNote := ""
+			if cfg.NetworkProxy != "" {
+				netNote = "\nNetwork: routed via Remote-SSH server proxy"
+			}
 			body = "Connection test passed\n\n" +
 				"Configuration: valid\n" +
 				"API: reachable\n" +
 				"Model: chat completion succeeded\n" +
-				"Response: valid non-empty chat completion\n" + auth
+				"Response: valid non-empty chat completion\n" + auth + netNote
 		}
 	}
 	elapsed := int(time.Since(started).Milliseconds())

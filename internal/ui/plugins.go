@@ -1,9 +1,13 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -14,8 +18,10 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 type pluginCommandHit struct {
@@ -25,11 +31,162 @@ type pluginCommandHit struct {
 	Title     string
 }
 
+func (a *App) localPluginInstallBase() string {
+	if !a.isRemote() && a.root != "" {
+		return a.root
+	}
+	if a.localRoot != "" {
+		return a.localRoot
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		return wd
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return "."
+}
+
 func (a *App) pluginDirectory() string {
 	if a.cfg.FilePath != "" {
 		return filepath.Join(filepath.Dir(a.cfg.FilePath), "plugins")
 	}
-	return filepath.Join(a.root, ".sunbook-plugins")
+	return filepath.Join(a.localPluginInstallBase(), ".sunbook-plugins")
+}
+
+const hostMetricsCacheTTL = 800 * time.Millisecond
+
+func (a *App) clearHostMetricsCache() {
+	a.hostMetricsMu.Lock()
+	a.hostMetricsEpoch++
+	a.hostMetricsCache = nil
+	a.hostMetricsMu.Unlock()
+}
+
+func (a *App) bumpWorkspaceGeneration() {
+	a.workspaceGen++
+	a.clearHostMetricsCache()
+	a.resetPluginStatusBars()
+	a.clearInlineCompletion()
+}
+
+func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
+	t := a.workspace().Target()
+	if !t.IsRemote {
+		return &plugin.WorkspaceContext{
+			IsRemote:   false,
+			OS:         runtime.GOOS,
+			Arch:       runtime.GOARCH,
+			Root:       a.root,
+			Generation: a.workspaceGen,
+		}
+	}
+	return &plugin.WorkspaceContext{
+		IsRemote:   true,
+		Host:       t.Authority(),
+		OS:         t.OS,
+		Arch:       t.Arch,
+		Root:       a.root,
+		Generation: a.workspaceGen,
+	}
+}
+
+func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache bool) (*sysmetrics.Snapshot, string) {
+	if ws == nil || !manifest.Allows(plugin.SystemMetrics) {
+		return nil, ""
+	}
+	// Preserve native local plugins' direct OS collectors (e.g. macOS CGo Mach
+	// sampling in system-monitor) while always providing host metrics for
+	// Remote-SSH workspaces and Wasm plugins.
+	if !ws.Target().IsRemote && !manifest.IsWasm() {
+		return nil, ""
+	}
+	var diskPaths []string
+	if manifest.SystemMetrics != nil && manifest.SystemMetrics.DiskPathsSetting != "" {
+		if raw, ok := values[manifest.SystemMetrics.DiskPathsSetting].(string); ok {
+			diskPaths = sysmetrics.ParseDiskPathsCSV(raw)
+		}
+	}
+	cacheKey := hostMetricsCacheKey{
+		ws:        ws,
+		wsGen:     wsGen,
+		diskPaths: strings.Join(diskPaths, "\x00"),
+	}
+	a.hostMetricsMu.Lock()
+	epoch := a.hostMetricsEpoch
+	if !bypassCache {
+		if entry, ok := a.hostMetricsCache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
+			a.hostMetricsMu.Unlock()
+			if entry.err != nil {
+				return nil, formatHostMetricsError(entry.err)
+			}
+			snapCopy := entry.snap
+			return &snapCopy, ""
+		}
+	}
+	a.hostMetricsMu.Unlock()
+
+	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	snap, err := ws.SystemMetrics(mctx, diskPaths)
+	a.hostMetricsMu.Lock()
+	if a.hostMetricsEpoch == epoch {
+		if a.hostMetricsCache == nil {
+			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
+		}
+		a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+			snap:      snap,
+			err:       err,
+			fetchedAt: time.Now(),
+		}
+	}
+	a.hostMetricsMu.Unlock()
+	if err != nil {
+		return nil, formatHostMetricsError(err)
+	}
+	return &snap, ""
+}
+
+func formatHostMetricsError(err error) string {
+	if errors.Is(err, workspace.ErrUnsupported) {
+		return "Remote SunBook server does not support system metrics; update or restart the remote server."
+	}
+	return err.Error()
+}
+
+func (a *App) resolvePluginNetworkProxy(ctx context.Context, ws workspace.Backend, manifest plugin.Manifest, values map[string]any) string {
+	if ws == nil || !ws.Target().IsRemote || !manifest.Allows(plugin.Network) {
+		return ""
+	}
+	if !pluginOptedIntoSSHNetwork(values) {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	proxyURL, err := ws.RemoteProxyURL(pctx)
+	if err != nil {
+		return ""
+	}
+	return proxyURL
+}
+
+func pluginOptedIntoSSHNetwork(values map[string]any) bool {
+	if values == nil {
+		return false
+	}
+	raw, ok := values["use-ssh-network"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s == "yes" || s == "true" || s == "1" || s == "on"
+	default:
+		return false
+	}
 }
 func (a *App) pluginPreferences() map[string]plugin.Preference {
 	copy := make(map[string]plugin.Preference)
@@ -245,10 +402,14 @@ func pluginPermissionSummary(m plugin.Manifest) string {
 			short = append(short, "edit")
 		case plugin.Network:
 			short = append(short, "network")
+		case plugin.WriteTerminal:
+			short = append(short, "terminal")
 		case plugin.InlineCompletion:
 			short = append(short, "inline-complete")
 		case plugin.LSPServer:
 			short = append(short, "lsp")
+		case plugin.SystemMetrics:
+			short = append(short, "metrics")
 		default:
 			short = append(short, p)
 		}
@@ -687,6 +848,9 @@ func (a *App) reviewPlugin(status plugin.Status) {
 	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
 	}
+	if status.Entry.Manifest.Allows(plugin.SystemMetrics) {
+		body = append(body, "System Metrics: receives CPU, memory, and disk usage snapshots from the active workspace host (including Remote-SSH servers)")
+	}
 	if status.Entry.Manifest.Allows(plugin.InlineCompletion) {
 		note := "Inline Completion: receives a bounded window of code around the cursor automatically after typing pauses to suggest ghost text (never edits files without Tab/accept)"
 		if status.Entry.Manifest.Allows(plugin.Network) {
@@ -710,8 +874,12 @@ func (a *App) setPluginEnabled(status plugin.Status, enabled bool) {
 	a.refreshPlugins()
 }
 func (a *App) installPlugin() {
-	a.compactPrompt("Install Plugin Folder", "", "Path to a folder containing plugin.json", func(source string) {
-		source = openPath(a.root, strings.TrimSpace(source))
+	placeholder := "Path to a folder containing plugin.json"
+	if a.isRemote() {
+		placeholder = "Local path to a folder containing plugin.json"
+	}
+	a.compactPrompt("Install Plugin Folder", "", placeholder, func(source string) {
+		source = openPath(a.localPluginInstallBase(), strings.TrimSpace(source))
 		a.notify("Installing plugin…")
 		go func() {
 			id, err := a.plugins.Install(source)
@@ -775,17 +943,21 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			doc.Selections = append(doc.Selections, plugin.Position{Anchor: sel.Anchor, Head: sel.Head})
 		}
 	}
-	values, settingsErr := status.Entry.Manifest.ResolveSettings(a.cfg.PluginSettings[id])
+	values, settingsErr := status.Entry.Manifest.ResolveSettings(a.effectivePluginSettings(id))
 	if settingsErr != nil {
 		a.notify(settingsErr.Error())
 		return
 	}
 	settingsGen := a.pluginSettingsGen(id)
+	ws := a.workspace()
+	wsGen := a.workspaceGen
+	wsCtx := a.workspaceContextForPlugin()
+	manifest := status.Entry.Manifest
 	var termSnaps []pluginTerminalSnapshot
-	if status.Entry.Manifest.Allows(plugin.WriteTerminal) {
+	if manifest.Allows(plugin.WriteTerminal) {
 		termSnaps = a.snapshotTerminalsForPlugin()
 	}
-	a.notify("Running " + status.Entry.Manifest.Name + "…")
+	a.notify("Running " + manifest.Name + "…")
 	started = true
 	go func() {
 		var terminals []plugin.TerminalInfo
@@ -793,7 +965,19 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		if len(termSnaps) > 0 {
 			terminals, inspections = inspectPluginTerminals(termSnaps)
 		}
-		result, err := a.plugins.Invoke(a.ctx, id, plugin.Invocation{Command: command, Document: doc, Settings: values, Terminals: terminals})
+		hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, values, true)
+		proxyURL := a.resolvePluginNetworkProxy(a.ctx, ws, manifest, values)
+		inv := plugin.Invocation{
+			Command:          command,
+			Document:         doc,
+			Settings:         values,
+			Workspace:        wsCtx,
+			Terminals:        terminals,
+			HostMetrics:      hm,
+			HostMetricsError: hmErr,
+			NetworkProxy:     proxyURL,
+		}
+		result, err := a.plugins.Invoke(a.ctx, id, inv)
 		var changes []text.Edit
 		if err == nil && len(result.Edits) > 0 {
 			changes, err = validatePluginEdits(doc.Text, result.Edits)
@@ -806,6 +990,15 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			}
 		}
 		a.post(func() {
+			if a.workspaceGen != wsGen {
+				if formatting != nil {
+					formatting.ApplyWhenReady = false
+					if a.pluginPreview() == formatting {
+						a.notify("Workspace connection changed; refresh cancelled. Click Refresh to retry")
+					}
+				}
+				return
+			}
 			if formatting != nil {
 				formatting.ApplyWhenReady = false
 				if a.pluginPreview() != formatting {
@@ -822,16 +1015,22 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				}
 			}
 			if err != nil {
-				a.notify(status.Entry.Manifest.Name + ": " + err.Error())
+				a.notify(manifest.Name + ": " + err.Error())
 				return
 			}
 			if result.StatusBar != nil {
 				a.applyPluginStatusBarResult(id, command, settingsGen, result.StatusBar)
 			}
-			docIndependent := !status.Entry.Manifest.Allows(plugin.ReadDocument)
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: status.Entry.Manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
+			docIndependent := !manifest.Allows(plugin.ReadDocument)
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, workspaceGen: wsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
 			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
-				a.lastPluginResult.invocation = &plugin.Invocation{Command: command, Document: doc, Settings: values}
+				a.lastPluginResult.invocation = &plugin.Invocation{
+					Command:      command,
+					Document:     doc,
+					Settings:     values,
+					Workspace:    wsCtx,
+					NetworkProxy: proxyURL,
+				}
 				a.lastPluginResult.pollDeadline = time.Now().Add(130 * time.Second)
 			}
 			if formatting != nil {
@@ -874,6 +1073,7 @@ type pluginOutcome struct {
 	version                 int
 	docIndependent          bool
 	settingsGen             uint64
+	workspaceGen            uint64
 	result                  plugin.Result
 	edits                   []text.Edit
 	terminalInspections     map[int]terminal.Inspection

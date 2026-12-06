@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.6
+
+- 更新 Python SDK，兼容宿主 `workspace.context.v1`、`host.metrics.v1` 与 `network.proxy.v1` 协议扩展，现有 Markdown 命令行为不变。
+
 ## 1.2.5
 
 - 更新 Python SDK，兼容宿主 `statusbar.v1` 协议扩展，现有 Markdown 命令行为不变。

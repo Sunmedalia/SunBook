@@ -5,8 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -785,5 +789,269 @@ func TestRemoteStartLSPCancelBeforeOpenReplyAndHotReconfigure(t *testing.T) {
 
 	if _, err := os.Stat(overlapFile); !os.IsNotExist(err) {
 		t.Fatal("replacement LSP #2 observed old remote LSP #1 still running (cache overlap)")
+	}
+}
+
+func TestRemoteSystemMetricsLookPathLSPStderrAndNetworkProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-phase-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.5",
+		BuildID:      "0.5.5-phase-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.5-phase-test", workspace.Target{
+		IsRemote:    true,
+		User:        "dev",
+		Host:        "gpu-host",
+		DisplayHost: "dev@gpu-host",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	// 1. sys.metrics RPC returns remote host metrics and rejects relative paths.
+	snap, err := rb.SystemMetrics(ctx, []string{"/"})
+	if err != nil {
+		t.Fatalf("SystemMetrics failed: %v", err)
+	}
+	if !snap.Remote || snap.Target != "dev@gpu-host" || snap.CPU.LogicalCores < 1 || snap.Memory.TotalBytes == 0 || len(snap.Disks) != 1 {
+		t.Fatalf("unexpected remote metrics snapshot: %+v", snap)
+	}
+	if _, err := rb.SystemMetrics(ctx, []string{"relative/path"}); err == nil {
+		t.Fatal("expected relative disk path rejection")
+	}
+
+	// 2. host.lookPath RPC resolves existing commands and rejects missing ones.
+	shPath, err := rb.LookPath(ctx, "sh")
+	if err != nil || shPath == "" {
+		t.Fatalf("LookPath(sh) = (%q, %v)", shPath, err)
+	}
+	if _, err := rb.LookPath(ctx, "nonexistent-sunbook-binary-xyz"); err == nil {
+		t.Fatal("expected LookPath error for missing binary")
+	}
+
+	// 3. Remote LSP stderr streaming: startup failure captures remote stderr line in error.
+	root := t.TempDir()
+	_, err = rb.StartLSP(ctx, root, config.Server{
+		Command: "/bin/sh",
+		Args:    []string{"-c", `echo "remote lsp startup boom" >&2; exit 1`},
+	}, func(lsp.Diagnostics) {}, func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "remote lsp startup boom") {
+		t.Fatalf("expected remote startup stderr in StartLSP error, got: %v", err)
+	}
+
+	// 4. Remote LSP stderr streaming: running LSP streams stderr into client.RecentStderr().
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspScript := filepath.Join(root, "stderr-lsp.sh")
+	body := "#!/bin/sh\necho \"live remote lsp stderr marker\" >&2\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspScript, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client, err := rb.StartLSP(ctx, root, config.Server{Command: lspScript}, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP(stderr-lsp) failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(client.RecentStderr(), "live remote lsp stderr marker") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(client.RecentStderr(), "live remote lsp stderr marker") {
+		t.Fatalf("missing streamed remote LSP stderr, got %q", client.RecentStderr())
+	}
+	client.Close()
+
+	// 5. RemoteProxyURL: HTTP proxy, HTTPS CONNECT tunnel, and 407 auth rejection.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-via-ssh-http"))
+	}))
+	defer httpSrv.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-via-ssh-connect"))
+	}))
+	defer tlsSrv.Close()
+
+	proxyURLStr, err := rb.RemoteProxyURL(ctx)
+	if err != nil {
+		t.Fatalf("RemoteProxyURL failed: %v", err)
+	}
+	proxyURL, err := url.Parse(proxyURLStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Authenticated plain HTTP request through SSH proxy.
+	httpClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := httpClient.Get(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("proxied HTTP GET failed: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != "hello-via-ssh-http" {
+		t.Fatalf("proxied HTTP response = (%d, %q)", resp.StatusCode, string(b))
+	}
+
+	// Authenticated HTTPS CONNECT tunnel through SSH proxy.
+	tlsTransport := tlsSrv.Client().Transport.(*http.Transport).Clone()
+	tlsTransport.Proxy = http.ProxyURL(proxyURL)
+	tlsClient := &http.Client{Transport: tlsTransport, Timeout: 5 * time.Second}
+	respTLS, err := tlsClient.Get(tlsSrv.URL)
+	if err != nil {
+		t.Fatalf("proxied HTTPS GET failed: %v", err)
+	}
+	bTLS, _ := io.ReadAll(respTLS.Body)
+	respTLS.Body.Close()
+	if respTLS.StatusCode != 200 || string(bTLS) != "hello-via-ssh-connect" {
+		t.Fatalf("proxied HTTPS response = (%d, %q)", respTLS.StatusCode, string(bTLS))
+	}
+
+	// Unauthenticated request to the proxy must be rejected with 407.
+	unauthProxy := &url.URL{Scheme: "http", Host: proxyURL.Host}
+	unauthClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(unauthProxy)},
+		Timeout:   5 * time.Second,
+	}
+	resp407, err := unauthClient.Get(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("unauthenticated proxy request error: %v", err)
+	}
+	resp407.Body.Close()
+	if resp407.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("expected 407 for unauthenticated proxy request, got %d", resp407.StatusCode)
+	}
+}
+
+func TestRemoteLSPStderrOrderedChunksAndConnIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-stderr-order-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.5",
+		BuildID:      "0.5.5-stderr-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.5-stderr-test", workspace.Target{
+		IsRemote:    true,
+		Host:        "stderr-box",
+		DisplayHost: "stderr-box",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	// 1. Multi-chunk ordered delivery: 40 numbered lines emitted by remote LSP must arrive in strict order.
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspScript := filepath.Join(root, "ordered-stderr-lsp.sh")
+	scriptBody := "#!/bin/sh\ni=0\nwhile [ $i -lt 40 ]; do\n  printf 'chunk-%02d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nexport SUNBOOK_TEST_REMOTE_LSP=1\nexec " + shellQuote(exe) + " -test.run=^TestFakeLSPHelper$\n"
+	if err := os.WriteFile(lspScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client, err := rb.StartLSP(ctx, root, config.Server{Command: lspScript}, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartLSP failed: %v", err)
+	}
+	var expected strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&expected, "chunk-%02d\n", i)
+	}
+	want := expected.String()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(client.RecentStderr(), "chunk-39\n") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	got := client.RecentStderr()
+	if got != want {
+		t.Fatalf("multi-chunk LSP stderr out of order or truncated:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	client.Close()
+
+	// 2. Connection scoping: stale lsp.stderr notifications on an old *jsonrpc2.Conn
+	// reusing the same StreamID must NOT write into a new connection's TailBuffer.
+	oldConn := &jsonrpc2.Conn{}
+	newConn := &jsonrpc2.Conn{}
+	oldBuf := lsp.NewTailBuffer(1024)
+	newBuf := lsp.NewTailBuffer(1024)
+	const sharedStreamID uint32 = 3
+
+	rb.lspStderrMu.Lock()
+	rb.lspStderr[lspStderrKey{conn: oldConn, streamID: sharedStreamID}] = oldBuf
+	rb.lspStderr[lspStderrKey{conn: newConn, streamID: sharedStreamID}] = newBuf
+	rb.lspStderrMu.Unlock()
+
+	h := clientRPCHandler{rb: rb}
+	sendNote := func(c *jsonrpc2.Conn, data string) {
+		raw, _ := json.Marshal(protocol.LSPStderrNotification{StreamID: sharedStreamID, Data: data})
+		msg := json.RawMessage(raw)
+		h.Handle(ctx, c, &jsonrpc2.Request{Method: protocol.NotifyLSPStderr, Params: &msg})
+	}
+	sendNote(oldConn, "stale-old-conn-chunk\n")
+	sendNote(newConn, "new-conn-part-1\n")
+	sendNote(newConn, "new-conn-part-2\n")
+	sendNote(oldConn, "stale-old-conn-chunk-2\n")
+
+	if gotNew := newBuf.String(); gotNew != "new-conn-part-1\nnew-conn-part-2\n" {
+		t.Fatalf("new connection TailBuffer contaminated or out of order: %q", gotNew)
+	}
+	if gotOld := oldBuf.String(); gotOld != "stale-old-conn-chunk\nstale-old-conn-chunk-2\n" {
+		t.Fatalf("old connection TailBuffer unexpected: %q", gotOld)
 	}
 }

@@ -290,6 +290,168 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertEqual(cpu["percent"], 50.0)
         self.assertIn("restricted", cpu["note"])
 
+    def test_remote_host_metrics_and_no_local_fallback(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        plugin, _ = main.create_plugin(collector=_FailCollector())
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"],
+        })
+        res = plugin.dispatch("execute", {
+            "command": "status-bar",
+            "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64"},
+            "hostMetrics": {
+                "timestamp": "2026-12-06 18:00:00",
+                "platform": "linux/amd64",
+                "hostname": "linux-box",
+                "target": "dev@linux-box",
+                "remote": True,
+                "cpu": {"percent": 65.0, "logicalCores": 8},
+                "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                "disks": [{"path": "/srv", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+            },
+        })
+        self.assertEqual(res["statusBar"]["text"], "CPU 65% · MEM 50% · DISK 40%")
+        self.assertIn("[SSH: dev@linux-box]", res["statusBar"]["tooltip"])
+
+        err_res = plugin.dispatch("execute", {
+            "command": "dashboard",
+            "workspace": {"isRemote": True, "host": "dev@old-box", "os": "linux", "arch": "amd64"},
+            "hostMetricsError": "Remote server too old",
+        })
+        self.assertEqual(err_res["statusBar"]["text"], "CPU N/A · MEM N/A · DISK N/A")
+        self.assertEqual(err_res["statusBar"]["tone"], "muted")
+        self.assertIn("Remote metrics unavailable: Remote server too old", err_res["preview"]["text"])
+
+    def test_live_dashboard_invalidates_cache_on_workspace_generation_change(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        now = [100.0]
+        plugin, _ = main.create_plugin(collector=_FailCollector(), clock=lambda: now[0])
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"],
+        })
+
+        def make_params(gen, cpu_pct=None, err_msg=""):
+            params = {
+                "command": "live-dashboard",
+                "settings": {"refresh-interval": 60, "live-duration": 60},
+                "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64", "generation": gen},
+            }
+            if cpu_pct is not None:
+                params["hostMetrics"] = {
+                    "timestamp": "2026-12-06 18:00:00",
+                    "platform": "linux/amd64",
+                    "hostname": "linux-box",
+                    "target": "dev@linux-box",
+                    "remote": True,
+                    "cpu": {"percent": cpu_pct, "logicalCores": 8},
+                    "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                    "disks": [{"path": "/", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+                }
+            if err_msg:
+                params["hostMetricsError"] = err_msg
+            return params
+
+        r1 = plugin.dispatch("execute", make_params(1, cpu_pct=77.0))
+        self.assertIn("77.0%", r1["preview"]["text"])
+        self.assertIn("CPU 77%", r1["statusBar"]["text"])
+
+        # Same generation within 60s refresh-interval retains cached 77%.
+        now[0] = 102.0
+        r2 = plugin.dispatch("execute", make_params(1, cpu_pct=85.0))
+        self.assertIn("77.0%", r2["preview"]["text"])
+        self.assertIn("CPU 77%", r2["statusBar"]["text"])
+
+        # Reconnect bumps workspace generation on same SSH host -> immediate refresh to 91%!
+        now[0] = 102.25
+        r3 = plugin.dispatch("execute", make_params(2, cpu_pct=91.0))
+        self.assertIn("91.0%", r3["preview"]["text"])
+        self.assertNotIn("77.0%", r3["preview"]["text"])
+        self.assertIn("CPU 91%", r3["statusBar"]["text"])
+
+        # Remote outage and recovery within refresh-interval update immediately.
+        r4 = plugin.dispatch("execute", make_params(2, err_msg="RPC timeout"))
+        self.assertIn("Remote metrics unavailable", r4["preview"]["text"])
+        self.assertIn("CPU N/A", r4["statusBar"]["text"])
+
+        r5 = plugin.dispatch("execute", make_params(2, cpu_pct=42.0))
+        self.assertIn("42.0%", r5["preview"]["text"])
+        self.assertIn("CPU 42%", r5["statusBar"]["text"])
+
+    def test_live_dashboard_partial_memory_error_and_same_host_reconnect_deadline(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        now = [100.0]
+        plugin, _ = main.create_plugin(collector=_FailCollector(), clock=lambda: now[0])
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"],
+        })
+
+        def make_params(gen, cpu_pct=None, mem_err="", rpc_err=""):
+            params = {
+                "command": "live-dashboard",
+                "settings": {"refresh-interval": 60, "live-duration": 60},
+                "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64", "generation": gen},
+            }
+            if cpu_pct is not None:
+                mem = {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0}
+                if mem_err:
+                    mem = {"error": mem_err}
+                params["hostMetrics"] = {
+                    "timestamp": "2026-12-06 18:00:00",
+                    "platform": "linux/amd64",
+                    "hostname": "linux-box",
+                    "target": "dev@linux-box",
+                    "remote": True,
+                    "cpu": {"percent": cpu_pct, "logicalCores": 8},
+                    "memory": mem,
+                    "disks": [{"path": "/", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+                }
+            if rpc_err:
+                params["hostMetricsError"] = rpc_err
+            return params
+
+        # 1. Partial memory error on successful RPC preserves refresh-interval,
+        #    then real RPC timeout surfaces immediately, then recovery refreshes immediately.
+        r1 = plugin.dispatch("execute", make_params(1, cpu_pct=77.0, mem_err="read /proc/meminfo: permission denied"))
+        self.assertEqual(r1["statusBar"]["text"], "CPU 77% · MEM N/A · DISK 40%")
+
+        now[0] = 102.0
+        r2 = plugin.dispatch("execute", make_params(1, cpu_pct=85.0, mem_err="read /proc/meminfo: permission denied"))
+        self.assertEqual(r2["statusBar"]["text"], "CPU 77% · MEM N/A · DISK 40%")
+
+        now[0] = 104.0
+        r3 = plugin.dispatch("execute", make_params(1, rpc_err="RPC timeout"))
+        self.assertEqual(r3["statusBar"]["text"], "CPU N/A · MEM N/A · DISK N/A")
+        self.assertIn("Remote metrics unavailable: RPC timeout", r3["preview"]["text"])
+
+        now[0] = 106.0
+        r4 = plugin.dispatch("execute", make_params(1, cpu_pct=42.0, mem_err="read /proc/meminfo: permission denied"))
+        self.assertEqual(r4["statusBar"]["text"], "CPU 42% · MEM N/A · DISK 40%")
+
+        # 2. Same-host reconnect at t+59s invalidates sample cache without extending
+        #    live-duration (60s), so t+61s pauses cleanly.
+        now[0] = 159.0
+        r5 = plugin.dispatch("execute", make_params(2, cpu_pct=91.0))
+        self.assertTrue(r5["pending"])
+        self.assertIn("CPU 91%", r5["statusBar"]["text"])
+        self.assertIn("`1s` remaining", r5["preview"]["text"])
+
+        now[0] = 161.0
+        r6 = plugin.dispatch("execute", make_params(2, cpu_pct=95.0))
+        self.assertFalse(r6["pending"])
+        self.assertIn("Live watch paused after 60s", r6["preview"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

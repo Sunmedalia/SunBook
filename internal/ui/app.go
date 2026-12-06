@@ -25,6 +25,7 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
 	"sunbook/internal/syntax"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -130,10 +131,26 @@ type docSyntaxState struct {
 	lastQueryThemeSeq int
 	lastQueryRanges   []syntax.ByteRange
 }
+type hostMetricsCacheKey struct {
+	ws        workspace.Backend
+	wsGen     uint64
+	diskPaths string
+}
+
+type hostMetricsCacheEntry struct {
+	snap      sysmetrics.Snapshot
+	err       error
+	fetchedAt time.Time
+}
+
 type App struct {
 	screen                                                tcell.Screen
 	cfg                                                   config.Config
 	ws                                                    workspace.Backend
+	workspaceGen                                          uint64
+	hostMetricsMu                                         sync.Mutex
+	hostMetricsEpoch                                      uint64
+	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
 	localRoot                                             string
 	root                                                  string
@@ -275,6 +292,7 @@ type App struct {
 	inlineCompletionPollDue                               time.Time
 	inlineCompletionPending                               *inlineCompletionPending
 	inlineCompletionInFlight                              bool
+	inlineCompletionInFlightReqID                         uint64
 	inlineCompletionReqID                                 uint64
 	inlineCompletionPreserving                            bool
 	ghostVirtual                                          [2]ghostVirtualSpan

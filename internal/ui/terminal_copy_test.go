@@ -52,7 +52,7 @@ func (b *recordingTermBackend) Close() error {
 
 func (b *recordingTermBackend) Resize(w, h int) error { return nil }
 func (b *recordingTermBackend) Wait() error           { <-b.closed; return nil }
-func (b *recordingTermBackend) Inspect(string) (terminal.Inspection, bool) {
+func (b *recordingTermBackend) Inspect(string, string) (terminal.Inspection, bool) {
 	return terminal.Inspection{}, false
 }
 

@@ -163,7 +163,7 @@ func (b *stubPTYBackend) Resize(w, h int) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *stubPTYBackend) Inspect(shell string) (Inspection, bool) {
+func (b *stubPTYBackend) Inspect(shell, _ string) (Inspection, bool) {
 	return Inspection{Shell: shell, Foreground: "remote-cmd"}, true
 }
 func (b *stubPTYBackend) Close() error {
@@ -237,5 +237,58 @@ func TestStartBackendWithOptionsCoalescedLifecycle(t *testing.T) {
 	case <-exited:
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnExited did not fire after backend close")
+	}
+}
+
+type titleInspectStubBackend struct {
+	*stubPTYBackend
+	insp      Inspection
+	lastTitle string
+}
+
+func (b *titleInspectStubBackend) Inspect(_ string, title string) (Inspection, bool) {
+	b.mu.Lock()
+	b.lastTitle = title
+	b.mu.Unlock()
+	return b.insp, true
+}
+
+func TestRemoteInspectOSCTitleFallback(t *testing.T) {
+	// Case 1: Remote older server omits Agent when foreground is a runtime wrapper ("node")
+	// and ForegroundPGID != ShellPID — client fallback should detect agent from OSC title.
+	be := &titleInspectStubBackend{
+		stubPTYBackend: newStubPTYBackend(),
+		insp: Inspection{
+			ShellPID:       100,
+			ForegroundPGID: 200,
+			Foreground:     "node",
+		},
+	}
+	s, err := StartBackendWithOptions(be, StartOptions{Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Feed([]byte("\x1b]2;Claude Code\x07"))
+	got := s.Inspect("/bin/bash")
+	if got.Agent != "claude" || got.AgentName != "Claude Code" {
+		t.Fatalf("expected OSC title fallback to detect claude, got %+v", got)
+	}
+	be.mu.Lock()
+	sentTitle := be.lastTitle
+	be.mu.Unlock()
+	if !strings.Contains(sentTitle, "Claude") {
+		t.Fatalf("expected OSC title passed to backend Inspect, got %q", sentTitle)
+	}
+
+	// Case 2: Idle at shell (ForegroundPGID == ShellPID) must NOT falsely trigger on stale OSC title.
+	be.insp = Inspection{
+		ShellPID:       100,
+		ForegroundPGID: 100,
+		Foreground:     "bash",
+	}
+	gotIdle := s.Inspect("/bin/bash")
+	if gotIdle.Agent != "" {
+		t.Fatalf("idle shell with stale OSC title must not detect agent, got %+v", gotIdle)
 	}
 }

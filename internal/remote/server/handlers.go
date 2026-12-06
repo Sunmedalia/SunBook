@@ -7,18 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/search"
+	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 )
 
@@ -546,6 +552,42 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			return nil, err
 		}
 		return c.inspectPTY(p)
+
+	// Host System Metrics, Binary Probing & Network Forwarding
+	case protocol.MethodSysMetrics:
+		var p protocol.SysMetricsParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		paths, err := sysmetrics.SanitizeDiskPaths(p.DiskPaths)
+		if err != nil {
+			return nil, err
+		}
+		return c.srv.metrics.Collect(paths), nil
+
+	case protocol.MethodHostLookPath:
+		var p protocol.PathParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		cmd := strings.TrimSpace(p.Path)
+		if cmd == "" || len(cmd) > 4096 || !utf8.ValidString(cmd) || strings.IndexFunc(cmd, unicode.IsControl) >= 0 {
+			return protocol.LookPathResult{Found: false, Error: "invalid command name"}, nil
+		}
+		resolved, err := exec.LookPath(cmd)
+		if err != nil {
+			return protocol.LookPathResult{Found: false, Error: err.Error()}, nil
+		}
+		return protocol.LookPathResult{Found: true, Path: resolved}, nil
+
+	case protocol.MethodNetDial:
+		var p protocol.NetDialParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.openNetDial(ctx, p)
 	}
 
 	return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
@@ -679,8 +721,10 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		_ = st.Close()
 		return protocol.LSPOpenResult{}, err
 	}
-	cmd.Stderr = io.Discard
+	stderrWriter := newRemoteLSPStderrWriter(p.StreamID, c)
+	cmd.Stderr = stderrWriter
 	if err := cmd.Start(); err != nil {
+		stderrWriter.Close()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		cancel()
@@ -712,6 +756,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 			close(waitDone)
 		}()
 		waitProcessGroupGone(pid, waitDone, 500*time.Millisecond)
+		stderrWriter.Close()
 		return protocol.LSPOpenResult{}, context.Canceled
 	}
 	c.nextID++
@@ -741,6 +786,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	go func() {
 		_, _ = io.Copy(st, stdout)
 		_ = cmd.Wait()
+		stderrWriter.Close()
 		close(ml.done)
 		ml.stop()
 		c.mu.Lock()
@@ -947,6 +993,241 @@ func (c *clientSession) inspectPTY(p protocol.PTYInspectParams) (protocol.PTYIns
 		sh = mp.shell
 	}
 	return protocol.PTYInspectResult{
-		Inspection: terminal.InspectPTY(mp.ptmx.Fd(), mp.cmd.Process.Pid, sh),
+		Inspection: terminal.InspectPTY(mp.ptmx.Fd(), mp.cmd.Process.Pid, sh, p.Title),
 	}, nil
+}
+
+const (
+	remoteLSPStderrMaxPending     = 16 * 1024
+	remoteLSPStderrMaxChunk       = 4 * 1024
+	remoteLSPStderrMaxBytesPerSec = 64 * 1024
+	maxRemoteNetTunnels           = 32
+)
+
+// remoteLSPStderrWriter forwards bounded, rate-limited stderr chunks from a
+// remote LSP process back to the client over Stream 0 without blocking cmd.Stderr.
+type remoteLSPStderrWriter struct {
+	streamID uint32
+	session  *clientSession
+
+	mu       sync.Mutex
+	pending  []byte
+	closed   bool
+	winStart time.Time
+	winBytes int
+
+	wake chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+func newRemoteLSPStderrWriter(streamID uint32, session *clientSession) *remoteLSPStderrWriter {
+	w := &remoteLSPStderrWriter{
+		streamID: streamID,
+		session:  session,
+		wake:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func (w *remoteLSPStderrWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	if !w.closed {
+		if len(p) >= remoteLSPStderrMaxPending {
+			w.pending = append(w.pending[:0], p[len(p)-remoteLSPStderrMaxPending:]...)
+		} else {
+			if excess := len(w.pending) + len(p) - remoteLSPStderrMaxPending; excess > 0 {
+				copy(w.pending, w.pending[excess:])
+				w.pending = w.pending[:len(w.pending)-excess]
+			}
+			w.pending = append(w.pending, p...)
+		}
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *remoteLSPStderrWriter) flushChunks(force bool) {
+	for {
+		w.mu.Lock()
+		if len(w.pending) == 0 {
+			w.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		if now.Sub(w.winStart) >= time.Second {
+			w.winStart = now
+			w.winBytes = 0
+		}
+		if !force && w.winBytes >= remoteLSPStderrMaxBytesPerSec {
+			// Retain only the newest tail when rate-limited so Stream 0 stays responsive.
+			if len(w.pending) > remoteLSPStderrMaxChunk {
+				w.pending = append(w.pending[:0], w.pending[len(w.pending)-remoteLSPStderrMaxChunk:]...)
+			}
+			w.mu.Unlock()
+			return
+		}
+		n := len(w.pending)
+		if n > remoteLSPStderrMaxChunk {
+			n = remoteLSPStderrMaxChunk
+		}
+		chunk := string(w.pending[:n])
+		copy(w.pending, w.pending[n:])
+		w.pending = w.pending[:len(w.pending)-n]
+		w.winBytes += n
+		w.mu.Unlock()
+
+		w.session.notify(protocol.NotifyLSPStderr, protocol.LSPStderrNotification{
+			StreamID: w.streamID,
+			Data:     strings.ToValidUTF8(chunk, "\ufffd"),
+		})
+	}
+}
+
+func (w *remoteLSPStderrWriter) loop() {
+	defer close(w.done)
+	for {
+		select {
+		case <-w.session.ctx.Done():
+			return
+		case <-w.wake:
+			w.flushChunks(false)
+			w.mu.Lock()
+			done := w.closed && len(w.pending) == 0
+			w.mu.Unlock()
+			if done {
+				return
+			}
+			// Coalesce bursts briefly while keeping startup errors near-instant.
+			select {
+			case <-time.After(25 * time.Millisecond):
+			case <-w.session.ctx.Done():
+				return
+			}
+			w.flushChunks(false)
+			w.mu.Lock()
+			if w.closed {
+				w.mu.Unlock()
+				w.flushChunks(true)
+				return
+			}
+			w.mu.Unlock()
+		}
+	}
+}
+
+func (w *remoteLSPStderrWriter) Close() {
+	w.once.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		w.mu.Unlock()
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+		select {
+		case <-w.done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	})
+}
+
+func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParams) (protocol.BoolResult, error) {
+	if p.StreamID == 0 {
+		return protocol.BoolResult{}, errors.New("invalid net.dial streamID")
+	}
+	netw := strings.TrimSpace(p.Network)
+	if netw == "" {
+		netw = "tcp"
+	}
+	switch netw {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return protocol.BoolResult{}, fmt.Errorf("unsupported network %q", netw)
+	}
+	addr := strings.TrimSpace(p.Address)
+	if addr == "" || len(addr) > 512 || !utf8.ValidString(addr) || strings.IndexFunc(addr, unicode.IsControl) >= 0 {
+		return protocol.BoolResult{}, errors.New("invalid dial address")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return protocol.BoolResult{}, errors.New("invalid dial host:port")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return protocol.BoolResult{}, errors.New("invalid dial port")
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return protocol.BoolResult{}, context.Canceled
+	}
+	if len(c.tunnels) >= maxRemoteNetTunnels {
+		c.mu.Unlock()
+		return protocol.BoolResult{}, errors.New("too many concurrent remote network tunnels")
+	}
+	c.mu.Unlock()
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dialCtx, netw, addr)
+	if err != nil {
+		return protocol.BoolResult{}, err
+	}
+	st, err := c.mux.GetOrCreateStream(p.StreamID)
+	if err != nil {
+		_ = conn.Close()
+		return protocol.BoolResult{}, err
+	}
+	if st.IsRemoteClosed() || c.ctx.Err() != nil {
+		_ = conn.Close()
+		_ = st.Close()
+		return protocol.BoolResult{}, context.Canceled
+	}
+
+	tun := &managedTunnel{streamID: p.StreamID, conn: conn, stream: st}
+	c.mu.Lock()
+	if c.closed || len(c.tunnels) >= maxRemoteNetTunnels {
+		c.mu.Unlock()
+		tun.stop()
+		return protocol.BoolResult{}, errors.New("remote network tunnel limit reached or session closed")
+	}
+	c.tunnels[p.StreamID] = tun
+	c.mu.Unlock()
+
+	cleanup := func() {
+		tun.stop()
+		c.mu.Lock()
+		if c.tunnels[p.StreamID] == tun {
+			delete(c.tunnels, p.StreamID)
+		}
+		c.mu.Unlock()
+	}
+
+	go func() {
+		_, err := io.Copy(conn, st)
+		if err != nil {
+			cleanup()
+			return
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		_, _ = io.Copy(st, conn)
+		cleanup()
+	}()
+
+	return protocol.BoolResult{Value: true}, nil
 }

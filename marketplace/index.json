@@ -4,68 +4,68 @@
     {
       "id": "ai-complete",
       "name": "AI Complete",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "description": "AI inline ghost-text code completion (auto-detected FIM & Chat modes). Sends only bounded code windows around the cursor after typing pauses.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.1.0.zip",
-      "sha256": "5f6e66a0adbac17c7697a946f4dee6c65738f5fd78c614cb06872a3ef29f9dae"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.1.1.zip",
+      "sha256": "f3218c748822433b54d7581cf33cc69f41f70b209b41077cd7d89ba463035d0b"
     },
     {
       "id": "ai-explain",
       "name": "AI Explain",
-      "version": "1.3.3",
+      "version": "1.3.4",
       "description": "Explain code with AI in a read-only split beside the original source. Supports local and relayed chat completion services.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.3.zip",
-      "sha256": "0b70bd984f9ac8e022a2220753b0ad215b12a7617cbaa8bce1092582b44c977c"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.4.zip",
+      "sha256": "f63ceaca87682a0e7f1bae8a64d68652614137aace6bc1aa8e1dfe382c9c5429"
     },
     {
       "id": "markdown-tools",
       "name": "Markdown Tools",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "Live Markdown preview beside the editable source, explicit formatting, contents and tasks.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.5.zip",
-      "sha256": "0eab4badfc75670a7a731a98f2c0069a40bb29355f13df3f75668d4bb388663b"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.6.zip",
+      "sha256": "8e637a9d245a5784565fed4a85da064a3b23f2ffbd966dff4b9e8fced57c744a"
     },
     {
       "id": "send-to-terminal",
       "name": "Send to Terminal",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "description": "Send selected code, file paths, @file references, or full files to a SunBook terminal or directly into a running AI agent's input box.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.1.zip",
-      "sha256": "e816ffd37f6441436698abbf73523e8474847c8242988f95ac76f321f05b1e3f"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.2.zip",
+      "sha256": "9b328f09d374dae26f01c83edbced654bcff6e3e6851f8b221ff5a50fcff93b8"
     },
     {
       "id": "system-monitor",
       "name": "System Monitor",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "Live CPU, memory, and disk usage in the SunBook status bar with an interactive read-only Markdown monitor dashboard.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.0.0.zip",
-      "sha256": "a9b52ddebd4739c59cd5dea0515820df38d86f20b9e7d0f602955e72ef89690e"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.1.0.zip",
+      "sha256": "b61862ccd00959fe5ac5c7b0a0566a4fe19eb3ed74d3271e0952ad39ec206051"
     },
     {
       "id": "text-tools",
       "name": "Text Tools",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "description": "Count words and uppercase selections, including Unicode text.",
       "author": "Sunmedalia",
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
-      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.5.zip",
-      "sha256": "0ceda531404ade654d8e62ad785c5871c7eb7f99b6524173ed809c3ac09f88f8"
+      "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.6.zip",
+      "sha256": "b08444a407aacf222736fceb5e5eb417d0d520b9bf0e48f6bbad231672d80c47"
     }
   ]
 }

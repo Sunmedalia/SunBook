@@ -163,6 +163,13 @@ func (m *Manager) Invoke(ctx context.Context, id string, inv Invocation) (Result
 	if !r.entry.Manifest.Allows(WriteTerminal) || r.entry.Manifest.IsSettingsTest(inv.Command) {
 		inv.Terminals = nil
 	}
+	if !r.entry.Manifest.Allows(SystemMetrics) || r.entry.Manifest.IsSettingsTest(inv.Command) {
+		inv.HostMetrics = nil
+		inv.HostMetricsError = ""
+	}
+	if !r.entry.Manifest.Allows(Network) {
+		inv.NetworkProxy = ""
+	}
 	inv.InlineCompletion = nil
 	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
 	if err != nil {
@@ -178,6 +185,16 @@ func (m *Manager) Invoke(ctx context.Context, id string, inv Invocation) (Result
 // or terminal payloads, using a shorter timeout and without queueing behind
 // active commands.
 func (m *Manager) InvokeStatusBar(ctx context.Context, id, command string, settings map[string]any) (Result, error) {
+	return m.InvokeStatusBarWithContext(ctx, id, Invocation{
+		Command:  command,
+		Settings: settings,
+	})
+}
+
+// InvokeStatusBarWithContext runs a declared status bar refresh command with
+// optional workspace context and host metrics (when permitted), stripping
+// document, terminal, inline completion, and network proxy payloads.
+func (m *Manager) InvokeStatusBarWithContext(ctx context.Context, id string, inv Invocation) (Result, error) {
 	m.mu.Lock()
 	p := m.plugins[id]
 	var r *runtime
@@ -188,16 +205,25 @@ func (m *Manager) InvokeStatusBar(ctx context.Context, id, command string, setti
 	if r == nil {
 		return Result{}, errors.New("plugin is not enabled or requires review")
 	}
-	if !r.entry.Manifest.IsStatusBarCommand(command) {
+	if !r.entry.Manifest.IsStatusBarCommand(inv.Command) {
 		return Result{}, errors.New("status bar command is not declared")
 	}
-	values, err := r.entry.Manifest.ResolveSettings(settings)
+	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
 	if err != nil {
 		return Result{}, err
 	}
+	inv.Settings = values
+	inv.Document = nil
+	inv.Terminals = nil
+	inv.InlineCompletion = nil
+	inv.NetworkProxy = ""
+	if !r.entry.Manifest.Allows(SystemMetrics) {
+		inv.HostMetrics = nil
+		inv.HostMetricsError = ""
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return r.invokeStatusBar(ctx, Invocation{Command: command, Settings: values})
+	return r.invokeStatusBar(ctx, inv)
 }
 
 // InvokeInlineCompletion runs a declared inline completion command with a
@@ -205,6 +231,17 @@ func (m *Manager) InvokeStatusBar(ctx context.Context, id, command string, setti
 // using a short timeout and returning ErrPluginBusy instead of queueing behind
 // explicit user commands.
 func (m *Manager) InvokeInlineCompletion(ctx context.Context, id, command string, settings map[string]any, req InlineCompletionContext) (Result, error) {
+	reqCopy := req
+	return m.InvokeInlineCompletionWithContext(ctx, id, Invocation{
+		Command:          command,
+		Settings:         settings,
+		InlineCompletion: &reqCopy,
+	})
+}
+
+// InvokeInlineCompletionWithContext runs a declared inline completion command
+// with optional workspace context and network proxy (when permitted).
+func (m *Manager) InvokeInlineCompletionWithContext(ctx context.Context, id string, inv Invocation) (Result, error) {
 	m.mu.Lock()
 	p := m.plugins[id]
 	var r *runtime
@@ -218,21 +255,29 @@ func (m *Manager) InvokeInlineCompletion(ctx context.Context, id, command string
 	if !r.entry.Manifest.Allows(InlineCompletion) {
 		return Result{}, errors.New("plugin lacks completion.inline permission")
 	}
-	if !r.entry.Manifest.IsInlineCompletionCommand(command) {
+	if !r.entry.Manifest.IsInlineCompletionCommand(inv.Command) {
 		return Result{}, errors.New("inline completion command is not declared")
 	}
-	values, err := r.entry.Manifest.ResolveSettings(settings)
+	if inv.InlineCompletion == nil {
+		return Result{}, errors.New("inline completion context is required")
+	}
+	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
 	if err != nil {
 		return Result{}, err
 	}
-	reqCopy := req
+	reqCopy := *inv.InlineCompletion
+	inv.Settings = values
+	inv.Document = nil
+	inv.Terminals = nil
+	inv.HostMetrics = nil
+	inv.HostMetricsError = ""
+	if !r.entry.Manifest.Allows(Network) {
+		inv.NetworkProxy = ""
+	}
+	inv.InlineCompletion = &reqCopy
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return r.invokeInlineCompletion(ctx, Invocation{
-		Command:          command,
-		Settings:         values,
-		InlineCompletion: &reqCopy,
-	})
+	return r.invokeInlineCompletion(ctx, inv)
 }
 func (m *Manager) Restart(id string) error {
 	m.control.Lock()

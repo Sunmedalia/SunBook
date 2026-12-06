@@ -46,7 +46,7 @@ rm -rf "$tmp"
 
 ## 旧版 Python 示例包（Schema v1）
 
-此目录保留旧版 `schemaVersion: 1` 发布目录与 Python 安装包的可审核副本。对应源代码位于主仓库 `examples/`，运行 `python3 scripts/package_plugins.py` 可复现生成固定时间戳的 ZIP 和 SHA-256 目录。
+此目录保留旧版 `schemaVersion: 1` 发布目录与 Python 安装包的可审核副本。对应源代码位于主仓库 `examples/`，运行 `python3 scripts/package_plugins.py` 可复现生成固定时间戳的 ZIP 和 SHA-256 目录。发布新版本示例包时必须递增版本号并保持历史已发布 ZIP 字节不变；同步到 `SunBook-plugins` 时应先上传新版本 ZIP 到 `packages/`，再更新 `index.json`（Schema v2 同理：先运行 `plugins-release.yml` 并发布新版原生 ZIP 到对应 Release tag，再更新 `index-v2.json`），避免线上哈希漂移或外部下载 404。
 
 ## 安全与更新机制
 

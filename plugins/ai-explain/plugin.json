@@ -1,7 +1,7 @@
 {
   "id": "ai-explain",
   "name": "AI Explain",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "apiVersion": 1,
   "description": "Explain code with AI in a read-only split beside the original source. Supports local and relayed chat completion services.",
   "command": ["./ai-explain"],
@@ -85,6 +85,13 @@
       "default": 4096,
       "minimum": 1,
       "maximum": 16384
+    },
+    {
+      "id": "use-ssh-network",
+      "title": "Route via SSH Server Network",
+      "type": "string",
+      "default": "no",
+      "description": "When connected to Remote-SSH, route API requests through the SSH server network (e.g. Ollama on the remote server): yes or no"
     }
   ],
   "settingsTestCommand": "test-connection"

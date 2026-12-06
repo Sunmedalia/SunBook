@@ -364,8 +364,8 @@ func TestSystemMonitorExampleRunsInsidePlatformSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entry.Manifest.Permissions) != 0 {
-		t.Fatalf("system-monitor should declare zero permissions, got %v", entry.Manifest.Permissions)
+	if len(entry.Manifest.Permissions) != 1 || !entry.Manifest.Allows(SystemMetrics) {
+		t.Fatalf("system-monitor should declare only system.metrics permission, got %v", entry.Manifest.Permissions)
 	}
 	enable(t, mgr, entry)
 

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"sunbook/internal/sysmetrics"
 )
 
 const MaxTerminalText = 256 * 1024
@@ -57,12 +59,25 @@ type InlineCompletionContext struct {
 	RequestID   uint64 `json:"requestId"`
 }
 
+type WorkspaceContext struct {
+	IsRemote   bool   `json:"isRemote"`
+	Host       string `json:"host,omitempty"`
+	OS         string `json:"os,omitempty"`
+	Arch       string `json:"arch,omitempty"`
+	Root       string `json:"root,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+}
+
 type Invocation struct {
 	Command              string                   `json:"command"`
 	Settings             map[string]any           `json:"settings,omitempty"`
+	Workspace            *WorkspaceContext        `json:"workspace,omitempty"`
 	Document             *Document                `json:"document,omitempty"`
 	Terminals            []TerminalInfo           `json:"terminals,omitempty"`
 	InlineCompletion     *InlineCompletionContext `json:"inlineCompletion,omitempty"`
+	HostMetrics          *sysmetrics.Snapshot     `json:"hostMetrics,omitempty"`
+	HostMetricsError     string                   `json:"hostMetricsError,omitempty"`
+	NetworkProxy         string                   `json:"networkProxy,omitempty"`
 	statusBarPoll        bool
 	inlineCompletionPoll bool
 }
