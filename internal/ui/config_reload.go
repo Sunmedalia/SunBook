@@ -221,17 +221,32 @@ func diffConfigServers(oldServers, newServers map[string]config.Server) []string
 	return changed
 }
 
-// refreshAllDocSettings is implemented fully by M5 (.editorconfig); defined here
-// as a clean hook so M4 config reload immediately updates per-document settings.
-func (a *App) refreshAllDocSettings() {
+// refreshAllDocSettings resolves per-document .editorconfig / indentation
+// settings for every open document and returns true if any document changed.
+func (a *App) refreshAllDocSettings() bool {
+	changed := false
+	tabChanged := false
 	for _, d := range a.docs {
-		a.applyDocSettings(d)
+		if d == nil {
+			continue
+		}
+		oldTab := d.Settings.TabSize
+		if a.applyDocSettings(d) {
+			changed = true
+			if d.Settings.TabSize != oldTab {
+				tabChanged = true
+			}
+		}
 	}
+	if tabChanged {
+		a.renderCache().reset()
+	}
+	return changed
 }
 
-func (a *App) applyDocSettings(d *editor.Document) {
+func (a *App) applyDocSettings(d *editor.Document) bool {
 	if d == nil {
-		return
+		return false
 	}
-	a.resolveEditorConfigForDoc(d)
+	return a.resolveEditorConfigForDoc(d)
 }

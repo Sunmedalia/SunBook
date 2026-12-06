@@ -699,6 +699,12 @@ func (a *App) Run() error {
 				}
 				if e.Focused {
 					a.reloadConfigFromDisk(false, true)
+					if !a.isRemote() {
+						a.invalidateEditorConfigCache()
+						if a.refreshAllDocSettings() {
+							a.invalidate()
+						}
+					}
 					a.requestTerminalColors()
 					a.checkFiles()
 					a.refreshGit()
@@ -1086,8 +1092,8 @@ func (a *App) save(d *editor.Document, done func()) {
 		a.saveAs(d, done)
 		return
 	}
-	a.applyEditorConfigBeforeSave(d)
-	if e := d.Save(false); e == editor.ErrConflict {
+	normalized, edits := planEditorConfigSave(d, d.Settings)
+	if e := d.SaveText(normalized, false); e == editor.ErrConflict {
 		a.choose("File changed on disk", []item{{Label: "Reload disk version (discard buffer)", Action: func() {
 			fresh, err := editor.OpenWith(a.workspace().FileStore(), d.Path)
 			if err != nil {
@@ -1097,13 +1103,15 @@ func (a *App) save(d *editor.Document, done func()) {
 			version := d.Buffer.Version
 			*d = *fresh
 			d.Buffer.Version = version + 1
-			a.changed(d)
+			a.applyDocSettings(d)
+			a.reloadedDocument(d)
 		}}, {Label: "Overwrite disk with editor version", Action: func() { a.saveForce(d, done) }}, {Label: "Cancel"}})
 		return
 	} else if e != nil {
 		a.showError(e)
 		return
 	}
+	a.commitEditorConfigSaveEdits(d, edits)
 	a.saved(d)
 	if done != nil {
 		done()
@@ -1113,11 +1121,12 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 	if a.requireDocumentWritable(d) {
 		return
 	}
-	a.applyEditorConfigBeforeSave(d)
-	if e := d.Save(true); e != nil {
+	normalized, edits := planEditorConfigSave(d, d.Settings)
+	if e := d.SaveText(normalized, true); e != nil {
 		a.showError(e)
 		return
 	}
+	a.commitEditorConfigSaveEdits(d, edits)
 	a.saved(d)
 	if done != nil {
 		done()
@@ -1183,16 +1192,27 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			}
 			old := d.Path
 			oldExists := d.Exists
+			oldStore := d.Store()
+			oldSettings := d.Settings
+			oldCRLF := d.CRLF
+			oldBOM := d.BOM
 			d.Path = s
 			d.Exists = false
 			d.SetStore(a.workspace().FileStore())
 			a.applyDocSettings(d)
-			a.applyEditorConfigBeforeSave(d)
-			if e := d.Save(true); e != nil {
+			normalized, edits := planEditorConfigSave(d, d.Settings)
+			if e := d.SaveText(normalized, true); e != nil {
 				d.Path = old
 				d.Exists = oldExists
+				d.SetStore(oldStore)
+				d.Settings = oldSettings
+				d.CRLF = oldCRLF
+				d.BOM = oldBOM
 				a.showError(e)
 				return
+			}
+			if oldSettings.TabSize != d.Settings.TabSize {
+				a.renderCache().reset()
 			}
 			if c := a.opened[d]; c != nil {
 				c.CloseDocument(old)
@@ -1202,6 +1222,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			delete(a.diagnosticCache, d)
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
+			a.commitEditorConfigSaveEdits(d, edits)
 			a.scheduleHighlight(d)
 			a.saved(d)
 			if done != nil {

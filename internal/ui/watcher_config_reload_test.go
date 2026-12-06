@@ -128,3 +128,58 @@ func TestDaemonAttachRefreshesIconCapabilitiesAndThemeCache(t *testing.T) {
 		t.Fatalf("attachClient did not refresh iconCaps: %+v", a.iconCaps)
 	}
 }
+
+func TestWatchOverflowAndDegradedPollRefreshEditorConfig(t *testing.T) {
+	a, _ := testApp(t)
+	ecPath := filepath.Join(a.root, ".editorconfig")
+	filePath := filepath.Join(a.root, "test.txt")
+	if err := os.WriteFile(ecPath, []byte("[*]\nindent_size = 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte("test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(filePath); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+	if got := a.docIndentSize(d); got != 2 {
+		t.Fatalf("initial indent=%d, want 2", got)
+	}
+
+	// Watcher overflow must invalidate cache, refresh open documents, and request repaint.
+	if err := os.WriteFile(ecPath, []byte("[*]\nindent_size = 8\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.repaint = false
+	a.handleWatchBatch(workspace.WatchBatch{Overflow: true})
+	if got := a.docIndentSize(d); got != 8 {
+		t.Fatalf("indent after overflow=%d, want 8", got)
+	}
+	if !a.repaint {
+		t.Fatal("expected repaint after overflow refreshed .editorconfig")
+	}
+
+	// Degraded watcher fallback poll also picks up .editorconfig updates.
+	if err := os.WriteFile(ecPath, []byte("[*]\nindent_size = 6\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.watcherDegraded = true
+	a.repaint = false
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+	if got := a.docIndentSize(d); got != 6 {
+		t.Fatalf("indent after degraded poll=%d, want 6", got)
+	}
+	if !a.repaint {
+		t.Fatal("expected repaint after degraded poll detected .editorconfig change")
+	}
+
+	// Subsequent poll with unchanged .editorconfig must not spuriously request paint.
+	a.repaint = false
+	a.nextDisk = time.Now().Add(-time.Second)
+	a.runScheduled(time.Now())
+	if a.repaint {
+		t.Fatal("unchanged .editorconfig poll spuriously requested repaint")
+	}
+}

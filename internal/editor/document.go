@@ -59,6 +59,9 @@ func (d *Document) fileStore() FileStore {
 	return LocalFileStore{}
 }
 
+// Store returns the FileStore bound to d (nil means LocalFileStore).
+func (d *Document) Store() FileStore { return d.store }
+
 // SetStore binds a FileStore (such as a remote SSH workspace store) to d.
 func (d *Document) SetStore(store FileStore) { d.store = store }
 
@@ -125,10 +128,19 @@ func (d *Document) DiskChanged() bool {
 	return !d.Exists || state.Hash != d.diskHash
 }
 func (d *Document) Save(force bool) error {
+	if d.Buffer == nil {
+		return d.SaveText("", force)
+	}
+	return d.SaveText(d.Buffer.String(), force)
+}
+
+// SaveText writes s to d.Path using d's line-ending and BOM settings without
+// mutating d.Buffer on failure. On success it updates d's saved snapshot, disk
+// hash/state, and undo boundary.
+func (d *Document) SaveText(s string, force bool) error {
 	if d.Path == "" {
 		return errors.New("choose a path with Save As")
 	}
-	s := d.Buffer.String()
 	out := s
 	if d.CRLF {
 		out = strings.ReplaceAll(s, "\n", "\r\n")
@@ -145,7 +157,9 @@ func (d *Document) Save(force bool) error {
 	d.Exists = true
 	d.saveGeneration++
 	d.diskState = state
-	d.Buffer.BreakUndoGroup()
+	if d.Buffer != nil {
+		d.Buffer.BreakUndoGroup()
+	}
 	return nil
 }
 

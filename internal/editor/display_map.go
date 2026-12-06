@@ -493,37 +493,27 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 	lastSpaceWidth := 0
 	inlayIdx := 0
 
-	consumeInlays := func(atByte int) {
-		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset <= atByte {
-			iw := inlays[inlayIdx].DisplayWidth(tabSize)
-			if col > 0 && col+iw > width && atByte > segStart {
-				breakAt := atByte
-				breakW := col
-				if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
-					breakAt = lastSpaceByte
-					breakW = lastSpaceWidth
-				}
-				segs = append(segs, WrapSegment{StartByte: segStart, EndByte: breakAt, Width: breakW})
-				segStart = breakAt
-				lastSpaceByte = -1
-				lastSpaceWidth = 0
-				col = segmentWidthWithInlays(line, segStart, atByte, inlays[:inlayIdx], tabSize)
-			}
-			col += iw
-			inlayIdx++
-		}
-	}
-
 	g := uniseg.NewGraphemes(line)
 	for g.Next() {
 		lo, hi := g.Positions()
-		consumeInlays(lo)
+		// Any stray inlays strictly before lo belong to the preceding bytes of the current segment.
+		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset < lo {
+			col += inlays[inlayIdx].DisplayWidth(tabSize)
+			inlayIdx++
+		}
+		// Inlays anchored at lo are owned by the segment containing lo (see sliceInlaysForSegment),
+		// so measure them together with the grapheme at lo as one indivisible cluster.
+		inlaysW := 0
+		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset == lo {
+			inlaysW += inlays[inlayIdx].DisplayWidth(tabSize)
+			inlayIdx++
+		}
 		str := g.Str()
 		gw := max(1, g.Width())
 		if str == "\t" {
-			gw = tabSize - col%tabSize
+			gw = tabSize - (col+inlaysW)%tabSize
 		}
-		if col > 0 && col+gw > width {
+		if col > 0 && lo > segStart && col+inlaysW+gw > width {
 			breakAt := lo
 			breakW := col
 			if lastSpaceByte > segStart && lastSpaceWidth*2 >= width {
@@ -534,12 +524,16 @@ func WrapLineWithInlays(line string, inlays []InlineVirtual, width, tabSize int)
 			segStart = breakAt
 			lastSpaceByte = -1
 			lastSpaceWidth = 0
-			col = segmentWidthWithInlays(line, segStart, lo, inlays, tabSize)
+			if segStart < lo {
+				col = segmentWidthWithInlays(line, segStart, lo, inlays, tabSize)
+			} else {
+				col = 0
+			}
 			if str == "\t" {
-				gw = tabSize - col%tabSize
+				gw = tabSize - (col+inlaysW)%tabSize
 			}
 		}
-		col += gw
+		col += inlaysW + gw
 		if str == " " || str == "\t" {
 			lastSpaceByte = hi
 			lastSpaceWidth = col
@@ -572,6 +566,10 @@ func segmentWidthWithInlays(line string, startByte, endByte int, inlays []Inline
 		} else {
 			col += max(1, g.Width())
 		}
+	}
+	for idx < len(inlays) && inlays[idx].ByteOffset < endByte {
+		col += inlays[idx].DisplayWidth(tabSize)
+		idx++
 	}
 	return col
 }

@@ -20,11 +20,12 @@ type diagnosticRow struct {
 	markerSeverity int
 }
 type diagnosticCache struct {
-	buffer  *text.Buffer
-	version int
-	source  []lsp.Diagnostic
-	spans   []diagnosticSpan
-	rows    map[int]diagnosticRow
+	buffer   *text.Buffer
+	version  int
+	source   []lsp.Diagnostic
+	anchored bool
+	spans    []diagnosticSpan
+	rows     map[int]diagnosticRow
 }
 
 type diagMarkPayload struct {
@@ -63,15 +64,17 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	b := d.Buffer
 	// If the same published diagnostic batch is still active on the same buffer
 	// across an edit (version changed), reconstruct spans from MarkSet so
-	// underlines and gutter markers shift smoothly without flickering.
-	if sameSource && b != nil && len(source) > 0 && b.Marks().HasMarks() {
+	// underlines and gutter markers shift smoothly without flickering, and
+	// diagnostics collapsed by deletions stay gone instead of resurrecting.
+	if sameSource && c.anchored && b != nil && len(source) > 0 {
 		marks := b.Marks().All(diagnosticMarkNamespace)
 		next := &diagnosticCache{
-			buffer:  b,
-			version: b.Version,
-			source:  source,
-			spans:   make([]diagnosticSpan, 0, len(marks)),
-			rows:    make(map[int]diagnosticRow),
+			buffer:   b,
+			version:  b.Version,
+			source:   source,
+			anchored: true,
+			spans:    make([]diagnosticSpan, 0, len(marks)),
+			rows:     make(map[int]diagnosticRow),
 		}
 		for _, m := range marks {
 			payload, ok := m.Data.(diagMarkPayload)
@@ -96,11 +99,12 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	// Fresh diagnostic batch (or fresh buffer): compute UTF-16 byte spans once
 	// and anchor them in Buffer.Marks() so future edits track them automatically.
 	next := &diagnosticCache{
-		buffer:  b,
-		version: b.Version,
-		source:  source,
-		spans:   make([]diagnosticSpan, 0, len(source)),
-		rows:    make(map[int]diagnosticRow),
+		buffer:   b,
+		version:  b.Version,
+		source:   source,
+		anchored: b != nil && len(source) > 0,
+		spans:    make([]diagnosticSpan, 0, len(source)),
+		rows:     make(map[int]diagnosticRow),
 	}
 	var marks []text.Mark
 	if len(source) > 0 {

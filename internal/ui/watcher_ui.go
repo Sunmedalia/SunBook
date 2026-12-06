@@ -152,6 +152,9 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	if batch.Overflow {
 		a.reloadConfigFromDisk(false, true)
 		a.invalidateEditorConfigCache()
+		if a.refreshAllDocSettings() {
+			a.invalidate()
+		}
 		a.pollFiles(false)
 		a.scheduleWatchGitRefresh()
 		a.scheduleWatchTreeRefresh()
@@ -252,8 +255,9 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 	if reloadEC {
 		a.invalidateEditorConfigCache()
-		a.refreshAllDocSettings()
-		a.invalidate()
+		if a.refreshAllDocSettings() {
+			a.invalidate()
+		}
 	}
 	if len(targetedDocs) > 0 {
 		a.pollOpenDocs(targetedDocs, false)

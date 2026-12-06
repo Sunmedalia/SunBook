@@ -1,12 +1,16 @@
 package ui
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
@@ -115,5 +119,177 @@ func TestDiagnosticsAndJumpListTrackEditsViaMarkSet(t *testing.T) {
 	gotRow, gotCol := d.Buffer.Position(a.view().Head())
 	if gotRow != 4 || gotCol != 4 {
 		t.Fatalf("jumpBack landed on (%d, %d), want (4, 4)", gotRow, gotCol)
+	}
+}
+
+func TestSplitPaneInlayHintsCoverBothViewportsAndOutOfOrderResponses(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "split.go")
+	insertSource(a, strings.Repeat("call(1)\n", 450))
+
+	var (
+		mu          sync.Mutex
+		reqRanges   []lineRange
+		releaseTop  = make(chan struct{})
+		topEntered  = make(chan struct{}, 1)
+		botReturned = make(chan struct{}, 1)
+	)
+	attachFakeLSP(t, a, map[string]any{"inlayHintProvider": true}, func(method string, raw json.RawMessage) (any, error) {
+		if method != "textDocument/inlayHint" {
+			return nil, nil
+		}
+		var params struct {
+			Range lsp.Range `json:"range"`
+		}
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		r := lineRange{start: params.Range.Start.Line, end: params.Range.End.Line}
+		mu.Lock()
+		reqRanges = append(reqRanges, r)
+		mu.Unlock()
+
+		var hints []lsp.InlayHint
+		if r.start <= 15 && r.end >= 15 {
+			select {
+			case topEntered <- struct{}{}:
+			default:
+			}
+			<-releaseTop
+			hints = append(hints, lsp.InlayHint{
+				Position: lsp.Position{Line: 15, Character: 5},
+				Label:    "top:",
+				Kind:     lsp.InlayHintKindParameter,
+			})
+		}
+		if r.start <= 305 && r.end >= 305 {
+			hints = append(hints, lsp.InlayHint{
+				Position: lsp.Position{Line: 305, Character: 5},
+				Label:    "bot:",
+				Kind:     lsp.InlayHintKindParameter,
+			})
+			select {
+			case botReturned <- struct{}{}:
+			default:
+			}
+		}
+		if r.start <= 385 && r.end >= 385 {
+			hints = append(hints, lsp.InlayHint{
+				Position: lsp.Position{Line: 385, Character: 5},
+				Label:    "deep:",
+				Kind:     lsp.InlayHintKindParameter,
+			})
+		}
+		return hints, nil
+	})
+
+	// Two distant split panes render in the same draw frame.
+	a.onInlayHintsViewport(d, []lineRange{{start: 10, end: 20}})
+	a.onInlayHintsViewport(d, []lineRange{{start: 300, end: 310}})
+	st := a.inlayHints[d]
+	if st == nil || st.reqStart > 10 || st.reqEnd < 310 {
+		t.Fatalf("request drops first visible viewport: %+v", st)
+	}
+	if len(st.reqRanges) != 2 {
+		t.Fatalf("expected 2 disjoint padded ranges for distant splits, got %+v", st.reqRanges)
+	}
+
+	// Execute scheduled fetch; let bottom response finish BEFORE releasing top response.
+	a.runScheduledInlayHints(time.Now().Add(time.Second))
+	<-topEntered
+	<-botReturned
+	waitUpdates(t, a, func() bool {
+		return len(d.Buffer.Marks().All(inlayHintNamespace)) == 1
+	})
+	close(releaseTop)
+	waitUpdates(t, a, func() bool {
+		cur := a.inlayHints[d]
+		return cur != nil && cur.inFlight == 0 && len(d.Buffer.Marks().All(inlayHintNamespace)) == 2
+	})
+
+	gotLabels := func() map[string]bool {
+		out := map[string]bool{}
+		for _, m := range d.Buffer.Marks().All(inlayHintNamespace) {
+			if iv, ok := m.Data.(editor.InlineVirtual); ok {
+				out[iv.Text] = true
+			}
+		}
+		return out
+	}
+	labels := gotLabels()
+	if !labels["top:"] || !labels["bot:"] {
+		t.Fatalf("expected both split-pane hints after out-of-order responses, got %+v", labels)
+	}
+
+	// Next frame: top split stays at [10..20] (already covered), bottom split scrolls to [380..390].
+	// Top hint must be preserved without re-fetching [0..70].
+	mu.Lock()
+	beforeCount := len(reqRanges)
+	mu.Unlock()
+	a.highlightDrawFrame++
+	a.onInlayHintsViewport(d, []lineRange{{start: 10, end: 20}})
+	a.onInlayHintsViewport(d, []lineRange{{start: 380, end: 390}})
+	a.runScheduledInlayHints(time.Now().Add(time.Second))
+	waitUpdates(t, a, func() bool {
+		cur := a.inlayHints[d]
+		return cur != nil && cur.inFlight == 0 && gotLabels()["deep:"]
+	})
+	labels = gotLabels()
+	if !labels["top:"] || !labels["deep:"] {
+		t.Fatalf("scrolling second split dropped first split's hints: %+v", labels)
+	}
+	mu.Lock()
+	newReqs := reqRanges[beforeCount:]
+	mu.Unlock()
+	if len(newReqs) != 1 || newReqs[0].start < 300 {
+		t.Fatalf("expected only uncovered bottom range fetched, got %+v", newReqs)
+	}
+}
+
+func TestCollapsedSoleDiagnosticStaysGoneAcrossEdits(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "diag.txt")
+	insertSource(a, "bad rest")
+	uri := lsp.URI(d.Path)
+	a.diagnostics[uri] = lsp.Diagnostics{
+		URI: uri,
+		Diagnostics: []lsp.Diagnostic{{
+			Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 3}},
+			Severity: 1,
+			Message:  "bad token",
+		}},
+	}
+	if len(a.cachedDiagnostics(d).spans) != 1 {
+		t.Fatal("expected initial diagnostic")
+	}
+
+	// Delete the entire diagnostic range when no other marks exist in the buffer.
+	a.apply([]text.Edit{{Start: 0, End: 3}})
+	if d.Buffer.Marks().HasMarks() {
+		t.Fatal("expected buffer MarkSet to be empty after collapsing sole diagnostic")
+	}
+	if c := a.cachedDiagnostics(d); len(c.spans) != 0 {
+		t.Fatalf("deleted diagnostic resurrected over unrelated text: %+v", c.spans)
+	}
+
+	// Subsequent edits under the same published batch must not resurrect it either.
+	a.apply([]text.Edit{{Start: 0, End: 0, Text: "ok"}})
+	if c := a.cachedDiagnostics(d); len(c.spans) != 0 {
+		t.Fatalf("deleted diagnostic resurrected after subsequent edit: %+v", c.spans)
+	}
+
+	// Publishing a fresh diagnostic batch re-anchors normally.
+	a.diagnostics[uri] = lsp.Diagnostics{
+		URI: uri,
+		Diagnostics: []lsp.Diagnostic{{
+			Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 2}},
+			Severity: 2,
+			Message:  "fresh warning",
+		}},
+	}
+	if c := a.cachedDiagnostics(d); len(c.spans) != 1 || c.spans[0].diag.Message != "fresh warning" {
+		t.Fatalf("fresh diagnostic batch was not applied: %+v", c.spans)
 	}
 }

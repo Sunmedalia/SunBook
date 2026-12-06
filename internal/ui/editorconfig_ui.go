@@ -60,11 +60,13 @@ func (a *App) readEditorConfigCached(ecPath string) ([]byte, bool) {
 
 // resolveEditorConfigForDoc resolves effective formatting settings for d from
 // .editorconfig (falling back to global config.Config defaults) and applies
-// end_of_line / charset to clean or newly created documents.
-func (a *App) resolveEditorConfigForDoc(d *editor.Document) {
+// end_of_line / charset to clean or newly created documents. Returns true if
+// any effective setting, line ending, or BOM changed.
+func (a *App) resolveEditorConfigForDoc(d *editor.Document) bool {
 	if d == nil {
-		return
+		return false
 	}
+	oldSettings, oldCRLF, oldBOM := d.Settings, d.CRLF, d.BOM
 	defaultTab := a.cfg.TabSize
 	if defaultTab <= 0 {
 		defaultTab = 4
@@ -123,22 +125,24 @@ func (a *App) resolveEditorConfigForDoc(d *editor.Document) {
 		}
 	}
 	d.Settings = settings
+	return d.Settings != oldSettings || d.CRLF != oldCRLF || d.BOM != oldBOM
 }
 
-// applyEditorConfigBeforeSave enforces trim_trailing_whitespace and
-// insert_final_newline as a single atomic Buffer.Apply right before writing d
-// to disk so the in-memory buffer stays identical to disk and preserves undo.
-func (a *App) applyEditorConfigBeforeSave(d *editor.Document) {
+// planEditorConfigSave computes the normalized text to write to disk and the
+// corresponding buffer edits for trim_trailing_whitespace / insert_final_newline
+// without mutating d.Buffer. Call commitEditorConfigSaveEdits only after the
+// disk write succeeds so failed or conflicting saves leave buffer/undo intact.
+func planEditorConfigSave(d *editor.Document, settings editor.DocSettings) (string, []text.Edit) {
 	if d == nil || d.Buffer == nil {
-		return
-	}
-	if !d.Settings.TrimTrailingWhitespace && !d.Settings.InsertFinalNewline {
-		return
+		return "", nil
 	}
 	b := d.Buffer
+	if !settings.TrimTrailingWhitespace && !settings.InsertFinalNewline {
+		return b.String(), nil
+	}
 	var edits []text.Edit
 
-	if d.Settings.TrimTrailingWhitespace {
+	if settings.TrimTrailingWhitespace {
 		n := b.LineCount()
 		for row := 0; row < n; row++ {
 			line := b.Line(row)
@@ -151,7 +155,7 @@ func (a *App) applyEditorConfigBeforeSave(d *editor.Document) {
 		}
 	}
 
-	if d.Settings.InsertFinalNewline && b.Len() > 0 {
+	if settings.InsertFinalNewline && b.Len() > 0 {
 		lastByte := b.ByteAt(b.Len() - 1)
 		if lastByte != '\n' {
 			// If the last edit already ends at EOF (trimmed trailing whitespace on last line),
@@ -164,10 +168,30 @@ func (a *App) applyEditorConfigBeforeSave(d *editor.Document) {
 		}
 	}
 
+	raw := b.String()
 	if len(edits) == 0 {
+		return raw, nil
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw) + 1)
+	pos := 0
+	for _, e := range edits {
+		sb.WriteString(raw[pos:e.Start])
+		sb.WriteString(e.Text)
+		pos = e.End
+	}
+	sb.WriteString(raw[pos:])
+	return sb.String(), edits
+}
+
+// commitEditorConfigSaveEdits applies previously planned save normalization
+// edits to d.Buffer after a successful disk write so in-memory content matches
+// disk and undo reverts the normalization cleanly.
+func (a *App) commitEditorConfigSaveEdits(d *editor.Document, edits []text.Edit) {
+	if d == nil || d.Buffer == nil || len(edits) == 0 {
 		return
 	}
-
+	b := d.Buffer
 	var activeView *editor.View
 	if v := a.view(); v != nil && v.Doc == d {
 		activeView = v
@@ -181,6 +205,7 @@ func (a *App) applyEditorConfigBeforeSave(d *editor.Document) {
 		}
 	}
 	if b.Apply(edits, before, after) {
+		b.BreakUndoGroup()
 		if activeView != nil {
 			activeView.Selections = after
 		}

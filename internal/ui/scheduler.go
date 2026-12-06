@@ -90,6 +90,10 @@ func (a *App) runScheduled(now time.Time) {
 				a.nextDisk = now.Add(15 * time.Second)
 			}
 			a.reloadConfigFromDisk(false, false)
+			if !a.isRemote() {
+				a.invalidateEditorConfigCache()
+				a.refreshAllDocSettings()
+			}
 			a.pollFiles(false)
 		} else {
 			if healthyWatch {
@@ -98,6 +102,12 @@ func (a *App) runScheduled(now time.Time) {
 				a.nextDisk = now.Add(2 * time.Second)
 			}
 			a.reloadConfigFromDisk(false, true)
+			if !a.isRemote() {
+				a.invalidateEditorConfigCache()
+				if a.refreshAllDocSettings() {
+					a.invalidate()
+				}
+			}
 			a.requestTerminalColors()
 			a.refreshTerminalTheme()
 			a.pollFiles(false)

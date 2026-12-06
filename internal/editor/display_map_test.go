@@ -193,3 +193,107 @@ func TestDisplayMapInlaysAndMultiLineGhostCoordinateMapping(t *testing.T) {
 		t.Fatalf("DisplayOffsetAtCol on ghost tail = %d, want 5", off)
 	}
 }
+
+func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		inlays   []InlineVirtual
+		width    int
+		wantSegs []WrapSegment
+	}{
+		{
+			name:     "leading inlay equals wrap width stays on non-empty segment",
+			line:     "a",
+			inlays:   []InlineVirtual{{ByteOffset: 0, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:    2,
+			wantSegs: []WrapSegment{{StartByte: 0, EndByte: 1, Width: 3}},
+		},
+		{
+			name:   "leading inlay wider than wrap width wraps second char cleanly",
+			line:   "ab",
+			inlays: []InlineVirtual{{ByteOffset: 0, Text: "XXXX", Kind: InlineVirtualInlayHint}},
+			width:  3,
+			wantSegs: []WrapSegment{
+				{StartByte: 0, EndByte: 1, Width: 5},
+				{StartByte: 1, EndByte: 2, Width: 1},
+			},
+		},
+		{
+			name:   "boundary inlay moves to next segment with accurate widths",
+			line:   "ab",
+			inlays: []InlineVirtual{{ByteOffset: 1, Text: "XX", Kind: InlineVirtualInlayHint}},
+			width:  3,
+			wantSegs: []WrapSegment{
+				{StartByte: 0, EndByte: 1, Width: 1},
+				{StartByte: 1, EndByte: 2, Width: 3},
+			},
+		},
+		{
+			name:   "word-boundary wrap preserves inlay width on carried word",
+			line:   "hi abc",
+			inlays: []InlineVirtual{{ByteOffset: 3, Text: "x:", Kind: InlineVirtualInlayHint}},
+			width:  6,
+			wantSegs: []WrapSegment{
+				{StartByte: 0, EndByte: 3, Width: 3},
+				{StartByte: 3, EndByte: 6, Width: 5},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := WrapLineWithInlays(tc.line, tc.inlays, tc.width, 4)
+			if len(got) != len(tc.wantSegs) {
+				t.Fatalf("WrapLineWithInlays(%q, width=%d) = %+v, want %+v", tc.line, tc.width, got, tc.wantSegs)
+			}
+			for i, seg := range got {
+				if seg.StartByte == seg.EndByte {
+					t.Fatalf("empty segment %d in %+v", i, got)
+				}
+				if seg != tc.wantSegs[i] {
+					t.Fatalf("seg[%d] = %+v, want %+v", i, seg, tc.wantSegs[i])
+				}
+			}
+
+			// Verify BuildVisibleRowsInto assigns every inlay exactly once and matches VisualColForOffset/DisplayOffsetAtCol.
+			b := text.New(tc.line)
+			rows := BuildVisibleRowsInto(nil, ViewportRequest{
+				Buffer: b,
+				Height: 10,
+				Config: DisplayConfig{
+					WrapWidth: tc.width,
+					TabSize:   4,
+					Wrap:      true,
+					Inlays: func(row int) []InlineVirtual {
+						if row == 0 {
+							return tc.inlays
+						}
+						return nil
+					},
+				},
+			})
+			if len(rows) != len(tc.wantSegs) {
+				t.Fatalf("BuildVisibleRowsInto produced %d rows, want %d: %+v", len(rows), len(tc.wantSegs), rows)
+			}
+			totalInlays := 0
+			for i, dr := range rows {
+				totalInlays += len(dr.Inlays)
+				if dr.StartByte != got[i].StartByte || dr.EndByte != got[i].EndByte {
+					t.Fatalf("row[%d] bytes [%d,%d) != seg [%d,%d)", i, dr.StartByte, dr.EndByte, got[i].StartByte, got[i].EndByte)
+				}
+				// Visual width at EndByte must equal segment Width (for non-EOL inlays).
+				if endCol := VisualColForOffset(tc.line, dr, dr.EndByte, 4); endCol != got[i].Width {
+					t.Fatalf("row[%d] VisualColForOffset(EndByte=%d) = %d, want seg.Width=%d (inlays=%+v)",
+						i, dr.EndByte, endCol, got[i].Width, dr.Inlays)
+				}
+				if off := DisplayOffsetAtCol(tc.line, dr, 0, 4); off != dr.StartByte {
+					t.Fatalf("row[%d] DisplayOffsetAtCol(0) = %d, want %d", i, off, dr.StartByte)
+				}
+			}
+			if totalInlays != len(tc.inlays) {
+				t.Fatalf("rendered %d inlays across %d rows, want %d", totalInlays, len(rows), len(tc.inlays))
+			}
+		})
+	}
+}
