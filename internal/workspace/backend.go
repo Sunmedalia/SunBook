@@ -126,6 +126,35 @@ type ReplaceWriteOutcome struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// WatchOp is a bitmask of filesystem change kinds reported by Watcher.
+type WatchOp uint8
+
+const (
+	WatchCreate WatchOp = 1 << iota
+	WatchWrite
+	WatchRemove
+	WatchRename
+)
+
+// WatchEvent describes coalesced filesystem changes for one path.
+type WatchEvent struct {
+	Path string
+	Op   WatchOp
+}
+
+// WatchBatch delivers a debounced batch of filesystem events to the UI loop.
+type WatchBatch struct {
+	Events   []WatchEvent
+	Overflow bool
+}
+
+// Watcher observes a bounded set of directories for filesystem changes.
+type Watcher interface {
+	SyncDirs(dirs []string) (watched int, degraded bool)
+	Events() <-chan WatchBatch
+	Close() error
+}
+
 // Backend defines every host-side capability required by the SunBook UI.
 type Backend interface {
 	Target() Target
@@ -204,4 +233,7 @@ type Backend interface {
 
 	// Dependency & Environment Check
 	Doctor(ctx context.Context, cfg config.Config) (string, error)
+
+	// Event-driven filesystem watching (returns nil, nil when unsupported, e.g. remote polling fallback).
+	NewWatcher() (Watcher, error)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
 	"sunbook/internal/config"
+	"sunbook/internal/terminal"
 )
 
 // DaemonShutdownTimeoutError indicates a shutdown check timed out before the
@@ -237,7 +238,13 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.dragDivider = nil
 	a.hoverDivider = nil
 
-	if a.reloadMouseCaptureFromDisk(true) {
+	a.iconCaps = terminal.DetectCurrentIconCapabilities()
+	a.themeColorCache = nil
+	a.initTheme()
+
+	if a.reloadConfigFromDiskWith(true, false, false) {
+		a.refreshSettingsMouseCapture()
+	} else if a.reloadMouseCaptureFromDisk(true) {
 		a.refreshSettingsMouseCapture()
 	}
 	a.applyMouseCapture()

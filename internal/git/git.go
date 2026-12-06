@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type File struct{ Path, OldPath, Index, Worktree string }
@@ -132,6 +133,36 @@ func forgetToplevel(dir string) {
 	toplevels.Unlock()
 }
 
+// slowRepos remembers repository roots where a full `--untracked-files=all`
+// status crawl exceeded slowStatusThreshold so subsequent background status
+// checks safely downgrade to `--untracked-files=normal` without disabling the
+// `core.fsmonitor=false` security guard.
+const slowStatusThreshold = 600 * time.Millisecond
+
+var slowRepos struct {
+	sync.Mutex
+	byRoot map[string]bool
+}
+
+func isSlowRepo(root string) bool {
+	slowRepos.Lock()
+	defer slowRepos.Unlock()
+	return slowRepos.byRoot[root]
+}
+
+func markRepoSpeed(root string, elapsed time.Duration) {
+	slowRepos.Lock()
+	if slowRepos.byRoot == nil {
+		slowRepos.byRoot = make(map[string]bool)
+	}
+	if elapsed >= slowStatusThreshold {
+		slowRepos.byRoot[root] = true
+	} else if elapsed < slowStatusThreshold/3 {
+		delete(slowRepos.byRoot, root)
+	}
+	slowRepos.Unlock()
+}
+
 // One porcelain v2 status reports the branch, upstream counts and files, so
 // periodic refreshes start one Git process (two when the root is not cached).
 func ReadStatus(ctx context.Context, dir string) (Status, error) {
@@ -140,11 +171,17 @@ func ReadStatus(ctx context.Context, dir string) (Status, error) {
 		return Status{}, err
 	}
 	s := Status{Root: root}
-	raw, err := Run(ctx, s.Root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=all")
+	untrackedFlag := "--untracked-files=all"
+	if isSlowRepo(s.Root) {
+		untrackedFlag = "--untracked-files=normal"
+	}
+	started := time.Now()
+	raw, err := Run(ctx, s.Root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", untrackedFlag)
 	if err != nil {
 		forgetToplevel(dir)
 		return s, err
 	}
+	markRepoSpeed(s.Root, time.Since(started))
 	upstream := ""
 	parts := strings.Split(raw, "\x00")
 	for i := 0; i < len(parts); i++ {

@@ -359,30 +359,46 @@ func (a *App) key(e *tcell.EventKey) {
 	switch e.Key() {
 	case tcell.KeyLeft:
 		a.clearInlineCompletion()
-		v.Move(-1, 0, selecting, word, a.cfg.TabSize)
+		v.Move(-1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyRight:
 		a.clearInlineCompletion()
-		v.Move(1, 0, selecting, word, a.cfg.TabSize)
+		v.Move(1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyUp:
 		a.clearInlineCompletion()
-		v.Move(0, -1, selecting, false, a.cfg.TabSize)
+		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
+			v.MoveDisplay(-1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
+		} else {
+			v.Move(0, -1, selecting, false, a.docTabSize(v.Doc))
+		}
 	case tcell.KeyDown:
 		a.clearInlineCompletion()
-		v.Move(0, 1, selecting, false, a.cfg.TabSize)
+		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
+			v.MoveDisplay(1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
+		} else {
+			v.Move(0, 1, selecting, false, a.docTabSize(v.Doc))
+		}
 	case tcell.KeyPgUp:
 		a.clearInlineCompletion()
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
 		}
-		v.Move(0, -max(1, pageH-2), selecting, false, a.cfg.TabSize)
+		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
+			v.MoveDisplay(-max(1, pageH-2), selecting, a.displayConfigForPane(a.activeEditorPane(), v))
+		} else {
+			v.Move(0, -max(1, pageH-2), selecting, false, a.docTabSize(v.Doc))
+		}
 	case tcell.KeyPgDn:
 		a.clearInlineCompletion()
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
 		}
-		v.Move(0, max(1, pageH-2), selecting, false, a.cfg.TabSize)
+		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
+			v.MoveDisplay(max(1, pageH-2), selecting, a.displayConfigForPane(a.activeEditorPane(), v))
+		} else {
+			v.Move(0, max(1, pageH-2), selecting, false, a.docTabSize(v.Doc))
+		}
 	case tcell.KeyHome:
 		a.clearInlineCompletion()
 		r, _ := v.Doc.Buffer.Position(v.Head())
@@ -420,7 +436,7 @@ func (a *App) key(e *tcell.EventKey) {
 		if a.requireEditorWritable() {
 			return
 		}
-		changed = v.Delete(false, word)
+		changed = v.DeleteCoalesced(false, word, time.Now())
 	case tcell.KeyEnter:
 		if a.requireEditorWritable() {
 			return
@@ -442,8 +458,8 @@ func (a *App) key(e *tcell.EventKey) {
 			a.indent(selecting)
 		} else {
 			pad := "\t"
-			if a.cfg.InsertSpaces {
-				pad = strings.Repeat(" ", a.cfg.TabSize)
+			if a.docInsertSpaces(v.Doc) {
+				pad = strings.Repeat(" ", a.docIndentSize(v.Doc))
 			}
 			changed = v.Insert(pad)
 		}
@@ -484,9 +500,10 @@ func (a *App) typeInput(s string) {
 	delta := 0
 	autoPairs := a.autoPairsEnabled()
 	pad := "\t"
-	if a.cfg.InsertSpaces {
-		pad = strings.Repeat(" ", a.cfg.TabSize)
+	if a.docInsertSpaces(v.Doc) {
+		pad = strings.Repeat(" ", a.docIndentSize(v.Doc))
 	}
+	plainInsert := s != "\n" && len(s) > 0 && !strings.ContainsRune(s, '\n')
 	for _, sel := range before {
 		lo, hi := sel.Range()
 		insert := s
@@ -495,6 +512,7 @@ func (a *App) typeInput(s string) {
 			ch := s[0]
 			if !sel.Empty() {
 				if closeCh, ok := autoPairClosing(ch); ok {
+					plainInsert = false
 					selected := b.Slice(lo, hi)
 					wrapped := string(ch) + selected + string(closeCh)
 					edits = append(edits, text.Edit{Start: lo, End: hi, Text: wrapped})
@@ -509,9 +527,11 @@ func (a *App) typeInput(s string) {
 					continue
 				}
 			} else if shouldSkipClosingDelimiter(b, lo, ch) {
+				plainInsert = false
 				after = append(after, text.Selection{Anchor: lo + delta + 1, Head: lo + delta + 1})
 				continue
 			} else if closeCh, ok := autoPairClosing(ch); ok && shouldAutoPair(b, lo, ch) {
+				plainInsert = false
 				insert = string(ch) + string(closeCh)
 			}
 		}
@@ -537,13 +557,18 @@ func (a *App) typeInput(s string) {
 		after = append(after, text.Selection{Anchor: p, Head: p})
 		delta += len(insert) - (hi - lo)
 	}
-	if len(edits) > 0 && b.Apply(edits, before, after) {
+	var applyOpts text.ApplyOptions
+	if plainInsert && len(edits) == len(before) {
+		applyOpts = text.ApplyOptions{Coalesce: text.CoalesceInsert, Now: time.Now()}
+	}
+	if len(edits) > 0 && b.ApplyWith(edits, before, after, applyOpts) {
 		v.Selections = after
 		a.inlineCompletionPreserving = true
 		a.changed(v.Doc)
 		a.inlineCompletionPreserving = false
 	} else if len(edits) == 0 {
 		v.Selections = after
+		b.BreakUndoGroup()
 	}
 	a.handleSignatureAfterType(s)
 	a.handleCompletionAfterType(s)
@@ -1544,7 +1569,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			continue
 		}
 		if wheel != 0 {
-			v.Top = max(0, min(max(0, v.Doc.Buffer.LineCount()-1), v.Top+wheel))
+			cfg := a.displayConfigForPane(p, v)
+			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, wheel, cfg)
 			return
 		}
 		if !fresh {
@@ -1607,36 +1633,8 @@ func (a *App) offsetAtPane(p *pane, x, y int) int {
 	}
 	r := p.BodyRect
 	gutter := a.gutter(v)
+	tabSize := a.docTabSize(v.Doc)
 	dy := y - r.Y
-	screenCol := x - (r.X + gutter)
-	if span := p.GhostVirtual; span.Active {
-		if dy == span.CursorDY {
-			if screenCol < 0 {
-				screenCol = 0
-			}
-			if screenCol < len(span.CursorRowCols) && span.CursorRowCols[screenCol] >= 0 {
-				return span.CursorRowCols[screenCol]
-			}
-			return span.CursorRowEndOffset
-		}
-		if span.Count > 0 {
-			if dy >= span.StartDY && dy < span.StartDY+span.Count {
-				if dy == span.LastVirtualDY && len(span.LastRowCols) > 0 {
-					if screenCol < 0 {
-						screenCol = 0
-					}
-					if screenCol < len(span.LastRowCols) && span.LastRowCols[screenCol] >= 0 {
-						return span.LastRowCols[screenCol]
-					}
-					return span.LastRowEndOffset
-				}
-				return span.CursorOffset
-			}
-			if dy >= span.StartDY+span.Count {
-				dy -= span.Count
-			}
-		}
-	}
 	if rows := p.EditorRows; len(rows) > 0 {
 		dy = max(0, min(dy, len(rows)-1))
 		dr := rows[dy]
@@ -1645,12 +1643,16 @@ func (a *App) offsetAtPane(p *pane, x, y int) int {
 			left = 0
 		}
 		col := max(0, x-r.X-gutter+left)
+		if dr.Kind == editor.DisplayRowVirtualBlock {
+			rel := editor.DisplayOffsetAtCol("", dr, col, tabSize)
+			return v.Doc.Buffer.LineStart(dr.LogicalRow) + rel
+		}
 		line := v.Doc.Buffer.Line(dr.LogicalRow)
-		return v.Doc.Buffer.LineStart(dr.LogicalRow) + editor.DisplayOffsetAtCol(line, dr, col, a.cfg.TabSize)
+		return v.Doc.Buffer.LineStart(dr.LogicalRow) + editor.DisplayOffsetAtCol(line, dr, col, tabSize)
 	}
 	row := max(0, min(v.Top+dy, v.Doc.Buffer.LineCount()-1))
 	col := max(0, x-r.X-gutter+v.Left)
-	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, a.cfg.TabSize)
+	return v.Doc.Buffer.LineStart(row) + text.Offset(v.Doc.Buffer.Line(row), col, tabSize)
 }
 func (a *App) panelMouse(e *tcell.EventMouse, fresh bool, wheel int, previous tcell.ButtonMask) {
 	a.panelPaneMouse(a.activePanelPane(), e, fresh, wheel, previous)
@@ -1700,8 +1702,6 @@ func (a *App) reveal() {
 	}
 	v := a.view()
 	b := v.Doc.Buffer
-	r, c := b.Position(v.Head())
-	v.Folds.UnfoldContaining(r)
 	ed := a.activeEditorPane()
 	area := a.rects[a.active]
 	sbW := a.editorScrollbarWidth(a.active)
@@ -1711,16 +1711,28 @@ func (a *App) reveal() {
 	}
 	h := max(1, area.H)
 	w := max(4, area.W-a.gutter(v)-sbW)
-	if r < v.Top {
-		v.Top = r
+	tabSize := a.docTabSize(v.Doc)
+	dispCfg := editor.DisplayConfig{
+		WrapWidth: w,
+		TabSize:   tabSize,
+		Wrap:      a.cfg.WordWrap == "on",
+		Folds:     &v.Folds,
+		Inlays:    a.inlayProviderForDoc(v.Doc),
 	}
-	if r >= v.Top+h {
-		v.Top = r - h + 1
-	}
+	v.Top, v.TopSubRow = editor.RevealDisplayCursor(b, v.Head(), v.Top, v.TopSubRow, h, dispCfg)
 	if a.cfg.WordWrap == "on" {
 		v.Left = 0
 	} else {
-		column := text.Column(b.Line(r), c, a.cfg.TabSize)
+		r, c := b.Position(v.Head())
+		line := b.Line(r)
+		dr := editor.DisplayRow{
+			Kind:       editor.DisplayRowBuffer,
+			LogicalRow: r,
+			StartByte:  0,
+			EndByte:    len(line),
+			Inlays:     dispCfg.InlaysAt(r),
+		}
+		column := editor.VisualColForOffset(line, dr, c, tabSize)
 		if column < v.Left {
 			v.Left = column
 		}
@@ -1729,6 +1741,7 @@ func (a *App) reveal() {
 		}
 	}
 	v.Top = max(0, v.Top)
+	v.TopSubRow = max(0, v.TopSubRow)
 	v.Left = max(0, v.Left)
 }
 func (a *App) gutter(v *editor.View) int { return len(strconv.Itoa(v.Doc.Buffer.LineCount())) + 2 }

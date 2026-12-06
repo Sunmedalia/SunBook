@@ -548,3 +548,7 @@ func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal
 func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
 	return config.Doctor(cfg), nil
 }
+
+func (l *LocalBackend) NewWatcher() (Watcher, error) {
+	return NewLocalWatcher()
+}

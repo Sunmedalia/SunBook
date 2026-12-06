@@ -309,13 +309,27 @@ type Client struct {
 	root          string
 	settings      map[string]any
 	Capabilities  map[string]json.RawMessage
-	onDiagnostics func(Diagnostics)
-	onMessage     func(string)
-	incremental   bool
+	onDiagnostics  func(Diagnostics)
+	onMessage      func(string)
+	handlerMu      sync.RWMutex
+	onInlayRefresh func()
+	watchedFiles   map[string][]FileSystemWatcher
+	incremental    bool
 	synced        map[string]syncedBuffer
 	once          sync.Once
 	failure       sync.Once
 	writeTimeout  time.Duration
+}
+
+// SetInlayRefreshHandler registers a callback invoked when the language server
+// sends a workspace/inlayHint/refresh request.
+func (c *Client) SetInlayRefreshHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onInlayRefresh = fn
+	c.handlerMu.Unlock()
 }
 
 // RecentStderr returns up to the last 16 KiB of stderr written by a local LSP process.
@@ -419,11 +433,12 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	}
 	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
-		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}},
+		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
 			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
 			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint":       map[string]any{"dynamicRegistration": false},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -813,9 +828,21 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "workspace/workspaceFolders":
 		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
 	case "window/workDoneProgress/create":
-	case "client/registerCapability", "client/unregisterCapability":
-		// Gracefully acknowledge dynamic registration requests from servers such
-		// as jdtls even though dynamicRegistration is disabled in client capabilities.
+	case "workspace/inlayHint/refresh":
+		c.handlerMu.RLock()
+		fn := c.onInlayRefresh
+		c.handlerMu.RUnlock()
+		if fn != nil {
+			fn()
+		}
+	case "client/registerCapability":
+		if req.Params != nil {
+			c.registerCapability(*req.Params)
+		}
+	case "client/unregisterCapability":
+		if req.Params != nil {
+			c.unregisterCapability(*req.Params)
+		}
 	case "workspace/applyEdit":
 		result = map[string]any{"applied": false, "failureReason": "server initiated edits are not supported; use Rename or Format"}
 	default:

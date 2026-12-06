@@ -214,7 +214,7 @@ func (a *App) activeIndentScope(group int) indentScope {
 		return indentScope{col: -1}
 	}
 	row, _ := v.Doc.Buffer.Position(v.Head())
-	return a.renderCache().activeIndentScope(v.Doc.Buffer, row, a.indentTabSize())
+	return a.renderCache().activeIndentScope(v.Doc.Buffer, row, a.docTabSize(v.Doc))
 }
 
 func (a *App) activeIndentScopeForPane(p *pane, isActivePane, multiEditor bool) indentScope {
@@ -230,7 +230,7 @@ func (a *App) activeIndentScopeForPaneWithCache(rc *renderCache, p *pane, isActi
 		return indentScope{col: -1}
 	}
 	row, _ := v.Doc.Buffer.Position(v.Head())
-	return rc.activeIndentScope(v.Doc.Buffer, row, a.indentTabSize())
+	return rc.activeIndentScope(v.Doc.Buffer, row, a.docTabSize(v.Doc))
 }
 
 func (a *App) indentGuideStyle(cellStyle tcell.Style, active bool) tcell.Style {
@@ -247,11 +247,17 @@ func (a *App) indentGuideStyle(cellStyle tcell.Style, active bool) tcell.Style {
 }
 
 func (a *App) drawBlankIndentGuides(b *text.Buffer, row, y, rX, gutter, left, textRight, startCol int, lineStyle tcell.Style, scope indentScope) {
-	a.drawBlankIndentGuidesWithCache(a.renderCache(), b, row, y, rX, gutter, left, textRight, startCol, lineStyle, scope)
+	a.drawBlankIndentGuidesWithCacheTab(a.renderCache(), b, row, y, rX, gutter, left, textRight, startCol, a.indentTabSize(), lineStyle, scope)
 }
 
 func (a *App) drawBlankIndentGuidesWithCache(rc *renderCache, b *text.Buffer, row, y, rX, gutter, left, textRight, startCol int, lineStyle tcell.Style, scope indentScope) {
-	tabSize := a.indentTabSize()
+	a.drawBlankIndentGuidesWithCacheTab(rc, b, row, y, rX, gutter, left, textRight, startCol, a.indentTabSize(), lineStyle, scope)
+}
+
+func (a *App) drawBlankIndentGuidesWithCacheTab(rc *renderCache, b *text.Buffer, row, y, rX, gutter, left, textRight, startCol, tabSize int, lineStyle tcell.Style, scope indentScope) {
+	if tabSize <= 0 {
+		tabSize = a.indentTabSize()
+	}
 	eff := rc.effectiveLineIndent(b, row, tabSize)
 	if eff <= startCol {
 		return

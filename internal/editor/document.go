@@ -6,17 +6,33 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"sunbook/internal/text"
 )
 
+var nextViewID atomic.Uint64
+
 var ErrConflict = errors.New("file changed on disk; reload or explicitly overwrite")
+
+// DocSettings holds resolved per-document formatting preferences (e.g. from .editorconfig).
+type DocSettings struct {
+	TabSize                int
+	IndentSize             int
+	InsertSpaces           bool
+	TrimTrailingWhitespace bool
+	InsertFinalNewline     bool
+	MaxLineLength          int
+	FromEditorConfig       bool
+}
 
 type Document struct {
 	Buffer         *text.Buffer
 	Path           string
 	CRLF, BOM      bool
+	Settings       DocSettings
 	saved          string
 	diskHash       [32]byte
 	diskState      DiskState
@@ -129,19 +145,35 @@ func (d *Document) Save(force bool) error {
 	d.Exists = true
 	d.saveGeneration++
 	d.diskState = state
+	d.Buffer.BreakUndoGroup()
 	return nil
 }
 
 type View struct {
+	ID         uint64
 	Doc        *Document
 	Selections []text.Selection
 	Top, Left  int
+	TopSubRow  int
 	Preferred  int
 	Folds      FoldSet
 }
 
 func NewView(d *Document) *View {
-	return &View{Doc: d, Selections: []text.Selection{{}}, Preferred: -1}
+	id := nextViewID.Add(1)
+	v := &View{ID: id, Doc: d, Selections: []text.Selection{{}}, Preferred: -1}
+	if d != nil && d.Buffer != nil {
+		v.Folds.Bind(d.Buffer, id)
+	}
+	return v
+}
+
+// Close releases per-view buffer marks (such as fold anchors).
+func (v *View) Close() {
+	if v == nil {
+		return
+	}
+	v.Folds.Release()
 }
 func (v *View) Head() int {
 	if len(v.Selections) == 0 {
@@ -157,14 +189,29 @@ func (v *View) Set(p int, selecting bool) {
 		v.Selections[len(v.Selections)-1].Head = p
 	}
 	v.Preferred = -1
+	v.Doc.Buffer.BreakUndoGroup()
 }
 func (v *View) Insert(s string) bool {
 	return v.ReplaceRanges(v.Selections, s)
 }
 
+// InsertCoalesced inserts s and allows contiguous typing to coalesce into the
+// active undo step.
+func (v *View) InsertCoalesced(s string, now time.Time) bool {
+	return v.ReplaceRangesWith(v.Selections, s, text.ApplyOptions{
+		Coalesce: text.CoalesceInsert,
+		Now:      now,
+	})
+}
+
 // ReplaceRanges preserves the original selections for undo, even when a cut
 // or backspace has expanded the affected ranges beyond the original carets.
 func (v *View) ReplaceRanges(ranges []text.Selection, s string) bool {
+	return v.ReplaceRangesWith(ranges, s, text.ApplyOptions{})
+}
+
+// ReplaceRangesWith is like ReplaceRanges but applies opts for undo coalescing.
+func (v *View) ReplaceRangesWith(ranges []text.Selection, s string, opts text.ApplyOptions) bool {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	ranges = text.NormalizeSelections(ranges)
@@ -181,7 +228,7 @@ func (v *View) ReplaceRanges(ranges []text.Selection, s string) bool {
 		delta += len(s) - (hi - lo)
 	}
 	after = text.NormalizeSelections(after)
-	if v.Doc.Buffer.Apply(edits, v.Selections, after) {
+	if v.Doc.Buffer.ApplyWith(edits, v.Selections, after, opts) {
 		v.Selections = after
 		v.Preferred = -1
 		return true
@@ -189,10 +236,29 @@ func (v *View) ReplaceRanges(ranges []text.Selection, s string) bool {
 	return false
 }
 func (v *View) Delete(back, word bool) bool {
+	return v.deleteWith(back, word, text.ApplyOptions{})
+}
+
+// DeleteCoalesced deletes character/word ranges and coalesces single-grapheme
+// contiguous backspace/delete steps into one undo transaction.
+func (v *View) DeleteCoalesced(back, word bool, now time.Time) bool {
+	if word {
+		return v.deleteWith(back, true, text.ApplyOptions{})
+	}
+	kind := text.CoalesceDelete
+	if back {
+		kind = text.CoalesceBackspace
+	}
+	return v.deleteWith(back, false, text.ApplyOptions{Coalesce: kind, Now: now})
+}
+
+func (v *View) deleteWith(back, word bool, opts text.ApplyOptions) bool {
 	b := v.Doc.Buffer
 	ranges := append([]text.Selection(nil), v.Selections...)
 	for i, sel := range ranges {
 		if !sel.Empty() {
+			// Deleting an active selection should not coalesce with plain char deletes.
+			opts.Coalesce = text.CoalesceNone
 			continue
 		}
 		p := sel.Head
@@ -209,6 +275,7 @@ func (v *View) Delete(back, word bool) bool {
 				pairs := map[byte]byte{'(': ')', '[': ']', '{': '}', 34: 34, 39: 39}
 				if close, ok := pairs[b.ByteAt(q)]; ok && b.ByteAt(p) == close {
 					ranges[i] = text.Selection{Anchor: q, Head: p + 1}
+					opts.Coalesce = text.CoalesceNone
 					continue
 				}
 			}
@@ -217,7 +284,7 @@ func (v *View) Delete(back, word bool) bool {
 		}
 		ranges[i] = text.Selection{Anchor: p, Head: q}
 	}
-	return v.ReplaceRanges(ranges, "")
+	return v.ReplaceRangesWith(ranges, "", opts)
 }
 func (v *View) Move(dx, dy int, selecting, word bool, tab int) {
 	b := v.Doc.Buffer
@@ -281,6 +348,7 @@ func (v *View) Move(dx, dy int, selecting, word bool, tab int) {
 	if dy == 0 {
 		v.Preferred = -1
 	}
+	v.Doc.Buffer.BreakUndoGroup()
 }
 func (v *View) Undo(redo bool) bool {
 	var s []text.Selection
@@ -322,6 +390,7 @@ func (v *View) SelectNext() bool {
 		}
 	}
 	v.Selections = append(v.Selections, text.Selection{Anchor: at, Head: at + len(needle)})
+	v.Doc.Buffer.BreakUndoGroup()
 	return true
 }
 func (v *View) SelectedText() string {
@@ -342,12 +411,34 @@ func (v *View) SelectedText() string {
 	return strings.Join(parts, "\n")
 }
 
+// MoveDisplay moves selections vertically through display rows when soft-wrap
+// or inline virtual text is active, preserving preferred visual column.
+func (v *View) MoveDisplay(dy int, selecting bool, cfg DisplayConfig) {
+	b := v.Doc.Buffer
+	for i, sel := range v.Selections {
+		goal := v.Preferred
+		p, newGoal := MoveDisplayVertical(b, sel.Head, dy, goal, cfg)
+		if len(v.Selections) == 1 {
+			v.Preferred = newGoal
+		}
+		if selecting {
+			v.Selections[i].Head = p
+		} else {
+			v.Selections[i] = text.Selection{Anchor: p, Head: p}
+		}
+	}
+	v.Doc.Buffer.BreakUndoGroup()
+}
+
 // Clamp snaps a view's selections to grapheme boundaries after an edit.
 func (v *View) Clamp() {
 	b := v.Doc.Buffer
 	for i, s := range v.Selections {
 		v.Selections[i] = text.Selection{Anchor: b.Snap(s.Anchor), Head: b.Snap(s.Head)}
 	}
-	v.Folds.Clamp(b.LineCount())
+	v.Folds.Sync(b)
 	v.Top = max(0, min(v.Top, v.Doc.Buffer.LineCount()-1))
+	if v.TopSubRow < 0 {
+		v.TopSubRow = 0
+	}
 }

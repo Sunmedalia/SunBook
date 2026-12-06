@@ -59,3 +59,137 @@ func TestFoldSetVisibilityAndBuildVisibleRows(t *testing.T) {
 		t.Fatalf("IndentFoldRange(0) = %+v, ok=%v", fr, ok)
 	}
 }
+
+func TestFoldRemapTracksEditsAndUndoViaMarkSet(t *testing.T) {
+	d := New()
+	d.Buffer = text.New("header\nfunc a() {\n\tx := 1\n\ty := 2\n}\nfunc b() {}\n")
+	v := NewView(d)
+	defer v.Close()
+
+	if !v.Folds.Fold(1, 4) {
+		t.Fatal("Fold(1, 4) failed")
+	}
+
+	// Insert 2 lines right before line 1 ("func a() {"): fold must shift to [3, 6].
+	p := d.Buffer.LineStart(1)
+	d.Buffer.Apply([]text.Edit{{Start: p, End: p, Text: "// c1\n// c2\n"}}, nil, nil)
+	v.Clamp()
+	if len(v.Folds.Folds) != 1 || v.Folds.Folds[0] != (FoldRegion{StartLine: 3, EndLine: 6}) {
+		t.Fatalf("after insert before fold header: %+v", v.Folds.Folds)
+	}
+
+	// Append a line right after closing "}" (line 6): fold must NOT swallow line 7.
+	end6 := d.Buffer.LineEnd(6)
+	d.Buffer.Apply([]text.Edit{{Start: end6, End: end6, Text: "\n// after"}}, nil, nil)
+	v.Clamp()
+	if len(v.Folds.Folds) != 1 || v.Folds.Folds[0] != (FoldRegion{StartLine: 3, EndLine: 6}) {
+		t.Fatalf("after insert after fold end: %+v", v.Folds.Folds)
+	}
+
+	// Undo both edits: fold must return cleanly to [1, 4].
+	d.Buffer.Undo()
+	d.Buffer.Undo()
+	v.Clamp()
+	if len(v.Folds.Folds) != 1 || v.Folds.Folds[0] != (FoldRegion{StartLine: 1, EndLine: 4}) {
+		t.Fatalf("after undo: %+v", v.Folds.Folds)
+	}
+
+	// Delete the folded block completely: fold must be dropped.
+	d.Buffer.Apply([]text.Edit{{Start: d.Buffer.LineStart(1), End: d.Buffer.LineEnd(4), Text: ""}}, nil, nil)
+	v.Clamp()
+	if len(v.Folds.Folds) != 0 {
+		t.Fatalf("expected deleted fold to drop, got %+v", v.Folds.Folds)
+	}
+}
+
+func TestSoftWrapSubRowScrollRevealAndMove(t *testing.T) {
+	// Single line of 50 ASCII chars wrapped at width 10 -> 5 visual sub-rows (0..4)
+	// in a viewport of height 3.
+	b := text.New("0123456789abcdefghijABCDEFGHIJklmnopqrstKLMNOPQRST\nnext")
+	cfg := DisplayConfig{WrapWidth: 10, TabSize: 4, Wrap: true}
+
+	// Scroll down 3 display rows into the middle of line 0.
+	top, sub := ScrollByDisplayRows(b, 0, 0, 3, cfg)
+	if top != 0 || sub != 3 {
+		t.Fatalf("ScrollByDisplayRows(+3) = (%d, %d), want (0, 3)", top, sub)
+	}
+	rows := BuildVisibleRowsInto(nil, ViewportRequest{
+		Buffer:     b,
+		TopLogical: top,
+		TopSubRow:  sub,
+		Height:     3,
+		Config:     cfg,
+	})
+	if len(rows) != 3 || rows[0].LogicalRow != 0 || rows[0].SubRow != 3 || rows[1].SubRow != 4 || rows[2].LogicalRow != 1 {
+		t.Fatalf("unexpected sub-row viewport: %+v", rows)
+	}
+
+	// Reveal cursor at byte 45 (sub-row 4) when viewport is at (0, 0) height 3 -> must advance to (0, 2).
+	rt, rs := RevealDisplayCursor(b, 45, 0, 0, 3, cfg)
+	if rt != 0 || rs != 2 {
+		t.Fatalf("RevealDisplayCursor(45) = (%d, %d), want (0, 2)", rt, rs)
+	}
+	// Move visual down from byte 2 (sub-row 0, col 2) -> lands on sub-row 1, col 2 (byte 12).
+	pos, goal := MoveDisplayVertical(b, 2, 1, -1, cfg)
+	if pos != 12 || goal != 2 {
+		t.Fatalf("MoveDisplayVertical(+1) = (%d, %d), want (12, 2)", pos, goal)
+	}
+	// Move visual up from (0, 1) -> back to byte 2.
+	pos2, _ := MoveDisplayVertical(b, pos, -1, goal, cfg)
+	if pos2 != 2 {
+		t.Fatalf("MoveDisplayVertical(-1) = %d, want 2", pos2)
+	}
+}
+
+func TestDisplayMapInlaysAndMultiLineGhostCoordinateMapping(t *testing.T) {
+	b := text.New("foo(42)\nbar")
+	inlays := []InlineVirtual{
+		{ByteOffset: 4, Text: "x:", Kind: InlineVirtualInlayHint, HintKind: 2, PaddingRight: true},
+	}
+	cfg := DisplayConfig{
+		WrapWidth: 80,
+		TabSize:   4,
+		Wrap:      false,
+		Inlays: func(row int) []InlineVirtual {
+			if row == 0 {
+				return inlays
+			}
+			return nil
+		},
+	}
+	rows := BuildVisibleRowsInto(nil, ViewportRequest{
+		Buffer: b,
+		Height: 5,
+		Config: cfg,
+	})
+	if len(rows) != 2 || len(rows[0].Inlays) != 1 {
+		t.Fatalf("unexpected rows with inlay: %+v", rows)
+	}
+	line := b.Line(0)
+	// Byte 4 ('4') sits right after "foo(" (4 cols) + "x: " (3 cols) = col 7.
+	if col := VisualColForOffset(line, rows[0], 4, 4); col != 7 {
+		t.Fatalf("VisualColForOffset(4) = %d, want 7", col)
+	}
+	// Clicking inside the inlay (cols 4, 5, 6) snaps to byte 4; clicking col 7 ('4') -> byte 4; col 8 ('2') -> byte 5.
+	if off := DisplayOffsetAtCol(line, rows[0], 5, 4); off != 4 {
+		t.Fatalf("DisplayOffsetAtCol(inlay col 5) = %d, want 4", off)
+	}
+	if off := DisplayOffsetAtCol(line, rows[0], 8, 4); off != 5 {
+		t.Fatalf("DisplayOffsetAtCol(col 8) = %d, want 5", off)
+	}
+
+	// Multi-line ghost text expands into DisplayRowVirtualBlock rows cleanly.
+	gRows := BuildVisibleRowsInto(nil, ViewportRequest{
+		Buffer: b,
+		Height: 5,
+		Config: DisplayConfig{WrapWidth: 80, TabSize: 4},
+		Ghost:  &GhostBlockSpec{Row: 0, ByteInRow: 4, Lines: []string{"1,", "  2", "  3"}},
+	})
+	if len(gRows) != 4 || !gRows[0].GhostSplit || gRows[1].Kind != DisplayRowVirtualBlock || gRows[2].Kind != DisplayRowVirtualBlock || gRows[2].BlockTail != "42)" || gRows[3].LogicalRow != 1 {
+		t.Fatalf("unexpected multi-line ghost DisplayRows: %+v", gRows)
+	}
+	// Clicking on last virtual block row in the tail ("42)" after "  3" width 3) maps into the tail offset.
+	if off := DisplayOffsetAtCol(line, gRows[2], 4, 4); off != 5 {
+		t.Fatalf("DisplayOffsetAtCol on ghost tail = %d, want 5", off)
+	}
+}

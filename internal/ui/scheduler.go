@@ -16,6 +16,8 @@ func (a *App) nextWake(now time.Time) time.Time {
 	}
 	add(a.nextDisk)
 	add(a.nextPluginScan)
+	add(a.watchGitDue)
+	add(a.watchTreeDue)
 	for d, t := range a.maintenanceDue {
 		if !a.maintenanceRunning[d.Buffer] {
 			add(t)
@@ -28,6 +30,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	add(a.completionDue)
 	add(a.nextCompletionResolveWake())
 	add(a.nextInlineCompletionWake())
+	add(a.nextInlayHintsWake(now))
 	if a.message != "" {
 		add(a.messageUntil)
 	}
@@ -70,14 +73,31 @@ func (a *App) runScheduled(now time.Time) {
 		a.nextPluginScan = now.Add(30 * time.Second)
 		a.refreshPlugins()
 	}
+	if !a.watchGitDue.IsZero() && !now.Before(a.watchGitDue) {
+		a.watchGitDue = zeroTime
+		a.refreshGit()
+	}
+	if !a.watchTreeDue.IsZero() && !now.Before(a.watchTreeDue) {
+		a.watchTreeDue = zeroTime
+		a.scanTree()
+	}
 	if !a.nextDisk.IsZero() && !now.Before(a.nextDisk) {
+		healthyWatch := a.watcherActiveHealthy()
 		if a.isDetached() {
-			a.nextDisk = now.Add(15 * time.Second)
-			a.syncMouseCaptureFromDisk(false, false)
+			if healthyWatch {
+				a.nextDisk = now.Add(watcherDetachedPollDelay)
+			} else {
+				a.nextDisk = now.Add(15 * time.Second)
+			}
+			a.reloadConfigFromDisk(false, false)
 			a.pollFiles(false)
 		} else {
-			a.nextDisk = now.Add(2 * time.Second)
-			a.syncMouseCaptureFromDisk(false, true)
+			if healthyWatch {
+				a.nextDisk = now.Add(watcherDiskPollInterval)
+			} else {
+				a.nextDisk = now.Add(2 * time.Second)
+			}
+			a.reloadConfigFromDisk(false, true)
 			a.requestTerminalColors()
 			a.refreshTerminalTheme()
 			a.pollFiles(false)
@@ -101,6 +121,7 @@ func (a *App) runScheduled(now time.Time) {
 	}
 	a.runScheduledCompletionResolve(now)
 	a.runScheduledInlineCompletion(now)
+	a.runScheduledInlayHints(now)
 	if a.message != "" && !now.Before(a.messageUntil) {
 		a.message = ""
 		a.invalidate()

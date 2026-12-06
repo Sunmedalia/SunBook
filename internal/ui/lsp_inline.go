@@ -51,26 +51,27 @@ func (a *App) toggleInlineDiagnostics() {
 	}
 }
 
-// highestForRow returns the highest-severity diagnostic touching logical row.
+// highestForRow returns the highest-severity diagnostic touching logical row,
+// using the live MarkSet-shifted spans so inline diagnostics move smoothly with edits.
 func (c *diagnosticCache) highestForRow(row int) (lsp.Diagnostic, bool) {
-	if c == nil || len(c.source) == 0 {
+	if c == nil || len(c.spans) == 0 {
 		return lsp.Diagnostic{}, false
 	}
 	var best lsp.Diagnostic
 	bestSev := 0
 	bestStarts := false
 	found := false
-	for _, d := range c.source {
-		if d.Range.Start.Line > row || row > d.Range.End.Line {
+	for _, sp := range c.spans {
+		if sp.first > row || row > sp.last {
 			continue
 		}
-		if strings.TrimSpace(d.Message) == "" {
+		if strings.TrimSpace(sp.diag.Message) == "" {
 			continue
 		}
-		sev := normalizeSeverity(d.Severity)
-		starts := d.Range.Start.Line == row
+		sev := sp.severity
+		starts := sp.first == row
 		if !found || sev < bestSev || (sev == bestSev && starts && !bestStarts) {
-			best = d
+			best = sp.diag
 			bestSev = sev
 			bestStarts = starts
 			found = true
@@ -187,6 +188,7 @@ func (a *App) editorCursorScreenPos() (int, int, bool) {
 	row, colByte := b.Position(v.Head())
 	var cx, cy int
 	found := false
+	tabSize := a.docTabSize(v.Doc)
 	if len(rows) > 0 {
 		left := v.Left
 		if a.cfg.WordWrap == "on" {
@@ -194,14 +196,13 @@ func (a *App) editorCursorScreenPos() (int, int, bool) {
 		}
 		line := b.Line(row)
 		for dy, dr := range rows {
-			if dr.LogicalRow != row {
+			if dr.Kind != editor.DisplayRowBuffer || dr.LogicalRow != row {
 				continue
 			}
-			hasNextCont := dy+1 < len(rows) && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
+			hasNextCont := dy+1 < len(rows) && rows[dy+1].Kind == editor.DisplayRowBuffer && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
 			inSeg := colByte >= dr.StartByte && (colByte < dr.EndByte || (!hasNextCont && colByte <= dr.EndByte))
 			if inSeg {
-				seg := line[dr.StartByte:dr.EndByte]
-				relCol := text.Column(seg, colByte-dr.StartByte, a.cfg.TabSize)
+				relCol := editor.VisualColForOffset(line, dr, colByte, tabSize)
 				cx = r.X + gutter + relCol - left
 				cy = r.Y + dy
 				found = true
@@ -210,7 +211,7 @@ func (a *App) editorCursorScreenPos() (int, int, bool) {
 		}
 	}
 	if !found {
-		cx = r.X + gutter + text.Column(b.Line(row), colByte, a.cfg.TabSize) - v.Left
+		cx = r.X + gutter + text.Column(b.Line(row), colByte, tabSize) - v.Left
 		cy = r.Y + row - v.Top
 	}
 	if cy < r.Y || cy >= r.Y+r.H {
