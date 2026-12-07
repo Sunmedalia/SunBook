@@ -50,6 +50,8 @@ type copyEditorDragState struct {
 	AnchorLo  int
 	AnchorHi  int
 	AnchorRow int
+	LastX     int
+	LastY     int
 }
 
 type surfacePos struct {
@@ -88,6 +90,8 @@ type surfaceDragState struct {
 	AnchorRow  int
 	AnchorLo   int
 	AnchorHi   int
+	LastX      int
+	LastY      int
 }
 
 func (s surfaceSelection) ordered() (surfacePos, surfacePos) {
@@ -575,12 +579,18 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 		AnchorLo:  anchorLo,
 		AnchorHi:  anchorHi,
 		AnchorRow: anchorRow,
+		LastX:     x,
+		LastY:     y,
 	}
 	a.copyOwner = copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc}
 	return true
 }
 
 func (a *App) dragCopyEditor(x, y int) {
+	a.dragCopyEditorAt(x, y, true)
+}
+
+func (a *App) dragCopyEditorAt(x, y int, allowScroll bool) {
 	d := a.copyEditorDrag
 	p := a.findPane(d.PaneID)
 	if p == nil || p.Kind != paneEditor || p.Hidden || p.Collapsed || p.ActiveDoc != d.Doc {
@@ -596,13 +606,16 @@ func (a *App) dragCopyEditor(x, y int) {
 	if cr.W <= 0 || cr.H <= 0 {
 		return
 	}
+	a.copyEditorDrag.LastX, a.copyEditorDrag.LastY = x, y
 	a.setActivePane(p)
-	if y < cr.Y {
-		cfg := a.displayConfigForPane(p, v)
-		v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, -1, cfg)
-	} else if y >= cr.Y+cr.H {
-		cfg := a.displayConfigForPane(p, v)
-		v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, 1, cfg)
+	if allowScroll {
+		if y < cr.Y {
+			cfg := a.displayConfigForPane(p, v)
+			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, -1, cfg)
+		} else if y >= cr.Y+cr.H {
+			cfg := a.displayConfigForPane(p, v)
+			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, 1, cfg)
+		}
 	}
 	b := v.Doc.Buffer
 	pos := a.offsetAtPaneClamped(p, cr, x, y)
@@ -671,81 +684,106 @@ func (a *App) finishCopyTerminalDrag(tab *terminalTab) {
 
 // Unified read-only surface selection engine (Markdown/Plugin Preview, Git Diff, Problems).
 
-type surfaceGrapheme struct {
-	text      string
-	startCol  int
-	endCol    int
-	firstRune rune
+func surfaceGraphemeClass(r rune) (uint8, rune) {
+	if isTermWordRune(r) {
+		return 1, 0
+	}
+	if unicode.IsSpace(r) {
+		return 2, 0
+	}
+	return 3, r
 }
 
-func scanSurfaceLine(line string, tabSize int) ([]surfaceGrapheme, int) {
+// surfaceWordBounds finds the contiguous word/whitespace/punctuation run containing
+// targetCol in a single zero-allocation pass, stopping as soon as the matched run ends
+// or leaves the visible viewport [left, left+width). Unrendered graphemes clipped at
+// the left or right viewport edge break runs so highlight and copied text always match.
+func surfaceWordBounds(line string, tabSize, left, width, targetCol int) (int, int, bool) {
+	if line == "" || targetCol < 0 {
+		return 0, 0, false
+	}
+	if left < 0 {
+		left = 0
+	}
+	if width > 0 && (targetCol < left || targetCol >= left+width) {
+		return 0, 0, false
+	}
 	if tabSize <= 0 {
 		tabSize = 4
 	}
-	if line == "" {
-		return nil, 0
-	}
-	var out []surfaceGrapheme
-	col := 0
-	g := uniseg.NewGraphemes(line)
-	for g.Next() {
-		str := g.Str()
-		gw := max(1, g.Width())
+	var (
+		col     int
+		state   = -1
+		rest    = line
+		hasRun  bool
+		runKind uint8
+		runRune rune
+		runLo   int
+		runHi   int
+		found   bool
+	)
+	for len(rest) > 0 {
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
 		if str == "\t" {
 			gw = tabSize - col%tabSize
+		}
+		endCol := col + gw - 1
+		if width > 0 && col-left >= width {
+			break
+		}
+		visible := endCol >= left
+		if visible && str != "\t" {
+			if (left > 0 && col < left) || (width > 0 && col-left+gw > width) {
+				visible = false
+			}
+		}
+		if !visible {
+			if found {
+				break
+			}
+			hasRun = false
+			if width > 0 && col-left+gw > width {
+				break
+			}
+			col += gw
+			continue
+		}
+
+		visLo := max(col, left)
+		visHi := endCol
+		if width > 0 && visHi >= left+width {
+			visHi = left + width - 1
 		}
 		first := ' '
 		for _, r := range str {
 			first = r
 			break
 		}
-		out = append(out, surfaceGrapheme{
-			text:      str,
-			startCol:  col,
-			endCol:    col + gw - 1,
-			firstRune: first,
-		})
+		kind, ch := surfaceGraphemeClass(first)
+		if hasRun && kind == runKind && ch == runRune {
+			runHi = visHi
+		} else {
+			if found {
+				break
+			}
+			hasRun = true
+			runKind = kind
+			runRune = ch
+			runLo = visLo
+			runHi = visHi
+		}
+		if targetCol >= visLo && targetCol <= visHi {
+			found = true
+		}
 		col += gw
 	}
-	return out, col
-}
-
-func surfaceWordBounds(line string, tabSize, targetCol int) (int, int, bool) {
-	gs, total := scanSurfaceLine(line, tabSize)
-	if len(gs) == 0 || total == 0 || targetCol < 0 || targetCol >= total {
+	if !found {
 		return 0, 0, false
 	}
-	idx := -1
-	for i, g := range gs {
-		if targetCol >= g.startCol && targetCol <= g.endCol {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return 0, 0, false
-	}
-	target := gs[idx].firstRune
-	wantWord := isTermWordRune(target)
-	wantSpace := unicode.IsSpace(target)
-	matches := func(r rune) bool {
-		if wantWord {
-			return isTermWordRune(r)
-		}
-		if wantSpace {
-			return unicode.IsSpace(r)
-		}
-		return r == target
-	}
-	lo := idx
-	for lo > 0 && matches(gs[lo-1].firstRune) {
-		lo--
-	}
-	hi := idx
-	for hi+1 < len(gs) && matches(gs[hi+1].firstRune) {
-		hi++
-	}
-	return gs[lo].startCol, gs[hi].endCol, true
+	return runLo, runHi, true
 }
 
 func extractSurfaceLineRange(line string, tabSize, c0, c1 int) string {
@@ -757,10 +795,13 @@ func extractSurfaceLineRange(line string, tabSize, c0, c1 int) string {
 	}
 	var b strings.Builder
 	col := 0
-	g := uniseg.NewGraphemes(line)
-	for g.Next() {
-		str := g.Str()
-		gw := max(1, g.Width())
+	state := -1
+	rest := line
+	for len(rest) > 0 {
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
 		if str == "\t" {
 			gw = tabSize - col%tabSize
 		}
@@ -1055,10 +1096,13 @@ func surfaceHitColForScreenX(line string, tabSize, left, dx, width int) (int, bo
 		tabSize = 4
 	}
 	col := 0
-	g := uniseg.NewGraphemes(line)
-	for g.Next() {
-		str := g.Str()
-		gw := max(1, g.Width())
+	state := -1
+	rest := line
+	for len(rest) > 0 {
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
 		if str == "\t" {
 			gw = tabSize - col%tabSize
 		}
@@ -1095,10 +1139,13 @@ func surfaceLineHasVisibleContent(line string, tabSize, left, width int) bool {
 		tabSize = 4
 	}
 	col := 0
-	g := uniseg.NewGraphemes(line)
-	for g.Next() {
-		str := g.Str()
-		gw := max(1, g.Width())
+	state := -1
+	rest := line
+	for len(rest) > 0 {
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
 		if str == "\t" {
 			gw = tabSize - col%tabSize
 		}
@@ -1173,7 +1220,7 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 	switch a.clickCount {
 	case 2:
 		if !skip && hit && line != "" {
-			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, col); ok {
+			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, info.left, info.contentRect.W, col); ok {
 				sel.Active = true
 				sel.Anchor = surfacePos{Row: row, Col: lo}
 				sel.Head = surfacePos{Row: row, Col: hi}
@@ -1226,11 +1273,17 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		AnchorRow:  row,
 		AnchorLo:   anchorLo,
 		AnchorHi:   anchorHi,
+		LastX:      x,
+		LastY:      y,
 	}
 	return true
 }
 
 func (a *App) dragSurfaceSelection(x, y int) {
+	a.dragSurfaceSelectionAt(x, y, true)
+}
+
+func (a *App) dragSurfaceSelectionAt(x, y int, allowScroll bool) {
 	d := a.copySurfaceDrag
 	info, ok := a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
 	if !ok || info.lineCount == 0 {
@@ -1238,21 +1291,24 @@ func (a *App) dragSurfaceSelection(x, y int) {
 		a.copySurfaceDrag = surfaceDragState{}
 		return
 	}
+	a.copySurfaceDrag.LastX, a.copySurfaceDrag.LastY = x, y
 	cr := info.contentRect
-	if y < cr.Y {
-		info.scrollBy(-1)
-		info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
-		if !ok {
-			return
+	if allowScroll {
+		if y < cr.Y {
+			info.scrollBy(-1)
+			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
+			if !ok {
+				return
+			}
+			cr = info.contentRect
+		} else if y >= cr.Y+cr.H {
+			info.scrollBy(1)
+			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
+			if !ok {
+				return
+			}
+			cr = info.contentRect
 		}
-		cr = info.contentRect
-	} else if y >= cr.Y+cr.H {
-		info.scrollBy(1)
-		info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
-		if !ok {
-			return
-		}
-		cr = info.contentRect
 	}
 
 	cx := max(cr.X, min(x, cr.X+cr.W-1))
@@ -1266,7 +1322,7 @@ func (a *App) dragSurfaceSelection(x, y int) {
 	case 1:
 		wlo, whi := col, col
 		if hit {
-			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, col); ok {
+			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, info.left, cr.W, col); ok {
 				wlo, whi = lo, hi
 			}
 		}
@@ -1275,7 +1331,11 @@ func (a *App) dragSurfaceSelection(x, y int) {
 			sel.Head = surfacePos{Row: row, Col: wlo}
 		} else {
 			sel.Anchor = surfacePos{Row: d.AnchorRow, Col: d.AnchorLo}
-			sel.Head = surfacePos{Row: row, Col: whi}
+			headCol := whi
+			if row == d.AnchorRow && headCol < d.AnchorHi {
+				headCol = d.AnchorHi
+			}
+			sel.Head = surfacePos{Row: row, Col: headCol}
 		}
 		sel.Active = true
 	case 2:

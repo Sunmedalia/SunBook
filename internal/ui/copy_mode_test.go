@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -1623,7 +1625,8 @@ func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
 			t.Fatalf("double-click on right-clipped blank cell selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
 		}
 
-		// Double-click an actually rendered character (dx=1): must still select normally.
+		// Double-click an actually rendered character (dx=1): must select only the visible
+		// portion (excluding the unrendered right-clipped '中') so highlight and copy match.
 		a.clipboard.SetInternal("")
 		a.message = ""
 		a.clickTime = time.Time{}
@@ -1631,7 +1634,7 @@ func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
 			a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
 			a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
 		}
-		waitClipboard(t, a, line)
+		waitClipboard(t, a, strings.Repeat("a", cr.W-1))
 	})
 }
 
@@ -1864,4 +1867,234 @@ func TestCopyModeTripleClickOffscreenRowCopiesNothingButVisibleRowCopiesFullLine
 		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y+2, tcell.ButtonNone, tcell.ModNone))
 	}
 	waitClipboard(t, a, "1234567中ab")
+}
+
+func TestCopyModeReleaseCoordinatesIncludedInAutoCopy(t *testing.T) {
+	t.Run("EditorRawSGRMouseReleaseExtendsSelection", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		raw := &legacyAltPipeTTY{r: pr, w: pw}
+		inputTTY := terminal.NewInputTty(raw, "xterm-256color")
+		colorTTY := terminal.NewColorTty(inputTTY)
+		scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scr.Init(); err != nil {
+			t.Fatal(err)
+		}
+		scr.EnableMouse(tcell.MouseButtonEvents, tcell.MouseDragEvents)
+		defer scr.Fini()
+
+		readMouse := func(seq string) *tcell.EventMouse {
+			t.Helper()
+			go func() { _, _ = pw.Write([]byte(seq)) }()
+			deadline := time.After(time.Second)
+			for {
+				select {
+				case ev := <-scr.EventQ():
+					if me, ok := ev.(*tcell.EventMouse); ok {
+						return me
+					}
+				case <-deadline:
+					t.Fatalf("timed out reading SGR mouse event for %q", seq)
+				}
+			}
+		}
+
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.view().Doc.Buffer = text.New("abcdef\n")
+		a.view().Set(0, false)
+		a.draw()
+		a.key(altM())
+		cr := a.editorContentRect(a.activeEditorPane())
+
+		// Press at col 0, move to col 2, release at col 5 (1-based SGR coordinates).
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		row1 := cr.Y + 1
+		a.mouse(readMouse(fmt.Sprintf("\x1b[<0;%d;%dM", cr.X+1, row1)))
+		a.mouse(readMouse(fmt.Sprintf("\x1b[<32;%d;%dM", cr.X+3, row1)))
+		a.mouse(readMouse(fmt.Sprintf("\x1b[<0;%d;%dm", cr.X+6, row1)))
+		waitClipboard(t, a, "abcde")
+
+		// Ordinary single click (press and release at the same col 2) must not select or copy.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(readMouse(fmt.Sprintf("\x1b[<0;%d;%dM", cr.X+3, row1)))
+		a.mouse(readMouse(fmt.Sprintf("\x1b[<0;%d;%dm", cr.X+3, row1)))
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+		if editorHasNonEmptySelection(a.view()) || a.clipboard.Text != "" {
+			t.Fatalf("single click created selection or copied: hasSel=%v clip=%q", editorHasNonEmptySelection(a.view()), a.clipboard.Text)
+		}
+	})
+
+	t.Run("TerminalAndSurfaceReleaseExtendsSelection", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.Shell = "/bin/sh"
+		a.showTerminal()
+		a.draw()
+		tab := a.terminalActive
+		_ = attachRecordingBackend(t, a, tab)
+		a.feedTerminalTab(tab, []byte("\x1b[2J\x1b[Habcdef\r\n"))
+		a.draw()
+		a.key(altM())
+		tcr := a.terminalContentRect(a.activePanelPane())
+
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(tcr.X, tcr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(tcr.X+2, tcr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(tcr.X+5, tcr.Y, tcell.ButtonNone, tcell.ModNone))
+		waitClipboard(t, a, "abcdef")
+
+		doc := a.view().Doc
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "ReleaseSurface",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "abcdef\n"},
+			},
+		})
+		a.togglePluginSplitMode()
+		a.draw()
+		scr := a.previewContentRect(a.pluginPreview())
+
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(scr.X, scr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(scr.X+2, scr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(scr.X+5, scr.Y, tcell.ButtonNone, tcell.ModNone))
+		waitClipboard(t, a, "abcdef")
+	})
+}
+
+func TestCopyModeHorizontalClippedWordSelectionMatchesHighlight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"CJK", "1234567中ab"},
+		{"Emoji", "1234567😀ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := testApp(t)
+			a.cfg.FilePath = ""
+			doc := a.view().Doc
+			a.openPluginSplit(&pluginOutcome{
+				doc:     doc,
+				buffer:  doc.Buffer,
+				version: doc.Buffer.Version,
+				result: plugin.Result{
+					Title:   "ClippedWord",
+					Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: tc.line + "\n"},
+				},
+			})
+			a.togglePluginSplitMode() // Source view
+			a.focus = "markdown"
+			a.draw()
+
+			a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+			p := a.pluginPreview()
+			if p.Left != 8 {
+				t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
+			}
+			a.draw()
+			cr := a.previewContentRect(p)
+
+			a.key(altM())
+			a.clipboard.SetInternal("")
+			a.message = ""
+			a.clickTime = time.Time{}
+			// Double-click visible 'a' at dx=1: both highlight and copied text must be "ab",
+			// excluding the clipped unrendered wide char and off-screen prefix.
+			for range 2 {
+				a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+				a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+			}
+			waitClipboard(t, a, "ab")
+			if a.copySel.Anchor.Col != 9 || a.copySel.Head.Col != 10 {
+				t.Fatalf("word selection bounds = [%d..%d], want [9..10]", a.copySel.Anchor.Col, a.copySel.Head.Col)
+			}
+			a.draw()
+			_, st0, _ := a.screen.Get(cr.X, cr.Y)
+			_, st1, _ := a.screen.Get(cr.X+1, cr.Y)
+			_, st2, _ := a.screen.Get(cr.X+2, cr.Y)
+			if st0.GetBackground() == a.colors.selection || st1.GetBackground() != a.colors.selection || st2.GetBackground() != a.colors.selection {
+				t.Fatalf("clipped word highlight mismatch: bg=[%v, %v, %v] want [!=sel, sel, sel]", st0.GetBackground(), st1.GetBackground(), st2.GetBackground())
+			}
+		})
+	}
+}
+
+func TestCopyModeLongLineSurfaceWordBoundsZeroAlloc(t *testing.T) {
+	bigLine := "abcd efgh " + strings.Repeat("z", 512*1024)
+	allocs := testing.AllocsPerRun(200, func() {
+		lo, hi, ok := surfaceWordBounds(bigLine, 4, 0, 80, 1)
+		if !ok || lo != 0 || hi != 3 {
+			t.Fatalf("surfaceWordBounds = (%d, %d, %v), want (0, 3, true)", lo, hi, ok)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("surfaceWordBounds on 512 KiB line allocated %.1f allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkSurfaceWordBounds512KiBLine(b *testing.B) {
+	bigLine := "abcd efgh " + strings.Repeat("z", 512*1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		lo, hi, ok := surfaceWordBounds(bigLine, 4, 0, 80, 1)
+		if !ok || lo != 0 || hi != 3 {
+			b.Fatalf("unexpected word bounds: (%d, %d, %v)", lo, hi, ok)
+		}
+	}
+}
+
+func BenchmarkSurfaceWordDrag512KiBLine(b *testing.B) {
+	bigLine := "abcd efgh " + strings.Repeat("z", 512*1024)
+	a, _ := testApp(b)
+	a.cfg.FilePath = ""
+	doc := a.view().Doc
+	a.openPluginSplit(&pluginOutcome{
+		doc:     doc,
+		buffer:  doc.Buffer,
+		version: doc.Buffer.Version,
+		result: plugin.Result{
+			Title:   "LongLineBench",
+			Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: bigLine + "\n"},
+		},
+	})
+	a.togglePluginSplitMode()
+	a.draw()
+	a.key(altM())
+	cr := a.previewContentRect(a.pluginPreview())
+
+	// Double-click "abcd" and keep button held so dragSurfaceSelection runs in Mode 1 (word drag).
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "surfaceSelect" || a.copySel.Mode != 1 {
+		b.Fatalf("expected active word drag: drag=%q mode=%d", a.drag, a.copySel.Mode)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		a.dragSurfaceSelection(cr.X+6, cr.Y)
+		a.dragSurfaceSelection(cr.X+1, cr.Y)
+	}
+	b.StopTimer()
+	if !a.copySel.Active || a.copySel.Anchor.Col != 0 || a.copySel.Head.Col != 3 {
+		b.Fatalf("unexpected final word drag selection: %+v", a.copySel)
+	}
 }

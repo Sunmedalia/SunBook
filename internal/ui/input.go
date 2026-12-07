@@ -1321,6 +1321,20 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	if !press {
 		endedDrag := a.drag
+		switch endedDrag {
+		case "copyEditor":
+			if x != a.copyEditorDrag.LastX || y != a.copyEditorDrag.LastY {
+				a.dragCopyEditorAt(x, y, false)
+			}
+		case "surfaceSelect":
+			if x != a.copySurfaceDrag.LastX || y != a.copySurfaceDrag.LastY {
+				a.dragSurfaceSelectionAt(x, y, false)
+			}
+		case "termSelect":
+			if x != a.termSelectDrag.lastX || y != a.termSelectDrag.lastY {
+				a.dragTerminalSelectionAt(x, y, false)
+			}
+		}
 		endedTermTab := a.termSelectDrag.tab
 		a.drag = ""
 		a.dragDivider = nil

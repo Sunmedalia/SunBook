@@ -373,6 +373,8 @@ type termSelectDragState struct {
 	paneID  int
 	tab     *terminalTab
 	session *terminal.Session
+	lastX   int
+	lastY   int
 }
 
 func (a *App) clearTerminalMouseDrag() {
@@ -1463,10 +1465,16 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 		paneID:  paneID,
 		tab:     tab,
 		session: sess,
+		lastX:   x,
+		lastY:   y,
 	}
 }
 
 func (a *App) dragTerminalSelection(x, y int) {
+	a.dragTerminalSelectionAt(x, y, true)
+}
+
+func (a *App) dragTerminalSelectionAt(x, y int, allowScroll bool) {
 	d := a.termSelectDrag
 	tab := d.tab
 	sess := d.session
@@ -1479,7 +1487,8 @@ func (a *App) dragTerminalSelection(x, y int) {
 		a.clearTerminalSelectDrag()
 		return
 	}
-	if !sess.AltScreen {
+	a.termSelectDrag.lastX, a.termSelectDrag.lastY = x, y
+	if allowScroll && !sess.AltScreen {
 		if y < r.Y {
 			a.scrollTerminalTab(p, tab, 1)
 		} else if y >= r.Y+r.H {
