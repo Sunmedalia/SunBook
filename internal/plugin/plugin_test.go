@@ -568,6 +568,154 @@ func TestPackageByteLimitAndInvalidFolderRemoval(t *testing.T) {
 	}
 }
 
+func TestRemovedWasmManifestErrorAndMetadataPreservation(t *testing.T) {
+	t.Run("legacy-module-without-command", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "module-after-version",
+				raw: `{
+					"id": "legacy-wasm",
+					"name": "Legacy Wasm",
+					"version": "1.0.0",
+					"apiVersion": 1,
+					"description": "Old WASI plugin",
+					"runtime": "wasm",
+					"module": "plugin.wasm",
+					"permissions": ["document.read"],
+					"commands": [{"id": "run", "title": "Run"}]
+				}`,
+			},
+			{
+				name: "module-before-version-and-runtime",
+				raw: `{
+					"module": "plugin.wasm",
+					"id": "legacy-wasm",
+					"name": "Legacy Wasm",
+					"version": "1.0.0",
+					"apiVersion": 1,
+					"runtime": "wasm",
+					"commands": [{"id": "run", "title": "Run"}]
+				}`,
+			},
+			{
+				name: "wasm-runtime-without-module-or-command",
+				raw: `{
+					"id": "legacy-wasm",
+					"name": "Legacy Wasm",
+					"version": "1.0.0",
+					"apiVersion": 1,
+					"runtime": "wasm",
+					"commands": [{"id": "run", "title": "Run"}]
+				}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				dir := filepath.Join(root, "legacy-wasm")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "plugin.wasm"), []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(tc.raw), 0600); err != nil {
+					t.Fatal(err)
+				}
+
+				entry, err := ReadManifest(dir)
+				if !errors.Is(err, ErrRemovedWasmRuntime) {
+					t.Fatalf("expected ErrRemovedWasmRuntime, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "WebAssembly WASI") || !strings.Contains(err.Error(), "has been removed") {
+					t.Fatalf("unexpected removed-wasm error text: %q", err.Error())
+				}
+				if entry.Manifest.Version != "1.0.0" || entry.Manifest.Name != "Legacy Wasm" {
+					t.Fatalf("expected safe metadata preserved for upgrade flow, got %+v", entry.Manifest)
+				}
+
+				// --check-plugin backend must surface the same explicit removal message.
+				if checkErr := Check(context.Background(), dir); !errors.Is(checkErr, ErrRemovedWasmRuntime) {
+					t.Fatalf("expected Check to return ErrRemovedWasmRuntime, got %v", checkErr)
+				}
+
+				// Discover + Manager must mark the package Invalid while keeping its version for Store updates.
+				m := NewManager(context.Background(), root)
+				defer m.Close()
+				if err := m.Refresh(map[string]Preference{"legacy-wasm": {Enabled: true, Fingerprint: "old"}}); err != nil {
+					t.Fatal(err)
+				}
+				states := m.Snapshot()
+				if len(states) != 1 || states[0].State != Invalid {
+					t.Fatalf("expected Invalid state for legacy wasm plugin, got %+v", states)
+				}
+				if states[0].Entry.Manifest.Version != "1.0.0" || states[0].Entry.Manifest.Name != "Legacy Wasm" {
+					t.Fatalf("expected discovered metadata preserved, got %+v", states[0].Entry.Manifest)
+				}
+				if !strings.Contains(states[0].Error, "WebAssembly WASI") {
+					t.Fatalf("expected explicit WASI removal error in status, got %q", states[0].Error)
+				}
+			})
+		}
+	})
+
+	t.Run("non-wasm-module-field-still-rejected-as-unknown", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "proc-with-module")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw := `{
+			"id": "proc-with-module",
+			"name": "Proc",
+			"version": "1.0.0",
+			"apiVersion": 1,
+			"runtime": "process",
+			"module": "plugin.wasm",
+			"command": ["/bin/true"],
+			"commands": [{"id": "run", "title": "Run"}]
+		}`
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadManifest(dir)
+		if err == nil || errors.Is(err, ErrRemovedWasmRuntime) || !strings.Contains(err.Error(), `unknown field "module"`) {
+			t.Fatalf("expected strict unknown field error for non-wasm manifest, got %v", err)
+		}
+	})
+
+	t.Run("mismatched-id-does-not-leak-version-in-discover", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "folder-a")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw := `{
+			"id": "other-id",
+			"name": "Other",
+			"version": "1.0.0",
+			"apiVersion": 1,
+			"runtime": "wasm",
+			"module": "plugin.wasm",
+			"commands": [{"id": "run", "title": "Run"}]
+		}`
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := Discover(root)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("unexpected discover result: entries=%+v err=%v", entries, err)
+		}
+		if entries[0].Manifest.ID != "folder-a" || entries[0].Manifest.Version != "" {
+			t.Fatalf("expected mismatched id to clear version, got %+v", entries[0].Manifest)
+		}
+		if !strings.Contains(entries[0].Error, "WebAssembly WASI") {
+			t.Fatalf("expected WASI removal error, got %q", entries[0].Error)
+		}
+	})
+}
+
 // Every checked-in example participates in CI's API compatibility gate. New
 // examples cannot silently bypass manifest validation or the health contract.
 func TestCheckedInPluginExamplesConform(t *testing.T) {

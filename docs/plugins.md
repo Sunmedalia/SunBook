@@ -88,6 +88,13 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 - **网络与 IPC 隔离（ABI v4+ / v6+）**：未声明 `network` 权限时，ABI v4+（内核 ≥ 6.7）阻止未授权 TCP 连接/绑定，ABI v6+ 同时隔离跨沙箱抽象 Unix socket 与信号；ABI v1–v3 仅限制文件访问。
 - **旧内核降级与透明标注**：若内核未启用 Landlock，宿主保持进程隔离运行，并在审核弹窗与健康面板明确标示实际保护级别（`Landlock ABI vN` 或 `Process only (Landlock unavailable)`），不会隐瞒隔离范围。
 
+### 从旧版 WASI（`"runtime": "wasm"`）插件迁移
+
+WebAssembly WASI 插件运行时（`"runtime": "wasm"` / `"module"`）已移除，插件统一使用受沙箱隔离的外部进程（`process`）或声明式 LSP（`declarative`）。若此前安装过第三方 WASI 插件，升级后该插件会显示为 `invalid` 并给出明确的“WebAssembly WASI 运行时已移除”提示（`--check-plugin` 同样返回此提示）：
+
+- **自定义商店已有更高版本进程包**：直接打开 **Plugins → Store…**（`Upd` 标签 / 预览区 **Update**）或在插件详情页点击 **Update to X.Y.Z…**。宿主会校验 SHA-256、原子替换目录并保留原有 `.plugin-settings.json` 配置；替换完成后重新审核权限即可启用。
+- **本地安装的第三方 WASI 包**：先备份当前配置路径对应的 `<config>.plugin-settings.json` 文件（与 `config.json` 同目录），在插件详情页先停用（若此前为启用状态）并执行 **Remove plugin…** 移除旧包，再通过 **Plugins → Local…** 安装同 ID 的进程版插件，随后重新审核权限并启用。
+
 ## 传输与协议
 
 - stdin/stdout 使用 UTF-8 的逐行 JSON-RPC 2.0，每条消息占一行，末尾 LF；不得混入日志、调试输出或启动横幅。

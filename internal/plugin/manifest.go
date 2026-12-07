@@ -182,6 +182,45 @@ type Entry struct {
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,63}$`)
 var version = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$`)
 
+// ErrRemovedWasmRuntime is returned when a manifest still declares the removed
+// WebAssembly WASI runtime ("wasm").
+var ErrRemovedWasmRuntime = errors.New(`plugin runtime "wasm" (WebAssembly WASI) has been removed; update to a process plugin from Store or reinstall a local process package`)
+
+func probeRemovedWasmManifest(raw []byte, dir string) (Manifest, bool) {
+	var legacy struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Version     string `json:"version"`
+		APIVersion  int    `json:"apiVersion"`
+		Description string `json:"description"`
+		Runtime     string `json:"runtime"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&legacy); err != nil {
+		return Manifest{}, false
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return Manifest{}, false
+	}
+	if legacy.Runtime != "wasm" {
+		return Manifest{}, false
+	}
+	m := Manifest{Runtime: "wasm"}
+	if identifier.MatchString(legacy.ID) && legacy.ID == filepath.Base(dir) {
+		m.ID = legacy.ID
+		if label(legacy.Name, 80) {
+			m.Name = legacy.Name
+		}
+		if version.MatchString(legacy.Version) && legacy.APIVersion == ProtocolVersion {
+			m.Version = legacy.Version
+		}
+		if utf8.RuneCountInString(legacy.Description) <= 500 {
+			m.Description = legacy.Description
+		}
+	}
+	return m, true
+}
+
 func label(s string, max int) bool {
 	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= max && strings.IndexFunc(s, unicode.IsControl) < 0
 }
@@ -223,6 +262,10 @@ func ReadManifest(dir string) (Entry, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&entry.Manifest); err != nil {
+		if legacy, ok := probeRemovedWasmManifest(raw, dir); ok {
+			entry.Manifest = legacy
+			return entry, ErrRemovedWasmRuntime
+		}
 		return entry, fmt.Errorf("manifest: %w", err)
 	}
 	if decoder.Decode(new(any)) != io.EOF {
@@ -237,6 +280,9 @@ func ReadManifest(dir string) (Entry, error) {
 	}
 	if m.APIVersion != ProtocolVersion {
 		return entry, fmt.Errorf("unsupported plugin API %d; host supports %d", m.APIVersion, ProtocolVersion)
+	}
+	if m.Runtime == "wasm" {
+		return entry, ErrRemovedWasmRuntime
 	}
 	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "declarative" {
 		return entry, fmt.Errorf("unsupported plugin runtime %q", m.Runtime)
@@ -492,8 +538,17 @@ func Discover(dir string) ([]Entry, error) {
 		}
 		entry, err := ReadManifest(filepath.Join(dir, d.Name()))
 		if err != nil {
+			if entry.Manifest.ID != d.Name() {
+				entry.Manifest.Version = ""
+				entry.Manifest.Name = ""
+			}
 			entry.Manifest.ID = d.Name()
-			entry.Manifest.Name = d.Name()
+			if !label(entry.Manifest.Name, 80) {
+				entry.Manifest.Name = d.Name()
+			}
+			if !version.MatchString(entry.Manifest.Version) {
+				entry.Manifest.Version = ""
+			}
 			entry.Error = err.Error()
 		}
 		found = append(found, entry)

@@ -733,7 +733,7 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
-	if status.State != plugin.Invalid {
+	if pluginInstalledOnDisk(status) {
 		if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
 			items = append(items, item{
 				Label:     "Update to " + upd.Version + "…",
@@ -800,7 +800,9 @@ func (a *App) pluginDetails() {
 	if status.Entry.Manifest.Description != "" {
 		body = append(body, status.Entry.Manifest.Description)
 	}
-	body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	if status.State != plugin.Invalid {
+		body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	}
 	if status.Entry.Manifest.HasLanguageServers() {
 		var parts []string
 		for _, ls := range status.Entry.Manifest.LanguageServers {
