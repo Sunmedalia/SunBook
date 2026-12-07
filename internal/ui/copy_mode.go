@@ -1145,7 +1145,8 @@ func (a *App) surfaceInfoFor(kind copyBoxKind, paneID int, preview *pluginSplitP
 			top:         a.problemTop,
 			left:        0,
 			lineCount:   len(items),
-			tabSize:     4,
+			// drawProblemsPane renders via putCell, which draws each tab as a single-cell space.
+			tabSize: 1,
 			lineAt: func(row int) (string, bool) {
 				if row < 0 || row >= len(items) {
 					return "", true

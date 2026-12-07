@@ -2591,3 +2591,92 @@ func TestCopyModeEditorDragUsesVisibleGraphemeBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestCopyModeProblemsTabAlignment(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	diagPath := filepath.Join(a.root, "a.go")
+	if err := os.WriteFile(diagPath, []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", diagPath, err)
+	}
+	a.diagnostics[lsp.URI(diagPath)] = lsp.Diagnostics{
+		URI: lsp.URI(diagPath),
+		Diagnostics: []lsp.Diagnostic{
+			{
+				Severity: 1,
+				Message:  "A\tBC",
+				Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 1}},
+			},
+			{
+				Severity: 2,
+				Message:  "A\t中B",
+				Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 1}},
+			},
+		},
+	}
+
+	a.execute("view.problems")
+	a.draw()
+	a.key(altM())
+	cr := a.problemsContentRect(a.activePanelPane())
+
+	// Locate "A BC" on row 0 as actually rendered on screen.
+	findOnRow := func(y int, seq ...string) int {
+		t.Helper()
+		for dx := 0; dx+len(seq) <= cr.W; dx++ {
+			ok := true
+			for i, want := range seq {
+				got, _, _ := a.screen.Get(cr.X+dx+i, y)
+				if got != want {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return dx
+			}
+		}
+		t.Fatalf("did not find rendered cells %v on row y=%d", seq, y)
+		return -1
+	}
+
+	// 1. Row 0 renders "A\tBC" as "A BC" (single-cell tab). Dragging over "BC" must copy "BC".
+	dxA := findOnRow(cr.Y, "A", " ", "B", "C")
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, cr.X+dxA+2, cr.Y, cr.X+dxA+3, cr.Y)
+	waitClipboard(t, a, "BC")
+	a.draw()
+	_, stTab, _ := a.screen.Get(cr.X+dxA+1, cr.Y)
+	_, stB, _ := a.screen.Get(cr.X+dxA+2, cr.Y)
+	_, stC, _ := a.screen.Get(cr.X+dxA+3, cr.Y)
+	if stTab.GetBackground() == a.colors.selection || stB.GetBackground() != a.colors.selection || stC.GetBackground() != a.colors.selection {
+		t.Fatalf("Problems tab selection highlight misaligned: tab=%v B=%v C=%v", stTab.GetBackground(), stB.GetBackground(), stC.GetBackground())
+	}
+
+	// 2. Double-clicking 'B' after the tab must also copy "BC".
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	for range 2 {
+		a.mouse(tcell.NewEventMouse(cr.X+dxA+2, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+dxA+2, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, "BC")
+
+	// 3. Dragging across "A BC" preserves the original tab character ("A\tBC").
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, cr.X+dxA, cr.Y, cr.X+dxA+3, cr.Y)
+	waitClipboard(t, a, "A\tBC")
+
+	// 4. Row 1 ("A\t中B"): dragging over rendered "中B" copies "中B".
+	dxW := findOnRow(cr.Y+1, "A", " ", "中")
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, cr.X+dxW+2, cr.Y+1, cr.X+dxW+4, cr.Y+1)
+	waitClipboard(t, a, "中B")
+}
