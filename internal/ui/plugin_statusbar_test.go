@@ -1020,3 +1020,191 @@ func TestPluginPopoverBottomRightLayoutTabsAndOutsideClickDismiss(t *testing.T) 
 		t.Fatal("opening modal did not dismiss popover")
 	}
 }
+
+func TestPluginPopoverLiveRefreshRestartsAfterPause(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	a, _ := testApp(t)
+	srcDir := filepath.Join(t.TempDir(), "popover-live-restart")
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sdkBytes, err := os.ReadFile("../../sdk/python/sunbook_plugin.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sunbook_plugin.py"), sdkBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `from sunbook_plugin import Plugin
+
+calls = 0
+def handle_live(_doc):
+    global calls
+    calls += 1
+    if calls == 1:
+        return {"pending": True, "popover": {"anchor": "statusBar", "title": "Live", "kind": "markdown", "text": "sample 1"}}
+    if calls == 2:
+        return {"pending": False, "popover": {"anchor": "statusBar", "title": "Live", "kind": "markdown", "text": "paused"}}
+    return {"pending": True, "popover": {"anchor": "statusBar", "title": "Live", "kind": "markdown", "text": f"restarted {calls - 2}"}}
+
+Plugin({"live": handle_live}).run()
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugin.Manifest{
+		ID:         "popover-live-restart",
+		Name:       "Popover Live Restart",
+		Version:    "1.0.0",
+		APIVersion: 1,
+		Command:    []string{python, "-B", "main.py"},
+		Commands:   []plugin.Command{{ID: "live", Title: "Live"}},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.plugins.Install(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// 1. Start live session -> pending=true with active invocation & deadline.
+	a.runPluginCommand("popover-live-restart", "live")
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && a.pluginPopover.Pending && a.pluginPopover.Popover != nil && a.pluginPopover.Popover.Text == "sample 1"
+	})
+	if a.pluginPopover.Invocation == nil || a.pluginPopover.PollDeadline.IsZero() || a.pluginPopover.NextRefresh.IsZero() {
+		t.Fatalf("expected active pending session state, got %+v", a.pluginPopover)
+	}
+
+	// 2. Scheduled poll completes the first live window -> paused (pending=false).
+	a.runScheduledPluginPopover(a.pluginPopover.NextRefresh)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && a.pluginPopover.Popover.Text == "paused"
+	})
+	if a.pluginPopover.Pending || a.pluginPopover.Invocation != nil || !a.pluginPopover.PollDeadline.IsZero() || !a.pluginPopover.NextRefresh.IsZero() {
+		t.Fatalf("expected paused state cleared, got pending=%v inv=%v deadline=%v next=%v",
+			a.pluginPopover.Pending, a.pluginPopover.Invocation, a.pluginPopover.PollDeadline, a.pluginPopover.NextRefresh)
+	}
+
+	// 3. Clicking Refresh after pause restarts pending live polling with fresh invocation & future deadline.
+	a.refreshPluginPopover(true)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && a.pluginPopover.Popover.Text == "restarted 1"
+	})
+	p := a.pluginPopover
+	if !p.Pending || p.Invocation == nil {
+		t.Fatalf("expected Refresh to re-establish pending invocation, got pending=%v inv=%v", p.Pending, p.Invocation)
+	}
+	if p.PollDeadline.IsZero() || !p.PollDeadline.After(time.Now()) {
+		t.Fatalf("expected fresh future PollDeadline after Refresh, got %v", p.PollDeadline)
+	}
+	if p.NextRefresh.IsZero() || a.nextPluginPopoverWake(time.Now()).IsZero() {
+		t.Fatalf("expected NextRefresh scheduled after Refresh, got %v", p.NextRefresh)
+	}
+
+	// 4. Subsequent scheduled poll advances automatically to restarted 2.
+	a.runScheduledPluginPopover(p.NextRefresh)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && a.pluginPopover.Popover.Text == "restarted 2"
+	})
+
+	// 5. Even if the host poll deadline already elapsed before the user clicks Refresh,
+	// manual Refresh starts a fresh pending session rather than returning early.
+	p.PollDeadline = time.Now().Add(-time.Second)
+	a.refreshPluginPopover(true)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && a.pluginPopover.Popover.Text == "restarted 3"
+	})
+	if !p.Pending || p.Invocation == nil || !p.PollDeadline.After(time.Now()) || p.NextRefresh.IsZero() {
+		t.Fatalf("expected Refresh after expired PollDeadline to restart polling, got pending=%v inv=%v deadline=%v next=%v",
+			p.Pending, p.Invocation, p.PollDeadline, p.NextRefresh)
+	}
+}
+
+func TestPluginPopoverRefreshStopsWhenResultOmitsPopover(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	a, _ := testApp(t)
+	srcDir := filepath.Join(t.TempDir(), "popover-nonpopover-refresh")
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sdkBytes, err := os.ReadFile("../../sdk/python/sunbook_plugin.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sunbook_plugin.py"), sdkBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `from sunbook_plugin import Plugin
+
+calls = 0
+def handle_dash(_doc):
+    global calls
+    calls += 1
+    if calls == 1:
+        return {"popover": {"anchor": "statusBar", "title": "Watch", "kind": "markdown", "text": "initial", "refreshSeconds": 2}}
+    return {"message": f"plain {calls}"}
+
+Plugin({"dash": handle_dash}).run()
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugin.Manifest{
+		ID:         "popover-nonpopover-refresh",
+		Name:       "Popover Non-Popover Refresh",
+		Version:    "1.0.0",
+		APIVersion: 1,
+		Command:    []string{python, "-B", "main.py"},
+		Commands:   []plugin.Command{{ID: "dash", Title: "Dash"}},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.plugins.Install(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// 1. First call opens a periodic-refresh popover (refreshSeconds=2).
+	a.runPluginCommand("popover-nonpopover-refresh", "dash")
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && a.pluginPopover.Popover != nil && a.pluginPopover.Popover.Text == "initial"
+	})
+	p := a.pluginPopover
+	if p.RefreshInterval != 2*time.Second || p.NextRefresh.IsZero() {
+		t.Fatalf("expected 2s periodic refresh scheduled, got interval=%v next=%v", p.RefreshInterval, p.NextRefresh)
+	}
+
+	// 2. Scheduled refresh receives a plain non-popover result -> polling stops cleanly with zero NextRefresh.
+	a.runScheduledPluginPopover(p.NextRefresh)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && a.pluginPopover.RefreshInterval == 0
+	})
+	if !p.NextRefresh.IsZero() {
+		t.Fatalf("expected NextRefresh cleared after non-popover result, got %v", p.NextRefresh)
+	}
+	if wake := a.nextPluginPopoverWake(time.Now()); !wake.IsZero() {
+		t.Fatalf("expected scheduler wake cleared after non-popover result, got %v", wake)
+	}
+	// Running scheduler later must not re-dispatch immediately in a tight loop.
+	a.runScheduledPluginPopover(time.Now().Add(10 * time.Second))
+	if p.InFlight {
+		t.Fatal("scheduler re-dispatched after polling was stopped")
+	}
+}

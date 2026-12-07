@@ -511,6 +511,52 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertNotIn("preview", live_res)
         self.assertEqual(len(live_res["popover"]["tabs"]), 2)
 
+    def test_host_metrics_omitted_zero_fields_do_not_fail(self):
+        plugin, _ = main.create_plugin()
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": [
+                "statusbar.v1", "popover.v1", "preview.markdown",
+                "preview.markdown.static", "host.metrics.v1",
+            ],
+        })
+        # Mirrors Go sysmetrics JSON encoding with json:",omitempty" when swapUsedBytes / compressedBytes / usedBytes are 0.
+        host_metrics = {
+            "timestamp": "2026-12-07 10:00:00",
+            "platform": "linux/amd64",
+            "cpu": {"percent": 15.0, "userPercent": 10.0, "logicalCores": 4},
+            "memory": {
+                "totalBytes": 16 * 1024 ** 3,
+                "usedBytes": 4 * 1024 ** 3,
+                "availableBytes": 12 * 1024 ** 3,
+                "percent": 25.0,
+                "appBytes": 2 * 1024 ** 3,
+                "wiredBytes": 1 * 1024 ** 3,
+                "swapTotalBytes": 4 * 1024 ** 3,
+            },
+            "disks": [
+                {"path": "/", "totalBytes": 100 * 1024 ** 3, "availableBytes": 100 * 1024 ** 3, "percent": 0.0},
+            ],
+        }
+        res_pop = plugin.dispatch("execute", {"command": "dashboard", "hostMetrics": host_metrics})
+        self.assertIn("Swap `0 B/4.0 GiB`", res_pop["popover"]["tabs"][0]["text"])
+        self.assertIn("Comp `0 B`", res_pop["popover"]["tabs"][0]["text"])
+
+        res_sb = plugin.dispatch("execute", {"command": "status-bar", "hostMetrics": host_metrics})
+        self.assertEqual(res_sb["statusBar"]["text"], "CPU 15% · MEM 25% · DISK 0%")
+
+        res_snap = plugin.dispatch("execute", {"command": "snapshot", "hostMetrics": host_metrics})
+        self.assertIn("Memory:", res_snap["body"])
+
+        # Fallback static preview mode must also handle omitted swapUsedBytes cleanly.
+        plugin_old, _ = main.create_plugin()
+        plugin_old.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "host.metrics.v1"],
+        })
+        res_prev = plugin_old.dispatch("execute", {"command": "dashboard", "hostMetrics": host_metrics})
+        self.assertIn("| Swap Used | 0 B / 4.0 GiB | 0.0% |", res_prev["preview"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

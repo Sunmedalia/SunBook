@@ -130,11 +130,15 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	p.WorkspaceGen = out.workspaceGen
 	p.Popover = pop
 	p.Pending = out.result.Pending
-	p.PollDeadline = out.pollDeadline
 	if out.result.Pending {
 		p.Invocation = out.invocation
+		p.PollDeadline = out.pollDeadline
+		if p.PollDeadline.IsZero() {
+			p.PollDeadline = time.Now().Add(130 * time.Second)
+		}
 	} else {
 		p.Invocation = nil
+		p.PollDeadline = zeroTime
 	}
 	p.RenderWidth = -1
 	p.RenderedTabs = nil
@@ -330,33 +334,41 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 	if p.Pending && !p.PollDeadline.IsZero() && time.Now().After(p.PollDeadline) {
 		p.Pending = false
 		p.Invocation = nil
+		p.PollDeadline = zeroTime
 		p.RefreshInterval = 0
 		p.NextRefresh = zeroTime
-		a.invalidate()
-		return
+		if !manual {
+			a.invalidate()
+			return
+		}
 	}
 
-	var inv plugin.Invocation
+	var baseInv plugin.Invocation
 	settingsGen := a.pluginSettingsGen(p.PluginID)
 	ws := a.workspace()
 	wsGen := a.workspaceGen
 	wsCtx := a.workspaceContextForPlugin()
 
 	if p.Pending && p.Invocation != nil {
-		inv = *p.Invocation
+		baseInv = *p.Invocation
 		settingsGen = p.SettingsGen
-		inv.Workspace = wsCtx
+		baseInv.Workspace = wsCtx
 	} else {
 		values, err := manifest.ResolveSettings(a.effectivePluginSettings(p.PluginID))
 		if err != nil {
 			p.FailCount++
+			if manual {
+				a.notify(err.Error())
+			}
 			if p.RefreshInterval > 0 {
 				p.NextRefresh = time.Now().Add(statusBarBackoff(p.RefreshInterval, p.FailCount))
+			} else {
+				p.NextRefresh = zeroTime
 			}
 			return
 		}
 		p.SettingsGen = settingsGen
-		inv = plugin.Invocation{
+		baseInv = plugin.Invocation{
 			Command:   p.Command,
 			Settings:  values,
 			Workspace: wsCtx,
@@ -371,7 +383,11 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 	liveMetrics := manifest.Allows(plugin.SystemMetrics) && p.DocIndependent
 
 	go func() {
-		hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, inv.Settings, manual, true)
+		if !wasPending && manifest.Allows(plugin.Network) {
+			baseInv.NetworkProxy = a.resolvePluginNetworkProxy(a.ctx, ws, manifest, baseInv.Settings)
+		}
+		hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, baseInv.Settings, manual, true)
+		inv := baseInv
 		inv.HostMetrics = hm
 		inv.HostMetricsError = hmErr
 		var (
@@ -416,6 +432,8 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 				}
 				if p.RefreshInterval > 0 {
 					p.NextRefresh = time.Now().Add(statusBarBackoff(p.RefreshInterval, p.FailCount))
+				} else {
+					p.NextRefresh = zeroTime
 				}
 				return
 			}
@@ -424,11 +442,16 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 				a.applyPluginStatusBarResult(id, cmd, settingsGen, res.StatusBar)
 			}
 			if res.Popover == nil {
-				if p.Pending {
-					p.Pending = false
-					p.Invocation = nil
-					p.RefreshInterval = 0
-					p.NextRefresh = zeroTime
+				wasLive := p.Pending || p.RefreshInterval > 0
+				p.Pending = false
+				p.Invocation = nil
+				p.PollDeadline = zeroTime
+				p.RefreshInterval = 0
+				p.NextRefresh = zeroTime
+				if manual && res.Message != "" {
+					a.notify(res.Message)
+				}
+				if wasLive {
 					a.invalidate()
 				}
 				return
@@ -436,12 +459,21 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 			changed := !reflect.DeepEqual(p.Popover, res.Popover) || p.Pending != res.Pending
 			p.Popover = res.Popover
 			p.Pending = res.Pending
-			if !p.Pending {
+			now := time.Now()
+			if p.Pending {
+				if !wasPending || p.Invocation == nil {
+					saved := baseInv
+					p.Invocation = &saved
+					p.PollDeadline = now.Add(130 * time.Second)
+				} else if p.PollDeadline.IsZero() {
+					p.PollDeadline = now.Add(130 * time.Second)
+				}
+			} else {
 				p.Invocation = nil
+				p.PollDeadline = zeroTime
 			}
 			tabs := popoverTabsFor(p.Popover)
 			p.ActiveTab, p.ActiveTabID = resolvePopoverActiveTab(tabs, p.ActiveTabID, p.ActiveTab)
-			now := time.Now()
 			if p.Pending && p.Invocation != nil {
 				p.RefreshInterval = 250 * time.Millisecond
 				p.NextRefresh = now.Add(p.RefreshInterval)

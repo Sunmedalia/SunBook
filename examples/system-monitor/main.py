@@ -136,11 +136,11 @@ def build_status_bar(snapshot, cfg):
             cpu_tip += f" (load {cpu['loadAvg'][0]:.2f})"
         tip_parts.append(cpu_tip)
         if mem.get("totalBytes"):
-            tip_parts.append(f"Mem {format_bytes(mem['usedBytes'])}/{format_bytes(mem['totalBytes'])} ({_fmt_pct(mem_pct, 1)})")
+            tip_parts.append(f"Mem {format_bytes(mem.get('usedBytes', 0))}/{format_bytes(mem['totalBytes'])} ({_fmt_pct(mem_pct, 1)})")
         else:
             tip_parts.append(f"Mem {_fmt_pct(mem_pct, 1)}")
         if disk:
-            tip_parts.append(f"Disk {disk['path']} {format_bytes(disk['usedBytes'])}/{format_bytes(disk['totalBytes'])} ({_fmt_pct(disk_pct, 1)})")
+            tip_parts.append(f"Disk {disk['path']} {format_bytes(disk.get('usedBytes', 0))}/{format_bytes(disk.get('totalBytes', 0))} ({_fmt_pct(disk_pct, 1)})")
     tip_parts.append("Click for dashboard")
     tooltip = _truncate_utf8(" · ".join(tip_parts), 196)
 
@@ -218,7 +218,7 @@ def render_popover_overview_markdown(snapshot, cfg, live_note=""):
     )
 
     if mem.get("totalBytes"):
-        mem_detail = f"{format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])}"
+        mem_detail = f"{format_bytes(mem.get('usedBytes', 0))} / {format_bytes(mem['totalBytes'])}"
     else:
         mem_detail = mem.get("error", "Unavailable")
     lines.append(
@@ -226,7 +226,7 @@ def render_popover_overview_markdown(snapshot, cfg, live_note=""):
     )
 
     if primary:
-        disk_detail = f"`{primary['path']}` {format_bytes(primary['usedBytes'])} / {format_bytes(primary['totalBytes'])}"
+        disk_detail = f"`{primary['path']}` {format_bytes(primary.get('usedBytes', 0))} / {format_bytes(primary.get('totalBytes', 0))}"
         lines.append(
             f"| **Disk** | {_fmt_pct(primary.get('percent'), 1)} | `{render_bar(primary.get('percent'), 8)}` {_status_level(primary.get('percent'), cfg)} · {disk_detail} |"
         )
@@ -236,7 +236,7 @@ def render_popover_overview_markdown(snapshot, cfg, live_note=""):
     details = []
     if cpu.get("userPercent") is not None:
         details.append(
-            f"- **CPU**: User `{_fmt_pct(cpu['userPercent'], 1)}` · Sys `{_fmt_pct(cpu['systemPercent'], 1)}` · Idle `{_fmt_pct(cpu['idlePercent'], 1)}`"
+            f"- **CPU**: User `{_fmt_pct(cpu.get('userPercent'), 1)}` · Sys `{_fmt_pct(cpu.get('systemPercent'), 1)}` · Idle `{_fmt_pct(cpu.get('idlePercent'), 1)}`"
         )
     if cpu.get("loadAvg"):
         l1, l5, l15 = cpu["loadAvg"]
@@ -247,16 +247,16 @@ def render_popover_overview_markdown(snapshot, cfg, live_note=""):
         mem_parts = []
         if mem.get("appBytes") and (mem.get("wiredBytes") or mem.get("compressedBytes")):
             mem_parts.extend([
-                f"App `{format_bytes(mem['appBytes'])}`",
-                f"Wired `{format_bytes(mem['wiredBytes'])}`",
-                f"Comp `{format_bytes(mem['compressedBytes'])}`",
+                f"App `{format_bytes(mem.get('appBytes', 0))}`",
+                f"Wired `{format_bytes(mem.get('wiredBytes', 0))}`",
+                f"Comp `{format_bytes(mem.get('compressedBytes', 0))}`",
             ])
         else:
-            mem_parts.append(f"Avail `{format_bytes(mem['availableBytes'])}`")
+            mem_parts.append(f"Avail `{format_bytes(mem.get('availableBytes', 0))}`")
         if mem.get("cachedBytes"):
-            mem_parts.append(f"Cache `{format_bytes(mem['cachedBytes'])}`")
+            mem_parts.append(f"Cache `{format_bytes(mem.get('cachedBytes', 0))}`")
         if mem.get("swapTotalBytes"):
-            mem_parts.append(f"Swap `{format_bytes(mem['swapUsedBytes'])}/{format_bytes(mem['swapTotalBytes'])}`")
+            mem_parts.append(f"Swap `{format_bytes(mem.get('swapUsedBytes', 0))}/{format_bytes(mem['swapTotalBytes'])}`")
         if mem_parts:
             details.append("- **Memory**: " + " · ".join(mem_parts))
     for disk in disks:
@@ -264,8 +264,8 @@ def render_popover_overview_markdown(snapshot, cfg, live_note=""):
             details.append(f"- **Disk** `{disk['path']}`: {disk['error']}")
         else:
             details.append(
-                f"- **Disk** `{disk['path']}`: {_fmt_pct(disk['percent'], 1)} "
-                f"({format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} · free {format_bytes(disk['availableBytes'])})"
+                f"- **Disk** `{disk['path']}`: {_fmt_pct(disk.get('percent'), 1)} "
+                f"({format_bytes(disk.get('usedBytes', 0))} / {format_bytes(disk.get('totalBytes', 0))} · free {format_bytes(disk.get('availableBytes', 0))})"
             )
     if details:
         lines.append("")
@@ -379,7 +379,7 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
     )
 
     if mem.get("totalBytes"):
-        mem_detail = f"{format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])}"
+        mem_detail = f"{format_bytes(mem.get('usedBytes', 0))} / {format_bytes(mem['totalBytes'])}"
     else:
         mem_detail = mem.get("error", "Unavailable")
     lines.append(
@@ -387,7 +387,7 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
     )
 
     if primary:
-        disk_detail = f"`{primary['path']}` {format_bytes(primary['usedBytes'])} / {format_bytes(primary['totalBytes'])}"
+        disk_detail = f"`{primary['path']}` {format_bytes(primary.get('usedBytes', 0))} / {format_bytes(primary.get('totalBytes', 0))}"
         lines.append(
             f"| **Disk** | {_fmt_pct(primary.get('percent'), 1)} | `{render_bar(primary.get('percent'), 10)}` {_status_level(primary.get('percent'), cfg)} · {disk_detail} |"
         )
@@ -402,7 +402,7 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
         lines.append(f"- Hardware: `{cpu['model']}`")
     if cpu.get("userPercent") is not None:
         lines.append(
-            f"- Breakdown: User **{_fmt_pct(cpu['userPercent'], 1)}** · System **{_fmt_pct(cpu['systemPercent'], 1)}** · Idle **{_fmt_pct(cpu['idlePercent'], 1)}**"
+            f"- Breakdown: User **{_fmt_pct(cpu.get('userPercent'), 1)}** · System **{_fmt_pct(cpu.get('systemPercent'), 1)}** · Idle **{_fmt_pct(cpu.get('idlePercent'), 1)}**"
         )
     if cpu.get("loadAvg"):
         l1, l5, l15 = cpu["loadAvg"]
@@ -423,24 +423,31 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
     # Memory section
     lines.extend(["", "## Memory", ""])
     if mem.get("totalBytes"):
+        tot = mem["totalBytes"]
+        used_bytes = mem.get("usedBytes", 0)
+        avail_bytes = mem.get("availableBytes", 0)
         lines.extend([
             "| Metric | Size | Share |",
             "| --- | ---: | ---: |",
-            f"| Total | {format_bytes(mem['totalBytes'])} | 100.0% |",
-            f"| Used | {format_bytes(mem['usedBytes'])} | {_fmt_pct(mem['percent'], 1)} |",
-            f"| Available | {format_bytes(mem['availableBytes'])} | {_fmt_pct((mem['availableBytes'] / mem['totalBytes']) * 100.0, 1)} |",
+            f"| Total | {format_bytes(tot)} | 100.0% |",
+            f"| Used | {format_bytes(used_bytes)} | {_fmt_pct(mem.get('percent'), 1)} |",
+            f"| Available | {format_bytes(avail_bytes)} | {_fmt_pct((avail_bytes / tot) * 100.0, 1)} |",
         ])
         if mem.get("appBytes") and (mem.get("wiredBytes") or mem.get("compressedBytes")):
-            tot = mem["totalBytes"]
-            lines.append(f"| App Memory | {format_bytes(mem['appBytes'])} | {_fmt_pct((mem['appBytes'] / tot) * 100.0, 1)} |")
-            lines.append(f"| Wired Memory | {format_bytes(mem['wiredBytes'])} | {_fmt_pct((mem['wiredBytes'] / tot) * 100.0, 1)} |")
-            lines.append(f"| Compressed | {format_bytes(mem['compressedBytes'])} | {_fmt_pct((mem['compressedBytes'] / tot) * 100.0, 1)} |")
+            app_b = mem.get("appBytes", 0)
+            wired_b = mem.get("wiredBytes", 0)
+            comp_b = mem.get("compressedBytes", 0)
+            lines.append(f"| App Memory | {format_bytes(app_b)} | {_fmt_pct((app_b / tot) * 100.0, 1)} |")
+            lines.append(f"| Wired Memory | {format_bytes(wired_b)} | {_fmt_pct((wired_b / tot) * 100.0, 1)} |")
+            lines.append(f"| Compressed | {format_bytes(comp_b)} | {_fmt_pct((comp_b / tot) * 100.0, 1)} |")
         if mem.get("cachedBytes"):
-            tot = mem["totalBytes"]
-            lines.append(f"| Cached Files | {format_bytes(mem['cachedBytes'])} | {_fmt_pct((mem['cachedBytes'] / tot) * 100.0, 1)} |")
+            cached_b = mem.get("cachedBytes", 0)
+            lines.append(f"| Cached Files | {format_bytes(cached_b)} | {_fmt_pct((cached_b / tot) * 100.0, 1)} |")
         if mem.get("swapTotalBytes"):
-            swap_pct = (mem["swapUsedBytes"] / mem["swapTotalBytes"]) * 100.0
-            lines.append(f"| Swap Used | {format_bytes(mem['swapUsedBytes'])} / {format_bytes(mem['swapTotalBytes'])} | {_fmt_pct(swap_pct, 1)} |")
+            swap_used = mem.get("swapUsedBytes", 0)
+            swap_total = mem["swapTotalBytes"]
+            swap_pct = (swap_used / swap_total) * 100.0
+            lines.append(f"| Swap Used | {format_bytes(swap_used)} / {format_bytes(swap_total)} | {_fmt_pct(swap_pct, 1)} |")
     else:
         lines.append(f"Memory details unavailable: {mem.get('error', 'unknown error')}")
 
@@ -456,7 +463,7 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
                 lines.append(f"| `{disk['path']}` | Error | {disk['error']} |")
             else:
                 lines.append(
-                    f"| `{disk['path']}` | {_fmt_pct(disk['percent'], 1)} | `{render_bar(disk['percent'], 10)}` {format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} (free {format_bytes(disk['availableBytes'])}) |"
+                    f"| `{disk['path']}` | {_fmt_pct(disk.get('percent'), 1)} | `{render_bar(disk.get('percent'), 10)}` {format_bytes(disk.get('usedBytes', 0))} / {format_bytes(disk.get('totalBytes', 0))} (free {format_bytes(disk.get('availableBytes', 0))}) |"
                 )
     else:
         lines.append("No readable disk mounts found.")
@@ -485,7 +492,7 @@ def render_snapshot_body(snapshot, cfg):
     ]
     if cpu.get("userPercent") is not None:
         lines.append(
-            f"          User {cpu['userPercent']:.1f}% · System {cpu['systemPercent']:.1f}% · Idle {cpu['idlePercent']:.1f}%"
+            f"          User {_fmt_pct(cpu.get('userPercent'), 1)} · System {_fmt_pct(cpu.get('systemPercent'), 1)} · Idle {_fmt_pct(cpu.get('idlePercent'), 1)}"
         )
     if cpu.get("loadAvg"):
         l1, l5, l15 = cpu["loadAvg"]
@@ -499,7 +506,7 @@ def render_snapshot_body(snapshot, cfg):
             f"Memory:   {_fmt_pct(mem.get('percent'), 1):>6}  [{render_bar(mem.get('percent'), 20)}]  ({_status_level(mem.get('percent'), cfg)})"
         )
         lines.append(
-            f"          Used {format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])} · Available {format_bytes(mem['availableBytes'])}"
+            f"          Used {format_bytes(mem.get('usedBytes', 0))} / {format_bytes(mem['totalBytes'])} · Available {format_bytes(mem.get('availableBytes', 0))}"
         )
         if mem.get("cachedBytes"):
             lines.append(f"          Cached {format_bytes(mem['cachedBytes'])}")
@@ -513,8 +520,8 @@ def render_snapshot_body(snapshot, cfg):
             lines.append(f"  {disk['path']}: error ({disk['error']})")
         else:
             lines.append(
-                f"  {disk['path']:<18} {_fmt_pct(disk['percent'], 1):>6}  [{render_bar(disk['percent'], 16)}]  "
-                f"{format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} (free {format_bytes(disk['availableBytes'])})"
+                f"  {disk['path']:<18} {_fmt_pct(disk.get('percent'), 1):>6}  [{render_bar(disk.get('percent'), 16)}]  "
+                f"{format_bytes(disk.get('usedBytes', 0))} / {format_bytes(disk.get('totalBytes', 0))} (free {format_bytes(disk.get('availableBytes', 0))})"
             )
     return "\n".join(lines)
 
