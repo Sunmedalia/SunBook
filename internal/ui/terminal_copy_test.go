@@ -104,7 +104,7 @@ func (b *recordingTermBackend) flushVT(t *testing.T, s *terminal.Session) string
 	}
 }
 
-func attachRecordingBackend(t *testing.T, a *App, tab *terminalTab) *recordingTermBackend {
+func attachRecordingBackend(t testing.TB, a *App, tab *terminalTab) *recordingTermBackend {
 	t.Helper()
 	old := tab.session
 	w, h := 80, 12

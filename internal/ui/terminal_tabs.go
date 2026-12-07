@@ -134,6 +134,27 @@ func resolveScrollbackOffset(s *terminal.Session, offset int, a scrollbackAnchor
 	return newSB, 0, false
 }
 
+func scrollbackAnchorUnchanged(s *terminal.Session, a scrollbackAnchor) bool {
+	if s == nil || s.VT == nil || s.AltScreen {
+		return true
+	}
+	sb := s.VT.Scrollback()
+	if sb == nil {
+		return !a.valid
+	}
+	lines := sb.Lines()
+	if len(lines) < a.prevSB {
+		return false
+	}
+	if !a.valid {
+		return len(lines) < sb.MaxLines()
+	}
+	if a.idx >= 0 && a.ptr != nil {
+		return a.idx < len(lines) && len(lines[a.idx]) > 0 && unsafe.SliceData(lines[a.idx]) == a.ptr
+	}
+	return len(lines) < sb.MaxLines()
+}
+
 func (tab *terminalTab) displayName(defaultShell string) string {
 	if tab == nil {
 		return filepath.Base(defaultShell)
@@ -446,10 +467,18 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		offset = a.termOffset
 	}
 	anchor := captureScrollbackAnchor(s, offset, tab.selection.Active || tab.selectMode)
-	hadSel := tab.selection.Active
-	prevSelText := ""
-	if hadSel {
-		prevSelText = extractTerminalSelection(tab)
+	prevSB := terminalScrollbackLen(s)
+	hasLiveSel := false
+	liveLo, liveHi := 1, 0
+	var prevLiveHash uint64
+	if tab.selection.Active && s.VT != nil {
+		start, end := tab.selection.ordered()
+		liveLo = max(start.Row, prevSB)
+		liveHi = min(end.Row, prevSB+s.VT.Height()-1)
+		if liveLo <= liveHi {
+			hasLiveSel = true
+			prevLiveHash = hashTerminalSelectionRange(s, tab.selection, liveLo, liveHi)
+		}
 	}
 
 	s.Feed(data)
@@ -460,23 +489,26 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 
 	// Keep the user's viewport pinned to the lines they are reading even when
 	// the scrollback buffer is full and evicts older lines.
+	evicted := 0
 	if s.AltScreen {
 		offset = 0
 		if !wasAlt {
-			tab.selection = termSelection{}
+			a.clearTerminalSelection(tab)
 		}
 		if tab.selectMode {
 			tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
 		}
 	} else {
 		if wasAlt {
-			tab.selection = termSelection{}
+			a.clearTerminalSelection(tab)
 			if tab.selectMode {
 				tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
 			}
 		}
 		if offset > 0 || tab.selection.Active || tab.selectMode {
-			newOffset, evicted, exact := resolveScrollbackOffset(s, offset, anchor)
+			var newOffset int
+			var exact bool
+			newOffset, evicted, exact = resolveScrollbackOffset(s, offset, anchor)
 			if offset > 0 {
 				offset = newOffset
 			}
@@ -485,17 +517,17 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 					// Scrollback was empty before Feed; if it now hit capacity, eviction
 					// may have shifted rows unpredictably, so clear the selection.
 					if sb := s.VT.Scrollback(); sb != nil && sb.Len() >= sb.MaxLines() {
-						tab.selection = termSelection{}
+						a.clearTerminalSelection(tab)
 					}
 				} else if !exact {
 					// Eviction count cannot be determined exactly; clear selection so
 					// copy never returns overwritten new output.
-					tab.selection = termSelection{}
+					a.clearTerminalSelection(tab)
 				} else if evicted > 0 {
 					tab.selection.Anchor.Row -= evicted
 					tab.selection.Head.Row -= evicted
 					if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
-						tab.selection = termSelection{}
+						a.clearTerminalSelection(tab)
 					}
 				}
 			}
@@ -507,13 +539,42 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 			}
 		}
 	}
-	if hadSel && tab.selection.Active && extractTerminalSelection(tab) != prevSelText {
-		// Child output overwrote cells inside the active selection (e.g. an
-		// AltScreen in-place redraw or carriage-return update); drop the stale
-		// selection so highlight and re-copy never diverge from what was selected.
-		a.clearTerminalSelection(tab)
-		if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
-			a.copyOwner = copyOwner{}
+	if tab.selection.Active {
+		newSB := terminalScrollbackLen(s)
+		if hasLiveSel {
+			newLo := liveLo - evicted
+			newHi := liveHi - evicted
+			if newLo < 0 || hashTerminalSelectionRange(s, tab.selection, newLo, newHi) != prevLiveHash {
+				// Child output overwrote cells inside the active selection (e.g. an
+				// AltScreen in-place redraw or carriage-return update); drop the stale
+				// selection and cancel any in-progress selection drag.
+				a.clearTerminalSelection(tab)
+			} else if tab.selection.Validated {
+				if newLo >= newSB {
+					// Reuse the verified live hash without scanning a second time.
+					tab.selection.ValidatedSeq = s.FeedSeq
+					tab.selection.ValidatedSB = newSB
+					tab.selection.ValidatedAlt = s.AltScreen
+					tab.selection.LiveStart = newLo
+					tab.selection.LiveEnd = newHi
+					tab.selection.LiveHash = prevLiveHash
+					if evicted > 0 || newSB != prevSB {
+						tab.selection.ValidatedAnchor = captureScrollbackAnchor(s, 0, true)
+					}
+				} else {
+					// Some or all selected live rows migrated into immutable scrollback;
+					// narrow the tracked live range to any remaining live rows.
+					a.recordTerminalSelectionValidation(tab)
+				}
+			}
+		} else if tab.selection.Validated {
+			// Selection lies strictly in immutable scrollback: O(1), 0 B/op.
+			tab.selection.ValidatedSeq = s.FeedSeq
+			tab.selection.ValidatedAlt = s.AltScreen
+			if evicted > 0 || newSB != prevSB {
+				tab.selection.ValidatedSB = newSB
+				tab.selection.ValidatedAnchor = captureScrollbackAnchor(s, 0, true)
+			}
 		}
 	}
 	tab.offset = offset
@@ -637,12 +698,9 @@ func (a *App) restartTerminal(tab *terminalTab) {
 	tab.agent, tab.agentName, tab.foreground = "", "", ""
 	tab.selectMode = false
 	tab.selectCursor = termPos{}
-	tab.selection = termSelection{}
+	a.clearTerminalSelection(tab)
 	if a.termMouseDrag.tab == tab {
 		a.clearTerminalMouseDrag()
-	}
-	if a.termSelectDrag.tab == tab {
-		a.clearTerminalSelectDrag()
 	}
 	a.termFind = nil
 	a.selectTerminal(tab)

@@ -1607,9 +1607,8 @@ func (a *App) drawProblemsPane(p *pane) {
 		a.put(r.X+1, r.Y+1, r.W-2, "No problems reported.", a.muted)
 		return
 	}
-	inProblemsCopy := a.copyMode && ((a.drag == "surfaceSelect" && a.copySurfaceDrag.Kind == copyBoxProblems) ||
-		(a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxProblems && a.copySel.PaneID == p.ID))
-	if a.focus == "problems" && !inProblemsCopy {
+	draggingProblems := a.copyMode && a.drag == "surfaceSelect" && a.copySurfaceDrag.Kind == copyBoxProblems
+	if a.focus == "problems" && !draggingProblems {
 		if a.problemSelected < a.problemTop {
 			a.problemTop = a.problemSelected
 		}

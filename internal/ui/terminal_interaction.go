@@ -17,10 +17,18 @@ type termPos struct {
 }
 
 type termSelection struct {
-	Active bool
-	Anchor termPos
-	Head   termPos
-	Mode   int // 0=char, 1=word, 2=line
+	Active          bool
+	Anchor          termPos
+	Head            termPos
+	Mode            int // 0=char, 1=word, 2=line
+	Validated       bool
+	ValidatedSeq    uint64
+	ValidatedSB     int
+	ValidatedAlt    bool
+	ValidatedAnchor scrollbackAnchor
+	LiveStart       int
+	LiveEnd         int
+	LiveHash        uint64
 }
 
 func (s termSelection) ordered() (termPos, termPos) {
@@ -406,9 +414,116 @@ func clampTerminalPos(s *terminal.Session, pos termPos) termPos {
 	return pos
 }
 
+// hashTerminalSelectionRange hashes the trimmed visible text of selected cells
+// within [rowLo, rowHi] using FNV-1a with zero heap allocations. Callers restrict
+// [rowLo, rowHi] to live screen rows so scrollback selections stay O(1) / 0 B/op.
+func hashTerminalSelectionRange(s *terminal.Session, sel termSelection, rowLo, rowHi int) uint64 {
+	const (
+		offset64   = 14695981039346656037
+		fnvPrime64 = 1099511628211
+	)
+	h := uint64(offset64)
+	if s == nil || s.VT == nil || !sel.Active || rowLo > rowHi {
+		return h
+	}
+	w := max(1, s.VT.Width())
+	maxRow := terminalScrollbackLen(s) + s.VT.Height() - 1
+	if maxRow < 0 {
+		return h
+	}
+	start, end := sel.ordered()
+	rowLo = max(0, max(rowLo, start.Row))
+	rowHi = min(maxRow, min(rowHi, end.Row))
+	if rowLo > rowHi {
+		return h
+	}
+	for row := rowLo; row <= rowHi; row++ {
+		c0, c1 := 0, w-1
+		if row == start.Row {
+			c0 = max(0, min(start.Col, w-1))
+		}
+		if row == end.Row {
+			c1 = max(0, min(end.Col, w-1))
+		}
+		if c0 > c1 {
+			h ^= '\n'
+			h *= fnvPrime64
+			continue
+		}
+		if c := terminalCellAt(s, row, c0); c != nil && c.Width == 0 && c0 > 0 {
+			c0--
+		}
+		pendingSpaces := 0
+		for col := c0; col <= c1; col++ {
+			cell := terminalCellAt(s, row, col)
+			if cell == nil {
+				pendingSpaces++
+				continue
+			}
+			if cell.Width == 0 {
+				continue
+			}
+			if cellConcealed(cell) {
+				cw := max(1, cell.Width)
+				pendingSpaces += min(cw, c1-col+1)
+				col += cw - 1
+				continue
+			}
+			if cell.Content == "" || cell.Content == " " {
+				pendingSpaces++
+			} else {
+				for range pendingSpaces {
+					h ^= ' '
+					h *= fnvPrime64
+				}
+				pendingSpaces = 0
+				for i := 0; i < len(cell.Content); i++ {
+					h ^= uint64(cell.Content[i])
+					h *= fnvPrime64
+				}
+			}
+			if cell.Width > 1 {
+				col += cell.Width - 1
+			}
+		}
+		h ^= '\n'
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func (a *App) recordTerminalSelectionValidation(tab *terminalTab) {
+	if tab == nil || tab.session == nil || tab.session.VT == nil || !tab.selection.Active {
+		return
+	}
+	s := tab.session
+	sbLen := terminalScrollbackLen(s)
+	start, end := tab.selection.ordered()
+	liveLo := max(start.Row, sbLen)
+	liveHi := min(end.Row, sbLen+s.VT.Height()-1)
+	tab.selection.Validated = true
+	tab.selection.ValidatedSeq = s.FeedSeq
+	tab.selection.ValidatedSB = sbLen
+	tab.selection.ValidatedAlt = s.AltScreen
+	tab.selection.ValidatedAnchor = captureScrollbackAnchor(s, 0, true)
+	tab.selection.LiveStart = liveLo
+	tab.selection.LiveEnd = liveHi
+	if liveLo <= liveHi {
+		tab.selection.LiveHash = hashTerminalSelectionRange(s, tab.selection, liveLo, liveHi)
+	} else {
+		tab.selection.LiveHash = 0
+	}
+}
+
 func (a *App) clearTerminalSelection(tab *terminalTab) {
 	if tab != nil {
 		tab.selection = termSelection{}
+		if a.termSelectDrag.tab == tab {
+			a.clearTerminalSelectDrag()
+		}
+		if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
+			a.copyOwner = copyOwner{}
+		}
 	}
 }
 
@@ -1321,6 +1436,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 		if a.copyMode && e.Modifiers()&tcell.ModShift != 0 && tab.selection.Active {
 			tab.selection.Head = pos
 			tab.selection.Mode = 0
+			tab.selection.Validated = false
 		} else {
 			tab.selection = termSelection{
 				Active: false,

@@ -32,21 +32,15 @@ type copyBoxRef struct {
 }
 
 type copyOwner struct {
-	Kind        copyBoxKind
-	PaneID      int
-	Doc         *editor.Document
-	TermTab     *terminalTab
-	DiffPane    int
-	TermText    string
-	HasTermText bool
+	Kind     copyBoxKind
+	PaneID   int
+	Doc      *editor.Document
+	TermTab  *terminalTab
+	DiffPane int
 }
 
 func (o copyOwner) sameTarget(other copyOwner) bool {
-	return o.Kind == other.Kind &&
-		o.PaneID == other.PaneID &&
-		o.Doc == other.Doc &&
-		o.TermTab == other.TermTab &&
-		o.DiffPane == other.DiffPane
+	return o == other
 }
 
 type copyEditorDragState struct {
@@ -320,15 +314,39 @@ func (a *App) isEditorDocVisible(paneID int, doc *editor.Document) (*pane, bool)
 }
 
 func (a *App) validateCopyTerminalSelection(tab *terminalTab) bool {
-	if tab == nil || tab.closed || !tab.selection.Active {
+	if tab == nil || tab.closed || !tab.selection.Active || tab.session == nil || tab.session.VT == nil {
 		return false
 	}
-	if a.copyMode && a.drag != "termSelect" && a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab && a.copyOwner.HasTermText {
-		if extractTerminalSelection(tab) != a.copyOwner.TermText {
+	s := tab.session
+	sel := &tab.selection
+	if !sel.Validated || a.drag == "termSelect" {
+		return true
+	}
+	// Fast path: feedTerminalTab already validated this FeedSeq (O(1), 0 B/op).
+	if sel.ValidatedSeq == s.FeedSeq {
+		return true
+	}
+	// Direct s.Feed() bypassed feedTerminalTab: validate only AltScreen/scrollback
+	// invariants and the bounded live-screen row range (0 B/op, never scanning scrollback).
+	if s.AltScreen != sel.ValidatedAlt {
+		a.clearTerminalSelection(tab)
+		return false
+	}
+	newSB := terminalScrollbackLen(s)
+	if newSB < sel.ValidatedSB || !scrollbackAnchorUnchanged(s, sel.ValidatedAnchor) {
+		a.clearTerminalSelection(tab)
+		return false
+	}
+	if sel.LiveStart <= sel.LiveEnd {
+		if newSB != sel.ValidatedSB || hashTerminalSelectionRange(s, *sel, sel.LiveStart, sel.LiveEnd) != sel.LiveHash {
 			a.clearTerminalSelection(tab)
-			a.copyOwner = copyOwner{}
 			return false
 		}
+	}
+	sel.ValidatedSeq = s.FeedSeq
+	if newSB != sel.ValidatedSB {
+		sel.ValidatedSB = newSB
+		sel.ValidatedAnchor = captureScrollbackAnchor(s, 0, true)
 	}
 	return true
 }
@@ -639,15 +657,9 @@ func (a *App) finishCopyTerminalDrag(tab *terminalTab) {
 	selected := extractTerminalSelection(tab)
 	if selected == "" {
 		a.clearTerminalSelection(tab)
-		if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
-			a.copyOwner = copyOwner{}
-		}
 		return
 	}
-	if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
-		a.copyOwner.TermText = selected
-		a.copyOwner.HasTermText = true
-	}
+	a.recordTerminalSelectionValidation(tab)
 	a.copyTerminalText(selected)
 }
 
@@ -1218,6 +1230,9 @@ func (a *App) dragSurfaceSelection(x, y int) {
 		if pos != sel.Anchor {
 			sel.Active = true
 		}
+	}
+	if d.Kind == copyBoxProblems {
+		a.problemSelected = row
 	}
 	snapshotProblemSelection(sel, info)
 }

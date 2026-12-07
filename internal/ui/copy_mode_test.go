@@ -1202,3 +1202,178 @@ func TestCopyModeEditorMultiCursorIgnoresEmptyCursors(t *testing.T) {
 	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
 	waitClipboard(t, a, "unselected_line\n")
 }
+
+func TestCopyModeTerminalRedrawDuringDragCancelsDrag(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(t, a, tab)
+	a.feedTerminalTab(tab, []byte("\x1b[?1049h\x1b[2J\x1b[HFIRST_ROW_NEVER_COPY\r\nsecond_row_abcdef\r\n"))
+	a.draw()
+
+	a.focus = "terminal"
+	a.key(altM())
+	r := a.panelRect
+
+	// Start dragging on row 2 (r.Y+1).
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+6, r.Y+1, tcell.Button1, tcell.ModNone))
+	if a.drag != "termSelect" || !tab.selection.Active {
+		t.Fatalf("expected active termSelect drag before overwrite: drag=%q active=%v", a.drag, tab.selection.Active)
+	}
+
+	// Child overwrites one character inside the active drag on row 2.
+	a.feedTerminalTab(tab, []byte("\x1b[2;4HX"))
+	if tab.selection.Active || a.drag == "termSelect" {
+		t.Fatalf("in-place overwrite during drag did not clear selection and cancel drag: active=%v drag=%q", tab.selection.Active, a.drag)
+	}
+
+	// Continuing to move the mouse while still held and releasing must NOT re-anchor at (0,0) or copy row 1.
+	a.mouse(tcell.NewEventMouse(r.X+9, r.Y+1, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+9, r.Y+1, tcell.ButtonNone, tcell.ModNone))
+	if tab.selection.Active || a.clipboard.Text != "" {
+		t.Fatalf("continued drag after cancel recreated selection or copied: active=%v clip=%q", tab.selection.Active, a.clipboard.Text)
+	}
+
+	// A fresh next drag works normally again.
+	a.clickTime = time.Time{}
+	dragMouse(a, r.X, r.Y+1, r.X+5, r.Y+1)
+	waitClipboard(t, a, "secXnd")
+}
+
+func TestCopyModeProblemsArrowKeysScrollAfterDragRelease(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	diagPath := filepath.Join(a.root, "sixty.go")
+	if err := os.WriteFile(diagPath, []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	diags := make([]lsp.Diagnostic, 60)
+	for i := range diags {
+		diags[i] = lsp.Diagnostic{
+			Severity: 1,
+			Message:  fmt.Sprintf("item_%02d", i),
+			Range:    lsp.Range{Start: lsp.Position{Line: i, Character: 0}, End: lsp.Position{Line: i, Character: 4}},
+		}
+	}
+	a.diagnostics[lsp.URI(diagPath)] = lsp.Diagnostics{URI: lsp.URI(diagPath), Diagnostics: diags}
+	a.execute("view.problems")
+	a.draw()
+
+	probPane := a.activePanelPane()
+	if probPane == nil || probPane.Kind != paneProblems {
+		t.Fatal("Problems pane did not open")
+	}
+	a.key(altM())
+	cr := a.problemsContentRect(probPane)
+
+	// Drag-select row 0 and release (leaving Copy Mode highlight active on row 0).
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, cr.X, cr.Y, cr.X+8, cr.Y)
+	waitUpdates(t, a, func() bool {
+		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+	})
+	if !a.copySel.Active {
+		t.Fatal("expected Problems Copy Mode highlight to stay active after release")
+	}
+
+	// Press Down arrow enough times to move past the initial viewport height.
+	steps := cr.H + 3
+	for range steps {
+		a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+		a.draw()
+	}
+	if a.problemSelected != steps {
+		t.Fatalf("problemSelected = %d, want %d", a.problemSelected, steps)
+	}
+	if a.problemTop <= 0 || a.problemSelected < a.problemTop || a.problemSelected >= a.problemTop+cr.H {
+		t.Fatalf("viewport did not follow Down arrows after drag release: selected=%d top=%d H=%d", a.problemSelected, a.problemTop, cr.H)
+	}
+}
+
+func setup10kScrollbackSelectedTab(tb testing.TB) (*App, *terminalTab) {
+	tb.Helper()
+	a, _ := testApp(tb)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(tb, a, tab)
+	var sb strings.Builder
+	sb.Grow(10050 * 48)
+	for i := 0; i < 10050; i++ {
+		fmt.Fprintf(&sb, "scrollback_line_%05d_payload_content_value\r\n", i)
+	}
+	a.feedTerminalTab(tab, []byte(sb.String()))
+	sbLen := terminalScrollbackLen(tab.session)
+	if sbLen < 9000 {
+		tb.Fatalf("expected large scrollback, got %d", sbLen)
+	}
+	// Select the entire scrollback history (strictly above live screen).
+	tab.selection = termSelection{
+		Active: true,
+		Anchor: termPos{Row: 0, Col: 0},
+		Head:   termPos{Row: sbLen - 1, Col: max(0, tab.session.Width-1)},
+		Mode:   2,
+	}
+	a.copyMode = true
+	a.copyOwner = copyOwner{Kind: copyBoxTerminal, PaneID: a.activePanelPane().ID, TermTab: tab}
+	a.recordTerminalSelectionValidation(tab)
+	return a, tab
+}
+
+func TestFeedTerminalTab10kScrollbackSelectionZeroAllocAndFastValidate(t *testing.T) {
+	a, tab := setup10kScrollbackSelectedTab(t)
+	// Rewrite a single cell on the unselected live screen without wrapping into scrollback.
+	payload := []byte("\x1b[1;1Hx")
+	a.feedTerminalTab(tab, payload)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		a.feedTerminalTab(tab, payload)
+		if !a.validateCopyTerminalSelection(tab) {
+			t.Fatal("valid 10k scrollback selection was invalidated by unselected live output")
+		}
+	})
+	if !tab.selection.Active {
+		t.Fatal("10k scrollback selection cleared unexpectedly during live screen updates")
+	}
+	if allocs > 0 {
+		t.Fatalf("feedTerminalTab + validateCopyTerminalSelection with 10k scrollback selection allocated %.1f allocs/op, want 0", allocs)
+	}
+
+	// Direct s.Feed() bypassing feedTerminalTab that evicts scrollback at full capacity
+	// must still invalidate the selection in O(1) without scanning scrollback.
+	tab.session.Feed([]byte("\x1b[999;1H\r\n\r\n"))
+	if a.validateCopyTerminalSelection(tab) || tab.selection.Active {
+		t.Fatal("direct s.Feed() scrollback eviction at capacity was not invalidated")
+	}
+}
+
+func BenchmarkFeedTerminalTab10kScrollbackSelection(b *testing.B) {
+	a, tab := setup10kScrollbackSelectedTab(b)
+	// Keep cursor anchored on the unselected live screen so all b.N iterations run
+	// with the full 10k-line scrollback selection actively retained.
+	payload := []byte("\x1b[1;1Hx")
+	a.feedTerminalTab(tab, payload)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		a.feedTerminalTab(tab, payload)
+		_ = a.validateCopyTerminalSelection(tab)
+	}
+	b.StopTimer()
+	if !tab.selection.Active {
+		b.Fatal("10k scrollback selection was unexpectedly cleared during benchmark")
+	}
+}
