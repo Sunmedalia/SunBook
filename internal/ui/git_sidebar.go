@@ -114,7 +114,7 @@ func (a *App) openGitFile() {
 		rel := a.git.Files[entry.File].Path
 		root := a.git.Root
 		var path string
-		if a.isRemote() {
+		if a.usesRemotePOSIXPaths() {
 			path = a.pathJoin(root, rel)
 		} else {
 			path = filepath.Join(filepath.FromSlash(root), filepath.FromSlash(rel))

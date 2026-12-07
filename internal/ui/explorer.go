@@ -140,7 +140,7 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 	var index fileIndex
 	if err == nil {
 		var ok bool
-		index, ok = buildFileIndexFor(req.ctx, req.root, files, req.ws.Target().IsRemote)
+		index, ok = buildFileIndexFor(req.ctx, req.root, files, usesRemotePOSIXTarget(req.ws.Target()))
 		if !ok {
 			return
 		}

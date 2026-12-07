@@ -594,14 +594,14 @@ func (a *App) readOpenDirectory(m *modal, dir string) {
 	m.Visible = nil
 	m.Empty = "Reading folder…"
 	ws := a.workspace()
-	isRemote := a.isRemote()
+	usePOSIX := a.usesRemotePOSIXPaths()
 	go func() {
 		entries, e := ws.ReadDir(a.ctx, dir)
 		var files []openEntry
 		if e == nil {
 			for _, d := range entries {
 				entryPath := filepath.Join(dir, d.Name)
-				if isRemote {
+				if usePOSIX {
 					entryPath = strings.TrimRight(dir, "/") + "/" + d.Name
 					if dir == "/" {
 						entryPath = "/" + d.Name

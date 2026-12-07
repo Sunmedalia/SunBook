@@ -44,9 +44,9 @@ func (a *App) canonicalFolderPath(dir string) string {
 		return canonicalFolderPath(dir)
 	}
 	if a.isRemote() {
-		clean := stdpath.Clean(dir)
+		clean := a.pathClean(dir)
 		if real, err := a.workspace().EvalSymlinks(a.ctx, clean); err == nil && real != "" {
-			clean = stdpath.Clean(real)
+			clean = a.pathClean(real)
 		}
 		return clean
 	}
@@ -230,7 +230,7 @@ func (a *App) updateWindowTitle() {
 	if a.screen == nil {
 		return
 	}
-	title := "SunBook — " + filepath.Base(a.root)
+	title := "SunBook — " + a.pathBase(a.root)
 	if t := a.workspace().Target(); t.IsRemote {
 		title += " [SSH: " + t.Authority() + "]"
 	}
@@ -271,7 +271,7 @@ func readOnlyBlockedCommand(id string) bool {
 
 func (a *App) trustCurrentFolder() {
 	if !a.readOnly && a.isFolderTrusted(a.root) {
-		a.notify("Folder " + filepath.Base(a.root) + " is already trusted (Edit mode)")
+		a.notify("Folder " + a.pathBase(a.root) + " is already trusted (Edit mode)")
 		return
 	}
 	a.promptTrustFolder(a.root, true)
@@ -559,10 +559,10 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.refreshGit()
 	a.syncDaemonState(true)
 	if readOnly {
-		a.notify("Opened folder " + filepath.Base(path) + " (Read-Only · click READ-ONLY to trust)")
+		a.notify("Opened folder " + a.pathBase(path) + " (Read-Only · click READ-ONLY to trust)")
 	} else if trustSaveErr != nil {
-		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode · session trust only: " + trustSaveErr.Error() + ")")
+		a.notify("Opened folder " + a.pathBase(path) + " (Edit mode · session trust only: " + trustSaveErr.Error() + ")")
 	} else {
-		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode)")
+		a.notify("Opened folder " + a.pathBase(path) + " (Edit mode)")
 	}
 }

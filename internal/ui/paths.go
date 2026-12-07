@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"sunbook/internal/lsp"
+	"sunbook/internal/workspace"
 )
 
 func (a *App) workspaceOS() string {
@@ -21,6 +22,14 @@ func (a *App) workspaceOS() string {
 	return runtime.GOOS
 }
 
+func usesRemotePOSIXTarget(t workspace.Target) bool {
+	return t.IsRemote && t.OS != "windows"
+}
+
+func (a *App) usesRemotePOSIXPaths() bool {
+	return a != nil && a.isRemote() && a.workspaceOS() != "windows"
+}
+
 func (a *App) lspURI(path string) string {
 	return lsp.URIForOS(path, a.workspaceOS())
 }
@@ -30,64 +39,64 @@ func (a *App) lspPath(uri string) string {
 }
 
 func (a *App) pathJoin(elem ...string) string {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return stdpath.Join(elem...)
 	}
 	return filepath.Join(elem...)
 }
 
 func (a *App) pathDir(p string) string {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return stdpath.Dir(p)
 	}
 	return filepath.Dir(p)
 }
 
 func (a *App) pathBase(p string) string {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return stdpath.Base(p)
 	}
 	return filepath.Base(p)
 }
 
 func (a *App) pathClean(p string) string {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return stdpath.Clean(p)
 	}
 	return filepath.Clean(p)
 }
 
 func (a *App) pathIsAbs(p string) bool {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return stdpath.IsAbs(p)
 	}
 	return filepath.IsAbs(p)
 }
 
 func (a *App) pathRel(base, target string) (string, error) {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return posixRel(base, target)
 	}
 	return filepath.Rel(base, target)
 }
 
 func (a *App) pathToSlash(p string) string {
-	if a != nil && a.isRemote() {
-		// Remote paths are already POSIX; preserve literal backslashes in filenames.
+	if a.usesRemotePOSIXPaths() {
+		// Remote POSIX paths already use '/'; preserve literal backslashes in filenames.
 		return p
 	}
 	return filepath.ToSlash(p)
 }
 
 func (a *App) hasTrailingPathSep(p string) bool {
-	if a != nil && a.isRemote() {
+	if a.usesRemotePOSIXPaths() {
 		return strings.HasSuffix(p, "/")
 	}
 	return strings.HasSuffix(p, "/") || (os.PathSeparator != '/' && strings.HasSuffix(p, string(os.PathSeparator)))
 }
 
 func (a *App) splitHomePrefix(p string) (rest string, ok bool) {
-	return splitHomePrefixFor(p, a != nil && a.isRemote())
+	return splitHomePrefixFor(p, a.usesRemotePOSIXPaths())
 }
 
 func splitHomePrefix(p string) (rest string, ok bool) {

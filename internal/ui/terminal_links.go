@@ -144,7 +144,7 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 		return ""
 	}
 	remote := a.isRemote()
-	if rest, ok := splitHomePrefixFor(candidate, remote); ok {
+	if rest, ok := a.splitHomePrefix(candidate); ok {
 		var home string
 		if remote {
 			home = a.workspace().Target().Home
