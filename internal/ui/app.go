@@ -305,6 +305,7 @@ type App struct {
 	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
 	dirSymCache                                           *dirSymbolCache
+	pendingLocalComp                                      *pendingLocalCompletion
 	completionCancel                                      context.CancelFunc
 	completionAcceptCancel                                context.CancelFunc
 	completionAcceptSeq                                   uint64

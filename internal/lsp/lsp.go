@@ -388,6 +388,7 @@ type Client struct {
 	onProgress        func()
 	watchedFiles      map[string][]FileSystemWatcher
 	dynamicCompletion map[string]completionProviderOptions
+	docLangs          map[string]string
 	progressTokens    map[string]string
 	progressOrder     []string
 	incremental       bool
@@ -547,7 +548,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
 			"completion": map[string]any{
-				"dynamicRegistration": false,
+				"dynamicRegistration": true,
 				"contextSupport":      true,
 				"completionItem": map[string]any{
 					"snippetSupport":       false,
@@ -871,6 +872,14 @@ func (c *Client) Request(parent context.Context, method string, p any, cb func(j
 	}
 }
 func (c *Client) Open(path, lang, contents string, version int) {
+	if path != "" {
+		c.handlerMu.Lock()
+		if c.docLangs == nil {
+			c.docLangs = make(map[string]string)
+		}
+		c.docLangs[filepath.Clean(path)] = lang
+		c.handlerMu.Unlock()
+	}
 	c.Notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": URI(path), "languageId": lang, "version": version, "text": contents}})
 }
 func (c *Client) Change(path, contents string, version int) {
@@ -908,6 +917,11 @@ func (c *Client) CloseDocument(path string) {
 	c.queueMu.Lock()
 	delete(c.synced, path)
 	c.queueMu.Unlock()
+	if path != "" {
+		c.handlerMu.Lock()
+		delete(c.docLangs, filepath.Clean(path))
+		c.handlerMu.Unlock()
+	}
 	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": URI(path)}})
 }
 func (c *Client) track(path string, b *text.Buffer) syncedBuffer {
@@ -1066,6 +1080,32 @@ func cloneRangePtr(r *Range) *Range {
 	return &cp
 }
 
+// mergeRawJSONField injects key=val into a JSON object raw message when key is
+// absent or null, preserving all other (including server-specific unknown) keys.
+func mergeRawJSONField(raw json.RawMessage, key string, val json.RawMessage) json.RawMessage {
+	trimmedRaw := bytes.TrimSpace(raw)
+	trimmedVal := bytes.TrimSpace(val)
+	if len(trimmedRaw) == 0 || trimmedRaw[0] != '{' || len(trimmedVal) == 0 || string(trimmedVal) == "null" {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedRaw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	if existing, ok := obj[key]; ok {
+		et := bytes.TrimSpace(existing)
+		if len(et) > 0 && string(et) != "null" {
+			return raw
+		}
+	}
+	obj[key] = append(json.RawMessage(nil), trimmedVal...)
+	merged, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return merged
+}
+
 func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -1095,6 +1135,7 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				}
 				if len(it.Data) == 0 && len(defaults.Data) > 0 {
 					it.Data = append(json.RawMessage(nil), defaults.Data...)
+					it.Raw = mergeRawJSONField(it.Raw, "data", it.Data)
 				}
 				if it.TextEdit == nil && (defRange != nil || defInsert != nil || defReplace != nil) {
 					newText := it.TextEditText

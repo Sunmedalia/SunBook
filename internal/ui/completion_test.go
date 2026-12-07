@@ -843,11 +843,11 @@ func handle(st *AppState) {
 	}
 
 	// Trigger local completion after `st.` (no LSP attached).
+	// Do NOT call requestCompletion a second time: the pending cold-cache request
+	// must automatically populate completions once the sibling AST scan finishes.
 	a.requestCompletion(true)
-	// Wait for async sibling AST cache to populate and refresh completion.
 	drainCompletionUpdate(t, a, func() bool {
 		if a.completion == nil {
-			a.requestCompletion(true)
 			return false
 		}
 		labels := map[string]bool{}
@@ -869,6 +869,165 @@ func handle(st *AppState) {
 	}
 	if a.completion.SourceLabel != "Local" {
 		t.Fatalf("expected SourceLabel=Local, got %q", a.completion.SourceLabel)
+	}
+}
+
+func TestLSPSortTextMixedWithOmittedIsPermutationInvariant(t *testing.T) {
+	items := []completionCandidate{
+		{Item: lsp.Completion{Label: "GetAlpha", Kind: 6, SortText: "1"}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "GetGamma", Kind: 5, SortText: "2"}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "GetBeta", Kind: 2}, Source: completionSrcLSP}, // SortText omitted -> defaults to Label
+	}
+	perms := [][3]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	want := []string{"GetAlpha", "GetGamma", "GetBeta"}
+	for _, p := range perms {
+		a, _ := testApp(t)
+		insertSource(a, "svc.Get")
+		a.view().Set(7, false)
+		d := a.view().Doc
+		a.completion = &completionState{
+			Doc:       d,
+			Version:   d.Buffer.Version,
+			Head:      7,
+			Anchor:    4,
+			HasAnchor: true,
+			FetchHead: 7,
+			FromLSP:   true,
+			AllItems:  []completionCandidate{items[p[0]], items[p[1]], items[p[2]]},
+		}
+		a.refilterCompletion()
+		if a.completion == nil || len(a.completion.Items) != 3 {
+			t.Fatalf("perm %v: expected 3 items, got %+v", p, a.completion)
+		}
+		for i, w := range want {
+			if a.completion.Items[i].Label != w {
+				t.Fatalf("perm %v: item[%d] = %q, want %q (all=%+v)", p, i, a.completion.Items[i].Label, w, a.completion.Items)
+			}
+		}
+	}
+}
+
+func TestLocalCompletionColdDirCacheRefreshesAndHonorsCancellation(t *testing.T) {
+	setup := func(t *testing.T) (*App, *editor.Document) {
+		t.Helper()
+		a, _ := testApp(t)
+		siblingSrc := "package demo\ntype AppState struct { WorkspaceRoot string }\nfunc (st *AppState) ReloadConfig() error { return nil }\n"
+		if err := os.WriteFile(filepath.Join(a.root, "state.go"), []byte(siblingSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "handler.go")
+		src := "package demo\nfunc handle(st *AppState) {\n\tst.Reload\n}\n"
+		d.Buffer = text.New(src)
+		pos := strings.Index(src, "st.Reload") + len("st.Reload")
+		a.view().Set(pos, false)
+		return a, d
+	}
+
+	t.Run("first_miss_refreshes_automatically_when_dir_index_finishes", func(t *testing.T) {
+		a, _ := setup(t)
+		// Single request on cold cache: active file has no Reload* member, so
+		// popup starts nil while pendingLocalComp waits for async sibling indexing.
+		a.requestCompletion(true)
+		if a.completion != nil {
+			t.Fatalf("expected empty initial completion before async sibling index finishes, got %+v", a.completion.Items)
+		}
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "ReloadConfig"
+		})
+	})
+
+	t.Run("cursor_move_cancels_pending_cold_cache_refresh", func(t *testing.T) {
+		a, _ := setup(t)
+		a.requestCompletion(true)
+		// Move cursor away before sibling indexing finishes.
+		a.view().Set(0, false)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !a.dirSymbolsLoading(a.view().Doc) {
+				break
+			}
+			select {
+			case fn := <-a.updates:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if a.completion != nil {
+			t.Fatalf("expected moved cursor to cancel pending local completion, got %+v", a.completion.Items)
+		}
+	})
+
+	t.Run("escape_cancels_pending_cold_cache_refresh", func(t *testing.T) {
+		a, _ := setup(t)
+		a.requestCompletion(true)
+		a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !a.dirSymbolsLoading(a.view().Doc) {
+				break
+			}
+			select {
+			case fn := <-a.updates:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if a.completion != nil {
+			t.Fatalf("expected Esc to cancel pending local completion, got %+v", a.completion.Items)
+		}
+	})
+}
+
+func TestLocalCompletionWindowIgnoresBlockCommentStartingBeforeWindow(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "large_comment.go")
+
+	// Construct a >128 KiB block comment that opens before winStart and contains
+	// ReviewLeakIdentifier inside the active ±128 KiB window.
+	var sb strings.Builder
+	sb.WriteString("package demo\n/*\n")
+	sb.WriteString(strings.Repeat("comment padding line for crossing 128KiB window boundary\n", 2600))
+	sb.WriteString("ReviewLeakIdentifier should never be suggested\n")
+	sb.WriteString("*/\nfunc RevisePlan() {}\nfunc run() {\n\tRevi\n}\n")
+	src := sb.String()
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "\tRevi\n") + len("\tRevi")
+	a.view().Set(pos, false)
+
+	// Verify both BEFORE Tree-sitter syntaxDocs finishes parsing (lexical state path)
+	// AND AFTER syntaxDocs is synced (lexical state + AST NonCodeRanges path).
+	for _, withAST := range []bool{false, true} {
+		a.dismissCompletion()
+		if withAST {
+			sdoc := syntax.Open(d.Path, []byte(src))
+			if sdoc == nil {
+				t.Fatal("failed to parse Go syntax doc")
+			}
+			defer sdoc.Close()
+			a.syntaxDocs = map[*editor.Document]*docSyntaxState{
+				d: {doc: sdoc, docBuffer: d.Buffer, docVersion: d.Buffer.Version, path: d.Path, buffer: d.Buffer, symbols: sdoc.CompletionSymbols()},
+			}
+		} else {
+			a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+		}
+		a.requestCompletion(true)
+		if a.completion == nil || len(a.completion.Items) == 0 {
+			t.Fatalf("withAST=%v: expected RevisePlan in completions", withAST)
+		}
+		labels := map[string]bool{}
+		for _, it := range a.completion.Items {
+			labels[it.Label] = true
+		}
+		if labels["ReviewLeakIdentifier"] {
+			t.Fatalf("withAST=%v: block comment identifier starting before winStart leaked into completion: %+v", withAST, a.completion.Items)
+		}
+		if !labels["RevisePlan"] {
+			t.Fatalf("withAST=%v: expected RevisePlan after closing block comment, got %+v", withAST, a.completion.Items)
+		}
 	}
 }
 

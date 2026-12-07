@@ -17,18 +17,19 @@ import (
 )
 
 const (
-	completionMaxVisibleItems  = 200
-	completionTriggerDelay     = 30 * time.Millisecond
-	completionLSPDelay         = 120 * time.Millisecond
-	completionLocalDelay       = 80 * time.Millisecond
-	completionIncompleteDelay  = 80 * time.Millisecond
-	completionResolveDelay     = 60 * time.Millisecond
-	completionAcceptResolveMax = 400 * time.Millisecond
-	completionActiveWinRadius  = 128 * 1024
-	completionOtherDocMaxBytes = 64 * 1024
-	completionOtherDocMaxCount = 8
-	completionOtherDocMaxSyms  = 1000
-	completionLocalMinPrefix   = 2
+	completionMaxVisibleItems   = 200
+	completionTriggerDelay      = 30 * time.Millisecond
+	completionLSPDelay          = 120 * time.Millisecond
+	completionLocalDelay        = 80 * time.Millisecond
+	completionIncompleteDelay   = 80 * time.Millisecond
+	completionResolveDelay      = 60 * time.Millisecond
+	completionAcceptResolveMax  = 400 * time.Millisecond
+	completionActiveWinRadius   = 128 * 1024
+	completionLexStateMaxPrefix = 4 * 1024 * 1024
+	completionOtherDocMaxBytes  = 64 * 1024
+	completionOtherDocMaxCount  = 8
+	completionOtherDocMaxSyms   = 1000
+	completionLocalMinPrefix    = 2
 )
 
 type completionSource uint8
@@ -64,6 +65,18 @@ type completionRequestState struct {
 	Snapshot   *text.Buffer
 	Txns       [][]text.Edit
 	Unmappable bool
+}
+
+type pendingLocalCompletion struct {
+	Doc        *editor.Document
+	Version    int
+	Head       int
+	Anchor     int
+	MemberCtx  bool
+	Receiver   string
+	Dir        string
+	LangFamily string
+	Manual     bool
 }
 
 type completionState struct {
@@ -102,6 +115,7 @@ func (a *App) cancelCompletionAccept() {
 
 func (a *App) cancelCompletion() {
 	a.cancelCompletionAccept()
+	a.pendingLocalComp = nil
 	if a.completionCancel != nil {
 		a.completionCancel()
 		a.completionCancel = nil
@@ -166,7 +180,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 	prefix := d.Buffer.Slice(anchor, head)
 	receiver, memberCtx := memberContextBeforeAnchor(d.Buffer, anchor, triggerChar)
 	c := a.opened[d]
-	hasLSP := c != nil && c.Supports("completionProvider")
+	hasLSP := c != nil && c.SupportsCompletion(d.Path)
 
 	if !hasLSP {
 		if !a.cfg.LocalCompletionFallback() {
@@ -198,7 +212,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 		}
 		prevStart := d.Buffer.Prev(head)
 		prevStr := d.Buffer.Slice(prevStart, head)
-		isTrig := matchesTriggerChar(c.CompletionTriggerCharacters(), prevStr)
+		isTrig := matchesTriggerChar(c.CompletionTriggerCharactersFor(d.Path), prevStr)
 		if !isTrig && !isCompletionIdentRuneString(prevStr) {
 			return
 		}
@@ -425,6 +439,7 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 		return
 	}
 	a.cancelCompletionAccept()
+	a.pendingLocalComp = nil
 	lastEdits := d.Buffer.LastEdits
 	if req := a.completionReq; req != nil {
 		if req.Doc != d || len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
@@ -497,9 +512,31 @@ func (a *App) localCompletionSourceLabel(d *editor.Document) string {
 }
 
 func (a *App) applyLocalCompletion(d *editor.Document, head, anchor int, memberCtx bool, receiver string, manual bool) {
+	a.pendingLocalComp = nil
 	candidates := a.collectLocalCompletions(d, head, anchor, memberCtx, receiver)
+	dirLoading := a.dirSymbolsLoading(d)
+	recordPending := func() {
+		if !dirLoading || d == nil || d.Path == "" || !syntax.IsCodeLanguage(d.Path) {
+			return
+		}
+		a.pendingLocalComp = &pendingLocalCompletion{
+			Doc:        d,
+			Version:    d.Buffer.Version,
+			Head:       head,
+			Anchor:     anchor,
+			MemberCtx:  memberCtx,
+			Receiver:   receiver,
+			Dir:        filepath.Clean(filepath.Dir(d.Path)),
+			LangFamily: syntax.LanguageFamily(d.Path),
+			Manual:     manual,
+		}
+	}
 	if len(candidates) == 0 {
 		a.completion = nil
+		if dirLoading {
+			recordPending()
+			return
+		}
 		if manual {
 			a.notify("No completions")
 		}
@@ -520,12 +557,17 @@ func (a *App) applyLocalCompletion(d *editor.Document, head, anchor int, memberC
 	}
 	a.completion = st
 	a.refilterCompletion()
-	if a.completion == nil && manual {
-		a.notify("No completions")
+	if a.completion == nil {
+		if dirLoading {
+			recordPending()
+			return
+		}
+		if manual {
+			a.notify("No completions")
+		}
+		return
 	}
-	if a.completion != nil {
-		a.clearInlineCompletion()
-	}
+	a.clearInlineCompletion()
 }
 
 // collectLocalCompletions gathers purified LSP-free completions from:
@@ -675,17 +717,34 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 	}
 
 	// 4. Active buffer code-only (comment/string-stripped) window scan.
+	// Snap window edges to full line boundaries and carry the multi-line
+	// lexical state (plus exact Tree-sitter non-code ranges when synced) so
+	// block comments or raw/triple-quoted strings opening before winStart
+	// never leak identifiers into completion.
 	winStart := max(0, head-completionActiveWinRadius)
 	winEnd := min(b.Len(), head+completionActiveWinRadius)
 	if winStart > 0 {
-		winStart = b.Next(winStart)
+		r, _ := b.Position(winStart)
+		winStart = b.LineStart(r)
 	}
 	if winEnd < b.Len() {
-		winEnd = b.Prev(winEnd)
+		r, _ := b.Position(winEnd)
+		winEnd = b.LineEnd(r)
 	}
 	if winStart < winEnd {
+		var initState syntax.LexState
+		if winStart > 0 && winStart <= completionLexStateMaxPrefix {
+			initState = syntax.ScanCodeLexState(d.Path, b.Slice(0, winStart))
+		}
+		var astNonCode []syntax.ByteRange
+		if st := a.syntaxDocs[d]; st != nil && st.doc != nil && st.docBuffer == b && st.docVersion == b.Version {
+			astNonCode = st.doc.NonCodeRanges(winStart, winEnd)
+		}
 		window := b.Slice(winStart, winEnd)
-		syntax.ScanCodeIdentifiers(d.Path, window, winStart, anchor, head, func(word string, off int, isMem, isCall bool, owner string) {
+		syntax.ScanCodeIdentifiersWithState(d.Path, window, initState, winStart, anchor, head, func(word string, off int, isMem, isCall bool, owner string) {
+			if offsetInByteRanges(off, astNonCode) {
+				return
+			}
 			if memberCtx && !isMem {
 				return
 			}
@@ -873,12 +932,21 @@ const (
 	matchTierExact         = 6
 )
 
+func offsetInByteRanges(off int, ranges []syntax.ByteRange) bool {
+	if len(ranges) == 0 {
+		return false
+	}
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].End > off })
+	return i < len(ranges) && off >= ranges[i].Start && off < ranges[i].End
+}
+
 type rankedCompletion struct {
 	cand       completionCandidate
 	tier       int
 	subScore   int
 	kindRank   int
 	identLen   int
+	sortKey    string
 	deprecated bool
 	order      int
 }
@@ -1221,12 +1289,17 @@ func (a *App) refilterCompletion() {
 		if !ok {
 			continue
 		}
+		sortKey := cand.Item.SortText
+		if sortKey == "" {
+			sortKey = cand.Item.Label
+		}
 		ranked = append(ranked, rankedCompletion{
 			cand:       cand,
 			tier:       tier,
 			subScore:   subScore,
 			kindRank:   completionKindRank(cand.Item.Kind),
 			identLen:   identLen,
+			sortKey:    sortKey,
 			deprecated: cand.Item.IsDeprecated(),
 			order:      i,
 		})
@@ -1251,14 +1324,14 @@ func (a *App) refilterCompletion() {
 			return ri.tier > rj.tier
 		}
 
-		// LSP items: preserve server semantic ranking (Preselect & SortText) within each tier.
+		// LSP items: strict weak ordering preserving Preselect and LSP 3.17
+		// SortText (defaulting to Label when omitted) within each match tier.
 		if ri.cand.Source == completionSrcLSP && rj.cand.Source == completionSrcLSP {
 			if ri.cand.Item.Preselect != rj.cand.Item.Preselect {
 				return ri.cand.Item.Preselect
 			}
-			si, sj := ri.cand.Item.SortText, rj.cand.Item.SortText
-			if si != "" && sj != "" && si != sj {
-				return si < sj
+			if ri.sortKey != rj.sortKey {
+				return ri.sortKey < rj.sortKey
 			}
 			if ri.subScore != rj.subScore {
 				return ri.subScore > rj.subScore
@@ -1268,17 +1341,6 @@ func (a *App) refilterCompletion() {
 			}
 			if ri.identLen != rj.identLen {
 				return ri.identLen < rj.identLen
-			}
-			if si != sj {
-				if si == "" {
-					si = ri.cand.Item.Label
-				}
-				if sj == "" {
-					sj = rj.cand.Item.Label
-				}
-				if si != sj {
-					return si < sj
-				}
 			}
 			return ri.order < rj.order
 		}
@@ -1355,10 +1417,10 @@ func (a *App) handleCompletionAfterType(typed string) {
 	d := v.Doc
 	head := v.Head()
 	client := a.opened[d]
-	hasLSP := client != nil && client.Supports("completionProvider")
+	hasLSP := client != nil && client.SupportsCompletion(d.Path)
 
 	// Check LSP-advertised trigger characters first (e.g. '.', ':', '>', '/', '@').
-	if hasLSP && matchesTriggerChar(client.CompletionTriggerCharacters(), typed) {
+	if hasLSP && matchesTriggerChar(client.CompletionTriggerCharactersFor(d.Path), typed) {
 		a.dismissCompletion()
 		if a.cfg.AutoTriggerCompletion() {
 			a.scheduleCompletion(completionTriggerDelay, 2, typed)
@@ -1469,7 +1531,7 @@ func (a *App) handleCompletionAfterBackspace() {
 	}
 	a.refilterCompletion()
 	if shouldRefetch && a.cfg.AutoTriggerCompletion() {
-		if client := a.opened[v.Doc]; client != nil && client.Supports("completionProvider") {
+		if client := a.opened[v.Doc]; client != nil && client.SupportsCompletion(v.Doc.Path) {
 			a.scheduleCompletion(completionIncompleteDelay, 1, "")
 		}
 	}
@@ -1576,7 +1638,7 @@ func (a *App) scheduleCompletionResolve() {
 		return
 	}
 	client := a.opened[c.Doc]
-	if client == nil || !client.SupportsCompletionResolve() {
+	if client == nil || !client.SupportsCompletionResolveFor(c.Doc.Path) {
 		return
 	}
 	cand := c.VisibleCandidates[c.Selected]
@@ -1607,7 +1669,7 @@ func (a *App) runScheduledCompletionResolve(now time.Time) {
 		return
 	}
 	client := a.opened[d]
-	if client == nil || !client.SupportsCompletionResolve() {
+	if client == nil || !client.SupportsCompletionResolveFor(d.Path) {
 		return
 	}
 	sel := c.Selected
@@ -1883,7 +1945,7 @@ func (a *App) acceptCompletion() {
 	hasAnchor := c.HasAnchor
 
 	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 && len(cand.Item.Data) > 0 {
-		if client := a.opened[d]; client != nil && client.SupportsCompletionResolve() {
+		if client := a.opened[d]; client != nil && client.SupportsCompletionResolveFor(d.Path) {
 			a.cancelCompletionAccept()
 			acceptSeq := a.completionAcceptSeq
 			ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)

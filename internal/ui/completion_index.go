@@ -52,11 +52,25 @@ func (a *App) ensureDirSymbolCache() *dirSymbolCache {
 }
 
 func (a *App) clearDirSymbols() {
+	a.pendingLocalComp = nil
 	if a.dirSymCache == nil {
 		return
 	}
 	a.dirSymCache.gen++
 	clear(a.dirSymCache.entries)
+}
+
+func (a *App) dirSymbolsLoading(d *editor.Document) bool {
+	if a.dirSymCache == nil || d == nil || d.Path == "" || !syntax.IsCodeLanguage(d.Path) {
+		return false
+	}
+	dir := filepath.Clean(filepath.Dir(d.Path))
+	langFamily := syntax.LanguageFamily(d.Path)
+	if dir == "" || dir == "." || langFamily == "" {
+		return false
+	}
+	entry := a.dirSymCache.entries[dirSymbolCacheKey{dir: dir, langFamily: langFamily}]
+	return entry != nil && entry.loading
 }
 
 func (a *App) invalidateDirSymbols(dir string) {
@@ -215,14 +229,38 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 			cur.fetchedAt = time.Now()
 			cur.loading = false
 
-			// If a local completion popup is still open on a document in this
+			// If a local completion popup is already open on a document in this
 			// directory, refresh it smoothly with the newly indexed sibling symbols.
 			if c := a.completion; c != nil && !c.FromLSP && c.Doc != nil && c.Doc.Path != "" {
 				if filepath.Clean(filepath.Dir(c.Doc.Path)) == dir && syntax.LanguageFamily(c.Doc.Path) == langFamily {
-					if a.view() != nil && a.view().Doc == c.Doc && c.Doc.Buffer.Version == c.Version {
+					if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
+						a.view() != nil && a.view().Doc == c.Doc && c.Doc.Buffer.Version == c.Version &&
+						len(a.view().Selections) == 1 && a.view().Selections[0].Empty() {
 						a.applyLocalCompletion(c.Doc, a.view().Head(), c.Anchor, c.MemberCtx, c.Receiver, false)
 					}
 				}
+				return
+			}
+
+			// Otherwise, if a cold-cache local completion found no immediate match
+			// while waiting on this directory index, re-evaluate it once indexed
+			// after verifying document, cursor, buffer version, and cancellation state.
+			if p := a.pendingLocalComp; p != nil && p.Dir == dir && p.LangFamily == langFamily {
+				a.pendingLocalComp = nil
+				if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
+					return
+				}
+				v := a.view()
+				if v == nil || v.Doc != p.Doc || p.Doc.Buffer == nil || p.Doc.Buffer.Version != p.Version {
+					return
+				}
+				if len(v.Selections) != 1 || !v.Selections[0].Empty() || v.Head() != p.Head {
+					return
+				}
+				if client := a.opened[p.Doc]; client != nil && client.SupportsCompletion(p.Doc.Path) {
+					return
+				}
+				a.applyLocalCompletion(p.Doc, p.Head, p.Anchor, p.MemberCtx, p.Receiver, p.Manual)
 			}
 		})
 	}()

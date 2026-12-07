@@ -225,56 +225,182 @@ func TestEditsLSP317ClampingAndSurrogateSafety(t *testing.T) {
 	}
 }
 
+func TestResolveCompletionMergesInheritedItemDefaultsData(t *testing.T) {
+	var resolvedParams map[string]any
+	c := startInMemoryClient(t, map[string]any{
+		"completionProvider": map[string]any{
+			"resolveProvider": true,
+		},
+	}, func(method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "textDocument/completion":
+			return map[string]any{
+				"isIncomplete": false,
+				"itemDefaults": map[string]any{
+					"data": map[string]any{"import": "fmt", "slot": 7},
+				},
+				"items": []map[string]any{{
+					"label":             "Println",
+					"kind":              3,
+					"customVendorField": "preserve-me",
+				}},
+			}, nil
+		case "completionItem/resolve":
+			_ = json.Unmarshal(params, &resolvedParams)
+			return map[string]any{
+				"label":  "Println",
+				"detail": "func(a ...any) (int, error)",
+				"additionalTextEdits": []map[string]any{{
+					"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+					"newText": "import \"fmt\"\n",
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	listCh := make(chan CompletionList, 1)
+	c.Completion(context.Background(), "/tmp/main.go", Position{Line: 3, Character: 4}, 1, "", func(l CompletionList, err error) {
+		if err != nil {
+			t.Errorf("Completion error: %v", err)
+		}
+		listCh <- l
+	})
+	list := <-listCh
+	if len(list.Items) != 1 {
+		t.Fatalf("expected 1 completion item, got %+v", list.Items)
+	}
+
+	resCh := make(chan Completion, 1)
+	c.ResolveCompletion(context.Background(), list.Items[0], func(res Completion, err error) {
+		if err != nil {
+			t.Errorf("ResolveCompletion error: %v", err)
+		}
+		resCh <- res
+	})
+	res := <-resCh
+	if len(res.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected resolved additionalTextEdits, got %+v", res)
+	}
+	if resolvedParams == nil {
+		t.Fatal("server did not receive completionItem/resolve params")
+	}
+	if resolvedParams["customVendorField"] != "preserve-me" {
+		t.Fatalf("expected unknown vendor field preserved in resolve params, got %#v", resolvedParams)
+	}
+	dataObj, ok := resolvedParams["data"].(map[string]any)
+	if !ok || dataObj["import"] != "fmt" || dataObj["slot"] != float64(7) {
+		t.Fatalf("expected inherited itemDefaults.data merged into resolve RPC params, got %#v", resolvedParams["data"])
+	}
+}
+
 func TestDynamicCompletionCapabilityRegistrationAndProgress(t *testing.T) {
+	root := t.TempDir()
 	clientConn, serverConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var serverRPC *jsonrpc2.Conn
-	serverRPC = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), completionTestServer{
-		caps: map[string]any{}, // Empty static capabilities — server will register dynamically.
-		handle: func(method string, params json.RawMessage) (any, error) {
+	registered := make(chan bool, 1)
+	var negotiatedDynReg bool
+
+	serverRPC = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			var p struct {
+				Capabilities struct {
+					TextDocument struct {
+						Completion struct {
+							DynamicRegistration bool `json:"dynamicRegistration"`
+						} `json:"completion"`
+					} `json:"textDocument"`
+				} `json:"capabilities"`
+			}
+			if req.Params != nil {
+				_ = json.Unmarshal(*req.Params, &p)
+			}
+			negotiatedDynReg = p.Capabilities.TextDocument.Completion.DynamicRegistration
+			// Empty static capabilities: server relies on negotiated dynamic registration.
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		case "initialized":
+			if negotiatedDynReg {
+				go func() {
+					var out any
+					err := conn.Call(ctx, "client/registerCapability", map[string]any{
+						"registrations": []map[string]any{{
+							"id":     "comp-java",
+							"method": "textDocument/completion",
+							"registerOptions": map[string]any{
+								"documentSelector": []map[string]any{{
+									"language": "java",
+									"scheme":   "file",
+									"pattern":  "**/*.java",
+								}},
+								"triggerCharacters": []string{".", "@"},
+								"resolveProvider":   true,
+							},
+						}},
+					}, &out)
+					registered <- (err == nil)
+				}()
+			} else {
+				registered <- false
+			}
 			return nil, nil
-		},
-	})
+		case "shutdown":
+			return nil, nil
+		default:
+			return nil, nil
+		}
+	}))
 	defer func() {
 		_ = serverRPC.Close()
 		_ = serverConn.Close()
 	}()
 
-	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "fake-jdtls"}, clientConn, nil, nil, func(Diagnostics) {}, func(string) {})
+	c, err := StartStream(ctx, root, config.Server{Command: "fake-jdtls"}, clientConn, nil, nil, func(Diagnostics) {}, func(string) {})
 	if err != nil {
 		t.Fatalf("StartStream: %v", err)
 	}
 	defer c.Close()
 
-	if c.Supports("completionProvider") {
-		t.Fatal("expected completionProvider false before dynamic registration")
+	if !negotiatedDynReg {
+		t.Fatal("expected initialize handshake to advertise textDocument.completion.dynamicRegistration = true")
+	}
+	select {
+	case ok := <-registered:
+		if !ok {
+			t.Fatal("dynamic completion registration failed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dynamic completion registration")
 	}
 
-	var out any
-	err = serverRPC.Call(ctx, "client/registerCapability", map[string]any{
-		"registrations": []map[string]any{{
-			"id":     "comp-1",
-			"method": "textDocument/completion",
-			"registerOptions": map[string]any{
-				"triggerCharacters": []string{".", "@"},
-				"resolveProvider":   true,
-			},
-		}},
-	}, &out)
-	if err != nil {
-		t.Fatalf("registerCapability failed: %v", err)
+	javaPath := root + "/src/Main.java"
+	mdPath := root + "/README.md"
+	c.Open(javaPath, "java", "class Main {}", 1)
+	c.Open(mdPath, "markdown", "# Readme", 1)
+
+	if !c.SupportsCompletion(javaPath) {
+		t.Fatal("expected SupportsCompletion true for matching Java document")
 	}
-	if !c.Supports("completionProvider") {
-		t.Fatal("expected Supports(completionProvider) true after dynamic registration")
+	if !c.SupportsCompletionResolveFor(javaPath) {
+		t.Fatal("expected SupportsCompletionResolveFor true for matching Java document")
 	}
-	if !c.SupportsCompletionResolve() {
-		t.Fatal("expected SupportsCompletionResolve true after dynamic registration")
-	}
-	trigs := c.CompletionTriggerCharacters()
+	trigs := c.CompletionTriggerCharactersFor(javaPath)
 	if len(trigs) != 2 || trigs[0] != "." || trigs[1] != "@" {
-		t.Fatalf("unexpected dynamic triggerCharacters: %+v", trigs)
+		t.Fatalf("unexpected dynamic triggerCharacters for Java doc: %+v", trigs)
+	}
+
+	// Non-matching documentSelector must NOT inherit Java's dynamic registration.
+	if c.SupportsCompletion(mdPath) {
+		t.Fatal("expected SupportsCompletion false for non-matching markdown document")
+	}
+	if c.SupportsCompletionResolveFor(mdPath) {
+		t.Fatal("expected SupportsCompletionResolveFor false for non-matching markdown document")
+	}
+	if mdTrigs := c.CompletionTriggerCharactersFor(mdPath); len(mdTrigs) != 0 {
+		t.Fatalf("expected no triggerCharacters for non-matching doc, got %+v", mdTrigs)
 	}
 
 	// Verify $/progress begin -> end updates ProgressStatus and notifies handler.
@@ -315,16 +441,17 @@ func TestDynamicCompletionCapabilityRegistrationAndProgress(t *testing.T) {
 	}
 
 	// Unregister dynamic completion capability.
+	var out any
 	err = serverRPC.Call(ctx, "client/unregisterCapability", map[string]any{
 		"unregisterations": []map[string]any{{
-			"id":     "comp-1",
+			"id":     "comp-java",
 			"method": "textDocument/completion",
 		}},
 	}, &out)
 	if err != nil {
 		t.Fatalf("unregisterCapability failed: %v", err)
 	}
-	if c.Supports("completionProvider") {
-		t.Fatal("expected completionProvider false after unregisterCapability")
+	if c.SupportsCompletion(javaPath) {
+		t.Fatal("expected SupportsCompletion false after unregisterCapability")
 	}
 }

@@ -354,3 +354,95 @@ public class OrderService {
 		}
 	}
 }
+
+func TestScanCodeLexStateAndNonCodeRangesAcrossBoundary(t *testing.T) {
+	// Block comment crossing a window boundary in Go.
+	prefix := "package main\n/* " + strings.Repeat("pad ", 40) + "\n"
+	window := "ReviewLeakIdentifier still inside comment */\nfunc RealVisibleFunc() {}\n"
+	st := ScanCodeLexState("main.go", prefix)
+	if st.Kind != LexStateBlockComment {
+		t.Fatalf("expected LexStateBlockComment, got %+v", st)
+	}
+	seen := map[string]bool{}
+	ScanCodeIdentifiersWithState("main.go", window, st, len(prefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		seen[word] = true
+	})
+	if seen["ReviewLeakIdentifier"] {
+		t.Fatal("block comment token crossing window boundary leaked into identifiers")
+	}
+	if !seen["RealVisibleFunc"] {
+		t.Fatal("expected RealVisibleFunc after closing block comment")
+	}
+
+	// Go raw backtick string crossing a window boundary.
+	rawPrefix := "package main\nvar s = `\n"
+	rawWin := "RawStringLeakToken\n`\nvar RealAfterRaw = 1\n"
+	rawSt := ScanCodeLexState("main.go", rawPrefix)
+	if rawSt.Kind != LexStateBacktickString {
+		t.Fatalf("expected LexStateBacktickString, got %+v", rawSt)
+	}
+	rawSeen := map[string]bool{}
+	ScanCodeIdentifiersWithState("main.go", rawWin, rawSt, len(rawPrefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		rawSeen[word] = true
+	})
+	if rawSeen["RawStringLeakToken"] || !rawSeen["RealAfterRaw"] {
+		t.Fatalf("unexpected raw-string boundary scan result: %+v", rawSeen)
+	}
+
+	// Python triple-quoted docstring crossing a window boundary.
+	pyPrefix := "def f():\n    \"\"\"doc start\n"
+	pyWin := "    DocstringLeakToken\n    \"\"\"\n    real_py_var = 1\n"
+	pySt := ScanCodeLexState("mod.py", pyPrefix)
+	if pySt.Kind != LexStateTripleDoubleString {
+		t.Fatalf("expected LexStateTripleDoubleString, got %+v", pySt)
+	}
+	pySeen := map[string]bool{}
+	ScanCodeIdentifiersWithState("mod.py", pyWin, pySt, len(pyPrefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		pySeen[word] = true
+	})
+	if pySeen["DocstringLeakToken"] || !pySeen["real_py_var"] {
+		t.Fatalf("unexpected Python docstring boundary scan result: %+v", pySeen)
+	}
+
+	// Rust nested block comments crossing a window boundary.
+	rsPrefix := "/* outer /* inner\n"
+	rsWin := "stillInner */ StillOuterLeak */\nfn real_rust_fn() {}\n"
+	rsSt := ScanCodeLexState("lib.rs", rsPrefix)
+	if rsSt.Kind != LexStateBlockComment || rsSt.BlockCommentDepth != 2 {
+		t.Fatalf("expected Rust nested block comment depth 2, got %+v", rsSt)
+	}
+	rsSeen := map[string]bool{}
+	ScanCodeIdentifiersWithState("lib.rs", rsWin, rsSt, len(rsPrefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		rsSeen[word] = true
+	})
+	if rsSeen["StillOuterLeak"] || !rsSeen["real_rust_fn"] {
+		t.Fatalf("unexpected Rust nested block comment scan result: %+v", rsSeen)
+	}
+
+	// Tree-sitter NonCodeRanges excludes template literal text while keeping ${expr} as code.
+	jsSrc := "const msg = `TemplateTextNoise ${realExprVar} MoreNoise`;\n"
+	jsDoc := Open("app.js", []byte(jsSrc))
+	if jsDoc == nil {
+		t.Fatal("failed to open JS doc")
+	}
+	defer jsDoc.Close()
+	ranges := jsDoc.NonCodeRanges(0, len(jsSrc))
+	inRanges := func(substr string) bool {
+		idx := strings.Index(jsSrc, substr)
+		if idx < 0 {
+			t.Fatalf("missing %q", substr)
+		}
+		for _, r := range ranges {
+			if idx >= r.Start && idx < r.End {
+				return true
+			}
+		}
+		return false
+	}
+	if !inRanges("TemplateTextNoise") || !inRanges("MoreNoise") {
+		t.Fatalf("expected template literal text inside NonCodeRanges, got %+v", ranges)
+	}
+	if inRanges("realExprVar") {
+		t.Fatalf("expected template interpolation expression realExprVar outside NonCodeRanges, got %+v", ranges)
+	}
+}

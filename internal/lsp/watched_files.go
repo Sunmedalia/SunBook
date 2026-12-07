@@ -3,6 +3,7 @@ package lsp
 import (
 	"encoding/json"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -34,9 +35,83 @@ type FileSystemWatcher struct {
 	Kind    int
 }
 
+// DocumentFilter matches documents for dynamic LSP capability registrations.
+type DocumentFilter struct {
+	Language string `json:"language,omitempty"`
+	Scheme   string `json:"scheme,omitempty"`
+	Pattern  string `json:"pattern,omitempty"`
+}
+
+func (f *DocumentFilter) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var lang string
+		if err := json.Unmarshal(data, &lang); err != nil {
+			return err
+		}
+		*f = DocumentFilter{Language: lang}
+		return nil
+	}
+	type alias DocumentFilter
+	var obj alias
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*f = DocumentFilter(obj)
+	return nil
+}
+
 type completionProviderOptions struct {
-	TriggerCharacters []string `json:"triggerCharacters"`
-	ResolveProvider   bool     `json:"resolveProvider"`
+	DocumentSelector  []DocumentFilter `json:"documentSelector,omitempty"`
+	TriggerCharacters []string         `json:"triggerCharacters"`
+	ResolveProvider   bool             `json:"resolveProvider"`
+}
+
+func matchesDocumentSelector(filters []DocumentFilter, root, path, langID string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	cleanPath := ""
+	if path != "" {
+		cleanPath = filepath.Clean(path)
+	}
+	for _, f := range filters {
+		if f.Scheme != "" && f.Scheme != "*" && f.Scheme != "file" {
+			continue
+		}
+		if f.Language != "" && f.Language != "*" {
+			if langID == "" || langID != f.Language {
+				continue
+			}
+		}
+		if f.Pattern != "" {
+			if cleanPath == "" || !matchLSPWatcher(FileSystemWatcher{
+				BaseDir: root,
+				Pattern: f.Pattern,
+				Kind:    WatchKindAll,
+			}, cleanPath) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *Client) sortedDynamicCompletionLocked() []completionProviderOptions {
+	if len(c.dynamicCompletion) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(c.dynamicCompletion))
+	for id := range c.dynamicCompletion {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]completionProviderOptions, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, c.dynamicCompletion[id])
+	}
+	return out
 }
 
 func (c *Client) registerCapability(params json.RawMessage) {

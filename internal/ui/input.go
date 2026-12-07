@@ -486,6 +486,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		a.indent(true)
 	case tcell.KeyEsc:
+		a.pendingLocalComp = nil
 		v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {

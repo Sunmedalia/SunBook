@@ -298,6 +298,9 @@ func (a *App) startLanguage(d *editor.Document) {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.opened[d] = c
 			a.scheduleInlayHints(d, -1, -1, true, true)
+			if a.pendingLocalComp != nil && a.pendingLocalComp.Doc == d {
+				a.pendingLocalComp = nil
+			}
 			if a.completion != nil && !a.completion.FromLSP && a.completion.Doc == d {
 				a.dismissCompletion()
 				if a.view() != nil && a.view().Doc == d && a.cfg.AutoTriggerCompletion() {

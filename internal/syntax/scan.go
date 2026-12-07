@@ -138,19 +138,265 @@ func isProseScriptRune(r rune) bool {
 		unicode.Is(unicode.Hangul, r)
 }
 
+// LexStateKind identifies a multi-line lexical construct active at a byte boundary.
+type LexStateKind uint8
+
+const (
+	LexStateCode LexStateKind = iota
+	LexStateBlockComment
+	LexStateBacktickString
+	LexStateTripleDoubleString
+	LexStateTripleSingleString
+)
+
+// LexState captures the multi-line lexical context (such as an open block
+// comment or raw/triple-quoted string) entering a bounded scan window.
+type LexState struct {
+	Kind              LexStateKind
+	BlockCommentDepth int
+}
+
+// ScanCodeLexState scans prefix for path's language and returns the multi-line
+// lexical state active at len(prefix), so a subsequent windowed scan starting
+// at len(prefix) never mistakes block comment or multi-line string contents
+// for executable code.
+func ScanCodeLexState(path, prefix string) LexState {
+	style := commentStyleForPath(path)
+	lang := LanguageID(path)
+	isRust := lang == "rust"
+	isGo := lang == "go"
+	n := len(prefix)
+	i := 0
+	state := LexState{}
+
+	for i < n {
+		switch state.Kind {
+		case LexStateBlockComment:
+			if isRust && prefix[i] == '/' && i+1 < n && prefix[i+1] == '*' {
+				state.BlockCommentDepth++
+				i += 2
+				continue
+			}
+			if prefix[i] == '*' && i+1 < n && prefix[i+1] == '/' {
+				i += 2
+				if isRust && state.BlockCommentDepth > 1 {
+					state.BlockCommentDepth--
+				} else {
+					state = LexState{}
+				}
+				continue
+			}
+			i++
+			continue
+		case LexStateBacktickString:
+			if !isGo && prefix[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if prefix[i] == '`' {
+				state = LexState{}
+			}
+			i++
+			continue
+		case LexStateTripleDoubleString:
+			if prefix[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && prefix[i] == '"' && prefix[i+1] == '"' && prefix[i+2] == '"' {
+				state = LexState{}
+				i += 3
+				continue
+			}
+			i++
+			continue
+		case LexStateTripleSingleString:
+			if prefix[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && prefix[i] == '\'' && prefix[i+1] == '\'' && prefix[i+2] == '\'' {
+				state = LexState{}
+				i += 3
+				continue
+			}
+			i++
+			continue
+		}
+
+		ch := prefix[i]
+		// Line comments: //
+		if style&commentCStyle != 0 && ch == '/' && i+1 < n && prefix[i+1] == '/' {
+			i += 2
+			for i < n && prefix[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comments: /* ... */
+		if style&commentCStyle != 0 && ch == '/' && i+1 < n && prefix[i+1] == '*' {
+			state = LexState{Kind: LexStateBlockComment, BlockCommentDepth: 1}
+			i += 2
+			continue
+		}
+		// Hash line comments: #
+		if style&commentHash != 0 && ch == '#' {
+			i++
+			for i < n && prefix[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Double-dash line comments: --
+		if style&commentDashDash != 0 && ch == '-' && i+1 < n && prefix[i+1] == '-' {
+			i += 2
+			for i < n && prefix[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Python triple-quoted strings/docstrings
+		if style&commentPyTriple != 0 && (ch == '"' || ch == '\'') && i+2 < n && prefix[i+1] == ch && prefix[i+2] == ch {
+			if ch == '"' {
+				state = LexState{Kind: LexStateTripleDoubleString}
+			} else {
+				state = LexState{Kind: LexStateTripleSingleString}
+			}
+			i += 3
+			continue
+		}
+		// Single-line double-quoted strings
+		if ch == '"' {
+			i++
+			for i < n {
+				if prefix[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if prefix[i] == '"' {
+					i++
+					break
+				}
+				if prefix[i] == '\n' {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Single-line single-quoted strings/chars (skip Rust lifetimes)
+		if ch == '\'' {
+			if isRust && i+1 < n && (prefix[i+1] == '_' || (prefix[i+1] >= 'a' && prefix[i+1] <= 'z') || (prefix[i+1] >= 'A' && prefix[i+1] <= 'Z')) {
+				if i+2 >= n || prefix[i+2] != '\'' {
+					i++
+					continue
+				}
+			}
+			i++
+			for i < n {
+				if prefix[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if prefix[i] == '\'' {
+					i++
+					break
+				}
+				if prefix[i] == '\n' {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Multi-line backtick strings/templates
+		if style&commentBacktick != 0 && ch == '`' {
+			state = LexState{Kind: LexStateBacktickString}
+			i++
+			continue
+		}
+		i++
+	}
+	return state
+}
+
 // ScanCodeIdentifiers scans src for code identifiers while skipping line/block
 // comments and string/char literals according to path's language syntax.
 // For each identifier outside [excludeStart, excludeEnd], emit receives its
 // offset, whether it immediately follows a member operator (. / -> / ::),
 // whether it is followed by '(', and the preceding receiver identifier if any.
 func ScanCodeIdentifiers(path, src string, baseOffset, excludeStart, excludeEnd int, emit func(word string, offset int, isMember, isCall bool, owner string)) {
+	ScanCodeIdentifiersWithState(path, src, LexState{}, baseOffset, excludeStart, excludeEnd, emit)
+}
+
+// ScanCodeIdentifiersWithState scans src starting from initState (computed for
+// text preceding a bounded window via ScanCodeLexState), skipping comments and
+// string literals even when they opened before the window started.
+func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffset, excludeStart, excludeEnd int, emit func(word string, offset int, isMember, isCall bool, owner string)) {
 	style := commentStyleForPath(path)
-	isRust := LanguageID(path) == "rust"
+	lang := LanguageID(path)
+	isRust := lang == "rust"
+	isGo := lang == "go"
 	n := len(src)
 	i := 0
 	lastIdent := ""
 	pendingMember := false
 	pendingOwner := ""
+
+	// Consume any multi-line construct already open at the start of src.
+	switch initState.Kind {
+	case LexStateBlockComment:
+		depth := max(1, initState.BlockCommentDepth)
+		for i < n && depth > 0 {
+			if isRust && src[i] == '/' && i+1 < n && src[i+1] == '*' {
+				depth++
+				i += 2
+				continue
+			}
+			if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+				depth--
+				i += 2
+				continue
+			}
+			i++
+		}
+	case LexStateBacktickString:
+		for i < n {
+			if !isGo && src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if src[i] == '`' {
+				i++
+				break
+			}
+			i++
+		}
+	case LexStateTripleDoubleString:
+		for i < n {
+			if src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && src[i] == '"' && src[i+1] == '"' && src[i+2] == '"' {
+				i += 3
+				break
+			}
+			i++
+		}
+	case LexStateTripleSingleString:
+		for i < n {
+			if src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && src[i] == '\'' && src[i+1] == '\'' && src[i+2] == '\'' {
+				i += 3
+				break
+			}
+			i++
+		}
+	}
 
 	for i < n {
 		ch := src[i]
@@ -165,16 +411,22 @@ func ScanCodeIdentifiers(path, src string, baseOffset, excludeStart, excludeEnd 
 			pendingOwner = ""
 			continue
 		}
-		// Block comments: /* ... */
+		// Block comments: /* ... */ (supports Rust nested block comments)
 		if style&commentCStyle != 0 && ch == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
-			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+			depth := 1
+			for i < n && depth > 0 {
+				if isRust && src[i] == '/' && i+1 < n && src[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
 				i++
-			}
-			if i+1 < n {
-				i += 2
-			} else {
-				i = n
 			}
 			continue
 		}
