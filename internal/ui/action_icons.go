@@ -166,6 +166,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf12e", "❖", "P"
 	case "plugins.store", "plugins.store.show":
 		nerd, uni, asc = "\uf290", "◈", "S"
+	case "app.checkUpdate":
+		nerd, uni, asc = "\uf0aa", "↑", "U"
 	case "plugins.run", "plugins.selectedRun":
 		nerd, uni, asc = "\uf0e7", "▶", ">"
 	case "plugins.selectedToggle":
@@ -307,7 +309,7 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"terminal.rename", "terminal.clear", "git.unstage", "git.unstageAll", "search.workspaceReplace":
 		return a.colors.warning
 	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
-		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay":
+		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate":
 		return a.accent.GetForeground()
 	default:
 		if strings.HasPrefix(id, "plugin.") {

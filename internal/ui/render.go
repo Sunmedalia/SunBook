@@ -153,6 +153,10 @@ func (a *App) draw() {
 			m.Store.Actions = nil
 			m.Store.DetailRect = rect{}
 		}
+		if m.Update != nil {
+			m.Update.Actions = nil
+			m.Update.DetailRect = rect{}
+		}
 		if m.FontPreview != nil {
 			m.FontPreview.Rect = rect{}
 		}
@@ -1870,10 +1874,11 @@ func (a *App) drawModal() {
 	w, h := a.screen.Size()
 	splitPreview := a.pickerPreviewActive(m, w)
 	splitStore := a.pluginStoreSplitActive(m, w)
+	splitUpdate := a.appUpdateSplitActive(m, w)
 	splitFont := a.fontPreviewActive(m, w, h)
 	splitIcon := a.iconPreviewActive(m, w, h)
 	splitTheme := a.themePreviewActive(m, w, h)
-	splitModal := splitPreview || splitStore || splitFont || splitIcon || splitTheme
+	splitModal := splitPreview || splitStore || splitUpdate || splitFont || splitIcon || splitTheme
 	width := max(1, min(96, w-4))
 	height := min(h-2, 20)
 	if splitModal {
@@ -1891,7 +1896,7 @@ func (a *App) drawModal() {
 		if m.InputEnabled {
 			height += 2
 		}
-		if len(m.Body) > 0 && len(m.Items) > 0 {
+		if len(m.Body) > 0 && len(m.Items) > 0 && !splitUpdate {
 			height += min(5, len(m.Body)) + 1
 			if len(m.Body) > 5 {
 				height++
@@ -1969,6 +1974,9 @@ func (a *App) drawModal() {
 		if splitStore {
 			m.Store.DetailRect = rightRect
 		}
+		if splitUpdate {
+			m.Update.DetailRect = rightRect
+		}
 		if splitFont {
 			m.FontPreview.Rect = rightRect
 		}
@@ -2038,7 +2046,7 @@ func (a *App) drawModal() {
 			contentY++
 		}
 	}
-	if len(m.Body) > 0 && len(m.Items) > 0 {
+	if len(m.Body) > 0 && len(m.Items) > 0 && !splitUpdate {
 		bodySpace := max(0, y+height-5-contentY)
 		m.BodyH = min(5, len(m.Body), bodySpace)
 		if len(m.Body) > m.BodyH && bodySpace == m.BodyH && m.BodyH > 1 {
@@ -2078,7 +2086,7 @@ func (a *App) drawModal() {
 			if idx == m.Selected {
 				if m.Open != nil {
 					style = a.drawFileSelection(rect{x + 1, contentY + i, leftFillW, 1}, !m.Open.EditingPath)
-				} else if m.Store != nil {
+				} else if m.Store != nil || m.Update != nil {
 					style = a.drawFileSelection(rect{x + 1, contentY + i, leftFillW, 1}, true)
 				} else {
 					style = a.selected
@@ -2097,7 +2105,7 @@ func (a *App) drawModal() {
 				}
 				labelWidth -= detailWidth + 2
 				detailStyle := style.Foreground(a.colors.muted)
-				if m.Store != nil {
+				if m.Store != nil || m.Update != nil {
 					switch it.BadgeKind {
 					case "ready":
 						detailStyle = style.Foreground(a.colors.success)
@@ -2208,6 +2216,9 @@ func (a *App) drawModal() {
 	}
 	if splitStore {
 		a.drawPluginStorePreview(m, m.Store.DetailRect)
+	}
+	if splitUpdate {
+		a.drawAppUpdatePreview(m, m.Update.DetailRect)
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
 }

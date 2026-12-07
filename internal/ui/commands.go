@@ -75,6 +75,7 @@ func (a *App) registerCommands() {
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
 		{"app.doctor", "Help: Dependency Check", "", a.showDoctor},
+		{"app.checkUpdate", "SunBook: Check for Updates…", "", a.openAppUpdater},
 		{"edit.undo", "Edit: Undo", "ctrl+z", func() {
 			if a.requireEditorWritable() {
 				return
@@ -501,6 +502,12 @@ Ctrl+Q                   Choose Keep in background, Quit completely, or Cancel
 Re-run sunbook           Reattaches to project daemon; subfolders reveal in Explorer
 --list-daemons           List running background project daemons
 --kill-daemon [dir]      Stop daemon (refuses unsaved edits; add --force to discard)
+
+ONLINE UPDATE
+Settings / F1            SunBook: Check for Updates… (syncs GitHub Releases)
+Ctrl+D / Ctrl+G / Ctrl+R Update / toggle gh-proxy (auto fallback) / refresh
+--check-update           Check latest GitHub Release from CLI (--gh-proxy optional)
+--update                 Download, verify SHA-256, and atomically update (--stop-daemons optional)
 --kill-all-daemons       Stop all daemons (add --force to discard unsaved edits)
 --no-daemon              Run directly in the foreground without daemon mode
 --no-session             Run standalone without restoring/saving or reusing daemons

@@ -52,6 +52,7 @@ func (a *App) settings() {
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
 			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
+			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
 		}})
 }
 

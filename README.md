@@ -59,6 +59,20 @@ install -m 755 sunbook "$HOME/.local/bin/sunbook"
 
 将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
 
+### 在线更新（同步 GitHub Releases）
+
+安装后可直接在 TUI 内或命令行一键检查并更新至最新 GitHub Release（支持可信摘要校验：优先直连 GitHub 获取 `SHA256SUMS` 或验证发布者 Ed25519 签名 `SHA256SUMS.sig`，配合 `gh-proxy.com` 加速/兜底归档下载、严格单二进制与 `--version` 自检，并在跨进程文件锁内校验目标身份后原子替换）：
+
+- **TUI 更新面板**：左下角 **⚙ Settings → Check for Updates…** 或 `F1 → SunBook: Check for Updates…` 打开两栏式更新面板，支持查看当前版本/最新版本、可信状态、Release Notes 预览、`Ctrl+D` 一键更新、`Ctrl+G` 切换 `gh-proxy` 开关（配置项 `updateUseGHProxy` 默认继承 `pluginUseGHProxy`）以及 `Ctrl+R` 刷新；更新完成后自动筛选旧版后台守护进程并仅安全停止空闲（未附着、无运行中终端、无未保存编辑）的旧版进程。
+- **CLI 命令**：
+
+```sh
+sunbook --check-update                    # 检查最新 GitHub Release（显示路由与摘要可信状态）
+sunbook --check-update --gh-proxy         # 经 gh-proxy.com 辅助检查更新
+sunbook --update                          # 校验可信摘要、SHA-256 与 --version 后原子更新当前二进制
+sunbook --update --stop-daemons           # 更新后仅安全停止空闲的旧版后台守护进程
+```
+
 ### 从源码构建
 
 需要 **Go 1.26.2 或更新版本**：
@@ -85,6 +99,8 @@ sunbook --no-daemon .                           # 直接在前台运行，不启
 sunbook --no-session .                          # 独立前台会话，不恢复/覆盖工作区会话或复用守护进程
 sunbook --config config.json .                  # 使用指定配置文件启动
 sunbook --doctor                               # 检查可选依赖、插件隔离状态与终端图标能力
+sunbook --check-update                         # 检查 GitHub Releases 最新版本（失败自动 gh-proxy 兜底）
+sunbook --update [--gh-proxy] [--stop-daemons] # 在线校验并原子更新 SunBook 二进制
 ```
 
 建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 可配置主题、字体展示、文件图标、按钮/侧栏图标、自动换行与插件设置（窄窗口可通过 `F1 → Preferences: Settings…` 打开），右上角 **Help** 随时查看当前快捷键，`F1` 打开包含全部操作的命令面板。
