@@ -65,7 +65,7 @@ func resolveLocalServerBinary(ctx context.Context, opts ConnectOptions, remoteOS
 	cachedBin := ""
 	if cacheDir != "" {
 		cachedBin = filepath.Join(cacheDir, opts.ServerBuildID, remoteOS+"_"+remoteArch, "sunbook")
-		if st, err := os.Stat(cachedBin); err == nil && st.Mode().IsRegular() && st.Mode()&0111 != 0 {
+		if st, err := os.Stat(cachedBin); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
 			logf("Using cached server binary: " + cachedBin)
 			return cachedBin, nil
 		}
@@ -142,9 +142,11 @@ func lookupExplicitBinary(raw, version, remoteOS, remoteArch string) (string, bo
 }
 
 func expandUserHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(p, "~"), "/"))
+			rest := strings.TrimPrefix(p, "~")
+			rest = strings.TrimLeft(rest, `/\`)
+			return filepath.Join(home, rest)
 		}
 	}
 	return p

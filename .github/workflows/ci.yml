@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,26 +43,56 @@ jobs:
           if ! command -v rg >/dev/null; then
             if [ "$RUNNER_OS" = "macOS" ]; then
               brew install ripgrep
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              choco install -y ripgrep
             else
               sudo apt-get update
               sudo apt-get install -y ripgrep
             fi
           fi
-      - run: go test -race ./...
+      - name: Test root module
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test ./...
+          else
+            go test -race ./...
+          fi
       - run: go vet ./...
+      - name: Cross-compile and vet Windows amd64 target
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./cmd/sunbook
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
       - name: Test and vet Go plugin SDK and native Go plugins
         shell: bash
         run: |
-          (cd sdk/go && go test -race ./... && go vet ./...)
-          (cd plugins && go test -race ./... && go vet ./...)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd sdk/go && go test ./... && go vet ./...)
+            (cd plugins && go test ./... && go vet ./...)
+          else
+            (cd sdk/go && go test -race ./... && go vet ./...)
+            (cd plugins && go test -race ./... && go vet ./...)
+          fi
       - name: Build and handshake-check all native Go plugins
         shell: bash
         run: |
-          make build build-plugins
-          for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete; do
-            ./sunbook --check-plugin "dist/plugins/$id"
-          done
-      - run: make smoke
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go build -trimpath -ldflags "-s -w" -o sunbook.exe ./cmd/sunbook
+            go run ./cmd/pluginpack build --output dist/plugins
+            for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete lsp-rust lsp-clangd lsp-java; do
+              ./sunbook.exe --check-plugin "dist/plugins/$id"
+            done
+          else
+            make build build-plugins
+            for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete lsp-rust lsp-clangd lsp-java; do
+              ./sunbook --check-plugin "dist/plugins/$id"
+            done
+          fi
+      - name: Run PTY smoke suite (Unix)
+        if: runner.os != 'Windows'
+        run: make smoke
       - name: Verify standalone release package
         shell: bash
         run: |
@@ -71,9 +101,19 @@ jobs:
           target_arch=$(go env GOARCH)
           package_dir=$(mktemp -d)
           trap 'rm -rf "$package_dir"' EXIT
-          python3 scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$package_dir"
-          python3 scripts/verify_release.py "$package_dir"/*.tar.gz
-          tar -xzf "$package_dir/sunbook_${version}_${target_os}_${target_arch}.tar.gz" -C "$package_dir"
-          cd "$package_dir"
-          test "$(./sunbook --version)" = "SunBook $version"
-          ./sunbook --config "$package_dir/config.json" --doctor
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY=python
+            "$PY" scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$package_dir"
+            "$PY" scripts/verify_release.py "$package_dir"/*.zip
+            "$PY" -m zipfile -e "$package_dir/sunbook_${version}_${target_os}_${target_arch}.zip" "$package_dir"
+            cd "$package_dir"
+            test "$(./sunbook.exe --version | tr -d '\r')" = "SunBook $version"
+            ./sunbook.exe --config "$package_dir/config.json" --doctor
+          else
+            python3 scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$package_dir"
+            python3 scripts/verify_release.py "$package_dir"/*.tar.gz
+            tar -xzf "$package_dir/sunbook_${version}_${target_os}_${target_arch}.tar.gz" -C "$package_dir"
+            cd "$package_dir"
+            test "$(./sunbook --version)" = "SunBook $version"
+            ./sunbook --config "$package_dir/config.json" --doctor
+          fi

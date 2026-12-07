@@ -86,8 +86,12 @@ func TestPluginPackDeterministicZipAndStoreV2RoundTrip(t *testing.T) {
 	if err != nil || id != "text-tools" {
 		t.Fatalf("Store.Install failed on generated Go plugin zip: id=%q err=%v", id, err)
 	}
-	binInfo, err := os.Stat(filepath.Join(mgr.Directory, "text-tools", "text-tools"))
-	if err != nil || binInfo.Mode().Perm()&0100 == 0 {
+	binName := "text-tools"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binInfo, err := os.Stat(filepath.Join(mgr.Directory, "text-tools", binName))
+	if err != nil || (runtime.GOOS != "windows" && binInfo.Mode().Perm()&0100 == 0) {
 		t.Fatalf("installed native Go binary missing executable permission: info=%v err=%v", binInfo, err)
 	}
 }

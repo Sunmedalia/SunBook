@@ -187,6 +187,9 @@ func abbreviateTerminalName(name string, maxWidth int) string {
 	if text.Width(name, 4) <= maxWidth {
 		return name
 	}
+	if isWindowsDrivePrefix(name) {
+		return abbreviateTerminalPath(name, maxWidth)
+	}
 	if idx := strings.IndexByte(name, ':'); idx > 0 && idx < len(name)-1 {
 		hostPart := strings.TrimSpace(name[:idx])
 		pathPart := strings.TrimSpace(name[idx+1:])
@@ -204,10 +207,10 @@ func isTerminalPathLike(s string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+	if isWindowsDrivePrefix(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, `..\`) {
 		return true
 	}
-	return !strings.ContainsAny(s, " \t") && strings.Contains(s, "/")
+	return !strings.ContainsAny(s, " \t") && (strings.Contains(s, "/") || strings.Contains(s, `\`))
 }
 
 func abbreviateTerminalPath(p string, maxWidth int) string {
@@ -215,9 +218,14 @@ func abbreviateTerminalPath(p string, maxWidth int) string {
 	if text.Width(p, 4) <= maxWidth {
 		return p
 	}
-	trimmed := strings.TrimRight(p, "/")
+	sep := "/"
+	if strings.Contains(p, `\`) && !strings.Contains(p, "/") {
+		sep = `\`
+	}
+	norm := strings.ReplaceAll(p, `\`, "/")
+	trimmed := strings.TrimRight(norm, "/")
 	if trimmed == "" {
-		return "/"
+		return sep
 	}
 	if trimmed == "~" {
 		return "~"
@@ -229,13 +237,13 @@ func abbreviateTerminalPath(p string, maxWidth int) string {
 			if prevSlash := strings.LastIndexByte(rest, '/'); prevSlash >= 0 {
 				parent := rest[prevSlash+1:]
 				if parent != "" {
-					cand := parent + "/" + base
+					cand := parent + sep + base
 					if text.Width(cand, 4) <= maxWidth {
 						return cand
 					}
 				}
 			} else if rest != "" && rest != "." {
-				cand := rest + "/" + base
+				cand := rest + sep + base
 				if text.Width(cand, 4) <= maxWidth {
 					return cand
 				}

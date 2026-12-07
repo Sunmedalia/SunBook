@@ -145,22 +145,23 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 		return ""
 	}
 	remote := a.isRemote()
-	if strings.HasPrefix(candidate, "~/") {
+	if rest, ok := splitHomePrefix(candidate); ok {
 		var home string
 		if remote {
 			home = a.workspace().Target().Home
+			rest = strings.ReplaceAll(rest, `\`, "/")
 		} else if h, err := os.UserHomeDir(); err == nil {
 			home = h
 		}
 		if home != "" {
-			candidate = filepath.Join(home, candidate[2:])
+			candidate = a.pathJoin(home, rest)
 		}
 	}
 	checkFile := func(p string) string {
 		if p == "" {
 			return ""
 		}
-		clean := filepath.Clean(p)
+		clean := a.pathClean(p)
 		if remote {
 			ctx, cancel := context.WithTimeout(a.ctx, 1500*time.Millisecond)
 			st, err := a.workspace().Stat(ctx, clean)
@@ -176,26 +177,26 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 		}
 		return clean
 	}
-	if filepath.IsAbs(candidate) {
+	if a.pathIsAbs(candidate) {
 		return checkFile(candidate)
 	}
 	bases := []string{}
 	if tab != nil && tab.cwd != "" {
 		bases = append(bases, tab.cwd)
 	}
-	if a.root != "" && (len(bases) == 0 || filepath.Clean(bases[0]) != filepath.Clean(a.root)) {
+	if a.root != "" && (len(bases) == 0 || a.pathClean(bases[0]) != a.pathClean(a.root)) {
 		bases = append(bases, a.root)
 	}
 	for _, base := range bases {
-		if hit := checkFile(filepath.Join(base, candidate)); hit != "" {
+		if hit := checkFile(a.pathJoin(base, candidate)); hit != "" {
 			return hit
 		}
 	}
 	// Strip git diff a/ or b/ prefixes as a fallback.
-	if strings.HasPrefix(candidate, "a/") || strings.HasPrefix(candidate, "b/") {
+	if strings.HasPrefix(candidate, "a/") || strings.HasPrefix(candidate, "b/") || strings.HasPrefix(candidate, `a\`) || strings.HasPrefix(candidate, `b\`) {
 		trimmed := candidate[2:]
 		for _, base := range bases {
-			if hit := checkFile(filepath.Join(base, trimmed)); hit != "" {
+			if hit := checkFile(a.pathJoin(base, trimmed)); hit != "" {
 				return hit
 			}
 		}

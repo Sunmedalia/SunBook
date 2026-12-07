@@ -111,7 +111,14 @@ func (a *App) selectedGitDiff() {
 }
 func (a *App) openGitFile() {
 	if entry, ok := a.selectedGitEntry(); ok {
-		path := filepath.Join(a.git.Root, a.git.Files[entry.File].Path)
+		rel := a.git.Files[entry.File].Path
+		root := a.git.Root
+		var path string
+		if a.isRemote() {
+			path = a.pathJoin(root, rel)
+		} else {
+			path = filepath.Join(filepath.FromSlash(root), filepath.FromSlash(rel))
+		}
 		if _, e := a.workspace().Stat(a.ctx, path); e != nil {
 			a.showError(e)
 			return

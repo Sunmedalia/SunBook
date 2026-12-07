@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -140,14 +141,58 @@ func SymbolKindName(kind int) string {
 }
 
 func URI(path string) string {
+	return uriForOS(path, runtime.GOOS)
+}
+
+func uriForOS(path, goos string) string {
+	if goos == "windows" {
+		slashed := strings.ReplaceAll(path, `\`, "/")
+		if strings.HasPrefix(slashed, "//") {
+			rest := strings.TrimPrefix(slashed, "//")
+			host, tail, hasTail := strings.Cut(rest, "/")
+			if host != "" {
+				p := "/"
+				if hasTail {
+					p += tail
+				}
+				return (&url.URL{Scheme: "file", Host: host, Path: p}).String()
+			}
+		}
+		if len(slashed) >= 2 && isASCIILetter(slashed[0]) && slashed[1] == ':' {
+			slashed = "/" + slashed
+		}
+		return (&url.URL{Scheme: "file", Path: slashed}).String()
+	}
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
 }
+
 func Path(uri string) string {
+	return pathForOS(uri, runtime.GOOS)
+}
+
+func pathForOS(uri, goos string) string {
 	u, e := url.Parse(uri)
-	if e != nil || u.Scheme != "file" || u.Host != "" && u.Host != "localhost" {
+	if e != nil || !strings.EqualFold(u.Scheme, "file") {
+		return ""
+	}
+	if goos == "windows" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return `\\` + u.Host + strings.ReplaceAll(u.Path, "/", `\`)
+		}
+		p := u.Path
+		if len(p) >= 3 && p[0] == '/' && isASCIILetter(p[1]) && p[2] == ':' {
+			p = p[1:]
+		}
+		return strings.ReplaceAll(p, "/", `\`)
+	}
+	if u.Host != "" && u.Host != "localhost" {
 		return ""
 	}
 	return filepath.FromSlash(u.Path)
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 func At(b *text.Buffer, p int) Position     { r, c := b.LSPPosition(p); return Position{r, c} }
 func Offset(b *text.Buffer, p Position) int { return b.LSPOffset(p.Line, p.Character) }

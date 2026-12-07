@@ -94,9 +94,9 @@ func splitOpenLocation(s string) (string, int, int) {
 	return strings.Join(parts[:len(parts)-1], ":"), last, 1
 }
 func openPath(base, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if rest, ok := splitHomePrefix(path); ok {
 		if home, e := os.UserHomeDir(); e == nil {
-			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+			path = filepath.Join(home, rest)
 		}
 	}
 	if !filepath.IsAbs(path) {
@@ -106,15 +106,21 @@ func openPath(base, path string) string {
 }
 
 func (a *App) resolveOpenPath(base, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if rest, ok := splitHomePrefix(path); ok {
 		if home, e := a.workspace().HomeDir(a.ctx); e == nil && home != "" {
-			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+			if a.isRemote() {
+				rest = strings.ReplaceAll(rest, `\`, "/")
+			}
+			path = a.pathJoin(home, rest)
 		}
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(base, path)
+	if a.isRemote() {
+		path = strings.ReplaceAll(path, `\`, "/")
 	}
-	return filepath.Clean(path)
+	if !a.pathIsAbs(path) {
+		path = a.pathJoin(base, path)
+	}
+	return a.pathClean(path)
 }
 func fileRank(path, query string) (int, bool) {
 	path = strings.ToLower(filepath.ToSlash(path))
@@ -503,10 +509,10 @@ func (a *App) updateOpenModal(m *modal) {
 	} else {
 		path := query
 		expanded := a.resolveOpenPath(s.Dir, path)
-		dir, leaf := filepath.Dir(expanded), filepath.Base(expanded)
+		dir, leaf := a.pathDir(expanded), a.pathBase(expanded)
 		if path == "" {
 			dir, leaf = s.Dir, ""
-		} else if strings.HasSuffix(path, "/") || path == "~" {
+		} else if strings.HasSuffix(path, "/") || strings.HasSuffix(path, string(filepath.Separator)) || path == "~" {
 			dir, leaf = expanded, ""
 		}
 		m.Subtitle = dir
@@ -594,12 +600,20 @@ func (a *App) readOpenDirectory(m *modal, dir string) {
 	m.Visible = nil
 	m.Empty = "Reading folder…"
 	ws := a.workspace()
+	isRemote := a.isRemote()
 	go func() {
 		entries, e := ws.ReadDir(a.ctx, dir)
 		var files []openEntry
 		if e == nil {
 			for _, d := range entries {
-				files = append(files, openEntry{d.Name, filepath.Join(dir, d.Name), d.IsDir})
+				entryPath := filepath.Join(dir, d.Name)
+				if isRemote {
+					entryPath = strings.TrimRight(dir, "/") + "/" + d.Name
+					if dir == "/" {
+						entryPath = "/" + d.Name
+					}
+				}
+				files = append(files, openEntry{d.Name, entryPath, d.IsDir})
 			}
 		}
 		a.post(func() {
@@ -851,7 +865,7 @@ func (a *App) openParent(m *modal) {
 	if dir == "" {
 		dir = s.Dir
 	}
-	if parent := filepath.Dir(dir); parent != dir {
+	if parent := a.pathDir(dir); parent != dir {
 		a.enterOpenDirectory(m, parent)
 	}
 }

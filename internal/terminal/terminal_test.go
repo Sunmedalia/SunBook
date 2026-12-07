@@ -3,6 +3,7 @@ package terminal
 import (
 	"image/color"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,9 @@ import (
 )
 
 func TestPTYInteractiveResizeAndInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	output := make(chan []byte, 256)
 	exited := make(chan error, 1)
 	s, e := Start("/bin/sh", t.TempDir(), 80, 12, func(p []byte) { output <- p }, func(e error) { exited <- e })
@@ -63,6 +67,9 @@ func TestPTYInteractiveResizeAndInterrupt(t *testing.T) {
 }
 
 func TestPTYMouseReporting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	out := make(chan []byte, 128)
 	s, e := Start("/bin/sh", t.TempDir(), 80, 12, func(p []byte) { out <- p }, func(error) {})
 	if e != nil {
@@ -101,6 +108,9 @@ func TestPTYMouseReporting(t *testing.T) {
 }
 
 func TestSessionDefaultColorsAnswerOSC11Query(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	out := make(chan []byte, 128)
 	s, err := StartWithOptions(StartOptions{
 		Shell:     "/bin/sh",

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 func TestTerminalFullSGRHyperlinksAndCursorStyle(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -65,7 +66,7 @@ func TestTerminalFullSGRHyperlinksAndCursorStyle(t *testing.T) {
 
 func TestTerminalAltScreenWheelAndScrollbackIsolation(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -99,7 +100,7 @@ func TestTerminalAltScreenWheelAndScrollbackIsolation(t *testing.T) {
 
 func TestTerminalMouseSelectionScrollbarKeyboardAndPinOnRead(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -180,7 +181,7 @@ func TestTerminalMouseSelectionScrollbarKeyboardAndPinOnRead(t *testing.T) {
 
 func TestTerminalFindOverlaySearchJumpCaseAndHighlight(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -224,7 +225,7 @@ func TestTerminalFindOverlaySearchJumpCaseAndHighlight(t *testing.T) {
 
 func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	subDir := filepath.Join(a.root, "sub")
 	if err := os.MkdirAll(subDir, 0755); err != nil {
 		t.Fatal(err)
@@ -274,7 +275,7 @@ func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 
 func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 	first.customName = "build"
@@ -344,7 +345,7 @@ func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 
 func TestTerminalHeaderButtonsNoOverlapAcrossAllSizesAndStates(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "very-long-terminal-session-name-for-layout"
 	a.terminalActive.selection = termSelection{Active: true, Anchor: termPos{0, 0}, Head: termPos{0, 4}}
@@ -377,8 +378,11 @@ func TestTerminalHeaderButtonsNoOverlapAcrossAllSizesAndStates(t *testing.T) {
 }
 
 func TestTerminalDrainContinuationDoesNotDeadlockWhenUpdatesFull(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh python3 burst test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tab := a.terminalActive
 
@@ -432,7 +436,7 @@ func TestTerminalDrainContinuationDoesNotDeadlockWhenUpdatesFull(t *testing.T) {
 
 func TestTerminalAsyncPasteCancelledOnSessionSwitchOrRestart(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 	a.newTerminal()
@@ -473,7 +477,7 @@ func TestTerminalAsyncPasteCancelledOnSessionSwitchOrRestart(t *testing.T) {
 
 func TestTerminalScrollbarDoesNotObscureLastColumnOrCursor(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -503,8 +507,11 @@ func TestTerminalScrollbarDoesNotObscureLastColumnOrCursor(t *testing.T) {
 }
 
 func TestTerminalRightClickUsesButtonSecondaryAndForwardsCorrectly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh stty mouse test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -553,7 +560,7 @@ func TestTerminalRightClickUsesButtonSecondaryAndForwardsCorrectly(t *testing.T)
 
 func TestTerminalScrollbackAnchorStableAtMaxCapacity(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -603,7 +610,7 @@ func TestTerminalScrollbackAnchorStableAtMaxCapacity(t *testing.T) {
 
 func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -633,7 +640,7 @@ func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
 
 func TestTerminalSelectionClearedWhenEvictionCountUnknown(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -686,7 +693,7 @@ func TestTerminalSelectionClearedWhenEvictionCountUnknown(t *testing.T) {
 
 func TestTerminalFindHighlightsWideCharacters(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -732,7 +739,7 @@ func TestTerminalFindHighlightsWideCharacters(t *testing.T) {
 
 func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 	a, _ := testApp(b)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -753,7 +760,7 @@ func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 
 func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -843,7 +850,7 @@ func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
 
 func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -895,6 +902,9 @@ func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
 }
 
 func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix clipboard helper mock test")
+	}
 	// Use a private system clipboard through the same helpers as the app.
 	bin := t.TempDir()
 	systemClipboard := filepath.Join(bin, "clipboard")
@@ -914,7 +924,7 @@ func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
 	}
 
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 
 	const latest = "second_value"

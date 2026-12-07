@@ -2,7 +2,9 @@ package ui
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +16,25 @@ import (
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
+
+func testShell() string {
+	if runtime.GOOS == "windows" {
+		return "cmd.exe"
+	}
+	return "/bin/sh"
+}
+
+func requirePython3(t testing.TB) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix python3 example plugin test")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	return py
+}
 
 func testApp(t testing.TB) (*App, vt.MockTerm) {
 	t.Helper()
@@ -176,7 +197,7 @@ func TestEditingOperationsAndCompletion(t *testing.T) {
 }
 func TestPanelHeaderMouseAndPreview(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.panelVisible = true
 	a.panel = "Problems"
 	a.draw()

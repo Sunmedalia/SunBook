@@ -177,10 +177,7 @@ type Config struct {
 }
 
 func Default() Config {
-	sh := os.Getenv("SHELL")
-	if sh == "" {
-		sh = "/bin/sh"
-	}
+	sh := terminal.DefaultShell()
 	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}, SSH: defaultSSHConfig()}
@@ -268,7 +265,7 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
 	}
 	if c.Shell == "" {
-		c.Shell = "/bin/sh"
+		c.Shell = terminal.DefaultShell()
 	}
 	if c.TerminalScrollback == 0 {
 		c.TerminalScrollback = 10000

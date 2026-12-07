@@ -435,7 +435,7 @@ func (p *managedPTY) stop() {
 	p.mu.Unlock()
 
 	if p.cmd != nil && p.cmd.Process != nil {
-		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)
+		signalProcessGroupHUP(p.cmd.Process.Pid)
 	}
 	if p.ptmx != nil {
 		_ = p.ptmx.Close()
@@ -447,17 +447,10 @@ func (p *managedPTY) stop() {
 	case <-p.done:
 	case <-time.After(300 * time.Millisecond):
 		if p.cmd != nil && p.cmd.Process != nil {
-			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+			signalProcessGroupKILL(p.cmd.Process.Pid)
+			_ = p.cmd.Process.Kill()
 		}
 	}
-}
-
-func processGroupAlive(pgid int) bool {
-	if pgid <= 0 {
-		return false
-	}
-	err := syscall.Kill(-pgid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func waitProcessGroupGone(pgid int, leaderDone <-chan struct{}, timeout time.Duration) bool {
@@ -492,12 +485,12 @@ func (l *managedLSP) stop() {
 		}
 		if l.cmd != nil && l.cmd.Process != nil {
 			pid := l.cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			signalProcessGroupTERM(pid)
 			if !waitProcessGroupGone(pid, l.done, 300*time.Millisecond) {
 				if l.cancel != nil {
 					l.cancel()
 				}
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				signalProcessGroupKILL(pid)
 				_ = l.cmd.Process.Kill()
 				waitProcessGroupGone(pid, l.done, 500*time.Millisecond)
 			}

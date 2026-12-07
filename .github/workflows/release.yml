@@ -22,8 +22,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [darwin, linux]
-        arch: [amd64, arm64]
+        include:
+          - os: darwin
+            arch: amd64
+          - os: darwin
+            arch: arm64
+          - os: linux
+            arch: amd64
+          - os: linux
+            arch: arm64
+          - os: windows
+            arch: amd64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -37,7 +46,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sunbook-${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -58,15 +69,20 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 scripts/verify_release.py dist/*.tar.gz
+          python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
           python3 - <<'PY'
           import hashlib
           import os
           from pathlib import Path
-          archives = sorted(Path('dist').glob('*.tar.gz'))
+          archives = sorted(list(Path('dist').glob('*.tar.gz')) + list(Path('dist').glob('*.zip')))
           version = os.environ['RELEASE_TAG'].removeprefix('v')
-          expected = {f'sunbook_{version}_{system}_{arch}.tar.gz'
-                      for system in ('darwin', 'linux') for arch in ('amd64', 'arm64')}
+          expected = {
+              f'sunbook_{version}_darwin_amd64.tar.gz',
+              f'sunbook_{version}_darwin_arm64.tar.gz',
+              f'sunbook_{version}_linux_amd64.tar.gz',
+              f'sunbook_{version}_linux_arm64.tar.gz',
+              f'sunbook_{version}_windows_amd64.zip',
+          }
           if {p.name for p in archives} != expected:
               raise SystemExit(f'Expected archives {sorted(expected)}, found {[p.name for p in archives]}')
           Path('dist/SHA256SUMS').write_text(''.join(
@@ -88,5 +104,5 @@ jobs:
             args=(--generate-notes)
           fi
           gh release create "$RELEASE_TAG" --verify-tag --draft \
-            --title "SunBook $RELEASE_TAG" "${args[@]}" dist/*.tar.gz dist/SHA256SUMS
+            --title "SunBook $RELEASE_TAG" "${args[@]}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS
           gh release edit "$RELEASE_TAG" --draft=false --latest

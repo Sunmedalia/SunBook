@@ -42,10 +42,7 @@ func NewLocalBackend() *LocalBackend { return &LocalBackend{} }
 
 func (l *LocalBackend) Target() Target {
 	home, _ := os.UserHomeDir()
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
-	}
+	shell := terminal.DefaultShell()
 	return Target{
 		IsRemote: false,
 		OS:       runtime.GOOS,

@@ -144,7 +144,7 @@ func attachRecordingBackend(t testing.TB, a *App, tab *terminalTab) *recordingTe
 
 func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -267,7 +267,7 @@ func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) 
 
 func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -313,7 +313,7 @@ func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *te
 
 func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -344,7 +344,7 @@ func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
 
 func TestTerminalSelectModeKeyboardNavigationAndCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -423,7 +423,7 @@ func TestTerminalSelectModeKeyboardNavigationAndCopy(t *testing.T) {
 
 func TestTerminalCopyVisibleOutputCommand(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -447,7 +447,7 @@ func TestTerminalCopyVisibleOutputCommand(t *testing.T) {
 
 func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -476,7 +476,7 @@ func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 
 func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -496,7 +496,7 @@ func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
 
 func TestTerminalOSC52CopyEnablesPasteButtonAndSyncsClipboard(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -515,7 +515,7 @@ func TestTerminalOSC52CopyEnablesPasteButtonAndSyncsClipboard(t *testing.T) {
 
 func TestTerminalSelectButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "pi-agent-session-long-name"
 	a.term.Feed([]byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
@@ -570,7 +570,7 @@ func TestTerminalSelectButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 
 func TestTerminalConcealedCellsExcludedFromRenderAndCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -665,7 +665,7 @@ func TestTerminalConcealedCellsExcludedFromRenderAndCopy(t *testing.T) {
 
 func TestTerminalEnterSelectModeCompletesActiveChildMouseDrag(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -706,7 +706,7 @@ func TestTerminalSplitPanesChildMouseDragAndReleaseTargetOriginatingPane(t *test
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 140, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -762,7 +762,7 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 140, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -856,7 +856,7 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 
 func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	tab1 := a.terminalActive
@@ -923,7 +923,7 @@ func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.
 
 func TestTerminalMouseUpDiscoveringCancelledCaptureDoesNotMaskNextClick(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)

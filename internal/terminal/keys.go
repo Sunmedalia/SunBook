@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 
@@ -398,28 +399,76 @@ func legacyCtrlByte(code rune) (byte, bool) {
 // URI) and returns a cleaned local absolute path. Remote hosts and malformed
 // values return an empty string.
 func ParseOSC7Path(raw string) string {
+	return parseOSC7PathForOS(raw, runtime.GOOS)
+}
+
+func parseOSC7PathForOS(raw, goos string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	if strings.HasPrefix(raw, "file:") {
+	if strings.HasPrefix(strings.ToLower(raw), "file:") {
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "file" {
+		if err != nil || !strings.EqualFold(u.Scheme, "file") {
 			return ""
 		}
 		if !isLocalOSC7Host(u.Host) {
 			return ""
 		}
 		p := u.Path
+		if goos == "windows" {
+			return normalizeWindowsFileURIPath(p)
+		}
 		if !filepath.IsAbs(p) {
 			return ""
 		}
 		return filepath.Clean(p)
 	}
+	if goos == "windows" {
+		if isWindowsDrivePath(raw) || strings.HasPrefix(raw, `\\`) {
+			return cleanWindowsPath(raw)
+		}
+		return ""
+	}
 	if filepath.IsAbs(raw) {
 		return filepath.Clean(raw)
 	}
 	return ""
+}
+
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
+}
+
+func normalizeWindowsFileURIPath(p string) string {
+	if len(p) >= 4 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
+		p = p[1:]
+	} else if len(p) == 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		p = p[1:] + "/"
+	}
+	if !isWindowsDrivePath(p) {
+		return ""
+	}
+	return cleanWindowsPath(p)
+}
+
+func cleanWindowsPath(p string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Clean(filepath.FromSlash(p))
+	}
+	// Deterministic backslash normalization for cross-OS unit tests on Unix.
+	s := strings.ReplaceAll(p, "/", `\`)
+	for strings.Contains(s, `\\`) && !strings.HasPrefix(s, `\\`) {
+		s = strings.ReplaceAll(s, `\\`, `\`)
+	}
+	if len(s) > 3 {
+		s = strings.TrimRight(s, `\`)
+	}
+	return s
 }
 
 func isLocalOSC7Host(host string) bool {
