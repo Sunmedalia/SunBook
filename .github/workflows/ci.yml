@@ -58,9 +58,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            go test ./...
+            go test -count=1 ./...
           else
-            go test -race ./...
+            go test -race -count=1 ./...
           fi
       - run: go vet ./...
       - name: Cross-compile and vet Windows amd64 target
@@ -73,11 +73,11 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            (cd sdk/go && go test ./... && go vet ./...)
-            (cd plugins && go test ./... && go vet ./...)
+            (cd sdk/go && go test -count=1 ./... && go vet ./...)
+            (cd plugins && go test -count=1 ./... && go vet ./...)
           else
-            (cd sdk/go && go test -race ./... && go vet ./...)
-            (cd plugins && go test -race ./... && go vet ./...)
+            (cd sdk/go && go test -race -count=1 ./... && go vet ./...)
+            (cd plugins && go test -race -count=1 ./... && go vet ./...)
           fi
       - name: Build and handshake-check all native Go plugins
         shell: bash
