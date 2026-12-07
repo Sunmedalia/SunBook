@@ -589,6 +589,38 @@ func (a *App) finishClipboardJob() {
 	}
 }
 
+type osc52Support uint8
+
+const (
+	osc52Unsupported osc52Support = iota
+	osc52BestEffort               // live non-legacy TTY whose DA1 omitted capability 52
+	osc52Confirmed                // screen.HasClipboard() == true (e.g. DA1 52)
+)
+
+func (a *App) osc52Capability() osc52Support {
+	if a.screen == nil || a.isDetached() {
+		return osc52Unsupported
+	}
+	if a.screen.HasClipboard() {
+		return osc52Confirmed
+	}
+	if _, hasTTY := a.screen.Tty(); hasTTY && clipboard.SupportsOSC52(os.Getenv("TERM")) {
+		return osc52BestEffort
+	}
+	return osc52Unsupported
+}
+
+func (a *App) osc52ClipboardNotice(cut bool, sent osc52Support) string {
+	verb := "Copied"
+	if cut {
+		verb = "Cut"
+	}
+	if sent == osc52BestEffort && a.cfg.MouseCapture {
+		return verb + " (terminal clipboard · " + a.mouseCaptureToggleHint() + " for native copy)"
+	}
+	return verb + " (terminal clipboard)"
+}
+
 func (a *App) writeClipboard(s string, cut bool) {
 	a.writeClipboardThen(s, cut, nil)
 }
@@ -598,10 +630,10 @@ func (a *App) writeClipboard(s string, cut bool) {
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
-		oscSent := false
-		if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+		oscSent := osc52Unsupported
+		if cap := a.osc52Capability(); cap != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
 			a.screen.SetClipboard([]byte(s))
-			oscSent = true
+			oscSent = cap
 		}
 		go func() {
 			ok := a.clipboard.Write(s)
@@ -611,9 +643,10 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					defer done()
 				}
 				sent := oscSent
-				if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
+				cap := a.osc52Capability()
+				if !ok && sent == osc52Unsupported && cap != osc52Unsupported && clipboard.CanOSC52(s) {
 					a.screen.SetClipboard([]byte(s))
-					sent = true
+					sent = cap
 				}
 				if ok {
 					if !cut {
@@ -621,11 +654,15 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					}
 					return
 				}
-				if sent {
+				if sent != osc52Unsupported {
+					a.notify(a.osc52ClipboardNotice(cut, sent))
+					return
+				}
+				if len(s) > clipboard.MaxOSC52Bytes && cap != osc52Unsupported {
 					if cut {
-						a.notify("Cut (terminal clipboard)")
+						a.notify("Cut to internal clipboard (exceeds 100 KiB terminal clipboard limit)")
 					} else {
-						a.notify("Copied (terminal clipboard)")
+						a.notify("Copied to internal clipboard (exceeds 100 KiB terminal clipboard limit)")
 					}
 					return
 				}

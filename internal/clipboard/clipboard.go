@@ -24,11 +24,40 @@ func CanOSC52(s string) bool { return len(s) > 0 && len(s) <= MaxOSC52Bytes }
 // instead of local desktop clipboard utilities (e.g. inside an SSH session or
 // when no desktop clipboard helper is available).
 func PreferOSC52() bool {
-	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
+	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CLIENT") != "" {
 		return true
 	}
 	_, write := commands()
 	return len(write) == 0
+}
+
+// SupportsOSC52 reports whether a terminal with the given TERM value can safely
+// receive best-effort OSC 52 clipboard sequences even when it did not advertise
+// feature 52 in Primary Device Attributes (DA1). Most modern terminals —
+// including browser SSH terminals based on xterm.js, iTerm2, Kitty, Alacritty,
+// WezTerm, Windows Terminal, tmux, and screen — omit 52 from DA1 while still
+// supporting (or silently ignoring) OSC 52.
+func SupportsOSC52(term string) bool {
+	t := strings.ToLower(strings.TrimSpace(term))
+	if t == "" {
+		return true
+	}
+	switch t {
+	case "dumb", "unknown", "network", "dialup", "linux", "ansi", "pcansi", "sun", "sun-color", "cons25", "vt":
+		return false
+	}
+	if strings.HasPrefix(t, "linux-") ||
+		strings.HasPrefix(t, "ansi-") ||
+		strings.HasPrefix(t, "sun-") ||
+		strings.HasPrefix(t, "cons25") {
+		return false
+	}
+	// Exclude legacy DEC VT terminals (vt52, vt100, vt220, ...) without excluding
+	// modern VTE-based terminals such as "vte" or "vte-256color".
+	if strings.HasPrefix(t, "vt") && len(t) > 2 && t[2] >= '0' && t[2] <= '9' {
+		return false
+	}
+	return true
 }
 
 // SetInternal records s in the process-local clipboard without invoking any

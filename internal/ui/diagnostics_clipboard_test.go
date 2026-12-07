@@ -1,15 +1,20 @@
 package ui
 
 import (
+	"bytes"
+	"encoding/base64"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/tty"
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/lsp"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -110,4 +115,267 @@ func TestOSC52ClipboardEmitsInSSHSessionAndRespectsLimit(t *testing.T) {
 	if got := wrap.lastClipboard(); got != "hello ssh" {
 		t.Fatalf("oversized copy unexpectedly emitted OSC 52 of len %d", len(got))
 	}
+}
+
+type webSSHPipeTTY struct {
+	r       *io.PipeReader
+	w       *io.PipeWriter
+	mu      sync.Mutex
+	out     bytes.Buffer
+	daSent  bool
+	daReply string
+}
+
+func (p *webSSHPipeTTY) Start() error             { return nil }
+func (p *webSSHPipeTTY) Stop() error              { return nil }
+func (p *webSSHPipeTTY) Drain() error             { _ = p.w.Close(); return nil }
+func (p *webSSHPipeTTY) Close() error             { _ = p.r.Close(); return p.w.Close() }
+func (p *webSSHPipeTTY) NotifyResize(chan<- bool) {}
+func (p *webSSHPipeTTY) WindowSize() (tty.WindowSize, error) {
+	return tty.WindowSize{Width: 110, Height: 32}, nil
+}
+func (p *webSSHPipeTTY) Read(b []byte) (int, error) { return p.r.Read(b) }
+func (p *webSSHPipeTTY) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	p.out.Write(b)
+	shouldReply := !p.daSent && bytes.Contains(p.out.Bytes(), []byte("\x1b[c"))
+	if shouldReply {
+		p.daSent = true
+	}
+	reply := p.daReply
+	p.mu.Unlock()
+	if shouldReply && reply != "" {
+		go func() { _, _ = p.w.Write([]byte(reply)) }()
+	}
+	return len(b), nil
+}
+func (p *webSSHPipeTTY) output() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.out.String()
+}
+func (p *webSSHPipeTTY) resetOutput() {
+	p.mu.Lock()
+	p.out.Reset()
+	p.mu.Unlock()
+}
+
+func newWebSSHTestApp(t *testing.T, termName, daReply string) (*App, *webSSHPipeTTY) {
+	t.Helper()
+	t.Setenv("TERM", termName)
+	t.Setenv("TERM_PROGRAM", "")
+	pr, pw := io.Pipe()
+	raw := &webSSHPipeTTY{r: pr, w: pw, daReply: daReply}
+	inputTTY := terminal.NewInputTty(raw, termName)
+	colorTTY := terminal.NewColorTty(inputTTY)
+	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptTerm(termName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(scr, config.Default(), t.TempDir())
+	if err != nil {
+		scr.Fini()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close(); scr.Fini() })
+	a.draw()
+	return a, raw
+}
+
+func TestCopyModeWebSSHEmitsBestEffortOSC52WithoutDA1Clipboard(t *testing.T) {
+	// Simulate a headless Linux SSH session from a browser xterm.js terminal:
+	// - DA1 replies VT100 without capability 52 (so tcell HasClipboard() == false)
+	// - No local desktop clipboard helper in PATH / DISPLAY / WAYLAND_DISPLAY
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+	t.Setenv("SSH_TTY", "/dev/pts/0")
+
+	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+	if a.screen.HasClipboard() {
+		t.Fatal("expected xterm.js DA1 reply \\x1b[?1;2c to report HasClipboard() == false")
+	}
+
+	insertSource(a, "hello web ssh\nsecond line\n")
+	a.draw()
+	raw.resetOutput()
+
+	// Enter Content Copy Mode (Alt+M) and drag-select "hello web" in the editor box.
+	a.key(altM())
+	if !a.copyMode {
+		t.Fatal("Alt+M did not enter Copy Mode")
+	}
+	p := a.activeEditorPane()
+	r := a.editorContentRect(p)
+	a.mouse(tcell.NewEventMouse(r.X, r.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+len("hello web"), r.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+len("hello web"), r.Y, 0, tcell.ModNone))
+
+	waitUpdates(t, a, func() bool {
+		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+	})
+
+	wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("hello web")) + "\x1b\\"
+	if got := raw.output(); !strings.Contains(got, wantOSC) {
+		t.Fatalf("expected wire output to contain OSC 52 %q, got %q", wantOSC, got)
+	}
+	if strings.Contains(a.message, "system clipboard unavailable") {
+		t.Fatalf("unexpected fallback failure message: %q", a.message)
+	}
+	if wantMsg := "Copied (terminal clipboard · alt+shift+m for native copy)"; a.message != wantMsg {
+		t.Fatalf("message = %q, want %q", a.message, wantMsg)
+	}
+}
+
+func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
+	t.Run("non-SSH web terminal fallback emits best-effort OSC 52", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "")
+		t.Setenv("SSH_TTY", "")
+		t.Setenv("SSH_CLIENT", "")
+
+		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		insertSource(a, "ttyd copy")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("ttyd copy")}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+		})
+		wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("ttyd copy")) + "\x1b\\"
+		if !strings.Contains(raw.output(), wantOSC) {
+			t.Fatalf("expected fallback OSC 52 %q in output", wantOSC)
+		}
+		if wantMsg := "Copied (terminal clipboard · alt+shift+m for native copy)"; a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+
+		// Cut also emits OSC 52 and displays matching best-effort hint.
+		a.message = ""
+		raw.resetOutput()
+		a.cut()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		if !strings.Contains(raw.output(), wantOSC) {
+			t.Fatalf("expected cut OSC 52 %q in output", wantOSC)
+		}
+		if wantCut := "Cut (terminal clipboard · alt+shift+m for native copy)"; a.message != wantCut {
+			t.Fatalf("cut message = %q, want %q", a.message, wantCut)
+		}
+
+		// With Mouse Capture already off, omit the redundant alt+shift+m hint.
+		insertSource(a, "ttyd copy")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("ttyd copy")}}
+		a.cfg.MouseCapture = false
+		a.message = ""
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		if a.message != "Copied (terminal clipboard)" {
+			t.Fatalf("message with MouseCapture=false = %q, want %q", a.message, "Copied (terminal clipboard)")
+		}
+	})
+
+	t.Run("confirmed DA1 clipboard omits best-effort native-copy hint", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+
+		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;22;52c")
+		if !a.screen.HasClipboard() {
+			t.Fatal("expected DA1 52 reply to report HasClipboard() == true")
+		}
+		insertSource(a, "confirmed")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("confirmed")}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("confirmed")) + "\x1b\\"
+		if !strings.Contains(raw.output(), wantOSC) {
+			t.Fatalf("expected confirmed OSC 52 %q in output", wantOSC)
+		}
+		if a.message != "Copied (terminal clipboard)" {
+			t.Fatalf("message = %q, want %q", a.message, "Copied (terminal clipboard)")
+		}
+	})
+
+	t.Run("oversized payload skips OSC 52 and reports size limit", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+
+		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		big := strings.Repeat("z", clipboard.MaxOSC52Bytes+10)
+		insertSource(a, big)
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len(big)}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		if strings.Contains(raw.output(), "\x1b]52;") {
+			t.Fatal("oversized payload unexpectedly emitted OSC 52")
+		}
+		wantMsg := "Copied to internal clipboard (exceeds 100 KiB terminal clipboard limit)"
+		if a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+	})
+
+	t.Run("legacy console TERM skips OSC 52", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+
+		a, raw := newWebSSHTestApp(t, "linux", "\x1b[?6c")
+		insertSource(a, "console text")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("console text")}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		if strings.Contains(raw.output(), "\x1b]52;") {
+			t.Fatal("legacy TERM=linux unexpectedly emitted OSC 52")
+		}
+		wantMsg := "Copied to internal clipboard (system clipboard unavailable)"
+		if a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+	})
+
+	t.Run("detached daemon screen skips OSC 52", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TERM", "xterm-256color")
+
+		a, err := NewDaemon(config.Default(), t.TempDir(), &DaemonHost{SelfID: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.Close() })
+
+		if got := a.osc52Capability(); got != osc52Unsupported {
+			t.Fatalf("detached osc52Capability() = %v, want osc52Unsupported", got)
+		}
+	})
 }
