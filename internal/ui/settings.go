@@ -33,6 +33,10 @@ func (a *App) settings() {
 	if !a.inlayHintsEnabled() {
 		inlayLabel = "Off"
 	}
+	mdSyncLabel := "On"
+	if !a.markdownPreviewSyncScrollEnabled() {
+		mdSyncLabel = "Off"
+	}
 	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
@@ -47,6 +51,7 @@ func (a *App) settings() {
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
+			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
 		}})
 }
 

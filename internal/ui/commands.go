@@ -45,6 +45,7 @@ func (a *App) registerCommands() {
 		{"plugins.lastResult", "Plugins: Show Last Result", "", a.showLastPluginResult},
 		{"plugins.reviewEdits", "Plugins: Review / Select Proposed Edits…", "", a.reviewPluginEditsCommand},
 		{"plugins.previewApply", "Plugins: Format / Refresh Preview", "", a.applyPluginSplit},
+		{"plugins.previewSyncScroll", "Plugins: Toggle Preview Sync Scroll", "", a.toggleMarkdownPreviewSyncScroll},
 		{"plugins.previewToggle", "Plugins: Toggle Preview Source / Reading", "", a.togglePluginSplitMode},
 		{"plugins.previewCopy", "Plugins: Copy Preview Content", "", a.copyPluginSplit},
 		{"plugins.previewConfigure", "Plugins: Configure Preview Plugin…", "", a.configurePluginSplit},
@@ -453,7 +454,7 @@ e / c / R / l / d        Enable/disable, configure, restart, logs, remove
 s / i / r                Browse Plugin Store / install local folder / refresh
 Tab / Ctrl+D (Store)     Switch store filter tab / quick install or manage
 Ctrl+G / Ctrl+R (Store)  Toggle gh-proxy / refresh GitHub catalog
-a / v / c / g (Preview)  Format/Refresh, Source/Read, Copy, Configure preview
+a / s / v / c / g (Preview)  Format/Refresh, Sync scroll, Source/Read, Copy, Configure preview
 Plugin edits             Preview before applying; Ctrl+Z undoes the transaction
 
 REMOTE-SSH

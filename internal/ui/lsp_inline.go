@@ -266,7 +266,12 @@ func (a *App) drawMarkdownLine(x, y, maxW int, line markdownLine, baseStyle tcel
 		if col >= maxW {
 			break
 		}
-		style := styleMarkdownRun(baseStyle, run.Role, a.colors.muted, accentFg, a.colors.inset, font)
+		var style tcell.Style
+		if run.Style != nil {
+			style = *run.Style
+		} else {
+			style = styleMarkdownRunWithPalette(baseStyle, run.Role, a.colors, accentFg, font, a.usesTerminalPalette())
+		}
 		a.put(x+col, y, maxW-col, run.Text, style)
 		col += text.Width(run.Text, 4)
 	}

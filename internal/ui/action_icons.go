@@ -180,6 +180,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		if label == "Refresh" || label == "Working…" {
 			nerd, uni, asc = "\uf021", "↻", "r"
 		}
+	case "plugins.previewSyncScroll":
+		nerd, uni, asc = "\uf07d", "⇅", "S"
 	case "plugins.previewToggle":
 		nerd, uni, asc = "\uf06e", "◫", "V"
 	case "plugins.previewCopy":
@@ -291,7 +293,7 @@ func (a *App) actionIconColor(id string) tcell.Color {
 	case "file.new", "file.newUntitled", "search.find", "search.workspace",
 		"view.split", "app.help", "explorer.refresh", "file.reload", "git.refresh",
 		"plugins.refresh", "plugins.selectedRestart", "plugins.selectedLogs",
-		"plugins.previewToggle", "plugins.previewCopy", "git.selectedDiff",
+		"plugins.previewSyncScroll", "plugins.previewToggle", "plugins.previewCopy", "git.selectedDiff",
 		"git.diff", "git.stagedDiff", "git.history", "git.fileHistory", "explorer.move",
 		"terminal.find", "terminal.copy", "terminal.copyScreen", "terminal.selectMode", "terminal.paste", "terminal.toggleShortcuts", "view.panelMaximize":
 		return a.colors.info

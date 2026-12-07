@@ -209,25 +209,173 @@ func styleChromeHeading(base tcell.Style, font config.FontDisplayStyle) tcell.St
 }
 
 func styleMarkdownRun(base tcell.Style, role markdownRole, muted, accent, inset tcell.Color, font config.FontDisplayStyle) tcell.Style {
+	colors := palette{
+		muted:   muted,
+		border:  muted,
+		inset:   inset,
+		info:    accent,
+		folder:  accent,
+		success: accent,
+		warning: accent,
+		danger:  accent,
+	}
+	return styleMarkdownRunWithPalette(base, role, colors, accent, font, false)
+}
+
+func styleMarkdownRunWithPalette(base tcell.Style, role markdownRole, colors palette, accent tcell.Color, font config.FontDisplayStyle, termPalette bool) tcell.Style {
 	style := base
+	baseFg := base.GetForeground()
+	baseBg := base.GetBackground()
+
+	if role&mdTableAltRow != 0 && !termPalette && baseBg.Valid() {
+		style = style.Background(colors.line)
+	}
+	if role&mdTableHeader != 0 {
+		if !termPalette && baseBg.Valid() {
+			style = style.Background(mix(baseBg, accent, 10))
+		}
+		style = style.Foreground(accent)
+		if font.MarkdownHeadingBold && font.AllowBold {
+			style = style.Bold(true)
+		}
+	}
 	if role&mdMuted != 0 {
-		style = style.Foreground(muted)
-		if font.MarkdownMutedItalic && font.AllowItalic {
+		style = style.Foreground(colors.muted)
+		if font.MarkdownMutedItalic && font.AllowItalic && role&(mdRule|mdTableBorder|mdCodeBorder) == 0 {
 			style = style.Italic(true)
 		}
 		if font.MarkdownMutedDim {
 			style = style.Dim(true)
 		}
 	}
-	if role&mdHeading != 0 {
+	if role&mdRule != 0 {
+		c := colors.border
+		if role&mdH1 != 0 {
+			if termPalette {
+				c = accent
+			} else if baseBg.Valid() {
+				c = mix(baseBg, accent, 52)
+			} else {
+				c = accent
+			}
+		} else if termPalette {
+			c = colors.muted
+		}
+		style = base.Foreground(c)
+		if role&mdH1 == 0 && font.MarkdownMutedDim {
+			style = style.Dim(true)
+		}
+		return style
+	}
+	if role&mdTableBorder != 0 {
+		c := colors.border
+		if termPalette {
+			c = colors.muted
+		}
+		style = base.Foreground(c)
+		if role&mdTableAltRow != 0 && !termPalette && baseBg.Valid() {
+			style = style.Background(colors.line)
+		}
+		return style
+	}
+	if role&mdCodeBorder != 0 {
+		c := colors.border
+		if termPalette {
+			c = colors.muted
+		}
+		style = base.Foreground(c)
+		if !termPalette {
+			style = style.Background(colors.inset)
+		}
+		return style
+	}
+	if role&mdCodeLang != 0 {
+		style = base.Foreground(colors.info)
+		if !termPalette {
+			style = style.Background(colors.inset)
+		}
+		if font.AllowBold {
+			style = style.Bold(true)
+		}
+		return style
+	}
+	if role&mdQuoteBar != 0 {
+		c := colors.muted
+		if !termPalette && baseFg.Valid() && accent.Valid() {
+			c = mix(colors.muted, accent, 45)
+		}
+		return base.Foreground(c)
+	}
+	if role&mdQuoteText != 0 {
+		if !termPalette && baseFg.Valid() && colors.muted.Valid() {
+			style = style.Foreground(mix(baseFg, colors.muted, 35))
+		} else {
+			style = style.Foreground(colors.muted)
+		}
+		if font.MarkdownMutedItalic && font.AllowItalic {
+			style = style.Italic(true)
+		}
+	}
+	switch {
+	case role&mdCalloutNote != 0:
+		style = style.Foreground(colors.info)
+	case role&mdCalloutTip != 0:
+		style = style.Foreground(colors.success)
+	case role&mdCalloutImportant != 0:
 		style = style.Foreground(accent)
+	case role&mdCalloutWarning != 0:
+		style = style.Foreground(colors.warning)
+	case role&mdCalloutCaution != 0:
+		style = style.Foreground(colors.danger)
+	}
+	if role&mdListMarker != 0 {
+		style = base.Foreground(colors.info)
+		if font.AllowBold {
+			style = style.Bold(true)
+		}
+		return style
+	}
+	if role&mdTaskChecked != 0 {
+		style = base.Foreground(colors.success)
+		if font.AllowBold {
+			style = style.Bold(true)
+		}
+		return style
+	}
+	if role&mdTaskUnchecked != 0 {
+		return base.Foreground(colors.muted)
+	}
+	if role&mdTaskDoneText != 0 {
+		style = style.Foreground(colors.muted)
+	}
+	if role&mdImage != 0 {
+		style = style.Foreground(colors.muted)
+		if !termPalette {
+			style = style.Background(colors.inset)
+		}
+	}
+	if role&mdHeading != 0 {
+		fg := accent
+		switch {
+		case role&mdH2 != 0:
+			fg = colors.info
+		case role&mdH3 != 0:
+			fg = colors.folder
+		case role&mdH4 != 0:
+			if !termPalette && baseFg.Valid() && accent.Valid() {
+				fg = mix(baseFg, accent, 55)
+			} else {
+				fg = colors.info
+			}
+		}
+		style = style.Foreground(fg)
 		if font.MarkdownHeadingBold && font.AllowBold {
 			style = style.Bold(true)
 		}
 		if font.MarkdownHeadingDoubleUnder {
-			style = style.Underline(tcell.UnderlineStyleDouble, accent)
+			style = style.Underline(tcell.UnderlineStyleDouble, fg)
 		} else if font.MarkdownHeadingUnderline {
-			style = style.Underline(tcell.UnderlineStyleSolid, accent)
+			style = style.Underline(tcell.UnderlineStyleSolid, fg)
 		}
 	}
 	if role&mdLink != 0 {
@@ -240,7 +388,14 @@ func styleMarkdownRun(base tcell.Style, role markdownRole, muted, accent, inset 
 		}
 	}
 	if role&mdCode != 0 {
-		style = style.Background(inset)
+		if !termPalette {
+			style = style.Background(colors.inset)
+		}
+		if role&mdCodeBlock == 0 && role&(mdHeading|mdLink) == 0 {
+			if colors.folder.Valid() && colors.folder != tcell.ColorDefault {
+				style = style.Foreground(colors.folder)
+			}
+		}
 	}
 	if role&mdBold != 0 && role&mdHeading == 0 {
 		if font.MarkdownStrongBold && font.AllowBold {
@@ -595,7 +750,7 @@ func (a *App) drawFontDisplayPreview(m *modal, r rect) {
 					if col >= innerW {
 						break
 					}
-					st := styleMarkdownRun(a.base, run.Role, a.colors.muted, accentFg, a.colors.inset, font)
+					st := styleMarkdownRunWithPalette(a.base, run.Role, a.colors, accentFg, font, a.usesTerminalPalette())
 					a.put(innerX+col, y, innerW-col, run.Text, st)
 					col += text.Width(run.Text, 4)
 				}
