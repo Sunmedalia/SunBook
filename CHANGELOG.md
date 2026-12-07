@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.7
+
+- **Web SSH 终端与复用器 OSC 52 剪贴板修复**：修复 `Alt+M` 内容复制模式及常规复制在 Web 浏览器 SSH 终端（如 `xterm.js` / `hterm`）及其他未在 Primary DA 中上报能力码 `52` 的现代终端下始终提示 `Copied to internal clipboard (system clipboard unavailable)`、无法直接写入系统剪贴板的问题。对非遗留终端（保守排除空 `TERM`、`dumb`、`linux*`、`*.linux`、`vt52`/`vt100`/`vt220`、`ansi*`/`pcansi*`、`sun*`、`cons25*`、`wsvt*`、`eterm*`）启用 best-effort OSC 52 发送，并明确提示未确认状态与 `Alt+Shift+M` 原生选区回退快捷键；同步补充 `SSH_CLIENT` 判定与按 `MaxOSC52Bytes` 计算的体积上限提示。
+- **`tmux` / GNU `screen` DCS 透传与后台守护进程隔离**：在 `tmux` 下同时发送标准 OSC 52 与 DCS 透传（兼容 `set-clipboard on` 与 `allow-passthrough on`），在 GNU `screen` 下按兼容 macOS `/usr/bin/screen`（4.0.3）256 字节缓冲区的 252 字节分片发送 DCS 透传，写失败时直接回退且不重复重试；daemon 模式下通过握手元数据 `Hello.Multiplexer` 传递复用器类型而不污染进程环境变量，并通过 `clientGen` 代次校验确保接管期间进行中或排队中的复制不会把 OSC 52 泄露到新连接的终端。
+
 ## 0.5.6
 
 - **内置在线自更新（GitHub Releases + `gh-proxy` 兜底）**：新增 TUI 两栏更新面板（**⚙ Settings → Check for Updates…** / `F1 → SunBook: Check for Updates…`）与 CLI 参数（`--check-update`、`--update`、`--gh-proxy`、`--stop-daemons`、`--force`），默认直连 GitHub Releases 并自动以 `gh-proxy.com` 兜底（代理开关持久化为 `updateUseGHProxy`，未配置时继承 `pluginUseGHProxy`）。下载前强制要求可信 `SHA256SUMS` 清单（直连 GitHub HTTPS 或多签名 Ed25519 `SHA256SUMS.sig` 验签，支持 `scripts/release_signing.json` 公钥固定与双签轮换窗口），经 SHA-256、单二进制归档魔数、`--version` 自检与静态版本元数据复核后在跨进程文件锁内原子替换可执行文件，更新后仅安全停止无附着、无运行终端、无脏缓冲且支持 `IdleShutdown` 协议的旧版后台守护进程。

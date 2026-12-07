@@ -25,9 +25,9 @@ import (
 type ConnectOptions struct {
 	Target         sshcfg.Target
 	Config         config.Config
-	Version        string // e.g. "0.5.6"
+	Version        string // e.g. "0.5.7"
 	RawBuildID     string // e.g. "release" or "dev-a1b2c3d4"
-	ServerBuildID  string // e.g. "0.5.6" or "0.5.6-dev-a1b2c3d4"
+	ServerBuildID  string // e.g. "0.5.7" or "0.5.7-dev-a1b2c3d4"
 	ReleaseVersion string // non-empty only when ServerBuildID corresponds to a published release
 	CacheDir       string
 	SourceDir      string
@@ -357,7 +357,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*RemoteBackend, error) {
 		return nil, err
 	}
 	if opts.Version == "" {
-		opts.Version = "0.5.6"
+		opts.Version = "0.5.7"
 	}
 	if opts.ServerBuildID == "" {
 		opts.ServerBuildID = opts.Version
