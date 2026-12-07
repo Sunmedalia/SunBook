@@ -194,6 +194,8 @@ func TestCopyModeWebSSHEmitsBestEffortOSC52WithoutDA1Clipboard(t *testing.T) {
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
 	t.Setenv("SSH_TTY", "/dev/pts/0")
+	t.Setenv("TMUX", "")
+	t.Setenv("STY", "")
 
 	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
 	if a.screen.HasClipboard() {
@@ -216,7 +218,7 @@ func TestCopyModeWebSSHEmitsBestEffortOSC52WithoutDA1Clipboard(t *testing.T) {
 	a.mouse(tcell.NewEventMouse(r.X+len("hello web"), r.Y, 0, tcell.ModNone))
 
 	waitUpdates(t, a, func() bool {
-		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "terminal clipboard")
 	})
 
 	wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("hello web")) + "\x1b\\"
@@ -226,7 +228,7 @@ func TestCopyModeWebSSHEmitsBestEffortOSC52WithoutDA1Clipboard(t *testing.T) {
 	if strings.Contains(a.message, "system clipboard unavailable") {
 		t.Fatalf("unexpected fallback failure message: %q", a.message)
 	}
-	if wantMsg := "Copied (terminal clipboard · alt+shift+m for native copy)"; a.message != wantMsg {
+	if wantMsg := "Sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantMsg {
 		t.Fatalf("message = %q, want %q", a.message, wantMsg)
 	}
 }
@@ -239,6 +241,8 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		t.Setenv("SSH_CONNECTION", "")
 		t.Setenv("SSH_TTY", "")
 		t.Setenv("SSH_CLIENT", "")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
 
 		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
 		insertSource(a, "ttyd copy")
@@ -247,17 +251,17 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 
 		a.copy()
 		waitUpdates(t, a, func() bool {
-			return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+			return len(a.clipboardJobs) == 0 && a.message != ""
 		})
 		wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("ttyd copy")) + "\x1b\\"
 		if !strings.Contains(raw.output(), wantOSC) {
 			t.Fatalf("expected fallback OSC 52 %q in output", wantOSC)
 		}
-		if wantMsg := "Copied (terminal clipboard · alt+shift+m for native copy)"; a.message != wantMsg {
+		if wantMsg := "Sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantMsg {
 			t.Fatalf("message = %q, want %q", a.message, wantMsg)
 		}
 
-		// Cut also emits OSC 52 and displays matching best-effort hint.
+		// Cut also emits OSC 52 and displays matching unconfirmed notice.
 		a.message = ""
 		raw.resetOutput()
 		a.cut()
@@ -267,7 +271,7 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		if !strings.Contains(raw.output(), wantOSC) {
 			t.Fatalf("expected cut OSC 52 %q in output", wantOSC)
 		}
-		if wantCut := "Cut (terminal clipboard · alt+shift+m for native copy)"; a.message != wantCut {
+		if wantCut := "Cut · sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantCut {
 			t.Fatalf("cut message = %q, want %q", a.message, wantCut)
 		}
 
@@ -280,8 +284,70 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		waitUpdates(t, a, func() bool {
 			return len(a.clipboardJobs) == 0 && a.message != ""
 		})
-		if a.message != "Copied (terminal clipboard)" {
-			t.Fatalf("message with MouseCapture=false = %q, want %q", a.message, "Copied (terminal clipboard)")
+		if wantMsg := "Sent to terminal clipboard (unconfirmed)"; a.message != wantMsg {
+			t.Fatalf("message with MouseCapture=false = %q, want %q", a.message, wantMsg)
+		}
+	})
+
+	t.Run("tmux emits both standard OSC 52 and DCS passthrough with unconfirmed notice", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,42,0")
+		t.Setenv("STY", "")
+
+		a, raw := newWebSSHTestApp(t, "tmux-256color", "\x1b[?1;2c")
+		insertSource(a, "tmux clip")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("tmux clip")}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		out := raw.output()
+		wantPlain := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("tmux clip")) + "\x1b\\"
+		wantDCS := clipboard.EncodeOSC52Passthrough("tmux clip", clipboard.MultiplexerTmux)
+		if !strings.Contains(out, wantPlain) {
+			t.Fatalf("tmux output missing standard OSC 52 %q: %q", wantPlain, out)
+		}
+		if !strings.Contains(out, wantDCS) {
+			t.Fatalf("tmux output missing DCS passthrough %q: %q", wantDCS, out)
+		}
+		if wantMsg := "Sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+	})
+
+	t.Run("GNU screen emits chunked DCS passthrough with unconfirmed notice", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "9999.pts-0.host")
+
+		a, raw := newWebSSHTestApp(t, "screen-256color", "\x1b[?1;2c")
+		payload := strings.Repeat("screen-copy-line-", 60) // > 768 bytes encoded
+		insertSource(a, payload)
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len(payload)}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		out := raw.output()
+		wantDCS := clipboard.EncodeOSC52Passthrough(payload, clipboard.MultiplexerScreen)
+		if !strings.Contains(out, wantDCS) {
+			t.Fatalf("GNU screen output missing chunked DCS passthrough")
+		}
+		if strings.Contains(out, "\x1b]52;c;"+base64.StdEncoding.EncodeToString([]byte(payload))+"\x1b\\") {
+			t.Fatal("GNU screen output unexpectedly emitted raw unwrapped OSC 52")
+		}
+		if wantMsg := "Sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
 		}
 	})
 
@@ -290,6 +356,8 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		t.Setenv("DISPLAY", "")
 		t.Setenv("WAYLAND_DISPLAY", "")
 		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
 
 		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;22;52c")
 		if !a.screen.HasClipboard() {
@@ -317,6 +385,8 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		t.Setenv("DISPLAY", "")
 		t.Setenv("WAYLAND_DISPLAY", "")
 		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
 
 		a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
 		big := strings.Repeat("z", clipboard.MaxOSC52Bytes+10)
@@ -337,36 +407,44 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy console TERM skips OSC 52", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
-		t.Setenv("DISPLAY", "")
-		t.Setenv("WAYLAND_DISPLAY", "")
-		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+	t.Run("legacy and empty TERM skip OSC 52", func(t *testing.T) {
+		for _, termName := range []string{"", "linux", "screen.linux", "tmux.linux", "pcansi-m", "wsvt25", "eterm-color"} {
+			t.Run("TERM="+termName, func(t *testing.T) {
+				t.Setenv("PATH", t.TempDir())
+				t.Setenv("DISPLAY", "")
+				t.Setenv("WAYLAND_DISPLAY", "")
+				t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+				t.Setenv("TMUX", "")
+				t.Setenv("STY", "")
 
-		a, raw := newWebSSHTestApp(t, "linux", "\x1b[?6c")
-		insertSource(a, "console text")
-		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("console text")}}
-		raw.resetOutput()
+				a, raw := newWebSSHTestApp(t, termName, "\x1b[?6c")
+				insertSource(a, "console text")
+				a.view().Selections = []text.Selection{{Anchor: 0, Head: len("console text")}}
+				raw.resetOutput()
 
-		a.copy()
-		waitUpdates(t, a, func() bool {
-			return len(a.clipboardJobs) == 0 && a.message != ""
-		})
-		if strings.Contains(raw.output(), "\x1b]52;") {
-			t.Fatal("legacy TERM=linux unexpectedly emitted OSC 52")
-		}
-		wantMsg := "Copied to internal clipboard (system clipboard unavailable)"
-		if a.message != wantMsg {
-			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+				a.copy()
+				waitUpdates(t, a, func() bool {
+					return len(a.clipboardJobs) == 0 && a.message != ""
+				})
+				if strings.Contains(raw.output(), "\x1b]52;") || strings.Contains(raw.output(), "\x1bP") {
+					t.Fatalf("TERM=%q unexpectedly emitted OSC 52 / DCS passthrough: %q", termName, raw.output())
+				}
+				wantMsg := "Copied to internal clipboard (system clipboard unavailable)"
+				if a.message != wantMsg {
+					t.Fatalf("TERM=%q message = %q, want %q", termName, a.message, wantMsg)
+				}
+			})
 		}
 	})
 
-	t.Run("detached daemon screen skips OSC 52", func(t *testing.T) {
+	t.Run("daemon attach carries multiplexer without polluting process env", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		t.Setenv("DISPLAY", "")
 		t.Setenv("WAYLAND_DISPLAY", "")
 		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
-		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("TERM", "screen-256color")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
 
 		a, err := NewDaemon(config.Default(), t.TempDir(), &DaemonHost{SelfID: "test"})
 		if err != nil {
@@ -376,6 +454,43 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 
 		if got := a.osc52Capability(); got != osc52Unsupported {
 			t.Fatalf("detached osc52Capability() = %v, want osc52Unsupported", got)
+		}
+
+		pr, pw := io.Pipe()
+		raw := &webSSHPipeTTY{r: pr, w: pw, daReply: "\x1b[?1;2c"}
+		inputTTY := terminal.NewInputTty(raw, "screen-256color")
+		colorTTY := terminal.NewColorTty(inputTTY)
+		scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptTerm("screen-256color"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scr.Init(); err != nil {
+			t.Fatal(err)
+		}
+
+		a.attachClient(AttachEvent{
+			Screen:      scr,
+			Multiplexer: string(clipboard.MultiplexerTmux),
+		})
+		insertSource(a, "daemon tmux")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("daemon tmux")}}
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		wantDCS := clipboard.EncodeOSC52Passthrough("daemon tmux", clipboard.MultiplexerTmux)
+		if !strings.Contains(raw.output(), wantDCS) {
+			t.Fatalf("daemon attach with Multiplexer=tmux did not emit tmux DCS passthrough")
+		}
+
+		a.detachClient("background", "", 0, false)
+		if a.clientMultiplexer != clipboard.MultiplexerNone {
+			t.Fatalf("clientMultiplexer after detach = %q, want empty", a.clientMultiplexer)
+		}
+		if got := a.osc52Capability(); got != osc52Unsupported {
+			t.Fatalf("re-detached osc52Capability() = %v, want osc52Unsupported", got)
 		}
 	})
 }

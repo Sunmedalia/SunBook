@@ -1074,7 +1074,7 @@ func TestLegacyDaemonWithoutIdleShutdownRefusedForIdleStop(t *testing.T) {
 	}
 }
 
-func TestCollectClientEnvForwardsSSHAndMultiplexerVars(t *testing.T) {
+func TestCollectClientEnvForwardsSSHClientAndExcludesMultiplexerVars(t *testing.T) {
 	t.Setenv("SSH_CLIENT", "10.0.0.1 54321 22")
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
 	t.Setenv("STY", "12345.pts-0.host")
@@ -1083,10 +1083,10 @@ func TestCollectClientEnvForwardsSSHAndMultiplexerVars(t *testing.T) {
 	if env["SSH_CLIENT"] != "10.0.0.1 54321 22" {
 		t.Fatalf("SSH_CLIENT = %q, want forwarded value", env["SSH_CLIENT"])
 	}
-	if env["TMUX"] != "/tmp/tmux-1000/default,123,0" {
-		t.Fatalf("TMUX = %q, want forwarded value", env["TMUX"])
+	if _, ok := env["TMUX"]; ok {
+		t.Fatalf("TMUX must not be forwarded into daemon process env, got %q", env["TMUX"])
 	}
-	if env["STY"] != "12345.pts-0.host" {
-		t.Fatalf("STY = %q, want forwarded value", env["STY"])
+	if _, ok := env["STY"]; ok {
+		t.Fatalf("STY must not be forwarded into daemon process env, got %q", env["STY"])
 	}
 }

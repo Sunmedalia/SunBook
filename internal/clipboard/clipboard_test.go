@@ -1,6 +1,7 @@
 package clipboard
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -37,12 +38,14 @@ func TestOSC52HelpersAndInternalStorage(t *testing.T) {
 
 func TestSupportsOSC52(t *testing.T) {
 	supported := []string{
-		"",
 		"xterm",
 		"xterm-256color",
 		"xterm-color",
+		"tmux",
 		"tmux-256color",
+		"screen",
 		"screen-256color",
+		"screen.xterm-256color",
 		"vte",
 		"vte-256color",
 		"alacritty",
@@ -60,6 +63,8 @@ func TestSupportsOSC52(t *testing.T) {
 	}
 
 	unsupported := []string{
+		"",
+		"   ",
 		"dumb",
 		"DUMB",
 		"unknown",
@@ -67,6 +72,9 @@ func TestSupportsOSC52(t *testing.T) {
 		"dialup",
 		"linux",
 		"linux-16color",
+		"screen.linux",
+		"tmux.linux",
+		"screen.dumb",
 		"vt",
 		"vt52",
 		"vt100",
@@ -74,14 +82,77 @@ func TestSupportsOSC52(t *testing.T) {
 		"ansi",
 		"ansi-color",
 		"pcansi",
+		"pcansi-m",
+		"pcansi-25",
 		"sun",
 		"sun-color",
 		"cons25",
 		"cons25r",
+		"wsvt25",
+		"wsvt25m",
+		"eterm",
+		"eterm-color",
 	}
 	for _, term := range unsupported {
 		if SupportsOSC52(term) {
 			t.Fatalf("SupportsOSC52(%q) = true, want false", term)
 		}
+	}
+}
+
+func TestDetectMultiplexerAndEncodeOSC52Passthrough(t *testing.T) {
+	mapEnv := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	if got := DetectMultiplexer(mapEnv(map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0", "STY": "123.pts"})); got != MultiplexerTmux {
+		t.Fatalf("DetectMultiplexer(TMUX+STY) = %q, want %q", got, MultiplexerTmux)
+	}
+	if got := DetectMultiplexer(mapEnv(map[string]string{"STY": "123.pts-0.host"})); got != MultiplexerScreen {
+		t.Fatalf("DetectMultiplexer(STY) = %q, want %q", got, MultiplexerScreen)
+	}
+	if got := DetectMultiplexer(mapEnv(map[string]string{"TERM": "tmux-256color"})); got != MultiplexerTmux {
+		t.Fatalf("DetectMultiplexer(TERM=tmux-256color) = %q, want %q", got, MultiplexerTmux)
+	}
+	if got := DetectMultiplexer(mapEnv(map[string]string{"TERM": "screen-256color"})); got != MultiplexerNone {
+		t.Fatalf("DetectMultiplexer(TERM=screen-256color without STY) = %q, want none", got)
+	}
+	if ParseMultiplexer(" TMUX ") != MultiplexerTmux || ParseMultiplexer("screen") != MultiplexerScreen || ParseMultiplexer("other") != MultiplexerNone {
+		t.Fatal("unexpected ParseMultiplexer result")
+	}
+
+	const sample = "hello mux"
+	wantTmux := "\x1bPtmux;\x1b\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(sample)) + "\x07\x1b\\"
+	if got := EncodeOSC52Passthrough(sample, MultiplexerTmux); got != wantTmux {
+		t.Fatalf("tmux passthrough = %q, want %q", got, wantTmux)
+	}
+	wantScreen := "\x1bP\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(sample)) + "\x07\x1b\\"
+	if got := EncodeOSC52Passthrough(sample, MultiplexerScreen); got != wantScreen {
+		t.Fatalf("screen passthrough = %q, want %q", got, wantScreen)
+	}
+
+	// Verify GNU screen chunks payloads larger than 768 bytes and preserves the inner OSC 52 sequence.
+	longText := strings.Repeat("abcdef0123456789", 80) // 1280 raw bytes -> 1708 base64 bytes
+	gotLong := EncodeOSC52Passthrough(longText, MultiplexerScreen)
+	chunks := strings.Split(strings.TrimSuffix(gotLong, "\x1b\\"), "\x1b\\")
+	if len(chunks) < 3 {
+		t.Fatalf("expected >= 3 GNU screen DCS chunks for long payload, got %d", len(chunks))
+	}
+	var rebuilt strings.Builder
+	for i, c := range chunks {
+		body, ok := strings.CutPrefix(c, "\x1bP")
+		if !ok {
+			t.Fatalf("chunk %d missing DCS prefix: %q", i, c)
+		}
+		if len(body) > screenDCSChunkSize {
+			t.Fatalf("chunk %d length %d exceeds %d", i, len(body), screenDCSChunkSize)
+		}
+		rebuilt.WriteString(body)
+	}
+	wantInner := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(longText)) + "\x07"
+	if rebuilt.String() != wantInner {
+		t.Fatalf("reconstructed screen payload mismatch (got len %d, want len %d)", rebuilt.Len(), len(wantInner))
+	}
+	if EncodeOSC52Passthrough("", MultiplexerTmux) != "" || EncodeOSC52Passthrough(sample, MultiplexerNone) != "" {
+		t.Fatal("expected empty passthrough for empty text or MultiplexerNone")
 	}
 }

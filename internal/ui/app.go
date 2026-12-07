@@ -442,6 +442,7 @@ type App struct {
 	hasEverAttached                       bool
 	shuttingDown                          atomic.Bool
 	clientHandle                          DaemonClientHandle
+	clientMultiplexer                     clipboard.Multiplexer
 	lastDaemonSnap                        DaemonSnapshot
 	configChangeNotifier                  func(context.Context)
 	mouseCaptureSync                      mouseCaptureFileState

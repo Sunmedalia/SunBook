@@ -610,15 +610,71 @@ func (a *App) osc52Capability() osc52Support {
 	return osc52Unsupported
 }
 
+func (a *App) osc52Multiplexer() clipboard.Multiplexer {
+	if a.daemon != nil {
+		if a.clientMultiplexer != clipboard.MultiplexerNone {
+			return a.clientMultiplexer
+		}
+		term := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))
+		if term == "tmux" || strings.HasPrefix(term, "tmux-") {
+			return clipboard.MultiplexerTmux
+		}
+		return clipboard.MultiplexerNone
+	}
+	return clipboard.DetectMultiplexer(os.Getenv)
+}
+
+func (a *App) emitOSC52(s string, support osc52Support) bool {
+	if a.screen == nil || !clipboard.CanOSC52(s) {
+		return false
+	}
+	if support == osc52Confirmed {
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+	mux := a.osc52Multiplexer()
+	switch mux {
+	case clipboard.MultiplexerTmux:
+		// Emit both standard OSC 52 (for tmux `set-clipboard on`) and tmux DCS
+		// passthrough (for `set-clipboard external` + `allow-passthrough on`).
+		a.screen.SetClipboard([]byte(s))
+		if tty, ok := a.screen.Tty(); ok {
+			if seq := clipboard.EncodeOSC52Passthrough(s, mux); seq != "" {
+				_, _ = tty.Write([]byte(seq))
+			}
+		}
+		return true
+	case clipboard.MultiplexerScreen:
+		// GNU screen drops raw OSC 52 and requires 768-byte chunked DCS passthrough.
+		if tty, ok := a.screen.Tty(); ok {
+			if seq := clipboard.EncodeOSC52Passthrough(s, mux); seq != "" {
+				_, err := tty.Write([]byte(seq))
+				return err == nil
+			}
+		}
+		a.screen.SetClipboard([]byte(s))
+		return true
+	default:
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+}
+
 func (a *App) osc52ClipboardNotice(cut bool, sent osc52Support) string {
-	verb := "Copied"
+	if sent == osc52BestEffort {
+		prefix := "Sent to terminal clipboard (unconfirmed)"
+		if cut {
+			prefix = "Cut · sent to terminal clipboard (unconfirmed)"
+		}
+		if a.cfg.MouseCapture {
+			return prefix + " · " + a.mouseCaptureToggleHint() + " for native copy"
+		}
+		return prefix
+	}
 	if cut {
-		verb = "Cut"
+		return "Cut (terminal clipboard)"
 	}
-	if sent == osc52BestEffort && a.cfg.MouseCapture {
-		return verb + " (terminal clipboard · " + a.mouseCaptureToggleHint() + " for native copy)"
-	}
-	return verb + " (terminal clipboard)"
+	return "Copied (terminal clipboard)"
 }
 
 func (a *App) writeClipboard(s string, cut bool) {
@@ -631,9 +687,8 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
 		oscSent := osc52Unsupported
-		if cap := a.osc52Capability(); cap != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
-			a.screen.SetClipboard([]byte(s))
-			oscSent = cap
+		if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && a.emitOSC52(s, support) {
+			oscSent = support
 		}
 		go func() {
 			ok := a.clipboard.Write(s)
@@ -643,10 +698,9 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					defer done()
 				}
 				sent := oscSent
-				cap := a.osc52Capability()
-				if !ok && sent == osc52Unsupported && cap != osc52Unsupported && clipboard.CanOSC52(s) {
-					a.screen.SetClipboard([]byte(s))
-					sent = cap
+				support := a.osc52Capability()
+				if !ok && sent == osc52Unsupported && support != osc52Unsupported && a.emitOSC52(s, support) {
+					sent = support
 				}
 				if ok {
 					if !cut {
@@ -658,12 +712,12 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					a.notify(a.osc52ClipboardNotice(cut, sent))
 					return
 				}
-				if len(s) > clipboard.MaxOSC52Bytes && cap != osc52Unsupported {
+				if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
+					verb := "Copied"
 					if cut {
-						a.notify("Cut to internal clipboard (exceeds 100 KiB terminal clipboard limit)")
-					} else {
-						a.notify("Copied to internal clipboard (exceeds 100 KiB terminal clipboard limit)")
+						verb = "Cut"
 					}
+					a.notify(fmt.Sprintf("%s to internal clipboard (exceeds %d KiB terminal clipboard limit)", verb, clipboard.MaxOSC52Bytes/1024))
 					return
 				}
 				if cut {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
+	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/terminal"
 )
@@ -153,6 +154,7 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	Multiplexer   string
 }
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
@@ -264,6 +266,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.windowFocused = true
 	a.attached = true
 	a.clientHandle = ev.Handle
+	a.clientMultiplexer = clipboard.ParseMultiplexer(ev.Multiplexer)
 	a.inPaste = false
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
@@ -355,6 +358,7 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.windowFocused = false
 	a.syncTerminalFocus()
 	a.clientHandle = nil
+	a.clientMultiplexer = clipboard.MultiplexerNone
 	a.repaint = false
 	a.inPaste = false
 	a.pasteBuf.Reset()
