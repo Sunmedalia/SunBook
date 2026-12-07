@@ -51,8 +51,10 @@ class ReleaseSigningTests(unittest.TestCase):
         package_block = workflow.split("  package:", 1)[1].split("  publish:", 1)[0]
         publish_block = workflow.split("  publish:", 1)[1]
         self.assertNotIn("SUNBOOK_RELEASE_SIGNING_KEY", package_block)
+        self.assertNotIn("SUNBOOK_RELEASE_COSIGN_KEY", package_block)
         self.assertIn("scripts/release_signing.py validate", package_block)
         self.assertIn("SUNBOOK_RELEASE_SIGNING_KEY", publish_block)
+        self.assertIn("SUNBOOK_RELEASE_COSIGN_KEY", publish_block)
         self.assertIn("scripts/release_signing.py sign-release", publish_block)
         self.assertIn("scripts/release_signing.py verify-assets", publish_block)
 
@@ -62,10 +64,13 @@ class ReleaseSigningTests(unittest.TestCase):
         invalid_cases = [
             {"signingEnabled": False, "publicKeyHex": k1, "additionalPublicKeysHex": []},
             {"signingEnabled": False, "publicKeyHex": "", "additionalPublicKeysHex": [k1]},
+            {"signingEnabled": False, "publicKeyHex": "", "additionalPublicKeysHex": [], "coSignPublicKeyHex": k1},
             {"signingEnabled": True, "publicKeyHex": "", "additionalPublicKeysHex": []},
             {"signingEnabled": True, "publicKeyHex": "not-hex", "additionalPublicKeysHex": []},
             {"signingEnabled": True, "publicKeyHex": k1, "additionalPublicKeysHex": [k1]},
             {"signingEnabled": True, "publicKeyHex": k1, "additionalPublicKeysHex": [k2, k2]},
+            {"signingEnabled": True, "publicKeyHex": k1, "additionalPublicKeysHex": [], "coSignPublicKeyHex": k1},
+            {"signingEnabled": True, "publicKeyHex": k1, "additionalPublicKeysHex": [], "coSignPublicKeyHex": "bad"},
             {"signingEnabled": True, "publicKeyHex": k1, "extraKey": True},
         ]
         with tempfile.TemporaryDirectory(prefix="sunbook-sign-cfg-") as tmp:
@@ -82,6 +87,7 @@ class ReleaseSigningTests(unittest.TestCase):
                         "signingEnabled": True,
                         "publicKeyHex": k1.upper(),
                         "additionalPublicKeysHex": [k2.upper()],
+                        "coSignPublicKeyHex": k2.upper(),
                     }
                 ),
                 encoding="utf-8",
@@ -90,6 +96,7 @@ class ReleaseSigningTests(unittest.TestCase):
             self.assertTrue(cfg.signing_enabled)
             self.assertEqual(cfg.public_key_hex, k1)
             self.assertEqual(cfg.additional_public_keys_hex, (k2,))
+            self.assertEqual(cfg.co_sign_public_key_hex, k2)
 
     def test_sign_release_guards_missing_and_mismatched_keys(self) -> None:
         pub1, seed1 = _generate_keypair()
@@ -222,6 +229,119 @@ class ReleaseSigningTests(unittest.TestCase):
             sums.write_text(f"{'1' * 64}  sunbook_0.5.6_linux_amd64.tar.gz\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 release_signing.verify_assets(enabled_cfg, sums, sig, repo_root=REPO_ROOT)
+
+    def test_dual_cosign_window_guards_and_independent_verification(self) -> None:
+        pub_old, seed_old = _generate_keypair()
+        pub_new, seed_new = _generate_keypair()
+        _, seed_wrong = _generate_keypair()
+
+        with tempfile.TemporaryDirectory(prefix="sunbook-cosign-") as tmp:
+            tmp_path = Path(tmp)
+            sums = tmp_path / "SHA256SUMS"
+            sig = tmp_path / "SHA256SUMS.sig"
+            sums.write_text(f"{'2' * 64}  sunbook_0.5.9_linux_amd64.tar.gz\n", encoding="utf-8")
+
+            # Rotation window config: new key is primary, retiring old key co-signs.
+            cosign_cfg = tmp_path / "cosign.json"
+            cosign_cfg.write_text(
+                json.dumps(
+                    {
+                        "signingEnabled": True,
+                        "publicKeyHex": pub_new,
+                        "additionalPublicKeysHex": [pub_old],
+                        "coSignPublicKeyHex": pub_old,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("SUNBOOK_RELEASE_SIGNING_KEY", "SUNBOOK_RELEASE_COSIGN_KEY")
+            }
+
+            # Missing SUNBOOK_RELEASE_COSIGN_KEY aborts release.
+            proc_missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "release_signing.py"),
+                    "sign-release",
+                    "--config",
+                    str(cosign_cfg),
+                    "--sums",
+                    str(sums),
+                    "--sig",
+                    str(sig),
+                ],
+                cwd=REPO_ROOT,
+                env=dict(base_env, SUNBOOK_RELEASE_SIGNING_KEY=seed_new),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertIn("SUNBOOK_RELEASE_COSIGN_KEY", proc_missing.stderr)
+            self.assertFalse(sig.exists())
+
+            # Mismatched SUNBOOK_RELEASE_COSIGN_KEY aborts release.
+            proc_wrong = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "release_signing.py"),
+                    "sign-release",
+                    "--config",
+                    str(cosign_cfg),
+                    "--sums",
+                    str(sums),
+                    "--sig",
+                    str(sig),
+                ],
+                cwd=REPO_ROOT,
+                env=dict(
+                    base_env,
+                    SUNBOOK_RELEASE_SIGNING_KEY=seed_new,
+                    SUNBOOK_RELEASE_COSIGN_KEY=seed_wrong,
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_wrong.returncode, 0)
+            self.assertIn("does not match", proc_wrong.stderr)
+            self.assertFalse(sig.exists())
+
+            # Matching primary + co-sign secrets create a 2-line signature verified by BOTH keys.
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "release_signing.py"),
+                    "sign-release",
+                    "--config",
+                    str(cosign_cfg),
+                    "--sums",
+                    str(sums),
+                    "--sig",
+                    str(sig),
+                ],
+                cwd=REPO_ROOT,
+                env=dict(
+                    base_env,
+                    SUNBOOK_RELEASE_SIGNING_KEY=seed_new,
+                    SUNBOOK_RELEASE_COSIGN_KEY=seed_old,
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            sig_lines = [ln for ln in sig.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(sig_lines), 2)
+            release_signing.verify_assets(cosign_cfg, sums, sig, repo_root=REPO_ROOT)
+
+            # Removing the co-sign line causes verify-assets to fail.
+            sig.write_text(sig_lines[0] + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                release_signing.verify_assets(cosign_cfg, sums, sig, repo_root=REPO_ROOT)
 
     def test_package_release_stamps_static_metadata_and_signing_keys(self) -> None:
         goos = subprocess.check_output(["go", "env", "GOOS"], cwd=REPO_ROOT, text=True).strip()

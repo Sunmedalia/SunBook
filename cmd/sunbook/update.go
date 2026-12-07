@@ -227,8 +227,10 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 		}
 		if opts.StopDaemons {
 			installedVer := binfo.Version
-			if diskVer, derr := u.ReadInstalledVersion(ctx); derr == nil && updater.CompareSemver(diskVer, installedVer) > 0 {
-				installedVer = diskVer
+			if diskVer, derr := u.ReadInstalledVersion(ctx); derr == nil {
+				if _, _, _, _, ok := updater.ParseSemver(diskVer); ok {
+					installedVer = strings.TrimPrefix(strings.TrimSpace(diskVer), "v")
+				}
 			}
 			return handlePostUpdateDaemons(out, errOut, cfgPath, installedVer, true, opts)
 		}

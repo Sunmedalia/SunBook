@@ -1,5 +1,6 @@
 {
   "signingEnabled": false,
   "publicKeyHex": "",
-  "additionalPublicKeysHex": []
+  "additionalPublicKeysHex": [],
+  "coSignPublicKeyHex": ""
 }

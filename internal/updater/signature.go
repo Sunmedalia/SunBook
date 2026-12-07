@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-const manifestSignatureDomain = "sunbook-release-sha256sums-v1\n"
+const (
+	manifestSignatureDomain = "sunbook-release-sha256sums-v1\n"
+	maxSignaturesPerFile    = 8
+)
 
 // defaultReleasePublicKeyHex optionally pins the primary 32-byte Ed25519
 // release signing public key (64 hex chars). It is embedded at release build
@@ -30,22 +33,51 @@ var ErrUntrustedManifest = errors.New("untrusted release manifest")
 // SignManifest creates a base64-encoded Ed25519 signature over the
 // domain-separated SHA256SUMS manifest bytes.
 func SignManifest(privateKey ed25519.PrivateKey, sumsBytes []byte) (string, error) {
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return "", fmt.Errorf("invalid Ed25519 private key length %d", len(privateKey))
-	}
-	payload := manifestSigningPayload(sumsBytes)
-	sig := ed25519.Sign(privateKey, payload)
-	return base64.StdEncoding.EncodeToString(sig) + "\n", nil
+	return SignManifestMulti([]ed25519.PrivateKey{privateKey}, sumsBytes)
 }
 
-// VerifyManifestSignature checks a SHA256SUMS.sig file (base64 or hex encoded
-// 64-byte Ed25519 signature) against pubKey and sumsBytes.
+// SignManifestMulti creates a newline-delimited SHA256SUMS.sig payload signed
+// by one or more Ed25519 private keys (used for dual-signing during key
+// rotation windows so older clients that skipped a transition release can
+// still verify the latest manifest).
+func SignManifestMulti(privateKeys []ed25519.PrivateKey, sumsBytes []byte) (string, error) {
+	if len(privateKeys) == 0 {
+		return "", errors.New("at least one Ed25519 private key is required")
+	}
+	if len(privateKeys) > maxSignaturesPerFile {
+		return "", fmt.Errorf("too many signing keys (%d > %d)", len(privateKeys), maxSignaturesPerFile)
+	}
+	payload := manifestSigningPayload(sumsBytes)
+	var b strings.Builder
+	seen := make(map[string]struct{}, len(privateKeys))
+	for _, priv := range privateKeys {
+		if len(priv) != ed25519.PrivateKeySize {
+			return "", fmt.Errorf("invalid Ed25519 private key length %d", len(priv))
+		}
+		sig := ed25519.Sign(priv, payload)
+		encoded := base64.StdEncoding.EncodeToString(sig)
+		if _, dup := seen[encoded]; dup {
+			continue
+		}
+		seen[encoded] = struct{}{}
+		b.WriteString(encoded)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+// VerifyManifestSignature checks a SHA256SUMS.sig file (one or more base64 or
+// hex encoded 64-byte Ed25519 signatures, one per line) against pubKey and
+// sumsBytes.
 func VerifyManifestSignature(pubKey ed25519.PublicKey, sumsBytes, sigBytes []byte) error {
 	return VerifyManifestSignatureAny([]ed25519.PublicKey{pubKey}, sumsBytes, sigBytes)
 }
 
-// VerifyManifestSignatureAny checks a SHA256SUMS.sig file against one or more
-// trusted Ed25519 public keys (supporting key rotation transition releases).
+// VerifyManifestSignatureAny checks a SHA256SUMS.sig file (single or
+// multi-signature, one per non-empty line) against one or more trusted Ed25519
+// public keys. It succeeds if any trusted public key verifies any decoded
+// signature over sumsBytes, while rejecting malformed or excessive signature
+// lines.
 func VerifyManifestSignatureAny(pubKeys []ed25519.PublicKey, sumsBytes, sigBytes []byte) error {
 	if len(pubKeys) == 0 {
 		return errors.New("no Ed25519 release public keys configured")
@@ -55,14 +87,16 @@ func VerifyManifestSignatureAny(pubKeys []ed25519.PublicKey, sumsBytes, sigBytes
 			return errors.New("invalid Ed25519 release public key")
 		}
 	}
-	sig, err := decodeSignature(sigBytes)
+	sigs, err := decodeSignatures(sigBytes)
 	if err != nil {
 		return err
 	}
 	payload := manifestSigningPayload(sumsBytes)
 	for _, pubKey := range pubKeys {
-		if ed25519.Verify(pubKey, payload, sig) {
-			return nil
+		for _, sig := range sigs {
+			if ed25519.Verify(pubKey, payload, sig) {
+				return nil
+			}
 		}
 	}
 	return errors.New("Ed25519 signature verification failed")
@@ -75,8 +109,30 @@ func manifestSigningPayload(sumsBytes []byte) []byte {
 	return payload
 }
 
-func decodeSignature(raw []byte) ([]byte, error) {
-	trimmed := strings.TrimSpace(string(raw))
+func decodeSignatures(raw []byte) ([][]byte, error) {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	var sigs [][]byte
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if len(sigs) >= maxSignaturesPerFile {
+			return nil, fmt.Errorf("too many signatures in release signature file (max %d)", maxSignaturesPerFile)
+		}
+		sig, err := decodeSingleSignature(line)
+		if err != nil {
+			return nil, err
+		}
+		sigs = append(sigs, sig)
+	}
+	if len(sigs) == 0 {
+		return nil, errors.New("empty release signature")
+	}
+	return sigs, nil
+}
+
+func decodeSingleSignature(trimmed string) ([]byte, error) {
 	if trimmed == "" {
 		return nil, errors.New("empty release signature")
 	}

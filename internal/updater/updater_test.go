@@ -1303,6 +1303,105 @@ func TestAdditionalReleasePublicKeysRotation(t *testing.T) {
 	}
 }
 
+func TestDualSignedManifestAllowsSkippedTransitionClientToUpgradeDirectToLatest(t *testing.T) {
+	pubOld, privOld := generateTestKeypair(t)
+	pubNew, privNew := generateTestKeypair(t)
+	pubUnknown, _ := generateTestKeypair(t)
+
+	goos, goarch := "linux", "amd64"
+	binPayload := append(fakeMagicForOS(goos), []byte("v0.5.9-rotated"+FormatStaticBinaryMetadata("0.5.9", "release"))...)
+	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.9_%s_%s.tar.gz", goos, goarch)
+	sumsBody := []byte(fmt.Sprintf("%s  %s\n", archiveHash, archiveName))
+
+	// Latest release is signed by new primary key K2 and co-signed by retiring key K1.
+	dualSig, err := SignManifestMulti([]ed25519.PrivateKey{privNew, privOld}, sumsBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeTransport := func(sigPayload string) http.RoundTripper {
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasPrefix(r.URL.String(), GHProxyPrefix) {
+				return nil, errors.New("direct GitHub blocked")
+			}
+			inner := strings.TrimPrefix(r.URL.String(), GHProxyPrefix)
+			switch inner {
+			case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+				return makeResponse(r, http.StatusOK, sumsBody, nil), nil
+			case DefaultRepoURL + "/releases/download/v0.5.9/SHA256SUMS.sig":
+				return makeResponse(r, http.StatusOK, []byte(sigPayload), nil), nil
+			case DefaultRepoURL + "/releases/download/v0.5.9/" + archiveName:
+				return makeResponse(r, http.StatusOK, archive, nil), nil
+			default:
+				return makeResponse(r, http.StatusNotFound, nil, nil), nil
+			}
+		})
+	}
+
+	// 1. Old client that skipped the transition release and ONLY pins old key K1
+	// verifies the dual-signed latest manifest and upgrades directly to v0.5.9.
+	dirOld := t.TempDir()
+	oldBin := filepath.Join(dirOld, "sunbook")
+	if err := os.WriteFile(oldBin, append(fakeMagicForOS(goos), []byte(FormatStaticBinaryMetadata("0.5.6", "release"))...), 0755); err != nil {
+		t.Fatal(err)
+	}
+	uOld := Updater{
+		RepoURL:             DefaultRepoURL,
+		UseGHProxy:          true,
+		AutoFallbackGHProxy: true,
+		GOOS:                goos,
+		GOARCH:              goarch,
+		ExecutablePath:      oldBin,
+		ReleasePublicKey:    pubOld,
+		VerifyBinary:        func(context.Context, string, string) error { return nil },
+		Client:              &http.Client{Transport: makeTransport(dualSig)},
+	}
+	relOld, err := uOld.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("old client CheckLatest failed: %v", err)
+	}
+	if !relOld.SignatureVerified || !relOld.ChecksumTrusted {
+		t.Fatalf("expected old K1-only client to verify dual-signed manifest, got %+v", relOld)
+	}
+	if _, err := uOld.Apply(context.Background(), relOld, "0.5.6", nil); err != nil {
+		t.Fatalf("old K1-only client Apply failed: %v", err)
+	}
+	gotOld, _ := os.ReadFile(oldBin)
+	if !bytes.Equal(gotOld, binPayload) {
+		t.Fatal("expected old K1-only client binary to upgrade directly to v0.5.9")
+	}
+
+	// 2. New client pinning ONLY new key K2 also verifies and applies cleanly.
+	uNew := uOld
+	uNew.ReleasePublicKey = pubNew
+	relNew, err := uNew.CheckLatest(context.Background())
+	if err != nil || !relNew.SignatureVerified || !relNew.ChecksumTrusted {
+		t.Fatalf("expected new K2-only client to verify dual-signed manifest: rel=%+v err=%v", relNew, err)
+	}
+
+	// 3. Client pinning unknown key K3 rejects the dual-signed manifest.
+	uUnknown := uOld
+	uUnknown.ReleasePublicKey = pubUnknown
+	relUnknown, err := uUnknown.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest(unknown) failed: %v", err)
+	}
+	if relUnknown.SignatureVerified || relUnknown.ChecksumTrusted {
+		t.Fatalf("expected unknown key to reject dual-signed manifest, got %+v", relUnknown)
+	}
+
+	// 4. Malformed extra line or excessive signature count is rejected even if one line is valid.
+	if err := VerifyManifestSignature(pubOld, sumsBody, []byte(dualSig+"not-a-valid-signature\n")); err == nil {
+		t.Fatal("expected malformed extra line in SHA256SUMS.sig to be rejected")
+	}
+	tooMany := strings.Repeat(strings.Split(strings.TrimSpace(dualSig), "\n")[0]+"\n", maxSignaturesPerFile+1)
+	if err := VerifyManifestSignature(pubNew, sumsBody, []byte(tooMany)); err == nil {
+		t.Fatal("expected > maxSignaturesPerFile lines to be rejected")
+	}
+}
+
 func TestResolveTargetBinaryGuards(t *testing.T) {
 	uDel := Updater{ExecutablePath: "/usr/local/bin/sunbook (deleted)"}
 	if _, err := uDel.ResolveTargetBinary(); !errors.Is(err, ErrExecutableReplaced) {

@@ -369,4 +369,39 @@ func TestRunSelfUpdateReportsRegistryErrorAndRetriesCleanupWhenUpToDate(t *testi
 	if len(stopped) != 1 || stopped[0] != "d-056" {
 		t.Fatalf("expected static v0.5.7 detection to stop only d-056, got %v", stopped)
 	}
+
+	// Run 4: Running v0.5.7 process when on-disk binary was explicitly downgraded to
+	// stamped v0.5.6 -> --update --stop-daemons skips download, uses the on-disk
+	// version (v0.5.6) as the filter target, stops only v0.5.5, and keeps v0.5.6.
+	stamped56 := append([]byte{0x7f, 'E', 'L', 'F'}, []byte(updater.FormatStaticBinaryMetadata("0.5.6", "release"))...)
+	if err := os.WriteFile(bin, stamped56, 0755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	stopped = nil
+	binfoNewer := ui.BuildInfo{Version: "0.5.7", RawBuildID: "release", ReleaseVersion: "0.5.7"}
+	if err := runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfoNewer, cliUpdateOptions{
+		StopDaemons: true,
+		Updater:     &u,
+		ListDaemons: func(string) ([]daemon.Info, error) {
+			return []daemon.Info{
+				{ID: "d-055", PID: 206, Root: "/proj/f", Version: "0.5.5", SafeShutdown: true, IdleShutdown: true},
+				{ID: "d-056", PID: 207, Root: "/proj/g", Version: "0.5.6", SafeShutdown: true, IdleShutdown: true},
+				{ID: "d-057", PID: 208, Root: "/proj/h", Version: "0.5.7", SafeShutdown: true, IdleShutdown: true},
+			}, nil
+		},
+		StopIdleDaemon: func(info daemon.Info, _ time.Duration) error {
+			stopped = append(stopped, info.ID)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("up-to-date --stop-daemons with downgraded disk v0.5.6 failed: %v", err)
+	}
+	if archiveDownloads != 1 {
+		t.Fatalf("downgraded-disk cleanup must not download archive, downloads=%d", archiveDownloads)
+	}
+	if len(stopped) != 1 || stopped[0] != "d-055" {
+		t.Fatalf("expected on-disk v0.5.6 target to stop only d-055 (keeping matching d-056), got %v", stopped)
+	}
 }

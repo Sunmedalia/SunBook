@@ -88,7 +88,8 @@ func runPubkey(args []string) error {
 
 func runSign(args []string) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
-	keyEnv := fs.String("key-env", "SUNBOOK_RELEASE_SIGNING_KEY", "environment variable containing Ed25519 seed/private key")
+	keyEnv := fs.String("key-env", "SUNBOOK_RELEASE_SIGNING_KEY", "environment variable containing primary Ed25519 seed/private key")
+	cosignKeyEnv := fs.String("cosign-key-env", "", "optional environment variable containing secondary/retiring Ed25519 seed/private key for dual-signed rotation releases")
 	inPath := fs.String("input", "", "input SHA256SUMS file path")
 	outPath := fs.String("output", "", "output SHA256SUMS.sig file path")
 	if err := fs.Parse(args); err != nil {
@@ -101,11 +102,19 @@ func runSign(args []string) error {
 	if err != nil {
 		return err
 	}
+	keys := []ed25519.PrivateKey{priv}
+	if strings.TrimSpace(*cosignKeyEnv) != "" {
+		coPriv, coErr := parsePrivateKey(os.Getenv(strings.TrimSpace(*cosignKeyEnv)))
+		if coErr != nil {
+			return fmt.Errorf("co-signing key (%s): %w", strings.TrimSpace(*cosignKeyEnv), coErr)
+		}
+		keys = append(keys, coPriv)
+	}
 	sums, err := os.ReadFile(*inPath)
 	if err != nil {
 		return err
 	}
-	sig, err := updater.SignManifest(priv, sums)
+	sig, err := updater.SignManifestMulti(keys, sums)
 	if err != nil {
 		return err
 	}
