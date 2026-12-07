@@ -1,6 +1,10 @@
 package syntax
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestCompletionSymbolsGo(t *testing.T) {
 	src := `package main
@@ -108,9 +112,245 @@ func TestKeywordsAndLanguageID(t *testing.T) {
 	if got := LanguageID("Makefile"); got != "makefile" {
 		t.Fatalf("LanguageID(Makefile) = %q, want makefile", got)
 	}
-	for _, path := range []string{"main.go", "script.py", "mod.rs", "app.tsx", "main.c", "run.sh"} {
+	for _, path := range []string{"main.go", "script.py", "mod.rs", "app.tsx", "main.c", "run.sh", "App.java", "Main.kt"} {
 		if kws := KeywordsForPath(path); len(kws) == 0 {
 			t.Errorf("expected non-empty keywords for %s", path)
+		}
+	}
+}
+
+func TestCompletionSymbolsGoFieldsInterfacesAndLargeFile(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("package main\n\n")
+	sb.WriteString("// 注释里的中文词和 CommentNoiseWord 不应被提取\n")
+	sb.WriteString("type BaseMeta struct { CreatedAt int64 }\n")
+	sb.WriteString("type ServerConfig struct {\n\tBaseMeta\n\tHost, Port string\n}\n")
+	sb.WriteString("type Runner interface {\n\tStart() error\n\tShutdown() error\n}\n")
+	sb.WriteString("var GlobalAlpha, GlobalBeta = 1, 2\n")
+	// Add >300 filler functions (~10000+ AST nodes) to ensure large files do not
+	// truncate trailing structs, fields, or methods.
+	for i := 0; i < 320; i++ {
+		fmt.Fprintf(&sb, "func fillerFunc%d(arg int) int {\n\tx := arg + 1 + 2 + 3\n\ty := x * 2\n\treturn y + arg\n}\n", i)
+	}
+	sb.WriteString("func (cfg *ServerConfig) ComputeEndpoint() string {\n\t_ = \"StringLiteralNoiseWord\"\n\treturn cfg.Host + cfg.RemoteAddr()\n}\n")
+
+	doc := Open("large_server.go", []byte(sb.String()))
+	if doc == nil {
+		t.Fatal("failed to open large Go syntax doc")
+	}
+	defer doc.Close()
+
+	syms := doc.CompletionSymbols()
+	byName := make(map[string]CompletionSymbol, len(syms))
+	for _, s := range syms {
+		byName[s.Name] = s
+	}
+
+	for _, want := range []string{"Host", "Port", "BaseMeta", "Start", "Shutdown", "GlobalAlpha", "GlobalBeta", "ComputeEndpoint", "RemoteAddr"} {
+		sym, ok := byName[want]
+		if !ok {
+			t.Errorf("missing expected Go symbol %q in large file", want)
+			continue
+		}
+		if want != "GlobalAlpha" && want != "GlobalBeta" && !sym.IsMember {
+			t.Errorf("expected symbol %q to be marked IsMember=true", want)
+		}
+	}
+	if !byName["Host"].HasOwner("ServerConfig") || !byName["Host"].HasOwner("cfg") {
+		t.Errorf("expected Host to have ServerConfig and propagated receiver cfg owners, got %+v", byName["Host"])
+	}
+	if !byName["ComputeEndpoint"].HasOwner("ServerConfig") || !byName["ComputeEndpoint"].HasOwner("cfg") {
+		t.Errorf("expected ComputeEndpoint to have ServerConfig and cfg owners, got %+v", byName["ComputeEndpoint"])
+	}
+	if byName["RemoteAddr"].Kind != kindMethod {
+		t.Errorf("expected cfg.RemoteAddr() selector call to be kindMethod, got %d", byName["RemoteAddr"].Kind)
+	}
+	if _, bad := byName["CommentNoiseWord"]; bad {
+		t.Error("comment word leaked into AST CompletionSymbols")
+	}
+	if _, bad := byName["StringLiteralNoiseWord"]; bad {
+		t.Error("string literal word leaked into AST CompletionSymbols")
+	}
+}
+
+func TestCompletionSymbolsPythonTypeScriptRustAndC(t *testing.T) {
+	pySrc := `# CommentNoisePy
+class ConnectionPool:
+    max_idle = 10
+    def __init__(self, host):
+        """DocstringNoiseWord"""
+        self.endpoint_host = host
+    def acquire_conn(self):
+        return self.endpoint_host.strip()
+`
+	pyDoc := Open("pool.py", []byte(pySrc))
+	if pyDoc == nil {
+		t.Fatal("failed to open Python doc")
+	}
+	defer pyDoc.Close()
+	pyMap := map[string]CompletionSymbol{}
+	for _, s := range pyDoc.CompletionSymbols() {
+		pyMap[s.Name] = s
+	}
+	for _, want := range []string{"ConnectionPool", "max_idle", "endpoint_host", "acquire_conn", "strip"} {
+		if _, ok := pyMap[want]; !ok {
+			t.Errorf("missing Python symbol %q in %+v", want, pyMap)
+		}
+	}
+	if !pyMap["endpoint_host"].IsMember || !pyMap["endpoint_host"].HasOwner("self") || !pyMap["endpoint_host"].HasOwner("ConnectionPool") {
+		t.Errorf("unexpected Python self attribute metadata: %+v", pyMap["endpoint_host"])
+	}
+	if pyMap["acquire_conn"].Kind != kindMethod || !pyMap["acquire_conn"].IsMember {
+		t.Errorf("expected acquire_conn to be method member, got %+v", pyMap["acquire_conn"])
+	}
+	if _, bad := pyMap["DocstringNoiseWord"]; bad {
+		t.Error("Python docstring word leaked into AST symbols")
+	}
+
+	tsSrc := `interface UserStore {
+  readonly userName: string;
+  findById(id: string): Promise<string>;
+}
+enum StatusCode {
+  Ready = 1,
+}
+class MemoryStore {
+  cacheSize = 64;
+  loadEntry(key: string) {
+    this.dynamicField = key;
+    return this.findById(key);
+  }
+}
+`
+	tsDoc := Open("store.ts", []byte(tsSrc))
+	if tsDoc == nil {
+		t.Fatal("failed to open TS doc")
+	}
+	defer tsDoc.Close()
+	tsMap := map[string]CompletionSymbol{}
+	for _, s := range tsDoc.CompletionSymbols() {
+		tsMap[s.Name] = s
+	}
+	for _, want := range []string{"UserStore", "userName", "findById", "StatusCode", "Ready", "MemoryStore", "cacheSize", "loadEntry", "dynamicField"} {
+		if _, ok := tsMap[want]; !ok {
+			t.Errorf("missing TypeScript symbol %q", want)
+		}
+	}
+	if !tsMap["findById"].IsMember || tsMap["findById"].Kind != kindMethod {
+		t.Errorf("expected TS interface method_signature findById as method member, got %+v", tsMap["findById"])
+	}
+
+	rsSrc := `trait Executor {
+    fn execute_plan(&self);
+}
+enum JobState {
+    Queued,
+    Running,
+}
+struct Worker {
+    worker_id: u64,
+}
+impl Worker {
+    fn drain_queue(&self) {
+        self.worker_id.to_string();
+    }
+}
+`
+	rsDoc := Open("worker.rs", []byte(rsSrc))
+	if rsDoc == nil {
+		t.Fatal("failed to open Rust doc")
+	}
+	defer rsDoc.Close()
+	rsMap := map[string]CompletionSymbol{}
+	for _, s := range rsDoc.CompletionSymbols() {
+		rsMap[s.Name] = s
+	}
+	for _, want := range []string{"Executor", "execute_plan", "JobState", "Queued", "Running", "Worker", "worker_id", "drain_queue", "to_string"} {
+		if _, ok := rsMap[want]; !ok {
+			t.Errorf("missing Rust symbol %q", want)
+		}
+	}
+	if !rsMap["execute_plan"].IsMember || rsMap["execute_plan"].Kind != kindMethod {
+		t.Errorf("expected Rust trait method execute_plan as method member, got %+v", rsMap["execute_plan"])
+	}
+	if !rsMap["drain_queue"].HasOwner("Worker") || !rsMap["drain_queue"].HasOwner("self") {
+		t.Errorf("expected Rust impl method owners Worker/self, got %+v", rsMap["drain_queue"])
+	}
+
+	cSrc := `typedef struct Node {
+    int *value_ptr;
+    char label_buf[32];
+} Node;
+void destroy_node(Node *node);
+void touch(Node *node) {
+    node->value_ptr = 0;
+}
+`
+	cDoc := Open("node.c", []byte(cSrc))
+	if cDoc == nil {
+		t.Fatal("failed to open C doc")
+	}
+	defer cDoc.Close()
+	cMap := map[string]CompletionSymbol{}
+	for _, s := range cDoc.CompletionSymbols() {
+		cMap[s.Name] = s
+	}
+	for _, want := range []string{"Node", "value_ptr", "label_buf", "destroy_node"} {
+		if _, ok := cMap[want]; !ok {
+			t.Errorf("missing C symbol %q in %+v", want, cMap)
+		}
+	}
+	if !cMap["value_ptr"].IsMember || !cMap["label_buf"].IsMember {
+		t.Errorf("expected C struct pointer/array fields to be IsMember=true: %+v / %+v", cMap["value_ptr"], cMap["label_buf"])
+	}
+}
+
+func TestScanCodeIdentifiersDeclarationsAndLanguageFamilies(t *testing.T) {
+	if !SameLanguageFamily("a.ts", "b.tsx") || !SameLanguageFamily("a.c", "b.hpp") {
+		t.Fatal("expected compatible TS/JS and C/C++ language families")
+	}
+	if SameLanguageFamily("main.go", "README.md") || SameLanguageFamily("main.go", "config.json") || SameLanguageFamily("main.go", "app.py") {
+		t.Fatal("unrelated/prose files must not share a language family with code files")
+	}
+	if IsCodeLanguage("README.md") || IsCodeLanguage("config.json") || IsCodeLanguage("notes.txt") {
+		t.Fatal("markdown/json/txt must not be classified as cross-file code languages")
+	}
+
+	javaSrc := `// 这是中文注释 IgnoreLineCommentWord
+/* IgnoreBlockCommentWord */
+public class OrderService {
+    private String orderCode;
+    public String fetchOrder() {
+        String msg = "IgnoreStringLiteralWord";
+        return this.orderCode.trim();
+    }
+}
+`
+	seen := map[string]bool{}
+	members := map[string]bool{}
+	ScanCodeIdentifiers("OrderService.java", javaSrc, 0, -1, -1, func(word string, _ int, isMember, _ bool, _ string) {
+		seen[word] = true
+		if isMember {
+			members[word] = true
+		}
+	})
+	for _, forbidden := range []string{"IgnoreLineCommentWord", "IgnoreBlockCommentWord", "IgnoreStringLiteralWord", "这是中文注释"} {
+		if seen[forbidden] {
+			t.Errorf("forbidden comment/string/CJK token %q leaked from ScanCodeIdentifiers", forbidden)
+		}
+	}
+	if !members["orderCode"] || !members["trim"] {
+		t.Errorf("expected Java member accesses orderCode and trim, got %+v", members)
+	}
+
+	decls := ScanCodeDeclarations("OrderService.java", []byte(javaSrc))
+	declMap := map[string]CompletionSymbol{}
+	for _, d := range decls {
+		declMap[d.Name] = d
+	}
+	for _, want := range []string{"OrderService", "orderCode", "fetchOrder", "trim"} {
+		if _, ok := declMap[want]; !ok {
+			t.Errorf("missing Java declaration/member %q in %+v", want, decls)
 		}
 	}
 }

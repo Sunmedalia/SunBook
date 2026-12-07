@@ -298,6 +298,12 @@ func (a *App) startLanguage(d *editor.Document) {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.opened[d] = c
 			a.scheduleInlayHints(d, -1, -1, true, true)
+			if a.completion != nil && !a.completion.FromLSP && a.completion.Doc == d {
+				a.dismissCompletion()
+				if a.view() != nil && a.view().Doc == d && a.cfg.AutoTriggerCompletion() {
+					a.scheduleCompletion(completionTriggerDelay, 1, "")
+				}
+			}
 		}
 		return
 	}
@@ -415,6 +421,14 @@ func (a *App) startLanguage(d *editor.Document) {
 						return
 					}
 					a.refreshAllInlayHints()
+				})
+			})
+			client.SetProgressHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					a.invalidate()
 				})
 			})
 			accepted <- true

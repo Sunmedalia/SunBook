@@ -3,6 +3,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,26 +60,67 @@ type Location struct {
 	TargetURI            string `json:"targetUri"`
 	TargetSelectionRange Range  `json:"targetSelectionRange"`
 }
-type Completion struct {
-	Label            string          `json:"label"`
-	Kind             int             `json:"kind,omitempty"`
-	Detail           string          `json:"detail"`
-	FilterText       string          `json:"filterText,omitempty"`
-	SortText         string          `json:"sortText,omitempty"`
-	Preselect        bool            `json:"preselect,omitempty"`
-	Deprecated       bool            `json:"deprecated,omitempty"`
-	InsertText       string          `json:"insertText"`
-	InsertTextFormat int             `json:"insertTextFormat"`
-	Data             json.RawMessage `json:"data,omitempty"`
-	TextEdit         *struct {
-		Range   *Range `json:"range"`
-		Insert  *Range `json:"insert"`
-		Replace *Range `json:"replace"`
-		NewText string `json:"newText"`
-	} `json:"textEdit"`
-	AdditionalTextEdits []TextEdit      `json:"additionalTextEdits"`
-	Raw                 json.RawMessage `json:"-"`
+type CompletionLabelDetails struct {
+	Detail      string `json:"detail,omitempty"`
+	Description string `json:"description,omitempty"`
 }
+
+type CompletionTextEdit struct {
+	Range   *Range `json:"range"`
+	Insert  *Range `json:"insert"`
+	Replace *Range `json:"replace"`
+	NewText string `json:"newText"`
+}
+
+type Completion struct {
+	Label               string                  `json:"label"`
+	LabelDetails        *CompletionLabelDetails `json:"labelDetails,omitempty"`
+	Kind                int                     `json:"kind,omitempty"`
+	Tags                []int                   `json:"tags,omitempty"`
+	Detail              string                  `json:"detail"`
+	Documentation       string                  `json:"-"`
+	RawDocumentation    json.RawMessage         `json:"documentation,omitempty"`
+	FilterText          string                  `json:"filterText,omitempty"`
+	SortText            string                  `json:"sortText,omitempty"`
+	Preselect           bool                    `json:"preselect,omitempty"`
+	Deprecated          bool                    `json:"deprecated,omitempty"`
+	InsertText          string                  `json:"insertText"`
+	InsertTextFormat    int                     `json:"insertTextFormat"`
+	Data                json.RawMessage         `json:"data,omitempty"`
+	TextEdit            *CompletionTextEdit     `json:"textEdit"`
+	TextEditText        string                  `json:"textEditText,omitempty"`
+	AdditionalTextEdits []TextEdit              `json:"additionalTextEdits"`
+	Raw                 json.RawMessage         `json:"-"`
+}
+
+// IsDeprecated reports whether this item is marked deprecated via either the
+// legacy deprecated flag or LSP 3.15+ CompletionItemTag.Deprecated (1).
+func (it Completion) IsDeprecated() bool {
+	return it.Deprecated || slices.Contains(it.Tags, 1)
+}
+
+// EffectiveDetail returns Detail when present, falling back to LSP 3.17
+// labelDetails (detail / description) so servers like gopls, rust-analyzer,
+// pyright, and typescript-language-server surface type and module hints.
+func (it Completion) EffectiveDetail() string {
+	if s := strings.TrimSpace(it.Detail); s != "" {
+		return s
+	}
+	if it.LabelDetails == nil {
+		return ""
+	}
+	d := strings.TrimSpace(it.LabelDetails.Detail)
+	desc := strings.TrimSpace(it.LabelDetails.Description)
+	switch {
+	case d != "" && desc != "":
+		return d + " · " + desc
+	case d != "":
+		return d
+	default:
+		return desc
+	}
+}
+
 type CompletionList struct {
 	IsIncomplete bool         `json:"isIncomplete"`
 	Items        []Completion `json:"items"`
@@ -153,13 +196,15 @@ func At(b *text.Buffer, p int) Position     { r, c := b.LSPPosition(p); return P
 func Offset(b *text.Buffer, p Position) int { return b.LSPOffset(p.Line, p.Character) }
 func Edits(b *text.Buffer, edits []TextEdit) ([]text.Edit, error) {
 	out := make([]text.Edit, 0, len(edits))
+	lineCount := b.LineCount()
 	for _, e := range edits {
-		if e.Range.Start.Line < 0 || e.Range.Start.Line >= b.LineCount() || e.Range.End.Line < 0 || e.Range.End.Line >= b.LineCount() || e.Range.Start.Character < 0 || e.Range.End.Character < 0 {
-			return nil, errors.New("server returned an invalid edit range")
+		a, err := lspEditOffset(b, lineCount, e.Range.Start)
+		if err != nil {
+			return nil, err
 		}
-		a, z := Offset(b, e.Range.Start), Offset(b, e.Range.End)
-		if At(b, a) != e.Range.Start || At(b, z) != e.Range.End {
-			return nil, errors.New("server returned an edit inside a surrogate or outside a line")
+		z, err := lspEditOffset(b, lineCount, e.Range.End)
+		if err != nil {
+			return nil, err
 		}
 		if z < a {
 			return nil, errors.New("server returned a reversed edit range")
@@ -167,6 +212,31 @@ func Edits(b *text.Buffer, edits []TextEdit) ([]text.Edit, error) {
 		out = append(out, text.Edit{Start: a, End: z, Text: e.NewText})
 	}
 	return out, nil
+}
+
+// lspEditOffset converts an LSP UTF-16 Position into a buffer byte offset.
+// Per LSP 3.17, a character offset past the end of a line clamps to line end,
+// and (lineCount, 0) maps to EOF; negative coordinates, out-of-range lines,
+// and offsets inside a UTF-16 surrogate pair remain rejected.
+func lspEditOffset(b *text.Buffer, lineCount int, pos Position) (int, error) {
+	if pos.Line < 0 || pos.Character < 0 || pos.Line > lineCount {
+		return 0, errors.New("server returned an invalid edit range")
+	}
+	if pos.Line == lineCount {
+		if pos.Character != 0 {
+			return 0, errors.New("server returned an invalid edit range")
+		}
+		return b.Len(), nil
+	}
+	lineU16 := utf16Len(b.Line(pos.Line))
+	if pos.Character >= lineU16 {
+		return b.LineEnd(pos.Line), nil
+	}
+	off := Offset(b, pos)
+	if At(b, off) != pos {
+		return 0, errors.New("server returned an edit inside a surrogate or outside a line")
+	}
+	return off, nil
 }
 
 // Changes describes the buffer's last transaction as sequential LSP changes.
@@ -295,32 +365,36 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn           *jsonrpc2.Conn
-	rw             io.ReadWriteCloser
-	cmd            *exec.Cmd
-	stderr         *TailBuffer
-	closeExtra     func()
-	ctx            context.Context
-	cancel         context.CancelFunc
-	queueMu        sync.Mutex
-	jobs           []job
-	wake           chan struct{}
-	active         chan struct{}
-	requestID      uint64
-	done           chan struct{}
-	root           string
-	settings       map[string]any
-	Capabilities   map[string]json.RawMessage
-	onDiagnostics  func(Diagnostics)
-	onMessage      func(string)
-	handlerMu      sync.RWMutex
-	onInlayRefresh func()
-	watchedFiles   map[string][]FileSystemWatcher
-	incremental    bool
-	synced         map[string]syncedBuffer
-	once           sync.Once
-	failure        sync.Once
-	writeTimeout   time.Duration
+	conn              *jsonrpc2.Conn
+	rw                io.ReadWriteCloser
+	cmd               *exec.Cmd
+	stderr            *TailBuffer
+	closeExtra        func()
+	ctx               context.Context
+	cancel            context.CancelFunc
+	queueMu           sync.Mutex
+	jobs              []job
+	wake              chan struct{}
+	active            chan struct{}
+	requestID         uint64
+	done              chan struct{}
+	root              string
+	settings          map[string]any
+	Capabilities      map[string]json.RawMessage
+	onDiagnostics     func(Diagnostics)
+	onMessage         func(string)
+	handlerMu         sync.RWMutex
+	onInlayRefresh    func()
+	onProgress        func()
+	watchedFiles      map[string][]FileSystemWatcher
+	dynamicCompletion map[string]completionProviderOptions
+	progressTokens    map[string]string
+	progressOrder     []string
+	incremental       bool
+	synced            map[string]syncedBuffer
+	once              sync.Once
+	failure           sync.Once
+	writeTimeout      time.Duration
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server
@@ -332,6 +406,33 @@ func (c *Client) SetInlayRefreshHandler(fn func()) {
 	c.handlerMu.Lock()
 	c.onInlayRefresh = fn
 	c.handlerMu.Unlock()
+}
+
+// SetProgressHandler registers a callback invoked whenever active LSP
+// $/progress work-done state changes (begin/report/end).
+func (c *Client) SetProgressHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onProgress = fn
+	c.handlerMu.Unlock()
+}
+
+// ProgressStatus returns the most recent active work-done progress title
+// reported by the server via $/progress, or "" when idle.
+func (c *Client) ProgressStatus() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	for i := len(c.progressOrder) - 1; i >= 0; i-- {
+		if title := strings.TrimSpace(c.progressTokens[c.progressOrder[i]]); title != "" {
+			return title
+		}
+	}
+	return ""
 }
 
 // RecentStderr returns up to the last 16 KiB of stderr written by a local or remote LSP process.
@@ -441,12 +542,32 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	}
 	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
+		"window":    map[string]any{"workDoneProgress": true},
 		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
-			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
-			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
-			"inlayHint":       map[string]any{"dynamicRegistration": false},
+			"completion": map[string]any{
+				"dynamicRegistration": false,
+				"contextSupport":      true,
+				"completionItem": map[string]any{
+					"snippetSupport":       false,
+					"insertReplaceSupport": true,
+					"preselectSupport":     true,
+					"deprecatedSupport":    true,
+					"tagSupport":           map[string]any{"valueSet": []int{1}},
+					"labelDetailsSupport":  true,
+					"documentationFormat":  []string{"markdown", "plaintext"},
+					"resolveSupport":       map[string]any{"properties": []string{"documentation", "detail", "additionalTextEdits"}},
+				},
+				"completionItemKind": map[string]any{
+					"valueSet": []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25},
+				},
+				"completionList": map[string]any{
+					"itemDefaults": []string{"editRange", "insertTextFormat", "data"},
+				},
+			},
+			"hover":     map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint": map[string]any{"dynamicRegistration": false},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -532,8 +653,20 @@ func IsPermanentError(err error) bool {
 }
 
 func (c *Client) Supports(key string) bool {
+	if c == nil {
+		return false
+	}
 	raw := c.Capabilities[key]
-	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
+	if len(raw) > 0 && string(raw) != "false" && string(raw) != "null" {
+		return true
+	}
+	if key == "completionProvider" {
+		c.handlerMu.RLock()
+		hasDyn := len(c.dynamicCompletion) > 0
+		c.handlerMu.RUnlock()
+		return hasDyn
+	}
+	return false
 }
 
 func (c *Client) SupportsCodeActionResolve() bool {
@@ -861,6 +994,10 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "workspace/workspaceFolders":
 		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
 	case "window/workDoneProgress/create":
+	case "$/progress":
+		if req.Params != nil {
+			c.handleProgress(*req.Params)
+		}
 	case "workspace/inlayHint/refresh":
 		c.handlerMu.RLock()
 		fn := c.onInlayRefresh
@@ -892,11 +1029,53 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	}
 }
 
+type completionItemDefaults struct {
+	EditRange        json.RawMessage `json:"editRange,omitempty"`
+	InsertTextFormat int             `json:"insertTextFormat,omitempty"`
+	Data             json.RawMessage `json:"data,omitempty"`
+}
+
+func parseDefaultEditRange(raw json.RawMessage) (rng, ins, rep *Range) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" || trimmed[0] != '{' {
+		return nil, nil, nil
+	}
+	var insRep struct {
+		Insert  *Range `json:"insert"`
+		Replace *Range `json:"replace"`
+	}
+	if json.Unmarshal(trimmed, &insRep) == nil && (insRep.Insert != nil || insRep.Replace != nil) {
+		return nil, insRep.Insert, insRep.Replace
+	}
+	var single struct {
+		Start *Position `json:"start"`
+		End   *Position `json:"end"`
+	}
+	if json.Unmarshal(trimmed, &single) == nil && single.Start != nil && single.End != nil {
+		r := Range{Start: *single.Start, End: *single.End}
+		return &r, nil, nil
+	}
+	return nil, nil, nil
+}
+
+func cloneRangePtr(r *Range) *Range {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
 func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return CompletionList{}, nil
 	}
-	decodeItems := func(rawItems []json.RawMessage) ([]Completion, error) {
+	decodeItems := func(rawItems []json.RawMessage, defaults *completionItemDefaults) ([]Completion, error) {
+		var defRange, defInsert, defReplace *Range
+		if defaults != nil && len(defaults.EditRange) > 0 {
+			defRange, defInsert, defReplace = parseDefaultEditRange(defaults.EditRange)
+		}
 		items := make([]Completion, 0, len(rawItems))
 		for _, ri := range rawItems {
 			var it Completion
@@ -904,27 +1083,120 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				return nil, err
 			}
 			it.Raw = append(json.RawMessage(nil), ri...)
+			if len(it.RawDocumentation) > 0 {
+				it.Documentation = parseDocumentation(it.RawDocumentation)
+			}
+			if it.IsDeprecated() {
+				it.Deprecated = true
+			}
+			if defaults != nil {
+				if it.InsertTextFormat == 0 && defaults.InsertTextFormat != 0 {
+					it.InsertTextFormat = defaults.InsertTextFormat
+				}
+				if len(it.Data) == 0 && len(defaults.Data) > 0 {
+					it.Data = append(json.RawMessage(nil), defaults.Data...)
+				}
+				if it.TextEdit == nil && (defRange != nil || defInsert != nil || defReplace != nil) {
+					newText := it.TextEditText
+					if newText == "" {
+						newText = it.InsertText
+					}
+					if newText == "" {
+						newText = it.Label
+					}
+					it.TextEdit = &CompletionTextEdit{
+						Range:   cloneRangePtr(defRange),
+						Insert:  cloneRangePtr(defInsert),
+						Replace: cloneRangePtr(defReplace),
+						NewText: newText,
+					}
+				}
+			}
 			items = append(items, it)
 		}
 		return items, nil
 	}
-	if raw[0] == '[' {
+	if trimmed[0] == '[' {
 		var rawItems []json.RawMessage
-		if err := json.Unmarshal(raw, &rawItems); err != nil {
+		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
 			return CompletionList{}, err
 		}
-		items, err := decodeItems(rawItems)
+		items, err := decodeItems(rawItems, nil)
 		return CompletionList{Items: items}, err
 	}
 	var envelope struct {
-		IsIncomplete bool              `json:"isIncomplete"`
-		Items        []json.RawMessage `json:"items"`
+		IsIncomplete bool                    `json:"isIncomplete"`
+		ItemDefaults *completionItemDefaults `json:"itemDefaults,omitempty"`
+		Items        []json.RawMessage       `json:"items"`
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return CompletionList{}, err
 	}
-	items, err := decodeItems(envelope.Items)
+	items, err := decodeItems(envelope.Items, envelope.ItemDefaults)
 	return CompletionList{IsIncomplete: envelope.IsIncomplete, Items: items}, err
+}
+
+func (c *Client) handleProgress(params json.RawMessage) {
+	var p struct {
+		Token json.RawMessage `json:"token"`
+		Value struct {
+			Kind    string `json:"kind"`
+			Title   string `json:"title"`
+			Message string `json:"message"`
+		} `json:"value"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &p) != nil {
+		return
+	}
+	token := strings.TrimSpace(string(p.Token))
+	if token == "" || token == "null" {
+		return
+	}
+	changed := false
+	var cb func()
+	c.handlerMu.Lock()
+	switch p.Value.Kind {
+	case "begin":
+		if c.progressTokens == nil {
+			c.progressTokens = make(map[string]string)
+		}
+		title := strings.TrimSpace(p.Value.Title)
+		if title == "" {
+			title = "indexing"
+		}
+		if _, exists := c.progressTokens[token]; !exists {
+			c.progressOrder = append(c.progressOrder, token)
+		}
+		if c.progressTokens[token] != title {
+			c.progressTokens[token] = title
+			changed = true
+		}
+	case "report":
+		if c.progressTokens != nil {
+			if _, exists := c.progressTokens[token]; exists {
+				if msg := strings.TrimSpace(p.Value.Message); msg != "" && c.progressTokens[token] == "indexing" {
+					c.progressTokens[token] = msg
+					changed = true
+				}
+			}
+		}
+	case "end":
+		if _, exists := c.progressTokens[token]; exists {
+			delete(c.progressTokens, token)
+			for i, t := range c.progressOrder {
+				if t == token {
+					c.progressOrder = append(c.progressOrder[:i], c.progressOrder[i+1:]...)
+					break
+				}
+			}
+			changed = true
+		}
+	}
+	cb = c.onProgress
+	c.handlerMu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
 }
 func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
 	list, err := ParseCompletionList(raw)

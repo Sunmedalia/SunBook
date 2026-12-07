@@ -266,29 +266,34 @@ func ParseWorkspaceSymbols(raw json.RawMessage) ([]WorkspaceSymbol, error) {
 }
 
 // CompletionTriggerCharacters returns the server-advertised trigger characters
-// for textDocument/completion.
+// for textDocument/completion, merging static capabilities and any dynamic
+// client/registerCapability registrations (e.g. jdtls).
 func (c *Client) CompletionTriggerCharacters() []string {
 	if c == nil {
 		return nil
 	}
-	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
-	if len(raw) == 0 || raw[0] != '{' {
-		return nil
-	}
-	var opts struct {
-		TriggerCharacters []string `json:"triggerCharacters"`
-	}
-	if json.Unmarshal(raw, &opts) != nil {
-		return nil
-	}
-	seen := make(map[string]bool, len(opts.TriggerCharacters))
+	seen := make(map[string]bool)
 	var out []string
-	for _, ch := range opts.TriggerCharacters {
-		if ch != "" && !seen[ch] {
-			seen[ch] = true
-			out = append(out, ch)
+	addChars := func(chars []string) {
+		for _, ch := range chars {
+			if ch != "" && !seen[ch] {
+				seen[ch] = true
+				out = append(out, ch)
+			}
 		}
 	}
+	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
+	if len(raw) > 0 && raw[0] == '{' {
+		var opts completionProviderOptions
+		if json.Unmarshal(raw, &opts) == nil {
+			addChars(opts.TriggerCharacters)
+		}
+	}
+	c.handlerMu.RLock()
+	for _, dyn := range c.dynamicCompletion {
+		addChars(dyn.TriggerCharacters)
+	}
+	c.handlerMu.RUnlock()
 	return out
 }
 
@@ -320,19 +325,26 @@ func (c *Client) Completion(ctx context.Context, path string, pos Position, trig
 }
 
 // SupportsCompletionResolve reports whether the server advertised
-// completionProvider.resolveProvider = true.
+// completionProvider.resolveProvider = true statically or dynamically.
 func (c *Client) SupportsCompletionResolve() bool {
 	if c == nil {
 		return false
 	}
 	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
-	if len(raw) == 0 || raw[0] != '{' {
-		return false
+	if len(raw) > 0 && raw[0] == '{' {
+		var opts completionProviderOptions
+		if json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider {
+			return true
+		}
 	}
-	var opts struct {
-		ResolveProvider bool `json:"resolveProvider"`
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	for _, dyn := range c.dynamicCompletion {
+		if dyn.ResolveProvider {
+			return true
+		}
 	}
-	return json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider
+	return false
 }
 
 // ResolveCompletion issues a completionItem/resolve request for item, sending
@@ -359,6 +371,12 @@ func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func
 			return
 		}
 		resolved.Raw = append(json.RawMessage(nil), trimmed...)
+		if len(resolved.RawDocumentation) > 0 {
+			resolved.Documentation = parseDocumentation(resolved.RawDocumentation)
+		}
+		if resolved.IsDeprecated() {
+			resolved.Deprecated = true
+		}
 		if resolved.Label == "" {
 			resolved.Label = item.Label
 		}

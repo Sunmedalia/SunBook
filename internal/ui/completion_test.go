@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,12 +136,7 @@ func TestCompletionTextEditAdjustsEndAfterTyping(t *testing.T) {
 			{
 				Item: lsp.Completion{
 					Label: "Println",
-					TextEdit: &struct {
-						Range   *lsp.Range `json:"range"`
-						Insert  *lsp.Range `json:"insert"`
-						Replace *lsp.Range `json:"replace"`
-						NewText string     `json:"newText"`
-					}{
+					TextEdit: &lsp.CompletionTextEdit{
 						Range:   &lsp.Range{Start: lsp.Position{Line: 0, Character: 4}, End: lsp.Position{Line: 0, Character: 5}},
 						NewText: "Println",
 					},
@@ -324,18 +320,8 @@ func drainCompletionUpdate(t *testing.T, a *App, cond func() bool) {
 }
 
 func TestLSPCompletionEditMappingBackspaceInsertAndSameLineAdditionalEdits(t *testing.T) {
-	newTextEdit := func(startChar, endChar int, newText string) *struct {
-		Range   *lsp.Range `json:"range"`
-		Insert  *lsp.Range `json:"insert"`
-		Replace *lsp.Range `json:"replace"`
-		NewText string     `json:"newText"`
-	} {
-		return &struct {
-			Range   *lsp.Range `json:"range"`
-			Insert  *lsp.Range `json:"insert"`
-			Replace *lsp.Range `json:"replace"`
-			NewText string     `json:"newText"`
-		}{
+	newTextEdit := func(startChar, endChar int, newText string) *lsp.CompletionTextEdit {
+		return &lsp.CompletionTextEdit{
 			Range:   &lsp.Range{Start: lsp.Position{Line: 0, Character: startChar}, End: lsp.Position{Line: 0, Character: endChar}},
 			NewText: newText,
 		}
@@ -516,4 +502,418 @@ func TestLSPCompletionEditMappingBackspaceInsertAndSameLineAdditionalEdits(t *te
 			t.Fatal("expected unmappable completion to schedule a refetch")
 		}
 	})
+}
+
+func TestLocalCompletionExcludesOtherLanguagesCommentsStringsAndCJK(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "service.go")
+	src := `package app
+
+// CommentUselessToken 中文说明字符
+func loadProfile() string {
+	_ = "StringUselessToken"
+	lo
+	return ""
+}
+`
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "\tlo\n") + len("\tlo")
+	a.view().Set(pos, false)
+
+	sdoc := syntax.Open(d.Path, []byte(src))
+	if sdoc == nil {
+		t.Fatal("expected Go Tree-sitter document")
+	}
+	defer sdoc.Close()
+	a.syntaxDocs = map[*editor.Document]*docSyntaxState{
+		d: {doc: sdoc, path: d.Path, buffer: d.Buffer, symbols: sdoc.CompletionSymbols()},
+	}
+
+	// Open unrelated files (Markdown, JSON, Python) that previously polluted completion.
+	a.docs = append(a.docs,
+		&editor.Document{Path: filepath.Join(a.root, "README.md"), Buffer: text.New("# Readme\nloadMarkdownNoise lorem ipsum\n")},
+		&editor.Document{Path: filepath.Join(a.root, "config.json"), Buffer: text.New(`{"loadJsonNoise": "loremJson"}`)},
+		&editor.Document{Path: filepath.Join(a.root, "helper.py"), Buffer: text.New("def loadPythonNoise():\n    pass\n")},
+	)
+
+	a.requestCompletion(true)
+	if a.completion == nil || len(a.completion.Items) == 0 {
+		t.Fatal("expected local completion items")
+	}
+	labels := map[string]bool{}
+	for _, it := range a.completion.Items {
+		labels[it.Label] = true
+	}
+	if !labels["loadProfile"] {
+		t.Fatalf("expected loadProfile in completions, got %+v", a.completion.Items)
+	}
+	for _, bad := range []string{"loadMarkdownNoise", "lorem", "loadJsonNoise", "loremJson", "loadPythonNoise", "CommentUselessToken", "StringUselessToken", "中文说明字符"} {
+		if labels[bad] {
+			t.Fatalf("useless cross-file/comment/string token %q polluted completions: %+v", bad, a.completion.Items)
+		}
+	}
+}
+
+func TestCompletionMatchingPrecisionEliminatesNoise(t *testing.T) {
+	items := []completionCandidate{
+		{Item: lsp.Completion{Label: "assistant", Kind: 1}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "request", Kind: 3}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "startServer", Kind: 3}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "getStatus", Kind: 2}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "build", Kind: 3}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "kind", Kind: 5}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "userId", Kind: 5}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "user_id", Kind: 5}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "bar", Kind: 6}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "alpha", Kind: 6}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "refilterCompletion", Kind: 2}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "Println", Kind: 3}, Source: completionSrcLSP},
+	}
+
+	matchSet := func(prefix string) map[string]bool {
+		lp := strings.ToLower(prefix)
+		out := map[string]bool{}
+		for _, cand := range items {
+			if _, _, _, ok := matchCompletionCandidate(cand, prefix, lp, nil); ok {
+				out[cand.Item.Label] = true
+			}
+		}
+		return out
+	}
+
+	// Single letter "a" must only match prefix ("alpha", "assistant"), never mid-word "bar".
+	mA := matchSet("a")
+	if !mA["alpha"] || mA["bar"] || mA["startServer"] {
+		t.Fatalf("single-char 'a' matched mid-word noise: %+v", mA)
+	}
+
+	// "st" must match prefix ("startServer") and boundary ("getStatus"), NEVER mid-word "assistant"/"request".
+	mSt := matchSet("st")
+	if !mSt["startServer"] || !mSt["getStatus"] {
+		t.Fatalf("expected 'st' to match startServer & getStatus, got %+v", mSt)
+	}
+	if mSt["assistant"] || mSt["request"] {
+		t.Fatalf("'st' matched unanchored mid-word noise: %+v", mSt)
+	}
+
+	// "id" must match camel/snake boundaries ("userId", "user_id"), NEVER mid-word "build"/"kind".
+	mId := matchSet("id")
+	if !mId["userId"] || !mId["user_id"] {
+		t.Fatalf("expected 'id' to match userId & user_id, got %+v", mId)
+	}
+	if mId["build"] || mId["kind"] {
+		t.Fatalf("'id' matched unanchored mid-word noise: %+v", mId)
+	}
+
+	// CamelCase initials ("rfC") and anchored fuzzy ("Pl") still match cleanly.
+	if !matchSet("rfC")["refilterCompletion"] {
+		t.Fatal("expected camelCase 'rfC' to match refilterCompletion")
+	}
+	if !matchSet("Pl")["Println"] {
+		t.Fatal("expected anchored fuzzy 'Pl' to match Println")
+	}
+}
+
+func TestLSPSortTextPreservedWithinMatchTierAndDeprecatedDemoted(t *testing.T) {
+	a, _ := testApp(t)
+	insertSource(a, "svc.Get")
+	a.view().Set(7, false)
+	d := a.view().Doc
+	a.completion = &completionState{
+		Doc:       d,
+		Version:   d.Buffer.Version,
+		Head:      7,
+		Anchor:    4,
+		HasAnchor: true,
+		FetchHead: 7,
+		FromLSP:   true,
+		AllItems: []completionCandidate{
+			{Item: lsp.Completion{Label: "Getwd", Kind: 3, SortText: "00050"}, Source: completionSrcLSP},
+			{Item: lsp.Completion{Label: "GetOld", Kind: 2, SortText: "00001", Tags: []int{1}}, Source: completionSrcLSP},
+			{Item: lsp.Completion{Label: "GetUserProfile", Kind: 2, SortText: "00000"}, Source: completionSrcLSP},
+			{Item: lsp.Completion{Label: " GetName(id int)", Kind: 2, SortText: "00010"}, Source: completionSrcLSP},
+		},
+	}
+	a.refilterCompletion()
+	if a.completion == nil || len(a.completion.Items) != 4 {
+		t.Fatalf("expected 4 items, got %+v", a.completion)
+	}
+	// Longer local method with better SortText ("00000") must beat shorter unimported symbol ("00050").
+	if a.completion.Items[0].Label != "GetUserProfile" {
+		t.Fatalf("expected GetUserProfile first via SortText, got order: %+v", a.completion.Items)
+	}
+	// Leading-space clangd label (" GetName(id int)") matches prefix tier and follows SortText "00010".
+	if a.completion.Items[1].Label != " GetName(id int)" {
+		t.Fatalf("expected clangd leading-space method second, got order: %+v", a.completion.Items)
+	}
+	// Deprecated item (tags:[1]) must be demoted to the bottom.
+	if a.completion.Items[3].Label != "GetOld" {
+		t.Fatalf("expected deprecated GetOld last, got order: %+v", a.completion.Items)
+	}
+}
+
+func TestLSPStrictIsolationNoLocalFallbackOnEmpty(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "localNoiseSymbol := 1\nloc")
+	a.view().Set(d.Buffer.Len(), false)
+
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{"triggerCharacters": []string{"."}},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/completion" {
+			return lsp.CompletionList{IsIncomplete: false, Items: nil}, nil
+		}
+		return nil, nil
+	})
+
+	a.requestCompletion(true)
+	// Drain callback.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case fn := <-a.updates:
+			fn()
+			goto checked
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+checked:
+	if a.completion != nil {
+		t.Fatalf("expected strict LSP isolation (no local fallback pollution when LSP is active), got %+v", a.completion.Items)
+	}
+}
+
+func TestLSPIncompleteInFlightAndBackspaceRefetch(t *testing.T) {
+	t.Run("in_flight_typing_with_isIncomplete_schedules_refetch", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "app.")
+		a.view().Set(4, false)
+
+		gate := make(chan struct{})
+		calls := 0
+		attachFakeLSP(t, a, map[string]any{
+			"completionProvider": map[string]any{"triggerCharacters": []string{"."}},
+		}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				calls++
+				if calls == 1 {
+					<-gate
+					// Simulated truncated top-100 response that does NOT include WriteConfig.
+					return lsp.CompletionList{
+						IsIncomplete: true,
+						Items:        []lsp.Completion{{Label: "AlphaField", Kind: 5}},
+					}, nil
+				}
+				return lsp.CompletionList{
+					IsIncomplete: false,
+					Items:        []lsp.Completion{{Label: "WriteConfig", Kind: 2}},
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletionWithTrigger(false, 2, ".")
+		// User types "Wr" while initial "." request is still in flight.
+		a.key(tcell.NewEventKey(tcell.KeyRune, "W", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModNone))
+		close(gate)
+
+		// Drain first (truncated) response -> must schedule a refetch even though 0 items matched "Wr".
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !a.completionDue.IsZero() && a.completionReq == nil {
+				break
+			}
+			select {
+			case fn := <-a.updates:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if a.completionDue.IsZero() {
+			t.Fatal("expected in-flight typing on isIncomplete response to schedule refetch")
+		}
+
+		// Execute scheduled refetch -> WriteConfig must now appear!
+		a.runScheduledCompletion()
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "WriteConfig"
+		})
+	})
+
+	t.Run("backspace_before_FetchHead_schedules_refetch", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "app.wor")
+		a.view().Set(7, false)
+
+		calls := 0
+		attachFakeLSP(t, a, map[string]any{
+			"completionProvider": map[string]any{"triggerCharacters": []string{"."}},
+		}, func(method string, _ json.RawMessage) (any, error) {
+			if method == "textDocument/completion" {
+				calls++
+				if calls == 1 {
+					// Server already filtered to "wor" and returned isIncomplete=false.
+					return lsp.CompletionList{
+						IsIncomplete: false,
+						Items:        []lsp.Completion{{Label: "workspace", Kind: 2}},
+					}, nil
+				}
+				return lsp.CompletionList{
+					IsIncomplete: false,
+					Items: []lsp.Completion{
+						{Label: "workspace", Kind: 2},
+						{Label: "width", Kind: 5},
+					},
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool { return a.completion != nil && len(a.completion.Items) == 1 })
+
+		// Backspace "r" and "o" -> "app.w" (head < FetchHead): must schedule refetch!
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+		if a.completionDue.IsZero() {
+			t.Fatal("expected backspace before FetchHead to schedule LSP refetch")
+		}
+		a.runScheduledCompletion()
+		drainCompletionUpdate(t, a, func() bool {
+			if a.completion == nil {
+				return false
+			}
+			for _, it := range a.completion.Items {
+				if it.Label == "width" {
+					return true
+				}
+			}
+			return false
+		})
+	})
+}
+
+func TestLocalMemberCompletionAndSameDirSiblingASTCache(t *testing.T) {
+	a, _ := testApp(t)
+	// Write an unopened sibling Go file and an unrelated Markdown file in the same directory.
+	siblingSrc := `package demo
+
+type AppState struct {
+	WorkspaceRoot string
+}
+
+func (st *AppState) ReloadConfig() error { return nil }
+`
+	if err := os.WriteFile(filepath.Join(a.root, "state.go"), []byte(siblingSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.root, "README.md"), []byte("# Docs\nReloadMarkdownGarbage\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "handler.go")
+	src := `package demo
+
+func handle(st *AppState) {
+	localOnlyVar := 42
+	_ = localOnlyVar
+	st.
+}
+`
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "st.") + len("st.")
+	a.view().Set(pos, false)
+
+	sdoc := syntax.Open(d.Path, []byte(src))
+	if sdoc == nil {
+		t.Fatal("expected Go syntax doc")
+	}
+	defer sdoc.Close()
+	a.syntaxDocs = map[*editor.Document]*docSyntaxState{
+		d: {doc: sdoc, path: d.Path, buffer: d.Buffer, symbols: sdoc.CompletionSymbols()},
+	}
+
+	// Trigger local completion after `st.` (no LSP attached).
+	a.requestCompletion(true)
+	// Wait for async sibling AST cache to populate and refresh completion.
+	drainCompletionUpdate(t, a, func() bool {
+		if a.completion == nil {
+			a.requestCompletion(true)
+			return false
+		}
+		labels := map[string]bool{}
+		for _, it := range a.completion.Items {
+			labels[it.Label] = true
+		}
+		return labels["WorkspaceRoot"] && labels["ReloadConfig"]
+	})
+
+	labels := map[string]bool{}
+	for _, it := range a.completion.Items {
+		labels[it.Label] = true
+	}
+	// Member access must NOT include keywords, non-member local vars, or README words.
+	for _, forbidden := range []string{"return", "func", "localOnlyVar", "ReloadMarkdownGarbage"} {
+		if labels[forbidden] {
+			t.Fatalf("member completion leaked non-member/unrelated item %q: %+v", forbidden, a.completion.Items)
+		}
+	}
+	if a.completion.SourceLabel != "Local" {
+		t.Fatalf("expected SourceLabel=Local, got %q", a.completion.SourceLabel)
+	}
+}
+
+func TestCompletionPopupSourceBadgeAndLSPStatus(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "fmt.")
+	a.view().Set(4, false)
+
+	// Starting state appears in status bar.
+	a.starting["go"] = true
+	if st := a.status(); !strings.Contains(st, "LSP starting…") {
+		t.Fatalf("expected status to show 'LSP starting…', got %q", st)
+	}
+	delete(a.starting, "go")
+
+	a.completion = &completionState{
+		Doc:         d,
+		Version:     d.Buffer.Version,
+		Head:        4,
+		Anchor:      4,
+		HasAnchor:   true,
+		FetchHead:   4,
+		FromLSP:     true,
+		SourceLabel: "LSP",
+		Items: []lsp.Completion{
+			{Label: "Print", LabelDetails: &lsp.CompletionLabelDetails{Detail: "(a ...any)"}},
+			{Label: "Println", Detail: "func(a ...any)"},
+		},
+	}
+	a.draw()
+	r := a.completion.Rect
+	bottomRow := lspScreenRowText(a, r.Y+r.H-1, r.X, r.X+r.W)
+	if !strings.Contains(bottomRow, "LSP") {
+		t.Fatalf("expected bottom border of completion popup to show LSP source badge, got %q", bottomRow)
+	}
+	firstRow := lspScreenRowText(a, r.Y+1, r.X, r.X+r.W)
+	if !strings.Contains(firstRow, "(a ...any)") {
+		t.Fatalf("expected completion row to display EffectiveDetail from LabelDetails, got %q", firstRow)
+	}
+
+	// Verify terminal-default theme stays palette-safe with source badge.
+	preset, _ := config.FindTheme("terminal-default")
+	a.applyTheme(preset.Theme)
+	a.draw()
+	assertTerminalBackgrounds(t, a)
 }

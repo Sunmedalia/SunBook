@@ -304,6 +304,7 @@ type App struct {
 	highlightViews                                        map[*editor.View]renderedHighlightView
 	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
+	dirSymCache                                           *dirSymbolCache
 	completionCancel                                      context.CancelFunc
 	completionAcceptCancel                                context.CancelFunc
 	completionAcceptSeq                                   uint64
@@ -1222,6 +1223,9 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
+	if d.Path != "" {
+		a.invalidateDirSymbols(filepath.Dir(d.Path))
+	}
 	if filepath.Base(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
@@ -1469,8 +1473,14 @@ func (a *App) status() string {
 	}
 	mode := "UTF-8"
 	rl, hasLang := a.resolveLanguage(v.Doc.Path)
-	if hasLang {
-		if err := a.serverErrors[rl.ServerKey]; err != "" {
+	if hasLang && !a.readOnly {
+		if c := a.clients[rl.ServerKey]; c != nil {
+			if prog := c.ProgressStatus(); prog != "" {
+				mode += " · LSP indexing…"
+			}
+		} else if a.starting[rl.ServerKey] {
+			mode += " · LSP starting…"
+		} else if err := a.serverErrors[rl.ServerKey]; err != "" {
 			mode += " · LSP unavailable"
 		}
 	}

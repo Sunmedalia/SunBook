@@ -34,6 +34,11 @@ type FileSystemWatcher struct {
 	Kind    int
 }
 
+type completionProviderOptions struct {
+	TriggerCharacters []string `json:"triggerCharacters"`
+	ResolveProvider   bool     `json:"resolveProvider"`
+}
+
 func (c *Client) registerCapability(params json.RawMessage) {
 	var payload struct {
 		Registrations []struct {
@@ -46,16 +51,30 @@ func (c *Client) registerCapability(params json.RawMessage) {
 		return
 	}
 	for _, reg := range payload.Registrations {
-		if reg.Method != "workspace/didChangeWatchedFiles" || reg.ID == "" {
+		if reg.ID == "" {
 			continue
 		}
-		watchers := parseFileSystemWatchers(reg.RegisterOptions, c.root)
-		c.handlerMu.Lock()
-		if c.watchedFiles == nil {
-			c.watchedFiles = make(map[string][]FileSystemWatcher)
+		switch reg.Method {
+		case "workspace/didChangeWatchedFiles":
+			watchers := parseFileSystemWatchers(reg.RegisterOptions, c.root)
+			c.handlerMu.Lock()
+			if c.watchedFiles == nil {
+				c.watchedFiles = make(map[string][]FileSystemWatcher)
+			}
+			c.watchedFiles[reg.ID] = watchers
+			c.handlerMu.Unlock()
+		case "textDocument/completion":
+			var opts completionProviderOptions
+			if len(reg.RegisterOptions) > 0 {
+				_ = json.Unmarshal(reg.RegisterOptions, &opts)
+			}
+			c.handlerMu.Lock()
+			if c.dynamicCompletion == nil {
+				c.dynamicCompletion = make(map[string]completionProviderOptions)
+			}
+			c.dynamicCompletion[reg.ID] = opts
+			c.handlerMu.Unlock()
 		}
-		c.watchedFiles[reg.ID] = watchers
-		c.handlerMu.Unlock()
 	}
 }
 
@@ -73,6 +92,9 @@ func (c *Client) unregisterCapability(params json.RawMessage) {
 	for _, unreg := range payload.Unregistrations {
 		if unreg.Method == "workspace/didChangeWatchedFiles" || unreg.Method == "" {
 			delete(c.watchedFiles, unreg.ID)
+		}
+		if unreg.Method == "textDocument/completion" || unreg.Method == "" {
+			delete(c.dynamicCompletion, unreg.ID)
 		}
 	}
 	c.handlerMu.Unlock()

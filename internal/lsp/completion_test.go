@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
+	"sunbook/internal/text"
 )
 
 type completionTestServer struct {
@@ -131,5 +133,198 @@ func TestCompletionTriggerCharactersAndContext(t *testing.T) {
 	}
 	if ctxObj["triggerKind"] != float64(2) || ctxObj["triggerCharacter"] != "." {
 		t.Fatalf("unexpected completion context: %+v", ctxObj)
+	}
+}
+
+func TestParseCompletionListItemDefaultsTagsLabelDetailsAndDoc(t *testing.T) {
+	raw := json.RawMessage(`{
+		"isIncomplete": false,
+		"itemDefaults": {
+			"editRange": {
+				"insert":  {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 6}},
+				"replace": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}}
+			},
+			"insertTextFormat": 2,
+			"data": {"source": "default-import"}
+		},
+		"items": [
+			{
+				"label": "GetUser",
+				"kind": 2,
+				"labelDetails": {"detail": "(id string)", "description": "user.Service"},
+				"documentation": {"kind": "markdown", "value": "Fetches a user by ID."},
+				"textEditText": "GetUser($1)"
+			},
+			{
+				"label": "LegacyCall",
+				"kind": 2,
+				"tags": [1]
+			}
+		]
+	}`)
+	list, err := ParseCompletionList(raw)
+	if err != nil {
+		t.Fatalf("ParseCompletionList failed: %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(list.Items))
+	}
+	first := list.Items[0]
+	if first.EffectiveDetail() != "(id string) · user.Service" {
+		t.Fatalf("EffectiveDetail = %q", first.EffectiveDetail())
+	}
+	if first.Documentation != "Fetches a user by ID." {
+		t.Fatalf("Documentation = %q", first.Documentation)
+	}
+	if first.InsertTextFormat != 2 {
+		t.Fatalf("expected inherited insertTextFormat=2, got %d", first.InsertTextFormat)
+	}
+	if string(first.Data) != `{"source": "default-import"}` {
+		t.Fatalf("expected inherited data, got %s", string(first.Data))
+	}
+	if first.TextEdit == nil || first.TextEdit.Replace == nil || first.TextEdit.Insert == nil || first.TextEdit.NewText != "GetUser($1)" {
+		t.Fatalf("expected inherited itemDefaults editRange, got %+v", first.TextEdit)
+	}
+
+	second := list.Items[1]
+	if !second.IsDeprecated() || !second.Deprecated {
+		t.Fatalf("expected tags:[1] to mark item deprecated: %+v", second)
+	}
+	if second.TextEdit == nil || second.TextEdit.NewText != "LegacyCall" {
+		t.Fatalf("expected itemDefaults textEdit fallback to label, got %+v", second.TextEdit)
+	}
+}
+
+func TestEditsLSP317ClampingAndSurrogateSafety(t *testing.T) {
+	b := text.New("abc\ndef")
+	// Character past line length clamps to line end (LSP 3.17).
+	edits, err := Edits(b, []TextEdit{{
+		Range:   Range{Start: Position{Line: 0, Character: 1}, End: Position{Line: 0, Character: 999999}},
+		NewText: "XYZ",
+	}})
+	if err != nil || len(edits) != 1 || edits[0].Start != 1 || edits[0].End != 3 {
+		t.Fatalf("expected line-end clamping to [1,3), got %+v err=%v", edits, err)
+	}
+
+	// (LineCount, 0) maps cleanly to EOF.
+	eofEdits, err := Edits(b, []TextEdit{{
+		Range:   Range{Start: Position{Line: 2, Character: 0}, End: Position{Line: 2, Character: 0}},
+		NewText: "\nend",
+	}})
+	if err != nil || len(eofEdits) != 1 || eofEdits[0].Start != b.Len() || eofEdits[0].End != b.Len() {
+		t.Fatalf("expected EOF mapping to %d, got %+v err=%v", b.Len(), eofEdits, err)
+	}
+
+	// Still rejects out-of-range line and middle-of-surrogate offsets.
+	if _, err := Edits(b, []TextEdit{{Range: Range{Start: Position{Line: 3, Character: 0}, End: Position{Line: 3, Character: 0}}}}); err == nil {
+		t.Fatal("expected error for line > LineCount")
+	}
+	surrogateBuf := text.New("a🔥b")
+	if _, err := Edits(surrogateBuf, []TextEdit{{Range: Range{Start: Position{Line: 0, Character: 2}, End: Position{Line: 0, Character: 3}}}}); err == nil {
+		t.Fatal("expected error for offset inside UTF-16 surrogate pair")
+	}
+}
+
+func TestDynamicCompletionCapabilityRegistrationAndProgress(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var serverRPC *jsonrpc2.Conn
+	serverRPC = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), completionTestServer{
+		caps: map[string]any{}, // Empty static capabilities — server will register dynamically.
+		handle: func(method string, params json.RawMessage) (any, error) {
+			return nil, nil
+		},
+	})
+	defer func() {
+		_ = serverRPC.Close()
+		_ = serverConn.Close()
+	}()
+
+	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "fake-jdtls"}, clientConn, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	defer c.Close()
+
+	if c.Supports("completionProvider") {
+		t.Fatal("expected completionProvider false before dynamic registration")
+	}
+
+	var out any
+	err = serverRPC.Call(ctx, "client/registerCapability", map[string]any{
+		"registrations": []map[string]any{{
+			"id":     "comp-1",
+			"method": "textDocument/completion",
+			"registerOptions": map[string]any{
+				"triggerCharacters": []string{".", "@"},
+				"resolveProvider":   true,
+			},
+		}},
+	}, &out)
+	if err != nil {
+		t.Fatalf("registerCapability failed: %v", err)
+	}
+	if !c.Supports("completionProvider") {
+		t.Fatal("expected Supports(completionProvider) true after dynamic registration")
+	}
+	if !c.SupportsCompletionResolve() {
+		t.Fatal("expected SupportsCompletionResolve true after dynamic registration")
+	}
+	trigs := c.CompletionTriggerCharacters()
+	if len(trigs) != 2 || trigs[0] != "." || trigs[1] != "@" {
+		t.Fatalf("unexpected dynamic triggerCharacters: %+v", trigs)
+	}
+
+	// Verify $/progress begin -> end updates ProgressStatus and notifies handler.
+	progressChanged := make(chan struct{}, 4)
+	c.SetProgressHandler(func() {
+		select {
+		case progressChanged <- struct{}{}:
+		default:
+		}
+	})
+	if err := serverRPC.Notify(ctx, "$/progress", map[string]any{
+		"token": "idx-1",
+		"value": map[string]any{"kind": "begin", "title": "Indexing workspace"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-progressChanged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for progress begin")
+	}
+	if got := c.ProgressStatus(); got != "Indexing workspace" {
+		t.Fatalf("ProgressStatus = %q, want %q", got, "Indexing workspace")
+	}
+	if err := serverRPC.Notify(ctx, "$/progress", map[string]any{
+		"token": "idx-1",
+		"value": map[string]any{"kind": "end"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-progressChanged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for progress end")
+	}
+	if got := c.ProgressStatus(); got != "" {
+		t.Fatalf("expected empty ProgressStatus after end, got %q", got)
+	}
+
+	// Unregister dynamic completion capability.
+	err = serverRPC.Call(ctx, "client/unregisterCapability", map[string]any{
+		"unregisterations": []map[string]any{{
+			"id":     "comp-1",
+			"method": "textDocument/completion",
+		}},
+	}, &out)
+	if err != nil {
+		t.Fatalf("unregisterCapability failed: %v", err)
+	}
+	if c.Supports("completionProvider") {
+		t.Fatal("expected completionProvider false after unregisterCapability")
 	}
 }

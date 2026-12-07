@@ -475,6 +475,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		}
 	}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
+	a.clearDirSymbols()
 	a.overlays = newOverlayCompositor()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
