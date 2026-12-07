@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -756,5 +758,90 @@ func TestMouseCaptureCaseAliasConfigToggleSaveAndHotReload(t *testing.T) {
 	reloaded, err := config.Load(cfgPath)
 	if err != nil || !reloaded.MouseCapture {
 		t.Fatalf("config.Load after alias toggle = (%v, %v), want true", reloaded.MouseCapture, err)
+	}
+}
+
+func TestMouseCaptureAndCopyModeRawByteShortcuts(t *testing.T) {
+	pr, pw := io.Pipe()
+	raw := &legacyAltPipeTTY{r: pr, w: pw}
+	inputTTY := terminal.NewInputTty(raw, "xterm-256color")
+	colorTTY := terminal.NewColorTty(inputTTY)
+	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer scr.Fini()
+
+	readKey := func(seq string) *tcell.EventKey {
+		t.Helper()
+		go func() { _, _ = pw.Write([]byte(seq)) }()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case ev := <-scr.EventQ():
+				if ke, ok := ev.(*tcell.EventKey); ok {
+					return ke
+				}
+			case <-deadline:
+				t.Fatalf("timed out reading key for %q", seq)
+			}
+		}
+	}
+
+	// Both legacy ESC M and Kitty extended sequences must decode to alt+shift+m.
+	for _, tc := range []struct {
+		name string
+		seq  string
+		want string
+	}{
+		{"legacy Alt+Shift+M", "\x1bM", "alt+shift+m"},
+		{"kitty Alt+Shift+m", "\x1b[109;4u", "alt+shift+m"},
+		{"kitty Alt+Shift+M", "\x1b[77;4u", "alt+shift+m"},
+		{"legacy Alt+m", "\x1bm", "alt+m"},
+		{"kitty Alt+m", "\x1b[109;3u", "alt+m"},
+	} {
+		ev := readKey(tc.seq)
+		if got := keyName(ev); got != tc.want {
+			t.Fatalf("%s (%q): keyName = %q (key=%v str=%q mod=%v), want %q", tc.name, tc.seq, got, ev.Key(), ev.Str(), ev.Modifiers(), tc.want)
+		}
+	}
+
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	rec := &mouseRecordingScreen{Screen: a.screen}
+	a.screen = rec
+
+	// Turn global Mouse Capture off, then re-enable it using legacy raw ESC M bytes.
+	a.toggleMouseCapture()
+	if a.cfg.MouseCapture {
+		t.Fatal("expected MouseCapture to be off")
+	}
+	a.key(readKey("\x1bM"))
+	if !a.cfg.MouseCapture || a.copyMode || rec.enabled != 1 {
+		t.Fatalf("legacy ESC M did not re-enable mouse capture: capture=%v copyMode=%v enabled=%d", a.cfg.MouseCapture, a.copyMode, rec.enabled)
+	}
+
+	// Toggle off with legacy ESC M and back on with Kitty CSI 109;4u.
+	a.key(readKey("\x1bM"))
+	if a.cfg.MouseCapture {
+		t.Fatal("legacy ESC M did not disable mouse capture")
+	}
+	a.key(readKey("\x1b[109;4u"))
+	if !a.cfg.MouseCapture {
+		t.Fatal("kitty CSI 109;4u did not re-enable mouse capture")
+	}
+
+	// Legacy ESC m toggles per-window Content Copy Mode without disabling mouse capture.
+	disabledBefore := rec.disabled
+	a.key(readKey("\x1bm"))
+	if !a.copyMode || !a.cfg.MouseCapture || rec.disabled != disabledBefore {
+		t.Fatalf("legacy ESC m did not toggle Copy Mode cleanly: copyMode=%v capture=%v disabled=%d->%d", a.copyMode, a.cfg.MouseCapture, disabledBefore, rec.disabled)
+	}
+	a.key(readKey("\x1bm"))
+	if a.copyMode {
+		t.Fatal("second legacy ESC m did not exit Copy Mode")
 	}
 }

@@ -53,6 +53,7 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 		p.RenderWidth = -1
 		p.Top, p.Left = 0, 0
 	}
+	a.clearPreviewCopySelection()
 	a.keepDocument(out.doc)
 	a.focus = "editor"
 	a.completion, a.completionDue = nil, zeroTime
@@ -152,6 +153,7 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 						p.StaticBuffer = text.New(result.Preview.Text)
 						p.RenderWidth = -1
 						p.Due = zeroTime
+						a.clearPreviewCopySelection()
 					}
 					if !result.Pending {
 						out.invocation = nil
@@ -183,6 +185,7 @@ func (a *App) failPluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome, mes
 	p.StaticBuffer = text.New(out.result.Preview.Text)
 	p.RenderWidth = -1
 	p.Due = zeroTime
+	a.clearPreviewCopySelection()
 }
 
 func (a *App) pluginPreview() *pluginSplitPreview {

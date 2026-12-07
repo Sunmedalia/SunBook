@@ -1191,6 +1191,11 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	// Mouse wheel: forward to child/alternate scroll in AltScreen, scrollback in normal screen.
 	if wheel != 0 && sess != nil {
 		if sess.AltScreen {
+			if a.copyMode && !tabSelectMode {
+				// Copy Mode freezes the AltScreen view: never forward wheel reports
+				// or AltScroll arrow keys to the child app, and preserve any selection.
+				return
+			}
 			a.clearTerminalSelection(tab)
 			if !exited && sess.MouseReporting {
 				wm := terminalMouseEventBase(e, x, y, r)

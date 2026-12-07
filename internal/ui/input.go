@@ -42,8 +42,18 @@ func keyName(e *tcell.EventKey) string {
 			m |= tcell.ModCtrl
 		}
 	} else if k == tcell.KeyRune {
-		name = strings.ToLower(e.Str())
+		s := e.Str()
+		// Legacy terminals encode Alt+Shift+<letter> as ESC + uppercase ASCII
+		// without setting ModShift; normalize so bindings like alt+shift+m work
+		// identically across legacy and Kitty/extended keyboard protocols.
+		if len(s) == 1 && s[0] >= 'A' && s[0] <= 'Z' && m&(tcell.ModCtrl|tcell.ModAlt) != 0 {
+			m |= tcell.ModShift
+		}
+		name = strings.ToLower(s)
 	} else if k >= 32 && k < 127 {
+		if k >= 'A' && k <= 'Z' && m&(tcell.ModCtrl|tcell.ModAlt) != 0 {
+			m |= tcell.ModShift
+		}
 		name = strings.ToLower(string(rune(k)))
 	} else {
 		switch k {

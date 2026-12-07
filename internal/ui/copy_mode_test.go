@@ -477,3 +477,216 @@ func TestCopyModePreviewDiffAndProblemsBoundedSelection(t *testing.T) {
 		}
 	})
 }
+
+func TestCopyModeTerminalAltScreenBlocksWheelForwardingAndPreservesSelection(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	rec := attachRecordingBackend(t, a, a.terminalActive)
+	a.feedTerminalTab(a.terminalActive, []byte(
+		"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1007h\x1b[2J\x1b[H"+
+			"agent_token_123\r\n"+
+			"second_term_line\r\n",
+	))
+	a.draw()
+
+	a.focus = "terminal"
+	a.key(altM())
+	if !a.copyMode {
+		t.Fatal("Alt+M did not enter Copy Mode")
+	}
+
+	// Create a selection in AltScreen Copy Mode.
+	r := a.panelRect
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, r.X, r.Y, r.X+14, r.Y)
+	waitClipboard(t, a, "agent_token_123")
+
+	// 1. Wheel with SGR mouse reporting active must NOT forward wheel reports or clear selection.
+	beforeWheel := rec.flushVT(t, a.terminalActive.session)
+	a.mouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.WheelUp, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.WheelDown, tcell.ModNone))
+	afterWheel := rec.flushVT(t, a.terminalActive.session)
+	if afterWheel != beforeWheel {
+		t.Fatalf("AltScreen wheel in Copy Mode forwarded mouse bytes to child: before=%q after=%q", beforeWheel, afterWheel)
+	}
+	if !a.terminalActive.selection.Active || extractTerminalSelection(a.terminalActive) != "agent_token_123" {
+		t.Fatalf("AltScreen wheel in Copy Mode cleared or altered selection: active=%v text=%q", a.terminalActive.selection.Active, extractTerminalSelection(a.terminalActive))
+	}
+
+	// 2. Wheel with only AltScroll (?1007h) active must NOT synthesize Up/Down arrow keys or clear selection.
+	a.feedTerminalTab(a.terminalActive, []byte("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"))
+	beforeAltScroll := rec.flushVT(t, a.terminalActive.session)
+	a.mouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.WheelUp, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.WheelDown, tcell.ModNone))
+	afterAltScroll := rec.flushVT(t, a.terminalActive.session)
+	if afterAltScroll != beforeAltScroll {
+		t.Fatalf("AltScreen AltScroll in Copy Mode leaked arrow keys to child: before=%q after=%q", beforeAltScroll, afterAltScroll)
+	}
+	if !a.terminalActive.selection.Active || extractTerminalSelection(a.terminalActive) != "agent_token_123" {
+		t.Fatalf("AltScreen AltScroll in Copy Mode cleared selection: active=%v text=%q", a.terminalActive.selection.Active, extractTerminalSelection(a.terminalActive))
+	}
+}
+
+func TestCopyModeStaticPreviewRefreshInvalidatesSourceAndReadingSelection(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	doc := a.view().Doc
+	openStatic := func(body string) {
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "Static",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: body},
+			},
+		})
+	}
+
+	openStatic("old_token\nsecond_line\n")
+	a.draw()
+	// Switch to Source view so we test Source buffer replacement with identical Version == 0.
+	a.togglePluginSplitMode()
+	a.draw()
+
+	p := a.pluginPreview()
+	a.key(altM())
+	cr := a.previewContentRect(p)
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	click(a, cr.X+2, cr.Y)
+	click(a, cr.X+2, cr.Y)
+	waitClipboard(t, a, "old_token")
+	if !a.copySel.Active {
+		t.Fatal("expected Source preview selection to stay active")
+	}
+
+	// 1. Refresh via openPluginSplit (replaces StaticBuffer with a new Version 0 buffer).
+	openStatic("new_token\nsecond_line\n")
+	if a.copySel.Active {
+		t.Fatal("openPluginSplit refresh did not clear stale Source preview selection")
+	}
+	a.draw()
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, cr.X+2, cr.Y)
+	if a.clipboard.Text != "" {
+		t.Fatalf("right-click after refresh copied stale selection: %q", a.clipboard.Text)
+	}
+
+	// 2. Select again, then replace p.StaticBuffer directly (same Version 0) to verify DocBuffer pointer validation.
+	a.clickTime = time.Time{}
+	click(a, cr.X+2, cr.Y)
+	click(a, cr.X+2, cr.Y)
+	waitClipboard(t, a, "new_token")
+
+	p.StaticBuffer = text.New("replaced_token\nsecond_line\n")
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, cr.X+2, cr.Y)
+	if a.copySel.Active || a.clipboard.Text != "" {
+		t.Fatalf("direct StaticBuffer replacement failed to invalidate selection: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+	}
+
+	// 3. Also verify Reading mode invalidates when StaticBuffer refreshes at identical width & Version 0.
+	a.togglePluginSplitMode()
+	a.draw()
+	waitUpdates(t, a, func() bool { return !p.Rendering && p.RenderBuffer == p.StaticBuffer && len(p.Rendered) > 0 })
+	a.draw()
+	readCR := a.previewContentRect(p)
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	click(a, readCR.X+2, readCR.Y)
+	click(a, readCR.X+2, readCR.Y)
+	waitClipboard(t, a, "replaced_token")
+
+	p.StaticBuffer = text.New("fresh_reading_token\nsecond_line\n")
+	p.RenderWidth = -1
+	a.draw()
+	waitUpdates(t, a, func() bool { return !p.Rendering && p.RenderBuffer == p.StaticBuffer && len(p.Rendered) > 0 })
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, readCR.X+2, readCR.Y)
+	if a.copySel.Active || a.clipboard.Text != "" {
+		t.Fatalf("Reading mode refresh failed to invalidate selection: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+	}
+}
+
+func TestCopyModeProblemsListUpdateInvalidatesShiftedSelection(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	zPath := filepath.Join(a.root, "z.go")
+	aPath := filepath.Join(a.root, "a.go")
+	for _, p := range []string{zPath, aPath} {
+		if err := os.WriteFile(p, []byte("package main\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.diagnostics[lsp.URI(zPath)] = lsp.Diagnostics{
+		URI: lsp.URI(zPath),
+		Diagnostics: []lsp.Diagnostic{{
+			Severity: 1,
+			Message:  "z_diag_message",
+			Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 7}},
+		}},
+	}
+	a.execute("view.problems")
+	a.draw()
+
+	probPane := a.activePanelPane()
+	if probPane == nil || probPane.Kind != paneProblems {
+		t.Fatal("Problems pane did not open")
+	}
+	a.key(altM())
+	cr := a.problemsContentRect(probPane)
+
+	// Select z.go diagnostic at row 0.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	click(a, cr.X+2, cr.Y)
+	click(a, cr.X+2, cr.Y)
+	click(a, cr.X+2, cr.Y)
+	waitUpdates(t, a, func() bool {
+		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+	})
+	if !strings.Contains(a.clipboard.Text, "z_diag_message") {
+		t.Fatalf("initial copy = %q, want z_diag_message", a.clipboard.Text)
+	}
+
+	// LSP adds a.go diagnostic sorting ahead of z.go (shifting z.go from row 0 to row 1).
+	a.diagnostics[lsp.URI(aPath)] = lsp.Diagnostics{
+		URI: lsp.URI(aPath),
+		Diagnostics: []lsp.Diagnostic{{
+			Severity: 1,
+			Message:  "a_diag_message",
+			Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 7}},
+		}},
+	}
+
+	// Right-click and Ctrl+C must invalidate the shifted selection and MUST NOT copy a.go's diagnostic.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, cr.X+2, cr.Y)
+	if a.copySel.Active || a.clipboard.Text != "" {
+		t.Fatalf("right-click after Problems shift copied wrong diagnostic: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	if a.clipboard.Text != "" {
+		t.Fatalf("Ctrl+C after Problems shift copied wrong diagnostic: %q", a.clipboard.Text)
+	}
+	a.draw()
+	_, row0St, _ := a.screen.Get(cr.X+2, cr.Y)
+	if a.copySel.Active || (a.problemSelected != 0 && row0St.GetBackground() == a.colors.selection) {
+		t.Fatalf("stale Problems selection remained highlighted after list update")
+	}
+}
