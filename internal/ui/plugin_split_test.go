@@ -1385,3 +1385,79 @@ func TestMarkdownPreviewSyncScrollPreservesAlignmentOnNarrowResizeWhenPreviewFoc
 		t.Fatalf("preview drifted away from editor after widening while preview focused: editorTop=%d mapped=%.2f p.Top=%d", editorTopBefore, mappedAfterWide, p.Top)
 	}
 }
+
+func TestMarkdownPreviewSyncScrollPreservesPreviewScrollDuringResize(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 140, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&sb, "## Section %d\n\nThis is a moderately long paragraph for section %d with enough prose to wrap across significantly more visual rows when the terminal narrows from 140 columns down to 75 columns.\n\n", i, i)
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "resize_scroll.md")
+	d.Buffer = text.New(source)
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil {
+		t.Fatal("preview failed to open")
+	}
+
+	// Focus right preview and page down to mid-document (~line 44).
+	a.focus = "markdown"
+	for range 4 {
+		a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	}
+	editorTopBefore := a.view().Top
+	previewTopBefore := p.Top
+	if editorTopBefore < 30 || previewTopBefore < 50 {
+		t.Fatalf("expected mid-document position before resize: editorTop=%d p.Top=%d", editorTopBefore, previewTopBefore)
+	}
+
+	// Narrow terminal from 140 to 75 cols and kick off the background re-layout,
+	// then inject preview scroll events BEFORE the new layout finishes.
+	mt.SetSize(vt.Coord{X: 75, Y: 30})
+	a.screen.Sync()
+	a.draw() // initiates width-75 layout (p.Rendering == true while old anchors remain valid)
+	if !p.Rendering {
+		t.Fatal("expected width-75 re-layout to be in-flight after draw")
+	}
+
+	// Scroll down 3 rows in preview while re-layout is still in-flight (not yet settled).
+	expectedSourceAfterScroll := mapRenderLineToSourcePos(p.Anchors, previewTopBefore+3)
+	for range 3 {
+		a.pluginSplitKey(tcell.NewEventKey(tcell.KeyDown, "", 0), "down")
+	}
+	if p.SyncPending != previewSyncRestore || !p.RestoreSyncEditor {
+		t.Fatalf("in-flight preview scroll did not preserve restore state: pending=%q syncEditor=%v", p.SyncPending, p.RestoreSyncEditor)
+	}
+
+	// Now let the width-75 layout settle. Both preview AND editor must reflect the
+	// scrolled target (~expectedSourceAfterScroll) rather than keeping old visual row ~22.
+	waitPluginUI(t, a, func() bool {
+		a.draw()
+		return !p.Rendering && p.RenderWidth == max(1, p.Rect.W-3) && p.SyncPending == previewSyncNone
+	})
+	a.draw()
+
+	if p.Top <= previewTopBefore+3 {
+		t.Fatalf("narrowed preview kept old visual row instead of restoring scrolled source position: old=%d got=%d", previewTopBefore+3, p.Top)
+	}
+	mappedAfter := mapRenderLineToSourcePos(p.Anchors, p.Top)
+	if diff := mappedAfter - expectedSourceAfterScroll; diff < -2.5 || diff > 2.5 {
+		t.Fatalf("narrowed preview drifted from scrolled source position: want=%.2f got=%.2f (p.Top=%d)", expectedSourceAfterScroll, mappedAfter, p.Top)
+	}
+	if a.view().Top <= editorTopBefore {
+		t.Fatalf("editor did not sync forward to the preview scroll made during resize: before=%d after=%d want~%.0f", editorTopBefore, a.view().Top, expectedSourceAfterScroll)
+	}
+	if diffEd := float64(a.view().Top) - expectedSourceAfterScroll; diffEd < -3 || diffEd > 3 {
+		t.Fatalf("editor synced to wrong source line after resize scroll: v.Top=%d want~%.2f", a.view().Top, expectedSourceAfterScroll)
+	}
+}

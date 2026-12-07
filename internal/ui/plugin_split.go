@@ -43,6 +43,8 @@ type pluginSplitPreview struct {
 	ApplyWhenReady             bool
 	SyncPending                string
 	RestoreSourcePos           float64
+	RestoreAtBottom            bool
+	RestoreSyncEditor          bool
 	LastCursorRow              int
 	LastCursorSubRow           int
 }
@@ -74,6 +76,8 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 		p.RenderedVersion = 0
 		p.Top, p.Left = 0, 0
 		p.SyncPending = previewSyncNone
+		p.RestoreAtBottom = false
+		p.RestoreSyncEditor = false
 	} else if a.markdownPreviewSyncScrollEnabled() {
 		if v := a.view(); v != nil && v.Doc == out.doc && v.Doc.Buffer != nil {
 			p.LastCursorRow, p.LastCursorSubRow = a.editorCursorDisplayPos(v)
@@ -288,6 +292,8 @@ func (a *App) togglePluginSplitMode() {
 		p.Reading = !p.Reading
 		p.Top, p.Left = 0, 0
 		p.SyncPending = previewSyncNone
+		p.RestoreAtBottom = false
+		p.RestoreSyncEditor = false
 		if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
 			if p.Reading {
 				p.SyncPending = previewSyncViewport
@@ -311,7 +317,10 @@ func (a *App) toggleMarkdownPreviewSyncScroll() {
 	if !next {
 		state = "off"
 		if p := a.pluginPreview(); p != nil {
-			p.SyncPending = previewSyncNone
+			p.RestoreSyncEditor = false
+			if p.SyncPending != previewSyncRestore {
+				p.SyncPending = previewSyncNone
+			}
 		}
 	} else if p := a.pluginPreview(); p != nil && p.StaticBuffer == nil {
 		a.syncMarkdownPreviewFromEditor(p, false)
@@ -467,6 +476,32 @@ func (a *App) syncMarkdownPreviewCursor(p *pluginSplitPreview) {
 	}
 }
 
+func (a *App) onPluginPreviewScrolled(p *pluginSplitPreview) {
+	if p == nil {
+		return
+	}
+	b := p.contentBuffer()
+	if p.Reading && p.Rendering && b != nil && p.RenderedBuffer == b && p.RenderedVersion == b.Version && len(p.Rendered) > 0 && len(p.Anchors) > 0 {
+		// Re-layout (e.g., width resize) is in-flight for the same buffer snapshot.
+		// Record the scrolled target in logical source coordinates via the still-valid
+		// previous anchors so the finished layout restores this view and syncs the editor.
+		oldMaxTop := max(0, len(p.Rendered)-max(1, p.Rect.H))
+		p.RestoreAtBottom = oldMaxTop > 0 && p.Top >= oldMaxTop
+		if p.Top <= 0 {
+			p.RestoreSourcePos = 0
+		} else {
+			p.RestoreSourcePos = mapRenderLineToSourcePos(p.Anchors, p.Top)
+		}
+		p.RestoreSyncEditor = p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled()
+		p.SyncPending = previewSyncRestore
+		return
+	}
+	p.SyncPending = previewSyncNone
+	p.RestoreAtBottom = false
+	p.RestoreSyncEditor = false
+	a.syncEditorFromMarkdownPreview(p)
+}
+
 func (a *App) syncEditorFromMarkdownPreview(p *pluginSplitPreview) {
 	if p == nil || p.StaticBuffer != nil || !a.markdownPreviewSyncScrollEnabled() {
 		return
@@ -599,6 +634,8 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 			p.SyncPending = previewSyncViewport
 		} else if p.Top > 0 && p.anchorsFresh(b) {
 			p.RestoreSourcePos = mapRenderLineToSourcePos(p.Anchors, p.Top)
+			p.RestoreAtBottom = false
+			p.RestoreSyncEditor = false
 			p.SyncPending = previewSyncRestore
 		}
 	}
@@ -638,9 +675,19 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 				if p.SyncPending == previewSyncRestore {
 					viewH := max(1, p.Rect.H)
 					maxTop := max(0, len(p.Rendered)-viewH)
-					target := mapSourcePosToRender(p.Anchors, p.RestoreSourcePos)
-					p.Top = max(0, min(target, maxTop))
+					if p.RestoreAtBottom {
+						p.Top = maxTop
+					} else {
+						target := mapSourcePosToRender(p.Anchors, p.RestoreSourcePos)
+						p.Top = max(0, min(target, maxTop))
+					}
+					shouldSyncEditor := p.RestoreSyncEditor
 					p.SyncPending = previewSyncNone
+					p.RestoreAtBottom = false
+					p.RestoreSyncEditor = false
+					if shouldSyncEditor && p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
+						a.syncEditorFromMarkdownPreview(p)
+					}
 				} else if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
 					switch p.SyncPending {
 					case previewSyncViewport:
@@ -924,8 +971,7 @@ func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {
 		}
 	}
 	if scrolled && p == a.pluginPreview() && (p.Top != oldTop || p.Left != oldLeft) {
-		p.SyncPending = previewSyncNone
-		a.syncEditorFromMarkdownPreview(p)
+		a.onPluginPreviewScrolled(p)
 	}
 }
 
@@ -950,8 +996,7 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 			p.Top = max(0, min(max(0, a.pluginSplitTotal()-max(1, r.H)), p.Top+wheel))
 		}
 		if p.Top != oldTop || p.Left != oldLeft {
-			p.SyncPending = previewSyncNone
-			a.syncEditorFromMarkdownPreview(p)
+			a.onPluginPreviewScrolled(p)
 		}
 	}
 	return true

@@ -177,8 +177,7 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	}
 	if bar.Kind == "pluginPreview" {
 		if preview := a.pluginPreview(); preview != nil {
-			preview.SyncPending = previewSyncNone
-			a.syncEditorFromMarkdownPreview(preview)
+			a.onPluginPreviewScrolled(preview)
 		}
 		return
 	}
