@@ -254,12 +254,10 @@ func (a *App) drawComparisonLineWithDiffs(x, y, width int, line string, offset, 
 	if width <= 0 {
 		return
 	}
-	if len(spans) == 0 && len(wordDiff) == 0 {
-		line = expandTabs(line, a.cfg.TabSize)
-		a.put(x, y, width, line[text.Offset(line, left, a.cfg.TabSize):], base)
-		return
+	span := 0
+	if len(spans) > 0 {
+		span = sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
 	}
-	span := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
 	wIdx := 0
 	column := 0
 	g := uniseg.NewGraphemes(line)

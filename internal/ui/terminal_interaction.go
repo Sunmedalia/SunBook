@@ -450,7 +450,7 @@ func (a *App) copyTerminalSelectionFor(tab *terminalTab) bool {
 // copyTerminalSelectionKeepFor copies the active terminal selection while
 // preserving the visual highlight (used by Content Copy Mode).
 func (a *App) copyTerminalSelectionKeepFor(tab *terminalTab) bool {
-	if tab == nil || !tab.selection.Active {
+	if !a.validateCopyTerminalSelection(tab) {
 		return false
 	}
 	selected := extractTerminalSelection(tab)
@@ -1246,7 +1246,9 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 		activateTarget()
 		if tab != nil && tab.selection.Active {
 			if a.copyMode && !tabSelectMode {
-				a.copyTerminalSelectionKeepFor(tab)
+				if a.validateCopyTerminalSelection(tab) {
+					a.copyTerminalSelectionKeepFor(tab)
+				}
 			} else {
 				a.copyTerminalSelectionFor(tab)
 			}

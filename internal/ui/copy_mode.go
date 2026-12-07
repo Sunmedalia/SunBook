@@ -32,11 +32,21 @@ type copyBoxRef struct {
 }
 
 type copyOwner struct {
-	Kind     copyBoxKind
-	PaneID   int
-	Doc      *editor.Document
-	TermTab  *terminalTab
-	DiffPane int
+	Kind        copyBoxKind
+	PaneID      int
+	Doc         *editor.Document
+	TermTab     *terminalTab
+	DiffPane    int
+	TermText    string
+	HasTermText bool
+}
+
+func (o copyOwner) sameTarget(other copyOwner) bool {
+	return o.Kind == other.Kind &&
+		o.PaneID == other.PaneID &&
+		o.Doc == other.Doc &&
+		o.TermTab == other.TermTab &&
+		o.DiffPane == other.DiffPane
 }
 
 type copyEditorDragState struct {
@@ -155,7 +165,7 @@ func (a *App) clearCopySelectionsExcept(next copyOwner) {
 	if owner.Kind == copyBoxNone {
 		return
 	}
-	if owner == next {
+	if owner.sameTarget(next) {
 		return
 	}
 	a.clearCopyOwnerSelection()
@@ -259,6 +269,70 @@ func editorHasNonEmptySelection(v *editor.View) bool {
 	return false
 }
 
+// editorNonEmptySelectedText extracts only non-empty selections from v, ignoring
+// collapsed cursors so multi-cursor Copy Mode copies never expand an empty cursor
+// into an unselected whole line.
+func editorNonEmptySelectedText(v *editor.View) string {
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return ""
+	}
+	b := v.Doc.Buffer
+	var parts []string
+	for _, sel := range v.Selections {
+		if sel.Empty() {
+			continue
+		}
+		lo, hi := sel.Range()
+		parts = append(parts, b.Slice(lo, hi))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (a *App) isTerminalTabVisible(paneID int, tab *terminalTab) bool {
+	if tab == nil || tab.closed {
+		return false
+	}
+	p := a.findPane(paneID)
+	if p == nil || p.Kind != paneTerminal {
+		p = a.paneForTerminalTab(tab)
+	}
+	if p == nil || p.Kind != paneTerminal || p.Hidden || p.Collapsed {
+		return false
+	}
+	return p.ActiveTerm == tab && p.BodyRect.W > 0 && p.BodyRect.H > 0
+}
+
+func (a *App) isEditorDocVisible(paneID int, doc *editor.Document) (*pane, bool) {
+	if doc == nil {
+		return nil, false
+	}
+	p := a.findPane(paneID)
+	if p == nil || p.Kind != paneEditor || p.Hidden || p.Collapsed || p.ActiveDoc != doc {
+		return nil, false
+	}
+	if a.comparing() && rectsOverlap(p.Rect, a.editorArea) {
+		return nil, false
+	}
+	if p.BodyRect.W <= 0 || p.BodyRect.H <= 0 {
+		return nil, false
+	}
+	return p, true
+}
+
+func (a *App) validateCopyTerminalSelection(tab *terminalTab) bool {
+	if tab == nil || tab.closed || !tab.selection.Active {
+		return false
+	}
+	if a.copyMode && a.drag != "termSelect" && a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab && a.copyOwner.HasTermText {
+		if extractTerminalSelection(tab) != a.copyOwner.TermText {
+			a.clearTerminalSelection(tab)
+			a.copyOwner = copyOwner{}
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) copyActiveSelectionForFocus() bool {
 	a.validateCopySurfaceSelection()
 	switch a.focus {
@@ -266,14 +340,12 @@ func (a *App) copyActiveSelectionForFocus() bool {
 		if a.comparing() {
 			return a.copySurfaceSelectionNow()
 		}
-		if v := a.view(); editorHasNonEmptySelection(v) {
-			if sel := v.SelectedText(); sel != "" {
-				a.writeClipboard(sel, false)
-				return true
-			}
+		if sel := editorNonEmptySelectedText(a.view()); sel != "" {
+			a.writeClipboard(sel, false)
+			return true
 		}
 	case "terminal":
-		if a.terminalActive != nil && a.terminalActive.selection.Active {
+		if a.validateCopyTerminalSelection(a.terminalActive) && a.isTerminalTabVisible(0, a.terminalActive) {
 			return a.copyTerminalSelectionKeepFor(a.terminalActive)
 		}
 	case "markdown", "diff", "problems":
@@ -281,20 +353,20 @@ func (a *App) copyActiveSelectionForFocus() bool {
 			return a.copySurfaceSelectionNow()
 		}
 	}
-	// Fallback to whichever content box currently owns an active Copy Mode selection.
+	// Fallback to whichever currently visible content box owns an active Copy Mode selection.
 	if a.copySel.Active {
 		return a.copySurfaceSelectionNow()
 	}
-	if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab != nil && a.copyOwner.TermTab.selection.Active {
+	if a.copyOwner.Kind == copyBoxTerminal &&
+		a.isTerminalTabVisible(a.copyOwner.PaneID, a.copyOwner.TermTab) &&
+		a.validateCopyTerminalSelection(a.copyOwner.TermTab) {
 		return a.copyTerminalSelectionKeepFor(a.copyOwner.TermTab)
 	}
 	if a.copyOwner.Kind == copyBoxEditor {
-		if p := a.findPane(a.copyOwner.PaneID); p != nil && p.Kind == paneEditor && a.copyOwner.Doc != nil && p.ActiveDoc == a.copyOwner.Doc {
-			if v := p.activeView(); editorHasNonEmptySelection(v) {
-				if sel := v.SelectedText(); sel != "" {
-					a.writeClipboard(sel, false)
-					return true
-				}
+		if p, ok := a.isEditorDocVisible(a.copyOwner.PaneID, a.copyOwner.Doc); ok {
+			if sel := editorNonEmptySelectedText(p.activeView()); sel != "" {
+				a.writeClipboard(sel, false)
+				return true
 			}
 		}
 	}
@@ -547,12 +619,10 @@ func (a *App) finishCopyEditorDrag() {
 	if v == nil {
 		return
 	}
-	if editorHasNonEmptySelection(v) {
-		if selected := v.SelectedText(); selected != "" {
-			a.copyOwner = copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc}
-			a.writeClipboard(selected, false)
-			return
-		}
+	if selected := editorNonEmptySelectedText(v); selected != "" {
+		a.copyOwner = copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc}
+		a.writeClipboard(selected, false)
+		return
 	}
 	if a.copyOwner.Kind == copyBoxEditor && a.copyOwner.PaneID == p.ID {
 		a.copyOwner = copyOwner{}
@@ -566,7 +636,19 @@ func (a *App) finishCopyTerminalDrag(tab *terminalTab) {
 		}
 		return
 	}
-	a.copyTerminalSelectionKeepFor(tab)
+	selected := extractTerminalSelection(tab)
+	if selected == "" {
+		a.clearTerminalSelection(tab)
+		if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
+			a.copyOwner = copyOwner{}
+		}
+		return
+	}
+	if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
+		a.copyOwner.TermText = selected
+		a.copyOwner.HasTermText = true
+	}
+	a.copyTerminalText(selected)
 }
 
 // Unified read-only surface selection engine (Markdown/Plugin Preview, Git Diff, Problems).
@@ -940,6 +1022,43 @@ func (a *App) clearDiffCopySelection() {
 	}
 }
 
+// surfaceColForScreenX maps a screen x-offset dx inside a horizontally scrolled
+// surface to a visual column matching drawComparisonLineWithDiffs. If dx lands on
+// a blank cell left by a wide grapheme clipped at the left or right viewport edge,
+// it snaps past the hidden grapheme so unrendered characters are never selected.
+func surfaceColForScreenX(line string, tabSize, left, dx, width int) int {
+	rawCol := left + max(0, dx)
+	if line == "" {
+		return rawCol
+	}
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	col := 0
+	g := uniseg.NewGraphemes(line)
+	for g.Next() {
+		str := g.Str()
+		gw := max(1, g.Width())
+		if str == "\t" {
+			gw = tabSize - col%tabSize
+		}
+		endCol := col + gw - 1
+		if rawCol <= endCol {
+			if str != "\t" {
+				if left > 0 && col < left {
+					return endCol + 1
+				}
+				if width > 0 && col-left+gw > width {
+					return max(left, col-1)
+				}
+			}
+			return rawCol
+		}
+		col += gw
+	}
+	return rawCol
+}
+
 func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSplitPreview, comp *gitComparison, diffPane int, x, y int, mod tcell.ModMask) bool {
 	info, ok := a.surfaceInfoFor(kind, paneID, preview, comp, diffPane)
 	if !ok || !info.contentRect.contains(x, y) || info.lineCount == 0 {
@@ -953,7 +1072,8 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		a.copySel = surfaceSelection{}
 		return true
 	}
-	col := info.left + (x - info.contentRect.X)
+	line, skip := info.lineAt(row)
+	col := surfaceColForScreenX(line, info.tabSize, info.left, x-info.contentRect.X, info.contentRect.W)
 
 	if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 		a.clickCount = a.clickCount%3 + 1
@@ -988,7 +1108,6 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		}
 	}
 
-	line, skip := info.lineAt(row)
 	anchorLo, anchorHi := col, col
 	switch a.clickCount {
 	case 2:
@@ -1069,12 +1188,12 @@ func (a *App) dragSurfaceSelection(x, y int) {
 	cx := max(cr.X, min(x, cr.X+cr.W-1))
 	cy := max(cr.Y, min(y, cr.Y+cr.H-1))
 	row := max(0, min(info.top+(cy-cr.Y), info.lineCount-1))
-	col := info.left + (cx - cr.X)
+	line, _ := info.lineAt(row)
+	col := surfaceColForScreenX(line, info.tabSize, info.left, cx-cr.X, cr.W)
 
 	sel := &a.copySel
 	switch sel.Mode {
 	case 1:
-		line, _ := info.lineAt(row)
 		wlo, whi := surfaceWordBounds(line, info.tabSize, col)
 		if row < d.AnchorRow || (row == d.AnchorRow && wlo < d.AnchorLo) {
 			sel.Anchor = surfacePos{Row: d.AnchorRow, Col: d.AnchorHi}
@@ -1293,11 +1412,9 @@ func (a *App) handleCopyModeRightClick(x, y int) bool {
 	case copyBoxEditor:
 		if p := a.findPane(ref.PaneID); p != nil && p.Kind == paneEditor {
 			a.setActivePane(p)
-			if v := p.activeView(); editorHasNonEmptySelection(v) {
-				if sel := v.SelectedText(); sel != "" {
-					a.writeClipboard(sel, false)
-					return true
-				}
+			if sel := editorNonEmptySelectedText(p.activeView()); sel != "" {
+				a.writeClipboard(sel, false)
+				return true
 			}
 		}
 		return true
@@ -1342,7 +1459,20 @@ func (a *App) activeCopyBoxRef() copyBoxRef {
 		return a.copyHoverBox
 	}
 	if a.copyOwner.Kind != copyBoxNone {
-		return copyBoxRef{Kind: a.copyOwner.Kind, PaneID: a.copyOwner.PaneID, DiffPane: a.copyOwner.DiffPane}
+		switch a.copyOwner.Kind {
+		case copyBoxTerminal:
+			if a.isTerminalTabVisible(a.copyOwner.PaneID, a.copyOwner.TermTab) && a.validateCopyTerminalSelection(a.copyOwner.TermTab) {
+				return copyBoxRef{Kind: copyBoxTerminal, PaneID: a.copyOwner.PaneID}
+			}
+		case copyBoxEditor:
+			if _, ok := a.isEditorDocVisible(a.copyOwner.PaneID, a.copyOwner.Doc); ok {
+				return copyBoxRef{Kind: copyBoxEditor, PaneID: a.copyOwner.PaneID}
+			}
+		default:
+			if a.validateCopySurfaceSelection() {
+				return copyBoxRef{Kind: a.copyOwner.Kind, PaneID: a.copyOwner.PaneID, DiffPane: a.copyOwner.DiffPane}
+			}
+		}
 	}
 	switch a.focus {
 	case "terminal":

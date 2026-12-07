@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -929,4 +930,275 @@ func TestCopyModeDiffSkipsPlaceholderHighlightButKeepsRealBlankLineHighlight(t *
 	if placeholderSt.GetBackground() == a.colors.selection {
 		t.Fatalf("synthetic placeholder row %d should not be highlighted with selection background", placeholderRow)
 	}
+}
+
+func TestCopyModeTerminalAltScreenRedrawInvalidatesSelection(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(t, a, tab)
+	a.feedTerminalTab(tab, []byte("\x1b[?1049h\x1b[2J\x1b[Hold_token\r\nother_line\r\n"))
+	a.draw()
+
+	a.focus = "terminal"
+	a.key(altM())
+	r := a.panelRect
+
+	// Select old_token on row 0.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, r.X, r.Y, r.X+8, r.Y)
+	waitClipboard(t, a, "old_token")
+	if !tab.selection.Active {
+		t.Fatal("expected terminal selection to stay active")
+	}
+
+	// 1. Redrawing an unrelated line (row 2) must keep the selection on row 1 intact.
+	a.feedTerminalTab(tab, []byte("\x1b[2;1Hupdated_other"))
+	if !tab.selection.Active || extractTerminalSelection(tab) != "old_token" {
+		t.Fatalf("unrelated line redraw cleared valid selection: active=%v text=%q", tab.selection.Active, extractTerminalSelection(tab))
+	}
+
+	// 2. Overwriting old_token in place via feedTerminalTab must invalidate the selection.
+	a.feedTerminalTab(tab, []byte("\x1b[1;1Hnew_token"))
+	if tab.selection.Active {
+		t.Fatal("in-place AltScreen redraw did not invalidate overwritten selection")
+	}
+	a.draw()
+	_, st, _ := a.screen.Get(r.X, r.Y)
+	if st.GetBackground() == a.colors.selection {
+		t.Fatal("stale highlight remained after AltScreen in-place redraw")
+	}
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, r.X+2, r.Y)
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	if a.clipboard.Text != "" {
+		t.Fatalf("re-copy after AltScreen redraw copied new text %q", a.clipboard.Text)
+	}
+
+	// 3. Re-select new_token and overwrite directly via session.Feed (defense-in-depth snapshot check).
+	a.clickTime = time.Time{}
+	dragMouse(a, r.X, r.Y, r.X+8, r.Y)
+	waitClipboard(t, a, "new_token")
+	tab.session.Feed([]byte("\x1b[1;1Hfin_token"))
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, r.X+2, r.Y)
+	if tab.selection.Active || a.clipboard.Text != "" {
+		t.Fatalf("direct session.Feed overwrite was not invalidated: active=%v clip=%q", tab.selection.Active, a.clipboard.Text)
+	}
+}
+
+func TestCopyModeCtrlCDoesNotCopyFromHiddenTerminalTab(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	tabA := a.terminalActive
+	a.feedTerminalTab(tabA, []byte("hidden_tab_a_token\r\n"))
+	a.draw()
+
+	a.focus = "terminal"
+	a.key(altM())
+	r := a.panelRect
+
+	// Select text in Terminal A.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	click(a, r.X+2, r.Y)
+	click(a, r.X+2, r.Y)
+	waitClipboard(t, a, "hidden_tab_a_token")
+
+	// Open a new Terminal B in the same pane (hiding Terminal A) without selecting anything in B.
+	a.newTerminal()
+	a.draw()
+	if a.terminalActive == tabA {
+		t.Fatal("newTerminal did not switch active tab to Terminal B")
+	}
+
+	// Pressing Ctrl+C or Enter in Terminal B must NOT fall back to copying hidden Terminal A.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if a.clipboard.Text != "" {
+		t.Fatalf("Ctrl+C/Enter in Terminal B copied from hidden Terminal A: %q", a.clipboard.Text)
+	}
+}
+
+func TestCopyModeProblemsDragPastBottomScrollsAndExtendsSelection(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	diagPath := filepath.Join(a.root, "many.go")
+	if err := os.WriteFile(diagPath, []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	diags := make([]lsp.Diagnostic, 30)
+	for i := range diags {
+		diags[i] = lsp.Diagnostic{
+			Severity: 1,
+			Message:  fmt.Sprintf("diag_item_%02d", i),
+			Range:    lsp.Range{Start: lsp.Position{Line: i, Character: 0}, End: lsp.Position{Line: i, Character: 4}},
+		}
+	}
+	a.diagnostics[lsp.URI(diagPath)] = lsp.Diagnostics{URI: lsp.URI(diagPath), Diagnostics: diags}
+	a.execute("view.problems")
+	a.draw()
+
+	probPane := a.activePanelPane()
+	if probPane == nil || probPane.Kind != paneProblems {
+		t.Fatal("Problems pane did not open")
+	}
+	a.key(altM())
+	cr := a.problemsContentRect(probPane)
+	if len(diags) <= cr.H {
+		t.Fatalf("expected more diagnostics than pane height: diags=%d H=%d", len(diags), cr.H)
+	}
+
+	// Press at row 0, then drag past the bottom edge across 3 consecutive motion+draw frames.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	endX := cr.X + cr.W - 1
+	for step := 1; step <= 3; step++ {
+		a.mouse(tcell.NewEventMouse(endX, cr.Y+cr.H+2, tcell.Button1, tcell.ModNone))
+		a.draw()
+		if a.problemTop != step {
+			t.Fatalf("after drag step %d and draw(), problemTop = %d, want %d", step, a.problemTop, step)
+		}
+	}
+	a.mouse(tcell.NewEventMouse(endX, cr.Y+cr.H+2, tcell.ButtonNone, tcell.ModNone))
+	waitUpdates(t, a, func() bool {
+		return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied")
+	})
+	wantLast := fmt.Sprintf("diag_item_%02d", cr.H+2)
+	if !strings.Contains(a.clipboard.Text, "diag_item_00") || !strings.Contains(a.clipboard.Text, wantLast) {
+		t.Fatalf("scrolled Problems selection missing expected bounds (00..%s):\n%s", wantLast, a.clipboard.Text)
+	}
+}
+
+func TestCopyModeHorizontalScrollWideCharAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"CJK", "1234567中ab"},
+		{"Emoji", "1234567😀ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := testApp(t)
+			a.cfg.FilePath = ""
+			doc := a.view().Doc
+			a.openPluginSplit(&pluginOutcome{
+				doc:     doc,
+				buffer:  doc.Buffer,
+				version: doc.Buffer.Version,
+				result: plugin.Result{
+					Title:   "WideSource",
+					Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: tc.line + "\n"},
+				},
+			})
+			a.togglePluginSplitMode() // Source view
+			a.focus = "markdown"
+			a.draw()
+
+			// Pan right by 8 columns, splitting right through the width-2 char at cols 7..8.
+			a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+			p := a.pluginPreview()
+			if p.Left != 8 {
+				t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
+			}
+			a.draw()
+
+			cr := a.previewContentRect(p)
+			// Screen cells must match visual columns: dx=0 is blank (clipped wide char), dx=1='a', dx=2='b'.
+			c0, _, _ := a.screen.Get(cr.X, cr.Y)
+			c1, _, _ := a.screen.Get(cr.X+1, cr.Y)
+			c2, _, _ := a.screen.Get(cr.X+2, cr.Y)
+			if c0 != " " || c1 != "a" || c2 != "b" {
+				t.Fatalf("rendered cells at left=8 = [%q, %q, %q], want [\" \", \"a\", \"b\"]", c0, c1, c2)
+			}
+
+			a.key(altM())
+
+			// 1. Dragging across the rendered "ab" cells (dx=1..2) must copy exact "ab" and highlight only dx=1..2.
+			a.clipboard.SetInternal("")
+			a.message = ""
+			a.clickTime = time.Time{}
+			dragMouse(a, cr.X+1, cr.Y, cr.X+2, cr.Y)
+			waitClipboard(t, a, "ab")
+			a.draw()
+			_, st0, _ := a.screen.Get(cr.X, cr.Y)
+			_, st1, _ := a.screen.Get(cr.X+1, cr.Y)
+			_, st2, _ := a.screen.Get(cr.X+2, cr.Y)
+			if st0.GetBackground() == a.colors.selection || st1.GetBackground() != a.colors.selection || st2.GetBackground() != a.colors.selection {
+				t.Fatalf("selection highlight misaligned at left=8: bg=[%v, %v, %v] want [!=sel, sel, sel]", st0.GetBackground(), st1.GetBackground(), st2.GetBackground())
+			}
+
+			// 2. Starting drag on the clipped blank slot dx=0 through dx=2 must still copy "ab" (never hidden wide char).
+			a.clipboard.SetInternal("")
+			a.message = ""
+			a.clickTime = time.Time{}
+			dragMouse(a, cr.X, cr.Y, cr.X+2, cr.Y)
+			waitClipboard(t, a, "ab")
+		})
+	}
+}
+
+func TestCopyModeEditorMultiCursorIgnoresEmptyCursors(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	doc := a.view().Doc
+	doc.Buffer.Apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: "KEEP_THIS\nunselected_line\n"}}, nil, nil)
+	a.draw()
+
+	p := a.activeEditorPane()
+	cr := a.editorContentRect(p)
+	a.key(altM())
+
+	// Select "KEEP" on line 1.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, cr.X, cr.Y, cr.X+4, cr.Y)
+	waitClipboard(t, a, "KEEP")
+
+	// Add an empty cursor on line 2 via Ctrl+Alt+Down (edit.addCursorBelow).
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl|tcell.ModAlt))
+	v := p.activeView()
+	if len(v.Selections) != 2 || !v.Selections[1].Empty() {
+		t.Fatalf("expected second empty cursor on line 2, got selections=%+v", v.Selections)
+	}
+
+	// Ctrl+C, Enter, and right-click in Copy Mode must copy ONLY "KEEP", never expanding the empty cursor to unselected_line.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	waitClipboard(t, a, "KEEP")
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	waitClipboard(t, a, "KEEP")
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, cr.X+1, cr.Y)
+	waitClipboard(t, a, "KEEP")
+
+	// Outside Copy Mode, normal Ctrl+C on a single empty cursor still copies the full line.
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+	v.Set(doc.Buffer.LineStart(1), false)
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	waitClipboard(t, a, "unselected_line\n")
 }

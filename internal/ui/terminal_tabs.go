@@ -446,6 +446,11 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		offset = a.termOffset
 	}
 	anchor := captureScrollbackAnchor(s, offset, tab.selection.Active || tab.selectMode)
+	hadSel := tab.selection.Active
+	prevSelText := ""
+	if hadSel {
+		prevSelText = extractTerminalSelection(tab)
+	}
 
 	s.Feed(data)
 
@@ -500,6 +505,15 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 				}
 				tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
 			}
+		}
+	}
+	if hadSel && tab.selection.Active && extractTerminalSelection(tab) != prevSelText {
+		// Child output overwrote cells inside the active selection (e.g. an
+		// AltScreen in-place redraw or carriage-return update); drop the stale
+		// selection so highlight and re-copy never diverge from what was selected.
+		a.clearTerminalSelection(tab)
+		if a.copyOwner.Kind == copyBoxTerminal && a.copyOwner.TermTab == tab {
+			a.copyOwner = copyOwner{}
 		}
 	}
 	tab.offset = offset

@@ -1380,6 +1380,9 @@ func (a *App) drawTerminalPane(p *pane) {
 	contentW := r.W
 
 	selActive := tab.selection.Active
+	if selActive && a.copyMode {
+		selActive = a.validateCopyTerminalSelection(tab)
+	}
 	selectMode := !tab.closed && tab.selectMode
 	var selCur termPos
 	if selectMode {
@@ -1604,7 +1607,9 @@ func (a *App) drawProblemsPane(p *pane) {
 		a.put(r.X+1, r.Y+1, r.W-2, "No problems reported.", a.muted)
 		return
 	}
-	if a.focus == "problems" {
+	inProblemsCopy := a.copyMode && ((a.drag == "surfaceSelect" && a.copySurfaceDrag.Kind == copyBoxProblems) ||
+		(a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxProblems && a.copySel.PaneID == p.ID))
+	if a.focus == "problems" && !inProblemsCopy {
 		if a.problemSelected < a.problemTop {
 			a.problemTop = a.problemSelected
 		}
@@ -1612,6 +1617,7 @@ func (a *App) drawProblemsPane(p *pane) {
 			a.problemTop = a.problemSelected - r.H + 1
 		}
 	}
+	a.problemTop = max(0, min(a.problemTop, max(0, len(items)-r.H)))
 	hasCopySel := a.copyMode && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxProblems && a.copySel.PaneID == p.ID
 	for i := 0; i < r.H && i+a.problemTop < len(items); i++ {
 		idx := i + a.problemTop
