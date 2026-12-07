@@ -41,6 +41,7 @@ type pluginPopoverState struct {
 	Popover         *plugin.Popover
 	ActiveTab       int
 	ActiveTabID     string
+	TabScroll       int
 	Top             int
 	VisibleH        int
 	Rect            rect
@@ -748,12 +749,34 @@ func (a *App) drawPluginPopover() {
 		tabY := y + 1
 		tx := x + 2
 		endX := x + boxW - 2
+		tabsOverflowed := false
 		if len(p.Popover.Tabs) > 1 {
-			for i, tab := range p.Popover.Tabs {
+			popTabs := p.Popover.Tabs
+			avail := max(0, endX-tx)
+			pillWidths := make([]int, len(popTabs))
+			totalTabsW := 0
+			for i, tab := range popTabs {
+				pw := text.Width(" "+tab.Title+" ", 4)
+				pillWidths[i] = pw
+				if i > 0 {
+					totalTabsW++
+				}
+				totalTabsW += pw
+			}
+
+			drawTabPill := func(i int, tab plugin.PopoverTab, xPos, maxW int) int {
 				pill := " " + tab.Title + " "
 				tw := text.Width(pill, 4)
-				if tx+tw > endX {
-					break
+				if tw > maxW {
+					if maxW >= 3 {
+						pill = " " + fitLabel(tab.Title, maxW-2) + " "
+					} else {
+						pill = fitLabel(tab.Title, maxW)
+					}
+					tw = min(maxW, text.Width(pill, 4))
+				}
+				if tw <= 0 {
+					return 0
 				}
 				st := a.chrome.Background(a.colors.raised).Foreground(a.colors.muted)
 				if i == p.ActiveTab {
@@ -767,19 +790,116 @@ func (a *App) drawPluginPopover() {
 						st = a.base.Underline(true)
 					}
 				}
-				tabRect := rect{X: tx, Y: tabY, W: tw, H: 1}
+				tabRect := rect{X: xPos, Y: tabY, W: tw, H: 1}
 				a.fill(tabRect, st)
-				a.put(tx, tabY, tw, pill, st)
+				a.put(xPos, tabY, tw, pill, st)
 				p.TabHits = append(p.TabHits, pluginPopoverTabHit{
 					Rect:  tabRect,
 					Index: i,
 					ID:    tab.ID,
 					Title: tab.Title,
 				})
-				tx += tw + 1
+				return tw
+			}
+
+			if totalTabsW <= avail {
+				p.TabScroll = 0
+				for i, tab := range popTabs {
+					tw := drawTabPill(i, tab, tx, endX-tx)
+					tx += tw + 1
+				}
+			} else {
+				tabsOverflowed = true
+				prevLbl, nextLbl := " ‹ ", " › "
+				btnW, gap := 3, 1
+				if avail < 12 {
+					prevLbl, nextLbl = "‹", "›"
+					btnW, gap = 1, 0
+				}
+				stripX := tx + btnW + gap
+				rightBtnX := endX - btnW
+				stripAvail := max(1, rightBtnX-gap-stripX)
+
+				visibleEnd := func(start int) int {
+					used := 0
+					end := start
+					for i := start; i < len(popTabs); i++ {
+						need := pillWidths[i]
+						if i > start {
+							need++
+						}
+						if i > start && used+need > stripAvail {
+							break
+						}
+						used += need
+						end = i + 1
+						if used >= stripAvail {
+							break
+						}
+					}
+					if end <= start {
+						end = min(len(popTabs), start+1)
+					}
+					return end
+				}
+
+				start := max(0, min(p.TabScroll, len(popTabs)-1))
+				if p.ActiveTab < start {
+					start = p.ActiveTab
+				}
+				for visibleEnd(start) <= p.ActiveTab && start < p.ActiveTab {
+					start++
+				}
+				for start > 0 && visibleEnd(start-1) == len(popTabs) {
+					start--
+				}
+				p.TabScroll = start
+				end := visibleEnd(start)
+
+				drawNavBtn := func(bx int, id, lbl, hint string, hasMore bool) {
+					st := a.chrome.Background(a.colors.raised).Foreground(a.colors.muted)
+					if hasMore {
+						st = a.chrome.Background(a.colors.raised).Foreground(a.base.GetForeground())
+					}
+					if p.HoverAction == id {
+						st = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
+						if a.usesTerminalPalette() {
+							st = a.accent.Reverse(true).Bold(true)
+						}
+					} else if a.usesTerminalPalette() && hasMore {
+						st = a.chrome.Underline(true)
+					}
+					r := rect{X: bx, Y: tabY, W: btnW, H: 1}
+					a.fill(r, st)
+					a.put(bx, tabY, btnW, lbl, st)
+					p.ActionHits = append(p.ActionHits, pluginPopoverActionHit{
+						Rect:  r,
+						ID:    id,
+						Label: strings.TrimSpace(lbl),
+						Hint:  hint,
+					})
+				}
+
+				drawNavBtn(tx, "tab-prev", prevLbl, "Previous tab (Shift+Tab)", start > 0)
+				curX := stripX
+				for i := start; i < end; i++ {
+					rem := (rightBtnX - gap) - curX
+					if rem <= 0 {
+						break
+					}
+					tw := drawTabPill(i, popTabs[i], curX, rem)
+					curX += tw + 1
+				}
+				counter := fmt.Sprintf("%d/%d", p.ActiveTab+1, len(popTabs))
+				cw := text.Width(counter, 4)
+				if curX+cw <= rightBtnX-gap {
+					a.put(rightBtnX-gap-cw, tabY, cw, counter, a.chrome.Foreground(a.colors.muted))
+				}
+				drawNavBtn(rightBtnX, "tab-next", nextLbl, "Next tab (Tab)", end < len(popTabs))
+				tx = endX
 			}
 		}
-		if p.Popover.Subtitle != "" {
+		if p.Popover.Subtitle != "" && !tabsOverflowed {
 			subAvail := endX - tx
 			if len(p.Popover.Tabs) > 1 {
 				subAvail--
@@ -982,6 +1102,14 @@ func (pluginPopoverOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int)
 	}
 	if p.Rect.contains(x, y) {
 		if wheel != 0 {
+			if y == p.Rect.Y+1 && len(p.Popover.Tabs) > 1 {
+				if wheel > 0 {
+					a.switchPluginPopoverTab(p.ActiveTab + 1)
+				} else {
+					a.switchPluginPopoverTab(p.ActiveTab - 1)
+				}
+				return true
+			}
 			var lineCount int
 			if p.ActiveTab >= 0 && p.ActiveTab < len(p.RenderedTabs) {
 				lineCount = len(p.RenderedTabs[p.ActiveTab])
@@ -1020,6 +1148,10 @@ func (pluginPopoverOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int)
 				if fresh {
 					a.drag = "pluginPopover"
 					switch act.ID {
+					case "tab-prev":
+						a.switchPluginPopoverTab(p.ActiveTab - 1)
+					case "tab-next":
+						a.switchPluginPopoverTab(p.ActiveTab + 1)
 					case "refresh":
 						a.refreshPluginPopover(true)
 					case "config":

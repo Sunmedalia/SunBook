@@ -254,6 +254,7 @@ class PluginSDKTests(unittest.TestCase):
         self.assertEqual(sdk._display_width("❤️" * 13), 26)
         self.assertEqual(sdk._display_width("🇺🇸"), 2)
         self.assertEqual(sdk._display_width("👍🏽"), 2)
+        self.assertEqual(sdk._display_width("a" * 24 + "\u0897"), 25)
 
         for bad in (
             "not-an-object",
@@ -277,6 +278,7 @@ class PluginSDKTests(unittest.TestCase):
             {"tabs": [{"id": "a", "title": "☀️" * 13, "text": "1"}]},
             {"tabs": [{"id": "a", "title": "🇺🇸" * 12 + "a", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "👍🏽" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "a" * 24 + "\u0897", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "e\u0301" * 25, "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "kind": "html", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "text": "bad\0nul"}]},

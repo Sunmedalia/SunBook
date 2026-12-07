@@ -1334,3 +1334,140 @@ Plugin({"watch": handle_watch}).run()
 			p.InFlight, a.message)
 	}
 }
+
+func TestPluginPopoverOverflowTabStripMouseAndKeyboardVisibility(t *testing.T) {
+	a, _ := testApp(t)
+	tty, ok := a.screen.Tty()
+	if !ok {
+		t.Fatal("expected mock tty")
+	}
+	mt := tty.(vt.MockTerm)
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	t1 := strings.Repeat("a", 24)
+	t2 := strings.Repeat("b", 24)
+	t3 := strings.Repeat("c", 24)
+	out := &pluginOutcome{
+		id:             "overflow-tabs",
+		command:        "show",
+		name:           "Overflow Tabs",
+		docIndependent: true,
+		result: plugin.Result{
+			Popover: &plugin.Popover{
+				Anchor:    "statusBar",
+				Title:     "Overflow Tabs",
+				ActiveTab: "t1",
+				Tabs: []plugin.PopoverTab{
+					{ID: "t1", Title: t1, Kind: "markdown", Text: "Body One"},
+					{ID: "t2", Title: t2, Kind: "markdown", Text: "Body Two"},
+					{ID: "t3", Title: t3, Kind: "markdown", Text: "Body Three"},
+				},
+			},
+		},
+	}
+
+	screenText := func() string {
+		w, h := a.screen.Size()
+		var b strings.Builder
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				s, _, _ := a.screen.Get(x, y)
+				if s == "" {
+					b.WriteByte(' ')
+				} else {
+					b.WriteString(s)
+				}
+			}
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+	findAction := func(id string) (pluginPopoverActionHit, bool) {
+		for _, act := range a.pluginPopover.ActionHits {
+			if act.ID == id {
+				return act, true
+			}
+		}
+		return pluginPopoverActionHit{}, false
+	}
+	hasTabHit := func(idx int) bool {
+		for _, th := range a.pluginPopover.TabHits {
+			if th.Index == idx {
+				return true
+			}
+		}
+		return false
+	}
+
+	a.openPluginPopover(out)
+	a.draw()
+	p := a.pluginPopover
+	if p == nil {
+		t.Fatal("expected popover open")
+	}
+
+	// Default width (60) with 3x24-col tabs overflows: clickable ‹ and › controls must exist and active tab 0 is visible.
+	prevAct, okPrev := findAction("tab-prev")
+	nextAct, okNext := findAction("tab-next")
+	if !okPrev || !okNext {
+		t.Fatalf("expected overflow tab navigation controls, got actions=%+v", p.ActionHits)
+	}
+	if !hasTabHit(0) {
+		t.Fatalf("expected active tab 0 in TabHits, got %+v", p.TabHits)
+	}
+	txt := screenText()
+	if !strings.Contains(txt, t1) || !strings.Contains(txt, "1/3") || !strings.Contains(txt, "Body One") {
+		t.Fatalf("expected tab 1 visible with counter 1/3:\n%s", txt)
+	}
+
+	// Clicking › with the mouse navigates to tab 2, then tab 3, making each visible & clickable.
+	click(a, nextAct.Rect.X+nextAct.Rect.W/2, nextAct.Rect.Y)
+	a.draw()
+	if p.ActiveTab != 1 || !hasTabHit(1) {
+		t.Fatalf("first › click did not activate/show tab 1: active=%d hits=%+v", p.ActiveTab, p.TabHits)
+	}
+	txt = screenText()
+	if !strings.Contains(txt, t2) || !strings.Contains(txt, "2/3") || !strings.Contains(txt, "Body Two") {
+		t.Fatalf("expected tab 2 visible with counter 2/3:\n%s", txt)
+	}
+
+	nextAct, _ = findAction("tab-next")
+	click(a, nextAct.Rect.X+nextAct.Rect.W/2, nextAct.Rect.Y)
+	a.draw()
+	if p.ActiveTab != 2 || !hasTabHit(2) {
+		t.Fatalf("second › click did not activate/show tab 2: active=%d hits=%+v", p.ActiveTab, p.TabHits)
+	}
+	txt = screenText()
+	if !strings.Contains(txt, t3) || !strings.Contains(txt, "3/3") || !strings.Contains(txt, "Body Three") {
+		t.Fatalf("expected tab 3 visible with counter 3/3:\n%s", txt)
+	}
+
+	// Clicking ‹ returns to tab 2.
+	prevAct, _ = findAction("tab-prev")
+	click(a, prevAct.Rect.X+prevAct.Rect.W/2, prevAct.Rect.Y)
+	a.draw()
+	if p.ActiveTab != 1 || !hasTabHit(1) {
+		t.Fatalf("‹ click did not return to tab 1: active=%d hits=%+v", p.ActiveTab, p.TabHits)
+	}
+
+	// Keyboard '3' selects tab 3 and keeps its title visible on screen.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "3", tcell.ModNone))
+	a.draw()
+	if p.ActiveTab != 2 || !hasTabHit(2) || !strings.Contains(screenText(), t3) {
+		t.Fatalf("keyboard '3' did not keep tab 3 visible: active=%d hits=%+v", p.ActiveTab, p.TabHits)
+	}
+
+	// Verify terminal-default palette and ultra-narrow viewport keep active tab visible cleanly.
+	if preset, ok := config.FindTheme("terminal-default"); ok {
+		a.applyTheme(preset.Theme)
+		a.draw()
+		assertTerminalBackgrounds(t, a)
+	}
+	mt.SetSize(vt.Coord{X: 30, Y: 14})
+	a.screen.Sync()
+	a.draw()
+	if a.pluginPopover == nil || !hasTabHit(2) {
+		t.Fatalf("narrow viewport lost active tab hit: popover=%v hits=%+v", a.pluginPopover != nil, p.TabHits)
+	}
+}

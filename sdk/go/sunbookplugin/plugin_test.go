@@ -450,6 +450,9 @@ func TestPopoverValidationAndCapabilityGating(t *testing.T) {
 	if got := displayWidth("\u1100\u1161\u11A8"); got != 2 {
 		t.Fatalf("expected Hangul Jamo L+V+T width=2, got %d", got)
 	}
+	if got := displayWidth(strings.Repeat("a", 24) + "\u0897"); got != 25 {
+		t.Fatalf("expected 24x a + U+0897 width=25 (Unicode 15.0 host parity), got %d", got)
+	}
 
 	for _, bad := range []*Popover{
 		{Anchor: "topLeft", Text: "x"},
@@ -471,6 +474,7 @@ func TestPopoverValidationAndCapabilityGating(t *testing.T) {
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("☀️", 13), Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🇺🇸", 12) + "a", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("👍🏽", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("a", 24) + "\u0897", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("e\u0301", 25), Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "bad\x00nul"}}},
