@@ -528,16 +528,49 @@ Optional fields:
 {
   "shell": "/bin/zsh",
   "pythonPath": "/path/to/project/.venv/bin/python",
+  "extraPaths": ["~/custom-tools/bin"],
+  "tools": {
+    "ruff": "~/tools/bin/ruff"
+  },
+  "toolProbeShell": "login",
+  "toolDetectMason": true,
+  "toolCatalogDisableBuiltin": false,
+  "toolRecipes": {
+    "clangd": { "disabled": true },
+    "yaml-ls": {
+      "name": "YAML Language Server",
+      "category": "lsp",
+      "binaries": ["yaml-language-server"],
+      "strategies": [
+        { "kind": "npm-prefix", "packages": ["yaml-language-server"] }
+      ]
+    }
+  },
   "servers": {
     "typescript": {
       "initializationOptions": {
         "tsserver": { "path": "/path/to/typescript/lib/tsserver.js" }
       }
     },
-    "python": { "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } } }
+    "python": {
+      "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } }
+    }
   }
 }
 ```
+
+### Layered Tool & Language Server Resolution
+
+SunBook resolves language servers, formatters (`ruff`), and CLI tools (`rg`, `git`, `ssh`) through a unified 6-tier pipeline on both local and Remote-SSH hosts:
+
+1. **Explicit overrides**: `servers.<lang>.command`, `tools.<name>`, plugin `command` settings, or per-host `ssh.hosts.<alias>.{servers,tools}`.
+2. **Trusted project environments** (dev tools/LSPs only, never in Read-Only/untrusted folders): `pythonPath` sibling directory, `$VIRTUAL_ENV/bin`, `$CONDA_PREFIX/bin`, `.venv/bin`, `venv/bin`, and `node_modules/.bin`.
+3. **Extra search directories**: `ssh.hosts.<alias>.extraPaths`, `ssh.extraPaths`, and global `extraPaths` (with `~` expansion).
+4. **Active `$PATH`** (including live `PATH` / `VIRTUAL_ENV` / `CONDA_PREFIX` forwarded when attaching to a local background daemon).
+5. **SunBook Managed Tools**: isolated directory next to `config.json` (`<configDir>/tools/bin` locally, `~/.sunbook-server/tools/bin` on Remote-SSH).
+6. **Lazy toolchain probe**: login shell (`toolProbeShell`: `"login"`, `"interactive"`, or `"off"`) plus well-known toolchain directories (`uv`/`pipx`, `pyenv`, `conda`, `mise`, `asdf`, `nvm`, `fnm`, `pnpm`, `bun`, `volta`, `go`, `cargo`, `homebrew`, and optional Neovim Mason when `toolDetectMason` is enabled).
+
+Open **F1 → Tools: Manage Language Servers & Tools…** (or **Settings → Tools & Language Servers…**) to inspect which tier resolved each tool, configure `extraPaths`, toggle/customize install catalog recipes, or install missing tools into SunBook's isolated managed directory without modifying your system `$PATH`. Run `sunbook --doctor` for a full layered report from the command line.
 
 File search uses fuzzy filename matching. File find/replace uses literal,
 case-sensitive text; workspace search uses ripgrep regular expressions and

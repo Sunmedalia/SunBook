@@ -26,6 +26,8 @@ import (
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 )
 
 func unmarshalParams(req *jsonrpc2.Request, dst any) error {
@@ -98,7 +100,11 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		if p.Config.Shell == "" {
 			p.Config.Shell = defaultShell()
 		}
-		text, err := local.Doctor(ctx, p.Config)
+		text, err := local.DoctorWithOptions(ctx, p.Config, config.DoctorOptions{
+			WorkspaceRoot: p.Root,
+			Trusted:       p.Trusted,
+			HostAlias:     p.HostAlias,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -520,7 +526,7 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		if err := unmarshalParams(req, &p); err != nil {
 			return nil, err
 		}
-		out, err := local.FormatRuff(ctx, p.Root, p.Filename, p.Content)
+		out, err := local.FormatRuffWithOptions(ctx, p.Root, p.Filename, p.Content, p.Options)
 		return protocol.StringResult{Value: out}, err
 
 	// PTY
@@ -576,11 +582,86 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		if cmd == "" || len(cmd) > 4096 || !utf8.ValidString(cmd) || strings.IndexFunc(cmd, unicode.IsControl) >= 0 {
 			return protocol.LookPathResult{Found: false, Error: "invalid command name"}, nil
 		}
-		resolved, err := exec.LookPath(cmd)
+		resolved, err := local.LookPath(ctx, cmd)
 		if err != nil {
 			return protocol.LookPathResult{Found: false, Error: err.Error()}, nil
 		}
 		return protocol.LookPathResult{Found: true, Path: resolved}, nil
+
+	case protocol.MethodHostResolveTool:
+		var p protocol.ResolveToolParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		cmd := strings.TrimSpace(p.Request.Primary.Command)
+		if cmd == "" || len(cmd) > 4096 || !utf8.ValidString(cmd) || strings.IndexFunc(cmd, unicode.IsControl) >= 0 {
+			return protocol.ResolveToolResult{Found: false, Error: "invalid command name"}, nil
+		}
+		res, err := local.ResolveTool(ctx, p.Request)
+		if err != nil {
+			out := protocol.ResolveToolResult{Found: false, Error: err.Error()}
+			var nf *toolpath.NotFoundError
+			if errors.As(err, &nf) {
+				out.NotFound = true
+				out.Candidates = nf.Candidates
+				out.Attempts = nf.Attempts
+			}
+			return out, nil
+		}
+		return protocol.ResolveToolResult{Found: true, Resolution: res}, nil
+
+	case protocol.MethodHostRefreshToolEnv:
+		_ = local.RefreshToolEnv(ctx)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodToolsList:
+		var p protocol.ToolsListParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		recipes := p.Recipes
+		if len(recipes) == 0 {
+			recipes = toolmgr.BuiltinRecipes()
+		}
+		list, err := local.ListManagedTools(ctx, recipes)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.ToolsListResult{Tools: list}, nil
+
+	case protocol.MethodToolsInstall:
+		var p protocol.ToolsInstallParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		recipes := p.Recipes
+		if len(recipes) == 0 {
+			recipes = toolmgr.BuiltinRecipes()
+		}
+		meta, err := local.InstallManagedTool(ctx, p.RecipeID, recipes, p.UseGHProxy, func(ev toolmgr.ProgressEvent) {
+			if p.InstallID != 0 {
+				c.notify(protocol.NotifyToolsProgress, protocol.ToolsProgressNotification{
+					InstallID: p.InstallID,
+					Event:     ev,
+				})
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+		return protocol.ToolsInstallResult{Meta: meta}, nil
+
+	case protocol.MethodToolsUninstall:
+		var p protocol.ToolsUninstallParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		if err := local.UninstallManagedTool(ctx, p.RecipeID); err != nil {
+			return nil, err
+		}
+		return protocol.BoolResult{Value: true}, nil
 
 	case protocol.MethodNetDial:
 		var p protocol.NetDialParams
@@ -638,6 +719,13 @@ func (c *clientSession) cancelSearch(id uint64) {
 	}
 }
 
+func (c *clientSession) toolResolver() *toolpath.Resolver {
+	if c != nil && c.srv != nil && c.srv.local != nil {
+		return c.srv.local.ToolResolver()
+	}
+	return toolpath.FromContext(context.Background())
+}
+
 func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResult, error) {
 	if p.StreamID == 0 || strings.TrimSpace(p.Server.Command) == "" {
 		return protocol.LSPOpenResult{}, errors.New("invalid lsp.open parameters")
@@ -683,7 +771,27 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	}
 	defer finishOpening()
 
-	expanded, cacheDir, err := config.ExpandServerTemplates(p.Root, p.Server, "")
+	resolver := c.toolResolver()
+	primary, fallbacks := p.Server.ToCandidates()
+	resolvedTool, err := resolver.Resolve(toolpath.ResolveRequest{
+		Primary:           primary,
+		Fallbacks:         fallbacks,
+		WorkspaceRoot:     p.Root,
+		Trusted:           p.Options.Trusted,
+		AllowProjectLocal: true,
+		PythonPath:        p.Options.PythonPath,
+		ExtraPaths:        p.Options.ExtraPaths,
+		ToolOverrides:     p.Options.ToolOverrides,
+	})
+	if err != nil {
+		cancel()
+		return protocol.LSPOpenResult{}, err
+	}
+
+	chosen := p.Server
+	chosen.Command = resolvedTool.Path
+	chosen.Args = append([]string(nil), resolvedTool.Args...)
+	expanded, cacheDir, err := config.ExpandServerTemplates(p.Root, chosen, "")
 	if err != nil {
 		cancel()
 		return protocol.LSPOpenResult{}, err
@@ -694,7 +802,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 			return protocol.LSPOpenResult{}, fmt.Errorf("create remote LSP cache directory: %w", err)
 		}
 	}
-	p.Server = expanded
+	chosen = expanded
 	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
 		cancel()
@@ -705,8 +813,9 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		_ = st.Close()
 		return protocol.LSPOpenResult{}, context.Canceled
 	}
-	cmd := exec.CommandContext(lctx, p.Server.Command, p.Server.Args...)
+	cmd := exec.CommandContext(lctx, chosen.Command, chosen.Args...)
 	cmd.Dir = p.Root
+	cmd.Env = toolpath.ApplyEnv(os.Environ(), resolvedTool.EnvPATH, resolver.ClientEnv(), chosen.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -799,7 +908,14 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		c.mu.Unlock()
 	}()
 
-	return protocol.LSPOpenResult{ID: id}, nil
+	return protocol.LSPOpenResult{
+		ID:              id,
+		ResolvedPath:    resolvedTool.Path,
+		ResolvedSource:  resolvedTool.Source,
+		ResolvedDetail:  resolvedTool.SourceDetail,
+		ResolvedCommand: resolvedTool.Command,
+		UsedFallback:    resolvedTool.UsedFallback,
+	}, nil
 }
 
 func (c *clientSession) closeLSP(id uint64, streamID uint32) {

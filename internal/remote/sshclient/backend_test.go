@@ -31,6 +31,8 @@ import (
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -1053,5 +1055,86 @@ func TestRemoteLSPStderrOrderedChunksAndConnIsolation(t *testing.T) {
 	}
 	if gotOld := oldBuf.String(); gotOld != "stale-old-conn-chunk\nstale-old-conn-chunk-2\n" {
 		t.Fatalf("old connection TailBuffer unexpected: %q", gotOld)
+	}
+}
+
+func TestRemoteLayeredResolveToolAndManagedCatalogRPCs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "sb-tools-rpc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Token:        "tools-rpc-tok",
+		Version:      "0.5.6",
+		BuildID:      "0.5.6-tools-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.6-tools-test", workspace.Target{
+		IsRemote:    true,
+		Host:        "tools-box",
+		DisplayHost: "tools-box",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	extraDir := filepath.Join(dir, "extra-bin")
+	if err := os.MkdirAll(extraDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fallbackBin := filepath.Join(extraDir, "basedpyright-langserver")
+	if err := os.WriteFile(fallbackBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := rb.ResolveTool(ctx, toolpath.ResolveRequest{
+		Primary:    toolpath.Candidate{Command: "definitely-missing-pyright-xyz", Args: []string{"--stdio"}},
+		Fallbacks:  []toolpath.Candidate{{Command: "basedpyright-langserver", Args: []string{"--stdio"}}},
+		ExtraPaths: []string{extraDir},
+	})
+	if err != nil {
+		t.Fatalf("Remote ResolveTool failed: %v", err)
+	}
+	if res.Path != fallbackBin || !res.UsedFallback || res.Source != toolpath.SourceExtraPath {
+		t.Fatalf("unexpected remote resolution: %+v", res)
+	}
+
+	customRecipes := []toolmgr.Recipe{{
+		ID:       "custom-test-tool",
+		Name:     "Custom Test Tool",
+		Category: "tool",
+		Binaries: []string{"custom-test-bin"},
+		Strategies: []toolmgr.Strategy{
+			{Kind: toolmgr.StrategyNPMPrefix, Packages: []string{"custom-test-pkg"}},
+		},
+	}}
+	infos, err := rb.ListManagedTools(ctx, customRecipes)
+	if err != nil {
+		t.Fatalf("Remote ListManagedTools failed: %v", err)
+	}
+	if len(infos) != 1 || infos[0].Recipe.ID != "custom-test-tool" {
+		t.Fatalf("unexpected remote ListManagedTools result: %+v", infos)
+	}
+
+	if err := rb.RefreshToolEnv(ctx); err != nil {
+		t.Fatalf("Remote RefreshToolEnv failed: %v", err)
 	}
 }

@@ -63,9 +63,6 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 	if opts.SocketPath == "" {
 		return nil, errors.New("server socket path is required")
 	}
-	if !opts.SkipEnvProbe {
-		enrichLoginPATH()
-	}
 	if opts.Version == "" {
 		opts.Version = "dev"
 	}
@@ -103,11 +100,14 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 		_ = os.WriteFile(opts.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 	}
 
+	localBackend := workspace.NewLocalBackend()
+	configureServerTools(localBackend, opts.SkipEnvProbe)
+
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
 		opts:     opts,
 		token:    token,
-		local:    workspace.NewLocalBackend(),
+		local:    localBackend,
 		metrics:  sysmetrics.NewCollector(150 * time.Millisecond),
 		ln:       ln,
 		ctx:      ctx,

@@ -153,6 +153,7 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	ToolEnv       map[string]string
 }
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
@@ -317,6 +318,11 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
+	if !a.isRemote() && len(ev.ToolEnv) > 0 {
+		if r := a.workspace().ToolResolver(); r != nil && r.SetClientEnv(ev.ToolEnv) {
+			a.retryMissingLanguageServers()
+		}
+	}
 	a.checkFiles()
 	a.refreshGit()
 	a.refreshTerminalTheme()

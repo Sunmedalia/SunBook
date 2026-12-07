@@ -1,0 +1,223 @@
+package ui
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"sunbook/internal/config"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
+)
+
+func TestMissingLSPNotificationAndHotReloadExtraPathsRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission test")
+	}
+	a, _ := testApp(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("CONDA_PREFIX", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a.cfg.FilePath = cfgPath
+	a.configureWorkspaceTools()
+
+	pyFile := filepath.Join(a.root, "main.py")
+	if err := os.WriteFile(pyFile, []byte("x = 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(pyFile); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUpdates(t, a, func() bool {
+		return !a.starting["python"] && a.serverErrors["python"] != ""
+	})
+	if !a.serverMissing["python"] {
+		t.Fatalf("expected serverMissing[python]=true, got err=%q", a.serverErrors["python"])
+	}
+	if !strings.Contains(a.message, "Tools: Manage Language Servers & Tools") {
+		t.Fatalf("expected actionable missing-LSP notification, got %q", a.message)
+	}
+
+	// Place a stub basedpyright-langserver (fallback) into a custom extraPaths dir
+	// and hot-reload config.json; SunBook should clear serverMissing and attempt start.
+	extraDir := filepath.Join(t.TempDir(), "custom-bin")
+	if err := os.MkdirAll(extraDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(extraDir, "basedpyright-langserver")
+	// Exits immediately with non-zero so we can verify resolution hit (non-NotFound error).
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveExtraPaths(cfgPath, []string{extraDir}); err != nil {
+		t.Fatal(err)
+	}
+	if !a.reloadConfigFromDisk(true, false) {
+		t.Fatal("expected config reload to detect extraPaths change")
+	}
+	res, err := a.workspace().ResolveTool(context.Background(), toolpath.ResolveRequest{
+		Primary:           toolpath.Candidate{Command: "pyright-langserver", Args: []string{"--stdio"}},
+		Fallbacks:         []toolpath.Candidate{{Command: "basedpyright-langserver", Args: []string{"--stdio"}}},
+		WorkspaceRoot:     a.root,
+		Trusted:           true,
+		AllowProjectLocal: true,
+	})
+	if err != nil {
+		t.Fatalf("expected fallback resolution via extraPaths, got %v", err)
+	}
+	if res.Path != stub || !res.UsedFallback || res.Source != toolpath.SourceExtraPath {
+		t.Fatalf("unexpected resolution: %+v", res)
+	}
+}
+
+func TestProjectLocalRuffRespectsWorkspaceTrust(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission test")
+	}
+	a, _ := testApp(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("CONDA_PREFIX", "")
+
+	venvBin := filepath.Join(a.root, ".venv", "bin")
+	if err := os.MkdirAll(venvBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	ruffPath := filepath.Join(venvBin, "ruff")
+	if err := os.WriteFile(ruffPath, []byte("#!/bin/sh\necho 'formatted = 1'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only / untrusted workspace must NOT execute project-local .venv/bin/ruff.
+	a.readOnly = true
+	if _, err := a.workspace().FormatRuffWithOptions(context.Background(), a.root, filepath.Join(a.root, "a.py"), "a=1\n", a.currentToolExecOptions()); err == nil {
+		t.Fatal("expected FormatRuff to refuse .venv/bin/ruff in untrusted/read-only workspace")
+	}
+
+	// Trusted writable workspace resolves .venv/bin/ruff automatically.
+	a.readOnly = false
+	out, err := a.workspace().FormatRuffWithOptions(context.Background(), a.root, filepath.Join(a.root, "a.py"), "a=1\n", a.currentToolExecOptions())
+	if err != nil {
+		t.Fatalf("expected trusted FormatRuff to succeed: %v", err)
+	}
+	if strings.TrimSpace(out) != "formatted = 1" {
+		t.Fatalf("unexpected formatted output: %q", out)
+	}
+}
+
+func TestToolsManagerModalAndCatalogOptionsPersistence(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a.cfg.FilePath = cfgPath
+	a.configureWorkspaceTools()
+
+	// Open Tools & Language Servers modal and wait for async probe completion.
+	a.openToolsManager()
+	waitUpdates(t, a, func() bool {
+		return a.modal != nil && len(a.modal.Items) >= 4
+	})
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Tools & Language Servers") {
+		t.Fatalf("expected Tools & Language Servers modal, got %+v", a.modal)
+	}
+
+	// Open Install Catalog & Probe Options modal and toggle built-in catalog + recipe.
+	a.openToolCatalogOptions()
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Install Catalog") {
+		t.Fatalf("expected Install Catalog modal, got %+v", a.modal)
+	}
+	// Toggle Built-in Install Catalog (item 0).
+	a.modal.Items[0].Action()
+	if !a.cfg.ToolCatalogDisableBuiltin {
+		t.Fatal("expected ToolCatalogDisableBuiltin to toggle true")
+	}
+	// Toggle back so built-in recipes appear, then disable one recipe ("clangd").
+	a.modal.Items[0].Action()
+	if a.cfg.ToolCatalogDisableBuiltin {
+		t.Fatal("expected ToolCatalogDisableBuiltin to toggle false")
+	}
+
+	toggledClangd := false
+	for _, it := range a.modal.Items {
+		if strings.Contains(it.Label, "Recipe: clangd") {
+			it.Action()
+			toggledClangd = true
+			break
+		}
+	}
+	if !toggledClangd {
+		t.Fatal("expected clangd recipe toggle in Install Catalog modal")
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config after catalog toggle failed: %v", err)
+	}
+	if rc, ok := reloaded.ToolRecipes["clangd"]; !ok || rc.Disabled == nil || !*rc.Disabled {
+		t.Fatalf("expected clangd disabled persisted in config.json, got %+v", reloaded.ToolRecipes)
+	}
+
+	// Verify custom recipe added via config.json loads cleanly into manager catalog.
+	reloaded.ToolRecipes["my-lsp"] = toolmgr.RecipeConfig{
+		Name:     "My Custom LSP",
+		Category: "lsp",
+		Binaries: []string{"my-lsp"},
+		Strategies: []toolmgr.Strategy{
+			{Kind: toolmgr.StrategyNPMPrefix, Packages: []string{"my-lsp"}},
+		},
+	}
+	if err := config.SaveToolRecipes(cfgPath, reloaded.ToolRecipes); err != nil {
+		t.Fatal(err)
+	}
+	if !a.reloadConfigFromDisk(true, false) {
+		t.Fatal("expected reloadConfigFromDisk to detect custom toolRecipes")
+	}
+	active, err := a.cfg.EffectiveToolRecipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCustom := false
+	for _, r := range active {
+		if r.ID == "my-lsp" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatal("expected custom recipe my-lsp in EffectiveToolRecipes")
+	}
+}
+
+func TestDaemonAttachToolEnvUpdatesResolver(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission test")
+	}
+	a, _ := testApp(t)
+	t.Setenv("PATH", t.TempDir())
+	clientDir := filepath.Join(t.TempDir(), "attached-env-bin")
+	if err := os.MkdirAll(clientDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(clientDir, "pyright-langserver")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate daemon attach receiving client ToolEnv.
+	r := a.workspace().ToolResolver()
+	if r == nil {
+		t.Fatal("expected non-nil local tool resolver")
+	}
+	if !r.SetClientEnv(map[string]string{"PATH": clientDir}) {
+		t.Fatal("expected SetClientEnv to detect change")
+	}
+	res, err := a.workspace().ResolveTool(context.Background(), toolpath.ResolveRequest{
+		Primary: toolpath.Candidate{Command: "pyright-langserver"},
+	})
+	if err != nil || res.Path != binPath || res.Source != toolpath.SourceEnvPATH {
+		t.Fatalf("expected attached client PATH to resolve pyright-langserver, got res=%+v err=%v", res, err)
+	}
+}

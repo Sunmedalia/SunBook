@@ -51,6 +51,7 @@ func (a *App) settings() {
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
+			{Label: "Tools & Language Servers…", Detail: a.toolsSettingsSummary(), Action: a.openToolsManager},
 			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
 			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
 		}})

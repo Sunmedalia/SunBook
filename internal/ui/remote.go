@@ -648,6 +648,7 @@ func (a *App) disconnectRemote() {
 			a.ensureRemote().lastLog = rb.Logs()
 		}
 		a.ws = workspace.NewLocalBackend()
+		a.configureWorkspaceTools()
 		if oldWS != nil {
 			_ = oldWS.Close()
 		}
@@ -790,15 +791,21 @@ func (a *App) recordRecentRemote(t workspace.Target, remotePath string) {
 
 func (a *App) showDoctor() {
 	ws := a.workspace()
+	opts := config.DoctorOptions{
+		WorkspaceRoot: a.root,
+		Trusted:       !a.readOnly && a.isFolderTrusted(a.root),
+		HostAlias:     ws.Target().Authority(),
+	}
 	if !ws.Target().IsRemote {
-		a.showText("Dependencies", config.Doctor(a.cfg))
+		opts.Resolver = ws.ToolResolver()
+		a.showText("Dependencies", config.DoctorWithOptions(a.cfg, opts))
 		return
 	}
 	a.notify("Checking remote dependencies…")
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
-		out, err := ws.Doctor(ctx, a.cfg)
+		out, err := ws.DoctorWithOptions(ctx, a.cfg, opts)
 		a.post(func() {
 			if err != nil {
 				a.showError(err)

@@ -15,6 +15,8 @@ import (
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 )
 
 // ConnState describes the live connection state of a workspace backend.
@@ -156,6 +158,15 @@ type Watcher interface {
 	Close() error
 }
 
+// ToolExecOptions supplies workspace trust and per-host tool overrides for
+// LSP servers and dev tools (such as ruff).
+type ToolExecOptions struct {
+	Trusted       bool              `json:"trusted,omitempty"`
+	PythonPath    string            `json:"pythonPath,omitempty"`
+	ExtraPaths    []string          `json:"extraPaths,omitempty"`
+	ToolOverrides map[string]string `json:"toolOverrides,omitempty"`
+}
+
 // Backend defines every host-side capability required by the SunBook UI.
 type Backend interface {
 	Target() Target
@@ -226,7 +237,9 @@ type Backend interface {
 
 	// Language Servers & Formatting
 	StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
+	StartLSPWithOptions(ctx context.Context, root string, server config.Server, opts ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
 	FormatRuff(ctx context.Context, root, filename, content string) (string, error)
+	FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts ToolExecOptions) (string, error)
 
 	// Integrated Terminal
 	StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error)
@@ -234,6 +247,16 @@ type Backend interface {
 
 	// Dependency & Environment Check
 	Doctor(ctx context.Context, cfg config.Config) (string, error)
+	DoctorWithOptions(ctx context.Context, cfg config.Config, opts config.DoctorOptions) (string, error)
+
+	// Layered Tool Resolution & Isolated Managed Tool Installer
+	ConfigureTools(cfg toolpath.ResolverConfig, toolsDir string)
+	ToolResolver() *toolpath.Resolver
+	ResolveTool(ctx context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error)
+	RefreshToolEnv(ctx context.Context) error
+	ListManagedTools(ctx context.Context, recipes []toolmgr.Recipe) ([]toolmgr.ToolInfo, error)
+	InstallManagedTool(ctx context.Context, recipeID string, recipes []toolmgr.Recipe, useGHProxy bool, onProgress func(toolmgr.ProgressEvent)) (toolmgr.InstalledMeta, error)
+	UninstallManagedTool(ctx context.Context, recipeID string) error
 
 	// Host System Metrics, Binary Probing & Optional Remote Network Proxy
 	SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error)

@@ -29,6 +29,7 @@ import (
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/updater"
 	"sunbook/internal/workspace"
 )
@@ -294,6 +295,8 @@ type App struct {
 	languageSeq                                           int
 	languageKeySeq                                        map[string]int
 	serverErrors                                          map[string]string
+	serverMissing                                         map[string]bool
+	toolProbeDisabled                                     bool
 	opened                                                map[*editor.Document]*lsp.Client
 	diagnostics                                           map[string]lsp.Diagnostics
 	diagnosticCache                                       map[*editor.Document]*diagnosticCache
@@ -512,7 +515,8 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, serverMissing: map[string]bool{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a.configureWorkspaceTools()
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -529,7 +533,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
-	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
+	a.plugins = plugin.NewManager(toolpath.WithResolver(ctx, a.workspace().ToolResolver()), a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
@@ -546,6 +550,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 func (a *App) workspace() workspace.Backend {
 	if a.ws == nil {
 		a.ws = workspace.NewLocalBackend()
+		a.ws.ConfigureTools(a.cfg.ToolResolverConfig("", a.toolProbeDisabled), a.cfg.ToolsDir())
 	}
 	return a.ws
 }
@@ -622,6 +627,11 @@ func (a *App) Run() error {
 	for _, d := range a.docs {
 		a.startLanguage(d)
 		a.scheduleHighlight(d)
+	}
+	if !a.toolProbeDisabled {
+		if r := a.workspace().ToolResolver(); r != nil {
+			r.StartBackgroundProbe()
+		}
 	}
 	a.initWorkspaceWatcher()
 	defer a.closeWorkspaceWatcher()

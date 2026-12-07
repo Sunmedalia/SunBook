@@ -16,9 +16,12 @@ type SSHRecentTarget struct {
 
 // SSHHostConfig holds per-host overrides keyed by SSH config alias or hostname.
 type SSHHostConfig struct {
-	Shell        string `json:"shell,omitempty"`
-	ServerBinary string `json:"serverBinary,omitempty"`
-	ForwardAgent bool   `json:"forwardAgent,omitempty"`
+	Shell        string            `json:"shell,omitempty"`
+	ServerBinary string            `json:"serverBinary,omitempty"`
+	ForwardAgent bool              `json:"forwardAgent,omitempty"`
+	ExtraPaths   []string          `json:"extraPaths,omitempty"`
+	Tools        map[string]string `json:"tools,omitempty"`
+	Servers      map[string]Server `json:"servers,omitempty"`
 }
 
 // SSHConfig configures Remote-SSH transport and remote SunBook server deployment.
@@ -32,6 +35,7 @@ type SSHConfig struct {
 	ConnectTimeoutSec    int                      `json:"connectTimeoutSec,omitempty"`
 	ServerIdleTimeoutSec int                      `json:"serverIdleTimeoutSec,omitempty"`
 	UseControlMaster     *bool                    `json:"useControlMaster,omitempty"`
+	ExtraPaths           []string                 `json:"extraPaths,omitempty"`
 	RecentTargets        []SSHRecentTarget        `json:"recentTargets,omitempty"`
 	Hosts                map[string]SSHHostConfig `json:"hosts,omitempty"`
 }

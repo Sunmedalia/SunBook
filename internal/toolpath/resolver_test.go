@@ -1,0 +1,278 @@
+package toolpath
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func makeExec(t *testing.T, dir, name string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSixTierPrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission bits test")
+	}
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	explicitDir := filepath.Join(tmp, "explicit")
+	projVenv := filepath.Join(ws, ".venv", "bin")
+	extraDir := filepath.Join(tmp, "extra")
+	envDir := filepath.Join(tmp, "env")
+	managedDir := filepath.Join(tmp, "managed")
+	probedDir := filepath.Join(tmp, "probed")
+
+	explicitBin := makeExec(t, explicitDir, "mytool")
+	projBin := makeExec(t, projVenv, "mytool")
+	extraBin := makeExec(t, extraDir, "mytool")
+	envBin := makeExec(t, envDir, "mytool")
+	managedBin := makeExec(t, managedDir, "mytool")
+	probedBin := makeExec(t, probedDir, "mytool")
+
+	t.Setenv("PATH", envDir)
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("CONDA_PREFIX", "")
+
+	newR := func() *Resolver {
+		return NewResolver(ResolverConfig{
+			ManagedBinDir:  managedDir,
+			ExtraPaths:     []string{extraDir},
+			ShellProbeMode: ShellProbeOff,
+			WellKnownProbeFunc: func(string, map[string]string, bool) []ProbedDir {
+				return []ProbedDir{{Dir: probedDir, Label: "nvm"}}
+			},
+		})
+	}
+
+	// Tier 1: Explicit path beats everything.
+	res, err := newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: explicitBin},
+		WorkspaceRoot:     ws,
+		Trusted:           true,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != explicitBin || res.Source != SourceExplicit {
+		t.Fatalf("Tier 1 failed: res=%+v err=%v", res, err)
+	}
+
+	// Tier 2: Project-local .venv/bin beats extraPaths/PATH/managed/probed when trusted.
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           true,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != projBin || res.Source != SourceProjectLocal {
+		t.Fatalf("Tier 2 failed: res=%+v err=%v", res, err)
+	}
+
+	// Security boundary: untrusted workspace must skip Tier 2 and fall through to Tier 3.
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           false,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != extraBin || res.Source != SourceExtraPath {
+		t.Fatalf("Untrusted workspace should skip Tier 2 to Tier 3: res=%+v err=%v", res, err)
+	}
+
+	// Security boundary: AllowProjectLocal=false skips Tier 2 even when trusted (e.g. git/rg).
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           true,
+		AllowProjectLocal: false,
+	})
+	if err != nil || res.Path != extraBin || res.Source != SourceExtraPath {
+		t.Fatalf("AllowProjectLocal=false should skip Tier 2: res=%+v err=%v", res, err)
+	}
+
+	// Tier 4: Without extraPaths hit, active $PATH beats managed & probed.
+	os.Remove(extraBin)
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           false,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != envBin || res.Source != SourceEnvPATH {
+		t.Fatalf("Tier 4 failed: res=%+v err=%v", res, err)
+	}
+
+	// Tier 5: Without $PATH hit, managed dir beats probed.
+	os.Remove(envBin)
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           false,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != managedBin || res.Source != SourceManaged {
+		t.Fatalf("Tier 5 failed: res=%+v err=%v", res, err)
+	}
+
+	// Tier 6: Without managed hit, probed dir rescues it and preserves label.
+	os.Remove(managedBin)
+	res, err = newR().Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "mytool"},
+		WorkspaceRoot:     ws,
+		Trusted:           false,
+		AllowProjectLocal: true,
+	})
+	if err != nil || res.Path != probedBin || res.Source != SourceProbed || res.SourceDetail != "nvm" {
+		t.Fatalf("Tier 6 failed: res=%+v err=%v", res, err)
+	}
+
+	// Child EnvPATH must include the resolved directory first so #!/usr/bin/env siblings resolve.
+	parts := filepath.SplitList(res.EnvPATH)
+	if len(parts) == 0 || parts[0] != probedDir {
+		t.Fatalf("expected EnvPATH to start with %s, got %q", probedDir, res.EnvPATH)
+	}
+
+	// Missing across all tiers returns NotFoundError matching ErrNotFound & exec.ErrNotFound.
+	os.Remove(probedBin)
+	_, err = newR().Resolve(ResolveRequest{
+		Primary: Candidate{Command: "mytool"},
+	})
+	var nf *NotFoundError
+	if !errors.As(err, &nf) || !errors.Is(err, ErrNotFound) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected NotFoundError, got %v", err)
+	}
+}
+
+func TestTierMajorFallbackOrdering(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission bits test")
+	}
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	projBin := filepath.Join(ws, ".venv", "bin")
+	envBin := filepath.Join(tmp, "env")
+
+	fbInProj := makeExec(t, projBin, "basedpyright-langserver")
+	makeExec(t, envBin, "pyright-langserver")
+
+	t.Setenv("PATH", envBin)
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("CONDA_PREFIX", "")
+
+	r := NewResolver(ResolverConfig{DisableSystemProbe: true})
+	res, err := r.Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "pyright-langserver", Args: []string{"--stdio"}},
+		Fallbacks:         []Candidate{{Command: "basedpyright-langserver", Args: []string{"--stdio"}}},
+		WorkspaceRoot:     ws,
+		Trusted:           true,
+		AllowProjectLocal: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Path != fbInProj || !res.UsedFallback || res.Source != SourceProjectLocal {
+		t.Fatalf("expected project-local fallback to win over global primary, got %+v", res)
+	}
+
+	// When both primary and fallback exist in the same tier, primary wins.
+	primaryInProj := makeExec(t, projBin, "pyright-langserver")
+	res, err = r.Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "pyright-langserver", Args: []string{"--stdio"}},
+		Fallbacks:         []Candidate{{Command: "basedpyright-langserver", Args: []string{"--stdio"}}},
+		WorkspaceRoot:     ws,
+		Trusted:           true,
+		AllowProjectLocal: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Path != primaryInProj || res.UsedFallback {
+		t.Fatalf("expected primary in same tier to win, got %+v", res)
+	}
+}
+
+func TestToolOverrideAndHomeExpansion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission bits test")
+	}
+	home := t.TempDir()
+	custom := makeExec(t, filepath.Join(home, "mybins"), "custom-ruff")
+	t.Setenv("PATH", t.TempDir())
+
+	r := NewResolver(ResolverConfig{
+		HomeDir:            home,
+		DisableSystemProbe: true,
+		ToolOverrides:      map[string]string{"ruff": "~/mybins/custom-ruff"},
+	})
+	res, err := r.Resolve(ResolveRequest{
+		ToolID:  "ruff",
+		Primary: Candidate{Command: "ruff"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Path != custom || res.Source != SourceExplicit {
+		t.Fatalf("expected custom ruff %s, got %+v", custom, res)
+	}
+}
+
+func TestClientEnvSnapshotUpdate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission bits test")
+	}
+	tmp := t.TempDir()
+	clientDir := filepath.Join(tmp, "client-bin")
+	clientTool := makeExec(t, clientDir, "pyright-langserver")
+	t.Setenv("PATH", t.TempDir())
+
+	r := NewResolver(ResolverConfig{DisableSystemProbe: true})
+	if _, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: "pyright-langserver"}}); err == nil {
+		t.Fatal("expected not found before SetClientEnv")
+	}
+	if !r.SetClientEnv(map[string]string{"PATH": clientDir}) {
+		t.Fatal("expected SetClientEnv to report change")
+	}
+	if r.SetClientEnv(map[string]string{"PATH": clientDir}) {
+		t.Fatal("expected identical SetClientEnv to report no change")
+	}
+	res, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: "pyright-langserver"}})
+	if err != nil || res.Path != clientTool || res.Source != SourceEnvPATH {
+		t.Fatalf("expected resolution from client env PATH, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestContextFallbackIsPATHOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission bits test")
+	}
+	t.Setenv("PATH", t.TempDir())
+	r := FromContext(context.Background())
+	if _, err := r.LookPath("definitely-not-a-real-binary-xyz"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestApplyEnvMergesPathAndOverrides(t *testing.T) {
+	base := []string{"HOME=/tmp/u", "PATH=/usr/bin", "KEEP=1"}
+	got := ApplyEnv(base, "/custom/bin:/usr/bin", map[string]string{"VIRTUAL_ENV": "/proj/.venv", "PATH": "/ignored"}, map[string]string{"FOO": "bar"})
+	m := map[string]string{}
+	for _, entry := range got {
+		k, v, _ := strings.Cut(entry, "=")
+		m[k] = v
+	}
+	if m["PATH"] != "/custom/bin:/usr/bin" || m["VIRTUAL_ENV"] != "/proj/.venv" || m["FOO"] != "bar" || m["KEEP"] != "1" {
+		t.Fatalf("unexpected merged env: %#v", m)
+	}
+}

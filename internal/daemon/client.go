@@ -34,6 +34,7 @@ func Attach(sockPath, targetDir, targetFile string, devTty tcell.Tty) (DetachPay
 		PixelWidth:      ws.PixelWidth,
 		PixelHeight:     ws.PixelHeight,
 		Env:             CollectClientEnv(),
+		ToolEnv:         CollectClientToolEnv(),
 	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := WriteJSONFrame(conn, FrameHello, hello); err != nil {

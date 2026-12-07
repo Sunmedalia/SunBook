@@ -29,7 +29,8 @@ func testApp(t testing.TB) (*App, vt.MockTerm) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	// Keep unit tests independent of the host terminal environment.
+	// Keep unit tests independent of the host terminal and toolchain environment.
+	a.setToolProbeDisabled(true)
 	a.iconCaps = terminal.IconCapabilities{
 		Terminal:      "Ghostty",
 		Reason:        "Ghostty built-in Nerd Font symbols",

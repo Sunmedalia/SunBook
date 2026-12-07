@@ -403,7 +403,7 @@ func Check(ctx context.Context, dir string) error {
 		}
 		return nil
 	}
-	p, err := startWorker(entry)
+	p, err := startWorkerWithContext(ctx, entry)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,8 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -27,6 +29,7 @@ const (
 	CodeUnauthorized     int64 = -32005
 	CodeProtocolMismatch int64 = -32006
 	CodePermission       int64 = -32007
+	CodeToolNotFound     int64 = -32008
 )
 
 // Method names on Stream 0 JSON-RPC 2.0.
@@ -105,9 +108,15 @@ const (
 	MethodPTYClose   = "pty.close"
 	MethodPTYInspect = "pty.inspect"
 
-	MethodSysMetrics   = "sys.metrics"
-	MethodHostLookPath = "host.lookPath"
-	MethodNetDial      = "net.dial"
+	MethodSysMetrics         = "sys.metrics"
+	MethodHostLookPath       = "host.lookPath"
+	MethodHostResolveTool    = "host.resolveTool"
+	MethodHostRefreshToolEnv = "host.refreshToolEnv"
+	MethodToolsList          = "tools.list"
+	MethodToolsInstall       = "tools.install"
+	MethodToolsUninstall     = "tools.uninstall"
+	NotifyToolsProgress      = "tools.progress"
+	MethodNetDial            = "net.dial"
 )
 
 // EncodeError maps Go sentinel errors to structured jsonrpc2.Error values.
@@ -131,6 +140,8 @@ func EncodeError(err error) *jsonrpc2.Error {
 		code = CodeConflict
 	case errors.Is(err, workspace.ErrFileReplaced):
 		code = CodeFileReplaced
+	case errors.Is(err, toolpath.ErrNotFound):
+		code = CodeToolNotFound
 	}
 	return &jsonrpc2.Error{Code: code, Message: err.Error()}
 }
@@ -157,6 +168,8 @@ func DecodeError(err error) error {
 		return editor.ErrConflict
 	case CodeFileReplaced:
 		return workspace.ErrFileReplaced
+	case CodeToolNotFound:
+		return &toolpath.NotFoundError{Primary: rpcErr.Message}
 	}
 	return errors.New(rpcErr.Message)
 }
@@ -395,13 +408,19 @@ type GitStashRefParams struct {
 
 // LSP & Format payloads
 type LSPOpenParams struct {
-	StreamID uint32        `json:"streamID"`
-	Root     string        `json:"root"`
-	Server   config.Server `json:"server"`
+	StreamID uint32                    `json:"streamID"`
+	Root     string                    `json:"root"`
+	Server   config.Server             `json:"server"`
+	Options  workspace.ToolExecOptions `json:"options,omitempty"`
 }
 
 type LSPOpenResult struct {
-	ID uint64 `json:"id"`
+	ID              uint64          `json:"id"`
+	ResolvedPath    string          `json:"resolvedPath,omitempty"`
+	ResolvedSource  toolpath.Source `json:"resolvedSource,omitempty"`
+	ResolvedDetail  string          `json:"resolvedDetail,omitempty"`
+	ResolvedCommand string          `json:"resolvedCommand,omitempty"`
+	UsedFallback    bool            `json:"usedFallback,omitempty"`
 }
 
 type LSPCloseParams struct {
@@ -415,9 +434,10 @@ type LSPStderrNotification struct {
 }
 
 type FormatRuffParams struct {
-	Root     string `json:"root"`
-	Filename string `json:"filename"`
-	Content  string `json:"content"`
+	Root     string                    `json:"root"`
+	Filename string                    `json:"filename"`
+	Content  string                    `json:"content"`
+	Options  workspace.ToolExecOptions `json:"options,omitempty"`
 }
 
 // PTY payloads
@@ -465,6 +485,47 @@ type LookPathResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+type ResolveToolParams struct {
+	Request toolpath.ResolveRequest `json:"request"`
+}
+
+type ResolveToolResult struct {
+	Found      bool                `json:"found"`
+	Resolution toolpath.Resolution `json:"resolution,omitempty"`
+	Error      string              `json:"error,omitempty"`
+	NotFound   bool                `json:"notFound,omitempty"`
+	Candidates []string            `json:"candidates,omitempty"`
+	Attempts   []toolpath.Attempt  `json:"attempts,omitempty"`
+}
+
+type ToolsListParams struct {
+	Recipes []toolmgr.Recipe `json:"recipes,omitempty"`
+}
+
+type ToolsListResult struct {
+	Tools []toolmgr.ToolInfo `json:"tools"`
+}
+
+type ToolsInstallParams struct {
+	InstallID  uint64           `json:"installID"`
+	RecipeID   string           `json:"recipeID"`
+	Recipes    []toolmgr.Recipe `json:"recipes,omitempty"`
+	UseGHProxy bool             `json:"useGHProxy,omitempty"`
+}
+
+type ToolsInstallResult struct {
+	Meta toolmgr.InstalledMeta `json:"meta"`
+}
+
+type ToolsUninstallParams struct {
+	RecipeID string `json:"recipeID"`
+}
+
+type ToolsProgressNotification struct {
+	InstallID uint64                `json:"installID"`
+	Event     toolmgr.ProgressEvent `json:"event"`
+}
+
 type NetDialParams struct {
 	StreamID uint32 `json:"streamID"`
 	Network  string `json:"network"`
@@ -473,5 +534,8 @@ type NetDialParams struct {
 
 // Doctor
 type DoctorParams struct {
-	Config config.Config `json:"config"`
+	Config    config.Config `json:"config"`
+	Root      string        `json:"root,omitempty"`
+	Trusted   bool          `json:"trusted,omitempty"`
+	HostAlias string        `json:"hostAlias,omitempty"`
 }

@@ -21,6 +21,7 @@ type AttachConnection struct {
 	RemoteTTY  *RemoteTty
 	TargetDir  string
 	TargetFile string
+	ToolEnv    map[string]string
 }
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
@@ -400,6 +401,7 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 		RemoteTTY:  rt,
 		TargetDir:  CanonicalPath(hello.TargetDir),
 		TargetFile: CanonicalPath(hello.TargetFile),
+		ToolEnv:    FilterToolEnv(hello.ToolEnv),
 	}
 	select {
 	case s.attachCh <- ac:

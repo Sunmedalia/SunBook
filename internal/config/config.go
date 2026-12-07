@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 )
 
 func ValidFileIconMode(mode string) bool {
@@ -57,13 +58,37 @@ func ResolveActivityIcons(mode string, caps terminal.IconCapabilities) string {
 	return "unicode"
 }
 
+// ServerCommand specifies an executable and argument list for an LSP fallback.
+type ServerCommand struct {
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+}
+
 type Server struct {
-	Command               string         `json:"command"`
-	Args                  []string       `json:"args"`
-	Settings              map[string]any `json:"settings,omitempty"`
-	InitializationOptions map[string]any `json:"initializationOptions,omitempty"`
-	InitTimeoutSec        int            `json:"initTimeoutSec,omitempty"`
-	CacheKey              string         `json:"cacheKey,omitempty"`
+	Command               string            `json:"command"`
+	Args                  []string          `json:"args"`
+	Fallbacks             []ServerCommand   `json:"fallbacks,omitempty"`
+	Env                   map[string]string `json:"env,omitempty"`
+	Disabled              bool              `json:"disabled,omitempty"`
+	Settings              map[string]any    `json:"settings,omitempty"`
+	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
+	InitTimeoutSec        int               `json:"initTimeoutSec,omitempty"`
+	CacheKey              string            `json:"cacheKey,omitempty"`
+}
+
+// ToCandidates converts s into primary and fallback toolpath.Candidate entries.
+func (s Server) ToCandidates() (toolpath.Candidate, []toolpath.Candidate) {
+	primary := toolpath.Candidate{Command: s.Command, Args: append([]string(nil), s.Args...)}
+	var fallbacks []toolpath.Candidate
+	for _, fb := range s.Fallbacks {
+		if strings.TrimSpace(fb.Command) != "" {
+			fallbacks = append(fallbacks, toolpath.Candidate{
+				Command: fb.Command,
+				Args:    append([]string(nil), fb.Args...),
+			})
+		}
+	}
+	return primary, fallbacks
 }
 
 // ExpandServerTemplates expands ${workspaceRoot} and ${cacheDir} placeholders
@@ -171,6 +196,13 @@ type Config struct {
 	ShellArgs                  []string                             `json:"shellArgs,omitempty"`
 	TerminalScrollback         int                                  `json:"terminalScrollback,omitempty"`
 	PythonPath                 string                               `json:"pythonPath"`
+	ExtraPaths                 []string                             `json:"extraPaths,omitempty"`
+	Tools                      map[string]string                    `json:"tools,omitempty"`
+	ToolsUseGHProxy            *bool                                `json:"toolsUseGHProxy,omitempty"`
+	ToolProbeShell             string                               `json:"toolProbeShell,omitempty"`  // "" | "login" | "interactive" | "off"
+	ToolDetectMason            *bool                                `json:"toolDetectMason,omitempty"` // default true
+	ToolCatalogDisableBuiltin  bool                                 `json:"toolCatalogDisableBuiltin,omitempty"`
+	ToolRecipes                map[string]toolmgr.RecipeConfig      `json:"toolRecipes,omitempty"`
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
@@ -183,7 +215,16 @@ func Default() Config {
 		sh = "/bin/sh"
 	}
 	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
-		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
+		"go": {Command: "gopls"},
+		"python": {
+			Command: "pyright-langserver",
+			Args:    []string{"--stdio"},
+			Fallbacks: []ServerCommand{
+				{Command: "basedpyright-langserver", Args: []string{"--stdio"}},
+				{Command: "pylsp"},
+			},
+		},
+		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}, SSH: defaultSSHConfig()}
 }
 func Path() string {
@@ -245,7 +286,23 @@ func Load(path string) (Config, error) {
 		if err = json.Unmarshal(raw, &server); err != nil {
 			return c, err
 		}
+		var rawFields map[string]json.RawMessage
+		if json.Unmarshal(raw, &rawFields) == nil {
+			hasCmd := hasJSONKeyFold(rawFields, "command")
+			hasFallbacks := hasJSONKeyFold(rawFields, "fallbacks")
+			if hasCmd && !hasFallbacks && server.Command != defaults[key].Command {
+				server.Fallbacks = nil
+			}
+		}
 		c.Servers[key] = server
+	}
+	if !ValidToolProbeShell(c.ToolProbeShell) {
+		return c, fmt.Errorf("toolProbeShell must be login, interactive, or off")
+	}
+	if len(c.ToolRecipes) > 0 {
+		if _, err = toolmgr.MergeRecipes(c.ToolRecipes, c.ToolCatalogDisableBuiltin, true); err != nil {
+			return c, err
+		}
 	}
 	if !ValidActivityIconMode(c.ActivityIcons) {
 		return c, fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
@@ -311,6 +368,182 @@ func (c Config) EffectiveUpdateUseGHProxy() bool {
 	return c.PluginUseGHProxy
 }
 
+// EffectiveToolsUseGHProxy returns toolsUseGHProxy when explicitly set,
+// otherwise inherits pluginUseGHProxy.
+func (c Config) EffectiveToolsUseGHProxy() bool {
+	if c.ToolsUseGHProxy != nil {
+		return *c.ToolsUseGHProxy
+	}
+	return c.PluginUseGHProxy
+}
+
+// ValidToolProbeShell reports whether mode is a supported Tier 6 shell probe mode.
+func ValidToolProbeShell(mode string) bool {
+	switch strings.TrimSpace(mode) {
+	case "", toolpath.ShellProbeLogin, toolpath.ShellProbeInteractive, toolpath.ShellProbeOff:
+		return true
+	}
+	return false
+}
+
+// EffectiveToolProbeShell returns the normalized Tier 6 shell probe mode.
+func (c Config) EffectiveToolProbeShell() string {
+	mode := strings.TrimSpace(c.ToolProbeShell)
+	if mode == "" {
+		return toolpath.ShellProbeLogin
+	}
+	return mode
+}
+
+// EffectiveToolDetectMason reports whether Neovim Mason's bin directory should
+// be included during Tier 6 toolchain probing (default true).
+func (c Config) EffectiveToolDetectMason() bool {
+	return c.ToolDetectMason == nil || *c.ToolDetectMason
+}
+
+// ToolsDir returns the local managed tools root directory next to config.json.
+func (c Config) ToolsDir() string {
+	cfgPath := c.FilePath
+	if cfgPath == "" {
+		cfgPath = Path()
+	}
+	return filepath.Join(filepath.Dir(cfgPath), "tools")
+}
+
+// ManagedBinDir returns the local managed tools bin directory (<ToolsDir>/bin).
+func (c Config) ManagedBinDir() string {
+	return filepath.Join(c.ToolsDir(), "bin")
+}
+
+// EffectiveToolRecipes returns the active (non-disabled) managed tool recipes
+// merged with user config overrides.
+func (c Config) EffectiveToolRecipes() ([]toolmgr.Recipe, error) {
+	return toolmgr.MergeRecipes(c.ToolRecipes, c.ToolCatalogDisableBuiltin, false)
+}
+
+// EffectiveAllToolRecipes returns all merged managed tool recipes including
+// disabled entries (for settings/catalog management UI).
+func (c Config) EffectiveAllToolRecipes() ([]toolmgr.Recipe, error) {
+	return toolmgr.MergeRecipes(c.ToolRecipes, c.ToolCatalogDisableBuiltin, true)
+}
+
+// EffectiveExtraPathsForHost returns ordered extraPaths for local (host == "")
+// or Remote-SSH (host != "") execution.
+func (c Config) EffectiveExtraPathsForHost(host string) []string {
+	var out []string
+	if host != "" {
+		if hc, ok := c.SSH.Hosts[host]; ok {
+			out = append(out, hc.ExtraPaths...)
+		}
+		out = append(out, c.SSH.ExtraPaths...)
+	}
+	out = append(out, c.ExtraPaths...)
+	return out
+}
+
+// EffectiveToolsForHost returns merged tool binary overrides for local or SSH host.
+func (c Config) EffectiveToolsForHost(host string) map[string]string {
+	var merged map[string]string
+	if len(c.Tools) > 0 {
+		merged = make(map[string]string, len(c.Tools))
+		for k, v := range c.Tools {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+	}
+	if host != "" {
+		if hc, ok := c.SSH.Hosts[host]; ok && len(hc.Tools) > 0 {
+			if merged == nil {
+				merged = make(map[string]string, len(hc.Tools))
+			}
+			for k, v := range hc.Tools {
+				if strings.TrimSpace(v) != "" {
+					merged[k] = v
+				}
+			}
+		}
+	}
+	return merged
+}
+
+// EffectiveServerForHost returns the built-in LSP server configuration for key,
+// merging per-SSH-host overrides when host is non-empty.
+func (c Config) EffectiveServerForHost(host, key string) Server {
+	base := c.Servers[key]
+	if host == "" {
+		return base
+	}
+	hc, ok := c.SSH.Hosts[host]
+	if !ok || len(hc.Servers) == 0 {
+		return base
+	}
+	ov, ok := hc.Servers[key]
+	if !ok {
+		return base
+	}
+	if ov.Disabled {
+		base.Disabled = true
+	}
+	if strings.TrimSpace(ov.Command) != "" {
+		if ov.Command != base.Command && len(ov.Fallbacks) == 0 {
+			base.Fallbacks = nil
+		}
+		base.Command = ov.Command
+	}
+	if ov.Args != nil {
+		base.Args = append([]string(nil), ov.Args...)
+	}
+	if len(ov.Fallbacks) > 0 {
+		base.Fallbacks = append([]ServerCommand(nil), ov.Fallbacks...)
+	}
+	if len(ov.Env) > 0 {
+		env := make(map[string]string, len(base.Env)+len(ov.Env))
+		for k, v := range base.Env {
+			env[k] = v
+		}
+		for k, v := range ov.Env {
+			env[k] = v
+		}
+		base.Env = env
+	}
+	if ov.InitTimeoutSec > 0 {
+		base.InitTimeoutSec = ov.InitTimeoutSec
+	}
+	if ov.CacheKey != "" {
+		base.CacheKey = ov.CacheKey
+	}
+	if len(ov.Settings) > 0 {
+		base.Settings = ov.Settings
+	}
+	if len(ov.InitializationOptions) > 0 {
+		base.InitializationOptions = ov.InitializationOptions
+	}
+	return base
+}
+
+// ToolResolverConfig builds a toolpath.ResolverConfig from c for the given host
+// (empty string for local workspaces).
+func (c Config) ToolResolverConfig(host string, disableSystemProbe bool) toolpath.ResolverConfig {
+	return toolpath.ResolverConfig{
+		ManagedBinDir:      c.ManagedBinDir(),
+		ExtraPaths:         c.EffectiveExtraPathsForHost(host),
+		ToolOverrides:      c.EffectiveToolsForHost(host),
+		ShellProbeMode:     c.EffectiveToolProbeShell(),
+		DetectMason:        c.EffectiveToolDetectMason(),
+		DisableSystemProbe: disableSystemProbe,
+	}
+}
+
+func hasJSONKeyFold(m map[string]json.RawMessage, target string) bool {
+	for k := range m {
+		if strings.EqualFold(k, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func BoolPtr(v bool) *bool { return &v }
 
 func Language(path string) (string, string) {
@@ -330,23 +563,106 @@ func Language(path string) (string, string) {
 	}
 	return "", ""
 }
+
+// DoctorOptions supplies workspace and resolver context to DoctorWithOptions.
+type DoctorOptions struct {
+	WorkspaceRoot string
+	Trusted       bool
+	HostAlias     string
+	Resolver      *toolpath.Resolver
+}
+
 func Doctor(c Config) string {
+	return DoctorWithOptions(c, DoctorOptions{})
+}
+
+func DoctorWithOptions(c Config, opts DoctorOptions) string {
+	r := opts.Resolver
+	if r == nil {
+		r = toolpath.NewResolver(c.ToolResolverConfig(opts.HostAlias, false))
+	}
 	out := "SunBook dependency check\n\n"
 	for _, key := range []string{"go", "python", "typescript"} {
-		s := c.Servers[key]
-		p, e := exec.LookPath(s.Command)
-		if e != nil {
-			p = "MISSING (editing remains available)"
+		s := c.EffectiveServerForHost(opts.HostAlias, key)
+		label := s.Command
+		if label == "" {
+			label = key + " LSP"
 		}
-		out += fmt.Sprintf("%-27s %s\n", s.Command, p)
-	}
-	for _, name := range []string{"git", "rg", "ruff", "ssh", c.Shell} {
-		p, e := exec.LookPath(name)
-		if e != nil {
-			p = "MISSING"
+		if s.Disabled || strings.TrimSpace(s.Command) == "" {
+			out += fmt.Sprintf("%-27s DISABLED (editing remains available)\n", label)
+			continue
 		}
-		out += fmt.Sprintf("%-27s %s\n", name, p)
+		primary, fallbacks := s.ToCandidates()
+		res, e := r.Resolve(toolpath.ResolveRequest{
+			Primary:           primary,
+			Fallbacks:         fallbacks,
+			WorkspaceRoot:     opts.WorkspaceRoot,
+			Trusted:           opts.Trusted,
+			AllowProjectLocal: true,
+			PythonPath:        c.PythonPath,
+		})
+		if e != nil {
+			out += fmt.Sprintf("%-27s MISSING (editing remains available)\n", label)
+		} else if res.UsedFallback {
+			out += fmt.Sprintf("%-27s %s %s (fallback: %s)\n", label, res.Path, res.Tag(), res.Command)
+		} else {
+			out += fmt.Sprintf("%-27s %s %s\n", label, res.Path, res.Tag())
+		}
 	}
+	for _, tool := range []struct {
+		id           string
+		name         string
+		projectLocal bool
+	}{
+		{"git", "git", false},
+		{"rg", "rg", false},
+		{"ruff", "ruff", true},
+		{"ssh", c.SSH.Binary, false},
+		{"", c.Shell, false},
+	} {
+		cmdName := strings.TrimSpace(tool.name)
+		if cmdName == "" {
+			continue
+		}
+		res, e := r.Resolve(toolpath.ResolveRequest{
+			ToolID:            tool.id,
+			Primary:           toolpath.Candidate{Command: cmdName},
+			WorkspaceRoot:     opts.WorkspaceRoot,
+			Trusted:           opts.Trusted,
+			AllowProjectLocal: tool.projectLocal,
+			PythonPath:        c.PythonPath,
+		})
+		if e != nil {
+			out += fmt.Sprintf("%-27s MISSING\n", cmdName)
+		} else {
+			out += fmt.Sprintf("%-27s %s %s\n", cmdName, res.Path, res.Tag())
+		}
+	}
+
+	summary := r.SearchSummary(opts.WorkspaceRoot, opts.Trusted, nil)
+	out += "\nTool resolution:\n"
+	out += fmt.Sprintf("  Managed bin:    %s\n", summary.ManagedBinDir)
+	if len(summary.ExtraPaths) > 0 {
+		out += fmt.Sprintf("  Extra paths:    %s\n", strings.Join(summary.ExtraPaths, string(os.PathListSeparator)))
+	} else {
+		out += "  Extra paths:    (none; configure extraPaths in config.json)\n"
+	}
+	if len(summary.ProjectDirs) > 0 {
+		dirs := make([]string, 0, len(summary.ProjectDirs))
+		for _, sd := range summary.ProjectDirs {
+			dirs = append(dirs, sd.Dir)
+		}
+		out += fmt.Sprintf("  Project env:    %s\n", strings.Join(dirs, string(os.PathListSeparator)))
+	}
+	if summary.ProbeDisabled {
+		out += "  Toolchain probe: disabled\n"
+	} else {
+		out += fmt.Sprintf("  Shell probe:    %s (probed %d dirs)\n", summary.ShellMode, len(summary.ProbedDirs))
+	}
+	if recipes, err := c.EffectiveToolRecipes(); err == nil {
+		out += fmt.Sprintf("  Install catalog: %d recipe(s) active (F1 -> Tools: Manage Language Servers & Tools)\n", len(recipes))
+	}
+
 	configPath := c.FilePath
 	if configPath == "" {
 		configPath = Path()
@@ -393,6 +709,6 @@ func Doctor(c Config) string {
 		mouseState = "off (native terminal select & copy)"
 	}
 	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
-	out += "\nLanguage servers are installed by the user. See README.md.\n"
+	out += "\nInstall missing tools via F1 -> Tools: Manage Language Servers & Tools, or add extraPaths in config.json.\n"
 	return out
 }

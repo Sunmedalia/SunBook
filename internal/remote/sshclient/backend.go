@@ -25,6 +25,8 @@ import (
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -83,6 +85,10 @@ type RemoteBackend struct {
 
 	lspStderrMu sync.Mutex
 	lspStderr   map[lspStderrKey]*lsp.TailBuffer
+
+	toolInstallSeq atomic.Uint64
+	toolProgressMu sync.Mutex
+	toolProgress   map[uint64]func(toolmgr.ProgressEvent)
 
 	proxyMu sync.Mutex
 	proxy   *remoteProxy
@@ -492,6 +498,16 @@ func (r *RemoteBackend) Handle(_ context.Context, conn *jsonrpc2.Conn, req *json
 		}
 	case protocol.NotifyLSPStderr:
 		r.handleLSPStderr(conn, req)
+	case protocol.NotifyToolsProgress:
+		var n protocol.ToolsProgressNotification
+		if json.Unmarshal(*req.Params, &n) == nil {
+			r.toolProgressMu.Lock()
+			cb := r.toolProgress[n.InstallID]
+			r.toolProgressMu.Unlock()
+			if cb != nil {
+				cb(n.Event)
+			}
+		}
 	}
 }
 
@@ -947,6 +963,10 @@ func (r *RemoteBackend) GitStashDrop(ctx context.Context, root, ref string) erro
 
 // LSP & Formatting RPCs
 func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return r.StartLSPWithOptions(ctx, root, server, workspace.ToolExecOptions{}, onDiagnostics, onMessage)
+}
+
+func (r *RemoteBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, opts workspace.ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -976,6 +996,7 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		StreamID: st.ID(),
 		Root:     root,
 		Server:   server,
+		Options:  opts,
 	}, &res); err != nil {
 		clearStderr()
 		_ = st.Close()
@@ -999,12 +1020,24 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		closeExtra()
 		return nil, err
 	}
+	if res.ResolvedPath != "" {
+		client.SetResolvedInfo(res.ResolvedPath, res.ResolvedSource, res.ResolvedDetail, res.ResolvedCommand, res.UsedFallback)
+	}
 	return client, nil
 }
 
 func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
+	return r.FormatRuffWithOptions(ctx, root, filename, content, workspace.ToolExecOptions{})
+}
+
+func (r *RemoteBackend) FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts workspace.ToolExecOptions) (string, error) {
 	var res protocol.StringResult
-	err := r.rpc(ctx, protocol.MethodFormatRuff, protocol.FormatRuffParams{Root: root, Filename: filename, Content: content}, &res)
+	err := r.rpc(ctx, protocol.MethodFormatRuff, protocol.FormatRuffParams{
+		Root:     root,
+		Filename: filename,
+		Content:  content,
+		Options:  opts,
+	}, &res)
 	return res.Value, err
 }
 
@@ -1083,16 +1116,135 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 }
 
 func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {
+	return r.DoctorWithOptions(ctx, cfg, config.DoctorOptions{HostAlias: r.Target().Authority()})
+}
+
+func (r *RemoteBackend) DoctorWithOptions(ctx context.Context, cfg config.Config, opts config.DoctorOptions) (string, error) {
 	var res protocol.StringResult
 	remoteCfg := cfg
 	remoteCfg.Shell = r.Target().Shell
-	if err := r.rpc(ctx, protocol.MethodDoctorCheck, protocol.DoctorParams{Config: remoteCfg}, &res); err != nil {
+	hostAlias := opts.HostAlias
+	if hostAlias == "" {
+		hostAlias = r.Target().Authority()
+	}
+	if err := r.rpc(ctx, protocol.MethodDoctorCheck, protocol.DoctorParams{
+		Config:    remoteCfg,
+		Root:      opts.WorkspaceRoot,
+		Trusted:   opts.Trusted,
+		HostAlias: hostAlias,
+	}, &res); err != nil {
 		return "", err
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "Remote SSH Target: %s (%s/%s)\n\n", r.Target().Authority(), r.Target().OS, r.Target().Arch)
 	out.WriteString(res.Value)
 	return out.String(), nil
+}
+
+func (r *RemoteBackend) ConfigureTools(_ toolpath.ResolverConfig, _ string) {}
+func (r *RemoteBackend) ToolResolver() *toolpath.Resolver                   { return nil }
+
+func (r *RemoteBackend) ResolveTool(ctx context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	var res protocol.ResolveToolResult
+	if err := r.rpc(ctx, protocol.MethodHostResolveTool, protocol.ResolveToolParams{Request: req}, &res); err != nil {
+		if errors.Is(err, workspace.ErrUnsupported) {
+			// Graceful fallback for older remote sunbook --server versions.
+			p, lookErr := r.LookPath(ctx, req.Primary.Command)
+			if lookErr != nil {
+				return toolpath.Resolution{}, &toolpath.NotFoundError{Primary: req.Primary.Command}
+			}
+			return toolpath.Resolution{
+				Command:      req.Primary.Command,
+				Args:         append([]string(nil), req.Primary.Args...),
+				Path:         p,
+				Source:       toolpath.SourceEnvPATH,
+				SourceDetail: "remote PATH",
+			}, nil
+		}
+		return toolpath.Resolution{}, err
+	}
+	if !res.Found {
+		if res.NotFound {
+			return toolpath.Resolution{}, &toolpath.NotFoundError{
+				Primary:    req.Primary.Command,
+				Candidates: res.Candidates,
+				Attempts:   res.Attempts,
+			}
+		}
+		if res.Error != "" {
+			return toolpath.Resolution{}, errors.New(res.Error)
+		}
+		return toolpath.Resolution{}, &toolpath.NotFoundError{Primary: req.Primary.Command}
+	}
+	return res.Resolution, nil
+}
+
+func (r *RemoteBackend) RefreshToolEnv(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	return r.rpc(ctx, protocol.MethodHostRefreshToolEnv, struct{}{}, nil)
+}
+
+func (r *RemoteBackend) ListManagedTools(ctx context.Context, recipes []toolmgr.Recipe) ([]toolmgr.ToolInfo, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	var res protocol.ToolsListResult
+	if err := r.rpc(ctx, protocol.MethodToolsList, protocol.ToolsListParams{Recipes: recipes}, &res); err != nil {
+		return nil, err
+	}
+	return res.Tools, nil
+}
+
+func (r *RemoteBackend) InstallManagedTool(ctx context.Context, recipeID string, recipes []toolmgr.Recipe, useGHProxy bool, onProgress func(toolmgr.ProgressEvent)) (toolmgr.InstalledMeta, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+	}
+	installID := r.toolInstallSeq.Add(1)
+	if onProgress != nil {
+		r.toolProgressMu.Lock()
+		if r.toolProgress == nil {
+			r.toolProgress = make(map[uint64]func(toolmgr.ProgressEvent))
+		}
+		r.toolProgress[installID] = onProgress
+		r.toolProgressMu.Unlock()
+		defer func() {
+			r.toolProgressMu.Lock()
+			delete(r.toolProgress, installID)
+			r.toolProgressMu.Unlock()
+		}()
+	}
+	var res protocol.ToolsInstallResult
+	if err := r.rpc(ctx, protocol.MethodToolsInstall, protocol.ToolsInstallParams{
+		InstallID:  installID,
+		RecipeID:   recipeID,
+		Recipes:    recipes,
+		UseGHProxy: useGHProxy,
+	}, &res); err != nil {
+		return toolmgr.InstalledMeta{}, err
+	}
+	return res.Meta, nil
+}
+
+func (r *RemoteBackend) UninstallManagedTool(ctx context.Context, recipeID string) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	return r.rpc(ctx, protocol.MethodToolsUninstall, protocol.ToolsUninstallParams{RecipeID: recipeID}, nil)
 }
 
 func (r *RemoteBackend) SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
