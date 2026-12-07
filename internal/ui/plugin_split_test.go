@@ -50,7 +50,7 @@ func renderLivePreview(t *testing.T, a *App) {
 	a.draw()
 	waitPluginUI(t, a, func() bool {
 		a.draw()
-		return !p.Rendering && p.RenderBuffer == p.Outcome.doc.Buffer && p.RenderVersion == p.Outcome.doc.Buffer.Version
+		return !p.Rendering && p.RenderedBuffer == p.Outcome.doc.Buffer && p.RenderedVersion == p.Outcome.doc.Buffer.Version
 	})
 	a.draw()
 }
@@ -1015,12 +1015,12 @@ func TestMarkdownRendererEnhancedTypographyCodeHighlightAndCJKWrapping(t *testin
 		}
 	}
 
-	// Anchors must be strictly monotonic in SourceLine and non-decreasing in RenderLine.
+	// Anchors must be strictly monotonic in SourcePos and non-decreasing in RenderLine.
 	if len(doc.Anchors) < 5 {
 		t.Fatalf("expected multiple AST anchors, got %d", len(doc.Anchors))
 	}
 	for i := 1; i < len(doc.Anchors); i++ {
-		if doc.Anchors[i].SourceLine <= doc.Anchors[i-1].SourceLine || doc.Anchors[i].RenderLine < doc.Anchors[i-1].RenderLine {
+		if doc.Anchors[i].SourcePos <= doc.Anchors[i-1].SourcePos || doc.Anchors[i].RenderLine < doc.Anchors[i-1].RenderLine {
 			t.Fatalf("non-monotonic anchors at %d: %+v -> %+v", i, doc.Anchors[i-1], doc.Anchors[i])
 		}
 	}
@@ -1065,5 +1065,191 @@ func TestMarkdownRendererEnhancedTypographyCodeHighlightAndCJKWrapping(t *testin
 				t.Fatalf("terminal-default leaked background color at (%d,%d): %v", x, y, st.GetBackground())
 			}
 		}
+	}
+}
+
+func TestMarkdownPreviewSyncScrollOpenAlignsViewportWhenCursorAtTop(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&sb, "## Section %d\n\nBody paragraph for section %d.\n\n", i, i)
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "viewport.md")
+	d.Buffer = text.New(source)
+
+	// Scroll editor viewport to line 80 while keeping cursor at byte 0 (line 0).
+	a.view().Set(0, false)
+	a.view().Top = 80
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil {
+		t.Fatal("preview failed to open")
+	}
+	expectedTop := mapSourcePosToRender(p.Anchors, 80)
+	maxTop := max(0, len(p.Rendered)-max(1, p.Rect.H))
+	expectedTop = max(0, min(expectedTop, maxTop))
+	if p.Top == 0 || p.Top != expectedTop {
+		t.Fatalf("opening preview did not align to editor viewport when cursor was at top: got p.Top=%d want=%d (cursor head=%d)", p.Top, expectedTop, a.view().Head())
+	}
+
+	// Resizing the terminal while cursor is still off-screen at line 0 must keep viewport alignment.
+	mt.SetSize(vt.Coord{X: 100, Y: 28})
+	a.screen.Sync()
+	renderLivePreview(t, a)
+	expectedAfterResize := max(0, min(mapSourcePosToRender(p.Anchors, 80), max(0, len(p.Rendered)-max(1, p.Rect.H))))
+	if p.Top == 0 || p.Top != expectedAfterResize {
+		t.Fatalf("resize snapped preview to off-screen cursor: got p.Top=%d want=%d", p.Top, expectedAfterResize)
+	}
+
+	// Keyboard movement (Down -> reveal line 1) SHOULD follow the cursor back near the top.
+	a.focus = "editor"
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	if p.Top > 3 || p.Top >= expectedAfterResize {
+		t.Fatalf("keyboard cursor move did not follow cursor near top: got p.Top=%d (was %d)", p.Top, expectedAfterResize)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
+	if p.Top != 0 {
+		t.Fatalf("keyboard cursor move to line 0 did not follow cursor to top: got p.Top=%d", p.Top)
+	}
+}
+
+func TestMarkdownPreviewSyncScrollWordWrapIntraLineBidirectional(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 100, Y: 22})
+	a.screen.Sync()
+	a.cfg.WordWrap = "on"
+
+	var para strings.Builder
+	for i := 1; i <= 240; i++ {
+		fmt.Fprintf(&para, "segment%03d ", i)
+	}
+	source := strings.TrimSpace(para.String())
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "single_long_line.md")
+	d.Buffer = text.New(source)
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil {
+		t.Fatal("preview failed to open")
+	}
+	subCount := a.editorLineSubRowCount(a.view(), 0)
+	maxRenderTop := max(0, len(p.Rendered)-max(1, p.Rect.H))
+	if subCount < 40 || maxRenderTop < 30 {
+		t.Fatalf("expected long wrapped single line, got subCount=%d maxRenderTop=%d", subCount, maxRenderTop)
+	}
+
+	// Scroll left editor down 7 visual rows on the single wrapped paragraph:
+	// right preview must move proportionally rather than jumping to the bottom.
+	cfg := a.displayConfigForPane(a.activeEditorPane(), a.view())
+	a.view().Top, a.view().TopSubRow = editor.ScrollByDisplayRows(d.Buffer, a.view().Top, a.view().TopSubRow, 7, cfg)
+	a.syncMarkdownPreviewFromEditor(p, false)
+	a.draw()
+	if a.view().Top != 0 || a.view().TopSubRow != 7 {
+		t.Fatalf("expected editor at (0,7), got (%d,%d)", a.view().Top, a.view().TopSubRow)
+	}
+	if p.Top <= 0 || p.Top >= maxRenderTop/2 {
+		t.Fatalf("scrolling 7 wrapped visual rows jumped preview out of proportional range: p.Top=%d maxRenderTop=%d", p.Top, maxRenderTop)
+	}
+	midPreviewTop := p.Top
+
+	// Also verify left mouse wheel advances smoothly without jumping to bottom.
+	a.mouse(tcell.NewEventMouse(p.SourceRect.X+2, p.SourceRect.Y+2, tcell.WheelDown, 0))
+	a.draw()
+	if a.view().Top != 0 || a.view().TopSubRow <= 7 || p.Top <= midPreviewTop || p.Top >= maxRenderTop {
+		t.Fatalf("left wheel on wrapped line failed proportional sync: editor=(%d,%d) p.Top=%d prev=%d max=%d",
+			a.view().Top, a.view().TopSubRow, p.Top, midPreviewTop, maxRenderTop)
+	}
+	afterWheelSub := a.view().TopSubRow
+	afterWheelPreview := p.Top
+
+	// Pressing PgDn on right preview must advance left TopSubRow rather than resetting to 0.
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	if p.Top <= afterWheelPreview {
+		t.Fatalf("right PgDn did not scroll preview: before=%d after=%d", afterWheelPreview, p.Top)
+	}
+	if a.view().Top != 0 || a.view().TopSubRow <= afterWheelSub {
+		t.Fatalf("right PgDn reset or failed to advance wrapped TopSubRow: got (%d,%d) want sub>%d", a.view().Top, a.view().TopSubRow, afterWheelSub)
+	}
+	afterPgDnSub := a.view().TopSubRow
+
+	// Pressing PgUp on right preview smoothly restores an earlier TopSubRow.
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgUp, "", 0), "pageup")
+	if a.view().Top != 0 || a.view().TopSubRow >= afterPgDnSub || a.view().TopSubRow == 0 {
+		t.Fatalf("right PgUp did not scroll wrapped TopSubRow smoothly upward: before=%d after=%d", afterPgDnSub, a.view().TopSubRow)
+	}
+}
+
+func TestMarkdownPreviewSyncScrollPausesReverseSyncOnStaleRender(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	for i := 1; i <= 250; i++ {
+		fmt.Fprintf(&sb, "## Heading %d\n\nParagraph %d body text.\n\n", i, i)
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "large.md")
+	d.Buffer = text.New(source)
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil {
+		t.Fatal("preview failed to open")
+	}
+
+	// Simulate inserting lines at the top of the document while the editor viewport
+	// is at line 650 and the preview has not re-rendered the new version yet.
+	prefix := strings.Repeat("Inserted line at top\n", 40)
+	d.Buffer.Apply([]text.Edit{{Start: 0, End: 0, Text: prefix}}, nil, nil)
+	a.changed(d) // schedules 100ms debounce so p.RenderedVersion != d.Buffer.Version
+	a.view().Top = 650
+	a.view().TopSubRow = 0
+
+	// Pressing PgDn on the stale preview must NOT jump the editor away from line 650.
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	if a.view().Top != 650 {
+		t.Fatalf("reverse sync used stale anchors during debounce: editor jumped from 650 to %d", a.view().Top)
+	}
+
+	// Also verify reverse sync stays paused while a re-render is actively in-flight.
+	p.Rendering = true
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	if a.view().Top != 650 {
+		t.Fatalf("reverse sync ran while render was in-flight: editor jumped from 650 to %d", a.view().Top)
+	}
+	p.Rendering = false
+
+	// Once the fresh render completes for the updated buffer, reverse sync resumes normally.
+	renderLivePreview(t, a)
+	if a.view().Top != 650 {
+		t.Fatalf("completing render after right scroll unexpectedly moved editor: got %d", a.view().Top)
+	}
+	beforeTop := a.view().Top
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	if a.view().Top == beforeTop {
+		t.Fatalf("reverse sync did not resume after fresh anchors settled: p.Top=%d v.Top=%d", p.Top, a.view().Top)
 	}
 }

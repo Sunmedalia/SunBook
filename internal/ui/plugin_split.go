@@ -1,13 +1,21 @@
 package ui
 
 import (
+	"math"
 	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
+)
+
+const (
+	previewSyncNone     = ""
+	previewSyncViewport = "viewport"
+	previewSyncCursor   = "cursor"
 )
 
 // A preview belongs to the original document, independently of editor groups
@@ -24,6 +32,8 @@ type pluginSplitPreview struct {
 	RenderWidth, RenderVersion int
 	RenderThemeSeq             int
 	RenderBuffer               *text.Buffer
+	RenderedBuffer             *text.Buffer
+	RenderedVersion            int
 	Rendered                   []markdownLine
 	RenderedRoles              []markdownRole
 	Anchors                    []markdownAnchor
@@ -32,6 +42,7 @@ type pluginSplitPreview struct {
 	ApplyWhenReady             bool
 	SyncPending                string
 	LastCursorRow              int
+	LastCursorSubRow           int
 }
 
 func pluginEditedText(source string, edits []text.Edit) string {
@@ -49,7 +60,7 @@ func pluginEditedText(source string, edits []text.Edit) string {
 func (a *App) openPluginSplit(out *pluginOutcome) {
 	p := a.markdownPreview
 	if p == nil || p.Outcome.doc != out.doc {
-		p = &pluginSplitPreview{Reading: true, RenderWidth: -1, RenderThemeSeq: -1, LastCursorRow: -1}
+		p = &pluginSplitPreview{Reading: true, RenderWidth: -1, RenderThemeSeq: -1, LastCursorRow: -1, LastCursorSubRow: -1}
 		a.markdownPreview = p
 	}
 	p.Outcome = out
@@ -57,15 +68,17 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 	if out.result.Preview.Mode == "static" {
 		p.StaticBuffer = text.New(out.result.Preview.Text)
 		p.RenderWidth = -1
+		p.RenderedBuffer = nil
+		p.RenderedVersion = 0
 		p.Top, p.Left = 0, 0
-		p.SyncPending = ""
+		p.SyncPending = previewSyncNone
 	} else if a.markdownPreviewSyncScrollEnabled() {
 		if v := a.view(); v != nil && v.Doc == out.doc && v.Doc.Buffer != nil {
-			p.LastCursorRow, _ = v.Doc.Buffer.Position(v.Head())
+			p.LastCursorRow, p.LastCursorSubRow = a.editorCursorDisplayPos(v)
 		}
 		if p.Reading {
-			p.SyncPending = "toPreview"
-			if len(p.Rendered) > 0 && p.RenderBuffer == out.doc.Buffer && p.RenderVersion == out.doc.Buffer.Version {
+			p.SyncPending = previewSyncViewport
+			if p.anchorsFresh(out.doc.Buffer) {
 				a.syncMarkdownPreviewFromEditor(p, false)
 			}
 		} else {
@@ -274,7 +287,7 @@ func (a *App) togglePluginSplitMode() {
 		p.Top, p.Left = 0, 0
 		if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
 			if p.Reading {
-				p.SyncPending = "toPreview"
+				p.SyncPending = previewSyncViewport
 				a.syncMarkdownPreviewFromEditor(p, false)
 			} else {
 				a.syncMarkdownPreviewFromEditor(p, false)
@@ -295,7 +308,7 @@ func (a *App) toggleMarkdownPreviewSyncScroll() {
 	if !next {
 		state = "off"
 		if p := a.pluginPreview(); p != nil {
-			p.SyncPending = ""
+			p.SyncPending = previewSyncNone
 		}
 	} else if p := a.pluginPreview(); p != nil && p.StaticBuffer == nil {
 		a.syncMarkdownPreviewFromEditor(p, false)
@@ -307,6 +320,55 @@ func (a *App) toggleMarkdownPreviewSyncScroll() {
 		}
 	}
 	a.notify("Markdown preview sync scroll: " + state)
+}
+
+func (a *App) editorLineWrapSegments(v *editor.View, row int) []editor.WrapSegment {
+	if a.cfg.WordWrap != "on" || v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return nil
+	}
+	b := v.Doc.Buffer
+	if row < 0 || row >= b.LineCount() {
+		return nil
+	}
+	cfg := a.displayConfigForPane(a.activeEditorPane(), v)
+	if !cfg.Wrap || cfg.WrapWidth <= 0 {
+		return nil
+	}
+	return editor.WrapLineWithInlays(b.Line(row), cfg.InlaysAt(row), cfg.WrapWidth, a.docTabSize(v.Doc))
+}
+
+func (a *App) editorLineSubRowCount(v *editor.View, row int) int {
+	return max(1, len(a.editorLineWrapSegments(v, row)))
+}
+
+func (a *App) editorCursorDisplayPos(v *editor.View) (int, int) {
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return 0, 0
+	}
+	row, col := v.Doc.Buffer.Position(v.Head())
+	segs := a.editorLineWrapSegments(v, row)
+	if len(segs) <= 1 {
+		return row, 0
+	}
+	for i, seg := range segs {
+		isLast := i == len(segs)-1
+		if col >= seg.StartByte && (col < seg.EndByte || (isLast && col <= seg.EndByte)) {
+			return row, i
+		}
+	}
+	return row, len(segs) - 1
+}
+
+func (a *App) editorCursorSourcePos(v *editor.View) (int, int, float64) {
+	row, sub := a.editorCursorDisplayPos(v)
+	subCount := a.editorLineSubRowCount(v, row)
+	return row, sub, float64(row) + float64(sub)/float64(subCount)
+}
+
+func (p *pluginSplitPreview) anchorsFresh(b *text.Buffer) bool {
+	return p != nil && b != nil && !p.Rendering &&
+		p.RenderedBuffer == b && p.RenderedVersion == b.Version &&
+		len(p.Rendered) > 0 && len(p.Anchors) > 0
 }
 
 func (a *App) syncMarkdownPreviewFromEditor(p *pluginSplitPreview, followCursor bool) {
@@ -328,30 +390,33 @@ func (a *App) syncMarkdownPreviewFromEditor(p *pluginSplitPreview, followCursor 
 		} else {
 			p.Left = 0
 		}
-		p.SyncPending = ""
+		p.SyncPending = previewSyncNone
 		return
 	}
-	if p.Rendering || p.RenderBuffer != b || p.RenderVersion != b.Version || len(p.Rendered) == 0 {
-		p.SyncPending = "toPreview"
+	if !p.anchorsFresh(b) {
+		if followCursor {
+			p.SyncPending = previewSyncCursor
+		} else {
+			p.SyncPending = previewSyncViewport
+		}
 		return
 	}
 	maxTop := max(0, len(p.Rendered)-viewH)
+	subCount := a.editorLineSubRowCount(v, v.Top)
+	topSub := max(0, min(v.TopSubRow, subCount-1))
 	var target int
-	if v.Top <= 0 && v.TopSubRow == 0 {
+	if v.Top <= 0 && topSub == 0 {
 		target = 0
-	} else if lineCount > 1 && v.Top >= lineCount-1 {
+	} else if lineCount > 0 && v.Top >= lineCount-1 && topSub >= subCount-1 {
 		target = maxTop
 	} else {
-		srcPos := float64(v.Top)
-		if a.cfg.WordWrap == "on" && v.TopSubRow > 0 {
-			srcPos += min(0.95, float64(v.TopSubRow)*0.25)
-		}
-		target = mapSourceLineToRender(p.Anchors, srcPos)
+		srcPos := float64(v.Top) + float64(topSub)/float64(subCount)
+		target = mapSourcePosToRender(p.Anchors, srcPos)
 	}
 	if followCursor {
-		cursorRow, _ := b.Position(v.Head())
-		p.LastCursorRow = cursorRow
-		cursorRender := mapSourceLineToRender(p.Anchors, float64(cursorRow))
+		cursorRow, cursorSub, cursorPos := a.editorCursorSourcePos(v)
+		p.LastCursorRow, p.LastCursorSubRow = cursorRow, cursorSub
+		cursorRender := mapSourcePosToRender(p.Anchors, cursorPos)
 		if cursorRender < target {
 			target = cursorRender
 		} else if cursorRender >= target+viewH {
@@ -359,7 +424,7 @@ func (a *App) syncMarkdownPreviewFromEditor(p *pluginSplitPreview, followCursor 
 		}
 	}
 	p.Top = max(0, min(target, maxTop))
-	p.SyncPending = ""
+	p.SyncPending = previewSyncNone
 }
 
 func (a *App) syncMarkdownPreviewCursor(p *pluginSplitPreview) {
@@ -371,11 +436,11 @@ func (a *App) syncMarkdownPreviewCursor(p *pluginSplitPreview) {
 		return
 	}
 	b := v.Doc.Buffer
-	cursorRow, _ := b.Position(v.Head())
-	if cursorRow == p.LastCursorRow {
+	cursorRow, cursorSub, cursorPos := a.editorCursorSourcePos(v)
+	if cursorRow == p.LastCursorRow && cursorSub == p.LastCursorSubRow {
 		return
 	}
-	p.LastCursorRow = cursorRow
+	p.LastCursorRow, p.LastCursorSubRow = cursorRow, cursorSub
 	viewH := max(1, p.Rect.H)
 	if !p.Reading {
 		maxTop := max(0, b.LineCount()-viewH)
@@ -386,11 +451,12 @@ func (a *App) syncMarkdownPreviewCursor(p *pluginSplitPreview) {
 		}
 		return
 	}
-	if p.Rendering || p.RenderBuffer != b || p.RenderVersion != b.Version || len(p.Rendered) == 0 {
+	if !p.anchorsFresh(b) {
+		p.SyncPending = previewSyncCursor
 		return
 	}
 	maxTop := max(0, len(p.Rendered)-viewH)
-	cursorRender := mapSourceLineToRender(p.Anchors, float64(cursorRow))
+	cursorRender := mapSourcePosToRender(p.Anchors, cursorPos)
 	if cursorRender < p.Top {
 		p.Top = max(0, min(cursorRender, maxTop))
 	} else if cursorRender >= p.Top+viewH {
@@ -411,7 +477,7 @@ func (a *App) syncEditorFromMarkdownPreview(p *pluginSplitPreview) {
 	if lineCount <= 0 {
 		return
 	}
-	p.SyncPending = ""
+	p.SyncPending = previewSyncNone
 	if !p.Reading {
 		v.Folds.Sync(b)
 		target := max(0, min(p.Top, lineCount-1))
@@ -422,26 +488,56 @@ func (a *App) syncEditorFromMarkdownPreview(p *pluginSplitPreview) {
 		}
 		return
 	}
-	if len(p.Rendered) == 0 {
+	// Pause reverse sync while a re-render is pending or in-flight so stale
+	// anchors from an older buffer snapshot never jump the updated editor view.
+	if !p.anchorsFresh(b) {
 		return
 	}
 	viewH := max(1, p.Rect.H)
 	maxRenderTop := max(0, len(p.Rendered)-viewH)
-	var target int
+	var srcPos float64
+	atBottom := maxRenderTop > 0 && p.Top >= maxRenderTop
 	if p.Top <= 0 {
-		target = 0
-	} else if maxRenderTop > 0 && p.Top >= maxRenderTop {
-		mapped := mapRenderLineToSource(p.Anchors, p.Top)
-		srcH := max(1, p.SourceRect.H)
-		bottomTop := max(0, lineCount-srcH)
-		target = max(mapped, bottomTop)
+		srcPos = 0
 	} else {
-		target = mapRenderLineToSource(p.Anchors, p.Top)
+		srcPos = mapRenderLineToSourcePos(p.Anchors, p.Top)
+		if atBottom {
+			srcH := max(1, p.SourceRect.H)
+			bottomTop := max(0, lineCount-srcH)
+			if srcPos < float64(bottomTop) {
+				srcPos = float64(bottomTop)
+			}
+		}
 	}
 	v.Folds.Sync(b)
-	target = max(0, min(target, lineCount-1))
-	v.Top = v.Folds.NextVisibleLine(target, lineCount)
-	v.TopSubRow = 0
+	if srcPos <= 0 {
+		v.Top = v.Folds.NextVisibleLine(0, lineCount)
+		v.TopSubRow = 0
+		return
+	}
+	if srcPos >= float64(lineCount) {
+		lastLine := v.Folds.PrevVisibleLine(lineCount - 1)
+		v.Top = lastLine
+		v.TopSubRow = max(0, a.editorLineSubRowCount(v, lastLine)-1)
+		return
+	}
+	rawLine := max(0, min(int(math.Floor(srcPos)), lineCount-1))
+	frac := srcPos - float64(rawLine)
+	targetLine := v.Folds.NextVisibleLine(rawLine, lineCount)
+	v.Top = targetLine
+	if a.cfg.WordWrap == "on" && targetLine == rawLine {
+		subCount := a.editorLineSubRowCount(v, targetLine)
+		subRow := int(math.Round(frac * float64(subCount)))
+		if atBottom && targetLine == lineCount-1 {
+			srcH := max(1, p.SourceRect.H)
+			if bottomSub := subCount - srcH; bottomSub > subRow {
+				subRow = bottomSub
+			}
+		}
+		v.TopSubRow = max(0, min(subRow, subCount-1))
+	} else {
+		v.TopSubRow = 0
+	}
 }
 
 func (a *App) copyPluginSplit() {
@@ -495,11 +591,16 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 		return
 	}
 	p.Due = zeroTime
+	if p.RenderWidth >= 0 && p.RenderWidth != width && p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() && p.SyncPending == previewSyncNone && a.focus == "editor" {
+		p.SyncPending = previewSyncViewport
+	}
 	p.RenderWidth, p.RenderBuffer, p.RenderVersion, p.RenderThemeSeq = width, b, b.Version, a.themeSeq
 	if b.Len() > 1<<20 {
 		p.Rendered = []markdownLine{{{Text: "Preview limit: 1 MiB", Role: mdMuted}}}
 		p.RenderedRoles = []markdownRole{0}
 		p.Anchors = nil
+		p.RenderedBuffer = nil
+		p.RenderedVersion = 0
 		return
 	}
 	version, source, themeSeq := b.Version, b.String(), a.themeSeq
@@ -524,10 +625,13 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 				p.Rendered = doc.Lines
 				p.RenderedRoles = doc.LineRoles
 				p.Anchors = doc.Anchors
+				p.RenderedBuffer = b
+				p.RenderedVersion = version
 				if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
-					if p.SyncPending == "toPreview" {
-						a.syncMarkdownPreviewFromEditor(p, a.focus == "editor")
-					} else if a.focus == "editor" {
+					switch p.SyncPending {
+					case previewSyncViewport:
+						a.syncMarkdownPreviewFromEditor(p, false)
+					case previewSyncCursor:
 						a.syncMarkdownPreviewFromEditor(p, true)
 					}
 				}

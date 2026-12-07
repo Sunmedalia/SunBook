@@ -69,8 +69,8 @@ type markdownRun struct {
 type markdownLine []markdownRun
 
 type markdownAnchor struct {
-	SourceLine int // 0-based line in original source document
-	RenderLine int // 0-based line in rendered output
+	SourcePos  float64 // continuous 0-based source position; line L spans [L, L+1)
+	RenderLine int     // 0-based line in rendered output
 }
 
 type markdownRenderOptions struct {
@@ -1057,6 +1057,12 @@ func wrapMarkdown(lines []markdownLine, width int) []markdownLine {
 	return wrapMarkdownDocument(logical, max(1, width), 1).Lines
 }
 
+type rawMarkdownAnchor struct {
+	pos        float64
+	renderLine int
+	isEnd      bool
+}
+
 func wrapMarkdownDocument(lines []markdownLogicalLine, width, totalSrcLines int) markdownDocument {
 	type glyph struct {
 		text  string
@@ -1067,7 +1073,7 @@ func wrapMarkdownDocument(lines []markdownLogicalLine, width, totalSrcLines int)
 	width = max(1, width)
 	var outLines []markdownLine
 	var outRoles []markdownRole
-	var rawAnchors []markdownAnchor
+	var rawAnchors []rawMarkdownAnchor
 
 	for _, ll := range lines {
 		firstVis := len(outLines)
@@ -1075,7 +1081,7 @@ func wrapMarkdownDocument(lines []markdownLogicalLine, width, totalSrcLines int)
 			outLines = append(outLines, clipMarkdownLine(ll.Runs, width))
 			outRoles = append(outRoles, ll.LineRole)
 			if ll.SourceStart >= 0 {
-				rawAnchors = append(rawAnchors, markdownAnchor{SourceLine: ll.SourceStart, RenderLine: firstVis})
+				rawAnchors = append(rawAnchors, rawMarkdownAnchor{pos: float64(ll.SourceStart), renderLine: firstVis})
 			}
 			continue
 		}
@@ -1199,9 +1205,13 @@ func wrapMarkdownDocument(lines []markdownLogicalLine, width, totalSrcLines int)
 		outRoles = append(outRoles, ll.LineRole)
 		lastVis := len(outLines) - 1
 		if ll.SourceStart >= 0 {
-			rawAnchors = append(rawAnchors, markdownAnchor{SourceLine: ll.SourceStart, RenderLine: firstVis})
-			if ll.SourceEnd > ll.SourceStart && lastVis > firstVis {
-				rawAnchors = append(rawAnchors, markdownAnchor{SourceLine: ll.SourceEnd, RenderLine: lastVis})
+			rawAnchors = append(rawAnchors, rawMarkdownAnchor{pos: float64(ll.SourceStart), renderLine: firstVis})
+			if ll.SourceEnd > ll.SourceStart || lastVis > firstVis {
+				rawAnchors = append(rawAnchors, rawMarkdownAnchor{
+					pos:        float64(ll.SourceEnd + 1),
+					renderLine: lastVis + 1,
+					isEnd:      true,
+				})
 			}
 		}
 	}
@@ -1214,83 +1224,98 @@ func wrapMarkdownDocument(lines []markdownLogicalLine, width, totalSrcLines int)
 	}
 }
 
-func normalizeMarkdownAnchors(raw []markdownAnchor, totalSrcLines, totalRenderLines int) []markdownAnchor {
-	maxSrc := max(0, totalSrcLines-1)
-	maxRender := max(0, totalRenderLines-1)
-	anchors := make([]markdownAnchor, 0, len(raw)+2)
-	anchors = append(anchors, markdownAnchor{SourceLine: 0, RenderLine: 0})
-	for _, a := range raw {
-		s := max(0, min(a.SourceLine, maxSrc))
-		r := max(0, min(a.RenderLine, maxRender))
-		last := anchors[len(anchors)-1]
-		if s < last.SourceLine {
-			continue
-		}
-		if r < last.RenderLine {
-			r = last.RenderLine
-		}
-		if s == last.SourceLine {
-			// Keep the earliest rendered line for a source line so jumping to
-			// that source line reveals the top of its rendered block.
-			continue
-		}
-		anchors = append(anchors, markdownAnchor{SourceLine: s, RenderLine: r})
+func normalizeMarkdownAnchors(raw []rawMarkdownAnchor, totalSrcLines, totalRenderLines int) []markdownAnchor {
+	maxSrc := float64(max(1, totalSrcLines))
+	maxRender := max(0, totalRenderLines)
+	type entry struct {
+		anchor markdownAnchor
+		isEnd  bool
 	}
-	last := anchors[len(anchors)-1]
-	if last.SourceLine < maxSrc {
-		anchors = append(anchors, markdownAnchor{SourceLine: maxSrc, RenderLine: max(last.RenderLine, maxRender)})
-	} else if last.RenderLine < maxRender {
-		anchors[len(anchors)-1].RenderLine = maxRender
+	entries := make([]entry, 0, len(raw)+2)
+	entries = append(entries, entry{anchor: markdownAnchor{SourcePos: 0, RenderLine: 0}})
+	for _, a := range raw {
+		s := max(0.0, min(a.pos, maxSrc))
+		r := max(0, min(a.renderLine, maxRender))
+		last := entries[len(entries)-1]
+		if s < last.anchor.SourcePos {
+			continue
+		}
+		if r < last.anchor.RenderLine {
+			r = last.anchor.RenderLine
+		}
+		if s == last.anchor.SourcePos {
+			// Replace a synthetic block-end anchor with an explicit start anchor
+			// at the same source line so jumping to that line lands on its header.
+			if last.isEnd && !a.isEnd {
+				entries[len(entries)-1] = entry{anchor: markdownAnchor{SourcePos: s, RenderLine: r}, isEnd: false}
+			}
+			continue
+		}
+		entries = append(entries, entry{anchor: markdownAnchor{SourcePos: s, RenderLine: r}, isEnd: a.isEnd})
+	}
+	last := entries[len(entries)-1]
+	if last.anchor.SourcePos < maxSrc {
+		entries = append(entries, entry{anchor: markdownAnchor{SourcePos: maxSrc, RenderLine: max(last.anchor.RenderLine, maxRender)}, isEnd: true})
+	} else if last.anchor.RenderLine < maxRender && len(entries) > 1 {
+		entries[len(entries)-1].anchor.RenderLine = maxRender
+	}
+	anchors := make([]markdownAnchor, len(entries))
+	for i, e := range entries {
+		anchors[i] = e.anchor
 	}
 	return anchors
 }
 
-func mapSourceLineToRender(anchors []markdownAnchor, srcPos float64) int {
+func mapSourcePosToRender(anchors []markdownAnchor, srcPos float64) int {
 	if len(anchors) == 0 {
 		return 0
 	}
-	if srcPos <= float64(anchors[0].SourceLine) {
+	if srcPos <= anchors[0].SourcePos {
 		return anchors[0].RenderLine
 	}
 	last := anchors[len(anchors)-1]
-	if srcPos >= float64(last.SourceLine) {
+	if srcPos >= last.SourcePos {
 		return last.RenderLine
 	}
 	idx := sort.Search(len(anchors), func(i int) bool {
-		return float64(anchors[i].SourceLine) > srcPos
+		return anchors[i].SourcePos > srcPos
 	})
 	if idx <= 0 {
 		return anchors[0].RenderLine
 	}
 	lo := anchors[idx-1]
 	hi := anchors[idx]
-	span := float64(hi.SourceLine - lo.SourceLine)
+	span := hi.SourcePos - lo.SourcePos
 	if span <= 0 {
 		return lo.RenderLine
 	}
-	t := (srcPos - float64(lo.SourceLine)) / span
+	t := (srcPos - lo.SourcePos) / span
 	return lo.RenderLine + int(t*float64(hi.RenderLine-lo.RenderLine)+0.5)
 }
 
-func mapRenderLineToSource(anchors []markdownAnchor, renderLine int) int {
+func mapRenderLineToSourcePos(anchors []markdownAnchor, renderLine int) float64 {
 	if len(anchors) == 0 {
 		return 0
 	}
 	if renderLine <= anchors[0].RenderLine {
-		return anchors[0].SourceLine
+		return anchors[0].SourcePos
 	}
 	last := anchors[len(anchors)-1]
 	if renderLine >= last.RenderLine {
-		return last.SourceLine
+		loIdx := len(anchors) - 1
+		for loIdx > 0 && anchors[loIdx-1].RenderLine == last.RenderLine {
+			loIdx--
+		}
+		return anchors[loIdx].SourcePos
 	}
 	hiIdx := sort.Search(len(anchors), func(i int) bool {
 		return anchors[i].RenderLine > renderLine
 	})
 	if hiIdx <= 0 {
-		return anchors[0].SourceLine
+		return anchors[0].SourcePos
 	}
 	loIdx := hiIdx - 1
-	// Collapse flat plateaus where multiple source lines map to the same renderLine.
+	// Collapse flat plateaus where multiple source positions map to the same renderLine.
 	for loIdx > 0 && anchors[loIdx-1].RenderLine == anchors[loIdx].RenderLine {
 		loIdx--
 	}
@@ -1298,8 +1323,8 @@ func mapRenderLineToSource(anchors []markdownAnchor, renderLine int) int {
 	hi := anchors[hiIdx]
 	span := float64(hi.RenderLine - lo.RenderLine)
 	if span <= 0 {
-		return lo.SourceLine
+		return lo.SourcePos
 	}
 	t := float64(renderLine-lo.RenderLine) / span
-	return lo.SourceLine + int(t*float64(hi.SourceLine-lo.SourceLine)+0.5)
+	return lo.SourcePos + t*(hi.SourcePos-lo.SourcePos)
 }

@@ -893,6 +893,13 @@ func (a *App) reloadedDocument(d *editor.Document) {
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
 		p.Due = time.Now().Add(100 * time.Millisecond)
+		if a.markdownPreviewSyncScrollEnabled() {
+			if promotePreview && a.focus == "editor" {
+				p.SyncPending = previewSyncCursor
+			} else if !promotePreview && p.SyncPending == previewSyncNone {
+				p.SyncPending = previewSyncViewport
+			}
+		}
 	}
 	a.scheduleMaintenance(d)
 	a.hoverFloat = nil
