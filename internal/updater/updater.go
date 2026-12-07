@@ -148,7 +148,7 @@ type Release struct {
 	manifestBytes     []byte
 	signatureBytes    []byte
 	checkedTargetPath string
-	checkedTargetID   *targetIdentity
+	checkedTargetID   *BinaryIdentity
 }
 
 // AssetFor returns the downloadable archive matching goos/goarch.
@@ -195,18 +195,21 @@ type ApplyResult struct {
 
 // Updater checks GitHub Releases and performs verified, atomic binary updates.
 type Updater struct {
-	RepoURL             string
-	Client              *http.Client
-	UseGHProxy          bool
-	AutoFallbackGHProxy bool
-	GOOS                string
-	GOARCH              string
-	ExecutablePath      string
-	ReleasePublicKey    ed25519.PublicKey
-	AllowDowngrade      bool
-	VerifyBinary        func(ctx context.Context, path, expectedVersion string) error
-	ReadBinaryVersion   func(ctx context.Context, path string) (string, error)
-	BeforeSwap          func(ctx context.Context) error
+	RepoURL                     string
+	Client                      *http.Client
+	UseGHProxy                  bool
+	AutoFallbackGHProxy         bool
+	GOOS                        string
+	GOARCH                      string
+	ExecutablePath              string
+	ReleasePublicKey            ed25519.PublicKey
+	AdditionalReleasePublicKeys []ed25519.PublicKey
+	AllowSameVersion            bool
+	AllowDowngrade              bool
+	RunningBinaryID             *BinaryIdentity
+	VerifyBinary                func(ctx context.Context, path, expectedVersion string) error
+	ReadBinaryVersion           func(ctx context.Context, path string) (string, error)
+	BeforeSwap                  func(ctx context.Context) error
 }
 
 // New returns an Updater configured with direct-first + automatic gh-proxy.com fallback.
@@ -590,7 +593,7 @@ func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 	if err != nil {
 		return Release{}, err
 	}
-	pubKey, err := u.effectiveReleasePublicKey()
+	pubKeys, err := u.effectiveReleasePublicKeys()
 	if err != nil {
 		return Release{}, err
 	}
@@ -606,7 +609,7 @@ func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 		untrustedReason   string
 	)
 
-	if len(pubKey) > 0 {
+	if len(pubKeys) > 0 {
 		sumsBytes, route, directErrStr, err = u.fetchWithFallback(ctx, sumsURL, maxChecksumBytes, metadataTimeout, false, nil)
 		if err != nil {
 			return Release{}, err
@@ -645,7 +648,7 @@ func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 		return Release{}, err
 	}
 
-	if len(pubKey) > 0 {
+	if len(pubKeys) > 0 {
 		sigURL := fmt.Sprintf("%s/releases/download/v%s/SHA256SUMS.sig", canonicalRepo, ver)
 		preferProxy := route != RouteDirect
 		fetchedSig, _, _, sigErr := u.fetchWithFallback(ctx, sigURL, maxSignatureBytes, metadataTimeout, preferProxy, nil)
@@ -653,7 +656,7 @@ func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 			checksumTrusted = false
 			signatureVerified = false
 			untrustedReason = fmt.Sprintf("release signature SHA256SUMS.sig could not be fetched (%v)", sigErr)
-		} else if verifyErr := VerifyManifestSignature(pubKey, sumsBytes, fetchedSig); verifyErr != nil {
+		} else if verifyErr := VerifyManifestSignatureAny(pubKeys, sumsBytes, fetchedSig); verifyErr != nil {
 			checksumTrusted = false
 			signatureVerified = false
 			untrustedReason = fmt.Sprintf("release signature verification failed: %v", verifyErr)
@@ -727,7 +730,7 @@ func (u Updater) resolveExecutablePaths() (rawExe, resolved string, err error) {
 	if abs, absErr := filepath.Abs(exe); absErr == nil {
 		exe = abs
 	}
-	resolved, err = filepath.EvalSymlinks(exe)
+	resolved, err = evalSymlinksClean(exe)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve executable path %s: %w", exe, err)
 	}
@@ -755,29 +758,49 @@ func (u Updater) ResolveTargetBinary() (string, error) {
 	return resolved, err
 }
 
-type targetIdentity struct {
-	info   os.FileInfo
-	size   int64
-	sha256 string
+func evalSymlinksClean(p string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(resolved), nil
 }
 
-func captureTargetIdentity(path string) (targetIdentity, error) {
+func captureTargetStatIdentity(path string) (BinaryIdentity, error) {
 	st, err := os.Stat(path)
 	if err != nil {
-		return targetIdentity{}, err
+		return BinaryIdentity{}, err
 	}
 	if !st.Mode().IsRegular() {
-		return targetIdentity{}, fmt.Errorf("executable path %s is not a regular file", path)
+		return BinaryIdentity{}, fmt.Errorf("executable path %s is not a regular file", path)
+	}
+	return BinaryIdentity{info: st, size: st.Size()}, nil
+}
+
+func captureTargetIdentity(path string) (BinaryIdentity, error) {
+	id, err := captureTargetStatIdentity(path)
+	if err != nil {
+		return BinaryIdentity{}, err
 	}
 	sum, err := sha256FileHex(path)
 	if err != nil {
-		return targetIdentity{}, err
+		return BinaryIdentity{}, err
 	}
-	return targetIdentity{info: st, size: st.Size(), sha256: sum}, nil
+	id.sha256 = sum
+	return id, nil
 }
 
-func (a targetIdentity) matches(b targetIdentity) bool {
-	return os.SameFile(a.info, b.info) && a.size == b.size && a.sha256 == b.sha256
+func (a BinaryIdentity) matches(b BinaryIdentity) bool {
+	if a.info == nil || b.info == nil {
+		return false
+	}
+	if !os.SameFile(a.info, b.info) || a.size != b.size {
+		return false
+	}
+	if a.sha256 != "" && b.sha256 != "" {
+		return a.sha256 == b.sha256
+	}
+	return a.info.ModTime().Equal(b.info.ModTime())
 }
 
 func sha256FileHex(path string) (string, error) {
@@ -793,8 +816,9 @@ func sha256FileHex(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ReadInstalledVersion inspects the resolved executable currently on disk and
-// returns its reported SunBook SemVer version.
+// ReadInstalledVersion statically inspects the resolved executable currently on
+// disk and returns its stamped SunBook release SemVer version without executing
+// the binary.
 func (u Updater) ReadInstalledVersion(ctx context.Context) (string, error) {
 	exe := strings.TrimSpace(u.ExecutablePath)
 	if exe == "" {
@@ -807,90 +831,90 @@ func (u Updater) ReadInstalledVersion(ctx context.Context) (string, error) {
 	if strings.HasSuffix(exe, " (deleted)") {
 		return "", ErrExecutableReplaced
 	}
-	resolved, err := filepath.EvalSymlinks(exe)
+	resolved, err := evalSymlinksClean(exe)
 	if err != nil {
 		return "", err
 	}
 	if u.ReadBinaryVersion != nil {
 		return u.ReadBinaryVersion(ctx, resolved)
 	}
-	return defaultReadBinaryVersion(ctx, resolved)
-}
-
-func (u Updater) checkOnDiskVersion(ctx context.Context, targetPath, targetReleaseVersion string) error {
-	if u.AllowDowngrade {
-		return nil
-	}
-	var (
-		diskVer string
-		err     error
-	)
-	if u.ReadBinaryVersion != nil {
-		diskVer, err = u.ReadBinaryVersion(ctx, targetPath)
-		if err != nil {
-			return nil
-		}
-	} else {
-		diskVer, err = defaultReadBinaryVersion(ctx, targetPath)
-		if err != nil {
-			return nil
-		}
-	}
-	if _, _, _, _, ok := ParseSemver(diskVer); !ok {
-		return nil
-	}
-	if CompareSemver(targetReleaseVersion, diskVer) <= 0 {
-		return fmt.Errorf("%w: %s on disk is already v%s (cannot replace with v%s without --force)", ErrTargetChanged, targetPath, strings.TrimPrefix(strings.TrimSpace(diskVer), "v"), targetReleaseVersion)
-	}
-	return nil
-}
-
-func looksExecutableOnHost(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var hdr [4]byte
-	n, err := f.Read(hdr[:])
-	if err != nil || n < 2 {
-		return false
-	}
-	if hdr[0] == '#' && hdr[1] == '!' {
-		return true
-	}
-	return n == 4 && validExecutableMagic(hdr[:], runtime.GOOS)
-}
-
-func defaultReadBinaryVersion(ctx context.Context, binPath string) (string, error) {
-	if !looksExecutableOnHost(binPath) {
-		return "", errors.New("binary header is not executable on this host")
-	}
-	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(vctx, binPath, "--version")
-	cmd.Stdin = nil
-	out, err := cmd.CombinedOutput()
+	ver, ok, err := ReadStaticBinaryVersion(resolved)
 	if err != nil {
 		return "", err
 	}
-	got := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(got, "SunBook ") {
-		return "", fmt.Errorf("unexpected --version output %q", got)
-	}
-	ver := strings.TrimSpace(strings.TrimPrefix(got, "SunBook "))
-	if _, _, _, _, ok := ParseSemver(ver); !ok {
-		return "", fmt.Errorf("non-semver version %q", ver)
+	if !ok {
+		return "", errors.New("binary does not contain static SunBook release metadata")
 	}
 	return ver, nil
 }
 
+func (u Updater) checkOnDiskVersion(ctx context.Context, targetPath string, currentID BinaryIdentity, targetReleaseVersion string) error {
+	if u.AllowDowngrade {
+		return nil
+	}
+
+	var (
+		diskVer    string
+		hasDiskVer bool
+	)
+	if u.ReadBinaryVersion != nil {
+		if ver, err := u.ReadBinaryVersion(ctx, targetPath); err == nil {
+			if _, _, _, _, ok := ParseSemver(ver); ok {
+				diskVer = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+				hasDiskVer = true
+			}
+		}
+	} else {
+		if ver, ok, err := ReadStaticBinaryVersion(targetPath); err == nil && ok {
+			if _, _, _, _, semOK := ParseSemver(ver); semOK {
+				diskVer = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+				hasDiskVer = true
+			}
+		}
+	}
+
+	if hasDiskVer {
+		cmp := CompareSemver(targetReleaseVersion, diskVer)
+		if cmp < 0 {
+			return fmt.Errorf("%w: %s on disk is already newer (v%s; cannot downgrade to v%s without --force)", ErrTargetChanged, targetPath, diskVer, targetReleaseVersion)
+		}
+		if cmp == 0 && !u.AllowSameVersion {
+			return fmt.Errorf("%w: %s on disk is already v%s (cannot replace with v%s without --force)", ErrTargetChanged, targetPath, diskVer, targetReleaseVersion)
+		}
+		return nil
+	}
+
+	// Without static release metadata on disk, conservatively refuse to
+	// overwrite a binary that no longer matches the running process image
+	// (preventing silent downgrade when an unstamped/older binary was replaced
+	// before CheckLatest, without ever executing the on-disk file).
+	if u.RunningBinaryID != nil {
+		if !u.RunningBinaryID.matches(currentID) {
+			return fmt.Errorf("%w: %s differs from the running process image and lacks static version metadata; restart SunBook or pass --force", ErrTargetChanged, targetPath)
+		}
+	} else if strings.TrimSpace(u.ExecutablePath) == "" && startupExecutableID != nil {
+		if startupExecutablePath != targetPath || !startupExecutableID.matches(currentID) {
+			return fmt.Errorf("%w: %s differs from the running process image and lacks static version metadata; restart SunBook or pass --force", ErrTargetChanged, targetPath)
+		}
+		if embVer, ok := EmbeddedReleaseVersion(); ok {
+			cmp := CompareSemver(targetReleaseVersion, embVer)
+			if cmp < 0 {
+				return fmt.Errorf("%w: %s is already newer (v%s; cannot downgrade to v%s without --force)", ErrTargetChanged, targetPath, embVer, targetReleaseVersion)
+			}
+			if cmp == 0 && !u.AllowSameVersion {
+				return fmt.Errorf("%w: %s is already v%s (cannot replace with v%s without --force)", ErrTargetChanged, targetPath, embVer, targetReleaseVersion)
+			}
+		}
+	}
+	return nil
+}
+
 func (u Updater) validateReleaseTrust(rel Release, asset PlatformAsset) error {
-	pubKey, err := u.effectiveReleasePublicKey()
+	pubKeys, err := u.effectiveReleasePublicKeys()
 	if err != nil {
 		return err
 	}
-	if len(pubKey) > 0 {
+	if len(pubKeys) > 0 {
 		if !rel.SignatureVerified || len(rel.manifestBytes) == 0 || len(rel.signatureBytes) == 0 {
 			reason := rel.UntrustedReason
 			if reason == "" {
@@ -898,7 +922,7 @@ func (u Updater) validateReleaseTrust(rel Release, asset PlatformAsset) error {
 			}
 			return fmt.Errorf("%w: %s", ErrUntrustedManifest, reason)
 		}
-		if err := VerifyManifestSignature(pubKey, rel.manifestBytes, rel.signatureBytes); err != nil {
+		if err := VerifyManifestSignatureAny(pubKeys, rel.manifestBytes, rel.signatureBytes); err != nil {
 			return fmt.Errorf("%w: %v", ErrUntrustedManifest, err)
 		}
 		repo := rel.RepoURL
@@ -1016,7 +1040,7 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 			return ApplyResult{}, fmt.Errorf("%w: %s changed since update check", ErrTargetChanged, targetPath)
 		}
 	}
-	if err := u.checkOnDiskVersion(ctx, targetPath, rel.Version); err != nil {
+	if err := u.checkOnDiskVersion(ctx, targetPath, initialID, rel.Version); err != nil {
 		return ApplyResult{}, err
 	}
 
@@ -1111,7 +1135,7 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if curResolved, resolveErr := filepath.EvalSymlinks(rawExe); resolveErr != nil || curResolved != targetPath {
+		if curResolved, resolveErr := evalSymlinksClean(rawExe); resolveErr != nil || curResolved != targetPath {
 			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
 		}
 		currentID, idErr := captureTargetIdentity(targetPath)
@@ -1121,7 +1145,7 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 		if rel.checkedTargetID != nil && !rel.checkedTargetID.matches(currentID) {
 			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
 		}
-		if err := u.checkOnDiskVersion(ctx, targetPath, rel.Version); err != nil {
+		if err := u.checkOnDiskVersion(ctx, targetPath, currentID, rel.Version); err != nil {
 			return err
 		}
 		if err := renameBinary(stagedPath, targetPath); err != nil {

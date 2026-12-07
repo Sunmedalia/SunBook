@@ -1029,11 +1029,8 @@ func TestApplyRejectsReplacementBetweenCheckAndDownload(t *testing.T) {
 }
 
 func TestApplyRejectsDowngradeOfOnDiskNewerBinaryUnlessForced(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell stub test")
-	}
-	goos, goarch := runtime.GOOS, runtime.GOARCH
-	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes")...)
+	goos, goarch := "linux", "amd64"
+	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes"+FormatStaticBinaryMetadata("0.5.6", "release"))...)
 	arch56 := buildTarGz(t, tarEntry{name: "sunbook", body: bin56})
 	hash56 := sha256Hex(arch56)
 	name56 := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
@@ -1041,9 +1038,10 @@ func TestApplyRejectsDowngradeOfOnDiskNewerBinaryUnlessForced(t *testing.T) {
 
 	dir := t.TempDir()
 	targetBin := filepath.Join(dir, "sunbook")
-	// Simulate macOS case where v0.5.7 is ALREADY installed on disk before an
-	// older running v0.5.5 process even calls CheckLatest.
-	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho 'SunBook 0.5.7'\n"), 0755); err != nil {
+	// Simulate macOS case where release v0.5.7 (with static metadata) is ALREADY
+	// installed on disk before an older running v0.5.5/dev process checks.
+	bin57Disk := append(fakeMagicForOS(goos), []byte("sunbook-0.5.7-bytes"+FormatStaticBinaryMetadata("0.5.7", "release"))...)
+	if err := os.WriteFile(targetBin, bin57Disk, 0755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1067,18 +1065,30 @@ func TestApplyRejectsDowngradeOfOnDiskNewerBinaryUnlessForced(t *testing.T) {
 		},
 	}
 
+	if ver, err := u.ReadInstalledVersion(context.Background()); err != nil || ver != "0.5.7" {
+		t.Fatalf("ReadInstalledVersion() = (%q, %v), want (\"0.5.7\", nil)", ver, err)
+	}
+
 	rel56, err := u.CheckLatest(context.Background())
 	if err != nil {
 		t.Fatalf("CheckLatest failed: %v", err)
 	}
 
-	// Default (AllowDowngrade=false) MUST refuse replacing on-disk v0.5.7 with v0.5.6.
+	// Default (AllowSameVersion=false, AllowDowngrade=false) MUST refuse replacing on-disk v0.5.7 with v0.5.6.
 	if _, err := u.Apply(context.Background(), rel56, "0.5.5", nil); !errors.Is(err, ErrTargetChanged) {
 		t.Fatalf("expected ErrTargetChanged refusing downgrade of on-disk v0.5.7, got %v", err)
 	}
 
+	// AllowSameVersion=true (TUI "Install official" for dev builds) MUST STILL refuse downgrading v0.5.7 -> v0.5.6.
+	uSameOnly := u
+	uSameOnly.AllowSameVersion = true
+	if _, err := uSameOnly.Apply(context.Background(), rel56, "0.5.6", nil); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("expected AllowSameVersion=true to still refuse downgrade v0.5.7 -> v0.5.6, got %v", err)
+	}
+
 	// Explicit --force (AllowDowngrade=true) preserves intentional downgrade/reinstall.
 	uForce := u
+	uForce.AllowSameVersion = true
 	uForce.AllowDowngrade = true
 	if _, err := uForce.Apply(context.Background(), rel56, "0.5.5", nil); err != nil {
 		t.Fatalf("expected AllowDowngrade=true to allow explicit downgrade: %v", err)
@@ -1086,6 +1096,210 @@ func TestApplyRejectsDowngradeOfOnDiskNewerBinaryUnlessForced(t *testing.T) {
 	got, _ := os.ReadFile(targetBin)
 	if !bytes.Equal(got, bin56) {
 		t.Fatalf("expected forced downgrade to install v0.5.6")
+	}
+
+	// Now disk has stamped v0.5.6: fresh check with AllowSameVersion=false refuses,
+	// while AllowSameVersion=true (without AllowDowngrade) succeeds.
+	rel56Same, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest(same) failed: %v", err)
+	}
+	if _, err := u.Apply(context.Background(), rel56Same, "0.5.5", nil); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("expected ErrTargetChanged refusing same-version overwrite without AllowSameVersion, got %v", err)
+	}
+	if _, err := uSameOnly.Apply(context.Background(), rel56Same, "0.5.6", nil); err != nil {
+		t.Fatalf("expected AllowSameVersion=true to allow same-version official install: %v", err)
+	}
+}
+
+func TestUpdaterNeverExecutesOnDiskTargetAndRefusesUnrecognizedReplacedBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable script test")
+	}
+	goos, goarch := runtime.GOOS, runtime.GOARCH
+	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes"+FormatStaticBinaryMetadata("0.5.6", "release"))...)
+	arch56 := buildTarGz(t, tarEntry{name: "sunbook", body: bin56})
+	hash56 := sha256Hex(arch56)
+	name56 := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sums56 := fmt.Sprintf("%s  %s\n", hash56, name56)
+
+	dir := t.TempDir()
+	sentinel := filepath.Join(dir, "executed-sentinel")
+	originalBin := filepath.Join(dir, "sunbook-running-image")
+	if err := os.WriteFile(originalBin, []byte("original-running-v0.5.5"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	runningID, err := CaptureBinaryIdentity(originalBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a poisoned executable script at targetBin (simulating an untrusted or
+	// unstamped replacement on disk). The updater must NEVER execute it.
+	targetBin := filepath.Join(dir, "sunbook")
+	poisonScript := fmt.Sprintf("#!/bin/sh\ntouch %q\necho 'SunBook 0.5.7'\n", sentinel)
+	if err := os.WriteFile(targetBin, []byte(poisonScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	u := Updater{
+		RepoURL:         DefaultRepoURL,
+		GOOS:            goos,
+		GOARCH:          goarch,
+		ExecutablePath:  targetBin,
+		RunningBinaryID: runningID,
+		VerifyBinary:    func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sums56), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + name56:
+					return makeResponse(r, http.StatusOK, arch56, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	// 1. ReadInstalledVersion must statically fail without executing targetBin.
+	if _, err := u.ReadInstalledVersion(context.Background()); err == nil {
+		t.Fatal("expected ReadInstalledVersion to fail on unstamped file")
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("SECURITY BUG: ReadInstalledVersion executed the on-disk target binary!")
+	}
+
+	// 2. CheckLatest + Apply must conservatively refuse replacing an unstamped
+	// binary that differs from RunningBinaryID (even with AllowSameVersion=true),
+	// and must NEVER execute targetBin.
+	rel56, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest failed: %v", err)
+	}
+	uSame := u
+	uSame.AllowSameVersion = true
+	if _, err := uSame.Apply(context.Background(), rel56, "0.5.5", nil); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("expected ErrTargetChanged for unrecognized binary differing from running image, got %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("SECURITY BUG: Apply executed the on-disk target binary!")
+	}
+
+	// 3. Explicit AllowDowngrade=true (--force) replaces targetBin cleanly without executing it.
+	uForce := u
+	uForce.AllowSameVersion = true
+	uForce.AllowDowngrade = true
+	if _, err := uForce.Apply(context.Background(), rel56, "0.5.5", nil); err != nil {
+		t.Fatalf("expected forced Apply to succeed: %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("SECURITY BUG: forced Apply executed the old on-disk binary!")
+	}
+	got, _ := os.ReadFile(targetBin)
+	if !bytes.Equal(got, bin56) {
+		t.Fatal("expected forced Apply to install v0.5.6")
+	}
+}
+
+func TestReadStaticBinaryVersionChunkBoundaryAndConflict(t *testing.T) {
+	dir := t.TempDir()
+
+	// Place the metadata token directly straddling the 256 KiB chunk boundary.
+	boundaryFile := filepath.Join(dir, "boundary-bin")
+	token := FormatStaticBinaryMetadata("1.2.3", "release")
+	data := make([]byte, 256*1024+1024)
+	copy(data[256*1024-10:], []byte(token))
+	if err := os.WriteFile(boundaryFile, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	ver, ok, err := ReadStaticBinaryVersion(boundaryFile)
+	if err != nil || !ok || ver != "1.2.3" {
+		t.Fatalf("ReadStaticBinaryVersion(boundary) = (%q, %v, %v), want (\"1.2.3\", true, nil)", ver, ok, err)
+	}
+
+	// Duplicate identical markers are accepted; conflicting versions are rejected as unrecognized.
+	conflictFile := filepath.Join(dir, "conflict-bin")
+	conflictData := []byte(FormatStaticBinaryMetadata("1.2.3", "release") + "---" + FormatStaticBinaryMetadata("1.2.4", "release"))
+	if err := os.WriteFile(conflictFile, conflictData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if ver, ok, err := ReadStaticBinaryVersion(conflictFile); err != nil || ok || ver != "" {
+		t.Fatalf("ReadStaticBinaryVersion(conflict) = (%q, %v, %v), want (\"\", false, nil)", ver, ok, err)
+	}
+
+	// The compiled unstamped test binary itself must not self-match static metadata delimiters.
+	if exe, err := os.Executable(); err == nil {
+		if ver, ok, rerr := ReadStaticBinaryVersion(exe); rerr != nil || ok || ver != "" {
+			t.Fatalf("ReadStaticBinaryVersion(self test binary) = (%q, %v, %v), want (\"\", false, nil)", ver, ok, rerr)
+		}
+	}
+}
+
+func TestAdditionalReleasePublicKeysRotation(t *testing.T) {
+	pub1, priv1 := generateTestKeypair(t)
+	pub2, priv2 := generateTestKeypair(t)
+	_, priv3 := generateTestKeypair(t)
+
+	prevPrimary := defaultReleasePublicKeyHex
+	prevExtra := defaultAdditionalReleasePublicKeysHex
+	defaultReleasePublicKeyHex = hex.EncodeToString(pub1)
+	defaultAdditionalReleasePublicKeysHex = hex.EncodeToString(pub2)
+	t.Cleanup(func() {
+		defaultReleasePublicKeyHex = prevPrimary
+		defaultAdditionalReleasePublicKeysHex = prevExtra
+	})
+
+	goos, goarch := "linux", "amd64"
+	binPayload := append(fakeMagicForOS(goos), []byte("rotated-0.5.6")...)
+	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sumsBody := []byte(fmt.Sprintf("%s  %s\n", archiveHash, archiveName))
+
+	checkWithSigner := func(priv ed25519.PrivateKey) (Release, error) {
+		sigBody, err := SignManifest(priv, sumsBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := Updater{
+			RepoURL:             DefaultRepoURL,
+			UseGHProxy:          true,
+			AutoFallbackGHProxy: true,
+			GOOS:                goos,
+			GOARCH:              goarch,
+			Client: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					inner := strings.TrimPrefix(r.URL.String(), GHProxyPrefix)
+					switch inner {
+					case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+						return makeResponse(r, http.StatusOK, sumsBody, nil), nil
+					case DefaultRepoURL + "/releases/download/v0.5.6/SHA256SUMS.sig":
+						return makeResponse(r, http.StatusOK, []byte(sigBody), nil), nil
+					default:
+						return makeResponse(r, http.StatusNotFound, nil, nil), nil
+					}
+				}),
+			},
+		}
+		return u.CheckLatest(context.Background())
+	}
+
+	if rel, err := checkWithSigner(priv1); err != nil || !rel.SignatureVerified || !rel.ChecksumTrusted {
+		t.Fatalf("expected primary key K1 signature to verify: rel=%+v err=%v", rel, err)
+	}
+	if rel, err := checkWithSigner(priv2); err != nil || !rel.SignatureVerified || !rel.ChecksumTrusted {
+		t.Fatalf("expected rotation key K2 signature to verify: rel=%+v err=%v", rel, err)
+	}
+	if rel, err := checkWithSigner(priv3); err != nil || rel.SignatureVerified || rel.ChecksumTrusted {
+		t.Fatalf("expected unknown key K3 signature to be rejected: rel=%+v err=%v", rel, err)
+	}
+
+	// Additional embedded keys without a primary embedded key must fail explicitly.
+	defaultReleasePublicKeyHex = ""
+	if _, err := (Updater{RepoURL: DefaultRepoURL}).CheckLatest(context.Background()); err == nil {
+		t.Fatal("expected error when additional embedded keys are set without a primary key")
 	}
 }
 

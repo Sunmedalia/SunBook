@@ -309,4 +309,64 @@ func TestRunSelfUpdateReportsRegistryErrorAndRetriesCleanupWhenUpToDate(t *testi
 	if !strings.Contains(out.String(), "SunBook is already up to date (v0.5.6)") || !strings.Contains(out.String(), "Stopped idle older daemon old-idle") {
 		t.Fatalf("unexpected retry output:\n%s", out.String())
 	}
+
+	// Run 3: When an untrusted executable script sits at bin and user runs
+	// `--update --stop-daemons`, the up-to-date path must NEVER execute bin;
+	// when a stamped v0.5.7 binary sits at bin, it statically reads v0.5.7.
+	sentinel := filepath.Join(dir, "cli-exec-sentinel")
+	if err := os.WriteFile(bin, []byte(fmt.Sprintf("#!/bin/sh\ntouch %q\necho 'SunBook 0.5.7'\n", sentinel)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	stopped = nil
+	if err := runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfoNew, cliUpdateOptions{
+		StopDaemons: true,
+		Updater:     &u,
+		ListDaemons: func(string) ([]daemon.Info, error) {
+			return []daemon.Info{
+				{ID: "d-056", PID: 204, Root: "/proj/d", Version: "0.5.6", SafeShutdown: true, IdleShutdown: true},
+			}, nil
+		},
+		StopIdleDaemon: func(info daemon.Info, _ time.Duration) error {
+			stopped = append(stopped, info.ID)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("up-to-date --stop-daemons with script on disk failed: %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatal("SECURITY BUG: --update --stop-daemons executed the on-disk binary")
+	}
+	if len(stopped) != 0 {
+		t.Fatalf("expected 0 daemons stopped when on-disk file is unstamped, got %v", stopped)
+	}
+
+	// Stamped v0.5.7 binary on disk -> statically recognized as 0.5.7, so idle v0.5.6 daemon is stopped.
+	stamped57 := append([]byte{0x7f, 'E', 'L', 'F'}, []byte(updater.FormatStaticBinaryMetadata("0.5.7", "release"))...)
+	if err := os.WriteFile(bin, stamped57, 0755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	stopped = nil
+	if err := runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfoNew, cliUpdateOptions{
+		StopDaemons: true,
+		Updater:     &u,
+		ListDaemons: func(string) ([]daemon.Info, error) {
+			return []daemon.Info{
+				{ID: "d-056", PID: 204, Root: "/proj/d", Version: "0.5.6", SafeShutdown: true, IdleShutdown: true},
+				{ID: "d-057", PID: 205, Root: "/proj/e", Version: "0.5.7", SafeShutdown: true, IdleShutdown: true},
+			}, nil
+		},
+		StopIdleDaemon: func(info daemon.Info, _ time.Duration) error {
+			stopped = append(stopped, info.ID)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("up-to-date --stop-daemons with stamped v0.5.7 failed: %v", err)
+	}
+	if len(stopped) != 1 || stopped[0] != "d-056" {
+		t.Fatalf("expected static v0.5.7 detection to stop only d-056, got %v", stopped)
+	}
 }

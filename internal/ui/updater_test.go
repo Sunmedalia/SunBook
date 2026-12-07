@@ -578,3 +578,91 @@ func TestAppUpdaterNarrowModalAndReleaseNotesViewer(t *testing.T) {
 		t.Fatalf("expected Esc to return to SunBook Update modal, got %+v", a.modal)
 	}
 }
+
+func TestAppUpdaterInstallOfficialSameVersionRefusesDowngradingNewerDiskBinary(t *testing.T) {
+	prevBuild := currentBuildInfo
+	SetBuildInfo(BuildInfo{Version: "0.5.6", RawBuildID: "dev", ReleaseVersion: ""})
+	t.Cleanup(func() { SetBuildInfo(prevBuild) })
+
+	root := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a, _ := testAppAt(t, root, cfgPath)
+
+	binPath := filepath.Join(t.TempDir(), "sunbook")
+	newerDisk := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("disk-0.5.7"+updater.FormatStaticBinaryMetadata("0.5.7", "release"))...)
+	if err := os.WriteFile(binPath, newerDisk, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	archive56, hash56 := makeUIReleaseArchive(t, "linux", []byte("official-0.5.6"+updater.FormatStaticBinaryMetadata("0.5.6", "release")))
+	sums56 := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash56)
+
+	a.appUpdateGOOS = "linux"
+	a.appUpdateGOARCH = "amd64"
+	a.appUpdateExecPath = binPath
+	a.appUpdateVerifyFn = func(context.Context, string, string) error { return nil }
+	a.appUpdateHTTP = &http.Client{
+		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.String() {
+			case updater.DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums56)), Header: make(http.Header), Request: r}, nil
+			case updater.DefaultRepoURL + "/releases/download/v0.5.6/sunbook_0.5.6_linux_amd64.tar.gz":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archive56)), ContentLength: int64(len(archive56)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+			}
+		}),
+	}
+
+	// 1. Open updater as dev v0.5.6 when disk already holds stamped release v0.5.7.
+	a.openAppUpdater()
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+		t.Fatal("timed out waiting for update check")
+	}
+	foundInstallOfficial := false
+	for _, it := range a.modal.Items {
+		if it.Label == "Install official v0.5.6" {
+			foundInstallOfficial = true
+			break
+		}
+	}
+	if !foundInstallOfficial {
+		t.Fatalf("expected 'Install official v0.5.6' action for dev build, got %+v", a.modal.Items)
+	}
+
+	// Triggering Install official v0.5.6 sets AllowSameVersion=true, AllowDowngrade=false
+	// so it MUST refuse downgrading the on-disk v0.5.7 binary.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateApplying && a.appUpdateError != "" }) {
+		t.Fatalf("expected downgrade refusal error, applied=%+v err=%q", a.appUpdateApplied, a.appUpdateError)
+	}
+	if a.appUpdateApplied != nil {
+		t.Fatalf("expected apply to fail on newer disk binary, got %+v", a.appUpdateApplied)
+	}
+	if !strings.Contains(a.appUpdateError, "0.5.7") {
+		t.Fatalf("expected error mentioning disk version 0.5.7, got %q", a.appUpdateError)
+	}
+	gotDisk, _ := os.ReadFile(binPath)
+	if !bytes.Equal(gotDisk, newerDisk) {
+		t.Fatal("on-disk v0.5.7 binary was overwritten by TUI Install official v0.5.6")
+	}
+
+	// 2. When disk holds same-version v0.5.6 (or unstamped dev binary), refreshing
+	// and triggering Install official v0.5.6 succeeds cleanly.
+	sameDisk := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("disk-0.5.6"+updater.FormatStaticBinaryMetadata("0.5.6", "release"))...)
+	if err := os.WriteFile(binPath, sameDisk, 0755); err != nil {
+		t.Fatal(err)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModCtrl))
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+		t.Fatal("timed out waiting for refresh")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
+	if !drainUpdates(a, 3*time.Second, func() bool { return !a.appUpdateApplying && a.appUpdateApplied != nil }) {
+		t.Fatalf("expected same-version official install to succeed, err=%q", a.appUpdateError)
+	}
+	gotDisk, _ = os.ReadFile(binPath)
+	if !bytes.Contains(gotDisk, []byte("official-0.5.6")) {
+		t.Fatal("expected official v0.5.6 binary on disk after AllowSameVersion install")
+	}
+}

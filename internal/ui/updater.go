@@ -250,7 +250,7 @@ func (a *App) toggleAppUpdateProxy() {
 	a.checkForAppUpdates()
 }
 
-func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
+func (a *App) applyAppUpdate(allowSameVersion bool) {
 	if a.appUpdateApplying {
 		a.notify("A SunBook update is already in progress")
 		return
@@ -277,7 +277,8 @@ func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
 		return
 	}
 	cur := currentBuildInfo.Version
-	if !allowSameOrDowngrade && !rel.HasUpdateFrom(cur) {
+	cmp := updater.CompareSemver(rel.Version, cur)
+	if cmp < 0 || (cmp == 0 && !allowSameVersion) {
 		a.notify("SunBook is already up to date (" + rel.Tag + ")")
 		return
 	}
@@ -287,7 +288,8 @@ func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
 		return
 	}
 	u := a.appUpdaterClient()
-	u.AllowDowngrade = allowSameOrDowngrade
+	u.AllowSameVersion = allowSameVersion
+	u.AllowDowngrade = false
 	if disp, preErr := u.InspectExecutablePath(); preErr != nil {
 		a.appUpdateExecDisplay = disp
 		a.appUpdatePreflightErr = preErr

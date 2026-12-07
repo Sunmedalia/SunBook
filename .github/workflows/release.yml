@@ -33,15 +33,10 @@ jobs:
       - name: Build release archive
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          SUNBOOK_RELEASE_SIGNING_KEY: ${{ secrets.SUNBOOK_RELEASE_SIGNING_KEY }}
         shell: bash
         run: |
-          extra_args=()
-          if [ -n "$SUNBOOK_RELEASE_SIGNING_KEY" ]; then
-            pubkey=$(go run ./cmd/releasesign pubkey --key-env SUNBOOK_RELEASE_SIGNING_KEY)
-            extra_args+=(--release-pubkey "$pubkey")
-          fi
-          python3 scripts/package_release.py --version "$RELEASE_TAG" --os ${{ matrix.os }} --arch ${{ matrix.arch }} "${extra_args[@]}"
+          python3 scripts/release_signing.py validate
+          python3 scripts/package_release.py --version "$RELEASE_TAG" --os ${{ matrix.os }} --arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: sunbook-${{ matrix.os }}-${{ matrix.arch }}
@@ -66,10 +61,11 @@ jobs:
           pattern: sunbook-*
           path: dist
           merge-multiple: true
-      - name: Check archives and generate SHA-256 checksums
+      - name: Check archives, generate SHA-256 checksums, and sign manifest
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           SUNBOOK_RELEASE_SIGNING_KEY: ${{ secrets.SUNBOOK_RELEASE_SIGNING_KEY }}
+        shell: bash
         run: |
           python3 scripts/verify_release.py dist/*.tar.gz
           python3 - <<'PY'
@@ -89,15 +85,14 @@ jobs:
           cd dist
           sha256sum --check SHA256SUMS
           cd ..
-          if [ -n "$SUNBOOK_RELEASE_SIGNING_KEY" ]; then
-            go run ./cmd/releasesign sign --input dist/SHA256SUMS --output dist/SHA256SUMS.sig
-          fi
+          python3 scripts/release_signing.py sign-release --sums dist/SHA256SUMS --sig dist/SHA256SUMS.sig
       - name: Create release with all assets, then publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
+          python3 scripts/release_signing.py verify-assets --sums dist/SHA256SUMS --sig dist/SHA256SUMS.sig
           notes="docs/releases/${RELEASE_TAG}.md"
           if [ -f "$notes" ]; then
             args=(--notes-file "$notes")

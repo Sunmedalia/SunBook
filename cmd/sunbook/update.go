@@ -235,6 +235,7 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 		return nil
 	}
 
+	u.AllowSameVersion = opts.ForceReinstall
 	u.AllowDowngrade = opts.ForceReinstall
 	var lastStage updater.ProgressStage
 	var lastRoute updater.Route
