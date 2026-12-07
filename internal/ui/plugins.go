@@ -129,6 +129,8 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			return &snapCopy, ""
 		}
 	}
+	a.hostMetricsSeq++
+	reqSeq := a.hostMetricsSeq
 	a.hostMetricsMu.Unlock()
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -136,13 +138,12 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 	reqPaths := diskPaths
 	var diskErrs []sysmetrics.DiskSnapshot
 	if ws.Target().IsRemote && len(diskPaths) > 0 {
-		valid, errs := sysmetrics.SanitizeDiskPathsPartial(diskPaths)
-		if len(errs) > 0 {
-			reqPaths = valid
-			diskErrs = errs
-		}
+		reqPaths, diskErrs = sysmetrics.SanitizeDiskPathsPartial(diskPaths)
 	}
 	snap, err := ws.SystemMetrics(mctx, reqPaths)
+	if ctx.Err() != nil {
+		return nil, ctx.Err().Error()
+	}
 	if err == nil && len(diskErrs) > 0 {
 		if len(reqPaths) == 0 {
 			snap.Disks = append([]sysmetrics.DiskSnapshot(nil), diskErrs...)
@@ -151,14 +152,17 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 		}
 	}
 	a.hostMetricsMu.Lock()
-	if a.hostMetricsEpoch == epoch {
+	if a.hostMetricsEpoch == epoch && ctx.Err() == nil {
 		if a.hostMetricsCache == nil {
 			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
 		}
-		a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
-			snap:      snap,
-			err:       err,
-			fetchedAt: time.Now(),
+		if prev, ok := a.hostMetricsCache[cacheKey]; !ok || reqSeq >= prev.seq {
+			a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+				snap:      snap,
+				err:       err,
+				fetchedAt: time.Now(),
+				seq:       reqSeq,
+			}
 		}
 	}
 	a.hostMetricsMu.Unlock()

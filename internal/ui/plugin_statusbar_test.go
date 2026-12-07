@@ -432,24 +432,31 @@ type mockRemoteMetricsBackend struct {
 	*workspace.LocalBackend
 	target workspace.Target
 
-	mu        sync.Mutex
-	snap      sysmetrics.Snapshot
-	err       error
-	calls     int
-	lastPaths []string
+	mu              sync.Mutex
+	snap            sysmetrics.Snapshot
+	err             error
+	calls           int
+	lastPaths       []string
+	onSystemMetrics func(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error)
 }
 
 func (m *mockRemoteMetricsBackend) Target() workspace.Target { return m.target }
 
-func (m *mockRemoteMetricsBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
+func (m *mockRemoteMetricsBackend) SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.calls++
 	m.lastPaths = append([]string(nil), diskPaths...)
-	if m.err != nil {
-		return sysmetrics.Snapshot{}, m.err
+	hook := m.onSystemMetrics
+	snap := m.snap
+	err := m.err
+	m.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, diskPaths)
 	}
-	return m.snap, nil
+	if err != nil {
+		return sysmetrics.Snapshot{}, err
+	}
+	return snap, nil
 }
 
 func TestSystemMonitorRemoteSSHMetricsLiveDashboardAndNoFallback(t *testing.T) {
@@ -1578,5 +1585,278 @@ func TestSystemMonitorLocal17DiskPathsPreservesCPUMemoryAndLocalHost(t *testing.
 	}
 	if !strings.Contains(overview, "`/`") || !strings.Contains(overview, "too many disk paths") {
 		t.Fatalf("expected '/' disk stats and disk-scoped overflow error:\n%s", overview)
+	}
+}
+
+func TestSystemMonitorConsecutiveManualRefreshesCoalesceAndNeverRegress(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	makeSnap := func(cpu float64) sysmetrics.Snapshot {
+		c := cpu
+		mem := 50.0
+		disk := 40.0
+		return sysmetrics.Snapshot{
+			Timestamp: "2026-12-07 10:00:00",
+			Platform:  "linux/amd64",
+			Hostname:  "prod-gpu",
+			Target:    "dev@prod-gpu",
+			Remote:    true,
+			CPU:       sysmetrics.CPUSnapshot{Percent: &c, LogicalCores: 8},
+			Memory:    sysmetrics.MemSnapshot{TotalBytes: 16 << 30, UsedBytes: 8 << 30, AvailableBytes: 8 << 30, Percent: &mem},
+			Disks:     []sysmetrics.DiskSnapshot{{Path: "/", TotalBytes: 100 << 30, UsedBytes: 40 << 30, AvailableBytes: 60 << 30, Percent: &disk}},
+		}
+	}
+
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			User:        "dev",
+			Host:        "prod-gpu",
+			DisplayHost: "dev@prod-gpu",
+			OS:          "linux",
+			Arch:        "amd64",
+		},
+		snap: makeSnap(20.0),
+	}
+	a.ws = remoteWS
+	a.bumpWorkspaceGeneration()
+
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 60); err != nil {
+		t.Fatal(err)
+	}
+	a.runPluginCommand("system-monitor", "live-dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && p.Pending && p.Popover != nil && strings.Contains(p.Popover.Tabs[0].Text, "20.0%")
+	})
+
+	call1Entered := make(chan struct{})
+	call1Release := make(chan struct{})
+	var (
+		hookMu        sync.Mutex
+		refreshCalls  int
+		call1Canceled bool
+	)
+	remoteWS.mu.Lock()
+	remoteWS.onSystemMetrics = func(ctx context.Context, _ []string) (sysmetrics.Snapshot, error) {
+		hookMu.Lock()
+		refreshCalls++
+		n := refreshCalls
+		hookMu.Unlock()
+		if n == 1 {
+			close(call1Entered)
+			// Simulate a slow backend that ignores ctx cancellation and returns stale 41%.
+			<-call1Release
+			hookMu.Lock()
+			call1Canceled = ctx.Err() != nil
+			hookMu.Unlock()
+			return makeSnap(41.0), nil
+		}
+		return makeSnap(91.0), nil
+	}
+	remoteWS.mu.Unlock()
+
+	// Click #1 starts in-flight fetch (blocked on call1Release).
+	a.refreshPluginPopover(true)
+	select {
+	case <-call1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first manual refresh to enter SystemMetrics")
+	}
+
+	// Click #2 and Click #3 arrive while Click #1 is still in flight; they must
+	// cancel #1 and coalesce into a single queued follow-up refresh.
+	a.refreshPluginPopover(true)
+	a.refreshPluginPopover(true)
+	if !a.pluginPopover.InFlight || !a.pluginPopover.PendingManualRefresh {
+		t.Fatalf("expected single in-flight request with coalesced pending manual refresh, got inFlight=%v pending=%v",
+			a.pluginPopover.InFlight, a.pluginPopover.PendingManualRefresh)
+	}
+	hookMu.Lock()
+	callsBeforeRelease := refreshCalls
+	hookMu.Unlock()
+	if callsBeforeRelease != 1 {
+		t.Fatalf("expected no concurrent second SystemMetrics call while first is in flight, got %d", callsBeforeRelease)
+	}
+
+	// Release slow superseded Call #1 (returns stale 41%); coalesced Call #2 runs next (returns 91%).
+	close(call1Release)
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && !p.InFlight && !p.PendingManualRefresh && p.Popover != nil && strings.Contains(p.Popover.Tabs[0].Text, "91.0%")
+	})
+
+	hookMu.Lock()
+	totalRefreshCalls := refreshCalls
+	canceled := call1Canceled
+	hookMu.Unlock()
+	if !canceled {
+		t.Fatal("expected superseded in-flight SystemMetrics context to be canceled")
+	}
+	if totalRefreshCalls != 2 {
+		t.Fatalf("expected 3 rapid clicks to coalesce into 2 backend fetches (initial + 1 queued), got %d", totalRefreshCalls)
+	}
+
+	// Subsequent scheduled poll must stay at 91.0% and never regress to stale 41.0%.
+	a.runScheduledPluginPopover(a.pluginPopover.NextRefresh)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "91.0%") {
+		t.Fatalf("auto-poll regressed after consecutive manual refreshes:\n%s", a.pluginPopover.Popover.Tabs[0].Text)
+	}
+}
+
+func TestHostMetricsCacheIgnoresOutOfOrderStaleWrite(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	manifest := a.pluginStatuses[0].Entry.Manifest
+
+	makeSnap := func(cpu float64) sysmetrics.Snapshot {
+		c := cpu
+		mem := 50.0
+		return sysmetrics.Snapshot{
+			Timestamp: "2026-12-07 10:00:00",
+			Platform:  "linux/amd64",
+			Hostname:  "prod-gpu",
+			Remote:    true,
+			CPU:       sysmetrics.CPUSnapshot{Percent: &c, LogicalCores: 8},
+			Memory:    sysmetrics.MemSnapshot{TotalBytes: 16 << 30, UsedBytes: 8 << 30, AvailableBytes: 8 << 30, Percent: &mem},
+		}
+	}
+
+	slowEntered := make(chan struct{})
+	slowRelease := make(chan struct{})
+	var callNum int
+	var mu sync.Mutex
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target:       workspace.Target{IsRemote: true, Host: "prod-gpu", DisplayHost: "dev@prod-gpu"},
+		onSystemMetrics: func(_ context.Context, _ []string) (sysmetrics.Snapshot, error) {
+			mu.Lock()
+			callNum++
+			n := callNum
+			mu.Unlock()
+			if n == 1 {
+				close(slowEntered)
+				<-slowRelease
+				return makeSnap(41.0), nil
+			}
+			return makeSnap(91.0), nil
+		},
+	}
+
+	slowDone := make(chan struct{})
+	go func() {
+		defer close(slowDone)
+		a.fetchHostMetricsForPluginWithOptions(context.Background(), remoteWS, 1, manifest, nil, true, true)
+	}()
+	<-slowEntered
+
+	// Newer fetch starts and completes with 91% before older slow fetch finishes.
+	fastSnap, fastErr := a.fetchHostMetricsForPluginWithOptions(context.Background(), remoteWS, 1, manifest, nil, true, true)
+	if fastErr != "" || fastSnap == nil || fastSnap.CPU.Percent == nil || *fastSnap.CPU.Percent != 91.0 {
+		t.Fatalf("unexpected fast fetch result: snap=%+v err=%q", fastSnap, fastErr)
+	}
+
+	close(slowRelease)
+	<-slowDone
+
+	// Cached read must still return 91.0%, never overwritten by delayed 41.0%.
+	cached, cachedErr := a.fetchHostMetricsForPluginWithOptions(context.Background(), remoteWS, 1, manifest, nil, false, true)
+	if cachedErr != "" || cached == nil || cached.CPU.Percent == nil || *cached.CPU.Percent != 91.0 {
+		t.Fatalf("stale out-of-order fetch overwrote hostMetricsCache: snap=%+v err=%q", cached, cachedErr)
+	}
+}
+
+func TestSystemMonitorRemote16UniquePlusDuplicateDiskPathUsesCleanedPaths(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	cpu73 := 73.0
+	mem55 := 55.0
+	disk35 := 35.0
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			User:        "dev",
+			Host:        "prod-gpu",
+			DisplayHost: "dev@prod-gpu",
+			OS:          "linux",
+			Arch:        "amd64",
+		},
+		onSystemMetrics: func(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
+			// Mirror RemoteBackend.SystemMetrics strict validation before deduplication.
+			clean, err := sysmetrics.SanitizeDiskPaths(diskPaths)
+			if err != nil {
+				return sysmetrics.Snapshot{}, err
+			}
+			disks := make([]sysmetrics.DiskSnapshot, 0, len(clean))
+			for _, p := range clean {
+				d := disk35
+				disks = append(disks, sysmetrics.DiskSnapshot{
+					Path:           p,
+					TotalBytes:     100 << 30,
+					UsedBytes:      35 << 30,
+					AvailableBytes: 65 << 30,
+					Percent:        &d,
+				})
+			}
+			return sysmetrics.Snapshot{
+				Timestamp: "2026-12-07 10:00:00",
+				Platform:  "linux/amd64",
+				Hostname:  "prod-gpu",
+				Target:    "dev@prod-gpu",
+				Remote:    true,
+				CPU:       sysmetrics.CPUSnapshot{Percent: &cpu73, LogicalCores: 8},
+				Memory:    sysmetrics.MemSnapshot{TotalBytes: 16 << 30, UsedBytes: 9 << 30, AvailableBytes: 7 << 30, Percent: &mem55},
+				Disks:     disks,
+			}, nil
+		},
+	}
+	a.ws = remoteWS
+	a.bumpWorkspaceGeneration()
+
+	var configured []string
+	for i := 1; i <= sysmetrics.MaxDiskPaths; i++ {
+		configured = append(configured, fmt.Sprintf("/mount-%d", i))
+	}
+	// 17th entry cleans to /mount-1 -> 16 unique valid paths, zero sanitization errors.
+	configured = append(configured, "/mount-1/.")
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "disk-paths", strings.Join(configured, ",")); err != nil {
+		t.Fatal(err)
+	}
+
+	a.runPluginCommand("system-monitor", "dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && p.Popover != nil && len(p.Popover.Tabs) == 2
+	})
+
+	remoteWS.mu.Lock()
+	sent := append([]string(nil), remoteWS.lastPaths...)
+	remoteWS.mu.Unlock()
+	if len(sent) != sysmetrics.MaxDiskPaths {
+		t.Fatalf("expected %d cleaned disk paths sent to remote backend, got %d: %#v", sysmetrics.MaxDiskPaths, len(sent), sent)
+	}
+	for i, p := range sent {
+		want := fmt.Sprintf("/mount-%d", i+1)
+		if p != want {
+			t.Fatalf("remote diskPaths[%d] = %q, want %q", i, p, want)
+		}
+	}
+
+	overview := a.pluginPopover.Popover.Tabs[0].Text
+	if strings.Contains(overview, "Remote metrics unavailable") || strings.Contains(overview, "too many disk paths") {
+		t.Fatalf("unexpected remote metrics error for 16 unique + 1 duplicate path:\n%s", overview)
+	}
+	if !strings.Contains(overview, "73.0%") || !strings.Contains(overview, "55.0%") || !strings.Contains(overview, "`/mount-16`") {
+		t.Fatalf("expected populated remote CPU/Memory/Disk metrics:\n%s", overview)
 	}
 }

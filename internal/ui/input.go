@@ -847,7 +847,7 @@ func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
 	a.clearLSPFloats()
-	a.pluginPopover = nil
+	a.clearPluginPopover()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil

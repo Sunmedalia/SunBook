@@ -208,6 +208,19 @@ func TestSanitizeDiskPathsPartialAndCollectWithDiskErrors(t *testing.T) {
 		t.Fatalf("unexpected mixed partial sanitize: valid=%v errs=%+v", valid2, diskErrs2)
 	}
 
+	dup17 := make([]string, 0, MaxDiskPaths+1)
+	for i := 1; i <= MaxDiskPaths; i++ {
+		dup17 = append(dup17, fmt.Sprintf("/mount-%d", i))
+	}
+	dup17 = append(dup17, "/mount-1/.")
+	valid3, diskErrs3 := SanitizeDiskPathsPartial(dup17)
+	if len(valid3) != MaxDiskPaths || len(diskErrs3) != 0 {
+		t.Fatalf("expected 16 unique paths + duplicate to produce 16 cleaned paths and 0 errors, got valid=%d errs=%+v", len(valid3), diskErrs3)
+	}
+	if _, err := SanitizeDiskPaths(valid3); err != nil {
+		t.Fatalf("cleaned partial output failed strict SanitizeDiskPaths: %v", err)
+	}
+
 	col := NewCollector(15 * time.Millisecond)
 	snap := col.CollectWithDiskErrors(valid, diskErrs)
 	if snap.Remote || snap.CPU.Percent == nil || snap.Memory.TotalBytes == 0 || snap.Memory.Percent == nil {

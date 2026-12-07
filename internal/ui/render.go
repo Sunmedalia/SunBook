@@ -170,7 +170,7 @@ func (a *App) draw() {
 	}
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
-		a.pluginPopover = nil
+		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.screen.Show()
 		return

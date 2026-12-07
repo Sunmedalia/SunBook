@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -28,37 +29,49 @@ type pluginPopoverActionHit struct {
 }
 
 type pluginPopoverState struct {
-	PluginID        string
-	Command         string
-	Name            string
-	Doc             *editor.Document
-	DocIndependent  bool
-	SettingsGen     uint64
-	WorkspaceGen    uint64
-	Invocation      *plugin.Invocation
-	Pending         bool
-	PollDeadline    time.Time
-	Popover         *plugin.Popover
-	ActiveTab       int
-	ActiveTabID     string
-	TabScroll       int
-	Top             int
-	VisibleH        int
-	Rect            rect
-	BodyRect        rect
-	CloseRect       rect
-	AnchorRect      rect
-	TabHits         []pluginPopoverTabHit
-	ActionHits      []pluginPopoverActionHit
-	HoverTab        int
-	HoverAction     string
-	RenderWidth     int
-	RenderedTabs    [][]markdownLine
-	RefreshInterval time.Duration
-	NextRefresh     time.Time
-	InFlight        bool
-	Generation      uint64
-	FailCount       int
+	PluginID             string
+	Command              string
+	Name                 string
+	Doc                  *editor.Document
+	DocIndependent       bool
+	SettingsGen          uint64
+	WorkspaceGen         uint64
+	Invocation           *plugin.Invocation
+	Pending              bool
+	PollDeadline         time.Time
+	Popover              *plugin.Popover
+	ActiveTab            int
+	ActiveTabID          string
+	TabScroll            int
+	Top                  int
+	VisibleH             int
+	Rect                 rect
+	BodyRect             rect
+	CloseRect            rect
+	AnchorRect           rect
+	TabHits              []pluginPopoverTabHit
+	ActionHits           []pluginPopoverActionHit
+	HoverTab             int
+	HoverAction          string
+	RenderWidth          int
+	RenderedTabs         [][]markdownLine
+	RefreshInterval      time.Duration
+	NextRefresh          time.Time
+	InFlight             bool
+	InFlightID           uint64
+	InFlightCancel       context.CancelFunc
+	PendingManualRefresh bool
+	Generation           uint64
+	FailCount            int
+}
+
+func (p *pluginPopoverState) cancelInFlight() {
+	if p == nil || p.InFlightCancel == nil {
+		return
+	}
+	cancel := p.InFlightCancel
+	p.InFlightCancel = nil
+	cancel()
 }
 
 func popoverTabsFor(pop *plugin.Popover) []plugin.PopoverTab {
@@ -109,11 +122,18 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	var p *pluginPopoverState
 	if existing != nil && existing.PluginID == out.id && existing.Command == out.command {
 		p = existing
+		p.cancelInFlight()
+		p.PendingManualRefresh = false
 		p.Generation++
 		p.InFlight = false
+		p.InFlightID++
 		p.FailCount = 0
 		p.ActiveTab, p.ActiveTabID = resolvePopoverActiveTab(tabs, p.ActiveTabID, p.ActiveTab)
 	} else {
+		if existing != nil {
+			existing.cancelInFlight()
+			existing.PendingManualRefresh = false
+		}
 		idx, tabID := resolvePopoverActiveTab(tabs, pop.ActiveTab, 0)
 		p = &pluginPopoverState{
 			ActiveTab:   idx,
@@ -174,11 +194,20 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	a.invalidate()
 }
 
+func (a *App) clearPluginPopover() {
+	if a.pluginPopover == nil {
+		return
+	}
+	a.pluginPopover.cancelInFlight()
+	a.pluginPopover.PendingManualRefresh = false
+	a.pluginPopover = nil
+}
+
 func (a *App) closePluginPopover() {
 	if a.pluginPopover == nil {
 		return
 	}
-	a.pluginPopover = nil
+	a.clearPluginPopover()
 	a.invalidate()
 }
 
@@ -186,6 +215,8 @@ func (a *App) stopPluginPopoverRefresh(p *pluginPopoverState) {
 	if p == nil {
 		return
 	}
+	p.cancelInFlight()
+	p.PendingManualRefresh = false
 	wasLive := p.Pending || p.RefreshInterval > 0 || !p.NextRefresh.IsZero()
 	p.Pending = false
 	p.Invocation = nil
@@ -264,7 +295,8 @@ func (a *App) onWorkspaceGenChangePluginPopover() {
 	}
 	p.WorkspaceGen = a.workspaceGen
 	p.Generation++
-	p.InFlight = false
+	p.cancelInFlight()
+	p.PendingManualRefresh = false
 	p.FailCount = 0
 	p.NextRefresh = time.Now()
 	a.invalidate()
@@ -281,7 +313,8 @@ func (a *App) refreshPluginPopoverForSettings(pluginID string) {
 		return
 	}
 	p.Generation++
-	p.InFlight = false
+	p.cancelInFlight()
+	p.PendingManualRefresh = false
 	p.FailCount = 0
 	p.NextRefresh = time.Now()
 }
@@ -339,8 +372,15 @@ func (a *App) refreshPluginPopover(manual bool) {
 	}
 	if manual {
 		p.Generation++
-		p.InFlight = false
 		p.FailCount = 0
+		if p.InFlight {
+			// Coalesce concurrent manual refreshes into one queued follow-up
+			// and cancel the in-flight host fetch so a superseded request
+			// cannot write stale metrics into host cache or plugin state.
+			p.PendingManualRefresh = true
+			p.cancelInFlight()
+			return
+		}
 		a.dispatchPluginPopoverRefresh(p, true)
 		return
 	}
@@ -465,6 +505,10 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 	}
 
 	p.InFlight = true
+	p.InFlightID++
+	reqID := p.InFlightID
+	reqCtx, cancel := context.WithCancel(a.ctx)
+	p.InFlightCancel = cancel
 	gen := p.Generation
 	id := p.PluginID
 	cmd := p.Command
@@ -472,28 +516,42 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 	liveMetrics := manifest.Allows(plugin.SystemMetrics) && p.DocIndependent
 
 	go func() {
+		defer cancel()
 		if !wasPending && manifest.Allows(plugin.Network) {
-			baseInv.NetworkProxy = a.resolvePluginNetworkProxy(a.ctx, ws, manifest, baseInv.Settings)
+			baseInv.NetworkProxy = a.resolvePluginNetworkProxy(reqCtx, ws, manifest, baseInv.Settings)
 		}
-		hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, baseInv.Settings, manual, true)
-		inv := baseInv
-		inv.HostMetrics = hm
-		inv.HostMetricsError = hmErr
-		inv.ManualRefresh = manual
 		var (
 			res plugin.Result
 			err error
 		)
-		if manual {
-			res, err = a.plugins.Invoke(a.ctx, id, inv)
-		} else {
-			res, err = a.plugins.InvokePopoverRefreshWithContext(a.ctx, id, inv)
+		if reqCtx.Err() == nil {
+			hm, hmErr := a.fetchHostMetricsForPluginWithOptions(reqCtx, ws, wsGen, manifest, baseInv.Settings, manual, true)
+			if reqCtx.Err() == nil {
+				inv := baseInv
+				inv.HostMetrics = hm
+				inv.HostMetricsError = hmErr
+				inv.ManualRefresh = manual
+				if manual {
+					res, err = a.plugins.Invoke(a.ctx, id, inv)
+				} else {
+					res, err = a.plugins.InvokePopoverRefreshWithContext(a.ctx, id, inv)
+				}
+			}
 		}
 		a.postQuiet(func() {
-			if a.pluginPopover != p || p.Generation != gen {
+			if a.pluginPopover == p && p.InFlightID == reqID {
+				p.InFlight = false
+				p.InFlightCancel = nil
+				if p.PendingManualRefresh {
+					p.PendingManualRefresh = false
+					p.FailCount = 0
+					a.dispatchPluginPopoverRefresh(p, true)
+					return
+				}
+			}
+			if a.pluginPopover != p || p.Generation != gen || p.InFlightID != reqID {
 				return
 			}
-			p.InFlight = false
 			if !p.DocIndependent && (a.comparing() || p.Doc == nil || p.Doc.Buffer == nil || !a.isDocumentOpen(p.Doc)) {
 				a.stopPluginPopoverRefresh(p)
 				return
@@ -616,7 +674,7 @@ func (a *App) drawPluginPopover() {
 	}
 	w, h := a.screen.Size()
 	if w < 24 || h < 8 {
-		a.pluginPopover = nil
+		a.clearPluginPopover()
 		return
 	}
 	p.AnchorRect = a.pluginStatusBarRects[p.PluginID]

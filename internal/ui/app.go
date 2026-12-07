@@ -141,6 +141,7 @@ type hostMetricsCacheEntry struct {
 	snap      sysmetrics.Snapshot
 	err       error
 	fetchedAt time.Time
+	seq       uint64
 }
 
 type App struct {
@@ -150,6 +151,7 @@ type App struct {
 	workspaceGen                                          uint64
 	hostMetricsMu                                         sync.Mutex
 	hostMetricsEpoch                                      uint64
+	hostMetricsSeq                                        uint64
 	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
 	localRoot                                             string
@@ -1305,7 +1307,10 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		if p := a.pluginPopover; p != nil && p.Doc == d {
 			p.Doc = nil
 			p.Generation++
+			p.cancelInFlight()
+			p.PendingManualRefresh = false
 			p.InFlight = false
+			p.InFlightID++
 			a.stopPluginPopoverRefresh(p)
 		}
 		if a.lastPluginResult != nil && a.lastPluginResult.doc == d {
