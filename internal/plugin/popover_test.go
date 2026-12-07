@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rivo/uniseg"
 )
 
 func TestPopoverJSONAndValidation(t *testing.T) {
@@ -41,7 +43,7 @@ func TestPopoverJSONAndValidation(t *testing.T) {
 		t.Fatalf("expected valid popover, got %v", err)
 	}
 
-	// Verify exact 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, combining marks).
+	// Verify exact 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, VS16/VS15, RI flags, skin tones, combining marks).
 	for _, tc := range []struct {
 		name  string
 		title string
@@ -50,12 +52,18 @@ func TestPopoverJSONAndValidation(t *testing.T) {
 		{"cjk-12-24cols", "系统监控概览详情指标面板"},
 		{"fullwidth-12-24cols", "ＡＢＣＤＥＦＧＨＩＪＫＬ"},
 		{"emoji-12-24cols", strings.Repeat("🔥", 12)},
+		{"vs16-heart-12-24cols", strings.Repeat("❤️", 12)},
+		{"vs15-heart-13-13cols", strings.Repeat("❤\ufe0e", 13)},
+		{"vs16-sun-12-24cols", strings.Repeat("☀️", 12)},
+		{"vs15-fire-12-12cols", strings.Repeat("🔥\ufe0e", 12)},
+		{"flag-12-24cols", strings.Repeat("🇺🇸", 12)},
+		{"skintone-12-24cols", strings.Repeat("👍🏽", 12)},
 		{"combining-24cols", strings.Repeat("e\u0301", 24)},
 	} {
 		t.Run("valid-"+tc.name, func(t *testing.T) {
 			pop := &Popover{Tabs: []PopoverTab{{ID: "t", Title: tc.title, Text: "ok"}}}
 			if err := validatePopoverResult(pop); err != nil {
-				t.Fatalf("expected valid tab title %q (%s), got %v", tc.title, tc.name, err)
+				t.Fatalf("expected valid tab title %q (%s, uniseg=%d), got %v", tc.title, tc.name, uniseg.StringWidth(tc.title), err)
 			}
 		})
 	}
@@ -80,6 +88,10 @@ func TestPopoverJSONAndValidation(t *testing.T) {
 		{"tab-title-cjk-26cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板项", Text: "1"}}}},
 		{"tab-title-fullwidth-25cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: "ＡＢＣＤＥＦＧＨＩＪＫＬa", Text: "1"}}}},
 		{"tab-title-emoji-26cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🔥", 13), Text: "1"}}}},
+		{"tab-title-vs16-heart-13-26cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("❤️", 13), Text: "1"}}}},
+		{"tab-title-vs16-sun-13-26cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("☀️", 13), Text: "1"}}}},
+		{"tab-title-flag-12-plus-a-25cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🇺🇸", 12) + "a", Text: "1"}}}},
+		{"tab-title-skintone-13-26cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("👍🏽", 13), Text: "1"}}}},
 		{"tab-title-combining-25cols", &Popover{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("e\u0301", 25), Text: "1"}}}},
 		{"bad-tab-kind", &Popover{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}}},
 		{"nul-tab-text", &Popover{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "a\x00b"}}}},
@@ -340,6 +352,67 @@ for line in sys.stdin:
 		}
 		if res.Popover == nil || len(res.Popover.Tabs) != 1 {
 			t.Fatalf("unexpected result for mode %s: %+v", mode, res)
+		}
+	}
+}
+
+func TestPopoverDisplayWidthConsistencyWithPythonSDK(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	samples := []string{
+		strings.Repeat("a", 24),
+		strings.Repeat("a", 25),
+		"系统监控概览详情指标面板",
+		"系统监控概览详情指标面板!",
+		"ＡＢＣＤＥＦＧＨＩＪＫＬ",
+		strings.Repeat("🔥", 12),
+		strings.Repeat("🔥", 13),
+		strings.Repeat("❤️", 12),
+		strings.Repeat("❤️", 13),
+		strings.Repeat("❤\ufe0e", 13),
+		strings.Repeat("☀️", 12),
+		strings.Repeat("☀️", 13),
+		strings.Repeat("🔥\ufe0e", 12),
+		strings.Repeat("🇺🇸", 12),
+		strings.Repeat("🇺🇸", 12) + "a",
+		strings.Repeat("👍🏽", 12),
+		strings.Repeat("👍🏽", 13),
+		strings.Repeat("e\u0301", 24),
+		strings.Repeat("e\u0301", 25),
+		"\u1100\u1161\u11A8",
+		"#\ufe0f\u20e3",
+		"⸺⸻",
+	}
+	payload, err := json.Marshal(samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(python, "-c", `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("sunbook_plugin", "../../sdk/python/sunbook_plugin.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+samples = json.loads(sys.stdin.read())
+print(json.dumps([mod._display_width(s) for s in samples]))
+`)
+	cmd.Stdin = strings.NewReader(string(payload))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python width check failed: %v\n%s", err, out)
+	}
+	var pyWidths []int
+	if err := json.Unmarshal(out, &pyWidths); err != nil {
+		t.Fatalf("decode python widths: %v\n%s", err, out)
+	}
+	if len(pyWidths) != len(samples) {
+		t.Fatalf("length mismatch: got %d want %d", len(pyWidths), len(samples))
+	}
+	for i, s := range samples {
+		hostW := uniseg.StringWidth(s)
+		if pyWidths[i] != hostW {
+			t.Errorf("sample[%d] %q: python SDK width=%d != host uniseg width=%d", i, s, pyWidths[i], hostW)
 		}
 	}
 }

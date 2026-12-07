@@ -230,12 +230,18 @@ class PluginSDKTests(unittest.TestCase):
         got = plugin.dispatch("execute", {"command": "pop"})
         self.assertEqual(len(got["popover"]["tabs"]), 2)
 
-        # 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, combining marks) must succeed.
+        # 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, VS16/VS15, flags, skin tones, combining marks) must succeed.
         for title in (
             "a" * 24,
             "系统监控概览详情指标面板",
             "ＡＢＣＤＥＦＧＨＩＪＫＬ",
             "🔥" * 12,
+            "❤️" * 12,
+            "❤\ufe0e" * 13,
+            "☀️" * 12,
+            "🔥\ufe0e" * 12,
+            "🇺🇸" * 12,
+            "👍🏽" * 12,
             "e\u0301" * 24,
         ):
             plugin.commands["pop"] = lambda doc, t=title: {
@@ -243,6 +249,11 @@ class PluginSDKTests(unittest.TestCase):
             }
             res = plugin.dispatch("execute", {"command": "pop"})
             self.assertEqual(res["popover"]["tabs"][0]["title"], title)
+
+        self.assertEqual(sdk._display_width("❤️" * 12), 24)
+        self.assertEqual(sdk._display_width("❤️" * 13), 26)
+        self.assertEqual(sdk._display_width("🇺🇸"), 2)
+        self.assertEqual(sdk._display_width("👍🏽"), 2)
 
         for bad in (
             "not-an-object",
@@ -262,6 +273,10 @@ class PluginSDKTests(unittest.TestCase):
             {"tabs": [{"id": "a", "title": "系统监控概览详情指标面板项", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "ＡＢＣＤＥＦＧＨＩＪＫＬa", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "🔥" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "❤️" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "☀️" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "🇺🇸" * 12 + "a", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "👍🏽" * 13, "text": "1"}]},
             {"tabs": [{"id": "a", "title": "e\u0301" * 25, "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "kind": "html", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "text": "bad\0nul"}]},

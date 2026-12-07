@@ -415,18 +415,40 @@ func TestPopoverValidationAndCapabilityGating(t *testing.T) {
 	if res.Popover == nil || len(res.Popover.Tabs) != 2 || res.Popover.Tabs[1].ID != "top" {
 		t.Fatalf("unexpected popover result: %+v", res.Popover)
 	}
-	// 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, combining marks) must succeed.
+	// 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, VS16/VS15, flags, skin tones, combining marks) must succeed.
 	for _, title := range []string{
 		strings.Repeat("a", 24),
 		"系统监控概览详情指标面板",
 		"ＡＢＣＤＥＦＧＨＩＪＫＬ",
 		strings.Repeat("🔥", 12),
+		strings.Repeat("❤️", 12),
+		strings.Repeat("❤\ufe0e", 13),
+		strings.Repeat("☀️", 12),
+		strings.Repeat("🔥\ufe0e", 12),
+		strings.Repeat("🇺🇸", 12),
+		strings.Repeat("👍🏽", 12),
 		strings.Repeat("e\u0301", 24),
 	} {
 		pop = &Popover{Tabs: []PopoverTab{{ID: "t", Title: title, Kind: "markdown", Text: "ok"}}}
 		if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err != nil {
-			t.Fatalf("expected 24-column title %q to pass, got %v", title, err)
+			t.Fatalf("expected 24-column title %q (width=%d) to pass, got %v", title, displayWidth(title), err)
 		}
+	}
+
+	if got := displayWidth(strings.Repeat("❤️", 12)); got != 24 {
+		t.Fatalf("expected 12x ❤️ width=24, got %d", got)
+	}
+	if got := displayWidth(strings.Repeat("❤️", 13)); got != 26 {
+		t.Fatalf("expected 13x ❤️ width=26, got %d", got)
+	}
+	if got := displayWidth("🇺🇸"); got != 2 {
+		t.Fatalf("expected flag pair width=2, got %d", got)
+	}
+	if got := displayWidth("👍🏽"); got != 2 {
+		t.Fatalf("expected skin-tone emoji width=2, got %d", got)
+	}
+	if got := displayWidth("\u1100\u1161\u11A8"); got != 2 {
+		t.Fatalf("expected Hangul Jamo L+V+T width=2, got %d", got)
 	}
 
 	for _, bad := range []*Popover{
@@ -445,6 +467,10 @@ func TestPopoverValidationAndCapabilityGating(t *testing.T) {
 		{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板项", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "ＡＢＣＤＥＦＧＨＩＪＫＬa", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🔥", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("❤️", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("☀️", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🇺🇸", 12) + "a", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("👍🏽", 13), Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("e\u0301", 25), Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "bad\x00nul"}}},

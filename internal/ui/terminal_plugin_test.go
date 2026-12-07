@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
@@ -16,11 +17,11 @@ import (
 func mockAgentScript(dir, name, title, readyMarker string) (string, error) {
 	agentPath := filepath.Join(dir, name)
 	script := `#!/bin/sh
-printf '\033]0;` + title + `\007\033[?2004h'
 stty raw -echo
-printf '` + readyMarker + `\r\n'
 exec python3 -u -c '
 import os, sys
+sys.stdout.write("\033]0;` + title + `\007\033[?2004h` + readyMarker + `\r\n")
+sys.stdout.flush()
 buf = bytearray()
 count = 0
 while True:
@@ -130,10 +131,11 @@ func TestSendToTerminalPluginReviewShellAgentAndChooser(t *testing.T) {
 		t.Fatal("expected a second independent terminal tab for the agent")
 	}
 	agentTab.session.Paste(agentPath + "\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(agentTab.session.VT.String(), "MOCK_AGENT_READY") })
-	if !agentTab.session.BracketedPaste {
-		t.Fatal("mock agent did not enable bracketed paste mode")
-	}
+	waitUpdates(t, a, func() bool {
+		return strings.Contains(agentTab.session.VT.String(), "MOCK_AGENT_READY") &&
+			agentTab.session.Title == "Claude Code" &&
+			agentTab.session.BracketedPaste
+	})
 
 	// Switch active terminal BACK to the plain shell (Terminal 1) and return to editor.
 	a.selectTerminal(shellTab)
@@ -219,7 +221,22 @@ func TestSendToTerminalPluginReviewShellAgentAndChooser(t *testing.T) {
 	a.newTerminal()
 	customTab := a.terminalActive
 	customTab.session.Paste(customAgentPath + "\n")
-	waitUpdates(t, a, func() bool { return strings.Contains(customTab.session.VT.String(), "CUSTOM_BOT_READY") })
+	waitUpdates(t, a, func() bool {
+		return strings.Contains(customTab.session.VT.String(), "CUSTOM_BOT_READY") &&
+			customTab.session.Title == "my-bot" &&
+			customTab.session.BracketedPaste
+	})
+	inspDeadline := time.Now().Add(3 * time.Second)
+	for {
+		insp := customTab.session.Inspect(a.cfg.Shell)
+		if insp.Title == "my-bot" && !strings.EqualFold(insp.Foreground, insp.Shell) {
+			break
+		}
+		if time.Now().After(inspDeadline) {
+			t.Fatalf("custom agent terminal did not settle before send-selection: %+v", insp)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 
 	if a.cfg.PluginSettings == nil {
 		a.cfg.PluginSettings = map[string]map[string]any{}
