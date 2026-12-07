@@ -588,6 +588,96 @@ func (a *App) finishClipboardJob() {
 	}
 }
 
+type osc52Support uint8
+
+const (
+	osc52Unsupported osc52Support = iota
+	osc52BestEffort               // live non-legacy TTY whose DA1 omitted capability 52
+	osc52Confirmed                // screen.HasClipboard() == true (e.g. DA1 52)
+)
+
+func (a *App) osc52Capability() osc52Support {
+	if a.screen == nil || a.isDetached() {
+		return osc52Unsupported
+	}
+	if a.screen.HasClipboard() {
+		return osc52Confirmed
+	}
+	if _, hasTTY := a.screen.Tty(); hasTTY && clipboard.SupportsOSC52(os.Getenv("TERM")) {
+		return osc52BestEffort
+	}
+	return osc52Unsupported
+}
+
+func (a *App) osc52Multiplexer() clipboard.Multiplexer {
+	if a.daemon != nil {
+		// The attaching client already ran DetectMultiplexer (including its TERM
+		// check) in its own environment; the daemon process env is not the
+		// client's and must not be consulted here.
+		return a.clientMultiplexer
+	}
+	return clipboard.DetectMultiplexer(os.Getenv)
+}
+
+func (a *App) emitOSC52(s string, support osc52Support) bool {
+	if a.screen == nil || !clipboard.CanOSC52(s) {
+		return false
+	}
+	if support == osc52Confirmed {
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+	mux := a.osc52Multiplexer()
+	switch mux {
+	case clipboard.MultiplexerTmux:
+		// Emit both standard OSC 52 (for tmux `set-clipboard on`) and tmux DCS
+		// passthrough (for `set-clipboard external` + `allow-passthrough on`).
+		a.screen.SetClipboard([]byte(s))
+		if tty, ok := a.screen.Tty(); ok {
+			if seq := clipboard.EncodeOSC52Passthrough(s, mux); seq != "" {
+				_, _ = tty.Write([]byte(seq))
+			}
+		}
+		return true
+	case clipboard.MultiplexerScreen:
+		// GNU screen drops raw OSC 52, so only chunked DCS passthrough can work.
+		// Without a writable TTY there is nothing useful to send: report failure
+		// instead of emitting a raw sequence screen would discard. A write error
+		// may leave earlier chunks already sent; screen then holds an incomplete
+		// OSC 52 that the terminal ignores, so failure is still the right result.
+		tty, ok := a.screen.Tty()
+		if !ok {
+			return false
+		}
+		seq := clipboard.EncodeOSC52Passthrough(s, mux)
+		if seq == "" {
+			return false
+		}
+		_, err := tty.Write([]byte(seq))
+		return err == nil
+	default:
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+}
+
+func (a *App) osc52ClipboardNotice(cut bool, sent osc52Support) string {
+	if sent == osc52BestEffort {
+		prefix := "Sent to terminal clipboard (unconfirmed)"
+		if cut {
+			prefix = "Cut · sent to terminal clipboard (unconfirmed)"
+		}
+		if a.cfg.MouseCapture {
+			return prefix + " · " + a.mouseCaptureToggleHint() + " for native copy"
+		}
+		return prefix
+	}
+	if cut {
+		return "Cut (terminal clipboard)"
+	}
+	return "Copied (terminal clipboard)"
+}
+
 func (a *App) writeClipboard(s string, cut bool) {
 	a.writeClipboardThen(s, cut, nil)
 }
@@ -595,24 +685,41 @@ func (a *App) writeClipboard(s string, cut bool) {
 // writeClipboardThen runs done on the UI loop once the clipboard write has
 // finished, whichever path (system, OSC 52 or internal) it ended up using.
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	originGen := a.clientGen
+	originScreen := a.screen
+	sameTerminal := func() bool {
+		return a.clientGen == originGen && a.screen == originScreen
+	}
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
-		oscSent := false
-		if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-			a.screen.SetClipboard([]byte(s))
-			oscSent = true
+		oscSent := osc52Unsupported
+		oscAttempted := false
+		if sameTerminal() {
+			if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
+				oscAttempted = true
+				if a.emitOSC52(s, support) {
+					oscSent = support
+				}
+			}
+		}
+		writeFn := a.clipboardWriteFn
+		if writeFn == nil {
+			writeFn = a.clipboard.Write
 		}
 		go func() {
-			ok := a.clipboard.Write(s)
+			ok := writeFn(s)
 			a.post(func() {
 				defer a.finishClipboardJob()
 				if done != nil {
 					defer done()
 				}
+				if !sameTerminal() {
+					return
+				}
 				sent := oscSent
-				if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-					a.screen.SetClipboard([]byte(s))
-					sent = true
+				support := a.osc52Capability()
+				if !ok && !oscAttempted && support != osc52Unsupported && clipboard.CanOSC52(s) && a.emitOSC52(s, support) {
+					sent = support
 				}
 				if ok {
 					if !cut {
@@ -620,12 +727,16 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					}
 					return
 				}
-				if sent {
+				if sent != osc52Unsupported {
+					a.notify(a.osc52ClipboardNotice(cut, sent))
+					return
+				}
+				if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
+					verb := "Copied"
 					if cut {
-						a.notify("Cut (terminal clipboard)")
-					} else {
-						a.notify("Copied (terminal clipboard)")
+						verb = "Cut"
 					}
+					a.notify(fmt.Sprintf("%s to internal clipboard (exceeds %d KiB terminal clipboard limit)", verb, clipboard.MaxOSC52Bytes/1024))
 					return
 				}
 				if cut {

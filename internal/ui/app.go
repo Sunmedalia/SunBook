@@ -283,6 +283,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardWriteFn                                      func(string) bool
 	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	clientConfigs                                         map[string]string
@@ -442,6 +443,8 @@ type App struct {
 	hasEverAttached                       bool
 	shuttingDown                          atomic.Bool
 	clientHandle                          DaemonClientHandle
+	clientMultiplexer                     clipboard.Multiplexer
+	clientGen                             uint64
 	lastDaemonSnap                        DaemonSnapshot
 	configChangeNotifier                  func(context.Context)
 	mouseCaptureSync                      mouseCaptureFileState
