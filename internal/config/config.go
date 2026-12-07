@@ -163,6 +163,7 @@ type Config struct {
 	InlineCompletionExclude    []string                             `json:"inlineCompletionExclude,omitempty"`
 	InlineCompletionPlugin     string                               `json:"inlineCompletionPlugin,omitempty"`
 	InlayHints                 *bool                                `json:"inlayHints,omitempty"`
+	MarkdownPreviewSyncScroll  *bool                                `json:"markdownPreviewSyncScroll,omitempty"`
 	TrustedFolders             []string                             `json:"trustedFolders,omitempty"`
 	TabSize                    int                                  `json:"tabSize"`
 	InsertSpaces               bool                                 `json:"insertSpaces"`
@@ -295,6 +296,10 @@ func (c Config) InlineCompletionEnabled() bool {
 
 func (c Config) InlayHintsEnabled() bool {
 	return c.InlayHints == nil || *c.InlayHints
+}
+
+func (c Config) MarkdownPreviewSyncScrollEnabled() bool {
+	return c.MarkdownPreviewSyncScroll == nil || *c.MarkdownPreviewSyncScroll
 }
 
 // EffectiveUpdateUseGHProxy returns updateUseGHProxy when explicitly set,

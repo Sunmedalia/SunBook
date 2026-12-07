@@ -297,7 +297,7 @@ func (a *App) draw() {
 			if p := a.pluginPreview(); p != nil && p.StaticBuffer != nil {
 				hint = "Explanation · a Refresh · v Source/Read · c Copy · g Config · Tab Editor · Esc Close"
 			} else {
-				hint = "Live preview · a Format · v Source/Read · c Copy · Tab Editor · Esc Close"
+				hint = "Live preview · a Format · s Sync · v Source/Read · c Copy · Tab Editor · Esc Close"
 			}
 		}
 		if a.focus == "gitLog" {

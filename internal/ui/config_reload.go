@@ -98,6 +98,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	keysChanged := !maps.Equal(prev.Keybindings, next.Keybindings)
 	mouseChanged := prev.MouseCapture != next.MouseCapture
 	inlayChanged := prev.InlayHintsEnabled() != next.InlayHintsEnabled()
+	mdSyncChanged := prev.MarkdownPreviewSyncScrollEnabled() != next.MarkdownPreviewSyncScrollEnabled()
 	compactChanged := prev.CompactUI != next.CompactUI
 	scrollbackChanged := prev.TerminalScrollback != next.TerminalScrollback
 	pluginsChanged := !samePluginPrefs(prev.Plugins, next.Plugins) ||
@@ -122,7 +123,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 
 	changedServers := diffConfigServers(prev.Servers, next.Servers)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
-		keysChanged || mouseChanged || inlayChanged || compactChanged || scrollbackChanged ||
+		keysChanged || mouseChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
 		pluginsChanged || trustedChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
@@ -169,6 +170,11 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			}
 		} else {
 			a.refreshAllInlayHints()
+		}
+	}
+	if mdSyncChanged && a.markdownPreviewSyncScrollEnabled() {
+		if p := a.pluginPreview(); p != nil && p.StaticBuffer == nil {
+			a.syncMarkdownPreviewFromEditor(p, false)
 		}
 	}
 	if compactChanged {
