@@ -96,6 +96,10 @@ func SavePluginProxy(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"pluginUseGHProxy": enabled})
 }
 
+func SaveUpdateProxy(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"updateUseGHProxy": enabled})
+}
+
 func SaveWordWrap(path, mode string) error {
 	if mode != "on" && mode != "off" {
 		return fmt.Errorf("wordWrap must be on or off")

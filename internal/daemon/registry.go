@@ -53,6 +53,7 @@ type Info struct {
 	Terminals       int
 	StartedAt       time.Time
 	LastAttachedAt  time.Time
+	Version         string
 	ProtocolVersion int
 	SafeShutdown    bool
 }
@@ -559,6 +560,7 @@ func ListInDir(dir string) ([]Info, error) {
 			Terminals:       resp.Terminals,
 			StartedAt:       started,
 			LastAttachedAt:  meta.LastAttachedAt,
+			Version:         meta.Version,
 			ProtocolVersion: resp.ProtocolVersion,
 			SafeShutdown:    resp.SafeShutdown,
 		})

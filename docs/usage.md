@@ -403,6 +403,24 @@ Use the same `--config` path to manage daemons started with a custom config.
 `--no-daemon` runs in the foreground with normal session persistence.
 `--no-session` also runs in the foreground and skips session restore and save.
 
+## Online updates (GitHub Releases)
+
+SunBook can check and apply updates directly from GitHub Releases (`Sunmedalia/SunBook`) using the same security model as the Plugin Store:
+
+- **TUI**: open **⚙ Settings → Check for Updates…** or `F1 → SunBook: Check for Updates…`. The two-pane dialog shows your current version, latest release, platform asset, active network route, SHA-256 digest, and release notes. Press `Ctrl+D` to update, `Ctrl+G` to toggle `gh-proxy.com` (persisted as `updateUseGHProxy`, which inherits `pluginUseGHProxy` when unset), and `Ctrl+R` to refresh.
+- **CLI**:
+
+```sh
+sunbook --check-update                  # check latest GitHub Release (auto gh-proxy fallback)
+sunbook --check-update --gh-proxy       # check via gh-proxy.com directly
+sunbook --update                        # download, verify SHA-256 + --version, atomically replace binary
+sunbook --update --stop-daemons         # safely stop clean background daemons after updating
+sunbook --update --force                # reinstall matching release (e.g. switch a dev build to official release)
+```
+
+- **gh-proxy fallback**: when `updateUseGHProxy` (and `pluginUseGHProxy`) is off, SunBook tries direct HTTPS to GitHub first and automatically falls back to `https://gh-proxy.com/` on network, timeout, rate-limit, or 5xx errors while enforcing the same HTTPS GitHub host allowlist, redirect checks, SHA-256 checksum verification, single-binary tar/ELF/Mach-O checks, and pre-swap `--version` validation.
+- **Daemon restart guidance**: replacing the binary on disk is atomic and safe while daemons are running. After updating, TUI prompts to quit completely or safely stop other idle background daemons (skipping any with unsaved buffers), and CLI lists running older daemons unless `--stop-daemons` is passed (which always uses safe stop without discarding unsaved drafts).
+
 ## Remote-SSH workspaces
 
 Open **Remote** (Ctrl+Shift+R), choose **Remote-SSH: Connect to Host…** from F1,

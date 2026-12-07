@@ -116,6 +116,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.Shell != next.Shell ||
 		!slices.Equal(prev.ShellArgs, next.ShellArgs) ||
 		prev.PluginUseGHProxy != next.PluginUseGHProxy ||
+		!reflect.DeepEqual(prev.UpdateUseGHProxy, next.UpdateUseGHProxy) ||
 		prev.PluginCatalogURL != next.PluginCatalogURL ||
 		!reflect.DeepEqual(prev.SSH, next.SSH)
 

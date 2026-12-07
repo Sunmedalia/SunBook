@@ -139,6 +139,7 @@ type DaemonInfo struct {
 	ID           string
 	PID          int
 	Root         string
+	Version      string
 	Attached     bool
 	OpenDocs     int
 	DirtyDocs    int

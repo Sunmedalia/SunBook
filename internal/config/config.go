@@ -142,6 +142,7 @@ type Theme struct {
 }
 type Config struct {
 	PluginUseGHProxy           bool                                 `json:"pluginUseGHProxy,omitempty"`
+	UpdateUseGHProxy           *bool                                `json:"updateUseGHProxy,omitempty"`
 	PluginCatalogURL           string                               `json:"pluginCatalogURL,omitempty"`
 	Plugins                    map[string]plugin.Preference         `json:"plugins,omitempty"`
 	PluginSettings             map[string]map[string]any            `json:"-"`
@@ -294,6 +295,15 @@ func (c Config) InlineCompletionEnabled() bool {
 
 func (c Config) InlayHintsEnabled() bool {
 	return c.InlayHints == nil || *c.InlayHints
+}
+
+// EffectiveUpdateUseGHProxy returns updateUseGHProxy when explicitly set,
+// otherwise inherits pluginUseGHProxy.
+func (c Config) EffectiveUpdateUseGHProxy() bool {
+	if c.UpdateUseGHProxy != nil {
+		return *c.UpdateUseGHProxy
+	}
+	return c.PluginUseGHProxy
 }
 
 func BoolPtr(v bool) *bool { return &v }

@@ -1006,6 +1006,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	if a.pluginStoreKey(m, e, name) {
 		return
 	}
+	if a.appUpdateKey(m, e, name) {
+		return
+	}
 	switch name {
 	case "ctrl+enter":
 		if m.Accept != nil {

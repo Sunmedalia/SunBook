@@ -151,7 +151,11 @@ func run() (int, error) {
 	listDaemons := flag.Bool("list-daemons", false, "list running background project daemons")
 	killDaemon := flag.Bool("kill-daemon", false, "stop the background daemon matching the current or given directory")
 	killAllDaemons := flag.Bool("kill-all-daemons", false, "stop all running background daemons")
-	force := flag.Bool("force", false, "force stop background daemon(s) even when buffers have unsaved changes")
+	force := flag.Bool("force", false, "force stop background daemon(s) even when buffers have unsaved changes, or force reinstall with --update")
+	checkUpdate := flag.Bool("check-update", false, "check GitHub Releases for a newer SunBook version")
+	selfUpdate := flag.Bool("update", false, "download, verify, and install the latest SunBook release from GitHub")
+	updateGHProxy := flag.Bool("gh-proxy", false, "route --check-update / --update requests through gh-proxy.com directly")
+	stopDaemons := flag.Bool("stop-daemons", false, "safely stop running background daemons after --update (skips daemons with unsaved changes)")
 	showVersion := flag.Bool("version", false, "print version")
 	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
 
@@ -274,6 +278,25 @@ func run() (int, error) {
 		fmt.Println("Config:", *path)
 		return 0, nil
 	}
+	if *checkUpdate && *selfUpdate {
+		return 1, errors.New("--check-update and --update cannot be used together")
+	}
+	if *checkUpdate {
+		if flag.NArg() > 0 {
+			return 1, errors.New("--check-update does not accept positional arguments")
+		}
+		return 0, runCheckUpdate(context.Background(), os.Stdout, cfg, binfo, *updateGHProxy, nil)
+	}
+	if *selfUpdate {
+		if flag.NArg() > 0 {
+			return 1, errors.New("--update does not accept positional arguments")
+		}
+		return 0, runSelfUpdate(context.Background(), os.Stdout, os.Stderr, cfgPath, cfg, binfo, cliUpdateOptions{
+			ForceGHProxy:   *updateGHProxy,
+			ForceReinstall: *force,
+			StopDaemons:    *stopDaemons,
+		})
+	}
 
 	rawRemote := strings.TrimSpace(*remoteSpec)
 	posArg := flag.Arg(0)
@@ -332,6 +355,10 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 		app.SetConfigChangeNotifier(func(ctx context.Context) {
 			daemon.NotifyConfigChanged(ctx, cfgPath, "")
 		})
+		app.SetDaemonController(
+			func() ([]ui.DaemonInfo, error) { return listUIDaemons(cfgPath) },
+			func(targetID string, force bool) error { return killUIDaemon(cfgPath, targetID, force) },
+		)
 	}
 	return app.Run()
 }
@@ -471,53 +498,10 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 			}
 		},
 		ListDaemons: func() ([]ui.DaemonInfo, error) {
-			list, err := daemon.List(cfgPath)
-			if err != nil {
-				return nil, err
-			}
-			out := make([]ui.DaemonInfo, 0, len(list))
-			for _, item := range list {
-				out = append(out, ui.DaemonInfo{
-					ID:           item.ID,
-					PID:          item.PID,
-					Root:         item.Root,
-					Attached:     item.Attached,
-					OpenDocs:     item.OpenDocs,
-					DirtyDocs:    item.DirtyDocs,
-					Terminals:    item.Terminals,
-					StartedAt:    item.StartedAt,
-					SafeShutdown: item.SafeShutdown,
-				})
-			}
-			return out, nil
+			return listUIDaemons(cfgPath)
 		},
 		KillDaemon: func(targetID string, force bool) error {
-			list, err := daemon.List(cfgPath)
-			if err != nil {
-				return err
-			}
-			for _, item := range list {
-				if item.ID == targetID {
-					stopErr := daemon.StopDaemon(item, force, 4*time.Second)
-					if stopErr != nil {
-						var ue *daemon.UnsavedChangesError
-						if errors.As(stopErr, &ue) {
-							return &ui.DaemonUnsavedError{
-								Root:      ue.Root,
-								DirtyDocs: ue.DirtyDocs,
-							}
-						}
-						if errors.Is(stopErr, daemon.ErrShutdownRefused) {
-							return &ui.DaemonForceRequiredError{
-								Root:    item.Root,
-								Message: stopErr.Error(),
-							}
-						}
-					}
-					return stopErr
-				}
-			}
-			return fmt.Errorf("daemon %s is no longer running", targetID)
+			return killUIDaemon(cfgPath, targetID, force)
 		},
 	}
 

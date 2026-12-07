@@ -145,6 +145,9 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 	if a.pluginStoreMouse(m, x, y, fresh, wheel) {
 		return true
 	}
+	if a.appUpdateMouse(m, x, y, fresh, wheel) {
+		return true
+	}
 	if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
 		if m.Secret {
 			m.Cursor = text.Snap(m.Input, min(len(m.Input), m.InputOffset+max(0, x-m.InputRect.X)))

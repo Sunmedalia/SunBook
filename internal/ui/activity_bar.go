@@ -55,7 +55,7 @@ func (a *App) drawActivityBar() {
 		if a.hoverCommand == "app.settings" {
 			style = style.Background(a.colors.hover).Foreground(a.accent.GetForeground())
 		}
-		if a.modal != nil && (a.modal.Title == "Settings" || a.modal.Title == "Color Theme" || a.modal.Title == "File Icon Theme" || a.modal.Title == "Button & Sidebar Icons" || a.modal.Title == "Font Display") {
+		if a.modal != nil && (a.modal.Title == "Settings" || a.modal.Title == "SunBook Update" || a.modal.Title == "Color Theme" || a.modal.Title == "File Icon Theme" || a.modal.Title == "Button & Sidebar Icons" || a.modal.Title == "Font Display") {
 			style = style.Background(a.colors.selection).Foreground(a.accent.GetForeground())
 		}
 		face := rect{tile.X + 1, tile.Y + 1, tile.W - 2, 1}
