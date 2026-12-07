@@ -1275,7 +1275,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	}
 
 	if a.copyMode {
-		a.clearCopySelectionsExcept(copyBoxTerminal, paneID, 0)
+		a.clearCopySelectionsExcept(copyOwner{Kind: copyBoxTerminal, PaneID: paneID, TermTab: tab})
 	}
 
 	sbLen := terminalScrollbackLen(sess)

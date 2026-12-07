@@ -690,3 +690,243 @@ func TestCopyModeProblemsListUpdateInvalidatesShiftedSelection(t *testing.T) {
 		t.Fatalf("stale Problems selection remained highlighted after list update")
 	}
 }
+
+func TestCopyModeSamePaneTabSwitchClearsPreviousDocAndTerminalSelection(t *testing.T) {
+	t.Run("EditorTabsInSamePane", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		doc1Path := filepath.Join(a.root, "first.txt")
+		doc2Path := filepath.Join(a.root, "second.txt")
+		if err := os.WriteFile(doc1Path, []byte("KEEP_THIS\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(doc2Path, []byte("OTHER_TEXT\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.open(doc1Path); err != nil {
+			t.Fatal(err)
+		}
+		doc1 := a.view().Doc
+		if err := a.open(doc2Path); err != nil {
+			t.Fatal(err)
+		}
+		doc2 := a.view().Doc
+		p := a.activeEditorPane()
+		a.activateDocInPane(p, doc1)
+		a.draw()
+
+		a.key(altM())
+		cr := a.editorContentRect(p)
+
+		// Select "KEEP" in first tab.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y, cr.X+4, cr.Y)
+		waitClipboard(t, a, "KEEP")
+
+		// Switch to second tab in the SAME pane and select there.
+		a.activateDocInPane(p, doc2)
+		a.draw()
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y, cr.X+5, cr.Y)
+		waitClipboard(t, a, "OTHER")
+
+		// First tab's copy selection must already have been cleared when ownership moved to doc2.
+		if editorHasNonEmptySelection(p.ViewCache[doc1]) {
+			t.Fatalf("first tab retained stale selection after copying in second tab: %q", p.ViewCache[doc1].SelectedText())
+		}
+
+		// Exit Copy Mode, return to first tab, and type "X": must insert without replacing "KEEP".
+		a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+		if a.copyMode {
+			t.Fatal("Esc did not exit Copy Mode")
+		}
+		a.activateDocInPane(p, doc1)
+		a.key(tcell.NewEventKey(tcell.KeyRune, "X", tcell.ModNone))
+		if got := doc1.Buffer.String(); got != "KEEPX_THIS\n" {
+			t.Fatalf("typing X in first tab = %q, want %q", got, "KEEPX_THIS\n")
+		}
+	})
+
+	t.Run("TerminalTabsInSamePane", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.Shell = "/bin/sh"
+		a.showTerminal()
+		tab1 := a.terminalActive
+		a.feedTerminalTab(tab1, []byte("first_tab_token\r\n"))
+		a.newTerminal()
+		tab2 := a.terminalActive
+		a.feedTerminalTab(tab2, []byte("second_tab_token\r\n"))
+
+		termPane := a.paneForTerminalTab(tab1)
+		a.selectTerminalInPane(termPane, tab1)
+		a.draw()
+
+		a.key(altM())
+		r := termPane.BodyRect
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		click(a, r.X+2, r.Y)
+		click(a, r.X+2, r.Y)
+		waitClipboard(t, a, "first_tab_token")
+
+		a.selectTerminalInPane(termPane, tab2)
+		a.draw()
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		click(a, r.X+2, r.Y)
+		click(a, r.X+2, r.Y)
+		waitClipboard(t, a, "second_tab_token")
+
+		if tab1.selection.Active {
+			t.Fatal("first terminal tab retained stale Copy Mode selection after selecting in second tab")
+		}
+	})
+}
+
+func TestCopyModeReadingPreviewSelectionBoundToCommittedRender(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	doc := a.view().Doc
+	openStatic := func(body string) {
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "AsyncPreview",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: body},
+			},
+		})
+	}
+
+	openStatic("old_token\n")
+	a.draw()
+	p := a.pluginPreview()
+	waitUpdates(t, a, func() bool { return !p.Rendering && len(p.Rendered) > 0 })
+	a.draw()
+
+	a.key(altM())
+	cr := a.previewContentRect(p)
+
+	// Refresh to new_token and draw() to launch async layout (RenderBuffer already updated
+	// while p.Rendered still displays old_token until the goroutine posts back).
+	openStatic("new_token\n")
+	a.draw()
+
+	// Select while old_token is still displayed on screen before draining async render updates.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	click(a, cr.X+2, cr.Y)
+	click(a, cr.X+2, cr.Y)
+	// Initial selection captured old_token (either still on screen or invalidated once render commits).
+	for len(a.updates) > 0 {
+		fn := <-a.updates
+		fn()
+	}
+	waitUpdates(t, a, func() bool { return !p.Rendering && len(a.clipboardJobs) == 0 })
+
+	// Once the new_token render has committed, stale old_token selection must be invalidated
+	// and right-clicking MUST NOT copy new_token.
+	if a.copySel.Active {
+		t.Fatal("stale Reading selection survived async render commit")
+	}
+	a.clipboard.SetInternal("")
+	a.message = ""
+	rightClickMouse(a, cr.X+2, cr.Y)
+	if a.clipboard.Text != "" {
+		t.Fatalf("right-click after async render commit copied new content %q", a.clipboard.Text)
+	}
+}
+
+func TestCopyModeConsumesEnterWithoutSelectionInTerminalAndEditor(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	rec := attachRecordingBackend(t, a, a.terminalActive)
+	a.focus = "terminal"
+	a.key(altM())
+	if !a.copyMode {
+		t.Fatal("Alt+M did not enter Copy Mode")
+	}
+
+	// Pressing Enter in terminal with NO active selection must NOT send CR (\r) to child backend.
+	before := rec.flushVT(t, a.terminalActive.session)
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	after := rec.flushVT(t, a.terminalActive.session)
+	if after != before {
+		t.Fatalf("Enter without selection in Copy Mode sent bytes to terminal: before=%q after=%q", before, after)
+	}
+
+	// Pressing Enter in editor with NO active selection must NOT insert a newline.
+	a.focus = "editor"
+	ed := a.activeEditorPane()
+	doc := ed.activeView().Doc
+	doc.Buffer.Apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: "unchanged line"}}, nil, nil)
+	ed.activeView().Set(0, false)
+	orig := doc.Buffer.String()
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if doc.Buffer.String() != orig {
+		t.Fatalf("Enter without selection in Copy Mode mutated editor: got %q, want %q", doc.Buffer.String(), orig)
+	}
+}
+
+func TestCopyModeDiffSkipsPlaceholderHighlightButKeepsRealBlankLineHighlight(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	pair := gitservice.Comparison{
+		Path:     "blank.go",
+		OldLabel: "HEAD",
+		NewLabel: "Working",
+		Old:      "first_line\n\nlast_line\n",
+		New:      "first_line\n\nadded_one\nadded_two\nlast_line\n",
+		Patch:    "@@ -1,3 +1,5 @@\n first_line\n \n+added_one\n+added_two\n last_line\n",
+	}
+	a.comparison = newGitComparison(pair)
+	a.focus = "diff"
+	a.draw()
+
+	// Locate real blank row (OldNumber == 2) and synthetic placeholder row (OldNumber == 0).
+	realBlankRow, placeholderRow := -1, -1
+	for i, r := range a.comparison.Rows {
+		if r.OldNumber == 2 && r.Old == "" {
+			realBlankRow = i
+		}
+		if r.OldNumber == 0 && r.Added {
+			placeholderRow = i
+		}
+	}
+	if realBlankRow < 0 || placeholderRow < 0 {
+		t.Fatalf("expected both real blank row and placeholder row, got rows=%+v", a.comparison.Rows)
+	}
+
+	a.key(altM())
+	oldCR := a.diffContentRect(a.comparison, 0)
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	dragMouse(a, oldCR.X, oldCR.Y, oldCR.X+10, oldCR.Y+len(a.comparison.Rows)-1)
+	waitClipboard(t, a, "first_line\n\nlast_line")
+
+	a.draw()
+	// Real blank line on Old side MUST be highlighted with selection background.
+	_, realBlankSt, _ := a.screen.Get(oldCR.X, oldCR.Y+realBlankRow-a.comparison.Top)
+	if realBlankSt.GetBackground() != a.colors.selection {
+		t.Fatalf("real blank line row %d was not highlighted: bg=%v want=%v", realBlankRow, realBlankSt.GetBackground(), a.colors.selection)
+	}
+	// Synthetic alignment placeholder row on Old side MUST NOT be highlighted with selection background.
+	_, placeholderSt, _ := a.screen.Get(oldCR.X, oldCR.Y+placeholderRow-a.comparison.Top)
+	if placeholderSt.GetBackground() == a.colors.selection {
+		t.Fatalf("synthetic placeholder row %d should not be highlighted with selection background", placeholderRow)
+	}
+}

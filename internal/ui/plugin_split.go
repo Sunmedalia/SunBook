@@ -22,6 +22,7 @@ type pluginSplitPreview struct {
 	SourceRect                 rect
 	RenderWidth, RenderVersion int
 	RenderBuffer               *text.Buffer
+	RenderSeq                  uint64
 	Rendered                   []markdownLine
 	Rendering                  bool
 	Due                        time.Time
@@ -320,6 +321,10 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 	p.RenderWidth, p.RenderBuffer, p.RenderVersion = width, b, b.Version
 	if b.Len() > 1<<20 {
 		p.Rendered = []markdownLine{{{Text: "Preview limit: 1 MiB", Role: mdMuted}}}
+		p.RenderSeq++
+		if a.copySel.Kind == copyBoxPreview && a.copySel.Reading {
+			a.clearPreviewCopySelection()
+		}
 		return
 	}
 	version, source := b.Version, b.String()
@@ -333,6 +338,10 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 			p.Rendering = false
 			if p.contentBuffer() == b && b.Version == version {
 				p.Rendered = lines
+				p.RenderSeq++
+				if a.copySel.Kind == copyBoxPreview && a.copySel.Reading {
+					a.clearPreviewCopySelection()
+				}
 			} else {
 				p.RenderWidth = -1
 			}

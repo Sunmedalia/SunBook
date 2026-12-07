@@ -62,6 +62,9 @@ type surfaceSelection struct {
 	RenderBuffer  *text.Buffer
 	RenderVersion int
 	RenderWidth   int
+	RenderSeq     uint64
+	RenderedHead  *markdownLine
+	RenderedLen   int
 	DocBuffer     *text.Buffer
 	DocVersion    int
 	Comparison    *gitComparison
@@ -141,9 +144,9 @@ func (a *App) clearCopyOwnerSelection() {
 	}
 }
 
-func (a *App) clearCopySelectionsExcept(kind copyBoxKind, paneID, diffPane int) {
+func (a *App) clearCopySelectionsExcept(next copyOwner) {
 	if a.copySel.Active {
-		same := a.copySel.Kind == kind && a.copySel.PaneID == paneID && a.copySel.DiffPane == diffPane
+		same := a.copySel.Kind == next.Kind && a.copySel.PaneID == next.PaneID && a.copySel.DiffPane == next.DiffPane
 		if !same {
 			a.copySel = surfaceSelection{}
 		}
@@ -152,7 +155,7 @@ func (a *App) clearCopySelectionsExcept(kind copyBoxKind, paneID, diffPane int) 
 	if owner.Kind == copyBoxNone {
 		return
 	}
-	if owner.Kind == kind && owner.PaneID == paneID && owner.DiffPane == diffPane {
+	if owner == next {
 		return
 	}
 	a.clearCopyOwnerSelection()
@@ -316,17 +319,13 @@ func (a *App) handleCopyModeKey(e *tcell.EventKey, name string) bool {
 	if !isCopyContentFocus(a.focus) {
 		return false
 	}
-	if name == "ctrl+c" || name == "ctrl+shift+c" {
-		// Always consume Ctrl+C / Ctrl+Shift+C inside content boxes while Copy Mode
-		// is active so a cleared/empty selection never falls through to edit.copy on
-		// a background editor or sends SIGINT to a terminal.
+	if name == "ctrl+c" || name == "ctrl+shift+c" || name == "enter" {
+		// Always consume Ctrl+C / Ctrl+Shift+C / Enter inside content boxes while
+		// Copy Mode is active so an empty or cleared selection never falls through
+		// to edit.copy on a background editor, inserts a newline in the editor,
+		// jumps away in Problems, or sends ^C / CR to a terminal.
 		a.copyActiveSelectionForFocus()
 		return true
-	}
-	if name == "enter" {
-		if a.copyActiveSelectionForFocus() {
-			return true
-		}
 	}
 	return false
 }
@@ -430,7 +429,7 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 		return false
 	}
 	b := v.Doc.Buffer
-	a.clearCopySelectionsExcept(copyBoxEditor, p.ID, 0)
+	a.clearCopySelectionsExcept(copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc})
 	a.setActivePane(p)
 	a.completion = nil
 	a.clearInlineCompletion()
@@ -829,14 +828,19 @@ func (a *App) validateCopySurfaceSelection() bool {
 		if p == nil || p != s.Preview || p.Reading != s.Reading {
 			return invalidate()
 		}
+		if p.Reading {
+			var curHead *markdownLine
+			if len(p.Rendered) > 0 {
+				curHead = &p.Rendered[0]
+			}
+			if p.RenderSeq != s.RenderSeq || len(p.Rendered) != s.RenderedLen || curHead != s.RenderedHead {
+				return invalidate()
+			}
+			return true
+		}
 		buf := p.contentBuffer()
 		if buf == nil || buf != s.DocBuffer || buf.Version != s.DocVersion {
 			return invalidate()
-		}
-		if p.Reading {
-			if p.RenderBuffer != s.RenderBuffer || p.RenderVersion != s.RenderVersion || p.RenderWidth != s.RenderWidth {
-				return invalidate()
-			}
 		}
 		return true
 	case copyBoxDiff:
@@ -942,7 +946,7 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		return false
 	}
 
-	a.clearCopySelectionsExcept(kind, paneID, diffPane)
+	a.clearCopySelectionsExcept(copyOwner{Kind: kind, PaneID: paneID, DiffPane: diffPane})
 
 	row := info.top + (y - info.contentRect.Y)
 	if row < 0 || row >= info.lineCount {
@@ -973,6 +977,11 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		sel.RenderBuffer = preview.RenderBuffer
 		sel.RenderVersion = preview.RenderVersion
 		sel.RenderWidth = preview.RenderWidth
+		sel.RenderSeq = preview.RenderSeq
+		sel.RenderedLen = len(preview.Rendered)
+		if len(preview.Rendered) > 0 {
+			sel.RenderedHead = &preview.Rendered[0]
+		}
 		sel.DocBuffer = buf
 		if buf != nil {
 			sel.DocVersion = buf.Version
@@ -1159,19 +1168,23 @@ func (a *App) finishSurfaceSelectDrag() {
 
 // Rendering helpers: strictly clipped highlight inside contentRect + zero-layout-shift boundary cue.
 
-func (a *App) highlightSurfaceSelection(contentRect rect, top, left, lineCount int, sel surfaceSelection) {
-	if !sel.Active || contentRect.W <= 0 || contentRect.H <= 0 || lineCount <= 0 {
+func (a *App) highlightSurfaceSelection(info surfaceViewInfo, sel surfaceSelection) {
+	contentRect := info.contentRect
+	if !sel.Active || contentRect.W <= 0 || contentRect.H <= 0 || info.lineCount <= 0 {
 		return
 	}
 	start, end := sel.ordered()
 	for dy := 0; dy < contentRect.H; dy++ {
-		row := top + dy
-		if row < start.Row || row > end.Row || row >= lineCount {
+		row := info.top + dy
+		if row < start.Row || row > end.Row || row >= info.lineCount {
+			continue
+		}
+		if _, skip := info.lineAt(row); skip {
 			continue
 		}
 		y := contentRect.Y + dy
 		for dx := 0; dx < contentRect.W; dx++ {
-			col := left + dx
+			col := info.left + dx
 			x := contentRect.X + dx
 			str, st, w := a.screen.Get(x, y)
 			if w == 0 {
@@ -1206,7 +1219,7 @@ func (a *App) highlightPreviewSelection(p *pluginSplitPreview) {
 	if !ok {
 		return
 	}
-	a.highlightSurfaceSelection(info.contentRect, info.top, info.left, info.lineCount, a.copySel)
+	a.highlightSurfaceSelection(info, a.copySel)
 }
 
 func (a *App) highlightDiffSelection(c *gitComparison, diffPane int) {
@@ -1217,7 +1230,7 @@ func (a *App) highlightDiffSelection(c *gitComparison, diffPane int) {
 	if !ok {
 		return
 	}
-	a.highlightSurfaceSelection(info.contentRect, info.top, info.left, info.lineCount, a.copySel)
+	a.highlightSurfaceSelection(info, a.copySel)
 }
 
 func (a *App) highlightProblemsSelection(p *pane) {
@@ -1228,7 +1241,7 @@ func (a *App) highlightProblemsSelection(p *pane) {
 	if !ok {
 		return
 	}
-	a.highlightSurfaceSelection(info.contentRect, info.top, info.left, info.lineCount, a.copySel)
+	a.highlightSurfaceSelection(info, a.copySel)
 }
 
 func (a *App) copyBoxAt(x, y int) (copyBoxRef, string) {
