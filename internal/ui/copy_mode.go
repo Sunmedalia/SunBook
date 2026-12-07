@@ -1084,6 +1084,41 @@ func surfaceColForScreenX(line string, tabSize, left, dx, width int) int {
 	return col
 }
 
+// surfaceLineHasVisibleContent reports whether at least one grapheme of line is
+// rendered inside the horizontal viewport [left, left+width), matching the
+// clipping rules of drawComparisonLineWithDiffs and surfaceHitColForScreenX.
+func surfaceLineHasVisibleContent(line string, tabSize, left, width int) bool {
+	if line == "" || width <= 0 {
+		return false
+	}
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	col := 0
+	g := uniseg.NewGraphemes(line)
+	for g.Next() {
+		str := g.Str()
+		gw := max(1, g.Width())
+		if str == "\t" {
+			gw = tabSize - col%tabSize
+		}
+		endCol := col + gw - 1
+		if col-left >= width {
+			break
+		}
+		if endCol >= left {
+			if str == "\t" {
+				return true
+			}
+			if !(left > 0 && col < left) && col-left+gw <= width {
+				return true
+			}
+		}
+		col += gw
+	}
+	return false
+}
+
 func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSplitPreview, comp *gitComparison, diffPane int, x, y int, mod tcell.ModMask) bool {
 	info, ok := a.surfaceInfoFor(kind, paneID, preview, comp, diffPane)
 	if !ok || !info.contentRect.contains(x, y) || info.lineCount == 0 {
@@ -1152,7 +1187,7 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 			sel.Mode = 0
 		}
 	case 3:
-		if !skip {
+		if !skip && surfaceLineHasVisibleContent(line, info.tabSize, info.left, info.contentRect.W) {
 			sel.Active = true
 			sel.Anchor = surfacePos{Row: row, Col: 0}
 			sel.Head = surfacePos{Row: row, Col: surfaceLineEndCol}

@@ -1701,3 +1701,167 @@ func TestCopyModeAndTerminalSelectModeMutualExclusionAndAltScreenWheel(t *testin
 		t.Fatalf("Copy Mode failed to block AltScreen wheel when selectMode flag also set: got %q, want unchanged %q", got, "\x1b[<64;2;1M")
 	}
 }
+
+func TestCopyModePendingTerminalDragAnchorTrackedOnOutputEviction(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(t, a, tab)
+	a.setTerminalTabScrollbackSize(tab, 20)
+
+	var sb strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&sb, "line_%03d\r\n", i)
+	}
+	a.feedTerminalTab(tab, []byte(sb.String()))
+	sbLen := terminalScrollbackLen(tab.session)
+	if sbLen != 20 {
+		t.Fatalf("expected full scrollback of 20 lines, got %d", sbLen)
+	}
+
+	a.key(altM())
+	a.draw()
+	cr := a.terminalContentRect(a.activePanelPane())
+
+	// 1. Press on top live-screen row without moving yet, then let output scroll it into
+	// full scrollback (evicting oldest row). Anchor must migrate with the original row.
+	wantTop := string(extractTerminalLineText(tab.session, sbLen, nil))
+	wantNext := string(extractTerminalLineText(tab.session, sbLen+1, nil))
+	if wantTop == "" || wantNext == "" || wantTop == wantNext {
+		t.Fatalf("unexpected live top rows: top=%q next=%q", wantTop, wantNext)
+	}
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "termSelect" || tab.selection.Active || tab.selection.Anchor.Row != sbLen {
+		t.Fatalf("expected pending drag anchor at row %d: drag=%q active=%v anchor=%+v", sbLen, a.drag, tab.selection.Active, tab.selection.Anchor)
+	}
+
+	a.feedTerminalTab(tab, []byte("line_999\r\n"))
+	if a.drag != "termSelect" || tab.selection.Anchor.Row != sbLen-1 {
+		t.Fatalf("pending drag anchor did not migrate on eviction: drag=%q anchor=%+v wantRow=%d", a.drag, tab.selection.Anchor, sbLen-1)
+	}
+
+	// Drag horizontally from the original screen row and release: selection must start
+	// from the migrated original line (wantTop), not silently become only wantNext.
+	a.mouse(tcell.NewEventMouse(cr.X+len(wantNext)-1, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+len(wantNext)-1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitClipboard(t, a, wantTop+"\n"+wantNext)
+
+	// 2. Press on oldest scrollback row (row 0) without moving yet; output eviction drops
+	// row 0 and must cancel the pending drag so subsequent drag/release copies nothing.
+	a.scrollTerminalToTop()
+	a.draw()
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "termSelect" || tab.selection.Active || tab.selection.Anchor.Row != 0 {
+		t.Fatalf("expected pending drag anchor at row 0: drag=%q active=%v anchor=%+v", a.drag, tab.selection.Active, tab.selection.Anchor)
+	}
+	a.feedTerminalTab(tab, []byte("evict_oldest\r\n"))
+	if a.drag == "termSelect" || tab.selection.Active {
+		t.Fatalf("evicting pending drag anchor row did not cancel drag: drag=%q active=%v", a.drag, tab.selection.Active)
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+6, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+6, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	if tab.selection.Active || a.clipboard.Text != "" {
+		t.Fatalf("continued drag after evicted pending anchor selected/copied: active=%v clip=%q", tab.selection.Active, a.clipboard.Text)
+	}
+
+	// 3. Pending drag anchor overwritten in place in AltScreen must also cancel drag.
+	a.feedTerminalTab(tab, []byte("\x1b[?1049h\x1b[2J\x1b[Hold_token\r\n"))
+	a.draw()
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "termSelect" || tab.selection.Active {
+		t.Fatalf("expected pending AltScreen drag: drag=%q active=%v", a.drag, tab.selection.Active)
+	}
+	a.feedTerminalTab(tab, []byte("\x1b[1;1Hnew_value"))
+	if a.drag == "termSelect" || tab.selection.Active {
+		t.Fatalf("in-place overwrite of pending drag anchor did not cancel drag: drag=%q active=%v", a.drag, tab.selection.Active)
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+8, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+8, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	if tab.selection.Active || a.clipboard.Text != "" {
+		t.Fatalf("continued drag after AltScreen pending anchor overwrite selected/copied: active=%v clip=%q", tab.selection.Active, a.clipboard.Text)
+	}
+}
+
+func TestCopyModeTripleClickOffscreenRowCopiesNothingButVisibleRowCopiesFullLine(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	doc := a.view().Doc
+	a.openPluginSplit(&pluginOutcome{
+		doc:     doc,
+		buffer:  doc.Buffer,
+		version: doc.Buffer.Version,
+		result: plugin.Result{
+			Title: "OffscreenTripleClick",
+			Preview: &plugin.Preview{
+				Kind: "markdown",
+				Mode: "static",
+				Text: "1234567中\nshort\n1234567中ab\n",
+			},
+		},
+	})
+	a.togglePluginSplitMode() // Source view
+	a.focus = "markdown"
+	a.draw()
+
+	// Pan right once (left=8):
+	// - row 0 ("1234567中"): cols 0..6 off-screen, '中' clipped -> completely blank
+	// - row 1 ("short"): cols 0..4 off-screen -> completely blank
+	// - row 2 ("1234567中ab"): "ab" visible at dx=1..2 -> visible row
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+	p := a.pluginPreview()
+	if p.Left != 8 {
+		t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
+	}
+	a.draw()
+	cr := a.previewContentRect(p)
+
+	a.key(altM())
+	tripleClick := func(x, y int) {
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		for range 3 {
+			a.mouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+			a.mouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
+		}
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	}
+
+	// Row 0 (clipped wide char, nothing visible): triple-click must NOT copy "1234567中".
+	tripleClick(cr.X, cr.Y)
+	if a.copySel.Active || a.clipboard.Text != "" {
+		t.Fatalf("triple-click on fully clipped wide-char row selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+	}
+
+	// Row 1 (short ASCII scrolled off-screen, nothing visible): triple-click must NOT copy "short".
+	tripleClick(cr.X, cr.Y+1)
+	if a.copySel.Active || a.clipboard.Text != "" {
+		t.Fatalf("triple-click on fully off-screen ASCII row selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+	}
+
+	// Row 2 ("ab" is visible): triple-click must preserve full-line copy ("1234567中ab").
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	for range 3 {
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y+2, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y+2, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, "1234567中ab")
+}
