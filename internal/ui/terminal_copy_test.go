@@ -147,6 +147,7 @@ func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) 
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	hasButton := func(cmd string) bool {
 		a.draw()
@@ -316,6 +317,7 @@ func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	var lines strings.Builder
 	lines.WriteString("OLDEST_SCROLLBACK_TARGET\r\n")
@@ -347,6 +349,7 @@ func TestTerminalSelectModeKeyboardNavigationAndCopy(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H"+
@@ -426,6 +429,7 @@ func TestTerminalCopyVisibleOutputCommand(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[2J\x1b[H\r\n"+
@@ -573,6 +577,7 @@ func TestTerminalConcealedCellsExcludedFromRenderAndCopy(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[2J\x1b[H"+
@@ -778,6 +783,8 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 		pane1, pane2 = pane2, pane1
 	}
 	tab1, tab2 := pane1.ActiveTerm, pane2.ActiveTerm
+	attachRecordingBackend(t, a, tab1)
+	attachRecordingBackend(t, a, tab2)
 
 	a.feedTerminalTab(tab1, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[HPANE_ONE_ALPHA\r\n"))
 	a.feedTerminalTab(tab2, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[HPANE_TWO_OMEGA\r\n"))

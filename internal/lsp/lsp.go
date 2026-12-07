@@ -188,7 +188,7 @@ func pathForOS(uri, goos string) string {
 	if u.Host != "" && u.Host != "localhost" {
 		return ""
 	}
-	return filepath.FromSlash(u.Path)
+	return u.Path
 }
 
 func isASCIILetter(b byte) bool {

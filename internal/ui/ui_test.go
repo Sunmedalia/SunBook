@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,27 @@ func testShell() string {
 		return "cmd.exe"
 	}
 	return "/bin/sh"
+}
+
+func waitWindowsShellReady(t testing.TB, a *App, tab *terminalTab) {
+	t.Helper()
+	if runtime.GOOS != "windows" || tab == nil || tab.session == nil {
+		return
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for !strings.Contains(tab.session.VT.String(), ">") {
+		if time.Now().After(deadline) {
+			return
+		}
+		select {
+		case f := <-a.updates:
+			f()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	for len(a.updates) > 0 {
+		(<-a.updates)()
+	}
 }
 
 func requirePython3(t testing.TB) string {

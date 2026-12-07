@@ -11,6 +11,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/lsp"
 )
 
 func TestTerminalFullSGRHyperlinksAndCursorStyle(t *testing.T) {
@@ -103,6 +104,7 @@ func TestTerminalMouseSelectionScrollbarKeyboardAndPinOnRead(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	var lines strings.Builder
 	for i := 1; i <= 50; i++ {
@@ -184,6 +186,7 @@ func TestTerminalFindOverlaySearchJumpCaseAndHighlight(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.term.Feed([]byte("FIRST Error: alpha\r\n" + strings.Repeat("filler line\r\n", 30) + "SECOND error: beta\r\n"))
 	a.draw()
@@ -239,12 +242,13 @@ func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 	a.showTerminal()
 	a.togglePanelMaximize()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 	if !a.panelMaximized {
 		t.Fatal("panel did not maximize")
 	}
 
 	// Report OSC 7 CWD to sub/ and render relative path:line:col + Python traceback.
-	a.feedTerminalTab(a.terminalActive, []byte("\x1b]7;file://"+subDir+"\x07\x1b[2J\x1b[Hdemo.go:7:4\r\nFile \"demo.go\", line 4\r\n"))
+	a.feedTerminalTab(a.terminalActive, []byte("\x1b]7;"+lsp.URI(subDir)+"\x07\x1b[2J\x1b[Hdemo.go:7:4\r\nFile \"demo.go\", line 4\r\n"))
 	a.draw()
 
 	r := a.panelRect
@@ -303,7 +307,12 @@ func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
 
 	// Exit with non-zero status: clicking keeps output intact; Enter restarts in-place preserving ID and customName.
-	first.session.Paste("exit 7\n")
+	waitWindowsShellReady(t, a, first)
+	exitCmd := "exit 7\n"
+	if runtime.GOOS == "windows" {
+		exitCmd = "exit 7\r"
+	}
+	first.session.Paste(exitCmd)
 	waitUpdates(t, a, func() bool { return first.exited })
 	if first.exitCode != 7 {
 		t.Fatalf("exitCode = %d, want 7", first.exitCode)
@@ -763,6 +772,7 @@ func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	waitWindowsShellReady(t, a, a.terminalActive)
 
 	findButton := func(id string) *button {
 		a.draw()

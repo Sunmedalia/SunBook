@@ -276,6 +276,13 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 
 	var si windows.StartupInfoEx
 	si.StartupInfo.Cb = uint32(unsafe.Sizeof(si))
+	// Force STARTF_USESTDHANDLES with zero handles so the child binds to the
+	// pseudo console instead of inheriting redirected parent stdio pipes
+	// (e.g. under go test or piped invocations).
+	si.StartupInfo.Flags = windows.STARTF_USESTDHANDLES
+	si.StartupInfo.StdInput = 0
+	si.StartupInfo.StdOutput = 0
+	si.StartupInfo.StdErr = 0
 	si.ProcThreadAttributeList = attrList.List()
 
 	var pi windows.ProcessInformation
@@ -385,7 +392,7 @@ func (s *Session) waitLocalPTY(readDone <-chan struct{}) (int, error) {
 	lp.closePseudoConsole()
 	select {
 	case <-readDone:
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(time.Second):
 	}
 	close(lp.readDone)
 	return code, waitErr

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -340,6 +341,9 @@ drainedAfterSlow:
 }
 
 func TestSystemMonitorExampleRunsInsidePlatformSandbox(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("examples/system-monitor Python script uses POSIX os.statvfs; native Go plugins/system-monitor is tested on Windows")
+	}
 	requirePython3CommandName(t)
 	src, err := filepath.Abs("../../examples/system-monitor")
 	if err != nil {
