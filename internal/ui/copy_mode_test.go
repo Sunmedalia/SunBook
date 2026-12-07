@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func dragMouse(a *App, x1, y1, x2, y2 int) {
@@ -2258,4 +2260,197 @@ func TestCopyModeTerminalBidirectionalWordDragPreservesAnchorWord(t *testing.T) 
 	a.mouse(tcell.NewEventMouse(cr.X+12, cr.Y, tcell.Button1, tcell.ModNone))
 	a.mouse(tcell.NewEventMouse(cr.X+12, cr.Y, tcell.ButtonNone, tcell.ModNone))
 	waitClipboard(t, a, "gamma delta\nsecond_line_word")
+}
+
+func TestCopyModeEditorDoubleClickClippedOrOffscreenSkipsHiddenText(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.WordWrap = "off"
+	a.draw()
+
+	p := a.activeEditorPane()
+	cr := a.editorContentRect(p)
+	// Make line 0 length cr.W+7 so pressing End scrolls horizontally by exactly 8 columns.
+	longLine := strings.Repeat("a", cr.W+7)
+	a.view().Doc.Buffer = text.New(longLine + "\n1234567中\n1234567中ab\n")
+	a.view().Set(0, false)
+	a.draw()
+
+	a.key(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModNone))
+	a.draw()
+	v := a.view()
+	if v.Left != 8 {
+		t.Fatalf("expected horizontal scroll v.Left == 8 after End on long line, got %d", v.Left)
+	}
+	cr = a.editorContentRect(p)
+	if c0, _, _ := a.screen.Get(cr.X, cr.Y+1); c0 != " " {
+		t.Fatalf("expected blank cell at row 1 dx=0 when wide char is clipped, got %q", c0)
+	}
+	r2c0, _, _ := a.screen.Get(cr.X, cr.Y+2)
+	r2c1, _, _ := a.screen.Get(cr.X+1, cr.Y+2)
+	r2c2, _, _ := a.screen.Get(cr.X+2, cr.Y+2)
+	if r2c0 != " " || r2c1 != "a" || r2c2 != "b" {
+		t.Fatalf("expected row 2 visible cells [\" \", \"a\", \"b\"], got [%q, %q, %q]", r2c0, r2c1, r2c2)
+	}
+
+	a.key(altM())
+	clickN := func(n, x, y int) {
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		for range n {
+			a.mouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+			a.mouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
+		}
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	}
+
+	// 1. Double-click clipped wide-char blank cell on row 1: must NOT copy "1234567中".
+	clickN(2, cr.X, cr.Y+1)
+	if editorHasNonEmptySelection(v) || a.clipboard.Text != "" {
+		t.Fatalf("editor double-click on clipped blank cell selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(v), a.clipboard.Text)
+	}
+
+	// 2. Double-click past end of row 1: must NOT select or copy.
+	clickN(2, cr.X+3, cr.Y+1)
+	if editorHasNonEmptySelection(v) || a.clipboard.Text != "" {
+		t.Fatalf("editor double-click past line end selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(v), a.clipboard.Text)
+	}
+
+	// 3. Triple-click completely clipped/offscreen row 1: must NOT copy off-screen text.
+	clickN(3, cr.X, cr.Y+1)
+	if editorHasNonEmptySelection(v) || a.clipboard.Text != "" {
+		t.Fatalf("editor triple-click on fully offscreen row selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(v), a.clipboard.Text)
+	}
+
+	// 4. Double-click clipped blank slot on row 2 (dx=0 before "ab"): must NOT copy.
+	clickN(2, cr.X, cr.Y+2)
+	if editorHasNonEmptySelection(v) || a.clipboard.Text != "" {
+		t.Fatalf("editor double-click on row 2 clipped slot selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(v), a.clipboard.Text)
+	}
+
+	// 5. Double-click visible 'a' on row 2 (dx=1): copies visible "ab" matching highlight.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	for range 2 {
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y+2, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y+2, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, "ab")
+
+	// 6. Double-click blank area below EOF: must NOT select or copy last word.
+	clickN(2, cr.X, cr.Y+5)
+	if editorHasNonEmptySelection(v) || a.clipboard.Text != "" {
+		t.Fatalf("editor double-click below EOF selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(v), a.clipboard.Text)
+	}
+}
+
+func TestCopyModeProblemsDragPreservedOnUnrelatedLSPDiagnosticsAndCancelledOnShift(t *testing.T) {
+	a, _ := testApp(t)
+	dir := a.root
+	a.cfg.FilePath = ""
+	mock := &mockLSPBackend{LocalBackend: workspace.NewLocalBackend()}
+	a.ws = mock
+	a.cfg.Servers["go"] = config.Server{Command: "mock-gopls"}
+
+	beforePath := filepath.Join(dir, "00_before.go")
+	aPath := filepath.Join(dir, "a.go")
+	zPath := filepath.Join(dir, "z.go")
+	for _, p := range []string{beforePath, aPath, zPath} {
+		if err := os.WriteFile(p, []byte("package main\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	if err := a.open(aPath); err != nil {
+		t.Fatalf("open %s: %v", aPath, err)
+	}
+	if err := a.open(zPath); err != nil {
+		t.Fatalf("open %s: %v", zPath, err)
+	}
+	if err := a.open(beforePath); err != nil {
+		t.Fatalf("open %s: %v", beforePath, err)
+	}
+
+	waitUpdates(t, a, func() bool {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		return len(mock.conns) > 0 && a.clients["go"] != nil
+	})
+	mock.mu.Lock()
+	srvConn := mock.conns[0]
+	mock.mu.Unlock()
+
+	publishDiag := func(path, msg string) {
+		t.Helper()
+		if err := srvConn.Notify(context.Background(), "textDocument/publishDiagnostics", lsp.Diagnostics{
+			URI: lsp.URI(path),
+			Diagnostics: []lsp.Diagnostic{{
+				Severity: 1,
+				Message:  msg,
+				Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 4}},
+			}},
+		}); err != nil {
+			t.Fatalf("notify publishDiagnostics(%s): %v", path, err)
+		}
+	}
+
+	// Publish initial diagnostic on a.go (row 0).
+	publishDiag(aPath, "first_a_problem")
+	waitUpdates(t, a, func() bool { return len(a.problems()) == 1 })
+
+	a.execute("view.problems")
+	a.draw()
+	a.key(altM())
+	cr := a.problemsContentRect(a.activePanelPane())
+
+	// 1. Start dragging row 0 (a.go) and keep mouse button held while LSP publishes
+	// an unrelated diagnostic on z.go (sorts after a.go at row 1).
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+14, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "surfaceSelect" || !a.copySel.Active || a.copySel.Kind != copyBoxProblems {
+		t.Fatalf("expected active Problems drag before LSP update: drag=%q sel=%+v", a.drag, a.copySel)
+	}
+	wantCopied := a.extractSurfaceSelection(a.copySel)
+	if wantCopied == "" {
+		t.Fatal("expected non-empty dragged slice on a.go")
+	}
+
+	publishDiag(zPath, "later_z_problem")
+	waitUpdates(t, a, func() bool { return len(a.problems()) == 2 })
+	if a.drag != "surfaceSelect" || !a.copySel.Active {
+		t.Fatalf("unrelated trailing LSP diagnostic cancelled Problems drag: drag=%q active=%v", a.drag, a.copySel.Active)
+	}
+
+	// Releasing mouse button must still auto-copy the dragged a.go selection.
+	a.mouse(tcell.NewEventMouse(cr.X+14, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitClipboard(t, a, wantCopied)
+
+	// 2. Start dragging row 0 (a.go) again, then publish a diagnostic on 00_before.go
+	// that prepends before a.go (shifting row 0). This MUST cancel the drag.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+14, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "surfaceSelect" || !a.copySel.Active {
+		t.Fatalf("expected active Problems drag before prepended LSP update: drag=%q active=%v", a.drag, a.copySel.Active)
+	}
+
+	publishDiag(beforePath, "prepended_problem")
+	waitUpdates(t, a, func() bool {
+		probs := a.problems()
+		return len(probs) == 3 && strings.Contains(probs[0].Label, "00_before.go")
+	})
+	if a.drag == "surfaceSelect" || a.copySel.Active {
+		t.Fatalf("prepended LSP diagnostic shifting row 0 did not cancel Problems drag: drag=%q active=%v", a.drag, a.copySel.Active)
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+14, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	if a.clipboard.Text != "" {
+		t.Fatalf("release after cancelled shifted Problems drag copied %q, want empty", a.clipboard.Text)
+	}
 }

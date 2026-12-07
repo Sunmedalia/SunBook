@@ -367,7 +367,7 @@ func (a *App) startLanguage(d *editor.Document) {
 				for _, d := range a.docs {
 					if lsp.URI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
 						a.diagnostics[diag.URI] = diag
-						a.clearProblemsCopySelection()
+						a.reconcileProblemsCopySelection()
 						a.cachedDiagnostics(d)
 						break
 					}

@@ -82,16 +82,17 @@ type surfaceSelection struct {
 }
 
 type surfaceDragState struct {
-	Kind       copyBoxKind
-	PaneID     int
-	Preview    *pluginSplitPreview
-	Comparison *gitComparison
-	DiffPane   int
-	AnchorRow  int
-	AnchorLo   int
-	AnchorHi   int
-	LastX      int
-	LastY      int
+	Kind        copyBoxKind
+	PaneID      int
+	Preview     *pluginSplitPreview
+	Comparison  *gitComparison
+	DiffPane    int
+	AnchorRow   int
+	AnchorLo    int
+	AnchorHi    int
+	AnchorLabel string
+	LastX       int
+	LastY       int
 }
 
 func (s surfaceSelection) ordered() (surfacePos, surfacePos) {
@@ -515,6 +516,122 @@ func (a *App) offsetAtPaneClamped(p *pane, cr rect, x, y int) int {
 	return a.offsetAtPane(p, cx, cy)
 }
 
+func advanceInlineVirtualCol(col, tabSize int, iv editor.InlineVirtual) int {
+	if iv.Kind != editor.InlineVirtualGhost && iv.PaddingLeft {
+		col++
+	}
+	state := -1
+	rest := iv.Text
+	for len(rest) > 0 {
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
+		if str == "\t" {
+			gw = tabSize - col%tabSize
+		}
+		col += gw
+	}
+	if iv.Kind != editor.InlineVirtualGhost && iv.PaddingRight {
+		col++
+	}
+	return col
+}
+
+// editorCopyHit tests whether screen cell (x, y) inside cr lands on an actually
+// rendered buffer grapheme (matching drawEditorPane's horizontal clipping rules),
+// distinguishing visible character hits from insertion-point hits on blank space
+// past line end, below EOF, virtual blocks/inlays, or clipped wide-char slots.
+func (a *App) editorCopyHit(p *pane, v *editor.View, cr rect, x, y int) (hitPos int, hit bool, rowHasVisible bool, visStartOff, visEndOff int) {
+	if p == nil || v == nil || v.Doc == nil || v.Doc.Buffer == nil || cr.W <= 0 || cr.H <= 0 {
+		return 0, false, false, 0, 0
+	}
+	b := v.Doc.Buffer
+	tabSize := max(1, a.docTabSize(v.Doc))
+	left := v.Left
+	if a.cfg.WordWrap == "on" {
+		left = 0
+	}
+
+	dy := y - cr.Y
+	var logicalRow, startByte, endByte int
+	var inlays []editor.InlineVirtual
+	if rows := p.EditorRows; len(rows) > 0 {
+		if dy < 0 || dy >= len(rows) {
+			return 0, false, false, 0, 0
+		}
+		dr := rows[dy]
+		if dr.Kind == editor.DisplayRowVirtualBlock {
+			return 0, false, false, 0, 0
+		}
+		logicalRow, startByte, endByte, inlays = dr.LogicalRow, dr.StartByte, dr.EndByte, dr.Inlays
+	} else {
+		logicalRow = v.Top + dy
+		if logicalRow < 0 || logicalRow >= b.LineCount() {
+			return 0, false, false, 0, 0
+		}
+		startByte = 0
+		endByte = len(b.Line(logicalRow))
+	}
+	if logicalRow < 0 || logicalRow >= b.LineCount() {
+		return 0, false, false, 0, 0
+	}
+	line := b.Line(logicalRow)
+	startByte = max(0, min(startByte, len(line)))
+	endByte = max(startByte, min(endByte, len(line)))
+	lineOffset := b.LineStart(logicalRow)
+	rawCol := left + max(0, x-cr.X)
+
+	col := 0
+	inlayIdx := 0
+	byteOff := startByte
+	state := -1
+	rest := line[startByte:endByte]
+	visLo, visHi := -1, -1
+
+	for len(rest) > 0 {
+		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset <= byteOff {
+			col = advanceInlineVirtualCol(col, tabSize, inlays[inlayIdx])
+			inlayIdx++
+		}
+		var str string
+		var boundaries int
+		str, rest, boundaries, state = uniseg.StepString(rest, state)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
+		if str == "\t" {
+			gw = tabSize - col%tabSize
+		}
+		endCol := col + gw - 1
+		if col-left >= cr.W {
+			break
+		}
+		visible := endCol >= left
+		if visible && str != "\t" {
+			if (left > 0 && col < left) || col-left+gw > cr.W {
+				visible = false
+			}
+		}
+		if visible {
+			rowHasVisible = true
+			if visLo < 0 {
+				visLo = byteOff
+			}
+			visHi = byteOff + len(str)
+			if rawCol >= col && rawCol <= endCol {
+				hit = true
+				hitPos = lineOffset + byteOff
+			}
+		}
+		col += gw
+		byteOff += len(str)
+	}
+	if rowHasVisible {
+		visStartOff = lineOffset + visLo
+		visEndOff = lineOffset + visHi
+	}
+	return hitPos, hit, rowHasVisible, visStartOff, visEndOff
+}
+
 func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	if p == nil || p.Kind != paneEditor {
 		return false
@@ -535,6 +652,7 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	a.clearInlineCompletion()
 
 	pos := a.offsetAtPaneClamped(p, cr, x, y)
+	hitPos, hit, rowHasVisible, visStartOff, visEndOff := a.editorCopyHit(p, v, cr, x, y)
 	if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 		a.clickCount = a.clickCount%3 + 1
 	} else {
@@ -549,18 +667,35 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	anchorRow, _ := b.Position(pos)
 	switch a.clickCount {
 	case 2:
-		lo, hi := b.WordRange(pos)
-		v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
-		mode = 1
-		anchorLo, anchorHi = lo, hi
-	case 3:
-		lo, hi := b.LineStart(anchorRow), b.LineEnd(anchorRow)
-		if hi < b.Len() {
-			hi++
+		if hit {
+			lo, hi := b.WordRange(hitPos)
+			if a.cfg.WordWrap != "on" && rowHasVisible {
+				lo = max(lo, visStartOff)
+				hi = min(hi, visEndOff)
+			}
+			if lo < hi {
+				v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
+				mode = 1
+				anchorLo, anchorHi = lo, hi
+				anchorRow, _ = b.Position(lo)
+			} else {
+				v.Set(pos, false)
+			}
+		} else {
+			v.Set(pos, false)
 		}
-		v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
-		mode = 2
-		anchorLo, anchorHi = lo, hi
+	case 3:
+		if rowHasVisible {
+			lo, hi := b.LineStart(anchorRow), b.LineEnd(anchorRow)
+			if hi < b.Len() {
+				hi++
+			}
+			v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
+			mode = 2
+			anchorLo, anchorHi = lo, hi
+		} else {
+			v.Set(pos, false)
+		}
 	default:
 		v.Set(pos, e.Modifiers()&tcell.ModShift != 0)
 		if len(v.Selections) > 0 {
@@ -648,10 +783,21 @@ func (a *App) dragCopyEditorAt(x, y int, allowScroll bool) {
 	switch d.Mode {
 	case 1:
 		wlo, whi := b.WordRange(pos)
+		if a.cfg.WordWrap != "on" {
+			cx := max(cr.X, min(x, cr.X+cr.W-1))
+			cy := max(cr.Y, min(y, cr.Y+cr.H-1))
+			if _, _, vis, vLo, vHi := a.editorCopyHit(p, v, cr, cx, cy); vis {
+				wlo = max(wlo, vLo)
+				whi = min(whi, vHi)
+				if wlo > whi {
+					wlo, whi = pos, pos
+				}
+			}
+		}
 		if wlo < d.AnchorLo {
 			v.Selections = []text.Selection{{Anchor: d.AnchorHi, Head: wlo}}
 		} else {
-			v.Selections = []text.Selection{{Anchor: d.AnchorLo, Head: whi}}
+			v.Selections = []text.Selection{{Anchor: d.AnchorLo, Head: max(whi, d.AnchorHi)}}
 		}
 	case 2:
 		row, _ := b.Position(pos)
@@ -1079,6 +1225,28 @@ func (a *App) clearProblemsCopySelection() {
 	}
 }
 
+// reconcileProblemsCopySelection preserves an active Problems selection or in-progress
+// drag when an LSP diagnostic update leaves the selected rows and drag anchor intact,
+// and clears/cancels it when any tracked row shifted, changed, or disappeared.
+func (a *App) reconcileProblemsCopySelection() {
+	draggingProblems := a.drag == "surfaceSelect" && a.copySurfaceDrag.Kind == copyBoxProblems
+	hasProblemsSel := a.copySel.Active && a.copySel.Kind == copyBoxProblems
+	if !draggingProblems && !hasProblemsSel {
+		return
+	}
+	if draggingProblems {
+		items := a.problems()
+		row := a.copySurfaceDrag.AnchorRow
+		if row < 0 || row >= len(items) || items[row].Label != a.copySurfaceDrag.AnchorLabel {
+			a.clearProblemsCopySelection()
+			return
+		}
+	}
+	if hasProblemsSel && !a.validateCopySurfaceSelection() {
+		a.clearProblemsCopySelection()
+	}
+}
+
 func (a *App) clearPreviewCopySelection() {
 	if a.copySel.Kind == copyBoxPreview {
 		a.copySel = surfaceSelection{}
@@ -1287,20 +1455,29 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 	}
 
 	snapshotProblemSelection(&sel, info)
+	anchorRow := row
+	if sel.Anchor.Row >= 0 && sel.Anchor.Row < info.lineCount {
+		anchorRow = sel.Anchor.Row
+	}
+	var anchorLabel string
+	if kind == copyBoxProblems {
+		anchorLabel, _ = info.lineAt(anchorRow)
+	}
 	a.copySel = sel
 	a.copyOwner = copyOwner{Kind: kind, PaneID: paneID, DiffPane: diffPane}
 	a.drag = "surfaceSelect"
 	a.copySurfaceDrag = surfaceDragState{
-		Kind:       kind,
-		PaneID:     paneID,
-		Preview:    preview,
-		Comparison: comp,
-		DiffPane:   diffPane,
-		AnchorRow:  row,
-		AnchorLo:   anchorLo,
-		AnchorHi:   anchorHi,
-		LastX:      x,
-		LastY:      y,
+		Kind:        kind,
+		PaneID:      paneID,
+		Preview:     preview,
+		Comparison:  comp,
+		DiffPane:    diffPane,
+		AnchorRow:   anchorRow,
+		AnchorLo:    anchorLo,
+		AnchorHi:    anchorHi,
+		AnchorLabel: anchorLabel,
+		LastX:       x,
+		LastY:       y,
 	}
 	return true
 }
@@ -1316,6 +1493,16 @@ func (a *App) dragSurfaceSelectionAt(x, y int, allowScroll bool) {
 		a.drag = ""
 		a.copySurfaceDrag = surfaceDragState{}
 		return
+	}
+	if d.Kind == copyBoxProblems {
+		if d.AnchorRow < 0 || d.AnchorRow >= info.lineCount {
+			a.clearProblemsCopySelection()
+			return
+		}
+		if anchorLine, _ := info.lineAt(d.AnchorRow); anchorLine != d.AnchorLabel {
+			a.clearProblemsCopySelection()
+			return
+		}
 	}
 	a.copySurfaceDrag.LastX, a.copySurfaceDrag.LastY = x, y
 	cr := info.contentRect
