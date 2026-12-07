@@ -489,6 +489,12 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		if a.clientMultiplexer != clipboard.MultiplexerNone {
 			t.Fatalf("clientMultiplexer after detach = %q, want empty", a.clientMultiplexer)
 		}
+		// The daemon must rely solely on the client-reported multiplexer, never
+		// on its own process TERM.
+		t.Setenv("TERM", "tmux-256color")
+		if got := a.osc52Multiplexer(); got != clipboard.MultiplexerNone {
+			t.Fatalf("daemon osc52Multiplexer() with process TERM=tmux-256color = %q, want none", got)
+		}
 		if got := a.osc52Capability(); got != osc52Unsupported {
 			t.Fatalf("re-detached osc52Capability() = %v, want osc52Unsupported", got)
 		}

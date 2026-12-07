@@ -107,6 +107,9 @@ func TestDetectMultiplexerAndEncodeOSC52Passthrough(t *testing.T) {
 	if got := DetectMultiplexer(mapEnv(map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0", "STY": "123.pts"})); got != MultiplexerTmux {
 		t.Fatalf("DetectMultiplexer(TMUX+STY) = %q, want %q", got, MultiplexerTmux)
 	}
+	if got := DetectMultiplexer(mapEnv(map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0", "STY": "123.pts", "TERM": "tmux-256color"})); got != MultiplexerTmux {
+		t.Fatalf("DetectMultiplexer(nested, TERM=tmux-256color) = %q, want %q", got, MultiplexerTmux)
+	}
 	if got := DetectMultiplexer(mapEnv(map[string]string{"STY": "123.pts-0.host"})); got != MultiplexerScreen {
 		t.Fatalf("DetectMultiplexer(STY) = %q, want %q", got, MultiplexerScreen)
 	}
@@ -145,6 +148,10 @@ func TestDetectMultiplexerAndEncodeOSC52Passthrough(t *testing.T) {
 		}
 		if len(body) > screenDCSChunkSize {
 			t.Fatalf("chunk %d length %d exceeds %d", i, len(body), screenDCSChunkSize)
+		}
+		// GNU screen stores at most MAXSTR-1 bytes per DCS string.
+		if len(body) > screenMaxString-1 {
+			t.Fatalf("chunk %d length %d overflows GNU screen MAXSTR-1 (%d)", i, len(body), screenMaxString-1)
 		}
 		rebuilt.WriteString(body)
 	}

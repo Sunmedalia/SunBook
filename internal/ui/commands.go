@@ -612,14 +612,10 @@ func (a *App) osc52Capability() osc52Support {
 
 func (a *App) osc52Multiplexer() clipboard.Multiplexer {
 	if a.daemon != nil {
-		if a.clientMultiplexer != clipboard.MultiplexerNone {
-			return a.clientMultiplexer
-		}
-		term := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))
-		if term == "tmux" || strings.HasPrefix(term, "tmux-") {
-			return clipboard.MultiplexerTmux
-		}
-		return clipboard.MultiplexerNone
+		// The attaching client already ran DetectMultiplexer (including its TERM
+		// check) in its own environment; the daemon process env is not the
+		// client's and must not be consulted here.
+		return a.clientMultiplexer
 	}
 	return clipboard.DetectMultiplexer(os.Getenv)
 }
@@ -645,15 +641,21 @@ func (a *App) emitOSC52(s string, support osc52Support) bool {
 		}
 		return true
 	case clipboard.MultiplexerScreen:
-		// GNU screen drops raw OSC 52 and requires 768-byte chunked DCS passthrough.
-		if tty, ok := a.screen.Tty(); ok {
-			if seq := clipboard.EncodeOSC52Passthrough(s, mux); seq != "" {
-				_, err := tty.Write([]byte(seq))
-				return err == nil
-			}
+		// GNU screen drops raw OSC 52, so only chunked DCS passthrough can work.
+		// Without a writable TTY there is nothing useful to send: report failure
+		// instead of emitting a raw sequence screen would discard. A write error
+		// may leave earlier chunks already sent; screen then holds an incomplete
+		// OSC 52 that the terminal ignores, so failure is still the right result.
+		tty, ok := a.screen.Tty()
+		if !ok {
+			return false
 		}
-		a.screen.SetClipboard([]byte(s))
-		return true
+		seq := clipboard.EncodeOSC52Passthrough(s, mux)
+		if seq == "" {
+			return false
+		}
+		_, err := tty.Write([]byte(seq))
+		return err == nil
 	default:
 		a.screen.SetClipboard([]byte(s))
 		return true

@@ -12,8 +12,12 @@ import (
 )
 
 const (
-	MaxOSC52Bytes      = 100 * 1024
-	screenDCSChunkSize = 768
+	MaxOSC52Bytes = 100 * 1024
+	// screenMaxString mirrors GNU screen's MAXSTR. Its StringChar stores at most
+	// MAXSTR-1 bytes of a DCS string; the next byte switches the parser to LIT
+	// and the remainder is printed as plain text. Chunks must stay below that.
+	screenMaxString    = 768
+	screenDCSChunkSize = 512
 )
 
 // Multiplexer identifies a terminal multiplexer wrapping the active session
@@ -40,6 +44,13 @@ func ParseMultiplexer(s string) Multiplexer {
 
 // DetectMultiplexer inspects environment variables to determine whether the
 // current client session is running inside tmux or GNU screen.
+//
+// When both TMUX and STY are set (one multiplexer nested in the other) the
+// environment does not reveal which one is innermost: both inherit each
+// other's variables and tmux's default TERM is also "screen". TERM=tmux*
+// identifies tmux as innermost; otherwise tmux is assumed. Its path also
+// emits a plain OSC 52, which reaches the outer tmux when screen is innermost
+// only if that tmux has `set-clipboard on`.
 func DetectMultiplexer(getenv func(string) string) Multiplexer {
 	if getenv == nil {
 		return MultiplexerNone
@@ -70,7 +81,8 @@ func EncodeOSC52Passthrough(s string, mux Multiplexer) string {
 		// Use BEL (\x07) to terminate the inner OSC 52 cleanly inside the DCS.
 		return "\x1bPtmux;\x1b\x1b]52;c;" + encoded + "\x07\x1b\\"
 	case MultiplexerScreen:
-		// GNU screen strips DCS wrappers and forwards up to 768 bytes per chunk.
+		// GNU screen strips each DCS wrapper and forwards its body; bodies must
+		// stay under screenMaxString-1 bytes, so split into smaller chunks.
 		inner := "\x1b]52;c;" + encoded + "\x07"
 		var b strings.Builder
 		b.Grow(len(inner) + (len(inner)/screenDCSChunkSize+1)*4)
