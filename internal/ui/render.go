@@ -233,6 +233,7 @@ func (a *App) draw() {
 		}
 	}
 	a.drawPaneDividers()
+	a.drawCopyModeBoundary()
 	a.drawTabDrop()
 	if !zenEditor {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
@@ -298,6 +299,9 @@ func (a *App) draw() {
 		}
 		if a.focus == "gitLog" {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
+		}
+		if a.copyMode {
+			hint = "Copy Mode · Drag / 2x / 3x inside content boxes to select & copy · Ctrl+C / Right-click / Enter re-copy · " + a.copyModeToggleHint() + " / Esc exit"
 		}
 		if a.hoverHint != "" {
 			hint = a.hoverHint
@@ -1378,6 +1382,9 @@ func (a *App) drawTerminalPane(p *pane) {
 	contentW := r.W
 
 	selActive := tab.selection.Active
+	if selActive && a.copyMode {
+		selActive = a.validateCopyTerminalSelection(tab)
+	}
 	selectMode := !tab.closed && tab.selectMode
 	var selCur termPos
 	if selectMode {
@@ -1602,7 +1609,8 @@ func (a *App) drawProblemsPane(p *pane) {
 		a.put(r.X+1, r.Y+1, r.W-2, "No problems reported.", a.muted)
 		return
 	}
-	if a.focus == "problems" {
+	draggingProblems := a.copyMode && a.drag == "surfaceSelect" && a.copySurfaceDrag.Kind == copyBoxProblems
+	if a.focus == "problems" && !draggingProblems {
 		if a.problemSelected < a.problemTop {
 			a.problemTop = a.problemSelected
 		}
@@ -1610,11 +1618,17 @@ func (a *App) drawProblemsPane(p *pane) {
 			a.problemTop = a.problemSelected - r.H + 1
 		}
 	}
+	a.problemTop = max(0, min(a.problemTop, max(0, len(items)-r.H)))
+	hasCopySel := a.copyMode && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxProblems && a.copySel.PaneID == p.ID
 	for i := 0; i < r.H && i+a.problemTop < len(items); i++ {
 		idx := i + a.problemTop
 		style := a.base
 		if idx == a.problemSelected {
-			style = a.selected
+			if hasCopySel {
+				style = a.base.Background(a.colors.line)
+			} else {
+				style = a.selected
+			}
 			a.fill(rect{r.X, r.Y + i, r.W, 1}, style)
 		}
 		label := items[idx].Label
@@ -1631,6 +1645,7 @@ func (a *App) drawProblemsPane(p *pane) {
 			a.put(r.X+1, r.Y+i, r.W-2, label, style)
 		}
 	}
+	a.highlightProblemsSelection(p)
 }
 func (a *App) completionKindIcon(kind int) (string, tcell.Color) {
 	switch kind {

@@ -33,6 +33,7 @@ type pluginSplitPreview struct {
 	RenderWidth, RenderVersion int
 	RenderThemeSeq             int
 	RenderBuffer               *text.Buffer
+	RenderSeq                  uint64
 	RenderedBuffer             *text.Buffer
 	RenderedVersion            int
 	Rendered                   []markdownLine
@@ -91,6 +92,7 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 			a.syncMarkdownPreviewFromEditor(p, false)
 		}
 	}
+	a.clearPreviewCopySelection()
 	a.keepDocument(out.doc)
 	a.focus = "editor"
 	a.completion, a.completionDue = nil, zeroTime
@@ -190,6 +192,7 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 						p.StaticBuffer = text.New(result.Preview.Text)
 						p.RenderWidth = -1
 						p.Due = zeroTime
+						a.clearPreviewCopySelection()
 					}
 					if !result.Pending {
 						out.invocation = nil
@@ -221,6 +224,7 @@ func (a *App) failPluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome, mes
 	p.StaticBuffer = text.New(out.result.Preview.Text)
 	p.RenderWidth = -1
 	p.Due = zeroTime
+	a.clearPreviewCopySelection()
 }
 
 func (a *App) pluginPreview() *pluginSplitPreview {
@@ -232,6 +236,7 @@ func (a *App) pluginPreview() *pluginSplitPreview {
 }
 
 func (a *App) closePluginSplit() {
+	a.clearPreviewCopySelection()
 	a.markdownPreview = nil
 	if a.focus == "markdown" {
 		a.focus = "editor"
@@ -289,6 +294,7 @@ func (a *App) applyPluginSplit() {
 
 func (a *App) togglePluginSplitMode() {
 	if p := a.pluginPreview(); p != nil {
+		a.clearPreviewCopySelection()
 		p.Reading = !p.Reading
 		p.Top, p.Left = 0, 0
 		p.SyncPending = previewSyncNone
@@ -583,6 +589,11 @@ func (a *App) copyPluginSplit() {
 	if p == nil {
 		return
 	}
+	if a.copyMode && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxPreview && a.copySel.Preview == p {
+		if a.copySurfaceSelectionNow() {
+			return
+		}
+	}
 	a.writeClipboard(p.contentBuffer().String(), false)
 }
 
@@ -642,6 +653,10 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 	p.RenderWidth, p.RenderBuffer, p.RenderVersion, p.RenderThemeSeq = width, b, b.Version, a.themeSeq
 	if b.Len() > 1<<20 {
 		p.Rendered = []markdownLine{{{Text: "Preview limit: 1 MiB", Role: mdMuted}}}
+		p.RenderSeq++
+		if a.copySel.Kind == copyBoxPreview && a.copySel.Reading {
+			a.clearPreviewCopySelection()
+		}
 		p.RenderedRoles = []markdownRole{0}
 		p.Anchors = nil
 		p.RenderedBuffer = nil
@@ -668,6 +683,10 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 			p.Rendering = false
 			if p.contentBuffer() == b && b.Version == version && a.themeSeq == themeSeq {
 				p.Rendered = doc.Lines
+				p.RenderSeq++
+				if a.copySel.Kind == copyBoxPreview && a.copySel.Reading {
+					a.clearPreviewCopySelection()
+				}
 				p.RenderedRoles = doc.LineRoles
 				p.Anchors = doc.Anchors
 				p.RenderedBuffer = b
@@ -899,6 +918,7 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 			x += text.Width(run.Text, 4)
 		}
 	}
+	a.highlightPreviewSelection(p)
 	a.drawContentScrollbar(r, &p.Top, total, "pluginPreview", 1)
 }
 
@@ -987,6 +1007,9 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 	}
 	if fresh {
 		a.focus = "markdown"
+		if a.copyMode && a.previewContentRect(p).contains(x, y) {
+			a.startSurfaceSelect(copyBoxPreview, 0, p, nil, 0, x, y, mod)
+		}
 	}
 	if wheel != 0 {
 		oldTop, oldLeft := p.Top, p.Left

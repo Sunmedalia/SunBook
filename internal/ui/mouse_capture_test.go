@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -60,7 +62,7 @@ func TestMouseCaptureSettingTogglesPersistsAndShowsStatus(t *testing.T) {
 	if a.cfg.MouseCapture || rec.disabled != 1 {
 		t.Fatalf("Settings did not turn mouse capture off: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
 	}
-	if !strings.Contains(a.message, "alt+m") {
+	if !strings.Contains(a.message, "alt+shift+m") {
 		t.Fatalf("notice should say how to turn capture back on, got %q", a.message)
 	}
 	cfg, err := config.Load(a.cfg.FilePath)
@@ -75,9 +77,9 @@ func TestMouseCaptureSettingTogglesPersistsAndShowsStatus(t *testing.T) {
 	// The shortcut must work even while the terminal has focus, because the
 	// mouse can no longer be used to leave it.
 	a.focus = "terminal"
-	a.key(tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt))
+	a.key(altShiftM())
 	if !a.cfg.MouseCapture || rec.enabled != 1 {
-		t.Fatalf("Alt+M did not re-enable mouse capture from the terminal: capture=%v enabled=%d", a.cfg.MouseCapture, rec.enabled)
+		t.Fatalf("Alt+Shift+M did not re-enable mouse capture from the terminal: capture=%v enabled=%d", a.cfg.MouseCapture, rec.enabled)
 	}
 	cfg, _ = config.Load(a.cfg.FilePath)
 	if !cfg.MouseCapture {
@@ -106,6 +108,9 @@ func TestMouseCaptureOffIsAppliedOnStartup(t *testing.T) {
 }
 
 func altM() *tcell.EventKey { return tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt) }
+func altShiftM() *tcell.EventKey {
+	return tcell.NewEventKey(tcell.KeyRune, "M", tcell.ModAlt|tcell.ModShift)
+}
 
 // A drag started before capture is turned off ends in the host terminal, so
 // SunBook never sees the release. Re-enabling capture must not turn the next
@@ -124,7 +129,7 @@ func TestMouseCaptureOffDropsStaleDragAndQueuedEvents(t *testing.T) {
 		t.Fatalf("pressing the divider did not start a sidebar drag (drag=%q)", a.drag)
 	}
 
-	a.key(altM())
+	a.key(altShiftM())
 	if a.cfg.MouseCapture || a.drag != "" || a.lastButtons != 0 {
 		t.Fatalf("turning capture off kept drag state: capture=%v drag=%q buttons=%v", a.cfg.MouseCapture, a.drag, a.lastButtons)
 	}
@@ -134,7 +139,7 @@ func TestMouseCaptureOffDropsStaleDragAndQueuedEvents(t *testing.T) {
 		t.Fatalf("queued event while capture off revived state: drag=%q buttons=%v width=%d", a.drag, a.lastButtons, a.sidebarWidth)
 	}
 
-	a.key(altM())
+	a.key(altShiftM())
 	a.draw()
 	clicks := a.mouseClicks
 	click(a, divider+10, 5)
@@ -159,19 +164,19 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 		t.Fatal("Settings does not show mouse capture as off")
 	}
 	selected, top := a.modal.Selected, a.modal.Top
-	a.key(altM())
+	a.key(altShiftM())
 	if !a.cfg.MouseCapture {
-		t.Fatal("Alt+M did not restore capture while Settings was open")
+		t.Fatal("Alt+Shift+M did not restore capture while Settings was open")
 	}
 	if a.modal == nil || a.modal.Title != "Settings" {
-		t.Fatal("Alt+M should toggle capture without closing Settings")
+		t.Fatal("Alt+Shift+M should toggle capture without closing Settings")
 	}
 	if a.modal.Selected != selected || a.modal.Top != top {
-		t.Fatalf("Alt+M moved the Settings selection/scroll: %d/%d -> %d/%d", selected, top, a.modal.Selected, a.modal.Top)
+		t.Fatalf("Alt+Shift+M moved the Settings selection/scroll: %d/%d -> %d/%d", selected, top, a.modal.Selected, a.modal.Top)
 	}
 	for _, it := range a.modal.Visible {
 		if it.Label == "Mouse Capture" && it.Detail != "On" {
-			t.Fatalf("open Settings still shows %q after Alt+M", it.Detail)
+			t.Fatalf("open Settings still shows %q after Alt+Shift+M", it.Detail)
 		}
 	}
 	a.draw()
@@ -189,12 +194,12 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 		t.Fatal("terminal find did not open")
 	}
 	query := a.termFind.Query
-	a.key(altM())
+	a.key(altShiftM())
 	if !a.cfg.MouseCapture {
-		t.Fatal("Alt+M did not restore capture while terminal Find was open")
+		t.Fatal("Alt+Shift+M did not restore capture while terminal Find was open")
 	}
 	if a.termFind == nil || a.termFind.Query != query {
-		t.Fatal("Alt+M leaked into the terminal Find input")
+		t.Fatal("Alt+Shift+M leaked into the terminal Find input")
 	}
 
 	// A custom single-key binding is dispatched ahead of overlays as well.
@@ -222,11 +227,11 @@ func TestMouseCaptureShortcutRespectsTerminalKeysOff(t *testing.T) {
 		t.Fatal("Keys Off did not engage for the terminal")
 	}
 	a.bindings["x"] = "view.mouseCapture"
-	a.key(altM())
+	a.key(altShiftM())
 	a.key(tcell.NewEventKey(tcell.KeyRune, "x", tcell.ModNone))
 	waitUpdates(t, a, func() bool { return strings.Contains(tab.session.VT.String(), "FIN_OK") })
-	if !strings.Contains(tab.session.VT.String(), "1b6d78") {
-		t.Fatalf("Alt+M (1b 6d) and x (78) did not reach the Keys Off shell:\n%s", tab.session.VT.String())
+	if !strings.Contains(tab.session.VT.String(), "1b4d78") {
+		t.Fatalf("Alt+Shift+M (1b 4d) and x (78) did not reach the Keys Off shell:\n%s", tab.session.VT.String())
 	}
 	if !a.cfg.MouseCapture {
 		t.Fatal("Keys Off terminal key toggled mouse capture")
@@ -234,9 +239,9 @@ func TestMouseCaptureShortcutRespectsTerminalKeysOff(t *testing.T) {
 
 	a.toggleMouseCapture()
 	a.focus = "terminal"
-	a.key(altM())
+	a.key(altShiftM())
 	if !a.cfg.MouseCapture {
-		t.Fatal("Alt+M did not restore capture from a Keys Off terminal while capture was off")
+		t.Fatal("Alt+Shift+M did not restore capture from a Keys Off terminal while capture was off")
 	}
 }
 
@@ -733,11 +738,11 @@ func TestMouseCaptureCaseAliasConfigToggleSaveAndHotReload(t *testing.T) {
 	a, recA := newApp(cfgA)
 	b, recB := newApp(cfgB)
 
-	// Toggle ON via Alt+M in instance A; saving must strip "mousecapture" so
+	// Toggle ON via Alt+Shift+M in instance A; saving must strip "mousecapture" so
 	// subsequent polls in A, hot reloads in B, and fresh config.Load all see true.
-	a.key(altM())
+	a.key(altShiftM())
 	if !a.cfg.MouseCapture || recA.enabled != 1 {
-		t.Fatalf("Alt+M did not enable mouse capture on alias config: capture=%v enabled=%d", a.cfg.MouseCapture, recA.enabled)
+		t.Fatalf("Alt+Shift+M did not enable mouse capture on alias config: capture=%v enabled=%d", a.cfg.MouseCapture, recA.enabled)
 	}
 
 	a.nextDisk = time.Now().Add(-time.Second)
@@ -753,5 +758,90 @@ func TestMouseCaptureCaseAliasConfigToggleSaveAndHotReload(t *testing.T) {
 	reloaded, err := config.Load(cfgPath)
 	if err != nil || !reloaded.MouseCapture {
 		t.Fatalf("config.Load after alias toggle = (%v, %v), want true", reloaded.MouseCapture, err)
+	}
+}
+
+func TestMouseCaptureAndCopyModeRawByteShortcuts(t *testing.T) {
+	pr, pw := io.Pipe()
+	raw := &legacyAltPipeTTY{r: pr, w: pw}
+	inputTTY := terminal.NewInputTty(raw, "xterm-256color")
+	colorTTY := terminal.NewColorTty(inputTTY)
+	scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptNegotiation(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer scr.Fini()
+
+	readKey := func(seq string) *tcell.EventKey {
+		t.Helper()
+		go func() { _, _ = pw.Write([]byte(seq)) }()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case ev := <-scr.EventQ():
+				if ke, ok := ev.(*tcell.EventKey); ok {
+					return ke
+				}
+			case <-deadline:
+				t.Fatalf("timed out reading key for %q", seq)
+			}
+		}
+	}
+
+	// Both legacy ESC M and Kitty extended sequences must decode to alt+shift+m.
+	for _, tc := range []struct {
+		name string
+		seq  string
+		want string
+	}{
+		{"legacy Alt+Shift+M", "\x1bM", "alt+shift+m"},
+		{"kitty Alt+Shift+m", "\x1b[109;4u", "alt+shift+m"},
+		{"kitty Alt+Shift+M", "\x1b[77;4u", "alt+shift+m"},
+		{"legacy Alt+m", "\x1bm", "alt+m"},
+		{"kitty Alt+m", "\x1b[109;3u", "alt+m"},
+	} {
+		ev := readKey(tc.seq)
+		if got := keyName(ev); got != tc.want {
+			t.Fatalf("%s (%q): keyName = %q (key=%v str=%q mod=%v), want %q", tc.name, tc.seq, got, ev.Key(), ev.Str(), ev.Modifiers(), tc.want)
+		}
+	}
+
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	rec := &mouseRecordingScreen{Screen: a.screen}
+	a.screen = rec
+
+	// Turn global Mouse Capture off, then re-enable it using legacy raw ESC M bytes.
+	a.toggleMouseCapture()
+	if a.cfg.MouseCapture {
+		t.Fatal("expected MouseCapture to be off")
+	}
+	a.key(readKey("\x1bM"))
+	if !a.cfg.MouseCapture || a.copyMode || rec.enabled != 1 {
+		t.Fatalf("legacy ESC M did not re-enable mouse capture: capture=%v copyMode=%v enabled=%d", a.cfg.MouseCapture, a.copyMode, rec.enabled)
+	}
+
+	// Toggle off with legacy ESC M and back on with Kitty CSI 109;4u.
+	a.key(readKey("\x1bM"))
+	if a.cfg.MouseCapture {
+		t.Fatal("legacy ESC M did not disable mouse capture")
+	}
+	a.key(readKey("\x1b[109;4u"))
+	if !a.cfg.MouseCapture {
+		t.Fatal("kitty CSI 109;4u did not re-enable mouse capture")
+	}
+
+	// Legacy ESC m toggles per-window Content Copy Mode without disabling mouse capture.
+	disabledBefore := rec.disabled
+	a.key(readKey("\x1bm"))
+	if !a.copyMode || !a.cfg.MouseCapture || rec.disabled != disabledBefore {
+		t.Fatalf("legacy ESC m did not toggle Copy Mode cleanly: copyMode=%v capture=%v disabled=%d->%d", a.copyMode, a.cfg.MouseCapture, disabledBefore, rec.disabled)
+	}
+	a.key(readKey("\x1bm"))
+	if a.copyMode {
+		t.Fatal("second legacy ESC m did not exit Copy Mode")
 	}
 }

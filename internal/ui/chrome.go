@@ -446,6 +446,19 @@ func (a *App) drawStatus(width, y int) {
 			leftX += roW + 2
 		}
 	}
+	if a.copyMode {
+		cmLabel := " COPY MODE "
+		cmW := text.Width(cmLabel, 4)
+		if leftX+cmW < rightX-1 {
+			cmStyle := style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+			if a.usesTerminalPalette() {
+				cmStyle = style.Foreground(a.accent.GetForeground()).Reverse(true).Bold(true)
+			}
+			a.put(leftX, y, cmW, cmLabel, cmStyle)
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, cmW, 1}, Command: "view.copyMode", Hint: "Copy Mode active · Drag inside content boxes to select & copy · click or " + a.copyModeToggleHint() + " / Esc to exit"})
+			leftX += cmW + 1
+		}
+	}
 	if a.maximizedPaneID != 0 {
 		zLabel := "ZOOM"
 		zW := text.Width(zLabel, 4)

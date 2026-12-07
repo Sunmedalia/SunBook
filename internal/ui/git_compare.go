@@ -240,6 +240,7 @@ func (a *App) drawComparison() {
 			}
 			a.drawComparisonLineWithDiffs(pr.X+gutter, y, contentWidth-gutter, line, offset, c.Left[pane], c.Highlights[pane], wordDiff, color, style)
 		}
+		a.highlightDiffSelection(c, pane)
 		a.drawContentScrollbar(pr, &c.Top, len(c.Rows), "diff", pane)
 	}
 	for y := headerY; y < bodyY+bodyH; y++ {
@@ -253,12 +254,10 @@ func (a *App) drawComparisonLineWithDiffs(x, y, width int, line string, offset, 
 	if width <= 0 {
 		return
 	}
-	if len(spans) == 0 && len(wordDiff) == 0 {
-		line = expandTabs(line, a.cfg.TabSize)
-		a.put(x, y, width, line[text.Offset(line, left, a.cfg.TabSize):], base)
-		return
+	span := 0
+	if len(spans) > 0 {
+		span = sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
 	}
-	span := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
 	wIdx := 0
 	column := 0
 	g := uniseg.NewGraphemes(line)
@@ -296,7 +295,12 @@ func (a *App) drawComparisonLineWithDiffs(x, y, width int, line string, offset, 
 		}
 	}
 }
-func (a *App) closeComparison() { a.gitViewSeq++; a.comparison = nil; a.focus = "editor" }
+func (a *App) closeComparison() {
+	a.clearDiffCopySelection()
+	a.gitViewSeq++
+	a.comparison = nil
+	a.focus = "editor"
+}
 func (a *App) comparisonKey(e *tcell.EventKey, name string) {
 	c := a.comparison
 	height := max(1, c.Rects[0].H)
@@ -391,6 +395,9 @@ func (a *App) comparisonMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) bo
 		if fresh {
 			c.Pane = pane
 			a.focus = "diff"
+			if a.copyMode && a.diffContentRect(c, pane).contains(x, y) {
+				a.startSurfaceSelect(copyBoxDiff, 0, nil, c, pane, x, y, mod)
+			}
 		}
 		if wheel != 0 {
 			if mod&tcell.ModShift != 0 {

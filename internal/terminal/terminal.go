@@ -137,6 +137,7 @@ type Session struct {
 	outPending       bool
 	outClosed        bool
 	Width, Height    int
+	FeedSeq          uint64
 	MouseReporting   bool
 	BracketedPaste   bool
 	AltScreen        bool
@@ -693,7 +694,10 @@ func (s *Session) KeyEncodingState() KeyEncodingState {
 	}
 }
 
-func (s *Session) Feed(p []byte) { _, _ = s.VT.Write(p) }
+func (s *Session) Feed(p []byte) {
+	s.FeedSeq++
+	_, _ = s.VT.Write(p)
+}
 
 // Key encodes and enqueues an interactive key press without blocking the UI loop.
 func (s *Session) Key(k uv.Key) {
@@ -807,7 +811,16 @@ func (s *Session) SetDefaultColors(fg, bg color.Color) {
 // ClearScrollback wipes the main-screen scrollback buffer.
 func (s *Session) ClearScrollback() {
 	if s != nil && s.VT != nil {
+		s.FeedSeq++
 		s.VT.ClearScrollback()
+	}
+}
+
+// SetScrollbackSize updates the maximum number of retained scrollback lines.
+func (s *Session) SetScrollbackSize(maxLines int) {
+	if s != nil && s.VT != nil && maxLines > 0 {
+		s.FeedSeq++
+		s.VT.SetScrollbackSize(maxLines)
 	}
 }
 
@@ -841,6 +854,7 @@ func (s *Session) Resize(w, h int) error {
 	}
 	s.Width = w
 	s.Height = h
+	s.FeedSeq++
 	s.VT.Resize(w, h)
 	s.fdMu.RLock()
 	closed := s.fdClosed

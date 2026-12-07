@@ -422,6 +422,12 @@ type App struct {
 	mouseCaptureSync                      mouseCaptureFileState
 	mouseCaptureSaveFailed                bool
 	mouseCaptureFailedDisk                mouseCaptureFileState
+	copyMode                              bool
+	copyHoverBox                          copyBoxRef
+	copyOwner                             copyOwner
+	copySel                               surfaceSelection
+	copySurfaceDrag                       surfaceDragState
+	copyEditorDrag                        copyEditorDragState
 	configSync                            mouseCaptureFileState
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState

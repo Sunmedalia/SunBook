@@ -625,21 +625,21 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 		return screenA.enabled.Load() >= 1 && screenB.enabled.Load() >= 1
 	})
 
-	// 1. Toggle Mouse Capture OFF in daemon A via Alt+M; sibling daemon B must
+	// 1. Toggle Mouse Capture OFF in daemon A via Alt+Shift+M; sibling daemon B must
 	// immediately disable mouse capture and show MOUSE OFF in its status bar.
-	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
-	waitCond("daemon B disables mouse capture after daemon A Alt+M", func() bool {
+	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "M", tcell.ModAlt|tcell.ModShift)
+	waitCond("daemon B disables mouse capture after daemon A Alt+Shift+M", func() bool {
 		return screenA.disabled.Load() >= 1 && screenB.disabled.Load() >= 1 && !screenB.lastOn.Load()
 	})
 	waitCond("daemon B status bar shows MOUSE OFF", func() bool {
 		return strings.Contains(screenB.textSnapshot(), "MOUSE OFF")
 	})
 
-	// 2. Toggle Mouse Capture back ON in daemon B via Alt+M; daemon A must
+	// 2. Toggle Mouse Capture back ON in daemon B via Alt+Shift+M; daemon A must
 	// immediately re-enable mouse capture and clear MOUSE OFF.
 	enABefore := screenA.enabled.Load()
-	screenB.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
-	waitCond("daemon A re-enables mouse capture after daemon B Alt+M", func() bool {
+	screenB.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "M", tcell.ModAlt|tcell.ModShift)
+	waitCond("daemon A re-enables mouse capture after daemon B Alt+Shift+M", func() bool {
 		return screenA.enabled.Load() > enABefore && screenA.lastOn.Load()
 	})
 	waitCond("daemon A status bar clears MOUSE OFF", func() bool {
@@ -653,7 +653,7 @@ func TestRealSocketMouseCaptureSyncAcrossSiblingDaemons(t *testing.T) {
 	waitCond("daemon B detaches into background", func() bool {
 		return !dB.attached.Load()
 	})
-	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModAlt)
+	screenA.EventQ() <- tcell.NewEventKey(tcell.KeyRune, "M", tcell.ModAlt|tcell.ModShift)
 	waitCond("daemon A persists mouseCapture=false to config.json", func() bool {
 		if screenA.lastOn.Load() {
 			return false
