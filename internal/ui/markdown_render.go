@@ -1314,12 +1314,11 @@ func mapRenderLineToSourcePos(anchors []markdownAnchor, renderLine int) float64 
 	if hiIdx <= 0 {
 		return anchors[0].SourcePos
 	}
-	loIdx := hiIdx - 1
-	// Collapse flat plateaus where multiple source positions map to the same renderLine.
-	for loIdx > 0 && anchors[loIdx-1].RenderLine == anchors[loIdx].RenderLine {
-		loIdx--
-	}
-	lo := anchors[loIdx]
+	// hiIdx-1 is the last source anchor mapped to its RenderLine (<= renderLine),
+	// so stepping past a render line that absorbed omitted YAML front matter or
+	// HTML comments interpolates from the real visible content rather than back
+	// into the omitted lines.
+	lo := anchors[hiIdx-1]
 	hi := anchors[hiIdx]
 	span := float64(hi.RenderLine - lo.RenderLine)
 	if span <= 0 {

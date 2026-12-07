@@ -1253,3 +1253,135 @@ func TestMarkdownPreviewSyncScrollPausesReverseSyncOnStaleRender(t *testing.T) {
 		t.Fatalf("reverse sync did not resume after fresh anchors settled: p.Top=%d v.Top=%d", p.Top, a.view().Top)
 	}
 }
+
+func TestMarkdownPreviewSyncScrollSkipsOmittedFrontMatterOnReverseScroll(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	for i := 1; i <= 61; i++ {
+		fmt.Fprintf(&sb, "meta_%02d: value_%02d\n", i, i)
+	}
+	sb.WriteString("---\n")
+	// 0-based line 63 is the first visible body line ("# Body Start").
+	sb.WriteString("# Body Start\n\nFirst body paragraph.\n\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&sb, "## Section %d\n\nParagraph %d text.\n\n", i, i)
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "frontmatter.md")
+	d.Buffer = text.New(source)
+	if got := d.Buffer.Line(63); got != "# Body Start" {
+		t.Fatalf("expected body heading at 0-based line 63, got %q", got)
+	}
+
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil || p.Top != 0 || a.view().Top != 0 {
+		t.Fatalf("unexpected initial state: p=%v v.Top=%d", p, a.view().Top)
+	}
+
+	// Pressing Down once in preview must skip the 63-line omitted YAML front matter
+	// instead of interpolating into line ~21.
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyDown, "", 0), "down")
+	if p.Top != 1 {
+		t.Fatalf("expected preview top 1 after single Down, got %d", p.Top)
+	}
+	if a.view().Top < 63 {
+		t.Fatalf("reverse scroll fell into omitted YAML front matter: v.Top=%d (body starts at 63)", a.view().Top)
+	}
+
+	// Pressing Up back to preview line 0 returns editor cleanly to line 0.
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyUp, "", 0), "up")
+	if p.Top != 0 || a.view().Top != 0 {
+		t.Fatalf("scrolling back to preview top did not restore editor top: p.Top=%d v.Top=%d", p.Top, a.view().Top)
+	}
+
+	// Direct anchor plateau check: mid-document omitted HTML block plateau must
+	// also interpolate from the last source anchor on the plateau when stepping past it.
+	plateauAnchors := []markdownAnchor{
+		{SourcePos: 0, RenderLine: 0},
+		{SourcePos: 10, RenderLine: 5},
+		{SourcePos: 50, RenderLine: 5},
+		{SourcePos: 52, RenderLine: 8},
+	}
+	if got := mapRenderLineToSourcePos(plateauAnchors, 6); got < 50 || got > 52 {
+		t.Fatalf("mid-doc plateau reverse interpolation fell into omitted range: got %.2f want in [50,52]", got)
+	}
+}
+
+func TestMarkdownPreviewSyncScrollPreservesAlignmentOnNarrowResizeWhenPreviewFocused(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 140, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&sb, "## Section %d\n\nThis is a moderately long paragraph for section %d with enough prose to wrap across significantly more visual rows when the terminal narrows from 140 columns down to 75 columns.\n\n", i, i)
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "resize.md")
+	d.Buffer = text.New(source)
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil {
+		t.Fatal("preview failed to open")
+	}
+
+	// Focus right preview and page down several times so both panes are mid-document.
+	a.focus = "markdown"
+	for range 4 {
+		a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	}
+	if p.Top == 0 || a.view().Top < 30 {
+		t.Fatalf("expected mid-document scroll before resize: p.Top=%d v.Top=%d", p.Top, a.view().Top)
+	}
+	editorTopBefore := a.view().Top
+	previewTopBefore := p.Top
+
+	// Shrink terminal from 140 cols to 75 cols while preview still holds keyboard focus.
+	mt.SetSize(vt.Coord{X: 75, Y: 30})
+	a.screen.Sync()
+	renderLivePreview(t, a)
+
+	if a.view().Top != editorTopBefore {
+		t.Fatalf("resize while preview focused unexpectedly moved editor: before=%d after=%d", editorTopBefore, a.view().Top)
+	}
+	if p.Top <= previewTopBefore {
+		t.Fatalf("narrowing terminal did not advance preview visual line to preserve content: before=%d after=%d", previewTopBefore, p.Top)
+	}
+	mappedAfterNarrow := mapRenderLineToSourcePos(p.Anchors, p.Top)
+	diff := mappedAfterNarrow - float64(editorTopBefore)
+	if diff < -3 || diff > 3 {
+		t.Fatalf("preview drifted away from editor after narrowing while preview focused: editorTop=%d mapped=%.2f p.Top=%d", editorTopBefore, mappedAfterNarrow, p.Top)
+	}
+
+	// Widening back from 75 cols to 140 cols while preview still holds focus restores alignment.
+	previewTopNarrow := p.Top
+	mt.SetSize(vt.Coord{X: 140, Y: 30})
+	a.screen.Sync()
+	renderLivePreview(t, a)
+	if p.Top >= previewTopNarrow {
+		t.Fatalf("widening terminal did not reduce preview visual line to preserve content: narrow=%d wide=%d", previewTopNarrow, p.Top)
+	}
+	mappedAfterWide := mapRenderLineToSourcePos(p.Anchors, p.Top)
+	diffWide := mappedAfterWide - float64(editorTopBefore)
+	if diffWide < -3 || diffWide > 3 {
+		t.Fatalf("preview drifted away from editor after widening while preview focused: editorTop=%d mapped=%.2f p.Top=%d", editorTopBefore, mappedAfterWide, p.Top)
+	}
+}

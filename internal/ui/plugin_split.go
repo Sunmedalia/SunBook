@@ -16,6 +16,7 @@ const (
 	previewSyncNone     = ""
 	previewSyncViewport = "viewport"
 	previewSyncCursor   = "cursor"
+	previewSyncRestore  = "restore"
 )
 
 // A preview belongs to the original document, independently of editor groups
@@ -41,6 +42,7 @@ type pluginSplitPreview struct {
 	Due                        time.Time
 	ApplyWhenReady             bool
 	SyncPending                string
+	RestoreSourcePos           float64
 	LastCursorRow              int
 	LastCursorSubRow           int
 }
@@ -285,6 +287,7 @@ func (a *App) togglePluginSplitMode() {
 	if p := a.pluginPreview(); p != nil {
 		p.Reading = !p.Reading
 		p.Top, p.Left = 0, 0
+		p.SyncPending = previewSyncNone
 		if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
 			if p.Reading {
 				p.SyncPending = previewSyncViewport
@@ -591,8 +594,13 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 		return
 	}
 	p.Due = zeroTime
-	if p.RenderWidth >= 0 && p.RenderWidth != width && p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() && p.SyncPending == previewSyncNone && a.focus == "editor" {
-		p.SyncPending = previewSyncViewport
+	if p.RenderWidth >= 0 && p.RenderWidth != width && p.SyncPending == previewSyncNone {
+		if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() && a.focus == "editor" {
+			p.SyncPending = previewSyncViewport
+		} else if p.Top > 0 && p.anchorsFresh(b) {
+			p.RestoreSourcePos = mapRenderLineToSourcePos(p.Anchors, p.Top)
+			p.SyncPending = previewSyncRestore
+		}
 	}
 	p.RenderWidth, p.RenderBuffer, p.RenderVersion, p.RenderThemeSeq = width, b, b.Version, a.themeSeq
 	if b.Len() > 1<<20 {
@@ -627,7 +635,13 @@ func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 				p.Anchors = doc.Anchors
 				p.RenderedBuffer = b
 				p.RenderedVersion = version
-				if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
+				if p.SyncPending == previewSyncRestore {
+					viewH := max(1, p.Rect.H)
+					maxTop := max(0, len(p.Rendered)-viewH)
+					target := mapSourcePosToRender(p.Anchors, p.RestoreSourcePos)
+					p.Top = max(0, min(target, maxTop))
+					p.SyncPending = previewSyncNone
+				} else if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
 					switch p.SyncPending {
 					case previewSyncViewport:
 						a.syncMarkdownPreviewFromEditor(p, false)
@@ -910,6 +924,7 @@ func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {
 		}
 	}
 	if scrolled && p == a.pluginPreview() && (p.Top != oldTop || p.Left != oldLeft) {
+		p.SyncPending = previewSyncNone
 		a.syncEditorFromMarkdownPreview(p)
 	}
 }
@@ -935,6 +950,7 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 			p.Top = max(0, min(max(0, a.pluginSplitTotal()-max(1, r.H)), p.Top+wheel))
 		}
 		if p.Top != oldTop || p.Left != oldLeft {
+			p.SyncPending = previewSyncNone
 			a.syncEditorFromMarkdownPreview(p)
 		}
 	}
