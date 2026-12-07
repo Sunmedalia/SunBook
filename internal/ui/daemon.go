@@ -265,6 +265,7 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.screen = ev.Screen
 	a.windowFocused = true
 	a.attached = true
+	a.clientGen++
 	a.clientHandle = ev.Handle
 	a.clientMultiplexer = clipboard.ParseMultiplexer(ev.Multiplexer)
 	a.inPaste = false
@@ -353,6 +354,7 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 		a.screen = a.detachedScreen
 	}
 	a.attached = false
+	a.clientGen++
 	// Invalidate viewport snapshots from the last attached draw.
 	a.highlightDrawFrame++
 	a.windowFocused = false

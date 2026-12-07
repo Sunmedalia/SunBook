@@ -133,12 +133,13 @@ func TestDetectMultiplexerAndEncodeOSC52Passthrough(t *testing.T) {
 		t.Fatalf("screen passthrough = %q, want %q", got, wantScreen)
 	}
 
-	// Verify GNU screen chunks payloads larger than 768 bytes and preserves the inner OSC 52 sequence.
+	// Verify GNU screen chunks payloads under the legacy 256-byte MAXSTR limit
+	// (macOS /usr/bin/screen 4.0.3) and preserves the inner OSC 52 sequence.
 	longText := strings.Repeat("abcdef0123456789", 80) // 1280 raw bytes -> 1708 base64 bytes
 	gotLong := EncodeOSC52Passthrough(longText, MultiplexerScreen)
 	chunks := strings.Split(strings.TrimSuffix(gotLong, "\x1b\\"), "\x1b\\")
-	if len(chunks) < 3 {
-		t.Fatalf("expected >= 3 GNU screen DCS chunks for long payload, got %d", len(chunks))
+	if len(chunks) < 7 {
+		t.Fatalf("expected >= 7 GNU screen DCS chunks for long payload under 252-byte chunking, got %d", len(chunks))
 	}
 	var rebuilt strings.Builder
 	for i, c := range chunks {
@@ -149,9 +150,10 @@ func TestDetectMultiplexerAndEncodeOSC52Passthrough(t *testing.T) {
 		if len(body) > screenDCSChunkSize {
 			t.Fatalf("chunk %d length %d exceeds %d", i, len(body), screenDCSChunkSize)
 		}
-		// GNU screen stores at most MAXSTR-1 bytes per DCS string.
-		if len(body) > screenMaxString-1 {
-			t.Fatalf("chunk %d length %d overflows GNU screen MAXSTR-1 (%d)", i, len(body), screenMaxString-1)
+		// Legacy GNU screen 4.0.3 uses a 256-byte MAXSTR buffer (255 body bytes max;
+		// reserving 4 bytes for the ESC P ... ESC \ wrapper keeps the whole chunk <= 256).
+		if len(body) > screenMaxString-1 || len(body)+4 > screenMaxString {
+			t.Fatalf("chunk %d length %d overflows legacy GNU screen MAXSTR (%d)", i, len(body), screenMaxString)
 		}
 		rebuilt.WriteString(body)
 	}

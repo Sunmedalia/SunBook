@@ -686,14 +686,21 @@ func (a *App) writeClipboard(s string, cut bool) {
 // writeClipboardThen runs done on the UI loop once the clipboard write has
 // finished, whichever path (system, OSC 52 or internal) it ended up using.
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	originGen := a.clientGen
+	originScreen := a.screen
+	sameTerminal := func() bool {
+		return a.clientGen == originGen && a.screen == originScreen
+	}
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
 		oscSent := osc52Unsupported
 		oscAttempted := false
-		if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
-			oscAttempted = true
-			if a.emitOSC52(s, support) {
-				oscSent = support
+		if sameTerminal() {
+			if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
+				oscAttempted = true
+				if a.emitOSC52(s, support) {
+					oscSent = support
+				}
 			}
 		}
 		go func() {
@@ -702,6 +709,9 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 				defer a.finishClipboardJob()
 				if done != nil {
 					defer done()
+				}
+				if !sameTerminal() {
+					return
 				}
 				sent := oscSent
 				support := a.osc52Capability()

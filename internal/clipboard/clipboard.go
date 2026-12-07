@@ -13,11 +13,13 @@ import (
 
 const (
 	MaxOSC52Bytes = 100 * 1024
-	// screenMaxString mirrors GNU screen's MAXSTR. Its StringChar stores at most
-	// MAXSTR-1 bytes of a DCS string; the next byte switches the parser to LIT
-	// and the remainder is printed as plain text. Chunks must stay below that.
-	screenMaxString    = 768
-	screenDCSChunkSize = 512
+	// screenMaxString mirrors legacy GNU screen 4.0.3's MAXSTR (still shipped
+	// as /usr/bin/screen on macOS). StringChar stores at most MAXSTR-1 bytes of
+	// a DCS string before switching to LIT and printing the remainder as plain
+	// text; keep each chunk body <= 252 bytes so body + 4-byte ESC P ... ESC \
+	// wrapper stays within 256 bytes.
+	screenMaxString    = 256
+	screenDCSChunkSize = 252
 )
 
 // Multiplexer identifies a terminal multiplexer wrapping the active session

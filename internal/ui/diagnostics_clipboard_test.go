@@ -3,11 +3,15 @@ package ui
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/tty"
@@ -539,6 +543,118 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		wantMsg := "Copied to internal clipboard (system clipboard unavailable)"
 		if a.message != wantMsg {
 			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+	})
+
+	t.Run("daemon takeover does not leak pending or queued OSC 52 to new client", func(t *testing.T) {
+		sleepPath, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Fatalf("sleep not found in PATH: %v", err)
+		}
+		binDir := t.TempDir()
+		gateDir := t.TempDir()
+		startedFile := filepath.Join(gateDir, "started")
+		releaseFile := filepath.Join(gateDir, "release")
+		script := fmt.Sprintf("#!/bin/sh\n: > %q\ni=0\nwhile [ ! -f %q ] && [ \"$i\" -lt 90 ]; do\n  %q 0.01\n  i=$((i + 1))\ndone\nexit 1\n", startedFile, releaseFile, sleepPath)
+		for _, tool := range []string{"pbcopy", "xclip"} {
+			if err := os.WriteFile(filepath.Join(binDir, tool), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Force PreferOSC52() == false initially (no SSH_* and a local helper exists)
+		// so Client A's first copy relies on the delayed failing helper and triggers
+		// the async fallback only after Client B has taken over.
+		t.Setenv("PATH", binDir)
+		t.Setenv("DISPLAY", ":99")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "")
+		t.Setenv("SSH_TTY", "")
+		t.Setenv("SSH_CLIENT", "")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
+
+		a, err := NewDaemon(config.Default(), t.TempDir(), &DaemonHost{SelfID: "takeover-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.Close() })
+
+		newClientScreen := func() (tcell.Screen, *webSSHPipeTTY) {
+			pr, pw := io.Pipe()
+			raw := &webSSHPipeTTY{r: pr, w: pw, daReply: "\x1b[?1;2c"}
+			inputTTY := terminal.NewInputTty(raw, "xterm-256color")
+			colorTTY := terminal.NewColorTty(inputTTY)
+			scr, err := tcell.NewTerminfoScreenFromTty(colorTTY, tcell.OptTerm("xterm-256color"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scr.Init(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { scr.Fini() })
+			return scr, raw
+		}
+
+		scrA, _ := newClientScreen()
+		scrB, rawB := newClientScreen()
+
+		// Attach Client A and start a copy whose helper blocks until released.
+		a.attachClient(AttachEvent{Screen: scrA})
+		insertSource(a, "secret from client A")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("secret from client A")}}
+		a.copy()
+
+		// Wait for Job 1's clipboard helper to start running.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, statErr := os.Stat(startedFile); statErr == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for delayed clipboard helper to start")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Queue Job 2 from Client A while Job 1 is still in flight.
+		a.writeClipboard("queued from client A", false)
+
+		// Client B takes over the daemon before Client A's clipboard jobs finish.
+		// Also set SSH_CONNECTION so PreferOSC52() is true when Job 2 starts, proving
+		// Job 2 checks originating client identity both at start and in its callback.
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+		a.attachClient(AttachEvent{Screen: scrB})
+		a.message = ""
+		rawB.resetOutput()
+
+		// Release the delayed helper so both Client A jobs fail and finish.
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0
+		})
+
+		if outB := rawB.output(); strings.Contains(outB, "\x1b]52;") {
+			t.Fatalf("Client B unexpectedly received Client A's OSC 52 payload: %q", outB)
+		}
+		if a.message != "" {
+			t.Fatalf("Client B received stale clipboard notice from Client A: %q", a.message)
+		}
+
+		// A fresh copy initiated by Client B must still emit OSC 52 to Client B.
+		insertSource(a, "fresh from client B")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("fresh from client B")}}
+		rawB.resetOutput()
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		wantB := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("fresh from client B")) + "\x1b\\"
+		if !strings.Contains(rawB.output(), wantB) {
+			t.Fatalf("Client B did not receive its own OSC 52 payload %q", wantB)
 		}
 	})
 }
