@@ -106,36 +106,33 @@ def main():
             pattern = re.compile(r"CPU \d+% · MEM \d+% · DISK \d+%")
             wait(lambda: bool(pattern.search(status_row())), "persistent status bar metrics")
 
-            # Click the status bar item -> opens read-only System Monitor Markdown dashboard.
+            # Click the status bar item -> opens bottom-right floating popover (NOT a split pane).
             match = pattern.search(status_row())
             click(match.start() + 2, rows)
-            wait(lambda: shown("System Monitor") and shown("Overview") and shown("Memory") and shown("Disk") and shown("READY"),
-                 "clicking status bar opened System Monitor dashboard")
+            wait(lambda: shown("System Monitor") and shown("Overview") and shown("Top 3") and shown("Memory") and shown("Disk"),
+                 "clicking status bar opened System Monitor floating popover")
+            if shown("READY"):
+                raise AssertionError("System Monitor unexpectedly opened a split pane instead of floating popover:\n" + screen.text)
 
-            # Editing on the left must NOT mark this document-independent dashboard OUTDATED.
-            os.write(master, b"!")
-            time.sleep(0.2)
-            if shown("OUTDATED"):
-                raise AssertionError("Non-document dashboard unexpectedly marked OUTDATED:\n" + screen.text)
+            # Switch to the Top 3 tab (Tab key) -> verifies CPU & Memory top 3 processes render.
+            os.write(master, b"\t")
+            wait(lambda: shown("Top 3 CPU") and shown("Top 3 Memory"), "switched popover to Top 3 tab")
 
-            # Focus the right split pane by clicking inside it and scroll to verify Disks table & footer render.
-            click(cols - 10, 10)
-            time.sleep(0.1)
-            os.write(master, b"\x1b[F")  # End key
-            wait(lambda: (shown("Mount") or shown("(free ")) and shown("Thresholds:"), "scrolled dashboard to Disks table")
+            # Click elsewhere (top-left editor area) -> popover automatically disappears while status bar remains.
+            click(35, 8)
+            wait(lambda: not shown("Top 3 CPU") and not shown("Top 3 Memory") and bool(pattern.search(status_row())),
+                 "clicking outside auto-dismissed floating popover")
 
-            # Press 'a' to refresh dashboard, then refocus the split and press 'Esc' to close cleanly.
-            os.write(master, b"a")
-            wait(lambda: shown("Overview") and shown("READY"), "refreshed dashboard")
-            click(cols - 10, 10)
-            time.sleep(0.1)
+            # Re-open popover via status bar click, then press Esc to close cleanly.
+            match = pattern.search(status_row())
+            click(match.start() + 2, rows)
+            wait(lambda: shown("System Monitor") and shown("Overview") and shown("Top 3"),
+                 "re-opened System Monitor floating popover")
             os.write(master, b"\x1b")
-            wait(lambda: not shown("Overview") and bool(pattern.search(status_row())),
-                 "closed dashboard with status bar still visible")
+            wait(lambda: not shown("Top 3") and bool(pattern.search(status_row())),
+                 "Esc closed floating popover with status bar still visible")
 
-            # Undo the test edit and quit cleanly.
-            os.write(master, b"\x1a")  # Ctrl+Z undo '!'
-            time.sleep(0.1)
+            # Quit cleanly.
             os.write(master, b"\x11")  # Ctrl+Q
             wait(lambda: proc.poll() == 0, "clean exit")
         finally:

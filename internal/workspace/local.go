@@ -560,14 +560,11 @@ func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, err
 }
 
 func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
-	clean, err := sysmetrics.SanitizeDiskPaths(diskPaths)
-	if err != nil {
-		return sysmetrics.Snapshot{}, err
-	}
+	valid, diskErrs := sysmetrics.SanitizeDiskPathsPartial(diskPaths)
 	l.metricsOnce.Do(func() {
 		l.metrics = sysmetrics.NewCollector(150 * time.Millisecond)
 	})
-	return l.metrics.Collect(clean), nil
+	return l.metrics.CollectWithDiskErrors(valid, diskErrs), nil
 }
 
 func (l *LocalBackend) LookPath(_ context.Context, command string) (string, error) {

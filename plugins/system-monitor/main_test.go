@@ -434,3 +434,172 @@ func TestLiveDashboardPartialMemoryErrorAndSameHostReconnectDeadline(t *testing.
 		t.Fatalf("expected live watch to pause at 61s after same-host reconnect at 59s: pending=%v\n%s", res6.Pending, res6.Preview.Text)
 	}
 }
+
+func TestPopoverModeWithTop3TabAndRemoteProcesses(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 45, 12, 0, time.UTC)
+	p, _ := createPlugin(panickingCollector{}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "popover.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := map[string]any{
+		"command": "dashboard",
+		"workspace": map[string]any{
+			"isRemote": true,
+			"host":     "dev@gpu-node",
+			"os":       "linux",
+			"arch":     "amd64",
+		},
+		"hostMetrics": map[string]any{
+			"timestamp": "2026-12-07 09:45:12",
+			"platform":  "linux/amd64",
+			"hostname":  "gpu-node",
+			"target":    "dev@gpu-node",
+			"remote":    true,
+			"cpu":       map[string]any{"percent": 62.5, "logicalCores": 16},
+			"memory":    map[string]any{"totalBytes": 32 << 30, "usedBytes": 16 << 30, "availableBytes": 16 << 30, "percent": 50.0},
+			"disks":     []map[string]any{{"path": "/data", "totalBytes": 500 << 30, "usedBytes": 200 << 30, "availableBytes": 300 << 30, "percent": 40.0}},
+			"topCpu": []map[string]any{
+				{"pid": 1001, "name": "python3", "cpuPercent": 98.4, "memPercent": 12.1, "memBytes": 4 << 30},
+				{"pid": 1002, "name": "gopls", "cpuPercent": 24.5, "memPercent": 3.2, "memBytes": 1 << 30},
+				{"pid": 1003, "name": "node", "cpuPercent": 11.0, "memPercent": 2.0, "memBytes": 512 << 20},
+				{"pid": 1004, "name": "ignored-4th", "cpuPercent": 1.0, "memPercent": 0.1, "memBytes": 10 << 20},
+			},
+			"topMemory": []map[string]any{
+				{"pid": 2001, "name": "postgres", "cpuPercent": 4.2, "memPercent": 25.0, "memBytes": 8 << 30},
+				{"pid": 1001, "name": "python3", "cpuPercent": 98.4, "memPercent": 12.5, "memBytes": 4 << 30},
+				{"pid": 2003, "name": "redis-server", "cpuPercent": 1.5, "memPercent": 6.2, "memBytes": 2 << 30},
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	got, rpcErr := p.Dispatch("execute", raw)
+	if rpcErr != nil {
+		t.Fatalf("popover dashboard failed: %v", rpcErr)
+	}
+	res := got.(sunbookplugin.Result)
+	if res.Preview != nil {
+		t.Fatalf("expected nil Preview when popover.v1 is advertised, got %+v", res.Preview)
+	}
+	if res.Popover == nil || res.Popover.Anchor != "statusBar" || res.Popover.RefreshSeconds != 2 {
+		t.Fatalf("unexpected popover envelope: %+v", res.Popover)
+	}
+	if !strings.Contains(res.Popover.Subtitle, "SSH dev@gpu-node") {
+		t.Fatalf("expected SSH target in popover subtitle, got %q", res.Popover.Subtitle)
+	}
+	if len(res.Popover.Tabs) != 2 || res.Popover.Tabs[0].ID != "overview" || res.Popover.Tabs[1].ID != "top" || res.Popover.Tabs[1].Title != "Top 3" {
+		t.Fatalf("unexpected popover tabs: %+v", res.Popover.Tabs)
+	}
+	overview := res.Popover.Tabs[0].Text
+	if !strings.Contains(overview, "62.5%") || !strings.Contains(overview, "`/data`") {
+		t.Fatalf("unexpected overview tab:\n%s", overview)
+	}
+	topText := res.Popover.Tabs[1].Text
+	for _, want := range []string{"### Top 3 CPU", "python3", "98.4%", "gopls", "node", "### Top 3 Memory", "postgres", "8.0 GiB", "redis-server"} {
+		if !strings.Contains(topText, want) {
+			t.Fatalf("Top 3 tab missing %q:\n%s", want, topText)
+		}
+	}
+	if strings.Contains(topText, "ignored-4th") {
+		t.Fatalf("Top 3 tab must cap at 3 entries:\n%s", topText)
+	}
+
+	// live-dashboard also renders Popover with Pending=true.
+	payload["command"] = "live-dashboard"
+	rawLive, _ := json.Marshal(payload)
+	gotLive, rpcErr := p.Dispatch("execute", rawLive)
+	if rpcErr != nil {
+		t.Fatalf("popover live-dashboard failed: %v", rpcErr)
+	}
+	resLive := gotLive.(sunbookplugin.Result)
+	if !resLive.Pending || resLive.Preview != nil || resLive.Popover == nil || len(resLive.Popover.Tabs) != 2 {
+		t.Fatalf("unexpected live-dashboard popover result: %+v", resLive)
+	}
+}
+
+func TestLiveDashboardManualRefreshBypassesCacheAndLocalHostErrorDoesNotFakeSSH(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	localCPU := 24.8
+	localMem := 65.0
+	col := stubCollector{snap: systemSnapshot{
+		Timestamp: "2026-12-07 10:00:00",
+		Platform:  "Darwin (arm64)",
+		CPU:       cpuSnapshot{Percent: &localCPU, LogicalCores: 8},
+		Memory:    memSnapshot{TotalBytes: 16 << 30, UsedBytes: 10 << 30, AvailableBytes: 6 << 30, Percent: &localMem},
+	}}
+	p, _ := createPlugin(col, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "popover.v1", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	makeLive := func(cpuPct float64, manual bool) sunbookplugin.Result {
+		payload := map[string]any{
+			"command":       "live-dashboard",
+			"manualRefresh": manual,
+			"settings":      map[string]any{"refresh-interval": 60, "live-duration": 110},
+			"workspace":     map[string]any{"isRemote": true, "host": "dev@gpu-node", "os": "linux", "arch": "amd64", "generation": 1},
+			"hostMetrics": map[string]any{
+				"timestamp": "2026-12-07 10:00:00",
+				"platform":  "linux/amd64",
+				"target":    "dev@gpu-node",
+				"remote":    true,
+				"cpu":       map[string]any{"percent": cpuPct, "logicalCores": 8},
+				"memory":    map[string]any{"totalBytes": 16 << 30, "usedBytes": 8 << 30, "availableBytes": 8 << 30, "percent": 50.0},
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		got, err := p.Dispatch("execute", raw)
+		if err != nil {
+			t.Fatalf("live-dashboard failed: %v", err)
+		}
+		return got.(sunbookplugin.Result)
+	}
+
+	r1 := makeLive(23.0, true)
+	if !strings.Contains(r1.Popover.Tabs[0].Text, "23.0%") {
+		t.Fatalf("expected 23.0%% initial sample:\n%s", r1.Popover.Tabs[0].Text)
+	}
+	// Background poll within 60s keeps cached 23.0%.
+	now = now.Add(1 * time.Second)
+	r2 := makeLive(87.0, false)
+	if !strings.Contains(r2.Popover.Tabs[0].Text, "23.0%") {
+		t.Fatalf("expected background poll to honor 60s interval:\n%s", r2.Popover.Tabs[0].Text)
+	}
+	// Manual refresh bypasses cache immediately -> 87.0%.
+	r3 := makeLive(87.0, true)
+	if !strings.Contains(r3.Popover.Tabs[0].Text, "87.0%") {
+		t.Fatalf("expected manualRefresh to bypass cache and show 87.0%%:\n%s", r3.Popover.Tabs[0].Text)
+	}
+	// Subsequent background poll within 60s keeps 87.0%.
+	now = now.Add(1 * time.Second)
+	r4 := makeLive(95.0, false)
+	if !strings.Contains(r4.Popover.Tabs[0].Text, "87.0%") {
+		t.Fatalf("expected next background poll to honor 60s interval:\n%s", r4.Popover.Tabs[0].Text)
+	}
+
+	// Local workspace with hostMetricsError must fall back to local metrics rather than faking SSH unavailable.
+	localRaw, _ := json.Marshal(map[string]any{
+		"command":          "dashboard",
+		"workspace":        map[string]any{"isRemote": false, "os": "darwin", "arch": "arm64"},
+		"hostMetricsError": "too many disk paths (max 16)",
+	})
+	gotLocal, err := p.Dispatch("execute", localRaw)
+	if err != nil {
+		t.Fatalf("local dashboard with hostMetricsError failed: %v", err)
+	}
+	localRes := gotLocal.(sunbookplugin.Result)
+	if strings.Contains(localRes.Popover.Subtitle, "SSH") || strings.Contains(localRes.Popover.Tabs[0].Text, "Remote metrics unavailable") {
+		t.Fatalf("local workspace falsely reported SSH unavailable: sub=%q\n%s", localRes.Popover.Subtitle, localRes.Popover.Tabs[0].Text)
+	}
+	if !strings.Contains(localRes.Popover.Tabs[0].Text, "24.8%") {
+		t.Fatalf("local fallback did not preserve local CPU/Memory:\n%s", localRes.Popover.Tabs[0].Text)
+	}
+}

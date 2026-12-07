@@ -349,12 +349,16 @@ func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
 		},
 		"hostMetricsError": "",
 		"networkProxy":     "http://sunbook:tok123@127.0.0.1:43210",
+		"manualRefresh":    true,
 	}))
 	if rpcErr != nil {
 		t.Fatalf("execute failed: %v", rpcErr)
 	}
 	if gotCtx == nil || gotCtx.Workspace == nil || !gotCtx.Workspace.IsRemote || gotCtx.Workspace.Host != "dev@gpu-01" {
 		t.Fatalf("unexpected workspace context: %+v", gotCtx)
+	}
+	if !gotCtx.ManualRefresh {
+		t.Fatal("expected ManualRefresh=true")
 	}
 	if gotCtx.HostMetrics == nil || !gotCtx.HostMetrics.Remote || gotCtx.HostMetrics.CPU.Percent == nil || *gotCtx.HostMetrics.CPU.Percent != 42.5 {
 		t.Fatalf("unexpected hostMetrics: %+v", gotCtx.HostMetrics)
@@ -372,9 +376,118 @@ func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
 		{"command": "inspect", "hostMetrics": []int{1, 2}},
 		{"command": "inspect", "hostMetricsError": 123},
 		{"command": "inspect", "networkProxy": true},
+		{"command": "inspect", "manualRefresh": "yes"},
 	} {
 		if _, err := p.Dispatch("execute", mustRaw(t, bad)); err == nil || err.Code != -32602 {
 			t.Fatalf("expected -32602 for %+v, got %v", bad, err)
+		}
+	}
+}
+
+func TestPopoverValidationAndCapabilityGating(t *testing.T) {
+	pop := &Popover{
+		Anchor:         "statusBar",
+		Title:          "System Monitor",
+		Subtitle:       "local · 10:00:00",
+		Width:          62,
+		MaxHeight:      20,
+		RefreshSeconds: 2,
+		ActiveTab:      "overview",
+		Tabs: []PopoverTab{
+			{ID: "overview", Title: "Overview", Kind: "markdown", Text: "CPU 10%"},
+			{ID: "top", Title: "Top 3", Kind: "markdown", Text: "Top 3 CPU"},
+		},
+	}
+	p := New(map[string]Handler{
+		"pop": func(_ *CallContext) (Result, error) {
+			return Result{Popover: pop}, nil
+		},
+	})
+	if _, err := p.Dispatch("initialize", mustRaw(t, map[string]any{"protocolVersion": 1})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err == nil {
+		t.Fatal("expected popover to fail without popover.v1 capability")
+	}
+	if _, err := p.Dispatch("initialize", mustRaw(t, map[string]any{"protocolVersion": 1, "capabilities": []string{"popover.v1"}})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"}))
+	if err != nil {
+		t.Fatalf("valid popover rejected: %v", err)
+	}
+	res := got.(Result)
+	if res.Popover == nil || len(res.Popover.Tabs) != 2 || res.Popover.Tabs[1].ID != "top" {
+		t.Fatalf("unexpected popover result: %+v", res.Popover)
+	}
+	// 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, VS16/VS15, flags, skin tones, combining marks) must succeed.
+	for _, title := range []string{
+		strings.Repeat("a", 24),
+		"系统监控概览详情指标面板",
+		"ＡＢＣＤＥＦＧＨＩＪＫＬ",
+		strings.Repeat("🔥", 12),
+		strings.Repeat("❤️", 12),
+		strings.Repeat("❤\ufe0e", 13),
+		strings.Repeat("☀️", 12),
+		strings.Repeat("🔥\ufe0e", 12),
+		strings.Repeat("🇺🇸", 12),
+		strings.Repeat("👍🏽", 12),
+		strings.Repeat("e\u0301", 24),
+	} {
+		pop = &Popover{Tabs: []PopoverTab{{ID: "t", Title: title, Kind: "markdown", Text: "ok"}}}
+		if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err != nil {
+			t.Fatalf("expected 24-column title %q (width=%d) to pass, got %v", title, displayWidth(title), err)
+		}
+	}
+
+	if got := displayWidth(strings.Repeat("❤️", 12)); got != 24 {
+		t.Fatalf("expected 12x ❤️ width=24, got %d", got)
+	}
+	if got := displayWidth(strings.Repeat("❤️", 13)); got != 26 {
+		t.Fatalf("expected 13x ❤️ width=26, got %d", got)
+	}
+	if got := displayWidth("🇺🇸"); got != 2 {
+		t.Fatalf("expected flag pair width=2, got %d", got)
+	}
+	if got := displayWidth("👍🏽"); got != 2 {
+		t.Fatalf("expected skin-tone emoji width=2, got %d", got)
+	}
+	if got := displayWidth("\u1100\u1161\u11A8"); got != 2 {
+		t.Fatalf("expected Hangul Jamo L+V+T width=2, got %d", got)
+	}
+	if got := displayWidth(strings.Repeat("a", 24) + "\u0897"); got != 25 {
+		t.Fatalf("expected 24x a + U+0897 width=25 (Unicode 15.0 host parity), got %d", got)
+	}
+
+	for _, bad := range []*Popover{
+		{Anchor: "topLeft", Text: "x"},
+		{Title: "bad\ntitle", Text: "x"},
+		{Title: strings.Repeat("x", 81), Text: "x"},
+		{Subtitle: strings.Repeat("x", 121), Text: "x"},
+		{Footer: strings.Repeat("x", 121), Text: "x"},
+		{Width: 121, Text: "x"},
+		{MaxHeight: 61, Text: "x"},
+		{RefreshSeconds: 301, Text: "x"},
+		{ActiveTab: "missing", Text: "x"},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}, {ID: "a", Title: "B", Text: "2"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("a", 25), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板!", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板项", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "ＡＢＣＤＥＦＧＨＩＪＫＬa", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🔥", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("❤️", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("☀️", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🇺🇸", 12) + "a", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("👍🏽", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("a", 24) + "\u0897", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("e\u0301", 25), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "bad\x00nul"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}}, ActiveTab: "missing"},
+	} {
+		pop = bad
+		if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err == nil {
+			t.Fatalf("expected invalid popover rejection for %+v", bad)
 		}
 	}
 }

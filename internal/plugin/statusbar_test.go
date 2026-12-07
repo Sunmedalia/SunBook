@@ -381,7 +381,13 @@ func TestSystemMonitorExampleRunsInsidePlatformSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sandboxed dashboard failed: %v", err)
 	}
-	if dash.Preview == nil || dash.Preview.Mode != "static" || !strings.Contains(dash.Preview.Text, "## Overview") || !strings.Contains(dash.Preview.Text, "## Memory") || !strings.Contains(dash.Preview.Text, "## Disks") {
-		t.Fatalf("unexpected dashboard output: %+v", dash.Preview)
+	if dash.Popover == nil || len(dash.Popover.Tabs) != 2 || dash.Popover.Tabs[0].ID != "overview" || dash.Popover.Tabs[1].ID != "top" {
+		t.Fatalf("unexpected dashboard popover output: %+v", dash.Popover)
+	}
+	if !strings.Contains(dash.Popover.Tabs[0].Text, "**CPU**") || !strings.Contains(dash.Popover.Tabs[0].Text, "**Memory**") || !strings.Contains(dash.Popover.Tabs[0].Text, "**Disk**") {
+		t.Fatalf("unexpected overview tab output:\n%s", dash.Popover.Tabs[0].Text)
+	}
+	if !strings.Contains(dash.Popover.Tabs[1].Text, "### Top 3 CPU") || !strings.Contains(dash.Popover.Tabs[1].Text, "### Top 3 Memory") {
+		t.Fatalf("unexpected top 3 tab output:\n%s", dash.Popover.Tabs[1].Text)
 	}
 }

@@ -116,7 +116,7 @@ func (a *App) schedulePluginSplitPoll(p *pluginSplitPreview, out *pluginOutcome)
 			wsCtx := a.workspaceContextForPlugin()
 			go func() {
 				if manifest.Allows(plugin.SystemMetrics) {
-					hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, invocation.Settings, false)
+					hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, invocation.Settings, false, true)
 					invocation.Workspace = wsCtx
 					invocation.HostMetrics = hm
 					invocation.HostMetricsError = hmErr

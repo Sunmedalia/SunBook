@@ -208,6 +208,98 @@ class PluginSDKTests(unittest.TestCase):
             plugin.dispatch("execute", {"command": "complete", "inlineCompletion": []})
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
+    def test_popover_requires_capability_and_valid_payload(self):
+        valid_pop = {
+            "anchor": "statusBar",
+            "title": "System Monitor",
+            "subtitle": "local · 10:00:00",
+            "width": 62,
+            "maxHeight": 20,
+            "refreshSeconds": 2,
+            "activeTab": "overview",
+            "tabs": [
+                {"id": "overview", "title": "Overview", "kind": "markdown", "text": "CPU 10%"},
+                {"id": "top", "title": "Top 3", "kind": "markdown", "text": "Top 3 CPU"},
+            ],
+        }
+        plugin = sdk.Plugin({"pop": lambda doc: {"popover": valid_pop}})
+        plugin.dispatch("initialize", {"protocolVersion": 1})
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "pop"})
+        plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["popover.v1"]})
+        got = plugin.dispatch("execute", {"command": "pop"})
+        self.assertEqual(len(got["popover"]["tabs"]), 2)
+
+        # 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, VS16/VS15, flags, skin tones, combining marks) must succeed.
+        for title in (
+            "a" * 24,
+            "系统监控概览详情指标面板",
+            "ＡＢＣＤＥＦＧＨＩＪＫＬ",
+            "🔥" * 12,
+            "❤️" * 12,
+            "❤\ufe0e" * 13,
+            "☀️" * 12,
+            "🔥\ufe0e" * 12,
+            "🇺🇸" * 12,
+            "👍🏽" * 12,
+            "e\u0301" * 24,
+        ):
+            plugin.commands["pop"] = lambda doc, t=title: {
+                "popover": {"tabs": [{"id": "t", "title": t, "kind": "markdown", "text": "ok"}]}
+            }
+            res = plugin.dispatch("execute", {"command": "pop"})
+            self.assertEqual(res["popover"]["tabs"][0]["title"], title)
+
+        self.assertEqual(sdk._display_width("❤️" * 12), 24)
+        self.assertEqual(sdk._display_width("❤️" * 13), 26)
+        self.assertEqual(sdk._display_width("🇺🇸"), 2)
+        self.assertEqual(sdk._display_width("👍🏽"), 2)
+        self.assertEqual(sdk._display_width("a" * 24 + "\u0897"), 25)
+
+        for bad in (
+            "not-an-object",
+            {"anchor": "topLeft", "text": "x"},
+            {"title": "line1\nline2", "text": "x"},
+            {"title": "x" * 81, "text": "x"},
+            {"subtitle": "x" * 121, "text": "x"},
+            {"footer": "x" * 121, "text": "x"},
+            {"width": 121, "text": "x"},
+            {"maxHeight": 61, "text": "x"},
+            {"refreshSeconds": 301, "text": "x"},
+            {"refreshSeconds": True, "text": "x"},
+            {"activeTab": "missing", "text": "x"},
+            {"tabs": [{"id": "a", "title": "A", "text": "1"}, {"id": "a", "title": "B", "text": "2"}]},
+            {"tabs": [{"id": "a", "title": "a" * 25, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "系统监控概览详情指标面板!", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "系统监控概览详情指标面板项", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "ＡＢＣＤＥＦＧＨＩＪＫＬa", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "🔥" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "❤️" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "☀️" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "🇺🇸" * 12 + "a", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "👍🏽" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "a" * 24 + "\u0897", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "e\u0301" * 25, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "A", "kind": "html", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "A", "text": "bad\0nul"}]},
+            {"tabs": [{"id": "a", "title": "A", "text": "1"}], "activeTab": "missing"},
+        ):
+            plugin.commands["pop"] = lambda doc, b=bad: {"popover": b}
+            with self.assertRaises(sdk.PluginError):
+                plugin.dispatch("execute", {"command": "pop"})
+        plugin.commands["pop"] = lambda doc: {"popover": valid_pop, "edits": [{"start": 0, "end": 0, "text": "x"}]}
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "pop"})
+
+        seen_manual = []
+        plugin.commands["check"] = lambda doc: (seen_manual.append(plugin.manual_refresh) or {"message": "ok"})
+        plugin.dispatch("execute", {"command": "check", "manualRefresh": True})
+        plugin.dispatch("execute", {"command": "check"})
+        self.assertEqual(seen_manual, [True, False])
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "check", "manualRefresh": "yes"})
+        self.assertEqual(plugin.dispatch("ping", {}), {})
+
     def test_vendored_example_sdk_matches(self):
         canonical = (ROOT / "sdk/python/sunbook_plugin.py").read_bytes()
         for vendored in (ROOT / "examples").glob("*/sunbook_plugin.py"):

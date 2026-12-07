@@ -847,6 +847,7 @@ func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
 	a.clearLSPFloats()
+	a.clearPluginPopover()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil
@@ -1213,7 +1214,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.lastButtons = buttons
 	prevSuppressed := a.termMouseSuppressed
 	a.termMouseSuppressed &= buttons & termMouseBtnMask
-	if a.drag == "terminalMenu" {
+	if a.drag == "terminalMenu" || a.drag == "pluginPopover" {
 		if !press {
 			a.drag = ""
 		}
