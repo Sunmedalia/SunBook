@@ -811,7 +811,16 @@ func (s *Session) SetDefaultColors(fg, bg color.Color) {
 // ClearScrollback wipes the main-screen scrollback buffer.
 func (s *Session) ClearScrollback() {
 	if s != nil && s.VT != nil {
+		s.FeedSeq++
 		s.VT.ClearScrollback()
+	}
+}
+
+// SetScrollbackSize updates the maximum number of retained scrollback lines.
+func (s *Session) SetScrollbackSize(maxLines int) {
+	if s != nil && s.VT != nil && maxLines > 0 {
+		s.FeedSeq++
+		s.VT.SetScrollbackSize(maxLines)
 	}
 }
 

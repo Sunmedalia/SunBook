@@ -587,8 +587,10 @@ func (a *App) copyTerminalCommand() {
 		return
 	}
 	if tab.selection.Active {
-		if a.copyMode && !tab.selectMode {
-			a.copyTerminalSelectionKeepFor(tab)
+		if a.copyMode {
+			if a.validateCopyTerminalSelection(tab) {
+				a.copyTerminalSelectionKeepFor(tab)
+			}
 			return
 		}
 		a.copyTerminalSelection()
@@ -688,6 +690,9 @@ func (a *App) enterTerminalSelectMode() {
 	if tab == nil || tab.closed || a.term == nil {
 		a.notify("No active terminal session")
 		return
+	}
+	if a.copyMode {
+		a.resetCopyModeState()
 	}
 	a.releaseTerminalMouseDrag()
 	a.clearTerminalSelectDrag()
@@ -1306,7 +1311,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	// Mouse wheel: forward to child/alternate scroll in AltScreen, scrollback in normal screen.
 	if wheel != 0 && sess != nil {
 		if sess.AltScreen {
-			if a.copyMode && !tabSelectMode {
+			if a.copyMode {
 				// Copy Mode freezes the AltScreen view: never forward wheel reports
 				// or AltScroll arrow keys to the child app, and preserve any selection.
 				return
@@ -1360,7 +1365,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	if buttons&tcell.ButtonSecondary != 0 && previous&tcell.ButtonSecondary == 0 {
 		activateTarget()
 		if tab != nil && tab.selection.Active {
-			if a.copyMode && !tabSelectMode {
+			if a.copyMode {
 				if a.validateCopyTerminalSelection(tab) {
 					a.copyTerminalSelectionKeepFor(tab)
 				}

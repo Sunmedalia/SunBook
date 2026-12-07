@@ -176,9 +176,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	}
 	if scrollbackChanged && a.cfg.TerminalScrollback > 0 {
 		for _, tab := range a.terminals {
-			if tab != nil && tab.session != nil && tab.session.VT != nil {
-				tab.session.VT.SetScrollbackSize(a.cfg.TerminalScrollback)
-			}
+			a.setTerminalTabScrollbackSize(tab, a.cfg.TerminalScrollback)
 		}
 	}
 	if pluginsChanged {

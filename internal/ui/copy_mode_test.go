@@ -1377,3 +1377,327 @@ func BenchmarkFeedTerminalTab10kScrollbackSelection(b *testing.B) {
 		b.Fatal("10k scrollback selection was unexpectedly cleared during benchmark")
 	}
 }
+
+func TestCopyModeScrollbackCapacityReloadInvalidatesOrShiftsSelection(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":1000}`), 0o600); err != nil {
+		t.Fatalf("write initial config: %v", err)
+	}
+	a.cfg.FilePath = cfgPath
+	a.cfg.Shell = "/bin/sh"
+	a.reloadConfigFromDisk(true, false)
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(t, a, tab)
+	var sb strings.Builder
+	for i := 0; i < 700; i++ {
+		fmt.Fprintf(&sb, "record_%03d\r\n", i)
+	}
+	a.feedTerminalTab(tab, []byte(sb.String()))
+	sbBefore := terminalScrollbackLen(tab.session)
+	if sbBefore <= 500 {
+		t.Fatalf("expected scrollback > 500 before reload, got %d", sbBefore)
+	}
+
+	// 1. Select the oldest row (record_000) in Copy Mode, then shrink terminalScrollback to 500.
+	a.scrollTerminalToTop()
+	a.draw()
+	a.key(altM())
+	cr := a.terminalContentRect(a.activePanelPane())
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	// Triple-click oldest line record_000 and release.
+	for range 3 {
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, "record_000")
+
+	// Hot-reload scrollback capacity down to 500 (evicting record_000..).
+	a.clipboard.SetInternal("")
+	a.message = ""
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":500}`), 0o600); err != nil {
+		t.Fatalf("write shrunk config: %v", err)
+	}
+	if !a.reloadConfigFromDisk(true, false) {
+		t.Fatal("expected reloadConfigFromDisk to apply terminalScrollback=500")
+	}
+	if got := terminalScrollbackLen(tab.session); got != 500 {
+		t.Fatalf("scrollback len after reload = %d, want 500", got)
+	}
+	if tab.selection.Active || a.copyOwner.Kind != copyBoxNone {
+		t.Fatalf("evicted selection was not cleared on scrollback shrink: active=%v owner=%+v", tab.selection.Active, a.copyOwner)
+	}
+	// Ctrl+C must not copy the shifted replacement line (e.g. record_139).
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	a.draw()
+	waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	if a.clipboard.Text != "" {
+		t.Fatalf("Ctrl+C after scrollback eviction copied %q, want empty", a.clipboard.Text)
+	}
+
+	// 2. Surviving selection shifts cleanly and still copies the exact original line.
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":1000}`), 0o600); err != nil {
+		t.Fatalf("write expanded config: %v", err)
+	}
+	a.reloadConfigFromDisk(true, false)
+	sb.Reset()
+	for i := 700; i < 900; i++ {
+		fmt.Fprintf(&sb, "record_%03d\r\n", i)
+	}
+	a.feedTerminalTab(tab, []byte(sb.String()))
+	sbLen := terminalScrollbackLen(tab.session)
+	if sbLen <= 600 {
+		t.Fatalf("expected scrollback > 600, got %d", sbLen)
+	}
+	survivingRow := sbLen - 200
+	wantLine := string(extractTerminalLineText(tab.session, survivingRow, nil))
+	a.termOffset = sbLen - survivingRow
+	tab.offset = a.termOffset
+	a.draw()
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	for range 3 {
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, wantLine)
+
+	a.clipboard.SetInternal("")
+	a.message = ""
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":500}`), 0o600); err != nil {
+		t.Fatalf("write shrunk config 2: %v", err)
+	}
+	a.reloadConfigFromDisk(true, false)
+	if !tab.selection.Active {
+		t.Fatal("surviving selection was unexpectedly cleared on scrollback shrink")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	waitClipboard(t, a, wantLine)
+
+	// 3. Active drag on an evicted row is cancelled when scrollback shrinks.
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":1000}`), 0o600); err != nil {
+		t.Fatalf("write expanded config 2: %v", err)
+	}
+	a.reloadConfigFromDisk(true, false)
+	sb.Reset()
+	for i := 900; i < 1100; i++ {
+		fmt.Fprintf(&sb, "record_%03d\r\n", i)
+	}
+	a.feedTerminalTab(tab, []byte(sb.String()))
+	a.scrollTerminalToTop()
+	a.draw()
+	a.clickTime = time.Time{}
+	a.mouse(tcell.NewEventMouse(cr.X, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+5, cr.Y, tcell.Button1, tcell.ModNone))
+	if a.drag != "termSelect" || !tab.selection.Active {
+		t.Fatalf("expected active termSelect drag before shrink: drag=%q active=%v", a.drag, tab.selection.Active)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"terminalScrollback":500}`), 0o600); err != nil {
+		t.Fatalf("write shrunk config 3: %v", err)
+	}
+	a.reloadConfigFromDisk(true, false)
+	if tab.selection.Active || a.drag == "termSelect" {
+		t.Fatalf("scrollback shrink did not cancel drag on evicted row: active=%v drag=%q", tab.selection.Active, a.drag)
+	}
+
+	// 4. Direct VT.SetScrollbackSize bypassing config reload still invalidates via validateCopyTerminalSelection.
+	a.scrollTerminalToTop()
+	a.draw()
+	a.clickTime = time.Time{}
+	for range 3 {
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	}
+	if !tab.selection.Active {
+		t.Fatal("expected active selection before direct VT.SetScrollbackSize")
+	}
+	tab.session.VT.SetScrollbackSize(100)
+	if a.validateCopyTerminalSelection(tab) || tab.selection.Active {
+		t.Fatal("direct VT.SetScrollbackSize shrink was not detected by validateCopyTerminalSelection")
+	}
+}
+
+func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
+	t.Run("LeftClippedWideCharAndPastLineEndInPreviewSource", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		doc := a.view().Doc
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "ClippedWide",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "1234567中\n"},
+			},
+		})
+		a.togglePluginSplitMode() // Source view
+		a.focus = "markdown"
+		a.draw()
+
+		// Pan right once (left=8): cols 0..6 are off-screen, '中' (cols 7..8) is clipped,
+		// leaving the entire visible row blank.
+		a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+		p := a.pluginPreview()
+		if p.Left != 8 {
+			t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
+		}
+		a.draw()
+		cr := a.previewContentRect(p)
+		if c0, _, _ := a.screen.Get(cr.X, cr.Y); c0 != " " {
+			t.Fatalf("expected blank cell at dx=0 when wide char is clipped, got %q", c0)
+		}
+
+		a.key(altM())
+		doubleClick := func(x, y int) {
+			a.clipboard.SetInternal("")
+			a.message = ""
+			a.clickTime = time.Time{}
+			for range 2 {
+				a.mouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+				a.mouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
+			}
+			waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+		}
+
+		// Double-click the clipped wide-char blank cell at dx=0: must NOT copy off-screen "1234567中".
+		doubleClick(cr.X, cr.Y)
+		if a.copySel.Active || a.clipboard.Text != "" {
+			t.Fatalf("double-click on left-clipped blank cell selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+		}
+
+		// Double-click past end of line (dx=3): must NOT select or copy anything.
+		doubleClick(cr.X+3, cr.Y)
+		if a.copySel.Active || a.clipboard.Text != "" {
+			t.Fatalf("double-click past line end selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+		}
+	})
+
+	t.Run("RightClippedWideCharBlankCellInPreviewSource", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		doc := a.view().Doc
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "RightClippedWide",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "placeholder\n"},
+			},
+		})
+		a.togglePluginSplitMode()
+		a.focus = "markdown"
+		a.draw()
+
+		p := a.pluginPreview()
+		cr := a.previewContentRect(p)
+		// Place a width-2 CJK char starting at the rightmost visible column (cr.W-1),
+		// so it does not fit and renders as a blank cell at dx=cr.W-1.
+		line := strings.Repeat("a", cr.W-1) + "中"
+		p.StaticBuffer = text.New(line + "\n")
+		p.Left = 0
+		a.draw()
+		if lastCell, _, _ := a.screen.Get(cr.X+cr.W-1, cr.Y); lastCell != " " {
+			t.Fatalf("expected blank cell at right-clipped slot, got %q", lastCell)
+		}
+
+		a.key(altM())
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		for range 2 {
+			a.mouse(tcell.NewEventMouse(cr.X+cr.W-1, cr.Y, tcell.Button1, tcell.ModNone))
+			a.mouse(tcell.NewEventMouse(cr.X+cr.W-1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		}
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+		if a.copySel.Active || a.clipboard.Text != "" {
+			t.Fatalf("double-click on right-clipped blank cell selected/copied: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
+		}
+
+		// Double-click an actually rendered character (dx=1): must still select normally.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		for range 2 {
+			a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+			a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		}
+		waitClipboard(t, a, line)
+	})
+}
+
+func TestCopyModeAndTerminalSelectModeMutualExclusionAndAltScreenWheel(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	rec := attachRecordingBackend(t, a, tab)
+	a.feedTerminalTab(tab, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[Hselect_and_copy\r\n"))
+	a.draw()
+	cr := a.terminalContentRect(a.activePanelPane())
+
+	// Order 1: Enable terminal Select Mode first, then press Alt+M to enter Copy Mode.
+	clickCommand(t, a, "terminal.selectMode")
+	if !tab.selectMode || a.copyMode {
+		t.Fatalf("expected only Select Mode active: selectMode=%v copyMode=%v", tab.selectMode, a.copyMode)
+	}
+	a.key(altM())
+	if !a.copyMode || tab.selectMode {
+		t.Fatalf("Alt+M must disable terminal Select Mode and enable Copy Mode: copyMode=%v selectMode=%v", a.copyMode, tab.selectMode)
+	}
+
+	// Double-click word in Copy Mode and scroll wheel in AltScreen: must preserve selection
+	// and never leak wheel reports to child.
+	a.clipboard.SetInternal("")
+	a.message = ""
+	a.clickTime = time.Time{}
+	for range 2 {
+		a.mouse(tcell.NewEventMouse(cr.X+2, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+2, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	}
+	waitClipboard(t, a, "select_and_copy")
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.WheelUp, tcell.ModNone))
+	if !tab.selection.Active {
+		t.Fatal("AltScreen wheel in Copy Mode cleared selection after Select->Copy switch")
+	}
+	if got := rec.flushVT(t, a.term); got != "" {
+		t.Fatalf("AltScreen wheel leaked to child after Select->Copy switch: %q", got)
+	}
+
+	// Order 2: While in Copy Mode, click terminal Select button: must exit Copy Mode
+	// cleanly and enable Select Mode only.
+	a.draw()
+	clickCommand(t, a, "terminal.selectMode")
+	if a.copyMode || !tab.selectMode {
+		t.Fatalf("clicking Select in Copy Mode must exit Copy Mode and enable Select Mode: copyMode=%v selectMode=%v", a.copyMode, tab.selectMode)
+	}
+	// In pure Select Mode (Copy Mode off), AltScreen wheel continues forwarding to child.
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.WheelUp, tcell.ModNone))
+	if got := rec.flushVT(t, a.term); got != "\x1b[<64;2;1M" {
+		t.Fatalf("AltScreen wheel in pure Select Mode = %q, want %q", got, "\x1b[<64;2;1M")
+	}
+
+	// Order 3 (defense in depth): even if both flags were somehow active, Copy Mode
+	// still blocks AltScreen wheel forwarding to the child (no additional bytes beyond Order 2).
+	a.key(altM())
+	if !a.copyMode {
+		t.Fatal("expected Copy Mode active before Order 3 check")
+	}
+	tab.selectMode = true
+	a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.WheelUp, tcell.ModNone))
+	if got := rec.flushVT(t, a.term); got != "\x1b[<64;2;1M" {
+		t.Fatalf("Copy Mode failed to block AltScreen wheel when selectMode flag also set: got %q, want unchanged %q", got, "\x1b[<64;2;1M")
+	}
+}

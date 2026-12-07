@@ -600,6 +600,58 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 	}
 }
 
+// setTerminalTabScrollbackSize updates a tab's VT scrollback capacity, bumping
+// its validation sequence and shifting or clearing selections/drags affected by
+// head-evicted history lines.
+func (a *App) setTerminalTabScrollbackSize(tab *terminalTab, maxLines int) {
+	if tab == nil || tab.closed || tab.session == nil || tab.session.VT == nil || maxLines <= 0 {
+		return
+	}
+	s := tab.session
+	prevSB := terminalScrollbackLen(s)
+	s.SetScrollbackSize(maxLines)
+	if s.AltScreen {
+		if tab.selection.Active && tab.selection.Validated {
+			tab.selection.ValidatedSeq = s.FeedSeq
+		}
+		return
+	}
+	newSB := terminalScrollbackLen(s)
+	evicted := max(0, prevSB-newSB)
+	if evicted > 0 {
+		if tab.selection.Active || a.termSelectDrag.tab == tab {
+			tab.selection.Anchor.Row -= evicted
+			tab.selection.Head.Row -= evicted
+			if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
+				a.clearTerminalSelection(tab)
+			} else if tab.selection.Active && tab.selection.Validated {
+				a.recordTerminalSelectionValidation(tab)
+			}
+		}
+		if tab.selectMode {
+			tab.selectCursor.Row = max(0, tab.selectCursor.Row-evicted)
+			tab.selectCursor = clampTerminalPos(s, tab.selectCursor)
+		}
+	} else if tab.selection.Active && tab.selection.Validated {
+		tab.selection.ValidatedSeq = s.FeedSeq
+	}
+	offset := tab.offset
+	if tab == a.terminalActive {
+		offset = a.termOffset
+	}
+	if offset > newSB {
+		offset = newSB
+	}
+	tab.offset = offset
+	if p := a.paneForTerminalTab(tab); p != nil && p.Kind == paneTerminal && p.ActiveTerm == tab {
+		p.ScrollTop = max(0, newSB-offset)
+	}
+	if tab == a.terminalActive {
+		a.termOffset = offset
+		a.termScrollTop = max(0, newSB-offset)
+	}
+}
+
 func (a *App) newTerminal() {
 	a.newTerminalInDir(a.root)
 }

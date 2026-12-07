@@ -190,6 +190,12 @@ func (a *App) toggleCopyMode() {
 	}
 	a.releaseTerminalMouseDrag()
 	a.clearCopyModeDrags()
+	for _, tab := range a.terminals {
+		if tab != nil && tab.selectMode {
+			tab.selectMode = false
+			a.clearTerminalSelection(tab)
+		}
+	}
 	a.drag = ""
 	a.dragDivider = nil
 	a.tabDrag = nil
@@ -323,7 +329,7 @@ func (a *App) validateCopyTerminalSelection(tab *terminalTab) bool {
 		return true
 	}
 	// Fast path: feedTerminalTab already validated this FeedSeq (O(1), 0 B/op).
-	if sel.ValidatedSeq == s.FeedSeq {
+	if sel.ValidatedSeq == s.FeedSeq && terminalScrollbackLen(s) == sel.ValidatedSB && s.AltScreen == sel.ValidatedAlt {
 		return true
 	}
 	// Direct s.Feed() bypassed feedTerminalTab: validate only AltScreen/scrollback
@@ -704,18 +710,20 @@ func scanSurfaceLine(line string, tabSize int) ([]surfaceGrapheme, int) {
 	return out, col
 }
 
-func surfaceWordBounds(line string, tabSize, targetCol int) (int, int) {
+func surfaceWordBounds(line string, tabSize, targetCol int) (int, int, bool) {
 	gs, total := scanSurfaceLine(line, tabSize)
-	if len(gs) == 0 || total == 0 {
-		return 0, 0
+	if len(gs) == 0 || total == 0 || targetCol < 0 || targetCol >= total {
+		return 0, 0, false
 	}
-	targetCol = max(0, min(targetCol, total-1))
-	idx := len(gs) - 1
+	idx := -1
 	for i, g := range gs {
 		if targetCol >= g.startCol && targetCol <= g.endCol {
 			idx = i
 			break
 		}
+	}
+	if idx < 0 {
+		return 0, 0, false
 	}
 	target := gs[idx].firstRune
 	wantWord := isTermWordRune(target)
@@ -737,7 +745,7 @@ func surfaceWordBounds(line string, tabSize, targetCol int) (int, int) {
 	for hi+1 < len(gs) && matches(gs[hi+1].firstRune) {
 		hi++
 	}
-	return gs[lo].startCol, gs[hi].endCol
+	return gs[lo].startCol, gs[hi].endCol, true
 }
 
 func extractSurfaceLineRange(line string, tabSize, c0, c1 int) string {
@@ -1034,14 +1042,14 @@ func (a *App) clearDiffCopySelection() {
 	}
 }
 
-// surfaceColForScreenX maps a screen x-offset dx inside a horizontally scrolled
-// surface to a visual column matching drawComparisonLineWithDiffs. If dx lands on
-// a blank cell left by a wide grapheme clipped at the left or right viewport edge,
-// it snaps past the hidden grapheme so unrendered characters are never selected.
-func surfaceColForScreenX(line string, tabSize, left, dx, width int) int {
+// surfaceHitColForScreenX maps a screen x-offset dx inside a horizontally scrolled
+// surface to a visual column matching drawComparisonLineWithDiffs. hit reports
+// whether dx landed on a rendered grapheme cell (false for cells past line end or
+// blank cells left by a wide grapheme clipped at the left or right viewport edge).
+func surfaceHitColForScreenX(line string, tabSize, left, dx, width int) (int, bool) {
 	rawCol := left + max(0, dx)
 	if line == "" {
-		return rawCol
+		return rawCol, false
 	}
 	if tabSize <= 0 {
 		tabSize = 4
@@ -1058,17 +1066,22 @@ func surfaceColForScreenX(line string, tabSize, left, dx, width int) int {
 		if rawCol <= endCol {
 			if str != "\t" {
 				if left > 0 && col < left {
-					return endCol + 1
+					return endCol + 1, false
 				}
 				if width > 0 && col-left+gw > width {
-					return max(left, col-1)
+					return max(left, col-1), false
 				}
 			}
-			return rawCol
+			return rawCol, true
 		}
 		col += gw
 	}
-	return rawCol
+	return rawCol, false
+}
+
+func surfaceColForScreenX(line string, tabSize, left, dx, width int) int {
+	col, _ := surfaceHitColForScreenX(line, tabSize, left, dx, width)
+	return col
 }
 
 func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSplitPreview, comp *gitComparison, diffPane int, x, y int, mod tcell.ModMask) bool {
@@ -1085,7 +1098,7 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		return true
 	}
 	line, skip := info.lineAt(row)
-	col := surfaceColForScreenX(line, info.tabSize, info.left, x-info.contentRect.X, info.contentRect.W)
+	col, hit := surfaceHitColForScreenX(line, info.tabSize, info.left, x-info.contentRect.X, info.contentRect.W)
 
 	if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 		a.clickCount = a.clickCount%3 + 1
@@ -1120,16 +1133,23 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		}
 	}
 
+	pos := surfacePos{Row: row, Col: col}
 	anchorLo, anchorHi := col, col
 	switch a.clickCount {
 	case 2:
-		if !skip && line != "" {
-			lo, hi := surfaceWordBounds(line, info.tabSize, col)
-			sel.Active = true
-			sel.Anchor = surfacePos{Row: row, Col: lo}
-			sel.Head = surfacePos{Row: row, Col: hi}
-			sel.Mode = 1
-			anchorLo, anchorHi = lo, hi
+		if !skip && hit && line != "" {
+			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, col); ok {
+				sel.Active = true
+				sel.Anchor = surfacePos{Row: row, Col: lo}
+				sel.Head = surfacePos{Row: row, Col: hi}
+				sel.Mode = 1
+				anchorLo, anchorHi = lo, hi
+			}
+		}
+		if !sel.Active {
+			sel.Anchor = pos
+			sel.Head = pos
+			sel.Mode = 0
 		}
 	case 3:
 		if !skip {
@@ -1138,9 +1158,12 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 			sel.Head = surfacePos{Row: row, Col: surfaceLineEndCol}
 			sel.Mode = 2
 			anchorLo, anchorHi = 0, surfaceLineEndCol
+		} else {
+			sel.Anchor = pos
+			sel.Head = pos
+			sel.Mode = 0
 		}
 	default:
-		pos := surfacePos{Row: row, Col: col}
 		if mod&tcell.ModShift != 0 && a.validateCopySurfaceSelection() &&
 			a.copySel.Kind == kind && a.copySel.PaneID == paneID && a.copySel.DiffPane == diffPane && a.copySel.Preview == preview && a.copySel.Comparison == comp {
 			sel = a.copySel
@@ -1201,12 +1224,17 @@ func (a *App) dragSurfaceSelection(x, y int) {
 	cy := max(cr.Y, min(y, cr.Y+cr.H-1))
 	row := max(0, min(info.top+(cy-cr.Y), info.lineCount-1))
 	line, _ := info.lineAt(row)
-	col := surfaceColForScreenX(line, info.tabSize, info.left, cx-cr.X, cr.W)
+	col, hit := surfaceHitColForScreenX(line, info.tabSize, info.left, cx-cr.X, cr.W)
 
 	sel := &a.copySel
 	switch sel.Mode {
 	case 1:
-		wlo, whi := surfaceWordBounds(line, info.tabSize, col)
+		wlo, whi := col, col
+		if hit {
+			if lo, hi, ok := surfaceWordBounds(line, info.tabSize, col); ok {
+				wlo, whi = lo, hi
+			}
+		}
 		if row < d.AnchorRow || (row == d.AnchorRow && wlo < d.AnchorLo) {
 			sel.Anchor = surfacePos{Row: d.AnchorRow, Col: d.AnchorHi}
 			sel.Head = surfacePos{Row: row, Col: wlo}
