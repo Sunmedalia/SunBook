@@ -163,13 +163,95 @@ func TestTopProcessesParsingAndRanking(t *testing.T) {
 	}
 	// 4 cores * 100 ticks = 400 system delta ticks -> per-core denominator = 100 ticks.
 	// pid 42: +50 ticks => 50.0%; pid 77: +100 ticks => 100.0%.
-	usage := computeLinuxProcessUsage(prev, cur, 400, 4, 4096, 1<<30)
+	prevStat := parseProcStat(`cpu  400 0 0 1600 0 0 0 0 0 0
+cpu0 100 0 0 400 0 0 0 0 0 0
+cpu1 100 0 0 400 0 0 0 0 0 0
+cpu2 100 0 0 400 0 0 0 0 0 0
+cpu3 100 0 0 400 0 0 0 0 0 0
+`)
+	curStat := parseProcStat(`cpu  500 0 0 1900 0 0 0 0 0 0
+cpu0 125 0 0 475 0 0 0 0 0 0
+cpu1 125 0 0 475 0 0 0 0 0 0
+cpu2 125 0 0 475 0 0 0 0 0 0
+cpu3 125 0 0 475 0 0 0 0 0 0
+`)
+	usage := computeLinuxProcessUsage(prev, cur, prevStat, curStat, 4, 4096, 1<<30)
 	lTopCPU, lTopMem := topProcesses(usage, MaxTopProcesses)
 	if len(lTopCPU) != 2 || lTopCPU[0].PID != 77 || lTopCPU[0].CPUPercent != 100.0 || lTopCPU[1].PID != 42 || lTopCPU[1].CPUPercent != 50.0 {
 		t.Fatalf("unexpected linux topCPU: %+v", lTopCPU)
 	}
 	if len(lTopMem) != 2 || lTopMem[0].PID != 42 || lTopMem[0].MemBytes != 25600*4096 {
 		t.Fatalf("unexpected linux topMem: %+v", lTopMem)
+	}
+}
+
+func TestLinuxProcessCPUWithRestrictedAffinityAndHotplug(t *testing.T) {
+	// Case A: 8-core host /proc/stat while collector process is restricted by
+	// CPU affinity to 2 cores (fallbackCores = 2, mimicking runtime.NumCPU()).
+	// Host advances 800 total ticks (100 ticks/core); target process advances 100
+	// ticks (one full core) and must report 100.0%, not 25.0%.
+	var prevBuf, curBuf strings.Builder
+	prevBuf.WriteString("cpu  800 0 0 7200 0 0 0 0 0 0\n")
+	curBuf.WriteString("cpu  900 0 0 7900 0 0 0 0 0 0\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&prevBuf, "cpu%d 100 0 0 900 0 0 0 0 0 0\n", i)
+		fmt.Fprintf(&curBuf, "cpu%d 112 0 0 988 0 0 0 0 0 0\n", i)
+	}
+	prevSys := parseProcStat(prevBuf.String())
+	curSys := parseProcStat(curBuf.String())
+
+	if got := linuxLogicalCores(&curSys, 2); got != 8 {
+		t.Fatalf("linuxLogicalCores with affinity fallback 2 = %d, want 8", got)
+	}
+	if got := linuxPerCoreTickDelta(prevSys, curSys, 2); got != 100.0 {
+		t.Fatalf("linuxPerCoreTickDelta = %.2f, want 100.0", got)
+	}
+
+	prevProcs := map[linuxProcKey]linuxProcSample{
+		{pid: 1001, startTime: 10}: {pid: 1001, name: "worker-1core", cpuTicks: 500, startTime: 10, rssPages: 1024},
+		{pid: 1002, startTime: 20}: {pid: 1002, name: "worker-2core", cpuTicks: 500, startTime: 20, rssPages: 1024},
+	}
+	curProcs := map[linuxProcKey]linuxProcSample{
+		{pid: 1001, startTime: 10}: {pid: 1001, name: "worker-1core", cpuTicks: 600, startTime: 10, rssPages: 1024},
+		{pid: 1002, startTime: 20}: {pid: 1002, name: "worker-2core", cpuTicks: 700, startTime: 20, rssPages: 1024},
+	}
+	usage := computeLinuxProcessUsage(prevProcs, curProcs, prevSys, curSys, 2, 4096, 1<<30)
+	topCPU, _ := topProcesses(usage, MaxTopProcesses)
+	if len(topCPU) != 2 || topCPU[0].PID != 1002 || topCPU[0].CPUPercent != 200.0 || topCPU[1].PID != 1001 || topCPU[1].CPUPercent != 100.0 {
+		t.Fatalf("affinity mismatch miscalculated process CPU%%: %+v", topCPU)
+	}
+
+	// Case B: Aggregate ticks advance 800 while per-core lines are present with
+	// zero per-core deltas; still normalizes by the 8 sampled host CPUs, not 2.
+	curAggOnlyDelta := parseProcStat(strings.Replace(prevBuf.String(), "cpu  800 0 0 7200", "cpu  900 0 0 7900", 1))
+	if got := linuxPerCoreTickDelta(prevSys, curAggOnlyDelta, 2); got != 100.0 {
+		t.Fatalf("aggregate fallback with 8 core lines = %.2f, want 100.0", got)
+	}
+
+	// Case C: Sparse online CPU IDs with CPU 3 hot-unplugged mid-interval.
+	// Matched online cores (cpu0, cpu2) each advance 100 ticks -> per-core = 100.
+	hotPrev := parseProcStat(`cpu  300 0 0 2700 0 0 0 0 0 0
+cpu0 100 0 0 900 0 0 0 0 0 0
+cpu2 100 0 0 900 0 0 0 0 0 0
+cpu3 100 0 0 900 0 0 0 0 0 0
+`)
+	hotCur := parseProcStat(`cpu  350 0 0 2900 0 0 0 0 0 0
+cpu0 150 0 0 950 0 0 0 0 0 0
+cpu2 100 0 0 1000 0 0 0 0 0 0
+`)
+	if got := linuxPerCoreTickDelta(hotPrev, hotCur, 1); got != 100.0 {
+		t.Fatalf("hotplug per-core tick delta = %.2f, want 100.0", got)
+	}
+	cpuDelta, ok := computeLinuxCPUDelta(hotPrev, hotCur)
+	if !ok || len(cpuDelta.PerCore) != 2 || cpuDelta.PerCore[0].Core != 0 || cpuDelta.PerCore[1].Core != 2 {
+		t.Fatalf("unexpected sparse/hotplug PerCore delta: ok=%v perCore=%+v", ok, cpuDelta.PerCore)
+	}
+
+	// Case D: Minimal /proc/stat without per-core cpuN lines falls back to fallbackCores.
+	minPrev := parseProcStat("cpu  100 0 0 900 0 0 0 0 0 0\n")
+	minCur := parseProcStat("cpu  200 0 0 1200 0 0 0 0 0 0\n")
+	if got := linuxPerCoreTickDelta(minPrev, minCur, 4); got != 100.0 {
+		t.Fatalf("aggregate-only fallback = %.2f, want 100.0", got)
 	}
 }
 

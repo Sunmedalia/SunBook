@@ -205,10 +205,15 @@ type darwinCoreTicks struct {
 
 type linuxCPUTicks [8]uint64
 
+type linuxCoreSnap struct {
+	id    int
+	ticks linuxCPUTicks
+}
+
 type linuxStatSnap struct {
 	hasAgg bool
 	agg    linuxCPUTicks
-	cores  []linuxCPUTicks
+	cores  []linuxCoreSnap
 }
 
 type linuxProcKey struct {
@@ -454,14 +459,65 @@ func linuxTotalTickDelta(prev, cur linuxCPUTicks) uint64 {
 	return total
 }
 
-func computeLinuxProcessUsage(prev, cur map[linuxProcKey]linuxProcSample, deltaSysTicks uint64, logicalCores int, pageSize, totalMemBytes uint64) []ProcessUsage {
+func linuxLogicalCores(stat *linuxStatSnap, fallback int) int {
+	if stat != nil && len(stat.cores) > 0 {
+		return len(stat.cores)
+	}
+	if fallback < 1 {
+		return 1
+	}
+	return fallback
+}
+
+func linuxPerCoreTickDelta(prev, cur linuxStatSnap, fallbackCores int) float64 {
+	// Derive single-core tick denominator from the same /proc/stat snapshots so
+	// process CPU% stays accurate when the collector runs under a restricted
+	// CPU affinity mask (runtime.NumCPU() < host online CPUs) or across CPU
+	// hotplug transitions.
+	var matchedDelta uint64
+	var matchedCores int
+	i, j := 0, 0
+	for i < len(prev.cores) && j < len(cur.cores) {
+		switch {
+		case prev.cores[i].id == cur.cores[j].id:
+			matchedDelta += linuxTotalTickDelta(prev.cores[i].ticks, cur.cores[j].ticks)
+			matchedCores++
+			i++
+			j++
+		case prev.cores[i].id < cur.cores[j].id:
+			i++
+		default:
+			j++
+		}
+	}
+	if matchedCores > 0 && matchedDelta > 0 {
+		return float64(matchedDelta) / float64(matchedCores)
+	}
+	if !prev.hasAgg || !cur.hasAgg {
+		return 0
+	}
+	deltaAgg := linuxTotalTickDelta(prev.agg, cur.agg)
+	if deltaAgg == 0 {
+		return 0
+	}
+	cores := len(cur.cores)
+	if cores < 1 {
+		cores = len(prev.cores)
+	}
+	if cores < 1 {
+		cores = fallbackCores
+	}
+	if cores < 1 {
+		cores = 1
+	}
+	return float64(deltaAgg) / float64(cores)
+}
+
+func computeLinuxProcessUsage(prev, cur map[linuxProcKey]linuxProcSample, prevSys, curSys linuxStatSnap, fallbackCores int, pageSize, totalMemBytes uint64) []ProcessUsage {
 	if len(cur) == 0 {
 		return nil
 	}
-	if logicalCores < 1 {
-		logicalCores = 1
-	}
-	perCoreTicks := float64(deltaSysTicks) / float64(logicalCores)
+	perCoreTicks := linuxPerCoreTickDelta(prevSys, curSys, fallbackCores)
 	out := make([]ProcessUsage, 0, len(cur))
 	for key, s := range cur {
 		var cpuPct float64
@@ -542,12 +598,7 @@ func computeDarwinCPUDelta(prev, cur []darwinCoreTicks) (CPUSnapshot, bool) {
 }
 
 func parseProcStat(text string) linuxStatSnap {
-	type indexedCore struct {
-		idx   int
-		ticks linuxCPUTicks
-	}
 	var out linuxStatSnap
-	var cores []indexedCore
 	for _, line := range strings.Split(text, "\n") {
 		if !strings.HasPrefix(line, "cpu") {
 			continue
@@ -573,14 +624,10 @@ func parseProcStat(text string) linuxStatSnap {
 			out.hasAgg = true
 			out.agg = ticks
 		} else if n, err := strconv.Atoi(fields[0][3:]); err == nil && n >= 0 {
-			cores = append(cores, indexedCore{idx: n, ticks: ticks})
+			out.cores = append(out.cores, linuxCoreSnap{id: n, ticks: ticks})
 		}
 	}
-	sort.Slice(cores, func(i, j int) bool { return cores[i].idx < cores[j].idx })
-	out.cores = make([]linuxCPUTicks, len(cores))
-	for i, c := range cores {
-		out.cores[i] = c.ticks
-	}
+	sort.Slice(out.cores, func(i, j int) bool { return out.cores[i].id < out.cores[j].id })
 	return out
 }
 
@@ -615,19 +662,25 @@ func computeLinuxCPUDelta(prev, cur linuxStatSnap) (CPUSnapshot, bool) {
 	if !ok {
 		return CPUSnapshot{}, false
 	}
-	n := len(prev.cores)
-	if len(cur.cores) < n {
-		n = len(cur.cores)
-	}
-	perCore := make([]CoreUsage, 0, n)
-	for i := 0; i < n; i++ {
-		cb, cu, cs, cid, cok := linuxTickPct(prev.cores[i], cur.cores[i])
-		if !cok {
-			cb, cu, cs, cid = 0, 0, 0, 100
+	perCore := make([]CoreUsage, 0, len(cur.cores))
+	i, j := 0, 0
+	for i < len(prev.cores) && j < len(cur.cores) {
+		switch {
+		case prev.cores[i].id == cur.cores[j].id:
+			cb, cu, cs, cid, cok := linuxTickPct(prev.cores[i].ticks, cur.cores[j].ticks)
+			if !cok {
+				cb, cu, cs, cid = 0, 0, 0, 100
+			}
+			perCore = append(perCore, CoreUsage{
+				Core: cur.cores[j].id, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
+			})
+			i++
+			j++
+		case prev.cores[i].id < cur.cores[j].id:
+			i++
+		default:
+			j++
 		}
-		perCore = append(perCore, CoreUsage{
-			Core: i, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
-		})
 	}
 	return CPUSnapshot{
 		Percent:       floatPtr(b),
@@ -844,7 +897,7 @@ type Collector struct {
 	prevTime            time.Time
 	lastCPU             *CPUSnapshot
 	prevLinuxProcs      map[linuxProcKey]linuxProcSample
-	prevLinuxProcSys    linuxCPUTicks
+	prevLinuxProcSys    linuxStatSnap
 	hasPrevLinuxProcSys bool
 	prevDarwinProcs     map[int]darwinProcSample
 	prevDarwinProcTime  time.Time

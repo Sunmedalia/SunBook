@@ -84,8 +84,8 @@ func (c *Collector) collectCPU() CPUSnapshot {
 			first := parseProcStat(string(raw))
 			if c.prevLinuxProcs == nil {
 				c.prevLinuxProcs = readLinuxProcSamples()
-				c.prevLinuxProcSys = first.agg
-				c.hasPrevLinuxProcSys = first.hasAgg
+				c.prevLinuxProcSys = first
+				c.hasPrevLinuxProcSys = first.hasAgg || len(first.cores) > 0
 			}
 			if c.initialSampleDelay > 0 {
 				time.Sleep(c.initialSampleDelay)
@@ -97,6 +97,9 @@ func (c *Collector) collectCPU() CPUSnapshot {
 				if delta, ok := computeLinuxCPUDelta(first, second); ok {
 					c.lastCPU = &delta
 				}
+			} else {
+				c.prevLinux = &first
+				c.prevTime = time.Now()
 			}
 		} else if now.Sub(c.prevTime) >= 100*time.Millisecond || c.lastCPU == nil {
 			cur := parseProcStat(string(raw))
@@ -106,6 +109,7 @@ func (c *Collector) collectCPU() CPUSnapshot {
 			c.prevLinux = &cur
 			c.prevTime = now
 		}
+		logical = linuxLogicalCores(c.prevLinux, logical)
 	} else {
 		note = "Estimated from 1m load average (/proc/stat unavailable)"
 	}
@@ -290,7 +294,7 @@ func readLinuxProcSamples() map[linuxProcKey]linuxProcSample {
 	return out
 }
 
-func (c *Collector) collectTopProcesses(totalMemBytes uint64, logicalCores int) ([]ProcessUsage, []ProcessUsage) {
+func (c *Collector) collectTopProcesses(totalMemBytes uint64, fallbackCores int) ([]ProcessUsage, []ProcessUsage) {
 	cur := readLinuxProcSamples()
 	if len(cur) == 0 {
 		return c.lastTopCPU, c.lastTopMem
@@ -299,29 +303,31 @@ func (c *Collector) collectTopProcesses(totalMemBytes uint64, logicalCores int) 
 	if raw, err := os.ReadFile("/proc/stat"); err == nil {
 		curSys = parseProcStat(string(raw))
 	}
-	var deltaSys uint64
-	if curSys.hasAgg && c.hasPrevLinuxProcSys {
-		deltaSys = linuxTotalTickDelta(c.prevLinuxProcSys, curSys.agg)
+	var perCoreTicks float64
+	if c.hasPrevLinuxProcSys {
+		perCoreTicks = linuxPerCoreTickDelta(c.prevLinuxProcSys, curSys, fallbackCores)
 	}
 	pageSize := uint64(os.Getpagesize())
 	if pageSize == 0 {
 		pageSize = 4096
 	}
-	if deltaSys == 0 && len(c.lastTopCPU) > 0 && c.prevLinuxProcs != nil {
+	if perCoreTicks <= 0 && len(c.lastTopCPU) > 0 && c.prevLinuxProcs != nil {
 		// Too soon since previous tick; refresh memory rankings while keeping last CPU%.
-		procs := computeLinuxProcessUsage(nil, cur, 0, logicalCores, pageSize, totalMemBytes)
+		procs := computeLinuxProcessUsage(nil, cur, linuxStatSnap{}, linuxStatSnap{}, fallbackCores, pageSize, totalMemBytes)
 		_, topMem := topProcesses(procs, MaxTopProcesses)
 		if len(topMem) > 0 {
 			c.lastTopMem = topMem
 		}
 		return c.lastTopCPU, c.lastTopMem
 	}
-	procs := computeLinuxProcessUsage(c.prevLinuxProcs, cur, deltaSys, logicalCores, pageSize, totalMemBytes)
+	procs := computeLinuxProcessUsage(c.prevLinuxProcs, cur, c.prevLinuxProcSys, curSys, fallbackCores, pageSize, totalMemBytes)
 	topCPU, topMem := topProcesses(procs, MaxTopProcesses)
-	c.prevLinuxProcs = cur
-	if curSys.hasAgg {
-		c.prevLinuxProcSys = curSys.agg
-		c.hasPrevLinuxProcSys = true
+	if c.prevLinuxProcs == nil || !c.hasPrevLinuxProcSys || perCoreTicks > 0 {
+		c.prevLinuxProcs = cur
+		if curSys.hasAgg || len(curSys.cores) > 0 {
+			c.prevLinuxProcSys = curSys
+			c.hasPrevLinuxProcSys = true
+		}
 	}
 	c.lastTopCPU = topCPU
 	c.lastTopMem = topMem
