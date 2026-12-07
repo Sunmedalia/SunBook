@@ -994,7 +994,11 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 			_ = st.Close()
 		})
 	}
-	client, err := lsp.StartStreamWithStderr(ctx, root, server, st, stderrBuf, nil, closeExtra, onDiagnostics, onMessage)
+	targetOS := r.Target().OS
+	if targetOS == "" {
+		targetOS = "linux"
+	}
+	client, err := lsp.StartStreamWithOS(ctx, root, targetOS, server, st, stderrBuf, nil, closeExtra, onDiagnostics, onMessage)
 	if err != nil {
 		closeExtra()
 		return nil, err

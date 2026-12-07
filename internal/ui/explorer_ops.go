@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"sunbook/internal/editor"
-	"sunbook/internal/lsp"
 	"sunbook/internal/workspace"
 )
 
@@ -64,7 +63,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 			c.CloseDocument(prev)
 			delete(a.opened, d)
 		}
-		delete(a.diagnostics, lsp.URI(prev))
+		delete(a.diagnostics, a.lspURI(prev))
 		delete(a.diagnosticCache, d)
 		delete(a.fileStates, d)
 		delete(a.highlightPending, d)
@@ -271,7 +270,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			m.Hint = "Enter a destination path"
 			return
 		}
-		trailingSep := hasTrailingPathSeparator(raw)
+		trailingSep := a.hasTrailingPathSep(raw)
 		dst := a.resolveTargetPath(a.root, raw)
 		if trailingSep {
 			dst = filepath.Join(dst, filepath.Base(src))

@@ -10,7 +10,6 @@ import (
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
-	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
 
@@ -1037,7 +1036,7 @@ func (a *App) renameFile() {
 				c.CloseDocument(old)
 				delete(a.opened, d)
 			}
-			delete(a.diagnostics, lsp.URI(old))
+			delete(a.diagnostics, a.lspURI(old))
 			d.Path = path
 			delete(a.highlightPending, d)
 			a.scheduleHighlight(d)

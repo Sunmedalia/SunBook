@@ -1,10 +1,33 @@
 package ui
 
 import (
+	"errors"
+	"os"
 	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"sunbook/internal/lsp"
 )
+
+func (a *App) workspaceOS() string {
+	if a != nil && a.isRemote() {
+		if osName := a.workspace().Target().OS; osName != "" {
+			return osName
+		}
+		return "linux"
+	}
+	return runtime.GOOS
+}
+
+func (a *App) lspURI(path string) string {
+	return lsp.URIForOS(path, a.workspaceOS())
+}
+
+func (a *App) lspPath(uri string) string {
+	return lsp.PathForOS(uri, a.workspaceOS())
+}
 
 func (a *App) pathJoin(elem ...string) string {
 	if a != nil && a.isRemote() {
@@ -41,17 +64,83 @@ func (a *App) pathIsAbs(p string) bool {
 	return filepath.IsAbs(p)
 }
 
+func (a *App) pathRel(base, target string) (string, error) {
+	if a != nil && a.isRemote() {
+		return posixRel(base, target)
+	}
+	return filepath.Rel(base, target)
+}
+
+func (a *App) pathToSlash(p string) string {
+	if a != nil && a.isRemote() {
+		// Remote paths are already POSIX; preserve literal backslashes in filenames.
+		return p
+	}
+	return filepath.ToSlash(p)
+}
+
+func (a *App) hasTrailingPathSep(p string) bool {
+	if a != nil && a.isRemote() {
+		return strings.HasSuffix(p, "/")
+	}
+	return strings.HasSuffix(p, "/") || (os.PathSeparator != '/' && strings.HasSuffix(p, string(os.PathSeparator)))
+}
+
+func (a *App) splitHomePrefix(p string) (rest string, ok bool) {
+	return splitHomePrefixFor(p, a != nil && a.isRemote())
+}
+
 func splitHomePrefix(p string) (rest string, ok bool) {
+	return splitHomePrefixFor(p, false)
+}
+
+func splitHomePrefixFor(p string, remote bool) (rest string, ok bool) {
 	switch {
 	case p == "~":
 		return "", true
 	case strings.HasPrefix(p, "~/"):
 		return p[2:], true
-	case strings.HasPrefix(p, `~\`):
+	case !remote && strings.HasPrefix(p, `~\`):
 		return p[2:], true
 	default:
 		return "", false
 	}
+}
+
+func posixRel(base, target string) (string, error) {
+	base = stdpath.Clean(base)
+	target = stdpath.Clean(target)
+	if stdpath.IsAbs(base) != stdpath.IsAbs(target) {
+		return "", errors.New("Rel: can't make target relative to base")
+	}
+	if base == target {
+		return ".", nil
+	}
+	split := func(p string) []string {
+		p = strings.TrimPrefix(p, "/")
+		if p == "" || p == "." {
+			return nil
+		}
+		return strings.Split(p, "/")
+	}
+	bParts := split(base)
+	tParts := split(target)
+	i := 0
+	for i < len(bParts) && i < len(tParts) && bParts[i] == tParts[i] {
+		i++
+	}
+	if i < len(bParts) && bParts[i] == ".." {
+		return "", errors.New("Rel: can't make target relative to base")
+	}
+	var out []string
+	for j := i; j < len(bParts); j++ {
+		out = append(out, "..")
+	}
+	out = append(out, tParts[i:]...)
+	if len(out) == 0 {
+		return ".", nil
+	}
+	return strings.Join(out, "/"), nil
 }
 
 func isWindowsDrivePrefix(s string) bool {

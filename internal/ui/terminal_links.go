@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -145,11 +144,10 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 		return ""
 	}
 	remote := a.isRemote()
-	if rest, ok := splitHomePrefix(candidate); ok {
+	if rest, ok := splitHomePrefixFor(candidate, remote); ok {
 		var home string
 		if remote {
 			home = a.workspace().Target().Home
-			rest = strings.ReplaceAll(rest, `\`, "/")
 		} else if h, err := os.UserHomeDir(); err == nil {
 			home = h
 		}
@@ -193,7 +191,9 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 		}
 	}
 	// Strip git diff a/ or b/ prefixes as a fallback.
-	if strings.HasPrefix(candidate, "a/") || strings.HasPrefix(candidate, "b/") || strings.HasPrefix(candidate, `a\`) || strings.HasPrefix(candidate, `b\`) {
+	hasGitPrefix := strings.HasPrefix(candidate, "a/") || strings.HasPrefix(candidate, "b/") ||
+		(!remote && (strings.HasPrefix(candidate, `a\`) || strings.HasPrefix(candidate, `b\`)))
+	if hasGitPrefix {
 		trimmed := candidate[2:]
 		for _, base := range bases {
 			if hit := checkFile(a.pathJoin(base, trimmed)); hit != "" {
@@ -220,7 +220,7 @@ func (a *App) openResolvedTerminalFile(path string, line, col int) bool {
 		a.reveal()
 	}
 	rel := path
-	if r, err := filepath.Rel(a.root, path); err == nil && !strings.HasPrefix(r, "..") {
+	if r, err := a.pathRel(a.root, path); err == nil && r != ".." && !strings.HasPrefix(a.pathToSlash(r), "../") {
 		rel = r
 	}
 	if line > 0 {

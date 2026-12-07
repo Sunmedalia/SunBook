@@ -346,7 +346,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 	if resolved == a.canonicalFolderPath(a.root) {
 		if !a.readOnly {
 			a.modal = nil
-			a.notify("Already open: " + filepath.Base(resolved))
+			a.notify("Already open: " + a.pathBase(resolved))
 			return nil
 		}
 		a.promptTrustFolder(resolved, true)
@@ -363,7 +363,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 
 func (a *App) promptTrustFolder(dir string, current bool) {
 	dir = a.canonicalFolderPath(dir)
-	name := filepath.Base(dir)
+	name := a.pathBase(dir)
 	if name == "" || name == "." {
 		name = dir
 	}

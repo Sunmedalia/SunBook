@@ -1580,9 +1580,9 @@ func (a *App) problems() []item {
 	sort.Strings(uris)
 	for _, uri := range uris {
 		for _, d := range a.diagnostics[uri].Diagnostics {
-			path := lsp.Path(uri)
+			path := a.lspPath(uri)
 			diag := d
-			rel, _ := filepath.Rel(a.root, path)
+			rel, _ := a.pathRel(a.root, path)
 			severity := "error"
 			if d.Severity == 2 {
 				severity = "warning"

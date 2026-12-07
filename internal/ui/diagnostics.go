@@ -51,7 +51,7 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	if a.diagnosticCache == nil {
 		a.diagnosticCache = make(map[*editor.Document]*diagnosticCache)
 	}
-	source := a.diagnostics[lsp.URI(d.Path)].Diagnostics
+	source := a.diagnostics[a.lspURI(d.Path)].Diagnostics
 	c := a.diagnosticCache[d]
 	sameSource := c != nil && c.buffer == d.Buffer && len(c.source) == len(source)
 	if sameSource && len(source) > 0 {

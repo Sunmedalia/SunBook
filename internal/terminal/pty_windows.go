@@ -27,18 +27,20 @@ var (
 )
 
 type localPTY struct {
-	mu          sync.Mutex
-	hpc         windows.Handle
-	inWrite     windows.Handle
-	outRead     windows.Handle
-	procHandle  windows.Handle
-	jobHandle   windows.Handle
-	pid         uint32
-	hpcClosed   bool
-	writeClosed bool
-	readClosed  bool
-	handlesDone sync.Once
-	readDone    chan struct{}
+	mu           sync.Mutex
+	hpc          windows.Handle
+	inWrite      windows.Handle
+	outRead      windows.Handle
+	procHandle   windows.Handle
+	jobHandle    windows.Handle
+	pid          uint32
+	hpcClosed    bool
+	writeClosed  bool
+	readClosed   bool
+	hpcCloseOnce sync.Once
+	hpcDone      chan struct{}
+	handlesDone  sync.Once
+	readDone     chan struct{}
 }
 
 func (p *localPTY) Read(b []byte) (int, error) {
@@ -91,24 +93,34 @@ func (p *localPTY) Write(b []byte) (int, error) {
 	return total, nil
 }
 
-func (p *localPTY) closePseudoConsole() {
+func (p *localPTY) closeInput() {
 	p.mu.Lock()
-	hpc := p.hpc
-	already := p.hpcClosed
-	p.hpcClosed = true
-	p.hpc = 0
 	inWrite := p.inWrite
 	wClosed := p.writeClosed
 	p.writeClosed = true
 	p.inWrite = 0
 	p.mu.Unlock()
 
-	if !already && hpc != 0 && hpc != windows.InvalidHandle {
-		windows.ClosePseudoConsole(hpc)
-	}
 	if !wClosed && inWrite != 0 && inWrite != windows.InvalidHandle {
+		_ = windows.CancelIoEx(inWrite, nil)
 		_ = windows.CloseHandle(inWrite)
 	}
+}
+
+func (p *localPTY) closePseudoConsole() {
+	p.closeInput()
+	p.hpcCloseOnce.Do(func() {
+		defer close(p.hpcDone)
+		p.mu.Lock()
+		hpc := p.hpc
+		p.hpcClosed = true
+		p.hpc = 0
+		p.mu.Unlock()
+
+		if hpc != 0 && hpc != windows.InvalidHandle {
+			windows.ClosePseudoConsole(hpc)
+		}
+	})
 }
 
 func (p *localPTY) terminateJob() {
@@ -127,7 +139,7 @@ func (p *localPTY) terminateJob() {
 
 func (p *localPTY) closeAllHandles() {
 	p.handlesDone.Do(func() {
-		p.closePseudoConsole()
+		p.closeInput()
 		p.mu.Lock()
 		outRead := p.outRead
 		p.outRead = 0
@@ -139,6 +151,7 @@ func (p *localPTY) closeAllHandles() {
 		p.mu.Unlock()
 
 		if outRead != 0 && outRead != windows.InvalidHandle {
+			_ = windows.CancelIoEx(outRead, nil)
 			_ = windows.CloseHandle(outRead)
 		}
 		if job != 0 && job != windows.InvalidHandle {
@@ -346,6 +359,7 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 		procHandle: pi.Process,
 		jobHandle:  job,
 		pid:        pi.ProcessId,
+		hpcDone:    make(chan struct{}),
 		readDone:   make(chan struct{}),
 	}
 	return lp, nil, nil, lp, nil
@@ -389,7 +403,7 @@ func (s *Session) waitLocalPTY(readDone <-chan struct{}) (int, error) {
 	case <-s.sendStop:
 	case <-time.After(100 * time.Millisecond):
 	}
-	lp.closePseudoConsole()
+	go lp.closePseudoConsole()
 	select {
 	case <-readDone:
 	case <-time.After(time.Second):
@@ -426,9 +440,12 @@ func (s *Session) detachLocalPTY() {
 	s.fdMu.Lock()
 	s.fdClosed = true
 	s.fdMu.Unlock()
-	// Closing the pseudo console sends CTRL_CLOSE_EVENT to attached console
-	// processes and breaks the ConPTY output pipe so the read loop exits promptly.
-	lp.closePseudoConsole()
+	// Only close the ConPTY input pipe synchronously on the UI thread so pending
+	// writers unblock and detachIO returns immediately. ClosePseudoConsole can
+	// block on Windows builds prior to 11 24H2 while attached processes exit, so
+	// it is coordinated asynchronously in reapLocalPTY alongside the 500ms Job
+	// Object escalation while readLoop keeps draining outRead.
+	lp.closeInput()
 }
 
 func (s *Session) reapLocalPTY() {
@@ -440,6 +457,11 @@ func (s *Session) reapLocalPTY() {
 		}
 		return
 	}
+	// Run ClosePseudoConsole in its own goroutine so a blocking pseudo-console
+	// teardown on older Windows releases never delays the 500ms Job Object kill
+	// escalation, while readLoop continues draining outRead.
+	go lp.closePseudoConsole()
+
 	grace := time.Until(s.closeStart.Add(500 * time.Millisecond))
 	if grace > 0 {
 		timer := time.NewTimer(grace)
@@ -449,10 +471,15 @@ func (s *Session) reapLocalPTY() {
 		case <-timer.C:
 		}
 	}
-	// Terminate the Job Object to reap any remaining child processes cleanly.
+	// Terminate the Job Object to reap any remaining child processes cleanly
+	// and unblock ClosePseudoConsole if a client ignored CTRL_CLOSE_EVENT.
 	lp.terminateJob()
 	select {
 	case <-s.done:
+	case <-time.After(time.Second):
+	}
+	select {
+	case <-lp.hpcDone:
 	case <-time.After(time.Second):
 	}
 	select {
