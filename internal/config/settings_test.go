@@ -503,3 +503,46 @@ func TestHostPluginSettingsPersistenceAndReset(t *testing.T) {
 		t.Fatalf("expected empty HostPluginSettings after reset, got %+v", loaded3.HostPluginSettings)
 	}
 }
+
+func TestUpdateUseGHProxyInheritanceAndSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := SavePluginProxy(path, true); err != nil {
+		t.Fatalf("SavePluginProxy failed: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.UpdateUseGHProxy != nil {
+		t.Fatalf("expected UpdateUseGHProxy nil by default, got %v", *cfg.UpdateUseGHProxy)
+	}
+	if !cfg.EffectiveUpdateUseGHProxy() {
+		t.Fatal("expected EffectiveUpdateUseGHProxy to inherit pluginUseGHProxy=true")
+	}
+
+	// Explicit override to false takes precedence without modifying pluginUseGHProxy.
+	if err := SaveUpdateProxy(path, false); err != nil {
+		t.Fatalf("SaveUpdateProxy(false) failed: %v", err)
+	}
+	cfg2, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after SaveUpdateProxy(false) failed: %v", err)
+	}
+	if !cfg2.PluginUseGHProxy {
+		t.Fatal("SaveUpdateProxy clobbered pluginUseGHProxy")
+	}
+	if cfg2.UpdateUseGHProxy == nil || *cfg2.UpdateUseGHProxy || cfg2.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("expected UpdateUseGHProxy=false override, got ptr=%v eff=%v", cfg2.UpdateUseGHProxy, cfg2.EffectiveUpdateUseGHProxy())
+	}
+
+	if err := SaveUpdateProxy(path, true); err != nil {
+		t.Fatalf("SaveUpdateProxy(true) failed: %v", err)
+	}
+	cfg3, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after SaveUpdateProxy(true) failed: %v", err)
+	}
+	if cfg3.UpdateUseGHProxy == nil || !*cfg3.UpdateUseGHProxy || !cfg3.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("expected UpdateUseGHProxy=true, got ptr=%v eff=%v", cfg3.UpdateUseGHProxy, cfg3.EffectiveUpdateUseGHProxy())
+	}
+}

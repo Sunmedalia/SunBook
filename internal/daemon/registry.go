@@ -53,8 +53,10 @@ type Info struct {
 	Terminals       int
 	StartedAt       time.Time
 	LastAttachedAt  time.Time
+	Version         string
 	ProtocolVersion int
 	SafeShutdown    bool
+	IdleShutdown    bool
 }
 
 // CanonicalPath returns an absolute, clean path with symlinks resolved on the
@@ -404,6 +406,16 @@ func NotifyConfigChangedInDir(ctx context.Context, dir, configPath, excludeID st
 // When force is false, it first verifies via Ping that the daemon advertises
 // SafeShutdown so older daemons lacking unsaved-change checks cannot lose drafts.
 func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
+	return requestShutdownWithOptions(sockPath, force, false, timeout)
+}
+
+// RequestIdleShutdown asks a live daemon to exit only if it is completely idle
+// (detached, no running terminals, and no unsaved buffers).
+func RequestIdleShutdown(sockPath string, timeout time.Duration) error {
+	return requestShutdownWithOptions(sockPath, false, true, timeout)
+}
+
+func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
@@ -423,6 +435,29 @@ func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 			}
 			return &ShutdownRefusedError{
 				Message: fmt.Sprintf("cannot safely stop older daemon for %s: daemon does not support unsaved-change checks; reattach to save or retry with --force", pingResp.Root),
+			}
+		}
+		if idleOnly {
+			if !pingResp.IdleShutdown {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot safely idle-stop older daemon for %s: daemon does not support atomic idle-shutdown checks; stop manually with 'sunbook --kill-daemon'", pingResp.Root),
+				}
+			}
+			if pingResp.DirtyDocs > 0 {
+				return &UnsavedChangesError{
+					Root:      pingResp.Root,
+					DirtyDocs: pingResp.DirtyDocs,
+				}
+			}
+			if pingResp.Attached {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: client terminal is currently attached", pingResp.Root),
+				}
+			}
+			if pingResp.Terminals > 0 {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", pingResp.Root, pingResp.Terminals),
+				}
 			}
 		}
 	}
@@ -449,6 +484,7 @@ func RequestShutdown(sockPath string, force bool, timeout time.Duration) error {
 		ProtocolVersion: ProtocolVersion,
 		Mode:            ModeShutdown,
 		Force:           force,
+		IdleOnly:        idleOnly,
 		TimeoutMs:       int(serverBudget / time.Millisecond),
 	}
 	if err := WriteJSONFrame(conn, FrameHello, req); err != nil {
@@ -559,8 +595,10 @@ func ListInDir(dir string) ([]Info, error) {
 			Terminals:       resp.Terminals,
 			StartedAt:       started,
 			LastAttachedAt:  meta.LastAttachedAt,
+			Version:         meta.Version,
 			ProtocolVersion: resp.ProtocolVersion,
 			SafeShutdown:    resp.SafeShutdown,
+			IdleShutdown:    resp.IdleShutdown,
 		})
 	}
 	// Clean up orphaned sockets that have no matching metadata file.
@@ -630,10 +668,39 @@ func FindBestMatch(list []Info, targetDir string) (Info, bool) {
 // a pre-commit timeout, or an unreachable socket skips SIGTERM fallback so unsaved
 // buffers are never silently discarded.
 func StopDaemon(info Info, force bool, timeout time.Duration) error {
+	return stopDaemonWithOptions(info, force, false, timeout)
+}
+
+// StopIdleDaemon stops a daemon only if it advertises IdleShutdown and has no
+// attached client, no running terminals, and no unsaved edits, refusing
+// atomically on the daemon before exit.
+func StopIdleDaemon(info Info, timeout time.Duration) error {
+	if info.ProtocolVersion != 0 && !info.IdleShutdown {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot safely idle-stop older daemon for %s: daemon does not support atomic idle-shutdown checks; stop manually with 'sunbook --kill-daemon'", info.Root),
+		}
+	}
+	if info.DirtyDocs > 0 {
+		return &UnsavedChangesError{Root: info.Root, DirtyDocs: info.DirtyDocs}
+	}
+	if info.Attached {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: client terminal is currently attached", info.Root),
+		}
+	}
+	if info.Terminals > 0 {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", info.Root, info.Terminals),
+		}
+	}
+	return stopDaemonWithOptions(info, false, true, timeout)
+}
+
+func stopDaemonWithOptions(info Info, force, idleOnly bool, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = shutdownTimeout
 	}
-	reqErr := RequestShutdown(info.SocketPath, force, minDuration(timeout, 2500*time.Millisecond))
+	reqErr := requestShutdownWithOptions(info.SocketPath, force, idleOnly, minDuration(timeout, 2500*time.Millisecond))
 	if reqErr != nil {
 		if errors.Is(reqErr, ErrUnsavedChanges) || errors.Is(reqErr, ErrShutdownRefused) || errors.Is(reqErr, ErrShutdownTimeout) {
 			return reqErr

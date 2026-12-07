@@ -128,6 +128,7 @@ type HelloRequest struct {
 	ProtocolVersion int               `json:"protocolVersion"`
 	Mode            string            `json:"mode"`
 	Force           bool              `json:"force,omitempty"`
+	IdleOnly        bool              `json:"idleOnly,omitempty"`
 	TimeoutMs       int               `json:"timeoutMs,omitempty"`
 	TargetDir       string            `json:"targetDir,omitempty"`
 	TargetFile      string            `json:"targetFile,omitempty"`
@@ -152,6 +153,7 @@ type WelcomeResponse struct {
 	Terminals       int       `json:"terminals,omitempty"`
 	StartedAt       time.Time `json:"startedAt,omitempty"`
 	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
+	IdleShutdown    bool      `json:"idleShutdown,omitempty"`
 }
 
 type ResizePayload struct {

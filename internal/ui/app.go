@@ -4,6 +4,7 @@ package ui
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/updater"
 	"sunbook/internal/workspace"
 )
 
@@ -69,6 +71,7 @@ type modal struct {
 	Open                         *openPicker
 	Preview                      *pickerPreview
 	Store                        *pluginStoreModal
+	Update                       *appUpdateModal
 	FontPreview                  *fontDisplayPreview
 	IconPreview                  *iconPreview
 	ThemePreview                 *themePreview
@@ -184,6 +187,25 @@ type App struct {
 	pluginStoreError                                      string
 	pluginStoreHTTP                                       *http.Client
 	pluginCatalog                                         []plugin.StorePlugin
+	appUpdateCancel                                       context.CancelFunc
+	appUpdateGeneration                                   uint64
+	appUpdateLoading                                      bool
+	appUpdateApplying                                     bool
+	appUpdateProgress                                     updater.Progress
+	appUpdateError                                        string
+	appUpdateRelease                                      *updater.Release
+	appUpdateReleaseFresh                                 bool
+	appUpdateApplied                                      *updater.ApplyResult
+	appUpdateDaemons                                      []DaemonInfo
+	appUpdateHTTP                                         *http.Client
+	appUpdateRepoURL                                      string
+	appUpdateGOOS                                         string
+	appUpdateGOARCH                                       string
+	appUpdateExecPath                                     string
+	appUpdateExecDisplay                                  string
+	appUpdatePreflightErr                                 error
+	appUpdatePubKey                                       ed25519.PublicKey
+	appUpdateVerifyFn                                     func(context.Context, string, string) error
 	pluginRefreshing                                      bool
 	pluginRefreshPending                                  bool
 	pluginReviewAfterRefresh                              string
@@ -412,6 +434,9 @@ type App struct {
 	scrollbars                            []contentScrollbar
 	scrollDrag                            *scrollbarDrag
 	daemon                                *DaemonHost
+	daemonListFn                          func() ([]DaemonInfo, error)
+	daemonKillFn                          func(id string, force bool) error
+	daemonStopIdleFn                      func(id string) error
 	detachedScreen                        *detachedScreen
 	attached                              bool
 	hasEverAttached                       bool
@@ -450,6 +475,15 @@ func (a *App) Root() string { return a.root }
 // background daemons immediately.
 func (a *App) SetConfigChangeNotifier(fn func(context.Context)) {
 	a.configChangeNotifier = fn
+}
+
+// SetDaemonController installs optional callbacks for inspecting and safely
+// stopping idle background daemons from standalone sessions (for example after
+// an online update).
+func (a *App) SetDaemonController(listFn func() ([]DaemonInfo, error), killFn func(id string, force bool) error, stopIdleFn func(id string) error) {
+	a.daemonListFn = listFn
+	a.daemonKillFn = killFn
+	a.daemonStopIdleFn = stopIdleFn
 }
 
 func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
@@ -779,6 +813,9 @@ func (a *App) Close() {
 	}
 	if a.searchCancel != nil {
 		a.searchCancel()
+	}
+	if a.appUpdateCancel != nil {
+		a.appUpdateCancel()
 	}
 	a.cancelLSPNavigation()
 	a.closeTerminals()

@@ -29,7 +29,7 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-本版新增功能和升级说明见 [v0.5.5 发布说明](docs/releases/v0.5.5.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.5.6 发布说明](docs/releases/v0.5.6.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
@@ -37,22 +37,22 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook`（Windows 为 `sunbook.exe`）单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
 
-| 平台 | v0.5.5 安装包 |
+| 平台 | v0.5.6 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.5.5_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.5.5_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.5.5_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.5.5_linux_arm64.tar.gz` |
-| Windows · x86-64 | `sunbook_0.5.5_windows_amd64.zip` |
+| macOS · Apple Silicon | `sunbook_0.5.6_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.5.6_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.5.6_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.5.6_linux_arm64.tar.gz` |
+| Windows · x86-64 | `sunbook_0.5.6_windows_amd64.zip` |
 
 例如在 Apple Silicon Mac 上下载、校验并安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.5/sunbook_0.5.5_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.5/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/sunbook_0.5.6_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.5.5_darwin_arm64.tar.gz
+tar -xzf sunbook_0.5.6_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -61,17 +61,31 @@ install -m 755 sunbook "$HOME/.local/bin/sunbook"
 在 Windows（推荐 Windows 10 1809+ / Windows 11 搭配 **Windows Terminal**）的 PowerShell 中下载、校验并运行：
 
 ```powershell
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.5.5/sunbook_0.5.5_windows_amd64.zip -OutFile sunbook_0.5.5_windows_amd64.zip
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.5.5/SHA256SUMS -OutFile SHA256SUMS
-(Get-FileHash sunbook_0.5.5_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
-Select-String "sunbook_0.5.5_windows_amd64.zip" SHA256SUMS
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/sunbook_0.5.6_windows_amd64.zip -OutFile sunbook_0.5.6_windows_amd64.zip
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/SHA256SUMS -OutFile SHA256SUMS
+(Get-FileHash sunbook_0.5.6_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+Select-String "sunbook_0.5.6_windows_amd64.zip" SHA256SUMS
 
-Expand-Archive -Path sunbook_0.5.5_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
+Expand-Archive -Path sunbook_0.5.6_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
 & "$HOME\bin\sunbook.exe" --version
 & "$HOME\bin\sunbook.exe" .
 ```
 
 将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
+
+### 在线更新（同步 GitHub Releases）
+
+安装后可直接在 TUI 内或命令行一键检查并更新至最新 GitHub Release（支持可信摘要校验：优先直连 GitHub 获取 `SHA256SUMS` 或验证发布者 Ed25519 签名 `SHA256SUMS.sig`，配合 `gh-proxy.com` 加速/兜底归档下载、严格单二进制与 `--version` 自检，并在跨进程文件锁内校验目标身份后原子替换）：
+
+- **TUI 更新面板**：左下角 **⚙ Settings → Check for Updates…** 或 `F1 → SunBook: Check for Updates…` 打开两栏式更新面板，支持查看当前版本/最新版本、可信状态、Release Notes 预览、`Ctrl+D` 一键更新、`Ctrl+G` 切换 `gh-proxy` 开关（配置项 `updateUseGHProxy` 默认继承 `pluginUseGHProxy`）以及 `Ctrl+R` 刷新；更新完成后自动筛选旧版后台守护进程并仅安全停止空闲（未附着、无运行中终端、无未保存编辑）的旧版进程。
+- **CLI 命令**：
+
+```sh
+sunbook --check-update                    # 检查最新 GitHub Release（显示路由与摘要可信状态）
+sunbook --check-update --gh-proxy         # 经 gh-proxy.com 辅助检查更新
+sunbook --update                          # 校验可信摘要、SHA-256 与 --version 后原子更新当前二进制
+sunbook --update --stop-daemons           # 更新后仅安全停止空闲的旧版后台守护进程
+```
 
 ### 从源码构建
 
@@ -99,6 +113,8 @@ sunbook --no-daemon .                           # 直接在前台运行，不启
 sunbook --no-session .                          # 独立前台会话，不恢复/覆盖工作区会话或复用守护进程
 sunbook --config config.json .                  # 使用指定配置文件启动
 sunbook --doctor                               # 检查可选依赖、插件隔离状态与终端图标能力
+sunbook --check-update                         # 检查 GitHub Releases 最新版本（失败自动 gh-proxy 兜底）
+sunbook --update [--gh-proxy] [--stop-daemons] # 在线校验并原子更新 SunBook 二进制
 ```
 
 建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 可配置主题、字体展示、文件图标、按钮/侧栏图标、自动换行与插件设置（窄窗口可通过 `F1 → Preferences: Settings…` 打开），右上角 **Help** 随时查看当前快捷键，`F1` 打开包含全部操作的命令面板。
@@ -302,8 +318,8 @@ make build                  # 构建本机程序
 make build-windows          # 交叉构建 Windows x86-64 (sunbook.exe，含 PE VersionInfo)
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.5.5 --os darwin --arch arm64
-python3 scripts/package_release.py --version 0.5.5 --os windows --arch amd64
+python3 scripts/package_release.py --version 0.5.6 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.5.6 --os windows --arch amd64
 python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
 ```
 
