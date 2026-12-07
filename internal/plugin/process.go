@@ -291,9 +291,6 @@ type pluginWorker interface {
 }
 
 func startWorker(entry Entry) (pluginWorker, error) {
-	if entry.Manifest.IsWasm() {
-		return startWasmWorker(entry)
-	}
 	return startProcess(entry)
 }
 

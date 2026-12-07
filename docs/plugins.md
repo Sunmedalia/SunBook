@@ -67,8 +67,8 @@ text-tools/
 | `network` | 允许网络连接（包括本机服务）；必须在清单中声明并重新审核。macOS 通过 Seatbelt 强制执行；Linux 在 Landlock ABI v4+（内核 ≥ 6.7）上拦截未授权 TCP，旧内核上界面会显式标注网络未受限 |
 | `terminal.write` | 向插件提供 SunBook 内置终端的会话元信息（不含终端输出正文），并允许返回 `terminal` 动作向内置终端或其中运行的 Agent 输入框发送文本 |
 | `completion.inline` | 允许声明 `inlineCompletion` 提供方；在用户输入停顿或手动触发（`Alt+\`）时仅提供光标前后有界窗口上下文（`prefix`/`suffix`），不向普通命令暴露完整文档，也不绕过采纳交互自动修改文件 |
-| `lsp.server` | 允许声明 `languageServers`，由宿主在**受信任工作区**以当前用户权限拉起外部 stdio 语言服务器（不经过插件沙箱，只读模式不启动；WASI 插件禁止声明） |
-| `system.metrics` | 允许接收当前活动工作区宿主采集的 CPU、内存与磁盘使用率快照（`hostMetrics`，支持 Remote-SSH 远端服务器与 WASI 插件）；可配合清单顶层 `systemMetrics.diskPathsSetting` 指定挂载路径配置项 |
+| `lsp.server` | 允许声明 `languageServers`，由宿主在**受信任工作区**以当前用户权限拉起外部 stdio 语言服务器（不经过插件沙箱，只读模式不启动） |
+| `system.metrics` | 允许接收当前活动工作区宿主采集的 CPU、内存与磁盘使用率快照（`hostMetrics`，用于 Remote-SSH 远端服务器）；可配合清单顶层 `systemMetrics.diskPathsSetting` 指定挂载路径配置项 |
 
 ### macOS 文件与网络沙箱
 
@@ -88,13 +88,12 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 - **网络与 IPC 隔离（ABI v4+ / v6+）**：未声明 `network` 权限时，ABI v4+（内核 ≥ 6.7）阻止未授权 TCP 连接/绑定，ABI v6+ 同时隔离跨沙箱抽象 Unix socket 与信号；ABI v1–v3 仅限制文件访问。
 - **旧内核降级与透明标注**：若内核未启用 Landlock，宿主保持进程隔离运行，并在审核弹窗与健康面板明确标示实际保护级别（`Landlock ABI vN` 或 `Process only (Landlock unavailable)`），不会隐瞒隔离范围。
 
-### WebAssembly WASI 插件运行时（纯 Go `wazero`）
+### 从旧版 WASI（`"runtime": "wasm"`）插件迁移
 
-除外部进程插件外，清单可声明 `"runtime": "wasm"` 与相对路径 `"module": "plugin.wasm"`（替代 `command`），复用完全相同的 API v1 逐行 JSON-RPC 协议、内容指纹审核与命令/配置能力：
+WebAssembly WASI 插件运行时（`"runtime": "wasm"` / `"module"`）已移除，插件统一使用受沙箱隔离的外部进程（`process`）或声明式 LSP（`declarative`）。若此前安装过第三方 WASI 插件，升级后该插件会显示为 `invalid` 并给出明确的“WebAssembly WASI 运行时已移除”提示（`--check-plugin` 同样返回此提示）：
 
-- **全平台一致能力沙箱**：由纯 Go 零 CGo 的 `wazero` 执行，不挂载任何宿主文件系统目录、不提供网络套接字，且不依赖用户本机 Python/Node 解释器。
-- **硬性资源上限**：每次调用限制线性内存上限为 **64 MiB**（1024 页），并在超时或停止时通过 context 立即终止死循环模块。
-- 使用 Go 1.26 可直接通过 `GOOS=wasip1 GOARCH=wasm go build -o plugin.wasm` 编译开箱即用的 WASI 插件。
+- **自定义商店已有更高版本进程包**：直接打开 **Plugins → Store…**（`Upd` 标签 / 预览区 **Update**）或在插件详情页点击 **Update to X.Y.Z…**。宿主会校验 SHA-256、原子替换目录并保留原有 `.plugin-settings.json` 配置；替换完成后重新审核权限即可启用。
+- **本地安装的第三方 WASI 包**：先备份当前配置路径对应的 `<config>.plugin-settings.json` 文件（与 `config.json` 同目录），在插件详情页先停用（若此前为启用状态）并执行 **Remove plugin…** 移除旧包，再通过 **Plugins → Local…** 安装同 ID 的进程版插件，随后重新审核权限并启用。
 
 ## 传输与协议
 
@@ -289,7 +288,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 
 宿主初始化时声明 `terminal.write.v1`。声明 `"terminal.write"` 权限并审核启用后：
 
-- 宿主在 `execute` 参数中额外传入 `terminals` 数组，列出当前 SunBook 启动的终端会话元信息：`id`、`active`、`exited`、`shell`、`title`、`foreground`、`agent`、`agentName`、`bracketedPaste`、`altScreen`。宿主不向插件暴露终端屏幕输出或历史记录。配置测试命令（`settingsTest`）不会收到 `terminals`，也不得返回 `terminal`。WebAssembly WASI 插件不支持声明 `terminal.write` 权限。
+- 宿主在 `execute` 参数中额外传入 `terminals` 数组，列出当前 SunBook 启动的终端会话元信息：`id`、`active`、`exited`、`shell`、`title`、`foreground`、`agent`、`agentName`、`bracketedPaste`、`altScreen`。宿主不向插件暴露终端屏幕输出或历史记录。配置测试命令（`settingsTest`）不会收到 `terminals`，也不得返回 `terminal`。
 - 命令响应可返回 `terminal` 对象（不能与 `edits` 或 `preview` 同时使用），字段见 [result-v1.schema.json](plugins/result-v1.schema.json)：
   - `text`（必填）：待发送的 UTF-8 文本，最多 256 KiB，不含 NUL。宿主在写入 PTY 前自动移除原始 ESC、Bracketed Paste 结束标记（`\x1b[200~`/`\x1b[201~`）及不安全控制字符，保留 Tab、换行和 Unicode。
   - `agentText`（可选）：当目标终端被识别为 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose 等，或列入 `agentTerminalIds`）时优先使用的替代文本，适用于多终端选择弹窗按目标自动切换格式。
@@ -412,7 +411,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 }
 ```
 
-- **安全与信任边界**：与内置 `gopls` / `pyright` / `typescript-language-server` 一致，外部 LSP 需要读取工作区与系统工具链，不运行在插件沙箱内，且**绝不在未信任/只读工作区启动**。审核弹窗会列出每条语言服务器的完整命令、参数和扩展名；WASI 插件禁止声明 `lsp.server`。
+- **安全与信任边界**：与内置 `gopls` / `pyright` / `typescript-language-server` 一致，外部 LSP 需要读取工作区与系统工具链，不运行在插件沙箱内，且**绝不在未信任/只读工作区启动**。审核弹窗会列出每条语言服务器的完整命令、参数和扩展名。
 - **模板变量与 Remote-SSH**：`args` 中仅支持 `${workspaceRoot}` 与 `${cacheDir}` 两个安全模板变量（不经 Shell 展开），由实际执行主机（本地或 Remote-SSH 远端）自动展开并创建独立缓存目录（例如 `jdtls` 的 `-data ${cacheDir}`）。本地插件允许 `./binary` 相对路径（校验不逃逸插件目录且无符号链接）；Remote-SSH 模式下要求使用远端 `PATH` 或绝对路径。
 - **动态热启停与设置联动**：启用、禁用、重启或修改 `Plugins → Configure…` 中的配置项后，宿主会自动启动或重启受影响的 LSP 客户端，并实时作用于已打开的匹配标签页；已启用插件优先于内置语言映射，多插件冲突时按插件 ID 字典序生效并在详情页提示。
 - **官方语言插件**：仓库 [plugins/lsp-rust](../plugins/lsp-rust)、[plugins/lsp-clangd](../plugins/lsp-clangd) 与 [plugins/lsp-java](../plugins/lsp-java) 提供开箱即用的 Rust、C/C++ 与 Java 声明式插件，可直接通过 `Plugins → Local…` 导入，也可由 `pluginpack` 打包为单一全平台通用 ZIP。
@@ -422,7 +421,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 插件始终在客户端本机受沙箱隔离运行（无需在远端服务器部署插件），同时宿主通过以下版本化可选能力与 Remote-SSH 远端协同：
 
 - **工作区上下文（`workspace.context.v1`）**：宿主在 `execute` 参数中附带 `workspace: {isRemote, host, os, arch, root, generation}`，插件可据此区分本地与 Remote-SSH 目标并在同一 SSH 主机重连导致 `generation` 递增时失效自身采样缓存（Go SDK：`ctx.Workspace`，Python SDK：`plugin.workspace`）。
-- **宿主指标注入（`host.metrics.v1` + `system.metrics` 权限）**：声明 `"system.metrics"` 权限的进程与 WASI 插件在连接 Remote-SSH（或本地 WASI 运行时）时，由宿主经远端 `sys.metrics` RPC 采集并注入 `hostMetrics` / `hostMetricsError`；本地原生进程插件仍保持直接 OS 采集（保留 macOS CGo Mach 每核采样）。清单可选配置 `"systemMetrics": {"diskPathsSetting": "<stringSettingId>"}` 将用户配置的挂载点传递给宿主。
+- **宿主指标注入（`host.metrics.v1` + `system.metrics` 权限）**：声明 `"system.metrics"` 权限的进程插件在连接 Remote-SSH 时，由宿主经远端 `sys.metrics` RPC 采集并注入 `hostMetrics` / `hostMetricsError`；本地原生进程插件仍保持直接 OS 采集（保留 macOS CGo Mach 每核采样）。清单可选配置 `"systemMetrics": {"diskPathsSetting": "<stringSettingId>"}` 将用户配置的挂载点传递给宿主。
 - **可选 SSH 远端网络路由（`network.proxy.v1`）**：声明 `"network"` 权限且用户显式配置 `use-ssh-network: "yes"`（默认 `"no"`）时，宿主在客户端本机启动仅监听 `127.0.0.1:0` 且带随机认证令牌的临时 HTTP/CONNECT 代理，并通过 `execute` 的 `networkProxy` 传入（底层的 TCP 连接通过远端 `sunbook --server` 的 `net.dial` 发起），从而在保持插件本机沙箱不变的前提下访问仅在远端内网或远端 `127.0.0.1`（如远端 Ollama）可达的 AI 服务。代理令牌绝不写入日志或错误提示。
 - **按 SSH 主机隔离插件配置**：在 Remote-SSH 下打开 `Configure…` 默认编辑当前主机的覆盖项（可在顶部 `Scope` 项切换到 Global 或一键 `Reset SSH Host Overrides`），以 `hostOverrides` 结构保存于 `0600` 权限的 `.plugin-settings.json` 中，适合为不同服务器分别指定 LSP 二进制路径、监控磁盘挂载点或 AI 端点。
 - **远端 LSP 与终端增强**：远端 LSP 的 stderr 经限速环形缓冲实时回传至 `Check Language Server…` 与健康日志；`Check Language Server…` 在 Remote-SSH 下异步调用 `host.lookPath` 探测远端二进制是否存在；远端终端 `pty.inspect` 同步支持 OSC 标题回退识别运行在远端的 AI Agent；`Install Plugin Folder` 在 Remote-SSH 下始终以本地目录为基准解析相对路径。

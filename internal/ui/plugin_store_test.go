@@ -674,4 +674,95 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 			t.Fatalf("installed pluginDetails missing Update action for universal fallback: %+v", a.modal.Items)
 		}
 	})
+
+	t.Run("LegacyWasmPluginOffersStoreUpdateInStoreAndDetailsAndPreservesSettings", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.plugins.Close()
+		a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+		a.plugins = plugin.NewManager(a.ctx, a.pluginDirectory())
+		a.pluginStoreHTTP = &http.Client{Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() == url110 {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkg110)), Header: make(http.Header), Request: r}, nil
+			}
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		})}
+
+		// Pre-populate an installed legacy WASI v1.0.0 package (with module, no command)
+		// plus user plugin settings and enabled preference from before upgrading SunBook.
+		wasmDir := filepath.Join(a.pluginDirectory(), "send-to-terminal")
+		if err := os.MkdirAll(wasmDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		legacyManifest := `{
+			"module": "plugin.wasm",
+			"id": "send-to-terminal",
+			"name": "Send to Terminal",
+			"version": "1.0.0",
+			"apiVersion": 1,
+			"runtime": "wasm",
+			"permissions": ["document.read"],
+			"commands": [{"id": "send", "title": "Send"}]
+		}`
+		if err := os.WriteFile(filepath.Join(wasmDir, "plugin.json"), []byte(legacyManifest), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wasmDir, "plugin.wasm"), []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SavePluginSettings(a.cfg.FilePath, map[string]map[string]any{
+			"send-to-terminal": {"agent-patterns": "legacy-agent", "target-strategy": "prefer-agent"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.cfg.Plugins = map[string]plugin.Preference{"send-to-terminal": {Enabled: true, Fingerprint: "legacy-fp"}}
+		a.pluginCatalog = []plugin.StorePlugin{p110}
+
+		a.refreshPlugins()
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Invalid
+		})
+		if !strings.Contains(a.pluginStatuses[0].Error, "WebAssembly WASI") {
+			t.Fatalf("expected explicit WASI removal error, got %q", a.pluginStatuses[0].Error)
+		}
+
+		// Store recognizes the installed v1.0.0 legacy package as updatable to v1.1.0.
+		a.showPluginStore()
+		a.draw()
+		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 1 {
+			t.Fatalf("expected Installed=1 Updates=1 for legacy WASI plugin, got %+v", a.modal.Store.Counts)
+		}
+		a.modal = nil
+
+		// Installed plugin details modal must still expose the Store update action alongside the error.
+		a.pluginSelected = 0
+		a.pluginDetails()
+		if a.modal == nil || len(a.modal.Items) == 0 || a.modal.Items[0].Label != "Update to 1.1.0…" {
+			t.Fatalf("expected pluginDetails to offer Update to 1.1.0… for legacy WASI plugin, got %+v", a.modal)
+		}
+		bodyText := strings.Join(a.modal.Body, "\n")
+		if !strings.Contains(bodyText, "WebAssembly WASI") {
+			t.Fatalf("expected pluginDetails body to explain WASI removal, got %q", bodyText)
+		}
+
+		// Accepting the Update item replaces the legacy WASI package with v1.1.0, preserves settings, and opens review.
+		a.modalAccept()
+		waitPluginUI(t, a, func() bool {
+			return !a.pluginStoreInstalling && !a.pluginRefreshing &&
+				len(a.pluginStatuses) == 1 &&
+				a.pluginStatuses[0].Entry.Manifest.Version == "1.1.0" &&
+				a.pluginStatuses[0].State == plugin.Disabled &&
+				a.modal != nil && a.modal.Title == "Enable Send to Terminal?"
+		})
+		cfgAfter, err := config.Load(a.cfg.FilePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfgAfter.Plugins["send-to-terminal"].Enabled {
+			t.Fatal("migrated plugin must remain disabled until re-approved")
+		}
+		if cfgAfter.PluginSettings["send-to-terminal"]["agent-patterns"] != "legacy-agent" ||
+			cfgAfter.PluginSettings["send-to-terminal"]["target-strategy"] != "prefer-agent" {
+			t.Fatalf("migration update did not preserve plugin settings: %+v", cfgAfter.PluginSettings)
+		}
+	})
 }
