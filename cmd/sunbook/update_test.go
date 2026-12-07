@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -53,12 +55,12 @@ func makeCLIArchive(t *testing.T, goos string, payload []byte) ([]byte, string) 
 	return buf.Bytes(), hex.EncodeToString(sum[:])
 }
 
-func TestRunCheckUpdateFallbackOutput(t *testing.T) {
-	archive, hash := makeCLIArchive(t, "linux", []byte("v0.5.6"))
-	_ = archive
+func TestRunCheckUpdateUntrustedAndSignedFallbackOutput(t *testing.T) {
+	_, hash := makeCLIArchive(t, "linux", []byte("v0.5.6"))
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 
-	u := updater.Updater{
+	// 1. Without a pinned signing key, proxy fallback reports UNVERIFIED and blocks --update.
+	uUntrusted := updater.Updater{
 		RepoURL:             updater.DefaultRepoURL,
 		AutoFallbackGHProxy: true,
 		GOOS:                "linux",
@@ -76,20 +78,64 @@ func TestRunCheckUpdateFallbackOutput(t *testing.T) {
 		},
 	}
 
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	binfo := ui.BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"}
-	if err := runCheckUpdate(context.Background(), &out, config.Default(), binfo, false, &u); err != nil {
+	if err := runCheckUpdate(context.Background(), &out, config.Default(), binfo, false, &uUntrusted); err != nil {
 		t.Fatalf("runCheckUpdate failed: %v", err)
 	}
 	text := out.String()
-	for _, want := range []string{"SunBook v0.5.5", "SunBook v0.5.6", "gh-proxy.com (fallback)", "Update available"} {
+	for _, want := range []string{"SunBook v0.5.5", "SunBook v0.5.6", "gh-proxy.com (fallback)", "UNVERIFIED", "installation is blocked"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("expected %q in output:\n%s", want, text)
 		}
 	}
+
+	out.Reset()
+	err := runSelfUpdate(context.Background(), &out, &errOut, "", config.Default(), binfo, cliUpdateOptions{
+		Updater: &uUntrusted,
+	})
+	if !errors.Is(err, updater.ErrUntrustedManifest) {
+		t.Fatalf("expected ErrUntrustedManifest on untrusted proxy --update, got %v", err)
+	}
+
+	// 2. With a pinned release public key and valid SHA256SUMS.sig, fallback is verified.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := updater.SignManifest(priv, []byte(sums))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSigned := uUntrusted
+	uSigned.ReleasePublicKey = pub
+	uSigned.Client = &http.Client{
+		Transport: cliRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasPrefix(r.URL.String(), updater.GHProxyPrefix) {
+				return nil, errors.New("connection refused")
+			}
+			switch {
+			case strings.HasSuffix(r.URL.String(), "SHA256SUMS"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums)), Header: make(http.Header), Request: r}, nil
+			case strings.HasSuffix(r.URL.String(), "SHA256SUMS.sig"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sig)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+			}
+		}),
+	}
+	out.Reset()
+	if err := runCheckUpdate(context.Background(), &out, config.Default(), binfo, false, &uSigned); err != nil {
+		t.Fatalf("signed runCheckUpdate failed: %v", err)
+	}
+	for _, want := range []string{"Verified via SunBook Ed25519 signature", "Update available"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected %q in signed output:\n%s", want, out.String())
+		}
+	}
 }
 
-func TestRunSelfUpdateReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
+func TestRunSelfUpdateStopsOnlyIdleOlderDaemons(t *testing.T) {
 	archive, hash := makeCLIArchive(t, "linux", []byte("new-0.5.6"))
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 
@@ -121,44 +167,51 @@ func TestRunSelfUpdateReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
 	}
 
 	fakeDaemons := []daemon.Info{
-		{ID: "d1", PID: 101, Root: "/proj/clean", Version: "0.5.5", OpenDocs: 2, DirtyDocs: 0, Terminals: 1},
-		{ID: "d2", PID: 102, Root: "/proj/dirty", Version: "0.5.5", OpenDocs: 1, DirtyDocs: 1, Terminals: 0},
+		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 2, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1},
+		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0},
+		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-race", PID: 106, Root: "/proj/old-race", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
 	}
-	var stoppedIDs []string
-	var sawForce bool
+	var stopAttempted []string
 	var out, errOut bytes.Buffer
 
 	binfo := ui.BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"}
 	err := runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfo, cliUpdateOptions{
 		StopDaemons:    true,
-		ForceReinstall: true, // Even with --force, daemon stop MUST stay force=false.
+		ForceReinstall: true,
 		Updater:        &u,
 		ListDaemons:    func(string) ([]daemon.Info, error) { return fakeDaemons, nil },
-		StopDaemon: func(info daemon.Info, force bool, _ time.Duration) error {
-			if force {
-				sawForce = true
+		StopIdleDaemon: func(info daemon.Info, _ time.Duration) error {
+			stopAttempted = append(stopAttempted, info.ID)
+			if info.ID == "old-race" {
+				return &daemon.ShutdownRefusedError{Message: "client terminal is currently attached"}
 			}
-			if info.DirtyDocs > 0 {
-				return &daemon.UnsavedChangesError{Root: info.Root, DirtyDocs: info.DirtyDocs}
-			}
-			stoppedIDs = append(stoppedIDs, info.ID)
 			return nil
 		},
 	})
 	if err != nil {
 		t.Fatalf("runSelfUpdate failed: %v", err)
 	}
-	if sawForce {
-		t.Fatal("--update --stop-daemons must never pass force=true when stopping daemons")
-	}
-	if len(stoppedIDs) != 1 || stoppedIDs[0] != "d1" {
-		t.Fatalf("expected only clean daemon d1 stopped, got %v", stoppedIDs)
+	// Only old-idle and old-race (initially idle older daemons) may reach the stop callback.
+	if len(stopAttempted) != 2 || stopAttempted[0] != "old-idle" || stopAttempted[1] != "old-race" {
+		t.Fatalf("unexpected stop callback candidates: %v (want [old-idle old-race])", stopAttempted)
 	}
 	if !strings.Contains(out.String(), "Updated SunBook v0.5.5 -> v0.5.6") {
 		t.Fatalf("missing update summary:\n%s", out.String())
 	}
-	if !strings.Contains(errOut.String(), "/proj/dirty") {
-		t.Fatalf("expected unsaved daemon warning on stderr:\n%s", errOut.String())
+	if !strings.Contains(out.String(), "Stopped 1 idle older daemon(s); kept 4 active or unsaved daemon(s).") {
+		t.Fatalf("unexpected daemon stop summary:\n%s", out.String())
+	}
+	// Target-version daemon must never appear in stderr warnings.
+	if strings.Contains(errOut.String(), "new-idle") {
+		t.Fatalf("target-version daemon should not be flagged as older:\n%s", errOut.String())
+	}
+	for _, want := range []string{"/proj/old-attached", "/proj/old-term", "/proj/old-dirty", "/proj/old-race"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Fatalf("expected kept warning for %s:\n%s", want, errOut.String())
+		}
 	}
 	gotBin, _ := os.ReadFile(bin)
 	if !bytes.Contains(gotBin, []byte("new-0.5.6")) {

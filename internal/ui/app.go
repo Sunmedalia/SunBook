@@ -4,6 +4,7 @@ package ui
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"net/http"
 	"os"
@@ -193,6 +194,7 @@ type App struct {
 	appUpdateProgress                                     updater.Progress
 	appUpdateError                                        string
 	appUpdateRelease                                      *updater.Release
+	appUpdateReleaseFresh                                 bool
 	appUpdateApplied                                      *updater.ApplyResult
 	appUpdateDaemons                                      []DaemonInfo
 	appUpdateHTTP                                         *http.Client
@@ -202,6 +204,7 @@ type App struct {
 	appUpdateExecPath                                     string
 	appUpdateExecDisplay                                  string
 	appUpdatePreflightErr                                 error
+	appUpdatePubKey                                       ed25519.PublicKey
 	appUpdateVerifyFn                                     func(context.Context, string, string) error
 	pluginRefreshing                                      bool
 	pluginRefreshPending                                  bool
@@ -433,6 +436,7 @@ type App struct {
 	daemon                                *DaemonHost
 	daemonListFn                          func() ([]DaemonInfo, error)
 	daemonKillFn                          func(id string, force bool) error
+	daemonStopIdleFn                      func(id string) error
 	detachedScreen                        *detachedScreen
 	attached                              bool
 	hasEverAttached                       bool
@@ -468,11 +472,12 @@ func (a *App) SetConfigChangeNotifier(fn func(context.Context)) {
 }
 
 // SetDaemonController installs optional callbacks for inspecting and safely
-// stopping background daemons from standalone sessions (for example after an
-// online update).
-func (a *App) SetDaemonController(listFn func() ([]DaemonInfo, error), killFn func(id string, force bool) error) {
+// stopping idle background daemons from standalone sessions (for example after
+// an online update).
+func (a *App) SetDaemonController(listFn func() ([]DaemonInfo, error), killFn func(id string, force bool) error, stopIdleFn func(id string) error) {
 	a.daemonListFn = listFn
 	a.daemonKillFn = killFn
+	a.daemonStopIdleFn = stopIdleFn
 }
 
 func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {

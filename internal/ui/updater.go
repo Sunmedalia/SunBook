@@ -48,6 +48,7 @@ func (a *App) appUpdaterClient() updater.Updater {
 		GOOS:                a.appUpdateGOOS,
 		GOARCH:              a.appUpdateGOARCH,
 		ExecutablePath:      a.appUpdateExecPath,
+		ReleasePublicKey:    a.appUpdatePubKey,
 		VerifyBinary:        a.appUpdateVerifyFn,
 	}
 }
@@ -74,29 +75,73 @@ func (a *App) listBackgroundDaemons() ([]DaemonInfo, error) {
 	return nil, nil
 }
 
-func (a *App) killBackgroundDaemon(id string, force bool) error {
-	if a.daemon != nil && a.daemon.KillDaemon != nil {
-		return a.daemon.KillDaemon(id, force)
+func (a *App) stopIdleBackgroundDaemon(id string) error {
+	if a.daemon != nil && a.daemon.StopIdleDaemon != nil {
+		return a.daemon.StopIdleDaemon(id)
 	}
-	if a.daemonKillFn != nil {
-		return a.daemonKillFn(id, force)
+	if a.daemonStopIdleFn != nil {
+		return a.daemonStopIdleFn(id)
 	}
-	return errors.New("background daemon control is unavailable")
+	return errors.New("idle daemon shutdown is unavailable")
 }
 
-func (a *App) otherRunningDaemons() []DaemonInfo {
-	var out []DaemonInfo
+func isOlderUIDaemon(d DaemonInfo, targetVersion string) bool {
+	dv := strings.TrimSpace(d.Version)
+	if dv == "" || strings.TrimSpace(targetVersion) == "" {
+		return true
+	}
+	return updater.CompareSemver(dv, targetVersion) < 0
+}
+
+func (a *App) otherOlderDaemons() []DaemonInfo {
+	targetVer := ""
+	if a.appUpdateApplied != nil {
+		targetVer = a.appUpdateApplied.ToVersion
+	}
 	selfID := ""
 	if a.daemon != nil {
 		selfID = a.daemon.SelfID
 	}
+	var out []DaemonInfo
 	for _, d := range a.appUpdateDaemons {
 		if selfID != "" && d.ID == selfID {
+			continue
+		}
+		if !isOlderUIDaemon(d, targetVer) {
 			continue
 		}
 		out = append(out, d)
 	}
 	return out
+}
+
+func (a *App) otherIdleOlderDaemons() []DaemonInfo {
+	var out []DaemonInfo
+	for _, d := range a.otherOlderDaemons() {
+		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func (a *App) canInstallCurrentRelease() bool {
+	if a.appUpdateLoading || a.appUpdateApplying || a.appUpdateApplied != nil {
+		return false
+	}
+	if a.appUpdateError != "" || !a.appUpdateReleaseFresh || a.appUpdateRelease == nil {
+		return false
+	}
+	if !a.appUpdateRelease.ChecksumTrusted {
+		return false
+	}
+	if a.appUpdatePreflightErr != nil {
+		return false
+	}
+	goos, goarch := a.appUpdatePlatform()
+	_, supported := a.appUpdateRelease.AssetFor(goos, goarch)
+	return supported
 }
 
 func (a *App) appUpdateSummary() string {
@@ -110,7 +155,7 @@ func (a *App) appUpdateSummary() string {
 	if a.appUpdateApplying {
 		return "Updating…"
 	}
-	if a.appUpdateRelease != nil && a.appUpdateRelease.HasUpdateFrom(cur) {
+	if a.appUpdateReleaseFresh && a.appUpdateRelease != nil && a.appUpdateRelease.HasUpdateFrom(cur) {
 		return fmt.Sprintf("v%s → v%s available", cur, a.appUpdateRelease.Version)
 	}
 	return "v" + cur + " · GitHub Releases"
@@ -142,6 +187,7 @@ func (a *App) checkForAppUpdates() {
 	a.appUpdateGeneration++
 	gen := a.appUpdateGeneration
 	a.appUpdateLoading = true
+	a.appUpdateReleaseFresh = false
 	a.appUpdateError = ""
 	u := a.appUpdaterClient()
 	a.appUpdateExecDisplay, a.appUpdatePreflightErr = u.InspectExecutablePath()
@@ -159,6 +205,7 @@ func (a *App) checkForAppUpdates() {
 			ownModal := a.modal != nil && a.modal.Update != nil
 			if err != nil {
 				a.appUpdateError = err.Error()
+				a.appUpdateReleaseFresh = false
 				if ownModal {
 					a.showAppUpdateModal()
 				}
@@ -168,10 +215,15 @@ func (a *App) checkForAppUpdates() {
 			a.appUpdateError = ""
 			relCopy := rel
 			a.appUpdateRelease = &relCopy
+			a.appUpdateReleaseFresh = true
 			if ownModal {
 				a.showAppUpdateModal()
 			} else if rel.HasUpdateFrom(currentBuildInfo.Version) {
-				a.notify(fmt.Sprintf("SunBook %s available (via %s); F1 → SunBook: Check for Updates…", rel.Tag, rel.Route.Label()))
+				if rel.ChecksumTrusted {
+					a.notify(fmt.Sprintf("SunBook %s available (via %s); F1 → SunBook: Check for Updates…", rel.Tag, rel.Route.Label()))
+				} else {
+					a.notify(fmt.Sprintf("SunBook %s detected via %s (unverified checksum; install blocked)", rel.Tag, rel.Route.Label()))
+				}
 			}
 		})
 	}()
@@ -207,11 +259,23 @@ func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
 		a.showAppUpdateModal()
 		return
 	}
-	if a.appUpdateRelease == nil {
-		a.checkForAppUpdates()
+	if a.appUpdateLoading {
+		a.notify("Update check in progress; wait for it to complete")
+		return
+	}
+	if a.appUpdateError != "" || !a.appUpdateReleaseFresh || a.appUpdateRelease == nil {
+		a.notify("Refresh GitHub Releases successfully before installing an update")
 		return
 	}
 	rel := *a.appUpdateRelease
+	if !rel.ChecksumTrusted {
+		msg := rel.UntrustedReason
+		if msg == "" {
+			msg = "Release checksum could not be verified; refusing to install"
+		}
+		a.notify(msg)
+		return
+	}
 	cur := currentBuildInfo.Version
 	if !allowSameOrDowngrade && !rel.HasUpdateFrom(cur) {
 		a.notify("SunBook is already up to date (" + rel.Tag + ")")
@@ -275,6 +339,9 @@ func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
 					a.notify("SunBook update cancelled")
 				} else {
 					a.appUpdateError = err.Error()
+					if errors.Is(err, updater.ErrTargetChanged) {
+						a.appUpdateReleaseFresh = false
+					}
 					a.notify("SunBook update failed: " + err.Error())
 				}
 				if ownModal {
@@ -324,26 +391,27 @@ func (a *App) refreshAppUpdateDaemonsAsync() {
 }
 
 func (a *App) stopOtherIdleDaemonsForUpdate() {
-	others := a.otherRunningDaemons()
-	if len(others) == 0 {
-		a.notify("No other background daemons running")
+	idleOlder := a.otherIdleOlderDaemons()
+	if len(idleOlder) == 0 {
+		a.notify("No idle older background daemons to stop")
 		return
 	}
-	a.notify(fmt.Sprintf("Stopping %d other background daemon(s)…", len(others)))
+	a.notify(fmt.Sprintf("Stopping %d idle older background daemon(s)…", len(idleOlder)))
 	go func() {
 		stopped := 0
-		skippedDirty := 0
+		skipped := 0
 		failed := 0
-		for _, info := range others {
-			err := a.killBackgroundDaemon(info.ID, false)
+		for _, info := range idleOlder {
+			err := a.stopIdleBackgroundDaemon(info.ID)
 			if err == nil {
 				stopped++
 				continue
 			}
 			var ue *DaemonUnsavedError
 			var fe *DaemonForceRequiredError
-			if errors.As(err, &ue) || errors.As(err, &fe) {
-				skippedDirty++
+			var be *DaemonBusyError
+			if errors.As(err, &ue) || errors.As(err, &fe) || errors.As(err, &be) {
+				skipped++
 			} else {
 				failed++
 			}
@@ -355,14 +423,14 @@ func (a *App) stopOtherIdleDaemonsForUpdate() {
 				a.showAppUpdateModal()
 			}
 			switch {
-			case skippedDirty > 0 && stopped > 0:
-				a.notify(fmt.Sprintf("Stopped %d idle daemon(s); kept %d with unsaved changes", stopped, skippedDirty))
-			case skippedDirty > 0:
-				a.notify(fmt.Sprintf("Kept %d daemon(s) with unsaved changes (save drafts or manage daemons)", skippedDirty))
+			case skipped > 0 && stopped > 0:
+				a.notify(fmt.Sprintf("Stopped %d idle older daemon(s); kept %d active or unsaved daemon(s)", stopped, skipped))
+			case skipped > 0:
+				a.notify(fmt.Sprintf("Kept %d active or unsaved daemon(s) (save drafts or manage daemons)", skipped))
 			case failed > 0:
-				a.notify(fmt.Sprintf("Stopped %d daemon(s); %d failed to stop", stopped, failed))
+				a.notify(fmt.Sprintf("Stopped %d idle daemon(s); %d failed to stop", stopped, failed))
 			default:
-				a.notify(fmt.Sprintf("Stopped %d idle background daemon(s)", stopped))
+				a.notify(fmt.Sprintf("Stopped %d idle older background daemon(s)", stopped))
 			}
 		})
 	}()
@@ -419,15 +487,18 @@ func (a *App) appUpdateSubtitle() string {
 	}
 	if a.appUpdateLoading {
 		if a.cfg.EffectiveUpdateUseGHProxy() {
-			return "Checking GitHub Releases via gh-proxy.com…"
+			return "Checking GitHub Releases (archive via gh-proxy)…"
 		}
 		return "Checking GitHub Releases (auto gh-proxy fallback)…"
 	}
 	if a.appUpdateError != "" {
 		return "Check/update failed · toggle gh-proxy (Ctrl+G) or refresh (Ctrl+R)"
 	}
-	if a.appUpdateRelease != nil {
+	if a.appUpdateReleaseFresh && a.appUpdateRelease != nil {
 		rel := a.appUpdateRelease
+		if !rel.ChecksumTrusted {
+			return fmt.Sprintf("v%s · %s detected · checksum unverified", cur, rel.Tag)
+		}
 		return fmt.Sprintf("v%s · Latest %s · %s", cur, rel.Tag, rel.Route.Label())
 	}
 	return "Current v" + cur + " · GitHub Releases"
@@ -463,7 +534,6 @@ func (a *App) showAppUpdateModal() {
 	if cur == "" {
 		cur = "dev"
 	}
-	goos, goarch := a.appUpdatePlatform()
 	rel := a.appUpdateRelease
 
 	var items []item
@@ -472,7 +542,8 @@ func (a *App) showAppUpdateModal() {
 	switch {
 	case a.appUpdateApplied != nil:
 		res := a.appUpdateApplied
-		others := a.otherRunningDaemons()
+		older := a.otherOlderDaemons()
+		idleOlder := a.otherIdleOlderDaemons()
 		quitLabel := "Quit completely now"
 		quitDetail := "apply v" + res.ToVersion
 		if a.daemon == nil {
@@ -485,23 +556,23 @@ func (a *App) showAppUpdateModal() {
 			BadgeKind: "ready",
 			Action:    a.confirmQuitDocuments,
 		})
-		if len(others) > 0 {
+		if len(idleOlder) > 0 {
 			items = append(items, item{
-				Label:     fmt.Sprintf("Stop idle daemons (%d)", len(others)),
+				Label:     fmt.Sprintf("Stop idle daemons (%d)", len(idleOlder)),
 				Detail:    "safe",
 				Badge:     "■",
 				BadgeKind: "warn",
 				Action:    a.stopOtherIdleDaemonsForUpdate,
 			})
-			if a.daemon != nil {
-				items = append(items, item{
-					Label:     "Manage Daemons…",
-					Detail:    "inspect",
-					Badge:     "◇",
-					BadgeKind: "accent",
-					Action:    a.manageBackgroundDaemons,
-				})
-			}
+		}
+		if len(older) > 0 && a.daemon != nil {
+			items = append(items, item{
+				Label:     "Manage Daemons…",
+				Detail:    "inspect",
+				Badge:     "◇",
+				BadgeKind: "accent",
+				Action:    a.manageBackgroundDaemons,
+			})
 		}
 		items = append(items, item{
 			Label:     "Restart later",
@@ -514,8 +585,8 @@ func (a *App) showAppUpdateModal() {
 			"Binary: " + res.TargetPath,
 			"Restart SunBook to launch v" + res.ToVersion + ".",
 		}
-		if len(others) > 0 {
-			body = append(body, fmt.Sprintf("%d other background daemon(s) are still running an older process.", len(others)))
+		if len(older) > 0 {
+			body = append(body, fmt.Sprintf("%d older background daemon(s) running (%d idle).", len(older), len(idleOlder)))
 		}
 
 	case a.appUpdateApplying:
@@ -532,11 +603,10 @@ func (a *App) showAppUpdateModal() {
 		}
 
 	default:
-		if rel != nil {
-			_, supported := rel.AssetFor(goos, goarch)
+		if a.canInstallCurrentRelease() && rel != nil {
 			hasUpdate := rel.HasUpdateFrom(cur)
 			isDev := currentBuildInfo.ReleaseVersion == ""
-			if hasUpdate && supported && a.appUpdatePreflightErr == nil {
+			if hasUpdate {
 				items = append(items, item{
 					Label:     "Update to " + rel.Tag,
 					Detail:    "GitHub",
@@ -544,7 +614,7 @@ func (a *App) showAppUpdateModal() {
 					BadgeKind: "update",
 					Action:    func() { a.applyAppUpdate(false) },
 				})
-			} else if !hasUpdate && isDev && updater.CompareSemver(rel.Version, cur) == 0 && supported && a.appUpdatePreflightErr == nil {
+			} else if isDev && updater.CompareSemver(rel.Version, cur) == 0 {
 				items = append(items, item{
 					Label:     "Install official " + rel.Tag,
 					Detail:    "release",
@@ -553,17 +623,17 @@ func (a *App) showAppUpdateModal() {
 					Action:    func() { a.applyAppUpdate(true) },
 				})
 			}
-			if rel.Notes != "" {
-				notes := rel.Notes
-				tag := rel.Tag
-				items = append(items, item{
-					Label:     "View release notes",
-					Detail:    tag,
-					Badge:     "≡",
-					BadgeKind: "muted",
-					Action:    func() { a.showAppReleaseNotes(tag, notes) },
-				})
-			}
+		}
+		if rel != nil && rel.Notes != "" {
+			notes := rel.Notes
+			tag := rel.Tag
+			items = append(items, item{
+				Label:     "View release notes",
+				Detail:    tag,
+				Badge:     "≡",
+				BadgeKind: "muted",
+				Action:    func() { a.showAppReleaseNotes(tag, notes) },
+			})
 		}
 		items = append(items,
 			a.appUpdateProxyItem(),
@@ -581,10 +651,13 @@ func (a *App) showAppUpdateModal() {
 			body = append(body, "Error: "+a.appUpdateError)
 		} else if a.appUpdateLoading {
 			body = append(body, "Fetching latest GitHub Release (SHA256SUMS)…")
-		} else if rel != nil {
+		} else if rel != nil && a.appUpdateReleaseFresh {
 			body = append(body,
 				fmt.Sprintf("Current: v%s · Latest: %s · Route: %s", cur, rel.Tag, rel.Route.Label()),
 			)
+			if !rel.ChecksumTrusted {
+				body = append(body, "Blocked: checksum unverified (requires direct GitHub SHA256SUMS or release signature).")
+			}
 			if a.appUpdatePreflightErr != nil {
 				body = append(body, "Preflight: "+a.appUpdatePreflightErr.Error())
 			}
@@ -629,8 +702,16 @@ func (a *App) triggerAppUpdatePrimaryAction() {
 	if a.appUpdateApplying || a.appUpdateLoading {
 		return
 	}
-	if a.appUpdateRelease == nil {
-		a.checkForAppUpdates()
+	if a.appUpdateError != "" || !a.appUpdateReleaseFresh || a.appUpdateRelease == nil {
+		a.notify("Refresh GitHub Releases successfully before installing an update")
+		return
+	}
+	if !a.appUpdateRelease.ChecksumTrusted {
+		msg := a.appUpdateRelease.UntrustedReason
+		if msg == "" {
+			msg = "Release checksum could not be verified; refusing to install"
+		}
+		a.notify(msg)
 		return
 	}
 	cur := currentBuildInfo.Version
@@ -746,6 +827,7 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 	}
 	goos, goarch := a.appUpdatePlatform()
 	rel := a.appUpdateRelease
+	fresh := a.appUpdateReleaseFresh && rel != nil
 
 	// Top showcase header band.
 	headerStyle := a.chrome.Background(a.colors.inset)
@@ -784,10 +866,13 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 	case a.appUpdateError != "":
 		statusText = "✕ Update check or download failed"
 		statusStyle = a.base.Foreground(a.colors.danger).Bold(true)
-	case rel != nil:
+	case fresh:
 		_, supported := rel.AssetFor(goos, goarch)
 		cmp := updater.CompareSemver(rel.Version, cur)
 		switch {
+		case !rel.ChecksumTrusted:
+			statusText = fmt.Sprintf("✕ %s detected · checksum unverified (install blocked)", rel.Tag)
+			statusStyle = a.base.Foreground(a.colors.danger).Bold(true)
 		case cmp > 0 && !supported:
 			statusText = fmt.Sprintf("✕ %s unavailable for %s/%s", rel.Tag, goos, goarch)
 			statusStyle = a.base.Foreground(a.colors.danger).Bold(true)
@@ -838,13 +923,26 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 			lines = append(lines, detailLine{value: dl, style: a.base})
 		}
 		lines = append(lines, detailLine{style: a.base})
+	} else if fresh && !rel.ChecksumTrusted {
+		reason := rel.UntrustedReason
+		if reason == "" {
+			reason = "SHA256SUMS could not be verified directly from GitHub or with a SunBook release signature."
+		}
+		for _, dl := range wrapText(reason, descW) {
+			lines = append(lines, detailLine{value: dl, style: a.base.Foreground(a.colors.danger)})
+		}
+		lines = append(lines, detailLine{style: a.base})
 	}
 
 	addMeta("Current", curMeta, a.base)
 	if a.appUpdateApplied != nil {
 		addMeta("Installed", "v"+a.appUpdateApplied.ToVersion, a.base.Foreground(a.colors.success).Bold(true))
 	} else if rel != nil {
-		addMeta("Latest", rel.Tag, a.base.Foreground(a.accent.GetForeground()).Bold(true))
+		latestLabel := rel.Tag
+		if !fresh {
+			latestLabel += " (previous · view only)"
+		}
+		addMeta("Latest", latestLabel, a.base.Foreground(a.accent.GetForeground()).Bold(fresh))
 	}
 
 	platLabel := goos + "/" + goarch
@@ -861,7 +959,7 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 
 	routeLabel := "Direct HTTPS (auto gh-proxy fallback)"
 	if a.cfg.EffectiveUpdateUseGHProxy() {
-		routeLabel = "gh-proxy.com mirror (enabled)"
+		routeLabel = "gh-proxy.com for archive downloads"
 	}
 	if a.appUpdateApplied != nil {
 		routeLabel = a.appUpdateApplied.Route.Label()
@@ -873,20 +971,28 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 	}
 	addMeta("Route", routeLabel, a.base.Foreground(a.accent.GetForeground()))
 
+	if rel != nil {
+		switch {
+		case rel.SignatureVerified:
+			addMeta("Trust", "Verified via Ed25519 signature", a.base.Foreground(a.colors.success))
+		case rel.ChecksumTrusted:
+			addMeta("Trust", "Verified via direct GitHub HTTPS", a.base.Foreground(a.colors.success))
+		default:
+			addMeta("Trust", "Unverified (installation blocked)", a.base.Foreground(a.colors.danger))
+		}
+	}
+
 	if a.appUpdateApplied != nil {
 		addMeta("Binary", a.appUpdateApplied.TargetPath, a.muted)
 		addMeta("SHA-256", shortSHA256(a.appUpdateApplied.SHA256), a.muted)
-		if others := a.otherRunningDaemons(); len(others) > 0 {
-			dirty := 0
-			for _, d := range others {
-				if d.DirtyDocs > 0 {
-					dirty++
-				}
+		if older := a.otherOlderDaemons(); len(older) > 0 {
+			idleCount := len(a.otherIdleOlderDaemons())
+			activeCount := len(older) - idleCount
+			dSummary := fmt.Sprintf("%d older running (%d idle", len(older), idleCount)
+			if activeCount > 0 {
+				dSummary += fmt.Sprintf(", %d active/unsaved", activeCount)
 			}
-			dSummary := fmt.Sprintf("%d running on older process", len(others))
-			if dirty > 0 {
-				dSummary += fmt.Sprintf(" (%d with unsaved edits)", dirty)
-			}
+			dSummary += ")"
 			addMeta("Daemons", dSummary, a.base.Foreground(a.colors.warning))
 		}
 	} else {
@@ -905,7 +1011,7 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 		repo = rel.RepoURL
 	}
 	addMeta("Source", shortRepoLabel(repo), a.base.Foreground(a.colors.info))
-	addMeta("Security", "Verifies SHA-256, single-binary tar, executable format, and --version before atomic replace.", a.muted)
+	addMeta("Security", "Requires trusted SHA-256 (direct GitHub or Ed25519 signature), single-binary tar, executable check, and locked atomic replace.", a.muted)
 
 	if rel != nil && rel.Notes != "" {
 		lines = append(lines, detailLine{style: a.base})
@@ -968,7 +1074,7 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 		switch {
 		case a.appUpdateApplied != nil:
 			buttons = append(buttons, appUpdateAction{ID: "quit", Label: "Quit Now", Primary: true})
-			if len(a.otherRunningDaemons()) > 0 {
+			if len(a.otherIdleOlderDaemons()) > 0 {
 				buttons = append(buttons, appUpdateAction{ID: "stop-daemons", Label: "Stop Idle Daemons"})
 			}
 			buttons = append(buttons, appUpdateAction{ID: "close", Label: "Later"})
@@ -979,25 +1085,27 @@ func (a *App) drawAppUpdatePreview(m *modal, r rect) {
 				Disabled: a.appUpdateProgress.Stage == updater.StageReplacing,
 			})
 		default:
-			if rel != nil {
+			if fresh {
 				_, supported := rel.AssetFor(goos, goarch)
 				hasUpdate := rel.HasUpdateFrom(cur)
+				canInstall := a.canInstallCurrentRelease()
 				if hasUpdate {
 					lbl := "Update"
-					if !supported {
+					if !rel.ChecksumTrusted {
+						lbl = "Unverified"
+					} else if !supported {
 						lbl = "Unavailable"
 					}
 					buttons = append(buttons, appUpdateAction{
 						ID:       "update",
 						Label:    lbl,
-						Primary:  supported && a.appUpdatePreflightErr == nil,
-						Disabled: !supported || a.appUpdatePreflightErr != nil || a.appUpdateLoading,
+						Primary:  canInstall,
+						Disabled: !canInstall,
 					})
-				} else if currentBuildInfo.ReleaseVersion == "" && updater.CompareSemver(rel.Version, cur) == 0 && supported && a.appUpdatePreflightErr == nil {
+				} else if currentBuildInfo.ReleaseVersion == "" && updater.CompareSemver(rel.Version, cur) == 0 && canInstall {
 					buttons = append(buttons, appUpdateAction{
-						ID:       "update",
-						Label:    "Install Release",
-						Disabled: a.appUpdateLoading,
+						ID:    "update",
+						Label: "Install Release",
 					})
 				}
 			}

@@ -418,8 +418,8 @@ sunbook --update --stop-daemons         # safely stop clean background daemons a
 sunbook --update --force                # reinstall matching release (e.g. switch a dev build to official release)
 ```
 
-- **gh-proxy fallback**: when `updateUseGHProxy` (and `pluginUseGHProxy`) is off, SunBook tries direct HTTPS to GitHub first and automatically falls back to `https://gh-proxy.com/` on network, timeout, rate-limit, or 5xx errors while enforcing the same HTTPS GitHub host allowlist, redirect checks, SHA-256 checksum verification, single-binary tar/ELF/Mach-O checks, and pre-swap `--version` validation.
-- **Daemon restart guidance**: replacing the binary on disk is atomic and safe while daemons are running. After updating, TUI prompts to quit completely or safely stop other idle background daemons (skipping any with unsaved buffers), and CLI lists running older daemons unless `--stop-daemons` is passed (which always uses safe stop without discarding unsaved drafts).
+- **Trusted manifest & `gh-proxy` fallback**: SunBook requires a trusted `SHA256SUMS` manifest (either authenticated directly via GitHub HTTPS or verified with a pinned SunBook Ed25519 release signature `SHA256SUMS.sig`) before downloading, executing `--version`, or swapping binaries. Large release archive downloads can route through `https://gh-proxy.com/` explicitly or as an automatic fallback when direct download fails, always verified against the trusted SHA-256 digest and swapped inside a cross-process lock that rejects concurrent target replacements. If neither direct GitHub `SHA256SUMS` nor a verified release signature is available, checks still display the detected version while installation is blocked.
+- **Daemon restart guidance**: replacing the binary on disk is atomic and safe while daemons are running. After updating, TUI and CLI (`--stop-daemons`) filter candidates to older versions only and refuse to stop any daemon with an attached client, running terminal(s), or unsaved edits (verified atomically on the daemon event loop before committing shutdown).
 
 ## Remote-SSH workspaces
 

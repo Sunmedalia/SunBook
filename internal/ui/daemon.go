@@ -46,6 +46,36 @@ func (e *DaemonForceRequiredError) Error() string {
 	return "explicit force stop required"
 }
 
+// DaemonBusyError is returned when an idle-only daemon shutdown is refused
+// because a client terminal is attached or shell terminals are still running.
+type DaemonBusyError struct {
+	Root      string
+	Attached  bool
+	Terminals int
+}
+
+func (e *DaemonBusyError) Error() string {
+	var reasons []string
+	if e.Attached {
+		reasons = append(reasons, "client terminal is currently attached")
+	}
+	if e.Terminals > 0 {
+		unit := "terminals"
+		if e.Terminals == 1 {
+			unit = "terminal"
+		}
+		reasons = append(reasons, fmt.Sprintf("%d running %s", e.Terminals, unit))
+	}
+	detail := strings.Join(reasons, " and ")
+	if detail == "" {
+		detail = "session is active"
+	}
+	if e.Root != "" {
+		return fmt.Sprintf("cannot stop active daemon for %s: %s", e.Root, detail)
+	}
+	return "cannot stop active daemon: " + detail
+}
+
 // DaemonUnsavedError is returned when a daemon shutdown is refused because
 // one or more open documents have unsaved edits.
 type DaemonUnsavedError struct {
@@ -146,6 +176,7 @@ type DaemonInfo struct {
 	Terminals    int
 	StartedAt    time.Time
 	SafeShutdown bool
+	IdleShutdown bool
 }
 
 // DaemonHost connects App to a background daemon server. When nil, App runs in
@@ -160,6 +191,7 @@ type DaemonHost struct {
 	NotifyConfigChanged func(context.Context)
 	ListDaemons         func() ([]DaemonInfo, error)
 	KillDaemon          func(id string, force bool) error
+	StopIdleDaemon      func(id string) error
 }
 
 // NewDaemon constructs an App backed by a lightweight detached screen, ready to
@@ -400,6 +432,14 @@ const (
 // deadline expires before commit, the queued callback is invalidated so it
 // will never shut down the daemon later.
 func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
+	return a.RequestDaemonShutdownWithOptions(force, false, timeout)
+}
+
+// RequestDaemonShutdownWithOptions atomically verifies shutdown preconditions
+// on the UI event loop before committing exit. When idleOnly is true (and
+// force is false), shutdown is also refused if a client terminal is attached
+// or any embedded terminal session is still running.
+func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout time.Duration) error {
 	if a.shuttingDown.Load() {
 		return &DaemonShutdownInProgressError{}
 	}
@@ -437,6 +477,24 @@ func (a *App) RequestDaemonShutdown(force bool, timeout time.Duration) error {
 					}
 				}
 				return
+			}
+			if idleOnly {
+				runningTerms := 0
+				for _, t := range a.terminals {
+					if t != nil && !t.closed && !t.exited {
+						runningTerms++
+					}
+				}
+				if a.attached || runningTerms > 0 {
+					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
+						respCh <- &DaemonBusyError{
+							Root:      a.root,
+							Attached:  a.attached,
+							Terminals: runningTerms,
+						}
+					}
+					return
+				}
 			}
 		}
 		if !state.CompareAndSwap(shutdownStatePending, shutdownStateCommitting) {

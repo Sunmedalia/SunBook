@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,11 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
+	"sunbook/internal/terminal"
 	"sunbook/internal/updater"
 )
 
@@ -61,8 +65,7 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 	if err := os.WriteFile(binPath, []byte("old-0.5.5"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	archive, hash := makeUIReleaseArchive(t, "linux", []byte("new-0.5.6"))
-	_ = archive
+	_, hash := makeUIReleaseArchive(t, "linux", []byte("new-0.5.6"))
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 	notes := "### Highlights\n\n- Built-in online self-updater with gh-proxy fallback."
 
@@ -82,7 +85,8 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 		}),
 	}
 
-	// Open Settings and verify Check for Updates entry is appended without breaking 0..5.
+	// Open Settings and verify Check for Updates entry is appended after PR #40's
+	// Markdown Preview Sync Scroll while keeping indices 0..5 intact.
 	a.settings()
 	if a.modal == nil || a.modal.Title != "Settings" {
 		t.Fatal("failed to open Settings")
@@ -94,9 +98,13 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 	if last.Label != "Check for Updates…" {
 		t.Fatalf("expected Check for Updates… at end of Settings, got %q", last.Label)
 	}
+	prev := a.modal.Items[len(a.modal.Items)-2]
+	if prev.Label != "Markdown Preview Sync Scroll" {
+		t.Fatalf("expected Markdown Preview Sync Scroll immediately before Check for Updates…, got %q", prev.Label)
+	}
 	last.Action()
 
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateRelease != nil }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil }) {
 		t.Fatal("timed out waiting for async update check")
 	}
 	a.draw()
@@ -111,7 +119,118 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 	}
 }
 
-func TestAppUpdaterFallbackRouteAndCtrlGProxyPersistence(t *testing.T) {
+func TestAppUpdaterUntrustedProxyBlocksInstallAndSignedProxySucceeds(t *testing.T) {
+	prevBuild := currentBuildInfo
+	SetBuildInfo(BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"})
+	t.Cleanup(func() { SetBuildInfo(prevBuild) })
+
+	root := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a, _ := testAppAt(t, root, cfgPath)
+
+	binPath := filepath.Join(t.TempDir(), "sunbook")
+	if err := os.WriteFile(binPath, []byte("old-0.5.5"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	archive, hash := makeUIReleaseArchive(t, "linux", []byte("signed-0.5.6"))
+	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := updater.SignManifest(priv, []byte(sums))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var seenURLs []string
+	a.appUpdateGOOS = "linux"
+	a.appUpdateGOARCH = "amd64"
+	a.appUpdateExecPath = binPath
+	a.appUpdateVerifyFn = func(context.Context, string, string) error { return nil }
+	a.appUpdateHTTP = &http.Client{
+		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			mu.Lock()
+			seenURLs = append(seenURLs, u)
+			mu.Unlock()
+			if !strings.HasPrefix(u, updater.GHProxyPrefix) {
+				return nil, errors.New("dial tcp: timeout")
+			}
+			switch {
+			case strings.HasSuffix(u, "SHA256SUMS"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums)), Header: make(http.Header), Request: r}, nil
+			case strings.HasSuffix(u, "SHA256SUMS.sig"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sig)), Header: make(http.Header), Request: r}, nil
+			case strings.HasSuffix(u, "sunbook_0.5.6_linux_amd64.tar.gz"):
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archive)), ContentLength: int64(len(archive)), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+			}
+		}),
+	}
+
+	// 1. Without a pinned release public key, fallback proxy manifest is marked untrusted
+	// and all install entry points (list item, Ctrl+D, Apply button) are blocked.
+	a.execute("app.checkUpdate")
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil }) {
+		t.Fatal("timed out waiting for fallback update check")
+	}
+	if a.appUpdateRelease.Route != updater.RouteGHProxyFallback || a.appUpdateRelease.ChecksumTrusted {
+		t.Fatalf("expected untrusted fallback release, got %+v", a.appUpdateRelease)
+	}
+	for _, it := range a.modal.Items {
+		if strings.HasPrefix(it.Label, "Update to") || strings.HasPrefix(it.Label, "Install official") {
+			t.Fatalf("untrusted proxy release must not expose install item: %+v", it)
+		}
+	}
+	a.draw()
+	dump := fullScreenDump(a)
+	for _, want := range []string{"gh-proxy.com (fallback)", "Unverified"} {
+		if !strings.Contains(dump, want) {
+			t.Fatalf("expected %q in untrusted modal:\n%s", want, dump)
+		}
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
+	if a.appUpdateApplying {
+		t.Fatal("Ctrl+D must not start apply on untrusted proxy manifest")
+	}
+
+	// 2. With a pinned release public key + Ctrl+G explicit gh-proxy, signature
+	// verification succeeds, updateUseGHProxy persists, and requests stay on gh-proxy.
+	a.appUpdatePubKey = pub
+	mu.Lock()
+	seenURLs = nil
+	mu.Unlock()
+	a.key(tcell.NewEventKey(tcell.KeyRune, "g", tcell.ModCtrl))
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil && a.appUpdateRelease.Route == updater.RouteGHProxy && a.appUpdateRelease.SignatureVerified
+	}) {
+		t.Fatalf("timed out waiting for signed gh-proxy reload; release=%+v err=%q", a.appUpdateRelease, a.appUpdateError)
+	}
+	cfgLoaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if cfgLoaded.UpdateUseGHProxy == nil || !*cfgLoaded.UpdateUseGHProxy || !cfgLoaded.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("updateUseGHProxy not persisted: %+v", cfgLoaded.UpdateUseGHProxy)
+	}
+	if cfgLoaded.PluginUseGHProxy {
+		t.Fatal("toggling update proxy should not mutate pluginUseGHProxy")
+	}
+	mu.Lock()
+	snapshotURLs := append([]string(nil), seenURLs...)
+	mu.Unlock()
+	for _, u := range snapshotURLs {
+		if !strings.HasPrefix(u, updater.GHProxyPrefix) {
+			t.Fatalf("signed explicit gh-proxy mode hit direct URL: %s", u)
+		}
+	}
+}
+
+func TestAppUpdaterRefreshAndErrorDisableStaleInstall(t *testing.T) {
 	prevBuild := currentBuildInfo
 	SetBuildInfo(BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"})
 	t.Cleanup(func() { SetBuildInfo(prevBuild) })
@@ -127,61 +246,100 @@ func TestAppUpdaterFallbackRouteAndCtrlGProxyPersistence(t *testing.T) {
 	_, hash := makeUIReleaseArchive(t, "linux", []byte("new-0.5.6"))
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 
-	var seenURLs []string
+	var mu sync.Mutex
+	mode := "ok" // "ok" -> "block" -> "404"
+	blockStarted := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	archiveRequested := false
+
 	a.appUpdateGOOS = "linux"
 	a.appUpdateGOARCH = "amd64"
 	a.appUpdateExecPath = binPath
 	a.appUpdateHTTP = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
-			u := r.URL.String()
-			seenURLs = append(seenURLs, u)
-			if !strings.HasPrefix(u, updater.GHProxyPrefix) {
-				return nil, errors.New("dial tcp: timeout")
+			if strings.HasSuffix(r.URL.String(), ".tar.gz") {
+				mu.Lock()
+				archiveRequested = true
+				mu.Unlock()
+				return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
 			}
-			if strings.HasSuffix(u, "SHA256SUMS") {
+			if !strings.HasSuffix(r.URL.String(), "SHA256SUMS") {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+			}
+			mu.Lock()
+			curMode := mode
+			mu.Unlock()
+			switch curMode {
+			case "ok":
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums)), Header: make(http.Header), Request: r}, nil
+			case "block":
+				close(blockStarted)
+				select {
+				case <-releaseBlock:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
 			}
-			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
 		}),
 	}
 
-	a.execute("app.checkUpdate")
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateRelease != nil }) {
-		t.Fatal("timed out waiting for fallback update check")
+	// 1. Initial successful check enables install.
+	a.openAppUpdater()
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+		t.Fatal("initial update check did not settle")
 	}
-	if a.appUpdateRelease.Route != updater.RouteGHProxyFallback {
-		t.Fatalf("Route = %q, want %q", a.appUpdateRelease.Route, updater.RouteGHProxyFallback)
-	}
-	a.draw()
-	dump := fullScreenDump(a)
-	if !strings.Contains(dump, "gh-proxy.com (fallback)") {
-		t.Fatalf("expected fallback route label in modal:\n%s", dump)
+	if !a.canInstallCurrentRelease() {
+		t.Fatal("expected initial trusted release to be installable")
 	}
 
-	// Press Ctrl+G to enable explicit gh-proxy and persist updateUseGHProxy=true.
-	seenURLs = nil
-	a.key(tcell.NewEventKey(tcell.KeyRune, "g", tcell.ModCtrl))
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateRelease != nil && a.appUpdateRelease.Route == updater.RouteGHProxy }) {
-		t.Fatalf("timed out waiting for explicit gh-proxy reload; seen=%v route=%v", seenURLs, a.appUpdateRelease)
+	// 2. Start refresh that blocks in-flight; stale install option must be removed and blocked.
+	mu.Lock()
+	mode = "block"
+	mu.Unlock()
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModCtrl))
+	<-blockStarted
+
+	if a.canInstallCurrentRelease() {
+		t.Fatal("canInstallCurrentRelease must be false during refresh")
 	}
-	cfgLoaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatalf("config.Load failed: %v", err)
-	}
-	if cfgLoaded.UpdateUseGHProxy == nil || !*cfgLoaded.UpdateUseGHProxy || !cfgLoaded.EffectiveUpdateUseGHProxy() {
-		t.Fatalf("updateUseGHProxy not persisted: %+v", cfgLoaded.UpdateUseGHProxy)
-	}
-	if cfgLoaded.PluginUseGHProxy {
-		t.Fatal("toggling update proxy should not mutate pluginUseGHProxy")
-	}
-	for _, u := range seenURLs {
-		if !strings.HasPrefix(u, updater.GHProxyPrefix) {
-			t.Fatalf("explicit gh-proxy mode still hit direct URL: %s", u)
+	for _, it := range a.modal.Items {
+		if strings.HasPrefix(it.Label, "Update to") || strings.HasPrefix(it.Label, "Install official") {
+			t.Fatalf("refreshing modal must not expose stale install item: %+v", it)
 		}
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
+	a.applyAppUpdate(false)
+	if a.appUpdateApplying {
+		t.Fatal("must not start apply while refresh is in progress")
+	}
+
+	// 3. Let refresh fail with 404; stale install option must stay disabled.
+	close(releaseBlock)
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateError != "" }) {
+		t.Fatal("expected failed refresh to settle")
+	}
+	if a.canInstallCurrentRelease() {
+		t.Fatal("canInstallCurrentRelease must remain false after failed refresh")
+	}
+	for _, it := range a.modal.Items {
+		if strings.HasPrefix(it.Label, "Update to") || strings.HasPrefix(it.Label, "Install official") {
+			t.Fatalf("failed refresh modal must not expose stale install item: %+v", it)
+		}
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
+	a.applyAppUpdate(false)
+	mu.Lock()
+	gotArchiveReq := archiveRequested
+	mu.Unlock()
+	if a.appUpdateApplying || gotArchiveReq {
+		t.Fatal("must not download or apply stale release after failed refresh")
 	}
 }
 
-func TestAppUpdaterApplyReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
+func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T) {
 	prevBuild := currentBuildInfo
 	SetBuildInfo(BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"})
 	t.Cleanup(func() { SetBuildInfo(prevBuild) })
@@ -216,25 +374,21 @@ func TestAppUpdaterApplyReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
 
 	remaining := []DaemonInfo{
 		{ID: "self", PID: 100, Root: root, Version: "0.5.5", Attached: true},
-		{ID: "clean-1", PID: 101, Root: "/proj/clean", Version: "0.5.5", OpenDocs: 1, DirtyDocs: 0},
-		{ID: "dirty-2", PID: 102, Root: "/proj/dirty", Version: "0.5.5", OpenDocs: 1, DirtyDocs: 1},
+		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1},
+		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0},
+		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
 	}
 	var stopped []string
-	var usedForce bool
 	a.daemon = &DaemonHost{
 		SelfID: "self",
 		ListDaemons: func() ([]DaemonInfo, error) {
 			return append([]DaemonInfo(nil), remaining...), nil
 		},
-		KillDaemon: func(id string, force bool) error {
-			if force {
-				usedForce = true
-			}
+		StopIdleDaemon: func(id string) error {
 			for i, d := range remaining {
 				if d.ID == id {
-					if d.DirtyDocs > 0 {
-						return &DaemonUnsavedError{Root: d.Root, DirtyDocs: d.DirtyDocs}
-					}
 					stopped = append(stopped, id)
 					remaining = append(remaining[:i], remaining[i+1:]...)
 					return nil
@@ -245,7 +399,7 @@ func TestAppUpdaterApplyReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
 	}
 
 	a.openAppUpdater()
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateRelease != nil }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
 		t.Fatal("timed out waiting for check")
 	}
 
@@ -262,16 +416,22 @@ func TestAppUpdaterApplyReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
 		t.Fatalf("unexpected Settings summary after update: %q", summary)
 	}
 
-	// Post-update modal should expose Quit completely + Stop idle daemons (2).
+	// Only 1 of the 4 other older daemons is truly idle; new-idle (0.5.6) is ignored.
+	if got := len(a.otherOlderDaemons()); got != 4 {
+		t.Fatalf("otherOlderDaemons = %d, want 4", got)
+	}
+	if got := len(a.otherIdleOlderDaemons()); got != 1 {
+		t.Fatalf("otherIdleOlderDaemons = %d, want 1", got)
+	}
+
 	a.draw()
 	dump := fullScreenDump(a)
-	for _, want := range []string{"Updated to v0.5.6", "Quit completely now", "Stop idle daemons (2)", "Manage Daemons…", "Quit Now", "Stop Idle Daemons"} {
+	for _, want := range []string{"Updated to v0.5.6", "Quit completely now", "Stop idle daemons (1)", "Manage Daemons…", "Quit Now", "Stop Idle Daemons"} {
 		if !strings.Contains(dump, want) {
 			t.Fatalf("post-update modal missing %q:\n%s", want, dump)
 		}
 	}
 
-	// Trigger Stop idle daemons: stops clean-1 safely and keeps dirty-2 untouched.
 	var stopItem *item
 	for i := range a.modal.Items {
 		if strings.HasPrefix(a.modal.Items[i].Label, "Stop idle daemons") {
@@ -280,20 +440,93 @@ func TestAppUpdaterApplyReplacesBinaryAndHandlesDaemonsSafely(t *testing.T) {
 		}
 	}
 	if stopItem == nil || stopItem.Action == nil {
-		t.Fatal("missing Stop other idle daemons action")
+		t.Fatal("missing Stop idle daemons action")
 	}
 	stopItem.Action()
-	if !drainUpdates(a, 2*time.Second, func() bool { return len(a.otherRunningDaemons()) == 1 }) {
-		t.Fatalf("timed out waiting for safe daemon stop; remaining=%+v", a.otherRunningDaemons())
+	if !drainUpdates(a, 2*time.Second, func() bool { return len(a.otherIdleOlderDaemons()) == 0 }) {
+		t.Fatalf("timed out waiting for safe idle daemon stop; remaining=%+v", a.otherIdleOlderDaemons())
 	}
-	if usedForce {
-		t.Fatal("Stop other idle daemons must never force-kill dirty daemons")
+	if len(stopped) != 1 || stopped[0] != "old-idle" {
+		t.Fatalf("stopped = %v, want [old-idle]", stopped)
 	}
-	if len(stopped) != 1 || stopped[0] != "clean-1" {
-		t.Fatalf("stopped = %v, want [clean-1]", stopped)
+	if len(a.otherOlderDaemons()) != 3 {
+		t.Fatalf("expected 3 active/dirty older daemons to remain, got %+v", a.otherOlderDaemons())
 	}
-	if !strings.Contains(a.message, "Stopped 1 idle daemon(s); kept 1 with unsaved changes") {
-		t.Fatalf("unexpected status message: %q", a.message)
+}
+
+func TestRequestDaemonShutdownWithOptionsIdleOnly(t *testing.T) {
+	a, _ := testApp(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case fn := <-a.updates:
+				fn()
+			case <-a.ctx.Done():
+				return
+			}
+		}
+	}()
+	runOnLoop := func(fn func()) {
+		ch := make(chan struct{})
+		a.updates <- func() {
+			fn()
+			close(ch)
+		}
+		<-ch
+	}
+	stopLoop := func() {
+		a.cancel()
+		<-done
+	}
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			stopLoop()
+		}
+	})
+
+	// 1. Refuse when attached (even with 0 dirty docs and 0 terminals).
+	runOnLoop(func() { a.attached = true })
+	err := a.RequestDaemonShutdownWithOptions(false, true, time.Second)
+	var busy *DaemonBusyError
+	if !errors.As(err, &busy) || !busy.Attached {
+		t.Fatalf("expected DaemonBusyError(Attached=true), got %v", err)
+	}
+	var quit bool
+	runOnLoop(func() { quit = a.quit })
+	if quit {
+		t.Fatal("daemon quit despite being attached")
+	}
+
+	// 2. Refuse when detached but running a live terminal.
+	runOnLoop(func() {
+		a.attached = false
+		a.terminals = []*terminalTab{{session: &terminal.Session{}, closed: false, exited: false}}
+	})
+	err = a.RequestDaemonShutdownWithOptions(false, true, time.Second)
+	busy = nil
+	if !errors.As(err, &busy) || busy.Terminals != 1 {
+		t.Fatalf("expected DaemonBusyError(Terminals=1), got %v", err)
+	}
+	runOnLoop(func() { quit = a.quit })
+	if quit {
+		t.Fatal("daemon quit despite running terminal")
+	}
+
+	// 3. Succeed once detached, no running terminals, and no dirty docs.
+	runOnLoop(func() {
+		a.terminals = []*terminalTab{{closed: true, exited: true}}
+	})
+	if err := a.RequestDaemonShutdownWithOptions(false, true, time.Second); err != nil {
+		t.Fatalf("expected idle shutdown to succeed, got %v", err)
+	}
+	runOnLoop(func() { quit = a.quit })
+	stopLoop()
+	stopped = true
+	if !quit {
+		t.Fatal("expected daemon to commit quit when completely idle")
 	}
 }
 
@@ -305,12 +538,14 @@ func TestAppUpdaterNarrowModalAndReleaseNotesViewer(t *testing.T) {
 	a, _ := testApp(t)
 	a.appUpdateGOOS = "linux"
 	a.appUpdateGOARCH = "amd64"
+	a.appUpdateReleaseFresh = true
 	a.appUpdateRelease = &updater.Release{
-		Version: "0.5.6",
-		Tag:     "v0.5.6",
-		RepoURL: updater.DefaultRepoURL,
-		Notes:   "Line 1: Online update\nLine 2: gh-proxy fallback",
-		Route:   updater.RouteDirect,
+		Version:         "0.5.6",
+		Tag:             "v0.5.6",
+		RepoURL:         updater.DefaultRepoURL,
+		Notes:           "Line 1: Online update\nLine 2: gh-proxy fallback",
+		Route:           updater.RouteDirect,
+		ChecksumTrusted: true,
 		Platforms: map[string]updater.PlatformAsset{
 			"linux/amd64": {OS: "linux", Arch: "amd64", Filename: "sunbook_0.5.6_linux_amd64.tar.gz", SHA256: strings.Repeat("a", 64)},
 		},

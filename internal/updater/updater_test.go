@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -97,6 +99,15 @@ func makeResponse(req *http.Request, code int, body []byte, headers http.Header)
 	}
 }
 
+func generateTestKeypair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub, priv
+}
+
 func TestCompareSemverAndHasUpdate(t *testing.T) {
 	cases := []struct {
 		a, b string
@@ -147,25 +158,21 @@ func TestParseSHA256SumsValidation(t *testing.T) {
 		t.Fatalf("unexpected asset URL: %+v", plats["darwin/arm64"])
 	}
 
-	// Reject inconsistent versions across entries.
 	mixed := fmt.Sprintf("%s  sunbook_0.5.6_darwin_arm64.tar.gz\n%s  sunbook_0.5.7_linux_amd64.tar.gz\n", validHash, validHash2)
 	if _, _, err := ParseSHA256Sums(mixed, DefaultRepoURL); err == nil {
 		t.Fatal("expected inconsistent versions error")
 	}
 
-	// Reject duplicate platform entry.
 	dup := fmt.Sprintf("%s  sunbook_0.5.6_darwin_arm64.tar.gz\n%s  sunbook_0.5.6_darwin_arm64.tar.gz\n", validHash, validHash2)
 	if _, _, err := ParseSHA256Sums(dup, DefaultRepoURL); err == nil {
 		t.Fatal("expected duplicate platform error")
 	}
 
-	// Reject invalid SHA-256.
 	badHash := "not-a-hash  sunbook_0.5.6_darwin_arm64.tar.gz\n"
 	if _, _, err := ParseSHA256Sums(badHash, DefaultRepoURL); err == nil {
 		t.Fatal("expected invalid SHA-256 error")
 	}
 
-	// Reject empty/non-matching sums.
 	if _, _, err := ParseSHA256Sums("deadbeef  unrelated.txt\n", DefaultRepoURL); err == nil {
 		t.Fatal("expected missing valid archives error")
 	}
@@ -180,7 +187,6 @@ func TestCheckLatestAndApplyDirect(t *testing.T) {
 	sumsBody := fmt.Sprintf("%s  %s\n", archiveHash, archiveName)
 	notesBody := "### SunBook v0.5.6\n\n- Added online self-update."
 
-	var seenURLs []string
 	u := Updater{
 		RepoURL:             DefaultRepoURL,
 		AutoFallbackGHProxy: true,
@@ -188,7 +194,6 @@ func TestCheckLatestAndApplyDirect(t *testing.T) {
 		GOARCH:              goarch,
 		Client: &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				seenURLs = append(seenURLs, r.URL.String())
 				switch r.URL.String() {
 				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
 					return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
@@ -229,7 +234,7 @@ func TestCheckLatestAndApplyDirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckLatest failed: %v", err)
 	}
-	if rel.Version != "0.5.6" || rel.Tag != "v0.5.6" || rel.Route != RouteDirect {
+	if rel.Version != "0.5.6" || rel.Tag != "v0.5.6" || rel.Route != RouteDirect || !rel.ChecksumTrusted {
 		t.Fatalf("unexpected release: %+v", rel)
 	}
 	if !strings.Contains(rel.Notes, "Added online self-update") {
@@ -261,7 +266,6 @@ func TestCheckLatestAndApplyDirect(t *testing.T) {
 	if len(stages) < 4 {
 		t.Fatalf("expected progress stages, got %v", stages)
 	}
-	// Ensure no leftover staging files remain in dir.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -271,19 +275,105 @@ func TestCheckLatestAndApplyDirect(t *testing.T) {
 	}
 }
 
-func TestCheckAndApplyAutoFallbackToGHProxy(t *testing.T) {
+func TestUntrustedProxyManifestBlocksApplyBeforeVerifyBinary(t *testing.T) {
 	goos, goarch := "darwin", "arm64"
-	binPayload := append(fakeMagicForOS(goos), []byte("proxy-fallback-payload")...)
+	binPayload := append(fakeMagicForOS(goos), []byte("untrusted-proxy-payload")...)
 	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
 	archiveHash := sha256Hex(archive)
 	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
 	sumsBody := fmt.Sprintf("%s  %s\n", archiveHash, archiveName)
 
-	var requests []string
+	archiveRequested := false
+	verifyCalled := false
 	u := Updater{
 		RepoURL:             DefaultRepoURL,
 		UseGHProxy:          false,
 		AutoFallbackGHProxy: true,
+		GOOS:                goos,
+		GOARCH:              goarch,
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				urlStr := r.URL.String()
+				if !strings.HasPrefix(urlStr, GHProxyPrefix) {
+					return nil, errors.New("dial tcp: i/o timeout")
+				}
+				inner := strings.TrimPrefix(urlStr, GHProxyPrefix)
+				switch inner {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + archiveName:
+					archiveRequested = true
+					return makeResponse(r, http.StatusOK, archive, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(targetBin, []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	u.ExecutablePath = targetBin
+	u.VerifyBinary = func(context.Context, string, string) error {
+		verifyCalled = true
+		return nil
+	}
+
+	rel, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest should still report read-only fallback release: %v", err)
+	}
+	if rel.Route != RouteGHProxyFallback {
+		t.Fatalf("rel.Route = %q, want %q", rel.Route, RouteGHProxyFallback)
+	}
+	if rel.ChecksumTrusted || rel.SignatureVerified {
+		t.Fatalf("expected untrusted manifest when fetched via gh-proxy without signing key: %+v", rel)
+	}
+	if rel.UntrustedReason == "" {
+		t.Fatal("expected UntrustedReason explanation")
+	}
+
+	_, err = u.Apply(context.Background(), rel, "0.5.5", nil)
+	if !errors.Is(err, ErrUntrustedManifest) {
+		t.Fatalf("expected ErrUntrustedManifest, got %v", err)
+	}
+	if archiveRequested {
+		t.Fatal("Apply must refuse untrusted manifest before downloading archive")
+	}
+	if verifyCalled {
+		t.Fatal("Apply must never execute VerifyBinary on an untrusted manifest")
+	}
+	got, _ := os.ReadFile(targetBin)
+	if string(got) != "old-binary" {
+		t.Fatal("original binary modified despite untrusted manifest")
+	}
+}
+
+func TestSignedManifestAllowsProxyFallbackAndRejectsTamperedSignature(t *testing.T) {
+	pub, priv := generateTestKeypair(t)
+	otherPub, _ := generateTestKeypair(t)
+
+	goos, goarch := "darwin", "arm64"
+	binPayload := append(fakeMagicForOS(goos), []byte("signed-proxy-payload")...)
+	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sumsBody := []byte(fmt.Sprintf("%s  %s\n", archiveHash, archiveName))
+	sigBody, err := SignManifest(priv, sumsBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var requests []string
+	tamperSig := false
+	u := Updater{
+		RepoURL:             DefaultRepoURL,
+		UseGHProxy:          false,
+		AutoFallbackGHProxy: true,
+		ReleasePublicKey:    pub,
 		GOOS:                goos,
 		GOARCH:              goarch,
 		Client: &http.Client{
@@ -296,9 +386,15 @@ func TestCheckAndApplyAutoFallbackToGHProxy(t *testing.T) {
 				inner := strings.TrimPrefix(urlStr, GHProxyPrefix)
 				switch inner {
 				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
-					return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
+					return makeResponse(r, http.StatusOK, sumsBody, nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/SHA256SUMS.sig":
+					if tamperSig {
+						badSig, _ := SignManifest(priv, []byte("different-manifest"))
+						return makeResponse(r, http.StatusOK, []byte(badSig), nil), nil
+					}
+					return makeResponse(r, http.StatusOK, []byte(sigBody), nil), nil
 				case "https://raw.githubusercontent.com/Sunmedalia/SunBook/v0.5.6/docs/releases/v0.5.6.md":
-					return makeResponse(r, http.StatusOK, []byte("fallback notes"), nil), nil
+					return makeResponse(r, http.StatusOK, []byte("signed fallback notes"), nil), nil
 				case DefaultRepoURL + "/releases/download/v0.5.6/" + archiveName:
 					return makeResponse(r, http.StatusOK, archive, nil), nil
 				default:
@@ -314,31 +410,59 @@ func TestCheckAndApplyAutoFallbackToGHProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.ExecutablePath = targetBin
-	u.VerifyBinary = func(context.Context, string, string) error { return nil }
+	verifyCalls := 0
+	u.VerifyBinary = func(context.Context, string, string) error {
+		verifyCalls++
+		return nil
+	}
 
+	// 1. Tampered signature must fail verification before Apply executes VerifyBinary.
+	tamperSig = true
+	badRel, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest with bad sig returned unexpected err: %v", err)
+	}
+	if badRel.ChecksumTrusted || badRel.SignatureVerified {
+		t.Fatalf("tampered signature must not be trusted: %+v", badRel)
+	}
+	if _, err := u.Apply(context.Background(), badRel, "0.5.5", nil); !errors.Is(err, ErrUntrustedManifest) {
+		t.Fatalf("expected ErrUntrustedManifest for tampered sig, got %v", err)
+	}
+	if verifyCalls != 0 {
+		t.Fatal("VerifyBinary executed despite tampered signature")
+	}
+
+	// 2. Valid signature succeeds end-to-end via gh-proxy fallback.
+	tamperSig = false
+	requests = nil
 	rel, err := u.CheckLatest(context.Background())
 	if err != nil {
-		t.Fatalf("CheckLatest with fallback failed: %v", err)
+		t.Fatalf("CheckLatest with signed fallback failed: %v", err)
 	}
-	if rel.Route != RouteGHProxyFallback {
-		t.Fatalf("rel.Route = %q, want %q", rel.Route, RouteGHProxyFallback)
+	if rel.Route != RouteGHProxyFallback || !rel.ChecksumTrusted || !rel.SignatureVerified {
+		t.Fatalf("expected verified signed fallback release, got %+v", rel)
 	}
-	if !strings.Contains(rel.DirectError, "timeout") {
-		t.Fatalf("expected DirectError to preserve direct failure, got %q", rel.DirectError)
+	if rel.Notes != "signed fallback notes" {
+		t.Fatalf("expected signed fallback notes, got %q", rel.Notes)
 	}
-	if rel.Notes != "fallback notes" {
-		t.Fatalf("expected fallback notes via gh-proxy, got %q", rel.Notes)
+
+	// 3. Re-verifying against a wrong public key in Apply must reject.
+	uWrongKey := u
+	uWrongKey.ReleasePublicKey = otherPub
+	if _, err := uWrongKey.Apply(context.Background(), rel, "0.5.5", nil); !errors.Is(err, ErrUntrustedManifest) {
+		t.Fatalf("expected ErrUntrustedManifest with mismatched pubkey, got %v", err)
 	}
 
 	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
 	if err != nil {
-		t.Fatalf("Apply after fallback check failed: %v", err)
+		t.Fatalf("Apply with signed fallback failed: %v", err)
 	}
 	if res.Route != RouteGHProxyFallback {
 		t.Fatalf("res.Route = %q, want %q", res.Route, RouteGHProxyFallback)
 	}
-	// Because CheckLatest already needed fallback, Apply should reuse gh-proxy directly
-	// without burning another direct timeout on the archive download.
+	if verifyCalls != 1 {
+		t.Fatalf("expected VerifyBinary called once, got %d", verifyCalls)
+	}
 	directArchiveCalls := 0
 	for _, reqURL := range requests {
 		if reqURL == DefaultRepoURL+"/releases/download/v0.5.6/"+archiveName {
@@ -346,7 +470,62 @@ func TestCheckAndApplyAutoFallbackToGHProxy(t *testing.T) {
 		}
 	}
 	if directArchiveCalls != 0 {
-		t.Fatalf("expected Apply to reuse gh-proxy after fallback check, saw %d direct archive calls", directArchiveCalls)
+		t.Fatalf("expected Apply to reuse gh-proxy after signed fallback check, saw %d direct archive calls", directArchiveCalls)
+	}
+}
+
+func TestUseGHProxyWithDirectTrustedChecksumDownloadsArchiveViaProxy(t *testing.T) {
+	goos, goarch := "linux", "amd64"
+	binPayload := append(fakeMagicForOS(goos), []byte("proxy-archive-payload")...)
+	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sumsBody := fmt.Sprintf("%s  %s\n", archiveHash, archiveName)
+
+	var seenArchiveURL string
+	u := Updater{
+		RepoURL:             DefaultRepoURL,
+		UseGHProxy:          true,
+		AutoFallbackGHProxy: true,
+		GOOS:                goos,
+		GOARCH:              goarch,
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
+				case GHProxyPrefix + DefaultRepoURL + "/releases/download/v0.5.6/" + archiveName:
+					seenArchiveURL = r.URL.String()
+					return makeResponse(r, http.StatusOK, archive, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(targetBin, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	u.ExecutablePath = targetBin
+	u.VerifyBinary = func(context.Context, string, string) error { return nil }
+
+	rel, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest failed: %v", err)
+	}
+	if !rel.ChecksumTrusted || rel.Route != RouteDirect {
+		t.Fatalf("expected direct trusted SHA256SUMS, got %+v", rel)
+	}
+
+	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if res.Route != RouteGHProxy || !strings.HasPrefix(seenArchiveURL, GHProxyPrefix) {
+		t.Fatalf("expected archive downloaded via gh-proxy, route=%q url=%q", res.Route, seenArchiveURL)
 	}
 }
 
@@ -358,7 +537,6 @@ func TestDownloadFallbackPreservesDirectSHA256(t *testing.T) {
 	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
 	sumsBody := fmt.Sprintf("%s  %s\n", archiveHash, archiveName)
 
-	// Direct succeeds for SHA256SUMS, fails with 503 for archive; gh-proxy returns the archive.
 	tampered := false
 	u := Updater{
 		RepoURL:             DefaultRepoURL,
@@ -399,11 +577,10 @@ func TestDownloadFallbackPreservesDirectSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rel.Route != RouteDirect {
-		t.Fatalf("expected direct check, got %q", rel.Route)
+	if rel.Route != RouteDirect || !rel.ChecksumTrusted {
+		t.Fatalf("expected trusted direct check, got %+v", rel)
 	}
 
-	// Tampered gh-proxy payload MUST fail SHA-256 verification against direct SHA256SUMS.
 	tampered = true
 	if _, err := u.Apply(context.Background(), rel, "0.5.5", nil); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 		t.Fatalf("expected SHA-256 mismatch on tampered fallback archive, got %v", err)
@@ -413,7 +590,6 @@ func TestDownloadFallbackPreservesDirectSHA256(t *testing.T) {
 		t.Fatal("original binary was modified on failed SHA-256")
 	}
 
-	// Legitimate gh-proxy payload succeeds and reports RouteGHProxyFallback.
 	tampered = false
 	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
 	if err != nil {
@@ -425,6 +601,7 @@ func TestDownloadFallbackPreservesDirectSHA256(t *testing.T) {
 }
 
 func TestExplicitGHProxyAndRedirectSecurity(t *testing.T) {
+	pub, priv := generateTestKeypair(t)
 	cases := []struct {
 		target string
 		valid  bool
@@ -438,13 +615,18 @@ func TestExplicitGHProxyAndRedirectSecurity(t *testing.T) {
 		{"https://gh-proxy.com.evil.example/https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/SHA256SUMS", false},
 	}
 
-	sumsBody := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", strings.Repeat("c", 64))
+	sumsBody := []byte(fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", strings.Repeat("c", 64)))
+	sigBody, err := SignManifest(priv, sumsBody)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range cases {
 		t.Run(tc.target, func(t *testing.T) {
 			calls := 0
 			u := Updater{
-				RepoURL:    DefaultRepoURL,
-				UseGHProxy: true,
+				RepoURL:          DefaultRepoURL,
+				UseGHProxy:       true,
+				ReleasePublicKey: pub,
 				Client: &http.Client{
 					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						calls++
@@ -454,10 +636,13 @@ func TestExplicitGHProxyAndRedirectSecurity(t *testing.T) {
 						if calls == 1 {
 							return makeResponse(r, http.StatusFound, nil, http.Header{"Location": []string{tc.target}}), nil
 						}
+						if strings.HasSuffix(r.URL.String(), "SHA256SUMS.sig") {
+							return makeResponse(r, http.StatusOK, []byte(sigBody), nil), nil
+						}
 						if strings.HasSuffix(r.URL.String(), "v0.5.6.md") {
 							return makeResponse(r, http.StatusNotFound, nil, nil), nil
 						}
-						return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
+						return makeResponse(r, http.StatusOK, sumsBody, nil), nil
 					}),
 				},
 			}
@@ -465,8 +650,8 @@ func TestExplicitGHProxyAndRedirectSecurity(t *testing.T) {
 			if tc.valid && err != nil {
 				t.Fatalf("expected valid redirect %q to succeed, got %v", tc.target, err)
 			}
-			if tc.valid && rel.Route != RouteGHProxy {
-				t.Fatalf("expected RouteGHProxy, got %q", rel.Route)
+			if tc.valid && (rel.Route != RouteGHProxy || !rel.SignatureVerified || !rel.ChecksumTrusted) {
+				t.Fatalf("expected verified RouteGHProxy, got %+v", rel)
 			}
 			if !tc.valid && err == nil {
 				t.Fatalf("expected unsafe redirect %q to fail", tc.target)
@@ -476,7 +661,6 @@ func TestExplicitGHProxyAndRedirectSecurity(t *testing.T) {
 }
 
 func TestCheckLatestBothRoutesFailAnd404DoesNotFallback(t *testing.T) {
-	// 1. Both direct and gh-proxy fail -> combined error.
 	u := Updater{
 		RepoURL:             DefaultRepoURL,
 		AutoFallbackGHProxy: true,
@@ -493,7 +677,6 @@ func TestCheckLatestBothRoutesFailAnd404DoesNotFallback(t *testing.T) {
 		t.Fatalf("expected combined direct + proxy error, got %v", err)
 	}
 
-	// 2. HTTP 404 directly from GitHub must not trigger spurious gh-proxy retry.
 	proxyCalls := 0
 	u404 := Updater{
 		RepoURL:             DefaultRepoURL,
@@ -548,9 +731,11 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
 
 	rel := Release{
-		Version: "0.5.6",
-		Tag:     "v0.5.6",
-		RepoURL: DefaultRepoURL,
+		Version:         "0.5.6",
+		Tag:             "v0.5.6",
+		RepoURL:         DefaultRepoURL,
+		Route:           RouteDirect,
+		ChecksumTrusted: true,
 		Platforms: map[string]PlatformAsset{
 			goos + "/" + goarch: {
 				OS:       goos,
@@ -560,7 +745,6 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 				SHA256:   archiveHash,
 			},
 		},
-		Route: RouteDirect,
 	}
 
 	root := t.TempDir()
@@ -593,7 +777,6 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 		},
 	}
 
-	// 1. VerifyBinary failure must leave realBin untouched.
 	u.VerifyBinary = func(context.Context, string, string) error {
 		return errors.New("version mismatch")
 	}
@@ -605,7 +788,6 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 		t.Fatal("realBin modified despite VerifyBinary failure")
 	}
 
-	// 2. Rename failure must leave realBin untouched and remove staged file.
 	u.VerifyBinary = func(context.Context, string, string) error { return nil }
 	prevRename := renameBinary
 	renameBinary = func(string, string) error { return errors.New("injected rename failure") }
@@ -622,7 +804,6 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 		t.Fatalf("staged file leaked after rename failure: %v", entries)
 	}
 
-	// 3. Successful update replaces realBin while keeping linkBin a symlink.
 	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
 	if err != nil {
 		t.Fatalf("Apply failed: %v", err)
@@ -644,14 +825,125 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 	}
 }
 
+func TestApplyRejectsConcurrentTargetReplacement(t *testing.T) {
+	goos, goarch := "linux", "amd64"
+	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes")...)
+	arch56 := buildTarGz(t, tarEntry{name: "sunbook", body: bin56})
+	hash56 := sha256Hex(arch56)
+	name56 := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+
+	bin57 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.7-bytes")...)
+	arch57 := buildTarGz(t, tarEntry{name: "sunbook", body: bin57})
+	hash57 := sha256Hex(arch57)
+	name57 := fmt.Sprintf("sunbook_0.5.7_%s_%s.tar.gz", goos, goarch)
+
+	rel56 := Release{
+		Version:         "0.5.6",
+		Tag:             "v0.5.6",
+		RepoURL:         DefaultRepoURL,
+		Route:           RouteDirect,
+		ChecksumTrusted: true,
+		Platforms: map[string]PlatformAsset{
+			goos + "/" + goarch: {OS: goos, Arch: goarch, Filename: name56, URL: DefaultRepoURL + "/releases/download/v0.5.6/" + name56, SHA256: hash56},
+		},
+	}
+	rel57 := Release{
+		Version:         "0.5.7",
+		Tag:             "v0.5.7",
+		RepoURL:         DefaultRepoURL,
+		Route:           RouteDirect,
+		ChecksumTrusted: true,
+		Platforms: map[string]PlatformAsset{
+			goos + "/" + goarch: {OS: goos, Arch: goarch, Filename: name57, URL: DefaultRepoURL + "/releases/download/v0.5.7/" + name57, SHA256: hash57},
+		},
+	}
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(targetBin, []byte("sunbook-0.5.5-initial"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.String() {
+			case DefaultRepoURL + "/releases/download/v0.5.6/" + name56:
+				return makeResponse(r, http.StatusOK, arch56, nil), nil
+			case DefaultRepoURL + "/releases/download/v0.5.7/" + name57:
+				return makeResponse(r, http.StatusOK, arch57, nil), nil
+			default:
+				return makeResponse(r, http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	}
+
+	staged56 := make(chan struct{})
+	resume56 := make(chan struct{})
+
+	u56 := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		Client:         client,
+		VerifyBinary:   func(context.Context, string, string) error { return nil },
+		BeforeSwap: func(ctx context.Context) error {
+			close(staged56)
+			select {
+			case <-resume56:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	u57 := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		Client:         client,
+		VerifyBinary:   func(context.Context, string, string) error { return nil },
+	}
+
+	err56Ch := make(chan error, 1)
+	go func() {
+		_, err := u56.Apply(context.Background(), rel56, "0.5.5", nil)
+		err56Ch <- err
+	}()
+
+	<-staged56
+	if _, err := u57.Apply(context.Background(), rel57, "0.5.5", nil); err != nil {
+		t.Fatalf("concurrent v0.5.7 Apply failed: %v", err)
+	}
+	close(resume56)
+
+	err56 := <-err56Ch
+	if !errors.Is(err56, ErrTargetChanged) {
+		t.Fatalf("stale v0.5.6 Apply should fail with ErrTargetChanged, got %v", err56)
+	}
+	got, err := os.ReadFile(targetBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bin57) {
+		t.Fatalf("target binary was downgraded or corrupted; got %q", string(got))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sunbook" {
+		t.Fatalf("leftover lock or staged files in %s: %v", dir, entries)
+	}
+}
+
 func TestResolveTargetBinaryGuards(t *testing.T) {
-	// 1. (deleted) Linux executable marker.
 	uDel := Updater{ExecutablePath: "/usr/local/bin/sunbook (deleted)"}
 	if _, err := uDel.ResolveTargetBinary(); !errors.Is(err, ErrExecutableReplaced) {
 		t.Fatalf("expected ErrExecutableReplaced, got %v", err)
 	}
 
-	// 2. Temporary `go run` path.
 	goBuildDir := filepath.Join(os.TempDir(), "go-build99999", "b001", "exe")
 	if err := os.MkdirAll(goBuildDir, 0755); err != nil {
 		t.Fatal(err)
@@ -666,7 +958,6 @@ func TestResolveTargetBinaryGuards(t *testing.T) {
 		t.Fatalf("expected ErrTemporaryGoRunBinary, got %v", err)
 	}
 
-	// 3. Read-only directory (skip when running as root).
 	if os.Geteuid() != 0 && runtime.GOOS != "windows" {
 		roDir := filepath.Join(t.TempDir(), "ro")
 		if err := os.MkdirAll(roDir, 0755); err != nil {

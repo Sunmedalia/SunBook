@@ -54,10 +54,11 @@ type Server struct {
 	firstAttachCh   chan struct{}
 	firstAttachOnce sync.Once
 
-	stateMu         sync.RWMutex
-	state           StateSnapshot
-	lastAttachedAt  time.Time
-	shutdownHandler func(force bool, timeout time.Duration) error
+	stateMu             sync.RWMutex
+	state               StateSnapshot
+	lastAttachedAt      time.Time
+	shutdownHandler     func(force bool, timeout time.Duration) error
+	idleShutdownHandler func(force, idleOnly bool, timeout time.Duration) error
 
 	wg sync.WaitGroup
 }
@@ -134,6 +135,15 @@ func (s *Server) SetShutdownHandler(fn func(force bool, timeout time.Duration) e
 	s.stateMu.Unlock()
 }
 
+// SetShutdownHandlerWithOptions installs a shutdown callback that receives
+// both force and idleOnly flags so idle-only batch shutdowns can atomically
+// refuse attached sessions or running terminals before committing exit.
+func (s *Server) SetShutdownHandlerWithOptions(fn func(force, idleOnly bool, timeout time.Duration) error) {
+	s.stateMu.Lock()
+	s.idleShutdownHandler = fn
+	s.stateMu.Unlock()
+}
+
 func (s *Server) UpdateState(st StateSnapshot) {
 	s.stateMu.Lock()
 	wasAttached := s.state.Attached
@@ -190,6 +200,7 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		Terminals:       st.Terminals,
 		StartedAt:       s.startedAt,
 		SafeShutdown:    true,
+		IdleShutdown:    true,
 	}
 }
 
@@ -279,6 +290,7 @@ func (s *Server) handleConn(conn net.Conn) {
 func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 	defer conn.Close()
 	s.stateMu.RLock()
+	optHandler := s.idleShutdownHandler
 	handler := s.shutdownHandler
 	st := s.state
 	s.stateMu.RUnlock()
@@ -289,12 +301,29 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 	}
 
 	var err error
-	if handler != nil {
-		err = handler(hello.Force, checkTimeout)
-	} else if !hello.Force && st.DirtyDocs > 0 {
-		err = &UnsavedChangesError{
-			Root:      st.Root,
-			DirtyDocs: st.DirtyDocs,
+	if optHandler != nil {
+		err = optHandler(hello.Force, hello.IdleOnly, checkTimeout)
+	} else {
+		if !hello.Force && hello.IdleOnly {
+			if st.Attached {
+				err = &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: client terminal is currently attached", st.Root),
+				}
+			} else if st.Terminals > 0 {
+				err = &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", st.Root, st.Terminals),
+				}
+			}
+		}
+		if err == nil {
+			if handler != nil {
+				err = handler(hello.Force, checkTimeout)
+			} else if !hello.Force && st.DirtyDocs > 0 {
+				err = &UnsavedChangesError{
+					Root:      st.Root,
+					DirtyDocs: st.DirtyDocs,
+				}
+			}
 		}
 	}
 	if err != nil {

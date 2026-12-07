@@ -358,6 +358,7 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 		app.SetDaemonController(
 			func() ([]ui.DaemonInfo, error) { return listUIDaemons(cfgPath) },
 			func(targetID string, force bool) error { return killUIDaemon(cfgPath, targetID, force) },
+			func(targetID string) error { return stopIdleUIDaemon(cfgPath, targetID) },
 		)
 	}
 	return app.Run()
@@ -503,6 +504,9 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 		KillDaemon: func(targetID string, force bool) error {
 			return killUIDaemon(cfgPath, targetID, force)
 		},
+		StopIdleDaemon: func(targetID string) error {
+			return stopIdleUIDaemon(cfgPath, targetID)
+		},
 	}
 
 	app, err := ui.NewDaemon(cfg, targetArg, host)
@@ -523,8 +527,8 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	srv = server
 	srvMu.Unlock()
 
-	server.SetShutdownHandler(func(force bool, timeout time.Duration) error {
-		err := app.RequestDaemonShutdown(force, timeout)
+	server.SetShutdownHandlerWithOptions(func(force, idleOnly bool, timeout time.Duration) error {
+		err := app.RequestDaemonShutdownWithOptions(force, idleOnly, timeout)
 		if err == nil {
 			return nil
 		}
@@ -535,6 +539,10 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				DirtyDocs: ue.DirtyDocs,
 				Message:   ue.Error(),
 			}
+		}
+		var busy *ui.DaemonBusyError
+		if errors.As(err, &busy) {
+			return &daemon.ShutdownRefusedError{Message: busy.Error()}
 		}
 		var inProg *ui.DaemonShutdownInProgressError
 		if errors.As(err, &inProg) {

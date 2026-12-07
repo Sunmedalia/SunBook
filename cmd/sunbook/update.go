@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 	"time"
 
 	"sunbook/internal/config"
@@ -20,7 +21,7 @@ type cliUpdateOptions struct {
 	StopDaemons    bool
 	Updater        *updater.Updater
 	ListDaemons    func(cfgPath string) ([]daemon.Info, error)
-	StopDaemon     func(info daemon.Info, force bool, timeout time.Duration) error
+	StopIdleDaemon func(info daemon.Info, timeout time.Duration) error
 }
 
 func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
@@ -41,9 +42,30 @@ func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
 			Terminals:    item.Terminals,
 			StartedAt:    item.StartedAt,
 			SafeShutdown: item.SafeShutdown,
+			IdleShutdown: item.IdleShutdown,
 		})
 	}
 	return out, nil
+}
+
+func mapDaemonStopError(item daemon.Info, stopErr error) error {
+	if stopErr == nil {
+		return nil
+	}
+	var ue *daemon.UnsavedChangesError
+	if errors.As(stopErr, &ue) {
+		return &ui.DaemonUnsavedError{
+			Root:      ue.Root,
+			DirtyDocs: ue.DirtyDocs,
+		}
+	}
+	if errors.Is(stopErr, daemon.ErrShutdownRefused) {
+		return &ui.DaemonForceRequiredError{
+			Root:    item.Root,
+			Message: stopErr.Error(),
+		}
+	}
+	return stopErr
 }
 
 func killUIDaemon(cfgPath, targetID string, force bool) error {
@@ -53,26 +75,48 @@ func killUIDaemon(cfgPath, targetID string, force bool) error {
 	}
 	for _, item := range list {
 		if item.ID == targetID {
-			stopErr := daemon.StopDaemon(item, force, 4*time.Second)
-			if stopErr != nil {
-				var ue *daemon.UnsavedChangesError
-				if errors.As(stopErr, &ue) {
-					return &ui.DaemonUnsavedError{
-						Root:      ue.Root,
-						DirtyDocs: ue.DirtyDocs,
-					}
-				}
-				if errors.Is(stopErr, daemon.ErrShutdownRefused) {
-					return &ui.DaemonForceRequiredError{
-						Root:    item.Root,
-						Message: stopErr.Error(),
-					}
-				}
-			}
-			return stopErr
+			return mapDaemonStopError(item, daemon.StopDaemon(item, force, 4*time.Second))
 		}
 	}
 	return fmt.Errorf("daemon %s is no longer running", targetID)
+}
+
+func stopIdleUIDaemon(cfgPath, targetID string) error {
+	list, err := daemon.List(cfgPath)
+	if err != nil {
+		return err
+	}
+	for _, item := range list {
+		if item.ID == targetID {
+			return mapDaemonStopError(item, daemon.StopIdleDaemon(item, 4*time.Second))
+		}
+	}
+	return fmt.Errorf("daemon %s is no longer running", targetID)
+}
+
+func isOlderDaemonVersion(daemonVer, targetVer string) bool {
+	dv := strings.TrimSpace(daemonVer)
+	if dv == "" {
+		return true
+	}
+	if strings.TrimSpace(targetVer) == "" {
+		return true
+	}
+	return updater.CompareSemver(dv, targetVer) < 0
+}
+
+func daemonBusyReason(info daemon.Info) string {
+	var parts []string
+	if info.Attached {
+		parts = append(parts, "client attached")
+	}
+	if info.DirtyDocs > 0 {
+		parts = append(parts, fmt.Sprintf("%d unsaved file(s)", info.DirtyDocs))
+	}
+	if info.Terminals > 0 {
+		parts = append(parts, fmt.Sprintf("%d running terminal(s)", info.Terminals))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func buildLabel(binfo ui.BuildInfo) string {
@@ -90,6 +134,19 @@ func routeSummary(route updater.Route, directErr string) string {
 		return fmt.Sprintf("%s (direct error: %s)", route.Label(), directErr)
 	}
 	return route.Label()
+}
+
+func trustSummary(rel updater.Release) string {
+	switch {
+	case rel.SignatureVerified:
+		return "Verified via SunBook Ed25519 signature"
+	case rel.ChecksumTrusted:
+		return "Verified via direct GitHub HTTPS"
+	case rel.UntrustedReason != "":
+		return "UNVERIFIED (" + rel.UntrustedReason + ")"
+	default:
+		return "UNVERIFIED (installation blocked)"
+	}
 }
 
 func newCLIUpdater(cfg config.Config, forceGHProxy bool, override *updater.Updater) updater.Updater {
@@ -119,6 +176,7 @@ func runCheckUpdate(ctx context.Context, out io.Writer, cfg config.Config, binfo
 	fmt.Fprintf(out, "Current:  SunBook %s\n", buildLabel(binfo))
 	fmt.Fprintf(out, "Latest:   SunBook %s (%s)\n", rel.Tag, rel.ReleaseURL)
 	fmt.Fprintf(out, "Route:    %s\n", routeSummary(rel.Route, rel.DirectError))
+	fmt.Fprintf(out, "Trust:    %s\n", trustSummary(rel))
 	if asset, ok := rel.AssetFor(goos, goarch); ok {
 		fmt.Fprintf(out, "Platform: %s/%s (%s)\n", goos, goarch, asset.Filename)
 		fmt.Fprintf(out, "SHA-256:  %s\n", asset.SHA256)
@@ -128,7 +186,9 @@ func runCheckUpdate(ctx context.Context, out io.Writer, cfg config.Config, binfo
 	cmp := updater.CompareSemver(rel.Version, binfo.Version)
 	switch {
 	case cmp > 0:
-		if _, ok := rel.AssetFor(goos, goarch); ok {
+		if !rel.ChecksumTrusted {
+			fmt.Fprintf(out, "Status:   Update %s detected, but checksum is unverified; installation is blocked until direct GitHub SHA256SUMS or a signed manifest is available.\n", rel.Tag)
+		} else if _, ok := rel.AssetFor(goos, goarch); ok {
 			fmt.Fprintf(out, "Status:   Update available (v%s -> %s). Run 'sunbook --update' to install.\n", binfo.Version, rel.Tag)
 		} else {
 			fmt.Fprintf(out, "Status:   Update %s is available, but has no prebuilt binary for %s/%s.\n", rel.Tag, goos, goarch)
@@ -152,7 +212,7 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Latest release: %s via %s\n", rel.Tag, routeSummary(rel.Route, rel.DirectError))
+	fmt.Fprintf(out, "Latest release: %s via %s (%s)\n", rel.Tag, routeSummary(rel.Route, rel.DirectError), trustSummary(rel))
 
 	cmp := updater.CompareSemver(rel.Version, binfo.Version)
 	if cmp <= 0 && !opts.ForceReinstall {
@@ -194,12 +254,12 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 	fmt.Fprintf(out, "Updated SunBook v%s -> v%s (%s) via %s\n", res.FromVersion, res.ToVersion, res.TargetPath, routeSummary(res.Route, res.DirectError))
 
 	listFn := opts.ListDaemons
-	stopFn := opts.StopDaemon
+	stopIdleFn := opts.StopIdleDaemon
 	if listFn == nil && daemon.Supported() {
 		listFn = daemon.List
 	}
-	if stopFn == nil && daemon.Supported() {
-		stopFn = daemon.StopDaemon
+	if stopIdleFn == nil && daemon.Supported() {
+		stopIdleFn = daemon.StopIdleDaemon
 	}
 	if listFn == nil {
 		return nil
@@ -209,36 +269,51 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 		return nil
 	}
 
-	if opts.StopDaemons && stopFn != nil {
+	var older []daemon.Info
+	for _, info := range daemons {
+		if isOlderDaemonVersion(info.Version, res.ToVersion) {
+			older = append(older, info)
+		}
+	}
+	if len(older) == 0 {
+		return nil
+	}
+
+	if opts.StopDaemons && stopIdleFn != nil {
 		stopped := 0
 		skipped := 0
-		for _, info := range daemons {
-			if err := stopFn(info, false, 4*time.Second); err != nil {
+		for _, info := range older {
+			if reason := daemonBusyReason(info); reason != "" {
+				skipped++
+				fmt.Fprintf(errOut, "sunbook: kept active/unsaved daemon %s (pid %d, %s): %s\n", info.ID, info.PID, info.Root, reason)
+				continue
+			}
+			if err := stopIdleFn(info, 4*time.Second); err != nil {
 				skipped++
 				fmt.Fprintf(errOut, "sunbook: kept daemon %s (pid %d, %s): %v\n", info.ID, info.PID, info.Root, err)
 				continue
 			}
 			stopped++
-			fmt.Fprintf(out, "Stopped background daemon %s (pid %d) for %s\n", info.ID, info.PID, info.Root)
+			fmt.Fprintf(out, "Stopped idle older daemon %s (pid %d) for %s\n", info.ID, info.PID, info.Root)
 		}
 		if skipped > 0 {
-			fmt.Fprintf(out, "Stopped %d daemon(s); %d daemon(s) left running to protect unsaved edits.\n", stopped, skipped)
+			fmt.Fprintf(out, "Stopped %d idle older daemon(s); kept %d active or unsaved daemon(s).\n", stopped, skipped)
 		}
 		return nil
 	}
 
-	fmt.Fprintf(out, "Notice: %d background daemon(s) are still running an older process:\n", len(daemons))
-	for _, info := range daemons {
+	fmt.Fprintf(out, "Notice: %d older background daemon(s) are still running:\n", len(older))
+	for _, info := range older {
 		ver := ""
 		if info.Version != "" {
 			ver = "v" + info.Version + ", "
 		}
-		unsaved := ""
-		if info.DirtyDocs > 0 {
-			unsaved = fmt.Sprintf(", %d unsaved", info.DirtyDocs)
+		state := "idle"
+		if reason := daemonBusyReason(info); reason != "" {
+			state = reason
 		}
-		fmt.Fprintf(out, "  - %s (%spid %d, %d docs%s, %d terms) %s\n", info.ID, ver, info.PID, info.OpenDocs, unsaved, info.Terminals, info.Root)
+		fmt.Fprintf(out, "  - %s (%spid %d, %d docs, %s) %s\n", info.ID, ver, info.PID, info.OpenDocs, state, info.Root)
 	}
-	fmt.Fprintln(out, "Run 'sunbook --kill-all-daemons' (or 'sunbook --update --stop-daemons' next time) to restart them on the new version.")
+	fmt.Fprintln(out, "Run 'sunbook --kill-all-daemons' (or 'sunbook --update --stop-daemons' for idle daemons) to switch them to the new version.")
 	return nil
 }

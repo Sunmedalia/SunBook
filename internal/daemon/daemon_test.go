@@ -907,3 +907,70 @@ func TestReloadConfigBroadcastScopesByConfigAndExcludesSender(t *testing.T) {
 		t.Fatal("expected RequestReloadConfig to fail after BeginShutdown")
 	}
 }
+
+func TestRequestIdleShutdownRefusesAttachedAndTerminals(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon mode unsupported")
+	}
+	dir, err := os.MkdirTemp("/tmp", "sb-idle-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	root := t.TempDir()
+	srv, err := NewServer("idle0001", filepath.Join(dir, "idle0001.sock"), filepath.Join(dir, "idle0001.json"), cfgPath, "0.5.5", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Start(10 * time.Second)
+	defer srv.Close()
+
+	// 1. Refuse when attached (even with 0 dirty docs and 0 terminals).
+	srv.UpdateState(StateSnapshot{Root: root, Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0})
+	if err := RequestIdleShutdown(srv.SocketPath(), time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected ErrShutdownRefused while attached, got %v", err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+		t.Fatal("daemon should remain alive while attached")
+	default:
+	}
+
+	// 2. Refuse when detached but running a terminal.
+	srv.UpdateState(StateSnapshot{Root: root, Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1})
+	if err := RequestIdleShutdown(srv.SocketPath(), time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected ErrShutdownRefused with running terminal, got %v", err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+		t.Fatal("daemon should remain alive while terminal is running")
+	default:
+	}
+
+	// 3. Server-side handler atomically refuses idleOnly even if cached state looked idle.
+	srv.UpdateState(StateSnapshot{Root: root, Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0})
+	srv.SetShutdownHandlerWithOptions(func(force, idleOnly bool, _ time.Duration) error {
+		if !force && idleOnly {
+			return &ShutdownRefusedError{Message: "client attached concurrently"}
+		}
+		return nil
+	})
+	if err := RequestIdleShutdown(srv.SocketPath(), time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected atomic ErrShutdownRefused from handler, got %v", err)
+	}
+
+	// 4. Succeeds when truly idle.
+	srv.SetShutdownHandlerWithOptions(func(force, idleOnly bool, _ time.Duration) error {
+		return nil
+	})
+	if err := RequestIdleShutdown(srv.SocketPath(), time.Second); err != nil {
+		t.Fatalf("expected RequestIdleShutdown to succeed when idle, got %v", err)
+	}
+	select {
+	case <-srv.ShutdownCh():
+	case <-time.After(time.Second):
+		t.Fatal("daemon did not shut down after idle shutdown accepted")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -38,6 +39,7 @@ const (
 	GHProxyPrefix = "https://gh-proxy.com/"
 
 	maxChecksumBytes       = 1 << 20   // 1 MiB
+	maxSignatureBytes      = 4 << 10   // 4 KiB
 	maxNotesBytes          = 256 << 10 // 256 KiB
 	maxReleaseArchiveBytes = 128 << 20 // 128 MiB
 
@@ -54,6 +56,9 @@ var (
 	// ErrTemporaryGoRunBinary indicates the process is running from a temporary
 	// `go run` build directory that should not be self-updated in place.
 	ErrTemporaryGoRunBinary = errors.New("cannot self-update a temporary 'go run' binary; install sunbook first")
+	// ErrTargetChanged indicates the target executable was modified or replaced
+	// on disk by another process while an update was in progress.
+	ErrTargetChanged = errors.New("target executable changed on disk during update; re-check for updates before retrying")
 
 	errUnsafeRedirect = errors.New("unsafe update redirect")
 	errSizeLimit      = errors.New("update download exceeds size limit")
@@ -127,16 +132,21 @@ type PlatformAsset struct {
 	SHA256   string
 }
 
-// Release captures the verified latest SunBook release discovered from GitHub.
+// Release captures the latest SunBook release discovered from GitHub.
 type Release struct {
-	Version     string
-	Tag         string
-	RepoURL     string
-	ReleaseURL  string
-	Notes       string
-	Platforms   map[string]PlatformAsset
-	Route       Route
-	DirectError string
+	Version           string
+	Tag               string
+	RepoURL           string
+	ReleaseURL        string
+	Notes             string
+	Platforms         map[string]PlatformAsset
+	Route             Route
+	DirectError       string
+	ChecksumTrusted   bool
+	SignatureVerified bool
+	UntrustedReason   string
+	manifestBytes     []byte
+	signatureBytes    []byte
 }
 
 // AssetFor returns the downloadable archive matching goos/goarch.
@@ -190,7 +200,9 @@ type Updater struct {
 	GOOS                string
 	GOARCH              string
 	ExecutablePath      string
+	ReleasePublicKey    ed25519.PublicKey
 	VerifyBinary        func(ctx context.Context, path, expectedVersion string) error
+	BeforeSwap          func(ctx context.Context) error
 }
 
 // New returns an Updater configured with direct-first + automatic gh-proxy.com fallback.
@@ -562,32 +574,107 @@ func (u Updater) fetchWithFallback(ctx context.Context, rawURL string, limit int
 }
 
 // CheckLatest fetches the latest SunBook GitHub Release manifest (SHA256SUMS)
-// and best-effort release notes, automatically falling back to gh-proxy.com
-// when direct GitHub access fails and AutoFallbackGHProxy is enabled.
+// and best-effort release notes. When a release signing public key is
+// configured, SHA256SUMS.sig is verified with Ed25519 before marking the
+// manifest trusted. Until signing is configured, SHA256SUMS is always attempted
+// directly from GitHub HTTPS first so gh-proxy downloads still verify against
+// a GitHub-authenticated digest; if only an unverified proxy manifest is
+// reachable, CheckLatest reports ChecksumTrusted=false and Apply refuses to
+// install.
 func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 	canonicalRepo, owner, repo, err := u.repoInfo()
 	if err != nil {
 		return Release{}, err
 	}
-	sumsURL := canonicalRepo + "/releases/latest/download/SHA256SUMS"
-	sumsBytes, route, directErr, err := u.fetchWithFallback(ctx, sumsURL, maxChecksumBytes, metadataTimeout, false, nil)
+	pubKey, err := u.effectiveReleasePublicKey()
 	if err != nil {
 		return Release{}, err
 	}
+	sumsURL := canonicalRepo + "/releases/latest/download/SHA256SUMS"
+
+	var (
+		sumsBytes         []byte
+		sigBytes          []byte
+		route             Route
+		directErrStr      string
+		checksumTrusted   bool
+		signatureVerified bool
+		untrustedReason   string
+	)
+
+	if len(pubKey) > 0 {
+		sumsBytes, route, directErrStr, err = u.fetchWithFallback(ctx, sumsURL, maxChecksumBytes, metadataTimeout, false, nil)
+		if err != nil {
+			return Release{}, err
+		}
+	} else {
+		// Without a pinned release signing key, only a direct HTTPS fetch from
+		// github.com authenticates SHA256SUMS. Try direct first even when
+		// UseGHProxy is enabled so large archive downloads can still use
+		// gh-proxy safely against a direct GitHub checksum.
+		var directErr error
+		sumsBytes, directErr = u.doDownload(ctx, sumsURL, maxChecksumBytes, metadataTimeout, false, false, nil, nil)
+		if directErr == nil {
+			route = RouteDirect
+			checksumTrusted = true
+		} else if (u.UseGHProxy || u.AutoFallbackGHProxy) && shouldFallbackToGHProxy(ctx, directErr) {
+			proxyBytes, proxyErr := u.doDownload(ctx, sumsURL, maxChecksumBytes, metadataTimeout, true, false, nil, nil)
+			if proxyErr != nil {
+				return Release{}, fmt.Errorf("direct GitHub failed (%v); gh-proxy fallback failed: %w", directErr, proxyErr)
+			}
+			sumsBytes = proxyBytes
+			directErrStr = directErr.Error()
+			if u.UseGHProxy {
+				route = RouteGHProxy
+			} else {
+				route = RouteGHProxyFallback
+			}
+			checksumTrusted = false
+			untrustedReason = fmt.Sprintf("SHA256SUMS was fetched via gh-proxy.com without a verified SunBook release signature (direct GitHub error: %s)", directErrStr)
+		} else {
+			return Release{}, directErr
+		}
+	}
+
 	ver, platforms, err := ParseSHA256Sums(string(sumsBytes), canonicalRepo)
 	if err != nil {
 		return Release{}, err
 	}
-	rel := Release{
-		Version:     ver,
-		Tag:         "v" + ver,
-		RepoURL:     canonicalRepo,
-		ReleaseURL:  fmt.Sprintf("%s/releases/tag/v%s", canonicalRepo, ver),
-		Platforms:   platforms,
-		Route:       route,
-		DirectError: directErr,
+
+	if len(pubKey) > 0 {
+		sigURL := fmt.Sprintf("%s/releases/download/v%s/SHA256SUMS.sig", canonicalRepo, ver)
+		preferProxy := route != RouteDirect
+		fetchedSig, _, _, sigErr := u.fetchWithFallback(ctx, sigURL, maxSignatureBytes, metadataTimeout, preferProxy, nil)
+		if sigErr != nil {
+			checksumTrusted = false
+			signatureVerified = false
+			untrustedReason = fmt.Sprintf("release signature SHA256SUMS.sig could not be fetched (%v)", sigErr)
+		} else if verifyErr := VerifyManifestSignature(pubKey, sumsBytes, fetchedSig); verifyErr != nil {
+			checksumTrusted = false
+			signatureVerified = false
+			untrustedReason = fmt.Sprintf("release signature verification failed: %v", verifyErr)
+		} else {
+			sigBytes = fetchedSig
+			signatureVerified = true
+			checksumTrusted = true
+		}
 	}
-	rel.Notes = u.fetchReleaseNotes(ctx, owner, repo, ver, route != RouteDirect)
+
+	rel := Release{
+		Version:           ver,
+		Tag:               "v" + ver,
+		RepoURL:           canonicalRepo,
+		ReleaseURL:        fmt.Sprintf("%s/releases/tag/v%s", canonicalRepo, ver),
+		Platforms:         platforms,
+		Route:             route,
+		DirectError:       directErrStr,
+		ChecksumTrusted:   checksumTrusted,
+		SignatureVerified: signatureVerified,
+		UntrustedReason:   untrustedReason,
+		manifestBytes:     append([]byte(nil), sumsBytes...),
+		signatureBytes:    append([]byte(nil), sigBytes...),
+	}
+	rel.Notes = u.fetchReleaseNotes(ctx, owner, repo, ver, u.UseGHProxy || route != RouteDirect)
 	return rel, nil
 }
 
@@ -616,42 +703,124 @@ func (u Updater) fetchReleaseNotes(ctx context.Context, owner, repo, ver string,
 	return ""
 }
 
+func (u Updater) resolveExecutablePaths() (rawExe, resolved string, err error) {
+	exe := strings.TrimSpace(u.ExecutablePath)
+	if exe == "" {
+		exe, err = os.Executable()
+		if err != nil {
+			return "", "", fmt.Errorf("locate current sunbook binary: %w", err)
+		}
+	}
+	if strings.HasSuffix(exe, " (deleted)") {
+		return "", "", ErrExecutableReplaced
+	}
+	if abs, absErr := filepath.Abs(exe); absErr == nil {
+		exe = abs
+	}
+	resolved, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve executable path %s: %w", exe, err)
+	}
+	if isGoRunPath(resolved) {
+		return "", "", ErrTemporaryGoRunBinary
+	}
+	st, err := os.Stat(resolved)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect executable %s: %w", resolved, err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", "", fmt.Errorf("executable path %s is not a regular file", resolved)
+	}
+	if err := probeWritableDir(filepath.Dir(resolved)); err != nil {
+		return "", "", fmt.Errorf("cannot update %s (directory %s is not writable): %w", resolved, filepath.Dir(resolved), err)
+	}
+	return exe, resolved, nil
+}
+
 // ResolveTargetBinary resolves the real executable path on disk (following
 // symlinks), rejects replaced or temporary `go run` binaries, and checks
 // write permission in the target directory.
 func (u Updater) ResolveTargetBinary() (string, error) {
-	exe := strings.TrimSpace(u.ExecutablePath)
-	if exe == "" {
-		var err error
-		exe, err = os.Executable()
-		if err != nil {
-			return "", fmt.Errorf("locate current sunbook binary: %w", err)
-		}
-	}
-	if strings.HasSuffix(exe, " (deleted)") {
-		return "", ErrExecutableReplaced
-	}
-	if abs, err := filepath.Abs(exe); err == nil {
-		exe = abs
-	}
-	resolved, err := filepath.EvalSymlinks(exe)
+	_, resolved, err := u.resolveExecutablePaths()
+	return resolved, err
+}
+
+type targetIdentity struct {
+	info   os.FileInfo
+	size   int64
+	sha256 string
+}
+
+func captureTargetIdentity(path string) (targetIdentity, error) {
+	st, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("resolve executable path %s: %w", exe, err)
-	}
-	if isGoRunPath(resolved) {
-		return "", ErrTemporaryGoRunBinary
-	}
-	st, err := os.Stat(resolved)
-	if err != nil {
-		return "", fmt.Errorf("inspect executable %s: %w", resolved, err)
+		return targetIdentity{}, err
 	}
 	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("executable path %s is not a regular file", resolved)
+		return targetIdentity{}, fmt.Errorf("executable path %s is not a regular file", path)
 	}
-	if err := probeWritableDir(filepath.Dir(resolved)); err != nil {
-		return "", fmt.Errorf("cannot update %s (directory %s is not writable): %w", resolved, filepath.Dir(resolved), err)
+	sum, err := sha256FileHex(path)
+	if err != nil {
+		return targetIdentity{}, err
 	}
-	return resolved, nil
+	return targetIdentity{info: st, size: st.Size(), sha256: sum}, nil
+}
+
+func (a targetIdentity) matches(b targetIdentity) bool {
+	return os.SameFile(a.info, b.info) && a.size == b.size && a.sha256 == b.sha256
+}
+
+func sha256FileHex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (u Updater) validateReleaseTrust(rel Release, asset PlatformAsset) error {
+	pubKey, err := u.effectiveReleasePublicKey()
+	if err != nil {
+		return err
+	}
+	if len(pubKey) > 0 {
+		if !rel.SignatureVerified || len(rel.manifestBytes) == 0 || len(rel.signatureBytes) == 0 {
+			reason := rel.UntrustedReason
+			if reason == "" {
+				reason = "release manifest lacks a verified Ed25519 signature"
+			}
+			return fmt.Errorf("%w: %s", ErrUntrustedManifest, reason)
+		}
+		if err := VerifyManifestSignature(pubKey, rel.manifestBytes, rel.signatureBytes); err != nil {
+			return fmt.Errorf("%w: %v", ErrUntrustedManifest, err)
+		}
+		repo := rel.RepoURL
+		if repo == "" {
+			repo = DefaultRepoURL
+		}
+		parsedVer, parsedPlats, err := ParseSHA256Sums(string(rel.manifestBytes), repo)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUntrustedManifest, err)
+		}
+		parsedAsset, ok := parsedPlats[asset.OS+"/"+asset.Arch]
+		if !ok || parsedVer != rel.Version || !strings.EqualFold(parsedAsset.SHA256, asset.SHA256) || parsedAsset.Filename != asset.Filename {
+			return fmt.Errorf("%w: asset metadata does not match signed SHA256SUMS", ErrUntrustedManifest)
+		}
+		return nil
+	}
+	if !rel.ChecksumTrusted || rel.Route != RouteDirect {
+		reason := rel.UntrustedReason
+		if reason == "" {
+			reason = "SHA256SUMS must be fetched directly from GitHub HTTPS or verified with a SunBook release signature before installing"
+		}
+		return fmt.Errorf("%w: %s", ErrUntrustedManifest, reason)
+	}
+	return nil
 }
 
 // InspectExecutablePath returns the resolved display path and any preflight
@@ -720,10 +889,6 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 		}
 	}
 
-	targetPath, err := u.ResolveTargetBinary()
-	if err != nil {
-		return ApplyResult{}, err
-	}
 	goos, goarch := u.targetOS(), u.targetArch()
 	asset, ok := rel.AssetFor(goos, goarch)
 	if !ok {
@@ -731,6 +896,18 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 	}
 	if !validSHA256Hex(asset.SHA256) {
 		return ApplyResult{}, errors.New("release asset is missing a valid SHA-256 digest")
+	}
+	if err := u.validateReleaseTrust(rel, asset); err != nil {
+		return ApplyResult{}, err
+	}
+
+	rawExe, targetPath, err := u.resolveExecutablePaths()
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	initialID, err := captureTargetIdentity(targetPath)
+	if err != nil {
+		return ApplyResult{}, fmt.Errorf("capture target binary identity %s: %w", targetPath, err)
 	}
 
 	preferProxy := rel.Route == RouteGHProxyFallback && u.AutoFallbackGHProxy && !u.UseGHProxy
@@ -813,10 +990,30 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 	if err := ctx.Err(); err != nil {
 		return ApplyResult{}, err
 	}
+	if u.BeforeSwap != nil {
+		if err := u.BeforeSwap(ctx); err != nil {
+			return ApplyResult{}, err
+		}
+	}
 
 	report(StageReplacing, int64(len(archiveBytes)), int64(len(archiveBytes)), route)
-	if err := renameBinary(stagedPath, targetPath); err != nil {
-		return ApplyResult{}, fmt.Errorf("replace executable %s: %w", targetPath, err)
+	if err := withTargetLock(ctx, targetPath, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if curResolved, resolveErr := filepath.EvalSymlinks(rawExe); resolveErr != nil || curResolved != targetPath {
+			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
+		}
+		currentID, idErr := captureTargetIdentity(targetPath)
+		if idErr != nil || !initialID.matches(currentID) {
+			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
+		}
+		if err := renameBinary(stagedPath, targetPath); err != nil {
+			return fmt.Errorf("replace executable %s: %w", targetPath, err)
+		}
+		return nil
+	}); err != nil {
+		return ApplyResult{}, err
 	}
 	cleanupStaged = false
 
