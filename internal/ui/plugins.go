@@ -133,7 +133,23 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	snap, err := ws.SystemMetrics(mctx, diskPaths)
+	reqPaths := diskPaths
+	var diskErrs []sysmetrics.DiskSnapshot
+	if ws.Target().IsRemote && len(diskPaths) > 0 {
+		valid, errs := sysmetrics.SanitizeDiskPathsPartial(diskPaths)
+		if len(errs) > 0 {
+			reqPaths = valid
+			diskErrs = errs
+		}
+	}
+	snap, err := ws.SystemMetrics(mctx, reqPaths)
+	if err == nil && len(diskErrs) > 0 {
+		if len(reqPaths) == 0 {
+			snap.Disks = append([]sysmetrics.DiskSnapshot(nil), diskErrs...)
+		} else {
+			snap.Disks = append(snap.Disks, diskErrs...)
+		}
+	}
 	a.hostMetricsMu.Lock()
 	if a.hostMetricsEpoch == epoch {
 		if a.hostMetricsCache == nil {
@@ -991,6 +1007,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			HostMetrics:      hm,
 			HostMetricsError: hmErr,
 			NetworkProxy:     proxyURL,
+			ManualRefresh:    true,
 		}
 		result, err := a.plugins.Invoke(a.ctx, id, inv)
 		var changes []text.Edit

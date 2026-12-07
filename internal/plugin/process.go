@@ -91,6 +91,7 @@ type Invocation struct {
 	HostMetrics          *sysmetrics.Snapshot     `json:"hostMetrics,omitempty"`
 	HostMetricsError     string                   `json:"hostMetricsError,omitempty"`
 	NetworkProxy         string                   `json:"networkProxy,omitempty"`
+	ManualRefresh        bool                     `json:"manualRefresh,omitempty"`
 	statusBarPoll        bool
 	inlineCompletionPoll bool
 	popoverRefresh       bool

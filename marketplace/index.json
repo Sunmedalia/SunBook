@@ -10,7 +10,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-complete-1.1.2.zip",
-      "sha256": "769b74e8c16edef26dc522074cffedc200e3b22c7d75000e2bd1427514d8a3a7"
+      "sha256": "4ae9fe34bfd4c79ac3517050fabaad5e1293a8774fe23508c12769bb997a9534"
     },
     {
       "id": "ai-explain",
@@ -21,7 +21,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/ai-explain-1.3.5.zip",
-      "sha256": "bda31e7ea1d6e0b438caa07da8d396aff913635c68f9baba31499273f7b25a34"
+      "sha256": "61c8333968a3536d71f1bcd7983efe110c58452da5ab620c457f83064bb7b741"
     },
     {
       "id": "markdown-tools",
@@ -32,7 +32,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/markdown-tools-1.2.7.zip",
-      "sha256": "392fb4b940447a1e83eb44952d4075ffc155389b4aa9fb6b39bd944401decd49"
+      "sha256": "9d4698a5940784fdd36f482816a19e97e747d8a9a427a3d843d2ea840ec3fb30"
     },
     {
       "id": "send-to-terminal",
@@ -43,7 +43,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/send-to-terminal-1.1.3.zip",
-      "sha256": "d324957a5df4d5e87026c9a168a3338d1ad6d47b4e54d6254bf2064316b2fa6f"
+      "sha256": "38b37bd8ddfade5b900b8bc9f0e5003176d907f6f49b423a16b2d2bb17dbe364"
     },
     {
       "id": "system-monitor",
@@ -54,7 +54,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/system-monitor-1.2.0.zip",
-      "sha256": "1625bd4f043c3d75068995fd26e757d9147c16197af192237db4656b3f023342"
+      "sha256": "1e30a689991c4392fdc9cfe58f948e30c7ca0d9d2c3e85dded6d4f943f9c2f4f"
     },
     {
       "id": "text-tools",
@@ -65,7 +65,7 @@
       "repository": "https://github.com/Sunmedalia/SunBook-plugins",
       "runtime": "Python 3.9+ (python3)",
       "url": "https://raw.githubusercontent.com/Sunmedalia/SunBook-plugins/main/packages/text-tools-1.0.7.zip",
-      "sha256": "069d9b834509b679d6696d377625f1fe38449d1881a4ad80682e1cf2094bafb2"
+      "sha256": "4ab95379c93fa1f124d89327d51ae99491dfb91018ace20fae4015c0719736d5"
     }
   ]
 }

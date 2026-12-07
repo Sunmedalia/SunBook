@@ -557,6 +557,50 @@ class SystemMonitorPluginTests(unittest.TestCase):
         res_prev = plugin_old.dispatch("execute", {"command": "dashboard", "hostMetrics": host_metrics})
         self.assertIn("| Swap Used | 0 B / 4.0 GiB | 0.0% |", res_prev["preview"]["text"])
 
+    def test_live_dashboard_manual_refresh_bypasses_cache_and_local_error_does_not_fake_ssh(self):
+        now = [100.0]
+        plugin, _, _ = self._init_plugin(
+            clock=lambda: now[0],
+            capabilities=["statusbar.v1", "popover.v1", "host.metrics.v1", "workspace.context.v1"],
+        )
+
+        def call_live(cpu_pct, manual=False):
+            return plugin.dispatch("execute", {
+                "command": "live-dashboard",
+                "manualRefresh": manual,
+                "settings": {"refresh-interval": 60, "live-duration": 110},
+                "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64", "generation": 1},
+                "hostMetrics": {
+                    "timestamp": "2026-12-07 10:00:00",
+                    "platform": "linux/amd64",
+                    "target": "dev@linux-box",
+                    "remote": True,
+                    "cpu": {"percent": cpu_pct, "logicalCores": 8},
+                    "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                },
+            })
+
+        r1 = call_live(23.0, manual=True)
+        self.assertIn("23.0%", r1["popover"]["tabs"][0]["text"])
+        now[0] = 101.0
+        r2 = call_live(87.0, manual=False)
+        self.assertIn("23.0%", r2["popover"]["tabs"][0]["text"])
+        r3 = call_live(87.0, manual=True)
+        self.assertIn("87.0%", r3["popover"]["tabs"][0]["text"])
+        now[0] = 102.0
+        r4 = call_live(94.0, manual=False)
+        self.assertIn("87.0%", r4["popover"]["tabs"][0]["text"])
+
+        # Local workspace with hostMetricsError falls back to local metrics rather than faking SSH unavailable.
+        local_res = plugin.dispatch("execute", {
+            "command": "dashboard",
+            "workspace": {"isRemote": False, "os": "darwin", "arch": "arm64"},
+            "hostMetricsError": "too many disk paths (max 16)",
+        })
+        self.assertNotIn("SSH", local_res["popover"]["subtitle"])
+        self.assertNotIn("Remote metrics unavailable", local_res["popover"]["tabs"][0]["text"])
+        self.assertIn("24.6%", local_res["popover"]["tabs"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

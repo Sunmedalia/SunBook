@@ -1,6 +1,7 @@
 package sysmetrics
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -185,5 +186,37 @@ func TestCollectorCollectIncludesTopProcesses(t *testing.T) {
 		if p.PID <= 0 || p.Name == "" || p.CPUPercent < 0 || p.MemPercent < 0 {
 			t.Fatalf("invalid process entry: %+v", p)
 		}
+	}
+}
+
+func TestSanitizeDiskPathsPartialAndCollectWithDiskErrors(t *testing.T) {
+	paths := make([]string, 0, MaxDiskPaths+2)
+	paths = append(paths, "/")
+	for i := 1; i <= MaxDiskPaths; i++ {
+		paths = append(paths, fmt.Sprintf("/vol-%02d", i))
+	}
+	valid, diskErrs := SanitizeDiskPathsPartial(paths)
+	if len(valid) != MaxDiskPaths || valid[0] != "/" {
+		t.Fatalf("expected first %d valid paths starting with '/', got %d: %v", MaxDiskPaths, len(valid), valid)
+	}
+	if len(diskErrs) != 1 || diskErrs[0].Path != "disk-paths" || !strings.Contains(diskErrs[0].Error, "too many disk paths") {
+		t.Fatalf("expected single disk-scoped overflow error, got %+v", diskErrs)
+	}
+
+	valid2, diskErrs2 := SanitizeDiskPathsPartial([]string{"/", "relative/path"})
+	if len(valid2) != 1 || valid2[0] != "/" || len(diskErrs2) != 1 || diskErrs2[0].Path != "relative/path" {
+		t.Fatalf("unexpected mixed partial sanitize: valid=%v errs=%+v", valid2, diskErrs2)
+	}
+
+	col := NewCollector(15 * time.Millisecond)
+	snap := col.CollectWithDiskErrors(valid, diskErrs)
+	if snap.Remote || snap.CPU.Percent == nil || snap.Memory.TotalBytes == 0 || snap.Memory.Percent == nil {
+		t.Fatalf("CollectWithDiskErrors dropped local CPU/Memory: %+v", snap)
+	}
+	if len(snap.Disks) != MaxDiskPaths+1 || snap.Disks[0].Path != "/" || snap.Disks[0].Percent == nil {
+		t.Fatalf("expected '/' stat plus overflow entry, got %+v", snap.Disks)
+	}
+	if snap.Disks[len(snap.Disks)-1].Error == "" {
+		t.Fatalf("expected overflow disk error appended at tail, got %+v", snap.Disks[len(snap.Disks)-1])
 	}
 }

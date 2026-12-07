@@ -305,6 +305,7 @@ type CallContext struct {
 	HostMetrics      *HostMetrics
 	HostMetricsError string
 	NetworkProxy     string
+	ManualRefresh    bool
 }
 
 // HasCapability reports whether the host advertised capability cap during initialize.

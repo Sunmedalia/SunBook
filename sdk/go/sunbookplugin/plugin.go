@@ -241,6 +241,13 @@ func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) 
 		}
 	}
 
+	var manualRefresh bool
+	if rawMR, has := params["manualRefresh"]; has && !isJSONNull(rawMR) {
+		if err := json.Unmarshal(rawMR, &manualRefresh); err != nil {
+			return nil, NewErrorWithCode(-32602, "manualRefresh must be a boolean")
+		}
+	}
+
 	ctx := &CallContext{
 		Command:          command,
 		Capabilities:     capsCopy,
@@ -252,6 +259,7 @@ func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) 
 		HostMetrics:      hostMetrics,
 		HostMetricsError: hostMetricsErr,
 		NetworkProxy:     networkProxy,
+		ManualRefresh:    manualRefresh,
 	}
 
 	res, err := handler(ctx)

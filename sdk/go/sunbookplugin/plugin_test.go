@@ -349,12 +349,16 @@ func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
 		},
 		"hostMetricsError": "",
 		"networkProxy":     "http://sunbook:tok123@127.0.0.1:43210",
+		"manualRefresh":    true,
 	}))
 	if rpcErr != nil {
 		t.Fatalf("execute failed: %v", rpcErr)
 	}
 	if gotCtx == nil || gotCtx.Workspace == nil || !gotCtx.Workspace.IsRemote || gotCtx.Workspace.Host != "dev@gpu-01" {
 		t.Fatalf("unexpected workspace context: %+v", gotCtx)
+	}
+	if !gotCtx.ManualRefresh {
+		t.Fatal("expected ManualRefresh=true")
 	}
 	if gotCtx.HostMetrics == nil || !gotCtx.HostMetrics.Remote || gotCtx.HostMetrics.CPU.Percent == nil || *gotCtx.HostMetrics.CPU.Percent != 42.5 {
 		t.Fatalf("unexpected hostMetrics: %+v", gotCtx.HostMetrics)
@@ -372,6 +376,7 @@ func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
 		{"command": "inspect", "hostMetrics": []int{1, 2}},
 		{"command": "inspect", "hostMetricsError": 123},
 		{"command": "inspect", "networkProxy": true},
+		{"command": "inspect", "manualRefresh": "yes"},
 	} {
 		if _, err := p.Dispatch("execute", mustRaw(t, bad)); err == nil || err.Code != -32602 {
 			t.Fatalf("expected -32602 for %+v, got %v", bad, err)

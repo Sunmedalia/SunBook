@@ -1471,3 +1471,112 @@ func TestPluginPopoverOverflowTabStripMouseAndKeyboardVisibility(t *testing.T) {
 		t.Fatalf("narrow viewport lost active tab hit: popover=%v hits=%+v", a.pluginPopover != nil, p.TabHits)
 	}
 }
+
+func TestSystemMonitorLiveDashboardManualRefreshBypassesPluginCache(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	cpu23 := 23.0
+	mem50 := 50.0
+	disk40 := 40.0
+	remoteWS := &mockRemoteMetricsBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			User:        "dev",
+			Host:        "prod-gpu",
+			DisplayHost: "dev@prod-gpu",
+			OS:          "linux",
+			Arch:        "amd64",
+		},
+		snap: sysmetrics.Snapshot{
+			Timestamp: "2026-12-07 10:00:00",
+			Platform:  "linux/amd64",
+			Hostname:  "prod-gpu",
+			Target:    "dev@prod-gpu",
+			Remote:    true,
+			CPU:       sysmetrics.CPUSnapshot{Percent: &cpu23, LogicalCores: 8},
+			Memory:    sysmetrics.MemSnapshot{TotalBytes: 16 << 30, UsedBytes: 8 << 30, AvailableBytes: 8 << 30, Percent: &mem50},
+			Disks:     []sysmetrics.DiskSnapshot{{Path: "/", TotalBytes: 100 << 30, UsedBytes: 40 << 30, AvailableBytes: 60 << 30, Percent: &disk40}},
+		},
+	}
+	a.ws = remoteWS
+	a.bumpWorkspaceGeneration()
+
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 60); err != nil {
+		t.Fatal(err)
+	}
+	a.runPluginCommand("system-monitor", "live-dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && p.Pending && p.Popover != nil && strings.Contains(p.Popover.Tabs[0].Text, "23.0%")
+	})
+
+	// Update remote CPU to 87%. Scheduled poll within the 60s interval keeps cached 23.0%.
+	cpu87 := 87.0
+	remoteWS.mu.Lock()
+	remoteWS.snap.CPU.Percent = &cpu87
+	remoteWS.mu.Unlock()
+	a.clearHostMetricsCache()
+
+	a.runScheduledPluginPopover(a.pluginPopover.NextRefresh)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "23.0%") {
+		t.Fatalf("background poll ignored 60s refresh-interval:\n%s", a.pluginPopover.Popover.Tabs[0].Text)
+	}
+
+	// Clicking Refresh manually bypasses both host and plugin caches -> immediately shows 87.0%.
+	a.refreshPluginPopover(true)
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && !p.InFlight && p.Popover != nil && strings.Contains(p.Popover.Tabs[0].Text, "87.0%")
+	})
+
+	// Next background poll still respects 60s interval after manual refresh reset last_sample.
+	cpu94 := 94.0
+	remoteWS.mu.Lock()
+	remoteWS.snap.CPU.Percent = &cpu94
+	remoteWS.mu.Unlock()
+	a.clearHostMetricsCache()
+	a.runScheduledPluginPopover(a.pluginPopover.NextRefresh)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "87.0%") {
+		t.Fatalf("post-manual background poll ignored 60s refresh-interval:\n%s", a.pluginPopover.Popover.Tabs[0].Text)
+	}
+}
+
+func TestSystemMonitorLocal17DiskPathsPreservesCPUMemoryAndLocalHost(t *testing.T) {
+	a := examplePluginApp(t, "system-monitor")
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool {
+		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Ready
+	})
+
+	paths := []string{"/"}
+	for i := 1; i <= 16; i++ {
+		paths = append(paths, fmt.Sprintf("/nonexistent-sunbook-vol-%02d", i))
+	}
+	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "disk-paths", strings.Join(paths, ",")); err != nil {
+		t.Fatal(err)
+	}
+
+	a.runPluginCommand("system-monitor", "dashboard")
+	waitPluginUI(t, a, func() bool {
+		p := a.pluginPopover
+		return p != nil && p.Popover != nil && len(p.Popover.Tabs) == 2
+	})
+	p := a.pluginPopover
+	overview := p.Popover.Tabs[0].Text
+	if strings.Contains(p.Popover.Subtitle, "SSH") || strings.Contains(overview, "Remote metrics unavailable") {
+		t.Fatalf("local 17-path dashboard falsely showed SSH unavailable: subtitle=%q\n%s", p.Popover.Subtitle, overview)
+	}
+	if strings.Contains(overview, "| **CPU** | N/A |") || strings.Contains(overview, "| **Memory** | N/A |") {
+		t.Fatalf("local 17-path dashboard wiped CPU or Memory:\n%s", overview)
+	}
+	if !strings.Contains(overview, "`/`") || !strings.Contains(overview, "too many disk paths") {
+		t.Fatalf("expected '/' disk stats and disk-scoped overflow error:\n%s", overview)
+	}
+}

@@ -381,6 +381,7 @@ class Plugin:
         self.host_metrics = None
         self.host_metrics_error = ""
         self.network_proxy = ""
+        self.manual_refresh = False
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -418,6 +419,9 @@ class Plugin:
             network_proxy = params.get("networkProxy", "")
             if network_proxy is not None and not isinstance(network_proxy, str):
                 raise PluginError("networkProxy must be a string", -32602)
+            manual_refresh = params.get("manualRefresh", False)
+            if manual_refresh is not None and type(manual_refresh) is not bool:
+                raise PluginError("manualRefresh must be a boolean", -32602)
             self.settings = dict(settings)
             self.terminals = [dict(item) for item in terminals]
             self.inline_completion = dict(inline_ctx) if inline_ctx is not None else None
@@ -425,6 +429,7 @@ class Plugin:
             self.host_metrics = dict(host_metrics) if host_metrics is not None else None
             self.host_metrics_error = host_metrics_error or ""
             self.network_proxy = network_proxy or ""
+            self.manual_refresh = bool(manual_refresh)
             result = self.commands[command](params.get("document"))
             if not isinstance(result, dict):
                 raise PluginError("Command must return a result object")

@@ -290,6 +290,14 @@ class PluginSDKTests(unittest.TestCase):
         plugin.commands["pop"] = lambda doc: {"popover": valid_pop, "edits": [{"start": 0, "end": 0, "text": "x"}]}
         with self.assertRaises(sdk.PluginError):
             plugin.dispatch("execute", {"command": "pop"})
+
+        seen_manual = []
+        plugin.commands["check"] = lambda doc: (seen_manual.append(plugin.manual_refresh) or {"message": "ok"})
+        plugin.dispatch("execute", {"command": "check", "manualRefresh": True})
+        plugin.dispatch("execute", {"command": "check"})
+        self.assertEqual(seen_manual, [True, False])
+        with self.assertRaises(sdk.PluginError):
+            plugin.dispatch("execute", {"command": "check", "manualRefresh": "yes"})
         self.assertEqual(plugin.dispatch("ping", {}), {})
 
     def test_vendored_example_sdk_matches(self):

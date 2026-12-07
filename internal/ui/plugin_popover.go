@@ -338,11 +338,9 @@ func (a *App) refreshPluginPopover(manual bool) {
 		return
 	}
 	if manual {
-		if !p.Pending {
-			p.Generation++
-			p.InFlight = false
-			p.FailCount = 0
-		}
+		p.Generation++
+		p.InFlight = false
+		p.FailCount = 0
 		a.dispatchPluginPopoverRefresh(p, true)
 		return
 	}
@@ -481,6 +479,7 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 		inv := baseInv
 		inv.HostMetrics = hm
 		inv.HostMetricsError = hmErr
+		inv.ManualRefresh = manual
 		var (
 			res plugin.Result
 			err error

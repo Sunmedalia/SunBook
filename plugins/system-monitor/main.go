@@ -765,7 +765,7 @@ func (a *systemMonitorApp) collectSnapshot(ctx *sunbookplugin.CallContext, cfg m
 			}
 			return snap
 		}
-		if ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote) {
+		if (ctx.Workspace != nil && ctx.Workspace.IsRemote) || (ctx.Workspace == nil && ctx.HostMetricsError != "") {
 			return a.unavailableRemoteSnapshot(ctx)
 		}
 	}
@@ -796,7 +796,7 @@ func isRemoteMetricsRPCUnavailable(ctx *sunbookplugin.CallContext) bool {
 	if ctx == nil || ctx.HostMetrics != nil {
 		return false
 	}
-	return ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote)
+	return (ctx.Workspace != nil && ctx.Workspace.IsRemote) || (ctx.Workspace == nil && ctx.HostMetricsError != "")
 }
 
 func newSystemMonitorApp(col collector, clock func() time.Time) *systemMonitorApp {
@@ -922,7 +922,8 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 
 	rpcUnavailable := isRemoteMetricsRPCUnavailable(ctx)
 	rpcStateChanged := a.liveCached != nil && a.liveCachedRPCUnavailable != rpcUnavailable
-	if a.liveCached == nil || rpcStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
+	forceSample := ctx != nil && ctx.ManualRefresh
+	if a.liveCached == nil || forceSample || rpcStateChanged || now.Sub(a.liveLastSample).Seconds() >= float64(cfg.refreshInterval) || shouldStop {
 		s := a.collectSnapshot(ctx, cfg)
 		a.liveCached = &s
 		a.liveLastSample = now

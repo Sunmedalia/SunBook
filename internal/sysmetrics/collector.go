@@ -138,6 +138,67 @@ func SanitizeDiskPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
+// SanitizeDiskPathsPartial validates and deduplicates requested mount paths
+// without rejecting the whole host snapshot. Valid absolute paths (up to
+// MaxDiskPaths) are returned for stat collection, while invalid or excess
+// paths are reported as per-disk error entries.
+func SanitizeDiskPathsPartial(paths []string) (valid []string, diskErrors []DiskSnapshot) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(paths))
+	overflow := 0
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if len(p) > MaxDiskPathSize || !utf8.ValidString(p) || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+			diskErrors = append(diskErrors, DiskSnapshot{Path: sanitizeDiskErrorLabel(p), Error: "invalid disk path"})
+			continue
+		}
+		if !strings.HasPrefix(p, "/") {
+			diskErrors = append(diskErrors, DiskSnapshot{Path: p, Error: "disk path must be absolute"})
+			continue
+		}
+		p = stdpath.Clean(p)
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if len(valid) >= MaxDiskPaths {
+			overflow++
+			continue
+		}
+		valid = append(valid, p)
+	}
+	if overflow > 0 {
+		diskErrors = append(diskErrors, DiskSnapshot{
+			Path:  "disk-paths",
+			Error: fmt.Sprintf("too many disk paths (max %d); %d extra path(s) ignored", MaxDiskPaths, overflow),
+		})
+	}
+	return valid, diskErrors
+}
+
+func sanitizeDiskErrorLabel(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" {
+		return "disk-paths"
+	}
+	return s
+}
+
 type darwinCoreTicks struct {
 	user, system, idle, nice uint32
 }
@@ -796,19 +857,30 @@ func NewCollector(delay time.Duration) *Collector {
 }
 
 func (c *Collector) Collect(diskPaths []string) Snapshot {
+	return c.CollectWithDiskErrors(diskPaths, nil)
+}
+
+func (c *Collector) CollectWithDiskErrors(diskPaths []string, diskErrors []DiskSnapshot) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	hostname, _ := os.Hostname()
 	cpu := c.collectCPU()
 	mem := collectMemory()
 	topCPU, topMem := c.collectTopProcesses(mem.TotalBytes, cpu.LogicalCores)
+	var disks []DiskSnapshot
+	if len(diskPaths) > 0 || len(diskErrors) == 0 {
+		disks = collectDisks(diskPaths)
+	}
+	if len(diskErrors) > 0 {
+		disks = append(disks, diskErrors...)
+	}
 	return Snapshot{
 		Timestamp: time.Now().Format("2006-01-02 15:04:05"),
 		Platform:  platformDescription(),
 		Hostname:  hostname,
 		CPU:       cpu,
 		Memory:    mem,
-		Disks:     collectDisks(diskPaths),
+		Disks:     disks,
 		TopCPU:    topCPU,
 		TopMemory: topMem,
 	}

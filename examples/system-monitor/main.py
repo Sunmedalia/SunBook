@@ -558,7 +558,8 @@ class SystemMonitorApp:
     def _remote_rpc_unavailable(self):
         if self.plugin is None or self.plugin.host_metrics is not None:
             return False
-        return bool(self.plugin.host_metrics_error) or bool(self.plugin.workspace and self.plugin.workspace.get("isRemote"))
+        ws = self.plugin.workspace
+        return bool(ws and ws.get("isRemote")) or (ws is None and bool(self.plugin.host_metrics_error))
 
     def _collect_snapshot(self, cfg):
         if self.plugin is not None:
@@ -586,7 +587,7 @@ class SystemMonitorApp:
                         local["topMemory"] = snap["topMemory"]
                         return local
                 return snap
-            if self.plugin.host_metrics_error or (ws and ws.get("isRemote")):
+            if (ws and ws.get("isRemote")) or (ws is None and self.plugin.host_metrics_error):
                 err_msg = (self.plugin.host_metrics_error or "").strip()
                 if not err_msg:
                     err_msg = "Remote host metrics unavailable; update or reconnect the Remote-SSH server."
@@ -696,8 +697,10 @@ class SystemMonitorApp:
 
         rpc_unavailable = self._remote_rpc_unavailable()
         rpc_state_changed = self._live_cached is not None and self._live_cached_rpc_unavailable != rpc_unavailable
+        force_sample = bool(self.plugin and self.plugin.manual_refresh)
         if (
             self._live_cached is None
+            or force_sample
             or rpc_state_changed
             or (now - self._live_last_sample) >= cfg["refreshInterval"]
             or should_stop
