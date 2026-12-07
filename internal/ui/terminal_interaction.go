@@ -447,6 +447,21 @@ func (a *App) copyTerminalSelectionFor(tab *terminalTab) bool {
 	return true
 }
 
+// copyTerminalSelectionKeepFor copies the active terminal selection while
+// preserving the visual highlight (used by Content Copy Mode).
+func (a *App) copyTerminalSelectionKeepFor(tab *terminalTab) bool {
+	if tab == nil || !tab.selection.Active {
+		return false
+	}
+	selected := extractTerminalSelection(tab)
+	if selected == "" {
+		a.clearTerminalSelection(tab)
+		return false
+	}
+	a.copyTerminalText(selected)
+	return true
+}
+
 func (a *App) copyTerminalSelection() bool {
 	return a.copyTerminalSelectionFor(a.terminalActive)
 }
@@ -457,6 +472,10 @@ func (a *App) copyTerminalCommand() {
 		return
 	}
 	if tab.selection.Active {
+		if a.copyMode && !tab.selectMode {
+			a.copyTerminalSelectionKeepFor(tab)
+			return
+		}
 		a.copyTerminalSelection()
 		return
 	}
@@ -1099,7 +1118,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	}
 	buttons := e.Buttons()
 	tabSelectMode := tab != nil && !tab.closed && tab.selectMode
-	selectOverride := tabSelectMode || e.Modifiers()&tcell.ModShift != 0
+	selectOverride := tabSelectMode || a.copyMode || e.Modifiers()&tcell.ModShift != 0
 
 	// Focusing another visible terminal pane on click/right-click/mouse-forward updates active state.
 	activateTarget := func() {
@@ -1217,14 +1236,18 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	}
 
 	// Right-click (ButtonSecondary): copy active selection if present, else paste from clipboard
-	// (paste is suppressed while in Select Mode so right-clicking never injects into an agent).
+	// (paste is suppressed while in Select Mode or Copy Mode so right-clicking never injects into an agent).
 	if buttons&tcell.ButtonSecondary != 0 && previous&tcell.ButtonSecondary == 0 {
 		activateTarget()
 		if tab != nil && tab.selection.Active {
-			a.copyTerminalSelectionFor(tab)
+			if a.copyMode && !tabSelectMode {
+				a.copyTerminalSelectionKeepFor(tab)
+			} else {
+				a.copyTerminalSelectionFor(tab)
+			}
 			return
 		}
-		if tabSelectMode {
+		if tabSelectMode || a.copyMode {
 			return
 		}
 		if sess != nil && !exited {
@@ -1246,12 +1269,16 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 		return
 	}
 
+	if a.copyMode {
+		a.clearCopySelectionsExcept(copyBoxTerminal, paneID, 0)
+	}
+
 	sbLen := terminalScrollbackLen(sess)
 	col := max(0, min(x-r.X, max(0, sess.Width-1)))
 	absRow := max(0, sbLen-offset+(y-r.Y))
 
-	// Ctrl+Click / Alt+Click / Meta+Click opens file:line:col or copies URL (outside Select Mode).
-	if !tab.selectMode && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) != 0 {
+	// Ctrl+Click / Alt+Click / Meta+Click opens file:line:col or copies URL (outside Select / Copy Mode).
+	if !tab.selectMode && !a.copyMode && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) != 0 {
 		if a.tryOpenTerminalLink(tab, absRow, col) {
 			return
 		}
@@ -1284,15 +1311,23 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 		}
 	default:
 		pos := termPos{Row: absRow, Col: col}
-		tab.selection = termSelection{
-			Active: false,
-			Anchor: pos,
-			Head:   pos,
-			Mode:   0,
+		if a.copyMode && e.Modifiers()&tcell.ModShift != 0 && tab.selection.Active {
+			tab.selection.Head = pos
+			tab.selection.Mode = 0
+		} else {
+			tab.selection = termSelection{
+				Active: false,
+				Anchor: pos,
+				Head:   pos,
+				Mode:   0,
+			}
 		}
 	}
 	if tab.selectMode {
 		tab.selectCursor = tab.selection.Head
+	}
+	if a.copyMode {
+		a.copyOwner = copyOwner{Kind: copyBoxTerminal, PaneID: paneID, TermTab: tab}
 	}
 	a.drag = "termSelect"
 	a.dragPaneID = paneID

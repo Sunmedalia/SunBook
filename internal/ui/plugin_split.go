@@ -194,6 +194,7 @@ func (a *App) pluginPreview() *pluginSplitPreview {
 }
 
 func (a *App) closePluginSplit() {
+	a.clearPreviewCopySelection()
 	a.markdownPreview = nil
 	if a.focus == "markdown" {
 		a.focus = "editor"
@@ -251,6 +252,7 @@ func (a *App) applyPluginSplit() {
 
 func (a *App) togglePluginSplitMode() {
 	if p := a.pluginPreview(); p != nil {
+		a.clearPreviewCopySelection()
 		p.Reading = !p.Reading
 		p.Top, p.Left = 0, 0
 	}
@@ -260,6 +262,11 @@ func (a *App) copyPluginSplit() {
 	p := a.pluginPreview()
 	if p == nil {
 		return
+	}
+	if a.copyMode && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxPreview && a.copySel.Preview == p {
+		if a.copySurfaceSelectionNow() {
+			return
+		}
 	}
 	a.writeClipboard(p.contentBuffer().String(), false)
 }
@@ -478,6 +485,7 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 			x += text.Width(run.Text, 4)
 		}
 	}
+	a.highlightPreviewSelection(p)
 	a.drawContentScrollbar(r, &p.Top, total, "pluginPreview", 1)
 }
 
@@ -549,6 +557,9 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 	}
 	if fresh {
 		a.focus = "markdown"
+		if a.copyMode && a.previewContentRect(p).contains(x, y) {
+			a.startSurfaceSelect(copyBoxPreview, 0, p, nil, 0, x, y, mod)
+		}
 	}
 	if wheel != 0 {
 		if mod&tcell.ModShift != 0 && !p.Reading {

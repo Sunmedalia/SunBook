@@ -68,7 +68,8 @@ func (a *App) registerCommands() {
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
-		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+m", a.toggleMouseCapture},
+		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
+		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+shift+m", a.toggleMouseCapture},
 		{"view.compactUI", "Preferences: Toggle Compact UI", "", a.toggleCompactUI},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
@@ -480,7 +481,8 @@ Shift+PgUp / PgDn        Scroll terminal history; Shift+Home/End top/bottom
 Drag / 2x / 3x click     Select chars / word / line (Shift or Select Mode bypasses app mouse)
 Select / Select On       Copy Mode for mouse-reporting TUIs (pi, vim, tmux): drag or arrows+Space, Enter/y copy, Esc exit
 Ctrl+Shift+C / V         Copy terminal selection (or enter Select Mode in app-mouse TUIs) / paste clipboard (or right-click)
-Alt+M                    Toggle mouse capture; off = host terminal selects/copies
+Alt+M                    Toggle Content Copy Mode (bounded select & copy inside content boxes; TUI stays clickable)
+Alt+Shift+M              Toggle global mouse capture (off = host terminal selects/copies; fallback without OSC 52)
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
 Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
 Enter / R (exited)       Restart exited shell in-place; Kill closes session

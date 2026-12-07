@@ -94,7 +94,14 @@ func (a *App) key(e *tcell.EventKey) {
 	if a.mouseCaptureShortcut(e, name) {
 		return
 	}
+	if a.copyModeShortcut(e, name) {
+		return
+	}
 	if a.overlays.HandleKey(a, e, name) {
+		a.termPrefix = ""
+		return
+	}
+	if a.handleCopyModeKey(e, name) {
 		a.termPrefix = ""
 		return
 	}
@@ -1199,6 +1206,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	previous := a.lastButtons
 	press := buttons&tcell.Button1 != 0
 	fresh := press && a.lastButtons&tcell.Button1 == 0
+	rightClick := buttons&tcell.ButtonSecondary != 0 && previous&tcell.ButtonSecondary == 0
 	if fresh {
 		a.mouseClicks++
 		a.termPrefix = ""
@@ -1244,66 +1252,87 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.hoverPaneAction = ""
 	a.hoverDivider = nil
 	a.pluginCommandHover = ""
-	for _, act := range a.paneActions {
-		if act.contains(x, y) {
-			a.hoverPaneAction = strconv.Itoa(act.PaneID) + ":" + act.Action
-			a.hoverHint = act.Hint
-			if fresh {
-				a.drag = ""
-				a.executePaneAction(act.PaneID, act.Action)
-				return
+	a.copyHoverBox = copyBoxRef{}
+	activeCopyDrag := press && !fresh && a.isCopyDrag()
+	if !activeCopyDrag {
+		for _, act := range a.paneActions {
+			if act.contains(x, y) {
+				a.hoverPaneAction = strconv.Itoa(act.PaneID) + ":" + act.Action
+				a.hoverHint = act.Hint
+				if fresh {
+					a.drag = ""
+					a.executePaneAction(act.PaneID, act.Action)
+					return
+				}
+				break
 			}
-			break
 		}
-	}
-	for _, b := range a.buttons {
-		if b.contains(x, y) {
-			a.hoverCommand = b.Command
-			a.hoverHint = b.Hint
-			if fresh {
-				a.drag = ""
-				if !b.Disabled && a.buttonEnabled(b.Command) {
-					if b.PaneID != 0 {
-						if p := a.findPane(b.PaneID); p != nil {
-							if b.Command == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
-								a.setActivePane(p)
-								a.tabDrag = &tabDragState{
-									Kind:         dragTerminalTab,
-									TermTab:      p.ActiveTerm,
-									Label:        paneDisplayLabel(p, a.effectiveShell()),
-									SourcePaneID: p.ID,
-									StartX:       x,
-									StartY:       y,
-									CursorX:      x,
-									CursorY:      y,
-									Slot:         -1,
-									Group:        -1,
+		for _, b := range a.buttons {
+			if b.contains(x, y) {
+				a.hoverCommand = b.Command
+				a.hoverHint = b.Hint
+				if fresh {
+					a.drag = ""
+					if !b.Disabled && a.buttonEnabled(b.Command) {
+						if b.PaneID != 0 {
+							if p := a.findPane(b.PaneID); p != nil {
+								if b.Command == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
+									a.setActivePane(p)
+									a.tabDrag = &tabDragState{
+										Kind:         dragTerminalTab,
+										TermTab:      p.ActiveTerm,
+										Label:        paneDisplayLabel(p, a.effectiveShell()),
+										SourcePaneID: p.ID,
+										StartX:       x,
+										StartY:       y,
+										CursorX:      x,
+										CursorY:      y,
+										Slot:         -1,
+										Group:        -1,
+									}
+									return
 								}
-								return
-							}
-							if b.Command != "view.hidePanel" && b.Command != "view.problems" && b.Command != "view.showTerminal" {
-								a.setActivePane(p)
-							} else {
-								a.activePaneID = p.ID
+								if b.Command != "view.hidePanel" && b.Command != "view.problems" && b.Command != "view.showTerminal" {
+									a.setActivePane(p)
+								} else {
+									a.activePaneID = p.ID
+								}
 							}
 						}
+						a.pressedCommand = b.Command
+						a.pressedUntil = time.Now().Add(150 * time.Millisecond)
+						a.execute(b.Command)
 					}
-					a.pressedCommand = b.Command
-					a.pressedUntil = time.Now().Add(150 * time.Millisecond)
-					a.execute(b.Command)
+					return
 				}
-				return
+				break
 			}
-			break
 		}
 	}
 	if !press {
 		endedDrag := a.drag
+		endedTermTab := a.termSelectDrag.tab
 		a.drag = ""
 		a.dragDivider = nil
 		a.clearTerminalSelectDrag()
-		if endedDrag == "termSelect" && wheel == 0 {
-			return
+		switch endedDrag {
+		case "copyEditor":
+			a.finishCopyEditorDrag()
+			if wheel == 0 && !rightClick {
+				return
+			}
+		case "surfaceSelect":
+			a.finishSurfaceSelectDrag()
+			if wheel == 0 && !rightClick {
+				return
+			}
+		case "termSelect":
+			if a.copyMode {
+				a.finishCopyTerminalDrag(endedTermTab)
+			}
+			if wheel == 0 && !rightClick {
+				return
+			}
 		}
 	}
 	if press && a.drag != "" && !fresh {
@@ -1337,6 +1366,10 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.resizeGitLog(y)
 		case "termSelect":
 			a.dragTerminalSelection(x, y)
+		case "copyEditor":
+			a.dragCopyEditor(x, y)
+		case "surfaceSelect":
+			a.dragSurfaceSelection(x, y)
 		case "select":
 			p := a.findPane(a.dragPaneID)
 			if p == nil || p.Kind != paneEditor {
@@ -1362,6 +1395,17 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.hoverDivider = div.Node
 			a.hoverHint = "Drag divider to resize · Double-click to reset 50/50"
 		}
+	}
+	if !press && a.copyMode && a.hoverCommand == "" && a.hoverPaneAction == "" && a.hoverDivider == nil {
+		if ref, hint := a.copyBoxAt(x, y); ref.Kind != copyBoxNone {
+			a.copyHoverBox = ref
+			if a.hoverHint == "" {
+				a.hoverHint = hint
+			}
+		}
+	}
+	if a.copyMode && rightClick && a.handleCopyModeRightClick(x, y) {
+		return
 	}
 	if fresh {
 		if a.sidebar && x == a.sideRect.X+a.sideRect.W && y >= a.sideRect.Y && y < a.sideRect.Y+a.sideRect.H {
@@ -1576,6 +1620,13 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		if !fresh {
 			return
 		}
+		if a.copyMode {
+			// Only clicks strictly inside the code content box (excluding gutter & scrollbar) start selection.
+			if a.editorContentRect(p).contains(x, y) {
+				a.startCopyEditorSelect(p, e)
+			}
+			return
+		}
 		a.setActivePane(p)
 		a.completion = nil
 		pos := a.offsetAtPane(p, x, y)
@@ -1673,6 +1724,13 @@ func (a *App) panelPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel int
 			probs := a.problems()
 			if i >= 0 && i < len(probs) {
 				a.problemSelected = i
+			}
+			if a.copyMode {
+				x, _ := e.Position()
+				a.startSurfaceSelect(copyBoxProblems, p.ID, nil, nil, 0, x, y, e.Modifiers())
+				return
+			}
+			if i >= 0 && i < len(probs) {
 				probs[i].Action()
 			}
 		}
