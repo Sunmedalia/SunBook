@@ -18,6 +18,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -221,9 +222,22 @@ func TestMarkdownLivePreviewLayoutAndStaleResults(t *testing.T) {
 	}
 	a.togglePluginSplitMode()
 	a.draw()
+	// With sync scroll disabled, preview scroll must leave source untouched.
+	a.cfg.MarkdownPreviewSyncScroll = config.BoolPtr(false)
 	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyEnd, "", 0), "end")
 	if p.Top == 0 || a.view().Top != 0 {
-		t.Fatal("preview scroll changed source")
+		t.Fatal("preview scroll changed source when sync scroll disabled", p.Top, a.view().Top)
+	}
+	// Enabling sync scroll aligns preview and syncs bidirectional movement.
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyHome, "", 0), "home")
+	a.cfg.MarkdownPreviewSyncScroll = config.BoolPtr(true)
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyEnd, "", 0), "end")
+	if p.Top == 0 || a.view().Top == 0 {
+		t.Fatal("preview scroll did not sync source when sync scroll enabled", p.Top, a.view().Top)
+	}
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyHome, "", 0), "home")
+	if p.Top != 0 || a.view().Top != 0 {
+		t.Fatal("home in preview did not sync source back to top", p.Top, a.view().Top)
 	}
 	d.Buffer.Apply([]text.Edit{{Start: d.Buffer.Len(), End: d.Buffer.Len(), Text: "new text"}}, nil, nil)
 	changed := d.Buffer.String()
@@ -656,5 +670,400 @@ func TestAIExplanationAutomaticallySettlesOriginalSnapshot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMarkdownPreviewSyncScrollBidirectionalAndConfigurable(t *testing.T) {
+	a, mt := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a.cfg.FilePath = cfgPath
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&sb, "## Section %d\n\nParagraph %d with **Markdown** content and `inline_code_%d`.\n\n", i, i, i)
+		if i%5 == 0 {
+			fmt.Fprintf(&sb, "```go\nfunc section%d() int {\n\treturn %d\n}\n```\n\n", i, i)
+		}
+	}
+	source := sb.String()
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "guide.md")
+	d.Buffer = text.New(source)
+
+	// Scroll editor to mid-document BEFORE opening preview; opening must align right pane.
+	a.view().Top = 80
+	a.view().Set(d.Buffer.LineStart(80), false)
+	out := &pluginOutcome{
+		name: "Markdown Tools", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}},
+	}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	if p == nil || p.Top <= 0 {
+		t.Fatalf("opening preview on scrolled document did not align preview: p.Top=%d", p.Top)
+	}
+	initialPreviewTop := p.Top
+
+	// Verify Sync button is present and no buttons overlap across responsive sizes.
+	hasSyncBtn := false
+	for _, btn := range a.buttons {
+		if btn.Command == "plugins.previewSyncScroll" {
+			hasSyncBtn = true
+			break
+		}
+	}
+	if !hasSyncBtn {
+		t.Fatal("live Markdown preview header missing Sync toggle button")
+	}
+	assertButtonsValid(t, a, "markdown-sync-120x30")
+
+	// Left editor mouse wheel down syncs preview downward in the same direction.
+	a.mouse(tcell.NewEventMouse(p.SourceRect.X+2, p.SourceRect.Y+2, tcell.WheelDown, 0))
+	a.draw()
+	if p.Top <= initialPreviewTop {
+		t.Fatalf("left wheel down did not sync preview down: before=%d after=%d", initialPreviewTop, p.Top)
+	}
+	afterWheelDown := p.Top
+
+	// Left editor wheel up syncs preview upward.
+	a.mouse(tcell.NewEventMouse(p.SourceRect.X+2, p.SourceRect.Y+2, tcell.WheelUp, 0))
+	a.mouse(tcell.NewEventMouse(p.SourceRect.X+2, p.SourceRect.Y+2, tcell.WheelUp, 0))
+	a.draw()
+	if p.Top >= afterWheelDown {
+		t.Fatalf("left wheel up did not sync preview up: before=%d after=%d", afterWheelDown, p.Top)
+	}
+
+	// Right preview scroll (keyboard & wheel) syncs left editor Top without moving cursor.
+	headBefore := a.view().Head()
+	editorTopBefore := a.view().Top
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyPgDn, "", 0), "pagedown")
+	if a.view().Top <= editorTopBefore {
+		t.Fatalf("right pagedown did not sync left editor down: before=%d after=%d", editorTopBefore, a.view().Top)
+	}
+	if a.view().Head() != headBefore {
+		t.Fatalf("right scroll moved left editor cursor: before=%d after=%d", headBefore, a.view().Head())
+	}
+	afterRightPgDn := a.view().Top
+	rightTopAfterPgDn := p.Top
+
+	// Drawing must not bounce/revert right preview top after right-initiated scroll.
+	a.draw()
+	if p.Top != rightTopAfterPgDn {
+		t.Fatalf("draw reverted right preview scroll: want=%d got=%d", rightTopAfterPgDn, p.Top)
+	}
+
+	// Right mouse wheel up syncs left editor up.
+	a.pluginSplitMouse(p.Rect.X+2, p.Rect.Y+2, -6, false, 0)
+	if a.view().Top >= afterRightPgDn {
+		t.Fatalf("right wheel up did not sync left editor up: before=%d after=%d", afterRightPgDn, a.view().Top)
+	}
+
+	// Right scrollbar drag syncs left editor.
+	a.draw()
+	var previewBar contentScrollbar
+	foundPreviewBar := false
+	for _, bar := range a.scrollbars {
+		if bar.Kind == "pluginPreview" {
+			previewBar = bar
+			foundPreviewBar = true
+			break
+		}
+	}
+	if !foundPreviewBar {
+		t.Fatal("missing pluginPreview scrollbar")
+	}
+	a.moveScrollbar(previewBar, previewBar.Y+previewBar.H-1, 0)
+	if a.view().Top < d.Buffer.LineCount()-p.SourceRect.H-5 {
+		t.Fatalf("dragging preview scrollbar to bottom did not sync editor: v.Top=%d lines=%d", a.view().Top, d.Buffer.LineCount())
+	}
+
+	// Left scrollbar drag syncs preview back to top.
+	var editorBar contentScrollbar
+	foundEditorBar := false
+	for _, bar := range a.scrollbars {
+		if bar.Kind == "editor" {
+			editorBar = bar
+			foundEditorBar = true
+			break
+		}
+	}
+	if !foundEditorBar {
+		t.Fatal("missing editor scrollbar")
+	}
+	a.moveScrollbar(editorBar, editorBar.Y, 0)
+	if p.Top != 0 || a.view().Top != 0 {
+		t.Fatalf("dragging editor scrollbar to top did not sync preview: v.Top=%d p.Top=%d", a.view().Top, p.Top)
+	}
+
+	// Keyboard navigation on left (Ctrl+End / reveal) syncs preview to bottom.
+	a.focus = "editor"
+	a.key(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModCtrl))
+	if p.Top == 0 {
+		t.Fatalf("Ctrl+End in left editor did not sync preview down: v.Top=%d p.Top=%d", a.view().Top, p.Top)
+	}
+
+	// Switching Read -> Source keeps both sides aligned when sync is on.
+	curEditorTop := a.view().Top
+	a.togglePluginSplitMode()
+	if p.Reading || p.Top == 0 || p.Top > curEditorTop {
+		t.Fatalf("switching to source mode lost alignment: editorTop=%d p.Top=%d", curEditorTop, p.Top)
+	}
+	a.togglePluginSplitMode()
+	renderLivePreview(t, a)
+	if !p.Reading || p.Top == 0 {
+		t.Fatalf("switching back to reading mode lost alignment: p.Top=%d", p.Top)
+	}
+
+	// Pressing 's' in preview disables sync scroll and persists to config.json.
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyRune, "s", 0), "s")
+	if a.markdownPreviewSyncScrollEnabled() {
+		t.Fatal("'s' key did not disable sync scroll")
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil || loaded.MarkdownPreviewSyncScrollEnabled() {
+		t.Fatalf("sync scroll off was not persisted: enabled=%v err=%v", loaded.MarkdownPreviewSyncScrollEnabled(), err)
+	}
+	editorTopWhileOff := a.view().Top
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyHome, "", 0), "home")
+	if p.Top != 0 || a.view().Top != editorTopWhileOff {
+		t.Fatalf("preview scroll affected source while sync disabled: p.Top=%d v.Top=%d want=%d", p.Top, a.view().Top, editorTopWhileOff)
+	}
+
+	// Re-enabling sync scroll immediately re-aligns preview to editor and persists true.
+	a.execute("plugins.previewSyncScroll")
+	if !a.markdownPreviewSyncScrollEnabled() || p.Top == 0 {
+		t.Fatalf("re-enabling sync scroll did not re-align preview: enabled=%v p.Top=%d", a.markdownPreviewSyncScrollEnabled(), p.Top)
+	}
+	loaded, err = config.Load(cfgPath)
+	if err != nil || !loaded.MarkdownPreviewSyncScrollEnabled() {
+		t.Fatalf("sync scroll on was not persisted: enabled=%v err=%v", loaded.MarkdownPreviewSyncScrollEnabled(), err)
+	}
+
+	// Static explanation split panel must NEVER show Sync button or sync scroll.
+	a.view().Top = 0
+	staticOut := &pluginOutcome{
+		name: "AI Explain", path: d.Path, doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Title: "AI Explanation", Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: strings.Repeat("Static paragraph.\n\n", 40)}},
+	}
+	a.openPluginSplit(staticOut)
+	a.draw()
+	waitPluginUI(t, a, func() bool { a.draw(); return !a.pluginPreview().Rendering })
+	for _, btn := range a.buttons {
+		if btn.Command == "plugins.previewSyncScroll" {
+			t.Fatal("static explanation panel must not display Sync scroll button")
+		}
+	}
+	a.focus = "markdown"
+	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyEnd, "", 0), "end")
+	if a.view().Top != 0 {
+		t.Fatalf("static panel scroll unexpectedly moved editor: v.Top=%d", a.view().Top)
+	}
+}
+
+func TestMarkdownRendererEnhancedTypographyCodeHighlightAndCJKWrapping(t *testing.T) {
+	source := strings.Join([]string{
+		"# 一级标题 H1",
+		"",
+		"## 二级标题 H2",
+		"",
+		"### 三级标题 H3",
+		"",
+		"#### 四级标题 H4",
+		"",
+		"> [!NOTE]",
+		"> 这是一段重要提示，用来验证 GitHub Callout 与折行时竖条是否保留。",
+		"",
+		"> 普通引用段落，包含较长内容以触发自动换行，确保第二行仍然保留左侧引用竖线。",
+		"",
+		"- 一级列表项，包含足够长的中英文混排说明文字 Hello 这是紧随其后的中文段落，验证不会提前断行。",
+		"  - 二级嵌套列表项",
+		"    - 三级嵌套列表项",
+		"",
+		"- [x] 已完成任务，且折行后对齐任务文本开头",
+		"- [ ] 待办任务项",
+		"",
+		"```go",
+		"package main",
+		"func greet(name string) string { return \"hi \" + name }",
+		"```",
+		"",
+		"```sql",
+		"SELECT id, name FROM users WHERE active = 1;",
+		"```",
+		"",
+		"| 列名 | 说明 |",
+		"| :--- | ---: |",
+		"| Alpha | 第一行说明 |",
+		"| Beta | 第二行说明 |",
+		"",
+		"---",
+	}, "\n") + "\n"
+
+	preset, _ := config.FindTheme("sunbook")
+	resolved := resolveThemeStyle(preset.Theme, terminal.DefaultColors{})
+	opts := markdownRenderOptions{
+		Base:            resolved.base,
+		Colors:          resolved.colors,
+		Accent:          resolved.accent.GetForeground(),
+		Syntax:          resolved.syntax,
+		Font:            config.DefaultFontDisplay().Style,
+		TerminalPalette: false,
+		HighlightCode:   true,
+	}
+
+	doc := renderMarkdownDocument(source, 44, opts)
+	var plainLines []string
+	var allRoles markdownRole
+	hasStyledGoCode := false
+	hasStyledSQLCode := false
+	hasTableHeaderRow := false
+	hasTableAltRow := false
+	hasCodeBlockRow := false
+	for i, line := range doc.Lines {
+		var sb strings.Builder
+		for _, run := range line {
+			sb.WriteString(run.Text)
+			allRoles |= run.Role
+			if run.Style != nil && run.Role&mdCodeBlock != 0 {
+				if strings.Contains(run.Text, "package") || strings.Contains(run.Text, "func") {
+					hasStyledGoCode = true
+				}
+				if strings.Contains(run.Text, "SELECT") || strings.Contains(run.Text, "FROM") {
+					hasStyledSQLCode = true
+				}
+			}
+		}
+		textLine := sb.String()
+		if text.Width(textLine, 4) > 44 {
+			t.Fatalf("rendered line %d exceeds width 44 (%d): %q", i, text.Width(textLine, 4), textLine)
+		}
+		plainLines = append(plainLines, textLine)
+		if i < len(doc.LineRoles) {
+			if doc.LineRoles[i]&mdTableHeader != 0 {
+				hasTableHeaderRow = true
+			}
+			if doc.LineRoles[i]&mdTableAltRow != 0 {
+				hasTableAltRow = true
+			}
+			if doc.LineRoles[i]&mdCodeBlock != 0 {
+				hasCodeBlockRow = true
+			}
+		}
+	}
+	joined := strings.Join(plainLines, "\n")
+
+	// Heading hierarchy roles and full-width H1 heavy / H2 light rules.
+	for _, wantRole := range []markdownRole{mdH1, mdH2, mdH3, mdH4, mdCalloutNote, mdQuoteBar, mdListMarker, mdTaskChecked, mdTaskUnchecked, mdCodeBorder, mdCodeLang, mdTableHeader, mdTableBorder, mdRule} {
+		if allRoles&wantRole == 0 {
+			t.Fatalf("missing expected semantic role %d in rendered markdown:\n%s", wantRole, joined)
+		}
+	}
+	if !strings.Contains(joined, strings.Repeat("━", 44)) {
+		t.Fatalf("H1 underline did not span full width:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ℹ Note") {
+		t.Fatalf("GitHub [!NOTE] callout header missing:\n%s", joined)
+	}
+
+	// Code blocks: framed card + Tree-sitter (Go) & Chroma (SQL) syntax highlighting.
+	if !strings.Contains(joined, "╭─ go ") || !strings.Contains(joined, "╰───") {
+		t.Fatalf("code block border frame missing:\n%s", joined)
+	}
+	if !hasCodeBlockRow || !hasStyledGoCode || !hasStyledSQLCode {
+		t.Fatalf("syntax highlighting missing: codeRow=%v go=%v sql=%v", hasCodeBlockRow, hasStyledGoCode, hasStyledSQLCode)
+	}
+
+	// Nested bullets and deduplicated task checkboxes (never "• ☑" or "• ☐").
+	if strings.Contains(joined, "• ☑") || strings.Contains(joined, "• ☐") {
+		t.Fatalf("task checkbox rendered with redundant bullet:\n%s", joined)
+	}
+	for _, want := range []string{"• ", "◦ ", "▪ ", "☑ 已完成任务", "☐ 待办任务项"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected list/task marker %q:\n%s", want, joined)
+		}
+	}
+
+	// Table header & column-aligned ─┼─ divider.
+	if !hasTableHeaderRow || !hasTableAltRow || !strings.Contains(joined, "─┼─") {
+		t.Fatalf("table header/alt/divider missing: header=%v alt=%v\n%s", hasTableHeaderRow, hasTableAltRow, joined)
+	}
+
+	// Blockquote wrapped continuation lines must retain the left bar "▎ ".
+	quoteLines := 0
+	for _, line := range plainLines {
+		if strings.Contains(line, "普通引用") || strings.Contains(line, "第二行仍然") {
+			quoteLines++
+			if !strings.HasPrefix(line, "▎ ") {
+				t.Fatalf("wrapped blockquote line lost left bar: %q", line)
+			}
+		}
+	}
+	if quoteLines < 2 {
+		t.Fatalf("expected blockquote to wrap across >=2 lines, got %d:\n%s", quoteLines, joined)
+	}
+
+	// CJK kinsoku: wrapped lines should not start with a stray Chinese comma/period.
+	for _, line := range plainLines {
+		trimmed := strings.TrimLeft(line, " ▎│")
+		if strings.HasPrefix(trimmed, "，") || strings.HasPrefix(trimmed, "。") {
+			t.Fatalf("CJK kinsoku violation (punctuation at line start): %q", line)
+		}
+	}
+
+	// Anchors must be strictly monotonic in SourceLine and non-decreasing in RenderLine.
+	if len(doc.Anchors) < 5 {
+		t.Fatalf("expected multiple AST anchors, got %d", len(doc.Anchors))
+	}
+	for i := 1; i < len(doc.Anchors); i++ {
+		if doc.Anchors[i].SourceLine <= doc.Anchors[i-1].SourceLine || doc.Anchors[i].RenderLine < doc.Anchors[i-1].RenderLine {
+			t.Fatalf("non-monotonic anchors at %d: %+v -> %+v", i, doc.Anchors[i-1], doc.Anchors[i])
+		}
+	}
+
+	// Extreme narrow width=1 must never exceed width or panic even with code/callouts/tables.
+	for _, w := range []int{1, 4, 8} {
+		narrow := renderMarkdownDocument(source, w, opts)
+		for i, line := range narrow.Lines {
+			var sb strings.Builder
+			for _, run := range line {
+				sb.WriteString(run.Text)
+			}
+			if text.Width(sb.String(), 4) > w {
+				t.Fatalf("narrow width %d exceeded on line %d: %q", w, i, sb.String())
+			}
+		}
+	}
+
+	// Theme switch must trigger re-render in split preview and terminal-default stays background-free.
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 110, Y: 30})
+	a.screen.Sync()
+	d := a.view().Doc
+	d.Buffer = text.New(source)
+	out := &pluginOutcome{name: "Markdown Tools", path: "demo.md", doc: d, buffer: d.Buffer, version: d.Buffer.Version,
+		result: plugin.Result{Preview: &plugin.Preview{Kind: "markdown", Text: source}}}
+	a.openPluginSplit(out)
+	renderLivePreview(t, a)
+	p := a.pluginPreview()
+	seqBefore := p.RenderThemeSeq
+	termPreset, _ := config.FindTheme("terminal-default")
+	a.applyTheme(termPreset.Theme)
+	a.draw()
+	waitPluginUI(t, a, func() bool { a.draw(); return !p.Rendering && p.RenderThemeSeq == a.themeSeq })
+	if p.RenderThemeSeq == seqBefore {
+		t.Fatal("switching theme did not trigger Markdown preview re-render")
+	}
+	for y := p.Rect.Y; y < p.Rect.Y+p.Rect.H; y++ {
+		for x := p.Rect.X; x < p.Rect.X+p.Rect.W; x++ {
+			_, st, _ := a.screen.Get(x, y)
+			if st.GetBackground() != tcell.ColorDefault {
+				t.Fatalf("terminal-default leaked background color at (%d,%d): %v", x, y, st.GetBackground())
+			}
+		}
 	}
 }

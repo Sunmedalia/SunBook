@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/config"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
@@ -21,11 +22,16 @@ type pluginSplitPreview struct {
 	HostRect                   rect
 	SourceRect                 rect
 	RenderWidth, RenderVersion int
+	RenderThemeSeq             int
 	RenderBuffer               *text.Buffer
 	Rendered                   []markdownLine
+	RenderedRoles              []markdownRole
+	Anchors                    []markdownAnchor
 	Rendering                  bool
 	Due                        time.Time
 	ApplyWhenReady             bool
+	SyncPending                string
+	LastCursorRow              int
 }
 
 func pluginEditedText(source string, edits []text.Edit) string {
@@ -43,7 +49,7 @@ func pluginEditedText(source string, edits []text.Edit) string {
 func (a *App) openPluginSplit(out *pluginOutcome) {
 	p := a.markdownPreview
 	if p == nil || p.Outcome.doc != out.doc {
-		p = &pluginSplitPreview{Reading: true, RenderWidth: -1}
+		p = &pluginSplitPreview{Reading: true, RenderWidth: -1, RenderThemeSeq: -1, LastCursorRow: -1}
 		a.markdownPreview = p
 	}
 	p.Outcome = out
@@ -52,6 +58,19 @@ func (a *App) openPluginSplit(out *pluginOutcome) {
 		p.StaticBuffer = text.New(out.result.Preview.Text)
 		p.RenderWidth = -1
 		p.Top, p.Left = 0, 0
+		p.SyncPending = ""
+	} else if a.markdownPreviewSyncScrollEnabled() {
+		if v := a.view(); v != nil && v.Doc == out.doc && v.Doc.Buffer != nil {
+			p.LastCursorRow, _ = v.Doc.Buffer.Position(v.Head())
+		}
+		if p.Reading {
+			p.SyncPending = "toPreview"
+			if len(p.Rendered) > 0 && p.RenderBuffer == out.doc.Buffer && p.RenderVersion == out.doc.Buffer.Version {
+				a.syncMarkdownPreviewFromEditor(p, false)
+			}
+		} else {
+			a.syncMarkdownPreviewFromEditor(p, false)
+		}
 	}
 	a.keepDocument(out.doc)
 	a.focus = "editor"
@@ -253,7 +272,176 @@ func (a *App) togglePluginSplitMode() {
 	if p := a.pluginPreview(); p != nil {
 		p.Reading = !p.Reading
 		p.Top, p.Left = 0, 0
+		if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
+			if p.Reading {
+				p.SyncPending = "toPreview"
+				a.syncMarkdownPreviewFromEditor(p, false)
+			} else {
+				a.syncMarkdownPreviewFromEditor(p, false)
+			}
+		}
 	}
+}
+
+func (a *App) markdownPreviewSyncScrollEnabled() bool {
+	return a.cfg.MarkdownPreviewSyncScrollEnabled()
+}
+
+func (a *App) toggleMarkdownPreviewSyncScroll() {
+	next := !a.markdownPreviewSyncScrollEnabled()
+	a.cfg.MarkdownPreviewSyncScroll = config.BoolPtr(next)
+	a.invalidate()
+	state := "on"
+	if !next {
+		state = "off"
+		if p := a.pluginPreview(); p != nil {
+			p.SyncPending = ""
+		}
+	} else if p := a.pluginPreview(); p != nil && p.StaticBuffer == nil {
+		a.syncMarkdownPreviewFromEditor(p, false)
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveMarkdownPreviewSyncScroll(a.cfg.FilePath, next); err != nil {
+			a.notify("Markdown preview sync scroll " + state + " (could not save: " + err.Error() + ")")
+			return
+		}
+	}
+	a.notify("Markdown preview sync scroll: " + state)
+}
+
+func (a *App) syncMarkdownPreviewFromEditor(p *pluginSplitPreview, followCursor bool) {
+	if p == nil || p.StaticBuffer != nil || !a.markdownPreviewSyncScrollEnabled() {
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || p.Outcome == nil || p.Outcome.doc != v.Doc {
+		return
+	}
+	b := v.Doc.Buffer
+	lineCount := b.LineCount()
+	viewH := max(1, p.Rect.H)
+	if !p.Reading {
+		maxTop := max(0, lineCount-viewH)
+		p.Top = max(0, min(v.Top, maxTop))
+		if a.cfg.WordWrap != "on" {
+			p.Left = max(0, v.Left)
+		} else {
+			p.Left = 0
+		}
+		p.SyncPending = ""
+		return
+	}
+	if p.Rendering || p.RenderBuffer != b || p.RenderVersion != b.Version || len(p.Rendered) == 0 {
+		p.SyncPending = "toPreview"
+		return
+	}
+	maxTop := max(0, len(p.Rendered)-viewH)
+	var target int
+	if v.Top <= 0 && v.TopSubRow == 0 {
+		target = 0
+	} else if lineCount > 1 && v.Top >= lineCount-1 {
+		target = maxTop
+	} else {
+		srcPos := float64(v.Top)
+		if a.cfg.WordWrap == "on" && v.TopSubRow > 0 {
+			srcPos += min(0.95, float64(v.TopSubRow)*0.25)
+		}
+		target = mapSourceLineToRender(p.Anchors, srcPos)
+	}
+	if followCursor {
+		cursorRow, _ := b.Position(v.Head())
+		p.LastCursorRow = cursorRow
+		cursorRender := mapSourceLineToRender(p.Anchors, float64(cursorRow))
+		if cursorRender < target {
+			target = cursorRender
+		} else if cursorRender >= target+viewH {
+			target = cursorRender - viewH + 1
+		}
+	}
+	p.Top = max(0, min(target, maxTop))
+	p.SyncPending = ""
+}
+
+func (a *App) syncMarkdownPreviewCursor(p *pluginSplitPreview) {
+	if p == nil || p.StaticBuffer != nil || !a.markdownPreviewSyncScrollEnabled() {
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || p.Outcome == nil || p.Outcome.doc != v.Doc {
+		return
+	}
+	b := v.Doc.Buffer
+	cursorRow, _ := b.Position(v.Head())
+	if cursorRow == p.LastCursorRow {
+		return
+	}
+	p.LastCursorRow = cursorRow
+	viewH := max(1, p.Rect.H)
+	if !p.Reading {
+		maxTop := max(0, b.LineCount()-viewH)
+		if cursorRow < p.Top {
+			p.Top = max(0, min(cursorRow, maxTop))
+		} else if cursorRow >= p.Top+viewH {
+			p.Top = max(0, min(cursorRow-viewH+1, maxTop))
+		}
+		return
+	}
+	if p.Rendering || p.RenderBuffer != b || p.RenderVersion != b.Version || len(p.Rendered) == 0 {
+		return
+	}
+	maxTop := max(0, len(p.Rendered)-viewH)
+	cursorRender := mapSourceLineToRender(p.Anchors, float64(cursorRow))
+	if cursorRender < p.Top {
+		p.Top = max(0, min(cursorRender, maxTop))
+	} else if cursorRender >= p.Top+viewH {
+		p.Top = max(0, min(cursorRender-viewH+1, maxTop))
+	}
+}
+
+func (a *App) syncEditorFromMarkdownPreview(p *pluginSplitPreview) {
+	if p == nil || p.StaticBuffer != nil || !a.markdownPreviewSyncScrollEnabled() {
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || p.Outcome == nil || p.Outcome.doc != v.Doc {
+		return
+	}
+	b := v.Doc.Buffer
+	lineCount := b.LineCount()
+	if lineCount <= 0 {
+		return
+	}
+	p.SyncPending = ""
+	if !p.Reading {
+		v.Folds.Sync(b)
+		target := max(0, min(p.Top, lineCount-1))
+		v.Top = v.Folds.NextVisibleLine(target, lineCount)
+		v.TopSubRow = 0
+		if a.cfg.WordWrap != "on" {
+			v.Left = max(0, p.Left)
+		}
+		return
+	}
+	if len(p.Rendered) == 0 {
+		return
+	}
+	viewH := max(1, p.Rect.H)
+	maxRenderTop := max(0, len(p.Rendered)-viewH)
+	var target int
+	if p.Top <= 0 {
+		target = 0
+	} else if maxRenderTop > 0 && p.Top >= maxRenderTop {
+		mapped := mapRenderLineToSource(p.Anchors, p.Top)
+		srcH := max(1, p.SourceRect.H)
+		bottomTop := max(0, lineCount-srcH)
+		target = max(mapped, bottomTop)
+	} else {
+		target = mapRenderLineToSource(p.Anchors, p.Top)
+	}
+	v.Folds.Sync(b)
+	target = max(0, min(target, lineCount-1))
+	v.Top = v.Folds.NextVisibleLine(target, lineCount)
+	v.TopSubRow = 0
 }
 
 func (a *App) copyPluginSplit() {
@@ -300,29 +488,50 @@ func (p *pluginSplitPreview) contentBuffer() *text.Buffer {
 
 func (a *App) prepareMarkdownLayout(p *pluginSplitPreview, width int) {
 	b := p.contentBuffer()
-	if p.Rendering || (p.RenderWidth == width && p.RenderBuffer == b && p.RenderVersion == b.Version) {
+	if p.Rendering || (p.RenderWidth == width && p.RenderBuffer == b && p.RenderVersion == b.Version && p.RenderThemeSeq == a.themeSeq) {
 		return
 	}
 	if !p.Due.IsZero() && time.Now().Before(p.Due) {
 		return
 	}
 	p.Due = zeroTime
-	p.RenderWidth, p.RenderBuffer, p.RenderVersion = width, b, b.Version
+	p.RenderWidth, p.RenderBuffer, p.RenderVersion, p.RenderThemeSeq = width, b, b.Version, a.themeSeq
 	if b.Len() > 1<<20 {
 		p.Rendered = []markdownLine{{{Text: "Preview limit: 1 MiB", Role: mdMuted}}}
+		p.RenderedRoles = []markdownRole{0}
+		p.Anchors = nil
 		return
 	}
-	version, source := b.Version, b.String()
+	version, source, themeSeq := b.Version, b.String(), a.themeSeq
+	opts := markdownRenderOptions{
+		Base:            a.base,
+		Colors:          a.colors,
+		Accent:          a.accent.GetForeground(),
+		Syntax:          a.themeSyntax,
+		Font:            a.fontDisplay(),
+		TerminalPalette: a.usesTerminalPalette(),
+		HighlightCode:   true,
+	}
 	p.Rendering = true
 	go func() {
-		lines := markdownLines(source, width)
+		doc := renderMarkdownDocument(source, width, opts)
 		a.post(func() {
 			if a.markdownPreview != p {
 				return
 			}
 			p.Rendering = false
-			if p.contentBuffer() == b && b.Version == version {
-				p.Rendered = lines
+			if p.contentBuffer() == b && b.Version == version && a.themeSeq == themeSeq {
+				p.Rendered = doc.Lines
+				p.RenderedRoles = doc.LineRoles
+				p.Anchors = doc.Anchors
+				if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
+					if p.SyncPending == "toPreview" {
+						a.syncMarkdownPreviewFromEditor(p, a.focus == "editor")
+					} else if a.focus == "editor" {
+						a.syncMarkdownPreviewFromEditor(p, true)
+					}
+				}
+				a.invalidate()
 			} else {
 				p.RenderWidth = -1
 			}
@@ -367,6 +576,12 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 	if p.Reading {
 		label = "Live preview"
 		badge, badgeColor = "LIVE", a.colors.success
+	}
+	if p.StaticBuffer == nil && a.markdownPreviewSyncScrollEnabled() {
+		syncBadge := badge + " · SYNC"
+		if r.W >= text.Width(label, 4)+text.Width(" "+syncBadge+" ", 4)+4 {
+			badge = syncBadge
+		}
 	}
 	if p.StaticBuffer != nil {
 		label = p.Outcome.result.Title
@@ -419,7 +634,8 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 		closeLabel = a.actionLabel("plugins.previewClose", "Close", false)
 	}
 	closeW := text.Width(closeLabel, 4) + 2
-	compactCopy := r.W < 40 || (hasConfig && r.W < 50)
+	compactCopy := r.W < 44 || (hasConfig && r.W < 54)
+	compactSync := r.W < 46
 	compactConfig := r.W < 50
 	type splitAction struct {
 		label, plain, id, hint string
@@ -427,9 +643,21 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 	}
 	actions := []splitAction{
 		{a.actionLabel("plugins.previewApply", applyLabel, false), applyLabel, "plugins.previewApply", applyHint, false, false},
-		{a.actionLabel("plugins.previewToggle", toggleLabel, false), toggleLabel, "plugins.previewToggle", "Toggle preview Markdown source and reading view (v)", !p.Reading, false},
-		{a.actionLabel("plugins.previewCopy", "Copy", compactCopy), "Copy", "plugins.previewCopy", "Copy preview text to clipboard (c)", false, compactCopy},
 	}
+	if p.StaticBuffer == nil {
+		syncOn := a.markdownPreviewSyncScrollEnabled()
+		syncHint := "Sync scroll between source and preview · Off (s)"
+		if syncOn {
+			syncHint = "Sync scroll between source and preview · On (s)"
+		}
+		actions = append(actions, splitAction{
+			a.actionLabel("plugins.previewSyncScroll", "Sync", compactSync), "Sync", "plugins.previewSyncScroll", syncHint, syncOn, compactSync,
+		})
+	}
+	actions = append(actions,
+		splitAction{a.actionLabel("plugins.previewToggle", toggleLabel, false), toggleLabel, "plugins.previewToggle", "Toggle preview Markdown source and reading view (v)", !p.Reading, false},
+		splitAction{a.actionLabel("plugins.previewCopy", "Copy", compactCopy), "Copy", "plugins.previewCopy", "Copy preview text to clipboard (c)", false, compactCopy},
+	)
 	if hasConfig {
 		actions = append(actions, splitAction{
 			a.actionLabel("plugins.previewConfigure", "Config", compactConfig), "Config", "plugins.previewConfigure", "Configure plugin settings (g)", false, compactConfig,
@@ -462,6 +690,12 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 	}
 	total := a.pluginSplitTotal()
 	p.Top = max(0, min(p.Top, max(0, total-r.H)))
+	accentFg := a.accent.GetForeground()
+	termPalette := a.usesTerminalPalette()
+	contentW := max(0, r.W-1)
+	if total > r.H {
+		contentW = max(0, r.W-2)
+	}
 	for y, index := r.Y, p.Top; y < r.Y+r.H && index < total; y, index = y+1, index+1 {
 		if !p.Reading {
 			b := p.contentBuffer()
@@ -470,10 +704,32 @@ func (a *App) drawPluginSplitForPane(ed *pane) {
 			a.drawComparisonLine(r.X+gutter, y, r.W-gutter-1, b.Line(index), b.LineStart(index), p.Left, nil, a.base)
 			continue
 		}
+		var rowRole markdownRole
+		if index < len(p.RenderedRoles) {
+			rowRole = p.RenderedRoles[index]
+		}
+		rowBgStyle := a.base
+		if !termPalette && contentW > 0 {
+			switch {
+			case rowRole&(mdCodeBlock|mdCodeBorder) != 0:
+				rowBgStyle = a.base.Background(a.colors.inset)
+				a.fill(rect{r.X + 1, y, contentW, 1}, rowBgStyle)
+			case rowRole&mdTableHeader != 0:
+				rowBgStyle = a.base.Background(mix(a.base.GetBackground(), accentFg, 10))
+				a.fill(rect{r.X + 1, y, contentW, 1}, rowBgStyle)
+			case rowRole&mdTableAltRow != 0:
+				rowBgStyle = a.base.Background(a.colors.line)
+				a.fill(rect{r.X + 1, y, contentW, 1}, rowBgStyle)
+			}
+		}
 		x := r.X + 1
-		accentFg := a.accent.GetForeground()
 		for _, run := range p.Rendered[index] {
-			style := styleMarkdownRun(a.base, run.Role, a.colors.muted, accentFg, a.colors.inset, font)
+			var style tcell.Style
+			if run.Style != nil {
+				style = *run.Style
+			} else {
+				style = styleMarkdownRunWithPalette(rowBgStyle, run.Role, a.colors, accentFg, font, termPalette)
+			}
 			a.put(x, y, max(0, r.X+r.W-1-x), run.Text, style)
 			x += text.Width(run.Text, 4)
 		}
@@ -499,9 +755,15 @@ func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {
 		return
 	}
 	height := max(1, p.Rect.H)
+	oldTop, oldLeft := p.Top, p.Left
+	scrolled := false
 	switch name {
 	case "a", "ctrl+enter":
 		a.applyPluginSplit()
+	case "s":
+		if p.StaticBuffer == nil {
+			a.toggleMarkdownPreviewSyncScroll()
+		}
 	case "v":
 		a.togglePluginSplitMode()
 	case "c":
@@ -512,28 +774,39 @@ func (a *App) pluginSplitKey(e *tcell.EventKey, name string) {
 		a.closePluginSplit()
 	case "up":
 		p.Top = max(0, p.Top-1)
+		scrolled = true
 	case "down":
 		p.Top = min(max(0, a.pluginSplitTotal()-height), p.Top+1)
+		scrolled = true
 	case "pageup":
 		p.Top = max(0, p.Top-height+1)
+		scrolled = true
 	case "pagedown":
 		p.Top = min(max(0, a.pluginSplitTotal()-height), p.Top+height-1)
+		scrolled = true
 	case "home":
 		p.Top, p.Left = 0, 0
+		scrolled = true
 	case "end":
 		p.Top = max(0, a.pluginSplitTotal()-height)
+		scrolled = true
 	case "tab", "shift+tab":
 		a.focus = "editor"
 	case "left":
 		p.Left = max(0, p.Left-8)
+		scrolled = true
 	case "right":
 		if !p.Reading {
 			p.Left += 8
+			scrolled = true
 		}
 	default:
 		if id := a.bindings[name]; id != "" {
 			a.execute(id)
 		}
+	}
+	if scrolled && p == a.pluginPreview() && (p.Top != oldTop || p.Left != oldLeft) {
+		a.syncEditorFromMarkdownPreview(p)
 	}
 }
 
@@ -551,10 +824,14 @@ func (a *App) pluginSplitMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) b
 		a.focus = "markdown"
 	}
 	if wheel != 0 {
+		oldTop, oldLeft := p.Top, p.Left
 		if mod&tcell.ModShift != 0 && !p.Reading {
 			p.Left = max(0, p.Left+wheel*4)
 		} else {
 			p.Top = max(0, min(max(0, a.pluginSplitTotal()-max(1, r.H)), p.Top+wheel))
+		}
+		if p.Top != oldTop || p.Left != oldLeft {
+			a.syncEditorFromMarkdownPreview(p)
 		}
 	}
 	return true
