@@ -2098,3 +2098,164 @@ func BenchmarkSurfaceWordDrag512KiBLine(b *testing.B) {
 		b.Fatalf("unexpected final word drag selection: %+v", a.copySel)
 	}
 }
+
+func TestCopyModeEditorEdgeScrollUsesNewViewportRows(t *testing.T) {
+	t.Run("PlainText", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.WordWrap = "off"
+		var sb strings.Builder
+		for i := 0; i < 60; i++ {
+			fmt.Fprintf(&sb, "row_%02d\n", i)
+		}
+		a.view().Doc.Buffer = text.New(sb.String())
+		a.view().Set(0, false)
+		a.draw()
+		a.key(altM())
+
+		p := a.activeEditorPane()
+		cr := a.editorContentRect(p)
+		if len(p.EditorRows) < 3 {
+			t.Fatalf("expected at least 3 visible editor rows, got %d", len(p.EditorRows))
+		}
+		lastVisible := p.EditorRows[len(p.EditorRows)-1].LogicalRow
+		startRow := lastVisible - 1
+
+		// Start drag near bottom, move past bottom edge to scroll by 1 row, and release in place.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(cr.X, cr.Y+cr.H-2, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+10, cr.Y+cr.H, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+10, cr.Y+cr.H, tcell.ButtonNone, tcell.ModNone))
+
+		want := fmt.Sprintf("row_%02d\nrow_%02d\nrow_%02d", startRow, lastVisible, lastVisible+1)
+		waitClipboard(t, a, want)
+
+		// Also verify upward edge-scroll past top border uses newly revealed top row.
+		v := p.activeView()
+		v.Top, v.TopSubRow = 5, 0
+		a.draw()
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(cr.X+6, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X, cr.Y-1, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X, cr.Y-1, tcell.ButtonNone, tcell.ModNone))
+		waitClipboard(t, a, "row_04\nrow_05")
+	})
+
+	t.Run("SoftWordWrap", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.WordWrap = "on"
+		a.draw()
+		p := a.activeEditorPane()
+		cr := a.editorContentRect(p)
+		if cr.W < 12 || cr.H < 4 {
+			t.Fatalf("editor content rect too small for wrap test: %+v", cr)
+		}
+
+		// Build lines that each wrap across exactly 2 display sub-rows with distinct tail markers.
+		pad := strings.Repeat("x", cr.W-6)
+		var sb strings.Builder
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&sb, "L%02d_%s_TAIL%02d\n", i, pad, i)
+		}
+		a.view().Doc.Buffer = text.New(sb.String())
+		a.view().Set(0, false)
+		a.view().Top, a.view().TopSubRow = 0, 0
+		a.draw()
+		a.key(altM())
+		cr = a.editorContentRect(p)
+
+		if len(p.EditorRows) < 3 {
+			t.Fatalf("expected >= 3 wrapped display rows, got %d", len(p.EditorRows))
+		}
+		beforeBottom := p.EditorRows[len(p.EditorRows)-1]
+
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(cr.X, cr.Y+cr.H-2, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+cr.W, cr.Y+cr.H, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+cr.W, cr.Y+cr.H, tcell.ButtonNone, tcell.ModNone))
+
+		afterBottom := p.EditorRows[len(p.EditorRows)-1]
+		if afterBottom.LogicalRow == beforeBottom.LogicalRow && afterBottom.SubRow == beforeBottom.SubRow {
+			t.Fatalf("expected wrapped viewport bottom row to advance after edge scroll: before=%+v after=%+v", beforeBottom, afterBottom)
+		}
+		// The clipboard must contain text from the newly revealed bottom display row.
+		b := a.view().Doc.Buffer
+		revealedText := b.Line(afterBottom.LogicalRow)[afterBottom.StartByte:afterBottom.EndByte]
+		if revealedText == "" {
+			t.Fatalf("unexpected empty revealed wrapped segment: %+v", afterBottom)
+		}
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && strings.Contains(a.message, "Copied") })
+		if !strings.HasSuffix(a.clipboard.Text, revealedText) {
+			t.Fatalf("wrapped edge-scroll copy = %q, want suffix %q (newly revealed row %+v)", a.clipboard.Text, revealedText, afterBottom)
+		}
+	})
+}
+
+func TestCopyModeTerminalBidirectionalWordDragPreservesAnchorWord(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+
+	tab := a.terminalActive
+	_ = attachRecordingBackend(t, a, tab)
+	a.feedTerminalTab(tab, []byte("\x1b[2J\x1b[Halpha beta gamma delta\r\nsecond_line_word\r\n"))
+	a.draw()
+	a.key(altM())
+	cr := a.terminalContentRect(a.activePanelPane())
+
+	startWordDrag := func(x, y int) {
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+	}
+
+	// 1. Double-click "gamma" (cols 11..15) and drag LEFT onto "beta" (cols 6..9):
+	// must keep all of "gamma" and copy "beta gamma" (not "beta g").
+	startWordDrag(cr.X+12, cr.Y)
+	if got := extractTerminalSelection(tab); got != "gamma" {
+		t.Fatalf("double-click selection = %q, want %q", got, "gamma")
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+7, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+7, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitClipboard(t, a, "beta gamma")
+
+	// 2. Direction reversals during a single word drag:
+	// gamma -> left to alpha -> right back to gamma -> right to delta -> left back to beta.
+	startWordDrag(cr.X+12, cr.Y)
+	a.mouse(tcell.NewEventMouse(cr.X+2, cr.Y, tcell.Button1, tcell.ModNone))
+	if got := extractTerminalSelection(tab); got != "alpha beta gamma" {
+		t.Fatalf("drag left to alpha = %q, want %q", got, "alpha beta gamma")
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+12, cr.Y, tcell.Button1, tcell.ModNone))
+	if got := extractTerminalSelection(tab); got != "gamma" {
+		t.Fatalf("reverse back to gamma = %q, want %q", got, "gamma")
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+18, cr.Y, tcell.Button1, tcell.ModNone))
+	if got := extractTerminalSelection(tab); got != "gamma delta" {
+		t.Fatalf("reverse right to delta = %q, want %q", got, "gamma delta")
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+7, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+7, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitClipboard(t, a, "beta gamma")
+
+	// 3. Cross-line upward word drag preserves the entire anchor word on the lower row.
+	startWordDrag(cr.X+3, cr.Y+1)
+	if got := extractTerminalSelection(tab); got != "second_line_word" {
+		t.Fatalf("row 1 double-click = %q, want %q", got, "second_line_word")
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+12, cr.Y, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(cr.X+12, cr.Y, tcell.ButtonNone, tcell.ModNone))
+	waitClipboard(t, a, "gamma delta\nsecond_line_word")
+}

@@ -530,7 +530,10 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 				} else if evicted > 0 {
 					tab.selection.Anchor.Row -= evicted
 					tab.selection.Head.Row -= evicted
-					if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
+					if a.drag == "termSelect" && a.termSelectDrag.tab == tab {
+						a.termSelectDrag.anchorRow -= evicted
+					}
+					if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 || (a.drag == "termSelect" && a.termSelectDrag.tab == tab && a.termSelectDrag.anchorRow < 0) {
 						a.clearTerminalSelection(tab)
 					}
 				}
@@ -628,7 +631,10 @@ func (a *App) setTerminalTabScrollbackSize(tab *terminalTab, maxLines int) {
 		if tab.selection.Active || a.termSelectDrag.tab == tab {
 			tab.selection.Anchor.Row -= evicted
 			tab.selection.Head.Row -= evicted
-			if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 {
+			if a.termSelectDrag.tab == tab {
+				a.termSelectDrag.anchorRow -= evicted
+			}
+			if tab.selection.Anchor.Row < 0 || tab.selection.Head.Row < 0 || (a.termSelectDrag.tab == tab && a.termSelectDrag.anchorRow < 0) {
 				a.clearTerminalSelection(tab)
 			} else if tab.selection.Active && tab.selection.Validated {
 				a.recordTerminalSelectionValidation(tab)

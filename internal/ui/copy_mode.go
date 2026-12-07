@@ -590,6 +590,29 @@ func (a *App) dragCopyEditor(x, y int) {
 	a.dragCopyEditorAt(x, y, true)
 }
 
+func (a *App) refreshEditorVisibleRows(p *pane, v *editor.View, cfg editor.DisplayConfig) {
+	if p == nil || v == nil || v.Doc == nil || v.Doc.Buffer == nil || p.BodyRect.H <= 0 {
+		return
+	}
+	var ghostSpec *editor.GhostBlockSpec
+	if ghostLines, hasGhost := a.activeGhostLinesForPane(p); hasGhost {
+		current, currentColByte := v.Doc.Buffer.Position(v.Head())
+		ghostSpec = &editor.GhostBlockSpec{
+			Row:       current,
+			ByteInRow: currentColByte,
+			Lines:     ghostLines,
+		}
+	}
+	p.EditorRows = editor.BuildVisibleRowsInto(p.EditorRows[:0], editor.ViewportRequest{
+		Buffer:     v.Doc.Buffer,
+		TopLogical: v.Top,
+		TopSubRow:  v.TopSubRow,
+		Height:     p.BodyRect.H,
+		Config:     cfg,
+		Ghost:      ghostSpec,
+	})
+}
+
 func (a *App) dragCopyEditorAt(x, y int, allowScroll bool) {
 	d := a.copyEditorDrag
 	p := a.findPane(d.PaneID)
@@ -608,13 +631,16 @@ func (a *App) dragCopyEditorAt(x, y int, allowScroll bool) {
 	}
 	a.copyEditorDrag.LastX, a.copyEditorDrag.LastY = x, y
 	a.setActivePane(p)
-	if allowScroll {
+	if allowScroll && (y < cr.Y || y >= cr.Y+cr.H) {
+		cfg := a.displayConfigForPane(p, v)
+		delta := 1
 		if y < cr.Y {
-			cfg := a.displayConfigForPane(p, v)
-			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, -1, cfg)
-		} else if y >= cr.Y+cr.H {
-			cfg := a.displayConfigForPane(p, v)
-			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, 1, cfg)
+			delta = -1
+		}
+		prevTop, prevSub := v.Top, v.TopSubRow
+		v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, delta, cfg)
+		if v.Top != prevTop || v.TopSubRow != prevSub {
+			a.refreshEditorVisibleRows(p, v, cfg)
 		}
 	}
 	b := v.Doc.Buffer

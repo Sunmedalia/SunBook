@@ -370,11 +370,14 @@ type termMouseDragState struct {
 }
 
 type termSelectDragState struct {
-	paneID  int
-	tab     *terminalTab
-	session *terminal.Session
-	lastX   int
-	lastY   int
+	paneID    int
+	tab       *terminalTab
+	session   *terminal.Session
+	anchorRow int
+	anchorLo  int
+	anchorHi  int
+	lastX     int
+	lastY     int
 }
 
 func (a *App) clearTerminalMouseDrag() {
@@ -1422,6 +1425,7 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	a.clickX = x
 	a.clickY = y
 
+	anchorRow, anchorLo, anchorHi := absRow, col, col
 	switch a.clickCount {
 	case 2:
 		lo, hi := terminalWordBounds(sess, absRow, col)
@@ -1431,19 +1435,25 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 			Head:   termPos{Row: absRow, Col: hi},
 			Mode:   1,
 		}
+		anchorLo, anchorHi = lo, hi
 	case 3:
+		endCol := max(0, sess.Width-1)
 		tab.selection = termSelection{
 			Active: true,
 			Anchor: termPos{Row: absRow, Col: 0},
-			Head:   termPos{Row: absRow, Col: max(0, sess.Width-1)},
+			Head:   termPos{Row: absRow, Col: endCol},
 			Mode:   2,
 		}
+		anchorLo, anchorHi = 0, endCol
 	default:
 		pos := termPos{Row: absRow, Col: col}
 		if a.copyMode && e.Modifiers()&tcell.ModShift != 0 && tab.selection.Active {
 			tab.selection.Head = pos
 			tab.selection.Mode = 0
 			tab.selection.Validated = false
+			anchorRow = tab.selection.Anchor.Row
+			anchorLo = tab.selection.Anchor.Col
+			anchorHi = tab.selection.Anchor.Col
 		} else {
 			tab.selection = termSelection{
 				Active: false,
@@ -1462,11 +1472,14 @@ func (a *App) terminalPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel 
 	a.drag = "termSelect"
 	a.dragPaneID = paneID
 	a.termSelectDrag = termSelectDragState{
-		paneID:  paneID,
-		tab:     tab,
-		session: sess,
-		lastX:   x,
-		lastY:   y,
+		paneID:    paneID,
+		tab:       tab,
+		session:   sess,
+		anchorRow: anchorRow,
+		anchorLo:  anchorLo,
+		anchorHi:  anchorHi,
+		lastX:     x,
+		lastY:     y,
 	}
 }
 
@@ -1509,18 +1522,24 @@ func (a *App) dragTerminalSelectionAt(x, y int, allowScroll bool) {
 	switch sel.Mode {
 	case 1:
 		lo, hi := terminalWordBounds(sess, absRow, col)
-		if absRow < sel.Anchor.Row || (absRow == sel.Anchor.Row && lo < sel.Anchor.Col) {
+		if absRow < d.anchorRow || (absRow == d.anchorRow && lo < d.anchorLo) {
+			sel.Anchor = termPos{Row: d.anchorRow, Col: d.anchorHi}
 			sel.Head = termPos{Row: absRow, Col: lo}
 		} else {
-			sel.Head = termPos{Row: absRow, Col: hi}
+			sel.Anchor = termPos{Row: d.anchorRow, Col: d.anchorLo}
+			headCol := hi
+			if absRow == d.anchorRow && headCol < d.anchorHi {
+				headCol = d.anchorHi
+			}
+			sel.Head = termPos{Row: absRow, Col: headCol}
 		}
 		sel.Active = true
 	case 2:
-		if absRow < sel.Anchor.Row {
-			sel.Anchor.Col = w - 1
+		if absRow < d.anchorRow {
+			sel.Anchor = termPos{Row: d.anchorRow, Col: w - 1}
 			sel.Head = termPos{Row: absRow, Col: 0}
 		} else {
-			sel.Anchor.Col = 0
+			sel.Anchor = termPos{Row: d.anchorRow, Col: 0}
 			sel.Head = termPos{Row: absRow, Col: w - 1}
 		}
 		sel.Active = true
