@@ -139,7 +139,6 @@ type Manifest struct {
 	APIVersion          int                     `json:"apiVersion"`
 	Description         string                  `json:"description,omitempty"`
 	Runtime             string                  `json:"runtime,omitempty"`
-	Module              string                  `json:"module,omitempty"`
 	Command             []string                `json:"command,omitempty"`
 	Permissions         []string                `json:"permissions"`
 	Commands            []Command               `json:"commands"`
@@ -151,7 +150,6 @@ type Manifest struct {
 	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
 }
 
-func (m Manifest) IsWasm() bool             { return m.Runtime == "wasm" }
 func (m Manifest) IsDeclarative() bool      { return m.Runtime == "declarative" }
 func (m Manifest) HasLanguageServers() bool { return len(m.LanguageServers) > 0 }
 
@@ -240,15 +238,12 @@ func ReadManifest(dir string) (Entry, error) {
 	if m.APIVersion != ProtocolVersion {
 		return entry, fmt.Errorf("unsupported plugin API %d; host supports %d", m.APIVersion, ProtocolVersion)
 	}
-	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "wasm" && m.Runtime != "declarative" {
+	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "declarative" {
 		return entry, fmt.Errorf("unsupported plugin runtime %q", m.Runtime)
 	}
 	if m.IsDeclarative() {
 		if len(m.Command) != 0 {
 			return entry, errors.New("declarative plugins must not declare command")
-		}
-		if m.Module != "" {
-			return entry, errors.New("declarative plugins must not declare module")
 		}
 		if len(m.Commands) != 0 {
 			return entry, errors.New("declarative plugins must not declare commands")
@@ -268,17 +263,7 @@ func ReadManifest(dir string) (Entry, error) {
 		if len(m.LanguageServers) == 0 {
 			return entry, errors.New("declarative plugins must declare at least one languageServer")
 		}
-	} else if m.IsWasm() {
-		if len(m.Command) != 0 {
-			return entry, errors.New("wasm plugins must declare module instead of command")
-		}
-		if err := validateWasmModulePath(dir, m.Module); err != nil {
-			return entry, err
-		}
 	} else {
-		if m.Module != "" {
-			return entry, errors.New("module is only valid when runtime is \"wasm\"")
-		}
 		if len(m.Command) == 0 || len(m.Command) > 32 {
 			return entry, errors.New("command must be an argv array of 1–32 entries")
 		}
@@ -295,9 +280,6 @@ func ReadManifest(dir string) (Entry, error) {
 		}
 		if m.IsDeclarative() && p != LSPServer {
 			return entry, fmt.Errorf("declarative plugins do not support the %s permission", p)
-		}
-		if m.IsWasm() && (p == Network || p == WriteTerminal || p == LSPServer) {
-			return entry, fmt.Errorf("wasm plugins do not support the %s permission", p)
 		}
 		if permissions[p] {
 			return entry, errors.New("duplicate permission")
@@ -495,21 +477,6 @@ func validToolbarIcon(icon string) bool {
 	return false
 }
 
-func validateWasmModulePath(dir, mod string) error {
-	if mod == "" || len(mod) > 256 || strings.ContainsRune(mod, 0) || strings.HasPrefix(mod, "/") || strings.Contains(mod, "\\") {
-		return errors.New("invalid wasm module path")
-	}
-	clean := filepath.Clean(filepath.FromSlash(mod))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || !strings.HasSuffix(strings.ToLower(clean), ".wasm") {
-		return errors.New("wasm module must be a relative .wasm file inside the plugin directory")
-	}
-	f, err := openPluginFile(filepath.Join(dir, clean))
-	if err != nil {
-		return fmt.Errorf("wasm module: %w", err)
-	}
-	_ = f.Close()
-	return nil
-}
 func Discover(dir string) ([]Entry, error) {
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {

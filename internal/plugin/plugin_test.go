@@ -385,7 +385,7 @@ func TestInstallValidationAndRemoval(t *testing.T) {
 func TestManifestValidationAndPythonExampleConformance(t *testing.T) {
 	_, entry := fixture(t, "ok", nil)
 	manifest := entry.Manifest
-	for _, change := range []func(*Manifest){func(m *Manifest) { m.APIVersion = 2 }, func(m *Manifest) { m.ID = "../bad" }, func(m *Manifest) { m.Permissions = []string{EditDocument} }, func(m *Manifest) { m.Commands = append(m.Commands, m.Commands[0]) }, func(m *Manifest) { m.Command = nil }} {
+	for _, change := range []func(*Manifest){func(m *Manifest) { m.APIVersion = 2 }, func(m *Manifest) { m.ID = "../bad" }, func(m *Manifest) { m.Runtime = "wasm" }, func(m *Manifest) { m.Permissions = []string{EditDocument} }, func(m *Manifest) { m.Commands = append(m.Commands, m.Commands[0]) }, func(m *Manifest) { m.Command = nil }} {
 		m := manifest
 		change(&m)
 		raw, _ := json.Marshal(m)
