@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.6
 
+- **内置在线自更新（GitHub Releases + `gh-proxy` 兜底）**：新增 TUI 两栏更新面板（**⚙ Settings → Check for Updates…** / `F1 → SunBook: Check for Updates…`）与 CLI 参数（`--check-update`、`--update`、`--gh-proxy`、`--stop-daemons`、`--force`），默认直连 GitHub Releases 并自动以 `gh-proxy.com` 兜底（代理开关持久化为 `updateUseGHProxy`，未配置时继承 `pluginUseGHProxy`）。下载前强制要求可信 `SHA256SUMS` 清单（直连 GitHub HTTPS 或多签名 Ed25519 `SHA256SUMS.sig` 验签，支持 `scripts/release_signing.json` 公钥固定与双签轮换窗口），经 SHA-256、单二进制归档魔数、`--version` 自检与静态版本元数据复核后在跨进程文件锁内原子替换可执行文件，更新后仅安全停止无附着、无运行终端、无脏缓冲且支持 `IdleShutdown` 协议的旧版后台守护进程。
+- **有界内容复制模式（`Alt+M`）**：将 `Alt+M` 升级为单窗口、严格限定在来源内容框内的 **Content Copy Mode**，保持整个 TUI 按钮、标签页、分屏与滚动条可正常点击拖动；支持编辑区代码区、内置终端输出区（绕过子 TUI 鼠标上报）、Markdown/插件分屏预览、Git Diff 双栏（跳过边栏与占位行）与 Problems 面板的精准拖选/双击/三击自动复制，并保留 `Alt+Shift+M` 与 Settings 全局关闭鼠标捕获以兼容不支持 OSC 52 的网页终端。
+- **Markdown 预览双向同步滚动与排版优化**：新增可配置的双向同步滚动（`markdownPreviewSyncScroll`，可在 **Settings → Markdown Preview Sync Scroll** 或 `F1` 切换），支持软换行子行同步、反向同步跳过隐藏的 Front Matter、缩放重排期间保留用户滚动位置，并优化分屏阅读展示效果。
+- **右下角浮动 Popover 与 System Monitor Top 3 进程页签**：新增 `popover.v1` 插件能力与右下角浮动卡片渲染，点击状态栏 System Monitor 直接展开带可滚动多标签页（Overview / Top 3 CPU & Memory 进程）的紧凑浮层，支持本地与 Remote-SSH 主机进程采集、手动刷新绕过缓存、点击外部自动收起以及文档绑定 Popover 的安全定时刷新。
 - **移除 WebAssembly WASI 插件运行时与 `wazero` 依赖**：插件执行模型统一收口为受沙箱隔离的外部进程（`process`）与宿主托管声明式 LSP（`declarative`），不再支持 `"runtime": "wasm"` 及 `"module"` 字段，并减小主程序二进制体积。
   - **升级与迁移指引**：已安装的旧版 WASI 插件在升级后会标记为 `invalid` 并显示明确的运行时移除提示，不会被启动。
     - **自定义商店已有更高版本进程包**：打开 **Plugins → Store…**（`Upd` 标签或预览区 **Update**）或在插件详情页点击 **Update to X.Y.Z…** 直接升级，宿主会校验 SHA-256、原子替换插件目录并自动保留 `.plugin-settings.json`，完成后重新审核权限即可启用。
