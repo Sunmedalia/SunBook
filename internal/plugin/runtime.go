@@ -428,6 +428,10 @@ func validateInlineCompletionResult(ic *InlineCompletionResult) error {
 	return nil
 }
 
+func popoverValidationError(msg string) error {
+	return &RPCError{Code: -32602, Message: msg}
+}
+
 func validatePopoverResult(pop *Popover) error {
 	if pop == nil {
 		return nil
@@ -435,64 +439,64 @@ func validatePopoverResult(pop *Popover) error {
 	switch pop.Anchor {
 	case "", "statusBar":
 	default:
-		return errors.New("invalid popover anchor; expected statusBar")
+		return popoverValidationError("invalid popover anchor; expected statusBar")
 	}
-	if pop.Title != "" && !validStatusBarText(pop.Title, MaxPopoverTitleBytes, 80) {
-		return errors.New("invalid popover title; expected single-line UTF-8 up to 120 bytes without control characters")
+	if pop.Title != "" && !validStatusBarText(pop.Title, MaxPopoverTitleBytes, MaxPopoverTitleCols) {
+		return popoverValidationError("invalid popover title; expected single-line UTF-8 up to 120 bytes and 80 columns without control characters")
 	}
-	if pop.Subtitle != "" && !validStatusBarText(pop.Subtitle, MaxPopoverSubtitleBytes, 120) {
-		return errors.New("invalid popover subtitle; expected single-line UTF-8 up to 160 bytes without control characters")
+	if pop.Subtitle != "" && !validStatusBarText(pop.Subtitle, MaxPopoverSubtitleBytes, MaxPopoverSubtitleCols) {
+		return popoverValidationError("invalid popover subtitle; expected single-line UTF-8 up to 160 bytes and 120 columns without control characters")
 	}
-	if pop.Footer != "" && !validStatusBarText(pop.Footer, MaxPopoverFooterBytes, 120) {
-		return errors.New("invalid popover footer; expected single-line UTF-8 up to 160 bytes without control characters")
+	if pop.Footer != "" && !validStatusBarText(pop.Footer, MaxPopoverFooterBytes, MaxPopoverFooterCols) {
+		return popoverValidationError("invalid popover footer; expected single-line UTF-8 up to 160 bytes and 120 columns without control characters")
 	}
 	if pop.Width < 0 || pop.Width > 120 {
-		return errors.New("invalid popover width; expected 0..120")
+		return popoverValidationError("invalid popover width; expected 0..120")
 	}
 	if pop.MaxHeight < 0 || pop.MaxHeight > 60 {
-		return errors.New("invalid popover maxHeight; expected 0..60")
+		return popoverValidationError("invalid popover maxHeight; expected 0..60")
 	}
 	if pop.RefreshSeconds < 0 || pop.RefreshSeconds > 300 {
-		return errors.New("invalid popover refreshSeconds; expected 0..300")
+		return popoverValidationError("invalid popover refreshSeconds; expected 0..300")
 	}
 	if len(pop.Tabs) > 0 {
 		if len(pop.Tabs) > MaxPopoverTabs {
-			return fmt.Errorf("popover supports at most %d tabs", MaxPopoverTabs)
+			return popoverValidationError(fmt.Sprintf("popover supports at most %d tabs", MaxPopoverTabs))
 		}
 		seenIDs := make(map[string]bool, len(pop.Tabs))
 		totalBytes := 0
 		for _, tab := range pop.Tabs {
-			if strings.TrimSpace(tab.ID) == "" || !validStatusBarText(tab.ID, MaxPopoverTabIDBytes, 64) || seenIDs[tab.ID] {
-				return errors.New("invalid or duplicate popover tab id")
+			if strings.TrimSpace(tab.ID) == "" || !validStatusBarText(tab.ID, MaxPopoverTabIDBytes, MaxPopoverTabIDCols) || seenIDs[tab.ID] {
+				return popoverValidationError("invalid or duplicate popover tab id")
 			}
 			seenIDs[tab.ID] = true
-			if strings.TrimSpace(tab.Title) == "" || !validStatusBarText(tab.Title, MaxPopoverTabTitleBytes, 24) {
-				return errors.New("invalid popover tab title; expected non-empty single-line UTF-8 up to 24 columns")
+			if strings.TrimSpace(tab.Title) == "" || !validStatusBarText(tab.Title, MaxPopoverTabTitleBytes, MaxPopoverTabTitleCols) {
+				return popoverValidationError("invalid popover tab title; expected non-empty single-line UTF-8 up to 96 bytes and 24 columns")
 			}
 			if tab.Kind != "" && tab.Kind != "markdown" {
-				return errors.New("invalid popover tab kind; expected markdown")
+				return popoverValidationError("invalid popover tab kind; expected markdown")
 			}
 			if len(tab.Text) > MaxPopoverTextBytes || !utf8.ValidString(tab.Text) || strings.ContainsRune(tab.Text, 0) {
-				return errors.New("invalid popover tab text; expected UTF-8 up to 256 KiB without NUL")
+				return popoverValidationError("invalid popover tab text; expected UTF-8 up to 256 KiB without NUL")
 			}
 			totalBytes += len(tab.Text)
 			if totalBytes > MaxPopoverTotalTextBytes {
-				return errors.New("popover tab text exceeds 512 KiB total limit")
+				return popoverValidationError("popover tab text exceeds 512 KiB total limit")
 			}
 		}
 		if pop.ActiveTab != "" && !seenIDs[pop.ActiveTab] {
-			return errors.New("popover activeTab does not match any declared tab id")
+			return popoverValidationError("popover activeTab does not match any declared tab id")
 		}
 		return nil
 	}
 	if pop.Kind != "" && pop.Kind != "markdown" {
-		return errors.New("invalid popover kind; expected markdown")
+		return popoverValidationError("invalid popover kind; expected markdown")
 	}
 	if len(pop.Text) > MaxPopoverTextBytes || !utf8.ValidString(pop.Text) || strings.ContainsRune(pop.Text, 0) {
-		return errors.New("invalid popover text; expected UTF-8 up to 256 KiB without NUL")
+		return popoverValidationError("invalid popover text; expected UTF-8 up to 256 KiB without NUL")
 	}
 	if pop.ActiveTab != "" {
-		return errors.New("popover activeTab requires tabs")
+		return popoverValidationError("popover activeTab requires tabs")
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
@@ -30,6 +31,7 @@ type pluginPopoverState struct {
 	PluginID        string
 	Command         string
 	Name            string
+	Doc             *editor.Document
 	DocIndependent  bool
 	SettingsGen     uint64
 	WorkspaceGen    uint64
@@ -126,6 +128,11 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	p.Command = out.command
 	p.Name = out.name
 	p.DocIndependent = out.docIndependent
+	if out.docIndependent {
+		p.Doc = nil
+	} else {
+		p.Doc = out.doc
+	}
 	p.SettingsGen = out.settingsGen
 	p.WorkspaceGen = out.workspaceGen
 	p.Popover = pop
@@ -143,14 +150,18 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	p.RenderWidth = -1
 	p.RenderedTabs = nil
 
+	docAvailable := p.DocIndependent || (p.Doc != nil && p.Doc.Buffer != nil && a.isDocumentOpen(p.Doc) && !a.comparing())
 	now := time.Now()
-	if p.Pending && p.Invocation != nil {
+	if p.Pending && p.Invocation != nil && docAvailable {
 		p.RefreshInterval = 250 * time.Millisecond
 		p.NextRefresh = now.Add(p.RefreshInterval)
-	} else if pop.RefreshSeconds > 0 {
+	} else if pop.RefreshSeconds > 0 && docAvailable {
 		p.RefreshInterval = time.Duration(pop.RefreshSeconds) * time.Second
 		p.NextRefresh = now.Add(p.RefreshInterval)
 	} else {
+		p.Pending = false
+		p.Invocation = nil
+		p.PollDeadline = zeroTime
 		p.RefreshInterval = 0
 		p.NextRefresh = zeroTime
 	}
@@ -168,6 +179,63 @@ func (a *App) closePluginPopover() {
 	}
 	a.pluginPopover = nil
 	a.invalidate()
+}
+
+func (a *App) stopPluginPopoverRefresh(p *pluginPopoverState) {
+	if p == nil {
+		return
+	}
+	wasLive := p.Pending || p.RefreshInterval > 0 || !p.NextRefresh.IsZero()
+	p.Pending = false
+	p.Invocation = nil
+	p.PollDeadline = zeroTime
+	p.RefreshInterval = 0
+	p.NextRefresh = zeroTime
+	if wasLive {
+		a.invalidate()
+	}
+}
+
+func (a *App) popoverDocumentAvailableError(p *pluginPopoverState) error {
+	if a.comparing() {
+		return errors.New("Open an editable document before refreshing this popover")
+	}
+	if p == nil || p.Doc == nil || p.Doc.Buffer == nil || !a.isDocumentOpen(p.Doc) {
+		return errors.New("Original document is no longer available")
+	}
+	return nil
+}
+
+func (a *App) snapshotPopoverDocument(p *pluginPopoverState) (*plugin.Document, error) {
+	if err := a.popoverDocumentAvailableError(p); err != nil {
+		return nil, err
+	}
+	d := p.Doc
+	if d.Buffer.Len() > plugin.MaxMessage-64*1024 {
+		return nil, errors.New("Document exceeds the plugin snapshot size limit")
+	}
+	doc := &plugin.Document{
+		Path:    d.Path,
+		Version: d.Buffer.Version,
+		Text:    d.Buffer.String(),
+	}
+	var srcView *editor.View
+	if v := a.view(); v != nil && v.Doc == d {
+		srcView = v
+	} else {
+		for _, v := range a.views {
+			if v != nil && v.Doc == d {
+				srcView = v
+				break
+			}
+		}
+	}
+	if srcView != nil {
+		for _, sel := range srcView.Selections {
+			doc.Selections = append(doc.Selections, plugin.Position{Anchor: sel.Anchor, Head: sel.Head})
+		}
+	}
+	return doc, nil
 }
 
 func (a *App) syncPluginPopoverWithStatuses() {
@@ -350,10 +418,31 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 	wsCtx := a.workspaceContextForPlugin()
 
 	if p.Pending && p.Invocation != nil {
+		if manifest.Allows(plugin.ReadDocument) {
+			if docErr := a.popoverDocumentAvailableError(p); docErr != nil {
+				a.stopPluginPopoverRefresh(p)
+				if manual {
+					a.notify(docErr.Error())
+				}
+				return
+			}
+		}
 		baseInv = *p.Invocation
 		settingsGen = p.SettingsGen
 		baseInv.Workspace = wsCtx
 	} else {
+		var doc *plugin.Document
+		if manifest.Allows(plugin.ReadDocument) {
+			var docErr error
+			doc, docErr = a.snapshotPopoverDocument(p)
+			if docErr != nil {
+				a.stopPluginPopoverRefresh(p)
+				if manual {
+					a.notify(docErr.Error())
+				}
+				return
+			}
+		}
 		values, err := manifest.ResolveSettings(a.effectivePluginSettings(p.PluginID))
 		if err != nil {
 			p.FailCount++
@@ -370,6 +459,7 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 		p.SettingsGen = settingsGen
 		baseInv = plugin.Invocation{
 			Command:   p.Command,
+			Document:  doc,
 			Settings:  values,
 			Workspace: wsCtx,
 		}
@@ -404,6 +494,10 @@ func (a *App) dispatchPluginPopoverRefresh(p *pluginPopoverState, manual bool) {
 				return
 			}
 			p.InFlight = false
+			if !p.DocIndependent && (a.comparing() || p.Doc == nil || p.Doc.Buffer == nil || !a.isDocumentOpen(p.Doc)) {
+				a.stopPluginPopoverRefresh(p)
+				return
+			}
 			if a.workspaceGen != wsGen {
 				if liveMetrics {
 					p.WorkspaceGen = a.workspaceGen

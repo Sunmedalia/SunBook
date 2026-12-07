@@ -16,18 +16,43 @@ MAX_INLINE_COMPLETION_TEXT = 8 * 1024
 MAX_INLINE_COMPLETION_LINES = 32
 MAX_INLINE_COMPLETION_ITEMS = 3
 MAX_POPOVER_TABS = 8
+MAX_POPOVER_TITLE_BYTES = 120
+MAX_POPOVER_TITLE_COLS = 80
+MAX_POPOVER_SUBTITLE_BYTES = 160
+MAX_POPOVER_SUBTITLE_COLS = 120
+MAX_POPOVER_FOOTER_BYTES = 160
+MAX_POPOVER_FOOTER_COLS = 120
+MAX_POPOVER_TAB_ID_BYTES = 64
+MAX_POPOVER_TAB_ID_COLS = 64
+MAX_POPOVER_TAB_TITLE_BYTES = 96
+MAX_POPOVER_TAB_TITLE_COLS = 24
 MAX_POPOVER_TEXT = 256 * 1024
 MAX_POPOVER_TOTAL_TEXT = 512 * 1024
 STATUS_BAR_TONES = ("", "normal", "muted", "accent", "success", "warning", "danger")
 
 
-def _valid_status_bar_text(value, max_bytes):
+def _display_width(value):
+    width = 0
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me", "Cc", "Cf"):
+            continue
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 2
+        else:
+            width += 1
+    return width
+
+
+def _valid_status_bar_text(value, max_bytes, max_cols=None):
     if not isinstance(value, str) or len(value.encode("utf-8")) > max_bytes:
         return False
     for ch in value:
         cat = unicodedata.category(ch)
         if cat in ("Cc", "Cf"):
             return False
+    if max_cols is not None and _display_width(value) > max_cols:
+        return False
     return True
 
 
@@ -155,10 +180,16 @@ class Plugin:
                     raise PluginError("popover must be an object")
                 if pop.get("anchor", "") not in ("", "statusBar"):
                     raise PluginError("popover.anchor must be statusBar")
-                for field, limit in (("title", 120), ("subtitle", 160), ("footer", 160)):
+                for field, limit, max_cols in (
+                    ("title", MAX_POPOVER_TITLE_BYTES, MAX_POPOVER_TITLE_COLS),
+                    ("subtitle", MAX_POPOVER_SUBTITLE_BYTES, MAX_POPOVER_SUBTITLE_COLS),
+                    ("footer", MAX_POPOVER_FOOTER_BYTES, MAX_POPOVER_FOOTER_COLS),
+                ):
                     val = pop.get(field)
-                    if val is not None and not _valid_status_bar_text(val, limit):
-                        raise PluginError(f"popover.{field} must be single-line UTF-8 up to {limit} bytes without control characters")
+                    if val is not None and not _valid_status_bar_text(val, limit, max_cols):
+                        raise PluginError(
+                            f"popover.{field} must be single-line UTF-8 up to {limit} bytes and {max_cols} columns without control characters"
+                        )
                 for field, upper in (("width", 120), ("maxHeight", 60), ("refreshSeconds", 300)):
                     val = pop.get(field)
                     if val is not None and (type(val) is not int or not 0 <= val <= upper):
@@ -175,11 +206,13 @@ class Plugin:
                         tid = tab.get("id")
                         ttitle = tab.get("title")
                         ttext = tab.get("text")
-                        if not isinstance(tid, str) or not tid.strip() or not _valid_status_bar_text(tid, 64) or tid in seen_ids:
+                        if not isinstance(tid, str) or not tid.strip() or not _valid_status_bar_text(tid, MAX_POPOVER_TAB_ID_BYTES, MAX_POPOVER_TAB_ID_COLS) or tid in seen_ids:
                             raise PluginError("popover.tabs contains an invalid or duplicate tab id")
                         seen_ids.add(tid)
-                        if not isinstance(ttitle, str) or not ttitle.strip() or not _valid_status_bar_text(ttitle, 32):
-                            raise PluginError("popover.tabs title must be non-empty single-line UTF-8 up to 32 bytes")
+                        if not isinstance(ttitle, str) or not ttitle.strip() or not _valid_status_bar_text(ttitle, MAX_POPOVER_TAB_TITLE_BYTES, MAX_POPOVER_TAB_TITLE_COLS):
+                            raise PluginError(
+                                f"popover.tabs title must be non-empty single-line UTF-8 up to {MAX_POPOVER_TAB_TITLE_BYTES} bytes and {MAX_POPOVER_TAB_TITLE_COLS} columns"
+                            )
                         if tab.get("kind", "") not in ("", "markdown"):
                             raise PluginError("popover.tabs kind must be markdown")
                         if (not isinstance(ttext, str)

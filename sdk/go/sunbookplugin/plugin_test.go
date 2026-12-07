@@ -415,14 +415,37 @@ func TestPopoverValidationAndCapabilityGating(t *testing.T) {
 	if res.Popover == nil || len(res.Popover.Tabs) != 2 || res.Popover.Tabs[1].ID != "top" {
 		t.Fatalf("unexpected popover result: %+v", res.Popover)
 	}
+	// 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, combining marks) must succeed.
+	for _, title := range []string{
+		strings.Repeat("a", 24),
+		"系统监控概览详情指标面板",
+		"ＡＢＣＤＥＦＧＨＩＪＫＬ",
+		strings.Repeat("🔥", 12),
+		strings.Repeat("e\u0301", 24),
+	} {
+		pop = &Popover{Tabs: []PopoverTab{{ID: "t", Title: title, Kind: "markdown", Text: "ok"}}}
+		if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err != nil {
+			t.Fatalf("expected 24-column title %q to pass, got %v", title, err)
+		}
+	}
+
 	for _, bad := range []*Popover{
 		{Anchor: "topLeft", Text: "x"},
 		{Title: "bad\ntitle", Text: "x"},
+		{Title: strings.Repeat("x", 81), Text: "x"},
+		{Subtitle: strings.Repeat("x", 121), Text: "x"},
+		{Footer: strings.Repeat("x", 121), Text: "x"},
 		{Width: 121, Text: "x"},
 		{MaxHeight: 61, Text: "x"},
 		{RefreshSeconds: 301, Text: "x"},
 		{ActiveTab: "missing", Text: "x"},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}, {ID: "a", Title: "B", Text: "2"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("a", 25), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板!", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "系统监控概览详情指标面板项", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "ＡＢＣＤＥＦＧＨＩＪＫＬa", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("🔥", 13), Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: strings.Repeat("e\u0301", 25), Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "bad\x00nul"}}},
 		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}}, ActiveTab: "missing"},

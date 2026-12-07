@@ -1302,6 +1302,12 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		if p := a.markdownPreview; p != nil && p.Outcome.doc == d {
 			a.closePluginSplit()
 		}
+		if p := a.pluginPopover; p != nil && p.Doc == d {
+			p.Doc = nil
+			p.Generation++
+			p.InFlight = false
+			a.stopPluginPopoverRefresh(p)
+		}
 		if a.lastPluginResult != nil && a.lastPluginResult.doc == d {
 			a.lastPluginResult.doc = nil
 			a.lastPluginResult.buffer = nil

@@ -229,16 +229,40 @@ class PluginSDKTests(unittest.TestCase):
         plugin.dispatch("initialize", {"protocolVersion": 1, "capabilities": ["popover.v1"]})
         got = plugin.dispatch("execute", {"command": "pop"})
         self.assertEqual(len(got["popover"]["tabs"]), 2)
+
+        # 24-column boundaries (ASCII, CJK wide, fullwidth, emoji, combining marks) must succeed.
+        for title in (
+            "a" * 24,
+            "系统监控概览详情指标面板",
+            "ＡＢＣＤＥＦＧＨＩＪＫＬ",
+            "🔥" * 12,
+            "e\u0301" * 24,
+        ):
+            plugin.commands["pop"] = lambda doc, t=title: {
+                "popover": {"tabs": [{"id": "t", "title": t, "kind": "markdown", "text": "ok"}]}
+            }
+            res = plugin.dispatch("execute", {"command": "pop"})
+            self.assertEqual(res["popover"]["tabs"][0]["title"], title)
+
         for bad in (
             "not-an-object",
             {"anchor": "topLeft", "text": "x"},
             {"title": "line1\nline2", "text": "x"},
+            {"title": "x" * 81, "text": "x"},
+            {"subtitle": "x" * 121, "text": "x"},
+            {"footer": "x" * 121, "text": "x"},
             {"width": 121, "text": "x"},
             {"maxHeight": 61, "text": "x"},
             {"refreshSeconds": 301, "text": "x"},
             {"refreshSeconds": True, "text": "x"},
             {"activeTab": "missing", "text": "x"},
             {"tabs": [{"id": "a", "title": "A", "text": "1"}, {"id": "a", "title": "B", "text": "2"}]},
+            {"tabs": [{"id": "a", "title": "a" * 25, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "系统监控概览详情指标面板!", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "系统监控概览详情指标面板项", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "ＡＢＣＤＥＦＧＨＩＪＫＬa", "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "🔥" * 13, "text": "1"}]},
+            {"tabs": [{"id": "a", "title": "e\u0301" * 25, "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "kind": "html", "text": "1"}]},
             {"tabs": [{"id": "a", "title": "A", "text": "bad\0nul"}]},
             {"tabs": [{"id": "a", "title": "A", "text": "1"}], "activeTab": "missing"},

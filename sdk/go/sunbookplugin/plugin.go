@@ -315,14 +315,14 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 		if pop.Anchor != "" && pop.Anchor != "statusBar" {
 			return NewError("popover.anchor must be statusBar")
 		}
-		if pop.Title != "" && !validStatusBarText(pop.Title, MaxPopoverTitleBytes) {
-			return NewError("popover.title must be single-line UTF-8 up to 120 bytes without control characters")
+		if pop.Title != "" && !validSingleLineText(pop.Title, MaxPopoverTitleBytes, MaxPopoverTitleCols) {
+			return NewError("popover.title must be single-line UTF-8 up to 120 bytes and 80 columns without control characters")
 		}
-		if pop.Subtitle != "" && !validStatusBarText(pop.Subtitle, MaxPopoverSubtitleBytes) {
-			return NewError("popover.subtitle must be single-line UTF-8 up to 160 bytes without control characters")
+		if pop.Subtitle != "" && !validSingleLineText(pop.Subtitle, MaxPopoverSubtitleBytes, MaxPopoverSubtitleCols) {
+			return NewError("popover.subtitle must be single-line UTF-8 up to 160 bytes and 120 columns without control characters")
 		}
-		if pop.Footer != "" && !validStatusBarText(pop.Footer, MaxPopoverFooterBytes) {
-			return NewError("popover.footer must be single-line UTF-8 up to 160 bytes without control characters")
+		if pop.Footer != "" && !validSingleLineText(pop.Footer, MaxPopoverFooterBytes, MaxPopoverFooterCols) {
+			return NewError("popover.footer must be single-line UTF-8 up to 160 bytes and 120 columns without control characters")
 		}
 		if pop.Width < 0 || pop.Width > 120 {
 			return NewError("popover.width must be between 0 and 120")
@@ -340,12 +340,12 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 			seen := make(map[string]bool, len(pop.Tabs))
 			totalBytes := 0
 			for _, tab := range pop.Tabs {
-				if strings.TrimSpace(tab.ID) == "" || !validStatusBarText(tab.ID, MaxPopoverTabIDBytes) || seen[tab.ID] {
+				if strings.TrimSpace(tab.ID) == "" || !validSingleLineText(tab.ID, MaxPopoverTabIDBytes, MaxPopoverTabIDCols) || seen[tab.ID] {
 					return NewError("popover.tabs contains an invalid or duplicate tab id")
 				}
 				seen[tab.ID] = true
-				if strings.TrimSpace(tab.Title) == "" || !validStatusBarText(tab.Title, MaxPopoverTabTitleBytes) {
-					return NewError("popover.tabs title must be non-empty single-line UTF-8 up to 32 bytes")
+				if strings.TrimSpace(tab.Title) == "" || !validSingleLineText(tab.Title, MaxPopoverTabTitleBytes, MaxPopoverTabTitleCols) {
+					return NewError("popover.tabs title must be non-empty single-line UTF-8 up to 96 bytes and 24 columns")
 				}
 				if tab.Kind != "" && tab.Kind != "markdown" {
 					return NewError("popover.tabs kind must be markdown")
@@ -453,6 +453,10 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 }
 
 func validStatusBarText(value string, maxBytes int) bool {
+	return validSingleLineText(value, maxBytes, 0)
+}
+
+func validSingleLineText(value string, maxBytes, maxCols int) bool {
 	if len(value) > maxBytes || !utf8.ValidString(value) {
 		return false
 	}
@@ -461,7 +465,92 @@ func validStatusBarText(value string, maxBytes int) bool {
 			return false
 		}
 	}
-	return true
+	return maxCols <= 0 || displayWidth(value) <= maxCols
+}
+
+func displayWidth(value string) int {
+	width := 0
+	for _, r := range value {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if isWideRune(r) {
+			width += 2
+		} else {
+			width++
+		}
+	}
+	return width
+}
+
+func isWideRune(r rune) bool {
+	switch {
+	case r < 0x1100:
+		return false
+	case r <= 0x115f:
+		return true
+	case r == 0x2329 || r == 0x232a:
+		return true
+	case r >= 0x231a && r <= 0x231b,
+		r >= 0x23e9 && r <= 0x23ec,
+		r == 0x23f0 || r == 0x23f3,
+		r >= 0x25fd && r <= 0x25fe,
+		r >= 0x2614 && r <= 0x2615,
+		r >= 0x2648 && r <= 0x2653,
+		r == 0x267f || r == 0x2693 || r == 0x26a1,
+		r >= 0x26aa && r <= 0x26ab,
+		r >= 0x26bd && r <= 0x26be,
+		r >= 0x26c4 && r <= 0x26c5,
+		r == 0x26ce || r == 0x26d4 || r == 0x26ea,
+		r >= 0x26f2 && r <= 0x26f3,
+		r == 0x26f5 || r == 0x26fa || r == 0x26fd,
+		r == 0x2705 || (r >= 0x270a && r <= 0x270b) || r == 0x2728,
+		r == 0x274c || r == 0x274e || (r >= 0x2753 && r <= 0x2755) || r == 0x2757,
+		r >= 0x2795 && r <= 0x2797,
+		r == 0x27b0 || r == 0x27bf,
+		r >= 0x2b1b && r <= 0x2b1c,
+		r == 0x2b50 || r == 0x2b55:
+		return true
+	case r >= 0x2e80 && r <= 0x303e:
+		return true
+	case r >= 0x3040 && r <= 0xa4cf && r != 0x303f:
+		return true
+	case r >= 0xa960 && r <= 0xa97c:
+		return true
+	case r >= 0xac00 && r <= 0xd7a3:
+		return true
+	case r >= 0xf900 && r <= 0xfaff:
+		return true
+	case r >= 0xfe10 && r <= 0xfe19:
+		return true
+	case r >= 0xfe30 && r <= 0xfe6b:
+		return true
+	case r >= 0xff01 && r <= 0xff60:
+		return true
+	case r >= 0xffe0 && r <= 0xffe6:
+		return true
+	case r >= 0x16fe0 && r <= 0x16fe4:
+		return true
+	case r >= 0x17000 && r <= 0x187f7, r >= 0x18800 && r <= 0x18cd5, r >= 0x18d00 && r <= 0x18d08:
+		return true
+	case r >= 0x1aff0 && r <= 0x1b2fb:
+		return true
+	case r >= 0x1f004 && r <= 0x1f0cf:
+		return true
+	case r == 0x1f18e || (r >= 0x1f191 && r <= 0x1f19a):
+		return true
+	case r >= 0x1f200 && r <= 0x1f2ff:
+		return true
+	case r >= 0x1f300 && r <= 0x1f64f:
+		return true
+	case r >= 0x1f680 && r <= 0x1f6ff:
+		return true
+	case r >= 0x1f900 && r <= 0x1faff:
+		return true
+	case r >= 0x20000 && r <= 0x3fffd:
+		return true
+	}
+	return false
 }
 
 func normalizeInlineCompletionText(value string) (string, bool) {

@@ -16,6 +16,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/plugin"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/text"
@@ -1206,5 +1207,130 @@ Plugin({"dash": handle_dash}).run()
 	a.runScheduledPluginPopover(time.Now().Add(10 * time.Second))
 	if p.InFlight {
 		t.Fatal("scheduler re-dispatched after polling was stopped")
+	}
+}
+
+func TestPluginPopoverDocumentReadRefreshManualScheduledAndUnavailable(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	a, _ := testApp(t)
+	srcDir := filepath.Join(t.TempDir(), "popover-doc-read")
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sdkBytes, err := os.ReadFile("../../sdk/python/sunbook_plugin.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sunbook_plugin.py"), sdkBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `from sunbook_plugin import Plugin, PluginError
+
+calls = 0
+def handle_watch(doc):
+    global calls
+    calls += 1
+    if not doc or "text" not in doc:
+        raise PluginError("missing document payload")
+    return {
+        "popover": {
+            "anchor": "statusBar",
+            "title": "Doc Watch",
+            "refreshSeconds": 2,
+            "kind": "markdown",
+            "text": f"call={calls} ver={doc.get('version')} text={doc.get('text')}",
+        }
+    }
+
+Plugin({"watch": handle_watch}).run()
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.py"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugin.Manifest{
+		ID:          "popover-doc-read",
+		Name:        "Popover Doc Read",
+		Version:     "1.0.0",
+		APIVersion:  1,
+		Command:     []string{python, "-B", "main.py"},
+		Permissions: []string{plugin.ReadDocument},
+		Commands:    []plugin.Command{{ID: "watch", Title: "Watch Document"}},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(srcDir, "plugin.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.plugins.Install(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPlugins()
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && len(a.pluginStatuses) == 1 })
+	a.setPluginEnabled(a.pluginStatuses[0], true)
+	waitPluginUI(t, a, func() bool { return !a.pluginRefreshing && a.pluginStatuses[0].State == plugin.Ready })
+
+	// 1. Open popover bound to original document d1.
+	d1 := a.view().Doc
+	d1.Path = filepath.Join(a.root, "doc1.txt")
+	d1.Buffer = text.New("initial content")
+	a.runPluginCommand("popover-doc-read", "watch")
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && a.pluginPopover.Popover != nil && strings.Contains(a.pluginPopover.Popover.Text, "text=initial content")
+	})
+	p := a.pluginPopover
+	if p.Doc != d1 || p.DocIndependent {
+		t.Fatalf("expected popover bound to d1, got doc=%v independent=%v", p.Doc, p.DocIndependent)
+	}
+
+	// 2. Edit d1 and switch active tab to d2 -> scheduled refresh still snapshots bound d1 with updated content.
+	d1.Buffer.Apply([]text.Edit{{Start: 0, End: d1.Buffer.Len(), Text: "scheduled update"}}, nil, nil)
+	d2 := &editor.Document{Path: filepath.Join(a.root, "doc2.txt"), Buffer: text.New("other file")}
+	a.docs = append(a.docs, d2)
+	a.view().Doc = d2
+	a.runScheduledPluginPopover(p.NextRefresh)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && strings.Contains(a.pluginPopover.Popover.Text, "text=scheduled update")
+	})
+	if strings.Contains(p.Popover.Text, "other file") {
+		t.Fatalf("popover leaked unrelated document text: %q", p.Popover.Text)
+	}
+
+	// 3. Edit d1 again and trigger manual Refresh -> receives fresh bound d1 snapshot.
+	d1.Buffer.Apply([]text.Edit{{Start: 0, End: d1.Buffer.Len(), Text: "manual update"}}, nil, nil)
+	a.refreshPluginPopover(true)
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && !a.pluginPopover.InFlight && strings.Contains(a.pluginPopover.Popover.Text, "text=manual update")
+	})
+
+	// 4. Entering git comparison makes editable document unavailable -> scheduled refresh stops cleanly.
+	a.comparison = &gitComparison{Active: true}
+	a.runScheduledPluginPopover(p.NextRefresh)
+	if p.InFlight || p.RefreshInterval != 0 || !p.NextRefresh.IsZero() || !a.nextPluginPopoverWake(time.Now()).IsZero() {
+		t.Fatalf("expected comparison mode to stop doc popover refresh, got inFlight=%v interval=%v next=%v",
+			p.InFlight, p.RefreshInterval, p.NextRefresh)
+	}
+	a.comparison = nil
+
+	// 5. Re-open on d1, save & close d1 -> stops scheduled refresh AND manual Refresh refuses cleanly without sending empty doc.
+	a.view().Doc = d1
+	if err := d1.Save(true); err != nil {
+		t.Fatal(err)
+	}
+	a.runPluginCommand("popover-doc-read", "watch")
+	waitPluginUI(t, a, func() bool {
+		return a.pluginPopover != nil && a.pluginPopover.RefreshInterval == 2*time.Second
+	})
+	p = a.pluginPopover
+	a.closeDocument(d1)
+	if p.Doc != nil || p.RefreshInterval != 0 || !p.NextRefresh.IsZero() {
+		t.Fatalf("closing bound document should stop refresh, got doc=%v interval=%v next=%v",
+			p.Doc, p.RefreshInterval, p.NextRefresh)
+	}
+	a.refreshPluginPopover(true)
+	if p.InFlight || !strings.Contains(a.message, "no longer available") {
+		t.Fatalf("manual Refresh after closing bound doc should stop cleanly with notice, got inFlight=%v msg=%q",
+			p.InFlight, a.message)
 	}
 }

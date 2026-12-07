@@ -32,10 +32,15 @@ const (
 	MaxInlineCompletionItems = 3
 	MaxPopoverTabs           = 8
 	MaxPopoverTitleBytes     = 120
+	MaxPopoverTitleCols      = 80
 	MaxPopoverSubtitleBytes  = 160
+	MaxPopoverSubtitleCols   = 120
 	MaxPopoverFooterBytes    = 160
+	MaxPopoverFooterCols     = 120
 	MaxPopoverTabIDBytes     = 64
-	MaxPopoverTabTitleBytes  = 32
+	MaxPopoverTabIDCols      = 64
+	MaxPopoverTabTitleBytes  = 96
+	MaxPopoverTabTitleCols   = 24
 	MaxPopoverTextBytes      = 256 * 1024
 	MaxPopoverTotalTextBytes = 512 * 1024
 )

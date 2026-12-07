@@ -1069,7 +1069,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.applyPluginSplit()
 				return
 			}
-			if len(changes) == 0 && result.Preview == nil {
+			if len(changes) == 0 && result.Preview == nil && (result.Popover == nil || docIndependent) {
 				a.lastPluginResult.doc = nil
 				a.lastPluginResult.buffer = nil
 			}
