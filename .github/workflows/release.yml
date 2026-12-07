@@ -33,7 +33,15 @@ jobs:
       - name: Build release archive
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: python3 scripts/package_release.py --version "$RELEASE_TAG" --os ${{ matrix.os }} --arch ${{ matrix.arch }}
+          SUNBOOK_RELEASE_SIGNING_KEY: ${{ secrets.SUNBOOK_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          extra_args=()
+          if [ -n "$SUNBOOK_RELEASE_SIGNING_KEY" ]; then
+            pubkey=$(go run ./cmd/releasesign pubkey --key-env SUNBOOK_RELEASE_SIGNING_KEY)
+            extra_args+=(--release-pubkey "$pubkey")
+          fi
+          python3 scripts/package_release.py --version "$RELEASE_TAG" --os ${{ matrix.os }} --arch ${{ matrix.arch }} "${extra_args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: sunbook-${{ matrix.os }}-${{ matrix.arch }}

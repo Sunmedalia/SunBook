@@ -18,10 +18,18 @@ def main():
     parser.add_argument("--os", choices=["darwin", "linux"], required=True)
     parser.add_argument("--arch", choices=["amd64", "arm64"], required=True)
     parser.add_argument("--output", type=Path, default=Path("dist"))
+    parser.add_argument(
+        "--release-pubkey",
+        default=os.environ.get("SUNBOOK_RELEASE_PUBLIC_KEY", ""),
+        help="optional 64-char hex Ed25519 public key embedded into the updater",
+    )
     args = parser.parse_args()
     version = args.version.removeprefix("v")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         parser.error("version must be X.Y.Z or vX.Y.Z")
+    release_pubkey = args.release_pubkey.strip().lower()
+    if release_pubkey and not re.fullmatch(r"[0-9a-f]{64}", release_pubkey):
+        parser.error("--release-pubkey must be a 64-character hex Ed25519 public key")
 
     root = Path(__file__).resolve().parent.parent
     output = args.output.resolve()
@@ -29,10 +37,13 @@ def main():
     name = f"sunbook_{version}_{args.os}_{args.arch}"
     archive = output / f"{name}.tar.gz"
     env = dict(os.environ, GOOS=args.os, GOARCH=args.arch, CGO_ENABLED="0")
+    ldflags = f"-s -w -X main.version={version} -X main.buildID=release"
+    if release_pubkey:
+        ldflags += f" -X sunbook/internal/updater.defaultReleasePublicKeyHex={release_pubkey}"
     with tempfile.TemporaryDirectory(prefix="sunbook-release-") as temp:
         binary = Path(temp) / "sunbook"
         subprocess.run([
-            "go", "build", "-trimpath", "-ldflags", f"-s -w -X main.version={version} -X main.buildID=release",
+            "go", "build", "-trimpath", "-ldflags", ldflags,
             "-o", str(binary), "./cmd/sunbook",
         ], cwd=root, env=env, check=True)
         binary.chmod(0o755)

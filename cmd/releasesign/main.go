@@ -16,13 +16,15 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: releasesign <keygen|sign|verify> [flags]")
+		fmt.Fprintln(os.Stderr, "Usage: releasesign <keygen|pubkey|sign|verify> [flags]")
 		os.Exit(2)
 	}
 	var err error
 	switch os.Args[1] {
 	case "keygen":
 		err = runKeygen()
+	case "pubkey":
+		err = runPubkey(os.Args[2:])
 	case "sign":
 		err = runSign(os.Args[2:])
 	case "verify":
@@ -67,6 +69,21 @@ func parsePrivateKey(raw string) (ed25519.PrivateKey, error) {
 	default:
 		return nil, fmt.Errorf("unexpected Ed25519 key length %d", len(decoded))
 	}
+}
+
+func runPubkey(args []string) error {
+	fs := flag.NewFlagSet("pubkey", flag.ContinueOnError)
+	keyEnv := fs.String("key-env", "SUNBOOK_RELEASE_SIGNING_KEY", "environment variable containing Ed25519 seed/private key")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	priv, err := parsePrivateKey(os.Getenv(*keyEnv))
+	if err != nil {
+		return err
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	fmt.Println(hex.EncodeToString(pub))
+	return nil
 }
 
 func runSign(args []string) error {

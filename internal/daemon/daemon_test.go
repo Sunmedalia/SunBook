@@ -974,3 +974,102 @@ func TestRequestIdleShutdownRefusesAttachedAndTerminals(t *testing.T) {
 		t.Fatal("daemon did not shut down after idle shutdown accepted")
 	}
 }
+
+func TestLegacyDaemonWithoutIdleShutdownRefusedForIdleStop(t *testing.T) {
+	if !Supported() {
+		t.Skip("daemon mode unsupported")
+	}
+	dir, err := os.MkdirTemp("/tmp", "sb-legacy-idle-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	root := t.TempDir()
+	sockPath := filepath.Join(dir, "oldidle1.sock")
+	metaPath := filepath.Join(dir, "oldidle1.json")
+	if err := WriteMetadata(metaPath, Metadata{
+		ProtocolVersion: ProtocolVersion,
+		ID:              "oldidle1",
+		PID:             os.Getpid(),
+		Root:            root,
+		SocketPath:      sockPath,
+		Version:         "0.5.5",
+		StartedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var shutdownCalls atomic.Int32
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				typ, payload, rerr := ReadFrame(c)
+				if rerr != nil || typ != FrameHello {
+					return
+				}
+				var req HelloRequest
+				if err := DecodeJSONFrame(payload, &req); err != nil {
+					return
+				}
+				// Legacy v0.5.5 daemon: advertises SafeShutdown=true, omits IdleShutdown (false).
+				resp := WelcomeResponse{
+					OK:              true,
+					ProtocolVersion: ProtocolVersion,
+					ID:              "oldidle1",
+					PID:             os.Getpid(),
+					Root:            root,
+					Attached:        false,
+					OpenDocs:        1,
+					DirtyDocs:       0,
+					Terminals:       0,
+					SafeShutdown:    true,
+					IdleShutdown:    false,
+					StartedAt:       time.Now().UTC(),
+				}
+				if req.Mode == ModeShutdown {
+					shutdownCalls.Add(1)
+				}
+				_ = WriteJSONFrame(c, FrameWelcome, resp)
+			}(conn)
+		}
+	}()
+
+	list, err := ListInDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || !list[0].SafeShutdown || list[0].IdleShutdown {
+		t.Fatalf("unexpected legacy daemon capabilities: %+v", list)
+	}
+
+	// Idle-only shutdown MUST refuse without sending ModeShutdown RPC.
+	if err := RequestIdleShutdown(sockPath, time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected ErrShutdownRefused for legacy daemon lacking IdleShutdown, got %v", err)
+	}
+	if err := StopIdleDaemon(list[0], time.Second); !errors.Is(err, ErrShutdownRefused) {
+		t.Fatalf("expected StopIdleDaemon to refuse legacy daemon lacking IdleShutdown, got %v", err)
+	}
+	if shutdownCalls.Load() != 0 {
+		t.Fatalf("must not send ModeShutdown to legacy daemon lacking IdleShutdown, got %d calls", shutdownCalls.Load())
+	}
+
+	// Manual non-force shutdown path (e.g. --kill-daemon) remains available.
+	if err := RequestShutdown(sockPath, false, time.Second); err != nil {
+		t.Fatalf("expected manual RequestShutdown to still succeed on SafeShutdown daemon: %v", err)
+	}
+	if shutdownCalls.Load() != 1 {
+		t.Fatalf("expected 1 manual ModeShutdown call, got %d", shutdownCalls.Load())
+	}
+}

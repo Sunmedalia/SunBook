@@ -167,12 +167,13 @@ func TestRunSelfUpdateStopsOnlyIdleOlderDaemons(t *testing.T) {
 	}
 
 	fakeDaemons := []daemon.Info{
-		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 2, DirtyDocs: 0, Terminals: 0},
-		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
-		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1},
-		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0},
-		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
-		{ID: "old-race", PID: 106, Root: "/proj/old-race", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 2, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-legacy", PID: 107, Root: "/proj/old-legacy", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: false},
+		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-race", PID: 106, Root: "/proj/old-race", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
 	}
 	var stopAttempted []string
 	var out, errOut bytes.Buffer
@@ -201,14 +202,14 @@ func TestRunSelfUpdateStopsOnlyIdleOlderDaemons(t *testing.T) {
 	if !strings.Contains(out.String(), "Updated SunBook v0.5.5 -> v0.5.6") {
 		t.Fatalf("missing update summary:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "Stopped 1 idle older daemon(s); kept 4 active or unsaved daemon(s).") {
+	if !strings.Contains(out.String(), "Stopped 1 idle older daemon(s); kept 5 active, legacy, or unsaved daemon(s).") {
 		t.Fatalf("unexpected daemon stop summary:\n%s", out.String())
 	}
 	// Target-version daemon must never appear in stderr warnings.
 	if strings.Contains(errOut.String(), "new-idle") {
 		t.Fatalf("target-version daemon should not be flagged as older:\n%s", errOut.String())
 	}
-	for _, want := range []string{"/proj/old-attached", "/proj/old-term", "/proj/old-dirty", "/proj/old-race"} {
+	for _, want := range []string{"/proj/old-attached", "/proj/old-term", "/proj/old-dirty", "/proj/old-legacy", "/proj/old-race"} {
 		if !strings.Contains(errOut.String(), want) {
 			t.Fatalf("expected kept warning for %s:\n%s", want, errOut.String())
 		}
@@ -216,5 +217,96 @@ func TestRunSelfUpdateStopsOnlyIdleOlderDaemons(t *testing.T) {
 	gotBin, _ := os.ReadFile(bin)
 	if !bytes.Contains(gotBin, []byte("new-0.5.6")) {
 		t.Fatalf("expected binary on disk to be replaced")
+	}
+}
+
+func TestRunSelfUpdateReportsRegistryErrorAndRetriesCleanupWhenUpToDate(t *testing.T) {
+	archive, hash := makeCLIArchive(t, "linux", []byte("new-0.5.6"))
+	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(bin, []byte("old-0.5.5"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	archiveDownloads := 0
+	u := updater.Updater{
+		RepoURL:             updater.DefaultRepoURL,
+		AutoFallbackGHProxy: true,
+		GOOS:                "linux",
+		GOARCH:              "amd64",
+		ExecutablePath:      bin,
+		VerifyBinary:        func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: cliRoundTrip(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case updater.DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sums)), Header: make(http.Header), Request: r}, nil
+				case updater.DefaultRepoURL + "/releases/download/v0.5.6/sunbook_0.5.6_linux_amd64.tar.gz":
+					archiveDownloads++
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archive)), ContentLength: int64(len(archive)), Header: make(http.Header), Request: r}, nil
+				default:
+					return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+				}
+			}),
+		},
+	}
+
+	// Run 1: Binary updates, but daemon registry listing fails -> MUST NOT swallow error.
+	var out, errOut bytes.Buffer
+	binfoOld := ui.BuildInfo{Version: "0.5.5", RawBuildID: "release", ReleaseVersion: "0.5.5"}
+	err := runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfoOld, cliUpdateOptions{
+		StopDaemons: true,
+		Updater:     &u,
+		ListDaemons: func(string) ([]daemon.Info, error) {
+			return nil, errors.New("registry permission denied")
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "registry permission denied") {
+		t.Fatalf("expected daemon list error to be returned, got %v", err)
+	}
+	if !strings.Contains(out.String(), "Updated SunBook v0.5.5 -> v0.5.6") {
+		t.Fatalf("expected update confirmation before registry error:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "registry permission denied") {
+		t.Fatalf("expected registry error on stderr:\n%s", errOut.String())
+	}
+	if archiveDownloads != 1 {
+		t.Fatalf("expected 1 archive download on first run, got %d", archiveDownloads)
+	}
+
+	// Run 2: Already on v0.5.6; user re-runs `sunbook --update --stop-daemons` after fixing
+	// registry / closing terminals -> skips download, still retries idle older daemon cleanup!
+	out.Reset()
+	errOut.Reset()
+	var stopped []string
+	binfoNew := ui.BuildInfo{Version: "0.5.6", RawBuildID: "release", ReleaseVersion: "0.5.6"}
+	err = runSelfUpdate(context.Background(), &out, &errOut, filepath.Join(dir, "config.json"), config.Default(), binfoNew, cliUpdateOptions{
+		StopDaemons: true,
+		Updater:     &u,
+		ListDaemons: func(string) ([]daemon.Info, error) {
+			return []daemon.Info{
+				{ID: "old-idle", PID: 201, Root: "/proj/a", Version: "0.5.5", SafeShutdown: true, IdleShutdown: true},
+				{ID: "old-busy", PID: 202, Root: "/proj/b", Version: "0.5.5", Terminals: 1, SafeShutdown: true, IdleShutdown: true},
+				{ID: "new-cur", PID: 203, Root: "/proj/c", Version: "0.5.6", SafeShutdown: true, IdleShutdown: true},
+			}, nil
+		},
+		StopIdleDaemon: func(info daemon.Info, _ time.Duration) error {
+			stopped = append(stopped, info.ID)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("second run --update --stop-daemons failed: %v", err)
+	}
+	if archiveDownloads != 1 {
+		t.Fatalf("second run should not re-download archive when up to date, downloads=%d", archiveDownloads)
+	}
+	if len(stopped) != 1 || stopped[0] != "old-idle" {
+		t.Fatalf("expected retry cleanup to stop only old-idle, got %v", stopped)
+	}
+	if !strings.Contains(out.String(), "SunBook is already up to date (v0.5.6)") || !strings.Contains(out.String(), "Stopped idle older daemon old-idle") {
+		t.Fatalf("unexpected retry output:\n%s", out.String())
 	}
 }

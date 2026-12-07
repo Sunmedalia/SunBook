@@ -438,6 +438,11 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 			}
 		}
 		if idleOnly {
+			if !pingResp.IdleShutdown {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot safely idle-stop older daemon for %s: daemon does not support atomic idle-shutdown checks; stop manually with 'sunbook --kill-daemon'", pingResp.Root),
+				}
+			}
 			if pingResp.DirtyDocs > 0 {
 				return &UnsavedChangesError{
 					Root:      pingResp.Root,
@@ -666,9 +671,15 @@ func StopDaemon(info Info, force bool, timeout time.Duration) error {
 	return stopDaemonWithOptions(info, force, false, timeout)
 }
 
-// StopIdleDaemon stops a daemon only if it has no attached client, no running
-// terminals, and no unsaved edits, refusing atomically on the daemon before exit.
+// StopIdleDaemon stops a daemon only if it advertises IdleShutdown and has no
+// attached client, no running terminals, and no unsaved edits, refusing
+// atomically on the daemon before exit.
 func StopIdleDaemon(info Info, timeout time.Duration) error {
+	if info.ProtocolVersion != 0 && !info.IdleShutdown {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot safely idle-stop older daemon for %s: daemon does not support atomic idle-shutdown checks; stop manually with 'sunbook --kill-daemon'", info.Root),
+		}
+	}
 	if info.DirtyDocs > 0 {
 		return &UnsavedChangesError{Root: info.Root, DirtyDocs: info.DirtyDocs}
 	}

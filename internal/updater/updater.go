@@ -147,6 +147,8 @@ type Release struct {
 	UntrustedReason   string
 	manifestBytes     []byte
 	signatureBytes    []byte
+	checkedTargetPath string
+	checkedTargetID   *targetIdentity
 }
 
 // AssetFor returns the downloadable archive matching goos/goarch.
@@ -201,7 +203,9 @@ type Updater struct {
 	GOARCH              string
 	ExecutablePath      string
 	ReleasePublicKey    ed25519.PublicKey
+	AllowDowngrade      bool
 	VerifyBinary        func(ctx context.Context, path, expectedVersion string) error
+	ReadBinaryVersion   func(ctx context.Context, path string) (string, error)
 	BeforeSwap          func(ctx context.Context) error
 }
 
@@ -674,6 +678,12 @@ func (u Updater) CheckLatest(ctx context.Context) (Release, error) {
 		manifestBytes:     append([]byte(nil), sumsBytes...),
 		signatureBytes:    append([]byte(nil), sigBytes...),
 	}
+	if _, resolved, rerr := u.resolveExecutablePaths(); rerr == nil {
+		if id, idErr := captureTargetIdentity(resolved); idErr == nil {
+			rel.checkedTargetPath = resolved
+			rel.checkedTargetID = &id
+		}
+	}
 	rel.Notes = u.fetchReleaseNotes(ctx, owner, repo, ver, u.UseGHProxy || route != RouteDirect)
 	return rel, nil
 }
@@ -781,6 +791,98 @@ func sha256FileHex(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ReadInstalledVersion inspects the resolved executable currently on disk and
+// returns its reported SunBook SemVer version.
+func (u Updater) ReadInstalledVersion(ctx context.Context) (string, error) {
+	exe := strings.TrimSpace(u.ExecutablePath)
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return "", err
+		}
+	}
+	if strings.HasSuffix(exe, " (deleted)") {
+		return "", ErrExecutableReplaced
+	}
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", err
+	}
+	if u.ReadBinaryVersion != nil {
+		return u.ReadBinaryVersion(ctx, resolved)
+	}
+	return defaultReadBinaryVersion(ctx, resolved)
+}
+
+func (u Updater) checkOnDiskVersion(ctx context.Context, targetPath, targetReleaseVersion string) error {
+	if u.AllowDowngrade {
+		return nil
+	}
+	var (
+		diskVer string
+		err     error
+	)
+	if u.ReadBinaryVersion != nil {
+		diskVer, err = u.ReadBinaryVersion(ctx, targetPath)
+		if err != nil {
+			return nil
+		}
+	} else {
+		diskVer, err = defaultReadBinaryVersion(ctx, targetPath)
+		if err != nil {
+			return nil
+		}
+	}
+	if _, _, _, _, ok := ParseSemver(diskVer); !ok {
+		return nil
+	}
+	if CompareSemver(targetReleaseVersion, diskVer) <= 0 {
+		return fmt.Errorf("%w: %s on disk is already v%s (cannot replace with v%s without --force)", ErrTargetChanged, targetPath, strings.TrimPrefix(strings.TrimSpace(diskVer), "v"), targetReleaseVersion)
+	}
+	return nil
+}
+
+func looksExecutableOnHost(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 2 {
+		return false
+	}
+	if hdr[0] == '#' && hdr[1] == '!' {
+		return true
+	}
+	return n == 4 && validExecutableMagic(hdr[:], runtime.GOOS)
+}
+
+func defaultReadBinaryVersion(ctx context.Context, binPath string) (string, error) {
+	if !looksExecutableOnHost(binPath) {
+		return "", errors.New("binary header is not executable on this host")
+	}
+	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, binPath, "--version")
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", err
+	}
+	got := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(got, "SunBook ") {
+		return "", fmt.Errorf("unexpected --version output %q", got)
+	}
+	ver := strings.TrimSpace(strings.TrimPrefix(got, "SunBook "))
+	if _, _, _, _, ok := ParseSemver(ver); !ok {
+		return "", fmt.Errorf("non-semver version %q", ver)
+	}
+	return ver, nil
 }
 
 func (u Updater) validateReleaseTrust(rel Release, asset PlatformAsset) error {
@@ -909,6 +1011,14 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("capture target binary identity %s: %w", targetPath, err)
 	}
+	if rel.checkedTargetID != nil {
+		if rel.checkedTargetPath != targetPath || !rel.checkedTargetID.matches(initialID) {
+			return ApplyResult{}, fmt.Errorf("%w: %s changed since update check", ErrTargetChanged, targetPath)
+		}
+	}
+	if err := u.checkOnDiskVersion(ctx, targetPath, rel.Version); err != nil {
+		return ApplyResult{}, err
+	}
 
 	preferProxy := rel.Route == RouteGHProxyFallback && u.AutoFallbackGHProxy && !u.UseGHProxy
 	initRoute := RouteDirect
@@ -1007,6 +1117,12 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 		currentID, idErr := captureTargetIdentity(targetPath)
 		if idErr != nil || !initialID.matches(currentID) {
 			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
+		}
+		if rel.checkedTargetID != nil && !rel.checkedTargetID.matches(currentID) {
+			return fmt.Errorf("%w: %s", ErrTargetChanged, targetPath)
+		}
+		if err := u.checkOnDiskVersion(ctx, targetPath, rel.Version); err != nil {
+			return err
 		}
 		if err := renameBinary(stagedPath, targetPath); err != nil {
 			return fmt.Errorf("replace executable %s: %w", targetPath, err)

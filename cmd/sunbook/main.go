@@ -154,8 +154,8 @@ func run() (int, error) {
 	force := flag.Bool("force", false, "force stop background daemon(s) even when buffers have unsaved changes, or force reinstall with --update")
 	checkUpdate := flag.Bool("check-update", false, "check GitHub Releases for a newer SunBook version")
 	selfUpdate := flag.Bool("update", false, "download, verify, and install the latest SunBook release from GitHub")
-	updateGHProxy := flag.Bool("gh-proxy", false, "route --check-update / --update requests through gh-proxy.com directly")
-	stopDaemons := flag.Bool("stop-daemons", false, "safely stop running background daemons after --update (skips daemons with unsaved changes)")
+	updateGHProxy := flag.Bool("gh-proxy", false, "use gh-proxy.com to accelerate release archive downloads (SHA256SUMS requires direct GitHub HTTPS unless a release signing public key is embedded)")
+	stopDaemons := flag.Bool("stop-daemons", false, "safely stop idle older background daemons after --update (also retries cleanup when already up to date)")
 	showVersion := flag.Bool("version", false, "print version")
 	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
 

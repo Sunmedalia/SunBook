@@ -373,12 +373,13 @@ func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T)
 	}
 
 	remaining := []DaemonInfo{
-		{ID: "self", PID: 100, Root: root, Version: "0.5.5", Attached: true},
-		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
-		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
-		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1},
-		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0},
-		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0},
+		{ID: "self", PID: 100, Root: root, Version: "0.5.5", Attached: true, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-idle", PID: 101, Root: "/proj/old-idle", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-attached", PID: 102, Root: "/proj/old-attached", Version: "0.5.5", Attached: true, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-term", PID: 103, Root: "/proj/old-term", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 1, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-dirty", PID: 104, Root: "/proj/old-dirty", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 1, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
+		{ID: "old-legacy", PID: 106, Root: "/proj/old-legacy", Version: "0.5.5", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: false},
+		{ID: "new-idle", PID: 105, Root: "/proj/new-idle", Version: "0.5.6", Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, SafeShutdown: true, IdleShutdown: true},
 	}
 	var stopped []string
 	a.daemon = &DaemonHost{
@@ -416,9 +417,9 @@ func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T)
 		t.Fatalf("unexpected Settings summary after update: %q", summary)
 	}
 
-	// Only 1 of the 4 other older daemons is truly idle; new-idle (0.5.6) is ignored.
-	if got := len(a.otherOlderDaemons()); got != 4 {
-		t.Fatalf("otherOlderDaemons = %d, want 4", got)
+	// Only 1 of the 5 other older daemons is truly idle with IdleShutdown; new-idle (0.5.6) is ignored.
+	if got := len(a.otherOlderDaemons()); got != 5 {
+		t.Fatalf("otherOlderDaemons = %d, want 5", got)
 	}
 	if got := len(a.otherIdleOlderDaemons()); got != 1 {
 		t.Fatalf("otherIdleOlderDaemons = %d, want 1", got)
@@ -449,8 +450,8 @@ func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T)
 	if len(stopped) != 1 || stopped[0] != "old-idle" {
 		t.Fatalf("stopped = %v, want [old-idle]", stopped)
 	}
-	if len(a.otherOlderDaemons()) != 3 {
-		t.Fatalf("expected 3 active/dirty older daemons to remain, got %+v", a.otherOlderDaemons())
+	if len(a.otherOlderDaemons()) != 4 {
+		t.Fatalf("expected 4 active/legacy/dirty older daemons to remain, got %+v", a.otherOlderDaemons())
 	}
 }
 

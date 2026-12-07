@@ -938,6 +938,157 @@ func TestApplyRejectsConcurrentTargetReplacement(t *testing.T) {
 	}
 }
 
+func TestApplyRejectsReplacementBetweenCheckAndDownload(t *testing.T) {
+	goos, goarch := "linux", "amd64"
+	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes")...)
+	arch56 := buildTarGz(t, tarEntry{name: "sunbook", body: bin56})
+	hash56 := sha256Hex(arch56)
+	name56 := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sums56 := fmt.Sprintf("%s  %s\n", hash56, name56)
+
+	bin57 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.7-bytes")...)
+	arch57 := buildTarGz(t, tarEntry{name: "sunbook", body: bin57})
+	hash57 := sha256Hex(arch57)
+	name57 := fmt.Sprintf("sunbook_0.5.7_%s_%s.tar.gz", goos, goarch)
+	sums57 := fmt.Sprintf("%s  %s\n", hash57, name57)
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(targetBin, []byte("sunbook-0.5.5-initial"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	downloaded56 := false
+	u56 := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		VerifyBinary:   func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sums56), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + name56:
+					downloaded56 = true
+					return makeResponse(r, http.StatusOK, arch56, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+	u57 := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		VerifyBinary:   func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sums57), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.7/" + name57:
+					return makeResponse(r, http.StatusOK, arch57, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	// Process A checks and discovers v0.5.6 against initial v0.5.5 on disk.
+	rel56, err := u56.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest(v0.5.6) failed: %v", err)
+	}
+
+	// Before Process A starts downloading, Process B checks and installs v0.5.7.
+	rel57, err := u57.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest(v0.5.7) failed: %v", err)
+	}
+	if _, err := u57.Apply(context.Background(), rel57, "0.5.5", nil); err != nil {
+		t.Fatalf("Apply(v0.5.7) failed: %v", err)
+	}
+
+	// Now Process A tries to Apply v0.5.6 -> MUST fail before downloading and keep v0.5.7.
+	_, err = u56.Apply(context.Background(), rel56, "0.5.5", nil)
+	if !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("expected ErrTargetChanged when target replaced between CheckLatest and Apply, got %v", err)
+	}
+	if downloaded56 {
+		t.Fatal("stale Apply should reject before downloading archive")
+	}
+	got, _ := os.ReadFile(targetBin)
+	if !bytes.Equal(got, bin57) {
+		t.Fatalf("target binary was downgraded; got %q", string(got))
+	}
+}
+
+func TestApplyRejectsDowngradeOfOnDiskNewerBinaryUnlessForced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub test")
+	}
+	goos, goarch := runtime.GOOS, runtime.GOARCH
+	bin56 := append(fakeMagicForOS(goos), []byte("sunbook-0.5.6-bytes")...)
+	arch56 := buildTarGz(t, tarEntry{name: "sunbook", body: bin56})
+	hash56 := sha256Hex(arch56)
+	name56 := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sums56 := fmt.Sprintf("%s  %s\n", hash56, name56)
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	// Simulate macOS case where v0.5.7 is ALREADY installed on disk before an
+	// older running v0.5.5 process even calls CheckLatest.
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho 'SunBook 0.5.7'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	u := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		VerifyBinary:   func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sums56), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + name56:
+					return makeResponse(r, http.StatusOK, arch56, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	rel56, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest failed: %v", err)
+	}
+
+	// Default (AllowDowngrade=false) MUST refuse replacing on-disk v0.5.7 with v0.5.6.
+	if _, err := u.Apply(context.Background(), rel56, "0.5.5", nil); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("expected ErrTargetChanged refusing downgrade of on-disk v0.5.7, got %v", err)
+	}
+
+	// Explicit --force (AllowDowngrade=true) preserves intentional downgrade/reinstall.
+	uForce := u
+	uForce.AllowDowngrade = true
+	if _, err := uForce.Apply(context.Background(), rel56, "0.5.5", nil); err != nil {
+		t.Fatalf("expected AllowDowngrade=true to allow explicit downgrade: %v", err)
+	}
+	got, _ := os.ReadFile(targetBin)
+	if !bytes.Equal(got, bin56) {
+		t.Fatalf("expected forced downgrade to install v0.5.6")
+	}
+}
+
 func TestResolveTargetBinaryGuards(t *testing.T) {
 	uDel := Updater{ExecutablePath: "/usr/local/bin/sunbook (deleted)"}
 	if _, err := uDel.ResolveTargetBinary(); !errors.Is(err, ErrExecutableReplaced) {
@@ -992,5 +1143,74 @@ func TestDefaultVerifyBinaryExecutesStub(t *testing.T) {
 	}
 	if err := defaultVerifyBinary(context.Background(), goodStub, "0.5.7"); err == nil {
 		t.Fatal("expected mismatched version to fail verification")
+	}
+}
+
+func TestEmbeddedReleasePublicKeyVerifiesSignedProxyUpdate(t *testing.T) {
+	pub, priv := generateTestKeypair(t)
+	prevHex := defaultReleasePublicKeyHex
+	defaultReleasePublicKeyHex = hex.EncodeToString(pub)
+	t.Cleanup(func() { defaultReleasePublicKeyHex = prevHex })
+
+	goos, goarch := "linux", "amd64"
+	binPayload := append(fakeMagicForOS(goos), []byte("embedded-key-0.5.6")...)
+	archive := buildTarGz(t, tarEntry{name: "sunbook", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.tar.gz", goos, goarch)
+	sumsBody := []byte(fmt.Sprintf("%s  %s\n", archiveHash, archiveName))
+	sigBody, err := SignManifest(priv, sumsBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook")
+	if err := os.WriteFile(targetBin, []byte("old-0.5.5"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Note ReleasePublicKey is nil: updater relies solely on defaultReleasePublicKeyHex
+	// injected by package_release.py -ldflags.
+	u := Updater{
+		RepoURL:             DefaultRepoURL,
+		UseGHProxy:          true,
+		AutoFallbackGHProxy: true,
+		GOOS:                goos,
+		GOARCH:              goarch,
+		ExecutablePath:      targetBin,
+		VerifyBinary:        func(context.Context, string, string) error { return nil },
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if !strings.HasPrefix(r.URL.String(), GHProxyPrefix) {
+					return nil, errors.New("direct GitHub blocked")
+				}
+				inner := strings.TrimPrefix(r.URL.String(), GHProxyPrefix)
+				switch inner {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, sumsBody, nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/SHA256SUMS.sig":
+					return makeResponse(r, http.StatusOK, []byte(sigBody), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + archiveName:
+					return makeResponse(r, http.StatusOK, archive, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	rel, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest with embedded pubkey failed: %v", err)
+	}
+	if !rel.SignatureVerified || !rel.ChecksumTrusted || rel.Route != RouteGHProxy {
+		t.Fatalf("expected verified gh-proxy release via embedded pubkey, got %+v", rel)
+	}
+	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
+	if err != nil {
+		t.Fatalf("Apply with embedded pubkey failed: %v", err)
+	}
+	if res.Route != RouteGHProxy {
+		t.Fatalf("res.Route = %q, want %q", res.Route, RouteGHProxy)
 	}
 }

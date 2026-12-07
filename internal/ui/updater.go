@@ -118,7 +118,7 @@ func (a *App) otherOlderDaemons() []DaemonInfo {
 func (a *App) otherIdleOlderDaemons() []DaemonInfo {
 	var out []DaemonInfo
 	for _, d := range a.otherOlderDaemons() {
-		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 {
+		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 || !d.IdleShutdown {
 			continue
 		}
 		out = append(out, d)
@@ -287,6 +287,7 @@ func (a *App) applyAppUpdate(allowSameOrDowngrade bool) {
 		return
 	}
 	u := a.appUpdaterClient()
+	u.AllowDowngrade = allowSameOrDowngrade
 	if disp, preErr := u.InspectExecutablePath(); preErr != nil {
 		a.appUpdateExecDisplay = disp
 		a.appUpdatePreflightErr = preErr

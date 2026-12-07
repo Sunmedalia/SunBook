@@ -222,12 +222,20 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 			} else {
 				fmt.Fprintf(out, "SunBook is already up to date (%s).\n", rel.Tag)
 			}
-			return nil
+		} else {
+			fmt.Fprintf(out, "Current SunBook %s is newer than latest GitHub release %s. Re-run with --force to downgrade.\n", buildLabel(binfo), rel.Tag)
 		}
-		fmt.Fprintf(out, "Current SunBook %s is newer than latest GitHub release %s. Re-run with --force to downgrade.\n", buildLabel(binfo), rel.Tag)
+		if opts.StopDaemons {
+			installedVer := binfo.Version
+			if diskVer, derr := u.ReadInstalledVersion(ctx); derr == nil && updater.CompareSemver(diskVer, installedVer) > 0 {
+				installedVer = diskVer
+			}
+			return handlePostUpdateDaemons(out, errOut, cfgPath, installedVer, true, opts)
+		}
 		return nil
 	}
 
+	u.AllowDowngrade = opts.ForceReinstall
 	var lastStage updater.ProgressStage
 	var lastRoute updater.Route
 	res, err := u.Apply(ctx, rel, binfo.Version, func(p updater.Progress) {
@@ -252,7 +260,10 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 	}
 
 	fmt.Fprintf(out, "Updated SunBook v%s -> v%s (%s) via %s\n", res.FromVersion, res.ToVersion, res.TargetPath, routeSummary(res.Route, res.DirectError))
+	return handlePostUpdateDaemons(out, errOut, cfgPath, res.ToVersion, opts.StopDaemons, opts)
+}
 
+func handlePostUpdateDaemons(out, errOut io.Writer, cfgPath, targetVersion string, stopDaemons bool, opts cliUpdateOptions) error {
 	listFn := opts.ListDaemons
 	stopIdleFn := opts.StopIdleDaemon
 	if listFn == nil && daemon.Supported() {
@@ -265,24 +276,33 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 		return nil
 	}
 	daemons, listErr := listFn(cfgPath)
-	if listErr != nil || len(daemons) == 0 {
-		return nil
+	if listErr != nil {
+		fmt.Fprintf(errOut, "sunbook: failed to list background daemons: %v\n", listErr)
+		return fmt.Errorf("list background daemons: %w", listErr)
 	}
 
 	var older []daemon.Info
 	for _, info := range daemons {
-		if isOlderDaemonVersion(info.Version, res.ToVersion) {
+		if isOlderDaemonVersion(info.Version, targetVersion) {
 			older = append(older, info)
 		}
 	}
 	if len(older) == 0 {
+		if stopDaemons {
+			fmt.Fprintln(out, "No older background daemons running.")
+		}
 		return nil
 	}
 
-	if opts.StopDaemons && stopIdleFn != nil {
+	if stopDaemons && stopIdleFn != nil {
 		stopped := 0
 		skipped := 0
 		for _, info := range older {
+			if !info.IdleShutdown {
+				skipped++
+				fmt.Fprintf(errOut, "sunbook: kept older daemon %s (pid %d, %s): daemon lacks atomic idle-shutdown checks; stop manually with 'sunbook --kill-daemon'\n", info.ID, info.PID, info.Root)
+				continue
+			}
 			if reason := daemonBusyReason(info); reason != "" {
 				skipped++
 				fmt.Fprintf(errOut, "sunbook: kept active/unsaved daemon %s (pid %d, %s): %s\n", info.ID, info.PID, info.Root, reason)
@@ -297,7 +317,7 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 			fmt.Fprintf(out, "Stopped idle older daemon %s (pid %d) for %s\n", info.ID, info.PID, info.Root)
 		}
 		if skipped > 0 {
-			fmt.Fprintf(out, "Stopped %d idle older daemon(s); kept %d active or unsaved daemon(s).\n", stopped, skipped)
+			fmt.Fprintf(out, "Stopped %d idle older daemon(s); kept %d active, legacy, or unsaved daemon(s).\n", stopped, skipped)
 		}
 		return nil
 	}
@@ -309,11 +329,14 @@ func runSelfUpdate(ctx context.Context, out, errOut io.Writer, cfgPath string, c
 			ver = "v" + info.Version + ", "
 		}
 		state := "idle"
+		if !info.IdleShutdown {
+			state = "legacy (manual stop required)"
+		}
 		if reason := daemonBusyReason(info); reason != "" {
 			state = reason
 		}
 		fmt.Fprintf(out, "  - %s (%spid %d, %d docs, %s) %s\n", info.ID, ver, info.PID, info.OpenDocs, state, info.Root)
 	}
-	fmt.Fprintln(out, "Run 'sunbook --kill-all-daemons' (or 'sunbook --update --stop-daemons' for idle daemons) to switch them to the new version.")
+	fmt.Fprintln(out, "Run 'sunbook --update --stop-daemons' to stop idle older daemons, or 'sunbook --kill-all-daemons' to stop all daemons.")
 	return nil
 }
