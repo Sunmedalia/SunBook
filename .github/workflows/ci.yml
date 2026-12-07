@@ -23,6 +23,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
@@ -96,24 +100,29 @@ jobs:
       - name: Verify standalone release package
         shell: bash
         run: |
-          version=$(go run ./cmd/sunbook --version | awk '{print $2}')
+          version=$(go run ./cmd/sunbook --version | tr -d '\r' | awk '{print $2}')
           target_os=$(go env GOOS)
           target_arch=$(go env GOARCH)
           package_dir=$(mktemp -d)
           trap 'rm -rf "$package_dir"' EXIT
           if [ "$RUNNER_OS" = "Windows" ]; then
+            win_package_dir=$(cygpath -m "$package_dir")
             PY=python
-            "$PY" scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$package_dir"
-            "$PY" scripts/verify_release.py "$package_dir"/*.zip
-            "$PY" -m zipfile -e "$package_dir/sunbook_${version}_${target_os}_${target_arch}.zip" "$package_dir"
-            cd "$package_dir"
-            test "$(./sunbook.exe --version | tr -d '\r')" = "SunBook $version"
-            ./sunbook.exe --config "$package_dir/config.json" --doctor
+            "$PY" scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$win_package_dir"
+            "$PY" scripts/verify_release.py "$win_package_dir"/*.zip
+            "$PY" -m zipfile -e "$win_package_dir/sunbook_${version}_${target_os}_${target_arch}.zip" "$win_package_dir"
+            (
+              cd "$package_dir"
+              test "$(./sunbook.exe --version | tr -d '\r')" = "SunBook $version"
+              ./sunbook.exe --config "$win_package_dir/config.json" --doctor
+            )
           else
             python3 scripts/package_release.py --version "$version" --os "$target_os" --arch "$target_arch" --output "$package_dir"
             python3 scripts/verify_release.py "$package_dir"/*.tar.gz
             tar -xzf "$package_dir/sunbook_${version}_${target_os}_${target_arch}.tar.gz" -C "$package_dir"
-            cd "$package_dir"
-            test "$(./sunbook --version)" = "SunBook $version"
-            ./sunbook --config "$package_dir/config.json" --doctor
+            (
+              cd "$package_dir"
+              test "$(./sunbook --version)" = "SunBook $version"
+              ./sunbook --config "$package_dir/config.json" --doctor
+            )
           fi
