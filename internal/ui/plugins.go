@@ -102,8 +102,8 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 	}
 	// Preserve native local plugins' lightweight status-bar polling while
 	// providing full host metrics (including sanitized top processes) for
-	// Remote-SSH workspaces, Wasm plugins, and explicit detail/popover calls.
-	if !ws.Target().IsRemote && !manifest.IsWasm() && !includeLocal {
+	// Remote-SSH workspaces and explicit detail/popover calls.
+	if !ws.Target().IsRemote && !includeLocal {
 		return nil, ""
 	}
 	var diskPaths []string
@@ -758,7 +758,7 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
-	if status.State != plugin.Invalid {
+	if pluginInstalledOnDisk(status) {
 		if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
 			items = append(items, item{
 				Label:     "Update to " + upd.Version + "…",
@@ -825,7 +825,9 @@ func (a *App) pluginDetails() {
 	if status.Entry.Manifest.Description != "" {
 		body = append(body, status.Entry.Manifest.Description)
 	}
-	body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	if status.State != plugin.Invalid {
+		body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	}
 	if status.Entry.Manifest.HasLanguageServers() {
 		var parts []string
 		for _, ls := range status.Entry.Manifest.LanguageServers {
@@ -1668,7 +1670,7 @@ func (a *App) drawPlugins() {
 		color := a.pluginStateColor(s.State)
 		a.put(r.X+1, y, 1, "●", style.Foreground(color))
 
-		// Right-aligned compact tags (command count / settings gear / wasm / LSP).
+		// Right-aligned compact tags (command count / settings gear / LSP).
 		rightTag := ""
 		if s.Entry.Manifest.IsDeclarative() && s.Entry.Manifest.HasLanguageServers() {
 			rightTag = "LSP"
@@ -1682,8 +1684,6 @@ func (a *App) drawPlugins() {
 			}
 		} else if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" {
 			rightTag = "⚙"
-		} else if s.Entry.Manifest.IsWasm() {
-			rightTag = "wasm"
 		}
 		nameLimit := cardW - 4
 		if rightTag != "" && cardW >= 16 {
@@ -1804,9 +1804,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 	endY := r.Y + r.H
 	if y < endY {
 		runtimeTag := "sandbox"
-		if sel.Entry.Manifest.IsWasm() {
-			runtimeTag = "wasm"
-		} else if sel.Entry.Manifest.IsDeclarative() {
+		if sel.Entry.Manifest.IsDeclarative() {
 			runtimeTag = "lsp"
 		}
 		permLine := pluginPermissionSummary(sel.Entry.Manifest) + " · " + runtimeTag

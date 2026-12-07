@@ -42,7 +42,7 @@ rm -rf "$tmp"
 
 发布时将 `dist/marketplace/packages/*.zip` 与 `SHA256SUMS` 上传至 `SunBook-plugins` 的 GitHub Release，仅提交 `index-v2.json` 到仓库主分支。
 
-`schemaVersion: 2` 条目新增可选 `platforms` 映射（如 `"darwin/arm64"` → `{ "url", "sha256", "runtime" }`），也允许继续提供顶层通用 `url` / `sha256`（用于脚本或 WASM 插件）。新客户端会按当前 `GOOS/GOARCH` 自动匹配产物；若默认 `index-v2.json` 返回 404，则自动回退读取 `index.json`。
+`schemaVersion: 2` 条目新增可选 `platforms` 映射（如 `"darwin/arm64"` → `{ "url", "sha256", "runtime" }`），也允许继续提供顶层通用 `url` / `sha256`（用于跨平台脚本或声明式 LSP 插件）。新客户端会按当前 `GOOS/GOARCH` 自动匹配产物；若默认 `index-v2.json` 返回 404，则自动回退读取 `index.json`。
 
 ## 旧版 Python 示例包（Schema v1）
 

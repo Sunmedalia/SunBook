@@ -55,24 +55,6 @@ func TestManifestSystemMetricsValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("valid-wasm-plugin", func(t *testing.T) {
-		dir := writeTestManifestDir(t, "metrics-wasm", map[string]any{
-			"id":          "metrics-wasm",
-			"name":        "Metrics Wasm",
-			"version":     "1.0.0",
-			"apiVersion":  1,
-			"runtime":     "wasm",
-			"module":      "plugin.wasm",
-			"permissions": []string{"system.metrics"},
-			"commands":    []map[string]any{{"id": "show", "title": "Show"}},
-		}, map[string][]byte{
-			"plugin.wasm": {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00},
-		})
-		if _, err := ReadManifest(dir); err != nil {
-			t.Fatalf("expected wasm system.metrics manifest to pass, got: %v", err)
-		}
-	})
-
 	t.Run("reject-declarative-system-metrics", func(t *testing.T) {
 		dir := writeTestManifestDir(t, "decl-metrics", map[string]any{
 			"id":          "decl-metrics",

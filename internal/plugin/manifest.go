@@ -139,7 +139,6 @@ type Manifest struct {
 	APIVersion          int                     `json:"apiVersion"`
 	Description         string                  `json:"description,omitempty"`
 	Runtime             string                  `json:"runtime,omitempty"`
-	Module              string                  `json:"module,omitempty"`
 	Command             []string                `json:"command,omitempty"`
 	Permissions         []string                `json:"permissions"`
 	Commands            []Command               `json:"commands"`
@@ -151,7 +150,6 @@ type Manifest struct {
 	SettingsTestCommand string                  `json:"settingsTestCommand,omitempty"`
 }
 
-func (m Manifest) IsWasm() bool             { return m.Runtime == "wasm" }
 func (m Manifest) IsDeclarative() bool      { return m.Runtime == "declarative" }
 func (m Manifest) HasLanguageServers() bool { return len(m.LanguageServers) > 0 }
 
@@ -183,6 +181,45 @@ type Entry struct {
 
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,63}$`)
 var version = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$`)
+
+// ErrRemovedWasmRuntime is returned when a manifest still declares the removed
+// WebAssembly WASI runtime ("wasm").
+var ErrRemovedWasmRuntime = errors.New(`plugin runtime "wasm" (WebAssembly WASI) has been removed; update to a process plugin from Store or reinstall a local process package`)
+
+func probeRemovedWasmManifest(raw []byte, dir string) (Manifest, bool) {
+	var legacy struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Version     string `json:"version"`
+		APIVersion  int    `json:"apiVersion"`
+		Description string `json:"description"`
+		Runtime     string `json:"runtime"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&legacy); err != nil {
+		return Manifest{}, false
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return Manifest{}, false
+	}
+	if legacy.Runtime != "wasm" {
+		return Manifest{}, false
+	}
+	m := Manifest{Runtime: "wasm"}
+	if identifier.MatchString(legacy.ID) && legacy.ID == filepath.Base(dir) {
+		m.ID = legacy.ID
+		if label(legacy.Name, 80) {
+			m.Name = legacy.Name
+		}
+		if version.MatchString(legacy.Version) && legacy.APIVersion == ProtocolVersion {
+			m.Version = legacy.Version
+		}
+		if utf8.RuneCountInString(legacy.Description) <= 500 {
+			m.Description = legacy.Description
+		}
+	}
+	return m, true
+}
 
 func label(s string, max int) bool {
 	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= max && strings.IndexFunc(s, unicode.IsControl) < 0
@@ -225,6 +262,10 @@ func ReadManifest(dir string) (Entry, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&entry.Manifest); err != nil {
+		if legacy, ok := probeRemovedWasmManifest(raw, dir); ok {
+			entry.Manifest = legacy
+			return entry, ErrRemovedWasmRuntime
+		}
 		return entry, fmt.Errorf("manifest: %w", err)
 	}
 	if decoder.Decode(new(any)) != io.EOF {
@@ -240,15 +281,15 @@ func ReadManifest(dir string) (Entry, error) {
 	if m.APIVersion != ProtocolVersion {
 		return entry, fmt.Errorf("unsupported plugin API %d; host supports %d", m.APIVersion, ProtocolVersion)
 	}
-	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "wasm" && m.Runtime != "declarative" {
+	if m.Runtime == "wasm" {
+		return entry, ErrRemovedWasmRuntime
+	}
+	if m.Runtime != "" && m.Runtime != "process" && m.Runtime != "declarative" {
 		return entry, fmt.Errorf("unsupported plugin runtime %q", m.Runtime)
 	}
 	if m.IsDeclarative() {
 		if len(m.Command) != 0 {
 			return entry, errors.New("declarative plugins must not declare command")
-		}
-		if m.Module != "" {
-			return entry, errors.New("declarative plugins must not declare module")
 		}
 		if len(m.Commands) != 0 {
 			return entry, errors.New("declarative plugins must not declare commands")
@@ -268,17 +309,7 @@ func ReadManifest(dir string) (Entry, error) {
 		if len(m.LanguageServers) == 0 {
 			return entry, errors.New("declarative plugins must declare at least one languageServer")
 		}
-	} else if m.IsWasm() {
-		if len(m.Command) != 0 {
-			return entry, errors.New("wasm plugins must declare module instead of command")
-		}
-		if err := validateWasmModulePath(dir, m.Module); err != nil {
-			return entry, err
-		}
 	} else {
-		if m.Module != "" {
-			return entry, errors.New("module is only valid when runtime is \"wasm\"")
-		}
 		if len(m.Command) == 0 || len(m.Command) > 32 {
 			return entry, errors.New("command must be an argv array of 1–32 entries")
 		}
@@ -295,9 +326,6 @@ func ReadManifest(dir string) (Entry, error) {
 		}
 		if m.IsDeclarative() && p != LSPServer {
 			return entry, fmt.Errorf("declarative plugins do not support the %s permission", p)
-		}
-		if m.IsWasm() && (p == Network || p == WriteTerminal || p == LSPServer) {
-			return entry, fmt.Errorf("wasm plugins do not support the %s permission", p)
 		}
 		if permissions[p] {
 			return entry, errors.New("duplicate permission")
@@ -495,21 +523,6 @@ func validToolbarIcon(icon string) bool {
 	return false
 }
 
-func validateWasmModulePath(dir, mod string) error {
-	if mod == "" || len(mod) > 256 || strings.ContainsRune(mod, 0) || strings.HasPrefix(mod, "/") || strings.Contains(mod, "\\") {
-		return errors.New("invalid wasm module path")
-	}
-	clean := filepath.Clean(filepath.FromSlash(mod))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || !strings.HasSuffix(strings.ToLower(clean), ".wasm") {
-		return errors.New("wasm module must be a relative .wasm file inside the plugin directory")
-	}
-	f, err := openPluginFile(filepath.Join(dir, clean))
-	if err != nil {
-		return fmt.Errorf("wasm module: %w", err)
-	}
-	_ = f.Close()
-	return nil
-}
 func Discover(dir string) ([]Entry, error) {
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -525,8 +538,17 @@ func Discover(dir string) ([]Entry, error) {
 		}
 		entry, err := ReadManifest(filepath.Join(dir, d.Name()))
 		if err != nil {
+			if entry.Manifest.ID != d.Name() {
+				entry.Manifest.Version = ""
+				entry.Manifest.Name = ""
+			}
 			entry.Manifest.ID = d.Name()
-			entry.Manifest.Name = d.Name()
+			if !label(entry.Manifest.Name, 80) {
+				entry.Manifest.Name = d.Name()
+			}
+			if !version.MatchString(entry.Manifest.Version) {
+				entry.Manifest.Version = ""
+			}
 			entry.Error = err.Error()
 		}
 		found = append(found, entry)

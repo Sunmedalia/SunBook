@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **移除 WebAssembly WASI 插件运行时与 `wazero` 依赖**：插件执行模型统一收口为受沙箱隔离的外部进程（`process`）与宿主托管声明式 LSP（`declarative`），不再支持 `"runtime": "wasm"` 及 `"module"` 字段，并减小主程序二进制体积。
+  - **升级与迁移指引**：已安装的旧版 WASI 插件在升级后会标记为 `invalid` 并显示明确的运行时移除提示，不会被启动。
+    - **自定义商店已有更高版本进程包**：打开 **Plugins → Store…**（`Upd` 标签或预览区 **Update**）或在插件详情页点击 **Update to X.Y.Z…** 直接升级，宿主会校验 SHA-256、原子替换插件目录并自动保留 `.plugin-settings.json`，完成后重新审核权限即可启用。
+    - **本地安装的第三方 WASI 包**：先备份配置文件旁的 `<config>.plugin-settings.json`（例如 `config.json.plugin-settings.json`），在插件详情页执行 **Disable configured plugin**（若先前已启用）与 **Remove plugin…** 移除旧包，再通过 **Plugins → Local…** 安装同 ID 的进程版插件，确认配置完好后重新审核权限启用。
+
 ## 0.5.5
 
 - **Remote-SSH 插件生态与远端系统监控**：新增 `sys.metrics` RPC、`system.metrics` 插件权限与 `host.metrics.v1` / `workspace.context.v1` 能力，在 Remote-SSH 下 `System Monitor`（Go v2.1.0 / Python v1.1.0）实时采集并展示远端服务器的 CPU（含每核）、内存与磁盘指标并标注 `[SSH: <host>]`，远端不可用时显式呈现 `N/A` 而不误报本机指标；支持断线重连后自动恢复并刷新首轮样本，同时保留原有 `live-duration` 窗口倒计时。
