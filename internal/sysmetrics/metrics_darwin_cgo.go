@@ -3,10 +3,13 @@
 package sysmetrics
 
 /*
+#include <libproc.h>
 #include <mach/mach_host.h>
 #include <mach/mach_init.h>
+#include <mach/mach_time.h>
 #include <mach/vm_map.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/sysctl.h>
 
 static int sb_darwin_cpu_ticks(uint32_t **out_buf, uint32_t *out_cores) {
@@ -70,6 +73,66 @@ static int sb_darwin_sysctl_str(const char *name, char *buf, size_t len) {
 
 static int sb_darwin_loadavg(double out[3]) {
     return getloadavg(out, 3);
+}
+
+static int sb_darwin_list_pids(int **out_pids, int *out_count) {
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytes <= 0) {
+        return -1;
+    }
+    int cap = (bytes / (int)sizeof(pid_t)) + 64;
+    if (cap <= 0 || cap > 65536) {
+        cap = 65536;
+    }
+    pid_t *buf = (pid_t *)malloc((size_t)cap * sizeof(pid_t));
+    if (buf == NULL) {
+        return -1;
+    }
+    int got = proc_listpids(PROC_ALL_PIDS, 0, buf, cap * (int)sizeof(pid_t));
+    if (got <= 0) {
+        free(buf);
+        return -1;
+    }
+    int n = got / (int)sizeof(pid_t);
+    if (n > cap) {
+        n = cap;
+    }
+    *out_pids = (int *)buf;
+    *out_count = n;
+    return 0;
+}
+
+static int sb_darwin_proc_info(int pid, char *name_buf, size_t name_len, uint64_t *rss_bytes, uint64_t *cpu_raw) {
+    struct proc_taskallinfo info;
+    int ret = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, (int)sizeof(info));
+    if (ret != (int)sizeof(info)) {
+        return -1;
+    }
+    if (info.pbsd.pbi_status == 5) { // SZOMB
+        return -1;
+    }
+    const char *src = info.pbsd.pbi_name[0] != '\0' ? info.pbsd.pbi_name : info.pbsd.pbi_comm;
+    size_t max_copy = info.pbsd.pbi_name[0] != '\0' ? sizeof(info.pbsd.pbi_name) : sizeof(info.pbsd.pbi_comm);
+    size_t len = strnlen(src, max_copy);
+    if (len >= name_len) {
+        len = name_len - 1;
+    }
+    memcpy(name_buf, src, len);
+    name_buf[len] = '\0';
+    *rss_bytes = info.ptinfo.pti_resident_size;
+    *cpu_raw = info.ptinfo.pti_total_user + info.ptinfo.pti_total_system;
+    return 0;
+}
+
+static void sb_darwin_timebase(uint32_t *numer, uint32_t *denom) {
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
+        *numer = tb.numer;
+        *denom = tb.denom;
+    } else {
+        *numer = 1;
+        *denom = 1;
+    }
 }
 */
 import "C"
@@ -224,4 +287,90 @@ func collectMemory() MemSnapshot {
 		return MemSnapshot{Error: err.Error()}
 	}
 	return parseVMStat(string(out), totalBytes)
+}
+
+func readDarwinLibprocSamples() map[int]darwinProcSample {
+	var raw *C.int
+	var count C.int
+	if C.sb_darwin_list_pids(&raw, &count) != 0 || raw == nil || count <= 0 {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(raw))
+	var numer, denom C.uint32_t
+	C.sb_darwin_timebase(&numer, &denom)
+	scale := float64(numer) / float64(denom)
+
+	pids := unsafe.Slice(raw, int(count))
+	samples := make(map[int]darwinProcSample, len(pids))
+	var nameBuf [64]C.char
+	for _, cpid := range pids {
+		pid := int(cpid)
+		if pid <= 0 {
+			continue
+		}
+		var rss, cpuRaw C.uint64_t
+		if C.sb_darwin_proc_info(cpid, &nameBuf[0], C.size_t(len(nameBuf)), &rss, &cpuRaw) != 0 {
+			continue
+		}
+		name := sanitizeProcessName(C.GoString(&nameBuf[0]))
+		if name == "" {
+			continue
+		}
+		samples[pid] = darwinProcSample{
+			name:  name,
+			cpuNs: uint64(float64(cpuRaw) * scale),
+			rss:   uint64(rss),
+		}
+	}
+	return samples
+}
+
+func (c *Collector) collectDarwinTopProcessesFallback(totalMemBytes uint64) ([]ProcessUsage, []ProcessUsage) {
+	now := time.Now()
+	cur := readDarwinLibprocSamples()
+	if len(cur) == 0 {
+		return c.lastTopCPU, c.lastTopMem
+	}
+	if c.prevDarwinProcs == nil && c.initialSampleDelay > 0 {
+		c.prevDarwinProcs = cur
+		c.prevDarwinProcTime = now
+		delay := c.initialSampleDelay
+		if delay > 50*time.Millisecond {
+			delay = 50 * time.Millisecond
+		}
+		time.Sleep(delay)
+		now = time.Now()
+		if second := readDarwinLibprocSamples(); len(second) > 0 {
+			cur = second
+		}
+	}
+	elapsedNs := float64(now.Sub(c.prevDarwinProcTime).Nanoseconds())
+	procs := make([]ProcessUsage, 0, len(cur))
+	for pid, s := range cur {
+		var cpuPct float64
+		if c.prevDarwinProcs != nil && elapsedNs > 0 {
+			if prev, ok := c.prevDarwinProcs[pid]; ok && s.cpuNs >= prev.cpuNs {
+				cpuPct = float64(s.cpuNs-prev.cpuNs) / elapsedNs * 100.0
+			}
+		}
+		var memPct float64
+		if totalMemBytes > 0 && s.rss > 0 {
+			memPct = float64(s.rss) / float64(totalMemBytes) * 100.0
+		}
+		procs = append(procs, ProcessUsage{
+			PID:        pid,
+			Name:       s.name,
+			CPUPercent: round1(cpuPct),
+			MemPercent: round1(memPct),
+			MemBytes:   s.rss,
+		})
+	}
+	if elapsedNs >= float64(100*time.Millisecond) || c.prevDarwinProcs == nil {
+		c.prevDarwinProcs = cur
+		c.prevDarwinProcTime = now
+	}
+	topCPU, topMem := topProcesses(procs, MaxTopProcesses)
+	c.lastTopCPU = topCPU
+	c.lastTopMem = topMem
+	return topCPU, topMem
 }

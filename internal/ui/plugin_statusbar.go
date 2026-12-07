@@ -81,9 +81,11 @@ func (a *App) syncPluginStatusBars() {
 	if changed {
 		a.invalidate()
 	}
+	a.syncPluginPopoverWithStatuses()
 }
 
 func (a *App) refreshPluginStatusBarsFor(pluginID string) {
+	a.refreshPluginPopoverForSettings(pluginID)
 	if len(a.pluginStatusBars) == 0 {
 		return
 	}
@@ -462,6 +464,10 @@ func (a *App) drawPluginStatusBarItems(y, minX, rightX int, style tcell.Style) i
 			}
 		}
 		a.put(x, y, item.width, item.label, itemStyle)
+		if a.pluginStatusBarRects == nil {
+			a.pluginStatusBarRects = make(map[string]rect)
+		}
+		a.pluginStatusBarRects[item.cand.pluginID] = rect{x, y, item.width, 1}
 		if cmdID != "" {
 			hint := item.cand.tooltip
 			if hint == "" {

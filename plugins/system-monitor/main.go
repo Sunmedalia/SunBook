@@ -234,6 +234,209 @@ func formatHostLabel(snap systemSnapshot) string {
 	return label
 }
 
+func formatPopoverSubtitle(snap systemSnapshot) string {
+	ts := snap.Timestamp
+	if _, clock, ok := strings.Cut(ts, " "); ok && clock != "" {
+		ts = clock
+	}
+	host := formatHostLabel(snap)
+	if snap.Remote {
+		if snap.Target != "" {
+			host = "SSH " + snap.Target
+		} else {
+			host = "SSH"
+		}
+	}
+	if host == "" {
+		return ts
+	}
+	if ts == "" {
+		return host
+	}
+	return truncateUTF8(host+" · "+ts, 120)
+}
+
+func truncateProcessLabel(name string, maxRunes int) string {
+	clean := strings.ReplaceAll(name, "|", "/")
+	clean = strings.ReplaceAll(clean, "`", "'")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return strings.TrimRight(string(runes[:maxRunes-1]), " ") + "…"
+}
+
+func renderPopoverOverviewMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote string) string {
+	cpu := snap.CPU
+	mem := snap.Memory
+	primary := primaryDisk(snap)
+
+	var lines []string
+	if snap.Remote && cpu.Percent == nil && mem.Percent == nil && cpu.Note != "" {
+		lines = append(lines, "> Remote metrics unavailable: "+cpu.Note, "")
+	}
+	if liveNote != "" {
+		lines = append(lines, "> "+liveNote, "")
+	}
+
+	lines = append(lines,
+		"| Metric | Usage | Detail |",
+		"| --- | ---: | --- |",
+	)
+	cpuDetail := fmt.Sprintf("%dL", cpu.LogicalCores)
+	if cpu.PhysicalCores > 0 {
+		cpuDetail = fmt.Sprintf("%dP/%dL", cpu.PhysicalCores, cpu.LogicalCores)
+	}
+	if cpu.LoadAvg != nil {
+		cpuDetail += fmt.Sprintf(" · %.2f", cpu.LoadAvg[0])
+	}
+	lines = append(lines, fmt.Sprintf("| **CPU** | %s | `%s` %s · %s |", fmtPct(cpu.Percent, 1), renderBar(cpu.Percent, 8), statusLevel(cpu.Percent, cfg), cpuDetail))
+
+	memDetail := mem.Error
+	if mem.TotalBytes > 0 {
+		memDetail = fmt.Sprintf("%s / %s", formatBytes(mem.UsedBytes), formatBytes(mem.TotalBytes))
+	} else if memDetail == "" {
+		memDetail = "Unavailable"
+	}
+	lines = append(lines, fmt.Sprintf("| **Memory** | %s | `%s` %s · %s |", fmtPct(mem.Percent, 1), renderBar(mem.Percent, 8), statusLevel(mem.Percent, cfg), memDetail))
+
+	if primary != nil {
+		diskDetail := fmt.Sprintf("`%s` %s / %s", primary.Path, formatBytes(primary.UsedBytes), formatBytes(primary.TotalBytes))
+		lines = append(lines, fmt.Sprintf("| **Disk** | %s | `%s` %s · %s |", fmtPct(primary.Percent, 1), renderBar(primary.Percent, 8), statusLevel(primary.Percent, cfg), diskDetail))
+	} else {
+		lines = append(lines, "| **Disk** | N/A | `░░░░░░░░` N/A · No mount |")
+	}
+
+	var details []string
+	if cpu.UserPercent != nil {
+		details = append(details, fmt.Sprintf("- **CPU**: User `%s` · Sys `%s` · Idle `%s`", fmtPct(cpu.UserPercent, 1), fmtPct(cpu.SystemPercent, 1), fmtPct(cpu.IdlePercent, 1)))
+	}
+	if cpu.LoadAvg != nil {
+		details = append(details, fmt.Sprintf("- **Load**: `%.2f` (1m) · `%.2f` (5m) · `%.2f` (15m)", cpu.LoadAvg[0], cpu.LoadAvg[1], cpu.LoadAvg[2]))
+	}
+	if cpu.Note != "" && !(snap.Remote && cpu.Percent == nil && mem.Percent == nil) {
+		details = append(details, "- **Note**: "+cpu.Note)
+	}
+	if mem.TotalBytes > 0 {
+		var memParts []string
+		if mem.AppBytes > 0 && (mem.WiredBytes > 0 || mem.CompressedBytes > 0) {
+			memParts = append(memParts,
+				"App `"+formatBytes(mem.AppBytes)+"`",
+				"Wired `"+formatBytes(mem.WiredBytes)+"`",
+				"Comp `"+formatBytes(mem.CompressedBytes)+"`",
+			)
+		} else {
+			memParts = append(memParts, "Avail `"+formatBytes(mem.AvailableBytes)+"`")
+		}
+		if mem.CachedBytes > 0 {
+			memParts = append(memParts, "Cache `"+formatBytes(mem.CachedBytes)+"`")
+		}
+		if mem.SwapTotalBytes > 0 {
+			memParts = append(memParts, fmt.Sprintf("Swap `%s/%s`", formatBytes(mem.SwapUsedBytes), formatBytes(mem.SwapTotalBytes)))
+		}
+		if len(memParts) > 0 {
+			details = append(details, "- **Memory**: "+strings.Join(memParts, " · "))
+		}
+	}
+	if len(snap.Disks) > 0 {
+		for _, disk := range snap.Disks {
+			if disk.Error != "" {
+				details = append(details, fmt.Sprintf("- **Disk** `%s`: %s", disk.Path, disk.Error))
+			} else {
+				details = append(details, fmt.Sprintf("- **Disk** `%s`: %s (%s / %s · free %s)", disk.Path, fmtPct(disk.Percent, 1), formatBytes(disk.UsedBytes), formatBytes(disk.TotalBytes), formatBytes(disk.AvailableBytes)))
+			}
+		}
+	}
+	if len(details) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, details...)
+	}
+
+	if cfg.showPerCore && len(cpu.PerCore) > 0 {
+		lines = append(lines, "", "### Per-Core CPU", "", "| Core | Usage | Breakdown |", "| --- | ---: | --- |")
+		for _, entry := range cpu.PerCore {
+			p := entry.Percent
+			lines = append(lines, fmt.Sprintf("| CPU %d | %.1f%% | `%s` U %.1f%% · S %.1f%% |", entry.Core, entry.Percent, renderBar(&p, 8), entry.UserPercent, entry.SystemPercent))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderPopoverTopProcessesMarkdown(snap systemSnapshot) string {
+	var lines []string
+	if snap.Remote && snap.CPU.Percent == nil && snap.Memory.Percent == nil && snap.CPU.Note != "" {
+		return "> Remote metrics unavailable: " + snap.CPU.Note
+	}
+
+	lines = append(lines, "### Top 3 CPU", "")
+	if len(snap.TopCPU) > 0 {
+		lines = append(lines,
+			"| # | Process | PID | CPU | MEM |",
+			"| ---: | --- | ---: | ---: | ---: |",
+		)
+		limit := len(snap.TopCPU)
+		if limit > 3 {
+			limit = 3
+		}
+		for i := 0; i < limit; i++ {
+			p := snap.TopCPU[i]
+			lines = append(lines, fmt.Sprintf("| %d | `%s` | %d | **%.1f%%** | %s |",
+				i+1, truncateProcessLabel(p.Name, 18), p.PID, p.CPUPercent, formatBytes(p.MemBytes)))
+		}
+	} else {
+		lines = append(lines, "_No CPU process data available._")
+	}
+
+	lines = append(lines, "", "### Top 3 Memory", "")
+	if len(snap.TopMemory) > 0 {
+		lines = append(lines,
+			"| # | Process | PID | MEM | Share |",
+			"| ---: | --- | ---: | ---: | ---: |",
+		)
+		limit := len(snap.TopMemory)
+		if limit > 3 {
+			limit = 3
+		}
+		for i := 0; i < limit; i++ {
+			p := snap.TopMemory[i]
+			lines = append(lines, fmt.Sprintf("| %d | `%s` | %d | **%s** | %.1f%% |",
+				i+1, truncateProcessLabel(p.Name, 18), p.PID, formatBytes(p.MemBytes), p.MemPercent))
+		}
+	} else {
+		lines = append(lines, "_No memory process data available._")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMonitorPopover(snap systemSnapshot, cfg monitorConfig, title, liveNote string, refreshSeconds int) *sunbookplugin.Popover {
+	return &sunbookplugin.Popover{
+		Anchor:         "statusBar",
+		Title:          title,
+		Subtitle:       formatPopoverSubtitle(snap),
+		Width:          62,
+		MaxHeight:      21,
+		RefreshSeconds: refreshSeconds,
+		ActiveTab:      "overview",
+		Tabs: []sunbookplugin.PopoverTab{
+			{
+				ID:    "overview",
+				Title: "Overview",
+				Kind:  "markdown",
+				Text:  renderPopoverOverviewMarkdown(snap, cfg, liveNote),
+			},
+			{
+				ID:    "top",
+				Title: "Top 3",
+				Kind:  "markdown",
+				Text:  renderPopoverTopProcessesMarkdown(snap),
+			},
+		},
+	}
+}
+
 func renderDashboardMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote string) string {
 	cpu := snap.CPU
 	mem := snap.Memory
@@ -350,6 +553,10 @@ func renderDashboardMarkdown(snap systemSnapshot, cfg monitorConfig, liveNote st
 		lines = append(lines, "No readable disk mounts found.")
 	}
 
+	if len(snap.TopCPU) > 0 || len(snap.TopMemory) > 0 {
+		lines = append(lines, "", "## Top Processes", "", renderPopoverTopProcessesMarkdown(snap))
+	}
+
 	lines = append(lines,
 		"",
 		"---",
@@ -447,6 +654,26 @@ func snapshotFromHostMetrics(hm *sunbookplugin.HostMetrics, ws *sunbookplugin.Wo
 			Error:          d.Error,
 		}
 	}
+	topCPU := make([]processUsage, len(hm.TopCPU))
+	for i, p := range hm.TopCPU {
+		topCPU[i] = processUsage{
+			PID:        p.PID,
+			Name:       p.Name,
+			CPUPercent: p.CPUPercent,
+			MemPercent: p.MemPercent,
+			MemBytes:   p.MemBytes,
+		}
+	}
+	topMem := make([]processUsage, len(hm.TopMemory))
+	for i, p := range hm.TopMemory {
+		topMem[i] = processUsage{
+			PID:        p.PID,
+			Name:       p.Name,
+			CPUPercent: p.CPUPercent,
+			MemPercent: p.MemPercent,
+			MemBytes:   p.MemBytes,
+		}
+	}
 	remote := hm.Remote || (ws != nil && ws.IsRemote)
 	target := hm.Target
 	if target == "" && ws != nil && ws.Host != "" {
@@ -488,7 +715,9 @@ func snapshotFromHostMetrics(hm *sunbookplugin.HostMetrics, ws *sunbookplugin.Wo
 			Source:          hm.Memory.Source,
 			Error:           hm.Memory.Error,
 		},
-		Disks: disks,
+		Disks:     disks,
+		TopCPU:    topCPU,
+		TopMemory: topMem,
 	}
 }
 
@@ -525,7 +754,16 @@ func (a *systemMonitorApp) unavailableRemoteSnapshot(ctx *sunbookplugin.CallCont
 func (a *systemMonitorApp) collectSnapshot(ctx *sunbookplugin.CallContext, cfg monitorConfig) systemSnapshot {
 	if ctx != nil {
 		if ctx.HostMetrics != nil {
-			return snapshotFromHostMetrics(ctx.HostMetrics, ctx.Workspace)
+			snap := snapshotFromHostMetrics(ctx.HostMetrics, ctx.Workspace)
+			if !snap.Remote && snap.CPU.Estimated {
+				local := a.collector.Collect(cfg.diskPaths)
+				if !local.CPU.Estimated && local.CPU.Percent != nil {
+					local.TopCPU = snap.TopCPU
+					local.TopMemory = snap.TopMemory
+					return local
+				}
+			}
+			return snap
 		}
 		if ctx.HostMetricsError != "" || (ctx.Workspace != nil && ctx.Workspace.IsRemote) {
 			return a.unavailableRemoteSnapshot(ctx)
@@ -620,6 +858,15 @@ func (a *systemMonitorApp) dashboard(ctx *sunbookplugin.CallContext) (sunbookplu
 	a.mu.Unlock()
 
 	snap := a.collectSnapshot(ctx, cfg)
+	sb := buildStatusBar(snap, cfg)
+	if ctx.HasCapability("popover.v1") {
+		res := sunbookplugin.Result{
+			Title:   "System Monitor",
+			Message: sb.Text,
+			Popover: buildMonitorPopover(snap, cfg, "System Monitor", "", cfg.refreshInterval),
+		}
+		return a.withStatusBar(ctx, res, snap, cfg), nil
+	}
 	if !ctx.HasCapability("preview.markdown.static") {
 		res := sunbookplugin.Result{
 			Title: "System Monitor",
@@ -627,7 +874,6 @@ func (a *systemMonitorApp) dashboard(ctx *sunbookplugin.CallContext) (sunbookplu
 		}
 		return a.withStatusBar(ctx, res, snap, cfg), nil
 	}
-	sb := buildStatusBar(snap, cfg)
 	res := sunbookplugin.Result{
 		Title:   "System Monitor",
 		Message: sb.Text,
@@ -645,7 +891,8 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 	if err != nil {
 		return sunbookplugin.Result{}, err
 	}
-	if !ctx.HasCapability("preview.markdown.static") {
+	usePopover := ctx.HasCapability("popover.v1")
+	if !usePopover && !ctx.HasCapability("preview.markdown.static") {
 		return a.snapshot(ctx)
 	}
 	a.mu.Lock()
@@ -671,7 +918,7 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 	elapsed := now.Sub(*a.liveStarted).Seconds()
 	duration := float64(cfg.liveDuration)
 	shouldStop := elapsed >= duration
-	canPoll := ctx.HasCapability("preview.markdown.poll")
+	canPoll := usePopover || ctx.HasCapability("preview.markdown.poll")
 
 	rpcUnavailable := isRemoteMetricsRPCUnavailable(ctx)
 	rpcStateChanged := a.liveCached != nil && a.liveCachedRPCUnavailable != rpcUnavailable
@@ -708,6 +955,14 @@ func (a *systemMonitorApp) liveDashboard(ctx *sunbookplugin.CallContext) (sunboo
 		pending = true
 	}
 
+	if usePopover {
+		res := sunbookplugin.Result{
+			Title:   "System Monitor (Live)",
+			Pending: pending,
+			Popover: buildMonitorPopover(snap, cfg, "System Monitor (Live)", note, 0),
+		}
+		return a.withStatusBar(ctx, res, snap, cfg), nil
+	}
 	res := sunbookplugin.Result{
 		Title:   "System Monitor (Live)",
 		Pending: pending,

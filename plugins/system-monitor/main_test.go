@@ -434,3 +434,89 @@ func TestLiveDashboardPartialMemoryErrorAndSameHostReconnectDeadline(t *testing.
 		t.Fatalf("expected live watch to pause at 61s after same-host reconnect at 59s: pending=%v\n%s", res6.Pending, res6.Preview.Text)
 	}
 }
+
+func TestPopoverModeWithTop3TabAndRemoteProcesses(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 45, 12, 0, time.UTC)
+	p, _ := createPlugin(panickingCollector{}, func() time.Time { return now })
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"statusbar.v1", "popover.v1", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "host.metrics.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := map[string]any{
+		"command": "dashboard",
+		"workspace": map[string]any{
+			"isRemote": true,
+			"host":     "dev@gpu-node",
+			"os":       "linux",
+			"arch":     "amd64",
+		},
+		"hostMetrics": map[string]any{
+			"timestamp": "2026-12-07 09:45:12",
+			"platform":  "linux/amd64",
+			"hostname":  "gpu-node",
+			"target":    "dev@gpu-node",
+			"remote":    true,
+			"cpu":       map[string]any{"percent": 62.5, "logicalCores": 16},
+			"memory":    map[string]any{"totalBytes": 32 << 30, "usedBytes": 16 << 30, "availableBytes": 16 << 30, "percent": 50.0},
+			"disks":     []map[string]any{{"path": "/data", "totalBytes": 500 << 30, "usedBytes": 200 << 30, "availableBytes": 300 << 30, "percent": 40.0}},
+			"topCpu": []map[string]any{
+				{"pid": 1001, "name": "python3", "cpuPercent": 98.4, "memPercent": 12.1, "memBytes": 4 << 30},
+				{"pid": 1002, "name": "gopls", "cpuPercent": 24.5, "memPercent": 3.2, "memBytes": 1 << 30},
+				{"pid": 1003, "name": "node", "cpuPercent": 11.0, "memPercent": 2.0, "memBytes": 512 << 20},
+				{"pid": 1004, "name": "ignored-4th", "cpuPercent": 1.0, "memPercent": 0.1, "memBytes": 10 << 20},
+			},
+			"topMemory": []map[string]any{
+				{"pid": 2001, "name": "postgres", "cpuPercent": 4.2, "memPercent": 25.0, "memBytes": 8 << 30},
+				{"pid": 1001, "name": "python3", "cpuPercent": 98.4, "memPercent": 12.5, "memBytes": 4 << 30},
+				{"pid": 2003, "name": "redis-server", "cpuPercent": 1.5, "memPercent": 6.2, "memBytes": 2 << 30},
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	got, rpcErr := p.Dispatch("execute", raw)
+	if rpcErr != nil {
+		t.Fatalf("popover dashboard failed: %v", rpcErr)
+	}
+	res := got.(sunbookplugin.Result)
+	if res.Preview != nil {
+		t.Fatalf("expected nil Preview when popover.v1 is advertised, got %+v", res.Preview)
+	}
+	if res.Popover == nil || res.Popover.Anchor != "statusBar" || res.Popover.RefreshSeconds != 2 {
+		t.Fatalf("unexpected popover envelope: %+v", res.Popover)
+	}
+	if !strings.Contains(res.Popover.Subtitle, "SSH dev@gpu-node") {
+		t.Fatalf("expected SSH target in popover subtitle, got %q", res.Popover.Subtitle)
+	}
+	if len(res.Popover.Tabs) != 2 || res.Popover.Tabs[0].ID != "overview" || res.Popover.Tabs[1].ID != "top" || res.Popover.Tabs[1].Title != "Top 3" {
+		t.Fatalf("unexpected popover tabs: %+v", res.Popover.Tabs)
+	}
+	overview := res.Popover.Tabs[0].Text
+	if !strings.Contains(overview, "62.5%") || !strings.Contains(overview, "`/data`") {
+		t.Fatalf("unexpected overview tab:\n%s", overview)
+	}
+	topText := res.Popover.Tabs[1].Text
+	for _, want := range []string{"### Top 3 CPU", "python3", "98.4%", "gopls", "node", "### Top 3 Memory", "postgres", "8.0 GiB", "redis-server"} {
+		if !strings.Contains(topText, want) {
+			t.Fatalf("Top 3 tab missing %q:\n%s", want, topText)
+		}
+	}
+	if strings.Contains(topText, "ignored-4th") {
+		t.Fatalf("Top 3 tab must cap at 3 entries:\n%s", topText)
+	}
+
+	// live-dashboard also renders Popover with Pending=true.
+	payload["command"] = "live-dashboard"
+	rawLive, _ := json.Marshal(payload)
+	gotLive, rpcErr := p.Dispatch("execute", rawLive)
+	if rpcErr != nil {
+		t.Fatalf("popover live-dashboard failed: %v", rpcErr)
+	}
+	resLive := gotLive.(sunbookplugin.Result)
+	if !resLive.Pending || resLive.Preview != nil || resLive.Popover == nil || len(resLive.Popover.Tabs) != 2 {
+		t.Fatalf("unexpected live-dashboard popover result: %+v", resLive)
+	}
+}

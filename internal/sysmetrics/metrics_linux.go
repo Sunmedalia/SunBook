@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -81,6 +82,11 @@ func (c *Collector) collectCPU() CPUSnapshot {
 	if err == nil {
 		if c.prevLinux == nil {
 			first := parseProcStat(string(raw))
+			if c.prevLinuxProcs == nil {
+				c.prevLinuxProcs = readLinuxProcSamples()
+				c.prevLinuxProcSys = first.agg
+				c.hasPrevLinuxProcSys = first.hasAgg
+			}
 			if c.initialSampleDelay > 0 {
 				time.Sleep(c.initialSampleDelay)
 			}
@@ -254,4 +260,70 @@ func collectDisks(customPaths []string) []DiskSnapshot {
 		disks = append(disks, info)
 	}
 	return disks
+}
+
+func readLinuxProcSamples() map[linuxProcKey]linuxProcSample {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	out := make(map[linuxProcKey]linuxProcSample, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		if _, err := strconv.Atoi(name); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", name, "stat"))
+		if err != nil {
+			continue
+		}
+		if sample, ok := parseLinuxProcStat(string(raw)); ok {
+			out[linuxProcKey{pid: sample.pid, startTime: sample.startTime}] = sample
+		}
+	}
+	return out
+}
+
+func (c *Collector) collectTopProcesses(totalMemBytes uint64, logicalCores int) ([]ProcessUsage, []ProcessUsage) {
+	cur := readLinuxProcSamples()
+	if len(cur) == 0 {
+		return c.lastTopCPU, c.lastTopMem
+	}
+	var curSys linuxStatSnap
+	if raw, err := os.ReadFile("/proc/stat"); err == nil {
+		curSys = parseProcStat(string(raw))
+	}
+	var deltaSys uint64
+	if curSys.hasAgg && c.hasPrevLinuxProcSys {
+		deltaSys = linuxTotalTickDelta(c.prevLinuxProcSys, curSys.agg)
+	}
+	pageSize := uint64(os.Getpagesize())
+	if pageSize == 0 {
+		pageSize = 4096
+	}
+	if deltaSys == 0 && len(c.lastTopCPU) > 0 && c.prevLinuxProcs != nil {
+		// Too soon since previous tick; refresh memory rankings while keeping last CPU%.
+		procs := computeLinuxProcessUsage(nil, cur, 0, logicalCores, pageSize, totalMemBytes)
+		_, topMem := topProcesses(procs, MaxTopProcesses)
+		if len(topMem) > 0 {
+			c.lastTopMem = topMem
+		}
+		return c.lastTopCPU, c.lastTopMem
+	}
+	procs := computeLinuxProcessUsage(c.prevLinuxProcs, cur, deltaSys, logicalCores, pageSize, totalMemBytes)
+	topCPU, topMem := topProcesses(procs, MaxTopProcesses)
+	c.prevLinuxProcs = cur
+	if curSys.hasAgg {
+		c.prevLinuxProcSys = curSys.agg
+		c.hasPrevLinuxProcSys = true
+	}
+	c.lastTopCPU = topCPU
+	c.lastTopMem = topMem
+	return topCPU, topMem
 }

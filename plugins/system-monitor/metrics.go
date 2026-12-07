@@ -62,6 +62,14 @@ type diskSnapshot struct {
 	Error          string
 }
 
+type processUsage struct {
+	PID        int
+	Name       string
+	CPUPercent float64
+	MemPercent float64
+	MemBytes   uint64
+}
+
 type systemSnapshot struct {
 	Timestamp string
 	Platform  string
@@ -71,6 +79,8 @@ type systemSnapshot struct {
 	CPU       cpuSnapshot
 	Memory    memSnapshot
 	Disks     []diskSnapshot
+	TopCPU    []processUsage
+	TopMemory []processUsage
 }
 
 type collector interface {

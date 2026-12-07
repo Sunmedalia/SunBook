@@ -30,3 +30,7 @@ func collectMemory() MemSnapshot {
 func collectDisks(_ []string) []DiskSnapshot {
 	return nil
 }
+
+func (c *Collector) collectTopProcesses(_ uint64, _ int) ([]ProcessUsage, []ProcessUsage) {
+	return nil, nil
+}

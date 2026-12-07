@@ -168,6 +168,8 @@ type App struct {
 	pluginCommandHits                                     []pluginCommandHit
 	pluginCommandHover                                    string
 	pluginStatusBars                                      map[pluginStatusBarKey]*pluginStatusBarState
+	pluginStatusBarRects                                  map[string]rect
+	pluginPopover                                         *pluginPopoverState
 	pluginSettingsVersion                                 map[string]uint64
 	lastPluginResult                                      *pluginOutcome
 	markdownPreview                                       *pluginSplitPreview
@@ -481,6 +483,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
+	a.pluginStatusBarRects = map[string]rect{}
 	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()

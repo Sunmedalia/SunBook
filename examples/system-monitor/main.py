@@ -167,6 +167,184 @@ def _format_host_label(snapshot):
     return label
 
 
+def _format_popover_subtitle(snapshot):
+    ts = snapshot.get("timestamp") or ""
+    if " " in ts:
+        ts = ts.split(" ", 1)[1]
+    if snapshot.get("remote"):
+        target = snapshot.get("target") or ""
+        host = f"SSH {target}" if target else "SSH"
+    else:
+        host = _format_host_label(snapshot)
+    if not host:
+        return ts
+    if not ts:
+        return host
+    return _truncate_utf8(f"{host} · {ts}", 120)
+
+
+def _truncate_process_label(name, max_chars):
+    clean = str(name).replace("|", "/").replace("`", "'")
+    if len(clean) <= max_chars:
+        return clean
+    if max_chars <= 1:
+        return "…"
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def render_popover_overview_markdown(snapshot, cfg, live_note=""):
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    disks = snapshot.get("disks", [])
+    primary = _primary_disk(snapshot)
+
+    lines = []
+    if snapshot.get("remote") and cpu.get("percent") is None and mem.get("percent") is None and cpu.get("note"):
+        lines.extend([f"> Remote metrics unavailable: {cpu['note']}", ""])
+    if live_note:
+        lines.extend([f"> {live_note}", ""])
+
+    lines.extend([
+        "| Metric | Usage | Detail |",
+        "| --- | ---: | --- |",
+    ])
+    cpu_detail = f"{cpu.get('logicalCores', '?')}L"
+    if cpu.get("physicalCores"):
+        cpu_detail = f"{cpu['physicalCores']}P/{cpu['logicalCores']}L"
+    if cpu.get("loadAvg"):
+        cpu_detail += f" · {cpu['loadAvg'][0]:.2f}"
+    lines.append(
+        f"| **CPU** | {_fmt_pct(cpu.get('percent'), 1)} | `{render_bar(cpu.get('percent'), 8)}` {_status_level(cpu.get('percent'), cfg)} · {cpu_detail} |"
+    )
+
+    if mem.get("totalBytes"):
+        mem_detail = f"{format_bytes(mem['usedBytes'])} / {format_bytes(mem['totalBytes'])}"
+    else:
+        mem_detail = mem.get("error", "Unavailable")
+    lines.append(
+        f"| **Memory** | {_fmt_pct(mem.get('percent'), 1)} | `{render_bar(mem.get('percent'), 8)}` {_status_level(mem.get('percent'), cfg)} · {mem_detail} |"
+    )
+
+    if primary:
+        disk_detail = f"`{primary['path']}` {format_bytes(primary['usedBytes'])} / {format_bytes(primary['totalBytes'])}"
+        lines.append(
+            f"| **Disk** | {_fmt_pct(primary.get('percent'), 1)} | `{render_bar(primary.get('percent'), 8)}` {_status_level(primary.get('percent'), cfg)} · {disk_detail} |"
+        )
+    else:
+        lines.append("| **Disk** | N/A | `░░░░░░░░` N/A · No mount |")
+
+    details = []
+    if cpu.get("userPercent") is not None:
+        details.append(
+            f"- **CPU**: User `{_fmt_pct(cpu['userPercent'], 1)}` · Sys `{_fmt_pct(cpu['systemPercent'], 1)}` · Idle `{_fmt_pct(cpu['idlePercent'], 1)}`"
+        )
+    if cpu.get("loadAvg"):
+        l1, l5, l15 = cpu["loadAvg"]
+        details.append(f"- **Load**: `{l1:.2f}` (1m) · `{l5:.2f}` (5m) · `{l15:.2f}` (15m)")
+    if cpu.get("note") and not (snapshot.get("remote") and cpu.get("percent") is None and mem.get("percent") is None):
+        details.append(f"- **Note**: {cpu['note']}")
+    if mem.get("totalBytes"):
+        mem_parts = []
+        if mem.get("appBytes") and (mem.get("wiredBytes") or mem.get("compressedBytes")):
+            mem_parts.extend([
+                f"App `{format_bytes(mem['appBytes'])}`",
+                f"Wired `{format_bytes(mem['wiredBytes'])}`",
+                f"Comp `{format_bytes(mem['compressedBytes'])}`",
+            ])
+        else:
+            mem_parts.append(f"Avail `{format_bytes(mem['availableBytes'])}`")
+        if mem.get("cachedBytes"):
+            mem_parts.append(f"Cache `{format_bytes(mem['cachedBytes'])}`")
+        if mem.get("swapTotalBytes"):
+            mem_parts.append(f"Swap `{format_bytes(mem['swapUsedBytes'])}/{format_bytes(mem['swapTotalBytes'])}`")
+        if mem_parts:
+            details.append("- **Memory**: " + " · ".join(mem_parts))
+    for disk in disks:
+        if disk.get("error"):
+            details.append(f"- **Disk** `{disk['path']}`: {disk['error']}")
+        else:
+            details.append(
+                f"- **Disk** `{disk['path']}`: {_fmt_pct(disk['percent'], 1)} "
+                f"({format_bytes(disk['usedBytes'])} / {format_bytes(disk['totalBytes'])} · free {format_bytes(disk['availableBytes'])})"
+            )
+    if details:
+        lines.append("")
+        lines.extend(details)
+
+    per_core = cpu.get("perCore") or []
+    if cfg["showPerCore"] and per_core:
+        lines.extend(["", "### Per-Core CPU", "", "| Core | Usage | Breakdown |", "| --- | ---: | --- |"])
+        for entry in per_core:
+            lines.append(
+                f"| CPU {entry['core']} | {entry['percent']:.1f}% | `{render_bar(entry['percent'], 8)}` U {entry['userPercent']:.1f}% · S {entry['systemPercent']:.1f}% |"
+            )
+    return "\n".join(lines)
+
+
+def render_popover_top_processes_markdown(snapshot):
+    cpu = snapshot["cpu"]
+    mem = snapshot["memory"]
+    if snapshot.get("remote") and cpu.get("percent") is None and mem.get("percent") is None and cpu.get("note"):
+        return f"> Remote metrics unavailable: {cpu['note']}"
+
+    top_cpu = list(snapshot.get("topCpu") or [])[:3]
+    top_mem = list(snapshot.get("topMemory") or [])[:3]
+    lines = ["### Top 3 CPU", ""]
+    if top_cpu:
+        lines.extend([
+            "| # | Process | PID | CPU | MEM |",
+            "| ---: | --- | ---: | ---: | ---: |",
+        ])
+        for idx, proc in enumerate(top_cpu, start=1):
+            lines.append(
+                f"| {idx} | `{_truncate_process_label(proc.get('name', ''), 18)}` | {int(proc.get('pid', 0))} | "
+                f"**{float(proc.get('cpuPercent', 0.0)):.1f}%** | {format_bytes(int(proc.get('memBytes', 0)))} |"
+            )
+    else:
+        lines.append("_No CPU process data available._")
+
+    lines.extend(["", "### Top 3 Memory", ""])
+    if top_mem:
+        lines.extend([
+            "| # | Process | PID | MEM | Share |",
+            "| ---: | --- | ---: | ---: | ---: |",
+        ])
+        for idx, proc in enumerate(top_mem, start=1):
+            lines.append(
+                f"| {idx} | `{_truncate_process_label(proc.get('name', ''), 18)}` | {int(proc.get('pid', 0))} | "
+                f"**{format_bytes(int(proc.get('memBytes', 0)))}** | {float(proc.get('memPercent', 0.0)):.1f}% |"
+            )
+    else:
+        lines.append("_No memory process data available._")
+    return "\n".join(lines)
+
+
+def build_monitor_popover(snapshot, cfg, title, live_note="", refresh_seconds=0):
+    return {
+        "anchor": "statusBar",
+        "title": title,
+        "subtitle": _format_popover_subtitle(snapshot),
+        "width": 62,
+        "maxHeight": 21,
+        "refreshSeconds": refresh_seconds,
+        "activeTab": "overview",
+        "tabs": [
+            {
+                "id": "overview",
+                "title": "Overview",
+                "kind": "markdown",
+                "text": render_popover_overview_markdown(snapshot, cfg, live_note=live_note),
+            },
+            {
+                "id": "top",
+                "title": "Top 3",
+                "kind": "markdown",
+                "text": render_popover_top_processes_markdown(snapshot),
+            },
+        ],
+    }
+
+
 def render_dashboard_markdown(snapshot, cfg, live_note=""):
     cpu = snapshot["cpu"]
     mem = snapshot["memory"]
@@ -283,6 +461,9 @@ def render_dashboard_markdown(snapshot, cfg, live_note=""):
     else:
         lines.append("No readable disk mounts found.")
 
+    if snapshot.get("topCpu") or snapshot.get("topMemory"):
+        lines.extend(["", "## Top Processes", "", render_popover_top_processes_markdown(snapshot)])
+
     lines.extend([
         "",
         "---",
@@ -379,7 +560,7 @@ class SystemMonitorApp:
             if hm is not None:
                 remote = bool(hm.get("remote")) or bool(ws and ws.get("isRemote"))
                 target = hm.get("target") or (ws.get("host") if ws else "") or hm.get("hostname") or ""
-                return {
+                snap = {
                     "timestamp": hm.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S"),
                     "platform": hm.get("platform") or "remote",
                     "hostname": hm.get("hostname") or "",
@@ -388,7 +569,16 @@ class SystemMonitorApp:
                     "cpu": dict(hm.get("cpu") or {}),
                     "memory": dict(hm.get("memory") or {}),
                     "disks": list(hm.get("disks") or []),
+                    "topCpu": list(hm.get("topCpu") or []),
+                    "topMemory": list(hm.get("topMemory") or []),
                 }
+                if not remote and snap["cpu"].get("estimated"):
+                    local = self.collector.collect(cfg["diskPaths"])
+                    if not local["cpu"].get("estimated") and local["cpu"].get("percent") is not None:
+                        local["topCpu"] = snap["topCpu"]
+                        local["topMemory"] = snap["topMemory"]
+                        return local
+                return snap
             if self.plugin.host_metrics_error or (ws and ws.get("isRemote")):
                 err_msg = (self.plugin.host_metrics_error or "").strip()
                 if not err_msg:
@@ -445,13 +635,20 @@ class SystemMonitorApp:
         self._live_workspace_gen = 0
         self._live_cached_rpc_unavailable = False
         snapshot = self._collect_snapshot(cfg)
+        sb = build_status_bar(snapshot, cfg)
+        if self.plugin is not None and "popover.v1" in self.plugin.capabilities:
+            result = {
+                "title": "System Monitor",
+                "message": sb["text"],
+                "popover": build_monitor_popover(snapshot, cfg, "System Monitor", refresh_seconds=cfg["refreshInterval"]),
+            }
+            return self._with_status_bar(result, snapshot, cfg)
         if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
             result = {
                 "title": "System Monitor",
                 "body": render_snapshot_body(snapshot, cfg),
             }
             return self._with_status_bar(result, snapshot, cfg)
-        sb = build_status_bar(snapshot, cfg)
         result = {
             "title": "System Monitor",
             "message": sb["text"],
@@ -465,7 +662,8 @@ class SystemMonitorApp:
 
     def live_dashboard(self, _document):
         cfg = parse_settings(self.plugin.settings if self.plugin else {})
-        if self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
+        use_popover = self.plugin is not None and "popover.v1" in self.plugin.capabilities
+        if not use_popover and self.plugin is not None and "preview.markdown.static" not in self.plugin.capabilities:
             return self.snapshot(_document)
 
         now = self.clock()
@@ -487,7 +685,7 @@ class SystemMonitorApp:
         elapsed = now - self._live_started
         duration = cfg["liveDuration"]
         should_stop = elapsed >= duration
-        can_poll = self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
+        can_poll = use_popover or self.plugin is None or "preview.markdown.poll" in self.plugin.capabilities
 
         rpc_unavailable = self._remote_rpc_unavailable()
         rpc_state_changed = self._live_cached is not None and self._live_cached_rpc_unavailable != rpc_unavailable
@@ -520,6 +718,14 @@ class SystemMonitorApp:
             remaining = max(1, int(round(duration - elapsed)))
             note = f"Live watch active (every `{cfg['refreshInterval']}s`, `{remaining}s` remaining) · press `Esc` to close."
             pending = True
+
+        if use_popover:
+            result = {
+                "title": "System Monitor (Live)",
+                "pending": pending,
+                "popover": build_monitor_popover(snapshot, cfg, "System Monitor (Live)", live_note=note, refresh_seconds=0),
+            }
+            return self._with_status_bar(result, snapshot, cfg)
 
         result = {
             "title": "System Monitor (Live)",

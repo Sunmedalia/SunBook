@@ -304,6 +304,75 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 			return NewError("preview must contain Markdown text up to 1 MiB without NUL")
 		}
 	}
+	if res.Popover != nil {
+		pop := res.Popover
+		if !caps["popover.v1"] {
+			return NewError("Update SunBook to a version that supports floating plugin popovers.")
+		}
+		if len(res.Edits) > 0 || res.Preview != nil || res.Terminal != nil || res.InlineCompletion != nil {
+			return NewError("Popover cannot be combined with edits, preview, terminal or inlineCompletion")
+		}
+		if pop.Anchor != "" && pop.Anchor != "statusBar" {
+			return NewError("popover.anchor must be statusBar")
+		}
+		if pop.Title != "" && !validStatusBarText(pop.Title, MaxPopoverTitleBytes) {
+			return NewError("popover.title must be single-line UTF-8 up to 120 bytes without control characters")
+		}
+		if pop.Subtitle != "" && !validStatusBarText(pop.Subtitle, MaxPopoverSubtitleBytes) {
+			return NewError("popover.subtitle must be single-line UTF-8 up to 160 bytes without control characters")
+		}
+		if pop.Footer != "" && !validStatusBarText(pop.Footer, MaxPopoverFooterBytes) {
+			return NewError("popover.footer must be single-line UTF-8 up to 160 bytes without control characters")
+		}
+		if pop.Width < 0 || pop.Width > 120 {
+			return NewError("popover.width must be between 0 and 120")
+		}
+		if pop.MaxHeight < 0 || pop.MaxHeight > 60 {
+			return NewError("popover.maxHeight must be between 0 and 60")
+		}
+		if pop.RefreshSeconds < 0 || pop.RefreshSeconds > 300 {
+			return NewError("popover.refreshSeconds must be between 0 and 300")
+		}
+		if len(pop.Tabs) > 0 {
+			if len(pop.Tabs) > MaxPopoverTabs {
+				return Errorf("popover.tabs allows at most %d entries", MaxPopoverTabs)
+			}
+			seen := make(map[string]bool, len(pop.Tabs))
+			totalBytes := 0
+			for _, tab := range pop.Tabs {
+				if strings.TrimSpace(tab.ID) == "" || !validStatusBarText(tab.ID, MaxPopoverTabIDBytes) || seen[tab.ID] {
+					return NewError("popover.tabs contains an invalid or duplicate tab id")
+				}
+				seen[tab.ID] = true
+				if strings.TrimSpace(tab.Title) == "" || !validStatusBarText(tab.Title, MaxPopoverTabTitleBytes) {
+					return NewError("popover.tabs title must be non-empty single-line UTF-8 up to 32 bytes")
+				}
+				if tab.Kind != "" && tab.Kind != "markdown" {
+					return NewError("popover.tabs kind must be markdown")
+				}
+				if len(tab.Text) > MaxPopoverTextBytes || !utf8.ValidString(tab.Text) || strings.ContainsRune(tab.Text, 0) {
+					return NewError("popover.tabs text must be UTF-8 up to 256 KiB without NUL")
+				}
+				totalBytes += len(tab.Text)
+				if totalBytes > MaxPopoverTotalTextBytes {
+					return NewError("popover.tabs total text exceeds 512 KiB")
+				}
+			}
+			if pop.ActiveTab != "" && !seen[pop.ActiveTab] {
+				return NewError("popover.activeTab does not match any tab id")
+			}
+		} else {
+			if pop.Kind != "" && pop.Kind != "markdown" {
+				return NewError("popover.kind must be markdown")
+			}
+			if len(pop.Text) > MaxPopoverTextBytes || !utf8.ValidString(pop.Text) || strings.ContainsRune(pop.Text, 0) {
+				return NewError("popover.text must be UTF-8 up to 256 KiB without NUL")
+			}
+			if pop.ActiveTab != "" {
+				return NewError("popover.activeTab requires tabs")
+			}
+		}
+	}
 	if res.Terminal != nil {
 		t := res.Terminal
 		if !caps["terminal.write.v1"] {
@@ -363,8 +432,8 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 		if !caps["completion.inline.v1"] {
 			return NewError("Update SunBook to a version that supports inline completion plugins.")
 		}
-		if len(res.Edits) > 0 || res.Preview != nil || res.Terminal != nil || res.StatusBar != nil {
-			return NewError("inlineCompletion cannot be combined with edits, preview, terminal or statusBar")
+		if len(res.Edits) > 0 || res.Preview != nil || res.Popover != nil || res.Terminal != nil || res.StatusBar != nil {
+			return NewError("inlineCompletion cannot be combined with edits, preview, popover, terminal or statusBar")
 		}
 		if ic.Items == nil {
 			ic.Items = []InlineCompletionItem{}

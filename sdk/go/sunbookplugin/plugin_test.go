@@ -378,3 +378,58 @@ func TestDispatchWorkspaceHostMetricsAndNetworkProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestPopoverValidationAndCapabilityGating(t *testing.T) {
+	pop := &Popover{
+		Anchor:         "statusBar",
+		Title:          "System Monitor",
+		Subtitle:       "local · 10:00:00",
+		Width:          62,
+		MaxHeight:      20,
+		RefreshSeconds: 2,
+		ActiveTab:      "overview",
+		Tabs: []PopoverTab{
+			{ID: "overview", Title: "Overview", Kind: "markdown", Text: "CPU 10%"},
+			{ID: "top", Title: "Top 3", Kind: "markdown", Text: "Top 3 CPU"},
+		},
+	}
+	p := New(map[string]Handler{
+		"pop": func(_ *CallContext) (Result, error) {
+			return Result{Popover: pop}, nil
+		},
+	})
+	if _, err := p.Dispatch("initialize", mustRaw(t, map[string]any{"protocolVersion": 1})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err == nil {
+		t.Fatal("expected popover to fail without popover.v1 capability")
+	}
+	if _, err := p.Dispatch("initialize", mustRaw(t, map[string]any{"protocolVersion": 1, "capabilities": []string{"popover.v1"}})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"}))
+	if err != nil {
+		t.Fatalf("valid popover rejected: %v", err)
+	}
+	res := got.(Result)
+	if res.Popover == nil || len(res.Popover.Tabs) != 2 || res.Popover.Tabs[1].ID != "top" {
+		t.Fatalf("unexpected popover result: %+v", res.Popover)
+	}
+	for _, bad := range []*Popover{
+		{Anchor: "topLeft", Text: "x"},
+		{Title: "bad\ntitle", Text: "x"},
+		{Width: 121, Text: "x"},
+		{MaxHeight: 61, Text: "x"},
+		{RefreshSeconds: 301, Text: "x"},
+		{ActiveTab: "missing", Text: "x"},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}, {ID: "a", Title: "B", Text: "2"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Kind: "html", Text: "1"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "bad\x00nul"}}},
+		{Tabs: []PopoverTab{{ID: "a", Title: "A", Text: "1"}}, ActiveTab: "missing"},
+	} {
+		pop = bad
+		if _, err := p.Dispatch("execute", mustRaw(t, map[string]any{"command": "pop"})); err == nil {
+			t.Fatalf("expected invalid popover rejection for %+v", bad)
+		}
+	}
+}

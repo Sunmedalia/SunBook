@@ -15,6 +15,9 @@ MAX_TERMINAL_TEXT = 256 * 1024
 MAX_INLINE_COMPLETION_TEXT = 8 * 1024
 MAX_INLINE_COMPLETION_LINES = 32
 MAX_INLINE_COMPLETION_ITEMS = 3
+MAX_POPOVER_TABS = 8
+MAX_POPOVER_TEXT = 256 * 1024
+MAX_POPOVER_TOTAL_TEXT = 512 * 1024
 STATUS_BAR_TONES = ("", "normal", "muted", "accent", "success", "warning", "danger")
 
 
@@ -141,6 +144,64 @@ class Plugin:
                         or len(preview["text"].encode("utf-8")) > 1024 * 1024
                         or "\0" in preview["text"]):
                     raise PluginError("preview must contain Markdown text up to 1 MiB without NUL")
+            if "popover" in result:
+                pop = result["popover"]
+                if "popover.v1" not in self.capabilities:
+                    raise PluginError("Update SunBook to a version that supports floating plugin popovers.")
+                if (result.get("edits") or result.get("preview") is not None
+                        or result.get("terminal") is not None or result.get("inlineCompletion") is not None):
+                    raise PluginError("Popover cannot be combined with edits, preview, terminal or inlineCompletion")
+                if not isinstance(pop, dict):
+                    raise PluginError("popover must be an object")
+                if pop.get("anchor", "") not in ("", "statusBar"):
+                    raise PluginError("popover.anchor must be statusBar")
+                for field, limit in (("title", 120), ("subtitle", 160), ("footer", 160)):
+                    val = pop.get(field)
+                    if val is not None and not _valid_status_bar_text(val, limit):
+                        raise PluginError(f"popover.{field} must be single-line UTF-8 up to {limit} bytes without control characters")
+                for field, upper in (("width", 120), ("maxHeight", 60), ("refreshSeconds", 300)):
+                    val = pop.get(field)
+                    if val is not None and (type(val) is not int or not 0 <= val <= upper):
+                        raise PluginError(f"popover.{field} must be an integer between 0 and {upper}")
+                tabs = pop.get("tabs")
+                if tabs is not None:
+                    if not isinstance(tabs, list) or len(tabs) > MAX_POPOVER_TABS:
+                        raise PluginError(f"popover.tabs must be an array of at most {MAX_POPOVER_TABS} entries")
+                    seen_ids = set()
+                    total_bytes = 0
+                    for tab in tabs:
+                        if not isinstance(tab, dict):
+                            raise PluginError("popover.tabs entries must be objects")
+                        tid = tab.get("id")
+                        ttitle = tab.get("title")
+                        ttext = tab.get("text")
+                        if not isinstance(tid, str) or not tid.strip() or not _valid_status_bar_text(tid, 64) or tid in seen_ids:
+                            raise PluginError("popover.tabs contains an invalid or duplicate tab id")
+                        seen_ids.add(tid)
+                        if not isinstance(ttitle, str) or not ttitle.strip() or not _valid_status_bar_text(ttitle, 32):
+                            raise PluginError("popover.tabs title must be non-empty single-line UTF-8 up to 32 bytes")
+                        if tab.get("kind", "") not in ("", "markdown"):
+                            raise PluginError("popover.tabs kind must be markdown")
+                        if (not isinstance(ttext, str)
+                                or len(ttext.encode("utf-8")) > MAX_POPOVER_TEXT
+                                or "\0" in ttext):
+                            raise PluginError("popover.tabs text must be UTF-8 up to 256 KiB without NUL")
+                        total_bytes += len(ttext.encode("utf-8"))
+                        if total_bytes > MAX_POPOVER_TOTAL_TEXT:
+                            raise PluginError("popover.tabs total text exceeds 512 KiB")
+                    active_tab = pop.get("activeTab")
+                    if active_tab is not None and active_tab != "" and active_tab not in seen_ids:
+                        raise PluginError("popover.activeTab does not match any tab id")
+                if not tabs:
+                    if pop.get("kind", "") not in ("", "markdown"):
+                        raise PluginError("popover.kind must be markdown")
+                    ptext = pop.get("text", "")
+                    if (not isinstance(ptext, str)
+                            or len(ptext.encode("utf-8")) > MAX_POPOVER_TEXT
+                            or "\0" in ptext):
+                        raise PluginError("popover.text must be UTF-8 up to 256 KiB without NUL")
+                    if pop.get("activeTab"):
+                        raise PluginError("popover.activeTab requires tabs")
             if "terminal" in result:
                 terminal = result["terminal"]
                 if "terminal.write.v1" not in self.capabilities:
@@ -197,8 +258,9 @@ class Plugin:
                 ic = result["inlineCompletion"]
                 if "completion.inline.v1" not in self.capabilities:
                     raise PluginError("Update SunBook to a version that supports inline completion plugins.")
-                if result.get("edits") or result.get("preview") is not None or result.get("terminal") is not None or result.get("statusBar") is not None:
-                    raise PluginError("inlineCompletion cannot be combined with edits, preview, terminal or statusBar")
+                if (result.get("edits") or result.get("preview") is not None or result.get("popover") is not None
+                        or result.get("terminal") is not None or result.get("statusBar") is not None):
+                    raise PluginError("inlineCompletion cannot be combined with edits, preview, popover, terminal or statusBar")
                 if not isinstance(ic, dict) or not isinstance(ic.get("items"), list):
                     raise PluginError("inlineCompletion.items must be an array")
                 if len(ic["items"]) > MAX_INLINE_COMPLETION_ITEMS:

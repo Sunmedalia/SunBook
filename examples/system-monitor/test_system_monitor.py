@@ -452,6 +452,65 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertFalse(r6["pending"])
         self.assertIn("Live watch paused after 60s", r6["preview"]["text"])
 
+    def test_popover_mode_with_top3_tab_and_remote_processes(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        plugin, _ = main.create_plugin(collector=_FailCollector())
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": [
+                "statusbar.v1", "popover.v1", "preview.markdown",
+                "preview.markdown.static", "preview.markdown.poll",
+                "host.metrics.v1", "workspace.context.v1",
+            ],
+        })
+        payload = {
+            "command": "dashboard",
+            "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64"},
+            "hostMetrics": {
+                "timestamp": "2026-12-07 09:45:12",
+                "platform": "linux/amd64",
+                "hostname": "linux-box",
+                "target": "dev@linux-box",
+                "remote": True,
+                "cpu": {"percent": 65.0, "logicalCores": 8},
+                "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                "disks": [{"path": "/srv", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+                "topCpu": [
+                    {"pid": 101, "name": "python3", "cpuPercent": 92.5, "memPercent": 10.0, "memBytes": 2 * 1024 ** 3},
+                    {"pid": 102, "name": "gopls", "cpuPercent": 30.0, "memPercent": 5.0, "memBytes": 1 * 1024 ** 3},
+                    {"pid": 103, "name": "node", "cpuPercent": 12.0, "memPercent": 2.5, "memBytes": 512 * 1024 ** 2},
+                    {"pid": 104, "name": "extra-4th", "cpuPercent": 1.0, "memPercent": 0.1, "memBytes": 10 * 1024 ** 2},
+                ],
+                "topMemory": [
+                    {"pid": 201, "name": "postgres", "cpuPercent": 4.0, "memPercent": 25.0, "memBytes": 4 * 1024 ** 3},
+                    {"pid": 101, "name": "python3", "cpuPercent": 92.5, "memPercent": 12.5, "memBytes": 2 * 1024 ** 3},
+                    {"pid": 102, "name": "gopls", "cpuPercent": 30.0, "memPercent": 6.2, "memBytes": 1 * 1024 ** 3},
+                ],
+            },
+        }
+        res = plugin.dispatch("execute", payload)
+        self.assertNotIn("preview", res)
+        pop = res["popover"]
+        self.assertEqual(pop["anchor"], "statusBar")
+        self.assertEqual(pop["refreshSeconds"], 2)
+        self.assertIn("SSH dev@linux-box", pop["subtitle"])
+        self.assertEqual([t["id"] for t in pop["tabs"]], ["overview", "top"])
+        self.assertEqual(pop["tabs"][1]["title"], "Top 3")
+        self.assertIn("65.0%", pop["tabs"][0]["text"])
+        self.assertIn("`/srv`", pop["tabs"][0]["text"])
+        top_text = pop["tabs"][1]["text"]
+        for needle in ("### Top 3 CPU", "python3", "92.5%", "gopls", "node", "### Top 3 Memory", "postgres", "4.0 GiB"):
+            self.assertIn(needle, top_text)
+        self.assertNotIn("extra-4th", top_text)
+
+        live_res = plugin.dispatch("execute", dict(payload, command="live-dashboard"))
+        self.assertTrue(live_res["pending"])
+        self.assertNotIn("preview", live_res)
+        self.assertEqual(len(live_res["popover"]["tabs"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

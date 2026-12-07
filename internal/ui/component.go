@@ -28,6 +28,7 @@ func newOverlayCompositor() overlayCompositor {
 			signatureFloatOverlay{},
 			hoverFloatOverlay{},
 			terminalFindOverlay{},
+			pluginPopoverOverlay{},
 			modalOverlay{},
 			terminalMenuOverlay{},
 		},
@@ -90,6 +91,9 @@ func (c *overlayCompositor) HandleTopMouse(a *App, x, y int, fresh bool, wheel i
 		return (terminalMenuOverlay{}).HandleMouse(a, x, y, fresh, wheel)
 	}
 	if a.modal == nil {
+		if (pluginPopoverOverlay{}).Active(a) && (pluginPopoverOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
+			return true
+		}
 		if (terminalFindOverlay{}).Active(a) && (terminalFindOverlay{}).HandleMouse(a, x, y, fresh, wheel) {
 			return true
 		}

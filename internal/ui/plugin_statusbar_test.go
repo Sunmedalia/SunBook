@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
@@ -134,30 +135,82 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 		t.Fatalf("expected status bar item to yield cleanly at tight width 82, got %q", row82)
 	}
 
-	// Restore wide terminal, click the status bar item -> opens static Markdown dashboard.
+	// Restore wide terminal, click the status bar item -> opens bottom-right floating popover (NOT a split tab).
 	mt.SetSize(vt.Coord{X: 128, Y: 34})
 	a.screen.Sync()
 	a.draw()
 	clickCommand(t, a, clickCmdID)
-	waitPluginUI(t, a, func() bool { return a.pluginPreview() != nil })
-	p := a.pluginPreview()
-	if p.StaticBuffer == nil || !strings.Contains(p.StaticBuffer.String(), "# System Monitor") {
-		t.Fatalf("clicking status bar did not open System Monitor dashboard")
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil })
+	if a.pluginPreview() != nil {
+		t.Fatal("clicking status bar unexpectedly opened a split preview instead of a floating popover")
+	}
+	pop := a.pluginPopover
+	if pop.Popover == nil || len(pop.Popover.Tabs) != 2 || pop.Popover.Tabs[0].ID != "overview" || pop.Popover.Tabs[1].ID != "top" {
+		t.Fatalf("unexpected popover tabs: %+v", pop.Popover)
+	}
+	if !strings.Contains(pop.Popover.Tabs[0].Text, "**CPU**") || !strings.Contains(pop.Popover.Tabs[1].Text, "### Top 3 CPU") || !strings.Contains(pop.Popover.Tabs[1].Text, "### Top 3 Memory") {
+		t.Fatalf("unexpected popover content:\noverview:\n%s\ntop:\n%s", pop.Popover.Tabs[0].Text, pop.Popover.Tabs[1].Text)
 	}
 
-	// Editing the left source buffer must NOT mark a document-independent dashboard OUTDATED
-	// and clicking Refresh must succeed.
+	// Render popover across themes and verify bottom-right positioning above status bar.
+	for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
+		preset, ok := config.FindTheme(themeName)
+		if !ok {
+			t.Fatalf("missing theme %s", themeName)
+		}
+		a.applyTheme(preset.Theme)
+		a.draw()
+		if themeName == "terminal-default" {
+			assertTerminalBackgrounds(t, a)
+		}
+		if pop.Rect.Y+pop.Rect.H != 33 || pop.Rect.X+pop.Rect.W < 120 {
+			t.Fatalf("popover (%s) not anchored above bottom-right status bar: %+v", themeName, pop.Rect)
+		}
+	}
+	if preset, ok := config.FindTheme("sunbook"); ok {
+		a.applyTheme(preset.Theme)
+		a.draw()
+	}
+
+	// Click the "Top 3" tab pill inside the popover -> switches tab without closing popover.
+	if len(pop.TabHits) < 2 {
+		t.Fatalf("expected 2 clickable popover tabs, got %+v", pop.TabHits)
+	}
+	topTab := pop.TabHits[1].Rect
+	click(a, topTab.X+topTab.W/2, topTab.Y)
+	a.draw()
+	if a.pluginPopover == nil || a.pluginPopover.ActiveTab != 1 || a.pluginPopover.ActiveTabID != "top" {
+		t.Fatalf("clicking Top 3 tab failed: %+v", a.pluginPopover)
+	}
+	// Clicking inside the popover body must keep it open.
+	click(a, pop.BodyRect.X+1, pop.BodyRect.Y+1)
+	if a.pluginPopover == nil {
+		t.Fatal("clicking inside popover unexpectedly dismissed it")
+	}
+
+	// Editing source does not break popover and Refresh updates it while preserving Top 3 tab.
 	d := a.view().Doc
 	d.Buffer = text.New("edited source line\n")
 	a.changed(d)
-	a.draw()
-	if !p.Outcome.docIndependent {
-		t.Fatal("expected docIndependent=true for zero-permission dashboard")
+	a.refreshPluginPopover(true)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
+	if a.pluginPopover.ActiveTabID != "top" {
+		t.Fatalf("refresh did not preserve active Top 3 tab: %q", a.pluginPopover.ActiveTabID)
 	}
-	a.applyPluginSplit()
-	waitPluginUI(t, a, func() bool { return !p.ApplyWhenReady })
-	if strings.Contains(a.message, "cancelled") {
-		t.Fatalf("refresh was unexpectedly cancelled after source edit: %q", a.message)
+
+	// Clicking elsewhere outside the popover automatically dismisses it.
+	click(a, 10, 5)
+	if a.pluginPopover != nil {
+		t.Fatal("clicking outside popover did not auto-dismiss it")
+	}
+
+	// Re-open via status bar click, then clicking status bar item again toggles it closed.
+	clickCommand(t, a, clickCmdID)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil })
+	a.draw()
+	clickCommand(t, a, clickCmdID)
+	if a.pluginPopover != nil {
+		t.Fatal("clicking status bar anchor while popover was open did not toggle it closed")
 	}
 
 	// Changing plugin settings immediately schedules a fresh poll with the new format.
@@ -182,11 +235,16 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 		t.Fatal("unchanged status bar update unnecessarily requested repaint")
 	}
 
-	// Disabling the plugin removes status bar state and clears the bottom bar immediately.
+	// Disabling the plugin closes any open popover, removes status bar state, and clears the bottom bar.
+	clickCommand(t, a, clickCmdID)
+	waitPluginUI(t, a, func() bool { return a.pluginPopover != nil })
 	a.setPluginEnabled(a.pluginStatuses[0], false)
 	waitPluginUI(t, a, func() bool {
 		return !a.pluginRefreshing && len(a.pluginStatuses) == 1 && a.pluginStatuses[0].State == plugin.Disabled
 	})
+	if a.pluginPopover != nil {
+		t.Fatal("disabled plugin popover was not closed")
+	}
 	if _, exists := a.pluginStatusBars[key]; exists {
 		t.Fatal("disabled plugin status bar state was not cleaned up")
 	}
@@ -316,15 +374,15 @@ func TestLiveDashboardStaleSettingsDoNotOverwriteStatusBar(t *testing.T) {
 
 	key := pluginStatusBarKey{PluginID: "system-monitor", ItemID: "usage"}
 
-	// Open Live Dashboard with default status-format="full".
+	// Open Live Dashboard popover with default status-format="full".
 	a.execute("plugin.system-monitor/live-dashboard")
 	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
-		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && p.Outcome.invocation != nil
+		p := a.pluginPopover
+		return p != nil && p.Pending && p.Invocation != nil
 	})
-	p := a.pluginPreview()
-	if p.Outcome.invocation.Settings["status-format"] != "full" {
-		t.Fatalf("expected live dashboard snapshot settings to capture full format, got %v", p.Outcome.invocation.Settings)
+	p := a.pluginPopover
+	if p.Invocation.Settings["status-format"] != "full" {
+		t.Fatalf("expected live dashboard snapshot settings to capture full format, got %v", p.Invocation.Settings)
 	}
 	if st := a.pluginStatusBars[key]; st == nil || !strings.HasPrefix(st.Text, "CPU ") {
 		t.Fatalf("expected initial full status bar text, got %+v", st)
@@ -341,21 +399,15 @@ func TestLiveDashboardStaleSettingsDoNotOverwriteStatusBar(t *testing.T) {
 	})
 	savedNextPoll := a.pluginStatusBars[key].NextPoll
 
-	// Let multiple 250ms Live Dashboard poll ticks complete using its original "full" snapshot.
-	deadline := time.Now().Add(700 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		select {
-		case f := <-a.updates:
-			f()
-		case <-a.plugins.Changes:
-			a.updatePluginCommands()
-		case <-time.After(20 * time.Millisecond):
-		}
+	// Trigger multiple live-dashboard popover polls using its original "full" snapshot.
+	for i := 0; i < 3; i++ {
+		a.runScheduledPluginPopover(time.Now().Add(time.Second))
+		waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
 	}
 
 	// Live Dashboard still retains its original captured invocation settings snapshot.
-	if p.Outcome.invocation == nil || p.Outcome.invocation.Settings["status-format"] != "full" {
-		t.Fatalf("expected live dashboard to retain its original settings snapshot, got %+v", p.Outcome.invocation)
+	if p.Invocation == nil || p.Invocation.Settings["status-format"] != "full" {
+		t.Fatalf("expected live dashboard to retain its original settings snapshot, got %+v", p.Invocation)
 	}
 	// Stale Live Dashboard polls must NOT overwrite compact status bar text or push NextPoll forward.
 	st := a.pluginStatusBars[key]
@@ -366,13 +418,13 @@ func TestLiveDashboardStaleSettingsDoNotOverwriteStatusBar(t *testing.T) {
 		t.Fatalf("stale live dashboard poll pushed status bar NextPoll from %v to %v", savedNextPoll, st.NextPoll)
 	}
 	// Direct stale apply must also be ignored, while current settingsGen applies normally.
-	a.applyPluginStatusBarResult("system-monitor", "live-dashboard", p.Outcome.settingsGen, &plugin.StatusBarResult{
+	a.applyPluginStatusBarResult("system-monitor", "live-dashboard", p.SettingsGen, &plugin.StatusBarResult{
 		Text: "CPU 99% · MEM 99% · DISK 99%",
 	})
 	if !strings.HasPrefix(a.pluginStatusBars[key].Text, "C:") {
 		t.Fatalf("stale settingsGen unexpectedly updated status bar: %q", a.pluginStatusBars[key].Text)
 	}
-	a.closePluginSplit()
+	a.closePluginPopover()
 }
 
 type mockRemoteMetricsBackend struct {
@@ -429,6 +481,8 @@ func TestSystemMonitorRemoteSSHMetricsLiveDashboardAndNoFallback(t *testing.T) {
 			CPU:       sysmetrics.CPUSnapshot{Percent: &cpu77, LogicalCores: 32},
 			Memory:    sysmetrics.MemSnapshot{TotalBytes: 64 << 30, UsedBytes: 52 << 30, AvailableBytes: 12 << 30, Percent: &mem81},
 			Disks:     []sysmetrics.DiskSnapshot{{Path: "/data", TotalBytes: 1000 << 30, UsedBytes: 640 << 30, AvailableBytes: 360 << 30, Percent: &disk64}},
+			TopCPU:    []sysmetrics.ProcessUsage{{PID: 7001, Name: "vllm", CPUPercent: 185.0, MemPercent: 30.0, MemBytes: 19 << 30}},
+			TopMemory: []sysmetrics.ProcessUsage{{PID: 7001, Name: "vllm", CPUPercent: 185.0, MemPercent: 30.0, MemBytes: 19 << 30}},
 		},
 	}
 	a.ws = remoteWS
@@ -454,36 +508,47 @@ func TestSystemMonitorRemoteSSHMetricsLiveDashboardAndNoFallback(t *testing.T) {
 		t.Fatalf("expected disk-paths [/data] forwarded to SystemMetrics, got %v", gotPaths)
 	}
 
-	// Open Dashboard -> displays remote SSH host & /data mount.
+	// Open Dashboard popover -> displays remote SSH host, /data mount, and remote Top 3 processes.
 	a.runPluginCommand("system-monitor", "dashboard")
 	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
-		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "SSH dev@prod-gpu")
+		p := a.pluginPopover
+		return p != nil && p.Popover != nil && strings.Contains(p.Popover.Subtitle, "SSH dev@prod-gpu")
 	})
-	if !strings.Contains(a.pluginPreview().StaticBuffer.String(), "`/data`") {
-		t.Fatalf("remote dashboard missing /data mount:\n%s", a.pluginPreview().StaticBuffer.String())
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "`/data`") {
+		t.Fatalf("remote dashboard popover missing /data mount:\n%s", a.pluginPopover.Popover.Tabs[0].Text)
 	}
-	a.closePluginSplit()
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[1].Text, "vllm") || !strings.Contains(a.pluginPopover.Popover.Tabs[1].Text, "185.0%") {
+		t.Fatalf("remote dashboard popover Top 3 tab missing remote process:\n%s", a.pluginPopover.Popover.Tabs[1].Text)
+	}
+	a.closePluginPopover()
 
-	// Live Dashboard polls refresh remote metrics when server value changes.
+	// Live Dashboard polls refresh remote metrics in-place when server value changes.
 	if err := a.savePluginSetting(a.pluginStatuses[0].Entry.Manifest, "refresh-interval", 1); err != nil {
 		t.Fatal(err)
 	}
 	a.runPluginCommand("system-monitor", "live-dashboard")
 	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
-		return p != nil && p.Outcome != nil && p.Outcome.result.Pending && strings.Contains(p.StaticBuffer.String(), "77.0%")
+		p := a.pluginPopover
+		return p != nil && p.Pending && p.Popover != nil && strings.Contains(p.Popover.Tabs[0].Text, "77.0%")
 	})
 	cpu88 := 88.0
 	remoteWS.mu.Lock()
 	remoteWS.snap.CPU.Percent = &cpu88
 	remoteWS.mu.Unlock()
 	a.clearHostMetricsCache()
-	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
-		return p != nil && p.StaticBuffer != nil && strings.Contains(p.StaticBuffer.String(), "88.0%")
-	})
-	a.closePluginSplit()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		a.runScheduledPluginPopover(time.Now().Add(time.Second))
+		waitPluginUI(t, a, func() bool { return a.pluginPopover != nil && !a.pluginPopover.InFlight })
+		if strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "88.0%") {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !strings.Contains(a.pluginPopover.Popover.Tabs[0].Text, "88.0%") {
+		t.Fatalf("remote live dashboard popover did not refresh to 88.0%%:\n%s", a.pluginPopover.Popover.Tabs[0].Text)
+	}
+	a.closePluginPopover()
 
 	// Remote ErrUnsupported must render N/A (never fall back to local metrics).
 	remoteWS.mu.Lock()
@@ -626,16 +691,16 @@ func TestReconnectResumesLiveMetricsAndCancelsNonMetricsPendingSplit(t *testing.
 	a.runPluginCommand("system-monitor", "live-dashboard")
 	sbKey := pluginStatusBarKey{PluginID: "system-monitor", ItemID: "usage"}
 	waitPluginUI(t, a, func() bool {
-		p := a.pluginPreview()
+		p := a.pluginPopover
 		st := a.pluginStatusBars[sbKey]
-		return p != nil && p.Outcome != nil && p.Outcome.result.Pending &&
-			strings.Contains(p.StaticBuffer.String(), "77.0%") &&
+		return p != nil && p.Pending && p.Popover != nil &&
+			strings.Contains(p.Popover.Tabs[0].Text, "77.0%") &&
 			st != nil && st.HasValue && strings.Contains(st.Text, "CPU 77%")
 	})
 
-	// Reconnect bumps workspaceGen while live-dashboard is open with a 60s
+	// Reconnect bumps workspaceGen while live-dashboard popover is open with a 60s
 	// refresh-interval; the very first post-reconnect poll writeback must
-	// invalidate the plugin cache and refresh both preview and status bar with
+	// invalidate the plugin cache and refresh both popover and status bar with
 	// the new remote value (91%) instead of republishing 77%.
 	cpu91 := 91.0
 	remoteWS.mu.Lock()
@@ -647,22 +712,23 @@ func TestReconnectResumesLiveMetricsAndCancelsNonMetricsPendingSplit(t *testing.
 		t.Fatalf("expected status bar cleared on reconnect, got %+v", st)
 	}
 
+	a.runScheduledPluginPopover(time.Now().Add(time.Second))
 	waitPluginUI(t, a, func() bool {
 		st := a.pluginStatusBars[sbKey]
-		return st != nil && st.HasValue
+		return st != nil && st.HasValue && a.pluginPopover != nil && !a.pluginPopover.InFlight
 	})
 	st := a.pluginStatusBars[sbKey]
-	p := a.pluginPreview()
-	if p == nil || p.Outcome == nil || p.Outcome.workspaceGen != newGen {
-		t.Fatalf("expected live preview on workspaceGen %d, got %+v", newGen, p)
+	p := a.pluginPopover
+	if p == nil || p.WorkspaceGen != newGen {
+		t.Fatalf("expected live popover on workspaceGen %d, got %+v", newGen, p)
 	}
 	if !strings.Contains(st.Text, "CPU 91%") || strings.Contains(st.Text, "CPU 77%") {
 		t.Fatalf("first post-reconnect status bar writeback published stale sample: %q", st.Text)
 	}
-	if p.StaticBuffer == nil || !strings.Contains(p.StaticBuffer.String(), "91.0%") || strings.Contains(p.StaticBuffer.String(), "77.0%") {
-		t.Fatalf("first post-reconnect preview published stale sample:\n%s", p.StaticBuffer.String())
+	if p.Popover == nil || !strings.Contains(p.Popover.Tabs[0].Text, "91.0%") || strings.Contains(p.Popover.Tabs[0].Text, "77.0%") {
+		t.Fatalf("first post-reconnect popover published stale sample:\n%s", p.Popover.Tabs[0].Text)
 	}
-	a.closePluginSplit()
+	a.closePluginPopover()
 
 	// Non-metrics pending split (e.g. AI Explain) must cleanly exit Pending with a retryable message on reconnect.
 	d := a.view().Doc
@@ -796,5 +862,161 @@ p.run()
 	if a.inlineCompletionPending != req2 || !a.inlineCompletionInFlight || a.inlineCompletionInFlightReqID != 2 {
 		t.Fatalf("stale req1 callback clobbered req2 state: pending=%+v inFlight=%v inFlightReqID=%d",
 			a.inlineCompletionPending, a.inlineCompletionInFlight, a.inlineCompletionInFlightReqID)
+	}
+}
+
+func TestPluginPopoverBottomRightLayoutTabsAndOutsideClickDismiss(t *testing.T) {
+	a, _ := testApp(t)
+	tty, ok := a.screen.Tty()
+	if !ok {
+		t.Fatal("expected mock tty")
+	}
+	mt := tty.(vt.MockTerm)
+	mt.SetSize(vt.Coord{X: 120, Y: 30})
+	a.screen.Sync()
+
+	out := &pluginOutcome{
+		id:             "system-monitor",
+		command:        "dashboard",
+		name:           "System Monitor",
+		docIndependent: true,
+		result: plugin.Result{
+			Title: "System Monitor",
+			Popover: &plugin.Popover{
+				Anchor:         "statusBar",
+				Title:          "System Monitor",
+				Subtitle:       "Darwin (arm64) · 09:45:12",
+				Width:          62,
+				MaxHeight:      21,
+				RefreshSeconds: 2,
+				ActiveTab:      "overview",
+				Tabs: []plugin.PopoverTab{
+					{
+						ID:    "overview",
+						Title: "Overview",
+						Kind:  "markdown",
+						Text:  "| Metric | Usage | Detail |\n| --- | ---: | --- |\n| **CPU** | 24.5% | `██░░░░░░` OK |\n| **Memory** | 65.0% | `█████░░░` OK |\n| **Disk** | 48.0% | `████░░░░` OK |",
+					},
+					{
+						ID:    "top",
+						Title: "Top 3",
+						Kind:  "markdown",
+						Text:  "### Top 3 CPU\n\n| # | Process | PID | CPU | MEM |\n| ---: | --- | ---: | ---: | ---: |\n| 1 | `sunbook` | 101 | **42.3%** | 128.0 MiB |\n| 2 | `gopls` | 102 | **18.7%** | 612.0 MiB |\n| 3 | `node` | 103 | **9.4%** | 256.0 MiB |\n\n### Top 3 Memory\n\n| # | Process | PID | MEM | Share |\n| ---: | --- | ---: | ---: | ---: |\n| 1 | `chrome` | 201 | **1.8 GiB** | 11.2% |\n| 2 | `gopls` | 102 | **612.0 MiB** | 3.8% |\n| 3 | `node` | 103 | **256.0 MiB** | 1.6% |",
+					},
+				},
+			},
+		},
+	}
+
+	a.openPluginPopover(out)
+	if a.pluginPreview() != nil {
+		t.Fatal("popover should not open split preview")
+	}
+
+	// Verify rendering across dark, light, and terminal-default themes.
+	for _, themeName := range []string{"sunbook", "github-light", "terminal-default"} {
+		preset, ok := config.FindTheme(themeName)
+		if !ok {
+			t.Fatalf("missing theme %s", themeName)
+		}
+		a.applyTheme(preset.Theme)
+		a.draw()
+		if themeName == "terminal-default" {
+			assertTerminalBackgrounds(t, a)
+		}
+	}
+	if preset, ok := config.FindTheme("sunbook"); ok {
+		a.applyTheme(preset.Theme)
+		a.draw()
+	}
+
+	p := a.pluginPopover
+	if p == nil {
+		t.Fatal("expected popover open")
+	}
+	// Bottom border sits directly above status bar row (y=29), right-aligned.
+	if p.Rect.Y+p.Rect.H != 29 || p.Rect.X+p.Rect.W != 119 {
+		t.Fatalf("expected bottom-right popover rect ending at (119, 29), got %+v", p.Rect)
+	}
+	screenText := func() string {
+		w, h := a.screen.Size()
+		var b strings.Builder
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				s, _, _ := a.screen.Get(x, y)
+				if s == "" {
+					b.WriteByte(' ')
+				} else {
+					b.WriteString(s)
+				}
+			}
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+	txt1 := screenText()
+	if !strings.Contains(txt1, "Overview") || !strings.Contains(txt1, "Top 3") || !strings.Contains(txt1, "24.5%") {
+		t.Fatalf("expected Overview tab content rendered:\n%s", txt1)
+	}
+
+	// Click Top 3 tab pill -> switches to Top 3 showing CPU and Memory top 3 processes.
+	if len(p.TabHits) != 2 {
+		t.Fatalf("expected 2 tab hits, got %+v", p.TabHits)
+	}
+	topHit := p.TabHits[1].Rect
+	click(a, topHit.X+topHit.W/2, topHit.Y)
+	a.draw()
+	if p.ActiveTab != 1 || p.ActiveTabID != "top" {
+		t.Fatalf("expected ActiveTab=1 (top), got %d (%q)", p.ActiveTab, p.ActiveTabID)
+	}
+	txt2 := screenText()
+	for _, want := range []string{"Top 3 CPU", "sunbook", "42.3%", "gopls", "Top 3 Memory", "chrome", "1.8 GiB"} {
+		if !strings.Contains(txt2, want) {
+			t.Fatalf("Top 3 tab missing %q:\n%s", want, txt2)
+		}
+	}
+
+	// Keyboard Tab switches back to Overview, and '2' switches back to Top 3.
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if p.ActiveTab != 0 || p.ActiveTabID != "overview" {
+		t.Fatalf("Tab did not cycle back to Overview: %d (%q)", p.ActiveTab, p.ActiveTabID)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "2", tcell.ModNone))
+	if p.ActiveTab != 1 || p.ActiveTabID != "top" {
+		t.Fatalf("'2' did not jump to Top 3 tab: %d (%q)", p.ActiveTab, p.ActiveTabID)
+	}
+
+	// Clicking inside popover body keeps it open; clicking outside automatically dismisses it.
+	click(a, p.BodyRect.X+2, p.BodyRect.Y+2)
+	if a.pluginPopover == nil {
+		t.Fatal("click inside popover unexpectedly closed it")
+	}
+	click(a, 5, 5)
+	if a.pluginPopover != nil {
+		t.Fatal("click outside popover did not auto-dismiss it")
+	}
+
+	// Esc dismisses popover cleanly without leaking to editor.
+	a.openPluginPopover(out)
+	a.draw()
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+	if a.pluginPopover != nil {
+		t.Fatal("Esc did not dismiss popover")
+	}
+
+	// Clicking close '×' button dismisses popover cleanly.
+	a.openPluginPopover(out)
+	a.draw()
+	click(a, a.pluginPopover.CloseRect.X+1, a.pluginPopover.CloseRect.Y)
+	if a.pluginPopover != nil {
+		t.Fatal("clicking close button did not dismiss popover")
+	}
+
+	// Opening a modal dismisses popover cleanly.
+	a.openPluginPopover(out)
+	a.draw()
+	a.showText("Modal", "hello")
+	if a.pluginPopover != nil {
+		t.Fatal("opening modal did not dismiss popover")
 	}
 }

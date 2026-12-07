@@ -30,6 +30,14 @@ const (
 	MaxInlineCompletionText  = 8 * 1024
 	MaxInlineCompletionLines = 32
 	MaxInlineCompletionItems = 3
+	MaxPopoverTabs           = 8
+	MaxPopoverTitleBytes     = 120
+	MaxPopoverSubtitleBytes  = 160
+	MaxPopoverFooterBytes    = 160
+	MaxPopoverTabIDBytes     = 64
+	MaxPopoverTabTitleBytes  = 32
+	MaxPopoverTextBytes      = 256 * 1024
+	MaxPopoverTotalTextBytes = 512 * 1024
 )
 
 // Error represents a JSON-RPC 2.0 application or protocol error returned to
@@ -154,6 +162,30 @@ type InlineCompletionResult struct {
 	Items []InlineCompletionItem `json:"items"`
 }
 
+// PopoverTab defines one switchable tab inside a floating plugin Popover.
+type PopoverTab struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Kind  string `json:"kind,omitempty"`
+	Text  string `json:"text"`
+}
+
+// Popover displays a transient floating overlay card (popover.v1) anchored
+// above the bottom-right status bar without opening a separate split or tab.
+type Popover struct {
+	Anchor         string       `json:"anchor,omitempty"`
+	Title          string       `json:"title,omitempty"`
+	Subtitle       string       `json:"subtitle,omitempty"`
+	Footer         string       `json:"footer,omitempty"`
+	Kind           string       `json:"kind,omitempty"`
+	Text           string       `json:"text,omitempty"`
+	Tabs           []PopoverTab `json:"tabs,omitempty"`
+	ActiveTab      string       `json:"activeTab,omitempty"`
+	Width          int          `json:"width,omitempty"`
+	MaxHeight      int          `json:"maxHeight,omitempty"`
+	RefreshSeconds int          `json:"refreshSeconds,omitempty"`
+}
+
 // Result is returned from an execute command handler.
 type Result struct {
 	Pending          bool                    `json:"pending,omitempty"`
@@ -162,6 +194,7 @@ type Result struct {
 	Body             string                  `json:"body,omitempty"`
 	Edits            []Edit                  `json:"edits,omitempty"`
 	Preview          *Preview                `json:"preview,omitempty"`
+	Popover          *Popover                `json:"popover,omitempty"`
 	Terminal         *TerminalAction         `json:"terminal,omitempty"`
 	StatusBar        *StatusBarResult        `json:"statusBar,omitempty"`
 	InlineCompletion *InlineCompletionResult `json:"inlineCompletion,omitempty"`
@@ -229,17 +262,28 @@ type HostDiskMetrics struct {
 	Error          string   `json:"error,omitempty"`
 }
 
+// HostProcessMetrics holds sanitized top process CPU and memory metrics.
+type HostProcessMetrics struct {
+	PID        int     `json:"pid"`
+	Name       string  `json:"name"`
+	CPUPercent float64 `json:"cpuPercent"`
+	MemPercent float64 `json:"memPercent"`
+	MemBytes   uint64  `json:"memBytes"`
+}
+
 // HostMetrics carries a host-collected system metrics snapshot (host.metrics.v1)
 // when the plugin declares the system.metrics permission.
 type HostMetrics struct {
-	Timestamp string            `json:"timestamp"`
-	Platform  string            `json:"platform"`
-	Hostname  string            `json:"hostname,omitempty"`
-	Target    string            `json:"target,omitempty"`
-	Remote    bool              `json:"remote,omitempty"`
-	CPU       HostCPUMetrics    `json:"cpu"`
-	Memory    HostMemMetrics    `json:"memory"`
-	Disks     []HostDiskMetrics `json:"disks,omitempty"`
+	Timestamp string               `json:"timestamp"`
+	Platform  string               `json:"platform"`
+	Hostname  string               `json:"hostname,omitempty"`
+	Target    string               `json:"target,omitempty"`
+	Remote    bool                 `json:"remote,omitempty"`
+	CPU       HostCPUMetrics       `json:"cpu"`
+	Memory    HostMemMetrics       `json:"memory"`
+	Disks     []HostDiskMetrics    `json:"disks,omitempty"`
+	TopCPU    []HostProcessMetrics `json:"topCpu,omitempty"`
+	TopMemory []HostProcessMetrics `json:"topMemory,omitempty"`
 }
 
 // CallContext carries per-invocation immutable copies of capabilities, settings,

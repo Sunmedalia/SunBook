@@ -67,6 +67,7 @@ func (a *App) bumpWorkspaceGeneration() {
 	a.workspaceGen++
 	a.clearHostMetricsCache()
 	a.resetPluginStatusBars()
+	a.onWorkspaceGenChangePluginPopover()
 	a.clearInlineCompletion()
 }
 
@@ -92,13 +93,17 @@ func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
 }
 
 func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache bool) (*sysmetrics.Snapshot, string) {
+	return a.fetchHostMetricsForPluginWithOptions(ctx, ws, wsGen, manifest, values, bypassCache, false)
+}
+
+func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache, includeLocal bool) (*sysmetrics.Snapshot, string) {
 	if ws == nil || !manifest.Allows(plugin.SystemMetrics) {
 		return nil, ""
 	}
-	// Preserve native local plugins' direct OS collectors (e.g. macOS CGo Mach
-	// sampling in system-monitor) while always providing host metrics for
-	// Remote-SSH workspaces and Wasm plugins.
-	if !ws.Target().IsRemote && !manifest.IsWasm() {
+	// Preserve native local plugins' lightweight status-bar polling while
+	// providing full host metrics (including sanitized top processes) for
+	// Remote-SSH workspaces, Wasm plugins, and explicit detail/popover calls.
+	if !ws.Target().IsRemote && !manifest.IsWasm() && !includeLocal {
 		return nil, ""
 	}
 	var diskPaths []string
@@ -849,7 +854,7 @@ func (a *App) reviewPlugin(status plugin.Status) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
 	}
 	if status.Entry.Manifest.Allows(plugin.SystemMetrics) {
-		body = append(body, "System Metrics: receives CPU, memory, and disk usage snapshots from the active workspace host (including Remote-SSH servers)")
+		body = append(body, "System Metrics: receives CPU, memory, disk, and top-process usage snapshots from the active workspace host (including Remote-SSH servers)")
 	}
 	if status.Entry.Manifest.Allows(plugin.InlineCompletion) {
 		note := "Inline Completion: receives a bounded window of code around the cursor automatically after typing pauses to suggest ghost text (never edits files without Tab/accept)"
@@ -912,14 +917,6 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			formatting.ApplyWhenReady = false
 		}
 	}()
-	if a.comparing() {
-		a.notify("Open an editable document before running plugin commands")
-		return
-	}
-	d := a.view().Doc
-	version := d.Buffer.Version
-	buffer := d.Buffer
-	doc := &plugin.Document{Path: d.Path, Version: version}
 	var status plugin.Status
 	found := false
 	for _, s := range a.pluginStatuses {
@@ -929,11 +926,29 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			break
 		}
 	}
+	if a.comparing() && (!found || status.Entry.Manifest.Allows(plugin.ReadDocument) || status.Entry.Manifest.Allows(plugin.EditDocument)) {
+		a.notify("Open an editable document before running plugin commands")
+		return
+	}
 	if !found {
 		a.notify("Plugin not installed")
 		return
 	}
+	var d *editor.Document
+	var version int
+	var buffer *text.Buffer
+	var doc *plugin.Document
+	if v := a.view(); v != nil && v.Doc != nil && !a.comparing() {
+		d = v.Doc
+		version = d.Buffer.Version
+		buffer = d.Buffer
+		doc = &plugin.Document{Path: d.Path, Version: version}
+	}
 	if status.Entry.Manifest.Allows(plugin.ReadDocument) {
+		if d == nil {
+			a.notify("Open an editable document before running plugin commands")
+			return
+		}
 		if d.Buffer.Len() > plugin.MaxMessage-64*1024 {
 			a.notify("Document exceeds the plugin snapshot size limit")
 			return
@@ -965,7 +980,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		if len(termSnaps) > 0 {
 			terminals, inspections = inspectPluginTerminals(termSnaps)
 		}
-		hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, values, true)
+		hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, values, true, true)
 		proxyURL := a.resolvePluginNetworkProxy(a.ctx, ws, manifest, values)
 		inv := plugin.Invocation{
 			Command:          command,
@@ -1022,8 +1037,12 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.applyPluginStatusBarResult(id, command, settingsGen, result.StatusBar)
 			}
 			docIndependent := !manifest.Allows(plugin.ReadDocument)
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, workspaceGen: wsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
-			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
+			docPath := ""
+			if doc != nil {
+				docPath = doc.Path
+			}
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, workspaceGen: wsGen, result: result, edits: changes, path: docPath, terminalInspections: inspections}
+			if result.Pending && (result.Popover != nil || (result.Preview != nil && result.Preview.Mode == "static")) {
 				a.lastPluginResult.invocation = &plugin.Invocation{
 					Command:      command,
 					Document:     doc,
@@ -1086,6 +1105,10 @@ func (a *App) showLastPluginResult() {
 		return
 	}
 	d, buffer, version, result, changes := out.doc, out.buffer, out.version, out.result, out.edits
+	if result.Popover != nil {
+		a.openPluginPopover(out)
+		return
+	}
 	if result.Preview != nil {
 		if d == nil || a.comparing() || a.view().Doc != d {
 			a.notify("Plugin preview ignored: the document or active editor changed")

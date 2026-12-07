@@ -1,9 +1,9 @@
 {
   "id": "system-monitor",
   "name": "System Monitor",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "apiVersion": 1,
-  "description": "Live CPU, memory, and disk usage in the SunBook status bar with an interactive read-only Markdown monitor dashboard.",
+  "description": "Live CPU, memory, and disk usage in the SunBook status bar with a bottom-right floating popover dashboard and Top 3 CPU/memory process view.",
   "command": ["./system-monitor"],
   "permissions": ["system.metrics"],
   "systemMetrics": {

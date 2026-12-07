@@ -1,7 +1,7 @@
 {
   "id": "ai-explain",
   "name": "AI Explain",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "apiVersion": 1,
   "description": "Explain code with AI in a read-only split beside the original source. Supports local and relayed chat completion services.",
   "command": [
