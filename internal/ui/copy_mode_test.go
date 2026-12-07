@@ -2454,3 +2454,140 @@ func TestCopyModeProblemsDragPreservedOnUnrelatedLSPDiagnosticsAndCancelledOnShi
 		t.Fatalf("release after cancelled shifted Problems drag copied %q, want empty", a.clipboard.Text)
 	}
 }
+
+func TestCopyModeEditorDragUsesVisibleGraphemeBounds(t *testing.T) {
+	t.Run("WordDragLeftOntoWideCharTrailingCell", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.WordWrap = "off"
+		a.view().Doc.Buffer = text.New("中+alpha\n")
+		a.view().Set(0, false)
+		a.draw()
+		a.key(altM())
+
+		p := a.activeEditorPane()
+		cr := a.editorContentRect(p)
+		v := a.view()
+
+		// Double-click and hold "alpha" (cols 3..7), then drag LEFT onto the 2nd screen
+		// cell of '中' (col 1): must copy "中+alpha" (not "+alpha").
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.Button1, tcell.ModNone))
+		if got := editorNonEmptySelectedText(v); got != "alpha" {
+			t.Fatalf("double-click selection = %q, want %q", got, "alpha")
+		}
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+		if got := editorNonEmptySelectedText(v); got != "中+alpha" {
+			t.Fatalf("word drag to 2nd cell of '中' = %q, want %q", got, "中+alpha")
+		}
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		waitClipboard(t, a, "中+alpha")
+
+		// Also verify reversing right from '中' back to '+' and "alpha".
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+1, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+2, cr.Y, tcell.Button1, tcell.ModNone))
+		if got := editorNonEmptySelectedText(v); got != "+alpha" {
+			t.Fatalf("word drag reversed to '+' = %q, want %q", got, "+alpha")
+		}
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.Button1, tcell.ModNone))
+		a.mouse(tcell.NewEventMouse(cr.X+4, cr.Y, tcell.ButtonNone, tcell.ModNone))
+		waitClipboard(t, a, "alpha")
+	})
+
+	t.Run("CharDragClampsBeforeRightClippedWideCharButKeepsLastVisibleChar", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.WordWrap = "off"
+		a.draw()
+
+		p := a.activeEditorPane()
+		cr := a.editorContentRect(p)
+		row0Visible := strings.Repeat("a", cr.W-1)
+		row0 := row0Visible + "中" // '中' starts at col cr.W-1 -> clipped, not rendered
+		row1 := strings.Repeat("b", cr.W)
+		row2 := strings.Repeat("c", cr.W-2) + "中" // '中' occupies cols cr.W-2..cr.W-1 -> rendered
+		a.view().Doc.Buffer = text.New(row0 + "\n" + row1 + "\n" + row2 + "\n")
+		a.view().Set(0, false)
+		a.draw()
+		cr = a.editorContentRect(p)
+
+		if cell, _, _ := a.screen.Get(cr.X+cr.W-1, cr.Y); cell != " " {
+			t.Fatalf("expected row 0 right-clipped slot to be blank, got %q", cell)
+		}
+		if cell, _, _ := a.screen.Get(cr.X+cr.W-1, cr.Y+1); cell != "b" {
+			t.Fatalf("expected row 1 last visible cell to be %q, got %q", "b", cell)
+		}
+		if cell, _, _ := a.screen.Get(cr.X+cr.W-2, cr.Y+2); cell != "中" {
+			t.Fatalf("expected row 2 last visible wide char to be %q, got %q", "中", cell)
+		}
+
+		a.key(altM())
+
+		// Row 0: dragging past the right border must NOT copy the unrendered right-clipped '中'.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y, cr.X+cr.W+5, cr.Y)
+		waitClipboard(t, a, row0Visible)
+
+		// Row 1: dragging past the right border must still copy the last visible ASCII char 'b'.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y+1, cr.X+cr.W+5, cr.Y+1)
+		waitClipboard(t, a, row1)
+
+		// Row 2: dragging past the right border must still copy the last visible wide char '中'.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y+2, cr.X+cr.W+5, cr.Y+2)
+		waitClipboard(t, a, row2)
+	})
+
+	t.Run("CharDragSkipsLeftClippedWideCharAndOffscreenRow", func(t *testing.T) {
+		a, _ := testApp(t)
+		a.cfg.FilePath = ""
+		a.cfg.WordWrap = "off"
+		a.draw()
+		p := a.activeEditorPane()
+		cr := a.editorContentRect(p)
+		a.view().Doc.Buffer = text.New(strings.Repeat("x", cr.W+7) + "\n1234567中ab\n1234567中\n")
+		a.view().Set(0, false)
+		a.draw()
+		a.key(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModNone))
+		a.draw()
+		if a.view().Left != 8 {
+			t.Fatalf("expected v.Left == 8, got %d", a.view().Left)
+		}
+		cr = a.editorContentRect(p)
+		a.key(altM())
+
+		// Dragging from left-clipped blank slot dx=0 across "ab" must copy only "ab".
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y+1, cr.X+4, cr.Y+1)
+		waitClipboard(t, a, "ab")
+
+		// Dragging across completely offscreen/clipped row 2 must copy nothing.
+		a.clipboard.SetInternal("")
+		a.message = ""
+		a.clickTime = time.Time{}
+		dragMouse(a, cr.X, cr.Y+2, cr.X+4, cr.Y+2)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+		if editorHasNonEmptySelection(a.view()) || a.clipboard.Text != "" {
+			t.Fatalf("drag on completely offscreen row selected/copied: hasSel=%v clip=%q", editorHasNonEmptySelection(a.view()), a.clipboard.Text)
+		}
+	})
+}

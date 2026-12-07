@@ -538,13 +538,25 @@ func advanceInlineVirtualCol(col, tabSize int, iv editor.InlineVirtual) int {
 	return col
 }
 
-// editorCopyHit tests whether screen cell (x, y) inside cr lands on an actually
-// rendered buffer grapheme (matching drawEditorPane's horizontal clipping rules),
-// distinguishing visible character hits from insertion-point hits on blank space
-// past line end, below EOF, virtual blocks/inlays, or clipped wide-char slots.
-func (a *App) editorCopyHit(p *pane, v *editor.View, cr rect, x, y int) (hitPos int, hit bool, rowHasVisible bool, visStartOff, visEndOff int) {
+type editorCopyPoint struct {
+	pos           int  // clamped buffer byte offset bounded by the resolved row's rendered graphemes
+	hitPos        int  // start byte offset of the rendered buffer grapheme at (cx, cy) when dragHit == true
+	hit           bool // true iff exact (x, y) landed on a rendered buffer grapheme inside the row
+	dragHit       bool // true iff clamped (cx, cy) landed on a rendered buffer grapheme on the resolved row
+	rowHasVisible bool // true iff exact row y has at least one rendered buffer grapheme
+	visStartOff   int  // byte start of first rendered buffer grapheme on the resolved row
+	visEndOff     int  // byte end of last rendered buffer grapheme on the resolved row
+	hasVisBounds  bool // true iff visStartOff/visEndOff represent rendered graphemes on the resolved row
+}
+
+// editorCopyPointAt resolves both the visible grapheme hit and the viewport-bounded
+// byte offset for screen coordinate (x, y) in cr, matching drawEditorPane's horizontal
+// clipping rules so double-click, word-drag, and char-drag never include unrendered
+// clipped characters while keeping the last visible character selectable.
+func (a *App) editorCopyPointAt(p *pane, v *editor.View, cr rect, x, y int) editorCopyPoint {
+	pos := a.offsetAtPaneClamped(p, cr, x, y)
 	if p == nil || v == nil || v.Doc == nil || v.Doc.Buffer == nil || cr.W <= 0 || cr.H <= 0 {
-		return 0, false, false, 0, 0
+		return editorCopyPoint{pos: pos}
 	}
 	b := v.Doc.Buffer
 	tabSize := max(1, a.docTabSize(v.Doc))
@@ -553,34 +565,37 @@ func (a *App) editorCopyHit(p *pane, v *editor.View, cr rect, x, y int) (hitPos 
 		left = 0
 	}
 
-	dy := y - cr.Y
+	cx := max(cr.X, min(x, cr.X+cr.W-1))
+	cy := max(cr.Y, min(y, cr.Y+max(1, cr.H)-1))
+	exactX := x >= cr.X && x < cr.X+cr.W
+
 	var logicalRow, startByte, endByte int
 	var inlays []editor.InlineVirtual
+	var exactRowInRange bool
 	if rows := p.EditorRows; len(rows) > 0 {
-		if dy < 0 || dy >= len(rows) {
-			return 0, false, false, 0, 0
-		}
+		rawDY := y - cr.Y
+		exactRowInRange = rawDY >= 0 && rawDY < len(rows)
+		dy := max(0, min(cy-cr.Y, len(rows)-1))
 		dr := rows[dy]
 		if dr.Kind == editor.DisplayRowVirtualBlock {
-			return 0, false, false, 0, 0
+			return editorCopyPoint{pos: pos}
 		}
 		logicalRow, startByte, endByte, inlays = dr.LogicalRow, dr.StartByte, dr.EndByte, dr.Inlays
 	} else {
-		logicalRow = v.Top + dy
-		if logicalRow < 0 || logicalRow >= b.LineCount() {
-			return 0, false, false, 0, 0
-		}
+		rawRow := v.Top + (y - cr.Y)
+		exactRowInRange = rawRow >= 0 && rawRow < b.LineCount()
+		logicalRow = max(0, min(v.Top+(cy-cr.Y), b.LineCount()-1))
 		startByte = 0
 		endByte = len(b.Line(logicalRow))
 	}
 	if logicalRow < 0 || logicalRow >= b.LineCount() {
-		return 0, false, false, 0, 0
+		return editorCopyPoint{pos: pos}
 	}
 	line := b.Line(logicalRow)
 	startByte = max(0, min(startByte, len(line)))
 	endByte = max(startByte, min(endByte, len(line)))
 	lineOffset := b.LineStart(logicalRow)
-	rawCol := left + max(0, x-cr.X)
+	clampedRawCol := left + (cx - cr.X)
 
 	col := 0
 	inlayIdx := 0
@@ -588,6 +603,8 @@ func (a *App) editorCopyHit(p *pane, v *editor.View, cr rect, x, y int) (hitPos 
 	state := -1
 	rest := line[startByte:endByte]
 	visLo, visHi := -1, -1
+	var hitPos int
+	var dragHit bool
 
 	for len(rest) > 0 {
 		for inlayIdx < len(inlays) && inlays[inlayIdx].ByteOffset <= byteOff {
@@ -612,24 +629,43 @@ func (a *App) editorCopyHit(p *pane, v *editor.View, cr rect, x, y int) (hitPos 
 			}
 		}
 		if visible {
-			rowHasVisible = true
 			if visLo < 0 {
 				visLo = byteOff
 			}
 			visHi = byteOff + len(str)
-			if rawCol >= col && rawCol <= endCol {
-				hit = true
+			if clampedRawCol >= col && clampedRawCol <= endCol {
+				dragHit = true
 				hitPos = lineOffset + byteOff
 			}
 		}
 		col += gw
 		byteOff += len(str)
 	}
-	if rowHasVisible {
+
+	var visStartOff, visEndOff int
+	hasVisBounds := visLo >= 0
+	if hasVisBounds {
 		visStartOff = lineOffset + visLo
 		visEndOff = lineOffset + visHi
+		pos = max(visStartOff, min(pos, visEndOff))
+	} else {
+		if left > 0 {
+			pos = lineOffset + endByte
+		} else {
+			pos = lineOffset + startByte
+		}
+		visStartOff, visEndOff = pos, pos
 	}
-	return hitPos, hit, rowHasVisible, visStartOff, visEndOff
+	return editorCopyPoint{
+		pos:           pos,
+		hitPos:        hitPos,
+		hit:           exactRowInRange && exactX && dragHit,
+		dragHit:       dragHit,
+		rowHasVisible: exactRowInRange && hasVisBounds,
+		visStartOff:   visStartOff,
+		visEndOff:     visEndOff,
+		hasVisBounds:  hasVisBounds,
+	}
 }
 
 func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
@@ -651,8 +687,8 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	a.completion = nil
 	a.clearInlineCompletion()
 
-	pos := a.offsetAtPaneClamped(p, cr, x, y)
-	hitPos, hit, rowHasVisible, visStartOff, visEndOff := a.editorCopyHit(p, v, cr, x, y)
+	pt := a.editorCopyPointAt(p, v, cr, x, y)
+	pos := pt.pos
 	if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 		a.clickCount = a.clickCount%3 + 1
 	} else {
@@ -667,11 +703,11 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	anchorRow, _ := b.Position(pos)
 	switch a.clickCount {
 	case 2:
-		if hit {
-			lo, hi := b.WordRange(hitPos)
-			if a.cfg.WordWrap != "on" && rowHasVisible {
-				lo = max(lo, visStartOff)
-				hi = min(hi, visEndOff)
+		if pt.hit {
+			lo, hi := b.WordRange(pt.hitPos)
+			if a.cfg.WordWrap != "on" && pt.hasVisBounds {
+				lo = max(lo, pt.visStartOff)
+				hi = min(hi, pt.visEndOff)
 			}
 			if lo < hi {
 				v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
@@ -685,7 +721,7 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 			v.Set(pos, false)
 		}
 	case 3:
-		if rowHasVisible {
+		if pt.rowHasVisible {
 			lo, hi := b.LineStart(anchorRow), b.LineEnd(anchorRow)
 			if hi < b.Len() {
 				hi++
@@ -779,16 +815,16 @@ func (a *App) dragCopyEditorAt(x, y int, allowScroll bool) {
 		}
 	}
 	b := v.Doc.Buffer
-	pos := a.offsetAtPaneClamped(p, cr, x, y)
+	pt := a.editorCopyPointAt(p, v, cr, x, y)
+	pos := pt.pos
 	switch d.Mode {
 	case 1:
-		wlo, whi := b.WordRange(pos)
-		if a.cfg.WordWrap != "on" {
-			cx := max(cr.X, min(x, cr.X+cr.W-1))
-			cy := max(cr.Y, min(y, cr.Y+cr.H-1))
-			if _, _, vis, vLo, vHi := a.editorCopyHit(p, v, cr, cx, cy); vis {
-				wlo = max(wlo, vLo)
-				whi = min(whi, vHi)
+		wlo, whi := pos, pos
+		if pt.dragHit {
+			wlo, whi = b.WordRange(pt.hitPos)
+			if a.cfg.WordWrap != "on" && pt.hasVisBounds {
+				wlo = max(wlo, pt.visStartOff)
+				whi = min(whi, pt.visEndOff)
 				if wlo > whi {
 					wlo, whi = pos, pos
 				}
