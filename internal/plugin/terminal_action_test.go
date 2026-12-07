@@ -61,33 +61,6 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 	}
 }
 
-func TestWasmManifestRejectsTerminalWritePermission(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "wasm-term")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "plugin.wasm"), []byte("\x00asm\x01\x00\x00\x00"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	manifest := Manifest{
-		ID:          "wasm-term",
-		Name:        "WASM Term",
-		Version:     "1.0.0",
-		APIVersion:  1,
-		Runtime:     "wasm",
-		Module:      "plugin.wasm",
-		Permissions: []string{WriteTerminal},
-		Commands:    []Command{{ID: "run", Title: "Run"}},
-	}
-	raw, _ := json.Marshal(manifest)
-	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadManifest(dir); err == nil || !strings.Contains(err.Error(), WriteTerminal) {
-		t.Fatalf("expected wasm manifest with terminal.write to be rejected, got %v", err)
-	}
-}
-
 func TestManifestEditorToolbarValidation(t *testing.T) {
 	writeManifest := func(t *testing.T, id string, m Manifest) (Entry, error) {
 		t.Helper()

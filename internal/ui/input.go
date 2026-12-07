@@ -864,6 +864,7 @@ func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
 	a.clearLSPFloats()
+	a.clearPluginPopover()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil
@@ -1231,7 +1232,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.lastButtons = buttons
 	prevSuppressed := a.termMouseSuppressed
 	a.termMouseSuppressed &= buttons & termMouseBtnMask
-	if a.drag == "terminalMenu" {
+	if a.drag == "terminalMenu" || a.drag == "pluginPopover" {
 		if !press {
 			a.drag = ""
 		}
@@ -1403,12 +1404,18 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				a.setActivePane(p)
 				v := p.activeView()
 				r := p.BodyRect
+				oldTop := v.Top
 				if y < r.Y {
 					v.Top = max(0, v.Top-1)
 				} else if y >= r.Y+r.H {
 					v.Top = min(v.Doc.Buffer.LineCount()-1, v.Top+1)
 				}
 				v.Set(a.offsetAtPane(p, x, y), true)
+				if v.Top != oldTop {
+					if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
+						a.syncMarkdownPreviewFromEditor(preview, false)
+					}
+				}
 			}
 		}
 		return
@@ -1638,7 +1645,13 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		}
 		if wheel != 0 {
 			cfg := a.displayConfigForPane(p, v)
+			oldTop, oldSub := v.Top, v.TopSubRow
 			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, wheel, cfg)
+			if v.Top != oldTop || v.TopSubRow != oldSub {
+				if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
+					a.syncMarkdownPreviewFromEditor(preview, false)
+				}
+			}
 			return
 		}
 		if !fresh {
@@ -1678,6 +1691,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
 		} else {
 			v.Set(pos, e.Modifiers()&tcell.ModShift != 0)
+			if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
+				a.syncMarkdownPreviewCursor(preview)
+			}
 			a.drag = "select"
 			a.dragPaneID = p.ID
 			a.dragGroup = max(0, a.legacyGroupIndex(p))
@@ -1784,6 +1800,7 @@ func (a *App) reveal() {
 	}
 	v := a.view()
 	b := v.Doc.Buffer
+	oldTop, oldSubRow, oldLeft := v.Top, v.TopSubRow, v.Left
 	ed := a.activeEditorPane()
 	area := a.rects[a.active]
 	sbW := a.editorScrollbarWidth(a.active)
@@ -1826,5 +1843,12 @@ func (a *App) reveal() {
 	v.Top = max(0, v.Top)
 	v.TopSubRow = max(0, v.TopSubRow)
 	v.Left = max(0, v.Left)
+	if preview := a.pluginPreview(); preview != nil && preview.StaticBuffer == nil && preview.Outcome.doc == v.Doc {
+		if v.Top != oldTop || v.TopSubRow != oldSubRow || (v.Left != oldLeft && !preview.Reading) {
+			a.syncMarkdownPreviewFromEditor(preview, true)
+		} else {
+			a.syncMarkdownPreviewCursor(preview)
+		}
+	}
 }
 func (a *App) gutter(v *editor.View) int { return len(strconv.Itoa(v.Doc.Buffer.LineCount())) + 2 }

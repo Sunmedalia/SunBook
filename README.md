@@ -24,7 +24,7 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 搜索与预览 | `Ctrl+P` 模糊查找文件（支持 `file:line:column`）；宽屏下 Quick Open、符号跳转与查找引用提供右侧语法高亮实时预览；工作区搜索优先 ripgrep、内置 Go RE2 引擎自动兜底，支持路径过滤与带预览确认的批量替换 |
 | Git 对比与工作流 | 编辑区实时 Git 边栏标记（`▎`/`▁`）、变更块跳转（`Alt+]`/`Alt+[`）、可选行尾 Inline Blame；双栏对比支持词级行内差异与 Hunk 暂存/丢弃（`s`/`r`）；内置分支、Stash 管理与可展开目录树的 Git Log |
 | 内置终端 | 真实 PTY、Kitty/`modifyOtherKeys` 修饰键、完整 SGR/OSC 8/主题色同步、原生鼠标拖选/双击/三击复制粘贴、滚动条与历史锚定、浮动 **Find** 输出搜索、`file:line` 点击跳转、多会话管理（含 AI Agent 识别与响铃提示）、面板最大化与退出后原地重启 |
-| 插件与商店 | 两栏式 GitHub 插件商店（`All`/`Avail`/`Inst`/`Upd`、支持 `gh-proxy`）与 SemVer **一键安全在线更新**（SHA-256 校验、原子替换、失败回滚、重新审核）；商店提供 6 款官方插件，覆盖 Markdown 实时分屏、AI 解释和行内补全、AI Agent 终端发送与状态栏系统监控；支持 macOS Seatbelt、Linux Landlock 与纯 Go WASI 沙箱 |
+| 插件与商店 | 两栏式 GitHub 插件商店（`All`/`Avail`/`Inst`/`Upd`、支持 `gh-proxy`）与 SemVer **一键安全在线更新**（SHA-256 校验、原子替换、失败回滚、重新审核）；商店提供 6 款官方插件，覆盖 Markdown 实时分屏、AI 解释和行内补全、AI Agent 终端发送与状态栏系统监控；支持 macOS Seatbelt 与 Linux Landlock 沙箱 |
 | 语言服务（LSP） | 支持 LSP 和本地代码补全，可安装 AI Complete 提供行内补全；语言服务支持定义、引用、Markdown 悬浮卡片（`Alt+H`）、参数签名提示、行内虚拟诊断、Code Actions（`Alt+.`）、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
@@ -217,7 +217,7 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 点击左侧拼图图标或按 `Ctrl+Shift+X` 打开重设计后的 **Plugins** 侧边栏（支持语义健康摘要、`/` 实时过滤、单键操作 `x`/`1-9`/`e`/`c`/`R`/`l`/`d` 与顶栏 `Plugins (N)` 快捷运行入口）：
 
 - **两栏式 Plugin Store 与一键安全更新**：点击 **Store…** 或 `F1 → Plugins: Browse Store…` 浏览托管于 GitHub 的插件商店，支持 `All` / `Avail` / `Inst` / `Upd` 分类标签与右侧详情预览；GitHub 访问受限时可勾选 **Use gh-proxy for downloads** 加速目录与安装包下载。当商店有更高 SemVer 版本时，可在 `Upd` 列表、预览区 **Update**（`Ctrl+D`）或插件详情一键更新——宿主会先下载并校验 SHA-256 与清单完整性，再停用旧进程并原子替换目录（失败自动回滚、保留 `.plugin-settings.json`），新版本保持禁用直至完成权限重新审核。本地插件可通过 **Local…** 安装。
-- **多平台沙箱与容错**：插件默认禁用，审核权限后启用；文本修改经过预览确认（多块修改支持按 Hunk 逐块勾选采纳）并可一次撤销。支持外部进程与纯 Go `wazero` WebAssembly WASI 运行时（`"runtime": "wasm"`，默认 64 MiB 内存上限、无宿主文件/网络访问且零解释器依赖）；外部进程提供超时、30 秒健康检查、重启退避与熔断，macOS 强制启用 Seatbelt 沙箱，Linux 在内核 ≥ 5.13（Landlock LSM，ABI v4+ 含 TCP 限制、ABI v6+ 含 IPC 隔离）启用非特权内核沙箱，两端均过滤宿主环境变量与独立临时 HOME，代码或清单变更自动要求重新审核。
+- **多平台沙箱与容错**：插件默认禁用，审核权限后启用；文本修改经过预览确认（多块修改支持按 Hunk 逐块勾选采纳）并可一次撤销。外部进程运行时提供超时、30 秒健康检查、重启退避与熔断，macOS 强制启用 Seatbelt 沙箱，Linux 在内核 ≥ 5.13（Landlock LSM，ABI v4+ 含 TCP 限制、ABI v6+ 含 IPC 隔离）启用非特权内核沙箱，两端均过滤宿主环境变量与独立临时 HOME，代码或清单变更自动要求重新审核；声明式 LSP 插件（`"runtime": "declarative"`）直接由宿主在受信任工作区托管外部语言服务器。
 
 ### 官方插件
 

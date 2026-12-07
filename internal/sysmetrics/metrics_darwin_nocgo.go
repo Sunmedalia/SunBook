@@ -76,3 +76,7 @@ func collectMemory() MemSnapshot {
 	}
 	return parseVMStat(string(out), totalBytes)
 }
+
+func (c *Collector) collectDarwinTopProcessesFallback(_ uint64) ([]ProcessUsage, []ProcessUsage) {
+	return nil, nil
+}

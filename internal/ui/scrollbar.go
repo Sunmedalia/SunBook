@@ -168,7 +168,16 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 				v.Folds.Sync(v.Doc.Buffer)
 				v.Top = v.Folds.NextVisibleLine(v.Top, v.Doc.Buffer.LineCount())
 				v.TopSubRow = 0
+				if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
+					a.syncMarkdownPreviewFromEditor(preview, false)
+				}
 			}
+		}
+		return
+	}
+	if bar.Kind == "pluginPreview" {
+		if preview := a.pluginPreview(); preview != nil {
+			a.onPluginPreviewScrolled(preview)
 		}
 		return
 	}

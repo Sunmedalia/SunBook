@@ -67,6 +67,7 @@ func (a *App) bumpWorkspaceGeneration() {
 	a.workspaceGen++
 	a.clearHostMetricsCache()
 	a.resetPluginStatusBars()
+	a.onWorkspaceGenChangePluginPopover()
 	a.clearInlineCompletion()
 }
 
@@ -92,13 +93,17 @@ func (a *App) workspaceContextForPlugin() *plugin.WorkspaceContext {
 }
 
 func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache bool) (*sysmetrics.Snapshot, string) {
+	return a.fetchHostMetricsForPluginWithOptions(ctx, ws, wsGen, manifest, values, bypassCache, false)
+}
+
+func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws workspace.Backend, wsGen uint64, manifest plugin.Manifest, values map[string]any, bypassCache, includeLocal bool) (*sysmetrics.Snapshot, string) {
 	if ws == nil || !manifest.Allows(plugin.SystemMetrics) {
 		return nil, ""
 	}
-	// Preserve native local plugins' direct OS collectors (e.g. macOS CGo Mach
-	// sampling in system-monitor) while always providing host metrics for
-	// Remote-SSH workspaces and Wasm plugins.
-	if !ws.Target().IsRemote && !manifest.IsWasm() {
+	// Preserve native local plugins' lightweight status-bar polling while
+	// providing full host metrics (including sanitized top processes) for
+	// Remote-SSH workspaces and explicit detail/popover calls.
+	if !ws.Target().IsRemote && !includeLocal {
 		return nil, ""
 	}
 	var diskPaths []string
@@ -124,20 +129,40 @@ func (a *App) fetchHostMetricsForPlugin(ctx context.Context, ws workspace.Backen
 			return &snapCopy, ""
 		}
 	}
+	a.hostMetricsSeq++
+	reqSeq := a.hostMetricsSeq
 	a.hostMetricsMu.Unlock()
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	snap, err := ws.SystemMetrics(mctx, diskPaths)
+	reqPaths := diskPaths
+	var diskErrs []sysmetrics.DiskSnapshot
+	if ws.Target().IsRemote && len(diskPaths) > 0 {
+		reqPaths, diskErrs = sysmetrics.SanitizeDiskPathsPartial(diskPaths)
+	}
+	snap, err := ws.SystemMetrics(mctx, reqPaths)
+	if ctx.Err() != nil {
+		return nil, ctx.Err().Error()
+	}
+	if err == nil && len(diskErrs) > 0 {
+		if len(reqPaths) == 0 {
+			snap.Disks = append([]sysmetrics.DiskSnapshot(nil), diskErrs...)
+		} else {
+			snap.Disks = append(snap.Disks, diskErrs...)
+		}
+	}
 	a.hostMetricsMu.Lock()
-	if a.hostMetricsEpoch == epoch {
+	if a.hostMetricsEpoch == epoch && ctx.Err() == nil {
 		if a.hostMetricsCache == nil {
 			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
 		}
-		a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
-			snap:      snap,
-			err:       err,
-			fetchedAt: time.Now(),
+		if prev, ok := a.hostMetricsCache[cacheKey]; !ok || reqSeq >= prev.seq {
+			a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+				snap:      snap,
+				err:       err,
+				fetchedAt: time.Now(),
+				seq:       reqSeq,
+			}
 		}
 	}
 	a.hostMetricsMu.Unlock()
@@ -733,7 +758,7 @@ func (a *App) pluginDetails() {
 	}
 	id := status.Entry.Manifest.ID
 	var items []item
-	if status.State != plugin.Invalid {
+	if pluginInstalledOnDisk(status) {
 		if upd, ok := a.storeUpdateForPlugin(id, status.Entry.Manifest.Version); ok {
 			items = append(items, item{
 				Label:     "Update to " + upd.Version + "…",
@@ -800,7 +825,9 @@ func (a *App) pluginDetails() {
 	if status.Entry.Manifest.Description != "" {
 		body = append(body, status.Entry.Manifest.Description)
 	}
-	body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	if status.State != plugin.Invalid {
+		body = append(body, "Permissions: "+pluginPermissionSummary(status.Entry.Manifest)+" · "+plugin.IsolationDescription(status.Entry.Manifest))
+	}
 	if status.Entry.Manifest.HasLanguageServers() {
 		var parts []string
 		for _, ls := range status.Entry.Manifest.LanguageServers {
@@ -849,7 +876,7 @@ func (a *App) reviewPlugin(status plugin.Status) {
 		body = append(body, "Terminal: can inspect terminals, open new unsandboxed shells, and send/submit commands (submit & new shells require confirmation)")
 	}
 	if status.Entry.Manifest.Allows(plugin.SystemMetrics) {
-		body = append(body, "System Metrics: receives CPU, memory, and disk usage snapshots from the active workspace host (including Remote-SSH servers)")
+		body = append(body, "System Metrics: receives CPU, memory, disk, and top-process usage snapshots from the active workspace host (including Remote-SSH servers)")
 	}
 	if status.Entry.Manifest.Allows(plugin.InlineCompletion) {
 		note := "Inline Completion: receives a bounded window of code around the cursor automatically after typing pauses to suggest ghost text (never edits files without Tab/accept)"
@@ -912,14 +939,6 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			formatting.ApplyWhenReady = false
 		}
 	}()
-	if a.comparing() {
-		a.notify("Open an editable document before running plugin commands")
-		return
-	}
-	d := a.view().Doc
-	version := d.Buffer.Version
-	buffer := d.Buffer
-	doc := &plugin.Document{Path: d.Path, Version: version}
 	var status plugin.Status
 	found := false
 	for _, s := range a.pluginStatuses {
@@ -929,11 +948,29 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			break
 		}
 	}
+	if a.comparing() && (!found || status.Entry.Manifest.Allows(plugin.ReadDocument) || status.Entry.Manifest.Allows(plugin.EditDocument)) {
+		a.notify("Open an editable document before running plugin commands")
+		return
+	}
 	if !found {
 		a.notify("Plugin not installed")
 		return
 	}
+	var d *editor.Document
+	var version int
+	var buffer *text.Buffer
+	var doc *plugin.Document
+	if v := a.view(); v != nil && v.Doc != nil && !a.comparing() {
+		d = v.Doc
+		version = d.Buffer.Version
+		buffer = d.Buffer
+		doc = &plugin.Document{Path: d.Path, Version: version}
+	}
 	if status.Entry.Manifest.Allows(plugin.ReadDocument) {
+		if d == nil {
+			a.notify("Open an editable document before running plugin commands")
+			return
+		}
 		if d.Buffer.Len() > plugin.MaxMessage-64*1024 {
 			a.notify("Document exceeds the plugin snapshot size limit")
 			return
@@ -965,7 +1002,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 		if len(termSnaps) > 0 {
 			terminals, inspections = inspectPluginTerminals(termSnaps)
 		}
-		hm, hmErr := a.fetchHostMetricsForPlugin(a.ctx, ws, wsGen, manifest, values, true)
+		hm, hmErr := a.fetchHostMetricsForPluginWithOptions(a.ctx, ws, wsGen, manifest, values, true, true)
 		proxyURL := a.resolvePluginNetworkProxy(a.ctx, ws, manifest, values)
 		inv := plugin.Invocation{
 			Command:          command,
@@ -976,6 +1013,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 			HostMetrics:      hm,
 			HostMetricsError: hmErr,
 			NetworkProxy:     proxyURL,
+			ManualRefresh:    true,
 		}
 		result, err := a.plugins.Invoke(a.ctx, id, inv)
 		var changes []text.Edit
@@ -1022,8 +1060,12 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.applyPluginStatusBarResult(id, command, settingsGen, result.StatusBar)
 			}
 			docIndependent := !manifest.Allows(plugin.ReadDocument)
-			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, workspaceGen: wsGen, result: result, edits: changes, path: doc.Path, terminalInspections: inspections}
-			if result.Pending && result.Preview != nil && result.Preview.Mode == "static" {
+			docPath := ""
+			if doc != nil {
+				docPath = doc.Path
+			}
+			a.lastPluginResult = &pluginOutcome{id: id, command: command, name: manifest.Name, doc: d, buffer: buffer, version: version, docIndependent: docIndependent, settingsGen: settingsGen, workspaceGen: wsGen, result: result, edits: changes, path: docPath, terminalInspections: inspections}
+			if result.Pending && (result.Popover != nil || (result.Preview != nil && result.Preview.Mode == "static")) {
 				a.lastPluginResult.invocation = &plugin.Invocation{
 					Command:      command,
 					Document:     doc,
@@ -1050,7 +1092,7 @@ func (a *App) invokePluginCommand(id, command string, formatting *pluginSplitPre
 				a.applyPluginSplit()
 				return
 			}
-			if len(changes) == 0 && result.Preview == nil {
+			if len(changes) == 0 && result.Preview == nil && (result.Popover == nil || docIndependent) {
 				a.lastPluginResult.doc = nil
 				a.lastPluginResult.buffer = nil
 			}
@@ -1086,6 +1128,10 @@ func (a *App) showLastPluginResult() {
 		return
 	}
 	d, buffer, version, result, changes := out.doc, out.buffer, out.version, out.result, out.edits
+	if result.Popover != nil {
+		a.openPluginPopover(out)
+		return
+	}
 	if result.Preview != nil {
 		if d == nil || a.comparing() || a.view().Doc != d {
 			a.notify("Plugin preview ignored: the document or active editor changed")
@@ -1624,7 +1670,7 @@ func (a *App) drawPlugins() {
 		color := a.pluginStateColor(s.State)
 		a.put(r.X+1, y, 1, "●", style.Foreground(color))
 
-		// Right-aligned compact tags (command count / settings gear / wasm / LSP).
+		// Right-aligned compact tags (command count / settings gear / LSP).
 		rightTag := ""
 		if s.Entry.Manifest.IsDeclarative() && s.Entry.Manifest.HasLanguageServers() {
 			rightTag = "LSP"
@@ -1638,8 +1684,6 @@ func (a *App) drawPlugins() {
 			}
 		} else if len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == "" {
 			rightTag = "⚙"
-		} else if s.Entry.Manifest.IsWasm() {
-			rightTag = "wasm"
 		}
 		nameLimit := cardW - 4
 		if rightTag != "" && cardW >= 16 {
@@ -1760,9 +1804,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 	endY := r.Y + r.H
 	if y < endY {
 		runtimeTag := "sandbox"
-		if sel.Entry.Manifest.IsWasm() {
-			runtimeTag = "wasm"
-		} else if sel.Entry.Manifest.IsDeclarative() {
+		if sel.Entry.Manifest.IsDeclarative() {
 			runtimeTag = "lsp"
 		}
 		permLine := pluginPermissionSummary(sel.Entry.Manifest) + " · " + runtimeTag

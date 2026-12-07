@@ -141,6 +141,7 @@ type hostMetricsCacheEntry struct {
 	snap      sysmetrics.Snapshot
 	err       error
 	fetchedAt time.Time
+	seq       uint64
 }
 
 type App struct {
@@ -150,6 +151,7 @@ type App struct {
 	workspaceGen                                          uint64
 	hostMetricsMu                                         sync.Mutex
 	hostMetricsEpoch                                      uint64
+	hostMetricsSeq                                        uint64
 	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
 	localRoot                                             string
@@ -168,6 +170,8 @@ type App struct {
 	pluginCommandHits                                     []pluginCommandHit
 	pluginCommandHover                                    string
 	pluginStatusBars                                      map[pluginStatusBarKey]*pluginStatusBarState
+	pluginStatusBarRects                                  map[string]rect
+	pluginPopover                                         *pluginPopoverState
 	pluginSettingsVersion                                 map[string]uint64
 	lastPluginResult                                      *pluginOutcome
 	markdownPreview                                       *pluginSplitPreview
@@ -487,6 +491,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
+	a.pluginStatusBarRects = map[string]rect{}
 	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
@@ -899,6 +904,13 @@ func (a *App) reloadedDocument(d *editor.Document) {
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
 		p.Due = time.Now().Add(100 * time.Millisecond)
+		if a.markdownPreviewSyncScrollEnabled() {
+			if promotePreview && a.focus == "editor" {
+				p.SyncPending = previewSyncCursor
+			} else if !promotePreview && p.SyncPending == previewSyncNone {
+				p.SyncPending = previewSyncViewport
+			}
+		}
 	}
 	a.scheduleMaintenance(d)
 	a.hoverFloat = nil
@@ -1304,6 +1316,15 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 	a.confirmDocument(d, func() {
 		if p := a.markdownPreview; p != nil && p.Outcome.doc == d {
 			a.closePluginSplit()
+		}
+		if p := a.pluginPopover; p != nil && p.Doc == d {
+			p.Doc = nil
+			p.Generation++
+			p.cancelInFlight()
+			p.PendingManualRefresh = false
+			p.InFlight = false
+			p.InFlightID++
+			a.stopPluginPopoverRefresh(p)
 		}
 		if a.lastPluginResult != nil && a.lastPluginResult.doc == d {
 			a.lastPluginResult.doc = nil

@@ -137,6 +137,7 @@ func (a *App) draw() {
 	a.pluginListRect = rect{}
 	a.pluginListSlots = 0
 	a.pluginCommandHits = a.pluginCommandHits[:0]
+	clear(a.pluginStatusBarRects)
 	a.sideHits = a.sideHits[:0]
 	a.modalRect = rect{}
 	if m := a.modal; m != nil {
@@ -169,6 +170,7 @@ func (a *App) draw() {
 	}
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
+		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.screen.Show()
 		return
@@ -292,7 +294,7 @@ func (a *App) draw() {
 			if p := a.pluginPreview(); p != nil && p.StaticBuffer != nil {
 				hint = "Explanation · a Refresh · v Source/Read · c Copy · g Config · Tab Editor · Esc Close"
 			} else {
-				hint = "Live preview · a Format · v Source/Read · c Copy · Tab Editor · Esc Close"
+				hint = "Live preview · a Format · s Sync · v Source/Read · c Copy · Tab Editor · Esc Close"
 			}
 		}
 		if a.focus == "gitLog" {
@@ -313,7 +315,7 @@ func (a *App) draw() {
 		a.put(1, h-2, w-2, hint, style)
 	}
 	a.drawStatus(w, h-1)
-	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || (a.termExited && !a.activeTerminalSelectMode()) || (a.termOffset > 0 && !a.activeTerminalSelectMode()) {
+	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.termFind != nil || (a.termExited && !a.activeTerminalSelectMode()) || (a.termOffset > 0 && !a.activeTerminalSelectMode()) {
 		a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	}
 	a.overlays.Render(a)

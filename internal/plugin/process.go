@@ -24,6 +24,19 @@ const MaxTerminalText = 256 * 1024
 const MaxInlineCompletionText = 8 * 1024
 const MaxInlineCompletionLines = 32
 const MaxInlineCompletionItems = 3
+const MaxPopoverTabs = 8
+const MaxPopoverTitleBytes = 120
+const MaxPopoverTitleCols = 80
+const MaxPopoverSubtitleBytes = 160
+const MaxPopoverSubtitleCols = 120
+const MaxPopoverFooterBytes = 160
+const MaxPopoverFooterCols = 120
+const MaxPopoverTabIDBytes = 64
+const MaxPopoverTabIDCols = 64
+const MaxPopoverTabTitleBytes = 96
+const MaxPopoverTabTitleCols = 24
+const MaxPopoverTextBytes = 256 * 1024
+const MaxPopoverTotalTextBytes = 512 * 1024
 
 type Position struct {
 	Anchor int `json:"anchor"`
@@ -78,8 +91,10 @@ type Invocation struct {
 	HostMetrics          *sysmetrics.Snapshot     `json:"hostMetrics,omitempty"`
 	HostMetricsError     string                   `json:"hostMetricsError,omitempty"`
 	NetworkProxy         string                   `json:"networkProxy,omitempty"`
+	ManualRefresh        bool                     `json:"manualRefresh,omitempty"`
 	statusBarPoll        bool
 	inlineCompletionPoll bool
+	popoverRefresh       bool
 }
 type Edit struct {
 	Start int    `json:"start"`
@@ -197,6 +212,44 @@ func (r *InlineCompletionResult) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type PopoverTab struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Kind  string `json:"kind,omitempty"`
+	Text  string `json:"text"`
+}
+
+func (t *PopoverTab) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		ID    *string `json:"id"`
+		Title *string `json:"title"`
+		Kind  string  `json:"kind"`
+		Text  *string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if fields.ID == nil || fields.Title == nil || fields.Text == nil {
+		return errors.New("popover tab requires id, title, and text")
+	}
+	t.ID, t.Title, t.Kind, t.Text = *fields.ID, *fields.Title, fields.Kind, *fields.Text
+	return nil
+}
+
+type Popover struct {
+	Anchor         string       `json:"anchor,omitempty"`
+	Title          string       `json:"title,omitempty"`
+	Subtitle       string       `json:"subtitle,omitempty"`
+	Footer         string       `json:"footer,omitempty"`
+	Kind           string       `json:"kind,omitempty"`
+	Text           string       `json:"text,omitempty"`
+	Tabs           []PopoverTab `json:"tabs,omitempty"`
+	ActiveTab      string       `json:"activeTab,omitempty"`
+	Width          int          `json:"width,omitempty"`
+	MaxHeight      int          `json:"maxHeight,omitempty"`
+	RefreshSeconds int          `json:"refreshSeconds,omitempty"`
+}
+
 type Result struct {
 	Pending          bool                    `json:"pending,omitempty"`
 	Title            string                  `json:"title,omitempty"`
@@ -204,6 +257,7 @@ type Result struct {
 	Body             string                  `json:"body,omitempty"`
 	Edits            []Edit                  `json:"edits,omitempty"`
 	Preview          *Preview                `json:"preview,omitempty"`
+	Popover          *Popover                `json:"popover,omitempty"`
 	Terminal         *TerminalAction         `json:"terminal,omitempty"`
 	StatusBar        *StatusBarResult        `json:"statusBar,omitempty"`
 	InlineCompletion *InlineCompletionResult `json:"inlineCompletion,omitempty"`
@@ -291,9 +345,6 @@ type pluginWorker interface {
 }
 
 func startWorker(entry Entry) (pluginWorker, error) {
-	if entry.Manifest.IsWasm() {
-		return startWasmWorker(entry)
-	}
 	return startProcess(entry)
 }
 

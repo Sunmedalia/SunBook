@@ -6,6 +6,7 @@
   "compactUI": true,
   "insertSpaces": true,
   "mouseCapture": true,
+  "markdownPreviewSyncScroll": true,
   "terminalScrollback": 10000,
   "theme": {
     "name": "sunbook"

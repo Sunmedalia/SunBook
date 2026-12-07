@@ -452,6 +452,155 @@ class SystemMonitorPluginTests(unittest.TestCase):
         self.assertFalse(r6["pending"])
         self.assertIn("Live watch paused after 60s", r6["preview"]["text"])
 
+    def test_popover_mode_with_top3_tab_and_remote_processes(self):
+        class _FailCollector:
+            def collect(self, _disk_paths):
+                raise AssertionError("local collector must not run for Remote-SSH metrics")
+
+        plugin, _ = main.create_plugin(collector=_FailCollector())
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": [
+                "statusbar.v1", "popover.v1", "preview.markdown",
+                "preview.markdown.static", "preview.markdown.poll",
+                "host.metrics.v1", "workspace.context.v1",
+            ],
+        })
+        payload = {
+            "command": "dashboard",
+            "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64"},
+            "hostMetrics": {
+                "timestamp": "2026-12-07 09:45:12",
+                "platform": "linux/amd64",
+                "hostname": "linux-box",
+                "target": "dev@linux-box",
+                "remote": True,
+                "cpu": {"percent": 65.0, "logicalCores": 8},
+                "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                "disks": [{"path": "/srv", "totalBytes": 100 * 1024 ** 3, "usedBytes": 40 * 1024 ** 3, "availableBytes": 60 * 1024 ** 3, "percent": 40.0}],
+                "topCpu": [
+                    {"pid": 101, "name": "python3", "cpuPercent": 92.5, "memPercent": 10.0, "memBytes": 2 * 1024 ** 3},
+                    {"pid": 102, "name": "gopls", "cpuPercent": 30.0, "memPercent": 5.0, "memBytes": 1 * 1024 ** 3},
+                    {"pid": 103, "name": "node", "cpuPercent": 12.0, "memPercent": 2.5, "memBytes": 512 * 1024 ** 2},
+                    {"pid": 104, "name": "extra-4th", "cpuPercent": 1.0, "memPercent": 0.1, "memBytes": 10 * 1024 ** 2},
+                ],
+                "topMemory": [
+                    {"pid": 201, "name": "postgres", "cpuPercent": 4.0, "memPercent": 25.0, "memBytes": 4 * 1024 ** 3},
+                    {"pid": 101, "name": "python3", "cpuPercent": 92.5, "memPercent": 12.5, "memBytes": 2 * 1024 ** 3},
+                    {"pid": 102, "name": "gopls", "cpuPercent": 30.0, "memPercent": 6.2, "memBytes": 1 * 1024 ** 3},
+                ],
+            },
+        }
+        res = plugin.dispatch("execute", payload)
+        self.assertNotIn("preview", res)
+        pop = res["popover"]
+        self.assertEqual(pop["anchor"], "statusBar")
+        self.assertEqual(pop["refreshSeconds"], 2)
+        self.assertIn("SSH dev@linux-box", pop["subtitle"])
+        self.assertEqual([t["id"] for t in pop["tabs"]], ["overview", "top"])
+        self.assertEqual(pop["tabs"][1]["title"], "Top 3")
+        self.assertIn("65.0%", pop["tabs"][0]["text"])
+        self.assertIn("`/srv`", pop["tabs"][0]["text"])
+        top_text = pop["tabs"][1]["text"]
+        for needle in ("### Top 3 CPU", "python3", "92.5%", "gopls", "node", "### Top 3 Memory", "postgres", "4.0 GiB"):
+            self.assertIn(needle, top_text)
+        self.assertNotIn("extra-4th", top_text)
+
+        live_res = plugin.dispatch("execute", dict(payload, command="live-dashboard"))
+        self.assertTrue(live_res["pending"])
+        self.assertNotIn("preview", live_res)
+        self.assertEqual(len(live_res["popover"]["tabs"]), 2)
+
+    def test_host_metrics_omitted_zero_fields_do_not_fail(self):
+        plugin, _ = main.create_plugin()
+        plugin.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": [
+                "statusbar.v1", "popover.v1", "preview.markdown",
+                "preview.markdown.static", "host.metrics.v1",
+            ],
+        })
+        # Mirrors Go sysmetrics JSON encoding with json:",omitempty" when swapUsedBytes / compressedBytes / usedBytes are 0.
+        host_metrics = {
+            "timestamp": "2026-12-07 10:00:00",
+            "platform": "linux/amd64",
+            "cpu": {"percent": 15.0, "userPercent": 10.0, "logicalCores": 4},
+            "memory": {
+                "totalBytes": 16 * 1024 ** 3,
+                "usedBytes": 4 * 1024 ** 3,
+                "availableBytes": 12 * 1024 ** 3,
+                "percent": 25.0,
+                "appBytes": 2 * 1024 ** 3,
+                "wiredBytes": 1 * 1024 ** 3,
+                "swapTotalBytes": 4 * 1024 ** 3,
+            },
+            "disks": [
+                {"path": "/", "totalBytes": 100 * 1024 ** 3, "availableBytes": 100 * 1024 ** 3, "percent": 0.0},
+            ],
+        }
+        res_pop = plugin.dispatch("execute", {"command": "dashboard", "hostMetrics": host_metrics})
+        self.assertIn("Swap `0 B/4.0 GiB`", res_pop["popover"]["tabs"][0]["text"])
+        self.assertIn("Comp `0 B`", res_pop["popover"]["tabs"][0]["text"])
+
+        res_sb = plugin.dispatch("execute", {"command": "status-bar", "hostMetrics": host_metrics})
+        self.assertEqual(res_sb["statusBar"]["text"], "CPU 15% · MEM 25% · DISK 0%")
+
+        res_snap = plugin.dispatch("execute", {"command": "snapshot", "hostMetrics": host_metrics})
+        self.assertIn("Memory:", res_snap["body"])
+
+        # Fallback static preview mode must also handle omitted swapUsedBytes cleanly.
+        plugin_old, _ = main.create_plugin()
+        plugin_old.dispatch("initialize", {
+            "protocolVersion": 1,
+            "capabilities": ["statusbar.v1", "preview.markdown", "preview.markdown.static", "host.metrics.v1"],
+        })
+        res_prev = plugin_old.dispatch("execute", {"command": "dashboard", "hostMetrics": host_metrics})
+        self.assertIn("| Swap Used | 0 B / 4.0 GiB | 0.0% |", res_prev["preview"]["text"])
+
+    def test_live_dashboard_manual_refresh_bypasses_cache_and_local_error_does_not_fake_ssh(self):
+        now = [100.0]
+        plugin, _, _ = self._init_plugin(
+            clock=lambda: now[0],
+            capabilities=["statusbar.v1", "popover.v1", "host.metrics.v1", "workspace.context.v1"],
+        )
+
+        def call_live(cpu_pct, manual=False):
+            return plugin.dispatch("execute", {
+                "command": "live-dashboard",
+                "manualRefresh": manual,
+                "settings": {"refresh-interval": 60, "live-duration": 110},
+                "workspace": {"isRemote": True, "host": "dev@linux-box", "os": "linux", "arch": "amd64", "generation": 1},
+                "hostMetrics": {
+                    "timestamp": "2026-12-07 10:00:00",
+                    "platform": "linux/amd64",
+                    "target": "dev@linux-box",
+                    "remote": True,
+                    "cpu": {"percent": cpu_pct, "logicalCores": 8},
+                    "memory": {"totalBytes": 16 * 1024 ** 3, "usedBytes": 8 * 1024 ** 3, "availableBytes": 8 * 1024 ** 3, "percent": 50.0},
+                },
+            })
+
+        r1 = call_live(23.0, manual=True)
+        self.assertIn("23.0%", r1["popover"]["tabs"][0]["text"])
+        now[0] = 101.0
+        r2 = call_live(87.0, manual=False)
+        self.assertIn("23.0%", r2["popover"]["tabs"][0]["text"])
+        r3 = call_live(87.0, manual=True)
+        self.assertIn("87.0%", r3["popover"]["tabs"][0]["text"])
+        now[0] = 102.0
+        r4 = call_live(94.0, manual=False)
+        self.assertIn("87.0%", r4["popover"]["tabs"][0]["text"])
+
+        # Local workspace with hostMetricsError falls back to local metrics rather than faking SSH unavailable.
+        local_res = plugin.dispatch("execute", {
+            "command": "dashboard",
+            "workspace": {"isRemote": False, "os": "darwin", "arch": "arm64"},
+            "hostMetricsError": "too many disk paths (max 16)",
+        })
+        self.assertNotIn("SSH", local_res["popover"]["subtitle"])
+        self.assertNotIn("Remote metrics unavailable", local_res["popover"]["tabs"][0]["text"])
+        self.assertIn("24.6%", local_res["popover"]["tabs"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

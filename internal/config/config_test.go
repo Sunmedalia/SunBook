@@ -50,3 +50,28 @@ func TestTerminalConfigOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownPreviewSyncScrollConfigPersistence(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.MarkdownPreviewSyncScrollEnabled() {
+		t.Fatal("markdownPreviewSyncScroll should default to true")
+	}
+	if err := SaveMarkdownPreviewSyncScroll(p, false); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(p)
+	if err != nil || c.MarkdownPreviewSyncScrollEnabled() {
+		t.Fatalf("expected persisted false, got enabled=%v err=%v", c.MarkdownPreviewSyncScrollEnabled(), err)
+	}
+	if err := SaveMarkdownPreviewSyncScroll(p, true); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(p)
+	if err != nil || !c.MarkdownPreviewSyncScrollEnabled() {
+		t.Fatalf("expected persisted true, got enabled=%v err=%v", c.MarkdownPreviewSyncScrollEnabled(), err)
+	}
+}

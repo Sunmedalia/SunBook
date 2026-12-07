@@ -109,3 +109,18 @@ func collectDisks(customPaths []string) []DiskSnapshot {
 	}
 	return disks
 }
+
+func (c *Collector) collectTopProcesses(totalMemBytes uint64, _ int) ([]ProcessUsage, []ProcessUsage) {
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	out, err := exec.CommandContext(ctx, "/bin/ps", "-Ax", "-o", "pid=,pcpu=,pmem=,rss=,comm=").Output()
+	cancel()
+	if err == nil {
+		if procs := parsePSProcesses(string(out), totalMemBytes); len(procs) > 0 {
+			topCPU, topMem := topProcesses(procs, MaxTopProcesses)
+			c.lastTopCPU = topCPU
+			c.lastTopMem = topMem
+			return topCPU, topMem
+		}
+	}
+	return c.collectDarwinTopProcessesFallback(totalMemBytes)
+}

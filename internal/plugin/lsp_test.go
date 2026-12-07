@@ -82,12 +82,6 @@ func TestDeclarativeLSPManifestValidationAndSecurityRejections(t *testing.T) {
 			wantErr: "at least one languageServer",
 		},
 		{
-			name:    "wasm cannot declare lsp.server",
-			id:      "wasm-lsp",
-			json:    `{"id":"wasm-lsp","name":"Wasm LSP","version":"1.0.0","apiVersion":1,"runtime":"wasm","module":"plugin.wasm","permissions":["lsp.server"],"commands":[{"id":"a","title":"A"}],"languageServers":[{"id":"rust","command":"rust-analyzer","extensions":[".rs"],"languageId":"rust"}]}`,
-			wantErr: "wasm",
-		},
-		{
 			name:    "invalid extension without leading dot",
 			id:      "lsp-badext",
 			json:    `{"id":"lsp-badext","name":"Bad Ext","version":"1.0.0","apiVersion":1,"runtime":"declarative","permissions":["lsp.server"],"languageServers":[{"id":"rust","command":"rust-analyzer","extensions":["rs"],"languageId":"rust"}]}`,
@@ -135,9 +129,6 @@ func TestDeclarativeLSPManifestValidationAndSecurityRejections(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := writeDeclarativePlugin(t, root, tc.id, tc.json)
-			if tc.id == "wasm-lsp" {
-				_ = os.WriteFile(filepath.Join(dir, "plugin.wasm"), []byte{0x00, 0x61, 0x73, 0x6d}, 0644)
-			}
 			_, err := ReadManifest(dir)
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.wantErr)

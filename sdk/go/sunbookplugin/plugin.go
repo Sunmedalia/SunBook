@@ -241,6 +241,13 @@ func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) 
 		}
 	}
 
+	var manualRefresh bool
+	if rawMR, has := params["manualRefresh"]; has && !isJSONNull(rawMR) {
+		if err := json.Unmarshal(rawMR, &manualRefresh); err != nil {
+			return nil, NewErrorWithCode(-32602, "manualRefresh must be a boolean")
+		}
+	}
+
 	ctx := &CallContext{
 		Command:          command,
 		Capabilities:     capsCopy,
@@ -252,6 +259,7 @@ func (p *Plugin) handleExecute(params map[string]json.RawMessage) (any, *Error) 
 		HostMetrics:      hostMetrics,
 		HostMetricsError: hostMetricsErr,
 		NetworkProxy:     networkProxy,
+		ManualRefresh:    manualRefresh,
 	}
 
 	res, err := handler(ctx)
@@ -302,6 +310,75 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 		if (pv.Mode != "" && pv.Mode != "static") || pv.Kind != "markdown" ||
 			len(pv.Text) > MaxPreviewBytes || !utf8.ValidString(pv.Text) || strings.ContainsRune(pv.Text, 0) {
 			return NewError("preview must contain Markdown text up to 1 MiB without NUL")
+		}
+	}
+	if res.Popover != nil {
+		pop := res.Popover
+		if !caps["popover.v1"] {
+			return NewError("Update SunBook to a version that supports floating plugin popovers.")
+		}
+		if len(res.Edits) > 0 || res.Preview != nil || res.Terminal != nil || res.InlineCompletion != nil {
+			return NewError("Popover cannot be combined with edits, preview, terminal or inlineCompletion")
+		}
+		if pop.Anchor != "" && pop.Anchor != "statusBar" {
+			return NewError("popover.anchor must be statusBar")
+		}
+		if pop.Title != "" && !validSingleLineText(pop.Title, MaxPopoverTitleBytes, MaxPopoverTitleCols) {
+			return NewError("popover.title must be single-line UTF-8 up to 120 bytes and 80 columns without control characters")
+		}
+		if pop.Subtitle != "" && !validSingleLineText(pop.Subtitle, MaxPopoverSubtitleBytes, MaxPopoverSubtitleCols) {
+			return NewError("popover.subtitle must be single-line UTF-8 up to 160 bytes and 120 columns without control characters")
+		}
+		if pop.Footer != "" && !validSingleLineText(pop.Footer, MaxPopoverFooterBytes, MaxPopoverFooterCols) {
+			return NewError("popover.footer must be single-line UTF-8 up to 160 bytes and 120 columns without control characters")
+		}
+		if pop.Width < 0 || pop.Width > 120 {
+			return NewError("popover.width must be between 0 and 120")
+		}
+		if pop.MaxHeight < 0 || pop.MaxHeight > 60 {
+			return NewError("popover.maxHeight must be between 0 and 60")
+		}
+		if pop.RefreshSeconds < 0 || pop.RefreshSeconds > 300 {
+			return NewError("popover.refreshSeconds must be between 0 and 300")
+		}
+		if len(pop.Tabs) > 0 {
+			if len(pop.Tabs) > MaxPopoverTabs {
+				return Errorf("popover.tabs allows at most %d entries", MaxPopoverTabs)
+			}
+			seen := make(map[string]bool, len(pop.Tabs))
+			totalBytes := 0
+			for _, tab := range pop.Tabs {
+				if strings.TrimSpace(tab.ID) == "" || !validSingleLineText(tab.ID, MaxPopoverTabIDBytes, MaxPopoverTabIDCols) || seen[tab.ID] {
+					return NewError("popover.tabs contains an invalid or duplicate tab id")
+				}
+				seen[tab.ID] = true
+				if strings.TrimSpace(tab.Title) == "" || !validSingleLineText(tab.Title, MaxPopoverTabTitleBytes, MaxPopoverTabTitleCols) {
+					return NewError("popover.tabs title must be non-empty single-line UTF-8 up to 96 bytes and 24 columns")
+				}
+				if tab.Kind != "" && tab.Kind != "markdown" {
+					return NewError("popover.tabs kind must be markdown")
+				}
+				if len(tab.Text) > MaxPopoverTextBytes || !utf8.ValidString(tab.Text) || strings.ContainsRune(tab.Text, 0) {
+					return NewError("popover.tabs text must be UTF-8 up to 256 KiB without NUL")
+				}
+				totalBytes += len(tab.Text)
+				if totalBytes > MaxPopoverTotalTextBytes {
+					return NewError("popover.tabs total text exceeds 512 KiB")
+				}
+			}
+			if pop.ActiveTab != "" && !seen[pop.ActiveTab] {
+				return NewError("popover.activeTab does not match any tab id")
+			}
+		} else {
+			if pop.Kind != "" && pop.Kind != "markdown" {
+				return NewError("popover.kind must be markdown")
+			}
+			if len(pop.Text) > MaxPopoverTextBytes || !utf8.ValidString(pop.Text) || strings.ContainsRune(pop.Text, 0) {
+				return NewError("popover.text must be UTF-8 up to 256 KiB without NUL")
+			}
+			if pop.ActiveTab != "" {
+				return NewError("popover.activeTab requires tabs")
+			}
 		}
 	}
 	if res.Terminal != nil {
@@ -363,8 +440,8 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 		if !caps["completion.inline.v1"] {
 			return NewError("Update SunBook to a version that supports inline completion plugins.")
 		}
-		if len(res.Edits) > 0 || res.Preview != nil || res.Terminal != nil || res.StatusBar != nil {
-			return NewError("inlineCompletion cannot be combined with edits, preview, terminal or statusBar")
+		if len(res.Edits) > 0 || res.Preview != nil || res.Popover != nil || res.Terminal != nil || res.StatusBar != nil {
+			return NewError("inlineCompletion cannot be combined with edits, preview, popover, terminal or statusBar")
 		}
 		if ic.Items == nil {
 			ic.Items = []InlineCompletionItem{}
@@ -384,6 +461,10 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 }
 
 func validStatusBarText(value string, maxBytes int) bool {
+	return validSingleLineText(value, maxBytes, 0)
+}
+
+func validSingleLineText(value string, maxBytes, maxCols int) bool {
 	if len(value) > maxBytes || !utf8.ValidString(value) {
 		return false
 	}
@@ -392,7 +473,7 @@ func validStatusBarText(value string, maxBytes int) bool {
 			return false
 		}
 	}
-	return true
+	return maxCols <= 0 || displayWidth(value) <= maxCols
 }
 
 func normalizeInlineCompletionText(value string) (string, bool) {

@@ -49,6 +49,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	add(a.nextGitUXWake(now))
 	if !a.isDetached() {
 		add(a.nextPluginStatusBarWake(now))
+		add(a.nextPluginPopoverWake(now))
 		if a.repaint {
 			add(maxTime(now, a.lastDraw.Add(frameInterval)))
 		}
@@ -127,6 +128,7 @@ func (a *App) runScheduled(now time.Time) {
 	a.runScheduledGitUX(now)
 	if !a.isDetached() {
 		a.runScheduledPluginStatusBars(now)
+		a.runScheduledPluginPopover(now)
 	}
 	a.flushMaintenance(now)
 	if !a.searchDue.IsZero() && !now.Before(a.searchDue) {

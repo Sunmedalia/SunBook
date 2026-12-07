@@ -28,6 +28,7 @@ func TestFullConfigHotReloadAppliesChangesAndSurvivesMalformedJSON(t *testing.T)
 		"insertSpaces": false,
 		"wordWrap": "on",
 		"inlayHints": false,
+		"markdownPreviewSyncScroll": false,
 		"theme": {"name": "dracula"},
 		"keybindings": {"ctrl+alt+z": "view.toggleWordWrap"}
 	}`
@@ -37,9 +38,9 @@ func TestFullConfigHotReloadAppliesChangesAndSurvivesMalformedJSON(t *testing.T)
 	if !a.reloadConfigFromDisk(false, true) {
 		t.Fatal("expected reloadConfigFromDisk to detect and apply changes")
 	}
-	if a.cfg.TabSize != 2 || a.cfg.InsertSpaces || a.cfg.WordWrap != "on" || a.cfg.Theme.Name != "dracula" || a.inlayHintsEnabled() {
-		t.Fatalf("reloaded config mismatch: tab=%d spaces=%v wrap=%q theme=%q inlay=%v",
-			a.cfg.TabSize, a.cfg.InsertSpaces, a.cfg.WordWrap, a.cfg.Theme.Name, a.inlayHintsEnabled())
+	if a.cfg.TabSize != 2 || a.cfg.InsertSpaces || a.cfg.WordWrap != "on" || a.cfg.Theme.Name != "dracula" || a.inlayHintsEnabled() || a.markdownPreviewSyncScrollEnabled() {
+		t.Fatalf("reloaded config mismatch: tab=%d spaces=%v wrap=%q theme=%q inlay=%v mdSync=%v",
+			a.cfg.TabSize, a.cfg.InsertSpaces, a.cfg.WordWrap, a.cfg.Theme.Name, a.inlayHintsEnabled(), a.markdownPreviewSyncScrollEnabled())
 	}
 	if a.bindings["ctrl+alt+z"] != "view.toggleWordWrap" {
 		t.Fatalf("reloaded keybinding missing: %q", a.bindings["ctrl+alt+z"])

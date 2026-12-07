@@ -123,6 +123,11 @@ func (r *runtime) invokeInlineCompletion(ctx context.Context, inv Invocation) (R
 	return r.invokeNonBlocking(ctx, inv)
 }
 
+func (r *runtime) invokePopoverRefresh(ctx context.Context, inv Invocation) (Result, error) {
+	inv.popoverRefresh = true
+	return r.invokeNonBlocking(ctx, inv)
+}
+
 func (r *runtime) invokeNonBlocking(ctx context.Context, inv Invocation) (Result, error) {
 	job := callJob{ctx: ctx, invocation: inv, result: make(chan callResult, 1)}
 	r.mu.Lock()
@@ -216,7 +221,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				var hello struct {
 					ProtocolVersion int `json:"protocolVersion"`
 				}
-				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1", "completion.inline.v1", "host.metrics.v1", "workspace.context.v1", "network.proxy.v1"}}, &hello)
+				err = p.call(ctx, "initialize", map[string]any{"protocolVersion": ProtocolVersion, "host": "SunBook", "capabilities": []string{"commands", "document.read", "document.edit", "preview.markdown", "preview.markdown.static", "preview.markdown.poll", "popover.v1", "settings.v1", "settings.test.v1", "terminal.write.v1", "toolbar.editor.v1", "statusbar.v1", "completion.inline.v1", "host.metrics.v1", "workspace.context.v1", "network.proxy.v1"}}, &hello)
 				cancel()
 				if err == nil && hello.ProtocolVersion != ProtocolVersion {
 					err = errors.New("plugin selected an incompatible protocol")
@@ -256,7 +261,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 					job.result <- callResult{err: fmt.Errorf("plugin is %s", r.snapshot().State)}
 					return
 				}
-				quietPoll := job.invocation.statusBarPoll || job.invocation.inlineCompletionPoll
+				quietPoll := job.invocation.statusBarPoll || job.invocation.inlineCompletionPoll || job.invocation.popoverRefresh
 				timeout := 5 * time.Second
 				if quietPoll {
 					timeout = 2 * time.Second
@@ -284,17 +289,27 @@ func (r *runtime) loop(healthEvery time.Duration) {
 				if err == nil && result.Preview != nil && result.Preview.Mode == "static" && len(result.Edits) > 0 {
 					err = &RPCError{Code: -32602, Message: "static previews cannot propose document edits"}
 				}
-				if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil || result.InlineCompletion != nil) {
-					err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, terminal, status bar or inline completion actions"}
+				if err == nil && r.entry.Manifest.IsSettingsTest(job.invocation.Command) && (len(result.Edits) > 0 || result.Preview != nil || result.Popover != nil || result.Terminal != nil || result.StatusBar != nil || result.InlineCompletion != nil) {
+					err = &RPCError{Code: -32602, Message: "configuration tests must return text without document edits, previews, popovers, terminal, status bar or inline completion actions"}
 				}
-				if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.InlineCompletion != nil) {
-					err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews, terminal or inline completion actions"}
+				if err == nil && job.invocation.statusBarPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Popover != nil || result.Terminal != nil || result.InlineCompletion != nil) {
+					err = &RPCError{Code: -32602, Message: "status bar polls cannot return document edits, previews, popovers, terminal or inline completion actions"}
 				}
-				if err == nil && job.invocation.inlineCompletionPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.StatusBar != nil) {
-					err = &RPCError{Code: -32602, Message: "inline completion calls cannot return document edits, previews, terminal or status bar actions"}
+				if err == nil && job.invocation.inlineCompletionPoll && (len(result.Edits) > 0 || result.Preview != nil || result.Popover != nil || result.Terminal != nil || result.StatusBar != nil) {
+					err = &RPCError{Code: -32602, Message: "inline completion calls cannot return document edits, previews, popovers, terminal or status bar actions"}
+				}
+				if err == nil && job.invocation.popoverRefresh && (len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.InlineCompletion != nil) {
+					err = &RPCError{Code: -32602, Message: "popover refreshes cannot return document edits, previews, terminal or inline completion actions"}
 				}
 				if err == nil && !job.invocation.inlineCompletionPoll && result.InlineCompletion != nil {
 					err = &RPCError{Code: -32602, Message: "inlineCompletion results are only valid for inline completion invocations"}
+				}
+				if err == nil && result.Popover != nil {
+					if len(result.Edits) > 0 || result.Preview != nil || result.Terminal != nil || result.InlineCompletion != nil {
+						err = &RPCError{Code: -32602, Message: "popover cannot be combined with document edits, previews, terminal or inline completion actions"}
+					} else if popErr := validatePopoverResult(result.Popover); popErr != nil {
+						err = popErr
+					}
 				}
 				if err == nil && result.InlineCompletion != nil {
 					if icErr := validateInlineCompletionResult(result.InlineCompletion); icErr != nil {
@@ -409,6 +424,79 @@ func validateInlineCompletionResult(ic *InlineCompletionResult) error {
 			}
 		}
 		ic.Items[i].Text = txt
+	}
+	return nil
+}
+
+func popoverValidationError(msg string) error {
+	return &RPCError{Code: -32602, Message: msg}
+}
+
+func validatePopoverResult(pop *Popover) error {
+	if pop == nil {
+		return nil
+	}
+	switch pop.Anchor {
+	case "", "statusBar":
+	default:
+		return popoverValidationError("invalid popover anchor; expected statusBar")
+	}
+	if pop.Title != "" && !validStatusBarText(pop.Title, MaxPopoverTitleBytes, MaxPopoverTitleCols) {
+		return popoverValidationError("invalid popover title; expected single-line UTF-8 up to 120 bytes and 80 columns without control characters")
+	}
+	if pop.Subtitle != "" && !validStatusBarText(pop.Subtitle, MaxPopoverSubtitleBytes, MaxPopoverSubtitleCols) {
+		return popoverValidationError("invalid popover subtitle; expected single-line UTF-8 up to 160 bytes and 120 columns without control characters")
+	}
+	if pop.Footer != "" && !validStatusBarText(pop.Footer, MaxPopoverFooterBytes, MaxPopoverFooterCols) {
+		return popoverValidationError("invalid popover footer; expected single-line UTF-8 up to 160 bytes and 120 columns without control characters")
+	}
+	if pop.Width < 0 || pop.Width > 120 {
+		return popoverValidationError("invalid popover width; expected 0..120")
+	}
+	if pop.MaxHeight < 0 || pop.MaxHeight > 60 {
+		return popoverValidationError("invalid popover maxHeight; expected 0..60")
+	}
+	if pop.RefreshSeconds < 0 || pop.RefreshSeconds > 300 {
+		return popoverValidationError("invalid popover refreshSeconds; expected 0..300")
+	}
+	if len(pop.Tabs) > 0 {
+		if len(pop.Tabs) > MaxPopoverTabs {
+			return popoverValidationError(fmt.Sprintf("popover supports at most %d tabs", MaxPopoverTabs))
+		}
+		seenIDs := make(map[string]bool, len(pop.Tabs))
+		totalBytes := 0
+		for _, tab := range pop.Tabs {
+			if strings.TrimSpace(tab.ID) == "" || !validStatusBarText(tab.ID, MaxPopoverTabIDBytes, MaxPopoverTabIDCols) || seenIDs[tab.ID] {
+				return popoverValidationError("invalid or duplicate popover tab id")
+			}
+			seenIDs[tab.ID] = true
+			if strings.TrimSpace(tab.Title) == "" || !validStatusBarText(tab.Title, MaxPopoverTabTitleBytes, MaxPopoverTabTitleCols) {
+				return popoverValidationError("invalid popover tab title; expected non-empty single-line UTF-8 up to 96 bytes and 24 columns")
+			}
+			if tab.Kind != "" && tab.Kind != "markdown" {
+				return popoverValidationError("invalid popover tab kind; expected markdown")
+			}
+			if len(tab.Text) > MaxPopoverTextBytes || !utf8.ValidString(tab.Text) || strings.ContainsRune(tab.Text, 0) {
+				return popoverValidationError("invalid popover tab text; expected UTF-8 up to 256 KiB without NUL")
+			}
+			totalBytes += len(tab.Text)
+			if totalBytes > MaxPopoverTotalTextBytes {
+				return popoverValidationError("popover tab text exceeds 512 KiB total limit")
+			}
+		}
+		if pop.ActiveTab != "" && !seenIDs[pop.ActiveTab] {
+			return popoverValidationError("popover activeTab does not match any declared tab id")
+		}
+		return nil
+	}
+	if pop.Kind != "" && pop.Kind != "markdown" {
+		return popoverValidationError("invalid popover kind; expected markdown")
+	}
+	if len(pop.Text) > MaxPopoverTextBytes || !utf8.ValidString(pop.Text) || strings.ContainsRune(pop.Text, 0) {
+		return popoverValidationError("invalid popover text; expected UTF-8 up to 256 KiB without NUL")
+	}
+	if pop.ActiveTab != "" {
+		return popoverValidationError("popover activeTab requires tabs")
 	}
 	return nil
 }

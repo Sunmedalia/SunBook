@@ -226,6 +226,51 @@ func (m *Manager) InvokeStatusBarWithContext(ctx context.Context, id string, inv
 	return r.invokeStatusBar(ctx, inv)
 }
 
+// InvokePopoverRefreshWithContext quietly refreshes an open plugin popover
+// without flipping plugin Busy state or queueing behind active commands.
+func (m *Manager) InvokePopoverRefreshWithContext(ctx context.Context, id string, inv Invocation) (Result, error) {
+	m.mu.Lock()
+	p := m.plugins[id]
+	var r *runtime
+	if p != nil {
+		r = p.runtime
+	}
+	m.mu.Unlock()
+	if r == nil {
+		return Result{}, errors.New("plugin is not enabled or requires review")
+	}
+	declared := false
+	for _, c := range r.entry.Manifest.Commands {
+		if c.ID == inv.Command {
+			declared = true
+			break
+		}
+	}
+	if !declared || r.entry.Manifest.IsSettingsTest(inv.Command) {
+		return Result{}, errors.New("popover refresh command is not declared")
+	}
+	values, err := r.entry.Manifest.ResolveSettings(inv.Settings)
+	if err != nil {
+		return Result{}, err
+	}
+	inv.Settings = values
+	if !r.entry.Manifest.Allows(ReadDocument) {
+		inv.Document = nil
+	}
+	inv.Terminals = nil
+	inv.InlineCompletion = nil
+	if !r.entry.Manifest.Allows(SystemMetrics) {
+		inv.HostMetrics = nil
+		inv.HostMetricsError = ""
+	}
+	if !r.entry.Manifest.Allows(Network) {
+		inv.NetworkProxy = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return r.invokePopoverRefresh(ctx, inv)
+}
+
 // InvokeInlineCompletion runs a declared inline completion command with a
 // bounded cursor window (never full document snapshots or terminal metadata),
 // using a short timeout and returning ErrPluginBusy instead of queueing behind

@@ -19,7 +19,16 @@ import (
 const (
 	MaxDiskPaths    = 16
 	MaxDiskPathSize = 4096
+	MaxTopProcesses = 3
 )
+
+type ProcessUsage struct {
+	PID        int     `json:"pid"`
+	Name       string  `json:"name"`
+	CPUPercent float64 `json:"cpuPercent"`
+	MemPercent float64 `json:"memPercent"`
+	MemBytes   uint64  `json:"memBytes"`
+}
 
 type CoreUsage struct {
 	Core          int     `json:"core"`
@@ -79,6 +88,8 @@ type Snapshot struct {
 	CPU       CPUSnapshot    `json:"cpu"`
 	Memory    MemSnapshot    `json:"memory"`
 	Disks     []DiskSnapshot `json:"disks,omitempty"`
+	TopCPU    []ProcessUsage `json:"topCpu,omitempty"`
+	TopMemory []ProcessUsage `json:"topMemory,omitempty"`
 }
 
 // ParseDiskPathsCSV parses a comma-separated list of mount paths.
@@ -127,16 +138,408 @@ func SanitizeDiskPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
+// SanitizeDiskPathsPartial validates and deduplicates requested mount paths
+// without rejecting the whole host snapshot. Valid absolute paths (up to
+// MaxDiskPaths) are returned for stat collection, while invalid or excess
+// paths are reported as per-disk error entries.
+func SanitizeDiskPathsPartial(paths []string) (valid []string, diskErrors []DiskSnapshot) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(paths))
+	overflow := 0
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if len(p) > MaxDiskPathSize || !utf8.ValidString(p) || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+			diskErrors = append(diskErrors, DiskSnapshot{Path: sanitizeDiskErrorLabel(p), Error: "invalid disk path"})
+			continue
+		}
+		if !strings.HasPrefix(p, "/") {
+			diskErrors = append(diskErrors, DiskSnapshot{Path: p, Error: "disk path must be absolute"})
+			continue
+		}
+		p = stdpath.Clean(p)
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if len(valid) >= MaxDiskPaths {
+			overflow++
+			continue
+		}
+		valid = append(valid, p)
+	}
+	if overflow > 0 {
+		diskErrors = append(diskErrors, DiskSnapshot{
+			Path:  "disk-paths",
+			Error: fmt.Sprintf("too many disk paths (max %d); %d extra path(s) ignored", MaxDiskPaths, overflow),
+		})
+	}
+	return valid, diskErrors
+}
+
+func sanitizeDiskErrorLabel(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" {
+		return "disk-paths"
+	}
+	return s
+}
+
 type darwinCoreTicks struct {
 	user, system, idle, nice uint32
 }
 
 type linuxCPUTicks [8]uint64
 
+type linuxCoreSnap struct {
+	id    int
+	ticks linuxCPUTicks
+}
+
 type linuxStatSnap struct {
 	hasAgg bool
 	agg    linuxCPUTicks
-	cores  []linuxCPUTicks
+	cores  []linuxCoreSnap
+}
+
+type linuxProcKey struct {
+	pid       int
+	startTime uint64
+}
+
+type linuxProcSample struct {
+	pid       int
+	name      string
+	cpuTicks  uint64
+	startTime uint64
+	rssPages  int64
+}
+
+type darwinProcSample struct {
+	name  string
+	cpuNs uint64
+	rss   uint64
+}
+
+func sanitizeProcessName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	if strings.HasPrefix(name, "/") {
+		trimmed := strings.TrimRight(name, "/")
+		if trimmed != "" {
+			if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 && idx+1 < len(trimmed) {
+				name = trimmed[idx+1:]
+			} else {
+				name = trimmed
+			}
+		}
+	}
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = false
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	if len(clean) <= 64 {
+		return clean
+	}
+	cut := 64
+	for cut > 0 && !utf8.RuneStart(clean[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(clean[:cut])
+}
+
+func round1(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return math.Round(v*10) / 10
+}
+
+func topProcesses(procs []ProcessUsage, limit int) (topCPU, topMem []ProcessUsage) {
+	if limit <= 0 || len(procs) == 0 {
+		return nil, nil
+	}
+	valid := make([]ProcessUsage, 0, len(procs))
+	for _, p := range procs {
+		name := sanitizeProcessName(p.Name)
+		if p.PID <= 0 || name == "" {
+			continue
+		}
+		valid = append(valid, ProcessUsage{
+			PID:        p.PID,
+			Name:       name,
+			CPUPercent: round1(p.CPUPercent),
+			MemPercent: round1(p.MemPercent),
+			MemBytes:   p.MemBytes,
+		})
+	}
+	if len(valid) == 0 {
+		return nil, nil
+	}
+	byCPU := append([]ProcessUsage(nil), valid...)
+	sort.Slice(byCPU, func(i, j int) bool {
+		if byCPU[i].CPUPercent != byCPU[j].CPUPercent {
+			return byCPU[i].CPUPercent > byCPU[j].CPUPercent
+		}
+		if byCPU[i].MemBytes != byCPU[j].MemBytes {
+			return byCPU[i].MemBytes > byCPU[j].MemBytes
+		}
+		return byCPU[i].PID < byCPU[j].PID
+	})
+	if len(byCPU) > limit {
+		byCPU = byCPU[:limit]
+	}
+
+	byMem := append([]ProcessUsage(nil), valid...)
+	sort.Slice(byMem, func(i, j int) bool {
+		if byMem[i].MemBytes != byMem[j].MemBytes {
+			return byMem[i].MemBytes > byMem[j].MemBytes
+		}
+		if byMem[i].MemPercent != byMem[j].MemPercent {
+			return byMem[i].MemPercent > byMem[j].MemPercent
+		}
+		if byMem[i].CPUPercent != byMem[j].CPUPercent {
+			return byMem[i].CPUPercent > byMem[j].CPUPercent
+		}
+		return byMem[i].PID < byMem[j].PID
+	})
+	if len(byMem) > limit {
+		byMem = byMem[:limit]
+	}
+	return byCPU, byMem
+}
+
+func parsePSProcesses(text string, totalMemBytes uint64) []ProcessUsage {
+	var out []ProcessUsage
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var cols [4]string
+		rest := line
+		ok := true
+		for i := 0; i < 4; i++ {
+			rest = strings.TrimLeft(rest, " \t")
+			if rest == "" {
+				ok = false
+				break
+			}
+			sep := strings.IndexAny(rest, " \t")
+			if sep < 0 {
+				ok = false
+				break
+			}
+			cols[i] = rest[:sep]
+			rest = rest[sep:]
+		}
+		if !ok {
+			continue
+		}
+		comm := strings.TrimSpace(rest)
+		if comm == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(cols[0])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		cpuPct, err := strconv.ParseFloat(cols[1], 64)
+		if err != nil {
+			continue
+		}
+		memPct, err := strconv.ParseFloat(cols[2], 64)
+		if err != nil {
+			continue
+		}
+		rssKiB, err := strconv.ParseUint(cols[3], 10, 64)
+		if err != nil {
+			continue
+		}
+		memBytes := rssKiB * 1024
+		if memPct <= 0 && totalMemBytes > 0 && memBytes > 0 {
+			memPct = float64(memBytes) / float64(totalMemBytes) * 100.0
+		}
+		name := sanitizeProcessName(comm)
+		if name == "" {
+			continue
+		}
+		out = append(out, ProcessUsage{
+			PID:        pid,
+			Name:       name,
+			CPUPercent: round1(cpuPct),
+			MemPercent: round1(memPct),
+			MemBytes:   memBytes,
+		})
+	}
+	return out
+}
+
+func parseLinuxProcStat(raw string) (linuxProcSample, bool) {
+	openIdx := strings.IndexByte(raw, '(')
+	closeIdx := strings.LastIndexByte(raw, ')')
+	if openIdx <= 0 || closeIdx <= openIdx+1 || closeIdx+2 >= len(raw) {
+		return linuxProcSample{}, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(raw[:openIdx]))
+	if err != nil || pid <= 0 {
+		return linuxProcSample{}, false
+	}
+	comm := sanitizeProcessName(raw[openIdx+1 : closeIdx])
+	if comm == "" {
+		return linuxProcSample{}, false
+	}
+	fields := strings.Fields(raw[closeIdx+1:])
+	if len(fields) < 22 {
+		return linuxProcSample{}, false
+	}
+	state := fields[0]
+	if state == "Z" || state == "X" || state == "x" {
+		return linuxProcSample{}, false
+	}
+	utime, err1 := strconv.ParseUint(fields[11], 10, 64)
+	stime, err2 := strconv.ParseUint(fields[12], 10, 64)
+	startTime, err3 := strconv.ParseUint(fields[19], 10, 64)
+	rssPages, err4 := strconv.ParseInt(fields[21], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return linuxProcSample{}, false
+	}
+	if rssPages < 0 {
+		rssPages = 0
+	}
+	return linuxProcSample{
+		pid:       pid,
+		name:      comm,
+		cpuTicks:  utime + stime,
+		startTime: startTime,
+		rssPages:  rssPages,
+	}, true
+}
+
+func linuxTotalTickDelta(prev, cur linuxCPUTicks) uint64 {
+	var total uint64
+	for i := 0; i < 8; i++ {
+		if cur[i] > prev[i] {
+			total += cur[i] - prev[i]
+		}
+	}
+	return total
+}
+
+func linuxLogicalCores(stat *linuxStatSnap, fallback int) int {
+	if stat != nil && len(stat.cores) > 0 {
+		return len(stat.cores)
+	}
+	if fallback < 1 {
+		return 1
+	}
+	return fallback
+}
+
+func linuxPerCoreTickDelta(prev, cur linuxStatSnap, fallbackCores int) float64 {
+	// Derive single-core tick denominator from the same /proc/stat snapshots so
+	// process CPU% stays accurate when the collector runs under a restricted
+	// CPU affinity mask (runtime.NumCPU() < host online CPUs) or across CPU
+	// hotplug transitions.
+	var matchedDelta uint64
+	var matchedCores int
+	i, j := 0, 0
+	for i < len(prev.cores) && j < len(cur.cores) {
+		switch {
+		case prev.cores[i].id == cur.cores[j].id:
+			matchedDelta += linuxTotalTickDelta(prev.cores[i].ticks, cur.cores[j].ticks)
+			matchedCores++
+			i++
+			j++
+		case prev.cores[i].id < cur.cores[j].id:
+			i++
+		default:
+			j++
+		}
+	}
+	if matchedCores > 0 && matchedDelta > 0 {
+		return float64(matchedDelta) / float64(matchedCores)
+	}
+	if !prev.hasAgg || !cur.hasAgg {
+		return 0
+	}
+	deltaAgg := linuxTotalTickDelta(prev.agg, cur.agg)
+	if deltaAgg == 0 {
+		return 0
+	}
+	cores := len(cur.cores)
+	if cores < 1 {
+		cores = len(prev.cores)
+	}
+	if cores < 1 {
+		cores = fallbackCores
+	}
+	if cores < 1 {
+		cores = 1
+	}
+	return float64(deltaAgg) / float64(cores)
+}
+
+func computeLinuxProcessUsage(prev, cur map[linuxProcKey]linuxProcSample, prevSys, curSys linuxStatSnap, fallbackCores int, pageSize, totalMemBytes uint64) []ProcessUsage {
+	if len(cur) == 0 {
+		return nil
+	}
+	perCoreTicks := linuxPerCoreTickDelta(prevSys, curSys, fallbackCores)
+	out := make([]ProcessUsage, 0, len(cur))
+	for key, s := range cur {
+		var cpuPct float64
+		if perCoreTicks > 0 && prev != nil {
+			if p, ok := prev[key]; ok && s.cpuTicks >= p.cpuTicks {
+				cpuPct = float64(s.cpuTicks-p.cpuTicks) / perCoreTicks * 100.0
+			}
+		}
+		memBytes := uint64(s.rssPages) * pageSize
+		var memPct float64
+		if totalMemBytes > 0 && memBytes > 0 {
+			memPct = float64(memBytes) / float64(totalMemBytes) * 100.0
+		}
+		out = append(out, ProcessUsage{
+			PID:        s.pid,
+			Name:       s.name,
+			CPUPercent: round1(cpuPct),
+			MemPercent: round1(memPct),
+			MemBytes:   memBytes,
+		})
+	}
+	return out
 }
 
 func floatPtr(v float64) *float64 {
@@ -195,12 +598,7 @@ func computeDarwinCPUDelta(prev, cur []darwinCoreTicks) (CPUSnapshot, bool) {
 }
 
 func parseProcStat(text string) linuxStatSnap {
-	type indexedCore struct {
-		idx   int
-		ticks linuxCPUTicks
-	}
 	var out linuxStatSnap
-	var cores []indexedCore
 	for _, line := range strings.Split(text, "\n") {
 		if !strings.HasPrefix(line, "cpu") {
 			continue
@@ -226,14 +624,10 @@ func parseProcStat(text string) linuxStatSnap {
 			out.hasAgg = true
 			out.agg = ticks
 		} else if n, err := strconv.Atoi(fields[0][3:]); err == nil && n >= 0 {
-			cores = append(cores, indexedCore{idx: n, ticks: ticks})
+			out.cores = append(out.cores, linuxCoreSnap{id: n, ticks: ticks})
 		}
 	}
-	sort.Slice(cores, func(i, j int) bool { return cores[i].idx < cores[j].idx })
-	out.cores = make([]linuxCPUTicks, len(cores))
-	for i, c := range cores {
-		out.cores[i] = c.ticks
-	}
+	sort.Slice(out.cores, func(i, j int) bool { return out.cores[i].id < out.cores[j].id })
 	return out
 }
 
@@ -268,19 +662,25 @@ func computeLinuxCPUDelta(prev, cur linuxStatSnap) (CPUSnapshot, bool) {
 	if !ok {
 		return CPUSnapshot{}, false
 	}
-	n := len(prev.cores)
-	if len(cur.cores) < n {
-		n = len(cur.cores)
-	}
-	perCore := make([]CoreUsage, 0, n)
-	for i := 0; i < n; i++ {
-		cb, cu, cs, cid, cok := linuxTickPct(prev.cores[i], cur.cores[i])
-		if !cok {
-			cb, cu, cs, cid = 0, 0, 0, 100
+	perCore := make([]CoreUsage, 0, len(cur.cores))
+	i, j := 0, 0
+	for i < len(prev.cores) && j < len(cur.cores) {
+		switch {
+		case prev.cores[i].id == cur.cores[j].id:
+			cb, cu, cs, cid, cok := linuxTickPct(prev.cores[i].ticks, cur.cores[j].ticks)
+			if !cok {
+				cb, cu, cs, cid = 0, 0, 0, 100
+			}
+			perCore = append(perCore, CoreUsage{
+				Core: cur.cores[j].id, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
+			})
+			i++
+			j++
+		case prev.cores[i].id < cur.cores[j].id:
+			i++
+		default:
+			j++
 		}
-		perCore = append(perCore, CoreUsage{
-			Core: i, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
-		})
 	}
 	return CPUSnapshot{
 		Percent:       floatPtr(b),
@@ -487,15 +887,22 @@ func parseLinuxMounts(text string) []string {
 	return mounts
 }
 
-// Collector samples host CPU, memory, and disk usage while maintaining prior
-// tick state for fast, accurate CPU delta computation.
+// Collector samples host CPU, memory, disk, and top-process usage while
+// maintaining prior tick state for fast, accurate CPU delta computation.
 type Collector struct {
-	mu                 sync.Mutex
-	initialSampleDelay time.Duration
-	prevDarwin         []darwinCoreTicks
-	prevLinux          *linuxStatSnap
-	prevTime           time.Time
-	lastCPU            *CPUSnapshot
+	mu                  sync.Mutex
+	initialSampleDelay  time.Duration
+	prevDarwin          []darwinCoreTicks
+	prevLinux           *linuxStatSnap
+	prevTime            time.Time
+	lastCPU             *CPUSnapshot
+	prevLinuxProcs      map[linuxProcKey]linuxProcSample
+	prevLinuxProcSys    linuxStatSnap
+	hasPrevLinuxProcSys bool
+	prevDarwinProcs     map[int]darwinProcSample
+	prevDarwinProcTime  time.Time
+	lastTopCPU          []ProcessUsage
+	lastTopMem          []ProcessUsage
 }
 
 func NewCollector(delay time.Duration) *Collector {
@@ -503,16 +910,32 @@ func NewCollector(delay time.Duration) *Collector {
 }
 
 func (c *Collector) Collect(diskPaths []string) Snapshot {
+	return c.CollectWithDiskErrors(diskPaths, nil)
+}
+
+func (c *Collector) CollectWithDiskErrors(diskPaths []string, diskErrors []DiskSnapshot) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	hostname, _ := os.Hostname()
+	cpu := c.collectCPU()
+	mem := collectMemory()
+	topCPU, topMem := c.collectTopProcesses(mem.TotalBytes, cpu.LogicalCores)
+	var disks []DiskSnapshot
+	if len(diskPaths) > 0 || len(diskErrors) == 0 {
+		disks = collectDisks(diskPaths)
+	}
+	if len(diskErrors) > 0 {
+		disks = append(disks, diskErrors...)
+	}
 	return Snapshot{
 		Timestamp: time.Now().Format("2006-01-02 15:04:05"),
 		Platform:  platformDescription(),
 		Hostname:  hostname,
-		CPU:       c.collectCPU(),
-		Memory:    collectMemory(),
-		Disks:     collectDisks(diskPaths),
+		CPU:       cpu,
+		Memory:    mem,
+		Disks:     disks,
+		TopCPU:    topCPU,
+		TopMemory: topMem,
 	}
 }
 

@@ -141,12 +141,12 @@ func TestNativeGoOfficialPluginsEndToEndInSandbox(t *testing.T) {
 			t.Fatalf("system-monitor status-bar failed: res=%+v err=%v", sbRes, err)
 		}
 		dashRes, err := mgr.Invoke(context.Background(), "system-monitor", Invocation{Command: "dashboard"})
-		if err != nil || dashRes.Preview == nil || dashRes.Preview.Mode != "static" || !strings.Contains(dashRes.Preview.Text, "# System Monitor") {
-			t.Fatalf("system-monitor dashboard failed: res=%+v err=%v", dashRes, err)
+		if err != nil || dashRes.Popover == nil || len(dashRes.Popover.Tabs) != 2 || dashRes.Popover.Tabs[0].ID != "overview" || dashRes.Popover.Tabs[1].ID != "top" {
+			t.Fatalf("system-monitor dashboard popover failed: res=%+v err=%v", dashRes, err)
 		}
 		if goruntime.GOOS == "darwin" {
-			if !strings.Contains(dashRes.Preview.Text, "| CPU 0 |") || strings.Contains(dashRes.Preview.Text, "Estimated from 1m load average") {
-				t.Fatalf("darwin system-monitor missing native Mach per-core metrics:\n%s", dashRes.Preview.Text)
+			if !strings.Contains(dashRes.Popover.Tabs[0].Text, "| CPU 0 |") || strings.Contains(dashRes.Popover.Tabs[0].Text, "Estimated from 1m load average") {
+				t.Fatalf("darwin system-monitor missing native Mach per-core metrics:\n%s", dashRes.Popover.Tabs[0].Text)
 			}
 		}
 	})

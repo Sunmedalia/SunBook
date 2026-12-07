@@ -15,6 +15,10 @@ func (a *App) buttonEnabled(id string) bool {
 		p := a.pluginPreview()
 		return p != nil && !p.ApplyWhenReady && (!a.isDocumentReadOnly(p.Outcome.doc) || p.StaticBuffer != nil)
 	}
+	if id == "plugins.previewSyncScroll" {
+		p := a.pluginPreview()
+		return p != nil && p.StaticBuffer == nil
+	}
 	if id == "plugins.previewToggle" || id == "plugins.previewClose" || id == "plugins.previewCopy" {
 		return a.pluginPreview() != nil
 	}
