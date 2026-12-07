@@ -118,12 +118,14 @@ func TestOSC52ClipboardEmitsInSSHSessionAndRespectsLimit(t *testing.T) {
 }
 
 type webSSHPipeTTY struct {
-	r       *io.PipeReader
-	w       *io.PipeWriter
-	mu      sync.Mutex
-	out     bytes.Buffer
-	daSent  bool
-	daReply string
+	r         *io.PipeReader
+	w         *io.PipeWriter
+	mu        sync.Mutex
+	out       bytes.Buffer
+	daSent    bool
+	daReply   string
+	dcsErr    error
+	dcsWrites int
 }
 
 func (p *webSSHPipeTTY) Start() error             { return nil }
@@ -137,6 +139,13 @@ func (p *webSSHPipeTTY) WindowSize() (tty.WindowSize, error) {
 func (p *webSSHPipeTTY) Read(b []byte) (int, error) { return p.r.Read(b) }
 func (p *webSSHPipeTTY) Write(b []byte) (int, error) {
 	p.mu.Lock()
+	if bytes.HasPrefix(b, []byte("\x1bP")) {
+		p.dcsWrites++
+		if err := p.dcsErr; err != nil {
+			p.mu.Unlock()
+			return 0, err
+		}
+	}
 	p.out.Write(b)
 	shouldReply := !p.daSent && bytes.Contains(p.out.Bytes(), []byte("\x1b[c"))
 	if shouldReply {
@@ -497,6 +506,39 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		}
 		if got := a.osc52Capability(); got != osc52Unsupported {
 			t.Fatalf("re-detached osc52Capability() = %v, want osc52Unsupported", got)
+		}
+	})
+
+	t.Run("GNU screen write error reports fallback without retrying DCS write", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "9999.pts-0.host")
+
+		a, raw := newWebSSHTestApp(t, "screen-256color", "\x1b[?1;2c")
+		insertSource(a, "fail screen")
+		a.view().Selections = []text.Selection{{Anchor: 0, Head: len("fail screen")}}
+		raw.mu.Lock()
+		raw.dcsErr = io.ErrClosedPipe
+		raw.dcsWrites = 0
+		raw.mu.Unlock()
+		raw.resetOutput()
+
+		a.copy()
+		waitUpdates(t, a, func() bool {
+			return len(a.clipboardJobs) == 0 && a.message != ""
+		})
+		raw.mu.Lock()
+		writes := raw.dcsWrites
+		raw.mu.Unlock()
+		if writes != 1 {
+			t.Fatalf("GNU screen DCS write attempts = %d, want 1 (no duplicate retry)", writes)
+		}
+		wantMsg := "Copied to internal clipboard (system clipboard unavailable)"
+		if a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
 		}
 	})
 }

@@ -689,8 +689,12 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
 		oscSent := osc52Unsupported
-		if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && a.emitOSC52(s, support) {
-			oscSent = support
+		oscAttempted := false
+		if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
+			oscAttempted = true
+			if a.emitOSC52(s, support) {
+				oscSent = support
+			}
 		}
 		go func() {
 			ok := a.clipboard.Write(s)
@@ -701,7 +705,7 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 				}
 				sent := oscSent
 				support := a.osc52Capability()
-				if !ok && sent == osc52Unsupported && support != osc52Unsupported && a.emitOSC52(s, support) {
+				if !ok && !oscAttempted && support != osc52Unsupported && clipboard.CanOSC52(s) && a.emitOSC52(s, support) {
 					sent = support
 				}
 				if ok {

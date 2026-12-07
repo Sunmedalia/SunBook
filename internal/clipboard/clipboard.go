@@ -45,12 +45,11 @@ func ParseMultiplexer(s string) Multiplexer {
 // DetectMultiplexer inspects environment variables to determine whether the
 // current client session is running inside tmux or GNU screen.
 //
-// When both TMUX and STY are set (one multiplexer nested in the other) the
-// environment does not reveal which one is innermost: both inherit each
-// other's variables and tmux's default TERM is also "screen". TERM=tmux*
-// identifies tmux as innermost; otherwise tmux is assumed. Its path also
-// emits a plain OSC 52, which reaches the outer tmux when screen is innermost
-// only if that tmux has `set-clipboard on`.
+// When both TMUX and STY are set (one multiplexer nested inside the other),
+// the environment does not reliably indicate which is innermost because both
+// inherit each other's variables and tmux's default TERM may also be "screen*".
+// In that ambiguous case tmux is assumed; nesting GNU screen inside tmux is
+// not disambiguated.
 func DetectMultiplexer(getenv func(string) string) Multiplexer {
 	if getenv == nil {
 		return MultiplexerNone
