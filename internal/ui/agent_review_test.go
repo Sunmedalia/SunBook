@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1411,5 +1412,257 @@ ready:
 	}
 	if rf.BaseText != vA || rf.CurrText != vB {
 		t.Fatalf("expected review to surface unseen delta A->B, got base=%q curr=%q", rf.BaseText, rf.CurrText)
+	}
+}
+
+func TestReviewFix17_RejectExistingClosedFilePreservesPostModalDiskWrite(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "existing.go")
+	base := "package demo\nvar a = 1\n"
+	v1 := "package demo\nvar a = 2\n"
+	v1WithUser := "package demo\nvar a = 2\n// user appended after modal opened\n"
+	if err := os.WriteFile(path, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// File is NOT open in app.docs (closed tab).
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(path, base, true, v1, "Claude")
+	app.openAgentReview()
+	app.reviewRejectCurrentFile()
+	if app.modal == nil {
+		t.Fatal("expected Reject File confirmation modal")
+	}
+	var rejectAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	if rejectAction == nil {
+		t.Fatal("expected Reject file modal action")
+	}
+
+	// User appends a line to disk AFTER opening Reject File confirmation modal.
+	if err := os.WriteFile(path, []byte(v1WithUser), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectAction()
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != v1WithUser {
+		t.Fatalf("existing.go post-modal user edit was overwritten by Reject File: got %q, want %q", string(got), v1WithUser)
+	}
+	canon := app.canonicalReviewPath(path)
+	rf := app.agentReview.Session.FileByPath(canon)
+	if rf == nil || rf.CurrText != v1WithUser {
+		t.Fatalf("expected existing.go review entry kept and refreshed to %q, got %+v", v1WithUser, rf)
+	}
+
+	// After inspecting the refreshed version, confirming Reject File with no further edits reverts to base.
+	app.reviewRejectCurrentFile()
+	rejectAction = nil
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	app.modal = nil
+	rejectAction()
+
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != base {
+		t.Fatalf("expected second confirmed Reject File to revert to base %q, got %q", base, string(got))
+	}
+}
+
+func TestReviewFix18_RejectAllIgnoresFilesAddedAfterModalOpened(t *testing.T) {
+	root := t.TempDir()
+	firstPath := filepath.Join(root, "first.go")
+	secondPath := filepath.Join(root, "second.go")
+	firstBody := "package demo\nfunc first() {}\n"
+	secondBody := "package demo\nfunc second() {}\n"
+	if err := os.WriteFile(firstPath, []byte(firstBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(firstPath, "", false, firstBody, "Claude")
+	app.openAgentReview()
+
+	// Open Reject All confirmation modal when only first.go is in review.
+	app.reviewRejectAll()
+	if app.modal == nil {
+		t.Fatal("expected Reject All confirmation modal")
+	}
+	var rejectAllAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject all changes" {
+			rejectAllAction = it.Action
+			break
+		}
+	}
+	if rejectAllAction == nil {
+		t.Fatal("expected Reject all changes modal action")
+	}
+
+	// While confirmation modal is open, agent creates a second file and adds it to review.
+	if err := os.WriteFile(secondPath, []byte(secondBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(secondPath, "", false, secondBody, "Claude")
+
+	// Confirm the earlier Reject All modal.
+	app.modal = nil
+	rejectAllAction()
+
+	// first.go (which was in the confirmed snapshot) must be deleted.
+	if _, err := os.Stat(firstPath); !os.IsNotExist(err) {
+		t.Fatalf("expected first.go deleted by confirmed Reject All, err=%v", err)
+	}
+	// second.go (added AFTER modal opened) must NOT be deleted and must remain pending in review!
+	gotSecond, err := os.ReadFile(secondPath)
+	if err != nil {
+		t.Fatalf("second.go added after Reject All modal opened was deleted: %v", err)
+	}
+	if string(gotSecond) != secondBody {
+		t.Fatalf("second.go content changed unexpectedly: %q", string(gotSecond))
+	}
+	if rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(secondPath)); rf == nil {
+		t.Fatal("expected second.go to remain in Agent Review after confirming earlier Reject All modal")
+	}
+	if !app.reviewingAgent() {
+		t.Fatal("expected Agent Review to remain open while second.go is still pending")
+	}
+}
+
+type concurrentWriteOnRemoveBackend struct {
+	workspace.Backend
+	t           *testing.T
+	targetPath  string
+	writeBody   string
+	sawExpected bool
+	triggered   bool
+}
+
+func (b *concurrentWriteOnRemoveBackend) Remove(ctx context.Context, path string, expected *workspace.FileInfo) error {
+	if sameCanonicalPath(path, b.targetPath) && !b.triggered {
+		b.triggered = true
+		if expected != nil && expected.Meta.Present {
+			b.sawExpected = true
+		}
+		// Simulate a concurrent write right after review verification and right before backend Remove.
+		if err := os.WriteFile(path, []byte(b.writeBody), 0644); err != nil {
+			b.t.Fatalf("simulate concurrent write failed: %v", err)
+		}
+	}
+	return b.Backend.Remove(ctx, path, expected)
+}
+
+func TestReviewFix19_RemovePassesExpectedFileInfoAndKeepsFileOnConcurrentWrite(t *testing.T) {
+	root := t.TempDir()
+
+	// Sub-case A: Whole-file Reject on newly-created file passes expected FileInfo to Remove.
+	raceFile := filepath.Join(root, "race_file.go")
+	v1 := "package demo\nfunc raceA() {}\n"
+	concurrentBody := "package demo\nfunc raceA() {}\n// concurrent write right before Remove\n"
+	if err := os.WriteFile(raceFile, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	baseWS := app.ws
+	hookA := &concurrentWriteOnRemoveBackend{
+		Backend:    baseWS,
+		t:          t,
+		targetPath: raceFile,
+		writeBody:  concurrentBody,
+	}
+	app.ws = hookA
+
+	app.onACPFileWritten(raceFile, "", false, v1, "Claude")
+	app.openAgentReview()
+	rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(raceFile))
+	if rf == nil {
+		t.Fatal("expected race_file.go in review")
+	}
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected doRejectReviewFile to return conflict error when concurrent write lands before Remove")
+	}
+	if !hookA.sawExpected {
+		t.Fatal("expected whole-file Reject Remove to pass non-nil verified workspace.FileInfo")
+	}
+	got, err := os.ReadFile(raceFile)
+	if err != nil {
+		t.Fatalf("race_file.go was deleted despite concurrent write before Remove: %v", err)
+	}
+	if string(got) != concurrentBody {
+		t.Fatalf("expected concurrent write preserved on disk, got %q", string(got))
+	}
+	if rfAfter := app.agentReview.Session.FileByPath(app.canonicalReviewPath(raceFile)); rfAfter == nil || rfAfter.CurrText != concurrentBody {
+		t.Fatalf("expected race_file.go review entry retained and refreshed, got %+v", rfAfter)
+	}
+
+	// Sub-case B: Single-hunk Reject -> "Delete file" also passes expected FileInfo to Remove.
+	raceHunk := filepath.Join(root, "race_hunk.go")
+	hv1 := "package demo\nfunc raceB() {}\n"
+	concurrentHunkBody := "package demo\nfunc raceB() {}\n// concurrent write before single-hunk Delete\n"
+	if err := os.WriteFile(raceHunk, []byte(hv1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	hookB := &concurrentWriteOnRemoveBackend{
+		Backend:    baseWS,
+		t:          t,
+		targetPath: raceHunk,
+		writeBody:  concurrentHunkBody,
+	}
+	app.ws = hookB
+
+	app.onACPFileWritten(raceHunk, "", false, hv1, "Claude")
+	app.openAgentReview()
+	for i, f := range app.agentReview.Session.Files {
+		if sameCanonicalPath(f.AbsPath, raceHunk) {
+			app.jumpReviewToFile(i)
+			break
+		}
+	}
+	app.reviewRejectCurrentHunk()
+	if app.modal == nil {
+		t.Fatal("expected Delete agent-created file confirmation modal")
+	}
+	var deleteAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Delete file" {
+			deleteAction = it.Action
+			break
+		}
+	}
+	if deleteAction == nil {
+		t.Fatal("expected Delete file modal option")
+	}
+	app.modal = nil
+	deleteAction()
+
+	if !hookB.sawExpected {
+		t.Fatal("expected single-hunk Delete file Remove to pass non-nil verified workspace.FileInfo")
+	}
+	gotHunk, err := os.ReadFile(raceHunk)
+	if err != nil {
+		t.Fatalf("race_hunk.go was deleted despite concurrent write before Remove: %v", err)
+	}
+	if string(gotHunk) != concurrentHunkBody {
+		t.Fatalf("expected concurrent write preserved on disk, got %q", string(gotHunk))
+	}
+	if rfHunk := app.agentReview.Session.FileByPath(app.canonicalReviewPath(raceHunk)); rfHunk == nil || rfHunk.CurrText != concurrentHunkBody {
+		t.Fatalf("expected race_hunk.go review entry retained and refreshed, got %+v", rfHunk)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1689,6 +1690,37 @@ func (a *App) reviewRejectCurrentHunk() {
 		a.notify("Resolve external conflict in " + rf.RelPath + " ([l] Load Disk / [m] Keep Mine) before rejecting")
 		return
 	}
+	key := canonicalReviewKey(rf.AbsPath)
+	var existingDoc *editor.Document
+	for _, d := range a.docs {
+		if d != nil && sameCanonicalPath(d.Path, rf.AbsPath) {
+			existingDoc = d
+			break
+		}
+	}
+	if existingDoc == nil {
+		existingDoc = st.Docs[key]
+	}
+	if existingDoc == nil || !existingDoc.Dirty() {
+		changed, diskExists, diskText, diskState, diskBinary, verr := a.verifyDiskSnapshotForReject(rf, rf.CurrText, rf.CurrExists, false, [32]byte{})
+		if verr != nil {
+			a.showError(verr)
+			return
+		}
+		if changed {
+			if diskExists {
+				a.refreshReviewFileAfterDiskChange(rf, diskText, diskState, diskBinary, existingDoc, true)
+			} else {
+				rf.Recompute("", false)
+				delete(st.Highlights, key)
+			}
+			a.rebuildReviewRows()
+			a.clampReviewSelection()
+			a.invalidate()
+			a.notify(rf.RelPath + " changed on disk since review snapshot; refreshed review")
+			return
+		}
+	}
 	doc, err := a.reviewDocForFile(rf)
 	if err != nil {
 		a.showError(err)
@@ -1725,7 +1757,7 @@ func (a *App) reviewRejectCurrentHunk() {
 		a.attachReviewDocToLifecycle(doc)
 		a.choose("Delete agent-created file "+rel+"?", []item{
 			{Label: "Delete file", Detail: path, Action: func() {
-				changed, diskText, diskState, diskBinary, verr := a.verifyNewFileUnchangedForDelete(rf, expectedText, !wasClean, expectedDiskHash)
+				changed, diskExists, diskText, diskState, diskBinary, verr := a.verifyDiskSnapshotForReject(rf, expectedText, false, !wasClean, expectedDiskHash)
 				if verr != nil {
 					a.showError(verr)
 					return
@@ -1739,9 +1771,21 @@ func (a *App) reviewRejectCurrentHunk() {
 					a.notify(rel + " changed on disk since review snapshot; kept file and refreshed review")
 					return
 				}
-				if err := a.workspace().Remove(a.ctx, path, nil); err != nil && !os.IsNotExist(err) {
-					a.showError(err)
-					return
+				if diskExists {
+					expectedInfo := fileInfoFromDiskState(diskState)
+					if err := a.workspace().Remove(a.ctx, path, expectedInfo); err != nil && !os.IsNotExist(err) {
+						if errors.Is(err, workspace.ErrFileReplaced) || errors.Is(err, editor.ErrConflict) {
+							a.refreshReviewFileFromLiveDisk(rf, doc, wasClean)
+							a.rebuildReviewRows()
+							a.clampReviewSelection()
+							a.invalidate()
+							a.syncDaemonState(false)
+							a.notify(rel + " changed on disk before delete; kept file and refreshed review")
+							return
+						}
+						a.showError(err)
+						return
+					}
 				}
 				if doc.Buffer != nil && doc.Buffer.String() == "" {
 					doc.SyncCleanDiskState("", editor.DiskState{}, false)
@@ -1791,6 +1835,19 @@ func (a *App) reviewRejectCurrentHunk() {
 	if wasClean && a.cfg.AgentReview.EffectiveAutoSaveOnReject() {
 		a.recordSelfWrite(doc.Path, []byte(nextText))
 		if err := doc.Save(false); err != nil {
+			if errors.Is(err, editor.ErrConflict) {
+				if existingDoc == nil {
+					delete(st.Docs, key)
+					a.refreshReviewFileFromLiveDisk(rf, nil, true)
+				} else {
+					a.refreshReviewFileFromLiveDisk(rf, existingDoc, true)
+				}
+				a.rebuildReviewRows()
+				a.clampReviewSelection()
+				a.invalidate()
+				a.notify(rf.RelPath + " changed on disk before revert; kept disk file and refreshed review")
+				return
+			}
 			a.attachReviewDocToLifecycle(doc)
 			a.notify("Rejected hunk in buffer (unsaved: " + err.Error() + ")")
 		} else {
@@ -1884,28 +1941,67 @@ func (a *App) reviewRejectCurrentFile() {
 	})
 }
 
-func (a *App) verifyNewFileUnchangedForDelete(rf *review.File, expectedText string, useDiskHash bool, expectedDiskHash [32]byte) (changed bool, diskText string, diskState editor.DiskState, diskBinary bool, err error) {
+func fileInfoFromDiskState(dstate editor.DiskState) *workspace.FileInfo {
+	if !dstate.Meta.Present {
+		return nil
+	}
+	mode := os.FileMode(dstate.Meta.Mode)
+	return &workspace.FileInfo{
+		Size:            dstate.Meta.Size,
+		Mode:            mode,
+		ModTimeUnixNano: dstate.Meta.ModTimeUnixNano,
+		IsDir:           mode.IsDir(),
+		IsSymlink:       mode&os.ModeSymlink != 0,
+		IsRegular:       mode.IsRegular(),
+		Meta:            dstate.Meta,
+	}
+}
+
+func (a *App) verifyDiskSnapshotForReject(rf *review.File, expectedText string, expectExists bool, useDiskHash bool, expectedDiskHash [32]byte) (changed bool, diskExists bool, diskText string, diskState editor.DiskState, diskBinary bool, err error) {
 	_, data, exists, dstate, oerr := a.workspace().FileStore().OpenData(rf.AbsPath)
 	if oerr != nil {
-		return false, "", editor.DiskState{}, false, fmt.Errorf("verify %s before delete: %w", rf.RelPath, oerr)
+		return false, false, "", editor.DiskState{}, false, fmt.Errorf("verify %s before reject: %w", rf.RelPath, oerr)
 	}
 	if !exists {
-		return false, "", editor.DiskState{}, false, nil
+		return expectExists, false, "", editor.DiskState{}, false, nil
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return true, "", dstate, true, nil
+		return true, true, "", dstate, true, nil
 	}
 	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
 	if useDiskHash && expectedDiskHash != ([32]byte{}) {
 		if dstate.Hash != expectedDiskHash {
-			return true, normalized, dstate, false, nil
+			return true, true, normalized, dstate, false, nil
 		}
-		return false, normalized, dstate, false, nil
+		return false, true, normalized, dstate, false, nil
 	}
 	if normalized != expectedText {
-		return true, normalized, dstate, false, nil
+		return true, true, normalized, dstate, false, nil
 	}
-	return false, normalized, dstate, false, nil
+	return false, true, normalized, dstate, false, nil
+}
+
+func (a *App) refreshReviewFileFromLiveDisk(rf *review.File, doc *editor.Document, wasClean bool) {
+	if rf == nil {
+		return
+	}
+	_, data, exists, curState, err := a.workspace().FileStore().OpenData(rf.AbsPath)
+	if err != nil {
+		return
+	}
+	if !exists {
+		rf.Recompute("", false)
+		if a.agentReview != nil {
+			delete(a.agentReview.Highlights, canonicalReviewKey(rf.AbsPath))
+		}
+		return
+	}
+	curBinary := bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)
+	curText := ""
+	if !curBinary {
+		curText = strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	a.refreshReviewFileAfterDiskChange(rf, curText, curState, curBinary, doc, wasClean)
 }
 
 func (a *App) refreshReviewFileAfterDiskChange(rf *review.File, diskText string, diskState editor.DiskState, diskBinary bool, doc *editor.Document, wasClean bool) {
@@ -1985,33 +2081,40 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string) e
 		return fmt.Errorf("resolve external conflict in %s ([l] Load Disk / [m] Keep Mine) before rejecting", rf.RelPath)
 	}
 	st := a.ensureAgentReview()
+	key := canonicalReviewKey(rf.AbsPath)
+	var existingDoc *editor.Document
+	for _, d := range a.docs {
+		if d != nil && sameCanonicalPath(d.Path, rf.AbsPath) {
+			existingDoc = d
+			break
+		}
+	}
+	if existingDoc == nil {
+		existingDoc = st.Docs[key]
+	}
 	if !rf.BaseExists {
-		key := canonicalReviewKey(rf.AbsPath)
-		var openDoc *editor.Document
-		for _, d := range a.docs {
-			if d != nil && sameCanonicalPath(d.Path, rf.AbsPath) {
-				openDoc = d
-				break
-			}
-		}
-		if openDoc == nil {
-			openDoc = st.Docs[key]
-		}
-		useDiskHash := openDoc != nil && openDoc.Dirty()
+		useDiskHash := existingDoc != nil && existingDoc.Dirty()
 		var expectedDiskHash [32]byte
 		if useDiskHash {
-			expectedDiskHash = openDoc.DiskState().Hash
+			expectedDiskHash = existingDoc.DiskState().Hash
 		}
-		changed, diskText, diskState, diskBinary, verr := a.verifyNewFileUnchangedForDelete(rf, expectedText, useDiskHash, expectedDiskHash)
+		changed, diskExists, diskText, diskState, diskBinary, verr := a.verifyDiskSnapshotForReject(rf, expectedText, false, useDiskHash, expectedDiskHash)
 		if verr != nil {
 			return verr
 		}
 		if changed {
-			a.refreshReviewFileAfterDiskChange(rf, diskText, diskState, diskBinary, openDoc, openDoc == nil || !openDoc.Dirty())
+			a.refreshReviewFileAfterDiskChange(rf, diskText, diskState, diskBinary, existingDoc, existingDoc == nil || !existingDoc.Dirty())
 			return fmt.Errorf("%s changed on disk since review snapshot; kept file and refreshed review", rf.RelPath)
 		}
-		if err := a.workspace().Remove(a.ctx, rf.AbsPath, nil); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("delete %s: %w", rf.RelPath, err)
+		if diskExists {
+			expectedInfo := fileInfoFromDiskState(diskState)
+			if err := a.workspace().Remove(a.ctx, rf.AbsPath, expectedInfo); err != nil && !os.IsNotExist(err) {
+				if errors.Is(err, workspace.ErrFileReplaced) || errors.Is(err, editor.ErrConflict) {
+					a.refreshReviewFileFromLiveDisk(rf, existingDoc, existingDoc == nil || !existingDoc.Dirty())
+					return fmt.Errorf("%s changed on disk before delete; kept file and refreshed review", rf.RelPath)
+				}
+				return fmt.Errorf("delete %s: %w", rf.RelPath, err)
+			}
 		}
 		a.closeCleanTabByPath(rf.AbsPath)
 		st.Session.RemoveFile(rf.AbsPath)
@@ -2022,11 +2125,46 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string) e
 		a.scanTree()
 		return nil
 	}
+
+	// Verify existing file matches the confirmed review snapshot before reverting.
+	useDiskHash := existingDoc != nil && existingDoc.Dirty()
+	var expectedDiskHash [32]byte
+	if useDiskHash {
+		if existingDoc.Buffer.String() != expectedText {
+			rf.Recompute(existingDoc.Buffer.String(), existingDoc.Exists)
+			delete(st.Highlights, key)
+			return fmt.Errorf("%s buffer changed since confirmation opened; refreshed review", rf.RelPath)
+		}
+		expectedDiskHash = existingDoc.DiskState().Hash
+	}
+	changed, diskExists, diskText, diskState, diskBinary, verr := a.verifyDiskSnapshotForReject(rf, expectedText, rf.CurrExists, useDiskHash, expectedDiskHash)
+	if verr != nil {
+		return verr
+	}
+	if changed {
+		if diskExists {
+			a.refreshReviewFileAfterDiskChange(rf, diskText, diskState, diskBinary, existingDoc, existingDoc == nil || !existingDoc.Dirty())
+		} else {
+			rf.Recompute("", false)
+			delete(st.Highlights, key)
+		}
+		return fmt.Errorf("%s changed on disk since review snapshot; kept file and refreshed review", rf.RelPath)
+	}
+
 	doc, err := a.reviewDocForFile(rf)
 	if err != nil {
 		return err
 	}
 	wasClean := !doc.Dirty()
+	// Ensure doc's loaded disk hash matches the exact snapshot we just verified
+	// so Save(false) cannot overwrite a concurrent write that landed during open.
+	if wasClean && diskExists && doc.DiskState().Hash != diskState.Hash {
+		if existingDoc == nil {
+			delete(st.Docs, key)
+		}
+		a.refreshReviewFileFromLiveDisk(rf, existingDoc, true)
+		return fmt.Errorf("%s changed on disk before revert; kept file and refreshed review", rf.RelPath)
+	}
 	cur := doc.Buffer.String()
 	if cur != rf.BaseText {
 		a.applyEditsToDoc(doc, []text.Edit{{Start: 0, End: len(cur), Text: rf.BaseText}})
@@ -2035,6 +2173,17 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string) e
 	if wasClean && a.cfg.AgentReview.EffectiveAutoSaveOnReject() {
 		a.recordSelfWrite(doc.Path, []byte(rf.BaseText))
 		if err := doc.Save(false); err != nil {
+			if errors.Is(err, editor.ErrConflict) {
+				// Concurrent write landed right before Save(false): keep disk intact,
+				// restore clean buffer/review entry to live disk, and surface conflict.
+				if existingDoc == nil {
+					delete(st.Docs, key)
+					a.refreshReviewFileFromLiveDisk(rf, nil, true)
+				} else {
+					a.refreshReviewFileFromLiveDisk(rf, existingDoc, true)
+				}
+				return fmt.Errorf("%s changed on disk before revert; kept file and refreshed review", rf.RelPath)
+			}
 			saveErr = fmt.Errorf("save %s: %w", rf.RelPath, err)
 			a.attachReviewDocToLifecycle(doc)
 		} else {
@@ -2046,7 +2195,7 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string) e
 	}
 	rf.ExternalConflict = false
 	rf.Recompute(doc.Buffer.String(), true)
-	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
+	delete(st.Highlights, key)
 	return saveErr
 }
 
@@ -2073,21 +2222,29 @@ func (a *App) reviewRejectAll() {
 		return
 	}
 	st := a.agentReview
-	sum := st.Session.Summary()
-	expectedByPath := make(map[string]string, len(st.Session.Files))
-	for _, f := range st.Session.Files {
-		expectedByPath[canonicalReviewKey(f.AbsPath)] = f.CurrText
+	type rejectAllTarget struct {
+		path         string
+		expectedText string
 	}
+	targets := make([]rejectAllTarget, 0, len(st.Session.Files))
+	for _, f := range st.Session.Files {
+		if f != nil {
+			targets = append(targets, rejectAllTarget{
+				path:         f.AbsPath,
+				expectedText: f.CurrText,
+			})
+		}
+	}
+	sum := st.Session.Summary()
 	a.choose(fmt.Sprintf("Reject all changes across %d file(s)?", sum.PendingFiles), []item{
 		{Label: "Reject all changes", Detail: fmt.Sprintf("revert +%d -%d lines", sum.Added, sum.Removed), Action: func() {
-			files := append([]*review.File(nil), st.Session.Files...)
 			var failures []string
-			for _, rf := range files {
-				exp, ok := expectedByPath[canonicalReviewKey(rf.AbsPath)]
-				if !ok {
-					exp = rf.CurrText
+			for _, target := range targets {
+				rf := st.Session.FileByPath(target.path)
+				if rf == nil {
+					continue
 				}
-				if err := a.doRejectReviewFileExpected(rf, exp); err != nil {
+				if err := a.doRejectReviewFileExpected(rf, target.expectedText); err != nil {
 					failures = append(failures, err.Error())
 				}
 			}
@@ -2100,6 +2257,8 @@ func (a *App) reviewRejectAll() {
 			} else if len(st.Session.Files) == 0 {
 				a.notify("Rejected all agent changes")
 				a.closeAgentReview()
+			} else {
+				a.notify(fmt.Sprintf("Rejected confirmed changes · %d newer file(s) still pending review", len(st.Session.Files)))
 			}
 			a.syncDaemonState(false)
 		}},
