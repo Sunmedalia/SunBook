@@ -51,7 +51,6 @@ type pluginState struct {
 	pluginCommandHits        []pluginCommandHit
 	pluginCommandHover       string
 	pluginStatusBars         map[pluginStatusBarKey]*pluginStatusBarState
-	pluginStatusBarRects     map[string]rect
 	pluginPopover            *pluginPopoverState
 	pluginSettingsVersion    map[string]uint64
 	lastPluginResult         *pluginOutcome
@@ -76,7 +75,6 @@ func newPluginState(ctx context.Context, pluginDir string) pluginState {
 		hostMetrics:           &hostMetricsStore{},
 		plugins:               plugin.NewManager(ctx, pluginDir),
 		pluginStatusBars:      map[pluginStatusBarKey]*pluginStatusBarState{},
-		pluginStatusBarRects:  map[string]rect{},
 		pluginSettingsVersion: map[string]uint64{},
 	}
 }

@@ -138,6 +138,7 @@ func (modalOverlay) HandleKey(a *App, e *tcell.EventKey, name string) bool {
 	return true
 }
 func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	a.clearWorkbenchHover()
 	m := a.modal
 	if m.Content != nil && m.Content.HandleMouse(a, m, x, y, fresh, wheel) {
 		return true
@@ -188,6 +189,7 @@ func (terminalMenuOverlay) HandleKey(a *App, _ *tcell.EventKey, name string) boo
 	return a.terminalMenuKey(name)
 }
 func (terminalMenuOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	a.clearWorkbenchHover()
 	a.terminalMenuMouse(x, y, fresh, wheel)
 	if fresh {
 		// Consume the matching release too, even after selection closes the

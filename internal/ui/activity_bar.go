@@ -47,7 +47,7 @@ func (a *App) drawActivityBar() {
 		if active {
 			a.put(r.X, face.Y, 1, "▎", a.accent.Background(a.colors.inset))
 		}
-		a.buttons = append(a.buttons, button{rect: tile, Command: entry.id, Hint: entry.hint})
+		a.registerButton(button{rect: tile, Command: entry.id, Hint: entry.hint})
 	}
 	tile := rect{r.X, r.Y + r.H - 3, r.W, 3}
 	if tile.Y >= r.Y+len(entries)*3 {
@@ -63,6 +63,6 @@ func (a *App) drawActivityBar() {
 		icon := a.actionIcon("app.settings", "Settings")
 		width := text.Width(icon, 4)
 		a.put(face.X+max(0, (face.W-width)/2), face.Y, width, icon, style)
-		a.buttons = append(a.buttons, button{rect: tile, Command: "app.settings", Hint: "Settings: file icons, button icons, color theme"})
+		a.registerButton(button{rect: tile, Command: "app.settings", Hint: "Settings: file icons, button icons, color theme"})
 	}
 }

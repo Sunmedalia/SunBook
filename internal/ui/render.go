@@ -121,34 +121,7 @@ func (a *App) draw() {
 	w, h := a.screen.Size()
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
-	a.buttons = a.buttons[:0]
-	a.tabs = a.tabs[:0]
-	a.paneTabHits = a.paneTabHits[:0]
-	a.paneActions = a.paneActions[:0]
-	a.scrollbars = a.scrollbars[:0]
-	a.treeFilterRect = rect{}
-	a.search.inputRect = rect{}
-	a.search.includeRect = rect{}
-	a.search.excludeRect = rect{}
-	a.search.groupHits = a.search.groupHits[:0]
-	a.gitMessageRect = rect{}
-	a.gitFilterRect = rect{}
-	a.pluginFilterRect = rect{}
-	a.pluginListRect = rect{}
-	a.pluginListSlots = 0
-	a.pluginCommandHits = a.pluginCommandHits[:0]
-	clear(a.pluginStatusBarRects)
-	a.sideHits = a.sideHits[:0]
-	a.modalRect = rect{}
-	if m := a.modal; m != nil {
-		m.InputRect = rect{}
-		m.ListY = 0
-		m.ListH = 0
-		m.ListW = 0
-		if m.Content != nil {
-			m.Content.ResetFrameGeometry()
-		}
-	}
+	a.resetFrameHitboxes()
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
 		a.clearPluginPopover()

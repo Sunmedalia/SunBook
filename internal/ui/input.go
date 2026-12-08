@@ -1195,36 +1195,30 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.moveTabDrag(x, y, press)
 		return
 	}
-	a.hoverCommand = ""
-	a.hoverHint = ""
-	a.hoverPaneAction = ""
-	a.hoverDivider = nil
-	a.pluginCommandHover = ""
-	a.copyHoverBox = copyBoxRef{}
+	a.clearWorkbenchHover()
 	activeCopyDrag := press && !fresh && a.isCopyDrag()
 	if !activeCopyDrag {
-		for _, act := range a.paneActions {
-			if act.contains(x, y) {
-				a.hoverPaneAction = strconv.Itoa(act.PaneID) + ":" + act.Action
-				a.hoverHint = act.Hint
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool {
+			return h.Layer == hitLayerControl && (h.Kind == hitPaneAction || h.Kind == hitButton)
+		}); ok {
+			switch hb.Kind {
+			case hitPaneAction:
+				a.hoverPaneAction = strconv.Itoa(hb.PaneID) + ":" + hb.ID
+				a.hoverHint = hb.Hint
 				if fresh {
 					a.drag = ""
-					a.executePaneAction(act.PaneID, act.Action)
+					a.executePaneAction(hb.PaneID, hb.ID)
 					return
 				}
-				break
-			}
-		}
-		for _, b := range a.buttons {
-			if b.contains(x, y) {
-				a.hoverCommand = b.Command
-				a.hoverHint = b.Hint
+			case hitButton:
+				a.hoverCommand = hb.ID
+				a.hoverHint = hb.Hint
 				if fresh {
 					a.drag = ""
-					if !b.Disabled && a.buttonEnabled(b.Command) {
-						if b.PaneID != 0 {
-							if p := a.findPane(b.PaneID); p != nil {
-								if b.Command == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
+					if !hb.Disabled && a.buttonEnabled(hb.ID) {
+						if hb.PaneID != 0 {
+							if p := a.findPane(hb.PaneID); p != nil {
+								if hb.ID == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
 									a.setActivePane(p)
 									a.tabDrag = &tabDragState{
 										Kind:         dragTerminalTab,
@@ -1240,20 +1234,25 @@ func (a *App) mouse(e *tcell.EventMouse) {
 									}
 									return
 								}
-								if b.Command != "view.hidePanel" && b.Command != "view.problems" && b.Command != "view.showTerminal" {
+								if hb.ID != "view.hidePanel" && hb.ID != "view.problems" && hb.ID != "view.showTerminal" {
 									a.setActivePane(p)
 								} else {
 									a.activePaneID = p.ID
 								}
 							}
 						}
-						a.pressedCommand = b.Command
+						a.pressedCommand = hb.ID
 						a.pressedUntil = time.Now().Add(150 * time.Millisecond)
-						a.execute(b.Command)
+						a.execute(hb.ID)
 					}
 					return
 				}
-				break
+			}
+			// Opaque hover barrier: prevent underlying tab/header/breadcrumb
+			// regions from clobbering the control's hoverHint while allowing
+			// wheel events (WheelPass) and active drag release/continuation through.
+			if hb.Opaque && !press && a.drag == "" && wheel == 0 && !rightClick {
+				return
 			}
 		}
 	}
@@ -1303,12 +1302,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.sidebarWidth = max(20, x-a.sideRect.X)
 		case "paneDivider":
 			a.dragPaneDividerTo(x, y)
-		case "panel":
-			_, h := a.screen.Size()
-			a.panelHeight = max(4, h-y-2)
-		case "panelSide":
-			w, _ := a.screen.Size()
-			a.panelWidth = max(28, w-x-1)
 		case "markdownSplit":
 			p := a.pluginPreview()
 			baseX, baseW := a.editorArea.X, a.editorArea.W
@@ -1316,9 +1309,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				baseX, baseW = p.HostRect.X, p.HostRect.W
 			}
 			a.splitRatio = max(.2, min(.8, float64(x-baseX)/float64(max(1, baseW))))
-		case "split":
-			start := a.rects[0].X
-			a.splitRatio = max(.2, min(.8, float64(x-start)/float64(max(1, a.editorArea.W))))
 		case "diffSplit":
 			start := a.editorArea.X
 			if a.comparing() {
@@ -1422,10 +1412,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.
 	if !a.zen {
-		for _, tab := range a.paneTabHits {
-			if !tab.contains(x, y) {
-				continue
-			}
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitPaneTab }); ok {
+			tab := paneTabHit{rect: hb.Rect, PaneID: hb.PaneID, Doc: hb.Doc}
 			if tab.Doc != nil {
 				a.hoverHint = a.fileHintLabel(tab.Doc.Path)
 				if tab.Doc == a.preview {

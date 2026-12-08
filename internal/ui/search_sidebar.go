@@ -122,7 +122,7 @@ func (a *App) drawSearchSidebar() {
 			a.put(r.X+1, y, 2, prefix, style)
 			n := a.drawFileIcon(r.X+3, y, r.W-4, row.Group, false, false, style)
 			a.put(r.X+3+n, y, countX-r.X-4-n, fitLabel(name, countX-r.X-4-n), style)
-			a.search.groupHits = append(a.search.groupHits, searchGroupHit{rect{r.X, y, r.W, 1}, row.Group})
+			a.registerSearchGroup(searchGroupHit{rect{r.X, y, r.W, 1}, row.Group})
 			continue
 		}
 		hit := a.search.results[row.Index]
@@ -135,7 +135,7 @@ func (a *App) drawSearchSidebar() {
 		pw := min(text.Width(prefix, 4), max(1, (r.W-2)/2))
 		a.put(r.X+1, y, pw, prefix, style.Foreground(a.colors.muted))
 		a.drawSearchSnippet(r.X+1+pw, y, r.W-2-pw, hit, style)
-		a.sideHits = append(a.sideHits, sideHit{rect{r.X, y, r.W, 1}, row.Index})
+		a.registerSidebarRow(sideHit{rect{r.X, y, r.W, 1}, row.Index})
 	}
 	a.drawContentScrollbar(rect{r.X, a.searchBodyStart(), r.W, max(0, r.Y+r.H-a.searchBodyStart())}, &a.search.top, len(rows), "search", 0)
 }

@@ -1715,7 +1715,7 @@ func (a *App) drawPlugins() {
 			meta += " · !"
 		}
 		a.put(r.X+3, y+1, max(0, cardW-4), fitLabel(meta, max(0, cardW-4)), style.Foreground(color))
-		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
+		a.registerSidebarRow(sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
 	}
 	if needScroll {
 		a.drawScrollTrack(rect{r.X, listY, r.W, listH}, a.pluginTop, visibleSlots, len(visible), a.chrome)
@@ -1791,7 +1791,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 				a.put(r.X+1, y, 1, icon, st.Foreground(iconColor))
 				a.put(r.X+3, y, max(0, r.W-4), fitLabel(c.Title, max(0, r.W-4)), st)
 			}
-			a.pluginCommandHits = append(a.pluginCommandHits, pluginCommandHit{
+			a.registerPluginCommand(pluginCommandHit{
 				rect:      rect{r.X, y, r.W, 1},
 				PluginID:  id,
 				CommandID: c.ID,
@@ -1802,7 +1802,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 			moreY := r.Y + r.H - 1
 			moreLabel := fmt.Sprintf("… +%d more (Enter)", len(cmds)-shownCount)
 			a.put(r.X+1, moreY, r.W-2, fitLabel(moreLabel, r.W-2), a.chrome.Foreground(a.colors.muted))
-			a.buttons = append(a.buttons, button{rect: rect{r.X, moreY, r.W, 1}, Command: "plugins.selectedDetails", Hint: "Open all actions and commands for " + sel.Entry.Manifest.Name})
+			a.registerButton(button{rect: rect{r.X, moreY, r.W, 1}, Command: "plugins.selectedDetails", Hint: "Open all actions and commands for " + sel.Entry.Manifest.Name})
 		}
 		return
 	}

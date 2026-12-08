@@ -114,9 +114,13 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 
 func (a *App) drawPaneButton(paneID, x, y int, label, id, hint string, active bool) int {
 	n := len(a.buttons)
+	hbBefore := len(a.hitboxes.boxes)
 	w := a.drawButton(x, y, label, id, hint, active)
 	if len(a.buttons) > n {
 		a.buttons[len(a.buttons)-1].PaneID = paneID
+	}
+	if len(a.hitboxes.boxes) > hbBefore {
+		a.hitboxes.SetButtonPaneID(len(a.hitboxes.boxes)-1, paneID)
 	}
 	return w
 }
@@ -205,7 +209,7 @@ func (a *App) drawButtonParts(x, y int, label, icon, rest string, hasIcon bool, 
 		}
 	}
 	if interactive {
-		a.buttons = append(a.buttons, button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
+		a.registerButton(button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
 	}
 	return width
 }

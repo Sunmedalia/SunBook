@@ -219,6 +219,7 @@ type App struct {
 		Doc *editor.Document
 	}
 	modalRect                             rect
+	hitboxes                              HitboxRegistry
 	buttons                               []button
 	hoverCommand, hoverHint               string
 	pressedCommand                        string

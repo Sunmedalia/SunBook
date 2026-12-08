@@ -50,9 +50,13 @@ func (a *App) editorScrollbarWidthForPane(p *pane) int {
 
 func (a *App) drawContentScrollbarForPane(area rect, top *int, total int, kind string, group, paneID int) {
 	n := len(a.scrollbars)
+	sbBefore := len(a.hitboxes.Scrollbars())
 	a.drawContentScrollbar(area, top, total, kind, group)
 	if len(a.scrollbars) > n {
 		a.scrollbars[len(a.scrollbars)-1].PaneID = paneID
+	}
+	if len(a.hitboxes.Scrollbars()) > sbBefore {
+		a.hitboxes.SetScrollbarPaneID(len(a.hitboxes.Scrollbars())-1, paneID)
 	}
 }
 
@@ -73,7 +77,7 @@ func (a *App) drawContentScrollbarStyled(area rect, top *int, total int, kind st
 		return
 	}
 	bar := contentScrollbar{rect: rect{area.X + area.W - 1, area.Y, 1, area.H}, Top: top, Total: total, Kind: kind, Group: group}
-	a.scrollbars = append(a.scrollbars, bar)
+	a.registerScrollbar(bar)
 	start, size := scrollbarThumb(bar.H, total, *top)
 	for row := 0; row < bar.H; row++ {
 		glyph, style := "│", styles.track
@@ -92,13 +96,18 @@ func isModalScrollbarKind(kind string) bool {
 }
 
 func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
+	wantLayer := hitLayerScrollbar
+	if a.modal != nil {
+		wantLayer = hitLayerModalScrollbar
+	}
+	scrollbars := a.hitboxes.Scrollbars()
 	if a.scrollDrag != nil {
 		drag := a.scrollDrag
 		if !pressed {
 			a.scrollDrag = nil
 			return true
 		}
-		for _, bar := range a.scrollbars {
+		for _, bar := range scrollbars {
 			if bar.Top == drag.Top && (a.modal != nil) == isModalScrollbarKind(bar.Kind) {
 				a.moveScrollbar(bar, y, drag.Grab)
 				return true
@@ -110,45 +119,46 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 	if !fresh {
 		return false
 	}
-	for _, bar := range a.scrollbars {
-		if !bar.contains(x, y) || (a.modal != nil) != isModalScrollbarKind(bar.Kind) {
-			continue
-		}
-		start, size := scrollbarThumb(bar.H, bar.Total, *bar.Top)
-		grab := y - bar.Y - start
-		if grab < 0 || grab >= size {
-			grab = size / 2
-			a.moveScrollbar(bar, y, grab)
-		}
-		a.scrollDrag = &scrollbarDrag{bar.Top, grab}
-		a.drag = ""
-		a.dismissCompletion()
-		switch bar.Kind {
-		case "search":
-			a.focus = "search"
-		case "editor":
-			if bar.PaneID != 0 {
-				if p := a.findPane(bar.PaneID); p != nil {
-					a.setActivePane(p)
-				}
-			} else {
-				a.active, a.focus = bar.Group, "editor"
-			}
-		case "diff":
-			a.comparison.Pane, a.focus = bar.Group, "diff"
-		case "pluginPreview":
-			a.focus = "markdown"
-		case "terminal":
-			if bar.PaneID != 0 {
-				if p := a.findPane(bar.PaneID); p != nil {
-					a.setActivePane(p)
-				}
-			}
-			a.focus = "terminal"
-		}
-		return true
+	hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool {
+		return h.Kind == hitScrollbar && h.Layer == wantLayer && h.ScrollIdx >= 0 && h.ScrollIdx < len(scrollbars)
+	})
+	if !ok {
+		return false
 	}
-	return false
+	bar := scrollbars[hb.ScrollIdx]
+	start, size := scrollbarThumb(bar.H, bar.Total, *bar.Top)
+	grab := y - bar.Y - start
+	if grab < 0 || grab >= size {
+		grab = size / 2
+		a.moveScrollbar(bar, y, grab)
+	}
+	a.scrollDrag = &scrollbarDrag{bar.Top, grab}
+	a.drag = ""
+	a.dismissCompletion()
+	switch bar.Kind {
+	case "search":
+		a.focus = "search"
+	case "editor":
+		if bar.PaneID != 0 {
+			if p := a.findPane(bar.PaneID); p != nil {
+				a.setActivePane(p)
+			}
+		} else {
+			a.active, a.focus = bar.Group, "editor"
+		}
+	case "diff":
+		a.comparison.Pane, a.focus = bar.Group, "diff"
+	case "pluginPreview":
+		a.focus = "markdown"
+	case "terminal":
+		if bar.PaneID != 0 {
+			if p := a.findPane(bar.PaneID); p != nil {
+				a.setActivePane(p)
+			}
+		}
+		a.focus = "terminal"
+	}
+	return true
 }
 
 func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {

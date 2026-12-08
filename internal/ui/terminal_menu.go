@@ -21,17 +21,9 @@ func (a *App) drawTerminalMenu() {
 	if m == nil {
 		return
 	}
-	var anchor rect
-	for _, button := range a.buttons {
-		if button.Command == "terminal.switch" {
-			if button.PaneID == a.activePaneID {
-				anchor = button.rect
-				break
-			}
-			if anchor.W == 0 {
-				anchor = button.rect
-			}
-		}
+	anchor, ok := a.hitboxes.Anchor(paneCommandAnchorKey("terminal.switch", a.activePaneID))
+	if !ok {
+		anchor, _ = a.hitboxes.Anchor(commandAnchorKey("terminal.switch"))
 	}
 	w, h := a.screen.Size()
 	y := anchor.Y + anchor.H
