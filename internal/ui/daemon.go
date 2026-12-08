@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -605,45 +604,6 @@ func (a *App) promptDaemonExit() {
 		},
 		Hint: "↑/↓ choose · Enter accepts · Esc cancels",
 	})
-}
-
-func (a *App) revealSubdirectory(dir string, focusTree bool) bool {
-	dir = canonicalFSPath(dir)
-	if dir == "" || dir == a.root || !a.withinRoot(dir) {
-		return false
-	}
-	st, err := os.Stat(dir)
-	if err != nil || !st.IsDir() {
-		return false
-	}
-	if a.zen {
-		a.zen = false
-	}
-	a.sidebar = true
-	a.sidebarView = "Explorer"
-	a.completion = nil
-	a.treeQuery = ""
-	a.treeQueryCursor = 0
-	a.treeQueryOffset = 0
-	a.expandAncestors(dir)
-	a.treePath = dir
-	a.newFileDir = dir
-	a.treeRevealPath = dir
-	if focusTree {
-		a.focus = "tree"
-	}
-	a.scanTree()
-	return true
-}
-
-func (a *App) scrollTreeToSelected() {
-	if a.treeSelected < 0 || len(a.tree) == 0 {
-		return
-	}
-	a.layout()
-	available := max(1, a.sideRect.H-3)
-	maxTop := max(0, len(a.tree)-available)
-	a.treeTop = max(0, min(a.treeSelected-2, maxTop))
 }
 
 func (a *App) manageBackgroundDaemons() {
