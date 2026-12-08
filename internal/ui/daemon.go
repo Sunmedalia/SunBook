@@ -581,7 +581,6 @@ func (a *App) promptDaemonExit() {
 		Kind:       modalKindExitPrompt,
 		Title:      "Exit SunBook",
 		AutoHeight: true,
-		ExitPrompt: true,
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),

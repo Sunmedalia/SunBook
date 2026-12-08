@@ -371,7 +371,7 @@ func (a *App) workspaceSymbols() {
 		InputEnabled: true,
 		Filter:       false,
 		Placeholder:  "Type symbol name…",
-		Preview:      newPickerPreview(),
+		Content:      newPickerPreview(),
 		Hint:         "Type to filter workspace symbols · Enter jumps · Esc closes",
 	}
 	m.Changed = func(q string) {

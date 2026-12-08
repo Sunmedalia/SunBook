@@ -62,12 +62,9 @@ type item struct {
 type modal struct {
 	Kind                         modalKind
 	Content                      ModalContent
-	FindNavigate                 func(bool)
-	Open                         *openPicker
-	Preview                      *pickerPreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
-	Complete, Parent             func()
+	Complete                     func()
 	Title, Input, Hint           string
 	InputRect                    rect
 	InputOffset                  int
@@ -79,7 +76,6 @@ type modal struct {
 	ClearSecret                  func()
 	Compact                      bool
 	AutoHeight                   bool
-	ExitPrompt                   bool
 	Body                         []string
 	BodyTop, BodyH, ListY, ListH int
 	ListW                        int

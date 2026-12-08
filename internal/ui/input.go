@@ -941,10 +941,6 @@ func (a *App) filterModal() {
 	if m.Content != nil && m.Content.FilterItems(a, m) {
 		return
 	}
-	if m.Open != nil {
-		a.updateOpenModal(m)
-		return
-	}
 	m.Visible = nil
 	for _, it := range m.Items {
 		labelMatch := !m.Filter || fuzzy(it.Label, m.Input)
@@ -966,7 +962,6 @@ func (a *App) filterModal() {
 	if m.Content != nil {
 		m.Content.OnSelectionChanged(a, m, true)
 	}
-	a.syncPickerPreview(m)
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
@@ -974,10 +969,6 @@ func (a *App) modalInsert(s string) {
 		return
 	}
 	if m.Content != nil && m.Content.InsertText(a, m, s) {
-		return
-	}
-	if m.Open != nil && m.Open.EditingPath {
-		a.insertOpenPath(m, s)
 		return
 	}
 	m.Input = m.Input[:m.Cursor] + s + m.Input[m.Cursor:]
@@ -1012,19 +1003,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	if m.Content != nil && m.Content.HandleKey(a, m, e, name) {
 		return
 	}
-	if m.FindNavigate != nil {
-		switch name {
-		case "enter", "f3", "down":
-			m.FindNavigate(false)
-			return
-		case "shift+enter", "shift+f3", "up":
-			m.FindNavigate(true)
-			return
-		}
-	}
-	if a.openPathKey(m, e, name) {
-		return
-	}
 	switch name {
 	case "ctrl+enter":
 		if m.Accept != nil {
@@ -1034,11 +1012,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "tab":
 		if m.Complete != nil {
 			m.Complete()
-			return
-		}
-	case "alt+up":
-		if m.Parent != nil {
-			m.Parent()
 			return
 		}
 	}
@@ -1068,18 +1041,10 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if m.Content != nil && m.Content.ScrollSecondary(a, m, -1) {
 			return
 		}
-		if m.Preview != nil && m.Preview.Rect.H > 0 {
-			a.scrollPickerPreview(m, -1)
-			return
-		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
 		if m.Content != nil && m.Content.ScrollSecondary(a, m, 1) {
-			return
-		}
-		if m.Preview != nil && m.Preview.Rect.H > 0 {
-			a.scrollPickerPreview(m, 1)
 			return
 		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
@@ -1111,7 +1076,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Content != nil {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
-			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, m.Top-1)
 		}
@@ -1123,7 +1087,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Content != nil {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
-			a.syncPickerPreview(m)
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
 		}
@@ -1135,7 +1098,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Content != nil {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
-			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, m.Top-10)
 		}
@@ -1147,7 +1109,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			if m.Content != nil {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
-			a.syncPickerPreview(m)
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)
 		}

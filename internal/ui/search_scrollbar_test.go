@@ -92,7 +92,7 @@ func TestToolbarFindMoreHelpStayRightAligned(t *testing.T) {
 	a.screen.Sync()
 	a.draw()
 	clickCommand(t, a, "search.find")
-	if a.modal == nil || a.modal.FindNavigate == nil || a.modal.Title != "Find in File" {
+	if modalKindOf(a.modal) != modalKindFindInFile || a.modal.Title != "Find in File" {
 		t.Fatal("right Find does not open current-file find")
 	}
 }

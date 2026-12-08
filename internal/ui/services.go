@@ -550,7 +550,7 @@ func (a *App) definition(references bool) {
 		a.setModal(&modal{
 			Title:   "Locations",
 			Items:   items,
-			Preview: newPickerPreview(),
+			Content: newPickerPreview(),
 			Hint:    "↑/↓ choose · Enter accepts · Esc cancels",
 		})
 	})
@@ -866,7 +866,7 @@ func (a *App) documentSymbols() {
 				Filter:       true,
 				Placeholder:  "Symbol name…",
 				Items:        items,
-				Preview:      newPickerPreview(),
+				Content:      newPickerPreview(),
 				Hint:         "Type to filter · Enter jumps · Esc closes",
 			})
 		})

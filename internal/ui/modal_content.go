@@ -110,9 +110,6 @@ func modalKindOf(m *modal) modalKind {
 	if m.Kind != modalKindGeneric {
 		return m.Kind
 	}
-	if m.ExitPrompt {
-		return modalKindExitPrompt
-	}
 	return modalKindGeneric
 }
 
@@ -148,6 +145,21 @@ func (m *modal) appUpdate() *appUpdateModal {
 func (m *modal) pluginStore() *pluginStoreModal {
 	s, _ := modalContentAs[*pluginStoreModal](m)
 	return s
+}
+
+func (m *modal) openPicker() *openPicker {
+	o, _ := modalContentAs[*openPicker](m)
+	return o
+}
+
+func (m *modal) pickerPreview() *pickerPreview {
+	if p, ok := modalContentAs[*pickerPreview](m); ok {
+		return p
+	}
+	if o := m.openPicker(); o != nil {
+		return o.Preview
+	}
+	return nil
 }
 
 // computeSplitModalLayout computes the standard centered wide modal frame and

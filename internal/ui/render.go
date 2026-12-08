@@ -148,15 +148,6 @@ func (a *App) draw() {
 		if m.Content != nil {
 			m.Content.ResetFrameGeometry()
 		}
-		if m.Preview != nil {
-			m.Preview.Rect = rect{}
-		}
-		if s := m.Open; s != nil {
-			s.UpRect = rect{}
-			s.GoRect = rect{}
-			s.PathRect = rect{}
-			s.FolderRect = rect{}
-		}
 	}
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
@@ -1862,19 +1853,13 @@ func (a *App) drawModal() {
 	if m.Content != nil {
 		contentLayout = m.Content.Layout(a, m, w, h)
 	}
-	splitPreview := a.pickerPreviewActive(m, w)
-	splitContent := contentLayout.RightRect.W > 0 && contentLayout.LeftW > 0
-	splitModal := splitContent || splitPreview
+	splitModal := contentLayout.RightRect.W > 0 && contentLayout.LeftW > 0
 	var x, y, width, height int
 	if contentLayout.Box.W > 0 {
 		x, y, width, height = contentLayout.Box.X, contentLayout.Box.Y, contentLayout.Box.W, contentLayout.Box.H
 	} else {
 		width = max(1, min(96, w-4))
 		height = min(h-2, 20)
-		if splitModal {
-			width = max(1, min(124, w-4))
-			height = min(h-2, max(20, min(28, h-6)))
-		}
 		suppressBody := m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout)
 		if m.AutoHeight && !m.Compact {
 			height = 5 + min(10, len(m.Items))
@@ -1901,23 +1886,6 @@ func (a *App) drawModal() {
 		}
 		x = (w - width) / 2
 		y = max(1, (h-height)/3)
-		if m.FindNavigate != nil {
-			// Anchor to the active pane, moving below a match near the top so
-			// the live result remains visible instead of hiding behind the field.
-			area := a.rects[a.active]
-			if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.W > 0 {
-				area = ed.BodyRect
-			}
-			width = max(1, min(width, area.W-2))
-			x = max(0, area.X+area.W-width-1)
-			y = max(1, area.Y)
-			row, _ := a.view().Doc.Buffer.Position(a.view().Head())
-			matchY := area.Y + row - a.view().Top
-			if matchY >= y && matchY < y+height && matchY+height < h-2 {
-				y = matchY + 1
-			}
-			y = min(y, max(1, h-height-1))
-		}
 	}
 	a.modalRect = rect{x, y, width, height}
 	a.fill(rect{x + 1, y + 1, width, height}, a.base.Background(a.colors.shadow))
@@ -1934,14 +1902,8 @@ func (a *App) drawModal() {
 	leftDetailRight := x + width - 2
 	var rightRect rect
 	if splitModal {
-		var leftW int
-		if splitContent {
-			leftW = contentLayout.LeftW
-			rightRect = contentLayout.RightRect
-		} else {
-			leftW = max(36, (width*42)/100)
-			rightRect = rect{X: x + leftW + 1, Y: y + 1, W: max(0, width-leftW-2), H: max(0, height-3)}
-		}
+		leftW := contentLayout.LeftW
+		rightRect = contentLayout.RightRect
 		m.ListW = leftW
 		leftTextW = max(1, leftW-3)
 		leftFillW = max(1, leftW-1)
@@ -1950,9 +1912,6 @@ func (a *App) drawModal() {
 		for row := y + 1; row < y+height-2; row++ {
 			a.put(x+leftW, row, 1, "│", border)
 		}
-		if splitPreview {
-			m.Preview.Rect = rightRect
-		}
 	}
 	titleWidth := width - 4
 	if splitModal {
@@ -1960,14 +1919,12 @@ func (a *App) drawModal() {
 	}
 	a.put(x+2, y, titleWidth, " "+fitLabel(m.Title, max(1, titleWidth-2))+" ", styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
 	subtitle := m.Subtitle
-	subTail := m.Open != nil
-	hideSub := m.Compact || (m.Open != nil && !m.Open.Quick)
+	subTail := false
+	hideSub := m.Compact
 	if m.Content != nil {
 		if ovText, ovTail, ovHide, ok := m.Content.SubtitleOverride(a, m); ok {
 			subtitle, subTail, hideSub = ovText, ovTail, ovHide
 		}
-	} else if m.Open != nil && m.Open.Quick && m.Selected >= 0 && m.Selected < len(m.Visible) {
-		subtitle = m.Visible[m.Selected].Path
 	}
 	if subtitle != "" && !hideSub {
 		subText := fitLabel(subtitle, leftTextW)
@@ -1980,7 +1937,7 @@ func (a *App) drawModal() {
 	if m.Compact {
 		contentY = y + 1
 	}
-	inputFocused := m.Open == nil || !m.Open.EditingPath
+	inputFocused := true
 	if m.Content != nil {
 		inputFocused = m.Content.InputFocused()
 	}
@@ -2015,9 +1972,6 @@ func (a *App) drawModal() {
 	}
 	if m.Content != nil {
 		contentY = m.Content.RenderHeader(a, m, a.modalRect, contentY, leftTextW, border)
-	}
-	if m.Open != nil && !m.Open.Quick {
-		a.drawOpenNavigation(m, rect{x + 2, y + 1, leftTextW, 1})
 	}
 	suppressInlineBody := m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout)
 	if len(m.Body) > 0 && len(m.Items) > 0 && !suppressInlineBody {
@@ -2066,8 +2020,6 @@ func (a *App) drawModal() {
 						style = a.selected
 						a.fill(rowRect, style)
 					}
-				} else if m.Open != nil {
-					style = a.drawFileSelection(rowRect, !m.Open.EditingPath)
 				} else {
 					style = a.selected
 					a.fill(rowRect, style)
@@ -2139,10 +2091,6 @@ func (a *App) drawModal() {
 					labelX += n
 					labelWidth -= n
 				}
-			} else if m.Open != nil {
-				n := a.drawFileIcon(labelX, contentY+i, labelWidth, it.Path, it.Dir, false, style)
-				labelX += n
-				labelWidth -= n
 			}
 			if len(it.Matches) > 0 {
 				hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
@@ -2181,20 +2129,11 @@ func (a *App) drawModal() {
 		} else if m.Filter {
 			a.put(x+2, contentY, leftTextW, "No matches", a.muted)
 		}
-	} else if m.Open != nil {
-		empty := m.Empty
-		if empty == "" {
-			empty = "No matches"
-		}
-		a.put(x+2, contentY, leftTextW, fitLabel(empty, leftTextW), a.muted)
 	} else if m.Filter {
 		a.put(x+2, contentY, leftTextW, "No matches", a.muted)
 	}
-	if splitContent {
+	if splitModal {
 		m.Content.RenderRightPane(a, m, rightRect)
-	} else if splitPreview {
-		a.syncPickerPreview(m)
-		a.drawPickerPreview(m, m.Preview.Rect)
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
 }

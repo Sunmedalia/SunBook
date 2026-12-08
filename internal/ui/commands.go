@@ -776,7 +776,10 @@ func (a *App) readClipboard() {
 	v := a.view()
 	version := v.Doc.Buffer.Version
 	focus := a.focus
-	editingOpenPath := m != nil && m.Open != nil && m.Open.EditingPath
+	editingOpenPath := false
+	if s := m.openPicker(); s != nil {
+		editingOpenPath = s.EditingPath
+	}
 	termTab := a.terminalActive
 	termSess := a.term
 	termFind := a.termFind
@@ -786,7 +789,11 @@ func (a *App) readClipboard() {
 			s, system := a.clipboard.Read()
 			a.post(func() {
 				defer a.finishClipboardJob()
-				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
+				curEditingOpenPath := false
+				if s := m.openPicker(); s != nil {
+					curEditingOpenPath = s.EditingPath
+				}
+				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || curEditingOpenPath != editingOpenPath {
 					a.notify("Paste cancelled because focus or dialog changed")
 					return
 				}

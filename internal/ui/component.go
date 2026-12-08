@@ -142,9 +142,6 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 	if m.Content != nil && m.Content.HandleMouse(a, m, x, y, fresh, wheel) {
 		return true
 	}
-	if a.openNavigationMouse(m, x, y, fresh) {
-		return true
-	}
 	if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
 		if m.Secret {
 			m.Cursor = text.Snap(m.Input, min(len(m.Input), m.InputOffset+max(0, x-m.InputRect.X)))
@@ -154,10 +151,6 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		return true
 	}
 	if wheel != 0 {
-		if m.Preview != nil && m.Preview.Rect.contains(x, y) {
-			a.scrollPickerPreview(m, wheel)
-			return true
-		}
 		if len(m.Body) > 0 && len(m.Items) > 0 {
 			m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
 		} else if len(m.Visible) > 0 {
@@ -166,7 +159,6 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			if m.Content != nil {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
-			a.syncPickerPreview(m)
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
 		}
@@ -181,10 +173,6 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 			m.Selected = idx
 			if m.Content != nil {
 				m.Content.OnListClick(a, m, idx)
-			}
-			if m.Open != nil {
-				m.Open.EditingPath = false
-				m.Open.SelectPath = false
 			}
 			a.modalAccept()
 		}

@@ -106,7 +106,7 @@ func TestDaemonExitModalKeepAndQuit(t *testing.T) {
 
 	// Ctrl+Q opens Exit SunBook modal with Keep in background selected by default.
 	a.confirmExit()
-	if a.modal == nil || !a.modal.ExitPrompt || a.modal.Title != "Exit SunBook" {
+	if modalKindOf(a.modal) != modalKindExitPrompt || a.modal.Title != "Exit SunBook" {
 		t.Fatalf("expected Exit SunBook modal, got %+v", a.modal)
 	}
 	if len(a.modal.Items) != 3 || a.modal.Items[0].Label != "Keep in background" || a.modal.Selected != 0 {

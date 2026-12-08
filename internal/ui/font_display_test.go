@@ -454,7 +454,7 @@ func TestPickerPreviewHeaderAndLineNumbersRespectFontDisplay(t *testing.T) {
 		LineStarts:  starts,
 		Spans:       syntaxSpansWithFont(path, src, a.base, a.themeSyntax, a.fontDisplay()),
 	}
-	m := &modal{Title: "Quick Open", Preview: p}
+	m := &modal{Title: "Quick Open", Content: p}
 	r := rect{X: 40, Y: 3, W: 70, H: 12}
 	a.drawPickerPreview(m, r)
 

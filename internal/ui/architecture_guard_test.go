@@ -55,14 +55,14 @@ func TestArchitectureGuardMouseZOrderAndModalBarrier(t *testing.T) {
 	// Open folder modal on tiny terminal must clear FolderRect cleanly.
 	a.openFolder()
 	a.draw()
-	if a.modal == nil || a.modal.Open == nil {
+	if a.modal == nil || a.modal.openPicker() == nil {
 		t.Fatal("expected open folder modal")
 	}
 	mt.SetSize(vt.Coord{X: 16, Y: 5})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.Open.FolderRect != (rect{}) {
-		t.Fatalf("expected FolderRect to be zeroed on tiny terminal, got %+v", a.modal.Open.FolderRect)
+	if a.modal.openPicker().FolderRect != (rect{}) {
+		t.Fatalf("expected FolderRect to be zeroed on tiny terminal, got %+v", a.modal.openPicker().FolderRect)
 	}
 }
 
@@ -82,16 +82,16 @@ func TestArchitectureGuardQuickOpenPreviewComposition(t *testing.T) {
 
 	a.quickOpen()
 	a.draw()
-	if a.modal == nil || a.modal.Open == nil || a.modal.Preview == nil {
+	if a.modal == nil || a.modal.openPicker() == nil || a.modal.pickerPreview() == nil {
 		t.Fatalf("expected Quick Open to compose Open + Preview, got modal=%+v", a.modal)
 	}
 
 	// Simulate manual preview scroll and ensure background index refresh preserves it.
-	a.modal.Preview.HasManual = true
-	a.modal.Preview.ManualTop = 7
+	a.modal.pickerPreview().HasManual = true
+	a.modal.pickerPreview().ManualTop = 7
 	a.refreshOpenModalKeepingSelection(a.modal)
-	if a.modal.Preview == nil || !a.modal.Preview.HasManual || a.modal.Preview.ManualTop != 7 {
-		t.Fatalf("expected manual preview scroll to survive index refresh, got %+v", a.modal.Preview)
+	if a.modal.pickerPreview() == nil || !a.modal.pickerPreview().HasManual || a.modal.pickerPreview().ManualTop != 7 {
+		t.Fatalf("expected manual preview scroll to survive index refresh, got %+v", a.modal.pickerPreview())
 	}
 }
 
