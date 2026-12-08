@@ -1781,8 +1781,8 @@ func (a *App) drawCompletion() {
 	for i := 0; i < visibleRows && top+i < len(c.Items); i++ {
 		it := c.Items[top+i]
 		wItem := 6 + text.Width(it.Label, 4) // borders + left/right pad + icon + space
-		if it.Detail != "" {
-			wItem += 2 + text.Width(it.Detail, 4)
+		if detail := it.EffectiveDetail(); detail != "" {
+			wItem += 2 + text.Width(detail, 4)
 		}
 		if wItem > needW {
 			needW = wItem
@@ -1824,12 +1824,27 @@ func (a *App) drawCompletion() {
 		a.put(x, rowY, 1, "│", border)
 		a.put(x+width-1, rowY, 1, "│", border)
 	}
+	counterW := 0
 	if len(c.Items) > 1 && width >= 14 {
 		counter := fmt.Sprintf(" %d/%d ", sel+1, len(c.Items))
 		cw := text.Width(counter, 4)
 		if cw < width-4 {
 			a.put(x+width-2-cw, y+boxH-1, cw, counter, a.chrome.Foreground(a.colors.muted))
+			counterW = cw
 		}
+	}
+	sourceLabel := c.SourceLabel
+	if sourceLabel == "" {
+		if c.FromLSP {
+			sourceLabel = "LSP"
+		} else {
+			sourceLabel = "Local"
+		}
+	}
+	badge := " " + sourceLabel + " "
+	badgeW := text.Width(badge, 4)
+	if width >= 12 && badgeW <= width-4-counterW-1 {
+		a.put(x+2, y+boxH-1, badgeW, badge, a.chrome.Foreground(a.colors.muted))
 	}
 
 	innerX := x + 1
@@ -1852,13 +1867,13 @@ func (a *App) drawCompletion() {
 		labelX := innerX + 3
 		availW := innerW - 4
 		labelW := availW
-		if it.Detail != "" && availW >= 10 {
+		if detail := it.EffectiveDetail(); detail != "" && availW >= 10 {
 			labelNeed := text.Width(it.Label, 4)
 			minLabel := min(labelNeed, max(8, availW/2))
 			maxDetail := max(0, availW-minLabel-2)
-			detailW := min(maxDetail, text.Width(it.Detail, 4))
+			detailW := min(maxDetail, text.Width(detail, 4))
 			if detailW >= 3 {
-				detailText := fitLabel(it.Detail, detailW)
+				detailText := fitLabel(detail, detailW)
 				actualDetailW := text.Width(detailText, 4)
 				detailX := innerX + innerW - 1 - actualDetailW
 				a.put(detailX, rowY, actualDetailW, detailText, style.Foreground(a.colors.muted))
@@ -1869,12 +1884,21 @@ func (a *App) drawCompletion() {
 		if idx == sel {
 			labelStyle = labelStyle.Bold(true)
 		}
+		if it.IsDeprecated() {
+			labelStyle = labelStyle.StrikeThrough(true)
+			if idx != sel {
+				labelStyle = labelStyle.Foreground(a.colors.muted)
+			}
+		}
 		var matches []int
 		if idx < len(c.Matches) {
 			matches = c.Matches[idx]
 		}
 		if len(matches) > 0 {
 			hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+			if it.IsDeprecated() {
+				hiStyle = hiStyle.StrikeThrough(true)
+			}
 			a.putMatchedLabel(labelX, rowY, labelW, it.Label, matches, labelStyle, hiStyle)
 		} else {
 			a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)

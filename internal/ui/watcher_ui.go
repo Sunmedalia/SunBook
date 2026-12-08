@@ -248,6 +248,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			}
 			if ct := watchOpToLSPChangeType(ev.Op); ct != 0 {
 				lspEvents = append(lspEvents, lsp.FileEvent{URI: a.lspURI(clean), Type: ct})
+				a.invalidateDirSymbols(a.pathDir(clean))
 			}
 		}
 	}

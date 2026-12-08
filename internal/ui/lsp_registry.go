@@ -268,6 +268,10 @@ func (a *App) stopLanguageServer(key string) {
 			if openedClient == c {
 				delete(a.opened, doc)
 				delete(a.diagnostics, a.lspURI(doc.Path))
+				a.cancelCompletionAcceptForDoc(doc)
+				if a.completionReq != nil && a.completionReq.Doc == doc {
+					a.cancelCompletion()
+				}
 				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 					a.dismissCompletion()
 				}

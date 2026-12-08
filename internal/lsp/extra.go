@@ -265,30 +265,79 @@ func ParseWorkspaceSymbols(raw json.RawMessage) ([]WorkspaceSymbol, error) {
 	return out, nil
 }
 
+func (c *Client) hasStaticCompletionProvider() bool {
+	if c == nil {
+		return false
+	}
+	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
+	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
+}
+
+func (c *Client) docLanguageIDLocked(path string) string {
+	if path == "" || c.docLangs == nil {
+		return ""
+	}
+	return c.docLangs[c.cleanPath(path)]
+}
+
+// SupportsCompletion reports whether completion is supported for path via
+// either static capabilities or a matching dynamic registration selector.
+func (c *Client) SupportsCompletion(path string) bool {
+	if c == nil {
+		return false
+	}
+	if c.hasStaticCompletionProvider() {
+		return true
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	langID := c.docLanguageIDLocked(path)
+	for _, dyn := range c.dynamicCompletion {
+		if path == "" || matchesDocumentSelector(dyn.DocumentSelector, c.root, path, langID) {
+			return true
+		}
+	}
+	return false
+}
+
 // CompletionTriggerCharacters returns the server-advertised trigger characters
-// for textDocument/completion.
+// for textDocument/completion, merging static capabilities and any dynamic
+// client/registerCapability registrations.
 func (c *Client) CompletionTriggerCharacters() []string {
+	return c.CompletionTriggerCharactersFor("")
+}
+
+// CompletionTriggerCharactersFor returns trigger characters applicable to path,
+// filtering dynamic registrations by their LSP 3.17 documentSelector.
+func (c *Client) CompletionTriggerCharactersFor(path string) []string {
 	if c == nil {
 		return nil
 	}
-	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
-	if len(raw) == 0 || raw[0] != '{' {
-		return nil
-	}
-	var opts struct {
-		TriggerCharacters []string `json:"triggerCharacters"`
-	}
-	if json.Unmarshal(raw, &opts) != nil {
-		return nil
-	}
-	seen := make(map[string]bool, len(opts.TriggerCharacters))
+	seen := make(map[string]bool)
 	var out []string
-	for _, ch := range opts.TriggerCharacters {
-		if ch != "" && !seen[ch] {
-			seen[ch] = true
-			out = append(out, ch)
+	addChars := func(chars []string) {
+		for _, ch := range chars {
+			if ch != "" && !seen[ch] {
+				seen[ch] = true
+				out = append(out, ch)
+			}
 		}
 	}
+	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
+	if len(raw) > 0 && raw[0] == '{' {
+		var opts completionProviderOptions
+		if json.Unmarshal(raw, &opts) == nil {
+			addChars(opts.TriggerCharacters)
+		}
+	}
+	c.handlerMu.RLock()
+	langID := c.docLanguageIDLocked(path)
+	for _, dyn := range c.sortedDynamicCompletionLocked() {
+		if path == "" || matchesDocumentSelector(dyn.DocumentSelector, c.root, path, langID) {
+			addChars(dyn.TriggerCharacters)
+		}
+	}
+	c.handlerMu.RUnlock()
 	return out
 }
 
@@ -320,28 +369,47 @@ func (c *Client) Completion(ctx context.Context, path string, pos Position, trig
 }
 
 // SupportsCompletionResolve reports whether the server advertised
-// completionProvider.resolveProvider = true.
+// completionProvider.resolveProvider = true statically or dynamically.
 func (c *Client) SupportsCompletionResolve() bool {
+	return c.SupportsCompletionResolveFor("")
+}
+
+// SupportsCompletionResolveFor reports whether completionItem/resolve is
+// supported for path via static capabilities or a matching dynamic registration.
+func (c *Client) SupportsCompletionResolveFor(path string) bool {
 	if c == nil {
 		return false
 	}
 	raw := bytes.TrimSpace(c.Capabilities["completionProvider"])
-	if len(raw) == 0 || raw[0] != '{' {
-		return false
+	if len(raw) > 0 && raw[0] == '{' {
+		var opts completionProviderOptions
+		if json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider {
+			return true
+		}
 	}
-	var opts struct {
-		ResolveProvider bool `json:"resolveProvider"`
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	langID := c.docLanguageIDLocked(path)
+	for _, dyn := range c.dynamicCompletion {
+		if dyn.ResolveProvider && (path == "" || matchesDocumentSelector(dyn.DocumentSelector, c.root, path, langID)) {
+			return true
+		}
 	}
-	return json.Unmarshal(raw, &opts) == nil && opts.ResolveProvider
+	return false
 }
 
 // ResolveCompletion issues a completionItem/resolve request for item, sending
-// the original lossless JSON payload when available so servers like
-// rust-analyzer and jdtls can compute deferred detail and additionalTextEdits.
+// the original lossless JSON payload when available (merged with any inherited
+// itemDefaults.data) so servers like rust-analyzer and jdtls can compute
+// deferred detail and additionalTextEdits.
 func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func(Completion, error)) {
 	var params any = item
 	if len(item.Raw) > 0 {
-		params = item.Raw
+		payload := item.Raw
+		if data := normalizeJSONRaw(item.Data); len(data) > 0 {
+			payload = mergeRawJSONField(payload, "data", data)
+		}
+		params = payload
 	}
 	c.Request(ctx, "completionItem/resolve", params, func(raw json.RawMessage, err error) {
 		if err != nil {
@@ -359,6 +427,13 @@ func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func
 			return
 		}
 		resolved.Raw = append(json.RawMessage(nil), trimmed...)
+		resolved.Data = normalizeJSONRaw(resolved.Data)
+		if len(resolved.RawDocumentation) > 0 {
+			resolved.Documentation = parseDocumentation(resolved.RawDocumentation)
+		}
+		if resolved.IsDeprecated() {
+			resolved.Deprecated = true
+		}
 		if resolved.Label == "" {
 			resolved.Label = item.Label
 		}
