@@ -2,31 +2,60 @@ package workspace
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"sunbook/internal/config"
 )
 
+func TestWorkspaceFormatHelperProcess(t *testing.T) {
+	mode := os.Getenv("SUNBOOK_WS_FMT_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "upper":
+		in, _ := io.ReadAll(os.Stdin)
+		_, _ = io.WriteString(os.Stdout, strings.ToUpper(string(in)))
+		os.Exit(0)
+	case "exit2":
+		in, _ := io.ReadAll(os.Stdin)
+		_, _ = io.WriteString(os.Stdout, strings.ToUpper(string(in)))
+		os.Exit(2)
+	case "literal":
+		// Echo the last CLI arg verbatim to prove no shell expansion occurs.
+		if len(os.Args) > 0 {
+			_, _ = io.WriteString(os.Stdout, os.Args[len(os.Args)-1])
+		}
+		os.Exit(0)
+	case "sleep":
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	}
+	os.Exit(1)
+}
+
 func TestLocalBackendFormatExternalSuccessAndCustomExitCode(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "fmt.sh")
-	body := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"--exit2\" ]; then tr 'a-z' 'A-Z'; exit 2; fi\n" +
-		"if [ \"$1\" = \"--literal\" ]; then printf '%s' \"$2\"; exit 0; fi\n" +
-		"tr 'a-z' 'A-Z'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	baseArgs := []string{"-test.run=^TestWorkspaceFormatHelperProcess$"}
 
 	b := NewLocalBackend()
 	res, err := b.FormatExternal(context.Background(), FormatRequest{
 		Root:       dir,
 		Filename:   filepath.Join(dir, "a.txt"),
 		Content:    "hello\n",
-		Command:    script,
+		Command:    exe,
+		Args:       baseArgs,
+		Env:        map[string]string{"SUNBOOK_WS_FMT_HELPER": "upper"},
 		TimeoutSec: 5,
 	})
 	if err != nil {
@@ -40,8 +69,9 @@ func TestLocalBackendFormatExternalSuccessAndCustomExitCode(t *testing.T) {
 	res2, err := b.FormatExternal(context.Background(), FormatRequest{
 		Root:      dir,
 		Content:   "abc",
-		Command:   script,
-		Args:      []string{"--exit2"},
+		Command:   exe,
+		Args:      baseArgs,
+		Env:       map[string]string{"SUNBOOK_WS_FMT_HELPER": "exit2"},
 		ExitCodes: []int{0, 2},
 	})
 	if err != nil || res2.Output != "ABC" || res2.ExitCode != 2 {
@@ -52,17 +82,23 @@ func TestLocalBackendFormatExternalSuccessAndCustomExitCode(t *testing.T) {
 	res3, err := b.FormatExternal(context.Background(), FormatRequest{
 		Root:    dir,
 		Content: "",
-		Command: script,
-		Args:    []string{"--literal", "$(id);echo_pwn"},
+		Command: exe,
+		Args:    append(append([]string(nil), baseArgs...), "--", "$(id);echo_pwn"),
+		Env:     map[string]string{"SUNBOOK_WS_FMT_HELPER": "literal"},
 	})
 	if err != nil || res3.Output != "$(id);echo_pwn" {
 		t.Fatalf("expected literal arg without shell expansion, got (%+v, %v)", res3, err)
 	}
 }
 
-func TestLocalBackendFormatExternalNotFoundTimeoutAndValidation(t *testing.T) {
+func TestLocalBackendFormatExternalNotFoundTimeoutCancelAndValidation(t *testing.T) {
 	b := NewLocalBackend()
 	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseArgs := []string{"-test.run=^TestWorkspaceFormatHelperProcess$"}
 
 	// Missing binary returns NotFound=true, err=nil.
 	res, err := b.FormatExternal(context.Background(), FormatRequest{
@@ -88,22 +124,43 @@ func TestLocalBackendFormatExternalNotFoundTimeoutAndValidation(t *testing.T) {
 	if _, err := b.FormatExternal(context.Background(), FormatRequest{
 		Root:    dir,
 		Content: oversize,
-		Command: "cat",
+		Command: exe,
+		Args:    baseArgs,
 	}); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("expected input size limit error, got %v", err)
 	}
 
 	// Timeout kills sleeping formatter cleanly.
-	sleeper := filepath.Join(dir, "sleep.sh")
-	if err := os.WriteFile(sleeper, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := b.FormatExternal(context.Background(), FormatRequest{
 		Root:       dir,
 		Content:    "x",
-		Command:    sleeper,
+		Command:    exe,
+		Args:       baseArgs,
+		Env:        map[string]string{"SUNBOOK_WS_FMT_HELPER": "sleep"},
 		TimeoutSec: 1,
 	}); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+
+	// Parent context cancellation terminates sleeping formatter promptly and returns context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err = b.FormatExternal(ctx, FormatRequest{
+		Root:       dir,
+		Content:    "x",
+		Command:    exe,
+		Args:       baseArgs,
+		Env:        map[string]string{"SUNBOOK_WS_FMT_HELPER": "sleep"},
+		TimeoutSec: 10,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on cancel, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("canceled formatter took too long to terminate: %v", elapsed)
 	}
 }

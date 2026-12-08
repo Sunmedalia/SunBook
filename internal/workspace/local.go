@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"sunbook/internal/config"
@@ -696,13 +695,8 @@ func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (F
 	if len(cmdEnv) > 0 {
 		cmd.Env = cmdEnv
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
+	procHandle := newFormatProcHandle()
+	configureFormatCmd(cmd, procHandle)
 	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Stdin = strings.NewReader(req.Content)
 
@@ -719,6 +713,8 @@ func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (F
 		}
 		return FormatResult{}, fmt.Errorf("%s: %w", req.Command, err)
 	}
+	procHandle.attach(cmd)
+	defer procHandle.close()
 
 	outBytes, readErr := io.ReadAll(io.LimitReader(stdoutPipe, config.MaxFormatterIOBytes+1))
 	overflow := len(outBytes) > config.MaxFormatterIOBytes
@@ -739,6 +735,8 @@ func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (F
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
 			exitCode = exitErr.ExitCode()
+		} else if errors.Is(ctx.Err(), context.Canceled) {
+			return FormatResult{}, context.Canceled
 		} else if tctx.Err() != nil {
 			return FormatResult{}, fmt.Errorf("%s: timed out after %ds", req.Command, timeoutSec)
 		} else {
@@ -752,7 +750,10 @@ func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (F
 	}
 	stderrStr := strings.TrimSpace(stderrBuf.buf.String())
 	if !slices.Contains(allowedCodes, exitCode) {
-		if tctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return FormatResult{Stderr: stderrStr, ExitCode: exitCode}, context.Canceled
+		}
+		if errors.Is(tctx.Err(), context.DeadlineExceeded) {
 			return FormatResult{Stderr: stderrStr, ExitCode: exitCode}, fmt.Errorf("%s: timed out after %ds", req.Command, timeoutSec)
 		}
 		if stderrStr != "" {
