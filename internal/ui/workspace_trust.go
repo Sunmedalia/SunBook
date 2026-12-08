@@ -194,7 +194,7 @@ const gitReadOnlyDisabledMessage = "Git is disabled in Read-Only mode · trust f
 func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
 	if ro {
-		a.replaceSeq++
+		a.search.bumpReplaceSeq()
 		a.stopAllLanguageServers()
 		a.cancelCompletion()
 		a.clearLSPFloats()
@@ -458,7 +458,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.stopAllLanguageServers()
 	a.bumpWorkspaceGeneration()
-	a.replaceSeq++
+	a.search.resetForWorkspaceSwitch()
 	a.lastPluginResult = nil
 	a.markdownPreview = nil
 	a.fileStates = nil
@@ -486,7 +486,6 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.invalidateEditorConfigCache()
 	a.syncWatchDirs()
 	a.updateWindowTitle()
-	a.clearWorkspaceSearch()
 	a.git = gitservice.Status{}
 	a.gitError = ""
 	a.gitSelected = 0

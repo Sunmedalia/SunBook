@@ -203,11 +203,11 @@ func (a *App) registerCommands() {
 		{"search.run", "Search: Run Workspace Search", "", a.startWorkspaceSearch},
 		{"search.clear", "Search: Clear Workspace Search", "", a.clearWorkspaceSearch},
 		{"search.stop", "Search: Stop Workspace Search", "", a.stopWorkspaceSearch},
-		{"search.case", "Search: Toggle Match Case", "", func() { a.searchOptions.Case = !a.searchOptions.Case; a.rerunSearchOptions() }},
-		{"search.word", "Search: Toggle Whole Word", "", func() { a.searchOptions.Word = !a.searchOptions.Word; a.rerunSearchOptions() }},
-		{"search.regex", "Search: Toggle Regular Expression", "", func() { a.searchOptions.Regex = !a.searchOptions.Regex; a.rerunSearchOptions() }},
+		{"search.case", "Search: Toggle Match Case", "", func() { a.search.options.Case = !a.search.options.Case; a.rerunSearchOptions() }},
+		{"search.word", "Search: Toggle Whole Word", "", func() { a.search.options.Word = !a.search.options.Word; a.rerunSearchOptions() }},
+		{"search.regex", "Search: Toggle Regular Expression", "", func() { a.search.options.Regex = !a.search.options.Regex; a.rerunSearchOptions() }},
 		{"search.paths", "Search: Include / Exclude Files", "", a.toggleSearchPaths},
-		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.searchError) }},
+		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.search.errMsg) }},
 		{"language.complete", "Language: Trigger Completion", "ctrl+space", func() { a.requestCompletion(true) }},
 		{"completion.settings", "Completion: Settings…", "", a.completionSettingsMenu},
 		{"completion.toggleAuto", "Completion: Toggle Auto-Trigger", "", a.toggleAutoTriggerCompletion},
@@ -1020,7 +1020,7 @@ func (a *App) moveLines(dir int) {
 }
 func (a *App) find(replace bool) {
 	d := a.view().Doc
-	initial := a.findQuery
+	initial := a.search.findQuery
 	sel := a.view().Selections[0]
 	if !sel.Empty() {
 		lo, hi := sel.Range()
@@ -1035,7 +1035,7 @@ func (a *App) find(replace bool) {
 		return
 	}
 	a.prompt("Find in File", initial, func(needle string) {
-		a.findQuery = needle
+		a.search.findQuery = needle
 		if needle == "" {
 			return
 		}
@@ -1072,7 +1072,7 @@ func (a *App) find(replace bool) {
 	})
 }
 func (a *App) findNext(needle string) bool {
-	a.findQuery = needle
+	a.search.findQuery = needle
 	found := a.selectFileMatch(needle, false, false) >= 0
 	if !found && needle != "" {
 		a.notify("No match")

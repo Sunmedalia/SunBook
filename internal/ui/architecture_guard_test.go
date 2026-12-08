@@ -101,8 +101,8 @@ func TestArchitectureGuardWorkspaceSwitchResetsDomains(t *testing.T) {
 	a.sessionTrusted = append(a.sessionTrusted, otherDir)
 
 	// Seed transient state across domains.
-	a.searchQuery = "needle"
-	a.searchResults = []searchHit{{Path: filepath.Join(a.root, "a.go"), Line: 1, Text: "needle"}}
+	a.search.query = "needle"
+	a.search.results = []searchHit{{Path: filepath.Join(a.root, "a.go"), Line: 1, Text: "needle"}}
 	a.gitError = "stale git error"
 	a.gitFilter = "mod"
 	a.treeQuery = "abc"
@@ -115,8 +115,8 @@ func TestArchitectureGuardWorkspaceSwitchResetsDomains(t *testing.T) {
 	if a.root != a.canonicalFolderPath(otherDir) {
 		t.Fatalf("root did not switch: got %q", a.root)
 	}
-	if a.searchQuery != "" || len(a.searchResults) != 0 {
-		t.Fatalf("search state not reset: query=%q len=%d", a.searchQuery, len(a.searchResults))
+	if a.search.query != "" || len(a.search.results) != 0 {
+		t.Fatalf("search state not reset: query=%q len=%d", a.search.query, len(a.search.results))
 	}
 	if a.gitFilter != "" || a.gitError != "" {
 		t.Fatalf("git state not reset: filter=%q err=%q", a.gitFilter, a.gitError)

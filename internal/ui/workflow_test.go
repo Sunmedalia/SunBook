@@ -531,7 +531,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	a.typeInput("// local ") // Make dirtyDoc dirty with unsaved edits.
 
 	// 1. Regex workspace replace with capture group; preview shows summary & keeps dirty safe by default.
-	a.searchOptions = searchOptions{Regex: true, Case: true}
+	a.search.options = searchOptions{Regex: true, Case: true}
 	a.setSearchQuery(`foo_(\w+)`)
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")
@@ -580,7 +580,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	}
 
 	// 2. Literal mode must NOT expand $1 and can update dirty buffer in-memory when explicitly chosen.
-	a.searchOptions = searchOptions{Regex: false, Case: true}
+	a.search.options = searchOptions{Regex: false, Case: true}
 	a.setSearchQuery("foo_disk")
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")
@@ -600,7 +600,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	}
 
 	// 3. External disk modification after preview is detected and skipped safely.
-	a.searchOptions = searchOptions{Regex: false, Case: true}
+	a.search.options = searchOptions{Regex: false, Case: true}
 	a.setSearchQuery("bar_three")
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")

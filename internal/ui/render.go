@@ -127,10 +127,10 @@ func (a *App) draw() {
 	a.paneActions = a.paneActions[:0]
 	a.scrollbars = a.scrollbars[:0]
 	a.treeFilterRect = rect{}
-	a.searchInputRect = rect{}
-	a.searchIncludeRect = rect{}
-	a.searchExcludeRect = rect{}
-	a.searchGroupHits = a.searchGroupHits[:0]
+	a.search.inputRect = rect{}
+	a.search.includeRect = rect{}
+	a.search.excludeRect = rect{}
+	a.search.groupHits = a.search.groupHits[:0]
 	a.gitMessageRect = rect{}
 	a.gitFilterRect = rect{}
 	a.pluginFilterRect = rect{}

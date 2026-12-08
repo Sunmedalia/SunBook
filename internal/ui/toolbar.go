@@ -66,9 +66,9 @@ func (a *App) buttonEnabled(id string) bool {
 	case "edit.redo":
 		return a.view().Doc.Buffer.CanRedo()
 	case "search.stop":
-		return a.searchRunning || !a.searchDue.IsZero()
+		return a.search.running || !a.search.due.IsZero()
 	case "search.run", "search.clear":
-		return a.searchQuery != ""
+		return a.search.query != ""
 	case "git.stage", "git.unstage", "git.selectedDiff", "git.open":
 		entry, ok := a.selectedGitEntry()
 		if !ok || a.gitBusy {

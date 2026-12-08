@@ -31,7 +31,7 @@ func (a *App) focusSidebar() {
 		a.focus = "remote"
 	case "Search":
 		a.focus = "searchInput"
-		a.searchCursor = len(a.searchQuery)
+		a.search.cursor = len(a.search.query)
 	case "Git":
 		a.focus = "git"
 	default:
@@ -198,15 +198,15 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 		if a.searchOptionsMouse(x, y, fresh) {
 			return
 		}
-		if fresh && a.searchInputRect.contains(x, y) {
+		if fresh && a.search.inputRect.contains(x, y) {
 			a.focus = "searchInput"
-			a.searchCursor = a.searchOffset + text.Offset(a.searchQuery[a.searchOffset:], x-a.searchInputRect.X, a.cfg.TabSize)
+			a.search.cursor = a.search.offset + text.Offset(a.search.query[a.search.offset:], x-a.search.inputRect.X, a.cfg.TabSize)
 			return
 		}
 		if wheel != 0 {
-			a.searchTop = max(0, min(a.searchTop+wheel, max(0, len(a.searchRows())-max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))))
+			a.search.top = max(0, min(a.search.top+wheel, max(0, len(a.searchRows())-max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))))
 		}
-		for _, h := range a.searchGroupHits {
+		for _, h := range a.search.groupHits {
 			if h.contains(x, y) {
 				a.hoverHint = h.Path + " · click to expand / collapse"
 				if fresh {
@@ -219,12 +219,12 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 			a.focus = "search"
 		}
 		for _, hit := range a.sideHits {
-			if hit.contains(x, y) && hit.Index < len(a.searchResults) {
+			if hit.contains(x, y) && hit.Index < len(a.search.results) {
 				if fresh {
 					a.openSearchClick(hit.Index)
 				}
-				if hit.Index < len(a.searchResults) {
-					h := a.searchResults[hit.Index]
+				if hit.Index < len(a.search.results) {
+					h := a.search.results[hit.Index]
 					label := a.fileHintLabel(h.Path)
 					if a.isActivePreviewDisplayPath(h.Path) && a.previewSearch.Valid && a.previewSearch.Line == h.Line && a.previewSearch.Column == h.Column {
 						a.hoverHint = label + " · Read-only preview · click again to edit"

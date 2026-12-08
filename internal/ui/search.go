@@ -16,60 +16,41 @@ type searchOptions = search.Options
 type searchHit = search.Hit
 
 func (a *App) workspaceSearch() { a.showSidebar("Search") }
-func (a *App) stopWorkspaceSearch() {
-	if a.searchCancel != nil {
-		a.searchCancel()
-		a.searchCancel = nil
-	}
-	a.searchSeq++
-	a.searchRunning = false
-	a.searchDue = zeroTime
-}
-func (a *App) clearWorkspaceSearch() {
-	a.stopWorkspaceSearch()
-	a.searchQuery = ""
-	a.searchCursor = 0
-	a.searchOffset = 0
-	a.searchResults = nil
-	a.searchSelected = 0
-	a.searchTop = 0
-	a.searchError = ""
-	a.searchTruncated = false
-	a.searchCollapsed = nil
-}
+func (a *App) stopWorkspaceSearch()  { a.search.stop() }
+func (a *App) clearWorkspaceSearch() { a.search.clear() }
 func (a *App) setSearchQuery(query string) {
 	a.stopWorkspaceSearch()
-	a.searchQuery = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(query)
-	a.searchCursor = len(a.searchQuery)
-	a.searchResults = nil
-	a.searchSelected = 0
-	a.searchTop = 0
-	a.searchError = ""
-	a.searchTruncated = false
-	a.searchCollapsed = nil
-	if a.searchQuery != "" {
-		a.searchDue = time.Now().Add(250 * time.Millisecond)
+	a.search.query = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(query)
+	a.search.cursor = len(a.search.query)
+	a.search.results = nil
+	a.search.selected = 0
+	a.search.top = 0
+	a.search.errMsg = ""
+	a.search.truncated = false
+	a.search.collapsed = nil
+	if a.search.query != "" {
+		a.search.due = time.Now().Add(250 * time.Millisecond)
 	}
 }
 func (a *App) insertSearchQuery(s string) {
-	p := a.searchCursor
-	tail := len(a.searchQuery) - p
-	a.setSearchQuery(a.searchQuery[:p] + s + a.searchQuery[p:])
-	a.searchCursor = text.Snap(a.searchQuery, len(a.searchQuery)-tail)
+	p := a.search.cursor
+	tail := len(a.search.query) - p
+	a.setSearchQuery(a.search.query[:p] + s + a.search.query[p:])
+	a.search.cursor = text.Snap(a.search.query, len(a.search.query)-tail)
 }
 func (a *App) startWorkspaceSearch() {
 	a.stopWorkspaceSearch()
-	if a.searchQuery == "" {
+	if a.search.query == "" {
 		return
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	a.searchCancel = cancel
-	a.searchRunning = true
-	a.searchTruncated = false
-	a.searchError = ""
-	seq := a.searchSeq
-	root, query := a.root, a.searchQuery
-	options := a.searchOptions
+	a.search.cancel = cancel
+	a.search.running = true
+	a.search.truncated = false
+	a.search.errMsg = ""
+	seq := a.search.seq
+	root, query := a.root, a.search.query
+	options := a.search.options
 	ws := a.workspace()
 	go func() {
 		defer cancel()
@@ -99,23 +80,23 @@ func (a *App) publishSearch(seq int, root string, results []searchHit, message s
 		return a.Column < b.Column
 	})
 	a.post(func() {
-		if seq != a.searchSeq || root != a.root {
+		if seq != a.search.seq || root != a.root {
 			return
 		}
 		var selected searchHit
-		had := a.searchSelected >= 0 && a.searchSelected < len(a.searchResults)
+		had := a.search.selected >= 0 && a.search.selected < len(a.search.results)
 		if had {
-			selected = a.searchResults[a.searchSelected]
+			selected = a.search.results[a.search.selected]
 		}
-		a.searchResults = snapshot
-		a.searchRunning = !done
-		a.searchTruncated = truncated
-		a.searchError = message
-		a.searchSelected = max(0, min(a.searchSelected, len(snapshot)-1))
+		a.search.results = snapshot
+		a.search.running = !done
+		a.search.truncated = truncated
+		a.search.errMsg = message
+		a.search.selected = max(0, min(a.search.selected, len(snapshot)-1))
 		if had {
 			for i, h := range snapshot {
 				if h.Path == selected.Path && h.Line == selected.Line && h.Column == selected.Column {
-					a.searchSelected = i
+					a.search.selected = i
 					break
 				}
 			}
@@ -136,27 +117,27 @@ func (a *App) searchInputKey(e *tcell.EventKey, name string) {
 		a.focus = "search"
 		a.moveSearchSelection(0)
 	case "left":
-		a.searchCursor = text.Prev(a.searchQuery, a.searchCursor)
+		a.search.cursor = text.Prev(a.search.query, a.search.cursor)
 	case "right":
-		a.searchCursor = text.Next(a.searchQuery, a.searchCursor)
+		a.search.cursor = text.Next(a.search.query, a.search.cursor)
 	case "home", "ctrl+a":
-		a.searchCursor = 0
+		a.search.cursor = 0
 	case "end", "ctrl+e":
-		a.searchCursor = len(a.searchQuery)
+		a.search.cursor = len(a.search.query)
 	case "ctrl+u":
 		a.clearWorkspaceSearch()
 	case "ctrl+v":
 		a.readClipboard()
 	case "backspace", "backspace2":
-		p := text.Prev(a.searchQuery, a.searchCursor)
-		head := a.searchCursor
-		a.setSearchQuery(a.searchQuery[:p] + a.searchQuery[head:])
-		a.searchCursor = p
+		p := text.Prev(a.search.query, a.search.cursor)
+		head := a.search.cursor
+		a.setSearchQuery(a.search.query[:p] + a.search.query[head:])
+		a.search.cursor = p
 	case "delete":
-		head := a.searchCursor
-		p := text.Next(a.searchQuery, head)
-		a.setSearchQuery(a.searchQuery[:head] + a.searchQuery[p:])
-		a.searchCursor = head
+		head := a.search.cursor
+		p := text.Next(a.search.query, head)
+		a.setSearchQuery(a.search.query[:head] + a.search.query[p:])
+		a.search.cursor = head
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
 			a.insertSearchQuery(e.Str())
@@ -176,14 +157,14 @@ func (a *App) searchResultsKey(e *tcell.EventKey, name string) {
 	case "enter":
 		a.openSearchResult()
 	case "home":
-		a.searchSelected = 0
+		a.search.selected = 0
 		a.moveSearchSelection(0)
 	case "end":
-		a.searchSelected = len(a.searchResults) - 1
+		a.search.selected = len(a.search.results) - 1
 		a.moveSearchSelection(0)
 	case "tab", "ctrl+f":
 		a.focus = "searchInput"
-		a.searchCursor = len(a.searchQuery)
+		a.search.cursor = len(a.search.query)
 	case "escape":
 		a.focus = "editor"
 	default:

@@ -589,9 +589,9 @@ func TestReadOnlyBlocksWorkspaceReplaceCleansLSPAndAvoidsDirtyDeadlock(t *testin
 	a.diagnostics[lsp.URI(file1)] = lsp.Diagnostics{URI: lsp.URI(file1), Diagnostics: []lsp.Diagnostic{{Message: "err"}}}
 	a.hoverFloat = &hoverFloatState{Markdown: "hover"}
 	a.sigFloat = &signatureFloatState{Help: &lsp.SignatureHelp{}}
-	prevSeq := a.replaceSeq
+	prevSeq := a.search.replaceSeq
 	a.setReadOnly(true)
-	if a.replaceSeq == prevSeq {
+	if a.search.replaceSeq == prevSeq {
 		t.Fatal("setReadOnly(true) did not invalidate replaceSeq")
 	}
 	if len(a.diagnostics) != 0 || a.hoverFloat != nil || a.sigFloat != nil {

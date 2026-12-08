@@ -197,11 +197,11 @@ func (a *App) openExplorerFile(raw string) error {
 // opens or reuses a read-only preview at that match; clicking that same active
 // preview match again promotes the page into an editable permanent tab.
 func (a *App) openSearchClick(index int) {
-	if index < 0 || index >= len(a.searchResults) {
+	if index < 0 || index >= len(a.search.results) {
 		return
 	}
-	a.searchSelected = index
-	h := a.searchResults[index]
+	a.search.selected = index
+	h := a.search.results[index]
 	resolved := a.resolveOpenDocPath(h.Path)
 	key := previewSearchHit{Path: resolved, Line: h.Line, Column: h.Column, Valid: true}
 	if a.isActivePreviewDocPath(resolved) && a.previewSearch == key {

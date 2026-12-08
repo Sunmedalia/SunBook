@@ -72,7 +72,7 @@ func (a *App) workspaceReplace() {
 	if a.requireWritable() {
 		return
 	}
-	query := a.searchQuery
+	query := a.search.query
 	if query != "" {
 		a.promptWorkspaceReplace(query)
 		return
@@ -85,7 +85,7 @@ func (a *App) workspaceReplace() {
 			initial = sel
 		}
 	}
-	optsLabel := formatSearchOptionsSummary(a.searchOptions)
+	optsLabel := formatSearchOptionsSummary(a.search.options)
 	m := &modal{
 		Title:        "Replace in Workspace: Search",
 		Input:        initial,
@@ -99,7 +99,7 @@ func (a *App) workspaceReplace() {
 			m.Hint = "Enter a search query, or Esc to cancel"
 			return
 		}
-		if _, err := searchPattern(m.Input, a.searchOptions); err != nil {
+		if _, err := searchPattern(m.Input, a.search.options); err != nil {
 			m.Hint = err.Error()
 			return
 		}
@@ -116,11 +116,11 @@ func (a *App) promptWorkspaceReplace(query string) {
 		a.notify("Enter a search query first")
 		return
 	}
-	if _, err := searchPattern(query, a.searchOptions); err != nil {
+	if _, err := searchPattern(query, a.search.options); err != nil {
 		a.notify("Replace: " + err.Error())
 		return
 	}
-	optsLabel := formatSearchOptionsSummary(a.searchOptions)
+	optsLabel := formatSearchOptionsSummary(a.search.options)
 	m := &modal{
 		Title:        fmt.Sprintf("Replace %q in Workspace", query),
 		Placeholder:  "Replacement (" + optsLabel + "; empty deletes)",
@@ -131,7 +131,7 @@ func (a *App) promptWorkspaceReplace(query string) {
 	m.Accept = func(bool) {
 		replacement := m.Input
 		a.modal = nil
-		a.startWorkspaceReplacePreview(query, replacement, a.searchOptions)
+		a.startWorkspaceReplacePreview(query, replacement, a.search.options)
 	}
 	a.setModal(m)
 }
@@ -141,8 +141,8 @@ func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searc
 		a.notify("Replace: " + err.Error())
 		return
 	}
-	a.replaceSeq++
-	seq := a.replaceSeq
+	a.search.replaceSeq++
+	seq := a.search.replaceSeq
 	root := a.root
 	ws := a.workspace()
 	openSnaps := make(map[string]openReplaceSnapshot, len(a.docs))
@@ -194,7 +194,7 @@ func (a *App) startWorkspaceReplacePreview(query, replacement string, opts searc
 			}
 		}
 		a.post(func() {
-			if seq != a.replaceSeq || root != a.root || a.readOnly {
+			if seq != a.search.replaceSeq || root != a.root || a.readOnly {
 				return
 			}
 			if err != nil {
@@ -412,7 +412,7 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 	}
 
 	a.refreshGit()
-	if a.searchQuery != "" {
+	if a.search.query != "" {
 		a.startWorkspaceSearch()
 	}
 	a.invalidate()

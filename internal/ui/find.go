@@ -61,12 +61,12 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 }
 
 func (a *App) repeatFind(previous bool) {
-	if a.findQuery == "" {
+	if a.search.findQuery == "" {
 		a.find(false)
 		return
 	}
 	a.focus = "editor"
-	if a.selectFileMatch(a.findQuery, previous, false) < 0 {
+	if a.selectFileMatch(a.search.findQuery, previous, false) < 0 {
 		a.notify("No match")
 	}
 }
@@ -75,7 +75,7 @@ func (a *App) showFind(initial string) {
 	original := append([]text.Selection(nil), a.view().Selections...)
 	m := &modal{Title: "Find in File", Input: initial, InputEnabled: true, Compact: true, Placeholder: "Find text in this file…"}
 	update := func(previous, typing bool) {
-		a.findQuery = m.Input
+		a.search.findQuery = m.Input
 		if typing {
 			a.view().Selections = append([]text.Selection(nil), original...)
 		}

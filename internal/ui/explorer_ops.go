@@ -206,7 +206,7 @@ func (a *App) renameExplorerSelected() {
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		a.notify("Renamed to " + a.directoryLabel(dst))
@@ -347,7 +347,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		if copyMode {
@@ -448,7 +448,7 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 				a.treePath = ""
 				a.scanTree()
 				a.refreshGit()
-				if a.searchQuery != "" {
+				if a.search.query != "" {
 					a.startWorkspaceSearch()
 				}
 				if a.sidebar && a.sidebarView == "Explorer" {
