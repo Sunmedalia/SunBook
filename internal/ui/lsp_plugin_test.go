@@ -252,7 +252,7 @@ func TestLSPPluginDynamicLifecycleSnippetAndCompletionResolve(t *testing.T) {
 
 	rsKey := pluginLSPServerKey("lsp-rust", "rust")
 	waitUIUntil(t, app, 3*time.Second, func() bool {
-		return app.clients[rsKey] != nil && app.opened[app.view().Doc] == app.clients[rsKey]
+		return app.clients[rsKey] != nil && app.docHasLSPClient(app.view().Doc, app.clients[rsKey])
 	})
 	if mockWS.startCount() != 1 || mockWS.lastStarted().InitTimeoutSec != 30 {
 		t.Fatalf("unexpected LSP start config: count=%d srv=%+v", mockWS.startCount(), mockWS.lastStarted())
@@ -306,7 +306,7 @@ func TestLSPPluginDynamicLifecycleSnippetAndCompletionResolve(t *testing.T) {
 		t.Fatalf("savePluginSetting failed: %v", err)
 	}
 	waitUIUntil(t, app, 3*time.Second, func() bool {
-		return mockWS.startCount() == 2 && app.clients[rsKey] != nil && app.opened[doc] == app.clients[rsKey]
+		return mockWS.startCount() == 2 && app.clients[rsKey] != nil && app.docHasLSPClient(doc, app.clients[rsKey])
 	})
 	if len(mockWS.lastStarted().Args) != 2 || mockWS.lastStarted().Args[0] != "--log-file" {
 		t.Fatalf("expected updated args on hot restart, got %#v", mockWS.lastStarted().Args)
@@ -315,7 +315,7 @@ func TestLSPPluginDynamicLifecycleSnippetAndCompletionResolve(t *testing.T) {
 	// Disabling the plugin shuts down the LSP client and detaches the document.
 	app.pluginStatuses[0].State = plugin.Disabled
 	app.syncPluginLanguageServers()
-	if app.clients[rsKey] != nil || app.opened[doc] != nil {
+	if app.clients[rsKey] != nil || len(app.docLSPBindings(doc)) != 0 {
 		t.Fatalf("expected LSP client closed and detached after disable")
 	}
 
@@ -650,7 +650,7 @@ func TestLSPPluginDisableCancelsInFlightInitAndReconfigureSerializes(t *testing.
 	}
 	rsKey := pluginLSPServerKey("lsp-rust", "rust")
 	waitUIUntil(t, app, 2*time.Second, func() bool {
-		return app.clients[rsKey] != nil && app.opened[app.view().Doc] == app.clients[rsKey]
+		return app.clients[rsKey] != nil && app.docHasLSPClient(app.view().Doc, app.clients[rsKey])
 	})
 
 	// 3. Reconfiguring while #3 is running must wait for #3's Close() before starting #4.
@@ -672,7 +672,7 @@ func TestLSPPluginDisableCancelsInFlightInitAndReconfigureSerializes(t *testing.
 		t.Fatal("timed out waiting for replacement StartLSP #4 after #3 closed")
 	}
 	waitUIUntil(t, app, 2*time.Second, func() bool {
-		return app.clients[rsKey] != nil && app.opened[app.view().Doc] == app.clients[rsKey]
+		return app.clients[rsKey] != nil && app.docHasLSPClient(app.view().Doc, app.clients[rsKey])
 	})
 
 	backend.mu.Lock()
@@ -743,7 +743,7 @@ func TestLSPPluginRemoteSSHRelativeCommandRecoversAfterSettingFix(t *testing.T) 
 		t.Fatalf("savePluginSetting(command) failed: %v", err)
 	}
 	waitUIUntil(t, app, 3*time.Second, func() bool {
-		return app.clients[key] != nil && app.opened[app.view().Doc] == app.clients[key] && app.serverErrors[key] == ""
+		return app.clients[key] != nil && app.docHasLSPClient(app.view().Doc, app.clients[key]) && app.serverErrors[key] == ""
 	})
 	if mockWS.startCount() != 1 || mockWS.lastStarted().Command != "rust-analyzer" {
 		t.Fatalf("expected remote rust-analyzer started after fix, count=%d srv=%+v", mockWS.startCount(), mockWS.lastStarted())
@@ -807,7 +807,7 @@ func TestCompletionAsyncResolvePreservesMovedCursorAndViewChanges(t *testing.T) 
 
 	rsKey := pluginLSPServerKey("lsp-rust", "rust")
 	waitUIUntil(t, app, 3*time.Second, func() bool {
-		return app.clients[rsKey] != nil && app.opened[app.view().Doc] == app.clients[rsKey]
+		return app.clients[rsKey] != nil && app.docHasLSPClient(app.view().Doc, app.clients[rsKey])
 	})
 
 	doc := app.view().Doc

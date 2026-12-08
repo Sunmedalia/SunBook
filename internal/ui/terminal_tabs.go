@@ -836,9 +836,13 @@ func (a *App) reapTerminalAsync(s *terminal.Session) {
 		return
 	}
 	done := s.CloseAsync()
-	a.closingTerminals.Add(1)
+	if a.closingTerminals == nil {
+		a.closingTerminals = &sync.WaitGroup{}
+	}
+	wg := a.closingTerminals
+	wg.Add(1)
 	go func() {
-		defer a.closingTerminals.Done()
+		defer wg.Done()
 		<-done
 	}()
 }
@@ -964,7 +968,9 @@ func (a *App) closeTerminals() {
 		}(s)
 	}
 	wg.Wait()
-	a.closingTerminals.Wait()
+	if a.closingTerminals != nil {
+		a.closingTerminals.Wait()
+	}
 }
 
 func (a *App) chooseTerminal() {
@@ -988,8 +994,8 @@ func (a *App) chooseTerminal() {
 		}
 	}
 	a.panelVisible, a.panel, a.focus = true, "Terminal", "terminal"
-	a.scrollDrag, a.tabDrag, a.completion = nil, nil, nil
-	a.completionDue = zeroTime
+	a.scrollDrag, a.tabDrag = nil, nil
+	a.dismissCompletion()
 	a.terminalMenu = &terminalMenu{Selected: selected}
 	a.refreshTerminalMetadata()
 	a.syncTerminalFocus()

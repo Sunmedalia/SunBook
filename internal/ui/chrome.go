@@ -98,7 +98,7 @@ func (a *App) drawPaneTabs(p *pane) {
 			}
 			a.fill(hit.rect, st)
 			a.put(hit.X+1, hit.Y, hit.W-2, hit.Label, st)
-			a.paneActions = append(a.paneActions, hit)
+			a.registerPaneAction(hit)
 		}
 		if len(placed) > 0 {
 			tabLimit = rx - 1
@@ -229,11 +229,7 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 			a.put(x+tw-2, bar.Y, 1, "×", style.Foreground(a.colors.muted))
 		}
 		hitRect := rect{x, bar.Y, tw, 1}
-		a.paneTabHits = append(a.paneTabHits, paneTabHit{rect: hitRect, PaneID: paneID, Doc: d})
-		a.tabs = append(a.tabs, struct {
-			rect
-			Doc *editor.Document
-		}{hitRect, d})
+		a.registerPaneTab(paneTabHit{rect: hitRect, PaneID: paneID, Doc: d})
 		x += tw
 	}
 	if overflowRight && endX > bar.X {
@@ -423,7 +419,7 @@ func (a *App) drawStatus(width, y int) {
 		rw := text.Width(remoteLabel, 4)
 		if rw > 0 && leftX+rw < rightX-1 {
 			a.put(leftX, y, rw, remoteLabel, remoteStyle)
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, rw, 1}, Command: "remote.menu", Hint: remoteHint})
+			a.registerButton(button{rect: rect{leftX, y, rw, 1}, Command: "remote.menu", Hint: remoteHint})
 			leftX += rw + 1
 		} else {
 			leftX = 1
@@ -434,7 +430,7 @@ func (a *App) drawStatus(width, y int) {
 		roW := text.Width(roLabel, 4)
 		if leftX+roW < rightX-1 {
 			a.put(leftX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
+			a.registerButton(button{rect: rect{leftX, y, roW, 1}, Command: "workspace.trust", Hint: "Read-Only workspace · click to trust and enable editing"})
 			leftX += roW + 2
 		}
 	} else if !a.comparing() && a.isActivePreview() {
@@ -442,7 +438,7 @@ func (a *App) drawStatus(width, y int) {
 		roW := text.Width(roLabel, 4)
 		if leftX+roW < rightX-1 {
 			a.put(leftX, y, roW, roLabel, style.Foreground(a.colors.warning).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, roW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
+			a.registerButton(button{rect: rect{leftX, y, roW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
 			leftX += roW + 2
 		}
 	}
@@ -455,7 +451,7 @@ func (a *App) drawStatus(width, y int) {
 				cmStyle = style.Foreground(a.accent.GetForeground()).Reverse(true).Bold(true)
 			}
 			a.put(leftX, y, cmW, cmLabel, cmStyle)
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, cmW, 1}, Command: "view.copyMode", Hint: "Copy Mode active · Drag inside content boxes to select & copy · click or " + a.copyModeToggleHint() + " / Esc to exit"})
+			a.registerButton(button{rect: rect{leftX, y, cmW, 1}, Command: "view.copyMode", Hint: "Copy Mode active · Drag inside content boxes to select & copy · click or " + a.copyModeToggleHint() + " / Esc to exit"})
 			leftX += cmW + 1
 		}
 		shLabel := " SHEET "
@@ -463,7 +459,7 @@ func (a *App) drawStatus(width, y int) {
 		if leftX+shW < rightX-1 {
 			shStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
 			a.put(leftX, y, shW, shLabel, shStyle)
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, shW, 1}, Command: "view.copySheet", Hint: "Open Native Copy Sheet for clean browser drag-select (" + a.copySheetToggleHint() + " or n)"})
+			a.registerButton(button{rect: rect{leftX, y, shW, 1}, Command: "view.copySheet", Hint: "Open Native Copy Sheet for clean browser drag-select (" + a.copySheetToggleHint() + " or n)"})
 			leftX += shW + 1
 		}
 	}
@@ -472,7 +468,7 @@ func (a *App) drawStatus(width, y int) {
 		zW := text.Width(zLabel, 4)
 		if leftX+zW < rightX-1 {
 			a.put(leftX, y, zW, zLabel, style.Foreground(a.accent.GetForeground()).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, zW, 1}, Command: "view.paneMaximize", Hint: "Pane maximized · click or Ctrl+K M to restore split layout"})
+			a.registerButton(button{rect: rect{leftX, y, zW, 1}, Command: "view.paneMaximize", Hint: "Pane maximized · click or Ctrl+K M to restore split layout"})
 			leftX += zW + 2
 		}
 	} else if a.collapsedPaneCount > 0 {
@@ -484,7 +480,7 @@ func (a *App) drawStatus(width, y int) {
 		pW := text.Width(pLabel, 4)
 		if leftX+pW < rightX-1 {
 			a.put(leftX, y, pW, pLabel, style.Foreground(a.accent.GetForeground()).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{leftX, y, pW, 1}, Command: "view.other", Hint: "Some panes collapsed on narrow screen · click or Ctrl+K Ctrl+O to switch pane"})
+			a.registerButton(button{rect: rect{leftX, y, pW, 1}, Command: "view.other", Hint: "Some panes collapsed on narrow screen · click or Ctrl+K Ctrl+O to switch pane"})
 			leftX += pW + 2
 		}
 	}
@@ -498,7 +494,7 @@ func (a *App) drawStatus(width, y int) {
 	a.put(rightX, y, width-rightX-1, right, style)
 	if a.git.Root != "" && leftAvail > 6 {
 		branchWidth := min(text.Width(branchPrefix+branch, 4), leftAvail)
-		a.buttons = append(a.buttons, button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
+		a.registerButton(button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
 	}
 	badgeX := leftX + text.Width(leftShown, 4) + 2
 	if errCount, warnCount := a.diagnosticCounts(); errCount > 0 || warnCount > 0 {
@@ -529,7 +525,7 @@ func (a *App) drawStatus(width, y int) {
 			if warnW > 0 {
 				a.put(dx, y, warnW, warnPart, style.Foreground(a.colors.warning))
 			}
-			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, diagW, 1}, Command: "view.problems", Hint: "Diagnostics; click to open Problems"})
+			a.registerButton(button{rect: rect{badgeX, y, diagW, 1}, Command: "view.problems", Hint: "Diagnostics; click to open Problems"})
 			badgeX += diagW + 2
 		}
 	}
@@ -543,7 +539,7 @@ func (a *App) drawStatus(width, y int) {
 			badgeStyle = badgeStyle.Foreground(a.colors.success)
 		}
 		a.put(badgeX, y, badgeW, badge, badgeStyle)
-		a.buttons = append(a.buttons, button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
+		a.registerButton(button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
 	}
 	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)

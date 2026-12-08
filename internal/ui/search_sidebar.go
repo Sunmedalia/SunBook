@@ -17,25 +17,25 @@ type searchGroupHit struct {
 
 func (a *App) searchBodyStart() int {
 	y := a.sideRect.Y + 5
-	if a.searchPathsVisible && a.sideRect.H >= 12 {
+	if a.search.pathsVisible && a.sideRect.H >= 12 {
 		y += 2
 	}
 	return y
 }
 func (a *App) searchRows() []sidebarRow {
 	counts := map[string]int{}
-	for _, h := range a.searchResults {
+	for _, h := range a.search.results {
 		counts[h.Path]++
 	}
 	var rows []sidebarRow
 	last := ""
-	for i, h := range a.searchResults {
+	for i, h := range a.search.results {
 		if h.Path != last {
 			rel, _ := a.pathRel(a.root, h.Path)
 			rows = append(rows, sidebarRow{Label: a.pathToSlash(rel), Group: h.Path, Heading: true, Index: counts[h.Path]})
 			last = h.Path
 		}
-		if !a.searchCollapsed[h.Path] {
+		if !a.search.collapsed[h.Path] {
 			rows = append(rows, sidebarRow{Index: i})
 		}
 	}
@@ -44,16 +44,16 @@ func (a *App) searchRows() []sidebarRow {
 func (a *App) drawSearchSidebar() {
 	r := a.sideRect
 	a.drawSidebarHeader("SEARCH", 4)
-	if a.searchError != "" {
+	if a.search.errMsg != "" {
 		a.drawButton(r.X+r.W-4, r.Y, a.actionLabel("search.error", "Error", true), "search.error", "Show search error", false)
 	}
-	a.searchInputRect = rect{r.X + 1, r.Y + 1, r.W - 2, 1}
-	a.searchOffset = a.drawSidebarInput(a.searchInputRect, a.searchQuery, a.searchCursor, "Search workspace…", "searchInput")
+	a.search.inputRect = rect{r.X + 1, r.Y + 1, r.W - 2, 1}
+	a.search.offset = a.drawSidebarInput(a.search.inputRect, a.search.query, a.search.cursor, "Search workspace…", "searchInput")
 	x := r.X + 1
 	for _, b := range []struct {
 		label, id, hint string
 		active          bool
-	}{{"Aa", "search.case", "Match case; off uses smart case", a.searchOptions.Case}, {"W", "search.word", "Match whole words", a.searchOptions.Word}, {".*", "search.regex", "Use regular expressions", a.searchOptions.Regex}, {"...", "search.paths", "Include / exclude file globs", a.searchPathsVisible}} {
+	}{{"Aa", "search.case", "Match case; off uses smart case", a.search.options.Case}, {"W", "search.word", "Match whole words", a.search.options.Word}, {".*", "search.regex", "Use regular expressions", a.search.options.Regex}, {"...", "search.paths", "Include / exclude file globs", a.search.pathsVisible}} {
 		if x+len(b.label)+2 > r.X+r.W {
 			continue
 		}
@@ -68,51 +68,51 @@ func (a *App) drawSearchSidebar() {
 		x += a.drawButton(x, r.Y+3, label, b.id, b.label+" workspace search", false) + 1
 	}
 	statusY := r.Y + 4
-	if a.searchPathsVisible && r.H >= 12 {
-		a.searchIncludeRect = rect{r.X + 2, statusY, r.W - 3, 1}
-		a.searchExcludeRect = rect{r.X + 2, statusY + 1, r.W - 3, 1}
+	if a.search.pathsVisible && r.H >= 12 {
+		a.search.includeRect = rect{r.X + 2, statusY, r.W - 3, 1}
+		a.search.excludeRect = rect{r.X + 2, statusY + 1, r.W - 3, 1}
 		a.put(r.X, statusY, 2, "+ ", a.chrome.Foreground(a.colors.folder))
 		a.put(r.X, statusY+1, 2, "− ", a.chrome.Foreground(a.colors.muted))
-		a.searchIncludeOffset = a.drawSidebarInput(a.searchIncludeRect, a.searchOptions.Include, a.searchIncludeCursor, "Include: src/**, *.go", "searchInclude")
-		a.searchExcludeOffset = a.drawSidebarInput(a.searchExcludeRect, a.searchOptions.Exclude, a.searchExcludeCursor, "Exclude: vendor/**", "searchExclude")
+		a.search.includeOffset = a.drawSidebarInput(a.search.includeRect, a.search.options.Include, a.search.includeCursor, "Include: src/**, *.go", "searchInclude")
+		a.search.excludeOffset = a.drawSidebarInput(a.search.excludeRect, a.search.options.Exclude, a.search.excludeCursor, "Exclude: vendor/**", "searchExclude")
 		statusY += 2
 	}
 	files := map[string]bool{}
-	for _, h := range a.searchResults {
+	for _, h := range a.search.results {
 		files[h.Path] = true
 	}
-	label := fmt.Sprintf("%d results · %d files", len(a.searchResults), len(files))
-	if a.searchTruncated {
-		label = fmt.Sprintf("%d results · limit reached", len(a.searchResults))
+	label := fmt.Sprintf("%d results · %d files", len(a.search.results), len(files))
+	if a.search.truncated {
+		label = fmt.Sprintf("%d results · limit reached", len(a.search.results))
 	}
-	if a.searchQuery == "" {
+	if a.search.query == "" {
 		label = "Type to search"
-	} else if a.searchError != "" {
+	} else if a.search.errMsg != "" {
 		label = "Search failed · click !"
-	} else if a.searchRunning || !a.searchDue.IsZero() {
-		if len(a.searchResults) == 0 {
+	} else if a.search.running || !a.search.due.IsZero() {
+		if len(a.search.results) == 0 {
 			label = "Searching…"
 		} else {
 			label += " …"
 		}
-	} else if len(a.searchResults) == 0 {
+	} else if len(a.search.results) == 0 {
 		label = "No matches"
 	}
 	summaryStyle := a.sidebarBand(statusY).Foreground(a.colors.muted)
 	a.put(r.X+1, statusY, r.W-2, fitLabel(label, r.W-2), summaryStyle)
-	if len(a.searchResults) == 0 && a.searchQuery == "" && r.Y+r.H-a.searchBodyStart() >= 3 {
+	if len(a.search.results) == 0 && a.search.query == "" && r.Y+r.H-a.searchBodyStart() >= 3 {
 		a.put(r.X+2, a.searchBodyStart()+1, r.W-4, "Search your workspace", a.chrome.Foreground(a.colors.muted))
 		a.put(r.X+2, a.searchBodyStart()+2, r.W-4, "Use ... for file filters", a.chrome.Foreground(a.colors.disabled))
 	}
 	rows := a.searchRows()
 	if len(rows) > 0 {
-		a.searchTop = max(0, min(a.searchTop, len(rows)-max(1, r.Y+r.H-a.searchBodyStart())))
+		a.search.top = max(0, min(a.search.top, len(rows)-max(1, r.Y+r.H-a.searchBodyStart())))
 	}
-	for y, i := a.searchBodyStart(), a.searchTop; y < r.Y+r.H && i < len(rows); y, i = y+1, i+1 {
+	for y, i := a.searchBodyStart(), a.search.top; y < r.Y+r.H && i < len(rows); y, i = y+1, i+1 {
 		row := rows[i]
 		if row.Heading {
 			prefix := "▾ "
-			if a.searchCollapsed[row.Group] {
+			if a.search.collapsed[row.Group] {
 				prefix = "▸ "
 			}
 			name := a.pathBase(row.Group)
@@ -121,12 +121,12 @@ func (a *App) drawSearchSidebar() {
 			a.put(r.X+1, y, 2, prefix, style)
 			n := a.drawFileIcon(r.X+3, y, r.W-4, row.Group, false, false, style)
 			a.put(r.X+3+n, y, countX-r.X-4-n, fitLabel(name, countX-r.X-4-n), style)
-			a.searchGroupHits = append(a.searchGroupHits, searchGroupHit{rect{r.X, y, r.W, 1}, row.Group})
+			a.registerSearchGroup(searchGroupHit{rect{r.X, y, r.W, 1}, row.Group})
 			continue
 		}
-		hit := a.searchResults[row.Index]
+		hit := a.search.results[row.Index]
 		style := a.chrome
-		if row.Index == a.searchSelected {
+		if row.Index == a.search.selected {
 			style = a.drawFileSelection(rect{r.X, y, r.W, 1}, a.focus == "search")
 		}
 		line := strings.TrimRight(hit.Text, "\r\n")
@@ -134,9 +134,9 @@ func (a *App) drawSearchSidebar() {
 		pw := min(text.Width(prefix, 4), max(1, (r.W-2)/2))
 		a.put(r.X+1, y, pw, prefix, style.Foreground(a.colors.muted))
 		a.drawSearchSnippet(r.X+1+pw, y, r.W-2-pw, hit, style)
-		a.sideHits = append(a.sideHits, sideHit{rect{r.X, y, r.W, 1}, row.Index})
+		a.registerSidebarRow(sideHit{rect{r.X, y, r.W, 1}, row.Index})
 	}
-	a.drawContentScrollbar(rect{r.X, a.searchBodyStart(), r.W, max(0, r.Y+r.H-a.searchBodyStart())}, &a.searchTop, len(rows), "search", 0)
+	a.drawContentScrollbar(rect{r.X, a.searchBodyStart(), r.W, max(0, r.Y+r.H-a.searchBodyStart())}, &a.search.top, len(rows), "search", 0)
 }
 func (a *App) drawSearchSnippet(x, y, width int, h searchHit, style tcell.Style) {
 	if width <= 0 {
@@ -174,27 +174,27 @@ func (a *App) drawSearchSnippet(x, y, width int, h searchHit, style tcell.Style)
 	}
 }
 func (a *App) moveSearchSelection(delta int) {
-	a.searchSelected = max(0, min(a.searchSelected+delta, len(a.searchResults)-1))
-	if len(a.searchResults) > 0 {
-		delete(a.searchCollapsed, a.searchResults[a.searchSelected].Path)
+	a.search.selected = max(0, min(a.search.selected+delta, len(a.search.results)-1))
+	if len(a.search.results) > 0 {
+		delete(a.search.collapsed, a.search.results[a.search.selected].Path)
 	}
-	revealList(&a.searchTop, a.searchRows(), a.searchSelected, max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))
+	revealList(&a.search.top, a.searchRows(), a.search.selected, max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))
 }
 func (a *App) openSearchResult() {
 	a.openSearchResultMode(false)
 }
 func (a *App) openSearchResultMode(preview bool) {
-	if a.searchSelected < 0 || a.searchSelected >= len(a.searchResults) {
+	if a.search.selected < 0 || a.search.selected >= len(a.search.results) {
 		return
 	}
-	h := a.searchResults[a.searchSelected]
+	h := a.search.results[a.search.selected]
 	a.openSearchResultResolved(a.resolveOpenDocPath(h.Path), preview)
 }
 func (a *App) openSearchResultResolved(resolved string, preview bool) {
-	if a.searchSelected < 0 || a.searchSelected >= len(a.searchResults) {
+	if a.search.selected < 0 || a.search.selected >= len(a.search.results) {
 		return
 	}
-	h := a.searchResults[a.searchSelected]
+	h := a.search.results[a.search.selected]
 	if err := a.openResolvedFile(resolved, preview); err != nil {
 		a.showError(err)
 		return
@@ -212,34 +212,34 @@ func (a *App) openSearchResultResolved(resolved string, preview bool) {
 	a.reveal()
 }
 func (a *App) toggleSearchGroup(path string) {
-	if a.searchCollapsed == nil {
-		a.searchCollapsed = map[string]bool{}
+	if a.search.collapsed == nil {
+		a.search.collapsed = map[string]bool{}
 	}
-	a.searchCollapsed[path] = !a.searchCollapsed[path]
+	a.search.collapsed[path] = !a.search.collapsed[path]
 	a.focus = "search"
 }
 func (a *App) rerunSearchOptions() {
 	a.stopWorkspaceSearch()
-	a.searchResults = nil
-	a.searchSelected = 0
-	a.searchTop = 0
-	a.searchError = ""
-	a.searchTruncated = false
-	if a.searchQuery != "" {
-		a.searchDue = time.Now().Add(250 * time.Millisecond)
+	a.search.results = nil
+	a.search.selected = 0
+	a.search.top = 0
+	a.search.errMsg = ""
+	a.search.truncated = false
+	if a.search.query != "" {
+		a.search.due = time.Now().Add(250 * time.Millisecond)
 	}
 }
 func (a *App) toggleSearchPaths() {
 	if a.sideRect.H < 12 {
-		a.prompt("Search Include Globs", a.searchOptions.Include, func(s string) {
-			a.searchOptions.Include = s
-			a.searchIncludeCursor = len(s)
-			a.prompt("Search Exclude Globs", a.searchOptions.Exclude, func(s string) { a.searchOptions.Exclude = s; a.searchExcludeCursor = len(s); a.rerunSearchOptions() })
+		a.prompt("Search Include Globs", a.search.options.Include, func(s string) {
+			a.search.options.Include = s
+			a.search.includeCursor = len(s)
+			a.prompt("Search Exclude Globs", a.search.options.Exclude, func(s string) { a.search.options.Exclude = s; a.search.excludeCursor = len(s); a.rerunSearchOptions() })
 		})
 		return
 	}
-	a.searchPathsVisible = !a.searchPathsVisible
-	if !a.searchPathsVisible && (a.focus == "searchInclude" || a.focus == "searchExclude") {
+	a.search.pathsVisible = !a.search.pathsVisible
+	if !a.search.pathsVisible && (a.focus == "searchInclude" || a.focus == "searchExclude") {
 		a.focus = "searchInput"
 	}
 }
@@ -252,7 +252,7 @@ func (a *App) searchOptionsMouse(x, y int, fresh bool) bool {
 		name, value string
 		offset      int
 		cursor      *int
-	}{{a.searchIncludeRect, "searchInclude", a.searchOptions.Include, a.searchIncludeOffset, &a.searchIncludeCursor}, {a.searchExcludeRect, "searchExclude", a.searchOptions.Exclude, a.searchExcludeOffset, &a.searchExcludeCursor}} {
+	}{{a.search.includeRect, "searchInclude", a.search.options.Include, a.search.includeOffset, &a.search.includeCursor}, {a.search.excludeRect, "searchExclude", a.search.options.Exclude, a.search.excludeOffset, &a.search.excludeCursor}} {
 		if f.r.contains(x, y) {
 			a.focus = f.name
 			*f.cursor = f.offset + text.Offset(f.value[f.offset:], x-f.r.X, a.cfg.TabSize)
@@ -262,9 +262,9 @@ func (a *App) searchOptionsMouse(x, y int, fresh bool) bool {
 	return false
 }
 func (a *App) insertSearchPath(s string) {
-	value, cursor := &a.searchOptions.Include, &a.searchIncludeCursor
+	value, cursor := &a.search.options.Include, &a.search.includeCursor
 	if a.focus == "searchExclude" {
-		value, cursor = &a.searchOptions.Exclude, &a.searchExcludeCursor
+		value, cursor = &a.search.options.Exclude, &a.search.excludeCursor
 	}
 	s = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(s)
 	*value = (*value)[:*cursor] + s + (*value)[*cursor:]
@@ -272,9 +272,9 @@ func (a *App) insertSearchPath(s string) {
 	a.rerunSearchOptions()
 }
 func (a *App) searchPathKey(e *tcell.EventKey, name string) {
-	value, cursor := &a.searchOptions.Include, &a.searchIncludeCursor
+	value, cursor := &a.search.options.Include, &a.search.includeCursor
 	if a.focus == "searchExclude" {
-		value, cursor = &a.searchOptions.Exclude, &a.searchExcludeCursor
+		value, cursor = &a.search.options.Exclude, &a.search.excludeCursor
 	}
 	changed := false
 	switch name {

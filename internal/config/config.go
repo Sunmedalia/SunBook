@@ -74,6 +74,56 @@ type Server struct {
 	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
 	InitTimeoutSec        int               `json:"initTimeoutSec,omitempty"`
 	CacheKey              string            `json:"cacheKey,omitempty"`
+	Extensions            []string          `json:"extensions,omitempty"`
+	FileNames             []string          `json:"fileNames,omitempty"`
+	LanguageID            string            `json:"languageId,omitempty"`
+	LanguageIDs           map[string]string `json:"languageIds,omitempty"`
+	CommentPrefix         string            `json:"commentPrefix,omitempty"`
+	Priority              int               `json:"priority,omitempty"`
+	Exclusive             bool              `json:"exclusive,omitempty"`
+	DisabledCapabilities  []string          `json:"disabledCapabilities,omitempty"`
+}
+
+// HasPathMatchers reports whether the server declares explicit extensions or
+// filenames for matching files independently of built-in language keys.
+func (s Server) HasPathMatchers() bool {
+	return len(s.Extensions) > 0 || len(s.FileNames) > 0
+}
+
+// MatchesPath returns the configured LSP languageId when path matches this
+// server's explicit fileNames or extensions.
+func (s Server) MatchesPath(path string) (string, bool) {
+	if path == "" || !s.HasPathMatchers() {
+		return "", false
+	}
+	base := filepath.Base(path)
+	lowerBase := strings.ToLower(base)
+	for _, fn := range s.FileNames {
+		if fn == "" {
+			continue
+		}
+		if base == fn || lowerBase == strings.ToLower(fn) {
+			if id := s.LanguageIDs[fn]; id != "" {
+				return id, true
+			}
+			return s.LanguageID, s.LanguageID != ""
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != "" {
+		for _, allowed := range s.Extensions {
+			if strings.ToLower(allowed) == ext {
+				if id := s.LanguageIDs[allowed]; id != "" {
+					return id, true
+				}
+				if id := s.LanguageIDs[ext]; id != "" {
+					return id, true
+				}
+				return s.LanguageID, s.LanguageID != ""
+			}
+		}
+	}
+	return "", false
 }
 
 // ToCandidates converts s into primary and fallback toolpath.Candidate entries.
@@ -207,6 +257,8 @@ type Config struct {
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
+	Formatters                 map[string]FormatterConfig           `json:"formatters,omitempty"`
+	FormatByLang               map[string]FormatRule                `json:"formatByLanguage,omitempty"`
 	SSH                        SSHConfig                            `json:"ssh,omitempty"`
 }
 
@@ -223,7 +275,7 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, SSH: defaultSSHConfig()}
+	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -251,11 +303,15 @@ func Load(path string) (Config, error) {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server overrides with their defaults.
+	// JSON replaces map values, so merge server and formatter overrides with their defaults.
 	defaults := Default().Servers
+	defaultFormatters := DefaultFormatters()
+	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
-		Servers map[string]json.RawMessage `json:"servers"`
-		Theme   json.RawMessage            `json:"theme"`
+		Servers      map[string]json.RawMessage `json:"servers"`
+		Formatters   map[string]json.RawMessage `json:"formatters"`
+		FormatByLang map[string]json.RawMessage `json:"formatByLanguage"`
+		Theme        json.RawMessage            `json:"theme"`
 	}
 	if err = json.Unmarshal(data, &partial); err != nil {
 		return c, err
@@ -293,6 +349,27 @@ func Load(path string) (Config, error) {
 			}
 		}
 		c.Servers[key] = server
+	}
+	mergedFormatters := DefaultFormatters()
+	for key, raw := range partial.Formatters {
+		fc := defaultFormatters[key]
+		if err = json.Unmarshal(raw, &fc); err != nil {
+			return c, err
+		}
+		mergedFormatters[key] = fc
+	}
+	c.Formatters = mergedFormatters
+	mergedByLang := DefaultFormatByLang()
+	for key, raw := range partial.FormatByLang {
+		rule := defaultFormatByLang[key]
+		if err = json.Unmarshal(raw, &rule); err != nil {
+			return c, err
+		}
+		mergedByLang[key] = rule
+	}
+	c.FormatByLang = mergedByLang
+	if err = validateFormatterConfigs(c.Formatters, c.FormatByLang); err != nil {
+		return c, err
 	}
 	if !ValidToolProbeShell(c.ToolProbeShell) {
 		return c, fmt.Errorf("toolProbeShell must be login, interactive, or off")
@@ -666,7 +743,15 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		r = toolpath.NewResolver(c.ToolResolverConfig(opts.HostAlias, false))
 	}
 	out := "SunBook dependency check\n\n"
-	for _, key := range []string{"go", "python", "typescript"} {
+	serverOrder := []string{"go", "python", "typescript"}
+	seenServers := map[string]bool{"go": true, "python": true, "typescript": true}
+	for _, key := range sortedMapKeys(c.Servers) {
+		if !seenServers[key] {
+			seenServers[key] = true
+			serverOrder = append(serverOrder, key)
+		}
+	}
+	for _, key := range serverOrder {
 		s := c.EffectiveServerForHost(opts.HostAlias, key)
 		label := s.Command
 		if label == "" {
@@ -693,6 +778,7 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 			out += fmt.Sprintf("%-27s %s %s\n", label, res.Path, res.Tag())
 		}
 	}
+	seenTools := map[string]bool{}
 	for _, tool := range []struct {
 		id           string
 		name         string
@@ -708,6 +794,7 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		if cmdName == "" {
 			continue
 		}
+		seenTools[cmdName] = true
 		wsRoot := ""
 		if tool.projectLocal {
 			wsRoot = opts.WorkspaceRoot
@@ -722,6 +809,27 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		})
 		if e != nil {
 			out += fmt.Sprintf("%-27s MISSING\n", cmdName)
+		} else {
+			out += fmt.Sprintf("%-27s %s %s\n", cmdName, res.Path, res.Tag())
+		}
+	}
+	for _, key := range sortedMapKeys(c.Formatters) {
+		fc := c.Formatters[key]
+		cmdName := strings.TrimSpace(fc.Command)
+		if cmdName == "" || seenTools[cmdName] {
+			continue
+		}
+		seenTools[cmdName] = true
+		res, e := r.Resolve(toolpath.ResolveRequest{
+			ToolID:            cmdName,
+			Primary:           toolpath.Candidate{Command: cmdName},
+			WorkspaceRoot:     opts.WorkspaceRoot,
+			Trusted:           opts.Trusted,
+			AllowProjectLocal: true,
+			PythonPath:        c.PythonPath,
+		})
+		if e != nil {
+			out += fmt.Sprintf("%-27s MISSING (optional formatter)\n", cmdName)
 		} else {
 			out += fmt.Sprintf("%-27s %s %s\n", cmdName, res.Path, res.Tag())
 		}

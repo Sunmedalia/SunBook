@@ -224,8 +224,7 @@ func (a *App) readGitComparison(root string, read func(context.Context, string) 
 				view.Highlights = [2][]tokenSpan{}
 				a.rehighlightComparison(view)
 			}
-			a.completion = nil
-			a.completionDue = zeroTime
+			a.dismissCompletion()
 		})
 	}()
 }
@@ -250,6 +249,9 @@ func (a *App) readGitText(title string, read func(context.Context, string) (stri
 				return
 			}
 			a.showText(title, body)
+			if strings.HasPrefix(title, "Diff:") {
+				a.modal.Kind = modalKindDiffViewer
+			}
 			a.modal.Hint = "↑/↓ scroll · ←/→ pan · PgUp/PgDn · Home resets · Esc closes"
 			a.message = ""
 		})

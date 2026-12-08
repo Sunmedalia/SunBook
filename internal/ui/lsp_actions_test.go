@@ -124,7 +124,7 @@ func TestLSPCodeActionsAndDocumentSymbolsUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 
 	// 1. Code Actions: preferred item must be sorted first and apply cleanly with one-step undo.
 	a.codeActions()

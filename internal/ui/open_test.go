@@ -29,7 +29,7 @@ func openInput(a *App, value string) {
 }
 func waitPicker(t *testing.T, a *App) {
 	t.Helper()
-	waitUpdates(t, a, func() bool { return a.modal != nil && !a.modal.Open.Loading })
+	waitUpdates(t, a, func() bool { return a.modal != nil && !a.modal.openPicker().Loading })
 }
 
 func TestOpenBrowserNavigationCompletionAndUnicodeSplit(t *testing.T) {
@@ -47,12 +47,12 @@ func TestOpenBrowserNavigationCompletionAndUnicodeSplit(t *testing.T) {
 	}
 	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
 	waitPicker(t, a)
-	if m.Open.Dir != filepath.Dir(path) || len(m.Visible) != 1 {
+	if m.openPicker().Dir != filepath.Dir(path) || len(m.Visible) != 1 {
 		t.Fatal("Tab did not browse folder")
 	}
 	a.key(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModAlt))
 	waitPicker(t, a)
-	if m.Open.Dir != a.root {
+	if m.openPicker().Dir != a.root {
 		t.Fatal("parent navigation failed")
 	}
 	openInput(a, "nested/中")
@@ -124,7 +124,7 @@ func TestQuickOpenRanksFilesAndReusesIndex(t *testing.T) {
 		t.Fatal("quick open did not jump")
 	}
 	a.quickOpen()
-	if a.treeIndexSeq != seq || a.modal.Open.Loading || a.modal.Visible[0].Path != exact {
+	if a.treeIndexSeq != seq || a.modal.openPicker().Loading || a.modal.Visible[0].Path != exact {
 		t.Fatal("quick open reindexed or lost recent file")
 	}
 	openInput(a, "notes")
@@ -242,7 +242,7 @@ func TestOpenNavigationButtonsAndEditablePath(t *testing.T) {
 	waitPicker(t, a)
 	a.draw()
 	m := a.modal
-	s := m.Open
+	s := m.openPicker()
 	click(a, s.PathRect.X+1, s.PathRect.Y)
 	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
 	a.paste("nested")
@@ -288,7 +288,7 @@ func TestOpenPathKeyboardRelativeNavigationAndErrorRecovery(t *testing.T) {
 	a.fileOpen()
 	waitPicker(t, a)
 	m := a.modal
-	s := m.Open
+	s := m.openPicker()
 	// A path typed in the file field changes the displayed directory too.
 	openInput(a, "中文 目录/")
 	waitPicker(t, a)
@@ -325,7 +325,7 @@ func TestOpenPathDraftSurvivesDirectoryReadAndGraphemeEditing(t *testing.T) {
 	a, mt := testApp(t)
 	a.fileOpen()
 	m := a.modal
-	s := m.Open
+	s := m.openPicker()
 	a.key(tcell.NewEventKey(tcell.KeyCtrlL, "", 0))
 	a.paste("中👩‍💻é")
 	a.key(tcell.NewEventKey(tcell.KeyBackspace, "", 0))

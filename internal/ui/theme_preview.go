@@ -30,6 +30,7 @@ var themeShowcaseCodeLines = []string{
 }
 
 type themePreview struct {
+	baseModalContent
 	Rect         rect
 	ScrollTop    int
 	MaxScroll    int
@@ -39,8 +40,55 @@ type themePreview struct {
 	lineStarts   []int
 }
 
+func newThemePreview() *themePreview {
+	return &themePreview{baseModalContent: baseModalContent{kind: modalKindThemePreview}}
+}
+
+func (p *themePreview) ResetFrameGeometry() { p.Rect = rect{} }
+
+func (p *themePreview) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if m.Compact || w < themePreviewMinWidth || h < themePreviewMinHeight {
+		return modalLayout{}
+	}
+	l := computeSplitModalLayout(w, h, 38, 44, 4)
+	p.Rect = l.RightRect
+	return l
+}
+
+func (p *themePreview) FormatRowDetail(a *App, _ *modal, it item, split bool, rowStyle tcell.Style) (string, tcell.Style, bool) {
+	if split && it.ThemePreset != "" {
+		return themeToneBadge(it.ThemePreset), rowStyle.Foreground(a.colors.muted), true
+	}
+	return "", tcell.StyleDefault, false
+}
+
+func (p *themePreview) RenderRightPane(a *App, m *modal, area rect) {
+	a.drawThemePreview(m, area)
+}
+
+func (p *themePreview) HandleMouse(a *App, m *modal, x, y int, _ bool, wheel int) bool {
+	if wheel != 0 && p.Rect.contains(x, y) {
+		a.scrollThemePreview(m, wheel)
+		return true
+	}
+	return false
+}
+
+func (p *themePreview) OnSelectionChanged(a *App, m *modal, changed bool) {
+	if changed {
+		a.syncThemePreview(m)
+	}
+}
+
+func (p *themePreview) ScrollSecondary(a *App, m *modal, delta int) bool {
+	if p.Rect.H > 0 {
+		return a.scrollThemePreview(m, delta)
+	}
+	return false
+}
+
 func (a *App) themePreviewActive(m *modal, w, h int) bool {
-	return m != nil && m.ThemePreview != nil && !m.Compact && w >= themePreviewMinWidth && h >= themePreviewMinHeight
+	return m != nil && m.themePreview() != nil && !m.Compact && w >= themePreviewMinWidth && h >= themePreviewMinHeight
 }
 
 func themeToneBadge(name string) string {
@@ -73,16 +121,17 @@ func (a *App) selectedThemePreset(m *modal) (config.ThemePreset, bool) {
 }
 
 func (a *App) syncThemePreview(m *modal) {
-	if m == nil || m.ThemePreview == nil {
+	p := m.themePreview()
+	if p == nil {
 		return
 	}
-	m.ThemePreview.ScrollTop = 0
+	p.ScrollTop = 0
 	selected := ""
 	if m.Selected >= 0 && m.Selected < len(m.Visible) {
 		selected = m.Visible[m.Selected].ThemePreset
 	}
-	prev := m.ThemePreview.lastSelected
-	m.ThemePreview.lastSelected = selected
+	prev := p.lastSelected
+	p.lastSelected = selected
 	if a.previewingTerminalTheme() {
 		if selected != prev {
 			a.requestTerminalColors()
@@ -117,10 +166,10 @@ func (a *App) fillPreview(r rect, style tcell.Style) {
 }
 
 func (a *App) scrollThemePreview(m *modal, delta int) bool {
-	if m == nil || m.ThemePreview == nil || m.ThemePreview.Rect.H <= 1 {
+	p := m.themePreview()
+	if p == nil || p.Rect.H <= 1 {
 		return false
 	}
-	p := m.ThemePreview
 	p.ScrollTop = max(0, min(p.MaxScroll, p.ScrollTop+delta))
 	return true
 }
@@ -138,10 +187,10 @@ func (a *App) ensureThemeCodeCache(p *themePreview, preset config.ThemePreset, r
 }
 
 func (a *App) drawThemePreview(m *modal, r rect) {
-	if m == nil || m.ThemePreview == nil || r.W <= 0 || r.H <= 0 {
+	p := m.themePreview()
+	if p == nil || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	p := m.ThemePreview
 	font := a.fontDisplay()
 	if len(m.Visible) == 0 {
 		a.fill(r, a.base)
