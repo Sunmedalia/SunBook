@@ -3,6 +3,8 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,24 +14,55 @@ import (
 
 	"sunbook/internal/config"
 	"sunbook/internal/lsp"
+	"sunbook/internal/text"
 	"sunbook/internal/workspace"
 )
 
-func writeExecFormatterScript(t *testing.T, dir, name, body string) string {
+func TestUIFormatterHelperProcess(t *testing.T) {
+	mode := os.Getenv("SUNBOOK_UI_FMT_HELPER")
+	if mode == "" {
+		return
+	}
+	in, _ := io.ReadAll(os.Stdin)
+	switch mode {
+	case "upper":
+		_, _ = io.WriteString(os.Stdout, strings.ToUpper(string(in)))
+	case "suffix":
+		_, _ = io.WriteString(os.Stdout, string(in)+"_END")
+	case "fail":
+		_, _ = fmt.Fprintln(os.Stderr, "syntax boom")
+		os.Exit(1)
+	case "spy":
+		if marker := os.Getenv("SUNBOOK_UI_FMT_MARKER"); marker != "" {
+			_ = os.WriteFile(marker, []byte("ran"), 0o644)
+		}
+		_, _ = io.WriteString(os.Stdout, strings.ToUpper(string(in)))
+	}
+	os.Exit(0)
+}
+
+func helperFormatterConfig(t *testing.T, mode string, extraEnv map[string]string) config.FormatterConfig {
 	t.Helper()
-	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	env := map[string]string{"SUNBOOK_UI_FMT_HELPER": mode}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	return config.FormatterConfig{
+		Command: exe,
+		Args:    []string{"-test.run=^TestUIFormatterHelperProcess$"},
+		Env:     env,
+	}
 }
 
 func TestExternalFormatterFirstAvailableChainConditionAndErrorNoFallback(t *testing.T) {
 	a, _ := testApp(t)
-	scriptDir := t.TempDir()
-	upper := writeExecFormatterScript(t, scriptDir, "upper.sh", "tr 'a-z' 'A-Z'")
-	suffix := writeExecFormatterScript(t, scriptDir, "suffix.sh", "cat; printf '_END'")
-	failFmt := writeExecFormatterScript(t, scriptDir, "fail.sh", "echo 'syntax boom' >&2; exit 1")
+	upperCfg := helperFormatterConfig(t, "upper", nil)
+	suffixCfg := helperFormatterConfig(t, "suffix", nil)
+	failCfg := helperFormatterConfig(t, "fail", nil)
 
 	file := filepath.Join(a.root, "demo.py")
 	if err := os.WriteFile(file, []byte("hello"), 0o644); err != nil {
@@ -41,9 +74,9 @@ func TestExternalFormatterFirstAvailableChainConditionAndErrorNoFallback(t *test
 
 	// 1. first_available skips missing formatter #1 and runs formatter #2.
 	a.cfg.Formatters["missing_one"] = config.FormatterConfig{Command: "no-such-sunbook-fmt-xyz"}
-	a.cfg.Formatters["upper"] = config.FormatterConfig{Command: upper}
-	a.cfg.Formatters["suffix"] = config.FormatterConfig{Command: suffix}
-	a.cfg.Formatters["fail"] = config.FormatterConfig{Command: failFmt}
+	a.cfg.Formatters["upper"] = upperCfg
+	a.cfg.Formatters["suffix"] = suffixCfg
+	a.cfg.Formatters["fail"] = failCfg
 	a.cfg.FormatByLang["python"] = config.FormatRule{
 		Formatters:  []string{"missing_one", "upper"},
 		Mode:        "first_available",
@@ -77,10 +110,9 @@ func TestExternalFormatterFirstAvailableChainConditionAndErrorNoFallback(t *test
 	}
 
 	// 4. ConditionFiles skips formatter when marker file is absent, runs when present.
-	a.cfg.Formatters["gated"] = config.FormatterConfig{
-		Command:        upper,
-		ConditionFiles: []string{"myfmt.toml"},
-	}
+	gatedCfg := helperFormatterConfig(t, "upper", nil)
+	gatedCfg.ConditionFiles = []string{"myfmt.toml"}
+	a.cfg.Formatters["gated"] = gatedCfg
 	a.cfg.FormatByLang["python"] = config.FormatRule{
 		Formatters:  []string{"gated"},
 		Mode:        "first_available",
@@ -103,7 +135,6 @@ func TestExternalFormatterWorkspaceTrustGateAndLSPFallback(t *testing.T) {
 	a, _ := testApp(t)
 	scriptDir := t.TempDir()
 	marker := filepath.Join(scriptDir, "ran.flag")
-	spy := writeExecFormatterScript(t, scriptDir, "spy.sh", "touch "+marker+"; tr 'a-z' 'A-Z'")
 
 	file := filepath.Join(a.root, "app.py")
 	if err := os.WriteFile(file, []byte("hello"), 0o644); err != nil {
@@ -112,7 +143,7 @@ func TestExternalFormatterWorkspaceTrustGateAndLSPFallback(t *testing.T) {
 	if err := a.open(file); err != nil {
 		t.Fatal(err)
 	}
-	a.cfg.Formatters["spy"] = config.FormatterConfig{Command: spy}
+	a.cfg.Formatters["spy"] = helperFormatterConfig(t, "spy", map[string]string{"SUNBOOK_UI_FMT_MARKER": marker})
 	a.cfg.FormatByLang["python"] = config.FormatRule{
 		Formatters:  []string{"spy"},
 		Mode:        "first_available",
@@ -289,5 +320,142 @@ func TestExternalFormatterConditionFilesBoundedToWorkspaceRoot(t *testing.T) {
 	}
 	if !formatterConditionMatched(context.Background(), ws, wsRoot, filepath.Join(wsRoot, "sub", "a.py"), []string{"marker.toml"}) {
 		t.Fatal("expected conditionFiles to match marker inside workspace root")
+	}
+}
+
+func TestMinimalWholeDocEditBoundariesAndEOFAppend(t *testing.T) {
+	cases := []struct {
+		name      string
+		oldText   string
+		newText   string
+		wantEdit  text.Edit
+		wantApply bool
+	}{
+		{
+			name:      "identical",
+			oldText:   "x = 1\n",
+			newText:   "x = 1\n",
+			wantApply: false,
+		},
+		{
+			name:      "eof append newline",
+			oldText:   "x = 1",
+			newText:   "x = 1\n",
+			wantEdit:  text.Edit{Start: 5, End: 5, Text: "\n"},
+			wantApply: true,
+		},
+		{
+			name:      "eof append utf8 text",
+			oldText:   "msg = \"你好\"",
+			newText:   "msg = \"你好\"\n",
+			wantEdit:  text.Edit{Start: len("msg = \"你好\""), End: len("msg = \"你好\""), Text: "\n"},
+			wantApply: true,
+		},
+		{
+			name:      "eof delete newline",
+			oldText:   "x = 1\n",
+			newText:   "x = 1",
+			wantEdit:  text.Edit{Start: 5, End: 6, Text: ""},
+			wantApply: true,
+		},
+		{
+			name:      "bof insert newline",
+			oldText:   "x = 1",
+			newText:   "\nx = 1",
+			wantEdit:  text.Edit{Start: 0, End: 0, Text: "\n"},
+			wantApply: true,
+		},
+		{
+			name:      "bof delete newline",
+			oldText:   "\nx = 1",
+			newText:   "x = 1",
+			wantEdit:  text.Edit{Start: 0, End: 1, Text: ""},
+			wantApply: true,
+		},
+		{
+			name:      "empty to non-empty",
+			oldText:   "",
+			newText:   "x = 1\n",
+			wantEdit:  text.Edit{Start: 0, End: 0, Text: "x = 1\n"},
+			wantApply: true,
+		},
+		{
+			name:      "non-empty to empty",
+			oldText:   "x = 1\n",
+			newText:   "",
+			wantEdit:  text.Edit{Start: 0, End: 6, Text: ""},
+			wantApply: true,
+		},
+		{
+			name:      "utf8 shared prefix and suffix bytes stay rune-aligned",
+			oldText:   "a一b",
+			newText:   "a乀b",
+			wantEdit:  text.Edit{Start: 1, End: 4, Text: "乀"},
+			wantApply: true,
+		},
+		{
+			name:      "utf8 partial prefix bytes stay rune-aligned",
+			oldText:   "中",
+			newText:   "串",
+			wantEdit:  text.Edit{Start: 0, End: 3, Text: "串"},
+			wantApply: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			edit, changed := minimalWholeDocEdit(tc.oldText, tc.newText)
+			if changed != tc.wantApply {
+				t.Fatalf("changed = %v, want %v", changed, tc.wantApply)
+			}
+			if !changed {
+				return
+			}
+			if edit != tc.wantEdit {
+				t.Fatalf("edit = %+v, want %+v", edit, tc.wantEdit)
+			}
+			got := tc.oldText[:edit.Start] + edit.Text + tc.oldText[edit.End:]
+			if got != tc.newText {
+				t.Fatalf("applied edit produced %q, want %q", got, tc.newText)
+			}
+		})
+	}
+}
+
+type funcFormatBackend struct {
+	*workspace.LocalBackend
+	fn func(context.Context, workspace.FormatRequest) (workspace.FormatResult, error)
+}
+
+func (b *funcFormatBackend) FormatExternal(ctx context.Context, req workspace.FormatRequest) (workspace.FormatResult, error) {
+	return b.fn(ctx, req)
+}
+
+func TestExternalFormatterEOFAppendNewlineEndToEnd(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.Formatters["eof-newline"] = config.FormatterConfig{Command: "eof-newline", Args: []string{"-"}}
+	a.cfg.FormatByLang["python"] = config.FormatRule{Formatters: []string{"eof-newline"}, LSPFallback: "never"}
+
+	pyPath := filepath.Join(a.root, "sample.py")
+	if err := os.WriteFile(pyPath, []byte("x = 1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(pyPath); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+
+	a.ws = &funcFormatBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		fn: func(_ context.Context, req workspace.FormatRequest) (workspace.FormatResult, error) {
+			return workspace.FormatResult{Output: req.Content + "\n", Changed: true, ExitCode: 0}, nil
+		},
+	}
+
+	a.formatDocument(d)
+	waitUpdates(t, a, func() bool { return d.Buffer.String() == "x = 1\n" })
+
+	if got := d.Buffer.String(); got != "x = 1\n" {
+		t.Fatalf("buffer after EOF-append format = %q, want %q", got, "x = 1\\n")
 	}
 }

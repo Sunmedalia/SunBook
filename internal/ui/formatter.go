@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -220,25 +221,35 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	statCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	cleanRoot := filepath.Clean(root)
+	remotePOSIX := usesRemotePOSIXTarget(ws.Target())
+	pathClean := filepath.Clean
+	pathDir := filepath.Dir
+	pathJoin := func(elem ...string) string { return filepath.Join(elem...) }
+	if remotePOSIX {
+		pathClean = stdpath.Clean
+		pathDir = stdpath.Dir
+		pathJoin = stdpath.Join
+	}
+
+	cleanRoot := pathClean(root)
 	dir := cleanRoot
 	if filePath != "" {
-		candidate := filepath.Clean(filepath.Dir(filePath))
-		if isSubPathOrEqual(cleanRoot, candidate) {
+		candidate := pathClean(pathDir(filePath))
+		if isSubPathOrEqualFor(cleanRoot, candidate, remotePOSIX) {
 			dir = candidate
 		}
 	}
 	for depth := 0; depth < 32; depth++ {
 		for _, marker := range markers {
-			target := filepath.Join(dir, marker)
+			target := pathJoin(dir, marker)
 			if _, err := ws.Stat(statCtx, target); err == nil {
 				return true
 			}
 		}
-		if dir == cleanRoot || !isSubPathOrEqual(cleanRoot, dir) {
+		if dir == cleanRoot || !isSubPathOrEqualFor(cleanRoot, dir, remotePOSIX) {
 			break
 		}
-		parent := filepath.Dir(dir)
+		parent := pathDir(dir)
 		if parent == dir {
 			break
 		}
@@ -247,15 +258,31 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	return false
 }
 
-func isSubPathOrEqual(base, target string) bool {
+func isSubPathOrEqualFor(base, target string, remotePOSIX bool) bool {
 	if base == "" || target == "" {
 		return false
 	}
-	rel, err := filepath.Rel(base, target)
+	var (
+		rel string
+		err error
+	)
+	if remotePOSIX {
+		rel, err = posixRel(base, target)
+	} else {
+		rel, err = filepath.Rel(base, target)
+	}
 	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	sep := string(filepath.Separator)
+	if remotePOSIX {
+		sep = "/"
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+sep))
+}
+
+func isUTF8Boundary(s string, idx int) bool {
+	return idx == 0 || idx == len(s) || utf8.RuneStart(s[idx])
 }
 
 // minimalWholeDocEdit trims identical UTF-8-aligned prefix and suffix bytes so
@@ -270,7 +297,7 @@ func minimalWholeDocEdit(oldText, newText string) (text.Edit, bool) {
 	for prefix < minLen && oldText[prefix] == newText[prefix] {
 		prefix++
 	}
-	for prefix > 0 && !utf8.RuneStart(oldText[prefix]) {
+	for prefix > 0 && (!isUTF8Boundary(oldText, prefix) || !isUTF8Boundary(newText, prefix)) {
 		prefix--
 	}
 
@@ -280,7 +307,7 @@ func minimalWholeDocEdit(oldText, newText string) (text.Edit, bool) {
 		oldEnd--
 		newEnd--
 	}
-	for oldEnd < len(oldText) && !utf8.RuneStart(oldText[oldEnd]) {
+	for oldEnd < len(oldText) && newEnd < len(newText) && (!isUTF8Boundary(oldText, oldEnd) || !isUTF8Boundary(newText, newEnd)) {
 		oldEnd++
 		newEnd++
 	}
