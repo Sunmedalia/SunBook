@@ -113,7 +113,7 @@ func (a *App) requestFanOutWithParams(method, capability, staleMsg string, build
 	}
 }
 
-func allCompletionTriggerChars(bindings []*docLSPBinding) []string {
+func allCompletionTriggerChars(bindings []*docLSPBinding, path string) []string {
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -123,7 +123,7 @@ func allCompletionTriggerChars(bindings []*docLSPBinding) []string {
 		if b == nil || b.Client == nil {
 			continue
 		}
-		for _, ch := range b.Client.CompletionTriggerCharacters() {
+		for _, ch := range b.Client.CompletionTriggerCharactersFor(path) {
 			if ch != "" && !seen[ch] {
 				seen[ch] = true
 				out = append(out, ch)

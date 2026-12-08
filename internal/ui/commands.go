@@ -82,6 +82,7 @@ func (a *App) registerCommands() {
 			if a.requireEditorWritable() {
 				return
 			}
+			a.cancelCompletionAcceptForDoc(a.view().Doc)
 			if a.view().Undo(false) {
 				a.changed(a.view().Doc)
 			}
@@ -90,6 +91,7 @@ func (a *App) registerCommands() {
 			if a.requireEditorWritable() {
 				return
 			}
+			a.cancelCompletionAcceptForDoc(a.view().Doc)
 			if a.view().Undo(true) {
 				a.changed(a.view().Doc)
 			}

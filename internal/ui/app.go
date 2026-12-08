@@ -789,8 +789,12 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
 			seenViews[v] = true
 			if v != curView {
+				mapFn := mapOffset
+				if a.applyingDeferredCompEdits {
+					mapFn = mapOffsetForDeferredEdit
+				}
 				for i, s := range v.Selections {
-					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
+					v.Selections[i] = text.Selection{Anchor: mapFn(s.Anchor, d.Buffer.LastEdits), Head: mapFn(s.Head, d.Buffer.LastEdits)}
 				}
 			}
 			v.Clamp()
@@ -1046,6 +1050,9 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
+	if d.Path != "" {
+		a.invalidateDirSymbols(filepath.Dir(d.Path))
+	}
 	if filepath.Base(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
@@ -1288,17 +1295,31 @@ func (a *App) status() string {
 	language := ""
 	if len(rls) > 0 {
 		language = rls[0].LanguageID
-		errored := 0
-		for _, rl := range rls {
-			if a.serverErrors[rl.ServerKey] != "" {
-				errored++
+		if !a.readOnly {
+			errored := 0
+			indexing := 0
+			starting := 0
+			for _, rl := range rls {
+				if c := a.clients[rl.ServerKey]; c != nil {
+					if c.ProgressStatus() != "" {
+						indexing++
+					}
+				} else if a.starting[rl.ServerKey] {
+					starting++
+				} else if a.serverErrors[rl.ServerKey] != "" {
+					errored++
+				}
 			}
-		}
-		switch {
-		case errored == len(rls):
-			mode += " · LSP unavailable"
-		case errored > 0:
-			mode += fmt.Sprintf(" · LSP partial (%d/%d)", len(rls)-errored, len(rls))
+			switch {
+			case errored == len(rls):
+				mode += " · LSP unavailable"
+			case errored > 0:
+				mode += fmt.Sprintf(" · LSP partial (%d/%d)", len(rls)-errored, len(rls))
+			case indexing > 0:
+				mode += " · LSP indexing…"
+			case starting > 0:
+				mode += " · LSP starting…"
+			}
 		}
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))

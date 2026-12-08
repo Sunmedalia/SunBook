@@ -433,6 +433,10 @@ func (a *App) stopLanguageServer(key string) {
 			if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
 				a.scheduleInlayHints(doc, -1, -1, true, true)
 			}
+			a.cancelCompletionAcceptForDoc(doc)
+			if a.completionReq != nil && a.completionReq.Doc == doc {
+				a.cancelCompletion()
+			}
 			if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 				a.dismissCompletion()
 			}

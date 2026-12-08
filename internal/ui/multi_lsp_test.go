@@ -461,7 +461,7 @@ func TestMultiLSPLifecycleDiagnosticsAndRouting(t *testing.T) {
 	app.dismissModal()
 
 	// 6. Fan-out completion: union trigger chars, OR isIncomplete, dedupe with priority winner, and resolve routing to ruff.
-	trigs := allCompletionTriggerChars(app.capableLSPBindings(doc, "completionProvider"))
+	trigs := allCompletionTriggerChars(app.completionLSPBindings(doc), doc.Path)
 	if !matchesTriggerChar(trigs, ".") || !matchesTriggerChar(trigs, ":") {
 		t.Fatalf("expected unioned trigger chars '.' and ':', got %v", trigs)
 	}
@@ -588,10 +588,13 @@ func TestMultiLSPLifecycleDiagnosticsAndRouting(t *testing.T) {
 	if st := app.status(); !strings.Contains(st, "LSP partial (1/2)") {
 		t.Fatalf("expected partial LSP status, got %q", st)
 	}
+	savedRuff := app.clients["ruff"]
+	delete(app.clients, "ruff")
 	app.serverErrors["ruff"] = "exited"
 	if st := app.status(); !strings.Contains(st, "LSP unavailable") {
 		t.Fatalf("expected unavailable LSP status when all errored, got %q", st)
 	}
+	app.clients["ruff"] = savedRuff
 	delete(app.serverErrors, "python")
 	delete(app.serverErrors, "ruff")
 

@@ -305,6 +305,7 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.bindDocLSP(d, rl, c)
 			a.scheduleInlayHints(d, -1, -1, true, true)
+			a.syncCompletionForLSPClient(d, c)
 		}
 		return
 	}
@@ -437,6 +438,24 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 					a.refreshAllInlayHints()
 				})
 			})
+			client.SetProgressHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					a.invalidate()
+				})
+			})
+			client.SetCapabilityChangeHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					for _, doc := range a.docsBoundToLSPClient(client) {
+						a.syncCompletionForLSPClient(doc, client)
+					}
+				})
+			})
 			accepted <- true
 			go func() {
 				select {
@@ -458,6 +477,10 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 							a.clearInlayHints(doc)
 							if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
 								a.scheduleInlayHints(doc, -1, -1, true, true)
+							}
+							a.cancelCompletionAcceptForDoc(doc)
+							if a.completionReq != nil && a.completionReq.Doc == doc {
+								a.cancelCompletion()
 							}
 							if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 								a.dismissCompletion()

@@ -30,6 +30,19 @@ func (b *docLSPBinding) Supports(capability string) bool {
 	return b.Client.Supports(capability)
 }
 
+// SupportsCompletion reports whether this binding's server supports completion
+// for path (including dynamic capability registrations) and has not disabled
+// completionProvider.
+func (b *docLSPBinding) SupportsCompletion(path string) bool {
+	if b == nil || b.Client == nil {
+		return false
+	}
+	if b.Disabled["completionProvider"] {
+		return false
+	}
+	return b.Client.SupportsCompletion(path)
+}
+
 func disabledCapabilitySet(caps []string) map[string]bool {
 	if len(caps) == 0 {
 		return nil
@@ -63,14 +76,18 @@ type lspState struct {
 	diagnosticsByServer           map[string]map[string]lsp.Diagnostics
 	diagnosticServerRev           map[string]map[string]uint64
 	diagnosticCache               map[*editor.Document]*diagnosticCache
+	dirSymCache                   *dirSymbolCache
+	pendingLocalComp              *pendingLocalCompletion
 	completionCancel              context.CancelFunc
-	completionAcceptCancel        context.CancelFunc
 	completionAcceptSeq           uint64
+	pendingAcceptResolves         []*pendingAcceptResolve
+	applyingDeferredCompEdits     bool
 	completionReq                 *completionRequestState
 	completion                    *completionState
 	completionDue                 time.Time
 	completionTriggerKind         int
 	completionTriggerChar         string
+	completionRefetch             bool
 	completionPreserving          bool
 	inlineCompletion              *inlineCompletionState
 	inlineCompletionDue           time.Time
@@ -156,6 +173,35 @@ func (a *App) docHasLSPClient(d *editor.Document, c *lsp.Client) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) docsBoundToLSPClient(c *lsp.Client) []*editor.Document {
+	if c == nil {
+		return nil
+	}
+	var out []*editor.Document
+	for doc, bindings := range a.docBindings {
+		for _, b := range bindings {
+			if b.Client == c {
+				out = append(out, doc)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (a *App) completionLSPBindings(d *editor.Document) []*docLSPBinding {
+	if d == nil {
+		return nil
+	}
+	var out []*docLSPBinding
+	for _, b := range a.docLSPBindings(d) {
+		if b.SupportsCompletion(d.Path) {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func (a *App) docBindingForKey(d *editor.Document, key string) *docLSPBinding {
