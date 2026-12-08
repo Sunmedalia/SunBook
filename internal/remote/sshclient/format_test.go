@@ -116,3 +116,62 @@ func TestRemoteBackendFormatExternalAndLegacyRuffFallback(t *testing.T) {
 		t.Fatalf("expected workspace.ErrUnsupported for non-ruff on legacy server, got %v", err)
 	}
 }
+
+func TestRemoteFormatExternalForwardsToolExecOptions(t *testing.T) {
+	wantOpts := workspace.ToolExecOptions{
+		Trusted:       true,
+		PythonPath:    "/srv/venv/bin/python",
+		ExtraPaths:    []string{"/opt/tools/bin"},
+		ToolOverrides: map[string]string{"ruff": "/opt/ruff/bin/ruff"},
+	}
+
+	var gotModern workspace.ToolExecOptions
+	modern := newPipeRemoteBackend(t, func(_ context.Context, method string, params json.RawMessage) (any, *jsonrpc2.Error) {
+		if method != protocol.MethodFormatExternal {
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown"}
+		}
+		var req protocol.FormatExternalParams
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeInvalidParams, Message: err.Error()}
+		}
+		gotModern = req.Options
+		return protocol.FormatExternalResult{Output: req.Content, Changed: false, ExitCode: 0}, nil
+	})
+	if _, err := modern.FormatExternal(context.Background(), workspace.FormatRequest{
+		Root:     "/srv/repo",
+		Filename: "/srv/repo/a.py",
+		Content:  "x = 1\n",
+		Command:  "ruff",
+		Args:     []string{"format", "--stdin-filename", "/srv/repo/a.py", "-"},
+		Options:  wantOpts,
+	}); err != nil {
+		t.Fatalf("modern FormatExternal failed: %v", err)
+	}
+	if !gotModern.Trusted || gotModern.PythonPath != wantOpts.PythonPath || len(gotModern.ExtraPaths) != 1 || gotModern.ToolOverrides["ruff"] != wantOpts.ToolOverrides["ruff"] {
+		t.Fatalf("modern format.external dropped ToolExecOptions: got %+v, want %+v", gotModern, wantOpts)
+	}
+
+	var gotLegacy workspace.ToolExecOptions
+	legacy := newPipeRemoteBackend(t, func(_ context.Context, method string, params json.RawMessage) (any, *jsonrpc2.Error) {
+		if method == protocol.MethodFormatRuff {
+			var req protocol.FormatRuffParams
+			_ = json.Unmarshal(params, &req)
+			gotLegacy = req.Options
+			return protocol.StringResult{Value: req.Content}, nil
+		}
+		return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown"}
+	})
+	if _, err := legacy.FormatExternal(context.Background(), workspace.FormatRequest{
+		Root:     "/srv/repo",
+		Filename: "/srv/repo/a.py",
+		Content:  "x = 1\n",
+		Command:  "ruff",
+		Args:     []string{"format", "--stdin-filename", "/srv/repo/a.py", "-"},
+		Options:  wantOpts,
+	}); err != nil {
+		t.Fatalf("legacy FormatExternal fallback failed: %v", err)
+	}
+	if !gotLegacy.Trusted || gotLegacy.PythonPath != wantOpts.PythonPath || len(gotLegacy.ExtraPaths) != 1 || gotLegacy.ToolOverrides["ruff"] != wantOpts.ToolOverrides["ruff"] {
+		t.Fatalf("legacy format.ruff fallback dropped ToolExecOptions: got %+v, want %+v", gotLegacy, wantOpts)
+	}
+}

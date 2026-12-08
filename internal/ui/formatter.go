@@ -129,16 +129,30 @@ func (a *App) formatDocument(d *editor.Document) {
 	root := a.root
 	filePath := d.Path
 	mode := rule.EffectiveMode()
+	wsGen := a.workspaceGen
+	a.cancelFormatting()
+	seq := a.formatSeq
+	fmtCtx, fmtCancel := context.WithCancel(a.ctx)
+	a.formatCancel = fmtCancel
 	a.notify("Formatting…")
 
 	go func() {
-		out, ranAny, missing, err := runExternalFormatterPipeline(a.ctx, ws, root, filePath, orig, mode, candidates)
+		out, ranAny, missing, err := runExternalFormatterPipeline(fmtCtx, ws, root, filePath, orig, mode, candidates)
+		wasCanceled := fmtCtx.Err() != nil
+		fmtCancel()
 		a.post(func() {
+			if seq != a.formatSeq || wasCanceled {
+				return
+			}
+			a.formatCancel = nil
+			if a.workspaceGen != wsGen || a.readOnly || !a.isFolderTrusted(a.root) {
+				return
+			}
 			if err != nil {
 				a.notify(err.Error())
 				return
 			}
-			if a.view().Doc != d || d.Buffer.Version != version {
+			if a.view() == nil || a.view().Doc != d || d.Buffer.Version != version {
 				a.notify("Document changed; formatting ignored")
 				return
 			}
@@ -209,7 +223,10 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	cleanRoot := filepath.Clean(root)
 	dir := cleanRoot
 	if filePath != "" {
-		dir = filepath.Clean(filepath.Dir(filePath))
+		candidate := filepath.Clean(filepath.Dir(filePath))
+		if isSubPathOrEqual(cleanRoot, candidate) {
+			dir = candidate
+		}
 	}
 	for depth := 0; depth < 32; depth++ {
 		for _, marker := range markers {

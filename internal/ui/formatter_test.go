@@ -1,14 +1,18 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/lsp"
+	"sunbook/internal/workspace"
 )
 
 func writeExecFormatterScript(t *testing.T, dir, name, body string) string {
@@ -159,5 +163,131 @@ func TestMinimalWholeDocEditUTF8Boundaries(t *testing.T) {
 	}
 	if edit.Start != len("你好") || edit.End != len("你好") {
 		t.Fatalf("expected minimal insertion at rune boundary %d, got [%d,%d]", len("你好"), edit.Start, edit.End)
+	}
+}
+
+type blockingFormatBackend struct {
+	*workspace.LocalBackend
+	mu        sync.Mutex
+	calls     int
+	firstDone chan struct{}
+	firstCtx  context.Context
+	release1  chan struct{}
+}
+
+func (b *blockingFormatBackend) FormatExternal(ctx context.Context, req workspace.FormatRequest) (workspace.FormatResult, error) {
+	b.mu.Lock()
+	b.calls++
+	callNum := b.calls
+	if callNum == 1 {
+		b.firstCtx = ctx
+	}
+	b.mu.Unlock()
+	if callNum == 1 {
+		select {
+		case <-ctx.Done():
+			close(b.firstDone)
+			return workspace.FormatResult{}, ctx.Err()
+		case <-b.release1:
+			close(b.firstDone)
+			return workspace.FormatResult{Output: "FIRST_STALE", Changed: true}, nil
+		}
+	}
+	return workspace.FormatResult{Output: "SECOND_FRESH", Changed: true}, nil
+}
+
+func TestExternalFormatterCancelSupersedesInFlightAndGuardsWorkspaceSwitch(t *testing.T) {
+	a, _ := testApp(t)
+	file := filepath.Join(a.root, "demo.py")
+	if err := os.WriteFile(file, []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(file); err != nil {
+		t.Fatal(err)
+	}
+	bf := &blockingFormatBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		firstDone:    make(chan struct{}),
+		release1:     make(chan struct{}),
+	}
+	a.ws = bf
+	a.cfg.Formatters["mock"] = config.FormatterConfig{Command: "mock-fmt"}
+	a.cfg.FormatByLang["python"] = config.FormatRule{
+		Formatters:  []string{"mock"},
+		Mode:        "first_available",
+		LSPFallback: "never",
+	}
+
+	// Start format #1 (blocks on bf), then immediately invoke format #2.
+	a.format()
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		bf.mu.Lock()
+		defer bf.mu.Unlock()
+		return bf.calls == 1
+	})
+	a.format()
+	select {
+	case <-bf.firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("format #2 did not cancel in-flight format #1")
+	}
+	waitUpdates(t, a, func() bool { return a.view().Doc.Buffer.String() == "SECOND_FRESH" })
+
+	// Now start another blocking format and switch to Read-Only before it returns.
+	bf.mu.Lock()
+	bf.calls = 0
+	bf.firstDone = make(chan struct{})
+	bf.release1 = make(chan struct{})
+	bf.mu.Unlock()
+
+	a.format()
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		bf.mu.Lock()
+		defer bf.mu.Unlock()
+		return bf.calls == 1
+	})
+	a.setReadOnly(true)
+	select {
+	case <-bf.firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("setReadOnly(true) did not cancel in-flight external formatter")
+	}
+	if got := a.view().Doc.Buffer.String(); got != "SECOND_FRESH" {
+		t.Fatalf("cancelled formatter modified buffer: %q", got)
+	}
+}
+
+func TestExternalFormatterConditionFilesBoundedToWorkspaceRoot(t *testing.T) {
+	parent := t.TempDir()
+	wsRoot := filepath.Join(parent, "repo")
+	outsideDir := filepath.Join(parent, "outside")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Put marker files ONLY outside the workspace root (parent and sibling outsideDir).
+	if err := os.WriteFile(filepath.Join(parent, "marker.toml"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "marker.toml"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws := workspace.NewLocalBackend()
+	// File inside workspace must NOT climb above wsRoot to parent.
+	if formatterConditionMatched(context.Background(), ws, wsRoot, filepath.Join(wsRoot, "sub", "a.py"), []string{"marker.toml"}) {
+		t.Fatal("conditionFiles matched marker file above workspace root")
+	}
+	// File outside workspace must NOT probe outsideDir; must stay bounded to wsRoot.
+	if formatterConditionMatched(context.Background(), ws, wsRoot, filepath.Join(outsideDir, "a.py"), []string{"marker.toml"}) {
+		t.Fatal("conditionFiles probed marker file in directory outside workspace root")
+	}
+	// Once marker exists inside wsRoot, both match cleanly.
+	if err := os.WriteFile(filepath.Join(wsRoot, "marker.toml"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !formatterConditionMatched(context.Background(), ws, wsRoot, filepath.Join(wsRoot, "sub", "a.py"), []string{"marker.toml"}) {
+		t.Fatal("expected conditionFiles to match marker inside workspace root")
 	}
 }
