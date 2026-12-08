@@ -171,3 +171,32 @@ func TestOverviewRulerMultilineDiagnosticAndMultiCursorSampling(t *testing.T) {
 		t.Fatalf("sampled multi-cursors missed tail bucket %d", bLast)
 	}
 }
+
+func TestOverviewRuler257CursorsCountsLastCursorOnce(t *testing.T) {
+	a, _ := testApp(t)
+	const nLines = 257
+	insertSource(a, strings.Repeat("line\n", nLines-1)+"last")
+	v := a.view()
+	b := v.Doc.Buffer
+	sels := make([]text.Selection, nLines)
+	for i := 0; i < nLines; i++ {
+		off := b.LineStart(i)
+		sels[i] = text.Selection{Anchor: off, Head: off}
+	}
+	v.Selections = sels
+
+	slots := computeOverviewRuler(v, nLines, nil, gitservice.GutterDiff{}, nil, nil)
+	if got := slots[nLines-1].Counts[overviewCursor]; got != 1 {
+		t.Fatalf("last bucket cursor count for 257 cursors = %d, want 1", got)
+	}
+	if got := slots[0].Counts[overviewCursor]; got != 1 {
+		t.Fatalf("first bucket cursor count for 257 cursors = %d, want 1", got)
+	}
+	total := 0
+	for _, sl := range slots {
+		total += sl.Counts[overviewCursor]
+	}
+	if total != 256 {
+		t.Fatalf("total sampled cursors = %d, want 256", total)
+	}
+}

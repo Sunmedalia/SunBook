@@ -393,3 +393,49 @@ func TestLSPStartupEarlyProgressNotDropped(t *testing.T) {
 		return a.lspProgressLabel() == ""
 	})
 }
+
+func TestDocHighlightDiscardsQueuedResponseAfterServerStop(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "stop_hl.go")
+	insertSource(a, "package p\nvar target = target + 1\n")
+	a.view().Set(len("package p\nvar "), false)
+
+	replied := make(chan struct{})
+	attachMockUXLSP(t, a, "go", func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/documentHighlight" {
+			defer close(replied)
+			return []lsp.DocumentHighlight{
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 4}, End: lsp.Position{Line: 1, Character: 10}}, Kind: lsp.HighlightWrite},
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 13}, End: lsp.Position{Line: 1, Character: 19}}, Kind: lsp.HighlightRead},
+			}, nil
+		}
+		return nil, nil
+	})
+	if a.docHighlight != nil {
+		t.Fatal("expected nil docHighlight before first request")
+	}
+
+	// Trigger the first documentHighlight request and wait until its response is queued in a.updates.
+	a.scheduleDocHighlight()
+	a.runScheduledDocHighlight(time.Now().Add(time.Second))
+	<-replied
+	deadline := time.Now().Add(2 * time.Second)
+	for len(a.updates) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(a.updates) == 0 {
+		t.Fatal("documentHighlight callback was not queued onto a.updates")
+	}
+
+	// Stop the language server BEFORE processing the queued UI callback.
+	a.stopLanguageServer("go")
+	for len(a.updates) > 0 {
+		fn := <-a.updates
+		fn()
+	}
+
+	if spans := a.activeDocHighlightSpans(d); len(spans) != 0 {
+		t.Fatalf("stopped LSP server highlights leaked into editor: %+v", spans)
+	}
+}

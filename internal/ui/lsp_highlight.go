@@ -16,6 +16,7 @@ const docHighlightDebounce = 150 * time.Millisecond
 type docHighlightState struct {
 	Doc     *editor.Document
 	Buffer  *text.Buffer
+	Client  *lsp.Client
 	Version int
 	Head    int
 	Spans   []docHighlightSpan
@@ -26,6 +27,8 @@ func (a *App) clearDocHighlights() {
 		a.docHighlightCancel()
 		a.docHighlightCancel = nil
 	}
+	a.docHighlightReqDoc = nil
+	a.docHighlightReqClient = nil
 	a.docHighlightDue = zeroTime
 	a.docHighlightSeq++
 	if a.docHighlight != nil {
@@ -34,11 +37,20 @@ func (a *App) clearDocHighlights() {
 	}
 }
 
+func (a *App) clearDocHighlightsForClient(c *lsp.Client) {
+	if c == nil {
+		return
+	}
+	if a.docHighlightReqClient == c || (a.docHighlight != nil && a.docHighlight.Client == c) {
+		a.clearDocHighlights()
+	}
+}
+
 func (a *App) onDocHighlightBufferChanged(d *editor.Document) {
 	if d == nil {
 		return
 	}
-	if a.docHighlight != nil && a.docHighlight.Doc == d {
+	if (a.docHighlight != nil && a.docHighlight.Doc == d) || a.docHighlightReqDoc == d {
 		a.clearDocHighlights()
 		return
 	}
@@ -47,6 +59,8 @@ func (a *App) onDocHighlightBufferChanged(d *editor.Document) {
 			a.docHighlightCancel()
 			a.docHighlightCancel = nil
 		}
+		a.docHighlightReqDoc = nil
+		a.docHighlightReqClient = nil
 		a.docHighlightDue = zeroTime
 		a.docHighlightSeq++
 	}
@@ -56,7 +70,7 @@ func (a *App) onDocHighlightDocumentClosed(d *editor.Document) {
 	if d == nil {
 		return
 	}
-	if a.docHighlight != nil && a.docHighlight.Doc == d {
+	if (a.docHighlight != nil && a.docHighlight.Doc == d) || a.docHighlightReqDoc == d {
 		a.clearDocHighlights()
 	}
 }
@@ -95,6 +109,8 @@ func (a *App) scheduleDocHighlight() {
 		a.docHighlightCancel()
 		a.docHighlightCancel = nil
 	}
+	a.docHighlightReqDoc = d
+	a.docHighlightReqClient = c
 	a.docHighlightSeq++
 	a.docHighlightDue = time.Now().Add(docHighlightDebounce)
 }
@@ -133,6 +149,8 @@ func (a *App) runScheduledDocHighlight(now time.Time) {
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.docHighlightCancel = cancel
+	a.docHighlightReqDoc = d
+	a.docHighlightReqClient = c
 	a.docHighlightSeq++
 	seq := a.docHighlightSeq
 	c.DocumentHighlight(ctx, d.Path, lsp.At(b, head), func(items []lsp.DocumentHighlight, err error) {
@@ -141,8 +159,13 @@ func (a *App) runScheduledDocHighlight(now time.Time) {
 				return
 			}
 			a.docHighlightCancel = nil
+			a.docHighlightReqDoc = nil
+			a.docHighlightReqClient = nil
 			cancel()
 			if err != nil {
+				return
+			}
+			if a.opened[d] != c {
 				return
 			}
 			curView := a.view()
@@ -188,6 +211,7 @@ func (a *App) runScheduledDocHighlight(now time.Time) {
 			a.docHighlight = &docHighlightState{
 				Doc:     d,
 				Buffer:  b,
+				Client:  c,
 				Version: version,
 				Head:    head,
 				Spans:   spans,

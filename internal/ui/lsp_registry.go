@@ -265,6 +265,7 @@ func (a *App) stopLanguageServer(key string) {
 	c := a.clients[key]
 	if c != nil {
 		delete(a.clients, key)
+		a.clearDocHighlightsForClient(c)
 		for doc, openedClient := range a.opened {
 			if openedClient == c {
 				delete(a.opened, doc)
@@ -320,6 +321,7 @@ func (a *App) stopAllLanguageServers() {
 		keys[k] = true
 	}
 	a.languageSeq++
+	a.clearDocHighlights()
 	for k := range keys {
 		a.stopLanguageServer(k)
 	}

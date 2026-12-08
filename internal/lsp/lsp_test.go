@@ -934,3 +934,56 @@ func TestEarlyProgressNotificationsBufferedDuringInitialize(t *testing.T) {
 		}
 	}
 }
+
+func TestProgressQueuePreservesEndWhenSaturated(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Client{ctx: ctx}
+
+	block := make(chan struct{})
+	gotBegin := make(chan struct{})
+	var mu sync.Mutex
+	var events []ProgressEvent
+	gotIndexEnd := make(chan struct{}, 1)
+
+	c.SetProgressEventHandler(func(ev ProgressEvent) {
+		if ev.Token == "index" && ev.Kind == "begin" {
+			close(gotBegin)
+			<-block
+		}
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+		if ev.Token == "index" && ev.Kind == "end" {
+			select {
+			case gotIndexEnd <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	// 1. Consumer blocks after receiving begin("index").
+	c.enqueueProgress(ProgressEvent{Token: "index", Kind: "begin", Title: "Indexing"})
+	<-gotBegin
+
+	// 2. Enqueue end("index"), followed by 256 reports for "other" AND 260 distinct tokens' begins.
+	c.enqueueProgress(ProgressEvent{Token: "index", Kind: "end"})
+	c.enqueueProgress(ProgressEvent{Token: "other", Kind: "begin", Title: "Other"})
+	for i := 0; i < 256; i++ {
+		p := i % 100
+		c.enqueueProgress(ProgressEvent{Token: "other", Kind: "report", Message: fmt.Sprintf("step %d", i), Percentage: &p})
+	}
+	for i := 0; i < 260; i++ {
+		c.enqueueProgress(ProgressEvent{Token: fmt.Sprintf("flood-%d", i), Kind: "begin", Title: "Flood"})
+	}
+
+	// 3. Unblock consumer: end("index") must NEVER have been evicted.
+	close(block)
+	select {
+	case <-gotIndexEnd:
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		t.Fatalf("end event for 'index' was dropped under queue saturation (received %d events)", len(events))
+		mu.Unlock()
+	}
+}

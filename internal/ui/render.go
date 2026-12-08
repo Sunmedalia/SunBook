@@ -1102,7 +1102,7 @@ func (a *App) inlayProviderForDoc(d *editor.Document) editor.InlayProvider {
 	if a.inlayHintsEnabled() && marks.HasMarks() && len(marks.All("lsp.inlay")) > 0 {
 		hasHints = true
 	}
-	hasReplacePreview := a.editorFind != nil && a.editorFind.Doc == d && a.editorFind.ReplaceMode && a.editorFind.hasActiveMatch() && a.editorFind.RegexErr == ""
+	hasReplacePreview := a.editorFind != nil && a.editorFind.Doc == d && a.editorFind.ReplaceMode && a.editorFind.resultsFresh(d.Buffer) && a.editorFind.hasActiveMatch() && a.editorFind.RegexErr == ""
 	if !hasHints && !hasReplacePreview {
 		return nil
 	}

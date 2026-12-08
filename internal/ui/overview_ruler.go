@@ -111,18 +111,13 @@ func computeOverviewRuler(
 			slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
 		}
 	} else {
-		step := nSels / maxOverviewCursorSamples
-		if step < 1 {
-			step = 1
-		}
-		for i := 0; i < nSels; i += step {
-			sel := v.Selections[i]
+		// Evenly sample exactly maxOverviewCursorSamples distinct indices spanning [0, nSels-1].
+		for k := 0; k < maxOverviewCursorSamples; k++ {
+			idx := (k * (nSels - 1)) / (maxOverviewCursorSamples - 1)
+			sel := v.Selections[idx]
 			line, _ := b.Position(max(0, min(sel.Head, b.Len())))
 			slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
 		}
-		last := v.Selections[nSels-1]
-		line, _ := b.Position(max(0, min(last.Head, b.Len())))
-		slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
 	}
 
 	// 4. In-file Find matches in O(barH * log M) via bucket binary search.

@@ -47,6 +47,7 @@ type Edit struct {
 // removed, so undo and redo replay edits instead of keeping piece snapshots.
 // Forward uses the coordinates before the transaction, Backward those after.
 type transaction struct {
+	id                uint64
 	Before, After     []Selection
 	Forward, Backward []Edit
 	coalesce          EditCoalesce
@@ -56,6 +57,8 @@ type transaction struct {
 type Buffer struct {
 	length            int
 	historyGeneration uint64
+	nextTxID          uint64
+	lastOpUndoRedo    bool
 	maintenanceBytes  int
 	original          string
 	origLines         []int
@@ -88,6 +91,21 @@ func (b *Buffer) Marks() *MarkSet {
 // transaction (for example after cursor movement, save, or focus change).
 func (b *Buffer) BreakUndoGroup() {
 	b.undoGroupBroken = true
+}
+
+// HistoryCursorID returns the unique monotonic ID of the transaction currently
+// at the top of the undo stack, or 0 when at the initial buffer state.
+func (b *Buffer) HistoryCursorID() uint64 {
+	if b == nil || b.index <= 0 || b.index > len(b.history) {
+		return 0
+	}
+	return b.history[b.index-1].id
+}
+
+// LastOpWasUndoRedo reports whether the most recent buffer mutation was an
+// Undo or Redo replay rather than a forward Apply/Amend edit.
+func (b *Buffer) LastOpWasUndoRedo() bool {
+	return b != nil && b.lastOpUndoRedo
 }
 
 func New(s string) *Buffer {
@@ -520,12 +538,14 @@ func (b *Buffer) applyInternal(edits []Edit, before, after []Selection, opts App
 	b.Version++
 	b.LastEdits = edits
 	b.LastRemoved = removedTexts(curBackward)
+	b.lastOpUndoRedo = false
 	if b.marks != nil && b.marks.HasMarks() {
 		b.marks.ApplyEdits(edits)
 	}
 
 	if mergeDisjoint && b.index > 0 && b.index == len(b.history) {
 		if merged, ok := tryMergeDisjointTransaction(b.history[b.index-1], edits, curBackward, after); ok {
+			merged.id = b.history[b.index-1].id
 			b.history[b.index-1] = merged
 			b.historyGeneration++
 			b.undoGroupBroken = true
@@ -539,6 +559,7 @@ func (b *Buffer) applyInternal(edits []Edit, before, after []Selection, opts App
 	}
 	if coalesce != CoalesceNone && !b.undoGroupBroken && b.index > 0 && b.index == len(b.history) {
 		if merged, ok := tryCoalesceTransaction(b.history[b.index-1], coalesce, edits, curBackward, before, after, opts); ok {
+			merged.id = b.history[b.index-1].id
 			b.history[b.index-1] = merged
 			b.historyGeneration++
 			b.undoGroupBroken = false
@@ -546,7 +567,9 @@ func (b *Buffer) applyInternal(edits []Edit, before, after []Selection, opts App
 		}
 	}
 
+	b.nextTxID++
 	t := transaction{
+		id:       b.nextTxID,
 		Before:   append([]Selection(nil), before...),
 		After:    append([]Selection(nil), after...),
 		Forward:  edits,
@@ -602,11 +625,13 @@ func (b *Buffer) AmendLastTransaction(edits []Edit, after []Selection) bool {
 	b.Version++
 	b.LastEdits = edits
 	b.LastRemoved = removedTexts(curBackward)
+	b.lastOpUndoRedo = false
 	if b.marks != nil && b.marks.HasMarks() {
 		b.marks.ApplyEdits(edits)
 	}
 
 	b.history[b.index-1] = transaction{
+		id:       prev.id,
 		Before:   prev.Before,
 		After:    append([]Selection(nil), after...),
 		Forward:  mergedForward,
@@ -988,6 +1013,7 @@ func (b *Buffer) Undo() ([]Selection, bool) {
 	b.LastRemoved = removedTexts(t.Forward)
 	b.applyBatch(t.Backward)
 	b.Version++
+	b.lastOpUndoRedo = true
 	b.undoGroupBroken = true
 	if b.marks != nil && b.marks.HasMarks() {
 		b.marks.ApplyEdits(t.Backward)
@@ -1004,6 +1030,7 @@ func (b *Buffer) Redo() ([]Selection, bool) {
 	b.applyBatch(t.Forward)
 	b.Version++
 	b.index++
+	b.lastOpUndoRedo = true
 	b.undoGroupBroken = true
 	if b.marks != nil && b.marks.HasMarks() {
 		b.marks.ApplyEdits(t.Forward)

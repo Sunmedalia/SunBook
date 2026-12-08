@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	resyntax "regexp/syntax"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,11 @@ type editorFindState struct {
 	RegexErr    string
 	Compiled    *regexp.Regexp
 
+	// Query generation guards rendering/preview against stale results while
+	// an asynchronous search for a newer query/options is in flight.
+	QuerySeq  uint64
+	ResultSeq uint64
+
 	// Cached live replacement expansion for the active match.
 	PreviewVersion int
 	PreviewStart   int
@@ -121,9 +127,30 @@ func (editorFindOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bo
 	return a.editorFindMouse(x, y, fresh, wheel)
 }
 
-func compileEditorFindPattern(query string, caseSensitive, regex bool) (*regexp.Regexp, error) {
+type findZeroWidthState struct {
+	Doc     *editor.Document
+	Version int
+	Offset  int
+	Query   string
+	Regex   bool
+	Valid   bool
+}
+
+type findRegexMatchCache struct {
+	Buffer        *text.Buffer
+	Version       int
+	Query         string
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
+	InSelection   bool
+	Scopes        []editorFindMatch
+	Matches       []editorFindMatch
+}
+
+func buildEditorFindPattern(query string, caseSensitive, regex bool) string {
 	if query == "" {
-		return nil, nil
+		return ""
 	}
 	pat := query
 	if !regex {
@@ -137,7 +164,61 @@ func compileEditorFindPattern(query string, caseSensitive, regex bool) (*regexp.
 	case !caseSensitive:
 		pat = "(?i)" + pat
 	}
+	return pat
+}
+
+func compileEditorFindPattern(query string, caseSensitive, regex bool) (*regexp.Regexp, error) {
+	pat := buildEditorFindPattern(query, caseSensitive, regex)
+	if pat == "" {
+		return nil, nil
+	}
 	return regexp.Compile(pat)
+}
+
+func analyzeEditorFindRegex(query string, caseSensitive, regex bool) (canScanByLine, anchorFree bool) {
+	pat := buildEditorFindPattern(query, caseSensitive, regex)
+	if pat == "" {
+		return false, false
+	}
+	ast, err := resyntax.Parse(pat, resyntax.Perl)
+	if err != nil {
+		return false, false
+	}
+	var hasDocAnchor, hasAnyAnchor, canMatchNL bool
+	var walk func(r *resyntax.Regexp)
+	walk = func(r *resyntax.Regexp) {
+		if r == nil {
+			return
+		}
+		switch r.Op {
+		case resyntax.OpBeginText, resyntax.OpEndText:
+			hasDocAnchor = true
+			hasAnyAnchor = true
+		case resyntax.OpBeginLine, resyntax.OpEndLine, resyntax.OpWordBoundary, resyntax.OpNoWordBoundary:
+			hasAnyAnchor = true
+		case resyntax.OpAnyChar:
+			canMatchNL = true
+		case resyntax.OpLiteral:
+			for _, ch := range r.Rune {
+				if ch == '\n' {
+					canMatchNL = true
+					break
+				}
+			}
+		case resyntax.OpCharClass:
+			for i := 0; i+1 < len(r.Rune); i += 2 {
+				if r.Rune[i] <= '\n' && '\n' <= r.Rune[i+1] {
+					canMatchNL = true
+					break
+				}
+			}
+		}
+		for _, sub := range r.Sub {
+			walk(sub)
+		}
+	}
+	walk(ast)
+	return !hasDocAnchor && !canMatchNL, !hasAnyAnchor && !canMatchNL
 }
 
 // unescapeRegexReplacement expands \n, \t, and \\ in regex replacement strings
@@ -174,16 +255,28 @@ func unescapeRegexReplacement(tpl string) string {
 	return b.String()
 }
 
-func matchInsideScopes(start, end int, scopes []editorFindMatch) bool {
-	if len(scopes) == 0 {
+func matchInsideScopes(start, end int, scopes []editorFindMatch, inSelection bool) bool {
+	if !inSelection {
 		return true
 	}
-	i := sort.Search(len(scopes), func(i int) bool { return scopes[i].End >= start })
+	if len(scopes) == 0 {
+		return false
+	}
+	var i int
+	if end > start {
+		i = sort.Search(len(scopes), func(i int) bool { return scopes[i].End > start })
+	} else {
+		i = sort.Search(len(scopes), func(i int) bool { return scopes[i].End >= start })
+	}
 	return i < len(scopes) && start >= scopes[i].Start && end <= scopes[i].End
 }
 
-func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch) ([]editorFindMatch, bool, *regexp.Regexp, string) {
-	return computeEditorFindMatchesWithLimit(source, query, caseSensitive, wholeWord, regex, scopes, maxEditorFindMatches)
+func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, regex, inSelection bool, scopes []editorFindMatch) ([]editorFindMatch, bool, *regexp.Regexp, string) {
+	return computeEditorFindMatchesWithLimit(source, query, caseSensitive, wholeWord, regex, inSelection, scopes, maxEditorFindMatches)
+}
+
+func (f *editorFindState) resultsFresh(b *text.Buffer) bool {
+	return f != nil && b != nil && f.Buffer == b && f.Version == b.Version && f.ResultSeq == f.QuerySeq
 }
 
 func (f *editorFindState) setActiveMatch(idx int, m editorFindMatch) {
@@ -252,8 +345,18 @@ func selectionsEqual(a, b []text.Selection) bool {
 	return true
 }
 
-func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch, maxMatches int) ([]editorFindMatch, bool, *regexp.Regexp, string) {
+func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, wholeWord, regex, inSelection bool, scopes []editorFindMatch, maxMatches int) ([]editorFindMatch, bool, *regexp.Regexp, string) {
 	if query == "" {
+		return nil, false, nil, ""
+	}
+	if inSelection && len(scopes) == 0 {
+		if regex {
+			compiled, err := compileEditorFindPattern(query, caseSensitive, regex)
+			if err != nil {
+				return nil, false, nil, err.Error()
+			}
+			return nil, false, compiled, ""
+		}
 		return nil, false, nil, ""
 	}
 	if !regex && caseSensitive {
@@ -266,7 +369,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 			}
 			start := pos + i
 			end := start + len(query)
-			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
 				if maxMatches > 0 && len(matches) >= maxMatches {
 					truncated = true
 					break
@@ -285,7 +388,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 		for pos := indexFoldASCII(hay, 0, lowerNeedle); pos >= 0 && pos <= len(hay)-len(lowerNeedle); {
 			start := pos
 			end := start + len(lowerNeedle)
-			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
 				if maxMatches > 0 && len(matches) >= maxMatches {
 					truncated = true
 					break
@@ -308,7 +411,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 		if wholeWord && (end <= start || !search.WholeWord(source, start, end)) {
 			return true
 		}
-		if !matchInsideScopes(start, end, scopes) {
+		if !matchInsideScopes(start, end, scopes, inSelection) {
 			return true
 		}
 		if maxMatches > 0 && len(matches) >= maxMatches {
@@ -322,7 +425,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 	// Always match against the full document context so document-level anchors
 	// (\A, \z) and alternation capture groups remain exact even with Find in Selection.
 	limit := -1
-	if maxMatches > 0 && !wholeWord && len(scopes) == 0 {
+	if maxMatches > 0 && !wholeWord && !inSelection {
 		limit = maxMatches + 1
 	}
 	if regex {
@@ -343,49 +446,289 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 	return matches, truncated, compiled, ""
 }
 
-// findMatchInSource locates the next or previous match relative to pos across
-// the full document (without the highlight cache cap), wrapping around at EOF/BOF.
-func findMatchInSource(source, query string, caseSensitive, wholeWord, regex bool, compiled *regexp.Regexp, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, int, bool) {
-	if query == "" {
-		return editorFindMatch{}, -1, false
+func scopesEqual(a, b []editorFindMatch) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	var (
-		count     int
-		firstM    editorFindMatch
-		firstIdx  = -1
-		chosenM   editorFindMatch
-		chosenIdx = -1
-		lastM     editorFindMatch
-		lastIdx   = -1
-	)
-	consider := func(m editorFindMatch) bool {
-		if wholeWord && (m.End <= m.Start || !search.WholeWord(source, m.Start, m.End)) {
-			return true
-		}
-		if !matchInsideScopes(m.Start, m.End, scopes) {
-			return true
-		}
-		idx := count
-		count++
-		if firstIdx < 0 {
-			firstM, firstIdx = m, idx
-		}
-		lastM, lastIdx = m, idx
-		if previous {
-			if m.Start < pos {
-				chosenM, chosenIdx = m, idx
-				return true
-			}
-			return chosenIdx < 0
-		}
-		if (strictAfter && m.Start > pos) || (!strictAfter && m.Start >= pos) {
-			chosenM, chosenIdx = m, idx
+	for i := range a {
+		if a[i].Start != b[i].Start || a[i].End != b[i].End {
 			return false
 		}
-		return true
+	}
+	return true
+}
+
+func offsetSubmatches(sub []int, base int) []int {
+	if len(sub) == 0 {
+		return nil
+	}
+	out := make([]int, len(sub))
+	for i, v := range sub {
+		if v >= 0 {
+			out[i] = v + base
+		} else {
+			out[i] = -1
+		}
+	}
+	return out
+}
+
+func lineBoundsAt(source string, offset int) (int, int) {
+	offset = max(0, min(offset, len(source)))
+	lineStart := strings.LastIndexByte(source[:offset], '\n') + 1
+	lineEnd := len(source)
+	if nl := strings.IndexByte(source[offset:], '\n'); nl >= 0 {
+		lineEnd = offset + nl
+	}
+	return lineStart, lineEnd
+}
+
+const editorFindLargeLineThreshold = 64 * 1024
+
+// findRegexMatchByLine performs early-stopping forward or backward regex
+// navigation for patterns without \A/\z that cannot span '\n', avoiding
+// full-document FindAll allocations on huge files.
+func findRegexMatchByLine(source string, re *regexp.Regexp, regex, anchorFree, wholeWord, inSelection bool, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, bool) {
+	pos = max(0, min(pos, len(source)))
+	accept := func(start, end int, sub []int) (editorFindMatch, bool) {
+		if wholeWord && (end <= start || !search.WholeWord(source, start, end)) {
+			return editorFindMatch{}, false
+		}
+		if !matchInsideScopes(start, end, scopes, inSelection) {
+			return editorFindMatch{}, false
+		}
+		return editorFindMatch{Start: start, End: end, Submatches: sub}, true
+	}
+
+	// Scan one line [ls, le] forward from minStart (inclusive/strict).
+	findForwardInLine := func(ls, le, minStart int, strict bool) (editorFindMatch, bool) {
+		if anchorFree && le-ls > editorFindLargeLineThreshold {
+			cur := max(ls, minStart)
+			for cur <= le {
+				var raw []int
+				if regex {
+					raw = re.FindStringSubmatchIndex(source[cur:le])
+				} else {
+					raw = re.FindStringIndex(source[cur:le])
+				}
+				if raw == nil {
+					return editorFindMatch{}, false
+				}
+				start, end := cur+raw[0], cur+raw[1]
+				if (!strict && start >= minStart) || (strict && start > minStart) {
+					var sub []int
+					if regex {
+						sub = offsetSubmatches(raw, cur)
+					}
+					if m, ok := accept(start, end, sub); ok {
+						return m, true
+					}
+				}
+				if end > cur {
+					cur = end
+				} else if cur < le {
+					_, w := utf8.DecodeRuneInString(source[cur:le])
+					cur += max(1, w)
+				} else {
+					break
+				}
+			}
+			return editorFindMatch{}, false
+		}
+		line := source[ls:le]
+		if regex {
+			for _, raw := range re.FindAllStringSubmatchIndex(line, -1) {
+				start, end := ls+raw[0], ls+raw[1]
+				if strict {
+					if start <= minStart {
+						continue
+					}
+				} else if start < minStart {
+					continue
+				}
+				if m, ok := accept(start, end, offsetSubmatches(raw, ls)); ok {
+					return m, true
+				}
+			}
+		} else {
+			for _, raw := range re.FindAllStringIndex(line, -1) {
+				start, end := ls+raw[0], ls+raw[1]
+				if strict {
+					if start <= minStart {
+						continue
+					}
+				} else if start < minStart {
+					continue
+				}
+				if m, ok := accept(start, end, nil); ok {
+					return m, true
+				}
+			}
+		}
+		return editorFindMatch{}, false
+	}
+
+	// Scan one line [ls, le] backward for the last match starting before maxStart.
+	findBackwardInLine := func(ls, le, maxStart int) (editorFindMatch, bool) {
+		if anchorFree && le-ls > editorFindLargeLineThreshold {
+			bound := min(le, maxStart)
+			win := 4096
+			for {
+				cs := max(ls, bound-win)
+				ce := min(le, bound+win)
+				var raws [][]int
+				if regex {
+					raws = re.FindAllStringSubmatchIndex(source[cs:ce], -1)
+				} else {
+					raws = re.FindAllStringIndex(source[cs:ce], -1)
+				}
+				for i := len(raws) - 1; i >= 0; i-- {
+					start, end := cs+raws[i][0], cs+raws[i][1]
+					if start >= maxStart {
+						continue
+					}
+					if cs > ls && start == cs {
+						continue
+					}
+					if ce < le && end == ce {
+						continue
+					}
+					var sub []int
+					if regex {
+						sub = offsetSubmatches(raws[i], cs)
+					}
+					if m, ok := accept(start, end, sub); ok {
+						return m, true
+					}
+				}
+				if cs == ls && ce == le {
+					return editorFindMatch{}, false
+				}
+				win *= 4
+			}
+		}
+		line := source[ls:le]
+		if regex {
+			raws := re.FindAllStringSubmatchIndex(line, -1)
+			for i := len(raws) - 1; i >= 0; i-- {
+				start, end := ls+raws[i][0], ls+raws[i][1]
+				if start >= maxStart {
+					continue
+				}
+				if m, ok := accept(start, end, offsetSubmatches(raws[i], ls)); ok {
+					return m, true
+				}
+			}
+		} else {
+			raws := re.FindAllStringIndex(line, -1)
+			for i := len(raws) - 1; i >= 0; i-- {
+				start, end := ls+raws[i][0], ls+raws[i][1]
+				if start >= maxStart {
+					continue
+				}
+				if m, ok := accept(start, end, nil); ok {
+					return m, true
+				}
+			}
+		}
+		return editorFindMatch{}, false
+	}
+
+	curLS, curLE := lineBoundsAt(source, pos)
+	if !previous {
+		// Pass 1: from current line forward to EOF (including trailing empty line after '\n').
+		ls, le := curLS, curLE
+		firstLine := true
+		for {
+			minStart, strict := ls, false
+			if firstLine {
+				minStart, strict = pos, strictAfter
+				firstLine = false
+			}
+			if m, ok := findForwardInLine(ls, le, minStart, strict); ok {
+				return m, true
+			}
+			if le >= len(source) {
+				break
+			}
+			ls = le + 1
+			if ls == len(source) {
+				le = len(source)
+			} else if nl := strings.IndexByte(source[ls:], '\n'); nl >= 0 {
+				le = ls + nl
+			} else {
+				le = len(source)
+			}
+		}
+		// Pass 2: wrap from BOF up through curLS (to catch matches before pos on curLS too).
+		ls = 0
+		for {
+			le := len(source)
+			if nl := strings.IndexByte(source[ls:], '\n'); nl >= 0 {
+				le = ls + nl
+			}
+			if m, ok := findForwardInLine(ls, le, ls, false); ok {
+				return m, true
+			}
+			if ls >= curLS || le >= len(source) {
+				break
+			}
+			ls = le + 1
+		}
+		return editorFindMatch{}, false
+	}
+
+	// Backward pass 1: from current line back to BOF.
+	ls, le := curLS, curLE
+	firstLine := true
+	for {
+		maxStart := le + 1
+		if firstLine {
+			maxStart = pos
+			firstLine = false
+		}
+		if m, ok := findBackwardInLine(ls, le, maxStart); ok {
+			return m, true
+		}
+		if ls == 0 {
+			break
+		}
+		le = ls - 1
+		ls = strings.LastIndexByte(source[:le], '\n') + 1
+	}
+	// Backward pass 2: wrap from EOF (last line) back down to curLS.
+	le = len(source)
+	ls = strings.LastIndexByte(source, '\n') + 1
+	for {
+		if m, ok := findBackwardInLine(ls, le, le+1); ok {
+			return m, true
+		}
+		if ls <= curLS || ls == 0 {
+			break
+		}
+		le = ls - 1
+		ls = strings.LastIndexByte(source[:le], '\n') + 1
+	}
+	return editorFindMatch{}, false
+}
+
+// findMatchInSource locates the next or previous match relative to pos across
+// the full document (without the highlight cache cap), wrapping around at EOF/BOF.
+func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensitive, wholeWord, regex, inSelection bool, compiled *regexp.Regexp, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, int, bool) {
+	if query == "" || (inSelection && len(scopes) == 0) {
+		return editorFindMatch{}, -1, false
 	}
 
 	if !regex && caseSensitive {
+		var (
+			count     int
+			firstM    editorFindMatch
+			firstIdx  = -1
+			chosenM   editorFindMatch
+			chosenIdx = -1
+			lastM     editorFindMatch
+			lastIdx   = -1
+		)
 		for p := 0; p <= len(source)-len(query); {
 			i := strings.Index(source[p:], query)
 			if i < 0 {
@@ -393,59 +736,155 @@ func findMatchInSource(source, query string, caseSensitive, wholeWord, regex boo
 			}
 			start := p + i
 			end := start + len(query)
-			if !consider(editorFindMatch{Start: start, End: end}) {
-				break
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
+				m := editorFindMatch{Start: start, End: end}
+				idx := count
+				count++
+				if firstIdx < 0 {
+					firstM, firstIdx = m, idx
+				}
+				lastM, lastIdx = m, idx
+				if previous {
+					if m.Start < pos {
+						chosenM, chosenIdx = m, idx
+					} else if chosenIdx >= 0 {
+						break
+					}
+				} else if (strictAfter && m.Start > pos) || (!strictAfter && m.Start >= pos) {
+					chosenM, chosenIdx = m, idx
+					break
+				}
 			}
 			p = start + max(1, len(query))
 		}
-	} else if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
-		lowerNeedle := strings.ToLower(query)
-		hay := []byte(source)
-		for p := indexFoldASCII(hay, 0, lowerNeedle); p >= 0 && p <= len(hay)-len(lowerNeedle); {
-			start := p
-			end := start + len(lowerNeedle)
-			if !consider(editorFindMatch{Start: start, End: end}) {
-				break
-			}
-			p = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+		if chosenIdx >= 0 {
+			return chosenM, chosenIdx, true
 		}
-	} else {
-		re := compiled
-		if re == nil {
-			var err error
-			re, err = compileEditorFindPattern(query, caseSensitive, regex)
-			if err != nil {
-				return editorFindMatch{}, -1, false
-			}
-		}
-		if regex {
-			for _, m := range re.FindAllStringSubmatchIndex(source, -1) {
-				if !consider(editorFindMatch{Start: m[0], End: m[1], Submatches: m}) {
-					break
-				}
-			}
-		} else {
-			for _, m := range re.FindAllStringIndex(source, -1) {
-				if !consider(editorFindMatch{Start: m[0], End: m[1]}) {
-					break
-				}
-			}
-		}
-	}
-
-	if chosenIdx >= 0 {
-		return chosenM, chosenIdx, true
-	}
-	if previous {
-		if lastIdx >= 0 {
+		if previous && lastIdx >= 0 {
 			return lastM, lastIdx, true
+		}
+		if !previous && firstIdx >= 0 {
+			return firstM, firstIdx, true
 		}
 		return editorFindMatch{}, -1, false
 	}
-	if firstIdx >= 0 {
-		return firstM, firstIdx, true
+
+	if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
+		lowerNeedle := strings.ToLower(query)
+		hay := []byte(source)
+		var (
+			count     int
+			firstM    editorFindMatch
+			firstIdx  = -1
+			chosenM   editorFindMatch
+			chosenIdx = -1
+			lastM     editorFindMatch
+			lastIdx   = -1
+		)
+		for p := indexFoldASCII(hay, 0, lowerNeedle); p >= 0 && p <= len(hay)-len(lowerNeedle); {
+			start := p
+			end := start + len(lowerNeedle)
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
+				m := editorFindMatch{Start: start, End: end}
+				idx := count
+				count++
+				if firstIdx < 0 {
+					firstM, firstIdx = m, idx
+				}
+				lastM, lastIdx = m, idx
+				if previous {
+					if m.Start < pos {
+						chosenM, chosenIdx = m, idx
+					} else if chosenIdx >= 0 {
+						break
+					}
+				} else if (strictAfter && m.Start > pos) || (!strictAfter && m.Start >= pos) {
+					chosenM, chosenIdx = m, idx
+					break
+				}
+			}
+			p = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+		}
+		if chosenIdx >= 0 {
+			return chosenM, chosenIdx, true
+		}
+		if previous && lastIdx >= 0 {
+			return lastM, lastIdx, true
+		}
+		if !previous && firstIdx >= 0 {
+			return firstM, firstIdx, true
+		}
+		return editorFindMatch{}, -1, false
 	}
-	return editorFindMatch{}, -1, false
+
+	re := compiled
+	if re == nil {
+		var err error
+		re, err = compileEditorFindPattern(query, caseSensitive, regex)
+		if err != nil {
+			return editorFindMatch{}, -1, false
+		}
+	}
+
+	// Fast early-stopping line/chunk regex navigation when the pattern has no
+	// document-level anchors (\A/\z) and cannot span newlines.
+	if canByLine, anchorFree := analyzeEditorFindRegex(query, caseSensitive, regex); canByLine {
+		if m, ok := findRegexMatchByLine(source, re, regex, anchorFree, wholeWord, inSelection, scopes, pos, previous, strictAfter); ok {
+			return m, 0, true
+		}
+		return editorFindMatch{}, -1, false
+	}
+
+	// Multiline or document-anchored (\A/\z) regex: cache full-document matches
+	// per (buffer, version, query, options, scopes) so repeated navigation is O(log M).
+	var all []editorFindMatch
+	if a != nil && b != nil && a.findRegexCache != nil &&
+		a.findRegexCache.Buffer == b &&
+		a.findRegexCache.Version == b.Version &&
+		a.findRegexCache.Query == query &&
+		a.findRegexCache.CaseSensitive == caseSensitive &&
+		a.findRegexCache.WholeWord == wholeWord &&
+		a.findRegexCache.Regex == regex &&
+		a.findRegexCache.InSelection == inSelection &&
+		scopesEqual(a.findRegexCache.Scopes, scopes) {
+		all = a.findRegexCache.Matches
+	} else {
+		all, _, _, _ = computeEditorFindMatchesWithLimit(source, query, caseSensitive, wholeWord, regex, inSelection, scopes, 0)
+		if a != nil && b != nil {
+			a.findRegexCache = &findRegexMatchCache{
+				Buffer:        b,
+				Version:       b.Version,
+				Query:         query,
+				CaseSensitive: caseSensitive,
+				WholeWord:     wholeWord,
+				Regex:         regex,
+				InSelection:   inSelection,
+				Scopes:        append([]editorFindMatch(nil), scopes...),
+				Matches:       all,
+			}
+		}
+	}
+	if len(all) == 0 {
+		return editorFindMatch{}, -1, false
+	}
+	var idx int
+	if previous {
+		idx = sort.Search(len(all), func(i int) bool { return all[i].Start >= pos }) - 1
+		if idx < 0 {
+			idx = len(all) - 1
+		}
+	} else {
+		idx = sort.Search(len(all), func(i int) bool {
+			if strictAfter {
+				return all[i].Start > pos
+			}
+			return all[i].Start >= pos
+		})
+		if idx >= len(all) {
+			idx = 0
+		}
+	}
+	return all[idx], idx, true
 }
 
 func expandMatchReplacement(source string, m editorFindMatch, compiled *regexp.Regexp, replacement string, isRegex bool) string {
@@ -479,7 +918,7 @@ func snapMatchSelection(source string, start, end int) text.Selection {
 
 // File find helper retained for unit compatibility.
 func fileMatches(source, query string) []int {
-	ms, _, _, _ := computeEditorFindMatches(source, query, true, false, false, nil)
+	ms, _, _, _ := computeEditorFindMatches(source, query, true, false, false, false, nil)
 	if len(ms) == 0 {
 		return nil
 	}
@@ -648,6 +1087,7 @@ func (a *App) closeEditorFind() {
 	a.cancelEditorFindAsync(f)
 	a.clearEditorFindScopes(f.Buffer)
 	a.editorFind = nil
+	a.findRegexCache = nil
 	a.invalidate()
 }
 
@@ -659,8 +1099,30 @@ func (a *App) cancelEditorFindAsync(f *editorFindState) {
 		f.SearchCancel()
 		f.SearchCancel = nil
 	}
+	// Bump SearchSeq so any already-queued UI callback from a cancelled or
+	// superseded background search is discarded without mutating state.
+	f.SearchSeq++
 	f.SearchDue = zeroTime
 	f.Searching = false
+}
+
+func (a *App) recordFindMatchLanding(d *editor.Document, m editorFindMatch, query string, regex bool) {
+	if d == nil || d.Buffer == nil {
+		a.findZeroWidth = findZeroWidthState{}
+		return
+	}
+	if m.Start == m.End {
+		a.findZeroWidth = findZeroWidthState{
+			Doc:     d,
+			Version: d.Buffer.Version,
+			Offset:  m.Start,
+			Query:   query,
+			Regex:   regex,
+			Valid:   true,
+		}
+		return
+	}
+	a.findZeroWidth = findZeroWidthState{}
 }
 
 func (a *App) nextEditorFindWake() time.Time {
@@ -694,10 +1156,8 @@ func (a *App) onEditorFindDocumentChanged(d *editor.Document) {
 		f.Buffer = d.Buffer
 		f.InSelection = false
 	}
-	if f.InSelection && len(a.editorFindScopes(d.Buffer)) == 0 {
-		f.InSelection = false
-	}
-	// Do not forcibly hijack cursor while user edits text non-blockingly.
+	// Do not forcibly hijack cursor while user edits text non-blockingly, and keep
+	// InSelection enabled (yielding 0 matches) if the selected scope was deleted empty.
 	a.refreshEditorFind(false, false)
 }
 
@@ -745,6 +1205,7 @@ func (a *App) refreshEditorFind(jump, inclusive bool) {
 	b := f.Doc.Buffer
 	f.Buffer = b
 	f.PreviewValid = false
+	f.QuerySeq++
 	a.findQuery = f.Query
 	a.findReplace = f.Replace
 	a.findCase = f.CaseSensitive
@@ -754,6 +1215,7 @@ func (a *App) refreshEditorFind(jump, inclusive bool) {
 	if f.Query == "" {
 		a.cancelEditorFindAsync(f)
 		f.Version = b.Version
+		f.ResultSeq = f.QuerySeq
 		f.Matches = nil
 		f.Truncated = false
 		f.clearActiveMatch()
@@ -775,12 +1237,10 @@ func (a *App) refreshEditorFind(jump, inclusive bool) {
 
 	a.cancelEditorFindAsync(f)
 	scopes := a.editorFindScopes(b)
-	if f.InSelection && len(scopes) == 0 {
-		f.InSelection = false
-	}
 	source := b.String()
-	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, scopes)
+	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, scopes)
 	f.Version = b.Version
+	f.ResultSeq = f.QuerySeq
 	f.Matches = matches
 	f.Truncated = truncated
 	f.Compiled = compiled
@@ -801,12 +1261,14 @@ func (a *App) startAsyncEditorFind(f *editorFindState, jump bool) {
 	f.SearchSeq++
 	f.Searching = true
 	seq := f.SearchSeq
+	querySeq := f.QuerySeq
 	doc := f.Doc
 	version := b.Version
 	query := f.Query
 	caseSensitive := f.CaseSensitive
 	wholeWord := f.WholeWord
 	regex := f.Regex
+	inSelection := f.InSelection
 	scopes := a.editorFindScopes(b)
 	snap := b.Snapshot()
 
@@ -823,18 +1285,19 @@ func (a *App) startAsyncEditorFind(f *editorFindState, jump bool) {
 		if ctx.Err() != nil {
 			return
 		}
-		matches, truncated, compiled, regexErr := computeEditorFindMatches(source, query, caseSensitive, wholeWord, regex, scopes)
+		matches, truncated, compiled, regexErr := computeEditorFindMatches(source, query, caseSensitive, wholeWord, regex, inSelection, scopes)
 		if ctx.Err() != nil {
 			return
 		}
 		a.post(func() {
 			cur := a.editorFind
-			if cur != f || cur.SearchSeq != seq || cur.Doc != doc || doc.Buffer != b || b.Version != version {
+			if cur != f || cur.SearchSeq != seq || cur.QuerySeq != querySeq || cur.Doc != doc || doc.Buffer != b || b.Version != version {
 				return
 			}
 			cur.Searching = false
 			cur.SearchCancel = nil
 			cur.Version = version
+			cur.ResultSeq = querySeq
 			cur.Matches = matches
 			cur.Truncated = truncated
 			cur.Compiled = compiled
@@ -883,10 +1346,12 @@ func (a *App) reconcileEditorFindCurrent(f *editorFindState, source string, jump
 		f.setActiveMatch(idx, chosen)
 	} else if f.Truncated {
 		var scopes []editorFindMatch
+		var b *text.Buffer
 		if f.Doc != nil && f.Doc.Buffer != nil {
-			scopes = a.editorFindScopes(f.Doc.Buffer)
+			b = f.Doc.Buffer
+			scopes = a.editorFindScopes(b)
 		}
-		if m, _, ok := findMatchInSource(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, pos, false, false); ok {
+		if m, _, ok := a.findMatchInSource(b, source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, f.Compiled, scopes, pos, false, false); ok {
 			chosen = m
 			f.setActiveMatch(indexInCachedMatches(f.Matches, m), m)
 		} else {
@@ -899,6 +1364,7 @@ func (a *App) reconcileEditorFindCurrent(f *editorFindState, source string, jump
 	}
 	if jump && v != nil && v.Doc == f.Doc {
 		v.Selections = []text.Selection{snapMatchSelection(source, chosen.Start, chosen.End)}
+		a.recordFindMatchLanding(v.Doc, chosen, f.Query, f.Regex)
 		a.reveal()
 	}
 }
@@ -909,17 +1375,15 @@ func (a *App) ensureEditorFindSync() bool {
 		return false
 	}
 	b := f.Doc.Buffer
-	if f.Version == b.Version && !f.Searching && f.SearchDue.IsZero() {
+	if f.resultsFresh(b) && !f.Searching && f.SearchDue.IsZero() {
 		return true
 	}
 	a.cancelEditorFindAsync(f)
 	scopes := a.editorFindScopes(b)
-	if f.InSelection && len(scopes) == 0 {
-		f.InSelection = false
-	}
 	source := b.String()
-	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, scopes)
+	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, scopes)
 	f.Version = b.Version
+	f.ResultSeq = f.QuerySeq
 	f.Matches = matches
 	f.Truncated = truncated
 	f.Compiled = compiled
@@ -1014,7 +1478,7 @@ func (a *App) stepEditorFind(previous bool) bool {
 					pos = activeM.End
 				}
 			}
-			m, _, ok := findMatchInSource(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, pos, previous, strictAfter)
+			m, _, ok := a.findMatchInSource(v.Doc.Buffer, source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, f.Compiled, scopes, pos, previous, strictAfter)
 			if !ok {
 				f.clearActiveMatch()
 				return false
@@ -1026,6 +1490,7 @@ func (a *App) stepEditorFind(previous bool) bool {
 
 	f.setActiveMatch(nextIdx, nextM)
 	v.Selections = []text.Selection{snapMatchSelection(source, nextM.Start, nextM.End)}
+	a.recordFindMatchLanding(v.Doc, nextM, f.Query, f.Regex)
 	f.TypingAnchor = nextM.Start
 	f.HasTypingAnchor = true
 	a.reveal()
@@ -1038,17 +1503,26 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || query == "" {
 		return -1
 	}
-	source := v.Doc.Buffer.String()
+	b := v.Doc.Buffer
+	source := b.String()
 	lo, hi := v.Selections[0].Range()
 	position := hi
 	if inclusive || previous {
 		position = lo
 	}
-	m, index, ok := findMatchInSource(source, query, a.findCase, a.findWord, a.findRegex, nil, nil, position, previous, false)
+	strictAfter := !previous && !inclusive && lo == hi &&
+		a.findZeroWidth.Valid &&
+		a.findZeroWidth.Doc == v.Doc &&
+		a.findZeroWidth.Version == b.Version &&
+		a.findZeroWidth.Offset == lo &&
+		a.findZeroWidth.Query == query &&
+		a.findZeroWidth.Regex == a.findRegex
+	m, index, ok := a.findMatchInSource(b, source, query, a.findCase, a.findWord, a.findRegex, false, nil, nil, position, previous, strictAfter)
 	if !ok {
 		return -1
 	}
 	v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
+	a.recordFindMatchLanding(v.Doc, m, query, a.findRegex)
 	a.reveal()
 	return index
 }
@@ -1165,7 +1639,7 @@ func (a *App) replaceCurrentEditorFind() {
 			nextIdx = idx
 		} else if f.Truncated {
 			scopes := a.editorFindScopes(b)
-			if found, _, foundOK := findMatchInSource(newSource, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, caret, false, strictAdvance); foundOK {
+			if found, _, foundOK := a.findMatchInSource(b, newSource, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, f.Compiled, scopes, caret, false, strictAdvance); foundOK {
 				nextM = found
 				nextIdx = indexInCachedMatches(f.Matches, found)
 			} else {
@@ -1178,6 +1652,7 @@ func (a *App) replaceCurrentEditorFind() {
 		}
 		f.setActiveMatch(nextIdx, nextM)
 		v.Selections = []text.Selection{snapMatchSelection(newSource, nextM.Start, nextM.End)}
+		a.recordFindMatchLanding(v.Doc, nextM, f.Query, f.Regex)
 		f.TypingAnchor = nextM.Start
 		f.HasTypingAnchor = true
 		a.reveal()
@@ -1207,7 +1682,7 @@ func (a *App) replaceAllEditorFind() {
 	compiled := f.Compiled
 	if f.Truncated {
 		var regexErr string
-		allMatches, _, compiled, regexErr = computeEditorFindMatchesWithLimit(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, a.editorFindScopes(b), 0)
+		allMatches, _, compiled, regexErr = computeEditorFindMatchesWithLimit(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.InSelection, a.editorFindScopes(b), 0)
 		if regexErr != "" {
 			a.notify("Invalid regex: " + regexErr)
 			return
@@ -1241,12 +1716,12 @@ func (a *App) editorFindActivePreview(f *editorFindState) (string, bool) {
 	if f == nil || !f.ReplaceMode || f.Query == "" || f.RegexErr != "" || f.Doc == nil || f.Doc.Buffer == nil {
 		return "", false
 	}
-	m, ok := f.activeMatch()
-	if !ok {
+	b := f.Doc.Buffer
+	if !f.resultsFresh(b) {
 		return "", false
 	}
-	b := f.Doc.Buffer
-	if f.Version != b.Version {
+	m, ok := f.activeMatch()
+	if !ok {
 		return "", false
 	}
 	if f.PreviewValid &&
@@ -1285,8 +1760,11 @@ func (a *App) editorFindReplacePreviewForRow(d *editor.Document, row int) (edito
 	if f == nil || f.Doc != d || !f.ReplaceMode || d == nil || d.Buffer == nil {
 		return editor.InlineVirtual{}, false
 	}
+	if !f.resultsFresh(d.Buffer) || f.RegexErr != "" {
+		return editor.InlineVirtual{}, false
+	}
 	m, ok := f.activeMatch()
-	if !ok || f.Version != d.Buffer.Version || f.RegexErr != "" {
+	if !ok {
 		return editor.InlineVirtual{}, false
 	}
 	b := d.Buffer
@@ -1305,10 +1783,10 @@ func (a *App) editorFindReplacePreviewForRow(d *editor.Document, row int) (edito
 	}, true
 }
 
-// editorFindForDoc returns the active editorFindState when its match slice matches d's current buffer.
+// editorFindForDoc returns the active editorFindState when its match slice matches d's current buffer and query generation.
 func (a *App) editorFindForDoc(d *editor.Document) *editorFindState {
 	f := a.editorFind
-	if f == nil || d == nil || d.Buffer == nil || f.Doc != d || f.Buffer != d.Buffer || f.Version != d.Buffer.Version {
+	if f == nil || d == nil || d.Buffer == nil || f.Doc != d || !f.resultsFresh(d.Buffer) {
 		return nil
 	}
 	return f
@@ -1787,7 +2265,7 @@ func (a *App) editorFindMouse(x, y int, fresh bool, wheel int) bool {
 }
 
 func (a *App) editorFindActiveMatchScreenPos(p *pane, v *editor.View, f *editorFindState) (matchX, matchEndX, matchY int, ok bool) {
-	if p == nil || v == nil || f == nil || v.Doc != f.Doc {
+	if p == nil || v == nil || f == nil || v.Doc != f.Doc || !f.resultsFresh(v.Doc.Buffer) {
 		return 0, 0, 0, false
 	}
 	m, has := f.activeMatch()

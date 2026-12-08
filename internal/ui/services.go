@@ -472,6 +472,7 @@ func (a *App) startLanguage(d *editor.Document) {
 						}
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
 						a.clearLSPProgressForServer(key)
+						a.clearDocHighlightsForClient(client)
 						for doc, c := range a.opened {
 							if c == client {
 								delete(a.opened, doc)

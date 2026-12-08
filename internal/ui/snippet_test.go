@@ -459,3 +459,30 @@ func TestSnippetReviewRegressions(t *testing.T) {
 		t.Fatalf("cursor shifted after adjacent outer mirror sync: active=%v head=%d", b4.snippetActive(), b4.view().Head())
 	}
 }
+
+func TestSnippetRedoRestoresSplitCoincidentMirrors(t *testing.T) {
+	a, _ := testApp(t)
+	acceptTestSnippet(t, a, "dup2", "fn($1$1,${2:n})$0")
+	typeSnippetChars(a, "x")
+	if got := a.view().Doc.Buffer.String(); got != "fn(xx,n)" {
+		t.Fatalf("after typing x = %q, want %q", got, "fn(xx,n)")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlZ, "", tcell.ModCtrl))
+	if got := a.view().Doc.Buffer.String(); got != "fn(,n)" {
+		t.Fatalf("after undo = %q, want %q", got, "fn(,n)")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlY, "", tcell.ModCtrl))
+	if got := a.view().Doc.Buffer.String(); got != "fn(xx,n)" {
+		t.Fatalf("after redo = %q, want %q", got, "fn(xx,n)")
+	}
+	// Tab to $2 ("n") then Shift+Tab back to $1: both adjacent mirrors must keep separate spans [3,4] and [4,5].
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a.key(tcell.NewEventKey(tcell.KeyBacktab, "", tcell.ModShift))
+	if len(a.view().Selections) != 2 {
+		t.Fatalf("expected 2 separate selections for $1 after redo+Tab+Shift+Tab, got %+v", a.view().Selections)
+	}
+	typeSnippetChars(a, "y")
+	if got := a.view().Doc.Buffer.String(); got != "fn(yy,n)" {
+		t.Fatalf("typing y after redo+Shift+Tab = %q, want %q", got, "fn(yy,n)")
+	}
+}

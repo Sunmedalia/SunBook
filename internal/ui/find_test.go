@@ -516,3 +516,170 @@ func TestEditorFindReviewRegressions(t *testing.T) {
 		t.Fatalf("async search completion scrolled viewport unexpectedly: top=%d", a.view().Top)
 	}
 }
+
+func TestEditorFindSecondReviewRegressions(t *testing.T) {
+	// 1. Emptied Find in Selection scope must yield 0 matches instead of leaking edits outside selection.
+	a, _ := testApp(t)
+	insertSource(a, "hit\nhit\nlast")
+	a.view().Selections = []text.Selection{{Anchor: 0, Head: len("hit\n")}}
+	a.find(true)
+	if !a.editorFind.InSelection {
+		t.Fatal("expected Find in Selection enabled for line+newline selection")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a.paste(`hit\n`)
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0)) // Replace field (empty)
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if got := a.view().Doc.Buffer.String(); got != "hit\nlast" {
+		t.Fatalf("first replace in selection = %q, want %q", got, "hit\nlast")
+	}
+	if !a.editorFind.InSelection || len(a.editorFind.Matches) != 0 {
+		t.Fatalf("emptied selection scope should stay enabled with 0 matches: inSel=%v matches=%d", a.editorFind.InSelection, len(a.editorFind.Matches))
+	}
+	// Pressing Enter again must NOT delete the second line outside the selection.
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if got := a.view().Doc.Buffer.String(); got != "hit\nlast" {
+		t.Fatalf("second replace after scope emptied mutated outside selection: got %q, want %q", got, "hit\nlast")
+	}
+	// Explicitly toggling Find in Selection off restores full-file matching.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "l", tcell.ModAlt))
+	if a.editorFind.InSelection || len(a.editorFind.Matches) != 1 {
+		t.Fatalf("toggling InSelection off should restore full-file matches: inSel=%v matches=%d", a.editorFind.InSelection, len(a.editorFind.Matches))
+	}
+
+	// 2. Cancelled/superseded async search callback already queued in a.updates must NOT overwrite active match.
+	a2, _ := testApp(t)
+	big2 := "hit hit hit\n" + strings.Repeat("ordinary filler line\n", 15000)
+	insertSource(a2, big2)
+	a2.view().Set(0, false)
+	a2.find(true)
+	a2.paste("hit")
+	if !a2.editorFind.Searching {
+		t.Fatal("expected async search active for >256 KiB buffer")
+	}
+	// Wait until the background goroutine has posted its result callback onto a2.updates without draining it.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(a2.updates) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(a2.updates) == 0 {
+		t.Fatal("background async search did not enqueue UI callback in time")
+	}
+	// Press F3 twice before draining queued updates -> sync search takes over and selects 2nd "hit" ([4,7]).
+	a2.repeatFind(false)
+	a2.repeatFind(false)
+	lo, hi := a2.view().Selections[0].Range()
+	if lo != 4 || hi != 7 {
+		t.Fatalf("expected 2nd hit [4,7] selected after two F3s, got [%d,%d]", lo, hi)
+	}
+	// Now drain all queued UI callbacks (including the superseded async callback).
+	for len(a2.updates) > 0 {
+		fn := <-a2.updates
+		fn()
+	}
+	activeM, ok := a2.editorFind.activeMatch()
+	if !ok || activeM.Start != 4 || activeM.End != 7 {
+		t.Fatalf("cancelled async callback overwrote active match: got %+v (ok=%v), want [4,7]", activeM, ok)
+	}
+	// Single replace must replace the 2nd "hit", not the 3rd.
+	a2.editorFind.Replace = "REPL"
+	a2.replaceCurrentEditorFind()
+	if !strings.HasPrefix(a2.view().Doc.Buffer.String(), "hit REPL hit\n") {
+		t.Fatalf("single replace used wrong target: got prefix %q", a2.view().Doc.Buffer.String()[:20])
+	}
+
+	// 3. Adjacent scopes [0,1) and [1,3) must match "x" in the second scope and handle zero-width boundaries.
+	adjScopes := []editorFindMatch{{Start: 0, End: 1}, {Start: 1, End: 3}}
+	ms, _, _, errMsg := computeEditorFindMatches("axb", "x", true, false, false, true, adjScopes)
+	if errMsg != "" || len(ms) != 1 || ms[0].Start != 1 || ms[0].End != 2 {
+		t.Fatalf("adjacent scopes missed second-scope match: ms=%+v err=%q", ms, errMsg)
+	}
+	msZW, _, _, errMsg := computeEditorFindMatches("axb", `\b`, true, false, true, true, adjScopes)
+	if errMsg != "" || len(msZW) != 2 || msZW[0].Start != 0 || msZW[1].Start != 3 {
+		t.Fatalf("adjacent scopes zero-width \\b = %+v err=%q", msZW, errMsg)
+	}
+
+	// 4. Closed find bar F3 must advance past a zero-width match (e.g. ^), while keeping normal cursor behavior.
+	a3, _ := testApp(t)
+	insertSource(a3, "line0\nline1\nline2")
+	a3.view().Set(0, false)
+	a3.find(false)
+	a3.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a3.paste("^")
+	if lo, hi := a3.view().Selections[0].Range(); lo != 0 || hi != 0 {
+		t.Fatalf("initial ^ match = [%d,%d], want [0,0]", lo, hi)
+	}
+	a3.key(tcell.NewEventKey(tcell.KeyEsc, "", 0)) // unfocus
+	a3.key(tcell.NewEventKey(tcell.KeyEsc, "", 0)) // close
+	if a3.editorFind != nil {
+		t.Fatal("expected find bar closed")
+	}
+	a3.repeatFind(false) // F3 -> must advance to line1 (offset 6)
+	if lo, hi := a3.view().Selections[0].Range(); lo != 6 || hi != 6 {
+		t.Fatalf("F3 after closing find bar stayed stuck on zero-width match: got [%d,%d], want [6,6]", lo, hi)
+	}
+	a3.repeatFind(false) // F3 -> line2 (offset 12)
+	if lo, hi := a3.view().Selections[0].Range(); lo != 12 || hi != 12 {
+		t.Fatalf("second F3 got [%d,%d], want [12,12]", lo, hi)
+	}
+	// Normal manually placed cursor at line1 start (offset 6, while last landing was 12) hits line1 first.
+	a3.view().Set(6, false)
+	a3.repeatFind(false)
+	if lo, hi := a3.view().Selections[0].Range(); lo != 6 || hi != 6 {
+		t.Fatalf("manual cursor F3 should hit current line start [6,6], got [%d,%d]", lo, hi)
+	}
+
+	// 5. Stale replace preview and highlights must be hidden while async search for a newer query is pending.
+	a4, _ := testApp(t)
+	big4 := "(foo) bar\n" + strings.Repeat("filler line here\n", 16000)
+	insertSource(a4, big4)
+	a4.view().Set(0, false)
+	a4.find(true)
+	a4.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a4.paste("(foo)")
+	a4.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a4.paste("<$1>")
+	waitUIUntil(t, a4, 3*time.Second, func() bool {
+		return a4.editorFind != nil && !a4.editorFind.Searching && len(a4.editorFind.Matches) == 1
+	})
+	if prev, ok := a4.editorFindActivePreview(a4.editorFind); !ok || prev != "<foo>" {
+		t.Fatalf("expected initial preview <foo>, got %q ok=%v", prev, ok)
+	}
+	// Edit query to non-matching "x(foo)"; before async completes, stale preview & highlights MUST be hidden.
+	a4.editorFind.FocusedField = findFieldQuery
+	a4.editorFind.QueryCursor = 0
+	a4.paste("x")
+	if !a4.editorFind.Searching {
+		t.Fatal("expected async search pending after changing query")
+	}
+	if prev, ok := a4.editorFindActivePreview(a4.editorFind); ok {
+		t.Fatalf("stale replace preview leaked while new query is searching: %q", prev)
+	}
+	if _, ok := a4.editorFindReplacePreviewForRow(a4.view().Doc, 0); ok {
+		t.Fatal("stale inline replace preview leaked while new query is searching")
+	}
+	if a4.editorFindForDoc(a4.view().Doc) != nil {
+		t.Fatal("stale find matches leaked to renderer while new query is searching")
+	}
+
+	// 6. Early-stopping beyond-cap regex navigation avoids full-file FindAll on huge buffers.
+	a5, _ := testApp(t)
+	hugeMulti := strings.Repeat("x\n", 50000)
+	insertSource(a5, hugeMulti)
+	targetOff := 49999 * 2
+	m, _, ok := a5.findMatchInSource(a5.view().Doc.Buffer, hugeMulti, "(x)", true, false, true, false, nil, nil, targetOff, false, false)
+	if !ok || m.Start != targetOff || m.End != targetOff+1 || len(m.Submatches) != 4 || m.Submatches[2] != targetOff {
+		t.Fatalf("multiline early-stop regex match = %+v ok=%v, want start=%d", m, ok, targetOff)
+	}
+	hugeSingle := strings.Repeat("x ", 50000)
+	insertSource(a5, hugeSingle)
+	singleOff := 49999 * 2
+	m2, _, ok2 := a5.findMatchInSource(a5.view().Doc.Buffer, hugeSingle, "(x)", true, false, true, false, nil, nil, singleOff, false, false)
+	if !ok2 || m2.Start != singleOff || m2.End != singleOff+1 || len(m2.Submatches) != 4 {
+		t.Fatalf("single-line large regex forward match = %+v ok=%v, want start=%d", m2, ok2, singleOff)
+	}
+	m3, _, ok3 := a5.findMatchInSource(a5.view().Doc.Buffer, hugeSingle, "(x)", true, false, true, false, nil, nil, singleOff, true, false)
+	if !ok3 || m3.Start != singleOff-2 || m3.End != singleOff-1 {
+		t.Fatalf("single-line large regex backward match = %+v ok=%v, want start=%d", m3, ok3, singleOff-2)
+	}
+}

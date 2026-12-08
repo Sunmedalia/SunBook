@@ -347,6 +347,8 @@ type App struct {
 	lspProgressFrame                                      int
 	lspProgressDue                                        time.Time
 	docHighlight                                          *docHighlightState
+	docHighlightReqDoc                                    *editor.Document
+	docHighlightReqClient                                 *lsp.Client
 	docHighlightDue                                       time.Time
 	docHighlightCancel                                    context.CancelFunc
 	docHighlightSeq                                       uint64
@@ -420,6 +422,8 @@ type App struct {
 	findReplace                                           string
 	findCase, findWord, findRegex                         bool
 	editorFind                                            *editorFindState
+	findZeroWidth                                         findZeroWidthState
+	findRegexCache                                        *findRegexMatchCache
 	searchQuery                                           string
 	searchCursor, searchOffset, searchSelected, searchTop int
 	searchInputRect                                       rect

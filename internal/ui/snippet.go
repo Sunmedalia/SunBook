@@ -30,6 +30,12 @@ type snippetMarkRef struct {
 	LastEnd   int
 }
 
+type snippetMarkSnapshot struct {
+	MarkID uint64
+	Start  int
+	End    int
+}
+
 type snippetSession struct {
 	ID          uint64
 	Namespace   string
@@ -44,6 +50,7 @@ type snippetSession struct {
 	ChoiceOpen  bool
 	ChoiceTop   int
 	ChoiceRect  rect
+	MarkHistory map[uint64][]snippetMarkSnapshot
 }
 
 func (a *App) buildSnippetContext(d *editor.Document, offset int) editor.SnippetContext {
@@ -222,6 +229,50 @@ func (a *App) startSnippetSession(v *editor.View, parsed editor.ParsedSnippet, b
 	a.snippetStack = append(a.snippetStack, sess)
 	a.clearInlineCompletion()
 	a.activateSnippetStop(sess, 0)
+	sess.saveMarkSnapshot()
+}
+
+func (sess *snippetSession) saveMarkSnapshot() {
+	if sess == nil || sess.Buffer == nil {
+		return
+	}
+	ms := sess.Buffer.Marks()
+	snap := make([]snippetMarkSnapshot, 0, len(sess.Marks))
+	for i := range sess.Marks {
+		ref := &sess.Marks[i]
+		if ref.Dead {
+			continue
+		}
+		if m, ok := ms.Get(ref.MarkID); ok {
+			snap = append(snap, snippetMarkSnapshot{
+				MarkID: ref.MarkID,
+				Start:  m.Start,
+				End:    m.End,
+			})
+		}
+	}
+	if sess.MarkHistory == nil {
+		sess.MarkHistory = make(map[uint64][]snippetMarkSnapshot)
+	}
+	sess.MarkHistory[sess.Buffer.HistoryCursorID()] = snap
+}
+
+func (sess *snippetSession) restoreMarkSnapshot() bool {
+	if sess == nil || sess.Buffer == nil || len(sess.MarkHistory) == 0 {
+		return false
+	}
+	snap, ok := sess.MarkHistory[sess.Buffer.HistoryCursorID()]
+	if !ok {
+		return false
+	}
+	ms := sess.Buffer.Marks()
+	bLen := sess.Buffer.Len()
+	for _, item := range snap {
+		s := max(0, min(item.Start, bLen))
+		e := max(s, min(item.End, bLen))
+		ms.SetSpan(item.MarkID, s, e)
+	}
+	return true
 }
 
 func (sess *snippetSession) liveMarksForIndex(stopIdx int) ([]text.Mark, []int) {
@@ -658,6 +709,7 @@ func (a *App) applySnippetChoice(sess *snippetSession) {
 	}
 	sess.applyGravities()
 	sess.syncMarkCoords()
+	sess.saveMarkSnapshot()
 	a.reveal()
 	a.invalidate()
 }
@@ -810,11 +862,16 @@ func (a *App) onSnippetBufferChanged(d *editor.Document) {
 				}
 			}
 		}
-		if isTop && !a.snippetInUndoRedo && !a.snippetApplyingChoice && a.view() == sess.View {
-			a.syncCoincidentActiveMirrors(sess)
-		}
-		if !a.snippetInUndoRedo && a.view() == sess.View {
-			a.syncAncestorSnippetMirrors(sess)
+		inUndoRedo := a.snippetInUndoRedo || b.LastOpWasUndoRedo()
+		if inUndoRedo {
+			sess.restoreMarkSnapshot()
+		} else {
+			if isTop && !a.snippetApplyingChoice && a.view() == sess.View {
+				a.syncCoincidentActiveMirrors(sess)
+			}
+			if a.view() == sess.View {
+				a.syncAncestorSnippetMirrors(sess)
+			}
 		}
 		sess.syncMarkCoords()
 		if sess.ActivePos < 0 || sess.ActivePos >= len(sess.StopOrder) {
@@ -831,6 +888,9 @@ func (a *App) onSnippetBufferChanged(d *editor.Document) {
 			continue
 		}
 		sess.applyGravities()
+		if !inUndoRedo {
+			sess.saveMarkSnapshot()
+		}
 	}
 }
 
