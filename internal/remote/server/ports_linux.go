@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	maxLinuxProcScanPIDs   = 2048
-	linuxProcScanBudget    = 200 * time.Millisecond
+	maxLinuxProcScanPIDs = 2048
+	linuxProcScanBudget  = 200 * time.Millisecond
 )
 
 func detectListeningPorts(ctx context.Context, _ bool) protocol.NetListPortsResult {

@@ -38,7 +38,7 @@ func (c *muxNetConn) Close() error {
 	}
 	return c.stream.Reset()
 }
-func (c *muxNetConn) CloseWrite() error { return c.stream.CloseWrite() }
+func (c *muxNetConn) CloseWrite() error                { return c.stream.CloseWrite() }
 func (c *muxNetConn) LocalAddr() net.Addr              { return muxAddr("sunbook-local") }
 func (c *muxNetConn) RemoteAddr() net.Addr             { return muxAddr(c.remote) }
 func (c *muxNetConn) SetDeadline(time.Time) error      { return nil }

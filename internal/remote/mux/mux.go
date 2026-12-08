@@ -29,10 +29,10 @@ const (
 )
 
 const (
-	headerSize     = 10
-	maxFrameLen    = 4 << 20 // 4 MiB hard cap per frame
-	maxChunkSize   = 32 * 1024
-	initialWindow  = 256 * 1024
+	headerSize         = 10
+	maxFrameLen        = 4 << 20 // 4 MiB hard cap per frame
+	maxChunkSize       = 32 * 1024
+	initialWindow      = 256 * 1024
 	controlWindow      = 8 << 20
 	windowRefillAt     = 64 * 1024
 	maxResetTombstones = 8192
@@ -63,8 +63,8 @@ type Session struct {
 	resetStreams map[uint32]struct{}
 	resetOrder   []uint32
 	closed       bool
-	closeCh  chan struct{}
-	closeErr error
+	closeCh      chan struct{}
+	closeErr     error
 
 	hiWrite   chan frame
 	loWrite   chan frame
@@ -92,16 +92,16 @@ func NewServer(rw io.ReadWriteCloser) *Session {
 
 func newSession(rw io.ReadWriteCloser, isServer bool) *Session {
 	s := &Session{
-		rw:          rw,
+		rw:           rw,
 		isServer:     isServer,
 		streams:      make(map[uint32]*Stream),
 		resetStreams: make(map[uint32]struct{}),
 		closeCh:      make(chan struct{}),
-		hiWrite:     make(chan frame, 512),
-		loWrite:     make(chan frame, 512),
-		writeWake:   make(chan struct{}, 1),
-		pingWaiters: make(map[uint64]chan struct{}),
-		done:        make(chan struct{}),
+		hiWrite:      make(chan frame, 512),
+		loWrite:      make(chan frame, 512),
+		writeWake:    make(chan struct{}, 1),
+		pingWaiters:  make(map[uint64]chan struct{}),
+		done:         make(chan struct{}),
 	}
 	if isServer {
 		s.nextID.Store(2)

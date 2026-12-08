@@ -32,12 +32,12 @@ import (
 
 // Options configures a headless remote server instance.
 type Options struct {
-	SocketPath   string
-	TokenFile    string
-	Token        string // optional pre-set token (mainly for tests)
-	PIDFile      string
-	Version      string
-	BuildID      string
+	SocketPath          string
+	TokenFile           string
+	Token               string // optional pre-set token (mainly for tests)
+	PIDFile             string
+	Version             string
+	BuildID             string
 	IdleTimeout         time.Duration
 	SkipEnvProbe        bool
 	PortProbeFunc       func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
