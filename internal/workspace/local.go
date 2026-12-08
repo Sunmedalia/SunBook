@@ -94,7 +94,17 @@ func (l *LocalBackend) effectiveToolsDir() string {
 	return config.Default().ToolsDir()
 }
 
+func (l *LocalBackend) resolverFor(ctx context.Context) *toolpath.Resolver {
+	if toolpath.HasResolver(ctx) {
+		return toolpath.FromContext(ctx)
+	}
+	return l.ToolResolver()
+}
+
 func (l *LocalBackend) toolCtx(ctx context.Context) context.Context {
+	if toolpath.HasResolver(ctx) {
+		return ctx
+	}
 	return toolpath.WithResolver(ctx, l.ToolResolver())
 }
 
@@ -590,7 +600,7 @@ func (l *LocalBackend) StartLSP(ctx context.Context, root string, server config.
 
 func (l *LocalBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, opts ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
 	return lsp.StartWithOptions(ctx, root, server, lsp.StartOptions{
-		Resolver:      l.ToolResolver(),
+		Resolver:      l.resolverFor(ctx),
 		Trusted:       opts.Trusted,
 		PythonPath:    opts.PythonPath,
 		ExtraPaths:    opts.ExtraPaths,
@@ -603,7 +613,7 @@ func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content s
 }
 
 func (l *LocalBackend) FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts ToolExecOptions) (string, error) {
-	r := l.ToolResolver()
+	r := l.resolverFor(ctx)
 	res, err := r.Resolve(toolpath.ResolveRequest{
 		ToolID:            "ruff",
 		Primary:           toolpath.Candidate{Command: "ruff"},
@@ -642,13 +652,13 @@ func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal
 	return terminal.StartWithOptions(opts)
 }
 
-func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
-	return l.DoctorWithOptions(context.Background(), cfg, config.DoctorOptions{})
+func (l *LocalBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {
+	return l.DoctorWithOptions(ctx, cfg, config.DoctorOptions{})
 }
 
-func (l *LocalBackend) DoctorWithOptions(_ context.Context, cfg config.Config, opts config.DoctorOptions) (string, error) {
+func (l *LocalBackend) DoctorWithOptions(ctx context.Context, cfg config.Config, opts config.DoctorOptions) (string, error) {
 	if opts.Resolver == nil {
-		opts.Resolver = l.ToolResolver()
+		opts.Resolver = l.resolverFor(ctx)
 	}
 	return config.DoctorWithOptions(cfg, opts), nil
 }
@@ -661,38 +671,46 @@ func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sys
 	return l.metrics.CollectWithDiskErrors(valid, diskErrs), nil
 }
 
-func (l *LocalBackend) LookPath(_ context.Context, command string) (string, error) {
-	return l.ToolResolver().LookPath(command)
+func (l *LocalBackend) LookPath(ctx context.Context, command string) (string, error) {
+	return l.resolverFor(ctx).LookPath(command)
 }
 
-func (l *LocalBackend) ResolveTool(_ context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error) {
-	return l.ToolResolver().Resolve(req)
+func (l *LocalBackend) ResolveTool(ctx context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error) {
+	return l.resolverFor(ctx).Resolve(req)
 }
 
-func (l *LocalBackend) RefreshToolEnv(_ context.Context) error {
-	l.ToolResolver().Refresh()
+func (l *LocalBackend) RefreshToolEnv(ctx context.Context) error {
+	l.resolverFor(ctx).Refresh()
 	return nil
 }
 
-func (l *LocalBackend) ListManagedTools(_ context.Context, recipes []toolmgr.Recipe) ([]toolmgr.ToolInfo, error) {
-	mgr := toolmgr.NewManager(l.effectiveToolsDir(), l.ToolResolver(), recipes, false)
+func (l *LocalBackend) ListManagedTools(ctx context.Context, recipes []toolmgr.Recipe) ([]toolmgr.ToolInfo, error) {
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), l.resolverFor(ctx), recipes, false)
 	return mgr.ListTools(), nil
 }
 
 func (l *LocalBackend) InstallManagedTool(ctx context.Context, recipeID string, recipes []toolmgr.Recipe, useGHProxy bool, onProgress func(toolmgr.ProgressEvent)) (toolmgr.InstalledMeta, error) {
-	mgr := toolmgr.NewManager(l.effectiveToolsDir(), l.ToolResolver(), recipes, useGHProxy)
+	r := l.resolverFor(ctx)
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), r, recipes, useGHProxy)
 	meta, err := mgr.Install(ctx, recipeID, onProgress)
 	if err == nil {
-		l.ToolResolver().Refresh()
+		r.Refresh()
+		if base := l.ToolResolver(); base != nil && base != r {
+			base.Refresh()
+		}
 	}
 	return meta, err
 }
 
-func (l *LocalBackend) UninstallManagedTool(_ context.Context, recipeID string) error {
-	mgr := toolmgr.NewManager(l.effectiveToolsDir(), l.ToolResolver(), nil, false)
+func (l *LocalBackend) UninstallManagedTool(ctx context.Context, recipeID string) error {
+	r := l.resolverFor(ctx)
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), r, nil, false)
 	err := mgr.Uninstall(recipeID)
 	if err == nil {
-		l.ToolResolver().Refresh()
+		r.Refresh()
+		if base := l.ToolResolver(); base != nil && base != r {
+			base.Refresh()
+		}
 	}
 	return err
 }

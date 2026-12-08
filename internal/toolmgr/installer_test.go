@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -238,6 +239,7 @@ func TestInstallGitHubReleaseTarGzAndSHA256(t *testing.T) {
 	})
 
 	toolsDir := filepath.Join(t.TempDir(), "tools")
+	t.Setenv("PATH", t.TempDir())
 	recipe := Recipe{
 		ID:       "ripgrep",
 		Name:     "ripgrep",
@@ -294,6 +296,266 @@ func TestExtractZipRejectsZipSlip(t *testing.T) {
 
 	if err := extractZip(t.TempDir(), buf.Bytes()); err == nil || !strings.Contains(err.Error(), "escapes destination") {
 		t.Fatalf("expected ZipSlip error, got %v", err)
+	}
+}
+
+// buildOfflineTestWheel creates a minimal, valid pure-Python .whl file in dir
+// containing a console_scripts entry point ("demo-entry") so pip can install it
+// completely offline without network access.
+func buildOfflineTestWheel(t *testing.T, dir string) string {
+	t.Helper()
+	whlPath := filepath.Join(dir, "demo_tool-1.0.0-py3-none-any.whl")
+	f, err := os.Create(whlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	files := map[string]string{
+		"demo_tool/__init__.py":                      "def main():\n    print('demo-entry 1.0.0')\n",
+		"demo_tool-1.0.0.dist-info/METADATA":         "Metadata-Version: 2.1\nName: demo-tool\nVersion: 1.0.0\n",
+		"demo_tool-1.0.0.dist-info/WHEEL":            "Wheel-Version: 1.0\nGenerator: sunbook-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+		"demo_tool-1.0.0.dist-info/entry_points.txt": "[console_scripts]\ndemo-entry = demo_tool:main\n",
+		"demo_tool-1.0.0.dist-info/RECORD":           "",
+	}
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return whlPath
+}
+
+func TestInstallPythonVenvEntryPointExecutableAfterActivation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shebang test")
+	}
+	pythonPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	tmp := t.TempDir()
+	whlPath := buildOfflineTestWheel(t, tmp)
+	toolsDir := filepath.Join(tmp, "tools")
+
+	recipe := Recipe{
+		ID:       "demo-py",
+		Name:     "Demo Python Tool",
+		Category: "tool",
+		Binaries: []string{"demo-entry"},
+		Strategies: []Strategy{{
+			Kind:     StrategyPythonVenv,
+			Packages: []string{whlPath},
+		}},
+	}
+	t.Setenv("PATH", t.TempDir())
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		ExtraPaths:         []string{filepath.Dir(pythonPath)},
+		DisableSystemProbe: true,
+	})
+	mgr := NewManager(toolsDir, resolver, []Recipe{recipe}, false)
+	if _, err := mgr.Install(context.Background(), "demo-py", nil); err != nil {
+		t.Fatalf("python-venv Install failed: %v", err)
+	}
+
+	// Resolving and executing the installed entry-point script must succeed
+	// (proving its venv shebang points to the permanent release directory).
+	res, err := resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "demo-entry"}})
+	if err != nil || res.Source != toolpath.SourceManaged {
+		t.Fatalf("expected managed demo-entry, got res=%+v err=%v", res, err)
+	}
+	out, err := exec.Command(res.Path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("executing python-venv entry point %s failed: %v\noutput: %s", res.Path, err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != "demo-entry 1.0.0" {
+		t.Fatalf("unexpected entry point output: %q", string(out))
+	}
+}
+
+func TestInstallUVVenvEntryPointExecutableAfterActivation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shebang test")
+	}
+	tmp, err := os.MkdirTemp("", "sb-uv-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	fakeRuntime := filepath.Join(tmp, "fake-uv")
+	if err := os.MkdirAll(fakeRuntime, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub uv mimics real uv venv + uv pip install: symlinks a real Mach-O/ELF
+	// interpreter (/bin/sh) at <venv>/bin/python and writes an entry script
+	// whose shebang embeds the exact <venv>/bin/python path.
+	uvStub := filepath.Join(fakeRuntime, "uv")
+	uvScript := `#!/bin/sh
+if [ "$1" = "venv" ]; then
+  venv="$2"
+  /bin/mkdir -p "$venv/bin"
+  /bin/ln -sf /bin/sh "$venv/bin/python"
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "install" ] && [ "$3" = "--python" ]; then
+  py="$4"
+  bindir="$(/usr/bin/dirname "$py")"
+  /bin/cat <<EOF > "$bindir/uv-entry"
+#!$py
+echo "uv-entry-ran:$py"
+EOF
+  /bin/chmod +x "$bindir/uv-entry"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(uvStub, []byte(uvScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsDir := filepath.Join(tmp, "tools")
+	recipe := Recipe{
+		ID:       "demo-uv",
+		Name:     "Demo UV Tool",
+		Category: "tool",
+		Binaries: []string{"uv-entry"},
+		Strategies: []Strategy{{
+			Kind:     StrategyUVVenv,
+			Packages: []string{"demo-uv"},
+		}},
+	}
+	t.Setenv("PATH", t.TempDir())
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		ExtraPaths:         []string{fakeRuntime},
+		DisableSystemProbe: true,
+	})
+	mgr := NewManager(toolsDir, resolver, []Recipe{recipe}, false)
+	if _, err := mgr.Install(context.Background(), "demo-uv", nil); err != nil {
+		t.Fatalf("uv-venv Install failed: %v", err)
+	}
+
+	res, err := resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "uv-entry"}})
+	if err != nil || res.Source != toolpath.SourceManaged {
+		t.Fatalf("expected managed uv-entry, got res=%+v err=%v", res, err)
+	}
+	out, err := exec.Command(res.Path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("executing uv-venv entry point %s failed: %v\noutput: %s", res.Path, err, string(out))
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(out)), "uv-entry-ran:") {
+		t.Fatalf("unexpected uv-entry output: %q", string(out))
+	}
+}
+
+func TestInstallMultiBinaryUpdateRollsBackOnLinkFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink rollback test")
+	}
+	tmp := t.TempDir()
+	fakeRuntime := filepath.Join(tmp, "fake-npm")
+	if err := os.MkdirAll(fakeRuntime, 0755); err != nil {
+		t.Fatal(err)
+	}
+	versionFile := filepath.Join(tmp, "ver.txt")
+	if err := os.WriteFile(versionFile, []byte("v1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	npmStub := filepath.Join(fakeRuntime, "npm")
+	npmScript := `#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    shift
+    prefix="$1"
+  fi
+  shift
+done
+ver="$(/bin/cat "` + versionFile + `")"
+/bin/mkdir -p "$prefix/node_modules/.bin"
+for b in tool-a tool-b; do
+  /bin/cat <<EOF > "$prefix/node_modules/.bin/$b"
+#!/bin/sh
+echo "$b-$ver"
+EOF
+  /bin/chmod +x "$prefix/node_modules/.bin/$b"
+done
+`
+	if err := os.WriteFile(npmStub, []byte(npmScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsDir := filepath.Join(tmp, "tools")
+	recipe := Recipe{
+		ID:       "multi-tool",
+		Name:     "Multi Binary Tool",
+		Category: "tool",
+		Binaries: []string{"tool-a", "tool-b"},
+		Strategies: []Strategy{{
+			Kind:     StrategyNPMPrefix,
+			Packages: []string{"multi-tool"},
+		}},
+	}
+	t.Setenv("PATH", t.TempDir())
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		ExtraPaths:         []string{fakeRuntime},
+		DisableSystemProbe: true,
+	})
+	mgr := NewManager(toolsDir, resolver, []Recipe{recipe}, false)
+
+	// 1. Install v1 cleanly.
+	v1Meta, err := mgr.Install(context.Background(), "multi-tool", nil)
+	if err != nil {
+		t.Fatalf("v1 install failed: %v", err)
+	}
+	if out, err := exec.Command(filepath.Join(toolsDir, "bin", "tool-a")).Output(); err != nil || strings.TrimSpace(string(out)) != "tool-a-v1" {
+		t.Fatalf("v1 tool-a check failed: out=%q err=%v", string(out), err)
+	}
+
+	// 2. Replace bin/tool-b with a directory so linking the 2nd binary fails mid-update.
+	toolBPath := filepath.Join(toolsDir, "bin", "tool-b")
+	if err := os.Remove(toolBPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(toolBPath, "blocker"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(versionFile, []byte("v2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.Install(context.Background(), "multi-tool", nil); err == nil {
+		t.Fatal("expected v2 install to fail when bin/tool-b is a directory")
+	}
+
+	// 3. Verify rollback: tool-a still executes v1, ListInstalled still reports v1,
+	// and failed v2 release dir has been cleaned up.
+	out, err := exec.Command(filepath.Join(toolsDir, "bin", "tool-a")).Output()
+	if err != nil || strings.TrimSpace(string(out)) != "tool-a-v1" {
+		t.Fatalf("expected tool-a rolled back to v1, got out=%q err=%v", string(out), err)
+	}
+	installed, err := mgr.ListInstalled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := installed["multi-tool"]; !ok || got.ReleaseID != v1Meta.ReleaseID {
+		t.Fatalf("expected ListInstalled to remain on v1 (%s), got %+v", v1Meta.ReleaseID, got)
+	}
+	releases, err := os.ReadDir(filepath.Join(toolsDir, "packages", "multi-tool", "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(releases) != 1 || releases[0].Name() != v1Meta.ReleaseID {
+		t.Fatalf("expected failed v2 release cleaned up, remaining releases: %v", releases)
 	}
 }
 

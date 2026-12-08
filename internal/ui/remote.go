@@ -579,6 +579,7 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 	})
 
 	a.ws = rb
+	a.configureWorkspaceTools()
 	if oldWS != nil && oldWS != rb {
 		_ = oldWS.Close()
 	}

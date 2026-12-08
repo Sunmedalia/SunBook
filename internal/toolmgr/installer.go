@@ -47,6 +47,7 @@ type InstalledMeta struct {
 	Name        string            `json:"name"`
 	Strategy    StrategyKind      `json:"strategy"`
 	Version     string            `json:"version,omitempty"`
+	ReleaseID   string            `json:"releaseID,omitempty"`
 	InstalledAt time.Time         `json:"installedAt"`
 	Binaries    []string          `json:"binaries"`
 	RelBinaries map[string]string `json:"relBinaries,omitempty"`
@@ -264,14 +265,34 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 		return InstalledMeta{}, err
 	}
 
-	stagingDir := filepath.Join(m.packagesDir(), ".staging-"+id+"-"+randomHex(6))
-	if err := os.MkdirAll(stagingDir, 0755); err != nil {
+	pkgDir := filepath.Join(m.packagesDir(), recipe.ID)
+	metaPath := filepath.Join(pkgDir, "meta.json")
+	var prevMeta InstalledMeta
+	hadPrev := false
+	if raw, readErr := os.ReadFile(metaPath); readErr == nil {
+		if json.Unmarshal(raw, &prevMeta) == nil && prevMeta.ID != "" {
+			hadPrev = true
+		}
+	}
+
+	// Install directly into an immutable versioned release directory so tools
+	// that embed absolute paths (such as Python venv entry-point shebangs)
+	// never break after activation.
+	releaseID := fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), randomHex(6))
+	releasesDir := filepath.Join(pkgDir, "releases")
+	releaseDir := filepath.Join(releasesDir, releaseID)
+	if err := os.MkdirAll(releaseDir, 0755); err != nil {
 		return InstalledMeta{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.RemoveAll(stagingDir)
+			_ = os.RemoveAll(releaseDir)
+			if !hadPrev {
+				// Clean up empty skeleton dirs if this was a failed first install.
+				_ = os.Remove(releasesDir)
+				_ = os.Remove(pkgDir)
+			}
 		}
 	}()
 
@@ -280,15 +301,15 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 	var installedVersion string
 	switch strategy.Kind {
 	case StrategyUVVenv:
-		err = m.installUVVenv(ctx, stagingDir, runtimeRes, strategy.Packages, emit)
+		err = m.installUVVenv(ctx, releaseDir, runtimeRes, strategy.Packages, emit)
 	case StrategyPythonVenv:
-		err = m.installPythonVenv(ctx, stagingDir, runtimeRes, strategy.Packages, emit)
+		err = m.installPythonVenv(ctx, releaseDir, runtimeRes, strategy.Packages, emit)
 	case StrategyNPMPrefix:
-		err = m.installNPMPrefix(ctx, stagingDir, runtimeRes, strategy.Packages, emit)
+		err = m.installNPMPrefix(ctx, releaseDir, runtimeRes, strategy.Packages, emit)
 	case StrategyGoInstall:
-		err = m.installGoInstall(ctx, stagingDir, runtimeRes, strategy.Packages[0], emit)
+		err = m.installGoInstall(ctx, releaseDir, runtimeRes, strategy.Packages[0], emit)
 	case StrategyGitHubRelease:
-		installedVersion, err = m.installGitHubRelease(ctx, stagingDir, recipe, strategy, emit)
+		installedVersion, err = m.installGitHubRelease(ctx, releaseDir, recipe, strategy, emit)
 	default:
 		err = fmt.Errorf("unsupported strategy %q", strategy.Kind)
 	}
@@ -300,7 +321,7 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 	emit("verify", "Verifying installed binaries…")
 	relBins := make(map[string]string, len(recipe.Binaries))
 	for _, binName := range recipe.Binaries {
-		rel, findErr := locateStagedBinary(stagingDir, binName)
+		rel, findErr := locateStagedBinary(releaseDir, binName)
 		if findErr != nil {
 			emit("error", findErr.Error())
 			return InstalledMeta{}, findErr
@@ -313,6 +334,7 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 		Name:        recipe.Name,
 		Strategy:    strategy.Kind,
 		Version:     installedVersion,
+		ReleaseID:   releaseID,
 		InstalledAt: time.Now().UTC(),
 		Binaries:    append([]string(nil), recipe.Binaries...),
 		RelBinaries: relBins,
@@ -321,35 +343,76 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 	if err != nil {
 		return InstalledMeta{}, err
 	}
-	if err := os.WriteFile(filepath.Join(stagingDir, "meta.json"), append(metaBytes, '\n'), 0644); err != nil {
-		return InstalledMeta{}, err
+
+	// Transactionally switch every bin/<name> symlink before committing meta.json.
+	// If any link or metadata commit fails, restore all modified symlinks so the
+	// previous version remains completely intact.
+	type switchedLink struct {
+		path          string
+		hadOldSymlink bool
+		oldTarget     string
+	}
+	switched := make([]switchedLink, 0, len(recipe.Binaries))
+	rollbackLinks := func() {
+		for i := len(switched) - 1; i >= 0; i-- {
+			sw := switched[i]
+			if sw.hadOldSymlink {
+				_ = atomicSymlink(sw.oldTarget, sw.path)
+			} else {
+				_ = os.Remove(sw.path)
+			}
+		}
 	}
 
-	targetDir := filepath.Join(m.packagesDir(), recipe.ID)
-	backupDir := ""
-	if _, statErr := os.Stat(targetDir); statErr == nil {
-		backupDir = filepath.Join(m.packagesDir(), ".backup-"+recipe.ID+"-"+randomHex(6))
-		if err := os.Rename(targetDir, backupDir); err != nil {
-			return InstalledMeta{}, fmt.Errorf("stage swap failed: %w", err)
+	for _, binName := range recipe.Binaries {
+		rel := relBins[binName]
+		linkPath := filepath.Join(m.BinDir(), binName)
+		var prev switchedLink
+		prev.path = linkPath
+		if target, readErr := os.Readlink(linkPath); readErr == nil {
+			prev.hadOldSymlink = true
+			prev.oldTarget = target
 		}
+		linkTarget := filepath.Join("..", "packages", recipe.ID, "releases", releaseID, rel)
+		if err := atomicSymlink(linkTarget, linkPath); err != nil {
+			rollbackLinks()
+			emit("error", fmt.Sprintf("link binary %s: %v", binName, err))
+			return InstalledMeta{}, fmt.Errorf("link binary %s: %w", binName, err)
+		}
+		switched = append(switched, prev)
 	}
-	if err := os.Rename(stagingDir, targetDir); err != nil {
-		if backupDir != "" {
-			_ = os.Rename(backupDir, targetDir)
-		}
-		return InstalledMeta{}, fmt.Errorf("activate package failed: %w", err)
+
+	if err := writeFileAtomic(metaPath, append(metaBytes, '\n'), 0644); err != nil {
+		rollbackLinks()
+		emit("error", fmt.Sprintf("commit metadata: %v", err))
+		return InstalledMeta{}, fmt.Errorf("commit metadata: %w", err)
 	}
 	committed = true
 
-	// Atomically link binaries into <ToolsDir>/bin/.
-	for binName, rel := range relBins {
-		linkTarget := filepath.Join("..", "packages", recipe.ID, rel)
-		if err := atomicSymlink(linkTarget, filepath.Join(m.BinDir(), binName)); err != nil {
-			return InstalledMeta{}, fmt.Errorf("link binary %s: %w", binName, err)
+	// Best-effort cleanup of stale symlinks (when a recipe's binary set shrank)
+	// and superseded release directories.
+	newBins := make(map[string]bool, len(recipe.Binaries))
+	for _, b := range recipe.Binaries {
+		newBins[b] = true
+	}
+	pkgPrefix := filepath.Join("..", "packages", recipe.ID) + string(filepath.Separator)
+	if hadPrev {
+		for _, oldBin := range prevMeta.Binaries {
+			if newBins[oldBin] {
+				continue
+			}
+			p := filepath.Join(m.BinDir(), oldBin)
+			if target, readErr := os.Readlink(p); readErr == nil && (strings.HasPrefix(target, pkgPrefix) || strings.Contains(filepath.ToSlash(target), "/packages/"+recipe.ID+"/")) {
+				_ = os.Remove(p)
+			}
 		}
 	}
-	if backupDir != "" {
-		_ = os.RemoveAll(backupDir)
+	if entries, readErr := os.ReadDir(releasesDir); readErr == nil {
+		for _, ent := range entries {
+			if ent.Name() != releaseID {
+				_ = os.RemoveAll(filepath.Join(releasesDir, ent.Name()))
+			}
+		}
 	}
 
 	emit("done", fmt.Sprintf("Installed %s to %s", recipe.Name, m.BinDir()))
@@ -394,10 +457,14 @@ func (m *Manager) runToolCmd(ctx context.Context, res toolpath.Resolution, dir s
 	cmd := exec.CommandContext(ctx, res.Path, args...)
 	cmd.Dir = dir
 	cmd.Env = toolpath.ApplyEnv(os.Environ(), res.EnvPATH, m.Resolver.ClientEnv(), extraEnv)
+	configureCommandCancellation(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		tail := lastLines(out.String(), 6)
 		if tail != "" {
 			return fmt.Errorf("%s %s failed: %w\n%s", filepath.Base(res.Path), strings.Join(args, " "), err, tail)
@@ -825,6 +892,33 @@ func atomicSymlink(target, linkPath string) error {
 		return err
 	}
 	if err := os.Rename(tmp, linkPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp-" + randomHex(6)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

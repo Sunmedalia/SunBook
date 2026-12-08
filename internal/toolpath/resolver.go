@@ -802,6 +802,15 @@ var fallbackPATHResolver = NewResolver(ResolverConfig{
 	DisableSystemProbe: true,
 })
 
+// HasResolver reports whether ctx already carries a configured *Resolver.
+func HasResolver(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	r, ok := ctx.Value(ctxKey{}).(*Resolver)
+	return ok && r != nil
+}
+
 // FromContext returns the Resolver attached to ctx, or a lightweight PATH-only
 // resolver when none is attached.
 func FromContext(ctx context.Context) *Resolver {

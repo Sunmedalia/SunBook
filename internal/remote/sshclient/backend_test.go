@@ -1137,4 +1137,157 @@ func TestRemoteLayeredResolveToolAndManagedCatalogRPCs(t *testing.T) {
 	if err := rb.RefreshToolEnv(ctx); err != nil {
 		t.Fatalf("Remote RefreshToolEnv failed: %v", err)
 	}
+
+	// Verify explicit empty catalog is preserved (not reset to 9 built-in recipes).
+	emptyInfos, err := rb.ListManagedTools(ctx, []toolmgr.Recipe{})
+	if err != nil {
+		t.Fatalf("Remote ListManagedTools(empty) failed: %v", err)
+	}
+	if len(emptyInfos) != 0 {
+		t.Fatalf("expected explicit empty catalog to return 0 tools, got %d", len(emptyInfos))
+	}
+	if _, err := rb.InstallManagedTool(ctx, "pyright", []toolmgr.Recipe{}, false, nil); err == nil || !strings.Contains(err.Error(), "unknown tool recipe") {
+		t.Fatalf("expected InstallManagedTool with explicit empty catalog to reject pyright, got %v", err)
+	}
+
+	// Verify ConfigureTools propagates rg and git overrides to actual execution RPCs
+	// (fs.listFiles, search.start, git.readStatus), not just host.resolveTool.
+	overrideDir := filepath.Join(dir, "tool-overrides")
+	if err := os.MkdirAll(overrideDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rgMarker := filepath.Join(dir, "rg-invoked")
+	rgSearchMarker := filepath.Join(dir, "rg-search-invoked")
+	gitMarker := filepath.Join(dir, "git-invoked")
+	customRG := filepath.Join(overrideDir, "custom-rg")
+	customGit := filepath.Join(overrideDir, "custom-git")
+	rgScript := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"--json\" ]; then\n" +
+		"    echo search > " + shellQuote(rgSearchMarker) + "\n" +
+		"    printf '%s\\n' '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"via-custom-rg.txt\"},\"lines\":{\"text\":\"needle\\n\"},\"line_number\":1,\"submatches\":[{\"start\":0,\"end\":6}]}}'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"echo invoked > " + shellQuote(rgMarker) + "\n" +
+		"printf '%s\\0' " + shellQuote(filepath.Join(dir, "via-custom-rg.txt")) + "\n"
+	if err := os.WriteFile(customRG, []byte(rgScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitScript := "#!/bin/sh\necho invoked > " + shellQuote(gitMarker) + "\nexit 128\n"
+	if err := os.WriteFile(customGit, []byte(gitScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	rb.ConfigureTools(toolpath.ResolverConfig{
+		ToolOverrides: map[string]string{
+			"rg":  customRG,
+			"git": customGit,
+		},
+	}, "")
+
+	files, err := rb.ListFiles(ctx, dir)
+	if err != nil {
+		t.Fatalf("Remote ListFiles failed: %v", err)
+	}
+	if _, err := os.Stat(rgMarker); err != nil {
+		t.Fatalf("expected ListFiles to execute configured custom rg override: %v", err)
+	}
+	if len(files) != 1 || filepath.Base(files[0]) != "via-custom-rg.txt" {
+		t.Fatalf("expected ListFiles output from custom rg, got %v", files)
+	}
+	hits, _, err := rb.Search(ctx, dir, "needle", search.Options{}, nil)
+	if err != nil {
+		t.Fatalf("Remote Search failed: %v", err)
+	}
+	if _, err := os.Stat(rgSearchMarker); err != nil {
+		t.Fatalf("expected Search to execute configured custom rg override: %v", err)
+	}
+	if len(hits) != 1 || filepath.Base(hits[0].Path) != "via-custom-rg.txt" {
+		t.Fatalf("expected Search hit from custom rg, got %+v", hits)
+	}
+	_, _ = rb.GitReadStatus(ctx, dir)
+	if _, err := os.Stat(gitMarker); err != nil {
+		t.Fatalf("expected GitReadStatus to execute configured custom git override: %v", err)
+	}
+
+	// Verify client cancellation propagates to the remote server and aborts an
+	// in-flight managed tool installation before activation.
+	installStarted := filepath.Join(dir, "install-started")
+	installCompleted := filepath.Join(dir, "install-completed")
+	fakeNPM := filepath.Join(overrideDir, "npm")
+	fakeNPMScript := "#!/bin/sh\n" +
+		"echo started > " + shellQuote(installStarted) + "\n" +
+		"sleep 20\n" +
+		"echo completed > " + shellQuote(installCompleted) + "\n"
+	if err := os.WriteFile(fakeNPM, []byte(fakeNPMScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rb.ConfigureTools(toolpath.ResolverConfig{
+		ExtraPaths:    []string{overrideDir},
+		ToolOverrides: map[string]string{"npm": fakeNPM},
+	}, "")
+
+	cancelRecipe := []toolmgr.Recipe{{
+		ID:       "cancel-remote-test",
+		Name:     "Cancel Remote Test",
+		Category: "tool",
+		Binaries: []string{"cancel-bin"},
+		Strategies: []toolmgr.Strategy{
+			{Kind: toolmgr.StrategyNPMPrefix, Packages: []string{"cancel-pkg"}},
+		},
+	}}
+
+	installCtx, cancelInstall := context.WithCancel(ctx)
+	installDone := make(chan error, 1)
+	go func() {
+		_, err := rb.InstallManagedTool(installCtx, "cancel-remote-test", cancelRecipe, false, nil)
+		installDone <- err
+	}()
+
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, err := os.Stat(installStarted); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(installStarted); err != nil {
+		t.Fatalf("remote install command never started: %v", err)
+	}
+
+	cancelInstall()
+	select {
+	case err := <-installDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from aborted remote install, got %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for canceled remote InstallManagedTool to return")
+	}
+
+	// Verify server aborted the child process cleanly and did not activate the tool.
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(installCompleted); err == nil {
+		t.Fatal("canceled remote install unexpectedly ran to completion on server")
+	}
+	postInfos, err := rb.ListManagedTools(ctx, cancelRecipe)
+	if err != nil {
+		t.Fatalf("ListManagedTools after cancel failed: %v", err)
+	}
+	if len(postInfos) != 1 || postInfos[0].Installed {
+		t.Fatalf("expected canceled tool not to be installed, got %+v", postInfos)
+	}
+
+	// Verify deadline/timeout also propagates tools.cancel to the server.
+	_ = os.Remove(installStarted)
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancelTimeout()
+	if _, err := rb.InstallManagedTool(timeoutCtx, "cancel-remote-test", cancelRecipe, false, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on timed-out remote install, got %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(installCompleted); err == nil {
+		t.Fatal("timed-out remote install unexpectedly ran to completion on server")
+	}
 }

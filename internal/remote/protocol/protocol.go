@@ -110,10 +110,12 @@ const (
 
 	MethodSysMetrics         = "sys.metrics"
 	MethodHostLookPath       = "host.lookPath"
+	MethodHostConfigureTools = "host.configureTools"
 	MethodHostResolveTool    = "host.resolveTool"
 	MethodHostRefreshToolEnv = "host.refreshToolEnv"
 	MethodToolsList          = "tools.list"
 	MethodToolsInstall       = "tools.install"
+	MethodToolsCancel        = "tools.cancel"
 	MethodToolsUninstall     = "tools.uninstall"
 	NotifyToolsProgress      = "tools.progress"
 	MethodNetDial            = "net.dial"
@@ -485,6 +487,13 @@ type LookPathResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+type HostConfigureToolsParams struct {
+	ExtraPaths     []string          `json:"extraPaths,omitempty"`
+	ToolOverrides  map[string]string `json:"toolOverrides,omitempty"`
+	ShellProbeMode string            `json:"shellProbeMode,omitempty"`
+	DetectMason    *bool             `json:"detectMason,omitempty"`
+}
+
 type ResolveToolParams struct {
 	Request toolpath.ResolveRequest `json:"request"`
 }
@@ -499,7 +508,8 @@ type ResolveToolResult struct {
 }
 
 type ToolsListParams struct {
-	Recipes []toolmgr.Recipe `json:"recipes,omitempty"`
+	Recipes         []toolmgr.Recipe `json:"recipes,omitempty"`
+	RecipesProvided bool             `json:"recipesProvided,omitempty"`
 }
 
 type ToolsListResult struct {
@@ -507,10 +517,15 @@ type ToolsListResult struct {
 }
 
 type ToolsInstallParams struct {
-	InstallID  uint64           `json:"installID"`
-	RecipeID   string           `json:"recipeID"`
-	Recipes    []toolmgr.Recipe `json:"recipes,omitempty"`
-	UseGHProxy bool             `json:"useGHProxy,omitempty"`
+	InstallID       uint64           `json:"installID"`
+	RecipeID        string           `json:"recipeID"`
+	Recipes         []toolmgr.Recipe `json:"recipes,omitempty"`
+	RecipesProvided bool             `json:"recipesProvided,omitempty"`
+	UseGHProxy      bool             `json:"useGHProxy,omitempty"`
+}
+
+type ToolsCancelParams struct {
+	InstallID uint64 `json:"installID"`
 }
 
 type ToolsInstallResult struct {

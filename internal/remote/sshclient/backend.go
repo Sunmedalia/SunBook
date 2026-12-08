@@ -89,6 +89,7 @@ type RemoteBackend struct {
 	toolInstallSeq atomic.Uint64
 	toolProgressMu sync.Mutex
 	toolProgress   map[uint64]func(toolmgr.ProgressEvent)
+	toolCfg        *protocol.HostConfigureToolsParams
 
 	proxyMu sync.Mutex
 	proxy   *remoteProxy
@@ -212,12 +213,21 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	r.target.ServerPID = hello.PID
 	r.state = workspace.StateConnected
 	listener := r.stateListener
+	var pendingToolCfg *protocol.HostConfigureToolsParams
+	if r.toolCfg != nil {
+		cp := cloneHostConfigureToolsParams(*r.toolCfg)
+		pendingToolCfg = &cp
+	}
 	r.mu.Unlock()
 
 	// Retire the replaced transport AFTER installing the authenticated replacement.
 	// Because r.muxSess already points to m, oldMux's OnClose callback ignores this
 	// intentional retirement.
 	retireTransport(oldMux, oldCancel)
+
+	if pendingToolCfg != nil {
+		r.syncRemoteToolConfig(ctx, rpcConn, *pendingToolCfg)
+	}
 
 	if listener != nil {
 		listener(workspace.StateConnected, "")
@@ -1141,8 +1151,56 @@ func (r *RemoteBackend) DoctorWithOptions(ctx context.Context, cfg config.Config
 	return out.String(), nil
 }
 
-func (r *RemoteBackend) ConfigureTools(_ toolpath.ResolverConfig, _ string) {}
-func (r *RemoteBackend) ToolResolver() *toolpath.Resolver                   { return nil }
+func cloneHostConfigureToolsParams(p protocol.HostConfigureToolsParams) protocol.HostConfigureToolsParams {
+	out := protocol.HostConfigureToolsParams{
+		ExtraPaths:     append([]string(nil), p.ExtraPaths...),
+		ShellProbeMode: p.ShellProbeMode,
+	}
+	if len(p.ToolOverrides) > 0 {
+		out.ToolOverrides = make(map[string]string, len(p.ToolOverrides))
+		for k, v := range p.ToolOverrides {
+			out.ToolOverrides[k] = v
+		}
+	}
+	if p.DetectMason != nil {
+		v := *p.DetectMason
+		out.DetectMason = &v
+	}
+	return out
+}
+
+func (r *RemoteBackend) syncRemoteToolConfig(parent context.Context, conn *jsonrpc2.Conn, p protocol.HostConfigureToolsParams) {
+	if conn == nil {
+		return
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	_ = rpcOnConn(ctx, conn, protocol.MethodHostConfigureTools, p, nil)
+}
+
+func (r *RemoteBackend) ConfigureTools(cfg toolpath.ResolverConfig, _ string) {
+	detectMason := cfg.DetectMason
+	p := cloneHostConfigureToolsParams(protocol.HostConfigureToolsParams{
+		ExtraPaths:     cfg.ExtraPaths,
+		ToolOverrides:  cfg.ToolOverrides,
+		ShellProbeMode: cfg.ShellProbeMode,
+		DetectMason:    &detectMason,
+	})
+	r.mu.Lock()
+	r.toolCfg = &p
+	var conn *jsonrpc2.Conn
+	if r.state == workspace.StateConnected {
+		conn = r.rpcConn
+	}
+	r.mu.Unlock()
+	if conn != nil {
+		r.syncRemoteToolConfig(context.Background(), conn, p)
+	}
+}
+func (r *RemoteBackend) ToolResolver() *toolpath.Resolver { return nil }
 
 func (r *RemoteBackend) ResolveTool(ctx context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -1200,7 +1258,10 @@ func (r *RemoteBackend) ListManagedTools(ctx context.Context, recipes []toolmgr.
 		defer cancel()
 	}
 	var res protocol.ToolsListResult
-	if err := r.rpc(ctx, protocol.MethodToolsList, protocol.ToolsListParams{Recipes: recipes}, &res); err != nil {
+	if err := r.rpc(ctx, protocol.MethodToolsList, protocol.ToolsListParams{
+		Recipes:         recipes,
+		RecipesProvided: true,
+	}, &res); err != nil {
 		return nil, err
 	}
 	return res.Tools, nil
@@ -1212,6 +1273,14 @@ func (r *RemoteBackend) InstallManagedTool(ctx context.Context, recipeID string,
 		ctx, cancel = context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 	}
+	r.mu.RLock()
+	conn := r.rpcConn
+	st := r.state
+	r.mu.RUnlock()
+	if conn == nil || st != workspace.StateConnected {
+		return toolmgr.InstalledMeta{}, ErrRemoteDisconnected
+	}
+
 	installID := r.toolInstallSeq.Add(1)
 	if onProgress != nil {
 		r.toolProgressMu.Lock()
@@ -1226,13 +1295,31 @@ func (r *RemoteBackend) InstallManagedTool(ctx context.Context, recipeID string,
 			r.toolProgressMu.Unlock()
 		}()
 	}
+
+	callDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = rpcOnConn(cctx, conn, protocol.MethodToolsCancel, protocol.ToolsCancelParams{InstallID: installID}, nil)
+			cancel()
+		case <-callDone:
+		}
+	}()
+
 	var res protocol.ToolsInstallResult
-	if err := r.rpc(ctx, protocol.MethodToolsInstall, protocol.ToolsInstallParams{
-		InstallID:  installID,
-		RecipeID:   recipeID,
-		Recipes:    recipes,
-		UseGHProxy: useGHProxy,
-	}, &res); err != nil {
+	err := rpcOnConn(ctx, conn, protocol.MethodToolsInstall, protocol.ToolsInstallParams{
+		InstallID:       installID,
+		RecipeID:        recipeID,
+		Recipes:         recipes,
+		RecipesProvided: true,
+		UseGHProxy:      useGHProxy,
+	}, &res)
+	close(callDone)
+	<-cancelDone
+	if err != nil {
 		return toolmgr.InstalledMeta{}, err
 	}
 	return res.Meta, nil
