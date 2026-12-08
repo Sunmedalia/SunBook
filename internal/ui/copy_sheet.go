@@ -202,7 +202,7 @@ func (a *App) copyModeNativeSheetLabel() string {
 
 func (a *App) refreshSettingsCopyModeNativeSheet() {
 	m := a.modal
-	if m == nil || m.Title != "Settings" {
+	if modalKindOf(m) != modalKindSettings {
 		return
 	}
 	detail := a.copyModeNativeSheetLabel()

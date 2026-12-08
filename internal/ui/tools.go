@@ -183,8 +183,29 @@ func (a *App) openToolsManager() {
 
 		var rows []managedToolRow
 
-		// 1. Built-in LSP servers.
-		for _, key := range []string{"go", "python", "typescript"} {
+		// 1. Built-in and configured Multi-LSP servers.
+		serverOrder := []string{"go", "python", "typescript"}
+		seenServers := map[string]bool{"go": true, "python": true, "typescript": true}
+		var extraServerKeys []string
+		for key := range cfgSnapshot.Servers {
+			if !seenServers[key] {
+				seenServers[key] = true
+				extraServerKeys = append(extraServerKeys, key)
+			}
+		}
+		if hostKey != "" {
+			if hc, ok := cfgSnapshot.SSH.Hosts[hostKey]; ok {
+				for key := range hc.Servers {
+					if !seenServers[key] {
+						seenServers[key] = true
+						extraServerKeys = append(extraServerKeys, key)
+					}
+				}
+			}
+		}
+		slices.Sort(extraServerKeys)
+		serverOrder = append(serverOrder, extraServerKeys...)
+		for _, key := range serverOrder {
 			srv := cfgSnapshot.EffectiveServerForHost(hostKey, key)
 			primary, fallbacks := srv.ToCandidates()
 			cmdNames := []string{primary.Command}
@@ -241,7 +262,8 @@ func (a *App) openToolsManager() {
 			rows = append(rows, row)
 		}
 
-		// 3. Core CLI tools.
+		// 3. Core CLI tools and configured external formatters.
+		seenToolCmds := map[string]bool{}
 		for _, spec := range []struct {
 			id           string
 			title        string
@@ -256,6 +278,7 @@ func (a *App) openToolsManager() {
 			if strings.TrimSpace(spec.cmd) == "" {
 				continue
 			}
+			seenToolCmds[strings.TrimSpace(spec.cmd)] = true
 			row := managedToolRow{
 				Kind:              "cli-tool",
 				Title:             spec.title,
@@ -298,6 +321,42 @@ func (a *App) openToolsManager() {
 					ToolOverrides:     execOpts.ToolOverrides,
 				})
 			}
+			rows = append(rows, row)
+		}
+		var extraFormatterKeys []string
+		for key := range cfgSnapshot.Formatters {
+			extraFormatterKeys = append(extraFormatterKeys, key)
+		}
+		slices.Sort(extraFormatterKeys)
+		for _, key := range extraFormatterKeys {
+			fc := cfgSnapshot.Formatters[key]
+			cmdName := strings.TrimSpace(fc.Command)
+			if cmdName == "" || seenToolCmds[cmdName] {
+				continue
+			}
+			seenToolCmds[cmdName] = true
+			title := fmt.Sprintf("Formatter: %s", key)
+			if filepath.Base(cmdName) != key {
+				title = fmt.Sprintf("Formatter: %s (%s)", key, filepath.Base(cmdName))
+			}
+			row := managedToolRow{
+				Kind:              "cli-tool",
+				Title:             title,
+				ToolID:            cmdName,
+				Command:           cmdName,
+				AllowProjectLocal: true,
+				MatchingRecipes:   recipesFor("", cmdName),
+			}
+			row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
+				ToolID:            cmdName,
+				Primary:           toolpath.Candidate{Command: cmdName},
+				WorkspaceRoot:     root,
+				Trusted:           execOpts.Trusted,
+				AllowProjectLocal: true,
+				PythonPath:        execOpts.PythonPath,
+				ExtraPaths:        execOpts.ExtraPaths,
+				ToolOverrides:     execOpts.ToolOverrides,
+			})
 			rows = append(rows, row)
 		}
 

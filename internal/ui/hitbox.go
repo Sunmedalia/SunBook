@@ -392,6 +392,25 @@ func (a *App) resetFrameHitboxes() {
 		a.termFind.NextRect = rect{}
 		a.termFind.CloseRect = rect{}
 	}
+	if a.hoverFloat != nil {
+		a.hoverFloat.Rect = rect{}
+	}
+	if a.sigFloat != nil {
+		a.sigFloat.Rect = rect{}
+	}
+	if a.completion != nil {
+		a.completion.Rect = rect{}
+	}
+	if a.pluginPopover != nil {
+		a.pluginPopover.Rect = rect{}
+		a.pluginPopover.BodyRect = rect{}
+		a.pluginPopover.CloseRect = rect{}
+		a.pluginPopover.AnchorRect = rect{}
+	}
+	if a.terminalMenu != nil {
+		a.terminalMenu.rect = rect{}
+		a.terminalMenu.List = rect{}
+	}
 	if m := a.modal; m != nil {
 		m.InputRect = rect{}
 		m.ListY = 0
