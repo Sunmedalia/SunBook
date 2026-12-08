@@ -561,8 +561,16 @@ func (a *App) syncPluginLanguageServers() {
 		}
 	}
 
-	// Rebind any open documents whose resolved server set changed (e.g. a plugin
-	// was enabled/disabled or changed priority/exclusivity).
+	a.syncOpenDocLSPBindings()
+	a.invalidate()
+}
+
+// syncOpenDocLSPBindings reconciles every open document's LSP bindings against
+// its current resolveLanguages() result: unbinding and cleaning up servers that
+// no longer match (for example after an exclusive/priority/matcher reload or
+// plugin toggle), re-ordering surviving bindings, and binding/starting newly
+// matched servers when the workspace is writable.
+func (a *App) syncOpenDocLSPBindings() {
 	for _, d := range a.docs {
 		if d == nil || d.Path == "" {
 			continue
@@ -580,8 +588,12 @@ func (a *App) syncPluginLanguageServers() {
 					b.Client.CloseDocument(d.Path)
 				}
 				a.unbindDocLSPKey(d, b.ServerKey)
-				a.clearServerDiagnosticsForDoc(d, b.ServerKey)
+				a.onLSPClientDetachedFromDoc(d, b.ServerKey, b.Client)
+				continue
 			}
+			b.LanguageID = rl.LanguageID
+			b.Priority = rl.Priority
+			b.Disabled = disabledCapabilitySet(rl.DisabledCapabilities)
 		}
 		if len(a.docBindings[d]) > 1 {
 			a.orderDocLSPBindings(d, a.docBindings[d])
@@ -595,7 +607,6 @@ func (a *App) syncPluginLanguageServers() {
 			}
 		}
 	}
-	a.invalidate()
 }
 
 func (a *App) restartPluginLanguageServers(pluginID string) {

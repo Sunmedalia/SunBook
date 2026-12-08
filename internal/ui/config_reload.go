@@ -205,6 +205,14 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.setTerminalTabScrollbackSize(tab, a.cfg.TerminalScrollback)
 		}
 	}
+	if toolsChanged || prev.PythonPath != next.PythonPath {
+		a.configureWorkspaceTools()
+	}
+	if len(changedServers) > 0 {
+		for _, key := range changedServers {
+			a.stopLanguageServer(key)
+		}
+	}
 	if pluginsChanged {
 		a.clearHostMetricsCache()
 		a.resetPluginStatusBars()
@@ -212,25 +220,11 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		if a.plugins != nil {
 			a.refreshPlugins()
 		}
+	} else if len(changedServers) > 0 {
+		a.syncOpenDocLSPBindings()
 	}
 	if toolsChanged || prev.PythonPath != next.PythonPath {
-		a.configureWorkspaceTools()
 		a.retryMissingLanguageServers()
-	}
-	if len(changedServers) > 0 {
-		for _, key := range changedServers {
-			a.stopLanguageServer(key)
-		}
-		for _, d := range a.docs {
-			if d == nil || d.Path == "" {
-				continue
-			}
-			for _, rl := range a.resolveLanguages(d.Path) {
-				if slices.Contains(changedServers, rl.ServerKey) {
-					a.startLanguageServerForDoc(d, rl)
-				}
-			}
-		}
 	}
 
 	a.invalidate()

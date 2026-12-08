@@ -856,3 +856,124 @@ func TestMultiLSPStopServerPreservesSurvivingServerCompletionAndReconcilesProble
 		t.Fatal("stopping owning server did not dismiss its completion popup")
 	}
 }
+
+func TestMultiLSPConfigReloadExclusiveSyncsOpenDocBindings(t *testing.T) {
+	app, _ := testApp(t)
+	pyPath := filepath.Join(app.root, "reload_exclusive.py")
+	if err := os.WriteFile(pyPath, []byte("x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uri := app.lspURI(pyPath)
+
+	srvPyright := &fakeMultiLSPServer{
+		name: "pyright",
+		caps: map[string]any{"hoverProvider": true},
+	}
+	srvRuff := &fakeMultiLSPServer{
+		name: "ruff",
+		caps: map[string]any{"hoverProvider": true},
+	}
+	app.ws = &multiLSPBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		servers: map[string]*fakeMultiLSPServer{
+			"srv-pyright": srvPyright,
+			"srv-ruff":    srvRuff,
+		},
+	}
+	app.cfg.Servers = map[string]config.Server{
+		"python": {Command: "srv-pyright", Priority: 20, Exclusive: false},
+		"ruff":   {Command: "srv-ruff", Extensions: []string{".py"}, LanguageID: "python", Priority: 10},
+	}
+
+	if err := app.open(pyPath); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return len(app.docLSPBindings(doc)) == 2 &&
+			srvPyright.methodCount("textDocument/didOpen") == 1 &&
+			srvRuff.methodCount("textDocument/didOpen") == 1
+	})
+
+	// Publish diagnostics from both servers.
+	v := doc.Buffer.Version
+	srvPyright.publishDiagnostics(uri, &v, []lsp.Diagnostic{{
+		Range:    lsp.Range{Start: lsp.Position{Line: 0}, End: lsp.Position{Line: 0, Character: 1}},
+		Severity: 1,
+		Source:   "pyright",
+		Message:  "pyright err",
+	}})
+	srvRuff.publishDiagnostics(uri, &v, []lsp.Diagnostic{{
+		Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 2}, End: lsp.Position{Line: 0, Character: 3}},
+		Severity: 2,
+		Source:   "ruff",
+		Message:  "ruff warn",
+	}})
+	waitUIUntil(t, app, 2*time.Second, func() bool { return len(app.diagnostics[uri].Diagnostics) == 2 })
+
+	// 1. Hot-reload: ONLY python changes to Exclusive=true (ruff config untouched).
+	// Ruff must be unbound from doc, sent didClose, have its diagnostics cleared,
+	// and receive no subsequent didChange notifications.
+	nextExclusive := app.cfg
+	nextExclusive.Servers = map[string]config.Server{
+		"python": {Command: "srv-pyright", Priority: 20, Exclusive: true},
+		"ruff":   {Command: "srv-ruff", Extensions: []string{".py"}, LanguageID: "python", Priority: 10},
+	}
+	if !app.applyReloadedConfig(nextExclusive, false, false) {
+		t.Fatal("expected applyReloadedConfig to detect Exclusive=true change")
+	}
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		bindings := app.docLSPBindings(doc)
+		return len(bindings) == 1 && bindings[0].ServerKey == "python" &&
+			srvRuff.methodCount("textDocument/didClose") == 1
+	})
+	if len(app.diagnostics[uri].Diagnostics) != 0 {
+		t.Fatalf("expected ruff diagnostics cleared after exclusive reload, got %+v", app.diagnostics[uri].Diagnostics)
+	}
+	// Late diagnostic published by still-alive unbound ruff client must be ignored.
+	v = doc.Buffer.Version
+	srvRuff.publishDiagnostics(uri, &v, []lsp.Diagnostic{{
+		Range:    lsp.Range{Start: lsp.Position{Line: 0}, End: lsp.Position{Line: 0, Character: 1}},
+		Severity: 2,
+		Source:   "ruff",
+		Message:  "stale ruff warn",
+	}})
+	drainUpdates(app, 50*time.Millisecond, func() bool { return false })
+	if len(app.diagnostics[uri].Diagnostics) != 0 {
+		t.Fatalf("expected late diagnostic from unbound ruff server to be ignored, got %+v", app.diagnostics[uri].Diagnostics)
+	}
+
+	ruffChangesBefore := srvRuff.methodCount("textDocument/didChange")
+	pyrightChangesBefore := srvPyright.methodCount("textDocument/didChange")
+	app.apply([]text.Edit{{Start: 0, End: 0, Text: "# edit1\n"}})
+	waitUIUntil(t, app, 2*time.Second, func() bool {
+		return srvPyright.methodCount("textDocument/didChange") > pyrightChangesBefore
+	})
+	if srvRuff.methodCount("textDocument/didChange") != ruffChangesBefore {
+		t.Fatalf("excluded ruff server received didChange: before=%d after=%d", ruffChangesBefore, srvRuff.methodCount("textDocument/didChange"))
+	}
+
+	// 2. Reverse hot-reload: ONLY python changes back to Exclusive=false (ruff still untouched).
+	// Untouched ruff must automatically rebind to doc, receive didOpen, and receive subsequent didChange.
+	nextShared := app.cfg
+	nextShared.Servers = map[string]config.Server{
+		"python": {Command: "srv-pyright", Priority: 20, Exclusive: false},
+		"ruff":   {Command: "srv-ruff", Extensions: []string{".py"}, LanguageID: "python", Priority: 10},
+	}
+	if !app.applyReloadedConfig(nextShared, false, false) {
+		t.Fatal("expected applyReloadedConfig to detect Exclusive=false change")
+	}
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		bindings := app.docLSPBindings(doc)
+		return len(bindings) == 2 &&
+			bindings[0].ServerKey == "python" &&
+			bindings[1].ServerKey == "ruff" &&
+			srvRuff.methodCount("textDocument/didOpen") == 2
+	})
+
+	ruffChangesBefore = srvRuff.methodCount("textDocument/didChange")
+	app.apply([]text.Edit{{Start: 0, End: 0, Text: "# edit2\n"}})
+	waitUIUntil(t, app, 2*time.Second, func() bool {
+		return srvRuff.methodCount("textDocument/didChange") > ruffChangesBefore
+	})
+}

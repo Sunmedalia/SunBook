@@ -379,6 +379,9 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 				}
 				for _, d := range a.docs {
 					if a.lspURI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
+						if a.clients[key] != nil && a.docBindingForKey(d, key) == nil {
+							break
+						}
 						a.setServerDiagnostics(d, key, diag)
 						a.reconcileProblemsCopySelection()
 						a.cachedDiagnostics(d)
