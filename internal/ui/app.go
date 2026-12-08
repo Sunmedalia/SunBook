@@ -314,6 +314,7 @@ type App struct {
 	completionDue                                         time.Time
 	completionTriggerKind                                 int
 	completionTriggerChar                                 string
+	completionRefetch                                     bool
 	completionPreserving                                  bool
 	inlineCompletion                                      *inlineCompletionState
 	inlineCompletionDue                                   time.Time

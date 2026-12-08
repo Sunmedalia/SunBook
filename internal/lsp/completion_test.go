@@ -440,6 +440,15 @@ func TestDynamicCompletionCapabilityRegistrationAndProgress(t *testing.T) {
 		t.Fatalf("expected empty ProgressStatus after end, got %q", got)
 	}
 
+	// Verify capability-change handler fires on unregister as well as register.
+	capChanged := make(chan struct{}, 4)
+	c.SetCapabilityChangeHandler(func() {
+		select {
+		case capChanged <- struct{}{}:
+		default:
+		}
+	})
+
 	// Unregister dynamic completion capability.
 	var out any
 	err = serverRPC.Call(ctx, "client/unregisterCapability", map[string]any{
@@ -451,7 +460,73 @@ func TestDynamicCompletionCapabilityRegistrationAndProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unregisterCapability failed: %v", err)
 	}
+	select {
+	case <-capChanged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected capability-change handler notification on unregisterCapability")
+	}
 	if c.SupportsCompletion(javaPath) {
 		t.Fatal("expected SupportsCompletion false after unregisterCapability")
+	}
+}
+
+func TestParseCompletionListItemDefaultsEditRangeIgnoresInsertTextAndNullData(t *testing.T) {
+	raw := json.RawMessage(`{
+		"isIncomplete": false,
+		"itemDefaults": {
+			"editRange": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+			"data": {"pkg": "fmt"}
+		},
+		"items": [
+			{
+				"label": "Println",
+				"insertText": "LegacyPrintln()",
+				"data": null
+			},
+			{
+				"label": "Printf",
+				"insertText": "LegacyPrintf()",
+				"textEditText": "Printf"
+			}
+		]
+	}`)
+	list, err := ParseCompletionList(raw)
+	if err != nil {
+		t.Fatalf("ParseCompletionList failed: %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(list.Items))
+	}
+	// Per LSP 3.17, itemDefaults.editRange uses textEditText and falls back directly to label (not insertText).
+	if list.Items[0].TextEdit == nil || list.Items[0].TextEdit.NewText != "Println" {
+		t.Fatalf("expected itemDefaults.editRange to fall back to label 'Println' (ignoring insertText), got %+v", list.Items[0].TextEdit)
+	}
+	// Explicit "data": null must inherit itemDefaults.data and merge it into Raw.
+	if string(list.Items[0].Data) != `{"pkg": "fmt"}` {
+		t.Fatalf("expected null item data to inherit itemDefaults.data, got %q", string(list.Items[0].Data))
+	}
+	var mergedObj map[string]any
+	if err := json.Unmarshal(list.Items[0].Raw, &mergedObj); err != nil {
+		t.Fatalf("unmarshal merged Raw: %v", err)
+	}
+	if _, ok := mergedObj["data"].(map[string]any); !ok {
+		t.Fatalf("expected inherited data merged into Raw JSON, got %#v", mergedObj)
+	}
+	if list.Items[1].TextEdit == nil || list.Items[1].TextEdit.NewText != "Printf" {
+		t.Fatalf("expected textEditText 'Printf', got %+v", list.Items[1].TextEdit)
+	}
+
+	// Null itemDefaults.data must NOT populate non-empty Data on items.
+	nullDefRaw := json.RawMessage(`{
+		"isIncomplete": false,
+		"itemDefaults": {"data": null},
+		"items": [{"label": "NoData", "data": null}]
+	}`)
+	nullList, err := ParseCompletionList(nullDefRaw)
+	if err != nil {
+		t.Fatalf("ParseCompletionList(null defaults): %v", err)
+	}
+	if len(nullList.Items) != 1 || len(nullList.Items[0].Data) != 0 {
+		t.Fatalf("expected nil Data when both item and defaults have null data, got %q", string(nullList.Items[0].Data))
 	}
 }

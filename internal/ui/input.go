@@ -376,12 +376,15 @@ func (a *App) key(e *tcell.EventKey) {
 	switch e.Key() {
 	case tcell.KeyLeft:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		v.Move(-1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyRight:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		v.Move(1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyUp:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(-1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
 		} else {
@@ -389,6 +392,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyDown:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
 		} else {
@@ -396,6 +400,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyPgUp:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
@@ -407,6 +412,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyPgDn:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
@@ -418,6 +424,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyHome:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineStart(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {
@@ -426,6 +433,7 @@ func (a *App) key(e *tcell.EventKey) {
 		v.Set(p, selecting)
 	case tcell.KeyEnd:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineEnd(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {

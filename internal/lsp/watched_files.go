@@ -125,6 +125,7 @@ func (c *Client) registerCapability(params json.RawMessage) {
 	if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
 		return
 	}
+	compChanged := false
 	for _, reg := range payload.Registrations {
 		if reg.ID == "" {
 			continue
@@ -148,7 +149,16 @@ func (c *Client) registerCapability(params json.RawMessage) {
 				c.dynamicCompletion = make(map[string]completionProviderOptions)
 			}
 			c.dynamicCompletion[reg.ID] = opts
+			compChanged = true
 			c.handlerMu.Unlock()
+		}
+	}
+	if compChanged {
+		c.handlerMu.RLock()
+		cb := c.onCapabilityChange
+		c.handlerMu.RUnlock()
+		if cb != nil {
+			cb()
 		}
 	}
 }
@@ -163,16 +173,27 @@ func (c *Client) unregisterCapability(params json.RawMessage) {
 	if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
 		return
 	}
+	compChanged := false
+	var cb func()
 	c.handlerMu.Lock()
 	for _, unreg := range payload.Unregistrations {
 		if unreg.Method == "workspace/didChangeWatchedFiles" || unreg.Method == "" {
 			delete(c.watchedFiles, unreg.ID)
 		}
 		if unreg.Method == "textDocument/completion" || unreg.Method == "" {
-			delete(c.dynamicCompletion, unreg.ID)
+			if _, exists := c.dynamicCompletion[unreg.ID]; exists {
+				delete(c.dynamicCompletion, unreg.ID)
+				compChanged = true
+			}
 		}
 	}
+	if compChanged {
+		cb = c.onCapabilityChange
+	}
 	c.handlerMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func parseFileSystemWatchers(raw json.RawMessage, defaultRoot string) []FileSystemWatcher {

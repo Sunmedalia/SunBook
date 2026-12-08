@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1075,4 +1076,518 @@ func TestCompletionPopupSourceBadgeAndLSPStatus(t *testing.T) {
 	a.applyTheme(preset.Theme)
 	a.draw()
 	assertTerminalBackgrounds(t, a)
+}
+
+func TestCompletionResolvePreservesMappedMainEditAndMapsAdditionalEdits(t *testing.T) {
+	t.Run("accept_resolve_preserves_mapped_itemDefaults_editRange_and_maps_additional_edits", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "package main\n\nobj.a // tail")
+		pos := strings.Index(d.Buffer.String(), "obj.a") + len("obj.a")
+		a.view().Set(pos, false)
+
+		attachFakeLSP(t, a, map[string]any{
+			"completionProvider": map[string]any{
+				"triggerCharacters": []string{"."},
+				"resolveProvider":   true,
+			},
+		}, func(method string, params json.RawMessage) (any, error) {
+			switch method {
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"itemDefaults": map[string]any{
+						"editRange": map[string]any{
+							"start": map[string]int{"line": 2, "character": 4},
+							"end":   map[string]int{"line": 2, "character": 5},
+						},
+						"data": map[string]any{"id": "alpha-1"},
+					},
+					"items": []map[string]any{{
+						"label": "alpha",
+						"kind":  2,
+					}},
+				}, nil
+			case "completionItem/resolve":
+				// Server returns detail + deferred import + same-line edit after cursor,
+				// without repeating inherited itemDefaults.editRange.
+				return map[string]any{
+					"label":  "alpha",
+					"detail": "func()",
+					"additionalTextEdits": []map[string]any{
+						{
+							"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+							"newText": "import \"alpha\"\n",
+						},
+						{
+							"range":   map[string]any{"start": map[string]int{"line": 2, "character": 6}, "end": map[string]int{"line": 2, "character": 13}},
+							"newText": "// ok",
+						},
+					},
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "alpha"
+		})
+
+		// User types 'l' while popup is open -> "obj.al // tail".
+		// MainEdit maps from [4,5) -> [4,6).
+		a.key(tcell.NewEventKey(tcell.KeyRune, "l", tcell.ModNone))
+		if a.completion == nil {
+			t.Fatal("expected completion popup to stay open after typing 'l'")
+		}
+
+		// Accept immediately (triggers completionItem/resolve).
+		a.acceptCompletion()
+		drainCompletionUpdate(t, a, func() bool {
+			return strings.Contains(d.Buffer.String(), "obj.alpha")
+		})
+		got := d.Buffer.String()
+		want := "package main\nimport \"alpha\"\n\nobj.alpha // ok"
+		if got != want {
+			t.Fatalf("after accept-resolve:\n got: %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("display_resolve_preserves_mapped_main_edit", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.go")
+		insertSource(a, "obj.a")
+		a.view().Set(5, false)
+
+		attachFakeLSP(t, a, map[string]any{
+			"completionProvider": map[string]any{
+				"triggerCharacters": []string{"."},
+				"resolveProvider":   true,
+			},
+		}, func(method string, _ json.RawMessage) (any, error) {
+			switch method {
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"itemDefaults": map[string]any{
+						"editRange": map[string]any{
+							"start": map[string]int{"line": 0, "character": 4},
+							"end":   map[string]int{"line": 0, "character": 5},
+						},
+						"data": map[string]any{"id": "alpha-2"},
+					},
+					"items": []map[string]any{{
+						"label": "alpha",
+						"kind":  2,
+					}},
+				}, nil
+			case "completionItem/resolve":
+				return map[string]any{
+					"label":  "alpha",
+					"detail": "func() error",
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1
+		})
+
+		// Type 'l' -> "obj.al", then trigger display resolve.
+		a.key(tcell.NewEventKey(tcell.KeyRune, "l", tcell.ModNone))
+		if a.completion == nil {
+			t.Fatal("expected popup open after typing 'l'")
+		}
+		a.completion.ResolveDue = time.Now().Add(-time.Millisecond)
+		a.runScheduledCompletionResolve(time.Now())
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.VisibleCandidates) == 1 && a.completion.VisibleCandidates[0].ItemResolved
+		})
+
+		// Accept already-resolved item -> must replace full "al", NOT produce "obj.alphal".
+		a.acceptCompletion()
+		if got := d.Buffer.String(); got != "obj.alpha" {
+			t.Fatalf("after display-resolve + accept = %q, want %q", got, "obj.alpha")
+		}
+	})
+}
+
+func TestAcceptCompletionResolvesDeferredAdditionalEditsWithoutData(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "package main\n\nBuf")
+	a.view().Set(d.Buffer.Len(), false)
+
+	var resolveCalls atomic.Int32
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{
+			"resolveProvider": true,
+		},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		switch method {
+		case "textDocument/completion":
+			// Item has detail, omits data completely, and defers import to resolve.
+			return map[string]any{
+				"isIncomplete": false,
+				"items": []map[string]any{{
+					"label":  "Buffer",
+					"kind":   22,
+					"detail": "bytes.Buffer",
+				}},
+			}, nil
+		case "completionItem/resolve":
+			resolveCalls.Add(1)
+			return map[string]any{
+				"label":  "Buffer",
+				"detail": "bytes.Buffer",
+				"additionalTextEdits": []map[string]any{{
+					"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+					"newText": "import \"bytes\"\n",
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "Buffer"
+	})
+
+	// Immediately accept without waiting for display resolve.
+	a.acceptCompletion()
+	drainCompletionUpdate(t, a, func() bool {
+		return strings.Contains(d.Buffer.String(), `import "bytes"`)
+	})
+	if resolveCalls.Load() == 0 {
+		t.Fatal("expected completionItem/resolve to be called for item without data")
+	}
+	want := "package main\nimport \"bytes\"\n\nBuffer"
+	if got := d.Buffer.String(); got != want {
+		t.Fatalf("buffer after accept without data = %q, want %q", got, want)
+	}
+}
+
+func TestLocalCompletionSkipsUnknownLexStateOverPrefixLimit(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	// Java has no bundled Tree-sitter grammar.
+	d.Path = filepath.Join(a.root, "LargeService.java")
+
+	// Build a >4 MiB file whose block comment starts well before winStart (> 4 MiB)
+	// and contains ReviewLeakIdentifier inside the active ±128 KiB window.
+	var sb strings.Builder
+	sb.Grow(completionLexStateMaxPrefix + 512*1024)
+	sb.WriteString("public class LargeService {\n/*\n")
+	padLine := strings.Repeat("x", 100) + "\n"
+	for sb.Len() < completionLexStateMaxPrefix+256*1024 {
+		sb.WriteString(padLine)
+	}
+	sb.WriteString("ReviewLeakIdentifier must never leak from >4MiB block comment\n")
+	sb.WriteString("*/\nvoid run() {\n    Revi\n}\n}\n")
+	src := sb.String()
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "    Revi\n") + len("    Revi")
+	a.view().Set(pos, false)
+
+	a.requestCompletion(true)
+	if a.completion != nil {
+		for _, it := range a.completion.Items {
+			if it.Label == "ReviewLeakIdentifier" {
+				t.Fatalf("block comment identifier leaked when winStart > completionLexStateMaxPrefix: %+v", a.completion.Items)
+			}
+		}
+	}
+}
+
+func TestHoverOnlyLSPPreservesPendingLocalCompletionAndDynamicRegistrationSwitches(t *testing.T) {
+	a, _ := testApp(t)
+	siblingSrc := "package demo\ntype AppState struct { WorkspaceRoot string }\nfunc (st *AppState) ReloadConfig() error { return nil }\n"
+	if err := os.WriteFile(filepath.Join(a.root, "state.go"), []byte(siblingSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "handler.go")
+	src := "package demo\nfunc handle(st *AppState) {\n\tst.Reload\n}\n"
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "st.Reload") + len("st.Reload")
+	a.view().Set(pos, false)
+
+	// Start a hover-only LSP client (no completionProvider) with a handle to trigger dynamic registration later.
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{"hoverProvider": true}}, nil
+		case "textDocument/completion":
+			return lsp.CompletionList{Items: []lsp.Completion{{Label: "ReloadFromLSP", Kind: 2}}}, nil
+		default:
+			return nil, nil
+		}
+	}))
+	defer func() {
+		_ = srvConn.Close()
+		_ = serverConn.Close()
+	}()
+	hoverClient, err := lsp.StartStream(ctx, a.root, config.Server{Command: "hover-only"}, clientConn, nil, nil, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	defer hoverClient.Close()
+
+	// Cold-cache request triggers async dir indexing and records pendingLocalComp.
+	a.requestCompletion(true)
+	if a.pendingLocalComp == nil {
+		t.Fatal("expected pendingLocalComp to be recorded on cold cache")
+	}
+
+	// Attach hover-only LSP before dir indexing completes -> must NOT clear pendingLocalComp.
+	a.ensureLSPStateMaps()
+	a.clients["go"] = hoverClient
+	hoverClient.SetCapabilityChangeHandler(func() {
+		a.postQuiet(func() {
+			for doc, oc := range a.opened {
+				if oc == hoverClient {
+					a.syncCompletionForLSPClient(doc, hoverClient)
+				}
+			}
+		})
+	})
+	a.startLanguage(d)
+	if a.pendingLocalComp == nil {
+		t.Fatal("hover-only LSP must NOT clear pendingLocalComp")
+	}
+
+	// Once sibling dir indexing finishes, ReloadConfig must pop up via local completion.
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && !a.completion.FromLSP && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "ReloadConfig"
+	})
+
+	// Now dynamically register textDocument/completion on the same server -> must switch cleanly to LSP.
+	var regOut any
+	if err := srvConn.Call(ctx, "client/registerCapability", map[string]any{
+		"registrations": []map[string]any{{
+			"id":     "dyn-go-comp",
+			"method": "textDocument/completion",
+			"registerOptions": map[string]any{
+				"documentSelector": []map[string]any{{"language": "go"}},
+			},
+		}},
+	}, &regOut); err != nil {
+		t.Fatalf("registerCapability failed: %v", err)
+	}
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion == nil && !a.completionDue.IsZero()
+	})
+	a.runScheduledCompletion()
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && a.completion.FromLSP && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "ReloadFromLSP"
+	})
+}
+
+func TestBackspaceToDotRefetchesWithoutDeclaredTriggerCharacters(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "obj.a")
+	a.view().Set(5, false)
+
+	var calls atomic.Int32
+	// Server returns empty completionProvider: {} (no triggerCharacters declared).
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/completion" {
+			n := calls.Add(1)
+			if n == 1 {
+				return lsp.CompletionList{
+					IsIncomplete: false,
+					Items:        []lsp.Completion{{Label: "alpha", Kind: 2}},
+				}, nil
+			}
+			return lsp.CompletionList{
+				IsIncomplete: false,
+				Items: []lsp.Completion{
+					{Label: "alpha", Kind: 2},
+					{Label: "beta", Kind: 5},
+				},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "alpha"
+	})
+
+	// Backspace 'a' -> cursor sits right after '.' ("obj.").
+	a.key(tcell.NewEventKey(tcell.KeyBackspace2, "", tcell.ModNone))
+	if a.completionDue.IsZero() {
+		t.Fatal("expected backspace to '.' to schedule LSP refetch")
+	}
+	a.runScheduledCompletion()
+	drainCompletionUpdate(t, a, func() bool {
+		if a.completion == nil || len(a.completion.Items) < 2 {
+			return false
+		}
+		foundBeta := false
+		for _, it := range a.completion.Items {
+			if it.Label == "beta" {
+				foundBeta = true
+			}
+		}
+		return foundBeta
+	})
+	if calls.Load() < 2 {
+		t.Fatalf("expected second LSP completion request after backspace to '.', got %d calls", calls.Load())
+	}
+}
+
+func TestLocalCompletionOpenSameBasenameOtherDirDoesNotShadowSiblingDirCache(t *testing.T) {
+	a, _ := testApp(t)
+	authDir := filepath.Join(a.root, "pkg", "auth")
+	billingDir := filepath.Join(a.root, "pkg", "billing")
+	if err := os.MkdirAll(authDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(billingDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Unopened sibling pkg/auth/service.go defines VerifyToken.
+	authSvc := "package auth\ntype AuthService struct{}\nfunc (s *AuthService) VerifyToken() bool { return true }\n"
+	if err := os.WriteFile(filepath.Join(authDir, "service.go"), []byte(authSvc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := a.view().Doc
+	d.Path = filepath.Join(authDir, "handler.go")
+	src := "package auth\nfunc handle(s *AuthService) {\n\ts.Ver\n}\n"
+	d.Buffer = text.New(src)
+	pos := strings.Index(src, "s.Ver") + len("s.Ver")
+	a.view().Set(pos, false)
+
+	// Another open file in a DIFFERENT directory shares the basename "service.go".
+	billingSvc := "package billing\ntype BillingService struct{}\nfunc (b *BillingService) ChargeCard() error { return nil }\n"
+	a.docs = append(a.docs, &editor.Document{
+		Path:   filepath.Join(billingDir, "service.go"),
+		Buffer: text.New(billingSvc),
+	})
+
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		if a.completion == nil {
+			return false
+		}
+		for _, it := range a.completion.Items {
+			if it.Label == "VerifyToken" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestCompletionBoundaryAcronymsAndDeprecatedVisuals(t *testing.T) {
+	cands := []completionCandidate{
+		{Item: lsp.Completion{Label: "HTTPServer", Kind: 22}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "JSONParser", Kind: 22}, Source: completionSrcLSP},
+		{Item: lsp.Completion{Label: "utf8Decode", Kind: 3}, Source: completionSrcLSP},
+	}
+	check := func(prefix, want string) {
+		t.Helper()
+		lp := strings.ToLower(prefix)
+		for _, c := range cands {
+			if c.Item.Label == want {
+				if _, _, _, ok := matchCompletionCandidate(c, prefix, lp, nil); !ok {
+					t.Fatalf("expected prefix %q to match acronym/digit boundary in %q", prefix, want)
+				}
+				return
+			}
+		}
+		t.Fatalf("candidate %q not found", want)
+	}
+	check("Se", "HTTPServer")
+	check("Pa", "JSONParser")
+	check("De", "utf8Decode")
+
+	// Deprecated items render with strikethrough.
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "obj.")
+	a.view().Set(4, false)
+	a.completion = &completionState{
+		Doc:         d,
+		Version:     d.Buffer.Version,
+		Head:        4,
+		Anchor:      4,
+		HasAnchor:   true,
+		FetchHead:   4,
+		FromLSP:     true,
+		SourceLabel: "LSP",
+		Items: []lsp.Completion{
+			{Label: "ActiveMethod", Kind: 2},
+			{Label: "OldMethod", Kind: 2, Tags: []int{1}},
+		},
+	}
+	a.draw()
+	r := a.completion.Rect
+	// Row r.Y+2 is the second item ("OldMethod"); label starts at innerX+3 = r.X+4.
+	_, st, _ := a.screen.Get(r.X+4, r.Y+2)
+	if !st.HasStrikeThrough() {
+		t.Fatalf("expected deprecated completion item to render with StrikeThrough style, got %+v", st)
+	}
+}
+
+func TestDirSymbolCacheLRUSkipsLoadingAndDoesNotCacheReadError(t *testing.T) {
+	a, _ := testApp(t)
+	cache := a.ensureDirSymbolCache()
+	now := time.Now()
+
+	// Seed 7 completed entries with distinct lastUsed timestamps plus 1 active loading entry
+	// whose fetchedAt is zero (previously this zero fetchedAt caused it to be evicted first).
+	oldestKey := dirSymbolCacheKey{dir: filepath.Join(a.root, "d0"), langFamily: "go"}
+	loadingKey := dirSymbolCacheKey{dir: filepath.Join(a.root, "d-loading"), langFamily: "go"}
+	for i := 0; i < dirSymbolCacheMaxDirs-1; i++ {
+		k := dirSymbolCacheKey{dir: filepath.Join(a.root, "d"+string(rune('0'+i))), langFamily: "go"}
+		cache.entries[k] = &dirSymbolCacheEntry{
+			fetchedAt: now.Add(-time.Duration(10-i) * time.Second),
+			lastUsed:  now.Add(-time.Duration(10-i) * time.Second),
+		}
+	}
+	cache.entries[loadingKey] = &dirSymbolCacheEntry{
+		loading:  true,
+		lastUsed: now,
+		gen:      1,
+	}
+
+	// Trigger warming an additional (non-existent) directory:
+	// 1. Eviction must evict oldestKey (oldest lastUsed) and KEEP loadingKey intact.
+	// 2. ReadDir error for missingDir must NOT cache an empty entry for the full TTL.
+	missingDir := filepath.Join(a.root, "does-not-exist")
+	a.warmDirSymbols(missingDir, "go")
+
+	if _, ok := cache.entries[oldestKey]; ok {
+		t.Fatal("expected oldest non-loading LRU entry to be evicted")
+	}
+	if ent, ok := cache.entries[loadingKey]; !ok || !ent.loading || ent.gen != 1 {
+		t.Fatalf("expected active loading entry to NOT be evicted, got ok=%v ent=%+v", ok, ent)
+	}
+
+	missingKey := dirSymbolCacheKey{dir: missingDir, langFamily: "go"}
+	drainCompletionUpdate(t, a, func() bool {
+		ent, ok := cache.entries[missingKey]
+		return !ok || !ent.loading
+	})
+	if _, ok := cache.entries[missingKey]; ok {
+		t.Fatal("expected failed ReadDir entry to be removed instead of cached empty for TTL")
+	}
 }

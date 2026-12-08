@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -80,6 +81,13 @@ func (m *mockLSPBackend) StartLSP(ctx context.Context, root string, server confi
 			m.mu.Lock()
 			m.resolved++
 			m.mu.Unlock()
+			var item map[string]any
+			if req.Params != nil {
+				_ = json.Unmarshal(*req.Params, &item)
+			}
+			if label, _ := item["label"].(string); label != "HashMap" {
+				return item, nil
+			}
 			return map[string]any{
 				"label":  "HashMap",
 				"detail": "use std::collections::HashMap",
@@ -260,10 +268,9 @@ func TestLSPPluginDynamicLifecycleSnippetAndCompletionResolve(t *testing.T) {
 		t.Fatalf("expected println! first, got %+v", app.completion.Items)
 	}
 	app.acceptCompletion()
-	gotLine1 := doc.Buffer.Line(1)
-	if gotLine1 != "    println!()" {
-		t.Fatalf("line 1 after snippet completion = %q, want %q", gotLine1, "    println!()")
-	}
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return doc.Buffer.Line(1) == "    println!()"
+	})
 	wantCursor := doc.Buffer.LineStart(1) + len("    println!(")
 	if app.view().Head() != wantCursor {
 		t.Fatalf("cursor after snippet completion = %d, want %d", app.view().Head(), wantCursor)

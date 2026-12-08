@@ -33,6 +33,7 @@ type dirSymbolCacheKey struct {
 type dirSymbolCacheEntry struct {
 	symbols   []dirCompletionSymbol
 	fetchedAt time.Time
+	lastUsed  time.Time
 	loading   bool
 	gen       int
 }
@@ -102,12 +103,14 @@ func (a *App) dirSymbolsFor(d *editor.Document) []dirCompletionSymbol {
 	key := dirSymbolCacheKey{dir: dir, langFamily: langFamily}
 	entry := cache.entries[key]
 	if entry != nil && !entry.loading && !entry.fetchedAt.IsZero() && time.Since(entry.fetchedAt) < dirSymbolCacheTTL {
+		entry.lastUsed = time.Now()
 		return entry.symbols
 	}
 	if entry == nil || !entry.loading {
 		a.warmDirSymbols(dir, langFamily)
 	}
 	if entry != nil {
+		entry.lastUsed = time.Now()
 		return entry.symbols
 	}
 	return nil
@@ -126,9 +129,16 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 			var oldestAt time.Time
 			hasOldest := false
 			for k, e := range cache.entries {
-				if !hasOldest || e.fetchedAt.Before(oldestAt) {
+				if e.loading {
+					continue
+				}
+				usedAt := e.lastUsed
+				if usedAt.IsZero() {
+					usedAt = e.fetchedAt
+				}
+				if !hasOldest || usedAt.Before(oldestAt) {
 					oldestKey = k
-					oldestAt = e.fetchedAt
+					oldestAt = usedAt
 					hasOldest = true
 				}
 			}
@@ -140,6 +150,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 		entry = &dirSymbolCacheEntry{}
 		cache.entries[key] = entry
 	}
+	entry.lastUsed = time.Now()
 	entry.loading = true
 	entry.gen++
 	entryGen := entry.gen
@@ -217,6 +228,8 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 			}
 		}
 
+		readFailed := err != nil || ctx.Err() != nil
+
 		a.postQuiet(func() {
 			if a.workspaceGen != wsGen || a.dirSymCache == nil || a.dirSymCache.gen != cacheGen {
 				return
@@ -225,18 +238,35 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 			if !ok || cur != entry || cur.gen != entryGen {
 				return
 			}
-			cur.symbols = out
-			cur.fetchedAt = time.Now()
 			cur.loading = false
+			if readFailed {
+				// Avoid caching transient ReadDir/timeout errors as empty for the full TTL.
+				if cur.fetchedAt.IsZero() {
+					delete(a.dirSymCache.entries, key)
+				}
+				if p := a.pendingLocalComp; p != nil && p.Dir == dir && p.LangFamily == langFamily {
+					a.pendingLocalComp = nil
+				}
+				return
+			}
+			cur.symbols = out
+			now := time.Now()
+			cur.fetchedAt = now
+			cur.lastUsed = now
 
 			// If a local completion popup is already open on a document in this
-			// directory, refresh it smoothly with the newly indexed sibling symbols.
+			// directory, refresh it in-place with the newly indexed sibling symbols
+			// so the user's current selection and scroll position are preserved.
 			if c := a.completion; c != nil && !c.FromLSP && c.Doc != nil && c.Doc.Path != "" {
 				if filepath.Clean(filepath.Dir(c.Doc.Path)) == dir && syntax.LanguageFamily(c.Doc.Path) == langFamily {
 					if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
 						a.view() != nil && a.view().Doc == c.Doc && c.Doc.Buffer.Version == c.Version &&
-						len(a.view().Selections) == 1 && a.view().Selections[0].Empty() {
-						a.applyLocalCompletion(c.Doc, a.view().Head(), c.Anchor, c.MemberCtx, c.Receiver, false)
+						len(a.view().Selections) == 1 && a.view().Selections[0].Empty() && a.view().Head() == c.Head {
+						if client := a.opened[c.Doc]; client == nil || !client.SupportsCompletion(c.Doc.Path) {
+							c.AllItems = a.collectLocalCompletions(c.Doc, c.Head, c.Anchor, c.MemberCtx, c.Receiver)
+							c.SourceLabel = a.localCompletionSourceLabel(c.Doc)
+							a.refilterCompletion()
+						}
 					}
 				}
 				return

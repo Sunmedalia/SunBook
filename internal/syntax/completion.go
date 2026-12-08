@@ -309,8 +309,17 @@ func (d *Document) CompletionSymbols() []CompletionSymbol {
 	// fields belonging to the same type so typing `a.` boosts App's fields too.
 	if len(typeReceivers) > 0 {
 		for i := range out {
-			if out[i].IsMember && out[i].Owner != "" {
-				if recvs := typeReceivers[out[i].Owner]; len(recvs) > 0 {
+			if !out[i].IsMember {
+				continue
+			}
+			// Iterate over a snapshot of all recorded owners (not just out[i].Owner)
+			// so fields sharing a name across multiple types inherit each type's receivers.
+			origOwners := append([]string(nil), out[i].Owners...)
+			if len(origOwners) == 0 && out[i].Owner != "" {
+				origOwners = []string{out[i].Owner}
+			}
+			for _, owner := range origOwners {
+				if recvs := typeReceivers[owner]; len(recvs) > 0 {
 					for _, rv := range recvs {
 						out[i].addOwner(rv)
 					}
@@ -327,7 +336,7 @@ func isIgnoredASTSubtree(nodeType string) bool {
 	case "comment", "line_comment", "block_comment",
 		"string", "string_literal", "raw_string_literal", "interpreted_string_literal",
 		"template_string", "heredoc_body", "char_literal", "rune_literal",
-		"system_lib_string", "regex", "number", "number_literal",
+		"system_lib_string", "regex", "jsx_text", "number", "number_literal",
 		"int_literal", "float_literal", "imaginary_literal", "integer", "float",
 		"integer_literal", "float_literal_value":
 		return true
@@ -657,11 +666,27 @@ func collectNodeCompletionSymbols(
 			extra = append(extra, "self")
 		}
 		foundField := addAllFieldIdentifiers(n, lang, source, kindField, ownerDetail(enclosingOwner, "field"), enclosingOwner, true, add, extra...)
-		if !foundField && langName == "c" {
-			if decl := n.ChildByFieldName("declarator", lang); decl != nil {
-				if name := extractCFieldDeclaratorName(decl, lang, source); name != "" {
-					add(name, kindField, ownerDetail(enclosingOwner, "field"), enclosingOwner, true, int(decl.StartByte()))
-					foundField = true
+		if langName == "c" {
+			count := n.NamedChildCount()
+			for i := 0; i < count; i++ {
+				ch := n.NamedChild(i)
+				if ch == nil {
+					continue
+				}
+				switch ch.Type(lang) {
+				case "pointer_declarator", "array_declarator", "function_declarator", "parenthesized_declarator":
+					if name := extractCFieldDeclaratorName(ch, lang, source); name != "" {
+						add(name, kindField, ownerDetail(enclosingOwner, "field"), enclosingOwner, true, int(ch.StartByte()))
+						foundField = true
+					}
+				}
+			}
+			if !foundField {
+				if decl := n.ChildByFieldName("declarator", lang); decl != nil {
+					if name := extractCFieldDeclaratorName(decl, lang, source); name != "" {
+						add(name, kindField, ownerDetail(enclosingOwner, "field"), enclosingOwner, true, int(decl.StartByte()))
+						foundField = true
+					}
 				}
 			}
 		}

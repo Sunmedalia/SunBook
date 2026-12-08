@@ -76,24 +76,33 @@ func SameLanguageFamily(pathA, pathB string) bool {
 type commentStyle uint8
 
 const (
-	commentCStyle   commentStyle = 1 << iota // // and /* ... */
-	commentHash                              // # line comments
-	commentDashDash                          // -- line comments
-	commentPyTriple                          // """...""" and '''...'''
-	commentBacktick                          // `...` strings/templates
+	commentCStyleLine   commentStyle = 1 << iota // // line comments
+	commentCStyleBlock                           // /* ... */ block comments
+	commentHash                                  // # line comments
+	commentDashDash                              // -- line comments
+	commentLuaBlock                              // --[[ ... ]] block comments
+	commentTripleDouble                          // """...""" multi-line strings/text blocks
+	commentTripleSingle                          // '''...''' multi-line strings
+	commentBacktick                              // `...` raw/template strings
+
+	commentCStyle = commentCStyleLine | commentCStyleBlock
 )
 
 func commentStyleForPath(path string) commentStyle {
 	switch LanguageID(path) {
-	case "python":
-		return commentHash | commentPyTriple
-	case "bash", "ruby", "yaml", "toml", "makefile", "dockerfile":
-		return commentHash | commentBacktick
-	case "sql", "lua":
-		return commentDashDash | commentCStyle
+	case "python", "toml":
+		return commentHash | commentTripleDouble | commentTripleSingle
+	case "bash", "ruby", "yaml", "makefile", "dockerfile":
+		return commentHash
+	case "sql":
+		return commentDashDash | commentCStyleBlock
+	case "lua":
+		return commentDashDash | commentLuaBlock
 	case "go", "javascript", "typescript", "tsx":
 		return commentCStyle | commentBacktick
-	case "rust", "c", "cpp", "java", "kotlin", "swift", "zig", "protobuf", "css":
+	case "java", "kotlin", "swift":
+		return commentCStyle | commentTripleDouble
+	case "rust", "c", "cpp", "zig", "protobuf", "css":
 		return commentCStyle
 	case "php":
 		return commentCStyle | commentHash
@@ -144,16 +153,24 @@ type LexStateKind uint8
 const (
 	LexStateCode LexStateKind = iota
 	LexStateBlockComment
+	LexStateLuaBlockComment
 	LexStateBacktickString
 	LexStateTripleDoubleString
 	LexStateTripleSingleString
+	LexStateDoubleString
+	LexStateSingleString
 )
 
+const maxTemplateNestDepth = 8
+
 // LexState captures the multi-line lexical context (such as an open block
-// comment or raw/triple-quoted string) entering a bounded scan window.
+// comment, raw/triple-quoted string, continued quoted string, or nested JS/TS
+// template interpolation) entering a bounded scan window.
 type LexState struct {
 	Kind              LexStateKind
 	BlockCommentDepth int
+	TemplateDepth     int
+	TemplateBraces    [maxTemplateNestDepth]int
 }
 
 // ScanCodeLexState scans prefix for path's language and returns the multi-line
@@ -161,163 +178,7 @@ type LexState struct {
 // at len(prefix) never mistakes block comment or multi-line string contents
 // for executable code.
 func ScanCodeLexState(path, prefix string) LexState {
-	style := commentStyleForPath(path)
-	lang := LanguageID(path)
-	isRust := lang == "rust"
-	isGo := lang == "go"
-	n := len(prefix)
-	i := 0
-	state := LexState{}
-
-	for i < n {
-		switch state.Kind {
-		case LexStateBlockComment:
-			if isRust && prefix[i] == '/' && i+1 < n && prefix[i+1] == '*' {
-				state.BlockCommentDepth++
-				i += 2
-				continue
-			}
-			if prefix[i] == '*' && i+1 < n && prefix[i+1] == '/' {
-				i += 2
-				if isRust && state.BlockCommentDepth > 1 {
-					state.BlockCommentDepth--
-				} else {
-					state = LexState{}
-				}
-				continue
-			}
-			i++
-			continue
-		case LexStateBacktickString:
-			if !isGo && prefix[i] == '\\' && i+1 < n {
-				i += 2
-				continue
-			}
-			if prefix[i] == '`' {
-				state = LexState{}
-			}
-			i++
-			continue
-		case LexStateTripleDoubleString:
-			if prefix[i] == '\\' && i+1 < n {
-				i += 2
-				continue
-			}
-			if i+2 < n && prefix[i] == '"' && prefix[i+1] == '"' && prefix[i+2] == '"' {
-				state = LexState{}
-				i += 3
-				continue
-			}
-			i++
-			continue
-		case LexStateTripleSingleString:
-			if prefix[i] == '\\' && i+1 < n {
-				i += 2
-				continue
-			}
-			if i+2 < n && prefix[i] == '\'' && prefix[i+1] == '\'' && prefix[i+2] == '\'' {
-				state = LexState{}
-				i += 3
-				continue
-			}
-			i++
-			continue
-		}
-
-		ch := prefix[i]
-		// Line comments: //
-		if style&commentCStyle != 0 && ch == '/' && i+1 < n && prefix[i+1] == '/' {
-			i += 2
-			for i < n && prefix[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		// Block comments: /* ... */
-		if style&commentCStyle != 0 && ch == '/' && i+1 < n && prefix[i+1] == '*' {
-			state = LexState{Kind: LexStateBlockComment, BlockCommentDepth: 1}
-			i += 2
-			continue
-		}
-		// Hash line comments: #
-		if style&commentHash != 0 && ch == '#' {
-			i++
-			for i < n && prefix[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		// Double-dash line comments: --
-		if style&commentDashDash != 0 && ch == '-' && i+1 < n && prefix[i+1] == '-' {
-			i += 2
-			for i < n && prefix[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		// Python triple-quoted strings/docstrings
-		if style&commentPyTriple != 0 && (ch == '"' || ch == '\'') && i+2 < n && prefix[i+1] == ch && prefix[i+2] == ch {
-			if ch == '"' {
-				state = LexState{Kind: LexStateTripleDoubleString}
-			} else {
-				state = LexState{Kind: LexStateTripleSingleString}
-			}
-			i += 3
-			continue
-		}
-		// Single-line double-quoted strings
-		if ch == '"' {
-			i++
-			for i < n {
-				if prefix[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if prefix[i] == '"' {
-					i++
-					break
-				}
-				if prefix[i] == '\n' {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Single-line single-quoted strings/chars (skip Rust lifetimes)
-		if ch == '\'' {
-			if isRust && i+1 < n && (prefix[i+1] == '_' || (prefix[i+1] >= 'a' && prefix[i+1] <= 'z') || (prefix[i+1] >= 'A' && prefix[i+1] <= 'Z')) {
-				if i+2 >= n || prefix[i+2] != '\'' {
-					i++
-					continue
-				}
-			}
-			i++
-			for i < n {
-				if prefix[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if prefix[i] == '\'' {
-					i++
-					break
-				}
-				if prefix[i] == '\n' {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Multi-line backtick strings/templates
-		if style&commentBacktick != 0 && ch == '`' {
-			state = LexState{Kind: LexStateBacktickString}
-			i++
-			continue
-		}
-		i++
-	}
-	return state
+	return scanCodeCore(path, prefix, LexState{}, 0, -1, -1, nil, nil)
 }
 
 // ScanCodeIdentifiers scans src for code identifiers while skipping line/block
@@ -333,76 +194,152 @@ func ScanCodeIdentifiers(path, src string, baseOffset, excludeStart, excludeEnd 
 // text preceding a bounded window via ScanCodeLexState), skipping comments and
 // string literals even when they opened before the window started.
 func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffset, excludeStart, excludeEnd int, emit func(word string, offset int, isMember, isCall bool, owner string)) {
+	scanCodeCore(path, src, initState, baseOffset, excludeStart, excludeEnd, emit, nil)
+}
+
+func scanCodeCore(
+	path, src string,
+	state LexState,
+	baseOffset, excludeStart, excludeEnd int,
+	emit func(word string, offset int, isMember, isCall bool, owner string),
+	onPunct func(ch byte, offset int),
+) LexState {
 	style := commentStyleForPath(path)
 	lang := LanguageID(path)
 	isRust := lang == "rust"
 	isGo := lang == "go"
+	isTemplateBacktick := lang == "javascript" || lang == "typescript" || lang == "tsx"
 	n := len(src)
 	i := 0
 	lastIdent := ""
 	pendingMember := false
 	pendingOwner := ""
 
-	// Consume any multi-line construct already open at the start of src.
-	switch initState.Kind {
-	case LexStateBlockComment:
-		depth := max(1, initState.BlockCommentDepth)
-		for i < n && depth > 0 {
+	resetMember := func() {
+		lastIdent = ""
+		pendingMember = false
+		pendingOwner = ""
+	}
+
+	for i < n {
+		switch state.Kind {
+		case LexStateBlockComment:
 			if isRust && src[i] == '/' && i+1 < n && src[i+1] == '*' {
-				depth++
+				state.BlockCommentDepth++
 				i += 2
 				continue
 			}
 			if src[i] == '*' && i+1 < n && src[i+1] == '/' {
-				depth--
 				i += 2
+				if isRust && state.BlockCommentDepth > 1 {
+					state.BlockCommentDepth--
+				} else {
+					state.Kind = LexStateCode
+					state.BlockCommentDepth = 0
+				}
 				continue
 			}
 			i++
-		}
-	case LexStateBacktickString:
-		for i < n {
+			continue
+		case LexStateLuaBlockComment:
+			if src[i] == ']' && i+1 < n && src[i+1] == ']' {
+				i += 2
+				state.Kind = LexStateCode
+				continue
+			}
+			i++
+			continue
+		case LexStateBacktickString:
 			if !isGo && src[i] == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
+			if isTemplateBacktick && src[i] == '$' && i+1 < n && src[i+1] == '{' {
+				if state.TemplateDepth < maxTemplateNestDepth {
+					state.TemplateBraces[state.TemplateDepth] = 0
+					state.TemplateDepth++
+					state.Kind = LexStateCode
+					resetMember()
+					i += 2
+					continue
+				}
+			}
 			if src[i] == '`' {
-				i++
-				break
+				state.Kind = LexStateCode
+				resetMember()
 			}
 			i++
-		}
-	case LexStateTripleDoubleString:
-		for i < n {
+			continue
+		case LexStateTripleDoubleString:
 			if src[i] == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
 			if i+2 < n && src[i] == '"' && src[i+1] == '"' && src[i+2] == '"' {
+				state.Kind = LexStateCode
+				resetMember()
 				i += 3
-				break
+				continue
 			}
 			i++
-		}
-	case LexStateTripleSingleString:
-		for i < n {
+			continue
+		case LexStateTripleSingleString:
 			if src[i] == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
 			if i+2 < n && src[i] == '\'' && src[i+1] == '\'' && src[i+2] == '\'' {
+				state.Kind = LexStateCode
+				resetMember()
 				i += 3
-				break
+				continue
 			}
 			i++
+			continue
+		case LexStateDoubleString:
+			if src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if src[i] == '"' {
+				state.Kind = LexStateCode
+				resetMember()
+				i++
+				continue
+			}
+			if src[i] == '\n' {
+				state.Kind = LexStateCode
+				resetMember()
+				i++
+				continue
+			}
+			i++
+			continue
+		case LexStateSingleString:
+			if src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if src[i] == '\'' {
+				state.Kind = LexStateCode
+				resetMember()
+				i++
+				continue
+			}
+			if src[i] == '\n' {
+				state.Kind = LexStateCode
+				resetMember()
+				i++
+				continue
+			}
+			i++
+			continue
 		}
-	}
 
-	for i < n {
 		ch := src[i]
 
 		// Line comments: //
-		if style&commentCStyle != 0 && ch == '/' && i+1 < n && src[i+1] == '/' {
+		if style&commentCStyleLine != 0 && ch == '/' && i+1 < n && src[i+1] == '/' {
 			i += 2
 			for i < n && src[i] != '\n' {
 				i++
@@ -412,22 +349,10 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 			continue
 		}
 		// Block comments: /* ... */ (supports Rust nested block comments)
-		if style&commentCStyle != 0 && ch == '/' && i+1 < n && src[i+1] == '*' {
+		if style&commentCStyleBlock != 0 && ch == '/' && i+1 < n && src[i+1] == '*' {
+			state.Kind = LexStateBlockComment
+			state.BlockCommentDepth = 1
 			i += 2
-			depth := 1
-			for i < n && depth > 0 {
-				if isRust && src[i] == '/' && i+1 < n && src[i+1] == '*' {
-					depth++
-					i += 2
-					continue
-				}
-				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
-					depth--
-					i += 2
-					continue
-				}
-				i++
-			}
 			continue
 		}
 		// Hash line comments: #
@@ -440,6 +365,12 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 			pendingOwner = ""
 			continue
 		}
+		// Lua block comments: --[[ ... ]] (must precede -- line comment check)
+		if style&commentLuaBlock != 0 && ch == '-' && i+3 < n && src[i+1] == '-' && src[i+2] == '[' && src[i+3] == '[' {
+			state.Kind = LexStateLuaBlockComment
+			i += 4
+			continue
+		}
 		// Double-dash line comments: --
 		if style&commentDashDash != 0 && ch == '-' && i+1 < n && src[i+1] == '-' {
 			i += 2
@@ -450,46 +381,24 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 			pendingOwner = ""
 			continue
 		}
-		// Python triple-quoted strings/docstrings
-		if style&commentPyTriple != 0 && (ch == '"' || ch == '\'') && i+2 < n && src[i+1] == ch && src[i+2] == ch {
-			q := ch
+		// Triple-quoted strings / text blocks (Python, Java, Kotlin, Swift, TOML)
+		if style&commentTripleDouble != 0 && ch == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+			state.Kind = LexStateTripleDoubleString
+			resetMember()
 			i += 3
-			for i < n {
-				if src[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if i+2 < n && src[i] == q && src[i+1] == q && src[i+2] == q {
-					i += 3
-					break
-				}
-				i++
-			}
-			lastIdent = ""
-			pendingMember = false
-			pendingOwner = ""
 			continue
 		}
-		// Double-quoted strings
+		if style&commentTripleSingle != 0 && ch == '\'' && i+2 < n && src[i+1] == '\'' && src[i+2] == '\'' {
+			state.Kind = LexStateTripleSingleString
+			resetMember()
+			i += 3
+			continue
+		}
+		// Double-quoted strings (supports trailing '\' + '\n' continuation across window boundary)
 		if ch == '"' {
+			state.Kind = LexStateDoubleString
+			resetMember()
 			i++
-			for i < n {
-				if src[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if src[i] == '"' {
-					i++
-					break
-				}
-				if src[i] == '\n' {
-					break
-				}
-				i++
-			}
-			lastIdent = ""
-			pendingMember = false
-			pendingOwner = ""
 			continue
 		}
 		// Single-quoted strings/chars (skip Rust lifetimes like 'a / 'static)
@@ -500,43 +409,49 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 					continue
 				}
 			}
+			state.Kind = LexStateSingleString
+			resetMember()
 			i++
-			for i < n {
-				if src[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if src[i] == '\'' {
-					i++
-					break
-				}
-				if src[i] == '\n' {
-					break
-				}
-				i++
-			}
-			lastIdent = ""
-			pendingMember = false
-			pendingOwner = ""
 			continue
 		}
 		// Backtick raw/template strings
 		if style&commentBacktick != 0 && ch == '`' {
+			state.Kind = LexStateBacktickString
+			resetMember()
 			i++
-			for i < n {
-				if src[i] == '\\' && i+1 < n && LanguageID(path) != "go" {
-					i += 2
-					continue
+			continue
+		}
+
+		// Track nested braces inside JS/TS template string interpolations `${...}`.
+		if isTemplateBacktick && state.TemplateDepth > 0 {
+			if ch == '{' {
+				state.TemplateBraces[state.TemplateDepth-1]++
+				if onPunct != nil {
+					onPunct(ch, baseOffset+i)
 				}
-				if src[i] == '`' {
-					i++
-					break
-				}
+				resetMember()
 				i++
+				continue
 			}
-			lastIdent = ""
-			pendingMember = false
-			pendingOwner = ""
+			if ch == '}' {
+				if state.TemplateBraces[state.TemplateDepth-1] > 0 {
+					state.TemplateBraces[state.TemplateDepth-1]--
+					if onPunct != nil {
+						onPunct(ch, baseOffset+i)
+					}
+				} else {
+					state.TemplateDepth--
+					state.Kind = LexStateBacktickString
+				}
+				resetMember()
+				i++
+				continue
+			}
+		}
+
+		// Fast path when only tracking multi-line lexical state.
+		if emit == nil && onPunct == nil {
+			i++
 			continue
 		}
 
@@ -570,9 +485,10 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 
 		r, sz := utf8.DecodeRuneInString(src[i:])
 		if !isCodeIdentStartRune(r) {
-			lastIdent = ""
-			pendingMember = false
-			pendingOwner = ""
+			if onPunct != nil && sz == 1 {
+				onPunct(ch, baseOffset+i)
+			}
+			resetMember()
 			i += sz
 			continue
 		}
@@ -593,6 +509,10 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 		pendingOwner = ""
 		lastIdent = word
 
+		if emit == nil {
+			continue
+		}
+
 		// Check whether this identifier is immediately followed by '(' (call / method).
 		j := i
 		for j < n && (src[j] == ' ' || src[j] == '\t') {
@@ -611,6 +531,7 @@ func ScanCodeIdentifiersWithState(path, src string, initState LexState, baseOffs
 		}
 		emit(word, absStart, isMem, isCall, owner)
 	}
+	return state
 }
 
 // ScanCodeDeclarations performs a lightweight comment- and string-stripped
@@ -628,7 +549,7 @@ func ScanCodeDeclarations(path string, src []byte) []CompletionSymbol {
 
 	seen := make(map[string]int, 64)
 	out := make([]CompletionSymbol, 0, 64)
-	add := func(name string, kind int, detail, owner string, isMember bool, offset int) {
+	add := func(name string, kind int, detail, owner string, isMember bool, offset int, extraOwners ...string) {
 		if !isCompletionIdent(name) || kwSet[name] {
 			return
 		}
@@ -638,6 +559,9 @@ func ScanCodeDeclarations(path string, src []byte) []CompletionSymbol {
 			}
 			if owner != "" {
 				out[idx].addOwner(owner)
+			}
+			for _, eo := range extraOwners {
+				out[idx].addOwner(eo)
 			}
 			if kindPriority(kind) > kindPriority(out[idx].Kind) {
 				out[idx].Kind = kind
@@ -653,72 +577,186 @@ func ScanCodeDeclarations(path string, src []byte) []CompletionSymbol {
 			Name:     name,
 			Kind:     kind,
 			Detail:   detail,
-			Owner:    owner,
 			IsMember: isMember,
 			Offset:   offset,
 		}
 		if owner != "" {
-			sym.Owners = []string{owner}
+			sym.addOwner(owner)
+		}
+		for _, eo := range extraOwners {
+			sym.addOwner(eo)
 		}
 		seen[name] = len(out)
 		out = append(out, sym)
 	}
 
-	var prevWord string
-	ScanCodeIdentifiers(path, text, 0, -1, -1, func(word string, off int, isMember, isCall bool, owner string) {
-		defer func() { prevWord = word }()
+	type typeScope struct {
+		name string
+		kind int
+		depth int
+	}
+	var (
+		prevWord        string
+		prevPunct       byte
+		braceDepth      int
+		parenDepth      int
+		inFieldInit     bool
+		pendingType     string
+		pendingTypeKind int
+		typeStack       []typeScope
+	)
+
+	inTypeBody := func() (typeScope, bool) {
+		if len(typeStack) == 0 {
+			return typeScope{}, false
+		}
+		top := typeStack[len(typeStack)-1]
+		return top, braceDepth == top.depth
+	}
+	enclosingType := func() string {
+		if len(typeStack) == 0 {
+			return ""
+		}
+		return typeStack[len(typeStack)-1].name
+	}
+
+	onPunct := func(ch byte, _ int) {
+		prevPunct = ch
+		switch ch {
+		case '{':
+			braceDepth++
+			if pendingType != "" {
+				typeStack = append(typeStack, typeScope{name: pendingType, kind: pendingTypeKind, depth: braceDepth})
+				pendingType = ""
+				pendingTypeKind = 0
+			}
+			inFieldInit = false
+			prevWord = ""
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			for len(typeStack) > 0 && braceDepth < typeStack[len(typeStack)-1].depth {
+				typeStack = typeStack[:len(typeStack)-1]
+			}
+			pendingType = ""
+			pendingTypeKind = 0
+			inFieldInit = false
+			prevWord = ""
+		case '(':
+			parenDepth++
+			prevWord = ""
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ';':
+			pendingType = ""
+			pendingTypeKind = 0
+			inFieldInit = false
+			prevWord = ""
+		case '=':
+			if _, ok := inTypeBody(); ok && parenDepth == 0 {
+				inFieldInit = true
+			}
+		}
+	}
+
+	scanCodeCore(path, text, LexState{}, 0, -1, -1, func(word string, off int, isMember, isCall bool, owner string) {
+		curPrevWord := prevWord
+		curPrevPunct := prevPunct
+		defer func() {
+			prevWord = word
+			prevPunct = 0
+		}()
 		if kwSet[word] {
 			return
 		}
-		switch prevWord {
-		case "class":
+		switch curPrevWord {
+		case "class", "record":
 			add(word, kindClass, "class", "", false, off)
+			pendingType = word
+			pendingTypeKind = kindClass
 			return
 		case "struct":
 			add(word, kindStruct, "struct", "", false, off)
+			pendingType = word
+			pendingTypeKind = kindStruct
 			return
 		case "interface", "protocol", "trait":
 			add(word, kindInterface, "interface", "", false, off)
+			pendingType = word
+			pendingTypeKind = kindInterface
 			return
 		case "enum":
 			add(word, kindEnum, "enum", "", false, off)
+			pendingType = word
+			pendingTypeKind = kindEnum
 			return
 		case "def", "fun", "func", "function", "fn":
-			add(word, kindFunction, "func", "", false, off)
+			if scope, ok := inTypeBody(); ok {
+				add(word, kindMethod, ownerDetail(scope.name, "method"), scope.name, true, off, "this", "self")
+			} else {
+				add(word, kindFunction, "func", "", false, off)
+			}
 			return
 		case "package", "namespace", "module":
 			add(word, kindModule, "module", "", false, off)
 			return
 		}
 		if isMember {
+			effOwner := owner
+			var extra []string
+			if (owner == "this" || owner == "self" || owner == "cls") && enclosingType() != "" {
+				effOwner = enclosingType()
+				extra = append(extra, owner)
+			}
 			if isCall {
-				add(word, kindMethod, "method", owner, true, off)
+				add(word, kindMethod, ownerDetail(effOwner, "method"), effOwner, true, off, extra...)
 			} else {
-				add(word, kindField, "field", owner, true, off)
+				add(word, kindField, ownerDetail(effOwner, "field"), effOwner, true, off, extra...)
 			}
 			return
 		}
 		if isCall {
-			// Method/function declaration or call (e.g. Java `public String getName(` or C++ `void init(`).
-			if prevWord != "" && prevWord != "return" && prevWord != "new" && prevWord != "throw" && prevWord != "if" && prevWord != "while" && prevWord != "for" && prevWord != "switch" && prevWord != "catch" {
-				add(word, kindMethod, "method", "", true, off)
+			if parenDepth > 0 || inFieldInit || curPrevWord == "" || isControlKeyword(curPrevWord) || curPrevPunct == '=' || curPrevPunct == '(' {
+				return
+			}
+			if scope, ok := inTypeBody(); ok {
+				add(word, kindMethod, ownerDetail(scope.name, "method"), scope.name, true, off, "this", "self")
+			} else if braceDepth == 0 {
+				add(word, kindFunction, "func", "", false, off)
 			}
 			return
 		}
-		// Field/member declaration hint in Java/C++/Kotlin/Swift: `<type> <ident>;` or `<type> <ident> =`
+		// Field/member or enum constant declaration inside a type body.
+		scope, ok := inTypeBody()
+		if !ok || parenDepth > 0 || inFieldInit {
+			return
+		}
+		if scope.kind == kindEnum && (curPrevWord == "" || curPrevPunct == ',' || curPrevPunct == '{') {
+			add(word, kindEnumMember, ownerDetail(scope.name, "enum"), scope.name, true, off)
+			return
+		}
+		if curPrevWord == "" || isControlKeyword(curPrevWord) || curPrevPunct == '=' || curPrevPunct == '(' {
+			return
+		}
 		end := off + len(word)
 		j := end
 		for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
 			j++
 		}
-		if j < len(text) && (text[j] == ';' || text[j] == '=') && prevWord != "" && prevWord != "return" && prevWord != "case" && prevWord != "throw" {
-			// Skip control keywords as type prefix.
-			switch prevWord {
-			case "if", "else", "for", "while", "switch", "do", "try", "catch", "break", "continue", "goto", "delete", "new":
-			default:
-				add(word, kindField, "field", "", true, off)
-			}
+		if j < len(text) && (text[j] == ';' || text[j] == '=' || text[j] == ',' || text[j] == ':') {
+			add(word, kindField, ownerDetail(scope.name, "field"), scope.name, true, off, "this", "self")
 		}
-	})
+	}, onPunct)
 	return out
+}
+
+func isControlKeyword(w string) bool {
+	switch w {
+	case "return", "new", "throw", "if", "else", "for", "while", "switch", "case", "do", "try", "catch", "break", "continue", "goto", "delete", "yield", "await":
+		return true
+	}
+	return false
 }

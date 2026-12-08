@@ -407,8 +407,8 @@ func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func
 	var params any = item
 	if len(item.Raw) > 0 {
 		payload := item.Raw
-		if len(item.Data) > 0 {
-			payload = mergeRawJSONField(payload, "data", item.Data)
+		if data := normalizeJSONRaw(item.Data); len(data) > 0 {
+			payload = mergeRawJSONField(payload, "data", data)
 		}
 		params = payload
 	}
@@ -428,6 +428,7 @@ func (c *Client) ResolveCompletion(ctx context.Context, item Completion, cb func
 			return
 		}
 		resolved.Raw = append(json.RawMessage(nil), trimmed...)
+		resolved.Data = normalizeJSONRaw(resolved.Data)
 		if len(resolved.RawDocumentation) > 0 {
 			resolved.Documentation = parseDocumentation(resolved.RawDocumentation)
 		}

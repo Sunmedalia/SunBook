@@ -1872,12 +1872,21 @@ func (a *App) drawCompletion() {
 		if idx == sel {
 			labelStyle = labelStyle.Bold(true)
 		}
+		if it.IsDeprecated() {
+			labelStyle = labelStyle.StrikeThrough(true)
+			if idx != sel {
+				labelStyle = labelStyle.Foreground(a.colors.muted)
+			}
+		}
 		var matches []int
 		if idx < len(c.Matches) {
 			matches = c.Matches[idx]
 		}
 		if len(matches) > 0 {
 			hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+			if it.IsDeprecated() {
+				hiStyle = hiStyle.StrikeThrough(true)
+			}
 			a.putMatchedLabel(labelX, rowY, labelW, it.Label, matches, labelStyle, hiStyle)
 		} else {
 			a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)

@@ -446,3 +446,172 @@ func TestScanCodeLexStateAndNonCodeRangesAcrossBoundary(t *testing.T) {
 		t.Fatalf("expected template interpolation expression realExprVar outside NonCodeRanges, got %+v", ranges)
 	}
 }
+
+func TestCompletionSymbolsGoSharedFieldMultiOwnerAndCMultiDeclarator(t *testing.T) {
+	goSrc := `package demo
+
+type Request struct {
+	ID string
+}
+
+type Response struct {
+	ID string
+}
+
+func (req *Request) Validate() error { return nil }
+func (resp *Response) Send() error { return nil }
+`
+	goDoc := Open("models.go", []byte(goSrc))
+	if goDoc == nil {
+		t.Fatal("failed to open Go doc")
+	}
+	defer goDoc.Close()
+	goMap := map[string]CompletionSymbol{}
+	for _, s := range goDoc.CompletionSymbols() {
+		goMap[s.Name] = s
+	}
+	idSym, ok := goMap["ID"]
+	if !ok {
+		t.Fatal("missing shared field ID")
+	}
+	if !idSym.HasOwner("Request") || !idSym.HasOwner("Response") || !idSym.HasOwner("req") || !idSym.HasOwner("resp") {
+		t.Fatalf("expected shared field ID to propagate receivers from ALL owning types, got %+v", idSym)
+	}
+
+	cSrc := `struct Pair {
+	int plain, *prev, *next, items[8];
+};
+`
+	cDoc := Open("pair.c", []byte(cSrc))
+	if cDoc == nil {
+		t.Fatal("failed to open C doc")
+	}
+	defer cDoc.Close()
+	cMap := map[string]CompletionSymbol{}
+	for _, s := range cDoc.CompletionSymbols() {
+		cMap[s.Name] = s
+	}
+	for _, want := range []string{"plain", "prev", "next", "items"} {
+		sym, ok := cMap[want]
+		if !ok || !sym.IsMember {
+			t.Fatalf("expected C struct field %q as IsMember=true, got %+v (all=%+v)", want, sym, cMap)
+		}
+	}
+}
+
+func TestScanCodeMultiLanguageLexRulesAndDeclarations(t *testing.T) {
+	// Lua: // is floor division (NOT a line comment), while --[[ ... ]] is a block comment.
+	luaSrc := "--[[ LuaBlockCommentNoise ]]\nlocal mid = (leftVal + rightVal) // divisorVal\n-- LuaLineNoise\n"
+	luaSeen := map[string]bool{}
+	ScanCodeIdentifiers("math.lua", luaSrc, 0, -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		luaSeen[word] = true
+	})
+	if luaSeen["LuaBlockCommentNoise"] || luaSeen["LuaLineNoise"] {
+		t.Fatalf("Lua comment leaked: %+v", luaSeen)
+	}
+	if !luaSeen["divisorVal"] || !luaSeen["leftVal"] || !luaSeen["rightVal"] {
+		t.Fatalf("Lua // floor division must not swallow trailing code: %+v", luaSeen)
+	}
+
+	// Java 15+ text block """...""" across window boundary must not leak.
+	javaPrefix := "class Sql {\n  String q = \"\"\"\n    PrefixBlockNoise\n"
+	javaWin := "    JavaTextBlockLeakToken\n  \"\"\";\n  int realJavaField = 1;\n}\n"
+	javaSt := ScanCodeLexState("Sql.java", javaPrefix)
+	if javaSt.Kind != LexStateTripleDoubleString {
+		t.Fatalf("expected LexStateTripleDoubleString for Java text block, got %+v", javaSt)
+	}
+	javaSeen := map[string]bool{}
+	ScanCodeIdentifiersWithState("Sql.java", javaWin, javaSt, len(javaPrefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		javaSeen[word] = true
+	})
+	if javaSeen["JavaTextBlockLeakToken"] || !javaSeen["realJavaField"] {
+		t.Fatalf("unexpected Java text-block boundary scan: %+v", javaSeen)
+	}
+
+	// JS/TS nested template literals inside ${...} must not invert lexical state.
+	jsSrc := "const msg = `OuterNoise ${wrap(`InnerNoise`)} ${realInterpVar} TrailingNoise`;\nconst realAfterTemplate = 1;\n"
+	jsSeen := map[string]bool{}
+	ScanCodeIdentifiers("app.ts", jsSrc, 0, -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		jsSeen[word] = true
+	})
+	for _, bad := range []string{"OuterNoise", "InnerNoise", "TrailingNoise"} {
+		if jsSeen[bad] {
+			t.Fatalf("JS template literal noise %q leaked: %+v", bad, jsSeen)
+		}
+	}
+	for _, good := range []string{"wrap", "realInterpVar", "realAfterTemplate"} {
+		if !jsSeen[good] {
+			t.Fatalf("expected JS identifier %q outside/inside interpolation, got %+v", good, jsSeen)
+		}
+	}
+
+	// Continued single-line double-quoted string with trailing backslash across window boundary.
+	cPrefix := "const char *s = \"line1 \\\n"
+	cWin := "ContinuedStringLeak\";\nint realAfterContinue = 1;\n"
+	cSt := ScanCodeLexState("str.c", cPrefix)
+	if cSt.Kind != LexStateDoubleString {
+		t.Fatalf("expected LexStateDoubleString for continued string, got %+v", cSt)
+	}
+	cSeen := map[string]bool{}
+	ScanCodeIdentifiersWithState("str.c", cWin, cSt, len(cPrefix), -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		cSeen[word] = true
+	})
+	if cSeen["ContinuedStringLeak"] || !cSeen["realAfterContinue"] {
+		t.Fatalf("unexpected continued-string boundary scan: %+v", cSeen)
+	}
+
+	// ScanCodeDeclarations must NOT mark Java local variables, RHS values, or plain calls as IsMember.
+	javaDeclSrc := `public class OrderService {
+    private String orderCode;
+    public String fetchOrder(int paramId) {
+        int localCount = 0;
+        localCount = rhsValue;
+        helperCall(innerCall(localCount));
+        return this.orderCode.trim();
+    }
+}
+`
+	decls := ScanCodeDeclarations("OrderService.java", []byte(javaDeclSrc))
+	declMap := map[string]CompletionSymbol{}
+	for _, d := range decls {
+		declMap[d.Name] = d
+	}
+	if !declMap["orderCode"].IsMember || !declMap["orderCode"].HasOwner("OrderService") {
+		t.Fatalf("expected orderCode to be member of OrderService, got %+v", declMap["orderCode"])
+	}
+	if !declMap["fetchOrder"].IsMember || !declMap["fetchOrder"].HasOwner("OrderService") {
+		t.Fatalf("expected fetchOrder to be member of OrderService, got %+v", declMap["fetchOrder"])
+	}
+	for _, nonMember := range []string{"localCount", "rhsValue", "paramId", "helperCall", "innerCall"} {
+		if sym, ok := declMap[nonMember]; ok && sym.IsMember {
+			t.Fatalf("non-member %q must not be marked IsMember=true: %+v", nonMember, sym)
+		}
+	}
+
+	// TSX NonCodeRanges excludes jsx_text prose while keeping {expr} as code.
+	tsxSrc := "export const View = () => <div>JSXProseNoise {realJSXVar}</div>;\n"
+	tsxDoc := Open("View.tsx", []byte(tsxSrc))
+	if tsxDoc == nil {
+		t.Fatal("failed to open TSX doc")
+	}
+	defer tsxDoc.Close()
+	tsxRanges := tsxDoc.NonCodeRanges(0, len(tsxSrc))
+	inTSX := func(sub string) bool {
+		idx := strings.Index(tsxSrc, sub)
+		if idx < 0 {
+			t.Fatalf("missing %q", sub)
+		}
+		for _, r := range tsxRanges {
+			if idx >= r.Start && idx < r.End {
+				return true
+			}
+		}
+		return false
+	}
+	if !inTSX("JSXProseNoise") {
+		t.Fatalf("expected JSXProseNoise inside TSX NonCodeRanges, got %+v", tsxRanges)
+	}
+	if inTSX("realJSXVar") {
+		t.Fatalf("expected realJSXVar outside TSX NonCodeRanges, got %+v", tsxRanges)
+	}
+}

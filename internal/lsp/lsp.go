@@ -383,10 +383,11 @@ type Client struct {
 	Capabilities      map[string]json.RawMessage
 	onDiagnostics     func(Diagnostics)
 	onMessage         func(string)
-	handlerMu         sync.RWMutex
-	onInlayRefresh    func()
-	onProgress        func()
-	watchedFiles      map[string][]FileSystemWatcher
+	handlerMu          sync.RWMutex
+	onInlayRefresh     func()
+	onProgress         func()
+	onCapabilityChange func()
+	watchedFiles       map[string][]FileSystemWatcher
 	dynamicCompletion map[string]completionProviderOptions
 	docLangs          map[string]string
 	progressTokens    map[string]string
@@ -417,6 +418,17 @@ func (c *Client) SetProgressHandler(fn func()) {
 	}
 	c.handlerMu.Lock()
 	c.onProgress = fn
+	c.handlerMu.Unlock()
+}
+
+// SetCapabilityChangeHandler registers a callback invoked when dynamic
+// textDocument/completion capabilities are registered or unregistered.
+func (c *Client) SetCapabilityChangeHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onCapabilityChange = fn
 	c.handlerMu.Unlock()
 }
 
@@ -1080,6 +1092,15 @@ func cloneRangePtr(r *Range) *Range {
 	return &cp
 }
 
+// normalizeJSONRaw returns a trimmed copy of raw, or nil when raw is empty or JSON null.
+func normalizeJSONRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	return append(json.RawMessage(nil), trimmed...)
+}
+
 // mergeRawJSONField injects key=val into a JSON object raw message when key is
 // absent or null, preserving all other (including server-specific unknown) keys.
 func mergeRawJSONField(raw json.RawMessage, key string, val json.RawMessage) json.RawMessage {
@@ -1123,6 +1144,7 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				return nil, err
 			}
 			it.Raw = append(json.RawMessage(nil), ri...)
+			it.Data = normalizeJSONRaw(it.Data)
 			if len(it.RawDocumentation) > 0 {
 				it.Documentation = parseDocumentation(it.RawDocumentation)
 			}
@@ -1133,15 +1155,16 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				if it.InsertTextFormat == 0 && defaults.InsertTextFormat != 0 {
 					it.InsertTextFormat = defaults.InsertTextFormat
 				}
-				if len(it.Data) == 0 && len(defaults.Data) > 0 {
-					it.Data = append(json.RawMessage(nil), defaults.Data...)
-					it.Raw = mergeRawJSONField(it.Raw, "data", it.Data)
+				if len(it.Data) == 0 {
+					if defData := normalizeJSONRaw(defaults.Data); len(defData) > 0 {
+						it.Data = defData
+						it.Raw = mergeRawJSONField(it.Raw, "data", it.Data)
+					}
 				}
 				if it.TextEdit == nil && (defRange != nil || defInsert != nil || defReplace != nil) {
+					// Per LSP 3.17, itemDefaults.editRange uses textEditText and falls back
+					// directly to label (never insertText).
 					newText := it.TextEditText
-					if newText == "" {
-						newText = it.InsertText
-					}
 					if newText == "" {
 						newText = it.Label
 					}

@@ -100,6 +100,11 @@ type completionState struct {
 	Receiver          string
 	SourceLabel       string
 	TriggerChar       string
+	RequestSnapshot   *text.Buffer
+	RequestAnchor     int
+	RequestHead       int
+	PostTxns          [][]text.Edit
+	PostUnmappable    bool
 	Rect              rect
 	ResolveDue        time.Time
 	ResolveCancel     context.CancelFunc
@@ -133,6 +138,7 @@ func (a *App) dismissCompletion() {
 	a.completionDue = zeroTime
 	a.completionTriggerKind = 0
 	a.completionTriggerChar = ""
+	a.completionRefetch = false
 }
 
 func (a *App) scheduleCompletion(delay time.Duration, triggerKind int, triggerChar string) {
@@ -142,25 +148,70 @@ func (a *App) scheduleCompletion(delay time.Duration, triggerKind int, triggerCh
 	a.completionDue = time.Now().Add(delay)
 	a.completionTriggerKind = triggerKind
 	a.completionTriggerChar = triggerChar
+	a.completionRefetch = false
+}
+
+func (a *App) scheduleCompletionRefetch(delay time.Duration, triggerKind int, triggerChar string) {
+	if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
+		return
+	}
+	a.completionDue = time.Now().Add(delay)
+	a.completionTriggerKind = triggerKind
+	a.completionTriggerChar = triggerChar
+	a.completionRefetch = true
 }
 
 func (a *App) runScheduledCompletion() {
 	kind := a.completionTriggerKind
 	trig := a.completionTriggerChar
+	refetch := a.completionRefetch
 	if kind == 0 {
 		kind = 1
 	}
 	a.completionDue = zeroTime
 	a.completionTriggerKind = 0
 	a.completionTriggerChar = ""
-	a.requestCompletionWithTrigger(false, kind, trig)
+	a.completionRefetch = false
+	a.requestCompletionInternal(false, kind, trig, refetch)
+}
+
+// syncCompletionForLSPClient reconciles active/pending completion state when an
+// LSP client attaches to d or updates dynamic textDocument/completion capabilities.
+func (a *App) syncCompletionForLSPClient(d *editor.Document, c *lsp.Client) {
+	if d == nil || c == nil {
+		return
+	}
+	if !c.SupportsCompletion(d.Path) {
+		if a.completion != nil && a.completion.FromLSP && a.completion.Doc == d {
+			a.dismissCompletion()
+		}
+		return
+	}
+	if a.pendingLocalComp != nil && a.pendingLocalComp.Doc == d {
+		a.pendingLocalComp = nil
+		if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
+			a.view() != nil && a.view().Doc == d && a.cfg.AutoTriggerCompletion() {
+			a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
+		}
+	}
+	if a.completion != nil && !a.completion.FromLSP && a.completion.Doc == d {
+		a.dismissCompletion()
+		if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
+			a.view() != nil && a.view().Doc == d && a.cfg.AutoTriggerCompletion() {
+			a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
+		}
+	}
 }
 
 func (a *App) requestCompletion(manual bool) {
-	a.requestCompletionWithTrigger(manual, 1, "")
+	a.requestCompletionInternal(manual, 1, "", false)
 }
 
 func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, triggerChar string) {
+	a.requestCompletionInternal(manual, triggerKind, triggerChar, false)
+}
+
+func (a *App) requestCompletionInternal(manual bool, triggerKind int, triggerChar string, refetch bool) {
 	if a.focus != "editor" || a.modal != nil || a.view() == nil {
 		return
 	}
@@ -208,18 +259,21 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 
 	if !manual && triggerKind == 1 {
 		if head == 0 {
-			return
-		}
-		prevStart := d.Buffer.Prev(head)
-		prevStr := d.Buffer.Slice(prevStart, head)
-		isTrig := matchesTriggerChar(c.CompletionTriggerCharactersFor(d.Path), prevStr)
-		if !isTrig && !isCompletionIdentRuneString(prevStr) {
-			return
-		}
-		if isTrig {
-			triggerKind = 2
-			triggerChar = prevStr
-			receiver, memberCtx = memberContextBeforeAnchor(d.Buffer, anchor, triggerChar)
+			if !refetch {
+				return
+			}
+		} else {
+			prevStart := d.Buffer.Prev(head)
+			prevStr := d.Buffer.Slice(prevStart, head)
+			isTrig := matchesTriggerChar(c.CompletionTriggerCharactersFor(d.Path), prevStr)
+			if !refetch && !isTrig && !isCompletionIdentRuneString(prevStr) {
+				return
+			}
+			if isTrig {
+				triggerKind = 2
+				triggerChar = prevStr
+				receiver, memberCtx = memberContextBeforeAnchor(d.Buffer, anchor, triggerChar)
+			}
 		}
 	}
 
@@ -260,7 +314,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			if d.Buffer.Version != version {
 				if reqState.Unmappable || curAnchor != anchor || curHead < anchor {
 					if a.cfg.AutoTriggerCompletion() {
-						a.scheduleCompletion(completionTriggerDelay, 1, "")
+						a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
 					}
 					return
 				}
@@ -298,7 +352,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			if anyUnmappable && len(candidates) == 0 {
 				a.completion = nil
 				if a.cfg.AutoTriggerCompletion() {
-					a.scheduleCompletion(completionTriggerDelay, 1, "")
+					a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
 				}
 				return
 			}
@@ -307,7 +361,7 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			if len(candidates) == 0 {
 				a.completion = nil
 				if staleAfterTyping && a.cfg.AutoTriggerCompletion() {
-					a.scheduleCompletion(completionIncompleteDelay, 1, "")
+					a.scheduleCompletionRefetch(completionIncompleteDelay, 1, "")
 					return
 				}
 				if manual {
@@ -317,20 +371,24 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 			}
 			curRecv, curMember := memberContextBeforeAnchor(d.Buffer, curAnchor, triggerChar)
 			st := &completionState{
-				Doc:          d,
-				Version:      d.Buffer.Version,
-				Head:         curHead,
-				Anchor:       curAnchor,
-				HasAnchor:    true,
-				FetchHead:    head,
-				AllItems:     candidates,
-				Incomplete:   list.IsIncomplete || anyUnmappable,
-				NeedsRefetch: staleAfterTyping,
-				FromLSP:      true,
-				MemberCtx:    curMember,
-				Receiver:     curRecv,
-				SourceLabel:  "LSP",
-				TriggerChar:  triggerChar,
+				Doc:             d,
+				Version:         d.Buffer.Version,
+				Head:            curHead,
+				Anchor:          curAnchor,
+				HasAnchor:       true,
+				FetchHead:       head,
+				AllItems:        candidates,
+				Incomplete:      list.IsIncomplete || anyUnmappable,
+				NeedsRefetch:    staleAfterTyping,
+				FromLSP:         true,
+				MemberCtx:       curMember,
+				Receiver:        curRecv,
+				SourceLabel:     "LSP",
+				TriggerChar:     triggerChar,
+				RequestSnapshot: reqState.Snapshot,
+				RequestAnchor:   anchor,
+				RequestHead:     head,
+				PostTxns:        cloneEditTxns(reqState.Txns),
 			}
 			a.completion = st
 			a.refilterCompletion()
@@ -339,13 +397,14 @@ func (a *App) requestCompletionWithTrigger(manual bool, triggerKind int, trigger
 				if list.IsIncomplete && a.completion != nil && curHead > head {
 					nextKind = 3
 				}
-				a.scheduleCompletion(completionIncompleteDelay, nextKind, "")
+				a.scheduleCompletionRefetch(completionIncompleteDelay, nextKind, "")
 			} else if curHead == head && !list.IsIncomplete && !anyUnmappable {
 				// Current response is complete and matches exact cursor position;
 				// cancel any redundant debounced refetch scheduled while in-flight.
 				a.completionDue = zeroTime
 				a.completionTriggerKind = 0
 				a.completionTriggerChar = ""
+				a.completionRefetch = false
 			}
 			if a.completion == nil && manual && !staleAfterTyping {
 				a.notify("No completions")
@@ -470,6 +529,11 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 	if !c.FromLSP {
 		return
 	}
+	if len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
+		c.PostUnmappable = true
+	} else {
+		c.PostTxns = append(c.PostTxns, append([]text.Edit(nil), lastEdits...))
+	}
 	// Map every resolved LSP candidate's primary & additional edits through the
 	// buffer transaction. If any candidate cannot be reliably mapped, drop it; if
 	// none remain (or edits became unmappable), discard stale popup and refetch.
@@ -497,7 +561,7 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 	if len(c.AllItems) == 0 {
 		a.completion = nil
 		if a.cfg.AutoTriggerCompletion() {
-			a.scheduleCompletion(completionTriggerDelay, 1, "")
+			a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
 		}
 	}
 }
@@ -641,7 +705,9 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 			if !syntax.SameLanguageFamily(d.Path, od.Path) {
 				continue
 			}
-			openBases[filepath.Base(od.Path)] = true
+			if filepath.Clean(filepath.Dir(od.Path)) == sameDir {
+				openBases[filepath.Base(od.Path)] = true
+			}
 			others = append(others, od)
 		}
 		// Prioritize open files in the same directory first.
@@ -732,44 +798,53 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 		winEnd = b.LineEnd(r)
 	}
 	if winStart < winEnd {
-		var initState syntax.LexState
-		if winStart > 0 && winStart <= completionLexStateMaxPrefix {
-			initState = syntax.ScanCodeLexState(d.Path, b.Slice(0, winStart))
-		}
 		var astNonCode []syntax.ByteRange
+		hasSyncedAST := false
 		if st := a.syntaxDocs[d]; st != nil && st.doc != nil && st.docBuffer == b && st.docVersion == b.Version {
 			astNonCode = st.doc.NonCodeRanges(winStart, winEnd)
+			hasSyncedAST = true
 		}
-		window := b.Slice(winStart, winEnd)
-		syntax.ScanCodeIdentifiersWithState(d.Path, window, initState, winStart, anchor, head, func(word string, off int, isMem, isCall bool, owner string) {
-			if offsetInByteRanges(off, astNonCode) {
-				return
-			}
-			if memberCtx && !isMem {
-				return
-			}
-			kind, detail := 1, "word"
-			if isMem {
-				if isCall {
-					kind, detail = 2, "method"
-				} else {
-					kind, detail = 5, "field"
+		var initState syntax.LexState
+		lexStateKnown := winStart == 0 || winStart <= completionLexStateMaxPrefix
+		if winStart > 0 && lexStateKnown {
+			initState = syntax.ScanCodeLexState(d.Path, b.Slice(0, winStart))
+		}
+		// Only run the lexical window scan when either the starting multi-line
+		// lexical state is known or a synced Tree-sitter AST supplies exact
+		// non-code ranges; otherwise skip to avoid leaking comments/strings
+		// opened before winStart in >4 MiB non-Tree-sitter files.
+		if lexStateKnown || hasSyncedAST {
+			window := b.Slice(winStart, winEnd)
+			syntax.ScanCodeIdentifiersWithState(d.Path, window, initState, winStart, anchor, head, func(word string, off int, isMem, isCall bool, owner string) {
+				if offsetInByteRanges(off, astNonCode) {
+					return
 				}
-			} else if isCall {
-				kind, detail = 3, "func"
-			}
-			add(completionCandidate{
-				Item: lsp.Completion{
-					Label:  word,
-					Kind:   kind,
-					Detail: detail,
-				},
-				Source:     completionSrcBuffer,
-				Distance:   abs(off - head),
-				IsMember:   isMem,
-				OwnerMatch: memberCtx && receiver != "" && owner != "" && owner == receiver,
+				if memberCtx && !isMem {
+					return
+				}
+				kind, detail := 1, "word"
+				if isMem {
+					if isCall {
+						kind, detail = 2, "method"
+					} else {
+						kind, detail = 5, "field"
+					}
+				} else if isCall {
+					kind, detail = 3, "func"
+				}
+				add(completionCandidate{
+					Item: lsp.Completion{
+						Label:  word,
+						Kind:   kind,
+						Detail: detail,
+					},
+					Source:     completionSrcBuffer,
+					Distance:   abs(off - head),
+					IsMember:   isMem,
+					OwnerMatch: memberCtx && receiver != "" && owner != "" && owner == receiver,
+				})
 			})
-		})
+		}
 	}
 
 	// 5. Built-in language keywords (omitted in member-access contexts like `obj.`).
@@ -1200,7 +1275,18 @@ func isCompletionBoundary(s string, idx int) bool {
 	if prev == '_' || prev == '-' || prev == '.' || prev == '/' || prev == ':' {
 		return true
 	}
-	return prev >= 'a' && prev <= 'z' && cur >= 'A' && cur <= 'Z'
+	if prev >= 'a' && prev <= 'z' && cur >= 'A' && cur <= 'Z' {
+		return true
+	}
+	// Acronym boundary: e.g. 'S' in "HTTPServer" or 'P' in "JSONParser".
+	if prev >= 'A' && prev <= 'Z' && cur >= 'A' && cur <= 'Z' && idx+1 < len(s) && s[idx+1] >= 'a' && s[idx+1] <= 'z' {
+		return true
+	}
+	// Digit-to-letter boundary: e.g. 'D' in "utf8Decode".
+	if prev >= '0' && prev <= '9' && ((cur >= 'A' && cur <= 'Z') || (cur >= 'a' && cur <= 'z')) {
+		return true
+	}
+	return false
 }
 
 // camelPrefixScore checks whether prefix matches word boundary initials (e.g. "rfC" -> "refilterCompletion").
@@ -1384,7 +1470,8 @@ func (a *App) refilterCompletion() {
 			matches[i] = fuzzyMatchPositions(rc.cand.Item.Label, prefix)
 		}
 		if prevSelectedLabel != "" && rc.cand.Item.Label == prevSelectedLabel && newSelected == 0 && i > 0 {
-			if prefix == "" || (rc.tier == ranked[0].tier && rc.subScore == ranked[0].subScore) {
+			if !rc.deprecated && (!ranked[0].cand.Item.Preselect || rc.cand.Item.Preselect) &&
+				(prefix == "" || (rc.tier == ranked[0].tier && rc.subScore == ranked[0].subScore)) {
 				newSelected = i
 			}
 		}
@@ -1449,7 +1536,7 @@ func (a *App) handleCompletionAfterType(typed string) {
 			if hasLSP && !a.completion.FromLSP {
 				a.dismissCompletion()
 				if a.cfg.AutoTriggerCompletion() {
-					a.scheduleCompletion(completionTriggerDelay, 1, "")
+					a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
 				}
 				return
 			}
@@ -1462,7 +1549,7 @@ func (a *App) handleCompletionAfterType(typed string) {
 				if a.completion == nil || needsRefetch {
 					trigKind = 1
 				}
-				a.scheduleCompletion(completionIncompleteDelay, trigKind, "")
+				a.scheduleCompletionRefetch(completionIncompleteDelay, trigKind, "")
 			}
 			return
 		}
@@ -1532,7 +1619,7 @@ func (a *App) handleCompletionAfterBackspace() {
 	a.refilterCompletion()
 	if shouldRefetch && a.cfg.AutoTriggerCompletion() {
 		if client := a.opened[v.Doc]; client != nil && client.SupportsCompletion(v.Doc.Path) {
-			a.scheduleCompletion(completionIncompleteDelay, 1, "")
+			a.scheduleCompletionRefetch(completionIncompleteDelay, 1, "")
 		}
 	}
 }
@@ -1618,10 +1705,7 @@ func (a *App) handleCompletionMouse(x, y int, fresh bool, wheel int) bool {
 }
 
 func shouldResolveCompletionForDisplay(cand completionCandidate) bool {
-	if cand.ItemResolved {
-		return false
-	}
-	return len(cand.Item.Data) > 0 || (cand.Item.EffectiveDetail() == "" && cand.Item.Documentation == "")
+	return !cand.ItemResolved
 }
 
 func (a *App) scheduleCompletionResolve() {
@@ -1704,25 +1788,186 @@ func (a *App) runScheduledCompletionResolve(now time.Time) {
 			if allIdx < 0 || allIdx >= len(c.AllItems) {
 				return
 			}
-			merged := mergeResolvedCompletion(c.AllItems[allIdx].Item, resolved)
 			updated := c.AllItems[allIdx]
-			updated.Item = merged
-			updated.ItemResolved = true
-			updated.Resolved = false
-			updated.HasMainEdit = false
-			updated.AdditionalEdits = nil
-			updated.InvalidEdit = false
-			resolveCompletionCandidate(&updated, d.Buffer, anchor, head)
+			applyResolvedCompletionToCandidate(&updated, resolved, c, d.Buffer, anchor, head)
 			c.AllItems[allIdx] = updated
 			for i, idx := range c.VisibleAllIdx {
 				if idx == allIdx && i < len(c.Items) && i < len(c.VisibleCandidates) {
-					c.Items[i] = merged
+					c.Items[i] = updated.Item
 					c.VisibleCandidates[i] = updated
 				}
 			}
 			a.invalidate()
 		})
 	})
+}
+
+func cloneEditTxns(txns [][]text.Edit) [][]text.Edit {
+	if len(txns) == 0 {
+		return nil
+	}
+	out := make([][]text.Edit, len(txns))
+	for i, txn := range txns {
+		out[i] = append([]text.Edit(nil), txn...)
+	}
+	return out
+}
+
+func rangePtrEqual(a, b *lsp.Range) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func completionTextEditRangeEqual(a, b *lsp.CompletionTextEdit) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return rangePtrEqual(a.Range, b.Range) &&
+		rangePtrEqual(a.Insert, b.Insert) &&
+		rangePtrEqual(a.Replace, b.Replace)
+}
+
+func completionTextEditEqual(a, b *lsp.CompletionTextEdit) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.NewText == b.NewText && completionTextEditRangeEqual(a, b)
+}
+
+func lspTextEditsEqual(a, b []lsp.TextEdit) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// applyResolvedCompletionToCandidate merges a completionItem/resolve response
+// into cand while preserving any primary/additional edits already mapped
+// through user typing since the initial completion request.
+func applyResolvedCompletionToCandidate(cand *completionCandidate, resolved lsp.Completion, c *completionState, curBuf *text.Buffer, anchor, head int) {
+	if cand == nil {
+		return
+	}
+	orig := *cand
+	origItem := orig.Item
+	merged := mergeResolvedCompletion(origItem, resolved)
+	cand.Item = merged
+	cand.ItemResolved = true
+
+	// 1. Primary edit: preserve already-mapped MainEdit when resolve did not
+	// change TextEdit (including when servers omit inherited itemDefaults.editRange
+	// or echo back the original textEdit verbatim).
+	textEditChanged := resolved.TextEdit != nil && !completionTextEditEqual(origItem.TextEdit, resolved.TextEdit)
+	if orig.Resolved && !orig.InvalidEdit && !textEditChanged {
+		cand.Resolved = true
+		cand.HasMainEdit = orig.HasMainEdit
+		cand.MainEdit = orig.MainEdit
+		cand.InvalidEdit = false
+	} else if orig.Resolved && !orig.InvalidEdit && orig.HasMainEdit &&
+		resolved.TextEdit != nil && completionTextEditRangeEqual(origItem.TextEdit, resolved.TextEdit) {
+		// Same range, updated NewText only: keep mapped [Start, End) and update Text.
+		cand.Resolved = true
+		cand.HasMainEdit = true
+		cand.MainEdit = orig.MainEdit
+		cand.MainEdit.Text = resolved.TextEdit.NewText
+		cand.InvalidEdit = false
+	} else {
+		cand.Resolved = false
+		cand.HasMainEdit = false
+		cand.InvalidEdit = false
+		if c != nil && c.RequestSnapshot != nil && !c.PostUnmappable {
+			tmp := completionCandidate{Item: lsp.Completion{Label: merged.Label, TextEdit: merged.TextEdit}}
+			resolveCompletionCandidate(&tmp, c.RequestSnapshot, c.RequestAnchor, c.RequestHead)
+			mappedOK := !tmp.InvalidEdit
+			for _, txn := range c.PostTxns {
+				if !mappedOK || !mapCandidateThroughEdits(&tmp, txn) {
+					mappedOK = false
+					break
+				}
+			}
+			if mappedOK {
+				cand.Resolved = true
+				cand.HasMainEdit = tmp.HasMainEdit
+				cand.MainEdit = tmp.MainEdit
+			} else {
+				cand.Resolved = true
+				cand.InvalidEdit = true
+			}
+		} else {
+			tmp := completionCandidate{Item: lsp.Completion{Label: merged.Label, TextEdit: merged.TextEdit}}
+			resolveCompletionCandidate(&tmp, curBuf, anchor, head)
+			cand.Resolved = tmp.Resolved
+			cand.HasMainEdit = tmp.HasMainEdit
+			cand.MainEdit = tmp.MainEdit
+			cand.InvalidEdit = tmp.InvalidEdit
+		}
+	}
+
+	if cand.InvalidEdit {
+		cand.AdditionalEdits = nil
+		return
+	}
+
+	// 2. Additional text edits: keep already-mapped edits if unchanged, otherwise
+	// resolve new deferred additionalTextEdits against RequestSnapshot and map
+	// them through PostTxns so typing while the popup was open stays intact.
+	addChanged := len(resolved.AdditionalTextEdits) > 0 && (!orig.Resolved || !lspTextEditsEqual(origItem.AdditionalTextEdits, resolved.AdditionalTextEdits))
+	if !addChanged && orig.Resolved && !orig.InvalidEdit {
+		if len(orig.AdditionalEdits) > 0 {
+			cand.AdditionalEdits = append([]text.Edit(nil), orig.AdditionalEdits...)
+		} else {
+			cand.AdditionalEdits = nil
+		}
+		return
+	}
+	if len(merged.AdditionalTextEdits) == 0 {
+		cand.AdditionalEdits = nil
+		return
+	}
+
+	if c != nil && c.RequestSnapshot != nil && !c.PostUnmappable && len(c.PostTxns) > 0 {
+		// Resolve additionalTextEdits on the request snapshot together with the
+		// original main edit anchor so adjacent boundary edits map accurately.
+		tmp := completionCandidate{Item: lsp.Completion{
+			Label:               merged.Label,
+			TextEdit:            origItem.TextEdit,
+			AdditionalTextEdits: merged.AdditionalTextEdits,
+		}}
+		resolveCompletionCandidate(&tmp, c.RequestSnapshot, c.RequestAnchor, c.RequestHead)
+		if !tmp.HasMainEdit {
+			tmp.HasMainEdit = true
+			tmp.MainEdit = text.Edit{Start: c.RequestAnchor, End: c.RequestHead}
+		}
+		mappedOK := !tmp.InvalidEdit
+		for _, txn := range c.PostTxns {
+			if !mappedOK || !mapCandidateThroughEdits(&tmp, txn) {
+				mappedOK = false
+				break
+			}
+		}
+		if mappedOK {
+			cand.AdditionalEdits = tmp.AdditionalEdits
+			return
+		}
+		cand.InvalidEdit = true
+		cand.AdditionalEdits = nil
+		return
+	}
+
+	edits, err := lsp.Edits(curBuf, merged.AdditionalTextEdits)
+	if err != nil {
+		cand.InvalidEdit = true
+		cand.AdditionalEdits = nil
+		return
+	}
+	cand.AdditionalEdits = edits
 }
 
 func mergeResolvedCompletion(orig, resolved lsp.Completion) lsp.Completion {
@@ -1921,6 +2166,7 @@ func (a *App) acceptCompletion() {
 	}
 	a.completion = nil
 	a.completionDue = zeroTime
+	a.completionRefetch = false
 	origView := a.view()
 	if origView == nil || c.Doc != origView.Doc || c.Version != c.Doc.Buffer.Version {
 		return
@@ -1944,7 +2190,7 @@ func (a *App) acceptCompletion() {
 	anchor := c.Anchor
 	hasAnchor := c.HasAnchor
 
-	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 && len(cand.Item.Data) > 0 {
+	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 {
 		if client := a.opened[d]; client != nil && client.SupportsCompletionResolveFor(d.Path) {
 			a.cancelCompletionAccept()
 			acceptSeq := a.completionAcceptSeq
@@ -1969,12 +2215,7 @@ func (a *App) acceptCompletion() {
 					}
 					finalCand := cand
 					if err == nil {
-						finalCand.Item = mergeResolvedCompletion(cand.Item, resolved)
-						finalCand.ItemResolved = true
-						finalCand.Resolved = false
-						finalCand.HasMainEdit = false
-						finalCand.AdditionalEdits = nil
-						finalCand.InvalidEdit = false
+						applyResolvedCompletionToCandidate(&finalCand, resolved, c, d.Buffer, anchor, head)
 					}
 					a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, finalCand)
 					a.reveal()

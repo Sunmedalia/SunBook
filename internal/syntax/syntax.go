@@ -250,7 +250,7 @@ func (d *Document) NonCodeRanges(startByte, endByte int) []ByteRange {
 		switch nt {
 		case "comment", "line_comment", "block_comment",
 			"string_literal", "raw_string_literal", "interpreted_string_literal",
-			"heredoc_body", "char_literal", "rune_literal", "system_lib_string", "regex":
+			"heredoc_body", "char_literal", "rune_literal", "system_lib_string", "regex", "jsx_text":
 			appendClipped(ns, ne)
 			return
 		case "string", "template_string":
