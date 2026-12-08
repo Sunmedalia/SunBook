@@ -849,6 +849,117 @@ done
 	}
 }
 
+func TestInstallAndListToolsHonorRuntimeToolOverrides(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell stub test")
+	}
+	tmp := t.TempDir()
+	overrideDir := filepath.Join(tmp, "custom-runtimes")
+	if err := os.MkdirAll(overrideDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	customNPM := filepath.Join(overrideDir, "my-custom-npm")
+	npmScript := `#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    shift
+    prefix="$1"
+  fi
+  shift
+done
+/bin/mkdir -p "$prefix/node_modules/.bin"
+/bin/cat <<'EOF' > "$prefix/node_modules/.bin/pyright-langserver"
+#!/bin/sh
+echo "pyright-via-override"
+EOF
+/bin/chmod +x "$prefix/node_modules/.bin/pyright-langserver"
+`
+	if err := os.WriteFile(customNPM, []byte(npmScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	customUV := filepath.Join(overrideDir, "my-custom-uv")
+	customPy := filepath.Join(overrideDir, "my-custom-python")
+	customGo := filepath.Join(overrideDir, "my-custom-go")
+	for _, p := range []string{customUV, customPy, customGo} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty PATH and no ExtraPaths: runtimes exist ONLY via ToolOverrides!
+	t.Setenv("PATH", t.TempDir())
+	toolsDir := filepath.Join(tmp, "tools")
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		DisableSystemProbe: true,
+		ToolOverrides: map[string]string{
+			"npm":    customNPM,
+			"uv":     customUV,
+			"python": customPy,
+			"go":     customGo,
+		},
+	})
+	recipes := []Recipe{
+		{
+			ID:         "npm-tool",
+			Name:       "NPM Tool",
+			Category:   "lsp",
+			Binaries:   []string{"pyright-langserver"},
+			Strategies: []Strategy{{Kind: StrategyNPMPrefix, Packages: []string{"pyright"}}},
+		},
+		{
+			ID:         "uv-tool",
+			Name:       "UV Tool",
+			Category:   "tool",
+			Binaries:   []string{"ruff"},
+			Strategies: []Strategy{{Kind: StrategyUVVenv, Packages: []string{"ruff"}}},
+		},
+		{
+			ID:         "py-tool",
+			Name:       "Python Tool",
+			Category:   "tool",
+			Binaries:   []string{"pylsp"},
+			Strategies: []Strategy{{Kind: StrategyPythonVenv, Packages: []string{"python-lsp-server"}}},
+		},
+		{
+			ID:         "go-tool",
+			Name:       "Go Tool",
+			Category:   "lsp",
+			Binaries:   []string{"gopls"},
+			Strategies: []Strategy{{Kind: StrategyGoInstall, Packages: []string{"golang.org/x/tools/gopls@latest"}}},
+		},
+	}
+
+	mgr := NewManager(toolsDir, resolver, recipes, false)
+	want := map[string]StrategyKind{
+		"npm-tool": StrategyNPMPrefix,
+		"uv-tool":  StrategyUVVenv,
+		"py-tool":  StrategyPythonVenv,
+		"go-tool":  StrategyGoInstall,
+	}
+	for _, info := range mgr.ListTools() {
+		if info.AvailableStrategy != want[info.Recipe.ID] {
+			t.Fatalf("recipe %s: expected AvailableStrategy=%q via ToolOverrides, got %q (reason=%q)",
+				info.Recipe.ID, want[info.Recipe.ID], info.AvailableStrategy, info.UnavailableReason)
+		}
+	}
+
+	// Executing Install for npm-prefix must actually invoke tools.npm and activate the binary.
+	meta, err := mgr.Install(context.Background(), "npm-tool", nil)
+	if err != nil {
+		t.Fatalf("Install via tools.npm override failed: %v", err)
+	}
+	if meta.Strategy != StrategyNPMPrefix {
+		t.Fatalf("expected StrategyNPMPrefix, got %+v", meta)
+	}
+	res, err := resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "pyright-langserver"}})
+	if err != nil || res.Source != toolpath.SourceManaged {
+		t.Fatalf("expected managed pyright-langserver after install via tools.npm, got res=%+v err=%v", res, err)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
-const shellProbeTimeout = 2 * time.Second
+const (
+	shellProbeTimeout      = 2 * time.Second
+	shellProbeMaxBytes     = 256 * 1024
+	shellProbeDrainTimeout = 100 * time.Millisecond
+)
 
 // ProbedDir describes one directory discovered by Tier 6 (login shell or
 // well-known toolchain scan).
@@ -89,7 +93,7 @@ func (r *Resolver) runProbe(cfg ResolverConfig, clientEnv map[string]string) []P
 	var merged []ProbedDir
 	add := func(pd ProbedDir) {
 		d := ExpandHome(pd.Dir, home)
-		if d == "" {
+		if d == "" || !filepath.IsAbs(d) {
 			return
 		}
 		d = filepath.Clean(d)
@@ -139,6 +143,19 @@ func (r *Resolver) runProbe(cfg ResolverConfig, clientEnv map[string]string) []P
 	return merged
 }
 
+func extractNULDelimitedPATH(raw []byte) (string, bool) {
+	start := bytes.IndexByte(raw, 0)
+	if start < 0 {
+		return "", false
+	}
+	rest := raw[start+1:]
+	end := bytes.IndexByte(rest, 0)
+	if end < 0 {
+		return "", false
+	}
+	return string(rest[:end]), true
+}
+
 func probeShellPATH(ctx context.Context, mode string) []ProbedDir {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -153,33 +170,125 @@ func probeShellPATH(ctx context.Context, mode string) []ProbedDir {
 		flag = "-lic"
 		label = "interactive-shell"
 	}
-	cmd := exec.CommandContext(ctx, shell, flag, `printf '\0%s\0' "$PATH"`)
-	cmd.Stdin = nil
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = nil
-	if err := cmd.Run(); err != nil {
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
 		return nil
 	}
-	raw := out.String()
-	// Extract the NUL-delimited PATH payload so noisy shell rc banners never corrupt PATH.
-	if start := strings.IndexByte(raw, 0); start >= 0 {
-		rest := raw[start+1:]
-		if end := strings.IndexByte(rest, 0); end >= 0 {
-			raw = rest[:end]
+	cmd := exec.CommandContext(ctx, shell, flag, `printf '\0%s\0' "$PATH"`)
+	cmd.Stdin = nil
+	cmd.Stdout = pw
+	cmd.Stderr = nil
+	cmd.WaitDelay = shellProbeDrainTimeout
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return nil
+	}
+	// Close parent's write end immediately; passing *os.File directly avoids
+	// os/exec's copy goroutine blocking cmd.Wait on background children that
+	// inherit stdout.
+	_ = pw.Close()
+
+	type readResult struct {
+		path string
+		ok   bool
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		var buf bytes.Buffer
+		tmp := make([]byte, 4096)
+		for buf.Len() < shellProbeMaxBytes {
+			n, rerr := pr.Read(tmp)
+			if n > 0 {
+				remain := shellProbeMaxBytes - buf.Len()
+				if n > remain {
+					n = remain
+				}
+				buf.Write(tmp[:n])
+				if p, ok := extractNULDelimitedPATH(buf.Bytes()); ok {
+					readDone <- readResult{path: p, ok: true}
+					return
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		p, ok := extractNULDelimitedPATH(buf.Bytes())
+		readDone <- readResult{path: p, ok: ok}
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var res readResult
+	gotRead := false
+	gotWait := false
+
+	select {
+	case res = <-readDone:
+		gotRead = true
+		_ = pr.Close()
+	case <-waitDone:
+		gotWait = true
+		// Shell exited; allow a bounded drain for buffered pipe output without
+		// blocking on background descendants holding stdout open.
+		drainTimer := time.NewTimer(shellProbeDrainTimeout)
+		select {
+		case res = <-readDone:
+			gotRead = true
+			drainTimer.Stop()
+		case <-ctx.Done():
+			drainTimer.Stop()
+		case <-drainTimer.C:
+		}
+		_ = pr.Close()
+	case <-ctx.Done():
+		_ = pr.Close()
+	}
+
+	if !gotRead {
+		res = <-readDone
+	}
+	if !gotWait {
+		waitTimer := time.NewTimer(shellProbeDrainTimeout)
+		select {
+		case <-waitDone:
+			waitTimer.Stop()
+		case <-ctx.Done():
+			waitTimer.Stop()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitDone
+		case <-waitTimer.C:
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitDone
 		}
 	}
-	raw = strings.TrimSpace(raw)
+
+	// Preserve a complete NUL-delimited PATH even when a background descendant
+	// kept stdout open after printf finished.
+	if !res.ok {
+		return nil
+	}
+	raw := strings.TrimSpace(res.path)
 	if raw == "" {
 		return nil
 	}
 	var dirs []ProbedDir
 	for _, d := range filepath.SplitList(raw) {
 		d = strings.TrimSpace(d)
-		if d == "" {
+		if d == "" || !filepath.IsAbs(d) {
 			continue
 		}
-		dirs = append(dirs, ProbedDir{Dir: d, Label: label})
+		dirs = append(dirs, ProbedDir{Dir: filepath.Clean(d), Label: label})
 	}
 	return dirs
 }

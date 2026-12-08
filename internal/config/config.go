@@ -486,7 +486,7 @@ func (c Config) EffectiveServerForHost(host, key string) Server {
 		base.Disabled = *ov.Disabled
 	}
 	if strings.TrimSpace(ov.Command) != "" {
-		if ov.Command != base.Command && len(ov.Fallbacks) == 0 {
+		if ov.Command != base.Command && ov.Fallbacks == nil {
 			base.Fallbacks = nil
 		}
 		base.Command = ov.Command
@@ -496,8 +496,10 @@ func (c Config) EffectiveServerForHost(host, key string) Server {
 		copy(cp, *ov.Args)
 		base.Args = cp
 	}
-	if len(ov.Fallbacks) > 0 {
-		base.Fallbacks = append([]ServerCommand(nil), ov.Fallbacks...)
+	if ov.Fallbacks != nil {
+		cp := make([]ServerCommand, len(*ov.Fallbacks))
+		copy(cp, *ov.Fallbacks)
+		base.Fallbacks = cp
 	}
 	if len(ov.Env) > 0 {
 		env := make(map[string]string, len(base.Env)+len(ov.Env))

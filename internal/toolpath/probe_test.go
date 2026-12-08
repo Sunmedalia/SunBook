@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync/atomic"
@@ -232,4 +233,87 @@ func TestSetClientEnvRefreshesProbeForAllToolchainVars(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbeShellPATHDoesNotHangOnBackgroundChildHoldingStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell probe test")
+	}
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep binary not available")
+	}
+
+	// 1. Shell spawns a 3s background child inheriting stdout, prints complete NUL-delimited PATH, and exits.
+	// Probe must return promptly with the complete PATH (and ignore relative entries).
+	t.Run("preserves complete PATH with lingering stdout writer", func(t *testing.T) {
+		fakeShell := filepath.Join(t.TempDir(), "fake-shell-ok.sh")
+		script := "#!/bin/sh\n" +
+			sleepBin + " 3 &\n" +
+			"printf 'noisy banner\\n\\0/opt/probed-bg-bin:relative-ignored-dir:/usr/local/probed\\0'\n" +
+			"exit 0\n"
+		if err := os.WriteFile(fakeShell, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", fakeShell)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		dirs := probeShellPATH(ctx, ShellProbeLogin)
+		elapsed := time.Since(start)
+		if elapsed > 800*time.Millisecond {
+			t.Fatalf("probeShellPATH blocked on background stdout writer for %v", elapsed)
+		}
+		if len(dirs) != 2 || dirs[0].Dir != "/opt/probed-bg-bin" || dirs[1].Dir != "/usr/local/probed" {
+			t.Fatalf("expected [/opt/probed-bg-bin /usr/local/probed], got %+v", dirs)
+		}
+	})
+
+	// 2. Shell spawns a 3s background child inheriting stdout and exits without printing a complete NUL payload.
+	t.Run("bounded return when shell exits without PATH payload", func(t *testing.T) {
+		fakeShell := filepath.Join(t.TempDir(), "fake-shell-empty.sh")
+		script := "#!/bin/sh\n" +
+			sleepBin + " 3 &\n" +
+			"printf 'partial banner without delimiters'\n" +
+			"exit 0\n"
+		if err := os.WriteFile(fakeShell, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", fakeShell)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		dirs := probeShellPATH(ctx, ShellProbeLogin)
+		elapsed := time.Since(start)
+		if elapsed > 800*time.Millisecond {
+			t.Fatalf("probeShellPATH blocked on background stdout writer for %v", elapsed)
+		}
+		if len(dirs) != 0 {
+			t.Fatalf("expected nil/empty dirs when NUL-delimited PATH absent, got %+v", dirs)
+		}
+	})
+
+	// 3. Foreground shell hangs for 3s; probe must abort at context deadline.
+	t.Run("aborts hanging shell at context deadline", func(t *testing.T) {
+		fakeShell := filepath.Join(t.TempDir(), "fake-shell-hang.sh")
+		script := "#!/bin/sh\nexec " + sleepBin + " 3\n"
+		if err := os.WriteFile(fakeShell, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", fakeShell)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		dirs := probeShellPATH(ctx, ShellProbeLogin)
+		elapsed := time.Since(start)
+		if elapsed > 800*time.Millisecond {
+			t.Fatalf("probeShellPATH exceeded deadline: elapsed=%v", elapsed)
+		}
+		if len(dirs) != 0 {
+			t.Fatalf("expected no dirs from timed-out shell, got %+v", dirs)
+		}
+	})
 }

@@ -355,3 +355,104 @@ func TestFirstLaunchEnvPATHIncludesProbedRuntimeOnColdCache(t *testing.T) {
 		})
 	}
 }
+
+func TestRelativePATHRejectedAndExplicitRelativeResolvedToAbs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable test")
+	}
+	tmp := t.TempDir()
+	cwdDir := filepath.Join(tmp, "cwd")
+	otherWS := filepath.Join(tmp, "workspace")
+	absDir := filepath.Join(tmp, "abs-bin")
+	for _, d := range []string{filepath.Join(cwdDir, "local-bin"), filepath.Join(otherWS, ".venv", "bin"), absDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeExec(t, filepath.Join(cwdDir, "local-bin"), "rel-tool")
+	makeExec(t, absDir, "abs-tool")
+	wsTool := filepath.Join(otherWS, ".venv", "bin", "ws-tool")
+	if err := os.WriteFile(wsTool, []byte("#!/bin/sh\necho from-workspace\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Implicit relative PATH entry ("local-bin") must be rejected like exec.LookPath.
+	t.Setenv("PATH", "local-bin")
+	r := NewResolver(ResolverConfig{DisableSystemProbe: true})
+	if _, err := r.Resolve(ResolveRequest{
+		Primary:       Candidate{Command: "rel-tool"},
+		WorkspaceRoot: otherWS,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected implicit relative PATH entry to be rejected, got %v", err)
+	}
+
+	// 2. Mixed relative + absolute PATH must resolve absolute binary and omit relative entries from EnvPATH.
+	t.Setenv("PATH", "local-bin"+string(os.PathListSeparator)+absDir)
+	res, err := r.Resolve(ResolveRequest{
+		Primary:       Candidate{Command: "abs-tool"},
+		WorkspaceRoot: otherWS,
+	})
+	if err != nil {
+		t.Fatalf("expected abs-tool to resolve: %v", err)
+	}
+	if !filepath.IsAbs(res.Path) {
+		t.Fatalf("expected absolute Path, got %q", res.Path)
+	}
+	for _, d := range filepath.SplitList(res.EnvPATH) {
+		if !filepath.IsAbs(d) {
+			t.Fatalf("expected EnvPATH to contain only absolute directories, found %q in %q", d, res.EnvPATH)
+		}
+	}
+
+	// 3. Explicit relative command with WorkspaceRoot anchors to WorkspaceRoot and returns an absolute path
+	// that executes identically even when Cmd.Dir is set to a completely different directory.
+	res, err = r.Resolve(ResolveRequest{
+		Primary:       Candidate{Command: "./.venv/bin/ws-tool"},
+		WorkspaceRoot: otherWS,
+	})
+	if err != nil {
+		t.Fatalf("expected explicit workspace-relative command to resolve: %v", err)
+	}
+	if !filepath.IsAbs(res.Path) || res.Path != wsTool {
+		t.Fatalf("expected absolute path %q, got %q", wsTool, res.Path)
+	}
+	cmd := exec.Command(res.Path)
+	cmd.Dir = cwdDir
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "from-workspace" {
+		t.Fatalf("executing resolved path from different Cmd.Dir failed: out=%q err=%v", string(out), err)
+	}
+	for _, d := range filepath.SplitList(res.EnvPATH) {
+		if !filepath.IsAbs(d) {
+			t.Fatalf("expected EnvPATH to contain only absolute directories, found %q in %q", d, res.EnvPATH)
+		}
+	}
+
+	// 4. Relative explicit command without WorkspaceRoot must be rejected instead of using arbitrary process cwd.
+	if _, err := r.Resolve(ResolveRequest{
+		Primary: Candidate{Command: "./local-bin/rel-tool"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected relative command without WorkspaceRoot to be rejected, got %v", err)
+	}
+
+	// 5. Relative extraPaths and relative probed dirs must also be rejected.
+	rRel := NewResolver(ResolverConfig{
+		ExtraPaths:     []string{"local-bin"},
+		ShellProbeMode: ShellProbeOff,
+		WellKnownProbeFunc: func(string, map[string]string, bool) []ProbedDir {
+			return []ProbedDir{{Dir: "local-bin", Label: "bad-relative"}}
+		},
+	})
+	if _, err := rRel.Resolve(ResolveRequest{Primary: Candidate{Command: "rel-tool"}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected relative extraPaths/probed dir to be rejected, got %v", err)
+	}
+}

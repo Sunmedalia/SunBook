@@ -15,13 +15,13 @@ type SSHRecentTarget struct {
 }
 
 // ServerOverride configures per-SSH-host overrides for a built-in LSP server.
-// Args and Disabled are pointer-typed so an SSH host can distinguish omitted
-// (nil, inherit global value) from explicit empty args ([]) or explicit
-// re-enable (false) across JSON serialization round-trips.
+// Args, Fallbacks, and Disabled are pointer-typed so an SSH host can
+// distinguish omitted (nil, inherit global value) from explicit empty slices
+// ([]), or explicit re-enable (false), across JSON serialization round-trips.
 type ServerOverride struct {
 	Command               string            `json:"command,omitempty"`
 	Args                  *[]string         `json:"args,omitempty"`
-	Fallbacks             []ServerCommand   `json:"fallbacks,omitempty"`
+	Fallbacks             *[]ServerCommand  `json:"fallbacks,omitempty"`
 	Env                   map[string]string `json:"env,omitempty"`
 	Disabled              *bool             `json:"disabled,omitempty"`
 	Settings              map[string]any    `json:"settings,omitempty"`
@@ -34,6 +34,15 @@ type ServerOverride struct {
 // preserves explicit empty slices ("args": []) instead of omitting them.
 func StringSlicePtr(s []string) *[]string {
 	cp := make([]string, len(s))
+	copy(cp, s)
+	return &cp
+}
+
+// ServerCommandSlicePtr returns a pointer to a non-nil copy of s so JSON
+// marshaling preserves explicit empty slices ("fallbacks": []) instead of
+// omitting them.
+func ServerCommandSlicePtr(s []ServerCommand) *[]ServerCommand {
+	cp := make([]ServerCommand, len(s))
 	copy(cp, s)
 	return &cp
 }

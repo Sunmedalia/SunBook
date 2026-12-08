@@ -324,3 +324,74 @@ func TestSSHHostServerEmptyArgsPreservedAcrossRecentSaveAndReload(t *testing.T) 
 		t.Fatalf("expected omitted args to still inherit --stdio after reload, got %+v", reloadedInherit)
 	}
 }
+
+func TestSSHHostServerEmptyFallbacksClearsInheritedAndSurvivesReload(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+		"ssh": {
+			"hosts": {
+				"no-fb": {
+					"servers": {
+						"python": {"fallbacks": []}
+					}
+				},
+				"inherit-fb": {
+					"servers": {
+						"python": {"args": ["--stdio"]}
+					}
+				},
+				"custom-fb": {
+					"servers": {
+						"python": {"fallbacks": [{"command": "my-py-lsp", "args": ["--stdio"]}]}
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	noFB := c.EffectiveServerForHost("no-fb", "python")
+	if noFB.Command != "pyright-langserver" || len(noFB.Fallbacks) != 0 {
+		t.Fatalf("expected explicit fallbacks: [] to clear inherited python fallbacks while keeping command, got %+v", noFB)
+	}
+	inheritFB := c.EffectiveServerForHost("inherit-fb", "python")
+	if len(inheritFB.Fallbacks) < 2 {
+		t.Fatalf("expected omitted fallbacks to inherit default python fallbacks, got %+v", inheritFB)
+	}
+	customFB := c.EffectiveServerForHost("custom-fb", "python")
+	if len(customFB.Fallbacks) != 1 || customFB.Fallbacks[0].Command != "my-py-lsp" {
+		t.Fatalf("expected custom fallback preserved, got %+v", customFB)
+	}
+
+	// SaveSSHConfig + Load round-trip must preserve explicit "fallbacks": [].
+	if err := SaveSSHConfig(p, c.SSH); err != nil {
+		t.Fatalf("SaveSSHConfig failed: %v", err)
+	}
+	savedRaw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(savedRaw), `"fallbacks": []`) {
+		t.Fatalf("expected saved config.json to retain explicit \"fallbacks\": [], got:\n%s", string(savedRaw))
+	}
+
+	reloaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload Load failed: %v", err)
+	}
+	if got := reloaded.EffectiveServerForHost("no-fb", "python"); len(got.Fallbacks) != 0 {
+		t.Fatalf("expected no-fb fallbacks to remain empty after SaveSSHConfig + Load, got %+v", got)
+	}
+	if got := reloaded.EffectiveServerForHost("inherit-fb", "python"); len(got.Fallbacks) < 2 {
+		t.Fatalf("expected inherit-fb fallbacks to still inherit after reload, got %+v", got)
+	}
+	if got := reloaded.EffectiveServerForHost("custom-fb", "python"); len(got.Fallbacks) != 1 || got.Fallbacks[0].Command != "my-py-lsp" {
+		t.Fatalf("expected custom-fb fallbacks preserved after reload, got %+v", got)
+	}
+}

@@ -187,16 +187,25 @@ func (m *Manager) ListTools() []ToolInfo {
 
 func (m *Manager) pickStrategy(r Recipe) (Strategy, toolpath.Resolution, error) {
 	var reasons []string
+	overrides := m.Resolver.Config().ToolOverrides
 	for _, st := range r.Strategies {
 		switch st.Kind {
 		case StrategyUVVenv:
-			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "uv"}})
+			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{
+				ToolID:  "uv",
+				Primary: toolpath.Candidate{Command: "uv"},
+			})
 			if err == nil {
 				return st, res, nil
 			}
 			reasons = append(reasons, "uv")
 		case StrategyPythonVenv:
+			pyToolID := "python3"
+			if strings.TrimSpace(overrides["python3"]) == "" && strings.TrimSpace(overrides["python"]) != "" {
+				pyToolID = "python"
+			}
 			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{
+				ToolID:    pyToolID,
 				Primary:   toolpath.Candidate{Command: "python3"},
 				Fallbacks: []toolpath.Candidate{{Command: "python"}},
 			})
@@ -205,13 +214,19 @@ func (m *Manager) pickStrategy(r Recipe) (Strategy, toolpath.Resolution, error) 
 			}
 			reasons = append(reasons, "python3")
 		case StrategyNPMPrefix:
-			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "npm"}})
+			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{
+				ToolID:  "npm",
+				Primary: toolpath.Candidate{Command: "npm"},
+			})
 			if err == nil {
 				return st, res, nil
 			}
 			reasons = append(reasons, "npm")
 		case StrategyGoInstall:
-			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "go"}})
+			res, err := m.Resolver.Resolve(toolpath.ResolveRequest{
+				ToolID:  "go",
+				Primary: toolpath.Candidate{Command: "go"},
+			})
 			if err == nil {
 				return st, res, nil
 			}

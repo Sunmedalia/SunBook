@@ -279,8 +279,16 @@ func (r *Resolver) Refresh() {
 func (r *Resolver) SearchSummary(workspaceRoot string, trusted bool, reqExtraPaths []string) SearchSummary {
 	cfg, clientEnv := r.snapshot()
 	home := r.resolveHome(cfg, clientEnv)
+	managedDir := ExpandHome(cfg.ManagedBinDir, home)
+	if managedDir != "" && !filepath.IsAbs(managedDir) {
+		if abs, err := filepath.Abs(managedDir); err == nil {
+			managedDir = filepath.Clean(abs)
+		} else {
+			managedDir = ""
+		}
+	}
 	sum := SearchSummary{
-		ManagedBinDir: ExpandHome(cfg.ManagedBinDir, home),
+		ManagedBinDir: managedDir,
 		ShellMode:     cfg.ShellProbeMode,
 		ProbeDisabled: cfg.DisableSystemProbe,
 	}
@@ -353,14 +361,28 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 
 	var attempts []Attempt
 
+	var absWorkspaceRoot string
+	if strings.TrimSpace(req.WorkspaceRoot) != "" {
+		if absRoot, err := filepath.Abs(req.WorkspaceRoot); err == nil {
+			absWorkspaceRoot = filepath.Clean(absRoot)
+		}
+	}
+
 	// Precompute common directory sets for child PATH construction.
 	var projDirs []SearchDir
 	if req.Trusted && req.AllowProjectLocal {
-		projDirs = projectLocalDirs(req.WorkspaceRoot, req.PythonPath, home, clientEnv)
+		projDirs = projectLocalDirs(absWorkspaceRoot, req.PythonPath, home, clientEnv)
 	}
 	extraDirs := mergeUniqueDirs(home, req.ExtraPaths, cfg.ExtraPaths)
 	envDirs := activeEnvPATHDirs(clientEnv)
 	managedDir := ExpandHome(cfg.ManagedBinDir, home)
+	if managedDir != "" && !filepath.IsAbs(managedDir) {
+		if abs, err := filepath.Abs(managedDir); err == nil {
+			managedDir = filepath.Clean(abs)
+		} else {
+			managedDir = ""
+		}
+	}
 
 	finish := func(idx int, c Candidate, path string, src Source, detail string, probed []ProbedDir) Resolution {
 		attempts = append(attempts, Attempt{
@@ -397,12 +419,21 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 	for idx, c := range candidates {
 		if hasPathPrefixOrSep(c.Command) {
 			expanded := ExpandHome(c.Command, home)
-			if !filepath.IsAbs(expanded) && req.WorkspaceRoot != "" {
-				expanded = filepath.Join(req.WorkspaceRoot, expanded)
-			}
 			detail := "explicit path"
 			if idx == 0 && overrideOrigin != "" {
 				detail = overrideOrigin
+			}
+			if !filepath.IsAbs(expanded) {
+				if absWorkspaceRoot == "" {
+					attempts = append(attempts, Attempt{
+						Command: c.Command,
+						Tier:    SourceExplicit,
+						Dir:     filepath.Dir(expanded),
+						Detail:  detail + " (relative path requires workspace root)",
+					})
+					continue
+				}
+				expanded = filepath.Join(absWorkspaceRoot, expanded)
 			}
 			if found, ok := checkExecutablePath(expanded); ok {
 				return finish(idx, c, found, SourceExplicit, detail, nil), nil
@@ -613,9 +644,16 @@ func hasPathPrefixOrSep(cmd string) bool {
 func projectLocalDirs(workspaceRoot, pythonPath, home string, clientEnv map[string]string) []SearchDir {
 	var out []SearchDir
 	seen := make(map[string]bool)
+	if strings.TrimSpace(workspaceRoot) != "" {
+		if absRoot, err := filepath.Abs(workspaceRoot); err == nil {
+			workspaceRoot = filepath.Clean(absRoot)
+		} else {
+			workspaceRoot = ""
+		}
+	}
 	add := func(dir, label string) {
 		dir = strings.TrimSpace(dir)
-		if dir == "" {
+		if dir == "" || !filepath.IsAbs(dir) {
 			return
 		}
 		dir = filepath.Clean(dir)
@@ -634,7 +672,9 @@ func projectLocalDirs(workspaceRoot, pythonPath, home string, clientEnv map[stri
 		if !filepath.IsAbs(expanded) && workspaceRoot != "" {
 			expanded = filepath.Join(workspaceRoot, expanded)
 		}
-		add(filepath.Dir(expanded), "pythonPath")
+		if filepath.IsAbs(expanded) {
+			add(filepath.Dir(expanded), "pythonPath")
+		}
 	}
 
 	binSubdir := "bin"
@@ -649,10 +689,10 @@ func projectLocalDirs(workspaceRoot, pythonPath, home string, clientEnv map[stri
 		return strings.TrimSpace(os.Getenv(k))
 	}
 
-	if venv := lookupEnv("VIRTUAL_ENV"); venv != "" {
+	if venv := lookupEnv("VIRTUAL_ENV"); venv != "" && filepath.IsAbs(venv) {
 		add(filepath.Join(venv, binSubdir), "VIRTUAL_ENV")
 	}
-	if conda := lookupEnv("CONDA_PREFIX"); conda != "" {
+	if conda := lookupEnv("CONDA_PREFIX"); conda != "" && filepath.IsAbs(conda) {
 		add(filepath.Join(conda, binSubdir), "CONDA_PREFIX")
 		if runtime.GOOS == "windows" {
 			add(conda, "CONDA_PREFIX")
@@ -681,7 +721,7 @@ func mergeUniqueDirs(home string, lists ...[]string) []string {
 	for _, list := range lists {
 		for _, raw := range list {
 			d := ExpandHome(raw, home)
-			if d == "" {
+			if d == "" || !filepath.IsAbs(d) {
 				continue
 			}
 			d = filepath.Clean(d)
@@ -701,9 +741,12 @@ func activeEnvPATHDirs(clientEnv map[string]string) []string {
 	addList := func(raw string) {
 		for _, d := range filepath.SplitList(raw) {
 			d = strings.TrimSpace(d)
-			if d == "" {
+			// Match Go exec.LookPath semantics: reject relative PATH entries so
+			// lookup and child execution with a different Cmd.Dir never diverge.
+			if d == "" || !filepath.IsAbs(d) {
 				continue
 			}
+			d = filepath.Clean(d)
 			if seen[d] {
 				continue
 			}
@@ -725,7 +768,7 @@ func buildChildPATH(resolvedPath string, projDirs []SearchDir, extraDirs, envDir
 	seen := make(map[string]bool)
 	add := func(d string) {
 		d = strings.TrimSpace(d)
-		if d == "" {
+		if d == "" || !filepath.IsAbs(d) {
 			return
 		}
 		d = filepath.Clean(d)
@@ -758,16 +801,17 @@ func buildChildPATH(resolvedPath string, projDirs []SearchDir, extraDirs, envDir
 }
 
 func findInDir(dir, name string) (string, bool) {
-	if dir == "" || name == "" {
+	if dir == "" || name == "" || !filepath.IsAbs(dir) {
 		return "", false
 	}
 	return checkExecutablePath(filepath.Join(dir, name))
 }
 
 func checkExecutablePath(path string) (string, bool) {
-	if path == "" {
+	if path == "" || !filepath.IsAbs(path) {
 		return "", false
 	}
+	path = filepath.Clean(path)
 	if isExecutableFile(path) {
 		return path, true
 	}
