@@ -203,7 +203,7 @@ func (a *App) applyMouseCapture() {
 	if a.screen == nil {
 		return
 	}
-	if a.cfg.MouseCapture {
+	if a.cfg.MouseCapture && a.copySheet == nil {
 		a.screen.EnableMouse(tcell.MouseMotionEvents, tcell.MouseButtonEvents, tcell.MouseDragEvents)
 		return
 	}
@@ -214,7 +214,9 @@ func (a *App) applyMouseCapture() {
 	// must not treat the next click as the continuation of a stale drag.
 	a.releaseTerminalMouseDrag()
 	a.clearTerminalSelectDrag()
-	a.resetCopyModeState()
+	if !a.cfg.MouseCapture {
+		a.resetCopyModeState()
+	}
 	a.termMouseSuppressed = 0
 	a.drag = ""
 	a.dragDivider = nil
@@ -235,6 +237,14 @@ func (a *App) mouseCaptureLabel() string {
 }
 
 func (a *App) toggleMouseCapture() {
+	if a.copySheet != nil {
+		a.copySheet = nil
+		a.copySheetAutoSeq++
+		a.copySheetNeedSync = true
+		if a.screen != nil {
+			a.screen.Clear()
+		}
+	}
 	a.cfg.MouseCapture = !a.cfg.MouseCapture
 	a.applyMouseCapture()
 	a.invalidate()

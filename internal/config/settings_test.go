@@ -545,3 +545,66 @@ func TestUpdateUseGHProxyInheritanceAndSave(t *testing.T) {
 		t.Fatalf("expected UpdateUseGHProxy=true, got ptr=%v eff=%v", cfg3.UpdateUseGHProxy, cfg3.EffectiveUpdateUseGHProxy())
 	}
 }
+
+func TestCopyModeNativeSheetSettingsPersistValidateAndDoctor(t *testing.T) {
+	def := Default()
+	if def.CopyModeNativeSheet != CopyModeNativeSheetOff || def.EffectiveCopyModeNativeSheet() != CopyModeNativeSheetOff {
+		t.Fatalf("default copyModeNativeSheet = %q / %q, want %q", def.CopyModeNativeSheet, def.EffectiveCopyModeNativeSheet(), CopyModeNativeSheetOff)
+	}
+	if !strings.Contains(Doctor(def), "Copy sheet:     off") {
+		t.Fatalf("Doctor output missing default Copy sheet line:\n%s", Doctor(def))
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"tabSize":2,"future":{"keep":true}}`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{CopyModeNativeSheetUnconfirmed, CopyModeNativeSheetAlways, CopyModeNativeSheetOff} {
+		if err := SaveCopyModeNativeSheet(path, mode); err != nil {
+			t.Fatalf("SaveCopyModeNativeSheet(%q) failed: %v", mode, err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load after SaveCopyModeNativeSheet(%q) failed: %v", mode, err)
+		}
+		if cfg.CopyModeNativeSheet != mode || cfg.EffectiveCopyModeNativeSheet() != mode || cfg.TabSize != 2 {
+			t.Fatalf("loaded cfg = %+v, want mode %q and tabSize 2", cfg, mode)
+		}
+		raw, _ := os.ReadFile(path)
+		var values map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &values); err != nil || len(values["future"]) == 0 {
+			t.Fatalf("SaveCopyModeNativeSheet dropped unknown keys: %s", string(raw))
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+			t.Fatalf("SaveCopyModeNativeSheet changed permissions: %v %v", info.Mode().Perm(), err)
+		}
+		if !strings.Contains(Doctor(cfg), "Copy sheet:     "+mode) {
+			t.Fatalf("Doctor output missing Copy sheet=%q:\n%s", mode, Doctor(cfg))
+		}
+	}
+
+	// Reject invalid mode without touching existing valid config file.
+	before, _ := os.ReadFile(path)
+	if err := SaveCopyModeNativeSheet(path, "invalid"); err == nil {
+		t.Fatal("expected SaveCopyModeNativeSheet to reject invalid mode")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(before) {
+		t.Fatal("failed SaveCopyModeNativeSheet modified config file")
+	}
+
+	// Normalization on Load (mixed case + whitespace) and rejection of invalid values.
+	if err := os.WriteFile(path, []byte(`{"copyModeNativeSheet":" UNCONFIRMED "}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgNorm, err := Load(path)
+	if err != nil || cfgNorm.CopyModeNativeSheet != CopyModeNativeSheetUnconfirmed {
+		t.Fatalf("normalized Load = %+v, err=%v", cfgNorm, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"copyModeNativeSheet":"bogus"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected Load to reject invalid copyModeNativeSheet value")
+	}
+}

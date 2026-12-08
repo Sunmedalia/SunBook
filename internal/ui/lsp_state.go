@@ -57,6 +57,7 @@ type lspState struct {
 	languageSeq                   int
 	languageKeySeq                map[string]int
 	serverErrors                  map[string]string
+	serverMissing                 map[string]bool
 	docBindings                   map[*editor.Document][]*docLSPBinding
 	diagnostics                   map[string]lsp.Diagnostics
 	diagnosticsByServer           map[string]map[string]lsp.Diagnostics
@@ -104,6 +105,7 @@ func newLSPState() lspState {
 		stopping:            map[string]chan struct{}{},
 		languageKeySeq:      map[string]int{},
 		serverErrors:        map[string]string{},
+		serverMissing:       map[string]bool{},
 		docBindings:         map[*editor.Document][]*docLSPBinding{},
 		diagnostics:         map[string]lsp.Diagnostics{},
 		diagnosticsByServer: map[string]map[string]lsp.Diagnostics{},

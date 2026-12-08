@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/syntax"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -317,6 +319,11 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 		return
 	}
 	server := rl.Server
+	if server.Disabled {
+		a.clientConfigs[key] = rl.ConfigDigest
+		a.serverErrors[key] = "Disabled in configuration"
+		return
+	}
 	if server.Command == "" {
 		a.clientConfigs[key] = rl.ConfigDigest
 		a.serverErrors[key] = "No language server configured"
@@ -347,6 +354,7 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 	root := a.root
 	seq := a.languageSeq
 	keySeq := a.languageKeySeq[key]
+	execOpts := a.currentToolExecOptions()
 	go func() {
 		defer func() {
 			if prevDone != nil {
@@ -364,7 +372,7 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 				return
 			}
 		}
-		client, err := ws.StartLSP(startCtx, root, server, func(diag lsp.Diagnostics) {
+		client, err := ws.StartLSPWithOptions(startCtx, root, server, execOpts, func(diag lsp.Diagnostics) {
 			a.post(func() {
 				if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
 					return
@@ -408,10 +416,17 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 			if err != nil {
 				delete(a.startCancels, key)
 				a.serverErrors[key] = err.Error()
-				a.notify("LSP: " + err.Error() + " · editing remains available")
+				if errors.Is(err, toolpath.ErrNotFound) {
+					a.serverMissing[key] = true
+					a.notify(fmt.Sprintf("LSP: %s (%s) not found · F1 → Tools: Manage Language Servers & Tools · editing remains available", key, server.Command))
+				} else {
+					delete(a.serverMissing, key)
+					a.notify("LSP: " + err.Error() + " · editing remains available")
+				}
 				accepted <- true
 				return
 			}
+			delete(a.serverMissing, key)
 			a.clients[key] = client
 			delete(a.clientStderrs, key)
 			client.SetInlayRefreshHandler(func() {

@@ -23,6 +23,7 @@ import (
 	"sunbook/internal/syntax"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -121,15 +122,17 @@ type docSyntaxState struct {
 	lastQueryRanges   []syntax.ByteRange
 }
 type App struct {
-	screen         tcell.Screen
-	cfg            config.Config
-	ws             workspace.Backend
-	workspaceGen   uint64
-	remote         *remoteUIState
-	localRoot      string
-	root           string
-	readOnly       bool
-	sessionTrusted []string
+	screen            tcell.Screen
+	cfg               config.Config
+	ws                workspace.Backend
+	workspaceGen      uint64
+	localTools        *toolpath.Resolver
+	toolProbeDisabled bool
+	remote            *remoteUIState
+	localRoot         string
+	root              string
+	readOnly          bool
+	sessionTrusted    []string
 	pluginState
 	updater                                    updaterState
 	ctx                                        context.Context
@@ -256,6 +259,9 @@ type App struct {
 	copySel                               surfaceSelection
 	copySurfaceDrag                       surfaceDragState
 	copyEditorDrag                        copyEditorDragState
+	copySheet                             *copySheetState
+	copySheetAutoSeq                      uint64
+	copySheetNeedSync                     bool
 	configSync                            mouseCaptureFileState
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
@@ -314,10 +320,12 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	localTools := toolpath.NewResolver(cfg.ToolResolverConfig("", false))
 	a := &App{
 		screen:           screen,
 		cfg:              cfg,
-		ws:               workspace.NewLocalBackend(),
+		ws:               workspace.NewLocalBackendWithResolver(localTools),
+		localTools:       localTools,
 		localRoot:        root,
 		root:             root,
 		ctx:              ctx,
@@ -337,6 +345,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		highlight:        map[*editor.Document]highlights{},
 		highlightPending: map[*editor.Document]int{},
 	}
+	a.configureWorkspaceTools()
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -348,7 +357,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.sidebarView = "Explorer"
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
-	a.pluginState = newPluginState(ctx, a.pluginDirectory())
+	a.pluginState = newPluginState(toolpath.WithResolver(ctx, a.localToolResolver()), a.pluginDirectory())
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.initTheme()
@@ -366,7 +375,8 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 }
 func (a *App) workspace() workspace.Backend {
 	if a.ws == nil {
-		a.ws = workspace.NewLocalBackend()
+		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
+		a.ws.ConfigureTools(a.cfg.ToolResolverConfig("", a.toolProbeDisabled), a.cfg.ToolsDir())
 	}
 	return a.ws
 }
@@ -443,6 +453,9 @@ func (a *App) Run() error {
 	for _, d := range a.docs {
 		a.startLanguage(d)
 		a.scheduleHighlight(d)
+	}
+	if !a.toolProbeDisabled {
+		a.localToolResolver().StartBackgroundProbe()
 	}
 	a.initWorkspaceWatcher()
 	defer a.closeWorkspaceWatcher()
@@ -538,7 +551,16 @@ func (a *App) Run() error {
 				a.clearTerminalSelectDrag()
 				a.dragDivider = nil
 				a.hoverDivider = nil
-				a.screen.Sync()
+				if a.copySheet != nil {
+					// tcell's internal resize handler may have just flushed its
+					// cell buffer (breaking soft-wrap isWrapped flags), so mark
+					// the sheet dirty to re-emit a clean DECAWM frame on draw().
+					a.copySheet.Dirty = true
+					a.copySheet.NeedsClear = true
+					a.copySheetNeedSync = true
+				} else {
+					a.screen.Sync()
+				}
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
 				}

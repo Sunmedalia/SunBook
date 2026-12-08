@@ -104,11 +104,19 @@ func (a *App) key(e *tcell.EventKey) {
 	if a.mouseCaptureShortcut(e, name) {
 		return
 	}
+	if a.handleCopySheetKey(e, name) {
+		a.prefix = ""
+		a.termPrefix = ""
+		return
+	}
 	if a.copyModeShortcut(e, name) {
 		return
 	}
 	if a.overlays.HandleKey(a, e, name) {
 		a.termPrefix = ""
+		return
+	}
+	if a.copySheetShortcut(e, name) {
 		return
 	}
 	if a.handleCopyModeKey(e, name) {
@@ -1143,7 +1151,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 }
 
 func (a *App) mouse(e *tcell.EventMouse) {
-	if !a.cfg.MouseCapture {
+	if !a.cfg.MouseCapture || a.copySheet != nil {
 		// Events queued before reporting was disabled must not revive drag or
 		// button state that applyMouseCapture just cleared.
 		return

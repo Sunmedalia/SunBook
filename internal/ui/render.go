@@ -114,11 +114,24 @@ func (a *App) layout() {
 		}
 	}
 }
+func (a *App) flushScreen() {
+	if a.copySheetNeedSync {
+		a.copySheetNeedSync = false
+		a.screen.Sync()
+		return
+	}
+	a.screen.Show()
+}
+
 func (a *App) draw() {
 	a.highlightDrawFrame++
 	a.beginRenderFrame()
 	a.layout()
 	w, h := a.screen.Size()
+	if a.copySheet != nil {
+		a.drawCopySheet(w, h)
+		return
+	}
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
 	a.resetFrameHitboxes()
@@ -126,7 +139,7 @@ func (a *App) draw() {
 		a.terminalMenu = nil
 		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
-		a.screen.Show()
+		a.flushScreen()
 		return
 	}
 	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
@@ -273,7 +286,7 @@ func (a *App) draw() {
 		a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	}
 	a.overlays.Render(a)
-	a.screen.Show()
+	a.flushScreen()
 }
 
 type explorerHeaderAction struct {

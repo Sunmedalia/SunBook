@@ -86,6 +86,10 @@ type multiLSPBackend struct {
 	servers map[string]*fakeMultiLSPServer // keyed by server.Command
 }
 
+func (b *multiLSPBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, _ workspace.ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return b.StartLSP(ctx, root, server, onDiagnostics, onMessage)
+}
+
 func (b *multiLSPBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
 	fs, ok := b.servers[server.Command]
 	if !ok {

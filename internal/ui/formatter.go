@@ -72,6 +72,7 @@ func (a *App) formatDocument(d *editor.Document) {
 		InsertSpaces:  a.docInsertSpaces(d),
 	}
 
+	execOpts := a.currentToolExecOptions()
 	var candidates []resolvedExternalFormatter
 	var unknown []string
 	for _, id := range rule.Formatters {
@@ -104,6 +105,7 @@ func (a *App) formatDocument(d *editor.Document) {
 				Env:        fc.Env,
 				TimeoutSec: timeoutSec,
 				ExitCodes:  fc.ExitCodes,
+				Options:    execOpts,
 			},
 			conditionFiles: fc.ConditionFiles,
 		})
