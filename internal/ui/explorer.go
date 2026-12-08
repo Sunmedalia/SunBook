@@ -331,8 +331,13 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 		return nil
 	}
 	tree := make([]treeEntry, 0, len(matches))
+	remotePOSIX := a.usesRemotePOSIXPaths()
 	for _, i := range matches {
-		tree = append(tree, treeEntry{Path: index.Paths[i], Name: a.pathToSlash(index.Rel[i])})
+		name := index.Rel[i]
+		if !remotePOSIX {
+			name = filepath.ToSlash(name)
+		}
+		tree = append(tree, treeEntry{Path: index.Paths[i], Name: name})
 	}
 	return tree
 }

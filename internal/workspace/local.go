@@ -36,20 +36,25 @@ var ErrUnsupported = errors.New("operation unsupported by workspace backend")
 type LocalBackend struct {
 	metricsOnce sync.Once
 	metrics     *sysmetrics.Collector
+
+	targetOnce sync.Once
+	target     Target
 }
 
 func NewLocalBackend() *LocalBackend { return &LocalBackend{} }
 
 func (l *LocalBackend) Target() Target {
-	home, _ := os.UserHomeDir()
-	shell := terminal.DefaultShell()
-	return Target{
-		IsRemote: false,
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Home:     home,
-		Shell:    shell,
-	}
+	l.targetOnce.Do(func() {
+		home, _ := os.UserHomeDir()
+		l.target = Target{
+			IsRemote: false,
+			OS:       runtime.GOOS,
+			Arch:     runtime.GOARCH,
+			Home:     home,
+			Shell:    terminal.DefaultShell(),
+		}
+	})
+	return l.target
 }
 
 func (l *LocalBackend) ConnState() ConnState                        { return StateLocal }

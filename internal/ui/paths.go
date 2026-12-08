@@ -13,11 +13,13 @@ import (
 )
 
 func (a *App) workspaceOS() string {
-	if a != nil && a.isRemote() {
-		if osName := a.workspace().Target().OS; osName != "" {
-			return osName
+	if a != nil {
+		if t := a.workspace().Target(); t.IsRemote {
+			if t.OS != "" {
+				return t.OS
+			}
+			return "linux"
 		}
-		return "linux"
 	}
 	return runtime.GOOS
 }
@@ -27,7 +29,10 @@ func usesRemotePOSIXTarget(t workspace.Target) bool {
 }
 
 func (a *App) usesRemotePOSIXPaths() bool {
-	return a != nil && a.isRemote() && a.workspaceOS() != "windows"
+	if a == nil {
+		return false
+	}
+	return usesRemotePOSIXTarget(a.workspace().Target())
 }
 
 func (a *App) lspURI(path string) string {
