@@ -119,6 +119,8 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.PluginUseGHProxy != next.PluginUseGHProxy ||
 		!reflect.DeepEqual(prev.UpdateUseGHProxy, next.UpdateUseGHProxy) ||
 		prev.PluginCatalogURL != next.PluginCatalogURL ||
+		!reflect.DeepEqual(prev.Formatters, next.Formatters) ||
+		!reflect.DeepEqual(prev.FormatByLang, next.FormatByLang) ||
 		!reflect.DeepEqual(prev.SSH, next.SSH)
 
 	changedServers := diffConfigServers(prev.Servers, next.Servers)

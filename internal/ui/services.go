@@ -556,62 +556,7 @@ func (a *App) definition(references bool) {
 	})
 }
 func (a *App) format() {
-	if a.requireEditorWritable() {
-		return
-	}
-	d := a.view().Doc
-	rl, _ := a.resolveLanguage(d.Path)
-	if rl.ServerKey == "python" {
-		s := d.Buffer.String()
-		version := d.Buffer.Version
-		path := d.Path
-		root := a.root
-		ws := a.workspace()
-		a.notify("Formatting…")
-		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
-			defer cancel()
-			out, e := ws.FormatRuff(ctx, root, path, s)
-			a.post(func() {
-				if e != nil {
-					a.notify(e.Error())
-					return
-				}
-				if a.view().Doc != d || d.Buffer.Version != version {
-					a.notify("Document changed; formatting ignored")
-					return
-				}
-				if out != s {
-					if a.requireDocumentWritable(d) {
-						return
-					}
-					a.apply([]text.Edit{{Start: 0, End: d.Buffer.Len(), Text: out}})
-				}
-			})
-		}()
-		return
-	}
-	a.request("textDocument/formatting", "documentFormattingProvider", map[string]any{"options": map[string]any{"tabSize": a.docIndentSize(d), "insertSpaces": a.docInsertSpaces(d)}}, func(d *editor.Document, raw json.RawMessage) {
-		var edits []lsp.TextEdit
-		if e := json.Unmarshal(raw, &edits); e != nil {
-			a.showError(e)
-			return
-		}
-		changes, e := lsp.Edits(d.Buffer, edits)
-		if e != nil {
-			a.showError(e)
-			return
-		}
-		sort.Slice(changes, func(i, j int) bool { return changes[i].Start < changes[j].Start })
-		if len(changes) > 0 {
-			if a.requireDocumentWritable(d) {
-				return
-			}
-			if !a.apply(changes) {
-				a.notify("Formatting returned overlapping edits")
-			}
-		}
-	})
+	a.formatDocument(a.view().Doc)
 }
 func (a *App) renameSymbol() {
 	if a.requireEditorWritable() {

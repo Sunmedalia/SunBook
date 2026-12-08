@@ -34,6 +34,27 @@
       ]
     }
   },
+  "formatters": {
+    "ruff": {
+      "command": "ruff",
+      "args": [
+        "format",
+        "--stdin-filename",
+        "${file}",
+        "-"
+      ],
+      "timeoutSec": 8
+    }
+  },
+  "formatByLanguage": {
+    "python": {
+      "formatters": [
+        "ruff"
+      ],
+      "mode": "first_available",
+      "lspFallback": "fallback"
+    }
+  },
   "pluginUseGHProxy": false,
   "plugins": {},
   "ssh": {
