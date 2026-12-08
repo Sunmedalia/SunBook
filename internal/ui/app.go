@@ -965,8 +965,12 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
 			seenViews[v] = true
 			if v != curView {
+				mapFn := mapOffset
+				if a.applyingDeferredCompEdits {
+					mapFn = mapOffsetForDeferredEdit
+				}
 				for i, s := range v.Selections {
-					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
+					v.Selections[i] = text.Selection{Anchor: mapFn(s.Anchor, d.Buffer.LastEdits), Head: mapFn(s.Head, d.Buffer.LastEdits)}
 				}
 			}
 			v.Clamp()

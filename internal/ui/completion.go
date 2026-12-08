@@ -58,13 +58,16 @@ type completionCandidate struct {
 }
 
 type completionRequestState struct {
-	Doc        *editor.Document
-	Version    int
-	Anchor     int
-	Head       int
-	Snapshot   *text.Buffer
-	Txns       [][]text.Edit
-	Unmappable bool
+	Doc         *editor.Document
+	Version     int
+	Anchor      int
+	Head        int
+	Manual      bool
+	TriggerKind int
+	TriggerChar string
+	Snapshot    *text.Buffer
+	Txns        [][]text.Edit
+	Unmappable  bool
 }
 
 type pendingLocalCompletion struct {
@@ -111,14 +114,15 @@ type completionState struct {
 }
 
 type pendingAcceptResolve struct {
-	Seq        uint64
-	Doc        *editor.Document
-	Buffer     *text.Buffer
-	Client     *lsp.Client
-	BaseSnap   *text.Buffer
-	Txns       [][]text.Edit
-	Unmappable bool
-	Cancel     context.CancelFunc
+	Seq             uint64
+	Doc             *editor.Document
+	Buffer          *text.Buffer
+	Client          *lsp.Client
+	BaseSnap        *text.Buffer
+	PostMainVersion int
+	Txns            [][]text.Edit
+	Unmappable      bool
+	Cancel          context.CancelFunc
 }
 
 func (a *App) cancelCompletionAccept() {
@@ -331,11 +335,14 @@ func (a *App) requestCompletionInternal(manual bool, triggerKind int, triggerCha
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.completionCancel = cancel
 	reqState := &completionRequestState{
-		Doc:      d,
-		Version:  version,
-		Anchor:   anchor,
-		Head:     head,
-		Snapshot: d.Buffer.Snapshot(),
+		Doc:         d,
+		Version:     version,
+		Anchor:      anchor,
+		Head:        head,
+		Manual:      manual,
+		TriggerKind: triggerKind,
+		TriggerChar: triggerChar,
+		Snapshot:    d.Buffer.Snapshot(),
 	}
 	a.completionReq = reqState
 	c.Completion(ctx, d.Path, lsp.At(d.Buffer, head), triggerKind, triggerChar, func(list lsp.CompletionList, err error) {
@@ -2305,13 +2312,14 @@ func (a *App) acceptCompletion() {
 		acceptSeq := a.completionAcceptSeq
 		ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
 		pending := &pendingAcceptResolve{
-			Seq:      acceptSeq,
-			Doc:      d,
-			Buffer:   d.Buffer,
-			Client:   client,
-			BaseSnap: baseSnap,
-			Txns:     initialTxns,
-			Cancel:   cancel,
+			Seq:             acceptSeq,
+			Doc:             d,
+			Buffer:          d.Buffer,
+			Client:          client,
+			BaseSnap:        baseSnap,
+			PostMainVersion: d.Buffer.Version,
+			Txns:            initialTxns,
+			Cancel:          cancel,
 		}
 		a.pendingAcceptResolves = append(a.pendingAcceptResolves, pending)
 		client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
@@ -2335,7 +2343,8 @@ func (a *App) acceptCompletion() {
 				if !mappedOK || len(mappedEdits) == 0 {
 					return
 				}
-				a.applyDeferredCompletionEdits(d, mappedEdits)
+				mergeUndo := d.Buffer.Version == p.PostMainVersion
+				a.applyDeferredCompletionEdits(d, mappedEdits, mergeUndo)
 			})
 		})
 	}
@@ -2438,7 +2447,7 @@ func shiftCompletionStateBeforeAnchor(c *completionState, edits []text.Edit, new
 	return true
 }
 
-func (a *App) applyDeferredCompletionEdits(d *editor.Document, edits []text.Edit) bool {
+func (a *App) applyDeferredCompletionEdits(d *editor.Document, edits []text.Edit, mergeUndo bool) bool {
 	if d == nil || d.Buffer == nil || len(edits) == 0 {
 		return false
 	}
@@ -2456,22 +2465,23 @@ func (a *App) applyDeferredCompletionEdits(d *editor.Document, edits []text.Edit
 		}
 	}
 
-	var views []*editor.View
-	seenViews := make(map[*editor.View]bool)
-	addView := func(v *editor.View) {
-		if v != nil && v.Doc == d && !seenViews[v] {
-			seenViews[v] = true
-			views = append(views, v)
-		}
+	var curView *editor.View
+	if v := a.view(); v != nil && v.Doc == d {
+		curView = v
 	}
-	addView(a.view())
-	for _, p := range a.editorPanes() {
-		addView(p.ViewCache[d])
+	primary := curView
+	if primary == nil {
+		for _, p := range a.editorPanes() {
+			if v := p.ViewCache[d]; v != nil {
+				primary = v
+				break
+			}
+		}
 	}
 
 	before := []text.Selection{{}}
-	if len(views) > 0 {
-		before = append([]text.Selection(nil), views[0].Selections...)
+	if primary != nil {
+		before = append([]text.Selection(nil), primary.Selections...)
 	}
 	after := make([]text.Selection, len(before))
 	for i, s := range before {
@@ -2480,22 +2490,62 @@ func (a *App) applyDeferredCompletionEdits(d *editor.Document, edits []text.Edit
 			Head:   mapOffsetForDeferredEdit(s.Head, edits),
 		}
 	}
-	if !b.Apply(edits, before, after) {
+	var applied bool
+	if mergeUndo {
+		applied = b.ApplyMergeIntoPrevious(edits, before, after)
+	} else {
+		applied = b.Apply(edits, before, after)
+	}
+	if !applied {
 		return false
 	}
-	for _, v := range views {
-		mappedSel := make([]text.Selection, len(v.Selections))
-		for i, s := range v.Selections {
-			mappedSel[i] = text.Selection{
-				Anchor: mapOffsetForDeferredEdit(s.Anchor, edits),
-				Head:   mapOffsetForDeferredEdit(s.Head, edits),
-			}
-		}
-		v.Selections = mappedSel
+	// Only update the active view here; syncDocumentChange maps every inactive
+	// split pane's view once using mapOffsetForDeferredEdit.
+	if curView != nil {
+		curView.Selections = after
 	}
+
+	var canceledReq *completionRequestState
+	if a.completionReq != nil && a.completionReq.Doc == d {
+		canceledReq = a.completionReq
+	}
+
 	a.applyingDeferredCompEdits = true
 	a.changed(d)
 	a.applyingDeferredCompEdits = false
+
+	// If this deferred edit invalidated an in-flight completion request on the
+	// same document (e.g. user accepted Buffer then typed '.' before the
+	// top-of-file import arrived), immediately re-issue the request at the
+	// shifted cursor position so member completions are never lost.
+	if canceledReq != nil && a.completionReq == nil && a.completion == nil {
+		if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() {
+			if v := a.view(); v != nil && v.Doc == d && len(v.Selections) == 1 && v.Selections[0].Empty() {
+				if client := a.opened[d]; client != nil && client.SupportsCompletion(d.Path) {
+					head := v.Head()
+					prevStr := ""
+					if head > 0 {
+						prevStr = d.Buffer.Slice(d.Buffer.Prev(head), head)
+					}
+					nextKind := 1
+					nextTrig := ""
+					trigs := client.CompletionTriggerCharactersFor(d.Path)
+					if canceledReq.TriggerKind == 2 && canceledReq.TriggerChar != "" && prevStr == canceledReq.TriggerChar &&
+						(matchesTriggerChar(trigs, prevStr) || prevStr == ".") {
+						nextKind = 2
+						nextTrig = prevStr
+					} else if matchesTriggerChar(trigs, prevStr) {
+						nextKind = 2
+						nextTrig = prevStr
+					}
+					if canceledReq.Manual || (a.cfg.AutoTriggerCompletion() && (nextKind == 2 || isCompletionIdentRuneString(prevStr) || isMemberTriggerContext(d.Buffer, head, ""))) {
+						a.requestCompletionInternal(canceledReq.Manual, nextKind, nextTrig, true)
+					}
+				}
+			}
+		}
+	}
+
 	a.invalidate()
 	return true
 }

@@ -1899,3 +1899,240 @@ done:
 		t.Fatalf("stale completion response after unregisterCapability must not open popup, got %+v", a.completion.Items)
 	}
 }
+
+func TestDeferredCompletionImportShiftsInactiveSplitPaneCursorOnce(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "package main\n\nBuf")
+
+	// Split editor so two panes show the same document, both with cursor at offset 15.
+	a.splitEditor()
+	panes := a.editorPanes()
+	if len(panes) < 2 {
+		t.Fatalf("expected 2 split editor panes, got %d", len(panes))
+	}
+	activeView := a.view()
+	var inactiveView *editor.View
+	for _, p := range panes {
+		if v := p.ViewCache[d]; v != nil && v != activeView {
+			inactiveView = v
+			break
+		}
+	}
+	if inactiveView == nil {
+		t.Fatal("expected inactive split pane to have a view for the same document")
+	}
+	activeView.Set(15, false)
+	inactiveView.Set(15, false)
+
+	imp := "import \"fmt\"\n" // 13 bytes
+	if !a.applyDeferredCompletionEdits(d, []text.Edit{{Start: 13, End: 13, Text: imp}}, false) {
+		t.Fatal("applyDeferredCompletionEdits failed")
+	}
+	wantOffset := 15 + len(imp) // 28
+	if activeView.Head() != wantOffset {
+		t.Fatalf("active split cursor = %d, want %d", activeView.Head(), wantOffset)
+	}
+	if inactiveView.Head() != wantOffset {
+		t.Fatalf("inactive split cursor = %d, want %d (must not be shifted twice)", inactiveView.Head(), wantOffset)
+	}
+}
+
+func TestDeferredCompletionImportMergesIntoSingleUndoRedoWhenNoSubsequentEdit(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	orig := "package main\n\nBuf"
+	d.Buffer = text.New(orig)
+	a.view().Set(len(orig), false)
+
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{
+			"resolveProvider": true,
+		},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		switch method {
+		case "textDocument/completion":
+			return map[string]any{
+				"isIncomplete": false,
+				"items": []map[string]any{{
+					"label":  "Buffer",
+					"kind":   22,
+					"detail": "bytes.Buffer",
+				}},
+			}, nil
+		case "completionItem/resolve":
+			return map[string]any{
+				"label":  "Buffer",
+				"detail": "bytes.Buffer",
+				"additionalTextEdits": []map[string]any{{
+					"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+					"newText": "import \"bytes\"\n",
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "Buffer"
+	})
+
+	// Accept completion with no subsequent keystrokes; wait for deferred import.
+	a.acceptCompletion()
+	wantDone := "package main\nimport \"bytes\"\n\nBuffer"
+	drainCompletionUpdate(t, a, func() bool {
+		return d.Buffer.String() == wantDone
+	})
+
+	// Single edit.undo must revert BOTH import and Buffer back to orig.
+	a.execute("edit.undo")
+	if got := d.Buffer.String(); got != orig {
+		t.Fatalf("after single edit.undo = %q, want %q", got, orig)
+	}
+	if a.view().Head() != len(orig) {
+		t.Fatalf("cursor after undo = %d, want %d", a.view().Head(), len(orig))
+	}
+
+	// Single edit.redo must restore BOTH Buffer and import.
+	a.execute("edit.redo")
+	if got := d.Buffer.String(); got != wantDone {
+		t.Fatalf("after single edit.redo = %q, want %q", got, wantDone)
+	}
+	if a.view().Head() != len(wantDone) {
+		t.Fatalf("cursor after redo = %d, want %d", a.view().Head(), len(wantDone))
+	}
+}
+
+func TestDeferredCompletionImportReissuesInvalidatedMemberRequest(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "package main\n\nBuf")
+	a.view().Set(d.Buffer.Len(), false)
+
+	resolveHit := make(chan struct{}, 1)
+	resolveGate := make(chan struct{})
+	resolveClosed := false
+	closeResolve := func() {
+		if !resolveClosed {
+			resolveClosed = true
+			close(resolveGate)
+		}
+	}
+	defer closeResolve()
+	memberReq1Hit := make(chan struct{}, 1)
+	memberReq1Gate := make(chan struct{})
+	member1Closed := false
+	closeMember1 := func() {
+		if !member1Closed {
+			member1Closed = true
+			close(memberReq1Gate)
+		}
+	}
+	defer closeMember1()
+
+	var compCalls atomic.Int32
+	var memberReq2Line atomic.Int32
+	memberReq2Line.Store(-1)
+
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{
+			"triggerCharacters": []string{"."},
+			"resolveProvider":   true,
+		},
+	}, func(method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "textDocument/completion":
+			var p struct {
+				Position lsp.Position `json:"position"`
+			}
+			_ = json.Unmarshal(params, &p)
+			n := compCalls.Add(1)
+			switch n {
+			case 1:
+				return map[string]any{
+					"isIncomplete": false,
+					"items": []map[string]any{{
+						"label":  "Buffer",
+						"kind":   22,
+						"detail": "bytes.Buffer",
+					}},
+				}, nil
+			case 2:
+				// First member completion request (at line 2 before import arrives) blocks.
+				select {
+				case memberReq1Hit <- struct{}{}:
+				default:
+				}
+				<-memberReq1Gate
+				return lsp.CompletionList{
+					Items: []lsp.Completion{{Label: "StaleMemberBeforeImport", Kind: 2}},
+				}, nil
+			default:
+				// Re-issued member completion request must carry the shifted line (3).
+				memberReq2Line.Store(int32(p.Position.Line))
+				return lsp.CompletionList{
+					Items: []lsp.Completion{{Label: "WriteString", Kind: 2}},
+				}, nil
+			}
+		case "completionItem/resolve":
+			select {
+			case resolveHit <- struct{}{}:
+			default:
+			}
+			<-resolveGate
+			return map[string]any{
+				"label":  "Buffer",
+				"detail": "bytes.Buffer",
+				"additionalTextEdits": []map[string]any{{
+					"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+					"newText": "import \"bytes\"\n",
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	// 1. Trigger and accept "Buffer" (primary commits synchronously; resolve is held).
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "Buffer"
+	})
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	select {
+	case <-resolveHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred resolve")
+	}
+
+	// 2. Immediately type '.' and dispatch the scheduled member completion request.
+	a.key(tcell.NewEventKey(tcell.KeyRune, ".", tcell.ModNone))
+	if a.completionDue.IsZero() {
+		t.Fatal("expected '.' after Buffer to schedule member completion")
+	}
+	a.runScheduledCompletion()
+	select {
+	case <-memberReq1Hit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight member completion request #1")
+	}
+
+	// 3. While member request #1 is in flight, let the earlier resolve insert the top import.
+	//    Request #1 is invalidated and must automatically be re-issued at the updated line.
+	closeResolve()
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "WriteString"
+	})
+	closeMember1()
+
+	if gotLine := memberReq2Line.Load(); gotLine != 3 {
+		t.Fatalf("re-issued member completion request line = %d, want 3 (shifted after top import)", gotLine)
+	}
+	wantBuf := "package main\nimport \"bytes\"\n\nBuffer."
+	if got := d.Buffer.String(); got != wantBuf {
+		t.Fatalf("buffer = %q, want %q", got, wantBuf)
+	}
+}

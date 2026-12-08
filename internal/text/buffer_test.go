@@ -569,3 +569,82 @@ func applyEditsToString(s string, edits []Edit) string {
 	sb.WriteString(s[at:])
 	return sb.String()
 }
+
+func TestApplyMergeIntoPreviousUndoRedo(t *testing.T) {
+	t.Run("preceding_insert_merges_atomically", func(t *testing.T) {
+		orig := "package main\n\nBuf"
+		b := New(orig)
+		if !b.Apply([]Edit{{Start: 14, End: 17, Text: "Buffer"}}, []Selection{{17, 17}}, []Selection{{20, 20}}) {
+			t.Fatal("primary apply failed")
+		}
+		imp := "import \"bytes\"\n"
+		if !b.ApplyMergeIntoPrevious([]Edit{{Start: 13, End: 13, Text: imp}}, []Selection{{20, 20}}, []Selection{{20 + len(imp), 20 + len(imp)}}) {
+			t.Fatal("merged apply failed")
+		}
+		wantMerged := "package main\nimport \"bytes\"\n\nBuffer"
+		if b.String() != wantMerged {
+			t.Fatalf("after merged apply = %q, want %q", b.String(), wantMerged)
+		}
+		if len(b.LastEdits) != 1 || b.LastEdits[0].Text != imp {
+			t.Fatalf("LastEdits must describe only incremental batch, got %+v", b.LastEdits)
+		}
+
+		// Single Undo must revert BOTH import and Buffer back to orig.
+		sel, ok := b.Undo()
+		if !ok || b.String() != orig || len(sel) != 1 || sel[0].Head != 17 {
+			t.Fatalf("single Undo got ok=%v text=%q sel=%+v, want text=%q head=17", ok, b.String(), sel, orig)
+		}
+		if b.CanUndo() {
+			t.Fatal("expected single merged undo step, but more undo history remains")
+		}
+
+		// Single Redo must restore BOTH Buffer and import.
+		sel, ok = b.Redo()
+		if !ok || b.String() != wantMerged || len(sel) != 1 || sel[0].Head != 20+len(imp) {
+			t.Fatalf("single Redo got ok=%v text=%q sel=%+v, want text=%q head=%d", ok, b.String(), sel, wantMerged, 20+len(imp))
+		}
+	})
+
+	t.Run("trailing_edit_and_before_edit_merge_atomically", func(t *testing.T) {
+		orig := "package main\n\nobj.a // tail"
+		b := New(orig)
+		if !b.Apply([]Edit{{Start: 18, End: 19, Text: "alpha"}}, []Selection{{19, 19}}, []Selection{{23, 23}}) {
+			t.Fatal("primary apply failed")
+		}
+		if !b.ApplyMergeIntoPrevious([]Edit{
+			{Start: 13, End: 13, Text: "import \"a\"\n"},
+			{Start: 24, End: 31, Text: "// ok"},
+		}, []Selection{{23, 23}}, []Selection{{34, 34}}) {
+			t.Fatal("merged apply failed")
+		}
+		want := "package main\nimport \"a\"\n\nobj.alpha // ok"
+		if b.String() != want {
+			t.Fatalf("merged text = %q, want %q", b.String(), want)
+		}
+		if _, ok := b.Undo(); !ok || b.String() != orig {
+			t.Fatalf("Undo = %q, want %q", b.String(), orig)
+		}
+		if _, ok := b.Redo(); !ok || b.String() != want {
+			t.Fatalf("Redo = %q, want %q", b.String(), want)
+		}
+	})
+
+	t.Run("overlapping_edit_falls_back_to_separate_transaction", func(t *testing.T) {
+		b := New("hello")
+		if !b.Apply([]Edit{{Start: 0, End: 5, Text: "world"}}, []Selection{{5, 5}}, []Selection{{5, 5}}) {
+			t.Fatal("primary apply failed")
+		}
+		if !b.ApplyMergeIntoPrevious([]Edit{{Start: 2, End: 4, Text: "XX"}}, []Selection{{5, 5}}, []Selection{{5, 5}}) {
+			t.Fatal("overlapping fallback apply failed")
+		}
+		if b.String() != "woXXd" {
+			t.Fatalf("got %q, want woXXd", b.String())
+		}
+		if _, ok := b.Undo(); !ok || b.String() != "world" {
+			t.Fatalf("first Undo should revert only overlapping edit, got %q", b.String())
+		}
+		if _, ok := b.Undo(); !ok || b.String() != "hello" {
+			t.Fatalf("second Undo should revert primary edit, got %q", b.String())
+		}
+	})
+}
