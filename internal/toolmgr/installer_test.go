@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -556,6 +557,295 @@ done
 	}
 	if len(releases) != 1 || releases[0].Name() != v1Meta.ReleaseID {
 		t.Fatalf("expected failed v2 release cleaned up, remaining releases: %v", releases)
+	}
+}
+
+func TestInstallCanceledDuringVerifyDoesNotActivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell stub test")
+	}
+	tmp := t.TempDir()
+	fakeRuntime := filepath.Join(tmp, "fake-npm")
+	if err := os.MkdirAll(fakeRuntime, 0755); err != nil {
+		t.Fatal(err)
+	}
+	npmStub := filepath.Join(fakeRuntime, "npm")
+	script := `#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    shift
+    prefix="$1"
+  fi
+  shift
+done
+/bin/mkdir -p "$prefix/node_modules/.bin"
+for b in tool-a tool-b; do
+  /bin/cat <<'EOF' > "$prefix/node_modules/.bin/$b"
+#!/bin/sh
+echo "stub"
+EOF
+  /bin/chmod +x "$prefix/node_modules/.bin/$b"
+done
+`
+	if err := os.WriteFile(npmStub, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsDir := filepath.Join(tmp, "tools")
+	recipe := Recipe{
+		ID:       "cancel-verify-tool",
+		Name:     "Cancel Verify Tool",
+		Category: "tool",
+		Binaries: []string{"tool-a", "tool-b"},
+		Strategies: []Strategy{{
+			Kind:     StrategyNPMPrefix,
+			Packages: []string{"cancel-verify-pkg"},
+		}},
+	}
+	t.Setenv("PATH", t.TempDir())
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		ExtraPaths:         []string{fakeRuntime},
+		DisableSystemProbe: true,
+	})
+	mgr := NewManager(toolsDir, resolver, []Recipe{recipe}, false)
+
+	// 1. Cancel inside the "verify" progress callback before activation.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := mgr.Install(ctx, "cancel-verify-tool", func(ev ProgressEvent) {
+		if ev.Stage == "verify" {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when canceled in verify stage, got %v", err)
+	}
+	installed, err := mgr.ListInstalled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := installed["cancel-verify-tool"]; ok {
+		t.Fatalf("canceled tool must not appear in ListInstalled, got %+v", installed)
+	}
+	for _, b := range recipe.Binaries {
+		if _, err := os.Lstat(filepath.Join(toolsDir, "bin", b)); !os.IsNotExist(err) {
+			t.Fatalf("expected no symlink for %s after verify-stage cancel, got err=%v", b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(toolsDir, "packages", "cancel-verify-tool")); !os.IsNotExist(err) {
+		t.Fatalf("expected staged package dir cleaned up after cancel, got err=%v", err)
+	}
+
+	// 2. Cancel mid-activation (after first symlink is switched, before second) must roll back cleanly.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	linkedCount := 0
+	mgr.linkBinaryFn = func(target, linkPath string) error {
+		linkedCount++
+		if err := atomicSymlink(target, linkPath); err != nil {
+			return err
+		}
+		if linkedCount == 1 {
+			cancel2()
+		}
+		return nil
+	}
+	_, err = mgr.Install(ctx2, "cancel-verify-tool", nil)
+	mgr.linkBinaryFn = nil
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during multi-binary activation, got %v", err)
+	}
+	for _, b := range recipe.Binaries {
+		if _, err := os.Lstat(filepath.Join(toolsDir, "bin", b)); !os.IsNotExist(err) {
+			t.Fatalf("expected symlink %s rolled back after mid-activation cancel, got err=%v", b, err)
+		}
+	}
+	installed, _ = mgr.ListInstalled()
+	if _, ok := installed["cancel-verify-tool"]; ok {
+		t.Fatalf("mid-activation canceled tool must not appear in ListInstalled")
+	}
+}
+
+func TestInstallPreservesRegularFilesUnmanagedSymlinksAndOtherRecipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink test")
+	}
+	tmp := t.TempDir()
+	fakeRuntime := filepath.Join(tmp, "fake-npm")
+	if err := os.MkdirAll(fakeRuntime, 0755); err != nil {
+		t.Fatal(err)
+	}
+	npmStub := filepath.Join(fakeRuntime, "npm")
+	script := `#!/bin/sh
+prefix=""
+pkg=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    shift
+    prefix="$1"
+  else
+    pkg="$1"
+  fi
+  shift
+done
+/bin/mkdir -p "$prefix/node_modules/.bin"
+for b in tool-a tool-b shared-bin; do
+  /bin/cat <<EOF > "$prefix/node_modules/.bin/$b"
+#!/bin/sh
+echo "$pkg:$b"
+EOF
+  /bin/chmod +x "$prefix/node_modules/.bin/$b"
+done
+`
+	if err := os.WriteFile(npmStub, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsDir := filepath.Join(tmp, "tools")
+	binDir := filepath.Join(toolsDir, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	recipes := []Recipe{
+		{
+			ID:         "multi-a",
+			Name:       "Multi A",
+			Category:   "tool",
+			Binaries:   []string{"tool-a", "tool-b"},
+			Strategies: []Strategy{{Kind: StrategyNPMPrefix, Packages: []string{"pkg-multi-a"}}},
+		},
+		{
+			ID:         "recipe-a",
+			Name:       "Recipe A",
+			Category:   "tool",
+			Binaries:   []string{"shared-bin"},
+			Strategies: []Strategy{{Kind: StrategyNPMPrefix, Packages: []string{"pkg-recipe-a"}}},
+		},
+		{
+			ID:         "recipe-b",
+			Name:       "Recipe B",
+			Category:   "tool",
+			Binaries:   []string{"shared-bin"},
+			Strategies: []Strategy{{Kind: StrategyNPMPrefix, Packages: []string{"pkg-recipe-b"}}},
+		},
+	}
+	t.Setenv("PATH", t.TempDir())
+	resolver := toolpath.NewResolver(toolpath.ResolverConfig{
+		ManagedBinDir:      binDir,
+		ExtraPaths:         []string{fakeRuntime},
+		DisableSystemProbe: true,
+	})
+	mgr := NewManager(toolsDir, resolver, recipes, false)
+
+	// 1. Pre-existing regular file in bin/tool-a must never be overwritten or deleted.
+	regFile := filepath.Join(binDir, "tool-a")
+	const sentinel = "#!/bin/sh\necho user-regular-file\n"
+	if err := os.WriteFile(regFile, []byte(sentinel), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Install(context.Background(), "multi-a", nil); err == nil || !strings.Contains(err.Error(), "non-symlink") {
+		t.Fatalf("expected non-symlink conflict error, got %v", err)
+	}
+	st, err := os.Lstat(regFile)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected regular file preserved at %s, stat=%v err=%v", regFile, st, err)
+	}
+	if got, _ := os.ReadFile(regFile); string(got) != sentinel {
+		t.Fatalf("regular file contents modified: got %q", string(got))
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "tool-b")); !os.IsNotExist(err) {
+		t.Fatalf("expected tool-b untouched when preflight fails on tool-a, got err=%v", err)
+	}
+
+	// 2. Pre-existing unmanaged symlink in bin/tool-a must never be overwritten or deleted.
+	if err := os.Remove(regFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/local/bin/user-custom-tool", regFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Install(context.Background(), "multi-a", nil); err == nil || !strings.Contains(err.Error(), "unmanaged symlink") {
+		t.Fatalf("expected unmanaged symlink conflict error, got %v", err)
+	}
+	if target, err := os.Readlink(regFile); err != nil || target != "/usr/local/bin/user-custom-tool" {
+		t.Fatalf("expected unmanaged symlink preserved, got target=%q err=%v", target, err)
+	}
+	_ = os.Remove(regFile)
+
+	// 3. Cross-recipe binary collision: recipe-a installs shared-bin, recipe-b must be rejected
+	// without disturbing recipe-a's symlink or installed state.
+	if _, err := mgr.Install(context.Background(), "recipe-a", nil); err != nil {
+		t.Fatalf("recipe-a install failed: %v", err)
+	}
+	if _, err := mgr.Install(context.Background(), "recipe-b", nil); err == nil || !strings.Contains(err.Error(), `managed by recipe "recipe-a"`) {
+		t.Fatalf("expected conflict citing recipe-a, got %v", err)
+	}
+	out, err := exec.Command(filepath.Join(binDir, "shared-bin")).Output()
+	if err != nil || strings.TrimSpace(string(out)) != "pkg-recipe-a:shared-bin" {
+		t.Fatalf("recipe-a binary damaged after recipe-b conflict: out=%q err=%v", string(out), err)
+	}
+	installed, err := mgr.ListInstalled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := installed["recipe-a"]; !ok {
+		t.Fatal("expected recipe-a to remain installed")
+	}
+	if _, ok := installed["recipe-b"]; ok {
+		t.Fatal("conflicting recipe-b must not be installed")
+	}
+
+	// 4. Mid-activation link failure and meta.json write failure both roll back v2 to v1 cleanly.
+	v1Meta, err := mgr.Install(context.Background(), "multi-a", nil)
+	if err != nil {
+		t.Fatalf("multi-a v1 install failed: %v", err)
+	}
+	origLinkA, err := os.Readlink(filepath.Join(binDir, "tool-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLinkB, err := os.Readlink(filepath.Join(binDir, "tool-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	linkCalls := 0
+	mgr.linkBinaryFn = func(target, linkPath string) error {
+		linkCalls++
+		if linkCalls == 2 {
+			return errors.New("injected second link failure")
+		}
+		return atomicSymlink(target, linkPath)
+	}
+	if _, err := mgr.Install(context.Background(), "multi-a", nil); err == nil || !strings.Contains(err.Error(), "injected second link failure") {
+		t.Fatalf("expected injected link failure, got %v", err)
+	}
+	mgr.linkBinaryFn = nil
+	if got, _ := os.Readlink(filepath.Join(binDir, "tool-a")); got != origLinkA {
+		t.Fatalf("expected tool-a rolled back to %q, got %q", origLinkA, got)
+	}
+	if got, _ := os.Readlink(filepath.Join(binDir, "tool-b")); got != origLinkB {
+		t.Fatalf("expected tool-b unchanged at %q, got %q", origLinkB, got)
+	}
+
+	mgr.writeMetaFn = func(string, []byte, os.FileMode) error {
+		return errors.New("injected meta commit failure")
+	}
+	if _, err := mgr.Install(context.Background(), "multi-a", nil); err == nil || !strings.Contains(err.Error(), "injected meta commit failure") {
+		t.Fatalf("expected injected meta failure, got %v", err)
+	}
+	mgr.writeMetaFn = nil
+	if got, _ := os.Readlink(filepath.Join(binDir, "tool-a")); got != origLinkA {
+		t.Fatalf("expected tool-a rolled back after meta failure to %q, got %q", origLinkA, got)
+	}
+	if got, _ := os.Readlink(filepath.Join(binDir, "tool-b")); got != origLinkB {
+		t.Fatalf("expected tool-b rolled back after meta failure to %q, got %q", origLinkB, got)
+	}
+	installed, _ = mgr.ListInstalled()
+	if installed["multi-a"].ReleaseID != v1Meta.ReleaseID {
+		t.Fatalf("expected ListInstalled still on v1 %s, got %+v", v1Meta.ReleaseID, installed["multi-a"])
 	}
 }
 

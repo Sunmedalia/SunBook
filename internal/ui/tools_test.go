@@ -11,6 +11,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
+	"sunbook/internal/workspace"
 )
 
 func TestMissingLSPNotificationAndHotReloadExtraPathsRetry(t *testing.T) {
@@ -219,5 +220,70 @@ func TestDaemonAttachToolEnvUpdatesResolver(t *testing.T) {
 	})
 	if err != nil || res.Path != binPath || res.Source != toolpath.SourceEnvPATH {
 		t.Fatalf("expected attached client PATH to resolve pyright-langserver, got res=%+v err=%v", res, err)
+	}
+}
+
+type fakeRemoteTargetBackend struct {
+	*workspace.LocalBackend
+	target workspace.Target
+}
+
+func (b *fakeRemoteTargetBackend) Target() workspace.Target { return b.target }
+
+func TestRemoteToggleServerDisabledPersistsExplicitFalseAcrossReload(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"servers":{"python":{"disabled":true}}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cfg = loaded
+	a.readOnly = true // prevent spawning a real pyright subprocess during unit test
+	a.ws = &fakeRemoteTargetBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			Host:        "devbox",
+			DisplayHost: "devbox",
+		},
+	}
+
+	if !a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected python to start disabled on devbox via global config")
+	}
+
+	// Re-enable python on devbox only; global python must stay disabled.
+	a.toggleServerDisabled("python", false)
+	if a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected python enabled on devbox after toggleServerDisabled(false)")
+	}
+	if !a.cfg.Servers["python"].Disabled {
+		t.Fatal("expected global servers.python.disabled to remain true")
+	}
+
+	// Reload from disk and verify explicit false persisted.
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected devbox python re-enable to persist across config.Load")
+	}
+	a.reloadConfigFromDisk(true, false)
+	if a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected devbox python to remain enabled after reloadConfigFromDisk")
+	}
+
+	// Toggle back to disabled on devbox.
+	a.toggleServerDisabled("python", true)
+	reloaded2, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded2.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected devbox python disabled after toggling back to true")
 	}
 }

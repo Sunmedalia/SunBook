@@ -45,43 +45,51 @@ func (r *Resolver) cachedProbedDirs() []ProbedDir {
 }
 
 // ProbedDirs returns cached Tier 6 directories, running the probe at most once
-// (coalescing concurrent callers) until Refresh() is called.
+// (coalescing concurrent callers) until Refresh() is called. If Refresh() or
+// Configure() invalidates the probe while it is in-flight, stale results are
+// discarded and re-evaluated against the latest configuration.
 func (r *Resolver) ProbedDirs() []ProbedDir {
-	cfg, clientEnv := r.snapshot()
-	if cfg.DisableSystemProbe {
-		return nil
-	}
-
-	r.probeMu.Lock()
-	if r.probed {
-		out := append([]ProbedDir(nil), r.probedDirs...)
-		r.probeMu.Unlock()
-		return out
-	}
-	if r.probeRunning && r.probeDone != nil {
-		done := r.probeDone
-		r.probeMu.Unlock()
-		<-done
+	for {
 		r.probeMu.Lock()
-		out := append([]ProbedDir(nil), r.probedDirs...)
+		cfg, clientEnv := r.snapshot()
+		if cfg.DisableSystemProbe {
+			r.probeMu.Unlock()
+			return nil
+		}
+		if r.probed {
+			out := append([]ProbedDir(nil), r.probedDirs...)
+			r.probeMu.Unlock()
+			return out
+		}
+		if r.probeRunning && r.probeDone != nil {
+			done := r.probeDone
+			r.probeMu.Unlock()
+			<-done
+			continue
+		}
+		gen := r.probeGen
+		done := make(chan struct{})
+		r.probeRunning = true
+		r.probeDone = done
 		r.probeMu.Unlock()
-		return out
+
+		dirs := r.runProbe(cfg, clientEnv)
+
+		r.probeMu.Lock()
+		if r.probeGen == gen {
+			r.probedDirs = dirs
+			r.probed = true
+			r.probeRunning = false
+			r.probeDone = nil
+			close(done)
+			out := append([]ProbedDir(nil), r.probedDirs...)
+			r.probeMu.Unlock()
+			return out
+		}
+		// Refresh/Configure bumped probeGen while this probe was running (and
+		// already closed done); discard stale results and re-evaluate.
+		r.probeMu.Unlock()
 	}
-	done := make(chan struct{})
-	r.probeRunning = true
-	r.probeDone = done
-	r.probeMu.Unlock()
-
-	dirs := r.runProbe(cfg, clientEnv)
-
-	r.probeMu.Lock()
-	r.probedDirs = dirs
-	r.probed = true
-	r.probeRunning = false
-	close(done)
-	out := append([]ProbedDir(nil), r.probedDirs...)
-	r.probeMu.Unlock()
-	return out
 }
 
 func (r *Resolver) runProbe(cfg ResolverConfig, clientEnv map[string]string) []ProbedDir {

@@ -2,11 +2,13 @@ package toolpath
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDiscoverNVMNodeBinsRespectsDefaultAliasAndSemver(t *testing.T) {
@@ -99,5 +101,69 @@ func TestLazyProbeCachesAndRefreshes(t *testing.T) {
 	_ = r.ProbedDirs()
 	if calls.Load() != 2 {
 		t.Fatalf("expected probe to re-run after Refresh (2 calls), got %d", calls.Load())
+	}
+}
+
+func TestStaleInFlightProbeDiscardedAfterConfigure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable test")
+	}
+	staleDir := t.TempDir()
+	makeExec(t, staleDir, "stale-login-tool")
+	t.Setenv("PATH", t.TempDir())
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	r := NewResolver(ResolverConfig{
+		ShellProbeMode: ShellProbeLogin,
+		ShellProbeFunc: func(_ context.Context, _ string) []ProbedDir {
+			close(started)
+			<-release
+			return []ProbedDir{{Dir: staleDir, Label: "login-shell"}}
+		},
+		WellKnownProbeFunc: func(string, map[string]string, bool) []ProbedDir { return nil },
+	})
+
+	// Launch an in-flight Tier 6 probe under ShellProbeLogin.
+	probeDone := make(chan []ProbedDir, 1)
+	go func() {
+		probeDone <- r.ProbedDirs()
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight probe to start")
+	}
+
+	// Reconfigure to ShellProbeOff while the old login-shell probe is still running.
+	r.Configure(ResolverConfig{
+		ShellProbeMode:     ShellProbeOff,
+		WellKnownProbeFunc: func(string, map[string]string, bool) []ProbedDir { return nil },
+	})
+
+	// Immediately calling ProbedDirs() should NOT block on the stale probe or return staleDir.
+	freshDirs := r.ProbedDirs()
+	if len(freshDirs) != 0 {
+		t.Fatalf("expected empty probed dirs under ShellProbeOff, got %+v", freshDirs)
+	}
+
+	// Unblock the old in-flight probe; its stale result must be discarded.
+	close(release)
+	select {
+	case got := <-probeDone:
+		if len(got) != 0 {
+			t.Fatalf("expected discarded stale probe result, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for old probe goroutine to finish")
+	}
+
+	// Subsequent ProbedDirs() and Resolve() must never see staleDir.
+	if after := r.ProbedDirs(); len(after) != 0 {
+		t.Fatalf("stale probe overwrote cache after Configure(ShellProbeOff): %+v", after)
+	}
+	if _, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: "stale-login-tool"}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for stale-login-tool after ShellProbeOff, got %v", err)
 	}
 }

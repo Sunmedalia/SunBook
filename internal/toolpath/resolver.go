@@ -159,6 +159,7 @@ type Resolver struct {
 	clientEnv map[string]string
 
 	probeMu      sync.Mutex
+	probeGen     uint64
 	probed       bool
 	probedDirs   []ProbedDir
 	probeRunning bool
@@ -262,11 +263,18 @@ func (r *Resolver) ClientEnv() map[string]string {
 }
 
 // Refresh clears the cached Tier 6 probe so the next miss re-scans shell and
-// well-known toolchain locations.
+// well-known toolchain locations. Any in-flight probe from an earlier
+// generation is invalidated and its result will be discarded on completion.
 func (r *Resolver) Refresh() {
 	r.probeMu.Lock()
+	r.probeGen++
 	r.probed = false
 	r.probedDirs = nil
+	r.probeRunning = false
+	if r.probeDone != nil {
+		close(r.probeDone)
+		r.probeDone = nil
+	}
 	r.probeMu.Unlock()
 }
 

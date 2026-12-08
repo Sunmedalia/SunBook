@@ -21,6 +21,15 @@ func (a *App) configureWorkspaceTools() {
 	ws.ConfigureTools(a.cfg.ToolResolverConfig(authority, a.toolProbeDisabled), a.cfg.ToolsDir())
 }
 
+func (a *App) localToolResolver() *toolpath.Resolver {
+	if !a.isRemote() {
+		if r := a.workspace().ToolResolver(); r != nil {
+			return r
+		}
+	}
+	return toolpath.NewResolver(a.cfg.ToolResolverConfig("", a.toolProbeDisabled))
+}
+
 func (a *App) setToolProbeDisabled(disabled bool) {
 	a.toolProbeDisabled = disabled
 	a.configureWorkspaceTools()
@@ -107,6 +116,7 @@ func (a *App) openToolsManager() {
 	root := a.root
 	execOpts := a.currentToolExecOptions()
 	pluginEntries := a.activePluginLanguageServers()
+	localResolver := a.localToolResolver()
 	wsGen := a.workspaceGen
 
 	go func() {
@@ -239,16 +249,36 @@ func (a *App) openToolsManager() {
 				AllowProjectLocal: spec.projectLocal,
 				MatchingRecipes:   recipesFor("", spec.cmd),
 			}
-			row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
-				ToolID:            spec.id,
-				Primary:           toolpath.Candidate{Command: spec.cmd},
-				WorkspaceRoot:     root,
-				Trusted:           execOpts.Trusted,
-				AllowProjectLocal: spec.projectLocal,
-				PythonPath:        execOpts.PythonPath,
-				ExtraPaths:        execOpts.ExtraPaths,
-				ToolOverrides:     execOpts.ToolOverrides,
-			})
+			if spec.id == "ssh" && isRemote {
+				res, err := localResolver.Resolve(toolpath.ResolveRequest{
+					ToolID:            spec.id,
+					Primary:           toolpath.Candidate{Command: spec.cmd},
+					AllowProjectLocal: false,
+					ExtraPaths:        cfgSnapshot.ExtraPaths,
+					ToolOverrides:     cfgSnapshot.Tools,
+				})
+				if err == nil {
+					row.Resolution = &res
+				} else {
+					var nf *toolpath.NotFoundError
+					if errors.As(err, &nf) {
+						row.NotFound = nf
+					} else {
+						row.LookupErr = err
+					}
+				}
+			} else {
+				row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
+					ToolID:            spec.id,
+					Primary:           toolpath.Candidate{Command: spec.cmd},
+					WorkspaceRoot:     root,
+					Trusted:           execOpts.Trusted,
+					AllowProjectLocal: spec.projectLocal,
+					PythonPath:        execOpts.PythonPath,
+					ExtraPaths:        execOpts.ExtraPaths,
+					ToolOverrides:     execOpts.ToolOverrides,
+				})
+			}
 			rows = append(rows, row)
 		}
 
@@ -443,7 +473,7 @@ func (a *App) openToolActionMenu(row managedToolRow) {
 		})
 	} else if row.Kind == "cli-tool" && row.ToolID != "" {
 		scope := "local config.json"
-		if isRemote {
+		if isRemote && row.ToolID != "ssh" {
 			scope = "SSH host " + authority
 		}
 		items = append(items, item{
@@ -637,13 +667,13 @@ func (a *App) promptCustomServerCommand(serverKey, current string) {
 			}
 			hc := a.cfg.SSH.Hosts[authority]
 			if hc.Servers == nil {
-				hc.Servers = map[string]config.Server{}
+				hc.Servers = map[string]config.ServerOverride{}
 			}
-			srv := a.cfg.EffectiveServerForHost(authority, serverKey)
-			srv.Command = val
-			srv.Disabled = false
-			srv.Fallbacks = nil
-			hc.Servers[serverKey] = srv
+			ov := hc.Servers[serverKey]
+			ov.Command = val
+			ov.Disabled = config.BoolPtr(false)
+			ov.Fallbacks = nil
+			hc.Servers[serverKey] = ov
 			a.cfg.SSH.Hosts[authority] = hc
 			if a.cfg.FilePath != "" {
 				if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
@@ -691,11 +721,11 @@ func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
 		}
 		hc := a.cfg.SSH.Hosts[authority]
 		if hc.Servers == nil {
-			hc.Servers = map[string]config.Server{}
+			hc.Servers = map[string]config.ServerOverride{}
 		}
-		srv := a.cfg.EffectiveServerForHost(authority, serverKey)
-		srv.Disabled = disabled
-		hc.Servers[serverKey] = srv
+		ov := hc.Servers[serverKey]
+		ov.Disabled = config.BoolPtr(disabled)
+		hc.Servers[serverKey] = ov
 		a.cfg.SSH.Hosts[authority] = hc
 		if a.cfg.FilePath != "" {
 			if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
@@ -740,7 +770,7 @@ func (a *App) promptCustomToolPath(toolID, current string) {
 	a.prompt("Custom Path for "+toolID+" (supports ~/path)", current, func(val string) {
 		val = strings.TrimSpace(val)
 		authority := a.workspace().Target().Authority()
-		if a.isRemote() && authority != "" {
+		if a.isRemote() && authority != "" && toolID != "ssh" {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}

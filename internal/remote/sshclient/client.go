@@ -18,6 +18,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/remote/askpass"
 	"sunbook/internal/remote/sshcfg"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -25,6 +26,7 @@ import (
 type ConnectOptions struct {
 	Target         sshcfg.Target
 	Config         config.Config
+	ToolResolver   *toolpath.Resolver
 	Version        string // e.g. "0.5.7"
 	RawBuildID     string // e.g. "release" or "dev-a1b2c3d4"
 	ServerBuildID  string // e.g. "0.5.7" or "0.5.7-dev-a1b2c3d4"
@@ -89,14 +91,43 @@ func (l *LogBuffer) String() string {
 }
 
 type sshRunner struct {
-	opts        ConnectOptions
-	logs        *LogBuffer
-	controlDir  string
-	controlSock string
+	opts            ConnectOptions
+	logs            *LogBuffer
+	controlDir      string
+	controlSock     string
+	resolvedBin     string
+	resolvedEnvPATH string
+	clientEnv       map[string]string
+	resolveErr      error
 }
 
 func newSSHRunner(opts ConnectOptions, logs *LogBuffer) *sshRunner {
 	r := &sshRunner{opts: opts, logs: logs}
+	resolver := opts.ToolResolver
+	if resolver == nil {
+		resolver = toolpath.NewResolver(opts.Config.ToolResolverConfig("", false))
+	}
+	baseBin := strings.TrimSpace(opts.Config.SSH.Binary)
+	if baseBin == "" {
+		baseBin = "ssh"
+	}
+	res, err := resolver.Resolve(toolpath.ResolveRequest{
+		ToolID:            "ssh",
+		Primary:           toolpath.Candidate{Command: baseBin},
+		AllowProjectLocal: false,
+		ExtraPaths:        opts.Config.ExtraPaths,
+		ToolOverrides:     opts.Config.Tools,
+	})
+	if err == nil {
+		r.resolvedBin = res.Path
+		r.resolvedEnvPATH = res.EnvPATH
+		r.clientEnv = resolver.ClientEnv()
+		if logs != nil {
+			logs.Add(fmt.Sprintf("Using ssh binary: %s %s", res.Path, res.Tag()))
+		}
+	} else {
+		r.resolveErr = err
+	}
 	if opts.Config.EffectiveSSHControlMaster() {
 		dir := filepath.Join(os.TempDir(), fmt.Sprintf("sb-ctl-%d", os.Getuid()))
 		if err := os.MkdirAll(dir, 0700); err == nil {
@@ -112,10 +143,33 @@ func newSSHRunner(opts ConnectOptions, logs *LogBuffer) *sshRunner {
 }
 
 func (r *sshRunner) binary() string {
+	if r.resolvedBin != "" {
+		return r.resolvedBin
+	}
+	if b := strings.TrimSpace(r.opts.Config.Tools["ssh"]); b != "" {
+		return b
+	}
 	if b := strings.TrimSpace(r.opts.Config.SSH.Binary); b != "" {
 		return b
 	}
 	return "ssh"
+}
+
+func (r *sshRunner) commandEnv(broker *askpass.Broker) []string {
+	var overrides map[string]string
+	if broker != nil {
+		envList := broker.Env()
+		overrides = make(map[string]string, len(envList))
+		for _, item := range envList {
+			if k, v, ok := strings.Cut(item, "="); ok && k != "" {
+				overrides[k] = v
+			}
+		}
+	}
+	if r.resolvedEnvPATH == "" && len(r.clientEnv) == 0 && len(overrides) == 0 {
+		return nil
+	}
+	return toolpath.ApplyEnv(os.Environ(), r.resolvedEnvPATH, r.clientEnv, overrides)
 }
 
 func (r *sshRunner) baseArgs(useControl bool) []string {
@@ -162,6 +216,9 @@ func (r *sshRunner) runRemoteShell(ctx context.Context, script string, stdin io.
 }
 
 func (r *sshRunner) execSSH(ctx context.Context, args []string, script string, stdin io.Reader, broker *askpass.Broker) (string, string, error) {
+	if r.resolveErr != nil {
+		return "", "", r.resolveErr
+	}
 	cmd := exec.CommandContext(ctx, r.binary(), args...)
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -171,8 +228,10 @@ func (r *sshRunner) execSSH(ctx context.Context, args []string, script string, s
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
+	if env := r.commandEnv(broker); env != nil {
+		cmd.Env = env
+	}
 	if broker != nil {
-		cmd.Env = append(os.Environ(), broker.Env()...)
 		detachControllingTTY(cmd)
 	}
 	err := cmd.Run()
@@ -206,6 +265,9 @@ func (t *sshTunnel) Close() error {
 }
 
 func (r *sshRunner) openAttachTunnel(ctx context.Context, remoteBin, remoteSock string, broker *askpass.Broker) (*sshTunnel, error) {
+	if r.resolveErr != nil {
+		return nil, r.resolveErr
+	}
 	remoteCmd := buildAttachCommand(remoteBin, remoteSock)
 	args := append(r.baseArgs(true), remoteCmd)
 	cmd := exec.CommandContext(ctx, r.binary(), args...)
@@ -220,8 +282,10 @@ func (r *sshRunner) openAttachTunnel(ctx context.Context, remoteBin, remoteSock 
 	}
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
+	if env := r.commandEnv(broker); env != nil {
+		cmd.Env = env
+	}
 	if broker != nil {
-		cmd.Env = append(os.Environ(), broker.Env()...)
 		detachControllingTTY(cmd)
 	}
 	if err := cmd.Start(); err != nil {

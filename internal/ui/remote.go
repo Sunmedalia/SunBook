@@ -375,6 +375,7 @@ func (a *App) beginRemoteConnect(target sshcfg.Target, trustExplicit bool) {
 	opts := sshclient.ConnectOptions{
 		Target:         target,
 		Config:         a.cfg,
+		ToolResolver:   a.localToolResolver(),
 		Version:        currentBuildInfo.Version,
 		RawBuildID:     currentBuildInfo.RawBuildID,
 		ServerBuildID:  currentBuildInfo.ServerBuildID,
@@ -743,6 +744,7 @@ func (a *App) confirmKillRemoteServer(target sshcfg.Target) {
 			opts := sshclient.ConnectOptions{
 				Target:        target,
 				Config:        a.cfg,
+				ToolResolver:  a.localToolResolver(),
 				Version:       currentBuildInfo.Version,
 				ServerBuildID: currentBuildInfo.ServerBuildID,
 			}

@@ -482,8 +482,8 @@ func (c Config) EffectiveServerForHost(host, key string) Server {
 	if !ok {
 		return base
 	}
-	if ov.Disabled {
-		base.Disabled = true
+	if ov.Disabled != nil {
+		base.Disabled = *ov.Disabled
 	}
 	if strings.TrimSpace(ov.Command) != "" {
 		if ov.Command != base.Command && len(ov.Fallbacks) == 0 {

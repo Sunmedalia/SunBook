@@ -14,14 +14,29 @@ type SSHRecentTarget struct {
 	LastUsed string `json:"lastUsed,omitempty"`
 }
 
+// ServerOverride configures per-SSH-host overrides for a built-in LSP server.
+// Disabled is a tri-state pointer so an SSH host can inherit (nil), disable
+// (true), or explicitly re-enable (false) a globally disabled server.
+type ServerOverride struct {
+	Command               string            `json:"command,omitempty"`
+	Args                  []string          `json:"args,omitempty"`
+	Fallbacks             []ServerCommand   `json:"fallbacks,omitempty"`
+	Env                   map[string]string `json:"env,omitempty"`
+	Disabled              *bool             `json:"disabled,omitempty"`
+	Settings              map[string]any    `json:"settings,omitempty"`
+	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
+	InitTimeoutSec        int               `json:"initTimeoutSec,omitempty"`
+	CacheKey              string            `json:"cacheKey,omitempty"`
+}
+
 // SSHHostConfig holds per-host overrides keyed by SSH config alias or hostname.
 type SSHHostConfig struct {
-	Shell        string            `json:"shell,omitempty"`
-	ServerBinary string            `json:"serverBinary,omitempty"`
-	ForwardAgent bool              `json:"forwardAgent,omitempty"`
-	ExtraPaths   []string          `json:"extraPaths,omitempty"`
-	Tools        map[string]string `json:"tools,omitempty"`
-	Servers      map[string]Server `json:"servers,omitempty"`
+	Shell        string                    `json:"shell,omitempty"`
+	ServerBinary string                    `json:"serverBinary,omitempty"`
+	ForwardAgent bool                      `json:"forwardAgent,omitempty"`
+	ExtraPaths   []string                  `json:"extraPaths,omitempty"`
+	Tools        map[string]string         `json:"tools,omitempty"`
+	Servers      map[string]ServerOverride `json:"servers,omitempty"`
 }
 
 // SSHConfig configures Remote-SSH transport and remote SunBook server deployment.

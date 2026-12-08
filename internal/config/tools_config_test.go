@@ -184,3 +184,78 @@ func TestDoctorWithOptionsReportsTierAndFallback(t *testing.T) {
 		t.Fatalf("DoctorWithOptions output missing fallback/tier details:\n%s", out)
 	}
 }
+
+func TestSSHHostServerDisabledTriStateAndReload(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+		"servers": {
+			"python": {"disabled": true}
+		},
+		"ssh": {
+			"hosts": {
+				"inherit-host": {
+					"servers": {
+						"python": {"args": ["--stdio"]}
+					}
+				},
+				"enable-host": {
+					"servers": {
+						"python": {"disabled": false}
+					}
+				},
+				"disable-go": {
+					"servers": {
+						"go": {"disabled": true}
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	// Global python is disabled.
+	if !c.EffectiveServerForHost("", "python").Disabled {
+		t.Fatal("expected local/global python server to be disabled")
+	}
+	// Host omitting disabled inherits global disabled=true.
+	if !c.EffectiveServerForHost("inherit-host", "python").Disabled {
+		t.Fatal("expected inherit-host python server to inherit global disabled=true")
+	}
+	// Host setting disabled=false explicitly re-enables python while inheriting command.
+	reEnabled := c.EffectiveServerForHost("enable-host", "python")
+	if reEnabled.Disabled || reEnabled.Command != "pyright-langserver" {
+		t.Fatalf("expected enable-host python to be re-enabled with default command, got %+v", reEnabled)
+	}
+	// Host setting disabled=true disables globally enabled gopls.
+	if !c.EffectiveServerForHost("disable-go", "go").Disabled {
+		t.Fatal("expected disable-go go server to be disabled")
+	}
+
+	// Round-trip through SaveSSHConfig + Load must preserve explicit "disabled": false.
+	if err := SaveSSHConfig(p, c.SSH); err != nil {
+		t.Fatalf("SaveSSHConfig failed: %v", err)
+	}
+	savedRaw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(savedRaw), `"disabled": false`) {
+		t.Fatalf("expected saved config.json to retain explicit \"disabled\": false, got:\n%s", string(savedRaw))
+	}
+	reloaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload Load failed: %v", err)
+	}
+	if reloaded.EffectiveServerForHost("enable-host", "python").Disabled {
+		t.Fatal("expected enable-host python to remain enabled after SaveSSHConfig + Load")
+	}
+	if !reloaded.EffectiveServerForHost("inherit-host", "python").Disabled {
+		t.Fatal("expected inherit-host python to remain disabled after SaveSSHConfig + Load")
+	}
+}

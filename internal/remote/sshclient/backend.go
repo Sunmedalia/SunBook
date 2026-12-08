@@ -1296,15 +1296,26 @@ func (r *RemoteBackend) InstallManagedTool(ctx context.Context, recipeID string,
 		}()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return toolmgr.InstalledMeta{}, err
+	}
+
+	var cancelOnce sync.Once
+	sendCancel := func() {
+		cancelOnce.Do(func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = rpcOnConn(cctx, conn, protocol.MethodToolsCancel, protocol.ToolsCancelParams{InstallID: installID}, nil)
+		})
+	}
+
 	callDone := make(chan struct{})
 	cancelDone := make(chan struct{})
 	go func() {
 		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
-			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = rpcOnConn(cctx, conn, protocol.MethodToolsCancel, protocol.ToolsCancelParams{InstallID: installID}, nil)
-			cancel()
+			sendCancel()
 		case <-callDone:
 		}
 	}()
@@ -1319,6 +1330,9 @@ func (r *RemoteBackend) InstallManagedTool(ctx context.Context, recipeID string,
 	}, &res)
 	close(callDone)
 	<-cancelDone
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		sendCancel()
+	}
 	if err != nil {
 		return toolmgr.InstalledMeta{}, err
 	}

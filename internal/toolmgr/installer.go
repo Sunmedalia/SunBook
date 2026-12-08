@@ -73,6 +73,10 @@ type Manager struct {
 	GitHubAPIBase string
 	GOOS          string
 	GOARCH        string
+
+	// Optional test seams for injecting failures during activation.
+	linkBinaryFn func(target, linkPath string) error
+	writeMetaFn  func(path string, data []byte, perm os.FileMode) error
 }
 
 // NewManager constructs a Manager for toolsDir with the given resolver and recipes.
@@ -230,10 +234,17 @@ func (m *Manager) pickStrategy(r Recipe) (Strategy, toolpath.Resolution, error) 
 // declared binaries, atomically activates the package, and symlinks binaries
 // into <ToolsDir>/bin.
 func (m *Manager) Install(ctx context.Context, id string, onProgress func(ProgressEvent)) (InstalledMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	emit := func(stage, msg string) {
 		if onProgress != nil {
 			onProgress(ProgressEvent{ToolID: id, Stage: stage, Message: msg})
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
 	}
 	if strings.TrimSpace(m.ToolsDir) == "" {
 		return InstalledMeta{}, errors.New("tools directory is not configured")
@@ -251,6 +262,11 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 		return InstalledMeta{}, err
 	}
 	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
 
 	strategy, runtimeRes, err := m.pickStrategy(recipe)
 	if err != nil {
@@ -297,6 +313,10 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 	}()
 
 	emit("prepare", fmt.Sprintf("Installing %s via %s…", recipe.Name, strategy.Kind))
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
 
 	var installedVersion string
 	switch strategy.Kind {
@@ -317,10 +337,22 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 		emit("error", err.Error())
 		return InstalledMeta{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
 
 	emit("verify", "Verifying installed binaries…")
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
 	relBins := make(map[string]string, len(recipe.Binaries))
 	for _, binName := range recipe.Binaries {
+		if err := ctx.Err(); err != nil {
+			emit("error", err.Error())
+			return InstalledMeta{}, err
+		}
 		rel, findErr := locateStagedBinary(releaseDir, binName)
 		if findErr != nil {
 			emit("error", findErr.Error())
@@ -344,45 +376,119 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 		return InstalledMeta{}, err
 	}
 
-	// Transactionally switch every bin/<name> symlink before committing meta.json.
-	// If any link or metadata commit fails, restore all modified symlinks so the
-	// previous version remains completely intact.
-	type switchedLink struct {
-		path          string
+	// Serialize bin/ mutations across recipes (always acquired AFTER the per-recipe
+	// lock to maintain strict lock ordering) and preflight every target path before
+	// modifying any symlink so user files and other recipes' binaries are never
+	// overwritten or removed.
+	unlockBin, err := m.acquireBinLock(ctx)
+	if err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
+	defer unlockBin()
+
+	if err := ctx.Err(); err != nil {
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
+
+	type plannedLink struct {
+		binName       string
+		linkPath      string
+		linkTarget    string
 		hadOldSymlink bool
 		oldTarget     string
 	}
-	switched := make([]switchedLink, 0, len(recipe.Binaries))
+	planned := make([]plannedLink, 0, len(recipe.Binaries))
+	seenBins := make(map[string]bool, len(recipe.Binaries))
+	for _, binName := range recipe.Binaries {
+		if seenBins[binName] {
+			continue
+		}
+		seenBins[binName] = true
+		linkPath := filepath.Join(m.BinDir(), binName)
+		pl := plannedLink{
+			binName:    binName,
+			linkPath:   linkPath,
+			linkTarget: filepath.Join("..", "packages", recipe.ID, "releases", releaseID, relBins[binName]),
+		}
+		st, statErr := os.Lstat(linkPath)
+		if statErr == nil {
+			if st.Mode()&os.ModeSymlink == 0 {
+				err := fmt.Errorf("cannot link binary %q: %s already exists as a non-symlink file", binName, linkPath)
+				emit("error", err.Error())
+				return InstalledMeta{}, err
+			}
+			target, readErr := os.Readlink(linkPath)
+			if readErr != nil {
+				emit("error", readErr.Error())
+				return InstalledMeta{}, fmt.Errorf("read existing symlink %s: %w", linkPath, readErr)
+			}
+			owner, owned := m.managedSymlinkOwner(target)
+			if !owned {
+				err := fmt.Errorf("cannot link binary %q: %s is an unmanaged symlink (%s)", binName, linkPath, target)
+				emit("error", err.Error())
+				return InstalledMeta{}, err
+			}
+			if owner != recipe.ID {
+				err := fmt.Errorf("cannot link binary %q: %s is already managed by recipe %q", binName, linkPath, owner)
+				emit("error", err.Error())
+				return InstalledMeta{}, err
+			}
+			pl.hadOldSymlink = true
+			pl.oldTarget = target
+		} else if !os.IsNotExist(statErr) {
+			emit("error", statErr.Error())
+			return InstalledMeta{}, fmt.Errorf("inspect %s: %w", linkPath, statErr)
+		}
+		planned = append(planned, pl)
+	}
+
+	// Transactionally switch every bin/<name> symlink before committing meta.json.
+	// If any link, cancellation, or metadata commit fails, restore all modified
+	// symlinks so the previous version remains completely intact.
+	linkFn := m.linkBinaryFn
+	if linkFn == nil {
+		linkFn = atomicSymlink
+	}
+	writeMetaFn := m.writeMetaFn
+	if writeMetaFn == nil {
+		writeMetaFn = writeFileAtomic
+	}
+
+	switched := make([]plannedLink, 0, len(planned))
 	rollbackLinks := func() {
 		for i := len(switched) - 1; i >= 0; i-- {
 			sw := switched[i]
 			if sw.hadOldSymlink {
-				_ = atomicSymlink(sw.oldTarget, sw.path)
+				_ = atomicSymlink(sw.oldTarget, sw.linkPath)
 			} else {
-				_ = os.Remove(sw.path)
+				_ = os.Remove(sw.linkPath)
 			}
 		}
 	}
 
-	for _, binName := range recipe.Binaries {
-		rel := relBins[binName]
-		linkPath := filepath.Join(m.BinDir(), binName)
-		var prev switchedLink
-		prev.path = linkPath
-		if target, readErr := os.Readlink(linkPath); readErr == nil {
-			prev.hadOldSymlink = true
-			prev.oldTarget = target
-		}
-		linkTarget := filepath.Join("..", "packages", recipe.ID, "releases", releaseID, rel)
-		if err := atomicSymlink(linkTarget, linkPath); err != nil {
+	for _, pl := range planned {
+		if err := ctx.Err(); err != nil {
 			rollbackLinks()
-			emit("error", fmt.Sprintf("link binary %s: %v", binName, err))
-			return InstalledMeta{}, fmt.Errorf("link binary %s: %w", binName, err)
+			emit("error", err.Error())
+			return InstalledMeta{}, err
 		}
-		switched = append(switched, prev)
+		if err := linkFn(pl.linkTarget, pl.linkPath); err != nil {
+			rollbackLinks()
+			emit("error", fmt.Sprintf("link binary %s: %v", pl.binName, err))
+			return InstalledMeta{}, fmt.Errorf("link binary %s: %w", pl.binName, err)
+		}
+		switched = append(switched, pl)
 	}
 
-	if err := writeFileAtomic(metaPath, append(metaBytes, '\n'), 0644); err != nil {
+	if err := ctx.Err(); err != nil {
+		rollbackLinks()
+		emit("error", err.Error())
+		return InstalledMeta{}, err
+	}
+
+	if err := writeMetaFn(metaPath, append(metaBytes, '\n'), 0644); err != nil {
 		rollbackLinks()
 		emit("error", fmt.Sprintf("commit metadata: %v", err))
 		return InstalledMeta{}, fmt.Errorf("commit metadata: %w", err)
@@ -391,19 +497,16 @@ func (m *Manager) Install(ctx context.Context, id string, onProgress func(Progre
 
 	// Best-effort cleanup of stale symlinks (when a recipe's binary set shrank)
 	// and superseded release directories.
-	newBins := make(map[string]bool, len(recipe.Binaries))
-	for _, b := range recipe.Binaries {
-		newBins[b] = true
-	}
-	pkgPrefix := filepath.Join("..", "packages", recipe.ID) + string(filepath.Separator)
 	if hadPrev {
 		for _, oldBin := range prevMeta.Binaries {
-			if newBins[oldBin] {
+			if seenBins[oldBin] {
 				continue
 			}
 			p := filepath.Join(m.BinDir(), oldBin)
-			if target, readErr := os.Readlink(p); readErr == nil && (strings.HasPrefix(target, pkgPrefix) || strings.Contains(filepath.ToSlash(target), "/packages/"+recipe.ID+"/")) {
-				_ = os.Remove(p)
+			if target, readErr := os.Readlink(p); readErr == nil {
+				if owner, owned := m.managedSymlinkOwner(target); owned && owner == recipe.ID {
+					_ = os.Remove(p)
+				}
 			}
 		}
 	}
@@ -434,13 +537,20 @@ func (m *Manager) Uninstall(id string) error {
 	}
 	defer unlock()
 
+	bctx, bcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer bcancel()
+	unlockBin, err := m.acquireBinLock(bctx)
+	if err != nil {
+		return err
+	}
+	defer unlockBin()
+
 	// Remove any symlinks in bin/ pointing into packages/<id>/.
-	prefix := filepath.Join("..", "packages", id) + string(filepath.Separator)
 	if entries, err := os.ReadDir(m.BinDir()); err == nil {
 		for _, ent := range entries {
 			p := filepath.Join(m.BinDir(), ent.Name())
 			if target, err := os.Readlink(p); err == nil {
-				if strings.HasPrefix(target, prefix) || strings.Contains(filepath.ToSlash(target), "/packages/"+id+"/") {
+				if owner, owned := m.managedSymlinkOwner(target); owned && owner == id {
 					_ = os.Remove(p)
 				}
 			}
@@ -948,6 +1058,72 @@ func (m *Manager) acquireLock(id string) (func(), error) {
 		return nil, fmt.Errorf("another install/uninstall is already in progress for %s", id)
 	}
 	return nil, fmt.Errorf("could not acquire install lock for %s", id)
+}
+
+func (m *Manager) acquireBinLock(ctx context.Context) (func(), error) {
+	if err := os.MkdirAll(m.locksDir(), 0755); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(m.locksDir(), "_bin.lock")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if st, statErr := os.Stat(lockPath); statErr == nil && time.Since(st.ModTime()) > 15*time.Minute {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("timed out waiting for managed bin lock")
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// managedSymlinkOwner extracts the owning recipe ID if target points inside
+// this manager's packages/<id>/ tree. Returns ("", false) for external or
+// user-managed symlinks.
+func (m *Manager) managedSymlinkOwner(target string) (string, bool) {
+	cleaned := filepath.Clean(target)
+	slash := filepath.ToSlash(cleaned)
+	if rest, ok := strings.CutPrefix(slash, "../packages/"); ok {
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			owner := rest[:idx]
+			if recipeIDPattern.MatchString(owner) {
+				return owner, true
+			}
+		}
+	}
+	if filepath.IsAbs(cleaned) && strings.TrimSpace(m.ToolsDir) != "" {
+		if rel, err := filepath.Rel(m.packagesDir(), cleaned); err == nil {
+			relSlash := filepath.ToSlash(rel)
+			if !strings.HasPrefix(relSlash, "..") {
+				if idx := strings.IndexByte(relSlash, '/'); idx > 0 {
+					owner := relSlash[:idx]
+					if recipeIDPattern.MatchString(owner) {
+						return owner, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func venvBinDir(venvDir string) string {
