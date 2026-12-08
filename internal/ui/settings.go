@@ -47,6 +47,7 @@ func (a *App) settings() {
 			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
 			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
 			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
+			{Label: "Copy Mode Native Sheet…", Detail: a.copyModeNativeSheetLabel(), Action: a.chooseCopyModeNativeSheet},
 			{Label: "Compact UI", Detail: a.compactUILabel(), Action: a.toggleCompactUI},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},

@@ -155,6 +155,7 @@ type Config struct {
 	AutoPairs                  bool                                 `json:"autoPairs"`
 	RestoreSession             bool                                 `json:"restoreSession"`
 	MouseCapture               bool                                 `json:"mouseCapture"`
+	CopyModeNativeSheet        string                               `json:"copyModeNativeSheet,omitempty"`
 	CompactUI                  bool                                 `json:"compactUI"`
 	CompletionAutoTrigger      *bool                                `json:"completionAutoTrigger,omitempty"`
 	CompletionLocalFallback    *bool                                `json:"completionLocalFallback,omitempty"`
@@ -179,7 +180,7 @@ type Config struct {
 
 func Default() Config {
 	sh := terminal.DefaultShell()
-	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
+	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CopyModeNativeSheet: CopyModeNativeSheetOff, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
 	}, SSH: defaultSSHConfig()}
 }
@@ -259,6 +260,13 @@ func Load(path string) (Config, error) {
 	if c.WordWrap != "off" && c.WordWrap != "on" {
 		return c, fmt.Errorf("wordWrap must be on or off")
 	}
+	c.CopyModeNativeSheet = strings.ToLower(strings.TrimSpace(c.CopyModeNativeSheet))
+	if c.CopyModeNativeSheet == "" {
+		c.CopyModeNativeSheet = CopyModeNativeSheetOff
+	}
+	if !ValidCopyModeNativeSheet(c.CopyModeNativeSheet) {
+		return c, fmt.Errorf("copyModeNativeSheet must be off, unconfirmed, or always")
+	}
 	if c.TabSize < 1 || c.TabSize > 16 {
 		return c, fmt.Errorf("tabSize must be between 1 and 16")
 	}
@@ -279,6 +287,32 @@ func Load(path string) (Config, error) {
 	}
 	return c, nil
 }
+
+const (
+	CopyModeNativeSheetOff         = "off"
+	CopyModeNativeSheetUnconfirmed = "unconfirmed"
+	CopyModeNativeSheetAlways      = "always"
+)
+
+// ValidCopyModeNativeSheet reports whether mode is a supported copyModeNativeSheet value.
+func ValidCopyModeNativeSheet(mode string) bool {
+	switch mode {
+	case CopyModeNativeSheetOff, CopyModeNativeSheetUnconfirmed, CopyModeNativeSheetAlways:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveCopyModeNativeSheet returns the normalized copyModeNativeSheet mode.
+func (c Config) EffectiveCopyModeNativeSheet() string {
+	m := strings.ToLower(strings.TrimSpace(c.CopyModeNativeSheet))
+	if ValidCopyModeNativeSheet(m) {
+		return m
+	}
+	return CopyModeNativeSheetOff
+}
+
 func (c Config) AutoTriggerCompletion() bool {
 	return c.CompletionAutoTrigger == nil || *c.CompletionAutoTrigger
 }
@@ -390,6 +424,7 @@ func Doctor(c Config) string {
 		mouseState = "off (native terminal select & copy)"
 	}
 	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
+	out += fmt.Sprintf("Copy sheet:     %s\n", c.EffectiveCopyModeNativeSheet())
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }

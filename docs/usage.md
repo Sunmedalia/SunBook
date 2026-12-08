@@ -263,9 +263,28 @@ so OSC 52 reaches the outer terminal. When connecting over SSH from a local
 `set -g default-terminal "tmux-256color"` and ensure `tmux-256color` terminfo is
 installed on the remote host; with `TERM=screen-256color` and no `TMUX`/`STY`
 environment variables, SunBook only emits raw OSC 52 rather than `tmux` DCS
-passthrough. Some browser/web terminals ignore OSC 52 (or block clipboard writes
-over plain HTTP), so the text never leaves SunBook. For those, turn off
-**Settings → Mouse Capture** (or press Alt+Shift+M, or run **Preferences: Toggle
+passthrough. Some browser/web terminals (such as Alibaba Cloud Workbench) ignore OSC 52 (or
+block clipboard writes over plain HTTP), so text copied inside SunBook cannot
+directly reach the browser clipboard. SunBook provides **Native Copy Sheet** to
+bridge this without picking up sidebars, line numbers, or split dividers:
+press **Alt+C** anywhere (**View: Open Native Copy Sheet**), or press **`n`**
+(or click the status bar `SHEET` badge) while in Content Copy Mode (`Alt+M`).
+SunBook temporarily hides all workbench chrome, disables mouse reporting without
+changing your saved `"mouseCapture"` setting, and renders only the selected (or
+most recently copied) text cleanly from column 0 so you can drag-select and copy
+natively in the browser (`Ctrl+C` / `Cmd+C` / right-click Copy). Use ↑/↓/PgUp/PgDn
+to scroll, `w` to toggle line wrapping (←/→ to pan when wrap is off), `Esc` /
+`Enter` / `q` / `Alt+C` / `Alt+M` to close (and exit Copy Mode when opened from
+Copy Mode), or `Backspace` / `b` to return to Copy Mode to pick another snippet.
+If you regularly use a web SSH console without OSC 52, open **Settings → Copy
+Mode Native Sheet…** (persisted as `"copyModeNativeSheet"` in `config.json`) and
+choose **`unconfirmed`** (recommended: automatically opens the Native Copy Sheet
+after an `Alt+M` copy whenever neither a local system clipboard nor DA1-confirmed
+OSC 52 is available) or **`always`** (always opens immediately on `Alt+M` copy;
+default is **`off`**).
+
+If you still prefer handing full-window selection directly to the host terminal,
+turn off **Settings → Mouse Capture** (or press Alt+Shift+M, or run **Preferences: Toggle
 Mouse Capture**): SunBook stops reading the mouse across the entire UI, the
 status bar shows `MOUSE OFF`, and the host terminal's own drag-select and copy
 work again. Press Alt+Shift+M (from any panel, including the terminal) to turn

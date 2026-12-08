@@ -274,6 +274,9 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.themeColorCache = nil
@@ -368,6 +371,9 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 	if a.modal != nil && a.modal.ExitPrompt {
 		a.modal = nil
 	}

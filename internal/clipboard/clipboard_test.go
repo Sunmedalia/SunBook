@@ -20,19 +20,23 @@ func TestOSC52HelpersAndInternalStorage(t *testing.T) {
 		t.Fatal("oversized payload must not emit OSC 52")
 	}
 	t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
-	if !PreferOSC52() {
-		t.Fatal("SSH sessions should prefer OSC 52")
+	if !IsSSHSession() || !PreferOSC52() {
+		t.Fatal("SSH_CONNECTION sessions should report IsSSHSession and prefer OSC 52")
 	}
 	t.Setenv("SSH_CONNECTION", "")
 	t.Setenv("SSH_TTY", "")
 	t.Setenv("SSH_CLIENT", "10.0.0.1 54321 22")
-	if !PreferOSC52() {
-		t.Fatal("SSH_CLIENT sessions should prefer OSC 52")
+	if !IsSSHSession() || !PreferOSC52() {
+		t.Fatal("SSH_CLIENT sessions should report IsSSHSession and prefer OSC 52")
+	}
+	t.Setenv("SSH_CLIENT", "")
+	if IsSSHSession() {
+		t.Fatal("non-SSH environment unexpectedly reported IsSSHSession")
 	}
 	var c Clipboard
 	c.SetInternal("draft")
-	if c.Text != "draft" {
-		t.Fatalf("unexpected internal clipboard %q", c.Text)
+	if c.Internal() != "draft" || c.Text != "draft" {
+		t.Fatalf("unexpected internal clipboard %q / %q", c.Internal(), c.Text)
 	}
 }
 
