@@ -110,9 +110,7 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	}
 	a.clearLSPFloats()
 	a.terminalMenu = nil
-	a.cancelCompletion()
-	a.completion = nil
-	a.completionDue = zeroTime
+	a.dismissCompletion()
 	a.hoverCommand = ""
 	a.hoverHint = ""
 

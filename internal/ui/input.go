@@ -871,8 +871,7 @@ func (a *App) setModal(m *modal) {
 	a.dragDivider = nil
 	a.hoverDivider = nil
 	a.gitViewSeq++
-	a.completion = nil
-	a.completionDue = zeroTime
+	a.dismissCompletion()
 	a.clearInlineCompletion()
 	a.modal = m
 	m.Cursor = len(m.Input)
@@ -1668,7 +1667,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			return
 		}
 		a.setActivePane(p)
-		a.completion = nil
+		a.dismissCompletion()
 		pos := a.offsetAtPane(p, x, y)
 		a.clearInlineCompletion()
 		if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {

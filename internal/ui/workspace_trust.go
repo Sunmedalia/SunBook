@@ -194,13 +194,7 @@ func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
 	if ro {
 		a.search.bumpReplaceSeq()
-		a.stopAllLanguageServers()
-		a.cancelCompletion()
-		a.clearLSPFloats()
-		a.cancelLSPNavigation()
-		a.completion = nil
-		a.completionDue = zeroTime
-		a.clearInlineCompletion()
+		a.setLSPReadOnly()
 	}
 	a.setGitReadOnly(ro)
 	a.updateWindowTitle()
@@ -437,11 +431,9 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	if saveOutgoing {
 		_ = a.saveSession()
 	}
-	a.stopAllLanguageServers()
-	a.bumpWorkspaceGeneration()
+	a.resetLSPForWorkspaceSwitch()
+	a.resetPluginsForWorkspaceSwitch()
 	a.search.resetForWorkspaceSwitch()
-	a.lastPluginResult = nil
-	a.markdownPreview = nil
 	a.fileStates = nil
 	a.maintenanceDue = nil
 	a.highlight = map[*editor.Document]highlights{}
@@ -457,10 +449,6 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.overlays = newOverlayCompositor()
-	a.clearLSPFloats()
-	a.cancelLSPNavigation()
-	a.jumpList = jumpHistory{}
-	a.semanticSel = semanticSelectionState{}
 	a.closeTerminals()
 	a.root = path
 	a.readOnly = readOnly

@@ -89,7 +89,7 @@ func (a *App) revealSubdirectory(dir string, focusTree bool) bool {
 	}
 	a.sidebar = true
 	a.sidebarView = "Explorer"
-	a.completion = nil
+	a.dismissCompletion()
 	a.treeQuery = ""
 	a.treeQueryCursor = 0
 	a.treeQueryOffset = 0

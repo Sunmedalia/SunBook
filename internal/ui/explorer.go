@@ -21,7 +21,7 @@ func (a *App) focusTreeFilter() {
 	a.showSidebar("Explorer")
 	a.focus = "filter"
 	a.treeQueryCursor = len(a.treeQuery)
-	a.completion = nil
+	a.dismissCompletion()
 }
 func (a *App) setTreeQuery(s string) {
 	a.treeQuery = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)

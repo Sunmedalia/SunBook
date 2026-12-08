@@ -321,8 +321,7 @@ func (a *App) execute(id string) {
 	}
 	for _, cmd := range a.commands {
 		if cmd.ID == id {
-			a.completion = nil
-			a.completionDue = zeroTime
+			a.dismissCompletion()
 			if !strings.HasPrefix(id, "inlineCompletion.") {
 				a.clearInlineCompletion()
 			}

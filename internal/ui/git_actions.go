@@ -224,8 +224,7 @@ func (a *App) readGitComparison(root string, read func(context.Context, string) 
 				view.Highlights = [2][]tokenSpan{}
 				a.rehighlightComparison(view)
 			}
-			a.completion = nil
-			a.completionDue = zeroTime
+			a.dismissCompletion()
 		})
 	}()
 }

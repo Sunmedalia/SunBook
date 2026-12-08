@@ -122,7 +122,7 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 		}
 		a.scrollDrag = &scrollbarDrag{bar.Top, grab}
 		a.drag = ""
-		a.completion = nil
+		a.dismissCompletion()
 		switch bar.Kind {
 		case "search":
 			a.focus = "search"

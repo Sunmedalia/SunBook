@@ -5,13 +5,11 @@ package ui
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,9 +20,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
-	"sunbook/internal/plugin"
 	"sunbook/internal/syntax"
-	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -131,69 +127,23 @@ type docSyntaxState struct {
 	lastQueryThemeSeq int
 	lastQueryRanges   []syntax.ByteRange
 }
-type hostMetricsCacheKey struct {
-	ws        workspace.Backend
-	wsGen     uint64
-	diskPaths string
-}
-
-type hostMetricsCacheEntry struct {
-	snap      sysmetrics.Snapshot
-	err       error
-	fetchedAt time.Time
-	seq       uint64
-}
-
 type App struct {
-	screen                                     tcell.Screen
-	cfg                                        config.Config
-	ws                                         workspace.Backend
-	workspaceGen                               uint64
-	hostMetricsMu                              sync.Mutex
-	hostMetricsEpoch                           uint64
-	hostMetricsSeq                             uint64
-	hostMetricsCache                           map[hostMetricsCacheKey]hostMetricsCacheEntry
-	remote                                     *remoteUIState
-	localRoot                                  string
-	root                                       string
-	readOnly                                   bool
-	sessionTrusted                             []string
-	plugins                                    *plugin.Manager
-	pluginStatuses                             []plugin.Status
-	pluginSelected, pluginTop                  int
-	pluginSelectID                             string
-	pluginFilter                               string
-	pluginFilterCursor, pluginFilterOffset     int
-	pluginFilterRect                           rect
-	pluginListRect                             rect
-	pluginListSlots                            int
-	pluginCommandHits                          []pluginCommandHit
-	pluginCommandHover                         string
-	pluginStatusBars                           map[pluginStatusBarKey]*pluginStatusBarState
-	pluginStatusBarRects                       map[string]rect
-	pluginPopover                              *pluginPopoverState
-	pluginSettingsVersion                      map[string]uint64
-	lastPluginResult                           *pluginOutcome
-	markdownPreview                            *pluginSplitPreview
-	pluginStoreCancel                          context.CancelFunc
-	pluginStoreGeneration                      uint64
-	pluginStoreLoading                         bool
-	pluginStoreInstalling                      bool
-	pluginStoreInstallingID                    string
-	pluginStoreFilter                          string
-	pluginStoreError                           string
-	pluginStoreHTTP                            *http.Client
-	pluginCatalog                              []plugin.StorePlugin
+	screen         tcell.Screen
+	cfg            config.Config
+	ws             workspace.Backend
+	workspaceGen   uint64
+	remote         *remoteUIState
+	localRoot      string
+	root           string
+	readOnly       bool
+	sessionTrusted []string
+	pluginState
 	updater                                    updaterState
-	pluginRefreshing                           bool
-	pluginRefreshPending                       bool
-	pluginReviewAfterRefresh                   string
 	ctx                                        context.Context
 	cancel                                     context.CancelFunc
 	updates                                    chan func()
 	repaint                                    bool
 	lastDraw, nextDisk                         time.Time
-	nextPluginScan                             time.Time
 	maintenanceDue                             map[*editor.Document]time.Time
 	maintenanceRunning                         map[*text.Buffer]bool
 	docs                                       []*editor.Document
@@ -234,87 +184,31 @@ type App struct {
 	focus, panel                               string
 	panelVisible                               bool
 	explorerState
-	modal                         *modal
-	pickerCache                   *pickerPreviewCache
-	overlays                      overlayCompositor
-	commands                      []command
-	bindings                      map[string]string
-	message                       string
-	prefix                        string
-	termPrefix                    string
-	messageUntil                  time.Time
-	quit                          bool
-	clipboard                     clipboard.Clipboard
-	clipboardJobs                 []func()
-	clients                       map[string]*lsp.Client
-	clientConfigs                 map[string]string
-	clientStderrs                 map[string]string
-	starting                      map[string]bool
-	startCancels                  map[string]context.CancelFunc
-	startDones                    map[string]chan struct{}
-	stopping                      map[string]chan struct{}
-	languageSeq                   int
-	languageKeySeq                map[string]int
-	serverErrors                  map[string]string
-	opened                        map[*editor.Document]*lsp.Client
-	diagnostics                   map[string]lsp.Diagnostics
-	diagnosticCache               map[*editor.Document]*diagnosticCache
-	highlight                     map[*editor.Document]highlights
-	highlightPending              map[*editor.Document]int
-	highlightDue                  map[*editor.Document]time.Time
-	highlightRunning              map[*editor.Document]bool
-	highlightViews                map[*editor.View]renderedHighlightView
-	highlightDrawFrame            uint64
-	syntaxDocs                    map[*editor.Document]*docSyntaxState
-	completionCancel              context.CancelFunc
-	completionAcceptCancel        context.CancelFunc
-	completionAcceptSeq           uint64
-	completionReq                 *completionRequestState
-	completion                    *completionState
-	completionDue                 time.Time
-	completionTriggerKind         int
-	completionTriggerChar         string
-	completionPreserving          bool
-	inlineCompletion              *inlineCompletionState
-	inlineCompletionDue           time.Time
-	inlineCompletionPollDue       time.Time
-	inlineCompletionPending       *inlineCompletionPending
-	inlineCompletionInFlight      bool
-	inlineCompletionInFlightReqID uint64
-	inlineCompletionReqID         uint64
-	inlineCompletionPreserving    bool
-	ghostVirtual                  [2]ghostVirtualSpan
-	inlineDiagnosticsDisabled     bool
-	inlayHintsDisabled            bool
-	inlayHints                    map[*editor.Document]*inlayHintDocState
-	hoverFloat                    *hoverFloatState
-	sigFloat                      *signatureFloatState
-	sigCancel                     context.CancelFunc
-	wsSymbolCancel                context.CancelFunc
-	wsSymbolSeq                   int
-	jumpList                      jumpHistory
-	semanticSel                   semanticSelectionState
-	problemSelected, problemTop   int
+	modal         *modal
+	pickerCache   *pickerPreviewCache
+	overlays      overlayCompositor
+	commands      []command
+	bindings      map[string]string
+	message       string
+	prefix        string
+	messageUntil  time.Time
+	quit          bool
+	clipboard     clipboard.Clipboard
+	clipboardJobs []func()
+	lspState
+	highlight          map[*editor.Document]highlights
+	highlightPending   map[*editor.Document]int
+	highlightDue       map[*editor.Document]time.Time
+	highlightRunning   map[*editor.Document]bool
+	highlightViews     map[*editor.View]renderedHighlightView
+	highlightDrawFrame uint64
+	syntaxDocs         map[*editor.Document]*docSyntaxState
 	gitState
-	term                             *terminal.Session
-	termOffset                       int
-	termScrollTop                    int
-	termExited                       bool
-	termSeq                          int
-	terminals                        []*terminalTab
-	terminalActive                   *terminalTab
-	terminalMenu                     *terminalMenu
-	termFind                         *terminalFind
-	termPasteReady                   bool
-	termCopySeq                      int
-	termFocusedSession               *terminal.Session
-	termInspecting                   bool
-	termWake                         chan struct{}
+	terminalState
 	panelMaximized                   bool
 	panelHeaderRect, panelScrollRect rect
 	windowFocused                    bool
 	lastCursorStyle                  tcell.CursorStyle
-	closingTerminals                 sync.WaitGroup
 	themeSyntax                      string
 	terminalColors                   terminal.DefaultColors
 	iconCaps                         terminal.IconCapabilities
@@ -340,9 +234,6 @@ type App struct {
 	dragGroup                             int
 	dragPaneID                            int
 	lastButtons                           tcell.ButtonMask
-	termMouseDrag                         termMouseDragState
-	termMouseSuppressed                   tcell.ButtonMask
-	termSelectDrag                        termSelectDragState
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
 	mouseClicks                           uint64
@@ -429,7 +320,29 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, explorerState: newExplorerState(root), clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{
+		screen:           screen,
+		cfg:              cfg,
+		ws:               workspace.NewLocalBackend(),
+		localRoot:        root,
+		root:             root,
+		ctx:              ctx,
+		cancel:           cancel,
+		updates:          make(chan func(), 256),
+		sidebar:          true,
+		sidebarWidth:     26,
+		panelHeight:      12,
+		panelWidth:       40,
+		focus:            "editor",
+		panel:            "Terminal",
+		splitRatio:       .5,
+		windowFocused:    true,
+		explorerState:    newExplorerState(root),
+		lspState:         newLSPState(),
+		terminalState:    newTerminalState(),
+		highlight:        map[*editor.Document]highlights{},
+		highlightPending: map[*editor.Document]int{},
+	}
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -441,12 +354,9 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.sidebarView = "Explorer"
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
-	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
-	a.pluginStatusBarRects = map[string]rect{}
-	a.pluginSettingsVersion = map[string]uint64{}
+	a.pluginState = newPluginState(ctx, a.pluginDirectory())
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
-	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
@@ -719,17 +629,12 @@ func (a *App) Close() {
 	a.shuttingDown.Store(true)
 	a.closeWorkspaceWatcher()
 	a.cancel()
-	if a.plugins != nil {
-		a.plugins.Close()
-	}
+	a.closePlugins()
 	a.explorerState.closeExplorer()
 	a.search.close()
 	a.updater.close()
-	a.cancelLSPNavigation()
+	a.closeLSP()
 	a.closeTerminals()
-	for _, c := range a.clients {
-		c.Close()
-	}
 	for _, st := range a.syntaxDocs {
 		st.closed = true
 		if st.doc != nil {

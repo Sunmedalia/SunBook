@@ -57,10 +57,13 @@ func (a *App) pluginDirectory() string {
 const hostMetricsCacheTTL = 800 * time.Millisecond
 
 func (a *App) clearHostMetricsCache() {
-	a.hostMetricsMu.Lock()
-	a.hostMetricsEpoch++
-	a.hostMetricsCache = nil
-	a.hostMetricsMu.Unlock()
+	if a.hostMetrics == nil {
+		return
+	}
+	a.hostMetrics.mu.Lock()
+	a.hostMetrics.epoch++
+	a.hostMetrics.cache = nil
+	a.hostMetrics.mu.Unlock()
 }
 
 func (a *App) bumpWorkspaceGeneration() {
@@ -117,11 +120,16 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 		wsGen:     wsGen,
 		diskPaths: strings.Join(diskPaths, "\x00"),
 	}
-	a.hostMetricsMu.Lock()
-	epoch := a.hostMetricsEpoch
+	hm := a.hostMetrics
+	if hm == nil {
+		hm = &hostMetricsStore{}
+		a.hostMetrics = hm
+	}
+	hm.mu.Lock()
+	epoch := hm.epoch
 	if !bypassCache {
-		if entry, ok := a.hostMetricsCache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
-			a.hostMetricsMu.Unlock()
+		if entry, ok := hm.cache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
+			hm.mu.Unlock()
 			if entry.err != nil {
 				return nil, formatHostMetricsError(entry.err)
 			}
@@ -129,9 +137,9 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			return &snapCopy, ""
 		}
 	}
-	a.hostMetricsSeq++
-	reqSeq := a.hostMetricsSeq
-	a.hostMetricsMu.Unlock()
+	hm.seq++
+	reqSeq := hm.seq
+	hm.mu.Unlock()
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -151,13 +159,13 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			snap.Disks = append(snap.Disks, diskErrs...)
 		}
 	}
-	a.hostMetricsMu.Lock()
-	if a.hostMetricsEpoch == epoch && ctx.Err() == nil {
-		if a.hostMetricsCache == nil {
-			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
+	hm.mu.Lock()
+	if hm.epoch == epoch && ctx.Err() == nil {
+		if hm.cache == nil {
+			hm.cache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
 		}
-		if prev, ok := a.hostMetricsCache[cacheKey]; !ok || reqSeq >= prev.seq {
-			a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+		if prev, ok := hm.cache[cacheKey]; !ok || reqSeq >= prev.seq {
+			hm.cache[cacheKey] = hostMetricsCacheEntry{
 				snap:      snap,
 				err:       err,
 				fetchedAt: time.Now(),
@@ -165,7 +173,7 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			}
 		}
 	}
-	a.hostMetricsMu.Unlock()
+	hm.mu.Unlock()
 	if err != nil {
 		return nil, formatHostMetricsError(err)
 	}

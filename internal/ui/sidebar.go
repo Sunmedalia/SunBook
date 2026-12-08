@@ -41,7 +41,7 @@ func (a *App) focusSidebar() {
 func (a *App) showSidebar(view string) {
 	a.sidebar = true
 	a.sidebarView = view
-	a.completion = nil
+	a.dismissCompletion()
 	a.focusSidebar()
 	if view == "Plugins" {
 		a.refreshPlugins()

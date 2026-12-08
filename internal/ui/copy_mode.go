@@ -684,7 +684,7 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	b := v.Doc.Buffer
 	a.clearCopySelectionsExcept(copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc})
 	a.setActivePane(p)
-	a.completion = nil
+	a.dismissCompletion()
 	a.clearInlineCompletion()
 
 	pt := a.editorCopyPointAt(p, v, cr, x, y)

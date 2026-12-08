@@ -275,7 +275,7 @@ func (a *App) breadcrumbMouse(x, y int, fresh bool) bool {
 			return true
 		}
 		a.setActivePane(p)
-		a.completion = nil
+		a.dismissCompletion()
 		if len(a.visiblePanes()) > 1 {
 			a.tabDrag = &tabDragState{
 				Kind:         dragPane,
