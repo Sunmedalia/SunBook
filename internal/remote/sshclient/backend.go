@@ -1131,7 +1131,7 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 }
 
 func (r *RemoteBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {
-	return r.DoctorWithOptions(ctx, cfg, config.DoctorOptions{HostAlias: r.Target().Authority()})
+	return r.DoctorWithOptions(ctx, cfg, config.DoctorOptions{HostAlias: r.Target().HostKey()})
 }
 
 func (r *RemoteBackend) DoctorWithOptions(ctx context.Context, cfg config.Config, opts config.DoctorOptions) (string, error) {
@@ -1140,7 +1140,7 @@ func (r *RemoteBackend) DoctorWithOptions(ctx context.Context, cfg config.Config
 	remoteCfg.Shell = r.Target().Shell
 	hostAlias := opts.HostAlias
 	if hostAlias == "" {
-		hostAlias = r.Target().Authority()
+		hostAlias = r.Target().HostKey()
 	}
 	if err := r.rpc(ctx, protocol.MethodDoctorCheck, protocol.DoctorParams{
 		Config:    remoteCfg,

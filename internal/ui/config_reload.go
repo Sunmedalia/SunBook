@@ -130,10 +130,10 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.PluginCatalogURL != next.PluginCatalogURL ||
 		!reflect.DeepEqual(prev.SSH, next.SSH)
 
-	authority := a.workspace().Target().Authority()
+	hostKey := a.workspace().Target().HostKey()
 	changedServers := diffConfigServers(
-		effectiveBuiltinServers(prev, authority),
-		effectiveBuiltinServers(next, authority),
+		effectiveBuiltinServers(prev, hostKey),
+		effectiveBuiltinServers(next, hostKey),
 	)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
 		keysChanged || mouseChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||

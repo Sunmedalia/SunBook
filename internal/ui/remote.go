@@ -797,7 +797,7 @@ func (a *App) showDoctor() {
 	opts := config.DoctorOptions{
 		WorkspaceRoot: a.root,
 		Trusted:       !a.readOnly && a.isFolderTrusted(a.root),
-		HostAlias:     ws.Target().Authority(),
+		HostAlias:     ws.Target().HostKey(),
 	}
 	if !ws.Target().IsRemote {
 		opts.Resolver = ws.ToolResolver()

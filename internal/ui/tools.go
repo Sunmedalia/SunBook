@@ -20,9 +20,9 @@ func (a *App) configureWorkspaceTools() {
 	a.localToolResolver().Configure(localCfg)
 
 	ws := a.workspace()
-	authority := ws.Target().Authority()
+	hostKey := ws.Target().HostKey()
 	if ws.Target().IsRemote {
-		ws.ConfigureTools(a.cfg.ToolResolverConfig(authority, a.toolProbeDisabled), a.cfg.ToolsDir())
+		ws.ConfigureTools(a.cfg.ToolResolverConfig(hostKey, a.toolProbeDisabled), a.cfg.ToolsDir())
 	} else {
 		ws.ConfigureTools(localCfg, a.cfg.ToolsDir())
 	}
@@ -48,12 +48,12 @@ func (a *App) setToolProbeDisabled(disabled bool) {
 }
 
 func (a *App) currentToolExecOptions() workspace.ToolExecOptions {
-	authority := a.workspace().Target().Authority()
+	hostKey := a.workspace().Target().HostKey()
 	return workspace.ToolExecOptions{
 		Trusted:       !a.readOnly && a.isFolderTrusted(a.root),
 		PythonPath:    a.cfg.PythonPath,
-		ExtraPaths:    a.cfg.EffectiveExtraPathsForHost(authority),
-		ToolOverrides: a.cfg.EffectiveToolsForHost(authority),
+		ExtraPaths:    a.cfg.EffectiveExtraPathsForHost(hostKey),
+		ToolOverrides: a.cfg.EffectiveToolsForHost(hostKey),
 	}
 }
 
@@ -83,8 +83,8 @@ func (a *App) retryMissingLanguageServers() {
 }
 
 func (a *App) toolsSettingsSummary() string {
-	authority := a.workspace().Target().Authority()
-	extraCount := len(a.cfg.EffectiveExtraPathsForHost(authority))
+	hostKey := a.workspace().Target().HostKey()
+	extraCount := len(a.cfg.EffectiveExtraPathsForHost(hostKey))
 	recipes, _ := a.cfg.EffectiveToolRecipes()
 	if extraCount > 0 {
 		return fmt.Sprintf("%d extra path(s) · %d install recipe(s)", extraCount, len(recipes))
@@ -112,6 +112,7 @@ func (a *App) openToolsManager() {
 	target := ws.Target()
 	isRemote := target.IsRemote
 	authority := target.Authority()
+	hostKey := target.HostKey()
 	title := "Tools & Language Servers"
 	if isRemote {
 		title += " · SSH " + authority
@@ -182,7 +183,7 @@ func (a *App) openToolsManager() {
 
 		// 1. Built-in LSP servers.
 		for _, key := range []string{"go", "python", "typescript"} {
-			srv := cfgSnapshot.EffectiveServerForHost(authority, key)
+			srv := cfgSnapshot.EffectiveServerForHost(hostKey, key)
 			primary, fallbacks := srv.ToCandidates()
 			cmdNames := []string{primary.Command}
 			for _, fb := range fallbacks {
@@ -280,10 +281,14 @@ func (a *App) openToolsManager() {
 					}
 				}
 			} else {
+				wsRoot := ""
+				if spec.projectLocal {
+					wsRoot = root
+				}
 				row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
 					ToolID:            spec.id,
 					Primary:           toolpath.Candidate{Command: spec.cmd},
-					WorkspaceRoot:     root,
+					WorkspaceRoot:     wsRoot,
 					Trusted:           execOpts.Trusted,
 					AllowProjectLocal: spec.projectLocal,
 					PythonPath:        execOpts.PythonPath,
@@ -313,9 +318,13 @@ func (a *App) openToolsManager() {
 				AllowProjectLocal: info.Recipe.Category == "lsp" || info.Recipe.Category == "formatter",
 				MatchingRecipes:   []toolmgr.ToolInfo{info},
 			}
+			wsRoot := ""
+			if row.AllowProjectLocal {
+				wsRoot = root
+			}
 			row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
 				Primary:           toolpath.Candidate{Command: bin},
-				WorkspaceRoot:     root,
+				WorkspaceRoot:     wsRoot,
 				Trusted:           execOpts.Trusted,
 				AllowProjectLocal: row.AllowProjectLocal,
 				PythonPath:        execOpts.PythonPath,
@@ -331,7 +340,7 @@ func (a *App) openToolsManager() {
 				return
 			}
 			var items []item
-			extraCount := len(a.cfg.EffectiveExtraPathsForHost(authority))
+			extraCount := len(a.cfg.EffectiveExtraPathsForHost(hostKey))
 			extraDetail := "none configured"
 			if extraCount > 0 {
 				extraDetail = fmt.Sprintf("%d dir(s)", extraCount)
@@ -411,7 +420,7 @@ func formatManagedToolRow(row managedToolRow, managedErr error) (string, string)
 func (a *App) openToolActionMenu(row managedToolRow) {
 	ws := a.workspace()
 	isRemote := ws.Target().IsRemote
-	authority := ws.Target().Authority()
+	hostKey := ws.Target().HostKey()
 
 	var body []string
 	if row.Disabled {
@@ -467,7 +476,7 @@ func (a *App) openToolActionMenu(row managedToolRow) {
 	if row.Kind == "builtin-lsp" {
 		scope := "local config.json"
 		if isRemote {
-			scope = "SSH host " + authority
+			scope = "SSH host " + hostKey
 		}
 		items = append(items, item{
 			Label:  "Set Custom Command / Path…",
@@ -486,7 +495,7 @@ func (a *App) openToolActionMenu(row managedToolRow) {
 	} else if row.Kind == "cli-tool" && row.ToolID != "" {
 		scope := "local config.json"
 		if isRemote && row.ToolID != "ssh" {
-			scope = "SSH host " + authority
+			scope = "SSH host " + hostKey
 		}
 		items = append(items, item{
 			Label:  "Set Custom Binary Path…",
@@ -672,12 +681,12 @@ func (a *App) promptCustomServerCommand(serverKey, current string) {
 		if val == "" {
 			return
 		}
-		authority := a.workspace().Target().Authority()
-		if a.isRemote() && authority != "" {
+		hostKey := a.workspace().Target().HostKey()
+		if a.isRemote() && hostKey != "" {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}
-			hc := a.cfg.SSH.Hosts[authority]
+			hc := a.cfg.SSH.Hosts[hostKey]
 			if hc.Servers == nil {
 				hc.Servers = map[string]config.ServerOverride{}
 			}
@@ -686,7 +695,7 @@ func (a *App) promptCustomServerCommand(serverKey, current string) {
 			ov.Disabled = config.BoolPtr(false)
 			ov.Fallbacks = nil
 			hc.Servers[serverKey] = ov
-			a.cfg.SSH.Hosts[authority] = hc
+			a.cfg.SSH.Hosts[hostKey] = hc
 			if a.cfg.FilePath != "" {
 				if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
 					a.showError(err)
@@ -726,19 +735,19 @@ func (a *App) promptCustomServerCommand(serverKey, current string) {
 }
 
 func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
-	authority := a.workspace().Target().Authority()
-	if a.isRemote() && authority != "" {
+	hostKey := a.workspace().Target().HostKey()
+	if a.isRemote() && hostKey != "" {
 		if a.cfg.SSH.Hosts == nil {
 			a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 		}
-		hc := a.cfg.SSH.Hosts[authority]
+		hc := a.cfg.SSH.Hosts[hostKey]
 		if hc.Servers == nil {
 			hc.Servers = map[string]config.ServerOverride{}
 		}
 		ov := hc.Servers[serverKey]
 		ov.Disabled = config.BoolPtr(disabled)
 		hc.Servers[serverKey] = ov
-		a.cfg.SSH.Hosts[authority] = hc
+		a.cfg.SSH.Hosts[hostKey] = hc
 		if a.cfg.FilePath != "" {
 			if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
 				a.showError(err)
@@ -781,12 +790,16 @@ func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
 func (a *App) promptCustomToolPath(toolID, current string) {
 	a.prompt("Custom Path for "+toolID+" (supports ~/path)", current, func(val string) {
 		val = strings.TrimSpace(val)
-		authority := a.workspace().Target().Authority()
-		if a.isRemote() && authority != "" && toolID != "ssh" {
+		if err := config.ValidateToolOverridePath(toolID, val); err != nil {
+			a.showError(err)
+			return
+		}
+		hostKey := a.workspace().Target().HostKey()
+		if a.isRemote() && hostKey != "" && toolID != "ssh" {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}
-			hc := a.cfg.SSH.Hosts[authority]
+			hc := a.cfg.SSH.Hosts[hostKey]
 			if hc.Tools == nil {
 				hc.Tools = map[string]string{}
 			}
@@ -795,7 +808,7 @@ func (a *App) promptCustomToolPath(toolID, current string) {
 			} else {
 				hc.Tools[toolID] = val
 			}
-			a.cfg.SSH.Hosts[authority] = hc
+			a.cfg.SSH.Hosts[hostKey] = hc
 			if a.cfg.FilePath != "" {
 				if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
 					a.showError(err)
@@ -827,25 +840,26 @@ func (a *App) promptCustomToolPath(toolID, current string) {
 
 func (a *App) manageExtraPaths() {
 	isRemote := a.isRemote()
-	authority := a.workspace().Target().Authority()
+	target := a.workspace().Target()
+	hostKey := target.HostKey()
 
 	var current []string
 	title := "Extra PATH Directories (Local)"
-	if isRemote && authority != "" {
-		title = "Extra PATH Directories (SSH " + authority + ")"
-		current = append([]string(nil), a.cfg.SSH.Hosts[authority].ExtraPaths...)
+	if isRemote && hostKey != "" {
+		title = "Extra PATH Directories (SSH " + hostKey + ")"
+		current = append([]string(nil), a.cfg.SSH.Hosts[hostKey].ExtraPaths...)
 	} else {
 		current = append([]string(nil), a.cfg.ExtraPaths...)
 	}
 
 	saveList := func(updated []string) {
-		if isRemote && authority != "" {
+		if isRemote && hostKey != "" {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}
-			hc := a.cfg.SSH.Hosts[authority]
+			hc := a.cfg.SSH.Hosts[hostKey]
 			hc.ExtraPaths = updated
-			a.cfg.SSH.Hosts[authority] = hc
+			a.cfg.SSH.Hosts[hostKey] = hc
 			if a.cfg.FilePath != "" {
 				if err := config.SaveSSHConfig(a.cfg.FilePath, a.cfg.SSH); err != nil {
 					a.showError(err)

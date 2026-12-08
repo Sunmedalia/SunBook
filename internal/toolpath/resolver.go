@@ -424,6 +424,24 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 				detail = overrideOrigin
 			}
 			if !filepath.IsAbs(expanded) {
+				if !req.AllowProjectLocal {
+					attempts = append(attempts, Attempt{
+						Command: c.Command,
+						Tier:    SourceExplicit,
+						Dir:     filepath.Dir(expanded),
+						Detail:  detail + " (relative path not allowed for this tool; use absolute or ~/path)",
+					})
+					continue
+				}
+				if !req.Trusted {
+					attempts = append(attempts, Attempt{
+						Command: c.Command,
+						Tier:    SourceExplicit,
+						Dir:     filepath.Dir(expanded),
+						Detail:  detail + " (relative path skipped in untrusted workspace)",
+					})
+					continue
+				}
 				if absWorkspaceRoot == "" {
 					attempts = append(attempts, Attempt{
 						Command: c.Command,

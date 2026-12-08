@@ -229,6 +229,9 @@ type fakeRemoteTargetBackend struct {
 }
 
 func (b *fakeRemoteTargetBackend) Target() workspace.Target { return b.target }
+func (b *fakeRemoteTargetBackend) TrustKey(dir string) string {
+	return "ssh://" + b.target.Authority() + filepath.ToSlash(filepath.Clean(dir))
+}
 
 func TestRemoteToggleServerDisabledPersistsExplicitFalseAcrossReload(t *testing.T) {
 	a, _ := testApp(t)
@@ -355,5 +358,86 @@ func TestDaemonToolEnvPreservedAcrossSSHSwitchAndDisconnect(t *testing.T) {
 	})
 	if err != nil || res.Path != tool2 {
 		t.Fatalf("expected attached-tool-2 preserved on local workspace after disconnectRemote, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestSSHHostOverridesKeyedByHostAliasNotAuthority(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+		"ssh": {
+			"hosts": {
+				"devbox": {
+					"extraPaths": ["/srv/devbox/bin"],
+					"tools": {"rg": "/srv/devbox/bin/rg"},
+					"servers": {
+						"python": {"command": "/srv/devbox/bin/basedpyright-langserver", "args": ["--stdio"]}
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cfg = loaded
+	a.readOnly = true
+	a.ws = &fakeRemoteTargetBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			Host:        "devbox",
+			DisplayHost: "alice@devbox:2222",
+			User:        "alice",
+			Port:        2222,
+		},
+	}
+
+	// Verify target keeps full authority for display/trust while HostKey uses SSH alias.
+	if got := a.workspace().Target().Authority(); got != "alice@devbox:2222" {
+		t.Fatalf("expected Authority()=alice@devbox:2222, got %q", got)
+	}
+	if got := a.workspace().Target().HostKey(); got != "devbox" {
+		t.Fatalf("expected HostKey()=devbox, got %q", got)
+	}
+	if got := a.trustKey("/srv/proj"); !strings.Contains(got, "alice@devbox:2222") {
+		t.Fatalf("expected trustKey to keep full authority, got %q", got)
+	}
+
+	// 1. currentToolExecOptions resolves ssh.hosts.devbox extraPaths and tools overrides.
+	execOpts := a.currentToolExecOptions()
+	if len(execOpts.ExtraPaths) != 1 || execOpts.ExtraPaths[0] != "/srv/devbox/bin" {
+		t.Fatalf("expected devbox extraPaths applied for alice@devbox:2222, got %+v", execOpts.ExtraPaths)
+	}
+	if execOpts.ToolOverrides["rg"] != "/srv/devbox/bin/rg" {
+		t.Fatalf("expected devbox tools.rg applied for alice@devbox:2222, got %+v", execOpts.ToolOverrides)
+	}
+
+	// 2. resolveLanguage uses ssh.hosts.devbox python server instead of falling back to global pyright.
+	rl, ok := a.resolveLanguage("/srv/proj/main.py")
+	if !ok || rl.Server.Command != "/srv/devbox/bin/basedpyright-langserver" {
+		t.Fatalf("expected devbox python server for alice@devbox:2222, got ok=%v rl=%+v", ok, rl)
+	}
+
+	// 3. Tools Manager writes (e.g. toggleServerDisabled) target ssh.hosts.devbox, NOT ssh.hosts["alice@devbox:2222"].
+	a.toggleServerDisabled("python", true)
+	if _, wrongKey := a.cfg.SSH.Hosts["alice@devbox:2222"]; wrongKey {
+		t.Fatal("toggleServerDisabled must not create ssh.hosts entry keyed by user@host:port")
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.EffectiveServerForHost("devbox", "python").Disabled {
+		t.Fatal("expected python disabled under ssh.hosts.devbox after save & reload")
+	}
+	a.reloadConfigFromDisk(true, false)
+	rl2, ok := a.resolveLanguage("/srv/proj/main.py")
+	if !ok || !rl2.Server.Disabled {
+		t.Fatalf("expected reloaded devbox python server to remain disabled, got ok=%v rl=%+v", ok, rl2)
 	}
 }

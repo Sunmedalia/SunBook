@@ -960,6 +960,161 @@ EOF
 	}
 }
 
+func TestInstallGitHubReleaseGHProxyRequiresTrustedSHA256(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable test")
+	}
+	var archive bytes.Buffer
+	gzw := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gzw)
+	body := []byte("#!/bin/sh\necho rg-proxy-test\n")
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "ripgrep-14.1.0/rg",
+		Mode: 0755,
+		Size: int64(len(body)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	gzw.Close()
+	archiveBytes := archive.Bytes()
+	sum := sha256.Sum256(archiveBytes)
+	validSHA := hex.EncodeToString(sum[:])
+
+	const assetURL = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.0/rg.tar.gz"
+
+	runCase := func(t *testing.T, recipeSHA, apiDigest string, proxyPayload []byte) ([]string, []string, error, *Manager) {
+		t.Helper()
+		var requestedURLs []string
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			requestedURLs = append(requestedURLs, u)
+			switch u {
+			case "https://api.github.com/repos/BurntSushi/ripgrep/releases/latest":
+				asset := map[string]any{
+					"name":                 "ripgrep-14.1.0-aarch64-apple-darwin.tar.gz",
+					"browser_download_url": assetURL,
+				}
+				if apiDigest != "" {
+					asset["digest"] = apiDigest
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"tag_name": "14.1.0",
+					"assets":   []map[string]any{asset},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(payload)), Header: make(http.Header)}, nil
+			case ghProxyPrefix + assetURL:
+				data := archiveBytes
+				if proxyPayload != nil {
+					data = proxyPayload
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header)}, nil
+			case assetURL:
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(archiveBytes)), Header: make(http.Header)}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+			}
+		})
+
+		toolsDir := filepath.Join(t.TempDir(), "tools")
+		t.Setenv("PATH", t.TempDir())
+		var shaMap map[string]string
+		if recipeSHA != "" {
+			shaMap = map[string]string{"darwin/arm64": recipeSHA}
+		}
+		recipe := Recipe{
+			ID:       "ripgrep",
+			Name:     "ripgrep",
+			Category: "search",
+			Binaries: []string{"rg"},
+			Strategies: []Strategy{{
+				Kind:          StrategyGitHubRelease,
+				Repo:          "BurntSushi/ripgrep",
+				AssetPatterns: map[string]string{"darwin/arm64": "ripgrep-*-aarch64-apple-darwin.tar.gz"},
+				SHA256:        shaMap,
+			}},
+		}
+		mgr := &Manager{
+			ToolsDir:      toolsDir,
+			Resolver:      toolpath.NewResolver(toolpath.ResolverConfig{ManagedBinDir: filepath.Join(toolsDir, "bin"), DisableSystemProbe: true}),
+			UseGHProxy:    true,
+			Recipes:       []Recipe{recipe},
+			HTTPClient:    &http.Client{Transport: transport},
+			GitHubAPIBase: "https://api.github.com",
+			GOOS:          "darwin",
+			GOARCH:        "arm64",
+		}
+		var msgs []string
+		_, err := mgr.Install(context.Background(), "ripgrep", func(ev ProgressEvent) {
+			msgs = append(msgs, ev.Message)
+		})
+		return requestedURLs, msgs, err, mgr
+	}
+
+	// 1. Without a trusted SHA-256 digest (neither pinned nor in GitHub API), gh-proxy must be bypassed.
+	t.Run("bypasses gh-proxy when no trusted digest exists", func(t *testing.T) {
+		urls, msgs, err, _ := runCase(t, "", "", nil)
+		if err != nil {
+			t.Fatalf("expected direct GitHub install to succeed, got %v", err)
+		}
+		for _, u := range urls {
+			if strings.HasPrefix(u, ghProxyPrefix) {
+				t.Fatalf("must not download unverified binary via gh-proxy, saw request %s", u)
+			}
+		}
+		if !strings.Contains(strings.Join(msgs, "\n"), "bypassing gh-proxy") {
+			t.Fatalf("expected progress message explaining gh-proxy bypass, got %v", msgs)
+		}
+	})
+
+	// 2. Malformed/non-sha256 API digest is untrusted and must also bypass gh-proxy.
+	t.Run("bypasses gh-proxy on untrusted non-sha256 digest", func(t *testing.T) {
+		urls, _, err, _ := runCase(t, "", "md5:deadbeef", nil)
+		if err != nil {
+			t.Fatalf("expected direct fallback install to succeed, got %v", err)
+		}
+		for _, u := range urls {
+			if strings.HasPrefix(u, ghProxyPrefix) {
+				t.Fatalf("must not use gh-proxy with non-sha256 digest, saw request %s", u)
+			}
+		}
+	})
+
+	// 3. Trusted GitHub API sha256 digest allows gh-proxy and verifies payload before activation.
+	t.Run("uses gh-proxy when official GitHub API supplies sha256 digest", func(t *testing.T) {
+		urls, _, err, _ := runCase(t, "", "sha256:"+validSHA, nil)
+		if err != nil {
+			t.Fatalf("expected verified gh-proxy install to succeed, got %v", err)
+		}
+		usedProxy := false
+		for _, u := range urls {
+			if u == ghProxyPrefix+assetURL {
+				usedProxy = true
+			}
+		}
+		if !usedProxy {
+			t.Fatalf("expected download via gh-proxy when API supplies sha256 digest, urls=%v", urls)
+		}
+	})
+
+	// 4. Tampered bytes from gh-proxy are rejected before activation when verified against API or recipe digest.
+	t.Run("rejects tampered gh-proxy payload before activation", func(t *testing.T) {
+		_, _, err, mgr := runCase(t, "", "sha256:"+validSHA, []byte("tampered-archive-bytes"))
+		if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("expected SHA-256 mismatch error on tampered proxy response, got %v", err)
+		}
+		if installed, _ := mgr.ListInstalled(); len(installed) != 0 {
+			t.Fatalf("tampered install must not activate tool, got %+v", installed)
+		}
+		if _, err := os.Lstat(filepath.Join(mgr.BinDir(), "rg")); !os.IsNotExist(err) {
+			t.Fatalf("tampered install must not create bin symlink, err=%v", err)
+		}
+	})
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

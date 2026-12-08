@@ -179,7 +179,7 @@ func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
 	if key == "python" {
 		commentPrefix = "#"
 	}
-	srv := a.cfg.EffectiveServerForHost(a.workspace().Target().Authority(), key)
+	srv := a.cfg.EffectiveServerForHost(a.workspace().Target().HostKey(), key)
 	return resolvedLanguage{
 		ServerKey:     key,
 		LanguageID:    lang,

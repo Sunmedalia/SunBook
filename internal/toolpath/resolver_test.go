@@ -413,11 +413,13 @@ func TestRelativePATHRejectedAndExplicitRelativeResolvedToAbs(t *testing.T) {
 		}
 	}
 
-	// 3. Explicit relative command with WorkspaceRoot anchors to WorkspaceRoot and returns an absolute path
-	// that executes identically even when Cmd.Dir is set to a completely different directory.
+	// 3. Explicit relative command with Trusted + AllowProjectLocal + WorkspaceRoot anchors to
+	// WorkspaceRoot and returns an absolute path executable from any Cmd.Dir.
 	res, err = r.Resolve(ResolveRequest{
-		Primary:       Candidate{Command: "./.venv/bin/ws-tool"},
-		WorkspaceRoot: otherWS,
+		Primary:           Candidate{Command: "./.venv/bin/ws-tool"},
+		WorkspaceRoot:     otherWS,
+		Trusted:           true,
+		AllowProjectLocal: true,
 	})
 	if err != nil {
 		t.Fatalf("expected explicit workspace-relative command to resolve: %v", err)
@@ -437,9 +439,32 @@ func TestRelativePATHRejectedAndExplicitRelativeResolvedToAbs(t *testing.T) {
 		}
 	}
 
+	// 3b. Infrastructure tools (AllowProjectLocal=false) and untrusted workspaces (Trusted=false)
+	// must reject relative explicit commands even when WorkspaceRoot is provided.
+	if _, err := r.Resolve(ResolveRequest{
+		ToolID:            "rg",
+		Primary:           Candidate{Command: "rg"},
+		ToolOverrides:     map[string]string{"rg": "./.venv/bin/ws-tool"},
+		WorkspaceRoot:     otherWS,
+		Trusted:           true,
+		AllowProjectLocal: false,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected relative tool override to be rejected when AllowProjectLocal=false, got %v", err)
+	}
+	if _, err := r.Resolve(ResolveRequest{
+		Primary:           Candidate{Command: "./.venv/bin/ws-tool"},
+		WorkspaceRoot:     otherWS,
+		Trusted:           false,
+		AllowProjectLocal: true,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected relative explicit command to be rejected in untrusted workspace, got %v", err)
+	}
+
 	// 4. Relative explicit command without WorkspaceRoot must be rejected instead of using arbitrary process cwd.
 	if _, err := r.Resolve(ResolveRequest{
-		Primary: Candidate{Command: "./local-bin/rel-tool"},
+		Primary:           Candidate{Command: "./local-bin/rel-tool"},
+		Trusted:           true,
+		AllowProjectLocal: true,
 	}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected relative command without WorkspaceRoot to be rejected, got %v", err)
 	}

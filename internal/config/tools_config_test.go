@@ -395,3 +395,57 @@ func TestSSHHostServerEmptyFallbacksClearsInheritedAndSurvivesReload(t *testing.
 		t.Fatalf("expected custom-fb fallbacks preserved after reload, got %+v", got)
 	}
 }
+
+func TestRelativeToolOverrideRejectedConsistentlyInConfigAndDoctor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission test")
+	}
+	// 1. config.Load rejects relative overrides for non-project-local tools (global & per-SSH-host).
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"tools":{"rg":"./bin/rg"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "relative paths are not allowed") {
+		t.Fatalf("expected Load to reject relative tools.rg, got %v", err)
+	}
+	if err := os.WriteFile(p, []byte(`{"ssh":{"hosts":{"devbox":{"tools":{"git":"bin/git"}}}}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "relative paths are not allowed") {
+		t.Fatalf("expected Load to reject relative ssh.hosts.devbox.tools.git, got %v", err)
+	}
+
+	// Bare command names, ~/paths, absolute paths, and project-local ruff remain valid.
+	if err := os.WriteFile(p, []byte(`{"tools":{"rg":"custom-rg","git":"~/bin/git","ssh":"/usr/bin/ssh","ruff":"./.venv/bin/ruff"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err != nil {
+		t.Fatalf("expected valid tools overrides to load cleanly, got %v", err)
+	}
+
+	// 2. Even if constructed directly in memory, DoctorWithOptions must reject relative tools.rg
+	// so diagnostics match search.Run / search.ListFiles execution.
+	ws := filepath.Join(t.TempDir(), "ws")
+	relBinDir := filepath.Join(ws, "bin")
+	if err := os.MkdirAll(relBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relBinDir, "rg"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("CONDA_PREFIX", "")
+
+	c := Default()
+	c.Tools = map[string]string{"rg": "./bin/rg"}
+	r := toolpath.NewResolver(c.ToolResolverConfig("", true))
+	out := DoctorWithOptions(c, DoctorOptions{
+		WorkspaceRoot: ws,
+		Trusted:       true,
+		Resolver:      r,
+	})
+	if !strings.Contains(out, "rg                          MISSING") {
+		t.Fatalf("expected DoctorWithOptions to report relative tools.rg as MISSING (matching execution), got:\n%s", out)
+	}
+}

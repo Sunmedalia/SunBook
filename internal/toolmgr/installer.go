@@ -647,7 +647,24 @@ type githubReleaseResponse struct {
 	Assets  []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
+		Digest             string `json:"digest,omitempty"`
 	} `json:"assets"`
+}
+
+func parseGitHubAssetSHA256(digest string) string {
+	d := strings.TrimSpace(digest)
+	if d == "" {
+		return ""
+	}
+	hexPart, ok := strings.CutPrefix(strings.ToLower(d), "sha256:")
+	if !ok {
+		return ""
+	}
+	hexPart = strings.TrimSpace(hexPart)
+	if !sha256HexPattern.MatchString(hexPart) {
+		return ""
+	}
+	return hexPart
 }
 
 func (m *Manager) installGitHubRelease(ctx context.Context, stagingDir string, recipe Recipe, st Strategy, emit func(string, string)) (string, error) {
@@ -685,11 +702,12 @@ func (m *Manager) installGitHubRelease(ctx context.Context, stagingDir string, r
 		return "", fmt.Errorf("decode release metadata: %w", err)
 	}
 
-	var assetName, assetURL string
+	var assetName, assetURL, assetDigest string
 	for _, a := range rel.Assets {
 		if matched, _ := path.Match(pattern, a.Name); matched {
 			assetName = a.Name
 			assetURL = a.BrowserDownloadURL
+			assetDigest = a.Digest
 			break
 		}
 	}
@@ -700,9 +718,26 @@ func (m *Manager) installGitHubRelease(ctx context.Context, stagingDir string, r
 		return "", fmt.Errorf("refusing download from untrusted host: %s", assetURL)
 	}
 
+	// Only accept a SHA-256 digest pinned in the recipe or published directly by
+	// GitHub's official Releases API. Never route executable binary downloads
+	// through a third-party proxy without a trusted publisher digest to verify.
+	expectedSHA := strings.TrimSpace(st.SHA256[plat])
+	if apiSHA := parseGitHubAssetSHA256(assetDigest); apiSHA != "" {
+		if expectedSHA != "" && !strings.EqualFold(expectedSHA, apiSHA) {
+			return "", fmt.Errorf("SHA-256 conflict for %s: recipe pins %s but release metadata reports %s", assetName, expectedSHA, apiSHA)
+		}
+		if expectedSHA == "" {
+			expectedSHA = apiSHA
+		}
+	}
+
 	downloadURL := assetURL
 	if m.UseGHProxy && strings.HasPrefix(assetURL, "https://github.com/") {
-		downloadURL = ghProxyPrefix + assetURL
+		if expectedSHA != "" {
+			downloadURL = ghProxyPrefix + assetURL
+		} else {
+			emit("download", "No trusted SHA-256 digest available; bypassing gh-proxy and downloading directly from GitHub…")
+		}
 	}
 	emit("download", fmt.Sprintf("Downloading %s (%s)…", assetName, rel.TagName))
 
@@ -715,11 +750,11 @@ func (m *Manager) installGitHubRelease(ctx context.Context, stagingDir string, r
 		return "", err
 	}
 
-	if expected := strings.TrimSpace(st.SHA256[plat]); expected != "" {
+	if expectedSHA != "" {
 		sum := sha256.Sum256(data)
 		actual := hex.EncodeToString(sum[:])
-		if !strings.EqualFold(actual, expected) {
-			return "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", assetName, actual, expected)
+		if !strings.EqualFold(actual, expectedSHA) {
+			return "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", assetName, actual, expectedSHA)
 		}
 	}
 

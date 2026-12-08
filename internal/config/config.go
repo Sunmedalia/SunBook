@@ -337,6 +337,14 @@ func Load(path string) (Config, error) {
 	if err = c.normalizeSSH(); err != nil {
 		return c, err
 	}
+	if err = validateToolsMap("tools", c.Tools); err != nil {
+		return c, err
+	}
+	for host, hc := range c.SSH.Hosts {
+		if err = validateToolsMap("ssh.hosts."+host+".tools", hc.Tools); err != nil {
+			return c, err
+		}
+	}
 	return c, nil
 }
 func (c Config) AutoTriggerCompletion() bool {
@@ -539,6 +547,36 @@ func (c Config) ToolResolverConfig(host string, disableSystemProbe bool) toolpat
 	}
 }
 
+// ValidateToolOverridePath checks whether raw is a valid value for tools.<toolID>.
+// Non-project-local tools (such as rg, git, ssh, and managed installer runtimes)
+// must be a bare command name, absolute path, or ~/path so diagnostics and
+// execution never diverge across working directories.
+func ValidateToolOverridePath(toolID, raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" || toolID == "ruff" {
+		return nil
+	}
+	if s == "~" || strings.HasPrefix(s, "~/") || (filepath.Separator == '\\' && strings.HasPrefix(s, `~\`)) {
+		return nil
+	}
+	if !strings.ContainsRune(s, '/') && (filepath.Separator == '/' || !strings.ContainsRune(s, filepath.Separator)) {
+		return nil
+	}
+	if filepath.IsAbs(s) {
+		return nil
+	}
+	return fmt.Errorf("tools.%s must be a bare command name, absolute path, or ~/path (relative paths are not allowed)", toolID)
+}
+
+func validateToolsMap(prefix string, tools map[string]string) error {
+	for id, raw := range tools {
+		if err := ValidateToolOverridePath(id, raw); err != nil {
+			return fmt.Errorf("%s.%s: %w", prefix, id, err)
+		}
+	}
+	return nil
+}
+
 func hasJSONKeyFold(m map[string]json.RawMessage, target string) bool {
 	for k := range m {
 		if strings.EqualFold(k, target) {
@@ -628,10 +666,14 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		if cmdName == "" {
 			continue
 		}
+		wsRoot := ""
+		if tool.projectLocal {
+			wsRoot = opts.WorkspaceRoot
+		}
 		res, e := r.Resolve(toolpath.ResolveRequest{
 			ToolID:            tool.id,
 			Primary:           toolpath.Candidate{Command: cmdName},
-			WorkspaceRoot:     opts.WorkspaceRoot,
+			WorkspaceRoot:     wsRoot,
 			Trusted:           opts.Trusted,
 			AllowProjectLocal: tool.projectLocal,
 			PythonPath:        c.PythonPath,

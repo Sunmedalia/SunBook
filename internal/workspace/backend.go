@@ -6,6 +6,7 @@ package workspace
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
 
 	"sunbook/internal/config"
@@ -55,6 +56,19 @@ func (t Target) Authority() string {
 		return t.DisplayHost
 	}
 	return t.Host
+}
+
+// HostKey returns the SSH host alias/hostname used to index ssh.hosts
+// configuration overrides (e.g., "devbox" for "alice@devbox:2222"), or "" for
+// local workspaces. Use Authority() for session, trust, and display identity.
+func (t Target) HostKey() string {
+	if !t.IsRemote {
+		return ""
+	}
+	if h := strings.TrimSpace(t.Host); h != "" {
+		return h
+	}
+	return t.Authority()
 }
 
 // FileInfo is a serializable snapshot of os.FileInfo.
