@@ -321,3 +321,65 @@ func TestPluginPackSystemMonitorDarwinMachGuardAndMetrics(t *testing.T) {
 		t.Fatalf("packaged darwin system-monitor fell back to load-average estimate:\n%s", output)
 	}
 }
+
+func TestPluginPackWindowsTargetsAndVerifyCatalog(t *testing.T) {
+	pluginsDir, err := filepath.Abs("../../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(t.TempDir(), "mp-win")
+	const baseURL = "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.1.0"
+
+	if err := run([]string{
+		"package",
+		"--plugins-dir", pluginsDir,
+		"--plugin", "text-tools",
+		"--targets", "windows/amd64,windows/arm64",
+		"--base-url", baseURL,
+		"--output", outDir,
+	}); err != nil {
+		t.Fatalf("package windows targets failed: %v", err)
+	}
+
+	// Verify catalog succeeds when required Windows platforms, PE MZ headers, and checksums match.
+	catalogPath := filepath.Join(outDir, "index-v2.json")
+	packagesDir := filepath.Join(outDir, "packages")
+	checksumsPath := filepath.Join(outDir, "SHA256SUMS")
+	if err := run([]string{
+		"verify-catalog",
+		"--catalog", catalogPath,
+		"--packages-dir", packagesDir,
+		"--checksums", checksumsPath,
+		"--require-platforms", "windows/amd64,windows/arm64",
+	}); err != nil {
+		t.Fatalf("verify-catalog failed on valid windows bundle: %v", err)
+	}
+
+	// Missing required platform must be rejected.
+	if err := run([]string{
+		"verify-catalog",
+		"--catalog", catalogPath,
+		"--packages-dir", packagesDir,
+		"--require-platforms", "windows/amd64,linux/amd64",
+	}); err == nil || !strings.Contains(err.Error(), "missing required platform linux/amd64") {
+		t.Fatalf("expected missing required platform error, got %v", err)
+	}
+
+	// Duplicate SHA256SUMS entry (like un-deduplicated declarative merges) must be rejected.
+	origSums, err := os.ReadFile(checksumsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupSumsPath := filepath.Join(outDir, "SHA256SUMS.dup")
+	if err := os.WriteFile(dupSumsPath, append(append([]byte(nil), origSums...), origSums...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{
+		"verify-catalog",
+		"--catalog", catalogPath,
+		"--packages-dir", packagesDir,
+		"--checksums", dupSumsPath,
+	}); err == nil || !strings.Contains(err.Error(), "duplicate checksum entry") {
+		t.Fatalf("expected duplicate checksum error, got %v", err)
+	}
+}

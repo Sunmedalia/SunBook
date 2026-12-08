@@ -82,6 +82,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
@@ -96,12 +99,20 @@ jobs:
             --targets windows/amd64,windows/arm64 \
             --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
             --output dist/marketplace-windows
-      - name: Verify packaged Windows system-monitor reports native metrics
+      - name: Verify all packaged Windows plugins with sunbook.exe --check-plugin
         shell: bash
         run: |
+          go build -trimpath -ldflags "-s -w" -o sunbook.exe ./cmd/sunbook
           tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          unzip -q dist/marketplace-windows/packages/system-monitor-*-windows-amd64.zip -d "$tmp"
+          trap 'rm -rf "$tmp" sunbook.exe' EXIT
+          for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete; do
+            unzip -q dist/marketplace-windows/packages/${id}-*-windows-amd64.zip -d "$tmp"
+            ./sunbook.exe --check-plugin "$(cygpath -w "$tmp/$id")"
+          done
+          for id in lsp-rust lsp-clangd lsp-java; do
+            unzip -q dist/marketplace-windows/packages/${id}-*.zip -d "$tmp"
+            ./sunbook.exe --check-plugin "$(cygpath -w "$tmp/$id")"
+          done
           out=$(printf '%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["statusbar.v1","preview.markdown","preview.markdown.static"]}}' \
             '{"jsonrpc":"2.0","id":2,"method":"execute","params":{"command":"dashboard"}}' \
@@ -149,8 +160,13 @@ jobs:
           go run ./cmd/pluginpack merge-catalog \
             --inputs dist/marketplace-linux/index-v2.json,dist/marketplace-darwin/index-v2.json,dist/marketplace-windows/index-v2.json \
             --output dist/marketplace/index-v2.json
-          cat dist/marketplace-linux/SHA256SUMS dist/marketplace-darwin/SHA256SUMS dist/marketplace-windows/SHA256SUMS | sort > dist/marketplace/SHA256SUMS
+          cat dist/marketplace-linux/SHA256SUMS dist/marketplace-darwin/SHA256SUMS dist/marketplace-windows/SHA256SUMS | sort -u > dist/marketplace/SHA256SUMS
           (cd dist/marketplace && sha256sum --check SHA256SUMS)
+          go run ./cmd/pluginpack verify-catalog \
+            --catalog dist/marketplace/index-v2.json \
+            --packages-dir dist/marketplace/packages \
+            --checksums dist/marketplace/SHA256SUMS \
+            --require-platforms darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64
       - uses: actions/upload-artifact@v4
         with:
           name: sunbook-plugins-marketplace-v2

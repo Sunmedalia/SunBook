@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
@@ -414,6 +415,10 @@ func (m Manifest) validateLanguageServers(dir string, permissions map[string]boo
 }
 
 func validateRelativePluginBinary(dir, relCmd string) (string, error) {
+	return validateRelativePluginBinaryForOS(goruntime.GOOS, dir, relCmd, openPluginFile)
+}
+
+func validateRelativePluginBinaryForOS(goos, dir, relCmd string, opener func(string) (*os.File, error)) (string, error) {
 	if len(relCmd) > 256 || strings.ContainsRune(relCmd, 0) || strings.Contains(relCmd, `\`) {
 		return "", errors.New("invalid relative language server binary path")
 	}
@@ -422,17 +427,20 @@ func validateRelativePluginBinary(dir, relCmd string) (string, error) {
 		return "", errors.New("relative language server binary must stay inside the plugin directory")
 	}
 	full := filepath.Join(dir, clean)
-	f, err := openPluginFile(full)
-	if err != nil && goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(full), ".exe") {
-		if f2, err2 := openPluginFile(full + ".exe"); err2 == nil {
-			f, err, full = f2, nil, full+".exe"
+	candidates := []string{full}
+	if goos == "windows" && !hasWindowsExecExt(full) {
+		candidates = []string{full + ".exe", full + ".com", full + ".cmd", full + ".bat", full}
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		f, err := opener(cand)
+		if err == nil {
+			_ = f.Close()
+			return cand, nil
 		}
+		lastErr = err
 	}
-	if err != nil {
-		return "", fmt.Errorf("relative language server binary %q: %w", relCmd, err)
-	}
-	_ = f.Close()
-	return full, nil
+	return "", fmt.Errorf("relative language server binary %q: %w", relCmd, lastErr)
 }
 
 func validateArgTemplates(arg string) error {

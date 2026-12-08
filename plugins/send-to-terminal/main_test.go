@@ -86,3 +86,97 @@ func TestSendToAgentAndShellFormatting(t *testing.T) {
 		t.Fatalf("custom agent pattern failed: %+v err=%v", customRes, err)
 	}
 }
+
+func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
+	p := newPlugin()
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"terminal.write.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		path      string
+		shell     string
+		workspace *sunbookplugin.WorkspaceContext
+		wantText  string
+	}{
+		{
+			name:     "cmd_clean_windows_path",
+			path:     `C:\Users\alice\main.go`,
+			shell:    "cmd.exe",
+			wantText: `C:\Users\alice\main.go `,
+		},
+		{
+			name:     "cmd_spaced_windows_path",
+			path:     `C:\Users\My Name\main.go`,
+			shell:    "cmd.exe",
+			wantText: `"C:\Users\My Name\main.go" `,
+		},
+		{
+			name:     "pwsh_clean_windows_path",
+			path:     `C:\Users\alice\script.ps1`,
+			shell:    "pwsh.exe",
+			wantText: `C:\Users\alice\script.ps1 `,
+		},
+		{
+			name:     "pwsh_spaced_and_single_quote_path",
+			path:     `C:\Users\O'Brien\my script.ps1`,
+			shell:    "powershell.exe",
+			wantText: `'C:\Users\O''Brien\my script.ps1' `,
+		},
+		{
+			name:     "git_bash_on_windows_uses_posix_quoting",
+			path:     `/c/Users/My Name/main.go`,
+			shell:    "bash.exe",
+			wantText: `'/c/Users/My Name/main.go' `,
+		},
+		{
+			name:      "no_terminal_uses_windows_workspace_os",
+			path:      `C:\Users\My Name\app.cs`,
+			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			wantText:  `"C:\Users\My Name\app.cs" `,
+		},
+		{
+			name:      "remote_linux_workspace_uses_posix_quoting",
+			path:      `/srv/my app/main.go`,
+			workspace: &sunbookplugin.WorkspaceContext{IsRemote: true, OS: "linux", Arch: "amd64"},
+			wantText:  `'/srv/my app/main.go' `,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{
+				"command":  "send",
+				"document": sunbookplugin.Document{Path: tc.path, Text: "x\n"},
+			}
+			if tc.shell != "" {
+				payload["terminals"] = []sunbookplugin.TerminalInfo{{ID: 1, Active: true, Shell: tc.shell, Foreground: tc.shell}}
+			}
+			if tc.workspace != nil {
+				payload["workspace"] = tc.workspace
+			}
+			res, err := execSend(t, p, payload)
+			if err != nil || res.Terminal == nil || res.Terminal.Text != tc.wantText {
+				t.Fatalf("got (%+v, %v), want Terminal.Text=%q", res, err, tc.wantText)
+			}
+		})
+	}
+
+	if got := inferLanguage(`C:\scripts\deploy.ps1`); got != "powershell" {
+		t.Fatalf("inferLanguage(.ps1) = %q, want powershell", got)
+	}
+	if got := inferLanguage(`C:\scripts\build.cmd`); got != "bat" {
+		t.Fatalf("inferLanguage(.cmd) = %q, want bat", got)
+	}
+	if got := inferLanguage(`C:\src\Program.cs`); got != "csharp" {
+		t.Fatalf("inferLanguage(.cs) = %q, want csharp", got)
+	}
+	if got := baseNameAnySep(`C:\Users\dev\Makefile`); got != "Makefile" {
+		t.Fatalf("baseNameAnySep = %q, want Makefile", got)
+	}
+}

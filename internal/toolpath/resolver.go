@@ -826,33 +826,39 @@ func findInDir(dir, name string) (string, bool) {
 }
 
 func checkExecutablePath(path string) (string, bool) {
+	return checkExecutablePathForOS(runtime.GOOS, path, os.Stat)
+}
+
+func checkExecutablePathForOS(goos, path string, statFn func(string) (os.FileInfo, error)) (string, bool) {
 	if path == "" || !filepath.IsAbs(path) {
 		return "", false
 	}
 	path = filepath.Clean(path)
-	if isExecutableFile(path) {
-		return path, true
+	isExec := func(p string) bool {
+		st, err := statFn(p)
+		if err != nil || st == nil || st.IsDir() {
+			return false
+		}
+		if goos == "windows" {
+			return true
+		}
+		return st.Mode().Perm()&0111 != 0
 	}
-	if runtime.GOOS == "windows" && filepath.Ext(path) == "" {
+	if goos == "windows" && filepath.Ext(path) == "" {
+		// On Windows, prefer executable extensions (.exe/.cmd/.bat/.com) ahead of
+		// an extensionless file so npm/Mason/Scoop directories containing both a
+		// POSIX sh shim and a Windows .cmd/.exe always select the Windows entry.
 		for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
 			cand := path + ext
-			if isExecutableFile(cand) {
+			if isExec(cand) {
 				return cand, true
 			}
 		}
 	}
+	if isExec(path) {
+		return path, true
+	}
 	return "", false
-}
-
-func isExecutableFile(path string) bool {
-	st, err := os.Stat(path)
-	if err != nil || st.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	return st.Mode().Perm()&0111 != 0
 }
 
 type ctxKey struct{}

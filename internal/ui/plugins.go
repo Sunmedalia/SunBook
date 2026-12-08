@@ -1803,9 +1803,11 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 	y := r.Y + 1
 	endY := r.Y + r.H
 	if y < endY {
-		runtimeTag := "sandbox"
+		runtimeTag := "process"
 		if sel.Entry.Manifest.IsDeclarative() {
 			runtimeTag = "lsp"
+		} else if plugin.HasOSSandbox() {
+			runtimeTag = "sandbox"
 		}
 		permLine := pluginPermissionSummary(sel.Entry.Manifest) + " · " + runtimeTag
 		a.put(r.X+1, y, r.W-2, fitLabel(permLine, r.W-2), a.chrome.Foreground(a.colors.muted))

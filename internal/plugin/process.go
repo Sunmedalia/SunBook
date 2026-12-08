@@ -385,16 +385,20 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 	}
 	argv := entry.Manifest.Command
 	executable := argv[0]
+	args := append([]string(nil), argv[1:]...)
 	if filepath.IsAbs(executable) || strings.ContainsAny(executable, `/\`) {
 		if !filepath.IsAbs(executable) {
 			executable = filepath.Join(entry.Directory, filepath.FromSlash(executable))
 		}
-		if goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(executable), ".exe") {
-			if _, statErr := os.Stat(executable); statErr != nil {
-				if _, exeErr := os.Stat(executable + ".exe"); exeErr == nil {
-					executable += ".exe"
-				}
-			}
+		executable = resolveRelativeExecutableForOS(goruntime.GOOS, executable, os.Stat)
+	} else if goruntime.GOOS == "windows" && strings.EqualFold(executable, "python3") {
+		pyExe, prefixArgs, ok := resolveWindowsPython3(ctx)
+		if !ok {
+			return nil, errors.New("python3 runtime not found on Windows; install Python 3 (python3, python, or py -3) or install the native Go plugin from Store")
+		}
+		executable = pyExe
+		if len(prefixArgs) > 0 {
+			args = append(prefixArgs, args...)
 		}
 	} else {
 		var err error
@@ -433,7 +437,7 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 			os.RemoveAll(scratch)
 		}
 	}()
-	cmd, err := isolatedCommand(entry, executable, scratch)
+	cmd, err := isolatedCommand(entry, executable, args, scratch)
 	if err != nil {
 		return nil, err
 	}

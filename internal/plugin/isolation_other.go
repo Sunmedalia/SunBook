@@ -12,6 +12,11 @@ func FileAccessDescription() string {
 	return "Files: current user access; no OS filesystem sandbox"
 }
 
-func isolatedCommand(entry Entry, executable, scratch string) (*exec.Cmd, error) {
-	return exec.Command(executable, entry.Manifest.Command[1:]...), nil
+// HasOSSandbox reports whether the host enforces an OS-level filesystem sandbox.
+func HasOSSandbox() bool {
+	return false
+}
+
+func isolatedCommand(_ Entry, executable string, args []string, _ string) (*exec.Cmd, error) {
+	return exec.Command(executable, args...), nil
 }

@@ -308,6 +308,10 @@ func detectDefaultShell() string {
 }
 
 func scanWellKnownToolchains(home string, clientEnv map[string]string, detectMason bool) []ProbedDir {
+	return scanWellKnownToolchainsForOS(runtime.GOOS, home, clientEnv, detectMason)
+}
+
+func scanWellKnownToolchainsForOS(goos, home string, clientEnv map[string]string, detectMason bool) []ProbedDir {
 	envOr := func(key string) string {
 		if v := strings.TrimSpace(clientEnv[key]); v != "" {
 			return v
@@ -329,6 +333,14 @@ func scanWellKnownToolchains(home string, clientEnv map[string]string, detectMas
 		}
 		add(filepath.Join(home, ".local", "bin"), "local-bin")
 		add(filepath.Join(home, ".pyenv", "shims"), "pyenv")
+		if goos == "windows" {
+			add(filepath.Join(home, ".pyenv", "pyenv-win", "shims"), "pyenv")
+			add(filepath.Join(home, "scoop", "shims"), "scoop")
+			for _, condaRoot := range []string{"miniforge3", "miniconda3", "anaconda3"} {
+				add(filepath.Join(home, condaRoot, "Scripts"), "conda")
+				add(filepath.Join(home, condaRoot), "conda")
+			}
+		}
 		add(filepath.Join(home, "miniforge3", "bin"), "conda")
 		add(filepath.Join(home, "miniconda3", "bin"), "conda")
 		add(filepath.Join(home, "anaconda3", "bin"), "conda")
@@ -350,7 +362,7 @@ func scanWellKnownToolchains(home string, clientEnv map[string]string, detectMas
 			add(pnpmHome, "pnpm")
 			add(filepath.Join(pnpmHome, "bin"), "pnpm")
 		}
-		if runtime.GOOS == "darwin" {
+		if goos == "darwin" {
 			add(filepath.Join(home, "Library", "pnpm"), "pnpm")
 			add(filepath.Join(home, "Library", "pnpm", "bin"), "pnpm")
 			add(filepath.Join(home, "Library", "Application Support", "fnm", "aliases", "default", "bin"), "fnm")
@@ -395,11 +407,37 @@ func scanWellKnownToolchains(home string, clientEnv map[string]string, detectMas
 		}
 	}
 
+	if goroot := envOr("GOROOT"); goroot != "" {
+		add(filepath.Join(goroot, "bin"), "go")
+	}
+
 	// System / package-manager locations
-	if runtime.GOOS != "windows" {
-		if goroot := envOr("GOROOT"); goroot != "" {
-			add(filepath.Join(goroot, "bin"), "go")
+	if goos == "windows" {
+		if appData := envOr("APPDATA"); appData != "" {
+			add(filepath.Join(appData, "npm"), "npm")
 		}
+		if localAppData := envOr("LOCALAPPDATA"); localAppData != "" {
+			add(filepath.Join(localAppData, "pnpm"), "pnpm")
+			for _, pyDir := range discoverWindowsPythonDirs(filepath.Join(localAppData, "Programs", "Python")) {
+				add(pyDir, "python")
+			}
+			if detectMason {
+				add(filepath.Join(localAppData, "nvim-data", "mason", "bin"), "mason")
+			}
+		}
+		programData := envOr("ProgramData")
+		if programData == "" {
+			programData = `C:\ProgramData`
+		}
+		add(filepath.Join(programData, "chocolatey", "bin"), "chocolatey")
+		programFiles := envOr("ProgramFiles")
+		if programFiles == "" {
+			programFiles = `C:\Program Files`
+		}
+		add(filepath.Join(programFiles, "LLVM", "bin"), "llvm")
+		add(filepath.Join(programFiles, "Go", "bin"), "go")
+		add(filepath.Join(programFiles, "nodejs"), "node")
+	} else {
 		add("/opt/homebrew/bin", "homebrew")
 		add("/opt/homebrew/sbin", "homebrew")
 		add("/usr/local/go/bin", "go")
@@ -408,6 +446,49 @@ func scanWellKnownToolchains(home string, clientEnv map[string]string, detectMas
 		add("/home/linuxbrew/.linuxbrew/bin", "homebrew")
 	}
 	return dirs
+}
+
+// discoverWindowsPythonDirs returns installed Python 3 directories (and their
+// Scripts subdirectories) under %LOCALAPPDATA%\Programs\Python ordered newest first.
+func discoverWindowsPythonDirs(root string) []string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	type pyInstall struct {
+		minor int
+		dir   string
+	}
+	var installs []pyInstall
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, "python3") {
+			continue
+		}
+		rest := lower[len("python3"):]
+		rest = strings.TrimSuffix(rest, "-32")
+		rest = strings.TrimSuffix(rest, "-arm64")
+		minor, err := strconv.Atoi(rest)
+		if err != nil || minor < 0 {
+			continue
+		}
+		installs = append(installs, pyInstall{minor: minor, dir: filepath.Join(root, name)})
+	}
+	slices.SortFunc(installs, func(a, b pyInstall) int {
+		if c := cmp.Compare(b.minor, a.minor); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.dir, b.dir)
+	})
+	out := make([]string, 0, len(installs)*2)
+	for _, inst := range installs {
+		out = append(out, inst.dir, filepath.Join(inst.dir, "Scripts"))
+	}
+	return out
 }
 
 // discoverNVMNodeBins returns up to two Node bin directories under nvmDir:

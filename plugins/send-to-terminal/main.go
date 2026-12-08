@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -16,6 +17,7 @@ var extensionLanguages = map[string]string{
 	".rs": "rust", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp",
 	".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".swift": "swift",
 	".rb": "ruby", ".php": "php", ".sh": "sh", ".bash": "bash", ".zsh": "zsh", ".fish": "fish",
+	".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell", ".bat": "bat", ".cmd": "bat", ".cs": "csharp",
 	".json": "json", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".xml": "xml",
 	".html": "html", ".htm": "html", ".css": "css", ".scss": "scss", ".less": "less",
 	".sql": "sql", ".md": "markdown", ".markdown": "markdown", ".proto": "protobuf",
@@ -129,11 +131,22 @@ func parseConfig(ctx *sunbookplugin.CallContext) (sendConfig, error) {
 	}, nil
 }
 
+func baseNameAnySep(path string) string {
+	trimmed := strings.TrimRight(path, `/\`)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
 func inferLanguage(path string) string {
 	if path == "" {
 		return ""
 	}
-	base := strings.ToLower(filepath.Base(path))
+	base := strings.ToLower(baseNameAnySep(path))
 	if lang, ok := basenameLanguages[base]; ok {
 		return lang
 	}
@@ -348,6 +361,69 @@ func shlexQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
+func cmdQuote(s string) string {
+	if s == "" {
+		return `""`
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '@' || c == '+' || c == '=' || c == ':' || c == ',' || c == '.' || c == '/' || c == '\\' || c == '-'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+func powershellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '+' || c == '=' || c == ':' || c == '.' || c == '/' || c == '\\' || c == '-'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quotePathForShell(path, shell, targetOS string) string {
+	shellName := strings.TrimSuffix(strings.ToLower(baseNameAnySep(strings.TrimSpace(shell))), ".exe")
+	switch shellName {
+	case "bash", "zsh", "sh", "fish", "ash", "dash", "ksh", "csh", "tcsh":
+		return shlexQuote(path)
+	case "cmd":
+		return cmdQuote(path)
+	case "pwsh", "powershell":
+		return powershellQuote(path)
+	}
+	osName := strings.ToLower(strings.TrimSpace(targetOS))
+	if osName == "" {
+		osName = runtime.GOOS
+	}
+	if osName == "windows" {
+		if strings.ContainsAny(path, "$`") {
+			return powershellQuote(path)
+		}
+		return cmdQuote(path)
+	}
+	return shlexQuote(path)
+}
+
 func isAgentTerminal(term sunbookplugin.TerminalInfo, customPatterns []string) bool {
 	if term.Exited {
 		return false
@@ -358,8 +434,8 @@ func isAgentTerminal(term sunbookplugin.TerminalInfo, customPatterns []string) b
 	if len(customPatterns) == 0 {
 		return false
 	}
-	fg := strings.ToLower(term.Foreground)
-	shell := strings.ToLower(term.Shell)
+	fg := strings.TrimSuffix(strings.ToLower(term.Foreground), ".exe")
+	shell := strings.TrimSuffix(strings.ToLower(term.Shell), ".exe")
 	title := strings.ToLower(term.Title)
 	for _, pat := range customPatterns {
 		if fg != "" && strings.Contains(fg, pat) {
@@ -404,7 +480,7 @@ func selectionSummary(chunks []selectionChunk) string {
 }
 
 type deliverOpts struct {
-	buildTerminalPayload func() (string, error)
+	buildTerminalPayload func(target *sunbookplugin.TerminalInfo) (string, error)
 	buildAgentPayload    func() (string, error)
 	summary              string
 	cfg                  sendConfig
@@ -456,8 +532,13 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 		agentTitle = "Send Selection to Agent Input"
 	}
 
+	fallbackTarget := active
+	if fallbackTarget == nil && len(running) > 0 {
+		fallbackTarget = &running[0]
+	}
+
 	if opts.forceChoose {
-		tp, err := opts.buildTerminalPayload()
+		tp, err := opts.buildTerminalPayload(fallbackTarget)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -540,7 +621,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 	}
 
 	if opts.cfg.strategy == "ask" && len(running) > 1 {
-		tp, err := opts.buildTerminalPayload()
+		tp, err := opts.buildTerminalPayload(fallbackTarget)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -640,7 +721,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 				},
 			}, nil
 		}
-		tp, err := opts.buildTerminalPayload()
+		tp, err := opts.buildTerminalPayload(target)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -667,7 +748,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 		}, nil
 	}
 
-	tp, err := opts.buildTerminalPayload()
+	tp, err := opts.buildTerminalPayload(nil)
 	if err != nil {
 		return sunbookplugin.Result{}, err
 	}
@@ -701,7 +782,7 @@ func sendChunks(ctx *sunbookplugin.CallContext, chunks []selectionChunk, cfg sen
 		}
 		return payload, nil
 	}
-	buildTerm := func() (string, error) {
+	buildTerm := func(_ *sunbookplugin.TerminalInfo) (string, error) {
 		var payload string
 		var err error
 		if refOnly {
@@ -737,9 +818,13 @@ func sendChunks(ctx *sunbookplugin.CallContext, chunks []selectionChunk, cfg sen
 
 func sendFilePath(ctx *sunbookplugin.CallContext, cfg sendConfig) (sunbookplugin.Result, error) {
 	path := strings.TrimSpace(ctx.Document.Path)
-	base := filepath.Base(path)
+	base := baseNameAnySep(path)
 	if base == "" || base == "." {
 		base = path
+	}
+	targetOS := ""
+	if ctx.Workspace != nil {
+		targetOS = ctx.Workspace.OS
 	}
 	buildAgent := func() (string, error) {
 		payload := "@" + path + " "
@@ -748,8 +833,12 @@ func sendFilePath(ctx *sunbookplugin.CallContext, cfg sendConfig) (sunbookplugin
 		}
 		return payload, nil
 	}
-	buildTerm := func() (string, error) {
-		payload := shlexQuote(path) + " "
+	buildTerm := func(target *sunbookplugin.TerminalInfo) (string, error) {
+		shell := ""
+		if target != nil {
+			shell = target.Shell
+		}
+		payload := quotePathForShell(path, shell, targetOS) + " "
 		if err := checkPayloadSize(payload, cfg.maxBytes); err != nil {
 			return "", err
 		}

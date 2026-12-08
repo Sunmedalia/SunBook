@@ -481,3 +481,40 @@ func TestRelativePATHRejectedAndExplicitRelativeResolvedToAbs(t *testing.T) {
 		t.Fatalf("expected relative extraPaths/probed dir to be rejected, got %v", err)
 	}
 }
+
+func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate an npm/mason/scoop bin directory containing both an extensionless
+	// POSIX shell shim and Windows .cmd / .exe wrappers.
+	shShim := filepath.Join(dir, "pyright-langserver")
+	cmdShim := filepath.Join(dir, "pyright-langserver.cmd")
+	if err := os.WriteFile(shShim, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cmdShim, []byte("@echo off\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotWin, ok := checkExecutablePathForOS("windows", shShim, os.Stat)
+	if !ok || gotWin != cmdShim {
+		t.Fatalf("windows checkExecutablePath = (%q, %v), want (%q, true)", gotWin, ok, cmdShim)
+	}
+	gotUnix, ok := checkExecutablePathForOS("linux", shShim, os.Stat)
+	if !ok || gotUnix != shShim {
+		t.Fatalf("linux checkExecutablePath = (%q, %v), want (%q, true)", gotUnix, ok, shShim)
+	}
+
+	// .exe takes priority over .cmd and extensionless sh shim.
+	exeBin := filepath.Join(dir, "clangd.exe")
+	cmdBin := filepath.Join(dir, "clangd.cmd")
+	plainBin := filepath.Join(dir, "clangd")
+	for _, f := range []string{plainBin, cmdBin, exeBin} {
+		if err := os.WriteFile(f, []byte("x"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotExe, ok := checkExecutablePathForOS("windows", plainBin, os.Stat)
+	if !ok || gotExe != exeBin {
+		t.Fatalf("windows .exe precedence = (%q, %v), want (%q, true)", gotExe, ok, exeBin)
+	}
+}

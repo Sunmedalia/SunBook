@@ -303,3 +303,23 @@ func TestSplitArgsAndBooleanSettingsAndLSPResolve(t *testing.T) {
 		t.Fatalf("unexpected bound initOptions: %#v", res2.InitializationOptions)
 	}
 }
+
+func TestValidateRelativePluginBinaryPrefersWindowsExecExt(t *testing.T) {
+	dir := t.TempDir()
+	unixPath := filepath.Join(dir, "srv")
+	winExePath := filepath.Join(dir, "srv.exe")
+	if err := os.WriteFile(unixPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(winExePath, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gotWin, err := validateRelativePluginBinaryForOS("windows", dir, "./srv", openPluginFile)
+	if err != nil || gotWin != winExePath {
+		t.Fatalf("windows relative LSP binary = (%q, %v), want %q", gotWin, err, winExePath)
+	}
+	gotUnix, err := validateRelativePluginBinaryForOS("linux", dir, "./srv", openPluginFile)
+	if err != nil || gotUnix != unixPath {
+		t.Fatalf("linux relative LSP binary = (%q, %v), want %q", gotUnix, err, unixPath)
+	}
+}
