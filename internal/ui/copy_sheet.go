@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/rivo/uniseg"
@@ -536,11 +538,74 @@ func writeCopySheetStyleSGR(b *strings.Builder, st tcell.Style) {
 	}
 }
 
+// copySheetHostRowCounter tracks a conservative upper bound on how many screen
+// rows a wrapped logical line can occupy across host terminals with differing
+// Unicode width tables (e.g. xterm.js default Unicode 6 vs Unicode 11/15, where
+// multi-codepoint ZWJ emoji sequences may be rendered unjoined).
+type copySheetHostRowCounter struct {
+	w    int
+	rows int
+	col  int
+}
+
+func (c *copySheetHostRowCounter) advance(s string) {
+	if c.w <= 0 || s == "" {
+		return
+	}
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		str := g.Str()
+		if len(str) == 1 && str[0] < 0x80 {
+			if c.col+1 > c.w {
+				c.rows++
+				c.col = 0
+			}
+			c.col++
+			continue
+		}
+		if utf8.RuneCountInString(str) == 1 {
+			gw := max(1, g.Width())
+			if c.col > 0 && c.col+gw > c.w {
+				c.rows++
+				c.col = 0
+			}
+			c.col += gw
+			continue
+		}
+		// Multi-rune cluster (ZWJ emoji, flags, skin-tone modifiers): estimate
+		// width as if an older host terminal renders each non-zero-width rune
+		// separately so emitting additional lines never scrolls line 0 off top.
+		advanced := false
+		for _, r := range str {
+			if r == '\u200d' || r == '\ufe0e' || r == '\ufe0f' || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+				continue
+			}
+			rw := max(1, uniseg.StringWidth(string(r)))
+			if c.col > 0 && c.col+rw > c.w {
+				c.rows++
+				c.col = 0
+			}
+			c.col += rw
+			advanced = true
+		}
+		if !advanced {
+			gw := max(1, g.Width())
+			if c.col > 0 && c.col+gw > c.w {
+				c.rows++
+				c.col = 0
+			}
+			c.col += gw
+		}
+	}
+}
+
 // writeCopySheetFrameToTTY writes the Native Copy Sheet directly to the host
 // TTY so wrapped logical lines rely on host-terminal soft wrapping (DECAWM,
-// CSI ?7h) instead of explicit per-row cursor moves. That allows xterm.js and
-// other terminal emulators to set isWrapped=true on continuation rows so
-// browser drag-selection reproduces long lines without extra newlines.
+// CSI ?7h) and relative CR+LF flow inside DECSTBM (CSI 1;bodyHr) rather than
+// absolute per-line cursor row coordinates predicted by uniseg. That keeps
+// xterm.js isWrapped=true on continuation rows and prevents blank gaps or
+// overwritten continuation text when the host terminal's Unicode width table
+// disagrees with Go's uniseg (such as xterm.js default Unicode 6).
 func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h int, footerBadge, footerText string, footerStyle, badgeStyle tcell.Style) error {
 	s := a.copySheet
 	if s == nil || tty == nil || w <= 0 || h <= 0 {
@@ -556,24 +621,49 @@ func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h int, footerBadge, foo
 	writeCopySheetStyleSGR(&b, a.workbenchStyle(a.base))
 	b.WriteString("\x1b[2J\x1b[H") // clear screen with base style and home cursor
 
-	if s.Wrap {
+	if s.Wrap && bodyH >= 2 {
+		fmt.Fprintf(&b, "\x1b[1;%dr", bodyH) // DECSTBM: protect footer row h
+		b.WriteString("\x1b[1;1H")
 		b.WriteString("\x1b[?7h") // enable DECAWM for true host-terminal soft wrap
+		usedMaxRows := 0
+		emittedLine := false
 		for row := 0; row < visCount; {
 			end := row + 1
 			for end < visCount && s.VisualLines[s.Top+end].Wrapped {
 				end++
 			}
-			if end == row+1 && s.VisualLines[s.Top+row].Text == "" {
-				row = end
-				continue
-			}
-			fmt.Fprintf(&b, "\x1b[%d;1H", row+1)
+			counter := copySheetHostRowCounter{w: w, rows: 1}
+			chunkEnd := row
 			for i := row; i < end; i++ {
+				next := counter
+				next.advance(s.VisualLines[s.Top+i].Text)
+				if emittedLine && usedMaxRows+next.rows > bodyH {
+					break
+				}
+				if !emittedLine && i > row && next.rows > bodyH {
+					break
+				}
+				counter = next
+				chunkEnd = i + 1
+			}
+			if chunkEnd == row {
+				break
+			}
+			if emittedLine {
+				b.WriteString("\r\n")
+			}
+			for i := row; i < chunkEnd; i++ {
 				b.WriteString(s.VisualLines[s.Top+i].Text)
+			}
+			emittedLine = true
+			usedMaxRows += counter.rows
+			if chunkEnd < end || usedMaxRows >= bodyH {
+				break
 			}
 			row = end
 		}
 		b.WriteString("\x1b[?7l") // restore DECAWM disabled for tcell
+		b.WriteString("\x1b[r")   // restore full-screen scroll margins
 	} else {
 		b.WriteString("\x1b[?7l")
 		for row := 0; row < visCount; row++ {

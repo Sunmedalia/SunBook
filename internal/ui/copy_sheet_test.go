@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
@@ -748,6 +749,19 @@ func TestCopySheetAltCDoesNotStealTerminalFindCaseToggle(t *testing.T) {
 	}
 }
 
+type xtermWidthMode uint8
+
+const (
+	xtermWidthUnicode15 xtermWidthMode = iota
+	// xtermWidthUnicode6 models xterm.js 5.5.0's default UnicodeV6 table
+	// (no addon-unicode11): codepoint-by-codepoint, SMP emoji width 1, ZWJ
+	// and combining marks width 0 (attaching to previous cell without joining).
+	xtermWidthUnicode6
+	// xtermWidthUnicode11Unjoined models terminals that assign width 2 to SMP
+	// emoji codepoints without joining multi-codepoint ZWJ clusters.
+	xtermWidthUnicode11Unjoined
+)
+
 type xtermRow struct {
 	cells     []string
 	widths    []int
@@ -755,18 +769,33 @@ type xtermRow struct {
 }
 
 // xtermSelectionEmulator models xterm.js InputHandler.print + DECAWM (?7h/?7l)
-// + SelectionService line joining so tests can verify true soft-wrap isWrapped
-// behavior directly against SunBook's real TTY wire output.
+// + DECSTBM (top;bottom r) + SelectionService line joining across Unicode 6,
+// unjoined Unicode 11, and Unicode 15 width tables.
 type xtermSelectionEmulator struct {
-	w, h     int
-	rows     []xtermRow
-	cx, cy   int
-	autoWrap bool
-	wrapNext bool
+	w, h         int
+	rows         []xtermRow
+	cx, cy       int
+	scrollTop    int
+	scrollBottom int
+	lastX, lastY int
+	hasLast      bool
+	autoWrap     bool
+	wrapNext     bool
+	widthMode    xtermWidthMode
 }
 
 func newXtermSelectionEmulator(w, h int) *xtermSelectionEmulator {
-	em := &xtermSelectionEmulator{w: w, h: h}
+	return newXtermSelectionEmulatorWithMode(w, h, xtermWidthUnicode15)
+}
+
+func newXtermSelectionEmulatorWithMode(w, h int, mode xtermWidthMode) *xtermSelectionEmulator {
+	em := &xtermSelectionEmulator{
+		w:            w,
+		h:            h,
+		scrollTop:    0,
+		scrollBottom: max(0, h-1),
+		widthMode:    mode,
+	}
 	em.clearAll()
 	return em
 }
@@ -784,6 +813,20 @@ func (em *xtermSelectionEmulator) clearAll() {
 		em.clearRow(y)
 	}
 	em.wrapNext = false
+	em.hasLast = false
+}
+
+func (em *xtermSelectionEmulator) lineFeed() {
+	if em.cy == em.scrollBottom {
+		for y := em.scrollTop; y < em.scrollBottom; y++ {
+			em.rows[y] = em.rows[y+1]
+		}
+		em.clearRow(em.scrollBottom)
+	} else if em.cy+1 < em.h {
+		em.cy++
+	}
+	em.wrapNext = false
+	em.hasLast = false
 }
 
 func (em *xtermSelectionEmulator) feed(s string) {
@@ -823,22 +866,58 @@ func (em *xtermSelectionEmulator) feed(s string) {
 		if s[i] == '\r' {
 			em.cx = 0
 			em.wrapNext = false
+			em.hasLast = false
 			i++
 			continue
 		}
 		if s[i] == '\n' {
-			if em.cy+1 < em.h {
-				em.cy++
-			}
-			em.wrapNext = false
+			em.lineFeed()
 			i++
 			continue
 		}
-		cluster, rest, boundaries, _ := uniseg.StepString(s[i:], -1)
-		i = len(s) - len(rest)
-		gw := max(1, boundaries>>uniseg.ShiftWidth)
-		em.printGrapheme(cluster, gw)
+		if em.widthMode == xtermWidthUnicode15 {
+			cluster, rest, boundaries, _ := uniseg.StepString(s[i:], -1)
+			i = len(s) - len(rest)
+			gw := max(1, boundaries>>uniseg.ShiftWidth)
+			em.printCell(cluster, gw)
+			continue
+		}
+		// Codepoint-by-codepoint printing matching xterm.js UnicodeV6 / unjoined Unicode11.
+		// Consume until the next control/escape byte so runes decode cleanly.
+		j := i
+		for j < len(s) && s[j] != 0x1b && s[j] != '\r' && s[j] != '\n' {
+			j++
+		}
+		for _, r := range s[i:j] {
+			em.printRuneUnjoined(r)
+		}
+		i = j
 	}
+}
+
+func (em *xtermSelectionEmulator) printRuneUnjoined(r rune) {
+	if r == '\u200d' || r == '\ufe0e' || r == '\ufe0f' || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+		if em.hasLast {
+			em.rows[em.lastY].cells[em.lastX] += string(r)
+		}
+		return
+	}
+	gw := 1
+	switch em.widthMode {
+	case xtermWidthUnicode6:
+		// In xterm.js 5.5.0 UnicodeV6, SMP emoji (U+1F000..U+1FFFF) have width 1,
+		// while East Asian Wide / Fullwidth CJK characters have width 2.
+		if r >= 0x1f000 && r <= 0x1ffff {
+			gw = 1
+		} else if w := uniseg.StringWidth(string(r)); w > 1 {
+			gw = w
+		}
+	case xtermWidthUnicode11Unjoined:
+		if w := uniseg.StringWidth(string(r)); w > 1 {
+			gw = w
+		}
+	}
+	em.printCell(string(r), gw)
 }
 
 func (em *xtermSelectionEmulator) handleCSI(params string, final byte) {
@@ -856,6 +935,32 @@ func (em *xtermSelectionEmulator) handleCSI(params string, final byte) {
 		if params == "2" {
 			em.clearRow(em.cy)
 			em.wrapNext = false
+			em.hasLast = false
+		}
+	case 'r': // DECSTBM
+		top, bottom := 1, em.h
+		if params != "" {
+			parts := strings.Split(params, ";")
+			if len(parts) >= 1 && parts[0] != "" {
+				if v, err := strconv.Atoi(parts[0]); err == nil && v > 0 {
+					top = v
+				}
+			}
+			if len(parts) >= 2 && parts[1] != "" {
+				if v, err := strconv.Atoi(parts[1]); err == nil && v > 0 {
+					bottom = v
+				}
+			}
+		}
+		top = max(1, min(em.h, top))
+		bottom = max(1, min(em.h, bottom))
+		if top < bottom {
+			em.scrollTop = top - 1
+			em.scrollBottom = bottom - 1
+			em.cx = 0
+			em.cy = 0
+			em.wrapNext = false
+			em.hasLast = false
 		}
 	case 'H', 'f':
 		row, col := 1, 1
@@ -875,18 +980,16 @@ func (em *xtermSelectionEmulator) handleCSI(params string, final byte) {
 		em.cy = max(0, min(em.h-1, row-1))
 		em.cx = max(0, min(em.w-1, col-1))
 		em.wrapNext = false
+		em.hasLast = false
 	}
 }
 
-func (em *xtermSelectionEmulator) printGrapheme(cluster string, gw int) {
+func (em *xtermSelectionEmulator) printCell(cluster string, gw int) {
 	if em.autoWrap {
 		if em.wrapNext || em.cx+gw > em.w {
-			if em.cy+1 < em.h {
-				em.cy++
-				em.cx = 0
-				em.rows[em.cy].isWrapped = true
-			}
-			em.wrapNext = false
+			em.lineFeed()
+			em.cx = 0
+			em.rows[em.cy].isWrapped = true
 		}
 	} else if em.cx+gw > em.w {
 		em.cx = max(0, em.w-gw)
@@ -894,6 +997,7 @@ func (em *xtermSelectionEmulator) printGrapheme(cluster string, gw int) {
 	if em.cx < em.w {
 		em.rows[em.cy].cells[em.cx] = cluster
 		em.rows[em.cy].widths[em.cx] = gw
+		em.lastX, em.lastY, em.hasLast = em.cx, em.cy, true
 		if gw == 2 && em.cx+1 < em.w {
 			em.rows[em.cy].cells[em.cx+1] = ""
 			em.rows[em.cy].widths[em.cx+1] = 0
@@ -935,6 +1039,17 @@ func (em *xtermSelectionEmulator) selectRows(startRow, endRow int) string {
 		}
 	}
 	return out.String()
+}
+
+func (em *xtermSelectionEmulator) lastNonEmptyBodyRow() int {
+	for r := em.h - 2; r >= 0; r-- {
+		for c := 0; c < em.w; c++ {
+			if em.rows[r].widths[c] > 0 {
+				return r
+			}
+		}
+	}
+	return -1
 }
 
 func TestCopySheetSoftWrapPreservesLongLinesInXtermSelection(t *testing.T) {
@@ -1024,5 +1139,117 @@ func TestCopySheetSoftWrapPreservesLongLinesInXtermSelection(t *testing.T) {
 	a.draw()
 	if a.copySheetNeedSync {
 		t.Fatal("workbench draw() did not flush copySheetNeedSync")
+	}
+}
+
+func TestCopySheetRelativeFlowHandlesXtermUnicodeWidthMismatch(t *testing.T) {
+	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+	w, h := a.screen.Size() // 110x32
+
+	modes := []struct {
+		name string
+		mode xtermWidthMode
+	}{
+		{"xterm.js-Unicode6", xtermWidthUnicode6},
+		{"Unicode11-Unjoined", xtermWidthUnicode11Unjoined},
+		{"Unicode15-Joined", xtermWidthUnicode15},
+	}
+
+	// Case 1: 58 rockets + short text + "\nSECOND".
+	// In xterm.js 5.5.0 Unicode 6, 58 rockets + short text fit on 1 row (width 1 each),
+	// whereas uniseg predicts 2 rows. Relative CR+LF must place SECOND immediately on row 1
+	// with zero blank gap between lines.
+	rocketsOriginal := strings.Repeat("🚀", 58) + " tail\nSECOND"
+	raw.resetOutput()
+	if !a.openCopySheet(rocketsOriginal+"\n", "Editor", true) {
+		t.Fatal("openCopySheet(rockets) failed")
+	}
+	a.draw()
+	rocketsWire := raw.output()
+	for _, tc := range modes {
+		em := newXtermSelectionEmulatorWithMode(w, h, tc.mode)
+		em.feed(rocketsWire)
+		if em.autoWrap || em.scrollTop != 0 || em.scrollBottom != h-1 {
+			t.Fatalf("%s rockets: terminal state not restored: autoWrap=%v margins=%d..%d", tc.name, em.autoWrap, em.scrollTop, em.scrollBottom)
+		}
+		lastRow := em.lastNonEmptyBodyRow()
+		if tc.mode == xtermWidthUnicode6 && lastRow != 1 {
+			t.Fatalf("%s rockets: expected SECOND on row 1 with no blank row, got lastRow=%d", tc.name, lastRow)
+		}
+		if got := em.selectRows(0, lastRow); got != rocketsOriginal {
+			t.Fatalf("%s rockets selection mismatch:\ngot:  %q\nwant: %q", tc.name, got, rocketsOriginal)
+		}
+		if footer := em.selectRows(h-1, h-1); !strings.Contains(footer, "NATIVE COPY") {
+			t.Fatalf("%s rockets footer corrupted: %q", tc.name, footer)
+		}
+	}
+
+	// Case 2: 58 family ZWJ emojis + short text + "\nSECOND".
+	// In xterm.js 5.5.0 Unicode 6, each family emoji renders as 4 width-1 cells (232+5 cols -> 3 rows),
+	// whereas uniseg predicts 2 rows. Relative CR+LF must place SECOND on row 3 without overwriting row 2.
+	zwjOriginal := strings.Repeat("👨‍👩‍👧‍👦", 58) + " tail\nSECOND"
+	raw.resetOutput()
+	if !a.openCopySheet(zwjOriginal+"\n", "Editor", true) {
+		t.Fatal("openCopySheet(zwj) failed")
+	}
+	a.draw()
+	zwjWire := raw.output()
+	for _, tc := range modes {
+		em := newXtermSelectionEmulatorWithMode(w, h, tc.mode)
+		em.feed(zwjWire)
+		if em.autoWrap || em.scrollTop != 0 || em.scrollBottom != h-1 {
+			t.Fatalf("%s zwj: terminal state not restored: autoWrap=%v margins=%d..%d", tc.name, em.autoWrap, em.scrollTop, em.scrollBottom)
+		}
+		lastRow := em.lastNonEmptyBodyRow()
+		if tc.mode == xtermWidthUnicode6 {
+			if lastRow != 3 || !em.rows[1].isWrapped || !em.rows[2].isWrapped || em.rows[3].isWrapped {
+				t.Fatalf("%s zwj: expected rows 0..2 wrapped and SECOND on row 3, got lastRow=%d wrapped=[%v,%v,%v,%v]",
+					tc.name, lastRow, em.rows[0].isWrapped, em.rows[1].isWrapped, em.rows[2].isWrapped, em.rows[3].isWrapped)
+			}
+		}
+		if got := em.selectRows(0, lastRow); got != zwjOriginal {
+			t.Fatalf("%s zwj selection mismatch:\ngot:  %q\nwant: %q", tc.name, got, zwjOriginal)
+		}
+		if footer := em.selectRows(h-1, h-1); !strings.Contains(footer, "NATIVE COPY") {
+			t.Fatalf("%s zwj footer corrupted: %q", tc.name, footer)
+		}
+	}
+
+	// Case 3: Exact-width line (len == w) followed by "\nSECOND" must not insert a blank row.
+	exactOriginal := strings.Repeat("A", w) + "\nSECOND"
+	raw.resetOutput()
+	a.openCopySheet(exactOriginal+"\n", "Editor", true)
+	a.draw()
+	emExact := newXtermSelectionEmulatorWithMode(w, h, xtermWidthUnicode6)
+	emExact.feed(raw.output())
+	if emExact.lastNonEmptyBodyRow() != 1 || emExact.rows[1].isWrapped {
+		t.Fatalf("exact-width line: expected SECOND on row 1 with isWrapped=false, got lastRow=%d isWrapped=%v", emExact.lastNonEmptyBodyRow(), emExact.rows[1].isWrapped)
+	}
+	if got := emExact.selectRows(0, 1); got != exactOriginal {
+		t.Fatalf("exact-width selection mismatch:\ngot:  %q\nwant: %q", got, exactOriginal)
+	}
+
+	// Case 4: Many ZWJ lines exceeding viewport height must keep line 0 on row 0
+	// (no scroll-off-top) and keep the footer intact on row h-1 under all width modes.
+	var many []string
+	for i := range 20 {
+		many = append(many, "LINE"+strconv.Itoa(i)+"_"+strings.Repeat("👨‍👩‍👧‍👦", 58))
+	}
+	raw.resetOutput()
+	a.openCopySheet(strings.Join(many, "\n")+"\n", "Terminal", true)
+	a.draw()
+	manyWire := raw.output()
+	for _, tc := range modes {
+		em := newXtermSelectionEmulatorWithMode(w, h, tc.mode)
+		em.feed(manyWire)
+		if !strings.HasPrefix(em.selectRows(0, 0), "LINE0_") {
+			t.Fatalf("%s many-ZWJ: row 0 scrolled off top, got %q", tc.name, em.selectRows(0, 0))
+		}
+		if footer := em.selectRows(h-1, h-1); !strings.Contains(footer, "NATIVE COPY") {
+			t.Fatalf("%s many-ZWJ: footer corrupted: %q", tc.name, footer)
+		}
+		if em.autoWrap || em.scrollTop != 0 || em.scrollBottom != h-1 {
+			t.Fatalf("%s many-ZWJ: terminal state not restored: autoWrap=%v margins=%d..%d", tc.name, em.autoWrap, em.scrollTop, em.scrollBottom)
+		}
 	}
 }
