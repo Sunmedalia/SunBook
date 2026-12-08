@@ -93,15 +93,24 @@ func OpenWith(store FileStore, path string) (*Document, error) {
 		diskState: state,
 		store:     store,
 	}
-	d.BOM = bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	if d.BOM {
-		data = data[3:]
-	}
-	d.CRLF = bytes.Contains(data, []byte("\r\n"))
-	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	s, bom, crlf := DecodeText(data)
+	d.BOM = bom
+	d.CRLF = crlf
 	d.Buffer = text.New(s)
 	d.saved = s
 	return d, nil
+}
+
+// DecodeText converts valid UTF-8 file bytes into normalized LF editor text
+// while reporting UTF-8 BOM and CRLF metadata without leaking the BOM into the
+// buffer text.
+func DecodeText(data []byte) (decoded string, bom, crlf bool) {
+	bom = bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	if bom {
+		data = data[3:]
+	}
+	crlf = bytes.Contains(data, []byte("\r\n"))
+	return strings.ReplaceAll(string(data), "\r\n", "\n"), bom, crlf
 }
 func (d *Document) Dirty() bool {
 	c := d.dirty

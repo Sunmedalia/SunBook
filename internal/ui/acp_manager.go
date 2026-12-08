@@ -1339,7 +1339,7 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 		diskExists = true
 		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
-			diskBase = strings.ReplaceAll(string(data), "\r\n", "\n")
+			diskBase, _, _ = editor.DecodeText(data)
 		} else {
 			diskBaseValid = false
 		}

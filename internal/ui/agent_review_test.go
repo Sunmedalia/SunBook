@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/review"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -1664,5 +1666,239 @@ func TestReviewFix19_RemovePassesExpectedFileInfoAndKeepsFileOnConcurrentWrite(t
 	}
 	if rfHunk := app.agentReview.Session.FileByPath(app.canonicalReviewPath(raceHunk)); rfHunk == nil || rfHunk.CurrText != concurrentHunkBody {
 		t.Fatalf("expected race_hunk.go review entry retained and refreshed, got %+v", rfHunk)
+	}
+}
+
+type writeOnNthOpenFileStore struct {
+	editor.FileStore
+	t          *testing.T
+	targetPath string
+	triggerOn  int
+	writeBody  string
+	calls      int
+}
+
+func (s *writeOnNthOpenFileStore) OpenData(path string) (string, []byte, bool, editor.DiskState, error) {
+	if sameCanonicalPath(path, s.targetPath) {
+		s.calls++
+		if s.calls == s.triggerOn {
+			if err := os.WriteFile(path, []byte(s.writeBody), 0644); err != nil {
+				s.t.Fatalf("simulate concurrent write before open failed: %v", err)
+			}
+		}
+	}
+	return s.FileStore.OpenData(path)
+}
+
+type customFileStoreBackend struct {
+	workspace.Backend
+	store editor.FileStore
+}
+
+func (b *customFileStoreBackend) FileStore() editor.FileStore { return b.store }
+
+func TestReviewFix20_RejectHunkDetectsConcurrentWriteBetweenVerifyAndOpen(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "hunk_race.go")
+	base := "package demo\nvar a = 1\n"
+	v1 := "package demo\nvar a = 2\n"
+	v1WithUser := "package demo\nvar a = 2\n// concurrent write between verify and open\n"
+	if err := os.WriteFile(path, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(path, base, true, v1, "Claude")
+	app.openAgentReview()
+
+	// Intercept the 2nd OpenData call (reviewDocForFile -> editor.OpenWith) right
+	// after the 1st OpenData call (verifyDiskSnapshotForReject) succeeds.
+	storeHook := &writeOnNthOpenFileStore{
+		FileStore:  app.ws.FileStore(),
+		t:          t,
+		targetPath: path,
+		triggerOn:  2,
+		writeBody:  v1WithUser,
+	}
+	app.ws = &customFileStoreBackend{Backend: app.ws, store: storeHook}
+
+	app.reviewRejectCurrentHunk()
+
+	if storeHook.calls < 2 {
+		t.Fatalf("expected at least 2 OpenData calls (verify + open), got %d", storeHook.calls)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != v1WithUser {
+		t.Fatalf("hunk_race.go concurrent write between verify and open was overwritten: got %q, want %q", string(got), v1WithUser)
+	}
+	rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(path))
+	if rf == nil || rf.CurrText != v1WithUser {
+		t.Fatalf("expected hunk_race.go review entry refreshed to %q, got %+v", v1WithUser, rf)
+	}
+}
+
+func TestReviewFix21_RejectDeletedFileRefusesIfRecreatedAsEmptyFile(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	delPath := filepath.Join(root, "deleted.go")
+	base := "package demo\nvar old = 1\n"
+	if err := os.WriteFile(delPath, []byte(base), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "deleted.go")
+	runGit("commit", "-m", "initial")
+
+	// Delete tracked file on disk.
+	if err := os.Remove(delPath); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.openWorkspaceChangesReview()
+	deadline := time.Now().Add(5 * time.Second)
+	for !app.reviewingAgent() && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	canon := app.canonicalReviewPath(delPath)
+	rf := app.agentReview.Session.FileByPath(canon)
+	if rf == nil || !rf.BaseExists || rf.CurrExists {
+		t.Fatalf("expected deleted tracked file in review (BaseExists=true CurrExists=false), got %+v", rf)
+	}
+
+	// Open Reject File confirmation modal while file is deleted.
+	app.reviewRejectCurrentFile()
+	if app.modal == nil {
+		t.Fatal("expected Reject File confirmation modal")
+	}
+	var rejectAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	if rejectAction == nil {
+		t.Fatal("expected Reject file modal action")
+	}
+
+	// User recreates an empty 0-byte file at the same path before confirming Reject File.
+	if err := os.WriteFile(delPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectAction()
+
+	// The newly created 0-byte file MUST NOT be overwritten with historical base content!
+	got, err := os.ReadFile(delPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("recreated empty file was overwritten on Reject File: got %q (%d bytes), want empty", string(got), len(got))
+	}
+	rf = app.agentReview.Session.FileByPath(canon)
+	if rf == nil || !rf.CurrExists || rf.CurrText != "" {
+		t.Fatalf("expected review entry refreshed to CurrExists=true CurrText=\"\", got %+v", rf)
+	}
+}
+
+func TestReviewFix22_BOMFileRejectHunkNoFalseConflictAndNoDoubleBOM(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "bom.go")
+	bom := []byte{0xef, 0xbb, 0xbf}
+	baseText := "package demo\nvar x = 1\n"
+	modText := "package demo\nvar x = 2\n"
+	extText := "package demo\nvar x = 3\n"
+	if err := os.WriteFile(path, append(append([]byte(nil), bom...), []byte(baseText)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	if err := app.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	if !doc.BOM || doc.Buffer.String() != baseText {
+		t.Fatalf("expected opened doc with BOM=true and BOM-free buffer, got BOM=%v buf=%q", doc.BOM, doc.Buffer.String())
+	}
+
+	// Agent updates bom.go preserving its UTF-8 BOM on disk.
+	if err := os.WriteFile(path, append(append([]byte(nil), bom...), []byte(modText)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(path, baseText, true, modText, "Claude")
+	app.openAgentReview()
+	if got := len(app.agentReview.HunkAnchors); got != 1 {
+		t.Fatalf("expected 1 hunk in review for bom.go, got %d", got)
+	}
+
+	// Part 1: Disk has NOT changed. Reject Hunk MUST succeed (no false conflict) and preserve a single BOM!
+	app.reviewRejectCurrentHunk()
+	if !doc.BOM {
+		t.Fatal("expected doc.BOM preserved after Reject Hunk")
+	}
+	if strings.HasPrefix(doc.Buffer.String(), "\ufeff") {
+		t.Fatalf("UTF-8 BOM leaked into doc.Buffer: %q", doc.Buffer.String())
+	}
+	if doc.Buffer.String() != baseText {
+		t.Fatalf("expected Reject Hunk to revert BOM file to %q (no false conflict), got %q", baseText, doc.Buffer.String())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReverted := append(append([]byte(nil), bom...), []byte(baseText)...)
+	if !bytes.Equal(raw, wantReverted) {
+		t.Fatalf("expected single BOM on disk after Reject Hunk, got %x (want %x)", raw, wantReverted)
+	}
+
+	// Part 2: Disk genuinely changes externally (single BOM + extText). Reject Hunk refreshes doc cleanly
+	// WITHOUT leaking BOM into doc.Buffer, so a subsequent normal Save writes a single BOM (never double BOM).
+	if err := os.WriteFile(path, append(append([]byte(nil), bom...), []byte(modText)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(path, baseText, true, modText, "Claude")
+	app.openAgentReview()
+	if err := os.WriteFile(path, append(append([]byte(nil), bom...), []byte(extText)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.reviewRejectCurrentHunk()
+
+	if !doc.BOM {
+		t.Fatal("expected doc.BOM=true after refresh from BOM file")
+	}
+	if strings.HasPrefix(doc.Buffer.String(), "\ufeff") || doc.Buffer.String() != extText {
+		t.Fatalf("expected BOM-free refreshed buffer %q, got %q", extText, doc.Buffer.String())
+	}
+	if err := doc.Save(false); err != nil {
+		t.Fatalf("normal doc.Save failed after BOM refresh: %v", err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSaved := append(append([]byte(nil), bom...), []byte(extText)...)
+	if !bytes.Equal(raw, wantSaved) {
+		t.Fatalf("double BOM or corrupted bytes on Save after refresh: got %x, want %x", raw, wantSaved)
 	}
 }
