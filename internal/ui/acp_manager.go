@@ -33,6 +33,11 @@ const (
 	acpDefaultPanelWidthPct = 38
 )
 
+// acpCancelAckTimeout is the maximum time to wait for an ACP agent to conclude
+// an in-flight session/prompt RPC after sending session/cancel before tearing
+// down the unresponsive session (var so tests can tighten it).
+var acpCancelAckTimeout = 5 * time.Second
+
 type acpBlockKind uint8
 
 const (
@@ -197,6 +202,7 @@ type acpState struct {
 	connectSeq        uint64
 	turnSeq           uint64
 	turnCancel        context.CancelFunc
+	cancelTimer       *time.Timer
 	turnActive        bool
 
 	// Approval policy memory & FIFO permission queue.
@@ -583,6 +589,10 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	st := a.acp
 	st.connectSeq++
 	st.turnSeq++
+	if st.cancelTimer != nil {
+		st.cancelTimer.Stop()
+		st.cancelTimer = nil
+	}
 	if st.turnCancel != nil {
 		st.turnCancel()
 		st.turnCancel = nil
@@ -739,8 +749,12 @@ func (a *App) sendACPPrompt() {
 		a.notify("Starting " + st.agentName + "… press Enter again once connected")
 		return
 	}
-	if st.turnActive {
-		a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
+	if st.turnActive || st.state == acp.StateCancelling {
+		if st.state == acp.StateCancelling {
+			a.notify("Waiting for agent to finish cancelling previous turn…")
+		} else {
+			a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
+		}
 		return
 	}
 
@@ -776,10 +790,15 @@ func (a *App) sendACPPrompt() {
 			if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq {
 				return
 			}
+			if a.acp.cancelTimer != nil {
+				a.acp.cancelTimer.Stop()
+				a.acp.cancelTimer = nil
+			}
+			wasCancelling := a.acp.state == acp.StateCancelling
 			a.acp.turnActive = false
 			a.acp.turnCancel = nil
 			if err != nil {
-				if errors.Is(err, context.Canceled) {
+				if wasCancelling || errors.Is(err, context.Canceled) {
 					a.acp.state = acp.StateReady
 					a.appendACPSystemBlock("Turn cancelled")
 				} else {
@@ -805,6 +824,9 @@ func (a *App) cancelACPTurn() {
 		return
 	}
 	st := a.acp
+	if st.state == acp.StateCancelling {
+		return
+	}
 	st.state = acp.StateCancelling
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
@@ -817,10 +839,31 @@ func (a *App) cancelACPTurn() {
 			_ = cl.Cancel(ctx, sid)
 		}()
 	}
-	if st.turnCancel != nil {
-		st.turnCancel()
+	// Per ACP v1 cancellation semantics, remain in StateCancelling with turnActive=true
+	// until the original session/prompt RPC returns. If the agent fails to acknowledge
+	// cancellation within acpCancelAckTimeout, tear down the session so a new turn
+	// cannot race stale updates on the same connection.
+	connSeq := st.connectSeq
+	turnSeq := st.turnSeq
+	if st.cancelTimer != nil {
+		st.cancelTimer.Stop()
 	}
+	st.cancelTimer = time.AfterFunc(acpCancelAckTimeout, func() {
+		a.post(func() {
+			if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq || !a.acp.turnActive || a.acp.state != acp.StateCancelling {
+				return
+			}
+			a.acp.cancelTimer = nil
+			a.stopACPSession(false)
+			a.acp.state = acp.StateError
+			a.acp.lastError = "Agent did not confirm cancel in time; session disconnected"
+			a.appendACPSystemBlock("Cancel timed out · session disconnected; reconnect to send a new prompt")
+			a.invalidate()
+			a.syncDaemonState(false)
+		})
+	})
 	a.invalidate()
+	a.syncDaemonState(false)
 }
 
 func (a *App) chooseACPMode() {
@@ -1280,13 +1323,18 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 		}
 	}
 
-	// Capture pre-edit baseline off the UI thread (for closed files) and commit cleanly on UI loop.
+	// Capture pre-edit baseline off the UI thread and abort if the baseline read fails
+	// so we never write blindly without an accurate concurrency check.
 	var (
 		diskBase   string
 		diskExists bool
 		diskState  editor.DiskState
 	)
-	if _, data, exists, st, err := ws.FileStore().OpenData(resolved); err == nil && exists {
+	_, data, exists, st, err := ws.FileStore().OpenData(resolved)
+	if err != nil {
+		return err
+	}
+	if exists {
 		diskExists = true
 		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
@@ -1298,7 +1346,9 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	normalized := strings.ReplaceAll(req.Content, "\r\n", "\n")
 	b.app.recordSelfWrite(resolved, []byte(normalized))
 
-	savedState, err := ws.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, diskExists, true)
+	// Use conditional save (force=false) against the captured hash & existence state
+	// so concurrent disk modifications are preserved and surfaced as editor.ErrConflict.
+	savedState, err := ws.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, diskExists, false)
 	if err != nil {
 		return err
 	}
@@ -1466,6 +1516,10 @@ func (b *acpHostBridge) OnProcessExit(err error, stderrTail string) {
 		}
 		st := b.app.acp
 		st.stderrTail = stderrTail
+		if st.cancelTimer != nil {
+			st.cancelTimer.Stop()
+			st.cancelTimer = nil
+		}
 		st.turnActive = false
 		if st.turnCancel != nil {
 			st.turnCancel()

@@ -179,6 +179,53 @@ func (c *BaselineCache) Capture(path, text string, exists bool) bool {
 	return true
 }
 
+// Set stores or overwrites the baseline for path (used to advance a baseline after
+// an accepted hunk/turn or restore one during UndoAccept).
+func (c *BaselineCache) Set(path, text string, exists bool) bool {
+	if c == nil || path == "" {
+		return false
+	}
+	size := len(text)
+	if size > c.maxBytes/4 {
+		c.Delete(path)
+		return false
+	}
+	key := cleanKey(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prev, ok := c.entries[key]; ok {
+		c.totalBytes -= prev.bytes
+		delete(c.entries, key)
+	}
+	for c.totalBytes+size > c.maxBytes && len(c.entries) > 0 {
+		c.evictOldestLocked()
+	}
+	c.seq++
+	c.entries[key] = cachedBaseline{
+		text:   text,
+		exists: exists,
+		bytes:  size,
+		order:  c.seq,
+	}
+	c.totalBytes += size
+	return true
+}
+
+// Delete removes any cached baseline for path (e.g. once all changes for the file
+// are accepted so a subsequent agent turn captures a fresh post-accept baseline).
+func (c *BaselineCache) Delete(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	key := cleanKey(path)
+	c.mu.Lock()
+	if prev, ok := c.entries[key]; ok {
+		c.totalBytes -= prev.bytes
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
 // Get retrieves a previously captured pre-turn baseline for path and refreshes
 // its LRU recency order.
 func (c *BaselineCache) Get(path string) (text string, exists bool, ok bool) {

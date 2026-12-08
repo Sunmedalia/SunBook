@@ -17,6 +17,11 @@ func (a *App) rebuildReviewRows() {
 	}
 	st.Rows = st.Rows[:0]
 	st.HunkAnchors = st.HunkAnchors[:0]
+	if st.Editing {
+		if editIdx, _ := st.editFileTarget(); editIdx >= 0 {
+			st.SelectedFile = editIdx
+		}
+	}
 
 	for fi, rf := range st.Session.Files {
 		st.Rows = append(st.Rows, reviewDisplayRow{
@@ -33,6 +38,19 @@ func (a *App) rebuildReviewRows() {
 			})
 		}
 		if rf.Collapsed {
+			continue
+		}
+		if rf.BaseUnavailable {
+			msg := rf.BaseUnavailableMsg
+			if msg == "" {
+				msg = "Baseline unavailable (>1 MiB or unreadable) · Reject disabled (use Git to revert)"
+			}
+			st.Rows = append(st.Rows, reviewDisplayRow{
+				Kind:    reviewRowContext,
+				FileIdx: fi,
+				HunkIdx: -1,
+				NewText: "⚠ " + msg,
+			})
 			continue
 		}
 		if rf.Binary {
@@ -284,8 +302,9 @@ func (a *App) drawAgentReview() {
 		drawW--
 	}
 
+	editIdx, _ := st.editFileTarget()
 	editLine, editCol := -1, 0
-	if st.Editing && st.EditDoc != nil && st.EditView != nil {
+	if st.Editing && st.EditDoc != nil && st.EditView != nil && editIdx >= 0 {
 		editLine, editCol = st.EditDoc.Buffer.Position(st.EditView.Head())
 	}
 
@@ -308,7 +327,9 @@ func (a *App) drawAgentReview() {
 				arrow = "▸"
 			}
 			tag := ""
-			if !rf.BaseExists {
+			if rf.BaseUnavailable {
+				tag = " [BASE UNAVAILABLE]"
+			} else if !rf.BaseExists {
 				tag = " [NEW]"
 			} else if !rf.CurrExists {
 				tag = " [DEL]"
@@ -381,7 +402,7 @@ func (a *App) drawAgentReview() {
 				marker = "+"
 			}
 
-			isEditCursorRow := st.Editing && row.FileIdx == st.EditFileIdx && row.NewNum > 0 && row.NewNum-1 == editLine &&
+			isEditCursorRow := st.Editing && editIdx >= 0 && row.FileIdx == editIdx && row.NewNum > 0 && row.NewNum-1 == editLine &&
 				(row.Kind == reviewRowAdded || row.Kind == reviewRowContext)
 			if isEditCursorRow {
 				rowStyle = rowStyle.Background(a.colors.line)

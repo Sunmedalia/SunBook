@@ -48,6 +48,14 @@ func (a *App) enterReviewInlineEdit(targetRowIdx int) {
 		a.notify("Cannot edit binary file in-place")
 		return
 	}
+	if rf.BaseUnavailable {
+		a.notify("Baseline unavailable; press o to open in a normal editor tab")
+		return
+	}
+	if rf.ExternalConflict {
+		a.notify("Resolve external conflict ([l] Load Disk / [m] Keep Mine) before editing in-place")
+		return
+	}
 	doc, err := a.reviewDocForFile(rf)
 	if err != nil {
 		a.showError(err)
@@ -58,7 +66,7 @@ func (a *App) enterReviewInlineEdit(targetRowIdx int) {
 	v.Set(doc.Buffer.LineStart(targetLine), false)
 
 	st.Editing = true
-	st.EditFileIdx = row.FileIdx
+	st.EditPath = rf.AbsPath
 	st.EditDoc = doc
 	st.EditView = v
 	st.SelectedFile = row.FileIdx
@@ -76,6 +84,7 @@ func (a *App) exitReviewInlineEdit() {
 		a.agentReview.EditView.Close()
 	}
 	a.agentReview.Editing = false
+	a.agentReview.EditPath = ""
 	a.agentReview.EditDoc = nil
 	a.agentReview.EditView = nil
 	if a.focus == "agentReviewEdit" {
@@ -267,15 +276,19 @@ func (a *App) scheduleReviewEditRecompute() {
 		return
 	}
 	st := a.agentReview
-	// Update displayed text immediately for the edited line so typing has zero visual lag.
-	if st.EditDoc != nil && st.EditFileIdx >= 0 && st.EditFileIdx < len(st.Session.Files) {
-		rf := st.Session.Files[st.EditFileIdx]
+	if st.EditDoc != nil && st.EditDoc.Dirty() {
+		a.attachReviewDocToLifecycle(st.EditDoc)
+	}
+	// Resolve the edited file by stable path (not slice index) so concurrent ACP
+	// writes that re-sort st.Session.Files never overwrite another file's snapshot.
+	if editIdx, rf := st.editFileTarget(); st.EditDoc != nil && rf != nil {
+		st.SelectedFile = editIdx
 		rf.CurrText = st.EditDoc.Buffer.String()
 		// Sync the live line text into matching reviewDisplayRow right away.
 		rowIdx, _ := st.EditDoc.Buffer.Position(st.EditView.Head())
 		lineText := st.EditDoc.Buffer.Line(rowIdx)
 		for i := range st.Rows {
-			if st.Rows[i].FileIdx == st.EditFileIdx && st.Rows[i].NewNum == rowIdx+1 &&
+			if st.Rows[i].FileIdx == editIdx && st.Rows[i].NewNum == rowIdx+1 &&
 				(st.Rows[i].Kind == reviewRowAdded || st.Rows[i].Kind == reviewRowContext) {
 				st.Rows[i].NewText = lineText
 				st.Rows[i].NewSpans = nil
@@ -303,10 +316,10 @@ func (a *App) flushReviewEditRecompute(force bool) {
 		return
 	}
 	st.EditRecomputeDue = zeroTime
-	if st.EditDoc == nil || st.EditFileIdx < 0 || st.EditFileIdx >= len(st.Session.Files) {
+	_, rf := st.editFileTarget()
+	if st.EditDoc == nil || rf == nil {
 		return
 	}
-	rf := st.Session.Files[st.EditFileIdx]
 	rf.Recompute(st.EditDoc.Buffer.String(), true)
 	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
 	a.rebuildReviewRows()
@@ -319,10 +332,15 @@ func (a *App) ensureReviewEditCursorVisible() {
 	if st == nil || !st.Editing || st.EditDoc == nil || st.EditView == nil {
 		return
 	}
+	editIdx, rf := st.editFileTarget()
+	if editIdx < 0 || rf == nil {
+		return
+	}
+	st.SelectedFile = editIdx
 	curRow, _ := st.EditDoc.Buffer.Position(st.EditView.Head())
 	findRow := func() int {
 		for i, r := range st.Rows {
-			if r.FileIdx == st.EditFileIdx && r.NewNum == curRow+1 && (r.Kind == reviewRowAdded || r.Kind == reviewRowContext) {
+			if r.FileIdx == editIdx && r.NewNum == curRow+1 && (r.Kind == reviewRowAdded || r.Kind == reviewRowContext) {
 				return i
 			}
 		}
@@ -331,8 +349,7 @@ func (a *App) ensureReviewEditCursorVisible() {
 	target := findRow()
 	// If the cursor stepped into hidden unchanged lines across a gap, expand
 	// context for the edited file so the cursor never disappears invisibly.
-	if target < 0 && st.EditFileIdx >= 0 && st.EditFileIdx < len(st.Session.Files) {
-		rf := st.Session.Files[st.EditFileIdx]
+	if target < 0 {
 		if rf.ContextLines < st.EditDoc.Buffer.LineCount() {
 			rf.ContextLines = max(rf.ContextLines+20, st.EditDoc.Buffer.LineCount())
 			rf.Recompute(st.EditDoc.Buffer.String(), true)
@@ -359,6 +376,8 @@ func (a *App) reviewPasteText(s string) bool {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 	if st.EditView.Insert(s) {
 		a.changed(st.EditDoc)
+		a.attachReviewDocToLifecycle(st.EditDoc)
+		a.scheduleReviewEditRecompute()
 		a.flushReviewEditRecompute(true)
 	}
 	return true

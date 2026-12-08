@@ -30,20 +30,22 @@ type baseSnapshot struct {
 
 // File represents one modified, added, or deleted file in a multi-file review session.
 type File struct {
-	AbsPath          string
-	RelPath          string
-	BaseText         string
-	BaseExists       bool
-	CurrText         string
-	CurrExists       bool
-	Binary           bool
-	TooLarge         bool
-	ExternalConflict bool
-	Collapsed        bool
-	ContextLines     int
-	Source           Source
-	AgentName        string
-	UpdatedAt        time.Time
+	AbsPath            string
+	RelPath            string
+	BaseText           string
+	BaseExists         bool
+	BaseUnavailable    bool
+	BaseUnavailableMsg string
+	CurrText           string
+	CurrExists         bool
+	Binary             bool
+	TooLarge           bool
+	ExternalConflict   bool
+	Collapsed          bool
+	ContextLines       int
+	Source             Source
+	AgentName          string
+	UpdatedAt          time.Time
 
 	Hunks   []Hunk
 	Added   int
@@ -78,7 +80,7 @@ func (f *File) Recompute(currText string, currExists bool) {
 	f.CurrText = currText
 	f.CurrExists = currExists
 	f.UpdatedAt = time.Now()
-	if f.Binary {
+	if f.Binary || f.BaseUnavailable {
 		f.Hunks = nil
 		f.Added = 0
 		f.Removed = 0
@@ -99,6 +101,9 @@ func (f *File) Recompute(currText string, currExists bool) {
 func (f *File) Pending() bool {
 	if f == nil {
 		return false
+	}
+	if f.ExternalConflict || f.BaseUnavailable {
+		return true
 	}
 	if f.Binary {
 		return f.BaseText != f.CurrText || f.BaseExists != f.CurrExists
@@ -137,6 +142,9 @@ func (f *File) AcceptAll() bool {
 	f.pushBaseUndo()
 	f.BaseText = f.CurrText
 	f.BaseExists = f.CurrExists
+	f.BaseUnavailable = false
+	f.BaseUnavailableMsg = ""
+	f.ExternalConflict = false
 	f.Recompute(f.CurrText, f.CurrExists)
 	return true
 }

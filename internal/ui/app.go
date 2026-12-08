@@ -863,7 +863,7 @@ func (a *App) openFile(path string, preview bool) error {
 func (a *App) openNavigate(path string) error {
 	resolved := a.resolveOpenDocPath(path)
 	for _, d := range a.docs {
-		if d.Path == resolved {
+		if d.Path == resolved || sameCanonicalPath(d.Path, resolved) {
 			a.activate(d)
 			return nil
 		}
@@ -875,7 +875,7 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 	targetPane := a.ensurePaneTree()
 	ws := a.workspace()
 	for _, d := range a.docs {
-		if d.Path == path {
+		if d.Path == path || sameCanonicalPath(d.Path, path) {
 			wasPreview := a.isPreviewDoc(d)
 			if !preview {
 				a.keepDocument(d)
@@ -887,9 +887,17 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 			return nil
 		}
 	}
-	d, e := editor.OpenWith(ws.FileStore(), path)
-	if e != nil {
-		return e
+	var (
+		d *editor.Document
+		e error
+	)
+	if cached := a.cachedReviewDocForPath(path); cached != nil {
+		d = cached
+	} else {
+		d, e = editor.OpenWith(ws.FileStore(), path)
+		if e != nil {
+			return e
+		}
 	}
 	// Read successfully before replacing a preview. A failed open must leave
 	// the current document and its selection intact.

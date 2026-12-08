@@ -3,17 +3,24 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/acp"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func TestACPBlockedInReadOnlyAndStoppedOnRevoke(t *testing.T) {
@@ -479,4 +486,278 @@ func TestACPSensitiveFileReadPolicyAndFIFOChords(t *testing.T) {
 	if r2 := <-p2.ResultChan(); r2.Outcome.OptionID != "o2" {
 		t.Fatalf("expected FIFO second item resolved second, got %+v", r2)
 	}
+}
+
+type acpTestPipeConn struct {
+	r io.ReadCloser
+	w io.WriteCloser
+}
+
+func (p *acpTestPipeConn) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *acpTestPipeConn) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *acpTestPipeConn) Close() error {
+	_ = p.w.Close()
+	return p.r.Close()
+}
+
+type deferredCancelMockAgent struct {
+	mu           sync.Mutex
+	promptCalled chan struct{}
+	cancelSeen   chan struct{}
+	releaseReply chan struct{}
+	promptCount  int
+}
+
+func (m *deferredCancelMockAgent) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	switch req.Method {
+	case acp.MethodInitialize:
+		_ = conn.Reply(ctx, req.ID, acp.InitializeResult{
+			ProtocolVersion: acp.ProtocolVersion,
+			AgentInfo:       &acp.ClientInfo{Name: "deferred-cancel-agent", Version: "0.1"},
+		})
+	case acp.MethodSessionNew:
+		_ = conn.Reply(ctx, req.ID, acp.SessionNewResult{SessionID: "sess-cancel-1"})
+	case acp.MethodSessionCancel:
+		select {
+		case m.cancelSeen <- struct{}{}:
+		default:
+		}
+	case acp.MethodSessionPrompt:
+		m.mu.Lock()
+		m.promptCount++
+		n := m.promptCount
+		m.mu.Unlock()
+		if n == 1 {
+			select {
+			case m.promptCalled <- struct{}{}:
+			default:
+			}
+			select {
+			case <-m.releaseReply:
+				_ = conn.Reply(ctx, req.ID, acp.SessionPromptResult{StopReason: acp.StopReasonCancelled})
+			case <-ctx.Done():
+			}
+			return
+		}
+		_ = conn.Reply(ctx, req.ID, acp.SessionPromptResult{StopReason: acp.StopReasonEndTurn})
+	}
+}
+
+func TestReviewFix6_CancelWaitsForAgentAckAndTimesOutSafely(t *testing.T) {
+	root := t.TempDir()
+	app, _ := testAppAt(t, root, "")
+
+	drainUpdates := func(cond func() bool, wait time.Duration) bool {
+		deadline := time.Now().Add(wait)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return true
+			}
+			select {
+			case fn := <-app.updates:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		return cond()
+	}
+
+	// Subtest A: UI stays StateCancelling and blocks next prompt until agent confirms cancel.
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	clientPipe := &acpTestPipeConn{r: r1, w: w2}
+	agentPipe := &acpTestPipeConn{r: r2, w: w1}
+	agent := &deferredCancelMockAgent{
+		promptCalled: make(chan struct{}, 1),
+		cancelSeen:   make(chan struct{}, 1),
+		releaseReply: make(chan struct{}),
+	}
+	agentConn := jsonrpc2.NewConn(
+		context.Background(),
+		jsonrpc2.NewBufferedStream(agentPipe, acp.NDJSONObjectCodec{}),
+		jsonrpc2.AsyncHandler(agent),
+		jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+	)
+	defer agentConn.Close()
+
+	st := app.ensureACP()
+	bridge := &acpHostBridge{app: app, seq: st.connectSeq, root: root, agentName: "Mock"}
+	cl, err := acp.StartStreamWithStderr(context.Background(), acp.StartOptions{Command: "mock"}, clientPipe, nil, nil, nil, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	sess, err := cl.NewSession(context.Background(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.client = cl
+	st.sessionID = sess.SessionID
+	st.lastSessionID = sess.SessionID
+	st.state = acp.StateReady
+	st.open = true
+
+	st.input = "first turn"
+	app.sendACPPrompt()
+	<-agent.promptCalled
+
+	app.cancelACPTurn()
+	<-agent.cancelSeen
+
+	// Before agent replies to prompt, UI MUST stay Cancelling & reject a new prompt!
+	if st.state != acp.StateCancelling || !st.turnActive {
+		t.Fatalf("expected StateCancelling + turnActive=true before agent ack, got state=%q turnActive=%v", st.state, st.turnActive)
+	}
+	st.input = "second turn too early"
+	app.sendACPPrompt()
+	agent.mu.Lock()
+	callsBeforeAck := agent.promptCount
+	agent.mu.Unlock()
+	if callsBeforeAck != 1 {
+		t.Fatalf("second prompt was sent before agent acknowledged cancel! count=%d", callsBeforeAck)
+	}
+
+	// Release agent's cancel confirmation -> UI transitions to Ready and accepts turn 2!
+	close(agent.releaseReply)
+	if !drainUpdates(func() bool { return !st.turnActive && st.state == acp.StateReady }, 2*time.Second) {
+		t.Fatalf("expected Ready after cancel ack, got state=%q turnActive=%v", st.state, st.turnActive)
+	}
+	app.sendACPPrompt()
+	if !drainUpdates(func() bool { return !st.turnActive && st.state == acp.StateReady && st.input == "" }, 2*time.Second) {
+		t.Fatalf("expected second turn to complete after cancel ack")
+	}
+
+	// Subtest B: Unresponsive agent triggers cancel-ack timeout and disconnects session cleanly.
+	oldTimeout := acpCancelAckTimeout
+	acpCancelAckTimeout = 100 * time.Millisecond
+	defer func() { acpCancelAckTimeout = oldTimeout }()
+
+	r3, w3 := io.Pipe()
+	r4, w4 := io.Pipe()
+	agentHang := &deferredCancelMockAgent{
+		promptCalled: make(chan struct{}, 1),
+		cancelSeen:   make(chan struct{}, 1),
+		releaseReply: make(chan struct{}),
+	}
+	agentConn2 := jsonrpc2.NewConn(
+		context.Background(),
+		jsonrpc2.NewBufferedStream(&acpTestPipeConn{r: r4, w: w3}, acp.NDJSONObjectCodec{}),
+		jsonrpc2.AsyncHandler(agentHang),
+		jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+	)
+	defer agentConn2.Close()
+
+	cl2, err := acp.StartStreamWithStderr(context.Background(), acp.StartOptions{Command: "mock-hang"}, &acpTestPipeConn{r: r3, w: w4}, nil, nil, nil, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl2.Close()
+	sess2, err := cl2.NewSession(context.Background(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.client = cl2
+	st.sessionID = sess2.SessionID
+	st.state = acp.StateReady
+	st.input = "hanging turn"
+	app.sendACPPrompt()
+	<-agentHang.promptCalled
+
+	app.cancelACPTurn()
+	if !drainUpdates(func() bool { return st.state == acp.StateError && st.client == nil && !st.turnActive }, 2*time.Second) {
+		t.Fatalf("expected unresponsive cancel to disconnect session into StateError, got state=%q client=%v turnActive=%v", st.state, st.client != nil, st.turnActive)
+	}
+}
+
+type racingFileStore struct {
+	inner       editor.FileStore
+	onAfterOpen func(path string)
+	openErr     error
+}
+
+func (s *racingFileStore) OpenData(path string) (string, []byte, bool, editor.DiskState, error) {
+	if s.openErr != nil {
+		return "", nil, false, editor.DiskState{}, s.openErr
+	}
+	p, data, exists, st, err := s.inner.OpenData(path)
+	if err == nil && s.onAfterOpen != nil {
+		s.onAfterOpen(p)
+	}
+	return p, data, exists, st, err
+}
+
+func (s *racingFileStore) InspectDisk(path string, prev editor.DiskState, full bool) (editor.DiskState, error) {
+	return s.inner.InspectDisk(path, prev, full)
+}
+
+func (s *racingFileStore) SaveData(path string, content []byte, expectedHash [32]byte, existed bool, force bool) (editor.DiskState, error) {
+	return s.inner.SaveData(path, content, expectedHash, existed, force)
+}
+
+type racingWorkspaceBackend struct {
+	workspace.Backend
+	store editor.FileStore
+}
+
+func (b *racingWorkspaceBackend) FileStore() editor.FileStore { return b.store }
+
+func TestReviewFix8_ACPWriteTextFileDetectsConcurrentDiskWriteAndOpenError(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "race.go")
+	if err := os.WriteFile(target, []byte("v1-original\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	baseWS := app.workspace()
+
+	// Case 1: Concurrent writer updates disk between OpenData snapshot and SaveData.
+	raceStore := &racingFileStore{
+		inner: baseWS.FileStore(),
+		onAfterOpen: func(p string) {
+			_ = os.WriteFile(p, []byte("v2-concurrent-user-save\n"), 0644)
+		},
+	}
+	app.ws = &racingWorkspaceBackend{Backend: baseWS, store: raceStore}
+
+	bridge := &acpHostBridge{
+		app:       app,
+		seq:       app.ensureACP().connectSeq,
+		root:      root,
+		agentName: "Claude",
+	}
+	err := bridge.WriteTextFile(context.Background(), acp.WriteTextFileParams{
+		SessionID: "s1",
+		Path:      "race.go",
+		Content:   "v3-agent-overwrite\n",
+	})
+	if !errors.Is(err, editor.ErrConflict) {
+		t.Fatalf("expected editor.ErrConflict on concurrent disk write, got %v", err)
+	}
+	gotDisk, rerr := os.ReadFile(target)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if string(gotDisk) != "v2-concurrent-user-save\n" {
+		t.Fatalf("concurrent on-disk version was overwritten! got %q", string(gotDisk))
+	}
+
+	// Case 2: OpenData error aborts save without writing to disk.
+	errStore := &racingFileStore{
+		inner:   baseWS.FileStore(),
+		openErr: errors.New("simulated read failure"),
+	}
+	app.ws = &racingWorkspaceBackend{Backend: baseWS, store: errStore}
+	if err := bridge.WriteTextFile(context.Background(), acp.WriteTextFileParams{
+		SessionID: "s1",
+		Path:      "race.go",
+		Content:   "should-not-write\n",
+	}); err == nil {
+		t.Fatal("expected WriteTextFile to abort when baseline OpenData fails")
+	}
+	gotDisk2, _ := os.ReadFile(target)
+	if string(gotDisk2) != "v2-concurrent-user-save\n" {
+		t.Fatalf("disk should remain unchanged after OpenData error, got %q", string(gotDisk2))
+	}
+	app.ws = baseWS
 }

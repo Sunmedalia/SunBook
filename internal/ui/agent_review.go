@@ -100,9 +100,10 @@ type agentReviewState struct {
 	FileListRect rect
 	ContentRect  rect
 
-	// In-place editing state.
+	// In-place editing state (bound by stable canonical path so list re-sorting
+	// on incoming ACP edits never targets another file).
 	Editing          bool
-	EditFileIdx      int
+	EditPath         string
 	EditDoc          *editor.Document
 	EditView         *editor.View
 	EditRecomputeDue time.Time
@@ -128,6 +129,64 @@ func (a *App) ensureAgentReview() *agentReviewState {
 		}
 	}
 	return a.agentReview
+}
+
+func (st *agentReviewState) editFileTarget() (int, *review.File) {
+	if st == nil || !st.Editing || st.EditPath == "" || st.Session == nil {
+		return -1, nil
+	}
+	key := canonicalReviewKey(st.EditPath)
+	for i, rf := range st.Session.Files {
+		if canonicalReviewKey(rf.AbsPath) == key {
+			return i, rf
+		}
+	}
+	return -1, nil
+}
+
+// cachedReviewDocForPath returns an existing review-managed *editor.Document so
+// normal file open/navigation reuses the exact same buffer & undo history.
+func (a *App) cachedReviewDocForPath(path string) *editor.Document {
+	if a.agentReview == nil || len(a.agentReview.Docs) == 0 || path == "" {
+		return nil
+	}
+	key := canonicalReviewKey(a.canonicalReviewPath(path))
+	doc := a.agentReview.Docs[key]
+	if doc == nil || doc.Buffer == nil {
+		return nil
+	}
+	if !doc.Dirty() && doc.DiskChanged() {
+		delete(a.agentReview.Docs, key)
+		return nil
+	}
+	return doc
+}
+
+// attachReviewDocToLifecycle ensures a document mutated inside Agent Review
+// (inline edit or unsaved Reject) enters a.docs and editor tabs so normal quit,
+// Save All, and Daemon DirtyDocs checks never miss unsaved edits.
+func (a *App) attachReviewDocToLifecycle(doc *editor.Document) {
+	if doc == nil || doc.Buffer == nil {
+		return
+	}
+	a.ensureDocInMasterList(doc)
+	if !a.docVisibleInAnyPane(doc) {
+		p := a.ensurePaneTree()
+		if !p.hasDoc(doc) {
+			p.Tabs = append(p.Tabs, doc)
+		}
+	}
+	a.scheduleHighlight(doc)
+	a.syncDaemonState(false)
+}
+
+func (a *App) docVisibleInAnyPane(doc *editor.Document) bool {
+	for _, p := range a.editorPanes() {
+		if p != nil && p.hasDoc(doc) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) reviewingAgent() bool {
@@ -197,6 +256,7 @@ func (a *App) resetAgentReview() {
 	st := a.agentReview
 	st.Active = false
 	st.Editing = false
+	st.EditPath = ""
 	if st.EditView != nil {
 		st.EditView.Close()
 	}
@@ -232,7 +292,10 @@ func (a *App) onACPTurnStarted(agentName, turnID string) {
 		st.Session.AgentName = agentName
 		st.Session.TurnID = turnID
 	}
-	a.capturePreTurnBaselines(false)
+	// Refresh baselines each turn while keeping already-advanced BaseText for
+	// files that are still pending review, so accepted previous turns are never
+	// reverted by a later turn's Reject.
+	a.capturePreTurnBaselines(true)
 }
 
 // snapshotReviewBaseline lets users manually lock a clean baseline snapshot
@@ -248,7 +311,26 @@ func (a *App) snapshotReviewBaseline() {
 func (a *App) capturePreTurnBaselines(resetExisting bool) {
 	st := a.ensureAgentReview()
 	if resetExisting {
+		type pendingBase struct {
+			text   string
+			exists bool
+		}
+		var preserved map[string]pendingBase
+		if st.Session != nil && len(st.Session.Files) > 0 {
+			preserved = make(map[string]pendingBase, len(st.Session.Files))
+			for _, rf := range st.Session.Files {
+				if rf != nil && rf.Pending() && !rf.BaseUnavailable {
+					preserved[a.canonicalReviewPath(rf.AbsPath)] = pendingBase{
+						text:   rf.BaseText,
+						exists: rf.BaseExists,
+					}
+				}
+			}
+		}
 		st.Baselines.Clear()
+		for canon, pb := range preserved {
+			st.Baselines.Set(canon, pb.text, pb.exists)
+		}
 	}
 	// Capture pre-turn baselines of all currently open documents so we isolate
 	// the agent's delta from user edits made before the turn.
@@ -368,26 +450,43 @@ func (a *App) onACPFileWrittenWithState(absPath, diskBase string, diskExists boo
 	}
 
 	if openDoc != nil && openDoc.Buffer != nil {
-		wasClean := !openDoc.Dirty()
-		// Apply edit onto the open document's undo stack so Ctrl+Z always works.
+		if openDoc.Dirty() {
+			// NEVER overwrite an open document that already has unsaved user edits.
+			// Preserve the dirty buffer intact and surface the agent's disk write
+			// through the explicit Load Disk / Keep Mine / Compare conflict flow.
+			userBuf := openDoc.Buffer.String()
+			st.Docs[canonicalReviewKey(absPath)] = openDoc
+			rf := st.Session.UpsertFile(absPath, rel, userBuf, openDoc.Exists, newContent, true, review.SourceACP, agentName)
+			if rf != nil {
+				rf.ExternalConflict = true
+				delete(st.Highlights, canonicalReviewKey(absPath))
+			}
+			a.addReviewWatchHint(absPath)
+			if st.Active {
+				a.rebuildReviewRows()
+			}
+			a.notify("Unsaved edits in " + rel + " conflict with ACP write · resolve in Agent Review")
+			a.refreshGit()
+			a.invalidate()
+			a.syncDaemonState(false)
+			return
+		}
+		// Clean open document: apply onto Undo stack and keep clean/synced with disk
+		// so Option A Reject auto-save works and file polling flags no false conflict.
 		cur := openDoc.Buffer.String()
 		if cur != newContent {
 			a.applyEditsToDoc(openDoc, []text.Edit{{Start: 0, End: len(cur), Text: newContent}})
 		}
-		if wasClean {
-			// Keep previously clean document clean and synced with disk so Option A
-			// Reject auto-save works and pollOpenDocs does not flag a false conflict.
-			openDoc.SyncCleanDiskState(newContent, savedState, true)
-			delete(a.fileStates, openDoc)
-		} else {
-			openDoc.UpdateDiskState(savedState, true)
-		}
+		openDoc.SyncCleanDiskState(newContent, savedState, true)
+		delete(a.fileStates, openDoc)
 		st.Docs[canonicalReviewKey(absPath)] = openDoc
 	}
 
 	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, newContent, true, review.SourceACP, agentName)
 	if rf != nil {
 		rf.ExternalConflict = false
+		rf.BaseUnavailable = false
+		rf.BaseUnavailableMsg = ""
 		delete(st.Highlights, canonicalReviewKey(absPath))
 	}
 	a.addReviewWatchHint(absPath)
@@ -525,15 +624,22 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 	}
 
 	type inspectedChange struct {
-		absPath    string
-		relPath    string
-		currText   string
-		currExists bool
-		binary     bool
-		tooLarge   bool
-		gitBase    string
-		gitTracked bool
-		skip       bool
+		absPath         string
+		relPath         string
+		currText        string
+		currExists      bool
+		binary          bool
+		tooLarge        bool
+		gitBase         string
+		gitTracked      bool
+		baseUnavailable bool
+		skip            bool
+	}
+	knownTrackedGit := make(map[string]bool, len(a.git.Files))
+	for _, gf := range a.git.Files {
+		if !gf.Untracked() {
+			knownTrackedGit[gf.Path] = true
+		}
 	}
 
 	go func() {
@@ -595,13 +701,18 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 
 			if gitRoot != "" {
 				if relGit, err := filepath.Rel(gitRoot, ic.absPath); err == nil && !strings.HasPrefix(relGit, "..") {
-					if base, tracked, gerr := ws.GitReadBaseContent(a.ctx, gitRoot, filepath.ToSlash(relGit)); gerr == nil {
+					slashRel := filepath.ToSlash(relGit)
+					if base, ok, gerr := ws.GitReadBaseContent(a.ctx, gitRoot, slashRel); gerr == nil && ok {
 						ic.gitBase = strings.ReplaceAll(base, "\r\n", "\n")
-						ic.gitTracked = tracked
+						ic.gitTracked = true
+					} else if knownTrackedGit[slashRel] {
+						// File is tracked in Git but its base exceeded MaxGutterBytes (1 MiB) or failed to read.
+						ic.gitTracked = true
+						ic.baseUnavailable = true
 					}
 				}
 			}
-			if ic.gitTracked && ic.currExists && !ic.binary && !ic.tooLarge && ic.currText == ic.gitBase {
+			if ic.gitTracked && !ic.baseUnavailable && ic.currExists && !ic.binary && !ic.tooLarge && ic.currText == ic.gitBase {
 				ic.skip = true
 			}
 			changes = append(changes, ic)
@@ -634,14 +745,17 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 					continue
 				}
 				baseText, baseExists := ic.gitBase, ic.gitTracked
+				baseUnavailable := ic.baseUnavailable
 				if cached, cExists, ok := st.Baselines.Get(canon); ok {
 					baseText, baseExists = cached, cExists
+					baseUnavailable = false
 				} else if existing != nil {
 					baseText, baseExists = existing.BaseText, existing.BaseExists
-				} else {
+					baseUnavailable = existing.BaseUnavailable
+				} else if !baseUnavailable {
 					st.Baselines.Capture(canon, baseText, baseExists)
 				}
-				if !ic.binary && !ic.tooLarge && baseText == ic.currText && baseExists == ic.currExists && existing == nil {
+				if !ic.binary && !ic.tooLarge && !baseUnavailable && baseText == ic.currText && baseExists == ic.currExists && existing == nil {
 					continue
 				}
 				rf := st.Session.UpsertFile(canon, ic.relPath, baseText, baseExists, ic.currText, ic.currExists, src, agentName)
@@ -649,6 +763,11 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 					rf.Binary = ic.binary
 					if ic.tooLarge {
 						rf.TooLarge = true
+					}
+					if baseUnavailable {
+						rf.BaseUnavailable = true
+						rf.BaseUnavailableMsg = "Git baseline exceeds 1 MiB limit or could not be read; use Git to revert"
+						rf.Recompute(ic.currText, ic.currExists)
 					}
 					delete(st.Highlights, canonicalReviewKey(canon))
 					updated = true
@@ -790,15 +909,17 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 			return
 		}
 		type gitLoadedFile struct {
-			absPath    string
-			relPath    string
-			baseText   string
-			baseExists bool
-			currText   string
-			currExists bool
-			binary     bool
-			tooLarge   bool
-			preExisted bool
+			absPath            string
+			relPath            string
+			baseText           string
+			baseExists         bool
+			baseUnavailable    bool
+			baseUnavailableMsg string
+			currText           string
+			currExists         bool
+			binary             bool
+			tooLarge           bool
+			preExisted         bool
 		}
 		var loaded []gitLoadedFile
 		for _, f := range status.Files {
@@ -807,20 +928,46 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 			}
 			absPath := filepath.Join(status.Root, filepath.FromSlash(f.Path))
 			relPath := f.Path
+			// Determine whether a baseline exists in Git independently of ReadBaseContent's
+			// 1 MiB gutter cap so large tracked files are NEVER misclassified as untracked
+			// new files and deleted by Reject File.
+			var baseExists bool
+			switch {
+			case f.Untracked():
+				baseExists = false
+			case baselineMode == "index":
+				baseExists = f.Index != "D"
+			case baselineMode == "head":
+				baseExists = f.Index != "A"
+			default: // "turn": HEAD or staged index
+				baseExists = true
+			}
+
 			var baseText string
-			var tracked bool
-			switch baselineMode {
-			case "index":
-				if cmp, cerr := ws.GitCompare(ctx, status.Root, f, false); cerr == nil {
-					baseText = strings.ReplaceAll(cmp.Old, "\r\n", "\n")
-					tracked = !f.Untracked() && f.Index != "D"
-				} else {
-					baseText, tracked, _ = ws.GitReadBaseContent(ctx, status.Root, f.Path)
-					baseText = strings.ReplaceAll(baseText, "\r\n", "\n")
+			var baseUnavailable bool
+			var baseUnavailableMsg string
+			if baseExists {
+				switch baselineMode {
+				case "index":
+					cmp, cerr := ws.GitCompare(ctx, status.Root, f, false)
+					if cerr != nil {
+						baseUnavailable = true
+						baseUnavailableMsg = "Git index baseline could not be read (" + cerr.Error() + "); revert via Git"
+					} else if cmp.Binary {
+						baseUnavailable = true
+						baseUnavailableMsg = "Git index baseline is binary; revert via Git"
+					} else {
+						baseText = strings.ReplaceAll(cmp.Old, "\r\n", "\n")
+					}
+				default:
+					txt, ok, gerr := ws.GitReadBaseContent(ctx, status.Root, f.Path)
+					if gerr != nil || !ok {
+						baseUnavailable = true
+						baseUnavailableMsg = "Git baseline exceeds 1 MiB cap or could not be read; revert via Git"
+					} else {
+						baseText = strings.ReplaceAll(txt, "\r\n", "\n")
+					}
 				}
-			default:
-				baseText, tracked, _ = ws.GitReadBaseContent(ctx, status.Root, f.Path)
-				baseText = strings.ReplaceAll(baseText, "\r\n", "\n")
 			}
 
 			var currText string
@@ -837,20 +984,22 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 					}
 				}
 			}
-			if !binary && !tooLarge && baseText == currText && tracked == currExists {
+			if !binary && !tooLarge && !baseUnavailable && baseText == currText && baseExists == currExists {
 				continue
 			}
 			_, preExisted := preTurnCopy[f.Path]
 			loaded = append(loaded, gitLoadedFile{
-				absPath:    absPath,
-				relPath:    relPath,
-				baseText:   baseText,
-				baseExists: tracked,
-				currText:   currText,
-				currExists: currExists,
-				binary:     binary,
-				tooLarge:   tooLarge,
-				preExisted: preExisted,
+				absPath:            absPath,
+				relPath:            relPath,
+				baseText:           baseText,
+				baseExists:         baseExists,
+				baseUnavailable:    baseUnavailable,
+				baseUnavailableMsg: baseUnavailableMsg,
+				currText:           currText,
+				currExists:         currExists,
+				binary:             binary,
+				tooLarge:           tooLarge,
+				preExisted:         preExisted,
 			})
 		}
 
@@ -861,9 +1010,11 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 			for _, lf := range loaded {
 				canon := a.canonicalReviewPath(lf.absPath)
 				baseText, baseExists := lf.baseText, lf.baseExists
+				baseUnavailable, baseUnavailableMsg := lf.baseUnavailable, lf.baseUnavailableMsg
 				if baselineMode == "turn" {
 					if cached, cExists, ok := st.Baselines.Get(canon); ok {
 						baseText, baseExists = cached, cExists
+						baseUnavailable, baseUnavailableMsg = false, ""
 						// If file was already dirty before the turn and content did not change
 						// since turn start, skip blaming it on the agent during auto-sync.
 						if !openAfter && !lf.binary && lf.preExisted && baseText == lf.currText && baseExists == lf.currExists {
@@ -879,6 +1030,11 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 					rf.Binary = lf.binary
 					if lf.tooLarge {
 						rf.TooLarge = true
+					}
+					rf.BaseUnavailable = baseUnavailable
+					rf.BaseUnavailableMsg = baseUnavailableMsg
+					if baseUnavailable {
+						rf.Recompute(lf.currText, lf.currExists)
 					}
 					delete(st.Highlights, canonicalReviewKey(canon))
 				}
@@ -1054,6 +1210,11 @@ func (a *App) reviewAcceptCurrentHunk() {
 		st.UndoStack = st.UndoStack[:len(st.UndoStack)-1]
 		return
 	}
+	if rf.Pending() {
+		st.Baselines.Set(rf.AbsPath, rf.BaseText, rf.BaseExists)
+	} else {
+		st.Baselines.Delete(rf.AbsPath)
+	}
 	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
 	st.Session.PruneClean()
 	a.rebuildReviewRows()
@@ -1095,6 +1256,7 @@ func (a *App) reviewUndoAccept() {
 			rf = st.Session.UpsertFile(entry.AbsPath, entry.RelPath, entry.PrevBaseText, entry.PrevBaseExists, currText, currExists, entry.Source, entry.AgentName)
 		}
 		if rf != nil {
+			st.Baselines.Set(rf.AbsPath, entry.PrevBaseText, entry.PrevBaseExists)
 			delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
 			a.rebuildReviewRows()
 			for i, f := range st.Session.Files {
@@ -1147,6 +1309,18 @@ func (a *App) reviewRejectCurrentHunk() {
 	rf := st.Session.Files[anc.FileIdx]
 	if rf.Binary {
 		a.notify("Binary file cannot be rejected per-hunk; open or handle via Git")
+		return
+	}
+	if rf.BaseUnavailable {
+		msg := rf.BaseUnavailableMsg
+		if msg == "" {
+			msg = "baseline unavailable; use Git to revert"
+		}
+		a.notify("Cannot safely reject " + rf.RelPath + ": " + msg)
+		return
+	}
+	if rf.ExternalConflict {
+		a.notify("Resolve external conflict in " + rf.RelPath + " ([l] Load Disk / [m] Keep Mine) before rejecting")
 		return
 	}
 	doc, err := a.reviewDocForFile(rf)
@@ -1212,6 +1386,7 @@ func (a *App) reviewRejectCurrentHunk() {
 	if wasClean && a.cfg.AgentReview.EffectiveAutoSaveOnReject() {
 		a.recordSelfWrite(doc.Path, []byte(nextText))
 		if err := doc.Save(false); err != nil {
+			a.attachReviewDocToLifecycle(doc)
 			a.notify("Rejected hunk in buffer (unsaved: " + err.Error() + ")")
 		} else {
 			a.recordSelfWriteDoc(doc)
@@ -1219,6 +1394,7 @@ func (a *App) reviewRejectCurrentHunk() {
 			a.notify("Rejected hunk (saved · Ctrl+Z in file or Edit mode undoes)")
 		}
 	} else {
+		a.attachReviewDocToLifecycle(doc)
 		a.notify("Rejected hunk in buffer (unsaved · Ctrl+S to save, Ctrl+Z to undo)")
 	}
 	rf.Recompute(nextText, true)
@@ -1246,6 +1422,7 @@ func (a *App) reviewAcceptCurrentFile() {
 	a.pushReviewUndo(rf)
 	rf.AcceptAll()
 	rf.ExternalConflict = false
+	st.Baselines.Delete(rf.AbsPath)
 	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
 	st.Session.PruneClean()
 	a.rebuildReviewRows()
@@ -1269,9 +1446,23 @@ func (a *App) reviewRejectCurrentFile() {
 		return
 	}
 	rf := st.Session.Files[st.SelectedFile]
+	if rf.BaseUnavailable {
+		msg := rf.BaseUnavailableMsg
+		if msg == "" {
+			msg = "baseline unavailable; use Git to revert"
+		}
+		a.notify("Cannot safely reject " + rf.RelPath + ": " + msg)
+		return
+	}
+	if rf.ExternalConflict {
+		a.notify("Resolve external conflict in " + rf.RelPath + " ([l] Load Disk / [m] Keep Mine) before rejecting")
+		return
+	}
 	a.choose("Reject all changes in "+rf.RelPath+"?", []item{
 		{Label: "Reject file", Detail: fmt.Sprintf("revert +%d -%d lines", rf.Added, rf.Removed), Action: func() {
-			a.doRejectReviewFile(rf)
+			if err := a.doRejectReviewFile(rf); err != nil {
+				a.showError(err)
+			}
 			st.Session.PruneClean()
 			a.rebuildReviewRows()
 			a.clampReviewSelection()
@@ -1285,41 +1476,61 @@ func (a *App) reviewRejectCurrentFile() {
 	})
 }
 
-func (a *App) doRejectReviewFile(rf *review.File) {
-	if rf == nil || rf.Binary {
-		return
+func (a *App) doRejectReviewFile(rf *review.File) error {
+	if rf == nil {
+		return nil
+	}
+	if rf.Binary {
+		return fmt.Errorf("cannot reject binary file %s; handle via Git", rf.RelPath)
+	}
+	if rf.BaseUnavailable {
+		msg := rf.BaseUnavailableMsg
+		if msg == "" {
+			msg = "baseline unavailable; use Git to revert"
+		}
+		return fmt.Errorf("cannot safely reject %s: %s", rf.RelPath, msg)
+	}
+	if rf.ExternalConflict {
+		return fmt.Errorf("resolve external conflict in %s ([l] Load Disk / [m] Keep Mine) before rejecting", rf.RelPath)
 	}
 	st := a.ensureAgentReview()
 	if !rf.BaseExists {
-		_ = a.workspace().Remove(a.ctx, rf.AbsPath, nil)
+		if err := a.workspace().Remove(a.ctx, rf.AbsPath, nil); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("delete %s: %w", rf.RelPath, err)
+		}
 		a.closeCleanTabByPath(rf.AbsPath)
 		st.Session.RemoveFile(rf.AbsPath)
 		delete(st.Docs, canonicalReviewKey(rf.AbsPath))
+		st.Baselines.Delete(rf.AbsPath)
 		a.scanTree()
-		return
+		return nil
 	}
 	doc, err := a.reviewDocForFile(rf)
 	if err != nil {
-		a.showError(err)
-		return
+		return err
 	}
 	wasClean := !doc.Dirty()
 	cur := doc.Buffer.String()
 	if cur != rf.BaseText {
 		a.applyEditsToDoc(doc, []text.Edit{{Start: 0, End: len(cur), Text: rf.BaseText}})
 	}
+	var saveErr error
 	if wasClean && a.cfg.AgentReview.EffectiveAutoSaveOnReject() {
 		a.recordSelfWrite(doc.Path, []byte(rf.BaseText))
 		if err := doc.Save(false); err != nil {
-			a.showError(err)
+			saveErr = fmt.Errorf("save %s: %w", rf.RelPath, err)
+			a.attachReviewDocToLifecycle(doc)
 		} else {
 			a.recordSelfWriteDoc(doc)
 			a.saved(doc)
 		}
+	} else if doc.Dirty() {
+		a.attachReviewDocToLifecycle(doc)
 	}
 	rf.ExternalConflict = false
 	rf.Recompute(doc.Buffer.String(), true)
 	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
+	return saveErr
 }
 
 func (a *App) reviewAcceptAll() {
@@ -1330,6 +1541,7 @@ func (a *App) reviewAcceptAll() {
 	for _, rf := range st.Session.Files {
 		rf.AcceptAll()
 		rf.ExternalConflict = false
+		st.Baselines.Delete(rf.AbsPath)
 	}
 	st.Session.PruneClean()
 	a.notify("Accepted all agent changes")
@@ -1346,13 +1558,22 @@ func (a *App) reviewRejectAll() {
 	a.choose(fmt.Sprintf("Reject all changes across %d file(s)?", sum.PendingFiles), []item{
 		{Label: "Reject all changes", Detail: fmt.Sprintf("revert +%d -%d lines", sum.Added, sum.Removed), Action: func() {
 			files := append([]*review.File(nil), st.Session.Files...)
+			var failures []string
 			for _, rf := range files {
-				a.doRejectReviewFile(rf)
+				if err := a.doRejectReviewFile(rf); err != nil {
+					failures = append(failures, err.Error())
+				}
 			}
 			st.Session.PruneClean()
+			a.rebuildReviewRows()
+			a.clampReviewSelection()
 			a.refreshGit()
-			a.notify("Rejected all agent changes")
-			a.closeAgentReview()
+			if len(failures) > 0 {
+				a.notify(fmt.Sprintf("Reject All had %d failure(s): %s", len(failures), strings.Join(failures, "; ")))
+			} else if len(st.Session.Files) == 0 {
+				a.notify("Rejected all agent changes")
+				a.closeAgentReview()
+			}
 			a.syncDaemonState(false)
 		}},
 		{Label: "Cancel"},
