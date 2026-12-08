@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -261,41 +262,46 @@ func TestRemoteBackendACPSecurityEnvDisconnectAndUnsupported(t *testing.T) {
 		t.Fatal("expected remote acp.open to reject LD_PRELOAD env var")
 	}
 
-	// 3. Remote terminal with custom Env passes env variable through PTYOpenParams.Env.
-	var outMu sync.Mutex
-	var termOut strings.Builder
-	exitDone := make(chan struct{})
-	sess, err := rb.StartTerminalWithOptions(ctx, terminal.StartOptions{
-		Shell:  "/bin/sh",
-		Args:   []string{"-c", `printf "VAL=%s" "$SUNBOOK_REMOTE_ACP_TEST_VAR"`},
-		Env:    []string{"SUNBOOK_REMOTE_ACP_TEST_VAR=remote-ok-42"},
-		Dir:    t.TempDir(),
-		Width:  80,
-		Height: 24,
-		OnOutput: func(p []byte) {
-			outMu.Lock()
-			termOut.Write(p)
-			outMu.Unlock()
-		},
-		OnExited: func(terminal.ExitInfo) {
-			close(exitDone)
-		},
+	// 3. Remote terminal with custom Env passes env variable through PTYOpenParams.Env (Unix only).
+	t.Run("RemotePTYEnv", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("remote server PTY is only supported on Unix hosts")
+		}
+		var outMu sync.Mutex
+		var termOut strings.Builder
+		exitDone := make(chan struct{})
+		sess, err := rb.StartTerminalWithOptions(ctx, terminal.StartOptions{
+			Shell:  "/bin/sh",
+			Args:   []string{"-c", `printf "VAL=%s" "$SUNBOOK_REMOTE_ACP_TEST_VAR"`},
+			Env:    []string{"SUNBOOK_REMOTE_ACP_TEST_VAR=remote-ok-42"},
+			Dir:    t.TempDir(),
+			Width:  80,
+			Height: 24,
+			OnOutput: func(p []byte) {
+				outMu.Lock()
+				termOut.Write(p)
+				outMu.Unlock()
+			},
+			OnExited: func(terminal.ExitInfo) {
+				close(exitDone)
+			},
+		})
+		if err != nil {
+			t.Fatalf("remote StartTerminalWithOptions with Env failed: %v", err)
+		}
+		select {
+		case <-exitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("remote terminal did not exit")
+		}
+		sess.Close()
+		outMu.Lock()
+		gotTerm := termOut.String()
+		outMu.Unlock()
+		if !strings.Contains(gotTerm, "VAL=remote-ok-42") {
+			t.Fatalf("expected remote terminal to receive custom Env, got %q", gotTerm)
+		}
 	})
-	if err != nil {
-		t.Fatalf("remote StartTerminalWithOptions with Env failed: %v", err)
-	}
-	select {
-	case <-exitDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("remote terminal did not exit")
-	}
-	sess.Close()
-	outMu.Lock()
-	gotTerm := termOut.String()
-	outMu.Unlock()
-	if !strings.Contains(gotTerm, "VAL=remote-ok-42") {
-		t.Fatalf("expected remote terminal to receive custom Env, got %q", gotTerm)
-	}
 
 	// 4. SSH disconnect tears down remote ACP client cleanly.
 	client, err := rb.StartACP(ctx, acp.StartOptions{

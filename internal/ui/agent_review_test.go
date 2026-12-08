@@ -1114,3 +1114,302 @@ checkedFinish:
 		t.Fatalf("expected incremental diff v1->v2 after prior accept, got base=%q curr=%q", rf.BaseText, rf.CurrText)
 	}
 }
+
+func TestReviewFix14_ACPWriteOverUnavailableLargeBaselineNeverTruncatesOnReject(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	largePath := filepath.Join(root, "large.txt")
+	baseBody := strings.Repeat("0123456789abcdef\n", 66_000) // ~1.12 MiB > git.MaxGutterBytes
+	if err := os.WriteFile(largePath, []byte(baseBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "large.txt")
+	runGit("commit", "-m", "add large tracked file")
+
+	v1 := "PRE_ACP_EDIT\n" + baseBody
+	if err := os.WriteFile(largePath, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.openWorkspaceChangesReview()
+	deadline := time.Now().Add(5 * time.Second)
+	for !app.reviewingAgent() && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	largeCanon := app.canonicalReviewPath(largePath)
+	rf := app.agentReview.Session.FileByPath(largeCanon)
+	if rf == nil || !rf.BaseExists || !rf.BaseUnavailable || rf.BaseText != "" {
+		t.Fatalf("expected initial Workspace Review BaseUnavailable entry with empty placeholder BaseText, got %+v", rf)
+	}
+
+	// Sub-case A: ACP writes over large.txt in turn mode with real pre-write baseline v1.
+	// BaseText MUST be updated to v1 before lifting BaseUnavailable, so Reject restores v1 (never 0 bytes).
+	v2 := "ACP_LINE\n" + v1
+	if err := os.WriteFile(largePath, []byte(v2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(largePath, v1, true, v2, "Claude")
+
+	rf = app.agentReview.Session.FileByPath(largeCanon)
+	if rf == nil || rf.BaseUnavailable {
+		t.Fatalf("expected BaseUnavailable lifted after valid pre-ACP baseline capture, got %+v", rf)
+	}
+	if rf.BaseText != v1 {
+		t.Fatalf("expected BaseText updated to pre-ACP content (%d bytes), got %d bytes", len(v1), len(rf.BaseText))
+	}
+	if err := app.doRejectReviewFile(rf); err != nil {
+		t.Fatalf("doRejectReviewFile failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(largePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != v1 {
+		t.Fatalf("expected Reject File to restore pre-ACP v1 (%d bytes), got %d bytes", len(v1), len(gotBytes))
+	}
+
+	// Sub-case B: In Git HEAD baseline mode, ACP's diskBase is NOT HEAD; BaseUnavailable MUST remain set
+	// and Reject File MUST refuse rather than truncating large.txt to 0 bytes.
+	app.resetAgentReview()
+	app.ensureAgentReview().BaselineMode = "head"
+	app.openWorkspaceChangesReview()
+	deadline = time.Now().Add(5 * time.Second)
+	for !app.reviewingAgent() && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf = app.agentReview.Session.FileByPath(largeCanon)
+	if rf == nil || !rf.BaseUnavailable {
+		t.Fatalf("expected BaseUnavailable entry in HEAD mode, got %+v", rf)
+	}
+	v3 := "ACP_HEAD_MODE\n" + v1
+	if err := os.WriteFile(largePath, []byte(v3), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(largePath, v1, true, v3, "Claude")
+	rf = app.agentReview.Session.FileByPath(largeCanon)
+	if rf == nil || !rf.BaseUnavailable {
+		t.Fatalf("expected BaseUnavailable preserved in HEAD mode when Git HEAD base is missing, got %+v", rf)
+	}
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse while BaseUnavailable=true")
+	}
+	gotBytes, err = os.ReadFile(largePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != v3 {
+		t.Fatalf("large.txt must remain intact (%d bytes), got %d bytes", len(v3), len(gotBytes))
+	}
+}
+
+func TestReviewFix15_RejectNewFileVerifiesDiskSnapshotBeforeDelete(t *testing.T) {
+	root := t.TempDir()
+
+	// Sub-case A: Whole-file Reject confirmation modal must not delete content written after modal opened.
+	createdPath := filepath.Join(root, "created.go")
+	v1 := "package demo\nvar a = 1\n"
+	v1WithUser := "package demo\nvar a = 1\n// user added while modal open\n"
+	if err := os.WriteFile(createdPath, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(createdPath, "", false, v1, "Claude")
+	app.openAgentReview()
+	app.reviewRejectCurrentFile()
+	if app.modal == nil {
+		t.Fatal("expected Reject File confirmation modal")
+	}
+	var rejectFileAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectFileAction = it.Action
+			break
+		}
+	}
+	if rejectFileAction == nil {
+		t.Fatal("expected Reject file modal action")
+	}
+
+	// User appends a line on disk while the confirmation modal is open.
+	if err := os.WriteFile(createdPath, []byte(v1WithUser), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectFileAction()
+
+	data, err := os.ReadFile(createdPath)
+	if err != nil {
+		t.Fatalf("created.go was deleted despite post-modal disk write: %v", err)
+	}
+	if string(data) != v1WithUser {
+		t.Fatalf("expected user-modified created.go preserved, got %q", string(data))
+	}
+	rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(createdPath))
+	if rf == nil || rf.CurrText != v1WithUser {
+		t.Fatalf("expected review entry refreshed with new disk content, got %+v", rf)
+	}
+
+	// After inspecting refreshed content, confirming Reject File with no further edits deletes cleanly.
+	app.reviewRejectCurrentFile()
+	rejectFileAction = nil
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectFileAction = it.Action
+			break
+		}
+	}
+	app.modal = nil
+	rejectFileAction()
+	if _, err := os.Stat(createdPath); !os.IsNotExist(err) {
+		t.Fatalf("expected created.go deleted after re-confirming refreshed snapshot, err=%v", err)
+	}
+
+	// Sub-case B: Single-hunk Reject -> "Delete file" confirmation modal must also verify disk version.
+	hunkPath := filepath.Join(root, "hunk_new.go")
+	hv1 := "package demo\nvar b = 1\n"
+	hv1WithUser := "package demo\nvar b = 1\n// user edit before delete\n"
+	if err := os.WriteFile(hunkPath, []byte(hv1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(hunkPath, "", false, hv1, "Claude")
+	app.openAgentReview()
+	app.reviewRejectCurrentHunk()
+	if app.modal == nil {
+		t.Fatal("expected Delete agent-created file confirmation modal")
+	}
+	var deleteAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Delete file" {
+			deleteAction = it.Action
+			break
+		}
+	}
+	if deleteAction == nil {
+		t.Fatal("expected Delete file modal option")
+	}
+
+	// Write new user content to disk while Delete modal is open.
+	if err := os.WriteFile(hunkPath, []byte(hv1WithUser), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	deleteAction()
+
+	data, err = os.ReadFile(hunkPath)
+	if err != nil {
+		t.Fatalf("hunk_new.go was deleted despite post-modal disk write: %v", err)
+	}
+	if string(data) != hv1WithUser {
+		t.Fatalf("expected user-modified hunk_new.go preserved, got %q", string(data))
+	}
+	rfHunk := app.agentReview.Session.FileByPath(app.canonicalReviewPath(hunkPath))
+	if rfHunk == nil || rfHunk.CurrText != hv1WithUser {
+		t.Fatalf("expected hunk_new.go review entry refreshed to disk content, got %+v", rfHunk)
+	}
+	for _, d := range app.docs {
+		if d != nil && sameCanonicalPath(d.Path, hunkPath) {
+			if d.Dirty() || d.Buffer.String() != hv1WithUser {
+				t.Fatalf("expected document buffer synced cleanly to disk content, dirty=%v buf=%q", d.Dirty(), d.Buffer.String())
+			}
+		}
+	}
+}
+
+func TestReviewFix16_AcceptFileDoesNotMarkUnseenDiskVersionAccepted(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	aPath := filepath.Join(root, "a.go")
+	v0 := "package demo\nvar a = 0\n"
+	vA := "package demo\nvar a = 1\n"
+	vB := "package demo\nvar a = 2\n"
+	if err := os.WriteFile(aPath, []byte(v0), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "initial")
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPTurnStarted("Claude", "turn-1")
+
+	// Review shows version A.
+	if err := os.WriteFile(aPath, []byte(vA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(aPath, v0, true, vA, "Claude")
+	app.openAgentReview()
+
+	// Drain any earlier refreshGit callbacks.
+	for {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(80 * time.Millisecond):
+			goto ready
+		}
+	}
+ready:
+
+	// Another process writes unseen version B to disk BEFORE the user clicks Accept File
+	// (watcher has not updated UI yet).
+	if err := os.WriteFile(aPath, []byte(vB), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// User clicks Accept File while UI still shows version A.
+	app.reviewAcceptCurrentFile()
+
+	// Turn ends -> syncGitAgentChangesAsync MUST NOT skip unseen version B!
+	app.onACPTurnFinished("Claude")
+	canon := app.canonicalReviewPath(aPath)
+	deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(canon) == nil && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf := app.agentReview.Session.FileByPath(canon)
+	if rf == nil {
+		t.Fatal("unseen disk version B was erroneously marked accepted and skipped by turn-end sync")
+	}
+	if rf.BaseText != vA || rf.CurrText != vB {
+		t.Fatalf("expected review to surface unseen delta A->B, got base=%q curr=%q", rf.BaseText, rf.CurrText)
+	}
+}

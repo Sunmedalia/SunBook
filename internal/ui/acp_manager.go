@@ -1326,9 +1326,10 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	// Capture pre-edit baseline off the UI thread and abort if the baseline read fails
 	// so we never write blindly without an accurate concurrency check.
 	var (
-		diskBase   string
-		diskExists bool
-		diskState  editor.DiskState
+		diskBase      string
+		diskExists    bool
+		diskBaseValid = true
+		diskState     editor.DiskState
 	)
 	_, data, exists, st, err := ws.FileStore().OpenData(resolved)
 	if err != nil {
@@ -1339,6 +1340,8 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
 			diskBase = strings.ReplaceAll(string(data), "\r\n", "\n")
+		} else {
+			diskBaseValid = false
 		}
 	}
 
@@ -1356,7 +1359,7 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	doneCh := make(chan struct{}, 1)
 	b.app.post(func() {
 		defer func() { doneCh <- struct{}{} }()
-		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, normalized, b.agentName, savedState)
+		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, normalized, b.agentName, savedState)
 	})
 	select {
 	case <-doneCh:
