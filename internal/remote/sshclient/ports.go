@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,14 +172,41 @@ func normalizePortForwardSpec(in workspace.PortForwardSpec) (workspace.PortForwa
 	return out, targetKey, nil
 }
 
+const (
+	winWSAEACCES     syscall.Errno = 10013
+	winWSAEADDRINUSE syscall.Errno = 10048
+)
+
+func isLocalAddrInUseError(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && runtime.GOOS == "windows" && errno == winWSAEADDRINUSE {
+		return true
+	}
+	return false
+}
+
+func isLocalBindPermissionError(err error) bool {
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && runtime.GOOS == "windows" && errno == winWSAEACCES {
+		return true
+	}
+	return false
+}
+
 func classifyLocalBindError(port int, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, syscall.EADDRINUSE) {
+	if isLocalAddrInUseError(err) {
 		return fmt.Errorf("127.0.0.1:%d: %w", port, workspace.ErrLocalPortInUse)
 	}
-	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+	if isLocalBindPermissionError(err) {
 		return fmt.Errorf("127.0.0.1:%d: %w", port, workspace.ErrLocalPortPermission)
 	}
 	return fmt.Errorf("bind 127.0.0.1:%d: %w", port, err)
@@ -203,7 +231,7 @@ func bindLocalLoopback(localPort, remotePort int, explicit bool) (net.Listener, 
 		if err == nil {
 			return ln, ln.Addr().(*net.TCPAddr).Port, false, nil
 		}
-		if !errors.Is(err, syscall.EADDRINUSE) && !errors.Is(err, syscall.EACCES) && !errors.Is(err, syscall.EPERM) {
+		if !isLocalAddrInUseError(err) && !isLocalBindPermissionError(err) {
 			return nil, 0, false, classifyLocalBindError(preferred, err)
 		}
 	}

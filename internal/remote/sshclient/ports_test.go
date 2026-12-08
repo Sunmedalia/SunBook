@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1430,6 +1431,29 @@ func TestAutoForwardAllowsConnectionWhenListenerClosesAfterAccept(t *testing.T) 
 
 		if err := rb.StopForward(st.Spec.ID); err != nil {
 			t.Fatalf("iter %d: StopForward failed: %v", i, err)
+		}
+	}
+}
+
+func TestClassifyLocalBindError(t *testing.T) {
+	wrap := func(e error) error {
+		return &net.OpError{Op: "listen", Net: "tcp4", Err: &os.SyscallError{Syscall: "bind", Err: e}}
+	}
+	if err := classifyLocalBindError(3000, wrap(syscall.EADDRINUSE)); !errors.Is(err, workspace.ErrLocalPortInUse) {
+		t.Fatalf("EADDRINUSE -> %v, want ErrLocalPortInUse", err)
+	}
+	if err := classifyLocalBindError(80, wrap(syscall.EACCES)); !errors.Is(err, workspace.ErrLocalPortPermission) {
+		t.Fatalf("EACCES -> %v, want ErrLocalPortPermission", err)
+	}
+	if err := classifyLocalBindError(80, wrap(syscall.EPERM)); !errors.Is(err, workspace.ErrLocalPortPermission) {
+		t.Fatalf("EPERM -> %v, want ErrLocalPortPermission", err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := classifyLocalBindError(3000, wrap(winWSAEADDRINUSE)); !errors.Is(err, workspace.ErrLocalPortInUse) {
+			t.Fatalf("WSAEADDRINUSE -> %v, want ErrLocalPortInUse", err)
+		}
+		if err := classifyLocalBindError(80, wrap(winWSAEACCES)); !errors.Is(err, workspace.ErrLocalPortPermission) {
+			t.Fatalf("WSAEACCES -> %v, want ErrLocalPortPermission", err)
 		}
 	}
 }
