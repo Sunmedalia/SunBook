@@ -3,10 +3,12 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,6 +63,124 @@ func attachFakeLSP(t *testing.T, a *App, caps map[string]any, handle func(string
 	}
 	t.Cleanup(c.Close)
 	a.opened[a.view().Doc] = c
+	return c
+}
+
+type uiSyncedCompletionLSP struct {
+	caps   map[string]any
+	uri    string
+	mu     sync.Mutex
+	docs   map[string]*text.Buffer
+	handle func(method string, params json.RawMessage, docText string) (any, error)
+}
+
+func (s *uiSyncedCompletionLSP) applyDidOpen(raw json.RawMessage) {
+	var p struct {
+		TextDocument struct {
+			URI  string `json:"uri"`
+			Text string `json:"text"`
+		} `json:"textDocument"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.TextDocument.URI == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.docs == nil {
+		s.docs = map[string]*text.Buffer{}
+	}
+	s.docs[p.TextDocument.URI] = text.New(p.TextDocument.Text)
+	s.mu.Unlock()
+}
+
+func (s *uiSyncedCompletionLSP) applyDidChange(raw json.RawMessage) {
+	var p struct {
+		TextDocument struct {
+			URI string `json:"uri"`
+		} `json:"textDocument"`
+		ContentChanges []lsp.ContentChange `json:"contentChanges"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.TextDocument.URI == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.docs == nil {
+		s.docs = map[string]*text.Buffer{}
+	}
+	buf := s.docs[p.TextDocument.URI]
+	for _, ch := range p.ContentChanges {
+		if ch.Range == nil {
+			buf = text.New(ch.Text)
+			continue
+		}
+		if buf == nil {
+			buf = text.New("")
+		}
+		edits, err := lsp.Edits(buf, []lsp.TextEdit{{Range: *ch.Range, NewText: ch.Text}})
+		if err != nil || len(edits) == 0 {
+			continue
+		}
+		buf.Apply(edits, nil, nil)
+	}
+	s.docs[p.TextDocument.URI] = buf
+}
+
+// Handle processes didOpen/didChange synchronously in wire arrival order and
+// captures the resulting document snapshot before dispatching each request on
+// a worker goroutine (matching servers such as rust-analyzer).
+func (s *uiSyncedCompletionLSP) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Method == "initialize" {
+		_ = conn.Reply(ctx, req.ID, map[string]any{"capabilities": s.caps})
+		return
+	}
+	var raw json.RawMessage
+	if req.Params != nil {
+		raw = *req.Params
+	}
+	if req.Notif {
+		switch req.Method {
+		case "textDocument/didOpen":
+			s.applyDidOpen(raw)
+		case "textDocument/didChange":
+			s.applyDidChange(raw)
+		}
+		return
+	}
+	s.mu.Lock()
+	snap := ""
+	if buf := s.docs[s.uri]; buf != nil {
+		snap = buf.String()
+	}
+	s.mu.Unlock()
+	go func() {
+		res, err := s.handle(req.Method, raw, snap)
+		if err != nil {
+			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: jsonrpc2.CodeInternalError, Message: err.Error()})
+			return
+		}
+		_ = conn.Reply(ctx, req.ID, res)
+	}()
+}
+
+func attachSyncedFakeLSP(t *testing.T, a *App, lang string, caps map[string]any, handle func(method string, params json.RawMessage, docText string) (any, error)) *lsp.Client {
+	t.Helper()
+	d := a.view().Doc
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := &uiSyncedCompletionLSP{caps: caps, uri: lsp.URI(d.Path), handle: handle}
+	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), handler)
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		_ = serverConn.Close()
+	})
+	c, err := lsp.StartStream(ctx, a.root, config.Server{Command: "fake-synced-lsp"}, clientConn, nil, nil, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	t.Cleanup(c.Close)
+	c.OpenBuffer(d.Path, lang, d.Buffer)
+	a.opened[d] = c
 	return c
 }
 
@@ -1087,12 +1207,13 @@ func TestCompletionResolvePreservesMappedMainEditAndMapsAdditionalEdits(t *testi
 		pos := strings.Index(d.Buffer.String(), "obj.a") + len("obj.a")
 		a.view().Set(pos, false)
 
-		attachFakeLSP(t, a, map[string]any{
+		attachSyncedFakeLSP(t, a, "go", map[string]any{
+			"textDocumentSync": 2,
 			"completionProvider": map[string]any{
 				"triggerCharacters": []string{"."},
 				"resolveProvider":   true,
 			},
-		}, func(method string, params json.RawMessage) (any, error) {
+		}, func(method string, params json.RawMessage, docText string) (any, error) {
 			switch method {
 			case "textDocument/completion":
 				return map[string]any{
@@ -1110,8 +1231,11 @@ func TestCompletionResolvePreservesMappedMainEditAndMapsAdditionalEdits(t *testi
 					}},
 				}, nil
 			case "completionItem/resolve":
-				// Server returns detail + deferred import + same-line edit after cursor,
+				// Server computes same-line trailing range against its synced
+				// post-didChange document (where obj.alpha has replaced obj.al),
 				// without repeating inherited itemDefaults.editRange.
+				lines := strings.Split(docText, "\n")
+				col := strings.Index(lines[2], "// tail")
 				return map[string]any{
 					"label":  "alpha",
 					"detail": "func()",
@@ -1121,7 +1245,7 @@ func TestCompletionResolvePreservesMappedMainEditAndMapsAdditionalEdits(t *testi
 							"newText": "import \"alpha\"\n",
 						},
 						{
-							"range":   map[string]any{"start": map[string]int{"line": 2, "character": 6}, "end": map[string]int{"line": 2, "character": 13}},
+							"range":   map[string]any{"start": map[string]int{"line": 2, "character": col}, "end": map[string]int{"line": 2, "character": col + len("// tail")}},
 							"newText": "// ok",
 						},
 					},
@@ -2135,4 +2259,267 @@ func TestDeferredCompletionImportReissuesInvalidatedMemberRequest(t *testing.T) 
 	if got := d.Buffer.String(); got != wantBuf {
 		t.Fatalf("buffer = %q, want %q", got, wantBuf)
 	}
+}
+
+func TestDeferredCompletionResolveMatchesSyncedServerDocumentForSameLineTrailingEdits(t *testing.T) {
+	makeUseMergeEdits := func(docText string) ([]map[string]any, error) {
+		idx := strings.Index(docText, "BTreeMap")
+		if idx < 0 {
+			return nil, fmt.Errorf("server doc missing BTreeMap: %q", docText)
+		}
+		return []map[string]any{
+			{
+				"range": map[string]any{
+					"start": map[string]int{"line": 0, "character": idx},
+					"end":   map[string]int{"line": 0, "character": idx},
+				},
+				"newText": "{",
+			},
+			{
+				"range": map[string]any{
+					"start": map[string]int{"line": 0, "character": idx + len("BTreeMap")},
+					"end":   map[string]int{"line": 0, "character": idx + len("BTreeMap")},
+				},
+				"newText": ", HashMap}",
+			},
+		}, nil
+	}
+
+	t.Run("accept_resolve_after_primary_didChange_same_line_trailing_use_edits", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.rs")
+		orig := "fn main() { let _: HashMa; } use std::collections::BTreeMap;"
+		d.Buffer = text.New(orig)
+		startCol := strings.Index(orig, "HashMa")
+		endCol := startCol + len("HashMa")
+		a.view().Set(endCol, false)
+
+		var seenResolveDoc atomic.Value
+		attachSyncedFakeLSP(t, a, "rust", map[string]any{
+			"textDocumentSync": 2,
+			"completionProvider": map[string]any{
+				"resolveProvider": true,
+			},
+		}, func(method string, _ json.RawMessage, docText string) (any, error) {
+			switch method {
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"items": []map[string]any{{
+						"label": "HashMap",
+						"kind":  22,
+						"textEdit": map[string]any{
+							"range": map[string]any{
+								"start": map[string]int{"line": 0, "character": startCol},
+								"end":   map[string]int{"line": 0, "character": endCol},
+							},
+							"newText": "HashMap",
+						},
+						"data": map[string]any{"import": "std::collections::HashMap"},
+					}},
+				}, nil
+			case "completionItem/resolve":
+				seenResolveDoc.Store(docText)
+				edits, err := makeUseMergeEdits(docText)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"label":               "HashMap",
+					"additionalTextEdits": edits,
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "HashMap"
+		})
+
+		a.acceptCompletion()
+		want := "fn main() { let _: HashMap; } use std::collections::{BTreeMap, HashMap};"
+		drainCompletionUpdate(t, a, func() bool {
+			return strings.Contains(d.Buffer.String(), "{BTreeMap, HashMap}")
+		})
+		wantResolveDoc := "fn main() { let _: HashMap; } use std::collections::BTreeMap;"
+		if gotResolveDoc, _ := seenResolveDoc.Load().(string); gotResolveDoc != wantResolveDoc {
+			t.Fatalf("server doc at completionItem/resolve = %q, want %q", gotResolveDoc, wantResolveDoc)
+		}
+		if got := d.Buffer.String(); got != want {
+			t.Fatalf("buffer after accept-resolve:\n got: %q\nwant: %q", got, want)
+		}
+
+		// No subsequent edits occurred, so single Undo/Redo reverts/restores both.
+		a.execute("edit.undo")
+		if got := d.Buffer.String(); got != orig {
+			t.Fatalf("after single edit.undo = %q, want %q", got, orig)
+		}
+		a.execute("edit.redo")
+		if got := d.Buffer.String(); got != want {
+			t.Fatalf("after single edit.redo = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("accept_resolve_replays_only_transactions_after_resolve_snapshot", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.rs")
+		orig := "fn main() { let _: HashMa; } use std::collections::BTreeMap;"
+		d.Buffer = text.New(orig)
+		startCol := strings.Index(orig, "HashMa")
+		endCol := startCol + len("HashMa")
+		a.view().Set(endCol, false)
+
+		resolveHit := make(chan struct{}, 1)
+		resolveGate := make(chan struct{})
+		gateClosed := false
+		closeGate := func() {
+			if !gateClosed {
+				gateClosed = true
+				close(resolveGate)
+			}
+		}
+		defer closeGate()
+
+		attachSyncedFakeLSP(t, a, "rust", map[string]any{
+			"textDocumentSync": 2,
+			"completionProvider": map[string]any{
+				"resolveProvider": true,
+			},
+		}, func(method string, _ json.RawMessage, docText string) (any, error) {
+			switch method {
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"items": []map[string]any{{
+						"label": "HashMap",
+						"kind":  22,
+						"textEdit": map[string]any{
+							"range": map[string]any{
+								"start": map[string]int{"line": 0, "character": startCol},
+								"end":   map[string]int{"line": 0, "character": endCol},
+							},
+							"newText": "HashMap",
+						},
+					}},
+				}, nil
+			case "completionItem/resolve":
+				select {
+				case resolveHit <- struct{}{}:
+				default:
+				}
+				<-resolveGate
+				edits, err := makeUseMergeEdits(docText)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"label":               "HashMap",
+					"additionalTextEdits": edits,
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "HashMap"
+		})
+
+		// Press Tab: primary edit syncs didChange, then resolve starts on post-primary snapshot.
+		a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		select {
+		case <-resolveHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for completionItem/resolve")
+		}
+
+		// User types "<u8, u8>" AFTER Tab while resolve is still in flight.
+		for _, r := range "<u8, u8>" {
+			a.key(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+		}
+		closeGate()
+
+		want := "fn main() { let _: HashMap<u8, u8>; } use std::collections::{BTreeMap, HashMap};"
+		drainCompletionUpdate(t, a, func() bool {
+			return strings.Contains(d.Buffer.String(), "{BTreeMap, HashMap}")
+		})
+		if got := d.Buffer.String(); got != want {
+			t.Fatalf("buffer after Tab + typing + delayed resolve:\n got: %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("display_resolve_after_typing_parses_against_synced_document", func(t *testing.T) {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "main.rs")
+		orig := "fn main() { let _: HashM; } use std::collections::BTreeMap;"
+		d.Buffer = text.New(orig)
+		startCol := strings.Index(orig, "HashM")
+		endCol := startCol + len("HashM")
+		a.view().Set(endCol, false)
+
+		attachSyncedFakeLSP(t, a, "rust", map[string]any{
+			"textDocumentSync": 2,
+			"completionProvider": map[string]any{
+				"resolveProvider": true,
+			},
+		}, func(method string, _ json.RawMessage, docText string) (any, error) {
+			switch method {
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"items": []map[string]any{{
+						"label": "HashMap",
+						"kind":  22,
+						"textEdit": map[string]any{
+							"range": map[string]any{
+								"start": map[string]int{"line": 0, "character": startCol},
+								"end":   map[string]int{"line": 0, "character": endCol},
+							},
+							"newText": "HashMap",
+						},
+					}},
+				}, nil
+			case "completionItem/resolve":
+				edits, err := makeUseMergeEdits(docText)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"label":               "HashMap",
+					"detail":              "std::collections::HashMap",
+					"additionalTextEdits": edits,
+				}, nil
+			}
+			return nil, nil
+		})
+
+		a.requestCompletion(true)
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "HashMap"
+		})
+
+		// User types 'a' while popup stays open -> sends incremental didChange("HashMa").
+		a.key(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModNone))
+		if a.completion == nil {
+			t.Fatal("expected completion popup to stay open after typing 'a'")
+		}
+
+		// Trigger display resolve: server computes trailing use edits against post-didChange "HashMa".
+		a.completion.ResolveDue = time.Now().Add(-time.Millisecond)
+		a.runScheduledCompletionResolve(time.Now())
+		drainCompletionUpdate(t, a, func() bool {
+			return a.completion != nil && len(a.completion.VisibleCandidates) == 1 && a.completion.VisibleCandidates[0].ItemResolved
+		})
+
+		// Accept already-resolved item: both primary edit and trailing use edits apply cleanly.
+		a.acceptCompletion()
+		want := "fn main() { let _: HashMap; } use std::collections::{BTreeMap, HashMap};"
+		if got := d.Buffer.String(); got != want {
+			t.Fatalf("buffer after typing + display-resolve + accept:\n got: %q\nwant: %q", got, want)
+		}
+	})
 }

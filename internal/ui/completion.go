@@ -2008,9 +2008,11 @@ func applyResolvedCompletionToCandidate(cand *completionCandidate, resolved lsp.
 		return
 	}
 
-	// 2. Additional text edits: keep already-mapped edits if unchanged, otherwise
-	// resolve new deferred additionalTextEdits against RequestSnapshot and map
-	// them through PostTxns so typing while the popup was open stays intact.
+	// 2. Additional text edits: keep already-mapped edits if unchanged. When
+	// completionItem/resolve returns new additionalTextEdits, the server
+	// computed them against the document version already synced via didChange
+	// before resolve was issued (which matches curBuf), so parse them directly
+	// against curBuf rather than replaying pre-resolve typing transactions.
 	addChanged := len(resolved.AdditionalTextEdits) > 0 && (!orig.Resolved || !lspTextEditsEqual(origItem.AdditionalTextEdits, resolved.AdditionalTextEdits))
 	if !addChanged && orig.Resolved && !orig.InvalidEdit {
 		if len(orig.AdditionalEdits) > 0 {
@@ -2025,9 +2027,10 @@ func applyResolvedCompletionToCandidate(cand *completionCandidate, resolved lsp.
 		return
 	}
 
-	if c != nil && c.RequestSnapshot != nil && !c.PostUnmappable && len(c.PostTxns) > 0 {
-		// Resolve additionalTextEdits on the request snapshot together with the
-		// original main edit anchor so adjacent boundary edits map accurately.
+	if !addChanged && c != nil && c.RequestSnapshot != nil && !c.PostUnmappable && len(c.PostTxns) > 0 {
+		// Unresolved edits inherited from the initial completion response:
+		// resolve on the request snapshot together with the original main edit
+		// anchor and map through PostTxns.
 		tmp := completionCandidate{Item: lsp.Completion{
 			Label:               merged.Label,
 			TextEdit:            origItem.TextEdit,
@@ -2286,17 +2289,6 @@ func (a *App) acceptCompletion() {
 	needsDeferredResolve := c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 &&
 		client != nil && client.SupportsCompletionResolveFor(d.Path)
 
-	var baseSnap *text.Buffer
-	var initialTxns [][]text.Edit
-	if needsDeferredResolve {
-		if c.RequestSnapshot != nil && !c.PostUnmappable {
-			baseSnap = c.RequestSnapshot
-			initialTxns = cloneEditTxns(c.PostTxns)
-		} else {
-			baseSnap = d.Buffer.Snapshot()
-		}
-	}
-
 	// Commit the primary completion edit synchronously so subsequent keystrokes
 	// (e.g. Tab -> 'X' or Tab -> '.') always land in order and never swallow the
 	// confirmed completion while waiting on completionItem/resolve.
@@ -2305,9 +2297,12 @@ func (a *App) acceptCompletion() {
 	}
 
 	if needsDeferredResolve {
-		if len(d.Buffer.LastEdits) > 0 {
-			initialTxns = append(initialTxns, append([]text.Edit(nil), d.Buffer.LastEdits...))
-		}
+		// applyAcceptedCompletion already synced the post-primary buffer via
+		// textDocument/didChange ahead of this completionItem/resolve request
+		// on the client's FIFO queue. Snapshot the post-primary buffer so
+		// resolved additionalTextEdits are parsed against the exact server
+		// document version, and only replay transactions after that snapshot.
+		baseSnap := d.Buffer.Snapshot()
 		a.completionAcceptSeq++
 		acceptSeq := a.completionAcceptSeq
 		ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
@@ -2318,7 +2313,6 @@ func (a *App) acceptCompletion() {
 			Client:          client,
 			BaseSnap:        baseSnap,
 			PostMainVersion: d.Buffer.Version,
-			Txns:            initialTxns,
 			Cancel:          cancel,
 		}
 		a.pendingAcceptResolves = append(a.pendingAcceptResolves, pending)
