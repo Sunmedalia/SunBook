@@ -308,14 +308,18 @@ type App struct {
 	highlightViews                                        map[*editor.View]renderedHighlightView
 	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
+	dirSymCache                                           *dirSymbolCache
+	pendingLocalComp                                      *pendingLocalCompletion
 	completionCancel                                      context.CancelFunc
-	completionAcceptCancel                                context.CancelFunc
 	completionAcceptSeq                                   uint64
+	pendingAcceptResolves                                 []*pendingAcceptResolve
+	applyingDeferredCompEdits                             bool
 	completionReq                                         *completionRequestState
 	completion                                            *completionState
 	completionDue                                         time.Time
 	completionTriggerKind                                 int
 	completionTriggerChar                                 string
+	completionRefetch                                     bool
 	completionPreserving                                  bool
 	inlineCompletion                                      *inlineCompletionState
 	inlineCompletionDue                                   time.Time
@@ -985,8 +989,12 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
 			seenViews[v] = true
 			if v != curView {
+				mapFn := mapOffset
+				if a.applyingDeferredCompEdits {
+					mapFn = mapOffsetForDeferredEdit
+				}
 				for i, s := range v.Selections {
-					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
+					v.Selections[i] = text.Selection{Anchor: mapFn(s.Anchor, d.Buffer.LastEdits), Head: mapFn(s.Head, d.Buffer.LastEdits)}
 				}
 			}
 			v.Clamp()
@@ -1246,6 +1254,9 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
+	if d.Path != "" {
+		a.invalidateDirSymbols(filepath.Dir(d.Path))
+	}
 	if filepath.Base(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
@@ -1493,8 +1504,14 @@ func (a *App) status() string {
 	}
 	mode := "UTF-8"
 	rl, hasLang := a.resolveLanguage(v.Doc.Path)
-	if hasLang {
-		if err := a.serverErrors[rl.ServerKey]; err != "" {
+	if hasLang && !a.readOnly {
+		if c := a.clients[rl.ServerKey]; c != nil {
+			if prog := c.ProgressStatus(); prog != "" {
+				mode += " · LSP indexing…"
+			}
+		} else if a.starting[rl.ServerKey] {
+			mode += " · LSP starting…"
+		} else if err := a.serverErrors[rl.ServerKey]; err != "" {
 			mode += " · LSP unavailable"
 		}
 	}
