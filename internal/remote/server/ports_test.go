@@ -524,5 +524,18 @@ TST=FIN_WAIT_2
 		if err := verifyOSEstablishedPeerOwnedBySelf(ctx, c2.LocalAddr().(*net.TCPAddr), c2.RemoteAddr().(*net.TCPAddr)); err != nil {
 			t.Fatalf("live verifyOSEstablishedPeerOwnedBySelf failed for half-closed FIN_WAIT_2 loopback socket: %v", err)
 		}
+
+		// 3. Live connection whose listener closed immediately after Accept().
+		// Post-dial verifyEstablishedConnOwnedBySelf must still pass via the
+		// established socket's 4-tuple and UID even though no LISTEN socket remains.
+		lnPort := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		probe := newPortProbeCache()
+		if err := probe.verifyEstablishedConnOwnedBySelf(ctx, c1, "127.0.0.1", lnPort); err != nil {
+			t.Fatalf("verifyEstablishedConnOwnedBySelf failed after listener closed for ESTABLISHED own socket: %v", err)
+		}
+		if err := probe.verifyEstablishedConnOwnedBySelf(ctx, c2, "127.0.0.1", lnPort); err != nil {
+			t.Fatalf("verifyEstablishedConnOwnedBySelf failed after listener closed for half-closed own socket: %v", err)
+		}
 	}
 }

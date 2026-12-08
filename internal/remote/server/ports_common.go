@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -129,29 +130,38 @@ func (c *portProbeCache) verifyEndpointOwnedBySelf(ctx context.Context, host str
 	return nil
 }
 
-// verifyEstablishedConnOwnedBySelf re-checks the target endpoint AFTER TCP
-// connect completes (unconditionally, even for numeric IPs) and verifies the
-// established peer socket's kernel owner before bridging any traffic.
+// verifyEstablishedConnOwnedBySelf verifies the connected peer socket's
+// 4-tuple and UID AFTER TCP connect completes (before bridging any traffic).
+// Pre-dial listener ownership is verified separately by verifyEndpointOwnedBySelf;
+// post-dial verification relies on the established peer socket itself so a
+// same-user service that closes its listening socket after accepting continues
+// to work while foreign or unknown-UID peers are still rejected.
 func (c *portProbeCache) verifyEstablishedConnOwnedBySelf(ctx context.Context, conn net.Conn, fallbackHost string, fallbackPort int) error {
 	if conn == nil {
 		return fmt.Errorf("missing connection for owner verification: %w", os.ErrPermission)
 	}
-	actualHost := fallbackHost
-	actualPort := fallbackPort
 	localTCP, _ := conn.LocalAddr().(*net.TCPAddr)
 	remoteTCP, _ := conn.RemoteAddr().(*net.TCPAddr)
-	if remoteTCP != nil && remoteTCP.IP != nil {
-		actualHost = remoteTCP.IP.String()
-		actualPort = remoteTCP.Port
-	}
-	if err := c.verifyEndpointOwnedBySelf(ctx, actualHost, actualPort); err != nil {
-		return err
+	if localTCP == nil || remoteTCP == nil {
+		return fmt.Errorf("missing TCP endpoint addresses for peer ownership check: %w", os.ErrPermission)
 	}
 	if c != nil && c.peerVerifyFn != nil {
 		return c.peerVerifyFn(ctx, localTCP, remoteTCP)
 	}
 	if c == nil || !c.customProbe {
 		return verifyOSEstablishedPeerOwnedBySelf(ctx, localTCP, remoteTCP)
+	}
+	// Synthetic test fallback when PortProbeFunc is injected without
+	// PeerOwnerVerifyFunc: re-check the dialed endpoint via the mock probe,
+	// allowing ECONNREFUSED if the service closed its listener after accepting.
+	actualHost := fallbackHost
+	actualPort := fallbackPort
+	if remoteTCP.IP != nil {
+		actualHost = remoteTCP.IP.String()
+		actualPort = remoteTCP.Port
+	}
+	if err := c.verifyEndpointOwnedBySelf(ctx, actualHost, actualPort); err != nil && !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
 	}
 	return nil
 }

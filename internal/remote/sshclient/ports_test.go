@@ -1000,6 +1000,170 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 	if hitsB.Load() != 0 {
 		t.Fatalf("Case B: HTTP handler received %d hit(s) despite peer owner rejection", hitsB.Load())
 	}
+
+	// Case C: Pre-dial listener check passes, listener then closes (subsequent
+	// probes return no listeners), and established peer 4-tuple check confirms
+	// self ownership -> connection MUST succeed without requiring an active listener.
+	var hitsC atomic.Int32
+	httpSrvC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsC.Add(1)
+		_, _ = w.Write([]byte("ALLOWED_AFTER_LISTEN_CLOSE"))
+	}))
+	defer httpSrvC.Close()
+	portC := httpSrvC.Listener.Addr().(*net.TCPAddr).Port
+
+	var probeCallsC atomic.Int32
+	var peerChecksC atomic.Int32
+	sockDirC, err := os.MkdirTemp("/tmp", "sb-ports-toctou-c-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDirC)
+	srvC, err := server.Start(ctx, server.Options{
+		SocketPath:   filepath.Join(sockDirC, "s.sock"),
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-toctou-c",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+		PortProbeFunc: func(_ context.Context, _ bool) protocol.NetListPortsResult {
+			if probeCallsC.Add(1) == 1 {
+				uid := 1000
+				return protocol.NetListPortsResult{
+					Source: "test-probe",
+					Ports: []workspace.RemoteListeningPort{
+						{Port: portC, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 42, UID: &uid, Process: "svc", OwnedBySelf: true},
+					},
+				}
+			}
+			// Simulate listener already closed after Accept().
+			return protocol.NetListPortsResult{Source: "test-probe"}
+		},
+		PeerOwnerVerifyFunc: func(_ context.Context, localAddr, remoteAddr *net.TCPAddr) error {
+			peerChecksC.Add(1)
+			if localAddr == nil || remoteAddr == nil || remoteAddr.Port != portC {
+				t.Errorf("Case C: unexpected TCP addresses in PeerOwnerVerifyFunc: local=%v remote=%v", localAddr, remoteAddr)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvC.Close()
+
+	cC, err := net.Dial("unix", filepath.Join(sockDirC, "s.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbC, err := NewRemoteBackendFromConn(ctx, cC, srvC.Token(), "0.5.8-toctou-c", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbC.Close()
+
+	stC, err := rbC.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: portC,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trC := &http.Transport{DisableKeepAlives: true}
+	defer trC.CloseIdleConnections()
+	respC, err := (&http.Client{Transport: trC, Timeout: 3 * time.Second}).Get("http://" + stC.LocalAddr)
+	if err != nil {
+		t.Fatalf("Case C: expected self-owned established peer to succeed after listener close, got err=%v", err)
+	}
+	bodyC, _ := io.ReadAll(respC.Body)
+	respC.Body.Close()
+	if string(bodyC) != "ALLOWED_AFTER_LISTEN_CLOSE" {
+		t.Fatalf("Case C: unexpected body %q", string(bodyC))
+	}
+	if peerChecksC.Load() != 1 || hitsC.Load() != 1 {
+		t.Fatalf("Case C: expected 1 peer check and 1 HTTP hit, got peerChecks=%d hits=%d", peerChecksC.Load(), hitsC.Load())
+	}
+
+	// Case D: Listener stops listening after pre-dial AND established peer
+	// 4-tuple check rejects unknown/foreign UID -> MUST still refuse before bridging
+	// and revoke the auto-forward rule.
+	var hitsD atomic.Int32
+	httpSrvD := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsD.Add(1)
+		_, _ = w.Write([]byte("SHOULD_NOT_REACH_D"))
+	}))
+	defer httpSrvD.Close()
+	portD := httpSrvD.Listener.Addr().(*net.TCPAddr).Port
+
+	var probeCallsD atomic.Int32
+	var peerChecksD atomic.Int32
+	sockDirD, err := os.MkdirTemp("/tmp", "sb-ports-toctou-d-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDirD)
+	srvD, err := server.Start(ctx, server.Options{
+		SocketPath:   filepath.Join(sockDirD, "s.sock"),
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-toctou-d",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+		PortProbeFunc: func(_ context.Context, _ bool) protocol.NetListPortsResult {
+			if probeCallsD.Add(1) == 1 {
+				uid := 1000
+				return protocol.NetListPortsResult{
+					Source: "test-probe",
+					Ports: []workspace.RemoteListeningPort{
+						{Port: portD, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 42, UID: &uid, Process: "svc", OwnedBySelf: true},
+					},
+				}
+			}
+			return protocol.NetListPortsResult{Source: "test-probe"}
+		},
+		PeerOwnerVerifyFunc: func(_ context.Context, _ *net.TCPAddr, _ *net.TCPAddr) error {
+			peerChecksD.Add(1)
+			return fmt.Errorf("unknown peer UID: %w", os.ErrPermission)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvD.Close()
+
+	cD, err := net.Dial("unix", filepath.Join(sockDirD, "s.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbD, err := NewRemoteBackendFromConn(ctx, cD, srvD.Token(), "0.5.8-toctou-d", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbD.Close()
+
+	stD, err := rbD.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: portD,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trD := &http.Transport{DisableKeepAlives: true}
+	defer trD.CloseIdleConnections()
+	if resp, err := (&http.Client{Transport: trD, Timeout: 3 * time.Second}).Get("http://" + stD.LocalAddr); err == nil {
+		resp.Body.Close()
+		t.Fatal("Case D: expected unknown/foreign peer rejection even when listener closed")
+	}
+	if peerChecksD.Load() != 1 || hitsD.Load() != 0 {
+		t.Fatalf("Case D: expected 1 peer check and 0 HTTP hits, got peerChecks=%d hits=%d", peerChecksD.Load(), hitsD.Load())
+	}
+	deadlineD := time.Now().Add(3 * time.Second)
+	for rbD.ActiveForwardCount() != 0 && time.Now().Before(deadlineD) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if rbD.ActiveForwardCount() != 0 {
+		t.Fatalf("Case D: expected auto rule to stop after peer permission rejection, still active=%d", rbD.ActiveForwardCount())
+	}
 }
 
 func TestAutoForwardAllowsHalfClosedWelcomeBannerService(t *testing.T) {
@@ -1108,6 +1272,186 @@ func TestAutoForwardAllowsHalfClosedWelcomeBannerService(t *testing.T) {
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("iter %d: timed out waiting for server to receive CLIENT_ACK", i)
+		}
+	}
+}
+
+func TestAutoForwardAllowsConnectionWhenListenerClosesAfterAccept(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Real server using real OS port/peer owner verification (no mock probe).
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-closeln-auto-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-closeln-auto",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, c, srv.Token(), "0.5.8-closeln-auto", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if !rb.SupportsAutoForwardOwnerVerification() {
+		t.Skip("OS does not support live port owner verification")
+	}
+
+	// Verify 3 consecutive real-OS runs where a same-user service closes its
+	// listening socket immediately upon Accept() while continuing to serve the
+	// accepted connection (including a combined listener-close + write half-close
+	// case on iter 2).
+	for i := range 3 {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		halfCloseBanner := i == 2
+
+		srvDone := make(chan string, 1)
+		go func() {
+			rc, err := ln.Accept()
+			// Stop listening for new connections immediately while keeping rc alive.
+			_ = ln.Close()
+			if err != nil {
+				srvDone <- fmt.Sprintf("accept err: %v", err)
+				return
+			}
+			defer rc.Close()
+			if halfCloseBanner {
+				_, _ = rc.Write([]byte("BANNER_AFTER_LN_CLOSE\n"))
+				if tc, ok := rc.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+				got, _ := io.ReadAll(rc)
+				srvDone <- string(got)
+				return
+			}
+			_, _ = rc.Write([]byte("HELLO_AFTER_LN_CLOSE\n"))
+			req := make([]byte, len("CLIENT_PING"))
+			if _, err := io.ReadFull(rc, req); err != nil {
+				srvDone <- fmt.Sprintf("read err: %v", err)
+				return
+			}
+			_, _ = rc.Write([]byte("SERVER_PONG\n"))
+			srvDone <- string(req)
+		}()
+
+		st, err := rb.ForwardPort(workspace.PortForwardSpec{
+			RemoteHost: "127.0.0.1",
+			RemotePort: port,
+			Source:     workspace.PortSourceAuto,
+		})
+		if err != nil {
+			_ = ln.Close()
+			t.Fatalf("iter %d: auto ForwardPort failed: %v", i, err)
+		}
+
+		localConn, err := net.DialTimeout("tcp4", st.LocalAddr, 3*time.Second)
+		if err != nil {
+			_ = rb.StopForward(st.Spec.ID)
+			t.Fatalf("iter %d: dial local forwarded port failed: %v", i, err)
+		}
+
+		if halfCloseBanner {
+			gotBanner, err := io.ReadAll(localConn)
+			if err != nil {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: ReadAll failed: %v", i, err)
+			}
+			if string(gotBanner) != "BANNER_AFTER_LN_CLOSE\n" {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: got banner %q, want BANNER_AFTER_LN_CLOSE\\n", i, string(gotBanner))
+			}
+			if _, err := localConn.Write([]byte("CLIENT_ACK")); err != nil {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: write CLIENT_ACK failed: %v", i, err)
+			}
+			_ = localConn.(*net.TCPConn).CloseWrite()
+			_ = localConn.Close()
+			select {
+			case got := <-srvDone:
+				if got != "CLIENT_ACK" {
+					t.Fatalf("iter %d: server got %q, want CLIENT_ACK", i, got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for server half-close ack", i)
+			}
+		} else {
+			hello := make([]byte, len("HELLO_AFTER_LN_CLOSE\n"))
+			if _, err := io.ReadFull(localConn, hello); err != nil {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: failed reading greeting after listener close (got EOF?): %v", i, err)
+			}
+			if string(hello) != "HELLO_AFTER_LN_CLOSE\n" {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: unexpected greeting %q", i, string(hello))
+			}
+			if _, err := localConn.Write([]byte("CLIENT_PING")); err != nil {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: failed writing CLIENT_PING: %v", i, err)
+			}
+			pong := make([]byte, len("SERVER_PONG\n"))
+			if _, err := io.ReadFull(localConn, pong); err != nil {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: failed reading SERVER_PONG: %v", i, err)
+			}
+			if string(pong) != "SERVER_PONG\n" {
+				_ = localConn.Close()
+				_ = rb.StopForward(st.Spec.ID)
+				t.Fatalf("iter %d: unexpected reply %q", i, string(pong))
+			}
+			_ = localConn.Close()
+			select {
+			case got := <-srvDone:
+				if got != "CLIENT_PING" {
+					t.Fatalf("iter %d: server got %q, want CLIENT_PING", i, got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for server completion", i)
+			}
+		}
+
+		// Subsequent dial after the listener closed must fail pre-dial because no
+		// listener remains on that port.
+		secondConn, err := net.DialTimeout("tcp4", st.LocalAddr, 2*time.Second)
+		if err == nil {
+			buf := make([]byte, 16)
+			_ = secondConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, rerr := secondConn.Read(buf)
+			_ = secondConn.Close()
+			if rerr == nil && n > 0 {
+				t.Fatalf("iter %d: expected subsequent connection to closed listener to fail, got %q", i, string(buf[:n]))
+			}
+		}
+
+		if err := rb.StopForward(st.Spec.ID); err != nil {
+			t.Fatalf("iter %d: StopForward failed: %v", i, err)
 		}
 	}
 }
