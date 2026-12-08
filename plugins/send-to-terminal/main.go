@@ -395,9 +395,12 @@ func isPowerShellSingleQuote(r rune) bool {
 	return false
 }
 
-func hasNonASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+// hasPowerShellSmartDoubleQuote reports whether s contains a Unicode
+// typographic double quote (U+201C..U+201F) that PowerShell's parser treats as
+// a double-quote string delimiter.
+func hasPowerShellSmartDoubleQuote(s string) bool {
+	for _, r := range s {
+		if r >= '\u201c' && r <= '\u201f' {
 			return true
 		}
 	}
@@ -435,7 +438,8 @@ func powershellQuote(s string) string {
 }
 
 func quotePathForShell(path, shell, targetOS string) (string, error) {
-	shellName := strings.TrimSuffix(strings.ToLower(baseNameAnySep(strings.TrimSpace(shell))), ".exe")
+	shellName := strings.TrimPrefix(baseNameAnySep(strings.TrimSpace(shell)), "-")
+	shellName = strings.TrimSuffix(strings.ToLower(shellName), ".exe")
 	switch shellName {
 	case "bash", "zsh", "sh", "fish", "ash", "dash", "ksh", "csh", "tcsh":
 		return shlexQuote(path), nil
@@ -449,10 +453,11 @@ func quotePathForShell(path, shell, targetOS string) (string, error) {
 		osName = runtime.GOOS
 	}
 	if osName == "windows" {
-		// For unknown Windows shells (defaulting to pwsh/powershell on Windows),
-		// use PowerShell single-quoting whenever double-quote expansion, cmd
-		// variable expansion, or non-ASCII / smart-quote delimiters are present.
-		if hasNonASCII(path) || strings.ContainsAny(path, "$`%!") {
+		// For unknown Windows shells, double quotes ("...") work across both
+		// cmd and PowerShell (including non-ASCII paths like C:\用户\文档\a b.txt),
+		// except when PowerShell smart double-quote delimiters or shell variable
+		// expansion characters are present.
+		if hasPowerShellSmartDoubleQuote(path) || strings.ContainsAny(path, "$`%!") {
 			return powershellQuote(path), nil
 		}
 		return cmdQuote(path)
@@ -531,53 +536,60 @@ type deliverOpts struct {
 	terminalSummary      string
 }
 
-func buildChooserTerminalPayloads(
-	running []sunbookplugin.TerminalInfo,
-	customPatterns []string,
-	fallback *sunbookplugin.TerminalInfo,
+func buildShellTerminalPayloads(
 	build func(*sunbookplugin.TerminalInfo) (string, error),
-) (string, map[int]string, error) {
-	perTerminal := make(map[int]string)
-	var firstNonAgent string
-	hasFirstNonAgent := false
-	for i := range running {
-		t := running[i]
-		if isAgentTerminal(t, customPatterns) {
+) (string, map[string]string, map[string]string, error) {
+	text, defaultErr := build(nil)
+	families := []struct {
+		key   string
+		shell string
+	}{
+		{key: "posix", shell: "sh"},
+		{key: "powershell", shell: "pwsh"},
+		{key: "cmd", shell: "cmd"},
+	}
+	shellTexts := make(map[string]string, len(families))
+	var shellErrors map[string]string
+	for _, fam := range families {
+		probe := sunbookplugin.TerminalInfo{Shell: fam.shell}
+		txt, err := build(&probe)
+		if err != nil {
+			if shellErrors == nil {
+				shellErrors = make(map[string]string)
+			}
+			shellErrors[fam.key] = err.Error()
 			continue
 		}
-		txt, err := build(&t)
-		if err != nil {
-			return "", nil, err
-		}
-		if len(perTerminal) < sunbookplugin.MaxAgentTerminalIDs {
-			perTerminal[t.ID] = txt
-		}
-		if !hasFirstNonAgent {
-			firstNonAgent = txt
-			hasFirstNonAgent = true
-		}
+		shellTexts[fam.key] = txt
 	}
-	if len(perTerminal) == 0 {
-		tp, err := build(fallback)
-		return tp, nil, err
-	}
-	tp := firstNonAgent
-	if fallback != nil {
-		if fbText, ok := perTerminal[fallback.ID]; ok {
-			tp = fbText
+	if defaultErr != nil {
+		for _, fam := range families {
+			if txt, ok := shellTexts[fam.key]; ok {
+				text = txt
+				defaultErr = nil
+				break
+			}
 		}
 	}
-	allSame := true
-	for _, txt := range perTerminal {
-		if txt != tp {
-			allSame = false
-			break
+	if defaultErr != nil {
+		return "", nil, nil, defaultErr
+	}
+	if len(shellErrors) == 0 && len(shellTexts) == len(families) {
+		allSame := true
+		for _, txt := range shellTexts {
+			if txt != text {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return text, nil, nil, nil
 		}
 	}
-	if allSame {
-		return tp, nil, nil
+	if len(shellTexts) == 0 {
+		shellTexts = nil
 	}
-	return tp, perTerminal, nil
+	return text, shellTexts, shellErrors, nil
 }
 
 func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookplugin.Result, error) {
@@ -619,13 +631,8 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 		agentTitle = "Send Selection to Agent Input"
 	}
 
-	fallbackTarget := active
-	if fallbackTarget == nil && len(running) > 0 {
-		fallbackTarget = &running[0]
-	}
-
 	if opts.forceChoose {
-		tp, perTerm, err := buildChooserTerminalPayloads(running, opts.cfg.patterns, fallbackTarget, opts.buildTerminalPayload)
+		tp, shellTexts, shellErrors, err := buildShellTerminalPayloads(opts.buildTerminalPayload)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -638,7 +645,8 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 			Terminal: &sunbookplugin.TerminalAction{
 				Text:             tp,
 				AgentText:        ap,
-				TerminalTexts:    perTerm,
+				ShellTexts:       shellTexts,
+				ShellErrors:      shellErrors,
 				AgentTerminalIDs: agentIDs,
 				Submit:           opts.submit,
 				Focus:            opts.cfg.focus,
@@ -709,7 +717,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 	}
 
 	if opts.cfg.strategy == "ask" && len(running) > 1 {
-		tp, perTerm, err := buildChooserTerminalPayloads(running, opts.cfg.patterns, fallbackTarget, opts.buildTerminalPayload)
+		tp, shellTexts, shellErrors, err := buildShellTerminalPayloads(opts.buildTerminalPayload)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -722,7 +730,8 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 			Terminal: &sunbookplugin.TerminalAction{
 				Text:             tp,
 				AgentText:        ap,
-				TerminalTexts:    perTerm,
+				ShellTexts:       shellTexts,
+				ShellErrors:      shellErrors,
 				AgentTerminalIDs: agentIDs,
 				Submit:           opts.submit,
 				Focus:            opts.cfg.focus,
@@ -837,13 +846,15 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 		}, nil
 	}
 
-	tp, err := opts.buildTerminalPayload(nil)
+	tp, shellTexts, shellErrors, err := buildShellTerminalPayloads(opts.buildTerminalPayload)
 	if err != nil {
 		return sunbookplugin.Result{}, err
 	}
 	return sunbookplugin.Result{
 		Terminal: &sunbookplugin.TerminalAction{
 			Text:          tp,
+			ShellTexts:    shellTexts,
+			ShellErrors:   shellErrors,
 			Submit:        opts.submit,
 			Focus:         opts.cfg.focus,
 			StartIfNeeded: true,

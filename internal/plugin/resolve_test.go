@@ -246,4 +246,70 @@ func TestProbePython3CacheSkipsTransientFailuresAndCachesDefinitiveResults(t *te
 	if !strings.Contains(pathVal, filepath.Join(dir, "pyenv-win", "shims")) || !strings.Contains(pathVal, filepath.Join(dir, "pyenv-win", "bin")) {
 		t.Fatalf("python3ProbeEnv missing shim/bin PATH entries: %q", pathVal)
 	}
+
+	// 4. Dynamic shims/launchers (pyenv-win .bat, scoop shims, py -3, and any
+	// wrapper redirecting to a different python.exe) must NOT be cached so
+	// version switches or uninstalled interpreters never go stale.
+	if err := os.MkdirAll(filepath.Dir(shimPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shimPath, []byte("@echo off\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	scoopShim := filepath.Join(dir, "scoop", "shims", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(scoopShim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scoopShim, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pyLauncher := filepath.Join(dir, "py.exe")
+	if err := os.WriteFile(pyLauncher, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	customWrapper := filepath.Join(dir, "wrapper-python.exe")
+	if err := os.WriteFile(customWrapper, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		extraArgs []string
+	}{
+		{name: "pyenv_bat_shim", path: shimPath},
+		{name: "scoop_exe_shim", path: scoopShim},
+		{name: "py_launcher", path: pyLauncher, extraArgs: []string{"-3"}},
+		{name: "redirecting_wrapper", path: customWrapper},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			verRunner := func(_ context.Context, _ string, _ []string) python3ProbeOutcome {
+				calls++
+				if calls == 1 {
+					return python3ProbeOutcome{ok: true, resolvedExe: filepath.Join(dir, "v312", "python.exe"), cacheable: true}
+				}
+				return python3ProbeOutcome{ok: true, resolvedExe: filepath.Join(dir, "v313", "python.exe"), cacheable: true}
+			}
+			got1, ok1 := probePython3ExecutableWith(context.Background(), tc.path, tc.extraArgs, os.Stat, verRunner)
+			got2, ok2 := probePython3ExecutableWith(context.Background(), tc.path, tc.extraArgs, os.Stat, verRunner)
+			if !ok1 || !ok2 || got1 == got2 || !strings.HasSuffix(got2, filepath.Join("v313", "python.exe")) || calls != 2 {
+				t.Fatalf("%s went stale: got1=%q(%v) got2=%q(%v) calls=%d", tc.name, got1, ok1, got2, ok2, calls)
+			}
+		})
+	}
+
+	// 5. Plugin executable guard rejects Windows .cmd/.bat binaries.
+	if err := validatePluginExecutableForOS("windows", `C:\tools\plugin.cmd`); err == nil {
+		t.Fatal("expected Windows .cmd plugin executable to be rejected")
+	}
+	if err := validatePluginExecutableForOS("windows", `C:\tools\plugin.bat`); err == nil {
+		t.Fatal("expected Windows .bat plugin executable to be rejected")
+	}
+	if err := validatePluginExecutableForOS("windows", `C:\tools\plugin.exe`); err != nil {
+		t.Fatalf("expected Windows .exe plugin executable to pass, got %v", err)
+	}
+	if err := validatePluginExecutableForOS("linux", `/tmp/plugin.cmd`); err != nil {
+		t.Fatalf("expected non-Windows executable to pass, got %v", err)
+	}
 }

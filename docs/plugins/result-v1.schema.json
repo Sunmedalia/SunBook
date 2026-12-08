@@ -42,11 +42,23 @@
         },
         "text": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"},
         "agentText": {"type": "string", "maxLength": 262144, "pattern": "^[^\u0000]*$"},
-        "terminalTexts": {
+        "shellTexts": {
           "type": "object",
-          "maxProperties": 64,
-          "propertyNames": {"pattern": "^[1-9][0-9]*$"},
-          "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"}
+          "additionalProperties": false,
+          "properties": {
+            "posix": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"},
+            "powershell": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"},
+            "cmd": {"type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^[^\u0000]*$"}
+          }
+        },
+        "shellErrors": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "posix": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "powershell": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "cmd": {"type": "string", "minLength": 1, "maxLength": 1024}
+          }
         },
         "submit": {"type": "boolean"},
         "focus": {"type": "boolean"},

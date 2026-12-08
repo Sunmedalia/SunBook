@@ -38,7 +38,7 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected terminal action to succeed, got %v", err)
 	}
-	if res.Message != "terminals=1:claude" || res.Terminal == nil || res.Terminal.Text != "echo hi" || res.Terminal.AgentText != "```go\nhi\n```" || res.Terminal.TerminalTexts[2] != "'hi'" {
+	if res.Message != "terminals=1:claude" || res.Terminal == nil || res.Terminal.Text != "echo hi" || res.Terminal.AgentText != "```go\nhi\n```" || res.Terminal.ShellTexts["powershell"] != "'hi'" || res.Terminal.ShellErrors["cmd"] != "unsafe cmd path" {
 		t.Fatalf("unexpected terminal result: %+v", res)
 	}
 
@@ -49,8 +49,8 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 		t.Fatalf("expected combination error, got %v", err)
 	}
 
-	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode/agentTerminalIds/terminalTexts).
-	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode", "terminal-bad-agent-ids", "terminal-bad-terminal-texts-id", "terminal-bad-terminal-texts-nul"} {
+	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode/agentTerminalIds/shellTexts/shellErrors).
+	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode", "terminal-bad-agent-ids", "terminal-bad-shell-texts-key", "terminal-bad-shell-texts-nul", "terminal-bad-shell-errors-key", "terminal-bad-shell-errors-ctrl"} {
 		t.Run(mode, func(t *testing.T) {
 			m, entry := fixture(t, mode, []string{WriteTerminal})
 			enable(t, m, entry)
@@ -61,33 +61,31 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 	}
 }
 
-func TestValidTerminalTextsBounds(t *testing.T) {
-	if !validTerminalTexts(nil) || !validTerminalTexts(map[int]string{1: "a", 2: "b"}) {
-		t.Fatal("expected nil and valid terminalTexts map to pass")
+func TestValidShellTextsAndErrorsBounds(t *testing.T) {
+	if !validShellTexts(nil) || !validShellTexts(map[string]string{"posix": "'a'", "powershell": "'a'", "cmd": `"a"`}) {
+		t.Fatal("expected nil and valid shellTexts map to pass")
 	}
-	if validTerminalTexts(map[int]string{0: "a"}) || validTerminalTexts(map[int]string{-1: "a"}) {
-		t.Fatal("non-positive terminal ID should be rejected")
+	if validShellTexts(map[string]string{"fish": "a"}) || validShellTexts(map[string]string{"": "a"}) {
+		t.Fatal("unknown shell family key should be rejected")
 	}
-	if validTerminalTexts(map[int]string{1: ""}) {
-		t.Fatal("empty terminal text should be rejected")
+	if validShellTexts(map[string]string{"posix": ""}) {
+		t.Fatal("empty shell text should be rejected")
 	}
-	if validTerminalTexts(map[int]string{1: "a\x00b"}) {
-		t.Fatal("NUL byte should be rejected")
+	if validShellTexts(map[string]string{"posix": "a\x00b"}) {
+		t.Fatal("NUL byte in shellTexts should be rejected")
 	}
-	tooMany := make(map[int]string, 65)
-	for i := 1; i <= 65; i++ {
-		tooMany[i] = "x"
+	if validShellTexts(map[string]string{"posix": strings.Repeat("a", MaxTerminalText+1)}) {
+		t.Fatal("entry exceeding MaxTerminalText should be rejected")
 	}
-	if validTerminalTexts(tooMany) {
-		t.Fatal("more than 64 entries should be rejected")
+
+	if !validShellErrors(nil) || !validShellErrors(map[string]string{"cmd": "unsafe cmd path"}) {
+		t.Fatal("expected nil and valid shellErrors map to pass")
 	}
-	tooBig := map[int]string{
-		1: strings.Repeat("a", MaxTerminalText),
-		2: strings.Repeat("b", MaxTerminalText),
-		3: "c",
+	if validShellErrors(map[string]string{"unknown": "err"}) {
+		t.Fatal("unknown shellErrors key should be rejected")
 	}
-	if validTerminalTexts(tooBig) {
-		t.Fatal("total bytes exceeding 2*MaxTerminalText should be rejected")
+	if validShellErrors(map[string]string{"cmd": ""}) || validShellErrors(map[string]string{"cmd": "bad\nmsg"}) || validShellErrors(map[string]string{"cmd": strings.Repeat("x", MaxShellErrorBytes+1)}) {
+		t.Fatal("empty, control-char, or oversized shellErrors entry should be rejected")
 	}
 }
 

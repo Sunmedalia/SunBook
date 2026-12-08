@@ -508,9 +508,20 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gotWin, ok := checkExecutablePathForOS("windows", shShim, os.Stat)
+	gotWin, ok := checkExecutablePathForOS("windows", shShim, true, os.Stat)
 	if !ok || gotWin != cmdShim {
 		t.Fatalf("windows checkExecutablePath = (%q, %v), want (%q, true)", gotWin, ok, cmdShim)
+	}
+	// When allowBatch is false, .cmd/.bat are skipped (both auto-resolved and explicit).
+	if gotNoBatch, ok := checkExecutablePathForOS("windows", cmdShim, false, os.Stat); ok || gotNoBatch != "" {
+		t.Fatalf("windows DisallowBatch explicit .cmd = (%q, %v), want empty/false", gotNoBatch, ok)
+	}
+	batOnlyBase := filepath.Join(dir, "only-batch")
+	if err := os.WriteFile(batOnlyBase+".bat", []byte("@echo off\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if gotNoBatch, ok := checkExecutablePathForOS("windows", batOnlyBase, false, os.Stat); ok || gotNoBatch != "" {
+		t.Fatalf("windows DisallowBatch bare .bat = (%q, %v), want empty/false", gotNoBatch, ok)
 	}
 	// Use a synthetic stat function for the linux check so POSIX 0755 execute
 	// bits are tested deterministically even when tests run on Windows.
@@ -523,7 +534,7 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 		}
 		return nil, os.ErrNotExist
 	}
-	gotUnix, ok := checkExecutablePathForOS("linux", shShim, linuxStat)
+	gotUnix, ok := checkExecutablePathForOS("linux", shShim, true, linuxStat)
 	if !ok || gotUnix != shShim {
 		t.Fatalf("linux checkExecutablePath = (%q, %v), want (%q, true)", gotUnix, ok, shShim)
 	}
@@ -537,8 +548,52 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gotExe, ok := checkExecutablePathForOS("windows", plainBin, os.Stat)
+	gotExe, ok := checkExecutablePathForOS("windows", plainBin, true, os.Stat)
 	if !ok || gotExe != exeBin {
 		t.Fatalf("windows .exe precedence = (%q, %v), want (%q, true)", gotExe, ok, exeBin)
+	}
+	gotExeNoBatch, ok := checkExecutablePathForOS("windows", plainBin, false, os.Stat)
+	if !ok || gotExeNoBatch != exeBin {
+		t.Fatalf("windows DisallowBatch .exe = (%q, %v), want (%q, true)", gotExeNoBatch, ok, exeBin)
+	}
+}
+
+func TestValidateBatchExecForOS(t *testing.T) {
+	// Safe arguments to npm/Mason .cmd/.bat shims pass.
+	if err := ValidateBatchExecForOS("windows", `C:\Users\alice\AppData\Roaming\npm\pyright-langserver.cmd`, []string{"--stdio"}); err != nil {
+		t.Fatalf("expected safe .cmd args to pass, got %v", err)
+	}
+	if err := ValidateBatchExecForOS("windows", `C:\tools\jdtls\bin\jdtls.bat`, []string{"-data", `C:\Users\My Name\AppData\Local\SunBook\lsp\jdtls\abc123`, "--jvm-arg=-Xmx2G"}); err != nil {
+		t.Fatalf("expected safe jdtls .bat args to pass, got %v", err)
+	}
+	// Native .exe is unaffected even when args contain cmd metacharacters.
+	if err := ValidateBatchExecForOS("windows", `C:\tools\gopls.exe`, []string{"--root", `C:\proj\a&calc|b%PATH%^c`}); err != nil {
+		t.Fatalf("native .exe should not be blocked by batch guard, got %v", err)
+	}
+	// Unix OS is unaffected.
+	if err := ValidateBatchExecForOS("linux", `/tmp/tool.cmd`, []string{"a&b"}); err != nil {
+		t.Fatalf("linux should not be blocked by windows batch guard, got %v", err)
+	}
+	// Unsafe cmd.exe metacharacters in args or batch command path must be rejected on Windows.
+	unsafeArgs := []string{
+		`C:\proj\a&calc\f`,
+		`C:\proj\a|whoami`,
+		`C:\proj\a^b`,
+		`C:\proj\%COMSPEC%\f`,
+		`C:\proj\!VAR!\f`,
+		`C:\proj\a>out`,
+		`C:\proj\a<in`,
+		`C:\proj\a"b`,
+		`C:\proj\a(b)`,
+		"C:\\proj\\a`b",
+		"C:\\proj\\a\nb",
+	}
+	for _, arg := range unsafeArgs {
+		if err := ValidateBatchExecForOS("windows", `C:\npm\pyright-langserver.cmd`, []string{"--root", arg}); err == nil {
+			t.Fatalf("expected unsafe batch arg %q to be rejected", arg)
+		}
+	}
+	if err := ValidateBatchExecForOS("windows", `C:\Users\a&calc\npm\tool.cmd`, []string{"--stdio"}); err == nil {
+		t.Fatal("expected unsafe batch command path to be rejected")
 	}
 }

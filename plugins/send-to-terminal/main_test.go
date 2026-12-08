@@ -147,10 +147,23 @@ func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
 			wantText:  `"C:\Users\My Name\app.cs" `,
 		},
 		{
+			name:      "unknown_windows_shell_non_ascii_chinese_path_uses_double_quotes",
+			path:      `C:\用户\文档\a b.txt`,
+			shell:     "conhost.exe",
+			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			wantText:  `"C:\用户\文档\a b.txt" `,
+		},
+		{
 			name:      "unknown_windows_shell_smart_double_quotes_uses_powershell_quote",
 			path:      "C:\\Users\\a\u201c; calc; \u201db.ps1",
 			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
 			wantText:  "'C:\\Users\\a\u201c; calc; \u201db.ps1' ",
+		},
+		{
+			name:      "unknown_windows_shell_low_double_quote_uses_powershell_quote",
+			path:      "C:\\Users\\a\u201eb.ps1",
+			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			wantText:  "'C:\\Users\\a\u201eb.ps1' ",
 		},
 		{
 			name:      "unknown_windows_shell_dollar_and_percent_uses_powershell_quote",
@@ -236,17 +249,20 @@ func TestChooserPerTerminalQuotingAndExeAgentPatterns(t *testing.T) {
 		if res.Terminal == nil || !res.Terminal.ChooseTarget {
 			t.Fatalf("expected ChooseTarget=true, got %+v", res.Terminal)
 		}
-		if got := res.Terminal.TerminalTexts[1]; got != `'C:\Users\O''Brien\app.go' ` {
-			t.Fatalf("pwsh terminal text = %q", got)
+		if res.Terminal.Text != `"C:\Users\O'Brien\app.go" ` {
+			t.Fatalf("default fallback Text = %q, want OS-default Windows double-quoted path", res.Terminal.Text)
 		}
-		if got := res.Terminal.TerminalTexts[2]; got != `"C:\Users\O'Brien\app.go" ` {
-			t.Fatalf("cmd terminal text = %q", got)
+		if got := res.Terminal.ShellTexts["powershell"]; got != `'C:\Users\O''Brien\app.go' ` {
+			t.Fatalf("pwsh shell text = %q", got)
 		}
-		if got := res.Terminal.TerminalTexts[3]; got != `'C:\Users\O'"'"'Brien\app.go' ` {
-			t.Fatalf("bash terminal text = %q", got)
+		if got := res.Terminal.ShellTexts["cmd"]; got != `"C:\Users\O'Brien\app.go" ` {
+			t.Fatalf("cmd shell text = %q", got)
 		}
-		if _, hasAgent := res.Terminal.TerminalTexts[4]; hasAgent {
-			t.Fatalf("agent terminal should use AgentText, not TerminalTexts: %+v", res.Terminal.TerminalTexts)
+		if got := res.Terminal.ShellTexts["posix"]; got != `'C:\Users\O'"'"'Brien\app.go' ` {
+			t.Fatalf("posix shell text = %q", got)
+		}
+		if len(res.Terminal.ShellErrors) != 0 {
+			t.Fatalf("unexpected ShellErrors: %+v", res.Terminal.ShellErrors)
 		}
 		if res.Terminal.AgentText != `@C:\Users\O'Brien\app.go ` {
 			t.Fatalf("AgentText = %q", res.Terminal.AgentText)
@@ -295,18 +311,73 @@ func TestChooserPerTerminalQuotingAndExeAgentPatterns(t *testing.T) {
 		assertMixedChooser(t, res)
 	})
 
-	// Identical shell terminals omit TerminalTexts to stay compact.
+	// Path containing '%' or '!' with an open cmd.exe terminal must NOT fail the
+	// chooser for pwsh/bash/agent targets; cmd refusal is deferred to ShellErrors["cmd"].
+	t.Run("chooser_with_cmd_and_percent_path_succeeds_for_other_targets", func(t *testing.T) {
+		pctDoc := sunbookplugin.Document{Path: `C:\Users\100%\%USERPROFILE%\app.go`, Text: "package main\n"}
+		res, err := execSend(t, p, map[string]any{
+			"command":   "send",
+			"document":  pctDoc,
+			"terminals": mixedTerminals,
+			"workspace": &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			"settings":  map[string]any{"target-strategy": "ask"},
+		})
+		if err != nil {
+			t.Fatalf("chooser should not fail upfront when cmd.exe is one of multiple terminals: %v", err)
+		}
+		if res.Terminal == nil || !res.Terminal.ChooseTarget {
+			t.Fatalf("expected chooser terminal action, got %+v", res.Terminal)
+		}
+		if got := res.Terminal.ShellTexts["powershell"]; got != `'C:\Users\100%\%USERPROFILE%\app.go' ` {
+			t.Fatalf("pwsh shell text = %q", got)
+		}
+		if got := res.Terminal.ShellTexts["posix"]; got != `'C:\Users\100%\%USERPROFILE%\app.go' ` {
+			t.Fatalf("posix shell text = %q", got)
+		}
+		if _, hasCmdText := res.Terminal.ShellTexts["cmd"]; hasCmdText {
+			t.Fatalf("cmd should not have a ShellTexts entry for %% path: %+v", res.Terminal.ShellTexts)
+		}
+		if !strings.Contains(res.Terminal.ShellErrors["cmd"], "cmd.exe") {
+			t.Fatalf("expected cmd.exe refusal in ShellErrors[cmd], got %+v", res.Terminal.ShellErrors)
+		}
+		if res.Terminal.AgentText != `@C:\Users\100%\%USERPROFILE%\app.go ` {
+			t.Fatalf("AgentText = %q", res.Terminal.AgentText)
+		}
+	})
+
+	// Zero-running-terminal StartIfNeeded also populates ShellTexts so the newly
+	// started terminal uses the configured effectiveShell quoting.
+	t.Run("no_terminals_start_if_needed_populates_shell_texts", func(t *testing.T) {
+		res, err := execSend(t, p, map[string]any{
+			"command":   "send",
+			"document":  doc,
+			"workspace": &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+		})
+		if err != nil || res.Terminal == nil || !res.Terminal.StartIfNeeded {
+			t.Fatalf("unexpected start-if-needed result: %+v err=%v", res, err)
+		}
+		if res.Terminal.ShellTexts["powershell"] != `'C:\Users\O''Brien\app.go' ` || res.Terminal.ShellTexts["cmd"] != `"C:\Users\O'Brien\app.go" ` || res.Terminal.ShellTexts["posix"] != `'C:\Users\O'"'"'Brien\app.go' ` {
+			t.Fatalf("unexpected ShellTexts on StartIfNeeded: %+v", res.Terminal.ShellTexts)
+		}
+	})
+
+	// Code selections (shell-independent payloads) omit ShellTexts/ShellErrors to stay compact.
+	selDoc := sunbookplugin.Document{
+		Path:       `C:\Users\O'Brien\app.go`,
+		Text:       "package main\nfunc hi() {}\n",
+		Selections: []sunbookplugin.Position{{Anchor: 0, Head: 12}},
+	}
 	sameRes, err := execSend(t, p, map[string]any{
 		"command":  "send",
-		"document": doc,
+		"document": selDoc,
 		"terminals": []sunbookplugin.TerminalInfo{
 			{ID: 1, Active: true, Shell: "pwsh.exe", Foreground: "pwsh.exe"},
-			{ID: 2, Active: false, Shell: "powershell.exe", Foreground: "powershell.exe"},
+			{ID: 2, Active: false, Shell: "cmd.exe", Foreground: "cmd.exe"},
 		},
 		"settings": map[string]any{"target-strategy": "ask"},
 	})
-	if err != nil || sameRes.Terminal == nil || !sameRes.Terminal.ChooseTarget || len(sameRes.Terminal.TerminalTexts) != 0 {
-		t.Fatalf("expected empty TerminalTexts when all shells quote identically, got %+v err=%v", sameRes, err)
+	if err != nil || sameRes.Terminal == nil || !sameRes.Terminal.ChooseTarget || len(sameRes.Terminal.ShellTexts) != 0 || len(sameRes.Terminal.ShellErrors) != 0 {
+		t.Fatalf("expected empty ShellTexts/ShellErrors for shell-independent selection payload, got %+v err=%v", sameRes, err)
 	}
 
 	// Custom agent-patterns with .exe suffix match both suffixed and unsuffixed foreground names.

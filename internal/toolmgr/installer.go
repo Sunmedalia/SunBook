@@ -579,6 +579,9 @@ func (m *Manager) Uninstall(id string) error {
 }
 
 func (m *Manager) runToolCmd(ctx context.Context, res toolpath.Resolution, dir string, extraEnv map[string]string, args ...string) error {
+	if err := toolpath.ValidateBatchExec(res.Path, args); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, res.Path, args...)
 	cmd.Dir = dir
 	cmd.Env = toolpath.ApplyEnv(os.Environ(), res.EnvPATH, m.Resolver.ClientEnv(), extraEnv)

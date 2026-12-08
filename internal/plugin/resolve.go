@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,8 +28,42 @@ func hasWindowsExecExt(path string) bool {
 }
 
 func isWindowsBatchExt(path string) bool {
-	lower := strings.ToLower(path)
-	return strings.HasSuffix(lower, ".bat") || strings.HasSuffix(lower, ".cmd")
+	return toolpath.IsWindowsBatch(path)
+}
+
+func validatePluginExecutableForOS(goos, executable string) error {
+	if goos == "windows" && isWindowsBatchExt(executable) {
+		return fmt.Errorf("refusing to launch Windows batch script %q as plugin command", filepath.Base(executable))
+	}
+	return nil
+}
+
+func sameNormalizedPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	na := strings.ReplaceAll(strings.ToLower(filepath.Clean(a)), "/", `\`)
+	nb := strings.ReplaceAll(strings.ToLower(filepath.Clean(b)), "/", `\`)
+	return na == nb
+}
+
+// isDynamicPythonShim reports whether path/extraArgs/resolvedExe represents a
+// dynamic shim or launcher (such as pyenv-win\shims\python.bat, scoop\shims,
+// py.exe -3, or any wrapper redirecting to a separate python.exe) whose target
+// interpreter can change via global version configs or env vars without the
+// shim file itself changing.
+func isDynamicPythonShim(path string, extraArgs []string, resolvedExe string) bool {
+	if len(extraArgs) > 0 || isWindowsBatchExt(path) {
+		return true
+	}
+	norm := strings.ReplaceAll(strings.ToLower(filepath.Clean(path)), "/", `\`)
+	if strings.Contains(norm, `\shims\`) || strings.HasSuffix(norm, `\py.exe`) {
+		return true
+	}
+	if resolvedExe != "" && !sameNormalizedPath(path, resolvedExe) {
+		return true
+	}
+	return false
 }
 
 // resolveRelativeExecutableForOS resolves a relative or absolute plugin binary
@@ -268,6 +303,10 @@ func runPython3ProbeCmd(ctx context.Context, path string, extraArgs []string) py
 	// like pyenv-win\shims\python.bat forward the snippet safely.
 	cmdArgs = append(cmdArgs, "-c", "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info[0] not in (0, 1, 2) else 1)")
 	cmd := exec.CommandContext(probeCtx, path, cmdArgs...)
+	// Plugin workers are global extensions (matching AllowProjectLocal: false),
+	// so probe from a neutral directory rather than a workspace root; global
+	// pyenv/PYENV_VERSION/Scoop/py -3 settings apply without letting untrusted
+	// repositories hijack the interpreter via a project-local .python-version.
 	cmd.Dir = os.TempDir()
 	cmd.Env = python3ProbeEnv(path)
 	configurePluginCmd(cmd)
@@ -305,21 +344,27 @@ func probePython3ExecutableWith(
 	if err != nil || info == nil || info.IsDir() {
 		return "", false
 	}
+	// Never cache dynamic shims/launchers (pyenv-win, scoop shims, py -3) so
+	// switching versions (pyenv global, PYENV_VERSION, uninstalling an old
+	// interpreter) takes effect on the next plugin start without restarting.
+	dynamicShim := isDynamicPythonShim(path, extraArgs, "")
 	key := python3ProbeKey{
 		path:    strings.ToLower(filepath.Clean(path)),
 		extra:   strings.Join(extraArgs, "\x00"),
 		size:    info.Size(),
 		modNano: info.ModTime().UnixNano(),
 	}
-	python3ProbeMu.Lock()
-	if cached, ok := python3ProbeCache[key]; ok {
+	if !dynamicShim {
+		python3ProbeMu.Lock()
+		if cached, ok := python3ProbeCache[key]; ok {
+			python3ProbeMu.Unlock()
+			return cached.resolvedExe, cached.ok
+		}
 		python3ProbeMu.Unlock()
-		return cached.resolvedExe, cached.ok
 	}
-	python3ProbeMu.Unlock()
 
 	outcome := runner(ctx, path, extraArgs)
-	if outcome.cacheable {
+	if outcome.cacheable && !dynamicShim && !isDynamicPythonShim(path, extraArgs, outcome.resolvedExe) {
 		python3ProbeMu.Lock()
 		if len(python3ProbeCache) >= 64 {
 			clear(python3ProbeCache)

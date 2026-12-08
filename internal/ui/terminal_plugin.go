@@ -253,19 +253,44 @@ func isUnbracketedMultiline(clean string, useBracketed, submit bool) bool {
 	return strings.Contains(strings.TrimRight(clean, "\n"), "\n")
 }
 
-func payloadForTarget(tabID int, isAgent bool, act *plugin.TerminalAction) string {
+func terminalShellBaseName(shell string) string {
+	s := strings.TrimSpace(shell)
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return s
+}
+
+func terminalShellFamily(shell string) string {
+	name := strings.TrimPrefix(terminalShellBaseName(shell), "-")
+	name = strings.TrimSuffix(strings.ToLower(name), ".exe")
+	switch name {
+	case "bash", "zsh", "sh", "fish", "ash", "dash", "ksh", "csh", "tcsh":
+		return "posix"
+	case "cmd":
+		return "cmd"
+	case "pwsh", "powershell":
+		return "powershell"
+	}
+	return ""
+}
+
+func payloadForTarget(shell string, isAgent bool, act *plugin.TerminalAction) (string, string) {
 	if act == nil {
-		return ""
+		return "", ""
 	}
 	if isAgent && act.AgentText != "" {
-		return act.AgentText
+		return act.AgentText, ""
 	}
-	if len(act.TerminalTexts) > 0 {
-		if specific, ok := act.TerminalTexts[tabID]; ok && specific != "" {
-			return specific
+	if family := terminalShellFamily(shell); family != "" {
+		if errMsg := act.ShellErrors[family]; errMsg != "" {
+			return "", errMsg
+		}
+		if specific := act.ShellTexts[family]; specific != "" {
+			return specific, ""
 		}
 	}
-	return act.Text
+	return act.Text, ""
 }
 
 func flattenSingleLine(clean string) string {
@@ -284,7 +309,11 @@ func (a *App) prepareTerminalDelivery(rt runningTerminal, act *plugin.TerminalAc
 	rt.info.Title = rt.tab.session.Title
 
 	isAgent := isTargetAgent(rt.tab.id, rt.info, act)
-	payload := payloadForTarget(rt.tab.id, isAgent, act)
+	payload, shellErr := payloadForTarget(rt.info.Shell, isAgent, act)
+	if shellErr != "" {
+		a.notify(out.name + ": " + shellErr)
+		return
+	}
 	clean := terminal.SanitizeInput(payload)
 	useBracketed := effectiveBracketedPaste(rt.tab, act)
 	unbracketedMulti := isUnbracketedMultiline(clean, useBracketed, act.Submit)
@@ -353,8 +382,16 @@ func (a *App) confirmTerminalDelivery(rt runningTerminal, payload, clean string,
 }
 
 func (a *App) confirmStartAndDeliver(act *plugin.TerminalAction, out *pluginOutcome, chosenManually bool, originFocus string) {
-	shellName := filepath.Base(a.effectiveShell())
-	payload := act.Text
+	shell := a.effectiveShell()
+	shellName := terminalShellBaseName(shell)
+	if shellName == "" {
+		shellName = filepath.Base(shell)
+	}
+	payload, shellErr := payloadForTarget(shell, false, act)
+	if shellErr != "" {
+		a.notify(out.name + ": " + shellErr)
+		return
+	}
 	clean := terminal.SanitizeInput(payload)
 	useBracketed := act.BracketedPaste != nil && *act.BracketedPaste
 	unbracketedMulti := isUnbracketedMultiline(clean, useBracketed, act.Submit)
@@ -461,9 +498,13 @@ func (a *App) choosePluginTerminal(candidates []runningTerminal, act *plugin.Ter
 	for _, candidate := range sorted {
 		rt := candidate
 		agent := isTargetAgent(rt.tab.id, rt.info, act)
+		detail := terminalChoiceDetail(rt, rt.tab == a.terminalActive, agent)
+		if _, shellErr := payloadForTarget(rt.info.Shell, agent, act); shellErr != "" {
+			detail += " · unsupported path for shell"
+		}
 		items = append(items, item{
 			Label:  terminalChoiceLabel(rt, agent),
-			Detail: terminalChoiceDetail(rt, rt.tab == a.terminalActive, agent),
+			Detail: detail,
 			Action: func() {
 				if rt.tab == nil || rt.tab.closed || rt.tab.exited || rt.tab.session == nil {
 					a.notify(fmt.Sprintf("%s: Terminal %d is no longer running", out.name, rt.tab.id))

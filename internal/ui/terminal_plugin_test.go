@@ -625,25 +625,57 @@ func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) 
 	}
 }
 
-func TestPayloadForTargetPrefersAgentThenPerTerminalThenDefault(t *testing.T) {
+func TestPayloadForTargetResolvesAgentShellTextsAndShellErrors(t *testing.T) {
 	act := &plugin.TerminalAction{
 		Text:      "default-payload ",
 		AgentText: "@agent-ref ",
-		TerminalTexts: map[int]string{
-			1: `'C:\My Name\a.go' `,
-			2: `"C:\My Name\a.go" `,
+		ShellTexts: map[string]string{
+			"powershell": `'C:\My Name\a.go' `,
+			"posix":      `'/c/My Name/a.go' `,
+		},
+		ShellErrors: map[string]string{
+			"cmd": "cannot quote % for cmd.exe",
 		},
 	}
-	if got := payloadForTarget(1, true, act); got != "@agent-ref " {
-		t.Fatalf("agent target = %q, want @agent-ref", got)
+	if got, errMsg := payloadForTarget("cmd.exe", true, act); got != "@agent-ref " || errMsg != "" {
+		t.Fatalf("agent target = (%q, %q), want (@agent-ref, empty)", got, errMsg)
 	}
-	if got := payloadForTarget(1, false, act); got != `'C:\My Name\a.go' ` {
-		t.Fatalf("pwsh target = %q, want PowerShell quoted path", got)
+	if got, errMsg := payloadForTarget(`C:\Program Files\PowerShell\7\pwsh.exe`, false, act); got != `'C:\My Name\a.go' ` || errMsg != "" {
+		t.Fatalf("pwsh target = (%q, %q), want PowerShell quoted path", got, errMsg)
 	}
-	if got := payloadForTarget(2, false, act); got != `"C:\My Name\a.go" ` {
-		t.Fatalf("cmd target = %q, want cmd quoted path", got)
+	if got, errMsg := payloadForTarget("powershell.exe", false, act); got != `'C:\My Name\a.go' ` || errMsg != "" {
+		t.Fatalf("powershell target = (%q, %q), want PowerShell quoted path", got, errMsg)
 	}
-	if got := payloadForTarget(99, false, act); got != "default-payload " {
-		t.Fatalf("unlisted target = %q, want default fallback", got)
+	if got, errMsg := payloadForTarget("/bin/-zsh", false, act); got != `'/c/My Name/a.go' ` || errMsg != "" {
+		t.Fatalf("posix target = (%q, %q), want POSIX quoted path", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget(`C:\Windows\System32\cmd.exe`, false, act); got != "" || errMsg != "cannot quote % for cmd.exe" {
+		t.Fatalf("cmd target = (%q, %q), want cmd refusal error", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("conhost.exe", false, act); got != "default-payload " || errMsg != "" {
+		t.Fatalf("unknown shell target = (%q, %q), want default fallback", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("", false, nil); got != "" || errMsg != "" {
+		t.Fatalf("nil action = (%q, %q), want empty", got, errMsg)
+	}
+
+	// confirmStartAndDeliver uses a.effectiveShell() for ShellTexts / ShellErrors.
+	appCmd := newConfiguredTestApp(t, config.Default(), "")
+	appCmd.cfg.Shell = `C:\Windows\System32\cmd.exe`
+	out := &pluginOutcome{name: "Send to Terminal"}
+	appCmd.confirmStartAndDeliver(act, out, false, "editor")
+	if len(appCmd.terminals) != 0 || appCmd.modal != nil || !strings.Contains(appCmd.message, "cannot quote % for cmd.exe") {
+		t.Fatalf("expected cmd.exe ShellErrors refusal without opening modal/terminal, got terminals=%d modal=%v message=%q", len(appCmd.terminals), appCmd.modal, appCmd.message)
+	}
+
+	appPwsh := newConfiguredTestApp(t, config.Default(), "")
+	appPwsh.cfg.Shell = `C:\Program Files\PowerShell\7\pwsh.exe`
+	appPwsh.confirmStartAndDeliver(act, out, false, "editor")
+	if appPwsh.modal == nil {
+		t.Fatal("expected confirmation modal for new pwsh terminal")
+	}
+	joinedBody := strings.Join(appPwsh.modal.Body, "\n")
+	if !strings.Contains(joinedBody, `'C:\My Name\a.go'`) {
+		t.Fatalf("expected new pwsh terminal preview to use PowerShell ShellTexts, got:\n%s", joinedBody)
 	}
 }
