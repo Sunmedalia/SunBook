@@ -316,131 +316,213 @@ func TestServerNetDialOnResetStreamReturnsCanceledWithoutDialing(t *testing.T) {
 }
 
 func TestParseAndVerifyEstablishedPeerOwnership(t *testing.T) {
-	// Linux /proc/net/tcp established 4-tuple:
-	// client 127.0.0.1:50000 (0xC350) -> server 127.0.0.1:3000 (0x0BB8)
-	// reverse peer row: local=127.0.0.1:3000, rem=127.0.0.1:50000
+	// Linux /proc/net/tcp transferable post-handshake 4-tuples:
+	//   01 ESTABLISHED, 04 FIN_WAIT1, 05 FIN_WAIT2, 08 CLOSE_WAIT
+	// Rejected non-transferable states:
+	//   02 SYN_SENT, 06 TIME_WAIT, 09 LAST_ACK, 0B CLOSING
 	sampleLinuxV4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:C350 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000  1000        0 111 1 0
    1: 0100007F:0BB8 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0
    2: 0100007F:0BB9 0100007F:C351 01 00000000:00000000 00:00000000 00000000  1001        0 333 1 0
+   3: 0100007F:0BBA 0100007F:C352 04 00000000:00000000 00:00000000 00000000  1000        0 334 1 0
+   4: 0100007F:0BBB 0100007F:C353 05 00000000:00000000 00:00000000 00000000  1000        0 335 1 0
+   5: 0100007F:0BBC 0100007F:C354 05 00000000:00000000 00:00000000 00000000  1001        0 336 1 0
+   6: 0100007F:0BBD 0100007F:C355 08 00000000:00000000 00:00000000 00000000  1000        0 337 1 0
+   7: 0100007F:0BBE 0100007F:C356 06 00000000:00000000 00:00000000 00000000  1000        0 338 1 0
+   8: 0100007F:0BBF 0100007F:C357 09 00000000:00000000 00:00000000 00000000  1000        0 339 1 0
+   9: 0100007F:0BC0 0100007F:C358 0B 00000000:00000000 00:00000000 00000000  1000        0 340 1 0
+  10: 0100007F:0BC1 0100007F:C359 02 00000000:00000000 00:00000000 00000000  1000        0 341 1 0
 `
 	v4Entries := parseLinuxProcNetTCPEstablished(sampleLinuxV4, false)
-	if len(v4Entries) != 3 {
-		t.Fatalf("expected 3 established Linux v4 entries, got %d: %+v", len(v4Entries), v4Entries)
+	if len(v4Entries) != 7 {
+		t.Fatalf("expected 7 transferable Linux v4 entries, got %d: %+v", len(v4Entries), v4Entries)
 	}
-	found, owned := verifyEstablishedPeerEntries(
-		v4Entries,
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
-		1000,
-	)
-	if !found || !owned {
-		t.Fatalf("expected self-owned Linux v4 peer to pass, got found=%v owned=%v", found, owned)
-	}
-	found, owned = verifyEstablishedPeerEntries(
-		v4Entries,
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50001},
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-		1000,
-	)
-	if !found || owned {
-		t.Fatalf("expected foreign-owned Linux v4 peer (UID 1001) to fail, got found=%v owned=%v", found, owned)
+	for _, tc := range []struct {
+		name      string
+		local     int
+		remote    int
+		wantFound bool
+		wantOwned bool
+	}{
+		{"ESTABLISHED self", 50000, 3000, true, true},
+		{"ESTABLISHED foreign", 50001, 3001, true, false},
+		{"FIN_WAIT1 self", 50002, 3002, true, true},
+		{"FIN_WAIT2 self", 50003, 3003, true, true},
+		{"FIN_WAIT2 foreign", 50004, 3004, true, false},
+		{"CLOSE_WAIT self", 50005, 3005, true, true},
+		{"TIME_WAIT ignored", 50006, 3006, false, false},
+		{"LAST_ACK ignored", 50007, 3007, false, false},
+		{"CLOSING ignored", 50008, 3008, false, false},
+		{"SYN_SENT ignored", 50009, 3009, false, false},
+	} {
+		found, owned := verifyEstablishedPeerEntries(
+			v4Entries,
+			&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: tc.local},
+			&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: tc.remote},
+			1000,
+		)
+		if found != tc.wantFound || owned != tc.wantOwned {
+			t.Fatalf("Linux %s: got found=%v owned=%v, want found=%v owned=%v", tc.name, found, owned, tc.wantFound, tc.wantOwned)
+		}
 	}
 
-	// Linux /proc/net/tcp6 dual-stack IPv4-mapped IPv6 peer (::ffff:127.0.0.1):
+	// Linux /proc/net/tcp6 dual-stack IPv4-mapped IPv6 peer (::ffff:127.0.0.1) in FIN_WAIT2 (05):
 	// word0=00000000 word1=00000000 word2=FFFF0000 (little-endian -> 00 00 ff ff) word3=0100007F (127.0.0.1)
 	sampleLinuxV6Mapped := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0000000000000000FFFF00000100007F:0BB8 0000000000000000FFFF00000100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 444 1 0
+   0: 0000000000000000FFFF00000100007F:0BB8 0000000000000000FFFF00000100007F:C350 05 00000000:00000000 00:00000000 00000000  1000        0 444 1 0
 `
 	v6Mapped := parseLinuxProcNetTCPEstablished(sampleLinuxV6Mapped, true)
-	found, owned = verifyEstablishedPeerEntries(
+	if found, owned := verifyEstablishedPeerEntries(
 		v6Mapped,
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
 		1000,
-	)
-	if !found || !owned {
-		t.Fatalf("expected IPv4-mapped IPv6 peer in /proc/net/tcp6 to match IPv4 tuple, got found=%v owned=%v entries=%+v", found, owned, v6Mapped)
+	); !found || !owned {
+		t.Fatalf("expected IPv4-mapped IPv6 FIN_WAIT2 peer in /proc/net/tcp6 to match IPv4 tuple, got found=%v owned=%v entries=%+v", found, owned, v6Mapped)
 	}
 
-	// macOS lsof established output (self, foreign, and missing UID).
+	// macOS lsof -F pcutnT output covering ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2,
+	// CLOSE_WAIT (self, foreign, missing UID), ordering resilience, and ignored
+	// non-transferable / stateless rows.
 	sampleDarwin := `p100
 cselfsrv
 u501
 f5
 tIPv4
 n127.0.0.1:3000->127.0.0.1:50000
+TST=ESTABLISHED
+TQR=0
+TQS=0
 f6
 tIPv6
 n[::1]:3000->[::1]:50002
+TST=FIN_WAIT_2
+f7
+tIPv4
+n127.0.0.1:3004->127.0.0.1:50004
+TST=FIN_WAIT_1
+f8
+tIPv4
+n127.0.0.1:3005->127.0.0.1:50005
+TST=CLOSE_WAIT
+f9
+tIPv4
+TST=FIN_WAIT_2
+n127.0.0.1:3006->127.0.0.1:50006
+f10
+tIPv4
+n127.0.0.1:3007->127.0.0.1:50007
+TST=TIME_WAIT
+f11
+tIPv4
+n127.0.0.1:3008->127.0.0.1:50008
+TST=CLOSING
+f12
+tIPv4
+n127.0.0.1:3009->127.0.0.1:50009
+TST=LAST_ACK
+f13
+tIPv4
+n127.0.0.1:3010->127.0.0.1:50010
 p200
 cothersrv
 u502
 f5
 tIPv4
 n127.0.0.1:3001->127.0.0.1:50001
+TST=FIN_WAIT_2
 p300
 cunknownsrv
 f5
 tIPv4
 n127.0.0.1:3002->127.0.0.1:50003
+TST=FIN_WAIT_2
 `
 	darwinEntries := parseDarwinLsofEstablished(sampleDarwin)
-	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
-		501,
-	); !found || !owned {
-		t.Fatalf("expected self-owned darwin v4 peer to pass, got found=%v owned=%v", found, owned)
-	}
-	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
-		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 50002},
-		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 3000},
-		501,
-	); !found || !owned {
-		t.Fatalf("expected self-owned darwin v6 peer to pass, got found=%v owned=%v", found, owned)
-	}
-	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50001},
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-		501,
-	); !found || owned {
-		t.Fatalf("expected foreign darwin peer (UID 502) to fail, got found=%v owned=%v", found, owned)
-	}
-	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50003},
-		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
-		501,
-	); !found || owned {
-		t.Fatalf("expected unknown-UID darwin peer to fail, got found=%v owned=%v", found, owned)
+	for _, tc := range []struct {
+		name      string
+		ip        string
+		local     int
+		remote    int
+		wantFound bool
+		wantOwned bool
+	}{
+		{"v4 ESTABLISHED self", "127.0.0.1", 50000, 3000, true, true},
+		{"v6 FIN_WAIT_2 self", "::1", 50002, 3000, true, true},
+		{"v4 FIN_WAIT_1 self", "127.0.0.1", 50004, 3004, true, true},
+		{"v4 CLOSE_WAIT self", "127.0.0.1", 50005, 3005, true, true},
+		{"v4 TST-before-n FIN_WAIT_2 self", "127.0.0.1", 50006, 3006, true, true},
+		{"v4 TIME_WAIT ignored", "127.0.0.1", 50007, 3007, false, false},
+		{"v4 CLOSING ignored", "127.0.0.1", 50008, 3008, false, false},
+		{"v4 LAST_ACK ignored", "127.0.0.1", 50009, 3009, false, false},
+		{"v4 missing TST ignored", "127.0.0.1", 50010, 3010, false, false},
+		{"v4 FIN_WAIT_2 foreign UID 502", "127.0.0.1", 50001, 3001, true, false},
+		{"v4 FIN_WAIT_2 unknown UID", "127.0.0.1", 50003, 3002, true, false},
+	} {
+		found, owned := verifyEstablishedPeerEntries(
+			darwinEntries,
+			&net.TCPAddr{IP: net.ParseIP(tc.ip), Port: tc.local},
+			&net.TCPAddr{IP: net.ParseIP(tc.ip), Port: tc.remote},
+			501,
+		)
+		if found != tc.wantFound || owned != tc.wantOwned {
+			t.Fatalf("Darwin %s: got found=%v owned=%v, want found=%v owned=%v", tc.name, found, owned, tc.wantFound, tc.wantOwned)
+		}
 	}
 
-	// Live OS verification on this host when supported.
+	// Live OS verification on this host when supported: both ESTABLISHED and
+	// half-closed FIN_WAIT_2 (server sends welcome data then CloseWrite while
+	// keeping its read half open).
 	if supportsOSPortOwnerVerification() {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Skipf("cannot bind loopback listener: %v", err)
 		}
 		defer ln.Close()
-		accepted := make(chan net.Conn, 1)
+		accepted := make(chan net.Conn, 2)
 		go func() {
-			c, err := ln.Accept()
-			if err == nil {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
 				accepted <- c
 			}
 		}()
-		c, err := net.Dial("tcp4", ln.Addr().String())
+
+		// 1. Live ESTABLISHED loopback connection.
+		c1, err := net.Dial("tcp4", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer c.Close()
-		srvConn := <-accepted
-		defer srvConn.Close()
+		defer c1.Close()
+		srv1 := <-accepted
+		defer srv1.Close()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := verifyOSEstablishedPeerOwnedBySelf(ctx, c.LocalAddr().(*net.TCPAddr), c.RemoteAddr().(*net.TCPAddr)); err != nil {
-			t.Fatalf("live verifyOSEstablishedPeerOwnedBySelf failed for own loopback socket: %v", err)
+		if err := verifyOSEstablishedPeerOwnedBySelf(ctx, c1.LocalAddr().(*net.TCPAddr), c1.RemoteAddr().(*net.TCPAddr)); err != nil {
+			t.Fatalf("live verifyOSEstablishedPeerOwnedBySelf failed for ESTABLISHED loopback socket: %v", err)
+		}
+
+		// 2. Live half-closed (server FIN_WAIT_2, client CLOSE_WAIT) connection.
+		c2, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+		srv2 := <-accepted
+		defer srv2.Close()
+		if _, err := srv2.Write([]byte("WELCOME\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv2.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		// Give the loopback FIN/ACK a brief moment to settle into FIN_WAIT_2/CLOSE_WAIT.
+		time.Sleep(20 * time.Millisecond)
+		if err := verifyOSEstablishedPeerOwnedBySelf(ctx, c2.LocalAddr().(*net.TCPAddr), c2.RemoteAddr().(*net.TCPAddr)); err != nil {
+			t.Fatalf("live verifyOSEstablishedPeerOwnedBySelf failed for half-closed FIN_WAIT_2 loopback socket: %v", err)
 		}
 	}
 }

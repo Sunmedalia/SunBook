@@ -238,8 +238,34 @@ func parseLinuxProcHexEndpoint(raw string, isIPv6 bool) (net.IP, int, bool) {
 	return ip, int(port64), true
 }
 
+// isTransferableLinuxTCPState reports whether a Linux /proc/net/tcp{,6} hex
+// socket state represents a post-handshake connection that can still transfer
+// data (ESTABLISHED, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT), excluding pre-handshake
+// and closed/TIME_WAIT states (where Linux clears socket ownership to uid 0).
+func isTransferableLinuxTCPState(hexState string) bool {
+	switch strings.ToUpper(strings.TrimSpace(hexState)) {
+	case "01", // TCP_ESTABLISHED
+		"04", // TCP_FIN_WAIT1
+		"05", // TCP_FIN_WAIT2
+		"08": // TCP_CLOSE_WAIT
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransferableDarwinTCPState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "ESTABLISHED", "FIN_WAIT_1", "FIN_WAIT1", "FIN_WAIT_2", "FIN_WAIT2", "CLOSE_WAIT":
+		return true
+	default:
+		return false
+	}
+}
+
 // parseLinuxProcNetTCPEstablished parses /proc/net/tcp or /proc/net/tcp6 and
-// extracts TCP_ESTABLISHED (state 01) 4-tuple rows with kernel socket UIDs.
+// extracts post-handshake transferable (ESTABLISHED, FIN_WAIT1, FIN_WAIT2,
+// CLOSE_WAIT) 4-tuple rows with kernel socket UIDs.
 func parseLinuxProcNetTCPEstablished(raw string, isIPv6 bool) []establishedTCPEntry {
 	var out []establishedTCPEntry
 	for i, line := range strings.Split(raw, "\n") {
@@ -250,8 +276,8 @@ func parseLinuxProcNetTCPEstablished(raw string, isIPv6 bool) []establishedTCPEn
 		if len(fields) < 10 {
 			continue
 		}
-		// Column 3 is socket state; "01" == TCP_ESTABLISHED.
-		if !strings.EqualFold(fields[3], "01") {
+		// Column 3 is socket state.
+		if !isTransferableLinuxTCPState(fields[3]) {
 			continue
 		}
 		localIP, localPort, ok := parseLinuxProcHexEndpoint(fields[1], isIPv6)
@@ -295,12 +321,53 @@ func parseHostPortIP(raw string) (net.IP, int, bool) {
 	return ip, port, true
 }
 
-// parseDarwinLsofEstablished parses `lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -F pcutn`
-// output into 4-tuple established socket records with numeric UIDs.
+// parseDarwinLsofEstablished parses `lsof -nP -iTCP:<port> -F pcutnT` output
+// into 4-tuple post-handshake transferable socket records (ESTABLISHED,
+// FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT) with numeric UIDs.
 func parseDarwinLsofEstablished(raw string) []establishedTCPEntry {
 	var out []establishedTCPEntry
 	var curUID int
 	var curUIDKnown bool
+	var curName string
+	var curState string
+
+	flushFD := func() {
+		name := curName
+		state := curState
+		curName = ""
+		curState = ""
+		if name == "" {
+			return
+		}
+		if !isTransferableDarwinTCPState(state) {
+			return
+		}
+		s := strings.TrimSpace(name)
+		if idx := strings.IndexByte(s, ' '); idx >= 0 {
+			s = s[:idx]
+		}
+		lhs, rhs, ok := strings.Cut(s, "->")
+		if !ok {
+			return
+		}
+		localIP, localPort, ok := parseHostPortIP(lhs)
+		if !ok {
+			return
+		}
+		remoteIP, remotePort, ok := parseHostPortIP(rhs)
+		if !ok {
+			return
+		}
+		out = append(out, establishedTCPEntry{
+			LocalIP:    localIP,
+			LocalPort:  localPort,
+			RemoteIP:   remoteIP,
+			RemotePort: remotePort,
+			UID:        curUID,
+			UIDKnown:   curUIDKnown,
+		})
+	}
+
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if len(line) < 2 {
@@ -310,6 +377,7 @@ func parseDarwinLsofEstablished(raw string) []establishedTCPEntry {
 		val := line[1:]
 		switch prefix {
 		case 'p':
+			flushFD()
 			curUID = 0
 			curUIDKnown = false
 		case 'u':
@@ -320,33 +388,20 @@ func parseDarwinLsofEstablished(raw string) []establishedTCPEntry {
 				curUID = 0
 				curUIDKnown = false
 			}
+		case 'f':
+			flushFD()
 		case 'n':
-			s := strings.TrimSpace(val)
-			if idx := strings.IndexByte(s, ' '); idx >= 0 {
-				s = s[:idx]
+			if curName != "" {
+				flushFD()
 			}
-			lhs, rhs, ok := strings.Cut(s, "->")
-			if !ok {
-				continue
+			curName = val
+		case 'T':
+			if st, ok := strings.CutPrefix(val, "ST="); ok {
+				curState = strings.TrimSpace(st)
 			}
-			localIP, localPort, ok := parseHostPortIP(lhs)
-			if !ok {
-				continue
-			}
-			remoteIP, remotePort, ok := parseHostPortIP(rhs)
-			if !ok {
-				continue
-			}
-			out = append(out, establishedTCPEntry{
-				LocalIP:    localIP,
-				LocalPort:  localPort,
-				RemoteIP:   remoteIP,
-				RemotePort: remotePort,
-				UID:        curUID,
-				UIDKnown:   curUIDKnown,
-			})
 		}
 	}
+	flushFD()
 	return out
 }
 

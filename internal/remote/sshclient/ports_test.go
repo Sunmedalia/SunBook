@@ -1001,3 +1001,113 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 		t.Fatalf("Case B: HTTP handler received %d hit(s) despite peer owner rejection", hitsB.Load())
 	}
 }
+
+func TestAutoForwardAllowsHalfClosedWelcomeBannerService(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Real server using real OS port/peer owner verification (no mock probe).
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-halfclose-auto-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-halfclose-auto",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, c, srv.Token(), "0.5.8-halfclose-auto", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if !rb.SupportsAutoForwardOwnerVerification() {
+		t.Skip("OS does not support live port owner verification")
+	}
+
+	// Same-user service that immediately sends a welcome banner, closes its write
+	// half (entering FIN_WAIT_2 while client enters CLOSE_WAIT), and keeps its
+	// read half open until the client finishes writing.
+	bannerLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bannerLn.Close()
+	bannerPort := bannerLn.Addr().(*net.TCPAddr).Port
+
+	receivedAck := make(chan string, 4)
+	go func() {
+		for {
+			rc, err := bannerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("WELCOME_HALF_CLOSE\n"))
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+				data, _ := io.ReadAll(conn)
+				receivedAck <- string(data)
+			}(rc)
+		}
+	}()
+
+	st, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: bannerPort,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatalf("auto ForwardPort failed: %v", err)
+	}
+
+	// Verify 3 consecutive connections all pass real OS peer verification and
+	// transfer both directions on the half-closed connection.
+	for i := range 3 {
+		localConn, err := net.DialTimeout("tcp4", st.LocalAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("iter %d: dial local forwarded port failed: %v", i, err)
+		}
+		gotBanner, err := io.ReadAll(localConn)
+		if err != nil {
+			_ = localConn.Close()
+			t.Fatalf("iter %d: ReadAll failed: %v", i, err)
+		}
+		if string(gotBanner) != "WELCOME_HALF_CLOSE\n" {
+			_ = localConn.Close()
+			t.Fatalf("iter %d: unexpected welcome banner %q (auto-forward rejected half-closed peer?)", i, string(gotBanner))
+		}
+		if _, err := localConn.Write([]byte("CLIENT_ACK")); err != nil {
+			_ = localConn.Close()
+			t.Fatalf("iter %d: write after peer CloseWrite failed: %v", i, err)
+		}
+		_ = localConn.(*net.TCPConn).CloseWrite()
+		_ = localConn.Close()
+
+		select {
+		case ack := <-receivedAck:
+			if ack != "CLIENT_ACK" {
+				t.Fatalf("iter %d: server received %q, want CLIENT_ACK", i, ack)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for server to receive CLIENT_ACK", i)
+		}
+	}
+}

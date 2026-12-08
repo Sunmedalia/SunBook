@@ -74,7 +74,11 @@ func verifyOSEstablishedPeerOwnedBySelf(ctx context.Context, localAddr, remoteAd
 			}
 		}
 		pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		out, _ := exec.CommandContext(pctx, lsofBin, "-nP", portFilter, "-sTCP:ESTABLISHED", "-F", "pcutn").Output()
+		// Query all TCP sockets on localAddr.Port with -F pcutnT and filter
+		// post-handshake transferable states (ESTABLISHED, FIN_WAIT_1,
+		// FIN_WAIT_2, CLOSE_WAIT) in Go so half-closed banner/streaming peers
+		// remain verifiable while rejecting TIME_WAIT/LISTEN/pre-handshake.
+		out, _ := exec.CommandContext(pctx, lsofBin, "-nP", portFilter, "-F", "pcutnT").Output()
 		cancel()
 		entries := parseDarwinLsofEstablished(string(out))
 		found, owned := verifyEstablishedPeerEntries(entries, localAddr, remoteAddr, selfUID)
