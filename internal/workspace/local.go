@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,9 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"sunbook/internal/config"
@@ -530,21 +533,140 @@ func (l *LocalBackend) StartLSP(ctx context.Context, root string, server config.
 	return lsp.Start(ctx, root, server, onDiagnostics, onMessage)
 }
 
-func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
-	cmd := exec.CommandContext(ctx, "ruff", "format", "--stdin-filename", filename, "-")
-	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(content)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("ruff format: %s (%w)", msg, err)
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.buf.Len() < b.limit {
+		avail := b.limit - b.buf.Len()
+		if len(p) > avail {
+			_, _ = b.buf.Write(p[:avail])
+			b.truncated = true
+		} else {
+			_, _ = b.buf.Write(p)
 		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return origLen, nil
+}
+
+func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (FormatResult, error) {
+	timeoutSec, err := config.ValidateFormatterSpec(req.Command, req.Args, req.Env, req.TimeoutSec)
+	if err != nil {
+		return FormatResult{}, err
+	}
+	if len(req.Content) > config.MaxFormatterIOBytes {
+		return FormatResult{}, fmt.Errorf("%s: input exceeds %d MiB limit", req.Command, config.MaxFormatterIOBytes/(1024*1024))
+	}
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(tctx, req.Command, req.Args...)
+	if req.Root != "" {
+		cmd.Dir = req.Root
+	}
+	if len(req.Env) > 0 {
+		env := append([]string(nil), os.Environ()...)
+		for k, v := range req.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Stdin = strings.NewReader(req.Content)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return FormatResult{}, fmt.Errorf("%s: %w", req.Command, err)
+	}
+	stderrBuf := &limitedBuffer{limit: config.MaxFormatterStderrBytes}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return FormatResult{NotFound: true, ExitCode: -1}, nil
+		}
+		return FormatResult{}, fmt.Errorf("%s: %w", req.Command, err)
+	}
+
+	outBytes, readErr := io.ReadAll(io.LimitReader(stdoutPipe, config.MaxFormatterIOBytes+1))
+	overflow := len(outBytes) > config.MaxFormatterIOBytes
+	if overflow {
+		cancel()
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+	}
+	waitErr := cmd.Wait()
+	if overflow {
+		return FormatResult{}, fmt.Errorf("%s: formatted output exceeds %d MiB limit", req.Command, config.MaxFormatterIOBytes/(1024*1024))
+	}
+	if readErr != nil {
+		return FormatResult{}, fmt.Errorf("%s: reading output: %w", req.Command, readErr)
+	}
+
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else if tctx.Err() != nil {
+			return FormatResult{}, fmt.Errorf("%s: timed out after %ds", req.Command, timeoutSec)
+		} else {
+			return FormatResult{}, fmt.Errorf("%s: %w", req.Command, waitErr)
+		}
+	}
+
+	allowedCodes := req.ExitCodes
+	if len(allowedCodes) == 0 {
+		allowedCodes = []int{0}
+	}
+	stderrStr := strings.TrimSpace(stderrBuf.buf.String())
+	if !slices.Contains(allowedCodes, exitCode) {
+		if tctx.Err() == context.DeadlineExceeded {
+			return FormatResult{Stderr: stderrStr, ExitCode: exitCode}, fmt.Errorf("%s: timed out after %ds", req.Command, timeoutSec)
+		}
+		if stderrStr != "" {
+			return FormatResult{Stderr: stderrStr, ExitCode: exitCode}, fmt.Errorf("%s: %s (exit %d)", req.Command, stderrStr, exitCode)
+		}
+		return FormatResult{ExitCode: exitCode}, fmt.Errorf("%s: exited with code %d", req.Command, exitCode)
+	}
+
+	out := string(outBytes)
+	return FormatResult{
+		Output:   out,
+		Changed:  out != req.Content,
+		Stderr:   stderrStr,
+		ExitCode: exitCode,
+	}, nil
+}
+
+func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
+	res, err := l.FormatExternal(ctx, FormatRequest{
+		Root:       root,
+		Filename:   filename,
+		Content:    content,
+		Command:    "ruff",
+		Args:       []string{"format", "--stdin-filename", filename, "-"},
+		TimeoutSec: config.DefaultFormatterTimeoutSec,
+	})
+	if err != nil {
 		return "", fmt.Errorf("ruff format: %w", err)
 	}
-	return string(out), nil
+	if res.NotFound {
+		return "", fmt.Errorf("ruff format: %w", exec.ErrNotFound)
+	}
+	return res.Output, nil
 }
 
 func (l *LocalBackend) StartTerminal(_ context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error) {

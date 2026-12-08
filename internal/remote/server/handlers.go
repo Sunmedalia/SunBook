@@ -523,6 +523,16 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		out, err := local.FormatRuff(ctx, p.Root, p.Filename, p.Content)
 		return protocol.StringResult{Value: out}, err
 
+	case protocol.MethodFormatExternal:
+		var p protocol.FormatExternalParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(p.Command, "./") || strings.HasPrefix(p.Command, "../") {
+			return nil, errors.New("relative formatter command is not supported on Remote-SSH")
+		}
+		return local.FormatExternal(ctx, p)
+
 	// PTY
 	case protocol.MethodPTYOpen:
 		var p protocol.PTYOpenParams

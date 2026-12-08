@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"sync"
@@ -1000,6 +1001,38 @@ func (r *RemoteBackend) StartLSP(ctx context.Context, root string, server config
 		return nil, err
 	}
 	return client, nil
+}
+
+func isLegacyRuffFormatRequest(req workspace.FormatRequest) bool {
+	return req.Command == "ruff" &&
+		len(req.Env) == 0 &&
+		len(req.Args) == 4 &&
+		req.Args[0] == "format" &&
+		req.Args[1] == "--stdin-filename" &&
+		req.Args[3] == "-"
+}
+
+func (r *RemoteBackend) FormatExternal(ctx context.Context, req workspace.FormatRequest) (workspace.FormatResult, error) {
+	var res protocol.FormatExternalResult
+	err := r.rpc(ctx, protocol.MethodFormatExternal, protocol.FormatExternalParams(req), &res)
+	if errors.Is(err, workspace.ErrUnsupported) {
+		if isLegacyRuffFormatRequest(req) {
+			filename := req.Filename
+			if filename == "" && len(req.Args) > 2 {
+				filename = req.Args[2]
+			}
+			out, rerr := r.FormatRuff(ctx, req.Root, filename, req.Content)
+			if rerr != nil {
+				if strings.Contains(rerr.Error(), exec.ErrNotFound.Error()) || strings.Contains(strings.ToLower(rerr.Error()), "executable file not found") {
+					return workspace.FormatResult{NotFound: true, ExitCode: -1}, nil
+				}
+				return workspace.FormatResult{}, rerr
+			}
+			return workspace.FormatResult{Output: out, Changed: out != req.Content, ExitCode: 0}, nil
+		}
+		return workspace.FormatResult{}, fmt.Errorf("remote sunbook server does not support generic formatters; restart or upgrade remote server: %w", workspace.ErrUnsupported)
+	}
+	return res, err
 }
 
 func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {

@@ -174,6 +174,8 @@ type Config struct {
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
+	Formatters                 map[string]FormatterConfig           `json:"formatters,omitempty"`
+	FormatByLang               map[string]FormatRule                `json:"formatByLanguage,omitempty"`
 	SSH                        SSHConfig                            `json:"ssh,omitempty"`
 }
 
@@ -184,7 +186,7 @@ func Default() Config {
 	}
 	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, SSH: defaultSSHConfig()}
+	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -212,11 +214,15 @@ func Load(path string) (Config, error) {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server overrides with their defaults.
+	// JSON replaces map values, so merge server and formatter overrides with their defaults.
 	defaults := Default().Servers
+	defaultFormatters := DefaultFormatters()
+	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
-		Servers map[string]json.RawMessage `json:"servers"`
-		Theme   json.RawMessage            `json:"theme"`
+		Servers      map[string]json.RawMessage `json:"servers"`
+		Formatters   map[string]json.RawMessage `json:"formatters"`
+		FormatByLang map[string]json.RawMessage `json:"formatByLanguage"`
+		Theme        json.RawMessage            `json:"theme"`
 	}
 	if err = json.Unmarshal(data, &partial); err != nil {
 		return c, err
@@ -246,6 +252,27 @@ func Load(path string) (Config, error) {
 			return c, err
 		}
 		c.Servers[key] = server
+	}
+	mergedFormatters := DefaultFormatters()
+	for key, raw := range partial.Formatters {
+		fc := defaultFormatters[key]
+		if err = json.Unmarshal(raw, &fc); err != nil {
+			return c, err
+		}
+		mergedFormatters[key] = fc
+	}
+	c.Formatters = mergedFormatters
+	mergedByLang := DefaultFormatByLang()
+	for key, raw := range partial.FormatByLang {
+		rule := defaultFormatByLang[key]
+		if err = json.Unmarshal(raw, &rule); err != nil {
+			return c, err
+		}
+		mergedByLang[key] = rule
+	}
+	c.FormatByLang = mergedByLang
+	if err = validateFormatterConfigs(c.Formatters, c.FormatByLang); err != nil {
+		return c, err
 	}
 	if !ValidActivityIconMode(c.ActivityIcons) {
 		return c, fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
@@ -332,20 +359,41 @@ func Language(path string) (string, string) {
 }
 func Doctor(c Config) string {
 	out := "SunBook dependency check\n\n"
-	for _, key := range []string{"go", "python", "typescript"} {
+	serverKeys := sortedMapKeys(c.Servers)
+	for _, key := range serverKeys {
 		s := c.Servers[key]
+		if strings.TrimSpace(s.Command) == "" {
+			continue
+		}
 		p, e := exec.LookPath(s.Command)
 		if e != nil {
 			p = "MISSING (editing remains available)"
 		}
 		out += fmt.Sprintf("%-27s %s\n", s.Command, p)
 	}
-	for _, name := range []string{"git", "rg", "ruff", "ssh", c.Shell} {
+	seenTools := map[string]bool{}
+	for _, name := range []string{"git", "rg", "ssh", c.Shell} {
+		if strings.TrimSpace(name) == "" || seenTools[name] {
+			continue
+		}
+		seenTools[name] = true
 		p, e := exec.LookPath(name)
 		if e != nil {
 			p = "MISSING"
 		}
 		out += fmt.Sprintf("%-27s %s\n", name, p)
+	}
+	for _, key := range sortedMapKeys(c.Formatters) {
+		fc := c.Formatters[key]
+		if strings.TrimSpace(fc.Command) == "" || seenTools[fc.Command] {
+			continue
+		}
+		seenTools[fc.Command] = true
+		p, e := exec.LookPath(fc.Command)
+		if e != nil {
+			p = "MISSING (optional formatter)"
+		}
+		out += fmt.Sprintf("%-27s %s\n", fc.Command, p)
 	}
 	configPath := c.FilePath
 	if configPath == "" {

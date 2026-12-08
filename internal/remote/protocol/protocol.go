@@ -95,10 +95,11 @@ const (
 	MethodGitStashApply      = "git.stashApply"
 	MethodGitStashDrop       = "git.stashDrop"
 
-	MethodLSPOpen    = "lsp.open"
-	MethodLSPClose   = "lsp.close"
-	NotifyLSPStderr  = "lsp.stderr"
-	MethodFormatRuff = "format.ruff"
+	MethodLSPOpen        = "lsp.open"
+	MethodLSPClose       = "lsp.close"
+	NotifyLSPStderr      = "lsp.stderr"
+	MethodFormatRuff     = "format.ruff"
+	MethodFormatExternal = "format.external"
 
 	MethodPTYOpen    = "pty.open"
 	MethodPTYResize  = "pty.resize"
@@ -419,6 +420,9 @@ type FormatRuffParams struct {
 	Filename string `json:"filename"`
 	Content  string `json:"content"`
 }
+
+type FormatExternalParams = workspace.FormatRequest
+type FormatExternalResult = workspace.FormatResult
 
 // PTY payloads
 type PTYOpenParams struct {
