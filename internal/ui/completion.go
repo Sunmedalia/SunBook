@@ -1559,8 +1559,13 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 		}
 	}
 	cursorRel := len(edit.Text)
+	var parsedSnippet editor.ParsedSnippet
+	isSnippet := false
 	if it.InsertTextFormat == 2 {
-		edit.Text, cursorRel = stripLSPSnippet(edit.Text)
+		parsedSnippet = editor.ParseSnippet(edit.Text, a.buildSnippetContext(d, edit.Start))
+		edit.Text = parsedSnippet.Text
+		cursorRel = parsedSnippet.InitialCursor()
+		isSnippet = true
 	}
 	edits = append(edits, edit)
 	for _, ed := range edits {
@@ -1574,11 +1579,15 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 		a.notify("Completion contained conflicting edits")
 		return
 	}
-	pos := edit.Start + cursorRel
+	baseOffset := edit.Start
 	for _, e := range edits {
 		if e.Start < edit.Start {
-			pos += len(e.Text) - (e.End - e.Start)
+			baseOffset += len(e.Text) - (e.End - e.Start)
 		}
 	}
-	a.view().Set(pos, false)
+	if isSnippet && parsedSnippet.HasInteractiveStops() {
+		a.startSnippetSession(a.view(), parsedSnippet, baseOffset)
+		return
+	}
+	a.view().Set(baseOffset+cursorRel, false)
 }

@@ -116,3 +116,44 @@ func TestMarkSetNamespacePartitionBinarySearchAndBufferAutoUpdate(t *testing.T) 
 		t.Fatal("Delete failed")
 	}
 }
+
+func TestMarkSetDynamicGravityForAdjacentSnippetStops(t *testing.T) {
+	b := New("println!()")
+	m := b.Marks()
+	// Adjacent empty stops $1 and $0 at offset 9 (inside parens).
+	s1 := m.Add(Mark{Namespace: "snippet:1", Start: 9, End: 9, RightGravity: false, EndRightGravity: true})
+	s0 := m.Add(Mark{Namespace: "snippet:1", Start: 9, End: 9, RightGravity: true, EndRightGravity: true})
+
+	// Typing "hi" into active $1 expands $1 to [9, 11] and pushes $0 to [11, 11].
+	if !b.Apply([]Edit{{Start: 9, End: 9, Text: "hi"}}, nil, nil) {
+		t.Fatal("apply failed")
+	}
+	m1, ok1 := m.Get(s1)
+	m0, ok0 := m.Get(s0)
+	if !ok1 || !ok0 || m1.Start != 9 || m1.End != 11 || m0.Start != 11 || m0.End != 11 {
+		t.Fatalf("unexpected marks after typing into $1: m1=%+v m0=%+v", m1, m0)
+	}
+
+	// Switch active stop to $0: $1 gets (L, L), $0 gets (L, R).
+	if !m.SetGravity(s1, false, false) || !m.SetGravity(s0, false, true) {
+		t.Fatal("SetGravity failed")
+	}
+	if !b.Apply([]Edit{{Start: 11, End: 11, Text: "!"}}, nil, nil) {
+		t.Fatal("apply at $0 failed")
+	}
+	m1, _ = m.Get(s1)
+	m0, _ = m.Get(s0)
+	if m1.Start != 9 || m1.End != 11 || m0.Start != 11 || m0.End != 12 {
+		t.Fatalf("unexpected marks after switching gravity: m1=%+v m0=%+v", m1, m0)
+	}
+
+	// Undo restores both marks cleanly.
+	if _, ok := b.Undo(); !ok {
+		t.Fatal("undo failed")
+	}
+	m1, _ = m.Get(s1)
+	m0, _ = m.Get(s0)
+	if m1.Start != 9 || m1.End != 11 || m0.Start != 11 || m0.End != 11 {
+		t.Fatalf("unexpected marks after undo: m1=%+v m0=%+v", m1, m0)
+	}
+}

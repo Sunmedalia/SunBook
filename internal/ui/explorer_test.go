@@ -176,7 +176,7 @@ func TestToolbarClicksSaveUndoRedoFindAndSplit(t *testing.T) {
 		t.Fatal("Redo button")
 	}
 	clickCommand(t, a, "search.find")
-	if a.modal == nil || a.modal.Title != "Find in File" {
+	if a.editorFind == nil || a.editorFind.FocusedField != findFieldQuery || a.modal != nil {
 		t.Fatal("Find button")
 	}
 	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))

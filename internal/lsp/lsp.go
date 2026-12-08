@@ -56,7 +56,17 @@ type Location struct {
 	URI                  string `json:"uri"`
 	Range                Range  `json:"range"`
 	TargetURI            string `json:"targetUri"`
+	TargetRange          Range  `json:"targetRange"`
 	TargetSelectionRange Range  `json:"targetSelectionRange"`
+}
+
+// ProgressEvent represents one LSP $/progress work-done notification.
+type ProgressEvent struct {
+	Token      string
+	Kind       string // "begin", "report", "end"
+	Title      string
+	Message    string
+	Percentage *int
 }
 type Completion struct {
 	Label            string          `json:"label"`
@@ -315,6 +325,7 @@ type Client struct {
 	onMessage      func(string)
 	handlerMu      sync.RWMutex
 	onInlayRefresh func()
+	onProgress     func(ProgressEvent)
 	watchedFiles   map[string][]FileSystemWatcher
 	incremental    bool
 	synced         map[string]syncedBuffer
@@ -441,12 +452,23 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	}
 	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
+		"window":    map[string]any{"workDoneProgress": true},
 		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
-			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
-			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
-			"inlayHint":       map[string]any{"dynamicRegistration": false},
+			"completion": map[string]any{
+				"completionItem": map[string]any{
+					"snippetSupport":       true,
+					"insertReplaceSupport": true,
+					"resolveSupport":       map[string]any{"properties": []string{"documentation", "detail", "additionalTextEdits"}},
+				},
+			},
+			"hover":             map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint":         map[string]any{"dynamicRegistration": false},
+			"documentHighlight": map[string]any{"dynamicRegistration": false},
+			"definition":        map[string]any{"linkSupport": true},
+			"implementation":    map[string]any{"linkSupport": true},
+			"typeDefinition":    map[string]any{"linkSupport": true},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -861,6 +883,17 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "workspace/workspaceFolders":
 		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
 	case "window/workDoneProgress/create":
+	case "$/progress":
+		if req.Params != nil {
+			if ev, ok := ParseProgressEvent(*req.Params); ok {
+				c.handlerMu.RLock()
+				fn := c.onProgress
+				c.handlerMu.RUnlock()
+				if fn != nil {
+					fn(ev)
+				}
+			}
+		}
 	case "workspace/inlayHint/refresh":
 		c.handlerMu.RLock()
 		fn := c.onInlayRefresh
@@ -949,10 +982,61 @@ func ParseLocations(raw json.RawMessage) ([]Location, error) {
 	for i, l := range list {
 		if l.URI == "" {
 			list[i].URI = l.TargetURI
-			list[i].Range = l.TargetSelectionRange
+			if l.TargetSelectionRange != (Range{}) {
+				list[i].Range = l.TargetSelectionRange
+			} else {
+				list[i].Range = l.TargetRange
+			}
 		}
 	}
 	return list, nil
+}
+
+// SetProgressHandler registers a callback invoked on LSP $/progress notifications.
+func (c *Client) SetProgressHandler(fn func(ProgressEvent)) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onProgress = fn
+	c.handlerMu.Unlock()
+}
+
+// ParseProgressEvent decodes an LSP $/progress notification payload, accepting
+// both string and numeric progress tokens.
+func ParseProgressEvent(raw json.RawMessage) (ProgressEvent, bool) {
+	var p struct {
+		Token json.RawMessage `json:"token"`
+		Value struct {
+			Kind       string `json:"kind"`
+			Title      string `json:"title"`
+			Message    string `json:"message"`
+			Percentage *int   `json:"percentage"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return ProgressEvent{}, false
+	}
+	if p.Value.Kind != "begin" && p.Value.Kind != "report" && p.Value.Kind != "end" {
+		return ProgressEvent{}, false
+	}
+	tok := strings.TrimSpace(string(p.Token))
+	if tok == "" || tok == "null" {
+		return ProgressEvent{}, false
+	}
+	if tok[0] == '"' {
+		var s string
+		if err := json.Unmarshal(p.Token, &s); err == nil {
+			tok = s
+		}
+	}
+	return ProgressEvent{
+		Token:      tok,
+		Kind:       p.Value.Kind,
+		Title:      p.Value.Title,
+		Message:    p.Value.Message,
+		Percentage: p.Value.Percentage,
+	}, true
 }
 
 func ParseCodeActions(raw json.RawMessage) ([]CodeAction, error) {

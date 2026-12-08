@@ -280,3 +280,38 @@ func TestClientSignatureHelpAndWorkspaceSymbols(t *testing.T) {
 		t.Fatal("timed out waiting for workspace/symbol")
 	}
 }
+
+func TestParseProgressDocumentHighlightAndLocationLinkFallback(t *testing.T) {
+	// String progress token.
+	ev1, ok := ParseProgressEvent(json.RawMessage(`{"token":"gopls-1","value":{"kind":"begin","title":"Indexing","message":"pkg/a","percentage":42}}`))
+	if !ok || ev1.Token != "gopls-1" || ev1.Kind != "begin" || ev1.Title != "Indexing" || ev1.Message != "pkg/a" || ev1.Percentage == nil || *ev1.Percentage != 42 {
+		t.Fatalf("unexpected string token progress: ok=%v ev=%+v", ok, ev1)
+	}
+	// Numeric progress token.
+	ev2, ok := ParseProgressEvent(json.RawMessage(`{"token":99,"value":{"kind":"end"}}`))
+	if !ok || ev2.Token != "99" || ev2.Kind != "end" {
+		t.Fatalf("unexpected numeric token progress: ok=%v ev=%+v", ok, ev2)
+	}
+	// DocumentHighlight parsing (null + Read/Write + default kind).
+	if items, err := ParseDocumentHighlights(json.RawMessage("null")); err != nil || len(items) != 0 {
+		t.Fatalf("null highlights = %+v, err=%v", items, err)
+	}
+	items, err := ParseDocumentHighlights(json.RawMessage(`[
+		{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"kind":3},
+		{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":3}}}
+	]`))
+	if err != nil || len(items) != 2 {
+		t.Fatalf("highlights = %+v, err=%v", items, err)
+	}
+	if items[0].Kind != HighlightWrite || items[1].Kind != HighlightText {
+		t.Fatalf("unexpected highlight kinds: %+v", items)
+	}
+	// LocationLink fallback to targetRange when targetSelectionRange is absent.
+	locs, err := ParseLocations(json.RawMessage(`[{
+		"targetUri":"file:///work/impl.go",
+		"targetRange":{"start":{"line":10,"character":0},"end":{"line":12,"character":1}}
+	}]`))
+	if err != nil || len(locs) != 1 || locs[0].URI != "file:///work/impl.go" || locs[0].Range.Start.Line != 10 {
+		t.Fatalf("targetRange fallback failed: locs=%+v err=%v", locs, err)
+	}
+}

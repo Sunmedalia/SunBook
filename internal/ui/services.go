@@ -298,6 +298,9 @@ func (a *App) startLanguage(d *editor.Document) {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.opened[d] = c
 			a.scheduleInlayHints(d, -1, -1, true, true)
+			if v := a.view(); v != nil && v.Doc == d {
+				a.scheduleDocHighlight()
+			}
 		}
 		return
 	}
@@ -417,6 +420,14 @@ func (a *App) startLanguage(d *editor.Document) {
 					a.refreshAllInlayHints()
 				})
 			})
+			client.SetProgressHandler(func(ev lsp.ProgressEvent) {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					a.handleLSPProgress(key, ev)
+				})
+			})
 			accepted <- true
 			go func() {
 				select {
@@ -433,12 +444,14 @@ func (a *App) startLanguage(d *editor.Document) {
 							a.clientStderrs[key] = stderrTail
 						}
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
+						a.clearLSPProgressForServer(key)
 						for doc, c := range a.opened {
 							if c == client {
 								delete(a.opened, doc)
 								delete(a.diagnostics, lsp.URI(doc.Path))
 								delete(a.diagnosticCache, doc)
 								a.clearInlayHints(doc)
+								a.onDocHighlightDocumentClosed(doc)
 							}
 						}
 						a.notify(a.serverErrors[key])
@@ -499,12 +512,26 @@ func (a *App) request(method, capability string, extra map[string]any, done func
 	})
 }
 func (a *App) definition(references bool) {
-	method, capability := "textDocument/definition", "definitionProvider"
-	extra := map[string]any{}
 	if references {
-		method = "textDocument/references"
-		capability = "referencesProvider"
-		extra["context"] = map[string]bool{"includeDeclaration": true}
+		a.navigateLocations("textDocument/references", "referencesProvider", "Locations", map[string]any{
+			"context": map[string]bool{"includeDeclaration": true},
+		})
+		return
+	}
+	a.navigateLocations("textDocument/definition", "definitionProvider", "Locations", nil)
+}
+
+func (a *App) implementation() {
+	a.navigateLocations("textDocument/implementation", "implementationProvider", "Implementations", nil)
+}
+
+func (a *App) typeDefinition() {
+	a.navigateLocations("textDocument/typeDefinition", "typeDefinitionProvider", "Type Definitions", nil)
+}
+
+func (a *App) navigateLocations(method, capability, title string, extra map[string]any) {
+	if extra == nil {
+		extra = map[string]any{}
 	}
 	a.request(method, capability, extra, func(_ *editor.Document, raw json.RawMessage) {
 		locs, e := lsp.ParseLocations(raw)
@@ -530,10 +557,14 @@ func (a *App) definition(references bool) {
 			a.view().Set(lsp.Offset(a.view().Doc.Buffer, l.Range.Start), false)
 			a.reveal()
 			a.recordJumpFrom(origin, hasOrigin)
+			a.scheduleDocHighlight()
 		}
 		if len(locs) == 1 {
 			open(locs[0])
 			return
+		}
+		if title == "" {
+			title = "Locations"
 		}
 		var items []item
 		for _, loc := range locs {
@@ -548,7 +579,7 @@ func (a *App) definition(references bool) {
 			})
 		}
 		a.setModal(&modal{
-			Title:   "Locations",
+			Title:   title,
 			Items:   items,
 			Preview: newPickerPreview(),
 			Hint:    "↑/↓ choose · Enter accepts · Esc cancels",

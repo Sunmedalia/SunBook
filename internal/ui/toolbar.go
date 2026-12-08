@@ -309,7 +309,7 @@ func (a *App) showFindButton() bool {
 	v := a.view()
 	return a.focus == "editor" && !a.comparing() && v != nil &&
 		(v.Doc.Path != "" || v.Doc.Buffer.Len() > 0) &&
-		(a.modal == nil || a.modal.FindNavigate != nil)
+		a.modal == nil
 }
 
 func (a *App) drawToolbar() {
@@ -354,7 +354,7 @@ func (a *App) drawToolbar() {
 		findLabel := a.actionLabel("search.find", "Find", a.cfg.CompactUI)
 		findX := rightX - text.Width(findLabel, 4) - 3
 		rightX = findX
-		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.modal != nil && a.modal.FindNavigate != nil)
+		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.editorFind != nil)
 		simX, leftCoreX := x, x
 		for _, action := range actions {
 			compact := a.cfg.CompactUI || w < 100 || action.iconOnly

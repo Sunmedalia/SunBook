@@ -67,7 +67,6 @@ type item struct {
 	Matches       []int
 }
 type modal struct {
-	FindNavigate                 func(bool)
 	Open                         *openPicker
 	Preview                      *pickerPreview
 	Store                        *pluginStoreModal
@@ -122,10 +121,14 @@ type docSyntaxState struct {
 	pendingEdits      []gotreesitter.InputEdit
 	needsFull         bool
 	rangePending      bool
-	folds             []syntax.FoldRange
-	symbols           []syntax.CompletionSymbol
-	lastSymbols       []syntax.SymbolCrumb
-	closed            bool
+	folds                   []syntax.FoldRange
+	symbols                 []syntax.CompletionSymbol
+	lastSymbols             []syntax.SymbolCrumb
+	lastStickyScopes        []syntax.StickyScope
+	stickySpanCacheVersion  int
+	stickySpanCacheThemeSeq int
+	stickySpanCache         map[int][]tokenSpan
+	closed                  bool
 	parseCount        int
 	queryCount        int
 	lastQueryVersion  int
@@ -313,6 +316,9 @@ type App struct {
 	completionTriggerKind                                 int
 	completionTriggerChar                                 string
 	completionPreserving                                  bool
+	snippetStack                                          []*snippetSession
+	nextSnippetID                                         uint64
+	snippetApplyingChoice                                 bool
 	inlineCompletion                                      *inlineCompletionState
 	inlineCompletionDue                                   time.Time
 	inlineCompletionPollDue                               time.Time
@@ -325,6 +331,14 @@ type App struct {
 	inlineDiagnosticsDisabled                             bool
 	inlayHintsDisabled                                    bool
 	inlayHints                                            map[*editor.Document]*inlayHintDocState
+	lspProgress                                           map[lspProgressKey]*lspProgressItem
+	lspProgressSeq                                        uint64
+	lspProgressFrame                                      int
+	lspProgressDue                                        time.Time
+	docHighlight                                          *docHighlightState
+	docHighlightDue                                       time.Time
+	docHighlightCancel                                    context.CancelFunc
+	docHighlightSeq                                       uint64
 	hoverFloat                                            *hoverFloatState
 	sigFloat                                              *signatureFloatState
 	sigCancel                                             context.CancelFunc
@@ -392,6 +406,9 @@ type App struct {
 	fileStates                                            map[*editor.Document]filePollState
 	searchCancel                                          context.CancelFunc
 	findQuery                                             string
+	findReplace                                           string
+	findCase, findWord, findRegex                         bool
+	editorFind                                            *editorFindState
 	searchQuery                                           string
 	searchCursor, searchOffset, searchSelected, searchTop int
 	searchInputRect                                       rect
@@ -816,6 +833,9 @@ func (a *App) Close() {
 	if a.searchCancel != nil {
 		a.searchCancel()
 	}
+	if a.editorFind != nil {
+		a.cancelEditorFindAsync(a.editorFind)
+	}
 	if a.appUpdateCancel != nil {
 		a.appUpdateCancel()
 	}
@@ -938,6 +958,8 @@ func (a *App) reloadedDocument(d *editor.Document) {
 	delete(a.diagnostics, lsp.URI(d.Path))
 	delete(a.diagnosticCache, d)
 	a.clearInlayHints(d)
+	a.clearSnippetSessionsForDoc(d)
+	a.onDocHighlightBufferChanged(d)
 	a.syncDocumentChange(d, false)
 }
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
@@ -1002,7 +1024,10 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	}
 	a.scheduleHighlight(d)
 	a.onGitDocumentChanged(d)
+	a.onEditorFindDocumentChanged(d)
 	a.onCompletionBufferChanged(d)
+	a.onSnippetBufferChanged(d)
+	a.onDocHighlightBufferChanged(d)
 	if !a.inlineCompletionPreserving || (a.inlineCompletion != nil && a.inlineCompletion.Doc != d) {
 		a.clearInlineCompletion()
 	}
@@ -1399,6 +1424,9 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
 		a.onGitDocumentClosed(d)
+		a.onEditorFindDocumentClosed(d)
+		a.clearSnippetSessionsForDoc(d)
+		a.onDocHighlightDocumentClosed(d)
 		for i := range a.viewCache {
 			delete(a.viewCache[i], d)
 		}
@@ -1496,6 +1524,9 @@ func (a *App) status() string {
 		meta = indentLabel + " · " + meta
 	}
 	base := fmt.Sprintf("%s   %s   %s", position, meta, language)
+	if hint := a.snippetStatusHint(); hint != "" {
+		return hint + "   " + base
+	}
 	if hint := a.inlineCompletionStatusHint(); hint != "" {
 		return hint + "   " + base
 	}

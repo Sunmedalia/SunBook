@@ -200,10 +200,10 @@ func TestPreviewPageIsReadOnlyUntilReclicked(t *testing.T) {
 		t.Fatal("selection failed in read-only preview")
 	}
 	a.execute("search.find")
-	if a.modal == nil || a.modal.Title != "Find in File" {
-		t.Fatalf("Find in File should work in read-only preview, got modal=%+v", a.modal)
+	if a.editorFind == nil || a.editorFind.FocusedField != findFieldQuery || a.modal != nil {
+		t.Fatalf("Find in File should work in read-only preview, got editorFind=%+v modal=%+v", a.editorFind, a.modal)
 	}
-	a.modal = nil
+	a.closeEditorFind()
 	a.focus = "filter"
 	a.paste("b.txt")
 	if a.treeQuery != "b.txt" || d.Buffer.String() != orig {

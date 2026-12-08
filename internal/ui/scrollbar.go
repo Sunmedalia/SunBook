@@ -4,11 +4,12 @@ import "github.com/gdamore/tcell/v3"
 
 type contentScrollbar struct {
 	rect
-	Top    *int
-	Total  int
-	Kind   string
-	Group  int
-	PaneID int
+	Top      *int
+	Total    int
+	Kind     string
+	Group    int
+	PaneID   int
+	Overview []overviewSlot
 }
 
 type scrollbarDrag struct {

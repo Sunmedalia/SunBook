@@ -1,37 +1,815 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/editor"
+	"sunbook/internal/search"
 	"sunbook/internal/text"
 )
 
-// File find searches the current buffer, including unsaved edits.
-func fileMatches(source, query string) []int {
-	if query == "" {
-		return nil
-	}
-	var matches []int
-	for start := 0; start <= len(source)-len(query); {
-		i := strings.Index(source[start:], query)
-		if i < 0 {
-			break
-		}
-		start += i
-		matches = append(matches, start)
-		start += len(query)
-	}
-	return matches
+const (
+	editorFindScopeNamespace  = "find.scope"
+	maxEditorFindMatches      = 10000
+	maxEditorFindMultiCursors = 2000
+	editorFindAsyncThreshold  = 256 * 1024
+	editorFindAsyncDebounce   = 40 * time.Millisecond
+	maxReplacePreviewWidth    = 40
+)
+
+type editorFindField uint8
+
+const (
+	findFieldNone editorFindField = iota
+	findFieldQuery
+	findFieldReplace
+)
+
+type editorFindMatch struct {
+	Start int
+	End   int
 }
 
-// inclusive is used while typing so a match at the original cursor is included.
+type editorFindState struct {
+	Doc     *editor.Document
+	Buffer  *text.Buffer
+	Version int
+	PaneID  int
+
+	FocusedField editorFindField
+	ReplaceMode  bool
+
+	Query         string
+	QueryCursor   int
+	QueryOffset   int
+	Replace       string
+	ReplaceCursor int
+	ReplaceOffset int
+
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
+	InSelection   bool
+
+	TypingAnchor    int
+	HasTypingAnchor bool
+
+	Matches   []editorFindMatch
+	Truncated bool
+	Current   int
+	RegexErr  string
+	Compiled  *regexp.Regexp
+
+	// Cached live replacement expansion for Matches[Current].
+	PreviewVersion int
+	PreviewCurrent int
+	PreviewQuery   string
+	PreviewReplace string
+	PreviewRegex   bool
+	PreviewText    string
+	PreviewValid   bool
+
+	// Async large-file search state.
+	SearchSeq    uint64
+	SearchCancel context.CancelFunc
+	SearchDue    time.Time
+	Searching    bool
+
+	// Hit-test rectangles updated on every draw.
+	Rect          rect
+	ToggleRepRect rect
+	QueryRect     rect
+	ReplaceRect   rect
+	CaseRect      rect
+	WordRect      rect
+	RegexRect     rect
+	ScopeRect     rect
+	PrevRect      rect
+	NextRect      rect
+	RepOneRect    rect
+	RepAllRect    rect
+	CloseRect     rect
+}
+
+type editorFindOverlay struct{}
+
+func (editorFindOverlay) Active(a *App) bool {
+	return a.editorFind != nil && a.modal == nil && !a.comparing()
+}
+
+func (editorFindOverlay) Render(a *App) {
+	a.drawEditorFind()
+}
+
+func (editorFindOverlay) HandleKey(a *App, e *tcell.EventKey, name string) bool {
+	return a.editorFindKey(e, name)
+}
+
+func (editorFindOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	return a.editorFindMouse(x, y, fresh, wheel)
+}
+
+func compileEditorFindPattern(query string, caseSensitive, regex bool) (*regexp.Regexp, error) {
+	if query == "" {
+		return nil, nil
+	}
+	pat := query
+	if !regex {
+		pat = regexp.QuoteMeta(pat)
+	}
+	switch {
+	case regex && !caseSensitive:
+		pat = "(?im)" + pat
+	case regex:
+		pat = "(?m)" + pat
+	case !caseSensitive:
+		pat = "(?i)" + pat
+	}
+	return regexp.Compile(pat)
+}
+
+// unescapeRegexReplacement expands \n, \t, and \\ in regex replacement strings
+// while keeping $0/$1/${1}/$name/$$ untouched for regexp.ExpandString.
+func unescapeRegexReplacement(tpl string) string {
+	if !strings.ContainsRune(tpl, '\\') {
+		return tpl
+	}
+	var b strings.Builder
+	b.Grow(len(tpl))
+	for i := 0; i < len(tpl); i++ {
+		if tpl[i] == '\\' && i+1 < len(tpl) {
+			switch tpl[i+1] {
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i++
+				continue
+			case 'r':
+				b.WriteByte('\n')
+				i++
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(tpl[i])
+	}
+	return b.String()
+}
+
+func matchInsideScopes(start, end int, scopes []editorFindMatch) bool {
+	if len(scopes) == 0 {
+		return true
+	}
+	i := sort.Search(len(scopes), func(i int) bool { return scopes[i].End >= start })
+	return i < len(scopes) && start >= scopes[i].Start && end <= scopes[i].End
+}
+
+func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch) ([]editorFindMatch, bool, *regexp.Regexp, string) {
+	if query == "" {
+		return nil, false, nil, ""
+	}
+	if !regex && caseSensitive {
+		var matches []editorFindMatch
+		truncated := false
+		for pos := 0; pos <= len(source)-len(query); {
+			i := strings.Index(source[pos:], query)
+			if i < 0 {
+				break
+			}
+			start := pos + i
+			end := start + len(query)
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
+				if len(matches) >= maxEditorFindMatches {
+					truncated = true
+					break
+				}
+				matches = append(matches, editorFindMatch{Start: start, End: end})
+			}
+			pos = start + max(1, len(query))
+		}
+		return matches, truncated, nil, ""
+	}
+	if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
+		lowerNeedle := strings.ToLower(query)
+		hay := []byte(source)
+		var matches []editorFindMatch
+		truncated := false
+		for pos := indexFoldASCII(hay, 0, lowerNeedle); pos >= 0 && pos <= len(hay)-len(lowerNeedle); {
+			start := pos
+			end := start + len(lowerNeedle)
+			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
+				if len(matches) >= maxEditorFindMatches {
+					truncated = true
+					break
+				}
+				matches = append(matches, editorFindMatch{Start: start, End: end})
+			}
+			pos = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+		}
+		return matches, truncated, nil, ""
+	}
+
+	compiled, err := compileEditorFindPattern(query, caseSensitive, regex)
+	if err != nil {
+		return nil, false, nil, err.Error()
+	}
+
+	var matches []editorFindMatch
+	truncated := false
+	emit := func(start, end int) bool {
+		if wholeWord && (end <= start || !search.WholeWord(source, start, end)) {
+			return true
+		}
+		if !matchInsideScopes(start, end, scopes) {
+			return true
+		}
+		if len(matches) >= maxEditorFindMatches {
+			truncated = true
+			return false
+		}
+		matches = append(matches, editorFindMatch{Start: start, End: end})
+		return true
+	}
+
+	if len(scopes) > 0 {
+		// Scan only the lines enclosing each scope so ^, $, and \b stay accurate
+		// while keeping work proportional to the selected region.
+		for _, sc := range scopes {
+			lo := max(0, min(sc.Start, len(source)))
+			hi := max(lo, min(sc.End, len(source)))
+			lineStart := strings.LastIndexByte(source[:lo], '\n') + 1
+			lineEnd := hi
+			if nl := strings.IndexByte(source[hi:], '\n'); nl >= 0 {
+				lineEnd = hi + nl
+			} else {
+				lineEnd = len(source)
+			}
+			sub := source[lineStart:lineEnd]
+			raw := compiled.FindAllStringIndex(sub, -1)
+			for _, m := range raw {
+				if !emit(lineStart+m[0], lineStart+m[1]) {
+					return matches, truncated, compiled, ""
+				}
+			}
+		}
+		return matches, truncated, compiled, ""
+	}
+
+	limit := -1
+	if !wholeWord {
+		limit = maxEditorFindMatches + 1
+	}
+	raw := compiled.FindAllStringIndex(source, limit)
+	for _, m := range raw {
+		if !emit(m[0], m[1]) {
+			break
+		}
+	}
+	return matches, truncated, compiled, ""
+}
+
+func expandMatchReplacement(source string, b *text.Buffer, m editorFindMatch, compiled *regexp.Regexp, replacement string, isRegex bool) string {
+	if !isRegex || compiled == nil {
+		return replacement
+	}
+	tpl := unescapeRegexReplacement(replacement)
+	if m.Start < 0 || m.End < m.Start || m.End > len(source) {
+		return tpl
+	}
+	// Run submatch extraction over the full logical lines covering [m.Start, m.End]
+	// so ^, $, and \b behave identically to the full-buffer search.
+	ctxStart, ctxEnd := 0, len(source)
+	if b != nil {
+		r0, _ := b.Position(m.Start)
+		r1, _ := b.Position(m.End)
+		ctxStart = b.LineStart(r0)
+		ctxEnd = b.LineEnd(r1)
+	} else {
+		ctxStart = strings.LastIndexByte(source[:m.Start], '\n') + 1
+		if nl := strings.IndexByte(source[m.End:], '\n'); nl >= 0 {
+			ctxEnd = m.End + nl
+		}
+	}
+	sub := source[ctxStart:ctxEnd]
+	targetStart := m.Start - ctxStart
+	targetEnd := m.End - ctxStart
+	for _, idx := range compiled.FindAllStringSubmatchIndex(sub, -1) {
+		if idx[0] == targetStart && idx[1] == targetEnd {
+			return string(compiled.ExpandString(nil, tpl, sub, idx))
+		}
+	}
+	// Fallback when a match depended on wider multiline context.
+	for _, idx := range compiled.FindAllStringSubmatchIndex(source, -1) {
+		if idx[0] == m.Start && idx[1] == m.End {
+			return string(compiled.ExpandString(nil, tpl, source, idx))
+		}
+	}
+	return tpl
+}
+
+func snapMatchSelection(source string, start, end int) text.Selection {
+	anchor := text.Snap(source, start)
+	head := text.Snap(source, end)
+	if head < end {
+		head = text.Next(source, head)
+	}
+	return text.Selection{Anchor: anchor, Head: head}
+}
+
+// File find helper retained for unit compatibility.
+func fileMatches(source, query string) []int {
+	ms, _, _, _ := computeEditorFindMatches(source, query, true, false, false, nil)
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]int, len(ms))
+	for i, m := range ms {
+		out[i] = m.Start
+	}
+	return out
+}
+
+func (a *App) editorFindScopes(b *text.Buffer) []editorFindMatch {
+	if b == nil || !b.Marks().HasMarks() {
+		return nil
+	}
+	marks := b.Marks().All(editorFindScopeNamespace)
+	if len(marks) == 0 {
+		return nil
+	}
+	out := make([]editorFindMatch, 0, len(marks))
+	for _, m := range marks {
+		if m.End > m.Start {
+			out = append(out, editorFindMatch{Start: m.Start, End: m.End})
+		}
+	}
+	return out
+}
+
+func (a *App) clearEditorFindScopes(b *text.Buffer) {
+	if b != nil && b.Marks().HasMarks() {
+		b.Marks().ClearNamespace(editorFindScopeNamespace)
+	}
+}
+
+func (a *App) captureEditorFindScopes(v *editor.View) bool {
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return false
+	}
+	b := v.Doc.Buffer
+	var marks []text.Mark
+	for _, sel := range text.NormalizeSelections(v.Selections) {
+		lo, hi := sel.Range()
+		if hi > lo {
+			marks = append(marks, text.Mark{
+				Namespace:       editorFindScopeNamespace,
+				Start:           lo,
+				End:             hi,
+				RightGravity:    false,
+				EndRightGravity: true,
+				DropCollapsed:   true,
+			})
+		}
+	}
+	if len(marks) == 0 {
+		a.clearEditorFindScopes(b)
+		return false
+	}
+	b.Marks().ReplaceNamespace(editorFindScopeNamespace, marks)
+	return true
+}
+
+func (a *App) openEditorFind(replaceMode bool) {
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return
+	}
+	d := v.Doc
+	b := d.Buffer
+	a.focus = "editor"
+	a.dismissCompletion()
+	a.hoverFloat = nil
+	a.clearInlineCompletion()
+
+	ed := a.activeEditorPane()
+	paneID := 0
+	if ed != nil {
+		paneID = ed.ID
+	}
+
+	// Inspect current selection: single-line short selection prefills query;
+	// multi-line selection auto-enables Find in Selection without overwriting query.
+	prefillQuery := ""
+	hasPrefill := false
+	autoScope := false
+	if len(v.Selections) > 1 {
+		for _, sel := range v.Selections {
+			if !sel.Empty() {
+				autoScope = true
+				break
+			}
+		}
+	} else if len(v.Selections) == 1 && !v.Selections[0].Empty() {
+		lo, hi := v.Selections[0].Range()
+		selected := b.Slice(lo, hi)
+		if strings.ContainsRune(selected, '\n') {
+			autoScope = true
+		} else if len(selected) <= 200 {
+			prefillQuery = selected
+			hasPrefill = true
+		}
+	}
+
+	f := a.editorFind
+	reusing := f != nil && f.Doc == d
+	if !reusing {
+		if f != nil {
+			a.cancelEditorFindAsync(f)
+			a.clearEditorFindScopes(f.Buffer)
+		}
+		f = &editorFindState{
+			Doc:           d,
+			Buffer:        b,
+			Version:       -1,
+			PaneID:        paneID,
+			Query:         a.findQuery,
+			QueryCursor:   len(a.findQuery),
+			Replace:       a.findReplace,
+			ReplaceCursor: len(a.findReplace),
+			CaseSensitive: a.findCase,
+			WholeWord:     a.findWord,
+			Regex:         a.findRegex,
+			Current:       -1,
+		}
+		a.editorFind = f
+	} else {
+		f.PaneID = paneID
+	}
+
+	if autoScope {
+		if a.captureEditorFindScopes(v) {
+			f.InSelection = true
+		}
+	} else if hasPrefill {
+		if f.InSelection {
+			// Clear stale selection scope when prefilling a brand-new single-line query.
+			f.InSelection = false
+			a.clearEditorFindScopes(b)
+		}
+		f.Query = prefillQuery
+		f.QueryCursor = len(prefillQuery)
+		f.QueryOffset = 0
+		a.findQuery = prefillQuery
+	}
+
+	if replaceMode {
+		f.ReplaceMode = true
+	}
+	if replaceMode && f.Query != "" {
+		f.FocusedField = findFieldReplace
+	} else {
+		f.FocusedField = findFieldQuery
+	}
+
+	lo, _ := v.Selections[0].Range()
+	f.TypingAnchor = lo
+	f.HasTypingAnchor = true
+
+	a.refreshEditorFind(true, true)
+	a.invalidate()
+}
+
+func (a *App) closeEditorFind() {
+	f := a.editorFind
+	if f == nil {
+		return
+	}
+	a.cancelEditorFindAsync(f)
+	a.clearEditorFindScopes(f.Buffer)
+	a.editorFind = nil
+	a.invalidate()
+}
+
+func (a *App) cancelEditorFindAsync(f *editorFindState) {
+	if f == nil {
+		return
+	}
+	if f.SearchCancel != nil {
+		f.SearchCancel()
+		f.SearchCancel = nil
+	}
+	f.SearchDue = zeroTime
+	f.Searching = false
+}
+
+func (a *App) nextEditorFindWake() time.Time {
+	if a.editorFind != nil && !a.editorFind.SearchDue.IsZero() {
+		return a.editorFind.SearchDue
+	}
+	return zeroTime
+}
+
+func (a *App) runScheduledEditorFind(now time.Time) {
+	f := a.editorFind
+	if f == nil || f.SearchDue.IsZero() || now.Before(f.SearchDue) {
+		return
+	}
+	f.SearchDue = zeroTime
+	a.startAsyncEditorFind(f, false)
+}
+
+func (a *App) onEditorFindDocumentChanged(d *editor.Document) {
+	f := a.editorFind
+	if f == nil || f.Doc != d {
+		return
+	}
+	f.PreviewValid = false
+	if d == nil || d.Buffer == nil {
+		a.closeEditorFind()
+		return
+	}
+	if f.Buffer != d.Buffer {
+		a.clearEditorFindScopes(f.Buffer)
+		f.Buffer = d.Buffer
+		f.InSelection = false
+	}
+	if f.InSelection && len(a.editorFindScopes(d.Buffer)) == 0 {
+		f.InSelection = false
+	}
+	// Do not forcibly hijack cursor while user edits text non-blockingly.
+	a.refreshEditorFind(false, false)
+}
+
+func (a *App) onEditorFindDocumentClosed(d *editor.Document) {
+	if a.editorFind != nil && a.editorFind.Doc == d {
+		a.closeEditorFind()
+	}
+}
+
+func (a *App) syncEditorFindToActiveDoc() *editorFindState {
+	f := a.editorFind
+	if f == nil {
+		return nil
+	}
+	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
+		return nil
+	}
+	if f.Doc != v.Doc || f.Buffer != v.Doc.Buffer {
+		a.cancelEditorFindAsync(f)
+		a.clearEditorFindScopes(f.Buffer)
+		f.Doc = v.Doc
+		f.Buffer = v.Doc.Buffer
+		f.Version = -1
+		f.InSelection = false
+		f.HasTypingAnchor = false
+		f.PreviewValid = false
+		a.refreshEditorFind(false, false)
+	}
+	return f
+}
+
+func (a *App) refreshEditorFind(jump, inclusive bool) {
+	f := a.editorFind
+	if f == nil || f.Doc == nil || f.Doc.Buffer == nil {
+		return
+	}
+	b := f.Doc.Buffer
+	f.Buffer = b
+	f.PreviewValid = false
+	a.findQuery = f.Query
+	a.findReplace = f.Replace
+	a.findCase = f.CaseSensitive
+	a.findWord = f.WholeWord
+	a.findRegex = f.Regex
+
+	if f.Query == "" {
+		a.cancelEditorFindAsync(f)
+		f.Version = b.Version
+		f.Matches = nil
+		f.Truncated = false
+		f.Current = -1
+		f.RegexErr = ""
+		f.Compiled = nil
+		return
+	}
+
+	if b.Len() > editorFindAsyncThreshold {
+		a.cancelEditorFindAsync(f)
+		f.Searching = true
+		if jump {
+			a.startAsyncEditorFind(f, true)
+		} else {
+			f.SearchDue = time.Now().Add(editorFindAsyncDebounce)
+		}
+		return
+	}
+
+	a.cancelEditorFindAsync(f)
+	scopes := a.editorFindScopes(b)
+	if f.InSelection && len(scopes) == 0 {
+		f.InSelection = false
+	}
+	source := b.String()
+	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, scopes)
+	f.Version = b.Version
+	f.Matches = matches
+	f.Truncated = truncated
+	f.Compiled = compiled
+	f.RegexErr = regexErr
+	a.reconcileEditorFindCurrent(f, source, jump, inclusive)
+}
+
+func (a *App) startAsyncEditorFind(f *editorFindState, jump bool) {
+	if f == nil || f.Doc == nil || f.Doc.Buffer == nil {
+		return
+	}
+	b := f.Doc.Buffer
+	if f.SearchCancel != nil {
+		f.SearchCancel()
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	f.SearchCancel = cancel
+	f.SearchSeq++
+	f.Searching = true
+	seq := f.SearchSeq
+	doc := f.Doc
+	version := b.Version
+	query := f.Query
+	caseSensitive := f.CaseSensitive
+	wholeWord := f.WholeWord
+	regex := f.Regex
+	scopes := a.editorFindScopes(b)
+	snap := b.Snapshot()
+
+	go func() {
+		source := snap.String()
+		if ctx.Err() != nil {
+			return
+		}
+		matches, truncated, compiled, regexErr := computeEditorFindMatches(source, query, caseSensitive, wholeWord, regex, scopes)
+		if ctx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			cur := a.editorFind
+			if cur != f || cur.SearchSeq != seq || cur.Doc != doc || doc.Buffer != b || b.Version != version {
+				return
+			}
+			cur.Searching = false
+			cur.SearchCancel = nil
+			cur.Version = version
+			cur.Matches = matches
+			cur.Truncated = truncated
+			cur.Compiled = compiled
+			cur.RegexErr = regexErr
+			cur.PreviewValid = false
+			a.reconcileEditorFindCurrent(cur, source, jump, jump)
+		})
+	}()
+}
+
+func (a *App) reconcileEditorFindCurrent(f *editorFindState, source string, jump, inclusive bool) {
+	if len(f.Matches) == 0 {
+		f.Current = -1
+		return
+	}
+	v := a.view()
+	pos := 0
+	if v != nil && v.Doc == f.Doc && len(v.Selections) > 0 {
+		lo, hi := v.Selections[0].Range()
+		pos = lo
+		if !inclusive {
+			pos = hi
+		}
+		if inclusive && f.HasTypingAnchor {
+			pos = f.TypingAnchor
+		}
+	}
+	idx := sort.Search(len(f.Matches), func(i int) bool {
+		if inclusive {
+			return f.Matches[i].Start >= pos
+		}
+		return f.Matches[i].Start >= pos
+	})
+	if idx >= len(f.Matches) {
+		idx = 0
+	}
+	f.Current = idx
+	if jump && v != nil && v.Doc == f.Doc {
+		m := f.Matches[idx]
+		v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
+		a.reveal()
+	}
+}
+
+func (a *App) ensureEditorFindSync() bool {
+	f := a.syncEditorFindToActiveDoc()
+	if f == nil || f.Doc == nil || f.Doc.Buffer == nil {
+		return false
+	}
+	b := f.Doc.Buffer
+	if f.Version == b.Version && !f.Searching && f.SearchDue.IsZero() {
+		return true
+	}
+	a.cancelEditorFindAsync(f)
+	scopes := a.editorFindScopes(b)
+	if f.InSelection && len(scopes) == 0 {
+		f.InSelection = false
+	}
+	source := b.String()
+	matches, truncated, compiled, regexErr := computeEditorFindMatches(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, scopes)
+	f.Version = b.Version
+	f.Matches = matches
+	f.Truncated = truncated
+	f.Compiled = compiled
+	f.RegexErr = regexErr
+	f.PreviewValid = false
+	if len(f.Matches) == 0 {
+		f.Current = -1
+	} else if f.Current < 0 || f.Current >= len(f.Matches) {
+		f.Current = 0
+	}
+	return true
+}
+
+func (a *App) stepEditorFind(previous bool) bool {
+	if !a.ensureEditorFindSync() {
+		return false
+	}
+	f := a.editorFind
+	if len(f.Matches) == 0 {
+		f.Current = -1
+		return false
+	}
+	v := a.view()
+	if v == nil || v.Doc != f.Doc {
+		return false
+	}
+	source := v.Doc.Buffer.String()
+	lo, hi := v.Selections[0].Range()
+	var idx int
+	if f.Current >= 0 && f.Current < len(f.Matches) {
+		cur := snapMatchSelection(source, f.Matches[f.Current].Start, f.Matches[f.Current].End)
+		curLo, curHi := cur.Range()
+		if curLo == lo && curHi == hi {
+			if previous {
+				idx = (f.Current - 1 + len(f.Matches)) % len(f.Matches)
+			} else {
+				idx = (f.Current + 1) % len(f.Matches)
+			}
+			f.Current = idx
+			f.PreviewValid = false
+			m := f.Matches[idx]
+			v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
+			f.TypingAnchor = m.Start
+			f.HasTypingAnchor = true
+			a.reveal()
+			return true
+		}
+	}
+	if previous {
+		idx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= lo }) - 1
+		if idx < 0 {
+			idx = len(f.Matches) - 1
+		}
+	} else {
+		idx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= hi })
+		if idx >= len(f.Matches) {
+			idx = 0
+		}
+	}
+	f.Current = idx
+	f.PreviewValid = false
+	m := f.Matches[idx]
+	v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
+	f.TypingAnchor = m.Start
+	f.HasTypingAnchor = true
+	a.reveal()
+	return true
+}
+
+// selectFileMatch selects the next or previous match using the current find options.
 func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 	v := a.view()
+	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || query == "" {
+		return -1
+	}
 	source := v.Doc.Buffer.String()
-	matches := fileMatches(source, query)
-	if len(matches) == 0 {
+	matches, _, _, regexErr := computeEditorFindMatches(source, query, a.findCase, a.findWord, a.findRegex, nil)
+	if regexErr != "" || len(matches) == 0 {
 		return -1
 	}
 	lo, hi := v.Selections[0].Range()
@@ -39,7 +817,7 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 	if inclusive || previous {
 		position = lo
 	}
-	index := sort.SearchInts(matches, position)
+	index := sort.Search(len(matches), func(i int) bool { return matches[i].Start >= position })
 	if previous {
 		index--
 		if index < 0 {
@@ -48,19 +826,20 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 	} else if index == len(matches) {
 		index = 0
 	}
-	start, end := matches[index], matches[index]+len(query)
-	// A substring of a combining grapheme must still select the entire grapheme.
-	anchor := text.Snap(source, start)
-	head := text.Snap(source, end)
-	if head < end {
-		head = text.Next(source, head)
-	}
-	v.Selections = []text.Selection{{Anchor: anchor, Head: head}}
+	m := matches[index]
+	v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
 	a.reveal()
 	return index
 }
 
 func (a *App) repeatFind(previous bool) {
+	if a.editorFind != nil && a.editorFind.Query != "" {
+		a.focus = "editor"
+		if !a.stepEditorFind(previous) {
+			a.notify("No match")
+		}
+		return
+	}
 	if a.findQuery == "" {
 		a.find(false)
 		return
@@ -71,27 +850,945 @@ func (a *App) repeatFind(previous bool) {
 	}
 }
 
-func (a *App) showFind(initial string) {
-	original := append([]text.Selection(nil), a.view().Selections...)
-	m := &modal{Title: "Find in File", Input: initial, InputEnabled: true, Compact: true, Placeholder: "Find text in this file…"}
-	update := func(previous, typing bool) {
-		a.findQuery = m.Input
-		if typing {
-			a.view().Selections = append([]text.Selection(nil), original...)
-		}
-		index := a.selectFileMatch(m.Input, previous, typing)
-		status := "Type to find"
-		if m.Input != "" {
-			count := len(fileMatches(a.view().Doc.Buffer.String(), m.Input))
-			if index < 0 {
-				status = "No matches"
-			} else {
-				status = fmt.Sprintf("%d/%d", index+1, count)
+func (a *App) selectAllEditorFindMatches() {
+	if !a.ensureEditorFindSync() {
+		return
+	}
+	f := a.editorFind
+	if len(f.Matches) == 0 {
+		a.notify("No matches")
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc != f.Doc {
+		return
+	}
+	b := v.Doc.Buffer
+	source := b.String()
+	limit := min(len(f.Matches), maxEditorFindMultiCursors)
+	sels := make([]text.Selection, 0, limit)
+	for i := 0; i < limit; i++ {
+		m := f.Matches[i]
+		sels = append(sels, snapMatchSelection(source, m.Start, m.End))
+		if len(v.Folds.Folds) > 0 {
+			r0, _ := b.Position(m.Start)
+			r1, _ := b.Position(m.End)
+			v.Folds.UnfoldContaining(r0)
+			if r1 != r0 {
+				v.Folds.UnfoldContaining(r1)
 			}
 		}
-		m.Hint = status + " · Enter/⇧Enter next/prev · Esc closes"
 	}
-	m.Changed = func(string) { update(false, true) }
-	m.FindNavigate = func(previous bool) { update(previous, false) }
-	a.setModal(m)
+	v.Selections = text.NormalizeSelections(sels)
+	b.BreakUndoGroup()
+	f.FocusedField = findFieldNone
+	a.focus = "editor"
+	a.reveal()
+	if len(f.Matches) > limit {
+		a.notify(fmt.Sprintf("Selected first %d of %d matches as cursors", limit, len(f.Matches)))
+	} else {
+		a.notify(fmt.Sprintf("Selected %d match(es) as cursors", len(v.Selections)))
+	}
+}
+
+func (a *App) replaceCurrentEditorFind() {
+	if !a.ensureEditorFindSync() {
+		return
+	}
+	f := a.editorFind
+	if f.Doc == nil || a.requireDocumentWritable(f.Doc) {
+		return
+	}
+	if f.RegexErr != "" {
+		a.notify("Invalid regex: " + f.RegexErr)
+		return
+	}
+	if len(f.Matches) == 0 || f.Current < 0 || f.Current >= len(f.Matches) {
+		a.notify("No match to replace")
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc != f.Doc {
+		return
+	}
+	b := f.Doc.Buffer
+	m := f.Matches[f.Current]
+	source := b.String()
+	rep := expandMatchReplacement(source, b, m, f.Compiled, f.Replace, f.Regex)
+	before := append([]text.Selection(nil), v.Selections...)
+	caret := m.Start + len(rep)
+	after := []text.Selection{{Anchor: caret, Head: caret}}
+	if !b.Apply([]text.Edit{{Start: m.Start, End: m.End, Text: rep}}, before, after) {
+		return
+	}
+	v.Selections = after
+	f.TypingAnchor = caret
+	f.HasTypingAnchor = true
+	a.changed(f.Doc)
+	// Sync synchronously and advance to the next match after the replacement.
+	if a.ensureEditorFindSync() && len(f.Matches) > 0 {
+		newSource := b.String()
+		idx := sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= caret })
+		if idx >= len(f.Matches) {
+			idx = 0
+		}
+		f.Current = idx
+		nextM := f.Matches[idx]
+		v.Selections = []text.Selection{snapMatchSelection(newSource, nextM.Start, nextM.End)}
+		a.reveal()
+	}
+}
+
+func (a *App) replaceAllEditorFind() {
+	if !a.ensureEditorFindSync() {
+		return
+	}
+	f := a.editorFind
+	if f.Doc == nil || a.requireDocumentWritable(f.Doc) {
+		return
+	}
+	if f.RegexErr != "" {
+		a.notify("Invalid regex: " + f.RegexErr)
+		return
+	}
+	if len(f.Matches) == 0 {
+		a.notify("No matches to replace")
+		return
+	}
+	b := f.Doc.Buffer
+	source := b.String()
+	edits := make([]text.Edit, 0, len(f.Matches))
+	if f.Regex && f.Compiled != nil {
+		tpl := unescapeRegexReplacement(f.Replace)
+		scopes := a.editorFindScopes(b)
+		if len(scopes) > 0 {
+			for _, sc := range scopes {
+				lo := max(0, min(sc.Start, len(source)))
+				hi := max(lo, min(sc.End, len(source)))
+				lineStart := strings.LastIndexByte(source[:lo], '\n') + 1
+				lineEnd := hi
+				if nl := strings.IndexByte(source[hi:], '\n'); nl >= 0 {
+					lineEnd = hi + nl
+				} else {
+					lineEnd = len(source)
+				}
+				sub := source[lineStart:lineEnd]
+				for _, idx := range f.Compiled.FindAllStringSubmatchIndex(sub, -1) {
+					s, e := lineStart+idx[0], lineStart+idx[1]
+					if s < sc.Start || e > sc.End {
+						continue
+					}
+					if f.WholeWord && (e <= s || !search.WholeWord(source, s, e)) {
+						continue
+					}
+					rep := string(f.Compiled.ExpandString(nil, tpl, sub, idx))
+					edits = append(edits, text.Edit{Start: s, End: e, Text: rep})
+				}
+			}
+		} else {
+			for _, idx := range f.Compiled.FindAllStringSubmatchIndex(source, -1) {
+				s, e := idx[0], idx[1]
+				if f.WholeWord && (e <= s || !search.WholeWord(source, s, e)) {
+					continue
+				}
+				rep := string(f.Compiled.ExpandString(nil, tpl, source, idx))
+				edits = append(edits, text.Edit{Start: s, End: e, Text: rep})
+			}
+		}
+	} else {
+		for _, m := range f.Matches {
+			edits = append(edits, text.Edit{Start: m.Start, End: m.End, Text: f.Replace})
+		}
+	}
+	if len(edits) == 0 {
+		a.notify("No matches to replace")
+		return
+	}
+	// Deduplicate / drop overlapping edits (e.g. if zero-width edits collide).
+	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
+	clean := edits[:0]
+	for _, ed := range edits {
+		if len(clean) > 0 && (clean[len(clean)-1].End > ed.Start || clean[len(clean)-1].Start == ed.Start) {
+			continue
+		}
+		clean = append(clean, ed)
+	}
+	if a.apply(clean) {
+		a.ensureEditorFindSync()
+		a.notify(fmt.Sprintf("Replaced %d occurrence(s)", len(clean)))
+	}
+}
+
+func (a *App) editorFindActivePreview(f *editorFindState) (string, bool) {
+	if f == nil || !f.ReplaceMode || f.Query == "" || f.RegexErr != "" || f.Current < 0 || f.Current >= len(f.Matches) || f.Doc == nil || f.Doc.Buffer == nil {
+		return "", false
+	}
+	b := f.Doc.Buffer
+	if f.Version != b.Version {
+		return "", false
+	}
+	if f.PreviewValid &&
+		f.PreviewVersion == b.Version &&
+		f.PreviewCurrent == f.Current &&
+		f.PreviewQuery == f.Query &&
+		f.PreviewReplace == f.Replace &&
+		f.PreviewRegex == f.Regex {
+		return f.PreviewText, true
+	}
+	m := f.Matches[f.Current]
+	expanded := expandMatchReplacement(b.String(), b, m, f.Compiled, f.Replace, f.Regex)
+	f.PreviewVersion = b.Version
+	f.PreviewCurrent = f.Current
+	f.PreviewQuery = f.Query
+	f.PreviewReplace = f.Replace
+	f.PreviewRegex = f.Regex
+	f.PreviewText = expanded
+	f.PreviewValid = true
+	return expanded, true
+}
+
+func formatInlineReplacePreview(expanded string) string {
+	if expanded == "" {
+		return " → ∅"
+	}
+	sanitized := strings.NewReplacer("\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\t", "⇥").Replace(expanded)
+	return " → " + fitLabel(sanitized, maxReplacePreviewWidth)
+}
+
+// editorFindReplacePreviewForRow returns an InlineVirtualReplacePreview item for
+// the active match when Replace mode is expanded and the active match ends on row.
+func (a *App) editorFindReplacePreviewForRow(d *editor.Document, row int) (editor.InlineVirtual, bool) {
+	f := a.editorFind
+	if f == nil || f.Doc != d || !f.ReplaceMode || f.Current < 0 || f.Current >= len(f.Matches) || d == nil || d.Buffer == nil {
+		return editor.InlineVirtual{}, false
+	}
+	if f.Version != d.Buffer.Version || f.RegexErr != "" {
+		return editor.InlineVirtual{}, false
+	}
+	m := f.Matches[f.Current]
+	b := d.Buffer
+	endRow, endCol := b.Position(m.End)
+	if endRow != row {
+		return editor.InlineVirtual{}, false
+	}
+	expanded, ok := a.editorFindActivePreview(f)
+	if !ok {
+		return editor.InlineVirtual{}, false
+	}
+	return editor.InlineVirtual{
+		ByteOffset: endCol,
+		Text:       formatInlineReplacePreview(expanded),
+		Kind:       editor.InlineVirtualReplacePreview,
+	}, true
+}
+
+// editorFindForDoc returns the active editorFindState when its match slice matches d's current buffer.
+func (a *App) editorFindForDoc(d *editor.Document) *editorFindState {
+	f := a.editorFind
+	if f == nil || d == nil || d.Buffer == nil || f.Doc != d || f.Buffer != d.Buffer || f.Version != d.Buffer.Version {
+		return nil
+	}
+	return f
+}
+
+func editorFindMatchAt(f *editorFindState, pos, end int, cursor *int) (matched, active bool) {
+	if f == nil || len(f.Matches) == 0 {
+		return false, false
+	}
+	i := *cursor
+	for i < len(f.Matches) && f.Matches[i].End <= pos && !(f.Matches[i].Start == f.Matches[i].End && f.Matches[i].Start == pos) {
+		i++
+	}
+	*cursor = i
+	if i >= len(f.Matches) {
+		return false, false
+	}
+	m := f.Matches[i]
+	if m.Start == m.End {
+		if m.Start == pos {
+			return true, i == f.Current
+		}
+		return false, false
+	}
+	if m.Start < end && m.End > pos {
+		return true, i == f.Current
+	}
+	return false, false
+}
+
+func editorFindScopeAt(scopes []text.Mark, pos int, cursor *int) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+	i := *cursor
+	for i < len(scopes) && scopes[i].End <= pos {
+		i++
+	}
+	*cursor = i
+	return i < len(scopes) && pos >= scopes[i].Start && pos < scopes[i].End
+}
+
+func (a *App) toggleEditorFindScope() {
+	f := a.editorFind
+	if f == nil || f.Doc == nil || f.Doc.Buffer == nil {
+		return
+	}
+	if f.InSelection {
+		f.InSelection = false
+		a.clearEditorFindScopes(f.Doc.Buffer)
+		a.refreshEditorFind(true, true)
+		return
+	}
+	v := a.view()
+	if v == nil || v.Doc != f.Doc || !a.captureEditorFindScopes(v) {
+		a.notify("Select text first to search in selection")
+		return
+	}
+	f.InSelection = true
+	a.refreshEditorFind(true, true)
+}
+
+func (a *App) insertEditorFind(s string) {
+	f := a.editorFind
+	if f == nil || f.FocusedField == findFieldNone {
+		return
+	}
+	if f.FocusedField == findFieldQuery {
+		s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", " ")
+		if s == "" {
+			return
+		}
+		f.QueryCursor = max(0, min(f.QueryCursor, len(f.Query)))
+		f.Query = f.Query[:f.QueryCursor] + s + f.Query[f.QueryCursor:]
+		f.QueryCursor += len(s)
+		a.refreshEditorFind(true, true)
+		return
+	}
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", `\n`)
+	if s == "" {
+		return
+	}
+	f.ReplaceCursor = max(0, min(f.ReplaceCursor, len(f.Replace)))
+	f.Replace = f.Replace[:f.ReplaceCursor] + s + f.Replace[f.ReplaceCursor:]
+	f.ReplaceCursor += len(s)
+	f.PreviewValid = false
+	a.findReplace = f.Replace
+}
+
+func (a *App) editorFindKey(e *tcell.EventKey, name string) bool {
+	f := a.editorFind
+	if f == nil || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.comparing() {
+		return false
+	}
+	if a.focus != "editor" || f.FocusedField == findFieldNone {
+		return false
+	}
+
+	switch name {
+	case "escape":
+		a.closeEditorFind()
+		return true
+	case "ctrl+f":
+		f.FocusedField = findFieldQuery
+		return true
+	case "ctrl+h":
+		if !f.ReplaceMode {
+			f.ReplaceMode = true
+			f.FocusedField = findFieldReplace
+		} else if f.FocusedField == findFieldQuery {
+			f.FocusedField = findFieldReplace
+		} else {
+			f.ReplaceMode = false
+			f.FocusedField = findFieldQuery
+		}
+		f.PreviewValid = false
+		return true
+	case "tab":
+		if !f.ReplaceMode {
+			f.ReplaceMode = true
+			f.FocusedField = findFieldReplace
+		} else if f.FocusedField == findFieldQuery {
+			f.FocusedField = findFieldReplace
+		} else {
+			f.FocusedField = findFieldQuery
+		}
+		return true
+	case "shift+tab":
+		if f.ReplaceMode && f.FocusedField == findFieldReplace {
+			f.FocusedField = findFieldQuery
+		} else if f.ReplaceMode {
+			f.FocusedField = findFieldReplace
+		}
+		return true
+	case "alt+c":
+		f.CaseSensitive = !f.CaseSensitive
+		a.refreshEditorFind(true, true)
+		return true
+	case "alt+w":
+		f.WholeWord = !f.WholeWord
+		a.refreshEditorFind(true, true)
+		return true
+	case "alt+r":
+		f.Regex = !f.Regex
+		a.refreshEditorFind(true, true)
+		return true
+	case "alt+l":
+		a.toggleEditorFindScope()
+		return true
+	case "alt+enter":
+		a.selectAllEditorFindMatches()
+		return true
+	case "alt+a", "ctrl+alt+enter":
+		if f.ReplaceMode {
+			a.replaceAllEditorFind()
+			return true
+		}
+		return true
+	case "f3":
+		a.stepEditorFind(false)
+		return true
+	case "shift+f3":
+		a.stepEditorFind(true)
+		return true
+	case "enter":
+		if f.FocusedField == findFieldReplace {
+			a.replaceCurrentEditorFind()
+		} else {
+			a.stepEditorFind(false)
+		}
+		return true
+	case "shift+enter":
+		a.stepEditorFind(true)
+		return true
+	case "down":
+		if f.FocusedField == findFieldQuery && f.ReplaceMode {
+			f.FocusedField = findFieldReplace
+		} else {
+			a.stepEditorFind(false)
+		}
+		return true
+	case "up":
+		if f.FocusedField == findFieldReplace {
+			f.FocusedField = findFieldQuery
+		} else {
+			a.stepEditorFind(true)
+		}
+		return true
+	case "ctrl+v":
+		a.readClipboard()
+		return true
+	case "ctrl+u":
+		if f.FocusedField == findFieldQuery {
+			f.Query, f.QueryCursor, f.QueryOffset = "", 0, 0
+			if v := a.view(); v != nil && len(v.Selections) > 0 {
+				lo, _ := v.Selections[0].Range()
+				f.TypingAnchor = lo
+				f.HasTypingAnchor = true
+			}
+			a.refreshEditorFind(false, true)
+		} else {
+			f.Replace, f.ReplaceCursor, f.ReplaceOffset = "", 0, 0
+			f.PreviewValid = false
+			a.findReplace = ""
+		}
+		return true
+	case "backspace", "backspace2":
+		if f.FocusedField == findFieldQuery {
+			if f.QueryCursor > 0 {
+				prev := text.Prev(f.Query, f.QueryCursor)
+				f.Query = f.Query[:prev] + f.Query[f.QueryCursor:]
+				f.QueryCursor = prev
+				a.refreshEditorFind(true, true)
+			}
+		} else if f.ReplaceCursor > 0 {
+			prev := text.Prev(f.Replace, f.ReplaceCursor)
+			f.Replace = f.Replace[:prev] + f.Replace[f.ReplaceCursor:]
+			f.ReplaceCursor = prev
+			f.PreviewValid = false
+			a.findReplace = f.Replace
+		}
+		return true
+	case "delete":
+		if f.FocusedField == findFieldQuery {
+			if f.QueryCursor < len(f.Query) {
+				next := text.Next(f.Query, f.QueryCursor)
+				f.Query = f.Query[:f.QueryCursor] + f.Query[next:]
+				a.refreshEditorFind(true, true)
+			}
+		} else if f.ReplaceCursor < len(f.Replace) {
+			next := text.Next(f.Replace, f.ReplaceCursor)
+			f.Replace = f.Replace[:f.ReplaceCursor] + f.Replace[next:]
+			f.PreviewValid = false
+			a.findReplace = f.Replace
+		}
+		return true
+	case "left":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = text.Prev(f.Query, f.QueryCursor)
+		} else {
+			f.ReplaceCursor = text.Prev(f.Replace, f.ReplaceCursor)
+		}
+		return true
+	case "right":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = text.Next(f.Query, f.QueryCursor)
+		} else {
+			f.ReplaceCursor = text.Next(f.Replace, f.ReplaceCursor)
+		}
+		return true
+	case "home", "ctrl+a":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = 0
+		} else {
+			f.ReplaceCursor = 0
+		}
+		return true
+	case "end", "ctrl+e":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = len(f.Query)
+		} else {
+			f.ReplaceCursor = len(f.Replace)
+		}
+		return true
+	}
+
+	// Let global workbench navigation keys pass through to App.key cleanly.
+	if name == "f1" || name == "f4" || name == "f6" {
+		return false
+	}
+	if id := a.bindings[name]; id == "app.quit" || id == "file.save" || id == "file.open" || id == "file.quickOpen" ||
+		id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "search.workspace" {
+		return false
+	}
+	if e.Key() == tcell.KeyRune && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 && e.Str() != "" {
+		a.insertEditorFind(e.Str())
+		return true
+	}
+	return true
+}
+
+func (a *App) editorFindMouse(x, y int, fresh bool, wheel int) bool {
+	f := a.editorFind
+	if f == nil || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.comparing() {
+		return false
+	}
+	if !f.Rect.contains(x, y) {
+		if fresh && f.FocusedField != findFieldNone {
+			// Clicking outside the floating bar returns focus cleanly to the clicked target
+			// without closing the find bar (non-blocking).
+			f.FocusedField = findFieldNone
+		}
+		return false
+	}
+	if wheel != 0 {
+		a.stepEditorFind(wheel < 0)
+		return true
+	}
+	if !fresh {
+		switch {
+		case f.ToggleRepRect.contains(x, y):
+			a.hoverHint = "Toggle Replace (Ctrl+H)"
+		case f.CaseRect.contains(x, y):
+			a.hoverHint = "Match Case (Alt+C)"
+		case f.WordRect.contains(x, y):
+			a.hoverHint = "Match Whole Word (Alt+W)"
+		case f.RegexRect.contains(x, y):
+			a.hoverHint = "Use Regular Expression (Alt+R)"
+		case f.ScopeRect.contains(x, y):
+			a.hoverHint = "Find in Selection (Alt+L)"
+		case f.PrevRect.contains(x, y):
+			a.hoverHint = "Previous Match (Shift+Enter / Shift+F3)"
+		case f.NextRect.contains(x, y):
+			a.hoverHint = "Next Match (Enter / F3)"
+		case f.RepOneRect.contains(x, y):
+			a.hoverHint = "Replace Current Match (Enter in Replace)"
+		case f.RepAllRect.contains(x, y):
+			a.hoverHint = "Replace All Matches (Alt+A)"
+		case f.CloseRect.contains(x, y):
+			a.hoverHint = "Close Find (Esc)"
+		}
+		return true
+	}
+
+	a.focus = "editor"
+	switch {
+	case f.CloseRect.contains(x, y):
+		a.closeEditorFind()
+	case f.ToggleRepRect.contains(x, y):
+		f.ReplaceMode = !f.ReplaceMode
+		if f.ReplaceMode {
+			f.FocusedField = findFieldReplace
+		} else {
+			f.FocusedField = findFieldQuery
+		}
+		f.PreviewValid = false
+	case f.CaseRect.contains(x, y):
+		f.CaseSensitive = !f.CaseSensitive
+		a.refreshEditorFind(true, true)
+	case f.WordRect.contains(x, y):
+		f.WholeWord = !f.WholeWord
+		a.refreshEditorFind(true, true)
+	case f.RegexRect.contains(x, y):
+		f.Regex = !f.Regex
+		a.refreshEditorFind(true, true)
+	case f.ScopeRect.contains(x, y):
+		a.toggleEditorFindScope()
+	case f.PrevRect.contains(x, y):
+		a.stepEditorFind(true)
+	case f.NextRect.contains(x, y):
+		a.stepEditorFind(false)
+	case f.RepOneRect.contains(x, y):
+		a.replaceCurrentEditorFind()
+	case f.RepAllRect.contains(x, y):
+		a.replaceAllEditorFind()
+	case f.QueryRect.contains(x, y):
+		f.FocusedField = findFieldQuery
+		f.QueryCursor = text.Offset(f.Query, f.QueryOffset+max(0, x-f.QueryRect.X), 4)
+	case f.ReplaceRect.contains(x, y):
+		f.FocusedField = findFieldReplace
+		f.ReplaceCursor = text.Offset(f.Replace, f.ReplaceOffset+max(0, x-f.ReplaceRect.X), 4)
+	default:
+		if f.FocusedField == findFieldNone {
+			f.FocusedField = findFieldQuery
+		}
+	}
+	return true
+}
+
+func (a *App) editorFindActiveMatchScreenPos(p *pane, v *editor.View, f *editorFindState) (matchX, matchEndX, matchY int, ok bool) {
+	if p == nil || v == nil || f == nil || f.Current < 0 || f.Current >= len(f.Matches) || v.Doc != f.Doc {
+		return 0, 0, 0, false
+	}
+	b := v.Doc.Buffer
+	m := f.Matches[f.Current]
+	row, colByte := b.Position(m.Start)
+	endRow, endColByte := b.Position(m.End)
+	r := p.BodyRect
+	gutter := a.gutter(v)
+	tabSize := a.docTabSize(v.Doc)
+	left := v.Left
+	if a.cfg.WordWrap == "on" {
+		left = 0
+	}
+	line := b.Line(row)
+	for dy, dr := range p.EditorRows {
+		if dr.Kind != editor.DisplayRowBuffer || dr.LogicalRow != row {
+			continue
+		}
+		hasNextCont := dy+1 < len(p.EditorRows) && p.EditorRows[dy+1].Kind == editor.DisplayRowBuffer && p.EditorRows[dy+1].LogicalRow == row && p.EditorRows[dy+1].Continuation
+		if colByte >= dr.StartByte && (colByte < dr.EndByte || (!hasNextCont && colByte <= dr.EndByte)) {
+			startCol := editor.VisualColForOffset(line, dr, colByte, tabSize)
+			eByte := dr.EndByte
+			if endRow == row && endColByte < eByte {
+				eByte = endColByte
+			}
+			endCol := editor.VisualColForOffset(line, dr, eByte, tabSize)
+			if endCol <= startCol {
+				endCol = startCol + 1
+			}
+			return r.X + gutter + startCol - left, r.X + gutter + endCol - left, r.Y + dy, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func (a *App) drawEditorFind() {
+	f := a.syncEditorFindToActiveDoc()
+	if f == nil || a.modal != nil || a.comparing() {
+		return
+	}
+	p := a.findPane(f.PaneID)
+	if p == nil || p.Kind != paneEditor || p.Hidden || p.Collapsed || p.BodyRect.W <= 0 || p.BodyRect.H <= 0 {
+		p = a.activeEditorPane()
+		if p != nil {
+			f.PaneID = p.ID
+		}
+	}
+	if p == nil || p.BodyRect.W < 20 || p.BodyRect.H < 3 {
+		f.Rect = rect{}
+		return
+	}
+	v := p.activeView()
+	r := p.BodyRect
+	sbW := a.editorScrollbarWidthForPane(p)
+	availW := r.W - sbW
+	if availW < 20 {
+		f.Rect = rect{}
+		return
+	}
+
+	narrow := availW < 46
+	boxW := min(64, availW-2)
+	if narrow {
+		boxW = min(42, availW-1)
+	}
+	boxH := 3
+	if narrow {
+		boxH = 4
+	}
+	if f.ReplaceMode {
+		boxH++
+	}
+	if boxH > r.H {
+		boxH = r.H
+	}
+	if boxH < 3 {
+		f.Rect = rect{}
+		return
+	}
+
+	x := r.X + availW - boxW - 1
+	if x < r.X {
+		x = r.X
+	}
+	y := r.Y
+
+	// Dynamic avoidance: shift below the active match when the box would cover it.
+	if matchX, matchEndX, matchY, ok := a.editorFindActiveMatchScreenPos(p, v, f); ok {
+		horzOverlap := matchEndX >= x && matchX < x+boxW
+		// Also avoid covering a match anywhere on the same top rows when narrow or overlapping.
+		if matchY >= y && matchY < y+boxH && (horzOverlap || matchY == r.Y) {
+			if matchY+1+boxH <= r.Y+r.H {
+				y = matchY + 1
+			}
+		}
+	}
+
+	f.Rect = rect{x, y, boxW, boxH}
+	f.ToggleRepRect = rect{}
+	f.QueryRect = rect{}
+	f.ReplaceRect = rect{}
+	f.CaseRect = rect{}
+	f.WordRect = rect{}
+	f.RegexRect = rect{}
+	f.ScopeRect = rect{}
+	f.PrevRect = rect{}
+	f.NextRect = rect{}
+	f.RepOneRect = rect{}
+	f.RepAllRect = rect{}
+	f.CloseRect = rect{}
+
+	w, h := a.screen.Size()
+	if !a.usesTerminalPalette() && x+1+boxW <= w && y+1+boxH <= h-1 {
+		a.fill(rect{x + 1, y + 1, boxW, boxH}, a.base.Background(a.colors.shadow))
+	}
+	a.fill(f.Rect, a.chrome)
+	borderStyle := a.chrome.Foreground(a.colors.border)
+	if f.FocusedField != findFieldNone && a.focus == "editor" {
+		borderStyle = a.chrome.Foreground(a.accent.GetForeground())
+	}
+	a.put(x, y, boxW, "╭"+strings.Repeat("─", max(0, boxW-2))+"╮", borderStyle)
+	a.put(x, y+boxH-1, boxW, "╰"+strings.Repeat("─", max(0, boxW-2))+"╯", borderStyle)
+	for rowY := y + 1; rowY < y+boxH-1; rowY++ {
+		a.put(x, rowY, 1, "│", borderStyle)
+		a.put(x+boxW-1, rowY, 1, "│", borderStyle)
+	}
+
+	// Title bar with live counter / status.
+	modeLabel := "Find"
+	if f.ReplaceMode {
+		modeLabel = "Replace"
+	}
+	status := ""
+	statusStyle := a.chrome.Foreground(a.accent.GetForeground())
+	switch {
+	case f.RegexErr != "":
+		status = "invalid regex"
+		statusStyle = a.chrome.Foreground(a.colors.danger).Bold(true)
+	case f.Searching:
+		status = "searching…"
+		statusStyle = a.chrome.Foreground(a.colors.muted)
+	case f.Query == "":
+		status = ""
+	case len(f.Matches) == 0:
+		status = "0/0"
+		statusStyle = a.chrome.Foreground(a.colors.danger).Bold(true)
+	default:
+		total := fmt.Sprintf("%d", len(f.Matches))
+		if f.Truncated {
+			total += "+"
+		}
+		cur := max(0, f.Current) + 1
+		status = fmt.Sprintf("%d/%s", cur, total)
+	}
+	if f.InSelection {
+		if status != "" {
+			status += " · sel"
+		} else {
+			status = "in sel"
+		}
+	}
+	title := " " + modeLabel + " "
+	if status != "" {
+		title = " " + modeLabel + " · " + status + " "
+	}
+	tw := text.Width(title, 4)
+	if tw < boxW-4 {
+		a.put(x+2, y, tw, title, statusStyle)
+	} else {
+		fitted := fitLabel(title, max(1, boxW-4))
+		a.put(x+2, y, max(1, boxW-4), fitted, statusStyle)
+	}
+
+	// Helper to render compact pill toggles.
+	ascii := a.effectiveActivityIcons() == "ascii"
+	chevClosed, chevOpen := "▸", "▾"
+	prevGlyph, nextGlyph, closeGlyph, scopeGlyph := "↑", "↓", "×", "≡"
+	if ascii {
+		chevClosed, chevOpen = ">", "v"
+		prevGlyph, nextGlyph, closeGlyph, scopeGlyph = "^", "v", "x", "S"
+	}
+
+	pillStyle := func(active bool) tcell.Style {
+		if active {
+			if a.usesTerminalPalette() {
+				return a.chrome.Foreground(a.accent.GetForeground()).Bold(true).Reverse(true)
+			}
+			return a.selected.Foreground(a.accent.GetForeground()).Bold(true)
+		}
+		return a.chrome.Foreground(a.colors.muted)
+	}
+
+	chev := chevClosed
+	if f.ReplaceMode {
+		chev = chevOpen
+	}
+	f.ToggleRepRect = rect{x + 1, y + 1, 3, 1}
+	a.put(f.ToggleRepRect.X, f.ToggleRepRect.Y, 3, " "+chev+" ", a.chrome.Foreground(a.colors.muted))
+
+	drawControlRow := func(rowY, startX, endX int) int {
+		// Place controls right-to-left: [×] [↓] [↑] [≡] [.*] [W] [Aa]
+		rx := endX
+		place := func(label string, st tcell.Style) rect {
+			w := text.Width(label, 4)
+			if rx-w < startX {
+				return rect{}
+			}
+			rx -= w
+			rr := rect{rx, rowY, w, 1}
+			a.put(rr.X, rr.Y, rr.W, label, st)
+			return rr
+		}
+		f.CloseRect = place(" "+closeGlyph+" ", a.chrome.Foreground(a.colors.muted))
+		f.NextRect = place(" "+nextGlyph+" ", a.chrome)
+		f.PrevRect = place(" "+prevGlyph+" ", a.chrome)
+		f.ScopeRect = place(" "+scopeGlyph+" ", pillStyle(f.InSelection))
+		f.RegexRect = place(" .* ", pillStyle(f.Regex))
+		f.WordRect = place(" W ", pillStyle(f.WholeWord))
+		f.CaseRect = place(" Aa ", pillStyle(f.CaseSensitive))
+		return rx
+	}
+
+	queryFocused := f.FocusedField == findFieldQuery && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil && a.pluginPopover == nil
+	replaceFocused := f.FocusedField == findFieldReplace && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil && a.pluginPopover == nil
+
+	var queryRight int
+	if !narrow {
+		ctrlLeft := drawControlRow(y+1, x+14, x+boxW-1)
+		queryRight = ctrlLeft - 1
+	} else {
+		queryRight = x + boxW - 2
+		drawControlRow(y+2, x+1, x+boxW-1)
+	}
+
+	queryW := max(1, queryRight-(x+4))
+	f.QueryRect = rect{x + 4, y + 1, queryW, 1}
+	f.QueryCursor = max(0, min(f.QueryCursor, len(f.Query)))
+	qCol := text.Column(f.Query, f.QueryCursor, 4)
+	if qCol < f.QueryOffset {
+		f.QueryOffset = qCol
+	}
+	if qCol >= f.QueryOffset+queryW {
+		f.QueryOffset = qCol - queryW + 1
+	}
+	qStyle := a.inputStyle(queryFocused)
+	if f.RegexErr != "" {
+		qStyle = qStyle.Underline(tcell.UnderlineStyleCurly, a.colors.danger)
+	}
+	a.fill(f.QueryRect, qStyle)
+	if f.Query == "" {
+		a.put(f.QueryRect.X, f.QueryRect.Y, queryW, fitLabel("Find…", queryW), qStyle.Foreground(a.colors.muted))
+	} else {
+		start := text.Offset(f.Query, f.QueryOffset, 4)
+		a.put(f.QueryRect.X, f.QueryRect.Y, queryW, f.Query[start:], qStyle)
+	}
+
+	if f.ReplaceMode && boxH >= 4 {
+		repY := y + 2
+		if narrow {
+			repY = y + 3
+		}
+		if repY < y+boxH-1 {
+			rx := x + boxW - 1
+			placeRep := func(label string) rect {
+				w := text.Width(label, 4)
+				if rx-w < x+10 {
+					return rect{}
+				}
+				rx -= w
+				rr := rect{rx, repY, w, 1}
+				st := a.chrome.Background(a.colors.raised)
+				if a.usesTerminalPalette() {
+					st = a.chrome
+				}
+				a.put(rr.X, rr.Y, rr.W, label, st)
+				rx--
+				return rr
+			}
+			f.RepAllRect = placeRep(" All ")
+			f.RepOneRect = placeRep(" Rep ")
+			repW := max(1, rx-(x+4))
+			f.ReplaceRect = rect{x + 4, repY, repW, 1}
+			f.ReplaceCursor = max(0, min(f.ReplaceCursor, len(f.Replace)))
+			rCol := text.Column(f.Replace, f.ReplaceCursor, 4)
+			if rCol < f.ReplaceOffset {
+				f.ReplaceOffset = rCol
+			}
+			if rCol >= f.ReplaceOffset+repW {
+				f.ReplaceOffset = rCol - repW + 1
+			}
+			rStyle := a.inputStyle(replaceFocused)
+			a.fill(f.ReplaceRect, rStyle)
+			if f.Replace == "" {
+				placeholder := "Replace…"
+				if f.Regex {
+					placeholder = "Replace ($1, \\n)…"
+				}
+				a.put(f.ReplaceRect.X, f.ReplaceRect.Y, repW, fitLabel(placeholder, repW), rStyle.Foreground(a.colors.muted))
+			} else {
+				start := text.Offset(f.Replace, f.ReplaceOffset, 4)
+				a.put(f.ReplaceRect.X, f.ReplaceRect.Y, repW, f.Replace[start:], rStyle)
+			}
+		}
+	}
+
+	// Bottom border: show live replace preview or concise keyboard hint.
+	footer := ""
+	footerStyle := a.chrome.Foreground(a.colors.muted)
+	if f.RegexErr != "" {
+		footer = " " + f.RegexErr + " "
+		footerStyle = a.chrome.Foreground(a.colors.danger)
+	} else if f.ReplaceMode {
+		if expanded, ok := a.editorFindActivePreview(f); ok {
+			footer = " Preview:" + formatInlineReplacePreview(expanded) + " "
+			footerStyle = a.chrome.Foreground(a.colors.success)
+		} else if boxW >= 34 {
+			footer = " Enter replace · Alt+A all "
+		}
+	} else if boxW >= 42 {
+		footer = " Alt+Enter multi-cursor · Ctrl+H replace "
+	}
+	if footer != "" && boxW >= 14 {
+		fitted := fitLabel(footer, boxW-4)
+		fw := text.Width(fitted, 4)
+		a.put(x+2, y+boxH-1, fw, fitted, footerStyle)
+	}
+
+	if queryFocused {
+		a.setCursorStyle(tcell.CursorStyleSteadyBar)
+		a.screen.ShowCursor(f.QueryRect.X+max(0, min(queryW-1, qCol-f.QueryOffset)), f.QueryRect.Y)
+	} else if replaceFocused && f.ReplaceRect.W > 0 {
+		a.setCursorStyle(tcell.CursorStyleSteadyBar)
+		a.screen.ShowCursor(f.ReplaceRect.X+max(0, min(f.ReplaceRect.W-1, text.Column(f.Replace, f.ReplaceCursor, 4)-f.ReplaceOffset)), f.ReplaceRect.Y)
+	}
 }

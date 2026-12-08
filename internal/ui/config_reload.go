@@ -107,6 +107,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
 	otherChanged := prev.AutoPairs != next.AutoPairs ||
 		prev.RestoreSession != next.RestoreSession ||
+		prev.OverviewRulerEnabled() != next.OverviewRulerEnabled() ||
+		prev.StickyScrollEnabled() != next.StickyScrollEnabled() ||
+		prev.EffectiveStickyScrollMaxLines() != next.EffectiveStickyScrollMaxLines() ||
 		prev.AutoTriggerCompletion() != next.AutoTriggerCompletion() ||
 		prev.LocalCompletionFallback() != next.LocalCompletionFallback() ||
 		prev.InlineCompletionEnabled() != next.InlineCompletionEnabled() ||

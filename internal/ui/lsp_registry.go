@@ -248,6 +248,7 @@ func (a *App) stopLanguageServer(key string) {
 	delete(a.serverErrors, key)
 	delete(a.clientConfigs, key)
 	delete(a.clientStderrs, key)
+	a.clearLSPProgressForServer(key)
 	if cancel := a.startCancels[key]; cancel != nil {
 		delete(a.startCancels, key)
 		cancel()
@@ -264,6 +265,7 @@ func (a *App) stopLanguageServer(key string) {
 			if openedClient == c {
 				delete(a.opened, doc)
 				delete(a.diagnostics, lsp.URI(doc.Path))
+				a.onDocHighlightDocumentClosed(doc)
 				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 					a.dismissCompletion()
 				}

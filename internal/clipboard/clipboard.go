@@ -158,6 +158,14 @@ func (c *Clipboard) SetInternal(s string) {
 	c.mu.Unlock()
 }
 
+// Cached returns the last known in-process clipboard text without invoking any
+// external helper.
+func (c *Clipboard) Cached() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Text
+}
+
 func commands() (read, write []string) {
 	if runtime.GOOS == "darwin" {
 		return []string{"pbpaste"}, []string{"pbcopy"}

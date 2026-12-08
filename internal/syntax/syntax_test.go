@@ -270,3 +270,95 @@ func BenchmarkTreeSitter120KBGoIncremental(b *testing.B) {
 		doc.Update(edits2, []byte(buf.String()))
 	}
 }
+
+func TestStickyScopesAtRowAcrossLanguages(t *testing.T) {
+	// Go: struct, method, and nested func literal stick; if/for do NOT stick.
+	goSrc := `package main
+
+type Service struct {
+	name string
+}
+
+func (s *Service) Run(items []int) {
+	for _, x := range items {
+		if x > 0 {
+			cb := func() {
+				println(x)
+			}
+			cb()
+		}
+	}
+}
+`
+	doc := Open("svc.go", []byte(goSrc))
+	if doc == nil {
+		t.Fatal("failed to parse Go file")
+	}
+	defer doc.Close()
+
+	// Inside `if x > 0` (row 9 = `cb := func() {` or row 10 = `println(x)`):
+	// row 8 is `if x > 0 {` -> only method Run should be enclosing (NOT for/if).
+	scopes := doc.StickyScopesAtRow(8)
+	if len(scopes) != 1 || scopes[0].StartLine != 6 || scopes[0].Kind != "method" {
+		t.Fatalf("Go row 8 scopes = %+v, want only method at line 6", scopes)
+	}
+	// row 10 is `println(x)` inside func_literal (line 9) inside Run (line 6).
+	scopes = doc.StickyScopesAtRow(10)
+	if len(scopes) != 2 || scopes[0].StartLine != 6 || scopes[1].StartLine != 9 {
+		t.Fatalf("Go row 10 scopes = %+v, want [line 6, line 9]", scopes)
+	}
+
+	// Python: class -> def nesting, excluding if block.
+	pySrc := `class Worker:
+    def run(self):
+        if True:
+            x = 1
+            return x
+`
+	pyDoc := Open("worker.py", []byte(pySrc))
+	if pyDoc == nil {
+		t.Fatal("failed to parse Python file")
+	}
+	defer pyDoc.Close()
+	pyScopes := pyDoc.StickyScopesAtRow(3)
+	if len(pyScopes) != 2 || pyScopes[0].StartLine != 0 || pyScopes[1].StartLine != 1 {
+		t.Fatalf("Python row 3 scopes = %+v, want [class@0, def@1]", pyScopes)
+	}
+
+	// TypeScript: class -> method nesting.
+	tsSrc := `export class Controller {
+  handle(req: string) {
+    if (req) {
+      return req.trim();
+    }
+  }
+}
+`
+	tsDoc := Open("ctrl.ts", []byte(tsSrc))
+	if tsDoc == nil {
+		t.Fatal("failed to parse TS file")
+	}
+	defer tsDoc.Close()
+	tsScopes := tsDoc.StickyScopesAtRow(3)
+	if len(tsScopes) != 2 || tsScopes[0].StartLine != 0 || tsScopes[1].StartLine != 1 {
+		t.Fatalf("TS row 3 scopes = %+v, want [class@0, method@1]", tsScopes)
+	}
+
+	// Rust: impl -> fn nesting.
+	rsSrc := `impl Engine {
+    fn step(&mut self) {
+        let a = 1;
+        let b = a + 1;
+    }
+}
+`
+	rsDoc := Open("engine.rs", []byte(rsSrc))
+	if rsDoc == nil {
+		t.Fatal("failed to parse Rust file")
+	}
+	defer rsDoc.Close()
+	rsScopes := rsDoc.StickyScopesAtRow(3)
+	if len(rsScopes) != 2 || rsScopes[0].StartLine != 0 || rsScopes[1].StartLine != 1 {
+		t.Fatalf("Rust row 3 scopes = %+v, want [impl@0, fn@1]", rsScopes)
+	}
+}

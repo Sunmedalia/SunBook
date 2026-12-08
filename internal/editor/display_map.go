@@ -307,6 +307,7 @@ type InlineVirtualKind uint8
 const (
 	InlineVirtualInlayHint InlineVirtualKind = iota
 	InlineVirtualGhost
+	InlineVirtualReplacePreview
 )
 
 // InlineVirtual represents virtual text injected inline at ByteOffset (relative to
@@ -551,7 +552,7 @@ func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int
 
 		hintTotal := 0
 		for j := groupStart; j < i; j++ {
-			if inlays[j].Kind == InlineVirtualInlayHint {
+			if inlays[j].Kind == InlineVirtualInlayHint || inlays[j].Kind == InlineVirtualReplacePreview {
 				hintTotal += inlays[j].DisplayWidth(tabSize)
 			}
 		}
@@ -579,7 +580,7 @@ func clampInlaysForWidth(line string, inlays []InlineVirtual, width, tabSize int
 		rem := budget
 		for j := groupStart; j < i; j++ {
 			iv := inlays[j]
-			if iv.Kind != InlineVirtualInlayHint {
+			if iv.Kind != InlineVirtualInlayHint && iv.Kind != InlineVirtualReplacePreview {
 				out = append(out, iv)
 				continue
 			}

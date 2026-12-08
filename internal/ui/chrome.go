@@ -539,6 +539,12 @@ func (a *App) drawStatus(width, y int) {
 		badgeX += badgeW + 2
 	}
 	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
+	if prog := a.lspProgressLabel(); prog != "" && statusRightX-badgeX >= 10 {
+		progAvail := statusRightX - badgeX - 2
+		progShown := fitLabel(prog, progAvail)
+		a.put(badgeX, y, progAvail, progShown, style.Foreground(a.colors.info))
+		badgeX += text.Width(progShown, 4) + 2
+	}
 	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
 		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}

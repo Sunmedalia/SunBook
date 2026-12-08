@@ -135,6 +135,21 @@ func SaveInlayHints(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"inlayHints": enabled})
 }
 
+func SaveOverviewRuler(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"overviewRuler": enabled})
+}
+
+func SaveStickyScroll(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"stickyScroll": enabled})
+}
+
+func SaveStickyScrollMaxLines(path string, lines int) error {
+	if lines < 1 || lines > 8 {
+		return fmt.Errorf("stickyScrollMaxLines must be between 1 and 8")
+	}
+	return saveSettings(path, map[string]any{"stickyScrollMaxLines": lines})
+}
+
 func SaveMarkdownPreviewSyncScroll(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"markdownPreviewSyncScroll": enabled})
 }

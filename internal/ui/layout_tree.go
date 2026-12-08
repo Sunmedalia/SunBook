@@ -55,6 +55,7 @@ type pane struct {
 	ViewCache    map[*editor.Document]*editor.View
 	TabScroll    int
 	EditorRows   []editor.DisplayRow
+	StickyLines  []stickyRenderedRow
 	GhostVirtual ghostVirtualSpan
 
 	// Terminal / panel pane state:

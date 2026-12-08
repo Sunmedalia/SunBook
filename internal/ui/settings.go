@@ -33,6 +33,14 @@ func (a *App) settings() {
 	if !a.inlayHintsEnabled() {
 		inlayLabel = "Off"
 	}
+	overviewLabel := "On"
+	if !a.cfg.OverviewRulerEnabled() {
+		overviewLabel = "Off"
+	}
+	stickyLabel := "On"
+	if !a.cfg.StickyScrollEnabled() {
+		stickyLabel = "Off"
+	}
 	mdSyncLabel := "On"
 	if !a.markdownPreviewSyncScrollEnabled() {
 		mdSyncLabel = "Off"
@@ -51,6 +59,8 @@ func (a *App) settings() {
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
+			{Label: "Scrollbar Overview Ruler", Detail: overviewLabel, Action: a.toggleOverviewRuler},
+			{Label: "Sticky Scroll", Detail: stickyLabel, Action: a.toggleStickyScroll},
 			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
 			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
 		}})

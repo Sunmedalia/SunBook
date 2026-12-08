@@ -163,6 +163,9 @@ type Config struct {
 	InlineCompletionExclude    []string                             `json:"inlineCompletionExclude,omitempty"`
 	InlineCompletionPlugin     string                               `json:"inlineCompletionPlugin,omitempty"`
 	InlayHints                 *bool                                `json:"inlayHints,omitempty"`
+	OverviewRuler              *bool                                `json:"overviewRuler,omitempty"`
+	StickyScroll               *bool                                `json:"stickyScroll,omitempty"`
+	StickyScrollMaxLines       int                                  `json:"stickyScrollMaxLines,omitempty"`
 	MarkdownPreviewSyncScroll  *bool                                `json:"markdownPreviewSyncScroll,omitempty"`
 	TrustedFolders             []string                             `json:"trustedFolders,omitempty"`
 	TabSize                    int                                  `json:"tabSize"`
@@ -268,6 +271,9 @@ func Load(path string) (Config, error) {
 	if c.InlineCompletionDebounceMs != 0 && (c.InlineCompletionDebounceMs < 150 || c.InlineCompletionDebounceMs > 3000) {
 		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
 	}
+	if c.StickyScrollMaxLines != 0 && (c.StickyScrollMaxLines < 1 || c.StickyScrollMaxLines > 8) {
+		return c, fmt.Errorf("stickyScrollMaxLines must be between 1 and 8")
+	}
 	if c.Shell == "" {
 		c.Shell = "/bin/sh"
 	}
@@ -296,6 +302,24 @@ func (c Config) InlineCompletionEnabled() bool {
 
 func (c Config) InlayHintsEnabled() bool {
 	return c.InlayHints == nil || *c.InlayHints
+}
+
+func (c Config) OverviewRulerEnabled() bool {
+	return c.OverviewRuler == nil || *c.OverviewRuler
+}
+
+func (c Config) StickyScrollEnabled() bool {
+	return c.StickyScroll == nil || *c.StickyScroll
+}
+
+func (c Config) EffectiveStickyScrollMaxLines() int {
+	if c.StickyScrollMaxLines <= 0 {
+		return 4
+	}
+	if c.StickyScrollMaxLines > 8 {
+		return 8
+	}
+	return c.StickyScrollMaxLines
 }
 
 func (c Config) MarkdownPreviewSyncScrollEnabled() bool {
