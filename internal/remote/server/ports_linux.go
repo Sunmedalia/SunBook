@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -128,4 +130,30 @@ func mapLinuxSocketInodes(ctx context.Context, wanted map[string]struct{}) map[s
 		}
 	}
 	return res
+}
+
+func supportsOSPortOwnerVerification() bool {
+	if _, err := os.Stat("/proc/net/tcp"); err == nil {
+		return true
+	}
+	_, err := os.Stat("/proc/net/tcp6")
+	return err == nil
+}
+
+func verifyOSEstablishedPeerOwnedBySelf(_ context.Context, localAddr, remoteAddr *net.TCPAddr) error {
+	if localAddr == nil || remoteAddr == nil {
+		return fmt.Errorf("missing TCP endpoint addresses for peer ownership check: %w", os.ErrPermission)
+	}
+	var entries []establishedTCPEntry
+	if data, err := os.ReadFile("/proc/net/tcp"); err == nil {
+		entries = append(entries, parseLinuxProcNetTCPEstablished(string(data), false)...)
+	}
+	if data, err := os.ReadFile("/proc/net/tcp6"); err == nil {
+		entries = append(entries, parseLinuxProcNetTCPEstablished(string(data), true)...)
+	}
+	found, owned := verifyEstablishedPeerEntries(entries, localAddr, remoteAddr, os.Getuid())
+	if !found || !owned {
+		return fmt.Errorf("established remote peer %s is not owned by current user: %w", remoteAddr.String(), os.ErrPermission)
+	}
+	return nil
 }

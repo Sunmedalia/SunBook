@@ -18,6 +18,9 @@ var (
 	ErrInvalidPortSpec = errors.New("invalid port forward specification")
 	// ErrDuplicatePortForward indicates the same remote host:port is already forwarded.
 	ErrDuplicatePortForward = errors.New("remote port is already forwarded")
+	// ErrPortOwnerCheckUnsupported indicates the active remote server does not
+	// advertise dial-time port owner verification (net.dial.owner.v1).
+	ErrPortOwnerCheckUnsupported = errors.New("remote server does not support dial-time port owner verification")
 )
 
 // PortForwardState describes the lifecycle state of a local-to-remote TCP port forward.
@@ -167,5 +170,6 @@ type PortForwardManager interface {
 	ActiveForwardCount() int
 	ListRemoteListeningPorts(ctx context.Context, includeSystem bool) (RemotePortsSnapshot, error)
 	SupportsPortDetection() bool
+	SupportsAutoForwardOwnerVerification() bool
 	SetPortsChangeListener(fn func())
 }

@@ -699,3 +699,305 @@ func TestAutoForwardVerifiesEndpointOwnerAtDialTimeBetweenProbes(t *testing.T) {
 		t.Fatalf("unexpected manual response=%q hits=%d", string(body3), hits.Load())
 	}
 }
+
+func TestLegacyServerWithoutOwnerCapRejectsAutoDialAndRevokesOnReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Start a mock legacy peer WITHOUT CapNetDialOwnerV1 that accepts net.dial
+	// (ignoring RequireOwnedBySelf, just like an older sunbook-server).
+	var legacyDialRPCs atomic.Int32
+	startLegacyPeer := func() net.Conn {
+		c, s := net.Pipe()
+		srvMux := mux.NewServer(s)
+		t.Cleanup(func() { _ = srvMux.Close() })
+		h := jsonrpc2.HandlerWithError(func(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+			switch req.Method {
+			case protocol.MethodAuthHello:
+				return protocol.AuthHelloResult{
+					ProtocolVersion: protocol.ProtocolVersion,
+					ServerVersion:   "0.5.8-legacy",
+					OS:              "linux",
+					Arch:            "amd64",
+					Home:            "/home/u",
+					PID:             10,
+					Capabilities:    []string{protocol.CapNetDialV1, protocol.CapNetPortsV1},
+				}, nil
+			case protocol.MethodNetDial:
+				legacyDialRPCs.Add(1)
+				return protocol.BoolResult{Value: true}, nil
+			}
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown: " + req.Method}
+		})
+		_ = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), h, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+		return c
+	}
+
+	// Part A: Direct connection to legacy peer without CapNetDialOwnerV1.
+	rbLegacy, err := NewRemoteBackendFromConn(ctx, startLegacyPeer(), "tok", "0.5.8", workspace.Target{Host: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbLegacy.Close()
+
+	if rbLegacy.SupportsAutoForwardOwnerVerification() {
+		t.Fatal("expected SupportsAutoForwardOwnerVerification() == false on legacy server")
+	}
+	// Auto-dial MUST be rejected locally without sending net.dial RPC.
+	if _, err := rbLegacy.dialRemoteTCPWithOptions(ctx, "tcp", "127.0.0.1:8080", true); !errors.Is(err, workspace.ErrPortOwnerCheckUnsupported) {
+		t.Fatalf("expected ErrPortOwnerCheckUnsupported for requireOwnedBySelf on legacy peer, got %v", err)
+	}
+	if legacyDialRPCs.Load() != 0 {
+		t.Fatalf("legacy peer received %d net.dial RPC(s) for blocked auto-dial", legacyDialRPCs.Load())
+	}
+	if _, err := rbLegacy.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: 8080,
+		Source:     workspace.PortSourceAuto,
+	}); !errors.Is(err, workspace.ErrPortOwnerCheckUnsupported) {
+		t.Fatalf("expected ForwardPort(PortSourceAuto) to fail with ErrPortOwnerCheckUnsupported on legacy peer, got %v", err)
+	}
+	// Manual dial (requireOwnedBySelf=false) MUST remain compatible with legacy servers.
+	manualConn, err := rbLegacy.dialRemoteTCPWithOptions(ctx, "tcp", "127.0.0.1:8080", false)
+	if err != nil {
+		t.Fatalf("manual dial on legacy peer failed: %v", err)
+	}
+	_ = manualConn.Close()
+	if legacyDialRPCs.Load() != 1 {
+		t.Fatalf("expected 1 manual net.dial RPC on legacy peer, got %d", legacyDialRPCs.Load())
+	}
+
+	// Part B: Connected to a modern server WITH CapNetDialOwnerV1, create both an
+	// auto rule and a manual rule, then reconnect to a legacy peer WITHOUT
+	// CapNetDialOwnerV1. Auto rule must be revoked while manual rule resumes.
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-reconn-cap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-modern",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	uConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, uConn, srv.Token(), "0.5.8-modern", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	autoSt, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: 4700,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatalf("modern ForwardPort(auto) failed: %v", err)
+	}
+	manualSt, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: 4701,
+		Source:     workspace.PortSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("modern ForwardPort(manual) failed: %v", err)
+	}
+
+	// Drop transport and re-attach to legacy peer lacking CapNetDialOwnerV1.
+	rb.mu.RLock()
+	curMux := rb.muxSess
+	rb.mu.RUnlock()
+	_ = curMux.Close()
+
+	if err := rb.attachTransport(ctx, startLegacyPeer(), nil, "tok", "0.5.8", nil); err != nil {
+		t.Fatalf("attachTransport to legacy peer failed: %v", err)
+	}
+
+	fwds := rb.ListForwards()
+	if len(fwds) != 1 || fwds[0].Spec.ID != manualSt.Spec.ID || fwds[0].State != workspace.PortStateActive || fwds[0].ActualLocalPort != manualSt.ActualLocalPort {
+		t.Fatalf("expected auto rule revoked and manual rule Active on port %d after legacy reconnect, got %+v", manualSt.ActualLocalPort, fwds)
+	}
+	// Auto rule's local port must have been released.
+	ln, err := net.Listen("tcp4", autoSt.LocalAddr)
+	if err != nil {
+		t.Fatalf("revoked auto rule port %s still bound after legacy reconnect: %v", autoSt.LocalAddr, err)
+	}
+	_ = ln.Close()
+}
+
+func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Case A: Numeric IP 127.0.0.1 listener changes owner BETWEEN pre-dial probe #1
+	// and post-dial probe #2 (same numeric IP). Server must re-probe post-dial and
+	// close the socket before bridging any HTTP bytes.
+	var hitsA atomic.Int32
+	httpSrvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsA.Add(1)
+		_, _ = w.Write([]byte("SHOULD_NOT_REACH"))
+	}))
+	defer httpSrvA.Close()
+	portA := httpSrvA.Listener.Addr().(*net.TCPAddr).Port
+
+	var probeCalls atomic.Int32
+	probeSwap := func(_ context.Context, _ bool) protocol.NetListPortsResult {
+		n := probeCalls.Add(1)
+		uid := 1000
+		owned := true
+		if n >= 2 {
+			// Owner changed between pre-dial probe and post-dial check!
+			uid = 1001
+			owned = false
+		}
+		return protocol.NetListPortsResult{
+			Source: "test-probe",
+			Ports: []workspace.RemoteListeningPort{
+				{Port: portA, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 42, UID: &uid, Process: "svc", OwnedBySelf: owned},
+			},
+		}
+	}
+
+	sockDirA, err := os.MkdirTemp("/tmp", "sb-ports-toctou-a-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDirA)
+	srvA, err := server.Start(ctx, server.Options{
+		SocketPath:    filepath.Join(sockDirA, "s.sock"),
+		Version:       "0.5.8",
+		BuildID:       "0.5.8-toctou-a",
+		IdleTimeout:   30 * time.Second,
+		SkipEnvProbe:  true,
+		PortProbeFunc: probeSwap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvA.Close()
+
+	cA, err := net.Dial("unix", filepath.Join(sockDirA, "s.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbA, err := NewRemoteBackendFromConn(ctx, cA, srvA.Token(), "0.5.8-toctou-a", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbA.Close()
+
+	stA, err := rbA.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: portA,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trA := &http.Transport{DisableKeepAlives: true}
+	defer trA.CloseIdleConnections()
+	if resp, err := (&http.Client{Transport: trA, Timeout: 3 * time.Second}).Get("http://" + stA.LocalAddr); err == nil {
+		resp.Body.Close()
+		t.Fatal("Case A: expected post-dial owner swap on numeric IP to reject connection before bridging")
+	}
+	if probeCalls.Load() < 2 {
+		t.Fatalf("Case A: expected >=2 uncached probes (pre-dial + post-dial) for numeric IP, got %d", probeCalls.Load())
+	}
+	if hitsA.Load() != 0 {
+		t.Fatalf("Case A: HTTP handler received %d hit(s) despite post-dial rejection", hitsA.Load())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for rbA.ActiveForwardCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if rbA.ActiveForwardCount() != 0 {
+		t.Fatalf("Case A: expected auto rule to stop after post-dial permission error, still active=%d", rbA.ActiveForwardCount())
+	}
+
+	// Case B: Listener probes report OwnedBySelf=true, but actual established peer
+	// 4-tuple verification reports foreign owner -> reject before bridging any bytes.
+	var hitsB atomic.Int32
+	httpSrvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsB.Add(1)
+		_, _ = w.Write([]byte("SHOULD_NOT_REACH_B"))
+	}))
+	defer httpSrvB.Close()
+	portB := httpSrvB.Listener.Addr().(*net.TCPAddr).Port
+
+	var peerChecks atomic.Int32
+	sockDirB, err := os.MkdirTemp("/tmp", "sb-ports-toctou-b-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDirB)
+	srvB, err := server.Start(ctx, server.Options{
+		SocketPath:   filepath.Join(sockDirB, "s.sock"),
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-toctou-b",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+		PortProbeFunc: func(_ context.Context, _ bool) protocol.NetListPortsResult {
+			uid := 1000
+			return protocol.NetListPortsResult{
+				Source: "test-probe",
+				Ports: []workspace.RemoteListeningPort{
+					{Port: portB, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 42, UID: &uid, Process: "svc", OwnedBySelf: true},
+				},
+			}
+		},
+		PeerOwnerVerifyFunc: func(_ context.Context, localAddr, remoteAddr *net.TCPAddr) error {
+			peerChecks.Add(1)
+			if localAddr == nil || remoteAddr == nil || remoteAddr.Port != portB {
+				t.Errorf("unexpected TCP addresses in PeerOwnerVerifyFunc: local=%v remote=%v", localAddr, remoteAddr)
+			}
+			return fmt.Errorf("foreign peer socket: %w", os.ErrPermission)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Close()
+
+	cB, err := net.Dial("unix", filepath.Join(sockDirB, "s.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbB, err := NewRemoteBackendFromConn(ctx, cB, srvB.Token(), "0.5.8-toctou-b", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbB.Close()
+
+	stB, err := rbB.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: portB,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trB := &http.Transport{DisableKeepAlives: true}
+	defer trB.CloseIdleConnections()
+	if resp, err := (&http.Client{Transport: trB, Timeout: 3 * time.Second}).Get("http://" + stB.LocalAddr); err == nil {
+		resp.Body.Close()
+		t.Fatal("Case B: expected PeerOwnerVerifyFunc rejection to fail connection before bridging")
+	}
+	if peerChecks.Load() != 1 {
+		t.Fatalf("Case B: expected 1 established peer check, got %d", peerChecks.Load())
+	}
+	if hitsB.Load() != 0 {
+		t.Fatalf("Case B: HTTP handler received %d hit(s) despite peer owner rejection", hitsB.Load())
+	}
+}

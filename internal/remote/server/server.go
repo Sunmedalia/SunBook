@@ -38,9 +38,10 @@ type Options struct {
 	PIDFile      string
 	Version      string
 	BuildID      string
-	IdleTimeout   time.Duration
-	SkipEnvProbe  bool
-	PortProbeFunc func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
+	IdleTimeout         time.Duration
+	SkipEnvProbe        bool
+	PortProbeFunc       func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
+	PeerOwnerVerifyFunc func(ctx context.Context, localAddr, remoteAddr *net.TCPAddr) error
 }
 
 // Server owns the Unix socket listener and active remote client sessions.
@@ -115,7 +116,7 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 		token:     token,
 		local:     localBackend,
 		metrics:   sysmetrics.NewCollector(150 * time.Millisecond),
-		portProbe: newPortProbeCacheWith(opts.PortProbeFunc),
+		portProbe: newPortProbeCacheWith(opts.PortProbeFunc, opts.PeerOwnerVerifyFunc),
 		ln:        ln,
 		ctx:       ctx,
 		cancel:    cancel,

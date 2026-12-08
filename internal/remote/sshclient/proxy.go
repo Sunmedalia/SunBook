@@ -53,7 +53,7 @@ func (r *RemoteBackend) dialRemoteTCPWithOptions(ctx context.Context, network, a
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	st, conn, err := r.openStreamWithConn()
+	st, conn, err := r.openStreamWithConnForDial(requireOwnedBySelf)
 	if err != nil {
 		return nil, err
 	}

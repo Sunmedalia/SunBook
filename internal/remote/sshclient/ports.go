@@ -288,6 +288,9 @@ func (pm *portManager) ForwardPort(raw workspace.PortForwardSpec) (workspace.Por
 		return workspace.PortForwardStatus{}, fmt.Errorf("remote server does not support port forwarding (net.dial): %w", workspace.ErrUnsupported)
 	}
 	pm.mu.Unlock()
+	if spec.Source == workspace.PortSourceAuto && !pm.rb.SupportsCapability(protocol.CapNetDialOwnerV1) {
+		return workspace.PortForwardStatus{}, workspace.ErrPortOwnerCheckUnsupported
+	}
 
 	ln, actualPort, fallback, bindErr := bindLocalLoopback(spec.LocalPort, spec.RemotePort, spec.ExplicitLocal)
 	if bindErr != nil && spec.Source != workspace.PortSourceConfig {
@@ -625,7 +628,7 @@ func (pm *portManager) onTransportLost() {
 	}
 }
 
-func (pm *portManager) onTransportConnected() {
+func (pm *portManager) onTransportConnected(caps map[string]bool) {
 	pm.mu.Lock()
 	if pm.closed {
 		pm.mu.Unlock()
@@ -636,13 +639,43 @@ func (pm *portManager) onTransportConnected() {
 	pm.listPortsUnsupported = false
 	close(pm.stateCh)
 	pm.stateCh = make(chan struct{})
+	supportsOwnerVerify := caps[protocol.CapNetDialOwnerV1]
 	rules := make([]*portForwardRule, 0, len(pm.rules))
-	for _, r := range pm.rules {
+	var revokedAuto []*portForwardRule
+	var keptOrder []string
+	for _, id := range pm.order {
+		r := pm.rules[id]
+		if r == nil {
+			continue
+		}
+		r.mu.Lock()
+		isAuto := r.spec.Source == workspace.PortSourceAuto
+		r.mu.Unlock()
+		if isAuto && !supportsOwnerVerify {
+			// Reconnected to a server that cannot verify dial-time ownership:
+			// stop preserved auto-forwarded rules instead of resuming them, while
+			// preserving manual/config rules for legacy compatibility.
+			delete(pm.rules, id)
+			if pm.byTarget[r.targetKey] == r {
+				delete(pm.byTarget, r.targetKey)
+			}
+			revokedAuto = append(revokedAuto, r)
+			continue
+		}
+		keptOrder = append(keptOrder, id)
 		rules = append(rules, r)
 	}
+	pm.order = keptOrder
 	pm.mu.Unlock()
 
-	changed := false
+	changed := len(revokedAuto) > 0
+	for _, r := range revokedAuto {
+		pm.stopRule(r)
+		if pm.rb.logs != nil {
+			snap := r.snapshot()
+			pm.rb.logs.Add(fmt.Sprintf("Stopped auto-forwarded port %s -> %s:%d (server lacks %s)", snap.LocalAddr, snap.Spec.RemoteHost, snap.Spec.RemotePort, protocol.CapNetDialOwnerV1))
+		}
+	}
 	for _, r := range rules {
 		r.mu.Lock()
 		if !r.stopped && r.ln != nil && r.state == workspace.PortStatePaused {
@@ -800,6 +833,17 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 	cancel()
 
 	if err != nil {
+		if requireSelfOwner && (errors.Is(err, workspace.ErrPortOwnerCheckUnsupported) || errors.Is(err, os.ErrPermission)) {
+			rule.mu.Lock()
+			if !rule.stopped {
+				rule.lastError = fmt.Sprintf("stopped auto-forward: %v", err)
+				rule.lastErrorAt = time.Now()
+			}
+			rule.mu.Unlock()
+			// Stop asynchronously so stopRule's connWg.Wait() does not deadlock on this goroutine.
+			go func() { _ = pm.StopForward(ruleID) }()
+			return
+		}
 		if errors.Is(err, workspace.ErrUnsupported) {
 			pm.mu.Lock()
 			pm.netDialUnsupported = true
@@ -812,17 +856,6 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 			}
 			rule.mu.Unlock()
 			pm.notifyChanged(true)
-			return
-		}
-		if requireSelfOwner && errors.Is(err, os.ErrPermission) {
-			rule.mu.Lock()
-			if !rule.stopped {
-				rule.lastError = fmt.Sprintf("stopped auto-forward: %v", err)
-				rule.lastErrorAt = time.Now()
-			}
-			rule.mu.Unlock()
-			// Stop asynchronously so stopRule's connWg.Wait() does not deadlock on this goroutine.
-			go func() { _ = pm.StopForward(ruleID) }()
 			return
 		}
 		rule.mu.Lock()
@@ -906,6 +939,16 @@ func (pm *portManager) SupportsPortDetection() bool {
 	}
 	pm.mu.Unlock()
 	return pm.rb.SupportsCapability(protocol.CapNetPortsV1)
+}
+
+func (pm *portManager) SupportsAutoForwardOwnerVerification() bool {
+	pm.mu.Lock()
+	if pm.closed {
+		pm.mu.Unlock()
+		return false
+	}
+	pm.mu.Unlock()
+	return pm.rb.SupportsCapability(protocol.CapNetDialOwnerV1)
 }
 
 func (pm *portManager) ListRemoteListeningPorts(ctx context.Context, includeSystem bool) (workspace.RemotePortsSnapshot, error) {

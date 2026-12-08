@@ -19,9 +19,11 @@ import (
 const portProbeCacheTTL = 2 * time.Second
 
 type portProbeCache struct {
-	mu      sync.Mutex
-	probeFn func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
-	entries map[bool]cachedPortProbe
+	mu           sync.Mutex
+	probeFn      func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
+	customProbe  bool
+	peerVerifyFn func(ctx context.Context, localAddr, remoteAddr *net.TCPAddr) error
+	entries      map[bool]cachedPortProbe
 }
 
 type cachedPortProbe struct {
@@ -30,17 +32,30 @@ type cachedPortProbe struct {
 }
 
 func newPortProbeCache() *portProbeCache {
-	return newPortProbeCacheWith(nil)
+	return newPortProbeCacheWith(nil, nil)
 }
 
-func newPortProbeCacheWith(probeFn func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult) *portProbeCache {
+func newPortProbeCacheWith(
+	probeFn func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult,
+	peerVerifyFn func(ctx context.Context, localAddr, remoteAddr *net.TCPAddr) error,
+) *portProbeCache {
+	custom := probeFn != nil
 	if probeFn == nil {
 		probeFn = detectListeningPorts
 	}
 	return &portProbeCache{
-		probeFn: probeFn,
-		entries: make(map[bool]cachedPortProbe),
+		probeFn:      probeFn,
+		customProbe:  custom,
+		peerVerifyFn: peerVerifyFn,
+		entries:      make(map[bool]cachedPortProbe),
 	}
+}
+
+func (c *portProbeCache) supportsOwnerVerification() bool {
+	if c != nil && (c.customProbe || c.peerVerifyFn != nil) {
+		return true
+	}
+	return supportsOSPortOwnerVerification()
 }
 
 func (c *portProbeCache) probeUncached(ctx context.Context, includeSystem bool) protocol.NetListPortsResult {
@@ -110,6 +125,33 @@ func (c *portProbeCache) verifyEndpointOwnedBySelf(ctx context.Context, host str
 	}
 	if !anyMatched {
 		return fmt.Errorf("remote endpoint %s is not listening for current user: %w", net.JoinHostPort(host, strconv.Itoa(port)), syscall.ECONNREFUSED)
+	}
+	return nil
+}
+
+// verifyEstablishedConnOwnedBySelf re-checks the target endpoint AFTER TCP
+// connect completes (unconditionally, even for numeric IPs) and verifies the
+// established peer socket's kernel owner before bridging any traffic.
+func (c *portProbeCache) verifyEstablishedConnOwnedBySelf(ctx context.Context, conn net.Conn, fallbackHost string, fallbackPort int) error {
+	if conn == nil {
+		return fmt.Errorf("missing connection for owner verification: %w", os.ErrPermission)
+	}
+	actualHost := fallbackHost
+	actualPort := fallbackPort
+	localTCP, _ := conn.LocalAddr().(*net.TCPAddr)
+	remoteTCP, _ := conn.RemoteAddr().(*net.TCPAddr)
+	if remoteTCP != nil && remoteTCP.IP != nil {
+		actualHost = remoteTCP.IP.String()
+		actualPort = remoteTCP.Port
+	}
+	if err := c.verifyEndpointOwnedBySelf(ctx, actualHost, actualPort); err != nil {
+		return err
+	}
+	if c != nil && c.peerVerifyFn != nil {
+		return c.peerVerifyFn(ctx, localTCP, remoteTCP)
+	}
+	if c == nil || !c.customProbe {
+		return verifyOSEstablishedPeerOwnedBySelf(ctx, localTCP, remoteTCP)
 	}
 	return nil
 }

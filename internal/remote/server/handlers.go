@@ -72,6 +72,14 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		c.authed.Store(true)
 		home, _ := os.UserHomeDir()
 		host, _ := os.Hostname()
+		caps := []string{
+			protocol.CapWatchV1,
+			protocol.CapNetDialV1,
+			protocol.CapNetPortsV1,
+		}
+		if c.srv.portProbe != nil && c.srv.portProbe.supportsOwnerVerification() {
+			caps = append(caps, protocol.CapNetDialOwnerV1)
+		}
 		return protocol.AuthHelloResult{
 			ProtocolVersion: protocol.ProtocolVersion,
 			ServerVersion:   c.srv.opts.Version,
@@ -82,12 +90,7 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			Shell:           defaultShell(),
 			Hostname:        host,
 			PID:             os.Getpid(),
-			Capabilities: []string{
-				protocol.CapWatchV1,
-				protocol.CapNetDialV1,
-				protocol.CapNetDialOwnerV1,
-				protocol.CapNetPortsV1,
-			},
+			Capabilities:    caps,
 		}, nil
 	}
 
@@ -1481,15 +1484,10 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 	}
 	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
 	if err == nil && p.RequireOwnedBySelf {
-		if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr != nil && tcpAddr.IP != nil {
-			actualHost := tcpAddr.IP.String()
-			if !strings.EqualFold(actualHost, strings.Trim(host, "[]")) {
-				if vErr := c.srv.portProbe.verifyEndpointOwnedBySelf(dialCtx, actualHost, tcpAddr.Port); vErr != nil {
-					_ = conn.Close()
-					conn = nil
-					err = vErr
-				}
-			}
+		if vErr := c.srv.portProbe.verifyEstablishedConnOwnedBySelf(dialCtx, conn, host, port); vErr != nil {
+			_ = conn.Close()
+			conn = nil
+			err = vErr
 		}
 	}
 	close(dialDone)

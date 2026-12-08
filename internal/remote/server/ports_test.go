@@ -314,3 +314,133 @@ func TestServerNetDialOnResetStreamReturnsCanceledWithoutDialing(t *testing.T) {
 		t.Fatalf("expected 0 active tunnels after rejected late net.dial, got %d", srv.ActiveTunnels())
 	}
 }
+
+func TestParseAndVerifyEstablishedPeerOwnership(t *testing.T) {
+	// Linux /proc/net/tcp established 4-tuple:
+	// client 127.0.0.1:50000 (0xC350) -> server 127.0.0.1:3000 (0x0BB8)
+	// reverse peer row: local=127.0.0.1:3000, rem=127.0.0.1:50000
+	sampleLinuxV4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C350 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000  1000        0 111 1 0
+   1: 0100007F:0BB8 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0
+   2: 0100007F:0BB9 0100007F:C351 01 00000000:00000000 00:00000000 00000000  1001        0 333 1 0
+`
+	v4Entries := parseLinuxProcNetTCPEstablished(sampleLinuxV4, false)
+	if len(v4Entries) != 3 {
+		t.Fatalf("expected 3 established Linux v4 entries, got %d: %+v", len(v4Entries), v4Entries)
+	}
+	found, owned := verifyEstablishedPeerEntries(
+		v4Entries,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
+		1000,
+	)
+	if !found || !owned {
+		t.Fatalf("expected self-owned Linux v4 peer to pass, got found=%v owned=%v", found, owned)
+	}
+	found, owned = verifyEstablishedPeerEntries(
+		v4Entries,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50001},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		1000,
+	)
+	if !found || owned {
+		t.Fatalf("expected foreign-owned Linux v4 peer (UID 1001) to fail, got found=%v owned=%v", found, owned)
+	}
+
+	// Linux /proc/net/tcp6 dual-stack IPv4-mapped IPv6 peer (::ffff:127.0.0.1):
+	// word0=00000000 word1=00000000 word2=FFFF0000 (little-endian -> 00 00 ff ff) word3=0100007F (127.0.0.1)
+	sampleLinuxV6Mapped := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0000000000000000FFFF00000100007F:0BB8 0000000000000000FFFF00000100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 444 1 0
+`
+	v6Mapped := parseLinuxProcNetTCPEstablished(sampleLinuxV6Mapped, true)
+	found, owned = verifyEstablishedPeerEntries(
+		v6Mapped,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
+		1000,
+	)
+	if !found || !owned {
+		t.Fatalf("expected IPv4-mapped IPv6 peer in /proc/net/tcp6 to match IPv4 tuple, got found=%v owned=%v entries=%+v", found, owned, v6Mapped)
+	}
+
+	// macOS lsof established output (self, foreign, and missing UID).
+	sampleDarwin := `p100
+cselfsrv
+u501
+f5
+tIPv4
+n127.0.0.1:3000->127.0.0.1:50000
+f6
+tIPv6
+n[::1]:3000->[::1]:50002
+p200
+cothersrv
+u502
+f5
+tIPv4
+n127.0.0.1:3001->127.0.0.1:50001
+p300
+cunknownsrv
+f5
+tIPv4
+n127.0.0.1:3002->127.0.0.1:50003
+`
+	darwinEntries := parseDarwinLsofEstablished(sampleDarwin)
+	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50000},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000},
+		501,
+	); !found || !owned {
+		t.Fatalf("expected self-owned darwin v4 peer to pass, got found=%v owned=%v", found, owned)
+	}
+	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
+		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 50002},
+		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 3000},
+		501,
+	); !found || !owned {
+		t.Fatalf("expected self-owned darwin v6 peer to pass, got found=%v owned=%v", found, owned)
+	}
+	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50001},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		501,
+	); !found || owned {
+		t.Fatalf("expected foreign darwin peer (UID 502) to fail, got found=%v owned=%v", found, owned)
+	}
+	if found, owned := verifyEstablishedPeerEntries(darwinEntries,
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50003},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
+		501,
+	); !found || owned {
+		t.Fatalf("expected unknown-UID darwin peer to fail, got found=%v owned=%v", found, owned)
+	}
+
+	// Live OS verification on this host when supported.
+	if supportsOSPortOwnerVerification() {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Skipf("cannot bind loopback listener: %v", err)
+		}
+		defer ln.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				accepted <- c
+			}
+		}()
+		c, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		srvConn := <-accepted
+		defer srvConn.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := verifyOSEstablishedPeerOwnedBySelf(ctx, c.LocalAddr().(*net.TCPAddr), c.RemoteAddr().(*net.TCPAddr)); err != nil {
+			t.Fatalf("live verifyOSEstablishedPeerOwnedBySelf failed for own loopback socket: %v", err)
+		}
+	}
+}

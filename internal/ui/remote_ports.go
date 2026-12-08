@@ -1144,6 +1144,7 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 		}
 	}
 
+	canAutoForward := mode == "auto" && pm.SupportsAutoForwardOwnerVerification()
 	var newlyNotified []string
 	var autoForwarded []string
 	for _, p := range ports {
@@ -1162,7 +1163,8 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 		if already[key] {
 			continue
 		}
-		if mode == "auto" && autoCount < maxAutoForwardedPorts {
+		notifyFallback := false
+		if canAutoForward && autoCount < maxAutoForwardedPorts {
 			st, err := pm.ForwardPort(workspace.PortForwardSpec{
 				RemoteHost: remoteHost,
 				RemotePort: p.Port,
@@ -1174,8 +1176,15 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 				autoCount++
 				already[key] = true
 				autoForwarded = append(autoForwarded, fmt.Sprintf("%s→%s", st.LocalAddr, formatRemoteTarget(st.Spec)))
+				continue
 			}
-		} else if mode == "notify" {
+			if errors.Is(err, workspace.ErrPortOwnerCheckUnsupported) {
+				notifyFallback = true
+			} else {
+				continue
+			}
+		}
+		if mode == "notify" || notifyFallback || (mode == "auto" && !canAutoForward) {
 			desc := formatDetectedPortLabel(p)
 			if p.Process != "" {
 				desc += " (" + p.Process + ")"

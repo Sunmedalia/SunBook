@@ -266,7 +266,7 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 		activeWatcher.onTransportConnected(curGen, rpcConn, caps)
 	}
 	if r.ports != nil {
-		r.ports.onTransportConnected()
+		r.ports.onTransportConnected(caps)
 	}
 
 	if listener != nil {
@@ -645,13 +645,21 @@ func (r *RemoteBackend) rpc(ctx context.Context, method string, params, result a
 }
 
 func (r *RemoteBackend) openStreamWithConn() (*mux.Stream, *jsonrpc2.Conn, error) {
+	return r.openStreamWithConnForDial(false)
+}
+
+func (r *RemoteBackend) openStreamWithConnForDial(requireOwnerCap bool) (*mux.Stream, *jsonrpc2.Conn, error) {
 	r.mu.RLock()
 	m := r.muxSess
 	conn := r.rpcConn
 	st := r.state
+	hasOwnerCap := r.caps[protocol.CapNetDialOwnerV1]
 	r.mu.RUnlock()
 	if m == nil || conn == nil || st != workspace.StateConnected {
 		return nil, nil, ErrRemoteDisconnected
+	}
+	if requireOwnerCap && !hasOwnerCap {
+		return nil, nil, workspace.ErrPortOwnerCheckUnsupported
 	}
 	stStream, err := m.OpenStream()
 	if err != nil {
@@ -1540,6 +1548,10 @@ func (r *RemoteBackend) ListRemoteListeningPorts(ctx context.Context, includeSys
 
 func (r *RemoteBackend) SupportsPortDetection() bool {
 	return r.ports.SupportsPortDetection()
+}
+
+func (r *RemoteBackend) SupportsAutoForwardOwnerVerification() bool {
+	return r.ports.SupportsAutoForwardOwnerVerification()
 }
 
 func (r *RemoteBackend) SetPortsChangeListener(fn func()) {

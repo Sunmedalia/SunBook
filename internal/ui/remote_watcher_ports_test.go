@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/remote/server"
 	"sunbook/internal/remote/sshcfg"
 	"sunbook/internal/remote/sshclient"
@@ -731,5 +735,65 @@ func TestAutoForwardRevokedWhenEndpointOwnerChangesOnRefresh(t *testing.T) {
 	fwdsAfter := a.forwardedPorts()
 	if len(fwdsAfter) != 1 || fwdsAfter[0].Spec.RemotePort != 4502 || fwdsAfter[0].Spec.Source != workspace.PortSourceManual {
 		t.Fatalf("expected auto-forward on 4501 to be revoked while manual 4502 stays active, got %+v", fwdsAfter)
+	}
+}
+
+func TestAutoForwardFallsBackToNotifyWhenServerLacksOwnerCheckCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cConn, sConn := net.Pipe()
+	srvMux := mux.NewServer(sConn)
+	defer srvMux.Close()
+	h := jsonrpc2.HandlerWithError(func(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case protocol.MethodAuthHello:
+			return protocol.AuthHelloResult{
+				ProtocolVersion: protocol.ProtocolVersion,
+				ServerVersion:   "0.5.8-no-owner",
+				OS:              "freebsd",
+				Arch:            "amd64",
+				Home:            "/home/u",
+				PID:             11,
+				// Advertises port detection & dial, but NOT CapNetDialOwnerV1.
+				Capabilities: []string{protocol.CapNetDialV1, protocol.CapNetPortsV1},
+			}, nil
+		case protocol.MethodFSStat:
+			return workspace.FileInfo{Name: "proj", IsDir: true}, nil
+		}
+		return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown: " + req.Method}
+	})
+	_ = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), h, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+
+	rb, err := sshclient.NewRemoteBackendFromConn(ctx, cConn, "tok", "0.5.8", workspace.Target{Host: "bsdbox", DisplayHost: "bsdbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	localDir := t.TempDir()
+	cfg := config.Default()
+	cfg.RestoreSession = false
+	cfg.SSH.AutoForwardPorts = "auto"
+
+	a, err := New(newRemoteTestScreen(t, 120, 32), cfg, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	a.activateRemoteBackend(rb, sshcfg.Target{Host: "bsdbox", Path: "/home/u/proj"}, true)
+	a.ensureRemote().initialDetectSeeded = true
+	a.message = ""
+
+	uidSelf := 1000
+	a.handleNewlyDetectedPorts(rb, []workspace.RemoteListeningPort{
+		{Port: 4600, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 20, UID: &uidSelf, Process: "vite", OwnedBySelf: true},
+	})
+	if len(a.forwardedPorts()) != 0 {
+		t.Fatalf("expected auto-forwarding to be skipped without %s, got %+v", protocol.CapNetDialOwnerV1, a.forwardedPorts())
+	}
+	if !strings.Contains(a.message, "Detected remote port :4600") {
+		t.Fatalf("expected notification fallback when owner verification unavailable, got message=%q", a.message)
 	}
 }

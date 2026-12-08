@@ -208,3 +208,170 @@ func parseLsofListenName(name, sockType string) (bindAddr string, port int, prot
 	}
 	return host, p, proto, true
 }
+
+type establishedTCPEntry struct {
+	LocalIP    net.IP
+	LocalPort  int
+	RemoteIP   net.IP
+	RemotePort int
+	UID        int
+	UIDKnown   bool
+}
+
+func parseLinuxProcHexEndpoint(raw string, isIPv6 bool) (net.IP, int, bool) {
+	hexIP, hexPort, ok := strings.Cut(raw, ":")
+	if !ok {
+		return nil, 0, false
+	}
+	port64, err := strconv.ParseUint(hexPort, 16, 16)
+	if err != nil || port64 == 0 {
+		return nil, 0, false
+	}
+	ipStr, ok := decodeLinuxProcHexIP(hexIP, isIPv6)
+	if !ok {
+		return nil, 0, false
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return nil, 0, false
+	}
+	return ip, int(port64), true
+}
+
+// parseLinuxProcNetTCPEstablished parses /proc/net/tcp or /proc/net/tcp6 and
+// extracts TCP_ESTABLISHED (state 01) 4-tuple rows with kernel socket UIDs.
+func parseLinuxProcNetTCPEstablished(raw string, isIPv6 bool) []establishedTCPEntry {
+	var out []establishedTCPEntry
+	for i, line := range strings.Split(raw, "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			continue
+		}
+		// Column 3 is socket state; "01" == TCP_ESTABLISHED.
+		if !strings.EqualFold(fields[3], "01") {
+			continue
+		}
+		localIP, localPort, ok := parseLinuxProcHexEndpoint(fields[1], isIPv6)
+		if !ok {
+			continue
+		}
+		remoteIP, remotePort, ok := parseLinuxProcHexEndpoint(fields[2], isIPv6)
+		if !ok {
+			continue
+		}
+		uid, uidErr := strconv.Atoi(fields[7])
+		out = append(out, establishedTCPEntry{
+			LocalIP:    localIP,
+			LocalPort:  localPort,
+			RemoteIP:   remoteIP,
+			RemotePort: remotePort,
+			UID:        uid,
+			UIDKnown:   uidErr == nil && uid >= 0,
+		})
+	}
+	return out
+}
+
+func parseHostPortIP(raw string) (net.IP, int, bool) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, 0, false
+	}
+	// Strip optional IPv6 zone identifier (e.g. fe80::1%en0).
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, 0, false
+	}
+	return ip, port, true
+}
+
+// parseDarwinLsofEstablished parses `lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -F pcutn`
+// output into 4-tuple established socket records with numeric UIDs.
+func parseDarwinLsofEstablished(raw string) []establishedTCPEntry {
+	var out []establishedTCPEntry
+	var curUID int
+	var curUIDKnown bool
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if len(line) < 2 {
+			continue
+		}
+		prefix := line[0]
+		val := line[1:]
+		switch prefix {
+		case 'p':
+			curUID = 0
+			curUIDKnown = false
+		case 'u':
+			if uid, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && uid >= 0 {
+				curUID = uid
+				curUIDKnown = true
+			} else {
+				curUID = 0
+				curUIDKnown = false
+			}
+		case 'n':
+			s := strings.TrimSpace(val)
+			if idx := strings.IndexByte(s, ' '); idx >= 0 {
+				s = s[:idx]
+			}
+			lhs, rhs, ok := strings.Cut(s, "->")
+			if !ok {
+				continue
+			}
+			localIP, localPort, ok := parseHostPortIP(lhs)
+			if !ok {
+				continue
+			}
+			remoteIP, remotePort, ok := parseHostPortIP(rhs)
+			if !ok {
+				continue
+			}
+			out = append(out, establishedTCPEntry{
+				LocalIP:    localIP,
+				LocalPort:  localPort,
+				RemoteIP:   remoteIP,
+				RemotePort: remotePort,
+				UID:        curUID,
+				UIDKnown:   curUIDKnown,
+			})
+		}
+	}
+	return out
+}
+
+// verifyEstablishedPeerEntries locates the reverse peer 4-tuple corresponding to
+// an outbound TCP connection (localAddr -> remoteAddr) and reports whether a
+// peer socket was found and whether every matching peer socket belongs to selfUID.
+func verifyEstablishedPeerEntries(entries []establishedTCPEntry, localAddr, remoteAddr *net.TCPAddr, selfUID int) (found bool, ownedBySelf bool) {
+	if localAddr == nil || remoteAddr == nil || localAddr.IP == nil || remoteAddr.IP == nil || selfUID < 0 {
+		return false, false
+	}
+	owned := true
+	for _, e := range entries {
+		if e.LocalPort != remoteAddr.Port || e.RemotePort != localAddr.Port {
+			continue
+		}
+		if !e.LocalIP.Equal(remoteAddr.IP) || !e.RemoteIP.Equal(localAddr.IP) {
+			continue
+		}
+		found = true
+		if !e.UIDKnown || e.UID != selfUID {
+			owned = false
+		}
+	}
+	if !found {
+		return false, false
+	}
+	return true, owned
+}
