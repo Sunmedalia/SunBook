@@ -803,12 +803,19 @@ func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
 func (a *App) promptCustomToolPath(toolID, current string) {
 	a.prompt("Custom Path for "+toolID+" (supports ~/path)", current, func(val string) {
 		val = strings.TrimSpace(val)
-		if err := config.ValidateToolOverridePath(toolID, val); err != nil {
-			a.showError(err)
+		hostKey := a.workspace().Target().HostKey()
+		isRemoteTool := a.isRemote() && hostKey != "" && toolID != "ssh"
+		var validateErr error
+		if isRemoteTool && a.usesRemotePOSIXPaths() {
+			validateErr = config.ValidateRemoteToolOverridePath(toolID, val)
+		} else {
+			validateErr = config.ValidateToolOverridePath(toolID, val)
+		}
+		if validateErr != nil {
+			a.showError(validateErr)
 			return
 		}
-		hostKey := a.workspace().Target().HostKey()
-		if a.isRemote() && hostKey != "" && toolID != "ssh" {
+		if isRemoteTool {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}

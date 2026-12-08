@@ -272,10 +272,29 @@ func TestRemoteOpenModalAndResolveKeepPOSIXPaths(t *testing.T) {
 	if !sawParentStat {
 		t.Fatalf("expected acceptOpen to Stat POSIX parent /srv/project, got %v", stats)
 	}
-	for _, p := range append(evals, opens...) {
+	if len(opens) == 0 {
+		t.Fatalf("expected OpenFile call for /srv/project/main.go, got none")
+	}
+	for _, p := range opens {
 		if p != "/srv/project/main.go" {
-			t.Fatalf("expected exact POSIX path /srv/project/main.go, got %q (evals=%v opens=%v)", p, evals, opens)
+			t.Fatalf("expected exact POSIX OpenFile path /srv/project/main.go, got %q (opens=%v)", p, opens)
 		}
+	}
+	sawFileEval := false
+	for _, p := range evals {
+		if strings.Contains(p, `\`) {
+			t.Fatalf("remote EvalSymlinks received non-POSIX backslash path %q (evals=%v)", p, evals)
+		}
+		if p == "/srv/project/main.go" {
+			sawFileEval = true
+			continue
+		}
+		if p != "/srv/project" {
+			t.Fatalf("unexpected remote EvalSymlinks path %q (evals=%v)", p, evals)
+		}
+	}
+	if !sawFileEval {
+		t.Fatalf("expected EvalSymlinks for /srv/project/main.go, got %v", evals)
 	}
 }
 
