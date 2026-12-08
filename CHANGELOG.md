@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- **原生 Windows x86-64（`sunbook.exe`）正式支持**：
+  - **内置终端纯 Go ConPTY 引擎与异步无阻塞关闭（`internal/terminal`）**：基于 `golang.org/x/sys/windows` 实现零 CGO 的 `CreatePseudoConsole`、`UpdateProcThreadAttribute`、`CreateJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与可取消的 `FILE_FLAG_OVERLAPPED` 命名管道输入端（`CancelIoEx`），确保 `CloseAsync()` 在存在挂起输入写入或活跃子进程时立即返回并在后台干净回收；支持按 `pwsh.exe` → `powershell.exe` → `%COMSPEC%` → `cmd.exe` 自动探测默认 Shell，并支持按远端 PTY 目标 OS 解析 OSC 7 工作目录与 OSC 8 `file:` 超链接。
+  - **原生 Win32 剪贴板与系统监控（`internal/clipboard` / `internal/sysmetrics` / `plugins/system-monitor`）**：通过 `user32.dll`/`kernel32.dll`（隐藏 `HWND_MESSAGE` 属主窗口、`CF_UNICODETEXT` 与先分配后清空事务）提供零外部命令依赖的 Unicode 剪贴板读写；使用原生 Win32 API（`RtlGetVersion`、`NtQuerySystemInformation`、`GlobalMemoryStatusEx`、`GetLogicalDriveStringsW`/`GetDiskFreeSpaceExW`、`CreateToolhelp32Snapshot`/`GetProcessTimes`/`GetProcessMemoryInfo`）提供 CPU（含每核）、内存/分页文件、磁盘卷与 Top 3 进程监控。
+  - **崩溃可恢复的 Windows 自更新与 `LockFileEx` 文件锁（`internal/updater` / `cmd/sunbook`）**：支持 `sunbook_<ver>_windows_amd64.zip`（单文件 `sunbook.exe` + PE `MZ` 校验）在线自更新；以内核 `LockFileEx` 替代易残留的 `O_EXCL` 锁文件（进程崩溃/强杀后由内核自动释放），并引入持久化原子 JSON 替换日志（`.<exe>.swap.json`）与脱离进程 helper（`--internal-updater-swap`）在两次改名间中断或回滚失败时保持可恢复性与错误透传。
+  - **跨 OS Remote-SSH、LSP URI 与工作区路径规范化（`internal/lsp` / `internal/ui` / `internal/remote` / `internal/config` / `internal/workspace`）**：`URIForOS`/`PathForOS` 完整支持 RFC 8089 Windows 盘符与 UNC `file://` URI 并保留远端 POSIX 字面反斜杠文件名；Remote-SSH `SSH_ASKPASS` 在 Windows 上使用 `127.0.0.1:0` 回环 TCP + 256-bit 常量时间鉴权令牌并禁用不兼容的 `ControlMaster`；Explorer（打开/重命名/移动/复制/删除）、Save As、补全目录索引与 `ssh.hosts.<host>.tools` 统一遵循目标工作区 OS 路径规则；缓存 `LocalBackend.Target()` 消除 Windows 高频路径辅助函数重复触发 `exec.LookPath` 的性能开销。
+  - **原生插件与 PE 发行打包、三平台 CI/Release（`cmd/winres` / `cmd/pluginpack` / `scripts/` / `.github/workflows/`）**：新增零依赖 PE `VS_VERSIONINFO` 生成器（`cmd/winres`）与 `make build-windows`；插件宿主支持 Windows 重解析点校验、Job Object 隔离与 `.exe` 回退，原生插件打包扩展至 `windows/amd64` 与 `windows/arm64`；发布流水线新增 `sunbook_0.6.0_windows_amd64.zip` 与 PE 头/资源校验，CI 扩展为 Linux / macOS / Windows 三平台完整测试与单文件归档验证。
+
 ## 0.5.9
 
 - **LSP 与代码补全精准度、符号覆盖率全面优化（`internal/lsp` / `internal/syntax` / `internal/ui`）**：
