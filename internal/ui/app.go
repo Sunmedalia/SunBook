@@ -1447,6 +1447,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
 		a.onGitDocumentClosed(d)
+		a.onAgentReviewDocumentClosed(d)
 		for i := range a.viewCache {
 			delete(a.viewCache[i], d)
 		}

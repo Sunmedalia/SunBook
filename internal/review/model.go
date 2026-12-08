@@ -24,8 +24,11 @@ type ByteEdit struct {
 }
 
 type baseSnapshot struct {
-	text   string
-	exists bool
+	text             string
+	exists           bool
+	unavailable      bool
+	unavailableMsg   string
+	externalConflict bool
 }
 
 // File represents one modified, added, or deleted file in a multi-file review session.
@@ -158,6 +161,9 @@ func (f *File) UndoAccept() bool {
 	f.undoBase = f.undoBase[:len(f.undoBase)-1]
 	f.BaseText = last.text
 	f.BaseExists = last.exists
+	f.BaseUnavailable = last.unavailable
+	f.BaseUnavailableMsg = last.unavailableMsg
+	f.ExternalConflict = last.externalConflict
 	f.Recompute(f.CurrText, f.CurrExists)
 	return true
 }
@@ -168,7 +174,13 @@ func (f *File) pushBaseUndo() {
 		copy(f.undoBase, f.undoBase[1:])
 		f.undoBase = f.undoBase[:maxUndo-1]
 	}
-	f.undoBase = append(f.undoBase, baseSnapshot{text: f.BaseText, exists: f.BaseExists})
+	f.undoBase = append(f.undoBase, baseSnapshot{
+		text:             f.BaseText,
+		exists:           f.BaseExists,
+		unavailable:      f.BaseUnavailable,
+		unavailableMsg:   f.BaseUnavailableMsg,
+		externalConflict: f.ExternalConflict,
+	})
 }
 
 // RejectHunkEdit computes the exact atomic ByteEdit on CurrText that reverts hunkIdx back to BaseText.

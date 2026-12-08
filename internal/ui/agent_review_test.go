@@ -12,6 +12,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/review"
 	"sunbook/internal/text"
+	"sunbook/internal/workspace"
 )
 
 func TestAgentReviewMultiFileAcceptRejectAndUndo(t *testing.T) {
@@ -624,5 +625,492 @@ func TestAgentReviewNavFileActionsLastHunkUndoOpenAndReadOnly(t *testing.T) {
 	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "c", 0), "c")
 	if !app.comparing() || app.comparison.Pair.OldLabel != "YOUR UNSAVED BUFFER" {
 		t.Fatalf("expected [c] Compare to open side-by-side comparison")
+	}
+}
+
+func TestReviewFix9_WatcherLargeTrackedFileFromCleanGitNeverDeleted(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	largePath := filepath.Join(root, "large.txt")
+	baseBody := strings.Repeat("0123456789abcdef\n", 66_000) // ~1.12 MiB > git.MaxGutterBytes (1 MiB)
+	if err := os.WriteFile(largePath, []byte(baseBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "large.txt")
+	runGit("commit", "-m", "add large tracked file")
+
+	// Start app from a CLEAN Git working tree (app.git.Files is empty) with an active external agent.
+	app, _ := testAppAt(t, root, "")
+	app.ensureAgentReview().ActiveTerminalAgent = "Codex"
+	if len(app.git.Files) != 0 {
+		t.Fatalf("expected clean initial git state, got %d files", len(app.git.Files))
+	}
+
+	// Simulate an external edit to the >1 MiB tracked file AND a genuinely new untracked file.
+	modBody := "EXTERNAL EDIT\n" + baseBody
+	if err := os.WriteFile(largePath, []byte(modBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(root, "brand_new.go")
+	if err := os.WriteFile(newPath, []byte("package demo\nfunc added() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app.onExternalWatchEvents([]workspace.WatchEvent{
+		{Path: largePath},
+		{Path: newPath},
+	})
+
+	largeCanon := app.canonicalReviewPath(largePath)
+	newCanon := app.canonicalReviewPath(newPath)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.agentReview != nil &&
+			app.agentReview.Session.FileByPath(largeCanon) != nil &&
+			app.agentReview.Session.FileByPath(newCanon) != nil {
+			break
+		}
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	rfLarge := app.agentReview.Session.FileByPath(largeCanon)
+	if rfLarge == nil {
+		t.Fatal("expected large.txt ingested via watcher")
+	}
+	if !rfLarge.BaseExists || !rfLarge.BaseUnavailable {
+		t.Fatalf("expected large tracked file BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rfLarge.BaseExists, rfLarge.BaseUnavailable)
+	}
+	if _, _, cached := app.agentReview.Baselines.Get(largeCanon); cached {
+		t.Fatal("must not cache false-untracked baseline for BaseUnavailable tracked file")
+	}
+	if err := app.doRejectReviewFile(rfLarge); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse when BaseUnavailable=true")
+	}
+	data, err := os.ReadFile(largePath)
+	if err != nil {
+		t.Fatalf("large tracked file must not be deleted on reject: %v", err)
+	}
+	if len(data) != len(modBody) {
+		t.Fatalf("expected large tracked file content preserved (%d bytes), got %d bytes", len(modBody), len(data))
+	}
+
+	// Genuinely untracked file must still be classified as new (BaseExists=false, BaseUnavailable=false).
+	rfNew := app.agentReview.Session.FileByPath(newCanon)
+	if rfNew == nil {
+		t.Fatal("expected brand_new.go ingested via watcher")
+	}
+	if rfNew.BaseExists || rfNew.BaseUnavailable {
+		t.Fatalf("expected untracked brand_new.go BaseExists=false BaseUnavailable=false, got BaseExists=%v BaseUnavailable=%v", rfNew.BaseExists, rfNew.BaseUnavailable)
+	}
+
+	// Even if a stale false-untracked ("", false) baseline were injected, syncGitAgentChangesAsync must purge it.
+	app.agentReview.Baselines.Set(largeCanon, "", false)
+	app.syncGitAgentChangesAsync(review.SourceWorkspaceGit, "Workspace", false)
+	purgeDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(purgeDeadline) {
+		if _, _, cached := app.agentReview.Baselines.Get(largeCanon); !cached {
+			break
+		}
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rfLarge = app.agentReview.Session.FileByPath(largeCanon)
+	if rfLarge == nil || !rfLarge.BaseExists || !rfLarge.BaseUnavailable {
+		t.Fatalf("expected syncGitAgentChangesAsync to keep BaseExists=true BaseUnavailable=true, got %+v", rfLarge)
+	}
+	if _, _, cached := app.agentReview.Baselines.Get(largeCanon); cached {
+		t.Fatal("expected stale false-untracked baseline deleted by syncGitAgentChangesAsync")
+	}
+}
+
+func TestReviewFix10_UndoAcceptPreservesBaseUnavailableProtection(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	largePath := filepath.Join(root, "large.txt")
+	otherPath := filepath.Join(root, "other.go")
+	baseBody := strings.Repeat("0123456789abcdef\n", 66_000) // ~1.12 MiB
+	if err := os.WriteFile(largePath, []byte(baseBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, []byte("package demo\nvar x = 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "large.txt", "other.go")
+	runGit("commit", "-m", "initial")
+
+	modLarge := "MODIFIED\n" + baseBody
+	if err := os.WriteFile(largePath, []byte(modLarge), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, []byte("package demo\nvar x = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.openWorkspaceChangesReview()
+	deadline := time.Now().Add(5 * time.Second)
+	for !app.reviewingAgent() && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	if !app.reviewingAgent() {
+		t.Fatal("expected workspace review opened")
+	}
+
+	largeCanon := app.canonicalReviewPath(largePath)
+	largeIdx := -1
+	for i, f := range app.agentReview.Session.Files {
+		if app.canonicalReviewPath(f.AbsPath) == largeCanon {
+			largeIdx = i
+			break
+		}
+	}
+	if largeIdx < 0 {
+		t.Fatal("expected large.txt in review session")
+	}
+	app.jumpReviewToFile(largeIdx)
+
+	// Accept File on large.txt -> pruned from session while other.go keeps review open.
+	app.reviewAcceptCurrentFile()
+	if app.agentReview.Session.FileByPath(largeCanon) != nil {
+		t.Fatal("expected large.txt pruned after Accept File")
+	}
+	if !app.reviewingAgent() {
+		t.Fatal("expected review still open because other.go remains pending")
+	}
+
+	// Undo Accept ('u') -> large.txt MUST return with BaseUnavailable=true and clean Baselines!
+	app.reviewUndoAccept()
+	rf := app.agentReview.Session.FileByPath(largeCanon)
+	if rf == nil {
+		t.Fatal("expected large.txt restored by Undo Accept")
+	}
+	if !rf.BaseExists || !rf.BaseUnavailable {
+		t.Fatalf("expected BaseExists=true BaseUnavailable=true after Undo Accept, got BaseExists=%v BaseUnavailable=%v", rf.BaseExists, rf.BaseUnavailable)
+	}
+	if _, _, cached := app.agentReview.Baselines.Get(largeCanon); cached {
+		t.Fatal("Undo Accept must not populate Baselines with empty base for BaseUnavailable file")
+	}
+
+	// Reject File after Undo Accept MUST refuse and MUST NOT truncate large.txt to 0 bytes!
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse after Undo Accept on BaseUnavailable file")
+	}
+	data, err := os.ReadFile(largePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != len(modLarge) {
+		t.Fatalf("large.txt was truncated/corrupted after Undo Accept + Reject: got %d bytes, want %d", len(data), len(modLarge))
+	}
+
+	// Also verify model-level File.UndoAccept preserves BaseUnavailable.
+	mf := review.NewFile("/tmp/big.txt", "big.txt", "", true, "content\n", true, review.SourceWorkspaceGit, "Workspace")
+	mf.BaseUnavailable = true
+	mf.BaseUnavailableMsg = "too big"
+	mf.Recompute("content\n", true)
+	if !mf.AcceptAll() || mf.BaseUnavailable {
+		t.Fatal("expected AcceptAll to clear BaseUnavailable")
+	}
+	if !mf.UndoAccept() || !mf.BaseUnavailable || mf.BaseUnavailableMsg != "too big" {
+		t.Fatalf("expected model UndoAccept to restore BaseUnavailable, got %+v", mf)
+	}
+}
+
+func TestReviewFix11_RejectNewFileKeepEmptyTracksDirtyDoc(t *testing.T) {
+	root := t.TempDir()
+	createdPath := filepath.Join(root, "created.go")
+	deletedPath := filepath.Join(root, "deleted.go")
+	if err := os.WriteFile(createdPath, []byte("package demo\nfunc keepEmpty() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deletedPath, []byte("package demo\nfunc removeMe() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.cfg.AgentReview.AutoSaveOnReject = config.BoolPtr(false)
+	app.onACPFileWritten(createdPath, "", false, "package demo\nfunc keepEmpty() {}\n", "Claude")
+	app.onACPFileWritten(deletedPath, "", false, "package demo\nfunc removeMe() {}\n", "Claude")
+
+	if snap := app.daemonSnapshot(); snap.DirtyDocs != 0 {
+		t.Fatalf("expected 0 dirty docs initially, got %d", snap.DirtyDocs)
+	}
+
+	// Reject the only hunk of created.go and pick "Keep empty file".
+	app.openAgentReview()
+	for i, f := range app.agentReview.Session.Files {
+		if strings.HasSuffix(f.RelPath, "created.go") {
+			app.jumpReviewToFile(i)
+			break
+		}
+	}
+	app.reviewRejectCurrentHunk()
+	if app.modal == nil {
+		t.Fatal("expected Delete/Keep empty file confirmation modal")
+	}
+	var keepAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Keep empty file" {
+			keepAction = it.Action
+			break
+		}
+	}
+	if keepAction == nil {
+		t.Fatal("expected 'Keep empty file' modal option")
+	}
+	app.modal = nil
+	keepAction()
+	app.closeAgentReview()
+
+	if snap := app.daemonSnapshot(); snap.DirtyDocs < 1 {
+		t.Fatalf("expected DirtyDocs >= 1 after Keep empty file with AutoSaveOnReject=false, got %d", snap.DirtyDocs)
+	}
+	var createdDocFound bool
+	for _, d := range app.docs {
+		if d != nil && sameCanonicalPath(d.Path, createdPath) && d.Dirty() && d.Buffer.String() == "" {
+			createdDocFound = true
+			break
+		}
+	}
+	if !createdDocFound {
+		t.Fatal("expected dirty emptied created.go document registered in app.docs")
+	}
+
+	// Now reject deleted.go and pick "Delete file": file removed cleanly without spawning a Save modal.
+	app.openAgentReview()
+	for i, f := range app.agentReview.Session.Files {
+		if strings.HasSuffix(f.RelPath, "deleted.go") {
+			app.jumpReviewToFile(i)
+			break
+		}
+	}
+	app.reviewRejectCurrentHunk()
+	if app.modal == nil {
+		t.Fatal("expected Delete/Keep modal for deleted.go")
+	}
+	var deleteAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Delete file" {
+			deleteAction = it.Action
+			break
+		}
+	}
+	if deleteAction == nil {
+		t.Fatal("expected 'Delete file' modal option")
+	}
+	app.modal = nil
+	deleteAction()
+	if app.modal != nil {
+		t.Fatalf("unexpected secondary modal after confirming Delete file: %q", app.modal.Title)
+	}
+	if _, err := os.Stat(deletedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted.go removed from disk, err=%v", err)
+	}
+	for _, d := range app.docs {
+		if d != nil && sameCanonicalPath(d.Path, deletedPath) {
+			t.Fatal("deleted.go must not remain open in app.docs after Delete file")
+		}
+	}
+}
+
+func TestReviewFix12_CloseDocumentDiscardClearsReviewCache(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "discard_me.go")
+	orig := "package demo\nvar v = 1\n"
+	disk := "package demo\nvar v = 2\n"
+	if err := os.WriteFile(path, []byte(disk), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(path, orig, true, disk, "Claude")
+
+	// Inline-edit the unopened file in Agent Review, then close review without saving.
+	app.openAgentReview()
+	app.enterReviewInlineEdit(-1)
+	editedDoc := app.agentReview.EditDoc
+	for _, ch := range "DISCARDED" {
+		app.agentReviewEditKey(tcell.NewEventKey(tcell.KeyRune, string(ch), 0), string(ch))
+	}
+	app.closeAgentReview()
+
+	if editedDoc == nil || !editedDoc.Dirty() || !strings.Contains(editedDoc.Buffer.String(), "DISCARDED") {
+		t.Fatalf("expected dirty inline-edited doc containing DISCARDED")
+	}
+
+	// Close the document and choose "Discard".
+	app.closeDocument(editedDoc)
+	if app.modal == nil {
+		t.Fatal("expected Save/Discard modal when closing dirty review-edited doc")
+	}
+	var discardAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Discard" {
+			discardAction = it.Action
+			break
+		}
+	}
+	if discardAction == nil {
+		t.Fatal("expected Discard option in close modal")
+	}
+	app.modal = nil
+	discardAction()
+
+	if snap := app.daemonSnapshot(); snap.DirtyDocs != 0 {
+		t.Fatalf("expected 0 dirty docs after Discard, got %d", snap.DirtyDocs)
+	}
+	if cached := app.cachedReviewDocForPath(path); cached != nil {
+		t.Fatal("expected discarded document evicted from agentReview.Docs cache")
+	}
+
+	// Reopen the file normally: discarded edits MUST NOT reappear!
+	if err := app.open(path); err != nil {
+		t.Fatal(err)
+	}
+	got := app.view().Doc.Buffer.String()
+	if strings.Contains(got, "DISCARDED") || got != disk {
+		t.Fatalf("discarded edit revived on reopen: got %q, want %q", got, disk)
+	}
+	rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(path))
+	if rf == nil || rf.CurrText != disk {
+		t.Fatalf("expected review file entry refreshed from disk after Discard, got %+v", rf)
+	}
+}
+
+func TestReviewFix13_MidTurnAcceptNotRelistedOnTurnFinishGitSync(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	aPath := filepath.Join(root, "a.go")
+	v0 := "package demo\nvar a = 0\n"
+	v1 := "package demo\nvar a = 1\n"
+	v2 := "package demo\nvar a = 2\n"
+	if err := os.WriteFile(aPath, []byte(v0), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "initial")
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPTurnStarted("Claude", "turn-1")
+
+	// Agent edits a.go mid-turn.
+	if err := os.WriteFile(aPath, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(aPath, v0, true, v1, "Claude")
+
+	// User opens review and accepts a.go while the turn is still running.
+	app.openAgentReview()
+	app.reviewAcceptCurrentFile()
+	if len(app.agentReview.Session.Files) != 0 {
+		t.Fatalf("expected 0 pending files after mid-turn accept, got %d", len(app.agentReview.Session.Files))
+	}
+
+	// Drain any pending refreshGit callbacks from onACPFileWritten before testing turn finish.
+	for {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(80 * time.Millisecond):
+			goto drained
+		}
+	}
+drained:
+
+	// Turn finishes -> triggers syncGitAgentChangesAsync(review.SourceACP, "Claude", false).
+	app.onACPTurnFinished("Claude")
+	// Drain the turn-finish Git sync callback and any follow-up updates.
+	gotUpdate := false
+	finishDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(finishDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+			gotUpdate = true
+		case <-time.After(120 * time.Millisecond):
+			if gotUpdate {
+				goto checkedFinish
+			}
+		}
+	}
+checkedFinish:
+	if !gotUpdate {
+		t.Fatal("timed out waiting for onACPTurnFinished Git sync")
+	}
+
+	canon := app.canonicalReviewPath(aPath)
+	if rf := app.agentReview.Session.FileByPath(canon); rf != nil {
+		t.Fatalf("mid-turn accepted file was re-listed by turn-end Git auto-sync: %+v", rf)
+	}
+
+	// Subsequent edit after acceptance (v1 -> v2) MUST be listed with BaseText == v1 (preserving accepted v1)!
+	if err := os.WriteFile(aPath, []byte(v2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPTurnFinished("Claude")
+	secondDeadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(canon) == nil && time.Now().Before(secondDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf := app.agentReview.Session.FileByPath(canon)
+	if rf == nil {
+		t.Fatal("expected post-accept edit (v1 -> v2) to be surfaced in review")
+	}
+	if rf.BaseText != v1 || rf.CurrText != v2 {
+		t.Fatalf("expected incremental diff v1->v2 after prior accept, got base=%q curr=%q", rf.BaseText, rf.CurrText)
 	}
 }
