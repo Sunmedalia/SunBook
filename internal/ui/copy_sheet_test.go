@@ -1,0 +1,640 @@
+package ui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/config"
+	gitservice "sunbook/internal/git"
+	"sunbook/internal/lsp"
+	"sunbook/internal/plugin"
+)
+
+func altC() *tcell.EventKey { return tcell.NewEventKey(tcell.KeyRune, "c", tcell.ModAlt) }
+
+func copySheetRowText(a *App, y int) string {
+	w, _ := a.screen.Size()
+	var b strings.Builder
+	for x := 0; x < w; {
+		ch, _, cw := a.screen.Get(x, y)
+		if ch == "" {
+			ch = " "
+		}
+		if cw < 1 {
+			cw = 1
+		}
+		b.WriteString(ch)
+		x += cw
+	}
+	return b.String()
+}
+
+func TestCopySheetMouseLifecycleAndReloadDoesNotReenable(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"mouseCapture":true,"tabSize":4}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.FilePath = cfgPath
+	rec := &mouseRecordingScreen{Screen: a.screen}
+	a.screen = rec
+	a.draw()
+
+	// Enter Copy Mode and open Native Copy Sheet with sample content.
+	a.key(altM())
+	if !a.copyMode {
+		t.Fatal("Alt+M did not enter Copy Mode")
+	}
+	a.clipboard.SetInternal("line one\nline two")
+	a.key(tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModNone))
+	if a.copySheet == nil {
+		t.Fatal("pressing n in Copy Mode did not open Native Copy Sheet")
+	}
+	if !a.cfg.MouseCapture {
+		t.Fatal("opening Native Copy Sheet mutated a.cfg.MouseCapture")
+	}
+	if rec.disabled != 1 || rec.enabled != 0 {
+		t.Fatalf("expected DisableMouse once without EnableMouse: enabled=%d disabled=%d", rec.enabled, rec.disabled)
+	}
+	cfgDisk, err := config.Load(cfgPath)
+	if err != nil || !cfgDisk.MouseCapture {
+		t.Fatalf("opening Native Copy Sheet altered persisted mouseCapture: capture=%v err=%v", cfgDisk.MouseCapture, err)
+	}
+
+	// Background config reload (including mouseCapture changes) must NOT re-enable mouse while sheet is open.
+	a.applyReloadedConfig(config.Config{
+		FilePath:            cfgPath,
+		MouseCapture:        true,
+		TabSize:             2,
+		CopyModeNativeSheet: config.CopyModeNativeSheetUnconfirmed,
+	}, false, true)
+	if rec.enabled != 0 {
+		t.Fatalf("config reload unexpectedly called EnableMouse while Copy Sheet was open (enabled=%d)", rec.enabled)
+	}
+	a.applyMouseCapture()
+	if rec.enabled != 0 {
+		t.Fatalf("applyMouseCapture unexpectedly enabled mouse while Copy Sheet was open (enabled=%d)", rec.enabled)
+	}
+
+	// Stale mouse events arriving while sheet is open must be ignored cleanly.
+	prevClicks := a.mouseClicks
+	a.mouse(tcell.NewEventMouse(5, 5, tcell.Button1, tcell.ModNone))
+	if a.mouseClicks != prevClicks || a.lastButtons != 0 || a.drag != "" {
+		t.Fatalf("mouse event was not ignored while Copy Sheet was open: clicks=%d buttons=%v drag=%q", a.mouseClicks, a.lastButtons, a.drag)
+	}
+
+	// Pressing 'b' closes the sheet, restores mouse reporting, and STAYS in Copy Mode.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+	if a.copySheet != nil {
+		t.Fatal("pressing b did not close Native Copy Sheet")
+	}
+	if !a.copyMode {
+		t.Fatal("pressing b exited Copy Mode instead of returning to Copy Mode")
+	}
+	if rec.enabled != 1 {
+		t.Fatalf("closing Native Copy Sheet did not restore EnableMouse: enabled=%d", rec.enabled)
+	}
+
+	// Pressing Backspace and Backspace2 (0x7f in xterm.js) also return to Copy Mode.
+	for i, bsKey := range []tcell.Key{tcell.KeyBackspace, tcell.KeyBackspace2} {
+		a.key(tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModNone))
+		if a.copySheet == nil {
+			t.Fatalf("case %d: re-opening Native Copy Sheet via n failed", i)
+		}
+		before := rec.enabled
+		a.key(tcell.NewEventKey(bsKey, "", tcell.ModNone))
+		if a.copySheet != nil || !a.copyMode || rec.enabled != before+1 {
+			t.Fatalf("case %d: Backspace did not return to Copy Mode cleanly: sheet=%v copyMode=%v enabled=%d", i, a.copySheet != nil, a.copyMode, rec.enabled)
+		}
+	}
+
+	// Esc, Enter, q, Alt+C, and Alt+M all close the sheet AND exit Copy Mode when opened from Copy Mode.
+	closeKeys := []*tcell.EventKey{
+		tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone),
+		tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone),
+		tcell.NewEventKey(tcell.KeyRune, "q", tcell.ModNone),
+		altC(),
+		altM(),
+	}
+	for i, k := range closeKeys {
+		if !a.copyMode {
+			a.key(altM())
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModNone))
+		if a.copySheet == nil {
+			t.Fatalf("case %d: Copy Sheet did not open", i)
+		}
+		beforeEnabled := rec.enabled
+		a.key(k)
+		if a.copySheet != nil || a.copyMode {
+			t.Fatalf("case %d: close key did not close sheet and exit Copy Mode: sheet=%v copyMode=%v", i, a.copySheet != nil, a.copyMode)
+		}
+		if rec.enabled != beforeEnabled+1 {
+			t.Fatalf("case %d: close key did not re-enable mouse: %d -> %d", i, beforeEnabled, rec.enabled)
+		}
+	}
+
+	// Alt+C outside Copy Mode opens Native Copy Sheet with ExitCopyOnClose=false and closes without entering Copy Mode.
+	a.key(altC())
+	if a.copySheet == nil || a.copySheet.ExitCopyOnClose {
+		t.Fatalf("Alt+C outside Copy Mode: sheet=%v exitCopy=%v", a.copySheet != nil, a.copySheet != nil && a.copySheet.ExitCopyOnClose)
+	}
+	// Alt+Shift+M closes Native Copy Sheet and toggles global MouseCapture off.
+	a.key(altShiftM())
+	if a.copySheet != nil || a.cfg.MouseCapture {
+		t.Fatalf("Alt+Shift+M did not dismiss Copy Sheet and turn MouseCapture off: sheet=%v capture=%v", a.copySheet != nil, a.cfg.MouseCapture)
+	}
+}
+
+func TestCopySheetBorderlessRenderZeroWireRedrawScrollWrapAndResize(t *testing.T) {
+	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+	w, h := a.screen.Size()
+	bodyH := a.copySheetBodyHeight(h)
+
+	var lines []string
+	lines = append(lines, "\tindented_token 中文测试 🚀")
+	lines = append(lines, strings.Repeat("A", w+20)+"TAIL_MARKER")
+	for i := 2; i < bodyH+10; i++ {
+		lines = append(lines, "row_"+strings.Repeat("x", 4)+string(rune('A'+(i%26))))
+	}
+	content := strings.Join(lines, "\n") + "\n"
+
+	if !a.openCopySheet(content, "Editor", true) {
+		t.Fatal("openCopySheet returned false")
+	}
+	a.draw()
+
+	// Row 0 starts strictly at X=0 with expanded 4-space tab and zero gutter/border/chrome.
+	row0 := strings.TrimRight(copySheetRowText(a, 0), " ")
+	if row0 != "    indented_token 中文测试 🚀" {
+		t.Fatalf("row 0 = %q, want %q", row0, "    indented_token 中文测试 🚀")
+	}
+	// Row 1 wraps cleanly across row 1 and row 2 at X=0.
+	row1 := strings.TrimRight(copySheetRowText(a, 1), " ")
+	if len(row1) != w || strings.Trim(row1, "A") != "" {
+		t.Fatalf("wrapped row 1 unexpected: len=%d text=%q", len(row1), row1)
+	}
+	row2 := strings.TrimRight(copySheetRowText(a, 2), " ")
+	if row2 != strings.Repeat("A", 20)+"TAIL_MARKER" {
+		t.Fatalf("wrapped continuation row 2 = %q, want %q", row2, strings.Repeat("A", 20)+"TAIL_MARKER")
+	}
+	// Footer row (h-1) shows static NATIVE COPY badge and metadata.
+	footer := copySheetRowText(a, h-1)
+	if !strings.Contains(footer, "NATIVE COPY") || !strings.Contains(footer, "Editor") || !strings.Contains(footer, "Wrap:On") {
+		t.Fatalf("unexpected footer row: %q", footer)
+	}
+
+	// CRITICAL FOR WORKBENCH STABILITY: background redraws / notifications emit ZERO bytes on wire.
+	raw.resetOutput()
+	for range 5 {
+		a.notify("background tick")
+		a.draw()
+	}
+	if got := raw.output(); got != "" {
+		t.Fatalf("background draw() while Native Copy Sheet was idle emitted %d wire bytes: %q", len(got), got)
+	}
+
+	// Vertical scroll keys advance Top and redraw cleanly.
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Top != 1 {
+		t.Fatalf("Down did not scroll Top to 1, got %d", a.copySheet.Top)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyPgDn, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Top <= 1 {
+		t.Fatalf("PgDn did not advance Top, got %d", a.copySheet.Top)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyPgUp, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Top != 0 {
+		t.Fatalf("PgUp did not page back to 0, got %d", a.copySheet.Top)
+	}
+	// Legacy terminal uppercase 'G' (ModNone) jumps to bottom; lowercase 'g' returns to top.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "G", tcell.ModNone))
+	a.draw()
+	wantMaxTop := max(0, len(a.copySheet.VisualLines)-bodyH)
+	if a.copySheet.Top != wantMaxTop {
+		t.Fatalf("G Top = %d, want %d", a.copySheet.Top, wantMaxTop)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "g", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Top != 0 {
+		t.Fatalf("g did not return Top to 0, got %d", a.copySheet.Top)
+	}
+
+	// Toggle wrap off ('w') and pan horizontally with Right/Left.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "w", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Wrap {
+		t.Fatal("w did not toggle Wrap off")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Left == 0 {
+		t.Fatal("Right did not pan horizontally when Wrap is off")
+	}
+	pannedRow1 := strings.TrimRight(copySheetRowText(a, 1), " ")
+	if !strings.Contains(pannedRow1, "TAIL_MARKER") {
+		t.Fatalf("horizontal pan did not reveal TAIL_MARKER on row 1: %q", pannedRow1)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Left >= 32 {
+		t.Fatalf("Left did not pan back, Left=%d", a.copySheet.Left)
+	}
+
+	// Resize re-clamps Top/Left on a mock terminal screen.
+	simApp, sim := testApp(t)
+	sim.SetSize(vt.Coord{X: 40, Y: 12})
+	simApp.screen.Sync()
+	simApp.openCopySheet(strings.Repeat("0123456789", 8)+"\nsecond\n", "Editor", false)
+	simApp.draw()
+	simApp.key(tcell.NewEventKey(tcell.KeyRune, "w", tcell.ModNone))
+	simApp.draw()
+	simApp.copySheet.Left = 35
+	simApp.copySheet.Dirty = true
+	simApp.draw()
+	sim.SetSize(vt.Coord{X: 90, Y: 12})
+	simApp.screen.Sync()
+	simApp.draw()
+	if simApp.copySheet.Left != 0 {
+		t.Fatalf("resize to wider terminal did not clamp Left to 0, got %d", simApp.copySheet.Left)
+	}
+}
+
+func TestCopySheetKeyAndPasteIsolation(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	insertSource(a, "immutable editor text\n")
+	a.showTerminal()
+	a.draw()
+	rec := attachRecordingBackend(t, a, a.terminalActive)
+	a.focus = "terminal"
+
+	if !a.openCopySheet("sheet content", "Terminal", false) {
+		t.Fatal("openCopySheet failed")
+	}
+	beforeTerm := rec.String()
+	beforeDoc := a.view().Doc.Buffer.String()
+
+	// Ctrl+C, Ctrl+Shift+C, arbitrary typing, and bracketed paste must be safely swallowed.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModCtrl|tcell.ModShift))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "x", tcell.ModNone))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModNone))
+	a.key(tcell.NewEventKey(tcell.KeyDelete, "", tcell.ModNone))
+	a.paste("pasted payload")
+
+	if a.copySheet == nil {
+		t.Fatal("Ctrl+C or arbitrary keys unexpectedly closed Native Copy Sheet")
+	}
+	if got := a.view().Doc.Buffer.String(); got != beforeDoc {
+		t.Fatalf("editor buffer mutated while Native Copy Sheet was open: %q -> %q", beforeDoc, got)
+	}
+	if got := rec.String(); got != beforeTerm {
+		t.Fatalf("terminal PTY received bytes while Native Copy Sheet was open: %q -> %q", beforeTerm, got)
+	}
+}
+
+func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
+	setHeadlessWebSSHEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DISPLAY", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+		t.Setenv("SSH_TTY", "/dev/pts/0")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
+	}
+
+	t.Run("off mode stays closed and manual triggers open sheet", func(t *testing.T) {
+		setHeadlessWebSSHEnv(t)
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetOff
+		insertSource(a, "manual_sheet_text\n")
+		a.draw()
+
+		a.key(altM())
+		a.draw()
+		if !strings.Contains(statusBarRowText(a), "SHEET") {
+			t.Fatalf("status bar missing clickable SHEET badge in Copy Mode: %q", statusBarRowText(a))
+		}
+		p := a.activeEditorPane()
+		r := a.editorContentRect(p)
+		dragMouse(a, r.X, r.Y, r.X+len("manual_sheet_text"), r.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.message != "" })
+		if a.copySheet != nil {
+			t.Fatal("copyModeNativeSheet=off unexpectedly auto-opened Native Copy Sheet")
+		}
+
+		// Clicking status bar SHEET badge opens Native Copy Sheet with active selection.
+		clickCommand(t, a, "view.copySheet")
+		if a.copySheet == nil || a.copySheet.Raw != "manual_sheet_text" || a.copySheet.Source != "Editor" {
+			t.Fatalf("SHEET badge did not open expected Copy Sheet: %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+		if a.copySheet != nil || a.copyMode {
+			t.Fatalf("Esc did not close sheet and exit Copy Mode: sheet=%v copyMode=%v", a.copySheet != nil, a.copyMode)
+		}
+	})
+
+	t.Run("unconfirmed mode auto-opens on unconfirmed web SSH across all 5 surfaces", func(t *testing.T) {
+		setHeadlessWebSSHEnv(t)
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+
+		// 1. Editor
+		insertSource(a, "editor_surface_copy\n")
+		a.draw()
+		a.key(altM())
+		edCR := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, edCR.X, edCR.Y, edCR.X+len("editor_surface_copy"), edCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if a.copySheet.Raw != "editor_surface_copy" || a.copySheet.Source != "Editor" || !a.copySheet.ExitCopyOnClose {
+			t.Fatalf("Editor Copy Sheet = %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone)) // stay in Copy Mode
+
+		// 2. Terminal
+		a.cfg.Shell = "/bin/sh"
+		a.showTerminal()
+		a.draw()
+		attachRecordingBackend(t, a, a.terminalActive)
+		a.feedTerminalTab(a.terminalActive, []byte("\x1b[2J\x1b[Hterm_surface_copy\r\n"))
+		a.draw()
+		termCR := a.panelRect
+		a.clickTime = time.Time{}
+		dragMouse(a, termCR.X, termCR.Y, termCR.X+len("term_surface_copy")-1, termCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if a.copySheet.Raw != "term_surface_copy" || a.copySheet.Source != "Terminal" {
+			t.Fatalf("Terminal Copy Sheet = %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+
+		// 3. Preview
+		doc := a.view().Doc
+		a.openPluginSplit(&pluginOutcome{
+			doc:     doc,
+			buffer:  doc.Buffer,
+			version: doc.Buffer.Version,
+			result: plugin.Result{
+				Title:   "Preview",
+				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "preview_surface_copy\n"},
+			},
+		})
+		a.draw()
+		waitUpdates(t, a, func() bool { return a.pluginPreview() != nil && len(a.pluginPreview().Rendered) > 0 })
+		a.draw()
+		prevCR := a.previewContentRect(a.pluginPreview())
+		a.clickTime = time.Time{}
+		dragMouse(a, prevCR.X, prevCR.Y, prevCR.X+len("preview_surface_copy")-1, prevCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if a.copySheet.Raw != "preview_surface_copy" || a.copySheet.Source != "Preview" {
+			t.Fatalf("Preview Copy Sheet = %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		a.closePluginSplit()
+
+		// 4. Git Diff (Old & New)
+		pair := gitservice.Comparison{
+			Path:     "diff.go",
+			OldLabel: "HEAD",
+			NewLabel: "Working",
+			Old:      "diff_old_copy\n",
+			New:      "diff_new_copy\n",
+			Patch:    "@@ -1 +1 @@\n-diff_old_copy\n+diff_new_copy\n",
+		}
+		a.comparison = newGitComparison(pair)
+		a.focus = "diff"
+		a.draw()
+		oldCR := a.diffContentRect(a.comparison, 0)
+		a.clickTime = time.Time{}
+		dragMouse(a, oldCR.X, oldCR.Y, oldCR.X+len("diff_old_copy")-1, oldCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if a.copySheet.Raw != "diff_old_copy" || a.copySheet.Source != "Diff (Old)" {
+			t.Fatalf("Diff Old Copy Sheet = %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+
+		newCR := a.diffContentRect(a.comparison, 1)
+		a.clickTime = time.Time{}
+		dragMouse(a, newCR.X, newCR.Y, newCR.X+len("diff_new_copy")-1, newCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if a.copySheet.Raw != "diff_new_copy" || a.copySheet.Source != "Diff (New)" {
+			t.Fatalf("Diff New Copy Sheet = %+v", a.copySheet)
+		}
+		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
+		a.comparison = nil
+
+		// 5. Problems
+		targetPath := filepath.Join(a.root, "diag.go")
+		_ = os.WriteFile(targetPath, []byte("package main\n"), 0600)
+		a.diagnostics[lsp.URI(targetPath)] = lsp.Diagnostics{
+			URI: lsp.URI(targetPath),
+			Diagnostics: []lsp.Diagnostic{{
+				Severity: 1,
+				Message:  "problems_surface_copy",
+				Range:    lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 5}},
+			}},
+		}
+		a.execute("view.problems")
+		a.draw()
+		probPane := a.activePanelPane()
+		probCR := a.problemsContentRect(probPane)
+		a.clickTime = time.Time{}
+		click(a, probCR.X+2, probCR.Y)
+		click(a, probCR.X+2, probCR.Y)
+		click(a, probCR.X+2, probCR.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+		if !strings.Contains(a.copySheet.Raw, "problems_surface_copy") || a.copySheet.Source != "Problems" {
+			t.Fatalf("Problems Copy Sheet = %+v", a.copySheet)
+		}
+	})
+
+	t.Run("unconfirmed mode does NOT auto-open when DA1 confirms OSC 52", func(t *testing.T) {
+		setHeadlessWebSSHEnv(t)
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		if !a.screen.HasClipboard() {
+			t.Fatal("expected DA1 capability 52 to report HasClipboard() == true")
+		}
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+		insertSource(a, "confirmed_osc52\n")
+		a.draw()
+		a.key(altM())
+		r := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, r.X, r.Y, r.X+len("confirmed_osc52"), r.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.message != "" })
+		if a.copySheet != nil {
+			t.Fatalf("unconfirmed mode unexpectedly auto-opened sheet on DA1-confirmed terminal (msg=%q)", a.message)
+		}
+	})
+
+	t.Run("unconfirmed mode does NOT auto-open when local system clipboard succeeds", func(t *testing.T) {
+		binDir := t.TempDir()
+		for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
+			p := filepath.Join(binDir, tool)
+			if err := os.WriteFile(p, []byte("#!/bin/sh\ncat >/dev/null\nexit 0\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir+":/bin:/usr/bin")
+		t.Setenv("DISPLAY", ":0")
+		t.Setenv("SSH_CONNECTION", "")
+		t.Setenv("SSH_TTY", "")
+		t.Setenv("SSH_CLIENT", "")
+
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+		insertSource(a, "local_clipboard_ok\n")
+		a.draw()
+		a.key(altM())
+		r := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, r.X, r.Y, r.X+len("local_clipboard_ok"), r.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.message != "" })
+		if a.copySheet != nil {
+			t.Fatalf("unconfirmed mode unexpectedly auto-opened sheet when local clipboard succeeded (msg=%q)", a.message)
+		}
+	})
+
+	t.Run("unconfirmed mode cancels auto-open if Copy Mode exited before write finishes", func(t *testing.T) {
+		setHeadlessWebSSHEnv(t)
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+		insertSource(a, "stale_async_copy\n")
+		a.draw()
+		a.key(altM())
+		r := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, r.X, r.Y, r.X+len("stale_async_copy"), r.Y)
+		// Immediately exit Copy Mode before async clipboard job posts back.
+		a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+		if a.copySheet != nil {
+			t.Fatal("stale async clipboard write unexpectedly opened Copy Sheet after exiting Copy Mode")
+		}
+	})
+
+	t.Run("always mode opens immediately on drag release even with confirmed OSC 52", func(t *testing.T) {
+		setHeadlessWebSSHEnv(t)
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetAlways
+		insertSource(a, "always_immediate\n")
+		a.draw()
+		a.key(altM())
+		r := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, r.X, r.Y, r.X+len("always_immediate"), r.Y)
+		if a.copySheet == nil || a.copySheet.Raw != "always_immediate" {
+			t.Fatalf("always mode did not immediately open Copy Sheet synchronously: %+v", a.copySheet)
+		}
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 })
+	})
+}
+
+func TestCopySheetDaemonDetachAndTakeoverClearsSheet(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.attached = true
+	a.detachedScreen = newDetachedScreen(80, 24)
+	a.openCopySheet("secret snippet", "Editor", true)
+	if a.copySheet == nil {
+		t.Fatal("expected Copy Sheet to be open")
+	}
+	prevSeq := a.copySheetAutoSeq
+
+	a.releaseAttachedScreen("detach", "", 0, false)
+	if a.copySheet != nil {
+		t.Fatal("releaseAttachedScreen did not clear a.copySheet")
+	}
+	if a.copySheetAutoSeq == prevSeq {
+		t.Fatal("releaseAttachedScreen did not bump copySheetAutoSeq")
+	}
+
+	// Attaching a new client enables mouse cleanly and has no stale sheet.
+	nextTerm := vt.NewMockTerm(vt.MockOptSize{X: 100, Y: 30})
+	nextScr, err := tcell.NewTerminfoScreenFromTty(nextTerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nextScr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nextScr.Fini)
+	rec := &mouseRecordingScreen{Screen: nextScr}
+	a.attachClient(AttachEvent{Screen: rec})
+	if a.copySheet != nil {
+		t.Fatal("attachClient retained stale Copy Sheet")
+	}
+	if rec.enabled == 0 {
+		t.Fatal("attachClient did not enable mouse on newly attached client")
+	}
+}
+
+func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.FilePath = cfgPath
+
+	a.settings()
+	mouseIdx, sheetIdx := -1, -1
+	for i, it := range a.modal.Items {
+		if it.Label == "Mouse Capture" {
+			mouseIdx = i
+		}
+		if it.Label == "Copy Mode Native Sheet…" {
+			sheetIdx = i
+		}
+	}
+	if mouseIdx < 0 || sheetIdx != mouseIdx+1 {
+		t.Fatalf("Copy Mode Native Sheet… should appear directly below Mouse Capture: mouseIdx=%d sheetIdx=%d", mouseIdx, sheetIdx)
+	}
+
+	// Open picker and choose "Unconfirmed (Recommended for Web SSH)".
+	a.modal.Selected = sheetIdx
+	a.modalAccept()
+	if a.modal == nil || a.modal.Title != "Copy Mode Native Sheet" {
+		t.Fatalf("expected Copy Mode Native Sheet modal, got %+v", a.modal)
+	}
+	a.modal.Selected = 1
+	a.modalAccept()
+	if a.cfg.CopyModeNativeSheet != config.CopyModeNativeSheetUnconfirmed {
+		t.Fatalf("CopyModeNativeSheet = %q, want %q", a.cfg.CopyModeNativeSheet, config.CopyModeNativeSheetUnconfirmed)
+	}
+	diskCfg, err := config.Load(cfgPath)
+	if err != nil || diskCfg.CopyModeNativeSheet != config.CopyModeNativeSheetUnconfirmed || diskCfg.TabSize != 2 {
+		t.Fatalf("persisted config = %+v, err=%v", diskCfg, err)
+	}
+
+	// External edit to config.json hot-reloads and updates open Settings modal in place.
+	a.settings()
+	if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2,"copyModeNativeSheet":"always"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !a.reloadConfigFromDisk(true, false) {
+		t.Fatal("reloadConfigFromDisk did not detect copyModeNativeSheet change")
+	}
+	if a.cfg.CopyModeNativeSheet != config.CopyModeNativeSheetAlways {
+		t.Fatalf("hot-reloaded CopyModeNativeSheet = %q, want always", a.cfg.CopyModeNativeSheet)
+	}
+	foundUpdated := false
+	for _, it := range a.modal.Items {
+		if it.Label == "Copy Mode Native Sheet…" && strings.HasPrefix(it.Detail, "Always") {
+			foundUpdated = true
+		}
+	}
+	if !foundUpdated {
+		t.Fatalf("open Settings modal detail did not hot-refresh: %+v", a.modal.Items)
+	}
+}

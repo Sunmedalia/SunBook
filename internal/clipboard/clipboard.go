@@ -158,6 +158,13 @@ func (c *Clipboard) SetInternal(s string) {
 	c.mu.Unlock()
 }
 
+// Internal returns the last text recorded in the process-local clipboard.
+func (c *Clipboard) Internal() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Text
+}
+
 func commands() (read, write []string) {
 	if runtime.GOOS == "darwin" {
 		return []string{"pbpaste"}, []string{"pbcopy"}

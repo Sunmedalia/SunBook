@@ -119,6 +119,12 @@ func (a *App) draw() {
 	a.beginRenderFrame()
 	a.layout()
 	w, h := a.screen.Size()
+	if a.copySheet != nil {
+		if a.drawCopySheet(w, h) {
+			a.screen.Show()
+		}
+		return
+	}
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
 	a.buttons = a.buttons[:0]

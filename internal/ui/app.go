@@ -455,6 +455,8 @@ type App struct {
 	copySel                               surfaceSelection
 	copySurfaceDrag                       surfaceDragState
 	copyEditorDrag                        copyEditorDragState
+	copySheet                             *copySheetState
+	copySheetAutoSeq                      uint64
 	configSync                            mouseCaptureFileState
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
@@ -719,7 +721,16 @@ func (a *App) Run() error {
 				a.clearTerminalSelectDrag()
 				a.dragDivider = nil
 				a.hoverDivider = nil
-				a.screen.Sync()
+				if a.copySheet != nil {
+					w, h := a.screen.Size()
+					if a.copySheet.LastW != w || a.copySheet.LastH != h {
+						a.copySheet.Dirty = true
+						a.copySheet.NeedsClear = true
+						a.screen.Sync()
+					}
+				} else {
+					a.screen.Sync()
+				}
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
 				}

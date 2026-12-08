@@ -578,7 +578,7 @@ func (a *App) copyTerminalSelectionKeepFor(tab *terminalTab) bool {
 		a.clearTerminalSelection(tab)
 		return false
 	}
-	a.copyTerminalText(selected)
+	a.commitCopyModeCopy(selected, "Terminal", true)
 	return true
 }
 

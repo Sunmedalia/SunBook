@@ -70,6 +70,8 @@ func (a *App) registerCommands() {
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
+		{"view.copySheet", "View: Open Native Copy Sheet (clean full-screen browser select)", "alt+c", a.openCopySheetCommand},
+		{"view.copyModeNativeSheet", "Preferences: Copy Mode Native Sheet…", "", a.chooseCopyModeNativeSheet},
 		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+shift+m", a.toggleMouseCapture},
 		{"view.compactUI", "Preferences: Toggle Compact UI", "", a.toggleCompactUI},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
@@ -484,6 +486,7 @@ Drag / 2x / 3x click     Select chars / word / line (Shift or Select Mode bypass
 Select / Select On       Copy Mode for mouse-reporting TUIs (pi, vim, tmux): drag or arrows+Space, Enter/y copy, Esc exit
 Ctrl+Shift+C / V         Copy terminal selection (or enter Select Mode in app-mouse TUIs) / paste clipboard (or right-click)
 Alt+M                    Toggle Content Copy Mode (bounded select & copy inside content boxes; TUI stays clickable)
+Alt+C / n (Copy Mode)    Open Native Copy Sheet (borderless full-screen view with mouse off for browser select; Esc/Enter done, b back, w wrap)
 Alt+Shift+M              Toggle global mouse capture (off = host terminal selects/copies; fallback without OSC 52)
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
 Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
@@ -686,6 +689,17 @@ func (a *App) writeClipboard(s string, cut bool) {
 // writeClipboardThen runs done on the UI loop once the clipboard write has
 // finished, whichever path (system, OSC 52 or internal) it ended up using.
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	var wrapped func(bool, osc52Support)
+	if done != nil {
+		wrapped = func(bool, osc52Support) { done() }
+	}
+	a.writeClipboardWithOutcome(s, cut, wrapped)
+}
+
+// writeClipboardWithOutcome runs done on the UI loop once the clipboard write
+// finishes, reporting whether the local system clipboard succeeded and which
+// OSC 52 delivery level was used.
+func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK bool, sent osc52Support)) {
 	originGen := a.clientGen
 	originScreen := a.screen
 	sameTerminal := func() bool {
@@ -707,16 +721,18 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 			ok := a.clipboard.Write(s)
 			a.post(func() {
 				defer a.finishClipboardJob()
+				finalSent := oscSent
 				if done != nil {
-					defer done()
+					defer func() {
+						done(ok, finalSent)
+					}()
 				}
 				if !sameTerminal() {
 					return
 				}
-				sent := oscSent
 				support := a.osc52Capability()
 				if !ok && !oscAttempted && support != osc52Unsupported && clipboard.CanOSC52(s) && a.emitOSC52(s, support) {
-					sent = support
+					finalSent = support
 				}
 				if ok {
 					if !cut {
@@ -724,8 +740,8 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					}
 					return
 				}
-				if sent != osc52Unsupported {
-					a.notify(a.osc52ClipboardNotice(cut, sent))
+				if finalSent != osc52Unsupported {
+					a.notify(a.osc52ClipboardNotice(cut, finalSent))
 					return
 				}
 				if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
@@ -809,7 +825,7 @@ func (a *App) readClipboard() {
 	})
 }
 func (a *App) paste(s string) {
-	if s == "" {
+	if s == "" || a.copySheet != nil {
 		return
 	}
 	if a.terminalMenu != nil {

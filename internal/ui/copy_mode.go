@@ -175,6 +175,7 @@ func (a *App) resetCopyModeState() {
 	a.clearCopyOwnerSelection()
 	a.copyHoverBox = copyBoxRef{}
 	a.copyMode = false
+	a.copySheetAutoSeq++
 }
 
 func (a *App) copyModeToggleHint() string {
@@ -208,7 +209,7 @@ func (a *App) toggleCopyMode() {
 	a.copyMode = true
 	a.copyHoverBox = copyBoxRef{}
 	a.invalidate()
-	a.notify("Copy Mode on · Drag / 2x / 3x inside content boxes to select & copy · " + a.copyModeToggleHint() + " / Esc exit")
+	a.notify("Copy Mode on · Drag / 2x / 3x inside content boxes to select & copy · n Native Sheet · " + a.copyModeToggleHint() + " / Esc exit")
 }
 
 func (a *App) exitCopyMode() {
@@ -362,6 +363,99 @@ func (a *App) validateCopyTerminalSelection(tab *terminalTab) bool {
 	return true
 }
 
+func copySurfaceSourceLabel(sel surfaceSelection) string {
+	switch sel.Kind {
+	case copyBoxPreview:
+		return "Preview"
+	case copyBoxDiff:
+		if sel.DiffPane == 1 {
+			return "Diff (New)"
+		}
+		return "Diff (Old)"
+	case copyBoxProblems:
+		return "Problems"
+	default:
+		return "Selection"
+	}
+}
+
+func (a *App) commitCopyModeCopy(selected, source string, isTerminal bool) {
+	if selected == "" {
+		return
+	}
+	a.copySheetAutoSeq++
+	sheetSeq := a.copySheetAutoSeq
+	originGen := a.clientGen
+	originScreen := a.screen
+	a.maybeAutoOpenCopySheetImmediate(selected, source)
+	if isTerminal {
+		a.termCopySeq++
+		termSeq := a.termCopySeq
+		a.termPasteReady = false
+		a.writeClipboardWithOutcome(selected, false, func(systemOK bool, sent osc52Support) {
+			if termSeq == a.termCopySeq {
+				a.termPasteReady = true
+			}
+			a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, systemOK, sent)
+		})
+		return
+	}
+	a.writeClipboardWithOutcome(selected, false, func(systemOK bool, sent osc52Support) {
+		a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, systemOK, sent)
+	})
+}
+
+func (a *App) extractActiveCopySelection() (string, string, bool) {
+	a.validateCopySurfaceSelection()
+	switch a.focus {
+	case "editor":
+		if a.comparing() {
+			if a.copySel.Active {
+				if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
+					return sel, copySurfaceSourceLabel(a.copySel), true
+				}
+			}
+			return "", "", false
+		}
+		if sel := editorNonEmptySelectedText(a.view()); sel != "" {
+			return sel, "Editor", true
+		}
+	case "terminal":
+		if a.validateCopyTerminalSelection(a.terminalActive) && a.isTerminalTabVisible(0, a.terminalActive) {
+			if sel := extractTerminalSelection(a.terminalActive); sel != "" {
+				return sel, "Terminal", true
+			}
+		}
+	case "markdown", "diff", "problems":
+		if a.copySel.Active {
+			if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
+				return sel, copySurfaceSourceLabel(a.copySel), true
+			}
+		}
+	}
+	// Fallback to whichever currently visible content box owns an active Copy Mode selection.
+	if a.copySel.Active {
+		if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
+			return sel, copySurfaceSourceLabel(a.copySel), true
+		}
+	}
+	if a.copyOwner.Kind == copyBoxTerminal &&
+		a.isTerminalTabVisible(a.copyOwner.PaneID, a.copyOwner.TermTab) &&
+		a.validateCopyTerminalSelection(a.copyOwner.TermTab) {
+		if sel := extractTerminalSelection(a.copyOwner.TermTab); sel != "" {
+			return sel, "Terminal", true
+		}
+	}
+	if a.copyOwner.Kind == copyBoxEditor {
+		if p, ok := a.isEditorDocVisible(a.copyOwner.PaneID, a.copyOwner.Doc); ok {
+			if sel := editorNonEmptySelectedText(p.activeView()); sel != "" {
+				return sel, "Editor", true
+			}
+		}
+	}
+	return "", "", false
+}
+
 func (a *App) copyActiveSelectionForFocus() bool {
 	a.validateCopySurfaceSelection()
 	switch a.focus {
@@ -370,7 +464,7 @@ func (a *App) copyActiveSelectionForFocus() bool {
 			return a.copySurfaceSelectionNow()
 		}
 		if sel := editorNonEmptySelectedText(a.view()); sel != "" {
-			a.writeClipboard(sel, false)
+			a.commitCopyModeCopy(sel, "Editor", false)
 			return true
 		}
 	case "terminal":
@@ -394,7 +488,7 @@ func (a *App) copyActiveSelectionForFocus() bool {
 	if a.copyOwner.Kind == copyBoxEditor {
 		if p, ok := a.isEditorDocVisible(a.copyOwner.PaneID, a.copyOwner.Doc); ok {
 			if sel := editorNonEmptySelectedText(p.activeView()); sel != "" {
-				a.writeClipboard(sel, false)
+				a.commitCopyModeCopy(sel, "Editor", false)
 				return true
 			}
 		}
@@ -402,9 +496,10 @@ func (a *App) copyActiveSelectionForFocus() bool {
 	return false
 }
 
-// handleCopyModeKey intercepts Esc (to exit Copy Mode without closing Diff/Preview)
-// and Ctrl+C / Ctrl+Shift+C / Enter (to re-copy an active selection without mutating
-// editor buffers or sending ^C / CR to terminals) when focus is on a content box.
+// handleCopyModeKey intercepts Esc (to exit Copy Mode without closing Diff/Preview),
+// n (to open the Native Copy Sheet), and Ctrl+C / Ctrl+Shift+C / Enter (to re-copy
+// an active selection without mutating editor buffers or sending ^C / CR to terminals)
+// when focus is on a content box.
 func (a *App) handleCopyModeKey(e *tcell.EventKey, name string) bool {
 	if !a.copyMode {
 		return false
@@ -419,6 +514,16 @@ func (a *App) handleCopyModeKey(e *tcell.EventKey, name string) bool {
 	}
 	if !isCopyContentFocus(a.focus) {
 		return false
+	}
+	if name == "n" {
+		if sel, src, ok := a.extractActiveCopySelection(); ok {
+			a.openCopySheet(sel, src, true)
+		} else if clip := a.clipboard.Internal(); clip != "" {
+			a.openCopySheet(clip, "Clipboard", true)
+		} else {
+			a.notify("Nothing selected or copied yet")
+		}
+		return true
 	}
 	if name == "ctrl+c" || name == "ctrl+shift+c" || name == "enter" {
 		// Always consume Ctrl+C / Ctrl+Shift+C / Enter inside content boxes while
@@ -866,7 +971,7 @@ func (a *App) finishCopyEditorDrag() {
 	}
 	if selected := editorNonEmptySelectedText(v); selected != "" {
 		a.copyOwner = copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc}
-		a.writeClipboard(selected, false)
+		a.commitCopyModeCopy(selected, "Editor", false)
 		return
 	}
 	if a.copyOwner.Kind == copyBoxEditor && a.copyOwner.PaneID == p.ID {
@@ -887,7 +992,7 @@ func (a *App) finishCopyTerminalDrag(tab *terminalTab) {
 		return
 	}
 	a.recordTerminalSelectionValidation(tab)
-	a.copyTerminalText(selected)
+	a.commitCopyModeCopy(selected, "Terminal", true)
 }
 
 // Unified read-only surface selection engine (Markdown/Plugin Preview, Git Diff, Problems).
@@ -1654,7 +1759,7 @@ func (a *App) copySurfaceSelectionNow() bool {
 	if selected == "" {
 		return false
 	}
-	a.writeClipboard(selected, false)
+	a.commitCopyModeCopy(selected, copySurfaceSourceLabel(a.copySel), false)
 	return true
 }
 
@@ -1664,7 +1769,7 @@ func (a *App) finishSurfaceSelectDrag() {
 		return
 	}
 	if selected := a.extractSurfaceSelection(a.copySel); selected != "" {
-		a.writeClipboard(selected, false)
+		a.commitCopyModeCopy(selected, copySurfaceSourceLabel(a.copySel), false)
 	} else {
 		a.copySel = surfaceSelection{}
 		if a.copyOwner.Kind == copyBoxPreview || a.copyOwner.Kind == copyBoxDiff || a.copyOwner.Kind == copyBoxProblems {
@@ -1801,7 +1906,7 @@ func (a *App) handleCopyModeRightClick(x, y int) bool {
 		if p := a.findPane(ref.PaneID); p != nil && p.Kind == paneEditor {
 			a.setActivePane(p)
 			if sel := editorNonEmptySelectedText(p.activeView()); sel != "" {
-				a.writeClipboard(sel, false)
+				a.commitCopyModeCopy(sel, "Editor", false)
 				return true
 			}
 		}
