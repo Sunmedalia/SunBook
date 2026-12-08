@@ -96,8 +96,9 @@ type RemoteBackend struct {
 	toolProgress   map[uint64]func(toolmgr.ProgressEvent)
 	toolCfg        *protocol.HostConfigureToolsParams
 
-	watcherMu sync.Mutex
-	watcher   *RemoteWatcher
+	watchGenSeq atomic.Uint64
+	watcherMu   sync.Mutex
+	watcher     *RemoteWatcher
 
 	ports *portManager
 
@@ -1487,7 +1488,8 @@ func (r *RemoteBackend) NewWatcher() (workspace.Watcher, error) {
 		// Older remote servers without watch.v1 fall back seamlessly to adaptive remote polling.
 		return nil, nil
 	}
-	w := newRemoteWatcher(r, conn, connGen, defaultRemoteWatchSyncDebounce)
+	watcherID := r.watchGenSeq.Add(1)
+	w := newRemoteWatcher(r, watcherID, conn, connGen, defaultRemoteWatchSyncDebounce)
 	r.watcherMu.Lock()
 	prev := r.watcher
 	r.watcher = w

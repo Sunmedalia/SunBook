@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -130,6 +131,11 @@ func (a *App) resolvedGitRoot() string {
 	if a.git.Root == "" {
 		return ""
 	}
+	if a.isRemote() {
+		// Never run local filepath.EvalSymlinks on remote paths; let the remote
+		// server resolve symlinks on its own filesystem.
+		return stdpath.Clean(strings.ReplaceAll(a.git.Root, "\\", "/"))
+	}
 	ux := a.ensureGitUX()
 	if ux.rawRoot == a.git.Root && ux.resolvedRoot != "" {
 		return ux.resolvedRoot
@@ -150,6 +156,24 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 	root := a.resolvedGitRoot()
 	if root == "" {
 		return "", false
+	}
+	if a.isRemote() {
+		clean := stdpath.Clean(strings.ReplaceAll(docPath, "\\", "/"))
+		if clean == root {
+			return "", false
+		}
+		prefix := root
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if !strings.HasPrefix(clean, prefix) {
+			return "", false
+		}
+		rel := strings.TrimPrefix(clean, prefix)
+		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", false
+		}
+		return rel, true
 	}
 	clean := filepath.Clean(docPath)
 	rel, err := filepath.Rel(root, clean)

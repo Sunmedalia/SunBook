@@ -22,7 +22,7 @@ func detectListeningPorts(ctx context.Context, _ bool) protocol.NetListPortsResu
 	}
 	pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(pctx, lsofBin, "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn").Output()
+	out, err := exec.CommandContext(pctx, lsofBin, "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcutn").Output()
 	if err != nil && len(out) == 0 {
 		// lsof exits with code 1 when no matching listening sockets exist for the user.
 		return protocol.NetListPortsResult{
@@ -31,7 +31,7 @@ func detectListeningPorts(ctx context.Context, _ bool) protocol.NetListPortsResu
 		}
 	}
 	return protocol.NetListPortsResult{
-		Ports:   parseDarwinLsofPorts(string(out)),
+		Ports:   parseDarwinLsofPorts(string(out), os.Getuid()),
 		Source:  "lsof",
 		Limited: os.Geteuid() != 0,
 	}

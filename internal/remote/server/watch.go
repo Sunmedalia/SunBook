@@ -119,6 +119,9 @@ func (mw *managedWatcher) sync(p protocol.WatchSyncParams) (protocol.WatchSyncRe
 
 	var gitDirs []string
 	if gr, ok := sanitizeWatchPath(p.GitRoot); ok {
+		if real, err := filepath.EvalSymlinks(gr); err == nil && real != "" {
+			gr = real
+		}
 		gitDirs = workspace.ResolveGitWatchDirs(gr)
 	}
 
@@ -345,16 +348,66 @@ func (mw *managedWatcher) pump() {
 }
 
 func (c *clientSession) syncWatch(p protocol.WatchSyncParams) (protocol.WatchSyncResult, error) {
+	c.watchOpMu.Lock()
+	defer c.watchOpMu.Unlock()
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return protocol.WatchSyncResult{}, errors.New("session closed")
 	}
+	opts := c.srv.watchOpts
+	// Reject stale watch.sync RPCs belonging to a watcher generation that was
+	// already closed (for example, when watch.close arrived before a delayed
+	// initial watch.sync ran on the server).
+	if p.WatcherID > 0 && p.WatcherID <= c.closedWatchID {
+		c.mu.Unlock()
+		return protocol.WatchSyncResult{
+			SyncID:   p.SyncID,
+			Degraded: true,
+			MaxDirs:  opts.maxDirs,
+		}, nil
+	}
+	if p.WatcherID == 0 && p.SyncID > 0 && p.SyncID <= c.closedLegacySync {
+		c.mu.Unlock()
+		return protocol.WatchSyncResult{
+			SyncID:   p.SyncID,
+			Degraded: true,
+			MaxDirs:  opts.maxDirs,
+		}, nil
+	}
+	if p.WatcherID > 0 && c.watcher != nil && p.WatcherID < c.watcherID {
+		c.mu.Unlock()
+		return protocol.WatchSyncResult{
+			SyncID:   p.SyncID,
+			Degraded: true,
+			MaxDirs:  opts.maxDirs,
+		}, nil
+	}
+	if c.watcher != nil && p.WatcherID == c.watcherID && p.SyncID > 0 && p.SyncID < c.watcherLastSync {
+		degraded := c.watcher.isDegraded()
+		c.mu.Unlock()
+		return protocol.WatchSyncResult{
+			SyncID:   p.SyncID,
+			Degraded: degraded,
+			MaxDirs:  opts.maxDirs,
+		}, nil
+	}
+	var oldMW *managedWatcher
+	if p.WatcherID > 0 && c.watcher != nil && p.WatcherID > c.watcherID {
+		oldMW = c.watcher
+		c.watcher = nil
+		c.watcherID = 0
+		c.watcherLastSync = 0
+	}
 	mw := c.watcher
 	c.mu.Unlock()
 
+	if oldMW != nil {
+		oldMW.stop()
+	}
+
 	if mw == nil {
-		opts := c.srv.watchOpts
 		created, err := newManagedWatcher(c, opts)
 		if err != nil {
 			return protocol.WatchSyncResult{
@@ -369,25 +422,49 @@ func (c *clientSession) syncWatch(p protocol.WatchSyncParams) (protocol.WatchSyn
 			created.stop()
 			return protocol.WatchSyncResult{}, errors.New("session closed")
 		}
-		if c.watcher == nil {
-			c.watcher = created
-			mw = created
-		} else {
-			mw = c.watcher
-			c.mu.Unlock()
-			created.stop()
-			return mw.sync(p)
+		c.watcher = created
+		c.watcherID = p.WatcherID
+		c.watcherLastSync = p.SyncID
+		mw = created
+		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		if c.watcher == mw && p.SyncID > c.watcherLastSync {
+			c.watcherLastSync = p.SyncID
 		}
 		c.mu.Unlock()
 	}
+
 	return mw.sync(p)
 }
 
-func (c *clientSession) closeWatch() {
+func (c *clientSession) closeWatch(p protocol.WatchCloseParams) {
+	c.watchOpMu.Lock()
+	defer c.watchOpMu.Unlock()
+
 	c.mu.Lock()
-	mw := c.watcher
-	c.watcher = nil
+	var mw *managedWatcher
+	if p.WatcherID > 0 {
+		if p.WatcherID > c.closedWatchID {
+			c.closedWatchID = p.WatcherID
+		}
+		if c.watcher != nil && (c.watcherID == 0 || c.watcherID <= p.WatcherID) {
+			mw = c.watcher
+			c.watcher = nil
+			c.watcherID = 0
+			c.watcherLastSync = 0
+		}
+	} else {
+		if p.SyncID > c.closedLegacySync {
+			c.closedLegacySync = p.SyncID
+		}
+		mw = c.watcher
+		c.watcher = nil
+		c.watcherID = 0
+		c.watcherLastSync = 0
+	}
 	c.mu.Unlock()
+
 	if mw != nil {
 		mw.stop()
 	}

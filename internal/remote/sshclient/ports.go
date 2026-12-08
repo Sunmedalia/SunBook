@@ -845,6 +845,15 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 		})
 	}
 
+	bridgeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+			abortBoth()
+		case <-bridgeDone:
+		}
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -872,6 +881,7 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 		}
 	}()
 	wg.Wait()
+	close(bridgeDone)
 }
 
 func (pm *portManager) SupportsPortDetection() bool {

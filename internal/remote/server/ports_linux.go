@@ -43,13 +43,21 @@ func detectListeningPorts(ctx context.Context, _ bool) protocol.NetListPortsResu
 	ports := make([]workspace.RemoteListeningPort, 0, len(rawEntries))
 	for _, e := range rawEntries {
 		info := inodeOwner[e.Inode]
+		var uidPtr *int
+		owned := false
+		if e.UIDKnown {
+			u := e.UID
+			uidPtr = &u
+			owned = e.UID == selfUID
+		}
 		ports = append(ports, workspace.RemoteListeningPort{
 			Port:        e.Port,
 			BindAddress: e.BindAddress,
 			Protocol:    e.Protocol,
 			PID:         info.pid,
+			UID:         uidPtr,
 			Process:     info.comm,
-			OwnedBySelf: e.UID == selfUID,
+			OwnedBySelf: owned,
 		})
 	}
 	return protocol.NetListPortsResult{

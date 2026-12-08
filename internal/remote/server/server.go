@@ -313,7 +313,11 @@ func (t *managedTunnel) stop() {
 			_ = t.conn.Close()
 		}
 		if t.stream != nil {
-			_ = t.stream.Close()
+			if t.stream.IsBothClosed() {
+				_ = t.stream.Close()
+			} else {
+				_ = t.stream.Reset()
+			}
 		}
 	})
 }
@@ -341,7 +345,12 @@ type clientSession struct {
 	openingLSP           map[uint32]*openingLSPState
 	canceledLSPStreams   map[uint32]struct{}
 	tunnels              map[uint32]*managedTunnel
+	watchOpMu            sync.Mutex
 	watcher              *managedWatcher
+	watcherID            uint64
+	watcherLastSync      uint64
+	closedWatchID        uint64
+	closedLegacySync     uint64
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
@@ -361,6 +370,44 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		canceledLSPStreams:   make(map[uint32]struct{}),
 		tunnels:              make(map[uint32]*managedTunnel),
 	}
+}
+
+// ActiveTunnels returns the number of currently active net.dial tunnels across
+// all connected client sessions.
+func (s *Server) ActiveTunnels() int {
+	s.mu.Lock()
+	sessions := make([]*clientSession, 0, len(s.sessions))
+	for cs := range s.sessions {
+		sessions = append(sessions, cs)
+	}
+	s.mu.Unlock()
+	total := 0
+	for _, cs := range sessions {
+		cs.mu.Lock()
+		total += len(cs.tunnels)
+		cs.mu.Unlock()
+	}
+	return total
+}
+
+// ActiveWatchers returns the number of currently active OS file watchers across
+// all connected client sessions.
+func (s *Server) ActiveWatchers() int {
+	s.mu.Lock()
+	sessions := make([]*clientSession, 0, len(s.sessions))
+	for cs := range s.sessions {
+		sessions = append(sessions, cs)
+	}
+	s.mu.Unlock()
+	total := 0
+	for _, cs := range sessions {
+		cs.mu.Lock()
+		if cs.watcher != nil {
+			total++
+		}
+		cs.mu.Unlock()
+	}
+	return total
 }
 
 func (c *clientSession) setRPCConn(conn *jsonrpc2.Conn) {

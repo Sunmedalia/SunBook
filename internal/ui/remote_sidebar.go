@@ -82,12 +82,10 @@ func (a *App) remoteRows() []remoteRow {
 			Detail: "f / p to manage",
 			Action: a.promptForwardPort,
 		})
-		forwardedRemotePorts := make(map[int]bool, len(forwards))
+		forwardedEndpoints := make(map[string]bool, len(forwards))
 		for _, f := range forwards {
 			fCopy := f
-			if isLoopbackHost(fCopy.Spec.RemoteHost) {
-				forwardedRemotePorts[fCopy.Spec.RemotePort] = true
-			}
+			forwardedEndpoints[remoteEndpointKey(fCopy.Spec.RemoteHost, fCopy.Spec.RemotePort)] = true
 			localLbl := fmt.Sprintf(":%d", fCopy.ActualLocalPort)
 			if fCopy.ActualLocalPort == 0 {
 				localLbl = "unbound"
@@ -126,16 +124,21 @@ func (a *App) remoteRows() []remoteRow {
 		var detectedRows []remoteRow
 		for _, dp := range r.detectedPorts {
 			dp := dp
-			if forwardedRemotePorts[dp.Port] {
+			remoteHost := remoteDialHostForListeningPort(dp)
+			if forwardedEndpoints[remoteEndpointKey(remoteHost, dp.Port)] {
 				continue
 			}
 			proc := dp.Process
 			if proc == "" {
 				proc = dp.BindAddress
 			}
-			label := fmt.Sprintf(":%d", dp.Port)
-			detail := proc + " · Enter to forward"
-			if !matches(label, proc, dp.BindAddress) {
+			label := formatDetectedPortLabel(dp)
+			detail := proc
+			if dp.BindAddress != "" && dp.BindAddress != "127.0.0.1" && dp.BindAddress != "0.0.0.0" && dp.Process != "" {
+				detail += " · " + dp.BindAddress
+			}
+			detail += " · Enter to forward"
+			if !matches(label, proc, dp.BindAddress, remoteHost) {
 				continue
 			}
 			detectedRows = append(detectedRows, remoteRow{
@@ -144,10 +147,6 @@ func (a *App) remoteRows() []remoteRow {
 				Detail: detail,
 				Host:   t.Host,
 				Action: func() {
-					remoteHost := "127.0.0.1"
-					if dp.BindAddress == "::1" {
-						remoteHost = "::1"
-					}
 					a.forwardPortWithSecurityCheck(workspace.PortForwardSpec{
 						RemoteHost: remoteHost,
 						RemotePort: dp.Port,

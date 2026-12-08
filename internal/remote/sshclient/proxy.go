@@ -30,10 +30,15 @@ type muxNetConn struct {
 	remote string
 }
 
-func (c *muxNetConn) Read(p []byte) (int, error)       { return c.stream.Read(p) }
-func (c *muxNetConn) Write(p []byte) (int, error)      { return c.stream.Write(p) }
-func (c *muxNetConn) Close() error                     { return c.stream.Close() }
-func (c *muxNetConn) CloseWrite() error                { return c.stream.CloseWrite() }
+func (c *muxNetConn) Read(p []byte) (int, error)  { return c.stream.Read(p) }
+func (c *muxNetConn) Write(p []byte) (int, error) { return c.stream.Write(p) }
+func (c *muxNetConn) Close() error {
+	if c.stream.IsBothClosed() {
+		return c.stream.Close()
+	}
+	return c.stream.Reset()
+}
+func (c *muxNetConn) CloseWrite() error { return c.stream.CloseWrite() }
 func (c *muxNetConn) LocalAddr() net.Addr              { return muxAddr("sunbook-local") }
 func (c *muxNetConn) RemoteAddr() net.Addr             { return muxAddr(c.remote) }
 func (c *muxNetConn) SetDeadline(time.Time) error      { return nil }
@@ -57,7 +62,7 @@ func (r *RemoteBackend) dialRemoteTCP(ctx context.Context, network, address stri
 		Network:  network,
 		Address:  address,
 	}, &res); err != nil {
-		_ = st.Close()
+		_ = st.Reset()
 		return nil, err
 	}
 	return &muxNetConn{stream: st, remote: address}, nil

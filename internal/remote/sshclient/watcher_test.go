@@ -275,3 +275,99 @@ func TestRemoteWatcherLegacyServerCompatibility(t *testing.T) {
 		t.Fatal("timed out waiting for Events channel to close on unsupported fallback")
 	}
 }
+
+func TestRemoteWatcherCloseDuringDelayedInitialSyncSendsWatchClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c1, s1 := net.Pipe()
+	srvMux := mux.NewServer(s1)
+	defer srvMux.Close()
+
+	syncEntered := make(chan protocol.WatchSyncParams, 1)
+	releaseSync := make(chan struct{})
+	closeReceived := make(chan protocol.WatchCloseParams, 1)
+
+	h := jsonrpc2.AsyncHandler(jsonrpc2.HandlerWithError(func(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case protocol.MethodAuthHello:
+			return protocol.AuthHelloResult{
+				ProtocolVersion: protocol.ProtocolVersion,
+				ServerVersion:   "0.5.8",
+				OS:              "linux",
+				Arch:            "amd64",
+				Home:            "/home/u",
+				PID:             102,
+				Capabilities:    []string{protocol.CapWatchV1},
+			}, nil
+		case protocol.MethodWatchSync:
+			var p protocol.WatchSyncParams
+			if req.Params != nil {
+				_ = json.Unmarshal(*req.Params, &p)
+			}
+			syncEntered <- p
+			<-releaseSync
+			return protocol.WatchSyncResult{SyncID: p.SyncID, Watched: 1}, nil
+		case protocol.MethodWatchClose:
+			var p protocol.WatchCloseParams
+			if req.Params != nil {
+				_ = json.Unmarshal(*req.Params, &p)
+			}
+			closeReceived <- p
+			return protocol.BoolResult{Value: true}, nil
+		}
+		return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
+	}))
+	_ = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), h, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+
+	rb, err := NewRemoteBackendFromConn(ctx, c1, "tok", "0.5.8", workspace.Target{Host: "delayed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	w, err := rb.NewWatcher()
+	if err != nil || w == nil {
+		t.Fatalf("NewWatcher failed: (%v, %v)", w, err)
+	}
+	w.SyncDirs([]string{"/home/u/proj"})
+
+	// Wait until the first watch.sync has reached the server, while its response
+	// is still intentionally blocked (so client hasSynced is still false).
+	var syncParams protocol.WatchSyncParams
+	select {
+	case syncParams = <-syncEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial watch.sync to reach server")
+	}
+	if syncParams.WatcherID == 0 || syncParams.SyncID == 0 {
+		t.Fatalf("expected non-zero WatcherID and SyncID on watch.sync, got %+v", syncParams)
+	}
+
+	// Close the watcher BEFORE the initial watch.sync response returns.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- w.Close()
+	}()
+
+	var closeParams protocol.WatchCloseParams
+	select {
+	case closeParams = <-closeReceived:
+	case <-time.After(3 * time.Second):
+		close(releaseSync)
+		t.Fatal("expected Close() to send watch.close even when initial watch.sync response had not arrived")
+	}
+	if closeParams.WatcherID != syncParams.WatcherID || closeParams.SyncID != syncParams.SyncID {
+		t.Fatalf("watch.close mismatch: got %+v, want WatcherID=%d SyncID=%d", closeParams, syncParams.WatcherID, syncParams.SyncID)
+	}
+	close(releaseSync)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not return")
+	}
+}

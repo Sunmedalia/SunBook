@@ -72,6 +72,7 @@ type RemoteListeningPort struct {
 	BindAddress string `json:"bindAddress"`
 	Protocol    string `json:"protocol"`
 	PID         int    `json:"pid,omitempty"`
+	UID         *int   `json:"uid,omitempty"`
 	Process     string `json:"process,omitempty"`
 	OwnedBySelf bool   `json:"ownedBySelf,omitempty"`
 }

@@ -448,6 +448,10 @@ type Stream struct {
 
 	sendMu    sync.Mutex
 	closeSent bool
+	resetSent bool
+
+	resetOnce sync.Once
+	resetCh   chan struct{}
 }
 
 func newStream(s *Session, id uint32, control bool) *Stream {
@@ -462,6 +466,7 @@ func newStream(s *Session, id uint32, control bool) *Stream {
 		readNotify: make(chan struct{}, 1),
 		sendWindow: win,
 		winNotify:  make(chan struct{}, 1),
+		resetCh:    make(chan struct{}),
 	}
 }
 
@@ -474,6 +479,25 @@ func (st *Stream) IsRemoteClosed() bool {
 	closed := st.remoteEOF || st.readErr != nil
 	st.readMu.Unlock()
 	return closed
+}
+
+// IsBothClosed reports whether both local write and remote write directions
+// have closed cleanly or via reset.
+func (st *Stream) IsBothClosed() bool {
+	st.writeMu.Lock()
+	localClosed := st.localClosed
+	st.writeMu.Unlock()
+	if !localClosed {
+		return false
+	}
+	return st.IsRemoteClosed()
+}
+
+// ResetNotify returns a channel closed when the stream is forcefully reset
+// (locally or by a peer FrameReset) or when the underlying session closes.
+// Graceful half-close (FrameClose) does NOT close this channel.
+func (st *Stream) ResetNotify() <-chan struct{} {
+	return st.resetCh
 }
 
 func (st *Stream) pushData(data []byte) {
@@ -538,6 +562,9 @@ func (st *Stream) fail(err error) {
 	case st.winNotify <- struct{}{}:
 	default:
 	}
+	st.resetOnce.Do(func() {
+		close(st.resetCh)
+	})
 }
 
 func (st *Stream) addSendWindow(delta int) {
@@ -700,6 +727,24 @@ func (st *Stream) CloseWrite() error {
 	if st.IsRemoteClosed() {
 		st.session.removeStream(st.id)
 	}
+	return nil
+}
+
+// Reset forcefully aborts both directions of the stream and sends FrameReset so
+// the remote peer immediately terminates any attached resource (such as a remote
+// TCP tunnel socket) even if FrameClose was already sent for half-close.
+func (st *Stream) Reset() error {
+	st.sendMu.Lock()
+	st.closeSent = true
+	sendReset := !st.resetSent
+	st.resetSent = true
+	if sendReset {
+		_ = st.session.enqueue(frame{typ: FrameReset, streamID: st.id}, true)
+	}
+	st.sendMu.Unlock()
+
+	st.fail(ErrStreamClosed)
+	st.session.removeStream(st.id)
 	return nil
 }
 

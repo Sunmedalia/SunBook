@@ -26,6 +26,7 @@ const defaultRemoteWatchSyncDebounce = 50 * time.Millisecond
 // batch to reconcile changes that occurred while disconnected.
 type RemoteWatcher struct {
 	rb           *RemoteBackend
+	watcherID    uint64
 	syncDebounce time.Duration
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -50,19 +51,22 @@ type RemoteWatcher struct {
 	syncedGen      uint64
 	syncedSpec     workspace.WatchSyncSpec
 	syncSeq        uint64
+	sentSyncConn   *jsonrpc2.Conn
+	sentSyncID     uint64
 	watched        int
 	degraded       bool
 	gitDirs        []string
 	statusListener func(workspace.WatcherStatus)
 }
 
-func newRemoteWatcher(rb *RemoteBackend, conn *jsonrpc2.Conn, connGen uint64, debounce time.Duration) *RemoteWatcher {
+func newRemoteWatcher(rb *RemoteBackend, watcherID uint64, conn *jsonrpc2.Conn, connGen uint64, debounce time.Duration) *RemoteWatcher {
 	if debounce <= 0 {
 		debounce = defaultRemoteWatchSyncDebounce
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &RemoteWatcher{
 		rb:           rb,
+		watcherID:    watcherID,
 		syncDebounce: debounce,
 		ctx:          ctx,
 		cancel:       cancel,
@@ -126,7 +130,8 @@ func (w *RemoteWatcher) SyncSpec(spec workspace.WatchSyncSpec) (int, bool) {
 }
 
 // Close tears down the remote watcher, sends a best-effort watch.close RPC to
-// free remote OS handles immediately, and closes the Events channel.
+// free remote OS handles immediately (including when an initial watch.sync was
+// already dispatched but not yet acknowledged), and closes the Events channel.
 func (w *RemoteWatcher) Close() error {
 	if w == nil {
 		return nil
@@ -137,9 +142,6 @@ func (w *RemoteWatcher) Close() error {
 		return nil
 	}
 	w.closed = true
-	conn := w.conn
-	hadSynced := w.hasSynced
-	unsupported := w.unsupported
 	close(w.done)
 	w.cancel()
 	w.mu.Unlock()
@@ -148,12 +150,26 @@ func (w *RemoteWatcher) Close() error {
 	w.wg.Wait()
 	w.closeEvents()
 
-	if conn != nil && hadSynced && !unsupported {
+	w.mu.Lock()
+	closeConn := w.sentSyncConn
+	closeSyncID := w.sentSyncID
+	if closeConn == nil && w.hasSynced {
+		closeConn = w.conn
+		closeSyncID = w.syncSeq
+	}
+	watcherID := w.watcherID
+	unsupported := w.unsupported
+	w.mu.Unlock()
+
+	if closeConn != nil && !unsupported {
 		select {
-		case <-conn.DisconnectNotify():
+		case <-closeConn.DisconnectNotify():
 		default:
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			_ = rpcOnConn(ctx, conn, protocol.MethodWatchClose, nil, nil)
+			_ = rpcOnConn(ctx, closeConn, protocol.MethodWatchClose, protocol.WatchCloseParams{
+				WatcherID: watcherID,
+				SyncID:    closeSyncID,
+			}, nil)
 			cancel()
 		}
 	}
@@ -377,11 +393,15 @@ func (w *RemoteWatcher) syncLoop() {
 		}
 		w.syncSeq++
 		syncID := w.syncSeq
+		watcherID := w.watcherID
+		w.sentSyncConn = conn
+		w.sentSyncID = syncID
 		w.mu.Unlock()
 
 		rpcCtx, cancel := context.WithTimeout(w.ctx, 10*time.Second)
 		var res protocol.WatchSyncResult
 		err := rpcOnConn(rpcCtx, conn, protocol.MethodWatchSync, protocol.WatchSyncParams{
+			WatcherID:    watcherID,
 			SyncID:       syncID,
 			PriorityDirs: desired.PriorityDirs,
 			GitRoot:      desired.GitRoot,

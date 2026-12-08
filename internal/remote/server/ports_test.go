@@ -41,11 +41,14 @@ func TestParseLinuxProcNetTCPAndDedup(t *testing.T) {
 	}
 
 	// Combine and verify deduplication & system port filtering.
+	uidSelf := 1000
+	uidOther := 1001
+	uidRoot := 0
 	combined := []workspace.RemoteListeningPort{
-		{Port: 3000, BindAddress: "::", Protocol: "tcp6", OwnedBySelf: true},
-		{Port: 3000, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 42, Process: "node", OwnedBySelf: true},
-		{Port: 22, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 1, Process: "sshd", OwnedBySelf: false},
-		{Port: 8080, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 99, Process: "docker-proxy", OwnedBySelf: false},
+		{Port: 3000, BindAddress: "::", Protocol: "tcp6", PID: 42, UID: &uidSelf, Process: "node", OwnedBySelf: true},
+		{Port: 3000, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 42, UID: &uidSelf, Process: "node", OwnedBySelf: true},
+		{Port: 22, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 1, UID: &uidRoot, Process: "sshd", OwnedBySelf: false},
+		{Port: 8080, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 99, UID: &uidOther, Process: "docker-proxy", OwnedBySelf: false},
 	}
 	norm := normalizeListeningPorts(combined, false)
 	if len(norm) != 2 {
@@ -64,36 +67,145 @@ func TestParseLinuxProcNetTCPAndDedup(t *testing.T) {
 	}
 }
 
+func TestNormalizeListeningPortsPreservesDistinctOwnersAndEndpoints(t *testing.T) {
+	uidSelf := 1000
+	uidOther := 1001
+
+	// Regression: IPv4 listener owned by another account + IPv6 listener owned by
+	// self on the same port must NOT merge or transfer OwnedBySelf/PID/Process to
+	// the IPv4 endpoint.
+	raw := []workspace.RemoteListeningPort{
+		{Port: 3000, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 0, UID: &uidOther, Process: "", OwnedBySelf: false},
+		{Port: 3000, BindAddress: "::1", Protocol: "tcp6", PID: 42, UID: &uidSelf, Process: "vite", OwnedBySelf: true},
+		// Unknown PID dual-stack cannot be confirmed as the same process; preserve both.
+		{Port: 4000, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 0, UID: &uidSelf, OwnedBySelf: true},
+		{Port: 4000, BindAddress: "::", Protocol: "tcp6", PID: 0, UID: &uidSelf, OwnedBySelf: true},
+		// Specific NIC + loopback of same PID must stay separate endpoints.
+		{Port: 5000, BindAddress: "10.0.0.5", Protocol: "tcp", PID: 77, UID: &uidSelf, Process: "api", OwnedBySelf: true},
+		{Port: 5000, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 77, UID: &uidSelf, Process: "api", OwnedBySelf: true},
+		// Confirmed same PID + same UID dual-stack wildcard merges cleanly to IPv4.
+		{Port: 6000, BindAddress: "::", Protocol: "tcp6", PID: 88, UID: &uidSelf, Process: "next", OwnedBySelf: true},
+		{Port: 6000, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 88, UID: &uidSelf, Process: "next", OwnedBySelf: true},
+	}
+
+	norm := normalizeListeningPorts(raw, false)
+	if len(norm) != 7 {
+		t.Fatalf("expected 7 normalized endpoints, got %d: %+v", len(norm), norm)
+	}
+
+	var foundV4Other, foundV6Self bool
+	for _, p := range norm {
+		if p.Port == 3000 && p.BindAddress == "127.0.0.1" {
+			foundV4Other = true
+			if p.OwnedBySelf || p.PID != 0 || p.Process != "" || p.UID == nil || *p.UID != uidOther {
+				t.Fatalf("other user's IPv4 endpoint inherited self ownership/process: %+v", p)
+			}
+		}
+		if p.Port == 3000 && p.BindAddress == "::1" {
+			foundV6Self = true
+			if !p.OwnedBySelf || p.PID != 42 || p.Process != "vite" || p.UID == nil || *p.UID != uidSelf {
+				t.Fatalf("self IPv6 endpoint corrupted: %+v", p)
+			}
+		}
+	}
+	if !foundV4Other || !foundV6Self {
+		t.Fatalf("expected both 127.0.0.1:3000 (other) and ::1:3000 (self) to remain distinct, got %+v", norm)
+	}
+
+	var p4000Addrs []string
+	var p5000Addrs []string
+	var p6000Addrs []string
+	for _, p := range norm {
+		switch p.Port {
+		case 4000:
+			p4000Addrs = append(p4000Addrs, p.BindAddress)
+		case 5000:
+			p5000Addrs = append(p5000Addrs, p.BindAddress)
+		case 6000:
+			p6000Addrs = append(p6000Addrs, p.BindAddress)
+		}
+	}
+	if len(p4000Addrs) != 2 {
+		t.Fatalf("expected unknown-PID 4000 IPv4+IPv6 listeners to stay distinct, got %v", p4000Addrs)
+	}
+	if len(p5000Addrs) != 2 {
+		t.Fatalf("expected specific NIC + loopback 5000 listeners to stay distinct, got %v", p5000Addrs)
+	}
+	if len(p6000Addrs) != 1 || p6000Addrs[0] != "0.0.0.0" {
+		t.Fatalf("expected confirmed dual-stack 6000 listener to collapse to 0.0.0.0, got %v", p6000Addrs)
+	}
+}
+
 func TestParseDarwinLsofPorts(t *testing.T) {
 	sample := `p1234
 cnode
+u501
+f10
+tIPv4
 n127.0.0.1:5173
+f11
+tIPv6
 n[::1]:5173
 p2222
 cControlCenter
+u501
+f5
+tIPv4
 n*:5000
 p3333
 cpython3
+u501
+f7
+tIPv4
 n*:8000 (LISTEN)
+f8
+tIPv6
+n*:8081 (LISTEN)
+f9
+tIPv6
 n[::1]:9000
+p4444
+cother-svc
+u502
+f4
+tIPv4
+n127.0.0.1:7000
+p5555
+cunknown-uid-svc
+f4
+tIPv4
+n127.0.0.1:7001
 `
-	raw := parseDarwinLsofPorts(sample)
-	if len(raw) != 5 {
-		t.Fatalf("expected 5 raw lsof records, got %d: %+v", len(raw), raw)
+	raw := parseDarwinLsofPorts(sample, 501)
+	if len(raw) != 8 {
+		t.Fatalf("expected 8 raw lsof records, got %d: %+v", len(raw), raw)
 	}
 	norm := normalizeListeningPorts(raw, false)
-	// ControlCenter:5000 must be filtered out; 5173 dual-stack merged to 127.0.0.1.
-	if len(norm) != 3 {
-		t.Fatalf("expected 3 normalized darwin ports, got %+v", norm)
+	// ControlCenter:5000 must be filtered out; 5173 dual-stack of same PID+UID merged to 127.0.0.1.
+	if len(norm) != 6 {
+		t.Fatalf("expected 6 normalized darwin ports, got %+v", norm)
 	}
-	if norm[0].Port != 5173 || norm[0].BindAddress != "127.0.0.1" || norm[0].Process != "node" {
-		t.Fatalf("unexpected norm[0]: %+v", norm[0])
+	byPort := map[int]workspace.RemoteListeningPort{}
+	for _, p := range norm {
+		byPort[p.Port] = p
 	}
-	if norm[1].Port != 8000 || norm[1].BindAddress != "0.0.0.0" || norm[1].Process != "python3" {
-		t.Fatalf("unexpected norm[1]: %+v", norm[1])
+	if p := byPort[5173]; p.BindAddress != "127.0.0.1" || p.Process != "node" || !p.OwnedBySelf || p.UID == nil || *p.UID != 501 {
+		t.Fatalf("unexpected 5173: %+v", p)
 	}
-	if norm[2].Port != 9000 || norm[2].BindAddress != "::1" || norm[2].Protocol != "tcp6" {
-		t.Fatalf("unexpected norm[2]: %+v", norm[2])
+	if p := byPort[8000]; p.BindAddress != "0.0.0.0" || p.Protocol != "tcp" || !p.OwnedBySelf {
+		t.Fatalf("unexpected 8000 (IPv4 wildcard): %+v", p)
+	}
+	if p := byPort[8081]; p.BindAddress != "::" || p.Protocol != "tcp6" || !p.OwnedBySelf {
+		t.Fatalf("expected IPv6 wildcard *:8081 to preserve ::/tcp6, got %+v", p)
+	}
+	if p := byPort[9000]; p.BindAddress != "::1" || p.Protocol != "tcp6" || !p.OwnedBySelf {
+		t.Fatalf("unexpected 9000: %+v", p)
+	}
+	if p := byPort[7000]; p.OwnedBySelf || p.UID == nil || *p.UID != 502 {
+		t.Fatalf("other user's lsof port 7000 must have OwnedBySelf=false and UID=502, got %+v", p)
+	}
+	if p := byPort[7001]; p.OwnedBySelf || p.UID != nil {
+		t.Fatalf("lsof port 7001 without UID must have OwnedBySelf=false and UID=nil, got %+v", p)
 	}
 }
 

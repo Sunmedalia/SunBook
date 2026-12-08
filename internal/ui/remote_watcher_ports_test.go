@@ -466,3 +466,202 @@ func assertLocalPortReleased(t *testing.T, localAddr string, portHint int) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestDetectedPortDialHostAndOwnershipAcrossAllEntryPoints(t *testing.T) {
+	// 1. Unit-test shared remoteDialHostForListeningPort mapping.
+	dialTests := []struct {
+		port workspace.RemoteListeningPort
+		want string
+	}{
+		{workspace.RemoteListeningPort{BindAddress: "0.0.0.0", Protocol: "tcp"}, "127.0.0.1"},
+		{workspace.RemoteListeningPort{BindAddress: "*", Protocol: "tcp"}, "127.0.0.1"},
+		{workspace.RemoteListeningPort{BindAddress: "::", Protocol: "tcp6"}, "::1"},
+		{workspace.RemoteListeningPort{BindAddress: "*", Protocol: "tcp6"}, "::1"},
+		{workspace.RemoteListeningPort{BindAddress: "127.0.0.1", Protocol: "tcp"}, "127.0.0.1"},
+		{workspace.RemoteListeningPort{BindAddress: "::1", Protocol: "tcp6"}, "::1"},
+		{workspace.RemoteListeningPort{BindAddress: "10.0.0.5", Protocol: "tcp"}, "10.0.0.5"},
+		{workspace.RemoteListeningPort{BindAddress: "127.0.0.2", Protocol: "tcp"}, "127.0.0.2"},
+		{workspace.RemoteListeningPort{BindAddress: "fd00::5", Protocol: "tcp6"}, "fd00::5"},
+	}
+	for _, tc := range dialTests {
+		if got := remoteDialHostForListeningPort(tc.port); got != tc.want {
+			t.Errorf("remoteDialHostForListeningPort(%+v) = %q, want %q", tc.port, got, tc.want)
+		}
+	}
+
+	// 2. Verify all three UI entry points (Auto-Forward, Remote Sidebar, Ports Manager)
+	//    preserve concrete bind addresses, respect wildcard family, and enforce
+	//    per-endpoint ownership on auto-forward.
+	_, dial := startUIRemoteServer(t)
+	localDir := t.TempDir()
+	remoteDir := t.TempDir()
+	cfg := config.Default()
+	cfg.RestoreSession = false
+	cfg.SSH.AutoForwardPorts = "auto"
+
+	a, err := New(newRemoteTestScreen(t, 120, 32), cfg, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	rb := dial()
+	a.activateRemoteBackend(rb, sshcfg.Target{Host: "devbox", Path: remoteDir}, true)
+
+	// Case A: Auto-forward with two endpoints on port 4100:
+	//   - 127.0.0.1:4100 owned by another account (OwnedBySelf=false)
+	//   - ::1:4100 owned by self (OwnedBySelf=true)
+	// Plus an unknown-ownership port 4101 (OwnedBySelf=false, UID=nil),
+	// plus a concrete NIC self-owned port 10.0.0.5:4102,
+	// plus an IPv6 wildcard self-owned port :::4103.
+	uidOther := 1001
+	uidSelf := 1000
+	a.ensureRemote().initialDetectSeeded = true
+	a.handleNewlyDetectedPorts(rb, []workspace.RemoteListeningPort{
+		{Port: 4100, BindAddress: "127.0.0.1", Protocol: "tcp", UID: &uidOther, OwnedBySelf: false},
+		{Port: 4100, BindAddress: "::1", Protocol: "tcp6", PID: 42, UID: &uidSelf, Process: "my-v6", OwnedBySelf: true},
+		{Port: 4101, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 99, UID: nil, Process: "unknown-owner", OwnedBySelf: false},
+		{Port: 4102, BindAddress: "10.0.0.5", Protocol: "tcp", PID: 43, UID: &uidSelf, Process: "nic-svc", OwnedBySelf: true},
+		{Port: 4103, BindAddress: "::", Protocol: "tcp6", PID: 44, UID: &uidSelf, Process: "v6-wild", OwnedBySelf: true},
+	})
+
+	fwds := a.forwardedPorts()
+	gotTargets := map[string]bool{}
+	for _, f := range fwds {
+		gotTargets[remoteEndpointKey(f.Spec.RemoteHost, f.Spec.RemotePort)] = true
+	}
+	if gotTargets["127.0.0.1:4100"] {
+		t.Fatalf("auto-forward must NOT select other user's 127.0.0.1:4100; got %+v", fwds)
+	}
+	if !gotTargets["::1:4100"] {
+		t.Fatalf("auto-forward must forward self-owned ::1:4100; got %+v", fwds)
+	}
+	if gotTargets["127.0.0.1:4101"] {
+		t.Fatalf("auto-forward must skip unknown-ownership port 4101; got %+v", fwds)
+	}
+	if !gotTargets["10.0.0.5:4102"] {
+		t.Fatalf("auto-forward must preserve specific bind address 10.0.0.5:4102; got %+v", fwds)
+	}
+	if !gotTargets["::1:4103"] {
+		t.Fatalf("auto-forward must map IPv6 wildcard :::4103 to ::1:4103; got %+v", fwds)
+	}
+
+	// Case B: Remote Sidebar detected port action uses actual bind address (10.0.0.9:4200).
+	r := a.ensureRemote()
+	r.detectedPorts = []workspace.RemoteListeningPort{
+		{Port: 4200, BindAddress: "10.0.0.9", Protocol: "tcp", PID: 50, Process: "sidebar-nic", OwnedBySelf: true},
+		{Port: 4201, BindAddress: "::", Protocol: "tcp6", PID: 51, Process: "modal-v6wild", OwnedBySelf: true},
+	}
+	a.execute("remote.sidebar")
+	rows := a.remoteRows()
+	triggeredSidebar := false
+	for _, row := range rows {
+		if row.Kind == "detectedPort" && strings.Contains(row.Label, "10.0.0.9:4200") && row.Action != nil {
+			row.Action()
+			triggeredSidebar = true
+			break
+		}
+	}
+	if !triggeredSidebar {
+		t.Fatalf("expected detectedPort row for 10.0.0.9:4200 in sidebar, got %+v", rows)
+	}
+
+	// Case C: Ports Manager modal detected port action maps :::4201 -> ::1:4201.
+	a.openPortsManagerModal()
+	if a.modal == nil {
+		t.Fatal("expected Ports Manager modal")
+	}
+	triggeredModal := false
+	for _, it := range a.modal.Items {
+		if strings.Contains(it.Label, "[::1]:4201") && it.Action != nil {
+			it.Action()
+			triggeredModal = true
+			break
+		}
+	}
+	if !triggeredModal {
+		t.Fatalf("expected detected item for [::1]:4201 in Ports Manager modal, got %+v", a.modal.Items)
+	}
+
+	finalTargets := map[string]bool{}
+	for _, f := range a.forwardedPorts() {
+		finalTargets[remoteEndpointKey(f.Spec.RemoteHost, f.Spec.RemotePort)] = true
+	}
+	if !finalTargets["10.0.0.9:4200"] {
+		t.Fatalf("sidebar action did not forward concrete bind address 10.0.0.9:4200; got %+v", a.forwardedPorts())
+	}
+	if !finalTargets["::1:4201"] {
+		t.Fatalf("ports manager modal did not forward IPv6 wildcard :::4201 to ::1:4201; got %+v", a.forwardedPorts())
+	}
+}
+
+type captureSpecWatcher struct {
+	events chan workspace.WatchBatch
+	specs  []workspace.WatchSyncSpec
+}
+
+func (w *captureSpecWatcher) SyncDirs(dirs []string) (int, bool) {
+	w.specs = append(w.specs, workspace.WatchSyncSpec{Dirs: dirs})
+	return len(dirs), false
+}
+func (w *captureSpecWatcher) SyncSpec(spec workspace.WatchSyncSpec) (int, bool) {
+	w.specs = append(w.specs, spec)
+	return len(spec.Dirs), false
+}
+func (w *captureSpecWatcher) SetStatusListener(func(workspace.WatcherStatus)) {}
+func (w *captureSpecWatcher) Events() <-chan workspace.WatchBatch             { return w.events }
+func (w *captureSpecWatcher) Close() error                                    { return nil }
+
+func TestRemoteWatcherGitRootSkipsLocalSymlinkEval(t *testing.T) {
+	_, dial := startUIRemoteServer(t)
+
+	// Create a local symlink whose path matches the remote git.Root, pointing to
+	// a completely different local target. Client must NOT evaluate this local
+	// symlink when sending GitRoot to the remote server.
+	tmp := t.TempDir()
+	localTarget := filepath.Join(tmp, "local-different-target")
+	localLink := filepath.Join(tmp, "shared-repo-path")
+	if err := os.MkdirAll(localTarget, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(localTarget, localLink); err != nil {
+		t.Fatal(err)
+	}
+
+	localDir := t.TempDir()
+	remoteDir := t.TempDir()
+	cfg := config.Default()
+	cfg.RestoreSession = false
+
+	a, err := New(newRemoteTestScreen(t, 120, 32), cfg, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	rb := dial()
+	a.activateRemoteBackend(rb, sshcfg.Target{Host: "devbox", Path: remoteDir}, true)
+	a.closeWorkspaceWatcher()
+
+	capW := &captureSpecWatcher{events: make(chan workspace.WatchBatch, 1)}
+	a.watcher = capW
+	a.watcherBackend = rb
+	a.git.Root = localLink
+
+	a.syncWatchDirs()
+	if len(capW.specs) == 0 {
+		t.Fatal("expected syncWatchDirs to call SyncSpec")
+	}
+	gotGitRoot := capW.specs[len(capW.specs)-1].GitRoot
+	wantPOSIX := filepath.ToSlash(filepath.Clean(localLink))
+	if gotGitRoot != wantPOSIX {
+		t.Fatalf("remote syncWatchDirs resolved local symlink! got GitRoot=%q, want POSIX path %q (local target was %q)",
+			gotGitRoot, wantPOSIX, localTarget)
+	}
+	if gotResolved := a.resolvedGitRoot(); gotResolved != wantPOSIX {
+		t.Fatalf("remote resolvedGitRoot() evaluated local symlink: got %q, want %q", gotResolved, wantPOSIX)
+	}
+	if rel, ok := a.repoRelPath(wantPOSIX + "/pkg/main.go"); !ok || rel != "pkg/main.go" {
+		t.Fatalf("remote repoRelPath failed: rel=%q ok=%v", rel, ok)
+	}
+}

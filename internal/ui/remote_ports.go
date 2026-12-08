@@ -403,11 +403,9 @@ func (a *App) openPortsManagerModal() {
 	}
 	r := a.ensureRemote()
 	forwards := pm.ListForwards()
-	forwardedPortSet := make(map[int]bool, len(forwards))
+	forwardedEndpoints := make(map[string]bool, len(forwards))
 	for _, f := range forwards {
-		if isLoopbackHost(f.Spec.RemoteHost) {
-			forwardedPortSet[f.Spec.RemotePort] = true
-		}
+		forwardedEndpoints[remoteEndpointKey(f.Spec.RemoteHost, f.Spec.RemotePort)] = true
 	}
 
 	items := []item{
@@ -470,7 +468,8 @@ func (a *App) openPortsManagerModal() {
 		})
 		for _, dp := range r.detectedPorts {
 			dp := dp
-			if forwardedPortSet[dp.Port] {
+			remoteHost := remoteDialHostForListeningPort(dp)
+			if forwardedEndpoints[remoteEndpointKey(remoteHost, dp.Port)] {
 				continue
 			}
 			proc := dp.Process
@@ -483,14 +482,10 @@ func (a *App) openPortsManagerModal() {
 			}
 			detail += " · Enter to forward"
 			items = append(items, item{
-				Label:  fmt.Sprintf("○ Detected :%d (%s)", dp.Port, proc),
+				Label:  fmt.Sprintf("○ Detected %s (%s)", formatDetectedPortLabel(dp), proc),
 				Detail: detail,
-				Search: fmt.Sprintf("%d %s %s", dp.Port, proc, dp.BindAddress),
+				Search: fmt.Sprintf("%d %s %s %s", dp.Port, proc, dp.BindAddress, remoteHost),
 				Action: func() {
-					remoteHost := "127.0.0.1"
-					if dp.BindAddress == "::1" {
-						remoteHost = "::1"
-					}
 					a.forwardPortWithSecurityCheck(workspace.PortForwardSpec{
 						RemoteHost: remoteHost,
 						RemotePort: dp.Port,
@@ -1018,7 +1013,7 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 			r.detectedLoaded = true
 			r.detectedPorts = snap.Ports
 			if r.seenDetectedPorts == nil {
-				r.seenDetectedPorts = map[int]bool{}
+				r.seenDetectedPorts = map[string]bool{}
 			}
 
 			// Seed initial snapshot silently on first probe to avoid toast flood for
@@ -1026,7 +1021,10 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 			if !r.initialDetectSeeded {
 				r.initialDetectSeeded = true
 				for _, p := range snap.Ports {
-					r.seenDetectedPorts[p.Port] = true
+					if !p.OwnedBySelf {
+						continue
+					}
+					r.seenDetectedPorts[remoteEndpointKey(remoteDialHostForListeningPort(p), p.Port)] = true
 				}
 				if a.sidebar && a.sidebarView == "Remote" {
 					a.invalidate()
@@ -1050,19 +1048,68 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 	}()
 }
 
+// remoteDialHostForListeningPort resolves the actual remote dial target host
+// for a detected listening socket: concrete bind addresses (including specific
+// NICs such as 10.0.0.5 or fd00::5) are preserved verbatim, while wildcard
+// addresses map to the matching address family's loopback (0.0.0.0 -> 127.0.0.1,
+// :: -> ::1).
+func remoteDialHostForListeningPort(p workspace.RemoteListeningPort) string {
+	addr := strings.TrimSpace(p.BindAddress)
+	addr = strings.TrimPrefix(addr, "[")
+	addr = strings.TrimSuffix(addr, "]")
+	isIPv6Proto := strings.EqualFold(strings.TrimSpace(p.Protocol), "tcp6")
+	switch addr {
+	case "":
+		if isIPv6Proto {
+			return "::1"
+		}
+		return "127.0.0.1"
+	case "*":
+		if isIPv6Proto {
+			return "::1"
+		}
+		return "127.0.0.1"
+	case "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return addr
+	}
+}
+
+func remoteEndpointKey(host string, port int) string {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if h == "" {
+		h = "127.0.0.1"
+	}
+	return strings.ToLower(h) + ":" + strconv.Itoa(port)
+}
+
+func formatDetectedPortLabel(p workspace.RemoteListeningPort) string {
+	host := remoteDialHostForListeningPort(p)
+	if host == "127.0.0.1" {
+		return fmt.Sprintf(":%d", p.Port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(p.Port))
+}
+
 func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []workspace.RemoteListeningPort) {
 	r := a.ensureRemote()
 	mode := a.cfg.EffectiveSSHAutoForwardPorts()
 	if mode == "off" || a.readOnly {
 		return
 	}
+	if r.seenDetectedPorts == nil {
+		r.seenDetectedPorts = map[string]bool{}
+	}
 	forwards := pm.ListForwards()
-	already := make(map[int]bool, len(forwards))
+	already := make(map[string]bool, len(forwards))
 	autoCount := 0
 	for _, f := range forwards {
-		if isLoopbackHost(f.Spec.RemoteHost) {
-			already[f.Spec.RemotePort] = true
-		}
+		already[remoteEndpointKey(f.Spec.RemoteHost, f.Spec.RemotePort)] = true
 		if f.Spec.Source == workspace.PortSourceAuto {
 			autoCount++
 		}
@@ -1071,18 +1118,19 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 	var newlyNotified []string
 	var autoForwarded []string
 	for _, p := range ports {
-		if r.seenDetectedPorts[p.Port] {
+		if !p.OwnedBySelf {
 			continue
 		}
-		r.seenDetectedPorts[p.Port] = true
-		if !p.OwnedBySelf || already[p.Port] {
+		remoteHost := remoteDialHostForListeningPort(p)
+		key := remoteEndpointKey(remoteHost, p.Port)
+		if r.seenDetectedPorts[key] {
+			continue
+		}
+		r.seenDetectedPorts[key] = true
+		if already[key] {
 			continue
 		}
 		if mode == "auto" && autoCount < maxAutoForwardedPorts {
-			remoteHost := "127.0.0.1"
-			if p.BindAddress == "::1" {
-				remoteHost = "::1"
-			}
 			st, err := pm.ForwardPort(workspace.PortForwardSpec{
 				RemoteHost: remoteHost,
 				RemotePort: p.Port,
@@ -1092,10 +1140,11 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 			})
 			if err == nil {
 				autoCount++
-				autoForwarded = append(autoForwarded, fmt.Sprintf("%s→:%d", st.LocalAddr, p.Port))
+				already[key] = true
+				autoForwarded = append(autoForwarded, fmt.Sprintf("%s→%s", st.LocalAddr, formatRemoteTarget(st.Spec)))
 			}
 		} else if mode == "notify" {
-			desc := fmt.Sprintf(":%d", p.Port)
+			desc := formatDetectedPortLabel(p)
 			if p.Process != "" {
 				desc += " (" + p.Process + ")"
 			}

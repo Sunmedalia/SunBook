@@ -15,6 +15,7 @@ type linuxProcTCPEntry struct {
 	Port        int
 	Protocol    string
 	UID         int
+	UIDKnown    bool
 	Inode       string
 }
 
@@ -48,7 +49,8 @@ func parseLinuxProcNetTCP(raw string, isIPv6 bool) []linuxProcTCPEntry {
 		if !ok {
 			continue
 		}
-		uid, _ := strconv.Atoi(fields[7])
+		uid, uidErr := strconv.Atoi(fields[7])
+		uidKnown := uidErr == nil && uid >= 0
 		inode := fields[9]
 		proto := "tcp"
 		if isIPv6 {
@@ -59,6 +61,7 @@ func parseLinuxProcNetTCP(raw string, isIPv6 bool) []linuxProcTCPEntry {
 			Port:        int(port64),
 			Protocol:    proto,
 			UID:         uid,
+			UIDKnown:    uidKnown,
 			Inode:       inode,
 		})
 	}
@@ -98,12 +101,16 @@ func decodeLinuxProcHexIP(hexIP string, isIPv6 bool) (string, bool) {
 	return net.IP(ip[:]).String(), true
 }
 
-// parseDarwinLsofPorts parses `lsof -nP -iTCP -sTCP:LISTEN -F pcn` output into
-// RemoteListeningPort entries.
-func parseDarwinLsofPorts(raw string) []workspace.RemoteListeningPort {
+// parseDarwinLsofPorts parses `lsof -nP -iTCP -sTCP:LISTEN -F pcutn` output into
+// RemoteListeningPort entries. Ownership is only marked OwnedBySelf when the
+// record carries a parsed UID matching selfUID (when selfUID >= 0).
+func parseDarwinLsofPorts(raw string, selfUID int) []workspace.RemoteListeningPort {
 	var out []workspace.RemoteListeningPort
 	var curPID int
 	var curCmd string
+	var curUID int
+	var curUIDKnown bool
+	var curType string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if len(line) < 2 {
@@ -115,27 +122,50 @@ func parseDarwinLsofPorts(raw string) []workspace.RemoteListeningPort {
 		case 'p':
 			curPID, _ = strconv.Atoi(strings.TrimSpace(val))
 			curCmd = ""
+			curUID = 0
+			curUIDKnown = false
+			curType = ""
 		case 'c':
 			curCmd = strings.TrimSpace(val)
+		case 'u':
+			if uid, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && uid >= 0 {
+				curUID = uid
+				curUIDKnown = true
+			} else {
+				curUID = 0
+				curUIDKnown = false
+			}
+		case 'f':
+			curType = ""
+		case 't':
+			curType = strings.TrimSpace(val)
 		case 'n':
-			addr, port, proto, ok := parseLsofListenName(val)
+			addr, port, proto, ok := parseLsofListenName(val, curType)
 			if !ok {
 				continue
+			}
+			var uidPtr *int
+			owned := false
+			if curUIDKnown {
+				u := curUID
+				uidPtr = &u
+				owned = selfUID >= 0 && curUID == selfUID
 			}
 			out = append(out, workspace.RemoteListeningPort{
 				Port:        port,
 				BindAddress: addr,
 				Protocol:    proto,
 				PID:         curPID,
+				UID:         uidPtr,
 				Process:     curCmd,
-				OwnedBySelf: true,
+				OwnedBySelf: owned,
 			})
 		}
 	}
 	return out
 }
 
-func parseLsofListenName(name string) (bindAddr string, port int, proto string, ok bool) {
+func parseLsofListenName(name, sockType string) (bindAddr string, port int, proto string, ok bool) {
 	s := strings.TrimSpace(name)
 	// Strip optional trailing " (LISTEN)" if present.
 	if idx := strings.IndexByte(s, ' '); idx >= 0 {
@@ -144,11 +174,17 @@ func parseLsofListenName(name string) (bindAddr string, port int, proto string, 
 	if s == "" {
 		return "", 0, "", false
 	}
-	// lsof emits "*:3000", "127.0.0.1:5173", "[::1]:8000", "[::]:8080".
+	isIPv6Type := strings.EqualFold(strings.TrimSpace(sockType), "IPv6")
+	// lsof emits "*:3000" for both IPv4 and IPv6 wildcard listeners, distinguished
+	// by the preceding `tIPv4` / `tIPv6` field, as well as "127.0.0.1:5173",
+	// "[::1]:8000", "[::]:8080", and specific NIC addresses.
 	if strings.HasPrefix(s, "*:") {
 		p, err := strconv.Atoi(strings.TrimPrefix(s, "*:"))
 		if err != nil || p < 1 || p > 65535 {
 			return "", 0, "", false
+		}
+		if isIPv6Type {
+			return "::", p, "tcp6", true
 		}
 		return "0.0.0.0", p, "tcp", true
 	}
@@ -161,10 +197,13 @@ func parseLsofListenName(name string) (bindAddr string, port int, proto string, 
 		return "", 0, "", false
 	}
 	if host == "*" || host == "" {
-		host = "0.0.0.0"
+		if isIPv6Type {
+			return "::", p, "tcp6", true
+		}
+		return "0.0.0.0", p, "tcp", true
 	}
 	proto = "tcp"
-	if strings.Contains(host, ":") {
+	if strings.Contains(host, ":") || isIPv6Type {
 		proto = "tcp6"
 	}
 	return host, p, proto, true

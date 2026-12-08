@@ -264,3 +264,99 @@ func TestServerWatchRateLimitAndOverflowCollapse(t *testing.T) {
 		t.Fatal("expected watch burst exceeding maxBatch to collapse into Overflow notification")
 	}
 }
+
+func TestServerWatchGenerationPreventsLateSyncAndResolvesSymlinkGitRoot(t *testing.T) {
+	opts := watchOptions{
+		maxDirs:     16,
+		debounce:    20 * time.Millisecond,
+		minFlushGap: 30 * time.Millisecond,
+		maxBatch:    64,
+		maxBytesSec: 64 * 1024,
+	}
+	srv, rpcConn, _, cleanup := startWatchTestServer(t, opts)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. watch.close for WatcherID 1 arrives BEFORE delayed watch.sync for WatcherID 1:
+	//    the late sync must NOT create an active watcher.
+	var closedRes protocol.BoolResult
+	if err := rpcConn.Call(ctx, protocol.MethodWatchClose, protocol.WatchCloseParams{
+		WatcherID: 1,
+		SyncID:    1,
+	}, &closedRes); err != nil || !closedRes.Value {
+		t.Fatalf("watch.close(1) failed: res=%+v err=%v", closedRes, err)
+	}
+
+	base := t.TempDir()
+	realRepo := filepath.Join(base, "real-repo")
+	linkRepo := filepath.Join(base, "link-repo")
+	if err := os.MkdirAll(filepath.Join(realRepo, ".git", "refs", "heads"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	var staleRes protocol.WatchSyncResult
+	if err := rpcConn.Call(ctx, protocol.MethodWatchSync, protocol.WatchSyncParams{
+		WatcherID: 1,
+		SyncID:    1,
+		GitRoot:   linkRepo,
+		Dirs:      []string{linkRepo},
+	}, &staleRes); err != nil {
+		t.Fatalf("stale watch.sync(1) returned error: %v", err)
+	}
+	if srv.ActiveWatchers() != 0 {
+		t.Fatalf("expected 0 active watchers after late sync for closed WatcherID 1, got %d", srv.ActiveWatchers())
+	}
+
+	// 2. A newer watcher generation (WatcherID 2) succeeds and resolves symlinked GitRoot on server.
+	var gen2Res protocol.WatchSyncResult
+	if err := rpcConn.Call(ctx, protocol.MethodWatchSync, protocol.WatchSyncParams{
+		WatcherID: 2,
+		SyncID:    1,
+		GitRoot:   linkRepo,
+		Dirs:      []string{linkRepo},
+	}, &gen2Res); err != nil {
+		t.Fatalf("watch.sync(2) failed: %v", err)
+	}
+	if srv.ActiveWatchers() != 1 {
+		t.Fatalf("expected 1 active watcher for WatcherID 2, got %d", srv.ActiveWatchers())
+	}
+	realEval, _ := filepath.EvalSymlinks(realRepo)
+	wantGitDir := filepath.Join(realEval, ".git")
+	foundResolvedGit := false
+	for _, gd := range gen2Res.GitDirs {
+		if gd == wantGitDir {
+			foundResolvedGit = true
+			break
+		}
+	}
+	if !foundResolvedGit {
+		t.Fatalf("expected server to resolve symlinked GitRoot to %q, got GitDirs=%v", wantGitDir, gen2Res.GitDirs)
+	}
+
+	// 3. A stale watch.close(WatcherID 1) must NOT close active WatcherID 2.
+	if err := rpcConn.Call(ctx, protocol.MethodWatchClose, protocol.WatchCloseParams{
+		WatcherID: 1,
+		SyncID:    1,
+	}, &closedRes); err != nil {
+		t.Fatal(err)
+	}
+	if srv.ActiveWatchers() != 1 {
+		t.Fatalf("stale watch.close(1) closed newer WatcherID 2 (active=%d)", srv.ActiveWatchers())
+	}
+
+	// 4. Matching watch.close(WatcherID 2) frees the server watcher cleanly.
+	if err := rpcConn.Call(ctx, protocol.MethodWatchClose, protocol.WatchCloseParams{
+		WatcherID: 2,
+		SyncID:    1,
+	}, &closedRes); err != nil {
+		t.Fatal(err)
+	}
+	if srv.ActiveWatchers() != 0 {
+		t.Fatalf("expected 0 active watchers after watch.close(2), got %d", srv.ActiveWatchers())
+	}
+}

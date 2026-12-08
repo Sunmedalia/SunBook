@@ -395,3 +395,168 @@ func TestPortDetectionLegacyServerFallback(t *testing.T) {
 		t.Fatalf("expected ErrUnsupported from ListRemoteListeningPorts on legacy server, got %v", err)
 	}
 }
+
+func TestStopForwardTerminatesLongLivedRemoteTunnelAndFreesQuota(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-abort-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-ports-abort-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, c, srv.Token(), "0.5.8-ports-abort-test", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	// Remote long-lived TCP server: sends "READY", reads until client EOF, and
+	// intentionally keeps its own write side open until the remote tunnel itself
+	// closes the socket (detected via peer write error or closed channel).
+	remoteLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteLn.Close()
+	remotePort := remoteLn.Addr().(*net.TCPAddr).Port
+
+	srvGotClientEOF := make(chan struct{}, 2)
+	srvConnClosed := make(chan struct{}, 2)
+	go func() {
+		for {
+			conn, err := remoteLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(rc net.Conn) {
+				defer func() {
+					_ = rc.Close()
+					srvConnClosed <- struct{}{}
+				}()
+				_, _ = rc.Write([]byte("READY"))
+				// Read until EOF (half-close or full close).
+				_, _ = io.Copy(io.Discard, rc)
+				srvGotClientEOF <- struct{}{}
+				// Simulate a server that stays open after client half-close until the
+				// peer actually resets/closes the socket (detect by probing write).
+				for i := 0; i < 100; i++ {
+					time.Sleep(25 * time.Millisecond)
+					if _, werr := rc.Write([]byte("ping")); werr != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	waitTunnelsZero := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if srv.ActiveTunnels() == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("%s: remote server still holds %d active tunnel(s) after StopForward", label, srv.ActiveTunnels())
+	}
+
+	// Case A: Full-duplex idle long-lived connection -> StopForward must immediately
+	// terminate the remote TCP socket via FrameReset and free the tunnel slot.
+	stA, err := rb.ForwardPort(workspace.PortForwardSpec{RemoteHost: "127.0.0.1", RemotePort: remotePort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localA, err := net.DialTimeout("tcp4", stA.LocalAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localA.Close()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(localA, buf); err != nil || string(buf) != "READY" {
+		t.Fatalf("Case A handshake failed: %q err=%v", string(buf), err)
+	}
+	if srv.ActiveTunnels() != 1 {
+		t.Fatalf("Case A expected 1 active tunnel on server, got %d", srv.ActiveTunnels())
+	}
+	if err := rb.StopForward(stA.Spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-srvConnClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Case A: remote TCP connection stayed open after StopForward")
+	}
+	waitTunnelsZero("Case A")
+
+	// Drain Case A's EOF signal before Case B.
+	select {
+	case <-srvGotClientEOF:
+	default:
+	}
+
+	// Case B: Client sends graceful CloseWrite() (FrameClose half-close), remote
+	// keeps connection open, then StopForward must STILL send FrameReset and tear
+	// down the remote tunnel + release quota without blocking.
+	stB, err := rb.ForwardPort(workspace.PortForwardSpec{RemoteHost: "127.0.0.1", RemotePort: remotePort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localB, err := net.DialTimeout("tcp4", stB.LocalAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localB.Close()
+	if _, err := io.ReadFull(localB, buf); err != nil || string(buf) != "READY" {
+		t.Fatalf("Case B handshake failed: %q err=%v", string(buf), err)
+	}
+	if err := localB.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("Case B CloseWrite failed: %v", err)
+	}
+	select {
+	case <-srvGotClientEOF:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Case B: half-close FrameClose did not deliver EOF to remote TCP peer")
+	}
+	// Remote tunnel must STILL be alive after client-only half-close.
+	if srv.ActiveTunnels() != 1 {
+		t.Fatalf("Case B: expected tunnel to remain active during half-close, got %d", srv.ActiveTunnels())
+	}
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- rb.StopForward(stB.Spec.ID)
+	}()
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Case B StopForward failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Case B: StopForward deadlocked on half-closed streaming connection")
+	}
+	select {
+	case <-srvConnClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Case B: remote TCP connection stayed open after StopForward on half-closed stream")
+	}
+	waitTunnelsZero("Case B")
+}

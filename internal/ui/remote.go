@@ -65,7 +65,7 @@ type remoteUIState struct {
 	detectedErr         string
 	detectedLoaded      bool
 	initialDetectSeeded bool
-	seenDetectedPorts   map[int]bool
+	seenDetectedPorts   map[string]bool
 	portDetectRunning   bool
 	nextPortDetect      time.Time
 
@@ -615,7 +615,7 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 	r.detectedErr = ""
 	r.detectedLoaded = false
 	r.initialDetectSeeded = false
-	r.seenDetectedPorts = map[int]bool{}
+	r.seenDetectedPorts = map[string]bool{}
 	r.portDetectRunning = false
 	r.nextPortDetect = zeroTime
 

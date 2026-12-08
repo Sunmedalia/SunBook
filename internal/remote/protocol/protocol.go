@@ -574,10 +574,16 @@ type NetListPortsResult struct {
 
 // Remote Filesystem Watching payloads
 type WatchSyncParams struct {
+	WatcherID    uint64   `json:"watcherID,omitempty"`
 	SyncID       uint64   `json:"syncID"`
 	PriorityDirs []string `json:"priorityDirs,omitempty"`
 	GitRoot      string   `json:"gitRoot,omitempty"`
 	Dirs         []string `json:"dirs,omitempty"`
+}
+
+type WatchCloseParams struct {
+	WatcherID uint64 `json:"watcherID,omitempty"`
+	SyncID    uint64 `json:"syncID,omitempty"`
 }
 
 type WatchSyncResult struct {

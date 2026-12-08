@@ -278,15 +278,14 @@ func (a *App) syncRemoteWatchDirs() {
 		addPrio(rootClean)
 	}
 
-	// Tier 2 (Remote): pass GitRoot so the remote server resolves .git/worktree dirs locally.
+	// Tier 2 (Remote): pass POSIX-cleaned GitRoot so the remote server resolves
+	// symlinks and .git/worktree metadata directories on its own filesystem.
 	gitRoot := ""
 	if !a.readOnly {
-		gitRoot = a.resolvedGitRoot()
-		if gitRoot == "" {
+		if raw := strings.TrimSpace(a.git.Root); raw != "" {
+			gitRoot = stdpath.Clean(strings.ReplaceAll(raw, "\\", "/"))
+		} else {
 			gitRoot = rootClean
-		}
-		if gitRoot != "" {
-			gitRoot = stdpath.Clean(gitRoot)
 		}
 	}
 

@@ -345,3 +345,49 @@ func TestMuxStreamHalfCloseWritePreservesPeerResponse(t *testing.T) {
 		t.Fatalf("stream %d remained in client stream map after mutual CloseWrite", st.ID())
 	}
 }
+
+func TestMuxStreamResetNotifiesPeerEvenAfterCloseWrite(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	client := NewClient(cConn)
+	server := NewServer(sConn)
+	defer client.Close()
+	defer server.Close()
+
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvSt, err := server.GetOrCreateStream(st.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Graceful half-close sends FrameClose and must NOT fire peer ResetNotify.
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	if _, err := io.ReadAll(srvSt); err != nil {
+		t.Fatalf("peer ReadAll after CloseWrite failed: %v", err)
+	}
+	select {
+	case <-srvSt.ResetNotify():
+		t.Fatal("graceful CloseWrite must not trigger peer ResetNotify")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if st.IsBothClosed() {
+		t.Fatal("expected IsBothClosed=false while peer write side is still open")
+	}
+
+	// Subsequent Reset() must still emit FrameReset and wake peer ResetNotify.
+	if err := st.Reset(); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	select {
+	case <-srvSt.ResetNotify():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for peer ResetNotify after Reset()")
+	}
+	if _, err := srvSt.Write([]byte("after-reset")); err == nil {
+		t.Fatal("expected peer Write to fail after FrameReset")
+	}
+}

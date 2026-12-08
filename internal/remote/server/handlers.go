@@ -704,7 +704,13 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		return c.syncWatch(p)
 
 	case protocol.MethodWatchClose:
-		c.closeWatch()
+		var p protocol.WatchCloseParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		c.closeWatch(p)
 		return protocol.BoolResult{Value: true}, nil
 	}
 
@@ -1442,20 +1448,34 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 	}
 	c.mu.Unlock()
 
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
+	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
 		return protocol.BoolResult{}, err
 	}
-	st, err := c.mux.GetOrCreateStream(p.StreamID)
+	if st.IsRemoteClosed() || c.ctx.Err() != nil {
+		_ = st.Reset()
+		return protocol.BoolResult{}, context.Canceled
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialDone := make(chan struct{})
+	go func() {
+		select {
+		case <-st.ResetNotify():
+			cancel()
+		case <-dialDone:
+		}
+	}()
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
+	close(dialDone)
+	cancel()
 	if err != nil {
-		_ = conn.Close()
+		_ = st.Reset()
 		return protocol.BoolResult{}, err
 	}
 	if st.IsRemoteClosed() || c.ctx.Err() != nil {
 		_ = conn.Close()
-		_ = st.Close()
+		_ = st.Reset()
 		return protocol.BoolResult{}, context.Canceled
 	}
 
@@ -1477,6 +1497,15 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		}
 		c.mu.Unlock()
 	}
+
+	bridgeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-st.ResetNotify():
+			cleanup()
+		case <-bridgeDone:
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -1502,6 +1531,7 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 	}()
 	go func() {
 		wg.Wait()
+		close(bridgeDone)
 		cleanup()
 	}()
 
