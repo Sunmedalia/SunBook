@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,24 +223,20 @@ func (r *Resolver) Config() ResolverConfig {
 }
 
 // SetClientEnv updates the live client environment snapshot forwarded on
-// daemon attach. It returns true when tool-relevant variables (PATH,
-// VIRTUAL_ENV, CONDA_PREFIX) changed.
+// daemon attach. It compares the full snapshot and refreshes cached Tier 6
+// probes whenever any forwarded environment variable changes (including PATH,
+// VIRTUAL_ENV, CONDA_PREFIX, UV_TOOL_BIN_DIR, MISE_DATA_DIR, ASDF_DATA_DIR,
+// XDG_DATA_HOME, GOPATH, CARGO_HOME, NVM_DIR, PNPM_HOME, HOME, etc.).
 func (r *Resolver) SetClientEnv(env map[string]string) bool {
 	copied := make(map[string]string, len(env))
 	for k, v := range env {
-		if strings.TrimSpace(k) != "" && v != "" {
+		k = strings.TrimSpace(k)
+		if k != "" && v != "" {
 			copied[k] = v
 		}
 	}
 	r.mu.Lock()
-	prev := r.clientEnv
-	changed := prev["PATH"] != copied["PATH"] ||
-		prev["VIRTUAL_ENV"] != copied["VIRTUAL_ENV"] ||
-		prev["CONDA_PREFIX"] != copied["CONDA_PREFIX"] ||
-		prev["GOPATH"] != copied["GOPATH"] ||
-		prev["CARGO_HOME"] != copied["CARGO_HOME"] ||
-		prev["NVM_DIR"] != copied["NVM_DIR"] ||
-		prev["PNPM_HOME"] != copied["PNPM_HOME"]
+	changed := !maps.Equal(r.clientEnv, copied)
 	r.clientEnv = copied
 	r.mu.Unlock()
 	if changed {
@@ -374,8 +371,10 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 			Found:   true,
 		})
 		if probed == nil && !cfg.DisableSystemProbe {
-			// Include already-cached probed dirs in child PATH without blocking.
-			probed = r.cachedProbedDirs()
+			// Ensure Tier 6 probed directories (nvm, pyenv, cargo, homebrew, etc.)
+			// are populated in child EnvPATH even on a cold probe cache so
+			// #!/usr/bin/env wrappers and sibling runtimes succeed on first launch.
+			probed = r.ProbedDirs()
 		}
 		return Resolution{
 			Command:      c.Command,

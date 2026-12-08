@@ -1501,3 +1501,154 @@ func TestSSHRunnerResolvesSSHBinaryViaToolResolver(t *testing.T) {
 		t.Fatalf("expected toolpath.ErrNotFound for missing tools.ssh, got %v", err)
 	}
 }
+
+// TestAttachBridgeHelper bridges stdin/stdout to a local server Unix socket
+// when SUNBOOK_TEST_ATTACH_SOCK is set (exercising real openAttachTunnel + Reconnect
+// without building a full sunbook binary).
+func TestAttachBridgeHelper(t *testing.T) {
+	sock := os.Getenv("SUNBOOK_TEST_ATTACH_SOCK")
+	if sock == "" {
+		return
+	}
+	if err := server.Attach(sock); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestReconnectReResolvesSSHBinaryWhenOldPathRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable stub test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("", "sb-reconn-ssh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.7",
+		BuildID:      "0.5.7-reconn-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	sshDir1 := filepath.Join(tmp, "ssh-v1")
+	sshDir2 := filepath.Join(tmp, "ssh-v2")
+	sshDir3 := filepath.Join(tmp, "ssh-v3")
+	for _, d := range []string{sshDir1, sshDir2, sshDir3} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(tmp, "ssh-used.log")
+	writeAttachSSH := func(dir, label string) string {
+		t.Helper()
+		p := filepath.Join(dir, "ssh")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' " + shellQuote(label) + " >> " + shellQuote(marker) + "\n" +
+			"export SUNBOOK_TEST_ATTACH_SOCK=" + shellQuote(sockPath) + "\n" +
+			"exec " + shellQuote(exe) + " -test.run=^TestAttachBridgeHelper$\n"
+		if err := os.WriteFile(p, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ssh1 := writeAttachSSH(sshDir1, "ssh-v1")
+	ssh2 := writeAttachSSH(sshDir2, "ssh-v2")
+	ssh3 := writeAttachSSH(sshDir3, "ssh-v3")
+
+	// 1. Initial connection resolves ssh-v1 from PATH.
+	t.Setenv("PATH", sshDir1)
+	cfg := config.Default()
+	cfg.SSH.UseControlMaster = config.BoolPtr(false)
+	resolver := toolpath.NewResolver(cfg.ToolResolverConfig("", true))
+	opts := ConnectOptions{
+		Target:        sshcfg.Target{Host: "mockbox"},
+		Config:        cfg,
+		ToolResolver:  resolver,
+		ServerBuildID: "0.5.7-reconn-test",
+	}
+	logs := NewLogBuffer(100, nil)
+	runner := newSSHRunner(opts, logs)
+	if runner.binary() != ssh1 {
+		t.Fatalf("expected initial ssh binary %q, got %q", ssh1, runner.binary())
+	}
+	boot := bootstrapResult{
+		Status: "READY",
+		Bin:    "/remote/sunbook",
+		Socket: sockPath,
+		Token:  srv.Token(),
+		PID:    os.Getpid(),
+	}
+	tunCtx, tunCancel := context.WithCancel(context.Background())
+	tun, err := runner.openAttachTunnel(tunCtx, boot.Bin, boot.Socket, nil)
+	if err != nil {
+		tunCancel()
+		t.Fatalf("initial openAttachTunnel failed: %v", err)
+	}
+	rb, err := newRemoteBackend(ctx, tun, tunCancel, boot, runner, logs)
+	if err != nil {
+		_ = tun.Close()
+		tunCancel()
+		t.Fatalf("newRemoteBackend failed: %v", err)
+	}
+	defer rb.Close()
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("initial Stat RPC failed: %v", err)
+	}
+
+	// 2. Remove ssh-v1 and point PATH to ssh-v2, then call Reconnect on the same RemoteBackend.
+	if err := os.Remove(ssh1); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", sshDir2)
+	if err := rb.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect after removing old ssh binary failed: %v\nlogs:\n%s", err, rb.Logs())
+	}
+	if runner.binary() != ssh2 {
+		t.Fatalf("expected runner to re-resolve to %q, got %q", ssh2, runner.binary())
+	}
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("Stat RPC after reconnect to ssh-v2 failed: %v", err)
+	}
+
+	// 3. Remove ssh-v2 and deliver ssh-v3 via daemon client ToolEnv on the shared resolver.
+	if err := os.Remove(ssh2); err != nil {
+		t.Fatal(err)
+	}
+	resolver.SetClientEnv(map[string]string{"PATH": sshDir3})
+	if err := rb.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect after daemon ToolEnv PATH update failed: %v\nlogs:\n%s", err, rb.Logs())
+	}
+	if runner.binary() != ssh3 {
+		t.Fatalf("expected runner to re-resolve to %q via client ToolEnv, got %q", ssh3, runner.binary())
+	}
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("Stat RPC after reconnect to ssh-v3 failed: %v", err)
+	}
+
+	rawLog, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	if len(lines) != 3 || lines[0] != "ssh-v1" || lines[1] != "ssh-v2" || lines[2] != "ssh-v3" {
+		t.Fatalf("expected ssh invocations [ssh-v1 ssh-v2 ssh-v3], got %v", lines)
+	}
+}

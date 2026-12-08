@@ -758,7 +758,11 @@ func (c *clientSession) configureSessionTools(p protocol.HostConfigureToolsParam
 	} else {
 		c.sessionResolver.Configure(cfg)
 	}
+	sr := c.sessionResolver
 	c.mu.Unlock()
+	if sr != nil {
+		sr.StartBackgroundProbe()
+	}
 }
 
 func (c *clientSession) toolResolver() *toolpath.Resolver {

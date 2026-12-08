@@ -35,15 +35,6 @@ func (r *Resolver) StartBackgroundProbe() {
 	}()
 }
 
-func (r *Resolver) cachedProbedDirs() []ProbedDir {
-	r.probeMu.Lock()
-	defer r.probeMu.Unlock()
-	if !r.probed || len(r.probedDirs) == 0 {
-		return nil
-	}
-	return append([]ProbedDir(nil), r.probedDirs...)
-}
-
 // ProbedDirs returns cached Tier 6 directories, running the probe at most once
 // (coalescing concurrent callers) until Refresh() is called. If Refresh() or
 // Configure() invalidates the probe while it is in-flight, stale results are

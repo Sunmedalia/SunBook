@@ -416,6 +416,11 @@ func (r *RemoteBackend) reconnect(ctx context.Context, lostGen uint64, skipIfRes
 		listener(workspace.StateReconnecting, "Reconnecting…")
 	}
 
+	// Re-resolve the local OpenSSH client binary and child PATH once for this
+	// reconnect attempt (reused across fast-path attach, bootstrap, and slow-path
+	// attach) so updated PATH, tool upgrades, or daemon ToolEnv take effect.
+	r.runner.refreshBinary()
+
 	var broker *askpass.Broker
 	if r.runner.opts.AskpassHandler != nil {
 		var err error

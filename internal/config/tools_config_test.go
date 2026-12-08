@@ -259,3 +259,68 @@ func TestSSHHostServerDisabledTriStateAndReload(t *testing.T) {
 		t.Fatal("expected inherit-host python to remain disabled after SaveSSHConfig + Load")
 	}
 }
+
+func TestSSHHostServerEmptyArgsPreservedAcrossRecentSaveAndReload(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+		"ssh": {
+			"hosts": {
+				"pylsp-host": {
+					"servers": {
+						"python": {"command": "pylsp", "args": []}
+					}
+				},
+				"inherit-host": {
+					"servers": {
+						"python": {"command": "pyright-langserver"}
+					}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	pylspSrv := c.EffectiveServerForHost("pylsp-host", "python")
+	if pylspSrv.Command != "pylsp" || len(pylspSrv.Args) != 0 {
+		t.Fatalf("expected pylsp with empty args on initial load, got %+v", pylspSrv)
+	}
+	inheritSrv := c.EffectiveServerForHost("inherit-host", "python")
+	if len(inheritSrv.Args) != 1 || inheritSrv.Args[0] != "--stdio" {
+		t.Fatalf("expected omitted args to inherit --stdio, got %+v", inheritSrv)
+	}
+
+	// Simulate recordRecentRemote saving SSH config on connect.
+	c.SSH.RecentTargets = append(c.SSH.RecentTargets, SSHRecentTarget{
+		Host: "pylsp-host",
+		Path: "/srv/app",
+	})
+	if err := SaveSSHConfig(p, c.SSH); err != nil {
+		t.Fatalf("SaveSSHConfig failed: %v", err)
+	}
+	savedRaw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(savedRaw), `"args": []`) {
+		t.Fatalf("expected saved config.json to retain explicit \"args\": [], got:\n%s", string(savedRaw))
+	}
+
+	reloaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload Load failed: %v", err)
+	}
+	reloadedPylsp := reloaded.EffectiveServerForHost("pylsp-host", "python")
+	if reloadedPylsp.Command != "pylsp" || len(reloadedPylsp.Args) != 0 {
+		t.Fatalf("expected pylsp empty args preserved after recent-target save + reload, got %+v", reloadedPylsp)
+	}
+	reloadedInherit := reloaded.EffectiveServerForHost("inherit-host", "python")
+	if len(reloadedInherit.Args) != 1 || reloadedInherit.Args[0] != "--stdio" {
+		t.Fatalf("expected omitted args to still inherit --stdio after reload, got %+v", reloadedInherit)
+	}
+}

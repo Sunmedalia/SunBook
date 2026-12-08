@@ -16,18 +16,30 @@ import (
 )
 
 func (a *App) configureWorkspaceTools() {
+	localCfg := a.cfg.ToolResolverConfig("", a.toolProbeDisabled)
+	a.localToolResolver().Configure(localCfg)
+
 	ws := a.workspace()
 	authority := ws.Target().Authority()
-	ws.ConfigureTools(a.cfg.ToolResolverConfig(authority, a.toolProbeDisabled), a.cfg.ToolsDir())
+	if ws.Target().IsRemote {
+		ws.ConfigureTools(a.cfg.ToolResolverConfig(authority, a.toolProbeDisabled), a.cfg.ToolsDir())
+	} else {
+		ws.ConfigureTools(localCfg, a.cfg.ToolsDir())
+	}
 }
 
 func (a *App) localToolResolver() *toolpath.Resolver {
-	if !a.isRemote() {
-		if r := a.workspace().ToolResolver(); r != nil {
-			return r
+	if a.localTools == nil {
+		if a.ws != nil && !a.ws.Target().IsRemote {
+			if r := a.ws.ToolResolver(); r != nil {
+				a.localTools = r
+			}
+		}
+		if a.localTools == nil {
+			a.localTools = toolpath.NewResolver(a.cfg.ToolResolverConfig("", a.toolProbeDisabled))
 		}
 	}
-	return toolpath.NewResolver(a.cfg.ToolResolverConfig("", a.toolProbeDisabled))
+	return a.localTools
 }
 
 func (a *App) setToolProbeDisabled(disabled bool) {

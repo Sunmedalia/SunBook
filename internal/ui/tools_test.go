@@ -287,3 +287,73 @@ func TestRemoteToggleServerDisabledPersistsExplicitFalseAcrossReload(t *testing.
 		t.Fatal("expected devbox python disabled after toggling back to true")
 	}
 }
+
+func TestDaemonToolEnvPreservedAcrossSSHSwitchAndDisconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable permission test")
+	}
+	a, _ := testApp(t)
+	t.Setenv("PATH", t.TempDir())
+
+	dir1 := filepath.Join(t.TempDir(), "attached-term-1")
+	dir2 := filepath.Join(t.TempDir(), "attached-term-2")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool1 := filepath.Join(dir1, "attached-tool-1")
+	tool2 := filepath.Join(dir2, "attached-tool-2")
+	for _, p := range []string{tool1, tool2} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Daemon client attaches while local workspace is active.
+	a.attachClient(AttachEvent{
+		Screen:  newDetachedScreen(110, 32),
+		ToolEnv: map[string]string{"PATH": dir1},
+	})
+	res, err := a.localToolResolver().Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "attached-tool-1"}})
+	if err != nil || res.Path != tool1 {
+		t.Fatalf("expected attached-tool-1 on local resolver after attach, got res=%+v err=%v", res, err)
+	}
+
+	// 2. Switch to a remote SSH workspace: localToolResolver must retain ToolEnv.
+	a.ws = &fakeRemoteTargetBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		target: workspace.Target{
+			IsRemote:    true,
+			Host:        "devbox",
+			DisplayHost: "devbox",
+		},
+	}
+	a.configureWorkspaceTools()
+	res, err = a.localToolResolver().Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "attached-tool-1"}})
+	if err != nil || res.Path != tool1 {
+		t.Fatalf("expected attached-tool-1 still resolvable while remote workspace is active, got res=%+v err=%v", res, err)
+	}
+
+	// 3. New daemon client attaches while remote workspace is active with updated ToolEnv.
+	a.attachClient(AttachEvent{
+		Screen:  newDetachedScreen(110, 32),
+		ToolEnv: map[string]string{"PATH": dir2},
+	})
+	res, err = a.localToolResolver().Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "attached-tool-2"}})
+	if err != nil || res.Path != tool2 {
+		t.Fatalf("expected updated attached-tool-2 accepted while remote workspace is active, got res=%+v err=%v", res, err)
+	}
+
+	// 4. Disconnect from SSH back to local workspace: new LocalBackend must keep ToolEnv.
+	a.disconnectRemote()
+	if a.isRemote() {
+		t.Fatal("expected local workspace after disconnectRemote")
+	}
+	res, err = a.workspace().ResolveTool(context.Background(), toolpath.ResolveRequest{
+		Primary: toolpath.Candidate{Command: "attached-tool-2"},
+	})
+	if err != nil || res.Path != tool2 {
+		t.Fatalf("expected attached-tool-2 preserved on local workspace after disconnectRemote, got res=%+v err=%v", res, err)
+	}
+}

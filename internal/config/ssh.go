@@ -15,11 +15,12 @@ type SSHRecentTarget struct {
 }
 
 // ServerOverride configures per-SSH-host overrides for a built-in LSP server.
-// Disabled is a tri-state pointer so an SSH host can inherit (nil), disable
-// (true), or explicitly re-enable (false) a globally disabled server.
+// Args and Disabled are pointer-typed so an SSH host can distinguish omitted
+// (nil, inherit global value) from explicit empty args ([]) or explicit
+// re-enable (false) across JSON serialization round-trips.
 type ServerOverride struct {
 	Command               string            `json:"command,omitempty"`
-	Args                  []string          `json:"args,omitempty"`
+	Args                  *[]string         `json:"args,omitempty"`
 	Fallbacks             []ServerCommand   `json:"fallbacks,omitempty"`
 	Env                   map[string]string `json:"env,omitempty"`
 	Disabled              *bool             `json:"disabled,omitempty"`
@@ -27,6 +28,14 @@ type ServerOverride struct {
 	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
 	InitTimeoutSec        int               `json:"initTimeoutSec,omitempty"`
 	CacheKey              string            `json:"cacheKey,omitempty"`
+}
+
+// StringSlicePtr returns a pointer to a non-nil copy of s so JSON marshaling
+// preserves explicit empty slices ("args": []) instead of omitting them.
+func StringSlicePtr(s []string) *[]string {
+	cp := make([]string, len(s))
+	copy(cp, s)
+	return &cp
 }
 
 // SSHHostConfig holds per-host overrides keyed by SSH config alias or hostname.

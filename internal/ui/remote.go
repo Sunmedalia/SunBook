@@ -649,7 +649,7 @@ func (a *App) disconnectRemote() {
 		if rb, ok := oldWS.(*sshclient.RemoteBackend); ok {
 			a.ensureRemote().lastLog = rb.Logs()
 		}
-		a.ws = workspace.NewLocalBackend()
+		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
 		a.configureWorkspaceTools()
 		if oldWS != nil {
 			_ = oldWS.Close()

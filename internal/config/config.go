@@ -492,7 +492,9 @@ func (c Config) EffectiveServerForHost(host, key string) Server {
 		base.Command = ov.Command
 	}
 	if ov.Args != nil {
-		base.Args = append([]string(nil), ov.Args...)
+		cp := make([]string, len(*ov.Args))
+		copy(cp, *ov.Args)
+		base.Args = cp
 	}
 	if len(ov.Fallbacks) > 0 {
 		base.Fallbacks = append([]ServerCommand(nil), ov.Fallbacks...)

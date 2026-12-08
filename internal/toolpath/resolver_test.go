@@ -276,3 +276,82 @@ func TestApplyEnvMergesPathAndOverrides(t *testing.T) {
 		t.Fatalf("unexpected merged env: %#v", m)
 	}
 }
+
+func TestFirstLaunchEnvPATHIncludesProbedRuntimeOnColdCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shebang test")
+	}
+	tmp := t.TempDir()
+	extraDir := filepath.Join(tmp, "extra")
+	envDir := filepath.Join(tmp, "env")
+	managedDir := filepath.Join(tmp, "managed")
+	probedDir := filepath.Join(tmp, "probed-runtime")
+	for _, d := range []string{extraDir, envDir, managedDir, probedDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlink a real binary (/bin/sh) as the probed runtime so #!/usr/bin/env works
+	// on both macOS and Linux (macOS disallows nested script shebangs).
+	runtimeName := "sunbook-test-probed-rt"
+	if err := os.Symlink("/bin/sh", filepath.Join(probedDir, runtimeName)); err != nil {
+		t.Fatal(err)
+	}
+	writeWrapper := func(dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		body := "#!/usr/bin/env " + runtimeName + "\necho runtime-ok-" + name + "\n"
+		if err := os.WriteFile(p, []byte(body), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	extraWrapper := writeWrapper(extraDir, "extra-lsp")
+	envWrapper := writeWrapper(envDir, "env-lsp")
+	managedWrapper := writeWrapper(managedDir, "managed-lsp")
+	// Also put a lower-priority extra-lsp in probedDir to verify primary tier precedence is preserved.
+	makeExec(t, probedDir, "extra-lsp")
+
+	// Minimal PATH without probedDir so /usr/bin/env ONLY succeeds if EnvPATH includes probedDir.
+	t.Setenv("PATH", envDir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+
+	cases := []struct {
+		name       string
+		cmd        string
+		wantPath   string
+		wantSource Source
+	}{
+		{"extraPaths", "extra-lsp", extraWrapper, SourceExtraPath},
+		{"envPATH", "env-lsp", envWrapper, SourceEnvPATH},
+		{"managed", "managed-lsp", managedWrapper, SourceManaged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Fresh resolver with a completely COLD Tier 6 probe cache on every subtest.
+			r := NewResolver(ResolverConfig{
+				ManagedBinDir:  managedDir,
+				ExtraPaths:     []string{extraDir},
+				ShellProbeMode: ShellProbeOff,
+				WellKnownProbeFunc: func(string, map[string]string, bool) []ProbedDir {
+					return []ProbedDir{{Dir: probedDir, Label: "nvm"}}
+				},
+			})
+			res, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: tc.cmd}})
+			if err != nil {
+				t.Fatalf("Resolve(%s) failed: %v", tc.cmd, err)
+			}
+			if res.Path != tc.wantPath || res.Source != tc.wantSource {
+				t.Fatalf("tier precedence broken: got path=%s source=%s, want path=%s source=%s", res.Path, res.Source, tc.wantPath, tc.wantSource)
+			}
+			cmd := exec.Command(res.Path)
+			cmd.Env = ApplyEnv(os.Environ(), res.EnvPATH, nil, nil)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("first launch of %s failed (EnvPATH=%q): %v\noutput: %s", tc.cmd, res.EnvPATH, err, string(out))
+			}
+			if strings.TrimSpace(string(out)) != "runtime-ok-"+tc.cmd {
+				t.Fatalf("unexpected output from %s: %q", tc.cmd, string(out))
+			}
+		})
+	}
+}

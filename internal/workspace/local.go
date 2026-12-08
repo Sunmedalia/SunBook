@@ -53,6 +53,16 @@ func NewLocalBackend() *LocalBackend {
 	}
 }
 
+// NewLocalBackendWithResolver constructs a LocalBackend sharing resolver so
+// callers switching between local and remote backends preserve cached Tier 6
+// probes and daemon client ToolEnv snapshots across backend replacements.
+func NewLocalBackendWithResolver(resolver *toolpath.Resolver) *LocalBackend {
+	if resolver == nil {
+		return NewLocalBackend()
+	}
+	return &LocalBackend{resolver: resolver}
+}
+
 func (l *LocalBackend) ConfigureTools(cfg toolpath.ResolverConfig, toolsDir string) {
 	l.toolMu.Lock()
 	if l.resolver == nil {

@@ -167,3 +167,69 @@ func TestStaleInFlightProbeDiscardedAfterConfigure(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for stale-login-tool after ShellProbeOff, got %v", err)
 	}
 }
+
+func TestSetClientEnvRefreshesProbeForAllToolchainVars(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable test")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("UV_TOOL_BIN_DIR", "")
+	t.Setenv("MISE_DATA_DIR", "")
+	t.Setenv("ASDF_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	uvDir := filepath.Join(tmp, "uv-bin")
+	uvTool := makeExec(t, uvDir, "uv-only-tool")
+	miseData := filepath.Join(tmp, "mise-data")
+	miseTool := makeExec(t, filepath.Join(miseData, "shims"), "mise-only-tool")
+	asdfData := filepath.Join(tmp, "asdf-data")
+	asdfTool := makeExec(t, filepath.Join(asdfData, "shims"), "asdf-only-tool")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	masonTool := makeExec(t, filepath.Join(xdgData, "nvim", "mason", "bin"), "mason-only-tool")
+
+	r := NewResolver(ResolverConfig{
+		HomeDir:        home,
+		ShellProbeMode: ShellProbeOff,
+		DetectMason:    true,
+	})
+
+	// Prime and cache initial Tier 6 probe before any client env is set.
+	if _, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: "uv-only-tool"}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected initial miss before UV_TOOL_BIN_DIR, got %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		env        map[string]string
+		cmd        string
+		wantPath   string
+		wantDetail string
+	}{
+		{"UV_TOOL_BIN_DIR", map[string]string{"UV_TOOL_BIN_DIR": uvDir}, "uv-only-tool", uvTool, "uv"},
+		{"MISE_DATA_DIR", map[string]string{"MISE_DATA_DIR": miseData}, "mise-only-tool", miseTool, "mise"},
+		{"ASDF_DATA_DIR", map[string]string{"ASDF_DATA_DIR": asdfData}, "asdf-only-tool", asdfTool, "asdf"},
+		{"XDG_DATA_HOME", map[string]string{"XDG_DATA_HOME": xdgData}, "mason-only-tool", masonTool, "mason"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !r.SetClientEnv(tc.env) {
+				t.Fatalf("expected SetClientEnv(%v) to return true", tc.env)
+			}
+			if r.SetClientEnv(tc.env) {
+				t.Fatalf("expected repeated SetClientEnv(%v) to return false", tc.env)
+			}
+			res, err := r.Resolve(ResolveRequest{Primary: Candidate{Command: tc.cmd}})
+			if err != nil {
+				t.Fatalf("expected %s to resolve after updating %s, got %v", tc.cmd, tc.name, err)
+			}
+			if res.Path != tc.wantPath || res.Source != SourceProbed || res.SourceDetail != tc.wantDetail {
+				t.Fatalf("unexpected resolution for %s: got %+v want path=%s detail=%s", tc.name, res, tc.wantPath, tc.wantDetail)
+			}
+		})
+	}
+}
