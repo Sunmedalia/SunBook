@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -528,6 +529,10 @@ func (l *LocalBackend) GitStashDrop(ctx context.Context, root, ref string) error
 
 func (l *LocalBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
 	return lsp.Start(ctx, root, server, onDiagnostics, onMessage)
+}
+
+func (l *LocalBackend) StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error) {
+	return acp.Start(ctx, opts, handler)
 }
 
 func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {

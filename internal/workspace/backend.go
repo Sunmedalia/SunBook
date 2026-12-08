@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -227,6 +228,9 @@ type Backend interface {
 	// Language Servers & Formatting
 	StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
 	FormatRuff(ctx context.Context, root, filename, content string) (string, error)
+
+	// Native ACP Coding Agents
+	StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error)
 
 	// Integrated Terminal
 	StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error)

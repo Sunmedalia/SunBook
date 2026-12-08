@@ -196,6 +196,8 @@ func (a *App) setReadOnly(ro bool) {
 	if ro {
 		a.replaceSeq++
 		a.stopAllLanguageServers()
+		a.stopACPSession(true)
+		a.resetAgentReview()
 		a.cancelCompletion()
 		a.clearLSPFloats()
 		a.cancelLSPNavigation()
@@ -263,7 +265,9 @@ func readOnlyBlockedCommand(id string) bool {
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
 		"git.branches", "git.stash", "git.more",
-		"plugins.reviewEdits":
+		"plugins.reviewEdits",
+		"acp.toggle", "acp.chooseAgent", "acp.newSession", "acp.cancel", "acp.mode", "acp.authenticate", "activity.acp",
+		"review.open", "review.workspace", "review.acceptHunk", "review.rejectHunk", "review.editHunk", "review.acceptAll", "review.rejectAll":
 		return true
 	}
 	return false
@@ -457,6 +461,8 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		_ = a.saveSession()
 	}
 	a.stopAllLanguageServers()
+	a.stopACPSession(true)
+	a.resetAgentReview()
 	a.bumpWorkspaceGeneration()
 	a.replaceSeq++
 	a.lastPluginResult = nil

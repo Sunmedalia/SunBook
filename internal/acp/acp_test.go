@@ -1,0 +1,584 @@
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+)
+
+type pipeConn struct {
+	r io.ReadCloser
+	w io.WriteCloser
+}
+
+func (p *pipeConn) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *pipeConn) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *pipeConn) Close() error {
+	_ = p.w.Close()
+	return p.r.Close()
+}
+
+func newPipePair() (*pipeConn, *pipeConn) {
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	return &pipeConn{r: r1, w: w2}, &pipeConn{r: r2, w: w1}
+}
+
+func TestNDJSONCodec(t *testing.T) {
+	codec := NDJSONObjectCodec{MaxBytes: 128}
+	var buf bytes.Buffer
+	in := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "text": "line1\nline2"}
+	if err := codec.WriteObject(&buf, in); err != nil {
+		t.Fatalf("WriteObject failed: %v", err)
+	}
+	if strings.Count(buf.String(), "\n") != 1 {
+		t.Fatalf("expected single NDJSON line, got %q", buf.String())
+	}
+
+	// Prepend blank lines to verify ReadObject skips them cleanly.
+	reader := bufio.NewReader(strings.NewReader("\n\n" + buf.String()))
+	var out map[string]any
+	if err := codec.ReadObject(reader, &out); err != nil {
+		t.Fatalf("ReadObject failed: %v", err)
+	}
+	if out["text"] != "line1\nline2" {
+		t.Fatalf("unexpected decoded text: %#v", out["text"])
+	}
+
+	// Reject invalid UTF-8.
+	badUTF8 := bufio.NewReader(bytes.NewReader([]byte{0xff, 0xfe, '\n'}))
+	if err := codec.ReadObject(badUTF8, &out); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("expected ErrInvalidUTF8, got %v", err)
+	}
+
+	// Reject oversized frames.
+	oversized := bufio.NewReader(strings.NewReader(strings.Repeat("a", 200) + "\n"))
+	if err := codec.ReadObject(oversized, &out); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("expected ErrMessageTooLarge, got %v", err)
+	}
+}
+
+func TestPathGuardSecurity(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "ok.go"), []byte("package sub\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside workspace pointing outside workspace.
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	guard := PathGuard{Root: root}
+	ctx := context.Background()
+
+	// Valid existing file.
+	got, err := guard.ResolveRead(ctx, root, "sub/ok.go")
+	if err != nil {
+		t.Fatalf("expected valid read, got %v", err)
+	}
+	if !strings.HasSuffix(got, filepath.Join("sub", "ok.go")) {
+		t.Fatalf("unexpected resolved path %q", got)
+	}
+
+	// Valid not-yet-existing nested file inside workspace.
+	if _, err := guard.ResolveWrite(ctx, root, "sub/newdir/new.go"); err != nil {
+		t.Fatalf("expected valid nested write, got %v", err)
+	}
+
+	// Traversal outside workspace.
+	if _, err := guard.ResolveRead(ctx, root, "../outside.txt"); !errors.Is(err, ErrPathOutsideWorkspace) {
+		t.Fatalf("expected ErrPathOutsideWorkspace for traversal, got %v", err)
+	}
+
+	// Symlink escape on read & write (including non-existent child inside symlinked dir).
+	if _, err := guard.ResolveRead(ctx, root, "escape/secret.txt"); !errors.Is(err, ErrPathOutsideWorkspace) {
+		t.Fatalf("expected ErrPathOutsideWorkspace for symlink read, got %v", err)
+	}
+	if _, err := guard.ResolveWrite(ctx, root, "escape/newfile.txt"); !errors.Is(err, ErrPathOutsideWorkspace) {
+		t.Fatalf("expected ErrPathOutsideWorkspace for symlink write, got %v", err)
+	}
+
+	// Protected .git internal writes blocked.
+	if _, err := guard.ResolveWrite(ctx, root, ".git/hooks/pre-commit"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("expected ErrProtectedPath for .git hook write, got %v", err)
+	}
+	if _, err := guard.ResolveWrite(ctx, root, ".git/config"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("expected ErrProtectedPath for .git/config write, got %v", err)
+	}
+
+	// Sensitive read classifier.
+	if !IsSensitiveReadPath(".env.local") || !IsSensitiveReadPath("certs/server.key") {
+		t.Fatalf("expected secret files flagged as sensitive")
+	}
+	if IsSensitiveReadPath(".env.example") || IsSensitiveReadPath("main.go") {
+		t.Fatalf("expected non-secret files not flagged")
+	}
+
+	// Remote POSIX mode.
+	remoteGuard := PathGuard{
+		Root:     "/srv/repo",
+		IsRemote: true,
+		EvalSymlinks: func(_ context.Context, p string) (string, error) {
+			if strings.HasPrefix(p, "/srv/repo/link") {
+				return "/etc/passwd", nil
+			}
+			return p, nil
+		},
+	}
+	if _, err := remoteGuard.ResolveRead(ctx, "/srv/repo", "src/a.go"); err != nil {
+		t.Fatalf("expected remote valid read, got %v", err)
+	}
+	if _, err := remoteGuard.ResolveRead(ctx, "/srv/repo", "link"); !errors.Is(err, ErrPathOutsideWorkspace) {
+		t.Fatalf("expected remote symlink escape blocked, got %v", err)
+	}
+}
+
+func TestSliceLinesAndValidatePayload(t *testing.T) {
+	content := "l1\nl2\nl3\nl4\n"
+	line2, lim2 := 2, 2
+	if got := SliceLines(content, &line2, &lim2); got != "l2\nl3\n" {
+		t.Fatalf("SliceLines got %q, want %q", got, "l2\nl3\n")
+	}
+	if err := ValidateTextPayload("hello\x00world", 1024); !errors.Is(err, ErrInvalidTextContent) {
+		t.Fatalf("expected NUL rejection, got %v", err)
+	}
+	if err := ValidateTextPayload("toolong", 4); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected size rejection, got %v", err)
+	}
+}
+
+type recordingHost struct {
+	mu           sync.Mutex
+	updates      []ParsedUpdate
+	files        map[string]string
+	permReq      RequestPermissionParams
+	permDecision func(ctx context.Context, req RequestPermissionParams) (RequestPermissionResult, error)
+	exited       chan error
+}
+
+func (h *recordingHost) OnSessionUpdate(_ string, u ParsedUpdate) {
+	h.mu.Lock()
+	h.updates = append(h.updates, u)
+	h.mu.Unlock()
+}
+
+func (h *recordingHost) RequestPermission(ctx context.Context, req RequestPermissionParams) (RequestPermissionResult, error) {
+	h.mu.Lock()
+	h.permReq = req
+	fn := h.permDecision
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return SelectedPermissionResult(req.Options[0].OptionID), nil
+}
+
+func (h *recordingHost) ReadTextFile(_ context.Context, req ReadTextFileParams) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return SliceLines(h.files[req.Path], req.Line, req.Limit), nil
+}
+
+func (h *recordingHost) WriteTextFile(_ context.Context, req WriteTextFileParams) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.files == nil {
+		h.files = map[string]string{}
+	}
+	h.files[req.Path] = req.Content
+	return nil
+}
+
+func (h *recordingHost) CreateTerminal(_ context.Context, _ TerminalCreateParams) (string, error) {
+	return "term-1", nil
+}
+func (h *recordingHost) TerminalOutput(_ context.Context, _, _ string) (TerminalOutputResult, error) {
+	code := 0
+	return TerminalOutputResult{Output: "ok\n", ExitStatus: &TerminalExitStatus{ExitCode: &code}}, nil
+}
+func (h *recordingHost) TerminalWaitForExit(_ context.Context, _, _ string) (TerminalWaitForExitResult, error) {
+	code := 0
+	return TerminalWaitForExitResult{ExitCode: &code}, nil
+}
+func (h *recordingHost) TerminalKill(_ context.Context, _, _ string) error    { return nil }
+func (h *recordingHost) TerminalRelease(_ context.Context, _, _ string) error { return nil }
+func (h *recordingHost) OnProcessExit(err error, _ string) {
+	if h.exited != nil {
+		select {
+		case h.exited <- err:
+		default:
+		}
+	}
+}
+
+type mockAgentHandler struct {
+	mu          sync.Mutex
+	canceled    chan string
+	permRawJSON json.RawMessage
+	blockPrompt chan struct{}
+}
+
+func (m *mockAgentHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	switch req.Method {
+	case MethodInitialize:
+		_ = conn.Reply(ctx, req.ID, InitializeResult{
+			ProtocolVersion: ProtocolVersion,
+			AgentCapabilities: AgentCapabilities{
+				LoadSession: true,
+				PromptCapabilities: PromptCapabilities{
+					EmbeddedContext: true,
+				},
+			},
+			AgentInfo: &ClientInfo{Name: "mock-acp", Version: "1.0.0"},
+		})
+
+	case MethodSessionNew:
+		_ = conn.Reply(ctx, req.ID, SessionNewResult{
+			SessionID: "sess-42",
+			Modes: &SessionModeState{
+				CurrentModeID:  "code",
+				AvailableModes: []SessionMode{{ID: "code", Name: "Code"}, {ID: "plan", Name: "Plan"}},
+			},
+		})
+
+	case MethodSessionCancel:
+		var p SessionCancelParams
+		if req.Params != nil {
+			_ = json.Unmarshal(*req.Params, &p)
+		}
+		if m.canceled != nil {
+			select {
+			case m.canceled <- p.SessionID:
+			default:
+			}
+		}
+
+	case MethodSessionPrompt:
+		var p SessionPromptParams
+		_ = json.Unmarshal(*req.Params, &p)
+		if m.blockPrompt != nil {
+			select {
+			case <-m.canceled:
+				_ = conn.Reply(ctx, req.ID, SessionPromptResult{StopReason: StopReasonCancelled})
+			case <-m.blockPrompt:
+				_ = conn.Reply(ctx, req.ID, SessionPromptResult{StopReason: StopReasonEndTurn})
+			case <-ctx.Done():
+			}
+			return
+		}
+		// 1. Stream thought chunk.
+		_ = conn.Notify(ctx, MethodSessionUpdate, map[string]any{
+			"sessionId": p.SessionID,
+			"update": map[string]any{
+				"sessionUpdate": UpdateAgentThoughtChunk,
+				"messageId":     "t1",
+				"content":       map[string]any{"type": "text", "text": "analyzing..."},
+			},
+		})
+		// 2. Request permission & inspect exact wire nesting.
+		var rawPerm json.RawMessage
+		if err := conn.Call(ctx, MethodSessionRequestPermission, RequestPermissionParams{
+			SessionID: p.SessionID,
+			ToolCall:  ToolCallSummary{ToolCallID: "tc-1", Title: "Edit main.go", Kind: "edit"},
+			Options: []PermissionOption{
+				{OptionID: "opt-allow", Name: "Allow once", Kind: PermissionAllowOnce},
+				{OptionID: "opt-reject", Name: "Reject", Kind: PermissionRejectOnce},
+			},
+		}, &rawPerm); err != nil {
+			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: jsonrpc2.CodeInternalError, Message: err.Error()})
+			return
+		}
+		m.mu.Lock()
+		m.permRawJSON = rawPerm
+		m.mu.Unlock()
+		// 3. Call fs/read_text_file & fs/write_text_file.
+		var readRes ReadTextFileResult
+		_ = conn.Call(ctx, MethodFSReadTextFile, ReadTextFileParams{SessionID: p.SessionID, Path: "/ws/main.go"}, &readRes)
+		_ = conn.Call(ctx, MethodFSWriteTextFile, WriteTextFileParams{SessionID: p.SessionID, Path: "/ws/main.go", Content: readRes.Content + "// edited\n"}, nil)
+		// 4. Call terminal/create + output + wait + release.
+		var termCreate TerminalCreateResult
+		_ = conn.Call(ctx, MethodTerminalCreate, TerminalCreateParams{SessionID: p.SessionID, Command: "go", Args: []string{"test"}}, &termCreate)
+		var termOut TerminalOutputResult
+		_ = conn.Call(ctx, MethodTerminalOutput, TerminalIDParams{SessionID: p.SessionID, TerminalID: termCreate.TerminalID}, &termOut)
+		var termWait TerminalWaitForExitResult
+		_ = conn.Call(ctx, MethodTerminalWaitForExit, TerminalIDParams{SessionID: p.SessionID, TerminalID: termCreate.TerminalID}, &termWait)
+		_ = conn.Call(ctx, MethodTerminalRelease, TerminalIDParams{SessionID: p.SessionID, TerminalID: termCreate.TerminalID}, nil)
+		// 5. Stream tool_call_update with diff + agent_message_chunk in order.
+		_ = conn.Notify(ctx, MethodSessionUpdate, map[string]any{
+			"sessionId": p.SessionID,
+			"update": map[string]any{
+				"sessionUpdate": UpdateToolCallUpdate,
+				"toolCallId":    "tc-1",
+				"status":        "completed",
+				"content": []map[string]any{{
+					"type":    "diff",
+					"path":    "/ws/main.go",
+					"oldText": "package main\n",
+					"newText": "package main\n// edited\n",
+				}},
+			},
+		})
+		for _, tok := range []string{"Hello ", "ACP ", "world!"} {
+			_ = conn.Notify(ctx, MethodSessionUpdate, map[string]any{
+				"sessionId": p.SessionID,
+				"update": map[string]any{
+					"sessionUpdate": UpdateAgentMessageChunk,
+					"messageId":     "m1",
+					"content":       map[string]any{"type": "text", "text": tok},
+				},
+			})
+		}
+		_ = conn.Reply(ctx, req.ID, SessionPromptResult{StopReason: StopReasonEndTurn})
+	}
+}
+
+func TestClientFullProtocolFlow(t *testing.T) {
+	cSide, sSide := newPipePair()
+	agent := &mockAgentHandler{}
+	srvConn := jsonrpc2.NewConn(
+		context.Background(),
+		jsonrpc2.NewBufferedStream(sSide, NDJSONObjectCodec{}),
+		jsonrpc2.AsyncHandler(agent),
+		jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+	)
+	defer srvConn.Close()
+
+	host := &recordingHost{
+		files: map[string]string{"/ws/main.go": "package main\n"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := StartStreamWithStderr(ctx, StartOptions{
+		AgentID: "mock",
+		Command: "mock-acp",
+		Capabilities: ClientCapabilities{
+			FS:       &FileSystemCapabilities{ReadTextFile: true, WriteTextFile: true},
+			Terminal: true,
+		},
+	}, cSide, NewTailBuffer(4096), nil, nil, host)
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr failed: %v", err)
+	}
+	defer client.Close()
+
+	if !client.InitResult().AgentCapabilities.LoadSession {
+		t.Fatalf("expected LoadSession capability")
+	}
+
+	sess, err := client.NewSession(ctx, "/ws", nil)
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	if sess.SessionID != "sess-42" || sess.Modes == nil || sess.Modes.CurrentModeID != "code" {
+		t.Fatalf("unexpected session result: %+v", sess)
+	}
+
+	res, err := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "update main.go"}})
+	if err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if res.StopReason != StopReasonEndTurn {
+		t.Fatalf("expected end_turn, got %q", res.StopReason)
+	}
+
+	// Verify double-nested outcome wire format per ACP spec.
+	agent.mu.Lock()
+	permRaw := string(agent.permRawJSON)
+	agent.mu.Unlock()
+	if !strings.Contains(permRaw, `"outcome":{"outcome":"selected","optionId":"opt-allow"}`) {
+		t.Fatalf("unexpected permission response wire format: %s", permRaw)
+	}
+
+	// Verify write callback updated file and streaming chunks preserved exact order.
+	host.mu.Lock()
+	gotFile := host.files["/ws/main.go"]
+	updates := append([]ParsedUpdate(nil), host.updates...)
+	host.mu.Unlock()
+	if gotFile != "package main\n// edited\n" {
+		t.Fatalf("unexpected written file: %q", gotFile)
+	}
+	var msg strings.Builder
+	sawDiff := false
+	for _, u := range updates {
+		if u.Kind == UpdateAgentMessageChunk && u.Content != nil {
+			msg.WriteString(u.Content.Text)
+		}
+		if u.Kind == UpdateToolCallUpdate && u.ToolCall != nil && len(u.ToolCall.Content) > 0 && u.ToolCall.Content[0].Type == "diff" {
+			sawDiff = true
+		}
+	}
+	if msg.String() != "Hello ACP world!" {
+		t.Fatalf("streaming message out of order or missing: %q", msg.String())
+	}
+	if !sawDiff {
+		t.Fatalf("expected tool_call_update diff content")
+	}
+}
+
+func TestClientCancelTurn(t *testing.T) {
+	cSide, sSide := newPipePair()
+	agent := &mockAgentHandler{
+		canceled:    make(chan string, 1),
+		blockPrompt: make(chan struct{}),
+	}
+	srvConn := jsonrpc2.NewConn(
+		context.Background(),
+		jsonrpc2.NewBufferedStream(sSide, NDJSONObjectCodec{}),
+		jsonrpc2.AsyncHandler(agent),
+		jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+	)
+	defer srvConn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := StartStreamWithStderr(ctx, StartOptions{Command: "mock"}, cSide, nil, nil, nil, &recordingHost{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	sess, err := client.NewSession(ctx, "/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan SessionPromptResult, 1)
+	go func() {
+		res, _ := client.Prompt(ctx, sess.SessionID, []ContentBlock{{Type: "text", Text: "long task"}})
+		done <- res
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if err := client.Cancel(ctx, sess.SessionID); err != nil {
+		t.Fatalf("Cancel failed: %v", err)
+	}
+	select {
+	case res := <-done:
+		if res.StopReason != StopReasonCancelled {
+			t.Fatalf("expected cancelled stopReason, got %q", res.StopReason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cancelled prompt response")
+	}
+}
+
+func TestApprovalMemoryAndPermissionQueue(t *testing.T) {
+	mem := NewApprovalMemory()
+	req := RequestPermissionParams{
+		SessionID: "s1",
+		ToolCall:  ToolCallSummary{ToolCallID: "tc1", Kind: "execute", Title: "Run tests", RawInput: json.RawMessage(`{"command":"go test ./..."}`)},
+		Options: []PermissionOption{
+			{OptionID: "once", Kind: PermissionAllowOnce},
+			{OptionID: "always", Kind: PermissionAllowAlways},
+		},
+	}
+	if _, _, ok := mem.Check("/ws/a", req); ok {
+		t.Fatal("expected empty approval memory")
+	}
+	mem.Record("/ws/a", req, req.Options[1])
+	optID, kind, ok := mem.Check("/ws/a", req)
+	if !ok || optID != "always" || kind != PermissionAllowAlways {
+		t.Fatalf("expected remembered allow_always, got (%q, %q, %v)", optID, kind, ok)
+	}
+	// Must not leak across workspaces!
+	if _, _, ok := mem.Check("/ws/b", req); ok {
+		t.Fatal("approval memory leaked across workspace boundary")
+	}
+	// Different command must not match execute prefix!
+	otherCmd := req
+	otherCmd.ToolCall.RawInput = json.RawMessage(`{"command":"rm -rf /"}`)
+	if _, _, ok := mem.Check("/ws/a", otherCmd); ok {
+		t.Fatal("approval memory matched unrelated shell executable")
+	}
+	mem.Reset()
+	if mem.Count() != 0 {
+		t.Fatalf("expected 0 entries after Reset")
+	}
+
+	// PermissionQueue FIFO and CancelAll.
+	q := NewPermissionQueue()
+	p1 := q.Enqueue("Claude", req)
+	p2 := q.Enqueue("Claude", req)
+	if q.Front() != p1 || q.Len() != 2 {
+		t.Fatalf("unexpected queue state")
+	}
+	q.Resolve(p1.ID, SelectedPermissionResult("once"))
+	if res := <-p1.ResultChan(); res.Outcome.Outcome != OutcomeSelected || res.Outcome.OptionID != "once" {
+		t.Fatalf("unexpected p1 outcome: %+v", res)
+	}
+	if q.Front() != p2 {
+		t.Fatalf("expected p2 at front")
+	}
+	q.CancelAll()
+	if res := <-p2.ResultChan(); res.Outcome.Outcome != OutcomeCancelled {
+		t.Fatalf("expected p2 cancelled, got %+v", res)
+	}
+}
+
+// Helper subprocess test verifying real OS process start, stderr TailBuffer, and clean teardown.
+func TestHelperACPProcess(t *testing.T) {
+	if os.Getenv("SUNBOOK_TEST_ACP_HELPER") != "1" {
+		return
+	}
+	_, _ = os.Stderr.WriteString("helper stderr boot\n")
+	rw := &pipeConn{r: os.Stdin, w: os.Stdout}
+	agent := &mockAgentHandler{}
+	conn := jsonrpc2.NewConn(
+		context.Background(),
+		jsonrpc2.NewBufferedStream(rw, NDJSONObjectCodec{}),
+		jsonrpc2.AsyncHandler(agent),
+		jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+	)
+	<-conn.DisconnectNotify()
+	os.Exit(0)
+}
+
+func TestStartLocalSubprocessLifecycle(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Start(ctx, StartOptions{
+		AgentID: "helper",
+		Command: exe,
+		Args:    []string{"-test.run=^TestHelperACPProcess$"},
+		Env:     map[string]string{"SUNBOOK_TEST_ACP_HELPER": "1"},
+		Root:    t.TempDir(),
+	}, &recordingHost{})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if client.InitResult().AgentInfo == nil || client.InitResult().AgentInfo.Name != "mock-acp" {
+		t.Fatalf("unexpected init result: %+v", client.InitResult())
+	}
+	if !strings.Contains(client.RecentStderr(), "helper stderr boot") {
+		t.Fatalf("expected stderr captured, got %q", client.RecentStderr())
+	}
+	client.Close()
+	select {
+	case <-client.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("subprocess did not exit after Close")
+	}
+}

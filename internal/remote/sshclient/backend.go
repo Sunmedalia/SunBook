@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -51,6 +52,10 @@ func (h clientRPCHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *
 		h.rb.handleLSPStderr(conn, req)
 		return
 	}
+	if req.Method == protocol.NotifyACPStderr {
+		h.rb.handleACPStderr(conn, req)
+		return
+	}
 	go h.rb.Handle(ctx, conn, req)
 }
 
@@ -84,6 +89,9 @@ type RemoteBackend struct {
 	lspStderrMu sync.Mutex
 	lspStderr   map[lspStderrKey]*lsp.TailBuffer
 
+	acpStderrMu sync.Mutex
+	acpStderr   map[lspStderrKey]*acp.TailBuffer
+
 	proxyMu sync.Mutex
 	proxy   *remoteProxy
 }
@@ -106,6 +114,7 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 		state:           workspace.StateConnecting,
 		searches:        make(map[uint64]*searchWaiter),
 		lspStderr:       make(map[lspStderrKey]*lsp.TailBuffer),
+		acpStderr:       make(map[lspStderrKey]*acp.TailBuffer),
 	}
 	rb.target.IsRemote = true
 	if err := rb.attachTransport(ctx, rw, nil, token, buildID, nil); err != nil {
@@ -138,6 +147,7 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 		stateListener: runner.opts.OnState,
 		searches:      make(map[uint64]*searchWaiter),
 		lspStderr:     make(map[lspStderrKey]*lsp.TailBuffer),
+		acpStderr:     make(map[lspStderrKey]*acp.TailBuffer),
 	}
 	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID, nil); err != nil {
 		return nil, err
@@ -492,6 +502,24 @@ func (r *RemoteBackend) Handle(_ context.Context, conn *jsonrpc2.Conn, req *json
 		}
 	case protocol.NotifyLSPStderr:
 		r.handleLSPStderr(conn, req)
+	case protocol.NotifyACPStderr:
+		r.handleACPStderr(conn, req)
+	}
+}
+
+func (r *RemoteBackend) handleACPStderr(conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Params == nil {
+		return
+	}
+	var n protocol.ACPStderrNotification
+	if json.Unmarshal(*req.Params, &n) == nil && n.Data != "" {
+		key := lspStderrKey{conn: conn, streamID: n.StreamID}
+		r.acpStderrMu.Lock()
+		buf := r.acpStderr[key]
+		r.acpStderrMu.Unlock()
+		if buf != nil {
+			_, _ = buf.Write([]byte(n.Data))
+		}
 	}
 }
 
@@ -1008,6 +1036,64 @@ func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content 
 	return res.Value, err
 }
 
+func (r *RemoteBackend) StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st, conn, err := r.openStreamWithConn()
+	if err != nil {
+		return nil, err
+	}
+	stderrBuf := acp.NewTailBuffer(16 * 1024)
+	stderrKey := lspStderrKey{conn: conn, streamID: st.ID()}
+	r.acpStderrMu.Lock()
+	if r.acpStderr == nil {
+		r.acpStderr = make(map[lspStderrKey]*acp.TailBuffer)
+	}
+	r.acpStderr[stderrKey] = stderrBuf
+	r.acpStderrMu.Unlock()
+
+	clearStderr := func() {
+		r.acpStderrMu.Lock()
+		if r.acpStderr[stderrKey] == stderrBuf {
+			delete(r.acpStderr, stderrKey)
+		}
+		r.acpStderrMu.Unlock()
+	}
+
+	var res protocol.ACPOpenResult
+	if err := rpcOnConn(ctx, conn, protocol.MethodACPOpen, protocol.ACPOpenParams{
+		StreamID: st.ID(),
+		Root:     opts.Root,
+		Command:  opts.Command,
+		Args:     opts.Args,
+		Env:      opts.Env,
+	}, &res); err != nil {
+		clearStderr()
+		_ = st.Close()
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rpcOnConn(cctx, conn, protocol.MethodACPClose, protocol.ACPCloseParams{StreamID: st.ID()}, nil)
+		cancel()
+		return nil, err
+	}
+	var closeOnce sync.Once
+	closeExtra := func() {
+		closeOnce.Do(func() {
+			defer clearStderr()
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = rpcOnConn(cctx, conn, protocol.MethodACPClose, protocol.ACPCloseParams{ID: res.ID, StreamID: st.ID()}, nil)
+			cancel()
+			_ = st.Close()
+		})
+	}
+	client, err := acp.StartStreamWithStderr(ctx, opts, st, stderrBuf, nil, closeExtra, handler)
+	if err != nil {
+		closeExtra()
+		return nil, err
+	}
+	return client, nil
+}
+
 // Remote PTY Backend
 type remotePTYBackend struct {
 	conn   *jsonrpc2.Conn
@@ -1069,6 +1155,7 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 	if err := rpcOnConn(ctx, conn, protocol.MethodPTYOpen, protocol.PTYOpenParams{
 		StreamID: st.ID(),
 		Shell:    opts.Shell,
+		Args:     opts.Args,
 		Dir:      opts.Dir,
 		Width:    w,
 		Height:   h,

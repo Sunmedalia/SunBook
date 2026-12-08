@@ -47,6 +47,8 @@ func (a *App) nextWake(now time.Time) time.Time {
 		}
 	}
 	add(a.nextGitUXWake(now))
+	add(a.nextACPWake())
+	add(a.nextReviewWake())
 	if !a.isDetached() {
 		add(a.nextPluginStatusBarWake(now))
 		add(a.nextPluginPopoverWake(now))
@@ -74,6 +76,8 @@ func (a *App) runScheduled(now time.Time) {
 		p.Due = zeroTime
 		a.invalidate()
 	}
+	a.flushACPScheduled(now)
+	a.flushReviewEditRecompute(false)
 	if !a.nextPluginScan.IsZero() && !now.Before(a.nextPluginScan) {
 		a.nextPluginScan = now.Add(30 * time.Second)
 		a.refreshPlugins()

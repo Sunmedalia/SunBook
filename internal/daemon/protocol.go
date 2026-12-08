@@ -141,20 +141,23 @@ type HelloRequest struct {
 }
 
 type WelcomeResponse struct {
-	OK              bool      `json:"ok"`
-	Code            string    `json:"code,omitempty"`
-	Error           string    `json:"error,omitempty"`
-	ProtocolVersion int       `json:"protocolVersion"`
-	ID              string    `json:"id,omitempty"`
-	PID             int       `json:"pid,omitempty"`
-	Root            string    `json:"root,omitempty"`
-	Attached        bool      `json:"attached,omitempty"`
-	OpenDocs        int       `json:"openDocs,omitempty"`
-	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
-	Terminals       int       `json:"terminals,omitempty"`
-	StartedAt       time.Time `json:"startedAt,omitempty"`
-	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
-	IdleShutdown    bool      `json:"idleShutdown,omitempty"`
+	OK                 bool      `json:"ok"`
+	Code               string    `json:"code,omitempty"`
+	Error              string    `json:"error,omitempty"`
+	ProtocolVersion    int       `json:"protocolVersion"`
+	ID                 string    `json:"id,omitempty"`
+	PID                int       `json:"pid,omitempty"`
+	Root               string    `json:"root,omitempty"`
+	Attached           bool      `json:"attached,omitempty"`
+	OpenDocs           int       `json:"openDocs,omitempty"`
+	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
+	Terminals          int       `json:"terminals,omitempty"`
+	ActiveAgents       int       `json:"activeAgents,omitempty"`
+	PendingPermissions int       `json:"pendingPermissions,omitempty"`
+	PendingReviews     int       `json:"pendingReviews,omitempty"`
+	StartedAt          time.Time `json:"startedAt,omitempty"`
+	SafeShutdown       bool      `json:"safeShutdown,omitempty"`
+	IdleShutdown       bool      `json:"idleShutdown,omitempty"`
 }
 
 type ResizePayload struct {

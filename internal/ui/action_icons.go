@@ -68,6 +68,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf12e", "❖", "P"
 	case "activity.remote", "remote.sidebar", "remote.menu":
 		nerd, uni, asc = "\uf233", "⇄", "R"
+	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace":
+		nerd, uni, asc = "\uf0d0", "✦", "A"
 	case "remote.connect":
 		nerd, uni, asc = "+", "+", "+"
 	case "remote.log":

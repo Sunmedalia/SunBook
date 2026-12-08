@@ -32,17 +32,20 @@ func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
 	out := make([]ui.DaemonInfo, 0, len(list))
 	for _, item := range list {
 		out = append(out, ui.DaemonInfo{
-			ID:           item.ID,
-			PID:          item.PID,
-			Root:         item.Root,
-			Version:      item.Version,
-			Attached:     item.Attached,
-			OpenDocs:     item.OpenDocs,
-			DirtyDocs:    item.DirtyDocs,
-			Terminals:    item.Terminals,
-			StartedAt:    item.StartedAt,
-			SafeShutdown: item.SafeShutdown,
-			IdleShutdown: item.IdleShutdown,
+			ID:                 item.ID,
+			PID:                item.PID,
+			Root:               item.Root,
+			Version:            item.Version,
+			Attached:           item.Attached,
+			OpenDocs:           item.OpenDocs,
+			DirtyDocs:          item.DirtyDocs,
+			Terminals:          item.Terminals,
+			ActiveAgents:       item.ActiveAgents,
+			PendingPermissions: item.PendingPermissions,
+			PendingReviews:     item.PendingReviews,
+			StartedAt:          item.StartedAt,
+			SafeShutdown:       item.SafeShutdown,
+			IdleShutdown:       item.IdleShutdown,
 		})
 	}
 	return out, nil

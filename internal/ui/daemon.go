@@ -50,9 +50,11 @@ func (e *DaemonForceRequiredError) Error() string {
 // DaemonBusyError is returned when an idle-only daemon shutdown is refused
 // because a client terminal is attached or shell terminals are still running.
 type DaemonBusyError struct {
-	Root      string
-	Attached  bool
-	Terminals int
+	Root               string
+	Attached           bool
+	Terminals          int
+	ActiveAgents       int
+	PendingPermissions int
 }
 
 func (e *DaemonBusyError) Error() string {
@@ -66,6 +68,12 @@ func (e *DaemonBusyError) Error() string {
 			unit = "terminal"
 		}
 		reasons = append(reasons, fmt.Sprintf("%d running %s", e.Terminals, unit))
+	}
+	if e.ActiveAgents > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d active ACP agent(s)", e.ActiveAgents))
+	}
+	if e.PendingPermissions > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d pending ACP permission(s)", e.PendingPermissions))
 	}
 	detail := strings.Join(reasons, " and ")
 	if detail == "" {
@@ -159,26 +167,32 @@ type AttachEvent struct {
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
 type DaemonSnapshot struct {
-	Root      string
-	Attached  bool
-	OpenDocs  int
-	DirtyDocs int
-	Terminals int
+	Root               string
+	Attached           bool
+	OpenDocs           int
+	DirtyDocs          int
+	Terminals          int
+	ActiveAgents       int
+	PendingPermissions int
+	PendingReviews     int
 }
 
 // DaemonInfo describes a running background daemon for UI management dialogs.
 type DaemonInfo struct {
-	ID           string
-	PID          int
-	Root         string
-	Version      string
-	Attached     bool
-	OpenDocs     int
-	DirtyDocs    int
-	Terminals    int
-	StartedAt    time.Time
-	SafeShutdown bool
-	IdleShutdown bool
+	ID                 string
+	PID                int
+	Root               string
+	Version            string
+	Attached           bool
+	OpenDocs           int
+	DirtyDocs          int
+	Terminals          int
+	ActiveAgents       int
+	PendingPermissions int
+	PendingReviews     int
+	StartedAt          time.Time
+	SafeShutdown       bool
+	IdleShutdown       bool
 }
 
 // DaemonHost connects App to a background daemon server. When nil, App runs in
@@ -233,11 +247,14 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 		root = a.localRoot
 	}
 	return DaemonSnapshot{
-		Root:      root,
-		Attached:  a.attached,
-		OpenDocs:  len(a.docs),
-		DirtyDocs: dirty,
-		Terminals: terms,
+		Root:               root,
+		Attached:           a.attached,
+		OpenDocs:           len(a.docs),
+		DirtyDocs:          dirty,
+		Terminals:          terms,
+		ActiveAgents:       a.acpActiveCount(),
+		PendingPermissions: a.acpPendingPermissionCount(),
+		PendingReviews:     a.reviewSummary().PendingFiles,
 	}
 }
 
@@ -491,12 +508,14 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 						runningTerms++
 					}
 				}
-				if a.attached || runningTerms > 0 {
+				if a.attached || runningTerms > 0 || a.acpBusy() {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
 						respCh <- &DaemonBusyError{
-							Root:      a.root,
-							Attached:  a.attached,
-							Terminals: runningTerms,
+							Root:               a.root,
+							Attached:           a.attached,
+							Terminals:          runningTerms,
+							ActiveAgents:       a.acpActiveCount(),
+							PendingPermissions: a.acpPendingPermissionCount(),
 						}
 					}
 					return
@@ -563,14 +582,25 @@ func (a *App) daemonSessionSummary() string {
 	if snap.DirtyDocs > 0 {
 		filePart += fmt.Sprintf(" (%d unsaved)", snap.DirtyDocs)
 	}
-	if snap.Terminals == 0 {
-		return filePart
+	parts := []string{filePart}
+	if snap.Terminals > 0 {
+		termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
+		if snap.Terminals != 1 {
+			termPart += "s"
+		}
+		parts = append(parts, termPart)
 	}
-	termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
-	if snap.Terminals != 1 {
-		termPart += "s"
+	if snap.ActiveAgents > 0 {
+		agentPart := fmt.Sprintf("%d active ACP agent", snap.ActiveAgents)
+		if snap.ActiveAgents != 1 {
+			agentPart += "s"
+		}
+		parts = append(parts, agentPart)
 	}
-	return filePart + " · " + termPart
+	if snap.PendingReviews > 0 {
+		parts = append(parts, fmt.Sprintf("%d file(s) pending review", snap.PendingReviews))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (a *App) promptDaemonExit() {

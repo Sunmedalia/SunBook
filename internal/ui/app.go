@@ -157,6 +157,8 @@ type App struct {
 	hostMetricsSeq                                        uint64
 	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
 	remote                                                *remoteUIState
+	acp                                                   *acpState
+	agentReview                                           *agentReviewState
 	localRoot                                             string
 	root                                                  string
 	readOnly                                              bool
@@ -820,6 +822,7 @@ func (a *App) Close() {
 		a.appUpdateCancel()
 	}
 	a.cancelLSPNavigation()
+	a.stopACPSession(true)
 	a.closeTerminals()
 	for _, c := range a.clients {
 		c.Close()
@@ -1169,6 +1172,7 @@ func (a *App) save(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
+	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, false); e == editor.ErrConflict {
 		a.choose("File changed on disk", []item{{Label: "Reload disk version (discard buffer)", Action: func() {
 			fresh, err := editor.OpenWith(a.workspace().FileStore(), d.Path)
@@ -1198,6 +1202,7 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
+	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, true); e != nil {
 		a.showError(e)
 		return
@@ -1209,6 +1214,7 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 	}
 }
 func (a *App) saved(d *editor.Document) {
+	a.recordSelfWriteDoc(d)
 	delete(a.newFileDirs, d)
 	delete(a.fileStates, d)
 	a.keepDocument(d)

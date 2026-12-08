@@ -483,11 +483,14 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				return
 			}
 			s.UpdateState(daemon.StateSnapshot{
-				Root:      snap.Root,
-				Attached:  snap.Attached,
-				OpenDocs:  snap.OpenDocs,
-				DirtyDocs: snap.DirtyDocs,
-				Terminals: snap.Terminals,
+				Root:               snap.Root,
+				Attached:           snap.Attached,
+				OpenDocs:           snap.OpenDocs,
+				DirtyDocs:          snap.DirtyDocs,
+				Terminals:          snap.Terminals,
+				ActiveAgents:       snap.ActiveAgents,
+				PendingPermissions: snap.PendingPermissions,
+				PendingReviews:     snap.PendingReviews,
 			})
 		},
 		OnShutdownBegin: func() {

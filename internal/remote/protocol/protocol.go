@@ -98,6 +98,9 @@ const (
 	MethodLSPOpen    = "lsp.open"
 	MethodLSPClose   = "lsp.close"
 	NotifyLSPStderr  = "lsp.stderr"
+	MethodACPOpen    = "acp.open"
+	MethodACPClose   = "acp.close"
+	NotifyACPStderr  = "acp.stderr"
 	MethodFormatRuff = "format.ruff"
 
 	MethodPTYOpen    = "pty.open"
@@ -414,6 +417,29 @@ type LSPStderrNotification struct {
 	Data     string `json:"data"`
 }
 
+// ACP payloads
+type ACPOpenParams struct {
+	StreamID uint32            `json:"streamID"`
+	Root     string            `json:"root"`
+	Command  string            `json:"command"`
+	Args     []string          `json:"args,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+}
+
+type ACPOpenResult struct {
+	ID uint64 `json:"id"`
+}
+
+type ACPCloseParams struct {
+	ID       uint64 `json:"id,omitempty"`
+	StreamID uint32 `json:"streamID,omitempty"`
+}
+
+type ACPStderrNotification struct {
+	StreamID uint32 `json:"streamID"`
+	Data     string `json:"data"`
+}
+
 type FormatRuffParams struct {
 	Root     string `json:"root"`
 	Filename string `json:"filename"`
@@ -422,11 +448,12 @@ type FormatRuffParams struct {
 
 // PTY payloads
 type PTYOpenParams struct {
-	StreamID uint32 `json:"streamID"`
-	Shell    string `json:"shell"`
-	Dir      string `json:"dir"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
+	StreamID uint32   `json:"streamID"`
+	Shell    string   `json:"shell"`
+	Args     []string `json:"args,omitempty"`
+	Dir      string   `json:"dir"`
+	Width    int      `json:"width"`
+	Height   int      `json:"height"`
 }
 
 type PTYOpenResult struct {

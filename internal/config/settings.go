@@ -201,6 +201,14 @@ func SaveTrustedFolders(path string, folders []string) error {
 	return saveSettings(path, map[string]any{"trustedFolders": folders})
 }
 
+func SaveDefaultAgent(path, agentID string) error {
+	return saveSettings(path, map[string]any{"defaultAgent": strings.TrimSpace(agentID)})
+}
+
+func SaveAgentReview(path string, review AgentReviewConfig) error {
+	return saveSettings(path, map[string]any{"agentReview": review})
+}
+
 // Keep per-plugin configuration outside packages and the general config file.
 // API keys are stored as plaintext in an owner-only file, never in diagnostics.
 func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }

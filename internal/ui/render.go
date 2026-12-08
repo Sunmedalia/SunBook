@@ -81,7 +81,8 @@ func (a *App) layout() {
 	}
 	width := max(0, w-start)
 	workH := max(0, h-topChrome-bottomChrome)
-	a.layoutWorkArea(rect{start, topChrome, width, workH}, h)
+	workW := a.reserveACPPanelWidth(start, topChrome, width, workH)
+	a.layoutWorkArea(rect{start, topChrome, workW, workH}, h)
 
 	if p := a.pluginPreview(); p != nil {
 		ed := a.activeEditorPane()
@@ -105,6 +106,9 @@ func (a *App) layout() {
 	}
 
 	if sidebarFocus(a.focus) && side == 0 {
+		a.focus = "editor"
+	}
+	if (a.focus == "acp" || a.focus == "acpInput") && (a.acp == nil || !a.acp.open || a.acp.panelRect.W == 0) {
 		a.focus = "editor"
 	}
 	if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
@@ -216,6 +220,27 @@ func (a *App) draw() {
 				a.drawPanelPane(p)
 			}
 		}
+	} else if a.reviewingAgent() {
+		if a.editorArea.H > 0 {
+			a.drawAgentReview()
+		}
+		for _, p := range a.visiblePanes() {
+			if rectsOverlap(p.Rect, a.editorArea) {
+				continue
+			}
+			switch p.Kind {
+			case paneEditor:
+				if !zenEditor && p.TabBarRect.H > 0 {
+					a.drawPaneTabs(p)
+				}
+				if p.HeaderRect.H > 0 {
+					a.drawPaneBreadcrumbsFor(p)
+				}
+				a.drawEditorPane(p)
+			case paneTerminal, paneProblems:
+				a.drawPanelPane(p)
+			}
+		}
 	} else {
 		for _, p := range a.visiblePanes() {
 			switch p.Kind {
@@ -237,6 +262,7 @@ func (a *App) draw() {
 		}
 	}
 	a.drawPaneDividers()
+	a.drawACPPanel()
 	a.drawCopyModeBoundary()
 	a.drawTabDrop()
 	if !zenEditor {
@@ -303,6 +329,18 @@ func (a *App) draw() {
 		}
 		if a.focus == "gitLog" {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
+		}
+		if a.focus == "acpInput" {
+			hint = "ACP Agent · Enter Send · Ctrl+J Newline · @ Context · / Command · Tab Transcript · Esc Editor/Cancel"
+		}
+		if a.focus == "acp" {
+			hint = "ACP Transcript · ↑/↓ Scroll · Enter Fold/Expand · d Review Changes · i Compose · Esc Editor"
+		}
+		if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "editor") {
+			hint = "Agent Review · n/p Next/Prev Hunk · ]/[ File · y Accept · r Reject · i Edit In-Place · v Unified/Split · Esc Close"
+		}
+		if a.reviewingAgent() && a.focus == "agentReviewEdit" {
+			hint = "Agent Review (In-Place Edit) · Type to edit live buffer · Ctrl+Z Undo · Ctrl+S Save · Esc Return to Review"
 		}
 		if a.copyMode {
 			hint = "Copy Mode · Drag / 2x / 3x inside content boxes to select & copy · Ctrl+C / Right-click / Enter re-copy · " + a.copyModeToggleHint() + " / Esc exit"

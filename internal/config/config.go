@@ -174,6 +174,9 @@ type Config struct {
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
+	Agents                     map[string]AgentConfig               `json:"agents,omitempty"`
+	DefaultAgent               string                               `json:"defaultAgent,omitempty"`
+	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	SSH                        SSHConfig                            `json:"ssh,omitempty"`
 }
 
@@ -184,7 +187,7 @@ func Default() Config {
 	}
 	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"}, "python": {Command: "pyright-langserver", Args: []string{"--stdio"}}, "typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, SSH: defaultSSHConfig()}
+	}, Agents: DefaultAgents(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -212,10 +215,12 @@ func Load(path string) (Config, error) {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server overrides with their defaults.
+	// JSON replaces map values, so merge server and agent overrides with their defaults.
 	defaults := Default().Servers
+	defaultAgents := DefaultAgents()
 	var partial struct {
 		Servers map[string]json.RawMessage `json:"servers"`
+		Agents  map[string]json.RawMessage `json:"agents"`
 		Theme   json.RawMessage            `json:"theme"`
 	}
 	if err = json.Unmarshal(data, &partial); err != nil {
@@ -246,6 +251,20 @@ func Load(path string) (Config, error) {
 			return c, err
 		}
 		c.Servers[key] = server
+	}
+	if len(partial.Agents) > 0 {
+		merged := DefaultAgents()
+		for key, raw := range partial.Agents {
+			agent := defaultAgents[key]
+			if err = json.Unmarshal(raw, &agent); err != nil {
+				return c, fmt.Errorf("agents.%s: %w", key, err)
+			}
+			merged[key] = agent
+		}
+		c.Agents = merged
+	}
+	if err = c.normalizeAgents(); err != nil {
+		return c, err
 	}
 	if !ValidActivityIconMode(c.ActivityIcons) {
 		return c, fmt.Errorf("activityIcons must be auto, nerd, unicode, or ascii")
@@ -393,6 +412,19 @@ func Doctor(c Config) string {
 		mouseState = "off (native terminal select & copy)"
 	}
 	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
+	out += "\nACP Agents (optional; run in trusted workspaces):\n"
+	for _, id := range SortedAgentIDs(c.Agents) {
+		ag := c.Agents[id]
+		if ag.Disabled {
+			out += fmt.Sprintf("  %-25s disabled\n", id)
+			continue
+		}
+		p, e := exec.LookPath(ag.Command)
+		if e != nil {
+			p = "not found (optional)"
+		}
+		out += fmt.Sprintf("  %-25s %s (%s)\n", id, p, ag.Command)
+	}
 	out += "\nLanguage servers are installed by the user. See README.md.\n"
 	return out
 }

@@ -25,38 +25,44 @@ const (
 )
 
 type Metadata struct {
-	ProtocolVersion int       `json:"protocolVersion"`
-	ID              string    `json:"id"`
-	PID             int       `json:"pid"`
-	Root            string    `json:"root"`
-	ConfigPath      string    `json:"configPath"`
-	SocketPath      string    `json:"socketPath"`
-	Version         string    `json:"version,omitempty"`
-	StartedAt       time.Time `json:"startedAt"`
-	Attached        bool      `json:"attached"`
-	LastAttachedAt  time.Time `json:"lastAttachedAt,omitempty"`
-	OpenDocs        int       `json:"openDocs,omitempty"`
-	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
-	Terminals       int       `json:"terminals,omitempty"`
+	ProtocolVersion    int       `json:"protocolVersion"`
+	ID                 string    `json:"id"`
+	PID                int       `json:"pid"`
+	Root               string    `json:"root"`
+	ConfigPath         string    `json:"configPath"`
+	SocketPath         string    `json:"socketPath"`
+	Version            string    `json:"version,omitempty"`
+	StartedAt          time.Time `json:"startedAt"`
+	Attached           bool      `json:"attached"`
+	LastAttachedAt     time.Time `json:"lastAttachedAt,omitempty"`
+	OpenDocs           int       `json:"openDocs,omitempty"`
+	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
+	Terminals          int       `json:"terminals,omitempty"`
+	ActiveAgents       int       `json:"activeAgents,omitempty"`
+	PendingPermissions int       `json:"pendingPermissions,omitempty"`
+	PendingReviews     int       `json:"pendingReviews,omitempty"`
 }
 
 type Info struct {
-	ID              string
-	PID             int
-	Root            string
-	ConfigPath      string
-	SocketPath      string
-	MetaPath        string
-	Attached        bool
-	OpenDocs        int
-	DirtyDocs       int
-	Terminals       int
-	StartedAt       time.Time
-	LastAttachedAt  time.Time
-	Version         string
-	ProtocolVersion int
-	SafeShutdown    bool
-	IdleShutdown    bool
+	ID                 string
+	PID                int
+	Root               string
+	ConfigPath         string
+	SocketPath         string
+	MetaPath           string
+	Attached           bool
+	OpenDocs           int
+	DirtyDocs          int
+	Terminals          int
+	ActiveAgents       int
+	PendingPermissions int
+	PendingReviews     int
+	StartedAt          time.Time
+	LastAttachedAt     time.Time
+	Version            string
+	ProtocolVersion    int
+	SafeShutdown       bool
+	IdleShutdown       bool
 }
 
 // CanonicalPath returns an absolute, clean path with symlinks resolved on the
@@ -583,22 +589,25 @@ func ListInDir(dir string) ([]Info, error) {
 			started = meta.StartedAt
 		}
 		live = append(live, Info{
-			ID:              id,
-			PID:             pid,
-			Root:            CanonicalPath(root),
-			ConfigPath:      CanonicalPath(meta.ConfigPath),
-			SocketPath:      sockPath,
-			MetaPath:        metaPath,
-			Attached:        resp.Attached,
-			OpenDocs:        resp.OpenDocs,
-			DirtyDocs:       resp.DirtyDocs,
-			Terminals:       resp.Terminals,
-			StartedAt:       started,
-			LastAttachedAt:  meta.LastAttachedAt,
-			Version:         meta.Version,
-			ProtocolVersion: resp.ProtocolVersion,
-			SafeShutdown:    resp.SafeShutdown,
-			IdleShutdown:    resp.IdleShutdown,
+			ID:                 id,
+			PID:                pid,
+			Root:               CanonicalPath(root),
+			ConfigPath:         CanonicalPath(meta.ConfigPath),
+			SocketPath:         sockPath,
+			MetaPath:           metaPath,
+			Attached:           resp.Attached,
+			OpenDocs:           resp.OpenDocs,
+			DirtyDocs:          resp.DirtyDocs,
+			Terminals:          resp.Terminals,
+			ActiveAgents:       resp.ActiveAgents,
+			PendingPermissions: resp.PendingPermissions,
+			PendingReviews:     resp.PendingReviews,
+			StartedAt:          started,
+			LastAttachedAt:     meta.LastAttachedAt,
+			Version:            meta.Version,
+			ProtocolVersion:    resp.ProtocolVersion,
+			SafeShutdown:       resp.SafeShutdown,
+			IdleShutdown:       resp.IdleShutdown,
 		})
 	}
 	// Clean up orphaned sockets that have no matching metadata file.

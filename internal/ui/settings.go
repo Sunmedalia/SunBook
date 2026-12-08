@@ -49,11 +49,84 @@ func (a *App) settings() {
 			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
 			{Label: "Compact UI", Detail: a.compactUILabel(), Action: a.toggleCompactUI},
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
+			{Label: "ACP Agents & Review…", Detail: a.acpSettingsSummary(), Action: a.acpSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
 			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
 			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
 		}})
+}
+
+func (a *App) acpSettingsSummary() string {
+	id, name, _ := a.resolveInitialAgent()
+	if name == "" {
+		name = id
+	}
+	if name == "" {
+		name = "None"
+	}
+	mode := "Unified"
+	if a.cfg.AgentReview.EffectiveViewMode() == "split" {
+		mode = "Split"
+	}
+	return name + " · " + mode
+}
+
+func (a *App) acpSettingsMenu() {
+	autoSave := "On"
+	if !a.cfg.AgentReview.EffectiveAutoSaveOnReject() {
+		autoSave = "Off"
+	}
+	autoCtx := "On"
+	if !a.cfg.AgentReview.EffectiveAutoAttachContext() {
+		autoCtx = "Off"
+	}
+	viewMode := a.cfg.AgentReview.EffectiveViewMode()
+	a.setModal(&modal{
+		Title:      "ACP Agents & Multi-File Review",
+		Compact:    true,
+		AutoHeight: true,
+		Items: []item{
+			{Label: "Select / Connect ACP Agent…", Detail: a.acpSettingsSummary(), Action: a.chooseACPAgent},
+			{Label: "Auto-Save Clean Files on Reject Hunk", Detail: autoSave, Action: func() {
+				next := !a.cfg.AgentReview.EffectiveAutoSaveOnReject()
+				a.cfg.AgentReview.AutoSaveOnReject = config.BoolPtr(next)
+				if a.cfg.FilePath != "" {
+					_ = config.SaveAgentReview(a.cfg.FilePath, a.cfg.AgentReview)
+				}
+				a.acpSettingsMenu()
+			}},
+			{Label: "Auto-Attach Active File & Selection", Detail: autoCtx, Action: func() {
+				next := !a.cfg.AgentReview.EffectiveAutoAttachContext()
+				a.cfg.AgentReview.AutoAttachContext = config.BoolPtr(next)
+				if a.acp != nil {
+					a.acp.attachActiveFile = next
+					a.acp.attachSelection = next
+				}
+				if a.cfg.FilePath != "" {
+					_ = config.SaveAgentReview(a.cfg.FilePath, a.cfg.AgentReview)
+				}
+				a.acpSettingsMenu()
+			}},
+			{Label: "Default Review View Mode", Detail: viewMode, Action: func() {
+				if viewMode == "split" {
+					a.cfg.AgentReview.DefaultViewMode = "unified"
+				} else {
+					a.cfg.AgentReview.DefaultViewMode = "split"
+				}
+				if a.agentReview != nil {
+					a.agentReview.ViewMode = a.cfg.AgentReview.EffectiveViewMode()
+				}
+				if a.cfg.FilePath != "" {
+					_ = config.SaveAgentReview(a.cfg.FilePath, a.cfg.AgentReview)
+				}
+				a.acpSettingsMenu()
+			}},
+			{Label: "Reset Session ACP Approval Rules", Detail: "Clear allow_always / reject_always rules", Action: a.resetACPApprovals},
+			{Label: "View ACP Agent Logs", Detail: "Inspect bounded stderr tail", Action: a.showACPStderr},
+		},
+		Hint: "↑/↓ choose · Enter toggles or opens · Esc closes",
+	})
 }
 
 func (a *App) compactUILabel() string {

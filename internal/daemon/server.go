@@ -27,11 +27,14 @@ type AttachConnection struct {
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
 type StateSnapshot struct {
-	Root      string
-	Attached  bool
-	OpenDocs  int
-	DirtyDocs int
-	Terminals int
+	Root               string
+	Attached           bool
+	OpenDocs           int
+	DirtyDocs          int
+	Terminals          int
+	ActiveAgents       int
+	PendingPermissions int
+	PendingReviews     int
 }
 
 // Server listens on a Unix domain socket and brokers client attach, ping, and
@@ -168,19 +171,22 @@ func (s *Server) UpdateState(st StateSnapshot) {
 
 func (s *Server) writeMetadataLocked() error {
 	meta := Metadata{
-		ProtocolVersion: ProtocolVersion,
-		ID:              s.id,
-		PID:             os.Getpid(),
-		Root:            s.state.Root,
-		ConfigPath:      s.configPath,
-		SocketPath:      s.sockPath,
-		Version:         s.version,
-		StartedAt:       s.startedAt,
-		Attached:        s.state.Attached,
-		LastAttachedAt:  s.lastAttachedAt,
-		OpenDocs:        s.state.OpenDocs,
-		DirtyDocs:       s.state.DirtyDocs,
-		Terminals:       s.state.Terminals,
+		ProtocolVersion:    ProtocolVersion,
+		ID:                 s.id,
+		PID:                os.Getpid(),
+		Root:               s.state.Root,
+		ConfigPath:         s.configPath,
+		SocketPath:         s.sockPath,
+		Version:            s.version,
+		StartedAt:          s.startedAt,
+		Attached:           s.state.Attached,
+		LastAttachedAt:     s.lastAttachedAt,
+		OpenDocs:           s.state.OpenDocs,
+		DirtyDocs:          s.state.DirtyDocs,
+		Terminals:          s.state.Terminals,
+		ActiveAgents:       s.state.ActiveAgents,
+		PendingPermissions: s.state.PendingPermissions,
+		PendingReviews:     s.state.PendingReviews,
 	}
 	return WriteMetadata(s.metaPath, meta)
 }
@@ -190,19 +196,22 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 	st := s.state
 	s.stateMu.RUnlock()
 	return WelcomeResponse{
-		OK:              ok,
-		Error:           errMsg,
-		ProtocolVersion: ProtocolVersion,
-		ID:              s.id,
-		PID:             os.Getpid(),
-		Root:            st.Root,
-		Attached:        st.Attached,
-		OpenDocs:        st.OpenDocs,
-		DirtyDocs:       st.DirtyDocs,
-		Terminals:       st.Terminals,
-		StartedAt:       s.startedAt,
-		SafeShutdown:    true,
-		IdleShutdown:    true,
+		OK:                 ok,
+		Error:              errMsg,
+		ProtocolVersion:    ProtocolVersion,
+		ID:                 s.id,
+		PID:                os.Getpid(),
+		Root:               st.Root,
+		Attached:           st.Attached,
+		OpenDocs:           st.OpenDocs,
+		DirtyDocs:          st.DirtyDocs,
+		Terminals:          st.Terminals,
+		ActiveAgents:       st.ActiveAgents,
+		PendingPermissions: st.PendingPermissions,
+		PendingReviews:     st.PendingReviews,
+		StartedAt:          s.startedAt,
+		SafeShutdown:       true,
+		IdleShutdown:       true,
 	}
 }
 
