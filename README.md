@@ -29,7 +29,7 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-本版新增功能和升级说明见 [v0.5.6 发布说明](docs/releases/v0.5.6.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.5.8 发布说明](docs/releases/v0.5.8.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
@@ -37,21 +37,21 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook` 单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
 
-| 平台 | v0.5.6 安装包 |
+| 平台 | v0.5.8 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.5.6_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.5.6_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.5.6_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.5.6_linux_arm64.tar.gz` |
+| macOS · Apple Silicon | `sunbook_0.5.8_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.5.8_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.5.8_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.5.8_linux_arm64.tar.gz` |
 
 例如在 Apple Silicon Mac 上下载、校验并安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/sunbook_0.5.6_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.6/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.8/sunbook_0.5.8_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.8/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.5.6_darwin_arm64.tar.gz
+tar -xzf sunbook_0.5.8_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -225,7 +225,7 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 按 `F4` 打开或切换终端焦点，`Ctrl+J` 或 `×` 隐藏面板并保持全部会话后台运行；支持底部/右侧停靠与**面板最大化/还原**：
 
 - **完整现代终端协议**：真实 Unix PTY，支持 Kitty / `modifyOtherKeys` 修饰键（`Ctrl+←/→`、`Shift+Enter`、`Ctrl+Delete` 等）、Dim/删除线/波浪下划线、OSC 8 超链接、光标形状同步，以及自动同步当前主题前/背景色（OSC 10/11）。
-- **原生选区、Select 复制模式、历史查找与代码跳转**：终端内原生支持鼠标拖选/双击选词/三击选行、`Ctrl+Shift+C/V` 与右键复制粘贴，并自动接收子程序 OSC 52 剪贴板写入（含后台守护进程与 Remote-SSH）。当 `pi`、`opencode`、`vim`、`tmux` 等全屏 TUI / AI Agent 开启鼠标报告时，除可靠转发跨边界拖拽与滚轮事件外，顶栏会自动显示 **Select** 按钮（或按 `Ctrl+Shift+C` / `F1 → Terminal: Toggle Select / Copy Mode`）进入面板内 **Select Mode**，支持直接鼠标拖选/双击/三击（滚轮仍可滚动全屏输出）以及键盘方向键/`hjkl`/`Space`/`v`/`V`/`Ctrl+A` 选区，`Enter`/`y`/右键/**Copy** 一键复制并退出，`Esc`/`q` 取消；也支持 `F1 → Terminal: Copy Visible Output` 一键复制当前可见输出。提供可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 历史翻页（阅读历史时自动锚定当前行并提示回到底部）；右上角浮动 **Find** 支持实时搜索屏幕与滚动历史；`Alt+Click` 或 `Ctrl+Click` 输出中的 `file:line:col` 直接跳转到编辑器对应位置。部分网页终端不支持 OSC 52，复制无法到达系统剪贴板：按 `Alt+M` 可在当前窗口进入**内容框选区复制模式**（状态栏显示可点击的 `COPY MODE`，严格限定在编辑器代码区、终端内容区、Markdown/插件预览区、Git Diff 左右代码区与 Problems 内容框内拖选/双击/三击并松开自动复制，选区高亮绝不越出内容框边界，同时保留侧边栏、标签页、工具栏、滚动条、分隔线等所有其他 TUI 元素正常可点击，按 `Alt+M` 或 `Esc` 退出）；若在无 OSC 52 网页终端下仍需交由宿主终端原生拖选整个界面，可在 **Settings → Mouse Capture**（或按 `Alt+Shift+M`，配置项 `"mouseCapture": false`）关闭全局鼠标捕获，状态栏显示 `MOUSE OFF`，再按 `Alt+Shift+M` 恢复，该全局配置会在所有运行中的 SunBook 窗口、后台守护进程（含重连）以及直接编辑 `config.json` 后自动全程序同步生效。
+- **原生选区、Select 复制模式、历史查找与代码跳转**：终端内原生支持鼠标拖选/双击选词/三击选行、`Ctrl+Shift+C/V` 与右键复制粘贴，并自动接收子程序 OSC 52 剪贴板写入（含后台守护进程与 Remote-SSH）。当 `pi`、`opencode`、`vim`、`tmux` 等全屏 TUI / AI Agent 开启鼠标报告时，除可靠转发跨边界拖拽与滚轮事件外，顶栏会自动显示 **Select** 按钮（或按 `Ctrl+Shift+C` / `F1 → Terminal: Toggle Select / Copy Mode`）进入面板内 **Select Mode**，支持直接鼠标拖选/双击/三击（滚轮仍可滚动全屏输出）以及键盘方向键/`hjkl`/`Space`/`v`/`V`/`Ctrl+A` 选区，`Enter`/`y`/右键/**Copy** 一键复制并退出，`Esc`/`q` 取消；也支持 `F1 → Terminal: Copy Visible Output` 一键复制当前可见输出。提供可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 历史翻页（阅读历史时自动锚定当前行并提示回到底部）；右上角浮动 **Find** 支持实时搜索屏幕与滚动历史；`Alt+Click` 或 `Ctrl+Click` 输出中的 `file:line:col` 直接跳转到编辑器对应位置。部分网页终端（如阿里云 Workbench）不支持 OSC 52，复制无法直接写入浏览器剪贴板：按 `Alt+M` 可在当前窗口进入**内容框选区复制模式**（状态栏显示可点击的 `COPY MODE` 与 `SHEET`，严格限定在编辑器代码区、终端内容区、Markdown/插件预览区、Git Diff 左右代码区与 Problems 内容框内拖选/双击/三击并松开自动复制，选区高亮绝不越出内容框边界，同时保留侧边栏、标签页、工具栏、滚动条、分隔线等所有其他 TUI 元素正常可点击，按 `Alt+M` 或 `Esc` 退出）；针对不支持 OSC 52 的网页终端，SunBook 内置**无边框原生复制画布（Native Copy Sheet）**：在任意界面按 `Alt+C`（或在 Copy Mode 下按 `n` / 点击状态栏 `SHEET`），SunBook 会临时隐藏所有边栏/行号/分屏线并暂时关闭鼠标上报（不改写已保存的 `mouseCapture` 配置），全屏从第 0 列纯净渲染选区或最近复制内容供浏览器原生拖选复制（`↑/↓/PgUp/PgDn` 滚动、`w` 切换折行、`Esc`/`Enter`/`q` 关闭并退出 Copy Mode、`Backspace`/`b` 返回 Copy Mode 继续选区）；高频使用网页终端可在 **Settings → Copy Mode Native Sheet…**（`config.json` 中 `"copyModeNativeSheet"`）设为 **`unconfirmed`**（推荐，无本地剪贴板且未获终端 DA1 确认 OSC 52 时在 `Alt+M` 拖选后自动弹出）或 **`always`**（每次 `Alt+M` 复制自动弹出，默认 **`off`**）。若仍需交由宿主终端原生拖选整个界面，可在 **Settings → Mouse Capture**（或按 `Alt+Shift+M`，配置项 `"mouseCapture": false`）关闭全局鼠标捕获，状态栏显示 `MOUSE OFF`，再按 `Alt+Shift+M` 恢复，该全局配置会在所有运行中的 SunBook 窗口、后台守护进程（含重连）以及直接编辑 `config.json` 后自动全程序同步生效。
 - **多会话与 AI Agent 友好**：顶栏下拉列表展示实时标题、识别出的 AI Agent 徽标、工作目录及后台响铃/活动提醒，支持列表内 `d` 关闭、`F2` 重命名、`n` 新建；进程退出后保留输出并支持按 `Enter`/`r` 原地重启。可在 `config.json` 中配置 `terminalScrollback`（`500`–`100000`，默认 `10000`）与 `shellArgs`。
 
 ## 插件
@@ -303,7 +303,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 make build                  # 构建本机程序
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.5.6 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.5.8 --os darwin --arch arm64
 python3 scripts/verify_release.py dist/*.tar.gz
 ```
 

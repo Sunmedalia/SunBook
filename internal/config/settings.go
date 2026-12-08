@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sunbook/internal/plugin"
+	"sunbook/internal/toolmgr"
 )
 
 func SaveIcons(path, files, activity string) error {
@@ -146,6 +147,16 @@ func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
 }
 
+// SaveCopyModeNativeSheet records when Content Copy Mode (Alt+M) automatically
+// opens the full-screen borderless Native Copy Sheet ("off", "unconfirmed", or "always").
+func SaveCopyModeNativeSheet(path, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if !ValidCopyModeNativeSheet(mode) {
+		return fmt.Errorf("copyModeNativeSheet must be off, unconfirmed, or always")
+	}
+	return saveSettings(path, map[string]any{"copyModeNativeSheet": mode})
+}
+
 // ParseMouseCapture reads only the mouseCapture setting from raw config.json
 // bytes, matching Load's case-insensitive key matching and null semantics while
 // rejecting non-object top-level JSON values.
@@ -199,6 +210,54 @@ func SaveTrustedFolders(path string, folders []string) error {
 		folders = []string{}
 	}
 	return saveSettings(path, map[string]any{"trustedFolders": folders})
+}
+
+func SaveExtraPaths(path string, paths []string) error {
+	if paths == nil {
+		paths = []string{}
+	}
+	return saveSettings(path, map[string]any{"extraPaths": paths})
+}
+
+func SaveTools(path string, tools map[string]string) error {
+	if tools == nil {
+		tools = map[string]string{}
+	}
+	return saveSettings(path, map[string]any{"tools": tools})
+}
+
+func SaveToolRecipes(path string, recipes map[string]toolmgr.RecipeConfig) error {
+	if recipes == nil {
+		recipes = map[string]toolmgr.RecipeConfig{}
+	}
+	return saveSettings(path, map[string]any{"toolRecipes": recipes})
+}
+
+func SaveToolCatalogDisableBuiltin(path string, disabled bool) error {
+	return saveSettings(path, map[string]any{"toolCatalogDisableBuiltin": disabled})
+}
+
+func SaveToolsUseGHProxy(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"toolsUseGHProxy": enabled})
+}
+
+func SaveToolProbeShell(path, mode string) error {
+	if !ValidToolProbeShell(mode) {
+		return fmt.Errorf("toolProbeShell must be login, interactive, or off")
+	}
+	return saveSettings(path, map[string]any{"toolProbeShell": mode})
+}
+
+func SaveToolDetectMason(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"toolDetectMason": enabled})
+}
+
+// SaveServers persists the top-level servers map atomically.
+func SaveServers(path string, servers map[string]Server) error {
+	if servers == nil {
+		servers = map[string]Server{}
+	}
+	return saveSettings(path, map[string]any{"servers": servers})
 }
 
 // Keep per-plugin configuration outside packages and the general config file.

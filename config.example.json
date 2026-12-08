@@ -16,6 +16,12 @@
     "f8": "language.format",
     "ctrl+k ctrl+o": "view.other"
   },
+  "extraPaths": [],
+  "tools": {},
+  "toolProbeShell": "login",
+  "toolDetectMason": true,
+  "toolCatalogDisableBuiltin": false,
+  "toolRecipes": {},
   "servers": {
     "go": {
       "command": "gopls",
@@ -25,6 +31,17 @@
       "command": "pyright-langserver",
       "args": [
         "--stdio"
+      ],
+      "fallbacks": [
+        {
+          "command": "basedpyright-langserver",
+          "args": [
+            "--stdio"
+          ]
+        },
+        {
+          "command": "pylsp"
+        }
       ]
     },
     "typescript": {

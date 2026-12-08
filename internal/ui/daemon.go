@@ -12,6 +12,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
+	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/terminal"
 )
@@ -153,6 +154,8 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	ToolEnv       map[string]string
+	Multiplexer   string
 }
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
@@ -263,13 +266,18 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.screen = ev.Screen
 	a.windowFocused = true
 	a.attached = true
+	a.clientGen++
 	a.clientHandle = ev.Handle
+	a.clientMultiplexer = clipboard.ParseMultiplexer(ev.Multiplexer)
 	a.inPaste = false
 	a.pasteBuf.Reset()
 	a.tabDrag = nil
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.themeColorCache = nil
@@ -317,6 +325,11 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
+	if len(ev.ToolEnv) > 0 {
+		if a.localToolResolver().SetClientEnv(ev.ToolEnv) && !a.isRemote() {
+			a.retryMissingLanguageServers()
+		}
+	}
 	a.checkFiles()
 	a.refreshGit()
 	a.refreshTerminalTheme()
@@ -350,11 +363,13 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 		a.screen = a.detachedScreen
 	}
 	a.attached = false
+	a.clientGen++
 	// Invalidate viewport snapshots from the last attached draw.
 	a.highlightDrawFrame++
 	a.windowFocused = false
 	a.syncTerminalFocus()
 	a.clientHandle = nil
+	a.clientMultiplexer = clipboard.MultiplexerNone
 	a.repaint = false
 	a.inPaste = false
 	a.pasteBuf.Reset()
@@ -362,6 +377,9 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 	if a.modal != nil && a.modal.ExitPrompt {
 		a.modal = nil
 	}

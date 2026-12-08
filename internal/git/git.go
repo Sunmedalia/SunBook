@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sunbook/internal/toolpath"
 )
 
 type File struct{ Path, OldPath, Index, Worktree string }
@@ -65,9 +67,28 @@ func sameSlice[T comparable](a, b []T) bool {
 	return (a == nil) == (b == nil) && slices.Equal(a, b)
 }
 
+func gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	resolver := toolpath.FromContext(ctx)
+	bin := "git"
+	var envPATH string
+	if res, err := resolver.Resolve(toolpath.ResolveRequest{
+		ToolID:            "git",
+		Primary:           toolpath.Candidate{Command: "git"},
+		AllowProjectLocal: false,
+	}); err == nil {
+		bin = res.Path
+		envPATH = res.EnvPATH
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if envPATH != "" || len(resolver.ClientEnv()) > 0 {
+		cmd.Env = toolpath.ApplyEnv(os.Environ(), envPATH, resolver.ClientEnv(), nil)
+	}
+	return cmd
+}
+
 func Run(ctx context.Context, dir string, args ...string) (string, error) {
 	prefix := []string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", dir}
-	cmd := exec.CommandContext(ctx, "git", append(prefix, args...)...)
+	cmd := gitCommand(ctx, append(prefix, args...)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git: %s (%w)", strings.TrimSpace(string(out)), err)
@@ -355,7 +376,7 @@ func Unstage(ctx context.Context, root, path string) error {
 }
 func Diff(ctx context.Context, root string, f File, staged bool) (string, error) {
 	if f.Index == "?" {
-		out, err := exec.CommandContext(ctx, "git", "--literal-pathspecs", "-C", root, "diff", "--no-index", "--no-ext-diff", "--no-color", "--", "/dev/null", f.Path).CombinedOutput()
+		out, err := gitCommand(ctx, "--literal-pathspecs", "-C", root, "diff", "--no-index", "--no-ext-diff", "--no-color", "--", "/dev/null", f.Path).CombinedOutput()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
 			return string(out), nil

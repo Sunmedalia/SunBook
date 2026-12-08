@@ -70,6 +70,8 @@ func (a *App) registerCommands() {
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
+		{"view.copySheet", "View: Open Native Copy Sheet (clean full-screen browser select)", "alt+c", a.openCopySheetCommand},
+		{"view.copyModeNativeSheet", "Preferences: Copy Mode Native Sheet…", "", a.chooseCopyModeNativeSheet},
 		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+shift+m", a.toggleMouseCapture},
 		{"view.compactUI", "Preferences: Toggle Compact UI", "", a.toggleCompactUI},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
@@ -232,6 +234,10 @@ func (a *App) registerCommands() {
 		{"language.format", "Language: Format Document", "alt+shift+f", a.format},
 		{"language.toggleInlayHints", "LSP: Toggle Inlay Hints", "", a.toggleInlayHints},
 		{"language.restart", "Language: Restart Language Servers", "", a.restartLanguages},
+		{"tools.manage", "Tools: Manage Language Servers & Tools…", "", a.openToolsManager},
+		{"tools.extraPaths", "Tools: Configure Extra PATH Directories…", "", a.manageExtraPaths},
+		{"tools.catalog", "Tools: Configure Install Catalog & Probe Options…", "", a.openToolCatalogOptions},
+		{"tools.refresh", "Tools: Refresh Environment & Retry Missing Tools", "", a.refreshToolEnvironment},
 		{"git.branches", "Git: Manage Branches…", "", a.branchManager},
 		{"git.stash", "Git: Manage Stashes…", "", a.stashManager},
 		{"git.refresh", "Git: Refresh", "", a.refreshGit},
@@ -486,6 +492,7 @@ Drag / 2x / 3x click     Select chars / word / line (Shift or Select Mode bypass
 Select / Select On       Copy Mode for mouse-reporting TUIs (pi, vim, tmux): drag or arrows+Space, Enter/y copy, Esc exit
 Ctrl+Shift+C / V         Copy terminal selection (or enter Select Mode in app-mouse TUIs) / paste clipboard (or right-click)
 Alt+M                    Toggle Content Copy Mode (bounded select & copy inside content boxes; TUI stays clickable)
+Alt+C / n (Copy Mode)    Open Native Copy Sheet (borderless full-screen view with mouse off for browser select; Esc/Enter done, b back, w wrap)
 Alt+Shift+M              Toggle global mouse capture (off = host terminal selects/copies; fallback without OSC 52)
 Find / Alt+Click         Search scrollback output / open file:line:col in editor
 Keys / Keys Off          Disable SunBook shortcuts in terminal so agent/shell keys pass through
@@ -591,31 +598,183 @@ func (a *App) finishClipboardJob() {
 	}
 }
 
+type osc52Support uint8
+
+const (
+	osc52Unsupported osc52Support = iota
+	osc52BestEffort               // live non-legacy TTY whose DA1 omitted capability 52
+	osc52Confirmed                // screen.HasClipboard() == true (e.g. DA1 52)
+)
+
+func (a *App) osc52Capability() osc52Support {
+	if a.screen == nil || a.isDetached() {
+		return osc52Unsupported
+	}
+	if a.screen.HasClipboard() {
+		return osc52Confirmed
+	}
+	if _, hasTTY := a.screen.Tty(); hasTTY && clipboard.SupportsOSC52(os.Getenv("TERM")) {
+		return osc52BestEffort
+	}
+	return osc52Unsupported
+}
+
+func (a *App) osc52Multiplexer() clipboard.Multiplexer {
+	if a.daemon != nil {
+		// The attaching client already ran DetectMultiplexer (including its TERM
+		// check) in its own environment; the daemon process env is not the
+		// client's and must not be consulted here.
+		return a.clientMultiplexer
+	}
+	return clipboard.DetectMultiplexer(os.Getenv)
+}
+
+func (a *App) emitOSC52(s string, support osc52Support) bool {
+	if a.screen == nil || !clipboard.CanOSC52(s) {
+		return false
+	}
+	if support == osc52Confirmed {
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+	mux := a.osc52Multiplexer()
+	switch mux {
+	case clipboard.MultiplexerTmux:
+		// Emit both standard OSC 52 (for tmux `set-clipboard on`) and tmux DCS
+		// passthrough (for `set-clipboard external` + `allow-passthrough on`).
+		a.screen.SetClipboard([]byte(s))
+		if tty, ok := a.screen.Tty(); ok {
+			if seq := clipboard.EncodeOSC52Passthrough(s, mux); seq != "" {
+				_, _ = tty.Write([]byte(seq))
+			}
+		}
+		return true
+	case clipboard.MultiplexerScreen:
+		// GNU screen drops raw OSC 52, so only chunked DCS passthrough can work.
+		// Without a writable TTY there is nothing useful to send: report failure
+		// instead of emitting a raw sequence screen would discard. A write error
+		// may leave earlier chunks already sent; screen then holds an incomplete
+		// OSC 52 that the terminal ignores, so failure is still the right result.
+		tty, ok := a.screen.Tty()
+		if !ok {
+			return false
+		}
+		seq := clipboard.EncodeOSC52Passthrough(s, mux)
+		if seq == "" {
+			return false
+		}
+		_, err := tty.Write([]byte(seq))
+		return err == nil
+	default:
+		a.screen.SetClipboard([]byte(s))
+		return true
+	}
+}
+
+func (a *App) osc52ClipboardNotice(cut bool, sent osc52Support) string {
+	if sent == osc52BestEffort {
+		prefix := "Sent to terminal clipboard (unconfirmed)"
+		if cut {
+			prefix = "Cut · sent to terminal clipboard (unconfirmed)"
+		}
+		if a.cfg.MouseCapture {
+			return prefix + " · " + a.mouseCaptureToggleHint() + " for native copy"
+		}
+		return prefix
+	}
+	if cut {
+		return "Cut (terminal clipboard)"
+	}
+	return "Copied (terminal clipboard)"
+}
+
 func (a *App) writeClipboard(s string, cut bool) {
 	a.writeClipboardThen(s, cut, nil)
+}
+
+type clipboardWriteOutcome struct {
+	SystemOK   bool
+	OSC52Sent  osc52Support
+	SSHSession bool
+}
+
+// clientConfirmed reports whether the write is confirmed to have reached the
+// user's client clipboard. Inside an SSH session, remote host helpers such as
+// pbcopy or xclip only write to the server side, so confirmation requires a
+// DA1-confirmed OSC 52 delivery.
+func (o clipboardWriteOutcome) clientConfirmed() bool {
+	if o.OSC52Sent == osc52Confirmed {
+		return true
+	}
+	return o.SystemOK && !o.SSHSession
 }
 
 // writeClipboardThen runs done on the UI loop once the clipboard write has
 // finished, whichever path (system, OSC 52 or internal) it ended up using.
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
+	var wrapped func(clipboardWriteOutcome)
+	if done != nil {
+		wrapped = func(clipboardWriteOutcome) { done() }
+	}
+	a.writeClipboardWithOutcome(s, cut, wrapped)
+}
+
+// writeClipboardWithOutcome runs done on the UI loop once the clipboard write
+// finishes, reporting the host helper result, OSC 52 delivery level, and
+// whether the write ran inside an SSH session.
+func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(clipboardWriteOutcome)) {
+	originGen := a.clientGen
+	originScreen := a.screen
+	sameTerminal := func() bool {
+		return a.clientGen == originGen && a.screen == originScreen
+	}
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
-		oscSent := false
-		if clipboard.PreferOSC52() && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-			a.screen.SetClipboard([]byte(s))
-			oscSent = true
+		sshSession := clipboard.IsSSHSession()
+		oscSent := osc52Unsupported
+		oscAttempted := false
+		if sameTerminal() {
+			if support := a.osc52Capability(); support != osc52Unsupported && (sshSession || clipboard.PreferOSC52()) && clipboard.CanOSC52(s) {
+				oscAttempted = true
+				if a.emitOSC52(s, support) {
+					oscSent = support
+				}
+			}
 		}
 		go func() {
 			ok := a.clipboard.Write(s)
 			a.post(func() {
 				defer a.finishClipboardJob()
-				if done != nil {
-					defer done()
+				outcome := clipboardWriteOutcome{
+					SystemOK:   ok,
+					OSC52Sent:  oscSent,
+					SSHSession: sshSession,
 				}
-				sent := oscSent
-				if !ok && !sent && a.screen.HasClipboard() && clipboard.CanOSC52(s) {
-					a.screen.SetClipboard([]byte(s))
-					sent = true
+				if done != nil {
+					defer func() {
+						done(outcome)
+					}()
+				}
+				if !sameTerminal() {
+					return
+				}
+				support := a.osc52Capability()
+				if !ok && !oscAttempted && support != osc52Unsupported && clipboard.CanOSC52(s) && a.emitOSC52(s, support) {
+					outcome.OSC52Sent = support
+				}
+				if sshSession {
+					if outcome.OSC52Sent != osc52Unsupported {
+						a.notify(a.osc52ClipboardNotice(cut, outcome.OSC52Sent))
+						return
+					}
+					if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
+						verb := "Copied"
+						if cut {
+							verb = "Cut"
+						}
+						a.notify(fmt.Sprintf("%s to internal clipboard (exceeds %d KiB terminal clipboard limit)", verb, clipboard.MaxOSC52Bytes/1024))
+						return
+					}
 				}
 				if ok {
 					if !cut {
@@ -623,12 +782,16 @@ func (a *App) writeClipboardThen(s string, cut bool, done func()) {
 					}
 					return
 				}
-				if sent {
+				if outcome.OSC52Sent != osc52Unsupported {
+					a.notify(a.osc52ClipboardNotice(cut, outcome.OSC52Sent))
+					return
+				}
+				if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
+					verb := "Copied"
 					if cut {
-						a.notify("Cut (terminal clipboard)")
-					} else {
-						a.notify("Copied (terminal clipboard)")
+						verb = "Cut"
 					}
+					a.notify(fmt.Sprintf("%s to internal clipboard (exceeds %d KiB terminal clipboard limit)", verb, clipboard.MaxOSC52Bytes/1024))
 					return
 				}
 				if cut {
@@ -704,7 +867,7 @@ func (a *App) readClipboard() {
 	})
 }
 func (a *App) paste(s string) {
-	if s == "" {
+	if s == "" || a.copySheet != nil {
 		return
 	}
 	if a.terminalMenu != nil {
