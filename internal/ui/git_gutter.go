@@ -132,9 +132,9 @@ func (a *App) resolvedGitRoot() string {
 		return ""
 	}
 	if a.isRemote() {
-		// Never run local filepath.EvalSymlinks on remote paths; let the remote
-		// server resolve symlinks on its own filesystem.
-		return stdpath.Clean(strings.ReplaceAll(a.git.Root, "\\", "/"))
+		// Never run local filepath.EvalSymlinks on remote paths; use POSIX
+		// path.Clean directly so literal backslashes in filenames stay intact.
+		return stdpath.Clean(a.git.Root)
 	}
 	ux := a.ensureGitUX()
 	if ux.rawRoot == a.git.Root && ux.resolvedRoot != "" {
@@ -158,7 +158,7 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 		return "", false
 	}
 	if a.isRemote() {
-		clean := stdpath.Clean(strings.ReplaceAll(docPath, "\\", "/"))
+		clean := stdpath.Clean(docPath)
 		if clean == root {
 			return "", false
 		}

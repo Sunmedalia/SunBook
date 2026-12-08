@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/workspace"
 )
 
@@ -233,5 +236,81 @@ func TestLiveLoopbackPortDetection(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected live loopback listener on port %d in probe result (source=%s): %+v", port, res.Source, res.Ports)
+	}
+}
+
+func TestServerNetDialOnResetStreamReturnsCanceledWithoutDialing(t *testing.T) {
+	srv, rpcConn, _, cleanup := startWatchTestServer(t, defaultWatchOptions())
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Target TCP server that counts accepted connections.
+	targetLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		conn, err := targetLn.Accept()
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+		accepted <- struct{}{}
+	}()
+
+	// Dial a separate mux client directly so we control FrameReset ordering before net.dial.
+	rawConn, err := net.Dial("unix", srv.opts.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	_ = rpcConn // keep helper server alive
+
+	cMux := mux.NewClient(rawConn)
+	defer cMux.Close()
+	cRPC := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(cMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.HandlerWithError(func(context.Context, *jsonrpc2.Conn, *jsonrpc2.Request) (any, error) {
+		return nil, nil
+	}))
+	var hello protocol.AuthHelloResult
+	if err := cRPC.Call(ctx, protocol.MethodAuthHello, protocol.AuthHelloParams{
+		ProtocolVersion: protocol.ProtocolVersion,
+		ClientBuildID:   "0.5.8-watch-test",
+		Token:           srv.Token(),
+	}, &hello); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := cMux.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reset the stream and flush with Ping so server receives FrameReset BEFORE net.dial arrives.
+	if err := st.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cMux.Ping(2 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	var dialRes protocol.BoolResult
+	err = cRPC.Call(ctx, protocol.MethodNetDial, protocol.NetDialParams{
+		StreamID: st.ID(),
+		Network:  "tcp",
+		Address:  targetLn.Addr().String(),
+	}, &dialRes)
+	if err == nil {
+		t.Fatal("expected net.dial on already-reset stream to fail with canceled error")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("server dialed target TCP endpoint for an already-reset stream")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if srv.ActiveTunnels() != 0 {
+		t.Fatalf("expected 0 active tunnels after rejected late net.dial, got %d", srv.ActiveTunnels())
 	}
 }

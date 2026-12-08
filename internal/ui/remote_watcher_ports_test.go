@@ -664,4 +664,72 @@ func TestRemoteWatcherGitRootSkipsLocalSymlinkEval(t *testing.T) {
 	if rel, ok := a.repoRelPath(wantPOSIX + "/pkg/main.go"); !ok || rel != "pkg/main.go" {
 		t.Fatalf("remote repoRelPath failed: rel=%q ok=%v", rel, ok)
 	}
+
+	// Verify literal backslashes in POSIX remote paths are preserved verbatim.
+	a.git.Root = `/srv/team\repo`
+	if got := a.resolvedGitRoot(); got != `/srv/team\repo` {
+		t.Fatalf("remote resolvedGitRoot corrupted literal backslash: got %q", got)
+	}
+	if rel, ok := a.repoRelPath(`/srv/team\repo/pkg/file\name.go`); !ok || rel != `pkg/file\name.go` {
+		t.Fatalf("remote repoRelPath corrupted literal backslash: rel=%q ok=%v", rel, ok)
+	}
+	a.syncWatchDirs()
+	if got := capW.specs[len(capW.specs)-1].GitRoot; got != `/srv/team\repo` {
+		t.Fatalf("remote syncWatchDirs corrupted literal backslash in GitRoot: got %q", got)
+	}
+}
+
+func TestAutoForwardRevokedWhenEndpointOwnerChangesOnRefresh(t *testing.T) {
+	_, dial := startUIRemoteServer(t)
+	localDir := t.TempDir()
+	remoteDir := t.TempDir()
+	cfg := config.Default()
+	cfg.RestoreSession = false
+	cfg.SSH.AutoForwardPorts = "auto"
+
+	a, err := New(newRemoteTestScreen(t, 120, 32), cfg, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	rb := dial()
+	a.activateRemoteBackend(rb, sshcfg.Target{Host: "devbox", Path: remoteDir}, true)
+	a.ensureRemote().initialDetectSeeded = true
+
+	uidSelf := 1000
+	uidOther := 1001
+
+	// 1. Concrete foreign bind on 127.0.0.1:4500 must block auto-forwarding a
+	//    self-owned wildcard 0.0.0.0:4500 (since dialing 127.0.0.1 hits foreign).
+	a.handleNewlyDetectedPorts(rb, []workspace.RemoteListeningPort{
+		{Port: 4500, BindAddress: "127.0.0.1", Protocol: "tcp", UID: &uidOther, OwnedBySelf: false},
+		{Port: 4500, BindAddress: "0.0.0.0", Protocol: "tcp", PID: 10, UID: &uidSelf, Process: "wild-self", OwnedBySelf: true},
+		{Port: 4501, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 11, UID: &uidSelf, Process: "my-app", OwnedBySelf: true},
+	})
+	fwds := a.forwardedPorts()
+	if len(fwds) != 1 || fwds[0].Spec.RemotePort != 4501 || fwds[0].Spec.Source != workspace.PortSourceAuto {
+		t.Fatalf("expected only self-owned 127.0.0.1:4501 to be auto-forwarded, got %+v", fwds)
+	}
+
+	// Also add an explicit manual forward on port 4502 that must NOT be revoked by owner changes.
+	if _, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: 4502,
+		Source:     workspace.PortSourceManual,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Next detection snapshot reports 127.0.0.1:4501 now owned by another UID.
+	//    The auto-forward rule on 4501 must be immediately deactivated while the
+	//    manual rule on 4502 stays active.
+	a.handleNewlyDetectedPorts(rb, []workspace.RemoteListeningPort{
+		{Port: 4501, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 99, UID: &uidOther, Process: "other-app", OwnedBySelf: false},
+		{Port: 4502, BindAddress: "127.0.0.1", Protocol: "tcp", PID: 99, UID: &uidOther, Process: "other-manual", OwnedBySelf: false},
+	})
+	fwdsAfter := a.forwardedPorts()
+	if len(fwdsAfter) != 1 || fwdsAfter[0].Spec.RemotePort != 4502 || fwdsAfter[0].Spec.Source != workspace.PortSourceManual {
+		t.Fatalf("expected auto-forward on 4501 to be revoked while manual 4502 stays active, got %+v", fwdsAfter)
+	}
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
@@ -37,8 +38,9 @@ type Options struct {
 	PIDFile      string
 	Version      string
 	BuildID      string
-	IdleTimeout  time.Duration
-	SkipEnvProbe bool
+	IdleTimeout   time.Duration
+	SkipEnvProbe  bool
+	PortProbeFunc func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
 }
 
 // Server owns the Unix socket listener and active remote client sessions.
@@ -113,7 +115,7 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 		token:     token,
 		local:     localBackend,
 		metrics:   sysmetrics.NewCollector(150 * time.Millisecond),
-		portProbe: newPortProbeCache(),
+		portProbe: newPortProbeCacheWith(opts.PortProbeFunc),
 		ln:        ln,
 		ctx:       ctx,
 		cancel:    cancel,

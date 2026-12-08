@@ -33,8 +33,9 @@ const (
 	maxFrameLen    = 4 << 20 // 4 MiB hard cap per frame
 	maxChunkSize   = 32 * 1024
 	initialWindow  = 256 * 1024
-	controlWindow  = 8 << 20
-	windowRefillAt = 64 * 1024
+	controlWindow      = 8 << 20
+	windowRefillAt     = 64 * 1024
+	maxResetTombstones = 8192
 )
 
 var (
@@ -57,9 +58,11 @@ type Session struct {
 
 	nextID atomic.Uint32
 
-	mu       sync.Mutex
-	streams  map[uint32]*Stream
-	closed   bool
+	mu           sync.Mutex
+	streams      map[uint32]*Stream
+	resetStreams map[uint32]struct{}
+	resetOrder   []uint32
+	closed       bool
 	closeCh  chan struct{}
 	closeErr error
 
@@ -90,9 +93,10 @@ func NewServer(rw io.ReadWriteCloser) *Session {
 func newSession(rw io.ReadWriteCloser, isServer bool) *Session {
 	s := &Session{
 		rw:          rw,
-		isServer:    isServer,
-		streams:     make(map[uint32]*Stream),
-		closeCh:     make(chan struct{}),
+		isServer:     isServer,
+		streams:      make(map[uint32]*Stream),
+		resetStreams: make(map[uint32]struct{}),
+		closeCh:      make(chan struct{}),
 		hiWrite:     make(chan frame, 512),
 		loWrite:     make(chan frame, 512),
 		writeWake:   make(chan struct{}, 1),
@@ -159,12 +163,41 @@ func (s *Session) GetOrCreateStream(id uint32) (*Stream, error) {
 	if s.closed {
 		return nil, ErrSessionClosed
 	}
+	if _, reset := s.resetStreams[id]; reset {
+		return nil, ErrStreamClosed
+	}
 	if st, ok := s.streams[id]; ok {
 		return st, nil
 	}
 	st := newStream(s, id, false)
 	s.streams[id] = st
 	return st, nil
+}
+
+func (s *Session) markStreamResetLocked(id uint32) {
+	if id == 0 {
+		return
+	}
+	if _, exists := s.resetStreams[id]; exists {
+		return
+	}
+	if len(s.resetOrder) >= maxResetTombstones {
+		oldest := s.resetOrder[0]
+		s.resetOrder = s.resetOrder[1:]
+		delete(s.resetStreams, oldest)
+	}
+	s.resetStreams[id] = struct{}{}
+	s.resetOrder = append(s.resetOrder, id)
+}
+
+func (s *Session) markStreamReset(id uint32) {
+	if id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.streams, id)
+	s.markStreamResetLocked(id)
+	s.mu.Unlock()
 }
 
 // Done is closed when the session read loop exits.
@@ -395,13 +428,19 @@ func (s *Session) readLoop() {
 		case FrameData:
 			st, err := s.GetOrCreateStream(streamID)
 			if err != nil {
+				if errors.Is(err, ErrStreamClosed) {
+					continue
+				}
 				return
 			}
 			st.pushData(payload)
 		case FrameWindowUpdate:
 			if len(payload) == 4 {
 				delta := int(binary.BigEndian.Uint32(payload))
-				if st, err := s.GetOrCreateStream(streamID); err == nil {
+				s.mu.Lock()
+				st := s.streams[streamID]
+				s.mu.Unlock()
+				if st != nil {
 					st.addSendWindow(delta)
 				}
 			}
@@ -417,6 +456,7 @@ func (s *Session) readLoop() {
 			st := s.streams[streamID]
 			if streamID != 0 {
 				delete(s.streams, streamID)
+				s.markStreamResetLocked(streamID)
 			}
 			s.mu.Unlock()
 			if st != nil {
@@ -744,7 +784,7 @@ func (st *Stream) Reset() error {
 	st.sendMu.Unlock()
 
 	st.fail(ErrStreamClosed)
-	st.session.removeStream(st.id)
+	st.session.markStreamReset(st.id)
 	return nil
 }
 

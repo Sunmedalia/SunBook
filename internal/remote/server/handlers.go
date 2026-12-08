@@ -22,6 +22,7 @@ import (
 	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
+	"sunbook/internal/remote/mux"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
@@ -84,6 +85,7 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			Capabilities: []string{
 				protocol.CapWatchV1,
 				protocol.CapNetDialV1,
+				protocol.CapNetDialOwnerV1,
 				protocol.CapNetPortsV1,
 			},
 		}, nil
@@ -1450,6 +1452,9 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 
 	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
+		if errors.Is(err, mux.ErrStreamClosed) {
+			return protocol.BoolResult{}, context.Canceled
+		}
 		return protocol.BoolResult{}, err
 	}
 	if st.IsRemoteClosed() || c.ctx.Err() != nil {
@@ -1466,7 +1471,27 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		case <-dialDone:
 		}
 	}()
+	if p.RequireOwnedBySelf {
+		if err := c.srv.portProbe.verifyEndpointOwnedBySelf(dialCtx, host, port); err != nil {
+			close(dialDone)
+			cancel()
+			_ = st.Reset()
+			return protocol.BoolResult{}, err
+		}
+	}
 	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
+	if err == nil && p.RequireOwnedBySelf {
+		if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr != nil && tcpAddr.IP != nil {
+			actualHost := tcpAddr.IP.String()
+			if !strings.EqualFold(actualHost, strings.Trim(host, "[]")) {
+				if vErr := c.srv.portProbe.verifyEndpointOwnedBySelf(dialCtx, actualHost, tcpAddr.Port); vErr != nil {
+					_ = conn.Close()
+					conn = nil
+					err = vErr
+				}
+			}
+		}
+	}
 	close(dialDone)
 	cancel()
 	if err != nil {

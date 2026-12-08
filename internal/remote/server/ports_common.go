@@ -2,9 +2,14 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"sunbook/internal/remote/protocol"
@@ -15,6 +20,7 @@ const portProbeCacheTTL = 2 * time.Second
 
 type portProbeCache struct {
 	mu      sync.Mutex
+	probeFn func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
 	entries map[bool]cachedPortProbe
 }
 
@@ -24,7 +30,88 @@ type cachedPortProbe struct {
 }
 
 func newPortProbeCache() *portProbeCache {
-	return &portProbeCache{entries: make(map[bool]cachedPortProbe)}
+	return newPortProbeCacheWith(nil)
+}
+
+func newPortProbeCacheWith(probeFn func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult) *portProbeCache {
+	if probeFn == nil {
+		probeFn = detectListeningPorts
+	}
+	return &portProbeCache{
+		probeFn: probeFn,
+		entries: make(map[bool]cachedPortProbe),
+	}
+}
+
+func (c *portProbeCache) probeUncached(ctx context.Context, includeSystem bool) protocol.NetListPortsResult {
+	fn := detectListeningPorts
+	if c != nil && c.probeFn != nil {
+		fn = c.probeFn
+	}
+	res := fn(ctx, includeSystem)
+	res.Ports = normalizeListeningPorts(res.Ports, includeSystem)
+	return res
+}
+
+func verifyPortsOwnedBySelfForHost(ports []workspace.RemoteListeningPort, host string, port int) (matched bool, ownedBySelf bool) {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if strings.EqualFold(h, "localhost") {
+		m4, o4 := workspace.EndpointOwnershipStatus(ports, "127.0.0.1", port)
+		m6, o6 := workspace.EndpointOwnershipStatus(ports, "::1", port)
+		if !m4 && !m6 {
+			return false, false
+		}
+		if (m4 && !o4) || (m6 && !o6) {
+			return true, false
+		}
+		return true, true
+	}
+	return workspace.EndpointOwnershipStatus(ports, h, port)
+}
+
+// verifyEndpointOwnedBySelf performs a fresh (uncached) listening-port probe
+// and verifies that dialing (host, port) will only reach a socket owned by the
+// current remote user. Used for auto-forwarded rules on net.dial so an endpoint
+// reassigned to another OS account between UI poll intervals is rejected before
+// bridging traffic.
+func (c *portProbeCache) verifyEndpointOwnedBySelf(ctx context.Context, host string, port int) error {
+	res := c.probeUncached(ctx, true)
+	if res.Source == "unsupported" {
+		return fmt.Errorf("cannot verify owner of remote endpoint %s: %w", net.JoinHostPort(host, strconv.Itoa(port)), os.ErrPermission)
+	}
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+
+	var candidates []string
+	if strings.EqualFold(h, "localhost") || net.ParseIP(h) != nil || strings.Contains(h, "%") {
+		candidates = []string{h}
+	} else {
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", h)
+		if err != nil || len(ips) == 0 {
+			return fmt.Errorf("cannot verify owner of remote host %q: %w", h, os.ErrPermission)
+		}
+		for _, ip := range ips {
+			candidates = append(candidates, ip.String())
+		}
+	}
+
+	anyMatched := false
+	for _, cand := range candidates {
+		matched, owned := verifyPortsOwnedBySelfForHost(res.Ports, cand, port)
+		if matched {
+			anyMatched = true
+			if !owned {
+				return fmt.Errorf("remote endpoint %s is owned by another user or unknown owner: %w", net.JoinHostPort(host, strconv.Itoa(port)), os.ErrPermission)
+			}
+		}
+	}
+	if !anyMatched {
+		return fmt.Errorf("remote endpoint %s is not listening for current user: %w", net.JoinHostPort(host, strconv.Itoa(port)), syscall.ECONNREFUSED)
+	}
+	return nil
 }
 
 func cloneListeningPorts(in []workspace.RemoteListeningPort) []workspace.RemoteListeningPort {
@@ -50,8 +137,7 @@ func (c *portProbeCache) list(ctx context.Context, includeSystem bool) protocol.
 	}
 	c.mu.Unlock()
 
-	res := detectListeningPorts(ctx, includeSystem)
-	res.Ports = normalizeListeningPorts(res.Ports, includeSystem)
+	res := c.probeUncached(ctx, includeSystem)
 
 	c.mu.Lock()
 	c.entries[includeSystem] = cachedPortProbe{

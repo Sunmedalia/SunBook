@@ -283,7 +283,7 @@ func (a *App) syncRemoteWatchDirs() {
 	gitRoot := ""
 	if !a.readOnly {
 		if raw := strings.TrimSpace(a.git.Root); raw != "" {
-			gitRoot = stdpath.Clean(strings.ReplaceAll(raw, "\\", "/"))
+			gitRoot = stdpath.Clean(raw)
 		} else {
 			gitRoot = rootClean
 		}

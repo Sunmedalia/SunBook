@@ -3,6 +3,7 @@ package mux
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -389,5 +390,89 @@ func TestMuxStreamResetNotifiesPeerEvenAfterCloseWrite(t *testing.T) {
 	}
 	if _, err := srvSt.Write([]byte("after-reset")); err == nil {
 		t.Fatal("expected peer Write to fail after FrameReset")
+	}
+}
+
+func TestMuxResetStreamNotRecreatedByQueuedDataOrWindowUpdate(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	pausedConn := newPauseableConn(cConn)
+	client := NewClient(pausedConn)
+	server := NewServer(sConn)
+	defer client.Close()
+	defer server.Close()
+
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.GetOrCreateStream(st.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Ping(2 * time.Second); err != nil {
+		t.Fatalf("initial ping failed: %v", err)
+	}
+
+	// Pause transport writes so high-priority FrameReset overtakes queued FrameData.
+	pausedConn.PauseWrites()
+	defer pausedConn.ResumeWrites()
+
+	if _, err := client.ControlStream().Write([]byte("gate")); err != nil {
+		t.Fatalf("control gate write failed: %v", err)
+	}
+	select {
+	case <-pausedConn.hitPause:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for transport writer to pause")
+	}
+
+	if _, err := st.Write([]byte("queued-data-overtaken-by-reset")); err != nil {
+		t.Fatalf("queued Write failed: %v", err)
+	}
+	if err := st.Reset(); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = server.ControlStream().Read(buf)
+	}()
+
+	pausedConn.ResumeWrites()
+
+	// Also send a late FrameWindowUpdate for the already-reset stream ID.
+	var winBuf [4]byte
+	winBuf[3] = 64
+	_ = client.enqueue(frame{typ: FrameWindowUpdate, streamID: st.ID(), payload: winBuf[:]}, false)
+
+	// Drain both hiWrite and loWrite queues via a low-priority data write on another
+	// stream plus a Ping to guarantee all frames above have been processed by server.readLoop.
+	probeSt, err := client.OpenStream()
+	if err != nil {
+		t.Fatalf("probe OpenStream failed: %v", err)
+	}
+	srvProbe, err := server.GetOrCreateStream(probeSt.ID())
+	if err != nil {
+		t.Fatalf("server probe GetOrCreateStream failed: %v", err)
+	}
+	if _, err := probeSt.Write([]byte("flush")); err != nil {
+		t.Fatalf("probe Write failed: %v", err)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(srvProbe, got); err != nil || string(got) != "flush" {
+		t.Fatalf("probe flush failed: %q err=%v", string(got), err)
+	}
+	if err := client.Ping(2 * time.Second); err != nil {
+		t.Fatalf("session unhealthy after dropping late frames for reset stream: %v", err)
+	}
+
+	server.mu.Lock()
+	_, stillPresent := server.streams[st.ID()]
+	server.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("reset stream %d was recreated in server.streams by queued data/window frames", st.ID())
+	}
+
+	if _, err := server.GetOrCreateStream(st.ID()); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("expected ErrStreamClosed for tombstoned stream %d, got %v", st.ID(), err)
 	}
 }

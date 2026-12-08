@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -559,4 +560,142 @@ func TestStopForwardTerminatesLongLivedRemoteTunnelAndFreesQuota(t *testing.T) {
 		t.Fatal("Case B: remote TCP connection stayed open after StopForward on half-closed stream")
 	}
 	waitTunnelsZero("Case B")
+}
+
+func TestAutoForwardVerifiesEndpointOwnerAtDialTimeBetweenProbes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var hits atomic.Int32
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("OWNER_CHECK_OK"))
+	}))
+	defer httpSrv.Close()
+	remotePort := httpSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	var probeMu sync.Mutex
+	curUID := 1000
+	curOwned := true
+	probeFn := func(_ context.Context, _ bool) protocol.NetListPortsResult {
+		probeMu.Lock()
+		uid := curUID
+		owned := curOwned
+		probeMu.Unlock()
+		return protocol.NetListPortsResult{
+			Source: "test-probe",
+			Ports: []workspace.RemoteListeningPort{
+				{
+					Port:        remotePort,
+					BindAddress: "127.0.0.1",
+					Protocol:    "tcp",
+					PID:         42,
+					UID:         &uid,
+					Process:     "devsrv",
+					OwnedBySelf: owned,
+				},
+			},
+		}
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-owner-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:    sockPath,
+		Version:       "0.5.8",
+		BuildID:       "0.5.8-owner-test",
+		IdleTimeout:   30 * time.Second,
+		SkipEnvProbe:  true,
+		PortProbeFunc: probeFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, c, srv.Token(), "0.5.8-owner-test", workspace.Target{Host: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if !rb.SupportsCapability(protocol.CapNetDialOwnerV1) {
+		t.Fatalf("expected %q capability, got %+v", protocol.CapNetDialOwnerV1, rb.Target().Capabilities)
+	}
+
+	autoSt, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: remotePort,
+		Source:     workspace.PortSourceAuto,
+	})
+	if err != nil {
+		t.Fatalf("auto ForwardPort failed: %v", err)
+	}
+
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	httpClient := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	// 1. Owned by self -> request succeeds.
+	resp1, err := httpClient.Get("http://" + autoSt.LocalAddr)
+	if err != nil {
+		t.Fatalf("initial auto-forward HTTP GET failed: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if string(body1) != "OWNER_CHECK_OK" || hits.Load() != 1 {
+		t.Fatalf("unexpected initial response=%q hits=%d", string(body1), hits.Load())
+	}
+
+	// 2. Endpoint changes owner between probes (different UID, OwnedBySelf=false).
+	//    Even before UI polling refreshes, dialing the auto-forward rule must be
+	//    rejected on the remote server without reaching the remote HTTP server,
+	//    and the client must stop the stale auto-forward rule.
+	probeMu.Lock()
+	curUID = 1001
+	curOwned = false
+	probeMu.Unlock()
+
+	if resp2, err := httpClient.Get("http://" + autoSt.LocalAddr); err == nil {
+		resp2.Body.Close()
+		t.Fatal("expected auto-forward request to fail after remote endpoint changed owner")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("foreign-owned remote server received %d extra hit(s) despite dial-time ownership check", hits.Load()-1)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for rb.ActiveForwardCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if rb.ActiveForwardCount() != 0 {
+		t.Fatalf("expected auto-forward rule to stop after permission rejection, still active=%d", rb.ActiveForwardCount())
+	}
+
+	// 3. Explicit manual forward to the same endpoint still works (user-approved).
+	manualSt, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: remotePort,
+		Source:     workspace.PortSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("manual ForwardPort failed: %v", err)
+	}
+	resp3, err := httpClient.Get("http://" + manualSt.LocalAddr)
+	if err != nil {
+		t.Fatalf("manual ForwardPort HTTP GET failed: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if string(body3) != "OWNER_CHECK_OK" || hits.Load() != 2 {
+		t.Fatalf("unexpected manual response=%q hits=%d", string(body3), hits.Load())
+	}
 }

@@ -1026,6 +1026,7 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 					}
 					r.seenDetectedPorts[remoteEndpointKey(remoteDialHostForListeningPort(p), p.Port)] = true
 				}
+				a.reconcileAutoForwardOwnership(pm, snap.Ports)
 				if a.sidebar && a.sidebarView == "Remote" {
 					a.invalidate()
 				}
@@ -1035,6 +1036,7 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 				return
 			}
 
+			a.reconcileAutoForwardOwnership(pm, snap.Ports)
 			if triggerAuto && !a.readOnly {
 				a.handleNewlyDetectedPorts(pm, snap.Ports)
 			}
@@ -1096,7 +1098,34 @@ func formatDetectedPortLabel(p workspace.RemoteListeningPort) string {
 	return net.JoinHostPort(host, strconv.Itoa(p.Port))
 }
 
+// reconcileAutoForwardOwnership stops any active auto-forwarded rule whose
+// remote endpoint is now owned by another account or an unknown owner.
+func (a *App) reconcileAutoForwardOwnership(pm workspace.PortForwardManager, ports []workspace.RemoteListeningPort) {
+	if pm == nil {
+		return
+	}
+	r := a.ensureRemote()
+	var revoked []string
+	for _, f := range pm.ListForwards() {
+		if f.Spec.Source != workspace.PortSourceAuto {
+			continue
+		}
+		matched, owned := workspace.EndpointOwnershipStatus(ports, f.Spec.RemoteHost, f.Spec.RemotePort)
+		if matched && !owned {
+			_ = pm.StopForward(f.Spec.ID)
+			key := remoteEndpointKey(f.Spec.RemoteHost, f.Spec.RemotePort)
+			delete(r.seenDetectedPorts, key)
+			revoked = append(revoked, formatRemoteTarget(f.Spec))
+		}
+	}
+	if len(revoked) > 0 {
+		a.syncDaemonState(false)
+		a.notify("Stopped auto-forwarded port(s) after owner change: " + strings.Join(revoked, ", "))
+	}
+}
+
 func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []workspace.RemoteListeningPort) {
+	a.reconcileAutoForwardOwnership(pm, ports)
 	r := a.ensureRemote()
 	mode := a.cfg.EffectiveSSHAutoForwardPorts()
 	if mode == "off" || a.readOnly {
@@ -1122,6 +1151,9 @@ func (a *App) handleNewlyDetectedPorts(pm workspace.PortForwardManager, ports []
 			continue
 		}
 		remoteHost := remoteDialHostForListeningPort(p)
+		if matched, owned := workspace.EndpointOwnershipStatus(ports, remoteHost, p.Port); !matched || !owned {
+			continue
+		}
 		key := remoteEndpointKey(remoteHost, p.Port)
 		if r.seenDetectedPorts[key] {
 			continue

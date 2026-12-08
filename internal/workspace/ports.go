@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -82,6 +83,75 @@ type RemotePortsSnapshot struct {
 	Ports   []RemoteListeningPort `json:"ports"`
 	Source  string                `json:"source,omitempty"`
 	Limited bool                  `json:"limited,omitempty"`
+}
+
+// EndpointOwnershipStatus evaluates whether a remote TCP dial target
+// (dialHost, port) matches a listener in ports and whether all winning
+// listeners for that target are owned by the current remote user.
+//
+// Concrete bind matches take precedence over wildcard listeners of the same
+// address family (mirroring OS TCP routing), so a foreign concrete listener on
+// 127.0.0.1:P overrides a self-owned wildcard listener on 0.0.0.0:P.
+func EndpointOwnershipStatus(ports []RemoteListeningPort, dialHost string, port int) (matched bool, ownedBySelf bool) {
+	if port < 1 || port > 65535 {
+		return false, false
+	}
+	host := strings.TrimSpace(dialHost)
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
+	allOwned := func(list []RemoteListeningPort) bool {
+		if len(list) == 0 {
+			return false
+		}
+		for _, p := range list {
+			if !p.OwnedBySelf {
+				return false
+			}
+		}
+		return true
+	}
+
+	var exact, wildV4, wildV6 []RemoteListeningPort
+	for _, p := range ports {
+		if p.Port != port {
+			continue
+		}
+		bind := strings.TrimSpace(p.BindAddress)
+		bind = strings.TrimPrefix(bind, "[")
+		bind = strings.TrimSuffix(bind, "]")
+		switch {
+		case strings.EqualFold(bind, host):
+			exact = append(exact, p)
+		case bind == "0.0.0.0" || (bind == "*" && !strings.EqualFold(p.Protocol, "tcp6")):
+			wildV4 = append(wildV4, p)
+		case bind == "::" || (bind == "*" && strings.EqualFold(p.Protocol, "tcp6")):
+			wildV6 = append(wildV6, p)
+		}
+	}
+
+	if len(exact) > 0 {
+		return true, allOwned(exact)
+	}
+	isIPv6 := strings.Contains(host, ":")
+	if isIPv6 {
+		if len(wildV6) > 0 {
+			return true, allOwned(wildV6)
+		}
+		return false, false
+	}
+	if len(wildV4) > 0 {
+		return true, allOwned(wildV4)
+	}
+	// Dual-stack IPv6 wildcard sockets (IPV6_V6ONLY=0) can accept IPv4 loopback
+	// and interface traffic when no IPv4 listener exists on the same port.
+	if len(wildV6) > 0 {
+		return true, allOwned(wildV6)
+	}
+	return false, false
 }
 
 // PortForwardManager is an optional interface implemented by remote workspace backends

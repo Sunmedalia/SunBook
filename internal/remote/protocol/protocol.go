@@ -23,9 +23,10 @@ const ProtocolVersion = 1
 // Additive capability tokens negotiated during auth.hello while preserving
 // ProtocolVersion = 1 compatibility with older remote sunbook-server binaries.
 const (
-	CapWatchV1    = "watch.v1"
-	CapNetDialV1  = "net.dial.v1"
-	CapNetPortsV1 = "net.ports.v1"
+	CapWatchV1        = "watch.v1"
+	CapNetDialV1      = "net.dial.v1"
+	CapNetDialOwnerV1 = "net.dial.owner.v1"
+	CapNetPortsV1     = "net.ports.v1"
 )
 
 // Structured JSON-RPC error codes preserving OS and editor sentinel semantics.
@@ -557,9 +558,10 @@ type ToolsProgressNotification struct {
 }
 
 type NetDialParams struct {
-	StreamID uint32 `json:"streamID"`
-	Network  string `json:"network"`
-	Address  string `json:"address"`
+	StreamID           uint32 `json:"streamID"`
+	Network            string `json:"network"`
+	Address            string `json:"address"`
+	RequireOwnedBySelf bool   `json:"requireOwnedBySelf,omitempty"`
 }
 
 type NetListPortsParams struct {

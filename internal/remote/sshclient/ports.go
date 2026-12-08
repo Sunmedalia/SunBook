@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -757,6 +758,8 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 	}
 	rule.conns[localConn] = struct{}{}
 	remoteAddr := net.JoinHostPort(rule.spec.RemoteHost, strconv.Itoa(rule.spec.RemotePort))
+	requireSelfOwner := rule.spec.Source == workspace.PortSourceAuto
+	ruleID := rule.id
 	stopCh := rule.stopCh
 	rule.mu.Unlock()
 
@@ -792,7 +795,7 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 		case <-doneDial:
 		}
 	}()
-	upstream, err := pm.rb.dialRemoteTCP(dialCtx, "tcp", remoteAddr)
+	upstream, err := pm.rb.dialRemoteTCPWithOptions(dialCtx, "tcp", remoteAddr, requireSelfOwner)
 	close(doneDial)
 	cancel()
 
@@ -809,6 +812,17 @@ func (pm *portManager) handleLocalConn(rule *portForwardRule, localConn net.Conn
 			}
 			rule.mu.Unlock()
 			pm.notifyChanged(true)
+			return
+		}
+		if requireSelfOwner && errors.Is(err, os.ErrPermission) {
+			rule.mu.Lock()
+			if !rule.stopped {
+				rule.lastError = fmt.Sprintf("stopped auto-forward: %v", err)
+				rule.lastErrorAt = time.Now()
+			}
+			rule.mu.Unlock()
+			// Stop asynchronously so stopRule's connWg.Wait() does not deadlock on this goroutine.
+			go func() { _ = pm.StopForward(ruleID) }()
 			return
 		}
 		rule.mu.Lock()

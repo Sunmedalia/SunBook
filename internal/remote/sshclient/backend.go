@@ -197,6 +197,7 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 		Capabilities: []string{
 			protocol.CapWatchV1,
 			protocol.CapNetDialV1,
+			protocol.CapNetDialOwnerV1,
 			protocol.CapNetPortsV1,
 		},
 	}, &hello)
