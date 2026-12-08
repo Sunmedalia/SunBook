@@ -3,6 +3,7 @@ package sshclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/acp"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/remote/server"
+	"sunbook/internal/terminal"
 	"sunbook/internal/workspace"
 )
 
@@ -211,5 +214,104 @@ func TestRemoteBackendStartACPEndToEnd(t *testing.T) {
 	case <-client.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("remote ACP client did not finish after Close")
+	}
+}
+
+func TestRemoteBackendACPSecurityEnvDisconnectAndUnsupported(t *testing.T) {
+	// 1. Old server returning CodeMethodNotFound decodes cleanly to workspace.ErrUnsupported.
+	if err := protocol.DecodeError(&jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "method not found"}); !errors.Is(err, workspace.ErrUnsupported) {
+		t.Fatalf("expected CodeMethodNotFound -> ErrUnsupported, got %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ln := newPipeListener()
+	srv, err := server.StartWithListener(ctx, server.Options{
+		Token:        "test-token",
+		Version:      "0.5.7",
+		BuildID:      "test-build",
+		SkipEnvProbe: true,
+	}, ln)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rb, err := NewRemoteBackendFromConn(ctx, ln.Dial(), "test-token", "test-build", workspace.Target{
+		IsRemote: true,
+		Host:     "devbox",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Remote acp.open rejects disallowed loader env injection (LD_PRELOAD).
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rb.StartACP(ctx, acp.StartOptions{
+		AgentID: "bad-env",
+		Command: exe,
+		Args:    []string{"-test.run=^TestHelperRemoteACPSubprocess$"},
+		Env:     map[string]string{"LD_PRELOAD": "/tmp/evil.so"},
+		Root:    t.TempDir(),
+	}, &remoteTestHost{}); err == nil {
+		t.Fatal("expected remote acp.open to reject LD_PRELOAD env var")
+	}
+
+	// 3. Remote terminal with custom Env passes env variable through PTYOpenParams.Env.
+	var outMu sync.Mutex
+	var termOut strings.Builder
+	exitDone := make(chan struct{})
+	sess, err := rb.StartTerminalWithOptions(ctx, terminal.StartOptions{
+		Shell:  "/bin/sh",
+		Args:   []string{"-c", `printf "VAL=%s" "$SUNBOOK_REMOTE_ACP_TEST_VAR"`},
+		Env:    []string{"SUNBOOK_REMOTE_ACP_TEST_VAR=remote-ok-42"},
+		Dir:    t.TempDir(),
+		Width:  80,
+		Height: 24,
+		OnOutput: func(p []byte) {
+			outMu.Lock()
+			termOut.Write(p)
+			outMu.Unlock()
+		},
+		OnExited: func(terminal.ExitInfo) {
+			close(exitDone)
+		},
+	})
+	if err != nil {
+		t.Fatalf("remote StartTerminalWithOptions with Env failed: %v", err)
+	}
+	select {
+	case <-exitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote terminal did not exit")
+	}
+	sess.Close()
+	outMu.Lock()
+	gotTerm := termOut.String()
+	outMu.Unlock()
+	if !strings.Contains(gotTerm, "VAL=remote-ok-42") {
+		t.Fatalf("expected remote terminal to receive custom Env, got %q", gotTerm)
+	}
+
+	// 4. SSH disconnect tears down remote ACP client cleanly.
+	client, err := rb.StartACP(ctx, acp.StartOptions{
+		AgentID: "remote-disconnect",
+		Command: exe,
+		Args:    []string{"-test.run=^TestHelperRemoteACPSubprocess$"},
+		Env:     map[string]string{"SUNBOOK_TEST_REMOTE_ACP_HELPER": "1"},
+		Root:    t.TempDir(),
+	}, &remoteTestHost{})
+	if err != nil {
+		t.Fatalf("StartACP failed: %v", err)
+	}
+	_ = rb.Close()
+	select {
+	case <-client.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected remote ACP client to finish promptly when SSH backend closes")
 	}
 }

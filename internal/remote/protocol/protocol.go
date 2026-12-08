@@ -451,6 +451,7 @@ type PTYOpenParams struct {
 	StreamID uint32   `json:"streamID"`
 	Shell    string   `json:"shell"`
 	Args     []string `json:"args,omitempty"`
+	Env      []string `json:"env,omitempty"`
 	Dir      string   `json:"dir"`
 	Width    int      `json:"width"`
 	Height   int      `json:"height"`

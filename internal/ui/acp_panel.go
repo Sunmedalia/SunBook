@@ -128,23 +128,26 @@ func (a *App) drawACPPanel() {
 		contentW = max(1, br.W-3) // leave 1 col padding + 1 col scrollbar
 	}
 	type renderedRow struct {
-		line  markdownLine
-		block *acpTranscriptBlock
+		line     markdownLine
+		block    *acpTranscriptBlock
+		blockIdx int
+		rowInBlk int
 	}
 	var allRows []renderedRow
 	st.blockHits = st.blockHits[:0]
+	st.chipHits = st.chipHits[:0]
 	if len(st.blocks) == 0 {
 		muted := a.base.Foreground(a.colors.muted)
 		allRows = append(allRows,
-			renderedRow{line: markdownLine{{Text: "Native ACP Agent Panel", Style: &muted}}},
-			renderedRow{line: markdownLine{{Text: "Type a prompt below, @ to attach files/diagnostics,", Style: &muted}}},
-			renderedRow{line: markdownLine{{Text: "or click Agent to pick Claude/Gemini/Codex/OpenCode.", Style: &muted}}},
+			renderedRow{line: markdownLine{{Text: "Native ACP Agent Panel", Style: &muted}}, blockIdx: -1},
+			renderedRow{line: markdownLine{{Text: "Type a prompt below, @ to attach files/diagnostics,", Style: &muted}}, blockIdx: -1},
+			renderedRow{line: markdownLine{{Text: "or click Agent to pick Claude/Gemini/Codex/OpenCode.", Style: &muted}}, blockIdx: -1},
 		)
 	} else {
-		for _, blk := range st.blocks {
+		for bi, blk := range st.blocks {
 			bLines := a.renderACPBlockLines(blk, contentW)
-			for _, ml := range bLines {
-				allRows = append(allRows, renderedRow{line: ml, block: blk})
+			for ri, ml := range bLines {
+				allRows = append(allRows, renderedRow{line: ml, block: blk, blockIdx: bi, rowInBlk: ri})
 			}
 		}
 	}
@@ -160,22 +163,30 @@ func (a *App) drawACPPanel() {
 	for rowIdx := 0; rowIdx < br.H && st.scrollTop+rowIdx < len(allRows); rowIdx++ {
 		rr := allRows[st.scrollTop+rowIdx]
 		y := br.Y + rowIdx
-		a.drawMarkdownLine(br.X+1, y, contentW, rr.line, a.base)
+		rowBg := a.base
+		if a.focus == "acp" && rr.blockIdx >= 0 && rr.blockIdx == st.selectedBlock && rr.rowInBlk == 0 {
+			rowBg = a.base.Background(a.colors.selection)
+			a.fill(rect{br.X + 1, y, contentW, 1}, rowBg)
+		}
+		a.drawMarkdownLine(br.X+1, y, contentW, rr.line, rowBg)
 		if rr.block != nil && (rr.block.Kind == acpBlockThought || rr.block.Kind == acpBlockToolCall) {
-			if curHit == nil || curHit.Block != rr.block {
-				action := "toggle"
-				path := ""
-				lineNo := 0
-				if rr.block.Kind == acpBlockToolCall && len(rr.block.DiffPaths) > 0 && !rr.block.Collapsed {
+			action := "toggle"
+			path := ""
+			lineNo := 0
+			if rr.block.Kind == acpBlockToolCall && !rr.block.Collapsed && rr.rowInBlk > 0 {
+				locIdx := rr.rowInBlk - 1
+				if locIdx >= 0 && locIdx < len(rr.block.Locations) {
+					action = "jump"
+					path = rr.block.Locations[locIdx].Path
+					if rr.block.Locations[locIdx].Line != nil {
+						lineNo = *rr.block.Locations[locIdx].Line
+					}
+				} else if len(rr.block.DiffPaths) > 0 {
 					action = "review"
 					path = rr.block.DiffPaths[0]
-				} else if rr.block.Kind == acpBlockToolCall && len(rr.block.Locations) > 0 && !rr.block.Collapsed {
-					action = "jump"
-					path = rr.block.Locations[0].Path
-					if rr.block.Locations[0].Line != nil {
-						lineNo = *rr.block.Locations[0].Line
-					}
 				}
+			}
+			if curHit == nil || curHit.Block != rr.block || curHit.Action != action || curHit.Path != path || curHit.Line != lineNo {
 				st.blockHits = append(st.blockHits, acpBlockHit{
 					Y0: y, Y1: y, Block: rr.block, Action: action, Path: path, Line: lineNo,
 				})
@@ -199,20 +210,21 @@ func (a *App) drawACPPanel() {
 	// --- Composer (Bottom) ---
 	cr := st.composerRect
 	a.fill(cr, a.chrome)
-	// Row 0: Context Chips bar.
+	// Row 0: Context Chips bar (clickable to toggle/remove).
 	chips := a.activeACPChips()
 	cx := cr.X + 1
 	if len(chips) == 0 {
-		a.put(cx, cr.Y, cr.W-2, fitLabel("Context: none (type @ to attach)", cr.W-2), a.chrome.Foreground(a.colors.muted))
+		a.put(cx, cr.Y, cr.W-2, fitLabel("Context: none (type @ to attach · click to toggle file)", cr.W-2), a.chrome.Foreground(a.colors.muted))
 	} else {
 		chipStyle := a.chrome.Background(a.colors.raised).Foreground(a.accent.GetForeground())
 		for _, ch := range chips {
-			tag := " " + ch.Label + " "
+			tag := " " + ch.Label + " × "
 			tw := text.Width(tag, 4)
 			if cx+tw > cr.X+cr.W-1 {
 				break
 			}
 			a.put(cx, cr.Y, tw, tag, chipStyle)
+			st.chipHits = append(st.chipHits, acpChipHit{X0: cx, X1: cx + tw, Y: cr.Y, Chip: ch})
 			cx += tw + 1
 		}
 	}
@@ -236,7 +248,7 @@ func (a *App) drawACPPanel() {
 			line := inLines[st.inputScroll+i]
 			a.put(ir.X, ir.Y+i, ir.W, fitLabel(line, ir.W), inputBg)
 		}
-		if a.focus == "acpInput" && a.modal == nil && a.acpPendingPermissionCount() == 0 {
+		if a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
 			visRow := curRow - st.inputScroll
 			if visRow >= 0 && visRow < ir.H {
 				visCol := min(ir.W-1, text.Width(inLines[curRow][:min(curCol, len(inLines[curRow]))], 4))
@@ -244,7 +256,7 @@ func (a *App) drawACPPanel() {
 			}
 		}
 	}
-	if st.input == "" && a.focus == "acpInput" && a.modal == nil && a.acpPendingPermissionCount() == 0 {
+	if st.input == "" && a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
 		a.screen.ShowCursor(ir.X, ir.Y)
 	}
 
@@ -370,6 +382,9 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 		st.inputCursor = 0
 		st.mentionOpen = false
 		return
+	case "ctrl+v":
+		a.readClipboard()
+		return
 	case "pageup":
 		st.autoFollow = false
 		st.scrollTop = max(0, st.scrollTop-max(1, st.bodyRect.H-2))
@@ -413,8 +428,16 @@ func (a *App) acpTranscriptKey(name string) {
 			return
 		}
 		a.focus = "editor"
-	case "tab", "i":
+	case "i":
 		a.focus = "acpInput"
+	case "tab":
+		if !a.cycleACPSelectedBlock(1) {
+			a.focus = "acpInput"
+		}
+	case "backtab", "shift+tab":
+		if !a.cycleACPSelectedBlock(-1) {
+			a.focus = "acpInput"
+		}
 	case "up", "k":
 		st.autoFollow = false
 		st.scrollTop = max(0, st.scrollTop-1)
@@ -438,20 +461,121 @@ func (a *App) acpTranscriptKey(name string) {
 		st.scrollTop = maxTop
 		st.autoFollow = true
 	case "enter", "space":
-		// Toggle collapse on the latest collapsible block (thought or tool call).
-		for i := len(st.blocks) - 1; i >= 0; i-- {
-			b := st.blocks[i]
+		// Toggle collapse (or jump/open review on expanded tool card) for the selected
+		// collapsible block, falling back to the latest thought/tool block.
+		var target *acpTranscriptBlock
+		if st.selectedBlock >= 0 && st.selectedBlock < len(st.blocks) {
+			b := st.blocks[st.selectedBlock]
 			if b.Kind == acpBlockThought || b.Kind == acpBlockToolCall {
-				b.Collapsed = !b.Collapsed
-				b.Rev++
-				break
+				target = b
 			}
+		}
+		if target == nil {
+			for i := len(st.blocks) - 1; i >= 0; i-- {
+				b := st.blocks[i]
+				if b.Kind == acpBlockThought || b.Kind == acpBlockToolCall {
+					target = b
+					st.selectedBlock = i
+					break
+				}
+			}
+		}
+		if target != nil {
+			if name == "enter" && !target.Collapsed && target.Kind == acpBlockToolCall {
+				if len(target.Locations) > 0 && target.Locations[0].Path != "" {
+					lineNo := 0
+					if target.Locations[0].Line != nil {
+						lineNo = max(0, *target.Locations[0].Line-1)
+					}
+					a.jump(target.Locations[0].Path, lineNo, 0)
+					return
+				}
+				if len(target.DiffPaths) > 0 {
+					a.openAgentReview()
+					return
+				}
+			}
+			target.Collapsed = !target.Collapsed
+			target.Rev++
 		}
 	case "d":
 		a.openAgentReview()
 	case "r":
-		a.startACPSession(true)
+		a.restartACPSession()
 	}
+}
+
+func (a *App) cycleACPSelectedBlock(dir int) bool {
+	st := a.ensureACP()
+	var indices []int
+	for i, b := range st.blocks {
+		if b.Kind == acpBlockThought || b.Kind == acpBlockToolCall {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 {
+		st.selectedBlock = -1
+		return false
+	}
+	curPos := -1
+	for i, bi := range indices {
+		if bi == st.selectedBlock {
+			curPos = i
+			break
+		}
+	}
+	if curPos < 0 {
+		if dir > 0 {
+			st.selectedBlock = indices[0]
+		} else {
+			st.selectedBlock = indices[len(indices)-1]
+		}
+	} else {
+		nextPos := curPos + dir
+		if nextPos < 0 || nextPos >= len(indices) {
+			st.selectedBlock = -1
+			return false
+		}
+		st.selectedBlock = indices[nextPos]
+	}
+	contentW := max(10, st.bodyRect.W-2)
+	rowOffset := 0
+	for i, b := range st.blocks {
+		if i == st.selectedBlock {
+			st.autoFollow = false
+			if rowOffset < st.scrollTop {
+				st.scrollTop = rowOffset
+			} else if st.bodyRect.H > 0 && rowOffset >= st.scrollTop+st.bodyRect.H {
+				st.scrollTop = max(0, rowOffset-st.bodyRect.H/2)
+			}
+			break
+		}
+		rowOffset += len(a.renderACPBlockLines(b, contentW))
+	}
+	return true
+}
+
+func (a *App) removeOrToggleACPChip(chip acpContextChip) {
+	st := a.ensureACP()
+	if chip.Pinned {
+		for i, p := range st.pinnedChips {
+			if p.Kind == chip.Kind && p.Path == chip.Path {
+				st.pinnedChips = append(st.pinnedChips[:i], st.pinnedChips[i+1:]...)
+				break
+			}
+		}
+		a.invalidate()
+		return
+	}
+	switch chip.Kind {
+	case "file":
+		st.attachActiveFile = false
+	case "selection":
+		st.attachSelection = false
+	case "diagnostics":
+		st.attachDiagnostics = false
+	}
+	a.invalidate()
 }
 
 func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
@@ -478,6 +602,19 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	}
 	if st.composerRect.contains(x, y) {
 		if fresh {
+			if y == st.composerRect.Y {
+				for _, hit := range st.chipHits {
+					if x >= hit.X0 && x < hit.X1 {
+						a.removeOrToggleACPChip(hit.Chip)
+						return true
+					}
+				}
+				if len(st.chipHits) == 0 {
+					st.attachActiveFile = !st.attachActiveFile
+					a.invalidate()
+					return true
+				}
+			}
 			a.focus = "acpInput"
 		}
 		return true
@@ -487,12 +624,12 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 			a.focus = "acp"
 			for _, hit := range st.blockHits {
 				if y >= hit.Y0 && y <= hit.Y1 {
-					if hit.Action == "review" && y > hit.Y0 {
-						a.openAgentReview()
+					if hit.Action == "jump" && hit.Path != "" {
+						a.jump(hit.Path, max(0, hit.Line-1), 0)
 						return true
 					}
-					if hit.Action == "jump" && hit.Path != "" && y > hit.Y0 {
-						a.jump(hit.Path, max(0, hit.Line-1), 0)
+					if hit.Action == "review" {
+						a.openAgentReview()
 						return true
 					}
 					hit.Block.Collapsed = !hit.Block.Collapsed

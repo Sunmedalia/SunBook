@@ -165,6 +165,10 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 		wasReady := a.treeIndexReady
 		a.setTreeIndex(index)
 		a.applyTreeFilter()
+		if a.acp != nil && a.acp.open && a.focus == "acpInput" {
+			a.updateACPMentionState()
+			a.invalidate()
+		}
 		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
 			m.Open.Loading = false
 			m.Open.Error = ""

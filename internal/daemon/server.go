@@ -324,6 +324,10 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", st.Root, st.Terminals),
 				}
+			} else if st.ActiveAgents > 0 || st.PendingPermissions > 0 {
+				err = &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", st.Root, st.ActiveAgents, st.PendingPermissions),
+				}
 			}
 		}
 		if err == nil {

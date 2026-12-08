@@ -13,6 +13,7 @@ const (
 
 type selfWriteEntry struct {
 	hash      [32]byte
+	anyHash   bool
 	expiresAt time.Time
 }
 
@@ -61,6 +62,29 @@ func (t *SelfWriteTracker) RecordHash(path string, hash [32]byte) {
 	t.mu.Unlock()
 }
 
+// RecordPathWindow registers a short path-level self-write window for external
+// SunBook operations (such as git apply --reverse hunk discard) whose final
+// post-write bytes are not known in advance.
+func (t *SelfWriteTracker) RecordPathWindow(path string, window time.Duration) {
+	if t == nil || path == "" {
+		return
+	}
+	if window <= 0 {
+		window = t.ttl
+	}
+	now := time.Now()
+	t.mu.Lock()
+	if t.entries == nil {
+		t.entries = make(map[string]selfWriteEntry)
+	}
+	t.pruneLocked(now)
+	t.entries[cleanKey(path)] = selfWriteEntry{
+		anyHash:   true,
+		expiresAt: now.Add(window),
+	}
+	t.mu.Unlock()
+}
+
 // IsSelfWrite reports whether diskHash at path matches a non-expired SunBook write.
 func (t *SelfWriteTracker) IsSelfWrite(path string, diskHash [32]byte) bool {
 	if t == nil || path == "" {
@@ -74,7 +98,7 @@ func (t *SelfWriteTracker) IsSelfWrite(path string, diskHash [32]byte) bool {
 	if !ok {
 		return false
 	}
-	return e.hash == diskHash
+	return e.anyHash || e.hash == diskHash
 }
 
 // HasRecentWrite reports whether SunBook wrote to path within TTL (fast path before hashing).
@@ -155,17 +179,22 @@ func (c *BaselineCache) Capture(path, text string, exists bool) bool {
 	return true
 }
 
-// Get retrieves a previously captured pre-turn baseline for path.
+// Get retrieves a previously captured pre-turn baseline for path and refreshes
+// its LRU recency order.
 func (c *BaselineCache) Get(path string) (text string, exists bool, ok bool) {
 	if c == nil || path == "" {
 		return "", false, false
 	}
+	key := cleanKey(path)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, found := c.entries[cleanKey(path)]
+	e, found := c.entries[key]
 	if !found {
 		return "", false, false
 	}
+	c.seq++
+	e.order = c.seq
+	c.entries[key] = e
 	return e.text, e.exists, true
 }
 

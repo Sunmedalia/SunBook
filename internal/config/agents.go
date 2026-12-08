@@ -14,6 +14,8 @@ type AgentConfig struct {
 	Args                      []string          `json:"args,omitempty"`
 	Env                       map[string]string `json:"env,omitempty"`
 	InitTimeoutSec            int               `json:"initTimeoutSec,omitempty"`
+	PermissionTimeoutSec      int               `json:"permissionTimeoutSec,omitempty"`
+	SensitiveFilePolicy       string            `json:"sensitiveFilePolicy,omitempty"` // "confirm" (default) | "block" | "allow"
 	EnableFS                  *bool             `json:"enableFS,omitempty"`
 	EnableTerminal            *bool             `json:"enableTerminal,omitempty"`
 	RequireTerminalPermission *bool             `json:"requireTerminalPermission,omitempty"`
@@ -60,6 +62,34 @@ func (a AgentConfig) TerminalEnabled() bool {
 // require explicit user confirmation before executing a command.
 func (a AgentConfig) RequiresTerminalPermission() bool {
 	return a.RequireTerminalPermission == nil || *a.RequireTerminalPermission
+}
+
+// EffectivePermissionTimeoutSec returns the clamped permission approval wait timeout
+// in seconds (default 600s = 10 minutes, range 30s..3600s).
+func (a AgentConfig) EffectivePermissionTimeoutSec() int {
+	sec := a.PermissionTimeoutSec
+	if sec <= 0 {
+		return 600
+	}
+	if sec < 30 {
+		return 30
+	}
+	if sec > 3600 {
+		return 3600
+	}
+	return sec
+}
+
+// EffectiveSensitiveFilePolicy returns "confirm", "block", or "allow".
+func (a AgentConfig) EffectiveSensitiveFilePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(a.SensitiveFilePolicy)) {
+	case "block":
+		return "block"
+	case "allow":
+		return "allow"
+	default:
+		return "confirm"
+	}
 }
 
 // AgentReviewConfig controls the aggregated multi-file diff review workflow
@@ -157,6 +187,14 @@ func (c *Config) normalizeAgents() error {
 		}
 		if ag.InitTimeoutSec < 0 || ag.InitTimeoutSec > 120 {
 			return fmt.Errorf("agents.%s: initTimeoutSec must be between 0 and 120", id)
+		}
+		if ag.PermissionTimeoutSec < 0 || ag.PermissionTimeoutSec > 3600 {
+			return fmt.Errorf("agents.%s: permissionTimeoutSec must be between 0 and 3600", id)
+		}
+		switch strings.ToLower(strings.TrimSpace(ag.SensitiveFilePolicy)) {
+		case "", "confirm", "block", "allow":
+		default:
+			return fmt.Errorf("agents.%s: sensitiveFilePolicy must be confirm, block, or allow", id)
 		}
 		for k, v := range ag.Env {
 			if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {

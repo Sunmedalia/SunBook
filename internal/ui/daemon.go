@@ -508,14 +508,16 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 						runningTerms++
 					}
 				}
-				if a.attached || runningTerms > 0 || a.acpBusy() {
+				activeAgents := a.acpActiveCount()
+				pendingPerms := a.acpPendingPermissionCount()
+				if a.attached || runningTerms > 0 || activeAgents > 0 || pendingPerms > 0 {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
 						respCh <- &DaemonBusyError{
 							Root:               a.root,
 							Attached:           a.attached,
 							Terminals:          runningTerms,
-							ActiveAgents:       a.acpActiveCount(),
-							PendingPermissions: a.acpPendingPermissionCount(),
+							ActiveAgents:       activeAgents,
+							PendingPermissions: pendingPerms,
 						}
 					}
 					return
@@ -597,6 +599,9 @@ func (a *App) daemonSessionSummary() string {
 		}
 		parts = append(parts, agentPart)
 	}
+	if snap.PendingPermissions > 0 {
+		parts = append(parts, fmt.Sprintf("%d pending permission(s)", snap.PendingPermissions))
+	}
 	if snap.PendingReviews > 0 {
 		parts = append(parts, fmt.Sprintf("%d file(s) pending review", snap.PendingReviews))
 	}
@@ -615,7 +620,7 @@ func (a *App) promptDaemonExit() {
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),
-			"Keeping " + name + " in the background preserves open tabs, terminals, and LSP.",
+			"Keeping " + name + " in the background preserves open tabs, terminals, LSP, and active ACP agents.",
 		},
 		Items: []item{
 			{
@@ -707,7 +712,17 @@ func (a *App) manageBackgroundDaemons() {
 		if info.DirtyDocs > 0 {
 			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		detail := fmt.Sprintf("%s · pid %d · %s · %d terms · %s", state, info.PID, docsDetail, info.Terminals, info.Root)
+		extra := ""
+		if info.ActiveAgents > 0 {
+			extra += fmt.Sprintf(" · %d agents", info.ActiveAgents)
+		}
+		if info.PendingPermissions > 0 {
+			extra += fmt.Sprintf(" · %d perms", info.PendingPermissions)
+		}
+		if info.PendingReviews > 0 {
+			extra += fmt.Sprintf(" · %d reviews", info.PendingReviews)
+		}
+		detail := fmt.Sprintf("%s · pid %d · %s · %d terms%s · %s", state, info.PID, docsDetail, info.Terminals, extra, info.Root)
 		items = append(items, item{
 			Label:  label,
 			Detail: detail,

@@ -85,6 +85,10 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.watchGitDue.IsZero() && !now.Before(a.watchGitDue) {
 		a.watchGitDue = zeroTime
 		a.refreshGit()
+		a.maybeProbeTerminalAgentAsync()
+		if name, src, active := a.detectActiveExternalAgent(); active {
+			a.syncGitAgentChangesAsync(src, name, false)
+		}
 	}
 	if !a.watchTreeDue.IsZero() && !now.Before(a.watchTreeDue) {
 		a.watchTreeDue = zeroTime
@@ -125,6 +129,9 @@ func (a *App) runScheduled(now time.Time) {
 			}
 			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
 				a.refreshTerminalMetadata()
+			}
+			if len(a.terminals) > 0 || (a.agentReview != nil && a.agentReview.ActiveTerminalAgent != "") {
+				a.maybeProbeTerminalAgentAsync()
 			}
 		}
 	}

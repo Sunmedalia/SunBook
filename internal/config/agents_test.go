@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -73,6 +74,8 @@ func TestAgentConfigValidationErrors(t *testing.T) {
 		{"emptyCommand", `{"agents":{"broken":{"name":"Broken"}}}`},
 		{"badTimeout", `{"agents":{"claude":{"initTimeoutSec":999}}}`},
 		{"badEnv", `{"agents":{"claude":{"env":{"BAD=KEY":"1"}}}}`},
+		{"badPermTimeout", `{"agents":{"claude":{"permissionTimeoutSec":99999}}}`},
+		{"badSensitivePolicy", `{"agents":{"claude":{"sensitiveFilePolicy":"bogus"}}}`},
 		{"badReviewMode", `{"agentReview":{"defaultViewMode":"invalid"}}`},
 	}
 	for _, tc := range cases {
@@ -105,5 +108,21 @@ func TestSaveDefaultAgentAndReview(t *testing.T) {
 	}
 	if cfg.DefaultAgent != "gemini" || cfg.AgentReview.EffectiveAutoSaveOnReject() || cfg.AgentReview.EffectiveViewMode() != "split" {
 		t.Fatalf("unexpected loaded config: %+v", cfg)
+	}
+}
+
+func TestDoctorReportsACPAgents(t *testing.T) {
+	cfg := Default()
+	cfg.Agents["custom-disabled"] = AgentConfig{
+		Name:     "Disabled Agent",
+		Command:  "nonexistent-acp-bin",
+		Disabled: true,
+	}
+	report := Doctor(cfg)
+	if !strings.Contains(report, "ACP Agents") {
+		t.Fatalf("expected Doctor report to include ACP Agents section, got:\n%s", report)
+	}
+	if !strings.Contains(report, "claude") || !strings.Contains(report, "custom-disabled") || !strings.Contains(report, "disabled") {
+		t.Fatalf("expected Doctor report to include preset and disabled agent status, got:\n%s", report)
 	}
 }

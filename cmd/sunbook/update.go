@@ -119,6 +119,12 @@ func daemonBusyReason(info daemon.Info) string {
 	if info.Terminals > 0 {
 		parts = append(parts, fmt.Sprintf("%d running terminal(s)", info.Terminals))
 	}
+	if info.ActiveAgents > 0 {
+		parts = append(parts, fmt.Sprintf("%d active ACP agent(s)", info.ActiveAgents))
+	}
+	if info.PendingPermissions > 0 {
+		parts = append(parts, fmt.Sprintf("%d pending permission(s)", info.PendingPermissions))
+	}
 	return strings.Join(parts, ", ")
 }
 

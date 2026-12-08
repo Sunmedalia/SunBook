@@ -72,6 +72,9 @@ func (a *App) exitReviewInlineEdit() {
 		return
 	}
 	a.flushReviewEditRecompute(true)
+	if a.agentReview.EditView != nil {
+		a.agentReview.EditView.Close()
+	}
 	a.agentReview.Editing = false
 	a.agentReview.EditDoc = nil
 	a.agentReview.EditView = nil
@@ -151,6 +154,7 @@ func (a *App) agentReviewEditKey(e *tcell.EventKey, name string) {
 			return
 		}
 		a.recordSelfWriteDoc(doc)
+		a.saved(doc)
 		a.notify("Saved " + doc.Name())
 		a.refreshGit()
 		return
@@ -160,7 +164,7 @@ func (a *App) agentReviewEditKey(e *tcell.EventKey, name string) {
 			a.scheduleReviewEditRecompute()
 		}
 		return
-	case "ctrl+y":
+	case "ctrl+y", "ctrl+shift+z":
 		if v.Undo(true) {
 			a.changed(doc)
 			a.scheduleReviewEditRecompute()
@@ -170,6 +174,10 @@ func (a *App) agentReviewEditKey(e *tcell.EventKey, name string) {
 		v.Move(-1, 0, false, false, a.docTabSize(doc))
 	case "right":
 		v.Move(1, 0, false, false, a.docTabSize(doc))
+	case "ctrl+left":
+		v.Move(-1, 0, false, true, a.docTabSize(doc))
+	case "ctrl+right":
+		v.Move(1, 0, false, true, a.docTabSize(doc))
 	case "up":
 		v.Move(0, -1, false, false, a.docTabSize(doc))
 	case "down":
@@ -207,9 +215,45 @@ func (a *App) agentReviewEditKey(e *tcell.EventKey, name string) {
 	case "ctrl+c":
 		row, _ := b.Position(v.Head())
 		a.writeClipboard(b.Line(row), false)
+	case "ctrl+x":
+		row, _ := b.Position(v.Head())
+		lineStart := b.LineStart(row)
+		lineText := b.Line(row)
+		end := lineStart + len(lineText)
+		if end < b.Len() && b.ByteAt(end) == '\n' {
+			end++
+			lineText += "\n"
+		}
+		a.writeClipboard(lineText, true)
+		if v.ReplaceRanges([]text.Selection{{Anchor: lineStart, Head: end}}, "") {
+			a.changed(doc)
+			a.scheduleReviewEditRecompute()
+		}
+	case "ctrl+v":
+		a.readClipboard()
+		return
 	default:
 		if e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 && e.Str() != "" {
-			if v.Insert(e.Str()) {
+			s := e.Str()
+			if a.autoPairsEnabled() && len(s) == 1 {
+				ch := s[0]
+				head := v.Head()
+				if shouldSkipClosingDelimiter(b, head, ch) {
+					v.Set(head+1, false)
+					a.ensureReviewEditCursorVisible()
+					return
+				}
+				if closer, ok := autoPairClosing(ch); ok && shouldAutoPair(b, head, ch) {
+					if v.Insert(string([]byte{ch, closer})) {
+						v.Set(v.Head()-1, false)
+						a.changed(doc)
+						a.scheduleReviewEditRecompute()
+						a.ensureReviewEditCursorVisible()
+						return
+					}
+				}
+			}
+			if v.Insert(s) {
 				a.changed(doc)
 				a.scheduleReviewEditRecompute()
 			}
@@ -276,11 +320,24 @@ func (a *App) ensureReviewEditCursorVisible() {
 		return
 	}
 	curRow, _ := st.EditDoc.Buffer.Position(st.EditView.Head())
-	target := -1
-	for i, r := range st.Rows {
-		if r.FileIdx == st.EditFileIdx && r.NewNum == curRow+1 && (r.Kind == reviewRowAdded || r.Kind == reviewRowContext) {
-			target = i
-			break
+	findRow := func() int {
+		for i, r := range st.Rows {
+			if r.FileIdx == st.EditFileIdx && r.NewNum == curRow+1 && (r.Kind == reviewRowAdded || r.Kind == reviewRowContext) {
+				return i
+			}
+		}
+		return -1
+	}
+	target := findRow()
+	// If the cursor stepped into hidden unchanged lines across a gap, expand
+	// context for the edited file so the cursor never disappears invisibly.
+	if target < 0 && st.EditFileIdx >= 0 && st.EditFileIdx < len(st.Session.Files) {
+		rf := st.Session.Files[st.EditFileIdx]
+		if rf.ContextLines < st.EditDoc.Buffer.LineCount() {
+			rf.ContextLines = max(rf.ContextLines+20, st.EditDoc.Buffer.LineCount())
+			rf.Recompute(st.EditDoc.Buffer.String(), true)
+			a.rebuildReviewRows()
+			target = findRow()
 		}
 	}
 	if target < 0 {

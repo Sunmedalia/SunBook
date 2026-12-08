@@ -231,7 +231,7 @@ func (a *App) drawACPPermissionOverlay() {
 	a.put(r.X+2, r.Y+1, badgeW, badge, bg.Background(a.colors.raised).Foreground(kindColor).Bold(true))
 	a.put(r.X+3+badgeW, r.Y+1, r.W-5-badgeW, fitLabel(front.Params.ToolCall.Title, r.W-5-badgeW), bg.Bold(true))
 
-	// Scrollable detail / diff preview area.
+	// Scrollable detail / diff preview area (with word-level diff span highlights).
 	bodyY := r.Y + 3
 	bodyH := max(1, r.H-5-len(opts))
 	maxTop := max(0, len(bodyLines)-bodyH)
@@ -241,16 +241,23 @@ func (a *App) drawACPPermissionOverlay() {
 	for i := 0; i < bodyH && a.acp.permBodyTop+i < len(bodyLines); i++ {
 		bl := bodyLines[a.acp.permBodyTop+i]
 		st := bg.Foreground(a.colors.muted)
-		switch {
-		case strings.HasPrefix(bl, "+ "):
+		var wordStyle tcell.Style
+		switch bl.kind {
+		case "add":
 			st = bg.Background(mix(bg.GetBackground(), a.colors.success, 14)).Foreground(a.colors.success)
-		case strings.HasPrefix(bl, "- "):
+			wordStyle = bg.Background(mix(bg.GetBackground(), a.colors.success, 32)).Foreground(a.colors.success).Bold(true)
+		case "del":
 			st = bg.Background(mix(bg.GetBackground(), a.colors.danger, 14)).Foreground(a.colors.danger)
-		case strings.HasPrefix(bl, "$ ") || strings.HasPrefix(bl, "File: "):
+			wordStyle = bg.Background(mix(bg.GetBackground(), a.colors.danger, 32)).Foreground(a.colors.danger).Bold(true)
+		case "header":
 			st = bg.Foreground(a.base.GetForeground()).Bold(true)
 		}
 		a.fill(rect{r.X + 2, bodyY + i, r.W - 4, 1}, st)
-		a.put(r.X+2, bodyY+i, r.W-4, fitLabel(bl, r.W-4), st)
+		if len(bl.spans) > 0 && (bl.kind == "add" || bl.kind == "del") {
+			a.drawPermissionDiffLine(r.X+2, bodyY+i, r.W-4, bl.prefix, bl.text, bl.spans, st, wordStyle)
+		} else {
+			a.put(r.X+2, bodyY+i, r.W-4, fitLabel(bl.prefix+bl.text, r.W-4), st)
+		}
 	}
 
 	// Options list.
@@ -275,29 +282,74 @@ func (a *App) drawACPPermissionOverlay() {
 	a.put(r.X+2, r.Y+r.H-1, r.W-4, fitLabel(" "+hint+" ", r.W-4), bg.Foreground(a.colors.muted))
 }
 
-func formatACPPermissionBody(tc acp.ToolCallSummary, maxWidth int) []string {
-	var out []string
+type permBodyLine struct {
+	kind   string // "" | "header" | "add" | "del"
+	prefix string
+	text   string
+	spans  []review.ByteSpan
+}
+
+func (a *App) drawPermissionDiffLine(x, y, width int, prefix, content string, spans []review.ByteSpan, baseSt, hiSt tcell.Style) {
+	if width <= 0 {
+		return
+	}
+	cx := x
+	maxX := x + width
+	if prefix != "" {
+		pw := text.Width(prefix, 4)
+		a.put(cx, y, min(pw, maxX-cx), prefix, baseSt)
+		cx += pw
+	}
+	cur := 0
+	for _, sp := range spans {
+		if cx >= maxX {
+			break
+		}
+		s := max(cur, min(sp.Start, len(content)))
+		e := max(s, min(sp.End, len(content)))
+		if s > cur {
+			seg := content[cur:s]
+			sw := text.Width(seg, 4)
+			a.put(cx, y, min(sw, maxX-cx), fitLabel(seg, maxX-cx), baseSt)
+			cx += sw
+		}
+		if e > s && cx < maxX {
+			seg := content[s:e]
+			sw := text.Width(seg, 4)
+			a.put(cx, y, min(sw, maxX-cx), fitLabel(seg, maxX-cx), hiSt)
+			cx += sw
+		}
+		cur = e
+	}
+	if cur < len(content) && cx < maxX {
+		seg := content[cur:]
+		a.put(cx, y, maxX-cx, fitLabel(seg, maxX-cx), baseSt)
+	}
+}
+
+func formatACPPermissionBody(tc acp.ToolCallSummary, maxWidth int) []permBodyLine {
+	var out []permBodyLine
 	for _, loc := range tc.Locations {
 		if loc.Path == "" {
 			continue
 		}
 		if loc.Line != nil && *loc.Line > 0 {
-			out = append(out, fmt.Sprintf("File: %s:%d", loc.Path, *loc.Line))
+			out = append(out, permBodyLine{kind: "header", text: fmt.Sprintf("File: %s:%d", loc.Path, *loc.Line)})
 		} else {
-			out = append(out, "File: "+loc.Path)
+			out = append(out, permBodyLine{kind: "header", text: "File: " + loc.Path})
 		}
 	}
 	if len(tc.RawInput) > 0 {
 		var obj map[string]any
 		if json.Unmarshal(tc.RawInput, &obj) == nil {
 			if cmd, ok := obj["command"].(string); ok && cmd != "" {
-				out = append(out, "$ "+cmd)
+				out = append(out, permBodyLine{kind: "header", text: "$ " + cmd})
 			}
 			if cwd, ok := obj["cwd"].(string); ok && cwd != "" {
-				out = append(out, "cwd: "+cwd)
+				out = append(out, permBodyLine{text: "cwd: " + cwd})
 			}
 			if p, ok := obj["path"].(string); ok && p != "" && len(tc.Locations) == 0 {
-				out = append(out, "File: "+p)
+				out = append(out, permBodyLine{kind: "header", text: "File: " + p})
 			}
 		}
 	}
@@ -308,16 +360,16 @@ func formatACPPermissionBody(tc acp.ToolCallSummary, maxWidth int) []string {
 				oldText = *item.OldText
 			}
 			res := review.ComputeDiff(oldText, item.NewText, 1)
-			out = append(out, fmt.Sprintf("Diff %s (+%d -%d):", item.Path, res.Added, res.Removed))
+			out = append(out, permBodyLine{kind: "header", text: fmt.Sprintf("Diff %s (+%d -%d):", item.Path, res.Added, res.Removed)})
 			shown := 0
 			for _, h := range res.Hunks {
 				for _, r := range h.Rows {
-					if r.Removed && shown < 10 {
-						out = append(out, "- "+r.OldLine)
+					if r.Removed && shown < 12 {
+						out = append(out, permBodyLine{kind: "del", prefix: "- ", text: r.OldLine, spans: r.OldSpans})
 						shown++
 					}
-					if r.Added && shown < 10 {
-						out = append(out, "+ "+r.NewLine)
+					if r.Added && shown < 12 {
+						out = append(out, permBodyLine{kind: "add", prefix: "+ ", text: r.NewLine, spans: r.NewSpans})
 						shown++
 					}
 				}
@@ -325,7 +377,7 @@ func formatACPPermissionBody(tc acp.ToolCallSummary, maxWidth int) []string {
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, "Allow this agent tool action?")
+		out = append(out, permBodyLine{text: "Allow this agent tool action?"})
 	}
 	_ = maxWidth
 	return out

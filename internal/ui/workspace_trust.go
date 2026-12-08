@@ -216,9 +216,14 @@ func (a *App) setReadOnly(ro bool) {
 		a.gitLogLoaded = false
 		a.gitLogError = ""
 		a.resetGitUX()
+		if a.acp != nil {
+			a.acp.open = false
+			a.acp.maximized = false
+			a.acp.mentionOpen = false
+		}
 		if a.focus == "gitMessage" {
 			a.focus = "git"
-		} else if a.focus == "diff" {
+		} else if a.focus == "diff" || a.focus == "acp" || a.focus == "acpInput" || a.focus == "agentReview" || a.focus == "agentReviewEdit" {
 			a.focus = "editor"
 		}
 	} else if a.gitError == gitReadOnlyDisabledMessage {
@@ -266,8 +271,8 @@ func readOnlyBlockedCommand(id string) bool {
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
 		"git.branches", "git.stash", "git.more",
 		"plugins.reviewEdits",
-		"acp.toggle", "acp.chooseAgent", "acp.newSession", "acp.cancel", "acp.mode", "acp.authenticate", "activity.acp",
-		"review.open", "review.workspace", "review.acceptHunk", "review.rejectHunk", "review.editHunk", "review.acceptAll", "review.rejectAll":
+		"acp.cancel", "acp.mode", "acp.authenticate", "acp.restart",
+		"review.open", "review.workspace", "review.acceptHunk", "review.rejectHunk", "review.acceptFile", "review.rejectFile", "review.editHunk", "review.acceptAll", "review.rejectAll":
 		return true
 	}
 	return false
@@ -462,6 +467,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.stopAllLanguageServers()
 	a.stopACPSession(true)
+	a.resetACPWorkspaceState()
 	a.resetAgentReview()
 	a.bumpWorkspaceGeneration()
 	a.replaceSeq++

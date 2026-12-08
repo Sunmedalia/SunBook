@@ -85,6 +85,12 @@ type acpMentionItem struct {
 	Value  string
 }
 
+type acpChipHit struct {
+	X0, X1 int
+	Y      int
+	Chip   acpContextChip
+}
+
 type acpBlockHit struct {
 	Y0, Y1 int
 	Block  *acpTranscriptBlock
@@ -200,6 +206,8 @@ type acpState struct {
 	permSelected  int
 	permBodyTop   int
 	permOverlayR  rect
+	execPermMu    sync.Mutex
+	execApproved  map[string]time.Time // short-lived tokens for execute approvals to avoid double prompts
 
 	// Client-hosted terminals for ACP terminal/* requests.
 	termMu  sync.Mutex
@@ -216,6 +224,7 @@ type acpState struct {
 	renderDue      time.Time
 	totalLines     int
 	blockHits      []acpBlockHit
+	chipHits       []acpChipHit
 
 	// Composer & context attachment state.
 	input             string
@@ -241,8 +250,10 @@ func (a *App) ensureACP() *acpState {
 			state:             acp.StateStopped,
 			approvals:         acp.NewApprovalMemory(),
 			permQueue:         acp.NewPermissionQueue(),
+			execApproved:      make(map[string]time.Time),
 			terms:             make(map[string]*acpManagedTerminal),
 			autoFollow:        true,
+			selectedBlock:     -1,
 			attachActiveFile:  autoCtx,
 			attachSelection:   autoCtx,
 			attachDiagnostics: false,
@@ -418,6 +429,7 @@ func (a *App) selectACPAgent(id, name string, cfg config.AgentConfig) {
 func (a *App) startACPSession(resume bool) {
 	if a.readOnly {
 		a.notify("Read-Only workspace · trust folder before starting ACP agent")
+		a.promptTrustFolder(a.root, true)
 		return
 	}
 	st := a.ensureACP()
@@ -555,6 +567,16 @@ func (a *App) startACPSession(resume bool) {
 // stopACPSession tears down the active ACP subprocess, cancels any in-flight prompt
 // and queued permission requests, and releases all client-hosted ACP terminals.
 func (a *App) stopACPSession(clearSessionID bool) {
+	a.stopACPSessionInternal(clearSessionID, false)
+}
+
+// stopACPSessionSync tears down the active ACP subprocess synchronously so
+// process-group termination completes before App.Close exits.
+func (a *App) stopACPSessionSync(clearSessionID bool) {
+	a.stopACPSessionInternal(clearSessionID, true)
+}
+
+func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	if a.acp == nil {
 		return
 	}
@@ -572,12 +594,19 @@ func (a *App) stopACPSession(clearSessionID bool) {
 	if st.approvals != nil {
 		st.approvals.Reset()
 	}
+	st.execPermMu.Lock()
+	clear(st.execApproved)
+	st.execPermMu.Unlock()
 	st.permMinimized = false
 	a.releaseAllACPTerminals()
 	if st.client != nil {
 		cl := st.client
 		st.client = nil
-		go cl.Close()
+		if syncClose {
+			cl.Close()
+		} else {
+			go cl.Close()
+		}
 	}
 	st.state = acp.StateStopped
 	if clearSessionID {
@@ -585,6 +614,50 @@ func (a *App) stopACPSession(clearSessionID bool) {
 		st.lastSessionID = ""
 	}
 	a.syncDaemonState(false)
+}
+
+// resetACPWorkspaceState clears workspace-scoped transcript, chips, modes, and
+// panel state when switching workspaces.
+func (a *App) resetACPWorkspaceState() {
+	if a.acp == nil {
+		return
+	}
+	st := a.acp
+	st.open = false
+	st.maximized = false
+	st.blocks = nil
+	st.transcriptSize = 0
+	st.scrollTop = 0
+	st.autoFollow = true
+	st.selectedBlock = -1
+	st.blockHits = nil
+	st.chipHits = nil
+	st.input = ""
+	st.inputCursor = 0
+	st.inputScroll = 0
+	st.pinnedChips = nil
+	st.mentionOpen = false
+	st.mentionItems = nil
+	st.modes = nil
+	st.configOptions = nil
+	st.availableCommands = nil
+	st.lastError = ""
+	st.stderrTail = ""
+	if a.focus == "acp" || a.focus == "acpInput" {
+		a.focus = "editor"
+	}
+}
+
+// restartACPSession restarts the active ACP agent and attempts session/load when
+// a previous session ID is available and supported by the agent.
+func (a *App) restartACPSession() {
+	if a.readOnly {
+		a.promptTrustFolder(a.root, true)
+		return
+	}
+	st := a.ensureACP()
+	st.open = true
+	a.startACPSession(st.lastSessionID != "")
 }
 
 func (a *App) releaseAllACPTerminals() {
@@ -657,8 +730,12 @@ func (a *App) sendACPPrompt() {
 	if promptText == "" {
 		return
 	}
+	if st.state == acp.StateAuthRequired {
+		a.authenticateACPAgent()
+		return
+	}
 	if st.client == nil || st.sessionID == "" || st.state == acp.StateStopped || st.state == acp.StateError {
-		a.startACPSession(false)
+		a.startACPSession(st.lastSessionID != "")
 		a.notify("Starting " + st.agentName + "… press Enter again once connected")
 		return
 	}
@@ -905,19 +982,127 @@ func (b *acpHostBridge) OnSessionUpdate(sessionID string, update acp.ParsedUpdat
 	})
 }
 
+func (b *acpHostBridge) recordApprovedExec(req acp.RequestPermissionParams, res acp.RequestPermissionResult) {
+	if b.app.acp == nil || res.Outcome.Outcome != acp.OutcomeSelected {
+		return
+	}
+	if req.ToolCall.Kind != "execute" {
+		return
+	}
+	allowed := false
+	for _, opt := range req.Options {
+		if opt.OptionID == res.Outcome.OptionID {
+			if opt.Kind == acp.PermissionAllowOnce || opt.Kind == acp.PermissionAllowAlways {
+				allowed = true
+			}
+			break
+		}
+	}
+	if !allowed {
+		return
+	}
+	keys := extractExecApprovalKeys(req.ToolCall)
+	if len(keys) == 0 {
+		return
+	}
+	exp := time.Now().Add(15 * time.Second)
+	st := b.app.acp
+	st.execPermMu.Lock()
+	if st.execApproved == nil {
+		st.execApproved = make(map[string]time.Time)
+	}
+	for _, k := range keys {
+		st.execApproved[k] = exp
+	}
+	st.execPermMu.Unlock()
+}
+
+func (b *acpHostBridge) consumeApprovedExec(cmd, summary string) bool {
+	if b.app.acp == nil {
+		return false
+	}
+	st := b.app.acp
+	now := time.Now()
+	st.execPermMu.Lock()
+	defer st.execPermMu.Unlock()
+	for k, exp := range st.execApproved {
+		if now.After(exp) {
+			delete(st.execApproved, k)
+		}
+	}
+	sumKey := strings.TrimSpace(summary)
+	cmdKey := strings.TrimSpace(cmd)
+	matched := false
+	for _, key := range []string{sumKey, cmdKey} {
+		if key == "" {
+			continue
+		}
+		if exp, ok := st.execApproved[key]; ok && now.Before(exp) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	// Consume both full summary and command-prefix aliases so a single-use grant
+	// cannot be reused a second time.
+	delete(st.execApproved, sumKey)
+	delete(st.execApproved, cmdKey)
+	if fields := strings.Fields(sumKey); len(fields) > 0 {
+		delete(st.execApproved, fields[0])
+	}
+	return true
+}
+
+func extractExecApprovalKeys(tc acp.ToolCallSummary) []string {
+	var keys []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		keys = append(keys, s)
+		if fields := strings.Fields(s); len(fields) > 0 && fields[0] != s {
+			keys = append(keys, fields[0])
+		}
+	}
+	if len(tc.RawInput) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(tc.RawInput, &obj) == nil {
+			if cmd, ok := obj["command"].(string); ok {
+				add(cmd)
+			}
+			if cmd, ok := obj["cmd"].(string); ok {
+				add(cmd)
+			}
+		}
+	}
+	if title := strings.TrimSpace(tc.Title); title != "" {
+		if _, after, ok := strings.Cut(title, ":"); ok {
+			add(after)
+		} else {
+			add(title)
+		}
+	}
+	return keys
+}
+
 func (b *acpHostBridge) RequestPermission(ctx context.Context, req acp.RequestPermissionParams) (acp.RequestPermissionResult, error) {
 	st := b.app.acp
 	if st == nil {
 		return acp.CancelledPermissionResult(), nil
 	}
 	if optID, kind, ok := st.approvals.Check(b.root, req); ok {
+		res := acp.SelectedPermissionResult(optID)
+		b.recordApprovedExec(req, res)
 		b.app.post(func() {
 			if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
 				b.app.appendACPSystemBlock(fmt.Sprintf("Auto-applied (%s): %s", kind, req.ToolCall.Title))
 				b.app.invalidate()
 			}
 		})
-		return acp.SelectedPermissionResult(optID), nil
+		return res, nil
 	}
 
 	pending := st.permQueue.Enqueue(b.agentName, req)
@@ -929,36 +1114,62 @@ func (b *acpHostBridge) RequestPermission(ctx context.Context, req acp.RequestPe
 		b.app.acp.state = acp.StateWaitingPermission
 		b.app.acp.permSelected = 0
 		b.app.acp.permBodyTop = 0
-		// Auto-surface overlay unless user explicitly minimized a different active modal.
+		// Surface overlay when a new permission request enters the queue.
 		b.app.acp.permMinimized = false
 		b.app.invalidate()
 		b.app.syncDaemonState(false)
 	})
 
-	timer := time.NewTimer(acpDefaultPermTimeout)
+	timeout := time.Duration(b.agentCfg.EffectivePermissionTimeoutSec()) * time.Second
+	if timeout <= 0 {
+		timeout = acpDefaultPermTimeout
+	}
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	select {
-	case res := <-pending.ResultChan():
+	postCleanup := func() {
 		b.app.post(func() {
 			if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
-				if b.app.acp.permQueue.Len() == 0 && b.app.acp.turnActive {
-					b.app.acp.state = acp.StatePrompting
+				if b.app.acp.permQueue.Len() == 0 {
+					if b.app.acp.turnActive {
+						b.app.acp.state = acp.StatePrompting
+					} else if b.app.acp.state == acp.StateWaitingPermission {
+						b.app.acp.state = acp.StateReady
+					}
 				}
 				b.app.invalidate()
 				b.app.syncDaemonState(false)
 			}
 		})
+	}
+
+	select {
+	case res := <-pending.ResultChan():
+		b.recordApprovedExec(req, res)
+		postCleanup()
 		return res, nil
 	case <-ctx.Done():
 		st.permQueue.Remove(pending.ID)
 		pending.Respond(acp.CancelledPermissionResult())
+		postCleanup()
 		return acp.CancelledPermissionResult(), nil
 	case <-timer.C:
 		st.permQueue.Remove(pending.ID)
 		pending.Respond(acp.CancelledPermissionResult())
+		postCleanup()
 		return acp.CancelledPermissionResult(), nil
 	}
+}
+
+func relPathForGuard(root, resolved string, isRemote bool) string {
+	if isRemote {
+		trimmed := strings.TrimPrefix(resolved, strings.TrimSuffix(root, "/")+"/")
+		return strings.TrimPrefix(trimmed, "/")
+	}
+	if rel, err := filepath.Rel(root, resolved); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.Base(resolved)
 }
 
 func (b *acpHostBridge) ReadTextFile(ctx context.Context, req acp.ReadTextFileParams) (string, error) {
@@ -966,6 +1177,38 @@ func (b *acpHostBridge) ReadTextFile(ctx context.Context, req acp.ReadTextFilePa
 	if err != nil {
 		return "", err
 	}
+	ws := b.app.workspace()
+	rel := relPathForGuard(b.root, resolved, ws.Target().IsRemote)
+	if acp.IsSensitiveReadPath(rel) {
+		switch b.agentCfg.EffectiveSensitiveFilePolicy() {
+		case "block":
+			return "", fmt.Errorf("%w: reading sensitive file %s is blocked", acp.ErrProtectedPath, rel)
+		case "confirm":
+			rawIn, _ := json.Marshal(map[string]any{"path": rel})
+			permRes, perr := b.RequestPermission(ctx, acp.RequestPermissionParams{
+				SessionID: req.SessionID,
+				ToolCall: acp.ToolCallSummary{
+					ToolCallID: "sensitive-read-" + shortID(rel),
+					Title:      "Read sensitive file: " + rel,
+					Kind:       "read",
+					Locations:  []acp.ToolCallLocation{{Path: resolved}},
+					RawInput:   rawIn,
+				},
+				Options: []acp.PermissionOption{
+					{OptionID: "allow_once", Name: "Allow once", Kind: acp.PermissionAllowOnce},
+					{OptionID: "allow_always", Name: "Allow always (this file)", Kind: acp.PermissionAllowAlways},
+					{OptionID: "reject_once", Name: "Reject", Kind: acp.PermissionRejectOnce},
+				},
+			})
+			if perr != nil {
+				return "", perr
+			}
+			if permRes.Outcome.Outcome != acp.OutcomeSelected || permRes.Outcome.OptionID == "reject_once" {
+				return "", fmt.Errorf("%w: sensitive file read rejected by user", acp.ErrProtectedPath)
+			}
+		}
+	}
+
 	// Prefer live in-memory buffer when the document is open in SunBook (includes unsaved edits).
 	type memSnap struct {
 		found   bool
@@ -994,7 +1237,12 @@ func (b *acpHostBridge) ReadTextFile(ctx context.Context, req acp.ReadTextFilePa
 	case <-time.After(2 * time.Second):
 	}
 
-	ws := b.app.workspace()
+	// Check file size via Stat before loading the full file into memory.
+	if info, serr := ws.Stat(ctx, resolved); serr == nil {
+		if info.Size > int64(acp.MaxReadFileBytes) {
+			return "", acp.ErrFileTooLarge
+		}
+	}
 	_, data, exists, _, err := ws.FileStore().OpenData(resolved)
 	if err != nil {
 		return "", err
@@ -1039,10 +1287,10 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 		diskState  editor.DiskState
 	)
 	if _, data, exists, st, err := ws.FileStore().OpenData(resolved); err == nil && exists {
+		diskExists = true
+		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
 			diskBase = strings.ReplaceAll(string(data), "\r\n", "\n")
-			diskExists = true
-			diskState = st
 		}
 	}
 
@@ -1050,14 +1298,15 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	normalized := strings.ReplaceAll(req.Content, "\r\n", "\n")
 	b.app.recordSelfWrite(resolved, []byte(normalized))
 
-	if _, err := ws.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, diskExists, true); err != nil {
+	savedState, err := ws.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, diskExists, true)
+	if err != nil {
 		return err
 	}
 
 	doneCh := make(chan struct{}, 1)
 	b.app.post(func() {
 		defer func() { doneCh <- struct{}{} }()
-		b.app.onACPFileWritten(resolved, diskBase, diskExists, normalized, b.agentName)
+		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, normalized, b.agentName, savedState)
 	})
 	select {
 	case <-doneCh:
@@ -1076,8 +1325,8 @@ func (b *acpHostBridge) CreateTerminal(ctx context.Context, req acp.TerminalCrea
 		return "", err
 	}
 	// If agent did not ask for permission first and config demands it, enforce local approval.
-	if b.agentCfg.RequiresTerminalPermission() {
-		cmdSummary := strings.TrimSpace(req.Command + " " + strings.Join(req.Args, " "))
+	cmdSummary := strings.TrimSpace(req.Command + " " + strings.Join(req.Args, " "))
+	if b.agentCfg.RequiresTerminalPermission() && !b.consumeApprovedExec(req.Command, cmdSummary) {
 		rawIn, _ := json.Marshal(map[string]any{"command": cmdSummary, "cwd": cwd})
 		permRes, err := b.RequestPermission(ctx, acp.RequestPermissionParams{
 			SessionID: req.SessionID,
@@ -1117,24 +1366,16 @@ func (b *acpHostBridge) CreateTerminal(ctx context.Context, req acp.TerminalCrea
 		limit:     limit,
 		exitDone:  make(chan struct{}),
 	}
-	shellCmd := req.Command
-	shellArgs := append([]string(nil), req.Args...)
-	if len(req.Env) > 0 && !ws.Target().IsRemote {
-		// Wrap env overrides through /usr/bin/env when custom env vars are supplied.
-		envArgs := make([]string, 0, len(req.Env)+1+len(shellArgs))
-		for _, e := range req.Env {
-			if e.Name != "" && !strings.ContainsAny(e.Name, "=\x00") {
-				envArgs = append(envArgs, e.Name+"="+e.Value)
-			}
+	var envList []string
+	for _, e := range req.Env {
+		if e.Name != "" && !strings.ContainsAny(e.Name, "=\x00") && !strings.ContainsRune(e.Value, 0) {
+			envList = append(envList, e.Name+"="+e.Value)
 		}
-		envArgs = append(envArgs, shellCmd)
-		envArgs = append(envArgs, shellArgs...)
-		shellCmd = "env"
-		shellArgs = envArgs
 	}
 	sess, err := ws.StartTerminalWithOptions(ctx, terminal.StartOptions{
-		Shell:  shellCmd,
-		Args:   shellArgs,
+		Shell:  req.Command,
+		Args:   append([]string(nil), req.Args...),
+		Env:    envList,
 		Dir:    cwd,
 		Width:  120,
 		Height: 30,
@@ -1250,6 +1491,12 @@ func (b *acpHostBridge) OnProcessExit(err error, stderrTail string) {
 func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 	st := a.ensureACP()
 	switch u.Kind {
+	case acp.UpdateUserMessageChunk:
+		if u.Content != nil && u.Content.Text != "" {
+			blk := a.ensureStreamingACPBlock(acpBlockUser, u.MessageID)
+			a.appendToACPBlock(blk, u.Content.Text)
+			a.scheduleACPRender()
+		}
 	case acp.UpdateAgentMessageChunk:
 		if u.Content != nil && u.Content.Text != "" {
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, u.MessageID)
@@ -1296,6 +1543,22 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 	case acp.UpdateConfigOptionUpdate:
 		st.configOptions = append([]acp.SessionConfigOption(nil), u.ConfigOptions...)
 		a.invalidate()
+	default:
+		if u.Kind != "" {
+			blk := a.newACPBlock(acpBlockToolCall)
+			blk.Title = "Event: " + u.Kind
+			blk.ToolKind = "other"
+			blk.Status = "completed"
+			blk.Collapsed = true
+			if len(u.Raw) > 0 {
+				raw := string(u.Raw)
+				if len(raw) > 512 {
+					raw = raw[:512] + "…"
+				}
+				a.appendToACPBlock(blk, raw)
+			}
+			a.invalidate()
+		}
 	}
 }
 
@@ -1398,8 +1661,49 @@ func (a *App) ensureStreamingACPBlock(kind acpBlockKind, messageID string) *acpT
 
 func (a *App) appendToACPBlock(blk *acpTranscriptBlock, chunk string) {
 	st := a.ensureACP()
+	// Evict oldest completed blocks if transcript exceeds the 8 MiB memory budget
+	// so live streaming output is never silently dropped.
+	evicted := false
+	for st.transcriptSize+len(chunk) > acpMaxTranscriptBytes && len(st.blocks) > 1 {
+		dropIdx := 0
+		if st.blocks[0] == blk {
+			break
+		}
+		if st.blocks[0].Kind == acpBlockSystem && strings.HasPrefix(st.blocks[0].Text.String(), "Earlier transcript") && len(st.blocks) > 2 {
+			dropIdx = 1
+			if st.blocks[1] == blk {
+				break
+			}
+		}
+		dropped := st.blocks[dropIdx]
+		st.transcriptSize = max(0, st.transcriptSize-dropped.Text.Len())
+		st.blocks = append(st.blocks[:dropIdx], st.blocks[dropIdx+1:]...)
+		evicted = true
+	}
+	if evicted {
+		if len(st.blocks) == 0 || st.blocks[0].Kind != acpBlockSystem || !strings.HasPrefix(st.blocks[0].Text.String(), "Earlier transcript") {
+			notice := &acpTranscriptBlock{
+				ID:          fmt.Sprintf("b-evict-%d", st.blockSeq+1),
+				Kind:        acpBlockSystem,
+				cachedWidth: -1,
+				Rev:         1,
+			}
+			notice.Text.WriteString("Earlier transcript trimmed to stay within 8 MiB memory cap")
+			st.blocks = append([]*acpTranscriptBlock{notice}, st.blocks...)
+		}
+		st.selectedBlock = -1
+	}
 	if st.transcriptSize+len(chunk) > acpMaxTranscriptBytes {
-		return
+		// Single block itself exceeded 8 MiB: retain trailing half of block text.
+		keep := max(0, acpMaxTranscriptBytes/2-len(chunk))
+		cur := blk.Text.String()
+		if keep < len(cur) {
+			tail := cur[len(cur)-keep:]
+			st.transcriptSize = max(0, st.transcriptSize-len(cur)+len(tail))
+			blk.Text.Reset()
+			blk.Text.WriteString("…[earlier output trimmed]\n")
+			blk.Text.WriteString(tail)
+		}
 	}
 	blk.Text.WriteString(chunk)
 	blk.Rev++

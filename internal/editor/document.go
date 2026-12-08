@@ -163,6 +163,35 @@ func (d *Document) SaveText(s string, force bool) error {
 	return nil
 }
 
+// SyncCleanDiskState updates d's saved text and disk metadata after an external
+// synchronized write (such as ACP fs/write_text_file applied onto a clean open
+// buffer) so d stays clean and file polling does not report a spurious conflict
+// while preserving the buffer's Undo history.
+func (d *Document) SyncCleanDiskState(savedText string, state DiskState, exists bool) {
+	if d == nil {
+		return
+	}
+	d.saved = savedText
+	d.diskHash = state.Hash
+	d.diskState = state
+	d.Exists = exists
+	d.saveGeneration++
+	if d.Buffer != nil {
+		d.Buffer.BreakUndoGroup()
+	}
+}
+
+// UpdateDiskState refreshes d's observed on-disk hash/metadata without clearing
+// d.Dirty() when d already carries unsaved user edits.
+func (d *Document) UpdateDiskState(state DiskState, exists bool) {
+	if d == nil {
+		return
+	}
+	d.diskHash = state.Hash
+	d.diskState = state
+	d.Exists = exists
+}
+
 type View struct {
 	ID         uint64
 	Doc        *Document

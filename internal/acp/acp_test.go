@@ -6,16 +6,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/config"
 )
 
 type pipeConn struct {
@@ -117,19 +122,22 @@ func TestPathGuardSecurity(t *testing.T) {
 		t.Fatalf("expected ErrPathOutsideWorkspace for symlink write, got %v", err)
 	}
 
-	// Protected .git internal writes blocked.
+	// Protected .git internal writes blocked (including case-insensitive .GIT).
 	if _, err := guard.ResolveWrite(ctx, root, ".git/hooks/pre-commit"); !errors.Is(err, ErrProtectedPath) {
 		t.Fatalf("expected ErrProtectedPath for .git hook write, got %v", err)
+	}
+	if _, err := guard.ResolveWrite(ctx, root, ".GIT/hooks/pre-commit"); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("expected ErrProtectedPath for .GIT hook write, got %v", err)
 	}
 	if _, err := guard.ResolveWrite(ctx, root, ".git/config"); !errors.Is(err, ErrProtectedPath) {
 		t.Fatalf("expected ErrProtectedPath for .git/config write, got %v", err)
 	}
 
 	// Sensitive read classifier.
-	if !IsSensitiveReadPath(".env.local") || !IsSensitiveReadPath("certs/server.key") {
+	if !IsSensitiveReadPath(".env.local") || !IsSensitiveReadPath("certs/server.key") || !IsSensitiveReadPath("keys/id_rsa_work") {
 		t.Fatalf("expected secret files flagged as sensitive")
 	}
-	if IsSensitiveReadPath(".env.example") || IsSensitiveReadPath("main.go") {
+	if IsSensitiveReadPath(".env.example") || IsSensitiveReadPath("keys/id_rsa.pub") || IsSensitiveReadPath("main.go") {
 		t.Fatalf("expected non-secret files not flagged")
 	}
 
@@ -540,6 +548,29 @@ func TestHelperACPProcess(t *testing.T) {
 		return
 	}
 	_, _ = os.Stderr.WriteString("helper stderr boot\n")
+	if pidFile := os.Getenv("SUNBOOK_TEST_ACP_GRANDCHILD_PID_FILE"); pidFile != "" && runtime.GOOS != "windows" {
+		child := exec.Command("sleep", "30")
+		if err := child.Start(); err == nil {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		}
+	}
+	if os.Getenv("SUNBOOK_TEST_ACP_CRASH") == "1" {
+		rw := &pipeConn{r: os.Stdin, w: os.Stdout}
+		agent := &mockAgentHandler{}
+		conn := jsonrpc2.NewConn(
+			context.Background(),
+			jsonrpc2.NewBufferedStream(rw, NDJSONObjectCodec{}),
+			jsonrpc2.AsyncHandler(agent),
+			jsonrpc2.SetLogger(log.New(io.Discard, "", 0)),
+		)
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			_, _ = os.Stderr.WriteString("fatal crash detail\n")
+			os.Exit(42)
+		}()
+		<-conn.DisconnectNotify()
+		os.Exit(0)
+	}
 	rw := &pipeConn{r: os.Stdin, w: os.Stdout}
 	agent := &mockAgentHandler{}
 	conn := jsonrpc2.NewConn(
@@ -552,19 +583,23 @@ func TestHelperACPProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestStartLocalSubprocessLifecycle(t *testing.T) {
+func TestStartLocalSubprocessLifecycleAndGrandchildCleanup(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client, err := Start(ctx, StartOptions{
 		AgentID: "helper",
 		Command: exe,
 		Args:    []string{"-test.run=^TestHelperACPProcess$"},
-		Env:     map[string]string{"SUNBOOK_TEST_ACP_HELPER": "1"},
-		Root:    t.TempDir(),
+		Env: map[string]string{
+			"SUNBOOK_TEST_ACP_HELPER":              "1",
+			"SUNBOOK_TEST_ACP_GRANDCHILD_PID_FILE": pidFile,
+		},
+		Root: t.TempDir(),
 	}, &recordingHost{})
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -575,10 +610,151 @@ func TestStartLocalSubprocessLifecycle(t *testing.T) {
 	if !strings.Contains(client.RecentStderr(), "helper stderr boot") {
 		t.Fatalf("expected stderr captured, got %q", client.RecentStderr())
 	}
+	// Wait briefly for helper to record grandchild PID.
+	var grandchildPID int
+	if runtime.GOOS != "windows" {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if raw, rerr := os.ReadFile(pidFile); rerr == nil {
+				if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 0 {
+					grandchildPID = p
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if grandchildPID <= 0 {
+			t.Fatal("expected helper subprocess to spawn background grandchild")
+		}
+	}
+
 	client.Close()
 	select {
 	case <-client.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("subprocess did not exit after Close")
+	}
+	if grandchildPID > 0 && procGroupAlive(client.pid) {
+		t.Fatalf("orphan grandchild process %d still alive in pgid %d after Close", grandchildPID, client.pid)
+	}
+}
+
+func TestSubprocessCrashTriggersOnProcessExit(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitCh := make(chan string, 1)
+	host := &recordingHost{}
+	exitHost := &crashObservingHost{recordingHost: host, onExit: func(e error, stderr string) {
+		exitCh <- fmt.Sprintf("%v|%s", e, stderr)
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Start(ctx, StartOptions{
+		AgentID: "crash-helper",
+		Command: exe,
+		Args:    []string{"-test.run=^TestHelperACPProcess$"},
+		Env: map[string]string{
+			"SUNBOOK_TEST_ACP_HELPER": "1",
+			"SUNBOOK_TEST_ACP_CRASH":  "1",
+		},
+		Root: t.TempDir(),
+	}, exitHost)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer client.Close()
+	select {
+	case got := <-exitCh:
+		if !strings.Contains(got, "fatal crash detail") {
+			t.Fatalf("expected stderr tail on crash callback, got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected OnProcessExit to fire on subprocess crash")
+	}
+}
+
+type crashObservingHost struct {
+	*recordingHost
+	onExit func(error, string)
+}
+
+func (h *crashObservingHost) OnProcessExit(err error, stderrTail string) {
+	if h.onExit != nil {
+		h.onExit(err, stderrTail)
+	}
+}
+
+func TestParseSessionUpdateAllVariantsAndPresets(t *testing.T) {
+	rawUpdates := []string{
+		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}`,
+		`{"sessionUpdate":"plan","entries":[{"content":"step 1","status":"in_progress"}]}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read file","kind":"read","status":"pending"}`,
+		`{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review"}]}`,
+		`{"sessionUpdate":"current_mode_update","currentModeId":"plan"}`,
+		`{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","currentValue":"sonnet"}]}`,
+		`{"sessionUpdate":"vendor_future_event","payload":123}`,
+	}
+	for _, raw := range rawUpdates {
+		u, err := ParseSessionUpdate(json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("ParseSessionUpdate(%s) failed: %v", raw, err)
+		}
+		if u.Kind == "" {
+			t.Fatalf("expected non-empty Kind for %s", raw)
+		}
+	}
+	uUnknown, err := ParseSessionUpdate(json.RawMessage(`{"sessionUpdate":"vendor_future_event","x":1}`))
+	if err != nil || uUnknown.Kind != "vendor_future_event" || len(uUnknown.Raw) == 0 {
+		t.Fatalf("expected unknown update preserved cleanly, got %+v err=%v", uUnknown, err)
+	}
+
+	// Presets & ProbeAgents & CapabilitiesFromConfig.
+	agents := config.DefaultAgents()
+	resolved := ResolveAgents(agents)
+	if len(resolved) < 5 {
+		t.Fatalf("expected 5 default presets, got %d", len(resolved))
+	}
+	probed := ProbeAgents(context.Background(), agents, func(_ context.Context, bin string) (string, error) {
+		if bin == "claude-code-acp" {
+			return "/usr/local/bin/claude-code-acp", nil
+		}
+		return "", errors.New("not found")
+	})
+	foundAvail := false
+	for _, d := range probed {
+		if d.ID == "claude" && d.Available && d.ResolvedPath == "/usr/local/bin/claude-code-acp" {
+			foundAvail = true
+		}
+	}
+	if !foundAvail {
+		t.Fatalf("expected ProbeAgents to mark claude available: %+v", probed)
+	}
+	falseVal := false
+	caps := CapabilitiesFromConfig(config.AgentConfig{EnableFS: &falseVal, EnableTerminal: &falseVal})
+	if caps.FS != nil || caps.Terminal {
+		t.Fatalf("expected disabled capabilities omitted, got %+v", caps)
+	}
+}
+
+func TestClientWriteTimeoutWatchdog(t *testing.T) {
+	// Pipe where nobody reads client's writes -> write blocks -> guardWrite fires.
+	rClient, wServer := io.Pipe()
+	rServer, wClient := io.Pipe()
+	defer rClient.Close()
+	defer wServer.Close()
+	defer rServer.Close()
+	defer wClient.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := StartStreamWithStderr(ctx, StartOptions{
+		Command:      "stalled-pipe",
+		InitTimeout:  500 * time.Millisecond,
+		WriteTimeout: 80 * time.Millisecond,
+	}, &pipeConn{r: rClient, w: wClient}, nil, nil, nil, &recordingHost{})
+	if err == nil {
+		t.Fatal("expected stalled pipe StartStreamWithStderr to fail via write watchdog")
 	}
 }

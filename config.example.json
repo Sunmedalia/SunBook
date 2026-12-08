@@ -41,7 +41,9 @@
     "claude": {
       "name": "Claude Code (ACP)",
       "command": "claude-code-acp",
-      "args": []
+      "args": [],
+      "sensitiveFilePolicy": "confirm",
+      "permissionTimeoutSec": 600
     },
     "gemini": {
       "name": "Gemini CLI (ACP)",

@@ -2,20 +2,26 @@
 
 package acp
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+)
 
 func configureProcGroup(_ *exec.Cmd) {}
 
-func signalProcGroupTerm(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+func signalProcGroupTerm(pid int) {
+	if pid <= 0 {
 		return
 	}
-	_ = cmd.Process.Kill()
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
 }
 
-func signalProcGroupKill(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
+func signalProcGroupKill(pid int) {
+	signalProcGroupTerm(pid)
 }
+
+func procGroupAlive(_ int) bool { return false }
+
+func reapLingeringProcGroup(_ int) {}

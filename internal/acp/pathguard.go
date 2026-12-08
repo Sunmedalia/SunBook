@@ -45,7 +45,11 @@ func (g PathGuard) ResolveWrite(ctx context.Context, baseCWD, requested string) 
 // ResolveDir validates a working directory (e.g. terminal/create cwd) within Root.
 func (g PathGuard) ResolveDir(ctx context.Context, requested string) (string, error) {
 	if strings.TrimSpace(requested) == "" {
-		return g.canonical(ctx, g.Root), nil
+		rootCanon, err := g.canonical(ctx, g.Root)
+		if err != nil || rootCanon == "" {
+			return "", ErrPathOutsideWorkspace
+		}
+		return rootCanon, nil
 	}
 	return g.resolve(ctx, g.Root, requested, false)
 }
@@ -59,8 +63,8 @@ func (g PathGuard) resolve(ctx context.Context, baseCWD, requested string, forWr
 		return "", fmt.Errorf("invalid path")
 	}
 
-	rootCanon := g.canonical(ctx, g.Root)
-	if rootCanon == "" {
+	rootCanon, err := g.canonical(ctx, g.Root)
+	if err != nil || rootCanon == "" {
 		return "", ErrPathOutsideWorkspace
 	}
 
@@ -84,8 +88,8 @@ func (g PathGuard) resolve(ctx context.Context, baseCWD, requested string, forWr
 		}
 	}
 
-	targetCanon := g.canonical(ctx, candidate)
-	if !g.isWithin(rootCanon, targetCanon) {
+	targetCanon, err := g.canonical(ctx, candidate)
+	if err != nil || !g.isWithin(rootCanon, targetCanon) {
 		return "", fmt.Errorf("%w: %s", ErrPathOutsideWorkspace, requested)
 	}
 
@@ -108,30 +112,31 @@ func (g PathGuard) evalSymlinks(ctx context.Context, p string) (string, error) {
 	return filepath.EvalSymlinks(p)
 }
 
-func (g PathGuard) canonical(ctx context.Context, p string) string {
+func (g PathGuard) canonical(ctx context.Context, p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
-		return ""
+		return "", ErrPathOutsideWorkspace
 	}
 	if g.IsRemote {
 		p = stdpath.Clean(p)
-		if real, err := g.evalSymlinks(ctx, p); err == nil && real != "" {
-			return stdpath.Clean(real)
+		real, err := g.evalSymlinks(ctx, p)
+		if err == nil && real != "" {
+			return stdpath.Clean(real), nil
 		}
 		cur := p
 		var tail []string
 		for {
 			parent := stdpath.Dir(cur)
 			if parent == cur {
-				return p
+				return "", fmt.Errorf("%w: unable to canonicalize %s (%v)", ErrPathOutsideWorkspace, p, err)
 			}
 			tail = append(tail, stdpath.Base(cur))
 			cur = parent
-			if real, err := g.evalSymlinks(ctx, cur); err == nil && real != "" {
+			if real, aerr := g.evalSymlinks(ctx, cur); aerr == nil && real != "" {
 				for i := len(tail) - 1; i >= 0; i-- {
 					real = stdpath.Join(real, tail[i])
 				}
-				return stdpath.Clean(real)
+				return stdpath.Clean(real), nil
 			}
 		}
 	}
@@ -140,23 +145,24 @@ func (g PathGuard) canonical(ctx context.Context, p string) string {
 		p = abs
 	}
 	p = filepath.Clean(p)
-	if real, err := g.evalSymlinks(ctx, p); err == nil && real != "" {
-		return filepath.Clean(real)
+	real, err := g.evalSymlinks(ctx, p)
+	if err == nil && real != "" {
+		return filepath.Clean(real), nil
 	}
 	cur := p
 	var tail []string
 	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p
+			return "", fmt.Errorf("%w: unable to canonicalize %s (%v)", ErrPathOutsideWorkspace, p, err)
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if real, err := g.evalSymlinks(ctx, cur); err == nil && real != "" {
+		if real, aerr := g.evalSymlinks(ctx, cur); aerr == nil && real != "" {
 			for i := len(tail) - 1; i >= 0; i-- {
 				real = filepath.Join(real, tail[i])
 			}
-			return filepath.Clean(real)
+			return filepath.Clean(real), nil
 		}
 	}
 }
@@ -198,11 +204,11 @@ func (g PathGuard) relative(root, target string) string {
 
 func isProtectedGitInternalPath(slashRel string) bool {
 	slashRel = strings.TrimPrefix(slashRel, "./")
-	if slashRel == ".git" {
+	if strings.EqualFold(slashRel, ".git") {
 		return true
 	}
 	for _, seg := range strings.Split(slashRel, "/") {
-		if seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return true
 		}
 	}
@@ -212,15 +218,20 @@ func isProtectedGitInternalPath(slashRel string) bool {
 // IsSensitiveReadPath flags common secret/credential filenames so the UI host
 // can surface extra awareness or require explicit confirmation before exposing them.
 func IsSensitiveReadPath(slashRel string) bool {
-	base := strings.ToLower(stdpath.Base(slashRel))
-	if base == ".env" || strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample" && base != ".env.template" {
+	base := strings.ToLower(stdpath.Base(strings.ReplaceAll(slashRel, "\\", "/")))
+	if base == ".env" || (strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample" && base != ".env.template") {
 		return true
+	}
+	for _, prefix := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
+		if strings.HasPrefix(base, prefix) && !strings.HasSuffix(base, ".pub") {
+			return true
+		}
 	}
 	switch base {
-	case ".npmrc", ".netrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json":
+	case ".npmrc", ".netrc", ".pypirc", "credentials.json", ".htpasswd":
 		return true
 	}
-	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx"} {
+	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx", ".jks"} {
 		if strings.HasSuffix(base, suffix) {
 			return true
 		}

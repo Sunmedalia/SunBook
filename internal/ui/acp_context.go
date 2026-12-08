@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -46,10 +47,15 @@ func (a *App) activeACPChips() []acpContextChip {
 	}
 	if st.attachDiagnostics {
 		errs, warns := a.diagnosticCounts()
-		if errs+warns > 0 {
+		total := a.totalDiagnosticCount()
+		if total > 0 {
+			lbl := fmt.Sprintf("diag:%dE/%dW", errs, warns)
+			if errs+warns == 0 {
+				lbl = fmt.Sprintf("diag:%d", total)
+			}
 			chips = append(chips, acpContextChip{
 				Kind:  "diagnostics",
-				Label: fmt.Sprintf("diag:%dE/%dW", errs, warns),
+				Label: lbl,
 			})
 		}
 	}
@@ -94,13 +100,19 @@ func (a *App) collectACPContextBlocks(userPrompt string, embeddedContextSupporte
 	var blocks []acp.ContentBlock
 	var labels []string
 
-	// Workspace header context so the agent always knows root & remote host context.
+	// Workspace header context so the agent always knows root, OS, & remote host context.
 	ws := a.workspace()
 	var meta strings.Builder
 	meta.WriteString("Workspace root: ")
 	meta.WriteString(a.root)
 	if t := ws.Target(); t.IsRemote {
-		meta.WriteString(" (Remote SSH: " + t.Authority() + ")")
+		meta.WriteString(" (Remote SSH: " + t.Authority())
+		if t.OS != "" {
+			meta.WriteString(", OS: " + t.OS)
+		}
+		meta.WriteString(")")
+	} else {
+		meta.WriteString(" (OS: " + runtime.GOOS + ")")
 	}
 	blocks = append(blocks, acp.ContentBlock{Type: "text", Text: meta.String()})
 
@@ -109,7 +121,7 @@ func (a *App) collectACPContextBlocks(userPrompt string, embeddedContextSupporte
 		labels = append(labels, chip.Label)
 		switch chip.Kind {
 		case "file":
-			if blk, ok := a.buildFileContextBlock(chip.Path, embeddedContextSupported); ok {
+			if blk, ok := a.buildFileContextBlock(chip.Path, embeddedContextSupported, chip.Pinned); ok {
 				blocks = append(blocks, blk)
 			}
 		case "selection":
@@ -132,7 +144,7 @@ func (a *App) collectACPContextBlocks(userPrompt string, embeddedContextSupporte
 	return blocks, labels
 }
 
-func (a *App) buildFileContextBlock(absPath string, embedded bool) (acp.ContentBlock, bool) {
+func (a *App) buildFileContextBlock(absPath string, embedded, preferLink bool) (acp.ContentBlock, bool) {
 	if absPath == "" {
 		return acp.ContentBlock{}, false
 	}
@@ -174,9 +186,9 @@ func (a *App) buildFileContextBlock(absPath string, embedded bool) (acp.ContentB
 		truncated = true
 	}
 
-	// If file is clean, not truncated, and agent supports fs/read_text_file without embeddedContext,
-	// send a compact resource_link so the agent can fetch on demand.
-	if !embedded && !dirty && !truncated && a.acp != nil && a.acp.agentCfg.FSEnabled() {
+	// For unmodified @mentioned files, prefer a lightweight resource_link when the
+	// agent supports fs/read_text_file to conserve prompt tokens.
+	if preferLink && !dirty && !truncated && a.acp != nil && a.acp.agentCfg.FSEnabled() {
 		return acp.ContentBlock{
 			Type:        "resource_link",
 			URI:         lsp.URI(absPath),
@@ -185,12 +197,17 @@ func (a *App) buildFileContextBlock(absPath string, embedded bool) (acp.ContentB
 		}, true
 	}
 	if embedded {
+		uri := lsp.URI(absPath)
+		textPayload := content
+		if dirty {
+			textPayload = "// [unsaved buffer]\n" + content
+		}
 		return acp.ContentBlock{
 			Type: "resource",
 			Resource: &acp.EmbeddedResource{
-				URI:      lsp.URI(absPath),
+				URI:      uri,
 				MimeType: "text/plain",
-				Text:     content,
+				Text:     textPayload,
 			},
 		}, true
 	}
@@ -232,11 +249,25 @@ func (a *App) buildSelectionContextBlock(v *editor.View) (acp.ContentBlock, bool
 	return acp.ContentBlock{Type: "text", Text: sb.String()}, true
 }
 
+func (a *App) totalDiagnosticCount() int {
+	total := 0
+	for _, batch := range a.diagnostics {
+		total += len(batch.Diagnostics)
+	}
+	return total
+}
+
 func (a *App) buildDiagnosticsContextBlock() (acp.ContentBlock, bool) {
 	type diagEntry struct {
 		path string
 		diag lsp.Diagnostic
 		sev  int
+	}
+	openByURI := make(map[string]*editor.Document, len(a.docs))
+	for _, d := range a.docs {
+		if d != nil && d.Path != "" {
+			openByURI[lsp.URI(d.Path)] = d
+		}
 	}
 	var all []diagEntry
 	for uri, batch := range a.diagnostics {
@@ -245,6 +276,22 @@ func (a *App) buildDiagnosticsContextBlock() (acp.ContentBlock, bool) {
 			continue
 		}
 		rel := a.workspaceRelPath(p)
+		if doc := openByURI[uri]; doc != nil && doc.Buffer != nil {
+			if cached := a.cachedDiagnostics(doc); cached != nil && len(cached.spans) > 0 {
+				for _, cd := range cached.spans {
+					d := cd.diag
+					r, c := doc.Buffer.Position(cd.start)
+					d.Range.Start.Line = r
+					d.Range.Start.Character = c
+					all = append(all, diagEntry{
+						path: rel,
+						diag: d,
+						sev:  normalizeSeverity(d.Severity),
+					})
+				}
+				continue
+			}
+		}
 		for _, d := range batch.Diagnostics {
 			all = append(all, diagEntry{
 				path: rel,
@@ -389,6 +436,9 @@ func (a *App) buildACPMentionItems(trigger byte, query string) []acpMentionItem 
 		if len(items) >= 12 {
 			return items
 		}
+	}
+	if !a.treeIndexReady {
+		a.loadTreeIndex()
 	}
 	for _, p := range a.treeFiles.Paths {
 		if seen[p] {

@@ -225,8 +225,11 @@ func (a *App) drawAgentReview() {
 	if agentLabel == "" {
 		agentLabel = "Agent"
 	}
-	title := fmt.Sprintf(" ✦ Agent Review · %s · %d file(s) · %d hunk(s) (+%d -%d)",
-		agentLabel, sum.PendingFiles, sum.PendingHunks, sum.Added, sum.Removed)
+	title := fmt.Sprintf(" ✦ Agent Review · %s · Base: %s · %d file(s) · %d hunk(s) (+%d -%d)",
+		agentLabel, reviewBaselineLabel(st.BaselineMode), sum.PendingFiles, sum.PendingHunks, sum.Added, sum.Removed)
+	if area.W < 96 && len(st.Session.Files) > 0 {
+		title += fmt.Sprintf("  [[/] File %d/%d]", st.SelectedFile+1, len(st.Session.Files))
+	}
 	if st.Editing {
 		title += " · EDITING (Esc done)"
 	}
@@ -245,8 +248,11 @@ func (a *App) drawAgentReview() {
 	addBtn("Accept Hunk (y)", "review.acceptHunk", "Accept focused hunk", false)
 	addBtn("Reject Hunk (r)", "review.rejectHunk", "Revert focused hunk in buffer", false)
 	addBtn("Edit (i)", "review.editHunk", "Edit hunk in-place inside review", st.Editing)
+	addBtn("Accept File (a)", "review.acceptFile", "Accept all hunks in current file", false)
+	addBtn("Reject File (x)", "review.rejectFile", "Revert all hunks in current file", false)
 	addBtn("Accept All (A)", "review.acceptAll", "Accept all agent changes", false)
 	addBtn("Reject All (X)", "review.rejectAll", "Revert all agent changes", false)
+	addBtn("Base (b)", "review.baseline", "Switch diff baseline (Turn / HEAD / INDEX)", false)
 	addBtn(modeLabel+" (v)", "review.toggleMode", "Toggle Unified / Side-by-Side view", false)
 	addBtn("Close (Esc)", "review.close", "Close Agent Review", false)
 
@@ -310,13 +316,16 @@ func (a *App) drawAgentReview() {
 			if doc := st.Docs[canonicalReviewKey(rf.AbsPath)]; doc != nil && doc.Dirty() {
 				tag += " *"
 			}
-			lbl := fmt.Sprintf(" %s %s%s   +%d -%d · %d hunk(s)", arrow, rf.RelPath, tag, rf.Added, rf.Removed, len(rf.Hunks))
+			if rf.TooLarge {
+				tag += " [LARGE]"
+			}
+			lbl := fmt.Sprintf(" %s %s%s   +%d -%d · %d hunk(s)   [a] Accept File  [x] Reject File  [o] Open", arrow, rf.RelPath, tag, rf.Added, rf.Removed, len(rf.Hunks))
 			a.put(contentX, y, drawW, fitLabel(lbl, drawW), hdrBg.Foreground(a.accent.GetForeground()).Bold(true))
 
 		case reviewRowConflictBanner:
 			warnBg := a.base.Background(mix(a.base.GetBackground(), a.colors.warning, 20)).Foreground(a.colors.warning).Bold(true)
 			a.fill(rect{contentX, y, drawW, 1}, warnBg)
-			msg := " ⚠ Unsaved edits conflict with external Agent change · [l] Load Disk to Review · [m] Keep Mine"
+			msg := " ⚠ Unsaved edits conflict with external Agent change · [l] Load Disk · [m] Keep Mine · [c] Compare"
 			a.put(contentX, y, drawW, fitLabel(msg, drawW), warnBg)
 
 		case reviewRowHunkHeader:
@@ -338,7 +347,7 @@ func (a *App) drawAgentReview() {
 		case reviewRowExpandGap:
 			gapStyle := a.base.Background(a.colors.inset).Foreground(a.colors.muted)
 			a.fill(rect{contentX, y, drawW, 1}, gapStyle)
-			a.put(contentX, y, drawW, fitLabel(fmt.Sprintf("   ··· %d unchanged lines (e to expand context) ···", row.HiddenCnt), drawW), gapStyle)
+			a.put(contentX, y, drawW, fitLabel(fmt.Sprintf("   ··· %d unchanged lines (click or e to expand) ···", row.HiddenCnt), drawW), gapStyle)
 
 		case reviewRowContext, reviewRowDeleted, reviewRowAdded:
 			gutterW := 10
@@ -398,7 +407,7 @@ func (a *App) drawAgentReview() {
 			codeX := contentX + gutterW
 			codeW := max(0, drawW-gutterW)
 			a.drawComparisonLineWithDiffs(codeX, y, codeW, lineText, offset, st.Left, spans, wordDiff, changeColor, rowStyle)
-			if isEditCursorRow && a.focus == "agentReviewEdit" && a.modal == nil && a.acpPendingPermissionCount() == 0 {
+			if isEditCursorRow && a.focus == "agentReviewEdit" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
 				visCol := reviewCursorVisualCol(lineText, editCol, a.docTabSize(st.EditDoc)) - st.Left
 				if visCol >= 0 && visCol < codeW {
 					a.screen.ShowCursor(codeX+visCol, y)
@@ -532,20 +541,30 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 		a.reviewAcceptCurrentHunk()
 	case "r", "backspace":
 		a.reviewRejectCurrentHunk()
+	case "a":
+		a.reviewAcceptCurrentFile()
+	case "x":
+		a.reviewRejectCurrentFile()
 	case "u":
 		a.reviewUndoAccept()
 	case "i":
 		a.enterReviewInlineEdit(-1)
 	case "v":
 		a.reviewToggleViewMode()
+	case "b":
+		a.reviewCycleBaseline()
 	case "o":
 		a.reviewOpenCurrentFile()
 	case "e":
 		if st.SelectedFile >= 0 && st.SelectedFile < len(st.Session.Files) {
 			rf := st.Session.Files[st.SelectedFile]
-			if rf.ContextLines < 12 {
+			totalLines := max(strings.Count(rf.CurrText, "\n")+1, strings.Count(rf.BaseText, "\n")+1)
+			switch {
+			case rf.ContextLines < 12:
 				rf.ContextLines = 12
-			} else {
+			case rf.ContextLines < totalLines:
+				rf.ContextLines = totalLines
+			default:
 				rf.ContextLines = review.DefaultContextLines
 			}
 			rf.Recompute(rf.CurrText, rf.CurrExists)
@@ -561,6 +580,8 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 		a.reviewResolveConflict(true)
 	case "m":
 		a.reviewResolveConflict(false)
+	case "c":
+		a.reviewCompareConflict()
 	case "shift+a":
 		a.reviewAcceptAll()
 	case "shift+x":
@@ -641,6 +662,14 @@ func (a *App) agentReviewMouse(x, y, wheel int, fresh bool) bool {
 					a.focus = "agentReview"
 					rf := st.Session.Files[row.FileIdx]
 					rf.Collapsed = !rf.Collapsed
+					a.rebuildReviewRows()
+				case reviewRowExpandGap:
+					a.exitReviewInlineEdit()
+					a.focus = "agentReview"
+					rf := st.Session.Files[row.FileIdx]
+					totalLines := max(strings.Count(rf.CurrText, "\n")+1, strings.Count(rf.BaseText, "\n")+1)
+					rf.ContextLines = min(totalLines, max(rf.ContextLines+20, row.HiddenCnt+rf.ContextLines))
+					rf.Recompute(rf.CurrText, rf.CurrExists)
 					a.rebuildReviewRows()
 				case reviewRowAdded, reviewRowContext:
 					a.enterReviewInlineEdit(rowIdx)

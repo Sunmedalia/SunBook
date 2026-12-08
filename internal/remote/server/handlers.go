@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -881,6 +882,15 @@ func (c *clientSession) closeLSP(id uint64, streamID uint32) {
 	c.mu.Unlock()
 }
 
+func isUnsafeRemoteEnvKey(k string) bool {
+	u := strings.ToUpper(strings.TrimSpace(k))
+	switch u {
+	case "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "BASH_ENV", "ENV", "ZDOTDIR", "IFS", "PROMPT_COMMAND":
+		return true
+	}
+	return strings.HasPrefix(u, "DYLD_") || strings.HasPrefix(u, "LD_")
+}
+
 func (c *clientSession) openACP(p protocol.ACPOpenParams) (protocol.ACPOpenResult, error) {
 	if p.StreamID == 0 || strings.TrimSpace(p.Command) == "" {
 		return protocol.ACPOpenResult{}, errors.New("invalid acp.open parameters")
@@ -888,9 +898,25 @@ func (c *clientSession) openACP(p protocol.ACPOpenParams) (protocol.ACPOpenResul
 	if strings.ContainsRune(p.Command, 0) || !utf8.ValidString(p.Command) {
 		return protocol.ACPOpenResult{}, errors.New("invalid acp command")
 	}
+	if strings.HasPrefix(p.Command, "./") || strings.HasPrefix(p.Command, "../") || strings.Contains(p.Command, "/../") {
+		return protocol.ACPOpenResult{}, errors.New("relative traversal acp command is not allowed")
+	}
+	var rootDir string
+	if p.Root != "" {
+		if strings.ContainsRune(p.Root, 0) || !utf8.ValidString(p.Root) || !filepath.IsAbs(p.Root) {
+			return protocol.ACPOpenResult{}, errors.New("invalid acp root path")
+		}
+		rootDir = filepath.Clean(p.Root)
+		if info, err := os.Stat(rootDir); err != nil || !info.IsDir() {
+			return protocol.ACPOpenResult{}, fmt.Errorf("invalid acp root directory: %s", rootDir)
+		}
+	}
 	for k, v := range p.Env {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
 			return protocol.ACPOpenResult{}, fmt.Errorf("invalid acp env variable %q", k)
+		}
+		if isUnsafeRemoteEnvKey(k) {
+			return protocol.ACPOpenResult{}, fmt.Errorf("disallowed acp env variable %q", k)
 		}
 	}
 
@@ -942,8 +968,8 @@ func (c *clientSession) openACP(p protocol.ACPOpenParams) (protocol.ACPOpenResul
 		return protocol.ACPOpenResult{}, context.Canceled
 	}
 	cmd := exec.CommandContext(actx, p.Command, p.Args...)
-	if p.Root != "" {
-		cmd.Dir = p.Root
+	if rootDir != "" {
+		cmd.Dir = rootDir
 	}
 	if len(p.Env) > 0 {
 		env := append([]string(nil), os.Environ()...)
@@ -1144,6 +1170,13 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
 	if !hasPiOSC52 {
 		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
+	}
+	for _, kv := range p.Env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) || isUnsafeRemoteEnvKey(k) {
+			continue
+		}
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
 	if err != nil {

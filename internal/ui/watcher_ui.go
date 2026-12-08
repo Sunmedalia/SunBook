@@ -163,6 +163,9 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		a.pollFiles(false)
 		a.scheduleWatchGitRefresh()
 		a.scheduleWatchTreeRefresh()
+		if name, src, active := a.detectActiveExternalAgent(); active {
+			a.syncGitAgentChangesAsync(src, name, false)
+		}
 		return
 	}
 	if len(batch.Events) == 0 {

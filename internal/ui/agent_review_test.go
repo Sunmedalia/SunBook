@@ -165,3 +165,135 @@ func TestAgentReviewDirtyConflictAndSelfWriteFilter(t *testing.T) {
 	}
 	_ = review.SourceACP
 }
+
+func TestAgentReviewOpenDocACPWriteOptionAAndDirtyReject(t *testing.T) {
+	root := t.TempDir()
+	fClean := filepath.Join(root, "clean_open.go")
+	orig := "package demo\nfunc val() int { return 1 }\n"
+	mod := "package demo\nfunc val() int { return 2 }\n"
+	if err := os.WriteFile(fClean, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	if err := app.open(fClean); err != nil {
+		t.Fatal(err)
+	}
+	openDoc := app.view().Doc
+	if openDoc.Dirty() {
+		t.Fatal("expected freshly opened doc to be clean")
+	}
+
+	// Simulate ACP fs/write_text_file writing mod to disk then posting onACPFileWritten.
+	if err := os.WriteFile(fClean, []byte(mod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(fClean, orig, true, mod, "Claude")
+	if openDoc.Dirty() {
+		t.Fatal("expected clean open document to remain Clean after ACP write sync")
+	}
+
+	// Option A: Rejecting hunk on a Clean open doc immediately auto-saves back to disk.
+	app.openAgentReview()
+	app.reviewRejectCurrentHunk()
+	diskRaw, err := os.ReadFile(fClean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(diskRaw) != orig {
+		t.Fatalf("expected Option A auto-save to revert clean open file on disk, got %q", string(diskRaw))
+	}
+	if !openDoc.Buffer.CanUndo() {
+		t.Fatal("expected undo stack preserved on clean open doc after Reject")
+	}
+
+	// Option A negative case: Rejecting hunk on a Dirty doc keeps it Dirty (no silent disk overwrite).
+	fDirty := filepath.Join(root, "dirty_open.go")
+	if err := os.WriteFile(fDirty, []byte(mod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.open(fDirty); err != nil {
+		t.Fatal(err)
+	}
+	dirtyDoc := app.view().Doc
+	dirtyDoc.Buffer.Apply([]text.Edit{{Start: dirtyDoc.Buffer.Len(), End: dirtyDoc.Buffer.Len(), Text: "// user dirty\n"}}, nil, nil)
+	app.onACPFileWritten(fDirty, orig, true, dirtyDoc.Buffer.String(), "Claude")
+	app.openAgentReview()
+	app.reviewRejectCurrentHunk()
+	if !dirtyDoc.Dirty() {
+		t.Fatal("expected Reject on dirty open doc to leave buffer dirty for explicit Ctrl+S")
+	}
+}
+
+func TestAgentReviewNavFileActionsLastHunkUndoOpenAndReadOnly(t *testing.T) {
+	root := t.TempDir()
+	f1 := filepath.Join(root, "one.go")
+	f2 := filepath.Join(root, "two.go")
+	if err := os.WriteFile(f1, []byte("package demo\nvar a = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("package demo\nvar b = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(f1, "package demo\nvar a = 1\n", true, "package demo\nvar a = 2\n", "Claude")
+	app.onACPFileWritten(f2, "package demo\nvar b = 1\n", true, "package demo\nvar b = 2\n", "Claude")
+
+	// Read-Only blocks review.open & setReadOnly resets review.
+	app.setReadOnly(true)
+	app.execute("review.open")
+	if app.reviewingAgent() {
+		t.Fatal("review must not open in Read-Only mode")
+	}
+	app.setReadOnly(false)
+	app.onACPFileWritten(f1, "package demo\nvar a = 1\n", true, "package demo\nvar a = 2\n", "Claude")
+	app.onACPFileWritten(f2, "package demo\nvar b = 1\n", true, "package demo\nvar b = 2\n", "Claude")
+
+	app.openAgentReview()
+	app.draw()
+
+	// Keyboard navigation: ] / [ / n / p / b.
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "]", 0), "]")
+	if app.agentReview.SelectedFile != 1 {
+		t.Fatalf("expected ] to advance to file 1, got %d", app.agentReview.SelectedFile)
+	}
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "[", 0), "[")
+	if app.agentReview.SelectedFile != 0 {
+		t.Fatalf("expected [ to move back to file 0, got %d", app.agentReview.SelectedFile)
+	}
+
+	// Accept entire file 0 via 'a' (its only hunk -> pruned from Session), then undo via 'u'!
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "a", 0), "a")
+	if got := len(app.agentReview.Session.Files); got != 1 {
+		t.Fatalf("expected 1 file left after accepting file 0, got %d", got)
+	}
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "u", 0), "u")
+	if got := len(app.agentReview.Session.Files); got != 2 {
+		t.Fatalf("expected session-level u undo to restore pruned file 0, got %d files", got)
+	}
+
+	// In-place edit: type + auto-pair + Ctrl+Z undo + press 'o' to verify Single Source of Truth!
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "i", 0), "i")
+	app.agentReviewEditKey(tcell.NewEventKey(tcell.KeyRune, "X", 0), "X")
+	app.agentReviewEditKey(tcell.NewEventKey(tcell.KeyCtrlZ, "", tcell.ModCtrl), "ctrl+z")
+	app.agentReviewEditKey(tcell.NewEventKey(tcell.KeyRune, "Y", 0), "Y")
+	app.agentReviewEditKey(tcell.NewEventKey(tcell.KeyEsc, "", 0), "escape")
+
+	// Open in normal editor tab ('o'): MUST preserve unsaved in-place edit 'Y'!
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "o", 0), "o")
+	if app.reviewingAgent() {
+		t.Fatal("expected review closed after opening file")
+	}
+	if !strings.Contains(app.view().Doc.Buffer.String(), "Y") {
+		t.Fatalf("expected 'o' to promote managed review document preserving unsaved edit, got %q", app.view().Doc.Buffer.String())
+	}
+
+	// Conflict [c] Compare side-by-side check.
+	app.onExternalDirtyDocConflict(app.view().Doc)
+	app.openAgentReview()
+	app.agentReviewKey(tcell.NewEventKey(tcell.KeyRune, "c", 0), "c")
+	if !app.comparing() || app.comparison.Pair.OldLabel != "YOUR UNSAVED BUFFER" {
+		t.Fatalf("expected [c] Compare to open side-by-side comparison")
+	}
+}

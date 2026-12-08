@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
@@ -90,14 +91,23 @@ type StartOptions struct {
 type stdioTransport struct {
 	io.ReadCloser
 	writer io.WriteCloser
+	inOnce sync.Once
 	once   sync.Once
 }
 
 func (t *stdioTransport) Write(p []byte) (int, error) { return t.writer.Write(p) }
 
+func (t *stdioTransport) CloseInput() error {
+	var err error
+	t.inOnce.Do(func() {
+		err = t.writer.Close()
+	})
+	return err
+}
+
 func (t *stdioTransport) Close() error {
 	t.once.Do(func() {
-		_ = t.writer.Close()
+		_ = t.CloseInput()
 		_ = t.ReadCloser.Close()
 	})
 	return nil
@@ -110,6 +120,7 @@ type Client struct {
 	conn         *jsonrpc2.Conn
 	rw           io.ReadWriteCloser
 	cmd          *exec.Cmd
+	pid          int
 	stderr       *TailBuffer
 	closeExtra   func()
 	ctx          context.Context
@@ -120,7 +131,9 @@ type Client struct {
 	mu              sync.RWMutex
 	initResult      InitializeResult
 	activeSessionID string
+	turnActive      bool
 
+	closing   atomic.Bool
 	closeOnce sync.Once
 	failOnce  sync.Once
 }
@@ -132,7 +145,9 @@ func Start(parent context.Context, opts StartOptions, handler HostHandler) (*Cli
 		return nil, errors.New("acp agent command is required")
 	}
 	ctx, cancel := context.WithCancel(parent)
-	cmd := exec.CommandContext(ctx, opts.Command, opts.Args...)
+	// Do NOT use exec.CommandContext so Close() can perform graceful EOF ->
+	// SIGTERM(-pgid) -> SIGKILL(-pgid) teardown instead of an immediate leader-only SIGKILL.
+	cmd := exec.Command(opts.Command, opts.Args...)
 	if opts.Root != "" {
 		cmd.Dir = opts.Root
 	}
@@ -164,17 +179,18 @@ func Start(parent context.Context, opts StartOptions, handler HostHandler) (*Cli
 		return nil, fmt.Errorf("start acp agent %s: %w", opts.Command, err)
 	}
 	tr := &stdioTransport{ReadCloser: out, writer: in}
-	return startClient(ctx, cancel, opts, cmd, stderr, tr, cmd.Wait, nil, handler)
+	return startClient(parent, ctx, cancel, opts, cmd, stderr, tr, cmd.Wait, nil, handler)
 }
 
 // StartStreamWithStderr attaches an ACP client over an already-connected bidirectional
 // stream (such as a Remote-SSH mux stream or in-memory test pipe) and runs initialize.
 func StartStreamWithStderr(parent context.Context, opts StartOptions, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), handler HostHandler) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	return startClient(ctx, cancel, opts, nil, stderr, rw, wait, closeExtra, handler)
+	return startClient(parent, ctx, cancel, opts, nil, stderr, rw, wait, closeExtra, handler)
 }
 
 func startClient(
+	parent context.Context,
 	ctx context.Context,
 	cancel context.CancelFunc,
 	opts StartOptions,
@@ -194,11 +210,16 @@ func startClient(
 	if opts.InitTimeout <= 0 {
 		opts.InitTimeout = 20 * time.Second
 	}
+	var pid int
+	if cmd != nil && cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
 	c := &Client{
 		opts:         opts,
 		handler:      handler,
 		rw:           rw,
 		cmd:          cmd,
+		pid:          pid,
 		stderr:       stderr,
 		closeExtra:   closeExtra,
 		ctx:          ctx,
@@ -212,14 +233,60 @@ func startClient(
 	// strict wire ordering while inbound requests run concurrently without blocking.
 	c.conn = jsonrpc2.NewConn(ctx, stream, clientRPCHandler{c: c}, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 
+	stopParentWatch := context.AfterFunc(parent, func() {
+		go c.Close()
+	})
+
+	var waitCh chan error
+	if wait != nil {
+		waitCh = make(chan error, 1)
+		go func() {
+			waitCh <- wait()
+		}()
+	}
+
 	go func() {
 		var err error
-		if wait != nil {
-			err = wait()
+		if waitCh != nil {
+			select {
+			case err = <-waitCh:
+			case <-c.conn.DisconnectNotify():
+				if c.closing.Load() {
+					// Close() owns the graceful EOF -> SIGTERM -> SIGKILL sequence.
+					err = <-waitCh
+				} else {
+					// Protocol/codec disconnect (e.g. oversized frame or write watchdog)
+					// while subprocess is still running: tear down the process group.
+					c.closeTransport()
+					if pid > 0 {
+						signalProcGroupTerm(pid)
+						select {
+						case err = <-waitCh:
+						case <-time.After(300 * time.Millisecond):
+							signalProcGroupKill(pid)
+							select {
+							case err = <-waitCh:
+							case <-time.After(200 * time.Millisecond):
+								err = errors.New("acp connection closed")
+							}
+						}
+					} else {
+						select {
+						case err = <-waitCh:
+						case <-time.After(200 * time.Millisecond):
+							err = errors.New("acp connection closed")
+						}
+					}
+					if err == nil {
+						err = errors.New("acp connection closed")
+					}
+				}
+			}
 		} else {
 			<-c.conn.DisconnectNotify()
 		}
-		unexpected := ctx.Err() == nil
+		stopParentWatch()
+		unexpected := !c.closing.Load() && parent.Err() == nil
 		cancel()
 		c.closeTransport()
 		close(c.done)
@@ -431,11 +498,15 @@ func (c *Client) handleInbound(ctx context.Context, conn *jsonrpc2.Conn, req *js
 		}
 	}
 
+	wctx, wcancel := context.WithTimeout(c.ctx, c.writeTimeout)
+	defer wcancel()
+	stop := c.guardWrite(wctx)
+	defer stop()
 	if rpcErr != nil {
-		_ = conn.ReplyWithError(ctx, req.ID, rpcErr)
+		_ = conn.ReplyWithError(wctx, req.ID, rpcErr)
 		return
 	}
-	_ = conn.Reply(ctx, req.ID, result)
+	_ = conn.Reply(wctx, req.ID, result)
 }
 
 func unmarshalReqParams(req *jsonrpc2.Request, dst any) error {
@@ -529,6 +600,15 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 	if blocks == nil {
 		blocks = []ContentBlock{}
 	}
+	c.mu.Lock()
+	c.activeSessionID = sessionID
+	c.turnActive = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.turnActive = false
+		c.mu.Unlock()
+	}()
 	var res SessionPromptResult
 	if err := c.callLong(ctx, MethodSessionPrompt, SessionPromptParams{
 		SessionID: sessionID,
@@ -585,7 +665,10 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 // callLong guards only the outbound write against pipe stalls while allowing
 // long-running prompt turns to proceed indefinitely until ctx is canceled.
 func (c *Client) callLong(ctx context.Context, method string, params, out any) error {
-	wctx, cancel := context.WithTimeout(c.ctx, c.writeTimeout)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wctx, cancel := context.WithTimeout(ctx, c.writeTimeout)
 	defer cancel()
 	stop := c.guardWrite(wctx)
 	waiter, err := c.conn.DispatchCall(wctx, method, params)
@@ -626,10 +709,12 @@ func (c *Client) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		c.closing.Store(true)
 		c.mu.RLock()
 		sid := c.activeSessionID
+		turnActive := c.turnActive
 		c.mu.RUnlock()
-		if sid != "" && c.conn != nil && c.ctx.Err() == nil {
+		if turnActive && sid != "" && c.conn != nil && c.ctx.Err() == nil {
 			cancelCtx, done := context.WithTimeout(context.Background(), 150*time.Millisecond)
 			stop := context.AfterFunc(cancelCtx, func() { c.closeTransport() })
 			_ = c.conn.Notify(cancelCtx, MethodSessionCancel, SessionCancelParams{SessionID: sid})
@@ -637,25 +722,36 @@ func (c *Client) Close() {
 			done()
 		}
 		c.cancel()
-		c.closeTransport()
-		if c.closeExtra != nil {
-			c.closeExtra()
-		}
-		if c.cmd != nil && c.cmd.Process != nil {
+		if c.cmd != nil && c.pid > 0 {
+			// Signal EOF on stdin first so well-behaved agents can exit gracefully.
+			if st, ok := c.rw.(*stdioTransport); ok {
+				_ = st.CloseInput()
+			} else {
+				c.closeTransport()
+			}
 			select {
 			case <-c.done:
 			case <-time.After(300 * time.Millisecond):
-				signalProcGroupTerm(c.cmd)
+				signalProcGroupTerm(c.pid)
 				select {
 				case <-c.done:
 				case <-time.After(300 * time.Millisecond):
-					signalProcGroupKill(c.cmd)
+					signalProcGroupKill(c.pid)
 					select {
 					case <-c.done:
 					case <-time.After(200 * time.Millisecond):
 					}
 				}
 			}
+			// Ensure no background grandchildren remain alive in the process group
+			// even if the leader exited promptly on EOF or SIGTERM.
+			reapLingeringProcGroup(c.pid)
+			c.closeTransport()
+		} else {
+			c.closeTransport()
+		}
+		if c.closeExtra != nil {
+			c.closeExtra()
 		}
 	})
 }

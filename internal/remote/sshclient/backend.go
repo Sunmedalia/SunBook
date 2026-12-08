@@ -1156,6 +1156,7 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 		StreamID: st.ID(),
 		Shell:    opts.Shell,
 		Args:     opts.Args,
+		Env:      opts.Env,
 		Dir:      opts.Dir,
 		Width:    w,
 		Height:   h,

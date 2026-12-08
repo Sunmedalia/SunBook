@@ -135,8 +135,12 @@ func (a *App) key(e *tcell.EventKey) {
 			return
 		}
 	}
-	if a.focus == "gitMessage" && name == "ctrl+j" {
-		a.gitInputKey(e, name)
+	if (a.focus == "gitMessage" || a.focus == "acpInput") && name == "ctrl+j" {
+		if a.focus == "acpInput" {
+			a.acpInputKey(e, name)
+		} else {
+			a.gitInputKey(e, name)
+		}
 		return
 	}
 	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" || id == "acp.toggle" {
@@ -171,12 +175,25 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitLogKey(e, name)
 		return
 	}
-	if a.focus == "acpInput" {
-		a.acpInputKey(e, name)
-		return
-	}
-	if a.focus == "acp" {
-		a.acpTranscriptKey(name)
+	if a.focus == "acpInput" || a.focus == "acp" {
+		if a.prefix != "" {
+			id := a.bindings[a.prefix+" "+name]
+			a.prefix = ""
+			if id != "" {
+				a.execute(id)
+				return
+			}
+		}
+		if name == "ctrl+k" {
+			a.prefix = name
+			a.notify(name + " …")
+			return
+		}
+		if a.focus == "acpInput" {
+			a.acpInputKey(e, name)
+		} else {
+			a.acpTranscriptKey(name)
+		}
 		return
 	}
 	if a.focus == "markdown" {

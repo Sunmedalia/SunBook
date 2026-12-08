@@ -465,6 +465,11 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", pingResp.Root, pingResp.Terminals),
 				}
 			}
+			if pingResp.ActiveAgents > 0 || pingResp.PendingPermissions > 0 {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", pingResp.Root, pingResp.ActiveAgents, pingResp.PendingPermissions),
+				}
+			}
 		}
 	}
 	remaining := time.Until(deadline)
@@ -700,6 +705,11 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 	if info.Terminals > 0 {
 		return &ShutdownRefusedError{
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", info.Root, info.Terminals),
+		}
+	}
+	if info.ActiveAgents > 0 || info.PendingPermissions > 0 {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", info.Root, info.ActiveAgents, info.PendingPermissions),
 		}
 	}
 	return stopDaemonWithOptions(info, false, true, timeout)

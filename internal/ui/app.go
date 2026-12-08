@@ -822,7 +822,7 @@ func (a *App) Close() {
 		a.appUpdateCancel()
 	}
 	a.cancelLSPNavigation()
-	a.stopACPSession(true)
+	a.stopACPSessionSync(true)
 	a.closeTerminals()
 	for _, c := range a.clients {
 		c.Close()
