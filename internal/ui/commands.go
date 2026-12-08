@@ -1153,12 +1153,8 @@ func (a *App) renameFile() {
 				a.showError(e)
 				return
 			}
-			if c := a.opened[d]; c != nil {
-				c.CloseDocument(old)
-				delete(a.opened, d)
-			}
-			delete(a.diagnostics, lsp.URI(old))
-			delete(a.diagnosticCache, d)
+			a.closeDocLSPBindings(d, old)
+			a.clearDocDiagnostics(d, lsp.URI(old))
 			a.clearInlayHints(d)
 			d.Path = path
 			delete(a.highlightPending, d)

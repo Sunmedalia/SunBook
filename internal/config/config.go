@@ -58,12 +58,62 @@ func ResolveActivityIcons(mode string, caps terminal.IconCapabilities) string {
 }
 
 type Server struct {
-	Command               string         `json:"command"`
-	Args                  []string       `json:"args"`
-	Settings              map[string]any `json:"settings,omitempty"`
-	InitializationOptions map[string]any `json:"initializationOptions,omitempty"`
-	InitTimeoutSec        int            `json:"initTimeoutSec,omitempty"`
-	CacheKey              string         `json:"cacheKey,omitempty"`
+	Command               string            `json:"command"`
+	Args                  []string          `json:"args"`
+	Settings              map[string]any    `json:"settings,omitempty"`
+	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
+	InitTimeoutSec        int               `json:"initTimeoutSec,omitempty"`
+	CacheKey              string            `json:"cacheKey,omitempty"`
+	Extensions            []string          `json:"extensions,omitempty"`
+	FileNames             []string          `json:"fileNames,omitempty"`
+	LanguageID            string            `json:"languageId,omitempty"`
+	LanguageIDs           map[string]string `json:"languageIds,omitempty"`
+	CommentPrefix         string            `json:"commentPrefix,omitempty"`
+	Priority              int               `json:"priority,omitempty"`
+	Exclusive             bool              `json:"exclusive,omitempty"`
+	DisabledCapabilities  []string          `json:"disabledCapabilities,omitempty"`
+}
+
+// HasPathMatchers reports whether the server declares explicit extensions or
+// filenames for matching files independently of built-in language keys.
+func (s Server) HasPathMatchers() bool {
+	return len(s.Extensions) > 0 || len(s.FileNames) > 0
+}
+
+// MatchesPath returns the configured LSP languageId when path matches this
+// server's explicit fileNames or extensions.
+func (s Server) MatchesPath(path string) (string, bool) {
+	if path == "" || !s.HasPathMatchers() {
+		return "", false
+	}
+	base := filepath.Base(path)
+	lowerBase := strings.ToLower(base)
+	for _, fn := range s.FileNames {
+		if fn == "" {
+			continue
+		}
+		if base == fn || lowerBase == strings.ToLower(fn) {
+			if id := s.LanguageIDs[fn]; id != "" {
+				return id, true
+			}
+			return s.LanguageID, s.LanguageID != ""
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != "" {
+		for _, allowed := range s.Extensions {
+			if strings.ToLower(allowed) == ext {
+				if id := s.LanguageIDs[allowed]; id != "" {
+					return id, true
+				}
+				if id := s.LanguageIDs[ext]; id != "" {
+					return id, true
+				}
+				return s.LanguageID, s.LanguageID != ""
+			}
+		}
+	}
+	return "", false
 }
 
 // ExpandServerTemplates expands ${workspaceRoot} and ${cacheDir} placeholders

@@ -283,8 +283,13 @@ func (a *App) startLanguage(d *editor.Document) {
 	if d == nil || d.Path == "" {
 		return
 	}
-	rl, ok := a.resolveLanguage(d.Path)
-	if !ok {
+	for _, rl := range a.resolveLanguages(d.Path) {
+		a.startLanguageServerForDoc(d, rl)
+	}
+}
+
+func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage) {
+	if a.readOnly || d == nil || d.Path == "" {
 		return
 	}
 	key, lang := rl.ServerKey, rl.LanguageID
@@ -294,9 +299,9 @@ func (a *App) startLanguage(d *editor.Document) {
 		return
 	}
 	if c := a.clients[key]; c != nil {
-		if a.opened[d] != c {
+		if existing := a.docBindingForKey(d, key); existing == nil || existing.Client != c {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
-			a.opened[d] = c
+			a.bindDocLSP(d, rl, c)
 			a.scheduleInlayHints(d, -1, -1, true, true)
 		}
 		return
@@ -366,7 +371,7 @@ func (a *App) startLanguage(d *editor.Document) {
 				}
 				for _, d := range a.docs {
 					if lsp.URI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
-						a.diagnostics[diag.URI] = diag
+						a.setServerDiagnostics(d, key, diag)
 						a.reconcileProblemsCopySelection()
 						a.cachedDiagnostics(d)
 						break
@@ -433,12 +438,14 @@ func (a *App) startLanguage(d *editor.Document) {
 							a.clientStderrs[key] = stderrTail
 						}
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
-						for doc, c := range a.opened {
-							if c == client {
-								delete(a.opened, doc)
-								delete(a.diagnostics, lsp.URI(doc.Path))
-								delete(a.diagnosticCache, doc)
-								a.clearInlayHints(doc)
+						for _, doc := range a.unbindLSPClientFromAllDocs(client) {
+							a.clearServerDiagnosticsForDoc(doc, key)
+							a.clearInlayHints(doc)
+							if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
+								a.scheduleInlayHints(doc, -1, -1, true, true)
+							}
+							if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
+								a.dismissCompletion()
 							}
 						}
 						a.notify(a.serverErrors[key])
@@ -448,8 +455,14 @@ func (a *App) startLanguage(d *editor.Document) {
 			}()
 			delete(a.serverErrors, key)
 			for _, doc := range a.docs {
-				if docRL, ok := a.resolveLanguage(doc.Path); ok && docRL.ServerKey == key {
-					a.startLanguage(doc)
+				if doc == nil || doc.Path == "" {
+					continue
+				}
+				for _, docRL := range a.resolveLanguages(doc.Path) {
+					if docRL.ServerKey == key {
+						a.startLanguageServerForDoc(doc, docRL)
+						break
+					}
 				}
 			}
 		})

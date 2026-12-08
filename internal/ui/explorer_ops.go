@@ -60,12 +60,9 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 			continue
 		}
 		prev := d.Path
-		if c := a.opened[d]; c != nil {
-			c.CloseDocument(prev)
-			delete(a.opened, d)
-		}
-		delete(a.diagnostics, lsp.URI(prev))
-		delete(a.diagnosticCache, d)
+		a.closeDocLSPBindings(d, prev)
+		a.clearDocDiagnostics(d, lsp.URI(prev))
+		a.clearInlayHints(d)
 		delete(a.fileStates, d)
 		delete(a.highlightPending, d)
 		a.onGitDocumentClosed(d)

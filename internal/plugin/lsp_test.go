@@ -303,3 +303,93 @@ func TestSplitArgsAndBooleanSettingsAndLSPResolve(t *testing.T) {
 		t.Fatalf("unexpected bound initOptions: %#v", res2.InitializationOptions)
 	}
 }
+
+func TestMultiLSPManifestSharedExtensionsAndMetadata(t *testing.T) {
+	root := t.TempDir()
+	// Two servers in the same plugin may share .py for parallel Multi-LSP collaboration.
+	dir := writeDeclarativePlugin(t, root, "lsp-py-suite", `{
+		"id": "lsp-py-suite",
+		"name": "Python Suite",
+		"version": "1.0.0",
+		"apiVersion": 1,
+		"runtime": "declarative",
+		"permissions": ["lsp.server"],
+		"languageServers": [
+			{
+				"id": "pyright",
+				"command": "pyright-langserver",
+				"args": ["--stdio"],
+				"extensions": [".py"],
+				"languageId": "python",
+				"priority": 20
+			},
+			{
+				"id": "ruff",
+				"command": "ruff",
+				"args": ["server"],
+				"extensions": [".py"],
+				"languageId": "python",
+				"priority": 10,
+				"exclusive": true,
+				"disabledCapabilities": ["hoverProvider", "documentFormattingProvider"]
+			}
+		]
+	}`)
+	entry, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatalf("expected collaborating servers sharing .py to be valid, got: %v", err)
+	}
+	res0, err := entry.Manifest.LanguageServers[0].Resolve(entry.Directory, nil, entry.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := entry.Manifest.LanguageServers[1].Resolve(entry.Directory, nil, entry.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res0.Priority != 20 || res0.Exclusive || len(res0.DisabledCapabilities) != 0 {
+		t.Fatalf("unexpected res0 metadata: %+v", res0)
+	}
+	if res1.Priority != 10 || !res1.Exclusive || !reflect.DeepEqual(res1.DisabledCapabilities, []string{"hoverProvider", "documentFormattingProvider"}) {
+		t.Fatalf("unexpected res1 metadata: %+v", res1)
+	}
+
+	// Duplicate extension within the SAME server must still be rejected.
+	dupDir := writeDeclarativePlugin(t, root, "lsp-dup-self", `{
+		"id": "lsp-dup-self",
+		"name": "Dup Self",
+		"version": "1.0.0",
+		"apiVersion": 1,
+		"runtime": "declarative",
+		"permissions": ["lsp.server"],
+		"languageServers": [{
+			"id": "a",
+			"command": "a-lsp",
+			"extensions": [".py", ".py"],
+			"languageId": "python"
+		}]
+	}`)
+	if _, err := ReadManifest(dupDir); err == nil || !strings.Contains(err.Error(), "duplicate extension") {
+		t.Fatalf("expected duplicate extension within same server to fail, got: %v", err)
+	}
+
+	// Invalid disabledCapabilities entry must be rejected.
+	badCapDir := writeDeclarativePlugin(t, root, "lsp-bad-cap", `{
+		"id": "lsp-bad-cap",
+		"name": "Bad Cap",
+		"version": "1.0.0",
+		"apiVersion": 1,
+		"runtime": "declarative",
+		"permissions": ["lsp.server"],
+		"languageServers": [{
+			"id": "a",
+			"command": "a-lsp",
+			"extensions": [".py"],
+			"languageId": "python",
+			"disabledCapabilities": [""]
+		}]
+	}`)
+	if _, err := ReadManifest(badCapDir); err == nil || !strings.Contains(err.Error(), "disabledCapabilities") {
+		t.Fatalf("expected invalid disabledCapabilities to fail, got: %v", err)
+	}
+}

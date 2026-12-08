@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"sort"
+
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
@@ -20,17 +22,30 @@ type diagnosticRow struct {
 	markerSeverity int
 }
 type diagnosticCache struct {
-	buffer   *text.Buffer
-	version  int
-	source   []lsp.Diagnostic
-	anchored bool
-	spans    []diagnosticSpan
-	rows     map[int]diagnosticRow
+	buffer     *text.Buffer
+	version    int
+	source     []lsp.Diagnostic
+	anchored   bool
+	serverRevs map[string]uint64
+	spans      []diagnosticSpan
+	rows       map[int]diagnosticRow
 }
 
 type diagMarkPayload struct {
 	diag     lsp.Diagnostic
 	severity int
+}
+
+func sameServerRevs(a, b map[string]uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeSeverity(s int) int {
@@ -51,9 +66,19 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	if a.diagnosticCache == nil {
 		a.diagnosticCache = make(map[*editor.Document]*diagnosticCache)
 	}
-	source := a.diagnostics[lsp.URI(d.Path)].Diagnostics
+	uri := lsp.URI(d.Path)
+	if byServer := a.diagnosticsByServer[uri]; len(byServer) > 0 {
+		return a.cachedPartitionedDiagnostics(d, uri, byServer)
+	}
+
 	c := a.diagnosticCache[d]
-	sameSource := c != nil && c.buffer == d.Buffer && len(c.source) == len(source)
+	if c != nil && len(c.serverRevs) > 0 && d.Buffer != nil && d.Buffer.Marks().HasMarks() {
+		for key := range c.serverRevs {
+			d.Buffer.Marks().ClearNamespace(diagnosticServerMarkNamespace(key))
+		}
+	}
+	source := a.diagnostics[uri].Diagnostics
+	sameSource := c != nil && len(c.serverRevs) == 0 && c.buffer == d.Buffer && len(c.source) == len(source)
 	if sameSource && len(source) > 0 {
 		sameSource = &c.source[0] == &source[0]
 	}
@@ -142,6 +167,117 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 			b.Marks().ClearNamespace(diagnosticMarkNamespace)
 		}
 	}
+	a.diagnosticCache[d] = next
+	return next
+}
+
+func (a *App) cachedPartitionedDiagnostics(d *editor.Document, uri string, byServer map[string]lsp.Diagnostics) *diagnosticCache {
+	b := d.Buffer
+	c := a.diagnosticCache[d]
+	curRevs := a.diagnosticServerRev[uri]
+	if c != nil && c.buffer == b && c.version == b.Version && len(c.serverRevs) > 0 && sameServerRevs(c.serverRevs, curRevs) {
+		return c
+	}
+
+	if b != nil && b.Marks().HasMarks() {
+		if c == nil || len(c.serverRevs) == 0 {
+			b.Marks().ClearNamespace(diagnosticMarkNamespace)
+		} else if c.buffer == b {
+			for oldKey := range c.serverRevs {
+				if _, stillPresent := byServer[oldKey]; !stillPresent {
+					b.Marks().ClearNamespace(diagnosticServerMarkNamespace(oldKey))
+				}
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(byServer))
+	for k := range byServer {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	next := &diagnosticCache{
+		buffer:     b,
+		version:    b.Version,
+		anchored:   b != nil,
+		serverRevs: make(map[string]uint64, len(keys)),
+		rows:       make(map[int]diagnosticRow),
+	}
+
+	for _, key := range keys {
+		rev := curRevs[key]
+		next.serverRevs[key] = rev
+		ns := diagnosticServerMarkNamespace(key)
+		reuseMarks := c != nil && c.buffer == b && c.anchored && b != nil && rev != 0 && c.serverRevs[key] == rev
+		if reuseMarks {
+			for _, m := range b.Marks().All(ns) {
+				payload, ok := m.Data.(diagMarkPayload)
+				if !ok {
+					continue
+				}
+				first, _ := b.Position(m.Start)
+				last, _ := b.Position(m.End)
+				next.spans = append(next.spans, diagnosticSpan{
+					start:    m.Start,
+					end:      m.End,
+					first:    first,
+					last:     last,
+					severity: payload.severity,
+					diag:     payload.diag,
+				})
+			}
+			continue
+		}
+
+		batch := byServer[key].Diagnostics
+		var marks []text.Mark
+		if len(batch) > 0 {
+			marks = make([]text.Mark, 0, len(batch))
+		}
+		for _, diag := range batch {
+			start := lsp.Offset(b, diag.Range.Start)
+			end := lsp.Offset(b, diag.Range.End)
+			if end < start {
+				end = start
+			}
+			sev := normalizeSeverity(diag.Severity)
+			next.spans = append(next.spans, diagnosticSpan{
+				start:    start,
+				end:      end,
+				first:    diag.Range.Start.Line,
+				last:     diag.Range.End.Line,
+				severity: sev,
+				diag:     diag,
+			})
+			marks = append(marks, text.Mark{
+				Namespace:       ns,
+				Start:           start,
+				End:             end,
+				RightGravity:    false,
+				EndRightGravity: true,
+				DropCollapsed:   true,
+				Data:            diagMarkPayload{diag: diag, severity: sev},
+			})
+		}
+		if b != nil {
+			if len(marks) > 0 {
+				b.Marks().ReplaceNamespace(ns, marks)
+			} else if b.Marks().HasMarks() {
+				b.Marks().ClearNamespace(ns)
+			}
+		}
+	}
+
+	sort.SliceStable(next.spans, func(i, j int) bool {
+		if next.spans[i].start != next.spans[j].start {
+			return next.spans[i].start < next.spans[j].start
+		}
+		if next.spans[i].end != next.spans[j].end {
+			return next.spans[i].end < next.spans[j].end
+		}
+		return next.spans[i].severity < next.spans[j].severity
+	})
 	a.diagnosticCache[d] = next
 	return next
 }

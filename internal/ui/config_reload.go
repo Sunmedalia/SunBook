@@ -201,8 +201,13 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.stopLanguageServer(key)
 		}
 		for _, d := range a.docs {
-			if rl, ok := a.resolveLanguage(d.Path); ok && slices.Contains(changedServers, rl.ServerKey) {
-				a.startLanguage(d)
+			if d == nil || d.Path == "" {
+				continue
+			}
+			for _, rl := range a.resolveLanguages(d.Path) {
+				if slices.Contains(changedServers, rl.ServerKey) {
+					a.startLanguageServerForDoc(d, rl)
+				}
 			}
 		}
 	}

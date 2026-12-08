@@ -740,8 +740,7 @@ func (a *App) changed(d *editor.Document) {
 	a.syncDocumentChange(d, true)
 }
 func (a *App) reloadedDocument(d *editor.Document) {
-	delete(a.diagnostics, lsp.URI(d.Path))
-	delete(a.diagnosticCache, d)
+	a.clearDocDiagnostics(d, "")
 	a.clearInlayHints(d)
 	a.syncDocumentChange(d, false)
 }
@@ -775,9 +774,7 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 			v.Clamp()
 		}
 	}
-	if c := a.opened[d]; c != nil {
-		c.SyncBuffer(d.Path, d.Buffer)
-	}
+	a.syncDocLSPBindings(d)
 	a.scheduleInlayHints(d, -1, -1, false, true)
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
@@ -1020,9 +1017,7 @@ func (a *App) saved(d *editor.Document) {
 	a.rememberFile(d.Path)
 	a.notify("Saved " + d.Name())
 	a.invalidatePickerPreview(d.Path)
-	if c := a.opened[d]; c != nil {
-		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "text": d.Buffer.String()})
-	} else {
+	if !a.notifyDocLSPSaved(d) {
 		a.startLanguage(d)
 	}
 	a.scanTree()
@@ -1095,12 +1090,8 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			if oldSettings.TabSize != d.Settings.TabSize {
 				a.renderCache().reset()
 			}
-			if c := a.opened[d]; c != nil {
-				c.CloseDocument(old)
-				delete(a.opened, d)
-			}
-			delete(a.diagnostics, lsp.URI(old))
-			delete(a.diagnosticCache, d)
+			a.closeDocLSPBindings(d, old)
+			a.clearDocDiagnostics(d, lsp.URI(old))
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
 			a.commitEditorConfigSaveEdits(d, edits)
@@ -1181,12 +1172,8 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 				break
 			}
 		}
-		if c := a.opened[d]; c != nil {
-			c.CloseDocument(d.Path)
-			delete(a.opened, d)
-		}
-		delete(a.diagnostics, lsp.URI(d.Path))
-		delete(a.diagnosticCache, d)
+		a.closeDocLSPBindings(d, d.Path)
+		a.clearDocDiagnostics(d, lsp.URI(d.Path))
 		a.clearInlayHints(d)
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
