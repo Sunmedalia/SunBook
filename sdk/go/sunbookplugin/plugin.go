@@ -406,6 +406,19 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 				return NewError("terminal.agentTerminalIds must be an array of at most 64 positive integers")
 			}
 		}
+		if len(t.TerminalTexts) > MaxAgentTerminalIDs {
+			return NewError("terminal.terminalTexts supports at most 64 terminal entries")
+		}
+		totalTermTextBytes := 0
+		for id, txt := range t.TerminalTexts {
+			if id <= 0 || txt == "" || len(txt) > MaxTerminalText || !utf8.ValidString(txt) || strings.ContainsRune(txt, 0) {
+				return NewError("terminal.terminalTexts entries must map positive terminal IDs to non-empty UTF-8 text up to 256 KiB without NUL")
+			}
+			totalTermTextBytes += len(txt)
+			if totalTermTextBytes > 2*MaxTerminalText {
+				return NewError("terminal.terminalTexts exceeds 512 KiB total limit")
+			}
+		}
 		switch t.TargetMode {
 		case "", "auto", "agent", "shell":
 		default:

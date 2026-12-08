@@ -322,4 +322,13 @@ func TestValidateRelativePluginBinaryPrefersWindowsExecExt(t *testing.T) {
 	if err != nil || gotUnix != unixPath {
 		t.Fatalf("linux relative LSP binary = (%q, %v), want %q", gotUnix, err, unixPath)
 	}
+
+	// Must never auto-resolve an extensionless relative LSP command to .cmd/.bat.
+	batOnly := filepath.Join(dir, "batchonly.bat")
+	if err := os.WriteFile(batOnly, []byte("@echo off\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := validateRelativePluginBinaryForOS("windows", dir, "./batchonly", openPluginFile); err == nil {
+		t.Fatalf("windows must not auto-resolve relative LSP command to .bat, got %q", got)
+	}
 }

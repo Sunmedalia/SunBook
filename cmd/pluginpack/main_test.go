@@ -382,4 +382,25 @@ func TestPluginPackWindowsTargetsAndVerifyCatalog(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "duplicate checksum entry") {
 		t.Fatalf("expected duplicate checksum error, got %v", err)
 	}
+
+	// Catalog name mismatch error must report both archive and catalog names.
+	origCatalog, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badNameCatalog := filepath.Join(outDir, "catalog-bad-name.json")
+	mutated := strings.Replace(string(origCatalog), `"name": "Text Tools"`, `"name": "Renamed Catalog Demo"`, 1)
+	if mutated == string(origCatalog) {
+		t.Fatal("failed to mutate catalog name for test")
+	}
+	if err := os.WriteFile(badNameCatalog, []byte(mutated), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{
+		"verify-catalog",
+		"--catalog", badNameCatalog,
+		"--packages-dir", packagesDir,
+	}); err == nil || !strings.Contains(err.Error(), `name="Text Tools"`) || !strings.Contains(err.Error(), `name="Renamed Catalog Demo"`) {
+		t.Fatalf("expected manifest name mismatch including both names, got %v", err)
+	}
 }

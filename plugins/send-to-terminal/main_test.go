@@ -129,6 +129,12 @@ func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
 			wantText: `'C:\Users\O''Brien\my script.ps1' `,
 		},
 		{
+			name:     "pwsh_typographic_single_quotes_escaped",
+			path:     "C:\\Users\\a\u2019; calc; \u2018\u201a\u201bb.ps1",
+			shell:    "pwsh.exe",
+			wantText: "'C:\\Users\\a\u2019\u2019; calc; \u2018\u2018\u201a\u201a\u201b\u201bb.ps1' ",
+		},
+		{
 			name:     "git_bash_on_windows_uses_posix_quoting",
 			path:     `/c/Users/My Name/main.go`,
 			shell:    "bash.exe",
@@ -139,6 +145,18 @@ func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
 			path:      `C:\Users\My Name\app.cs`,
 			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
 			wantText:  `"C:\Users\My Name\app.cs" `,
+		},
+		{
+			name:      "unknown_windows_shell_smart_double_quotes_uses_powershell_quote",
+			path:      "C:\\Users\\a\u201c; calc; \u201db.ps1",
+			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			wantText:  "'C:\\Users\\a\u201c; calc; \u201db.ps1' ",
+		},
+		{
+			name:      "unknown_windows_shell_dollar_and_percent_uses_powershell_quote",
+			path:      `C:\Users\$env\100%dev\app.ps1`,
+			workspace: &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			wantText:  `'C:\Users\$env\100%dev\app.ps1' `,
 		},
 		{
 			name:      "remote_linux_workspace_uses_posix_quoting",
@@ -167,6 +185,18 @@ func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
 		})
 	}
 
+	// cmd.exe must refuse paths with % or ! so variable expansion cannot occur.
+	for _, badPath := range []string{`C:\Users\%COMSPEC%\run.txt`, `C:\Users\wow!\run.txt`} {
+		_, err := execSend(t, p, map[string]any{
+			"command":   "send",
+			"document":  sunbookplugin.Document{Path: badPath, Text: "x\n"},
+			"terminals": []sunbookplugin.TerminalInfo{{ID: 1, Active: true, Shell: "cmd.exe", Foreground: "cmd.exe"}},
+		})
+		if err == nil || !strings.Contains(err.Message, "cmd.exe") {
+			t.Fatalf("cmd.exe path %q: expected cmd.exe refusal error, got %v", badPath, err)
+		}
+	}
+
 	if got := inferLanguage(`C:\scripts\deploy.ps1`); got != "powershell" {
 		t.Fatalf("inferLanguage(.ps1) = %q, want powershell", got)
 	}
@@ -178,5 +208,130 @@ func TestWindowsShellPathQuotingAndLanguageDetection(t *testing.T) {
 	}
 	if got := baseNameAnySep(`C:\Users\dev\Makefile`); got != "Makefile" {
 		t.Fatalf("baseNameAnySep = %q, want Makefile", got)
+	}
+}
+
+func TestChooserPerTerminalQuotingAndExeAgentPatterns(t *testing.T) {
+	p := newPlugin()
+	initRaw, _ := json.Marshal(map[string]any{
+		"protocolVersion": 1,
+		"capabilities":    []string{"terminal.write.v1", "workspace.context.v1"},
+	})
+	if _, err := p.Dispatch("initialize", initRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mixed shells (pwsh.exe, cmd.exe, bash.exe) + an agent terminal produce
+	// per-terminal shell-quoted payloads for both strategy=ask and forceChoose.
+	doc := sunbookplugin.Document{Path: `C:\Users\O'Brien\app.go`, Text: "package main\n"}
+	mixedTerminals := []sunbookplugin.TerminalInfo{
+		{ID: 1, Active: true, Shell: "pwsh.exe", Foreground: "pwsh.exe"},
+		{ID: 2, Active: false, Shell: "cmd.exe", Foreground: "cmd.exe"},
+		{ID: 3, Active: false, Shell: "bash.exe", Foreground: "bash.exe"},
+		{ID: 4, Active: false, Agent: "claude", AgentName: "Claude Code"},
+	}
+
+	assertMixedChooser := func(t *testing.T, res sunbookplugin.Result) {
+		t.Helper()
+		if res.Terminal == nil || !res.Terminal.ChooseTarget {
+			t.Fatalf("expected ChooseTarget=true, got %+v", res.Terminal)
+		}
+		if got := res.Terminal.TerminalTexts[1]; got != `'C:\Users\O''Brien\app.go' ` {
+			t.Fatalf("pwsh terminal text = %q", got)
+		}
+		if got := res.Terminal.TerminalTexts[2]; got != `"C:\Users\O'Brien\app.go" ` {
+			t.Fatalf("cmd terminal text = %q", got)
+		}
+		if got := res.Terminal.TerminalTexts[3]; got != `'C:\Users\O'"'"'Brien\app.go' ` {
+			t.Fatalf("bash terminal text = %q", got)
+		}
+		if _, hasAgent := res.Terminal.TerminalTexts[4]; hasAgent {
+			t.Fatalf("agent terminal should use AgentText, not TerminalTexts: %+v", res.Terminal.TerminalTexts)
+		}
+		if res.Terminal.AgentText != `@C:\Users\O'Brien\app.go ` {
+			t.Fatalf("AgentText = %q", res.Terminal.AgentText)
+		}
+	}
+
+	t.Run("strategy_ask", func(t *testing.T) {
+		res, err := execSend(t, p, map[string]any{
+			"command":   "send",
+			"document":  doc,
+			"terminals": mixedTerminals,
+			"workspace": &sunbookplugin.WorkspaceContext{OS: "windows", Arch: "amd64"},
+			"settings":  map[string]any{"target-strategy": "ask"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertMixedChooser(t, res)
+	})
+
+	t.Run("force_choose", func(t *testing.T) {
+		res, err := deliverPayloads(&sunbookplugin.CallContext{
+			Capabilities: map[string]bool{"terminal.write.v1": true},
+			Terminals:    mixedTerminals,
+		}, deliverOpts{
+			buildTerminalPayload: func(target *sunbookplugin.TerminalInfo) (string, error) {
+				shell := ""
+				if target != nil {
+					shell = target.Shell
+				}
+				q, err := quotePathForShell(doc.Path, shell, "windows")
+				if err != nil {
+					return "", err
+				}
+				return q + " ", nil
+			},
+			buildAgentPayload: func() (string, error) {
+				return "@" + doc.Path + " ", nil
+			},
+			cfg:         sendConfig{strategy: "auto", focus: true},
+			forceChoose: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertMixedChooser(t, res)
+	})
+
+	// Identical shell terminals omit TerminalTexts to stay compact.
+	sameRes, err := execSend(t, p, map[string]any{
+		"command":  "send",
+		"document": doc,
+		"terminals": []sunbookplugin.TerminalInfo{
+			{ID: 1, Active: true, Shell: "pwsh.exe", Foreground: "pwsh.exe"},
+			{ID: 2, Active: false, Shell: "powershell.exe", Foreground: "powershell.exe"},
+		},
+		"settings": map[string]any{"target-strategy": "ask"},
+	})
+	if err != nil || sameRes.Terminal == nil || !sameRes.Terminal.ChooseTarget || len(sameRes.Terminal.TerminalTexts) != 0 {
+		t.Fatalf("expected empty TerminalTexts when all shells quote identically, got %+v err=%v", sameRes, err)
+	}
+
+	// Custom agent-patterns with .exe suffix match both suffixed and unsuffixed foreground names.
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		fg      string
+	}{
+		{name: "exe_pattern_matches_exe_fg", pattern: "my-bot.exe", fg: "my-bot.exe"},
+		{name: "exe_pattern_matches_plain_fg", pattern: "my-bot.exe", fg: "my-bot"},
+		{name: "plain_pattern_matches_exe_fg", pattern: "my-bot", fg: "my-bot.exe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := execSend(t, p, map[string]any{
+				"command":  "send-to-agent",
+				"document": sunbookplugin.Document{Path: `C:\repo\main.go`, Text: "x\n", Selections: []sunbookplugin.Position{{Anchor: 0, Head: 1}}},
+				"terminals": []sunbookplugin.TerminalInfo{
+					{ID: 1, Active: true, Shell: "pwsh.exe", Foreground: "pwsh.exe"},
+					{ID: 7, Active: false, Shell: "pwsh.exe", Foreground: tc.fg},
+				},
+				"settings": map[string]any{"agent-patterns": tc.pattern},
+			})
+			if err != nil || res.Terminal == nil || res.Terminal.TerminalID != 7 {
+				t.Fatalf("pattern=%q fg=%q: got res=%+v err=%v, want TerminalID=7", tc.pattern, tc.fg, res, err)
+			}
+		})
 	}
 }

@@ -428,8 +428,11 @@ func validateRelativePluginBinaryForOS(goos, dir, relCmd string, opener func(str
 	}
 	full := filepath.Join(dir, clean)
 	candidates := []string{full}
+	// On Windows, auto-resolve only to a PE .exe (never .cmd/.bat, which invoke
+	// cmd.exe and are vulnerable to argument-splitting / command injection when
+	// expanded workspace/cache paths contain cmd metacharacters).
 	if goos == "windows" && !hasWindowsExecExt(full) {
-		candidates = []string{full + ".exe", full + ".com", full + ".cmd", full + ".bat", full}
+		candidates = []string{full + ".exe", full}
 	}
 	var lastErr error
 	for _, cand := range candidates {

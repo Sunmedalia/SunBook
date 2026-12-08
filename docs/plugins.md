@@ -93,7 +93,7 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 在 Windows 上，SunBook 对商店插件、本地目录与外部 LSP 提供自动识别能力，并透明标示隔离边界：
 
 - **商店平台自动识别**：Plugin Store 按运行中的 `GOOS/GOARCH` 自动选择 `windows/amd64` 或 `windows/arm64` 原生 `.exe` 安装包；在 Windows ARM64 上若遇到仅发布 `windows/amd64` 的第三方插件，自动回退使用 `windows/amd64`（通过 Windows x64 模拟运行）。
-- **本地与跨平台包入口自动识别**：当 `plugin.json` 的 `command` 或声明式 LSP 相对路径写成 `"./my-plugin"` 时，Windows 优先匹配同目录下的 `.exe` → `.com` → `.cmd` → `.bat`，再回退无后缀文件；即使同一插件目录同时包含 Unix 二进制与 Windows `.exe`，也不会误执行 Unix 二进制。
+- **本地与跨平台包入口自动识别**：当 `plugin.json` 的 `command` 或声明式 LSP 相对路径写成 `"./my-plugin"` 时，Windows 优先匹配同目录下的原生 PE `.exe`（不会自动解析为 `.cmd`/`.bat` 批处理，避免 `cmd.exe` 参数注入风险），再回退无后缀文件；即使同一插件目录同时包含 Unix 二进制与 Windows `.exe`，也不会误执行 Unix 二进制。
 - **旧版 Python 插件自动回退**：清单声明 `"command": ["python3", ...]` 时，Windows 宿主自动跳过 Microsoft Store 假占位别名（`WindowsApps` stub），依次探测并校验真实 `python3` → `python` → `py -3`（强制确认 Python 3），便于兼容 `examples/` 与 v1 目录插件。
 - **进程隔离边界**：插件子进程使用 `CREATE_NO_WINDOW` 启动并绑定至 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），宿主过滤环境变量、隔离临时 `HOME`/`USERPROFILE`/`APPDATA`/`TEMP`，且校验文件时通过 `FILE_FLAG_OPEN_REPARSE_POINT` 拒绝符号链接与 Junction。Windows 当前不提供 OS 级文件系统或网络沙箱，侧边栏详情与权限审核弹窗均明确标注 `process` / `Process only; network unrestricted`，启用前请仅信任已审核的插件包。
 

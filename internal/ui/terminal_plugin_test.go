@@ -624,3 +624,26 @@ func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) 
 		t.Fatalf("expected zero-width toolbar label skipped, got %v", order)
 	}
 }
+
+func TestPayloadForTargetPrefersAgentThenPerTerminalThenDefault(t *testing.T) {
+	act := &plugin.TerminalAction{
+		Text:      "default-payload ",
+		AgentText: "@agent-ref ",
+		TerminalTexts: map[int]string{
+			1: `'C:\My Name\a.go' `,
+			2: `"C:\My Name\a.go" `,
+		},
+	}
+	if got := payloadForTarget(1, true, act); got != "@agent-ref " {
+		t.Fatalf("agent target = %q, want @agent-ref", got)
+	}
+	if got := payloadForTarget(1, false, act); got != `'C:\My Name\a.go' ` {
+		t.Fatalf("pwsh target = %q, want PowerShell quoted path", got)
+	}
+	if got := payloadForTarget(2, false, act); got != `"C:\My Name\a.go" ` {
+		t.Fatalf("cmd target = %q, want cmd quoted path", got)
+	}
+	if got := payloadForTarget(99, false, act); got != "default-payload " {
+		t.Fatalf("unlisted target = %q, want default fallback", got)
+	}
+}

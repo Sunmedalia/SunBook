@@ -361,9 +361,12 @@ func shlexQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
-func cmdQuote(s string) string {
+func cmdQuote(s string) (string, error) {
 	if s == "" {
-		return `""`
+		return `""`, nil
+	}
+	if strings.ContainsAny(s, "%!") {
+		return "", sunbookplugin.NewError("Cannot safely quote a path containing '%' or '!' for cmd.exe without variable expansion; use PowerShell or send as an agent @reference instead.")
 	}
 	safe := true
 	for i := 0; i < len(s); i++ {
@@ -376,9 +379,29 @@ func cmdQuote(s string) string {
 		}
 	}
 	if safe {
-		return s
+		return s, nil
 	}
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`, nil
+}
+
+// isPowerShellSingleQuote reports whether r is treated by PowerShell's parser as
+// a single-quote string delimiter (ASCII apostrophe plus Unicode typographic
+// single quotes U+2018..U+201B).
+func isPowerShellSingleQuote(r rune) bool {
+	switch r {
+	case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+		return true
+	}
+	return false
+}
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func powershellQuote(s string) string {
@@ -398,30 +421,43 @@ func powershellQuote(s string) string {
 	if safe {
 		return s
 	}
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	b.WriteByte('\'')
+	for _, r := range s {
+		b.WriteRune(r)
+		if isPowerShellSingleQuote(r) {
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
 }
 
-func quotePathForShell(path, shell, targetOS string) string {
+func quotePathForShell(path, shell, targetOS string) (string, error) {
 	shellName := strings.TrimSuffix(strings.ToLower(baseNameAnySep(strings.TrimSpace(shell))), ".exe")
 	switch shellName {
 	case "bash", "zsh", "sh", "fish", "ash", "dash", "ksh", "csh", "tcsh":
-		return shlexQuote(path)
+		return shlexQuote(path), nil
 	case "cmd":
 		return cmdQuote(path)
 	case "pwsh", "powershell":
-		return powershellQuote(path)
+		return powershellQuote(path), nil
 	}
 	osName := strings.ToLower(strings.TrimSpace(targetOS))
 	if osName == "" {
 		osName = runtime.GOOS
 	}
 	if osName == "windows" {
-		if strings.ContainsAny(path, "$`") {
-			return powershellQuote(path)
+		// For unknown Windows shells (defaulting to pwsh/powershell on Windows),
+		// use PowerShell single-quoting whenever double-quote expansion, cmd
+		// variable expansion, or non-ASCII / smart-quote delimiters are present.
+		if hasNonASCII(path) || strings.ContainsAny(path, "$`%!") {
+			return powershellQuote(path), nil
 		}
 		return cmdQuote(path)
 	}
-	return shlexQuote(path)
+	return shlexQuote(path), nil
 }
 
 func isAgentTerminal(term sunbookplugin.TerminalInfo, customPatterns []string) bool {
@@ -434,14 +470,16 @@ func isAgentTerminal(term sunbookplugin.TerminalInfo, customPatterns []string) b
 	if len(customPatterns) == 0 {
 		return false
 	}
-	fg := strings.TrimSuffix(strings.ToLower(term.Foreground), ".exe")
-	shell := strings.TrimSuffix(strings.ToLower(term.Shell), ".exe")
+	fgRaw := strings.ToLower(term.Foreground)
+	fgNorm := strings.TrimSuffix(fgRaw, ".exe")
+	shellNorm := strings.TrimSuffix(strings.ToLower(term.Shell), ".exe")
 	title := strings.ToLower(term.Title)
 	for _, pat := range customPatterns {
-		if fg != "" && strings.Contains(fg, pat) {
+		patNorm := strings.TrimSuffix(pat, ".exe")
+		if fgRaw != "" && (strings.Contains(fgRaw, pat) || (patNorm != "" && strings.Contains(fgNorm, patNorm))) {
 			return true
 		}
-		if title != "" && (fg == "" || fg != shell) && strings.Contains(title, pat) {
+		if title != "" && (fgNorm == "" || fgNorm != shellNorm) && (strings.Contains(title, pat) || (patNorm != "" && strings.Contains(title, patNorm))) {
 			return true
 		}
 	}
@@ -493,6 +531,55 @@ type deliverOpts struct {
 	terminalSummary      string
 }
 
+func buildChooserTerminalPayloads(
+	running []sunbookplugin.TerminalInfo,
+	customPatterns []string,
+	fallback *sunbookplugin.TerminalInfo,
+	build func(*sunbookplugin.TerminalInfo) (string, error),
+) (string, map[int]string, error) {
+	perTerminal := make(map[int]string)
+	var firstNonAgent string
+	hasFirstNonAgent := false
+	for i := range running {
+		t := running[i]
+		if isAgentTerminal(t, customPatterns) {
+			continue
+		}
+		txt, err := build(&t)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(perTerminal) < sunbookplugin.MaxAgentTerminalIDs {
+			perTerminal[t.ID] = txt
+		}
+		if !hasFirstNonAgent {
+			firstNonAgent = txt
+			hasFirstNonAgent = true
+		}
+	}
+	if len(perTerminal) == 0 {
+		tp, err := build(fallback)
+		return tp, nil, err
+	}
+	tp := firstNonAgent
+	if fallback != nil {
+		if fbText, ok := perTerminal[fallback.ID]; ok {
+			tp = fbText
+		}
+	}
+	allSame := true
+	for _, txt := range perTerminal {
+		if txt != tp {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return tp, nil, nil
+	}
+	return tp, perTerminal, nil
+}
+
 func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookplugin.Result, error) {
 	if !ctx.HasCapability("terminal.write.v1") {
 		return sunbookplugin.Result{}, sunbookplugin.NewError("Update SunBook to a version that supports sending text to terminals.")
@@ -538,7 +625,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 	}
 
 	if opts.forceChoose {
-		tp, err := opts.buildTerminalPayload(fallbackTarget)
+		tp, perTerm, err := buildChooserTerminalPayloads(running, opts.cfg.patterns, fallbackTarget, opts.buildTerminalPayload)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -551,6 +638,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 			Terminal: &sunbookplugin.TerminalAction{
 				Text:             tp,
 				AgentText:        ap,
+				TerminalTexts:    perTerm,
 				AgentTerminalIDs: agentIDs,
 				Submit:           opts.submit,
 				Focus:            opts.cfg.focus,
@@ -621,7 +709,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 	}
 
 	if opts.cfg.strategy == "ask" && len(running) > 1 {
-		tp, err := opts.buildTerminalPayload(fallbackTarget)
+		tp, perTerm, err := buildChooserTerminalPayloads(running, opts.cfg.patterns, fallbackTarget, opts.buildTerminalPayload)
 		if err != nil {
 			return sunbookplugin.Result{}, err
 		}
@@ -634,6 +722,7 @@ func deliverPayloads(ctx *sunbookplugin.CallContext, opts deliverOpts) (sunbookp
 			Terminal: &sunbookplugin.TerminalAction{
 				Text:             tp,
 				AgentText:        ap,
+				TerminalTexts:    perTerm,
 				AgentTerminalIDs: agentIDs,
 				Submit:           opts.submit,
 				Focus:            opts.cfg.focus,
@@ -838,7 +927,11 @@ func sendFilePath(ctx *sunbookplugin.CallContext, cfg sendConfig) (sunbookplugin
 		if target != nil {
 			shell = target.Shell
 		}
-		payload := quotePathForShell(path, shell, targetOS) + " "
+		quoted, err := quotePathForShell(path, shell, targetOS)
+		if err != nil {
+			return "", err
+		}
+		payload := quoted + " "
 		if err := checkPayloadSize(payload, cfg.maxBytes); err != nil {
 			return "", err
 		}

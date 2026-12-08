@@ -182,6 +182,9 @@ func TestTerminalStatusBarAndInlineCompletionValidation(t *testing.T) {
 			{Text: strings.Repeat("x", MaxTerminalText+1)},
 			{Text: "ok", TerminalID: -1},
 			{Text: "ok", AgentTerminalIDs: []int{0}},
+			{Text: "ok", TerminalTexts: map[int]string{0: "x"}},
+			{Text: "ok", TerminalTexts: map[int]string{1: ""}},
+			{Text: "ok", TerminalTexts: map[int]string{1: "bad\x00text"}},
 			{Text: "ok", TargetMode: "bogus"},
 		} {
 			action = bad

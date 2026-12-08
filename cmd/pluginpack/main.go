@@ -477,7 +477,8 @@ func verifyCatalogArchive(packagesDir string, p plugin.StorePlugin, platformKey 
 		return "", fmt.Errorf("plugin %s (%s): %s missing %s", p.ID, platformKey, zipName, manifestEntryName)
 	}
 	if manifest.ID != p.ID || manifest.Version != p.Version || manifest.Name != p.Name {
-		return "", fmt.Errorf("plugin %s (%s): %s manifest identity/version mismatch (%s %s vs %s %s)", p.ID, platformKey, zipName, manifest.ID, manifest.Version, p.ID, p.Version)
+		return "", fmt.Errorf("plugin %s (%s): %s manifest identity/version mismatch (archive id=%q name=%q version=%q vs catalog id=%q name=%q version=%q)",
+			p.ID, platformKey, zipName, manifest.ID, manifest.Name, manifest.Version, p.ID, p.Name, p.Version)
 	}
 	if platformKey == "" && !manifest.IsDeclarative() {
 		return "", fmt.Errorf("plugin %s: universal archive %s must be declarative", p.ID, zipName)

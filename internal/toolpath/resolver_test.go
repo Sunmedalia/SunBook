@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeExec(t *testing.T, dir, name string) string {
@@ -482,6 +483,18 @@ func TestRelativePATHRejectedAndExplicitRelativeResolvedToAbs(t *testing.T) {
 	}
 }
 
+type fakeExecFileInfo struct {
+	name string
+	mode os.FileMode
+}
+
+func (f fakeExecFileInfo) Name() string       { return f.name }
+func (f fakeExecFileInfo) Size() int64        { return 1 }
+func (f fakeExecFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeExecFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeExecFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeExecFileInfo) Sys() any           { return nil }
+
 func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 	dir := t.TempDir()
 	// Simulate an npm/mason/scoop bin directory containing both an extensionless
@@ -499,7 +512,18 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 	if !ok || gotWin != cmdShim {
 		t.Fatalf("windows checkExecutablePath = (%q, %v), want (%q, true)", gotWin, ok, cmdShim)
 	}
-	gotUnix, ok := checkExecutablePathForOS("linux", shShim, os.Stat)
+	// Use a synthetic stat function for the linux check so POSIX 0755 execute
+	// bits are tested deterministically even when tests run on Windows.
+	linuxStat := func(p string) (os.FileInfo, error) {
+		if p == shShim {
+			return fakeExecFileInfo{name: filepath.Base(p), mode: 0755}, nil
+		}
+		if p == cmdShim {
+			return fakeExecFileInfo{name: filepath.Base(p), mode: 0644}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	gotUnix, ok := checkExecutablePathForOS("linux", shShim, linuxStat)
 	if !ok || gotUnix != shShim {
 		t.Fatalf("linux checkExecutablePath = (%q, %v), want (%q, true)", gotUnix, ok, shShim)
 	}

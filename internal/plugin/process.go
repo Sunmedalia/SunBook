@@ -103,30 +103,32 @@ type Edit struct {
 	Text  string `json:"text"`
 }
 type TerminalAction struct {
-	TerminalID       int    `json:"terminalId,omitempty"`
-	AgentTerminalIDs []int  `json:"agentTerminalIds,omitempty"`
-	Text             string `json:"text"`
-	AgentText        string `json:"agentText,omitempty"`
-	Submit           bool   `json:"submit,omitempty"`
-	Focus            bool   `json:"focus,omitempty"`
-	BracketedPaste   *bool  `json:"bracketedPaste,omitempty"`
-	ChooseTarget     bool   `json:"chooseTarget,omitempty"`
-	StartIfNeeded    bool   `json:"startIfNeeded,omitempty"`
-	TargetMode       string `json:"targetMode,omitempty"`
+	TerminalID       int            `json:"terminalId,omitempty"`
+	AgentTerminalIDs []int          `json:"agentTerminalIds,omitempty"`
+	Text             string         `json:"text"`
+	AgentText        string         `json:"agentText,omitempty"`
+	TerminalTexts    map[int]string `json:"terminalTexts,omitempty"`
+	Submit           bool           `json:"submit,omitempty"`
+	Focus            bool           `json:"focus,omitempty"`
+	BracketedPaste   *bool          `json:"bracketedPaste,omitempty"`
+	ChooseTarget     bool           `json:"chooseTarget,omitempty"`
+	StartIfNeeded    bool           `json:"startIfNeeded,omitempty"`
+	TargetMode       string         `json:"targetMode,omitempty"`
 }
 
 func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
 	var fields struct {
-		TerminalID       int     `json:"terminalId"`
-		AgentTerminalIDs []int   `json:"agentTerminalIds"`
-		Text             *string `json:"text"`
-		AgentText        string  `json:"agentText"`
-		Submit           bool    `json:"submit"`
-		Focus            bool    `json:"focus"`
-		BracketedPaste   *bool   `json:"bracketedPaste"`
-		ChooseTarget     bool    `json:"chooseTarget"`
-		StartIfNeeded    bool    `json:"startIfNeeded"`
-		TargetMode       string  `json:"targetMode"`
+		TerminalID       int            `json:"terminalId"`
+		AgentTerminalIDs []int          `json:"agentTerminalIds"`
+		Text             *string        `json:"text"`
+		AgentText        string         `json:"agentText"`
+		TerminalTexts    map[int]string `json:"terminalTexts"`
+		Submit           bool           `json:"submit"`
+		Focus            bool           `json:"focus"`
+		BracketedPaste   *bool          `json:"bracketedPaste"`
+		ChooseTarget     bool           `json:"chooseTarget"`
+		StartIfNeeded    bool           `json:"startIfNeeded"`
+		TargetMode       string         `json:"targetMode"`
 	}
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
@@ -138,6 +140,7 @@ func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
 	t.AgentTerminalIDs = fields.AgentTerminalIDs
 	t.Text = *fields.Text
 	t.AgentText = fields.AgentText
+	t.TerminalTexts = fields.TerminalTexts
 	t.Submit = fields.Submit
 	t.Focus = fields.Focus
 	t.BracketedPaste = fields.BracketedPaste

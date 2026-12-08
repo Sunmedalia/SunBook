@@ -205,7 +205,7 @@ func TestPluginHelper(t *testing.T) {
 				if len(inv.Terminals) > 0 {
 					msg += ":" + inv.Terminals[0].Agent
 				}
-				result = Result{Message: msg, Terminal: &TerminalAction{TerminalID: 1, Text: "echo hi", AgentText: "```go\nhi\n```", Focus: true, TargetMode: "auto"}}
+				result = Result{Message: msg, Terminal: &TerminalAction{TerminalID: 1, Text: "echo hi", AgentText: "```go\nhi\n```", TerminalTexts: map[int]string{1: "echo hi", 2: "'hi'"}, Focus: true, TargetMode: "auto"}}
 			case "terminal-only-count":
 				var inv Invocation
 				_ = json.Unmarshal(req.Params, &inv)
@@ -220,6 +220,10 @@ func TestPluginHelper(t *testing.T) {
 				result = Result{Terminal: &TerminalAction{Text: strings.Repeat("x", MaxTerminalText+1)}}
 			case "terminal-bad-agent-ids":
 				result = Result{Terminal: &TerminalAction{Text: "hi", AgentTerminalIDs: []int{0}}}
+			case "terminal-bad-terminal-texts-id":
+				result = Result{Terminal: &TerminalAction{Text: "hi", TerminalTexts: map[int]string{0: "hi"}}}
+			case "terminal-bad-terminal-texts-nul":
+				result = Result{Terminal: &TerminalAction{Text: "hi", TerminalTexts: map[int]string{1: "a\x00b"}}}
 			case "terminal-with-edits":
 				result = Result{Terminal: &TerminalAction{Text: "hi"}, Edits: []Edit{{Start: 0, End: 0, Text: "x"}}}
 			case "log-flood":

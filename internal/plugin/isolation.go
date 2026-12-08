@@ -58,11 +58,23 @@ func windowsPluginEnvironment(scratch, executable string) []string {
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
 	}
-	pathParts := []string{
-		filepath.Dir(executable),
+	exeDir := filepath.Dir(executable)
+	pathParts := []string{exeDir}
+	if strings.HasPrefix(strings.ToLower(filepath.Base(executable)), "python") {
+		// Conda Windows Python keeps OpenSSL/runtime DLLs in Library\bin next to python.exe.
+		for _, extraDir := range []string{
+			filepath.Join(exeDir, "Library", "bin"),
+			filepath.Join(exeDir, "DLLs"),
+		} {
+			if st, err := os.Stat(extraDir); err == nil && st.IsDir() {
+				pathParts = append(pathParts, extraDir)
+			}
+		}
+	}
+	pathParts = append(pathParts,
 		filepath.Join(sysRoot, "System32"),
 		sysRoot,
-	}
+	)
 	env := []string{
 		"SUNBOOK_PLUGIN_API=1",
 		"HOME=" + scratch,

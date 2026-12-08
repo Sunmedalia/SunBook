@@ -38,7 +38,7 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected terminal action to succeed, got %v", err)
 	}
-	if res.Message != "terminals=1:claude" || res.Terminal == nil || res.Terminal.Text != "echo hi" || res.Terminal.AgentText != "```go\nhi\n```" {
+	if res.Message != "terminals=1:claude" || res.Terminal == nil || res.Terminal.Text != "echo hi" || res.Terminal.AgentText != "```go\nhi\n```" || res.Terminal.TerminalTexts[2] != "'hi'" {
 		t.Fatalf("unexpected terminal result: %+v", res)
 	}
 
@@ -49,8 +49,8 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 		t.Fatalf("expected combination error, got %v", err)
 	}
 
-	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode/agentTerminalIds).
-	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode", "terminal-bad-agent-ids"} {
+	// Reject malformed terminal actions (empty, NUL, oversized, invalid targetMode/agentTerminalIds/terminalTexts).
+	for _, mode := range []string{"terminal-empty", "terminal-nul", "terminal-large", "terminal-bad-mode", "terminal-bad-agent-ids", "terminal-bad-terminal-texts-id", "terminal-bad-terminal-texts-nul"} {
 		t.Run(mode, func(t *testing.T) {
 			m, entry := fixture(t, mode, []string{WriteTerminal})
 			enable(t, m, entry)
@@ -58,6 +58,36 @@ func TestTerminalWritePermissionGatingAndValidation(t *testing.T) {
 				t.Fatalf("mode %s unexpectedly succeeded", mode)
 			}
 		})
+	}
+}
+
+func TestValidTerminalTextsBounds(t *testing.T) {
+	if !validTerminalTexts(nil) || !validTerminalTexts(map[int]string{1: "a", 2: "b"}) {
+		t.Fatal("expected nil and valid terminalTexts map to pass")
+	}
+	if validTerminalTexts(map[int]string{0: "a"}) || validTerminalTexts(map[int]string{-1: "a"}) {
+		t.Fatal("non-positive terminal ID should be rejected")
+	}
+	if validTerminalTexts(map[int]string{1: ""}) {
+		t.Fatal("empty terminal text should be rejected")
+	}
+	if validTerminalTexts(map[int]string{1: "a\x00b"}) {
+		t.Fatal("NUL byte should be rejected")
+	}
+	tooMany := make(map[int]string, 65)
+	for i := 1; i <= 65; i++ {
+		tooMany[i] = "x"
+	}
+	if validTerminalTexts(tooMany) {
+		t.Fatal("more than 64 entries should be rejected")
+	}
+	tooBig := map[int]string{
+		1: strings.Repeat("a", MaxTerminalText),
+		2: strings.Repeat("b", MaxTerminalText),
+		3: "c",
+	}
+	if validTerminalTexts(tooBig) {
+		t.Fatal("total bytes exceeding 2*MaxTerminalText should be rejected")
 	}
 }
 

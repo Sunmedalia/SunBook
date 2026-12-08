@@ -253,12 +253,19 @@ func isUnbracketedMultiline(clean string, useBracketed, submit bool) bool {
 	return strings.Contains(strings.TrimRight(clean, "\n"), "\n")
 }
 
-func payloadForTarget(isAgent bool, act *plugin.TerminalAction) string {
-	payload := act.Text
-	if isAgent && act.AgentText != "" {
-		payload = act.AgentText
+func payloadForTarget(tabID int, isAgent bool, act *plugin.TerminalAction) string {
+	if act == nil {
+		return ""
 	}
-	return payload
+	if isAgent && act.AgentText != "" {
+		return act.AgentText
+	}
+	if len(act.TerminalTexts) > 0 {
+		if specific, ok := act.TerminalTexts[tabID]; ok && specific != "" {
+			return specific
+		}
+	}
+	return act.Text
 }
 
 func flattenSingleLine(clean string) string {
@@ -277,7 +284,7 @@ func (a *App) prepareTerminalDelivery(rt runningTerminal, act *plugin.TerminalAc
 	rt.info.Title = rt.tab.session.Title
 
 	isAgent := isTargetAgent(rt.tab.id, rt.info, act)
-	payload := payloadForTarget(isAgent, act)
+	payload := payloadForTarget(rt.tab.id, isAgent, act)
 	clean := terminal.SanitizeInput(payload)
 	useBracketed := effectiveBracketedPaste(rt.tab, act)
 	unbracketedMulti := isUnbracketedMultiline(clean, useBracketed, act.Submit)

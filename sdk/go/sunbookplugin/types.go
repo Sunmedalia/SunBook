@@ -136,16 +136,17 @@ type Preview struct {
 
 // TerminalAction sends sanitized text to a SunBook built-in terminal or agent.
 type TerminalAction struct {
-	TerminalID       int    `json:"terminalId,omitempty"`
-	AgentTerminalIDs []int  `json:"agentTerminalIds,omitempty"`
-	Text             string `json:"text"`
-	AgentText        string `json:"agentText,omitempty"`
-	Submit           bool   `json:"submit,omitempty"`
-	Focus            bool   `json:"focus,omitempty"`
-	BracketedPaste   *bool  `json:"bracketedPaste,omitempty"`
-	ChooseTarget     bool   `json:"chooseTarget,omitempty"`
-	StartIfNeeded    bool   `json:"startIfNeeded,omitempty"`
-	TargetMode       string `json:"targetMode,omitempty"`
+	TerminalID       int            `json:"terminalId,omitempty"`
+	AgentTerminalIDs []int          `json:"agentTerminalIds,omitempty"`
+	Text             string         `json:"text"`
+	AgentText        string         `json:"agentText,omitempty"`
+	TerminalTexts    map[int]string `json:"terminalTexts,omitempty"`
+	Submit           bool           `json:"submit,omitempty"`
+	Focus            bool           `json:"focus,omitempty"`
+	BracketedPaste   *bool          `json:"bracketedPaste,omitempty"`
+	ChooseTarget     bool           `json:"chooseTarget,omitempty"`
+	StartIfNeeded    bool           `json:"startIfNeeded,omitempty"`
+	TargetMode       string         `json:"targetMode,omitempty"`
 }
 
 // StatusBarResult updates a persistent bottom status bar widget (statusbar.v1).
