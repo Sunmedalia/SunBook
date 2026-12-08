@@ -3,6 +3,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	stdpath "path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +24,7 @@ import (
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 )
 
 type Position struct {
@@ -58,26 +63,67 @@ type Location struct {
 	TargetURI            string `json:"targetUri"`
 	TargetSelectionRange Range  `json:"targetSelectionRange"`
 }
-type Completion struct {
-	Label            string          `json:"label"`
-	Kind             int             `json:"kind,omitempty"`
-	Detail           string          `json:"detail"`
-	FilterText       string          `json:"filterText,omitempty"`
-	SortText         string          `json:"sortText,omitempty"`
-	Preselect        bool            `json:"preselect,omitempty"`
-	Deprecated       bool            `json:"deprecated,omitempty"`
-	InsertText       string          `json:"insertText"`
-	InsertTextFormat int             `json:"insertTextFormat"`
-	Data             json.RawMessage `json:"data,omitempty"`
-	TextEdit         *struct {
-		Range   *Range `json:"range"`
-		Insert  *Range `json:"insert"`
-		Replace *Range `json:"replace"`
-		NewText string `json:"newText"`
-	} `json:"textEdit"`
-	AdditionalTextEdits []TextEdit      `json:"additionalTextEdits"`
-	Raw                 json.RawMessage `json:"-"`
+type CompletionLabelDetails struct {
+	Detail      string `json:"detail,omitempty"`
+	Description string `json:"description,omitempty"`
 }
+
+type CompletionTextEdit struct {
+	Range   *Range `json:"range"`
+	Insert  *Range `json:"insert"`
+	Replace *Range `json:"replace"`
+	NewText string `json:"newText"`
+}
+
+type Completion struct {
+	Label               string                  `json:"label"`
+	LabelDetails        *CompletionLabelDetails `json:"labelDetails,omitempty"`
+	Kind                int                     `json:"kind,omitempty"`
+	Tags                []int                   `json:"tags,omitempty"`
+	Detail              string                  `json:"detail"`
+	Documentation       string                  `json:"-"`
+	RawDocumentation    json.RawMessage         `json:"documentation,omitempty"`
+	FilterText          string                  `json:"filterText,omitempty"`
+	SortText            string                  `json:"sortText,omitempty"`
+	Preselect           bool                    `json:"preselect,omitempty"`
+	Deprecated          bool                    `json:"deprecated,omitempty"`
+	InsertText          string                  `json:"insertText"`
+	InsertTextFormat    int                     `json:"insertTextFormat"`
+	Data                json.RawMessage         `json:"data,omitempty"`
+	TextEdit            *CompletionTextEdit     `json:"textEdit"`
+	TextEditText        string                  `json:"textEditText,omitempty"`
+	AdditionalTextEdits []TextEdit              `json:"additionalTextEdits"`
+	Raw                 json.RawMessage         `json:"-"`
+}
+
+// IsDeprecated reports whether this item is marked deprecated via either the
+// legacy deprecated flag or LSP 3.15+ CompletionItemTag.Deprecated (1).
+func (it Completion) IsDeprecated() bool {
+	return it.Deprecated || slices.Contains(it.Tags, 1)
+}
+
+// EffectiveDetail returns Detail when present, falling back to LSP 3.17
+// labelDetails (detail / description) so servers like gopls, rust-analyzer,
+// pyright, and typescript-language-server surface type and module hints.
+func (it Completion) EffectiveDetail() string {
+	if s := strings.TrimSpace(it.Detail); s != "" {
+		return s
+	}
+	if it.LabelDetails == nil {
+		return ""
+	}
+	d := strings.TrimSpace(it.LabelDetails.Detail)
+	desc := strings.TrimSpace(it.LabelDetails.Description)
+	switch {
+	case d != "" && desc != "":
+		return d + " · " + desc
+	case d != "":
+		return d
+	default:
+		return desc
+	}
+}
+
 type CompletionList struct {
 	IsIncomplete bool         `json:"isIncomplete"`
 	Items        []Completion `json:"items"`
@@ -140,26 +186,93 @@ func SymbolKindName(kind int) string {
 }
 
 func URI(path string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	return URIForOS(path, runtime.GOOS)
 }
+
+// URIForOS encodes a filesystem path as a file:// URI using the path semantics
+// of goos (RFC 8089 Windows drive/UNC paths when goos == "windows", POSIX paths
+// otherwise, preserving literal backslashes on POSIX).
+func URIForOS(path, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos == "windows" {
+		slashed := strings.ReplaceAll(path, `\`, "/")
+		if strings.HasPrefix(slashed, "//") {
+			rest := strings.TrimPrefix(slashed, "//")
+			host, tail, hasTail := strings.Cut(rest, "/")
+			if host != "" {
+				p := "/"
+				if hasTail {
+					p += tail
+				}
+				return (&url.URL{Scheme: "file", Host: host, Path: p}).String()
+			}
+		}
+		if len(slashed) >= 2 && isASCIILetter(slashed[0]) && slashed[1] == ':' {
+			slashed = "/" + slashed
+		}
+		return (&url.URL{Scheme: "file", Path: slashed}).String()
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
 func Path(uri string) string {
+	return PathForOS(uri, runtime.GOOS)
+}
+
+// PathForOS decodes a file:// URI into a filesystem path using the path
+// semantics of goos.
+func PathForOS(uri, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
 	u, e := url.Parse(uri)
-	if e != nil || u.Scheme != "file" || u.Host != "" && u.Host != "localhost" {
+	if e != nil || !strings.EqualFold(u.Scheme, "file") {
 		return ""
 	}
-	return filepath.FromSlash(u.Path)
+	if goos == "windows" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return `\\` + u.Host + strings.ReplaceAll(u.Path, "/", `\`)
+		}
+		p := u.Path
+		if len(p) >= 3 && p[0] == '/' && isASCIILetter(p[1]) && p[2] == ':' {
+			p = p[1:]
+		}
+		return strings.ReplaceAll(p, "/", `\`)
+	}
+	if u.Host != "" && u.Host != "localhost" {
+		return ""
+	}
+	return u.Path
+}
+
+func baseForOS(p, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos == "windows" {
+		p = strings.ReplaceAll(p, `\`, "/")
+	}
+	return stdpath.Base(p)
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 func At(b *text.Buffer, p int) Position     { r, c := b.LSPPosition(p); return Position{r, c} }
 func Offset(b *text.Buffer, p Position) int { return b.LSPOffset(p.Line, p.Character) }
 func Edits(b *text.Buffer, edits []TextEdit) ([]text.Edit, error) {
 	out := make([]text.Edit, 0, len(edits))
+	lineCount := b.LineCount()
 	for _, e := range edits {
-		if e.Range.Start.Line < 0 || e.Range.Start.Line >= b.LineCount() || e.Range.End.Line < 0 || e.Range.End.Line >= b.LineCount() || e.Range.Start.Character < 0 || e.Range.End.Character < 0 {
-			return nil, errors.New("server returned an invalid edit range")
+		a, err := lspEditOffset(b, lineCount, e.Range.Start)
+		if err != nil {
+			return nil, err
 		}
-		a, z := Offset(b, e.Range.Start), Offset(b, e.Range.End)
-		if At(b, a) != e.Range.Start || At(b, z) != e.Range.End {
-			return nil, errors.New("server returned an edit inside a surrogate or outside a line")
+		z, err := lspEditOffset(b, lineCount, e.Range.End)
+		if err != nil {
+			return nil, err
 		}
 		if z < a {
 			return nil, errors.New("server returned a reversed edit range")
@@ -167,6 +280,31 @@ func Edits(b *text.Buffer, edits []TextEdit) ([]text.Edit, error) {
 		out = append(out, text.Edit{Start: a, End: z, Text: e.NewText})
 	}
 	return out, nil
+}
+
+// lspEditOffset converts an LSP UTF-16 Position into a buffer byte offset.
+// Per LSP 3.17, a character offset past the end of a line clamps to line end,
+// and (lineCount, 0) maps to EOF; negative coordinates, out-of-range lines,
+// and offsets inside a UTF-16 surrogate pair remain rejected.
+func lspEditOffset(b *text.Buffer, lineCount int, pos Position) (int, error) {
+	if pos.Line < 0 || pos.Character < 0 || pos.Line > lineCount {
+		return 0, errors.New("server returned an invalid edit range")
+	}
+	if pos.Line == lineCount {
+		if pos.Character != 0 {
+			return 0, errors.New("server returned an invalid edit range")
+		}
+		return b.Len(), nil
+	}
+	lineU16 := utf16Len(b.Line(pos.Line))
+	if pos.Character >= lineU16 {
+		return b.LineEnd(pos.Line), nil
+	}
+	off := Offset(b, pos)
+	if At(b, off) != pos {
+		return 0, errors.New("server returned an edit inside a surrogate or outside a line")
+	}
+	return off, nil
 }
 
 // Changes describes the buffer's last transaction as sequential LSP changes.
@@ -295,32 +433,111 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn           *jsonrpc2.Conn
-	rw             io.ReadWriteCloser
-	cmd            *exec.Cmd
-	stderr         *TailBuffer
-	closeExtra     func()
-	ctx            context.Context
-	cancel         context.CancelFunc
-	queueMu        sync.Mutex
-	jobs           []job
-	wake           chan struct{}
-	active         chan struct{}
-	requestID      uint64
-	done           chan struct{}
-	root           string
-	settings       map[string]any
-	Capabilities   map[string]json.RawMessage
-	onDiagnostics  func(Diagnostics)
-	onMessage      func(string)
-	handlerMu      sync.RWMutex
-	onInlayRefresh func()
-	watchedFiles   map[string][]FileSystemWatcher
-	incremental    bool
-	synced         map[string]syncedBuffer
-	once           sync.Once
-	failure        sync.Once
-	writeTimeout   time.Duration
+	conn               *jsonrpc2.Conn
+	rw                 io.ReadWriteCloser
+	cmd                *exec.Cmd
+	stderr             *TailBuffer
+	closeExtra         func()
+	ctx                context.Context
+	cancel             context.CancelFunc
+	queueMu            sync.Mutex
+	jobs               []job
+	wake               chan struct{}
+	active             chan struct{}
+	requestID          uint64
+	done               chan struct{}
+	root               string
+	targetOS           string
+	settings           map[string]any
+	Capabilities       map[string]json.RawMessage
+	onDiagnostics      func(Diagnostics)
+	onMessage          func(string)
+	handlerMu          sync.RWMutex
+	onInlayRefresh     func()
+	onProgress         func()
+	onCapabilityChange func()
+	watchedFiles       map[string][]FileSystemWatcher
+	dynamicCompletion  map[string]completionProviderOptions
+	docLangs           map[string]string
+	progressTokens     map[string]string
+	progressOrder      []string
+	incremental        bool
+	synced             map[string]syncedBuffer
+	once               sync.Once
+	failure            sync.Once
+	writeTimeout       time.Duration
+	resolvedPath       string
+	resolvedSource     toolpath.Source
+	resolvedDetail     string
+	resolvedCmd        string
+	usedFallback       bool
+}
+
+// StartOptions configures layered executable resolution for a local LSP server.
+type StartOptions struct {
+	Resolver      *toolpath.Resolver
+	Trusted       bool
+	PythonPath    string
+	ExtraPaths    []string
+	ToolOverrides map[string]string
+}
+
+// SetResolvedInfo records executable resolution metadata (used by Remote-SSH
+// stream-backed clients as well as local clients).
+func (c *Client) SetResolvedInfo(path string, source toolpath.Source, detail, cmd string, fallback bool) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.resolvedPath = path
+	c.resolvedSource = source
+	c.resolvedDetail = detail
+	c.resolvedCmd = cmd
+	c.usedFallback = fallback
+	c.handlerMu.Unlock()
+}
+
+// ResolvedPath returns the resolved binary path backing this LSP client.
+func (c *Client) ResolvedPath() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.resolvedPath
+}
+
+// ResolvedTag returns the resolution tier badge (e.g. "[project: .venv/bin]").
+func (c *Client) ResolvedTag() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	if c.resolvedSource == "" {
+		return ""
+	}
+	return (toolpath.Resolution{Source: c.resolvedSource, SourceDetail: c.resolvedDetail}).Tag()
+}
+
+// ResolvedCommand returns the command name that matched (may differ from primary when a fallback ran).
+func (c *Client) ResolvedCommand() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.resolvedCmd
+}
+
+// UsedFallback reports whether this client started via a fallback server candidate.
+func (c *Client) UsedFallback() bool {
+	if c == nil {
+		return false
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.usedFallback
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server
@@ -334,6 +551,69 @@ func (c *Client) SetInlayRefreshHandler(fn func()) {
 	c.handlerMu.Unlock()
 }
 
+// TargetOS returns the OS path semantics used by this language server.
+func (c *Client) TargetOS() string {
+	if c != nil && c.targetOS != "" {
+		return c.targetOS
+	}
+	return runtime.GOOS
+}
+
+// URI encodes path for this language server's operating system.
+func (c *Client) URI(path string) string {
+	return URIForOS(path, c.TargetOS())
+}
+
+// Path decodes a file:// URI returned by this language server.
+func (c *Client) Path(uri string) string {
+	return PathForOS(uri, c.TargetOS())
+}
+
+func (c *Client) cleanPath(path string) string {
+	if c.TargetOS() != "windows" {
+		return stdpath.Clean(path)
+	}
+	return filepath.Clean(path)
+}
+
+// SetProgressHandler registers a callback invoked whenever active LSP
+// $/progress work-done state changes (begin/report/end).
+func (c *Client) SetProgressHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onProgress = fn
+	c.handlerMu.Unlock()
+}
+
+// SetCapabilityChangeHandler registers a callback invoked when dynamic
+// textDocument/completion capabilities are registered or unregistered.
+func (c *Client) SetCapabilityChangeHandler(fn func()) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.onCapabilityChange = fn
+	c.handlerMu.Unlock()
+}
+
+// ProgressStatus returns the most recent active work-done progress title
+// reported by the server via $/progress, or "" when idle.
+func (c *Client) ProgressStatus() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	for i := len(c.progressOrder) - 1; i >= 0; i-- {
+		if title := strings.TrimSpace(c.progressTokens[c.progressOrder[i]]); title != "" {
+			return title
+		}
+	}
+	return ""
+}
+
 // RecentStderr returns up to the last 16 KiB of stderr written by a local or remote LSP process.
 func (c *Client) RecentStderr() string {
 	if c == nil || c.stderr == nil {
@@ -343,7 +623,35 @@ func (c *Client) RecentStderr() string {
 }
 
 func Start(parent context.Context, root string, s config.Server, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	expanded, cacheDir, err := config.ExpandServerTemplates(root, s, "")
+	return StartWithOptions(parent, root, s, StartOptions{}, onDiagnostics, onMessage)
+}
+
+// StartWithOptions resolves s (including fallbacks) via opts.Resolver and
+// launches the language server with enriched child PATH and optional server Env.
+func StartWithOptions(parent context.Context, root string, s config.Server, opts StartOptions, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = toolpath.FromContext(parent)
+	}
+	primary, fallbacks := s.ToCandidates()
+	res, err := resolver.Resolve(toolpath.ResolveRequest{
+		Primary:           primary,
+		Fallbacks:         fallbacks,
+		WorkspaceRoot:     root,
+		Trusted:           opts.Trusted,
+		AllowProjectLocal: true,
+		PythonPath:        opts.PythonPath,
+		ExtraPaths:        opts.ExtraPaths,
+		ToolOverrides:     opts.ToolOverrides,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	chosen := s
+	chosen.Command = res.Path
+	chosen.Args = append([]string(nil), res.Args...)
+	expanded, cacheDir, err := config.ExpandServerTemplates(root, chosen, "")
 	if err != nil {
 		return nil, err
 	}
@@ -352,10 +660,11 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 			return nil, fmt.Errorf("create LSP cache directory: %w", err)
 		}
 	}
-	s = expanded
+	chosen = expanded
 	ctx, cancel := context.WithCancel(parent)
-	cmd := exec.CommandContext(ctx, s.Command, s.Args...)
+	cmd := exec.CommandContext(ctx, chosen.Command, chosen.Args...)
 	cmd.Dir = root
+	cmd.Env = toolpath.ApplyEnv(os.Environ(), res.EnvPATH, resolver.ClientEnv(), chosen.Env)
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		cancel()
@@ -375,7 +684,12 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		cancel()
 		return nil, e
 	}
-	return startClient(ctx, cancel, root, s, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	client, err := startClient(ctx, cancel, root, runtime.GOOS, chosen, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	if err != nil {
+		return nil, err
+	}
+	client.SetResolvedInfo(res.Path, res.Source, res.SourceDetail, res.Command, res.UsedFallback)
+	return client, nil
 }
 
 // StartStream initializes an LSP client over an already-connected bidirectional
@@ -387,15 +701,25 @@ func StartStream(parent context.Context, root string, s config.Server, rw io.Rea
 // StartStreamWithStderr initializes a stream-backed LSP client while attaching
 // a shared bounded stderr TailBuffer populated by remote stderr notifications.
 func StartStreamWithStderr(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	return StartStreamWithOS(parent, root, runtime.GOOS, s, rw, stderr, wait, closeExtra, onDiagnostics, onMessage)
+}
+
+// StartStreamWithOS initializes a stream-backed LSP client targeting targetOS
+// (for example, "linux" when a Windows client connects to a Remote-SSH Linux
+// language server) so file:// URIs use the server's path conventions.
+func StartStreamWithOS(parent context.Context, root, targetOS string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	return startClient(ctx, cancel, root, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
+	return startClient(ctx, cancel, root, targetOS, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
 }
 
 // testConnOpts allows white-box tests to attach jsonrpc2.ConnOpt hooks.
 var testConnOpts []jsonrpc2.ConnOpt
 
-func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, stderr *TailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
+func startClient(ctx context.Context, cancel context.CancelFunc, root, targetOS string, s config.Server, cmd *exec.Cmd, stderr *TailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, targetOS: targetOS, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	opts = append(opts, testConnOpts...)
@@ -439,14 +763,34 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	if localPID {
 		processID = os.Getpid()
 	}
-	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
+	params := map[string]any{"processId": processID, "rootUri": c.URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": c.URI(root), "name": baseForOS(root, c.targetOS)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
+		"window":    map[string]any{"workDoneProgress": true},
 		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
 		"textDocument": map[string]any{
 			"synchronization": map[string]any{"didSave": true},
-			"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false, "insertReplaceSupport": true}},
-			"hover":           map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
-			"inlayHint":       map[string]any{"dynamicRegistration": false},
+			"completion": map[string]any{
+				"dynamicRegistration": true,
+				"contextSupport":      true,
+				"completionItem": map[string]any{
+					"snippetSupport":       false,
+					"insertReplaceSupport": true,
+					"preselectSupport":     true,
+					"deprecatedSupport":    true,
+					"tagSupport":           map[string]any{"valueSet": []int{1}},
+					"labelDetailsSupport":  true,
+					"documentationFormat":  []string{"markdown", "plaintext"},
+					"resolveSupport":       map[string]any{"properties": []string{"documentation", "detail", "additionalTextEdits"}},
+				},
+				"completionItemKind": map[string]any{
+					"valueSet": []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25},
+				},
+				"completionList": map[string]any{
+					"itemDefaults": []string{"editRange", "insertTextFormat", "data"},
+				},
+			},
+			"hover":     map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint": map[string]any{"dynamicRegistration": false},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -532,8 +876,20 @@ func IsPermanentError(err error) bool {
 }
 
 func (c *Client) Supports(key string) bool {
+	if c == nil {
+		return false
+	}
 	raw := c.Capabilities[key]
-	return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
+	if len(raw) > 0 && string(raw) != "false" && string(raw) != "null" {
+		return true
+	}
+	if key == "completionProvider" {
+		c.handlerMu.RLock()
+		hasDyn := len(c.dynamicCompletion) > 0
+		c.handlerMu.RUnlock()
+		return hasDyn
+	}
+	return false
 }
 
 func (c *Client) SupportsCodeActionResolve() bool {
@@ -738,13 +1094,21 @@ func (c *Client) Request(parent context.Context, method string, p any, cb func(j
 	}
 }
 func (c *Client) Open(path, lang, contents string, version int) {
-	c.Notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": URI(path), "languageId": lang, "version": version, "text": contents}})
+	if path != "" {
+		c.handlerMu.Lock()
+		if c.docLangs == nil {
+			c.docLangs = make(map[string]string)
+		}
+		c.docLangs[c.cleanPath(path)] = lang
+		c.handlerMu.Unlock()
+	}
+	c.Notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": c.URI(path), "languageId": lang, "version": version, "text": contents}})
 }
 func (c *Client) Change(path, contents string, version int) {
 	c.change(path, version, []ContentChange{{Text: contents}})
 }
 func (c *Client) change(path string, version int, changes []ContentChange) {
-	params := &didChangeParams{TextDocument: versionedDocument{URI: URI(path), Version: version}, ContentChanges: changes}
+	params := &didChangeParams{TextDocument: versionedDocument{URI: c.URI(path), Version: version}, ContentChanges: changes}
 	if !c.enqueue(job{method: "textDocument/didChange", changePath: path, params: params}) && c.ctx.Err() == nil {
 		c.fail("Language server change queue overflow")
 	}
@@ -775,7 +1139,12 @@ func (c *Client) CloseDocument(path string) {
 	c.queueMu.Lock()
 	delete(c.synced, path)
 	c.queueMu.Unlock()
-	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": URI(path)}})
+	if path != "" {
+		c.handlerMu.Lock()
+		delete(c.docLangs, c.cleanPath(path))
+		c.handlerMu.Unlock()
+	}
+	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": c.URI(path)}})
 }
 func (c *Client) track(path string, b *text.Buffer) syncedBuffer {
 	c.queueMu.Lock()
@@ -859,8 +1228,12 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 		}
 		result = items
 	case "workspace/workspaceFolders":
-		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
+		result = []map[string]string{{"uri": c.URI(c.root), "name": baseForOS(c.root, c.targetOS)}}
 	case "window/workDoneProgress/create":
+	case "$/progress":
+		if req.Params != nil {
+			c.handleProgress(*req.Params)
+		}
 	case "workspace/inlayHint/refresh":
 		c.handlerMu.RLock()
 		fn := c.onInlayRefresh
@@ -892,11 +1265,88 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	}
 }
 
+type completionItemDefaults struct {
+	EditRange        json.RawMessage `json:"editRange,omitempty"`
+	InsertTextFormat int             `json:"insertTextFormat,omitempty"`
+	Data             json.RawMessage `json:"data,omitempty"`
+}
+
+func parseDefaultEditRange(raw json.RawMessage) (rng, ins, rep *Range) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" || trimmed[0] != '{' {
+		return nil, nil, nil
+	}
+	var insRep struct {
+		Insert  *Range `json:"insert"`
+		Replace *Range `json:"replace"`
+	}
+	if json.Unmarshal(trimmed, &insRep) == nil && (insRep.Insert != nil || insRep.Replace != nil) {
+		return nil, insRep.Insert, insRep.Replace
+	}
+	var single struct {
+		Start *Position `json:"start"`
+		End   *Position `json:"end"`
+	}
+	if json.Unmarshal(trimmed, &single) == nil && single.Start != nil && single.End != nil {
+		r := Range{Start: *single.Start, End: *single.End}
+		return &r, nil, nil
+	}
+	return nil, nil, nil
+}
+
+func cloneRangePtr(r *Range) *Range {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+// normalizeJSONRaw returns a trimmed copy of raw, or nil when raw is empty or JSON null.
+func normalizeJSONRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	return append(json.RawMessage(nil), trimmed...)
+}
+
+// mergeRawJSONField injects key=val into a JSON object raw message when key is
+// absent or null, preserving all other (including server-specific unknown) keys.
+func mergeRawJSONField(raw json.RawMessage, key string, val json.RawMessage) json.RawMessage {
+	trimmedRaw := bytes.TrimSpace(raw)
+	trimmedVal := bytes.TrimSpace(val)
+	if len(trimmedRaw) == 0 || trimmedRaw[0] != '{' || len(trimmedVal) == 0 || string(trimmedVal) == "null" {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedRaw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	if existing, ok := obj[key]; ok {
+		et := bytes.TrimSpace(existing)
+		if len(et) > 0 && string(et) != "null" {
+			return raw
+		}
+	}
+	obj[key] = append(json.RawMessage(nil), trimmedVal...)
+	merged, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return merged
+}
+
 func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return CompletionList{}, nil
 	}
-	decodeItems := func(rawItems []json.RawMessage) ([]Completion, error) {
+	decodeItems := func(rawItems []json.RawMessage, defaults *completionItemDefaults) ([]Completion, error) {
+		var defRange, defInsert, defReplace *Range
+		if defaults != nil && len(defaults.EditRange) > 0 {
+			defRange, defInsert, defReplace = parseDefaultEditRange(defaults.EditRange)
+		}
 		items := make([]Completion, 0, len(rawItems))
 		for _, ri := range rawItems {
 			var it Completion
@@ -904,27 +1354,123 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				return nil, err
 			}
 			it.Raw = append(json.RawMessage(nil), ri...)
+			it.Data = normalizeJSONRaw(it.Data)
+			if len(it.RawDocumentation) > 0 {
+				it.Documentation = parseDocumentation(it.RawDocumentation)
+			}
+			if it.IsDeprecated() {
+				it.Deprecated = true
+			}
+			if defaults != nil {
+				if it.InsertTextFormat == 0 && defaults.InsertTextFormat != 0 {
+					it.InsertTextFormat = defaults.InsertTextFormat
+				}
+				if len(it.Data) == 0 {
+					if defData := normalizeJSONRaw(defaults.Data); len(defData) > 0 {
+						it.Data = defData
+						it.Raw = mergeRawJSONField(it.Raw, "data", it.Data)
+					}
+				}
+				if it.TextEdit == nil && (defRange != nil || defInsert != nil || defReplace != nil) {
+					// Per LSP 3.17, itemDefaults.editRange uses textEditText and falls back
+					// directly to label (never insertText).
+					newText := it.TextEditText
+					if newText == "" {
+						newText = it.Label
+					}
+					it.TextEdit = &CompletionTextEdit{
+						Range:   cloneRangePtr(defRange),
+						Insert:  cloneRangePtr(defInsert),
+						Replace: cloneRangePtr(defReplace),
+						NewText: newText,
+					}
+				}
+			}
 			items = append(items, it)
 		}
 		return items, nil
 	}
-	if raw[0] == '[' {
+	if trimmed[0] == '[' {
 		var rawItems []json.RawMessage
-		if err := json.Unmarshal(raw, &rawItems); err != nil {
+		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
 			return CompletionList{}, err
 		}
-		items, err := decodeItems(rawItems)
+		items, err := decodeItems(rawItems, nil)
 		return CompletionList{Items: items}, err
 	}
 	var envelope struct {
-		IsIncomplete bool              `json:"isIncomplete"`
-		Items        []json.RawMessage `json:"items"`
+		IsIncomplete bool                    `json:"isIncomplete"`
+		ItemDefaults *completionItemDefaults `json:"itemDefaults,omitempty"`
+		Items        []json.RawMessage       `json:"items"`
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return CompletionList{}, err
 	}
-	items, err := decodeItems(envelope.Items)
+	items, err := decodeItems(envelope.Items, envelope.ItemDefaults)
 	return CompletionList{IsIncomplete: envelope.IsIncomplete, Items: items}, err
+}
+
+func (c *Client) handleProgress(params json.RawMessage) {
+	var p struct {
+		Token json.RawMessage `json:"token"`
+		Value struct {
+			Kind    string `json:"kind"`
+			Title   string `json:"title"`
+			Message string `json:"message"`
+		} `json:"value"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &p) != nil {
+		return
+	}
+	token := strings.TrimSpace(string(p.Token))
+	if token == "" || token == "null" {
+		return
+	}
+	changed := false
+	var cb func()
+	c.handlerMu.Lock()
+	switch p.Value.Kind {
+	case "begin":
+		if c.progressTokens == nil {
+			c.progressTokens = make(map[string]string)
+		}
+		title := strings.TrimSpace(p.Value.Title)
+		if title == "" {
+			title = "indexing"
+		}
+		if _, exists := c.progressTokens[token]; !exists {
+			c.progressOrder = append(c.progressOrder, token)
+		}
+		if c.progressTokens[token] != title {
+			c.progressTokens[token] = title
+			changed = true
+		}
+	case "report":
+		if c.progressTokens != nil {
+			if _, exists := c.progressTokens[token]; exists {
+				if msg := strings.TrimSpace(p.Value.Message); msg != "" && c.progressTokens[token] == "indexing" {
+					c.progressTokens[token] = msg
+					changed = true
+				}
+			}
+		}
+	case "end":
+		if _, exists := c.progressTokens[token]; exists {
+			delete(c.progressTokens, token)
+			for i, t := range c.progressOrder {
+				if t == token {
+					c.progressOrder = append(c.progressOrder[:i], c.progressOrder[i+1:]...)
+					break
+				}
+			}
+			changed = true
+		}
+	}
+	cb = c.onProgress
+	c.handlerMu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
 }
 func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
 	list, err := ParseCompletionList(raw)

@@ -22,6 +22,7 @@ type AttachConnection struct {
 	RemoteTTY   *RemoteTty
 	TargetDir   string
 	TargetFile  string
+	ToolEnv     map[string]string
 	Multiplexer string
 }
 
@@ -415,6 +416,7 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 		RemoteTTY:   rt,
 		TargetDir:   CanonicalPath(hello.TargetDir),
 		TargetFile:  CanonicalPath(hello.TargetFile),
+		ToolEnv:     FilterToolEnv(hello.ToolEnv),
 		Multiplexer: string(clipboard.ParseMultiplexer(hello.Multiplexer)),
 	}
 	select {

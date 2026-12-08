@@ -26,9 +26,9 @@ type BuildInfo struct {
 }
 
 var currentBuildInfo = BuildInfo{
-	Version:       "0.5.7",
+	Version:       "0.6.0",
 	RawBuildID:    "dev",
-	ServerBuildID: "0.5.7-dev",
+	ServerBuildID: "0.6.0-dev",
 }
 
 // SetBuildInfo configures the version/build identity used when deploying remote servers.
@@ -376,6 +376,7 @@ func (a *App) beginRemoteConnect(target sshcfg.Target, trustExplicit bool) {
 	opts := sshclient.ConnectOptions{
 		Target:         target,
 		Config:         a.cfg,
+		ToolResolver:   a.localToolResolver(),
 		Version:        currentBuildInfo.Version,
 		RawBuildID:     currentBuildInfo.RawBuildID,
 		ServerBuildID:  currentBuildInfo.ServerBuildID,
@@ -586,6 +587,7 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 	})
 
 	a.ws = rb
+	a.configureWorkspaceTools()
 	if oldWS != nil && oldWS != rb {
 		_ = oldWS.Close()
 	}
@@ -597,14 +599,14 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 			remotePath = "/"
 		}
 	} else if strings.HasPrefix(remotePath, "~/") {
-		remotePath = filepath.Join(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
+		remotePath = a.pathJoin(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
 	}
 
 	var openFile string
 	if st, err := rb.Stat(a.ctx, remotePath); err == nil {
 		if !st.IsDir {
 			openFile = remotePath
-			remotePath = filepath.Dir(remotePath)
+			remotePath = a.pathDir(remotePath)
 		}
 	} else {
 		// Fallback to remote home if requested path doesn't exist yet.
@@ -654,7 +656,8 @@ func (a *App) disconnectRemote() {
 		if rb, ok := oldWS.(*sshclient.RemoteBackend); ok {
 			a.ensureRemote().lastLog = rb.Logs()
 		}
-		a.ws = workspace.NewLocalBackend()
+		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
+		a.configureWorkspaceTools()
 		if oldWS != nil {
 			_ = oldWS.Close()
 		}
@@ -754,6 +757,7 @@ func (a *App) confirmKillRemoteServer(target sshcfg.Target) {
 			opts := sshclient.ConnectOptions{
 				Target:        target,
 				Config:        a.cfg,
+				ToolResolver:  a.localToolResolver(),
 				Version:       currentBuildInfo.Version,
 				ServerBuildID: currentBuildInfo.ServerBuildID,
 			}
@@ -803,15 +807,21 @@ func (a *App) recordRecentRemote(t workspace.Target, remotePath string) {
 
 func (a *App) showDoctor() {
 	ws := a.workspace()
+	opts := config.DoctorOptions{
+		WorkspaceRoot: a.root,
+		Trusted:       !a.readOnly && a.isFolderTrusted(a.root),
+		HostAlias:     ws.Target().HostKey(),
+	}
 	if !ws.Target().IsRemote {
-		a.showText("Dependencies", config.Doctor(a.cfg))
+		opts.Resolver = ws.ToolResolver()
+		a.showText("Dependencies", config.DoctorWithOptions(a.cfg, opts))
 		return
 	}
 	a.notify("Checking remote dependencies…")
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
-		out, err := ws.Doctor(ctx, a.cfg)
+		out, err := ws.DoctorWithOptions(ctx, a.cfg, opts)
 		a.post(func() {
 			if err != nil {
 				a.showError(err)

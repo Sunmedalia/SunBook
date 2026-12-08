@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -564,7 +565,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	if err != nil || !bytes.Equal(diskBytes, []byte("\ufeffbar_three\r\nbar_four\r\n")) {
 		t.Fatalf("unopened BOM/CRLF replacement mismatch: %q %v", diskBytes, err)
 	}
-	if st, err := os.Stat(unopenedCRLF); err != nil || st.Mode().Perm() != 0750 {
+	if st, err := os.Stat(unopenedCRLF); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0750) {
 		t.Fatalf("unopened file permissions changed: %v %v", st, err)
 	}
 	// Dirty buffer and its disk file must remain untouched.

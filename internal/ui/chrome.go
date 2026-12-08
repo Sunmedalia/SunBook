@@ -466,6 +466,14 @@ func (a *App) drawStatus(width, y int) {
 			a.buttons = append(a.buttons, button{rect: rect{leftX, y, cmW, 1}, Command: "view.copyMode", Hint: "Copy Mode active · Drag inside content boxes to select & copy · click or " + a.copyModeToggleHint() + " / Esc to exit"})
 			leftX += cmW + 1
 		}
+		shLabel := " SHEET "
+		shW := text.Width(shLabel, 4)
+		if leftX+shW < rightX-1 {
+			shStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+			a.put(leftX, y, shW, shLabel, shStyle)
+			a.buttons = append(a.buttons, button{rect: rect{leftX, y, shW, 1}, Command: "view.copySheet", Hint: "Open Native Copy Sheet for clean browser drag-select (" + a.copySheetToggleHint() + " or n)"})
+			leftX += shW + 1
+		}
 	}
 	if a.maximizedPaneID != 0 {
 		zLabel := "ZOOM"

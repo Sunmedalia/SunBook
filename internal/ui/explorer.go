@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -51,9 +52,10 @@ func (a *App) applyTreeFilter() {
 		} else {
 			for _, e := range a.treeAll {
 				if !e.Dir {
-					rel, _ := filepath.Rel(a.root, e.Path)
-					if fuzzy(filepath.ToSlash(rel), query) {
-						e.Name = filepath.ToSlash(rel)
+					rel, _ := a.pathRel(a.root, e.Path)
+					slashRel := a.pathToSlash(rel)
+					if fuzzy(slashRel, query) {
+						e.Name = slashRel
 						e.Depth = 0
 						a.tree = append(a.tree, e)
 					}
@@ -91,7 +93,7 @@ func (a *App) selectTree(index int) {
 	a.treeSelected, a.treePath = index, entry.Path
 	a.newFileDir = entry.Path
 	if !entry.Dir {
-		a.newFileDir = filepath.Dir(entry.Path)
+		a.newFileDir = a.pathDir(entry.Path)
 	}
 }
 
@@ -139,7 +141,7 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 	var index fileIndex
 	if err == nil {
 		var ok bool
-		index, ok = buildFileIndex(req.ctx, req.root, files)
+		index, ok = buildFileIndexFor(req.ctx, req.root, files, usesRemotePOSIXTarget(req.ws.Target()))
 		if !ok {
 			return
 		}
@@ -231,9 +233,22 @@ type fileIndex struct {
 }
 
 func newFileIndex(root string, paths []string) fileIndex {
+	return newFileIndexFor(root, paths, false)
+}
+
+func newFileIndexFor(root string, paths []string, remote bool) fileIndex {
 	n := len(paths)
 	index := fileIndex{Paths: paths, Rel: make([]string, n), Keys: make([]string, n), Names: make([]string, n), Bases: make([]string, n)}
 	for i, path := range paths {
+		if remote {
+			if rel, err := posixRel(root, path); err == nil {
+				index.Rel[i] = rel
+				index.Keys[i] = strings.ToLower(rel)
+			}
+			index.Names[i] = stdpath.Base(path)
+			index.Bases[i] = stdpath.Base(index.Keys[i])
+			continue
+		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
 			index.Keys[i] = strings.ToLower(filepath.ToSlash(rel))
@@ -245,6 +260,10 @@ func newFileIndex(root string, paths []string) fileIndex {
 }
 
 func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex, bool) {
+	return buildFileIndexFor(ctx, root, paths, false)
+}
+
+func buildFileIndexFor(ctx context.Context, root string, paths []string, remote bool) (fileIndex, bool) {
 	if ctx.Err() != nil {
 		return fileIndex{}, false
 	}
@@ -257,6 +276,15 @@ func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex
 	for i, path := range paths {
 		if i&255 == 0 && ctx.Err() != nil {
 			return fileIndex{}, false
+		}
+		if remote {
+			if rel, err := posixRel(root, path); err == nil {
+				index.Rel[i] = rel
+				index.Keys[i] = strings.ToLower(rel)
+			}
+			index.Names[i] = stdpath.Base(path)
+			index.Bases[i] = stdpath.Base(index.Keys[i])
+			continue
 		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
@@ -307,8 +335,13 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 		return nil
 	}
 	tree := make([]treeEntry, 0, len(matches))
+	remotePOSIX := a.usesRemotePOSIXPaths()
 	for _, i := range matches {
-		tree = append(tree, treeEntry{Path: index.Paths[i], Name: filepath.ToSlash(index.Rel[i])})
+		name := index.Rel[i]
+		if !remotePOSIX {
+			name = filepath.ToSlash(name)
+		}
+		tree = append(tree, treeEntry{Path: index.Paths[i], Name: name})
 	}
 	return tree
 }

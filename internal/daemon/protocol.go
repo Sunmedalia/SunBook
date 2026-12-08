@@ -137,6 +137,7 @@ type HelloRequest struct {
 	PixelWidth      int               `json:"pixelWidth,omitempty"`
 	PixelHeight     int               `json:"pixelHeight,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
+	ToolEnv         map[string]string `json:"toolEnv,omitempty"`
 	Multiplexer     string            `json:"multiplexer,omitempty"`
 }
 
@@ -208,6 +209,57 @@ func CollectClientEnv() map[string]string {
 		}
 	}
 	return env
+}
+
+// clientToolEnvAllowlist lists toolchain & runtime environment variables
+// forwarded on daemon attach to update SunBook's layered tool resolver without
+// mutating global terminal state.
+var clientToolEnvAllowlist = []string{
+	"HOME",
+	"PATH",
+	"VIRTUAL_ENV",
+	"CONDA_PREFIX",
+	"PYENV_VERSION",
+	"GOPATH",
+	"GOROOT",
+	"CARGO_HOME",
+	"RUSTUP_HOME",
+	"NVM_DIR",
+	"PNPM_HOME",
+	"MISE_DATA_DIR",
+	"ASDF_DATA_DIR",
+	"UV_TOOL_BIN_DIR",
+	"XDG_DATA_HOME",
+}
+
+// CollectClientToolEnv captures the attaching client's live toolchain
+// environment variables.
+func CollectClientToolEnv() map[string]string {
+	env := make(map[string]string, len(clientToolEnvAllowlist))
+	for _, key := range clientToolEnvAllowlist {
+		if val, ok := os.LookupEnv(key); ok && val != "" {
+			env[key] = val
+		}
+	}
+	return env
+}
+
+// FilterToolEnv returns a sanitized copy of env containing only allowed
+// toolchain variables.
+func FilterToolEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(clientToolEnvAllowlist))
+	for _, key := range clientToolEnvAllowlist {
+		if val, ok := env[key]; ok && val != "" {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // WriteFrame writes a single framed message (1-byte type + 4-byte length + payload).

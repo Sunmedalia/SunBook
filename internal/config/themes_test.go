@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -119,9 +120,9 @@ func TestThemeSelectionPersistsWithoutChangingOtherSettings(t *testing.T) {
 	if string(values["future"]) == "" {
 		t.Fatal("save dropped unknown config keys")
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0640 {
-		t.Fatal("save changed file permissions", info.Mode())
+	info, err := os.Stat(path)
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
+		t.Fatal("save changed file permissions", info.Mode(), err)
 	}
 	missing := filepath.Join(t.TempDir(), "SunBook", "config.json")
 	if err := SaveTheme(missing, "nord"); err != nil {

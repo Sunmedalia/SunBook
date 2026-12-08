@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -59,6 +60,9 @@ func TestParseSHA256Sums(t *testing.T) {
 }
 
 func TestMockSSHFullBootstrapDeployAttachReuseAndKill(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mock ssh script test")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -218,6 +222,9 @@ exec /bin/sh -c "$cmd"
 }
 
 func TestReconnectRetiresOldTransportAndSerializesConcurrentDisconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mock ssh script test")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -427,6 +434,9 @@ exec /bin/sh -c "$cmd"
 }
 
 func TestFallbackSocketsIsolatedAcrossLongRemoteHomes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mock ssh script test")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

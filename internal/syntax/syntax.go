@@ -199,6 +199,95 @@ func (d *Document) HighlightRange(startByte, endByte int) []Span {
 	return collectSpans(cursor, startByte, endByte)
 }
 
+// NonCodeRanges returns sorted, non-overlapping comment and string literal byte
+// ranges intersecting [startByte, endByte) from the parsed Tree-sitter AST.
+// Embedded code interpolations (such as JS/TS template_substitution or Python
+// interpolation) are excluded from the returned ranges so expressions inside
+// template strings remain visible as code.
+func (d *Document) NonCodeRanges(startByte, endByte int) []ByteRange {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	if startByte < 0 {
+		startByte = 0
+	}
+	if endByte > len(d.source) {
+		endByte = len(d.source)
+	}
+	if startByte >= endByte {
+		return nil
+	}
+	var out []ByteRange
+	appendClipped := func(s, e int) {
+		s = max(s, startByte)
+		e = min(e, endByte)
+		if s >= e {
+			return
+		}
+		if n := len(out); n > 0 && s <= out[n-1].End {
+			if e > out[n-1].End {
+				out[n-1].End = e
+			}
+			return
+		}
+		out = append(out, ByteRange{Start: s, End: e})
+	}
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		ns, ne := int(n.StartByte()), int(n.EndByte())
+		if ne <= startByte || ns >= endByte || ne <= ns {
+			return
+		}
+		nt := n.Type(d.lang)
+		switch nt {
+		case "comment", "line_comment", "block_comment",
+			"string_literal", "raw_string_literal", "interpreted_string_literal",
+			"heredoc_body", "char_literal", "rune_literal", "system_lib_string", "regex", "jsx_text":
+			appendClipped(ns, ne)
+			return
+		case "string", "template_string":
+			// Exclude literal segments while leaving interpolation expressions as code.
+			cur := ns
+			count := n.NamedChildCount()
+			for i := 0; i < count; i++ {
+				ch := n.NamedChild(i)
+				if ch == nil {
+					continue
+				}
+				ct := ch.Type(d.lang)
+				if ct == "template_substitution" || ct == "interpolation" {
+					cs, ce := int(ch.StartByte()), int(ch.EndByte())
+					if cs > cur {
+						appendClipped(cur, cs)
+					}
+					walk(ch)
+					if ce > cur {
+						cur = ce
+					}
+				}
+			}
+			if cur < ne {
+				appendClipped(cur, ne)
+			}
+			return
+		}
+		count := n.NamedChildCount()
+		for i := 0; i < count; i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(d.tree.RootNode())
+	return out
+}
+
 // HighlightAll highlights the entire parsed tree.
 func (d *Document) HighlightAll() []Span {
 	if d == nil {

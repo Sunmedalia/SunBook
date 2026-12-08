@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -192,6 +193,11 @@ func newWebSSHTestApp(t *testing.T, termName, daReply string) (*App, *webSSHPipe
 	if err != nil {
 		scr.Fini()
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Simulate a headless host with no local desktop clipboard; Windows uses
+		// Win32 APIs directly instead of PATH utilities like pbcopy/xclip.
+		a.clipboardWriteFn = func(string) bool { return false }
 	}
 	t.Cleanup(func() { a.Close(); scr.Fini() })
 	a.draw()
@@ -463,6 +469,9 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if runtime.GOOS == "windows" {
+			a.clipboardWriteFn = func(string) bool { return false }
+		}
 		t.Cleanup(func() { a.Close() })
 
 		if got := a.osc52Capability(); got != osc52Unsupported {
@@ -547,6 +556,9 @@ func TestOSC52FallbackNotificationsAndBoundaries(t *testing.T) {
 	})
 
 	t.Run("daemon takeover does not leak pending or queued OSC 52 to new client", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell clipboard helper test")
+		}
 		sleepPath, err := exec.LookPath("sleep")
 		if err != nil {
 			t.Fatalf("sleep not found in PATH: %v", err)

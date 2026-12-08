@@ -3,8 +3,8 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/syntax"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -298,6 +299,7 @@ func (a *App) startLanguage(d *editor.Document) {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
 			a.opened[d] = c
 			a.scheduleInlayHints(d, -1, -1, true, true)
+			a.syncCompletionForLSPClient(d, c)
 		}
 		return
 	}
@@ -312,6 +314,11 @@ func (a *App) startLanguage(d *editor.Document) {
 		return
 	}
 	server := rl.Server
+	if server.Disabled {
+		a.clientConfigs[key] = rl.ConfigDigest
+		a.serverErrors[key] = "Disabled in configuration"
+		return
+	}
 	if server.Command == "" {
 		a.clientConfigs[key] = rl.ConfigDigest
 		a.serverErrors[key] = "No language server configured"
@@ -342,6 +349,7 @@ func (a *App) startLanguage(d *editor.Document) {
 	root := a.root
 	seq := a.languageSeq
 	keySeq := a.languageKeySeq[key]
+	execOpts := a.currentToolExecOptions()
 	go func() {
 		defer func() {
 			if prevDone != nil {
@@ -359,13 +367,13 @@ func (a *App) startLanguage(d *editor.Document) {
 				return
 			}
 		}
-		client, err := ws.StartLSP(startCtx, root, server, func(diag lsp.Diagnostics) {
+		client, err := ws.StartLSPWithOptions(startCtx, root, server, execOpts, func(diag lsp.Diagnostics) {
 			a.post(func() {
 				if a.root != root || a.languageSeq != seq || a.languageKeySeq[key] != keySeq {
 					return
 				}
 				for _, d := range a.docs {
-					if lsp.URI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
+					if a.lspURI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
 						a.diagnostics[diag.URI] = diag
 						a.reconcileProblemsCopySelection()
 						a.cachedDiagnostics(d)
@@ -403,10 +411,17 @@ func (a *App) startLanguage(d *editor.Document) {
 			if err != nil {
 				delete(a.startCancels, key)
 				a.serverErrors[key] = err.Error()
-				a.notify("LSP: " + err.Error() + " · editing remains available")
+				if errors.Is(err, toolpath.ErrNotFound) {
+					a.serverMissing[key] = true
+					a.notify(fmt.Sprintf("LSP: %s (%s) not found · F1 → Tools: Manage Language Servers & Tools · editing remains available", key, server.Command))
+				} else {
+					delete(a.serverMissing, key)
+					a.notify("LSP: " + err.Error() + " · editing remains available")
+				}
 				accepted <- true
 				return
 			}
+			delete(a.serverMissing, key)
 			a.clients[key] = client
 			delete(a.clientStderrs, key)
 			client.SetInlayRefreshHandler(func() {
@@ -415,6 +430,26 @@ func (a *App) startLanguage(d *editor.Document) {
 						return
 					}
 					a.refreshAllInlayHints()
+				})
+			})
+			client.SetProgressHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					a.invalidate()
+				})
+			})
+			client.SetCapabilityChangeHandler(func() {
+				a.postQuiet(func() {
+					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
+						return
+					}
+					for doc, openedClient := range a.opened {
+						if openedClient == client {
+							a.syncCompletionForLSPClient(doc, client)
+						}
+					}
 				})
 			})
 			accepted <- true
@@ -436,9 +471,16 @@ func (a *App) startLanguage(d *editor.Document) {
 						for doc, c := range a.opened {
 							if c == client {
 								delete(a.opened, doc)
-								delete(a.diagnostics, lsp.URI(doc.Path))
+								delete(a.diagnostics, a.lspURI(doc.Path))
 								delete(a.diagnosticCache, doc)
 								a.clearInlayHints(doc)
+								a.cancelCompletionAcceptForDoc(doc)
+								if a.completionReq != nil && a.completionReq.Doc == doc {
+									a.cancelCompletion()
+								}
+								if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
+									a.dismissCompletion()
+								}
 							}
 						}
 						a.notify(a.serverErrors[key])
@@ -479,7 +521,7 @@ func (a *App) request(method, capability string, extra map[string]any, done func
 		a.notify("Language server does not support " + method)
 		return
 	}
-	params := map[string]any{"textDocument": map[string]any{"uri": lsp.URI(d.Path)}, "position": lsp.At(d.Buffer, a.view().Head())}
+	params := map[string]any{"textDocument": map[string]any{"uri": a.lspURI(d.Path)}, "position": lsp.At(d.Buffer, a.view().Head())}
 	for k, v := range extra {
 		params[k] = v
 	}
@@ -517,7 +559,7 @@ func (a *App) definition(references bool) {
 			return
 		}
 		open := func(l lsp.Location) {
-			p := lsp.Path(l.URI)
+			p := a.lspPath(l.URI)
 			if p == "" {
 				a.notify("Only local file locations are supported")
 				return
@@ -538,8 +580,8 @@ func (a *App) definition(references bool) {
 		var items []item
 		for _, loc := range locs {
 			loc := loc
-			p := lsp.Path(loc.URI)
-			rel, _ := filepath.Rel(a.root, p)
+			p := a.lspPath(loc.URI)
+			rel, _ := a.pathRel(a.root, p)
 			items = append(items, item{
 				Label:  fmt.Sprintf("%s:%d:%d", rel, loc.Range.Start.Line+1, loc.Range.Start.Character+1),
 				Path:   p,
@@ -567,11 +609,12 @@ func (a *App) format() {
 		path := d.Path
 		root := a.root
 		ws := a.workspace()
+		execOpts := a.currentToolExecOptions()
 		a.notify("Formatting…")
 		go func() {
 			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 			defer cancel()
-			out, e := ws.FormatRuff(ctx, root, path, s)
+			out, e := ws.FormatRuffWithOptions(ctx, root, path, s, execOpts)
 			a.post(func() {
 				if e != nil {
 					a.notify(e.Error())
@@ -648,7 +691,7 @@ func (a *App) codeActions() {
 	}
 	lo, hi := a.view().Selections[0].Range()
 	rng := lsp.Range{Start: lsp.At(d.Buffer, lo), End: lsp.At(d.Buffer, hi)}
-	uri := lsp.URI(d.Path)
+	uri := a.lspURI(d.Path)
 	diags := make([]lsp.Diagnostic, 0)
 	for _, diag := range a.diagnostics[uri].Diagnostics {
 		dLo := lsp.Offset(d.Buffer, diag.Range.Start)
@@ -754,7 +797,7 @@ func (a *App) runCodeAction(d *editor.Document, c *lsp.Client, version int, act 
 }
 
 func (a *App) applyCodeActionEdit(d *editor.Document, title string, ws lsp.WorkspaceEdit) {
-	uri := lsp.URI(d.Path)
+	uri := a.lspURI(d.Path)
 	singleFile := true
 	var docEdits []lsp.TextEdit
 	for target, edits := range ws.Changes {
@@ -813,7 +856,7 @@ func (a *App) documentSymbols() {
 		return
 	}
 	version := d.Buffer.Version
-	params := map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}}
+	params := map[string]any{"textDocument": map[string]string{"uri": a.lspURI(d.Path)}}
 	c.Request(a.ctx, "textDocument/documentSymbol", params, func(raw json.RawMessage, err error) {
 		a.post(func() {
 			if err != nil {
@@ -895,7 +938,7 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 		}
 		if dc.TextDocument.Version != nil {
 			for _, d := range a.docs {
-				if lsp.URI(d.Path) == dc.TextDocument.URI && d.Buffer.Version != *dc.TextDocument.Version {
+				if a.lspURI(d.Path) == dc.TextDocument.URI && d.Buffer.Version != *dc.TextDocument.Version {
 					a.notify(title + " result is stale")
 					return
 				}
@@ -912,7 +955,7 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 	var all []pending
 	var body []string
 	for uri, edits := range changes {
-		path := lsp.Path(uri)
+		path := a.lspPath(uri)
 		if path == "" {
 			a.notify(title + " contains a non-local path")
 			return
@@ -947,7 +990,7 @@ func (a *App) previewWorkspaceEditTitled(title string, ws lsp.WorkspaceEdit) {
 			}
 		}
 		all = append(all, pending{d, d.Buffer.Version, es, opened})
-		rel, _ := filepath.Rel(a.root, path)
+		rel, _ := a.pathRel(a.root, path)
 		body = append(body, fmt.Sprintf("%s — %d edit(s)", rel, len(es)))
 		for _, e := range es {
 			r, _ := d.Buffer.Position(e.Start)

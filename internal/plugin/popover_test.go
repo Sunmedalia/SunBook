@@ -122,10 +122,7 @@ func TestPopoverJSONAndValidation(t *testing.T) {
 }
 
 func TestInvokePopoverRefreshValidationAndBusySkipping(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3Executable(t)
 	dir := filepath.Join(t.TempDir(), "pop-worker")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -250,10 +247,7 @@ drained:
 }
 
 func TestPopoverValidationErrorDoesNotRestartPlugin(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3Executable(t)
 	dir := filepath.Join(t.TempDir(), "pop-raw-invalid")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -358,10 +352,7 @@ for line in sys.stdin:
 }
 
 func TestPopoverDisplayWidthConsistencyWithPythonSDK(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3Executable(t)
 	samples := []string{
 		strings.Repeat("a", 24),
 		strings.Repeat("a", 25),
@@ -400,6 +391,7 @@ spec.loader.exec_module(mod)
 samples = json.loads(sys.stdin.read())
 print(json.dumps([mod._display_width(s) for s in samples]))
 `)
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 	cmd.Stdin = strings.NewReader(string(payload))
 	out, err := cmd.CombinedOutput()
 	if err != nil {

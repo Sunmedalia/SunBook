@@ -25,6 +25,7 @@ import (
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/remote/mux"
 	"sunbook/internal/sysmetrics"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -62,9 +63,6 @@ type Server struct {
 func Start(parent context.Context, opts Options) (*Server, error) {
 	if opts.SocketPath == "" {
 		return nil, errors.New("server socket path is required")
-	}
-	if !opts.SkipEnvProbe {
-		enrichLoginPATH()
 	}
 	if opts.Version == "" {
 		opts.Version = "dev"
@@ -125,11 +123,13 @@ func StartWithListener(parent context.Context, opts Options, ln net.Listener) (*
 }
 
 func startWithListener(parent context.Context, opts Options, token string, ln net.Listener) *Server {
+	localBackend := workspace.NewLocalBackend()
+	configureServerTools(localBackend, opts.SkipEnvProbe)
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
 		opts:     opts,
 		token:    token,
-		local:    workspace.NewLocalBackend(),
+		local:    localBackend,
 		metrics:  sysmetrics.NewCollector(150 * time.Millisecond),
 		ln:       ln,
 		ctx:      ctx,
@@ -345,40 +345,45 @@ type clientSession struct {
 
 	authed atomic.Bool
 
-	mu                 sync.Mutex
-	closed             bool
-	searches           map[uint64]context.CancelFunc
-	nextID             uint64
-	ptys               map[uint64]*managedPTY
-	lsps               map[uint64]*managedLSP
-	lspsByStream       map[uint32]*managedLSP
-	openingLSP         map[uint32]*openingLSPState
-	canceledLSPStreams map[uint32]struct{}
-	acps               map[uint64]*managedLSP
-	acpsByStream       map[uint32]*managedLSP
-	openingACP         map[uint32]*openingLSPState
-	canceledACPStreams map[uint32]struct{}
-	tunnels            map[uint32]*managedTunnel
+	mu                   sync.Mutex
+	closed               bool
+	searches             map[uint64]context.CancelFunc
+	toolInstalls         map[uint64]context.CancelFunc
+	canceledToolInstalls map[uint64]struct{}
+	sessionResolver      *toolpath.Resolver
+	nextID               uint64
+	ptys                 map[uint64]*managedPTY
+	lsps                 map[uint64]*managedLSP
+	lspsByStream         map[uint32]*managedLSP
+	openingLSP           map[uint32]*openingLSPState
+	canceledLSPStreams   map[uint32]struct{}
+	acps                 map[uint64]*managedLSP
+	acpsByStream         map[uint32]*managedLSP
+	openingACP           map[uint32]*openingLSPState
+	canceledACPStreams   map[uint32]struct{}
+	tunnels              map[uint32]*managedTunnel
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
 	ctx, cancel := context.WithCancel(srv.ctx)
 	return &clientSession{
-		srv:                srv,
-		mux:                m,
-		ctx:                ctx,
-		cancel:             cancel,
-		searches:           make(map[uint64]context.CancelFunc),
-		ptys:               make(map[uint64]*managedPTY),
-		lsps:               make(map[uint64]*managedLSP),
-		lspsByStream:       make(map[uint32]*managedLSP),
-		openingLSP:         make(map[uint32]*openingLSPState),
-		canceledLSPStreams: make(map[uint32]struct{}),
-		acps:               make(map[uint64]*managedLSP),
-		acpsByStream:       make(map[uint32]*managedLSP),
-		openingACP:         make(map[uint32]*openingLSPState),
-		canceledACPStreams: make(map[uint32]struct{}),
-		tunnels:            make(map[uint32]*managedTunnel),
+		srv:                  srv,
+		mux:                  m,
+		ctx:                  ctx,
+		cancel:               cancel,
+		searches:             make(map[uint64]context.CancelFunc),
+		toolInstalls:         make(map[uint64]context.CancelFunc),
+		canceledToolInstalls: make(map[uint64]struct{}),
+		ptys:                 make(map[uint64]*managedPTY),
+		lsps:                 make(map[uint64]*managedLSP),
+		lspsByStream:         make(map[uint32]*managedLSP),
+		openingLSP:           make(map[uint32]*openingLSPState),
+		canceledLSPStreams:   make(map[uint32]struct{}),
+		acps:                 make(map[uint64]*managedLSP),
+		acpsByStream:         make(map[uint32]*managedLSP),
+		openingACP:           make(map[uint32]*openingLSPState),
+		canceledACPStreams:   make(map[uint32]struct{}),
+		tunnels:              make(map[uint32]*managedTunnel),
 	}
 }
 
@@ -408,6 +413,11 @@ func (c *clientSession) close() {
 		cancel()
 	}
 	clear(c.searches)
+	for _, cancel := range c.toolInstalls {
+		cancel()
+	}
+	clear(c.toolInstalls)
+	clear(c.canceledToolInstalls)
 	ptys := make([]*managedPTY, 0, len(c.ptys))
 	for _, p := range c.ptys {
 		ptys = append(ptys, p)
@@ -479,7 +489,7 @@ func (p *managedPTY) stop() {
 	p.mu.Unlock()
 
 	if p.cmd != nil && p.cmd.Process != nil {
-		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)
+		signalProcessGroupHUP(p.cmd.Process.Pid)
 	}
 	if p.ptmx != nil {
 		_ = p.ptmx.Close()
@@ -491,17 +501,10 @@ func (p *managedPTY) stop() {
 	case <-p.done:
 	case <-time.After(300 * time.Millisecond):
 		if p.cmd != nil && p.cmd.Process != nil {
-			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+			signalProcessGroupKILL(p.cmd.Process.Pid)
+			_ = p.cmd.Process.Kill()
 		}
 	}
-}
-
-func processGroupAlive(pgid int) bool {
-	if pgid <= 0 {
-		return false
-	}
-	err := syscall.Kill(-pgid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func waitProcessGroupGone(pgid int, leaderDone <-chan struct{}, timeout time.Duration) bool {
@@ -536,12 +539,12 @@ func (l *managedLSP) stop() {
 		}
 		if l.cmd != nil && l.cmd.Process != nil {
 			pid := l.cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			signalProcessGroupTERM(pid)
 			if !waitProcessGroupGone(pid, l.done, 300*time.Millisecond) {
 				if l.cancel != nil {
 					l.cancel()
 				}
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				signalProcessGroupKILL(pid)
 				_ = l.cmd.Process.Kill()
 				waitProcessGroupGone(pid, l.done, 500*time.Millisecond)
 			}

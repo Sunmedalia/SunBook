@@ -187,6 +187,9 @@ func abbreviateTerminalName(name string, maxWidth int) string {
 	if text.Width(name, 4) <= maxWidth {
 		return name
 	}
+	if isWindowsDrivePrefix(name) {
+		return abbreviateTerminalPath(name, maxWidth)
+	}
 	if idx := strings.IndexByte(name, ':'); idx > 0 && idx < len(name)-1 {
 		hostPart := strings.TrimSpace(name[:idx])
 		pathPart := strings.TrimSpace(name[idx+1:])
@@ -204,10 +207,10 @@ func isTerminalPathLike(s string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+	if isWindowsDrivePrefix(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, `..\`) {
 		return true
 	}
-	return !strings.ContainsAny(s, " \t") && strings.Contains(s, "/")
+	return !strings.ContainsAny(s, " \t") && (strings.Contains(s, "/") || strings.Contains(s, `\`))
 }
 
 func abbreviateTerminalPath(p string, maxWidth int) string {
@@ -215,9 +218,14 @@ func abbreviateTerminalPath(p string, maxWidth int) string {
 	if text.Width(p, 4) <= maxWidth {
 		return p
 	}
-	trimmed := strings.TrimRight(p, "/")
+	sep := "/"
+	if strings.Contains(p, `\`) && !strings.Contains(p, "/") {
+		sep = `\`
+	}
+	norm := strings.ReplaceAll(p, `\`, "/")
+	trimmed := strings.TrimRight(norm, "/")
 	if trimmed == "" {
-		return "/"
+		return sep
 	}
 	if trimmed == "~" {
 		return "~"
@@ -229,13 +237,13 @@ func abbreviateTerminalPath(p string, maxWidth int) string {
 			if prevSlash := strings.LastIndexByte(rest, '/'); prevSlash >= 0 {
 				parent := rest[prevSlash+1:]
 				if parent != "" {
-					cand := parent + "/" + base
+					cand := parent + sep + base
 					if text.Width(cand, 4) <= maxWidth {
 						return cand
 					}
 				}
 			} else if rest != "" && rest != "." {
-				cand := rest + "/" + base
+				cand := rest + sep + base
 				if text.Width(cand, 4) <= maxWidth {
 					return cand
 				}
@@ -321,8 +329,11 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 	tab.cwd = dir
 
 	var args []string
+	var targetHost string
 	if !a.isRemote() {
 		args = a.cfg.ShellArgs
+	} else {
+		targetHost = a.workspace().Target().Host
 	}
 	var sessionRef *terminal.Session
 	s, err := a.workspace().StartTerminalWithOptions(a.ctx, terminal.StartOptions{
@@ -334,6 +345,8 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 		ScrollbackLines: a.cfg.TerminalScrollback,
 		DefaultFG:       fg,
 		DefaultBG:       bg,
+		TargetOS:        a.workspaceOS(),
+		TargetHost:      targetHost,
 		OnDataReady: func() {
 			a.wakeTerminals()
 			select {
@@ -714,7 +727,7 @@ func (a *App) newTerminalInPane(p *pane, dir string) {
 func (a *App) newTerminalInFileDir() {
 	dir := a.root
 	if v := a.view(); v != nil && v.Doc != nil && v.Doc.Path != "" {
-		dir = filepath.Dir(v.Doc.Path)
+		dir = a.pathDir(v.Doc.Path)
 	}
 	a.newTerminalInDir(dir)
 }

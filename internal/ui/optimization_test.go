@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
@@ -179,8 +180,11 @@ func TestPollingMetadataFallbackAndStaleSave(t *testing.T) {
 }
 
 func TestHiddenTerminalOutputDoesNotRequestFrame(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh printf test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	waitUpdates(t, a, func() bool { return a.term.VT.String() != "" })
 	a.hidePanel()

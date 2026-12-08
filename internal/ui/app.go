@@ -29,6 +29,7 @@ import (
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/updater"
 	"sunbook/internal/workspace"
 )
@@ -285,6 +286,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardWriteFn                                      func(string) bool
 	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	clientConfigs                                         map[string]string
@@ -296,6 +298,9 @@ type App struct {
 	languageSeq                                           int
 	languageKeySeq                                        map[string]int
 	serverErrors                                          map[string]string
+	serverMissing                                         map[string]bool
+	localTools                                            *toolpath.Resolver
+	toolProbeDisabled                                     bool
 	opened                                                map[*editor.Document]*lsp.Client
 	diagnostics                                           map[string]lsp.Diagnostics
 	diagnosticCache                                       map[*editor.Document]*diagnosticCache
@@ -306,14 +311,18 @@ type App struct {
 	highlightViews                                        map[*editor.View]renderedHighlightView
 	highlightDrawFrame                                    uint64
 	syntaxDocs                                            map[*editor.Document]*docSyntaxState
+	dirSymCache                                           *dirSymbolCache
+	pendingLocalComp                                      *pendingLocalCompletion
 	completionCancel                                      context.CancelFunc
-	completionAcceptCancel                                context.CancelFunc
 	completionAcceptSeq                                   uint64
+	pendingAcceptResolves                                 []*pendingAcceptResolve
+	applyingDeferredCompEdits                             bool
 	completionReq                                         *completionRequestState
 	completion                                            *completionState
 	completionDue                                         time.Time
 	completionTriggerKind                                 int
 	completionTriggerChar                                 string
+	completionRefetch                                     bool
 	completionPreserving                                  bool
 	inlineCompletion                                      *inlineCompletionState
 	inlineCompletionDue                                   time.Time
@@ -457,6 +466,9 @@ type App struct {
 	copySel                               surfaceSelection
 	copySurfaceDrag                       surfaceDragState
 	copyEditorDrag                        copyEditorDragState
+	copySheet                             *copySheetState
+	copySheetAutoSeq                      uint64
+	copySheetNeedSync                     bool
 	configSync                            mouseCaptureFileState
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
@@ -516,7 +528,9 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackend(), localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	localTools := toolpath.NewResolver(cfg.ToolResolverConfig("", false))
+	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackendWithResolver(localTools), localTools: localTools, localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, serverMissing: map[string]bool{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a.configureWorkspaceTools()
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
 	}
@@ -533,7 +547,7 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.pluginSettingsVersion = map[string]uint64{}
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
-	a.plugins = plugin.NewManager(ctx, a.pluginDirectory())
+	a.plugins = plugin.NewManager(toolpath.WithResolver(ctx, a.localToolResolver()), a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
@@ -549,7 +563,8 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 }
 func (a *App) workspace() workspace.Backend {
 	if a.ws == nil {
-		a.ws = workspace.NewLocalBackend()
+		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
+		a.ws.ConfigureTools(a.cfg.ToolResolverConfig("", a.toolProbeDisabled), a.cfg.ToolsDir())
 	}
 	return a.ws
 }
@@ -626,6 +641,9 @@ func (a *App) Run() error {
 	for _, d := range a.docs {
 		a.startLanguage(d)
 		a.scheduleHighlight(d)
+	}
+	if !a.toolProbeDisabled {
+		a.localToolResolver().StartBackgroundProbe()
 	}
 	a.initWorkspaceWatcher()
 	defer a.closeWorkspaceWatcher()
@@ -721,7 +739,16 @@ func (a *App) Run() error {
 				a.clearTerminalSelectDrag()
 				a.dragDivider = nil
 				a.hoverDivider = nil
-				a.screen.Sync()
+				if a.copySheet != nil {
+					// tcell's internal resize handler may have just flushed its
+					// cell buffer (breaking soft-wrap isWrapped flags), so mark
+					// the sheet dirty to re-emit a clean DECAWM frame on draw().
+					a.copySheet.Dirty = true
+					a.copySheet.NeedsClear = true
+					a.copySheetNeedSync = true
+				} else {
+					a.screen.Sync()
+				}
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
 				}
@@ -946,7 +973,7 @@ func (a *App) changed(d *editor.Document) {
 	a.syncDocumentChange(d, true)
 }
 func (a *App) reloadedDocument(d *editor.Document) {
-	delete(a.diagnostics, lsp.URI(d.Path))
+	delete(a.diagnostics, a.lspURI(d.Path))
 	delete(a.diagnosticCache, d)
 	a.clearInlayHints(d)
 	a.syncDocumentChange(d, false)
@@ -974,8 +1001,12 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
 			seenViews[v] = true
 			if v != curView {
+				mapFn := mapOffset
+				if a.applyingDeferredCompEdits {
+					mapFn = mapOffsetForDeferredEdit
+				}
 				for i, s := range v.Selections {
-					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
+					v.Selections[i] = text.Selection{Anchor: mapFn(s.Anchor, d.Buffer.LastEdits), Head: mapFn(s.Head, d.Buffer.LastEdits)}
 				}
 			}
 			v.Clamp()
@@ -1230,7 +1261,7 @@ func (a *App) saved(d *editor.Document) {
 	a.notify("Saved " + d.Name())
 	a.invalidatePickerPreview(d.Path)
 	if c := a.opened[d]; c != nil {
-		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "text": d.Buffer.String()})
+		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": a.lspURI(d.Path)}, "text": d.Buffer.String()})
 	} else {
 		a.startLanguage(d)
 	}
@@ -1238,7 +1269,10 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
-	if filepath.Base(d.Path) == ".editorconfig" {
+	if d.Path != "" {
+		a.invalidateDirSymbols(a.pathDir(d.Path))
+	}
+	if a.pathBase(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
 	}
@@ -1262,10 +1296,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		if !filepath.IsAbs(s) {
-			s = filepath.Join(dir, s)
+		if !a.pathIsAbs(s) {
+			s = a.pathJoin(dir, s)
 		}
-		s = filepath.Clean(s)
+		s = a.pathClean(s)
 		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
 			a.notify("Choose a new filename, or click the file or tab again to edit")
 			return
@@ -1308,7 +1342,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				c.CloseDocument(old)
 				delete(a.opened, d)
 			}
-			delete(a.diagnostics, lsp.URI(old))
+			delete(a.diagnostics, a.lspURI(old))
 			delete(a.diagnosticCache, d)
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
@@ -1324,7 +1358,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.notify("Choose a regular file path")
 				return
 			}
-			a.choose("Overwrite "+filepath.Base(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
+			a.choose("Overwrite "+a.pathBase(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
 			a.modal.Compact = true
 		} else {
 			finish()
@@ -1394,7 +1428,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 			c.CloseDocument(d.Path)
 			delete(a.opened, d)
 		}
-		delete(a.diagnostics, lsp.URI(d.Path))
+		delete(a.diagnostics, a.lspURI(d.Path))
 		delete(a.diagnosticCache, d)
 		a.clearInlayHints(d)
 		delete(a.highlight, d)
@@ -1485,8 +1519,14 @@ func (a *App) status() string {
 	}
 	mode := "UTF-8"
 	rl, hasLang := a.resolveLanguage(v.Doc.Path)
-	if hasLang {
-		if err := a.serverErrors[rl.ServerKey]; err != "" {
+	if hasLang && !a.readOnly {
+		if c := a.clients[rl.ServerKey]; c != nil {
+			if prog := c.ProgressStatus(); prog != "" {
+				mode += " · LSP indexing…"
+			}
+		} else if a.starting[rl.ServerKey] {
+			mode += " · LSP starting…"
+		} else if err := a.serverErrors[rl.ServerKey]; err != "" {
 			mode += " · LSP unavailable"
 		}
 	}

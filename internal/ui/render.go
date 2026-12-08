@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -118,11 +117,24 @@ func (a *App) layout() {
 		}
 	}
 }
+func (a *App) flushScreen() {
+	if a.copySheetNeedSync {
+		a.copySheetNeedSync = false
+		a.screen.Sync()
+		return
+	}
+	a.screen.Show()
+}
+
 func (a *App) draw() {
 	a.highlightDrawFrame++
 	a.beginRenderFrame()
 	a.layout()
 	w, h := a.screen.Size()
+	if a.copySheet != nil {
+		a.drawCopySheet(w, h)
+		return
+	}
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
 	a.buttons = a.buttons[:0]
@@ -180,7 +192,7 @@ func (a *App) draw() {
 		a.terminalMenu = nil
 		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
-		a.screen.Show()
+		a.flushScreen()
 		return
 	}
 	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
@@ -361,7 +373,7 @@ func (a *App) draw() {
 		a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	}
 	a.overlays.Render(a)
-	a.screen.Show()
+	a.flushScreen()
 }
 
 type explorerHeaderAction struct {
@@ -465,7 +477,7 @@ func (a *App) drawTree() {
 	if countX-rootNameX >= 6 {
 		rootNameX += a.drawFileIcon(rootNameX, r.Y+1, countX-rootNameX-1, a.root, true, true, rootStyle)
 	}
-	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(filepath.Base(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
+	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(a.pathBase(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
 	a.treeFilterRect = rect{r.X + 1, r.Y + 2, max(1, r.W-6), 1}
 	field := a.treeFilterRect
 	a.treeQueryOffset = a.drawSidebarInput(field, a.treeQuery, a.treeQueryCursor, "Filter files (/)", "filter")
@@ -1622,9 +1634,9 @@ func (a *App) problems() []item {
 	sort.Strings(uris)
 	for _, uri := range uris {
 		for _, d := range a.diagnostics[uri].Diagnostics {
-			path := lsp.Path(uri)
+			path := a.lspPath(uri)
 			diag := d
-			rel, _ := filepath.Rel(a.root, path)
+			rel, _ := a.pathRel(a.root, path)
 			severity := "error"
 			if d.Severity == 2 {
 				severity = "warning"
@@ -1807,8 +1819,8 @@ func (a *App) drawCompletion() {
 	for i := 0; i < visibleRows && top+i < len(c.Items); i++ {
 		it := c.Items[top+i]
 		wItem := 6 + text.Width(it.Label, 4) // borders + left/right pad + icon + space
-		if it.Detail != "" {
-			wItem += 2 + text.Width(it.Detail, 4)
+		if detail := it.EffectiveDetail(); detail != "" {
+			wItem += 2 + text.Width(detail, 4)
 		}
 		if wItem > needW {
 			needW = wItem
@@ -1850,12 +1862,27 @@ func (a *App) drawCompletion() {
 		a.put(x, rowY, 1, "│", border)
 		a.put(x+width-1, rowY, 1, "│", border)
 	}
+	counterW := 0
 	if len(c.Items) > 1 && width >= 14 {
 		counter := fmt.Sprintf(" %d/%d ", sel+1, len(c.Items))
 		cw := text.Width(counter, 4)
 		if cw < width-4 {
 			a.put(x+width-2-cw, y+boxH-1, cw, counter, a.chrome.Foreground(a.colors.muted))
+			counterW = cw
 		}
+	}
+	sourceLabel := c.SourceLabel
+	if sourceLabel == "" {
+		if c.FromLSP {
+			sourceLabel = "LSP"
+		} else {
+			sourceLabel = "Local"
+		}
+	}
+	badge := " " + sourceLabel + " "
+	badgeW := text.Width(badge, 4)
+	if width >= 12 && badgeW <= width-4-counterW-1 {
+		a.put(x+2, y+boxH-1, badgeW, badge, a.chrome.Foreground(a.colors.muted))
 	}
 
 	innerX := x + 1
@@ -1878,13 +1905,13 @@ func (a *App) drawCompletion() {
 		labelX := innerX + 3
 		availW := innerW - 4
 		labelW := availW
-		if it.Detail != "" && availW >= 10 {
+		if detail := it.EffectiveDetail(); detail != "" && availW >= 10 {
 			labelNeed := text.Width(it.Label, 4)
 			minLabel := min(labelNeed, max(8, availW/2))
 			maxDetail := max(0, availW-minLabel-2)
-			detailW := min(maxDetail, text.Width(it.Detail, 4))
+			detailW := min(maxDetail, text.Width(detail, 4))
 			if detailW >= 3 {
-				detailText := fitLabel(it.Detail, detailW)
+				detailText := fitLabel(detail, detailW)
 				actualDetailW := text.Width(detailText, 4)
 				detailX := innerX + innerW - 1 - actualDetailW
 				a.put(detailX, rowY, actualDetailW, detailText, style.Foreground(a.colors.muted))
@@ -1895,12 +1922,21 @@ func (a *App) drawCompletion() {
 		if idx == sel {
 			labelStyle = labelStyle.Bold(true)
 		}
+		if it.IsDeprecated() {
+			labelStyle = labelStyle.StrikeThrough(true)
+			if idx != sel {
+				labelStyle = labelStyle.Foreground(a.colors.muted)
+			}
+		}
 		var matches []int
 		if idx < len(c.Matches) {
 			matches = c.Matches[idx]
 		}
 		if len(matches) > 0 {
 			hiStyle := style.Foreground(a.accent.GetForeground()).Bold(true)
+			if it.IsDeprecated() {
+				hiStyle = hiStyle.StrikeThrough(true)
+			}
 			a.putMatchedLabel(labelX, rowY, labelW, it.Label, matches, labelStyle, hiStyle)
 		} else {
 			a.put(labelX, rowY, labelW, fitLabel(it.Label, labelW), labelStyle)

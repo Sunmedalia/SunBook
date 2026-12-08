@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	stdpath "path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -125,10 +126,10 @@ func SanitizeDiskPaths(paths []string) ([]string, error) {
 		if len(p) > MaxDiskPathSize || !utf8.ValidString(p) || strings.IndexFunc(p, unicode.IsControl) >= 0 {
 			return nil, fmt.Errorf("invalid disk path %q", p)
 		}
-		if !strings.HasPrefix(p, "/") {
+		if !isAbsoluteDiskPath(p) {
 			return nil, fmt.Errorf("disk path must be absolute: %q", p)
 		}
-		p = stdpath.Clean(p)
+		p = cleanDiskPath(p)
 		if seen[p] {
 			continue
 		}
@@ -157,11 +158,11 @@ func SanitizeDiskPathsPartial(paths []string) (valid []string, diskErrors []Disk
 			diskErrors = append(diskErrors, DiskSnapshot{Path: sanitizeDiskErrorLabel(p), Error: "invalid disk path"})
 			continue
 		}
-		if !strings.HasPrefix(p, "/") {
+		if !isAbsoluteDiskPath(p) {
 			diskErrors = append(diskErrors, DiskSnapshot{Path: p, Error: "disk path must be absolute"})
 			continue
 		}
-		p = stdpath.Clean(p)
+		p = cleanDiskPath(p)
 		if seen[p] {
 			continue
 		}
@@ -233,6 +234,19 @@ type darwinProcSample struct {
 	name  string
 	cpuNs uint64
 	rss   uint64
+}
+
+type windowsProcKey struct {
+	pid        uint32
+	createTime uint64
+}
+
+type windowsProcSample struct {
+	pid        int
+	name       string
+	cpu100ns   uint64
+	createTime uint64
+	rss        uint64
 }
 
 func sanitizeProcessName(raw string) string {
@@ -540,6 +554,114 @@ func computeLinuxProcessUsage(prev, cur map[linuxProcKey]linuxProcSample, prevSy
 		})
 	}
 	return out
+}
+
+type windowsCoreTicks struct {
+	idle   uint64
+	kernel uint64 // includes idle on Windows
+	user   uint64
+}
+
+type windowsStatSnap struct {
+	hasAgg bool
+	agg    windowsCoreTicks
+	cores  []windowsCoreTicks
+}
+
+func isAbsoluteDiskPath(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
+			return len(p) == 2 || p[2] == '\\' || p[2] == '/'
+		}
+		if strings.HasPrefix(p, `\\`) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanDiskPath(p string) string {
+	if runtime.GOOS == "windows" && !strings.HasPrefix(p, "/") {
+		if len(p) == 2 && p[1] == ':' {
+			p += `\`
+		}
+		return filepath.Clean(p)
+	}
+	return stdpath.Clean(p)
+}
+
+func windowsTickPct(prev, cur windowsCoreTicks) (busy, user, sys, idle float64, ok bool) {
+	var dIdle, dKernel, dUser uint64
+	if cur.idle > prev.idle {
+		dIdle = cur.idle - prev.idle
+	}
+	if cur.kernel > prev.kernel {
+		dKernel = cur.kernel - prev.kernel
+	}
+	if cur.user > prev.user {
+		dUser = cur.user - prev.user
+	}
+	// On Windows, KernelTime includes IdleTime.
+	var dSys uint64
+	if dKernel > dIdle {
+		dSys = dKernel - dIdle
+	}
+	total := dIdle + dSys + dUser
+	if total == 0 {
+		return 0, 0, 0, 100, false
+	}
+	b := dSys + dUser
+	return math.Round(float64(b)/float64(total)*1000) / 10,
+		math.Round(float64(dUser)/float64(total)*1000) / 10,
+		math.Round(float64(dSys)/float64(total)*1000) / 10,
+		math.Round(float64(dIdle)/float64(total)*1000) / 10,
+		true
+}
+
+func computeWindowsCPUDelta(prev, cur windowsStatSnap) (CPUSnapshot, bool) {
+	if len(prev.cores) > 0 && len(cur.cores) > 0 {
+		n := min(len(prev.cores), len(cur.cores))
+		perCore := make([]CoreUsage, 0, n)
+		var aggPrev, aggCur windowsCoreTicks
+		for i := 0; i < n; i++ {
+			cb, cu, cs, cid, cok := windowsTickPct(prev.cores[i], cur.cores[i])
+			if !cok {
+				cb, cu, cs, cid = 0, 0, 0, 100
+			}
+			perCore = append(perCore, CoreUsage{
+				Core: i, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
+			})
+			aggPrev.idle += prev.cores[i].idle
+			aggPrev.kernel += prev.cores[i].kernel
+			aggPrev.user += prev.cores[i].user
+			aggCur.idle += cur.cores[i].idle
+			aggCur.kernel += cur.cores[i].kernel
+			aggCur.user += cur.cores[i].user
+		}
+		if b, u, s, id, ok := windowsTickPct(aggPrev, aggCur); ok {
+			return CPUSnapshot{
+				Percent:       floatPtr(b),
+				UserPercent:   floatPtr(u),
+				SystemPercent: floatPtr(s),
+				IdlePercent:   floatPtr(id),
+				PerCore:       perCore,
+			}, true
+		}
+	}
+	if prev.hasAgg && cur.hasAgg {
+		if b, u, s, id, ok := windowsTickPct(prev.agg, cur.agg); ok {
+			return CPUSnapshot{
+				Percent:       floatPtr(b),
+				UserPercent:   floatPtr(u),
+				SystemPercent: floatPtr(s),
+				IdlePercent:   floatPtr(id),
+			}, true
+		}
+	}
+	return CPUSnapshot{}, false
 }
 
 func floatPtr(v float64) *float64 {
@@ -894,6 +1016,7 @@ type Collector struct {
 	initialSampleDelay  time.Duration
 	prevDarwin          []darwinCoreTicks
 	prevLinux           *linuxStatSnap
+	prevWindows         *windowsStatSnap
 	prevTime            time.Time
 	lastCPU             *CPUSnapshot
 	prevLinuxProcs      map[linuxProcKey]linuxProcSample
@@ -901,6 +1024,8 @@ type Collector struct {
 	hasPrevLinuxProcSys bool
 	prevDarwinProcs     map[int]darwinProcSample
 	prevDarwinProcTime  time.Time
+	prevWindowsProcs    map[windowsProcKey]windowsProcSample
+	prevWindowsProcTime time.Time
 	lastTopCPU          []ProcessUsage
 	lastTopMem          []ProcessUsage
 }

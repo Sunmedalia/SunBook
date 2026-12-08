@@ -284,7 +284,7 @@ func TestRemoteSessionRoundTripLocalSSHLocal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ui-sess-")
+	sockDir, err := os.MkdirTemp("", "sb-ui-sess-")
 	if err != nil {
 		t.Fatal(err)
 	}
