@@ -119,11 +119,11 @@ func isIgnoredWatchDirName(name string) bool {
 	return false
 }
 
-func cleanWatchPath(p string, remote bool) string {
+func cleanWatchPath(p string, posix bool) string {
 	if p == "" {
 		return ""
 	}
-	if remote {
+	if posix {
 		return stdpath.Clean(p)
 	}
 	return filepath.Clean(p)
@@ -244,15 +244,26 @@ func (a *App) syncWatchDirs() {
 }
 
 func (a *App) syncRemoteWatchDirs() {
-	rootClean := ""
-	if a.root != "" {
-		rootClean = stdpath.Clean(a.root)
+	posix := a.usesRemotePOSIXPaths()
+	rootClean := cleanWatchPath(a.root, posix)
+	rootPrefix := ""
+	if !posix && rootClean != "" {
+		rootPrefix = rootClean + string(filepath.Separator)
+	}
+	inRoot := func(target string) bool {
+		if rootClean == "" || target == "" {
+			return false
+		}
+		if posix {
+			return isPathInRemoteDir(rootClean, target)
+		}
+		return target == rootClean || strings.HasPrefix(target, rootPrefix)
 	}
 
 	priority := make([]string, 0, 8+len(a.docs)*2)
 	addPrio := func(d string) {
 		if d != "" {
-			priority = append(priority, stdpath.Clean(d))
+			priority = append(priority, cleanWatchPath(d, posix))
 		}
 	}
 	// Tier 1 (Remote): open document parent dirs and .editorconfig ancestors
@@ -261,11 +272,11 @@ func (a *App) syncRemoteWatchDirs() {
 		if d == nil || d.Path == "" {
 			continue
 		}
-		docDir := stdpath.Dir(stdpath.Clean(d.Path))
+		docDir := a.pathDir(cleanWatchPath(d.Path, posix))
 		addPrio(docDir)
-		if rootClean != "" && isPathInRemoteDir(rootClean, docDir) {
+		if inRoot(docDir) {
 			for cur := docDir; cur != "" && cur != rootClean; {
-				parent := stdpath.Dir(cur)
+				parent := a.pathDir(cur)
 				if parent == cur {
 					break
 				}
@@ -278,12 +289,12 @@ func (a *App) syncRemoteWatchDirs() {
 		addPrio(rootClean)
 	}
 
-	// Tier 2 (Remote): pass POSIX-cleaned GitRoot so the remote server resolves
+	// Tier 2 (Remote): pass cleaned GitRoot so the remote server resolves
 	// symlinks and .git/worktree metadata directories on its own filesystem.
 	gitRoot := ""
 	if !a.readOnly {
 		if raw := strings.TrimSpace(a.git.Root); raw != "" {
-			gitRoot = stdpath.Clean(raw)
+			gitRoot = cleanWatchPath(raw, posix)
 		} else {
 			gitRoot = rootClean
 		}
@@ -300,9 +311,14 @@ func (a *App) syncRemoteWatchDirs() {
 			if !open || dir == "" {
 				continue
 			}
-			clean := stdpath.Clean(dir)
-			if rootClean != "" && hasIgnoredWatchSegmentRemote(rootClean, clean) {
-				continue
+			clean := cleanWatchPath(dir, posix)
+			if rootClean != "" {
+				if posix && hasIgnoredWatchSegmentRemote(rootClean, clean) {
+					continue
+				}
+				if !posix && hasIgnoredWatchSegment(rootClean, clean) {
+					continue
+				}
 			}
 			expDirs = append(expDirs, clean)
 		}
@@ -342,6 +358,7 @@ func hasIgnoredWatchSegment(root, dir string) bool {
 
 func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	remote := a.isRemote()
+	posix := a.usesRemotePOSIXPaths()
 	if batch.Overflow {
 		if !remote {
 			a.reloadConfigFromDisk(false, true)
@@ -378,16 +395,16 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		gitDirs = workspace.ResolveGitWatchDirs(gitRoot)
 	}
 
-	rootClean := cleanWatchPath(a.root, remote)
+	rootClean := cleanWatchPath(a.root, posix)
 	rootPrefix := ""
-	if !remote && rootClean != "" {
+	if !posix && rootClean != "" {
 		rootPrefix = rootClean + string(filepath.Separator)
 	}
 
 	openByPath := make(map[string]*editor.Document, len(a.docs))
 	for _, d := range a.docs {
 		if d != nil && d.Path != "" {
-			cleanDoc := cleanWatchPath(d.Path, remote)
+			cleanDoc := cleanWatchPath(d.Path, posix)
 			openByPath[cleanDoc] = d
 			if !remote {
 				openByPath[canonicalFSPath(d.Path)] = d
@@ -408,7 +425,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	)
 
 	for _, ev := range batch.Events {
-		clean := cleanWatchPath(ev.Path, remote)
+		clean := cleanWatchPath(ev.Path, posix)
 		if clean == "" {
 			continue
 		}
@@ -421,7 +438,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			reloadConfig = true
 		}
 		baseName := filepath.Base(clean)
-		if remote {
+		if posix {
 			baseName = stdpath.Base(clean)
 		}
 		if baseName == ".editorconfig" {
@@ -439,7 +456,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 
 		isGitMeta := false
 		for _, gd := range gitDirs {
-			if remote {
+			if posix {
 				if isPathInRemoteDir(gd, clean) {
 					isGitMeta = true
 					break
@@ -458,7 +475,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 
 		var inWorkspace bool
 		var ignored bool
-		if remote {
+		if posix {
 			inWorkspace = rootClean != "" && isPathInRemoteDir(rootClean, clean)
 			if inWorkspace {
 				ignored = hasIgnoredWatchSegmentRemote(rootClean, clean)
@@ -466,7 +483,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		} else {
 			inWorkspace = rootPrefix != "" && (clean == rootClean || strings.HasPrefix(clean, rootPrefix))
 			if inWorkspace {
-				ignored = hasIgnoredWatchSegment(a.root, clean)
+				ignored = hasIgnoredWatchSegment(rootClean, clean)
 			}
 		}
 
@@ -583,17 +600,17 @@ func (a *App) applyIncrementalTreeIndex(created, removed []string) {
 	if !a.treeIndexReady || (len(created) == 0 && len(removed) == 0) {
 		return
 	}
-	remote := a.isRemote()
+	posix := a.usesRemotePOSIXPaths()
 	changed := false
 	paths := a.treeFiles.Paths
 	if len(removed) > 0 && len(paths) > 0 {
 		drop := make(map[string]struct{}, len(removed))
 		for _, p := range removed {
-			drop[cleanWatchPath(p, remote)] = struct{}{}
+			drop[cleanWatchPath(p, posix)] = struct{}{}
 		}
 		kept := make([]string, 0, len(paths))
 		for _, p := range paths {
-			if _, rm := drop[cleanWatchPath(p, remote)]; rm {
+			if _, rm := drop[cleanWatchPath(p, posix)]; rm {
 				changed = true
 				continue
 			}
@@ -604,10 +621,10 @@ func (a *App) applyIncrementalTreeIndex(created, removed []string) {
 	if len(created) > 0 {
 		existing := make(map[string]struct{}, len(paths))
 		for _, p := range paths {
-			existing[cleanWatchPath(p, remote)] = struct{}{}
+			existing[cleanWatchPath(p, posix)] = struct{}{}
 		}
 		for _, p := range created {
-			clean := cleanWatchPath(p, remote)
+			clean := cleanWatchPath(p, posix)
 			if _, ok := existing[clean]; ok {
 				continue
 			}

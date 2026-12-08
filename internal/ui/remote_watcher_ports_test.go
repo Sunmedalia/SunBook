@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,11 @@ func startUIRemoteServer(t *testing.T) (*server.Server, func() *sshclient.Remote
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ui-wp-")
+	sockBase := ""
+	if runtime.GOOS != "windows" {
+		sockBase = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(sockBase, "sb-ui-wp-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +94,9 @@ func startUIRemoteServer(t *testing.T) (*server.Server, func() *sshclient.Remote
 		BuildID:      "0.5.8-ui-wp-test",
 		IdleTimeout:  30 * time.Second,
 		SkipEnvProbe: true,
+		PortProbeFunc: func(_ context.Context, _ bool) protocol.NetListPortsResult {
+			return protocol.NetListPortsResult{Source: "test-probe"}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -629,6 +637,9 @@ func TestRemoteWatcherGitRootSkipsLocalSymlinkEval(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(localTarget, localLink); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -657,19 +668,52 @@ func TestRemoteWatcherGitRootSkipsLocalSymlinkEval(t *testing.T) {
 		t.Fatal("expected syncWatchDirs to call SyncSpec")
 	}
 	gotGitRoot := capW.specs[len(capW.specs)-1].GitRoot
-	wantPOSIX := filepath.ToSlash(filepath.Clean(localLink))
-	if gotGitRoot != wantPOSIX {
-		t.Fatalf("remote syncWatchDirs resolved local symlink! got GitRoot=%q, want POSIX path %q (local target was %q)",
-			gotGitRoot, wantPOSIX, localTarget)
+	wantRoot := a.pathClean(localLink)
+	if gotGitRoot != wantRoot {
+		t.Fatalf("remote syncWatchDirs resolved local symlink! got GitRoot=%q, want %q (local target was %q)",
+			gotGitRoot, wantRoot, localTarget)
 	}
-	if gotResolved := a.resolvedGitRoot(); gotResolved != wantPOSIX {
-		t.Fatalf("remote resolvedGitRoot() evaluated local symlink: got %q, want %q", gotResolved, wantPOSIX)
+	if gotResolved := a.resolvedGitRoot(); gotResolved != wantRoot {
+		t.Fatalf("remote resolvedGitRoot() evaluated local symlink: got %q, want %q", gotResolved, wantRoot)
 	}
-	if rel, ok := a.repoRelPath(wantPOSIX + "/pkg/main.go"); !ok || rel != "pkg/main.go" {
+	if rel, ok := a.repoRelPath(a.pathJoin(wantRoot, "pkg", "main.go")); !ok || rel != "pkg/main.go" {
 		t.Fatalf("remote repoRelPath failed: rel=%q ok=%v", rel, ok)
 	}
 
-	// Verify literal backslashes in POSIX remote paths are preserved verbatim.
+	// Verify literal backslashes in POSIX remote paths are preserved verbatim
+	// (tested explicitly against a POSIX/Linux remote target on all host OSes).
+	posixCtx, posixCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer posixCancel()
+	cConn, sConn := net.Pipe()
+	srvMux := mux.NewServer(sConn)
+	defer srvMux.Close()
+	h := jsonrpc2.HandlerWithError(func(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case protocol.MethodAuthHello:
+			return protocol.AuthHelloResult{
+				ProtocolVersion: protocol.ProtocolVersion,
+				ServerVersion:   "0.5.8-posix",
+				OS:              "linux",
+				Arch:            "amd64",
+				Home:            "/home/u",
+				PID:             12,
+				Capabilities:    []string{protocol.CapWatchV1},
+			}, nil
+		default:
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unsupported: " + req.Method}
+		}
+	})
+	_ = jsonrpc2.NewConn(posixCtx, jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), h, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	rbPOSIX, err := sshclient.NewRemoteBackendFromConn(posixCtx, cConn, "tok", "0.5.8-posix", workspace.Target{Host: "linuxbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rbPOSIX.Close()
+	a.ws = rbPOSIX
+	defer func() { _ = rb.Close() }()
+	a.root = `/srv/team\repo`
+	a.watcher = capW
+	a.watcherBackend = rbPOSIX
 	a.git.Root = `/srv/team\repo`
 	if got := a.resolvedGitRoot(); got != `/srv/team\repo` {
 		t.Fatalf("remote resolvedGitRoot corrupted literal backslash: got %q", got)

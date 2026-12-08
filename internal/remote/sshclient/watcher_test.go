@@ -23,11 +23,7 @@ func TestRemoteWatcherEndToEndReconnectAndConnIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-rwatch-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-rwatch-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{

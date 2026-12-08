@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -132,9 +131,10 @@ func (a *App) resolvedGitRoot() string {
 		return ""
 	}
 	if a.isRemote() {
-		// Never run local filepath.EvalSymlinks on remote paths; use POSIX
-		// path.Clean directly so literal backslashes in filenames stay intact.
-		return stdpath.Clean(a.git.Root)
+		// Never run local filepath.EvalSymlinks on remote paths; pathClean uses
+		// POSIX path.Clean on Unix remotes (preserving literal backslashes) and
+		// filepath.Clean on Windows remotes.
+		return a.pathClean(a.git.Root)
 	}
 	ux := a.ensureGitUX()
 	if ux.rawRoot == a.git.Root && ux.resolvedRoot != "" {
@@ -158,20 +158,24 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 		return "", false
 	}
 	if a.isRemote() {
-		clean := stdpath.Clean(docPath)
+		clean := a.pathClean(docPath)
 		if clean == root {
 			return "", false
 		}
+		sep := a.pathSep()
 		prefix := root
-		if !strings.HasSuffix(prefix, "/") {
-			prefix += "/"
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
 		}
 		if !strings.HasPrefix(clean, prefix) {
 			return "", false
 		}
 		rel := strings.TrimPrefix(clean, prefix)
-		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
 			return "", false
+		}
+		if !a.usesRemotePOSIXPaths() {
+			rel = filepath.ToSlash(rel)
 		}
 		return rel, true
 	}

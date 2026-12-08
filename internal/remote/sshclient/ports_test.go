@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,15 +25,25 @@ import (
 	"sunbook/internal/workspace"
 )
 
+func shortSockTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestPortForwardLifecycleHalfCloseConflictAndReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{
@@ -401,11 +412,7 @@ func TestStopForwardTerminatesLongLivedRemoteTunnelAndFreesQuota(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-abort-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-abort-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{
@@ -598,11 +605,7 @@ func TestAutoForwardVerifiesEndpointOwnerAtDialTimeBetweenProbes(t *testing.T) {
 		}
 	}
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-owner-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-owner-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{
@@ -770,11 +773,7 @@ func TestLegacyServerWithoutOwnerCapRejectsAutoDialAndRevokesOnReconnect(t *test
 	// Part B: Connected to a modern server WITH CapNetDialOwnerV1, create both an
 	// auto rule and a manual rule, then reconnect to a legacy peer WITHOUT
 	// CapNetDialOwnerV1. Auto rule must be revoked while manual rule resumes.
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-reconn-cap-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-reconn-cap-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 	srv, err := server.Start(ctx, server.Options{
 		SocketPath:   sockPath,
@@ -782,6 +781,9 @@ func TestLegacyServerWithoutOwnerCapRejectsAutoDialAndRevokesOnReconnect(t *test
 		BuildID:      "0.5.8-modern",
 		IdleTimeout:  30 * time.Second,
 		SkipEnvProbe: true,
+		PortProbeFunc: func(_ context.Context, _ bool) protocol.NetListPortsResult {
+			return protocol.NetListPortsResult{Source: "test-probe"}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -870,11 +872,7 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 		}
 	}
 
-	sockDirA, err := os.MkdirTemp("/tmp", "sb-ports-toctou-a-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDirA)
+	sockDirA := shortSockTempDir(t, "sb-ports-toctou-a-")
 	srvA, err := server.Start(ctx, server.Options{
 		SocketPath:    filepath.Join(sockDirA, "s.sock"),
 		Version:       "0.5.8",
@@ -937,11 +935,7 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 	portB := httpSrvB.Listener.Addr().(*net.TCPAddr).Port
 
 	var peerChecks atomic.Int32
-	sockDirB, err := os.MkdirTemp("/tmp", "sb-ports-toctou-b-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDirB)
+	sockDirB := shortSockTempDir(t, "sb-ports-toctou-b-")
 	srvB, err := server.Start(ctx, server.Options{
 		SocketPath:   filepath.Join(sockDirB, "s.sock"),
 		Version:      "0.5.8",
@@ -1014,11 +1008,7 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 
 	var probeCallsC atomic.Int32
 	var peerChecksC atomic.Int32
-	sockDirC, err := os.MkdirTemp("/tmp", "sb-ports-toctou-c-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDirC)
+	sockDirC := shortSockTempDir(t, "sb-ports-toctou-c-")
 	srvC, err := server.Start(ctx, server.Options{
 		SocketPath:   filepath.Join(sockDirC, "s.sock"),
 		Version:      "0.5.8",
@@ -1097,11 +1087,7 @@ func TestAutoForwardReverifiesOwnerPostDialBeforeBridging(t *testing.T) {
 
 	var probeCallsD atomic.Int32
 	var peerChecksD atomic.Int32
-	sockDirD, err := os.MkdirTemp("/tmp", "sb-ports-toctou-d-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDirD)
+	sockDirD := shortSockTempDir(t, "sb-ports-toctou-d-")
 	srvD, err := server.Start(ctx, server.Options{
 		SocketPath:   filepath.Join(sockDirD, "s.sock"),
 		Version:      "0.5.8",
@@ -1171,11 +1157,7 @@ func TestAutoForwardAllowsHalfClosedWelcomeBannerService(t *testing.T) {
 	defer cancel()
 
 	// Real server using real OS port/peer owner verification (no mock probe).
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-halfclose-auto-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-halfclose-auto-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{
@@ -1281,11 +1263,7 @@ func TestAutoForwardAllowsConnectionWhenListenerClosesAfterAccept(t *testing.T) 
 	defer cancel()
 
 	// Real server using real OS port/peer owner verification (no mock probe).
-	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-closeln-auto-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(sockDir)
+	sockDir := shortSockTempDir(t, "sb-ports-closeln-auto-")
 	sockPath := filepath.Join(sockDir, "s.sock")
 
 	srv, err := server.Start(ctx, server.Options{

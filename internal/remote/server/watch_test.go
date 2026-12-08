@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +22,11 @@ func startWatchTestServer(t *testing.T, wopts watchOptions) (*Server, *jsonrpc2.
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 
-	sockDir, err := os.MkdirTemp("/tmp", "sb-watch-srv-")
+	sockBase := ""
+	if runtime.GOOS != "windows" {
+		sockBase = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(sockBase, "sb-watch-srv-")
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -296,6 +301,9 @@ func TestServerWatchGenerationPreventsLateSyncAndResolvesSymlinkGitRoot(t *testi
 		t.Fatal(err)
 	}
 	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 
