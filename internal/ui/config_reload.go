@@ -106,6 +106,15 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		!samePluginSettings(prev.PluginSettings, next.PluginSettings) ||
 		!sameHostPluginSettings(prev.HostPluginSettings, next.HostPluginSettings)
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
+	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
+		!maps.Equal(prev.Tools, next.Tools) ||
+		!reflect.DeepEqual(prev.ToolsUseGHProxy, next.ToolsUseGHProxy) ||
+		prev.ToolProbeShell != next.ToolProbeShell ||
+		!reflect.DeepEqual(prev.ToolDetectMason, next.ToolDetectMason) ||
+		prev.ToolCatalogDisableBuiltin != next.ToolCatalogDisableBuiltin ||
+		!reflect.DeepEqual(prev.ToolRecipes, next.ToolRecipes) ||
+		!slices.Equal(prev.SSH.ExtraPaths, next.SSH.ExtraPaths) ||
+		!reflect.DeepEqual(prev.SSH.Hosts, next.SSH.Hosts)
 	otherChanged := prev.AutoPairs != next.AutoPairs ||
 		prev.RestoreSession != next.RestoreSession ||
 		prev.AutoTriggerCompletion() != next.AutoTriggerCompletion() ||
@@ -122,10 +131,14 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.PluginCatalogURL != next.PluginCatalogURL ||
 		!reflect.DeepEqual(prev.SSH, next.SSH)
 
-	changedServers := diffConfigServers(prev.Servers, next.Servers)
+	hostKey := a.workspace().Target().HostKey()
+	changedServers := diffConfigServers(
+		effectiveBuiltinServers(prev, hostKey),
+		effectiveBuiltinServers(next, hostKey),
+	)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
 		keysChanged || mouseChanged || copySheetChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
-		pluginsChanged || trustedChanged || otherChanged || len(changedServers) > 0
+		pluginsChanged || trustedChanged || toolsChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
 		return false
@@ -198,6 +211,10 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.refreshPlugins()
 		}
 	}
+	if toolsChanged || prev.PythonPath != next.PythonPath {
+		a.configureWorkspaceTools()
+		a.retryMissingLanguageServers()
+	}
 	if len(changedServers) > 0 {
 		for _, key := range changedServers {
 			a.stopLanguageServer(key)
@@ -218,6 +235,25 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		}
 	}
 	return true
+}
+
+func effectiveBuiltinServers(cfg config.Config, authority string) map[string]config.Server {
+	keys := make(map[string]struct{}, len(cfg.Servers))
+	for k := range cfg.Servers {
+		keys[k] = struct{}{}
+	}
+	if authority != "" {
+		if hc, ok := cfg.SSH.Hosts[authority]; ok {
+			for k := range hc.Servers {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+	out := make(map[string]config.Server, len(keys))
+	for k := range keys {
+		out[k] = cfg.EffectiveServerForHost(authority, k)
+	}
+	return out
 }
 
 func diffConfigServers(oldServers, newServers map[string]config.Server) []string {

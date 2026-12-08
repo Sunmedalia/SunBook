@@ -274,7 +274,39 @@ func run() (int, error) {
 		cfg.RestoreSession = false
 	}
 	if *doctor {
-		fmt.Print(config.Doctor(cfg))
+		cwd, _ := os.Getwd()
+		if flag.NArg() == 1 {
+			if abs, err := filepath.Abs(flag.Arg(0)); err == nil {
+				if st, err := os.Stat(abs); err == nil {
+					if st.IsDir() {
+						cwd = abs
+					} else {
+						cwd = filepath.Dir(abs)
+					}
+				}
+			}
+		}
+		trusted := false
+		if cwd != "" {
+			cleanCWD := filepath.Clean(cwd)
+			if real, err := filepath.EvalSymlinks(cleanCWD); err == nil {
+				cleanCWD = filepath.Clean(real)
+			}
+			for _, tf := range cfg.TrustedFolders {
+				cleanTF := filepath.Clean(tf)
+				if real, err := filepath.EvalSymlinks(cleanTF); err == nil {
+					cleanTF = filepath.Clean(real)
+				}
+				if rel, err := filepath.Rel(cleanTF, cleanCWD); err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+					trusted = true
+					break
+				}
+			}
+		}
+		fmt.Print(config.DoctorWithOptions(cfg, config.DoctorOptions{
+			WorkspaceRoot: cwd,
+			Trusted:       trusted,
+		}))
 		fmt.Println("Config:", *path)
 		return 0, nil
 	}
@@ -576,6 +608,7 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 					Handle:        ac.RemoteTTY,
 					TargetDir:     ac.TargetDir,
 					TargetFile:    ac.TargetFile,
+					ToolEnv:       ac.ToolEnv,
 					Multiplexer:   ac.Multiplexer,
 				}
 				select {

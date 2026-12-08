@@ -95,7 +95,7 @@ func finishComparison(ctx context.Context, c Comparison) (Comparison, error) {
 	if e = os.WriteFile(right, []byte(c.New), 0600); e != nil {
 		return c, e
 	}
-	cmd := exec.CommandContext(ctx, "git", "diff", "--no-index", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=3", "--", left, right)
+	cmd := gitCommand(ctx, "diff", "--no-index", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=3", "--", left, right)
 	out, e := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if e != nil && !(errors.As(e, &exit) && exit.ExitCode() == 1) {
