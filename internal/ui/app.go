@@ -836,6 +836,7 @@ func (a *App) Close() {
 	if a.editorFind != nil {
 		a.cancelEditorFindAsync(a.editorFind)
 	}
+	a.clearDocHighlights()
 	if a.appUpdateCancel != nil {
 		a.appUpdateCancel()
 	}
@@ -1017,9 +1018,11 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 			st.path = d.Path
 		} else if edits, ok := syntax.InputEdits(d.Buffer); ok {
 			st.pendingEdits = append(st.pendingEdits, edits...)
+			st.lastStickyScopes = shiftStickyScopesByEdits(st.lastStickyScopes, d.Buffer)
 		} else {
 			st.needsFull = true
 			st.pendingEdits = nil
+			st.lastStickyScopes = nil
 		}
 	}
 	a.scheduleHighlight(d)

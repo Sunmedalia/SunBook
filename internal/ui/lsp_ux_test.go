@@ -14,7 +14,9 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/text"
 )
 
 type mockUXLSPHandler struct {
@@ -274,5 +276,56 @@ func TestLSPImplementationAndTypeDefinitionNavigation(t *testing.T) {
 	row, col := a.view().Doc.Buffer.Position(a.view().Head())
 	if row != 2 || col != 5 {
 		t.Fatalf("typeDefinition jumped to row=%d col=%d, want row=2 col=5", row, col)
+	}
+}
+
+func TestLSPUXMultiLocationPickerNoFallbackAndStaleProgressReap(t *testing.T) {
+	// 1. Multi-location implementation opens picker modal with preview.
+	a, _ := testApp(t)
+	implA := filepath.Join(a.root, "impl_a.go")
+	implB := filepath.Join(a.root, "impl_b.go")
+	_ = os.WriteFile(implA, []byte("package p\ntype A struct{}\n"), 0644)
+	_ = os.WriteFile(implB, []byte("package p\ntype B struct{}\n"), 0644)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "iface.go")
+	insertSource(a, "package p\ntype I interface{}\n")
+	attachMockUXLSP(t, a, "go", func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/implementation" {
+			return []lsp.Location{
+				{URI: lsp.URI(implA), Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 5}, End: lsp.Position{Line: 1, Character: 6}}},
+				{URI: lsp.URI(implB), Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 5}, End: lsp.Position{Line: 1, Character: 6}}},
+			}, nil
+		}
+		return nil, nil
+	})
+	a.implementation()
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		return a.modal != nil && a.modal.Title == "Implementations" && len(a.modal.Items) == 2 && a.modal.Preview != nil
+	})
+	a.modal = nil
+
+	// 2. Document without LSP produces zero document highlights (no local lexical fallback).
+	noLSPDoc := editor.New()
+	noLSPDoc.Path = filepath.Join(a.root, "plain.txt")
+	noLSPDoc.Buffer = text.New("alpha beta alpha")
+	a.addDocument(noLSPDoc)
+	a.view().Set(2, false)
+	a.scheduleDocHighlight()
+	a.runScheduledDocHighlight(time.Now().Add(time.Second))
+	if len(a.activeDocHighlightSpans(noLSPDoc)) != 0 {
+		t.Fatal("expected zero document highlights without LSP (LSP-only policy)")
+	}
+
+	// 3. Multi-server progress label shows server prefix and stale tokens reap cleanly.
+	a.handleLSPProgress("go", lsp.ProgressEvent{Token: "t1", Kind: "begin", Title: "Indexing"})
+	a.handleLSPProgress("python", lsp.ProgressEvent{Token: "t2", Kind: "begin", Title: "Analyzing"})
+	lbl := a.lspProgressLabel()
+	if !strings.Contains(lbl, "python:") || !strings.Contains(lbl, "(+1)") {
+		t.Fatalf("expected multi-server prefix & count in progress label, got %q", lbl)
+	}
+	// Advance clock past stale timeout: both stale tokens must be reaped and wake timer cleared.
+	a.runScheduledLSPProgress(time.Now().Add(lspProgressStaleTimeout + time.Second))
+	if a.lspProgressLabel() != "" || !a.nextLSPProgressWake(time.Now()).IsZero() {
+		t.Fatalf("expected stale progress tokens reaped: label=%q wake=%v", a.lspProgressLabel(), a.nextLSPProgressWake(time.Now()))
 	}
 }

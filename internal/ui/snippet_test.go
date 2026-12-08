@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 )
 
@@ -271,5 +273,87 @@ func TestSnippetNestedStackAndAutoExit(t *testing.T) {
 	c.execute("edit.undo")
 	if c.snippetActive() {
 		t.Fatalf("expected snippet to auto-exit when undone past insertion")
+	}
+}
+
+func TestSnippetWithAdditionalTextEditsAndLifecycleGuards(t *testing.T) {
+	a, _ := testApp(t)
+	insertSource(a, "package main\n\nfunc main() {\n\tfmt.\n}\n")
+	d := a.view().Doc
+	// Place cursor right after "fmt." on line 3.
+	pos := d.Buffer.LineEnd(3)
+	a.view().Set(pos, false)
+
+	// Simulate an LSP completion that inserts an auto-import at line 1 AND a snippet at line 3.
+	a.completion = &completionState{
+		Doc:       d,
+		Version:   d.Buffer.Version,
+		Head:      pos,
+		Anchor:    pos,
+		HasAnchor: true,
+		Selected:  0,
+		Items: []lsp.Completion{{
+			Label:            "Printf",
+			InsertText:       `Printf("${1:fmt}", ${2:arg})$0`,
+			InsertTextFormat: 2,
+			AdditionalTextEdits: []lsp.TextEdit{{
+				Range:   lsp.Range{Start: lsp.Position{Line: 1, Character: 0}, End: lsp.Position{Line: 1, Character: 0}},
+				NewText: "import \"fmt\"\n",
+			}},
+		}},
+	}
+	a.acceptCompletion()
+	if !a.snippetActive() {
+		t.Fatal("expected active snippet session with additionalTextEdits")
+	}
+	lo, hi := a.view().Selections[0].Range()
+	if got := d.Buffer.Slice(lo, hi); got != "fmt" {
+		t.Fatalf("auto-import shifted tabstop $1 incorrectly: selected %q, want %q (doc=%q)", got, "fmt", d.Buffer.String())
+	}
+	typeSnippetChars(a, "%s")
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	lo, hi = a.view().Selections[0].Range()
+	if got := d.Buffer.Slice(lo, hi); got != "arg" {
+		t.Fatalf("expected $2 = 'arg' after Tab, got %q", got)
+	}
+	typeSnippetChars(a, "name")
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if a.snippetActive() {
+		t.Fatal("expected snippet finished at $0")
+	}
+	if !strings.Contains(d.Buffer.String(), "import \"fmt\"\n") || !strings.Contains(d.Buffer.String(), `fmt.Printf("%s", name)`) {
+		t.Fatalf("unexpected document after auto-import snippet: %q", d.Buffer.String())
+	}
+
+	// Choice popup closes when clicking outside ChoiceRect while staying in snippet if click stays in active stop.
+	b, _ := testApp(t)
+	acceptTestSnippet(t, b, "log", "console.${1|log,warn|}$0")
+	b.draw()
+	if !(snippetChoiceOverlay{}).Active(b) {
+		t.Fatal("expected choice popup open")
+	}
+	// Click outside ChoiceRect (e.g., on top-left gutter/editor area outside popup).
+	outX := b.activeSnippet().ChoiceRect.X + b.activeSnippet().ChoiceRect.W + 5
+	outY := b.activeSnippet().ChoiceRect.Y
+	b.handleSnippetChoiceMouse(outX, outY, true, 0)
+	if (snippetChoiceOverlay{}).Active(b) {
+		t.Fatal("expected choice popup closed after clicking outside ChoiceRect")
+	}
+
+	// Switching tabs cleans up snippet sessions & marks on the previous document.
+	doc2 := editor.New()
+	b.addDocument(doc2)
+	if len(b.snippetStack) != 0 {
+		t.Fatalf("expected tab switch to clear previous snippet sessions, remaining=%d", len(b.snippetStack))
+	}
+
+	// Entering read-only mode cleans up active snippet sessions.
+	acceptTestSnippet(t, b, "fn", "call(${1:x})$0")
+	if !b.snippetActive() {
+		t.Fatal("expected active snippet before setReadOnly")
+	}
+	b.setReadOnly(true)
+	if len(b.snippetStack) != 0 {
+		t.Fatalf("expected setReadOnly(true) to clear snippet sessions, remaining=%d", len(b.snippetStack))
 	}
 }

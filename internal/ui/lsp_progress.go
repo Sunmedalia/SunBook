@@ -8,7 +8,10 @@ import (
 	"sunbook/internal/lsp"
 )
 
-const lspProgressSpinnerInterval = 150 * time.Millisecond
+const (
+	lspProgressSpinnerInterval = 150 * time.Millisecond
+	lspProgressStaleTimeout    = 10 * time.Minute
+)
 
 var (
 	lspProgressUnicodeSpinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -27,6 +30,7 @@ type lspProgressItem struct {
 	Message    string
 	Percentage *int
 	Order      uint64
+	UpdatedAt  time.Time
 }
 
 func (a *App) handleLSPProgress(serverKey string, ev lsp.ProgressEvent) {
@@ -37,6 +41,7 @@ func (a *App) handleLSPProgress(serverKey string, ev lsp.ProgressEvent) {
 		a.lspProgress = map[lspProgressKey]*lspProgressItem{}
 	}
 	key := lspProgressKey{ServerKey: serverKey, Token: ev.Token}
+	now := time.Now()
 	switch ev.Kind {
 	case "begin":
 		a.lspProgressSeq++
@@ -56,9 +61,10 @@ func (a *App) handleLSPProgress(serverKey string, ev lsp.ProgressEvent) {
 			Message:    strings.TrimSpace(ev.Message),
 			Percentage: pct,
 			Order:      a.lspProgressSeq,
+			UpdatedAt:  now,
 		}
 		if a.lspProgressDue.IsZero() {
-			a.lspProgressDue = time.Now().Add(lspProgressSpinnerInterval)
+			a.lspProgressDue = now.Add(lspProgressSpinnerInterval)
 		}
 		a.invalidate()
 
@@ -71,11 +77,13 @@ func (a *App) handleLSPProgress(serverKey string, ev lsp.ProgressEvent) {
 				Token:     ev.Token,
 				Title:     serverKey,
 				Order:     a.lspProgressSeq,
+				UpdatedAt: now,
 			}
 			a.lspProgress[key] = it
 		} else {
 			a.lspProgressSeq++
 			it.Order = a.lspProgressSeq
+			it.UpdatedAt = now
 		}
 		if msg := strings.TrimSpace(ev.Message); msg != "" {
 			it.Message = msg
@@ -85,7 +93,7 @@ func (a *App) handleLSPProgress(serverKey string, ev lsp.ProgressEvent) {
 			it.Percentage = &v
 		}
 		if a.lspProgressDue.IsZero() {
-			a.lspProgressDue = time.Now().Add(lspProgressSpinnerInterval)
+			a.lspProgressDue = now.Add(lspProgressSpinnerInterval)
 		}
 		a.invalidate()
 
@@ -134,6 +142,17 @@ func (a *App) runScheduledLSPProgress(now time.Time) {
 		a.lspProgressDue = zeroTime
 		return
 	}
+	// Reap stale progress tokens from misbehaving servers that omit "end".
+	for k, it := range a.lspProgress {
+		if it == nil || (!it.UpdatedAt.IsZero() && now.Sub(it.UpdatedAt) >= lspProgressStaleTimeout) {
+			delete(a.lspProgress, k)
+		}
+	}
+	if len(a.lspProgress) == 0 {
+		a.lspProgressDue = zeroTime
+		a.invalidate()
+		return
+	}
 	if a.lspProgressDue.IsZero() || !now.Before(a.lspProgressDue) {
 		a.lspProgressFrame++
 		a.lspProgressDue = now.Add(lspProgressSpinnerInterval)
@@ -147,7 +166,12 @@ func (a *App) lspProgressLabel() string {
 		return ""
 	}
 	var latest *lspProgressItem
+	servers := map[string]bool{}
 	for _, it := range a.lspProgress {
+		if it == nil {
+			continue
+		}
+		servers[it.ServerKey] = true
 		if latest == nil || it.Order > latest.Order {
 			latest = it
 		}
@@ -163,6 +187,10 @@ func (a *App) lspProgressLabel() string {
 	var sb strings.Builder
 	sb.WriteString(spin)
 	sb.WriteByte(' ')
+	if len(servers) > 1 && latest.ServerKey != "" && !strings.Contains(strings.ToLower(latest.Title), strings.ToLower(latest.ServerKey)) {
+		sb.WriteString(latest.ServerKey)
+		sb.WriteString(": ")
+	}
 	sb.WriteString(latest.Title)
 	if latest.Message != "" {
 		sb.WriteString(": ")

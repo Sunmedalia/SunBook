@@ -361,4 +361,124 @@ func (s *Service) Run(items []int) {
 	if len(rsScopes) != 2 || rsScopes[0].StartLine != 0 || rsScopes[1].StartLine != 1 {
 		t.Fatalf("Rust row 3 scopes = %+v, want [impl@0, fn@1]", rsScopes)
 	}
+
+	// Sibling boundary check (Python): consecutive defs must NOT leak previous def onto next def's line.
+	pySib := "def first():\n    return 1\n\ndef second():\n    return 2\n"
+	pySibDoc := Open("sib.py", []byte(pySib))
+	if pySibDoc == nil {
+		t.Fatal("failed to parse Python sibling file")
+	}
+	defer pySibDoc.Close()
+	if got := pySibDoc.StickyScopesAtRow(3); len(got) != 1 || got[0].StartLine != 3 {
+		t.Fatalf("Python sibling def line 3 leaked previous scope: %+v", got)
+	}
+	if got := pySibDoc.StickyScopesAtRow(4); len(got) != 1 || got[0].StartLine != 3 {
+		t.Fatalf("Python sibling def body line 4 = %+v, want [second@3]", got)
+	}
+
+	// JavaScript: class -> method + arrow function.
+	jsSrc := "class Store {\n  init() {\n    const load = () => {\n      return 1;\n    };\n  }\n}\n"
+	jsDoc := Open("store.js", []byte(jsSrc))
+	if jsDoc == nil {
+		t.Fatal("failed to parse JS file")
+	}
+	defer jsDoc.Close()
+	if got := jsDoc.StickyScopesAtRow(3); len(got) != 3 || got[0].StartLine != 0 || got[1].StartLine != 1 || got[2].StartLine != 2 {
+		t.Fatalf("JS row 3 scopes = %+v, want [0, 1, 2]", got)
+	}
+
+	// TSX: function component.
+	tsxSrc := "export function App() {\n  const title = 'hi';\n  return <div>{title}</div>;\n}\n"
+	tsxDoc := Open("app.tsx", []byte(tsxSrc))
+	if tsxDoc == nil {
+		t.Fatal("failed to parse TSX file")
+	}
+	defer tsxDoc.Close()
+	if got := tsxDoc.StickyScopesAtRow(2); len(got) != 1 || got[0].StartLine != 0 {
+		t.Fatalf("TSX row 2 scopes = %+v, want [App@0]", got)
+	}
+
+	// C: struct and function_definition.
+	cSrc := "struct Point {\n  int x;\n  int y;\n};\nint sum(int a, int b) {\n  return a + b;\n}\n"
+	cDoc := Open("pt.c", []byte(cSrc))
+	if cDoc == nil {
+		t.Fatal("failed to parse C file")
+	}
+	defer cDoc.Close()
+	if got := cDoc.StickyScopesAtRow(2); len(got) != 1 || got[0].StartLine != 0 {
+		t.Fatalf("C struct row 2 scopes = %+v, want [Point@0]", got)
+	}
+	if got := cDoc.StickyScopesAtRow(5); len(got) != 1 || got[0].StartLine != 4 {
+		t.Fatalf("C func row 5 scopes = %+v, want [sum@4]", got)
+	}
+
+	// Bash: function_definition.
+	shSrc := "deploy() {\n  echo start\n  echo done\n}\n"
+	shDoc := Open("deploy.sh", []byte(shSrc))
+	if shDoc == nil {
+		t.Fatal("failed to parse Bash file")
+	}
+	defer shDoc.Close()
+	if got := shDoc.StickyScopesAtRow(2); len(got) != 1 || got[0].StartLine != 0 {
+		t.Fatalf("Bash row 2 scopes = %+v, want [deploy@0]", got)
+	}
+
+	// JSON: nested multi-line object pairs, single-line pair excluded.
+	jsonSrc := "{\n  \"server\": {\n    \"tls\": {\n      \"enabled\": true\n    }\n  }\n}\n"
+	jsonDoc := Open("cfg.json", []byte(jsonSrc))
+	if jsonDoc == nil {
+		t.Fatal("failed to parse JSON file")
+	}
+	defer jsonDoc.Close()
+	if got := jsonDoc.StickyScopesAtRow(3); len(got) != 2 || got[0].StartLine != 1 || got[1].StartLine != 2 {
+		t.Fatalf("JSON row 3 scopes = %+v, want [server@1, tls@2]", got)
+	}
+
+	// YAML: nested mappings + sibling key boundary (EndPoint.Column == 0 check!).
+	yamlSrc := "service:\n  env:\n    port: 8080\ndatabase:\n  host: localhost\n"
+	yamlDoc := Open("cfg.yaml", []byte(yamlSrc))
+	if yamlDoc == nil {
+		t.Fatal("failed to parse YAML file")
+	}
+	defer yamlDoc.Close()
+	if got := yamlDoc.StickyScopesAtRow(2); len(got) != 2 || got[0].StartLine != 0 || got[1].StartLine != 1 {
+		t.Fatalf("YAML row 2 scopes = %+v, want [service@0, env@1]", got)
+	}
+	if got := yamlDoc.StickyScopesAtRow(3); len(got) != 1 || got[0].StartLine != 3 {
+		t.Fatalf("YAML sibling key line 3 leaked previous scope: %+v", got)
+	}
+	if got := yamlDoc.StickyScopesAtRow(4); len(got) != 1 || got[0].StartLine != 3 {
+		t.Fatalf("YAML sibling body line 4 = %+v, want [database@3]", got)
+	}
+
+	// TOML: consecutive tables boundary check!
+	tomlSrc := "[server]\nhost = \"127.0.0.1\"\nport = 8080\n\n[db]\nurl = \"postgres://\"\n"
+	tomlDoc := Open("cfg.toml", []byte(tomlSrc))
+	if tomlDoc == nil {
+		t.Fatal("failed to parse TOML file")
+	}
+	defer tomlDoc.Close()
+	if got := tomlDoc.StickyScopesAtRow(2); len(got) != 1 || got[0].StartLine != 0 {
+		t.Fatalf("TOML row 2 scopes = %+v, want [[server]@0]", got)
+	}
+	if got := tomlDoc.StickyScopesAtRow(5); len(got) != 1 || got[0].StartLine != 4 {
+		t.Fatalf("TOML row 5 scopes = %+v, want [[db]@4]", got)
+	}
+
+	// Incremental Update shifts StickyScopesAtRow accurately.
+	incBuf := text.New(goSrc)
+	incDoc := Open("inc.go", []byte(goSrc))
+	if incDoc == nil {
+		t.Fatal("failed to open incremental Go doc")
+	}
+	defer incDoc.Close()
+	incBuf.Apply([]text.Edit{{Start: 0, End: 0, Text: "// line 1\n// line 2\n"}}, nil, nil)
+	edits, ok := InputEdits(incBuf)
+	if !ok || !incDoc.Update(edits, []byte(incBuf.String())) {
+		t.Fatal("incremental Tree-sitter update failed")
+	}
+	// Run method moved from row 6 -> row 8, func_literal from row 9 -> row 11.
+	if got := incDoc.StickyScopesAtRow(12); len(got) != 2 || got[0].StartLine != 8 || got[1].StartLine != 11 {
+		t.Fatalf("post-edit Go row 12 scopes = %+v, want [8, 11]", got)
+	}
 }

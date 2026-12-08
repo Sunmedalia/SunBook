@@ -199,6 +199,8 @@ func (a *App) setReadOnly(ro bool) {
 		a.cancelCompletion()
 		a.clearLSPFloats()
 		a.cancelLSPNavigation()
+		a.clearAllSnippetSessions()
+		a.clearDocHighlights()
 		a.completion = nil
 		a.completionDue = zeroTime
 		a.clearInlineCompletion()
@@ -476,6 +478,9 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.overlays = newOverlayCompositor()
+	a.closeEditorFind()
+	a.clearAllSnippetSessions()
+	a.clearDocHighlights()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
 	a.jumpList = jumpHistory{}

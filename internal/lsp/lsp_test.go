@@ -784,3 +784,77 @@ func TestCloseWithInFlightReplyDoesNotPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestInitializeAdvertisesDirection3Capabilities(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+	}()
+
+	initCh := make(chan json.RawMessage, 1)
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			if req.Params != nil {
+				initCh <- append(json.RawMessage(nil), (*req.Params)...)
+			}
+			return map[string]any{"capabilities": map[string]any{"positionEncoding": "utf-16", "textDocumentSync": 2}}, nil
+		case "shutdown":
+			return nil, nil
+		}
+		return nil, nil
+	})
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverSide, jsonrpc2.VSCodeObjectCodec{}), handler)
+	defer srvConn.Close()
+
+	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "mock"}, clientSide, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+	defer c.Close()
+
+	raw := <-initCh
+	var payload struct {
+		Capabilities struct {
+			Window struct {
+				WorkDoneProgress bool `json:"workDoneProgress"`
+			} `json:"window"`
+			TextDocument struct {
+				Completion struct {
+					CompletionItem struct {
+						SnippetSupport       bool `json:"snippetSupport"`
+						InsertReplaceSupport bool `json:"insertReplaceSupport"`
+					} `json:"completionItem"`
+				} `json:"completion"`
+				DocumentHighlight *struct {
+					DynamicRegistration bool `json:"dynamicRegistration"`
+				} `json:"documentHighlight"`
+				Definition     struct{ LinkSupport bool `json:"linkSupport"` } `json:"definition"`
+				Implementation struct{ LinkSupport bool `json:"linkSupport"` } `json:"implementation"`
+				TypeDefinition struct{ LinkSupport bool `json:"linkSupport"` } `json:"typeDefinition"`
+			} `json:"textDocument"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal initialize params: %v", err)
+	}
+	caps := payload.Capabilities
+	if !caps.Window.WorkDoneProgress {
+		t.Fatal("missing window.workDoneProgress capability")
+	}
+	if !caps.TextDocument.Completion.CompletionItem.SnippetSupport || !caps.TextDocument.Completion.CompletionItem.InsertReplaceSupport {
+		t.Fatalf("missing completion snippet capabilities: %+v", caps.TextDocument.Completion.CompletionItem)
+	}
+	if caps.TextDocument.DocumentHighlight == nil {
+		t.Fatal("missing textDocument.documentHighlight capability")
+	}
+	if !caps.TextDocument.Definition.LinkSupport || !caps.TextDocument.Implementation.LinkSupport || !caps.TextDocument.TypeDefinition.LinkSupport {
+		t.Fatalf("missing linkSupport capabilities: def=%v impl=%v typeDef=%v",
+			caps.TextDocument.Definition.LinkSupport,
+			caps.TextDocument.Implementation.LinkSupport,
+			caps.TextDocument.TypeDefinition.LinkSupport)
+	}
+}

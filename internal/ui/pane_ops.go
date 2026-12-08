@@ -104,6 +104,7 @@ func (a *App) activateDocInPane(p *pane, d *editor.Document) {
 		}
 	}
 	a.syncLegacyMirrors()
+	a.onActiveEditorViewChanged(p)
 	a.onGitDocumentActivated(d)
 }
 

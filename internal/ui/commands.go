@@ -1068,6 +1068,7 @@ func (a *App) goLine() {
 		a.view().Set(b.LineStart(r)+text.Offset(b.Line(r), max(0, col-1), a.cfg.TabSize), false)
 		a.reveal()
 		a.recordJumpFrom(origin, hasOrigin)
+		a.scheduleDocHighlight()
 	})
 }
 func (a *App) reload() {

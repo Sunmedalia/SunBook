@@ -573,6 +573,23 @@ func (d *Document) EnclosingSymbols(byteOffset int) []SymbolCrumb {
 	return chain
 }
 
+// nodeInclusiveEndRow converts Tree-sitter's exclusive EndPoint into an
+// inclusive 0-based logical line index. When a block/function node ends at
+// column 0 of the following line (trailing newline included by grammar),
+// the inclusive last line is EndPoint.Row - 1.
+func nodeInclusiveEndRow(n *gotreesitter.Node) int {
+	if n == nil {
+		return -1
+	}
+	sp := n.StartPoint()
+	ep := n.EndPoint()
+	endRow := int(ep.Row)
+	if ep.Column == 0 && endRow > int(sp.Row) {
+		endRow--
+	}
+	return endRow
+}
+
 // StickyScopesAtRow returns enclosing multi-line semantic containers covering
 // logical line row (0-indexed), ordered outermost to innermost and deduplicated
 // by StartLine. Control-flow blocks (if/for/switch/while) are excluded.
@@ -585,16 +602,15 @@ func (d *Document) StickyScopesAtRow(row int) []StickyScope {
 	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
 		return nil
 	}
-	target := uint32(row)
 	root := d.tree.RootNode()
-	if target > root.EndPoint().Row {
+	if row > nodeInclusiveEndRow(root) {
 		return nil
 	}
 	var scopes []StickyScope
 	cur := root
 	for cur != nil {
 		startRow := int(cur.StartPoint().Row)
-		endRow := int(cur.EndPoint().Row)
+		endRow := nodeInclusiveEndRow(cur)
 		if endRow > startRow && startRow <= row && row <= endRow {
 			if sc, ok := stickyScopeForNode(cur, d.lang, d.source); ok {
 				if len(scopes) == 0 || scopes[len(scopes)-1].StartLine != sc.StartLine {
@@ -603,17 +619,19 @@ func (d *Document) StickyScopesAtRow(row int) []StickyScope {
 			}
 		}
 		var next *gotreesitter.Node
+		nextEnd := -1
 		count := cur.ChildCount()
 		for i := 0; i < count; i++ {
 			ch := cur.Child(i)
 			if ch == nil {
 				continue
 			}
-			cs := ch.StartPoint().Row
-			ce := ch.EndPoint().Row
-			if cs <= target && target <= ce {
-				if next == nil || (ce > cs && next.EndPoint().Row == next.StartPoint().Row) || (ch.IsNamed() && !next.IsNamed()) {
+			cs := int(ch.StartPoint().Row)
+			ce := nodeInclusiveEndRow(ch)
+			if cs <= row && row <= ce {
+				if next == nil || (ce > cs && nextEnd == int(next.StartPoint().Row)) || (ch.IsNamed() && !next.IsNamed()) {
 					next = ch
+					nextEnd = ce
 					if ch.IsNamed() && ce > cs {
 						break
 					}
@@ -630,7 +648,7 @@ func stickyScopeForNode(n *gotreesitter.Node, lang *gotreesitter.Language, sourc
 		return StickyScope{}, false
 	}
 	startRow := int(n.StartPoint().Row)
-	endRow := int(n.EndPoint().Row)
+	endRow := nodeInclusiveEndRow(n)
 	if endRow <= startRow {
 		return StickyScope{}, false
 	}

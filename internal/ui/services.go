@@ -888,6 +888,7 @@ func (a *App) documentSymbols() {
 						a.view().Set(lsp.Offset(d.Buffer, sym.Range.Start), false)
 						a.reveal()
 						a.recordJumpFrom(origin, hasOrigin)
+						a.scheduleDocHighlight()
 					},
 				})
 			}

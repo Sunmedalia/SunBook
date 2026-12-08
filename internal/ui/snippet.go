@@ -138,6 +138,18 @@ func (a *App) clearAllSnippetSessions() {
 	}
 }
 
+func (a *App) clearSnippetsNotForView(v *editor.View) {
+	if len(a.snippetStack) == 0 {
+		return
+	}
+	for i := len(a.snippetStack) - 1; i >= 0; i-- {
+		s := a.snippetStack[i]
+		if s == nil || v == nil || s.View != v || s.Doc != v.Doc {
+			a.popSnippetSession(i)
+		}
+	}
+}
+
 func (a *App) startSnippetSession(v *editor.View, parsed editor.ParsedSnippet, baseOffset int) {
 	if v == nil || v.Doc == nil || v.Doc.Buffer == nil {
 		return
@@ -978,7 +990,14 @@ func (a *App) drawSnippetChoicePopup() {
 
 func (a *App) handleSnippetChoiceMouse(x, y int, fresh bool, wheel int) bool {
 	sess := a.activeSnippet()
-	if sess == nil || !sess.ChoiceOpen || !sess.ChoiceRect.contains(x, y) {
+	if sess == nil || !sess.ChoiceOpen {
+		return false
+	}
+	if !sess.ChoiceRect.contains(x, y) {
+		if fresh {
+			sess.ChoiceOpen = false
+			a.invalidate()
+		}
 		return false
 	}
 	choices := sess.choicesForActiveStop()

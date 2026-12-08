@@ -188,6 +188,7 @@ func (a *App) jumpBack() {
 	}
 	if a.restoreJumpLocation(a.jumpList.entries[nextIdx]) {
 		a.jumpList.index = nextIdx
+		a.scheduleDocHighlight()
 		return
 	}
 	if savedTip && len(a.jumpList.entries) > 0 {
@@ -208,6 +209,7 @@ func (a *App) jumpForward() {
 	nextIdx := a.jumpList.index + 1
 	if a.restoreJumpLocation(a.jumpList.entries[nextIdx]) {
 		a.jumpList.index = nextIdx
+		a.scheduleDocHighlight()
 	}
 }
 

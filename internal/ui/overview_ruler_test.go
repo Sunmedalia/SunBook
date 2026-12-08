@@ -9,6 +9,7 @@ import (
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
+	"sunbook/internal/text"
 )
 
 func TestOverviewRulerPriorityAndBucketMapping(t *testing.T) {
@@ -130,5 +131,43 @@ func TestOverviewRulerRenderHoverToggleAndThemes(t *testing.T) {
 	}
 	if loaded.OverviewRulerEnabled() {
 		t.Fatal("expected persisted overviewRuler=false in config.json")
+	}
+}
+
+func TestOverviewRulerMultilineDiagnosticAndMultiCursorSampling(t *testing.T) {
+	a, _ := testApp(t)
+	insertSource(a, strings.Repeat("line content here\n", 200))
+	v := a.view()
+	d := v.Doc
+	d.Path = filepath.Join(a.root, "multi.go")
+
+	// Multi-line error spanning lines 20..120 must mark intermediate buckets too.
+	a.diagnostics[lsp.URI(d.Path)] = lsp.Diagnostics{
+		URI: lsp.URI(d.Path),
+		Diagnostics: []lsp.Diagnostic{{
+			Range:    lsp.Range{Start: lsp.Position{Line: 20, Character: 0}, End: lsp.Position{Line: 120, Character: 4}},
+			Severity: 1,
+			Message:  "multiline error",
+		}},
+	}
+	// Populate 600 cursors (> 256 sampling threshold) across the document.
+	sels := make([]text.Selection, 0, 600)
+	for i := 0; i < 600; i++ {
+		off := d.Buffer.LineStart(i%199) + (i % 5)
+		sels = append(sels, text.Selection{Anchor: off, Head: off})
+	}
+	v.Selections = sels
+
+	slots := computeOverviewRuler(v, 20, a.cachedDiagnostics(d), gitservice.GutterDiff{}, nil, nil)
+	bStart := overviewBucket(20, d.Buffer.LineCount(), 20)
+	bMid := overviewBucket(70, d.Buffer.LineCount(), 20)
+	bEnd := overviewBucket(120, d.Buffer.LineCount(), 20)
+	if slots[bStart].TopKind != overviewDiagError || slots[bMid].TopKind != overviewDiagError || slots[bEnd].TopKind != overviewDiagError {
+		t.Fatalf("multi-line diagnostic did not span buckets %d..%d: start=%v mid=%v end=%v",
+			bStart, bEnd, slots[bStart].TopKind, slots[bMid].TopKind, slots[bEnd].TopKind)
+	}
+	bLast := overviewBucket(198, d.Buffer.LineCount(), 20)
+	if slots[bLast].Counts[overviewCursor] == 0 {
+		t.Fatalf("sampled multi-cursors missed tail bucket %d", bLast)
 	}
 }

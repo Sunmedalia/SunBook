@@ -401,7 +401,28 @@ func (a *App) setActivePane(p *pane) bool {
 		a.focus = "problems"
 	}
 	a.syncLegacyMirrors()
+	if p.Kind == paneEditor {
+		a.onActiveEditorViewChanged(p)
+	}
 	return true
+}
+
+func (a *App) onActiveEditorViewChanged(p *pane) {
+	if p == nil || p.Kind != paneEditor {
+		return
+	}
+	v := p.activeView()
+	a.clearSnippetsNotForView(v)
+	if a.docHighlight != nil && (v == nil || a.docHighlight.Doc != v.Doc) {
+		a.clearDocHighlights()
+	}
+	if v != nil {
+		a.scheduleDocHighlight()
+	}
+	if a.editorFind != nil {
+		a.editorFind.PaneID = p.ID
+		a.syncEditorFindToActiveDoc()
+	}
 }
 
 func (a *App) findNodeAndParent(targetID int) (node, parent *paneNode) {

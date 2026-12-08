@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"sunbook/internal/config"
+	"sunbook/internal/text"
 )
 
 func buildLargeGoStickySource(bodyLines int) string {
@@ -161,5 +162,56 @@ func TestStickyScrollSkipsNonTreeSitterFilesAndFoldedHeaders(t *testing.T) {
 		if b.view().Folds.IsHidden(sr.LogicalRow) {
 			t.Fatalf("sticky scroll stuck a folded/hidden header line %d", sr.LogicalRow)
 		}
+	}
+}
+
+func TestStickyScrollSoftWrapEditShiftAndMaxLinesSetting(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "wrap.go")
+
+	// Long function signature that wraps across multiple display rows when WordWrap is on.
+	longSig := "func VeryLongSignature(" + strings.Repeat("paramName int, ", 12) + "last int) {\n"
+	src := "package main\n\n" + longSig + strings.Repeat("\tx := 1\n", 40) + "}\n"
+	insertSource(a, src)
+	waitSyntaxParsed(t, a)
+
+	a.cfg.WordWrap = "on"
+	v := a.view()
+	p := a.activeEditorPane()
+	// TopLogical = 2 (the signature line), TopSubRow = 1 (continuation row at top of viewport).
+	v.Top = 2
+	v.TopSubRow = 1
+	a.draw()
+	if len(p.StickyLines) != 1 || p.StickyLines[0].LogicalRow != 2 {
+		t.Fatalf("expected wrapped signature continuation to stick line 2, got %+v", p.StickyLines)
+	}
+
+	// Edit-shift anti-flicker: simulate async reparse running while inserting 2 newlines above line 2.
+	st := a.syntaxDocs[d]
+	if st == nil || len(st.lastStickyScopes) == 0 {
+		t.Fatal("expected cached lastStickyScopes")
+	}
+	st.doc = nil
+	a.highlightRunning[d] = true
+	a.apply([]text.Edit{{Start: 0, End: 0, Text: "// top1\n// top2\n"}})
+	if st.lastStickyScopes[0].StartLine != 4 {
+		t.Fatalf("edit-shift did not move cached sticky StartLine from 2 -> 4, got %+v", st.lastStickyScopes)
+	}
+	delete(a.highlightRunning, d)
+
+	// Settings submenu & setStickyScrollMaxLines persists to config.json.
+	a.stickyScrollSettingsMenu()
+	if a.modal == nil || a.modal.Title != "Sticky Scroll" || len(a.modal.Items) != 9 {
+		t.Fatalf("unexpected sticky scroll settings menu: %+v", a.modal)
+	}
+	a.setStickyScrollMaxLines(6)
+	if a.cfg.EffectiveStickyScrollMaxLines() != 6 {
+		t.Fatalf("EffectiveStickyScrollMaxLines = %d, want 6", a.cfg.EffectiveStickyScrollMaxLines())
+	}
+	loaded, err := config.Load(a.cfg.FilePath)
+	if err != nil || loaded.EffectiveStickyScrollMaxLines() != 6 {
+		t.Fatalf("persisted stickyScrollMaxLines = %d, err=%v", loaded.EffectiveStickyScrollMaxLines(), err)
 	}
 }

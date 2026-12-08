@@ -3,11 +3,13 @@ package ui
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/syntax"
+	"sunbook/internal/text"
 )
 
 const stickyScrollMinBodyHeight = 8
@@ -64,7 +66,8 @@ func (a *App) computeStickyScopes(v *editor.View, bodyH int, rows []editor.Displ
 
 	b := v.Doc.Buffer
 	lineCount := b.LineCount()
-	candidatesAt := func(anchorRow int) []syntax.StickyScope {
+	candidatesAt := func(dr editor.DisplayRow) []syntax.StickyScope {
+		anchorRow := dr.LogicalRow
 		raw := a.stickyScopesAtRow(v.Doc, anchorRow)
 		if len(raw) == 0 {
 			return nil
@@ -74,7 +77,10 @@ func (a *App) computeStickyScopes(v *editor.View, bodyH int, rows []editor.Displ
 			if sc.StartLine < 0 || sc.StartLine >= lineCount {
 				continue
 			}
-			if sc.StartLine >= anchorRow || sc.EndLine < anchorRow {
+			// Stick once the header's first display row has scrolled above this slot
+			// (either strictly prior logical line, or a soft-wrapped continuation of the header line).
+			headerAbove := sc.StartLine < anchorRow || (sc.StartLine == anchorRow && dr.Continuation)
+			if !headerAbove || sc.EndLine < anchorRow {
 				continue
 			}
 			if v.Folds.IsHidden(sc.StartLine) {
@@ -90,7 +96,7 @@ func (a *App) computeStickyScopes(v *editor.View, bodyH int, rows []editor.Displ
 
 	var best []syntax.StickyScope
 	for k := 0; k <= maxLines && k < len(rows); k++ {
-		cand := candidatesAt(rows[k].LogicalRow)
+		cand := candidatesAt(rows[k])
 		if len(cand) == k {
 			return cand
 		}
@@ -100,6 +106,57 @@ func (a *App) computeStickyScopes(v *editor.View, bodyH int, rows []editor.Displ
 		best = cand[:k]
 	}
 	return best
+}
+
+// shiftStickyScopesByEdits shifts cached sticky scope line numbers by newline
+// deltas from b.LastEdits/LastRemoved so typing Enter/Backspace never causes
+// transient 1-line jumps while incremental Tree-sitter reparsing is in flight.
+func shiftStickyScopesByEdits(scopes []syntax.StickyScope, b *text.Buffer) []syntax.StickyScope {
+	if len(scopes) == 0 || b == nil || len(b.LastEdits) == 0 || len(b.LastRemoved) != len(b.LastEdits) {
+		return scopes
+	}
+	hasLineDelta := false
+	for i, e := range b.LastEdits {
+		if strings.Count(e.Text, "\n") != strings.Count(b.LastRemoved[i], "\n") {
+			hasLineDelta = true
+			break
+		}
+	}
+	if !hasLineDelta {
+		return scopes
+	}
+	out := append([]syntax.StickyScope(nil), scopes...)
+	byteDelta := 0
+	for i, e := range b.LastEdits {
+		lineDelta := strings.Count(e.Text, "\n") - strings.Count(b.LastRemoved[i], "\n")
+		if lineDelta != 0 {
+			startByte := max(0, min(e.Start+byteDelta, b.Len()))
+			editRow, editCol := b.Position(startByte)
+			for j := range out {
+				if out[j].StartLine > editRow || (editCol == 0 && lineDelta > 0 && out[j].StartLine == editRow) {
+					out[j].StartLine += lineDelta
+				}
+				if out[j].EndLine >= editRow {
+					out[j].EndLine += lineDelta
+				}
+			}
+		}
+		byteDelta += len(e.Text) - (e.End - e.Start)
+	}
+	kept := out[:0]
+	maxLine := max(0, b.LineCount()-1)
+	for _, sc := range out {
+		if sc.StartLine < 0 {
+			sc.StartLine = 0
+		}
+		if sc.EndLine > maxLine {
+			sc.EndLine = maxLine
+		}
+		if sc.EndLine > sc.StartLine {
+			kept = append(kept, sc)
+		}
+	}
+	return kept
 }
 
 func (a *App) stickyLineSpans(d *editor.Document, row int) []tokenSpan {
@@ -349,4 +406,22 @@ func (a *App) toggleStickyScroll() {
 		}
 	}
 	a.notify("Sticky Scroll: " + state)
+}
+
+func (a *App) setStickyScrollMaxLines(lines int) {
+	if lines < 1 {
+		lines = 1
+	}
+	if lines > 8 {
+		lines = 8
+	}
+	a.cfg.StickyScrollMaxLines = lines
+	a.invalidate()
+	if a.cfg.FilePath != "" {
+		if err := config.SaveStickyScrollMaxLines(a.cfg.FilePath, lines); err != nil {
+			a.notify(fmt.Sprintf("Sticky Scroll max lines: %d (could not save: %s)", lines, err.Error()))
+			return
+		}
+	}
+	a.notify(fmt.Sprintf("Sticky Scroll max lines: %d", lines))
 }

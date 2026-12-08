@@ -7,6 +7,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
+	"sunbook/internal/editor"
 	"sunbook/internal/text"
 )
 
@@ -295,4 +296,102 @@ func TestTextPromptsUseCompactLayout(t *testing.T) {
 	if a.modalRect.H != 4 || a.modalRect.W > 64 {
 		t.Fatal(a.modalRect)
 	}
+}
+
+func TestEditorFindHardeningEdgeCases(t *testing.T) {
+	// 1. Word-level input editing (Ctrl+Left, Ctrl+Right, Ctrl+W, Ctrl+C).
+	a, _ := testApp(t)
+	insertSource(a, "hello_world foo bar")
+	a.find(false)
+	a.paste("hello_world foo")
+	a.key(tcell.NewEventKey(tcell.KeyCtrlW, "", tcell.ModCtrl))
+	if a.editorFind.Query != "hello_world " {
+		t.Fatalf("Ctrl+W in find query = %q, want %q", a.editorFind.Query, "hello_world ")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", tcell.ModCtrl))
+	if a.editorFind.QueryCursor != 0 {
+		t.Fatalf("Ctrl+Left cursor = %d, want 0", a.editorFind.QueryCursor)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModCtrl))
+	if a.editorFind.QueryCursor != len("hello_world") {
+		t.Fatalf("Ctrl+Right cursor = %d, want %d", a.editorFind.QueryCursor, len("hello_world"))
+	}
+
+	// 2. Zero-width regex with empty replacement advances strictly past current line.
+	a.closeEditorFind()
+	a.findQuery = ""
+	a.findReplace = ""
+	insertSource(a, "line0\nline1\nline2")
+	a.view().Set(0, false)
+	a.find(true)
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a.paste("^")
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0)) // focus Replace (empty)
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if a.editorFind.Current != 1 {
+		t.Fatalf("zero-width empty replace did not advance to match 1: cur=%d", a.editorFind.Current)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if a.editorFind.Current != 2 {
+		t.Fatalf("second zero-width empty replace did not advance to match 2: cur=%d", a.editorFind.Current)
+	}
+
+	// 3. Literal Replace All beyond 10,000 matches replaces ALL occurrences atomically.
+	many := strings.Repeat("x ", 10050)
+	insertSource(a, many)
+	a.closeEditorFind()
+	a.findQuery = ""
+	a.findReplace = ""
+	a.find(true)
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex off
+	a.paste("x")
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a.paste("y")
+	a.ensureEditorFindSync()
+	if !a.editorFind.Truncated {
+		t.Fatal("expected match list to report Truncated for 10050 matches")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModAlt))
+	if strings.Contains(a.view().Doc.Buffer.String(), "x") {
+		t.Fatalf("literal Replace All left unreplaced occurrences beyond 10,000 cap")
+	}
+
+	// 4. Split pane switch retargets editorFind PaneID & Doc cleanly without mis-anchoring.
+	a.closeEditorFind()
+	insertSource(a, "alpha one\nalpha two")
+	a.splitEditor()
+	panes := a.editorPanes()
+	if len(panes) != 2 {
+		t.Fatalf("expected 2 split panes, got %d", len(panes))
+	}
+	docB := editorNewDocWithContent("beta one\nbeta two")
+	a.activateDocInPane(panes[1], docB)
+	a.setActivePane(panes[0])
+	a.find(false)
+	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
+	a.paste("one")
+	a.draw()
+	if a.editorFind.PaneID != panes[0].ID || a.editorFind.Doc != panes[0].ActiveDoc {
+		t.Fatalf("expected find anchored to pane 0")
+	}
+	a.setActivePane(panes[1])
+	a.draw()
+	if a.editorFind.PaneID != panes[1].ID || a.editorFind.Doc != docB {
+		t.Fatalf("switching split pane did not retarget find bar: pane=%d want=%d docMatch=%v", a.editorFind.PaneID, panes[1].ID, a.editorFind.Doc == docB)
+	}
+	if !panes[1].BodyRect.contains(a.editorFind.Rect.X, a.editorFind.Rect.Y) {
+		t.Fatalf("find bar rect %+v not inside active pane 1 body %+v", a.editorFind.Rect, panes[1].BodyRect)
+	}
+
+	// 5. Workspace switch closes editorFind cleanly.
+	a.applySwitchWorkspaceNoSave(t.TempDir(), false, nil)
+	if a.editorFind != nil {
+		t.Fatal("applySwitchWorkspaceNoSave left stale editorFind open")
+	}
+}
+
+func editorNewDocWithContent(s string) *editor.Document {
+	d := editor.New()
+	d.Buffer = text.New(s)
+	return d
 }

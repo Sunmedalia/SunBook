@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/editor"
@@ -177,6 +179,10 @@ func matchInsideScopes(start, end int, scopes []editorFindMatch) bool {
 }
 
 func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch) ([]editorFindMatch, bool, *regexp.Regexp, string) {
+	return computeEditorFindMatchesWithLimit(source, query, caseSensitive, wholeWord, regex, scopes, maxEditorFindMatches)
+}
+
+func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch, maxMatches int) ([]editorFindMatch, bool, *regexp.Regexp, string) {
 	if query == "" {
 		return nil, false, nil, ""
 	}
@@ -191,7 +197,7 @@ func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, re
 			start := pos + i
 			end := start + len(query)
 			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
-				if len(matches) >= maxEditorFindMatches {
+				if maxMatches > 0 && len(matches) >= maxMatches {
 					truncated = true
 					break
 				}
@@ -210,7 +216,7 @@ func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, re
 			start := pos
 			end := start + len(lowerNeedle)
 			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes) {
-				if len(matches) >= maxEditorFindMatches {
+				if maxMatches > 0 && len(matches) >= maxMatches {
 					truncated = true
 					break
 				}
@@ -235,7 +241,7 @@ func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, re
 		if !matchInsideScopes(start, end, scopes) {
 			return true
 		}
-		if len(matches) >= maxEditorFindMatches {
+		if maxMatches > 0 && len(matches) >= maxMatches {
 			truncated = true
 			return false
 		}
@@ -268,8 +274,8 @@ func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, re
 	}
 
 	limit := -1
-	if !wholeWord {
-		limit = maxEditorFindMatches + 1
+	if maxMatches > 0 && !wholeWord {
+		limit = maxMatches + 1
 	}
 	raw := compiled.FindAllStringIndex(source, limit)
 	for _, m := range raw {
@@ -576,7 +582,11 @@ func (a *App) syncEditorFindToActiveDoc() *editorFindState {
 		f.InSelection = false
 		f.HasTypingAnchor = false
 		f.PreviewValid = false
+		if ed := a.activeEditorPane(); ed != nil {
+			f.PaneID = ed.ID
+		}
 		a.refreshEditorFind(false, false)
+		a.invalidate()
 	}
 	return f
 }
@@ -915,27 +925,39 @@ func (a *App) replaceCurrentEditorFind() {
 	m := f.Matches[f.Current]
 	source := b.String()
 	rep := expandMatchReplacement(source, b, m, f.Compiled, f.Replace, f.Regex)
-	before := append([]text.Selection(nil), v.Selections...)
 	caret := m.Start + len(rep)
-	after := []text.Selection{{Anchor: caret, Head: caret}}
-	if !b.Apply([]text.Edit{{Start: m.Start, End: m.End, Text: rep}}, before, after) {
-		return
+	strictAdvance := m.Start == m.End && len(rep) == 0
+	if !strictAdvance {
+		before := append([]text.Selection(nil), v.Selections...)
+		after := []text.Selection{{Anchor: caret, Head: caret}}
+		if !b.Apply([]text.Edit{{Start: m.Start, End: m.End, Text: rep}}, before, after) {
+			return
+		}
+		v.Selections = after
+		f.TypingAnchor = caret
+		f.HasTypingAnchor = true
+		a.changed(f.Doc)
 	}
-	v.Selections = after
-	f.TypingAnchor = caret
-	f.HasTypingAnchor = true
-	a.changed(f.Doc)
 	// Sync synchronously and advance to the next match after the replacement.
 	if a.ensureEditorFindSync() && len(f.Matches) > 0 {
 		newSource := b.String()
-		idx := sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= caret })
+		idx := sort.Search(len(f.Matches), func(i int) bool {
+			if strictAdvance {
+				return f.Matches[i].Start > caret
+			}
+			return f.Matches[i].Start >= caret
+		})
 		if idx >= len(f.Matches) {
 			idx = 0
 		}
 		f.Current = idx
+		f.PreviewValid = false
 		nextM := f.Matches[idx]
 		v.Selections = []text.Selection{snapMatchSelection(newSource, nextM.Start, nextM.End)}
+		f.TypingAnchor = nextM.Start
+		f.HasTypingAnchor = true
 		a.reveal()
+		a.invalidate()
 	}
 }
 
@@ -996,7 +1018,11 @@ func (a *App) replaceAllEditorFind() {
 			}
 		}
 	} else {
-		for _, m := range f.Matches {
+		allMatches := f.Matches
+		if f.Truncated {
+			allMatches, _, _, _ = computeEditorFindMatchesWithLimit(source, f.Query, f.CaseSensitive, f.WholeWord, false, a.editorFindScopes(b), 0)
+		}
+		for _, m := range allMatches {
 			edits = append(edits, text.Edit{Start: m.Start, End: m.End, Text: f.Replace})
 		}
 	}
@@ -1175,6 +1201,67 @@ func (a *App) insertEditorFind(s string) {
 	a.findReplace = f.Replace
 }
 
+func isFindWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func editorFindPrevWord(s string, pos int) int {
+	pos = max(0, min(pos, len(s)))
+	for pos > 0 {
+		prev := text.Prev(s, pos)
+		r, _ := utf8.DecodeRuneInString(s[prev:pos])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos = prev
+	}
+	if pos == 0 {
+		return 0
+	}
+	prev := text.Prev(s, pos)
+	firstRune, _ := utf8.DecodeRuneInString(s[prev:pos])
+	wordClass := isFindWordRune(firstRune)
+	pos = prev
+	for pos > 0 {
+		p := text.Prev(s, pos)
+		r, _ := utf8.DecodeRuneInString(s[p:pos])
+		if unicode.IsSpace(r) || isFindWordRune(r) != wordClass {
+			break
+		}
+		pos = p
+	}
+	return pos
+}
+
+func editorFindNextWord(s string, pos int) int {
+	pos = max(0, min(pos, len(s)))
+	n := len(s)
+	for pos < n {
+		next := text.Next(s, pos)
+		r, _ := utf8.DecodeRuneInString(s[pos:next])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos = next
+	}
+	if pos >= n {
+		return n
+	}
+	next := text.Next(s, pos)
+	firstRune, _ := utf8.DecodeRuneInString(s[pos:next])
+	wordClass := isFindWordRune(firstRune)
+	pos = next
+	for pos < n {
+		nx := text.Next(s, pos)
+		r, _ := utf8.DecodeRuneInString(s[pos:nx])
+		if unicode.IsSpace(r) || isFindWordRune(r) != wordClass {
+			break
+		}
+		pos = nx
+	}
+	return pos
+}
+
 func (a *App) editorFindKey(e *tcell.EventKey, name string) bool {
 	f := a.editorFind
 	if f == nil || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.comparing() {
@@ -1276,6 +1363,43 @@ func (a *App) editorFindKey(e *tcell.EventKey, name string) bool {
 		return true
 	case "ctrl+v":
 		a.readClipboard()
+		return true
+	case "ctrl+c":
+		if f.FocusedField == findFieldQuery && f.Query != "" {
+			a.writeClipboard(f.Query, false)
+		} else if f.FocusedField == findFieldReplace && f.Replace != "" {
+			a.writeClipboard(f.Replace, false)
+		}
+		return true
+	case "ctrl+w", "alt+backspace", "alt+backspace2":
+		if f.FocusedField == findFieldQuery {
+			if f.QueryCursor > 0 {
+				prev := editorFindPrevWord(f.Query, f.QueryCursor)
+				f.Query = f.Query[:prev] + f.Query[f.QueryCursor:]
+				f.QueryCursor = prev
+				a.refreshEditorFind(true, true)
+			}
+		} else if f.ReplaceCursor > 0 {
+			prev := editorFindPrevWord(f.Replace, f.ReplaceCursor)
+			f.Replace = f.Replace[:prev] + f.Replace[f.ReplaceCursor:]
+			f.ReplaceCursor = prev
+			f.PreviewValid = false
+			a.findReplace = f.Replace
+		}
+		return true
+	case "ctrl+left", "alt+left":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = editorFindPrevWord(f.Query, f.QueryCursor)
+		} else {
+			f.ReplaceCursor = editorFindPrevWord(f.Replace, f.ReplaceCursor)
+		}
+		return true
+	case "ctrl+right", "alt+right":
+		if f.FocusedField == findFieldQuery {
+			f.QueryCursor = editorFindNextWord(f.Query, f.QueryCursor)
+		} else {
+			f.ReplaceCursor = editorFindNextWord(f.Replace, f.ReplaceCursor)
+		}
 		return true
 	case "ctrl+u":
 		if f.FocusedField == findFieldQuery {
@@ -1498,7 +1622,7 @@ func (a *App) drawEditorFind() {
 		return
 	}
 	p := a.findPane(f.PaneID)
-	if p == nil || p.Kind != paneEditor || p.Hidden || p.Collapsed || p.BodyRect.W <= 0 || p.BodyRect.H <= 0 {
+	if p == nil || p.Kind != paneEditor || p.Hidden || p.Collapsed || p.BodyRect.W <= 0 || p.BodyRect.H <= 0 || p.ActiveDoc != f.Doc {
 		p = a.activeEditorPane()
 		if p != nil {
 			f.PaneID = p.ID

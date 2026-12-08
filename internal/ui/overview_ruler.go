@@ -102,9 +102,26 @@ func computeOverviewRuler(
 		slots[overviewBucket(line, lineCount, barH)].record(overviewDocHighlight, 1)
 	}
 
-	// 3. Cursors (primary + multi-cursors).
-	for _, sel := range v.Selections {
-		line, _ := b.Position(max(0, min(sel.Head, b.Len())))
+	// 3. Cursors (primary + multi-cursors; sampled when > 256 for bounded frame cost).
+	const maxOverviewCursorSamples = 256
+	nSels := len(v.Selections)
+	if nSels <= maxOverviewCursorSamples {
+		for _, sel := range v.Selections {
+			line, _ := b.Position(max(0, min(sel.Head, b.Len())))
+			slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
+		}
+	} else {
+		step := nSels / maxOverviewCursorSamples
+		if step < 1 {
+			step = 1
+		}
+		for i := 0; i < nSels; i += step {
+			sel := v.Selections[i]
+			line, _ := b.Position(max(0, min(sel.Head, b.Len())))
+			slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
+		}
+		last := v.Selections[nSels-1]
+		line, _ := b.Position(max(0, min(last.Head, b.Len())))
 		slots[overviewBucket(line, lineCount, barH)].record(overviewCursor, 1)
 	}
 
@@ -144,7 +161,7 @@ func computeOverviewRuler(
 		}
 	}
 
-	// 5. Diagnostics (highest priority).
+	// 5. Diagnostics (highest priority; project full multi-line span [first, last]).
 	if diags != nil {
 		for _, sp := range diags.spans {
 			var kind overviewKind
@@ -156,7 +173,11 @@ func computeOverviewRuler(
 			default:
 				kind = overviewDiagInfo
 			}
-			slots[overviewBucket(sp.first, lineCount, barH)].record(kind, 1)
+			b0 := overviewBucket(sp.first, lineCount, barH)
+			b1 := overviewBucket(max(sp.first, sp.last), lineCount, barH)
+			for row := b0; row <= b1; row++ {
+				slots[row].record(kind, 1)
+			}
 		}
 	}
 
