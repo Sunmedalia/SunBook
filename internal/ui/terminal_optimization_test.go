@@ -903,6 +903,7 @@ func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
 	t.Setenv("WAYLAND_DISPLAY", "sunbook-test")
 	t.Setenv("SSH_CONNECTION", "")
 	t.Setenv("SSH_TTY", "")
+	t.Setenv("SSH_CLIENT", "")
 	write := "#!/bin/sh\ncat > \"$SUNBOOK_TEST_CLIPBOARD\"\n"
 	read := "#!/bin/sh\ncat \"$SUNBOOK_TEST_CLIPBOARD\"\n"
 	for name, script := range map[string]string{
