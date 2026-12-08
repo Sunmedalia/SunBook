@@ -225,13 +225,12 @@ func (a *App) chooseFileIcons() {
 		})
 	}
 	a.setModal(&modal{
-		Kind:        modalKindIconPreview,
-		Title:       "File Icon Theme",
-		Subtitle:    subtitle,
-		Items:       choices,
-		Selected:    selected,
-		IconPreview: &iconPreview{Kind: "file"},
-		Hint:        hint,
+		Title:    "File Icon Theme",
+		Subtitle: subtitle,
+		Items:    choices,
+		Selected: selected,
+		Content:  newIconPreview("file"),
+		Hint:     hint,
 	})
 }
 
@@ -267,13 +266,12 @@ func (a *App) chooseActionIcons() {
 		})
 	}
 	a.setModal(&modal{
-		Kind:        modalKindIconPreview,
-		Title:       "Button & Sidebar Icons",
-		Subtitle:    subtitle,
-		Items:       choices,
-		Selected:    selected,
-		IconPreview: &iconPreview{Kind: "action"},
-		Hint:        hint,
+		Title:    "Button & Sidebar Icons",
+		Subtitle: subtitle,
+		Items:    choices,
+		Selected: selected,
+		Content:  newIconPreview("action"),
+		Hint:     hint,
 	})
 }
 

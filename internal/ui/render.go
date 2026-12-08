@@ -151,24 +151,6 @@ func (a *App) draw() {
 		if m.Preview != nil {
 			m.Preview.Rect = rect{}
 		}
-		if m.Store != nil {
-			m.Store.Tabs = nil
-			m.Store.Actions = nil
-			m.Store.DetailRect = rect{}
-		}
-		if m.Update != nil {
-			m.Update.Actions = nil
-			m.Update.DetailRect = rect{}
-		}
-		if m.FontPreview != nil {
-			m.FontPreview.Rect = rect{}
-		}
-		if m.IconPreview != nil {
-			m.IconPreview.Rect = rect{}
-		}
-		if m.ThemePreview != nil {
-			m.ThemePreview.Rect = rect{}
-		}
 		if s := m.Open; s != nil {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
@@ -1881,13 +1863,8 @@ func (a *App) drawModal() {
 		contentLayout = m.Content.Layout(a, m, w, h)
 	}
 	splitPreview := a.pickerPreviewActive(m, w)
-	splitStore := a.pluginStoreSplitActive(m, w)
-	splitUpdate := a.appUpdateSplitActive(m, w)
-	splitFont := a.fontPreviewActive(m, w, h)
-	splitIcon := a.iconPreviewActive(m, w, h)
-	splitTheme := a.themePreviewActive(m, w, h)
 	splitContent := contentLayout.RightRect.W > 0 && contentLayout.LeftW > 0
-	splitModal := splitContent || splitPreview || splitStore || splitUpdate || splitFont || splitIcon || splitTheme
+	splitModal := splitContent || splitPreview
 	var x, y, width, height int
 	if contentLayout.Box.W > 0 {
 		x, y, width, height = contentLayout.Box.X, contentLayout.Box.Y, contentLayout.Box.W, contentLayout.Box.H
@@ -1897,14 +1874,8 @@ func (a *App) drawModal() {
 		if splitModal {
 			width = max(1, min(124, w-4))
 			height = min(h-2, max(20, min(28, h-6)))
-			if splitFont || splitIcon || splitTheme {
-				height = min(h-2, max(20, min(28, h-4)))
-			}
-		} else if m.IconPreview != nil {
-			width = max(1, min(64, w-4))
-			height = min(h-2, max(7, 5+len(m.Visible)))
 		}
-		suppressBody := splitUpdate || (m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout))
+		suppressBody := m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout)
 		if m.AutoHeight && !m.Compact {
 			height = 5 + min(10, len(m.Items))
 			if m.InputEnabled {
@@ -1968,18 +1939,7 @@ func (a *App) drawModal() {
 			leftW = contentLayout.LeftW
 			rightRect = contentLayout.RightRect
 		} else {
-			leftPct := 42
-			if splitStore {
-				leftPct = 44
-			}
-			leftW = max(34, (width*leftPct)/100)
-			if splitPreview {
-				leftW = max(36, (width*42)/100)
-			} else if splitFont || splitIcon {
-				leftW = max(36, (width*38)/100)
-			} else if splitTheme {
-				leftW = max(38, (width*44)/100)
-			}
+			leftW = max(36, (width*42)/100)
 			rightRect = rect{X: x + leftW + 1, Y: y + 1, W: max(0, width-leftW-2), H: max(0, height-3)}
 		}
 		m.ListW = leftW
@@ -1992,21 +1952,6 @@ func (a *App) drawModal() {
 		}
 		if splitPreview {
 			m.Preview.Rect = rightRect
-		}
-		if splitStore {
-			m.Store.DetailRect = rightRect
-		}
-		if splitUpdate {
-			m.Update.DetailRect = rightRect
-		}
-		if splitFont {
-			m.FontPreview.Rect = rightRect
-		}
-		if splitIcon {
-			m.IconPreview.Rect = rightRect
-		}
-		if splitTheme {
-			m.ThemePreview.Rect = rightRect
 		}
 	}
 	titleWidth := width - 4
@@ -2074,14 +2019,7 @@ func (a *App) drawModal() {
 	if m.Open != nil && !m.Open.Quick {
 		a.drawOpenNavigation(m, rect{x + 2, y + 1, leftTextW, 1})
 	}
-	if m.Store != nil && contentY-1 < y+height-3 {
-		a.drawPluginStoreTabs(m, rect{x + 2, contentY - 1, leftTextW, 1})
-		if height >= 16 && contentY < y+height-3 {
-			a.put(x+2, contentY, leftTextW, strings.Repeat("─", max(0, leftTextW)), border)
-			contentY++
-		}
-	}
-	suppressInlineBody := splitUpdate || (m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout))
+	suppressInlineBody := m.Content != nil && m.Content.SuppressInlineBody(a, m, contentLayout)
 	if len(m.Body) > 0 && len(m.Items) > 0 && !suppressInlineBody {
 		bodySpace := max(0, y+height-5-contentY)
 		m.BodyH = min(5, len(m.Body), bodySpace)
@@ -2130,8 +2068,6 @@ func (a *App) drawModal() {
 					}
 				} else if m.Open != nil {
 					style = a.drawFileSelection(rowRect, !m.Open.EditingPath)
-				} else if m.Store != nil || m.Update != nil {
-					style = a.drawFileSelection(rowRect, true)
 				} else {
 					style = a.selected
 					a.fill(rowRect, style)
@@ -2140,14 +2076,10 @@ func (a *App) drawModal() {
 			labelWidth := leftTextW
 			detail := it.Detail
 			detailStyle := style.Foreground(a.colors.muted)
-			detailFormatted := false
 			if m.Content != nil {
 				if d, ds, ok := m.Content.FormatRowDetail(a, m, it, splitModal, style); ok {
-					detail, detailStyle, detailFormatted = d, ds, true
+					detail, detailStyle = d, ds
 				}
-			}
-			if !detailFormatted && splitTheme && it.ThemePreset != "" {
-				detail = themeToneBadge(it.ThemePreset)
 			}
 			if detail != "" {
 				detailWidth := min(leftTextW/2, text.Width(detail, 4))
@@ -2155,14 +2087,6 @@ func (a *App) drawModal() {
 					detailWidth = min(width/3, text.Width(detail, 4))
 				}
 				labelWidth -= detailWidth + 2
-				if !detailFormatted && (m.Store != nil || m.Update != nil) {
-					switch it.BadgeKind {
-					case "ready":
-						detailStyle = style.Foreground(a.colors.success)
-					case "update":
-						detailStyle = style.Foreground(a.colors.warning)
-					}
-				}
 				a.put(leftDetailRight-detailWidth, contentY+i, detailWidth, fitLabel(detail, detailWidth), detailStyle)
 			}
 			labelX := x + 2
@@ -2257,7 +2181,7 @@ func (a *App) drawModal() {
 		} else if m.Filter {
 			a.put(x+2, contentY, leftTextW, "No matches", a.muted)
 		}
-	} else if m.Open != nil || m.Store != nil {
+	} else if m.Open != nil {
 		empty := m.Empty
 		if empty == "" {
 			empty = "No matches"
@@ -2271,20 +2195,6 @@ func (a *App) drawModal() {
 	} else if splitPreview {
 		a.syncPickerPreview(m)
 		a.drawPickerPreview(m, m.Preview.Rect)
-	} else if splitFont {
-		a.drawFontDisplayPreview(m, m.FontPreview.Rect)
-	} else if splitIcon {
-		a.drawIconPreview(m, m.IconPreview.Rect)
-	} else if splitTheme {
-		a.drawThemePreview(m, m.ThemePreview.Rect)
-	}
-	if !splitContent {
-		if splitStore {
-			a.drawPluginStorePreview(m, m.Store.DetailRect)
-		}
-		if splitUpdate {
-			a.drawAppUpdatePreview(m, m.Update.DetailRect)
-		}
 	}
 	a.put(x+2, y+height-2, width-4, fitLabel(m.Hint, width-4), a.chrome.Foreground(a.colors.muted))
 }

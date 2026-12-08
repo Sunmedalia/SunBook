@@ -34,6 +34,7 @@ Mix **Bold**, *Italic*, ` + "`code`" + `, ~~strike~~ & [docs link](https://sunbo
 > 清晰的层级让代码与文档更易专注阅读`
 
 type fontDisplayPreview struct {
+	baseModalContent
 	Rect         rect
 	ScrollTop    int
 	MaxScroll    int
@@ -42,6 +43,46 @@ type fontDisplayPreview struct {
 	lineStarts   []int
 	mdCache      map[int][]markdownLine
 	mdParseCount int
+}
+
+func newFontDisplayPreview() *fontDisplayPreview {
+	return &fontDisplayPreview{baseModalContent: baseModalContent{kind: modalKindFontPreview}}
+}
+
+func (p *fontDisplayPreview) ResetFrameGeometry() { p.Rect = rect{} }
+
+func (p *fontDisplayPreview) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if m.Compact || w < fontPreviewMinWidth || h < fontPreviewMinHeight {
+		return modalLayout{}
+	}
+	l := computeSplitModalLayout(w, h, 36, 38, 4)
+	p.Rect = l.RightRect
+	return l
+}
+
+func (p *fontDisplayPreview) RenderRightPane(a *App, m *modal, area rect) {
+	a.drawFontDisplayPreview(m, area)
+}
+
+func (p *fontDisplayPreview) HandleMouse(a *App, m *modal, x, y int, _ bool, wheel int) bool {
+	if wheel != 0 && p.Rect.contains(x, y) {
+		a.scrollFontPreview(m, wheel)
+		return true
+	}
+	return false
+}
+
+func (p *fontDisplayPreview) OnSelectionChanged(_ *App, _ *modal, changed bool) {
+	if changed {
+		p.ScrollTop = 0
+	}
+}
+
+func (p *fontDisplayPreview) ScrollSecondary(a *App, m *modal, delta int) bool {
+	if p.Rect.H > 0 {
+		return a.scrollFontPreview(m, delta)
+	}
+	return false
 }
 
 func (a *App) fontDisplayPreset() config.FontDisplayPreset {
@@ -99,14 +140,13 @@ func (a *App) chooseFontDisplay() {
 		})
 	}
 	a.setModal(&modal{
-		Kind:         modalKindFontPreview,
 		Title:        "Font Display",
 		Subtitle:     "6 typography presets · live preview",
 		InputEnabled: true,
 		Filter:       true,
 		Items:        choices,
 		Selected:     selected,
-		FontPreview:  &fontDisplayPreview{},
+		Content:      newFontDisplayPreview(),
 		Placeholder:  "Filter font styles…",
 		Hint:         "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
 	})
@@ -454,7 +494,7 @@ func (a *App) stylePresetSpecimen(rowStyle tcell.Style, presetName string) tcell
 }
 
 func (a *App) fontPreviewActive(m *modal, w, h int) bool {
-	return m != nil && m.FontPreview != nil && !m.Compact && w >= fontPreviewMinWidth && h >= fontPreviewMinHeight
+	return m != nil && m.fontPreview() != nil && !m.Compact && w >= fontPreviewMinWidth && h >= fontPreviewMinHeight
 }
 
 func (a *App) selectedFontDisplayPreset(m *modal) config.FontDisplayPreset {
@@ -467,16 +507,16 @@ func (a *App) selectedFontDisplayPreset(m *modal) config.FontDisplayPreset {
 }
 
 func resetFontPreviewScroll(m *modal) {
-	if m != nil && m.FontPreview != nil {
-		m.FontPreview.ScrollTop = 0
+	if p := m.fontPreview(); p != nil {
+		p.ScrollTop = 0
 	}
 }
 
 func (a *App) scrollFontPreview(m *modal, delta int) bool {
-	if m == nil || m.FontPreview == nil || m.FontPreview.Rect.H <= 1 {
+	p := m.fontPreview()
+	if p == nil || p.Rect.H <= 1 {
 		return false
 	}
-	p := m.FontPreview
 	p.ScrollTop = max(0, min(p.MaxScroll, p.ScrollTop+delta))
 	return true
 }
@@ -508,10 +548,10 @@ func (p *fontDisplayPreview) markdownLinesForWidth(mdWidth int) []markdownLine {
 }
 
 func (a *App) drawFontDisplayPreview(m *modal, r rect) {
-	if m == nil || m.FontPreview == nil || r.W <= 0 || r.H <= 0 {
+	p := m.fontPreview()
+	if p == nil || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	p := m.FontPreview
 	a.fill(r, a.base)
 	if len(m.Visible) == 0 {
 		a.fill(rect{r.X, r.Y, r.W, 1}, a.chrome)

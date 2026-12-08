@@ -248,7 +248,7 @@ func (a *App) refreshPlugins() {
 				a.refreshPlugins()
 				return
 			}
-			if a.modal != nil && a.modal.Store != nil {
+			if a.modal.pluginStore() != nil {
 				a.refreshOpenPluginStore()
 			}
 			if a.pluginReviewAfterRefresh != "" {

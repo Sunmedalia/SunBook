@@ -285,7 +285,7 @@ func TestFontDisplayLivePreviewWideNarrowScrollAndTerminalDefault(t *testing.T) 
 	a.chooseFontDisplay()
 	a.draw()
 
-	if a.modal == nil || a.modal.FontPreview == nil || a.modal.FontPreview.Rect.W <= 0 {
+	if a.modal == nil || a.modal.fontPreview() == nil || a.modal.fontPreview().Rect.W <= 0 {
 		t.Fatal("wide screen did not activate Font Display split preview")
 	}
 	for _, want := range []string{"UI CHROME & ATTRIBUTES", "CODE SYNTAX", "MARKDOWN & CJK PROSE", "ICONS", "Standard"} {
@@ -305,69 +305,69 @@ func TestFontDisplayLivePreviewWideNarrowScrollAndTerminalDefault(t *testing.T) 
 	s.SetSize(vt.Coord{X: 100, Y: 16})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.FontPreview.MaxScroll <= 0 {
-		t.Fatalf("expected scrollable showcase on 100x16 screen, MaxScroll=%d", a.modal.FontPreview.MaxScroll)
+	if a.modal.fontPreview().MaxScroll <= 0 {
+		t.Fatalf("expected scrollable showcase on 100x16 screen, MaxScroll=%d", a.modal.fontPreview().MaxScroll)
 	}
-	parsesAfterFirstDraw := a.modal.FontPreview.mdParseCount
+	parsesAfterFirstDraw := a.modal.fontPreview().mdParseCount
 	// Verify scrollbar track uses a.base background (matching right pane), not a.chrome.
-	barX := a.modal.FontPreview.Rect.X + a.modal.FontPreview.Rect.W - 1
-	barY := a.modal.FontPreview.Rect.Y + 1
+	barX := a.modal.fontPreview().Rect.X + a.modal.fontPreview().Rect.W - 1
+	barY := a.modal.fontPreview().Rect.Y + 1
 	_, barStyle, _ := a.screen.Get(barX, barY)
 	if barStyle.GetBackground() != a.base.GetBackground() {
 		t.Fatalf("preview scrollbar bg = %v, want a.base bg %v", barStyle.GetBackground(), a.base.GetBackground())
 	}
 
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
-	if a.modal.FontPreview.ScrollTop != 1 {
-		t.Fatalf("Ctrl+Down did not scroll preview: ScrollTop=%d", a.modal.FontPreview.ScrollTop)
+	if a.modal.fontPreview().ScrollTop != 1 {
+		t.Fatalf("Ctrl+Down did not scroll preview: ScrollTop=%d", a.modal.fontPreview().ScrollTop)
 	}
 	a.draw()
-	px := a.modal.FontPreview.Rect.X + 2
-	py := a.modal.FontPreview.Rect.Y + 2
+	px := a.modal.fontPreview().Rect.X + 2
+	py := a.modal.fontPreview().Rect.Y + 2
 	a.mouse(tcell.NewEventMouse(px, py, tcell.WheelDown, 0))
-	if a.modal.FontPreview.ScrollTop <= 1 {
-		t.Fatalf("wheel down did not scroll preview: ScrollTop=%d", a.modal.FontPreview.ScrollTop)
+	if a.modal.fontPreview().ScrollTop <= 1 {
+		t.Fatalf("wheel down did not scroll preview: ScrollTop=%d", a.modal.fontPreview().ScrollTop)
 	}
 	a.draw()
 	// Verify scrollbar click/drag works for modalBase scrollbar kind.
-	barBottomY := a.modal.FontPreview.Rect.Y + a.modal.FontPreview.Rect.H - 1
+	barBottomY := a.modal.fontPreview().Rect.Y + a.modal.fontPreview().Rect.H - 1
 	a.mouse(tcell.NewEventMouse(barX, barBottomY, tcell.Button1, 0))
 	a.mouse(tcell.NewEventMouse(barX, barBottomY, 0, 0))
-	if a.modal.FontPreview.ScrollTop != a.modal.FontPreview.MaxScroll {
-		t.Fatalf("clicking bottom of preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.FontPreview.ScrollTop, a.modal.FontPreview.MaxScroll)
+	if a.modal.fontPreview().ScrollTop != a.modal.fontPreview().MaxScroll {
+		t.Fatalf("clicking bottom of preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.fontPreview().ScrollTop, a.modal.fontPreview().MaxScroll)
 	}
 	a.draw()
 
 	// Redraws, scrolling, and preset switching at the same width must never re-parse Markdown.
-	if a.modal.FontPreview.mdParseCount != parsesAfterFirstDraw {
-		t.Fatalf("Markdown cache thrashed on redraw/scroll: got %d parses, want %d", a.modal.FontPreview.mdParseCount, parsesAfterFirstDraw)
+	if a.modal.fontPreview().mdParseCount != parsesAfterFirstDraw {
+		t.Fatalf("Markdown cache thrashed on redraw/scroll: got %d parses, want %d", a.modal.fontPreview().mdParseCount, parsesAfterFirstDraw)
 	}
 
 	// Boundary navigation (Up at first item, Down at last item) must NOT reset ScrollTop.
 	a.modal.Selected = 0
-	a.modal.FontPreview.ScrollTop = 2
+	a.modal.fontPreview().ScrollTop = 2
 	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
 	a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelUp, 0))
-	if a.modal.FontPreview.ScrollTop != 2 {
-		t.Fatalf("Up/wheel at first item reset ScrollTop: got %d, want 2", a.modal.FontPreview.ScrollTop)
+	if a.modal.fontPreview().ScrollTop != 2 {
+		t.Fatalf("Up/wheel at first item reset ScrollTop: got %d, want 2", a.modal.fontPreview().ScrollTop)
 	}
 	lastIdx := len(a.modal.Visible) - 1
 	a.modal.Selected = lastIdx
-	a.modal.FontPreview.ScrollTop = 3
+	a.modal.fontPreview().ScrollTop = 3
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelDown, 0))
-	if a.modal.FontPreview.ScrollTop != 3 {
-		t.Fatalf("Down/wheel at last item reset ScrollTop: got %d, want 3", a.modal.FontPreview.ScrollTop)
+	if a.modal.fontPreview().ScrollTop != 3 {
+		t.Fatalf("Down/wheel at last item reset ScrollTop: got %d, want 3", a.modal.fontPreview().ScrollTop)
 	}
 
 	// Changing selection resets showcase scroll to top and still reuses Markdown cache.
 	a.key(tcell.NewEventKey(tcell.KeyUp, "", 0))
-	if a.modal.FontPreview.ScrollTop != 0 {
-		t.Fatalf("changing selection did not reset ScrollTop: %d", a.modal.FontPreview.ScrollTop)
+	if a.modal.fontPreview().ScrollTop != 0 {
+		t.Fatalf("changing selection did not reset ScrollTop: %d", a.modal.fontPreview().ScrollTop)
 	}
 	a.draw()
-	if a.modal.FontPreview.mdParseCount != parsesAfterFirstDraw {
-		t.Fatalf("Markdown cache thrashed on preset switch: got %d parses, want %d", a.modal.FontPreview.mdParseCount, parsesAfterFirstDraw)
+	if a.modal.fontPreview().mdParseCount != parsesAfterFirstDraw {
+		t.Fatalf("Markdown cache thrashed on preset switch: got %d parses, want %d", a.modal.fontPreview().mdParseCount, parsesAfterFirstDraw)
 	}
 
 	// Narrow and tiny terminals fall back cleanly without panic.
@@ -375,7 +375,7 @@ func TestFontDisplayLivePreviewWideNarrowScrollAndTerminalDefault(t *testing.T) 
 		s.SetSize(dims)
 		a.screen.Sync()
 		a.draw()
-		if a.modal.FontPreview.Rect.W != 0 {
+		if a.modal.fontPreview().Rect.W != 0 {
 			t.Fatalf("narrow screen %dx%d should disable split preview", dims.X, dims.Y)
 		}
 	}

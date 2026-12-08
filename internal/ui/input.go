@@ -938,7 +938,7 @@ func (a *App) filterModal() {
 	if m == nil {
 		return
 	}
-	if m.Content != nil && m.Content.Filter(a, m) {
+	if m.Content != nil && m.Content.FilterItems(a, m) {
 		return
 	}
 	if m.Open != nil {
@@ -960,9 +960,6 @@ func (a *App) filterModal() {
 	}
 	m.Selected = max(0, min(m.Selected, len(m.Visible)-1))
 	m.Top = 0
-	if m.Store != nil {
-		m.Store.DetailTop = 0
-	}
 	if m.Changed != nil {
 		m.Changed(m.Input)
 	}
@@ -970,9 +967,6 @@ func (a *App) filterModal() {
 		m.Content.OnSelectionChanged(a, m, true)
 	}
 	a.syncPickerPreview(m)
-	resetFontPreviewScroll(m)
-	resetIconPreviewScroll(m)
-	a.syncThemePreview(m)
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
@@ -1031,12 +1025,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	if a.openPathKey(m, e, name) {
 		return
 	}
-	if a.pluginStoreKey(m, e, name) {
-		return
-	}
-	if a.appUpdateKey(m, e, name) {
-		return
-	}
 	switch name {
 	case "ctrl+enter":
 		if m.Accept != nil {
@@ -1084,18 +1072,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 			a.scrollPickerPreview(m, -1)
 			return
 		}
-		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
-			a.scrollFontPreview(m, -1)
-			return
-		}
-		if m.IconPreview != nil && m.IconPreview.Rect.H > 0 {
-			a.scrollIconPreview(m, -1)
-			return
-		}
-		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
-			a.scrollThemePreview(m, -1)
-			return
-		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
@@ -1104,18 +1080,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		}
 		if m.Preview != nil && m.Preview.Rect.H > 0 {
 			a.scrollPickerPreview(m, 1)
-			return
-		}
-		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
-			a.scrollFontPreview(m, 1)
-			return
-		}
-		if m.IconPreview != nil && m.IconPreview.Rect.H > 0 {
-			a.scrollIconPreview(m, 1)
-			return
-		}
-		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
-			a.scrollThemePreview(m, 1)
 			return
 		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
@@ -1148,11 +1112,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
-			}
 		} else {
 			m.Top = max(0, m.Top-1)
 		}
@@ -1165,11 +1124,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
-			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
 		}
@@ -1182,11 +1136,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
-			}
 		} else {
 			m.Top = max(0, m.Top-10)
 		}
@@ -1199,11 +1148,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
-			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)
 		}

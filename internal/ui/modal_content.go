@@ -53,7 +53,7 @@ type ModalContent interface {
 	RenderRightPane(a *App, m *modal, area rect)
 	HandleKey(a *App, m *modal, e *tcell.EventKey, name string) bool
 	HandleMouse(a *App, m *modal, x, y int, fresh bool, wheel int) bool
-	Filter(a *App, m *modal) bool
+	FilterItems(a *App, m *modal) bool
 	InsertText(a *App, m *modal, s string) bool
 	OnListClick(a *App, m *modal, idx int)
 	OnSelectionChanged(a *App, m *modal, changed bool)
@@ -91,7 +91,7 @@ func (baseModalContent) EmptyText(*modal) (string, bool)                      { 
 func (baseModalContent) RenderRightPane(*App, *modal, rect)                   {}
 func (baseModalContent) HandleKey(*App, *modal, *tcell.EventKey, string) bool { return false }
 func (baseModalContent) HandleMouse(*App, *modal, int, int, bool, int) bool   { return false }
-func (baseModalContent) Filter(*App, *modal) bool                             { return false }
+func (baseModalContent) FilterItems(*App, *modal) bool                        { return false }
 func (baseModalContent) InsertText(*App, *modal, string) bool                 { return false }
 func (baseModalContent) OnListClick(*App, *modal, int)                        {}
 func (baseModalContent) OnSelectionChanged(*App, *modal, bool)                {}
@@ -123,6 +123,31 @@ func modalContentAs[T ModalContent](m *modal) (T, bool) {
 	}
 	v, ok := m.Content.(T)
 	return v, ok
+}
+
+func (m *modal) fontPreview() *fontDisplayPreview {
+	p, _ := modalContentAs[*fontDisplayPreview](m)
+	return p
+}
+
+func (m *modal) iconPreview() *iconPreview {
+	p, _ := modalContentAs[*iconPreview](m)
+	return p
+}
+
+func (m *modal) themePreview() *themePreview {
+	p, _ := modalContentAs[*themePreview](m)
+	return p
+}
+
+func (m *modal) appUpdate() *appUpdateModal {
+	u, _ := modalContentAs[*appUpdateModal](m)
+	return u
+}
+
+func (m *modal) pluginStore() *pluginStoreModal {
+	s, _ := modalContentAs[*pluginStoreModal](m)
+	return s
 }
 
 // computeSplitModalLayout computes the standard centered wide modal frame and

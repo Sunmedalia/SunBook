@@ -65,11 +65,6 @@ type modal struct {
 	FindNavigate                 func(bool)
 	Open                         *openPicker
 	Preview                      *pickerPreview
-	Store                        *pluginStoreModal
-	Update                       *appUpdateModal
-	FontPreview                  *fontDisplayPreview
-	IconPreview                  *iconPreview
-	ThemePreview                 *themePreview
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
 	Complete, Parent             func()

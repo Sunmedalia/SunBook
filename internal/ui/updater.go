@@ -25,14 +25,67 @@ type appUpdateAction struct {
 }
 
 type appUpdateModal struct {
+	baseModalContent
 	Actions     []appUpdateAction
 	DetailRect  rect
 	DetailTop   int
 	DetailLines int
 }
 
+func newAppUpdateModal(detailTop int) *appUpdateModal {
+	return &appUpdateModal{
+		baseModalContent: baseModalContent{kind: modalKindAppUpdate},
+		DetailTop:        detailTop,
+	}
+}
+
+func (u *appUpdateModal) ResetFrameGeometry() {
+	u.Actions = nil
+	u.DetailRect = rect{}
+}
+
+func (u *appUpdateModal) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if m.Compact || w < appUpdateSplitMinWidth {
+		return modalLayout{}
+	}
+	l := computeSplitModalLayout(w, h, 34, 42, 6)
+	u.DetailRect = l.RightRect
+	return l
+}
+
+func (u *appUpdateModal) SuppressInlineBody(_ *App, _ *modal, layout modalLayout) bool {
+	return layout.RightRect.W > 0
+}
+
+func (u *appUpdateModal) SelectionStyle(a *App, _ *modal, row rect) (tcell.Style, bool) {
+	return a.drawFileSelection(row, true), true
+}
+
+func (u *appUpdateModal) FormatRowDetail(a *App, _ *modal, it item, _ bool, rowStyle tcell.Style) (string, tcell.Style, bool) {
+	detailStyle := rowStyle.Foreground(a.colors.muted)
+	switch it.BadgeKind {
+	case "ready":
+		detailStyle = rowStyle.Foreground(a.colors.success)
+	case "update":
+		detailStyle = rowStyle.Foreground(a.colors.warning)
+	}
+	return it.Detail, detailStyle, true
+}
+
+func (u *appUpdateModal) RenderRightPane(a *App, m *modal, area rect) {
+	a.drawAppUpdatePreview(m, area)
+}
+
+func (u *appUpdateModal) HandleKey(a *App, m *modal, e *tcell.EventKey, name string) bool {
+	return a.appUpdateKey(m, e, name)
+}
+
+func (u *appUpdateModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, wheel int) bool {
+	return a.appUpdateMouse(m, x, y, fresh, wheel)
+}
+
 func (a *App) appUpdateSplitActive(m *modal, w int) bool {
-	return m != nil && m.Update != nil && !m.Compact && w >= appUpdateSplitMinWidth
+	return m != nil && m.appUpdate() != nil && !m.Compact && w >= appUpdateSplitMinWidth
 }
 
 func (a *App) appUpdaterClient() updater.Updater {
@@ -202,7 +255,7 @@ func (a *App) checkForAppUpdates() {
 			}
 			a.updater.loading = false
 			a.updater.cancel = nil
-			ownModal := a.modal != nil && a.modal.Update != nil
+			ownModal := a.modal != nil && a.modal.appUpdate() != nil
 			if err != nil {
 				a.updater.errMsg = err.Error()
 				a.updater.releaseFresh = false
@@ -320,7 +373,7 @@ func (a *App) applyAppUpdate(allowSameVersion bool) {
 					return
 				}
 				a.updater.progress = p
-				if a.modal != nil && a.modal.Update != nil {
+				if a.modal != nil && a.modal.appUpdate() != nil {
 					a.modal.Subtitle = a.appUpdateSubtitle()
 				}
 			})
@@ -335,7 +388,7 @@ func (a *App) applyAppUpdate(allowSameVersion bool) {
 			}
 			a.updater.applying = false
 			a.updater.cancel = nil
-			ownModal := a.modal != nil && a.modal.Update != nil
+			ownModal := a.modal != nil && a.modal.appUpdate() != nil
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					a.updater.errMsg = "Update cancelled"
@@ -386,7 +439,7 @@ func (a *App) refreshAppUpdateDaemonsAsync() {
 		}
 		a.post(func() {
 			a.updater.daemons = list
-			if a.modal != nil && a.modal.Update != nil {
+			if a.modal != nil && a.modal.appUpdate() != nil {
 				a.showAppUpdateModal()
 			}
 		})
@@ -422,7 +475,7 @@ func (a *App) stopOtherIdleDaemonsForUpdate() {
 		remaining, _ := a.listBackgroundDaemons()
 		a.post(func() {
 			a.updater.daemons = remaining
-			if a.modal != nil && a.modal.Update != nil {
+			if a.modal != nil && a.modal.appUpdate() != nil {
 				a.showAppUpdateModal()
 			}
 			switch {
@@ -528,8 +581,8 @@ func (a *App) appUpdateProxyItem() item {
 func (a *App) showAppUpdateModal() {
 	prevDetailTop := 0
 	prevSelected := 0
-	if a.modal != nil && a.modal.Update != nil {
-		prevDetailTop = a.modal.Update.DetailTop
+	if u := a.modal.appUpdate(); u != nil {
+		prevDetailTop = u.DetailTop
 		prevSelected = a.modal.Selected
 	}
 
@@ -673,13 +726,12 @@ func (a *App) showAppUpdateModal() {
 	}
 
 	m := &modal{
-		Kind:     modalKindAppUpdate,
 		Title:    "SunBook Update",
 		Subtitle: a.appUpdateSubtitle(),
 		Items:    items,
 		Body:     body,
 		Hint:     hint,
-		Update:   &appUpdateModal{DetailTop: prevDetailTop},
+		Content:  newAppUpdateModal(prevDetailTop),
 	}
 	a.setModal(m)
 	if prevSelected >= 0 && prevSelected < len(m.Visible) {
@@ -731,7 +783,8 @@ func (a *App) triggerAppUpdatePrimaryAction() {
 }
 
 func (a *App) appUpdateKey(m *modal, _ *tcell.EventKey, name string) bool {
-	if m == nil || m.Update == nil {
+	u := m.appUpdate()
+	if u == nil {
 		return false
 	}
 	switch name {
@@ -747,14 +800,14 @@ func (a *App) appUpdateKey(m *modal, _ *tcell.EventKey, name string) bool {
 		}
 		return true
 	case "ctrl+up":
-		if m.Update.DetailRect.H > 0 {
-			m.Update.DetailTop = max(0, m.Update.DetailTop-1)
+		if u.DetailRect.H > 0 {
+			u.DetailTop = max(0, u.DetailTop-1)
 			return true
 		}
 	case "ctrl+down":
-		if m.Update.DetailRect.H > 0 {
-			maxTop := max(0, m.Update.DetailLines-max(1, m.Update.DetailRect.H-5))
-			m.Update.DetailTop = min(maxTop, m.Update.DetailTop+1)
+		if u.DetailRect.H > 0 {
+			maxTop := max(0, u.DetailLines-max(1, u.DetailRect.H-5))
+			u.DetailTop = min(maxTop, u.DetailTop+1)
 			return true
 		}
 	}
@@ -762,10 +815,10 @@ func (a *App) appUpdateKey(m *modal, _ *tcell.EventKey, name string) bool {
 }
 
 func (a *App) appUpdateMouse(m *modal, x, y int, fresh bool, wheel int) bool {
-	if m == nil || m.Update == nil {
+	u := m.appUpdate()
+	if u == nil {
 		return false
 	}
-	u := m.Update
 	if wheel != 0 && u.DetailRect.contains(x, y) {
 		bodyH := max(1, u.DetailRect.H-5)
 		maxTop := max(0, u.DetailLines-bodyH)
@@ -803,10 +856,10 @@ func (a *App) appUpdateMouse(m *modal, x, y int, fresh bool, wheel int) bool {
 }
 
 func (a *App) drawAppUpdatePreview(m *modal, r rect) {
-	if m == nil || m.Update == nil || r.W <= 4 || r.H <= 2 {
+	u := m.appUpdate()
+	if u == nil || r.W <= 4 || r.H <= 2 {
 		return
 	}
-	u := m.Update
 	u.Actions = nil
 	u.DetailLines = 0
 	a.fill(r, a.base)

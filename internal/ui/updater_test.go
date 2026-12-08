@@ -108,7 +108,7 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 		t.Fatal("timed out waiting for async update check")
 	}
 	a.draw()
-	if a.modal == nil || a.modal.Update == nil || a.modal.Update.DetailRect.W == 0 {
+	if a.modal == nil || a.modal.appUpdate() == nil || a.modal.appUpdate().DetailRect.W == 0 {
 		t.Fatalf("expected two-pane SunBook Update modal on 110x32 screen, got %+v", a.modal)
 	}
 	dump := fullScreenDump(a)

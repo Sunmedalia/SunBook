@@ -249,7 +249,7 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 
 	a.chooseTheme()
 	a.draw()
-	if a.modal == nil || a.modal.ThemePreview == nil || a.modal.ThemePreview.Rect.W <= 0 || a.modal.ThemePreview.Rect.H <= 0 {
+	if a.modal == nil || a.modal.themePreview() == nil || a.modal.themePreview().Rect.W <= 0 || a.modal.themePreview().Rect.H <= 0 {
 		t.Fatal("wide terminal did not activate split theme preview")
 	}
 	if !strings.Contains(a.modal.Subtitle, "themes") {
@@ -262,7 +262,7 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 		t.Fatalf("expected 2 Rosé Pine matches for 'rose', got %d: %+v", len(a.modal.Visible), a.modal.Visible)
 	}
 	a.draw()
-	pr := a.modal.ThemePreview.Rect
+	pr := a.modal.themePreview().Rect
 	_, cellStyle, _ := a.screen.Get(pr.X+1, pr.Y+2)
 	if cellStyle.GetBackground() != tcell.GetColor("#191724") {
 		t.Fatalf("preview did not render Rosé Pine background, got %v", cellStyle.GetBackground())
@@ -296,7 +296,7 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
 	a.paste("no-such-theme-xyz")
 	a.draw()
-	if len(a.modal.Visible) != 0 || a.modal.ThemePreview.MaxScroll != 0 {
+	if len(a.modal.Visible) != 0 || a.modal.themePreview().MaxScroll != 0 {
 		t.Fatal("empty theme filter state not handled cleanly")
 	}
 
@@ -305,21 +305,21 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 	screen.SetSize(vt.Coord{X: 100, Y: 16})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.ThemePreview.MaxScroll <= 0 {
-		t.Fatalf("expected scrollable theme preview on 100x16 screen, MaxScroll=%d", a.modal.ThemePreview.MaxScroll)
+	if a.modal.themePreview().MaxScroll <= 0 {
+		t.Fatalf("expected scrollable theme preview on 100x16 screen, MaxScroll=%d", a.modal.themePreview().MaxScroll)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
-	if a.modal.ThemePreview.ScrollTop != 1 {
-		t.Fatalf("Ctrl+Down did not scroll theme preview, ScrollTop=%d", a.modal.ThemePreview.ScrollTop)
+	if a.modal.themePreview().ScrollTop != 1 {
+		t.Fatalf("Ctrl+Down did not scroll theme preview, ScrollTop=%d", a.modal.themePreview().ScrollTop)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModCtrl))
-	if a.modal.ThemePreview.ScrollTop != 0 {
-		t.Fatalf("Ctrl+Up did not scroll theme preview back, ScrollTop=%d", a.modal.ThemePreview.ScrollTop)
+	if a.modal.themePreview().ScrollTop != 0 {
+		t.Fatalf("Ctrl+Up did not scroll theme preview back, ScrollTop=%d", a.modal.themePreview().ScrollTop)
 	}
 	a.draw()
-	pr = a.modal.ThemePreview.Rect
+	pr = a.modal.themePreview().Rect
 	a.mouse(tcell.NewEventMouse(pr.X+2, pr.Y+2, tcell.WheelDown, 0))
-	if a.modal.ThemePreview.ScrollTop == 0 {
+	if a.modal.themePreview().ScrollTop == 0 {
 		t.Fatal("mouse wheel over preview pane did not scroll theme preview")
 	}
 	a.draw()
@@ -327,11 +327,11 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 	barBottomY := pr.Y + pr.H - 1
 	a.mouse(tcell.NewEventMouse(barX, barBottomY, tcell.Button1, 0))
 	a.mouse(tcell.NewEventMouse(barX, barBottomY, 0, 0))
-	if a.modal.ThemePreview.ScrollTop != a.modal.ThemePreview.MaxScroll {
-		t.Fatalf("clicking bottom of theme preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.ThemePreview.ScrollTop, a.modal.ThemePreview.MaxScroll)
+	if a.modal.themePreview().ScrollTop != a.modal.themePreview().MaxScroll {
+		t.Fatalf("clicking bottom of theme preview scrollbar did not jump to bottom: ScrollTop=%d MaxScroll=%d", a.modal.themePreview().ScrollTop, a.modal.themePreview().MaxScroll)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
-	if a.modal.ThemePreview.ScrollTop != 0 {
+	if a.modal.themePreview().ScrollTop != 0 {
 		t.Fatal("switching selected theme did not reset preview scroll")
 	}
 
@@ -339,7 +339,7 @@ func TestThemePickerLivePreviewFilterScrollCancelAndTerminalDefault(t *testing.T
 	screen.SetSize(vt.Coord{X: 72, Y: 22})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.ThemePreview.Rect.W != 0 {
+	if a.modal.themePreview().Rect.W != 0 {
 		t.Fatal("narrow terminal should disable split theme preview")
 	}
 
@@ -427,12 +427,12 @@ func TestNewThemesSemanticContrastAcrossActualSurfaces(t *testing.T) {
 func TestTerminalDefaultPreviewFromFixedThemeUsesColorReset(t *testing.T) {
 	assertPreviewUsesColorReset := func(t *testing.T, a *App, expectScrollbar bool) {
 		t.Helper()
-		pr := a.modal.ThemePreview.Rect
+		pr := a.modal.themePreview().Rect
 		if pr.W <= 0 || pr.H <= 0 {
 			t.Fatal("expected active split theme preview")
 		}
-		if expectScrollbar && a.modal.ThemePreview.MaxScroll <= 0 {
-			t.Fatalf("expected scrollable theme preview, MaxScroll=%d", a.modal.ThemePreview.MaxScroll)
+		if expectScrollbar && a.modal.themePreview().MaxScroll <= 0 {
+			t.Fatalf("expected scrollable theme preview, MaxScroll=%d", a.modal.themePreview().MaxScroll)
 		}
 		sawPlainText := false
 		sawWhitespace := false
@@ -497,7 +497,7 @@ func TestTerminalDefaultPreviewFromFixedThemeUsesColorReset(t *testing.T) {
 		assertPreviewUsesColorReset(t, a, true)
 
 		// Also verify scrollbar active drag style preserves ColorReset background and non-RGB foreground.
-		pr := a.modal.ThemePreview.Rect
+		pr := a.modal.themePreview().Rect
 		barX := pr.X + pr.W - 1
 		a.mouse(tcell.NewEventMouse(barX, pr.Y+1, tcell.Button1, 0))
 		a.draw()
@@ -508,7 +508,7 @@ func TestTerminalDefaultPreviewFromFixedThemeUsesColorReset(t *testing.T) {
 		a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
 		a.paste("Catppuccin Latte")
 		a.draw()
-		pr = a.modal.ThemePreview.Rect
+		pr = a.modal.themePreview().Rect
 		_, barStyle, _ := a.screen.Get(pr.X+pr.W-1, pr.Y+1)
 		if barStyle.GetBackground() != tcell.GetColor("#eff1f5") {
 			t.Fatalf("RGB theme preview scrollbar bg = %v, want Catppuccin Latte #eff1f5", barStyle.GetBackground())
@@ -574,7 +574,7 @@ func TestAutoThemePreviewQueriesAndRefreshesHostColorsWithoutMutatingActiveTheme
 		t.Fatal("highlighting Auto in theme picker did not request fresh terminal colors")
 	}
 	a.draw()
-	pr := a.modal.ThemePreview.Rect
+	pr := a.modal.themePreview().Rect
 	_, darkPreview, _ := a.screen.Get(pr.X+1, pr.Y+2)
 	if darkPreview.GetBackground() != tcell.NewRGBColor(0x12, 0x12, 0x12) {
 		t.Fatalf("Auto preview used stale light terminal color, got bg %v", darkPreview.GetBackground())
