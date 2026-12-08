@@ -39,6 +39,17 @@ func TestExpandFormatterArgsNoShellAndAllPlaceholders(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ExpandFormatterArgs() = %#v, want %#v", got, want)
 	}
+
+	// Explicit FileDir/FileBase overrides are honored verbatim (e.g. Windows/Remote-SSH paths).
+	overrideGot := ExpandFormatterArgs([]string{"${fileDirname}", "${fileBasename}"}, FormatterTemplateVars{
+		File:     `C:\work\repo\main.py`,
+		FileDir:  `C:\work\repo`,
+		FileBase: "main.py",
+	})
+	overrideWant := []string{`C:\work\repo`, "main.py"}
+	if !reflect.DeepEqual(overrideGot, overrideWant) {
+		t.Fatalf("ExpandFormatterArgs(explicit) = %#v, want %#v", overrideGot, overrideWant)
+	}
 }
 
 func TestValidateFormatterSpecRejectsUnsafeInputsAndClampsTimeout(t *testing.T) {

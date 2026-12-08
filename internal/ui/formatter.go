@@ -67,6 +67,8 @@ func (a *App) formatDocument(d *editor.Document) {
 	isRemote := ws.Target().IsRemote
 	vars := config.FormatterTemplateVars{
 		File:          d.Path,
+		FileDir:       a.pathDir(d.Path),
+		FileBase:      a.pathBase(d.Path),
 		WorkspaceRoot: a.root,
 		TabSize:       a.docTabSize(d),
 		IndentSize:    a.docIndentSize(d),

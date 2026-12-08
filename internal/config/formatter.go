@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -81,6 +82,8 @@ func (r FormatRule) EffectiveLSPFallback() string {
 // argument templates without shell parsing.
 type FormatterTemplateVars struct {
 	File          string
+	FileDir       string
+	FileBase      string
 	WorkspaceRoot string
 	TabSize       int
 	IndentSize    int
@@ -91,11 +94,24 @@ func ExpandFormatterArgs(args []string, vars FormatterTemplateVars) []string {
 	if len(args) == 0 {
 		return nil
 	}
-	basename := ""
-	dirname := ""
-	if vars.File != "" {
-		basename = filepath.Base(vars.File)
-		dirname = filepath.Dir(vars.File)
+	basename := vars.FileBase
+	dirname := vars.FileDir
+	if vars.File != "" && (basename == "" || dirname == "") {
+		usePOSIX := strings.HasPrefix(vars.File, "/") || (strings.Contains(vars.File, "/") && !strings.Contains(vars.File, `\`))
+		if basename == "" {
+			if usePOSIX {
+				basename = stdpath.Base(vars.File)
+			} else {
+				basename = filepath.Base(vars.File)
+			}
+		}
+		if dirname == "" {
+			if usePOSIX {
+				dirname = stdpath.Dir(vars.File)
+			} else {
+				dirname = filepath.Dir(vars.File)
+			}
+		}
 	}
 	replacer := strings.NewReplacer(
 		"${file}", vars.File,
