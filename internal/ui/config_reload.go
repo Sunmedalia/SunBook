@@ -97,6 +97,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	indentChanged := prev.TabSize != next.TabSize || prev.InsertSpaces != next.InsertSpaces
 	keysChanged := !maps.Equal(prev.Keybindings, next.Keybindings)
 	mouseChanged := prev.MouseCapture != next.MouseCapture
+	copySheetChanged := prev.EffectiveCopyModeNativeSheet() != next.EffectiveCopyModeNativeSheet()
 	inlayChanged := prev.InlayHintsEnabled() != next.InlayHintsEnabled()
 	mdSyncChanged := prev.MarkdownPreviewSyncScrollEnabled() != next.MarkdownPreviewSyncScrollEnabled()
 	compactChanged := prev.CompactUI != next.CompactUI
@@ -136,7 +137,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		effectiveBuiltinServers(next, hostKey),
 	)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
-		keysChanged || mouseChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
+		keysChanged || mouseChanged || copySheetChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
 		pluginsChanged || trustedChanged || toolsChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
@@ -174,6 +175,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.applyMouseCapture()
 		}
 		a.refreshSettingsMouseCapture()
+	}
+	if copySheetChanged {
+		a.refreshSettingsCopyModeNativeSheet()
 	}
 	if inlayChanged {
 		a.inlayHintsDisabled = !a.cfg.InlayHintsEnabled()

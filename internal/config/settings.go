@@ -147,6 +147,16 @@ func SaveMouseCapture(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"mouseCapture": enabled})
 }
 
+// SaveCopyModeNativeSheet records when Content Copy Mode (Alt+M) automatically
+// opens the full-screen borderless Native Copy Sheet ("off", "unconfirmed", or "always").
+func SaveCopyModeNativeSheet(path, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if !ValidCopyModeNativeSheet(mode) {
+		return fmt.Errorf("copyModeNativeSheet must be off, unconfirmed, or always")
+	}
+	return saveSettings(path, map[string]any{"copyModeNativeSheet": mode})
+}
+
 // ParseMouseCapture reads only the mouseCapture setting from raw config.json
 // bytes, matching Load's case-insensitive key matching and null semantics while
 // rejecting non-object top-level JSON values.

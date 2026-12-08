@@ -459,6 +459,9 @@ type App struct {
 	copySel                               surfaceSelection
 	copySurfaceDrag                       surfaceDragState
 	copyEditorDrag                        copyEditorDragState
+	copySheet                             *copySheetState
+	copySheetAutoSeq                      uint64
+	copySheetNeedSync                     bool
 	configSync                            mouseCaptureFileState
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
@@ -729,7 +732,16 @@ func (a *App) Run() error {
 				a.clearTerminalSelectDrag()
 				a.dragDivider = nil
 				a.hoverDivider = nil
-				a.screen.Sync()
+				if a.copySheet != nil {
+					// tcell's internal resize handler may have just flushed its
+					// cell buffer (breaking soft-wrap isWrapped flags), so mark
+					// the sheet dirty to re-emit a clean DECAWM frame on draw().
+					a.copySheet.Dirty = true
+					a.copySheet.NeedsClear = true
+					a.copySheetNeedSync = true
+				} else {
+					a.screen.Sync()
+				}
 				if a.previewingTerminalTheme() {
 					a.requestTerminalColors()
 				}

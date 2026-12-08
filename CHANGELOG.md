@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.8
+
+- **无边框原生复制画布（Native Copy Sheet，`Alt+C` / `n` / 状态栏 `SHEET`）**：为禁用或屏蔽 OSC 52 的浏览器 SSH 终端（如阿里云 Workbench `xterm.js`）提供与有界内容复制模式（`Alt+M`）无缝衔接的原生复制通道。打开后自动隐藏边栏、行号、分屏线与滚动条并临时关闭鼠标上报（不改写用户保存的 `mouseCapture` 配置），以 `DECSTBM` + `DECAWM` 宿主终端原生软换行与相对 `\r\n` 输出纯净内容，保证浏览器原生拖选跨行长命令、URL、中文及多码点 Emoji 时不插多余换行、不产生空行或覆盖续行，且后台终端刷新与定时器零字节输出不打断浏览器选区；支持 `↑/↓/PgUp/PgDn/Home/End` 统一边界分页、`w` 折行切换与水平平移、`Esc/Enter/q/Alt+C/Alt+M` 关闭并退出 Copy Mode、`Backspace/b` 返回 Copy Mode 继续选区，并在打开期间隔离 `Ctrl+C`、按键与粘贴输入，同时保留 Terminal Find 浮层的 `Alt+C` 大小写切换优先级。
+- **可持久化的自动弹出模式（`copyModeNativeSheet`）与 SSH 剪贴板判定优化**：在 **Settings → Copy Mode Native Sheet…** 与 `config.json`（及 `sunbook --doctor`）新增 `"copyModeNativeSheet": "off" | "unconfirmed" | "always"` 配置（默认 `"off"`，支持热重载）。设为 `"unconfirmed"` 后，在编辑器、内置终端、Preview、Git Diff 与 Problems 五类内容框执行 `Alt+M` 拖选复制时，只要客户端剪贴板未获确认（包含 SSH 场景下远端主机 `pbcopy`/`xclip` 返回成功但浏览器 OSC 52 未经 DA1 能力码 `52` 确认的情况）即自动弹出原生复制画布；设为 `"always"` 则每次 `Alt+M` 复制立即弹出；守护进程断开与新客户端接管时自动清理画布并恢复鼠标上报。
+
 ## 0.5.7
 
 - **Web SSH 终端与复用器 OSC 52 剪贴板修复**：修复 `Alt+M` 内容复制模式及常规复制在 Web 浏览器 SSH 终端（如 `xterm.js` / `hterm`）及其他未在 Primary DA 中上报能力码 `52` 的现代终端下始终提示 `Copied to internal clipboard (system clipboard unavailable)`、无法直接写入系统剪贴板的问题。对非遗留终端（保守排除空 `TERM`、`dumb`、`linux*`、`*.linux`、`vt52`/`vt100`/`vt220`、`ansi*`/`pcansi*`、`sun*`、`cons25*`、`wsvt*`、`eterm*`）启用 best-effort OSC 52 发送，并明确提示未确认状态与 `Alt+Shift+M` 原生选区回退快捷键；同步补充 `SSH_CLIENT` 判定与按 `MaxOSC52Bytes` 计算的体积上限提示。
