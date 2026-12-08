@@ -62,7 +62,7 @@ func attachFakeLSP(t *testing.T, a *App, caps map[string]any, handle func(string
 		t.Fatalf("StartStream: %v", err)
 	}
 	t.Cleanup(c.Close)
-	a.opened[a.view().Doc] = c
+	a.bindTestLSP(a.view().Doc, "test", c)
 	return c
 }
 
@@ -180,7 +180,7 @@ func attachSyncedFakeLSP(t *testing.T, a *App, lang string, caps map[string]any,
 	}
 	t.Cleanup(c.Close)
 	c.OpenBuffer(d.Path, lang, d.Buffer)
-	a.opened[d] = c
+	a.bindTestLSP(d, "test", c)
 	return c
 }
 
@@ -1481,10 +1481,8 @@ func TestHoverOnlyLSPPreservesPendingLocalCompletionAndDynamicRegistrationSwitch
 	a.clients["go"] = hoverClient
 	hoverClient.SetCapabilityChangeHandler(func() {
 		a.postQuiet(func() {
-			for doc, oc := range a.opened {
-				if oc == hoverClient {
-					a.syncCompletionForLSPClient(doc, hoverClient)
-				}
+			for _, doc := range a.docsBoundToLSPClient(hoverClient) {
+				a.syncCompletionForLSPClient(doc, hoverClient)
 			}
 		})
 	})
@@ -1955,10 +1953,8 @@ func TestUnregisterCompletionCapabilityInvalidatesInFlightRequest(t *testing.T) 
 	a.clients["go"] = client
 	client.SetCapabilityChangeHandler(func() {
 		a.postQuiet(func() {
-			for doc, oc := range a.opened {
-				if oc == client {
-					a.syncCompletionForLSPClient(doc, client)
-				}
+			for _, doc := range a.docsBoundToLSPClient(client) {
+				a.syncCompletionForLSPClient(doc, client)
 			}
 		})
 	})

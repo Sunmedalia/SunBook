@@ -78,7 +78,7 @@ func TestOpenDialogOpensSiblingFolderViaButtonAndReadOnlyMode(t *testing.T) {
 	if !strings.Contains(a.modal.Title, "Open File") || !strings.Contains(a.modal.Title, "Folder") {
 		t.Fatalf("unexpected Open title: %q", a.modal.Title)
 	}
-	click(a, a.modal.Open.UpRect.X+1, a.modal.Open.UpRect.Y)
+	click(a, a.modal.openPicker().UpRect.X+1, a.modal.openPicker().UpRect.Y)
 	waitPicker(t, a)
 	a.draw()
 
@@ -96,15 +96,15 @@ func TestOpenDialogOpensSiblingFolderViaButtonAndReadOnlyMode(t *testing.T) {
 	click(a, a.modalRect.X+6, a.modal.ListY+projBIdx)
 	waitPicker(t, a)
 	a.draw()
-	if canonicalFolderPath(a.modal.Open.Dir) != projBCanon {
-		t.Fatalf("did not browse into projB: got %q, want %q", a.modal.Open.Dir, projBCanon)
+	if canonicalFolderPath(a.modal.openPicker().Dir) != projBCanon {
+		t.Fatalf("did not browse into projB: got %q, want %q", a.modal.openPicker().Dir, projBCanon)
 	}
 
 	// Click the [Open Folder] button in the Open navigation bar.
-	if a.modal.Open.FolderRect.W == 0 {
+	if a.modal.openPicker().FolderRect.W == 0 {
 		t.Fatal("Open Folder button not rendered in Open navigation bar")
 	}
-	click(a, a.modal.Open.FolderRect.X+1, a.modal.Open.FolderRect.Y)
+	click(a, a.modal.openPicker().FolderRect.X+1, a.modal.openPicker().FolderRect.Y)
 
 	// Sibling folder is untrusted -> Trust confirmation modal must appear.
 	if a.modal == nil || !strings.Contains(a.modal.Title, "Trust folder projB") {
@@ -320,7 +320,7 @@ func TestOpenFolderCommandAndKeyboardShortcuts(t *testing.T) {
 	// File: Open Folder… browser shows only folders; Tab enters; Enter opens selected folder.
 	a.execute("file.folder")
 	waitPicker(t, a)
-	if a.modal == nil || a.modal.Title != "Open Folder" || !a.modal.Open.FolderOnly {
+	if a.modal == nil || a.modal.Title != "Open Folder" || !a.modal.openPicker().FolderOnly {
 		t.Fatalf("expected Open Folder modal, got %+v", a.modal)
 	}
 	// projA only has main.go (a file), so FolderOnly lists 0 items.
@@ -339,8 +339,8 @@ func TestOpenFolderCommandAndKeyboardShortcuts(t *testing.T) {
 	}
 	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0)) // Tab browses inside projB
 	waitPicker(t, a)
-	if canonicalFolderPath(a.modal.Open.Dir) != canonicalFolderPath(projB) {
-		t.Fatalf("Tab did not browse into projB: %q", a.modal.Open.Dir)
+	if canonicalFolderPath(a.modal.openPicker().Dir) != canonicalFolderPath(projB) {
+		t.Fatalf("Tab did not browse into projB: %q", a.modal.openPicker().Dir)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0)) // Enter selects "sub" and prompts trust
 	if a.modal == nil || !strings.Contains(a.modal.Title, "Trust folder sub") {
@@ -449,7 +449,7 @@ func TestOpenNavigationLayoutBoundsAndSymlinkEscapePrevented(t *testing.T) {
 
 	a.fileOpen()
 	waitPicker(t, a)
-	s := a.modal.Open
+	s := a.modal.openPicker()
 	for _, size := range []vt.Coord{{X: 120, Y: 32}, {X: 110, Y: 32}, {X: 80, Y: 24}, {X: 50, Y: 16}, {X: 32, Y: 12}, {X: 16, Y: 8}, {X: 6, Y: 3}} {
 		mt.SetSize(size)
 		a.screen.Sync()
@@ -589,9 +589,9 @@ func TestReadOnlyBlocksWorkspaceReplaceCleansLSPAndAvoidsDirtyDeadlock(t *testin
 	a.diagnostics[lsp.URI(file1)] = lsp.Diagnostics{URI: lsp.URI(file1), Diagnostics: []lsp.Diagnostic{{Message: "err"}}}
 	a.hoverFloat = &hoverFloatState{Markdown: "hover"}
 	a.sigFloat = &signatureFloatState{Help: &lsp.SignatureHelp{}}
-	prevSeq := a.replaceSeq
+	prevSeq := a.search.replaceSeq
 	a.setReadOnly(true)
-	if a.replaceSeq == prevSeq {
+	if a.search.replaceSeq == prevSeq {
 		t.Fatal("setReadOnly(true) did not invalidate replaceSeq")
 	}
 	if len(a.diagnostics) != 0 || a.hoverFloat != nil || a.sigFloat != nil {

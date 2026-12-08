@@ -796,10 +796,10 @@ func TestPickerPreviewDoesNotReuseHighlightCoveringOnlyPreviewPrefix(t *testing.
 	prefixEnd := 256 * 1024
 	a.highlight[d] = highlights{Version: b.Version, Spans: []tokenSpan{{Start: 0, End: 4, Style: a.base}}, Start: 0, End: prefixEnd, Ranges: []syntax.ByteRange{{Start: 0, End: prefixEnd}}}
 	m := a.openModal(true)
-	if m.Preview == nil {
+	if m.pickerPreview() == nil {
 		t.Skip("picker preview unavailable")
 	}
-	m.Preview.Enabled = true
+	m.pickerPreview().Enabled = true
 	m.Visible = []item{{Label: "big_preview.go", Path: path}}
 	m.Selected = 0
 	a.syncPickerPreview(m)
@@ -811,7 +811,7 @@ func TestPickerPreviewDoesNotReuseHighlightCoveringOnlyPreviewPrefix(t *testing.
 // fallback preview highlight actually produced spans.
 func requirePreviewHighlightedIndependently(t *testing.T, a *App, m *modal, path string, isSentinel func(tokenSpan) bool) {
 	t.Helper()
-	data := m.Preview.Data
+	data := m.pickerPreview().Data
 	if data == nil || data.Path != path || !data.FromDoc || len(data.Lines) == 0 {
 		t.Fatalf("picker preview did not build document data for %s: %+v", path, data)
 	}
@@ -819,7 +819,7 @@ func requirePreviewHighlightedIndependently(t *testing.T, a *App, m *modal, path
 		t.Fatal("picker preview reused a partial editor highlight")
 	}
 	waitHighlightUpdates(t, a, func() bool {
-		d := m.Preview.Data
+		d := m.pickerPreview().Data
 		return d != nil && d.Path == path && len(d.Spans) > 1
 	})
 }
@@ -839,10 +839,10 @@ func TestPickerPreviewDoesNotReusePartialEditorHighlight(t *testing.T) {
 	far := b.LineStart(1500)
 	a.highlight[d] = highlights{Version: b.Version, Spans: []tokenSpan{{Start: far, End: far + 4, Style: a.base}}, Start: far, End: b.Len(), Ranges: []syntax.ByteRange{{Start: far, End: b.Len()}}}
 	m := a.openModal(true)
-	if m.Preview == nil {
+	if m.pickerPreview() == nil {
 		t.Skip("picker preview unavailable")
 	}
-	m.Preview.Enabled = true
+	m.pickerPreview().Enabled = true
 	m.Visible = []item{{Label: "preview.go", Path: path}}
 	m.Selected = 0
 	a.syncPickerPreview(m)
@@ -860,20 +860,20 @@ func TestPickerPreviewRestartsHighlightAfterDocumentChangesMidLoad(t *testing.T)
 	}
 	d := a.view().Doc
 	m := a.openModal(true)
-	if m.Preview == nil {
+	if m.pickerPreview() == nil {
 		t.Skip("picker preview unavailable")
 	}
-	m.Preview.Enabled = true
+	m.pickerPreview().Enabled = true
 	m.Visible = []item{{Label: "reload.go", Path: path}}
 	m.Selected = 0
 	// Start from a clean preview so exactly one request is in flight.
-	m.Preview.Data = nil
-	m.Preview.Loading = false
+	m.pickerPreview().Data = nil
+	m.pickerPreview().Loading = false
 	a.syncPickerPreview(m)
-	if !m.Preview.Loading {
+	if !m.pickerPreview().Loading {
 		t.Fatal("expected an in-flight preview highlight")
 	}
-	firstSeq := m.Preview.Seq
+	firstSeq := m.pickerPreview().Seq
 	// The document changes (e.g. reloaded from disk) before that request
 	// finishes; the next sync must not treat the old request as current.
 	v := a.view()
@@ -881,12 +881,12 @@ func TestPickerPreviewRestartsHighlightAfterDocumentChangesMidLoad(t *testing.T)
 		t.Fatal("edit failed")
 	}
 	a.syncPickerPreview(m)
-	if m.Preview.Seq == firstSeq {
+	if m.pickerPreview().Seq == firstSeq {
 		t.Fatal("preview kept the request started for the previous document version")
 	}
 	waitHighlightUpdates(t, a, func() bool {
-		pd := m.Preview.Data
-		return !m.Preview.Loading && pd != nil && pd.DocVersion == d.Buffer.Version && len(pd.Spans) > 0
+		pd := m.pickerPreview().Data
+		return !m.pickerPreview().Loading && pd != nil && pd.DocVersion == d.Buffer.Version && len(pd.Spans) > 0
 	})
 }
 

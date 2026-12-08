@@ -348,6 +348,8 @@ type clientSession struct {
 	mu                   sync.Mutex
 	closed               bool
 	searches             map[uint64]context.CancelFunc
+	formats              map[uint64]context.CancelFunc
+	canceledFormats      map[uint64]struct{}
 	toolInstalls         map[uint64]context.CancelFunc
 	canceledToolInstalls map[uint64]struct{}
 	sessionResolver      *toolpath.Resolver
@@ -372,6 +374,8 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		ctx:                  ctx,
 		cancel:               cancel,
 		searches:             make(map[uint64]context.CancelFunc),
+		formats:              make(map[uint64]context.CancelFunc),
+		canceledFormats:      make(map[uint64]struct{}),
 		toolInstalls:         make(map[uint64]context.CancelFunc),
 		canceledToolInstalls: make(map[uint64]struct{}),
 		ptys:                 make(map[uint64]*managedPTY),
@@ -413,6 +417,11 @@ func (c *clientSession) close() {
 		cancel()
 	}
 	clear(c.searches)
+	for _, cancel := range c.formats {
+		cancel()
+	}
+	clear(c.formats)
+	clear(c.canceledFormats)
 	for _, cancel := range c.toolInstalls {
 		cancel()
 	}

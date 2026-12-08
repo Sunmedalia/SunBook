@@ -22,7 +22,7 @@ func (a *App) focusTreeFilter() {
 	a.showSidebar("Explorer")
 	a.focus = "filter"
 	a.treeQueryCursor = len(a.treeQuery)
-	a.completion = nil
+	a.dismissCompletion()
 }
 func (a *App) setTreeQuery(s string) {
 	a.treeQuery = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
@@ -155,11 +155,11 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 		if err != nil {
 			// A failed background refresh keeps serving the ready index, so
 			// leave an open Quick Open (and its selection) untouched.
-			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick && !a.treeIndexReady {
-				m.Open.Loading = false
-				m.Open.Index = index
-				m.Open.Error = err.Error()
-				a.updateOpenModal(m)
+			if s := a.modal.openPicker(); s != nil && s.Quick && !a.treeIndexReady {
+				s.Loading = false
+				s.Index = index
+				s.Error = err.Error()
+				a.updateOpenModal(a.modal)
 			}
 			a.showError(err)
 			return
@@ -171,14 +171,14 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 			a.updateACPMentionState()
 			a.invalidate()
 		}
-		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
-			m.Open.Loading = false
-			m.Open.Error = ""
-			m.Open.Index = index
+		if s := a.modal.openPicker(); s != nil && s.Quick {
+			s.Loading = false
+			s.Error = ""
+			s.Index = index
 			if wasReady {
-				a.refreshOpenModalKeepingSelection(m)
+				a.refreshOpenModalKeepingSelection(a.modal)
 			} else {
-				a.updateOpenModal(m)
+				a.updateOpenModal(a.modal)
 			}
 		}
 	})
@@ -194,10 +194,16 @@ func (a *App) refreshOpenModalKeepingSelection(m *modal) {
 	}
 	// Detach the preview while re-ranking so it is not retargeted at the first
 	// row (dropping its manual scroll) before the selection is restored.
-	preview := m.Preview
-	m.Preview = nil
+	s := m.openPicker()
+	var preview *pickerPreview
+	if s != nil {
+		preview = s.Preview
+		s.Preview = nil
+	}
 	a.updateOpenModal(m)
-	m.Preview = preview
+	if s != nil {
+		s.Preview = preview
+	}
 	if a.modal != m {
 		return
 	}

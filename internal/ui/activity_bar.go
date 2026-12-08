@@ -51,7 +51,7 @@ func (a *App) drawActivityBar() {
 		if active {
 			a.put(r.X, face.Y, 1, "▎", a.accent.Background(a.colors.inset))
 		}
-		a.buttons = append(a.buttons, button{rect: tile, Command: entry.id, Hint: entry.hint})
+		a.registerButton(button{rect: tile, Command: entry.id, Hint: entry.hint})
 	}
 	tile := rect{r.X, r.Y + r.H - 3, r.W, 3}
 	if tile.Y >= r.Y+len(entries)*3 {
@@ -59,7 +59,7 @@ func (a *App) drawActivityBar() {
 		if a.hoverCommand == "app.settings" {
 			style = style.Background(a.colors.hover).Foreground(a.accent.GetForeground())
 		}
-		if a.modal != nil && (a.modal.Title == "Settings" || a.modal.Title == "SunBook Update" || a.modal.Title == "Color Theme" || a.modal.Title == "File Icon Theme" || a.modal.Title == "Button & Sidebar Icons" || a.modal.Title == "Font Display") {
+		if modalKindOf(a.modal).isSettingsFamily() {
 			style = style.Background(a.colors.selection).Foreground(a.accent.GetForeground())
 		}
 		face := rect{tile.X + 1, tile.Y + 1, tile.W - 2, 1}
@@ -67,6 +67,6 @@ func (a *App) drawActivityBar() {
 		icon := a.actionIcon("app.settings", "Settings")
 		width := text.Width(icon, 4)
 		a.put(face.X+max(0, (face.W-width)/2), face.Y, width, icon, style)
-		a.buttons = append(a.buttons, button{rect: tile, Command: "app.settings", Hint: "Settings: file icons, button icons, color theme"})
+		a.registerButton(button{rect: tile, Command: "app.settings", Hint: "Settings: file icons, button icons, color theme"})
 	}
 }

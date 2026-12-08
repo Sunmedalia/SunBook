@@ -27,6 +27,7 @@ import (
 	"sunbook/internal/terminal"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
+	"sunbook/internal/workspace"
 )
 
 func unmarshalParams(req *jsonrpc2.Request, dst any) error {
@@ -544,6 +545,21 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		out, err := local.FormatRuffWithOptions(ctx, p.Root, p.Filename, p.Content, p.Options)
 		return protocol.StringResult{Value: out}, err
 
+	case protocol.MethodFormatExternal:
+		var p protocol.FormatExternalParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.formatExternal(ctx, local, p)
+
+	case protocol.MethodFormatCancel:
+		var p protocol.FormatCancelParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.cancelFormat(p.FormatID)
+		return protocol.BoolResult{Value: true}, nil
+
 	// PTY
 	case protocol.MethodPTYOpen:
 		var p protocol.PTYOpenParams
@@ -738,6 +754,67 @@ func (c *clientSession) cancelSearch(id uint64) {
 	c.mu.Lock()
 	cancel := c.searches[id]
 	delete(c.searches, id)
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *clientSession) formatExternal(ctx context.Context, local interface {
+	FormatExternal(context.Context, workspace.FormatRequest) (workspace.FormatResult, error)
+}, p protocol.FormatExternalParams) (protocol.FormatExternalResult, error) {
+	if strings.HasPrefix(p.Command, "./") || strings.HasPrefix(p.Command, "../") {
+		return protocol.FormatExternalResult{}, errors.New("relative formatter command is not supported on Remote-SSH")
+	}
+	fctx, cancel := context.WithCancel(ctx)
+	if p.FormatID != 0 {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			cancel()
+			return protocol.FormatExternalResult{}, context.Canceled
+		}
+		if _, canceled := c.canceledFormats[p.FormatID]; canceled {
+			delete(c.canceledFormats, p.FormatID)
+			c.mu.Unlock()
+			cancel()
+			return protocol.FormatExternalResult{}, context.Canceled
+		}
+		if c.formats == nil {
+			c.formats = make(map[uint64]context.CancelFunc)
+		}
+		if old, ok := c.formats[p.FormatID]; ok {
+			old()
+		}
+		c.formats[p.FormatID] = cancel
+		c.mu.Unlock()
+		defer func() {
+			cancel()
+			c.mu.Lock()
+			delete(c.formats, p.FormatID)
+			delete(c.canceledFormats, p.FormatID)
+			c.mu.Unlock()
+		}()
+	} else {
+		defer cancel()
+	}
+	return local.FormatExternal(fctx, p.FormatRequest)
+}
+
+func (c *clientSession) cancelFormat(id uint64) {
+	if id == 0 {
+		return
+	}
+	c.mu.Lock()
+	cancel, active := c.formats[id]
+	if !active && !c.closed {
+		if c.canceledFormats == nil {
+			c.canceledFormats = make(map[uint64]struct{})
+		} else if len(c.canceledFormats) > 256 {
+			clear(c.canceledFormats)
+		}
+		c.canceledFormats[id] = struct{}{}
+	}
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()

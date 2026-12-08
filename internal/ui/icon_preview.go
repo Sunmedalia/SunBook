@@ -14,27 +14,81 @@ const (
 )
 
 type iconPreview struct {
-	Kind      string // "file" or "action"
+	baseModalContent
+	Mode      string // "file" or "action"
 	Rect      rect
 	ScrollTop int
 	MaxScroll int
 }
 
+func newIconPreview(mode string) *iconPreview {
+	return &iconPreview{
+		baseModalContent: baseModalContent{kind: modalKindIconPreview},
+		Mode:             mode,
+	}
+}
+
+func (p *iconPreview) ResetFrameGeometry() { p.Rect = rect{} }
+
+func (p *iconPreview) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if m.Compact {
+		return modalLayout{}
+	}
+	if w >= iconPreviewMinWidth && h >= iconPreviewMinHeight {
+		l := computeSplitModalLayout(w, h, 36, 38, 4)
+		p.Rect = l.RightRect
+		return l
+	}
+	width := max(1, min(64, w-4))
+	height := min(h-2, max(7, 5+len(m.Visible)))
+	if height < 3 {
+		height = h
+	}
+	x := (w - width) / 2
+	y := max(1, (h-height)/3)
+	return modalLayout{Box: rect{X: x, Y: y, W: width, H: height}}
+}
+
+func (p *iconPreview) RenderRightPane(a *App, m *modal, area rect) {
+	a.drawIconPreview(m, area)
+}
+
+func (p *iconPreview) HandleMouse(a *App, m *modal, x, y int, _ bool, wheel int) bool {
+	if wheel != 0 && p.Rect.contains(x, y) {
+		a.scrollIconPreview(m, wheel)
+		return true
+	}
+	return false
+}
+
+func (p *iconPreview) OnSelectionChanged(_ *App, _ *modal, changed bool) {
+	if changed {
+		p.ScrollTop = 0
+	}
+}
+
+func (p *iconPreview) ScrollSecondary(a *App, m *modal, delta int) bool {
+	if p.Rect.H > 0 {
+		return a.scrollIconPreview(m, delta)
+	}
+	return false
+}
+
 func (a *App) iconPreviewActive(m *modal, w, h int) bool {
-	return m != nil && m.IconPreview != nil && !m.Compact && w >= iconPreviewMinWidth && h >= iconPreviewMinHeight
+	return m != nil && m.iconPreview() != nil && !m.Compact && w >= iconPreviewMinWidth && h >= iconPreviewMinHeight
 }
 
 func resetIconPreviewScroll(m *modal) {
-	if m != nil && m.IconPreview != nil {
-		m.IconPreview.ScrollTop = 0
+	if p := m.iconPreview(); p != nil {
+		p.ScrollTop = 0
 	}
 }
 
 func (a *App) scrollIconPreview(m *modal, delta int) bool {
-	if m == nil || m.IconPreview == nil || m.IconPreview.Rect.H <= 1 {
+	p := m.iconPreview()
+	if p == nil || p.Rect.H <= 1 {
 		return false
 	}
-	p := m.IconPreview
 	p.ScrollTop = max(0, min(p.MaxScroll, p.ScrollTop+delta))
 	return true
 }
@@ -45,7 +99,7 @@ func (a *App) selectedIconTheme(m *modal) string {
 			return theme
 		}
 	}
-	if m != nil && m.IconPreview != nil && m.IconPreview.Kind == "action" {
+	if p := m.iconPreview(); p != nil && p.Mode == "action" {
 		return a.cfg.ActivityIcons
 	}
 	return a.cfg.FileIcons
@@ -82,17 +136,17 @@ func actionIconModeLabel(mode string) string {
 }
 
 func (a *App) drawIconPreview(m *modal, r rect) {
-	if m == nil || m.IconPreview == nil || r.W <= 4 || r.H <= 2 {
+	p := m.iconPreview()
+	if p == nil || r.W <= 4 || r.H <= 2 {
 		return
 	}
-	p := m.IconPreview
 	a.fill(r, a.base)
 
 	selectedMode := a.selectedIconTheme(m)
 	headerStyle := a.chrome.Background(a.colors.inset)
 	a.fill(rect{r.X, r.Y, r.W, 1}, headerStyle)
 
-	isAction := p.Kind == "action"
+	isAction := p.Mode == "action"
 	saved := selectedMode == a.cfg.FileIcons
 	title := fileIconModeLabel(selectedMode)
 	resolved := a.resolveFileIconMode(selectedMode)

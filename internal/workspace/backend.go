@@ -174,12 +174,35 @@ type Watcher interface {
 }
 
 // ToolExecOptions supplies workspace trust and per-host tool overrides for
-// LSP servers and dev tools (such as ruff).
+// LSP servers and dev tools (such as formatters).
 type ToolExecOptions struct {
 	Trusted       bool              `json:"trusted,omitempty"`
 	PythonPath    string            `json:"pythonPath,omitempty"`
 	ExtraPaths    []string          `json:"extraPaths,omitempty"`
 	ToolOverrides map[string]string `json:"toolOverrides,omitempty"`
+}
+
+// FormatRequest describes a generic, shell-free external stdin->stdout
+// formatting execution on the workspace host.
+type FormatRequest struct {
+	Root       string            `json:"root"`
+	Filename   string            `json:"filename"`
+	Content    string            `json:"content"`
+	Command    string            `json:"command"`
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeoutSec,omitempty"`
+	ExitCodes  []int             `json:"exitCodes,omitempty"`
+	Options    ToolExecOptions   `json:"options,omitempty"`
+}
+
+// FormatResult reports the outcome of FormatExternal.
+type FormatResult struct {
+	Output   string `json:"output"`
+	Changed  bool   `json:"changed"`
+	Stderr   string `json:"stderr,omitempty"`
+	ExitCode int    `json:"exitCode"`
+	NotFound bool   `json:"notFound,omitempty"`
 }
 
 // Backend defines every host-side capability required by the SunBook UI.
@@ -253,6 +276,7 @@ type Backend interface {
 	// Language Servers & Formatting
 	StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
 	StartLSPWithOptions(ctx context.Context, root string, server config.Server, opts ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error)
+	FormatExternal(ctx context.Context, req FormatRequest) (FormatResult, error)
 	FormatRuff(ctx context.Context, root, filename, content string) (string, error)
 	FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts ToolExecOptions) (string, error)
 

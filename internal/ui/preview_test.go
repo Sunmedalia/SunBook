@@ -441,7 +441,7 @@ func TestSearchMousePreviewsReadOnlyAndUnlocksOnSameMatchReclick(t *testing.T) {
 	clickTreeFile(a, 0)
 	first := a.preview
 	a.workspaceSearch()
-	a.searchResults = []searchHit{
+	a.search.results = []searchHit{
 		{Path: paths[1], Line: 0, Text: "中 needle 👩‍💻", Column: len("中 "), End: len("中 needle")},
 		{Path: paths[1], Line: 1, Text: "b.txt needle", Column: len("b.txt "), End: len("b.txt needle")},
 		{Path: paths[2], Line: 0, Text: "中 needle 👩‍💻", Column: len("中 "), End: len("中 needle")},
@@ -478,7 +478,7 @@ func TestSearchMousePreviewsReadOnlyAndUnlocksOnSameMatchReclick(t *testing.T) {
 		t.Fatal("unlocked search file did not accept edits")
 	}
 	a.focus = "search"
-	a.searchSelected = 2
+	a.search.selected = 2
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.preview != nil || a.view().Doc.Path != paths[2] || !hasDocument(a, d) {
 		t.Fatal("search Enter did not open permanently")
@@ -560,7 +560,7 @@ func TestPreviewNavigationDoesNotUnlockPreview(t *testing.T) {
 
 	// 1. Same-file LSP Go to Definition must jump without unlocking preview.
 	client := startMockNavLSP(t, a)
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 	a.view().Set(d.Buffer.LineStart(2), false)
 	a.execute("language.definition")
 	waitUpdates(t, a, func() bool {
