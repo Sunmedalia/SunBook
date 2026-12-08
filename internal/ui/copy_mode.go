@@ -392,16 +392,16 @@ func (a *App) commitCopyModeCopy(selected, source string, isTerminal bool) {
 		a.termCopySeq++
 		termSeq := a.termCopySeq
 		a.termPasteReady = false
-		a.writeClipboardWithOutcome(selected, false, func(systemOK bool, sent osc52Support) {
+		a.writeClipboardWithOutcome(selected, false, func(outcome clipboardWriteOutcome) {
 			if termSeq == a.termCopySeq {
 				a.termPasteReady = true
 			}
-			a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, systemOK, sent)
+			a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, outcome)
 		})
 		return
 	}
-	a.writeClipboardWithOutcome(selected, false, func(systemOK bool, sent osc52Support) {
-		a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, systemOK, sent)
+	a.writeClipboardWithOutcome(selected, false, func(outcome clipboardWriteOutcome) {
+		a.maybeAutoOpenCopySheetAfterWrite(selected, source, sheetSeq, originGen, originScreen, outcome)
 	})
 }
 

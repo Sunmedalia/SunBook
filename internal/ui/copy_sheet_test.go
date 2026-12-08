@@ -3,12 +3,14 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"github.com/rivo/uniseg"
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
@@ -507,6 +509,64 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		}
 	})
 
+	t.Run("unconfirmed mode STILL auto-opens in SSH when remote host clipboard helper succeeds but OSC 52 is unconfirmed", func(t *testing.T) {
+		binDir := t.TempDir()
+		capturedPath := filepath.Join(t.TempDir(), "remote_clip.txt")
+		script := "#!/bin/sh\ncat > " + capturedPath + "\nexit 0\n"
+		for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
+			p := filepath.Join(binDir, tool)
+			if err := os.WriteFile(p, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir+":/bin:/usr/bin")
+		t.Setenv("DISPLAY", ":0")
+		t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+		t.Setenv("SSH_TTY", "/dev/pts/0")
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
+
+		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+		insertSource(a, "ssh_remote_helper_ok\n")
+		a.draw()
+		a.key(altM())
+		r := a.editorContentRect(a.activeEditorPane())
+		dragMouse(a, r.X, r.Y, r.X+len("ssh_remote_helper_ok"), r.Y)
+		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
+
+		// Confirm the remote host helper actually ran and succeeded.
+		gotRemote, err := os.ReadFile(capturedPath)
+		if err != nil || string(gotRemote) != "ssh_remote_helper_ok" {
+			t.Fatalf("expected remote clipboard helper to capture copy, got %q err=%v", string(gotRemote), err)
+		}
+		// Even though remote helper returned 0, client OSC 52 was unconfirmed,
+		// so status must not claim confirmed "Copied" and Copy Sheet must auto-open.
+		if wantMsg := "Sent to terminal clipboard (unconfirmed) · alt+shift+m for native copy"; a.message != wantMsg {
+			t.Fatalf("message = %q, want %q", a.message, wantMsg)
+		}
+		if a.copySheet == nil || a.copySheet.Raw != "ssh_remote_helper_ok" || a.copySheet.Source != "Editor" {
+			t.Fatalf("expected Native Copy Sheet to auto-open on SSH with unconfirmed OSC 52: %+v", a.copySheet)
+		}
+
+		// Contrast: in SSH with DA1-confirmed OSC 52 + succeeding remote helper,
+		// client clipboard IS confirmed so Copy Sheet stays closed.
+		a2, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		a2.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
+		insertSource(a2, "ssh_confirmed_osc52\n")
+		a2.draw()
+		a2.key(altM())
+		r2 := a2.editorContentRect(a2.activeEditorPane())
+		dragMouse(a2, r2.X, r2.Y, r2.X+len("ssh_confirmed_osc52"), r2.Y)
+		waitUpdates(t, a2, func() bool { return len(a2.clipboardJobs) == 0 && a2.message != "" })
+		if a2.copySheet != nil {
+			t.Fatalf("unexpected Copy Sheet auto-open when DA1 confirmed OSC 52 (msg=%q)", a2.message)
+		}
+		if a2.message != "Copied (terminal clipboard)" {
+			t.Fatalf("confirmed SSH OSC 52 message = %q, want %q", a2.message, "Copied (terminal clipboard)")
+		}
+	})
+
 	t.Run("unconfirmed mode cancels auto-open if Copy Mode exited before write finishes", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
@@ -636,5 +696,333 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 	}
 	if !foundUpdated {
 		t.Fatalf("open Settings modal detail did not hot-refresh: %+v", a.modal.Items)
+	}
+}
+
+func TestCopySheetAltCDoesNotStealTerminalFindCaseToggle(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = ""
+	a.cfg.Shell = "/bin/sh"
+	a.showTerminal()
+	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
+	a.feedTerminalTab(a.terminalActive, []byte("\x1b[2J\x1b[HAlpha token\r\nalpha token\r\n"))
+	a.draw()
+
+	// Seed internal clipboard so Alt+C would open Native Copy Sheet if stolen.
+	a.clipboard.SetInternal("copied snippet")
+	a.execute("terminal.find")
+	if a.termFind == nil {
+		t.Fatal("Terminal Find overlay did not open")
+	}
+	for _, r := range "alpha" {
+		a.key(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+	}
+	if a.termFind.CaseSensitive || len(a.termFind.Matches) != 2 {
+		t.Fatalf("initial Terminal Find state: case=%v matches=%d, want false/2", a.termFind.CaseSensitive, len(a.termFind.Matches))
+	}
+
+	// Alt+C while Terminal Find is active must toggle case sensitivity, not open Copy Sheet.
+	a.key(altC())
+	if a.copySheet != nil {
+		t.Fatal("Alt+C opened Native Copy Sheet while Terminal Find overlay was active")
+	}
+	if !a.termFind.CaseSensitive || len(a.termFind.Matches) != 1 {
+		t.Fatalf("Alt+C did not toggle Terminal Find case sensitivity: case=%v matches=%d", a.termFind.CaseSensitive, len(a.termFind.Matches))
+	}
+
+	// Closing Terminal Find restores Alt+C for opening Native Copy Sheet.
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
+	if a.termFind != nil {
+		t.Fatal("Esc did not close Terminal Find")
+	}
+	a.key(altC())
+	if a.copySheet == nil || a.copySheet.Raw != "copied snippet" {
+		t.Fatalf("Alt+C after closing Terminal Find did not open Copy Sheet: %+v", a.copySheet)
+	}
+
+	// While Copy Sheet is open, Alt+C still closes it cleanly.
+	a.key(altC())
+	if a.copySheet != nil {
+		t.Fatal("Alt+C did not close open Native Copy Sheet")
+	}
+}
+
+type xtermRow struct {
+	cells     []string
+	widths    []int
+	isWrapped bool
+}
+
+// xtermSelectionEmulator models xterm.js InputHandler.print + DECAWM (?7h/?7l)
+// + SelectionService line joining so tests can verify true soft-wrap isWrapped
+// behavior directly against SunBook's real TTY wire output.
+type xtermSelectionEmulator struct {
+	w, h     int
+	rows     []xtermRow
+	cx, cy   int
+	autoWrap bool
+	wrapNext bool
+}
+
+func newXtermSelectionEmulator(w, h int) *xtermSelectionEmulator {
+	em := &xtermSelectionEmulator{w: w, h: h}
+	em.clearAll()
+	return em
+}
+
+func (em *xtermSelectionEmulator) clearRow(y int) {
+	em.rows[y] = xtermRow{
+		cells:  make([]string, em.w),
+		widths: make([]int, em.w),
+	}
+}
+
+func (em *xtermSelectionEmulator) clearAll() {
+	em.rows = make([]xtermRow, em.h)
+	for y := range em.h {
+		em.clearRow(y)
+	}
+	em.wrapNext = false
+}
+
+func (em *xtermSelectionEmulator) feed(s string) {
+	i := 0
+	for i < len(s) {
+		if s[i] == 0x1b && i+1 < len(s) {
+			switch s[i+1] {
+			case '[': // CSI
+				j := i + 2
+				for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+					j++
+				}
+				if j < len(s) {
+					em.handleCSI(s[i+2:j], s[j])
+					i = j + 1
+					continue
+				}
+			case ']', 'P': // OSC / DCS
+				j := i + 2
+				for j < len(s) {
+					if s[j] == 0x07 {
+						j++
+						break
+					}
+					if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				i = j
+				continue
+			}
+			i += 2
+			continue
+		}
+		if s[i] == '\r' {
+			em.cx = 0
+			em.wrapNext = false
+			i++
+			continue
+		}
+		if s[i] == '\n' {
+			if em.cy+1 < em.h {
+				em.cy++
+			}
+			em.wrapNext = false
+			i++
+			continue
+		}
+		cluster, rest, boundaries, _ := uniseg.StepString(s[i:], -1)
+		i = len(s) - len(rest)
+		gw := max(1, boundaries>>uniseg.ShiftWidth)
+		em.printGrapheme(cluster, gw)
+	}
+}
+
+func (em *xtermSelectionEmulator) handleCSI(params string, final byte) {
+	switch final {
+	case 'h', 'l':
+		if params == "?7" {
+			em.autoWrap = final == 'h'
+			em.wrapNext = false
+		}
+	case 'J':
+		if params == "" || params == "2" {
+			em.clearAll()
+		}
+	case 'K':
+		if params == "2" {
+			em.clearRow(em.cy)
+			em.wrapNext = false
+		}
+	case 'H', 'f':
+		row, col := 1, 1
+		if params != "" {
+			parts := strings.Split(params, ";")
+			if len(parts) >= 1 && parts[0] != "" {
+				if v, err := strconv.Atoi(parts[0]); err == nil && v > 0 {
+					row = v
+				}
+			}
+			if len(parts) >= 2 && parts[1] != "" {
+				if v, err := strconv.Atoi(parts[1]); err == nil && v > 0 {
+					col = v
+				}
+			}
+		}
+		em.cy = max(0, min(em.h-1, row-1))
+		em.cx = max(0, min(em.w-1, col-1))
+		em.wrapNext = false
+	}
+}
+
+func (em *xtermSelectionEmulator) printGrapheme(cluster string, gw int) {
+	if em.autoWrap {
+		if em.wrapNext || em.cx+gw > em.w {
+			if em.cy+1 < em.h {
+				em.cy++
+				em.cx = 0
+				em.rows[em.cy].isWrapped = true
+			}
+			em.wrapNext = false
+		}
+	} else if em.cx+gw > em.w {
+		em.cx = max(0, em.w-gw)
+	}
+	if em.cx < em.w {
+		em.rows[em.cy].cells[em.cx] = cluster
+		em.rows[em.cy].widths[em.cx] = gw
+		if gw == 2 && em.cx+1 < em.w {
+			em.rows[em.cy].cells[em.cx+1] = ""
+			em.rows[em.cy].widths[em.cx+1] = 0
+		}
+	}
+	if em.cx+gw >= em.w {
+		em.cx = em.w - 1
+		if em.autoWrap {
+			em.wrapNext = true
+		}
+	} else {
+		em.cx += gw
+	}
+}
+
+func (em *xtermSelectionEmulator) selectRows(startRow, endRow int) string {
+	var out strings.Builder
+	for r := startRow; r <= endRow && r < em.h; r++ {
+		if r > startRow && !em.rows[r].isWrapped {
+			out.WriteByte('\n')
+		}
+		trimRight := r == endRow || (r+1 < em.h && !em.rows[r+1].isWrapped)
+		last := em.w - 1
+		for last >= 0 {
+			if em.rows[r].widths[last] == 0 {
+				last--
+				continue
+			}
+			if trimRight && em.rows[r].cells[last] == " " {
+				last--
+				continue
+			}
+			break
+		}
+		for c := 0; c <= last; c++ {
+			if em.rows[r].widths[c] > 0 {
+				out.WriteString(em.rows[r].cells[c])
+			}
+		}
+	}
+	return out.String()
+}
+
+func TestCopySheetSoftWrapPreservesLongLinesInXtermSelection(t *testing.T) {
+	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+	w, h := a.screen.Size() // 110x32
+
+	longCmd := "curl -sSL https://example.com/api/v2/deployments/" + strings.Repeat("segment-", 22) + "final?token=abc123 | jq '.items[]'"
+	spaceWrap := strings.Repeat("x", w-3) + "     after_spaces_across_margin"
+	wideMargin := strings.Repeat("z", w-1) + "中文跨边界测试"
+	headLines := []string{
+		longCmd,
+		spaceWrap,
+		wideMargin,
+		"",
+		"short_final_line",
+	}
+	originalHead := strings.Join(headLines, "\n")
+	allLines := append([]string(nil), headLines...)
+	for i := range h {
+		allLines = append(allLines, "pad_line_"+strconv.Itoa(i))
+	}
+	original := strings.Join(allLines, "\n")
+
+	raw.resetOutput()
+	if !a.openCopySheet(original+"\n", "Terminal", true) {
+		t.Fatal("openCopySheet failed")
+	}
+	a.draw()
+
+	wire := raw.output()
+	em := newXtermSelectionEmulator(w, h)
+	em.feed(wire)
+
+	// DECAWM must be restored to disabled at frame end so tcell's assumptions stay intact.
+	if em.autoWrap {
+		t.Fatal("Native Copy Sheet frame left DECAWM (?7h) enabled")
+	}
+	// Continuation rows for longCmd (row 1, row 2), spaceWrap, and wideMargin must be isWrapped=true.
+	if em.rows[0].isWrapped || !em.rows[1].isWrapped || !em.rows[2].isWrapped {
+		t.Fatalf("expected longCmd rows 0/1/2 isWrapped=false/true/true, got %v/%v/%v", em.rows[0].isWrapped, em.rows[1].isWrapped, em.rows[2].isWrapped)
+	}
+	// Reconstructing browser selection across the head block (rows 0..8) must match originalHead bit-for-bit.
+	// Row layout: longCmd (3 rows: 0,1,2), spaceWrap (2 rows: 3,4), wideMargin (2 rows: 5,6), "" (row 7), short_final_line (row 8).
+	headEndRow := 8
+	gotSelected := em.selectRows(0, headEndRow)
+	if gotSelected != originalHead {
+		t.Fatalf("xterm.js selection mismatch:\ngot:  %q\nwant: %q", gotSelected, originalHead)
+	}
+
+	// Scrolling down into the middle of longCmd (Top=1) must still soft-wrap row 0 -> row 1.
+	raw.resetOutput()
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+	a.draw()
+	if a.copySheet.Top != 1 {
+		t.Fatalf("Down did not scroll Copy Sheet to Top=1, got %d", a.copySheet.Top)
+	}
+	emScrolled := newXtermSelectionEmulator(w, h)
+	emScrolled.feed(raw.output())
+	if emScrolled.rows[0].isWrapped || !emScrolled.rows[1].isWrapped {
+		t.Fatalf("scrolled mid-line continuation expected row 0/1 isWrapped=false/true, got %v/%v", emScrolled.rows[0].isWrapped, emScrolled.rows[1].isWrapped)
+	}
+	wantScrolled := strings.Join([]string{
+		a.copySheet.VisualLines[1].Text + a.copySheet.VisualLines[2].Text,
+		spaceWrap,
+		wideMargin,
+		"",
+		"short_final_line",
+	}, "\n")
+	gotScrolled := emScrolled.selectRows(0, headEndRow-1)
+	if gotScrolled != wantScrolled {
+		t.Fatalf("scrolled xterm.js selection mismatch:\ngot:  %q\nwant: %q", gotScrolled, wantScrolled)
+	}
+
+	// C1 escape sequences (e.g. 8-bit CSI 0x9b) must be sanitized and never emitted raw to TTY.
+	raw.resetOutput()
+	a.openCopySheet("safe\u009b2Jtext", "Editor", false)
+	a.draw()
+	if strings.Contains(raw.output(), "\u009b") {
+		t.Fatal("C1 control character leaked unescaped into Native Copy Sheet TTY output")
+	}
+
+	// Closing Copy Sheet schedules Sync() on the next workbench draw() so tcell repaints cleanly.
+	a.closeCopySheet(true)
+	if !a.copySheetNeedSync {
+		t.Fatal("closeCopySheet did not set copySheetNeedSync")
+	}
+	a.draw()
+	if a.copySheetNeedSync {
+		t.Fatal("workbench draw() did not flush copySheetNeedSync")
 	}
 }

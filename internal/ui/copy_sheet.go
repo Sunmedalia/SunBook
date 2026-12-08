@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
@@ -60,7 +61,7 @@ func expandCopySheetTabs(line string, tabSize int) string {
 		}
 		sanitized := str
 		for _, r := range str {
-			if r < 32 || r == 127 {
+			if r < 32 || r == 127 || (r >= 0x80 && r <= 0x9f) {
 				sanitized = " "
 				break
 			}
@@ -318,6 +319,7 @@ func (a *App) closeCopySheet(exitCopyMode bool) {
 	}
 	a.copySheet = nil
 	a.copySheetAutoSeq++
+	a.copySheetNeedSync = true
 	if exitCopyMode && a.copyMode {
 		a.resetCopyModeState()
 	}
@@ -493,19 +495,139 @@ func (a *App) handleCopySheetKey(e *tcell.EventKey, name string) bool {
 	return true
 }
 
-// drawCopySheet renders the borderless full-screen Native Copy Sheet and
-// reports whether the screen buffer actually changed and needs Show().
-func (a *App) drawCopySheet(w, h int) bool {
+func sanitizeCopySheetControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || (r >= 0x80 && r <= 0x9f) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func writeCopySheetStyleSGR(b *strings.Builder, st tcell.Style) {
+	b.WriteString("\x1b[0m")
+	if fg := st.GetForeground(); fg.IsRGB() {
+		r, g, bl := fg.RGB()
+		fmt.Fprintf(b, "\x1b[38;2;%d;%d;%dm", r, g, bl)
+	} else if fg.Valid() && fg != tcell.ColorReset {
+		idx := fg & 0xffffff
+		if idx < 8 {
+			fmt.Fprintf(b, "\x1b[3%dm", idx)
+		} else if idx < 256 {
+			fmt.Fprintf(b, "\x1b[38;5;%dm", idx)
+		}
+	}
+	if bg := st.GetBackground(); bg.IsRGB() {
+		r, g, bl := bg.RGB()
+		fmt.Fprintf(b, "\x1b[48;2;%d;%d;%dm", r, g, bl)
+	} else if bg.Valid() && bg != tcell.ColorReset {
+		idx := bg & 0xffffff
+		if idx < 8 {
+			fmt.Fprintf(b, "\x1b[4%dm", idx)
+		} else if idx < 256 {
+			fmt.Fprintf(b, "\x1b[48;5;%dm", idx)
+		}
+	}
+	if st.HasBold() {
+		b.WriteString("\x1b[1m")
+	}
+	if st.HasReverse() {
+		b.WriteString("\x1b[7m")
+	}
+}
+
+// writeCopySheetFrameToTTY writes the Native Copy Sheet directly to the host
+// TTY so wrapped logical lines rely on host-terminal soft wrapping (DECAWM,
+// CSI ?7h) instead of explicit per-row cursor moves. That allows xterm.js and
+// other terminal emulators to set isWrapped=true on continuation rows so
+// browser drag-selection reproduces long lines without extra newlines.
+func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h int, footerBadge, footerText string, footerStyle, badgeStyle tcell.Style) error {
+	s := a.copySheet
+	if s == nil || tty == nil || w <= 0 || h <= 0 {
+		return nil
+	}
+	bodyH := a.copySheetBodyHeight(h)
+	visCount := min(bodyH, max(0, len(s.VisualLines)-s.Top))
+
+	var b strings.Builder
+	b.Grow(w*h + 256)
+	b.WriteString("\x1b[?2026h") // begin synchronized update
+	b.WriteString("\x1b[?25l")   // hide cursor
+	writeCopySheetStyleSGR(&b, a.workbenchStyle(a.base))
+	b.WriteString("\x1b[2J\x1b[H") // clear screen with base style and home cursor
+
+	if s.Wrap {
+		b.WriteString("\x1b[?7h") // enable DECAWM for true host-terminal soft wrap
+		for row := 0; row < visCount; {
+			end := row + 1
+			for end < visCount && s.VisualLines[s.Top+end].Wrapped {
+				end++
+			}
+			if end == row+1 && s.VisualLines[s.Top+row].Text == "" {
+				row = end
+				continue
+			}
+			fmt.Fprintf(&b, "\x1b[%d;1H", row+1)
+			for i := row; i < end; i++ {
+				b.WriteString(s.VisualLines[s.Top+i].Text)
+			}
+			row = end
+		}
+		b.WriteString("\x1b[?7l") // restore DECAWM disabled for tcell
+	} else {
+		b.WriteString("\x1b[?7l")
+		for row := 0; row < visCount; row++ {
+			line := sliceCopySheetColumns(s.VisualLines[s.Top+row].Text, s.Left, w)
+			if line == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "\x1b[%d;1H", row+1)
+			b.WriteString(line)
+		}
+	}
+
+	if h >= 2 {
+		fmt.Fprintf(&b, "\x1b[%d;1H", h)
+		writeCopySheetStyleSGR(&b, a.workbenchStyle(footerStyle))
+		b.WriteString("\x1b[2K")
+		used := 0
+		if bw := text.Width(footerBadge, 4); bw > 0 && bw < w {
+			writeCopySheetStyleSGR(&b, a.workbenchStyle(badgeStyle))
+			b.WriteString(footerBadge)
+			writeCopySheetStyleSGR(&b, a.workbenchStyle(footerStyle))
+			b.WriteByte(' ')
+			used = bw + 1
+		}
+		if used < w && footerText != "" {
+			fitted := fitLabel(sanitizeCopySheetControl(footerText), w-used)
+			b.WriteString(fitted)
+			used += text.Width(fitted, 4)
+		}
+		if used < w {
+			b.WriteString(strings.Repeat(" ", w-used))
+		}
+	}
+
+	b.WriteString("\x1b[0m")
+	b.WriteString("\x1b[?2026l") // end synchronized update
+	_, err := io.WriteString(tty, b.String())
+	return err
+}
+
+// drawCopySheet renders the borderless full-screen Native Copy Sheet. When
+// nothing changed since the previous frame, it emits zero bytes to keep any
+// active browser text selection intact.
+func (a *App) drawCopySheet(w, h int) {
 	s := a.copySheet
 	if s == nil || w <= 0 || h <= 0 {
-		return false
+		return
 	}
 	resized := s.LastW != w || s.LastH != h
 	themeChanged := s.LastThemeSeq != a.themeSeq
 	if !s.Dirty && !resized && !themeChanged && s.VisualLines != nil {
 		// Emit zero bytes on background redraws (e.g. streaming terminal output
 		// or timers) so the host browser's active text selection stays intact.
-		return false
+		return
 	}
 	if s.VisualLines == nil || s.LastW != w || s.LastWrap != s.Wrap {
 		s.rebuildVisualLines(w)
@@ -532,8 +654,8 @@ func (a *App) drawCopySheet(w, h int) bool {
 	a.screen.Fill(' ', a.base)
 	a.screen.HideCursor()
 
-	// Rows 0 .. bodyH-1: pure content starting strictly at X=0 with zero borders,
-	// gutters, sidebars, or scrollbars so browser drag-select captures clean text.
+	// Populate tcell's cell buffer so headless/detached screens and cell
+	// inspections remain accurate alongside direct TTY soft-wrap rendering.
 	for row := 0; row < bodyH; row++ {
 		idx := s.Top + row
 		if idx >= len(s.VisualLines) {
@@ -549,15 +671,16 @@ func (a *App) drawCopySheet(w, h int) bool {
 	}
 
 	// Bottom row (h-1): static footer bar (no ticking clock/dynamic text).
+	footerStyle := a.chrome.Foreground(a.colors.muted)
+	badgeStyle := a.chrome.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+	if a.usesTerminalPalette() {
+		badgeStyle = a.chrome.Foreground(a.accent.GetForeground()).Reverse(true).Bold(true)
+	}
+	badge := " NATIVE COPY "
+	textLine := ""
 	if h >= 2 {
-		footerStyle := a.chrome.Foreground(a.colors.muted)
-		badgeStyle := a.chrome.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
-		if a.usesTerminalPalette() {
-			badgeStyle = a.chrome.Foreground(a.accent.GetForeground()).Reverse(true).Bold(true)
-		}
 		y := h - 1
 		a.fill(rect{0, y, w, 1}, footerStyle)
-		badge := " NATIVE COPY "
 		bw := text.Width(badge, 4)
 		x := 0
 		if bw < w {
@@ -568,7 +691,7 @@ func (a *App) drawCopySheet(w, h int) bool {
 		if !s.Wrap {
 			wrapLabel = "Wrap:Off"
 		}
-		meta := fmt.Sprintf("%s · %dL", s.Source, len(s.RawLines))
+		meta := fmt.Sprintf("%s · %dL", sanitizeCopySheetControl(s.Source), len(s.RawLines))
 		if len(s.VisualLines) > bodyH {
 			endRow := min(len(s.VisualLines), s.Top+bodyH)
 			meta += fmt.Sprintf(" (%d-%d/%d)", s.Top+1, endRow, len(s.VisualLines))
@@ -588,10 +711,20 @@ func (a *App) drawCopySheet(w, h int) bool {
 		if !s.Wrap {
 			controls = "Drag in browser & Copy · ↑/↓/←/→ Scroll · w Wrap · " + backHint
 		}
-		textLine := meta + " · " + controls
+		textLine = meta + " · " + controls
 		if x < w {
 			a.put(x, y, w-x, fitLabel(textLine, w-x), footerStyle)
 		}
+	}
+
+	if tty, ok := a.screen.Tty(); ok {
+		if err := a.writeCopySheetFrameToTTY(tty, w, h, badge, textLine, footerStyle, badgeStyle); err == nil {
+			a.copySheetNeedSync = true
+		} else {
+			a.screen.Show()
+		}
+	} else {
+		a.screen.Show()
 	}
 
 	s.Dirty = false
@@ -599,7 +732,6 @@ func (a *App) drawCopySheet(w, h int) bool {
 	s.LastW = w
 	s.LastH = h
 	s.LastThemeSeq = a.themeSeq
-	return true
 }
 
 func (a *App) maybeAutoOpenCopySheetImmediate(selected, source string) bool {
@@ -609,11 +741,11 @@ func (a *App) maybeAutoOpenCopySheetImmediate(selected, source string) bool {
 	return a.openCopySheet(selected, source, true)
 }
 
-func (a *App) maybeAutoOpenCopySheetAfterWrite(selected, source string, seq uint64, originGen uint64, originScreen tcell.Screen, systemOK bool, sent osc52Support) {
+func (a *App) maybeAutoOpenCopySheetAfterWrite(selected, source string, seq uint64, originGen uint64, originScreen tcell.Screen, outcome clipboardWriteOutcome) {
 	if selected == "" || a.cfg.EffectiveCopyModeNativeSheet() != config.CopyModeNativeSheetUnconfirmed {
 		return
 	}
-	if systemOK || sent == osc52Confirmed {
+	if outcome.clientConfirmed() {
 		return
 	}
 	if !a.copyMode || seq != a.copySheetAutoSeq || a.clientGen != originGen || a.screen != originScreen {

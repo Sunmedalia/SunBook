@@ -109,14 +109,14 @@ func (a *App) key(e *tcell.EventKey) {
 		a.termPrefix = ""
 		return
 	}
-	if a.copySheetShortcut(e, name) {
-		return
-	}
 	if a.copyModeShortcut(e, name) {
 		return
 	}
 	if a.overlays.HandleKey(a, e, name) {
 		a.termPrefix = ""
+		return
+	}
+	if a.copySheetShortcut(e, name) {
 		return
 	}
 	if a.handleCopyModeKey(e, name) {

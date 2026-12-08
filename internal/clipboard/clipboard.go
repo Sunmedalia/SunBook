@@ -107,11 +107,18 @@ type Clipboard struct {
 // CanOSC52 reports whether s fits within a conservative terminal OSC 52 limit.
 func CanOSC52(s string) bool { return len(s) > 0 && len(s) <= MaxOSC52Bytes }
 
+// IsSSHSession reports whether the current process is running inside an SSH
+// session where local desktop clipboard helpers (pbcopy/xclip/wl-copy) target
+// the remote server rather than the user's client terminal.
+func IsSSHSession() bool {
+	return os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CLIENT") != ""
+}
+
 // PreferOSC52 reports whether terminal OSC 52 should be emitted alongside or
 // instead of local desktop clipboard utilities (e.g. inside an SSH session or
 // when no desktop clipboard helper is available).
 func PreferOSC52() bool {
-	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CLIENT") != "" {
+	if IsSSHSession() {
 		return true
 	}
 	_, write := commands()

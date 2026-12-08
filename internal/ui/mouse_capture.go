@@ -240,6 +240,7 @@ func (a *App) toggleMouseCapture() {
 	if a.copySheet != nil {
 		a.copySheet = nil
 		a.copySheetAutoSeq++
+		a.copySheetNeedSync = true
 		if a.screen != nil {
 			a.screen.Clear()
 		}

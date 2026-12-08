@@ -686,20 +686,37 @@ func (a *App) writeClipboard(s string, cut bool) {
 	a.writeClipboardThen(s, cut, nil)
 }
 
+type clipboardWriteOutcome struct {
+	SystemOK   bool
+	OSC52Sent  osc52Support
+	SSHSession bool
+}
+
+// clientConfirmed reports whether the write is confirmed to have reached the
+// user's client clipboard. Inside an SSH session, remote host helpers such as
+// pbcopy or xclip only write to the server side, so confirmation requires a
+// DA1-confirmed OSC 52 delivery.
+func (o clipboardWriteOutcome) clientConfirmed() bool {
+	if o.OSC52Sent == osc52Confirmed {
+		return true
+	}
+	return o.SystemOK && !o.SSHSession
+}
+
 // writeClipboardThen runs done on the UI loop once the clipboard write has
 // finished, whichever path (system, OSC 52 or internal) it ended up using.
 func (a *App) writeClipboardThen(s string, cut bool, done func()) {
-	var wrapped func(bool, osc52Support)
+	var wrapped func(clipboardWriteOutcome)
 	if done != nil {
-		wrapped = func(bool, osc52Support) { done() }
+		wrapped = func(clipboardWriteOutcome) { done() }
 	}
 	a.writeClipboardWithOutcome(s, cut, wrapped)
 }
 
 // writeClipboardWithOutcome runs done on the UI loop once the clipboard write
-// finishes, reporting whether the local system clipboard succeeded and which
-// OSC 52 delivery level was used.
-func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK bool, sent osc52Support)) {
+// finishes, reporting the host helper result, OSC 52 delivery level, and
+// whether the write ran inside an SSH session.
+func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(clipboardWriteOutcome)) {
 	originGen := a.clientGen
 	originScreen := a.screen
 	sameTerminal := func() bool {
@@ -707,10 +724,11 @@ func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK b
 	}
 	a.enqueueClipboardJob(func() {
 		a.clipboard.SetInternal(s)
+		sshSession := clipboard.IsSSHSession()
 		oscSent := osc52Unsupported
 		oscAttempted := false
 		if sameTerminal() {
-			if support := a.osc52Capability(); support != osc52Unsupported && clipboard.PreferOSC52() && clipboard.CanOSC52(s) {
+			if support := a.osc52Capability(); support != osc52Unsupported && (sshSession || clipboard.PreferOSC52()) && clipboard.CanOSC52(s) {
 				oscAttempted = true
 				if a.emitOSC52(s, support) {
 					oscSent = support
@@ -721,10 +739,14 @@ func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK b
 			ok := a.clipboard.Write(s)
 			a.post(func() {
 				defer a.finishClipboardJob()
-				finalSent := oscSent
+				outcome := clipboardWriteOutcome{
+					SystemOK:   ok,
+					OSC52Sent:  oscSent,
+					SSHSession: sshSession,
+				}
 				if done != nil {
 					defer func() {
-						done(ok, finalSent)
+						done(outcome)
 					}()
 				}
 				if !sameTerminal() {
@@ -732,7 +754,21 @@ func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK b
 				}
 				support := a.osc52Capability()
 				if !ok && !oscAttempted && support != osc52Unsupported && clipboard.CanOSC52(s) && a.emitOSC52(s, support) {
-					finalSent = support
+					outcome.OSC52Sent = support
+				}
+				if sshSession {
+					if outcome.OSC52Sent != osc52Unsupported {
+						a.notify(a.osc52ClipboardNotice(cut, outcome.OSC52Sent))
+						return
+					}
+					if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
+						verb := "Copied"
+						if cut {
+							verb = "Cut"
+						}
+						a.notify(fmt.Sprintf("%s to internal clipboard (exceeds %d KiB terminal clipboard limit)", verb, clipboard.MaxOSC52Bytes/1024))
+						return
+					}
 				}
 				if ok {
 					if !cut {
@@ -740,8 +776,8 @@ func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(systemOK b
 					}
 					return
 				}
-				if finalSent != osc52Unsupported {
-					a.notify(a.osc52ClipboardNotice(cut, finalSent))
+				if outcome.OSC52Sent != osc52Unsupported {
+					a.notify(a.osc52ClipboardNotice(cut, outcome.OSC52Sent))
 					return
 				}
 				if len(s) > clipboard.MaxOSC52Bytes && support != osc52Unsupported {
