@@ -1,3 +1,5 @@
+//go:build unix
+
 package sshclient
 
 import (
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,9 +31,12 @@ import (
 	"sunbook/internal/remote/mux"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/remote/server"
+	"sunbook/internal/remote/sshcfg"
 	"sunbook/internal/search"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -1053,5 +1059,598 @@ func TestRemoteLSPStderrOrderedChunksAndConnIsolation(t *testing.T) {
 	}
 	if gotOld := oldBuf.String(); gotOld != "stale-old-conn-chunk\nstale-old-conn-chunk-2\n" {
 		t.Fatalf("old connection TailBuffer unexpected: %q", gotOld)
+	}
+}
+
+func TestRemoteLayeredResolveToolAndManagedCatalogRPCs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "sb-tools-rpc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Token:        "tools-rpc-tok",
+		Version:      "0.5.6",
+		BuildID:      "0.5.6-tools-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := NewRemoteBackendFromConn(ctx, conn, srv.Token(), "0.5.6-tools-test", workspace.Target{
+		IsRemote:    true,
+		Host:        "tools-box",
+		DisplayHost: "tools-box",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	extraDir := filepath.Join(dir, "extra-bin")
+	if err := os.MkdirAll(extraDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fallbackBin := filepath.Join(extraDir, "basedpyright-langserver")
+	if err := os.WriteFile(fallbackBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := rb.ResolveTool(ctx, toolpath.ResolveRequest{
+		Primary:    toolpath.Candidate{Command: "definitely-missing-pyright-xyz", Args: []string{"--stdio"}},
+		Fallbacks:  []toolpath.Candidate{{Command: "basedpyright-langserver", Args: []string{"--stdio"}}},
+		ExtraPaths: []string{extraDir},
+	})
+	if err != nil {
+		t.Fatalf("Remote ResolveTool failed: %v", err)
+	}
+	if res.Path != fallbackBin || !res.UsedFallback || res.Source != toolpath.SourceExtraPath {
+		t.Fatalf("unexpected remote resolution: %+v", res)
+	}
+
+	customRecipes := []toolmgr.Recipe{{
+		ID:       "custom-test-tool",
+		Name:     "Custom Test Tool",
+		Category: "tool",
+		Binaries: []string{"custom-test-bin"},
+		Strategies: []toolmgr.Strategy{
+			{Kind: toolmgr.StrategyNPMPrefix, Packages: []string{"custom-test-pkg"}},
+		},
+	}}
+	infos, err := rb.ListManagedTools(ctx, customRecipes)
+	if err != nil {
+		t.Fatalf("Remote ListManagedTools failed: %v", err)
+	}
+	if len(infos) != 1 || infos[0].Recipe.ID != "custom-test-tool" {
+		t.Fatalf("unexpected remote ListManagedTools result: %+v", infos)
+	}
+
+	if err := rb.RefreshToolEnv(ctx); err != nil {
+		t.Fatalf("Remote RefreshToolEnv failed: %v", err)
+	}
+
+	// Verify explicit empty catalog is preserved (not reset to 9 built-in recipes).
+	emptyInfos, err := rb.ListManagedTools(ctx, []toolmgr.Recipe{})
+	if err != nil {
+		t.Fatalf("Remote ListManagedTools(empty) failed: %v", err)
+	}
+	if len(emptyInfos) != 0 {
+		t.Fatalf("expected explicit empty catalog to return 0 tools, got %d", len(emptyInfos))
+	}
+	if _, err := rb.InstallManagedTool(ctx, "pyright", []toolmgr.Recipe{}, false, nil); err == nil || !strings.Contains(err.Error(), "unknown tool recipe") {
+		t.Fatalf("expected InstallManagedTool with explicit empty catalog to reject pyright, got %v", err)
+	}
+
+	// Verify ConfigureTools propagates rg and git overrides to actual execution RPCs
+	// (fs.listFiles, search.start, git.readStatus), not just host.resolveTool.
+	overrideDir := filepath.Join(dir, "tool-overrides")
+	if err := os.MkdirAll(overrideDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rgMarker := filepath.Join(dir, "rg-invoked")
+	rgSearchMarker := filepath.Join(dir, "rg-search-invoked")
+	gitMarker := filepath.Join(dir, "git-invoked")
+	customRG := filepath.Join(overrideDir, "custom-rg")
+	customGit := filepath.Join(overrideDir, "custom-git")
+	rgScript := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"--json\" ]; then\n" +
+		"    echo search > " + shellQuote(rgSearchMarker) + "\n" +
+		"    printf '%s\\n' '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"via-custom-rg.txt\"},\"lines\":{\"text\":\"needle\\n\"},\"line_number\":1,\"submatches\":[{\"start\":0,\"end\":6}]}}'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"echo invoked > " + shellQuote(rgMarker) + "\n" +
+		"printf '%s\\0' " + shellQuote(filepath.Join(dir, "via-custom-rg.txt")) + "\n"
+	if err := os.WriteFile(customRG, []byte(rgScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitScript := "#!/bin/sh\necho invoked > " + shellQuote(gitMarker) + "\nexit 128\n"
+	if err := os.WriteFile(customGit, []byte(gitScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	rb.ConfigureTools(toolpath.ResolverConfig{
+		ToolOverrides: map[string]string{
+			"rg":  customRG,
+			"git": customGit,
+		},
+	}, "")
+
+	files, err := rb.ListFiles(ctx, dir)
+	if err != nil {
+		t.Fatalf("Remote ListFiles failed: %v", err)
+	}
+	if _, err := os.Stat(rgMarker); err != nil {
+		t.Fatalf("expected ListFiles to execute configured custom rg override: %v", err)
+	}
+	if len(files) != 1 || filepath.Base(files[0]) != "via-custom-rg.txt" {
+		t.Fatalf("expected ListFiles output from custom rg, got %v", files)
+	}
+	hits, _, err := rb.Search(ctx, dir, "needle", search.Options{}, nil)
+	if err != nil {
+		t.Fatalf("Remote Search failed: %v", err)
+	}
+	if _, err := os.Stat(rgSearchMarker); err != nil {
+		t.Fatalf("expected Search to execute configured custom rg override: %v", err)
+	}
+	if len(hits) != 1 || filepath.Base(hits[0].Path) != "via-custom-rg.txt" {
+		t.Fatalf("expected Search hit from custom rg, got %+v", hits)
+	}
+	_, _ = rb.GitReadStatus(ctx, dir)
+	if _, err := os.Stat(gitMarker); err != nil {
+		t.Fatalf("expected GitReadStatus to execute configured custom git override: %v", err)
+	}
+
+	// Verify client cancellation propagates to the remote server and aborts an
+	// in-flight managed tool installation before activation.
+	installStarted := filepath.Join(dir, "install-started")
+	installCompleted := filepath.Join(dir, "install-completed")
+	fakeNPM := filepath.Join(overrideDir, "npm")
+	fakeNPMScript := "#!/bin/sh\n" +
+		"echo started > " + shellQuote(installStarted) + "\n" +
+		"sleep 20\n" +
+		"echo completed > " + shellQuote(installCompleted) + "\n"
+	if err := os.WriteFile(fakeNPM, []byte(fakeNPMScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rb.ConfigureTools(toolpath.ResolverConfig{
+		ExtraPaths:    []string{overrideDir},
+		ToolOverrides: map[string]string{"npm": fakeNPM},
+	}, "")
+
+	cancelRecipe := []toolmgr.Recipe{{
+		ID:       "cancel-remote-test",
+		Name:     "Cancel Remote Test",
+		Category: "tool",
+		Binaries: []string{"cancel-bin"},
+		Strategies: []toolmgr.Strategy{
+			{Kind: toolmgr.StrategyNPMPrefix, Packages: []string{"cancel-pkg"}},
+		},
+	}}
+
+	installCtx, cancelInstall := context.WithCancel(ctx)
+	installDone := make(chan error, 1)
+	go func() {
+		_, err := rb.InstallManagedTool(installCtx, "cancel-remote-test", cancelRecipe, false, nil)
+		installDone <- err
+	}()
+
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, err := os.Stat(installStarted); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(installStarted); err != nil {
+		t.Fatalf("remote install command never started: %v", err)
+	}
+
+	cancelInstall()
+	select {
+	case err := <-installDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from aborted remote install, got %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for canceled remote InstallManagedTool to return")
+	}
+
+	// Verify server aborted the child process cleanly and did not activate the tool.
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(installCompleted); err == nil {
+		t.Fatal("canceled remote install unexpectedly ran to completion on server")
+	}
+	postInfos, err := rb.ListManagedTools(ctx, cancelRecipe)
+	if err != nil {
+		t.Fatalf("ListManagedTools after cancel failed: %v", err)
+	}
+	if len(postInfos) != 1 || postInfos[0].Installed {
+		t.Fatalf("expected canceled tool not to be installed, got %+v", postInfos)
+	}
+
+	// Verify deadline/timeout also propagates tools.cancel to the server.
+	_ = os.Remove(installStarted)
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancelTimeout()
+	if _, err := rb.InstallManagedTool(timeoutCtx, "cancel-remote-test", cancelRecipe, false, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on timed-out remote install, got %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(installCompleted); err == nil {
+		t.Fatal("timed-out remote install unexpectedly ran to completion on server")
+	}
+}
+
+func TestInstallManagedToolAlwaysSendsToolsCancelOnCancel(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var (
+		mu          sync.Mutex
+		canceledIDs = map[uint64]int{}
+		cancelChs   = map[uint64]chan struct{}{}
+	)
+
+	// Keep track of the currently armed cancelFunc triggered inside tools.install.
+	var activeCancelMu sync.Mutex
+	var activeCancel context.CancelFunc
+
+	serverHandler := jsonrpc2.HandlerWithError(func(ctx context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case protocol.MethodToolsInstall:
+			var p protocol.ToolsInstallParams
+			if err := json.Unmarshal(*req.Params, &p); err != nil {
+				return nil, err
+			}
+			ch := make(chan struct{}, 1)
+			mu.Lock()
+			cancelChs[p.InstallID] = ch
+			mu.Unlock()
+
+			// Cancel the client context immediately on the server side to maximize
+			// the race where rpcOnConn returns context.Canceled right as callDone closes.
+			activeCancelMu.Lock()
+			fn := activeCancel
+			activeCancelMu.Unlock()
+			if fn != nil {
+				fn()
+			}
+
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+			}
+			return nil, context.Canceled
+		case protocol.MethodToolsCancel:
+			var p protocol.ToolsCancelParams
+			if err := json.Unmarshal(*req.Params, &p); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			canceledIDs[p.InstallID]++
+			ch := cancelChs[p.InstallID]
+			mu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+			return struct{}{}, nil
+		}
+		return nil, nil
+	})
+
+	srvStream := jsonrpc2.NewBufferedStream(c2, jsonrpc2.VSCodeObjectCodec{})
+	_ = jsonrpc2.NewConn(context.Background(), srvStream, jsonrpc2.AsyncHandler(serverHandler))
+
+	cliStream := jsonrpc2.NewBufferedStream(c1, jsonrpc2.VSCodeObjectCodec{})
+	cliConn := jsonrpc2.NewConn(context.Background(), cliStream, jsonrpc2.AsyncHandler(jsonrpc2.HandlerWithError(func(context.Context, *jsonrpc2.Conn, *jsonrpc2.Request) (any, error) {
+		return nil, nil
+	})))
+
+	rb := &RemoteBackend{
+		rpcConn: cliConn,
+		state:   workspace.StateConnected,
+	}
+
+	const iterations = 25
+	for i := 0; i < iterations; i++ {
+		callCtx, cancel := context.WithCancel(context.Background())
+		activeCancelMu.Lock()
+		activeCancel = cancel
+		activeCancelMu.Unlock()
+
+		_, err := rb.InstallManagedTool(callCtx, "pyright", nil, false, nil)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("iteration %d: expected context.Canceled, got %v", i+1, err)
+		}
+
+		installID := uint64(i + 1)
+		mu.Lock()
+		got := canceledIDs[installID]
+		mu.Unlock()
+		if got != 1 {
+			t.Fatalf("iteration %d: expected tools.cancel sent exactly once for installID=%d, got %d", i+1, installID, got)
+		}
+	}
+}
+
+func TestSSHRunnerResolvesSSHBinaryViaToolResolver(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable stub test")
+	}
+	tmp := t.TempDir()
+	pathDir := filepath.Join(tmp, "path-bin")
+	extraDir := filepath.Join(tmp, "extra-bin")
+	customDir := filepath.Join(tmp, "custom-bin")
+	for _, d := range []string{pathDir, extraDir, customDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(tmp, "invoked.txt")
+	writeStub := func(path, label string) {
+		t.Helper()
+		script := "#!/bin/sh\necho " + label + " > " + shellQuote(marker) + "\nexit 0\n"
+		if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStub(filepath.Join(pathDir, "ssh"), "path-ssh")
+	extraSSH := filepath.Join(extraDir, "ssh")
+	writeStub(extraSSH, "extra-ssh")
+	toolsSSH := filepath.Join(customDir, "tools-ssh")
+	writeStub(toolsSSH, "tools-ssh")
+	explicitSSH := filepath.Join(customDir, "explicit-ssh")
+	writeStub(explicitSSH, "explicit-ssh")
+
+	t.Setenv("PATH", pathDir)
+
+	// 1. tools.ssh overrides default ssh.binary ("ssh") and $PATH across execSSH,
+	// openAttachTunnel, and KillRemoteServer.
+	cfg := config.Default()
+	cfg.SSH.UseControlMaster = config.BoolPtr(false)
+	cfg.Tools = map[string]string{"ssh": toolsSSH}
+	resolver := toolpath.NewResolver(cfg.ToolResolverConfig("", true))
+	opts := ConnectOptions{
+		Target:       sshcfg.Target{Host: "demo"},
+		Config:       cfg,
+		ToolResolver: resolver,
+	}
+	runner := newSSHRunner(opts, NewLogBuffer(20, nil))
+	if runner.binary() != toolsSSH {
+		t.Fatalf("expected runner.binary()=%q from tools.ssh, got %q", toolsSSH, runner.binary())
+	}
+	if _, _, err := runner.execSSH(context.Background(), []string{"-V"}, "", nil, nil); err != nil {
+		t.Fatalf("execSSH failed: %v", err)
+	}
+	if got, _ := os.ReadFile(marker); strings.TrimSpace(string(got)) != "tools-ssh" {
+		t.Fatalf("expected execSSH to run tools.ssh, got %q", strings.TrimSpace(string(got)))
+	}
+
+	_ = os.Remove(marker)
+	tun, err := runner.openAttachTunnel(context.Background(), "/remote/bin", "/remote/sock", nil)
+	if err != nil {
+		t.Fatalf("openAttachTunnel failed: %v", err)
+	}
+	<-tun.done
+	_ = tun.Close()
+	if got, _ := os.ReadFile(marker); strings.TrimSpace(string(got)) != "tools-ssh" {
+		t.Fatalf("expected openAttachTunnel to run tools.ssh, got %q", strings.TrimSpace(string(got)))
+	}
+
+	_ = os.Remove(marker)
+	if err := KillRemoteServer(context.Background(), opts); err != nil {
+		t.Fatalf("KillRemoteServer failed: %v", err)
+	}
+	if got, _ := os.ReadFile(marker); strings.TrimSpace(string(got)) != "tools-ssh" {
+		t.Fatalf("expected KillRemoteServer to run tools.ssh, got %q", strings.TrimSpace(string(got)))
+	}
+
+	// 2. extraPaths beats $PATH when tools.ssh is unset.
+	cfgExtra := config.Default()
+	cfgExtra.SSH.UseControlMaster = config.BoolPtr(false)
+	cfgExtra.ExtraPaths = []string{extraDir}
+	rExtra := newSSHRunner(ConnectOptions{
+		Target:       sshcfg.Target{Host: "demo"},
+		Config:       cfgExtra,
+		ToolResolver: toolpath.NewResolver(cfgExtra.ToolResolverConfig("", true)),
+	}, nil)
+	if rExtra.binary() != extraSSH {
+		t.Fatalf("expected extraPaths ssh %q, got %q", extraSSH, rExtra.binary())
+	}
+
+	// 3. Explicit ssh.binary continues to work when tools.ssh is unset.
+	cfgExplicit := config.Default()
+	cfgExplicit.SSH.UseControlMaster = config.BoolPtr(false)
+	cfgExplicit.SSH.Binary = explicitSSH
+	rExplicit := newSSHRunner(ConnectOptions{
+		Target:       sshcfg.Target{Host: "demo"},
+		Config:       cfgExplicit,
+		ToolResolver: toolpath.NewResolver(cfgExplicit.ToolResolverConfig("", true)),
+	}, nil)
+	if rExplicit.binary() != explicitSSH {
+		t.Fatalf("expected explicit ssh.binary %q, got %q", explicitSSH, rExplicit.binary())
+	}
+
+	// 4. Broken tools.ssh override fails cleanly with NotFoundError instead of falling back to $PATH.
+	cfgMissing := config.Default()
+	cfgMissing.Tools = map[string]string{"ssh": filepath.Join(tmp, "does-not-exist-ssh")}
+	rMissing := newSSHRunner(ConnectOptions{
+		Target:       sshcfg.Target{Host: "demo"},
+		Config:       cfgMissing,
+		ToolResolver: toolpath.NewResolver(cfgMissing.ToolResolverConfig("", true)),
+	}, nil)
+	if _, _, err := rMissing.execSSH(context.Background(), []string{"-V"}, "", nil, nil); !errors.Is(err, toolpath.ErrNotFound) {
+		t.Fatalf("expected toolpath.ErrNotFound for missing tools.ssh, got %v", err)
+	}
+}
+
+// TestAttachBridgeHelper bridges stdin/stdout to a local server Unix socket
+// when SUNBOOK_TEST_ATTACH_SOCK is set (exercising real openAttachTunnel + Reconnect
+// without building a full sunbook binary).
+func TestAttachBridgeHelper(t *testing.T) {
+	sock := os.Getenv("SUNBOOK_TEST_ATTACH_SOCK")
+	if sock == "" {
+		return
+	}
+	if err := server.Attach(sock); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestReconnectReResolvesSSHBinaryWhenOldPathRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix executable stub test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("", "sb-reconn-ssh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.7",
+		BuildID:      "0.5.7-reconn-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	sshDir1 := filepath.Join(tmp, "ssh-v1")
+	sshDir2 := filepath.Join(tmp, "ssh-v2")
+	sshDir3 := filepath.Join(tmp, "ssh-v3")
+	for _, d := range []string{sshDir1, sshDir2, sshDir3} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(tmp, "ssh-used.log")
+	writeAttachSSH := func(dir, label string) string {
+		t.Helper()
+		p := filepath.Join(dir, "ssh")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' " + shellQuote(label) + " >> " + shellQuote(marker) + "\n" +
+			"export SUNBOOK_TEST_ATTACH_SOCK=" + shellQuote(sockPath) + "\n" +
+			"exec " + shellQuote(exe) + " -test.run=^TestAttachBridgeHelper$\n"
+		if err := os.WriteFile(p, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ssh1 := writeAttachSSH(sshDir1, "ssh-v1")
+	ssh2 := writeAttachSSH(sshDir2, "ssh-v2")
+	ssh3 := writeAttachSSH(sshDir3, "ssh-v3")
+
+	// 1. Initial connection resolves ssh-v1 from PATH.
+	t.Setenv("PATH", sshDir1)
+	cfg := config.Default()
+	cfg.SSH.UseControlMaster = config.BoolPtr(false)
+	resolver := toolpath.NewResolver(cfg.ToolResolverConfig("", true))
+	opts := ConnectOptions{
+		Target:        sshcfg.Target{Host: "mockbox"},
+		Config:        cfg,
+		ToolResolver:  resolver,
+		ServerBuildID: "0.5.7-reconn-test",
+	}
+	logs := NewLogBuffer(100, nil)
+	runner := newSSHRunner(opts, logs)
+	if runner.binary() != ssh1 {
+		t.Fatalf("expected initial ssh binary %q, got %q", ssh1, runner.binary())
+	}
+	boot := bootstrapResult{
+		Status: "READY",
+		Bin:    "/remote/sunbook",
+		Socket: sockPath,
+		Token:  srv.Token(),
+		PID:    os.Getpid(),
+	}
+	tunCtx, tunCancel := context.WithCancel(context.Background())
+	tun, err := runner.openAttachTunnel(tunCtx, boot.Bin, boot.Socket, nil)
+	if err != nil {
+		tunCancel()
+		t.Fatalf("initial openAttachTunnel failed: %v", err)
+	}
+	rb, err := newRemoteBackend(ctx, tun, tunCancel, boot, runner, logs)
+	if err != nil {
+		_ = tun.Close()
+		tunCancel()
+		t.Fatalf("newRemoteBackend failed: %v", err)
+	}
+	defer rb.Close()
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("initial Stat RPC failed: %v", err)
+	}
+
+	// 2. Remove ssh-v1 and point PATH to ssh-v2, then call Reconnect on the same RemoteBackend.
+	if err := os.Remove(ssh1); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", sshDir2)
+	if err := rb.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect after removing old ssh binary failed: %v\nlogs:\n%s", err, rb.Logs())
+	}
+	if runner.binary() != ssh2 {
+		t.Fatalf("expected runner to re-resolve to %q, got %q", ssh2, runner.binary())
+	}
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("Stat RPC after reconnect to ssh-v2 failed: %v", err)
+	}
+
+	// 3. Remove ssh-v2 and deliver ssh-v3 via daemon client ToolEnv on the shared resolver.
+	if err := os.Remove(ssh2); err != nil {
+		t.Fatal(err)
+	}
+	resolver.SetClientEnv(map[string]string{"PATH": sshDir3})
+	if err := rb.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect after daemon ToolEnv PATH update failed: %v\nlogs:\n%s", err, rb.Logs())
+	}
+	if runner.binary() != ssh3 {
+		t.Fatalf("expected runner to re-resolve to %q via client ToolEnv, got %q", ssh3, runner.binary())
+	}
+	if _, err := rb.Stat(ctx, tmp); err != nil {
+		t.Fatalf("Stat RPC after reconnect to ssh-v3 failed: %v", err)
+	}
+
+	rawLog, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	if len(lines) != 3 || lines[0] != "ssh-v1" || lines[1] != "ssh-v2" || lines[2] != "ssh-v3" {
+		t.Fatalf("expected ssh invocations [ssh-v1 ssh-v2 ssh-v3], got %v", lines)
 	}
 }

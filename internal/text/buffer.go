@@ -477,11 +477,25 @@ func (b *Buffer) Apply(edits []Edit, before, after []Selection) bool {
 	return b.ApplyWith(edits, before, after, ApplyOptions{})
 }
 
+// ApplyMergeIntoPrevious validates and applies non-overlapping edits, merging
+// them into the immediately preceding undo transaction when the edits are
+// disjoint from that transaction (so a single Undo/Redo reverts/reapplies both
+// batches atomically). If merging is not possible, it falls back to recording a
+// standalone undo transaction. Version always increments and LastEdits/LastRemoved
+// describe only this edit batch.
+func (b *Buffer) ApplyMergeIntoPrevious(edits []Edit, before, after []Selection) bool {
+	return b.applyInternal(edits, before, after, ApplyOptions{}, true)
+}
+
 // ApplyWith validates non-overlapping edits against the original document and
 // commits them, optionally coalescing contiguous typing or deletion edits into
 // the active undo transaction according to opts. Regardless of coalescing,
 // Version always increments and LastEdits/LastRemoved describe only this edit.
 func (b *Buffer) ApplyWith(edits []Edit, before, after []Selection, opts ApplyOptions) bool {
+	return b.applyInternal(edits, before, after, opts, false)
+}
+
+func (b *Buffer) applyInternal(edits []Edit, before, after []Selection, opts ApplyOptions, mergeDisjoint bool) bool {
 	if len(edits) == 0 {
 		return false
 	}
@@ -508,6 +522,15 @@ func (b *Buffer) ApplyWith(edits []Edit, before, after []Selection, opts ApplyOp
 	b.LastRemoved = removedTexts(curBackward)
 	if b.marks != nil && b.marks.HasMarks() {
 		b.marks.ApplyEdits(edits)
+	}
+
+	if mergeDisjoint && b.index > 0 && b.index == len(b.history) {
+		if merged, ok := tryMergeDisjointTransaction(b.history[b.index-1], edits, curBackward, after); ok {
+			b.history[b.index-1] = merged
+			b.historyGeneration++
+			b.undoGroupBroken = true
+			return true
+		}
 	}
 
 	coalesce := opts.Coalesce
@@ -867,6 +890,82 @@ func tryCoalesceTransaction(prev transaction, kind EditCoalesce, edits, curBackw
 		}, true
 	}
 	return transaction{}, false
+}
+
+func tryMergeDisjointTransaction(prev transaction, edits, curBackward []Edit, after []Selection) (transaction, bool) {
+	if len(prev.Forward) == 0 || len(prev.Backward) == 0 || len(edits) == 0 || len(edits) != len(curBackward) {
+		return transaction{}, false
+	}
+
+	// Map new edits from post-prev (S1) coordinates back into pre-prev (S0) coordinates.
+	mergedForward := make([]Edit, 0, len(prev.Forward)+len(edits))
+	mergedForward = append(mergedForward, prev.Forward...)
+	for _, e2 := range edits {
+		shift := 0
+		for _, b1 := range prev.Backward {
+			invDelta := len(b1.Text) - (b1.End - b1.Start)
+			switch {
+			case e2.End < b1.Start:
+			case e2.Start > b1.End:
+				shift += invDelta
+			case e2.End == b1.Start && !(e2.Start == e2.End && b1.Start == b1.End):
+			case e2.Start == b1.End && !(e2.Start == e2.End && b1.Start == b1.End):
+				shift += invDelta
+			default:
+				return transaction{}, false
+			}
+		}
+		mapped := Edit{Start: e2.Start + shift, End: e2.End + shift, Text: e2.Text}
+		if mapped.Start < 0 || mapped.End < mapped.Start {
+			return transaction{}, false
+		}
+		mergedForward = append(mergedForward, mapped)
+	}
+	sort.SliceStable(mergedForward, func(i, j int) bool { return mergedForward[i].Start < mergedForward[j].Start })
+	for i := 1; i < len(mergedForward); i++ {
+		if mergedForward[i-1].End > mergedForward[i].Start || mergedForward[i-1].Start == mergedForward[i].Start {
+			return transaction{}, false
+		}
+	}
+
+	// Map prev's backward edits from S1 coordinates forward into post-edits (S2) coordinates.
+	mergedBackward := make([]Edit, 0, len(prev.Backward)+len(curBackward))
+	mergedBackward = append(mergedBackward, curBackward...)
+	for _, b1 := range prev.Backward {
+		shift := 0
+		for _, e2 := range edits {
+			fwdDelta := len(e2.Text) - (e2.End - e2.Start)
+			switch {
+			case b1.End < e2.Start:
+			case b1.Start > e2.End:
+				shift += fwdDelta
+			case b1.End == e2.Start && !(b1.Start == b1.End && e2.Start == e2.End):
+			case b1.Start == e2.End && !(b1.Start == b1.End && e2.Start == e2.End):
+				shift += fwdDelta
+			default:
+				return transaction{}, false
+			}
+		}
+		mapped := Edit{Start: b1.Start + shift, End: b1.End + shift, Text: b1.Text}
+		if mapped.Start < 0 || mapped.End < mapped.Start {
+			return transaction{}, false
+		}
+		mergedBackward = append(mergedBackward, mapped)
+	}
+	sort.SliceStable(mergedBackward, func(i, j int) bool { return mergedBackward[i].Start < mergedBackward[j].Start })
+	for i := 1; i < len(mergedBackward); i++ {
+		if mergedBackward[i-1].End > mergedBackward[i].Start || mergedBackward[i-1].Start == mergedBackward[i].Start {
+			return transaction{}, false
+		}
+	}
+
+	return transaction{
+		Before:   append([]Selection(nil), prev.Before...),
+		After:    append([]Selection(nil), after...),
+		Forward:  mergedForward,
+		Backward: mergedBackward,
+		coalesce: CoalesceNone,
+	}, true
 }
 
 // A transaction's inverse edits hold exactly the text its edits removed.

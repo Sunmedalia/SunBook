@@ -154,6 +154,7 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	ToolEnv       map[string]string
 	Multiplexer   string
 }
 
@@ -274,6 +275,9 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
 	a.themeColorCache = nil
@@ -321,6 +325,11 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
+	if len(ev.ToolEnv) > 0 {
+		if a.localToolResolver().SetClientEnv(ev.ToolEnv) && !a.isRemote() {
+			a.retryMissingLanguageServers()
+		}
+	}
 	a.checkFiles()
 	a.refreshGit()
 	a.refreshTerminalTheme()
@@ -368,6 +377,9 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
+	a.copySheet = nil
+	a.copySheetAutoSeq++
+	a.copySheetNeedSync = false
 	if a.modal != nil && a.modal.ExitPrompt {
 		a.modal = nil
 	}

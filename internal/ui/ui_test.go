@@ -2,7 +2,10 @@ package ui
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,46 @@ import (
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
+
+func testShell() string {
+	if runtime.GOOS == "windows" {
+		return "cmd.exe"
+	}
+	return "/bin/sh"
+}
+
+func waitWindowsShellReady(t testing.TB, a *App, tab *terminalTab) {
+	t.Helper()
+	if runtime.GOOS != "windows" || tab == nil || tab.session == nil {
+		return
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for !strings.Contains(tab.session.VT.String(), ">") {
+		if time.Now().After(deadline) {
+			return
+		}
+		select {
+		case f := <-a.updates:
+			f()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	for len(a.updates) > 0 {
+		(<-a.updates)()
+	}
+}
+
+func requirePython3(t testing.TB) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix python3 example plugin test")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	return py
+}
 
 func testApp(t testing.TB) (*App, vt.MockTerm) {
 	t.Helper()
@@ -29,7 +72,8 @@ func testApp(t testing.TB) (*App, vt.MockTerm) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	// Keep unit tests independent of the host terminal environment.
+	// Keep unit tests independent of the host terminal and toolchain environment.
+	a.setToolProbeDisabled(true)
 	a.iconCaps = terminal.IconCapabilities{
 		Terminal:      "Ghostty",
 		Reason:        "Ghostty built-in Nerd Font symbols",
@@ -176,7 +220,7 @@ func TestEditingOperationsAndCompletion(t *testing.T) {
 }
 func TestPanelHeaderMouseAndPreview(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.panelVisible = true
 	a.panel = "Problems"
 	a.draw()

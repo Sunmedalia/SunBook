@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"sunbook/internal/editor"
-	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
 )
@@ -363,7 +362,7 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 			a.invalidatePickerPreview(doc.Path)
 			if c := a.opened[doc]; c != nil {
 				c.Notify("textDocument/didSave", map[string]any{
-					"textDocument": map[string]string{"uri": lsp.URI(doc.Path)},
+					"textDocument": map[string]string{"uri": a.lspURI(doc.Path)},
 					"text":         doc.Buffer.String(),
 				})
 			}

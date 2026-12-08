@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -18,6 +17,7 @@ import (
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -179,7 +179,7 @@ func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
 	if key == "python" {
 		commentPrefix = "#"
 	}
-	srv := a.cfg.Servers[key]
+	srv := a.cfg.EffectiveServerForHost(a.workspace().Target().HostKey(), key)
 	return resolvedLanguage{
 		ServerKey:     key,
 		LanguageID:    lang,
@@ -207,6 +207,9 @@ func (a *App) ensureLSPStateMaps() {
 	}
 	if a.serverErrors == nil {
 		a.serverErrors = map[string]string{}
+	}
+	if a.serverMissing == nil {
+		a.serverMissing = map[string]bool{}
 	}
 	if a.opened == nil {
 		a.opened = map[*editor.Document]*lsp.Client{}
@@ -246,6 +249,7 @@ func (a *App) stopLanguageServer(key string) {
 	a.languageKeySeq[key]++
 	delete(a.starting, key)
 	delete(a.serverErrors, key)
+	delete(a.serverMissing, key)
 	delete(a.clientConfigs, key)
 	delete(a.clientStderrs, key)
 	a.clearLSPProgressForServer(key)
@@ -264,8 +268,12 @@ func (a *App) stopLanguageServer(key string) {
 		for doc, openedClient := range a.opened {
 			if openedClient == c {
 				delete(a.opened, doc)
-				delete(a.diagnostics, lsp.URI(doc.Path))
+				delete(a.diagnostics, a.lspURI(doc.Path))
 				a.onDocHighlightDocumentClosed(doc)
+				a.cancelCompletionAcceptForDoc(doc)
+				if a.completionReq != nil && a.completionReq.Doc == doc {
+					a.cancelCompletion()
+				}
 				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 					a.dismissCompletion()
 				}
@@ -390,7 +398,7 @@ func (a *App) syncPluginLanguageServers() {
 		if !ok || a.clients[rl.ServerKey] != openedClient {
 			openedClient.CloseDocument(d.Path)
 			delete(a.opened, d)
-			delete(a.diagnostics, lsp.URI(d.Path))
+			delete(a.diagnostics, a.lspURI(d.Path))
 			a.diagnosticCache = nil
 		}
 	}
@@ -477,6 +485,12 @@ func (a *App) languageServerStateText(key string) (state string, detail string, 
 		return "read-only", "workspace is read-only; trust folder to enable LSP", false
 	}
 	if c := a.clients[key]; c != nil {
+		if rp := c.ResolvedPath(); rp != "" {
+			if tag := c.ResolvedTag(); tag != "" {
+				return "running", rp + " " + tag, false
+			}
+			return "running", rp, false
+		}
 		return "running", "connected", false
 	}
 	if a.starting[key] {
@@ -549,6 +563,7 @@ func (a *App) pluginLanguageServerLogSection(s plugin.Status) string {
 
 type remoteLookPathResult struct {
 	Path        string
+	Tag         string
 	Err         error
 	Pending     bool
 	Unsupported bool
@@ -606,7 +621,11 @@ func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool,
 				case res.Unsupported:
 					b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
 				case res.Err == nil:
-					fmt.Fprintf(&b, "  Binary:  OK (%s)\n", res.Path)
+					if res.Tag != "" {
+						fmt.Fprintf(&b, "  Binary:  OK (%s %s)\n", res.Path, res.Tag)
+					} else {
+						fmt.Fprintf(&b, "  Binary:  OK (%s)\n", res.Path)
+					}
 				default:
 					fmt.Fprintf(&b, "  Binary:  MISSING (%v)\n", res.Err)
 				}
@@ -614,8 +633,17 @@ func (a *App) formatPluginLanguageServerCheck(entry plugin.Entry, isRemote bool,
 				b.WriteString("  Binary:  Resolved on remote host PATH when opened\n")
 			}
 		} else {
-			if found, lookErr := exec.LookPath(resolved.Command); lookErr == nil {
-				fmt.Fprintf(&b, "  Binary:  OK (%s)\n", found)
+			execOpts := a.currentToolExecOptions()
+			if res, lookErr := a.workspace().ResolveTool(a.ctx, toolpath.ResolveRequest{
+				Primary:           toolpath.Candidate{Command: resolved.Command},
+				WorkspaceRoot:     a.root,
+				Trusted:           execOpts.Trusted,
+				AllowProjectLocal: true,
+				PythonPath:        execOpts.PythonPath,
+				ExtraPaths:        execOpts.ExtraPaths,
+				ToolOverrides:     execOpts.ToolOverrides,
+			}); lookErr == nil {
+				fmt.Fprintf(&b, "  Binary:  OK (%s %s)\n", res.Path, res.Tag())
 			} else {
 				fmt.Fprintf(&b, "  Binary:  MISSING (%v)\n", lookErr)
 			}
@@ -704,16 +732,33 @@ func (a *App) checkPluginLanguageServersWithScope(entry plugin.Entry, editGlobal
 		return
 	}
 	wsGen := a.workspaceGen
+	execOpts := a.currentToolExecOptions()
+	root := a.root
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel()
 		results := make(map[string]remoteLookPathResult, len(toProbe))
 		for _, pt := range toProbe {
-			found, err := ws.LookPath(ctx, pt.command)
+			res, err := ws.ResolveTool(ctx, toolpath.ResolveRequest{
+				Primary:           toolpath.Candidate{Command: pt.command},
+				WorkspaceRoot:     root,
+				Trusted:           execOpts.Trusted,
+				AllowProjectLocal: true,
+				PythonPath:        execOpts.PythonPath,
+				ExtraPaths:        execOpts.ExtraPaths,
+				ToolOverrides:     execOpts.ToolOverrides,
+			})
 			if errors.Is(err, workspace.ErrUnsupported) {
-				results[pt.serverID] = remoteLookPathResult{Unsupported: true}
+				found, lookErr := ws.LookPath(ctx, pt.command)
+				if errors.Is(lookErr, workspace.ErrUnsupported) {
+					results[pt.serverID] = remoteLookPathResult{Unsupported: true}
+				} else {
+					results[pt.serverID] = remoteLookPathResult{Path: found, Err: lookErr}
+				}
+			} else if err != nil {
+				results[pt.serverID] = remoteLookPathResult{Err: err}
 			} else {
-				results[pt.serverID] = remoteLookPathResult{Path: found, Err: err}
+				results[pt.serverID] = remoteLookPathResult{Path: res.Path, Tag: res.Tag()}
 			}
 		}
 		a.post(func() {

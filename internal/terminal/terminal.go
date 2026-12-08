@@ -9,16 +9,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
-	"github.com/creack/pty"
 )
 
 const (
@@ -50,6 +49,13 @@ type StartOptions struct {
 	ScrollbackLines int
 	DefaultFG       color.Color
 	DefaultBG       color.Color
+	// TargetOS identifies the operating system hosting the PTY (e.g. "linux",
+	// "darwin", "windows") so OSC 7 working directory paths are parsed using
+	// the remote host's path rules. Empty defaults to runtime.GOOS.
+	TargetOS string
+	// TargetHost optionally names the remote SSH host hosting the PTY so OSC 7
+	// URIs carrying that hostname are accepted.
+	TargetHost string
 	// OnDataReady is invoked at most once per coalesced output batch when bytes
 	// are buffered and waiting for DrainOutput. Mutually exclusive with OnOutput.
 	OnDataReady func()
@@ -113,6 +119,7 @@ type Session struct {
 	VT               *vt.Emulator
 	file             *os.File
 	cmd              *exec.Cmd
+	local            *localPTY
 	backend          Backend
 	done             chan struct{}
 	inputDone        chan struct{}
@@ -146,6 +153,8 @@ type Session struct {
 	FocusReporting   bool
 	Title            string
 	CWD              string
+	targetOS         string
+	targetHost       string
 	mouseModes       map[ansi.Mode]bool
 	kittyStacks      [2]kittyStack
 	modifyOtherKeys  int
@@ -181,37 +190,37 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 	}
 	shell := opts.Shell
 	if shell == "" {
-		shell = "/bin/sh"
+		shell = DefaultShell()
 	}
 	scrollback := opts.ScrollbackLines
 	if scrollback <= 0 {
 		scrollback = defaultScrollbackSize
 	}
 
-	cmd := exec.Command(shell, opts.Args...)
-	cmd.Dir = opts.Dir
+	var env []string
 	hasPiOSC52 := false
 	for _, v := range os.Environ() {
-		if strings.HasPrefix(v, "TERM=") || strings.HasPrefix(v, "COLORTERM=") || strings.HasPrefix(v, "TERM_PROGRAM=") {
+		key, _, _ := strings.Cut(v, "=")
+		if strings.EqualFold(key, "TERM") || strings.EqualFold(key, "COLORTERM") || strings.EqualFold(key, "TERM_PROGRAM") {
 			continue
 		}
-		if strings.HasPrefix(v, "PI_CLIPBOARD_OSC52=") {
+		if strings.EqualFold(key, "PI_CLIPBOARD_OSC52") {
 			hasPiOSC52 = true
 		}
-		cmd.Env = append(cmd.Env, v)
+		env = append(env, v)
 	}
-	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
+	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
 	if !hasPiOSC52 {
 		// SunBook intercepts child OSC 52 writes and syncs them to the active
 		// local/host clipboard (including daemon and web-terminal sessions).
-		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
+		env = append(env, "PI_CLIPBOARD_OSC52=1")
 	}
 
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	rw, f, cmd, local, err := startLocalPTY(shell, opts.Args, opts.Dir, env, w, h)
 	if err != nil {
 		return nil, err
 	}
-	return startSession(f, cmd, nil, opts), nil
+	return startSession(rw, f, cmd, local, nil, opts), nil
 }
 
 // StartBackend attaches a Session to a custom PTY Backend (such as a remote
@@ -234,10 +243,10 @@ func StartBackendWithOptions(b Backend, opts StartOptions) (*Session, error) {
 	if b == nil {
 		return nil, errors.New("terminal backend is nil")
 	}
-	return startSession(nil, nil, b, opts), nil
+	return startSession(b, nil, nil, nil, b, opts), nil
 }
 
-func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions) *Session {
+func startSession(rw io.ReadWriter, f *os.File, cmd *exec.Cmd, local *localPTY, backend Backend, opts StartOptions) *Session {
 	w := max(1, opts.Width)
 	h := max(1, opts.Height)
 	if w > 65535 {
@@ -251,10 +260,16 @@ func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions)
 		scrollback = defaultScrollbackSize
 	}
 
+	targetOS := opts.TargetOS
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+
 	s := &Session{
 		VT:          vt.NewEmulator(w, h),
 		file:        f,
 		cmd:         cmd,
+		local:       local,
 		backend:     backend,
 		done:        make(chan struct{}),
 		inputDone:   make(chan struct{}),
@@ -266,6 +281,8 @@ func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions)
 		Height:      h,
 		AltScroll:   true,
 		CWD:         opts.Dir,
+		targetOS:    targetOS,
+		targetHost:  opts.TargetHost,
 		mouseModes:  map[ansi.Mode]bool{},
 		onBell:      opts.OnBell,
 		onClipboard: opts.OnClipboard,
@@ -277,10 +294,6 @@ func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions)
 	}
 	s.registerHandlers()
 
-	var rw io.ReadWriter = f
-	if backend != nil {
-		rw = backend
-	}
 	writer := lockedWriter{mu: &s.writeMu, w: rw}
 	// Replies, mouse reports, and VT responses are emitted by the VT through Read.
 	go func() { defer close(s.inputDone); _, _ = io.Copy(writer, s.VT) }()
@@ -304,49 +317,21 @@ func startSession(f *os.File, cmd *exec.Cmd, backend Backend, opts StartOptions)
 		}
 	}()
 	go func() {
+		var code int
 		var waitErr error
 		if backend != nil {
 			<-readDone
 			waitErr = backend.Wait()
-		} else if cmd != nil {
-			waitErr = cmd.Wait()
-			// Snapshot any surviving processes still belonging to this POSIX session
-			// right as cmd.Wait() reaps the shell (before closing s.done) so a later
-			// Kill/Restart on an already-exited tab can confirm original session
-			// ownership without risking PID reuse.
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				shellPID := cmd.Process.Pid
-				if survivors := listSessionMembers(shellPID); len(survivors) > 0 {
-					s.exitSurvivors = make(map[int]int64, len(survivors))
-					for _, m := range survivors {
-						if m.pid == shellPID {
-							continue
-						}
-						s.exitSurvivors[m.pid] = m.startTime
-						if s.exitTTYDev <= 0 && m.ttyDev > 0 {
-							s.exitTTYDev = m.ttyDev
-						}
-					}
+			if waitErr != nil {
+				var exitErr *exec.ExitError
+				if errors.As(waitErr, &exitErr) {
+					code = exitErr.ExitCode()
+				} else {
+					code = -1
 				}
 			}
-			// Allow trailing PTY output to drain on normal shell exit without letting
-			// an orphaned process holding the slave tty block exit notification forever.
-			select {
-			case <-readDone:
-			case <-s.sendStop:
-			case <-time.After(100 * time.Millisecond):
-			}
 		} else {
-			<-readDone
-		}
-		code := 0
-		if waitErr != nil {
-			var exitErr *exec.ExitError
-			if errors.As(waitErr, &exitErr) {
-				code = exitErr.ExitCode()
-			} else {
-				code = -1
-			}
+			code, waitErr = s.waitLocalPTY(readDone)
 		}
 		close(s.done)
 		if opts.OnExited != nil {
@@ -381,7 +366,7 @@ func (s *Session) registerHandlers() {
 		AltScreen:   func(enabled bool) { s.AltScreen = enabled },
 		Title:       func(title string) { s.Title = sanitizeTitle(title) },
 		WorkingDirectory: func(raw string) {
-			if p := ParseOSC7Path(raw); p != "" {
+			if p := s.ParseFileURI(raw); p != "" {
 				s.CWD = p
 			}
 		},
@@ -470,6 +455,15 @@ func (s *Session) registerHandlers() {
 		s.onClipboard(decoded)
 		return true
 	})
+}
+
+// ParseFileURI parses an OSC 7 working directory payload or OSC 8 file: URI
+// using this session's target OS and remote host rules.
+func (s *Session) ParseFileURI(raw string) string {
+	if s == nil {
+		return ParseOSC7Path(raw)
+	}
+	return parseOSC7PathForTarget(raw, s.targetOS, s.targetHost)
 }
 
 func (s *Session) enqueueOutput(data []byte, onReady func()) {
@@ -858,7 +852,6 @@ func (s *Session) Resize(w, h int) error {
 	s.VT.Resize(w, h)
 	s.fdMu.RLock()
 	closed := s.fdClosed
-	file := s.file
 	backend := s.backend
 	s.fdMu.RUnlock()
 	if closed {
@@ -867,13 +860,10 @@ func (s *Session) Resize(w, h int) error {
 	if backend != nil {
 		return backend.Resize(w, h)
 	}
-	if file == nil {
-		return nil
-	}
-	return pty.Setsize(file, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	return s.resizeLocalPTY(w, h)
 }
 
-func (s *Session) detachIO() {
+func (s *Session) beginDetachIO() {
 	s.once.Do(func() {
 		close(s.sendStop)
 		s.outMu.Lock()
@@ -889,57 +879,16 @@ func (s *Session) detachIO() {
 			s.fdMu.Unlock()
 			_ = s.backend.Close()
 		} else {
-			var shellPID, fgPGID int
-			if s.cmd != nil && s.cmd.Process != nil {
-				shellPID = s.cmd.Process.Pid
-			}
-
-			s.fdMu.Lock()
-			if !s.fdClosed && s.file != nil {
-				fgPGID = foregroundPGID(s.file.Fd())
-			}
-			s.closeFGPGID = fgPGID
-			s.fdMu.Unlock()
-
-			s.closeStart = time.Now()
-			select {
-			case <-s.done:
-				// Shell already exited before Kill/Restart. While our PTY master fd is
-				// still open, check whether any survivors recorded at shell exit still
-				// belong to this original POSIX session and start graceful SIGHUP.
-				if shellPID > 0 && len(s.exitSurvivors) > 0 {
-					if confirmed := filterConfirmedSessionMembers(shellPID, listSessionMembers(shellPID), s.exitSurvivors, s.exitTTYDev); len(confirmed) > 0 {
-						s.closeReapSession = true
-						signalMembers(confirmed, syscall.SIGHUP)
-					}
-				}
-			default:
-				s.closeAlive = true
-				s.closeReapSession = true
-				if shellPID > 0 {
-					_ = syscall.Kill(-shellPID, syscall.SIGHUP)
-				}
-				if fgPGID > 0 && fgPGID != shellPID {
-					_ = syscall.Kill(-fgPGID, syscall.SIGHUP)
-				}
-			}
-
-			s.fdMu.Lock()
-			s.fdClosed = true
-			if s.file != nil {
-				_ = s.file.Close()
-			}
-			s.fdMu.Unlock()
+			s.detachLocalPTY()
 		}
 
-		// Close the pipe before the emulator: vt.Read checks its closed flag
-		// without synchronization, so no reader may remain during vt.Close.
+		// Close the VT input pipe so inputLoop's vt.Read unblocks promptly;
+		// waiting on inputDone/sendDone and closing s.VT happens in reapProcess
+		// after process teardown begins so CloseAsync never blocks the UI thread
+		// on a pending PTY Write.
 		if pipe, ok := s.VT.InputPipe().(io.Closer); ok {
 			_ = pipe.Close()
 		}
-		<-s.inputDone
-		<-s.sendDone
-		_ = s.VT.Close()
 	})
 }
 
@@ -1012,27 +961,6 @@ func orderSessionMembersParentsFirst(members []sessionMember) []sessionMember {
 	return ordered
 }
 
-// signalMembers delivers sig to the given session members (signaling process
-// groups first in parent-before-child order so a parent shell cannot react to
-// a child dying before being signaled itself).
-func signalMembers(members []sessionMember, sig syscall.Signal) bool {
-	ordered := orderSessionMembersParentsFirst(members)
-	if len(ordered) == 0 {
-		return false
-	}
-	seenPGRP := make(map[int]bool, len(ordered))
-	for _, m := range ordered {
-		if m.pgrp > 0 && !seenPGRP[m.pgrp] {
-			seenPGRP[m.pgrp] = true
-			_ = syscall.Kill(-m.pgrp, sig)
-		}
-	}
-	for _, m := range ordered {
-		_ = syscall.Kill(m.pid, sig)
-	}
-	return true
-}
-
 func activeSessionMembers(sid int, shellExited bool) []sessionMember {
 	members := listSessionMembers(sid)
 	if len(members) == 0 {
@@ -1056,124 +984,35 @@ func (s *Session) reapProcess() {
 			case <-s.done:
 			case <-time.After(time.Second):
 			}
-			return
+		} else {
+			s.reapLocalPTY()
 		}
-		shellPID := 0
-		if s.cmd != nil && s.cmd.Process != nil {
-			shellPID = s.cmd.Process.Pid
-		}
-		if shellPID <= 0 || !s.closeReapSession {
-			select {
-			case <-s.done:
-			case <-time.After(time.Second):
-			}
-			return
-		}
-
-		graceDeadline := s.closeStart.Add(500 * time.Millisecond)
-		shellExited := !s.closeAlive
-		if !shellExited {
-			select {
-			case <-s.done:
-				shellExited = true
-			default:
-			}
-			// Deliver SIGHUP to any remaining background process groups in this
-			// session as well (detachIO already signaled -shellPID and -fgPGID).
-			signalMembers(activeSessionMembers(shellPID, shellExited), syscall.SIGHUP)
-		}
-
-		// Wait up to the SIGHUP grace period for both the shell (s.done) and all
-		// session descendants to exit cleanly. Shell exit notification alone does
-		// not finish cleanup if background processes remain in the session.
-		for {
-			if !shellExited {
-				remaining := time.Until(graceDeadline)
-				if remaining <= 0 {
-					break
-				}
-				timer := time.NewTimer(remaining)
-				select {
-				case <-s.done:
-					timer.Stop()
-					shellExited = true
-				case <-timer.C:
-				}
-				if !shellExited {
-					break
-				}
-			}
-			if len(activeSessionMembers(shellPID, true)) == 0 {
-				return
-			}
-			remaining := time.Until(graceDeadline)
-			if remaining <= 0 {
-				break
-			}
-			time.Sleep(min(25*time.Millisecond, remaining))
-		}
-
-		// Grace period expired with either the shell or session descendants still
-		// alive: escalate to SIGKILL and wait until the entire session is gone.
-		killDeadline := time.Now().Add(time.Second)
-		for {
-			if !shellExited {
-				select {
-				case <-s.done:
-					shellExited = true
-				default:
-				}
-			}
-			if !shellExited {
-				_ = syscall.Kill(-shellPID, syscall.SIGKILL)
-				if s.closeFGPGID > 0 && s.closeFGPGID != shellPID {
-					_ = syscall.Kill(-s.closeFGPGID, syscall.SIGKILL)
-				}
-			}
-			alive := signalMembers(activeSessionMembers(shellPID, shellExited), syscall.SIGKILL)
-			if shellExited && !alive {
-				return
-			}
-			remaining := time.Until(killDeadline)
-			if remaining <= 0 {
-				return
-			}
-			step := min(20*time.Millisecond, remaining)
-			if !shellExited {
-				timer := time.NewTimer(step)
-				select {
-				case <-s.done:
-					timer.Stop()
-					shellExited = true
-				case <-timer.C:
-				}
-			} else {
-				time.Sleep(step)
-			}
-		}
+		<-s.inputDone
+		<-s.sendDone
+		_ = s.VT.Close()
 	})
 }
 
 // Close detaches I/O, closes the VT emulator, and synchronously waits for the
-// shell process group to exit (escalating to SIGKILL after 500ms).
+// shell process group to exit (escalating to SIGKILL/Job termination after 500ms).
 func (s *Session) Close() {
 	if s == nil {
 		return
 	}
-	s.detachIO()
+	s.beginDetachIO()
 	s.reapProcess()
 }
 
-// CloseAsync immediately detaches I/O and closes the VT emulator so the UI
-// stays responsive, then finishes SIGHUP/SIGKILL process reaping in the background.
-// The returned channel closes once reaping finishes.
+// CloseAsync immediately initiates non-blocking I/O teardown so the UI stays
+// responsive, then finishes process reaping, I/O goroutine drain, and VT close
+// in the background. The returned channel closes once teardown finishes.
 func (s *Session) CloseAsync() <-chan struct{} {
 	if s == nil {
 		ch := make(chan struct{})
 		close(ch)
 		return ch
 	}
-	s.detachIO()
+	s.beginDetachIO()
 	go s.reapProcess()
 	return s.reapDone
 }

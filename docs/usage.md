@@ -4,7 +4,7 @@
 
 A Go terminal editor with VS Code style interaction, mouse selection, split views,
 multiple cursors, language servers, Git, and an integrated shell. English UI;
-macOS and Linux. 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
+macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
 
 ```sh
 go build -o sunbook ./cmd/sunbook
@@ -263,9 +263,28 @@ so OSC 52 reaches the outer terminal. When connecting over SSH from a local
 `set -g default-terminal "tmux-256color"` and ensure `tmux-256color` terminfo is
 installed on the remote host; with `TERM=screen-256color` and no `TMUX`/`STY`
 environment variables, SunBook only emits raw OSC 52 rather than `tmux` DCS
-passthrough. Some browser/web terminals ignore OSC 52 (or block clipboard writes
-over plain HTTP), so the text never leaves SunBook. For those, turn off
-**Settings → Mouse Capture** (or press Alt+Shift+M, or run **Preferences: Toggle
+passthrough. Some browser/web terminals (such as Alibaba Cloud Workbench) ignore OSC 52 (or
+block clipboard writes over plain HTTP), so text copied inside SunBook cannot
+directly reach the browser clipboard. SunBook provides **Native Copy Sheet** to
+bridge this without picking up sidebars, line numbers, or split dividers:
+press **Alt+C** anywhere (**View: Open Native Copy Sheet**), or press **`n`**
+(or click the status bar `SHEET` badge) while in Content Copy Mode (`Alt+M`).
+SunBook temporarily hides all workbench chrome, disables mouse reporting without
+changing your saved `"mouseCapture"` setting, and renders only the selected (or
+most recently copied) text cleanly from column 0 so you can drag-select and copy
+natively in the browser (`Ctrl+C` / `Cmd+C` / right-click Copy). Use ↑/↓/PgUp/PgDn
+to scroll, `w` to toggle line wrapping (←/→ to pan when wrap is off), `Esc` /
+`Enter` / `q` / `Alt+C` / `Alt+M` to close (and exit Copy Mode when opened from
+Copy Mode), or `Backspace` / `b` to return to Copy Mode to pick another snippet.
+If you regularly use a web SSH console without OSC 52, open **Settings → Copy
+Mode Native Sheet…** (persisted as `"copyModeNativeSheet"` in `config.json`) and
+choose **`unconfirmed`** (recommended: automatically opens the Native Copy Sheet
+after an `Alt+M` copy whenever neither a local system clipboard nor DA1-confirmed
+OSC 52 is available) or **`always`** (always opens immediately on `Alt+M` copy;
+default is **`off`**).
+
+If you still prefer handing full-window selection directly to the host terminal,
+turn off **Settings → Mouse Capture** (or press Alt+Shift+M, or run **Preferences: Toggle
 Mouse Capture**): SunBook stops reading the mouse across the entire UI, the
 status bar shows `MOUSE OFF`, and the host terminal's own drag-select and copy
 work again. Press Alt+Shift+M (from any panel, including the terminal) to turn
@@ -538,16 +557,49 @@ Optional fields:
 {
   "shell": "/bin/zsh",
   "pythonPath": "/path/to/project/.venv/bin/python",
+  "extraPaths": ["~/custom-tools/bin"],
+  "tools": {
+    "ruff": "~/tools/bin/ruff"
+  },
+  "toolProbeShell": "login",
+  "toolDetectMason": true,
+  "toolCatalogDisableBuiltin": false,
+  "toolRecipes": {
+    "clangd": { "disabled": true },
+    "yaml-ls": {
+      "name": "YAML Language Server",
+      "category": "lsp",
+      "binaries": ["yaml-language-server"],
+      "strategies": [
+        { "kind": "npm-prefix", "packages": ["yaml-language-server"] }
+      ]
+    }
+  },
   "servers": {
     "typescript": {
       "initializationOptions": {
         "tsserver": { "path": "/path/to/typescript/lib/tsserver.js" }
       }
     },
-    "python": { "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } } }
+    "python": {
+      "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } }
+    }
   }
 }
 ```
+
+### Layered Tool & Language Server Resolution
+
+SunBook resolves language servers, formatters (`ruff`), and CLI tools (`rg`, `git`, `ssh`) through a unified 6-tier pipeline on both local and Remote-SSH hosts:
+
+1. **Explicit overrides**: `servers.<lang>.command`, `tools.<name>`, plugin `command` settings, or per-host `ssh.hosts.<alias>.{servers,tools}`.
+2. **Trusted project environments** (dev tools/LSPs only, never in Read-Only/untrusted folders): `pythonPath` sibling directory, `$VIRTUAL_ENV/bin`, `$CONDA_PREFIX/bin`, `.venv/bin`, `venv/bin`, and `node_modules/.bin`.
+3. **Extra search directories**: `ssh.hosts.<alias>.extraPaths`, `ssh.extraPaths`, and global `extraPaths` (with `~` expansion).
+4. **Active `$PATH`** (including live `PATH` / `VIRTUAL_ENV` / `CONDA_PREFIX` forwarded when attaching to a local background daemon).
+5. **SunBook Managed Tools**: isolated directory next to `config.json` (`<configDir>/tools/bin` locally, `~/.sunbook-server/tools/bin` on Remote-SSH).
+6. **Lazy toolchain probe**: login shell (`toolProbeShell`: `"login"`, `"interactive"`, or `"off"`) plus well-known toolchain directories (`uv`/`pipx`, `pyenv`, `conda`, `mise`, `asdf`, `nvm`, `fnm`, `pnpm`, `bun`, `volta`, `go`, `cargo`, `homebrew`, and optional Neovim Mason when `toolDetectMason` is enabled).
+
+Open **F1 → Tools: Manage Language Servers & Tools…** (or **Settings → Tools & Language Servers…**) to inspect which tier resolved each tool, configure `extraPaths`, toggle/customize install catalog recipes, or install missing tools into SunBook's isolated managed directory without modifying your system `$PATH`. Run `sunbook --doctor` for a full layered report from the command line.
 
 File search uses fuzzy filename matching. File find/replace uses literal,
 case-sensitive text; workspace search uses ripgrep regular expressions and
@@ -569,16 +621,18 @@ a local protocol fixture. Core tests cover randomized piece-table operations,
 Unicode and UTF-16 positions, undo/redo, disk conflicts, encoding/permission
 preservation, mouse hit testing, split synchronization, modal save decisions,
 Git operations in temporary repositories, and shell ANSI/resize/interrupt.
-CI runs race tests, vet, and the PTY smoke test on macOS and Linux.
+CI runs tests, vet, plugin handshake checks, and release archive verification across
+Linux, macOS, and Windows (including race detection and PTY smoke tests on Unix).
 
 Code is divided into `text` (AVL piece tree/extmarks/history), `editor`
 (documents/views/display map), `syntax` (incremental Tree-sitter/Chroma),
-`ui` (event loop/rendering/commands), `daemon` (per-project background sessions),
-`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt),
-`search`, `lsp`, `git`, `terminal`, `clipboard`, and `config`. The UI event loop
-owns mutable editor state. Workers post immutable, version-checked results.
-SunBook does not provide Windows support, DAP debugging, Vim modes, or VS Code
-configuration imports.
+`ui` (event loop/rendering/commands), `daemon` (per-project background sessions on Unix),
+`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt/Win32 Job Objects),
+`search`, `lsp`, `git`, `terminal` (Unix PTY & Windows ConPTY), `clipboard` (macOS/Wayland/X11/Win32), and `config`.
+The UI event loop owns mutable editor state. Workers post immutable, version-checked results.
+On Windows (Windows 10 1809+ / Windows 11, Windows Terminal recommended), SunBook runs in
+standalone foreground mode (background daemon mode is macOS/Linux only) and uses `%AppData%\SunBook\config.json`.
+SunBook does not provide DAP debugging, Vim modes, or VS Code configuration imports.
 
 
 ## Branch management

@@ -110,7 +110,7 @@ func TestExplorerFilterKeyboardKeepsDocumentUntouched(t *testing.T) {
 
 func TestPanelHideKeepsSessionAndKillEndsIt(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	session := a.term
 	if session == nil {

@@ -1,66 +1,42 @@
 package server
 
 import (
-	"bytes"
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"sunbook/internal/toolpath"
+	"sunbook/internal/workspace"
 )
 
-// enrichLoginPATH resolves the user's login shell PATH once (with a short
-// timeout) and appends common developer tool locations so tools installed via
-// Homebrew, Go, Cargo, pipx, or nvm are discoverable when sunbook --server is
-// launched over a non-interactive SSH exec session.
-func enrichLoginPATH() {
-	shell := defaultShell()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+// remoteToolsDir returns ~/.sunbook-server/tools so remote managed tools live
+// alongside ~/.sunbook-server/bin and ~/.sunbook-server/run.
+func remoteToolsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return filepath.Join(os.TempDir(), "sunbook-server-tools")
+	}
+	return filepath.Join(home, ".sunbook-server", "tools")
+}
 
-	var loginPATH string
-	if shell != "" && filepath.IsAbs(shell) {
-		// Use -lc (non-interactive login shell) to avoid hangs on interactive prompts.
-		cmd := exec.CommandContext(ctx, shell, "-lc", `printf '%s' "$PATH"`)
-		cmd.Stdin = nil
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = nil
-		if err := cmd.Run(); err == nil {
-			loginPATH = strings.TrimSpace(out.String())
-		}
+// configureServerTools wires the headless remote server's LocalBackend with
+// SunBook's unified 6-tier tool resolver and ~/.sunbook-server/tools managed
+// tools root. Unless skipEnvProbe is set (in tests), it kicks off a non-blocking
+// Tier 6 background probe so login shell and toolchain dirs are warmed quickly.
+func configureServerTools(local *workspace.LocalBackend, skipEnvProbe bool) {
+	if local == nil {
+		return
 	}
-
-	home, _ := os.UserHomeDir()
-	var candidates []string
-	if loginPATH != "" {
-		candidates = append(candidates, strings.Split(loginPATH, string(os.PathListSeparator))...)
+	toolsDir := remoteToolsDir()
+	cfg := toolpath.ResolverConfig{
+		ManagedBinDir:      filepath.Join(toolsDir, "bin"),
+		ShellProbeMode:     toolpath.ShellProbeLogin,
+		DetectMason:        true,
+		DisableSystemProbe: skipEnvProbe,
 	}
-	if cur := os.Getenv("PATH"); cur != "" {
-		candidates = append(candidates, strings.Split(cur, string(os.PathListSeparator))...)
-	}
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, ".local", "bin"),
-			filepath.Join(home, "go", "bin"),
-			filepath.Join(home, ".cargo", "bin"),
-		)
-	}
-	candidates = append(candidates, "/opt/homebrew/bin", "/usr/local/go/bin", "/usr/local/bin")
-
-	seen := make(map[string]bool, len(candidates))
-	merged := make([]string, 0, len(candidates))
-	for _, dir := range candidates {
-		dir = strings.TrimSpace(dir)
-		if dir == "" || seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		merged = append(merged, dir)
-	}
-	if len(merged) > 0 {
-		_ = os.Setenv("PATH", strings.Join(merged, string(os.PathListSeparator)))
+	local.ConfigureTools(cfg, toolsDir)
+	if !skipEnvProbe {
+		local.ToolResolver().StartBackgroundProbe()
 	}
 }
 

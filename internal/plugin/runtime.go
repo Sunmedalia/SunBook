@@ -215,7 +215,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 		case <-retry.C:
 			r.set(Starting, nil, nil, time.Time{})
 			var err error
-			p, err = startWorker(r.entry)
+			p, err = startWorkerWithContext(r.ctx, r.entry)
 			if err == nil {
 				ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
 				var hello struct {

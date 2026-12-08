@@ -84,7 +84,7 @@ func attachMockUXLSP(t *testing.T, a *App, serverKey string, onMethod func(strin
 
 	a.ensureLSPStateMaps()
 	a.clients[serverKey] = client
-	client.SetProgressHandler(func(ev lsp.ProgressEvent) {
+	client.SetProgressEventHandler(func(ev lsp.ProgressEvent) {
 		a.postQuiet(func() {
 			a.handleLSPProgress(serverKey, ev)
 		})
@@ -372,7 +372,7 @@ func TestLSPStartupEarlyProgressNotDropped(t *testing.T) {
 
 	a.ensureLSPStateMaps()
 	a.clients["go"] = client
-	client.SetProgressHandler(func(ev lsp.ProgressEvent) {
+	client.SetProgressEventHandler(func(ev lsp.ProgressEvent) {
 		a.postQuiet(func() {
 			a.handleLSPProgress("go", ev)
 		})

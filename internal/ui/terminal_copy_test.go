@@ -144,9 +144,10 @@ func attachRecordingBackend(t testing.TB, a *App, tab *terminalTab) *recordingTe
 
 func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	hasButton := func(cmd string) bool {
 		a.draw()
@@ -267,7 +268,7 @@ func TestTerminalSelectModeCopiesFromAltScreenMouseReportingAgent(t *testing.T) 
 
 func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -313,9 +314,10 @@ func TestTerminalSelectModeWheelScrollsAltScreenAndDoesNotLeakStrayRelease(t *te
 
 func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	var lines strings.Builder
 	lines.WriteString("OLDEST_SCROLLBACK_TARGET\r\n")
@@ -344,9 +346,10 @@ func TestTerminalSelectModeKeyboardScrollbackInMainScreen(t *testing.T) {
 
 func TestTerminalSelectModeKeyboardNavigationAndCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H"+
@@ -423,9 +426,10 @@ func TestTerminalSelectModeKeyboardNavigationAndCopy(t *testing.T) {
 
 func TestTerminalCopyVisibleOutputCommand(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[2J\x1b[H\r\n"+
@@ -447,7 +451,7 @@ func TestTerminalCopyVisibleOutputCommand(t *testing.T) {
 
 func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -476,7 +480,7 @@ func TestTerminalChildMouseDragClampsAndReleasesOutsidePanel(t *testing.T) {
 
 func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -496,7 +500,7 @@ func TestTerminalWheelFollowedByMoveDoesNotSendBogusClick(t *testing.T) {
 
 func TestTerminalOSC52CopyEnablesPasteButtonAndSyncsClipboard(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -515,7 +519,7 @@ func TestTerminalOSC52CopyEnablesPasteButtonAndSyncsClipboard(t *testing.T) {
 
 func TestTerminalSelectButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "pi-agent-session-long-name"
 	a.term.Feed([]byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
@@ -570,9 +574,10 @@ func TestTerminalSelectButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 
 func TestTerminalConcealedCellsExcludedFromRenderAndCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.feedTerminalTab(a.terminalActive, []byte(
 		"\x1b[?1049h\x1b[2J\x1b[H"+
@@ -665,7 +670,7 @@ func TestTerminalConcealedCellsExcludedFromRenderAndCopy(t *testing.T) {
 
 func TestTerminalEnterSelectModeCompletesActiveChildMouseDrag(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)
@@ -706,7 +711,7 @@ func TestTerminalSplitPanesChildMouseDragAndReleaseTargetOriginatingPane(t *test
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 140, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -762,7 +767,7 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 140, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -778,6 +783,8 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 		pane1, pane2 = pane2, pane1
 	}
 	tab1, tab2 := pane1.ActiveTerm, pane2.ActiveTerm
+	attachRecordingBackend(t, a, tab1)
+	attachRecordingBackend(t, a, tab2)
 
 	a.feedTerminalTab(tab1, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[HPANE_ONE_ALPHA\r\n"))
 	a.feedTerminalTab(tab2, []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[HPANE_TWO_OMEGA\r\n"))
@@ -856,7 +863,7 @@ func TestTerminalSplitPanesSelectDragReleaseAndCopyTargetOriginatingPane(t *test
 
 func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	tab1 := a.terminalActive
@@ -923,7 +930,7 @@ func TestTerminalSessionSwitchWhileButtonHeldDoesNotClickDestination(t *testing.
 
 func TestTerminalMouseUpDiscoveringCancelledCaptureDoesNotMaskNextClick(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	rec := attachRecordingBackend(t, a, a.terminalActive)

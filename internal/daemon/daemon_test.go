@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -548,6 +549,9 @@ func TestServerAttachDetachPingAndCleanup(t *testing.T) {
 }
 
 func TestTrailingSpacePathsPreserved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows Win32 paths strip trailing spaces from filenames")
+	}
 	base := CanonicalPath(t.TempDir())
 	plain := filepath.Join(base, "trailing.txt")
 	spaced := filepath.Join(base, "trailing.txt ")

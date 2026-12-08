@@ -22,6 +22,8 @@ import (
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
+	"sunbook/internal/toolmgr"
+	"sunbook/internal/toolpath"
 )
 
 // ErrFileReplaced indicates a guarded file operation failed because the target
@@ -36,23 +38,101 @@ var ErrUnsupported = errors.New("operation unsupported by workspace backend")
 type LocalBackend struct {
 	metricsOnce sync.Once
 	metrics     *sysmetrics.Collector
+
+	targetOnce sync.Once
+	target     Target
+
+	toolMu   sync.RWMutex
+	resolver *toolpath.Resolver
+	toolsDir string
 }
 
-func NewLocalBackend() *LocalBackend { return &LocalBackend{} }
+func NewLocalBackend() *LocalBackend {
+	return &LocalBackend{
+		resolver: toolpath.NewResolver(toolpath.ResolverConfig{
+			ShellProbeMode:     toolpath.ShellProbeOff,
+			DisableSystemProbe: true,
+		}),
+	}
+}
+
+// NewLocalBackendWithResolver constructs a LocalBackend sharing resolver so
+// callers switching between local and remote backends preserve cached Tier 6
+// probes and daemon client ToolEnv snapshots across backend replacements.
+func NewLocalBackendWithResolver(resolver *toolpath.Resolver) *LocalBackend {
+	if resolver == nil {
+		return NewLocalBackend()
+	}
+	return &LocalBackend{resolver: resolver}
+}
+
+func (l *LocalBackend) ConfigureTools(cfg toolpath.ResolverConfig, toolsDir string) {
+	l.toolMu.Lock()
+	if l.resolver == nil {
+		l.resolver = toolpath.NewResolver(cfg)
+	} else {
+		l.resolver.Configure(cfg)
+	}
+	if strings.TrimSpace(toolsDir) != "" {
+		l.toolsDir = toolsDir
+	}
+	l.toolMu.Unlock()
+}
+
+func (l *LocalBackend) ToolResolver() *toolpath.Resolver {
+	l.toolMu.RLock()
+	r := l.resolver
+	l.toolMu.RUnlock()
+	if r != nil {
+		return r
+	}
+	l.toolMu.Lock()
+	defer l.toolMu.Unlock()
+	if l.resolver == nil {
+		l.resolver = toolpath.NewResolver(toolpath.ResolverConfig{
+			ShellProbeMode:     toolpath.ShellProbeOff,
+			DisableSystemProbe: true,
+		})
+	}
+	return l.resolver
+}
+
+func (l *LocalBackend) effectiveToolsDir() string {
+	l.toolMu.RLock()
+	dir := l.toolsDir
+	l.toolMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
+	return config.Default().ToolsDir()
+}
+
+func (l *LocalBackend) resolverFor(ctx context.Context) *toolpath.Resolver {
+	if toolpath.HasResolver(ctx) {
+		return toolpath.FromContext(ctx)
+	}
+	return l.ToolResolver()
+}
+
+func (l *LocalBackend) toolCtx(ctx context.Context) context.Context {
+	if toolpath.HasResolver(ctx) {
+		return ctx
+	}
+	return toolpath.WithResolver(ctx, l.ToolResolver())
+}
 
 func (l *LocalBackend) Target() Target {
-	home, _ := os.UserHomeDir()
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
-	}
-	return Target{
-		IsRemote: false,
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Home:     home,
-		Shell:    shell,
-	}
+	l.targetOnce.Do(func() {
+		home, _ := os.UserHomeDir()
+		l.target = Target{
+			IsRemote: false,
+			OS:       runtime.GOOS,
+			Arch:     runtime.GOARCH,
+			Home:     home,
+			Shell:    terminal.DefaultShell(),
+		}
+	})
+	return l.target
 }
 
 func (l *LocalBackend) ConnState() ConnState                        { return StateLocal }
@@ -162,7 +242,7 @@ func (l *LocalBackend) ReadTree(ctx context.Context, root string, expanded map[s
 }
 
 func (l *LocalBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
-	return search.ListFiles(ctx, root)
+	return search.ListFiles(l.toolCtx(ctx), root)
 }
 
 func (l *LocalBackend) ReadPreview(_ context.Context, path string, maxBytes int64) (PreviewData, error) {
@@ -356,11 +436,11 @@ func (l *LocalBackend) CountEntries(ctx context.Context, root string, limit int)
 }
 
 func (l *LocalBackend) Search(ctx context.Context, root, query string, opts search.Options, onBatch func([]search.Hit)) ([]search.Hit, bool, error) {
-	return search.Run(ctx, root, query, opts, onBatch)
+	return search.Run(l.toolCtx(ctx), root, query, opts, onBatch)
 }
 
 func (l *LocalBackend) BuildReplacePlan(ctx context.Context, root, query, replacement string, opts search.Options, dirtyOpen map[string]string) ([]search.ReplaceFile, error) {
-	return search.BuildReplacePlan(ctx, root, query, replacement, opts, dirtyOpen)
+	return search.BuildReplacePlan(l.toolCtx(ctx), root, query, replacement, opts, dirtyOpen)
 }
 
 func (l *LocalBackend) BatchReplaceWrite(ctx context.Context, files []ReplaceWriteFile) ([]ReplaceWriteOutcome, error) {
@@ -427,112 +507,141 @@ func WriteFileAtomic(path string, content []byte, mode os.FileMode) error {
 
 // Git delegation
 func (l *LocalBackend) GitReadStatus(ctx context.Context, dir string) (gitservice.Status, error) {
-	return gitservice.ReadStatus(ctx, dir)
+	return gitservice.ReadStatus(l.toolCtx(ctx), dir)
 }
 func (l *LocalBackend) GitBranches(ctx context.Context, root string) ([]gitservice.Branch, error) {
-	return gitservice.Branches(ctx, root)
+	return gitservice.Branches(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitValidateBranch(ctx context.Context, root, name string) error {
-	return gitservice.ValidateBranch(ctx, root, name)
+	return gitservice.ValidateBranch(l.toolCtx(ctx), root, name)
 }
 func (l *LocalBackend) GitCreateBranch(ctx context.Context, root, name, from string, switchTo, track bool) error {
-	return gitservice.CreateBranch(ctx, root, name, from, switchTo, track)
+	return gitservice.CreateBranch(l.toolCtx(ctx), root, name, from, switchTo, track)
 }
 func (l *LocalBackend) GitSwitchBranch(ctx context.Context, root, name string) error {
-	return gitservice.SwitchBranch(ctx, root, name)
+	return gitservice.SwitchBranch(l.toolCtx(ctx), root, name)
 }
 func (l *LocalBackend) GitRenameBranch(ctx context.Context, root, oldName, newName string) error {
-	return gitservice.RenameBranch(ctx, root, oldName, newName)
+	return gitservice.RenameBranch(l.toolCtx(ctx), root, oldName, newName)
 }
 func (l *LocalBackend) GitDeleteBranch(ctx context.Context, root, name string) error {
-	return gitservice.DeleteBranch(ctx, root, name)
+	return gitservice.DeleteBranch(l.toolCtx(ctx), root, name)
 }
 func (l *LocalBackend) GitMergeBranch(ctx context.Context, root, ref string) error {
-	return gitservice.MergeBranch(ctx, root, ref)
+	return gitservice.MergeBranch(l.toolCtx(ctx), root, ref)
 }
 func (l *LocalBackend) GitAbortMerge(ctx context.Context, root string) error {
-	return gitservice.AbortMerge(ctx, root)
+	return gitservice.AbortMerge(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitMergeInProgress(ctx context.Context, root string) bool {
-	return gitservice.MergeInProgress(ctx, root)
+	return gitservice.MergeInProgress(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitSetUpstream(ctx context.Context, root, name, upstream string) error {
-	return gitservice.SetUpstream(ctx, root, name, upstream)
+	return gitservice.SetUpstream(l.toolCtx(ctx), root, name, upstream)
 }
 func (l *LocalBackend) GitStageFile(ctx context.Context, root string, f gitservice.File) error {
-	return gitservice.StageFile(ctx, root, f)
+	return gitservice.StageFile(l.toolCtx(ctx), root, f)
 }
 func (l *LocalBackend) GitStageFiles(ctx context.Context, root string, files []gitservice.File) error {
-	return gitservice.StageFiles(ctx, root, files)
+	return gitservice.StageFiles(l.toolCtx(ctx), root, files)
 }
 func (l *LocalBackend) GitStageAll(ctx context.Context, root string) error {
-	return gitservice.StageAll(ctx, root)
+	return gitservice.StageAll(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitUnstageFile(ctx context.Context, root string, f gitservice.File) error {
-	return gitservice.UnstageFile(ctx, root, f)
+	return gitservice.UnstageFile(l.toolCtx(ctx), root, f)
 }
 func (l *LocalBackend) GitUnstageAll(ctx context.Context, root string) error {
-	return gitservice.UnstageAll(ctx, root)
+	return gitservice.UnstageAll(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitCommit(ctx context.Context, root, message string) error {
-	return gitservice.Commit(ctx, root, message)
+	return gitservice.Commit(l.toolCtx(ctx), root, message)
 }
 func (l *LocalBackend) GitDiff(ctx context.Context, root string, f gitservice.File, staged bool) (string, error) {
-	return gitservice.Diff(ctx, root, f, staged)
+	return gitservice.Diff(l.toolCtx(ctx), root, f, staged)
 }
 func (l *LocalBackend) GitCompare(ctx context.Context, root string, f gitservice.File, staged bool) (gitservice.Comparison, error) {
-	return gitservice.Compare(ctx, root, f, staged)
+	return gitservice.Compare(l.toolCtx(ctx), root, f, staged)
 }
 func (l *LocalBackend) GitCompareRevision(ctx context.Context, root, hash string, f gitservice.CommitFile) (gitservice.Comparison, error) {
-	return gitservice.CompareRevision(ctx, root, hash, f)
+	return gitservice.CompareRevision(l.toolCtx(ctx), root, hash, f)
 }
 func (l *LocalBackend) GitLog(ctx context.Context, root, path string) ([]gitservice.Revision, error) {
-	return gitservice.Log(ctx, root, path)
+	return gitservice.Log(l.toolCtx(ctx), root, path)
 }
 func (l *LocalBackend) GitCommitFiles(ctx context.Context, root, hash string) ([]gitservice.CommitFile, error) {
-	return gitservice.CommitFiles(ctx, root, hash)
+	return gitservice.CommitFiles(l.toolCtx(ctx), root, hash)
 }
 func (l *LocalBackend) GitShow(ctx context.Context, root, hash, path string) (string, error) {
-	return gitservice.Show(ctx, root, hash, path)
+	return gitservice.Show(l.toolCtx(ctx), root, hash, path)
 }
 func (l *LocalBackend) GitReadBaseContent(ctx context.Context, root, relPath string) (string, bool, error) {
-	return gitservice.ReadBaseContent(ctx, root, relPath)
+	return gitservice.ReadBaseContent(l.toolCtx(ctx), root, relPath)
 }
 func (l *LocalBackend) GitBlameFile(ctx context.Context, root, relPath string) ([]gitservice.BlameLine, error) {
-	return gitservice.BlameFile(ctx, root, relPath)
+	return gitservice.BlameFile(l.toolCtx(ctx), root, relPath)
 }
 func (l *LocalBackend) GitStageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
-	return gitservice.StageHunk(ctx, root, h)
+	return gitservice.StageHunk(l.toolCtx(ctx), root, h)
 }
 func (l *LocalBackend) GitUnstageHunk(ctx context.Context, root string, h gitservice.Hunk) error {
-	return gitservice.UnstageHunk(ctx, root, h)
+	return gitservice.UnstageHunk(l.toolCtx(ctx), root, h)
 }
 func (l *LocalBackend) GitDiscardHunk(ctx context.Context, root string, h gitservice.Hunk) error {
-	return gitservice.DiscardHunk(ctx, root, h)
+	return gitservice.DiscardHunk(l.toolCtx(ctx), root, h)
 }
 func (l *LocalBackend) GitListStashes(ctx context.Context, root string) ([]gitservice.StashEntry, error) {
-	return gitservice.ListStashes(ctx, root)
+	return gitservice.ListStashes(l.toolCtx(ctx), root)
 }
 func (l *LocalBackend) GitStashPush(ctx context.Context, root, message string) error {
-	return gitservice.StashPush(ctx, root, message)
+	return gitservice.StashPush(l.toolCtx(ctx), root, message)
 }
 func (l *LocalBackend) GitStashPop(ctx context.Context, root, ref string) error {
-	return gitservice.StashPop(ctx, root, ref)
+	return gitservice.StashPop(l.toolCtx(ctx), root, ref)
 }
 func (l *LocalBackend) GitStashApply(ctx context.Context, root, ref string) error {
-	return gitservice.StashApply(ctx, root, ref)
+	return gitservice.StashApply(l.toolCtx(ctx), root, ref)
 }
 func (l *LocalBackend) GitStashDrop(ctx context.Context, root, ref string) error {
-	return gitservice.StashDrop(ctx, root, ref)
+	return gitservice.StashDrop(l.toolCtx(ctx), root, ref)
 }
 
 func (l *LocalBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
-	return lsp.Start(ctx, root, server, onDiagnostics, onMessage)
+	return l.StartLSPWithOptions(ctx, root, server, ToolExecOptions{}, onDiagnostics, onMessage)
+}
+
+func (l *LocalBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, opts ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return lsp.StartWithOptions(ctx, root, server, lsp.StartOptions{
+		Resolver:      l.resolverFor(ctx),
+		Trusted:       opts.Trusted,
+		PythonPath:    opts.PythonPath,
+		ExtraPaths:    opts.ExtraPaths,
+		ToolOverrides: opts.ToolOverrides,
+	}, onDiagnostics, onMessage)
 }
 
 func (l *LocalBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {
-	cmd := exec.CommandContext(ctx, "ruff", "format", "--stdin-filename", filename, "-")
+	return l.FormatRuffWithOptions(ctx, root, filename, content, ToolExecOptions{})
+}
+
+func (l *LocalBackend) FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts ToolExecOptions) (string, error) {
+	r := l.resolverFor(ctx)
+	res, err := r.Resolve(toolpath.ResolveRequest{
+		ToolID:            "ruff",
+		Primary:           toolpath.Candidate{Command: "ruff"},
+		WorkspaceRoot:     root,
+		Trusted:           opts.Trusted,
+		AllowProjectLocal: true,
+		PythonPath:        opts.PythonPath,
+		ExtraPaths:        opts.ExtraPaths,
+		ToolOverrides:     opts.ToolOverrides,
+	})
+	if err != nil {
+		return "", fmt.Errorf("ruff format: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, res.Path, "format", "--stdin-filename", filename, "-")
 	cmd.Dir = root
+	cmd.Env = toolpath.ApplyEnv(os.Environ(), res.EnvPATH, r.ClientEnv(), nil)
 	cmd.Stdin = strings.NewReader(content)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -555,8 +664,15 @@ func (l *LocalBackend) StartTerminalWithOptions(_ context.Context, opts terminal
 	return terminal.StartWithOptions(opts)
 }
 
-func (l *LocalBackend) Doctor(_ context.Context, cfg config.Config) (string, error) {
-	return config.Doctor(cfg), nil
+func (l *LocalBackend) Doctor(ctx context.Context, cfg config.Config) (string, error) {
+	return l.DoctorWithOptions(ctx, cfg, config.DoctorOptions{})
+}
+
+func (l *LocalBackend) DoctorWithOptions(ctx context.Context, cfg config.Config, opts config.DoctorOptions) (string, error) {
+	if opts.Resolver == nil {
+		opts.Resolver = l.resolverFor(ctx)
+	}
+	return config.DoctorWithOptions(cfg, opts), nil
 }
 
 func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
@@ -567,8 +683,48 @@ func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sys
 	return l.metrics.CollectWithDiskErrors(valid, diskErrs), nil
 }
 
-func (l *LocalBackend) LookPath(_ context.Context, command string) (string, error) {
-	return exec.LookPath(command)
+func (l *LocalBackend) LookPath(ctx context.Context, command string) (string, error) {
+	return l.resolverFor(ctx).LookPath(command)
+}
+
+func (l *LocalBackend) ResolveTool(ctx context.Context, req toolpath.ResolveRequest) (toolpath.Resolution, error) {
+	return l.resolverFor(ctx).Resolve(req)
+}
+
+func (l *LocalBackend) RefreshToolEnv(ctx context.Context) error {
+	l.resolverFor(ctx).Refresh()
+	return nil
+}
+
+func (l *LocalBackend) ListManagedTools(ctx context.Context, recipes []toolmgr.Recipe) ([]toolmgr.ToolInfo, error) {
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), l.resolverFor(ctx), recipes, false)
+	return mgr.ListTools(), nil
+}
+
+func (l *LocalBackend) InstallManagedTool(ctx context.Context, recipeID string, recipes []toolmgr.Recipe, useGHProxy bool, onProgress func(toolmgr.ProgressEvent)) (toolmgr.InstalledMeta, error) {
+	r := l.resolverFor(ctx)
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), r, recipes, useGHProxy)
+	meta, err := mgr.Install(ctx, recipeID, onProgress)
+	if err == nil {
+		r.Refresh()
+		if base := l.ToolResolver(); base != nil && base != r {
+			base.Refresh()
+		}
+	}
+	return meta, err
+}
+
+func (l *LocalBackend) UninstallManagedTool(ctx context.Context, recipeID string) error {
+	r := l.resolverFor(ctx)
+	mgr := toolmgr.NewManager(l.effectiveToolsDir(), r, nil, false)
+	err := mgr.Uninstall(recipeID)
+	if err == nil {
+		r.Refresh()
+		if base := l.ToolResolver(); base != nil && base != r {
+			base.Refresh()
+		}
+	}
+	return err
 }
 
 func (l *LocalBackend) RemoteProxyURL(_ context.Context) (string, error) {

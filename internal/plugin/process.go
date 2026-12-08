@@ -11,13 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"sunbook/internal/sysmetrics"
+	"sunbook/internal/toolpath"
 )
 
 const MaxTerminalText = 256 * 1024
@@ -348,17 +349,22 @@ func startWorker(entry Entry) (pluginWorker, error) {
 	return startProcess(entry)
 }
 
+func startWorkerWithContext(ctx context.Context, entry Entry) (pluginWorker, error) {
+	return startProcessWithContext(ctx, entry)
+}
+
 type process struct {
-	cmd       *exec.Cmd
-	in        io.WriteCloser
-	out       io.ReadCloser
-	responses chan response
-	readErr   chan error
-	done      chan struct{}
-	log       boundedLog
-	seq       uint64
-	once      sync.Once
-	scratch   string
+	cmd        *exec.Cmd
+	procHandle *pluginProcHandle
+	in         io.WriteCloser
+	out        io.ReadCloser
+	responses  chan response
+	readErr    chan error
+	done       chan struct{}
+	log        boundedLog
+	seq        uint64
+	once       sync.Once
+	scratch    string
 }
 
 func (p *process) doneChan() <-chan struct{} { return p.done }
@@ -366,6 +372,10 @@ func (p *process) faultChan() <-chan error   { return p.readErr }
 func (p *process) logString() string         { return p.log.String() }
 
 func startProcess(entry Entry) (*process, error) {
+	return startProcessWithContext(context.Background(), entry)
+}
+
+func startProcessWithContext(ctx context.Context, entry Entry) (*process, error) {
 	current, err := ReadManifest(entry.Directory)
 	if err != nil {
 		return nil, fmt.Errorf("plugin package verification failed: %w", err)
@@ -375,15 +385,30 @@ func startProcess(entry Entry) (*process, error) {
 	}
 	argv := entry.Manifest.Command
 	executable := argv[0]
-	if filepath.IsAbs(executable) || strings.ContainsRune(executable, filepath.Separator) {
+	if filepath.IsAbs(executable) || strings.ContainsAny(executable, `/\`) {
 		if !filepath.IsAbs(executable) {
-			executable = filepath.Join(entry.Directory, executable)
+			executable = filepath.Join(entry.Directory, filepath.FromSlash(executable))
+		}
+		if goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(executable), ".exe") {
+			if _, statErr := os.Stat(executable); statErr != nil {
+				if _, exeErr := os.Stat(executable + ".exe"); exeErr == nil {
+					executable += ".exe"
+				}
+			}
 		}
 	} else {
 		var err error
-		executable, err = exec.LookPath(executable)
-		if err != nil {
-			return nil, err
+		if res, rErr := toolpath.FromContext(ctx).Resolve(toolpath.ResolveRequest{
+			ToolID:            executable,
+			Primary:           toolpath.Candidate{Command: executable},
+			AllowProjectLocal: false,
+		}); rErr == nil {
+			executable = res.Path
+		} else {
+			executable, err = exec.LookPath(executable)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Keep the logical executable path: CPython uses it to detect a virtualenv.
@@ -414,7 +439,7 @@ func startProcess(entry Entry) (*process, error) {
 	}
 	cmd.Dir = entry.Directory
 	cmd.Env = pluginEnvironment(scratch, executable)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configurePluginCmd(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	p := &process{cmd: cmd, scratch: scratch, responses: make(chan response, 1), readErr: make(chan error, 1), done: make(chan struct{})}
 	p.in, err = cmd.StdinPipe()
@@ -438,6 +463,7 @@ func startProcess(entry Entry) (*process, error) {
 		p.out.Close()
 		return nil, err
 	}
+	p.procHandle = attachPluginProcess(cmd)
 	started = true
 	go func() {
 		defer func() {
@@ -481,16 +507,20 @@ func startProcess(entry Entry) (*process, error) {
 		default:
 		}
 	}()
-	go func() { _ = cmd.Wait(); close(p.done) }()
+	go func() { _ = cmd.Wait(); closePluginProcHandle(p.procHandle); close(p.done) }()
 	return p, nil
 }
 func (p *process) stop() {
 	p.once.Do(func() {
-		if p.cmd.Process != nil {
-			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-		}
+		killPluginProcess(p.cmd, p.procHandle)
 		p.in.Close()
 		p.out.Close()
+		if goruntime.GOOS == "windows" {
+			select {
+			case <-p.done:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
 		os.RemoveAll(p.scratch)
 	})
 }

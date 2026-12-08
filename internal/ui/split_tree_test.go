@@ -265,7 +265,7 @@ func TestMultiTerminalParallelSplitsAndHideRestore(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 120, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 
 	a.showTerminal()
 	a.draw()
@@ -495,7 +495,7 @@ func TestKillTerminalFromProblemsClearsPaneAndStartsFreshShell(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 120, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 
 	a.execute("view.showTerminal")
 	a.draw()
@@ -599,7 +599,7 @@ func TestGitComparisonAfterVerticalSplitWithTopPaneActive(t *testing.T) {
 
 	// With a right-docked terminal and the top editor active, comparison must fill
 	// the entire editor subtree (both top and bottom halves) without overlapping the terminal.
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.dockPanelTo("right")
 	a.activeEditorID = topPane.ID
@@ -618,7 +618,7 @@ func TestMaxPaneLimitEnforcedOnPanelCreation(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 200, Y: 60})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.draw()
 
 	// Split editor panes until reaching maxTotalPanes (8).
@@ -702,7 +702,7 @@ func TestCloseProblemsSplitPaneClosesOwnedShells(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 120, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 
 	a.execute("view.showTerminal")
 	a.draw()
@@ -757,7 +757,7 @@ func TestFallbackTerminalSelectionRespectsMaxPaneLimit(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 200, Y: 60})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 
 	// 1. Open two split terminals (p1 owns t1, p2 owns t2).
 	a.execute("view.showTerminal")
@@ -867,7 +867,7 @@ func TestClosingLastShellSplitKeepsSurvivingProblemsPaneVisible(t *testing.T) {
 			a, mt := testApp(t)
 			mt.SetSize(vt.Coord{X: 120, Y: 36})
 			a.screen.Sync()
-			a.cfg.Shell = "/bin/sh"
+			a.cfg.Shell = testShell()
 
 			// 1. Open two split terminals (p1 owns t1, p2 owns t2).
 			a.execute("view.showTerminal")

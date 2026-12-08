@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -98,26 +99,38 @@ func StartBroker(parent context.Context, exe string, handler Handler) (*Broker, 
 			return nil, fmt.Errorf("resolve sunbook executable: %w", err)
 		}
 	}
-	dir, err := os.MkdirTemp("", "sb-ap-")
-	if err != nil {
-		return nil, err
-	}
-	_ = os.Chmod(dir, 0700)
-	sock := filepath.Join(dir, "ap.sock")
-
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	token := hex.EncodeToString(raw[:])
 
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
+	var (
+		dir  string
+		sock string
+		ln   net.Listener
+		err  error
+	)
+	if runtime.GOOS == "windows" {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		sock = "tcp://" + ln.Addr().String()
+	} else {
+		dir, err = os.MkdirTemp("", "sb-ap-")
+		if err != nil {
+			return nil, err
+		}
+		_ = os.Chmod(dir, 0700)
+		sock = filepath.Join(dir, "ap.sock")
+		ln, err = net.Listen("unix", sock)
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+		_ = os.Chmod(sock, 0600)
 	}
-	_ = os.Chmod(sock, 0600)
 
 	ctx, cancel := context.WithCancel(parent)
 	b := &Broker{
@@ -156,7 +169,9 @@ func (b *Broker) Close() {
 	b.once.Do(func() {
 		b.cancel()
 		_ = b.ln.Close()
-		_ = os.RemoveAll(b.dir)
+		if b.dir != "" {
+			_ = os.RemoveAll(b.dir)
+		}
 	})
 }
 
@@ -215,7 +230,11 @@ func RunHelper(args []string) int {
 
 // Query dials a running Broker socket and exchanges one askpass prompt/response.
 func Query(sock, token, prompt string) (string, error) {
-	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
+	network, addr := "unix", sock
+	if tcpAddr, ok := strings.CutPrefix(sock, "tcp://"); ok {
+		network, addr = "tcp", tcpAddr
+	}
+	conn, err := net.DialTimeout(network, addr, 5*time.Second)
 	if err != nil {
 		return "", err
 	}

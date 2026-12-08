@@ -3,7 +3,7 @@
 [![CI](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml/badge.svg)](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Sunmedalia/SunBook)](https://github.com/Sunmedalia/SunBook/releases/latest)
 ![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)
-![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
 
 SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签分屏、Git 对比、多会话内置终端和沙箱插件。后台守护进程可以保留本地项目的编辑现场，Remote-SSH 可以在本机终端打开远程工作区。
 
@@ -23,38 +23,52 @@ SunBook 是用 Go 编写的终端代码编辑器与工作台，支持多标签�
 | 编辑与分屏 | AVL Piece Tree + 纯 Go 增量 Tree-sitter（11 种语言，最大 16 MiB），支持软换行（`Alt+Z`）、代码折叠、多标签拖动排序/边缘分屏、缩进参考线、AST 面包屑与语义扩选、多光标、括号/引号自动配对、Zen 模式、可拖动滚动条与会话自动恢复 |
 | 搜索与预览 | `Ctrl+P` 模糊查找文件（支持 `file:line:column`）；宽屏下 Quick Open、符号跳转与查找引用提供右侧语法高亮实时预览；工作区搜索优先 ripgrep、内置 Go RE2 引擎自动兜底，支持路径过滤与带预览确认的批量替换 |
 | Git 对比与工作流 | 编辑区实时 Git 边栏标记（`▎`/`▁`）、变更块跳转（`Alt+]`/`Alt+[`）、可选行尾 Inline Blame；双栏对比支持词级行内差异与 Hunk 暂存/丢弃（`s`/`r`）；内置分支、Stash 管理与可展开目录树的 Git Log |
-| 内置终端 | 真实 PTY、Kitty/`modifyOtherKeys` 修饰键、完整 SGR/OSC 8/主题色同步、原生鼠标拖选/双击/三击复制粘贴、滚动条与历史锚定、浮动 **Find** 输出搜索、`file:line` 点击跳转、多会话管理（含 AI Agent 识别与响铃提示）、面板最大化与退出后原地重启 |
+| 内置终端 | 真实 PTY（Unix PTY / Windows ConPTY）、Kitty/`modifyOtherKeys` 修饰键、完整 SGR/OSC 8/主题色同步、原生鼠标拖选/双击/三击复制粘贴、滚动条与历史锚定、浮动 **Find** 输出搜索、`file:line` 点击跳转、多会话管理（含 AI Agent 识别与响铃提示）、面板最大化与退出后原地重启 |
 | 插件与商店 | 两栏式 GitHub 插件商店（`All`/`Avail`/`Inst`/`Upd`、支持 `gh-proxy`）与 SemVer **一键安全在线更新**（SHA-256 校验、原子替换、失败回滚、重新审核）；商店提供 6 款官方插件，覆盖 Markdown 实时分屏、AI 解释和行内补全、AI Agent 终端发送与状态栏系统监控；支持 macOS Seatbelt 与 Linux Landlock 沙箱 |
 | 语言服务（LSP） | 支持 LSP 和本地代码补全，可安装 AI Complete 提供行内补全；语言服务支持定义、引用、Markdown 悬浮卡片（`Alt+H`）、参数签名提示、行内虚拟诊断、Code Actions（`Alt+.`）、文件/工作区符号跳转、跳转历史、重命名与格式化 |
 | 主题、排版与图标 | 18 套深浅主题（12 深色 + 6 浅色，另含 Auto / Terminal Default）、6 套字体展示风格（Font Display）与终端自适应图标系统（`auto`），全部支持宽屏左右分栏实时预览 |
 | 文件保存 | 保留 UTF-8 BOM、LF/CRLF 与原始文件权限；原子保存、未保存提醒与磁盘冲突检测 |
 
-本版新增功能和升级说明见 [v0.5.7 发布说明](docs/releases/v0.5.7.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.6.0 发布说明](docs/releases/v0.6.0.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
 ### 下载 Release
 
-在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook` 单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
+在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook`（Windows 为 `sunbook.exe`）单个可执行文件；文档、配置示例与插件源码在本仓库查阅。
 
-| 平台 | v0.5.7 安装包 |
+| 平台 | v0.6.0 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.5.7_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.5.7_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.5.7_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.5.7_linux_arm64.tar.gz` |
+| macOS · Apple Silicon | `sunbook_0.6.0_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.6.0_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.6.0_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.6.0_linux_arm64.tar.gz` |
+| Windows · x86-64 | `sunbook_0.6.0_windows_amd64.zip` |
 
 例如在 Apple Silicon Mac 上下载、校验并安装：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.7/sunbook_0.5.7_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.5.7/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.0/sunbook_0.6.0_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.0/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.5.7_darwin_arm64.tar.gz
+tar -xzf sunbook_0.6.0_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
+```
+
+在 Windows（推荐 Windows 10 1809+ / Windows 11 搭配 **Windows Terminal**）的 PowerShell 中下载、校验并运行：
+
+```powershell
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.0/sunbook_0.6.0_windows_amd64.zip -OutFile sunbook_0.6.0_windows_amd64.zip
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.0/SHA256SUMS -OutFile SHA256SUMS
+(Get-FileHash sunbook_0.6.0_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+Select-String "sunbook_0.6.0_windows_amd64.zip" SHA256SUMS
+
+Expand-Archive -Path sunbook_0.6.0_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
+& "$HOME\bin\sunbook.exe" --version
+& "$HOME\bin\sunbook.exe" .
 ```
 
 将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
@@ -225,7 +239,7 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 按 `F4` 打开或切换终端焦点，`Ctrl+J` 或 `×` 隐藏面板并保持全部会话后台运行；支持底部/右侧停靠与**面板最大化/还原**：
 
 - **完整现代终端协议**：真实 Unix PTY，支持 Kitty / `modifyOtherKeys` 修饰键（`Ctrl+←/→`、`Shift+Enter`、`Ctrl+Delete` 等）、Dim/删除线/波浪下划线、OSC 8 超链接、光标形状同步，以及自动同步当前主题前/背景色（OSC 10/11）。
-- **原生选区、Select 复制模式、历史查找与代码跳转**：终端内原生支持鼠标拖选/双击选词/三击选行、`Ctrl+Shift+C/V` 与右键复制粘贴，并自动接收子程序 OSC 52 剪贴板写入（含后台守护进程与 Remote-SSH）。当 `pi`、`opencode`、`vim`、`tmux` 等全屏 TUI / AI Agent 开启鼠标报告时，除可靠转发跨边界拖拽与滚轮事件外，顶栏会自动显示 **Select** 按钮（或按 `Ctrl+Shift+C` / `F1 → Terminal: Toggle Select / Copy Mode`）进入面板内 **Select Mode**，支持直接鼠标拖选/双击/三击（滚轮仍可滚动全屏输出）以及键盘方向键/`hjkl`/`Space`/`v`/`V`/`Ctrl+A` 选区，`Enter`/`y`/右键/**Copy** 一键复制并退出，`Esc`/`q` 取消；也支持 `F1 → Terminal: Copy Visible Output` 一键复制当前可见输出。提供可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 历史翻页（阅读历史时自动锚定当前行并提示回到底部）；右上角浮动 **Find** 支持实时搜索屏幕与滚动历史；`Alt+Click` 或 `Ctrl+Click` 输出中的 `file:line:col` 直接跳转到编辑器对应位置。部分网页终端不支持 OSC 52，复制无法到达系统剪贴板：按 `Alt+M` 可在当前窗口进入**内容框选区复制模式**（状态栏显示可点击的 `COPY MODE`，严格限定在编辑器代码区、终端内容区、Markdown/插件预览区、Git Diff 左右代码区与 Problems 内容框内拖选/双击/三击并松开自动复制，选区高亮绝不越出内容框边界，同时保留侧边栏、标签页、工具栏、滚动条、分隔线等所有其他 TUI 元素正常可点击，按 `Alt+M` 或 `Esc` 退出）；若在无 OSC 52 网页终端下仍需交由宿主终端原生拖选整个界面，可在 **Settings → Mouse Capture**（或按 `Alt+Shift+M`，配置项 `"mouseCapture": false`）关闭全局鼠标捕获，状态栏显示 `MOUSE OFF`，再按 `Alt+Shift+M` 恢复，该全局配置会在所有运行中的 SunBook 窗口、后台守护进程（含重连）以及直接编辑 `config.json` 后自动全程序同步生效。
+- **原生选区、Select 复制模式、历史查找与代码跳转**：终端内原生支持鼠标拖选/双击选词/三击选行、`Ctrl+Shift+C/V` 与右键复制粘贴，并自动接收子程序 OSC 52 剪贴板写入（含后台守护进程与 Remote-SSH）。当 `pi`、`opencode`、`vim`、`tmux` 等全屏 TUI / AI Agent 开启鼠标报告时，除可靠转发跨边界拖拽与滚轮事件外，顶栏会自动显示 **Select** 按钮（或按 `Ctrl+Shift+C` / `F1 → Terminal: Toggle Select / Copy Mode`）进入面板内 **Select Mode**，支持直接鼠标拖选/双击/三击（滚轮仍可滚动全屏输出）以及键盘方向键/`hjkl`/`Space`/`v`/`V`/`Ctrl+A` 选区，`Enter`/`y`/右键/**Copy** 一键复制并退出，`Esc`/`q` 取消；也支持 `F1 → Terminal: Copy Visible Output` 一键复制当前可见输出。提供可拖动滚动条与 `Shift+PgUp/PgDn/Home/End` 历史翻页（阅读历史时自动锚定当前行并提示回到底部）；右上角浮动 **Find** 支持实时搜索屏幕与滚动历史；`Alt+Click` 或 `Ctrl+Click` 输出中的 `file:line:col` 直接跳转到编辑器对应位置。部分网页终端（如阿里云 Workbench）不支持 OSC 52，复制无法直接写入浏览器剪贴板：按 `Alt+M` 可在当前窗口进入**内容框选区复制模式**（状态栏显示可点击的 `COPY MODE` 与 `SHEET`，严格限定在编辑器代码区、终端内容区、Markdown/插件预览区、Git Diff 左右代码区与 Problems 内容框内拖选/双击/三击并松开自动复制，选区高亮绝不越出内容框边界，同时保留侧边栏、标签页、工具栏、滚动条、分隔线等所有其他 TUI 元素正常可点击，按 `Alt+M` 或 `Esc` 退出）；针对不支持 OSC 52 的网页终端，SunBook 内置**无边框原生复制画布（Native Copy Sheet）**：在任意界面按 `Alt+C`（或在 Copy Mode 下按 `n` / 点击状态栏 `SHEET`），SunBook 会临时隐藏所有边栏/行号/分屏线并暂时关闭鼠标上报（不改写已保存的 `mouseCapture` 配置），全屏从第 0 列纯净渲染选区或最近复制内容供浏览器原生拖选复制（`↑/↓/PgUp/PgDn` 滚动、`w` 切换折行、`Esc`/`Enter`/`q` 关闭并退出 Copy Mode、`Backspace`/`b` 返回 Copy Mode 继续选区）；高频使用网页终端可在 **Settings → Copy Mode Native Sheet…**（`config.json` 中 `"copyModeNativeSheet"`）设为 **`unconfirmed`**（推荐，无本地剪贴板且未获终端 DA1 确认 OSC 52 时在 `Alt+M` 拖选后自动弹出）或 **`always`**（每次 `Alt+M` 复制自动弹出，默认 **`off`**）。若仍需交由宿主终端原生拖选整个界面，可在 **Settings → Mouse Capture**（或按 `Alt+Shift+M`，配置项 `"mouseCapture": false`）关闭全局鼠标捕获，状态栏显示 `MOUSE OFF`，再按 `Alt+Shift+M` 恢复，该全局配置会在所有运行中的 SunBook 窗口、后台守护进程（含重连）以及直接编辑 `config.json` 后自动全程序同步生效。
 - **多会话与 AI Agent 友好**：顶栏下拉列表展示实时标题、识别出的 AI Agent 徽标、工作目录及后台响铃/活动提醒，支持列表内 `d` 关闭、`F2` 重命名、`n` 新建；进程退出后保留输出并支持按 `Enter`/`r` 原地重启。可在 `config.json` 中配置 `terminalScrollback`（`500`–`100000`，默认 `10000`）与 `shellArgs`。
 
 ## 插件
@@ -259,7 +273,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 ## 配置与可选依赖
 
-运行 `sunbook --doctor` 查看配置路径：macOS 默认位于 `~/Library/Application Support/SunBook/config.json`；Linux 默认位于 `$XDG_CONFIG_HOME/SunBook/config.json`（未设置时为 `~/.config/SunBook/config.json`）。
+运行 `sunbook --doctor` 查看配置路径：macOS 默认位于 `~/Library/Application Support/SunBook/config.json`；Linux 默认位于 `$XDG_CONFIG_HOME/SunBook/config.json`（未设置时为 `~/.config/SunBook/config.json`）；Windows 默认位于 `%AppData%\SunBook\config.json`。
 
 配置按字段与默认值合并，完整模板见 [config.example.json](config.example.json)：
 
@@ -293,22 +307,24 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 | `pyright-langserver` | Python 语言服务 |
 | `typescript-language-server`、TypeScript | JS/TS 语言服务 |
 | `ruff` | Python 格式化 |
-| `pbcopy` / `pbpaste`、`wl-copy` / `wl-paste` 或 `xclip` | macOS / Wayland / X11 系统剪贴板（远程环境自动支持 OSC 52 回退） |
+| `pbcopy` / `pbpaste`、`wl-copy` / `wl-paste` 或 `xclip` | macOS / Wayland / X11 系统剪贴板（Windows 使用原生 Win32 剪贴板 API；远程环境自动支持 OSC 52 回退） |
 
-安装命令、LSP 配置与各面板详细操作见 [User Guide (English)](docs/usage.md)。可选工具缺失时基础编辑依然可用，内置终端默认使用 `$SHELL` 或 `/bin/sh`。
+安装命令、LSP 配置与各面板详细操作见 [User Guide (English)](docs/usage.md)。可选工具缺失时基础编辑依然可用，内置终端在 Unix 默认使用 `$SHELL` 或 `/bin/sh`，在 Windows 默认依次检测 `pwsh.exe`、`powershell.exe`、`%COMSPEC%` 或 `cmd.exe`。
 
 ## 开发、CI 与发布
 
 ```sh
 make build                  # 构建本机程序
+make build-windows          # 交叉构建 Windows x86-64 (sunbook.exe，含 PE VersionInfo)
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.5.7 --os darwin --arch arm64
-python3 scripts/verify_release.py dist/*.tar.gz
+python3 scripts/package_release.py --version 0.6.0 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.6.0 --os windows --arch amd64
+python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
 ```
 
-[CI](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml) 在 macOS 和 Linux 上检查格式、依赖、竞态、vet、Python SDK 与真实终端/守护进程/插件交互，并构建单文件安装包在临时目录解压验证版本与 `--doctor`。推送 `vX.Y.Z` 标签会自动执行完整检查、打包四个平台、校验压缩包内容、生成 `SHA256SUMS` 并发布 [Release](https://github.com/Sunmedalia/SunBook/releases)（自动读取 `docs/releases/<tag>.md` 作为发布说明）。
+[CI](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml) 在 Linux、macOS 和 Windows 上检查格式、依赖、测试、vet、原生插件握手与单文件安装包解压验证（Linux/macOS 含 `-race` 竞态与真实 PTY 冒烟测试）。推送 `vX.Y.Z` 标签会自动执行完整检查、打包 macOS/Linux/Windows 五个平台产物、校验压缩包内容、生成 `SHA256SUMS` 并发布 [Release](https://github.com/Sunmedalia/SunBook/releases)（自动读取 `docs/releases/<tag>.md` 作为发布说明）。
 
 版本历史见 [CHANGELOG.md](CHANGELOG.md)，项目结构与集成测试见 [User Guide](docs/usage.md#development-and-verification)。
 
-**支持范围与边界**：支持 macOS 与 Linux；暂不支持 Windows、DAP 调试与 Vim 模式。二进制及非 UTF-8 文件会拒绝打开；纯 Go Tree-sitter 增量语法高亮覆盖 11 种语言（最大 16 MiB），其余语言回退 Chroma（超过 2 MiB 关闭语法高亮，基础编辑仍可用）。
+**支持范围与边界**：支持 macOS、Linux 与 Windows（x86-64，推荐 Windows 10 1809+ / Windows 11 搭配 Windows Terminal；Windows 默认前台独立模式，暂不支持项目后台守护进程与 OS 级文件系统沙箱）；暂不支持 DAP 调试与 Vim 模式。二进制及非 UTF-8 文件会拒绝打开；纯 Go Tree-sitter 增量语法高亮覆盖 11 种语言（最大 16 MiB），其余语言回退 Chroma（超过 2 MiB 关闭语法高亮，基础编辑仍可用）。
