@@ -12,11 +12,41 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func verifyPython3Binary(path string) bool {
+	cmd := exec.Command(path, "-c", "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)")
+	return cmd.Run() == nil
+}
+
+func requirePython3Executable(t testing.TB) string {
+	t.Helper()
+	candidates := []string{"python3"}
+	if goruntime.GOOS == "windows" {
+		candidates = append(candidates, "python")
+	}
+	for _, name := range candidates {
+		if p, err := exec.LookPath(name); err == nil && verifyPython3Binary(p) {
+			return p
+		}
+	}
+	t.Skip("working python3 not installed")
+	return ""
+}
+
+func requirePython3CommandName(t testing.TB) string {
+	t.Helper()
+	if p, err := exec.LookPath("python3"); err == nil && verifyPython3Binary(p) {
+		return p
+	}
+	t.Skip("working python3 command not installed")
+	return ""
+}
 
 func TestPluginHelper(t *testing.T) {
 	if os.Getenv("SUNBOOK_PLUGIN_API") != "1" {
@@ -125,7 +155,12 @@ func TestPluginHelper(t *testing.T) {
 				fmt.Fprintln(os.Stdout, "broken protocol")
 				continue
 			case "descendant":
-				child := exec.Command("/bin/sh", "-c", "sleep 60; exit 0")
+				var child *exec.Cmd
+				if goruntime.GOOS == "windows" {
+					child = exec.Command("cmd.exe", "/C", "ping -n 60 127.0.0.1 >nul")
+				} else {
+					child = exec.Command("/bin/sh", "-c", "sleep 60; exit 0")
+				}
 				if err := child.Start(); err != nil {
 					fmt.Fprintln(os.Stderr, "child start failed:", err)
 				} else {
@@ -394,9 +429,7 @@ func TestManifestValidationAndPythonExampleConformance(t *testing.T) {
 			t.Fatal("invalid manifest accepted", m)
 		}
 	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("Python example requires python3")
-	}
+	requirePython3CommandName(t)
 	root, err := filepath.Abs("../../examples/text-tools")
 	if err != nil {
 		t.Fatal(err)
@@ -513,15 +546,25 @@ func TestTimeoutTerminatesPluginDescendants(t *testing.T) {
 	if err := m.Refresh(nil); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
-		out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-		state := strings.TrimSpace(string(out))
-		if err != nil || state == "" || strings.HasPrefix(state, "Z") {
-			break // An unreaped zombie has terminated and cannot execute code.
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("plugin descendant survived process-group termination", pid, state)
+		if goruntime.GOOS == "windows" {
+			out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
+			if err != nil || !strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid)) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("plugin descendant survived job-object termination", pid, strings.TrimSpace(string(out)))
+			}
+		} else {
+			out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+			state := strings.TrimSpace(string(out))
+			if err != nil || state == "" || strings.HasPrefix(state, "Z") {
+				break // An unreaped zombie has terminated and cannot execute code.
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("plugin descendant survived process-group termination", pid, state)
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

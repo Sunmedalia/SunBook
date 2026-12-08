@@ -592,14 +592,14 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 			remotePath = "/"
 		}
 	} else if strings.HasPrefix(remotePath, "~/") {
-		remotePath = filepath.Join(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
+		remotePath = a.pathJoin(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
 	}
 
 	var openFile string
 	if st, err := rb.Stat(a.ctx, remotePath); err == nil {
 		if !st.IsDir {
 			openFile = remotePath
-			remotePath = filepath.Dir(remotePath)
+			remotePath = a.pathDir(remotePath)
 		}
 	} else {
 		// Fallback to remote home if requested path doesn't exist yet.

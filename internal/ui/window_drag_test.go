@@ -133,7 +133,7 @@ func TestTerminalHeaderAndSessionDragCombineWithEditors(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 120, Y: 36})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 
 	a.showTerminal()
 	a.draw()

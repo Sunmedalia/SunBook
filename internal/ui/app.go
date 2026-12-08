@@ -284,6 +284,7 @@ type App struct {
 	messageUntil                                          time.Time
 	quit                                                  bool
 	clipboard                                             clipboard.Clipboard
+	clipboardWriteFn                                      func(string) bool
 	clipboardJobs                                         []func()
 	clients                                               map[string]*lsp.Client
 	clientConfigs                                         map[string]string
@@ -961,7 +962,7 @@ func (a *App) changed(d *editor.Document) {
 	a.syncDocumentChange(d, true)
 }
 func (a *App) reloadedDocument(d *editor.Document) {
-	delete(a.diagnostics, lsp.URI(d.Path))
+	delete(a.diagnostics, a.lspURI(d.Path))
 	delete(a.diagnosticCache, d)
 	a.clearInlayHints(d)
 	a.syncDocumentChange(d, false)
@@ -1246,7 +1247,7 @@ func (a *App) saved(d *editor.Document) {
 	a.notify("Saved " + d.Name())
 	a.invalidatePickerPreview(d.Path)
 	if c := a.opened[d]; c != nil {
-		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "text": d.Buffer.String()})
+		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": a.lspURI(d.Path)}, "text": d.Buffer.String()})
 	} else {
 		a.startLanguage(d)
 	}
@@ -1255,9 +1256,9 @@ func (a *App) saved(d *editor.Document) {
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
 	if d.Path != "" {
-		a.invalidateDirSymbols(filepath.Dir(d.Path))
+		a.invalidateDirSymbols(a.pathDir(d.Path))
 	}
-	if filepath.Base(d.Path) == ".editorconfig" {
+	if a.pathBase(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
 	}
@@ -1281,10 +1282,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		if !filepath.IsAbs(s) {
-			s = filepath.Join(dir, s)
+		if !a.pathIsAbs(s) {
+			s = a.pathJoin(dir, s)
 		}
-		s = filepath.Clean(s)
+		s = a.pathClean(s)
 		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
 			a.notify("Choose a new filename, or click the file or tab again to edit")
 			return
@@ -1327,7 +1328,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				c.CloseDocument(old)
 				delete(a.opened, d)
 			}
-			delete(a.diagnostics, lsp.URI(old))
+			delete(a.diagnostics, a.lspURI(old))
 			delete(a.diagnosticCache, d)
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
@@ -1343,7 +1344,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.notify("Choose a regular file path")
 				return
 			}
-			a.choose("Overwrite "+filepath.Base(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
+			a.choose("Overwrite "+a.pathBase(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
 			a.modal.Compact = true
 		} else {
 			finish()
@@ -1413,7 +1414,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 			c.CloseDocument(d.Path)
 			delete(a.opened, d)
 		}
-		delete(a.diagnostics, lsp.URI(d.Path))
+		delete(a.diagnostics, a.lspURI(d.Path))
 		delete(a.diagnosticCache, d)
 		a.clearInlayHints(d)
 		delete(a.highlight, d)

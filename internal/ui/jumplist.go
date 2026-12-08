@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -266,11 +265,11 @@ func (a *App) workspaceSymbols() {
 			if sym.Container != "" {
 				label = sym.Container + "." + sym.Name
 			}
-			path := lsp.Path(sym.URI)
+			path := a.lspPath(sym.URI)
 			rel := path
 			if path != "" {
-				if r, err := filepath.Rel(a.root, path); err == nil {
-					rel = filepath.ToSlash(r)
+				if r, err := a.pathRel(a.root, path); err == nil {
+					rel = a.pathToSlash(r)
 				}
 			}
 			if q != "" && !fuzzy(label, q) && !fuzzy(sym.Name, q) && !fuzzy(rel, q) {

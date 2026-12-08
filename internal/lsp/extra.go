@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 )
 
@@ -278,7 +277,7 @@ func (c *Client) docLanguageIDLocked(path string) string {
 	if path == "" || c.docLangs == nil {
 		return ""
 	}
-	return c.docLangs[filepath.Clean(path)]
+	return c.docLangs[c.cleanPath(path)]
 }
 
 // SupportsCompletion reports whether completion is supported for path via
@@ -355,7 +354,7 @@ func (c *Client) Completion(ctx context.Context, path string, pos Position, trig
 		contextObj["triggerCharacter"] = triggerChar
 	}
 	params := map[string]any{
-		"textDocument": map[string]string{"uri": URI(path)},
+		"textDocument": map[string]string{"uri": c.URI(path)},
 		"position":     pos,
 		"context":      contextObj,
 	}
@@ -480,7 +479,7 @@ func (c *Client) SignatureHelp(ctx context.Context, path string, pos Position, t
 		contextObj["triggerCharacter"] = triggerChar
 	}
 	params := map[string]any{
-		"textDocument": map[string]string{"uri": URI(path)},
+		"textDocument": map[string]string{"uri": c.URI(path)},
 		"position":     pos,
 		"context":      contextObj,
 	}
@@ -593,7 +592,7 @@ func (c *Client) InlayHints(ctx context.Context, path string, startLine, endLine
 		endLine = startLine
 	}
 	params := map[string]any{
-		"textDocument": map[string]string{"uri": URI(path)},
+		"textDocument": map[string]string{"uri": c.URI(path)},
 		"range": Range{
 			Start: Position{Line: startLine, Character: 0},
 			End:   Position{Line: endLine + 1, Character: 0},

@@ -102,7 +102,7 @@ func runPackage(args []string) error {
 	pluginsDir := fs.String("plugins-dir", "plugins", "directory containing native Go plugin packages")
 	outputDir := fs.String("output", filepath.Join("dist", "marketplace"), "output directory for ZIPs, index-v2.json, and SHA256SUMS")
 	onlyPlugin := fs.String("plugin", "", "optional single plugin ID to package")
-	targetsRaw := fs.String("targets", "darwin/arm64,darwin/amd64,linux/arm64,linux/amd64", "comma-separated GOOS/GOARCH targets")
+	targetsRaw := fs.String("targets", "darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64", "comma-separated GOOS/GOARCH targets")
 	baseURL := fs.String("base-url", defaultRepository+"/releases/download/plugins-v2.0.0", "base HTTPS GitHub URL where ZIP archives will be hosted")
 	repository := fs.String("repository", defaultRepository, "source repository HTTPS URL")
 	author := fs.String("author", defaultAuthor, "catalog plugin author")
@@ -549,7 +549,7 @@ func writeDeterministicZip(bundleDir, pluginID, zipPath string) (string, error) 
 			Modified: deterministicZipTime,
 		}
 		mode := os.FileMode(0644)
-		if info.Mode().Perm()&0111 != 0 {
+		if info.Mode().Perm()&0111 != 0 || rel == pluginID || rel == pluginID+".exe" {
 			mode = 0755
 		}
 		hdr.SetMode(mode)

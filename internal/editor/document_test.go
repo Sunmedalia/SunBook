@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"sunbook/internal/text"
@@ -36,8 +37,8 @@ func TestSaveEncodingPermissionsAndConflict(t *testing.T) {
 	if !bytes.Equal(out, append([]byte("\xef\xbb\xbfx"), raw[3:]...)) {
 		t.Fatalf("roundtrip %q", out)
 	}
-	st, _ := os.Stat(path)
-	if st.Mode().Perm() != 0750 {
+	st, err := os.Stat(path)
+	if err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0750) {
 		t.Fatal("permissions lost")
 	}
 	os.WriteFile(path, []byte("external"), 0750)

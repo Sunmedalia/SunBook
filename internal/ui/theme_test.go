@@ -100,7 +100,7 @@ func TestTerminalDefaultUsesNoPaintedBackgroundsAndKeepsShellColors(t *testing.T
 	if selected.GetAttributes()&tcell.AttrReverse == 0 {
 		t.Fatal("terminal-default selection needs a visible terminal reverse-video marker")
 	}
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw() // Resize before inserting a known test cell.
 	a.term.Feed([]byte("\x1b[2J\x1b[H\x1b[31;44mX\x1b[0m"))

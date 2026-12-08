@@ -35,7 +35,7 @@ func BenchmarkDiagnosticRendering(b *testing.B) {
 
 func BenchmarkTerminalOutput(b *testing.B) {
 	a, _ := testApp(b)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	data := []byte(strings.Repeat("build output 中文 1234567890\r\n", 32))

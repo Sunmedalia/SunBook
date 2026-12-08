@@ -1030,7 +1030,11 @@ func (r *RemoteBackend) StartLSPWithOptions(ctx context.Context, root string, se
 			_ = st.Close()
 		})
 	}
-	client, err := lsp.StartStreamWithStderr(ctx, root, server, st, stderrBuf, nil, closeExtra, onDiagnostics, onMessage)
+	targetOS := r.Target().OS
+	if targetOS == "" {
+		targetOS = "linux"
+	}
+	client, err := lsp.StartStreamWithOS(ctx, root, targetOS, server, st, stderrBuf, nil, closeExtra, onDiagnostics, onMessage)
 	if err != nil {
 		closeExtra()
 		return nil, err
@@ -1127,6 +1131,16 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 	be := &remotePTYBackend{conn: conn, id: res.ID, stream: st}
 	opts.Width = w
 	opts.Height = h
+	if opts.TargetOS == "" {
+		if targetOS := r.Target().OS; targetOS != "" {
+			opts.TargetOS = targetOS
+		} else {
+			opts.TargetOS = "linux"
+		}
+	}
+	if opts.TargetHost == "" {
+		opts.TargetHost = r.Target().Host
+	}
 	return terminal.StartBackendWithOptions(be, opts)
 }
 

@@ -14,12 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/remote/protocol"
@@ -938,7 +936,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	cmd := exec.CommandContext(lctx, chosen.Command, chosen.Args...)
 	cmd.Dir = p.Root
 	cmd.Env = toolpath.ApplyEnv(os.Environ(), resolvedTool.EnvPATH, resolver.ClientEnv(), chosen.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -978,7 +976,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		var pid int
 		if cmd.Process != nil {
 			pid = cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			signalProcessGroupKILL(pid)
 			_ = cmd.Process.Kill()
 		}
 		waitDone := make(chan struct{})
@@ -1139,7 +1137,7 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	if !hasPiOSC52 {
 		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
 	}
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	ptmx, err := startServerPTY(cmd, w, h)
 	if err != nil {
 		_ = st.Close()
 		return protocol.PTYOpenResult{}, err
@@ -1201,7 +1199,7 @@ func (c *clientSession) resizePTY(p protocol.PTYResizeParams) error {
 	}
 	w := max(1, min(p.Width, 65535))
 	h := max(1, min(p.Height, 65535))
-	return pty.Setsize(mp.ptmx, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	return resizeServerPTY(mp.ptmx, w, h)
 }
 
 func (c *clientSession) closePTY(id uint64) {

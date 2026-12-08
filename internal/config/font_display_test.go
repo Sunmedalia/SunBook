@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -77,7 +78,7 @@ func TestSaveFontDisplayPreservesUnrelatedSettingsAndSymlink(t *testing.T) {
 	if err := json.Unmarshal(data, &values); err != nil || len(values["future"]) == 0 {
 		t.Fatalf("SaveFontDisplay dropped unknown keys: %v", err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
 		t.Fatalf("SaveFontDisplay altered permissions: %v %v", info.Mode(), err)
 	}
 	if err := SaveFontDisplay(path, "unknown"); err == nil {

@@ -267,7 +267,7 @@ func (a *App) stopLanguageServer(key string) {
 		for doc, openedClient := range a.opened {
 			if openedClient == c {
 				delete(a.opened, doc)
-				delete(a.diagnostics, lsp.URI(doc.Path))
+				delete(a.diagnostics, a.lspURI(doc.Path))
 				a.cancelCompletionAcceptForDoc(doc)
 				if a.completionReq != nil && a.completionReq.Doc == doc {
 					a.cancelCompletion()
@@ -396,7 +396,7 @@ func (a *App) syncPluginLanguageServers() {
 		if !ok || a.clients[rl.ServerKey] != openedClient {
 			openedClient.CloseDocument(d.Path)
 			delete(a.opened, d)
-			delete(a.diagnostics, lsp.URI(d.Path))
+			delete(a.diagnostics, a.lspURI(d.Path))
 			a.diagnosticCache = nil
 		}
 	}

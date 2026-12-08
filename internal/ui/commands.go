@@ -10,7 +10,6 @@ import (
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
-	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
 
@@ -741,8 +740,12 @@ func (a *App) writeClipboardWithOutcome(s string, cut bool, done func(clipboardW
 				}
 			}
 		}
+		writeFn := a.clipboardWriteFn
+		if writeFn == nil {
+			writeFn = a.clipboard.Write
+		}
 		go func() {
-			ok := a.clipboard.Write(s)
+			ok := writeFn(s)
 			a.post(func() {
 				defer a.finishClipboardJob()
 				outcome := clipboardWriteOutcome{
@@ -1181,10 +1184,10 @@ func (a *App) renameFile() {
 		return
 	}
 	a.prompt("Rename File", d.Path, func(path string) {
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(a.root, path)
+		if !a.pathIsAbs(path) {
+			path = a.pathJoin(a.root, path)
 		}
-		path = filepath.Clean(path)
+		path = a.pathClean(path)
 		if path == d.Path {
 			return
 		}
@@ -1209,7 +1212,7 @@ func (a *App) renameFile() {
 				c.CloseDocument(old)
 				delete(a.opened, d)
 			}
-			delete(a.diagnostics, lsp.URI(old))
+			delete(a.diagnostics, a.lspURI(old))
 			d.Path = path
 			delete(a.highlightPending, d)
 			a.scheduleHighlight(d)

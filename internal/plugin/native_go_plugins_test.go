@@ -24,7 +24,11 @@ func buildNativeGoPluginForTest(t *testing.T, id string) string {
 	if err := os.MkdirAll(dest, 0700); err != nil {
 		t.Fatal(err)
 	}
-	binPath := filepath.Join(dest, id)
+	binName := id
+	if goruntime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(dest, binName)
 	cmd := exec.Command("go", "build", "-trimpath", "-o", binPath, "./"+id)
 	cmd.Dir = pluginsRoot
 	if goruntime.GOOS != "darwin" || id != "system-monitor" {

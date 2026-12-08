@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,7 +116,7 @@ func newSSHRunner(opts ConnectOptions, logs *LogBuffer) *sshRunner {
 		resolver: resolver,
 	}
 	r.refreshBinary()
-	if opts.Config.EffectiveSSHControlMaster() {
+	if runtime.GOOS != "windows" && opts.Config.EffectiveSSHControlMaster() {
 		dir := filepath.Join(os.TempDir(), fmt.Sprintf("sb-ctl-%d", os.Getuid()))
 		if err := os.MkdirAll(dir, 0700); err == nil {
 			_ = os.Chmod(dir, 0700)

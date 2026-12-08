@@ -3,6 +3,7 @@ package terminal
 import (
 	"image/color"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,9 @@ import (
 )
 
 func TestPTYInteractiveResizeAndInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	output := make(chan []byte, 256)
 	exited := make(chan error, 1)
 	s, e := Start("/bin/sh", t.TempDir(), 80, 12, func(p []byte) { output <- p }, func(e error) { exited <- e })
@@ -63,6 +67,9 @@ func TestPTYInteractiveResizeAndInterrupt(t *testing.T) {
 }
 
 func TestPTYMouseReporting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	out := make(chan []byte, 128)
 	s, e := Start("/bin/sh", t.TempDir(), 80, 12, func(p []byte) { out <- p }, func(error) {})
 	if e != nil {
@@ -101,6 +108,9 @@ func TestPTYMouseReporting(t *testing.T) {
 }
 
 func TestSessionDefaultColorsAnswerOSC11Query(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	out := make(chan []byte, 128)
 	s, err := StartWithOptions(StartOptions{
 		Shell:     "/bin/sh",
@@ -290,5 +300,55 @@ func TestRemoteInspectOSCTitleFallback(t *testing.T) {
 	gotIdle := s.Inspect("/bin/bash")
 	if gotIdle.Agent != "" {
 		t.Fatalf("idle shell with stale OSC title must not detect agent, got %+v", gotIdle)
+	}
+}
+
+type blockingWriteBackend struct {
+	*stubPTYBackend
+	writeEntered chan struct{}
+	writeRelease chan struct{}
+	enterOnce    sync.Once
+}
+
+func (b *blockingWriteBackend) Write(p []byte) (int, error) {
+	b.enterOnce.Do(func() { close(b.writeEntered) })
+	<-b.writeRelease
+	return 0, io.ErrClosedPipe
+}
+
+func TestCloseAsyncDoesNotBlockOnStalledBackendWrite(t *testing.T) {
+	be := &blockingWriteBackend{
+		stubPTYBackend: newStubPTYBackend(),
+		writeEntered:   make(chan struct{}),
+		writeRelease:   make(chan struct{}),
+	}
+	s, err := StartBackendWithOptions(be, StartOptions{Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := false
+	if err := s.SendInput("hello", InputOptions{BracketedPaste: &f}); err != nil {
+		t.Fatalf("SendInput: %v", err)
+	}
+	select {
+	case <-be.writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sendLoop to enter Write")
+	}
+
+	start := time.Now()
+	reapDone := s.CloseAsync()
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		close(be.writeRelease)
+		t.Fatalf("CloseAsync blocked caller for %v while Write was stalled", elapsed)
+	}
+
+	// Releasing the stalled Write allows background reapProcess + VT.Close to finish.
+	close(be.writeRelease)
+	select {
+	case <-reapDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background reapDone after Write unblocked")
 	}
 }

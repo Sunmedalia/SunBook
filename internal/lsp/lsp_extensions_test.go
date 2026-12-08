@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -170,7 +171,12 @@ func TestCompletionResolveLosslessRawAndDynamicRegisterAck(t *testing.T) {
 func TestStartCapturesStderrOnInitFailure(t *testing.T) {
 	root := t.TempDir()
 	script := filepath.Join(root, "fail-lsp.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'missing JDK 17 runtime' >&2\nexit 1\n"), 0755); err != nil {
+	body := "#!/bin/sh\necho 'missing JDK 17 runtime' >&2\nexit 1\n"
+	if runtime.GOOS == "windows" {
+		script = filepath.Join(root, "fail-lsp.cmd")
+		body = "@echo off\r\necho missing JDK 17 runtime 1>&2\r\nexit /b 1\r\n"
+	}
+	if err := os.WriteFile(script, []byte(body), 0755); err != nil {
 		t.Fatal(err)
 	}
 	_, err := Start(context.Background(), root, config.Server{Command: script, InitTimeoutSec: 5}, func(Diagnostics) {}, func(string) {})

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -161,7 +162,7 @@ func TestPositionAndResponseShapes(t *testing.T) {
 	if pos.Line != 0 || pos.Character != 4 || Offset(b, pos) != len("中😀a") {
 		t.Fatal(pos)
 	}
-	path := "/tmp/space 中文#%.go"
+	path := filepath.Join(t.TempDir(), "space 中文#%.go")
 	if Path(URI(path)) != path {
 		t.Fatal("URI round trip", URI(path))
 	}

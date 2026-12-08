@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 
@@ -395,31 +397,104 @@ func legacyCtrlByte(code rune) (byte, bool) {
 }
 
 // ParseOSC7Path parses an OSC 7 working directory payload (typically a file://
-// URI) and returns a cleaned local absolute path. Remote hosts and malformed
-// values return an empty string.
+// URI) and returns a cleaned local absolute path for the current runtime OS.
+// Remote hosts and malformed values return an empty string.
 func ParseOSC7Path(raw string) string {
+	return ParseOSC7PathForOS(raw, runtime.GOOS)
+}
+
+// ParseOSC7PathForOS parses an OSC 7 working directory payload or file: URI
+// using the path semantics of goos ("windows" vs POSIX). Empty goos defaults
+// to runtime.GOOS.
+func ParseOSC7PathForOS(raw, goos string) string {
+	return parseOSC7PathForTarget(raw, goos, "")
+}
+
+func parseOSC7PathForTarget(raw, goos, targetHost string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	if strings.HasPrefix(raw, "file:") {
+	if strings.HasPrefix(strings.ToLower(raw), "file:") {
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "file" {
+		if err != nil || !strings.EqualFold(u.Scheme, "file") {
 			return ""
 		}
-		if !isLocalOSC7Host(u.Host) {
+		if !isAllowedOSC7Host(u.Host, targetHost) {
 			return ""
 		}
 		p := u.Path
-		if !filepath.IsAbs(p) {
+		if goos == "windows" {
+			return normalizeWindowsFileURIPath(p)
+		}
+		if !stdpath.IsAbs(p) {
 			return ""
 		}
-		return filepath.Clean(p)
+		return stdpath.Clean(p)
 	}
-	if filepath.IsAbs(raw) {
-		return filepath.Clean(raw)
+	if goos == "windows" {
+		if isWindowsDrivePath(raw) || strings.HasPrefix(raw, `\\`) {
+			return cleanWindowsPath(raw)
+		}
+		return ""
+	}
+	if stdpath.IsAbs(raw) {
+		return stdpath.Clean(raw)
 	}
 	return ""
+}
+
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
+}
+
+func normalizeWindowsFileURIPath(p string) string {
+	if len(p) >= 4 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
+		p = p[1:]
+	} else if len(p) == 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		p = p[1:] + "/"
+	}
+	if !isWindowsDrivePath(p) {
+		return ""
+	}
+	return cleanWindowsPath(p)
+}
+
+func cleanWindowsPath(p string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Clean(filepath.FromSlash(p))
+	}
+	// Deterministic backslash normalization for cross-OS unit tests on Unix.
+	s := strings.ReplaceAll(p, "/", `\`)
+	for strings.Contains(s, `\\`) && !strings.HasPrefix(s, `\\`) {
+		s = strings.ReplaceAll(s, `\\`, `\`)
+	}
+	if len(s) > 3 {
+		s = strings.TrimRight(s, `\`)
+	}
+	return s
+}
+
+func isAllowedOSC7Host(host, targetHost string) bool {
+	if isLocalOSC7Host(host) {
+		return true
+	}
+	if targetHost == "" {
+		return false
+	}
+	if strings.EqualFold(host, targetHost) {
+		return true
+	}
+	shortTarget, _, _ := strings.Cut(targetHost, ".")
+	shortHost, _, _ := strings.Cut(host, ".")
+	return shortTarget != "" && strings.EqualFold(shortHost, shortTarget)
 }
 
 func isLocalOSC7Host(host string) bool {

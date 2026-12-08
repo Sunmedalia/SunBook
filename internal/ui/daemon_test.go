@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -585,6 +586,9 @@ func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
 }
 
 func TestDaemonAttachPreservesTrailingSpaceFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows Win32 paths strip trailing spaces from filenames")
+	}
 	root := t.TempDir()
 	plain := filepath.Join(root, "trailing.txt")
 	spaced := filepath.Join(root, "trailing.txt ")
