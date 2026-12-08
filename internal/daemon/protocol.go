@@ -138,6 +138,7 @@ type HelloRequest struct {
 	PixelHeight     int               `json:"pixelHeight,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
 	ToolEnv         map[string]string `json:"toolEnv,omitempty"`
+	Multiplexer     string            `json:"multiplexer,omitempty"`
 }
 
 type WelcomeResponse struct {
@@ -187,6 +188,7 @@ var clientEnvAllowlist = []string{
 	"TCELL_MOUSE",
 	"SSH_CONNECTION",
 	"SSH_TTY",
+	"SSH_CLIENT",
 	"DISPLAY",
 	"WAYLAND_DISPLAY",
 	"LANG",

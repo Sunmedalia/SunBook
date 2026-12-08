@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/clipboard"
 )
 
 // Attach connects to a running daemon socket and proxies devTty I/O and resize
@@ -35,6 +36,7 @@ func Attach(sockPath, targetDir, targetFile string, devTty tcell.Tty) (DetachPay
 		PixelHeight:     ws.PixelHeight,
 		Env:             CollectClientEnv(),
 		ToolEnv:         CollectClientToolEnv(),
+		Multiplexer:     string(clipboard.DetectMultiplexer(os.Getenv)),
 	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := WriteJSONFrame(conn, FrameHello, hello); err != nil {

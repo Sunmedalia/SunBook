@@ -253,8 +253,18 @@ the highlight visible (Ctrl+C, right-click, or Enter re-copy; Alt+M, Esc, or cli
 the status bar `COPY MODE` badge exits).
 
 Copying reaches your desktop clipboard through a local helper (`pbcopy`,
-`wl-copy`, `xclip`, `xsel`) or the OSC 52 escape. Some browser/web terminals
-ignore OSC 52, so the text never leaves SunBook. For those, turn off
+`wl-copy`, `xclip`, `xsel`) or the OSC 52 escape (including best-effort OSC 52
+for SSH and web terminals that omit capability `52` from Primary DA, plus DCS
+passthrough inside `tmux` and GNU `screen`). When running inside `tmux` (which
+defaults to `set-clipboard external` and `allow-passthrough off`), add
+`set -g allow-passthrough on` (or `set -g set-clipboard on`) to `~/.tmux.conf`
+so OSC 52 reaches the outer terminal. When connecting over SSH from a local
+`tmux` session (where `TMUX` is not forwarded to the remote host), set
+`set -g default-terminal "tmux-256color"` and ensure `tmux-256color` terminfo is
+installed on the remote host; with `TERM=screen-256color` and no `TMUX`/`STY`
+environment variables, SunBook only emits raw OSC 52 rather than `tmux` DCS
+passthrough. Some browser/web terminals ignore OSC 52 (or block clipboard writes
+over plain HTTP), so the text never leaves SunBook. For those, turn off
 **Settings → Mouse Capture** (or press Alt+Shift+M, or run **Preferences: Toggle
 Mouse Capture**): SunBook stops reading the mouse across the entire UI, the
 status bar shows `MOUSE OFF`, and the host terminal's own drag-select and copy

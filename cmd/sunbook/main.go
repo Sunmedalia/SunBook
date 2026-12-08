@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version = "0.5.6"
+	version = "0.5.7"
 	buildID = "dev"
 )
 
@@ -609,6 +609,7 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 					TargetDir:     ac.TargetDir,
 					TargetFile:    ac.TargetFile,
 					ToolEnv:       ac.ToolEnv,
+					Multiplexer:   ac.Multiplexer,
 				}
 				select {
 				case uiAttachCh <- ev:

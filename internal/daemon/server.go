@@ -10,18 +10,20 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/tty"
+	"sunbook/internal/clipboard"
 	"sunbook/internal/terminal"
 )
 
 // AttachConnection carries an initialized remote screen ready to be installed
 // into the UI event loop.
 type AttachConnection struct {
-	Screen     tcell.Screen
-	ColorTTY   *terminal.ColorTty
-	RemoteTTY  *RemoteTty
-	TargetDir  string
-	TargetFile string
-	ToolEnv    map[string]string
+	Screen      tcell.Screen
+	ColorTTY    *terminal.ColorTty
+	RemoteTTY   *RemoteTty
+	TargetDir   string
+	TargetFile  string
+	ToolEnv     map[string]string
+	Multiplexer string
 }
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
@@ -396,12 +398,13 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 		return
 	}
 	ac := AttachConnection{
-		Screen:     screen,
-		ColorTTY:   colorTTY,
-		RemoteTTY:  rt,
-		TargetDir:  CanonicalPath(hello.TargetDir),
-		TargetFile: CanonicalPath(hello.TargetFile),
-		ToolEnv:    FilterToolEnv(hello.ToolEnv),
+		Screen:      screen,
+		ColorTTY:    colorTTY,
+		RemoteTTY:   rt,
+		TargetDir:   CanonicalPath(hello.TargetDir),
+		TargetFile:  CanonicalPath(hello.TargetFile),
+		ToolEnv:     FilterToolEnv(hello.ToolEnv),
+		Multiplexer: string(clipboard.ParseMultiplexer(hello.Multiplexer)),
 	}
 	select {
 	case s.attachCh <- ac:

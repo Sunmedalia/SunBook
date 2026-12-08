@@ -2,6 +2,7 @@ package clipboard
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"runtime"
@@ -10,7 +11,93 @@ import (
 	"time"
 )
 
-const MaxOSC52Bytes = 100 * 1024
+const (
+	MaxOSC52Bytes = 100 * 1024
+	// screenMaxString mirrors legacy GNU screen 4.0.3's MAXSTR (still shipped
+	// as /usr/bin/screen on macOS). StringChar stores at most MAXSTR-1 bytes of
+	// a DCS string before switching to LIT and printing the remainder as plain
+	// text; keep each chunk body <= 252 bytes so body + 4-byte ESC P ... ESC \
+	// wrapper stays within 256 bytes.
+	screenMaxString    = 256
+	screenDCSChunkSize = 252
+)
+
+// Multiplexer identifies a terminal multiplexer wrapping the active session
+// that requires DCS passthrough for OSC 52 sequences.
+type Multiplexer string
+
+const (
+	MultiplexerNone   Multiplexer = ""
+	MultiplexerTmux   Multiplexer = "tmux"
+	MultiplexerScreen Multiplexer = "screen"
+)
+
+// ParseMultiplexer normalizes a serialized multiplexer identifier.
+func ParseMultiplexer(s string) Multiplexer {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(MultiplexerTmux):
+		return MultiplexerTmux
+	case string(MultiplexerScreen):
+		return MultiplexerScreen
+	default:
+		return MultiplexerNone
+	}
+}
+
+// DetectMultiplexer inspects environment variables to determine whether the
+// current client session is running inside tmux or GNU screen.
+//
+// When both TMUX and STY are set (one multiplexer nested inside the other),
+// the environment does not reliably indicate which is innermost because both
+// inherit each other's variables and tmux's default TERM may also be "screen*".
+// In that ambiguous case tmux is assumed; nesting GNU screen inside tmux is
+// not disambiguated.
+func DetectMultiplexer(getenv func(string) string) Multiplexer {
+	if getenv == nil {
+		return MultiplexerNone
+	}
+	if strings.TrimSpace(getenv("TMUX")) != "" {
+		return MultiplexerTmux
+	}
+	if strings.TrimSpace(getenv("STY")) != "" {
+		return MultiplexerScreen
+	}
+	term := strings.ToLower(strings.TrimSpace(getenv("TERM")))
+	if term == "tmux" || strings.HasPrefix(term, "tmux-") {
+		return MultiplexerTmux
+	}
+	return MultiplexerNone
+}
+
+// EncodeOSC52Passthrough returns a DCS-wrapped OSC 52 sequence for tmux or GNU
+// screen. It returns "" when s is empty or mux does not require passthrough.
+func EncodeOSC52Passthrough(s string, mux Multiplexer) string {
+	if s == "" {
+		return ""
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(s))
+	switch mux {
+	case MultiplexerTmux:
+		// tmux DCS passthrough doubles every inner ESC (\x1b -> \x1b\x1b).
+		// Use BEL (\x07) to terminate the inner OSC 52 cleanly inside the DCS.
+		return "\x1bPtmux;\x1b\x1b]52;c;" + encoded + "\x07\x1b\\"
+	case MultiplexerScreen:
+		// GNU screen strips each DCS wrapper and forwards its body; bodies must
+		// stay under screenMaxString-1 bytes, so split into smaller chunks.
+		inner := "\x1b]52;c;" + encoded + "\x07"
+		var b strings.Builder
+		b.Grow(len(inner) + (len(inner)/screenDCSChunkSize+1)*4)
+		for i := 0; i < len(inner); i += screenDCSChunkSize {
+			end := min(i+screenDCSChunkSize, len(inner))
+			b.WriteString("\x1bP")
+			b.WriteString(inner[i:end])
+			b.WriteString("\x1b\\")
+		}
+		return b.String()
+	default:
+		return ""
+	}
+}
 
 type Clipboard struct {
 	mu   sync.Mutex
@@ -24,11 +111,43 @@ func CanOSC52(s string) bool { return len(s) > 0 && len(s) <= MaxOSC52Bytes }
 // instead of local desktop clipboard utilities (e.g. inside an SSH session or
 // when no desktop clipboard helper is available).
 func PreferOSC52() bool {
-	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
+	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CLIENT") != "" {
 		return true
 	}
 	_, write := commands()
 	return len(write) == 0
+}
+
+// SupportsOSC52 reports whether a terminal with the given TERM value can safely
+// receive best-effort OSC 52 clipboard sequences even when it did not advertise
+// feature 52 in Primary Device Attributes (DA1). An empty TERM or legacy/console
+// terminal returns false conservatively.
+func SupportsOSC52(term string) bool {
+	t := strings.ToLower(strings.TrimSpace(term))
+	if t == "" {
+		return false
+	}
+	switch t {
+	case "dumb", "unknown", "network", "dialup", "linux", "ansi", "pcansi", "sun", "sun-color", "cons25", "vt", "wsvt25", "eterm", "eterm-color":
+		return false
+	}
+	if strings.HasPrefix(t, "linux-") ||
+		strings.HasPrefix(t, "ansi-") ||
+		strings.HasPrefix(t, "pcansi-") ||
+		strings.HasPrefix(t, "sun-") ||
+		strings.HasPrefix(t, "cons25") ||
+		strings.HasPrefix(t, "wsvt") ||
+		strings.HasPrefix(t, "eterm-") ||
+		strings.HasSuffix(t, ".linux") ||
+		strings.HasSuffix(t, ".dumb") {
+		return false
+	}
+	// Exclude legacy DEC VT terminals (vt52, vt100, vt220, ...) without excluding
+	// modern VTE-based terminals such as "vte" or "vte-256color".
+	if strings.HasPrefix(t, "vt") && len(t) > 2 && t[2] >= '0' && t[2] <= '9' {
+		return false
+	}
+	return true
 }
 
 // SetInternal records s in the process-local clipboard without invoking any
