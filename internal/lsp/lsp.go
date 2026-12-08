@@ -21,6 +21,7 @@ import (
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 )
 
 type Position struct {
@@ -388,6 +389,78 @@ type Client struct {
 	once           sync.Once
 	failure        sync.Once
 	writeTimeout   time.Duration
+	resolvedPath   string
+	resolvedSource toolpath.Source
+	resolvedDetail string
+	resolvedCmd    string
+	usedFallback   bool
+}
+
+// StartOptions configures layered executable resolution for a local LSP server.
+type StartOptions struct {
+	Resolver      *toolpath.Resolver
+	Trusted       bool
+	PythonPath    string
+	ExtraPaths    []string
+	ToolOverrides map[string]string
+}
+
+// SetResolvedInfo records executable resolution metadata (used by Remote-SSH
+// stream-backed clients as well as local clients).
+func (c *Client) SetResolvedInfo(path string, source toolpath.Source, detail, cmd string, fallback bool) {
+	if c == nil {
+		return
+	}
+	c.handlerMu.Lock()
+	c.resolvedPath = path
+	c.resolvedSource = source
+	c.resolvedDetail = detail
+	c.resolvedCmd = cmd
+	c.usedFallback = fallback
+	c.handlerMu.Unlock()
+}
+
+// ResolvedPath returns the resolved binary path backing this LSP client.
+func (c *Client) ResolvedPath() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.resolvedPath
+}
+
+// ResolvedTag returns the resolution tier badge (e.g. "[project: .venv/bin]").
+func (c *Client) ResolvedTag() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	if c.resolvedSource == "" {
+		return ""
+	}
+	return (toolpath.Resolution{Source: c.resolvedSource, SourceDetail: c.resolvedDetail}).Tag()
+}
+
+// ResolvedCommand returns the command name that matched (may differ from primary when a fallback ran).
+func (c *Client) ResolvedCommand() string {
+	if c == nil {
+		return ""
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.resolvedCmd
+}
+
+// UsedFallback reports whether this client started via a fallback server candidate.
+func (c *Client) UsedFallback() bool {
+	if c == nil {
+		return false
+	}
+	c.handlerMu.RLock()
+	defer c.handlerMu.RUnlock()
+	return c.usedFallback
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server
@@ -428,7 +501,35 @@ func (c *Client) RecentStderr() string {
 }
 
 func Start(parent context.Context, root string, s config.Server, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	expanded, cacheDir, err := config.ExpandServerTemplates(root, s, "")
+	return StartWithOptions(parent, root, s, StartOptions{}, onDiagnostics, onMessage)
+}
+
+// StartWithOptions resolves s (including fallbacks) via opts.Resolver and
+// launches the language server with enriched child PATH and optional server Env.
+func StartWithOptions(parent context.Context, root string, s config.Server, opts StartOptions, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = toolpath.FromContext(parent)
+	}
+	primary, fallbacks := s.ToCandidates()
+	res, err := resolver.Resolve(toolpath.ResolveRequest{
+		Primary:           primary,
+		Fallbacks:         fallbacks,
+		WorkspaceRoot:     root,
+		Trusted:           opts.Trusted,
+		AllowProjectLocal: true,
+		PythonPath:        opts.PythonPath,
+		ExtraPaths:        opts.ExtraPaths,
+		ToolOverrides:     opts.ToolOverrides,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	chosen := s
+	chosen.Command = res.Path
+	chosen.Args = append([]string(nil), res.Args...)
+	expanded, cacheDir, err := config.ExpandServerTemplates(root, chosen, "")
 	if err != nil {
 		return nil, err
 	}
@@ -437,10 +538,11 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 			return nil, fmt.Errorf("create LSP cache directory: %w", err)
 		}
 	}
-	s = expanded
+	chosen = expanded
 	ctx, cancel := context.WithCancel(parent)
-	cmd := exec.CommandContext(ctx, s.Command, s.Args...)
+	cmd := exec.CommandContext(ctx, chosen.Command, chosen.Args...)
 	cmd.Dir = root
+	cmd.Env = toolpath.ApplyEnv(os.Environ(), res.EnvPATH, resolver.ClientEnv(), chosen.Env)
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		cancel()
@@ -460,7 +562,12 @@ func Start(parent context.Context, root string, s config.Server, onDiagnostics f
 		cancel()
 		return nil, e
 	}
-	return startClient(ctx, cancel, root, runtime.GOOS, s, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	client, err := startClient(ctx, cancel, root, runtime.GOOS, chosen, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	if err != nil {
+		return nil, err
+	}
+	client.SetResolvedInfo(res.Path, res.Source, res.SourceDetail, res.Command, res.UsedFallback)
+	return client, nil
 }
 
 // StartStream initializes an LSP client over an already-connected bidirectional

@@ -17,6 +17,7 @@ import (
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
 	"sunbook/internal/text"
+	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
 )
 
@@ -37,6 +38,10 @@ func (m *mockLSPBackend) Target() workspace.Target {
 		t.Host = "devbox"
 	}
 	return t
+}
+
+func (m *mockLSPBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, _ workspace.ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return m.StartLSP(ctx, root, server, onDiagnostics, onMessage)
 }
 
 func (m *mockLSPBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
@@ -391,6 +396,10 @@ type blockingLSPBackend struct {
 	resolveGate   chan struct{}
 	resolveHit    chan struct{}
 	resolveDone   chan struct{}
+}
+
+func (b *blockingLSPBackend) StartLSPWithOptions(ctx context.Context, root string, server config.Server, _ workspace.ToolExecOptions, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
+	return b.StartLSP(ctx, root, server, onDiagnostics, onMessage)
 }
 
 func (b *blockingLSPBackend) StartLSP(ctx context.Context, root string, server config.Server, onDiagnostics func(lsp.Diagnostics), onMessage func(string)) (*lsp.Client, error) {
@@ -905,6 +914,10 @@ func (m *mockRemoteLookPathBackend) Target() workspace.Target {
 		OS:       "linux",
 		Arch:     "amd64",
 	}
+}
+
+func (m *mockRemoteLookPathBackend) ResolveTool(_ context.Context, _ toolpath.ResolveRequest) (toolpath.Resolution, error) {
+	return toolpath.Resolution{}, workspace.ErrUnsupported
 }
 
 func (m *mockRemoteLookPathBackend) LookPath(_ context.Context, cmd string) (string, error) {

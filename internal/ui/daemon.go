@@ -154,6 +154,7 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	ToolEnv       map[string]string
 	Multiplexer   string
 }
 
@@ -324,6 +325,11 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
+	if len(ev.ToolEnv) > 0 {
+		if a.localToolResolver().SetClientEnv(ev.ToolEnv) && !a.isRemote() {
+			a.retryMissingLanguageServers()
+		}
+	}
 	a.checkFiles()
 	a.refreshGit()
 	a.refreshTerminalTheme()

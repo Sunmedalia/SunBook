@@ -3,7 +3,6 @@ package git
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -103,7 +102,7 @@ func FormatHunkPatch(h Hunk) string {
 }
 
 func runWithInput(ctx context.Context, dir, stdin string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--literal-pathspecs", "-C", dir}, args...)...)
+	cmd := gitCommand(ctx, append([]string{"--literal-pathspecs", "-C", dir}, args...)...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

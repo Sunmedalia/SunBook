@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"sunbook/internal/sysmetrics"
+	"sunbook/internal/toolpath"
 )
 
 const MaxTerminalText = 256 * 1024
@@ -348,6 +349,10 @@ func startWorker(entry Entry) (pluginWorker, error) {
 	return startProcess(entry)
 }
 
+func startWorkerWithContext(ctx context.Context, entry Entry) (pluginWorker, error) {
+	return startProcessWithContext(ctx, entry)
+}
+
 type process struct {
 	cmd        *exec.Cmd
 	procHandle *pluginProcHandle
@@ -367,6 +372,10 @@ func (p *process) faultChan() <-chan error   { return p.readErr }
 func (p *process) logString() string         { return p.log.String() }
 
 func startProcess(entry Entry) (*process, error) {
+	return startProcessWithContext(context.Background(), entry)
+}
+
+func startProcessWithContext(ctx context.Context, entry Entry) (*process, error) {
 	current, err := ReadManifest(entry.Directory)
 	if err != nil {
 		return nil, fmt.Errorf("plugin package verification failed: %w", err)
@@ -389,9 +398,17 @@ func startProcess(entry Entry) (*process, error) {
 		}
 	} else {
 		var err error
-		executable, err = exec.LookPath(executable)
-		if err != nil {
-			return nil, err
+		if res, rErr := toolpath.FromContext(ctx).Resolve(toolpath.ResolveRequest{
+			ToolID:            executable,
+			Primary:           toolpath.Candidate{Command: executable},
+			AllowProjectLocal: false,
+		}); rErr == nil {
+			executable = res.Path
+		} else {
+			executable, err = exec.LookPath(executable)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Keep the logical executable path: CPython uses it to detect a virtualenv.
