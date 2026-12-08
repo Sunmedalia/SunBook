@@ -576,7 +576,7 @@ func TestCopyModeNativeSheetSettingsPersistValidateAndDoctor(t *testing.T) {
 		if err := json.Unmarshal(raw, &values); err != nil || len(values["future"]) == 0 {
 			t.Fatalf("SaveCopyModeNativeSheet dropped unknown keys: %s", string(raw))
 		}
-		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+		if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
 			t.Fatalf("SaveCopyModeNativeSheet changed permissions: %v %v", info.Mode().Perm(), err)
 		}
 		if !strings.Contains(Doctor(cfg), "Copy sheet:     "+mode) {
