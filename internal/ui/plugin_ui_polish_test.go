@@ -368,11 +368,11 @@ func TestPluginStoreTwoPaneShowcaseTabsActionsAndThemes(t *testing.T) {
 	a2.showPluginStore()
 	a2.draw()
 	dump := fullScreenDump(a2)
-	if a2.modal == nil || a2.modal.Store == nil {
+	if a2.modal == nil || a2.modal.pluginStore() == nil {
 		t.Fatal("store modal missing Store state")
 	}
-	if a2.modal.Store.DetailRect.W == 0 {
-		t.Fatalf("expected two-pane store showcase on 110x32 screen, got rect=%+v", a2.modal.Store.DetailRect)
+	if a2.modal.pluginStore().DetailRect.W == 0 {
+		t.Fatalf("expected two-pane store showcase on 110x32 screen, got rect=%+v", a2.modal.pluginStore().DetailRect)
 	}
 	// Verify rich showcase content on initial load (first plugin AI Explain selected immediately).
 	for _, want := range []string{"Plugin Store", "All 3", "Avail 2", "Inst 1", "Upd 1", "AI Explain", "Sunmedalia", "Python 3.9+", "Install", "Proxy: Off", "Refresh"} {
@@ -395,32 +395,32 @@ func TestPluginStoreTwoPaneShowcaseTabsActionsAndThemes(t *testing.T) {
 
 	// Pressing Tab cycles filter tabs: all -> available -> installed -> updates -> all.
 	a2.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
-	if a2.modal.Store.Filter != "available" || len(a2.modal.Visible) != 2 {
-		t.Fatalf("Tab to available failed: filter=%q visible=%d", a2.modal.Store.Filter, len(a2.modal.Visible))
+	if a2.modal.pluginStore().Filter != "available" || len(a2.modal.Visible) != 2 {
+		t.Fatalf("Tab to available failed: filter=%q visible=%d", a2.modal.pluginStore().Filter, len(a2.modal.Visible))
 	}
 	a2.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
-	if a2.modal.Store.Filter != "installed" || len(a2.modal.Visible) != 1 || a2.modal.Visible[0].Label != "Markdown Tools" {
-		t.Fatalf("Tab to installed failed: filter=%q visible=%+v", a2.modal.Store.Filter, a2.modal.Visible)
+	if a2.modal.pluginStore().Filter != "installed" || len(a2.modal.Visible) != 1 || a2.modal.Visible[0].Label != "Markdown Tools" {
+		t.Fatalf("Tab to installed failed: filter=%q visible=%+v", a2.modal.pluginStore().Filter, a2.modal.Visible)
 	}
 	a2.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
-	if a2.modal.Store.Filter != "updates" || len(a2.modal.Visible) != 1 || a2.modal.Visible[0].Label != "Markdown Tools" {
-		t.Fatalf("Tab to updates failed: filter=%q visible=%+v", a2.modal.Store.Filter, a2.modal.Visible)
+	if a2.modal.pluginStore().Filter != "updates" || len(a2.modal.Visible) != 1 || a2.modal.Visible[0].Label != "Markdown Tools" {
+		t.Fatalf("Tab to updates failed: filter=%q visible=%+v", a2.modal.pluginStore().Filter, a2.modal.Visible)
 	}
 	a2.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
-	if a2.modal.Store.Filter != "all" {
-		t.Fatalf("Tab wrap to all failed: filter=%q", a2.modal.Store.Filter)
+	if a2.modal.pluginStore().Filter != "all" {
+		t.Fatalf("Tab wrap to all failed: filter=%q", a2.modal.pluginStore().Filter)
 	}
 
 	// Clicking a filter tab with mouse switches directly.
 	a2.draw()
-	for _, tab := range a2.modal.Store.Tabs {
+	for _, tab := range a2.modal.pluginStore().Tabs {
 		if tab.ID == "available" {
 			click(a2, tab.Rect.X+1, tab.Rect.Y)
 			break
 		}
 	}
-	if a2.modal.Store.Filter != "available" {
-		t.Fatalf("clicking Available tab failed: filter=%q", a2.modal.Store.Filter)
+	if a2.modal.pluginStore().Filter != "available" {
+		t.Fatalf("clicking Available tab failed: filter=%q", a2.modal.pluginStore().Filter)
 	}
 
 	// Description search works in addition to Name search.
@@ -443,10 +443,10 @@ func TestPluginStoreTwoPaneShowcaseTabsActionsAndThemes(t *testing.T) {
 			if themeName == "terminal-default" {
 				assertTerminalBackgrounds(t, a)
 			}
-			if sz.X >= pluginStoreSplitMinWidth && a.modal.Store.DetailRect.W == 0 {
+			if sz.X >= pluginStoreSplitMinWidth && a.modal.pluginStore().DetailRect.W == 0 {
 				t.Fatalf("wide screen %v lost split showcase", sz)
 			}
-			if sz.X < pluginStoreSplitMinWidth && a.modal.Store.DetailRect.W != 0 {
+			if sz.X < pluginStoreSplitMinWidth && a.modal.pluginStore().DetailRect.W != 0 {
 				t.Fatalf("narrow screen %v did not collapse to single-pane", sz)
 			}
 		}
@@ -476,7 +476,7 @@ func TestPR7ReviewRegressions(t *testing.T) {
 
 		// Tab still cycles filter tabs without triggering install/manage.
 		a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
-		if a.modal == nil || a.modal.Store == nil || a.modal.Store.Filter != "available" {
+		if a.modal == nil || a.modal.pluginStore() == nil || a.modal.pluginStore().Filter != "available" {
 			t.Fatalf("Tab did not cycle filter tab: %+v", a.modal)
 		}
 
@@ -678,8 +678,8 @@ func TestPR7ReviewRegressions(t *testing.T) {
 		}
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Updates != 0 {
-			t.Fatalf("newer local plugin was misclassified as update: counts=%+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Updates != 0 {
+			t.Fatalf("newer local plugin was misclassified as update: counts=%+v", a.modal.pluginStore().Counts)
 		}
 		dump := fullScreenDump(a)
 		if strings.Contains(dump, "Update available") || !strings.Contains(dump, "newer than Store 1.0.0") {
@@ -687,9 +687,9 @@ func TestPR7ReviewRegressions(t *testing.T) {
 		}
 
 		// Right-pane scrollbar uses a.base background (matching detail pane surface).
-		dr := a.modal.Store.DetailRect
-		if a.modal.Store.DetailLines <= dr.H-4 {
-			t.Fatalf("expected detail overflow for scrollbar check: lines=%d rect=%+v", a.modal.Store.DetailLines, dr)
+		dr := a.modal.pluginStore().DetailRect
+		if a.modal.pluginStore().DetailLines <= dr.H-4 {
+			t.Fatalf("expected detail overflow for scrollbar check: lines=%d rect=%+v", a.modal.pluginStore().DetailLines, dr)
 		}
 		_, sbStyle, _ := a.screen.Get(dr.X+dr.W-1, dr.Y+3)
 		if sbStyle.GetBackground() != a.base.GetBackground() {
@@ -697,10 +697,10 @@ func TestPR7ReviewRegressions(t *testing.T) {
 		}
 
 		// Mouse wheel on left list resets right-pane DetailTop to 0.
-		a.modal.Store.DetailTop = 3
+		a.modal.pluginStore().DetailTop = 3
 		a.mouse(tcell.NewEventMouse(a.modalRect.X+4, a.modal.ListY, tcell.WheelDown, 0))
-		if a.modal.Selected == 0 || a.modal.Store.DetailTop != 0 {
-			t.Fatalf("left-list wheel did not reset DetailTop: sel=%d top=%d", a.modal.Selected, a.modal.Store.DetailTop)
+		if a.modal.Selected == 0 || a.modal.pluginStore().DetailTop != 0 {
+			t.Fatalf("left-list wheel did not reset DetailTop: sel=%d top=%d", a.modal.Selected, a.modal.pluginStore().DetailTop)
 		}
 	})
 }

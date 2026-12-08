@@ -107,10 +107,12 @@ const (
 	MethodGitStashApply      = "git.stashApply"
 	MethodGitStashDrop       = "git.stashDrop"
 
-	MethodLSPOpen    = "lsp.open"
-	MethodLSPClose   = "lsp.close"
-	NotifyLSPStderr  = "lsp.stderr"
-	MethodFormatRuff = "format.ruff"
+	MethodLSPOpen        = "lsp.open"
+	MethodLSPClose       = "lsp.close"
+	NotifyLSPStderr      = "lsp.stderr"
+	MethodFormatRuff     = "format.ruff"
+	MethodFormatExternal = "format.external"
+	MethodFormatCancel   = "format.cancel"
 
 	MethodPTYOpen    = "pty.open"
 	MethodPTYResize  = "pty.resize"
@@ -457,6 +459,17 @@ type FormatRuffParams struct {
 	Content  string                    `json:"content"`
 	Options  workspace.ToolExecOptions `json:"options,omitempty"`
 }
+
+type FormatExternalParams struct {
+	FormatID uint64 `json:"formatID,omitempty"`
+	workspace.FormatRequest
+}
+
+type FormatCancelParams struct {
+	FormatID uint64 `json:"formatID"`
+}
+
+type FormatExternalResult = workspace.FormatResult
 
 // PTY payloads
 type PTYOpenParams struct {

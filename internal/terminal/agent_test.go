@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +200,9 @@ func TestParseLinuxStatPGRP(t *testing.T) {
 }
 
 func TestSendInputRejectsUnbracketedMultilineAndExitsLoopOnShellExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	exited := make(chan error, 1)
 	s, err := Start("/bin/sh", t.TempDir(), 80, 12, func([]byte) {}, func(e error) { exited <- e })
 	if err != nil {
@@ -236,6 +240,9 @@ func TestSendInputRejectsUnbracketedMultilineAndExitsLoopOnShellExit(t *testing.
 }
 
 func TestPTYBracketedPasteSanitizedSendInputAndAgentInspection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	dir := t.TempDir()
 	// Create an executable mock agent named "claude" that enables bracketed paste
 	// (?2004h), sets an OSC title, reads bracketed paste payloads, and echoes them
@@ -350,6 +357,9 @@ while True:
 }
 
 func TestPTYProcessDetectionWithoutOSCTitle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh PTY test")
+	}
 	dir := t.TempDir()
 	// Executable named "codex" that sets NO OSC title — verifies pure syscall
 	// process-table detection on macOS/Linux.

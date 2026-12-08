@@ -99,6 +99,88 @@ type linuxStatSnap struct {
 	cores  []linuxCPUTicks
 }
 
+type windowsCoreTicks struct {
+	idle   uint64
+	kernel uint64
+	user   uint64
+}
+
+type windowsStatSnap struct {
+	hasAgg bool
+	agg    windowsCoreTicks
+	cores  []windowsCoreTicks
+}
+
+func windowsTickPct(prev, cur windowsCoreTicks) (busy, user, sys, idle float64, ok bool) {
+	var dIdle, dKernel, dUser uint64
+	if cur.idle > prev.idle {
+		dIdle = cur.idle - prev.idle
+	}
+	if cur.kernel > prev.kernel {
+		dKernel = cur.kernel - prev.kernel
+	}
+	if cur.user > prev.user {
+		dUser = cur.user - prev.user
+	}
+	var dSys uint64
+	if dKernel > dIdle {
+		dSys = dKernel - dIdle
+	}
+	total := dIdle + dSys + dUser
+	if total == 0 {
+		return 0, 0, 0, 100, false
+	}
+	b := dSys + dUser
+	return math.Round(float64(b)/float64(total)*1000) / 10,
+		math.Round(float64(dUser)/float64(total)*1000) / 10,
+		math.Round(float64(dSys)/float64(total)*1000) / 10,
+		math.Round(float64(dIdle)/float64(total)*1000) / 10,
+		true
+}
+
+func computeWindowsCPUDelta(prev, cur windowsStatSnap) (cpuSnapshot, bool) {
+	if len(prev.cores) > 0 && len(cur.cores) > 0 {
+		n := min(len(prev.cores), len(cur.cores))
+		perCore := make([]coreUsage, 0, n)
+		var aggPrev, aggCur windowsCoreTicks
+		for i := 0; i < n; i++ {
+			cb, cu, cs, cid, cok := windowsTickPct(prev.cores[i], cur.cores[i])
+			if !cok {
+				cb, cu, cs, cid = 0, 0, 0, 100
+			}
+			perCore = append(perCore, coreUsage{
+				Core: i, Percent: cb, UserPercent: cu, SystemPercent: cs, IdlePercent: cid,
+			})
+			aggPrev.idle += prev.cores[i].idle
+			aggPrev.kernel += prev.cores[i].kernel
+			aggPrev.user += prev.cores[i].user
+			aggCur.idle += cur.cores[i].idle
+			aggCur.kernel += cur.cores[i].kernel
+			aggCur.user += cur.cores[i].user
+		}
+		if b, u, s, id, ok := windowsTickPct(aggPrev, aggCur); ok {
+			return cpuSnapshot{
+				Percent:       floatPtr(b),
+				UserPercent:   floatPtr(u),
+				SystemPercent: floatPtr(s),
+				IdlePercent:   floatPtr(id),
+				PerCore:       perCore,
+			}, true
+		}
+	}
+	if prev.hasAgg && cur.hasAgg {
+		if b, u, s, id, ok := windowsTickPct(prev.agg, cur.agg); ok {
+			return cpuSnapshot{
+				Percent:       floatPtr(b),
+				UserPercent:   floatPtr(u),
+				SystemPercent: floatPtr(s),
+				IdlePercent:   floatPtr(id),
+			}, true
+		}
+	}
+	return cpuSnapshot{}, false
+}
+
 func floatPtr(v float64) *float64 {
 	r := math.Round(v*10) / 10
 	return &r
@@ -488,6 +570,7 @@ type metricsCollector struct {
 	initialSampleDelay time.Duration
 	prevDarwin         []darwinCoreTicks
 	prevLinux          *linuxStatSnap
+	prevWindows        *windowsStatSnap
 	prevTime           time.Time
 	lastCPU            *cpuSnapshot
 }

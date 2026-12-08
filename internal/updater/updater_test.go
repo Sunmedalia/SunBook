@@ -2,6 +2,7 @@ package updater
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -25,10 +26,50 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func fakeMagicForOS(goos string) []byte {
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return []byte{0xcf, 0xfa, 0xed, 0xfe}
+	case "windows":
+		return []byte{'M', 'Z', 0x90, 0x00}
+	default:
+		return []byte{0x7f, 'E', 'L', 'F'}
 	}
-	return []byte{0x7f, 'E', 'L', 'F'}
+}
+
+type zipEntry struct {
+	name string
+	mode os.FileMode
+	body []byte
+}
+
+func buildZip(t *testing.T, entries ...zipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{
+			Name:   e.name,
+			Method: zip.Deflate,
+		}
+		if e.mode != 0 {
+			hdr.SetMode(e.mode)
+		} else {
+			hdr.SetMode(0755)
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 {
+			if _, err := w.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 type tarEntry struct {
@@ -146,16 +187,28 @@ func TestParseSHA256SumsValidation(t *testing.T) {
 	validHash := strings.Repeat("a", 64)
 	validHash2 := strings.Repeat("b", 64)
 
-	sums := fmt.Sprintf("%s  sunbook_0.5.6_darwin_arm64.tar.gz\n%s *sunbook_0.5.6_linux_amd64.tar.gz\n", validHash, validHash2)
+	sums := fmt.Sprintf(
+		"%s  sunbook_0.5.6_darwin_arm64.tar.gz\n%s *sunbook_0.5.6_linux_amd64.tar.gz\n%s  sunbook_0.5.6_windows_amd64.zip\n",
+		validHash, validHash2, strings.Repeat("c", 64),
+	)
 	ver, plats, err := ParseSHA256Sums(sums, DefaultRepoURL)
 	if err != nil {
 		t.Fatalf("ParseSHA256Sums valid input failed: %v", err)
 	}
-	if ver != "0.5.6" || len(plats) != 2 {
+	if ver != "0.5.6" || len(plats) != 3 {
 		t.Fatalf("got version=%q plats=%+v", ver, plats)
 	}
 	if plats["darwin/arm64"].URL != DefaultRepoURL+"/releases/download/v0.5.6/sunbook_0.5.6_darwin_arm64.tar.gz" {
 		t.Fatalf("unexpected asset URL: %+v", plats["darwin/arm64"])
+	}
+	if plats["windows/amd64"].URL != DefaultRepoURL+"/releases/download/v0.5.6/sunbook_0.5.6_windows_amd64.zip" {
+		t.Fatalf("unexpected windows asset URL: %+v", plats["windows/amd64"])
+	}
+
+	// Mismatched OS/extension pairs must be ignored.
+	badExt := fmt.Sprintf("%s  sunbook_0.5.6_windows_amd64.tar.gz\n%s  sunbook_0.5.6_linux_amd64.zip\n", validHash, validHash2)
+	if _, _, err := ParseSHA256Sums(badExt, DefaultRepoURL); err == nil {
+		t.Fatal("expected mismatched OS/extension entries to be rejected")
 	}
 
 	mixed := fmt.Sprintf("%s  sunbook_0.5.6_darwin_arm64.tar.gz\n%s  sunbook_0.5.7_linux_amd64.tar.gz\n", validHash, validHash2)
@@ -762,6 +815,9 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 	}
 	linkBin := filepath.Join(linkDir, "sunbook")
 	if err := os.Symlink(realBin, linkBin); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -820,8 +876,90 @@ func TestApplyPreservesSymlinkAndProtectsOnFailure(t *testing.T) {
 	if !bytes.Equal(got, binPayload) {
 		t.Fatalf("realBin not updated")
 	}
-	if realStat, err := os.Stat(realBin); err != nil || realStat.Mode().Perm() != 0750 {
-		t.Fatalf("unexpected permissions after update: %v (err=%v)", realStat.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		if realStat, err := os.Stat(realBin); err != nil || realStat.Mode().Perm() != 0750 {
+			t.Fatalf("unexpected permissions after update: %v (err=%v)", realStat.Mode().Perm(), err)
+		}
+	}
+}
+
+func TestCheckLatestAndApplyWindowsZip(t *testing.T) {
+	goos, goarch := "windows", "amd64"
+	binPayload := append(fakeMagicForOS(goos), []byte("new-sunbook-windows-0.5.6")...)
+	archive := buildZip(t, zipEntry{name: "sunbook.exe", body: binPayload})
+	archiveHash := sha256Hex(archive)
+	archiveName := fmt.Sprintf("sunbook_0.5.6_%s_%s.zip", goos, goarch)
+	sumsBody := fmt.Sprintf("%s  %s\n", archiveHash, archiveName)
+
+	dir := t.TempDir()
+	targetBin := filepath.Join(dir, "sunbook.exe")
+	if err := os.WriteFile(targetBin, []byte("old-windows-0.5.5"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var verifiedPath string
+	u := Updater{
+		RepoURL:        DefaultRepoURL,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		ExecutablePath: targetBin,
+		VerifyBinary: func(_ context.Context, stagedPath, expectedVersion string) error {
+			verifiedPath = stagedPath
+			if expectedVersion != "0.5.6" {
+				t.Fatalf("expectedVersion = %q, want 0.5.6", expectedVersion)
+			}
+			return nil
+		},
+		Client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
+					return makeResponse(r, http.StatusOK, []byte(sumsBody), nil), nil
+				case DefaultRepoURL + "/releases/download/v0.5.6/" + archiveName:
+					return makeResponse(r, http.StatusOK, archive, nil), nil
+				default:
+					return makeResponse(r, http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		},
+	}
+
+	rel, err := u.CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest failed: %v", err)
+	}
+	res, err := u.Apply(context.Background(), rel, "0.5.5", nil)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if !strings.HasSuffix(verifiedPath, ".exe") {
+		t.Fatalf("expected staged Windows binary to end with .exe, got %q", verifiedPath)
+	}
+	if res.ToVersion != "0.5.6" {
+		t.Fatalf("unexpected ApplyResult: %+v", res)
+	}
+	got, err := os.ReadFile(targetBin)
+	if err != nil || !bytes.Equal(got, binPayload) {
+		t.Fatalf("target binary mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// Reject malformed Windows zip archives.
+	badCases := []struct {
+		name    string
+		archive []byte
+	}{
+		{"wrong filename", buildZip(t, zipEntry{name: "sunbook", body: binPayload})},
+		{"extra file", buildZip(t, zipEntry{name: "sunbook.exe", body: binPayload}, zipEntry{name: "README.md", body: []byte("hi")})},
+		{"path traversal", buildZip(t, zipEntry{name: "../sunbook.exe", body: binPayload})},
+		{"symlink entry", buildZip(t, zipEntry{name: "sunbook.exe", mode: os.ModeSymlink | 0777, body: []byte("target")})},
+		{"non-PE magic", buildZip(t, zipEntry{name: "sunbook.exe", body: []byte{0x7f, 'E', 'L', 'F', 1, 2, 3}})},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := extractVerifiedBinary(tc.archive, "windows"); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
 	}
 }
 

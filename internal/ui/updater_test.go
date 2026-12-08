@@ -69,10 +69,10 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 	notes := "### Highlights\n\n- Built-in online self-updater with gh-proxy fallback."
 
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateExecPath = binPath
-	a.appUpdateHTTP = &http.Client{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.execPath = binPath
+	a.updater.httpClient = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.String() {
 			case updater.DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
@@ -104,11 +104,11 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 	}
 	last.Action()
 
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh && a.updater.release != nil }) {
 		t.Fatal("timed out waiting for async update check")
 	}
 	a.draw()
-	if a.modal == nil || a.modal.Update == nil || a.modal.Update.DetailRect.W == 0 {
+	if a.modal == nil || a.modal.appUpdate() == nil || a.modal.appUpdate().DetailRect.W == 0 {
 		t.Fatalf("expected two-pane SunBook Update modal on 110x32 screen, got %+v", a.modal)
 	}
 	dump := fullScreenDump(a)
@@ -146,11 +146,11 @@ func TestAppUpdaterUntrustedProxyBlocksInstallAndSignedProxySucceeds(t *testing.
 
 	var mu sync.Mutex
 	var seenURLs []string
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateExecPath = binPath
-	a.appUpdateVerifyFn = func(context.Context, string, string) error { return nil }
-	a.appUpdateHTTP = &http.Client{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.execPath = binPath
+	a.updater.verifyFn = func(context.Context, string, string) error { return nil }
+	a.updater.httpClient = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
 			u := r.URL.String()
 			mu.Lock()
@@ -175,11 +175,11 @@ func TestAppUpdaterUntrustedProxyBlocksInstallAndSignedProxySucceeds(t *testing.
 	// 1. Without a pinned release public key, fallback proxy manifest is marked untrusted
 	// and all install entry points (list item, Ctrl+D, Apply button) are blocked.
 	a.execute("app.checkUpdate")
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh && a.updater.release != nil }) {
 		t.Fatal("timed out waiting for fallback update check")
 	}
-	if a.appUpdateRelease.Route != updater.RouteGHProxyFallback || a.appUpdateRelease.ChecksumTrusted {
-		t.Fatalf("expected untrusted fallback release, got %+v", a.appUpdateRelease)
+	if a.updater.release.Route != updater.RouteGHProxyFallback || a.updater.release.ChecksumTrusted {
+		t.Fatalf("expected untrusted fallback release, got %+v", a.updater.release)
 	}
 	for _, it := range a.modal.Items {
 		if strings.HasPrefix(it.Label, "Update to") || strings.HasPrefix(it.Label, "Install official") {
@@ -194,21 +194,21 @@ func TestAppUpdaterUntrustedProxyBlocksInstallAndSignedProxySucceeds(t *testing.
 		}
 	}
 	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
-	if a.appUpdateApplying {
+	if a.updater.applying {
 		t.Fatal("Ctrl+D must not start apply on untrusted proxy manifest")
 	}
 
 	// 2. With a pinned release public key + Ctrl+G explicit gh-proxy, signature
 	// verification succeeds, updateUseGHProxy persists, and requests stay on gh-proxy.
-	a.appUpdatePubKey = pub
+	a.updater.pubKey = pub
 	mu.Lock()
 	seenURLs = nil
 	mu.Unlock()
 	a.key(tcell.NewEventKey(tcell.KeyRune, "g", tcell.ModCtrl))
 	if !drainUpdates(a, 2*time.Second, func() bool {
-		return !a.appUpdateLoading && a.appUpdateReleaseFresh && a.appUpdateRelease != nil && a.appUpdateRelease.Route == updater.RouteGHProxy && a.appUpdateRelease.SignatureVerified
+		return !a.updater.loading && a.updater.releaseFresh && a.updater.release != nil && a.updater.release.Route == updater.RouteGHProxy && a.updater.release.SignatureVerified
 	}) {
-		t.Fatalf("timed out waiting for signed gh-proxy reload; release=%+v err=%q", a.appUpdateRelease, a.appUpdateError)
+		t.Fatalf("timed out waiting for signed gh-proxy reload; release=%+v err=%q", a.updater.release, a.updater.errMsg)
 	}
 	cfgLoaded, err := config.Load(cfgPath)
 	if err != nil {
@@ -252,10 +252,10 @@ func TestAppUpdaterRefreshAndErrorDisableStaleInstall(t *testing.T) {
 	releaseBlock := make(chan struct{})
 	archiveRequested := false
 
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateExecPath = binPath
-	a.appUpdateHTTP = &http.Client{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.execPath = binPath
+	a.updater.httpClient = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
 			if strings.HasSuffix(r.URL.String(), ".tar.gz") {
 				mu.Lock()
@@ -288,7 +288,7 @@ func TestAppUpdaterRefreshAndErrorDisableStaleInstall(t *testing.T) {
 
 	// 1. Initial successful check enables install.
 	a.openAppUpdater()
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh }) {
 		t.Fatal("initial update check did not settle")
 	}
 	if !a.canInstallCurrentRelease() {
@@ -312,13 +312,13 @@ func TestAppUpdaterRefreshAndErrorDisableStaleInstall(t *testing.T) {
 	}
 	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
 	a.applyAppUpdate(false)
-	if a.appUpdateApplying {
+	if a.updater.applying {
 		t.Fatal("must not start apply while refresh is in progress")
 	}
 
 	// 3. Let refresh fail with 404; stale install option must stay disabled.
 	close(releaseBlock)
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateError != "" }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.errMsg != "" }) {
 		t.Fatal("expected failed refresh to settle")
 	}
 	if a.canInstallCurrentRelease() {
@@ -334,7 +334,7 @@ func TestAppUpdaterRefreshAndErrorDisableStaleInstall(t *testing.T) {
 	mu.Lock()
 	gotArchiveReq := archiveRequested
 	mu.Unlock()
-	if a.appUpdateApplying || gotArchiveReq {
+	if a.updater.applying || gotArchiveReq {
 		t.Fatal("must not download or apply stale release after failed refresh")
 	}
 }
@@ -355,11 +355,11 @@ func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T)
 	archive, hash := makeUIReleaseArchive(t, "linux", []byte("updated-0.5.6-bytes"))
 	sums := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash)
 
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateExecPath = binPath
-	a.appUpdateVerifyFn = func(context.Context, string, string) error { return nil }
-	a.appUpdateHTTP = &http.Client{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.execPath = binPath
+	a.updater.verifyFn = func(context.Context, string, string) error { return nil }
+	a.updater.httpClient = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.String() {
 			case updater.DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
@@ -400,14 +400,14 @@ func TestAppUpdaterApplyReplacesBinaryAndStopsOnlyIdleOlderDaemons(t *testing.T)
 	}
 
 	a.openAppUpdater()
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh }) {
 		t.Fatal("timed out waiting for check")
 	}
 
 	// Trigger update via Ctrl+D.
 	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
-	if !drainUpdates(a, 3*time.Second, func() bool { return !a.appUpdateApplying && a.appUpdateApplied != nil }) {
-		t.Fatalf("timed out waiting for update apply; err=%q", a.appUpdateError)
+	if !drainUpdates(a, 3*time.Second, func() bool { return !a.updater.applying && a.updater.applied != nil }) {
+		t.Fatalf("timed out waiting for update apply; err=%q", a.updater.errMsg)
 	}
 	gotBin, err := os.ReadFile(binPath)
 	if err != nil || !bytes.Contains(gotBin, []byte("updated-0.5.6-bytes")) {
@@ -537,10 +537,10 @@ func TestAppUpdaterNarrowModalAndReleaseNotesViewer(t *testing.T) {
 	t.Cleanup(func() { SetBuildInfo(prevBuild) })
 
 	a, _ := testApp(t)
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateReleaseFresh = true
-	a.appUpdateRelease = &updater.Release{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.releaseFresh = true
+	a.updater.release = &updater.Release{
 		Version:         "0.5.6",
 		Tag:             "v0.5.6",
 		RepoURL:         updater.DefaultRepoURL,
@@ -597,11 +597,11 @@ func TestAppUpdaterInstallOfficialSameVersionRefusesDowngradingNewerDiskBinary(t
 	archive56, hash56 := makeUIReleaseArchive(t, "linux", []byte("official-0.5.6"+updater.FormatStaticBinaryMetadata("0.5.6", "release")))
 	sums56 := fmt.Sprintf("%s  sunbook_0.5.6_linux_amd64.tar.gz\n", hash56)
 
-	a.appUpdateGOOS = "linux"
-	a.appUpdateGOARCH = "amd64"
-	a.appUpdateExecPath = binPath
-	a.appUpdateVerifyFn = func(context.Context, string, string) error { return nil }
-	a.appUpdateHTTP = &http.Client{
+	a.updater.goos = "linux"
+	a.updater.goarch = "amd64"
+	a.updater.execPath = binPath
+	a.updater.verifyFn = func(context.Context, string, string) error { return nil }
+	a.updater.httpClient = &http.Client{
 		Transport: uiStoreRoundTrip(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.String() {
 			case updater.DefaultRepoURL + "/releases/latest/download/SHA256SUMS":
@@ -616,7 +616,7 @@ func TestAppUpdaterInstallOfficialSameVersionRefusesDowngradingNewerDiskBinary(t
 
 	// 1. Open updater as dev v0.5.6 when disk already holds stamped release v0.5.7.
 	a.openAppUpdater()
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh }) {
 		t.Fatal("timed out waiting for update check")
 	}
 	foundInstallOfficial := false
@@ -633,14 +633,14 @@ func TestAppUpdaterInstallOfficialSameVersionRefusesDowngradingNewerDiskBinary(t
 	// Triggering Install official v0.5.6 sets AllowSameVersion=true, AllowDowngrade=false
 	// so it MUST refuse downgrading the on-disk v0.5.7 binary.
 	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateApplying && a.appUpdateError != "" }) {
-		t.Fatalf("expected downgrade refusal error, applied=%+v err=%q", a.appUpdateApplied, a.appUpdateError)
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.applying && a.updater.errMsg != "" }) {
+		t.Fatalf("expected downgrade refusal error, applied=%+v err=%q", a.updater.applied, a.updater.errMsg)
 	}
-	if a.appUpdateApplied != nil {
-		t.Fatalf("expected apply to fail on newer disk binary, got %+v", a.appUpdateApplied)
+	if a.updater.applied != nil {
+		t.Fatalf("expected apply to fail on newer disk binary, got %+v", a.updater.applied)
 	}
-	if !strings.Contains(a.appUpdateError, "0.5.7") {
-		t.Fatalf("expected error mentioning disk version 0.5.7, got %q", a.appUpdateError)
+	if !strings.Contains(a.updater.errMsg, "0.5.7") {
+		t.Fatalf("expected error mentioning disk version 0.5.7, got %q", a.updater.errMsg)
 	}
 	gotDisk, _ := os.ReadFile(binPath)
 	if !bytes.Equal(gotDisk, newerDisk) {
@@ -654,12 +654,12 @@ func TestAppUpdaterInstallOfficialSameVersionRefusesDowngradingNewerDiskBinary(t
 		t.Fatal(err)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModCtrl))
-	if !drainUpdates(a, 2*time.Second, func() bool { return !a.appUpdateLoading && a.appUpdateReleaseFresh }) {
+	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh }) {
 		t.Fatal("timed out waiting for refresh")
 	}
 	a.key(tcell.NewEventKey(tcell.KeyRune, "d", tcell.ModCtrl))
-	if !drainUpdates(a, 3*time.Second, func() bool { return !a.appUpdateApplying && a.appUpdateApplied != nil }) {
-		t.Fatalf("expected same-version official install to succeed, err=%q", a.appUpdateError)
+	if !drainUpdates(a, 3*time.Second, func() bool { return !a.updater.applying && a.updater.applied != nil }) {
+		t.Fatalf("expected same-version official install to succeed, err=%q", a.updater.errMsg)
 	}
 	gotDisk, _ = os.ReadFile(binPath)
 	if !bytes.Contains(gotDisk, []byte("official-0.5.6")) {

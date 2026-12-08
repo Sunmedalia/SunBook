@@ -47,7 +47,7 @@ while True:
 
 func TestSendToTerminalPluginReviewShellAgentAndChooser(t *testing.T) {
 	a := examplePluginApp(t, "send-to-terminal")
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	status := a.pluginStatuses[0]
 	if status.State != plugin.Disabled || !status.Entry.Manifest.Allows(plugin.ReadDocument) || !status.Entry.Manifest.Allows(plugin.WriteTerminal) || status.Entry.Manifest.Allows(plugin.EditDocument) || status.Entry.Manifest.Allows(plugin.Network) {
 		t.Fatalf("unexpected send-to-terminal permissions or state: %+v", status)
@@ -276,7 +276,7 @@ func TestSendToTerminalPluginReviewShellAgentAndChooser(t *testing.T) {
 
 func TestStartAndDeliverPreservesFocusFalse(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.focus = "editor"
 	out := &pluginOutcome{
 		id:   "send-to-terminal",
@@ -305,7 +305,7 @@ func TestStartAndDeliverPreservesFocusFalse(t *testing.T) {
 
 func TestSendToTerminalToolbarButtonBesideFindAndSmartSend(t *testing.T) {
 	a := examplePluginApp(t, "send-to-terminal")
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	tty, ok := a.screen.Tty()
 	if !ok {
 		t.Fatal("expected mock tty")

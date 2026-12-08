@@ -4,36 +4,35 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/editor"
-	"sunbook/internal/lsp"
 	"sunbook/internal/workspace"
 )
 
-func isPathOrChild(path, root string) bool {
+func (a *App) isPathOrChild(path, root string) bool {
 	if path == "" || root == "" {
 		return false
 	}
-	cleanPath := filepath.Clean(path)
-	cleanRoot := filepath.Clean(root)
+	cleanPath := a.pathClean(path)
+	cleanRoot := a.pathClean(root)
 	if cleanPath == cleanRoot {
 		return true
 	}
+	sep := a.pathSep()
 	prefix := cleanRoot
-	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-		prefix += string(filepath.Separator)
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
 	}
 	return strings.HasPrefix(cleanPath, prefix)
 }
 
-func remapSubpath(path, oldRoot, newRoot string, isDir bool) (string, bool) {
+func (a *App) remapSubpath(path, oldRoot, newRoot string, isDir bool) (string, bool) {
 	if path == "" || oldRoot == "" {
 		return path, false
 	}
-	cleanPath := filepath.Clean(path)
-	cleanOld := filepath.Clean(oldRoot)
+	cleanPath := a.pathClean(path)
+	cleanOld := a.pathClean(oldRoot)
 	if !isDir {
 		if cleanPath == cleanOld {
 			return newRoot, true
@@ -43,29 +42,26 @@ func remapSubpath(path, oldRoot, newRoot string, isDir bool) (string, bool) {
 	if cleanPath == cleanOld {
 		return newRoot, true
 	}
-	if !isPathOrChild(cleanPath, cleanOld) {
+	if !a.isPathOrChild(cleanPath, cleanOld) {
 		return path, false
 	}
-	rel, err := filepath.Rel(cleanOld, cleanPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, err := a.pathRel(cleanOld, cleanPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+a.pathSep()) {
 		return path, false
 	}
-	return filepath.Join(newRoot, rel), true
+	return a.pathJoin(newRoot, rel), true
 }
 
 func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 	for _, d := range a.docs {
-		updated, ok := remapSubpath(d.Path, oldPath, newPath, isDir)
+		updated, ok := a.remapSubpath(d.Path, oldPath, newPath, isDir)
 		if !ok || updated == d.Path {
 			continue
 		}
 		prev := d.Path
-		if c := a.opened[d]; c != nil {
-			c.CloseDocument(prev)
-			delete(a.opened, d)
-		}
-		delete(a.diagnostics, lsp.URI(prev))
-		delete(a.diagnosticCache, d)
+		a.closeDocLSPBindings(d, prev)
+		a.clearDocDiagnostics(d, a.lspURI(prev))
+		a.clearInlayHints(d)
 		delete(a.fileStates, d)
 		delete(a.highlightPending, d)
 		a.onGitDocumentClosed(d)
@@ -84,7 +80,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 		a.onGitDocumentActivated(d)
 	}
 	for i, recent := range a.recentFiles {
-		if updated, ok := remapSubpath(recent, oldPath, newPath, isDir); ok {
+		if updated, ok := a.remapSubpath(recent, oldPath, newPath, isDir); ok {
 			a.recentFiles[i] = updated
 		}
 	}
@@ -92,7 +88,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 		if len(a.expanded) > 0 {
 			next := make(map[string]bool, len(a.expanded))
 			for p, open := range a.expanded {
-				if updated, ok := remapSubpath(p, oldPath, newPath, true); ok {
+				if updated, ok := a.remapSubpath(p, oldPath, newPath, true); ok {
 					next[updated] = open
 				} else {
 					next[p] = open
@@ -101,7 +97,7 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 			a.expanded = next
 		}
 		for doc, dir := range a.newFileDirs {
-			if updated, ok := remapSubpath(dir, oldPath, newPath, true); ok {
+			if updated, ok := a.remapSubpath(dir, oldPath, newPath, true); ok {
 				a.newFileDirs[doc] = updated
 			}
 		}
@@ -129,10 +125,11 @@ func (a *App) renameExplorerSelected() {
 	}
 	isDir := info.IsDir
 	const defaultHint = "Enter renames · Ctrl+U clears · Esc cancels"
+	srcBase := a.pathBase(src)
 	m := &modal{
-		Title:        "Rename " + filepath.Base(src),
-		Input:        filepath.Base(src),
-		Placeholder:  "New name for " + filepath.Base(src),
+		Title:        "Rename " + srcBase,
+		Input:        srcBase,
+		Placeholder:  "New name for " + srcBase,
 		Hint:         defaultHint,
 		InputEnabled: true,
 		Compact:      true,
@@ -144,23 +141,23 @@ func (a *App) renameExplorerSelected() {
 			m.Hint = "Enter a new name"
 			return
 		}
-		dst := a.resolveTargetPath(filepath.Dir(src), raw)
+		dst := a.resolveTargetPath(a.pathDir(src), raw)
 		if dst == src {
-			a.modal = nil
+			a.closeModal(true)
 			return
 		}
 		if !a.withinRoot(dst) || dst == a.root {
 			m.Hint = "Destination must stay inside the workspace"
 			return
 		}
-		if isDir && isPathOrChild(dst, src) {
+		if isDir && a.isPathOrChild(dst, src) {
 			m.Hint = "Cannot rename a folder into itself"
 			return
 		}
 		if dstInfo, err := ws.Lstat(a.ctx, dst); err == nil {
-			caseOnly := filepath.Dir(src) == filepath.Dir(dst) &&
-				strings.EqualFold(filepath.Base(src), filepath.Base(dst)) &&
-				filepath.Base(src) != filepath.Base(dst) &&
+			caseOnly := a.pathDir(src) == a.pathDir(dst) &&
+				strings.EqualFold(a.pathBase(src), a.pathBase(dst)) &&
+				a.pathBase(src) != a.pathBase(dst) &&
 				info.SameFile(dstInfo)
 			if !caseOnly {
 				m.Hint = "Destination already exists; choose another name"
@@ -174,8 +171,8 @@ func (a *App) renameExplorerSelected() {
 			if d.Path == "" {
 				continue
 			}
-			inDst := d.Path == dst || (isDir && isPathOrChild(d.Path, dst))
-			inSrc := d.Path == src || (isDir && isPathOrChild(d.Path, src))
+			inDst := d.Path == dst || (isDir && a.isPathOrChild(d.Path, dst))
+			inSrc := d.Path == src || (isDir && a.isPathOrChild(d.Path, src))
 			if inDst && !inSrc {
 				m.Hint = "Destination matches an already open tab"
 				return
@@ -195,18 +192,18 @@ func (a *App) renameExplorerSelected() {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		a.remapOpenPaths(src, dst, isDir)
-		a.expandAncestors(filepath.Dir(dst))
+		a.expandAncestors(a.pathDir(dst))
 		a.treePath = dst
 		if isDir {
 			a.newFileDir = dst
 		} else {
-			a.newFileDir = filepath.Dir(dst)
+			a.newFileDir = a.pathDir(dst)
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		a.notify("Renamed to " + a.directoryLabel(dst))
@@ -238,9 +235,10 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 		return
 	}
 	isDir := info.IsDir
-	initial := filepath.Base(src)
-	if rel, err := filepath.Rel(a.root, src); err == nil {
-		initial = filepath.ToSlash(rel)
+	srcBase := a.pathBase(src)
+	initial := srcBase
+	if rel, err := a.pathRel(a.root, src); err == nil {
+		initial = a.pathToSlash(rel)
 	}
 	const moveHint = "Enter moves · Tab Copy · Esc cancels"
 	const copyHint = "Enter copies · Tab Move · Esc cancels"
@@ -252,10 +250,10 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 	}
 	applyMode := func() {
 		if copyMode {
-			m.Title = "Copy " + filepath.Base(src)
+			m.Title = "Copy " + srcBase
 			m.Hint = copyHint
 		} else {
-			m.Title = "Move " + filepath.Base(src)
+			m.Title = "Move " + srcBase
 			m.Hint = moveHint
 		}
 	}
@@ -271,12 +269,12 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			m.Hint = "Enter a destination path"
 			return
 		}
-		trailingSep := hasTrailingPathSeparator(raw)
+		trailingSep := a.hasTrailingPathSep(raw)
 		dst := a.resolveTargetPath(a.root, raw)
 		if trailingSep {
-			dst = filepath.Join(dst, filepath.Base(src))
+			dst = a.pathJoin(dst, srcBase)
 		} else if st, err := ws.Stat(a.ctx, dst); err == nil && st.IsDir && dst != src {
-			dst = filepath.Join(dst, filepath.Base(src))
+			dst = a.pathJoin(dst, srcBase)
 		}
 		if !a.withinRoot(dst) || dst == a.root {
 			m.Hint = "Destination must stay inside the workspace"
@@ -286,7 +284,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			m.Hint = "Choose a different destination path"
 			return
 		}
-		if isDir && isPathOrChild(dst, src) {
+		if isDir && a.isPathOrChild(dst, src) {
 			m.Hint = "Cannot move or copy a folder into itself"
 			return
 		}
@@ -301,8 +299,8 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 			if d.Path == "" {
 				continue
 			}
-			inDst := d.Path == dst || (isDir && isPathOrChild(d.Path, dst))
-			inSrc := !copyMode && (d.Path == src || (isDir && isPathOrChild(d.Path, src)))
+			inDst := d.Path == dst || (isDir && a.isPathOrChild(d.Path, dst))
+			inSrc := !copyMode && (d.Path == src || (isDir && a.isPathOrChild(d.Path, src)))
 			if inDst && !inSrc {
 				m.Hint = "Destination matches an already open tab"
 				return
@@ -334,20 +332,20 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		if !copyMode {
 			a.remapOpenPaths(src, dst, isDir)
 		}
-		a.expandAncestors(filepath.Dir(dst))
+		a.expandAncestors(a.pathDir(dst))
 		a.treePath = dst
 		if isDir {
 			a.newFileDir = dst
 		} else {
-			a.newFileDir = filepath.Dir(dst)
+			a.newFileDir = a.pathDir(dst)
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		if copyMode {
@@ -375,7 +373,7 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 	count, capped, _ := ws.CountEntries(a.ctx, path, 1000)
 	dirtyCount := 0
 	for _, d := range a.docs {
-		if isPathOrChild(d.Path, path) && d.Dirty() {
+		if a.isPathOrChild(d.Path, path) && d.Dirty() {
 			dirtyCount++
 		}
 	}
@@ -411,7 +409,7 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 				}
 				kept := false
 				for _, d := range append([]*editor.Document(nil), a.docs...) {
-					if !isPathOrChild(d.Path, path) {
+					if !a.isPathOrChild(d.Path, path) {
 						continue
 					}
 					if d.Dirty() {
@@ -423,17 +421,17 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 					}
 				}
 				for i := len(a.recentFiles) - 1; i >= 0; i-- {
-					if isPathOrChild(a.recentFiles[i], path) {
+					if a.isPathOrChild(a.recentFiles[i], path) {
 						a.recentFiles = append(a.recentFiles[:i], a.recentFiles[i+1:]...)
 					}
 				}
 				for p := range a.expanded {
-					if isPathOrChild(p, path) {
+					if a.isPathOrChild(p, path) {
 						delete(a.expanded, p)
 					}
 				}
-				if isPathOrChild(a.newFileDir, path) {
-					parent := filepath.Dir(path)
+				if a.isPathOrChild(a.newFileDir, path) {
+					parent := a.pathDir(path)
 					if a.withinRoot(parent) {
 						a.newFileDir = parent
 					} else {
@@ -441,20 +439,20 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 					}
 				}
 				for doc, dir := range a.newFileDirs {
-					if isPathOrChild(dir, path) {
+					if a.isPathOrChild(dir, path) {
 						a.newFileDirs[doc] = a.root
 					}
 				}
 				a.treePath = ""
 				a.scanTree()
 				a.refreshGit()
-				if a.searchQuery != "" {
+				if a.search.query != "" {
 					a.startWorkspaceSearch()
 				}
 				if a.sidebar && a.sidebarView == "Explorer" {
 					a.focus = "tree"
 				}
-				message := "Deleted folder " + filepath.Base(path)
+				message := "Deleted folder " + a.pathBase(path)
 				if kept {
 					message += " · unsaved edits kept open"
 				}

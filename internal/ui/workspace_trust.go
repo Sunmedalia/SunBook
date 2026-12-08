@@ -9,7 +9,6 @@ import (
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
-	gitservice "sunbook/internal/git"
 )
 
 func canonicalFolderPath(path string) string {
@@ -44,9 +43,9 @@ func (a *App) canonicalFolderPath(dir string) string {
 		return canonicalFolderPath(dir)
 	}
 	if a.isRemote() {
-		clean := stdpath.Clean(dir)
+		clean := a.pathClean(dir)
 		if real, err := a.workspace().EvalSymlinks(a.ctx, clean); err == nil && real != "" {
-			clean = stdpath.Clean(real)
+			clean = a.pathClean(real)
 		}
 		return clean
 	}
@@ -194,34 +193,10 @@ const gitReadOnlyDisabledMessage = "Git is disabled in Read-Only mode · trust f
 func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
 	if ro {
-		a.replaceSeq++
-		a.stopAllLanguageServers()
-		a.cancelCompletion()
-		a.clearLSPFloats()
-		a.cancelLSPNavigation()
-		a.completion = nil
-		a.completionDue = zeroTime
-		a.clearInlineCompletion()
-		a.gitSeq++
-		a.git = gitservice.Status{}
-		a.gitError = gitReadOnlyDisabledMessage
-		a.gitReading = false
-		a.gitViewSeq++
-		a.comparison = nil
-		a.gitLogSeq++
-		a.gitLog = nil
-		a.gitLogReading = false
-		a.gitLogLoaded = false
-		a.gitLogError = ""
-		a.resetGitUX()
-		if a.focus == "gitMessage" {
-			a.focus = "git"
-		} else if a.focus == "diff" {
-			a.focus = "editor"
-		}
-	} else if a.gitError == gitReadOnlyDisabledMessage {
-		a.gitError = ""
+		a.search.bumpReplaceSeq()
+		a.setLSPReadOnly()
 	}
+	a.setGitReadOnly(ro)
 	a.syncWatchDirs()
 	a.updateWindowTitle()
 	a.invalidate()
@@ -231,7 +206,7 @@ func (a *App) updateWindowTitle() {
 	if a.screen == nil {
 		return
 	}
-	title := "SunBook — " + filepath.Base(a.root)
+	title := "SunBook — " + a.pathBase(a.root)
 	if t := a.workspace().Target(); t.IsRemote {
 		title += " [SSH: " + t.Authority() + "]"
 	}
@@ -272,7 +247,7 @@ func readOnlyBlockedCommand(id string) bool {
 
 func (a *App) trustCurrentFolder() {
 	if !a.readOnly && a.isFolderTrusted(a.root) {
-		a.notify("Folder " + filepath.Base(a.root) + " is already trusted (Edit mode)")
+		a.notify("Folder " + a.pathBase(a.root) + " is already trusted (Edit mode)")
 		return
 	}
 	a.promptTrustFolder(a.root, true)
@@ -346,15 +321,15 @@ func (a *App) openWorkspaceFolder(path string) error {
 	resolved = a.canonicalFolderPath(resolved)
 	if resolved == a.canonicalFolderPath(a.root) {
 		if !a.readOnly {
-			a.modal = nil
-			a.notify("Already open: " + filepath.Base(resolved))
+			a.closeModal(true)
+			a.notify("Already open: " + a.pathBase(resolved))
 			return nil
 		}
 		a.promptTrustFolder(resolved, true)
 		return nil
 	}
 	if a.isFolderTrusted(resolved) {
-		a.modal = nil
+		a.closeModal(true)
 		a.confirmAndSwitchWorkspace(resolved, false, false)
 		return nil
 	}
@@ -364,7 +339,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 
 func (a *App) promptTrustFolder(dir string, current bool) {
 	dir = a.canonicalFolderPath(dir)
-	name := filepath.Base(dir)
+	name := a.pathBase(dir)
 	if name == "" || name == "." {
 		name = dir
 	}
@@ -462,11 +437,9 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	if saveOutgoing {
 		_ = a.saveSession()
 	}
-	a.stopAllLanguageServers()
-	a.bumpWorkspaceGeneration()
-	a.replaceSeq++
-	a.lastPluginResult = nil
-	a.markdownPreview = nil
+	a.resetLSPForWorkspaceSwitch()
+	a.resetPluginsForWorkspaceSwitch()
+	a.search.resetForWorkspaceSwitch()
 	a.fileStates = nil
 	a.maintenanceDue = nil
 	a.highlight = map[*editor.Document]highlights{}
@@ -482,59 +455,14 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
 	a.overlays = newOverlayCompositor()
-	a.clearLSPFloats()
-	a.cancelLSPNavigation()
-	a.jumpList = jumpHistory{}
-	a.semanticSel = semanticSelectionState{}
 	a.closeTerminals()
 	a.root = path
 	a.readOnly = readOnly
 	a.invalidateEditorConfigCache()
 	a.syncWatchDirs()
 	a.updateWindowTitle()
-	a.clearWorkspaceSearch()
-	a.git = gitservice.Status{}
-	a.gitError = ""
-	a.gitSelected = 0
-	a.gitTop = 0
-	a.gitGroupFocus = ""
-	a.gitCollapsed = nil
-	a.gitMessageTop = 0
-	a.gitMessage, a.gitFilter, a.gitActionError = "", "", ""
-	a.gitMessageCursor, a.gitFilterCursor = 0, 0
-	a.gitViewSeq++
-	a.comparison = nil
-	a.gitLogSeq++
-	a.gitLog = nil
-	a.gitLogNode = ""
-	a.gitLogOpen = nil
-	a.gitLogCollapsed = nil
-	a.gitLogPath = ""
-	a.gitLogError = ""
-	a.gitLogSelected = 0
-	a.gitLogTop = 0
-	a.gitLogReading = false
-	a.gitLogLoaded = false
-	a.gitLogRefreshed = zeroTime
-	a.gitLogExpanded = false
-	a.resetGitUX()
-	if a.treeIndexCancel != nil {
-		a.treeIndexCancel()
-	}
-	a.treeIndexSeq++
-	a.treeIndexReady = false
-	a.treeIndexLoading = false
-	a.setTreeIndex(fileIndex{})
-	a.treeIndexReady = false
-	a.treeAll = nil
-	a.tree = nil
-	a.treeQuery = ""
-	a.treeQueryCursor = 0
-	a.treeTop = 0
-	a.treeSelected = 0
-	a.treePath, a.newFileDir = "", ""
-	a.treeRevealPath = ""
-	a.newFileDirs = nil
+	a.resetGitForWorkspaceSwitch()
+	a.resetExplorerForWorkspaceSwitch(path)
 	a.docs = nil
 	a.fileStates = nil
 	a.clearPreviewState()
@@ -546,7 +474,6 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.active = 0
 	a.initPaneTree()
 	a.syncLegacyMirrors()
-	a.expanded = map[string]bool{path: true}
 	if !a.restoreSession() {
 		d := editor.New()
 		d.SetStore(a.workspace().FileStore())
@@ -559,16 +486,13 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		a.localRoot = path
 	}
 	a.scanTree()
-	a.gitSeq++
-	a.gitBusy = false
-	a.gitReading = false
-	a.refreshGit()
+	a.finishGitWorkspaceSwitch()
 	a.syncDaemonState(true)
 	if readOnly {
-		a.notify("Opened folder " + filepath.Base(path) + " (Read-Only · click READ-ONLY to trust)")
+		a.notify("Opened folder " + a.pathBase(path) + " (Read-Only · click READ-ONLY to trust)")
 	} else if trustSaveErr != nil {
-		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode · session trust only: " + trustSaveErr.Error() + ")")
+		a.notify("Opened folder " + a.pathBase(path) + " (Edit mode · session trust only: " + trustSaveErr.Error() + ")")
 	} else {
-		a.notify("Opened folder " + filepath.Base(path) + " (Edit mode)")
+		a.notify("Opened folder " + a.pathBase(path) + " (Edit mode)")
 	}
 }

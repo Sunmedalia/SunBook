@@ -3,6 +3,7 @@ package lsp
 import (
 	"encoding/json"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -34,6 +35,85 @@ type FileSystemWatcher struct {
 	Kind    int
 }
 
+// DocumentFilter matches documents for dynamic LSP capability registrations.
+type DocumentFilter struct {
+	Language string `json:"language,omitempty"`
+	Scheme   string `json:"scheme,omitempty"`
+	Pattern  string `json:"pattern,omitempty"`
+}
+
+func (f *DocumentFilter) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var lang string
+		if err := json.Unmarshal(data, &lang); err != nil {
+			return err
+		}
+		*f = DocumentFilter{Language: lang}
+		return nil
+	}
+	type alias DocumentFilter
+	var obj alias
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*f = DocumentFilter(obj)
+	return nil
+}
+
+type completionProviderOptions struct {
+	DocumentSelector  []DocumentFilter `json:"documentSelector,omitempty"`
+	TriggerCharacters []string         `json:"triggerCharacters"`
+	ResolveProvider   bool             `json:"resolveProvider"`
+}
+
+func matchesDocumentSelector(filters []DocumentFilter, root, path, langID string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	cleanPath := ""
+	if path != "" {
+		cleanPath = filepath.Clean(path)
+	}
+	for _, f := range filters {
+		if f.Scheme != "" && f.Scheme != "*" && f.Scheme != "file" {
+			continue
+		}
+		if f.Language != "" && f.Language != "*" {
+			if langID == "" || langID != f.Language {
+				continue
+			}
+		}
+		if f.Pattern != "" {
+			if cleanPath == "" || !matchLSPWatcher(FileSystemWatcher{
+				BaseDir: root,
+				Pattern: f.Pattern,
+				Kind:    WatchKindAll,
+			}, cleanPath) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *Client) sortedDynamicCompletionLocked() []completionProviderOptions {
+	if len(c.dynamicCompletion) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(c.dynamicCompletion))
+	for id := range c.dynamicCompletion {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]completionProviderOptions, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, c.dynamicCompletion[id])
+	}
+	return out
+}
+
 func (c *Client) registerCapability(params json.RawMessage) {
 	var payload struct {
 		Registrations []struct {
@@ -45,17 +125,41 @@ func (c *Client) registerCapability(params json.RawMessage) {
 	if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
 		return
 	}
+	compChanged := false
 	for _, reg := range payload.Registrations {
-		if reg.Method != "workspace/didChangeWatchedFiles" || reg.ID == "" {
+		if reg.ID == "" {
 			continue
 		}
-		watchers := parseFileSystemWatchers(reg.RegisterOptions, c.root)
-		c.handlerMu.Lock()
-		if c.watchedFiles == nil {
-			c.watchedFiles = make(map[string][]FileSystemWatcher)
+		switch reg.Method {
+		case "workspace/didChangeWatchedFiles":
+			watchers := parseFileSystemWatchers(reg.RegisterOptions, c.root)
+			c.handlerMu.Lock()
+			if c.watchedFiles == nil {
+				c.watchedFiles = make(map[string][]FileSystemWatcher)
+			}
+			c.watchedFiles[reg.ID] = watchers
+			c.handlerMu.Unlock()
+		case "textDocument/completion":
+			var opts completionProviderOptions
+			if len(reg.RegisterOptions) > 0 {
+				_ = json.Unmarshal(reg.RegisterOptions, &opts)
+			}
+			c.handlerMu.Lock()
+			if c.dynamicCompletion == nil {
+				c.dynamicCompletion = make(map[string]completionProviderOptions)
+			}
+			c.dynamicCompletion[reg.ID] = opts
+			compChanged = true
+			c.handlerMu.Unlock()
 		}
-		c.watchedFiles[reg.ID] = watchers
-		c.handlerMu.Unlock()
+	}
+	if compChanged {
+		c.handlerMu.RLock()
+		cb := c.onCapabilityChange
+		c.handlerMu.RUnlock()
+		if cb != nil {
+			cb()
+		}
 	}
 }
 
@@ -69,13 +173,27 @@ func (c *Client) unregisterCapability(params json.RawMessage) {
 	if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
 		return
 	}
+	compChanged := false
+	var cb func()
 	c.handlerMu.Lock()
 	for _, unreg := range payload.Unregistrations {
 		if unreg.Method == "workspace/didChangeWatchedFiles" || unreg.Method == "" {
 			delete(c.watchedFiles, unreg.ID)
 		}
+		if unreg.Method == "textDocument/completion" || unreg.Method == "" {
+			if _, exists := c.dynamicCompletion[unreg.ID]; exists {
+				delete(c.dynamicCompletion, unreg.ID)
+				compChanged = true
+			}
+		}
+	}
+	if compChanged {
+		cb = c.onCapabilityChange
 	}
 	c.handlerMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func parseFileSystemWatchers(raw json.RawMessage, defaultRoot string) []FileSystemWatcher {
@@ -258,7 +376,7 @@ func matchLSPWatcher(w FileSystemWatcher, cleanPath string) bool {
 				return true
 			}
 		} else {
-			if ok, _ := filepath.Match(p, baseName); ok {
+			if matchLSPGlobSegment(p, baseName) {
 				return true
 			}
 		}
@@ -317,12 +435,126 @@ func matchSegments(pSegs, sSegs []string) bool {
 		if len(sSegs) == 0 {
 			return false
 		}
-		ok, err := filepath.Match(pSegs[0], sSegs[0])
-		if err != nil || !ok {
+		if !matchLSPGlobSegment(pSegs[0], sSegs[0]) {
 			return false
 		}
 		pSegs = pSegs[1:]
 		sSegs = sSegs[1:]
 	}
 	return len(sSegs) == 0
+}
+
+// matchLSPGlobSegment matches a single path segment against an LSP 3.17 glob
+// segment supporting '*', '?', backslash escapes, and character classes with
+// both LSP '[!...]' and '[^...]' negation syntax.
+func matchLSPGlobSegment(pattern, name string) bool {
+	p := []rune(pattern)
+	s := []rune(name)
+	pi, si := 0, 0
+	starP, starS := -1, -1
+
+	for si < len(s) {
+		if pi < len(p) {
+			switch p[pi] {
+			case '*':
+				starP = pi
+				starS = si
+				pi++
+				continue
+			case '?':
+				pi++
+				si++
+				continue
+			case '[':
+				matched, nextP, ok := matchLSPCharClass(p, pi, s[si])
+				if !ok {
+					return false
+				}
+				if matched {
+					pi = nextP
+					si++
+					continue
+				}
+			case '\\':
+				if pi+1 >= len(p) {
+					return false
+				}
+				if p[pi+1] == s[si] {
+					pi += 2
+					si++
+					continue
+				}
+			default:
+				if p[pi] == s[si] {
+					pi++
+					si++
+					continue
+				}
+			}
+		}
+		if starP >= 0 {
+			starS++
+			si = starS
+			pi = starP + 1
+			continue
+		}
+		return false
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func matchLSPCharClass(p []rune, start int, ch rune) (matched bool, next int, ok bool) {
+	i := start + 1
+	if i >= len(p) {
+		return false, 0, false
+	}
+	negate := false
+	if p[i] == '!' || p[i] == '^' {
+		negate = true
+		i++
+	}
+	if i >= len(p) {
+		return false, 0, false
+	}
+	inClass := false
+	first := true
+	for i < len(p) {
+		if p[i] == ']' && !first {
+			if negate {
+				inClass = !inClass
+			}
+			return inClass, i + 1, true
+		}
+		first = false
+		lo := p[i]
+		if lo == '\\' {
+			i++
+			if i >= len(p) {
+				return false, 0, false
+			}
+			lo = p[i]
+		}
+		i++
+		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+			i++ // skip '-'
+			hi := p[i]
+			if hi == '\\' {
+				i++
+				if i >= len(p) {
+					return false, 0, false
+				}
+				hi = p[i]
+			}
+			i++
+			if lo <= hi && ch >= lo && ch <= hi {
+				inClass = true
+			}
+		} else if ch == lo {
+			inClass = true
+		}
+	}
+	return false, 0, false
 }

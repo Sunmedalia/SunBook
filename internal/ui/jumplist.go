@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -216,11 +215,14 @@ func (a *App) workspaceSymbolClients() ([]*lsp.Client, bool) {
 	var out []*lsp.Client
 	hasAnyClient := false
 	if a.view() != nil {
-		if c := a.opened[a.view().Doc]; c != nil {
+		for _, b := range a.docLSPBindings(a.view().Doc) {
+			if b.Client == nil {
+				continue
+			}
 			hasAnyClient = true
-			if c.Supports("workspaceSymbolProvider") {
-				seen[c] = true
-				out = append(out, c)
+			if !seen[b.Client] && b.Supports("workspaceSymbolProvider") {
+				seen[b.Client] = true
+				out = append(out, b.Client)
 			}
 		}
 	}
@@ -266,11 +268,11 @@ func (a *App) workspaceSymbols() {
 			if sym.Container != "" {
 				label = sym.Container + "." + sym.Name
 			}
-			path := lsp.Path(sym.URI)
+			path := a.lspPath(sym.URI)
 			rel := path
 			if path != "" {
-				if r, err := filepath.Rel(a.root, path); err == nil {
-					rel = filepath.ToSlash(r)
+				if r, err := a.pathRel(a.root, path); err == nil {
+					rel = a.pathToSlash(r)
 				}
 			}
 			if q != "" && !fuzzy(label, q) && !fuzzy(sym.Name, q) && !fuzzy(rel, q) {
@@ -371,7 +373,7 @@ func (a *App) workspaceSymbols() {
 		InputEnabled: true,
 		Filter:       false,
 		Placeholder:  "Type symbol name…",
-		Preview:      newPickerPreview(),
+		Content:      newPickerPreview(),
 		Hint:         "Type to filter workspace symbols · Enter jumps · Esc closes",
 	}
 	m.Changed = func(q string) {

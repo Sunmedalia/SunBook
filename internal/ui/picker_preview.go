@@ -40,6 +40,7 @@ type pickerPreviewData struct {
 }
 
 type pickerPreview struct {
+	baseModalContent
 	Enabled      bool
 	Rect         rect
 	Seq          int
@@ -64,7 +65,45 @@ type pickerPreviewCache struct {
 }
 
 func newPickerPreview() *pickerPreview {
-	return &pickerPreview{Enabled: true}
+	return &pickerPreview{
+		baseModalContent: baseModalContent{kind: modalKindPickerPreview},
+		Enabled:          true,
+	}
+}
+
+func (p *pickerPreview) ResetFrameGeometry() { p.Rect = rect{} }
+
+func (p *pickerPreview) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if !p.Enabled || m.Compact || w < pickerPreviewMinWidth {
+		return modalLayout{}
+	}
+	l := computeSplitModalLayout(w, h, 36, 42, 6)
+	p.Rect = l.RightRect
+	return l
+}
+
+func (p *pickerPreview) RenderRightPane(a *App, m *modal, area rect) {
+	a.syncPickerPreview(m)
+	a.drawPickerPreview(m, area)
+}
+
+func (p *pickerPreview) HandleMouse(a *App, m *modal, x, y int, _ bool, wheel int) bool {
+	if wheel != 0 && p.Rect.contains(x, y) {
+		a.scrollPickerPreview(m, wheel)
+		return true
+	}
+	return false
+}
+
+func (p *pickerPreview) OnSelectionChanged(a *App, m *modal, _ bool) {
+	a.syncPickerPreview(m)
+}
+
+func (p *pickerPreview) ScrollSecondary(a *App, m *modal, delta int) bool {
+	if p.Rect.H > 0 {
+		return a.scrollPickerPreview(m, delta)
+	}
+	return false
 }
 
 func (c *pickerPreviewCache) get(path string, themeSeq int, themeSyntax string) *pickerPreviewData {
@@ -122,11 +161,13 @@ func (a *App) invalidatePickerPreview(path string) {
 }
 
 func (a *App) pickerPreviewActive(m *modal, w int) bool {
-	return m != nil && m.Preview != nil && m.Preview.Enabled && !m.Compact && w >= pickerPreviewMinWidth
+	p := m.pickerPreview()
+	return p != nil && p.Enabled && !m.Compact && w >= pickerPreviewMinWidth
 }
 
 func pickerPreviewTarget(m *modal) (string, int, bool) {
-	if m == nil || m.Preview == nil || !m.Preview.Enabled {
+	p := m.pickerPreview()
+	if p == nil || !p.Enabled {
 		return "", 0, false
 	}
 	if m.Selected < 0 || m.Selected >= len(m.Visible) {
@@ -137,9 +178,11 @@ func pickerPreviewTarget(m *modal) (string, int, bool) {
 		return "", 0, false
 	}
 	line := it.Line
-	if line == 0 && m.Open != nil && m.Open.Quick {
-		if _, qLine, _ := splitOpenLocation(strings.TrimSpace(m.Input)); qLine > 0 {
-			line = qLine
+	if line == 0 {
+		if o := m.openPicker(); o != nil && o.Quick {
+			if _, qLine, _ := splitOpenLocation(strings.TrimSpace(m.Input)); qLine > 0 {
+				line = qLine
+			}
 		}
 	}
 	return it.Path, line, true
@@ -199,14 +242,14 @@ func (a *App) openDocByPath(path string) *editor.Document {
 }
 
 func (a *App) syncPickerPreview(m *modal) {
-	if m == nil || m.Preview == nil || !m.Preview.Enabled {
+	p := m.pickerPreview()
+	if p == nil || !p.Enabled {
 		return
 	}
 	w, _ := a.screen.Size()
 	if w < pickerPreviewMinWidth {
 		return
 	}
-	p := m.Preview
 	path, line, ok := pickerPreviewTarget(m)
 	if !ok {
 		p.TargetPath = ""
@@ -271,7 +314,7 @@ func (a *App) syncPickerPreview(m *modal) {
 		go func() {
 			spans := syntaxSpansWithFont(path, source, base, syntaxName, font)
 			a.post(func() {
-				if a.modal != m || m.Preview != p || p.Seq != seq || a.themeSeq != themeSeq || a.themeSyntax != syntaxName {
+				if a.modal != m || m.pickerPreview() != p || p.Seq != seq || a.themeSeq != themeSeq || a.themeSyntax != syntaxName {
 					return
 				}
 				if p.Data != nil && p.Data.FromDoc && p.Data.Path == path && p.Data.DocVersion == docVer {
@@ -316,7 +359,7 @@ func (a *App) syncPickerPreview(m *modal) {
 			if a.themeSeq == themeSeq && a.themeSyntax == syntaxName {
 				a.pickerCache.put(loaded)
 			}
-			if a.modal != m || m.Preview != p || p.Seq != seq || p.TargetPath != path || a.themeSeq != themeSeq || a.themeSyntax != syntaxName {
+			if a.modal != m || m.pickerPreview() != p || p.Seq != seq || p.TargetPath != path || a.themeSeq != themeSeq || a.themeSyntax != syntaxName {
 				return
 			}
 			p.Data = loaded
@@ -326,10 +369,10 @@ func (a *App) syncPickerPreview(m *modal) {
 }
 
 func (a *App) scrollPickerPreview(m *modal, delta int) bool {
-	if m == nil || m.Preview == nil || m.Preview.Data == nil || m.Preview.Rect.H <= 1 {
+	p := m.pickerPreview()
+	if p == nil || p.Data == nil || p.Rect.H <= 1 {
 		return false
 	}
-	p := m.Preview
 	bodyH := max(1, p.Rect.H-1)
 	maxTop := max(0, len(p.Data.Lines)-bodyH)
 	if !p.HasManual {
@@ -353,10 +396,10 @@ func pickerPreviewTop(lines []string, targetLine, bodyH int) int {
 }
 
 func (a *App) drawPickerPreview(m *modal, r rect) {
-	if m == nil || m.Preview == nil || r.W <= 0 || r.H <= 0 {
+	p := m.pickerPreview()
+	if p == nil || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	p := m.Preview
 	a.fill(r, a.base)
 
 	header := "Preview"

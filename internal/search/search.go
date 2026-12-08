@@ -81,6 +81,7 @@ func Run(ctx context.Context, root, query string, options Options, onBatch func(
 	args = append(args, "--", query, ".")
 	cmd := exec.CommandContext(ctx, rgRes.Path, args...)
 	cmd.Dir = root
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = toolpath.ApplyEnv(os.Environ(), rgRes.EnvPATH, resolver.ClientEnv(), nil)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -135,12 +136,14 @@ func Run(ctx context.Context, root, query string, options Options, onBatch func(
 		if len(results) >= Limit {
 			truncated = true
 			cancel()
+			_ = pipe.Close()
 			break
 		}
 	}
 	scanErr := scanner.Err()
 	if scanErr != nil {
 		cancel()
+		_ = pipe.Close()
 	}
 	err = cmd.Wait()
 	if scanErr != nil {

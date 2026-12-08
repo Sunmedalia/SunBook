@@ -132,6 +132,8 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.PluginUseGHProxy != next.PluginUseGHProxy ||
 		!reflect.DeepEqual(prev.UpdateUseGHProxy, next.UpdateUseGHProxy) ||
 		prev.PluginCatalogURL != next.PluginCatalogURL ||
+		!reflect.DeepEqual(prev.Formatters, next.Formatters) ||
+		!reflect.DeepEqual(prev.FormatByLang, next.FormatByLang) ||
 		!reflect.DeepEqual(prev.SSH, next.SSH)
 
 	hostKey := a.workspace().Target().HostKey()
@@ -206,6 +208,14 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.setTerminalTabScrollbackSize(tab, a.cfg.TerminalScrollback)
 		}
 	}
+	if toolsChanged || prev.PythonPath != next.PythonPath {
+		a.configureWorkspaceTools()
+	}
+	if len(changedServers) > 0 {
+		for _, key := range changedServers {
+			a.stopLanguageServer(key)
+		}
+	}
 	if pluginsChanged {
 		a.clearHostMetricsCache()
 		a.resetPluginStatusBars()
@@ -213,9 +223,10 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		if a.plugins != nil {
 			a.refreshPlugins()
 		}
+	} else if len(changedServers) > 0 {
+		a.syncOpenDocLSPBindings()
 	}
 	if toolsChanged || prev.PythonPath != next.PythonPath {
-		a.configureWorkspaceTools()
 		a.retryMissingLanguageServers()
 	}
 	if a.isRemote() && remoteWatcherChanged {
@@ -228,16 +239,6 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	}
 	if a.isRemote() && autoForwardChanged {
 		a.scheduleNextPortDetect(time.Now().Add(500 * time.Millisecond))
-	}
-	if len(changedServers) > 0 {
-		for _, key := range changedServers {
-			a.stopLanguageServer(key)
-		}
-		for _, d := range a.docs {
-			if rl, ok := a.resolveLanguage(d.Path); ok && slices.Contains(changedServers, rl.ServerKey) {
-				a.startLanguage(d)
-			}
-		}
 	}
 
 	a.invalidate()

@@ -30,7 +30,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	if p := a.pluginPreview(); p != nil {
 		add(p.Due)
 	}
-	add(a.searchDue)
+	add(a.search.due)
 	add(a.completionDue)
 	add(a.nextCompletionResolveWake())
 	add(a.nextInlineCompletionWake())
@@ -133,7 +133,7 @@ func (a *App) runScheduled(now time.Time) {
 		a.runScheduledPortDetect(now)
 	}
 	a.flushMaintenance(now)
-	if !a.searchDue.IsZero() && !now.Before(a.searchDue) {
+	if !a.search.due.IsZero() && !now.Before(a.search.due) {
 		a.startWorkspaceSearch()
 	}
 	if !a.completionDue.IsZero() && !now.Before(a.completionDue) {

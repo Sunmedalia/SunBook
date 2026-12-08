@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
@@ -39,7 +40,7 @@ func TestIconSettingsPreserveThemeAndUnrelatedValuesAcrossReloads(t *testing.T) 
 	if err := json.Unmarshal(data, &values); err != nil || len(values["future"]) == 0 {
 		t.Fatal("icon settings dropped unknown config values", err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
 		t.Fatal("icon settings changed config permissions", err)
 	}
 }
@@ -158,8 +159,8 @@ func TestPluginPreferencesPreserveOtherSettings(t *testing.T) {
 	if !strings.Contains(string(data), `"custom"`) {
 		t.Fatal("unknown config was lost")
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0640 {
+	info, err := os.Stat(path)
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
 		t.Fatal("permissions changed")
 	}
 }
@@ -203,7 +204,7 @@ func TestPluginSettingsPersistOutsidePackageAndGeneralConfig(t *testing.T) {
 		t.Fatal("general config changed")
 	}
 	info, err := os.Stat(PluginSettingsPath(path))
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatal("credential file must be owner-only", err)
 	}
 	encoded, _ := json.Marshal(c)
@@ -217,8 +218,8 @@ func TestPluginSettingsPersistOutsidePackageAndGeneralConfig(t *testing.T) {
 	if err := SavePluginSettings(path, values); err != nil {
 		t.Fatal(err)
 	}
-	info, _ = os.Stat(PluginSettingsPath(path))
-	if info.Mode().Perm() != 0600 {
+	info, err = os.Stat(PluginSettingsPath(path))
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatal("existing settings permissions not restricted")
 	}
 	// A custom config never shares credentials with an adjacent config.
@@ -453,7 +454,7 @@ func TestHostPluginSettingsPersistenceAndReset(t *testing.T) {
 		t.Fatalf("SaveAllPluginSettings failed: %v", err)
 	}
 	info, err := os.Stat(PluginSettingsPath(path))
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatalf("plugin settings file mode = %v, err = %v; want 0600", info.Mode().Perm(), err)
 	}
 	loaded, err := Load(path)
@@ -575,7 +576,7 @@ func TestCopyModeNativeSheetSettingsPersistValidateAndDoctor(t *testing.T) {
 		if err := json.Unmarshal(raw, &values); err != nil || len(values["future"]) == 0 {
 			t.Fatalf("SaveCopyModeNativeSheet dropped unknown keys: %s", string(raw))
 		}
-		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+		if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
 			t.Fatalf("SaveCopyModeNativeSheet changed permissions: %v %v", info.Mode().Perm(), err)
 		}
 		if !strings.Contains(Doctor(cfg), "Copy sheet:     "+mode) {

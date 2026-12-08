@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -153,10 +153,7 @@ func TestManifestStatusBarValidation(t *testing.T) {
 }
 
 func TestInvokeStatusBarIsolationValidationAndBusySkipping(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3Executable(t)
 	dir := filepath.Join(t.TempDir(), "sb-worker")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -344,9 +341,10 @@ drainedAfterSlow:
 }
 
 func TestSystemMonitorExampleRunsInsidePlatformSandbox(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not installed")
+	if goruntime.GOOS == "windows" {
+		t.Skip("examples/system-monitor Python script uses POSIX os.statvfs; native Go plugins/system-monitor is tested on Windows")
 	}
+	requirePython3CommandName(t)
 	src, err := filepath.Abs("../../examples/system-monitor")
 	if err != nil {
 		t.Fatal(err)

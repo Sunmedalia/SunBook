@@ -384,12 +384,15 @@ func (a *App) key(e *tcell.EventKey) {
 	switch e.Key() {
 	case tcell.KeyLeft:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		v.Move(-1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyRight:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		v.Move(1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyUp:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(-1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
 		} else {
@@ -397,6 +400,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyDown:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
 		} else {
@@ -404,6 +408,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyPgUp:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
@@ -415,6 +420,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyPgDn:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
 			pageH = ed.BodyRect.H
@@ -426,6 +432,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 	case tcell.KeyHome:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineStart(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {
@@ -434,6 +441,7 @@ func (a *App) key(e *tcell.EventKey) {
 		v.Set(p, selecting)
 	case tcell.KeyEnd:
 		a.clearInlineCompletion()
+		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineEnd(r)
 		if e.Modifiers()&tcell.ModCtrl != 0 {
@@ -494,6 +502,7 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		a.indent(true)
 	case tcell.KeyEsc:
+		a.pendingLocalComp = nil
 		v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
@@ -879,8 +888,7 @@ func (a *App) setModal(m *modal) {
 	a.dragDivider = nil
 	a.hoverDivider = nil
 	a.gitViewSeq++
-	a.completion = nil
-	a.completionDue = zeroTime
+	a.dismissCompletion()
 	a.clearInlineCompletion()
 	a.modal = m
 	m.Cursor = len(m.Input)
@@ -898,7 +906,7 @@ func (a *App) compactPrompt(title, initial, placeholder string, submit func(stri
 			m.Hint = "Enter a filename, or Esc to cancel"
 			return
 		}
-		a.modal = nil
+		a.closeModal(true)
 		submit(m.Input)
 	}
 	a.setModal(m)
@@ -947,8 +955,7 @@ func (a *App) filterModal() {
 	if m == nil {
 		return
 	}
-	if m.Open != nil {
-		a.updateOpenModal(m)
+	if m.Content != nil && m.Content.FilterItems(a, m) {
 		return
 	}
 	m.Visible = nil
@@ -966,24 +973,19 @@ func (a *App) filterModal() {
 	}
 	m.Selected = max(0, min(m.Selected, len(m.Visible)-1))
 	m.Top = 0
-	if m.Store != nil {
-		m.Store.DetailTop = 0
-	}
 	if m.Changed != nil {
 		m.Changed(m.Input)
 	}
-	a.syncPickerPreview(m)
-	resetFontPreviewScroll(m)
-	resetIconPreviewScroll(m)
-	a.syncThemePreview(m)
+	if m.Content != nil {
+		m.Content.OnSelectionChanged(a, m, true)
+	}
 }
 func (a *App) modalInsert(s string) {
 	m := a.modal
 	if m == nil || !m.InputEnabled {
 		return
 	}
-	if m.Open != nil && m.Open.EditingPath {
-		a.insertOpenPath(m, s)
+	if m.Content != nil && m.Content.InsertText(a, m, s) {
 		return
 	}
 	m.Input = m.Input[:m.Cursor] + s + m.Input[m.Cursor:]
@@ -1001,7 +1003,7 @@ func (a *App) modalAccept() {
 	}
 	s := m.Input
 	idx := m.Selected
-	a.modal = nil
+	a.closeModal(true)
 	if m.Submit != nil {
 		m.Submit(s, idx)
 	} else if idx >= 0 && idx < len(m.Visible) && m.Visible[idx].Action != nil {
@@ -1015,23 +1017,7 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		m.ClearSecret()
 		return
 	}
-	if m.FindNavigate != nil {
-		switch name {
-		case "enter", "f3", "down":
-			m.FindNavigate(false)
-			return
-		case "shift+enter", "shift+f3", "up":
-			m.FindNavigate(true)
-			return
-		}
-	}
-	if a.openPathKey(m, e, name) {
-		return
-	}
-	if a.pluginStoreKey(m, e, name) {
-		return
-	}
-	if a.appUpdateKey(m, e, name) {
+	if m.Content != nil && m.Content.HandleKey(a, m, e, name) {
 		return
 	}
 	switch name {
@@ -1043,11 +1029,6 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	case "tab":
 		if m.Complete != nil {
 			m.Complete()
-			return
-		}
-	case "alt+up":
-		if m.Parent != nil {
-			m.Parent()
 			return
 		}
 	}
@@ -1074,39 +1055,13 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	}
 	switch name {
 	case "ctrl+up":
-		if m.Preview != nil && m.Preview.Rect.H > 0 {
-			a.scrollPickerPreview(m, -1)
-			return
-		}
-		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
-			a.scrollFontPreview(m, -1)
-			return
-		}
-		if m.IconPreview != nil && m.IconPreview.Rect.H > 0 {
-			a.scrollIconPreview(m, -1)
-			return
-		}
-		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
-			a.scrollThemePreview(m, -1)
+		if m.Content != nil && m.Content.ScrollSecondary(a, m, -1) {
 			return
 		}
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
-		if m.Preview != nil && m.Preview.Rect.H > 0 {
-			a.scrollPickerPreview(m, 1)
-			return
-		}
-		if m.FontPreview != nil && m.FontPreview.Rect.H > 0 {
-			a.scrollFontPreview(m, 1)
-			return
-		}
-		if m.IconPreview != nil && m.IconPreview.Rect.H > 0 {
-			a.scrollIconPreview(m, 1)
-			return
-		}
-		if m.ThemePreview != nil && m.ThemePreview.Rect.H > 0 {
-			a.scrollThemePreview(m, 1)
+		if m.Content != nil && m.Content.ScrollSecondary(a, m, 1) {
 			return
 		}
 		m.BodyTop = min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+1)
@@ -1135,11 +1090,8 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, m.Selected-1)
-			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 		} else {
 			m.Top = max(0, m.Top-1)
@@ -1149,11 +1101,8 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+1)
-			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+1)
@@ -1163,11 +1112,8 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, m.Selected-10)
-			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 		} else {
 			m.Top = max(0, m.Top-10)
@@ -1177,11 +1123,8 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+10)
-			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 		} else {
 			m.Top = min(max(0, len(m.Body)-1), m.Top+10)
@@ -1269,36 +1212,30 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.moveTabDrag(x, y, press)
 		return
 	}
-	a.hoverCommand = ""
-	a.hoverHint = ""
-	a.hoverPaneAction = ""
-	a.hoverDivider = nil
-	a.pluginCommandHover = ""
-	a.copyHoverBox = copyBoxRef{}
+	a.clearWorkbenchHover()
 	activeCopyDrag := press && !fresh && a.isCopyDrag()
 	if !activeCopyDrag {
-		for _, act := range a.paneActions {
-			if act.contains(x, y) {
-				a.hoverPaneAction = strconv.Itoa(act.PaneID) + ":" + act.Action
-				a.hoverHint = act.Hint
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool {
+			return h.Layer == hitLayerControl && (h.Kind == hitPaneAction || h.Kind == hitButton)
+		}); ok {
+			switch hb.Kind {
+			case hitPaneAction:
+				a.hoverPaneAction = strconv.Itoa(hb.PaneID) + ":" + hb.ID
+				a.hoverHint = hb.Hint
 				if fresh {
 					a.drag = ""
-					a.executePaneAction(act.PaneID, act.Action)
+					a.executePaneAction(hb.PaneID, hb.ID)
 					return
 				}
-				break
-			}
-		}
-		for _, b := range a.buttons {
-			if b.contains(x, y) {
-				a.hoverCommand = b.Command
-				a.hoverHint = b.Hint
+			case hitButton:
+				a.hoverCommand = hb.ID
+				a.hoverHint = hb.Hint
 				if fresh {
 					a.drag = ""
-					if !b.Disabled && a.buttonEnabled(b.Command) {
-						if b.PaneID != 0 {
-							if p := a.findPane(b.PaneID); p != nil {
-								if b.Command == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
+					if !hb.Disabled && a.buttonEnabled(hb.ID) {
+						if hb.PaneID != 0 {
+							if p := a.findPane(hb.PaneID); p != nil {
+								if hb.ID == "terminal.switch" && p.Kind == paneTerminal && p.ActiveTerm != nil {
 									a.setActivePane(p)
 									a.tabDrag = &tabDragState{
 										Kind:         dragTerminalTab,
@@ -1314,20 +1251,25 @@ func (a *App) mouse(e *tcell.EventMouse) {
 									}
 									return
 								}
-								if b.Command != "view.hidePanel" && b.Command != "view.problems" && b.Command != "view.showTerminal" {
+								if hb.ID != "view.hidePanel" && hb.ID != "view.problems" && hb.ID != "view.showTerminal" {
 									a.setActivePane(p)
 								} else {
 									a.activePaneID = p.ID
 								}
 							}
 						}
-						a.pressedCommand = b.Command
+						a.pressedCommand = hb.ID
 						a.pressedUntil = time.Now().Add(150 * time.Millisecond)
-						a.execute(b.Command)
+						a.execute(hb.ID)
 					}
 					return
 				}
-				break
+			}
+			// Opaque hover barrier: prevent underlying tab/header/breadcrumb
+			// regions from clobbering the control's hoverHint while allowing
+			// wheel events (WheelPass) and active drag release/continuation through.
+			if hb.Opaque && !press && a.drag == "" && wheel == 0 && !rightClick {
+				return
 			}
 		}
 	}
@@ -1377,12 +1319,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.sidebarWidth = max(20, x-a.sideRect.X)
 		case "paneDivider":
 			a.dragPaneDividerTo(x, y)
-		case "panel":
-			_, h := a.screen.Size()
-			a.panelHeight = max(4, h-y-2)
-		case "panelSide":
-			w, _ := a.screen.Size()
-			a.panelWidth = max(28, w-x-1)
 		case "markdownSplit":
 			p := a.pluginPreview()
 			baseX, baseW := a.editorArea.X, a.editorArea.W
@@ -1390,9 +1326,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				baseX, baseW = p.HostRect.X, p.HostRect.W
 			}
 			a.splitRatio = max(.2, min(.8, float64(x-baseX)/float64(max(1, baseW))))
-		case "split":
-			start := a.rects[0].X
-			a.splitRatio = max(.2, min(.8, float64(x-start)/float64(max(1, a.editorArea.W))))
 		case "diffSplit":
 			start := a.editorArea.X
 			if a.comparing() {
@@ -1496,10 +1429,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.
 	if !a.zen {
-		for _, tab := range a.paneTabHits {
-			if !tab.contains(x, y) {
-				continue
-			}
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitPaneTab }); ok {
+			tab := paneTabHit{rect: hb.Rect, PaneID: hb.PaneID, Doc: hb.Doc}
 			if tab.Doc != nil {
 				a.hoverHint = a.fileHintLabel(tab.Doc.Path)
 				if tab.Doc == a.preview {
@@ -1676,7 +1607,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			return
 		}
 		a.setActivePane(p)
-		a.completion = nil
+		a.dismissCompletion()
 		pos := a.offsetAtPane(p, x, y)
 		a.clearInlineCompletion()
 		if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {

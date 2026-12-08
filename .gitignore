@@ -10,3 +10,4 @@ __pycache__/
 /.team/
 .DS_Store
 /sunbook.exe
+/cmd/sunbook/rsrc_windows_*.syso

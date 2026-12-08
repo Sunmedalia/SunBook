@@ -60,7 +60,7 @@ func (a *App) remoteRows() []remoteRow {
 		rows = append(rows, remoteRow{
 			Kind:   "action",
 			Label:  "  Open Remote Folder…",
-			Detail: filepath.Base(a.root),
+			Detail: a.pathBase(a.root),
 			Action: a.openFolder,
 		})
 		rows = append(rows, remoteRow{
@@ -373,7 +373,7 @@ func (a *App) drawRemoteSidebar() {
 		} else {
 			a.put(r.X+3, y, avail, fitLabel(line, avail), st)
 		}
-		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, r.W, 1}, Index: idx})
+		a.registerSidebarRow(sideHit{rect: rect{r.X, y, r.W, 1}, Index: idx})
 	}
 	a.sidebarScroll(rs.listRect, rs.top, len(rows))
 }
@@ -570,26 +570,24 @@ func (a *App) remoteMouse(x, y, wheel int, fresh bool) {
 	if fresh {
 		a.focus = "remote"
 	}
-	for _, hit := range a.sideHits {
-		if hit.contains(x, y) && hit.Index < len(rows) {
-			row := rows[hit.Index]
-			a.hoverHint = row.Label
-			if row.Detail != "" {
-				a.hoverHint += " · " + row.Detail
-			}
-			if !fresh {
-				return
-			}
-			wasSelected := rs.selected == hit.Index
-			rs.selected = hit.Index
-			if row.Kind == "host" && !wasSelected {
-				rs.expanded[row.Host] = !rs.expanded[row.Host]
-				return
-			}
-			if row.Action != nil {
-				row.Action()
-			}
+	if hit, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSidebarRow }); ok && hit.Index < len(rows) {
+		row := rows[hit.Index]
+		a.hoverHint = row.Label
+		if row.Detail != "" {
+			a.hoverHint += " · " + row.Detail
+		}
+		if !fresh {
 			return
 		}
+		wasSelected := rs.selected == hit.Index
+		rs.selected = hit.Index
+		if row.Kind == "host" && !wasSelected {
+			rs.expanded[row.Host] = !rs.expanded[row.Host]
+			return
+		}
+		if row.Action != nil {
+			row.Action()
+		}
+		return
 	}
 }

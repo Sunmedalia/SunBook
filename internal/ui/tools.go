@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -75,8 +76,10 @@ func (a *App) retryMissingLanguageServers() {
 		if d == nil || d.Path == "" {
 			continue
 		}
-		if rl, ok := a.resolveLanguage(d.Path); ok && slices.Contains(retried, rl.ServerKey) {
-			a.startLanguage(d)
+		for _, rl := range a.resolveLanguages(d.Path) {
+			if slices.Contains(retried, rl.ServerKey) {
+				a.startLanguageServerForDoc(d, rl)
+			}
 		}
 	}
 	a.invalidate()
@@ -111,6 +114,13 @@ func (a *App) openToolsManager() {
 	ws := a.workspace()
 	target := ws.Target()
 	isRemote := target.IsRemote
+	remotePOSIX := usesRemotePOSIXTarget(target)
+	baseName := func(p string) string {
+		if remotePOSIX {
+			return stdpath.Base(p)
+		}
+		return filepath.Base(p)
+	}
 	authority := target.Authority()
 	hostKey := target.HostKey()
 	title := "Tools & Language Servers"
@@ -152,7 +162,7 @@ func (a *App) openToolsManager() {
 				hit := serverKey != "" && info.Recipe.ServerKey == serverKey
 				if !hit {
 					for _, cmd := range cmds {
-						base := filepath.Base(strings.TrimSpace(cmd))
+						base := baseName(strings.TrimSpace(cmd))
 						if base != "" && slices.Contains(info.Recipe.Binaries, base) {
 							hit = true
 							break
@@ -181,8 +191,29 @@ func (a *App) openToolsManager() {
 
 		var rows []managedToolRow
 
-		// 1. Built-in LSP servers.
-		for _, key := range []string{"go", "python", "typescript"} {
+		// 1. Built-in and configured Multi-LSP servers.
+		serverOrder := []string{"go", "python", "typescript"}
+		seenServers := map[string]bool{"go": true, "python": true, "typescript": true}
+		var extraServerKeys []string
+		for key := range cfgSnapshot.Servers {
+			if !seenServers[key] {
+				seenServers[key] = true
+				extraServerKeys = append(extraServerKeys, key)
+			}
+		}
+		if hostKey != "" {
+			if hc, ok := cfgSnapshot.SSH.Hosts[hostKey]; ok {
+				for key := range hc.Servers {
+					if !seenServers[key] {
+						seenServers[key] = true
+						extraServerKeys = append(extraServerKeys, key)
+					}
+				}
+			}
+		}
+		slices.Sort(extraServerKeys)
+		serverOrder = append(serverOrder, extraServerKeys...)
+		for _, key := range serverOrder {
 			srv := cfgSnapshot.EffectiveServerForHost(hostKey, key)
 			primary, fallbacks := srv.ToCandidates()
 			cmdNames := []string{primary.Command}
@@ -221,7 +252,7 @@ func (a *App) openToolsManager() {
 			}
 			row := managedToolRow{
 				Kind:              "plugin-lsp",
-				Title:             fmt.Sprintf("Plugin LSP: %s (%s)", pe.PluginName, filepath.Base(pe.Server.Command)),
+				Title:             fmt.Sprintf("Plugin LSP: %s (%s)", pe.PluginName, baseName(pe.Server.Command)),
 				ServerKey:         pe.ServerKey,
 				Command:           pe.Server.Command,
 				AllowProjectLocal: true,
@@ -239,7 +270,8 @@ func (a *App) openToolsManager() {
 			rows = append(rows, row)
 		}
 
-		// 3. Core CLI tools.
+		// 3. Core CLI tools and configured external formatters.
+		seenToolCmds := map[string]bool{}
 		for _, spec := range []struct {
 			id           string
 			title        string
@@ -254,6 +286,7 @@ func (a *App) openToolsManager() {
 			if strings.TrimSpace(spec.cmd) == "" {
 				continue
 			}
+			seenToolCmds[strings.TrimSpace(spec.cmd)] = true
 			row := managedToolRow{
 				Kind:              "cli-tool",
 				Title:             spec.title,
@@ -296,6 +329,42 @@ func (a *App) openToolsManager() {
 					ToolOverrides:     execOpts.ToolOverrides,
 				})
 			}
+			rows = append(rows, row)
+		}
+		var extraFormatterKeys []string
+		for key := range cfgSnapshot.Formatters {
+			extraFormatterKeys = append(extraFormatterKeys, key)
+		}
+		slices.Sort(extraFormatterKeys)
+		for _, key := range extraFormatterKeys {
+			fc := cfgSnapshot.Formatters[key]
+			cmdName := strings.TrimSpace(fc.Command)
+			if cmdName == "" || seenToolCmds[cmdName] {
+				continue
+			}
+			seenToolCmds[cmdName] = true
+			title := fmt.Sprintf("Formatter: %s", key)
+			if filepath.Base(cmdName) != key {
+				title = fmt.Sprintf("Formatter: %s (%s)", key, filepath.Base(cmdName))
+			}
+			row := managedToolRow{
+				Kind:              "cli-tool",
+				Title:             title,
+				ToolID:            cmdName,
+				Command:           cmdName,
+				AllowProjectLocal: true,
+				MatchingRecipes:   recipesFor("", cmdName),
+			}
+			row.Resolution, row.NotFound, row.LookupErr = resolve(toolpath.ResolveRequest{
+				ToolID:            cmdName,
+				Primary:           toolpath.Candidate{Command: cmdName},
+				WorkspaceRoot:     root,
+				Trusted:           execOpts.Trusted,
+				AllowProjectLocal: true,
+				PythonPath:        execOpts.PythonPath,
+				ExtraPaths:        execOpts.ExtraPaths,
+				ToolOverrides:     execOpts.ToolOverrides,
+			})
 			rows = append(rows, row)
 		}
 
@@ -534,7 +603,12 @@ func (a *App) showToolResolutionTrace(row managedToolRow) {
 			fmt.Fprintf(&b, "Matched Fallback: %s\n", row.Resolution.Command)
 		}
 		if row.Resolution.EnvPATH != "" {
-			parts := filepath.SplitList(row.Resolution.EnvPATH)
+			var parts []string
+			if a.usesRemotePOSIXPaths() {
+				parts = strings.Split(row.Resolution.EnvPATH, ":")
+			} else {
+				parts = filepath.SplitList(row.Resolution.EnvPATH)
+			}
 			preview := parts
 			if len(preview) > 8 {
 				preview = append(preview[:8], fmt.Sprintf("… (+%d more)", len(parts)-8))
@@ -790,12 +864,19 @@ func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
 func (a *App) promptCustomToolPath(toolID, current string) {
 	a.prompt("Custom Path for "+toolID+" (supports ~/path)", current, func(val string) {
 		val = strings.TrimSpace(val)
-		if err := config.ValidateToolOverridePath(toolID, val); err != nil {
-			a.showError(err)
+		hostKey := a.workspace().Target().HostKey()
+		isRemoteTool := a.isRemote() && hostKey != "" && toolID != "ssh"
+		var validateErr error
+		if isRemoteTool && a.usesRemotePOSIXPaths() {
+			validateErr = config.ValidateRemoteToolOverridePath(toolID, val)
+		} else {
+			validateErr = config.ValidateToolOverridePath(toolID, val)
+		}
+		if validateErr != nil {
+			a.showError(validateErr)
 			return
 		}
-		hostKey := a.workspace().Target().HostKey()
-		if a.isRemote() && hostKey != "" && toolID != "ssh" {
+		if isRemoteTool {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}

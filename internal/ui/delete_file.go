@@ -2,7 +2,6 @@ package ui
 
 import (
 	"errors"
-	"path/filepath"
 
 	"sunbook/internal/editor"
 	"sunbook/internal/workspace"
@@ -79,13 +78,13 @@ func (a *App) confirmDeleteFile(path string) {
 			a.treePath = ""
 			a.scanTree()
 			a.refreshGit()
-			if a.searchQuery != "" {
+			if a.search.query != "" {
 				a.startWorkspaceSearch()
 			}
 			if a.sidebar && a.sidebarView == "Explorer" {
 				a.focus = "tree"
 			}
-			message := "Deleted " + filepath.Base(path)
+			message := "Deleted " + a.pathBase(path)
 			if kept {
 				message += " · unsaved edits kept open; Save restores the file"
 			}

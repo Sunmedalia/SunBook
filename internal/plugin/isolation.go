@@ -3,6 +3,7 @@ package plugin
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 )
 
@@ -22,6 +23,9 @@ func IsolationDescription(m Manifest) string {
 // hooks or language package paths to extensions. Plugins get an explicit,
 // reproducible environment and a disposable home instead.
 func pluginEnvironment(scratch, executable string) []string {
+	if goruntime.GOOS == "windows" {
+		return windowsPluginEnvironment(scratch, executable)
+	}
 	env := []string{
 		"SUNBOOK_PLUGIN_API=1",
 		"HOME=" + scratch,
@@ -34,9 +38,54 @@ func pluginEnvironment(scratch, executable string) []string {
 		"PATH=" + filepath.Dir(executable) + ":/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
 		"PYTHONNOUSERSITE=1",
 		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
 		"TERM=dumb",
 	}
 	for _, key := range []string{"LANG", "LC_ALL", "LC_CTYPE", "TZ"} {
+		if value, ok := os.LookupEnv(key); ok && !strings.ContainsRune(value, 0) {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+func windowsPluginEnvironment(scratch, executable string) []string {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = os.Getenv("WINDIR")
+	}
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	pathParts := []string{
+		filepath.Dir(executable),
+		filepath.Join(sysRoot, "System32"),
+		sysRoot,
+	}
+	env := []string{
+		"SUNBOOK_PLUGIN_API=1",
+		"HOME=" + scratch,
+		"USERPROFILE=" + scratch,
+		"APPDATA=" + scratch,
+		"LOCALAPPDATA=" + scratch,
+		"TMP=" + scratch,
+		"TEMP=" + scratch,
+		"XDG_CACHE_HOME=" + scratch,
+		"XDG_CONFIG_HOME=" + scratch,
+		"XDG_DATA_HOME=" + scratch,
+		"PATH=" + strings.Join(pathParts, string(os.PathListSeparator)),
+		"PYTHONNOUSERSITE=1",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
+		"TERM=dumb",
+	}
+	for _, key := range []string{
+		"SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "SystemDrive",
+		"NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+		"LANG", "LC_ALL", "LC_CTYPE", "TZ",
+	} {
 		if value, ok := os.LookupEnv(key); ok && !strings.ContainsRune(value, 0) {
 			env = append(env, key+"="+value)
 		}

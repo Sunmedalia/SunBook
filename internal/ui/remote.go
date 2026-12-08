@@ -25,9 +25,9 @@ type BuildInfo struct {
 }
 
 var currentBuildInfo = BuildInfo{
-	Version:       "0.5.8",
+	Version:       "0.6.0",
 	RawBuildID:    "dev",
-	ServerBuildID: "0.5.8-dev",
+	ServerBuildID: "0.6.0-dev",
 }
 
 // SetBuildInfo configures the version/build identity used when deploying remote servers.
@@ -418,7 +418,7 @@ func (a *App) beginRemoteConnect(target sshcfg.Target, trustExplicit bool) {
 				if len(r.connectLog) > 12 {
 					r.connectLog = r.connectLog[len(r.connectLog)-12:]
 				}
-				if a.modal != nil && strings.HasPrefix(a.modal.Title, "Connecting to ") {
+				if modalKindOf(a.modal) == modalKindRemoteConnect {
 					a.modal.Body = append([]string(nil), r.connectLog...)
 				}
 			})
@@ -475,6 +475,7 @@ func (a *App) beginRemoteConnect(target sshcfg.Target, trustExplicit bool) {
 func (a *App) showRemoteProgressModal(seq int) {
 	r := a.ensureRemote()
 	a.setModal(&modal{
+		Kind:       modalKindRemoteConnect,
 		Title:      "Connecting to " + r.connectHost + "…",
 		AutoHeight: true,
 		Body:       append([]string(nil), r.connectLog...),
@@ -572,7 +573,7 @@ func (a *App) handleSSHAskpass(ctx context.Context, seq int, host string, prompt
 }
 
 func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.Target, trustExplicit bool) {
-	a.modal = nil
+	a.closeModal(true)
 	// Save the outgoing workspace session once with its original backend before
 	// swapping a.ws to the new SSH backend.
 	_ = a.saveSession()
@@ -645,14 +646,14 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 			remotePath = "/"
 		}
 	} else if strings.HasPrefix(remotePath, "~/") {
-		remotePath = filepath.Join(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
+		remotePath = a.pathJoin(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
 	}
 
 	var openFile string
 	if st, err := rb.Stat(a.ctx, remotePath); err == nil {
 		if !st.IsDir {
 			openFile = remotePath
-			remotePath = filepath.Dir(remotePath)
+			remotePath = a.pathDir(remotePath)
 		}
 	} else {
 		// Fallback to remote home if requested path doesn't exist yet.
@@ -887,15 +888,4 @@ func (a *App) showDoctor() {
 			a.showText("Remote Dependencies", out)
 		})
 	}()
-}
-
-// dismissModal closes the active modal and invokes its Cancel hook if present.
-func (a *App) dismissModal() {
-	m := a.modal
-	a.modal = nil
-	if m != nil && m.Cancel != nil {
-		fn := m.Cancel
-		m.Cancel = nil
-		fn()
-	}
 }

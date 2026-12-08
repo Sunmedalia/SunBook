@@ -315,7 +315,7 @@ func (a *App) refreshAllInlayHints() {
 		return
 	}
 	for _, d := range a.docs {
-		if c := a.opened[d]; c != nil && c.Supports("inlayHintProvider") {
+		if a.primaryLSPBinding(d, "inlayHintProvider") != nil {
 			a.scheduleInlayHints(d, -1, -1, true, true)
 		}
 	}
@@ -325,10 +325,11 @@ func (a *App) onInlayHintsViewport(d *editor.Document, segs []lineRange) {
 	if d == nil || d.Buffer == nil || len(segs) == 0 || !a.inlayHintsEnabled() {
 		return
 	}
-	c := a.opened[d]
-	if c == nil || !c.Supports("inlayHintProvider") {
+	b := a.primaryLSPBinding(d, "inlayHintProvider")
+	if b == nil {
 		return
 	}
+	c := b.Client
 	m := a.ensureInlayHintMap()
 	st := m[d]
 	if st == nil {
@@ -380,8 +381,7 @@ func (a *App) scheduleInlayHintsRanges(d *editor.Document, ranges []lineRange, i
 	if d == nil || d.Buffer == nil || d.Path == "" || !a.inlayHintsEnabled() {
 		return
 	}
-	c := a.opened[d]
-	if c == nil || !c.Supports("inlayHintProvider") {
+	if a.primaryLSPBinding(d, "inlayHintProvider") == nil {
 		return
 	}
 	m := a.ensureInlayHintMap()
@@ -477,10 +477,11 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 	if d == nil || d.Buffer == nil || d.Path == "" || !a.inlayHintsEnabled() {
 		return
 	}
-	c := a.opened[d]
-	if c == nil || !c.Supports("inlayHintProvider") {
+	b := a.primaryLSPBinding(d, "inlayHintProvider")
+	if b == nil {
 		return
 	}
+	c := b.Client
 	if st.cancel != nil {
 		st.cancel()
 		st.cancel = nil
@@ -564,7 +565,8 @@ func (a *App) fetchInlayHints(d *editor.Document, st *inlayHintDocState) {
 					}
 					return
 				}
-				if a.opened[d] != c || d.Buffer != buf || d.Buffer.Version != version {
+				primary := a.primaryLSPBinding(d, "inlayHintProvider")
+				if primary == nil || primary.Client != c || d.Buffer != buf || d.Buffer.Version != version {
 					// Document moved on while request was in flight; cancel remaining
 					// requests in this stale batch and re-schedule gently.
 					if cur.cancel != nil {

@@ -4,7 +4,7 @@
 
 A Go terminal editor with VS Code style interaction, mouse selection, split views,
 multiple cursors, language servers, Git, and an integrated shell. English UI;
-macOS and Linux. 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
+macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
 
 ```sh
 go build -o sunbook ./cmd/sunbook
@@ -332,12 +332,20 @@ Go's toolchain selection handles that, or install a gopls version compatible
 with your toolchain. TypeScript 6 supplies `tsserver.js`; TypeScript 7 packages
 without that file are not compatible with this TypeScript server setup.
 
-Go uses gopls. Python uses Pyright for intelligence and Ruff for formatting.
-JS/JSX and TS/TSX use typescript-language-server with TypeScript. Available
-features: completion (including import edits), hover, diagnostics, definition,
-references, rename preview, and formatting. A rename updates editor buffers;
-use **File: Save All** to write them. Each modified document has its own undo
-history. Resource operations and server-initiated edits are not supported.
+Go uses gopls. Python uses Pyright for intelligence and declarative Ruff
+formatting by default (falling back to LSP formatting when `ruff` is not
+installed). JS/JSX and TS/TSX use typescript-language-server with TypeScript.
+Multiple language servers can collaborate on the same file (configured via
+`servers` or declarative LSP plugins with optional `extensions`, `fileNames`,
+`priority`, `exclusive`, and `disabledCapabilities`): diagnostics are tracked
+per server without overwriting each other, hover/completion/definition/references/code
+actions aggregate across capable servers, and single-owner actions (formatting,
+rename, document symbols, inlay hints) route to the highest-priority capable
+server. Available features: completion (including import edits), hover,
+diagnostics, definition, references, rename preview, and formatting. A rename
+updates editor buffers; use **File: Save All** to write them. Each modified
+document has its own undo history. Resource operations and server-initiated
+edits are not supported.
 
 Servers start when a matching file is opened. Missing or failed servers leave
 editing available. Run `sunbook --doctor`, then **Language: Restart Language
@@ -551,7 +559,9 @@ fields. **Preferences: File Icon Theme…**, **Preferences: Button & Sidebar Ico
 and **Preferences: Font Display…** (`Ctrl+K Ctrl+F`) also open the corresponding
 choices directly from F1.
 
-Optional fields:
+Optional fields (including Multi-LSP server options and declarative external
+formatters — formatters run without a shell over stdin/stdout only in trusted,
+writable workspaces, locally or over Remote-SSH):
 
 ```json
 {
@@ -582,7 +592,30 @@ Optional fields:
       }
     },
     "python": {
+      "priority": 20,
+      "disabledCapabilities": ["documentFormattingProvider"],
       "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } }
+    },
+    "ruff": {
+      "command": "ruff",
+      "args": ["server"],
+      "extensions": [".py", ".pyi"],
+      "languageId": "python",
+      "priority": 10
+    }
+  },
+  "formatters": {
+    "ruff": {
+      "command": "ruff",
+      "args": ["format", "--stdin-filename", "${file}", "-"],
+      "timeoutSec": 10
+    }
+  },
+  "formatByLanguage": {
+    "python": {
+      "formatters": ["ruff"],
+      "mode": "first_available",
+      "lspFallback": "fallback"
     }
   }
 }
@@ -621,16 +654,18 @@ a local protocol fixture. Core tests cover randomized piece-table operations,
 Unicode and UTF-16 positions, undo/redo, disk conflicts, encoding/permission
 preservation, mouse hit testing, split synchronization, modal save decisions,
 Git operations in temporary repositories, and shell ANSI/resize/interrupt.
-CI runs race tests, vet, and the PTY smoke test on macOS and Linux.
+CI runs tests, vet, plugin handshake checks, and release archive verification across
+Linux, macOS, and Windows (including race detection and PTY smoke tests on Unix).
 
 Code is divided into `text` (AVL piece tree/extmarks/history), `editor`
 (documents/views/display map), `syntax` (incremental Tree-sitter/Chroma),
-`ui` (event loop/rendering/commands), `daemon` (per-project background sessions),
-`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt),
-`search`, `lsp`, `git`, `terminal`, `clipboard`, and `config`. The UI event loop
-owns mutable editor state. Workers post immutable, version-checked results.
-SunBook does not provide Windows support, DAP debugging, Vim modes, or VS Code
-configuration imports.
+`ui` (event loop/rendering/commands), `daemon` (per-project background sessions on Unix),
+`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt/Win32 Job Objects),
+`search`, `lsp`, `git`, `terminal` (Unix PTY & Windows ConPTY), `clipboard` (macOS/Wayland/X11/Win32), and `config`.
+The UI event loop owns mutable editor state. Workers post immutable, version-checked results.
+On Windows (Windows 10 1809+ / Windows 11, Windows Terminal recommended), SunBook runs in
+standalone foreground mode (background daemon mode is macOS/Linux only) and uses `%AppData%\SunBook\config.json`.
+SunBook does not provide DAP debugging, Vim modes, or VS Code configuration imports.
 
 
 ## Branch management

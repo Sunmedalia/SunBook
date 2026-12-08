@@ -237,7 +237,7 @@ func TestSaveAsFailureRollsBackMetadataAndSuccessSyncsCleanly(t *testing.T) {
 		t.Fatalf("StartStream: %v", err)
 	}
 	t.Cleanup(lspClient.Close)
-	a.opened[d] = lspClient
+	a.bindTestLSP(d, "test", lspClient)
 
 	oldPath := d.Path
 	oldExists := d.Exists

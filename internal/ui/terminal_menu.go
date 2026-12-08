@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/text"
@@ -21,17 +20,9 @@ func (a *App) drawTerminalMenu() {
 	if m == nil {
 		return
 	}
-	var anchor rect
-	for _, button := range a.buttons {
-		if button.Command == "terminal.switch" {
-			if button.PaneID == a.activePaneID {
-				anchor = button.rect
-				break
-			}
-			if anchor.W == 0 {
-				anchor = button.rect
-			}
-		}
+	anchor, ok := a.hitboxes.Anchor(paneCommandAnchorKey("terminal.switch", a.activePaneID))
+	if !ok {
+		anchor, _ = a.hitboxes.Anchor(commandAnchorKey("terminal.switch"))
 	}
 	w, h := a.screen.Size()
 	y := anchor.Y + anchor.H
@@ -119,8 +110,8 @@ func (a *App) drawTerminalMenu() {
 		} else if tab.shortcutsDisabled {
 			badge = "keys off"
 			badgeColor = a.accent.GetForeground()
-		} else if tab.cwd != "" && filepath.Clean(tab.cwd) != filepath.Clean(a.root) {
-			badge = filepath.Base(tab.cwd)
+		} else if tab.cwd != "" && a.pathClean(tab.cwd) != a.pathClean(a.root) {
+			badge = a.pathBase(tab.cwd)
 		}
 		if badge != "" {
 			bw := min(12, text.Width(badge, 4))

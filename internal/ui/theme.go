@@ -174,7 +174,7 @@ func isTerminalAdaptiveTheme(name string) bool {
 
 func (a *App) previewingTerminalTheme() bool {
 	m := a.modal
-	if m == nil || m.ThemePreview == nil || len(m.Visible) == 0 {
+	if m == nil || m.themePreview() == nil || len(m.Visible) == 0 {
 		return false
 	}
 	w, h := a.screen.Size()
@@ -309,7 +309,7 @@ func (a *App) chooseTheme() {
 		Filter:       true,
 		Items:        choices,
 		Selected:     selected,
-		ThemePreview: &themePreview{},
+		Content:      newThemePreview(),
 		Placeholder:  "Filter themes (name, dark, light…)",
 		Hint:         "↑/↓ preview · Ctrl+↑/↓ scroll · Enter applies & saves · Esc cancels",
 	})

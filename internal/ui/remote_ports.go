@@ -521,6 +521,7 @@ func (a *App) openPortsManagerModal() {
 		subtitle += " · Read-Only (auto-forward disabled)"
 	}
 	a.setModal(&modal{
+		Kind:         modalKindRemotePorts,
 		Title:        "Remote-SSH: Forwarded Ports",
 		Subtitle:     subtitle,
 		InputEnabled: true,
@@ -1030,7 +1031,7 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 				if a.sidebar && a.sidebarView == "Remote" {
 					a.invalidate()
 				}
-				if a.modal != nil && a.modal.Title == "Remote-SSH: Forwarded Ports" {
+				if modalKindOf(a.modal) == modalKindRemotePorts {
 					a.openPortsManagerModal()
 				}
 				return
@@ -1043,7 +1044,7 @@ func (a *App) refreshDetectedRemotePorts(triggerAuto bool) {
 			if a.sidebar && a.sidebarView == "Remote" {
 				a.invalidate()
 			}
-			if a.modal != nil && a.modal.Title == "Remote-SSH: Forwarded Ports" {
+			if modalKindOf(a.modal) == modalKindRemotePorts {
 				a.openPortsManagerModal()
 			}
 		})

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/editor"
@@ -123,10 +122,10 @@ func (a *App) editPreviewDocument() {
 }
 
 func (a *App) resolveOpenDocPath(path string) string {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(a.root, path)
+	if !a.pathIsAbs(path) {
+		path = a.pathJoin(a.root, path)
 	}
-	path = filepath.Clean(path)
+	path = a.pathClean(path)
 	if real, err := a.workspace().EvalSymlinks(a.ctx, path); err == nil {
 		path = real
 	}
@@ -144,7 +143,7 @@ func (a *App) isActivePreviewDisplayPath(raw string) bool {
 	if a.preview.Path == raw || (a.previewSourcePath != "" && a.previewSourcePath == raw) {
 		return true
 	}
-	return filepath.Clean(raw) == a.preview.Path
+	return a.pathClean(raw) == a.preview.Path
 }
 
 func (a *App) fileHintLabel(path string) string {
@@ -152,15 +151,18 @@ func (a *App) fileHintLabel(path string) string {
 		return ""
 	}
 	if a.root != "" {
-		if rel, err := filepath.Rel(a.root, path); err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return filepath.ToSlash(rel)
+		if rel, err := a.pathRel(a.root, path); err == nil && rel != "" && rel != "." && rel != ".." {
+			slashed := a.pathToSlash(rel)
+			if !strings.HasPrefix(slashed, "../") {
+				return slashed
+			}
 		}
 	}
 	return path
 }
 
 func (a *App) isOpenPermanentDisplayPath(raw string) bool {
-	clean := filepath.Clean(raw)
+	clean := a.pathClean(raw)
 	for _, d := range a.docs {
 		if d == nil || a.isPreviewDoc(d) || d.Path == "" {
 			continue
@@ -197,11 +199,11 @@ func (a *App) openExplorerFile(raw string) error {
 // opens or reuses a read-only preview at that match; clicking that same active
 // preview match again promotes the page into an editable permanent tab.
 func (a *App) openSearchClick(index int) {
-	if index < 0 || index >= len(a.searchResults) {
+	if index < 0 || index >= len(a.search.results) {
 		return
 	}
-	a.searchSelected = index
-	h := a.searchResults[index]
+	a.search.selected = index
+	h := a.search.results[index]
 	resolved := a.resolveOpenDocPath(h.Path)
 	key := previewSearchHit{Path: resolved, Line: h.Line, Column: h.Column, Valid: true}
 	if a.isActivePreviewDocPath(resolved) && a.previewSearch == key {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +186,7 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 	}
 	a.modal = nil
 
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	a.toggleMouseCapture()
@@ -214,9 +215,12 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 // Alt+M and a custom plain-character binding both reach the shell. With
 // capture off the shortcut stays the one way back to mouse control.
 func TestMouseCaptureShortcutRespectsTerminalKeysOff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh stty test")
+	}
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tab := a.terminalActive
 	tab.session.Paste("stty raw -echo; printf 'RDY_%s\\n' OK; dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\nFIN_%s\\n' OK\n")
@@ -500,6 +504,9 @@ func TestMouseCaptureStartupAndPostSaveConcurrentWritesAreNotSkipped(t *testing.
 }
 
 func TestMouseCaptureDelayedReloadPreservesFailedSaveInReadOnlyDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix chmod 0500 read-only dir test")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory write permission checks")
 	}

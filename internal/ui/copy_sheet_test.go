@@ -3,6 +3,7 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 )
 
 func altC() *tcell.EventKey { return tcell.NewEventKey(tcell.KeyRune, "c", tcell.ModAlt) }
@@ -277,7 +279,7 @@ func TestCopySheetBorderlessRenderZeroWireRedrawScrollWrapAndResize(t *testing.T
 func TestCopySheetKeyAndPasteIsolation(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = terminal.DefaultShell()
 	insertSource(a, "immutable editor text\n")
 	a.showTerminal()
 	a.draw()
@@ -320,10 +322,18 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		t.Setenv("TMUX", "")
 		t.Setenv("STY", "")
 	}
+	disableSystemClipboardOnWindows := func(a *App) {
+		if runtime.GOOS == "windows" {
+			// Native Win32 clipboard does not depend on PATH/DISPLAY; stub failure
+			// so Windows CI exercises the same headless-SSH code path.
+			a.clipboardWriteFn = func(string) bool { return false }
+		}
+	}
 
 	t.Run("off mode stays closed and manual triggers open sheet", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		disableSystemClipboardOnWindows(a)
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetOff
 		insertSource(a, "manual_sheet_text\n")
 		a.draw()
@@ -355,6 +365,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	t.Run("unconfirmed mode auto-opens on unconfirmed web SSH across all 5 surfaces", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		disableSystemClipboardOnWindows(a)
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
 
 		// 1. Editor
@@ -370,7 +381,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone)) // stay in Copy Mode
 
 		// 2. Terminal
-		a.cfg.Shell = "/bin/sh"
+		a.cfg.Shell = terminal.DefaultShell()
 		a.showTerminal()
 		a.draw()
 		attachRecordingBackend(t, a, a.terminalActive)
@@ -468,6 +479,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	t.Run("unconfirmed mode does NOT auto-open when DA1 confirms OSC 52", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		disableSystemClipboardOnWindows(a)
 		if !a.screen.HasClipboard() {
 			t.Fatal("expected DA1 capability 52 to report HasClipboard() == true")
 		}
@@ -484,20 +496,25 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	})
 
 	t.Run("unconfirmed mode does NOT auto-open when local system clipboard succeeds", func(t *testing.T) {
-		binDir := t.TempDir()
-		for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
-			p := filepath.Join(binDir, tool)
-			if err := os.WriteFile(p, []byte("#!/bin/sh\ncat >/dev/null\nexit 0\n"), 0755); err != nil {
-				t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			binDir := t.TempDir()
+			for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
+				p := filepath.Join(binDir, tool)
+				if err := os.WriteFile(p, []byte("#!/bin/sh\ncat >/dev/null\nexit 0\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
 			}
+			t.Setenv("PATH", binDir+":/bin:/usr/bin")
+			t.Setenv("DISPLAY", ":0")
 		}
-		t.Setenv("PATH", binDir+":/bin:/usr/bin")
-		t.Setenv("DISPLAY", ":0")
 		t.Setenv("SSH_CONNECTION", "")
 		t.Setenv("SSH_TTY", "")
 		t.Setenv("SSH_CLIENT", "")
 
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		if runtime.GOOS == "windows" {
+			a.clipboardWriteFn = func(string) bool { return true }
+		}
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
 		insertSource(a, "local_clipboard_ok\n")
 		a.draw()
@@ -511,23 +528,28 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	})
 
 	t.Run("unconfirmed mode STILL auto-opens in SSH when remote host clipboard helper succeeds but OSC 52 is unconfirmed", func(t *testing.T) {
-		binDir := t.TempDir()
 		capturedPath := filepath.Join(t.TempDir(), "remote_clip.txt")
-		script := "#!/bin/sh\ncat > " + capturedPath + "\nexit 0\n"
-		for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
-			p := filepath.Join(binDir, tool)
-			if err := os.WriteFile(p, []byte(script), 0755); err != nil {
-				t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			binDir := t.TempDir()
+			script := "#!/bin/sh\ncat > " + capturedPath + "\nexit 0\n"
+			for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
+				p := filepath.Join(binDir, tool)
+				if err := os.WriteFile(p, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
 			}
+			t.Setenv("PATH", binDir+":/bin:/usr/bin")
+			t.Setenv("DISPLAY", ":0")
 		}
-		t.Setenv("PATH", binDir+":/bin:/usr/bin")
-		t.Setenv("DISPLAY", ":0")
 		t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
 		t.Setenv("SSH_TTY", "/dev/pts/0")
 		t.Setenv("TMUX", "")
 		t.Setenv("STY", "")
 
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		if runtime.GOOS == "windows" {
+			a.clipboardWriteFn = func(s string) bool { return os.WriteFile(capturedPath, []byte(s), 0600) == nil }
+		}
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
 		insertSource(a, "ssh_remote_helper_ok\n")
 		a.draw()
@@ -553,6 +575,9 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		// Contrast: in SSH with DA1-confirmed OSC 52 + succeeding remote helper,
 		// client clipboard IS confirmed so Copy Sheet stays closed.
 		a2, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		if runtime.GOOS == "windows" {
+			a2.clipboardWriteFn = func(s string) bool { return os.WriteFile(capturedPath, []byte(s), 0600) == nil }
+		}
 		a2.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
 		insertSource(a2, "ssh_confirmed_osc52\n")
 		a2.draw()
@@ -571,6 +596,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	t.Run("unconfirmed mode cancels auto-open if Copy Mode exited before write finishes", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+		disableSystemClipboardOnWindows(a)
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetUnconfirmed
 		insertSource(a, "stale_async_copy\n")
 		a.draw()
@@ -588,6 +614,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 	t.Run("always mode opens immediately on drag release even with confirmed OSC 52", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?62;52c")
+		disableSystemClipboardOnWindows(a)
 		a.cfg.CopyModeNativeSheet = config.CopyModeNativeSheetAlways
 		insertSource(a, "always_immediate\n")
 		a.draw()
@@ -703,7 +730,7 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 func TestCopySheetAltCDoesNotStealTerminalFindCaseToggle(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = terminal.DefaultShell()
 	a.showTerminal()
 	a.draw()
 	attachRecordingBackend(t, a, a.terminalActive)

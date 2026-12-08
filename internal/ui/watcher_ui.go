@@ -502,7 +502,8 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 				}
 			}
 			if ct := watchOpToLSPChangeType(ev.Op); ct != 0 {
-				lspEvents = append(lspEvents, lsp.FileEvent{URI: lsp.URI(clean), Type: ct})
+				lspEvents = append(lspEvents, lsp.FileEvent{URI: a.lspURI(clean), Type: ct})
+				a.invalidateDirSymbols(a.pathDir(clean))
 			}
 		}
 	}
@@ -573,8 +574,7 @@ func (a *App) notifyLSPFileEvent(path string, changeType int) {
 	if path == "" || len(a.clients) == 0 {
 		return
 	}
-	clean := cleanWatchPath(path, a.isRemote())
-	a.dispatchLSPWatchedFiles([]lsp.FileEvent{{URI: lsp.URI(clean), Type: changeType}})
+	a.dispatchLSPWatchedFiles([]lsp.FileEvent{{URI: a.lspURI(a.pathClean(path)), Type: changeType}})
 }
 
 // applyIncrementalTreeIndex updates the cached flat file index in place for

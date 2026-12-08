@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,7 +22,7 @@ func (a *App) focusTreeFilter() {
 	a.showSidebar("Explorer")
 	a.focus = "filter"
 	a.treeQueryCursor = len(a.treeQuery)
-	a.completion = nil
+	a.dismissCompletion()
 }
 func (a *App) setTreeQuery(s string) {
 	a.treeQuery = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
@@ -51,9 +52,10 @@ func (a *App) applyTreeFilter() {
 		} else {
 			for _, e := range a.treeAll {
 				if !e.Dir {
-					rel, _ := filepath.Rel(a.root, e.Path)
-					if fuzzy(filepath.ToSlash(rel), query) {
-						e.Name = filepath.ToSlash(rel)
+					rel, _ := a.pathRel(a.root, e.Path)
+					slashRel := a.pathToSlash(rel)
+					if fuzzy(slashRel, query) {
+						e.Name = slashRel
 						e.Depth = 0
 						a.tree = append(a.tree, e)
 					}
@@ -91,7 +93,7 @@ func (a *App) selectTree(index int) {
 	a.treeSelected, a.treePath = index, entry.Path
 	a.newFileDir = entry.Path
 	if !entry.Dir {
-		a.newFileDir = filepath.Dir(entry.Path)
+		a.newFileDir = a.pathDir(entry.Path)
 	}
 }
 
@@ -139,7 +141,7 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 	var index fileIndex
 	if err == nil {
 		var ok bool
-		index, ok = buildFileIndex(req.ctx, req.root, files)
+		index, ok = buildFileIndexFor(req.ctx, req.root, files, usesRemotePOSIXTarget(req.ws.Target()))
 		if !ok {
 			return
 		}
@@ -153,11 +155,11 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 		if err != nil {
 			// A failed background refresh keeps serving the ready index, so
 			// leave an open Quick Open (and its selection) untouched.
-			if m := a.modal; m != nil && m.Open != nil && m.Open.Quick && !a.treeIndexReady {
-				m.Open.Loading = false
-				m.Open.Index = index
-				m.Open.Error = err.Error()
-				a.updateOpenModal(m)
+			if s := a.modal.openPicker(); s != nil && s.Quick && !a.treeIndexReady {
+				s.Loading = false
+				s.Index = index
+				s.Error = err.Error()
+				a.updateOpenModal(a.modal)
 			}
 			a.showError(err)
 			return
@@ -165,14 +167,14 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 		wasReady := a.treeIndexReady
 		a.setTreeIndex(index)
 		a.applyTreeFilter()
-		if m := a.modal; m != nil && m.Open != nil && m.Open.Quick {
-			m.Open.Loading = false
-			m.Open.Error = ""
-			m.Open.Index = index
+		if s := a.modal.openPicker(); s != nil && s.Quick {
+			s.Loading = false
+			s.Error = ""
+			s.Index = index
 			if wasReady {
-				a.refreshOpenModalKeepingSelection(m)
+				a.refreshOpenModalKeepingSelection(a.modal)
 			} else {
-				a.updateOpenModal(m)
+				a.updateOpenModal(a.modal)
 			}
 		}
 	})
@@ -188,10 +190,16 @@ func (a *App) refreshOpenModalKeepingSelection(m *modal) {
 	}
 	// Detach the preview while re-ranking so it is not retargeted at the first
 	// row (dropping its manual scroll) before the selection is restored.
-	preview := m.Preview
-	m.Preview = nil
+	s := m.openPicker()
+	var preview *pickerPreview
+	if s != nil {
+		preview = s.Preview
+		s.Preview = nil
+	}
 	a.updateOpenModal(m)
-	m.Preview = preview
+	if s != nil {
+		s.Preview = preview
+	}
 	if a.modal != m {
 		return
 	}
@@ -227,9 +235,22 @@ type fileIndex struct {
 }
 
 func newFileIndex(root string, paths []string) fileIndex {
+	return newFileIndexFor(root, paths, false)
+}
+
+func newFileIndexFor(root string, paths []string, remote bool) fileIndex {
 	n := len(paths)
 	index := fileIndex{Paths: paths, Rel: make([]string, n), Keys: make([]string, n), Names: make([]string, n), Bases: make([]string, n)}
 	for i, path := range paths {
+		if remote {
+			if rel, err := posixRel(root, path); err == nil {
+				index.Rel[i] = rel
+				index.Keys[i] = strings.ToLower(rel)
+			}
+			index.Names[i] = stdpath.Base(path)
+			index.Bases[i] = stdpath.Base(index.Keys[i])
+			continue
+		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
 			index.Keys[i] = strings.ToLower(filepath.ToSlash(rel))
@@ -241,6 +262,10 @@ func newFileIndex(root string, paths []string) fileIndex {
 }
 
 func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex, bool) {
+	return buildFileIndexFor(ctx, root, paths, false)
+}
+
+func buildFileIndexFor(ctx context.Context, root string, paths []string, remote bool) (fileIndex, bool) {
 	if ctx.Err() != nil {
 		return fileIndex{}, false
 	}
@@ -253,6 +278,15 @@ func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex
 	for i, path := range paths {
 		if i&255 == 0 && ctx.Err() != nil {
 			return fileIndex{}, false
+		}
+		if remote {
+			if rel, err := posixRel(root, path); err == nil {
+				index.Rel[i] = rel
+				index.Keys[i] = strings.ToLower(rel)
+			}
+			index.Names[i] = stdpath.Base(path)
+			index.Bases[i] = stdpath.Base(index.Keys[i])
+			continue
 		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
@@ -303,8 +337,13 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 		return nil
 	}
 	tree := make([]treeEntry, 0, len(matches))
+	remotePOSIX := a.usesRemotePOSIXPaths()
 	for _, i := range matches {
-		tree = append(tree, treeEntry{Path: index.Paths[i], Name: filepath.ToSlash(index.Rel[i])})
+		name := index.Rel[i]
+		if !remotePOSIX {
+			name = filepath.ToSlash(name)
+		}
+		tree = append(tree, treeEntry{Path: index.Paths[i], Name: name})
 	}
 	return tree
 }

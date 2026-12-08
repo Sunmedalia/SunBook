@@ -2,6 +2,7 @@ package ui
 
 import (
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 func TestTerminalShortcutToggleDisablesAndRestoresSunBookShortcuts(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -159,8 +160,11 @@ func TestTerminalShortcutToggleDisablesAndRestoresSunBookShortcuts(t *testing.T)
 }
 
 func TestTerminalShortcutDisableForwardsKeysToShellAndIsPerSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh stty test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 
@@ -218,7 +222,7 @@ func TestTerminalShortcutDisableForwardsKeysToShellAndIsPerSession(t *testing.T)
 
 func TestTerminalShortcutChordRestoresAndTogglesWithoutMatchingOtherChords(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tab := a.terminalActive
 
@@ -270,7 +274,7 @@ func TestTerminalShortcutChordRestoresAndTogglesWithoutMatchingOtherChords(t *te
 
 func TestTerminalShortcutButtonNarrow31ColClickRoundTrip(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.cfg.ActivityIcons = "ascii"
 	a.panelDock = "right"
 	a.panelWidth = 31
@@ -335,7 +339,7 @@ func TestTerminalShortcutButtonNarrow31ColClickRoundTrip(t *testing.T) {
 
 func TestTerminalHeaderPreservesCopyRestartPasteAt42ColRightDock(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.panelDock = "right"
 	a.panelWidth = 42
 	mt.SetSize(vt.Coord{X: 110, Y: 32})
@@ -401,7 +405,7 @@ func TestTerminalHeaderPreservesCopyRestartPasteAt42ColRightDock(t *testing.T) {
 
 func TestTerminalShortcutButtonLayoutAcrossSizesDocksAndIcons(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "claude-agent-session-long-name"
 	a.terminalActive.selection = termSelection{Active: true, Anchor: termPos{0, 0}, Head: termPos{0, 4}}
@@ -461,6 +465,9 @@ func (p *legacyAltPipeTTY) Read(b []byte) (int, error)  { return p.r.Read(b) }
 func (p *legacyAltPipeTTY) Write(b []byte) (int, error) { return len(b), nil }
 
 func TestTerminalLegacyAltEnterReachesLegacyAndKittyChildrenRegardlessOfShortcutsToggle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh stty test")
+	}
 	pr, pw := io.Pipe()
 	raw := &legacyAltPipeTTY{r: pr, w: pw}
 	inputTTY := terminal.NewInputTty(raw, "xterm-256color")
@@ -503,7 +510,7 @@ func TestTerminalLegacyAltEnterReachesLegacyAndKittyChildrenRegardlessOfShortcut
 	// legacy shells (\x1b\r) and Kitty-enabled agents like Claude Code/Codex (\x1b[13;3u).
 	for _, disableShortcuts := range []bool{false, true} {
 		a, _ := testApp(t)
-		a.cfg.Shell = "/bin/sh"
+		a.cfg.Shell = testShell()
 		a.showTerminal()
 		tab := a.terminalActive
 		tab.shortcutsDisabled = disableShortcuts

@@ -22,15 +22,18 @@ import (
 )
 
 type resolvedLanguage struct {
-	ServerKey           string
-	LanguageID          string
-	Server              config.Server
-	CommentPrefix       string
-	PluginID            string
-	PluginName          string
-	IsPluginRelativeCmd bool
-	ConfigDigest        string
-	ResolveErr          error
+	ServerKey            string
+	LanguageID           string
+	Server               config.Server
+	CommentPrefix        string
+	PluginID             string
+	PluginName           string
+	IsPluginRelativeCmd  bool
+	ConfigDigest         string
+	Priority             int
+	Exclusive            bool
+	DisabledCapabilities []string
+	ResolveErr           error
 }
 
 type pluginLSPEntry struct {
@@ -100,6 +103,9 @@ func (a *App) activePluginLanguageServers() []pluginLSPEntry {
 					InitializationOptions: resolved.InitializationOptions,
 					InitTimeoutSec:        resolved.InitTimeoutSeconds,
 					CacheKey:              m.ID + "-" + resolved.ID,
+					Priority:              resolved.Priority,
+					Exclusive:             resolved.Exclusive,
+					DisabledCapabilities:  append([]string(nil), resolved.DisabledCapabilities...),
 				}
 				entry.Server = srv
 				entry.ConfigDigest = serverConfigDigest(srv, resolved.IsPluginRelativeCmd)
@@ -138,14 +144,25 @@ func matchesRawLanguageServer(ls plugin.LanguageServerConfig, path string) (stri
 	return "", false
 }
 
-// resolveLanguage finds the active LSP server configuration for path.
-// Enabled LSP plugins take precedence over built-in servers; among multiple
-// enabled plugins claiming the same extension, the lexicographically first
-// plugin ID wins deterministically.
-func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
+// resolveLanguages returns all active LSP server configurations matching path,
+// ordered deterministically by descending priority (with plugin servers ahead
+// of built-in/config servers on ties, and lexicographical plugin/server key
+// ordering). If any matching server declares Exclusive, matching stops after
+// the highest-priority exclusive server.
+func (a *App) resolveLanguages(path string) []resolvedLanguage {
 	if path == "" {
-		return resolvedLanguage{}, false
+		return nil
 	}
+	type candidate struct {
+		rl        resolvedLanguage
+		isPlugin  bool
+		isBuiltin bool
+		origOrder int
+	}
+	var matches []candidate
+	seenKeys := map[string]bool{}
+	order := 0
+
 	for _, entry := range a.activePluginLanguageServers() {
 		var (
 			langID string
@@ -156,37 +173,177 @@ func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
 		} else {
 			langID, ok = matchesRawLanguageServer(entry.RawConfig, path)
 		}
-		if !ok {
+		if !ok || seenKeys[entry.ServerKey] {
 			continue
 		}
-		return resolvedLanguage{
-			ServerKey:           entry.ServerKey,
-			LanguageID:          langID,
-			Server:              entry.Server,
-			CommentPrefix:       entry.RawConfig.CommentPrefix,
-			PluginID:            entry.PluginID,
-			PluginName:          entry.PluginName,
-			IsPluginRelativeCmd: entry.Resolved.IsPluginRelativeCmd,
-			ConfigDigest:        entry.ConfigDigest,
-			ResolveErr:          entry.ResolveErr,
-		}, true
+		seenKeys[entry.ServerKey] = true
+		priority := entry.RawConfig.Priority
+		exclusive := entry.RawConfig.Exclusive
+		disabled := entry.RawConfig.DisabledCapabilities
+		if entry.ResolveErr == nil {
+			priority = entry.Resolved.Priority
+			exclusive = entry.Resolved.Exclusive
+			disabled = entry.Resolved.DisabledCapabilities
+		}
+		matches = append(matches, candidate{
+			rl: resolvedLanguage{
+				ServerKey:            entry.ServerKey,
+				LanguageID:           langID,
+				Server:               entry.Server,
+				CommentPrefix:        entry.RawConfig.CommentPrefix,
+				PluginID:             entry.PluginID,
+				PluginName:           entry.PluginName,
+				IsPluginRelativeCmd:  entry.Resolved.IsPluginRelativeCmd,
+				ConfigDigest:         entry.ConfigDigest,
+				Priority:             priority,
+				Exclusive:            exclusive,
+				DisabledCapabilities: append([]string(nil), disabled...),
+				ResolveErr:           entry.ResolveErr,
+			},
+			isPlugin:  true,
+			origOrder: order,
+		})
+		order++
 	}
-	key, lang := config.Language(path)
-	if key == "" {
+
+	hostKey := a.workspace().Target().HostKey()
+	builtinKey, builtinLang := config.Language(path)
+	if builtinKey != "" {
+		srv := a.cfg.EffectiveServerForHost(hostKey, builtinKey)
+		if !srv.HasPathMatchers() && !seenKeys[builtinKey] {
+			seenKeys[builtinKey] = true
+			lang := builtinLang
+			if srv.LanguageID != "" {
+				lang = srv.LanguageID
+			}
+			commentPrefix := srv.CommentPrefix
+			if commentPrefix == "" {
+				commentPrefix = "//"
+				if builtinKey == "python" {
+					commentPrefix = "#"
+				}
+			}
+			matches = append(matches, candidate{
+				rl: resolvedLanguage{
+					ServerKey:            builtinKey,
+					LanguageID:           lang,
+					Server:               srv,
+					CommentPrefix:        commentPrefix,
+					ConfigDigest:         serverConfigDigest(srv, false),
+					Priority:             srv.Priority,
+					Exclusive:            srv.Exclusive,
+					DisabledCapabilities: append([]string(nil), srv.DisabledCapabilities...),
+				},
+				isBuiltin: true,
+				origOrder: order,
+			})
+			order++
+		}
+	}
+
+	cfgKeySet := map[string]bool{}
+	for key := range a.cfg.Servers {
+		cfgKeySet[key] = true
+	}
+	if hostKey != "" {
+		if hc, ok := a.cfg.SSH.Hosts[hostKey]; ok {
+			for key := range hc.Servers {
+				cfgKeySet[key] = true
+			}
+		}
+	}
+	if len(cfgKeySet) > 0 {
+		cfgKeys := make([]string, 0, len(cfgKeySet))
+		for key := range cfgKeySet {
+			cfgKeys = append(cfgKeys, key)
+		}
+		sort.Strings(cfgKeys)
+		for _, key := range cfgKeys {
+			if seenKeys[key] {
+				continue
+			}
+			srv := a.cfg.EffectiveServerForHost(hostKey, key)
+			if !srv.HasPathMatchers() {
+				continue
+			}
+			lang, ok := srv.MatchesPath(path)
+			if !ok {
+				continue
+			}
+			seenKeys[key] = true
+			commentPrefix := srv.CommentPrefix
+			if commentPrefix == "" && (lang == "python" || key == "python") {
+				commentPrefix = "#"
+			}
+			matches = append(matches, candidate{
+				rl: resolvedLanguage{
+					ServerKey:            key,
+					LanguageID:           lang,
+					Server:               srv,
+					CommentPrefix:        commentPrefix,
+					ConfigDigest:         serverConfigDigest(srv, false),
+					Priority:             srv.Priority,
+					Exclusive:            srv.Exclusive,
+					DisabledCapabilities: append([]string(nil), srv.DisabledCapabilities...),
+				},
+				isBuiltin: key == builtinKey,
+				origOrder: order,
+			})
+			order++
+		}
+	}
+
+	if len(matches) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].rl.Priority != matches[j].rl.Priority {
+			return matches[i].rl.Priority > matches[j].rl.Priority
+		}
+		if matches[i].isPlugin != matches[j].isPlugin {
+			return matches[i].isPlugin
+		}
+		if matches[i].isPlugin {
+			return matches[i].origOrder < matches[j].origOrder
+		}
+		if matches[i].isBuiltin != matches[j].isBuiltin {
+			return matches[i].isBuiltin
+		}
+		return matches[i].rl.ServerKey < matches[j].rl.ServerKey
+	})
+
+	for i, m := range matches {
+		if m.rl.Exclusive {
+			matches = matches[:i+1]
+			break
+		}
+	}
+
+	out := make([]resolvedLanguage, 0, len(matches))
+	if len(matches) > 1 {
+		for _, m := range matches {
+			if m.rl.ResolveErr == nil && (m.rl.Server.Disabled || strings.TrimSpace(m.rl.Server.Command) == "") {
+				continue
+			}
+			out = append(out, m.rl)
+		}
+	}
+	if len(out) == 0 {
+		for _, m := range matches {
+			out = append(out, m.rl)
+		}
+	}
+	return out
+}
+
+// resolveLanguage finds the primary active LSP server configuration for path.
+func (a *App) resolveLanguage(path string) (resolvedLanguage, bool) {
+	all := a.resolveLanguages(path)
+	if len(all) == 0 {
 		return resolvedLanguage{}, false
 	}
-	commentPrefix := "//"
-	if key == "python" {
-		commentPrefix = "#"
-	}
-	srv := a.cfg.EffectiveServerForHost(a.workspace().Target().HostKey(), key)
-	return resolvedLanguage{
-		ServerKey:     key,
-		LanguageID:    lang,
-		Server:        srv,
-		CommentPrefix: commentPrefix,
-		ConfigDigest:  serverConfigDigest(srv, false),
-	}, true
+	return all[0], true
 }
 
 func (a *App) ensureLSPStateMaps() {
@@ -211,11 +368,17 @@ func (a *App) ensureLSPStateMaps() {
 	if a.serverMissing == nil {
 		a.serverMissing = map[string]bool{}
 	}
-	if a.opened == nil {
-		a.opened = map[*editor.Document]*lsp.Client{}
+	if a.docBindings == nil {
+		a.docBindings = map[*editor.Document][]*docLSPBinding{}
 	}
 	if a.diagnostics == nil {
 		a.diagnostics = map[string]lsp.Diagnostics{}
+	}
+	if a.diagnosticsByServer == nil {
+		a.diagnosticsByServer = map[string]map[string]lsp.Diagnostics{}
+	}
+	if a.diagnosticServerRev == nil {
+		a.diagnosticServerRev = map[string]map[string]uint64{}
 	}
 	if a.clientConfigs == nil {
 		a.clientConfigs = map[string]string{}
@@ -264,16 +427,9 @@ func (a *App) stopLanguageServer(key string) {
 	c := a.clients[key]
 	if c != nil {
 		delete(a.clients, key)
-		for doc, openedClient := range a.opened {
-			if openedClient == c {
-				delete(a.opened, doc)
-				delete(a.diagnostics, lsp.URI(doc.Path))
-				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
-					a.dismissCompletion()
-				}
-			}
+		for _, doc := range a.unbindLSPClientFromAllDocs(c) {
+			a.onLSPClientDetachedFromDoc(doc, key, c)
 		}
-		a.diagnosticCache = nil
 		closeDone := make(chan struct{})
 		go func(waitPrev <-chan struct{}, client *lsp.Client, done chan struct{}) {
 			defer close(done)
@@ -283,6 +439,24 @@ func (a *App) stopLanguageServer(key string) {
 			}
 		}(prev, c, closeDone)
 		prev = closeDone
+	}
+	// Clear any remaining diagnostic partitions attributed to key even if no
+	// document remained bound (e.g., after a prior detach or crash).
+	var staleURIs []string
+	for uri, perServer := range a.diagnosticsByServer {
+		if _, ok := perServer[key]; ok {
+			staleURIs = append(staleURIs, uri)
+		}
+	}
+	for _, uri := range staleURIs {
+		var doc *editor.Document
+		for _, d := range a.docs {
+			if d != nil && a.lspURI(d.Path) == uri {
+				doc = d
+				break
+			}
+		}
+		a.clearServerDiagnosticsForURI(uri, doc, key)
 	}
 	if prev != nil {
 		a.stopping[key] = prev
@@ -317,8 +491,17 @@ func (a *App) stopAllLanguageServers() {
 	for k := range keys {
 		a.stopLanguageServer(k)
 	}
-	a.opened = map[*editor.Document]*lsp.Client{}
+	for _, d := range a.docs {
+		if d != nil {
+			a.clearDocDiagnostics(d, "")
+			a.clearInlayHints(d)
+		}
+	}
+	a.docBindings = map[*editor.Document][]*docLSPBinding{}
+	a.serverMissing = map[string]bool{}
 	a.diagnostics = map[string]lsp.Diagnostics{}
+	a.diagnosticsByServer = map[string]map[string]lsp.Diagnostics{}
+	a.diagnosticServerRev = map[string]map[string]uint64{}
 	a.diagnosticCache = nil
 }
 
@@ -378,22 +561,42 @@ func (a *App) syncPluginLanguageServers() {
 		}
 	}
 
-	// Rebind any open documents whose resolved server changed (e.g. a plugin
-	// began or stopped overriding a built-in extension).
+	a.syncOpenDocLSPBindings()
+	a.invalidate()
+}
+
+// syncOpenDocLSPBindings reconciles every open document's LSP bindings against
+// its current resolveLanguages() result: unbinding and cleaning up servers that
+// no longer match (for example after an exclusive/priority/matcher reload or
+// plugin toggle), re-ordering surviving bindings, and binding/starting newly
+// matched servers when the workspace is writable.
+func (a *App) syncOpenDocLSPBindings() {
 	for _, d := range a.docs {
 		if d == nil || d.Path == "" {
 			continue
 		}
-		openedClient := a.opened[d]
-		if openedClient == nil {
-			continue
+		rls := a.resolveLanguages(d.Path)
+		desiredByKey := make(map[string]resolvedLanguage, len(rls))
+		for _, rl := range rls {
+			desiredByKey[rl.ServerKey] = rl
 		}
-		rl, ok := a.resolveLanguage(d.Path)
-		if !ok || a.clients[rl.ServerKey] != openedClient {
-			openedClient.CloseDocument(d.Path)
-			delete(a.opened, d)
-			delete(a.diagnostics, lsp.URI(d.Path))
-			a.diagnosticCache = nil
+		existing := append([]*docLSPBinding(nil), a.docBindings[d]...)
+		for _, b := range existing {
+			rl, wanted := desiredByKey[b.ServerKey]
+			if !wanted || a.clients[rl.ServerKey] != b.Client {
+				if b.Client != nil {
+					b.Client.CloseDocument(d.Path)
+				}
+				a.unbindDocLSPKey(d, b.ServerKey)
+				a.onLSPClientDetachedFromDoc(d, b.ServerKey, b.Client)
+				continue
+			}
+			b.LanguageID = rl.LanguageID
+			b.Priority = rl.Priority
+			b.Disabled = disabledCapabilitySet(rl.DisabledCapabilities)
+		}
+		if len(a.docBindings[d]) > 1 {
+			a.orderDocLSPBindings(d, a.docBindings[d])
 		}
 	}
 
@@ -404,7 +607,6 @@ func (a *App) syncPluginLanguageServers() {
 			}
 		}
 	}
-	a.invalidate()
 }
 
 func (a *App) restartPluginLanguageServers(pluginID string) {
@@ -453,22 +655,46 @@ func (a *App) pluginLanguageServerConflicts() map[string][]string {
 	if len(entries) < 2 {
 		return nil
 	}
-	ownerByPattern := map[string]string{}
+	sort.SliceStable(entries, func(i, j int) bool {
+		pi := entries[i].RawConfig.Priority
+		if entries[i].ResolveErr == nil {
+			pi = entries[i].Resolved.Priority
+		}
+		pj := entries[j].RawConfig.Priority
+		if entries[j].ResolveErr == nil {
+			pj = entries[j].Resolved.Priority
+		}
+		return pi > pj
+	})
+	type patternOwner struct {
+		pluginID  string
+		exclusive bool
+	}
+	ownerByPattern := map[string]patternOwner{}
 	conflicts := map[string][]string{}
-	record := func(pattern, pluginID string) {
-		if owner, exists := ownerByPattern[pattern]; exists && owner != pluginID {
-			conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s overridden by %s", pattern, owner))
-			conflicts[owner] = append(conflicts[owner], fmt.Sprintf("%s overrides %s", pattern, pluginID))
+	record := func(pattern, pluginID string, exclusive bool) {
+		if owner, exists := ownerByPattern[pattern]; exists && owner.pluginID != pluginID {
+			if owner.exclusive {
+				conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s overridden by %s (exclusive)", pattern, owner.pluginID))
+				conflicts[owner.pluginID] = append(conflicts[owner.pluginID], fmt.Sprintf("%s overrides %s (exclusive)", pattern, pluginID))
+			} else {
+				conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s shared with %s (multi-LSP; %s primary)", pattern, owner.pluginID, owner.pluginID))
+				conflicts[owner.pluginID] = append(conflicts[owner.pluginID], fmt.Sprintf("%s shared with %s (multi-LSP; primary)", pattern, pluginID))
+			}
 			return
 		}
-		ownerByPattern[pattern] = pluginID
+		ownerByPattern[pattern] = patternOwner{pluginID: pluginID, exclusive: exclusive}
 	}
 	for _, entry := range entries {
+		excl := entry.RawConfig.Exclusive
+		if entry.ResolveErr == nil {
+			excl = entry.Resolved.Exclusive
+		}
 		for _, ext := range entry.RawConfig.Extensions {
-			record(ext, entry.PluginID)
+			record(ext, entry.PluginID, excl)
 		}
 		for _, fn := range entry.RawConfig.FileNames {
-			record(fn, entry.PluginID)
+			record(fn, entry.PluginID, excl)
 		}
 	}
 	return conflicts

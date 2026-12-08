@@ -4,15 +4,12 @@ package ui
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,15 +19,11 @@ import (
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
-	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
-	"sunbook/internal/plugin"
 	"sunbook/internal/syntax"
-	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 	"sunbook/internal/toolpath"
-	"sunbook/internal/updater"
 	"sunbook/internal/workspace"
 )
 
@@ -68,17 +61,11 @@ type item struct {
 	Matches       []int
 }
 type modal struct {
-	FindNavigate                 func(bool)
-	Open                         *openPicker
-	Preview                      *pickerPreview
-	Store                        *pluginStoreModal
-	Update                       *appUpdateModal
-	FontPreview                  *fontDisplayPreview
-	IconPreview                  *iconPreview
-	ThemePreview                 *themePreview
+	Kind                         modalKind
+	Content                      ModalContent
 	Subtitle, Placeholder, Empty string
 	Accept                       func(bool)
-	Complete, Parent             func()
+	Complete                     func()
 	Title, Input, Hint           string
 	InputRect                    rect
 	InputOffset                  int
@@ -90,7 +77,6 @@ type modal struct {
 	ClearSecret                  func()
 	Compact                      bool
 	AutoHeight                   bool
-	ExitPrompt                   bool
 	Body                         []string
 	BodyTop, BodyH, ListY, ListH int
 	ListW                        int
@@ -135,291 +121,109 @@ type docSyntaxState struct {
 	lastQueryThemeSeq int
 	lastQueryRanges   []syntax.ByteRange
 }
-type hostMetricsCacheKey struct {
-	ws        workspace.Backend
-	wsGen     uint64
-	diskPaths string
-}
-
-type hostMetricsCacheEntry struct {
-	snap      sysmetrics.Snapshot
-	err       error
-	fetchedAt time.Time
-	seq       uint64
-}
-
 type App struct {
-	screen                                                tcell.Screen
-	cfg                                                   config.Config
-	ws                                                    workspace.Backend
-	workspaceGen                                          uint64
-	hostMetricsMu                                         sync.Mutex
-	hostMetricsEpoch                                      uint64
-	hostMetricsSeq                                        uint64
-	hostMetricsCache                                      map[hostMetricsCacheKey]hostMetricsCacheEntry
-	remote                                                *remoteUIState
-	localRoot                                             string
-	root                                                  string
-	readOnly                                              bool
-	sessionTrusted                                        []string
-	plugins                                               *plugin.Manager
-	pluginStatuses                                        []plugin.Status
-	pluginSelected, pluginTop                             int
-	pluginSelectID                                        string
-	pluginFilter                                          string
-	pluginFilterCursor, pluginFilterOffset                int
-	pluginFilterRect                                      rect
-	pluginListRect                                        rect
-	pluginListSlots                                       int
-	pluginCommandHits                                     []pluginCommandHit
-	pluginCommandHover                                    string
-	pluginStatusBars                                      map[pluginStatusBarKey]*pluginStatusBarState
-	pluginStatusBarRects                                  map[string]rect
-	pluginPopover                                         *pluginPopoverState
-	pluginSettingsVersion                                 map[string]uint64
-	lastPluginResult                                      *pluginOutcome
-	markdownPreview                                       *pluginSplitPreview
-	pluginStoreCancel                                     context.CancelFunc
-	pluginStoreGeneration                                 uint64
-	pluginStoreLoading                                    bool
-	pluginStoreInstalling                                 bool
-	pluginStoreInstallingID                               string
-	pluginStoreFilter                                     string
-	pluginStoreError                                      string
-	pluginStoreHTTP                                       *http.Client
-	pluginCatalog                                         []plugin.StorePlugin
-	appUpdateCancel                                       context.CancelFunc
-	appUpdateGeneration                                   uint64
-	appUpdateLoading                                      bool
-	appUpdateApplying                                     bool
-	appUpdateProgress                                     updater.Progress
-	appUpdateError                                        string
-	appUpdateRelease                                      *updater.Release
-	appUpdateReleaseFresh                                 bool
-	appUpdateApplied                                      *updater.ApplyResult
-	appUpdateDaemons                                      []DaemonInfo
-	appUpdateHTTP                                         *http.Client
-	appUpdateRepoURL                                      string
-	appUpdateGOOS                                         string
-	appUpdateGOARCH                                       string
-	appUpdateExecPath                                     string
-	appUpdateExecDisplay                                  string
-	appUpdatePreflightErr                                 error
-	appUpdatePubKey                                       ed25519.PublicKey
-	appUpdateVerifyFn                                     func(context.Context, string, string) error
-	pluginRefreshing                                      bool
-	pluginRefreshPending                                  bool
-	pluginReviewAfterRefresh                              string
-	ctx                                                   context.Context
-	cancel                                                context.CancelFunc
-	updates                                               chan func()
-	repaint                                               bool
-	lastDraw, nextDisk                                    time.Time
-	nextPluginScan                                        time.Time
-	maintenanceDue                                        map[*editor.Document]time.Time
-	maintenanceRunning                                    map[*text.Buffer]bool
-	docs                                                  []*editor.Document
-	preview                                               *editor.Document
-	previewSourcePath                                     string
-	previewSearch                                         previewSearchHit
-	views                                                 [2]*editor.View
-	viewCache                                             [2]map[*editor.Document]*editor.View
-	active                                                int
-	split                                                 bool
-	splitRatio                                            float64
-	paneRoot                                              *paneNode
-	activePaneID, activeEditorID                          int
-	maximizedPaneID, nextPaneID                           int
-	workArea                                              rect
-	dividers                                              []paneDivider
-	paneTabHits                                           []paneTabHit
-	paneActions                                           []paneActionHit
-	hoverPaneAction                                       string
-	dragDivider, hoverDivider                             *paneNode
-	dividerClickTime                                      time.Time
-	dividerClickNode                                      *paneNode
-	collapsedPaneCount                                    int
-	lastMirroredActive                                    int
-	lastMirroredSplitRatio                                float64
-	lastMirroredPanelVis, lastMirroredPanelMax            bool
-	lastMirroredPanel, lastMirroredPanelDock              string
-	zen, zenSavedSidebar, zenSavedPanel                   bool
-	sidebar                                               bool
-	sidebarView                                           string
-	activityRect                                          rect
-	sideHits                                              []sideHit
-	sidebarWidth, panelHeight                             int
-	panelWidth                                            int
-	panelDock                                             string
-	editorArea, panelDivider                              rect
-	tabDrag                                               *tabDragState
-	focus, panel                                          string
-	panelVisible                                          bool
-	tree                                                  []treeEntry
-	treeAll                                               []treeEntry
-	treeQuery                                             string
-	treeQueryCursor, treeQueryOffset                      int
-	treeFilterRect                                        rect
-	treeFiles                                             fileIndex
-	treeMatchQuery                                        string
-	treeMatches                                           []int
-	treeIndexReady, treeIndexLoading                      bool
-	treeIndexSeq                                          int
-	treeIndexCancel                                       context.CancelFunc
-	treeSelected, treeTop                                 int
-	treePath, newFileDir                                  string
-	newFileDirs                                           map[*editor.Document]string
-	expanded                                              map[string]bool
-	treeSeq                                               int
-	treeCancel                                            context.CancelFunc
-	modal                                                 *modal
-	pickerCache                                           *pickerPreviewCache
-	replaceSeq                                            int
-	overlays                                              overlayCompositor
-	commands                                              []command
-	bindings                                              map[string]string
-	message                                               string
-	prefix                                                string
-	termPrefix                                            string
-	messageUntil                                          time.Time
-	quit                                                  bool
-	clipboard                                             clipboard.Clipboard
-	clipboardJobs                                         []func()
-	clients                                               map[string]*lsp.Client
-	clientConfigs                                         map[string]string
-	clientStderrs                                         map[string]string
-	starting                                              map[string]bool
-	startCancels                                          map[string]context.CancelFunc
-	startDones                                            map[string]chan struct{}
-	stopping                                              map[string]chan struct{}
-	languageSeq                                           int
-	languageKeySeq                                        map[string]int
-	serverErrors                                          map[string]string
-	serverMissing                                         map[string]bool
-	localTools                                            *toolpath.Resolver
-	toolProbeDisabled                                     bool
-	opened                                                map[*editor.Document]*lsp.Client
-	diagnostics                                           map[string]lsp.Diagnostics
-	diagnosticCache                                       map[*editor.Document]*diagnosticCache
-	highlight                                             map[*editor.Document]highlights
-	highlightPending                                      map[*editor.Document]int
-	highlightDue                                          map[*editor.Document]time.Time
-	highlightRunning                                      map[*editor.Document]bool
-	highlightViews                                        map[*editor.View]renderedHighlightView
-	highlightDrawFrame                                    uint64
-	syntaxDocs                                            map[*editor.Document]*docSyntaxState
-	completionCancel                                      context.CancelFunc
-	completionAcceptCancel                                context.CancelFunc
-	completionAcceptSeq                                   uint64
-	completionReq                                         *completionRequestState
-	completion                                            *completionState
-	completionDue                                         time.Time
-	completionTriggerKind                                 int
-	completionTriggerChar                                 string
-	completionPreserving                                  bool
-	inlineCompletion                                      *inlineCompletionState
-	inlineCompletionDue                                   time.Time
-	inlineCompletionPollDue                               time.Time
-	inlineCompletionPending                               *inlineCompletionPending
-	inlineCompletionInFlight                              bool
-	inlineCompletionInFlightReqID                         uint64
-	inlineCompletionReqID                                 uint64
-	inlineCompletionPreserving                            bool
-	ghostVirtual                                          [2]ghostVirtualSpan
-	inlineDiagnosticsDisabled                             bool
-	inlayHintsDisabled                                    bool
-	inlayHints                                            map[*editor.Document]*inlayHintDocState
-	hoverFloat                                            *hoverFloatState
-	sigFloat                                              *signatureFloatState
-	sigCancel                                             context.CancelFunc
-	wsSymbolCancel                                        context.CancelFunc
-	wsSymbolSeq                                           int
-	jumpList                                              jumpHistory
-	semanticSel                                           semanticSelectionState
-	git                                                   gitservice.Status
-	branches                                              []gitservice.Branch
-	branchBase                                            gitservice.Status
-	branchSeq                                             int
-	mergeInProgress                                       bool
-	gitError                                              string
-	gitSelected, gitTop, problemSelected, problemTop      int
-	gitBusy                                               bool
-	gitReading                                            bool
-	gitSeq                                                int
-	gitMessage, gitFilter                                 string
-	gitMessageCursor, gitMessageTop                       int
-	gitGroupFocus                                         string
-	gitCollapsed                                          map[string]bool
-	gitFilterCursor, gitFilterOffset                      int
-	gitMessageRect, gitFilterRect                         rect
-	gitListY                                              int
-	gitOperation                                          string
-	gitActionError                                        string
-	gitViewSeq                                            int
-	comparison                                            *gitComparison
-	gitLog                                                []gitservice.Revision
-	gitLogPath, gitLogError                               string
-	gitLogSelected, gitLogTop, gitLogSeq                  int
-	gitLogNode                                            string
-	gitLogOpen, gitLogCollapsed                           map[string]bool
-	gitLogHeight                                          int
-	gitLogReading, gitLogLoaded, gitLogExpanded           bool
-	gitLogRefreshed                                       time.Time
-	gitStatusRefreshed                                    time.Time
-	gitChangesRect, gitLogRect, gitLogHeader              rect
-	gitUX                                                 *gitUXState
-	term                                                  *terminal.Session
-	termOffset                                            int
-	termScrollTop                                         int
-	termExited                                            bool
-	termSeq                                               int
-	terminals                                             []*terminalTab
-	terminalActive                                        *terminalTab
-	terminalMenu                                          *terminalMenu
-	termFind                                              *terminalFind
-	termPasteReady                                        bool
-	termCopySeq                                           int
-	termFocusedSession                                    *terminal.Session
-	termInspecting                                        bool
-	termWake                                              chan struct{}
-	panelMaximized                                        bool
-	panelHeaderRect, panelScrollRect                      rect
-	windowFocused                                         bool
-	lastCursorStyle                                       tcell.CursorStyle
-	closingTerminals                                      sync.WaitGroup
-	themeSyntax                                           string
-	terminalColors                                        terminal.DefaultColors
-	iconCaps                                              terminal.IconCapabilities
-	themeColorCache                                       map[tcell.Color]tcell.Color
-	fileCheck                                             bool
-	fileCheckForce                                        bool
-	fileStates                                            map[*editor.Document]filePollState
-	searchCancel                                          context.CancelFunc
-	findQuery                                             string
-	searchQuery                                           string
-	searchCursor, searchOffset, searchSelected, searchTop int
-	searchInputRect                                       rect
-	searchResults                                         []searchHit
-	searchRunning                                         bool
-	searchError                                           string
-	searchSeq                                             int
-	searchDue                                             time.Time
-	searchOptions                                         searchOptions
-	searchIncludeCursor, searchIncludeOffset              int
-	searchExcludeCursor, searchExcludeOffset              int
-	searchIncludeRect, searchExcludeRect                  rect
-	searchPathsVisible, searchTruncated                   bool
-	searchCollapsed                                       map[string]bool
-	searchGroupHits                                       []searchGroupHit
-	recentFiles                                           []string
-	rects                                                 [2]rect
-	editorRows                                            [2][]editor.DisplayRow
-	sideRect, panelRect                                   rect
-	tabs                                                  []struct {
+	screen            tcell.Screen
+	cfg               config.Config
+	ws                workspace.Backend
+	workspaceGen      uint64
+	localTools        *toolpath.Resolver
+	toolProbeDisabled bool
+	remote            *remoteUIState
+	localRoot         string
+	root              string
+	readOnly          bool
+	sessionTrusted    []string
+	pluginState
+	updater                                    updaterState
+	ctx                                        context.Context
+	cancel                                     context.CancelFunc
+	updates                                    chan func()
+	repaint                                    bool
+	lastDraw, nextDisk                         time.Time
+	maintenanceDue                             map[*editor.Document]time.Time
+	maintenanceRunning                         map[*text.Buffer]bool
+	docs                                       []*editor.Document
+	preview                                    *editor.Document
+	previewSourcePath                          string
+	previewSearch                              previewSearchHit
+	views                                      [2]*editor.View
+	viewCache                                  [2]map[*editor.Document]*editor.View
+	active                                     int
+	split                                      bool
+	splitRatio                                 float64
+	paneRoot                                   *paneNode
+	activePaneID, activeEditorID               int
+	maximizedPaneID, nextPaneID                int
+	workArea                                   rect
+	dividers                                   []paneDivider
+	paneTabHits                                []paneTabHit
+	paneActions                                []paneActionHit
+	hoverPaneAction                            string
+	dragDivider, hoverDivider                  *paneNode
+	dividerClickTime                           time.Time
+	dividerClickNode                           *paneNode
+	collapsedPaneCount                         int
+	lastMirroredActive                         int
+	lastMirroredSplitRatio                     float64
+	lastMirroredPanelVis, lastMirroredPanelMax bool
+	lastMirroredPanel, lastMirroredPanelDock   string
+	zen, zenSavedSidebar, zenSavedPanel        bool
+	sidebar                                    bool
+	sidebarView                                string
+	activityRect                               rect
+	sideHits                                   []sideHit
+	sidebarWidth, panelHeight                  int
+	panelWidth                                 int
+	panelDock                                  string
+	editorArea, panelDivider                   rect
+	tabDrag                                    *tabDragState
+	focus, panel                               string
+	panelVisible                               bool
+	explorerState
+	modal            *modal
+	pickerCache      *pickerPreviewCache
+	overlays         overlayCompositor
+	commands         []command
+	bindings         map[string]string
+	message          string
+	prefix           string
+	messageUntil     time.Time
+	quit             bool
+	clipboard        clipboard.Clipboard
+	clipboardWriteFn func(string) bool
+	clipboardJobs    []func()
+	lspState
+	highlight          map[*editor.Document]highlights
+	highlightPending   map[*editor.Document]int
+	highlightDue       map[*editor.Document]time.Time
+	highlightRunning   map[*editor.Document]bool
+	highlightViews     map[*editor.View]renderedHighlightView
+	highlightDrawFrame uint64
+	syntaxDocs         map[*editor.Document]*docSyntaxState
+	gitState
+	terminalState
+	panelMaximized                   bool
+	panelHeaderRect, panelScrollRect rect
+	windowFocused                    bool
+	lastCursorStyle                  tcell.CursorStyle
+	themeSyntax                      string
+	terminalColors                   terminal.DefaultColors
+	iconCaps                         terminal.IconCapabilities
+	themeColorCache                  map[tcell.Color]tcell.Color
+	fileCheck                        bool
+	fileCheckForce                   bool
+	fileStates                       map[*editor.Document]filePollState
+	search                           searchState
+	recentFiles                      []string
+	rects                            [2]rect
+	editorRows                       [2][]editor.DisplayRow
+	sideRect, panelRect              rect
+	tabs                             []struct {
 		rect
 		Doc *editor.Document
 	}
 	modalRect                             rect
+	hitboxes                              HitboxRegistry
 	buttons                               []button
 	hoverCommand, hoverHint               string
 	pressedCommand                        string
@@ -428,9 +232,6 @@ type App struct {
 	dragGroup                             int
 	dragPaneID                            int
 	lastButtons                           tcell.ButtonMask
-	termMouseDrag                         termMouseDragState
-	termMouseSuppressed                   tcell.ButtonMask
-	termSelectDrag                        termSelectDragState
 	clickTime                             time.Time
 	clickX, clickY, clickCount            int
 	mouseClicks                           uint64
@@ -472,7 +273,6 @@ type App struct {
 	watchGitDue                           time.Time
 	watchTreeDue                          time.Time
 	editorConfigCache                     map[string]editorConfigCacheEntry
-	treeRevealPath                        string
 	inPaste                               bool
 	pasteBuf                              strings.Builder
 	base, muted, accent, chrome, selected tcell.Style
@@ -524,7 +324,30 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	localTools := toolpath.NewResolver(cfg.ToolResolverConfig("", false))
-	a := &App{screen: screen, cfg: cfg, ws: workspace.NewLocalBackendWithResolver(localTools), localTools: localTools, localRoot: root, root: root, ctx: ctx, cancel: cancel, updates: make(chan func(), 256), termWake: make(chan struct{}, 1), sidebar: true, sidebarWidth: 26, panelHeight: 12, panelWidth: 40, focus: "editor", panel: "Terminal", splitRatio: .5, windowFocused: true, expanded: map[string]bool{root: true}, clients: map[string]*lsp.Client{}, clientConfigs: map[string]string{}, clientStderrs: map[string]string{}, starting: map[string]bool{}, startCancels: map[string]context.CancelFunc{}, startDones: map[string]chan struct{}{}, stopping: map[string]chan struct{}{}, languageKeySeq: map[string]int{}, serverErrors: map[string]string{}, serverMissing: map[string]bool{}, opened: map[*editor.Document]*lsp.Client{}, diagnostics: map[string]lsp.Diagnostics{}, highlight: map[*editor.Document]highlights{}, highlightPending: map[*editor.Document]int{}}
+	a := &App{
+		screen:           screen,
+		cfg:              cfg,
+		ws:               workspace.NewLocalBackendWithResolver(localTools),
+		localTools:       localTools,
+		localRoot:        root,
+		root:             root,
+		ctx:              ctx,
+		cancel:           cancel,
+		updates:          make(chan func(), 256),
+		sidebar:          true,
+		sidebarWidth:     26,
+		panelHeight:      12,
+		panelWidth:       40,
+		focus:            "editor",
+		panel:            "Terminal",
+		splitRatio:       .5,
+		windowFocused:    true,
+		explorerState:    newExplorerState(root),
+		lspState:         newLSPState(),
+		terminalState:    newTerminalState(),
+		highlight:        map[*editor.Document]highlights{},
+		highlightPending: map[*editor.Document]int{},
+	}
 	a.configureWorkspaceTools()
 	if !a.isFolderTrusted(root) {
 		a.sessionTrusted = []string{a.canonicalFolderPath(root)}
@@ -537,12 +360,9 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.sidebarView = "Explorer"
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
-	a.pluginStatusBars = map[pluginStatusBarKey]*pluginStatusBarState{}
-	a.pluginStatusBarRects = map[string]rect{}
-	a.pluginSettingsVersion = map[string]uint64{}
+	a.pluginState = newPluginState(toolpath.WithResolver(ctx, a.localToolResolver()), a.pluginDirectory())
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
-	a.plugins = plugin.NewManager(toolpath.WithResolver(ctx, a.localToolResolver()), a.pluginDirectory())
 	a.initTheme()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
@@ -833,26 +653,12 @@ func (a *App) Close() {
 	a.shuttingDown.Store(true)
 	a.closeWorkspaceWatcher()
 	a.cancel()
-	if a.plugins != nil {
-		a.plugins.Close()
-	}
-	if a.treeCancel != nil {
-		a.treeCancel()
-	}
-	if a.treeIndexCancel != nil {
-		a.treeIndexCancel()
-	}
-	if a.searchCancel != nil {
-		a.searchCancel()
-	}
-	if a.appUpdateCancel != nil {
-		a.appUpdateCancel()
-	}
-	a.cancelLSPNavigation()
+	a.closePlugins()
+	a.explorerState.closeExplorer()
+	a.search.close()
+	a.updater.close()
+	a.closeLSP()
 	a.closeTerminals()
-	for _, c := range a.clients {
-		c.Close()
-	}
 	for _, st := range a.syntaxDocs {
 		st.closed = true
 		if st.doc != nil {
@@ -964,8 +770,7 @@ func (a *App) changed(d *editor.Document) {
 	a.syncDocumentChange(d, true)
 }
 func (a *App) reloadedDocument(d *editor.Document) {
-	delete(a.diagnostics, lsp.URI(d.Path))
-	delete(a.diagnosticCache, d)
+	a.clearDocDiagnostics(d, "")
 	a.clearInlayHints(d)
 	a.syncDocumentChange(d, false)
 }
@@ -992,16 +797,18 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 		if v := p.ViewCache[d]; v != nil && !seenViews[v] {
 			seenViews[v] = true
 			if v != curView {
+				mapFn := mapOffset
+				if a.applyingDeferredCompEdits {
+					mapFn = mapOffsetForDeferredEdit
+				}
 				for i, s := range v.Selections {
-					v.Selections[i] = text.Selection{Anchor: mapOffset(s.Anchor, d.Buffer.LastEdits), Head: mapOffset(s.Head, d.Buffer.LastEdits)}
+					v.Selections[i] = text.Selection{Anchor: mapFn(s.Anchor, d.Buffer.LastEdits), Head: mapFn(s.Head, d.Buffer.LastEdits)}
 				}
 			}
 			v.Clamp()
 		}
 	}
-	if c := a.opened[d]; c != nil {
-		c.SyncBuffer(d.Path, d.Buffer)
-	}
+	a.syncDocLSPBindings(d)
 	a.scheduleInlayHints(d, -1, -1, false, true)
 	// Keep the previous colours, shifted through this edit, until the new
 	// snapshot is tokenized; otherwise every keystroke blanks the file.
@@ -1244,16 +1051,17 @@ func (a *App) saved(d *editor.Document) {
 	a.rememberFile(d.Path)
 	a.notify("Saved " + d.Name())
 	a.invalidatePickerPreview(d.Path)
-	if c := a.opened[d]; c != nil {
-		c.Notify("textDocument/didSave", map[string]any{"textDocument": map[string]string{"uri": lsp.URI(d.Path)}, "text": d.Buffer.String()})
-	} else {
+	if !a.notifyDocLSPSaved(d) {
 		a.startLanguage(d)
 	}
 	a.scanTree()
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
-	if filepath.Base(d.Path) == ".editorconfig" {
+	if d.Path != "" {
+		a.invalidateDirSymbols(a.pathDir(d.Path))
+	}
+	if a.pathBase(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
 	}
@@ -1277,10 +1085,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		if !filepath.IsAbs(s) {
-			s = filepath.Join(dir, s)
+		if !a.pathIsAbs(s) {
+			s = a.pathJoin(dir, s)
 		}
-		s = filepath.Clean(s)
+		s = a.pathClean(s)
 		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
 			a.notify("Choose a new filename, or click the file or tab again to edit")
 			return
@@ -1319,12 +1127,8 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 			if oldSettings.TabSize != d.Settings.TabSize {
 				a.renderCache().reset()
 			}
-			if c := a.opened[d]; c != nil {
-				c.CloseDocument(old)
-				delete(a.opened, d)
-			}
-			delete(a.diagnostics, lsp.URI(old))
-			delete(a.diagnosticCache, d)
+			a.closeDocLSPBindings(d, old)
+			a.clearDocDiagnostics(d, a.lspURI(old))
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
 			a.commitEditorConfigSaveEdits(d, edits)
@@ -1339,7 +1143,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.notify("Choose a regular file path")
 				return
 			}
-			a.choose("Overwrite "+filepath.Base(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
+			a.choose("Overwrite "+a.pathBase(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
 			a.modal.Compact = true
 		} else {
 			finish()
@@ -1405,12 +1209,8 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 				break
 			}
 		}
-		if c := a.opened[d]; c != nil {
-			c.CloseDocument(d.Path)
-			delete(a.opened, d)
-		}
-		delete(a.diagnostics, lsp.URI(d.Path))
-		delete(a.diagnosticCache, d)
+		a.closeDocLSPBindings(d, d.Path)
+		a.clearDocDiagnostics(d, a.lspURI(d.Path))
 		a.clearInlayHints(d)
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)
@@ -1499,17 +1299,41 @@ func (a *App) status() string {
 		eol = "CRLF"
 	}
 	mode := "UTF-8"
-	rl, hasLang := a.resolveLanguage(v.Doc.Path)
-	if hasLang {
-		if err := a.serverErrors[rl.ServerKey]; err != "" {
-			mode += " · LSP unavailable"
+	rls := a.resolveLanguages(v.Doc.Path)
+	language := ""
+	if len(rls) > 0 {
+		language = rls[0].LanguageID
+		if !a.readOnly {
+			errored := 0
+			indexing := 0
+			starting := 0
+			for _, rl := range rls {
+				if c := a.clients[rl.ServerKey]; c != nil {
+					if c.ProgressStatus() != "" {
+						indexing++
+					}
+				} else if a.starting[rl.ServerKey] {
+					starting++
+				} else if a.serverErrors[rl.ServerKey] != "" {
+					errored++
+				}
+			}
+			switch {
+			case errored == len(rls):
+				mode += " · LSP unavailable"
+			case errored > 0:
+				mode += fmt.Sprintf(" · LSP partial (%d/%d)", len(rls)-errored, len(rls))
+			case indexing > 0:
+				mode += " · LSP indexing…"
+			case starting > 0:
+				mode += " · LSP starting…"
+			}
 		}
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))
 	if summary := selectionStatusSummary(v); summary != "" {
 		position += " · " + summary
 	}
-	language := rl.LanguageID
 	if language == "" {
 		language = syntax.LanguageID(v.Doc.Path)
 	}

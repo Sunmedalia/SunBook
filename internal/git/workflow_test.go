@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -35,14 +36,18 @@ func mustRun(t *testing.T, ctx context.Context, dir string, args ...string) stri
 }
 func TestBatchOperationsLiteralPathsAndRenameHistory(t *testing.T) {
 	ctx, dir := repository(t)
-	for _, name := range []string{"[draft].txt", "d.txt", "-option.txt", ":(glob)*.go", "中文 space.txt"} {
+	globName := ":(glob)*.go"
+	if runtime.GOOS == "windows" {
+		globName = "[glob] literal.go"
+	}
+	for _, name := range []string{"[draft].txt", "d.txt", "-option.txt", globName, "中文 space.txt"} {
 		writeFile(t, dir, name, "base\nstable line one\nstable line two\n")
 	}
-	if e := StageFiles(ctx, dir, []File{{Path: "[draft].txt"}, {Path: ":(glob)*.go"}}); e != nil {
+	if e := StageFiles(ctx, dir, []File{{Path: "[draft].txt"}, {Path: globName}}); e != nil {
 		t.Fatal(e)
 	}
 	staged := mustRun(t, ctx, dir, "diff", "--cached", "--name-only", "-z")
-	if strings.Contains(staged, "d.txt\x00") || !strings.Contains(staged, "[draft].txt\x00") || !strings.Contains(staged, ":(glob)*.go\x00") {
+	if strings.Contains(staged, "d.txt\x00") || !strings.Contains(staged, "[draft].txt\x00") || !strings.Contains(staged, globName+"\x00") {
 		t.Fatal("pathspec expanded or lost a literal file", staged)
 	}
 	if e := StageAll(ctx, dir); e != nil {

@@ -14,12 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/creack/pty"
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
 	"sunbook/internal/remote/mux"
@@ -29,6 +27,7 @@ import (
 	"sunbook/internal/terminal"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
+	"sunbook/internal/workspace"
 )
 
 func unmarshalParams(req *jsonrpc2.Request, dst any) error {
@@ -540,6 +539,21 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		out, err := local.FormatRuffWithOptions(ctx, p.Root, p.Filename, p.Content, p.Options)
 		return protocol.StringResult{Value: out}, err
 
+	case protocol.MethodFormatExternal:
+		var p protocol.FormatExternalParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.formatExternal(ctx, local, p)
+
+	case protocol.MethodFormatCancel:
+		var p protocol.FormatCancelParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.cancelFormat(p.FormatID)
+		return protocol.BoolResult{Value: true}, nil
+
 	// PTY
 	case protocol.MethodPTYOpen:
 		var p protocol.PTYOpenParams
@@ -767,6 +781,67 @@ func (c *clientSession) cancelSearch(id uint64) {
 	}
 }
 
+func (c *clientSession) formatExternal(ctx context.Context, local interface {
+	FormatExternal(context.Context, workspace.FormatRequest) (workspace.FormatResult, error)
+}, p protocol.FormatExternalParams) (protocol.FormatExternalResult, error) {
+	if strings.HasPrefix(p.Command, "./") || strings.HasPrefix(p.Command, "../") {
+		return protocol.FormatExternalResult{}, errors.New("relative formatter command is not supported on Remote-SSH")
+	}
+	fctx, cancel := context.WithCancel(ctx)
+	if p.FormatID != 0 {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			cancel()
+			return protocol.FormatExternalResult{}, context.Canceled
+		}
+		if _, canceled := c.canceledFormats[p.FormatID]; canceled {
+			delete(c.canceledFormats, p.FormatID)
+			c.mu.Unlock()
+			cancel()
+			return protocol.FormatExternalResult{}, context.Canceled
+		}
+		if c.formats == nil {
+			c.formats = make(map[uint64]context.CancelFunc)
+		}
+		if old, ok := c.formats[p.FormatID]; ok {
+			old()
+		}
+		c.formats[p.FormatID] = cancel
+		c.mu.Unlock()
+		defer func() {
+			cancel()
+			c.mu.Lock()
+			delete(c.formats, p.FormatID)
+			delete(c.canceledFormats, p.FormatID)
+			c.mu.Unlock()
+		}()
+	} else {
+		defer cancel()
+	}
+	return local.FormatExternal(fctx, p.FormatRequest)
+}
+
+func (c *clientSession) cancelFormat(id uint64) {
+	if id == 0 {
+		return
+	}
+	c.mu.Lock()
+	cancel, active := c.formats[id]
+	if !active && !c.closed {
+		if c.canceledFormats == nil {
+			c.canceledFormats = make(map[uint64]struct{})
+		} else if len(c.canceledFormats) > 256 {
+			clear(c.canceledFormats)
+		}
+		c.canceledFormats[id] = struct{}{}
+	}
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (c *clientSession) configureSessionTools(p protocol.HostConfigureToolsParams) {
 	var baseCfg toolpath.ResolverConfig
 	if c != nil && c.srv != nil && c.srv.local != nil {
@@ -975,7 +1050,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 	cmd := exec.CommandContext(lctx, chosen.Command, chosen.Args...)
 	cmd.Dir = p.Root
 	cmd.Env = toolpath.ApplyEnv(os.Environ(), resolvedTool.EnvPATH, resolver.ClientEnv(), chosen.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -1015,7 +1090,7 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		var pid int
 		if cmd.Process != nil {
 			pid = cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			signalProcessGroupKILL(pid)
 			_ = cmd.Process.Kill()
 		}
 		waitDone := make(chan struct{})
@@ -1176,7 +1251,7 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	if !hasPiOSC52 {
 		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
 	}
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	ptmx, err := startServerPTY(cmd, w, h)
 	if err != nil {
 		_ = st.Close()
 		return protocol.PTYOpenResult{}, err
@@ -1238,7 +1313,7 @@ func (c *clientSession) resizePTY(p protocol.PTYResizeParams) error {
 	}
 	w := max(1, min(p.Width, 65535))
 	h := max(1, min(p.Height, 65535))
-	return pty.Setsize(mp.ptmx, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+	return resizeServerPTY(mp.ptmx, w, h)
 }
 
 func (c *clientSession) closePTY(id uint64) {

@@ -4,17 +4,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/lsp"
 )
 
 func TestTerminalFullSGRHyperlinksAndCursorStyle(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -65,7 +67,7 @@ func TestTerminalFullSGRHyperlinksAndCursorStyle(t *testing.T) {
 
 func TestTerminalAltScreenWheelAndScrollbackIsolation(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -99,9 +101,10 @@ func TestTerminalAltScreenWheelAndScrollbackIsolation(t *testing.T) {
 
 func TestTerminalMouseSelectionScrollbarKeyboardAndPinOnRead(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	var lines strings.Builder
 	for i := 1; i <= 50; i++ {
@@ -180,9 +183,10 @@ func TestTerminalMouseSelectionScrollbarKeyboardAndPinOnRead(t *testing.T) {
 
 func TestTerminalFindOverlaySearchJumpCaseAndHighlight(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 
 	a.term.Feed([]byte("FIRST Error: alpha\r\n" + strings.Repeat("filler line\r\n", 30) + "SECOND error: beta\r\n"))
 	a.draw()
@@ -224,7 +228,7 @@ func TestTerminalFindOverlaySearchJumpCaseAndHighlight(t *testing.T) {
 
 func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	subDir := filepath.Join(a.root, "sub")
 	if err := os.MkdirAll(subDir, 0755); err != nil {
 		t.Fatal(err)
@@ -238,12 +242,13 @@ func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 	a.showTerminal()
 	a.togglePanelMaximize()
 	a.draw()
+	attachRecordingBackend(t, a, a.terminalActive)
 	if !a.panelMaximized {
 		t.Fatal("panel did not maximize")
 	}
 
 	// Report OSC 7 CWD to sub/ and render relative path:line:col + Python traceback.
-	a.feedTerminalTab(a.terminalActive, []byte("\x1b]7;file://"+subDir+"\x07\x1b[2J\x1b[Hdemo.go:7:4\r\nFile \"demo.go\", line 4\r\n"))
+	a.feedTerminalTab(a.terminalActive, []byte("\x1b]7;"+lsp.URI(subDir)+"\x07\x1b[2J\x1b[Hdemo.go:7:4\r\nFile \"demo.go\", line 4\r\n"))
 	a.draw()
 
 	r := a.panelRect
@@ -274,7 +279,7 @@ func TestTerminalAltClickOpensFileAtLineColAndOSC7CWD(t *testing.T) {
 
 func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 	first.customName = "build"
@@ -302,7 +307,12 @@ func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
 
 	// Exit with non-zero status: clicking keeps output intact; Enter restarts in-place preserving ID and customName.
-	first.session.Paste("exit 7\n")
+	waitWindowsShellReady(t, a, first)
+	exitCmd := "exit 7\n"
+	if runtime.GOOS == "windows" {
+		exitCmd = "exit 7\r"
+	}
+	first.session.Paste(exitCmd)
 	waitUpdates(t, a, func() bool { return first.exited })
 	if first.exitCode != 7 {
 		t.Fatalf("exitCode = %d, want 7", first.exitCode)
@@ -344,7 +354,7 @@ func TestTerminalSessionRenameBellExitedRestartClearAndMaximize(t *testing.T) {
 
 func TestTerminalHeaderButtonsNoOverlapAcrossAllSizesAndStates(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "very-long-terminal-session-name-for-layout"
 	a.terminalActive.selection = termSelection{Active: true, Anchor: termPos{0, 0}, Head: termPos{0, 4}}
@@ -377,8 +387,11 @@ func TestTerminalHeaderButtonsNoOverlapAcrossAllSizesAndStates(t *testing.T) {
 }
 
 func TestTerminalDrainContinuationDoesNotDeadlockWhenUpdatesFull(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh python3 burst test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tab := a.terminalActive
 
@@ -432,7 +445,7 @@ func TestTerminalDrainContinuationDoesNotDeadlockWhenUpdatesFull(t *testing.T) {
 
 func TestTerminalAsyncPasteCancelledOnSessionSwitchOrRestart(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 	a.newTerminal()
@@ -473,7 +486,7 @@ func TestTerminalAsyncPasteCancelledOnSessionSwitchOrRestart(t *testing.T) {
 
 func TestTerminalScrollbarDoesNotObscureLastColumnOrCursor(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -503,8 +516,11 @@ func TestTerminalScrollbarDoesNotObscureLastColumnOrCursor(t *testing.T) {
 }
 
 func TestTerminalRightClickUsesButtonSecondaryAndForwardsCorrectly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh stty mouse test")
+	}
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -553,7 +569,7 @@ func TestTerminalRightClickUsesButtonSecondaryAndForwardsCorrectly(t *testing.T)
 
 func TestTerminalScrollbackAnchorStableAtMaxCapacity(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -603,7 +619,7 @@ func TestTerminalScrollbackAnchorStableAtMaxCapacity(t *testing.T) {
 
 func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -633,7 +649,7 @@ func TestTerminalFindCaseInsensitiveUnicodeByteLengthChange(t *testing.T) {
 
 func TestTerminalSelectionClearedWhenEvictionCountUnknown(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -686,7 +702,7 @@ func TestTerminalSelectionClearedWhenEvictionCountUnknown(t *testing.T) {
 
 func TestTerminalFindHighlightsWideCharacters(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -732,7 +748,7 @@ func TestTerminalFindHighlightsWideCharacters(t *testing.T) {
 
 func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 	a, _ := testApp(b)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -753,9 +769,10 @@ func BenchmarkTerminalFindNoMatch10KASCII(b *testing.B) {
 
 func TestTerminalPasteButtonAppearsAfterCopy(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
+	waitWindowsShellReady(t, a, a.terminalActive)
 
 	findButton := func(id string) *button {
 		a.draw()
@@ -843,7 +860,7 @@ func TestExplorerSidebarHeaderHasNoTitle(t *testing.T) {
 
 func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -895,6 +912,9 @@ func TestTerminalPasteButtonHiddenUntilLatestCopyCompletes(t *testing.T) {
 }
 
 func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix clipboard helper mock test")
+	}
 	// Use a private system clipboard through the same helpers as the app.
 	bin := t.TempDir()
 	systemClipboard := filepath.Join(bin, "clipboard")
@@ -903,6 +923,7 @@ func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
 	t.Setenv("WAYLAND_DISPLAY", "sunbook-test")
 	t.Setenv("SSH_CONNECTION", "")
 	t.Setenv("SSH_TTY", "")
+	t.Setenv("SSH_CLIENT", "")
 	write := "#!/bin/sh\ncat > \"$SUNBOOK_TEST_CLIPBOARD\"\n"
 	read := "#!/bin/sh\ncat \"$SUNBOOK_TEST_CLIPBOARD\"\n"
 	for name, script := range map[string]string{
@@ -914,7 +935,7 @@ func TestTerminalPasteUsesLatestOfOverlappingCopies(t *testing.T) {
 	}
 
 	a, _ := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 
 	const latest = "second_value"

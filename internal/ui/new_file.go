@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/editor"
@@ -50,11 +49,11 @@ func (a *App) openNewModal(folder bool) {
 		}
 		raw := m.Input
 		if strings.TrimSpace(raw) == "" {
-			a.modal = nil
+			a.closeModal(true)
 			a.newUntitled(dir)
 			return
 		}
-		if hasTrailingPathSeparator(raw) {
+		if a.hasTrailingPathSep(raw) {
 			a.createFolder(m, dir, raw)
 			return
 		}
@@ -80,11 +79,11 @@ func (a *App) openNewModal(folder bool) {
 			a.showError(err)
 			return
 		}
-		a.modal = nil
-		a.expandAncestors(filepath.Dir(path))
+		a.closeModal(true)
+		a.expandAncestors(a.pathDir(path))
 		a.scanTree()
 		a.refreshGit()
-		a.notify("Created " + filepath.Base(path))
+		a.notify("Created " + a.pathBase(path))
 	}
 	a.setModal(m)
 }
@@ -112,14 +111,14 @@ func (a *App) createFolder(m *modal, dir, raw string) {
 	if resolved, err := ws.EvalSymlinks(a.ctx, path); err == nil {
 		path = resolved
 	}
-	a.modal = nil
+	a.closeModal(true)
 	if a.withinRoot(path) {
 		a.expandAncestors(path)
 		a.treePath = path
 		a.newFileDir = path
 	}
 	a.scanTree()
-	a.notify("Created folder " + filepath.Base(path))
+	a.notify("Created folder " + a.pathBase(path))
 }
 
 func hasTrailingPathSeparator(path string) bool {
@@ -131,42 +130,43 @@ func hasTrailingPathSeparator(path string) bool {
 
 func (a *App) resolveTargetPath(dir, raw string) string {
 	path := raw
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+	if !a.pathIsAbs(path) {
+		path = a.pathJoin(dir, path)
 	}
-	clean := filepath.Clean(path)
-	if clean == filepath.Dir(clean) {
+	clean := a.pathClean(path)
+	if clean == a.pathDir(clean) {
 		return clean
 	}
 	ws := a.workspace()
-	cur := filepath.Dir(clean)
-	tail := []string{filepath.Base(clean)}
+	cur := a.pathDir(clean)
+	tail := []string{a.pathBase(clean)}
 	for {
 		if resolved, err := ws.EvalSymlinks(a.ctx, cur); err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+				resolved = a.pathJoin(resolved, tail[i])
 			}
 			return resolved
 		}
-		parent := filepath.Dir(cur)
+		parent := a.pathDir(cur)
 		if parent == cur {
 			return clean
 		}
-		tail = append(tail, filepath.Base(cur))
+		tail = append(tail, a.pathBase(cur))
 		cur = parent
 	}
 }
 
 func (a *App) withinRoot(path string) bool {
-	rel, err := filepath.Rel(a.root, path)
+	rel, err := a.pathRel(a.root, path)
 	if err != nil {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	slashed := a.pathToSlash(rel)
+	return slashed != ".." && !strings.HasPrefix(slashed, "../")
 }
 
 func (a *App) expandAncestors(path string) {
-	for parent := path; parent != a.root && parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+	for parent := path; parent != a.root && parent != a.pathDir(parent); parent = a.pathDir(parent) {
 		if !a.withinRoot(parent) {
 			break
 		}
@@ -200,8 +200,8 @@ func (a *App) directoryLabel(dir string) string {
 	if dir == a.root {
 		return "workspace"
 	}
-	if rel, err := filepath.Rel(a.root, dir); err == nil {
-		return filepath.ToSlash(rel)
+	if rel, err := a.pathRel(a.root, dir); err == nil {
+		return a.pathToSlash(rel)
 	}
 	return dir
 }

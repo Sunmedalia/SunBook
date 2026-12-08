@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -106,7 +107,7 @@ func TestDaemonExitModalKeepAndQuit(t *testing.T) {
 
 	// Ctrl+Q opens Exit SunBook modal with Keep in background selected by default.
 	a.confirmExit()
-	if a.modal == nil || !a.modal.ExitPrompt || a.modal.Title != "Exit SunBook" {
+	if modalKindOf(a.modal) != modalKindExitPrompt || a.modal.Title != "Exit SunBook" {
 		t.Fatalf("expected Exit SunBook modal, got %+v", a.modal)
 	}
 	if len(a.modal.Items) != 3 || a.modal.Items[0].Label != "Keep in background" || a.modal.Selected != 0 {
@@ -585,6 +586,9 @@ func TestDaemonManageModalProtectsUnsavedChanges(t *testing.T) {
 }
 
 func TestDaemonAttachPreservesTrailingSpaceFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows Win32 paths strip trailing spaces from filenames")
+	}
 	root := t.TempDir()
 	plain := filepath.Join(root, "trailing.txt")
 	spaced := filepath.Join(root, "trailing.txt ")

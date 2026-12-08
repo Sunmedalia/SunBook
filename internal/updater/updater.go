@@ -6,6 +6,7 @@ package updater
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"cmp"
 	"compress/gzip"
@@ -63,10 +64,10 @@ var (
 	errUnsafeRedirect = errors.New("unsafe update redirect")
 	errSizeLimit      = errors.New("update download exceeds size limit")
 
-	archiveNamePattern = regexp.MustCompile(`^sunbook_([0-9]+\.[0-9]+\.[0-9]+)_([a-z0-9]+)_([a-z0-9]+)\.tar\.gz$`)
+	archiveNamePattern = regexp.MustCompile(`^sunbook_([0-9]+\.[0-9]+\.[0-9]+)_([a-z0-9]+)_([a-z0-9]+)\.(tar\.gz|zip)$`)
 	repoSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-	renameBinary = os.Rename
+	renameBinary = defaultRenameBinary
 
 	defaultUpdateTransport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -396,7 +397,10 @@ func ParseSHA256Sums(contents, repoURL string) (string, map[string]PlatformAsset
 		if !validSHA256Hex(digest) {
 			return "", nil, fmt.Errorf("invalid SHA-256 digest for %s", name)
 		}
-		ver, goos, goarch := matches[1], matches[2], matches[3]
+		ver, goos, goarch, ext := matches[1], matches[2], matches[3], matches[4]
+		if (goos == "windows" && ext != "zip") || (goos != "windows" && ext != "tar.gz") {
+			continue
+		}
 		if releaseVersion == "" {
 			releaseVersion = ver
 		} else if releaseVersion != ver {
@@ -729,6 +733,9 @@ func (u Updater) resolveExecutablePaths() (rawExe, resolved string, err error) {
 	}
 	if abs, absErr := filepath.Abs(exe); absErr == nil {
 		exe = abs
+	}
+	if _, statErr := os.Stat(exe); os.IsNotExist(statErr) {
+		_ = recoverPendingSwap(context.Background(), exe)
 	}
 	resolved, err = evalSymlinksClean(exe)
 	if err != nil {
@@ -1085,14 +1092,18 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 		}
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".sunbook-update-*")
+	tmpPattern := ".sunbook-update-*"
+	if goos == "windows" {
+		tmpPattern = ".sunbook-update-*.exe"
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), tmpPattern)
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("stage updated binary: %w", err)
 	}
 	stagedPath := tmp.Name()
 	cleanupStaged := true
 	defer func() {
-		if cleanupStaged {
+		if cleanupStaged && !stagedReferencedByJournal(targetPath, stagedPath) {
 			_ = os.Remove(stagedPath)
 		}
 	}()
@@ -1168,6 +1179,9 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 }
 
 func extractVerifiedBinary(archive []byte, goos string) ([]byte, error) {
+	if goos == "windows" {
+		return extractVerifiedZipBinary(archive)
+	}
 	gz, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
 		return nil, fmt.Errorf("decompress release archive: %w", err)
@@ -1221,6 +1235,54 @@ func extractVerifiedBinary(archive []byte, goos string) ([]byte, error) {
 	return binBytes, nil
 }
 
+func extractVerifiedZipBinary(archive []byte) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return nil, fmt.Errorf("read release zip archive: %w", err)
+	}
+	if len(zr.File) == 0 {
+		return nil, errors.New("sunbook.exe binary not found in release archive")
+	}
+	if len(zr.File) > 1 {
+		return nil, errors.New("release archive must contain only a single sunbook.exe binary")
+	}
+	f := zr.File[0]
+	rawName := f.Name
+	if strings.ContainsAny(rawName, "\\\x00") || strings.HasPrefix(rawName, "/") {
+		return nil, errors.New("unsafe path in release archive")
+	}
+	clean := path.Clean(strings.TrimPrefix(rawName, "./"))
+	if clean != "sunbook.exe" {
+		return nil, fmt.Errorf("unexpected file %q in release archive", f.Name)
+	}
+	mode := f.Mode()
+	if f.FileInfo().IsDir() || mode&os.ModeSymlink != 0 || (mode&os.ModeType != 0 && !mode.IsRegular()) {
+		return nil, errors.New("release archive entry is not a regular file")
+	}
+	if f.UncompressedSize64 > uint64(maxReleaseArchiveBytes) {
+		return nil, errors.New("extracted sunbook binary exceeds size limit")
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, fmt.Errorf("open sunbook.exe in release archive: %w", err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxReleaseArchiveBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("extract sunbook binary: %w", err)
+	}
+	if int64(len(data)) > maxReleaseArchiveBytes {
+		return nil, errors.New("extracted sunbook binary exceeds size limit")
+	}
+	if len(data) < 4 {
+		return nil, errors.New("extracted sunbook binary is truncated")
+	}
+	if !validExecutableMagic(data[:4], "windows") {
+		return nil, errors.New("extracted binary header does not match windows executable format")
+	}
+	return data, nil
+}
+
 func validExecutableMagic(magic []byte, goos string) bool {
 	if len(magic) < 4 {
 		return false
@@ -1233,6 +1295,8 @@ func validExecutableMagic(magic []byte, goos string) bool {
 			bytes.Equal(magic, []byte{0xfe, 0xed, 0xfa, 0xcf}) || // MH_CIGAM_64
 			bytes.Equal(magic, []byte{0xca, 0xfe, 0xba, 0xbe}) || // FAT_MAGIC
 			bytes.Equal(magic, []byte{0xbe, 0xba, 0xfe, 0xca}) // FAT_CIGAM
+	case "windows":
+		return magic[0] == 'M' && magic[1] == 'Z'
 	default:
 		return bytes.Equal(magic, []byte{0x7f, 'E', 'L', 'F'}) ||
 			bytes.Equal(magic, []byte{0xcf, 0xfa, 0xed, 0xfe})

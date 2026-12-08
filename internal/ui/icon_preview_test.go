@@ -359,7 +359,7 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 	// Open File Icon Theme picker on a wide screen -> live split preview activates.
 	a.chooseFileIcons()
 	a.draw()
-	if a.modal == nil || a.modal.IconPreview == nil || a.modal.IconPreview.Rect.W <= 0 {
+	if a.modal == nil || a.modal.iconPreview() == nil || a.modal.iconPreview().Rect.W <= 0 {
 		t.Fatalf("expected wide File Icon Theme live preview, got %+v", a.modal)
 	}
 	dump := fullScreenDump(a)
@@ -368,13 +368,13 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 			t.Fatalf("file icon preview missing %q:\n%s", want, dump)
 		}
 	}
-	if a.modal.IconPreview.MaxScroll > 0 {
-		a.scrollIconPreview(a.modal, a.modal.IconPreview.MaxScroll)
+	if a.modal.iconPreview().MaxScroll > 0 {
+		a.scrollIconPreview(a.modal, a.modal.iconPreview().MaxScroll)
 		a.draw()
 		if !strings.Contains(fullScreenDump(a), "EDITOR TABS") {
 			t.Fatalf("scrolled file icon preview missing EDITOR TABS:\n%s", fullScreenDump(a))
 		}
-		a.scrollIconPreview(a.modal, -a.modal.IconPreview.MaxScroll)
+		a.scrollIconPreview(a.modal, -a.modal.iconPreview().MaxScroll)
 	}
 
 	// Highlighting Nerd Font updates preview live without changing a.cfg.FileIcons.
@@ -393,34 +393,34 @@ func TestSettingsIconLivePreviewScrollCancelAndThemes(t *testing.T) {
 	mt.SetSize(vt.Coord{X: 100, Y: 16})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.IconPreview.MaxScroll <= 0 {
-		t.Fatalf("expected scrollable icon preview at 100x16, MaxScroll=%d", a.modal.IconPreview.MaxScroll)
+	if a.modal.iconPreview().MaxScroll <= 0 {
+		t.Fatalf("expected scrollable icon preview at 100x16, MaxScroll=%d", a.modal.iconPreview().MaxScroll)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModCtrl))
 	a.draw()
-	if a.modal.IconPreview.ScrollTop != 1 {
-		t.Fatalf("Ctrl+Down did not scroll icon preview: ScrollTop=%d", a.modal.IconPreview.ScrollTop)
+	if a.modal.iconPreview().ScrollTop != 1 {
+		t.Fatalf("Ctrl+Down did not scroll icon preview: ScrollTop=%d", a.modal.iconPreview().ScrollTop)
 	}
-	px := a.modal.IconPreview.Rect.X + 2
-	py := a.modal.IconPreview.Rect.Y + 2
+	px := a.modal.iconPreview().Rect.X + 2
+	py := a.modal.iconPreview().Rect.Y + 2
 	a.mouse(tcell.NewEventMouse(px, py, tcell.WheelDown, 0))
 	a.draw()
-	if a.modal.IconPreview.ScrollTop <= 1 {
-		t.Fatalf("wheel down did not scroll icon preview: ScrollTop=%d", a.modal.IconPreview.ScrollTop)
+	if a.modal.iconPreview().ScrollTop <= 1 {
+		t.Fatalf("wheel down did not scroll icon preview: ScrollTop=%d", a.modal.iconPreview().ScrollTop)
 	}
 	// Changing selection resets ScrollTop to 0.
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.draw()
-	if a.modal.IconPreview.ScrollTop != 0 {
-		t.Fatalf("selection change did not reset icon preview ScrollTop: %d", a.modal.IconPreview.ScrollTop)
+	if a.modal.iconPreview().ScrollTop != 0 {
+		t.Fatalf("selection change did not reset icon preview ScrollTop: %d", a.modal.iconPreview().ScrollTop)
 	}
 
 	// Narrow screen disables split preview gracefully without crashing.
 	mt.SetSize(vt.Coord{X: 70, Y: 16})
 	a.screen.Sync()
 	a.draw()
-	if a.modal.IconPreview.Rect.W != 0 {
-		t.Fatalf("expected narrow screen to collapse split icon preview, got %+v", a.modal.IconPreview.Rect)
+	if a.modal.iconPreview().Rect.W != 0 {
+		t.Fatalf("expected narrow screen to collapse split icon preview, got %+v", a.modal.iconPreview().Rect)
 	}
 
 	// Esc cancels without mutating config.
@@ -507,7 +507,7 @@ func TestSunbookIconsEnvOverrideAppliesOverSavedConfigWithoutBreakingPreview(t *
 			if !strings.Contains(row, picker.saved) || !strings.Contains(row, "Saved ·") {
 				t.Fatalf("selected row does not identify the saved mode: %q", row)
 			}
-			if r := a.modal.IconPreview.Rect; r.W > 0 {
+			if r := a.modal.iconPreview().Rect; r.W > 0 {
 				header := screenRowSlice(a, r.X, r.Y, r.W)
 				if !strings.Contains(header, " SAVED ") || strings.Contains(header, " ACTIVE ") {
 					t.Fatalf("preview header mislabels saved mode: %q", header)
