@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/editor"
@@ -156,6 +155,7 @@ func (a *App) clearSignatureHelp() {
 
 func (a *App) cancelLSPNavigation() {
 	a.clearSignatureHelp()
+	a.cancelLSPMethodRequests()
 	if a.wsSymbolCancel != nil {
 		a.wsSymbolCancel()
 		a.wsSymbolCancel = nil
@@ -520,55 +520,59 @@ func (a *App) requestSignatureHelp(manual bool, triggerChar string) {
 		help *lsp.SignatureHelp
 		err  error
 	}
-	resps := make([]sigResp, len(bindings))
-	var remaining atomic.Int32
-	remaining.Store(int32(len(bindings)))
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	collector := newFanOutCollector(len(bindings), multiLSPFanOutGrace, reqCancel, func(resps []sigResp, arrived []bool, _ bool) {
+		a.post(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			if a.view() == nil || a.view().Doc != d || d.Buffer.Version != version || a.view().Head() != head || a.modal != nil || a.focus != "editor" {
+				return
+			}
+			var best *lsp.SignatureHelp
+			var firstErr error
+			succeeded := 0
+			for i, r := range resps {
+				if !arrived[i] {
+					continue
+				}
+				if r.err != nil {
+					if firstErr == nil {
+						firstErr = r.err
+					}
+					continue
+				}
+				succeeded++
+				if best == nil && r.help != nil && len(r.help.Signatures) > 0 {
+					best = r.help
+				}
+			}
+			if succeeded == 0 && firstErr != nil {
+				if manual {
+					a.showError(firstErr)
+				}
+				return
+			}
+			if best == nil {
+				a.sigFloat = nil
+				if manual {
+					a.notify("No signature help available")
+				}
+				return
+			}
+			a.sigFloat = &signatureFloatState{
+				Doc:     d,
+				Version: version,
+				Row:     row,
+				Head:    head,
+				Help:    best,
+			}
+		})
+	})
 	for i, b := range bindings {
 		i, b := i, b
-		b.Client.SignatureHelp(ctx, d.Path, pos, triggerKind, triggerChar, isRetrigger, func(help *lsp.SignatureHelp, err error) {
-			resps[i] = sigResp{help: help, err: err}
-			if remaining.Add(-1) == 0 {
-				a.post(func() {
-					if a.view() == nil || a.view().Doc != d || d.Buffer.Version != version || a.view().Head() != head || a.modal != nil || a.focus != "editor" {
-						return
-					}
-					var best *lsp.SignatureHelp
-					var firstErr error
-					succeeded := 0
-					for _, r := range resps {
-						if r.err != nil {
-							if firstErr == nil {
-								firstErr = r.err
-							}
-							continue
-						}
-						succeeded++
-						if best == nil && r.help != nil && len(r.help.Signatures) > 0 {
-							best = r.help
-						}
-					}
-					if succeeded == 0 && firstErr != nil {
-						if manual {
-							a.showError(firstErr)
-						}
-						return
-					}
-					if best == nil {
-						a.sigFloat = nil
-						if manual {
-							a.notify("No signature help available")
-						}
-						return
-					}
-					a.sigFloat = &signatureFloatState{
-						Doc:     d,
-						Version: version,
-						Row:     row,
-						Head:    head,
-						Help:    best,
-					}
-				})
-			}
+		b.Client.SignatureHelp(reqCtx, d.Path, pos, triggerKind, triggerChar, isRetrigger, func(help *lsp.SignatureHelp, err error) {
+			collector.Record(i, sigResp{help: help, err: err}, err == nil && help != nil && len(help.Signatures) > 0)
 		})
 	}
 }

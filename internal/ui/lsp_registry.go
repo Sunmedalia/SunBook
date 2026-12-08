@@ -428,18 +428,7 @@ func (a *App) stopLanguageServer(key string) {
 	if c != nil {
 		delete(a.clients, key)
 		for _, doc := range a.unbindLSPClientFromAllDocs(c) {
-			a.clearServerDiagnosticsForDoc(doc, key)
-			a.clearInlayHints(doc)
-			if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
-				a.scheduleInlayHints(doc, -1, -1, true, true)
-			}
-			a.cancelCompletionAcceptForDoc(doc)
-			if a.completionReq != nil && a.completionReq.Doc == doc {
-				a.cancelCompletion()
-			}
-			if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
-				a.dismissCompletion()
-			}
+			a.onLSPClientDetachedFromDoc(doc, key, c)
 		}
 		closeDone := make(chan struct{})
 		go func(waitPrev <-chan struct{}, client *lsp.Client, done chan struct{}) {
@@ -509,6 +498,7 @@ func (a *App) stopAllLanguageServers() {
 		}
 	}
 	a.docBindings = map[*editor.Document][]*docLSPBinding{}
+	a.serverMissing = map[string]bool{}
 	a.diagnostics = map[string]lsp.Diagnostics{}
 	a.diagnosticsByServer = map[string]map[string]lsp.Diagnostics{}
 	a.diagnosticServerRev = map[string]map[string]uint64{}

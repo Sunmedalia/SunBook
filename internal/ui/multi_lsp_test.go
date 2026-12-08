@@ -637,3 +637,222 @@ func TestResolveLanguagesPriorityAndExclusive(t *testing.T) {
 		t.Fatalf("expected only exclusive ruff, got %+v", rls)
 	}
 }
+
+func TestMultiLSPFanOutGraceTimeoutDoesNotBlockFastServer(t *testing.T) {
+	origFanOut := multiLSPFanOutGrace
+	origComp := multiLSPCompletionGrace
+	multiLSPFanOutGrace = 40 * time.Millisecond
+	multiLSPCompletionGrace = 40 * time.Millisecond
+	t.Cleanup(func() {
+		multiLSPFanOutGrace = origFanOut
+		multiLSPCompletionGrace = origComp
+	})
+
+	app, _ := testApp(t)
+	pyPath := filepath.Join(app.root, "slow_peer.py")
+	if err := os.WriteFile(pyPath, []byte("value = 1\nval\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	uri := lsp.URI(pyPath)
+
+	blockGate := make(chan struct{})
+	t.Cleanup(func() { close(blockGate) })
+
+	fastSrv := &fakeMultiLSPServer{
+		name: "fast",
+		caps: map[string]any{
+			"hoverProvider":      true,
+			"definitionProvider": true,
+			"completionProvider": map[string]any{"triggerCharacters": []string{"."}},
+		},
+		handler: func(method string, _ json.RawMessage) (any, error) {
+			switch method {
+			case "textDocument/hover":
+				return map[string]any{"contents": map[string]any{"kind": "markdown", "value": "**Fast**: `value: int`"}}, nil
+			case "textDocument/definition":
+				return []map[string]any{{
+					"uri":   uri,
+					"range": map[string]any{"start": map[string]int{"line": 0, "character": 0}, "end": map[string]int{"line": 0, "character": 5}},
+				}}, nil
+			case "textDocument/completion":
+				return map[string]any{
+					"isIncomplete": false,
+					"items":        []map[string]any{{"label": "value", "kind": 6}},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	slowSrv := &fakeMultiLSPServer{
+		name: "slow",
+		caps: map[string]any{
+			"hoverProvider":      true,
+			"definitionProvider": true,
+			"completionProvider": map[string]any{"triggerCharacters": []string{":"}},
+		},
+		handler: func(method string, _ json.RawMessage) (any, error) {
+			switch method {
+			case "textDocument/hover", "textDocument/definition", "textDocument/completion":
+				<-blockGate
+				return nil, nil
+			}
+			return nil, nil
+		},
+	}
+
+	app.ws = &multiLSPBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		servers: map[string]*fakeMultiLSPServer{
+			"fast-lsp": fastSrv,
+			"slow-lsp": slowSrv,
+		},
+	}
+	app.cfg.Servers = map[string]config.Server{
+		"python": {Command: "fast-lsp", Priority: 20},
+		"slow":   {Command: "slow-lsp", Extensions: []string{".py"}, LanguageID: "python", Priority: 10},
+	}
+
+	if err := app.open(pyPath); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return len(app.docLSPBindings(doc)) == 2
+	})
+
+	// 1. Hover returns fast server result well before the 8s RPC timeout.
+	app.view().Set(doc.Buffer.LineStart(1)+3, false)
+	start := time.Now()
+	app.hover()
+	waitUIUntil(t, app, 1*time.Second, func() bool { return app.hoverFloat != nil })
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("hover took %v, expected grace fallback well under 1s", elapsed)
+	}
+	if !strings.Contains(app.hoverFloat.Markdown, "**Fast**") {
+		t.Fatalf("unexpected hover markdown: %q", app.hoverFloat.Markdown)
+	}
+	app.hoverFloat = nil
+
+	// 2. Completion returns fast server result and marks list Incomplete because slow server timed out.
+	start = time.Now()
+	app.requestCompletion(true)
+	waitUIUntil(t, app, 1*time.Second, func() bool {
+		return app.completion != nil && app.completion.FromLSP && len(app.completion.Items) == 1
+	})
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("completion took %v, expected grace fallback well under 1s", elapsed)
+	}
+	if !app.completion.Incomplete {
+		t.Fatal("expected Incomplete=true when sibling completion server missed grace window")
+	}
+	app.dismissCompletion()
+
+	// 3. Definition jumps immediately via fast server without hanging on slow server.
+	start = time.Now()
+	app.definition(false)
+	waitUIUntil(t, app, 1*time.Second, func() bool {
+		row, _ := doc.Buffer.Position(app.view().Head())
+		return row == 0
+	})
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("definition took %v, expected grace fallback well under 1s", elapsed)
+	}
+}
+
+func TestMultiLSPStopServerPreservesSurvivingServerCompletionAndReconcilesProblems(t *testing.T) {
+	app, _ := testApp(t)
+	pyPath := filepath.Join(app.root, "survive.py")
+	if err := os.WriteFile(pyPath, []byte("x = 1\ny = 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	uri := lsp.URI(pyPath)
+
+	srvA := &fakeMultiLSPServer{
+		name: "pyright",
+		caps: map[string]any{"hoverProvider": true},
+	}
+	srvB := &fakeMultiLSPServer{
+		name: "ruff",
+		caps: map[string]any{
+			"completionProvider": map[string]any{"resolveProvider": true},
+		},
+	}
+	app.ws = &multiLSPBackend{
+		LocalBackend: workspace.NewLocalBackend(),
+		servers: map[string]*fakeMultiLSPServer{
+			"srv-a": srvA,
+			"srv-b": srvB,
+		},
+	}
+	app.cfg.Servers = map[string]config.Server{
+		"python": {Command: "srv-a", Priority: 20},
+		"ruff":   {Command: "srv-b", Extensions: []string{".py"}, LanguageID: "python", Priority: 10},
+	}
+	if err := app.open(pyPath); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return len(app.docLSPBindings(doc)) == 2
+	})
+	clientB := app.clients["ruff"]
+
+	// Publish diagnostics from both servers and set an out-of-range Problems copy selection for row 1.
+	v := doc.Buffer.Version
+	srvA.publishDiagnostics(uri, &v, []lsp.Diagnostic{{
+		Range:    lsp.Range{Start: lsp.Position{Line: 0}, End: lsp.Position{Line: 0, Character: 1}},
+		Severity: 1,
+		Source:   "pyright",
+		Message:  "err A",
+	}})
+	srvB.publishDiagnostics(uri, &v, []lsp.Diagnostic{{
+		Range:    lsp.Range{Start: lsp.Position{Line: 1}, End: lsp.Position{Line: 1, Character: 1}},
+		Severity: 2,
+		Source:   "ruff",
+		Message:  "warn B",
+	}})
+	waitUIUntil(t, app, 2*time.Second, func() bool { return len(app.diagnostics[uri].Diagnostics) == 2 })
+
+	// Simulate an active completion popup & pending accept resolve owned strictly by surviving clientB.
+	canceledB := false
+	app.pendingAcceptResolves = []*pendingAcceptResolve{{
+		Seq:    1,
+		Doc:    doc,
+		Buffer: doc.Buffer,
+		Client: clientB,
+		Cancel: func() { canceledB = true },
+	}}
+	app.completion = &completionState{
+		Doc:     doc,
+		FromLSP: true,
+		AllItems: []completionCandidate{{
+			Item:      lsp.Completion{Label: "ruff_item"},
+			Source:    completionSrcLSP,
+			ServerKey: "ruff",
+			Client:    clientB,
+		}},
+		Items: []lsp.Completion{{Label: "ruff_item"}},
+	}
+
+	// Stopping python (srvA) must NOT cancel clientB's pending resolve or dismiss clientB's popup.
+	app.stopLanguageServer("python")
+	if canceledB || len(app.pendingAcceptResolves) != 1 {
+		t.Fatalf("stopping unrelated server canceled surviving server's pending resolve: canceled=%v len=%d", canceledB, len(app.pendingAcceptResolves))
+	}
+	if app.completion == nil {
+		t.Fatal("stopping unrelated server dismissed surviving server's completion popup")
+	}
+	if len(app.diagnostics[uri].Diagnostics) != 1 || app.diagnostics[uri].Diagnostics[0].Source != "ruff" {
+		t.Fatalf("expected only ruff diagnostics remaining, got %+v", app.diagnostics[uri].Diagnostics)
+	}
+
+	// Stopping ruff (srvB) must cancel clientB's pending resolve and dismiss clientB's popup.
+	app.stopLanguageServer("ruff")
+	if !canceledB || len(app.pendingAcceptResolves) != 0 {
+		t.Fatalf("stopping owning server did not cancel its pending resolve: canceled=%v len=%d", canceledB, len(app.pendingAcceptResolves))
+	}
+	if app.completion != nil {
+		t.Fatal("stopping owning server did not dismiss its completion popup")
+	}
+}

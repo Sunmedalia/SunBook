@@ -104,6 +104,9 @@ type lspState struct {
 	hoverFloat                    *hoverFloatState
 	sigFloat                      *signatureFloatState
 	sigCancel                     context.CancelFunc
+	navReqCancels                 map[string]context.CancelFunc
+	formatCancel                  context.CancelFunc
+	formatSeq                     uint64
 	wsSymbolCancel                context.CancelFunc
 	wsSymbolSeq                   int
 	jumpList                      jumpHistory
@@ -127,18 +130,52 @@ func newLSPState() lspState {
 		diagnostics:         map[string]lsp.Diagnostics{},
 		diagnosticsByServer: map[string]map[string]lsp.Diagnostics{},
 		diagnosticServerRev: map[string]map[string]uint64{},
+		navReqCancels:       map[string]context.CancelFunc{},
+	}
+}
+
+func (a *App) cancelLSPMethodRequests() {
+	for k, cancel := range a.navReqCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(a.navReqCancels, k)
+	}
+}
+
+func (a *App) beginLSPMethodRequest(method string) (context.Context, context.CancelFunc) {
+	if a.navReqCancels == nil {
+		a.navReqCancels = map[string]context.CancelFunc{}
+	}
+	if prev := a.navReqCancels[method]; prev != nil {
+		prev()
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.navReqCancels[method] = cancel
+	return ctx, cancel
+}
+
+func (a *App) cancelFormatting() {
+	a.formatSeq++
+	if a.formatCancel != nil {
+		a.formatCancel()
+		a.formatCancel = nil
 	}
 }
 
 func (a *App) closeLSP() {
+	a.cancelFormatting()
 	a.cancelLSPNavigation()
+	a.cancelCompletionAccept()
 	for _, c := range a.clients {
 		c.Close()
 	}
 }
 
 func (a *App) setLSPReadOnly() {
+	a.cancelFormatting()
 	a.stopAllLanguageServers()
+	a.cancelCompletionAccept()
 	a.dismissCompletion()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
@@ -146,7 +183,10 @@ func (a *App) setLSPReadOnly() {
 }
 
 func (a *App) resetLSPForWorkspaceSwitch() {
+	a.cancelFormatting()
 	a.stopAllLanguageServers()
+	a.clearDirSymbols()
+	a.cancelCompletionAccept()
 	a.dismissCompletion()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
@@ -154,6 +194,22 @@ func (a *App) resetLSPForWorkspaceSwitch() {
 	a.jumpList = jumpHistory{}
 	a.semanticSel = semanticSelectionState{}
 	a.problemSelected, a.problemTop = 0, 0
+}
+
+func (a *App) onLSPClientDetachedFromDoc(doc *editor.Document, key string, client *lsp.Client) {
+	a.clearServerDiagnosticsForDoc(doc, key)
+	a.reconcileProblemsCopySelection()
+	a.clearInlayHints(doc)
+	if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
+		a.scheduleInlayHints(doc, -1, -1, true, true)
+	}
+	a.cancelCompletionAcceptForClient(doc, client)
+	if a.completionReq != nil && a.completionReq.Doc == doc && len(a.completionLSPBindings(doc)) == 0 {
+		a.cancelCompletion()
+	}
+	if a.completionUsesClient(doc, client) {
+		a.dismissCompletion()
+	}
 }
 
 func (a *App) docLSPBindings(d *editor.Document) []*docLSPBinding {

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -153,6 +152,38 @@ func (a *App) cancelCompletionAcceptForDoc(d *editor.Document) {
 		keep = append(keep, p)
 	}
 	a.pendingAcceptResolves = keep
+}
+
+func (a *App) cancelCompletionAcceptForClient(d *editor.Document, c *lsp.Client) {
+	if d == nil || c == nil || len(a.pendingAcceptResolves) == 0 {
+		return
+	}
+	keep := a.pendingAcceptResolves[:0]
+	for _, p := range a.pendingAcceptResolves {
+		if p.Doc == d && p.Client == c {
+			if p.Cancel != nil {
+				p.Cancel()
+			}
+			continue
+		}
+		keep = append(keep, p)
+	}
+	a.pendingAcceptResolves = keep
+}
+
+func (a *App) completionUsesClient(d *editor.Document, c *lsp.Client) bool {
+	if a.completion == nil || a.completion.Doc != d || !a.completion.FromLSP {
+		return false
+	}
+	if len(a.completionLSPBindings(d)) == 0 {
+		return true
+	}
+	for _, cand := range a.completion.AllItems {
+		if cand.Client == c {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) removePendingAcceptResolve(seq uint64) (*pendingAcceptResolve, bool) {
@@ -356,200 +387,206 @@ func (a *App) requestCompletionInternal(manual bool, triggerKind int, triggerCha
 		list      lsp.CompletionList
 		err       error
 	}
-	resps := make([]compResp, len(bindings))
-	var remaining atomic.Int32
-	remaining.Store(int32(len(bindings)))
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	collector := newFanOutCollector(len(bindings), multiLSPCompletionGrace, reqCancel, func(resps []compResp, arrived []bool, timedOut bool) {
+		a.post(func() {
+			if a.completionReq != reqState {
+				return
+			}
+			a.completionReq = nil
+			if ctx.Err() != nil {
+				return
+			}
+			var firstErr error
+			activeServers := 0
+			succeeded := 0
+			anyIncomplete := timedOut
+			for i, r := range resps {
+				if !arrived[i] {
+					continue
+				}
+				if !a.docHasLSPClient(d, r.client) || !r.client.SupportsCompletion(d.Path) {
+					continue
+				}
+				activeServers++
+				if r.err != nil {
+					if firstErr == nil {
+						firstErr = r.err
+					}
+					continue
+				}
+				succeeded++
+				if r.list.IsIncomplete {
+					anyIncomplete = true
+				}
+			}
+			if activeServers == 0 {
+				return
+			}
+			if succeeded == 0 && firstErr != nil {
+				if manual {
+					a.showError(firstErr)
+				}
+				return
+			}
+			if a.view() == nil || a.view().Doc != d || a.modal != nil || a.focus != "editor" {
+				return
+			}
+			curHead := a.view().Head()
+			if len(a.view().Selections) != 1 || !a.view().Selections[0].Empty() {
+				return
+			}
+			// Allow results to apply smoothly if the user kept typing identifier chars
+			// after the request started, as long as edits since the request version
+			// can be reliably mapped.
+			curAnchor := completionPrefixAnchor(d.Buffer, curHead)
+			if d.Buffer.Version != version {
+				if reqState.Unmappable || curAnchor != anchor || curHead < anchor {
+					if a.cfg.AutoTriggerCompletion() {
+						a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
+					}
+					return
+				}
+				curRow, _ := d.Buffer.Position(curHead)
+				anchorRow, _ := d.Buffer.Position(anchor)
+				if curRow != anchorRow {
+					return
+				}
+			} else if curHead != head {
+				return
+			}
+
+			type compKey struct {
+				label      string
+				kind       int
+				insertText string
+			}
+			seenFromPrev := map[compKey]bool{}
+			var candidates []completionCandidate
+			anyUnmappable := false
+			multiServer := activeServers > 1
+			for i, r := range resps {
+				if !arrived[i] || r.err != nil || !a.docHasLSPClient(d, r.client) || !r.client.SupportsCompletion(d.Path) {
+					continue
+				}
+				var serverKeys []compKey
+				for _, it := range r.list.Items {
+					if it.Label == "" {
+						continue
+					}
+					if multiServer {
+						ins := it.InsertText
+						if it.TextEdit != nil {
+							ins = it.TextEdit.NewText
+						}
+						if ins == "" {
+							ins = it.Label
+						}
+						k := compKey{label: it.Label, kind: it.Kind, insertText: ins}
+						if seenFromPrev[k] {
+							continue
+						}
+						serverKeys = append(serverKeys, k)
+					}
+					cand := completionCandidate{
+						Item:      it,
+						Source:    completionSrcLSP,
+						ServerKey: r.serverKey,
+						Client:    r.client,
+					}
+					resolveCompletionCandidate(&cand, reqState.Snapshot, anchor, head)
+					mappedOK := true
+					for _, txn := range reqState.Txns {
+						if !mapCandidateThroughEdits(&cand, txn) {
+							mappedOK = false
+							break
+						}
+					}
+					if !mappedOK {
+						anyUnmappable = true
+						continue
+					}
+					candidates = append(candidates, cand)
+				}
+				for _, k := range serverKeys {
+					seenFromPrev[k] = true
+				}
+			}
+			staleAfterTyping := curHead != head && (anyIncomplete || anyUnmappable || curHead < head)
+			if anyUnmappable && len(candidates) == 0 {
+				a.completion = nil
+				if a.cfg.AutoTriggerCompletion() {
+					a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
+				}
+				return
+			}
+			// Strict LSP isolation: when LSP is active, do NOT fall back to local
+			// buffer/cross-file scanning on empty results.
+			if len(candidates) == 0 {
+				a.completion = nil
+				if staleAfterTyping && a.cfg.AutoTriggerCompletion() {
+					a.scheduleCompletionRefetch(completionIncompleteDelay, 1, "")
+					return
+				}
+				if manual {
+					a.notify("No completions")
+				}
+				return
+			}
+			curRecv, curMember := memberContextBeforeAnchor(d.Buffer, curAnchor, triggerChar)
+			st := &completionState{
+				Doc:             d,
+				Version:         d.Buffer.Version,
+				Head:            curHead,
+				Anchor:          curAnchor,
+				HasAnchor:       true,
+				FetchHead:       head,
+				AllItems:        candidates,
+				Incomplete:      anyIncomplete || anyUnmappable,
+				NeedsRefetch:    staleAfterTyping,
+				FromLSP:         true,
+				MemberCtx:       curMember,
+				Receiver:        curRecv,
+				SourceLabel:     "LSP",
+				TriggerChar:     triggerChar,
+				RequestSnapshot: reqState.Snapshot,
+				RequestAnchor:   anchor,
+				RequestHead:     head,
+				PostTxns:        cloneEditTxns(reqState.Txns),
+			}
+			a.completion = st
+			a.refilterCompletion()
+			if staleAfterTyping && a.cfg.AutoTriggerCompletion() {
+				nextKind := 1
+				if anyIncomplete && a.completion != nil && curHead > head {
+					nextKind = 3
+				}
+				a.scheduleCompletionRefetch(completionIncompleteDelay, nextKind, "")
+			} else if curHead == head && !anyIncomplete && !anyUnmappable {
+				// Current response is complete and matches exact cursor position;
+				// cancel any redundant debounced refetch scheduled while in-flight.
+				a.completionDue = zeroTime
+				a.completionTriggerKind = 0
+				a.completionTriggerChar = ""
+				a.completionRefetch = false
+			}
+			if a.completion == nil && manual && !staleAfterTyping {
+				a.notify("No completions")
+			}
+			if a.completion != nil {
+				a.clearInlineCompletion()
+			}
+		})
+	})
 	for i, b := range bindings {
 		i, b := i, b
-		b.Client.Completion(ctx, d.Path, pos, triggerKind, triggerChar, func(list lsp.CompletionList, err error) {
-			resps[i] = compResp{serverKey: b.ServerKey, client: b.Client, list: list, err: err}
-			if remaining.Add(-1) == 0 {
-				a.post(func() {
-					if a.completionReq != reqState {
-						return
-					}
-					a.completionReq = nil
-					if ctx.Err() != nil {
-						return
-					}
-					var firstErr error
-					activeServers := 0
-					succeeded := 0
-					anyIncomplete := false
-					for _, r := range resps {
-						if !a.docHasLSPClient(d, r.client) || !r.client.SupportsCompletion(d.Path) {
-							continue
-						}
-						activeServers++
-						if r.err != nil {
-							if firstErr == nil {
-								firstErr = r.err
-							}
-							continue
-						}
-						succeeded++
-						if r.list.IsIncomplete {
-							anyIncomplete = true
-						}
-					}
-					if activeServers == 0 {
-						return
-					}
-					if succeeded == 0 && firstErr != nil {
-						if manual {
-							a.showError(firstErr)
-						}
-						return
-					}
-					if a.view() == nil || a.view().Doc != d || a.modal != nil || a.focus != "editor" {
-						return
-					}
-					curHead := a.view().Head()
-					if len(a.view().Selections) != 1 || !a.view().Selections[0].Empty() {
-						return
-					}
-					// Allow results to apply smoothly if the user kept typing identifier chars
-					// after the request started, as long as edits since the request version
-					// can be reliably mapped.
-					curAnchor := completionPrefixAnchor(d.Buffer, curHead)
-					if d.Buffer.Version != version {
-						if reqState.Unmappable || curAnchor != anchor || curHead < anchor {
-							if a.cfg.AutoTriggerCompletion() {
-								a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
-							}
-							return
-						}
-						curRow, _ := d.Buffer.Position(curHead)
-						anchorRow, _ := d.Buffer.Position(anchor)
-						if curRow != anchorRow {
-							return
-						}
-					} else if curHead != head {
-						return
-					}
-
-					type compKey struct {
-						label      string
-						kind       int
-						insertText string
-					}
-					seenFromPrev := map[compKey]bool{}
-					var candidates []completionCandidate
-					anyUnmappable := false
-					multiServer := activeServers > 1
-					for _, r := range resps {
-						if r.err != nil || !a.docHasLSPClient(d, r.client) || !r.client.SupportsCompletion(d.Path) {
-							continue
-						}
-						var serverKeys []compKey
-						for _, it := range r.list.Items {
-							if it.Label == "" {
-								continue
-							}
-							if multiServer {
-								ins := it.InsertText
-								if it.TextEdit != nil {
-									ins = it.TextEdit.NewText
-								}
-								if ins == "" {
-									ins = it.Label
-								}
-								k := compKey{label: it.Label, kind: it.Kind, insertText: ins}
-								if seenFromPrev[k] {
-									continue
-								}
-								serverKeys = append(serverKeys, k)
-							}
-							cand := completionCandidate{
-								Item:      it,
-								Source:    completionSrcLSP,
-								ServerKey: r.serverKey,
-								Client:    r.client,
-							}
-							resolveCompletionCandidate(&cand, reqState.Snapshot, anchor, head)
-							mappedOK := true
-							for _, txn := range reqState.Txns {
-								if !mapCandidateThroughEdits(&cand, txn) {
-									mappedOK = false
-									break
-								}
-							}
-							if !mappedOK {
-								anyUnmappable = true
-								continue
-							}
-							candidates = append(candidates, cand)
-						}
-						for _, k := range serverKeys {
-							seenFromPrev[k] = true
-						}
-					}
-					staleAfterTyping := curHead != head && (anyIncomplete || anyUnmappable || curHead < head)
-					if anyUnmappable && len(candidates) == 0 {
-						a.completion = nil
-						if a.cfg.AutoTriggerCompletion() {
-							a.scheduleCompletionRefetch(completionTriggerDelay, 1, "")
-						}
-						return
-					}
-					// Strict LSP isolation: when LSP is active, do NOT fall back to local
-					// buffer/cross-file scanning on empty results.
-					if len(candidates) == 0 {
-						a.completion = nil
-						if staleAfterTyping && a.cfg.AutoTriggerCompletion() {
-							a.scheduleCompletionRefetch(completionIncompleteDelay, 1, "")
-							return
-						}
-						if manual {
-							a.notify("No completions")
-						}
-						return
-					}
-					curRecv, curMember := memberContextBeforeAnchor(d.Buffer, curAnchor, triggerChar)
-					st := &completionState{
-						Doc:             d,
-						Version:         d.Buffer.Version,
-						Head:            curHead,
-						Anchor:          curAnchor,
-						HasAnchor:       true,
-						FetchHead:       head,
-						AllItems:        candidates,
-						Incomplete:      anyIncomplete || anyUnmappable,
-						NeedsRefetch:    staleAfterTyping,
-						FromLSP:         true,
-						MemberCtx:       curMember,
-						Receiver:        curRecv,
-						SourceLabel:     "LSP",
-						TriggerChar:     triggerChar,
-						RequestSnapshot: reqState.Snapshot,
-						RequestAnchor:   anchor,
-						RequestHead:     head,
-						PostTxns:        cloneEditTxns(reqState.Txns),
-					}
-					a.completion = st
-					a.refilterCompletion()
-					if staleAfterTyping && a.cfg.AutoTriggerCompletion() {
-						nextKind := 1
-						if anyIncomplete && a.completion != nil && curHead > head {
-							nextKind = 3
-						}
-						a.scheduleCompletionRefetch(completionIncompleteDelay, nextKind, "")
-					} else if curHead == head && !anyIncomplete && !anyUnmappable {
-						// Current response is complete and matches exact cursor position;
-						// cancel any redundant debounced refetch scheduled while in-flight.
-						a.completionDue = zeroTime
-						a.completionTriggerKind = 0
-						a.completionTriggerChar = ""
-						a.completionRefetch = false
-					}
-					if a.completion == nil && manual && !staleAfterTyping {
-						a.notify("No completions")
-					}
-					if a.completion != nil {
-						a.clearInlineCompletion()
-					}
-				})
-			}
+		b.Client.Completion(reqCtx, d.Path, pos, triggerKind, triggerChar, func(list lsp.CompletionList, err error) {
+			collector.Record(i, compResp{
+				serverKey: b.ServerKey,
+				client:    b.Client,
+				list:      list,
+				err:       err,
+			}, err == nil && len(list.Items) > 0)
 		})
 	}
 }
