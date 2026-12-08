@@ -120,6 +120,7 @@ type pluginStoreAction struct {
 }
 
 type pluginStoreModal struct {
+	baseModalContent
 	Filter      string
 	Tabs        []pluginStoreTab
 	Actions     []pluginStoreAction
@@ -137,8 +138,74 @@ type pluginStoreModal struct {
 	}
 }
 
+func (s *pluginStoreModal) ResetFrameGeometry() {
+	s.Tabs = nil
+	s.Actions = nil
+	s.DetailRect = rect{}
+}
+
+func (s *pluginStoreModal) Layout(_ *App, m *modal, w, h int) modalLayout {
+	if m.Compact || w < pluginStoreSplitMinWidth {
+		return modalLayout{}
+	}
+	l := computeSplitModalLayout(w, h, 34, 44, 6)
+	s.DetailRect = l.RightRect
+	return l
+}
+
+func (s *pluginStoreModal) RenderHeader(a *App, m *modal, box rect, contentY, leftTextW int, border tcell.Style) int {
+	if contentY-1 < box.Y+box.H-3 {
+		a.drawPluginStoreTabs(m, rect{box.X + 2, contentY - 1, leftTextW, 1})
+		if box.H >= 16 && contentY < box.Y+box.H-3 {
+			a.put(box.X+2, contentY, leftTextW, strings.Repeat("─", max(0, leftTextW)), border)
+			contentY++
+		}
+	}
+	return contentY
+}
+
+func (s *pluginStoreModal) SelectionStyle(a *App, _ *modal, row rect) (tcell.Style, bool) {
+	return a.drawFileSelection(row, true), true
+}
+
+func (s *pluginStoreModal) FormatRowDetail(a *App, _ *modal, it item, _ bool, rowStyle tcell.Style) (string, tcell.Style, bool) {
+	detailStyle := rowStyle.Foreground(a.colors.muted)
+	switch it.BadgeKind {
+	case "ready":
+		detailStyle = rowStyle.Foreground(a.colors.success)
+	case "update":
+		detailStyle = rowStyle.Foreground(a.colors.warning)
+	}
+	return it.Detail, detailStyle, true
+}
+
+func (s *pluginStoreModal) EmptyText(m *modal) (string, bool) {
+	if m.Empty != "" {
+		return m.Empty, true
+	}
+	return "No matches", true
+}
+
+func (s *pluginStoreModal) RenderRightPane(a *App, m *modal, area rect) {
+	a.drawPluginStorePreview(m, area)
+}
+
+func (s *pluginStoreModal) HandleKey(a *App, m *modal, e *tcell.EventKey, name string) bool {
+	return a.pluginStoreKey(m, e, name)
+}
+
+func (s *pluginStoreModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, wheel int) bool {
+	return a.pluginStoreMouse(m, x, y, fresh, wheel)
+}
+
+func (s *pluginStoreModal) OnSelectionChanged(_ *App, _ *modal, changed bool) {
+	if changed {
+		s.DetailTop = 0
+	}
+}
+
 func (a *App) pluginStoreSplitActive(m *modal, w int) bool {
-	return m != nil && m.Store != nil && !m.Compact && w >= pluginStoreSplitMinWidth
+	return m != nil && m.pluginStore() != nil && !m.Compact && w >= pluginStoreSplitMinWidth
 }
 
 func (a *App) pluginStoreClient() plugin.Store {
@@ -180,13 +247,13 @@ func (a *App) openPluginStore() {
 			}
 			a.pluginStoreLoading = false
 			a.pluginStoreCancel = nil
-			ownModal := a.modal != nil && a.modal.Title == "Plugin Store"
+			ownModal := modalKindOf(a.modal) == modalKindPluginStore
 			if err != nil {
 				a.pluginStoreError = err.Error()
 				if ownModal {
 					a.modal.Subtitle = "Download failed · toggle gh-proxy or refresh to retry"
-					if a.modal.Store != nil {
-						a.modal.Store.Error = err.Error()
+					if st := a.modal.pluginStore(); st != nil {
+						st.Error = err.Error()
 					}
 				}
 				a.notify("Plugin store: " + err.Error())
@@ -358,6 +425,7 @@ func (a *App) showPluginStore() {
 	case "updates":
 		empty = "All installed store plugins are up to date"
 	}
+	storeState.kind = modalKindPluginStore
 	a.setModal(&modal{
 		Title:        "Plugin Store",
 		Subtitle:     subtitle,
@@ -367,12 +435,12 @@ func (a *App) showPluginStore() {
 		Placeholder:  "Search name, author, description…",
 		Empty:        empty,
 		Hint:         "↑/↓ select · Enter details · Tab filter · Ctrl+D install/update · Ctrl+G proxy · Ctrl+R refresh · Esc close",
-		Store:        storeState,
+		Content:      storeState,
 	})
 }
 
 func (a *App) refreshOpenPluginStore() {
-	if a.modal == nil || a.modal.Store == nil {
+	if a.modal.pluginStore() == nil {
 		return
 	}
 	input := a.modal.Input
@@ -399,7 +467,7 @@ func (a *App) refreshOpenPluginStore() {
 }
 
 func (a *App) setPluginStoreFilter(filter string) {
-	if a.modal == nil || a.modal.Store == nil {
+	if a.modal.pluginStore() == nil {
 		return
 	}
 	input := a.modal.Input
@@ -414,16 +482,17 @@ func (a *App) setPluginStoreFilter(filter string) {
 }
 
 func (a *App) cyclePluginStoreFilter(m *modal, dir int) {
-	if m == nil || m.Store == nil {
+	st := m.pluginStore()
+	if st == nil {
 		return
 	}
 	order := []string{"all", "available", "installed"}
-	if m.Store.Counts.Updates > 0 {
+	if st.Counts.Updates > 0 {
 		order = append(order, "updates")
 	}
 	idx := 0
 	for i, id := range order {
-		if id == m.Store.Filter {
+		if id == st.Filter {
 			idx = i
 			break
 		}
@@ -433,19 +502,20 @@ func (a *App) cyclePluginStoreFilter(m *modal, dir int) {
 }
 
 func (a *App) selectedStorePlugin(m *modal) (plugin.StorePlugin, bool) {
-	if m == nil || m.Store == nil || m.Selected < 0 || m.Selected >= len(m.Visible) {
+	st := m.pluginStore()
+	if st == nil || m.Selected < 0 || m.Selected >= len(m.Visible) {
 		return plugin.StorePlugin{}, false
 	}
 	id := m.Visible[m.Selected].Path
 	if id == "" {
 		return plugin.StorePlugin{}, false
 	}
-	p, ok := m.Store.Plugins[id]
+	p, ok := st.Plugins[id]
 	return p, ok
 }
 
 func (a *App) openInstalledPluginFromStore(id string) {
-	a.modal = nil
+	a.closeModal(true)
 	a.setPluginFilter("")
 	a.pluginSelectID = id
 	a.showSidebar("Plugins")
@@ -458,13 +528,17 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 	if !ok {
 		return
 	}
-	if inst, installed := m.Store.Installed[p.ID]; installed {
+	st := m.pluginStore()
+	if st == nil {
+		return
+	}
+	if inst, installed := st.Installed[p.ID]; installed {
 		if storePluginHasUpdate(inst.Entry.Manifest.Version, p) {
 			if a.pluginStoreInstalling {
 				a.notify("A store operation is already in progress")
 				return
 			}
-			a.modal = nil
+			a.closeModal(true)
 			a.updateStorePlugin(p, inst.Entry.Manifest.Version)
 			return
 		}
@@ -483,12 +557,13 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 		a.notify("A store operation is already in progress")
 		return
 	}
-	a.modal = nil
+	a.closeModal(true)
 	a.installStorePlugin(p)
 }
 
 func (a *App) pluginStoreKey(m *modal, _ *tcell.EventKey, name string) bool {
-	if m == nil || m.Store == nil {
+	st := m.pluginStore()
+	if st == nil {
 		return false
 	}
 	switch name {
@@ -508,27 +583,27 @@ func (a *App) pluginStoreKey(m *modal, _ *tcell.EventKey, name string) bool {
 		a.openPluginStore()
 		return true
 	case "ctrl+up":
-		if m.Store.DetailRect.H > 0 {
-			m.Store.DetailTop = max(0, m.Store.DetailTop-1)
+		if st.DetailRect.H > 0 {
+			st.DetailTop = max(0, st.DetailTop-1)
 			return true
 		}
 	case "ctrl+down":
-		if m.Store.DetailRect.H > 0 {
-			maxTop := max(0, m.Store.DetailLines-max(1, m.Store.DetailRect.H-5))
-			m.Store.DetailTop = min(maxTop, m.Store.DetailTop+1)
+		if st.DetailRect.H > 0 {
+			maxTop := max(0, st.DetailLines-max(1, st.DetailRect.H-5))
+			st.DetailTop = min(maxTop, st.DetailTop+1)
 			return true
 		}
 	case "up", "down", "pageup", "pagedown":
-		m.Store.DetailTop = 0
+		st.DetailTop = 0
 	}
 	return false
 }
 
 func (a *App) pluginStoreMouse(m *modal, x, y int, fresh bool, wheel int) bool {
-	if m == nil || m.Store == nil {
+	s := m.pluginStore()
+	if s == nil {
 		return false
 	}
-	s := m.Store
 	if wheel != 0 && s.DetailRect.contains(x, y) {
 		bodyH := max(1, s.DetailRect.H-5)
 		maxTop := max(0, s.DetailLines-bodyH)
@@ -586,10 +661,10 @@ func (a *App) pluginStoreMouse(m *modal, x, y int, fresh bool, wheel int) bool {
 }
 
 func (a *App) drawPluginStoreTabs(m *modal, r rect) {
-	if m == nil || m.Store == nil || r.W <= 4 || r.H <= 0 {
+	s := m.pluginStore()
+	if s == nil || r.W <= 4 || r.H <= 0 {
 		return
 	}
-	s := m.Store
 	s.Tabs = nil
 	tabs := []struct {
 		id    string
@@ -663,10 +738,10 @@ func shortRepoLabel(repo string) string {
 }
 
 func (a *App) drawPluginStorePreview(m *modal, r rect) {
-	if m == nil || m.Store == nil || r.W <= 4 || r.H <= 2 {
+	s := m.pluginStore()
+	if s == nil || r.W <= 4 || r.H <= 2 {
 		return
 	}
-	s := m.Store
 	s.Actions = nil
 	s.DetailLines = 0
 	a.fill(r, a.base)

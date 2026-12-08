@@ -75,3 +75,48 @@ func TestMarkdownPreviewSyncScrollConfigPersistence(t *testing.T) {
 		t.Fatalf("expected persisted true, got enabled=%v err=%v", c.MarkdownPreviewSyncScrollEnabled(), err)
 	}
 }
+
+func TestServerMultiLSPMatcherAndFields(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+		"servers": {
+			"ruff": {
+				"command": "ruff",
+				"args": ["server"],
+				"extensions": [".py", ".pyi"],
+				"fileNames": ["SConstruct"],
+				"languageId": "python",
+				"languageIds": {".pyi": "python-stub"},
+				"priority": 10,
+				"exclusive": false,
+				"disabledCapabilities": ["documentFormattingProvider"]
+			}
+		}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	s := c.Servers["ruff"]
+	if !s.HasPathMatchers() || s.Priority != 10 || s.Exclusive || len(s.DisabledCapabilities) != 1 || s.DisabledCapabilities[0] != "documentFormattingProvider" {
+		t.Fatalf("unexpected server config: %+v", s)
+	}
+	if lid, ok := s.MatchesPath("/proj/app.py"); !ok || lid != "python" {
+		t.Fatalf("MatchesPath(.py) = (%q, %v)", lid, ok)
+	}
+	if lid, ok := s.MatchesPath("/proj/types.PYI"); !ok || lid != "python-stub" {
+		t.Fatalf("MatchesPath(.PYI) = (%q, %v)", lid, ok)
+	}
+	if lid, ok := s.MatchesPath("/proj/sconstruct"); !ok || lid != "python" {
+		t.Fatalf("MatchesPath(sconstruct) = (%q, %v)", lid, ok)
+	}
+	if _, ok := s.MatchesPath("/proj/main.go"); ok {
+		t.Fatal("expected .go not to match ruff")
+	}
+	if c.Servers["python"].HasPathMatchers() {
+		t.Fatal("built-in python server should not declare explicit path matchers by default")
+	}
+}

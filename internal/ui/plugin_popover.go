@@ -110,9 +110,7 @@ func (a *App) openPluginPopover(out *pluginOutcome) {
 	}
 	a.clearLSPFloats()
 	a.terminalMenu = nil
-	a.cancelCompletion()
-	a.completion = nil
-	a.completionDue = zeroTime
+	a.dismissCompletion()
 	a.hoverCommand = ""
 	a.hoverHint = ""
 
@@ -677,7 +675,7 @@ func (a *App) drawPluginPopover() {
 		a.clearPluginPopover()
 		return
 	}
-	p.AnchorRect = a.pluginStatusBarRects[p.PluginID]
+	p.AnchorRect, _ = a.hitboxes.Anchor(pluginStatusBarAnchorKey(p.PluginID))
 
 	tabs := popoverTabsFor(p.Popover)
 	p.ActiveTab, p.ActiveTabID = resolvePopoverActiveTab(tabs, p.ActiveTabID, p.ActiveTab)

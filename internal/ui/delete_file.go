@@ -78,7 +78,7 @@ func (a *App) confirmDeleteFile(path string) {
 			a.treePath = ""
 			a.scanTree()
 			a.refreshGit()
-			if a.searchQuery != "" {
+			if a.search.query != "" {
 				a.startWorkspaceSearch()
 			}
 			if a.sidebar && a.sidebarView == "Explorer" {

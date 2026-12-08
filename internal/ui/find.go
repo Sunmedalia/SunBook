@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/text"
 )
 
@@ -61,21 +62,65 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 }
 
 func (a *App) repeatFind(previous bool) {
-	if a.findQuery == "" {
+	if a.search.findQuery == "" {
 		a.find(false)
 		return
 	}
 	a.focus = "editor"
-	if a.selectFileMatch(a.findQuery, previous, false) < 0 {
+	if a.selectFileMatch(a.search.findQuery, previous, false) < 0 {
 		a.notify("No match")
 	}
+}
+
+type findModalContent struct {
+	baseModalContent
+	navigate func(bool)
+}
+
+func (f *findModalContent) Layout(a *App, m *modal, w, h int) modalLayout {
+	width := max(1, min(64, w-4))
+	height := min(h-2, 4)
+	if height < 3 {
+		height = h
+	}
+	// Anchor to the active pane, moving below a match near the top so
+	// the live result remains visible instead of hiding behind the field.
+	area := a.rects[a.active]
+	if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.W > 0 {
+		area = ed.BodyRect
+	}
+	width = max(1, min(width, area.W-2))
+	x := max(0, area.X+area.W-width-1)
+	y := max(1, area.Y)
+	row, _ := a.view().Doc.Buffer.Position(a.view().Head())
+	matchY := area.Y + row - a.view().Top
+	if matchY >= y && matchY < y+height && matchY+height < h-2 {
+		y = matchY + 1
+	}
+	y = min(y, max(1, h-height-1))
+	return modalLayout{Box: rect{X: x, Y: y, W: width, H: height}}
+}
+
+func (f *findModalContent) HandleKey(_ *App, _ *modal, _ *tcell.EventKey, name string) bool {
+	if f.navigate == nil {
+		return false
+	}
+	switch name {
+	case "enter", "f3", "down":
+		f.navigate(false)
+		return true
+	case "shift+enter", "shift+f3", "up":
+		f.navigate(true)
+		return true
+	}
+	return false
 }
 
 func (a *App) showFind(initial string) {
 	original := append([]text.Selection(nil), a.view().Selections...)
 	m := &modal{Title: "Find in File", Input: initial, InputEnabled: true, Compact: true, Placeholder: "Find text in this file…"}
 	update := func(previous, typing bool) {
-		a.findQuery = m.Input
+		a.search.findQuery = m.Input
 		if typing {
 			a.view().Selections = append([]text.Selection(nil), original...)
 		}
@@ -92,6 +137,9 @@ func (a *App) showFind(initial string) {
 		m.Hint = status + " · Enter/⇧Enter next/prev · Esc closes"
 	}
 	m.Changed = func(string) { update(false, true) }
-	m.FindNavigate = func(previous bool) { update(previous, false) }
+	m.Content = &findModalContent{
+		baseModalContent: baseModalContent{kind: modalKindFindInFile},
+		navigate:         func(previous bool) { update(previous, false) },
+	}
 	a.setModal(m)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -300,8 +299,8 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	// Dismiss a stale exit confirmation modal if the previous client disconnected while it was open.
-	if a.modal != nil && a.modal.ExitPrompt {
-		a.modal = nil
+	if modalKindOf(a.modal) == modalKindExitPrompt {
+		a.closeModal(false)
 	}
 
 	targetDir := canonicalFSPath(ev.TargetDir)
@@ -380,8 +379,8 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.copySheet = nil
 	a.copySheetAutoSeq++
 	a.copySheetNeedSync = false
-	if a.modal != nil && a.modal.ExitPrompt {
-		a.modal = nil
+	if modalKindOf(a.modal) == modalKindExitPrompt {
+		a.closeModal(false)
 	}
 	if oldScreen == nil || oldScreen == a.detachedScreen {
 		return
@@ -591,9 +590,9 @@ func (a *App) promptDaemonExit() {
 		name = a.root
 	}
 	a.setModal(&modal{
+		Kind:       modalKindExitPrompt,
 		Title:      "Exit SunBook",
 		AutoHeight: true,
-		ExitPrompt: true,
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),
@@ -617,45 +616,6 @@ func (a *App) promptDaemonExit() {
 		},
 		Hint: "↑/↓ choose · Enter accepts · Esc cancels",
 	})
-}
-
-func (a *App) revealSubdirectory(dir string, focusTree bool) bool {
-	dir = canonicalFSPath(dir)
-	if dir == "" || dir == a.root || !a.withinRoot(dir) {
-		return false
-	}
-	st, err := os.Stat(dir)
-	if err != nil || !st.IsDir() {
-		return false
-	}
-	if a.zen {
-		a.zen = false
-	}
-	a.sidebar = true
-	a.sidebarView = "Explorer"
-	a.completion = nil
-	a.treeQuery = ""
-	a.treeQueryCursor = 0
-	a.treeQueryOffset = 0
-	a.expandAncestors(dir)
-	a.treePath = dir
-	a.newFileDir = dir
-	a.treeRevealPath = dir
-	if focusTree {
-		a.focus = "tree"
-	}
-	a.scanTree()
-	return true
-}
-
-func (a *App) scrollTreeToSelected() {
-	if a.treeSelected < 0 || len(a.tree) == 0 {
-		return
-	}
-	a.layout()
-	available := max(1, a.sideRect.H-3)
-	maxTop := max(0, len(a.tree)-available)
-	a.treeTop = max(0, min(a.treeSelected-2, maxTop))
 }
 
 func (a *App) manageBackgroundDaemons() {

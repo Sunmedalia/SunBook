@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"sync"
@@ -82,6 +83,8 @@ type RemoteBackend struct {
 	searchSeq atomic.Uint64
 	searchMu  sync.Mutex
 	searches  map[uint64]*searchWaiter
+
+	formatSeq atomic.Uint64
 
 	lspStderrMu sync.Mutex
 	lspStderr   map[lspStderrKey]*lsp.TailBuffer
@@ -1043,6 +1046,89 @@ func (r *RemoteBackend) StartLSPWithOptions(ctx context.Context, root string, se
 		client.SetResolvedInfo(res.ResolvedPath, res.ResolvedSource, res.ResolvedDetail, res.ResolvedCommand, res.UsedFallback)
 	}
 	return client, nil
+}
+
+func isLegacyRuffFormatRequest(req workspace.FormatRequest) bool {
+	return req.Command == "ruff" &&
+		len(req.Env) == 0 &&
+		len(req.Args) == 4 &&
+		req.Args[0] == "format" &&
+		req.Args[1] == "--stdin-filename" &&
+		req.Args[3] == "-"
+}
+
+func (r *RemoteBackend) FormatExternal(ctx context.Context, req workspace.FormatRequest) (workspace.FormatResult, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		rpcTimeout := 30 * time.Second
+		if req.TimeoutSec > 0 {
+			if want := time.Duration(req.TimeoutSec)*time.Second + 10*time.Second; want > rpcTimeout {
+				rpcTimeout = want
+			}
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, rpcTimeout)
+		defer cancel()
+	}
+	r.mu.RLock()
+	conn := r.rpcConn
+	st := r.state
+	r.mu.RUnlock()
+	if conn == nil || st != workspace.StateConnected {
+		return workspace.FormatResult{}, ErrRemoteDisconnected
+	}
+	if err := ctx.Err(); err != nil {
+		return workspace.FormatResult{}, err
+	}
+
+	formatID := r.formatSeq.Add(1)
+	var cancelOnce sync.Once
+	sendCancel := func() {
+		cancelOnce.Do(func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = rpcOnConn(cctx, conn, protocol.MethodFormatCancel, protocol.FormatCancelParams{FormatID: formatID}, nil)
+		})
+	}
+
+	callDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			sendCancel()
+		case <-callDone:
+		}
+	}()
+
+	var res protocol.FormatExternalResult
+	err := rpcOnConn(ctx, conn, protocol.MethodFormatExternal, protocol.FormatExternalParams{
+		FormatID:      formatID,
+		FormatRequest: req,
+	}, &res)
+	close(callDone)
+	<-cancelDone
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		sendCancel()
+	}
+	if errors.Is(err, workspace.ErrUnsupported) {
+		if isLegacyRuffFormatRequest(req) {
+			filename := req.Filename
+			if filename == "" && len(req.Args) > 2 {
+				filename = req.Args[2]
+			}
+			out, rerr := r.FormatRuffWithOptions(ctx, req.Root, filename, req.Content, req.Options)
+			if rerr != nil {
+				if errors.Is(rerr, toolpath.ErrNotFound) || strings.Contains(rerr.Error(), exec.ErrNotFound.Error()) || strings.Contains(strings.ToLower(rerr.Error()), "executable file not found") || strings.Contains(strings.ToLower(rerr.Error()), "not found") {
+					return workspace.FormatResult{NotFound: true, ExitCode: -1}, nil
+				}
+				return workspace.FormatResult{}, rerr
+			}
+			return workspace.FormatResult{Output: out, Changed: out != req.Content, ExitCode: 0}, nil
+		}
+		return workspace.FormatResult{}, fmt.Errorf("remote sunbook server does not support generic formatters; restart or upgrade remote server: %w", workspace.ErrUnsupported)
+	}
+	return res, err
 }
 
 func (r *RemoteBackend) FormatRuff(ctx context.Context, root, filename, content string) (string, error) {

@@ -161,7 +161,7 @@ func TestPluginStoreOneClickUpdatePreservesSettingsReviewsAndHandlesFailure(t *t
 
 	// Two-pane Store shows Update (primary) and Manage (secondary).
 	var updateAct, manageAct pluginStoreAction
-	for _, act := range a.modal.Store.Actions {
+	for _, act := range a.modal.pluginStore().Actions {
 		if act.ID == "update" {
 			updateAct = act
 		}
@@ -170,7 +170,7 @@ func TestPluginStoreOneClickUpdatePreservesSettingsReviewsAndHandlesFailure(t *t
 		}
 	}
 	if updateAct.Rect.W == 0 || !updateAct.Primary || manageAct.Rect.W == 0 || manageAct.Primary {
-		t.Fatalf("expected primary Update and secondary Manage actions, got %+v", a.modal.Store.Actions)
+		t.Fatalf("expected primary Update and secondary Manage actions, got %+v", a.modal.pluginStore().Actions)
 	}
 
 	// Clicking Manage opens plugin details with Update entry at top.
@@ -205,7 +205,7 @@ func TestPluginStoreOneClickUpdatePreservesSettingsReviewsAndHandlesFailure(t *t
 	a.showPluginStore()
 	a.draw()
 	updateAct = pluginStoreAction{}
-	for _, act := range a.modal.Store.Actions {
+	for _, act := range a.modal.pluginStore().Actions {
 		if act.ID == "update" {
 			updateAct = act
 			break
@@ -356,7 +356,7 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		// its button must stay "Install" (disabled), NOT "Installing…".
 		a.modal.Selected = 1
 		a.draw()
-		for _, act := range a.modal.Store.Actions {
+		for _, act := range a.modal.pluginStore().Actions {
 			if act.ID == "install" && (act.Label != "Install" || !act.Disabled) {
 				t.Fatalf("unrelated plugin button during another plugin's update = %+v, want disabled 'Install'", act)
 			}
@@ -375,8 +375,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		close(releaseDownload)
 		waitPluginUI(t, a, func() bool {
 			return !a.pluginStoreInstalling && !a.pluginRefreshing &&
-				a.modal != nil && a.modal.Store != nil &&
-				a.modal.Store.Counts.Updates == 0
+				a.modal != nil && a.modal.pluginStore() != nil &&
+				a.modal.pluginStore().Counts.Updates == 0
 		})
 		if a.modal.Input != "Send" {
 			t.Fatalf("Store refresh lost search query: %q", a.modal.Input)
@@ -389,9 +389,9 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		if strings.Contains(dump, "Update available") || !strings.Contains(dump, "Installed 1.1.0") {
 			t.Fatalf("open Store modal did not refresh to v1.1.0:\n%s", dump)
 		}
-		for _, act := range a.modal.Store.Actions {
+		for _, act := range a.modal.pluginStore().Actions {
 			if act.ID == "update" {
-				t.Fatalf("stale Update button remained after update completed: %+v", a.modal.Store.Actions)
+				t.Fatalf("stale Update button remained after update completed: %+v", a.modal.pluginStore().Actions)
 			}
 		}
 	})
@@ -424,8 +424,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Installed != 0 || a.modal.Store.Counts.Updates != 0 || a.modal.Store.Counts.Available != 1 {
-			t.Fatalf("missing-dir plugin misclassified in Store counts: %+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Installed != 0 || a.modal.pluginStore().Counts.Updates != 0 || a.modal.pluginStore().Counts.Available != 1 {
+			t.Fatalf("missing-dir plugin misclassified in Store counts: %+v", a.modal.pluginStore().Counts)
 		}
 		a.storePluginDetails(p110)
 		if a.modal.Items[0].Label != "Install from GitHub" {
@@ -459,8 +459,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 0 {
-			t.Fatalf("corrupt-manifest plugin misclassified in Store counts: %+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Installed != 1 || a.modal.pluginStore().Counts.Updates != 0 {
+			t.Fatalf("corrupt-manifest plugin misclassified in Store counts: %+v", a.modal.pluginStore().Counts)
 		}
 		dump := fullScreenDump(a)
 		if !strings.Contains(dump, "Installed (invalid)") || strings.Contains(dump, "Installed  ↑") || strings.Contains(dump, "v · invalid") {
@@ -610,8 +610,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 0 {
-			t.Fatalf("expected Installed=1 Updates=0 for unavailable platform update, got %+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Installed != 1 || a.modal.pluginStore().Counts.Updates != 0 {
+			t.Fatalf("expected Installed=1 Updates=0 for unavailable platform update, got %+v", a.modal.pluginStore().Counts)
 		}
 		if a.modal.Items[0].Badge == "↑" || strings.Contains(a.modal.Items[0].Detail, "↑") {
 			t.Fatalf("store list must not show update badge for unavailable platform: %+v", a.modal.Items[0])
@@ -654,8 +654,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		}
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 1 {
-			t.Fatalf("expected Installed=1 Updates=1 for universal fallback update, got %+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Installed != 1 || a.modal.pluginStore().Counts.Updates != 1 {
+			t.Fatalf("expected Installed=1 Updates=1 for universal fallback update, got %+v", a.modal.pluginStore().Counts)
 		}
 		if a.modal.Items[0].Badge != "↑" || !strings.Contains(a.modal.Items[0].Detail, "Installed 1.0.0 ↑") {
 			t.Fatalf("expected update badge in store list for universal fallback, got %+v", a.modal.Items[0])
@@ -728,8 +728,8 @@ func TestPluginStoreUpdateReviewFixesEdgeCases(t *testing.T) {
 		// Store recognizes the installed v1.0.0 legacy package as updatable to v1.1.0.
 		a.showPluginStore()
 		a.draw()
-		if a.modal.Store.Counts.Installed != 1 || a.modal.Store.Counts.Updates != 1 {
-			t.Fatalf("expected Installed=1 Updates=1 for legacy WASI plugin, got %+v", a.modal.Store.Counts)
+		if a.modal.pluginStore().Counts.Installed != 1 || a.modal.pluginStore().Counts.Updates != 1 {
+			t.Fatalf("expected Installed=1 Updates=1 for legacy WASI plugin, got %+v", a.modal.pluginStore().Counts)
 		}
 		a.modal = nil
 

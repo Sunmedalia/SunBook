@@ -394,17 +394,17 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 	openInput(a, "main.go:5")
 	a.draw()
 	m := a.modal
-	if m == nil || m.Preview == nil || m.Preview.Rect.W <= 0 || m.ListW <= 0 {
+	if m == nil || m.pickerPreview() == nil || m.pickerPreview().Rect.W <= 0 || m.ListW <= 0 {
 		t.Fatalf("expected split preview on wide terminal: modal=%+v", m)
 	}
-	waitUpdates(t, a, func() bool { return m.Preview.Data != nil && !m.Preview.Loading })
+	waitUpdates(t, a, func() bool { return m.pickerPreview().Data != nil && !m.pickerPreview().Loading })
 	a.draw()
-	if m.Preview.TargetLine != 5 || len(m.Preview.Data.Spans) == 0 {
-		t.Fatalf("expected line 5 highlight and syntax spans: target=%d spans=%d", m.Preview.TargetLine, len(m.Preview.Data.Spans))
+	if m.pickerPreview().TargetLine != 5 || len(m.pickerPreview().Data.Spans) == 0 {
+		t.Fatalf("expected line 5 highlight and syntax spans: target=%d spans=%d", m.pickerPreview().TargetLine, len(m.pickerPreview().Data.Spans))
 	}
 	previewText := ""
-	for dy := 0; dy < m.Preview.Rect.H; dy++ {
-		previewText += workflowScreenRowText(a, m.Preview.Rect, dy) + "\n"
+	for dy := 0; dy < m.pickerPreview().Rect.H; dy++ {
+		previewText += workflowScreenRowText(a, m.pickerPreview().Rect, dy) + "\n"
 	}
 	if !strings.Contains(previewText, "SecondFunc") || !strings.Contains(previewText, "▸") {
 		t.Fatalf("preview pane did not render target line with marker:\n%s", previewText)
@@ -412,29 +412,33 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 
 	// Switch to binary file, then oversized file, then back to cached main.go (synchronous cache hit).
 	openInput(a, "blob.bin")
-	waitUpdates(t, a, func() bool { return m.Preview.Data != nil && m.Preview.Data.Path == binFile && !m.Preview.Loading })
-	if !strings.Contains(m.Preview.Data.Err, "Binary") {
-		t.Fatalf("expected binary preview error, got %+v", m.Preview.Data)
+	waitUpdates(t, a, func() bool {
+		return m.pickerPreview().Data != nil && m.pickerPreview().Data.Path == binFile && !m.pickerPreview().Loading
+	})
+	if !strings.Contains(m.pickerPreview().Data.Err, "Binary") {
+		t.Fatalf("expected binary preview error, got %+v", m.pickerPreview().Data)
 	}
 
 	openInput(a, "big.txt")
-	waitUpdates(t, a, func() bool { return m.Preview.Data != nil && m.Preview.Data.Path == bigFile && !m.Preview.Loading })
-	if !m.Preview.Data.Truncated {
+	waitUpdates(t, a, func() bool {
+		return m.pickerPreview().Data != nil && m.pickerPreview().Data.Path == bigFile && !m.pickerPreview().Loading
+	})
+	if !m.pickerPreview().Data.Truncated {
 		t.Fatalf("expected oversized preview to be bounded/truncated")
 	}
 
-	seqBefore := m.Preview.Seq
+	seqBefore := m.pickerPreview().Seq
 	openInput(a, "main.go")
-	if m.Preview.Loading || m.Preview.Seq != seqBefore || m.Preview.Data == nil || m.Preview.Data.Path != mainGo {
-		t.Fatalf("expected instant cached hit for main.go: loading=%v seq=%d/%d data=%+v", m.Preview.Loading, m.Preview.Seq, seqBefore, m.Preview.Data)
+	if m.pickerPreview().Loading || m.pickerPreview().Seq != seqBefore || m.pickerPreview().Data == nil || m.pickerPreview().Data.Path != mainGo {
+		t.Fatalf("expected instant cached hit for main.go: loading=%v seq=%d/%d data=%+v", m.pickerPreview().Loading, m.pickerPreview().Seq, seqBefore, m.pickerPreview().Data)
 	}
 
 	// Narrow terminal (< 100 cols) gracefully falls back to single column.
 	mt.SetSize(vt.Coord{X: 84, Y: 24})
 	a.screen.Sync()
 	a.draw()
-	if m.ListW != 0 || m.Preview.Rect.W != 0 {
-		t.Fatalf("expected single-column fallback on narrow terminal: listW=%d rect=%+v", m.ListW, m.Preview.Rect)
+	if m.ListW != 0 || m.pickerPreview().Rect.W != 0 {
+		t.Fatalf("expected single-column fallback on narrow terminal: listW=%d rect=%+v", m.ListW, m.pickerPreview().Rect)
 	}
 	mt.SetSize(vt.Coord{X: 110, Y: 32})
 	a.screen.Sync()
@@ -455,34 +459,34 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 
 	a.documentSymbols()
 	waitUpdates(t, a, func() bool { return a.modal != nil && a.modal.Title == "Go to Symbol" })
 	a.draw()
-	if a.modal.Preview == nil || a.modal.Preview.Rect.W <= 0 || a.modal.Preview.TargetLine != 2 {
-		t.Fatalf("Go to Symbol split preview not active: %+v", a.modal.Preview)
+	if a.modal.pickerPreview() == nil || a.modal.pickerPreview().Rect.W <= 0 || a.modal.pickerPreview().TargetLine != 2 {
+		t.Fatalf("Go to Symbol split preview not active: %+v", a.modal.pickerPreview())
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.draw()
-	if a.modal.Preview.TargetLine != 5 {
-		t.Fatalf("Go to Symbol preview did not track selection: line=%d", a.modal.Preview.TargetLine)
+	if a.modal.pickerPreview().TargetLine != 5 {
+		t.Fatalf("Go to Symbol preview did not track selection: line=%d", a.modal.pickerPreview().TargetLine)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
 
 	a.definition(true)
 	waitUpdates(t, a, func() bool { return a.modal != nil && a.modal.Title == "Locations" })
 	a.draw()
-	if a.modal.Preview == nil || a.modal.Preview.Rect.W <= 0 || a.modal.Preview.TargetPath != mainGo || a.modal.Preview.TargetLine != 2 {
-		t.Fatalf("Find References split preview not active: %+v", a.modal.Preview)
+	if a.modal.pickerPreview() == nil || a.modal.pickerPreview().Rect.W <= 0 || a.modal.pickerPreview().TargetPath != mainGo || a.modal.pickerPreview().TargetLine != 2 {
+		t.Fatalf("Find References split preview not active: %+v", a.modal.pickerPreview())
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	waitUpdates(t, a, func() bool {
-		return a.modal.Preview.Data != nil && a.modal.Preview.Data.Path == otherGo && !a.modal.Preview.Loading
+		return a.modal.pickerPreview().Data != nil && a.modal.pickerPreview().Data.Path == otherGo && !a.modal.pickerPreview().Loading
 	})
 	a.draw()
-	if a.modal.Preview.TargetPath != otherGo || a.modal.Preview.TargetLine != 3 {
-		t.Fatalf("Find References preview did not switch to other.go:3: %+v", a.modal.Preview)
+	if a.modal.pickerPreview().TargetPath != otherGo || a.modal.pickerPreview().TargetLine != 3 {
+		t.Fatalf("Find References preview did not switch to other.go:3: %+v", a.modal.pickerPreview())
 	}
 
 	// Ensure terminal-default mode renders preview with zero RGB colors.
@@ -490,7 +494,7 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 	a.initTheme()
 	a.draw()
 	waitUpdates(t, a, func() bool {
-		return a.modal.Preview.Data != nil && a.modal.Preview.Data.ThemeSyntax == a.themeSyntax && !a.modal.Preview.Loading
+		return a.modal.pickerPreview().Data != nil && a.modal.pickerPreview().Data.ThemeSyntax == a.themeSyntax && !a.modal.pickerPreview().Loading
 	})
 	a.draw()
 	for y := a.modalRect.Y; y < a.modalRect.Y+a.modalRect.H; y++ {
@@ -532,7 +536,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	a.typeInput("// local ") // Make dirtyDoc dirty with unsaved edits.
 
 	// 1. Regex workspace replace with capture group; preview shows summary & keeps dirty safe by default.
-	a.searchOptions = searchOptions{Regex: true, Case: true}
+	a.search.options = searchOptions{Regex: true, Case: true}
 	a.setSearchQuery(`foo_(\w+)`)
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")
@@ -581,7 +585,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	}
 
 	// 2. Literal mode must NOT expand $1 and can update dirty buffer in-memory when explicitly chosen.
-	a.searchOptions = searchOptions{Regex: false, Case: true}
+	a.search.options = searchOptions{Regex: false, Case: true}
 	a.setSearchQuery("foo_disk")
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")
@@ -601,7 +605,7 @@ func TestWorkspaceSearchAndReplaceLiteralRegexAndDirtySafety(t *testing.T) {
 	}
 
 	// 3. External disk modification after preview is detected and skipped safely.
-	a.searchOptions = searchOptions{Regex: false, Case: true}
+	a.search.options = searchOptions{Regex: false, Case: true}
 	a.setSearchQuery("bar_three")
 	a.stopWorkspaceSearch()
 	a.execute("search.workspaceReplace")

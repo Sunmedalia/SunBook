@@ -14,17 +14,17 @@ func TestSearchScrollbarTrackDragWheelAndCollapse(t *testing.T) {
 	insertSource(a, "unsaved editor content")
 	head, version := a.view().Head(), a.view().Doc.Buffer.Version
 	a.workspaceSearch()
-	a.searchQuery = "needle"
+	a.search.query = "needle"
 	for file := 0; file < 8; file++ {
 		for line := 0; line < 20; line++ {
-			a.searchResults = append(a.searchResults, searchHit{Path: filepath.Join(a.root, fmt.Sprintf("%d.txt", file)), Line: line, Text: "needle", End: 6})
+			a.search.results = append(a.search.results, searchHit{Path: filepath.Join(a.root, fmt.Sprintf("%d.txt", file)), Line: line, Text: "needle", End: 6})
 		}
 	}
-	selected := a.searchSelected
+	selected := a.search.selected
 	bar := findContentBar(t, a, "search", 0)
 	click(a, bar.X, bar.Y+bar.H-1)
-	if a.searchTop == 0 || a.focus != "search" || a.searchSelected != selected || a.view().Head() != head || a.view().Doc.Buffer.Version != version || a.modal != nil {
-		t.Fatal("track click failed or opened/changed a result", a.searchTop, a.focus)
+	if a.search.top == 0 || a.focus != "search" || a.search.selected != selected || a.view().Head() != head || a.view().Doc.Buffer.Version != version || a.modal != nil {
+		t.Fatal("track click failed or opened/changed a result", a.search.top, a.focus)
 	}
 	bar = findContentBar(t, a, "search", 0)
 	start, _ := scrollbarThumb(bar.H, bar.Total, *bar.Top)
@@ -33,7 +33,7 @@ func TestSearchScrollbarTrackDragWheelAndCollapse(t *testing.T) {
 	a.mouse(tcell.NewEventMouse(bar.X+10, bar.Y-100, tcell.Button1, 0))
 	a.draw()
 	a.mouse(tcell.NewEventMouse(bar.X+10, bar.Y-100, 0, 0))
-	if a.searchTop != 0 || a.scrollDrag != nil {
+	if a.search.top != 0 || a.scrollDrag != nil {
 		t.Fatal("drag to top failed")
 	}
 	bar = findContentBar(t, a, "search", 0)
@@ -42,21 +42,21 @@ func TestSearchScrollbarTrackDragWheelAndCollapse(t *testing.T) {
 	a.mouse(tcell.NewEventMouse(bar.X, bar.Y+1000, tcell.Button1, 0))
 	a.draw()
 	a.mouse(tcell.NewEventMouse(bar.X, bar.Y+1000, 0, 0))
-	if a.searchTop != len(a.searchRows())-bar.H {
-		t.Fatal("drag to bottom failed", a.searchTop)
+	if a.search.top != len(a.searchRows())-bar.H {
+		t.Fatal("drag to bottom failed", a.search.top)
 	}
 	a.mouse(tcell.NewEventMouse(bar.X-1, bar.Y, tcell.WheelDown, 0))
 	a.draw()
-	if a.searchTop != len(a.searchRows())-bar.H {
+	if a.search.top != len(a.searchRows())-bar.H {
 		t.Fatal("wheel overscrolled last page")
 	}
-	a.searchCollapsed = map[string]bool{}
-	for _, h := range a.searchResults {
-		a.searchCollapsed[h.Path] = true
+	a.search.collapsed = map[string]bool{}
+	for _, h := range a.search.results {
+		a.search.collapsed[h.Path] = true
 	}
 	a.draw()
-	if a.searchTop != 0 {
-		t.Fatal("collapse did not clamp scrolling", a.searchTop)
+	if a.search.top != 0 {
+		t.Fatal("collapse did not clamp scrolling", a.search.top)
 	}
 	for _, bar := range a.scrollbars {
 		if bar.Kind == "search" {
@@ -92,7 +92,7 @@ func TestToolbarFindMoreHelpStayRightAligned(t *testing.T) {
 	a.screen.Sync()
 	a.draw()
 	clickCommand(t, a, "search.find")
-	if a.modal == nil || a.modal.FindNavigate == nil || a.modal.Title != "Find in File" {
+	if modalKindOf(a.modal) != modalKindFindInFile || a.modal.Title != "Find in File" {
 		t.Fatal("right Find does not open current-file find")
 	}
 }

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -156,6 +155,7 @@ func (a *App) clearSignatureHelp() {
 
 func (a *App) cancelLSPNavigation() {
 	a.clearSignatureHelp()
+	a.cancelLSPMethodRequests()
 	if a.wsSymbolCancel != nil {
 		a.wsSymbolCancel()
 		a.wsSymbolCancel = nil
@@ -223,16 +223,41 @@ func (a *App) editorCursorScreenPos() (int, int, bool) {
 
 func (a *App) hover() {
 	head := a.view().Head()
-	a.request("textDocument/hover", "hoverProvider", nil, func(d *editor.Document, raw json.RawMessage) {
+	a.requestFanOut("textDocument/hover", "hoverProvider", nil, func(d *editor.Document, results []lspFanOutResult) {
 		if a.view() == nil || a.view().Doc != d || a.view().Head() != head {
 			return
 		}
-		h, err := lsp.ParseHover(raw)
-		if err != nil {
-			a.showError(err)
+		var sections []string
+		seen := map[string]bool{}
+		var firstErr error
+		succeeded := 0
+		for _, res := range results {
+			if res.Err != nil {
+				if firstErr == nil {
+					firstErr = res.Err
+				}
+				continue
+			}
+			h, err := lsp.ParseHover(res.Raw)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			succeeded++
+			md := strings.TrimSpace(h.Markdown)
+			if md == "" || seen[md] {
+				continue
+			}
+			seen[md] = true
+			sections = append(sections, md)
+		}
+		if succeeded == 0 && firstErr != nil {
+			a.showError(firstErr)
 			return
 		}
-		if strings.TrimSpace(h.Markdown) == "" {
+		if len(sections) == 0 {
 			a.notify("No hover information")
 			return
 		}
@@ -240,7 +265,7 @@ func (a *App) hover() {
 			Doc:      d,
 			Version:  d.Buffer.Version,
 			Head:     head,
-			Markdown: h.Markdown,
+			Markdown: strings.Join(sections, "\n\n---\n\n"),
 		}
 		a.invalidate()
 	})
@@ -453,12 +478,11 @@ func (a *App) signatureHelp() {
 		return
 	}
 	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil {
+	if len(a.docLSPBindings(d)) == 0 {
 		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
 		return
 	}
-	if !c.Supports("signatureHelpProvider") {
+	if len(a.capableLSPBindings(d, "signatureHelpProvider")) == 0 {
 		a.notify("Language server does not support textDocument/signatureHelp")
 		return
 	}
@@ -470,8 +494,8 @@ func (a *App) requestSignatureHelp(manual bool, triggerChar string) {
 		return
 	}
 	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil || !c.Supports("signatureHelpProvider") {
+	bindings := a.capableLSPBindings(d, "signatureHelpProvider")
+	if len(bindings) == 0 {
 		return
 	}
 	head := a.view().Head()
@@ -491,18 +515,45 @@ func (a *App) requestSignatureHelp(manual bool, triggerChar string) {
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.sigCancel = cancel
-	c.SignatureHelp(ctx, d.Path, lsp.At(d.Buffer, head), triggerKind, triggerChar, isRetrigger, func(help *lsp.SignatureHelp, err error) {
+	pos := lsp.At(d.Buffer, head)
+	type sigResp struct {
+		help *lsp.SignatureHelp
+		err  error
+	}
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	collector := newFanOutCollector(len(bindings), multiLSPFanOutGrace, reqCancel, func(resps []sigResp, arrived []bool, _ bool) {
 		a.post(func() {
-			if err != nil {
-				if manual {
-					a.showError(err)
-				}
+			if ctx.Err() != nil {
 				return
 			}
 			if a.view() == nil || a.view().Doc != d || d.Buffer.Version != version || a.view().Head() != head || a.modal != nil || a.focus != "editor" {
 				return
 			}
-			if help == nil || len(help.Signatures) == 0 {
+			var best *lsp.SignatureHelp
+			var firstErr error
+			succeeded := 0
+			for i, r := range resps {
+				if !arrived[i] {
+					continue
+				}
+				if r.err != nil {
+					if firstErr == nil {
+						firstErr = r.err
+					}
+					continue
+				}
+				succeeded++
+				if best == nil && r.help != nil && len(r.help.Signatures) > 0 {
+					best = r.help
+				}
+			}
+			if succeeded == 0 && firstErr != nil {
+				if manual {
+					a.showError(firstErr)
+				}
+				return
+			}
+			if best == nil {
 				a.sigFloat = nil
 				if manual {
 					a.notify("No signature help available")
@@ -514,10 +565,16 @@ func (a *App) requestSignatureHelp(manual bool, triggerChar string) {
 				Version: version,
 				Row:     row,
 				Head:    head,
-				Help:    help,
+				Help:    best,
 			}
 		})
 	})
+	for i, b := range bindings {
+		i, b := i, b
+		b.Client.SignatureHelp(reqCtx, d.Path, pos, triggerKind, triggerChar, isRetrigger, func(help *lsp.SignatureHelp, err error) {
+			collector.Record(i, sigResp{help: help, err: err}, err == nil && help != nil && len(help.Signatures) > 0)
+		})
+	}
 }
 
 func (a *App) handleSignatureAfterType(typed string) {
@@ -529,11 +586,11 @@ func (a *App) handleSignatureAfterType(typed string) {
 		return
 	}
 	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil || !c.Supports("signatureHelpProvider") {
+	bindings := a.capableLSPBindings(d, "signatureHelpProvider")
+	if len(bindings) == 0 {
 		return
 	}
-	for _, trig := range c.SignatureTriggerCharacters() {
+	for _, trig := range allSignatureTriggerChars(bindings) {
 		if typed == trig {
 			a.requestSignatureHelp(false, typed)
 			return

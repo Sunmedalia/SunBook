@@ -57,10 +57,13 @@ func (a *App) pluginDirectory() string {
 const hostMetricsCacheTTL = 800 * time.Millisecond
 
 func (a *App) clearHostMetricsCache() {
-	a.hostMetricsMu.Lock()
-	a.hostMetricsEpoch++
-	a.hostMetricsCache = nil
-	a.hostMetricsMu.Unlock()
+	if a.hostMetrics == nil {
+		return
+	}
+	a.hostMetrics.mu.Lock()
+	a.hostMetrics.epoch++
+	a.hostMetrics.cache = nil
+	a.hostMetrics.mu.Unlock()
 }
 
 func (a *App) bumpWorkspaceGeneration() {
@@ -117,11 +120,16 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 		wsGen:     wsGen,
 		diskPaths: strings.Join(diskPaths, "\x00"),
 	}
-	a.hostMetricsMu.Lock()
-	epoch := a.hostMetricsEpoch
+	hm := a.hostMetrics
+	if hm == nil {
+		hm = &hostMetricsStore{}
+		a.hostMetrics = hm
+	}
+	hm.mu.Lock()
+	epoch := hm.epoch
 	if !bypassCache {
-		if entry, ok := a.hostMetricsCache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
-			a.hostMetricsMu.Unlock()
+		if entry, ok := hm.cache[cacheKey]; ok && time.Since(entry.fetchedAt) < hostMetricsCacheTTL {
+			hm.mu.Unlock()
 			if entry.err != nil {
 				return nil, formatHostMetricsError(entry.err)
 			}
@@ -129,9 +137,9 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			return &snapCopy, ""
 		}
 	}
-	a.hostMetricsSeq++
-	reqSeq := a.hostMetricsSeq
-	a.hostMetricsMu.Unlock()
+	hm.seq++
+	reqSeq := hm.seq
+	hm.mu.Unlock()
 
 	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -151,13 +159,13 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			snap.Disks = append(snap.Disks, diskErrs...)
 		}
 	}
-	a.hostMetricsMu.Lock()
-	if a.hostMetricsEpoch == epoch && ctx.Err() == nil {
-		if a.hostMetricsCache == nil {
-			a.hostMetricsCache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
+	hm.mu.Lock()
+	if hm.epoch == epoch && ctx.Err() == nil {
+		if hm.cache == nil {
+			hm.cache = make(map[hostMetricsCacheKey]hostMetricsCacheEntry)
 		}
-		if prev, ok := a.hostMetricsCache[cacheKey]; !ok || reqSeq >= prev.seq {
-			a.hostMetricsCache[cacheKey] = hostMetricsCacheEntry{
+		if prev, ok := hm.cache[cacheKey]; !ok || reqSeq >= prev.seq {
+			hm.cache[cacheKey] = hostMetricsCacheEntry{
 				snap:      snap,
 				err:       err,
 				fetchedAt: time.Now(),
@@ -165,7 +173,7 @@ func (a *App) fetchHostMetricsForPluginWithOptions(ctx context.Context, ws works
 			}
 		}
 	}
-	a.hostMetricsMu.Unlock()
+	hm.mu.Unlock()
 	if err != nil {
 		return nil, formatHostMetricsError(err)
 	}
@@ -240,7 +248,7 @@ func (a *App) refreshPlugins() {
 				a.refreshPlugins()
 				return
 			}
-			if a.modal != nil && a.modal.Store != nil {
+			if a.modal.pluginStore() != nil {
 				a.refreshOpenPluginStore()
 			}
 			if a.pluginReviewAfterRefresh != "" {
@@ -592,6 +600,7 @@ func (a *App) runPluginLauncher() {
 		}
 	}
 	a.setModal(&modal{
+		Kind:         modalKindPluginCommands,
 		Title:        "Plugin Commands",
 		Subtitle:     sub,
 		Items:        items,
@@ -1481,7 +1490,7 @@ func (a *App) drawPlugins() {
 	if curY < r.Y+r.H {
 		x := r.X + 1
 		maxRight := r.X + r.W
-		if w := a.drawFittedButton(x, curY, maxRight, "plugins.store", "Store", "Store", "Browse GitHub plugin store (s)", a.modal != nil && a.modal.Store != nil); w > 0 {
+		if w := a.drawFittedButton(x, curY, maxRight, "plugins.store", "Store", "Store", "Browse GitHub plugin store (s)", modalKindOf(a.modal) == modalKindPluginStore); w > 0 {
 			x += w + 1
 		}
 		if w := a.drawFittedButton(x, curY, maxRight, "plugins.install", "Local", "Local", "Install a local plugin folder (i)", false); w > 0 {
@@ -1493,7 +1502,7 @@ func (a *App) drawPlugins() {
 				runLabel = a.actionLabel("plugins.run", "Cmds", false)
 			}
 			if x+text.Width(runLabel, 4)+2 <= maxRight {
-				a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", a.modal != nil && a.modal.Title == "Plugin Commands")
+				a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", modalKindOf(a.modal) == modalKindPluginCommands)
 			}
 		}
 		curY++
@@ -1706,7 +1715,7 @@ func (a *App) drawPlugins() {
 			meta += " · !"
 		}
 		a.put(r.X+3, y+1, max(0, cardW-4), fitLabel(meta, max(0, cardW-4)), style.Foreground(color))
-		a.sideHits = append(a.sideHits, sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
+		a.registerSidebarRow(sideHit{rect: rect{r.X, y, cardW, 2}, Index: idx})
 	}
 	if needScroll {
 		a.drawScrollTrack(rect{r.X, listY, r.W, listH}, a.pluginTop, visibleSlots, len(visible), a.chrome)
@@ -1782,7 +1791,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 				a.put(r.X+1, y, 1, icon, st.Foreground(iconColor))
 				a.put(r.X+3, y, max(0, r.W-4), fitLabel(c.Title, max(0, r.W-4)), st)
 			}
-			a.pluginCommandHits = append(a.pluginCommandHits, pluginCommandHit{
+			a.registerPluginCommand(pluginCommandHit{
 				rect:      rect{r.X, y, r.W, 1},
 				PluginID:  id,
 				CommandID: c.ID,
@@ -1793,7 +1802,7 @@ func (a *App) drawSelectedPluginDrawer(r rect, sel plugin.Status) {
 			moreY := r.Y + r.H - 1
 			moreLabel := fmt.Sprintf("… +%d more (Enter)", len(cmds)-shownCount)
 			a.put(r.X+1, moreY, r.W-2, fitLabel(moreLabel, r.W-2), a.chrome.Foreground(a.colors.muted))
-			a.buttons = append(a.buttons, button{rect: rect{r.X, moreY, r.W, 1}, Command: "plugins.selectedDetails", Hint: "Open all actions and commands for " + sel.Entry.Manifest.Name})
+			a.registerButton(button{rect: rect{r.X, moreY, r.W, 1}, Command: "plugins.selectedDetails", Hint: "Open all actions and commands for " + sel.Entry.Manifest.Name})
 		}
 		return
 	}

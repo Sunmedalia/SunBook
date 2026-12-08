@@ -428,7 +428,7 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 
 - **安全与信任边界**：与内置 `gopls` / `pyright` / `typescript-language-server` 一致，外部 LSP 需要读取工作区与系统工具链，不运行在插件沙箱内，且**绝不在未信任/只读工作区启动**。审核弹窗会列出每条语言服务器的完整命令、参数和扩展名。
 - **模板变量与 Remote-SSH**：`args` 中仅支持 `${workspaceRoot}` 与 `${cacheDir}` 两个安全模板变量（不经 Shell 展开），由实际执行主机（本地或 Remote-SSH 远端）自动展开并创建独立缓存目录（例如 `jdtls` 的 `-data ${cacheDir}`）。本地插件允许 `./binary` 相对路径（校验不逃逸插件目录且无符号链接）；Remote-SSH 模式下要求使用远端 `PATH` 或绝对路径。
-- **动态热启停与设置联动**：启用、禁用、重启或修改 `Plugins → Configure…` 中的配置项后，宿主会自动启动或重启受影响的 LSP 客户端，并实时作用于已打开的匹配标签页；已启用插件优先于内置语言映射，多插件冲突时按插件 ID 字典序生效并在详情页提示。
+- **动态热启停、多 LSP 并行协作与设置联动**：启用、禁用、重启或修改 `Plugins → Configure…` 中的配置项后，宿主会自动启动或重启受影响的 LSP 客户端，并实时作用于已打开的匹配标签页。同一文件支持多个声明式插件或 `servers` 并行绑定（单插件内多个 `languageServers` 也可共享扩展名）：宿主按 `priority`（降序）> 插件优先于内置 > 插件 ID 字典序排序，诊断按 server 独立分桶与 MarkSet 命名空间隔离，`hover` / `completion` / `definition` / `references` / `codeAction` 并行聚合，`formatting` / `rename` / `documentSymbol` / `inlayHint` 路由至首个支持该能力的最高优先级服务器；可通过可选字段 `"priority"`、`"exclusive": true`（截断后续低优先级服务器）和 `"disabledCapabilities": ["documentFormattingProvider"]` 精确控制协作边界。
 - **官方语言插件**：仓库 [plugins/lsp-rust](../plugins/lsp-rust)、[plugins/lsp-clangd](../plugins/lsp-clangd) 与 [plugins/lsp-java](../plugins/lsp-java) 提供开箱即用的 Rust、C/C++ 与 Java 声明式插件，可直接通过 `Plugins → Local…` 导入，也可由 `pluginpack` 打包为单一全平台通用 ZIP。
 
 ### Remote-SSH 插件协同能力（`workspace.context.v1` / `host.metrics.v1` / `network.proxy.v1`）

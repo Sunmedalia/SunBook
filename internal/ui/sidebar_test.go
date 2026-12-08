@@ -22,7 +22,7 @@ func TestActivityBarSwitchesPersistentSidebars(t *testing.T) {
 	}
 	a.setSearchQuery("needle")
 	a.stopWorkspaceSearch()
-	a.searchTop = 2
+	a.search.top = 2
 	clickCommand(t, a, "activity.git")
 	if a.sidebarView != "Git" || a.panelVisible {
 		t.Fatal("Git opened bottom panel")
@@ -32,7 +32,7 @@ func TestActivityBarSwitchesPersistentSidebars(t *testing.T) {
 		t.Fatal("Explorer state lost")
 	}
 	clickCommand(t, a, "activity.search")
-	if a.searchQuery != "needle" || a.searchTop != 2 {
+	if a.search.query != "needle" || a.search.top != 2 {
 		t.Fatal("Search state lost")
 	}
 	clickCommand(t, a, "activity.search")
@@ -44,7 +44,7 @@ func TestActivityBarSwitchesPersistentSidebars(t *testing.T) {
 		t.Fatal("activity bar must stay visible")
 	}
 	clickCommand(t, a, "activity.search")
-	if !a.sidebar || a.searchQuery != "needle" {
+	if !a.sidebar || a.search.query != "needle" {
 		t.Fatal("activity did not restore sidebar")
 	}
 }
@@ -61,11 +61,11 @@ func TestSearchSidebarRunsAndJumpsWithUnicode(t *testing.T) {
 	a.workspaceSearch()
 	a.paste("needle")
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
-	waitUpdates(t, a, func() bool { return !a.searchRunning })
-	if len(a.searchResults) != 2 || a.searchResults[0].Column != len("中 ") || a.modal != nil {
-		t.Fatal("search results", a.searchResults)
+	waitUpdates(t, a, func() bool { return !a.search.running })
+	if len(a.search.results) != 2 || a.search.results[0].Column != len("中 ") || a.modal != nil {
+		t.Fatal("search results", a.search.results)
 	}
-	a.searchSelected = 1
+	a.search.selected = 1
 	a.draw()
 	for _, hit := range a.sideHits {
 		if hit.Index == 1 {
@@ -78,14 +78,14 @@ func TestSearchSidebarRunsAndJumpsWithUnicode(t *testing.T) {
 	}
 	a.showSidebar("Explorer")
 	a.showSidebar("Search")
-	if len(a.searchResults) != 2 || a.searchQuery != "needle" {
+	if len(a.search.results) != 2 || a.search.query != "needle" {
 		t.Fatal("results disappeared after switching")
 	}
-	a.searchOptions.Regex = true
+	a.search.options.Regex = true
 	a.setSearchQuery("[")
 	a.startWorkspaceSearch()
-	waitUpdates(t, a, func() bool { return !a.searchRunning })
-	if a.searchError == "" {
+	waitUpdates(t, a, func() bool { return !a.search.running })
+	if a.search.errMsg == "" {
 		t.Fatal("invalid regex did not report error")
 	}
 	a.setSearchQuery("needle")
@@ -94,7 +94,7 @@ func TestSearchSidebarRunsAndJumpsWithUnicode(t *testing.T) {
 	for len(a.updates) > 0 {
 		(<-a.updates)()
 	}
-	if a.searchQuery != "" || len(a.searchResults) != 0 || a.searchRunning {
+	if a.search.query != "" || len(a.search.results) != 0 || a.search.running {
 		t.Fatal("stale search overwrote clear")
 	}
 }
@@ -103,7 +103,7 @@ func TestSearchSidebarKeyboardInputAndFocus(t *testing.T) {
 	a.workspaceSearch()
 	a.paste("中👩‍💻é")
 	a.key(tcell.NewEventKey(tcell.KeyBackspace, "", 0))
-	if a.searchQuery != "中👩‍💻" {
+	if a.search.query != "中👩‍💻" {
 		t.Fatal("search split grapheme")
 	}
 	a.stopWorkspaceSearch()
@@ -124,7 +124,7 @@ func TestSearchSidebarKeyboardInputAndFocus(t *testing.T) {
 		t.Fatal("Explorer shortcut")
 	}
 	a.key(tcell.NewEventKeyEx(tcell.KeyRune, "F", tcell.ModCtrl|tcell.ModShift, true, tcell.KeyF, 1))
-	if a.sidebarView != "Search" || a.searchQuery != "中👩‍💻" {
+	if a.sidebarView != "Search" || a.search.query != "中👩‍💻" {
 		t.Fatal("Search shortcut lost state")
 	}
 }

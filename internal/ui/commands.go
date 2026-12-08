@@ -206,11 +206,11 @@ func (a *App) registerCommands() {
 		{"search.run", "Search: Run Workspace Search", "", a.startWorkspaceSearch},
 		{"search.clear", "Search: Clear Workspace Search", "", a.clearWorkspaceSearch},
 		{"search.stop", "Search: Stop Workspace Search", "", a.stopWorkspaceSearch},
-		{"search.case", "Search: Toggle Match Case", "", func() { a.searchOptions.Case = !a.searchOptions.Case; a.rerunSearchOptions() }},
-		{"search.word", "Search: Toggle Whole Word", "", func() { a.searchOptions.Word = !a.searchOptions.Word; a.rerunSearchOptions() }},
-		{"search.regex", "Search: Toggle Regular Expression", "", func() { a.searchOptions.Regex = !a.searchOptions.Regex; a.rerunSearchOptions() }},
+		{"search.case", "Search: Toggle Match Case", "", func() { a.search.options.Case = !a.search.options.Case; a.rerunSearchOptions() }},
+		{"search.word", "Search: Toggle Whole Word", "", func() { a.search.options.Word = !a.search.options.Word; a.rerunSearchOptions() }},
+		{"search.regex", "Search: Toggle Regular Expression", "", func() { a.search.options.Regex = !a.search.options.Regex; a.rerunSearchOptions() }},
 		{"search.paths", "Search: Include / Exclude Files", "", a.toggleSearchPaths},
-		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.searchError) }},
+		{"search.error", "Search: Show Error", "", func() { a.showText("Search Error", a.search.errMsg) }},
 		{"language.complete", "Language: Trigger Completion", "ctrl+space", func() { a.requestCompletion(true) }},
 		{"completion.settings", "Completion: Settings…", "", a.completionSettingsMenu},
 		{"completion.toggleAuto", "Completion: Toggle Auto-Trigger", "", a.toggleAutoTriggerCompletion},
@@ -328,8 +328,7 @@ func (a *App) execute(id string) {
 	}
 	for _, cmd := range a.commands {
 		if cmd.ID == id {
-			a.completion = nil
-			a.completionDue = zeroTime
+			a.dismissCompletion()
 			if !strings.HasPrefix(id, "inlineCompletion.") {
 				a.clearInlineCompletion()
 			}
@@ -838,7 +837,10 @@ func (a *App) readClipboard() {
 	v := a.view()
 	version := v.Doc.Buffer.Version
 	focus := a.focus
-	editingOpenPath := m != nil && m.Open != nil && m.Open.EditingPath
+	editingOpenPath := false
+	if s := m.openPicker(); s != nil {
+		editingOpenPath = s.EditingPath
+	}
 	termTab := a.terminalActive
 	termSess := a.term
 	termFind := a.termFind
@@ -848,7 +850,11 @@ func (a *App) readClipboard() {
 			s, system := a.clipboard.Read()
 			a.post(func() {
 				defer a.finishClipboardJob()
-				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || (m != nil && m.Open != nil && m.Open.EditingPath != editingOpenPath) {
+				curEditingOpenPath := false
+				if s := m.openPicker(); s != nil {
+					curEditingOpenPath = s.EditingPath
+				}
+				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || curEditingOpenPath != editingOpenPath {
 					a.notify("Paste cancelled because focus or dialog changed")
 					return
 				}
@@ -1081,7 +1087,7 @@ func (a *App) moveLines(dir int) {
 }
 func (a *App) find(replace bool) {
 	d := a.view().Doc
-	initial := a.findQuery
+	initial := a.search.findQuery
 	sel := a.view().Selections[0]
 	if !sel.Empty() {
 		lo, hi := sel.Range()
@@ -1096,7 +1102,7 @@ func (a *App) find(replace bool) {
 		return
 	}
 	a.prompt("Find in File", initial, func(needle string) {
-		a.findQuery = needle
+		a.search.findQuery = needle
 		if needle == "" {
 			return
 		}
@@ -1133,7 +1139,7 @@ func (a *App) find(replace bool) {
 	})
 }
 func (a *App) findNext(needle string) bool {
-	a.findQuery = needle
+	a.search.findQuery = needle
 	found := a.selectFileMatch(needle, false, false) >= 0
 	if !found && needle != "" {
 		a.notify("No match")
@@ -1208,11 +1214,9 @@ func (a *App) renameFile() {
 				a.showError(e)
 				return
 			}
-			if c := a.opened[d]; c != nil {
-				c.CloseDocument(old)
-				delete(a.opened, d)
-			}
-			delete(a.diagnostics, a.lspURI(old))
+			a.closeDocLSPBindings(d, old)
+			a.clearDocDiagnostics(d, a.lspURI(old))
+			a.clearInlayHints(d)
 			d.Path = path
 			delete(a.highlightPending, d)
 			a.scheduleHighlight(d)
