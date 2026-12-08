@@ -305,33 +305,36 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn           *jsonrpc2.Conn
-	rw             io.ReadWriteCloser
-	cmd            *exec.Cmd
-	stderr         *TailBuffer
-	closeExtra     func()
-	ctx            context.Context
-	cancel         context.CancelFunc
-	queueMu        sync.Mutex
-	jobs           []job
-	wake           chan struct{}
-	active         chan struct{}
-	requestID      uint64
-	done           chan struct{}
-	root           string
-	settings       map[string]any
-	Capabilities   map[string]json.RawMessage
-	onDiagnostics  func(Diagnostics)
-	onMessage      func(string)
-	handlerMu      sync.RWMutex
-	onInlayRefresh func()
-	onProgress     func(ProgressEvent)
-	watchedFiles   map[string][]FileSystemWatcher
-	incremental    bool
-	synced         map[string]syncedBuffer
-	once           sync.Once
-	failure        sync.Once
-	writeTimeout   time.Duration
+	conn             *jsonrpc2.Conn
+	rw               io.ReadWriteCloser
+	cmd              *exec.Cmd
+	stderr           *TailBuffer
+	closeExtra       func()
+	ctx              context.Context
+	cancel           context.CancelFunc
+	queueMu          sync.Mutex
+	jobs             []job
+	wake             chan struct{}
+	active           chan struct{}
+	requestID        uint64
+	done             chan struct{}
+	root             string
+	settings         map[string]any
+	Capabilities     map[string]json.RawMessage
+	onDiagnostics    func(Diagnostics)
+	onMessage        func(string)
+	handlerMu        sync.RWMutex
+	onInlayRefresh   func()
+	progressMu       sync.Mutex
+	onProgress       func(ProgressEvent)
+	pendingProgress  []ProgressEvent
+	progressDraining bool
+	watchedFiles     map[string][]FileSystemWatcher
+	incremental      bool
+	synced           map[string]syncedBuffer
+	once             sync.Once
+	failure          sync.Once
+	writeTimeout     time.Duration
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server
@@ -410,7 +413,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	opts = append(opts, testConnOpts...)
-	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c), opts...)
+	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), clientRPCHandler{client: c, async: jsonrpc2.AsyncHandler(c)}, opts...)
 	go func() {
 		var err error
 		if wait != nil {
@@ -639,6 +642,11 @@ func (c *Client) closeTransport() {
 func (c *Client) fail(message string) {
 	c.failure.Do(func() {
 		c.cancel()
+		c.progressMu.Lock()
+		c.onProgress = nil
+		clear(c.pendingProgress)
+		c.pendingProgress = nil
+		c.progressMu.Unlock()
 		c.closeTransport()
 		if c.onMessage != nil {
 			go c.onMessage(message + "; use Restart Language Servers")
@@ -820,6 +828,11 @@ func (c *Client) Close() {
 			cancel()
 		}
 		c.cancel()
+		c.progressMu.Lock()
+		c.onProgress = nil
+		clear(c.pendingProgress)
+		c.pendingProgress = nil
+		c.progressMu.Unlock()
 		c.closeTransport()
 		if c.closeExtra != nil {
 			c.closeExtra()
@@ -886,12 +899,7 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 	case "$/progress":
 		if req.Params != nil {
 			if ev, ok := ParseProgressEvent(*req.Params); ok {
-				c.handlerMu.RLock()
-				fn := c.onProgress
-				c.handlerMu.RUnlock()
-				if fn != nil {
-					fn(ev)
-				}
+				c.enqueueProgress(ev)
 			}
 		}
 	case "workspace/inlayHint/refresh":
@@ -992,14 +1000,91 @@ func ParseLocations(raw json.RawMessage) ([]Location, error) {
 	return list, nil
 }
 
+const maxPendingProgressEvents = 256
+
+type clientRPCHandler struct {
+	client *Client
+	async  jsonrpc2.Handler
+}
+
+// Handle preserves wire order for non-blocking $/progress notifications (even
+// during initialization before SetProgressHandler is registered) while keeping
+// all other JSON-RPC requests/notifications asynchronous.
+func (h clientRPCHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Notif && req.Method == "$/progress" {
+		if req.Params != nil {
+			if ev, ok := ParseProgressEvent(*req.Params); ok {
+				h.client.enqueueProgress(ev)
+			}
+		}
+		return
+	}
+	h.async.Handle(ctx, conn, req)
+}
+
+func (c *Client) enqueueProgress(ev ProgressEvent) {
+	c.progressMu.Lock()
+	if c.ctx.Err() != nil {
+		c.progressMu.Unlock()
+		return
+	}
+	if len(c.pendingProgress) < maxPendingProgressEvents {
+		c.pendingProgress = append(c.pendingProgress, ev)
+	} else {
+		copy(c.pendingProgress, c.pendingProgress[1:])
+		c.pendingProgress[len(c.pendingProgress)-1] = ev
+	}
+	startDrain := c.onProgress != nil && !c.progressDraining
+	if startDrain {
+		c.progressDraining = true
+	}
+	c.progressMu.Unlock()
+	if startDrain {
+		go c.drainProgress()
+	}
+}
+
+func (c *Client) drainProgress() {
+	for {
+		c.progressMu.Lock()
+		if c.onProgress == nil || len(c.pendingProgress) == 0 || c.ctx.Err() != nil {
+			c.progressDraining = false
+			if c.ctx.Err() != nil {
+				clear(c.pendingProgress)
+				c.pendingProgress = nil
+			}
+			c.progressMu.Unlock()
+			return
+		}
+		ev := c.pendingProgress[0]
+		c.pendingProgress[0] = ProgressEvent{}
+		c.pendingProgress = c.pendingProgress[1:]
+		if len(c.pendingProgress) == 0 {
+			c.pendingProgress = nil
+		}
+		fn := c.onProgress
+		c.progressMu.Unlock()
+		fn(ev)
+	}
+}
+
 // SetProgressHandler registers a callback invoked on LSP $/progress notifications.
+// Any $/progress notifications received during initialization before a handler
+// was attached are replayed in strict FIFO arrival order.
 func (c *Client) SetProgressHandler(fn func(ProgressEvent)) {
 	if c == nil {
 		return
 	}
-	c.handlerMu.Lock()
+	c.progressMu.Lock()
 	c.onProgress = fn
-	c.handlerMu.Unlock()
+	startDrain := fn != nil && !c.progressDraining && len(c.pendingProgress) > 0
+	if startDrain {
+		c.progressDraining = true
+	}
+	c.progressMu.Unlock()
+	if startDrain {
+		go c.drainProgress()
+	}
 }
 
 // ParseProgressEvent decodes an LSP $/progress notification payload, accepting

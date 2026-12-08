@@ -154,8 +154,7 @@ func computeOverviewRuler(
 				}
 			}
 		}
-		if edFind.Current >= 0 && edFind.Current < len(matches) {
-			cur := matches[edFind.Current]
+		if cur, ok := edFind.activeMatch(); ok {
 			line, _ := b.Position(max(0, min(cur.Start, b.Len())))
 			slots[overviewBucket(line, lineCount, barH)].record(overviewFindActive, 1)
 		}

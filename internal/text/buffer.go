@@ -543,6 +543,140 @@ func (b *Buffer) ApplyWith(edits []Edit, before, after []Selection, opts ApplyOp
 	return true
 }
 
+// AmendLastTransaction applies non-overlapping edits on top of the current
+// buffer state and composes them into the active top undo transaction so a
+// single Undo/Redo reverses/replays both edits atomically. Version still
+// increments by 1 and LastEdits/LastRemoved describe only the appended edits
+// so incremental listeners (LSP, Tree-sitter, MarkSet) remain strictly in step.
+func (b *Buffer) AmendLastTransaction(edits []Edit, after []Selection) bool {
+	if len(edits) == 0 {
+		return false
+	}
+	if b.index == 0 || b.index != len(b.history) {
+		return b.Apply(edits, after, after)
+	}
+	edits = append([]Edit(nil), edits...)
+	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
+	for i, e := range edits {
+		if e.Start < 0 || e.End < e.Start || e.End > b.length || !utf8.ValidString(e.Text) || !b.boundary(e.Start) || !b.boundary(e.End) {
+			return false
+		}
+		if i > 0 && (edits[i-1].End > e.Start || edits[i-1].Start == e.Start) {
+			return false
+		}
+	}
+	curBackward := make([]Edit, len(edits))
+	delta := 0
+	for i, e := range edits {
+		edits[i].Text = strings.Clone(e.Text)
+		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: b.Slice(e.Start, e.End)}
+		delta += len(e.Text) - (e.End - e.Start)
+	}
+	prev := b.history[b.index-1]
+	mergedForward, mergedBackward := composeTransactionEdits(b, prev.Forward, prev.Backward, edits)
+
+	b.applyBatch(edits)
+	b.Version++
+	b.LastEdits = edits
+	b.LastRemoved = removedTexts(curBackward)
+	if b.marks != nil && b.marks.HasMarks() {
+		b.marks.ApplyEdits(edits)
+	}
+
+	b.history[b.index-1] = transaction{
+		Before:   prev.Before,
+		After:    append([]Selection(nil), after...),
+		Forward:  mergedForward,
+		Backward: mergedBackward,
+		coalesce: CoalesceNone,
+	}
+	b.historyGeneration++
+	b.undoGroupBroken = true
+	return true
+}
+
+// composeTransactionEdits composes S0 --(f1,b1)--> S1 --(f2)--> S2 into a
+// single non-overlapping (Forward, Backward) edit pair while b holds state S1.
+func composeTransactionEdits(b *Buffer, f1, b1, f2 []Edit) ([]Edit, []Edit) {
+	n1, n2 := len(b1), len(f2)
+	var forward, backward []Edit
+	i, j := 0, 0
+	d0, d2 := 0, 0
+	for i < n1 || j < n2 {
+		i0, j0 := i, j
+		d0Start, d2Start := d0, d2
+		var cStart1, cEnd1 int
+		if j >= n2 || (i < n1 && b1[i].Start <= f2[j].Start) {
+			cStart1, cEnd1 = b1[i].Start, b1[i].End
+			d0 += (f1[i].End - f1[i].Start) - (b1[i].End - b1[i].Start)
+			i++
+		} else {
+			cStart1, cEnd1 = f2[j].Start, f2[j].End
+			d2 += len(f2[j].Text) - (f2[j].End - f2[j].Start)
+			j++
+		}
+		for {
+			expanded := false
+			for i < n1 && b1[i].Start <= cEnd1 {
+				if b1[i].End > cEnd1 {
+					cEnd1 = b1[i].End
+				}
+				d0 += (f1[i].End - f1[i].Start) - (b1[i].End - b1[i].Start)
+				i++
+				expanded = true
+			}
+			for j < n2 && f2[j].Start <= cEnd1 {
+				if f2[j].End > cEnd1 {
+					cEnd1 = f2[j].End
+				}
+				d2 += len(f2[j].Text) - (f2[j].End - f2[j].Start)
+				j++
+				expanded = true
+			}
+			if !expanded {
+				break
+			}
+		}
+
+		var origBuf strings.Builder
+		cur := cStart1
+		for k := i0; k < i; k++ {
+			if b1[k].Start > cur {
+				origBuf.WriteString(b.Slice(cur, b1[k].Start))
+			}
+			origBuf.WriteString(b1[k].Text)
+			cur = b1[k].End
+		}
+		if cEnd1 > cur {
+			origBuf.WriteString(b.Slice(cur, cEnd1))
+		}
+
+		var finalBuf strings.Builder
+		cur = cStart1
+		for k := j0; k < j; k++ {
+			if f2[k].Start > cur {
+				finalBuf.WriteString(b.Slice(cur, f2[k].Start))
+			}
+			finalBuf.WriteString(f2[k].Text)
+			cur = f2[k].End
+		}
+		if cEnd1 > cur {
+			finalBuf.WriteString(b.Slice(cur, cEnd1))
+		}
+
+		origText := origBuf.String()
+		finalText := finalBuf.String()
+		cStart0, cEnd0 := cStart1+d0Start, cEnd1+d0
+		cStart2, cEnd2 := cStart1+d2Start, cEnd1+d2
+		if origText == finalText {
+			continue
+		}
+		forward = append(forward, Edit{Start: cStart0, End: cEnd0, Text: finalText})
+		backward = append(backward, Edit{Start: cStart2, End: cEnd2, Text: origText})
+	}
+	return forward, backward
+}
+
 func isCoalesceableTransaction(kind EditCoalesce, edits, backward []Edit) bool {
 	if len(edits) == 0 {
 		return false

@@ -832,9 +832,15 @@ func TestInitializeAdvertisesDirection3Capabilities(t *testing.T) {
 				DocumentHighlight *struct {
 					DynamicRegistration bool `json:"dynamicRegistration"`
 				} `json:"documentHighlight"`
-				Definition     struct{ LinkSupport bool `json:"linkSupport"` } `json:"definition"`
-				Implementation struct{ LinkSupport bool `json:"linkSupport"` } `json:"implementation"`
-				TypeDefinition struct{ LinkSupport bool `json:"linkSupport"` } `json:"typeDefinition"`
+				Definition struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"definition"`
+				Implementation struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"implementation"`
+				TypeDefinition struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"typeDefinition"`
 			} `json:"textDocument"`
 		} `json:"capabilities"`
 	}
@@ -856,5 +862,74 @@ func TestInitializeAdvertisesDirection3Capabilities(t *testing.T) {
 			caps.TextDocument.Definition.LinkSupport,
 			caps.TextDocument.Implementation.LinkSupport,
 			caps.TextDocument.TypeDefinition.LinkSupport)
+	}
+}
+
+func TestEarlyProgressNotificationsBufferedDuringInitialize(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sentEarly := make(chan struct{})
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		case "initialized":
+			// Immediately emit $/progress begin + report before client attaches SetProgressHandler.
+			_ = conn.Notify(ctx, "$/progress", map[string]any{
+				"token": "init-tok",
+				"value": map[string]any{"kind": "begin", "title": "Indexing workspace"},
+			})
+			_ = conn.Notify(ctx, "$/progress", map[string]any{
+				"token": "init-tok",
+				"value": map[string]any{"kind": "report", "message": "50%", "percentage": 50},
+			})
+			close(sentEarly)
+			return nil, nil
+		case "shutdown":
+			return nil, nil
+		}
+		return nil, nil
+	})
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverSide, jsonrpc2.VSCodeObjectCodec{}), handler)
+	defer srvConn.Close()
+
+	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "mock"}, clientSide, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+	defer c.Close()
+
+	<-sentEarly
+	// Give the client read loop a moment to receive both notifications while onProgress is still nil.
+	time.Sleep(30 * time.Millisecond)
+
+	gotCh := make(chan ProgressEvent, 8)
+	c.SetProgressHandler(func(ev ProgressEvent) {
+		gotCh <- ev
+	})
+
+	// Server later sends ONLY end.
+	if err := srvConn.Notify(ctx, "$/progress", map[string]any{
+		"token": "init-tok",
+		"value": map[string]any{"kind": "end"},
+	}); err != nil {
+		t.Fatalf("send end notification: %v", err)
+	}
+
+	wantKinds := []string{"begin", "report", "end"}
+	for i, want := range wantKinds {
+		select {
+		case ev := <-gotCh:
+			if ev.Kind != want || ev.Token != "init-tok" {
+				t.Fatalf("event %d = %+v, want kind=%q token=%q", i, ev, want, "init-tok")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for progress event %d (%q)", i, want)
+		}
 	}
 }

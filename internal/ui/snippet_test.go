@@ -357,3 +357,105 @@ func TestSnippetWithAdditionalTextEditsAndLifecycleGuards(t *testing.T) {
 		t.Fatalf("expected setReadOnly(true) to clear snippet sessions, remaining=%d", len(b.snippetStack))
 	}
 }
+
+func TestSnippetReviewRegressions(t *testing.T) {
+	// Review #5: Coincident empty mirror placeholders fn($1$1)$0 must duplicate input and undo atomically.
+	a, _ := testApp(t)
+	acceptTestSnippet(t, a, "dup", "fn($1$1)$0")
+	typeSnippetChars(a, "x")
+	if got := a.view().Doc.Buffer.String(); got != "fn(xx)" {
+		t.Fatalf("fn($1$1)$0 after typing 'x' = %q, want %q", got, "fn(xx)")
+	}
+	if len(a.view().Selections) != 2 {
+		t.Fatalf("expected 2 cursors after expanding coincident mirrors, got %+v", a.view().Selections)
+	}
+	typeSnippetChars(a, "y")
+	if got := a.view().Doc.Buffer.String(); got != "fn(xyxy)" {
+		t.Fatalf("fn($1$1)$0 after typing 'y' = %q, want %q", got, "fn(xyxy)")
+	}
+	// Move left to start of each mirror and insert 'z' -> both mirrors keep exact boundaries.
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	typeSnippetChars(a, "z")
+	if got := a.view().Doc.Buffer.String(); got != "fn(zxyzxy)" {
+		t.Fatalf("fn($1$1)$0 after moving left and typing 'z' = %q, want %q", got, "fn(zxyzxy)")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if a.snippetActive() || a.view().Head() != len("fn(zxyzxy)") {
+		t.Fatalf("Tab to $0 failed: active=%v head=%d", a.snippetActive(), a.view().Head())
+	}
+
+	// Single Undo reverts coincident expansion fn($1$1)$0 atomically.
+	a2, _ := testApp(t)
+	acceptTestSnippet(t, a2, "dup", "fn($1$1)$0")
+	typeSnippetChars(a2, "x")
+	if got := a2.view().Doc.Buffer.String(); got != "fn(xx)" {
+		t.Fatalf("got %q, want %q", got, "fn(xx)")
+	}
+	a2.key(tcell.NewEventKey(tcell.KeyCtrlZ, "", tcell.ModCtrl))
+	if got := a2.view().Doc.Buffer.String(); got != "fn()" {
+		t.Fatalf("single undo after fn($1$1)$0 typing 'x' = %q, want %q", got, "fn()")
+	}
+
+	// Triple coincident mirrors fn($1$1$1)$0.
+	a3, _ := testApp(t)
+	acceptTestSnippet(t, a3, "tri", "fn($1$1$1)$0")
+	typeSnippetChars(a3, "a")
+	if got := a3.view().Doc.Buffer.String(); got != "fn(aaa)" {
+		t.Fatalf("fn($1$1$1)$0 after typing 'a' = %q, want %q", got, "fn(aaa)")
+	}
+
+	// Review #6: Editing a nested placeholder syncs its outer placeholder mirrors in the same undo step.
+	b, _ := testApp(t)
+	acceptTestSnippet(t, b, "nested", "fn(${1:${2:key}}) = $1$0")
+	b.key(tcell.NewEventKey(tcell.KeyTab, "", 0)) // jump to $2 ("key")
+	typeSnippetChars(b, "value")
+	if got := b.view().Doc.Buffer.String(); got != "fn(value) = value" {
+		t.Fatalf("nested edit did not sync outer $1 mirror: got %q, want %q", got, "fn(value) = value")
+	}
+	b.key(tcell.NewEventKey(tcell.KeyBackspace2, "", 0))
+	if got := b.view().Doc.Buffer.String(); got != "fn(valu) = valu" {
+		t.Fatalf("backspace inside nested $2 did not sync outer $1 mirror: got %q, want %q", got, "fn(valu) = valu")
+	}
+
+	// Atomic undo/redo of nested placeholder + outer mirror edit.
+	b2, _ := testApp(t)
+	acceptTestSnippet(t, b2, "nested", "fn(${1:${2:key}}) = $1$0")
+	b2.key(tcell.NewEventKey(tcell.KeyTab, "", 0)) // focus $2 ("key")
+	b2.paste("value")
+	if got := b2.view().Doc.Buffer.String(); got != "fn(value) = value" {
+		t.Fatalf("paste into nested $2 = %q, want %q", got, "fn(value) = value")
+	}
+	b2.key(tcell.NewEventKey(tcell.KeyCtrlZ, "", tcell.ModCtrl))
+	if got := b2.view().Doc.Buffer.String(); got != "fn(key) = key" {
+		t.Fatalf("single undo did not revert both nested $2 and outer $1 mirror: got %q", got)
+	}
+	b2.key(tcell.NewEventKey(tcell.KeyCtrlY, "", tcell.ModCtrl))
+	if got := b2.view().Doc.Buffer.String(); got != "fn(value) = value" {
+		t.Fatalf("single redo did not replay both nested $2 and outer $1 mirror: got %q", got)
+	}
+
+	// Leading mirror before nested placeholder ($1 = fn(${1:${2:key}})$0) keeps cursor aligned.
+	b3, _ := testApp(t)
+	acceptTestSnippet(t, b3, "lead", "$1 = fn(${1:${2:key}})$0")
+	b3.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	b3.paste("value")
+	if got := b3.view().Doc.Buffer.String(); got != "value = fn(value)" {
+		t.Fatalf("leading outer mirror sync = %q, want %q", got, "value = fn(value)")
+	}
+	if !b3.snippetActive() || b3.view().Head() != len("value = fn(value") {
+		t.Fatalf("cursor shifted out of nested placeholder after leading mirror sync: active=%v head=%d", b3.snippetActive(), b3.view().Head())
+	}
+
+	// Adjacent touching mirror (${1:${2:key}}$1$0) does not swallow mirror text into active placeholder.
+	b4, _ := testApp(t)
+	acceptTestSnippet(t, b4, "adj", "${1:${2:key}}$1$0")
+	b4.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	b4.paste("value")
+	if got := b4.view().Doc.Buffer.String(); got != "valuevalue" {
+		t.Fatalf("adjacent outer mirror sync = %q, want %q", got, "valuevalue")
+	}
+	if !b4.snippetActive() || b4.view().Head() != len("value") {
+		t.Fatalf("cursor shifted after adjacent outer mirror sync: active=%v head=%d", b4.snippetActive(), b4.view().Head())
+	}
+}

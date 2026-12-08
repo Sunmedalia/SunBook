@@ -82,17 +82,23 @@ func (a *App) registerCommands() {
 			if a.requireEditorWritable() {
 				return
 			}
-			if a.view().Undo(false) {
+			a.snippetInUndoRedo = true
+			changed := a.view().Undo(false)
+			if changed {
 				a.changed(a.view().Doc)
 			}
+			a.snippetInUndoRedo = false
 		}},
 		{"edit.redo", "Edit: Redo", "ctrl+y", func() {
 			if a.requireEditorWritable() {
 				return
 			}
-			if a.view().Undo(true) {
+			a.snippetInUndoRedo = true
+			changed := a.view().Undo(true)
+			if changed {
 				a.changed(a.view().Doc)
 			}
+			a.snippetInUndoRedo = false
 		}},
 		{"edit.copy", "Edit: Copy", "ctrl+c", a.copy},
 		{"edit.cut", "Edit: Cut", "ctrl+x", a.cut},

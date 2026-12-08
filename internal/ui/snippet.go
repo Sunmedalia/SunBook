@@ -326,6 +326,54 @@ func (sess *snippetSession) applyGravities() {
 			cur = sess.Marks[cur].Parent
 		}
 	}
+	sort.SliceStable(actives, func(i, j int) bool {
+		if actives[i].start != actives[j].start {
+			return actives[i].start < actives[j].start
+		}
+		if actives[i].end != actives[j].end {
+			return actives[i].end < actives[j].end
+		}
+		return actives[i].order < actives[j].order
+	})
+
+	// Determine per-active-mark gravities, handling adjacent touching mirrors
+	// (e.g. fn($1$1)$0 after typing 'x' -> [3,4] and [4,5]) so insertions at the
+	// shared boundary expand only the mirror that owns the cursor at that boundary.
+	activeRG := make(map[int]bool, len(actives))
+	activeERG := make(map[int]bool, len(actives))
+	for _, act := range actives {
+		activeRG[act.refIdx] = false
+		activeERG[act.refIdx] = true
+	}
+	var sels []text.Selection
+	if sess.View != nil {
+		sels = sess.View.Selections
+	}
+	for k := 1; k < len(actives); k++ {
+		prev := actives[k-1]
+		cur := actives[k]
+		if prev.end != cur.start {
+			continue
+		}
+		// Leave coincident empty mirrors both (false, true) so they expand together
+		// on the first edit and syncCoincidentActiveMirrors splits them cleanly.
+		if prev.start == prev.end && cur.start == cur.end {
+			continue
+		}
+		boundary := prev.end
+		if len(sels) == len(actives) {
+			_, prevHi := sels[k-1].Range()
+			nextLo, _ := sels[k].Range()
+			if prevHi < boundary && nextLo == boundary {
+				activeERG[prev.refIdx] = false
+				activeRG[cur.refIdx] = false
+				continue
+			}
+		}
+		activeERG[prev.refIdx] = true
+		activeRG[cur.refIdx] = true
+	}
+
 	for i := range sess.Marks {
 		if isActiveOrAncestor[i] {
 			continue
@@ -346,6 +394,10 @@ func (sess *snippetSession) applyGravities() {
 		m, ok := ms.Get(ref.MarkID)
 		if !ok {
 			ref.Dead = true
+			continue
+		}
+		if rg, isAct := activeRG[i]; isAct {
+			ms.SetGravity(ref.MarkID, rg, activeERG[i])
 			continue
 		}
 		if isActiveOrAncestor[i] {
@@ -527,25 +579,64 @@ func (a *App) applySnippetChoice(sess *snippetSession) {
 	}
 	choice := choices[sess.ChoiceIndex]
 	activeIdx := sess.StopOrder[sess.ActivePos]
-	marks, _ := sess.liveMarksForIndex(activeIdx)
+	marks, refIdxs := sess.liveMarksForIndex(activeIdx)
 	if len(marks) == 0 {
 		return
 	}
-	sort.SliceStable(marks, func(i, j int) bool {
-		if marks[i].Start != marks[j].Start {
-			return marks[i].Start < marks[j].Start
+	type choiceTarget struct {
+		mark   text.Mark
+		refIdx int
+		order  int
+	}
+	targets := make([]choiceTarget, len(marks))
+	for i := range marks {
+		targets[i] = choiceTarget{mark: marks[i], refIdx: refIdxs[i], order: sess.Marks[refIdxs[i]].Order}
+	}
+	sort.SliceStable(targets, func(i, j int) bool {
+		if targets[i].mark.Start != targets[j].mark.Start {
+			return targets[i].mark.Start < targets[j].mark.Start
 		}
-		return marks[i].End < marks[j].End
+		if targets[i].mark.End != targets[j].mark.End {
+			return targets[i].mark.End < targets[j].mark.End
+		}
+		return targets[i].order < targets[j].order
 	})
-	edits := make([]text.Edit, 0, len(marks))
-	for _, m := range marks {
-		edits = append(edits, text.Edit{Start: m.Start, End: m.End, Text: choice})
+	type choiceGroup struct {
+		start   int
+		end     int
+		targets []choiceTarget
+	}
+	var groups []choiceGroup
+	for _, tg := range targets {
+		if n := len(groups); n > 0 && groups[n-1].start == tg.mark.Start && groups[n-1].end == tg.mark.End {
+			groups[n-1].targets = append(groups[n-1].targets, tg)
+			continue
+		}
+		groups = append(groups, choiceGroup{start: tg.mark.Start, end: tg.mark.End, targets: []choiceTarget{tg}})
+	}
+	edits := make([]text.Edit, 0, len(groups))
+	for _, g := range groups {
+		edits = append(edits, text.Edit{Start: g.start, End: g.end, Text: strings.Repeat(choice, len(g.targets))})
 	}
 	a.snippetApplyingChoice = true
 	ok := a.apply(edits)
 	a.snippetApplyingChoice = false
 	if !ok {
 		return
+	}
+	b := sess.Buffer
+	ms := b.Marks()
+	for _, g := range groups {
+		if len(g.targets) <= 1 {
+			continue
+		}
+		cur, ok := ms.Get(g.targets[0].mark.ID)
+		if !ok {
+			continue
+		}
+		for j, tg := range g.targets {
+			ms.SetSpan(tg.mark.ID, cur.Start+j*len(choice), cur.Start+(j+1)*len(choice))
+		}
 	}
 	// Re-select all live marks of the active stop while keeping ChoiceOpen.
 	marks, _ = sess.liveMarksForIndex(activeIdx)
@@ -555,7 +646,6 @@ func (a *App) applySnippetChoice(sess *snippetSession) {
 		}
 		return marks[i].End < marks[j].End
 	})
-	b := sess.Buffer
 	sels := make([]text.Selection, 0, len(marks))
 	for _, m := range marks {
 		lo := b.Snap(max(0, min(m.Start, b.Len())))
@@ -648,7 +738,7 @@ func (sess *snippetSession) selectionsWithinActiveMarks() bool {
 }
 
 func (a *App) onSnippetBufferChanged(d *editor.Document) {
-	if d == nil || len(a.snippetStack) == 0 {
+	if d == nil || len(a.snippetStack) == 0 || a.snippetSyncing {
 		return
 	}
 	b := d.Buffer
@@ -720,6 +810,12 @@ func (a *App) onSnippetBufferChanged(d *editor.Document) {
 				}
 			}
 		}
+		if isTop && !a.snippetInUndoRedo && !a.snippetApplyingChoice && a.view() == sess.View {
+			a.syncCoincidentActiveMirrors(sess)
+		}
+		if !a.snippetInUndoRedo && a.view() == sess.View {
+			a.syncAncestorSnippetMirrors(sess)
+		}
 		sess.syncMarkCoords()
 		if sess.ActivePos < 0 || sess.ActivePos >= len(sess.StopOrder) {
 			a.popSnippetSession(i)
@@ -736,6 +832,442 @@ func (a *App) onSnippetBufferChanged(d *editor.Document) {
 		}
 		sess.applyGravities()
 	}
+}
+
+// syncCoincidentActiveMirrors expands coincident empty mirrors of the active
+// tabstop (such as fn($1$1)$0) whose selections were collapsed into one cursor
+// by NormalizeSelections, duplicating the inserted text in order and folding
+// the extra copies into the active undo transaction.
+func (a *App) syncCoincidentActiveMirrors(sess *snippetSession) bool {
+	if sess == nil || sess.Buffer == nil || sess.View == nil || sess.ActivePos < 0 || sess.ActivePos >= len(sess.StopOrder) {
+		return false
+	}
+	b := sess.Buffer
+	ms := b.Marks()
+	activeIdx := sess.StopOrder[sess.ActivePos]
+	if activeIdx <= 0 {
+		return false
+	}
+
+	type activeRef struct {
+		refIdx int
+		mark   text.Mark
+		ref    *snippetMarkRef
+	}
+	var refs []activeRef
+	for ri := range sess.Marks {
+		ref := &sess.Marks[ri]
+		if ref.Dead || ref.Index != activeIdx {
+			continue
+		}
+		m, ok := ms.Get(ref.MarkID)
+		if !ok {
+			ref.Dead = true
+			continue
+		}
+		refs = append(refs, activeRef{refIdx: ri, mark: m, ref: ref})
+	}
+	if len(refs) < 2 {
+		return false
+	}
+	sort.SliceStable(refs, func(i, j int) bool {
+		if refs[i].ref.LastStart != refs[j].ref.LastStart {
+			return refs[i].ref.LastStart < refs[j].ref.LastStart
+		}
+		if refs[i].ref.LastEnd != refs[j].ref.LastEnd {
+			return refs[i].ref.LastEnd < refs[j].ref.LastEnd
+		}
+		return refs[i].ref.Order < refs[j].ref.Order
+	})
+
+	type coincidentGroup struct {
+		start int
+		end   int
+		piece string
+		refs  []activeRef
+	}
+	var groups []coincidentGroup
+	for i := 0; i < len(refs); {
+		j := i + 1
+		for j < len(refs) &&
+			refs[j].ref.LastStart == refs[i].ref.LastStart &&
+			refs[j].ref.LastEnd == refs[i].ref.LastEnd &&
+			refs[j].mark.Start == refs[i].mark.Start &&
+			refs[j].mark.End == refs[i].mark.End {
+			j++
+		}
+		if j-i >= 2 && refs[i].ref.LastStart == refs[i].ref.LastEnd && refs[i].mark.End > refs[i].mark.Start {
+			s, e := refs[i].mark.Start, refs[i].mark.End
+			groups = append(groups, coincidentGroup{
+				start: s,
+				end:   e,
+				piece: b.Slice(s, e),
+				refs:  refs[i:j],
+			})
+		}
+		i = j
+	}
+	if len(groups) == 0 {
+		return false
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return groups[i].start < groups[j].start
+	})
+
+	edits := make([]text.Edit, 0, len(groups))
+	for _, g := range groups {
+		edits = append(edits, text.Edit{
+			Start: g.end,
+			End:   g.end,
+			Text:  strings.Repeat(g.piece, len(g.refs)-1),
+		})
+	}
+
+	// Build expanded selections: each collapsed cursor inside a coincident group
+	// expands into one cursor per mirror occurrence at the same relative offset.
+	newSels := make([]text.Selection, 0, len(sess.View.Selections)+len(refs))
+	groupBase := make([]int, len(groups))
+	delta := 0
+	for gi, g := range groups {
+		groupBase[gi] = g.start + delta
+		delta += len(g.piece) * (len(g.refs) - 1)
+	}
+	for _, sel := range sess.View.Selections {
+		lo, hi := sel.Range()
+		expanded := false
+		for gi, g := range groups {
+			if lo >= g.start && hi <= g.end {
+				relA := sel.Anchor - g.start
+				relH := sel.Head - g.start
+				step := len(g.piece)
+				base := groupBase[gi]
+				for k := range g.refs {
+					newSels = append(newSels, text.Selection{
+						Anchor: base + k*step + relA,
+						Head:   base + k*step + relH,
+					})
+				}
+				expanded = true
+				break
+			}
+		}
+		if !expanded {
+			newSels = append(newSels, text.Selection{
+				Anchor: text.MapOffsetGravity(sel.Anchor, edits, false),
+				Head:   text.MapOffsetGravity(sel.Head, edits, false),
+			})
+		}
+	}
+	newSels = text.NormalizeSelections(newSels)
+
+	// Protect non-ancestor sibling marks that start at g.end so they shift right
+	// cleanly after the inserted copies, while ancestors expand to include them.
+	ancestorOrGroup := make(map[int]bool, len(refs))
+	for _, g := range groups {
+		for _, ar := range g.refs {
+			cur := ar.refIdx
+			for steps := 0; cur >= 0 && cur < len(sess.Marks) && steps <= len(sess.Marks); steps++ {
+				ancestorOrGroup[cur] = true
+				cur = sess.Marks[cur].Parent
+			}
+		}
+	}
+	for ri := range sess.Marks {
+		ref := &sess.Marks[ri]
+		if ref.Dead || ancestorOrGroup[ri] {
+			continue
+		}
+		m, ok := ms.Get(ref.MarkID)
+		if !ok {
+			ref.Dead = true
+			continue
+		}
+		for _, g := range groups {
+			if m.Start == g.end {
+				ms.SetGravity(ref.MarkID, true, true)
+				break
+			}
+		}
+	}
+
+	if !b.AmendLastTransaction(edits, newSels) {
+		return false
+	}
+	// Assign exact non-overlapping spans to each expanded coincident mirror mark.
+	for gi, g := range groups {
+		base := groupBase[gi]
+		step := len(g.piece)
+		for k, ar := range g.refs {
+			ms.SetSpan(ar.mark.ID, base+k*step, base+(k+1)*step)
+		}
+	}
+	sess.View.Selections = newSels
+	sess.View.Clamp()
+
+	a.snippetSyncing = true
+	a.syncDocumentChange(sess.Doc, true)
+	a.snippetSyncing = false
+	return true
+}
+
+// syncAncestorSnippetMirrors propagates edits made inside a nested tabstop
+// (e.g. $2 inside ${1:${2:key}}) to all outer mirrors of its ancestor
+// tabstops ($1) and folds them into the same undo transaction.
+func (a *App) syncAncestorSnippetMirrors(sess *snippetSession) bool {
+	if sess == nil || sess.Buffer == nil || sess.View == nil || sess.ActivePos < 0 || sess.ActivePos >= len(sess.StopOrder) {
+		return false
+	}
+	b := sess.Buffer
+	ms := b.Marks()
+	activeIdx := sess.StopOrder[sess.ActivePos]
+	if activeIdx <= 0 {
+		return false
+	}
+
+	activeRefSet := make(map[int]bool)
+	ancestorRefSet := make(map[int]bool)
+	ancestorByIndex := make(map[int]int)
+	var ancestorIndexOrder []int
+	for ri := range sess.Marks {
+		ref := &sess.Marks[ri]
+		if ref.Dead || ref.Index != activeIdx {
+			continue
+		}
+		activeRefSet[ri] = true
+		cur := ref.Parent
+		for steps := 0; cur >= 0 && cur < len(sess.Marks) && steps <= len(sess.Marks); steps++ {
+			if !sess.Marks[cur].Dead {
+				ancestorRefSet[cur] = true
+				ancStop := sess.Marks[cur].Index
+				if ancStop > 0 {
+					if _, exists := ancestorByIndex[ancStop]; !exists {
+						ancestorByIndex[ancStop] = cur
+						ancestorIndexOrder = append(ancestorIndexOrder, ancStop)
+					}
+				}
+			}
+			cur = sess.Marks[cur].Parent
+		}
+	}
+	if len(ancestorByIndex) == 0 {
+		return false
+	}
+
+	// Collect protected spans (active marks and ancestor placeholders) so mirrors
+	// never overlap them.
+	type spanRange struct{ start, end int }
+	var protected []spanRange
+	for ri := range activeRefSet {
+		if m, ok := ms.Get(sess.Marks[ri].MarkID); ok {
+			protected = append(protected, spanRange{m.Start, m.End})
+		}
+	}
+	for ri := range ancestorRefSet {
+		if m, ok := ms.Get(sess.Marks[ri].MarkID); ok {
+			protected = append(protected, spanRange{m.Start, m.End})
+		}
+	}
+	overlapsProtected := func(s, e int) bool {
+		for _, pr := range protected {
+			if s == e && pr.start == pr.end {
+				if s == pr.start {
+					return true
+				}
+			} else if s < pr.end && e > pr.start {
+				return true
+			}
+		}
+		return false
+	}
+
+	type mirrorUpdate struct {
+		refIdx int
+		markID uint64
+		order  int
+		start  int
+		end    int
+		text   string
+	}
+	var updates []mirrorUpdate
+	for _, ancStop := range ancestorIndexOrder {
+		ancRefIdx := ancestorByIndex[ancStop]
+		ancMark, ok := ms.Get(sess.Marks[ancRefIdx].MarkID)
+		if !ok {
+			continue
+		}
+		wantText := b.Slice(ancMark.Start, ancMark.End)
+		for ri := range sess.Marks {
+			ref := &sess.Marks[ri]
+			if ref.Dead || ref.Index != ancStop || ancestorRefSet[ri] || activeRefSet[ri] {
+				continue
+			}
+			// Skip any mark nested inside an active or ancestor placeholder.
+			nestedInProtected := false
+			for ari := range ancestorRefSet {
+				if sess.isAncestor(ari, ri) {
+					nestedInProtected = true
+					break
+				}
+			}
+			if nestedInProtected {
+				continue
+			}
+			m, ok := ms.Get(ref.MarkID)
+			if !ok {
+				ref.Dead = true
+				continue
+			}
+			if overlapsProtected(m.Start, m.End) {
+				continue
+			}
+			if b.Slice(m.Start, m.End) == wantText {
+				continue
+			}
+			updates = append(updates, mirrorUpdate{
+				refIdx: ri,
+				markID: ref.MarkID,
+				order:  ref.Order,
+				start:  m.Start,
+				end:    m.End,
+				text:   wantText,
+			})
+		}
+	}
+	if len(updates) == 0 {
+		return false
+	}
+
+	// Sort wider outer mirrors before any nested mirror, and preserve snippet order
+	// for coincident mirrors at the same span.
+	sort.SliceStable(updates, func(i, j int) bool {
+		if updates[i].start != updates[j].start {
+			return updates[i].start < updates[j].start
+		}
+		if updates[i].end != updates[j].end {
+			return updates[i].end > updates[j].end
+		}
+		return updates[i].order < updates[j].order
+	})
+
+	type mirrorGroup struct {
+		start    int
+		end      int
+		combined string
+		items    []mirrorUpdate
+	}
+	var groups []mirrorGroup
+	for _, u := range updates {
+		if n := len(groups); n > 0 {
+			prev := &groups[n-1]
+			if u.start == prev.start && u.end == prev.end && u.start == u.end {
+				prev.items = append(prev.items, u)
+				prev.combined += u.text
+				continue
+			}
+			if u.start < prev.end || (u.start == prev.start && u.end <= prev.end) {
+				// Contained within or overlapping a wider outer mirror update.
+				continue
+			}
+		}
+		groups = append(groups, mirrorGroup{
+			start:    u.start,
+			end:      u.end,
+			combined: u.text,
+			items:    []mirrorUpdate{u},
+		})
+	}
+	if len(groups) == 0 {
+		return false
+	}
+
+	edits := make([]text.Edit, len(groups))
+	targetMarks := make(map[uint64]bool, len(updates))
+	for gi, g := range groups {
+		edits[gi] = text.Edit{Start: g.start, End: g.end, Text: g.combined}
+		for _, it := range g.items {
+			targetMarks[it.markID] = true
+		}
+	}
+
+	// Set safe gravities around mirror edits so adjacent marks (including the
+	// active placeholder if it touches a mirror) never absorb the mirror text.
+	for ri := range sess.Marks {
+		ref := &sess.Marks[ri]
+		if ref.Dead {
+			continue
+		}
+		if targetMarks[ref.MarkID] {
+			ms.SetGravity(ref.MarkID, false, true)
+			continue
+		}
+		m, ok := ms.Get(ref.MarkID)
+		if !ok {
+			ref.Dead = true
+			continue
+		}
+		rg, erg := false, true
+		for _, g := range groups {
+			minOrder := g.items[0].order
+			maxOrder := g.items[len(g.items)-1].order
+			if m.Start == m.End {
+				if m.Start == g.start && g.start == g.end {
+					if ref.Order > maxOrder {
+						rg, erg = true, true
+					} else if ref.Order < minOrder {
+						rg, erg = false, false
+					}
+				} else if m.Start == g.start {
+					rg, erg = false, false
+				} else if m.Start == g.end {
+					rg, erg = true, true
+				}
+			} else {
+				if m.End == g.start {
+					erg = false
+				}
+				if m.Start == g.end {
+					rg = true
+				}
+			}
+		}
+		ms.SetGravity(ref.MarkID, rg, erg)
+	}
+	if sess.SpanMarkID != 0 {
+		ms.SetGravity(sess.SpanMarkID, false, true)
+	}
+
+	newAfter := make([]text.Selection, len(sess.View.Selections))
+	for i, sel := range sess.View.Selections {
+		newAfter[i] = text.Selection{
+			Anchor: text.MapOffsetGravity(sel.Anchor, edits, false),
+			Head:   text.MapOffsetGravity(sel.Head, edits, false),
+		}
+	}
+
+	if !b.AmendLastTransaction(edits, newAfter) {
+		return false
+	}
+
+	// Assign exact spans for any coalesced coincident mirror group.
+	delta := 0
+	for _, g := range groups {
+		if len(g.items) > 1 {
+			pos := g.start + delta
+			for _, it := range g.items {
+				ms.SetSpan(it.markID, pos, pos+len(it.text))
+				pos += len(it.text)
+			}
+		}
+		delta += len(g.combined) - (g.end - g.start)
+	}
+
+	sess.View.Selections = newAfter
+	sess.View.Clamp()
+
+	a.snippetSyncing = true
+	a.syncDocumentChange(sess.Doc, true)
+	a.snippetSyncing = false
+	return true
 }
 
 func (a *App) pruneInvalidSnippets() {
@@ -762,6 +1294,9 @@ func (a *App) onSnippetCursorMoved() {
 	}
 	before := len(a.snippetStack)
 	a.pruneInvalidSnippets()
+	if top := a.activeSnippet(); top != nil {
+		top.applyGravities()
+	}
 	if len(a.snippetStack) != before {
 		a.invalidate()
 	}

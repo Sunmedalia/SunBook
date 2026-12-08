@@ -395,3 +395,124 @@ func editorNewDocWithContent(s string) *editor.Document {
 	d.Buffer = text.New(s)
 	return d
 }
+
+func TestEditorFindReviewRegressions(t *testing.T) {
+	// Review #1: Find in Selection must preserve full-document regex anchors (\A).
+	a, _ := testApp(t)
+	insertSource(a, "before\nfoo\nafter")
+	// Select the last two lines ("foo\nafter").
+	a.view().Selections = []text.Selection{{Anchor: len("before\n"), Head: len("before\nfoo\nafter")}}
+	a.find(true) // auto-enables Find in Selection for multi-line selection
+	if !a.editorFind.InSelection {
+		t.Fatal("expected Find in Selection enabled for multi-line selection")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a.paste(`\Afoo`)
+	if len(a.editorFind.Matches) != 0 {
+		t.Fatalf(`expected 0 matches for \Afoo in second-line selection, got %+v`, a.editorFind.Matches)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a.paste("BAR")
+	a.key(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModAlt)) // Replace All
+	if got := a.view().Doc.Buffer.String(); got != "before\nfoo\nafter" {
+		t.Fatalf(`Replace All with \Afoo in selection mutated second line: got %q`, got)
+	}
+
+	// Review #2: Single replace and preview must use original full-document match capture groups.
+	a.closeEditorFind()
+	a.findQuery = ""
+	a.findReplace = ""
+	insertSource(a, "foo\nfoo")
+	a.view().Set(0, false)
+	a.find(true)
+	a.paste(`(\Afoo)|(foo)`)
+	if len(a.editorFind.Matches) != 2 {
+		t.Fatalf("expected 2 matches for (\\Afoo)|(foo), got %d", len(a.editorFind.Matches))
+	}
+	// Step to line 2 match (matched branch 2, so $1 is empty).
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if a.editorFind.Current != 1 {
+		t.Fatalf("expected Current=1 on second line, got %d", a.editorFind.Current)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	a.paste("<$1>")
+	prev, ok := a.editorFindActivePreview(a.editorFind)
+	if !ok || prev != "<>" {
+		t.Fatalf("line-2 replace preview = %q (ok=%v), want %q", prev, ok, "<>")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0)) // single replace on line 2
+	if got := a.view().Doc.Buffer.String(); got != "foo\n<>" {
+		t.Fatalf("single replace on line 2 = %q, want %q", got, "foo\n<>")
+	}
+
+	// Review #3: Navigation (floating bar AND closed-bar F3) must cover matches beyond 10,000 highlight cap.
+	a.closeEditorFind()
+	a.findQuery = ""
+	a.findReplace = ""
+	a.findRegex = false
+	const totalLines = 10001
+	insertSource(a, strings.Repeat("x\n", totalLines))
+	lastLineStart := (totalLines - 1) * 2
+	a.view().Set(lastLineStart, false)
+	a.find(false)
+	a.paste("x")
+	if !a.editorFind.Truncated {
+		t.Fatal("expected match list truncated beyond 10,000 matches")
+	}
+	lo, hi := a.view().Selections[0].Range()
+	if lo != lastLineStart || hi != lastLineStart+1 {
+		t.Fatalf("open find at line 10001 jumped to [%d,%d], want [%d,%d]", lo, hi, lastLineStart, lastLineStart+1)
+	}
+	// Shift+Enter steps back to line 10000 (index 9999); Enter steps forward back to line 10001; Enter wraps to line 1.
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModShift))
+	lo, hi = a.view().Selections[0].Range()
+	if lo != lastLineStart-2 || hi != lastLineStart-1 || a.editorFind.Current != 9999 {
+		t.Fatalf("Shift+Enter from line 10001 got [%d,%d] cur=%d", lo, hi, a.editorFind.Current)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	lo, hi = a.view().Selections[0].Range()
+	if lo != lastLineStart || hi != lastLineStart+1 {
+		t.Fatalf("Enter from line 10000 got [%d,%d], want [%d,%d]", lo, hi, lastLineStart, lastLineStart+1)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	lo, hi = a.view().Selections[0].Range()
+	if lo != 0 || hi != 1 || a.editorFind.Current != 0 {
+		t.Fatalf("Enter from line 10001 should wrap to line 1, got [%d,%d] cur=%d", lo, hi, a.editorFind.Current)
+	}
+	// Close find bar, place cursor at line 10001 start, press F3 -> must select line 10001, not wrap to line 1.
+	a.closeEditorFind()
+	a.view().Set(lastLineStart, false)
+	a.repeatFind(false)
+	lo, hi = a.view().Selections[0].Range()
+	if lo != lastLineStart || hi != lastLineStart+1 {
+		t.Fatalf("closed-bar F3 at line 10001 jumped to [%d,%d], want [%d,%d]", lo, hi, lastLineStart, lastLineStart+1)
+	}
+
+	// Review #4: Async search completion must not hijack cursor/scroll if user clicked into editor first.
+	a.closeEditorFind()
+	a.findQuery = ""
+	big := strings.Repeat("ordinary filler line\n", 15000) + "FAR_ASYNC_TARGET\n"
+	insertSource(a, big)
+	a.view().Set(0, false)
+	a.view().Top = 0
+	a.find(false)
+	a.paste("FAR_ASYNC_TARGET")
+	if !a.editorFind.Searching {
+		t.Fatal("expected async search active for >256 KiB document")
+	}
+	// Simulate user clicking into the editor before the async search callback runs on the UI thread.
+	userPos := 25
+	a.editorFind.FocusedField = findFieldNone
+	a.view().Set(userPos, false)
+	a.view().Top = 0
+	waitUIUntil(t, a, 3*time.Second, func() bool {
+		return a.editorFind != nil && !a.editorFind.Searching && len(a.editorFind.Matches) == 1
+	})
+	lo, hi = a.view().Selections[0].Range()
+	if lo != userPos || hi != userPos {
+		t.Fatalf("async search completion overwrote user cursor: got [%d,%d], want [%d,%d]", lo, hi, userPos, userPos)
+	}
+	if a.view().Top != 0 {
+		t.Fatalf("async search completion scrolled viewport unexpectedly: top=%d", a.view().Top)
+	}
+}

@@ -329,3 +329,67 @@ func TestLSPUXMultiLocationPickerNoFallbackAndStaleProgressReap(t *testing.T) {
 		t.Fatalf("expected stale progress tokens reaped: label=%q wake=%v", a.lspProgressLabel(), a.nextLSPProgressWake(time.Now()))
 	}
 }
+
+func TestLSPStartupEarlyProgressNotDropped(t *testing.T) {
+	// Review #7: $/progress begin emitted right after initialized must not be lost
+	// before UI registers SetProgressHandler, even when server later sends only end.
+	a, _ := testApp(t)
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+	})
+	earlySent := make(chan struct{})
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		case "initialized":
+			_ = conn.Notify(ctx, "$/progress", map[string]any{
+				"token": "startup-index",
+				"value": map[string]any{"kind": "begin", "title": "Indexing workspace"},
+			})
+			close(earlySent)
+			return nil, nil
+		case "shutdown":
+			return nil, nil
+		}
+		return nil, nil
+	})
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverSide, jsonrpc2.VSCodeObjectCodec{}), handler)
+	t.Cleanup(func() { _ = srvConn.Close() })
+
+	client, err := lsp.StartStream(ctx, a.root, config.Server{Command: "mock-lsp"}, clientSide, nil, nil, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	<-earlySent
+	time.Sleep(30 * time.Millisecond)
+
+	a.ensureLSPStateMaps()
+	a.clients["go"] = client
+	client.SetProgressHandler(func(ev lsp.ProgressEvent) {
+		a.postQuiet(func() {
+			a.handleLSPProgress("go", ev)
+		})
+	})
+
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		return strings.Contains(a.lspProgressLabel(), "Indexing workspace")
+	})
+
+	// Server later sends ONLY end -> progress must clear cleanly.
+	if err := srvConn.Notify(ctx, "$/progress", map[string]any{
+		"token": "startup-index",
+		"value": map[string]any{"kind": "end"},
+	}); err != nil {
+		t.Fatalf("notify end failed: %v", err)
+	}
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		return a.lspProgressLabel() == ""
+	})
+}

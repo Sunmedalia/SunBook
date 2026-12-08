@@ -113,14 +113,14 @@ type highlights struct {
 	Ranges  []syntax.ByteRange
 }
 type docSyntaxState struct {
-	doc               *syntax.Document
-	docVersion        int
-	docBuffer         *text.Buffer
-	path              string
-	buffer            *text.Buffer
-	pendingEdits      []gotreesitter.InputEdit
-	needsFull         bool
-	rangePending      bool
+	doc                     *syntax.Document
+	docVersion              int
+	docBuffer               *text.Buffer
+	path                    string
+	buffer                  *text.Buffer
+	pendingEdits            []gotreesitter.InputEdit
+	needsFull               bool
+	rangePending            bool
 	folds                   []syntax.FoldRange
 	symbols                 []syntax.CompletionSymbol
 	lastSymbols             []syntax.SymbolCrumb
@@ -129,13 +129,13 @@ type docSyntaxState struct {
 	stickySpanCacheThemeSeq int
 	stickySpanCache         map[int][]tokenSpan
 	closed                  bool
-	parseCount        int
-	queryCount        int
-	lastQueryVersion  int
-	lastQueryBuffer   *text.Buffer
-	lastQueryPath     string
-	lastQueryThemeSeq int
-	lastQueryRanges   []syntax.ByteRange
+	parseCount              int
+	queryCount              int
+	lastQueryVersion        int
+	lastQueryBuffer         *text.Buffer
+	lastQueryPath           string
+	lastQueryThemeSeq       int
+	lastQueryRanges         []syntax.ByteRange
 }
 type hostMetricsCacheKey struct {
 	ws        workspace.Backend
@@ -319,6 +319,8 @@ type App struct {
 	snippetStack                                          []*snippetSession
 	nextSnippetID                                         uint64
 	snippetApplyingChoice                                 bool
+	snippetSyncing                                        bool
+	snippetInUndoRedo                                     bool
 	inlineCompletion                                      *inlineCompletionState
 	inlineCompletionDue                                   time.Time
 	inlineCompletionPollDue                               time.Time

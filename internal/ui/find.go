@@ -34,8 +34,9 @@ const (
 )
 
 type editorFindMatch struct {
-	Start int
-	End   int
+	Start      int
+	End        int
+	Submatches []int
 }
 
 type editorFindState struct {
@@ -62,15 +63,18 @@ type editorFindState struct {
 	TypingAnchor    int
 	HasTypingAnchor bool
 
-	Matches   []editorFindMatch
-	Truncated bool
-	Current   int
-	RegexErr  string
-	Compiled  *regexp.Regexp
+	Matches     []editorFindMatch
+	Truncated   bool
+	Current     int
+	ActiveMatch editorFindMatch
+	HasActive   bool
+	RegexErr    string
+	Compiled    *regexp.Regexp
 
-	// Cached live replacement expansion for Matches[Current].
+	// Cached live replacement expansion for the active match.
 	PreviewVersion int
-	PreviewCurrent int
+	PreviewStart   int
+	PreviewEnd     int
 	PreviewQuery   string
 	PreviewReplace string
 	PreviewRegex   bool
@@ -182,6 +186,72 @@ func computeEditorFindMatches(source, query string, caseSensitive, wholeWord, re
 	return computeEditorFindMatchesWithLimit(source, query, caseSensitive, wholeWord, regex, scopes, maxEditorFindMatches)
 }
 
+func (f *editorFindState) setActiveMatch(idx int, m editorFindMatch) {
+	if f == nil {
+		return
+	}
+	f.Current = idx
+	f.ActiveMatch = m
+	f.HasActive = true
+	f.PreviewValid = false
+}
+
+func (f *editorFindState) clearActiveMatch() {
+	if f == nil {
+		return
+	}
+	f.Current = -1
+	f.ActiveMatch = editorFindMatch{}
+	f.HasActive = false
+	f.PreviewValid = false
+}
+
+func (f *editorFindState) activeMatch() (editorFindMatch, bool) {
+	if f == nil {
+		return editorFindMatch{}, false
+	}
+	if f.Current >= 0 && f.Current < len(f.Matches) {
+		return f.Matches[f.Current], true
+	}
+	if f.HasActive {
+		return f.ActiveMatch, true
+	}
+	return editorFindMatch{}, false
+}
+
+func (f *editorFindState) hasActiveMatch() bool {
+	_, ok := f.activeMatch()
+	return ok
+}
+
+func indexInCachedMatches(matches []editorFindMatch, target editorFindMatch) int {
+	if len(matches) == 0 {
+		return -1
+	}
+	idx := sort.Search(len(matches), func(i int) bool {
+		return matches[i].Start >= target.Start
+	})
+	for idx < len(matches) && matches[idx].Start == target.Start {
+		if matches[idx].End == target.End {
+			return idx
+		}
+		idx++
+	}
+	return -1
+}
+
+func selectionsEqual(a, b []text.Selection) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, wholeWord, regex bool, scopes []editorFindMatch, maxMatches int) ([]editorFindMatch, bool, *regexp.Regexp, string) {
 	if query == "" {
 		return nil, false, nil, ""
@@ -234,7 +304,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 
 	var matches []editorFindMatch
 	truncated := false
-	emit := func(start, end int) bool {
+	emit := func(start, end int, sub []int) bool {
 		if wholeWord && (end <= start || !search.WholeWord(source, start, end)) {
 			return true
 		}
@@ -245,48 +315,140 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 			truncated = true
 			return false
 		}
-		matches = append(matches, editorFindMatch{Start: start, End: end})
+		matches = append(matches, editorFindMatch{Start: start, End: end, Submatches: sub})
 		return true
 	}
 
-	if len(scopes) > 0 {
-		// Scan only the lines enclosing each scope so ^, $, and \b stay accurate
-		// while keeping work proportional to the selected region.
-		for _, sc := range scopes {
-			lo := max(0, min(sc.Start, len(source)))
-			hi := max(lo, min(sc.End, len(source)))
-			lineStart := strings.LastIndexByte(source[:lo], '\n') + 1
-			lineEnd := hi
-			if nl := strings.IndexByte(source[hi:], '\n'); nl >= 0 {
-				lineEnd = hi + nl
-			} else {
-				lineEnd = len(source)
-			}
-			sub := source[lineStart:lineEnd]
-			raw := compiled.FindAllStringIndex(sub, -1)
-			for _, m := range raw {
-				if !emit(lineStart+m[0], lineStart+m[1]) {
-					return matches, truncated, compiled, ""
-				}
+	// Always match against the full document context so document-level anchors
+	// (\A, \z) and alternation capture groups remain exact even with Find in Selection.
+	limit := -1
+	if maxMatches > 0 && !wholeWord && len(scopes) == 0 {
+		limit = maxMatches + 1
+	}
+	if regex {
+		raw := compiled.FindAllStringSubmatchIndex(source, limit)
+		for _, m := range raw {
+			if !emit(m[0], m[1], m) {
+				break
 			}
 		}
 		return matches, truncated, compiled, ""
 	}
-
-	limit := -1
-	if maxMatches > 0 && !wholeWord {
-		limit = maxMatches + 1
-	}
 	raw := compiled.FindAllStringIndex(source, limit)
 	for _, m := range raw {
-		if !emit(m[0], m[1]) {
+		if !emit(m[0], m[1], nil) {
 			break
 		}
 	}
 	return matches, truncated, compiled, ""
 }
 
-func expandMatchReplacement(source string, b *text.Buffer, m editorFindMatch, compiled *regexp.Regexp, replacement string, isRegex bool) string {
+// findMatchInSource locates the next or previous match relative to pos across
+// the full document (without the highlight cache cap), wrapping around at EOF/BOF.
+func findMatchInSource(source, query string, caseSensitive, wholeWord, regex bool, compiled *regexp.Regexp, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, int, bool) {
+	if query == "" {
+		return editorFindMatch{}, -1, false
+	}
+	var (
+		count     int
+		firstM    editorFindMatch
+		firstIdx  = -1
+		chosenM   editorFindMatch
+		chosenIdx = -1
+		lastM     editorFindMatch
+		lastIdx   = -1
+	)
+	consider := func(m editorFindMatch) bool {
+		if wholeWord && (m.End <= m.Start || !search.WholeWord(source, m.Start, m.End)) {
+			return true
+		}
+		if !matchInsideScopes(m.Start, m.End, scopes) {
+			return true
+		}
+		idx := count
+		count++
+		if firstIdx < 0 {
+			firstM, firstIdx = m, idx
+		}
+		lastM, lastIdx = m, idx
+		if previous {
+			if m.Start < pos {
+				chosenM, chosenIdx = m, idx
+				return true
+			}
+			return chosenIdx < 0
+		}
+		if (strictAfter && m.Start > pos) || (!strictAfter && m.Start >= pos) {
+			chosenM, chosenIdx = m, idx
+			return false
+		}
+		return true
+	}
+
+	if !regex && caseSensitive {
+		for p := 0; p <= len(source)-len(query); {
+			i := strings.Index(source[p:], query)
+			if i < 0 {
+				break
+			}
+			start := p + i
+			end := start + len(query)
+			if !consider(editorFindMatch{Start: start, End: end}) {
+				break
+			}
+			p = start + max(1, len(query))
+		}
+	} else if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
+		lowerNeedle := strings.ToLower(query)
+		hay := []byte(source)
+		for p := indexFoldASCII(hay, 0, lowerNeedle); p >= 0 && p <= len(hay)-len(lowerNeedle); {
+			start := p
+			end := start + len(lowerNeedle)
+			if !consider(editorFindMatch{Start: start, End: end}) {
+				break
+			}
+			p = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+		}
+	} else {
+		re := compiled
+		if re == nil {
+			var err error
+			re, err = compileEditorFindPattern(query, caseSensitive, regex)
+			if err != nil {
+				return editorFindMatch{}, -1, false
+			}
+		}
+		if regex {
+			for _, m := range re.FindAllStringSubmatchIndex(source, -1) {
+				if !consider(editorFindMatch{Start: m[0], End: m[1], Submatches: m}) {
+					break
+				}
+			}
+		} else {
+			for _, m := range re.FindAllStringIndex(source, -1) {
+				if !consider(editorFindMatch{Start: m[0], End: m[1]}) {
+					break
+				}
+			}
+		}
+	}
+
+	if chosenIdx >= 0 {
+		return chosenM, chosenIdx, true
+	}
+	if previous {
+		if lastIdx >= 0 {
+			return lastM, lastIdx, true
+		}
+		return editorFindMatch{}, -1, false
+	}
+	if firstIdx >= 0 {
+		return firstM, firstIdx, true
+	}
+	return editorFindMatch{}, -1, false
+}
+
+func expandMatchReplacement(source string, m editorFindMatch, compiled *regexp.Regexp, replacement string, isRegex bool) string {
 	if !isRegex || compiled == nil {
 		return replacement
 	}
@@ -294,29 +456,10 @@ func expandMatchReplacement(source string, b *text.Buffer, m editorFindMatch, co
 	if m.Start < 0 || m.End < m.Start || m.End > len(source) {
 		return tpl
 	}
-	// Run submatch extraction over the full logical lines covering [m.Start, m.End]
-	// so ^, $, and \b behave identically to the full-buffer search.
-	ctxStart, ctxEnd := 0, len(source)
-	if b != nil {
-		r0, _ := b.Position(m.Start)
-		r1, _ := b.Position(m.End)
-		ctxStart = b.LineStart(r0)
-		ctxEnd = b.LineEnd(r1)
-	} else {
-		ctxStart = strings.LastIndexByte(source[:m.Start], '\n') + 1
-		if nl := strings.IndexByte(source[m.End:], '\n'); nl >= 0 {
-			ctxEnd = m.End + nl
-		}
+	if len(m.Submatches) >= 2 && m.Submatches[0] == m.Start && m.Submatches[1] == m.End {
+		return string(compiled.ExpandString(nil, tpl, source, m.Submatches))
 	}
-	sub := source[ctxStart:ctxEnd]
-	targetStart := m.Start - ctxStart
-	targetEnd := m.End - ctxStart
-	for _, idx := range compiled.FindAllStringSubmatchIndex(sub, -1) {
-		if idx[0] == targetStart && idx[1] == targetEnd {
-			return string(compiled.ExpandString(nil, tpl, sub, idx))
-		}
-	}
-	// Fallback when a match depended on wider multiline context.
+	// Fallback against the full document context if submatch indices were not attached.
 	for _, idx := range compiled.FindAllStringSubmatchIndex(source, -1) {
 		if idx[0] == m.Start && idx[1] == m.End {
 			return string(compiled.ExpandString(nil, tpl, source, idx))
@@ -579,6 +722,9 @@ func (a *App) syncEditorFindToActiveDoc() *editorFindState {
 		f.Doc = v.Doc
 		f.Buffer = v.Doc.Buffer
 		f.Version = -1
+		f.Matches = nil
+		f.Truncated = false
+		f.clearActiveMatch()
 		f.InSelection = false
 		f.HasTypingAnchor = false
 		f.PreviewValid = false
@@ -610,7 +756,7 @@ func (a *App) refreshEditorFind(jump, inclusive bool) {
 		f.Version = b.Version
 		f.Matches = nil
 		f.Truncated = false
-		f.Current = -1
+		f.clearActiveMatch()
 		f.RegexErr = ""
 		f.Compiled = nil
 		return
@@ -664,6 +810,14 @@ func (a *App) startAsyncEditorFind(f *editorFindState, jump bool) {
 	scopes := a.editorFindScopes(b)
 	snap := b.Snapshot()
 
+	reqView := a.view()
+	reqFocus := a.focus
+	reqField := f.FocusedField
+	var reqSelections []text.Selection
+	if reqView != nil && reqView.Doc == doc {
+		reqSelections = append([]text.Selection(nil), reqView.Selections...)
+	}
+
 	go func() {
 		source := snap.String()
 		if ctx.Err() != nil {
@@ -686,14 +840,26 @@ func (a *App) startAsyncEditorFind(f *editorFindState, jump bool) {
 			cur.Compiled = compiled
 			cur.RegexErr = regexErr
 			cur.PreviewValid = false
-			a.reconcileEditorFindCurrent(cur, source, jump, jump)
+			shouldJump := jump &&
+				reqView != nil &&
+				a.view() == reqView &&
+				reqView.Doc == doc &&
+				a.focus == "editor" &&
+				reqFocus == "editor" &&
+				a.modal == nil &&
+				!a.comparing() &&
+				reqField != findFieldNone &&
+				cur.FocusedField == reqField &&
+				selectionsEqual(reqView.Selections, reqSelections)
+			a.reconcileEditorFindCurrent(cur, source, shouldJump, shouldJump)
+			a.invalidate()
 		})
 	}()
 }
 
 func (a *App) reconcileEditorFindCurrent(f *editorFindState, source string, jump, inclusive bool) {
 	if len(f.Matches) == 0 {
-		f.Current = -1
+		f.clearActiveMatch()
 		return
 	}
 	v := a.view()
@@ -709,18 +875,30 @@ func (a *App) reconcileEditorFindCurrent(f *editorFindState, source string, jump
 		}
 	}
 	idx := sort.Search(len(f.Matches), func(i int) bool {
-		if inclusive {
-			return f.Matches[i].Start >= pos
-		}
 		return f.Matches[i].Start >= pos
 	})
-	if idx >= len(f.Matches) {
-		idx = 0
+	var chosen editorFindMatch
+	if idx < len(f.Matches) {
+		chosen = f.Matches[idx]
+		f.setActiveMatch(idx, chosen)
+	} else if f.Truncated {
+		var scopes []editorFindMatch
+		if f.Doc != nil && f.Doc.Buffer != nil {
+			scopes = a.editorFindScopes(f.Doc.Buffer)
+		}
+		if m, _, ok := findMatchInSource(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, pos, false, false); ok {
+			chosen = m
+			f.setActiveMatch(indexInCachedMatches(f.Matches, m), m)
+		} else {
+			chosen = f.Matches[0]
+			f.setActiveMatch(0, chosen)
+		}
+	} else {
+		chosen = f.Matches[0]
+		f.setActiveMatch(0, chosen)
 	}
-	f.Current = idx
 	if jump && v != nil && v.Doc == f.Doc {
-		m := f.Matches[idx]
-		v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
+		v.Selections = []text.Selection{snapMatchSelection(source, chosen.Start, chosen.End)}
 		a.reveal()
 	}
 }
@@ -748,9 +926,13 @@ func (a *App) ensureEditorFindSync() bool {
 	f.RegexErr = regexErr
 	f.PreviewValid = false
 	if len(f.Matches) == 0 {
-		f.Current = -1
-	} else if f.Current < 0 || f.Current >= len(f.Matches) {
-		f.Current = 0
+		f.clearActiveMatch()
+	} else if f.Current >= 0 && f.Current < len(f.Matches) {
+		f.setActiveMatch(f.Current, f.Matches[f.Current])
+	} else if f.HasActive {
+		a.reconcileEditorFindCurrent(f, source, false, true)
+	} else {
+		f.setActiveMatch(0, f.Matches[0])
 	}
 	return true
 }
@@ -761,7 +943,7 @@ func (a *App) stepEditorFind(previous bool) bool {
 	}
 	f := a.editorFind
 	if len(f.Matches) == 0 {
-		f.Current = -1
+		f.clearActiveMatch()
 		return false
 	}
 	v := a.view()
@@ -770,42 +952,81 @@ func (a *App) stepEditorFind(previous bool) bool {
 	}
 	source := v.Doc.Buffer.String()
 	lo, hi := v.Selections[0].Range()
-	var idx int
-	if f.Current >= 0 && f.Current < len(f.Matches) {
-		cur := snapMatchSelection(source, f.Matches[f.Current].Start, f.Matches[f.Current].End)
+	var nextM editorFindMatch
+	nextIdx := -1
+
+	activeM, hasActive := f.activeMatch()
+	onActive := false
+	if hasActive {
+		cur := snapMatchSelection(source, activeM.Start, activeM.End)
 		curLo, curHi := cur.Range()
-		if curLo == lo && curHi == hi {
+		onActive = curLo == lo && curHi == hi
+	}
+
+	if !f.Truncated {
+		if onActive && f.Current >= 0 && f.Current < len(f.Matches) {
 			if previous {
-				idx = (f.Current - 1 + len(f.Matches)) % len(f.Matches)
+				nextIdx = (f.Current - 1 + len(f.Matches)) % len(f.Matches)
 			} else {
-				idx = (f.Current + 1) % len(f.Matches)
+				nextIdx = (f.Current + 1) % len(f.Matches)
 			}
-			f.Current = idx
-			f.PreviewValid = false
-			m := f.Matches[idx]
-			v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
-			f.TypingAnchor = m.Start
-			f.HasTypingAnchor = true
-			a.reveal()
-			return true
+		} else if previous {
+			nextIdx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= lo }) - 1
+			if nextIdx < 0 {
+				nextIdx = len(f.Matches) - 1
+			}
+		} else {
+			nextIdx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= hi })
+			if nextIdx >= len(f.Matches) {
+				nextIdx = 0
+			}
 		}
-	}
-	if previous {
-		idx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= lo }) - 1
-		if idx < 0 {
-			idx = len(f.Matches) - 1
-		}
+		nextM = f.Matches[nextIdx]
 	} else {
-		idx = sort.Search(len(f.Matches), func(i int) bool { return f.Matches[i].Start >= hi })
-		if idx >= len(f.Matches) {
-			idx = 0
+		// Truncated match cache (>maxEditorFindMatches): use O(1) stepping within
+		// the cached prefix and fall back to full-document navigation at or past the boundary.
+		fastHit := false
+		if onActive && f.Current >= 0 && f.Current < len(f.Matches) {
+			if !previous && f.Current+1 < len(f.Matches) {
+				nextIdx = f.Current + 1
+				nextM = f.Matches[nextIdx]
+				fastHit = true
+			} else if previous && f.Current > 0 {
+				nextIdx = f.Current - 1
+				nextM = f.Matches[nextIdx]
+				fastHit = true
+			}
+		}
+		if !fastHit {
+			scopes := a.editorFindScopes(v.Doc.Buffer)
+			pos := hi
+			strictAfter := false
+			if previous {
+				pos = lo
+				if onActive {
+					pos = activeM.Start
+				}
+			} else if onActive {
+				if activeM.Start == activeM.End {
+					pos = activeM.Start
+					strictAfter = true
+				} else {
+					pos = activeM.End
+				}
+			}
+			m, _, ok := findMatchInSource(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, pos, previous, strictAfter)
+			if !ok {
+				f.clearActiveMatch()
+				return false
+			}
+			nextM = m
+			nextIdx = indexInCachedMatches(f.Matches, m)
 		}
 	}
-	f.Current = idx
-	f.PreviewValid = false
-	m := f.Matches[idx]
-	v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
-	f.TypingAnchor = m.Start
+
+	f.setActiveMatch(nextIdx, nextM)
+	v.Selections = []text.Selection{snapMatchSelection(source, nextM.Start, nextM.End)}
+	f.TypingAnchor = nextM.Start
 	f.HasTypingAnchor = true
 	a.reveal()
 	return true
@@ -818,25 +1039,15 @@ func (a *App) selectFileMatch(query string, previous, inclusive bool) int {
 		return -1
 	}
 	source := v.Doc.Buffer.String()
-	matches, _, _, regexErr := computeEditorFindMatches(source, query, a.findCase, a.findWord, a.findRegex, nil)
-	if regexErr != "" || len(matches) == 0 {
-		return -1
-	}
 	lo, hi := v.Selections[0].Range()
 	position := hi
 	if inclusive || previous {
 		position = lo
 	}
-	index := sort.Search(len(matches), func(i int) bool { return matches[i].Start >= position })
-	if previous {
-		index--
-		if index < 0 {
-			index = len(matches) - 1
-		}
-	} else if index == len(matches) {
-		index = 0
+	m, index, ok := findMatchInSource(source, query, a.findCase, a.findWord, a.findRegex, nil, nil, position, previous, false)
+	if !ok {
+		return -1
 	}
-	m := matches[index]
 	v.Selections = []text.Selection{snapMatchSelection(source, m.Start, m.End)}
 	a.reveal()
 	return index
@@ -913,7 +1124,8 @@ func (a *App) replaceCurrentEditorFind() {
 		a.notify("Invalid regex: " + f.RegexErr)
 		return
 	}
-	if len(f.Matches) == 0 || f.Current < 0 || f.Current >= len(f.Matches) {
+	m, ok := f.activeMatch()
+	if !ok {
 		a.notify("No match to replace")
 		return
 	}
@@ -922,9 +1134,8 @@ func (a *App) replaceCurrentEditorFind() {
 		return
 	}
 	b := f.Doc.Buffer
-	m := f.Matches[f.Current]
 	source := b.String()
-	rep := expandMatchReplacement(source, b, m, f.Compiled, f.Replace, f.Regex)
+	rep := expandMatchReplacement(source, m, f.Compiled, f.Replace, f.Regex)
 	caret := m.Start + len(rep)
 	strictAdvance := m.Start == m.End && len(rep) == 0
 	if !strictAdvance {
@@ -947,12 +1158,25 @@ func (a *App) replaceCurrentEditorFind() {
 			}
 			return f.Matches[i].Start >= caret
 		})
-		if idx >= len(f.Matches) {
-			idx = 0
+		var nextM editorFindMatch
+		nextIdx := -1
+		if idx < len(f.Matches) {
+			nextM = f.Matches[idx]
+			nextIdx = idx
+		} else if f.Truncated {
+			scopes := a.editorFindScopes(b)
+			if found, _, foundOK := findMatchInSource(newSource, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, f.Compiled, scopes, caret, false, strictAdvance); foundOK {
+				nextM = found
+				nextIdx = indexInCachedMatches(f.Matches, found)
+			} else {
+				nextM = f.Matches[0]
+				nextIdx = 0
+			}
+		} else {
+			nextM = f.Matches[0]
+			nextIdx = 0
 		}
-		f.Current = idx
-		f.PreviewValid = false
-		nextM := f.Matches[idx]
+		f.setActiveMatch(nextIdx, nextM)
 		v.Selections = []text.Selection{snapMatchSelection(newSource, nextM.Start, nextM.End)}
 		f.TypingAnchor = nextM.Start
 		f.HasTypingAnchor = true
@@ -979,52 +1203,20 @@ func (a *App) replaceAllEditorFind() {
 	}
 	b := f.Doc.Buffer
 	source := b.String()
-	edits := make([]text.Edit, 0, len(f.Matches))
-	if f.Regex && f.Compiled != nil {
-		tpl := unescapeRegexReplacement(f.Replace)
-		scopes := a.editorFindScopes(b)
-		if len(scopes) > 0 {
-			for _, sc := range scopes {
-				lo := max(0, min(sc.Start, len(source)))
-				hi := max(lo, min(sc.End, len(source)))
-				lineStart := strings.LastIndexByte(source[:lo], '\n') + 1
-				lineEnd := hi
-				if nl := strings.IndexByte(source[hi:], '\n'); nl >= 0 {
-					lineEnd = hi + nl
-				} else {
-					lineEnd = len(source)
-				}
-				sub := source[lineStart:lineEnd]
-				for _, idx := range f.Compiled.FindAllStringSubmatchIndex(sub, -1) {
-					s, e := lineStart+idx[0], lineStart+idx[1]
-					if s < sc.Start || e > sc.End {
-						continue
-					}
-					if f.WholeWord && (e <= s || !search.WholeWord(source, s, e)) {
-						continue
-					}
-					rep := string(f.Compiled.ExpandString(nil, tpl, sub, idx))
-					edits = append(edits, text.Edit{Start: s, End: e, Text: rep})
-				}
-			}
-		} else {
-			for _, idx := range f.Compiled.FindAllStringSubmatchIndex(source, -1) {
-				s, e := idx[0], idx[1]
-				if f.WholeWord && (e <= s || !search.WholeWord(source, s, e)) {
-					continue
-				}
-				rep := string(f.Compiled.ExpandString(nil, tpl, source, idx))
-				edits = append(edits, text.Edit{Start: s, End: e, Text: rep})
-			}
+	allMatches := f.Matches
+	compiled := f.Compiled
+	if f.Truncated {
+		var regexErr string
+		allMatches, _, compiled, regexErr = computeEditorFindMatchesWithLimit(source, f.Query, f.CaseSensitive, f.WholeWord, f.Regex, a.editorFindScopes(b), 0)
+		if regexErr != "" {
+			a.notify("Invalid regex: " + regexErr)
+			return
 		}
-	} else {
-		allMatches := f.Matches
-		if f.Truncated {
-			allMatches, _, _, _ = computeEditorFindMatchesWithLimit(source, f.Query, f.CaseSensitive, f.WholeWord, false, a.editorFindScopes(b), 0)
-		}
-		for _, m := range allMatches {
-			edits = append(edits, text.Edit{Start: m.Start, End: m.End, Text: f.Replace})
-		}
+	}
+	edits := make([]text.Edit, 0, len(allMatches))
+	for _, m := range allMatches {
+		rep := expandMatchReplacement(source, m, compiled, f.Replace, f.Regex)
+		edits = append(edits, text.Edit{Start: m.Start, End: m.End, Text: rep})
 	}
 	if len(edits) == 0 {
 		a.notify("No matches to replace")
@@ -1046,7 +1238,11 @@ func (a *App) replaceAllEditorFind() {
 }
 
 func (a *App) editorFindActivePreview(f *editorFindState) (string, bool) {
-	if f == nil || !f.ReplaceMode || f.Query == "" || f.RegexErr != "" || f.Current < 0 || f.Current >= len(f.Matches) || f.Doc == nil || f.Doc.Buffer == nil {
+	if f == nil || !f.ReplaceMode || f.Query == "" || f.RegexErr != "" || f.Doc == nil || f.Doc.Buffer == nil {
+		return "", false
+	}
+	m, ok := f.activeMatch()
+	if !ok {
 		return "", false
 	}
 	b := f.Doc.Buffer
@@ -1055,16 +1251,17 @@ func (a *App) editorFindActivePreview(f *editorFindState) (string, bool) {
 	}
 	if f.PreviewValid &&
 		f.PreviewVersion == b.Version &&
-		f.PreviewCurrent == f.Current &&
+		f.PreviewStart == m.Start &&
+		f.PreviewEnd == m.End &&
 		f.PreviewQuery == f.Query &&
 		f.PreviewReplace == f.Replace &&
 		f.PreviewRegex == f.Regex {
 		return f.PreviewText, true
 	}
-	m := f.Matches[f.Current]
-	expanded := expandMatchReplacement(b.String(), b, m, f.Compiled, f.Replace, f.Regex)
+	expanded := expandMatchReplacement(b.String(), m, f.Compiled, f.Replace, f.Regex)
 	f.PreviewVersion = b.Version
-	f.PreviewCurrent = f.Current
+	f.PreviewStart = m.Start
+	f.PreviewEnd = m.End
 	f.PreviewQuery = f.Query
 	f.PreviewReplace = f.Replace
 	f.PreviewRegex = f.Regex
@@ -1085,13 +1282,13 @@ func formatInlineReplacePreview(expanded string) string {
 // the active match when Replace mode is expanded and the active match ends on row.
 func (a *App) editorFindReplacePreviewForRow(d *editor.Document, row int) (editor.InlineVirtual, bool) {
 	f := a.editorFind
-	if f == nil || f.Doc != d || !f.ReplaceMode || f.Current < 0 || f.Current >= len(f.Matches) || d == nil || d.Buffer == nil {
+	if f == nil || f.Doc != d || !f.ReplaceMode || d == nil || d.Buffer == nil {
 		return editor.InlineVirtual{}, false
 	}
-	if f.Version != d.Buffer.Version || f.RegexErr != "" {
+	m, ok := f.activeMatch()
+	if !ok || f.Version != d.Buffer.Version || f.RegexErr != "" {
 		return editor.InlineVirtual{}, false
 	}
-	m := f.Matches[f.Current]
 	b := d.Buffer
 	endRow, endCol := b.Position(m.End)
 	if endRow != row {
@@ -1118,8 +1315,18 @@ func (a *App) editorFindForDoc(d *editor.Document) *editorFindState {
 }
 
 func editorFindMatchAt(f *editorFindState, pos, end int, cursor *int) (matched, active bool) {
-	if f == nil || len(f.Matches) == 0 {
+	if f == nil || (len(f.Matches) == 0 && !f.HasActive) {
 		return false, false
+	}
+	if f.HasActive && f.Current < 0 {
+		am := f.ActiveMatch
+		if am.Start == am.End {
+			if am.Start == pos {
+				return true, true
+			}
+		} else if am.Start < end && am.End > pos {
+			return true, true
+		}
 	}
 	i := *cursor
 	for i < len(f.Matches) && f.Matches[i].End <= pos && !(f.Matches[i].Start == f.Matches[i].End && f.Matches[i].Start == pos) {
@@ -1580,11 +1787,14 @@ func (a *App) editorFindMouse(x, y int, fresh bool, wheel int) bool {
 }
 
 func (a *App) editorFindActiveMatchScreenPos(p *pane, v *editor.View, f *editorFindState) (matchX, matchEndX, matchY int, ok bool) {
-	if p == nil || v == nil || f == nil || f.Current < 0 || f.Current >= len(f.Matches) || v.Doc != f.Doc {
+	if p == nil || v == nil || f == nil || v.Doc != f.Doc {
+		return 0, 0, 0, false
+	}
+	m, has := f.activeMatch()
+	if !has {
 		return 0, 0, 0, false
 	}
 	b := v.Doc.Buffer
-	m := f.Matches[f.Current]
 	row, colByte := b.Position(m.Start)
 	endRow, endColByte := b.Position(m.End)
 	r := p.BodyRect
@@ -1732,8 +1942,13 @@ func (a *App) drawEditorFind() {
 		if f.Truncated {
 			total += "+"
 		}
-		cur := max(0, f.Current) + 1
-		status = fmt.Sprintf("%d/%s", cur, total)
+		if f.Current >= 0 {
+			status = fmt.Sprintf("%d/%s", f.Current+1, total)
+		} else if f.HasActive && f.Truncated {
+			status = fmt.Sprintf(">%d/%s", len(f.Matches), total)
+		} else {
+			status = fmt.Sprintf("1/%s", total)
+		}
 	}
 	if f.InSelection {
 		if status != "" {

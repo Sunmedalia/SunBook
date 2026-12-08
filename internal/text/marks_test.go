@@ -157,3 +157,61 @@ func TestMarkSetDynamicGravityForAdjacentSnippetStops(t *testing.T) {
 		t.Fatalf("unexpected marks after undo: m1=%+v m0=%+v", m1, m0)
 	}
 }
+
+func TestMarkSetSetSpanAndBufferAmendLastTransaction(t *testing.T) {
+	// 1. SetSpan updates mark coordinates & range queries in place.
+	b := New("fn()")
+	ms := b.Marks()
+	id := ms.Add(Mark{Namespace: "snip", Start: 3, End: 3, RightGravity: false, EndRightGravity: true})
+	if !ms.SetSpan(id, 3, 4) {
+		t.Fatal("SetSpan failed")
+	}
+	got, ok := ms.Get(id)
+	if !ok || got.Start != 3 || got.End != 4 {
+		t.Fatalf("unexpected mark after SetSpan: %+v", got)
+	}
+
+	// 2. AmendLastTransaction composing adjacent/touching edits (coincident mirrors).
+	b2 := New("fn()")
+	before := []Selection{{Anchor: 3, Head: 3}}
+	mid := []Selection{{Anchor: 4, Head: 4}}
+	after := []Selection{{Anchor: 4, Head: 4}, {Anchor: 5, Head: 5}}
+	if !b2.Apply([]Edit{{Start: 3, End: 3, Text: "x"}}, before, mid) {
+		t.Fatal("initial apply failed")
+	}
+	if !b2.AmendLastTransaction([]Edit{{Start: 4, End: 4, Text: "x"}}, after) {
+		t.Fatal("amend touching edit failed")
+	}
+	if b2.String() != "fn(xx)" {
+		t.Fatalf("after amend = %q, want %q", b2.String(), "fn(xx)")
+	}
+	sels, ok := b2.Undo()
+	if !ok || b2.String() != "fn()" || len(sels) != 1 || sels[0] != before[0] {
+		t.Fatalf("single undo failed: ok=%v text=%q sels=%+v", ok, b2.String(), sels)
+	}
+	sels, ok = b2.Redo()
+	if !ok || b2.String() != "fn(xx)" || len(sels) != 2 || sels[1] != after[1] {
+		t.Fatalf("single redo failed: ok=%v text=%q sels=%+v", ok, b2.String(), sels)
+	}
+
+	// 3. AmendLastTransaction composing disjoint edits (nested placeholder + outer mirror).
+	b3 := New("fn(key) = key")
+	before3 := []Selection{{Anchor: 3, Head: 6}}
+	mid3 := []Selection{{Anchor: 8, Head: 8}}
+	if !b3.Apply([]Edit{{Start: 3, End: 6, Text: "value"}}, before3, mid3) {
+		t.Fatal("initial nested edit failed")
+	}
+	if !b3.AmendLastTransaction([]Edit{{Start: 12, End: 15, Text: "value"}}, mid3) {
+		t.Fatal("amend outer mirror failed")
+	}
+	if b3.String() != "fn(value) = value" {
+		t.Fatalf("after mirror amend = %q", b3.String())
+	}
+	sels, ok = b3.Undo()
+	if !ok || b3.String() != "fn(key) = key" || len(sels) != 1 || sels[0] != before3[0] {
+		t.Fatalf("single undo of nested+mirror failed: ok=%v text=%q sels=%+v", ok, b3.String(), sels)
+	}
+	if _, ok := b3.Redo(); !ok || b3.String() != "fn(value) = value" {
+		t.Fatalf("single redo of nested+mirror failed: text=%q", b3.String())
+	}
+}
