@@ -57,7 +57,6 @@ type lspState struct {
 	languageSeq                   int
 	languageKeySeq                map[string]int
 	serverErrors                  map[string]string
-	opened                        map[*editor.Document]*lsp.Client
 	docBindings                   map[*editor.Document][]*docLSPBinding
 	diagnostics                   map[string]lsp.Diagnostics
 	diagnosticsByServer           map[string]map[string]lsp.Diagnostics
@@ -105,7 +104,6 @@ func newLSPState() lspState {
 		stopping:            map[string]chan struct{}{},
 		languageKeySeq:      map[string]int{},
 		serverErrors:        map[string]string{},
-		opened:              map[*editor.Document]*lsp.Client{},
 		docBindings:         map[*editor.Document][]*docLSPBinding{},
 		diagnostics:         map[string]lsp.Diagnostics{},
 		diagnosticsByServer: map[string]map[string]lsp.Diagnostics{},
@@ -143,13 +141,7 @@ func (a *App) docLSPBindings(d *editor.Document) []*docLSPBinding {
 	if d == nil {
 		return nil
 	}
-	if bindings := a.docBindings[d]; len(bindings) > 0 {
-		return bindings
-	}
-	if c := a.opened[d]; c != nil {
-		return []*docLSPBinding{{Client: c}}
-	}
-	return nil
+	return a.docBindings[d]
 }
 
 func (a *App) docHasLSPClient(d *editor.Document, c *lsp.Client) bool {
@@ -161,7 +153,7 @@ func (a *App) docHasLSPClient(d *editor.Document, c *lsp.Client) bool {
 			return true
 		}
 	}
-	return a.opened[d] == c
+	return false
 }
 
 func (a *App) docBindingForKey(d *editor.Document, key string) *docLSPBinding {
@@ -174,18 +166,6 @@ func (a *App) docBindingForKey(d *editor.Document, key string) *docLSPBinding {
 		}
 	}
 	return nil
-}
-
-func (a *App) syncPrimaryOpenedMirror(d *editor.Document) {
-	if a.opened == nil {
-		a.opened = map[*editor.Document]*lsp.Client{}
-	}
-	bindings := a.docBindings[d]
-	if len(bindings) == 0 {
-		delete(a.opened, d)
-		return
-	}
-	a.opened[d] = bindings[0].Client
 }
 
 func (a *App) orderDocLSPBindings(d *editor.Document, bindings []*docLSPBinding) {
@@ -240,7 +220,6 @@ func (a *App) bindDocLSP(d *editor.Document, rl resolvedLanguage, c *lsp.Client)
 	}
 	a.orderDocLSPBindings(d, bindings)
 	a.docBindings[d] = bindings
-	a.syncPrimaryOpenedMirror(d)
 }
 
 func (a *App) unbindDocLSPKey(d *editor.Document, key string) *lsp.Client {
@@ -262,7 +241,6 @@ func (a *App) unbindDocLSPKey(d *editor.Document, key string) *lsp.Client {
 	} else {
 		a.docBindings[d] = kept
 	}
-	a.syncPrimaryOpenedMirror(d)
 	return removed
 }
 
@@ -288,16 +266,6 @@ func (a *App) unbindLSPClientFromAllDocs(c *lsp.Client) []*editor.Document {
 			} else {
 				a.docBindings[doc] = kept
 			}
-			a.syncPrimaryOpenedMirror(doc)
-			if !seen[doc] {
-				seen[doc] = true
-				affected = append(affected, doc)
-			}
-		}
-	}
-	for doc, openedClient := range a.opened {
-		if openedClient == c {
-			delete(a.opened, doc)
 			if !seen[doc] {
 				seen[doc] = true
 				affected = append(affected, doc)
@@ -318,11 +286,7 @@ func (a *App) closeDocLSPBindings(d *editor.Document, path string) {
 			b.Client.CloseDocument(path)
 		}
 	}
-	if c := a.opened[d]; c != nil && !seen[c] {
-		c.CloseDocument(path)
-	}
 	delete(a.docBindings, d)
-	delete(a.opened, d)
 }
 
 func (a *App) syncDocLSPBindings(d *editor.Document) {

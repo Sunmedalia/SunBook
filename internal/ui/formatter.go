@@ -276,12 +276,11 @@ func (a *App) hasFormattingLSP(d *editor.Document) bool {
 	if d == nil {
 		return false
 	}
-	c := a.opened[d]
-	return c != nil && c.Supports("documentFormattingProvider")
+	return a.primaryLSPBinding(d, "documentFormattingProvider") != nil
 }
 
 func (a *App) formatViaLSP(d *editor.Document) {
-	a.request("textDocument/formatting", "documentFormattingProvider", map[string]any{
+	a.requestPrimary("textDocument/formatting", "documentFormattingProvider", map[string]any{
 		"options": map[string]any{
 			"tabSize":      a.docIndentSize(d),
 			"insertSpaces": a.docInsertSpaces(d),

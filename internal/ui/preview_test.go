@@ -560,7 +560,7 @@ func TestPreviewNavigationDoesNotUnlockPreview(t *testing.T) {
 
 	// 1. Same-file LSP Go to Definition must jump without unlocking preview.
 	client := startMockNavLSP(t, a)
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 	a.view().Set(d.Buffer.LineStart(2), false)
 	a.execute("language.definition")
 	waitUpdates(t, a, func() bool {

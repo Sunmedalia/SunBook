@@ -584,7 +584,7 @@ func TestSplitPaneInlayPartialFailureRetriesBoundedAndStopsOnPermanentError(t *t
 		t.Fatal(err)
 	}
 	t.Cleanup(c3.Close)
-	a3.opened[d3] = c3
+	a3.bindTestLSP(d3, "test", c3)
 	a3.onInlayHintsViewport(d3, top)
 	a3.runScheduledInlayHints(time.Now().Add(time.Second))
 	st3 := a3.inlayHints[d3]

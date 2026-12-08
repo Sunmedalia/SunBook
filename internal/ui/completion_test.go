@@ -58,7 +58,7 @@ func attachFakeLSP(t *testing.T, a *App, caps map[string]any, handle func(string
 		t.Fatalf("StartStream: %v", err)
 	}
 	t.Cleanup(c.Close)
-	a.opened[a.view().Doc] = c
+	a.bindTestLSP(a.view().Doc, "test", c)
 	return c
 }
 

@@ -313,12 +313,20 @@ Go's toolchain selection handles that, or install a gopls version compatible
 with your toolchain. TypeScript 6 supplies `tsserver.js`; TypeScript 7 packages
 without that file are not compatible with this TypeScript server setup.
 
-Go uses gopls. Python uses Pyright for intelligence and Ruff for formatting.
-JS/JSX and TS/TSX use typescript-language-server with TypeScript. Available
-features: completion (including import edits), hover, diagnostics, definition,
-references, rename preview, and formatting. A rename updates editor buffers;
-use **File: Save All** to write them. Each modified document has its own undo
-history. Resource operations and server-initiated edits are not supported.
+Go uses gopls. Python uses Pyright for intelligence and declarative Ruff
+formatting by default (falling back to LSP formatting when `ruff` is not
+installed). JS/JSX and TS/TSX use typescript-language-server with TypeScript.
+Multiple language servers can collaborate on the same file (configured via
+`servers` or declarative LSP plugins with optional `extensions`, `fileNames`,
+`priority`, `exclusive`, and `disabledCapabilities`): diagnostics are tracked
+per server without overwriting each other, hover/completion/definition/references/code
+actions aggregate across capable servers, and single-owner actions (formatting,
+rename, document symbols, inlay hints) route to the highest-priority capable
+server. Available features: completion (including import edits), hover,
+diagnostics, definition, references, rename preview, and formatting. A rename
+updates editor buffers; use **File: Save All** to write them. Each modified
+document has its own undo history. Resource operations and server-initiated
+edits are not supported.
 
 Servers start when a matching file is opened. Missing or failed servers leave
 editing available. Run `sunbook --doctor`, then **Language: Restart Language
@@ -532,7 +540,9 @@ fields. **Preferences: File Icon Theme…**, **Preferences: Button & Sidebar Ico
 and **Preferences: Font Display…** (`Ctrl+K Ctrl+F`) also open the corresponding
 choices directly from F1.
 
-Optional fields:
+Optional fields (including Multi-LSP server options and declarative external
+formatters — formatters run without a shell over stdin/stdout only in trusted,
+writable workspaces, locally or over Remote-SSH):
 
 ```json
 {
@@ -544,7 +554,32 @@ Optional fields:
         "tsserver": { "path": "/path/to/typescript/lib/tsserver.js" }
       }
     },
-    "python": { "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } } }
+    "python": {
+      "priority": 20,
+      "disabledCapabilities": ["documentFormattingProvider"],
+      "settings": { "python": { "analysis": { "typeCheckingMode": "basic" } } }
+    },
+    "ruff": {
+      "command": "ruff",
+      "args": ["server"],
+      "extensions": [".py", ".pyi"],
+      "languageId": "python",
+      "priority": 10
+    }
+  },
+  "formatters": {
+    "ruff": {
+      "command": "ruff",
+      "args": ["format", "--stdin-filename", "${file}", "-"],
+      "timeoutSec": 10
+    }
+  },
+  "formatByLanguage": {
+    "python": {
+      "formatters": ["ruff"],
+      "mode": "first_available",
+      "lspFallback": "fallback"
+    }
   }
 }
 ```

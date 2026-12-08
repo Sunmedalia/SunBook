@@ -353,9 +353,6 @@ func (a *App) ensureLSPStateMaps() {
 	if a.serverErrors == nil {
 		a.serverErrors = map[string]string{}
 	}
-	if a.opened == nil {
-		a.opened = map[*editor.Document]*lsp.Client{}
-	}
 	if a.docBindings == nil {
 		a.docBindings = map[*editor.Document][]*docLSPBinding{}
 	}
@@ -492,7 +489,6 @@ func (a *App) stopAllLanguageServers() {
 		}
 	}
 	a.docBindings = map[*editor.Document][]*docLSPBinding{}
-	a.opened = map[*editor.Document]*lsp.Client{}
 	a.diagnostics = map[string]lsp.Diagnostics{}
 	a.diagnosticsByServer = map[string]map[string]lsp.Diagnostics{}
 	a.diagnosticServerRev = map[string]map[string]uint64{}
@@ -579,7 +575,6 @@ func (a *App) syncPluginLanguageServers() {
 		}
 		if len(a.docBindings[d]) > 1 {
 			a.orderDocLSPBindings(d, a.docBindings[d])
-			a.syncPrimaryOpenedMirror(d)
 		}
 	}
 
@@ -639,22 +634,46 @@ func (a *App) pluginLanguageServerConflicts() map[string][]string {
 	if len(entries) < 2 {
 		return nil
 	}
-	ownerByPattern := map[string]string{}
+	sort.SliceStable(entries, func(i, j int) bool {
+		pi := entries[i].RawConfig.Priority
+		if entries[i].ResolveErr == nil {
+			pi = entries[i].Resolved.Priority
+		}
+		pj := entries[j].RawConfig.Priority
+		if entries[j].ResolveErr == nil {
+			pj = entries[j].Resolved.Priority
+		}
+		return pi > pj
+	})
+	type patternOwner struct {
+		pluginID  string
+		exclusive bool
+	}
+	ownerByPattern := map[string]patternOwner{}
 	conflicts := map[string][]string{}
-	record := func(pattern, pluginID string) {
-		if owner, exists := ownerByPattern[pattern]; exists && owner != pluginID {
-			conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s overridden by %s", pattern, owner))
-			conflicts[owner] = append(conflicts[owner], fmt.Sprintf("%s overrides %s", pattern, pluginID))
+	record := func(pattern, pluginID string, exclusive bool) {
+		if owner, exists := ownerByPattern[pattern]; exists && owner.pluginID != pluginID {
+			if owner.exclusive {
+				conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s overridden by %s (exclusive)", pattern, owner.pluginID))
+				conflicts[owner.pluginID] = append(conflicts[owner.pluginID], fmt.Sprintf("%s overrides %s (exclusive)", pattern, pluginID))
+			} else {
+				conflicts[pluginID] = append(conflicts[pluginID], fmt.Sprintf("%s shared with %s (multi-LSP; %s primary)", pattern, owner.pluginID, owner.pluginID))
+				conflicts[owner.pluginID] = append(conflicts[owner.pluginID], fmt.Sprintf("%s shared with %s (multi-LSP; primary)", pattern, pluginID))
+			}
 			return
 		}
-		ownerByPattern[pattern] = pluginID
+		ownerByPattern[pattern] = patternOwner{pluginID: pluginID, exclusive: exclusive}
 	}
 	for _, entry := range entries {
+		excl := entry.RawConfig.Exclusive
+		if entry.ResolveErr == nil {
+			excl = entry.Resolved.Exclusive
+		}
 		for _, ext := range entry.RawConfig.Extensions {
-			record(ext, entry.PluginID)
+			record(ext, entry.PluginID, excl)
 		}
 		for _, fn := range entry.RawConfig.FileNames {
-			record(fn, entry.PluginID)
+			record(fn, entry.PluginID, excl)
 		}
 	}
 	return conflicts

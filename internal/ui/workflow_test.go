@@ -458,7 +458,7 @@ func TestSplitPickerLivePreviewWideNarrowCacheAndLSP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 
 	a.documentSymbols()
 	waitUpdates(t, a, func() bool { return a.modal != nil && a.modal.Title == "Go to Symbol" })

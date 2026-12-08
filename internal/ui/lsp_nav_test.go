@@ -271,7 +271,7 @@ func TestCursorAnchoredMarkdownHoverFloatAndDismissal(t *testing.T) {
 	d.Path = filepath.Join(a.root, "hover.go")
 	insertSource(a, "package main\n\nfunc main() {\n\tfmt.Printf(\"hi\")\n}\n")
 	client := startMockNavLSP(t, a)
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 
 	// Put cursor on Printf (line 3) with a non-empty selection so we can verify Esc keeps selection.
 	lineStart := d.Buffer.LineStart(3)
@@ -348,7 +348,7 @@ func TestSignatureHelpFloatingBarOverloadsAndAutoTrigger(t *testing.T) {
 	d.Path = filepath.Join(a.root, "sig.go")
 	insertSource(a, "package main\n\nfunc main() {\n\tfmt.Fprintf(w, )\n}\n")
 	client := startMockNavLSP(t, a)
-	a.opened[d] = client
+	a.bindTestLSP(d, "test", client)
 
 	// Put cursor inside fmt.Fprintf(w, |) on line 3.
 	a.view().Set(d.Buffer.LineStart(3)+len("\tfmt.Fprintf(w, "), false)
@@ -426,7 +426,7 @@ func TestWorkspaceSymbolsAndJumpListAcrossAllSources(t *testing.T) {
 	docA := a.view().Doc
 	client := startMockNavLSP(t, a)
 	a.clients["go"] = client
-	a.opened[docA] = client
+	a.bindTestLSP(docA, "go", client)
 
 	assertPos := func(wantPath string, wantLine, wantCol int) {
 		t.Helper()
@@ -450,14 +450,14 @@ func TestWorkspaceSymbolsAndJumpListAcrossAllSources(t *testing.T) {
 	a.execute("language.definition")
 	waitUpdates(t, a, func() bool { return a.view().Doc.Path == fileB })
 	assertPos(fileB, 1, 5)
-	a.opened[a.view().Doc] = client
+	a.bindTestLSP(a.view().Doc, "go", client)
 
 	// 3. Find References -> picker -> first result c.go:2:1.
 	a.execute("language.references")
 	waitUpdates(t, a, func() bool { return a.modal != nil && a.modal.Title == "Locations" })
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	assertPos(fileC, 2, 1)
-	a.opened[a.view().Doc] = client
+	a.bindTestLSP(a.view().Doc, "go", client)
 
 	// 4. Document Symbols -> c.go:4:5.
 	a.execute("language.symbols")

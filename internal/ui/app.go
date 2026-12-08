@@ -1262,17 +1262,27 @@ func (a *App) status() string {
 		eol = "CRLF"
 	}
 	mode := "UTF-8"
-	rl, hasLang := a.resolveLanguage(v.Doc.Path)
-	if hasLang {
-		if err := a.serverErrors[rl.ServerKey]; err != "" {
+	rls := a.resolveLanguages(v.Doc.Path)
+	language := ""
+	if len(rls) > 0 {
+		language = rls[0].LanguageID
+		errored := 0
+		for _, rl := range rls {
+			if a.serverErrors[rl.ServerKey] != "" {
+				errored++
+			}
+		}
+		switch {
+		case errored == len(rls):
 			mode += " · LSP unavailable"
+		case errored > 0:
+			mode += fmt.Sprintf(" · LSP partial (%d/%d)", len(rls)-errored, len(rls))
 		}
 	}
 	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))
 	if summary := selectionStatusSummary(v); summary != "" {
 		position += " · " + summary
 	}
-	language := rl.LanguageID
 	if language == "" {
 		language = syntax.LanguageID(v.Doc.Path)
 	}
