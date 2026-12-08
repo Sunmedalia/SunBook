@@ -60,6 +60,8 @@ type item struct {
 	Matches       []int
 }
 type modal struct {
+	Kind                         modalKind
+	Content                      ModalContent
 	FindNavigate                 func(bool)
 	Open                         *openPicker
 	Preview                      *pickerPreview

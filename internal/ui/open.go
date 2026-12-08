@@ -802,7 +802,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		m.Hint = e.Error()
 		return
 	}
-	a.modal = nil
+	a.closeModal(true)
 	if line > 0 {
 		b := a.view().Doc.Buffer
 		row := min(line-1, b.LineCount()-1)

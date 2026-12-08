@@ -99,6 +99,7 @@ func (a *App) chooseFontDisplay() {
 		})
 	}
 	a.setModal(&modal{
+		Kind:         modalKindFontPreview,
 		Title:        "Font Display",
 		Subtitle:     "6 typography presets · live preview",
 		InputEnabled: true,

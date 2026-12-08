@@ -15,7 +15,7 @@ type searchOptions = search.Options
 
 type searchHit = search.Hit
 
-func (a *App) workspaceSearch() { a.showSidebar("Search") }
+func (a *App) workspaceSearch()      { a.showSidebar("Search") }
 func (a *App) stopWorkspaceSearch()  { a.search.stop() }
 func (a *App) clearWorkspaceSearch() { a.search.clear() }
 func (a *App) setSearchQuery(query string) {

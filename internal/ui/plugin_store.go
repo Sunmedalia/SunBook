@@ -180,7 +180,7 @@ func (a *App) openPluginStore() {
 			}
 			a.pluginStoreLoading = false
 			a.pluginStoreCancel = nil
-			ownModal := a.modal != nil && a.modal.Title == "Plugin Store"
+			ownModal := modalKindOf(a.modal) == modalKindPluginStore
 			if err != nil {
 				a.pluginStoreError = err.Error()
 				if ownModal {
@@ -359,6 +359,7 @@ func (a *App) showPluginStore() {
 		empty = "All installed store plugins are up to date"
 	}
 	a.setModal(&modal{
+		Kind:         modalKindPluginStore,
 		Title:        "Plugin Store",
 		Subtitle:     subtitle,
 		Items:        items,
@@ -445,7 +446,7 @@ func (a *App) selectedStorePlugin(m *modal) (plugin.StorePlugin, bool) {
 }
 
 func (a *App) openInstalledPluginFromStore(id string) {
-	a.modal = nil
+	a.closeModal(true)
 	a.setPluginFilter("")
 	a.pluginSelectID = id
 	a.showSidebar("Plugins")
@@ -464,7 +465,7 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 				a.notify("A store operation is already in progress")
 				return
 			}
-			a.modal = nil
+			a.closeModal(true)
 			a.updateStorePlugin(p, inst.Entry.Manifest.Version)
 			return
 		}
@@ -483,7 +484,7 @@ func (a *App) triggerStorePrimaryAction(m *modal) {
 		a.notify("A store operation is already in progress")
 		return
 	}
-	a.modal = nil
+	a.closeModal(true)
 	a.installStorePlugin(p)
 }
 

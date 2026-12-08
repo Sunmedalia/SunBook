@@ -139,6 +139,9 @@ func (modalOverlay) HandleKey(a *App, e *tcell.EventKey, name string) bool {
 }
 func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 	m := a.modal
+	if m.Content != nil && m.Content.HandleMouse(a, m, x, y, fresh, wheel) {
+		return true
+	}
 	if a.openNavigationMouse(m, x, y, fresh) {
 		return true
 	}
@@ -178,6 +181,9 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		} else if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, min(m.Selected+wheel, len(m.Visible)-1))
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
+			}
 			if m.Store != nil && m.Selected != prev {
 				m.Store.DetailTop = 0
 			}
@@ -199,6 +205,9 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		idx := y - m.ListY + m.Top
 		if idx >= 0 && idx < len(m.Visible) {
 			m.Selected = idx
+			if m.Content != nil {
+				m.Content.OnListClick(a, m, idx)
+			}
 			if m.Open != nil {
 				m.Open.EditingPath = false
 				m.Open.SelectPath = false

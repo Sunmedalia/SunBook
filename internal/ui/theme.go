@@ -303,6 +303,7 @@ func (a *App) chooseTheme() {
 	}
 	subtitle := fmt.Sprintf("%d themes · %d dark · %d light · %d terminal", len(presets), darkCount, lightCount, termCount)
 	a.setModal(&modal{
+		Kind:         modalKindThemePreview,
 		Title:        "Color Theme",
 		Subtitle:     subtitle,
 		InputEnabled: true,

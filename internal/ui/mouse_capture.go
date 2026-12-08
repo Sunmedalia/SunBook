@@ -279,7 +279,7 @@ func (a *App) mouseCaptureToggleHint() string {
 // scroll stay where they are.
 func (a *App) refreshSettingsMouseCapture() {
 	m := a.modal
-	if m == nil || m.Title != "Settings" {
+	if modalKindOf(m) != modalKindSettings {
 		return
 	}
 	detail := a.mouseCaptureLabel()

@@ -37,7 +37,7 @@ func (a *App) settings() {
 	if !a.markdownPreviewSyncScrollEnabled() {
 		mdSyncLabel = "Off"
 	}
-	a.setModal(&modal{Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
+	a.setModal(&modal{Kind: modalKindSettings, Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
 		Items: []item{
 			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
 			{Label: "File Icons…", Detail: files, Action: a.chooseFileIcons},
@@ -225,6 +225,7 @@ func (a *App) chooseFileIcons() {
 		})
 	}
 	a.setModal(&modal{
+		Kind:        modalKindIconPreview,
 		Title:       "File Icon Theme",
 		Subtitle:    subtitle,
 		Items:       choices,
@@ -266,6 +267,7 @@ func (a *App) chooseActionIcons() {
 		})
 	}
 	a.setModal(&modal{
+		Kind:        modalKindIconPreview,
 		Title:       "Button & Sidebar Icons",
 		Subtitle:    subtitle,
 		Items:       choices,

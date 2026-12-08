@@ -50,7 +50,7 @@ func (a *App) openNewModal(folder bool) {
 		}
 		raw := m.Input
 		if strings.TrimSpace(raw) == "" {
-			a.modal = nil
+			a.closeModal(true)
 			a.newUntitled(dir)
 			return
 		}
@@ -80,7 +80,7 @@ func (a *App) openNewModal(folder bool) {
 			a.showError(err)
 			return
 		}
-		a.modal = nil
+		a.closeModal(true)
 		a.expandAncestors(filepath.Dir(path))
 		a.scanTree()
 		a.refreshGit()
@@ -112,7 +112,7 @@ func (a *App) createFolder(m *modal, dir, raw string) {
 	if resolved, err := ws.EvalSymlinks(a.ctx, path); err == nil {
 		path = resolved
 	}
-	a.modal = nil
+	a.closeModal(true)
 	if a.withinRoot(path) {
 		a.expandAncestors(path)
 		a.treePath = path

@@ -105,7 +105,7 @@ func (a *App) workspaceReplace() {
 		}
 		a.setSearchQuery(m.Input)
 		a.stopWorkspaceSearch()
-		a.modal = nil
+		a.closeModal(true)
 		a.promptWorkspaceReplace(m.Input)
 	}
 	a.setModal(m)
@@ -130,7 +130,7 @@ func (a *App) promptWorkspaceReplace(query string) {
 	}
 	m.Accept = func(bool) {
 		replacement := m.Input
-		a.modal = nil
+		a.closeModal(true)
 		a.startWorkspaceReplacePreview(query, replacement, a.search.options)
 	}
 	a.setModal(m)

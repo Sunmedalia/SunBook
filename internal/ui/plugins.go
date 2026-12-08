@@ -600,6 +600,7 @@ func (a *App) runPluginLauncher() {
 		}
 	}
 	a.setModal(&modal{
+		Kind:         modalKindPluginCommands,
 		Title:        "Plugin Commands",
 		Subtitle:     sub,
 		Items:        items,
@@ -1489,7 +1490,7 @@ func (a *App) drawPlugins() {
 	if curY < r.Y+r.H {
 		x := r.X + 1
 		maxRight := r.X + r.W
-		if w := a.drawFittedButton(x, curY, maxRight, "plugins.store", "Store", "Store", "Browse GitHub plugin store (s)", a.modal != nil && a.modal.Store != nil); w > 0 {
+		if w := a.drawFittedButton(x, curY, maxRight, "plugins.store", "Store", "Store", "Browse GitHub plugin store (s)", modalKindOf(a.modal) == modalKindPluginStore); w > 0 {
 			x += w + 1
 		}
 		if w := a.drawFittedButton(x, curY, maxRight, "plugins.install", "Local", "Local", "Install a local plugin folder (i)", false); w > 0 {
@@ -1501,7 +1502,7 @@ func (a *App) drawPlugins() {
 				runLabel = a.actionLabel("plugins.run", "Cmds", false)
 			}
 			if x+text.Width(runLabel, 4)+2 <= maxRight {
-				a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", a.modal != nil && a.modal.Title == "Plugin Commands")
+				a.drawButton(x, curY, runLabel, "plugins.run", "Run a command from any ready plugin", modalKindOf(a.modal) == modalKindPluginCommands)
 			}
 		}
 		curY++

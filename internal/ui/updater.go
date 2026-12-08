@@ -673,6 +673,7 @@ func (a *App) showAppUpdateModal() {
 	}
 
 	m := &modal{
+		Kind:     modalKindAppUpdate,
 		Title:    "SunBook Update",
 		Subtitle: a.appUpdateSubtitle(),
 		Items:    items,
@@ -793,7 +794,7 @@ func (a *App) appUpdateMouse(m *modal, x, y int, fresh bool, wheel int) bool {
 			case "stop-daemons":
 				a.stopOtherIdleDaemonsForUpdate()
 			case "close":
-				a.modal = nil
+				a.dismissModal()
 			}
 			return true
 		}

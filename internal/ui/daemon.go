@@ -295,8 +295,8 @@ func (a *App) attachClient(ev AttachEvent) {
 	}
 
 	// Dismiss a stale exit confirmation modal if the previous client disconnected while it was open.
-	if a.modal != nil && a.modal.ExitPrompt {
-		a.modal = nil
+	if modalKindOf(a.modal) == modalKindExitPrompt {
+		a.closeModal(false)
 	}
 
 	targetDir := canonicalFSPath(ev.TargetDir)
@@ -367,8 +367,8 @@ func (a *App) releaseAttachedScreen(reason, message string, exitCode int, async 
 	a.scrollDrag = nil
 	a.dragDivider = nil
 	a.hoverDivider = nil
-	if a.modal != nil && a.modal.ExitPrompt {
-		a.modal = nil
+	if modalKindOf(a.modal) == modalKindExitPrompt {
+		a.closeModal(false)
 	}
 	if oldScreen == nil || oldScreen == a.detachedScreen {
 		return
@@ -578,6 +578,7 @@ func (a *App) promptDaemonExit() {
 		name = a.root
 	}
 	a.setModal(&modal{
+		Kind:       modalKindExitPrompt,
 		Title:      "Exit SunBook",
 		AutoHeight: true,
 		ExitPrompt: true,

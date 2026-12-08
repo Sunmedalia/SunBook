@@ -146,7 +146,7 @@ func (a *App) renameExplorerSelected() {
 		}
 		dst := a.resolveTargetPath(filepath.Dir(src), raw)
 		if dst == src {
-			a.modal = nil
+			a.closeModal(true)
 			return
 		}
 		if !a.withinRoot(dst) || dst == a.root {
@@ -195,7 +195,7 @@ func (a *App) renameExplorerSelected() {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		a.remapOpenPaths(src, dst, isDir)
 		a.expandAncestors(filepath.Dir(dst))
 		a.treePath = dst
@@ -334,7 +334,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		if !copyMode {
 			a.remapOpenPaths(src, dst, isDir)
 		}

@@ -320,7 +320,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 	resolved = a.canonicalFolderPath(resolved)
 	if resolved == a.canonicalFolderPath(a.root) {
 		if !a.readOnly {
-			a.modal = nil
+			a.closeModal(true)
 			a.notify("Already open: " + filepath.Base(resolved))
 			return nil
 		}
@@ -328,7 +328,7 @@ func (a *App) openWorkspaceFolder(path string) error {
 		return nil
 	}
 	if a.isFolderTrusted(resolved) {
-		a.modal = nil
+		a.closeModal(true)
 		a.confirmAndSwitchWorkspace(resolved, false, false)
 		return nil
 	}

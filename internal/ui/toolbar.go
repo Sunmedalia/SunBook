@@ -343,7 +343,7 @@ func (a *App) drawToolbar() {
 		actions = append(actions, struct {
 			label, id, hint        string
 			active, iconOnly, core bool
-		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false, false})
+		}{pluginLabel, "plugins.run", pluginHint, modalKindOf(a.modal) == modalKindPluginCommands || a.pluginPreview() != nil, false, false})
 	}
 	helpLabel := a.actionLabel("app.help", "Help", a.cfg.CompactUI || w < 40)
 	moreLabel := a.actionLabel("app.commands", "More", true)

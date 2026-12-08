@@ -889,7 +889,7 @@ func (a *App) compactPrompt(title, initial, placeholder string, submit func(stri
 			m.Hint = "Enter a filename, or Esc to cancel"
 			return
 		}
-		a.modal = nil
+		a.closeModal(true)
 		submit(m.Input)
 	}
 	a.setModal(m)
@@ -938,6 +938,9 @@ func (a *App) filterModal() {
 	if m == nil {
 		return
 	}
+	if m.Content != nil && m.Content.Filter(a, m) {
+		return
+	}
 	if m.Open != nil {
 		a.updateOpenModal(m)
 		return
@@ -963,6 +966,9 @@ func (a *App) filterModal() {
 	if m.Changed != nil {
 		m.Changed(m.Input)
 	}
+	if m.Content != nil {
+		m.Content.OnSelectionChanged(a, m, true)
+	}
 	a.syncPickerPreview(m)
 	resetFontPreviewScroll(m)
 	resetIconPreviewScroll(m)
@@ -971,6 +977,9 @@ func (a *App) filterModal() {
 func (a *App) modalInsert(s string) {
 	m := a.modal
 	if m == nil || !m.InputEnabled {
+		return
+	}
+	if m.Content != nil && m.Content.InsertText(a, m, s) {
 		return
 	}
 	if m.Open != nil && m.Open.EditingPath {
@@ -992,7 +1001,7 @@ func (a *App) modalAccept() {
 	}
 	s := m.Input
 	idx := m.Selected
-	a.modal = nil
+	a.closeModal(true)
 	if m.Submit != nil {
 		m.Submit(s, idx)
 	} else if idx >= 0 && idx < len(m.Visible) && m.Visible[idx].Action != nil {
@@ -1004,6 +1013,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	m := a.modal
 	if m.Secret && name == "ctrl+d" && m.ClearSecret != nil {
 		m.ClearSecret()
+		return
+	}
+	if m.Content != nil && m.Content.HandleKey(a, m, e, name) {
 		return
 	}
 	if m.FindNavigate != nil {
@@ -1065,6 +1077,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	}
 	switch name {
 	case "ctrl+up":
+		if m.Content != nil && m.Content.ScrollSecondary(a, m, -1) {
+			return
+		}
 		if m.Preview != nil && m.Preview.Rect.H > 0 {
 			a.scrollPickerPreview(m, -1)
 			return
@@ -1084,6 +1099,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		m.BodyTop = max(0, m.BodyTop-1)
 		return
 	case "ctrl+down":
+		if m.Content != nil && m.Content.ScrollSecondary(a, m, 1) {
+			return
+		}
 		if m.Preview != nil && m.Preview.Rect.H > 0 {
 			a.scrollPickerPreview(m, 1)
 			return
@@ -1126,6 +1144,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, m.Selected-1)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
+			}
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
@@ -1140,6 +1161,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+1)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
+			}
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
@@ -1154,6 +1178,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, m.Selected-10)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
+			}
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
@@ -1168,6 +1195,9 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = min(len(m.Visible)-1, m.Selected+10)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
+			}
 			a.syncPickerPreview(m)
 			if m.Selected != prev {
 				resetFontPreviewScroll(m)
