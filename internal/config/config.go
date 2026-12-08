@@ -263,10 +263,7 @@ type Config struct {
 }
 
 func Default() Config {
-	sh := os.Getenv("SHELL")
-	if sh == "" {
-		sh = "/bin/sh"
-	}
+	sh := terminal.DefaultShell()
 	return Config{ActivityIcons: "auto", FileIcons: "auto", FontDisplay: DefaultFontDisplay().Name, WordWrap: "off", AutoPairs: true, RestoreSession: true, MouseCapture: true, CopyModeNativeSheet: CopyModeNativeSheetOff, CompactUI: true, TabSize: 4, InsertSpaces: true, Shell: sh, TerminalScrollback: 10000, Theme: ThemePresets()[0].Theme, Keybindings: map[string]string{}, Servers: map[string]Server{
 		"go": {Command: "gopls"},
 		"python": {
@@ -411,7 +408,7 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
 	}
 	if c.Shell == "" {
-		c.Shell = "/bin/sh"
+		c.Shell = terminal.DefaultShell()
 	}
 	if c.TerminalScrollback == 0 {
 		c.TerminalScrollback = 10000
@@ -422,11 +419,11 @@ func Load(path string) (Config, error) {
 	if err = c.normalizeSSH(); err != nil {
 		return c, err
 	}
-	if err = validateToolsMap("tools", c.Tools); err != nil {
+	if err = validateToolsMap("tools", c.Tools, false); err != nil {
 		return c, err
 	}
 	for host, hc := range c.SSH.Hosts {
-		if err = validateToolsMap("ssh.hosts."+host+".tools", hc.Tools); err != nil {
+		if err = validateToolsMap("ssh.hosts."+host+".tools", hc.Tools, true); err != nil {
 			return c, err
 		}
 	}
@@ -663,6 +660,17 @@ func (c Config) ToolResolverConfig(host string, disableSystemProbe bool) toolpat
 // must be a bare command name, absolute path, or ~/path so diagnostics and
 // execution never diverge across working directories.
 func ValidateToolOverridePath(toolID, raw string) error {
+	return validateToolOverridePath(toolID, raw, false)
+}
+
+// ValidateRemoteToolOverridePath validates a tool override path targeting a
+// remote SSH host, accepting POSIX absolute paths (such as /usr/local/bin/rg)
+// even when SunBook runs on Windows.
+func ValidateRemoteToolOverridePath(toolID, raw string) error {
+	return validateToolOverridePath(toolID, raw, true)
+}
+
+func validateToolOverridePath(toolID, raw string, allowPOSIXAbs bool) error {
 	s := strings.TrimSpace(raw)
 	if s == "" || toolID == "ruff" {
 		return nil
@@ -673,15 +681,15 @@ func ValidateToolOverridePath(toolID, raw string) error {
 	if !strings.ContainsRune(s, '/') && (filepath.Separator == '/' || !strings.ContainsRune(s, filepath.Separator)) {
 		return nil
 	}
-	if filepath.IsAbs(s) {
+	if filepath.IsAbs(s) || (allowPOSIXAbs && strings.HasPrefix(s, "/")) {
 		return nil
 	}
 	return fmt.Errorf("tools.%s must be a bare command name, absolute path, or ~/path (relative paths are not allowed)", toolID)
 }
 
-func validateToolsMap(prefix string, tools map[string]string) error {
+func validateToolsMap(prefix string, tools map[string]string, allowPOSIXAbs bool) error {
 	for id, raw := range tools {
-		if err := ValidateToolOverridePath(id, raw); err != nil {
+		if err := validateToolOverridePath(id, raw, allowPOSIXAbs); err != nil {
 			return fmt.Errorf("%s.%s: %w", prefix, id, err)
 		}
 	}

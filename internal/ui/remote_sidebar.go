@@ -54,7 +54,7 @@ func (a *App) remoteRows() []remoteRow {
 		rows = append(rows, remoteRow{
 			Kind:   "action",
 			Label:  "  Open Remote Folder…",
-			Detail: filepath.Base(a.root),
+			Detail: a.pathBase(a.root),
 			Action: a.openFolder,
 		})
 		rows = append(rows, remoteRow{

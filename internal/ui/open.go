@@ -214,9 +214,9 @@ func splitOpenLocation(s string) (string, int, int) {
 	return strings.Join(parts[:len(parts)-1], ":"), last, 1
 }
 func openPath(base, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if rest, ok := splitHomePrefix(path); ok {
 		if home, e := os.UserHomeDir(); e == nil {
-			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+			path = filepath.Join(home, rest)
 		}
 	}
 	if !filepath.IsAbs(path) {
@@ -226,15 +226,15 @@ func openPath(base, path string) string {
 }
 
 func (a *App) resolveOpenPath(base, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if rest, ok := a.splitHomePrefix(path); ok {
 		if home, e := a.workspace().HomeDir(a.ctx); e == nil && home != "" {
-			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+			path = a.pathJoin(home, rest)
 		}
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(base, path)
+	if !a.pathIsAbs(path) {
+		path = a.pathJoin(base, path)
 	}
-	return filepath.Clean(path)
+	return a.pathClean(path)
 }
 func fileRank(path, query string) (int, bool) {
 	path = strings.ToLower(filepath.ToSlash(path))
@@ -554,8 +554,8 @@ func (a *App) updateOpenModal(m *modal) {
 		}
 		matched := false
 		for _, path := range extra {
-			rel, _ := filepath.Rel(a.root, path)
-			if exact(path, rel, filepath.Base(path)) {
+			rel, _ := a.pathRel(a.root, path)
+			if exact(path, rel, a.pathBase(path)) {
 				matched = true
 				break
 			}
@@ -590,9 +590,9 @@ func (a *App) updateOpenModal(m *modal) {
 				continue
 			}
 			seen[path] = true
-			rel, _ := filepath.Rel(a.root, path)
-			key := strings.ToLower(filepath.ToSlash(rel))
-			consider(path, rel, key, filepath.Base(key))
+			rel, _ := a.pathRel(a.root, path)
+			key := strings.ToLower(a.pathToSlash(rel))
+			consider(path, rel, key, a.pathBase(key))
 		}
 		for i, path := range index.Paths {
 			if seen[path] || i > 0 && index.Paths[i-1] == path {
@@ -603,14 +603,14 @@ func (a *App) updateOpenModal(m *modal) {
 		best := top.sorted()
 		m.Visible = nil
 		for _, r := range best {
-			detail := filepath.ToSlash(filepath.Dir(r.rel))
+			detail := a.pathToSlash(a.pathDir(r.rel))
 			if detail == "." {
 				detail = "workspace"
 			}
 			if _, ok := recent[r.path]; ok {
 				detail = "recent · " + detail
 			}
-			label := filepath.Base(r.path)
+			label := a.pathBase(r.path)
 			m.Visible = append(m.Visible, item{Label: label, Detail: detail, Path: r.path, Matches: fuzzyMatchPositions(label, query)})
 		}
 		m.Empty = "No matching files"
@@ -623,10 +623,10 @@ func (a *App) updateOpenModal(m *modal) {
 	} else {
 		path := query
 		expanded := a.resolveOpenPath(s.Dir, path)
-		dir, leaf := filepath.Dir(expanded), filepath.Base(expanded)
+		dir, leaf := a.pathDir(expanded), a.pathBase(expanded)
 		if path == "" {
 			dir, leaf = s.Dir, ""
-		} else if strings.HasSuffix(path, "/") || path == "~" {
+		} else if a.hasTrailingPathSep(path) || path == "~" {
 			dir, leaf = expanded, ""
 		}
 		m.Subtitle = dir
@@ -637,8 +637,8 @@ func (a *App) updateOpenModal(m *modal) {
 		m.Visible = nil
 		ranker := newFileRanker(leaf)
 		rank := func(name string) (int, bool) {
-			name = strings.ToLower(filepath.ToSlash(name))
-			return ranker.rank(name, filepath.Base(name))
+			name = strings.ToLower(a.pathToSlash(name))
+			return ranker.rank(name, a.pathBase(name))
 		}
 		var scores []int
 		for _, entry := range s.Entries {
@@ -652,7 +652,7 @@ func (a *App) updateOpenModal(m *modal) {
 			if entry.Dir {
 				detail = "folder"
 			}
-			score, _ := rank(filepath.Base(entry.Path))
+			score, _ := rank(a.pathBase(entry.Path))
 			m.Visible = append(m.Visible, item{Label: label, Detail: detail, Path: entry.Path, Dir: entry.Dir})
 			scores = append(scores, score)
 		}
@@ -714,12 +714,20 @@ func (a *App) readOpenDirectory(m *modal, dir string) {
 	m.Visible = nil
 	m.Empty = "Reading folder…"
 	ws := a.workspace()
+	usePOSIX := a.usesRemotePOSIXPaths()
 	go func() {
 		entries, e := ws.ReadDir(a.ctx, dir)
 		var files []openEntry
 		if e == nil {
 			for _, d := range entries {
-				files = append(files, openEntry{d.Name, filepath.Join(dir, d.Name), d.IsDir})
+				entryPath := filepath.Join(dir, d.Name)
+				if usePOSIX {
+					entryPath = strings.TrimRight(dir, "/") + "/" + d.Name
+					if dir == "/" {
+						entryPath = "/" + d.Name
+					}
+				}
+				files = append(files, openEntry{d.Name, entryPath, d.IsDir})
 			}
 		}
 		a.post(func() {
@@ -753,8 +761,8 @@ func (a *App) completeOpen(m *modal) {
 		if s.Quick {
 			base = a.root
 		}
-		rel, _ := filepath.Rel(base, it.Path)
-		m.Input = filepath.ToSlash(rel)
+		rel, _ := a.pathRel(base, it.Path)
+		m.Input = a.pathToSlash(rel)
 		if line > 0 {
 			m.Input += fmt.Sprintf(":%d:%d", line, col)
 		}
@@ -795,7 +803,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		}
 		if trimmed != "" {
 			literal := a.resolveOpenPath(s.Dir, trimmed)
-			explicitDir := hasTrailingPathSeparator(trimmed) || trimmed == ".." || trimmed == "." || trimmed == "~"
+			explicitDir := a.hasTrailingPathSep(trimmed) || trimmed == ".." || trimmed == "." || trimmed == "~"
 			if target == "" || explicitDir {
 				if st, e := ws.Stat(a.ctx, literal); e == nil && st.IsDir {
 					target = literal
@@ -818,15 +826,15 @@ func (a *App) acceptOpen(m *modal, split bool) {
 	}
 	query, line, col := splitOpenLocation(strings.TrimSpace(m.Input))
 	// A literal filename ending in :digits takes precedence over the jump suffix.
-	rel, _ := filepath.Rel(s.Dir, path)
-	if path != "" && (m.Input == path || m.Input == filepath.Base(path) || m.Input == rel) {
+	rel, _ := a.pathRel(s.Dir, path)
+	if path != "" && (m.Input == path || m.Input == a.pathBase(path) || m.Input == rel) {
 		line, col = 0, 0
 	}
 	trimmedInput := strings.TrimSpace(m.Input)
 	literal := a.resolveOpenPath(s.Dir, trimmedInput)
 	if st, e := ws.Stat(a.ctx, literal); trimmedInput != "" && e == nil {
 		if st.IsDir {
-			if split && !s.Quick && (path == "" || s.Loading || hasTrailingPathSeparator(trimmedInput)) {
+			if split && !s.Quick && (path == "" || s.Loading || a.hasTrailingPathSep(trimmedInput)) {
 				a.openFolderFromModal(m, literal)
 				return
 			}
@@ -869,7 +877,7 @@ func (a *App) acceptOpen(m *modal, split bool) {
 		a.enterOpenDirectory(m, path)
 		return
 	}
-	if st, e := ws.Stat(a.ctx, filepath.Dir(path)); e != nil {
+	if st, e := ws.Stat(a.ctx, a.pathDir(path)); e != nil {
 		m.Hint = e.Error()
 		return
 	} else if !st.IsDir {
@@ -975,7 +983,7 @@ func (a *App) openParent(m *modal) {
 	if dir == "" {
 		dir = s.Dir
 	}
-	if parent := filepath.Dir(dir); parent != dir {
+	if parent := a.pathDir(dir); parent != dir {
 		a.enterOpenDirectory(m, parent)
 	}
 }
@@ -1168,7 +1176,7 @@ func (a *App) drawOpenNavigation(m *modal, r rect) {
 		disabled bool
 		primary  bool
 	}{
-		{s.UpRect, upLabel, filepath.Dir(s.ReadDir) == s.ReadDir, false},
+		{s.UpRect, upLabel, a.pathDir(s.ReadDir) == s.ReadDir, false},
 		{s.GoRect, "Go", false, false},
 	}
 	if folderWidth > 0 {

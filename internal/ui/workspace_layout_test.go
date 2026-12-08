@@ -111,7 +111,7 @@ func TestTabDropCreatesSplitAndOpensInExistingGroup(t *testing.T) {
 }
 func TestTerminalDockResizesWithoutRestartAndKeepsComparisonInsideEditor(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 	session := a.term

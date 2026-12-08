@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- **原生 Windows x86-64（`sunbook.exe`）正式支持**：
+  - **内置终端纯 Go ConPTY 引擎与异步无阻塞关闭（`internal/terminal`）**：基于 `golang.org/x/sys/windows` 实现零 CGO 的 `CreatePseudoConsole`、`UpdateProcThreadAttribute`、`CreateJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与可取消的 `FILE_FLAG_OVERLAPPED` 命名管道输入端（`CancelIoEx`），确保 `CloseAsync()` 在存在挂起输入写入或活跃子进程时立即返回并在后台干净回收；支持按 `pwsh.exe` → `powershell.exe` → `%COMSPEC%` → `cmd.exe` 自动探测默认 Shell，并支持按远端 PTY 目标 OS 解析 OSC 7 工作目录与 OSC 8 `file:` 超链接。
+  - **原生 Win32 剪贴板与系统监控（`internal/clipboard` / `internal/sysmetrics` / `plugins/system-monitor`）**：通过 `user32.dll`/`kernel32.dll`（隐藏 `HWND_MESSAGE` 属主窗口、`CF_UNICODETEXT` 与先分配后清空事务）提供零外部命令依赖的 Unicode 剪贴板读写；使用原生 Win32 API（`RtlGetVersion`、`NtQuerySystemInformation`、`GlobalMemoryStatusEx`、`GetLogicalDriveStringsW`/`GetDiskFreeSpaceExW`、`CreateToolhelp32Snapshot`/`GetProcessTimes`/`GetProcessMemoryInfo`）提供 CPU（含每核）、内存/分页文件、磁盘卷与 Top 3 进程监控。
+  - **崩溃可恢复的 Windows 自更新与 `LockFileEx` 文件锁（`internal/updater` / `cmd/sunbook`）**：支持 `sunbook_<ver>_windows_amd64.zip`（单文件 `sunbook.exe` + PE `MZ` 校验）在线自更新；以内核 `LockFileEx` 替代易残留的 `O_EXCL` 锁文件（进程崩溃/强杀后由内核自动释放），并引入持久化原子 JSON 替换日志（`.<exe>.swap.json`）与脱离进程 helper（`--internal-updater-swap`）在两次改名间中断或回滚失败时保持可恢复性与错误透传。
+  - **跨 OS Remote-SSH、LSP URI 与工作区路径规范化（`internal/lsp` / `internal/ui` / `internal/remote` / `internal/config` / `internal/workspace`）**：`URIForOS`/`PathForOS` 完整支持 RFC 8089 Windows 盘符与 UNC `file://` URI 并保留远端 POSIX 字面反斜杠文件名；Remote-SSH `SSH_ASKPASS` 在 Windows 上使用 `127.0.0.1:0` 回环 TCP + 256-bit 常量时间鉴权令牌并禁用不兼容的 `ControlMaster`；Explorer（打开/重命名/移动/复制/删除）、Save As、补全目录索引与 `ssh.hosts.<host>.tools` 统一遵循目标工作区 OS 路径规则；缓存 `LocalBackend.Target()` 消除 Windows 高频路径辅助函数重复触发 `exec.LookPath` 的性能开销。
+  - **原生插件与 PE 发行打包、三平台 CI/Release（`cmd/winres` / `cmd/pluginpack` / `scripts/` / `.github/workflows/`）**：新增零依赖 PE `VS_VERSIONINFO` 生成器（`cmd/winres`）与 `make build-windows`；插件宿主支持 Windows 重解析点校验、Job Object 隔离与 `.exe` 回退，原生插件打包扩展至 `windows/amd64` 与 `windows/arm64`；发布流水线新增 `sunbook_0.6.0_windows_amd64.zip` 与 PE 头/资源校验，CI 扩展为 Linux / macOS / Windows 三平台完整测试与单文件归档验证。
+
+## 0.5.9
+
+- **LSP 与代码补全精准度、符号覆盖率全面优化（`internal/lsp` / `internal/syntax` / `internal/ui`）**：
+  - **完整 LSP 3.17 补全管线与异步延迟导入**：补全 `initialize` 能力声明（`dynamicRegistration`、`contextSupport`、`itemDefaults`、`labelDetailsSupport`、`deprecatedSupport`、`resolveSupport`、`workDoneProgress` 等），支持 `itemDefaults.editRange`/`data` 继承、动态注册/注销（含 `documentSelector` 与否定字符类 `[!...]`）、`$/progress` 索引状态显示以及遵循 LSP 3.17 Position 规范的 `lsp.Edits()`；接受补全时同步提交主编辑并异步执行 `completionItem/resolve` 补写 `additionalTextEdits`，按已同步 `didChange` 的服务端文档版本解析并仅重放快照之后的新增编辑，支持无后续按键时的单步 Undo/Redo 合并、非活动分屏光标单次映射以及导入抵达后自动重发受影响的成员补全请求。
+  - **高覆盖 AST 符号提取与纯净本地补全**：Tree-sitter 符号提取升级为声明优先的两阶段遍历（上限提升至 60,000 节点 / 2,500 符号），补齐 Go/Python/JS/TS/TSX/Rust/C 结构体字段、方法、嵌入成员与接收者 `Owner` 元数据，保留完整 Unicode 标识符并区分包级变量与函数局部变量；新增跨语言家族隔离、携带跨窗口词法状态的去注释/去字符串代码扫描器及有界异步同目录 AST 缓存（兼容本地与 Remote-SSH），LSP 活跃时严格隔离本地扫描结果，匹配排序采用分层比较器完整保留 LSP `SortText` 与 `Preselect` 并用删除线标识废弃项。
+- **6 层分层工具与语言服务器解析及隔离式托管安装器（`internal/toolpath` / `internal/toolmgr` / `internal/ui` / Remote-SSH）**：
+  - **统一 6 层可执行文件解析**：按显式覆盖（`servers.<lang>.command` / `tools.<name>` / 每 SSH 主机覆盖）→ 受信任项目本地环境（`.venv`/`venv`/`node_modules/.bin`）→ `extraPaths` → 进程/守护进程附着客户端 `$PATH` → SunBook 托管目录 → 懒加载登录 Shell 与常见工具链探测（`uv`/`pyenv`/`conda`/`mise`/`asdf`/`nvm`/`fnm`/`pnpm`/`bun`/`go`/`cargo`/Homebrew/可选 Mason）解析全部工具与 LSP，并合成子进程 `PATH`；新增内置服务器回退链（如 Python 默认 `pyright-langserver` → `basedpyright-langserver` → `pylsp`）、`disabled` 开关与每 SSH 主机独立配置。
+  - **可配置隔离式托管安装器与 TUI 管理面板**：支持无 Shell 策略（`uv-venv`、`python-venv`、`npm-prefix`、`go-install`、`github-release` 含 `gh-proxy`/SHA-256 校验与事务化符号链接回滚），可通过 `toolRecipes` / `toolCatalogDisableBuiltin` 自定义安装目录；新增 `F1 → Tools: Manage Language Servers & Tools…`、Extra PATH 编辑器、安装目录与探测选项、缺失 LSP 可操作提示、热重载自动重试、升级版 `sunbook --doctor` 报告及完整的 Remote-SSH 工具解析/安装/取消 RPC。
+
 ## 0.5.8
 
 - **无边框原生复制画布（Native Copy Sheet，`Alt+C` / `n` / 状态栏 `SHEET`）**：为禁用或屏蔽 OSC 52 的浏览器 SSH 终端（如阿里云 Workbench `xterm.js`）提供与有界内容复制模式（`Alt+M`）无缝衔接的原生复制通道。打开后自动隐藏边栏、行号、分屏线与滚动条并临时关闭鼠标上报（不改写用户保存的 `mouseCapture` 配置），以 `DECSTBM` + `DECAWM` 宿主终端原生软换行与相对 `\r\n` 输出纯净内容，保证浏览器原生拖选跨行长命令、URL、中文及多码点 Emoji 时不插多余换行、不产生空行或覆盖续行，且后台终端刷新与定时器零字节输出不打断浏览器选区；支持 `↑/↓/PgUp/PgDn/Home/End` 统一边界分页、`w` 折行切换与水平平移、`Esc/Enter/q/Alt+C/Alt+M` 关闭并退出 Copy Mode、`Backspace/b` 返回 Copy Mode 继续选区，并在打开期间隔离 `Ctrl+C`、按键与粘贴输入，同时保留 Terminal Find 浮层的 `Alt+C` 大小写切换优先级。

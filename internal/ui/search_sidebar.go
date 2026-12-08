@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -32,8 +31,8 @@ func (a *App) searchRows() []sidebarRow {
 	last := ""
 	for i, h := range a.search.results {
 		if h.Path != last {
-			rel, _ := filepath.Rel(a.root, h.Path)
-			rows = append(rows, sidebarRow{Label: filepath.ToSlash(rel), Group: h.Path, Heading: true, Index: counts[h.Path]})
+			rel, _ := a.pathRel(a.root, h.Path)
+			rows = append(rows, sidebarRow{Label: a.pathToSlash(rel), Group: h.Path, Heading: true, Index: counts[h.Path]})
 			last = h.Path
 		}
 		if !a.search.collapsed[h.Path] {
@@ -116,7 +115,7 @@ func (a *App) drawSearchSidebar() {
 			if a.search.collapsed[row.Group] {
 				prefix = "▸ "
 			}
-			name := filepath.Base(row.Group)
+			name := a.pathBase(row.Group)
 			style := a.sidebarBand(y).Bold(true)
 			countX := a.sidebarCount(r.X+r.W-1, y, fmt.Sprint(row.Index), style)
 			a.put(r.X+1, y, 2, prefix, style)

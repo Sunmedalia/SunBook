@@ -451,7 +451,7 @@ func (a *App) stopLanguageServer(key string) {
 	for _, uri := range staleURIs {
 		var doc *editor.Document
 		for _, d := range a.docs {
-			if d != nil && lsp.URI(d.Path) == uri {
+			if d != nil && a.lspURI(d.Path) == uri {
 				doc = d
 				break
 			}

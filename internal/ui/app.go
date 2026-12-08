@@ -180,17 +180,18 @@ type App struct {
 	focus, panel                               string
 	panelVisible                               bool
 	explorerState
-	modal         *modal
-	pickerCache   *pickerPreviewCache
-	overlays      overlayCompositor
-	commands      []command
-	bindings      map[string]string
-	message       string
-	prefix        string
-	messageUntil  time.Time
-	quit          bool
-	clipboard     clipboard.Clipboard
-	clipboardJobs []func()
+	modal            *modal
+	pickerCache      *pickerPreviewCache
+	overlays         overlayCompositor
+	commands         []command
+	bindings         map[string]string
+	message          string
+	prefix           string
+	messageUntil     time.Time
+	quit             bool
+	clipboard        clipboard.Clipboard
+	clipboardWriteFn func(string) bool
+	clipboardJobs    []func()
 	lspState
 	highlight          map[*editor.Document]highlights
 	highlightPending   map[*editor.Document]int
@@ -1051,9 +1052,9 @@ func (a *App) saved(d *editor.Document) {
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
 	if d.Path != "" {
-		a.invalidateDirSymbols(filepath.Dir(d.Path))
+		a.invalidateDirSymbols(a.pathDir(d.Path))
 	}
-	if filepath.Base(d.Path) == ".editorconfig" {
+	if a.pathBase(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
 	}
@@ -1077,10 +1078,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		if !filepath.IsAbs(s) {
-			s = filepath.Join(dir, s)
+		if !a.pathIsAbs(s) {
+			s = a.pathJoin(dir, s)
 		}
-		s = filepath.Clean(s)
+		s = a.pathClean(s)
 		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
 			a.notify("Choose a new filename, or click the file or tab again to edit")
 			return
@@ -1120,7 +1121,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.renderCache().reset()
 			}
 			a.closeDocLSPBindings(d, old)
-			a.clearDocDiagnostics(d, lsp.URI(old))
+			a.clearDocDiagnostics(d, a.lspURI(old))
 			a.clearInlayHints(d)
 			delete(a.highlightPending, d)
 			a.commitEditorConfigSaveEdits(d, edits)
@@ -1135,7 +1136,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.notify("Choose a regular file path")
 				return
 			}
-			a.choose("Overwrite "+filepath.Base(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
+			a.choose("Overwrite "+a.pathBase(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
 			a.modal.Compact = true
 		} else {
 			finish()
@@ -1202,7 +1203,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 			}
 		}
 		a.closeDocLSPBindings(d, d.Path)
-		a.clearDocDiagnostics(d, lsp.URI(d.Path))
+		a.clearDocDiagnostics(d, a.lspURI(d.Path))
 		a.clearInlayHints(d)
 		delete(a.highlight, d)
 		delete(a.highlightPending, d)

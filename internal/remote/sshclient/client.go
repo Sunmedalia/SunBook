@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +28,9 @@ type ConnectOptions struct {
 	Target         sshcfg.Target
 	Config         config.Config
 	ToolResolver   *toolpath.Resolver
-	Version        string // e.g. "0.5.8"
+	Version        string // e.g. "0.6.0"
 	RawBuildID     string // e.g. "release" or "dev-a1b2c3d4"
-	ServerBuildID  string // e.g. "0.5.8" or "0.5.8-dev-a1b2c3d4"
+	ServerBuildID  string // e.g. "0.6.0" or "0.6.0-dev-a1b2c3d4"
 	ReleaseVersion string // non-empty only when ServerBuildID corresponds to a published release
 	CacheDir       string
 	SourceDir      string
@@ -115,7 +116,7 @@ func newSSHRunner(opts ConnectOptions, logs *LogBuffer) *sshRunner {
 		resolver: resolver,
 	}
 	r.refreshBinary()
-	if opts.Config.EffectiveSSHControlMaster() {
+	if runtime.GOOS != "windows" && opts.Config.EffectiveSSHControlMaster() {
 		dir := filepath.Join(os.TempDir(), fmt.Sprintf("sb-ctl-%d", os.Getuid()))
 		if err := os.MkdirAll(dir, 0700); err == nil {
 			_ = os.Chmod(dir, 0700)
@@ -463,7 +464,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*RemoteBackend, error) {
 		return nil, err
 	}
 	if opts.Version == "" {
-		opts.Version = "0.5.8"
+		opts.Version = "0.6.0"
 	}
 	if opts.ServerBuildID == "" {
 		opts.ServerBuildID = opts.Version

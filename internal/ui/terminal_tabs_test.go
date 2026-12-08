@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -9,8 +10,11 @@ import (
 )
 
 func TestTerminalSessionsKeepIndependentShellsOutputAndScrollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh terminal test")
+	}
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	first := a.terminalActive
 	first.session.Paste("SUNBOOK_TAB=first; printf 'FIRST_%s\\n' ready\n")
@@ -72,7 +76,7 @@ func TestTerminalSessionsKeepIndependentShellsOutputAndScrollback(t *testing.T) 
 
 func TestTerminalDropdownAnchorsScrollsAndConsumesInput(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	for range 3 {
 		a.newTerminal()
 	}

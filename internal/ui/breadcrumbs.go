@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/editor"
@@ -49,10 +48,10 @@ func (a *App) breadcrumbSegments(v *editor.View) []breadcrumbSegment {
 		segs = append(segs, breadcrumbSegment{text: "Untitled", kind: "file"})
 	} else {
 		displayPath := d.Path
-		if rel, err := filepath.Rel(a.root, d.Path); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel, err := a.pathRel(a.root, d.Path); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+a.pathSep()) {
 			displayPath = rel
 		}
-		rawParts := strings.Split(filepath.ToSlash(displayPath), "/")
+		rawParts := strings.Split(a.pathToSlash(displayPath), "/")
 		var parts []string
 		for _, p := range rawParts {
 			if p != "" && p != "." {

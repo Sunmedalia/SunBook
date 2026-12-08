@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -346,7 +347,7 @@ class ReleaseSigningTests(unittest.TestCase):
     def test_package_release_stamps_static_metadata_and_signing_keys(self) -> None:
         goos = subprocess.check_output(["go", "env", "GOOS"], cwd=REPO_ROOT, text=True).strip()
         goarch = subprocess.check_output(["go", "env", "GOARCH"], cwd=REPO_ROOT, text=True).strip()
-        if goos not in ("darwin", "linux") or goarch not in ("amd64", "arm64"):
+        if goos not in ("darwin", "linux", "windows") or goarch not in ("amd64", "arm64"):
             self.skipTest(f"unsupported host platform {goos}/{goarch}")
 
         k1 = "1" * 64
@@ -387,11 +388,17 @@ class ReleaseSigningTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            archive = out_dir / f"sunbook_0.5.9_{goos}_{goarch}.tar.gz"
-            self.assertTrue(archive.is_file())
-            with tarfile.open(archive, "r:gz") as bundle:
-                member = bundle.getmember("sunbook")
-                bin_bytes = bundle.extractfile(member).read()
+            if goos == "windows":
+                archive = out_dir / f"sunbook_0.5.9_{goos}_{goarch}.zip"
+                self.assertTrue(archive.is_file())
+                with zipfile.ZipFile(archive, "r") as bundle:
+                    bin_bytes = bundle.read("sunbook.exe")
+            else:
+                archive = out_dir / f"sunbook_0.5.9_{goos}_{goarch}.tar.gz"
+                self.assertTrue(archive.is_file())
+                with tarfile.open(archive, "r:gz") as bundle:
+                    member = bundle.getmember("sunbook")
+                    bin_bytes = bundle.extractfile(member).read()
             self.assertIn(b"SUNBOOK_BIN_META_V1:0.5.9:release:END_META", bin_bytes)
             self.assertIn(k1.encode("ascii"), bin_bytes)
             self.assertIn(k2.encode("ascii"), bin_bytes)

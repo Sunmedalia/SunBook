@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -337,7 +336,7 @@ func (a *App) comparisonKey(e *tcell.EventKey, name string) {
 	case "p", "alt+up":
 		a.nextComparisonChange(-1)
 	case "o":
-		a.showError(a.open(filepath.Join(c.Pair.Root, c.Pair.Path)))
+		a.showError(a.open(a.pathJoin(c.Pair.Root, c.Pair.Path)))
 	case "s":
 		a.comparisonHunkAction(false)
 	case "r":

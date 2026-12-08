@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -797,7 +796,7 @@ func (a *App) applyLocalCompletion(d *editor.Document, head, anchor int, memberC
 			Anchor:     anchor,
 			MemberCtx:  memberCtx,
 			Receiver:   receiver,
-			Dir:        filepath.Clean(filepath.Dir(d.Path)),
+			Dir:        a.pathClean(a.pathDir(d.Path)),
 			LangFamily: syntax.LanguageFamily(d.Path),
 			Manual:     manual,
 		}
@@ -900,10 +899,10 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 	// 2. Other open documents of the SAME code language family (AST declarations only).
 	openPaths := make(map[string]bool, len(a.docs))
 	if d.Path != "" {
-		openPaths[filepath.Clean(d.Path)] = true
+		openPaths[a.pathClean(d.Path)] = true
 	}
 	if syntax.IsCodeLanguage(d.Path) {
-		sameDir := filepath.Clean(filepath.Dir(d.Path))
+		sameDir := a.pathClean(a.pathDir(d.Path))
 		others := make([]*editor.Document, 0, len(a.docs))
 		for _, od := range a.docs {
 			if od == nil || od == d || od.Buffer == nil || od.Path == "" {
@@ -912,13 +911,13 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 			if !syntax.SameLanguageFamily(d.Path, od.Path) {
 				continue
 			}
-			openPaths[filepath.Clean(od.Path)] = true
+			openPaths[a.pathClean(od.Path)] = true
 			others = append(others, od)
 		}
 		// Prioritize open files in the same directory first.
 		sort.SliceStable(others, func(i, j int) bool {
-			di := filepath.Clean(filepath.Dir(others[i].Path)) == sameDir
-			dj := filepath.Clean(filepath.Dir(others[j].Path)) == sameDir
+			di := a.pathClean(a.pathDir(others[i].Path)) == sameDir
+			dj := a.pathClean(a.pathDir(others[j].Path)) == sameDir
 			return di && !dj
 		})
 		addedOther := 0
@@ -926,7 +925,7 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 			if i >= completionOtherDocMaxCount || addedOther >= completionOtherDocMaxSyms {
 				break
 			}
-			detail := filepath.Base(od.Path)
+			detail := a.pathBase(od.Path)
 			if detail == "" || detail == "." {
 				detail = "buffer"
 			}
@@ -962,7 +961,7 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 
 		// 3. Same-directory sibling same-language source files (async cached AST declarations).
 		for _, ds := range a.dirSymbolsFor(d) {
-			if openPaths[filepath.Clean(filepath.Join(sameDir, ds.FileBase))] {
+			if openPaths[a.pathClean(a.pathJoin(sameDir, ds.FileBase))] {
 				continue
 			}
 			sym := ds.Symbol

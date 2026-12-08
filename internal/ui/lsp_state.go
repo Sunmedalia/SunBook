@@ -415,7 +415,7 @@ func (a *App) notifyDocLSPSaved(d *editor.Document) bool {
 		return false
 	}
 	params := map[string]any{
-		"textDocument": map[string]string{"uri": lsp.URI(d.Path)},
+		"textDocument": map[string]string{"uri": a.lspURI(d.Path)},
 		"text":         d.Buffer.String(),
 	}
 	seen := map[*lsp.Client]bool{}
@@ -459,7 +459,7 @@ func (a *App) setServerDiagnostics(d *editor.Document, serverKey string, diag ls
 	a.ensureLSPStateMaps()
 	uri := diag.URI
 	if uri == "" && d != nil {
-		uri = lsp.URI(d.Path)
+		uri = a.lspURI(d.Path)
 	}
 	if uri == "" {
 		return
@@ -483,7 +483,7 @@ func (a *App) clearServerDiagnosticsForDoc(d *editor.Document, serverKey string)
 	if d == nil || d.Path == "" {
 		return
 	}
-	a.clearServerDiagnosticsForURI(lsp.URI(d.Path), d, serverKey)
+	a.clearServerDiagnosticsForURI(a.lspURI(d.Path), d, serverKey)
 }
 
 func (a *App) clearServerDiagnosticsForURI(uri string, d *editor.Document, serverKey string) {
@@ -510,7 +510,7 @@ func (a *App) clearServerDiagnosticsForURI(uri string, d *editor.Document, serve
 
 func (a *App) clearDocDiagnostics(d *editor.Document, uri string) {
 	if uri == "" && d != nil && d.Path != "" {
-		uri = lsp.URI(d.Path)
+		uri = a.lspURI(d.Path)
 	}
 	if d != nil && d.Buffer != nil && d.Buffer.Marks().HasMarks() {
 		d.Buffer.Marks().ClearNamespace(diagnosticMarkNamespace)
@@ -584,7 +584,7 @@ func (a *App) serverDiagnosticsForDoc(d *editor.Document, serverKey string) []ls
 	if d == nil || d.Path == "" {
 		return nil
 	}
-	uri := lsp.URI(d.Path)
+	uri := a.lspURI(d.Path)
 	if perServer := a.diagnosticsByServer[uri]; len(perServer) > 0 {
 		return perServer[serverKey].Diagnostics
 	}

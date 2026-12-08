@@ -66,11 +66,10 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	if a.diagnosticCache == nil {
 		a.diagnosticCache = make(map[*editor.Document]*diagnosticCache)
 	}
-	uri := lsp.URI(d.Path)
+	uri := a.lspURI(d.Path)
 	if byServer := a.diagnosticsByServer[uri]; len(byServer) > 0 {
 		return a.cachedPartitionedDiagnostics(d, uri, byServer)
 	}
-
 	c := a.diagnosticCache[d]
 	if c != nil && len(c.serverRevs) > 0 && d.Buffer != nil && d.Buffer.Marks().HasMarks() {
 		for key := range c.serverRevs {

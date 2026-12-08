@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -256,10 +255,7 @@ func TestSystemMonitorPluginStatusBarLayoutClickRefreshAndDisable(t *testing.T) 
 }
 
 func TestStatusBarWakeSkipsBusyPluginAndResumesWhenReady(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3(t)
 	a, _ := testApp(t)
 	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
 	a.plugins.Close()
@@ -766,10 +762,7 @@ func TestReconnectResumesLiveMetricsAndCancelsNonMetricsPendingSplit(t *testing.
 }
 
 func TestInlineCompletionStaleCallbackRespectsRequestOwnership(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3(t)
 	a, _ := testApp(t)
 	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
 	a.plugins.Close()
@@ -1030,10 +1023,7 @@ func TestPluginPopoverBottomRightLayoutTabsAndOutsideClickDismiss(t *testing.T) 
 }
 
 func TestPluginPopoverLiveRefreshRestartsAfterPause(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3(t)
 	a, _ := testApp(t)
 	srcDir := filepath.Join(t.TempDir(), "popover-live-restart")
 	if err := os.MkdirAll(srcDir, 0700); err != nil {
@@ -1138,10 +1128,7 @@ Plugin({"live": handle_live}).run()
 }
 
 func TestPluginPopoverRefreshStopsWhenResultOmitsPopover(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3(t)
 	a, _ := testApp(t)
 	srcDir := filepath.Join(t.TempDir(), "popover-nonpopover-refresh")
 	if err := os.MkdirAll(srcDir, 0700); err != nil {
@@ -1218,10 +1205,7 @@ Plugin({"dash": handle_dash}).run()
 }
 
 func TestPluginPopoverDocumentReadRefreshManualScheduledAndUnavailable(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := requirePython3(t)
 	a, _ := testApp(t)
 	srcDir := filepath.Join(t.TempDir(), "popover-doc-read")
 	if err := os.MkdirAll(srcDir, 0700); err != nil {

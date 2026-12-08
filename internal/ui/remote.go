@@ -25,9 +25,9 @@ type BuildInfo struct {
 }
 
 var currentBuildInfo = BuildInfo{
-	Version:       "0.5.8",
+	Version:       "0.6.0",
 	RawBuildID:    "dev",
-	ServerBuildID: "0.5.8-dev",
+	ServerBuildID: "0.6.0-dev",
 }
 
 // SetBuildInfo configures the version/build identity used when deploying remote servers.
@@ -593,14 +593,14 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 			remotePath = "/"
 		}
 	} else if strings.HasPrefix(remotePath, "~/") {
-		remotePath = filepath.Join(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
+		remotePath = a.pathJoin(rb.Target().Home, strings.TrimPrefix(remotePath, "~/"))
 	}
 
 	var openFile string
 	if st, err := rb.Stat(a.ctx, remotePath); err == nil {
 		if !st.IsDir {
 			openFile = remotePath
-			remotePath = filepath.Dir(remotePath)
+			remotePath = a.pathDir(remotePath)
 		}
 	} else {
 		// Fallback to remote home if requested path doesn't exist yet.

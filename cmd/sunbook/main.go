@@ -25,10 +25,11 @@ import (
 	"sunbook/internal/remote/sshcfg"
 	"sunbook/internal/terminal"
 	"sunbook/internal/ui"
+	"sunbook/internal/updater"
 )
 
 var (
-	version = "0.5.8"
+	version = "0.6.0"
 	buildID = "dev"
 )
 
@@ -129,6 +130,13 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == updater.SwapHelperArg {
+		if err := updater.RunSwapHelper(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	updater.EnableSwapHelper()
 	code, err := run()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sunbook:", err)

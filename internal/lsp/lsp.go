@@ -13,7 +13,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -184,14 +186,79 @@ func SymbolKindName(kind int) string {
 }
 
 func URI(path string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	return URIForOS(path, runtime.GOOS)
 }
+
+// URIForOS encodes a filesystem path as a file:// URI using the path semantics
+// of goos (RFC 8089 Windows drive/UNC paths when goos == "windows", POSIX paths
+// otherwise, preserving literal backslashes on POSIX).
+func URIForOS(path, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos == "windows" {
+		slashed := strings.ReplaceAll(path, `\`, "/")
+		if strings.HasPrefix(slashed, "//") {
+			rest := strings.TrimPrefix(slashed, "//")
+			host, tail, hasTail := strings.Cut(rest, "/")
+			if host != "" {
+				p := "/"
+				if hasTail {
+					p += tail
+				}
+				return (&url.URL{Scheme: "file", Host: host, Path: p}).String()
+			}
+		}
+		if len(slashed) >= 2 && isASCIILetter(slashed[0]) && slashed[1] == ':' {
+			slashed = "/" + slashed
+		}
+		return (&url.URL{Scheme: "file", Path: slashed}).String()
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
 func Path(uri string) string {
+	return PathForOS(uri, runtime.GOOS)
+}
+
+// PathForOS decodes a file:// URI into a filesystem path using the path
+// semantics of goos.
+func PathForOS(uri, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
 	u, e := url.Parse(uri)
-	if e != nil || u.Scheme != "file" || u.Host != "" && u.Host != "localhost" {
+	if e != nil || !strings.EqualFold(u.Scheme, "file") {
 		return ""
 	}
-	return filepath.FromSlash(u.Path)
+	if goos == "windows" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return `\\` + u.Host + strings.ReplaceAll(u.Path, "/", `\`)
+		}
+		p := u.Path
+		if len(p) >= 3 && p[0] == '/' && isASCIILetter(p[1]) && p[2] == ':' {
+			p = p[1:]
+		}
+		return strings.ReplaceAll(p, "/", `\`)
+	}
+	if u.Host != "" && u.Host != "localhost" {
+		return ""
+	}
+	return u.Path
+}
+
+func baseForOS(p, goos string) string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos == "windows" {
+		p = strings.ReplaceAll(p, `\`, "/")
+	}
+	return stdpath.Base(p)
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 func At(b *text.Buffer, p int) Position     { r, c := b.LSPPosition(p); return Position{r, c} }
 func Offset(b *text.Buffer, p Position) int { return b.LSPOffset(p.Line, p.Character) }
@@ -380,6 +447,7 @@ type Client struct {
 	requestID          uint64
 	done               chan struct{}
 	root               string
+	targetOS           string
 	settings           map[string]any
 	Capabilities       map[string]json.RawMessage
 	onDiagnostics      func(Diagnostics)
@@ -481,6 +549,31 @@ func (c *Client) SetInlayRefreshHandler(fn func()) {
 	c.handlerMu.Lock()
 	c.onInlayRefresh = fn
 	c.handlerMu.Unlock()
+}
+
+// TargetOS returns the OS path semantics used by this language server.
+func (c *Client) TargetOS() string {
+	if c != nil && c.targetOS != "" {
+		return c.targetOS
+	}
+	return runtime.GOOS
+}
+
+// URI encodes path for this language server's operating system.
+func (c *Client) URI(path string) string {
+	return URIForOS(path, c.TargetOS())
+}
+
+// Path decodes a file:// URI returned by this language server.
+func (c *Client) Path(uri string) string {
+	return PathForOS(uri, c.TargetOS())
+}
+
+func (c *Client) cleanPath(path string) string {
+	if c.TargetOS() != "windows" {
+		return stdpath.Clean(path)
+	}
+	return filepath.Clean(path)
 }
 
 // SetProgressHandler registers a callback invoked whenever active LSP
@@ -591,7 +684,7 @@ func StartWithOptions(parent context.Context, root string, s config.Server, opts
 		cancel()
 		return nil, e
 	}
-	client, err := startClient(ctx, cancel, root, chosen, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
+	client, err := startClient(ctx, cancel, root, runtime.GOOS, chosen, cmd, stderr, &transport{ReadCloser: out, writer: in}, cmd.Wait, nil, true, onDiagnostics, onMessage)
 	if err != nil {
 		return nil, err
 	}
@@ -608,15 +701,25 @@ func StartStream(parent context.Context, root string, s config.Server, rw io.Rea
 // StartStreamWithStderr initializes a stream-backed LSP client while attaching
 // a shared bounded stderr TailBuffer populated by remote stderr notifications.
 func StartStreamWithStderr(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	return StartStreamWithOS(parent, root, runtime.GOOS, s, rw, stderr, wait, closeExtra, onDiagnostics, onMessage)
+}
+
+// StartStreamWithOS initializes a stream-backed LSP client targeting targetOS
+// (for example, "linux" when a Windows client connects to a Remote-SSH Linux
+// language server) so file:// URIs use the server's path conventions.
+func StartStreamWithOS(parent context.Context, root, targetOS string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
-	return startClient(ctx, cancel, root, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
+	return startClient(ctx, cancel, root, targetOS, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
 }
 
 // testConnOpts allows white-box tests to attach jsonrpc2.ConnOpt hooks.
 var testConnOpts []jsonrpc2.ConnOpt
 
-func startClient(ctx context.Context, cancel context.CancelFunc, root string, s config.Server, cmd *exec.Cmd, stderr *TailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
+func startClient(ctx context.Context, cancel context.CancelFunc, root, targetOS string, s config.Server, cmd *exec.Cmd, stderr *TailBuffer, rw io.ReadWriteCloser, wait func() error, closeExtra func(), localPID bool, onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	c := &Client{rw: rw, ctx: ctx, cancel: cancel, cmd: cmd, stderr: stderr, closeExtra: closeExtra, root: root, targetOS: targetOS, settings: s.Settings, wake: make(chan struct{}, 1), active: make(chan struct{}, 8), done: make(chan struct{}), onDiagnostics: onDiagnostics, onMessage: onMessage}
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	opts = append(opts, testConnOpts...)
@@ -660,7 +763,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root string, s 
 	if localPID {
 		processID = os.Getpid()
 	}
-	params := map[string]any{"processId": processID, "rootUri": URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": URI(root), "name": filepath.Base(root)}}, "capabilities": map[string]any{
+	params := map[string]any{"processId": processID, "rootUri": c.URI(root), "clientInfo": map[string]any{"name": "SunBook", "version": "0.1.0"}, "workspaceFolders": []map[string]any{{"uri": c.URI(root), "name": baseForOS(root, c.targetOS)}}, "capabilities": map[string]any{
 		"general":   map[string]any{"positionEncodings": []string{"utf-16"}},
 		"window":    map[string]any{"workDoneProgress": true},
 		"workspace": map[string]any{"configuration": true, "workspaceFolders": true, "workspaceEdit": map[string]any{"documentChanges": true, "resourceOperations": []string{}}, "symbol": map[string]any{"dynamicRegistration": false}, "inlayHint": map[string]any{"refreshSupport": true}, "didChangeWatchedFiles": map[string]any{"dynamicRegistration": true}},
@@ -996,16 +1099,16 @@ func (c *Client) Open(path, lang, contents string, version int) {
 		if c.docLangs == nil {
 			c.docLangs = make(map[string]string)
 		}
-		c.docLangs[filepath.Clean(path)] = lang
+		c.docLangs[c.cleanPath(path)] = lang
 		c.handlerMu.Unlock()
 	}
-	c.Notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": URI(path), "languageId": lang, "version": version, "text": contents}})
+	c.Notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": c.URI(path), "languageId": lang, "version": version, "text": contents}})
 }
 func (c *Client) Change(path, contents string, version int) {
 	c.change(path, version, []ContentChange{{Text: contents}})
 }
 func (c *Client) change(path string, version int, changes []ContentChange) {
-	params := &didChangeParams{TextDocument: versionedDocument{URI: URI(path), Version: version}, ContentChanges: changes}
+	params := &didChangeParams{TextDocument: versionedDocument{URI: c.URI(path), Version: version}, ContentChanges: changes}
 	if !c.enqueue(job{method: "textDocument/didChange", changePath: path, params: params}) && c.ctx.Err() == nil {
 		c.fail("Language server change queue overflow")
 	}
@@ -1038,10 +1141,10 @@ func (c *Client) CloseDocument(path string) {
 	c.queueMu.Unlock()
 	if path != "" {
 		c.handlerMu.Lock()
-		delete(c.docLangs, filepath.Clean(path))
+		delete(c.docLangs, c.cleanPath(path))
 		c.handlerMu.Unlock()
 	}
-	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": URI(path)}})
+	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": c.URI(path)}})
 }
 func (c *Client) track(path string, b *text.Buffer) syncedBuffer {
 	c.queueMu.Lock()
@@ -1125,7 +1228,7 @@ func (c *Client) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.
 		}
 		result = items
 	case "workspace/workspaceFolders":
-		result = []map[string]string{{"uri": URI(c.root), "name": filepath.Base(c.root)}}
+		result = []map[string]string{{"uri": c.URI(c.root), "name": baseForOS(c.root, c.targetOS)}}
 	case "window/workDoneProgress/create":
 	case "$/progress":
 		if req.Params != nil {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -133,7 +134,12 @@ func TestQuickOpenRanksFilesAndReusesIndex(t *testing.T) {
 }
 func TestOpenAbsolutePathAndNumericFilename(t *testing.T) {
 	a, mt := testApp(t)
-	outside := filepath.Join(t.TempDir(), "report:2")
+	fileName := "report:2"
+	if runtime.GOOS == "windows" {
+		// Windows NTFS forbids ':' in filenames (interprets it as an Alternate Data Stream).
+		fileName = "report-2"
+	}
+	outside := filepath.Join(t.TempDir(), fileName)
 	writeOpenFixture(t, outside, "start\nlast")
 	outside, _ = filepath.EvalSymlinks(outside)
 	a.fileOpen()
@@ -195,11 +201,15 @@ func TestQuickOpenEmptyIgnoredWorkspace(t *testing.T) {
 }
 func TestQuickOpenNumericFilenameAndDeletedFile(t *testing.T) {
 	a, _ := testApp(t)
-	path := filepath.Join(a.root, "nested", "report:2")
+	fileName := "report:2"
+	if runtime.GOOS == "windows" {
+		fileName = "report-2"
+	}
+	path := filepath.Join(a.root, "nested", fileName)
 	writeOpenFixture(t, path, "first\nlast")
 	a.quickOpen()
 	waitPicker(t, a)
-	openInput(a, "report:2")
+	openInput(a, fileName)
 	a.modalAccept()
 	if a.modal != nil || a.view().Doc.Path != path || a.view().Head() != 0 {
 		t.Fatal("literal indexed filename treated as jump")

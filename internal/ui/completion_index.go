@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -65,7 +66,7 @@ func (a *App) dirSymbolsLoading(d *editor.Document) bool {
 	if a.dirSymCache == nil || d == nil || d.Path == "" || !syntax.IsCodeLanguage(d.Path) {
 		return false
 	}
-	dir := filepath.Clean(filepath.Dir(d.Path))
+	dir := a.pathClean(a.pathDir(d.Path))
 	langFamily := syntax.LanguageFamily(d.Path)
 	if dir == "" || dir == "." || langFamily == "" {
 		return false
@@ -78,7 +79,7 @@ func (a *App) invalidateDirSymbols(dir string) {
 	if a.dirSymCache == nil || dir == "" {
 		return
 	}
-	dir = filepath.Clean(dir)
+	dir = a.pathClean(dir)
 	for key, entry := range a.dirSymCache.entries {
 		if key.dir == dir {
 			entry.gen++
@@ -94,7 +95,7 @@ func (a *App) dirSymbolsFor(d *editor.Document) []dirCompletionSymbol {
 	if d == nil || d.Path == "" || !syntax.IsCodeLanguage(d.Path) {
 		return nil
 	}
-	dir := filepath.Clean(filepath.Dir(d.Path))
+	dir := a.pathClean(a.pathDir(d.Path))
 	langFamily := syntax.LanguageFamily(d.Path)
 	if dir == "" || dir == "." || langFamily == "" {
 		return nil
@@ -157,6 +158,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 	cacheGen := cache.gen
 	wsGen := a.workspaceGen
 	ws := a.workspace()
+	remotePOSIX := usesRemotePOSIXTarget(ws.Target())
 
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
@@ -199,7 +201,12 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 				if ctx.Err() != nil || len(out) >= dirSymbolCacheMaxSymbols {
 					break
 				}
-				fullPath := filepath.Join(dir, f.name)
+				var fullPath string
+				if remotePOSIX {
+					fullPath = stdpath.Join(dir, f.name)
+				} else {
+					fullPath = filepath.Join(dir, f.name)
+				}
 				prev, readErr := ws.ReadPreview(ctx, fullPath, dirSymbolCacheMaxFileBytes)
 				if readErr != nil || len(prev.Data) == 0 || prev.Size > dirSymbolCacheMaxFileSize {
 					continue
@@ -258,7 +265,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 			// directory, refresh it in-place with the newly indexed sibling symbols
 			// so the user's current selection and scroll position are preserved.
 			if c := a.completion; c != nil && !c.FromLSP && c.Doc != nil && c.Doc.Path != "" {
-				if filepath.Clean(filepath.Dir(c.Doc.Path)) == dir && syntax.LanguageFamily(c.Doc.Path) == langFamily {
+				if a.pathClean(a.pathDir(c.Doc.Path)) == dir && syntax.LanguageFamily(c.Doc.Path) == langFamily {
 					if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
 						a.view() != nil && a.view().Doc == c.Doc && c.Doc.Buffer.Version == c.Version &&
 						len(a.view().Selections) == 1 && a.view().Selections[0].Empty() && a.view().Head() == c.Head {

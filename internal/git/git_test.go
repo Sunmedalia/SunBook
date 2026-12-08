@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +60,12 @@ func TestGitLifecycle(t *testing.T) {
 		t.Fatal("committed unstaged changes")
 	}
 	newName := "renamed\n中文.txt"
-	os.Rename(filepath.Join(dir, name), filepath.Join(dir, newName))
+	if runtime.GOOS == "windows" {
+		newName = "renamed 中文.txt"
+	}
+	if err := os.Rename(filepath.Join(dir, name), filepath.Join(dir, newName)); err != nil {
+		t.Fatal(err)
+	}
 	Run(ctx, dir, "add", "-A")
 	s, e = ReadStatus(ctx, dir)
 	if e != nil {

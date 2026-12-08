@@ -11,9 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -354,16 +354,17 @@ func startWorkerWithContext(ctx context.Context, entry Entry) (pluginWorker, err
 }
 
 type process struct {
-	cmd       *exec.Cmd
-	in        io.WriteCloser
-	out       io.ReadCloser
-	responses chan response
-	readErr   chan error
-	done      chan struct{}
-	log       boundedLog
-	seq       uint64
-	once      sync.Once
-	scratch   string
+	cmd        *exec.Cmd
+	procHandle *pluginProcHandle
+	in         io.WriteCloser
+	out        io.ReadCloser
+	responses  chan response
+	readErr    chan error
+	done       chan struct{}
+	log        boundedLog
+	seq        uint64
+	once       sync.Once
+	scratch    string
 }
 
 func (p *process) doneChan() <-chan struct{} { return p.done }
@@ -384,9 +385,16 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 	}
 	argv := entry.Manifest.Command
 	executable := argv[0]
-	if filepath.IsAbs(executable) || strings.ContainsRune(executable, filepath.Separator) {
+	if filepath.IsAbs(executable) || strings.ContainsAny(executable, `/\`) {
 		if !filepath.IsAbs(executable) {
-			executable = filepath.Join(entry.Directory, executable)
+			executable = filepath.Join(entry.Directory, filepath.FromSlash(executable))
+		}
+		if goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(executable), ".exe") {
+			if _, statErr := os.Stat(executable); statErr != nil {
+				if _, exeErr := os.Stat(executable + ".exe"); exeErr == nil {
+					executable += ".exe"
+				}
+			}
 		}
 	} else {
 		var err error
@@ -431,7 +439,7 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 	}
 	cmd.Dir = entry.Directory
 	cmd.Env = pluginEnvironment(scratch, executable)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configurePluginCmd(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	p := &process{cmd: cmd, scratch: scratch, responses: make(chan response, 1), readErr: make(chan error, 1), done: make(chan struct{})}
 	p.in, err = cmd.StdinPipe()
@@ -455,6 +463,7 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 		p.out.Close()
 		return nil, err
 	}
+	p.procHandle = attachPluginProcess(cmd)
 	started = true
 	go func() {
 		defer func() {
@@ -498,16 +507,20 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 		default:
 		}
 	}()
-	go func() { _ = cmd.Wait(); close(p.done) }()
+	go func() { _ = cmd.Wait(); closePluginProcHandle(p.procHandle); close(p.done) }()
 	return p, nil
 }
 func (p *process) stop() {
 	p.once.Do(func() {
-		if p.cmd.Process != nil {
-			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-		}
+		killPluginProcess(p.cmd, p.procHandle)
 		p.in.Close()
 		p.out.Close()
+		if goruntime.GOOS == "windows" {
+			select {
+			case <-p.done:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
 		os.RemoveAll(p.scratch)
 	})
 }

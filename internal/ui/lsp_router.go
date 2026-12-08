@@ -120,7 +120,7 @@ func hasNonEmptyLSPPayload(raw json.RawMessage) bool {
 func (a *App) requestPrimary(method, capability string, extra map[string]any, done func(*editor.Document, json.RawMessage)) {
 	d := a.view().Doc
 	params := map[string]any{
-		"textDocument": map[string]any{"uri": lsp.URI(d.Path)},
+		"textDocument": map[string]any{"uri": a.lspURI(d.Path)},
 		"position":     lsp.At(d.Buffer, a.view().Head()),
 	}
 	for k, v := range extra {
@@ -165,7 +165,7 @@ func (a *App) requestPrimaryWithParams(method, capability string, params map[str
 func (a *App) requestFanOut(method, capability string, extra map[string]any, done func(*editor.Document, []lspFanOutResult)) {
 	d := a.view().Doc
 	pos := lsp.At(d.Buffer, a.view().Head())
-	uri := lsp.URI(d.Path)
+	uri := a.lspURI(d.Path)
 	a.requestFanOutWithParams(method, capability, "Document changed; request result ignored", func(*docLSPBinding) map[string]any {
 		params := map[string]any{
 			"textDocument": map[string]any{"uri": uri},

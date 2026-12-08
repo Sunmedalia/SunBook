@@ -4,7 +4,7 @@
 
 A Go terminal editor with VS Code style interaction, mouse selection, split views,
 multiple cursors, language servers, Git, and an integrated shell. English UI;
-macOS and Linux. 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
+macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编辑，支持鼠标和键盘操作。
 
 ```sh
 go build -o sunbook ./cmd/sunbook
@@ -654,16 +654,18 @@ a local protocol fixture. Core tests cover randomized piece-table operations,
 Unicode and UTF-16 positions, undo/redo, disk conflicts, encoding/permission
 preservation, mouse hit testing, split synchronization, modal save decisions,
 Git operations in temporary repositories, and shell ANSI/resize/interrupt.
-CI runs race tests, vet, and the PTY smoke test on macOS and Linux.
+CI runs tests, vet, plugin handshake checks, and release archive verification across
+Linux, macOS, and Windows (including race detection and PTY smoke tests on Unix).
 
 Code is divided into `text` (AVL piece tree/extmarks/history), `editor`
 (documents/views/display map), `syntax` (incremental Tree-sitter/Chroma),
-`ui` (event loop/rendering/commands), `daemon` (per-project background sessions),
-`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt),
-`search`, `lsp`, `git`, `terminal`, `clipboard`, and `config`. The UI event loop
-owns mutable editor state. Workers post immutable, version-checked results.
-SunBook does not provide Windows support, DAP debugging, Vim modes, or VS Code
-configuration imports.
+`ui` (event loop/rendering/commands), `daemon` (per-project background sessions on Unix),
+`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt/Win32 Job Objects),
+`search`, `lsp`, `git`, `terminal` (Unix PTY & Windows ConPTY), `clipboard` (macOS/Wayland/X11/Win32), and `config`.
+The UI event loop owns mutable editor state. Workers post immutable, version-checked results.
+On Windows (Windows 10 1809+ / Windows 11, Windows Terminal recommended), SunBook runs in
+standalone foreground mode (background daemon mode is macOS/Linux only) and uses `%AppData%\SunBook\config.json`.
+SunBook does not provide DAP debugging, Vim modes, or VS Code configuration imports.
 
 
 ## Branch management

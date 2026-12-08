@@ -28,7 +28,7 @@ func readButtonText(a *App, cmd string, row int) (button, string, bool) {
 
 func TestCompactUIDefaultToolbarAndPanelLabels(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	if !a.cfg.CompactUI {
 		t.Fatal("expected CompactUI enabled by default")
 	}
@@ -132,7 +132,7 @@ func TestCompactUISettingTogglesPersistsAndRestoresFullLabels(t *testing.T) {
 	}
 	mt.SetSize(vt.Coord{X: 160, Y: 32})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.panelDock = "right"
 	a.panelWidth = 80
@@ -196,7 +196,7 @@ func TestCompactUITerminalNameAbbreviationAndHoverHint(t *testing.T) {
 	a, mt := testApp(t)
 	mt.SetSize(vt.Coord{X: 120, Y: 32})
 	a.screen.Sync()
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tab := a.terminalActive
 	longTitle := "liuxunzhang@MacBook-Pro:/Volumes/l/SunBook/.worktrees/feat-compact-ui"
@@ -282,7 +282,7 @@ func TestAbbreviateTerminalNameCases(t *testing.T) {
 
 func TestCompactUINoButtonOverlapsAcrossSizesAndDocks(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.terminalActive.customName = "alice@workstation:/Volumes/l/SunBook/.worktrees/very-long-branch-name"
 	for _, compact := range []bool{true, false} {
@@ -316,7 +316,7 @@ func TestCompactUINoButtonOverlapsAcrossSizesAndDocks(t *testing.T) {
 
 func TestCompactUINarrowRightDockPrioritizesActivePanelTabAndShortNameHint(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.cfg.ActivityIcons = "ascii"
 	mt.SetSize(vt.Coord{X: 140, Y: 32})
 	a.screen.Sync()
@@ -366,7 +366,7 @@ func TestCompactUINarrowRightDockPrioritizesActivePanelTabAndShortNameHint(t *te
 
 func TestCompactUIKeysOffKeepsTextLabelWhen56ColRightDockFits(t *testing.T) {
 	a, mt := testApp(t)
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.cfg.ActivityIcons = "ascii"
 	mt.SetSize(vt.Coord{X: 140, Y: 32})
 	a.screen.Sync()

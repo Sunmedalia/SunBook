@@ -42,6 +42,9 @@ type LocalBackend struct {
 	metricsOnce sync.Once
 	metrics     *sysmetrics.Collector
 
+	targetOnce sync.Once
+	target     Target
+
 	toolMu   sync.RWMutex
 	resolver *toolpath.Resolver
 	toolsDir string
@@ -122,18 +125,17 @@ func (l *LocalBackend) toolCtx(ctx context.Context) context.Context {
 }
 
 func (l *LocalBackend) Target() Target {
-	home, _ := os.UserHomeDir()
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
-	}
-	return Target{
-		IsRemote: false,
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Home:     home,
-		Shell:    shell,
-	}
+	l.targetOnce.Do(func() {
+		home, _ := os.UserHomeDir()
+		l.target = Target{
+			IsRemote: false,
+			OS:       runtime.GOOS,
+			Arch:     runtime.GOARCH,
+			Home:     home,
+			Shell:    terminal.DefaultShell(),
+		}
+	})
+	return l.target
 }
 
 func (l *LocalBackend) ConnState() ConnState                        { return StateLocal }

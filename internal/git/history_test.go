@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,9 @@ import (
 func TestRevisionFilesAndSnapshotsPreserveLiteralPaths(t *testing.T) {
 	ctx, dir := repository(t)
 	odd := "[中]\tline\nname.go"
+	if runtime.GOOS == "windows" {
+		odd = "[中] line name.go"
+	}
 	for name, body := range map[string]string{odd: "package old\n", "old.txt": strings.Repeat("keep\n", 10), "delete.txt": "deleted\n"} {
 		writeFile(t, dir, name, body)
 	}
@@ -107,7 +111,11 @@ func TestMergeRevisionUsesFirstParent(t *testing.T) {
 func TestLogReadsFileListsInOneCommand(t *testing.T) {
 	ctx, dir := repository(t)
 	// Names that look like status letters or hashes must stay paths.
-	names := []string{"M", "R100", "0123456789abcdef0123456789abcdef01234567", "\nnewline.txt", "tracked.txt"}
+	specialName := "\nnewline.txt"
+	if runtime.GOOS == "windows" {
+		specialName = "space name.txt"
+	}
+	names := []string{"M", "R100", "0123456789abcdef0123456789abcdef01234567", specialName, "tracked.txt"}
 	for _, name := range names {
 		writeFile(t, dir, name, "base\nline two\nline three\n")
 	}

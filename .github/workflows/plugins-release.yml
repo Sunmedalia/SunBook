@@ -78,8 +78,48 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Package Windows amd64 & arm64 native Go plugins
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          go run ./cmd/pluginpack package \
+            --targets windows/amd64,windows/arm64 \
+            --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
+            --output dist/marketplace-windows
+      - name: Verify packaged Windows system-monitor reports native metrics
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          unzip -q dist/marketplace-windows/packages/system-monitor-*-windows-amd64.zip -d "$tmp"
+          out=$(printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["statusbar.v1","preview.markdown","preview.markdown.static"]}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"execute","params":{"command":"dashboard"}}' \
+            | "$tmp/system-monitor/system-monitor.exe")
+          echo "$out" | grep -q 'Windows'
+          if echo "$out" | grep -q 'CPU sampling unsupported'; then
+            echo "ERROR: packaged Windows system-monitor fell back to unsupported stub" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins-windows
+          path: dist/marketplace-windows
+          if-no-files-found: error
+          retention-days: 7
+
   assemble:
-    needs: [build-linux, build-darwin]
+    needs: [build-linux, build-darwin, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -96,15 +136,20 @@ jobs:
         with:
           name: plugins-darwin
           path: dist/marketplace-darwin
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugins-windows
+          path: dist/marketplace-windows
       - name: Merge Schema v2 catalog and checksums
         run: |
           mkdir -p dist/marketplace/packages
           cp dist/marketplace-linux/packages/*.zip dist/marketplace/packages/
           cp dist/marketplace-darwin/packages/*.zip dist/marketplace/packages/
+          cp dist/marketplace-windows/packages/*.zip dist/marketplace/packages/
           go run ./cmd/pluginpack merge-catalog \
-            --inputs dist/marketplace-linux/index-v2.json,dist/marketplace-darwin/index-v2.json \
+            --inputs dist/marketplace-linux/index-v2.json,dist/marketplace-darwin/index-v2.json,dist/marketplace-windows/index-v2.json \
             --output dist/marketplace/index-v2.json
-          cat dist/marketplace-linux/SHA256SUMS dist/marketplace-darwin/SHA256SUMS | sort > dist/marketplace/SHA256SUMS
+          cat dist/marketplace-linux/SHA256SUMS dist/marketplace-darwin/SHA256SUMS dist/marketplace-windows/SHA256SUMS | sort > dist/marketplace/SHA256SUMS
           (cd dist/marketplace && sha256sum --check SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:

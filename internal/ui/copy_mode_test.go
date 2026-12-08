@@ -229,7 +229,7 @@ func TestCopyModeEditorSelectionClampsToContentBoxAndExcludesGutter(t *testing.T
 func TestCopyModeTerminalOverridesAppMouseClampsAndKeepsHighlight(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -486,7 +486,7 @@ func TestCopyModePreviewDiffAndProblemsBoundedSelection(t *testing.T) {
 func TestCopyModeTerminalAltScreenBlocksWheelForwardingAndPreservesSelection(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -759,12 +759,14 @@ func TestCopyModeSamePaneTabSwitchClearsPreviousDocAndTerminalSelection(t *testi
 	t.Run("TerminalTabsInSamePane", func(t *testing.T) {
 		a, _ := testApp(t)
 		a.cfg.FilePath = ""
-		a.cfg.Shell = "/bin/sh"
+		a.cfg.Shell = testShell()
 		a.showTerminal()
 		tab1 := a.terminalActive
+		_ = attachRecordingBackend(t, a, tab1)
 		a.feedTerminalTab(tab1, []byte("first_tab_token\r\n"))
 		a.newTerminal()
 		tab2 := a.terminalActive
+		_ = attachRecordingBackend(t, a, tab2)
 		a.feedTerminalTab(tab2, []byte("second_tab_token\r\n"))
 
 		termPane := a.paneForTerminalTab(tab1)
@@ -854,7 +856,7 @@ func TestCopyModeReadingPreviewSelectionBoundToCommittedRender(t *testing.T) {
 func TestCopyModeConsumesEnterWithoutSelectionInTerminalAndEditor(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -939,7 +941,7 @@ func TestCopyModeDiffSkipsPlaceholderHighlightButKeepsRealBlankLineHighlight(t *
 func TestCopyModeTerminalAltScreenRedrawInvalidatesSelection(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -1002,9 +1004,10 @@ func TestCopyModeTerminalAltScreenRedrawInvalidatesSelection(t *testing.T) {
 func TestCopyModeCtrlCDoesNotCopyFromHiddenTerminalTab(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	tabA := a.terminalActive
+	_ = attachRecordingBackend(t, a, tabA)
 	a.feedTerminalTab(tabA, []byte("hidden_tab_a_token\r\n"))
 	a.draw()
 
@@ -1210,7 +1213,7 @@ func TestCopyModeEditorMultiCursorIgnoresEmptyCursors(t *testing.T) {
 func TestCopyModeTerminalRedrawDuringDragCancelsDrag(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -1308,7 +1311,7 @@ func setup10kScrollbackSelectedTab(tb testing.TB) (*App, *terminalTab) {
 	tb.Helper()
 	a, _ := testApp(tb)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -1389,7 +1392,7 @@ func TestCopyModeScrollbackCapacityReloadInvalidatesOrShiftsSelection(t *testing
 		t.Fatalf("write initial config: %v", err)
 	}
 	a.cfg.FilePath = cfgPath
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.reloadConfigFromDisk(true, false)
 	a.showTerminal()
 	a.draw()
@@ -1643,7 +1646,7 @@ func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
 func TestCopyModeAndTerminalSelectModeMutualExclusionAndAltScreenWheel(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -1710,7 +1713,7 @@ func TestCopyModeAndTerminalSelectModeMutualExclusionAndAltScreenWheel(t *testin
 func TestCopyModePendingTerminalDragAnchorTrackedOnOutputEviction(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 
@@ -1936,7 +1939,7 @@ func TestCopyModeReleaseCoordinatesIncludedInAutoCopy(t *testing.T) {
 	t.Run("TerminalAndSurfaceReleaseExtendsSelection", func(t *testing.T) {
 		a, _ := testApp(t)
 		a.cfg.FilePath = ""
-		a.cfg.Shell = "/bin/sh"
+		a.cfg.Shell = testShell()
 		a.showTerminal()
 		a.draw()
 		tab := a.terminalActive
@@ -2203,7 +2206,7 @@ func TestCopyModeEditorEdgeScrollUsesNewViewportRows(t *testing.T) {
 func TestCopyModeTerminalBidirectionalWordDragPreservesAnchorWord(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	a.cfg.Shell = "/bin/sh"
+	a.cfg.Shell = testShell()
 	a.showTerminal()
 	a.draw()
 

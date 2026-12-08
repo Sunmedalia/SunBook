@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -439,6 +440,11 @@ func validateRelativePluginBinary(dir, relCmd string) (string, error) {
 	}
 	full := filepath.Join(dir, clean)
 	f, err := openPluginFile(full)
+	if err != nil && goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(full), ".exe") {
+		if f2, err2 := openPluginFile(full + ".exe"); err2 == nil {
+			f, err, full = f2, nil, full+".exe"
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("relative language server binary %q: %w", relCmd, err)
 	}

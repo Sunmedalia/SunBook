@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -113,6 +114,13 @@ func (a *App) openToolsManager() {
 	ws := a.workspace()
 	target := ws.Target()
 	isRemote := target.IsRemote
+	remotePOSIX := usesRemotePOSIXTarget(target)
+	baseName := func(p string) string {
+		if remotePOSIX {
+			return stdpath.Base(p)
+		}
+		return filepath.Base(p)
+	}
 	authority := target.Authority()
 	hostKey := target.HostKey()
 	title := "Tools & Language Servers"
@@ -154,7 +162,7 @@ func (a *App) openToolsManager() {
 				hit := serverKey != "" && info.Recipe.ServerKey == serverKey
 				if !hit {
 					for _, cmd := range cmds {
-						base := filepath.Base(strings.TrimSpace(cmd))
+						base := baseName(strings.TrimSpace(cmd))
 						if base != "" && slices.Contains(info.Recipe.Binaries, base) {
 							hit = true
 							break
@@ -244,7 +252,7 @@ func (a *App) openToolsManager() {
 			}
 			row := managedToolRow{
 				Kind:              "plugin-lsp",
-				Title:             fmt.Sprintf("Plugin LSP: %s (%s)", pe.PluginName, filepath.Base(pe.Server.Command)),
+				Title:             fmt.Sprintf("Plugin LSP: %s (%s)", pe.PluginName, baseName(pe.Server.Command)),
 				ServerKey:         pe.ServerKey,
 				Command:           pe.Server.Command,
 				AllowProjectLocal: true,
@@ -595,7 +603,12 @@ func (a *App) showToolResolutionTrace(row managedToolRow) {
 			fmt.Fprintf(&b, "Matched Fallback: %s\n", row.Resolution.Command)
 		}
 		if row.Resolution.EnvPATH != "" {
-			parts := filepath.SplitList(row.Resolution.EnvPATH)
+			var parts []string
+			if a.usesRemotePOSIXPaths() {
+				parts = strings.Split(row.Resolution.EnvPATH, ":")
+			} else {
+				parts = filepath.SplitList(row.Resolution.EnvPATH)
+			}
 			preview := parts
 			if len(preview) > 8 {
 				preview = append(preview[:8], fmt.Sprintf("… (+%d more)", len(parts)-8))
@@ -851,12 +864,19 @@ func (a *App) toggleServerDisabled(serverKey string, disabled bool) {
 func (a *App) promptCustomToolPath(toolID, current string) {
 	a.prompt("Custom Path for "+toolID+" (supports ~/path)", current, func(val string) {
 		val = strings.TrimSpace(val)
-		if err := config.ValidateToolOverridePath(toolID, val); err != nil {
-			a.showError(err)
+		hostKey := a.workspace().Target().HostKey()
+		isRemoteTool := a.isRemote() && hostKey != "" && toolID != "ssh"
+		var validateErr error
+		if isRemoteTool && a.usesRemotePOSIXPaths() {
+			validateErr = config.ValidateRemoteToolOverridePath(toolID, val)
+		} else {
+			validateErr = config.ValidateToolOverridePath(toolID, val)
+		}
+		if validateErr != nil {
+			a.showError(validateErr)
 			return
 		}
-		hostKey := a.workspace().Target().HostKey()
-		if a.isRemote() && hostKey != "" && toolID != "ssh" {
+		if isRemoteTool {
 			if a.cfg.SSH.Hosts == nil {
 				a.cfg.SSH.Hosts = map[string]config.SSHHostConfig{}
 			}

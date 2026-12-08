@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"sunbook/internal/text"
@@ -111,8 +110,8 @@ func (a *App) drawTerminalMenu() {
 		} else if tab.shortcutsDisabled {
 			badge = "keys off"
 			badgeColor = a.accent.GetForeground()
-		} else if tab.cwd != "" && filepath.Clean(tab.cwd) != filepath.Clean(a.root) {
-			badge = filepath.Base(tab.cwd)
+		} else if tab.cwd != "" && a.pathClean(tab.cwd) != a.pathClean(a.root) {
+			badge = a.pathBase(tab.cwd)
 		}
 		if badge != "" {
 			bw := min(12, text.Width(badge, 4))

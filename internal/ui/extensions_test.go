@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,9 +32,7 @@ func waitPluginUI(t *testing.T, a *App, ready func() bool) {
 }
 func examplePluginApp(t *testing.T, ids ...string) *App {
 	t.Helper()
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("Python example requires python3")
-	}
+	requirePython3(t)
 	a, _ := testApp(t)
 	a.plugins.Close()
 	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
