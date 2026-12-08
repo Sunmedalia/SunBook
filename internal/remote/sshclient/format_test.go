@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/remote/protocol"
@@ -31,16 +35,19 @@ func newPipeRemoteBackend(t *testing.T, handler formatRPCTestHandler) *RemoteBac
 	t.Helper()
 	cSide, sSide := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(sSide, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(handler))
+	srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(sSide, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(handler), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	cli := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(cSide, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(jsonrpc2.HandlerWithError(func(context.Context, *jsonrpc2.Conn, *jsonrpc2.Request) (any, error) {
 		return nil, nil
-	})))
+	})), jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	t.Cleanup(func() {
 		cancel()
-		_ = cli.Close()
-		_ = srv.Close()
+		// Close underlying pipe endpoints instead of calling jsonrpc2.Conn.Close
+		// concurrently with readMessages (matches retireTransport's workaround for
+		// sourcegraph/jsonrpc2@v0.2.1 send-on-closed-channel race).
 		_ = cSide.Close()
 		_ = sSide.Close()
+		<-cli.DisconnectNotify()
+		<-srv.DisconnectNotify()
 	})
 	return &RemoteBackend{
 		rpcConn: cli,
@@ -173,5 +180,92 @@ func TestRemoteFormatExternalForwardsToolExecOptions(t *testing.T) {
 	}
 	if !gotLegacy.Trusted || gotLegacy.PythonPath != wantOpts.PythonPath || len(gotLegacy.ExtraPaths) != 1 || gotLegacy.ToolOverrides["ruff"] != wantOpts.ToolOverrides["ruff"] {
 		t.Fatalf("legacy format.ruff fallback dropped ToolExecOptions: got %+v, want %+v", gotLegacy, wantOpts)
+	}
+}
+
+func TestRemoteFormatExternalCancelSendsFormatCancelRPC(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		startedID      uint64
+		canceledID     uint64
+		formatStarted  = make(chan struct{})
+		cancelReceived = make(chan struct{})
+	)
+	backend := newPipeRemoteBackend(t, func(_ context.Context, method string, params json.RawMessage) (any, *jsonrpc2.Error) {
+		switch method {
+		case protocol.MethodFormatExternal:
+			var req protocol.FormatExternalParams
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeInvalidParams, Message: err.Error()}
+			}
+			mu.Lock()
+			startedID = req.FormatID
+			mu.Unlock()
+			close(formatStarted)
+			// Block server handler until format.cancel arrives.
+			select {
+			case <-cancelReceived:
+				return nil, protocol.EncodeError(context.Canceled)
+			case <-time.After(5 * time.Second):
+				return protocol.FormatExternalResult{Output: "TIMED_OUT"}, nil
+			}
+		case protocol.MethodFormatCancel:
+			var req protocol.FormatCancelParams
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeInvalidParams, Message: err.Error()}
+			}
+			mu.Lock()
+			canceledID = req.FormatID
+			mu.Unlock()
+			select {
+			case <-cancelReceived:
+			default:
+				close(cancelReceived)
+			}
+			return protocol.BoolResult{Value: true}, nil
+		default:
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown: " + method}
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := backend.FormatExternal(ctx, workspace.FormatRequest{
+			Root:       "/srv/repo",
+			Filename:   "/srv/repo/a.py",
+			Content:    "x = 1\n",
+			Command:    "ruff",
+			TimeoutSec: 10,
+		})
+		done <- err
+	}()
+
+	select {
+	case <-formatStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive format.external request")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from FormatExternal, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FormatExternal did not return after cancel")
+	}
+
+	select {
+	case <-cancelReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive format.cancel RPC")
+	}
+	mu.Lock()
+	gotStart, gotCancel := startedID, canceledID
+	mu.Unlock()
+	if gotStart == 0 || gotCancel != gotStart {
+		t.Fatalf("format.cancel FormatID mismatch: started=%d canceled=%d", gotStart, gotCancel)
 	}
 }

@@ -103,6 +103,7 @@ const (
 	NotifyLSPStderr      = "lsp.stderr"
 	MethodFormatRuff     = "format.ruff"
 	MethodFormatExternal = "format.external"
+	MethodFormatCancel   = "format.cancel"
 
 	MethodPTYOpen    = "pty.open"
 	MethodPTYResize  = "pty.resize"
@@ -443,7 +444,15 @@ type FormatRuffParams struct {
 	Options  workspace.ToolExecOptions `json:"options,omitempty"`
 }
 
-type FormatExternalParams = workspace.FormatRequest
+type FormatExternalParams struct {
+	FormatID uint64 `json:"formatID,omitempty"`
+	workspace.FormatRequest
+}
+
+type FormatCancelParams struct {
+	FormatID uint64 `json:"formatID"`
+}
+
 type FormatExternalResult = workspace.FormatResult
 
 // PTY payloads
