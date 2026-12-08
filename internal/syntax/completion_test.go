@@ -615,3 +615,56 @@ func TestScanCodeMultiLanguageLexRulesAndDeclarations(t *testing.T) {
 		t.Fatalf("expected realJSXVar outside TSX NonCodeRanges, got %+v", tsxRanges)
 	}
 }
+
+func TestCompletionSymbolsScopeAndUnicodeIdentifiers(t *testing.T) {
+	goSrc := `package demo
+
+var GlobalRegistry = map[string]bool{}
+var 客户Limit = 10
+
+func helper(paramVal int) int {
+	localOnly := paramVal + 客户Limit
+	return localOnly
+}
+`
+	doc := Open("registry.go", []byte(goSrc))
+	if doc == nil {
+		t.Fatal("failed to open Go doc")
+	}
+	defer doc.Close()
+
+	symMap := map[string]CompletionSymbol{}
+	for _, s := range doc.CompletionSymbols() {
+		symMap[s.Name] = s
+	}
+
+	// Package-level var must have IsLocal=false; function local/param must have IsLocal=true.
+	if sym, ok := symMap["GlobalRegistry"]; !ok || sym.IsLocal {
+		t.Fatalf("expected package-level GlobalRegistry with IsLocal=false, got ok=%v sym=%+v", ok, sym)
+	}
+	if sym, ok := symMap["localOnly"]; !ok || !sym.IsLocal {
+		t.Fatalf("expected function-local localOnly with IsLocal=true, got ok=%v sym=%+v", ok, sym)
+	}
+	if sym, ok := symMap["paramVal"]; !ok || !sym.IsLocal {
+		t.Fatalf("expected parameter paramVal with IsLocal=true, got ok=%v sym=%+v", ok, sym)
+	}
+
+	// Valid Unicode identifier 客户Limit must be kept intact (never dropped or split into Limit).
+	if sym, ok := symMap["客户Limit"]; !ok || sym.IsLocal {
+		t.Fatalf("expected AST symbol 客户Limit with IsLocal=false, got ok=%v sym=%+v", ok, sym)
+	}
+	if _, split := symMap["Limit"]; split {
+		t.Fatalf("Unicode identifier 客户Limit must not produce split AST symbol Limit: %+v", symMap)
+	}
+
+	lexSeen := map[string]bool{}
+	ScanCodeIdentifiers("registry.go", goSrc, 0, -1, -1, func(word string, _ int, _, _ bool, _ string) {
+		lexSeen[word] = true
+	})
+	if !lexSeen["客户Limit"] {
+		t.Fatalf("expected lexical scanner to preserve full Unicode identifier 客户Limit, got %+v", lexSeen)
+	}
+	if lexSeen["Limit"] {
+		t.Fatalf("lexical scanner must not split 客户Limit into undeclared Limit, got %+v", lexSeen)
+	}
+}

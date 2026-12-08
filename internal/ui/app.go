@@ -307,8 +307,9 @@ type App struct {
 	dirSymCache                                           *dirSymbolCache
 	pendingLocalComp                                      *pendingLocalCompletion
 	completionCancel                                      context.CancelFunc
-	completionAcceptCancel                                context.CancelFunc
 	completionAcceptSeq                                   uint64
+	pendingAcceptResolves                                 []*pendingAcceptResolve
+	applyingDeferredCompEdits                             bool
 	completionReq                                         *completionRequestState
 	completion                                            *completionState
 	completionDue                                         time.Time

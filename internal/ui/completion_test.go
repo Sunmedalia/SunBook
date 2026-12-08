@@ -1142,10 +1142,14 @@ func TestCompletionResolvePreservesMappedMainEditAndMapsAdditionalEdits(t *testi
 			t.Fatal("expected completion popup to stay open after typing 'l'")
 		}
 
-		// Accept immediately (triggers completionItem/resolve).
+		// Accept immediately: primary edit commits synchronously, then deferred
+		// completionItem/resolve maps and applies additionalTextEdits.
 		a.acceptCompletion()
+		if !strings.Contains(d.Buffer.String(), "obj.alpha") {
+			t.Fatalf("expected synchronous primary edit 'obj.alpha', got %q", d.Buffer.String())
+		}
 		drainCompletionUpdate(t, a, func() bool {
-			return strings.Contains(d.Buffer.String(), "obj.alpha")
+			return strings.Contains(d.Buffer.String(), `import "alpha"`)
 		})
 		got := d.Buffer.String()
 		want := "package main\nimport \"alpha\"\n\nobj.alpha // ok"
@@ -1589,5 +1593,309 @@ func TestDirSymbolCacheLRUSkipsLoadingAndDoesNotCacheReadError(t *testing.T) {
 	})
 	if _, ok := cache.entries[missingKey]; ok {
 		t.Fatal("expected failed ReadDir entry to be removed instead of cached empty for TTL")
+	}
+}
+
+func TestLocalCompletionSharesPackageLevelVarsButExcludesFunctionLocals(t *testing.T) {
+	registrySrc := `package demo
+
+var GlobalRegistry = map[string]bool{}
+
+func initRegistry(paramToken int) {
+	localSecretVar := paramToken
+	_ = localSecretVar
+}
+`
+	for _, registryOpen := range []bool{true, false} {
+		name := "sibling_unopened"
+		if registryOpen {
+			name = "sibling_open"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, _ := testApp(t)
+			regPath := filepath.Join(a.root, "registry.go")
+			if err := os.WriteFile(regPath, []byte(registrySrc), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if registryOpen {
+				a.docs = append(a.docs, &editor.Document{
+					Path:   regPath,
+					Buffer: text.New(registrySrc),
+				})
+			}
+
+			d := a.view().Doc
+			d.Path = filepath.Join(a.root, "main.go")
+			mainSrc := "package demo\nfunc run() {\n\tGlobalReg\n\tlocalSec\n}\n"
+			d.Buffer = text.New(mainSrc)
+
+			// Package-level var GlobalRegistry must be suggested across files.
+			globalPos := strings.Index(mainSrc, "\tGlobalReg\n") + len("\tGlobalReg")
+			a.view().Set(globalPos, false)
+			a.requestCompletion(true)
+			drainCompletionUpdate(t, a, func() bool {
+				if a.completion == nil {
+					return false
+				}
+				for _, it := range a.completion.Items {
+					if it.Label == "GlobalRegistry" {
+						return true
+					}
+				}
+				return false
+			})
+
+			// Function-local variable localSecretVar must NOT leak across files.
+			a.dismissCompletion()
+			localPos := strings.Index(mainSrc, "\tlocalSec\n") + len("\tlocalSec")
+			a.view().Set(localPos, false)
+			a.requestCompletion(true)
+			if a.completion != nil {
+				for _, it := range a.completion.Items {
+					if it.Label == "localSecretVar" {
+						t.Fatalf("function-local variable leaked across files: %+v", a.completion.Items)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLocalCompletionPreservesUnicodeIdentifiersWithoutSplitting(t *testing.T) {
+	src := "package demo\n\nvar 客户Limit = 10\n\nfunc run() {\n\t客户L\n\tLim\n}\n"
+	for _, withAST := range []bool{false, true} {
+		a, _ := testApp(t)
+		d := a.view().Doc
+		d.Path = filepath.Join(a.root, "unicode.go")
+		d.Buffer = text.New(src)
+		if withAST {
+			sdoc := syntax.Open(d.Path, []byte(src))
+			if sdoc == nil {
+				t.Fatal("failed to open Go syntax doc")
+			}
+			defer sdoc.Close()
+			a.syntaxDocs = map[*editor.Document]*docSyntaxState{
+				d: {doc: sdoc, docBuffer: d.Buffer, docVersion: d.Buffer.Version, path: d.Path, buffer: d.Buffer, symbols: sdoc.CompletionSymbols()},
+			}
+		}
+
+		// Prefix "客户L" must suggest the intact identifier "客户Limit".
+		uPos := strings.Index(src, "\t客户L\n") + len("\t客户L")
+		a.view().Set(uPos, false)
+		a.requestCompletion(true)
+		foundFull := false
+		if a.completion != nil {
+			for _, it := range a.completion.Items {
+				if it.Label == "客户Limit" {
+					foundFull = true
+				}
+			}
+		}
+		if !foundFull {
+			t.Fatalf("withAST=%v: expected 客户Limit for prefix 客户L, got %+v", withAST, a.completion)
+		}
+
+		// Prefix "Lim" must NOT suggest an undeclared split identifier "Limit".
+		a.dismissCompletion()
+		lPos := strings.Index(src, "\tLim\n") + len("\tLim")
+		a.view().Set(lPos, false)
+		a.requestCompletion(true)
+		if a.completion != nil {
+			for _, it := range a.completion.Items {
+				if it.Label == "Limit" {
+					t.Fatalf("withAST=%v: undeclared split identifier 'Limit' polluted completions: %+v", withAST, a.completion.Items)
+				}
+			}
+		}
+	}
+}
+
+func TestAcceptCompletionTabFollowedByImmediateKeystrokePreservesCompletionAndDeferredImport(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "package main\n\nBuff")
+	a.view().Set(d.Buffer.Len(), false)
+
+	resolveHit := make(chan struct{}, 1)
+	resolveGate := make(chan struct{})
+	attachFakeLSP(t, a, map[string]any{
+		"completionProvider": map[string]any{
+			"resolveProvider": true,
+		},
+	}, func(method string, _ json.RawMessage) (any, error) {
+		switch method {
+		case "textDocument/completion":
+			// Item has detail, omits data, and delays import to completionItem/resolve.
+			return map[string]any{
+				"isIncomplete": false,
+				"items": []map[string]any{{
+					"label":  "Buffer",
+					"kind":   22,
+					"detail": "bytes.Buffer",
+				}},
+			}, nil
+		case "completionItem/resolve":
+			select {
+			case resolveHit <- struct{}{}:
+			default:
+			}
+			<-resolveGate
+			return map[string]any{
+				"label":  "Buffer",
+				"detail": "bytes.Buffer",
+				"additionalTextEdits": []map[string]any{{
+					"range":   map[string]any{"start": map[string]int{"line": 1, "character": 0}, "end": map[string]int{"line": 1, "character": 0}},
+					"newText": "import \"bytes\"\n",
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	a.requestCompletion(true)
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completion != nil && len(a.completion.Items) == 1 && a.completion.Items[0].Label == "Buffer"
+	})
+
+	// Press Tab to accept "Buffer", then immediately type "X" BEFORE resolve returns.
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	select {
+	case <-resolveHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred completionItem/resolve")
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "X", tcell.ModNone))
+
+	// Primary completion + keystroke must already be present in order ("BufferX", never "BuffX").
+	if got := d.Buffer.String(); got != "package main\n\nBufferX" {
+		t.Fatalf("buffer right after Tab -> X = %q, want %q", got, "package main\n\nBufferX")
+	}
+
+	// Release delayed resolve -> deferred import must still apply cleanly without disturbing "BufferX".
+	close(resolveGate)
+	drainCompletionUpdate(t, a, func() bool {
+		return strings.Contains(d.Buffer.String(), `import "bytes"`)
+	})
+	want := "package main\nimport \"bytes\"\n\nBufferX"
+	if got := d.Buffer.String(); got != want {
+		t.Fatalf("buffer after delayed resolve = %q, want %q", got, want)
+	}
+	if a.view().Head() != len(want) {
+		t.Fatalf("cursor after delayed import = %d, want %d (at end of BufferX)", a.view().Head(), len(want))
+	}
+}
+
+func TestUnregisterCompletionCapabilityInvalidatesInFlightRequest(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "main.go")
+	insertSource(a, "obj.a")
+	a.view().Set(5, false)
+
+	compHit := make(chan struct{}, 1)
+	compGate := make(chan struct{})
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		case "textDocument/completion":
+			select {
+			case compHit <- struct{}{}:
+			default:
+			}
+			<-compGate
+			return lsp.CompletionList{
+				Items: []lsp.Completion{{Label: "StaleAfterUnregister", Kind: 2}},
+			}, nil
+		default:
+			return nil, nil
+		}
+	})))
+	defer func() {
+		_ = srvConn.Close()
+		_ = serverConn.Close()
+	}()
+
+	client, err := lsp.StartStream(ctx, a.root, config.Server{Command: "dyn-unreg"}, clientConn, nil, nil, func(lsp.Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	defer client.Close()
+
+	a.ensureLSPStateMaps()
+	a.clients["go"] = client
+	client.SetCapabilityChangeHandler(func() {
+		a.postQuiet(func() {
+			for doc, oc := range a.opened {
+				if oc == client {
+					a.syncCompletionForLSPClient(doc, client)
+				}
+			}
+		})
+	})
+	a.startLanguage(d)
+
+	// 1. Dynamically register textDocument/completion.
+	var regOut any
+	if err := srvConn.Call(ctx, "client/registerCapability", map[string]any{
+		"registrations": []map[string]any{{
+			"id":     "dyn-comp",
+			"method": "textDocument/completion",
+			"registerOptions": map[string]any{
+				"documentSelector": []map[string]any{{"language": "go"}},
+			},
+		}},
+	}, &regOut); err != nil {
+		t.Fatalf("registerCapability failed: %v", err)
+	}
+	if !client.SupportsCompletion(d.Path) {
+		t.Fatal("expected SupportsCompletion true after dynamic registration")
+	}
+
+	// 2. Start an LSP completion request and hold its response on the server.
+	a.requestCompletion(true)
+	select {
+	case <-compHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight completion request")
+	}
+
+	// 3. Unregister the only completion provider BEFORE the in-flight response returns.
+	var unregOut any
+	if err := srvConn.Call(ctx, "client/unregisterCapability", map[string]any{
+		"unregisterations": []map[string]any{{
+			"id":     "dyn-comp",
+			"method": "textDocument/completion",
+		}},
+	}, &unregOut); err != nil {
+		t.Fatalf("unregisterCapability failed: %v", err)
+	}
+	// Drain capability-change callback so syncCompletionForLSPClient runs on UI thread.
+	drainCompletionUpdate(t, a, func() bool {
+		return a.completionReq == nil
+	})
+	if client.SupportsCompletion(d.Path) {
+		t.Fatal("expected SupportsCompletion false after unregisterCapability")
+	}
+
+	// 4. Release the stale response and drain updates -> popup MUST NOT open.
+	close(compGate)
+	time.Sleep(40 * time.Millisecond)
+	for {
+		select {
+		case fn := <-a.updates:
+			fn()
+		default:
+			goto done
+		}
+	}
+done:
+	if a.completion != nil {
+		t.Fatalf("stale completion response after unregisterCapability must not open popup, got %+v", a.completion.Items)
 	}
 }

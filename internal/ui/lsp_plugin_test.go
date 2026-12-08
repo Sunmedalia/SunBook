@@ -268,9 +268,10 @@ func TestLSPPluginDynamicLifecycleSnippetAndCompletionResolve(t *testing.T) {
 		t.Fatalf("expected println! first, got %+v", app.completion.Items)
 	}
 	app.acceptCompletion()
-	waitUIUntil(t, app, 3*time.Second, func() bool {
-		return doc.Buffer.Line(1) == "    println!()"
-	})
+	gotLine1 := doc.Buffer.Line(1)
+	if gotLine1 != "    println!()" {
+		t.Fatalf("line 1 after snippet completion = %q, want %q", gotLine1, "    println!()")
+	}
 	wantCursor := doc.Buffer.LineStart(1) + len("    println!(")
 	if app.view().Head() != wantCursor {
 		t.Fatalf("cursor after snippet completion = %d, want %d", app.view().Head(), wantCursor)
@@ -803,7 +804,8 @@ func TestCompletionAsyncResolvePreservesMovedCursorAndViewChanges(t *testing.T) 
 	doc := app.view().Doc
 	haEnd := doc.Buffer.LineStart(1) + len("    Ha")
 
-	// Case A: User presses Left arrow while completionItem/resolve is in flight.
+	// Case A: User presses Left arrow while deferred completionItem/resolve is in flight.
+	// The primary edit ("HashMap") commits synchronously; deferred import must NOT pull the moved caret back.
 	gateA := make(chan struct{})
 	backend.mu.Lock()
 	backend.resolveGate = gateA
@@ -815,17 +817,21 @@ func TestCompletionAsyncResolvePreservesMovedCursorAndViewChanges(t *testing.T) 
 		return app.completion != nil && app.completion.FromLSP && len(app.completion.Items) == 1
 	})
 	app.acceptCompletion()
+	if got := doc.Buffer.Line(1); got != "    HashMap" {
+		t.Fatalf("expected primary edit to commit synchronously, got line 1 = %q", got)
+	}
+	afterPrimary := doc.Buffer.LineStart(1) + len("    HashMap")
 	select {
 	case <-backend.resolveHit:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for completionItem/resolve #1")
 	}
 
-	// User presses Left arrow -> cursor moves from haEnd to haEnd-1.
+	// User presses Left arrow -> cursor moves from HashMap| to HashMa|p.
 	app.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
 	movedPos := app.view().Head()
-	if movedPos != haEnd-1 {
-		t.Fatalf("expected cursor at %d after Left key, got %d", haEnd-1, movedPos)
+	if movedPos != afterPrimary-1 {
+		t.Fatalf("expected cursor at %d after Left key, got %d", afterPrimary-1, movedPos)
 	}
 	close(gateA)
 	select {
@@ -833,25 +839,17 @@ func TestCompletionAsyncResolvePreservesMovedCursorAndViewChanges(t *testing.T) 
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for resolve #1 finish")
 	}
-	// Drain any posted callbacks.
-	time.Sleep(30 * time.Millisecond)
-	for {
-		select {
-		case fn := <-app.updates:
-			fn()
-		default:
-			goto afterA
-		}
-	}
-afterA:
-	if app.view().Head() != movedPos {
-		t.Fatalf("async resolve pulled cursor from %d to %d", movedPos, app.view().Head())
-	}
-	if doc.Buffer.String() != initialSrc {
-		t.Fatalf("stale async resolve unexpectedly mutated buffer:\n%s", doc.Buffer.String())
+	waitUIUntil(t, app, 2*time.Second, func() bool {
+		return strings.Contains(doc.Buffer.String(), "use std::collections::HashMap;\n")
+	})
+	importPrefix := "use std::collections::HashMap;\n"
+	if app.view().Head() != movedPos+len(importPrefix) {
+		t.Fatalf("deferred import pulled moved cursor from logical HashMa|p (%d) to %d", movedPos+len(importPrefix), app.view().Head())
 	}
 
-	// Case B: Cursor moved programmatically via view.Set (without key event) while resolve in flight.
+	// Case B: Cursor moved programmatically via view.Set(0) while deferred resolve is in flight.
+	doc.Buffer = text.New(initialSrc)
+	haEnd = doc.Buffer.LineStart(1) + len("    Ha")
 	gateB := make(chan struct{})
 	backend.mu.Lock()
 	backend.resolveGate = gateB
@@ -875,21 +873,55 @@ afterA:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for resolve #2 finish")
 	}
+	waitUIUntil(t, app, 2*time.Second, func() bool {
+		return strings.Contains(doc.Buffer.String(), importPrefix)
+	})
+	if app.view().Head() != 0 {
+		t.Fatalf("deferred import pulled programmatically moved cursor from 0 to %d", app.view().Head())
+	}
+
+	// Case C: Undoing the accepted primary edit cancels the in-flight deferred import.
+	doc.Buffer = text.New(initialSrc)
+	haEnd = doc.Buffer.LineStart(1) + len("    Ha")
+	gateC := make(chan struct{})
+	backend.mu.Lock()
+	backend.resolveGate = gateC
+	backend.mu.Unlock()
+
+	app.view().Set(haEnd, false)
+	app.requestCompletion(true)
+	waitUIUntil(t, app, 3*time.Second, func() bool {
+		return app.completion != nil && app.completion.FromLSP && len(app.completion.Items) == 1
+	})
+	app.acceptCompletion()
+	select {
+	case <-backend.resolveHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for completionItem/resolve #3")
+	}
+	app.cancelCompletionAcceptForDoc(doc)
+	if !app.view().Undo(false) {
+		t.Fatal("expected Undo to revert primary completion edit")
+	}
+	app.changed(doc)
+	close(gateC)
+	select {
+	case <-backend.resolveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for resolve #3 finish")
+	}
 	time.Sleep(30 * time.Millisecond)
 	for {
 		select {
 		case fn := <-app.updates:
 			fn()
 		default:
-			goto afterB
+			goto afterC
 		}
 	}
-afterB:
-	if app.view().Head() != 0 {
-		t.Fatalf("async resolve pulled programmatically moved cursor from 0 to %d", app.view().Head())
-	}
+afterC:
 	if doc.Buffer.String() != initialSrc {
-		t.Fatalf("stale async resolve unexpectedly mutated buffer after view.Set:\n%s", doc.Buffer.String())
+		t.Fatalf("canceled deferred import unexpectedly mutated undone buffer:\n%s", doc.Buffer.String())
 	}
 }
 

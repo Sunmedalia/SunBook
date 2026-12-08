@@ -110,16 +110,55 @@ type completionState struct {
 	ResolveCancel     context.CancelFunc
 }
 
+type pendingAcceptResolve struct {
+	Seq        uint64
+	Doc        *editor.Document
+	Buffer     *text.Buffer
+	Client     *lsp.Client
+	BaseSnap   *text.Buffer
+	Txns       [][]text.Edit
+	Unmappable bool
+	Cancel     context.CancelFunc
+}
+
 func (a *App) cancelCompletionAccept() {
 	a.completionAcceptSeq++
-	if a.completionAcceptCancel != nil {
-		a.completionAcceptCancel()
-		a.completionAcceptCancel = nil
+	for _, p := range a.pendingAcceptResolves {
+		if p.Cancel != nil {
+			p.Cancel()
+		}
 	}
+	a.pendingAcceptResolves = nil
+}
+
+func (a *App) cancelCompletionAcceptForDoc(d *editor.Document) {
+	if d == nil || len(a.pendingAcceptResolves) == 0 {
+		return
+	}
+	keep := a.pendingAcceptResolves[:0]
+	for _, p := range a.pendingAcceptResolves {
+		if p.Doc == d {
+			if p.Cancel != nil {
+				p.Cancel()
+			}
+			continue
+		}
+		keep = append(keep, p)
+	}
+	a.pendingAcceptResolves = keep
+}
+
+func (a *App) removePendingAcceptResolve(seq uint64) (*pendingAcceptResolve, bool) {
+	for i, p := range a.pendingAcceptResolves {
+		if p.Seq == seq {
+			a.pendingAcceptResolves = append(a.pendingAcceptResolves[:i], a.pendingAcceptResolves[i+1:]...)
+			return p, true
+		}
+	}
+	return nil, false
 }
 
 func (a *App) cancelCompletion() {
-	a.cancelCompletionAccept()
 	a.pendingLocalComp = nil
 	if a.completionCancel != nil {
 		a.completionCancel()
@@ -182,8 +221,18 @@ func (a *App) syncCompletionForLSPClient(d *editor.Document, c *lsp.Client) {
 		return
 	}
 	if !c.SupportsCompletion(d.Path) {
+		a.cancelCompletionAcceptForDoc(d)
+		if a.completionReq != nil && a.completionReq.Doc == d {
+			a.cancelCompletion()
+		}
 		if a.completion != nil && a.completion.FromLSP && a.completion.Doc == d {
 			a.dismissCompletion()
+		}
+		if a.view() != nil && a.view().Doc == d {
+			a.completionDue = zeroTime
+			a.completionTriggerKind = 0
+			a.completionTriggerChar = ""
+			a.completionRefetch = false
 		}
 		return
 	}
@@ -291,8 +340,15 @@ func (a *App) requestCompletionInternal(manual bool, triggerKind int, triggerCha
 	a.completionReq = reqState
 	c.Completion(ctx, d.Path, lsp.At(d.Buffer, head), triggerKind, triggerChar, func(list lsp.CompletionList, err error) {
 		a.post(func() {
-			if a.completionReq == reqState {
-				a.completionReq = nil
+			if a.completionReq != reqState {
+				return
+			}
+			a.completionReq = nil
+			if ctx.Err() != nil {
+				return
+			}
+			if a.opened[d] != c || !c.SupportsCompletion(d.Path) {
+				return
 			}
 			if err != nil {
 				if manual {
@@ -497,9 +553,41 @@ func (a *App) onCompletionBufferChanged(d *editor.Document) {
 	if d == nil || d.Buffer == nil {
 		return
 	}
-	a.cancelCompletionAccept()
 	a.pendingLocalComp = nil
 	lastEdits := d.Buffer.LastEdits
+	if len(a.pendingAcceptResolves) > 0 {
+		keep := a.pendingAcceptResolves[:0]
+		for _, p := range a.pendingAcceptResolves {
+			if p.Doc != d {
+				keep = append(keep, p)
+				continue
+			}
+			if d.Buffer != p.Buffer || len(lastEdits) == 0 {
+				p.Unmappable = true
+				if p.Cancel != nil {
+					p.Cancel()
+				}
+				continue
+			}
+			p.Txns = append(p.Txns, append([]text.Edit(nil), lastEdits...))
+			keep = append(keep, p)
+		}
+		a.pendingAcceptResolves = keep
+	}
+	if a.applyingDeferredCompEdits {
+		// Deferred additionalTextEdits (such as top-of-file auto-imports) were
+		// just applied; shift any active completion popup/request cleanly if the
+		// edits sit strictly before the active anchor, otherwise dismiss.
+		if req := a.completionReq; req != nil && req.Doc == d {
+			a.cancelCompletion()
+		}
+		if c := a.completion; c != nil && c.Doc == d {
+			if !shiftCompletionStateBeforeAnchor(c, lastEdits, d.Buffer.Version) {
+				a.completion = nil
+			}
+		}
+		return
+	}
 	if req := a.completionReq; req != nil {
 		if req.Doc != d || len(lastEdits) != 1 || strings.Contains(lastEdits[0].Text, "\n") {
 			req.Unmappable = true
@@ -691,9 +779,9 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 	}
 
 	// 2. Other open documents of the SAME code language family (AST declarations only).
-	openBases := make(map[string]bool, len(a.docs))
+	openPaths := make(map[string]bool, len(a.docs))
 	if d.Path != "" {
-		openBases[filepath.Base(d.Path)] = true
+		openPaths[filepath.Clean(d.Path)] = true
 	}
 	if syntax.IsCodeLanguage(d.Path) {
 		sameDir := filepath.Clean(filepath.Dir(d.Path))
@@ -705,9 +793,7 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 			if !syntax.SameLanguageFamily(d.Path, od.Path) {
 				continue
 			}
-			if filepath.Clean(filepath.Dir(od.Path)) == sameDir {
-				openBases[filepath.Base(od.Path)] = true
-			}
+			openPaths[filepath.Clean(od.Path)] = true
 			others = append(others, od)
 		}
 		// Prioritize open files in the same directory first.
@@ -757,7 +843,7 @@ func (a *App) collectLocalCompletions(d *editor.Document, head, anchor int, memb
 
 		// 3. Same-directory sibling same-language source files (async cached AST declarations).
 		for _, ds := range a.dirSymbolsFor(d) {
-			if openBases[ds.FileBase] {
+			if openPaths[filepath.Clean(filepath.Join(sameDir, ds.FileBase))] {
 				continue
 			}
 			sym := ds.Symbol
@@ -2186,51 +2272,237 @@ func (a *App) acceptCompletion() {
 	d := c.Doc
 	version := c.Version
 	head := c.Head
-	origHead := origView.Head()
 	anchor := c.Anchor
 	hasAnchor := c.HasAnchor
 
-	if c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 {
-		if client := a.opened[d]; client != nil && client.SupportsCompletionResolveFor(d.Path) {
-			a.cancelCompletionAccept()
-			acceptSeq := a.completionAcceptSeq
-			ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
-			a.completionAcceptCancel = cancel
-			client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
-				a.post(func() {
-					cancel()
-					if a.completionAcceptSeq != acceptSeq {
-						return
-					}
-					a.completionAcceptCancel = nil
-					curView := a.view()
-					if curView == nil || curView != origView || curView.Doc != d || d.Buffer.Version != version {
-						return
-					}
-					if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() {
-						return
-					}
-					if len(curView.Selections) != 1 || !curView.Selections[0].Empty() || curView.Head() != origHead {
-						return
-					}
-					finalCand := cand
-					if err == nil {
-						applyResolvedCompletionToCandidate(&finalCand, resolved, c, d.Buffer, anchor, head)
-					}
-					a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, finalCand)
-					a.reveal()
-				})
-			})
-			return
+	client := a.opened[d]
+	needsDeferredResolve := c.FromLSP && !cand.ItemResolved && len(cand.Item.AdditionalTextEdits) == 0 &&
+		client != nil && client.SupportsCompletionResolveFor(d.Path)
+
+	var baseSnap *text.Buffer
+	var initialTxns [][]text.Edit
+	if needsDeferredResolve {
+		if c.RequestSnapshot != nil && !c.PostUnmappable {
+			baseSnap = c.RequestSnapshot
+			initialTxns = cloneEditTxns(c.PostTxns)
+		} else {
+			baseSnap = d.Buffer.Snapshot()
 		}
 	}
 
-	a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, cand)
+	// Commit the primary completion edit synchronously so subsequent keystrokes
+	// (e.g. Tab -> 'X' or Tab -> '.') always land in order and never swallow the
+	// confirmed completion while waiting on completionItem/resolve.
+	if !a.applyAcceptedCompletion(d, version, anchor, head, hasAnchor, cand) {
+		return
+	}
+
+	if needsDeferredResolve {
+		if len(d.Buffer.LastEdits) > 0 {
+			initialTxns = append(initialTxns, append([]text.Edit(nil), d.Buffer.LastEdits...))
+		}
+		a.completionAcceptSeq++
+		acceptSeq := a.completionAcceptSeq
+		ctx, cancel := context.WithTimeout(a.ctx, completionAcceptResolveMax)
+		pending := &pendingAcceptResolve{
+			Seq:      acceptSeq,
+			Doc:      d,
+			Buffer:   d.Buffer,
+			Client:   client,
+			BaseSnap: baseSnap,
+			Txns:     initialTxns,
+			Cancel:   cancel,
+		}
+		a.pendingAcceptResolves = append(a.pendingAcceptResolves, pending)
+		client.ResolveCompletion(ctx, cand.Item, func(resolved lsp.Completion, err error) {
+			a.post(func() {
+				cancel()
+				p, ok := a.removePendingAcceptResolve(acceptSeq)
+				if !ok || err != nil || p.Unmappable || len(resolved.AdditionalTextEdits) == 0 {
+					return
+				}
+				if (!a.isDocumentOpen(d) && (a.view() == nil || a.view().Doc != d)) || d.Buffer != p.Buffer || a.readOnly || a.isPreviewDoc(d) {
+					return
+				}
+				if a.opened[d] != p.Client || !p.Client.SupportsCompletion(d.Path) {
+					return
+				}
+				rawEdits, parseErr := lsp.Edits(p.BaseSnap, resolved.AdditionalTextEdits)
+				if parseErr != nil || len(rawEdits) == 0 {
+					return
+				}
+				mappedEdits, mappedOK := mapAdditionalEditsThroughTxns(rawEdits, p.Txns)
+				if !mappedOK || len(mappedEdits) == 0 {
+					return
+				}
+				a.applyDeferredCompletionEdits(d, mappedEdits)
+			})
+		})
+	}
 }
 
-func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head int, hasAnchor bool, cand completionCandidate) {
+func mapAdditionalEditsThroughTxns(edits []text.Edit, txns [][]text.Edit) ([]text.Edit, bool) {
+	mapped := append([]text.Edit(nil), edits...)
+	for _, txn := range txns {
+		delta := 0
+		for _, raw := range txn {
+			uStart := raw.Start + delta
+			uEnd := raw.End + delta
+			uDelta := len(raw.Text) - (uEnd - uStart)
+			for i := range mapped {
+				ae := &mapped[i]
+				switch {
+				case ae.End < uStart:
+					// Strictly before edit: unchanged.
+				case ae.End == uStart && ae.Start == ae.End && uStart == uEnd:
+					// Zero-width insert at the exact same offset: ambiguous ordering.
+					return nil, false
+				case ae.End <= uStart:
+					// Adjacent before non-empty replacement: unchanged.
+				case ae.Start >= uEnd:
+					// At or after edit end: shift by delta.
+					ae.Start += uDelta
+					ae.End += uDelta
+				default:
+					// Overlaps edit: abort safely.
+					return nil, false
+				}
+			}
+			delta += uDelta
+		}
+	}
+	return mapped, true
+}
+
+func mapOffsetForDeferredEdit(p int, edits []text.Edit) int {
+	delta := 0
+	for _, e := range edits {
+		if p < e.Start {
+			continue
+		}
+		if e.Start == e.End && p == e.Start {
+			// Keep a caret placed directly at a zero-width deferred insert stationary.
+			continue
+		}
+		if p <= e.End {
+			return e.Start + delta + len(e.Text)
+		}
+		delta += len(e.Text) - (e.End - e.Start)
+	}
+	return p + delta
+}
+
+func shiftCompletionStateBeforeAnchor(c *completionState, edits []text.Edit, newVersion int) bool {
+	if c == nil || len(edits) == 0 {
+		return true
+	}
+	delta := 0
+	for _, e := range edits {
+		if e.End > c.Anchor || (e.Start == e.End && e.End == c.Anchor) {
+			return false
+		}
+		delta += len(e.Text) - (e.End - e.Start)
+	}
+	c.Version = newVersion
+	c.Anchor += delta
+	c.Head += delta
+	c.FetchHead += delta
+	c.RequestAnchor += delta
+	c.RequestHead += delta
+	if c.RequestSnapshot != nil {
+		c.PostUnmappable = true
+	}
+	shiftCand := func(cand *completionCandidate) {
+		if !cand.Resolved {
+			return
+		}
+		if cand.HasMainEdit {
+			cand.MainEdit.Start += delta
+			cand.MainEdit.End += delta
+		}
+		if len(cand.AdditionalEdits) > 0 {
+			if mapped, ok := mapAdditionalEditsThroughTxns(cand.AdditionalEdits, [][]text.Edit{edits}); ok {
+				cand.AdditionalEdits = mapped
+			} else {
+				cand.InvalidEdit = true
+				cand.AdditionalEdits = nil
+			}
+		}
+	}
+	for i := range c.AllItems {
+		shiftCand(&c.AllItems[i])
+	}
+	for i := range c.VisibleCandidates {
+		shiftCand(&c.VisibleCandidates[i])
+	}
+	return true
+}
+
+func (a *App) applyDeferredCompletionEdits(d *editor.Document, edits []text.Edit) bool {
+	if d == nil || d.Buffer == nil || len(edits) == 0 {
+		return false
+	}
+	b := d.Buffer
+	edits = append([]text.Edit(nil), edits...)
+	for _, ed := range edits {
+		if ed.Start < 0 || ed.End < ed.Start || ed.End > b.Len() {
+			return false
+		}
+	}
+	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
+	for i := 1; i < len(edits); i++ {
+		if edits[i].Start < edits[i-1].End {
+			return false
+		}
+	}
+
+	var views []*editor.View
+	seenViews := make(map[*editor.View]bool)
+	addView := func(v *editor.View) {
+		if v != nil && v.Doc == d && !seenViews[v] {
+			seenViews[v] = true
+			views = append(views, v)
+		}
+	}
+	addView(a.view())
+	for _, p := range a.editorPanes() {
+		addView(p.ViewCache[d])
+	}
+
+	before := []text.Selection{{}}
+	if len(views) > 0 {
+		before = append([]text.Selection(nil), views[0].Selections...)
+	}
+	after := make([]text.Selection, len(before))
+	for i, s := range before {
+		after[i] = text.Selection{
+			Anchor: mapOffsetForDeferredEdit(s.Anchor, edits),
+			Head:   mapOffsetForDeferredEdit(s.Head, edits),
+		}
+	}
+	if !b.Apply(edits, before, after) {
+		return false
+	}
+	for _, v := range views {
+		mappedSel := make([]text.Selection, len(v.Selections))
+		for i, s := range v.Selections {
+			mappedSel[i] = text.Selection{
+				Anchor: mapOffsetForDeferredEdit(s.Anchor, edits),
+				Head:   mapOffsetForDeferredEdit(s.Head, edits),
+			}
+		}
+		v.Selections = mappedSel
+	}
+	a.applyingDeferredCompEdits = true
+	a.changed(d)
+	a.applyingDeferredCompEdits = false
+	a.invalidate()
+	return true
+}
+
+func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head int, hasAnchor bool, cand completionCandidate) bool {
 	if a.view() == nil || d != a.view().Doc || version != d.Buffer.Version || a.isActiveDocReadOnly() {
-		return
+		return false
 	}
 	it := cand.Item
 	s := it.InsertText
@@ -2248,7 +2520,7 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 	if cand.Resolved {
 		if cand.InvalidEdit {
 			a.notify("Completion contained an invalid edit range")
-			return
+			return false
 		}
 		if cand.HasMainEdit {
 			edit = cand.MainEdit
@@ -2269,7 +2541,7 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 				resolved, err := lsp.Edits(b, []lsp.TextEdit{{Range: *rng, NewText: it.TextEdit.NewText}})
 				if err != nil {
 					a.showError(err)
-					return
+					return false
 				}
 				edit = resolved[0]
 			} else {
@@ -2280,7 +2552,7 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 		edits, e = lsp.Edits(b, it.AdditionalTextEdits)
 		if e != nil {
 			a.showError(e)
-			return
+			return false
 		}
 	}
 	cursorRel := len(edit.Text)
@@ -2291,13 +2563,13 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 	for _, ed := range edits {
 		if ed.Start < 0 || ed.End < ed.Start || ed.End > b.Len() {
 			a.notify("Completion edit range is out of date")
-			return
+			return false
 		}
 	}
 	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
 	if !a.apply(edits) {
 		a.notify("Completion contained conflicting edits")
-		return
+		return false
 	}
 	pos := edit.Start + cursorRel
 	for _, e := range edits {
@@ -2306,4 +2578,5 @@ func (a *App) applyAcceptedCompletion(d *editor.Document, version, anchor, head 
 		}
 	}
 	a.view().Set(pos, false)
+	return true
 }

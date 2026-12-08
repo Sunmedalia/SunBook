@@ -111,9 +111,9 @@ func commentStyleForPath(path string) commentStyle {
 	}
 }
 
-// isCodeIdentStartRune accepts programming identifier starts while excluding
-// CJK/natural-language prose scripts so comments or prose in unknown files
-// never leak into code completion.
+// isCodeIdentStartRune accepts full Unicode programming identifier starts
+// (such as Go/Python/JS Unicode identifiers). Prose and comments are filtered
+// structurally by language family, AST NonCodeRanges, and lexical stripping.
 func isCodeIdentStartRune(r rune) bool {
 	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' {
 		return true
@@ -121,10 +121,7 @@ func isCodeIdentStartRune(r rune) bool {
 	if r < 0x80 {
 		return false
 	}
-	if !unicode.IsLetter(r) {
-		return false
-	}
-	return !isProseScriptRune(r)
+	return unicode.IsLetter(r)
 }
 
 func isCodeIdentContinueRune(r rune) bool {
@@ -134,17 +131,7 @@ func isCodeIdentContinueRune(r rune) bool {
 	if r < 0x80 {
 		return false
 	}
-	if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-		return false
-	}
-	return !isProseScriptRune(r)
-}
-
-func isProseScriptRune(r rune) bool {
-	return unicode.Is(unicode.Han, r) ||
-		unicode.Is(unicode.Hiragana, r) ||
-		unicode.Is(unicode.Katakana, r) ||
-		unicode.Is(unicode.Hangul, r)
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // LexStateKind identifies a multi-line lexical construct active at a byte boundary.
@@ -591,8 +578,8 @@ func ScanCodeDeclarations(path string, src []byte) []CompletionSymbol {
 	}
 
 	type typeScope struct {
-		name string
-		kind int
+		name  string
+		kind  int
 		depth int
 	}
 	var (

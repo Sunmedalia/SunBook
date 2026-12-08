@@ -20,6 +20,7 @@ type CompletionSymbol struct {
 	Owner    string   // Declared owning type or primary receiver (e.g. "ServerConfig", "App")
 	Owners   []string // Observed owning types / receiver variable names for member boosting
 	IsMember bool     // True for fields, properties, methods, interface/trait methods, enum variants, and member accesses
+	IsLocal  bool     // True when only declared in function/method body or parameter scope
 	Offset   int
 }
 
@@ -169,14 +170,19 @@ func (d *Document) CompletionSymbols() []CompletionSymbol {
 		}
 	}
 
+	curInBody := false
 	add := func(name string, kind int, detail, owner string, isMember bool, offset int, extraOwners ...string) {
 		name = strings.TrimSpace(name)
 		if !isCompletionIdent(name) {
 			return
 		}
+		isLocal := !isMember && (detail == "param" || curInBody)
 		if idx, ok := seen[name]; ok {
 			if isMember {
 				out[idx].IsMember = true
+			}
+			if !isLocal {
+				out[idx].IsLocal = false
 			}
 			if owner != "" {
 				out[idx].addOwner(owner)
@@ -200,6 +206,7 @@ func (d *Document) CompletionSymbols() []CompletionSymbol {
 			Kind:     kind,
 			Detail:   detail,
 			IsMember: isMember,
+			IsLocal:  isLocal,
 			Offset:   offset,
 		}
 		if owner != "" {
@@ -267,6 +274,7 @@ func (d *Document) CompletionSymbols() []CompletionSymbol {
 
 	// Pass 2: Walk deferred function/method bodies for locals, self/this fields,
 	// and receiver.Field / receiver.Method() member usages.
+	curInBody = true
 	bodyStack := make([]astWalkFrame, len(deferredBodies))
 	for i := range deferredBodies {
 		bodyStack[len(deferredBodies)-1-i] = deferredBodies[i]
@@ -390,15 +398,9 @@ func isCompletionIdent(s string) bool {
 			if !unicode.IsLetter(r) && r != '_' && r != '$' {
 				return false
 			}
-			if isProseScriptRune(r) {
-				return false
-			}
 			continue
 		}
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$' && r != '-' {
-			return false
-		}
-		if isProseScriptRune(r) {
 			return false
 		}
 	}

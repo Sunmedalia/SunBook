@@ -365,38 +365,38 @@ func lastNonEmptyLine(s string, maxChars int) string {
 }
 
 type Client struct {
-	conn              *jsonrpc2.Conn
-	rw                io.ReadWriteCloser
-	cmd               *exec.Cmd
-	stderr            *TailBuffer
-	closeExtra        func()
-	ctx               context.Context
-	cancel            context.CancelFunc
-	queueMu           sync.Mutex
-	jobs              []job
-	wake              chan struct{}
-	active            chan struct{}
-	requestID         uint64
-	done              chan struct{}
-	root              string
-	settings          map[string]any
-	Capabilities      map[string]json.RawMessage
-	onDiagnostics     func(Diagnostics)
-	onMessage         func(string)
+	conn               *jsonrpc2.Conn
+	rw                 io.ReadWriteCloser
+	cmd                *exec.Cmd
+	stderr             *TailBuffer
+	closeExtra         func()
+	ctx                context.Context
+	cancel             context.CancelFunc
+	queueMu            sync.Mutex
+	jobs               []job
+	wake               chan struct{}
+	active             chan struct{}
+	requestID          uint64
+	done               chan struct{}
+	root               string
+	settings           map[string]any
+	Capabilities       map[string]json.RawMessage
+	onDiagnostics      func(Diagnostics)
+	onMessage          func(string)
 	handlerMu          sync.RWMutex
 	onInlayRefresh     func()
 	onProgress         func()
 	onCapabilityChange func()
 	watchedFiles       map[string][]FileSystemWatcher
-	dynamicCompletion map[string]completionProviderOptions
-	docLangs          map[string]string
-	progressTokens    map[string]string
-	progressOrder     []string
-	incremental       bool
-	synced            map[string]syncedBuffer
-	once              sync.Once
-	failure           sync.Once
-	writeTimeout      time.Duration
+	dynamicCompletion  map[string]completionProviderOptions
+	docLangs           map[string]string
+	progressTokens     map[string]string
+	progressOrder      []string
+	incremental        bool
+	synced             map[string]syncedBuffer
+	once               sync.Once
+	failure            sync.Once
+	writeTimeout       time.Duration
 }
 
 // SetInlayRefreshHandler registers a callback invoked when the language server

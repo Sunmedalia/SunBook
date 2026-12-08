@@ -530,3 +530,58 @@ func TestParseCompletionListItemDefaultsEditRangeIgnoresInsertTextAndNullData(t 
 		t.Fatalf("expected nil Data when both item and defaults have null data, got %q", string(nullList.Items[0].Data))
 	}
 }
+
+func TestDynamicCompletionDocumentSelectorNegatedCharClass(t *testing.T) {
+	root := t.TempDir()
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverRPC := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		default:
+			return nil, nil
+		}
+	}))
+	defer func() {
+		_ = serverRPC.Close()
+		_ = serverConn.Close()
+	}()
+
+	c, err := StartStream(ctx, root, config.Server{Command: "fake-glob"}, clientConn, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	defer c.Close()
+
+	var out any
+	if err := serverRPC.Call(ctx, "client/registerCapability", map[string]any{
+		"registrations": []map[string]any{{
+			"id":     "neg-glob",
+			"method": "textDocument/completion",
+			"registerOptions": map[string]any{
+				"documentSelector": []map[string]any{{
+					"language": "go",
+					"scheme":   "file",
+					"pattern":  "**/example.[!0-9].go",
+				}},
+			},
+		}},
+	}, &out); err != nil {
+		t.Fatalf("registerCapability failed: %v", err)
+	}
+
+	alphaPath := root + "/pkg/example.a.go"
+	digitPath := root + "/pkg/example.1.go"
+	c.Open(alphaPath, "go", "package pkg", 1)
+	c.Open(digitPath, "go", "package pkg", 1)
+
+	if !c.SupportsCompletion(alphaPath) {
+		t.Fatalf("expected pattern **/example.[!0-9].go to MATCH %s", alphaPath)
+	}
+	if c.SupportsCompletion(digitPath) {
+		t.Fatalf("expected pattern **/example.[!0-9].go to EXCLUDE %s", digitPath)
+	}
+}

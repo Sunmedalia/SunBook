@@ -376,7 +376,7 @@ func matchLSPWatcher(w FileSystemWatcher, cleanPath string) bool {
 				return true
 			}
 		} else {
-			if ok, _ := filepath.Match(p, baseName); ok {
+			if matchLSPGlobSegment(p, baseName) {
 				return true
 			}
 		}
@@ -435,12 +435,126 @@ func matchSegments(pSegs, sSegs []string) bool {
 		if len(sSegs) == 0 {
 			return false
 		}
-		ok, err := filepath.Match(pSegs[0], sSegs[0])
-		if err != nil || !ok {
+		if !matchLSPGlobSegment(pSegs[0], sSegs[0]) {
 			return false
 		}
 		pSegs = pSegs[1:]
 		sSegs = sSegs[1:]
 	}
 	return len(sSegs) == 0
+}
+
+// matchLSPGlobSegment matches a single path segment against an LSP 3.17 glob
+// segment supporting '*', '?', backslash escapes, and character classes with
+// both LSP '[!...]' and '[^...]' negation syntax.
+func matchLSPGlobSegment(pattern, name string) bool {
+	p := []rune(pattern)
+	s := []rune(name)
+	pi, si := 0, 0
+	starP, starS := -1, -1
+
+	for si < len(s) {
+		if pi < len(p) {
+			switch p[pi] {
+			case '*':
+				starP = pi
+				starS = si
+				pi++
+				continue
+			case '?':
+				pi++
+				si++
+				continue
+			case '[':
+				matched, nextP, ok := matchLSPCharClass(p, pi, s[si])
+				if !ok {
+					return false
+				}
+				if matched {
+					pi = nextP
+					si++
+					continue
+				}
+			case '\\':
+				if pi+1 >= len(p) {
+					return false
+				}
+				if p[pi+1] == s[si] {
+					pi += 2
+					si++
+					continue
+				}
+			default:
+				if p[pi] == s[si] {
+					pi++
+					si++
+					continue
+				}
+			}
+		}
+		if starP >= 0 {
+			starS++
+			si = starS
+			pi = starP + 1
+			continue
+		}
+		return false
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func matchLSPCharClass(p []rune, start int, ch rune) (matched bool, next int, ok bool) {
+	i := start + 1
+	if i >= len(p) {
+		return false, 0, false
+	}
+	negate := false
+	if p[i] == '!' || p[i] == '^' {
+		negate = true
+		i++
+	}
+	if i >= len(p) {
+		return false, 0, false
+	}
+	inClass := false
+	first := true
+	for i < len(p) {
+		if p[i] == ']' && !first {
+			if negate {
+				inClass = !inClass
+			}
+			return inClass, i + 1, true
+		}
+		first = false
+		lo := p[i]
+		if lo == '\\' {
+			i++
+			if i >= len(p) {
+				return false, 0, false
+			}
+			lo = p[i]
+		}
+		i++
+		if i+1 < len(p) && p[i] == '-' && p[i+1] != ']' {
+			i++ // skip '-'
+			hi := p[i]
+			if hi == '\\' {
+				i++
+				if i >= len(p) {
+					return false, 0, false
+				}
+				hi = p[i]
+			}
+			i++
+			if lo <= hi && ch >= lo && ch <= hi {
+				inClass = true
+			}
+		} else if ch == lo {
+			inClass = true
+		}
+	}
+	return false, 0, false
 }

@@ -296,22 +296,20 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 	}()
 }
 
-// isShareableCrossFileSymbol keeps declarations and member fields/methods from
-// sibling files while excluding function-local parameters and local variables.
+// isShareableCrossFileSymbol keeps package/module-level declarations (including
+// package-level variables) and member fields/methods from sibling files while
+// excluding function-local parameters and function-body local variables.
 func isShareableCrossFileSymbol(sym syntax.CompletionSymbol) bool {
 	if sym.Name == "" {
-		return false
-	}
-	if sym.Detail == "param" {
 		return false
 	}
 	if sym.IsMember {
 		return true
 	}
-	// Kind 6 is Variable; exclude local variables from cross-file sharing while
-	// keeping functions (3), methods (2), fields (5), types (7/8/13/22), consts (21),
-	// enum members (20), and modules (9).
-	return sym.Kind != 6
+	if sym.Detail == "param" || sym.IsLocal {
+		return false
+	}
+	return true
 }
 
 func isSkippedGeneratedFile(name string) bool {

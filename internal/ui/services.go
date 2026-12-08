@@ -460,6 +460,13 @@ func (a *App) startLanguage(d *editor.Document) {
 								delete(a.diagnostics, lsp.URI(doc.Path))
 								delete(a.diagnosticCache, doc)
 								a.clearInlayHints(doc)
+								a.cancelCompletionAcceptForDoc(doc)
+								if a.completionReq != nil && a.completionReq.Doc == doc {
+									a.cancelCompletion()
+								}
+								if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
+									a.dismissCompletion()
+								}
 							}
 						}
 						a.notify(a.serverErrors[key])
