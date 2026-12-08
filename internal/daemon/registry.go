@@ -38,6 +38,7 @@ type Metadata struct {
 	OpenDocs        int       `json:"openDocs,omitempty"`
 	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
 	Terminals       int       `json:"terminals,omitempty"`
+	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
 }
 
 type Info struct {
@@ -51,6 +52,7 @@ type Info struct {
 	OpenDocs        int
 	DirtyDocs       int
 	Terminals       int
+	ForwardedPorts  int
 	StartedAt       time.Time
 	LastAttachedAt  time.Time
 	Version         string
@@ -459,6 +461,11 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", pingResp.Root, pingResp.Terminals),
 				}
 			}
+			if pingResp.ForwardedPorts > 0 {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", pingResp.Root, pingResp.ForwardedPorts),
+				}
+			}
 		}
 	}
 	remaining := time.Until(deadline)
@@ -593,6 +600,7 @@ func ListInDir(dir string) ([]Info, error) {
 			OpenDocs:        resp.OpenDocs,
 			DirtyDocs:       resp.DirtyDocs,
 			Terminals:       resp.Terminals,
+			ForwardedPorts:  resp.ForwardedPorts,
 			StartedAt:       started,
 			LastAttachedAt:  meta.LastAttachedAt,
 			Version:         meta.Version,
@@ -691,6 +699,11 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 	if info.Terminals > 0 {
 		return &ShutdownRefusedError{
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", info.Root, info.Terminals),
+		}
+	}
+	if info.ForwardedPorts > 0 {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", info.Root, info.ForwardedPorts),
 		}
 	}
 	return stopDaemonWithOptions(info, false, true, timeout)

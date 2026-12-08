@@ -12,13 +12,15 @@ import (
 )
 
 type remoteRow struct {
-	Kind    string // "heading", "active", "host", "folder", "action"
-	Label   string
-	Detail  string
-	Host    string
-	Target  sshcfg.Target
-	Heading bool
-	Action  func()
+	Kind      string // "heading", "active", "port", "detectedPort", "host", "folder", "action"
+	Label     string
+	Detail    string
+	Host      string
+	Target    sshcfg.Target
+	Port      *workspace.PortForwardStatus
+	PortState workspace.PortForwardState
+	Heading   bool
+	Action    func()
 }
 
 func (a *App) remoteRows() []remoteRow {
@@ -43,11 +45,15 @@ func (a *App) remoteRows() []remoteRow {
 	if ws := a.workspace(); ws.Target().IsRemote {
 		t := ws.Target()
 		st := ws.ConnState()
+		watchTag := "poll"
+		if a.watcherActiveHealthy() {
+			watchTag = "watch"
+		}
 		rows = append(rows, remoteRow{Kind: "heading", Label: "ACTIVE CONNECTION", Heading: true})
 		rows = append(rows, remoteRow{
 			Kind:   "active",
 			Label:  t.Authority(),
-			Detail: fmt.Sprintf("%s · %s/%s", string(st), t.OS, t.Arch),
+			Detail: fmt.Sprintf("%s · %s/%s · %s", string(st), t.OS, t.Arch, watchTag),
 			Host:   t.Host,
 			Action: a.remoteMenu,
 		})
@@ -67,6 +73,95 @@ func (a *App) remoteRows() []remoteRow {
 			Label:  "  Close Remote Connection",
 			Action: a.disconnectRemote,
 		})
+
+		forwards := a.forwardedPorts()
+		rows = append(rows, remoteRow{Kind: "heading", Label: fmt.Sprintf("FORWARDED PORTS (%d)", len(forwards)), Heading: true})
+		rows = append(rows, remoteRow{
+			Kind:   "action",
+			Label:  "+ Forward a Port…",
+			Detail: "f / p to manage",
+			Action: a.promptForwardPort,
+		})
+		forwardedRemotePorts := make(map[int]bool, len(forwards))
+		for _, f := range forwards {
+			fCopy := f
+			if isLoopbackHost(fCopy.Spec.RemoteHost) {
+				forwardedRemotePorts[fCopy.Spec.RemotePort] = true
+			}
+			localLbl := fmt.Sprintf(":%d", fCopy.ActualLocalPort)
+			if fCopy.ActualLocalPort == 0 {
+				localLbl = "unbound"
+			}
+			label := fmt.Sprintf("%s → %s", localLbl, formatRemoteTarget(fCopy.Spec))
+			var detParts []string
+			if fCopy.Spec.Label != "" {
+				detParts = append(detParts, fCopy.Spec.Label)
+			}
+			switch fCopy.State {
+			case workspace.PortStatePaused:
+				detParts = append(detParts, "paused")
+			case workspace.PortStateError:
+				detParts = append(detParts, "error")
+			default:
+				if fCopy.ActiveConns > 0 {
+					detParts = append(detParts, fmt.Sprintf("%d conn", fCopy.ActiveConns))
+				}
+			}
+			detail := strings.Join(detParts, " · ")
+			if !matches(label, detail, fCopy.LocalAddr, fCopy.Spec.RemoteHost) {
+				continue
+			}
+			rows = append(rows, remoteRow{
+				Kind:      "port",
+				Label:     label,
+				Detail:    detail,
+				Host:      t.Host,
+				Port:      &fCopy,
+				PortState: fCopy.State,
+				Action:    func() { a.showPortActionsModal(fCopy) },
+			})
+		}
+
+		// Show detected unforwarded remote listening ports when available.
+		var detectedRows []remoteRow
+		for _, dp := range r.detectedPorts {
+			dp := dp
+			if forwardedRemotePorts[dp.Port] {
+				continue
+			}
+			proc := dp.Process
+			if proc == "" {
+				proc = dp.BindAddress
+			}
+			label := fmt.Sprintf(":%d", dp.Port)
+			detail := proc + " · Enter to forward"
+			if !matches(label, proc, dp.BindAddress) {
+				continue
+			}
+			detectedRows = append(detectedRows, remoteRow{
+				Kind:   "detectedPort",
+				Label:  label,
+				Detail: detail,
+				Host:   t.Host,
+				Action: func() {
+					remoteHost := "127.0.0.1"
+					if dp.BindAddress == "::1" {
+						remoteHost = "::1"
+					}
+					a.forwardPortWithSecurityCheck(workspace.PortForwardSpec{
+						RemoteHost: remoteHost,
+						RemotePort: dp.Port,
+						Label:      dp.Process,
+						Protocol:   "http",
+						Source:     workspace.PortSourceManual,
+					})
+				},
+			})
+		}
+		if len(detectedRows) > 0 {
+			rows = append(rows, remoteRow{Kind: "heading", Label: fmt.Sprintf("DETECTED PORTS (%d)", len(detectedRows)), Heading: true})
+			rows = append(rows, detectedRows...)
+		}
 	}
 
 	// Group recent folders by host alias/name.
@@ -240,6 +335,21 @@ func (a *App) drawRemoteSidebar() {
 			} else {
 				prefixStyle = st.Foreground(a.colors.warning).Bold(true)
 			}
+		case "port":
+			switch row.PortState {
+			case workspace.PortStatePaused:
+				prefix = "◐ "
+				prefixStyle = st.Foreground(a.colors.warning).Bold(true)
+			case workspace.PortStateError:
+				prefix = "✕ "
+				prefixStyle = st.Foreground(a.colors.danger).Bold(true)
+			default:
+				prefix = "● "
+				prefixStyle = st.Foreground(a.colors.success).Bold(true)
+			}
+		case "detectedPort":
+			prefix = "○ "
+			prefixStyle = st.Foreground(a.accent.GetForeground())
 		case "host":
 			prefix = "▸ "
 			if rs.expanded[row.Host] {
@@ -381,9 +491,42 @@ func (a *App) remoteKey(e *tcell.EventKey, name string) {
 		}
 	case "n", "+":
 		a.promptNewSSHHost()
+	case "f":
+		if a.isRemote() {
+			a.promptForwardPort()
+		}
+	case "p":
+		if a.isRemote() {
+			a.showPortsManager()
+		}
+	case "c":
+		if rs.selected >= 0 && rs.selected < len(rows) && rows[rs.selected].Kind == "port" && rows[rs.selected].Port != nil {
+			if u := formatForwardedPortURL(*rows[rs.selected].Port); u != "" {
+				a.writeClipboard(u, false)
+				a.notify("Copied " + u)
+			}
+		}
+	case "o":
+		if rs.selected >= 0 && rs.selected < len(rows) && rows[rs.selected].Kind == "port" && rows[rs.selected].Port != nil {
+			a.openForwardedPortInBrowser(*rows[rs.selected].Port)
+		}
+	case "x", "delete", "backspace", "backspace2":
+		if rs.selected >= 0 && rs.selected < len(rows) && rows[rs.selected].Kind == "port" && rows[rs.selected].Port != nil {
+			if pm := a.portManager(); pm != nil {
+				st := *rows[rs.selected].Port
+				_ = pm.StopForward(st.Spec.ID)
+				a.syncDaemonState(false)
+				a.notify("Stopped forwarding " + formatRemoteTarget(st.Spec))
+			}
+		}
 	case "r":
 		a.reloadSSHHosts()
-		a.notify("Reloaded SSH hosts")
+		if a.isRemote() {
+			a.refreshDetectedRemotePorts(false)
+			a.notify("Reloaded SSH hosts and remote ports")
+		} else {
+			a.notify("Reloaded SSH hosts")
+		}
 	case "e":
 		a.openSSHConfig()
 	case "k":

@@ -81,6 +81,11 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			Shell:           defaultShell(),
 			Hostname:        host,
 			PID:             os.Getpid(),
+			Capabilities: []string{
+				protocol.CapWatchV1,
+				protocol.CapNetDialV1,
+				protocol.CapNetPortsV1,
+			},
 		}, nil
 	}
 
@@ -680,6 +685,27 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			return nil, err
 		}
 		return c.openNetDial(ctx, p)
+
+	case protocol.MethodNetListPorts:
+		var p protocol.NetListPortsParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		return c.srv.portProbe.list(ctx, p.IncludeSystem), nil
+
+	// Remote Filesystem Watching
+	case protocol.MethodWatchSync:
+		var p protocol.WatchSyncParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.syncWatch(p)
+
+	case protocol.MethodWatchClose:
+		c.closeWatch()
+		return protocol.BoolResult{Value: true}, nil
 	}
 
 	return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
@@ -1239,7 +1265,7 @@ const (
 	remoteLSPStderrMaxPending     = 16 * 1024
 	remoteLSPStderrMaxChunk       = 4 * 1024
 	remoteLSPStderrMaxBytesPerSec = 64 * 1024
-	maxRemoteNetTunnels           = 32
+	maxRemoteNetTunnels           = 128
 )
 
 // remoteLSPStderrWriter forwards bounded, rate-limited stderr chunks from a
@@ -1418,7 +1444,7 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dialCtx, netw, addr)
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
 	if err != nil {
 		return protocol.BoolResult{}, err
 	}
@@ -1452,7 +1478,10 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		c.mu.Unlock()
 	}
 
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		_, err := io.Copy(conn, st)
 		if err != nil {
 			cleanup()
@@ -1463,7 +1492,16 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		}
 	}()
 	go func() {
-		_, _ = io.Copy(st, conn)
+		defer wg.Done()
+		_, err := io.Copy(st, conn)
+		if err != nil {
+			cleanup()
+			return
+		}
+		_ = st.CloseWrite()
+	}()
+	go func() {
+		wg.Wait()
 		cleanup()
 	}()
 

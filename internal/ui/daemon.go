@@ -50,9 +50,10 @@ func (e *DaemonForceRequiredError) Error() string {
 // DaemonBusyError is returned when an idle-only daemon shutdown is refused
 // because a client terminal is attached or shell terminals are still running.
 type DaemonBusyError struct {
-	Root      string
-	Attached  bool
-	Terminals int
+	Root           string
+	Attached       bool
+	Terminals      int
+	ForwardedPorts int
 }
 
 func (e *DaemonBusyError) Error() string {
@@ -66,6 +67,13 @@ func (e *DaemonBusyError) Error() string {
 			unit = "terminal"
 		}
 		reasons = append(reasons, fmt.Sprintf("%d running %s", e.Terminals, unit))
+	}
+	if e.ForwardedPorts > 0 {
+		unit := "forwarded ports"
+		if e.ForwardedPorts == 1 {
+			unit = "forwarded port"
+		}
+		reasons = append(reasons, fmt.Sprintf("%d %s", e.ForwardedPorts, unit))
 	}
 	detail := strings.Join(reasons, " and ")
 	if detail == "" {
@@ -160,26 +168,28 @@ type AttachEvent struct {
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
 type DaemonSnapshot struct {
-	Root      string
-	Attached  bool
-	OpenDocs  int
-	DirtyDocs int
-	Terminals int
+	Root           string
+	Attached       bool
+	OpenDocs       int
+	DirtyDocs      int
+	Terminals      int
+	ForwardedPorts int
 }
 
 // DaemonInfo describes a running background daemon for UI management dialogs.
 type DaemonInfo struct {
-	ID           string
-	PID          int
-	Root         string
-	Version      string
-	Attached     bool
-	OpenDocs     int
-	DirtyDocs    int
-	Terminals    int
-	StartedAt    time.Time
-	SafeShutdown bool
-	IdleShutdown bool
+	ID             string
+	PID            int
+	Root           string
+	Version        string
+	Attached       bool
+	OpenDocs       int
+	DirtyDocs      int
+	Terminals      int
+	ForwardedPorts int
+	StartedAt      time.Time
+	SafeShutdown   bool
+	IdleShutdown   bool
 }
 
 // DaemonHost connects App to a background daemon server. When nil, App runs in
@@ -234,11 +244,12 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 		root = a.localRoot
 	}
 	return DaemonSnapshot{
-		Root:      root,
-		Attached:  a.attached,
-		OpenDocs:  len(a.docs),
-		DirtyDocs: dirty,
-		Terminals: terms,
+		Root:           root,
+		Attached:       a.attached,
+		OpenDocs:       len(a.docs),
+		DirtyDocs:      dirty,
+		Terminals:      terms,
+		ForwardedPorts: a.activeForwardedPortCount(),
 	}
 }
 
@@ -503,12 +514,14 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 						runningTerms++
 					}
 				}
-				if a.attached || runningTerms > 0 {
+				forwardedPorts := a.activeForwardedPortCount()
+				if a.attached || runningTerms > 0 || forwardedPorts > 0 {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
 						respCh <- &DaemonBusyError{
-							Root:      a.root,
-							Attached:  a.attached,
-							Terminals: runningTerms,
+							Root:           a.root,
+							Attached:       a.attached,
+							Terminals:      runningTerms,
+							ForwardedPorts: forwardedPorts,
 						}
 					}
 					return
@@ -568,6 +581,7 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 
 func (a *App) daemonSessionSummary() string {
 	snap := a.daemonSnapshot()
+	parts := []string{}
 	filePart := fmt.Sprintf("%d open file", snap.OpenDocs)
 	if snap.OpenDocs != 1 {
 		filePart += "s"
@@ -575,14 +589,22 @@ func (a *App) daemonSessionSummary() string {
 	if snap.DirtyDocs > 0 {
 		filePart += fmt.Sprintf(" (%d unsaved)", snap.DirtyDocs)
 	}
-	if snap.Terminals == 0 {
-		return filePart
+	parts = append(parts, filePart)
+	if snap.Terminals > 0 {
+		termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
+		if snap.Terminals != 1 {
+			termPart += "s"
+		}
+		parts = append(parts, termPart)
 	}
-	termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
-	if snap.Terminals != 1 {
-		termPart += "s"
+	if snap.ForwardedPorts > 0 {
+		portPart := fmt.Sprintf("%d forwarded port", snap.ForwardedPorts)
+		if snap.ForwardedPorts != 1 {
+			portPart += "s"
+		}
+		parts = append(parts, portPart)
 	}
-	return filePart + " · " + termPart
+	return strings.Join(parts, " · ")
 }
 
 func (a *App) promptDaemonExit() {
@@ -597,7 +619,7 @@ func (a *App) promptDaemonExit() {
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),
-			"Keeping " + name + " in the background preserves open tabs, terminals, and LSP.",
+			"Keeping " + name + " in the background preserves open tabs, terminals, LSP, and forwarded ports.",
 		},
 		Items: []item{
 			{
@@ -689,7 +711,11 @@ func (a *App) manageBackgroundDaemons() {
 		if info.DirtyDocs > 0 {
 			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		detail := fmt.Sprintf("%s · pid %d · %s · %d terms · %s", state, info.PID, docsDetail, info.Terminals, info.Root)
+		detail := fmt.Sprintf("%s · pid %d · %s · %d terms", state, info.PID, docsDetail, info.Terminals)
+		if info.ForwardedPorts > 0 {
+			detail += fmt.Sprintf(" · %d ports", info.ForwardedPorts)
+		}
+		detail += " · " + info.Root
 		items = append(items, item{
 			Label:  label,
 			Detail: detail,

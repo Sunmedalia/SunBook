@@ -505,6 +505,12 @@ func (st *Stream) markRemoteEOF() {
 	case st.readNotify <- struct{}{}:
 	default:
 	}
+	st.writeMu.Lock()
+	localClosed := st.localClosed
+	st.writeMu.Unlock()
+	if localClosed {
+		st.session.removeStream(st.id)
+	}
 }
 
 func (st *Stream) fail(err error) {
@@ -670,7 +676,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (st *Stream) Close() error {
+// CloseWrite closes the local write side of the stream and sends FrameClose to
+// signal EOF to the remote peer while keeping the read side open so any
+// remaining response data from the peer can still be received (TCP half-close).
+func (st *Stream) CloseWrite() error {
 	st.writeMu.Lock()
 	st.localClosed = true
 	st.writeMu.Unlock()
@@ -687,6 +696,15 @@ func (st *Stream) Close() error {
 		_ = st.session.enqueue(frame{typ: FrameClose, streamID: st.id}, st.control)
 	}
 	st.sendMu.Unlock()
+
+	if st.IsRemoteClosed() {
+		st.session.removeStream(st.id)
+	}
+	return nil
+}
+
+func (st *Stream) Close() error {
+	_ = st.CloseWrite()
 
 	st.readMu.Lock()
 	st.remoteEOF = true

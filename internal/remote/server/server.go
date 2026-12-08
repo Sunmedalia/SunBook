@@ -43,14 +43,16 @@ type Options struct {
 
 // Server owns the Unix socket listener and active remote client sessions.
 type Server struct {
-	opts    Options
-	token   string
-	local   *workspace.LocalBackend
-	metrics *sysmetrics.Collector
-	ln      net.Listener
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
+	opts      Options
+	watchOpts watchOptions
+	token     string
+	local     *workspace.LocalBackend
+	metrics   *sysmetrics.Collector
+	portProbe *portProbeCache
+	ln        net.Listener
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
 
 	mu          sync.Mutex
 	activeConns int
@@ -106,15 +108,17 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
-		opts:     opts,
-		token:    token,
-		local:    localBackend,
-		metrics:  sysmetrics.NewCollector(150 * time.Millisecond),
-		ln:       ln,
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		sessions: make(map[*clientSession]struct{}),
+		opts:      opts,
+		watchOpts: defaultWatchOptions(),
+		token:     token,
+		local:     localBackend,
+		metrics:   sysmetrics.NewCollector(150 * time.Millisecond),
+		portProbe: newPortProbeCache(),
+		ln:        ln,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		sessions:  make(map[*clientSession]struct{}),
 	}
 
 	if opts.IdleTimeout > 0 {
@@ -337,6 +341,7 @@ type clientSession struct {
 	openingLSP           map[uint32]*openingLSPState
 	canceledLSPStreams   map[uint32]struct{}
 	tunnels              map[uint32]*managedTunnel
+	watcher              *managedWatcher
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
@@ -411,9 +416,14 @@ func (c *clientSession) close() {
 		tunnels = append(tunnels, tun)
 	}
 	clear(c.tunnels)
+	watcher := c.watcher
+	c.watcher = nil
 	c.mu.Unlock()
 
 	c.cancel()
+	if watcher != nil {
+		watcher.stop()
+	}
 	for _, op := range opening {
 		if op.cancel != nil {
 			op.cancel()

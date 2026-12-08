@@ -66,9 +66,9 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf126", "⎇", "G"
 	case "activity.plugins":
 		nerd, uni, asc = "\uf12e", "❖", "P"
-	case "activity.remote", "remote.sidebar", "remote.menu":
+	case "activity.remote", "remote.sidebar", "remote.menu", "remote.ports":
 		nerd, uni, asc = "\uf233", "⇄", "R"
-	case "remote.connect":
+	case "remote.connect", "remote.forwardPort":
 		nerd, uni, asc = "+", "+", "+"
 	case "remote.log":
 		nerd, uni, asc = "\uf05a", "ℹ", "i"
@@ -122,7 +122,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf031", "Aa", "Aa"
 	case "view.problems", "search.error":
 		nerd, uni, asc = "\uf071", "⚠", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts":
 		nerd, uni, asc = "\uf00d", "×", "x"
 	case "terminal.kill", "remote.killServer":
 		nerd, uni, asc = "\uf1f8", "⌫", "X"
@@ -190,7 +190,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf0c5", "⧉", "C"
 	case "git.branches":
 		nerd, uni, asc = "\uf126", "⎇", "B"
-	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect":
+	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts":
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "git.commit":
 		nerd, uni, asc = "\uf00c", "✓", "ok"

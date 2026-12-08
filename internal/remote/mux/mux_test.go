@@ -273,3 +273,75 @@ func TestMuxStreamDeliversQueuedDataBeforeEOF(t *testing.T) {
 		t.Fatal("timed out waiting for stream data before EOF")
 	}
 }
+
+func TestMuxStreamHalfCloseWritePreservesPeerResponse(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	client := NewClient(cConn)
+	server := NewServer(sConn)
+	defer client.Close()
+	defer server.Close()
+
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvSt, err := server.GetOrCreateStream(st.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqPayload := []byte("GET /status HTTP/1.0\r\n\r\n")
+	respPayload := bytes.Repeat([]byte("HALF_CLOSE_RESPONSE_CHUNK_0123456789\n"), 8000) // ~296 KiB (> initialWindow)
+
+	srvErr := make(chan error, 1)
+	go func() {
+		gotReq, err := io.ReadAll(srvSt)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if !bytes.Equal(gotReq, reqPayload) {
+			srvErr <- io.ErrUnexpectedEOF
+			return
+		}
+		if _, err := srvSt.Write(respPayload); err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- srvSt.CloseWrite()
+	}()
+
+	if _, err := st.Write(reqPayload); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite failed: %v", err)
+	}
+	if _, err := st.Write([]byte("after-close-write")); err == nil {
+		t.Fatal("expected write after CloseWrite to fail")
+	}
+
+	gotResp, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("client ReadAll after CloseWrite failed: %v", err)
+	}
+	if !bytes.Equal(gotResp, respPayload) {
+		t.Fatalf("response mismatch: got %d bytes, want %d bytes", len(gotResp), len(respPayload))
+	}
+	select {
+	case err := <-srvErr:
+		if err != nil {
+			t.Fatalf("server half-close goroutine failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server half-close goroutine")
+	}
+
+	// Both sides sent FrameClose, so the stream should be reclaimed from client.streams.
+	client.mu.Lock()
+	_, stillPresent := client.streams[st.ID()]
+	client.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("stream %d remained in client stream map after mutual CloseWrite", st.ID())
+	}
+}

@@ -47,10 +47,14 @@ type clientRPCHandler struct {
 }
 
 func (h clientRPCHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
-	// Deliver LSP stderr chunks strictly in-order on the connection reader
-	// goroutine; TailBuffer.Write is bounded, in-memory, and never blocks.
-	if req.Method == protocol.NotifyLSPStderr {
+	// Deliver LSP stderr chunks and remote watch notifications strictly in-order
+	// on the connection reader goroutine; both handlers are bounded and never block.
+	switch req.Method {
+	case protocol.NotifyLSPStderr:
 		h.rb.handleLSPStderr(conn, req)
+		return
+	case protocol.NotifyWatchEvents:
+		h.rb.handleWatchEvents(conn, req)
 		return
 	}
 	go h.rb.Handle(ctx, conn, req)
@@ -68,6 +72,7 @@ type RemoteBackend struct {
 
 	mu            sync.RWMutex
 	target        workspace.Target
+	caps          map[string]bool
 	boot          bootstrapResult
 	state         workspace.ConnState
 	stateListener func(workspace.ConnState, string)
@@ -90,6 +95,11 @@ type RemoteBackend struct {
 	toolProgressMu sync.Mutex
 	toolProgress   map[uint64]func(toolmgr.ProgressEvent)
 	toolCfg        *protocol.HostConfigureToolsParams
+
+	watcherMu sync.Mutex
+	watcher   *RemoteWatcher
+
+	ports *portManager
 
 	proxyMu sync.Mutex
 	proxy   *remoteProxy
@@ -115,7 +125,9 @@ func NewRemoteBackendFromConn(ctx context.Context, rw io.ReadWriteCloser, token,
 		lspStderr:       make(map[lspStderrKey]*lsp.TailBuffer),
 	}
 	rb.target.IsRemote = true
+	rb.ports = newPortManager(rb)
 	if err := rb.attachTransport(ctx, rw, nil, token, buildID, nil); err != nil {
+		rb.ports.close()
 		return nil, err
 	}
 	return rb, nil
@@ -146,7 +158,9 @@ func newRemoteBackend(ctx context.Context, rw io.ReadWriteCloser, tunnelCancel c
 		searches:      make(map[uint64]*searchWaiter),
 		lspStderr:     make(map[lspStderrKey]*lsp.TailBuffer),
 	}
+	rb.ports = newPortManager(rb)
 	if err := rb.attachTransport(ctx, rw, tunnelCancel, boot.Token, runner.opts.ServerBuildID, nil); err != nil {
+		rb.ports.close()
 		return nil, err
 	}
 	return rb, nil
@@ -179,10 +193,22 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 		ProtocolVersion: protocol.ProtocolVersion,
 		ClientBuildID:   buildID,
 		Token:           token,
+		Capabilities: []string{
+			protocol.CapWatchV1,
+			protocol.CapNetDialV1,
+			protocol.CapNetPortsV1,
+		},
 	}, &hello)
 	if err != nil {
 		_ = m.Close()
 		return protocol.DecodeError(err)
+	}
+
+	caps := make(map[string]bool, len(hello.Capabilities))
+	for _, capName := range hello.Capabilities {
+		if capName != "" {
+			caps[capName] = true
+		}
 	}
 
 	r.mu.Lock()
@@ -198,6 +224,8 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	r.rpcConn = rpcConn
 	r.tunnelCancel = tunnelCancel
 	r.connGen++
+	curGen := r.connGen
+	r.caps = caps
 	if newBoot != nil {
 		r.boot = *newBoot
 	}
@@ -211,6 +239,7 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 	}
 	r.target.ServerVersion = hello.ServerVersion
 	r.target.ServerPID = hello.PID
+	r.target.Capabilities = append([]string(nil), hello.Capabilities...)
 	r.state = workspace.StateConnected
 	listener := r.stateListener
 	var pendingToolCfg *protocol.HostConfigureToolsParams
@@ -227,6 +256,15 @@ func (r *RemoteBackend) attachTransport(ctx context.Context, rw io.ReadWriteClos
 
 	if pendingToolCfg != nil {
 		r.syncRemoteToolConfig(ctx, rpcConn, *pendingToolCfg)
+	}
+	r.watcherMu.Lock()
+	activeWatcher := r.watcher
+	r.watcherMu.Unlock()
+	if activeWatcher != nil {
+		activeWatcher.onTransportConnected(curGen, rpcConn, caps)
+	}
+	if r.ports != nil {
+		r.ports.onTransportConnected()
 	}
 
 	if listener != nil {
@@ -265,6 +303,15 @@ func (r *RemoteBackend) onTransportLost(lost *mux.Session, err error) {
 	r.mu.Unlock()
 
 	retireTransport(nil, oldCancel)
+	r.watcherMu.Lock()
+	activeWatcher := r.watcher
+	r.watcherMu.Unlock()
+	if activeWatcher != nil {
+		activeWatcher.onTransportLost(lostGen)
+	}
+	if r.ports != nil {
+		r.ports.onTransportLost()
+	}
 	if r.logs != nil && err != nil {
 		r.logs.Add("Remote transport closed: " + err.Error())
 	}
@@ -523,7 +570,34 @@ func (r *RemoteBackend) Handle(_ context.Context, conn *jsonrpc2.Conn, req *json
 				cb(n.Event)
 			}
 		}
+	case protocol.NotifyWatchEvents:
+		r.handleWatchEvents(conn, req)
 	}
+}
+
+func (r *RemoteBackend) handleWatchEvents(conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	r.watcherMu.Lock()
+	w := r.watcher
+	r.watcherMu.Unlock()
+	if w != nil {
+		w.handleNotification(conn, req)
+	}
+}
+
+func (r *RemoteBackend) detachWatcher(w *RemoteWatcher) {
+	r.watcherMu.Lock()
+	if r.watcher == w {
+		r.watcher = nil
+	}
+	r.watcherMu.Unlock()
+}
+
+// SupportsCapability reports whether the connected remote server advertised cap
+// during auth.hello capability negotiation.
+func (r *RemoteBackend) SupportsCapability(capName string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.caps[capName]
 }
 
 func (r *RemoteBackend) handleLSPStderr(conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
@@ -634,6 +708,17 @@ func (r *RemoteBackend) Close() error {
 	r.muxSess = nil
 	r.tunnelCancel = nil
 	r.mu.Unlock()
+
+	r.watcherMu.Lock()
+	w := r.watcher
+	r.watcher = nil
+	r.watcherMu.Unlock()
+	if w != nil {
+		_ = w.Close()
+	}
+	if r.ports != nil {
+		r.ports.close()
+	}
 
 	r.proxyMu.Lock()
 	prx := r.proxy
@@ -1392,6 +1477,68 @@ func (r *RemoteBackend) LookPath(ctx context.Context, command string) (string, e
 }
 
 func (r *RemoteBackend) NewWatcher() (workspace.Watcher, error) {
-	// Remote workspaces continue using adaptive remote polling until remote fs.watch is added.
-	return nil, nil
+	r.mu.RLock()
+	closed := r.closed
+	conn := r.rpcConn
+	connGen := r.connGen
+	supported := r.caps[protocol.CapWatchV1]
+	r.mu.RUnlock()
+	if closed || !supported {
+		// Older remote servers without watch.v1 fall back seamlessly to adaptive remote polling.
+		return nil, nil
+	}
+	w := newRemoteWatcher(r, conn, connGen, defaultRemoteWatchSyncDebounce)
+	r.watcherMu.Lock()
+	prev := r.watcher
+	r.watcher = w
+	r.watcherMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return w, nil
+}
+
+// Port Forwarding & Remote Listening Port Probing (implements workspace.PortForwardManager)
+func (r *RemoteBackend) ForwardPort(spec workspace.PortForwardSpec) (workspace.PortForwardStatus, error) {
+	return r.ports.ForwardPort(spec)
+}
+
+func (r *RemoteBackend) StopForward(id string) error {
+	return r.ports.StopForward(id)
+}
+
+func (r *RemoteBackend) StopAllForwards() {
+	r.ports.StopAllForwards()
+}
+
+func (r *RemoteBackend) UpdateForwardLabel(id, label string) error {
+	return r.ports.UpdateForwardLabel(id, label)
+}
+
+func (r *RemoteBackend) RelocateForwardLocalPort(id string, localPort int, explicit bool) (workspace.PortForwardStatus, error) {
+	return r.ports.RelocateForwardLocalPort(id, localPort, explicit)
+}
+
+func (r *RemoteBackend) RetryForward(id string) (workspace.PortForwardStatus, error) {
+	return r.ports.RetryForward(id)
+}
+
+func (r *RemoteBackend) ListForwards() []workspace.PortForwardStatus {
+	return r.ports.ListForwards()
+}
+
+func (r *RemoteBackend) ActiveForwardCount() int {
+	return r.ports.ActiveForwardCount()
+}
+
+func (r *RemoteBackend) ListRemoteListeningPorts(ctx context.Context, includeSystem bool) (workspace.RemotePortsSnapshot, error) {
+	return r.ports.ListRemoteListeningPorts(ctx, includeSystem)
+}
+
+func (r *RemoteBackend) SupportsPortDetection() bool {
+	return r.ports.SupportsPortDetection()
+}
+
+func (r *RemoteBackend) SetPortsChangeListener(fn func()) {
+	r.ports.SetChangeListener(fn)
 }

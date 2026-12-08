@@ -1,0 +1,397 @@
+package sshclient
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
+	"sunbook/internal/remote/server"
+	"sunbook/internal/workspace"
+)
+
+func TestPortForwardLifecycleHalfCloseConflictAndReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "sb-ports-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	srv, err := server.Start(ctx, server.Options{
+		SocketPath:   sockPath,
+		Version:      "0.5.8",
+		BuildID:      "0.5.8-ports-test",
+		IdleTimeout:  30 * time.Second,
+		SkipEnvProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	dialUnix := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	rb, err := NewRemoteBackendFromConn(ctx, dialUnix(), srv.Token(), "0.5.8-ports-test", workspace.Target{Host: "devbox", DisplayHost: "devbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if !rb.SupportsCapability(protocol.CapNetDialV1) || !rb.SupportsCapability(protocol.CapNetPortsV1) {
+		t.Fatalf("expected net.dial.v1 and net.ports.v1 capabilities, got %+v", rb.Target().Capabilities)
+	}
+
+	// 1. Start a remote HTTP service and verify ListRemoteListeningPorts detects it.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("HELLO_PORT_FORWARD_" + r.URL.Path))
+	}))
+	defer httpSrv.Close()
+	remoteHTTPPort := httpSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	snap, err := rb.ListRemoteListeningPorts(ctx, true)
+	if err != nil {
+		t.Fatalf("ListRemoteListeningPorts failed: %v", err)
+	}
+	if snap.Source != "unsupported" {
+		found := false
+		for _, p := range snap.Ports {
+			if p.Port == remoteHTTPPort {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected remote HTTP port %d in ListRemoteListeningPorts: %+v", remoteHTTPPort, snap.Ports)
+		}
+	}
+
+	// 2. Auto-port conflict: remoteHTTPPort is already bound locally by httpSrv itself,
+	// so ForwardPort with LocalPort:0 must automatically fall back to an ephemeral 127.0.0.1 port.
+	stHTTP, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost: "127.0.0.1",
+		RemotePort: remoteHTTPPort,
+		Label:      "Dev HTTP",
+	})
+	if err != nil {
+		t.Fatalf("ForwardPort auto-fallback failed: %v", err)
+	}
+	if !stHTTP.FallbackPort || stHTTP.ActualLocalPort == remoteHTTPPort || stHTTP.State != workspace.PortStateActive {
+		t.Fatalf("expected FallbackPort=true and active state, got %+v", stHTTP)
+	}
+	if stHTTP.LocalAddr != fmt.Sprintf("127.0.0.1:%d", stHTTP.ActualLocalPort) {
+		t.Fatalf("expected loopback-only LocalAddr, got %q", stHTTP.LocalAddr)
+	}
+
+	// Duplicate forward to the same remote host:port must be rejected cleanly.
+	if _, err := rb.ForwardPort(workspace.PortForwardSpec{RemoteHost: "127.0.0.1", RemotePort: remoteHTTPPort}); !errors.Is(err, workspace.ErrDuplicatePortForward) {
+		t.Fatalf("expected ErrDuplicatePortForward, got %v", err)
+	}
+
+	// Explicit local port conflict must return ErrLocalPortInUse without silently substituting.
+	if _, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost:    "127.0.0.1",
+		RemotePort:    remoteHTTPPort + 1,
+		LocalPort:     stHTTP.ActualLocalPort,
+		ExplicitLocal: true,
+	}); !errors.Is(err, workspace.ErrLocalPortInUse) {
+		t.Fatalf("expected ErrLocalPortInUse, got %v", err)
+	}
+
+	// 3. Concurrent HTTP traffic (20 parallel clients) through the forwarded port.
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := httpClient.Get(fmt.Sprintf("http://%s/req-%d", stHTTP.LocalAddr, idx))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			want := fmt.Sprintf("HELLO_PORT_FORWARD_/req-%d", idx)
+			if string(body) != want {
+				errCh <- fmt.Errorf("got %q, want %q", string(body), want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent forwarded HTTP request failed: %v", err)
+	}
+
+	// 4. Raw TCP half-close (CloseWrite) end-to-end test: remote server only replies
+	// AFTER observing EOF on the client's write side.
+	hcLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hcLn.Close()
+	go func() {
+		for {
+			c, err := hcLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := io.ReadAll(conn)
+				if err != nil {
+					return
+				}
+				_, _ = conn.Write(append([]byte("ECHO:"), req...))
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}(c)
+		}
+	}()
+	hcRemotePort := hcLn.Addr().(*net.TCPAddr).Port
+	stHC, err := rb.ForwardPort(workspace.PortForwardSpec{RemoteHost: "127.0.0.1", RemotePort: hcRemotePort})
+	if err != nil {
+		t.Fatalf("ForwardPort half-close failed: %v", err)
+	}
+	tcpConn, err := net.DialTimeout("tcp4", stHC.LocalAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial half-close forward failed: %v", err)
+	}
+	payload := bytes.Repeat([]byte("HALF_CLOSE_PAYLOAD_"), 512)
+	if _, err := tcpConn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcpConn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	respBytes, err := io.ReadAll(tcpConn)
+	_ = tcpConn.Close()
+	if err != nil {
+		t.Fatalf("read half-close response failed: %v", err)
+	}
+	if !bytes.Equal(respBytes, append([]byte("ECHO:"), payload...)) {
+		t.Fatalf("half-close echo mismatch: got %d bytes, want %d bytes", len(respBytes), len(payload)+5)
+	}
+
+	// 5. Simulate transport drop & reconnect: forward transitions Active -> Paused -> Active
+	// while keeping the EXACT same local loopback port.
+	savedLocalPort := stHTTP.ActualLocalPort
+	rb.mu.RLock()
+	oldMux := rb.muxSess
+	rb.mu.RUnlock()
+	_ = oldMux.Close()
+
+	// Wait briefly for onTransportLost callback to transition rule to Paused.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list := rb.ListForwards()
+		paused := false
+		for _, f := range list {
+			if f.Spec.ID == stHTTP.Spec.ID && f.State == workspace.PortStatePaused {
+				paused = true
+			}
+		}
+		if paused {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	var pausedSnap workspace.PortForwardStatus
+	for _, f := range rb.ListForwards() {
+		if f.Spec.ID == stHTTP.Spec.ID {
+			pausedSnap = f
+		}
+	}
+	if pausedSnap.State != workspace.PortStatePaused || pausedSnap.ActualLocalPort != savedLocalPort {
+		t.Fatalf("expected Paused on same port %d, got %+v", savedLocalPort, pausedSnap)
+	}
+
+	// Reconnect transport via attachTransport.
+	if err := rb.attachTransport(ctx, dialUnix(), nil, srv.Token(), "0.5.8-ports-test", nil); err != nil {
+		t.Fatalf("attachTransport reconnect failed: %v", err)
+	}
+	var resumedSnap workspace.PortForwardStatus
+	for _, f := range rb.ListForwards() {
+		if f.Spec.ID == stHTTP.Spec.ID {
+			resumedSnap = f
+		}
+	}
+	if resumedSnap.State != workspace.PortStateActive || resumedSnap.ActualLocalPort != savedLocalPort {
+		t.Fatalf("expected Active on preserved port %d after reconnect, got %+v", savedLocalPort, resumedSnap)
+	}
+	respAfter, err := httpClient.Get(fmt.Sprintf("http://127.0.0.1:%d/after-reconnect", savedLocalPort))
+	if err != nil {
+		t.Fatalf("HTTP GET after reconnect failed: %v", err)
+	}
+	bodyAfter, _ := io.ReadAll(respAfter.Body)
+	respAfter.Body.Close()
+	if string(bodyAfter) != "HELLO_PORT_FORWARD_/after-reconnect" {
+		t.Fatalf("unexpected post-reconnect response: %q", string(bodyAfter))
+	}
+
+	// 6. Forward before remote service starts: ECONNREFUSED records LastError, then
+	// starting the remote service makes subsequent requests succeed cleanly.
+	// Use distinct local and remote ports because both run on 127.0.0.1 in this unit test.
+	tmpLn1, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateRemotePort := tmpLn1.Addr().(*net.TCPAddr).Port
+	tmpLn2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		_ = tmpLn1.Close()
+		t.Fatal(err)
+	}
+	lateLocalPort := tmpLn2.Addr().(*net.TCPAddr).Port
+	_ = tmpLn1.Close()
+	_ = tmpLn2.Close()
+
+	stLate, err := rb.ForwardPort(workspace.PortForwardSpec{
+		RemoteHost:    "127.0.0.1",
+		RemotePort:    lateRemotePort,
+		LocalPort:     lateLocalPort,
+		ExplicitLocal: true,
+	})
+	if err != nil {
+		t.Fatalf("ForwardPort before upstream start failed: %v", err)
+	}
+	if _, err := httpClient.Get("http://" + stLate.LocalAddr); err == nil {
+		t.Fatal("expected error before remote service started")
+	}
+	// Verify LastError was recorded while rule remains Active.
+	var lateErrSnap workspace.PortForwardStatus
+	for _, f := range rb.ListForwards() {
+		if f.Spec.ID == stLate.Spec.ID {
+			lateErrSnap = f
+		}
+	}
+	if lateErrSnap.State != workspace.PortStateActive || lateErrSnap.LastError == "" {
+		t.Fatalf("expected Active rule with recorded LastError, got %+v", lateErrSnap)
+	}
+
+	// Start the remote HTTP service on lateRemotePort now.
+	lateLn, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", lateRemotePort))
+	if err != nil {
+		t.Fatalf("could not bind mock remote port %d: %v", lateRemotePort, err)
+	}
+	lateSrv := &httptest.Server{
+		Listener: lateLn,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("LATE_SERVICE_READY"))
+		})},
+	}
+	lateSrv.Start()
+	defer lateSrv.Close()
+
+	respLate, err := httpClient.Get("http://" + stLate.LocalAddr)
+	if err != nil {
+		t.Fatalf("expected forwarded port to work once remote service started: %v", err)
+	}
+	bodyLate, _ := io.ReadAll(respLate.Body)
+	respLate.Body.Close()
+	if string(bodyLate) != "LATE_SERVICE_READY" {
+		t.Fatalf("unexpected late service body: %q", string(bodyLate))
+	}
+
+	// Relocate local port of stLate to a fresh ephemeral port and verify traffic works.
+	relocSnap, err := rb.RelocateForwardLocalPort(stLate.Spec.ID, 0, false)
+	if err != nil {
+		t.Fatalf("RelocateForwardLocalPort failed: %v", err)
+	}
+	if relocSnap.ActualLocalPort == 0 || relocSnap.ActualLocalPort == lateLocalPort {
+		t.Fatalf("expected relocated port to change from %d, got %+v", lateLocalPort, relocSnap)
+	}
+	respReloc, err := httpClient.Get("http://" + relocSnap.LocalAddr)
+	if err != nil {
+		t.Fatalf("HTTP GET on relocated port failed: %v", err)
+	}
+	bodyReloc, _ := io.ReadAll(respReloc.Body)
+	respReloc.Body.Close()
+	if string(bodyReloc) != "LATE_SERVICE_READY" {
+		t.Fatalf("unexpected relocated port body: %q", string(bodyReloc))
+	}
+
+	// 7. StopForward and rb.Close() must immediately release bound local ports.
+	if err := rb.StopForward(stHTTP.Spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	rebindLn, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", savedLocalPort))
+	if err != nil {
+		t.Fatalf("stopped local port %d was not released: %v", savedLocalPort, err)
+	}
+	_ = rebindLn.Close()
+
+	hcLocalPort := stHC.ActualLocalPort
+	_ = rb.Close()
+	rebindHC, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", hcLocalPort))
+	if err != nil {
+		t.Fatalf("rb.Close() did not release forwarded local port %d: %v", hcLocalPort, err)
+	}
+	_ = rebindHC.Close()
+}
+
+func TestPortDetectionLegacyServerFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c1, s1 := net.Pipe()
+	srvMux := mux.NewServer(s1)
+	defer srvMux.Close()
+	h := jsonrpc2.HandlerWithError(func(_ context.Context, _ *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		if req.Method == protocol.MethodAuthHello {
+			return protocol.AuthHelloResult{
+				ProtocolVersion: protocol.ProtocolVersion,
+				ServerVersion:   "0.5.7",
+				OS:              "linux",
+				Arch:            "amd64",
+				Home:            "/home/u",
+				PID:             9,
+			}, nil
+		}
+		return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
+	})
+	_ = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(srvMux.ControlStream(), jsonrpc2.VSCodeObjectCodec{}), h, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+
+	rb, err := NewRemoteBackendFromConn(ctx, c1, "tok", "0.5.8", workspace.Target{Host: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+
+	if rb.SupportsPortDetection() {
+		t.Fatal("expected SupportsPortDetection() == false on legacy server without capabilities")
+	}
+	if _, err := rb.ListRemoteListeningPorts(ctx, false); !errors.Is(err, workspace.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported from ListRemoteListeningPorts on legacy server, got %v", err)
+	}
+}

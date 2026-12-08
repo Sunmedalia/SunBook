@@ -28,11 +28,12 @@ type AttachConnection struct {
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
 type StateSnapshot struct {
-	Root      string
-	Attached  bool
-	OpenDocs  int
-	DirtyDocs int
-	Terminals int
+	Root           string
+	Attached       bool
+	OpenDocs       int
+	DirtyDocs      int
+	Terminals      int
+	ForwardedPorts int
 }
 
 // Server listens on a Unix domain socket and brokers client attach, ping, and
@@ -182,6 +183,7 @@ func (s *Server) writeMetadataLocked() error {
 		OpenDocs:        s.state.OpenDocs,
 		DirtyDocs:       s.state.DirtyDocs,
 		Terminals:       s.state.Terminals,
+		ForwardedPorts:  s.state.ForwardedPorts,
 	}
 	return WriteMetadata(s.metaPath, meta)
 }
@@ -201,6 +203,7 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		OpenDocs:        st.OpenDocs,
 		DirtyDocs:       st.DirtyDocs,
 		Terminals:       st.Terminals,
+		ForwardedPorts:  st.ForwardedPorts,
 		StartedAt:       s.startedAt,
 		SafeShutdown:    true,
 		IdleShutdown:    true,
@@ -315,6 +318,10 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 			} else if st.Terminals > 0 {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", st.Root, st.Terminals),
+				}
+			} else if st.ForwardedPorts > 0 {
+				err = &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", st.Root, st.ForwardedPorts),
 				}
 			}
 		}

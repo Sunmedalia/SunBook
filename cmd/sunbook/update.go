@@ -37,10 +37,11 @@ func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
 			Root:         item.Root,
 			Version:      item.Version,
 			Attached:     item.Attached,
-			OpenDocs:     item.OpenDocs,
-			DirtyDocs:    item.DirtyDocs,
-			Terminals:    item.Terminals,
-			StartedAt:    item.StartedAt,
+			OpenDocs:       item.OpenDocs,
+			DirtyDocs:      item.DirtyDocs,
+			Terminals:      item.Terminals,
+			ForwardedPorts: item.ForwardedPorts,
+			StartedAt:      item.StartedAt,
 			SafeShutdown: item.SafeShutdown,
 			IdleShutdown: item.IdleShutdown,
 		})
@@ -115,6 +116,9 @@ func daemonBusyReason(info daemon.Info) string {
 	}
 	if info.Terminals > 0 {
 		parts = append(parts, fmt.Sprintf("%d running terminal(s)", info.Terminals))
+	}
+	if info.ForwardedPorts > 0 {
+		parts = append(parts, fmt.Sprintf("%d forwarded port(s)", info.ForwardedPorts))
 	}
 	return strings.Join(parts, ", ")
 }

@@ -59,6 +59,8 @@
     "useControlMaster": true,
     "connectTimeoutSec": 20,
     "serverIdleTimeoutSec": 1800,
+    "remoteWatcher": true,
+    "autoForwardPorts": "notify",
     "hosts": {}
   }
 }

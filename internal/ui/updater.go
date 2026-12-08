@@ -118,7 +118,7 @@ func (a *App) otherOlderDaemons() []DaemonInfo {
 func (a *App) otherIdleOlderDaemons() []DaemonInfo {
 	var out []DaemonInfo
 	for _, d := range a.otherOlderDaemons() {
-		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 || !d.IdleShutdown {
+		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 || d.ForwardedPorts > 0 || !d.IdleShutdown {
 			continue
 		}
 		out = append(out, d)

@@ -33,17 +33,18 @@ const (
 
 // Target identifies where a workspace runs.
 type Target struct {
-	IsRemote      bool   `json:"isRemote,omitempty"`
-	Host          string `json:"host,omitempty"`
-	DisplayHost   string `json:"displayHost,omitempty"`
-	User          string `json:"user,omitempty"`
-	Port          int    `json:"port,omitempty"`
-	OS            string `json:"os,omitempty"`
-	Arch          string `json:"arch,omitempty"`
-	Home          string `json:"home,omitempty"`
-	Shell         string `json:"shell,omitempty"`
-	ServerVersion string `json:"serverVersion,omitempty"`
-	ServerPID     int    `json:"serverPID,omitempty"`
+	IsRemote      bool     `json:"isRemote,omitempty"`
+	Host          string   `json:"host,omitempty"`
+	DisplayHost   string   `json:"displayHost,omitempty"`
+	User          string   `json:"user,omitempty"`
+	Port          int      `json:"port,omitempty"`
+	OS            string   `json:"os,omitempty"`
+	Arch          string   `json:"arch,omitempty"`
+	Home          string   `json:"home,omitempty"`
+	Shell         string   `json:"shell,omitempty"`
+	ServerVersion string   `json:"serverVersion,omitempty"`
+	ServerPID     int      `json:"serverPID,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty"`
 }
 
 // Authority returns a canonical host identifier suitable for session and
@@ -153,10 +154,23 @@ const (
 	WatchRename
 )
 
+// WatchEntryKind optionally identifies the host-side entry type of a changed
+// path (populated by remote watchers at flush time so clients never need local
+// os.Stat or synchronous RPCs on the UI thread).
+type WatchEntryKind uint8
+
+const (
+	WatchEntryUnknown WatchEntryKind = 0
+	WatchEntryRegular WatchEntryKind = 1
+	WatchEntryDir     WatchEntryKind = 2
+	WatchEntryMissing WatchEntryKind = 3
+)
+
 // WatchEvent describes coalesced filesystem changes for one path.
 type WatchEvent struct {
 	Path string
 	Op   WatchOp
+	Kind WatchEntryKind
 }
 
 // WatchBatch delivers a debounced batch of filesystem events to the UI loop.
@@ -165,11 +179,37 @@ type WatchBatch struct {
 	Overflow bool
 }
 
+// WatchSyncSpec groups watched directories by priority tier and allows the host
+// backend to resolve Git metadata directories locally (including worktrees).
+type WatchSyncSpec struct {
+	PriorityDirs []string
+	GitRoot      string
+	Dirs         []string
+}
+
+// WatcherStatus describes the live health and host-resolved Git metadata dirs
+// of an asynchronous watcher (such as RemoteWatcher).
+type WatcherStatus struct {
+	Watched     int
+	Degraded    bool
+	Unsupported bool
+	GitDirs     []string
+}
+
 // Watcher observes a bounded set of directories for filesystem changes.
 type Watcher interface {
 	SyncDirs(dirs []string) (watched int, degraded bool)
 	Events() <-chan WatchBatch
 	Close() error
+}
+
+// SpecWatcher is an optional Watcher extension implemented by remote watchers
+// to support non-blocking tiered synchronization, host-side Git dir resolution,
+// and async status callbacks.
+type SpecWatcher interface {
+	Watcher
+	SyncSpec(spec WatchSyncSpec) (watched int, degraded bool)
+	SetStatusListener(fn func(WatcherStatus))
 }
 
 // ToolExecOptions supplies workspace trust and per-host tool overrides for
