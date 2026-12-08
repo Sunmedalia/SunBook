@@ -79,7 +79,10 @@ func TestWindowsUpdaterHelperProcess(t *testing.T) {
 		ready := os.Getenv("SUNBOOK_WIN_READY")
 		_ = withTargetLock(context.Background(), target, func() error {
 			_ = os.WriteFile(ready, []byte("locked"), 0600)
-			select {}
+			// Use time.Sleep instead of select{} so the Go runtime deadlock
+			// detector does not terminate the subprocess immediately.
+			time.Sleep(time.Hour)
+			return nil
 		})
 		os.Exit(0)
 	case "stay-alive":
@@ -87,7 +90,8 @@ func TestWindowsUpdaterHelperProcess(t *testing.T) {
 		if ready != "" {
 			_ = os.WriteFile(ready, []byte("alive"), 0600)
 		}
-		select {}
+		time.Sleep(time.Hour)
+		os.Exit(0)
 	case "parent-launch-and-stall":
 		target := os.Getenv("SUNBOOK_WIN_TARGET")
 		staged := os.Getenv("SUNBOOK_WIN_STAGED")
@@ -98,7 +102,7 @@ func TestWindowsUpdaterHelperProcess(t *testing.T) {
 		afterHelperStartHook = func(_ *exec.Cmd, _ string) {
 			_ = os.WriteFile(ready, []byte("helper-started"), 0600)
 			// Stall until the parent process is abruptly killed by the test.
-			select {}
+			time.Sleep(time.Hour)
 		}
 		_ = defaultRenameBinary(staged, target)
 		os.Exit(0)
@@ -248,6 +252,9 @@ func TestWindowsSwapInterruptedBetweenRenamesRecovers(t *testing.T) {
 		_, stopTarget := startRunningTargetExe(t, target)
 		defer stopTarget()
 		copyFile(t, self, staged, trailer)
+		if directErr := os.Rename(staged, target); directErr == nil {
+			t.Fatal("expected direct os.Rename onto running target exe to fail")
+		}
 
 		// Simulate abrupt interruption right after rename 1 (target -> backup)
 		// and before rename 2 (staged -> target).
@@ -293,6 +300,9 @@ func TestWindowsSwapInterruptedBetweenRenamesRecovers(t *testing.T) {
 			t.Fatal(err)
 		}
 		copyFile(t, self, staged, trailer)
+		if directErr := os.Rename(staged, target); directErr == nil {
+			t.Fatal("expected direct os.Rename onto running target exe to fail")
+		}
 
 		prevHook := afterFirstRenameHook
 		afterFirstRenameHook = func(j swapJournal) error {

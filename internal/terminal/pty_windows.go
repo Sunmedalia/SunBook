@@ -147,8 +147,26 @@ func (p *localPTY) closeInput() {
 	}
 }
 
-func (p *localPTY) closePseudoConsole() {
+func (p *localPTY) closeInputHandle() {
 	p.closeInput()
+	// Wait for any active overlapped WriteFile calls to finish CancelIoEx +
+	// GetOverlappedResult before closing inWrite, then close inWrite promptly
+	// so ConPTY observes stdin EOF instead of waiting out the teardown grace timer.
+	p.writeWG.Wait()
+
+	p.mu.Lock()
+	inWrite := p.inWrite
+	p.inWrite = 0
+	p.mu.Unlock()
+
+	if inWrite != 0 && inWrite != windows.InvalidHandle {
+		_ = windows.CancelIoEx(inWrite, nil)
+		_ = windows.CloseHandle(inWrite)
+	}
+}
+
+func (p *localPTY) closePseudoConsole() {
+	p.closeInputHandle()
 	p.hpcCloseOnce.Do(func() {
 		defer close(p.hpcDone)
 		p.mu.Lock()
@@ -179,14 +197,9 @@ func (p *localPTY) terminateJob() {
 
 func (p *localPTY) closeAllHandles() {
 	p.handlesDone.Do(func() {
-		p.closeInput()
-		// Wait for any active overlapped WriteFile calls to finish CancelIoEx
-		// + GetOverlappedResult before closing inWrite and stopEvent.
-		p.writeWG.Wait()
+		p.closeInputHandle()
 
 		p.mu.Lock()
-		inWrite := p.inWrite
-		p.inWrite = 0
 		stopEv := p.stopEvent
 		p.stopEvent = 0
 		outRead := p.outRead
@@ -198,10 +211,6 @@ func (p *localPTY) closeAllHandles() {
 		p.procHandle = 0
 		p.mu.Unlock()
 
-		if inWrite != 0 && inWrite != windows.InvalidHandle {
-			_ = windows.CancelIoEx(inWrite, nil)
-			_ = windows.CloseHandle(inWrite)
-		}
 		if stopEv != 0 && stopEv != windows.InvalidHandle {
 			_ = windows.CloseHandle(stopEv)
 		}
