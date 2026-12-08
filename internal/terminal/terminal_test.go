@@ -302,3 +302,53 @@ func TestRemoteInspectOSCTitleFallback(t *testing.T) {
 		t.Fatalf("idle shell with stale OSC title must not detect agent, got %+v", gotIdle)
 	}
 }
+
+type blockingWriteBackend struct {
+	*stubPTYBackend
+	writeEntered chan struct{}
+	writeRelease chan struct{}
+	enterOnce    sync.Once
+}
+
+func (b *blockingWriteBackend) Write(p []byte) (int, error) {
+	b.enterOnce.Do(func() { close(b.writeEntered) })
+	<-b.writeRelease
+	return 0, io.ErrClosedPipe
+}
+
+func TestCloseAsyncDoesNotBlockOnStalledBackendWrite(t *testing.T) {
+	be := &blockingWriteBackend{
+		stubPTYBackend: newStubPTYBackend(),
+		writeEntered:   make(chan struct{}),
+		writeRelease:   make(chan struct{}),
+	}
+	s, err := StartBackendWithOptions(be, StartOptions{Width: 80, Height: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := false
+	if err := s.SendInput("hello", InputOptions{BracketedPaste: &f}); err != nil {
+		t.Fatalf("SendInput: %v", err)
+	}
+	select {
+	case <-be.writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sendLoop to enter Write")
+	}
+
+	start := time.Now()
+	reapDone := s.CloseAsync()
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		close(be.writeRelease)
+		t.Fatalf("CloseAsync blocked caller for %v while Write was stalled", elapsed)
+	}
+
+	// Releasing the stalled Write allows background reapProcess + VT.Close to finish.
+	close(be.writeRelease)
+	select {
+	case <-reapDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background reapDone after Write unblocked")
+	}
+}

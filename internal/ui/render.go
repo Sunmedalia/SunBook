@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -427,7 +426,7 @@ func (a *App) drawTree() {
 	if countX-rootNameX >= 6 {
 		rootNameX += a.drawFileIcon(rootNameX, r.Y+1, countX-rootNameX-1, a.root, true, true, rootStyle)
 	}
-	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(filepath.Base(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
+	a.put(rootNameX, r.Y+1, max(0, countX-rootNameX-1), fitLabel(a.pathBase(a.root), max(0, countX-rootNameX-1)), styleChromeHeading(rootStyle, a.fontDisplay()))
 	a.treeFilterRect = rect{r.X + 1, r.Y + 2, max(1, r.W-6), 1}
 	field := a.treeFilterRect
 	a.treeQueryOffset = a.drawSidebarInput(field, a.treeQuery, a.treeQueryCursor, "Filter files (/)", "filter")

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -32,8 +31,8 @@ func (a *App) tryOpenTerminalLink(tab *terminalTab, absRow, col int) bool {
 	// 1. Check explicit OSC 8 hyperlink on the clicked cell first.
 	if cell := terminalCellAt(tab.session, absRow, col); cell != nil && cell.Link.URL != "" {
 		urlStr := cell.Link.URL
-		if strings.HasPrefix(urlStr, "file:") {
-			if p := terminal.ParseOSC7Path(urlStr); p != "" {
+		if strings.HasPrefix(strings.ToLower(urlStr), "file:") {
+			if p := tab.session.ParseFileURI(urlStr); p != "" {
 				if a.openResolvedTerminalFile(p, 0, 0) {
 					return true
 				}

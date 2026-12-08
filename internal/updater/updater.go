@@ -734,6 +734,9 @@ func (u Updater) resolveExecutablePaths() (rawExe, resolved string, err error) {
 	if abs, absErr := filepath.Abs(exe); absErr == nil {
 		exe = abs
 	}
+	if _, statErr := os.Stat(exe); os.IsNotExist(statErr) {
+		_ = recoverPendingSwap(context.Background(), exe)
+	}
 	resolved, err = evalSymlinksClean(exe)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve executable path %s: %w", exe, err)
@@ -1100,7 +1103,7 @@ func (u Updater) Apply(ctx context.Context, rel Release, currentVersion string, 
 	stagedPath := tmp.Name()
 	cleanupStaged := true
 	defer func() {
-		if cleanupStaged {
+		if cleanupStaged && !stagedReferencedByJournal(targetPath, stagedPath) {
 			_ = os.Remove(stagedPath)
 		}
 	}()

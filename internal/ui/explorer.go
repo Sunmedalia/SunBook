@@ -52,9 +52,10 @@ func (a *App) applyTreeFilter() {
 		} else {
 			for _, e := range a.treeAll {
 				if !e.Dir {
-					rel, _ := filepath.Rel(a.root, e.Path)
-					if fuzzy(filepath.ToSlash(rel), query) {
-						e.Name = filepath.ToSlash(rel)
+					rel, _ := a.pathRel(a.root, e.Path)
+					slashRel := a.pathToSlash(rel)
+					if fuzzy(slashRel, query) {
+						e.Name = slashRel
 						e.Depth = 0
 						a.tree = append(a.tree, e)
 					}
@@ -92,7 +93,7 @@ func (a *App) selectTree(index int) {
 	a.treeSelected, a.treePath = index, entry.Path
 	a.newFileDir = entry.Path
 	if !entry.Dir {
-		a.newFileDir = filepath.Dir(entry.Path)
+		a.newFileDir = a.pathDir(entry.Path)
 	}
 }
 
@@ -331,7 +332,7 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 	}
 	tree := make([]treeEntry, 0, len(matches))
 	for _, i := range matches {
-		tree = append(tree, treeEntry{Path: index.Paths[i], Name: filepath.ToSlash(index.Rel[i])})
+		tree = append(tree, treeEntry{Path: index.Paths[i], Name: a.pathToSlash(index.Rel[i])})
 	}
 	return tree
 }

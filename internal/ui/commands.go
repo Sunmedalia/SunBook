@@ -1126,10 +1126,10 @@ func (a *App) renameFile() {
 		return
 	}
 	a.prompt("Rename File", d.Path, func(path string) {
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(a.root, path)
+		if !a.pathIsAbs(path) {
+			path = a.pathJoin(a.root, path)
 		}
-		path = filepath.Clean(path)
+		path = a.pathClean(path)
 		if path == d.Path {
 			return
 		}

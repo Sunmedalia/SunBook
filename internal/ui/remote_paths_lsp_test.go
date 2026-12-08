@@ -17,8 +17,14 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/terminal"
 	"sunbook/internal/workspace"
 )
+
+type stubRemotePathOp struct {
+	src string
+	dst string
+}
 
 type stubPOSIXRemoteBackend struct {
 	workspace.Backend
@@ -32,6 +38,8 @@ type stubPOSIXRemoteBackend struct {
 	openPaths     []string
 	readDirPaths  []string
 	savedContents map[string]string
+	renameOps     []stubRemotePathOp
+	copyOps       []stubRemotePathOp
 }
 
 func newStubPOSIXRemoteBackend(home string, dirs []string, files map[string]string) *stubPOSIXRemoteBackend {
@@ -85,6 +93,46 @@ func (b *stubPOSIXRemoteBackend) Stat(_ context.Context, p string) (workspace.Fi
 		return workspace.FileInfo{Name: stdpath.Base(p), Size: int64(len(content)), IsRegular: true, Mode: 0644}, nil
 	}
 	return workspace.FileInfo{}, os.ErrNotExist
+}
+
+func (b *stubPOSIXRemoteBackend) Lstat(ctx context.Context, p string) (workspace.FileInfo, error) {
+	return b.Stat(ctx, p)
+}
+
+func (b *stubPOSIXRemoteBackend) Rename(_ context.Context, src, dst string, _ *workspace.FileInfo) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.renameOps = append(b.renameOps, stubRemotePathOp{src: src, dst: dst})
+	content, ok := b.files[src]
+	if !ok {
+		return os.ErrNotExist
+	}
+	delete(b.files, src)
+	b.files[dst] = content
+	return nil
+}
+
+func (b *stubPOSIXRemoteBackend) Copy(_ context.Context, src, dst string, _ *workspace.FileInfo) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.copyOps = append(b.copyOps, stubRemotePathOp{src: src, dst: dst})
+	content, ok := b.files[src]
+	if !ok {
+		return os.ErrNotExist
+	}
+	b.files[dst] = content
+	return nil
+}
+
+func (b *stubPOSIXRemoteBackend) StartTerminalWithOptions(_ context.Context, opts terminal.StartOptions) (*terminal.Session, error) {
+	if opts.TargetOS == "" {
+		opts.TargetOS = b.target.OS
+	}
+	if opts.TargetHost == "" {
+		opts.TargetHost = b.target.Host
+	}
+	rec := newRecordingTermBackend()
+	return terminal.StartBackendWithOptions(rec, opts)
 }
 
 func (b *stubPOSIXRemoteBackend) EvalSymlinks(_ context.Context, p string) (string, error) {
@@ -419,5 +467,169 @@ func TestRemoteLSPDefinitionAndWorkspaceEditUseRemoteOSURIs(t *testing.T) {
 	stub.mu.Unlock()
 	if savedBS != "new_token\n" {
 		t.Fatalf("saving renamed remote backslash file wrote %q, want %q", savedBS, "new_token\n")
+	}
+}
+
+func TestRemoteExplorerMoveCopyRenameAndSaveAsKeepPOSIXPaths(t *testing.T) {
+	a, _ := testApp(t)
+	stub := newStubPOSIXRemoteBackend("/home/dev", []string{
+		"/srv/project",
+		"/srv/project/dest",
+		"/srv/project/copybox",
+		"/srv/project/sub",
+	}, map[string]string{
+		"/srv/project/main.go":  "package main\n",
+		"/srv/project/other.go": "package other\n",
+	})
+	a.ws = stub
+	a.root = "/srv/project"
+	a.readOnly = false
+
+	// 1. Move main.go into trailing-slash remote directory "dest/".
+	a.tree = []treeEntry{{Path: "/srv/project/main.go", Name: "main.go"}}
+	a.treeSelected = 0
+	a.openExplorerMoveModal(false)
+	if a.modal == nil {
+		t.Fatalf("expected move modal, got message=%q", a.message)
+	}
+	a.modal.Input = "dest/"
+	a.modal.Accept(false)
+	if a.modal != nil {
+		t.Fatalf("move to trailing-slash dir failed: hint=%q message=%q", a.modal.Hint, a.message)
+	}
+
+	// 2. Move other.go into existing remote directory "dest" (without trailing slash).
+	a.tree = []treeEntry{{Path: "/srv/project/other.go", Name: "other.go"}}
+	a.treeSelected = 0
+	a.openExplorerMoveModal(false)
+	a.modal.Input = "dest"
+	a.modal.Accept(false)
+	if a.modal != nil {
+		t.Fatalf("move to existing dir failed: hint=%q message=%q", a.modal.Hint, a.message)
+	}
+
+	// 3. Copy /srv/project/dest/main.go into remote directory "copybox/".
+	a.tree = []treeEntry{{Path: "/srv/project/dest/main.go", Name: "main.go"}}
+	a.treeSelected = 0
+	a.openExplorerMoveModal(true)
+	a.modal.Input = "copybox/"
+	a.modal.Accept(false)
+	if a.modal != nil {
+		t.Fatalf("copy to dir failed: hint=%q message=%q", a.modal.Hint, a.message)
+	}
+
+	// 4. Rename /srv/project/dest/other.go -> renamed.go inside /srv/project/dest.
+	a.tree = []treeEntry{{Path: "/srv/project/dest/other.go", Name: "other.go"}}
+	a.treeSelected = 0
+	a.renameExplorerSelected()
+	if a.modal == nil {
+		t.Fatalf("expected rename modal, got message=%q", a.message)
+	}
+	a.modal.Input = "renamed.go"
+	a.modal.Accept(false)
+	if a.modal != nil {
+		t.Fatalf("explorer rename failed: hint=%q message=%q", a.modal.Hint, a.message)
+	}
+
+	// 5. Save As with relative POSIX path "sub/saved.go" and absolute "/srv/project/abs.go".
+	if err := a.open("/srv/project/dest/main.go"); err != nil {
+		t.Fatalf("open moved file failed: %v", err)
+	}
+	a.saveAs(a.view().Doc, nil)
+	if a.modal == nil || a.modal.Accept == nil {
+		t.Fatalf("expected Save As modal")
+	}
+	a.modal.Input = "sub/saved.go"
+	a.modal.Accept(false)
+	if a.view().Doc.Path != "/srv/project/sub/saved.go" {
+		t.Fatalf("Save As relative path = %q, want %q", a.view().Doc.Path, "/srv/project/sub/saved.go")
+	}
+	a.saveAs(a.view().Doc, nil)
+	a.modal.Input = "/srv/project/abs.go"
+	a.modal.Accept(false)
+	if a.view().Doc.Path != "/srv/project/abs.go" {
+		t.Fatalf("Save As absolute path = %q, want %q", a.view().Doc.Path, "/srv/project/abs.go")
+	}
+
+	stub.mu.Lock()
+	renames := append([]stubRemotePathOp(nil), stub.renameOps...)
+	copies := append([]stubRemotePathOp(nil), stub.copyOps...)
+	savedSub, okSub := stub.savedContents["/srv/project/sub/saved.go"]
+	savedAbs, okAbs := stub.savedContents["/srv/project/abs.go"]
+	stub.mu.Unlock()
+
+	wantRenames := []stubRemotePathOp{
+		{src: "/srv/project/main.go", dst: "/srv/project/dest/main.go"},
+		{src: "/srv/project/other.go", dst: "/srv/project/dest/other.go"},
+		{src: "/srv/project/dest/other.go", dst: "/srv/project/dest/renamed.go"},
+	}
+	if len(renames) != len(wantRenames) {
+		t.Fatalf("rename ops = %+v, want %+v", renames, wantRenames)
+	}
+	for i := range wantRenames {
+		if renames[i] != wantRenames[i] {
+			t.Fatalf("rename[%d] = %+v, want %+v", i, renames[i], wantRenames[i])
+		}
+	}
+	wantCopies := []stubRemotePathOp{
+		{src: "/srv/project/dest/main.go", dst: "/srv/project/copybox/main.go"},
+	}
+	if len(copies) != len(wantCopies) || copies[0] != wantCopies[0] {
+		t.Fatalf("copy ops = %+v, want %+v", copies, wantCopies)
+	}
+	if !okSub || savedSub != "package main\n" {
+		t.Fatalf("expected Save As relative remote file at /srv/project/sub/saved.go, ok=%v content=%q", okSub, savedSub)
+	}
+	if !okAbs || savedAbs != "package main\n" {
+		t.Fatalf("expected Save As absolute remote file at /srv/project/abs.go, ok=%v content=%q", okAbs, savedAbs)
+	}
+}
+
+func TestRemoteTerminalOSC7AndOSC8OpenPOSIXPaths(t *testing.T) {
+	a, _ := testApp(t)
+	stub := newStubPOSIXRemoteBackend("/home/dev", []string{
+		"/srv/project",
+		"/srv/project/sub",
+	}, map[string]string{
+		"/srv/project/sub/note.txt":  "line one\nline two\n",
+		"/srv/project/sub/linked.go": "package sub\n",
+	})
+	a.ws = stub
+	a.root = "/srv/project"
+
+	a.newTerminal()
+	if a.terminalActive == nil || a.terminalActive.session == nil {
+		t.Fatalf("expected remote terminal tab to start, message=%q", a.message)
+	}
+	tab := a.terminalActive
+
+	// Remote POSIX shell emits OSC 7 changing working directory to /srv/project/sub,
+	// then prints a relative file:line:col reference and an OSC 8 file: hyperlink.
+	a.feedTerminalTab(tab, []byte("\x1b]7;file:///srv/project/sub\x07note.txt:2:3\r\n\x1b]8;;file:///srv/project/sub/linked.go\x07linked\x1b]8;;\x07\r\n"))
+	if tab.session.CWD != "/srv/project/sub" {
+		t.Fatalf("session.CWD = %q, want %q", tab.session.CWD, "/srv/project/sub")
+	}
+	if tab.cwd != "/srv/project/sub" {
+		t.Fatalf("tab.cwd = %q, want %q", tab.cwd, "/srv/project/sub")
+	}
+
+	// Clicking the relative path "note.txt:2:3" on row 0 must resolve against tab.cwd (/srv/project/sub).
+	if !a.tryOpenTerminalLink(tab, 0, 2) {
+		t.Fatalf("tryOpenTerminalLink failed for relative file after POSIX OSC 7 (cwd=%q)", tab.cwd)
+	}
+	if a.view().Doc.Path != "/srv/project/sub/note.txt" {
+		t.Fatalf("opened relative path = %q, want %q", a.view().Doc.Path, "/srv/project/sub/note.txt")
+	}
+	row, col := a.view().Doc.Buffer.Position(a.view().Head())
+	if row != 1 || col != 2 {
+		t.Fatalf("relative link cursor = (%d,%d), want (1,2)", row, col)
+	}
+
+	// Clicking the OSC 8 file: hyperlink on row 1 must decode POSIX file:///srv/project/sub/linked.go.
+	if !a.tryOpenTerminalLink(tab, 1, 2) {
+		t.Fatalf("tryOpenTerminalLink failed for POSIX OSC 8 file: hyperlink")
+	}
+	if a.view().Doc.Path != "/srv/project/sub/linked.go" {
+		t.Fatalf("opened OSC 8 file = %q, want %q", a.view().Doc.Path, "/srv/project/sub/linked.go")
 	}
 }

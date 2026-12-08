@@ -1083,6 +1083,16 @@ func (r *RemoteBackend) StartTerminalWithOptions(ctx context.Context, opts termi
 	be := &remotePTYBackend{conn: conn, id: res.ID, stream: st}
 	opts.Width = w
 	opts.Height = h
+	if opts.TargetOS == "" {
+		if targetOS := r.Target().OS; targetOS != "" {
+			opts.TargetOS = targetOS
+		} else {
+			opts.TargetOS = "linux"
+		}
+	}
+	if opts.TargetHost == "" {
+		opts.TargetHost = r.Target().Host
+	}
 	return terminal.StartBackendWithOptions(be, opts)
 }
 

@@ -88,6 +88,13 @@ func (a *App) pathToSlash(p string) string {
 	return filepath.ToSlash(p)
 }
 
+func (a *App) pathSep() string {
+	if a.usesRemotePOSIXPaths() {
+		return "/"
+	}
+	return string(filepath.Separator)
+}
+
 func (a *App) hasTrailingPathSep(p string) bool {
 	if a.usesRemotePOSIXPaths() {
 		return strings.HasSuffix(p, "/")

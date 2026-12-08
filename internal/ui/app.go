@@ -1225,7 +1225,7 @@ func (a *App) saved(d *editor.Document) {
 	a.onGitDocumentSaved(d)
 	a.refreshGit()
 	a.notifyLSPFileEvent(d.Path, lsp.FileChangeChanged)
-	if filepath.Base(d.Path) == ".editorconfig" {
+	if a.pathBase(d.Path) == ".editorconfig" {
 		a.invalidateEditorConfigCache()
 		a.refreshAllDocSettings()
 	}
@@ -1249,10 +1249,10 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		if !filepath.IsAbs(s) {
-			s = filepath.Join(dir, s)
+		if !a.pathIsAbs(s) {
+			s = a.pathJoin(dir, s)
 		}
-		s = filepath.Clean(s)
+		s = a.pathClean(s)
 		if a.isPreviewDoc(d) && (s == d.Path || a.resolveOpenDocPath(s) == d.Path) {
 			a.notify("Choose a new filename, or click the file or tab again to edit")
 			return
@@ -1311,7 +1311,7 @@ func (a *App) saveAs(d *editor.Document, done func()) {
 				a.notify("Choose a regular file path")
 				return
 			}
-			a.choose("Overwrite "+filepath.Base(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
+			a.choose("Overwrite "+a.pathBase(s)+"?", []item{{Label: "Overwrite", Action: finish}, {Label: "Cancel"}})
 			a.modal.Compact = true
 		} else {
 			finish()

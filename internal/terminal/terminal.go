@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -48,6 +49,13 @@ type StartOptions struct {
 	ScrollbackLines int
 	DefaultFG       color.Color
 	DefaultBG       color.Color
+	// TargetOS identifies the operating system hosting the PTY (e.g. "linux",
+	// "darwin", "windows") so OSC 7 working directory paths are parsed using
+	// the remote host's path rules. Empty defaults to runtime.GOOS.
+	TargetOS string
+	// TargetHost optionally names the remote SSH host hosting the PTY so OSC 7
+	// URIs carrying that hostname are accepted.
+	TargetHost string
 	// OnDataReady is invoked at most once per coalesced output batch when bytes
 	// are buffered and waiting for DrainOutput. Mutually exclusive with OnOutput.
 	OnDataReady func()
@@ -145,6 +153,8 @@ type Session struct {
 	FocusReporting   bool
 	Title            string
 	CWD              string
+	targetOS         string
+	targetHost       string
 	mouseModes       map[ansi.Mode]bool
 	kittyStacks      [2]kittyStack
 	modifyOtherKeys  int
@@ -250,6 +260,11 @@ func startSession(rw io.ReadWriter, f *os.File, cmd *exec.Cmd, local *localPTY, 
 		scrollback = defaultScrollbackSize
 	}
 
+	targetOS := opts.TargetOS
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+
 	s := &Session{
 		VT:          vt.NewEmulator(w, h),
 		file:        f,
@@ -266,6 +281,8 @@ func startSession(rw io.ReadWriter, f *os.File, cmd *exec.Cmd, local *localPTY, 
 		Height:      h,
 		AltScroll:   true,
 		CWD:         opts.Dir,
+		targetOS:    targetOS,
+		targetHost:  opts.TargetHost,
 		mouseModes:  map[ansi.Mode]bool{},
 		onBell:      opts.OnBell,
 		onClipboard: opts.OnClipboard,
@@ -349,7 +366,7 @@ func (s *Session) registerHandlers() {
 		AltScreen:   func(enabled bool) { s.AltScreen = enabled },
 		Title:       func(title string) { s.Title = sanitizeTitle(title) },
 		WorkingDirectory: func(raw string) {
-			if p := ParseOSC7Path(raw); p != "" {
+			if p := s.ParseFileURI(raw); p != "" {
 				s.CWD = p
 			}
 		},
@@ -438,6 +455,15 @@ func (s *Session) registerHandlers() {
 		s.onClipboard(decoded)
 		return true
 	})
+}
+
+// ParseFileURI parses an OSC 7 working directory payload or OSC 8 file: URI
+// using this session's target OS and remote host rules.
+func (s *Session) ParseFileURI(raw string) string {
+	if s == nil {
+		return ParseOSC7Path(raw)
+	}
+	return parseOSC7PathForTarget(raw, s.targetOS, s.targetHost)
 }
 
 func (s *Session) enqueueOutput(data []byte, onReady func()) {
@@ -837,7 +863,7 @@ func (s *Session) Resize(w, h int) error {
 	return s.resizeLocalPTY(w, h)
 }
 
-func (s *Session) detachIO() {
+func (s *Session) beginDetachIO() {
 	s.once.Do(func() {
 		close(s.sendStop)
 		s.outMu.Lock()
@@ -856,14 +882,13 @@ func (s *Session) detachIO() {
 			s.detachLocalPTY()
 		}
 
-		// Close the pipe before the emulator: vt.Read checks its closed flag
-		// without synchronization, so no reader may remain during vt.Close.
+		// Close the VT input pipe so inputLoop's vt.Read unblocks promptly;
+		// waiting on inputDone/sendDone and closing s.VT happens in reapProcess
+		// after process teardown begins so CloseAsync never blocks the UI thread
+		// on a pending PTY Write.
 		if pipe, ok := s.VT.InputPipe().(io.Closer); ok {
 			_ = pipe.Close()
 		}
-		<-s.inputDone
-		<-s.sendDone
-		_ = s.VT.Close()
 	})
 }
 
@@ -959,32 +984,35 @@ func (s *Session) reapProcess() {
 			case <-s.done:
 			case <-time.After(time.Second):
 			}
-			return
+		} else {
+			s.reapLocalPTY()
 		}
-		s.reapLocalPTY()
+		<-s.inputDone
+		<-s.sendDone
+		_ = s.VT.Close()
 	})
 }
 
 // Close detaches I/O, closes the VT emulator, and synchronously waits for the
-// shell process group to exit (escalating to SIGKILL after 500ms).
+// shell process group to exit (escalating to SIGKILL/Job termination after 500ms).
 func (s *Session) Close() {
 	if s == nil {
 		return
 	}
-	s.detachIO()
+	s.beginDetachIO()
 	s.reapProcess()
 }
 
-// CloseAsync immediately detaches I/O and closes the VT emulator so the UI
-// stays responsive, then finishes SIGHUP/SIGKILL process reaping in the background.
-// The returned channel closes once reaping finishes.
+// CloseAsync immediately initiates non-blocking I/O teardown so the UI stays
+// responsive, then finishes process reaping, I/O goroutine drain, and VT close
+// in the background. The returned channel closes once teardown finishes.
 func (s *Session) CloseAsync() <-chan struct{} {
 	if s == nil {
 		ch := make(chan struct{})
 		close(ch)
 		return ch
 	}
-	s.detachIO()
+	s.beginDetachIO()
 	go s.reapProcess()
 	return s.reapDone
 }

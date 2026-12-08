@@ -329,8 +329,11 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 	tab.cwd = dir
 
 	var args []string
+	var targetHost string
 	if !a.isRemote() {
 		args = a.cfg.ShellArgs
+	} else {
+		targetHost = a.workspace().Target().Host
 	}
 	var sessionRef *terminal.Session
 	s, err := a.workspace().StartTerminalWithOptions(a.ctx, terminal.StartOptions{
@@ -342,6 +345,8 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 		ScrollbackLines: a.cfg.TerminalScrollback,
 		DefaultFG:       fg,
 		DefaultBG:       bg,
+		TargetOS:        a.workspaceOS(),
+		TargetHost:      targetHost,
 		OnDataReady: func() {
 			a.wakeTerminals()
 			select {
@@ -722,7 +727,7 @@ func (a *App) newTerminalInPane(p *pane, dir string) {
 func (a *App) newTerminalInFileDir() {
 	dir := a.root
 	if v := a.view(); v != nil && v.Doc != nil && v.Doc.Path != "" {
-		dir = filepath.Dir(v.Doc.Path)
+		dir = a.pathDir(v.Doc.Path)
 	}
 	a.newTerminalInDir(dir)
 }

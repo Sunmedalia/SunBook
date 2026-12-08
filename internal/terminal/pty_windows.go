@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -24,12 +25,14 @@ var (
 	modKernel32ConPTY             = windows.NewLazySystemDLL("kernel32.dll")
 	procCreatePseudoConsoleCheck  = modKernel32ConPTY.NewProc("CreatePseudoConsole")
 	procUpdateProcThreadAttribute = modKernel32ConPTY.NewProc("UpdateProcThreadAttribute")
+	conptyInputPipeSeq            atomic.Uint64
 )
 
 type localPTY struct {
 	mu           sync.Mutex
 	hpc          windows.Handle
 	inWrite      windows.Handle
+	stopEvent    windows.Handle
 	outRead      windows.Handle
 	procHandle   windows.Handle
 	jobHandle    windows.Handle
@@ -37,6 +40,7 @@ type localPTY struct {
 	hpcClosed    bool
 	writeClosed  bool
 	readClosed   bool
+	writeWG      sync.WaitGroup
 	hpcCloseOnce sync.Once
 	hpcDone      chan struct{}
 	handlesDone  sync.Once
@@ -73,16 +77,55 @@ func (p *localPTY) Write(b []byte) (int, error) {
 		return 0, nil
 	}
 	p.mu.Lock()
-	h := p.inWrite
-	closed := p.writeClosed
-	p.mu.Unlock()
-	if closed || h == 0 || h == windows.InvalidHandle {
+	if p.writeClosed || p.inWrite == 0 || p.inWrite == windows.InvalidHandle || p.stopEvent == 0 {
+		p.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	h := p.inWrite
+	stopEv := p.stopEvent
+	p.writeWG.Add(1)
+	p.mu.Unlock()
+	defer p.writeWG.Done()
+
+	ioEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ioEv)
+
 	total := 0
 	for total < len(b) {
+		if err := windows.ResetEvent(ioEv); err != nil {
+			return total, err
+		}
+		var ol windows.Overlapped
+		ol.HEvent = ioEv
 		var n uint32
-		if err := windows.WriteFile(h, b[total:], &n, nil); err != nil {
+		err := windows.WriteFile(h, b[total:], &n, &ol)
+		if err == nil {
+			if n == 0 {
+				return total, io.ErrShortWrite
+			}
+			total += int(n)
+			continue
+		}
+		if !errors.Is(err, windows.ERROR_IO_PENDING) {
+			return total, err
+		}
+
+		waitHandles := []windows.Handle{ioEv, stopEv}
+		event, waitErr := windows.WaitForMultipleObjects(waitHandles, false, windows.INFINITE)
+		if waitErr != nil {
+			_ = windows.CancelIoEx(h, &ol)
+			_ = windows.GetOverlappedResult(h, &ol, &n, true)
+			return total, waitErr
+		}
+		if event == windows.WAIT_OBJECT_0+1 {
+			_ = windows.CancelIoEx(h, &ol)
+			_ = windows.GetOverlappedResult(h, &ol, &n, true)
+			return total, io.ErrClosedPipe
+		}
+		if err := windows.GetOverlappedResult(h, &ol, &n, true); err != nil {
 			return total, err
 		}
 		if n == 0 {
@@ -95,15 +138,12 @@ func (p *localPTY) Write(b []byte) (int, error) {
 
 func (p *localPTY) closeInput() {
 	p.mu.Lock()
-	inWrite := p.inWrite
-	wClosed := p.writeClosed
 	p.writeClosed = true
-	p.inWrite = 0
+	stopEv := p.stopEvent
 	p.mu.Unlock()
 
-	if !wClosed && inWrite != 0 && inWrite != windows.InvalidHandle {
-		_ = windows.CancelIoEx(inWrite, nil)
-		_ = windows.CloseHandle(inWrite)
+	if stopEv != 0 && stopEv != windows.InvalidHandle {
+		_ = windows.SetEvent(stopEv)
 	}
 }
 
@@ -140,7 +180,15 @@ func (p *localPTY) terminateJob() {
 func (p *localPTY) closeAllHandles() {
 	p.handlesDone.Do(func() {
 		p.closeInput()
+		// Wait for any active overlapped WriteFile calls to finish CancelIoEx
+		// + GetOverlappedResult before closing inWrite and stopEvent.
+		p.writeWG.Wait()
+
 		p.mu.Lock()
+		inWrite := p.inWrite
+		p.inWrite = 0
+		stopEv := p.stopEvent
+		p.stopEvent = 0
 		outRead := p.outRead
 		p.outRead = 0
 		p.readClosed = true
@@ -150,6 +198,13 @@ func (p *localPTY) closeAllHandles() {
 		p.procHandle = 0
 		p.mu.Unlock()
 
+		if inWrite != 0 && inWrite != windows.InvalidHandle {
+			_ = windows.CancelIoEx(inWrite, nil)
+			_ = windows.CloseHandle(inWrite)
+		}
+		if stopEv != 0 && stopEv != windows.InvalidHandle {
+			_ = windows.CloseHandle(stopEv)
+		}
 		if outRead != 0 && outRead != windows.InvalidHandle {
 			_ = windows.CancelIoEx(outRead, nil)
 			_ = windows.CloseHandle(outRead)
@@ -161,6 +216,48 @@ func (p *localPTY) closeAllHandles() {
 			_ = windows.CloseHandle(proc)
 		}
 	})
+}
+
+func createConPTYInputPipe() (inRead, inWrite, stopEvent windows.Handle, err error) {
+	seq := conptyInputPipeSeq.Add(1)
+	pipeName := fmt.Sprintf(`\\.\pipe\sunbook-conpty-in-%d-%d-%d`, os.Getpid(), time.Now().UnixNano(), seq)
+	pipeNameUTF16, err := windows.UTF16PtrFromString(pipeName)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	inWrite, err = windows.CreateNamedPipe(
+		pipeNameUTF16,
+		windows.PIPE_ACCESS_OUTBOUND|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
+		1,
+		4096,
+		4096,
+		0,
+		nil,
+	)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("create overlapped ConPTY input pipe: %w", err)
+	}
+	inRead, err = windows.CreateFile(
+		pipeNameUTF16,
+		windows.GENERIC_READ,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		_ = windows.CloseHandle(inWrite)
+		return 0, 0, 0, fmt.Errorf("open ConPTY input pipe read end: %w", err)
+	}
+	stopEvent, err = windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(inRead)
+		_ = windows.CloseHandle(inWrite)
+		return 0, 0, 0, fmt.Errorf("create ConPTY input stop event: %w", err)
+	}
+	return inRead, inWrite, stopEvent, nil
 }
 
 func buildWindowsEnvBlock(env []string) []uint16 {
@@ -210,13 +307,15 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 		resolvedShell = p
 	}
 
-	var inRead, inWrite, outRead, outWrite windows.Handle
-	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("create ConPTY input pipe: %w", err)
+	inRead, inWrite, stopEvent, err := createConPTYInputPipe()
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
+	var outRead, outWrite windows.Handle
 	if err := windows.CreatePipe(&outRead, &outWrite, nil, 0); err != nil {
 		_ = windows.CloseHandle(inRead)
 		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(stopEvent)
 		return nil, nil, nil, nil, fmt.Errorf("create ConPTY output pipe: %w", err)
 	}
 
@@ -228,6 +327,7 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 	if err := windows.CreatePseudoConsole(coord, inRead, outWrite, 0, &hpc); err != nil {
 		_ = windows.CloseHandle(inRead)
 		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(stopEvent)
 		_ = windows.CloseHandle(outRead)
 		_ = windows.CloseHandle(outWrite)
 		return nil, nil, nil, nil, fmt.Errorf("create Windows pseudo console: %w", err)
@@ -240,6 +340,7 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 	cleanupPTY := func() {
 		windows.ClosePseudoConsole(hpc)
 		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(stopEvent)
 		_ = windows.CloseHandle(outRead)
 	}
 
@@ -355,6 +456,7 @@ func startLocalPTY(shell string, args []string, dir string, env []string, w, h i
 	lp := &localPTY{
 		hpc:        hpc,
 		inWrite:    inWrite,
+		stopEvent:  stopEvent,
 		outRead:    outRead,
 		procHandle: pi.Process,
 		jobHandle:  job,
