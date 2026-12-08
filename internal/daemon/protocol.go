@@ -153,6 +153,7 @@ type WelcomeResponse struct {
 	OpenDocs        int       `json:"openDocs,omitempty"`
 	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
 	Terminals       int       `json:"terminals,omitempty"`
+	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
 	StartedAt       time.Time `json:"startedAt,omitempty"`
 	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
 	IdleShutdown    bool      `json:"idleShutdown,omitempty"`

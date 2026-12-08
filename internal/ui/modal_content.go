@@ -18,6 +18,7 @@ const (
 	modalKindPluginCommands
 	modalKindDiffViewer
 	modalKindRemoteConnect
+	modalKindRemotePorts
 	modalKindExitPrompt
 )
 

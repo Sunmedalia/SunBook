@@ -76,6 +76,50 @@ func TestMarkdownPreviewSyncScrollConfigPersistence(t *testing.T) {
 	}
 }
 
+func TestSSHWatcherAndPortForwardConfigOptions(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.EffectiveSSHRemoteWatcher() {
+		t.Fatal("ssh.remoteWatcher should default to true")
+	}
+	if c.EffectiveSSHAutoForwardPorts() != "notify" {
+		t.Fatalf("ssh.autoForwardPorts default = %q, want notify", c.EffectiveSSHAutoForwardPorts())
+	}
+
+	raw := `{"ssh":{"remoteWatcher":false,"autoForwardPorts":"auto","hosts":{"devbox":{"forwardedPorts":[{"localPort":8080,"remoteHost":"127.0.0.1","remotePort":3000,"label":"Vite","protocol":"http"}]}}}}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(p)
+	if err != nil {
+		t.Fatalf("valid ssh config failed: %v", err)
+	}
+	if c.EffectiveSSHRemoteWatcher() || c.EffectiveSSHAutoForwardPorts() != "auto" {
+		t.Fatalf("unexpected ssh watcher/ports config: watch=%v auto=%q", c.EffectiveSSHRemoteWatcher(), c.EffectiveSSHAutoForwardPorts())
+	}
+	fps := c.SSH.Hosts["devbox"].ForwardedPorts
+	if len(fps) != 1 || fps[0].LocalPort != 8080 || fps[0].RemotePort != 3000 || fps[0].Label != "Vite" {
+		t.Fatalf("unexpected host forwarded ports: %+v", fps)
+	}
+
+	for _, bad := range []string{
+		`{"ssh":{"autoForwardPorts":"invalid"}}`,
+		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":0}]}}}}`,
+		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":70000}]}}}}`,
+		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":3000,"localPort":70000}]}}}}`,
+	} {
+		if err := os.WriteFile(p, []byte(bad), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected validation error for %s", bad)
+		}
+	}
+}
+
 func TestServerMultiLSPMatcherAndFields(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.json")
 	raw := `{

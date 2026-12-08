@@ -20,6 +20,7 @@ import (
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/config"
+	"sunbook/internal/remote/mux"
 	"sunbook/internal/remote/protocol"
 	"sunbook/internal/search"
 	"sunbook/internal/sysmetrics"
@@ -70,6 +71,14 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 		c.authed.Store(true)
 		home, _ := os.UserHomeDir()
 		host, _ := os.Hostname()
+		caps := []string{
+			protocol.CapWatchV1,
+			protocol.CapNetDialV1,
+			protocol.CapNetPortsV1,
+		}
+		if c.srv.portProbe != nil && c.srv.portProbe.supportsOwnerVerification() {
+			caps = append(caps, protocol.CapNetDialOwnerV1)
+		}
 		return protocol.AuthHelloResult{
 			ProtocolVersion: protocol.ProtocolVersion,
 			ServerVersion:   c.srv.opts.Version,
@@ -80,6 +89,7 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			Shell:           defaultShell(),
 			Hostname:        host,
 			PID:             os.Getpid(),
+			Capabilities:    caps,
 		}, nil
 	}
 
@@ -694,6 +704,33 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			return nil, err
 		}
 		return c.openNetDial(ctx, p)
+
+	case protocol.MethodNetListPorts:
+		var p protocol.NetListPortsParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		return c.srv.portProbe.list(ctx, p.IncludeSystem), nil
+
+	// Remote Filesystem Watching
+	case protocol.MethodWatchSync:
+		var p protocol.WatchSyncParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.syncWatch(p)
+
+	case protocol.MethodWatchClose:
+		var p protocol.WatchCloseParams
+		if req.Params != nil {
+			if err := unmarshalParams(req, &p); err != nil {
+				return nil, err
+			}
+		}
+		c.closeWatch(p)
+		return protocol.BoolResult{Value: true}, nil
 	}
 
 	return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unknown method: " + req.Method}
@@ -1314,7 +1351,7 @@ const (
 	remoteLSPStderrMaxPending     = 16 * 1024
 	remoteLSPStderrMaxChunk       = 4 * 1024
 	remoteLSPStderrMaxBytesPerSec = 64 * 1024
-	maxRemoteNetTunnels           = 32
+	maxRemoteNetTunnels           = 128
 )
 
 // remoteLSPStderrWriter forwards bounded, rate-limited stderr chunks from a
@@ -1491,20 +1528,52 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 	}
 	c.mu.Unlock()
 
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dialCtx, netw, addr)
-	if err != nil {
-		return protocol.BoolResult{}, err
-	}
 	st, err := c.mux.GetOrCreateStream(p.StreamID)
 	if err != nil {
-		_ = conn.Close()
+		if errors.Is(err, mux.ErrStreamClosed) {
+			return protocol.BoolResult{}, context.Canceled
+		}
+		return protocol.BoolResult{}, err
+	}
+	if st.IsRemoteClosed() || c.ctx.Err() != nil {
+		_ = st.Reset()
+		return protocol.BoolResult{}, context.Canceled
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialDone := make(chan struct{})
+	go func() {
+		select {
+		case <-st.ResetNotify():
+			cancel()
+		case <-dialDone:
+		}
+	}()
+	if p.RequireOwnedBySelf {
+		if err := c.srv.portProbe.verifyEndpointOwnedBySelf(dialCtx, host, port); err != nil {
+			close(dialDone)
+			cancel()
+			_ = st.Reset()
+			return protocol.BoolResult{}, err
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, netw, addr)
+	if err == nil && p.RequireOwnedBySelf {
+		if vErr := c.srv.portProbe.verifyEstablishedConnOwnedBySelf(dialCtx, conn, host, port); vErr != nil {
+			_ = conn.Close()
+			conn = nil
+			err = vErr
+		}
+	}
+	close(dialDone)
+	cancel()
+	if err != nil {
+		_ = st.Reset()
 		return protocol.BoolResult{}, err
 	}
 	if st.IsRemoteClosed() || c.ctx.Err() != nil {
 		_ = conn.Close()
-		_ = st.Close()
+		_ = st.Reset()
 		return protocol.BoolResult{}, context.Canceled
 	}
 
@@ -1527,7 +1596,19 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		c.mu.Unlock()
 	}
 
+	bridgeDone := make(chan struct{})
 	go func() {
+		select {
+		case <-st.ResetNotify():
+			cleanup()
+		case <-bridgeDone:
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
 		_, err := io.Copy(conn, st)
 		if err != nil {
 			cleanup()
@@ -1538,7 +1619,17 @@ func (c *clientSession) openNetDial(ctx context.Context, p protocol.NetDialParam
 		}
 	}()
 	go func() {
-		_, _ = io.Copy(st, conn)
+		defer wg.Done()
+		_, err := io.Copy(st, conn)
+		if err != nil {
+			cleanup()
+			return
+		}
+		_ = st.CloseWrite()
+	}()
+	go func() {
+		wg.Wait()
+		close(bridgeDone)
 		cleanup()
 	}()
 
