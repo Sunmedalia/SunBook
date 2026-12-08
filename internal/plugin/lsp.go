@@ -41,6 +41,9 @@ type LanguageServerConfig struct {
 	LanguageIDs           map[string]string `json:"languageIds,omitempty"`
 	CommentPrefix         string            `json:"commentPrefix,omitempty"`
 	InitTimeoutSeconds    int               `json:"initTimeoutSeconds,omitempty"`
+	Priority              int               `json:"priority,omitempty"`
+	Exclusive             bool              `json:"exclusive,omitempty"`
+	DisabledCapabilities  []string          `json:"disabledCapabilities,omitempty"`
 	Settings              map[string]any    `json:"settings,omitempty"`
 	InitializationOptions map[string]any    `json:"initializationOptions,omitempty"`
 	SettingBindings       map[string]string `json:"settingBindings,omitempty"`
@@ -58,6 +61,9 @@ type ResolvedLanguageServer struct {
 	LanguageIDs           map[string]string
 	CommentPrefix         string
 	InitTimeoutSeconds    int
+	Priority              int
+	Exclusive             bool
+	DisabledCapabilities  []string
 	Settings              map[string]any
 	InitializationOptions map[string]any
 	IsPluginRelativeCmd   bool
@@ -282,6 +288,9 @@ func (ls LanguageServerConfig) Resolve(pluginDir string, userSettings map[string
 		LanguageIDs:           langIDs,
 		CommentPrefix:         ls.CommentPrefix,
 		InitTimeoutSeconds:    timeout,
+		Priority:              ls.Priority,
+		Exclusive:             ls.Exclusive,
+		DisabledCapabilities:  append([]string(nil), ls.DisabledCapabilities...),
 		Settings:              settingsMap,
 		InitializationOptions: initOpts,
 		IsPluginRelativeCmd:   isPluginRel,
@@ -303,8 +312,8 @@ func (m Manifest) validateLanguageServers(dir string, permissions map[string]boo
 		settingTypes[s.ID] = s.Type
 	}
 	seenIDs := make(map[string]bool, len(m.LanguageServers))
-	seenPatterns := make(map[string]bool)
 	for _, ls := range m.LanguageServers {
+		seenPatterns := make(map[string]bool)
 		if !identifier.MatchString(ls.ID) || seenIDs[ls.ID] {
 			return fmt.Errorf("invalid or duplicate languageServer id %q", ls.ID)
 		}
@@ -399,6 +408,14 @@ func (m Manifest) validateLanguageServers(dir string, permissions map[string]boo
 		}
 		if ls.InitTimeoutSeconds != 0 && (ls.InitTimeoutSeconds < MinLSPInitTimeoutSeconds || ls.InitTimeoutSeconds > MaxLSPInitTimeoutSeconds) {
 			return fmt.Errorf("languageServer %q initTimeoutSeconds must be between %d and %d", ls.ID, MinLSPInitTimeoutSeconds, MaxLSPInitTimeoutSeconds)
+		}
+		if len(ls.DisabledCapabilities) > 32 {
+			return fmt.Errorf("languageServer %q declares too many disabledCapabilities (max 32)", ls.ID)
+		}
+		for _, capName := range ls.DisabledCapabilities {
+			if strings.TrimSpace(capName) == "" || len(capName) > 128 || !utf8.ValidString(capName) || strings.IndexFunc(capName, unicode.IsControl) >= 0 {
+				return fmt.Errorf("languageServer %q has invalid disabledCapabilities entry %q", ls.ID, capName)
+			}
 		}
 
 		for targetPath, settingID := range ls.SettingBindings {

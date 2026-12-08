@@ -284,7 +284,7 @@ func (a *App) drawEditorScrollbarWithOverview(
 		PaneID:   paneID,
 		Overview: slots,
 	}
-	a.scrollbars = append(a.scrollbars, bar)
+	a.registerScrollbar(bar)
 
 	start, size := scrollbarThumb(bar.H, total, v.Top)
 	dragging := a.scrollDrag != nil && a.scrollDrag.Top == &v.Top

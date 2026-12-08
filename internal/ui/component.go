@@ -146,14 +146,9 @@ func (modalOverlay) HandleKey(a *App, e *tcell.EventKey, name string) bool {
 	return true
 }
 func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	a.clearWorkbenchHover()
 	m := a.modal
-	if a.openNavigationMouse(m, x, y, fresh) {
-		return true
-	}
-	if a.pluginStoreMouse(m, x, y, fresh, wheel) {
-		return true
-	}
-	if a.appUpdateMouse(m, x, y, fresh, wheel) {
+	if m.Content != nil && m.Content.HandleMouse(a, m, x, y, fresh, wheel) {
 		return true
 	}
 	if fresh && m.InputEnabled && m.InputRect.contains(x, y) {
@@ -165,35 +160,13 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		return true
 	}
 	if wheel != 0 {
-		if m.Preview != nil && m.Preview.Rect.contains(x, y) {
-			a.scrollPickerPreview(m, wheel)
-			return true
-		}
-		if m.FontPreview != nil && m.FontPreview.Rect.contains(x, y) {
-			a.scrollFontPreview(m, wheel)
-			return true
-		}
-		if m.IconPreview != nil && m.IconPreview.Rect.contains(x, y) {
-			a.scrollIconPreview(m, wheel)
-			return true
-		}
-		if m.ThemePreview != nil && m.ThemePreview.Rect.contains(x, y) {
-			a.scrollThemePreview(m, wheel)
-			return true
-		}
 		if len(m.Body) > 0 && len(m.Items) > 0 {
 			m.BodyTop = max(0, min(max(0, len(m.Body)-max(1, m.BodyH)), m.BodyTop+wheel))
 		} else if len(m.Visible) > 0 {
 			prev := m.Selected
 			m.Selected = max(0, min(m.Selected+wheel, len(m.Visible)-1))
-			if m.Store != nil && m.Selected != prev {
-				m.Store.DetailTop = 0
-			}
-			a.syncPickerPreview(m)
-			if m.Selected != prev {
-				resetFontPreviewScroll(m)
-				resetIconPreviewScroll(m)
-				a.syncThemePreview(m)
+			if m.Content != nil {
+				m.Content.OnSelectionChanged(a, m, m.Selected != prev)
 			}
 		} else {
 			m.Top = max(0, min(m.Top+wheel, max(0, len(m.Body)-1)))
@@ -207,9 +180,8 @@ func (modalOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
 		idx := y - m.ListY + m.Top
 		if idx >= 0 && idx < len(m.Visible) {
 			m.Selected = idx
-			if m.Open != nil {
-				m.Open.EditingPath = false
-				m.Open.SelectPath = false
+			if m.Content != nil {
+				m.Content.OnListClick(a, m, idx)
 			}
 			a.modalAccept()
 		}
@@ -225,6 +197,7 @@ func (terminalMenuOverlay) HandleKey(a *App, _ *tcell.EventKey, name string) boo
 	return a.terminalMenuKey(name)
 }
 func (terminalMenuOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int) bool {
+	a.clearWorkbenchHover()
 	a.terminalMenuMouse(x, y, fresh, wheel)
 	if fresh {
 		// Consume the matching release too, even after selection closes the

@@ -31,7 +31,7 @@ func (a *App) focusSidebar() {
 		a.focus = "remote"
 	case "Search":
 		a.focus = "searchInput"
-		a.searchCursor = len(a.searchQuery)
+		a.search.cursor = len(a.search.query)
 	case "Git":
 		a.focus = "git"
 	default:
@@ -41,7 +41,7 @@ func (a *App) focusSidebar() {
 func (a *App) showSidebar(view string) {
 	a.sidebar = true
 	a.sidebarView = view
-	a.completion = nil
+	a.dismissCompletion()
 	a.focusSidebar()
 	if view == "Plugins" {
 		a.refreshPlugins()
@@ -132,16 +132,14 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 			a.pluginFilterCursor = offset + text.Offset(a.pluginFilter[offset:], max(0, x-a.pluginFilterRect.X), a.cfg.TabSize)
 			return
 		}
-		for _, ch := range a.pluginCommandHits {
-			if ch.contains(x, y) {
-				a.pluginCommandHover = ch.PluginID + "/" + ch.CommandID
-				a.hoverHint = ch.Title + " · click to run command"
-				if fresh {
-					a.focus = "plugins"
-					a.runPluginCommand(ch.PluginID, ch.CommandID)
-				}
-				return
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitPluginCommand }); ok {
+			a.pluginCommandHover = hb.ID + "/" + hb.SubID
+			a.hoverHint = hb.Hint + " · click to run command"
+			if fresh {
+				a.focus = "plugins"
+				a.runPluginCommand(hb.ID, hb.SubID)
 			}
+			return
 		}
 		if wheel != 0 && a.pluginListRect.contains(x, y) {
 			visible := a.visiblePlugins()
@@ -170,72 +168,66 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 		if fresh {
 			a.focus = "plugins"
 		}
-		for _, hit := range a.sideHits {
-			if hit.contains(x, y) {
-				if hit.Index < len(a.pluginStatuses) {
-					status := a.pluginStatuses[hit.Index]
-					a.hoverHint = status.Entry.Manifest.Name + " " + status.Entry.Manifest.Version + " · " + string(status.State)
-					if status.Error != "" {
-						a.hoverHint += " · " + status.Error
-					} else if hit.Index == a.pluginSelected {
-						a.hoverHint += " · click again or Enter for all actions"
-					} else {
-						a.hoverHint += " · click to select · Enter for actions"
-					}
+		if hit, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSidebarRow }); ok {
+			if hit.Index < len(a.pluginStatuses) {
+				status := a.pluginStatuses[hit.Index]
+				a.hoverHint = status.Entry.Manifest.Name + " " + status.Entry.Manifest.Version + " · " + string(status.State)
+				if status.Error != "" {
+					a.hoverHint += " · " + status.Error
+				} else if hit.Index == a.pluginSelected {
+					a.hoverHint += " · click again or Enter for all actions"
+				} else {
+					a.hoverHint += " · click to select · Enter for actions"
 				}
-				if !fresh {
-					return
-				}
-				wasSelected := a.pluginSelected == hit.Index
-				a.pluginSelected = hit.Index
-				if wasSelected {
-					a.pluginDetails()
-				}
+			}
+			if !fresh {
 				return
 			}
+			wasSelected := a.pluginSelected == hit.Index
+			a.pluginSelected = hit.Index
+			if wasSelected {
+				a.pluginDetails()
+			}
+			return
 		}
 	case "Search":
 		if a.searchOptionsMouse(x, y, fresh) {
 			return
 		}
-		if fresh && a.searchInputRect.contains(x, y) {
+		if fresh && a.search.inputRect.contains(x, y) {
 			a.focus = "searchInput"
-			a.searchCursor = a.searchOffset + text.Offset(a.searchQuery[a.searchOffset:], x-a.searchInputRect.X, a.cfg.TabSize)
+			a.search.cursor = a.search.offset + text.Offset(a.search.query[a.search.offset:], x-a.search.inputRect.X, a.cfg.TabSize)
 			return
 		}
 		if wheel != 0 {
-			a.searchTop = max(0, min(a.searchTop+wheel, max(0, len(a.searchRows())-max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))))
+			a.search.top = max(0, min(a.search.top+wheel, max(0, len(a.searchRows())-max(1, a.sideRect.Y+a.sideRect.H-a.searchBodyStart()))))
 		}
-		for _, h := range a.searchGroupHits {
-			if h.contains(x, y) {
-				a.hoverHint = h.Path + " · click to expand / collapse"
-				if fresh {
-					a.toggleSearchGroup(h.Path)
-				}
-				return
+		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSearchGroup }); ok {
+			a.hoverHint = hb.ID + " · click to expand / collapse"
+			if fresh {
+				a.toggleSearchGroup(hb.ID)
 			}
+			return
 		}
 		if fresh {
 			a.focus = "search"
 		}
-		for _, hit := range a.sideHits {
-			if hit.contains(x, y) && hit.Index < len(a.searchResults) {
-				if fresh {
-					a.openSearchClick(hit.Index)
-				}
-				if hit.Index < len(a.searchResults) {
-					h := a.searchResults[hit.Index]
-					label := a.fileHintLabel(h.Path)
-					if a.isActivePreviewDisplayPath(h.Path) && a.previewSearch.Valid && a.previewSearch.Line == h.Line && a.previewSearch.Column == h.Column {
-						a.hoverHint = label + " · Read-only preview · click again to edit"
-					} else if a.isOpenPermanentDisplayPath(h.Path) {
-						a.hoverHint = label + " · Open"
-					} else {
-						a.hoverHint = label + " · click to view (read-only) · click again to edit"
-					}
-				}
-				return
+		if hit, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSidebarRow }); ok && hit.Index < len(a.search.results) {
+			if fresh {
+				a.openSearchClick(hit.Index)
 			}
+			if hit.Index < len(a.search.results) {
+				h := a.search.results[hit.Index]
+				label := a.fileHintLabel(h.Path)
+				if a.isActivePreviewDisplayPath(h.Path) && a.previewSearch.Valid && a.previewSearch.Line == h.Line && a.previewSearch.Column == h.Column {
+					a.hoverHint = label + " · Read-only preview · click again to edit"
+				} else if a.isOpenPermanentDisplayPath(h.Path) {
+					a.hoverHint = label + " · Open"
+				} else {
+					a.hoverHint = label + " · click to view (read-only) · click again to edit"
+				}
+			}
+			return
 		}
 	case "Git":
 		if a.gitLogMouse(x, y, wheel, fresh) {
@@ -265,24 +257,22 @@ func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 		if fresh {
 			a.focus = "git"
 		}
-		for _, hit := range a.sideHits {
-			if hit.contains(x, y) {
-				entries := a.gitEntries()
-				if hit.Index < len(entries) {
-					e := entries[hit.Index]
-					f := a.git.Files[e.File]
-					a.hoverHint = f.Path + " · Enter diff · s stage · u unstage · o open"
-					if f.OldPath != "" {
-						a.hoverHint = f.OldPath + " → " + a.hoverHint
-					}
+		if hit, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSidebarRow }); ok {
+			entries := a.gitEntries()
+			if hit.Index < len(entries) {
+				e := entries[hit.Index]
+				f := a.git.Files[e.File]
+				a.hoverHint = f.Path + " · Enter diff · s stage · u unstage · o open"
+				if f.OldPath != "" {
+					a.hoverHint = f.OldPath + " → " + a.hoverHint
 				}
-				if fresh {
-					a.gitGroupFocus = ""
-					a.gitSelected = hit.Index
-					a.selectedGitDiff()
-				}
-				return
 			}
+			if fresh {
+				a.gitGroupFocus = ""
+				a.gitSelected = hit.Index
+				a.selectedGitDiff()
+			}
+			return
 		}
 	default:
 		if fresh && a.treeFilterRect.contains(x, y) {

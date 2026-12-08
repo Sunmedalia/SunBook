@@ -89,11 +89,12 @@ func (a *App) scheduleDocHighlight() {
 		return
 	}
 	d := v.Doc
-	c := a.opened[d]
-	if c == nil || !c.Supports("documentHighlightProvider") {
+	binding := a.primaryLSPBinding(d, "documentHighlightProvider")
+	if binding == nil {
 		a.clearDocHighlights()
 		return
 	}
+	c := binding.Client
 	head := v.Head()
 	// Avoid flicker while the caret moves inside an already-highlighted symbol span.
 	if st := a.docHighlight; st != nil && st.Doc == d && st.Buffer == d.Buffer && st.Version == d.Buffer.Version {
@@ -137,11 +138,12 @@ func (a *App) runScheduledDocHighlight(now time.Time) {
 	}
 	d := v.Doc
 	b := d.Buffer
-	c := a.opened[d]
-	if c == nil || !c.Supports("documentHighlightProvider") {
+	binding := a.primaryLSPBinding(d, "documentHighlightProvider")
+	if binding == nil {
 		a.clearDocHighlights()
 		return
 	}
+	c := binding.Client
 	head := v.Head()
 	version := b.Version
 	if a.docHighlightCancel != nil {
@@ -165,7 +167,7 @@ func (a *App) runScheduledDocHighlight(now time.Time) {
 			if err != nil {
 				return
 			}
-			if a.opened[d] != c {
+			if !a.docHasLSPClient(d, c) {
 				return
 			}
 			curView := a.view()

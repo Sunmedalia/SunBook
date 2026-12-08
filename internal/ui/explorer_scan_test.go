@@ -207,7 +207,7 @@ func TestScanTreeStaleWhileRevalidateKeepsOldIndexUntilRefreshCompletes(t *testi
 		t.Fatalf("stale index unavailable during refresh: %+v", a.tree)
 	}
 	a.quickOpen()
-	if a.modal == nil || a.modal.Open == nil || a.modal.Open.Loading {
+	if a.modal == nil || a.modal.openPicker() == nil || a.modal.openPicker().Loading {
 		t.Fatalf("Quick Open should serve stale index without Loading state: %+v", a.modal)
 	}
 	if len(a.modal.Visible) != 1 || a.modal.Visible[0].Path != first {
@@ -412,12 +412,12 @@ func TestScanTreeUnreadyIndexWithQuickOpen(t *testing.T) {
 
 		a.quickOpen()
 		waitUpdates(t, a, func() bool { return !a.treeIndexLoading })
-		if a.modal == nil || a.modal.Open == nil || !a.modal.Open.Quick || a.modal.Open.Loading {
+		if a.modal == nil || a.modal.openPicker() == nil || !a.modal.openPicker().Quick || a.modal.openPicker().Loading {
 			t.Fatalf("expected Quick Open settled in error state, modal=%+v", a.modal)
 		}
-		if a.modal.Open.Error == "" || a.treeIndexReady || a.treeIndexLoading || listCalls.Load() != 1 {
+		if a.modal.openPicker().Error == "" || a.treeIndexReady || a.treeIndexLoading || listCalls.Load() != 1 {
 			t.Fatalf("unexpected pre-scan state: err=%q ready=%v loading=%v calls=%d",
-				a.modal.Open.Error, a.treeIndexReady, a.treeIndexLoading, listCalls.Load())
+				a.modal.openPicker().Error, a.treeIndexReady, a.treeIndexLoading, listCalls.Load())
 		}
 
 		// Explorer query is empty, index is unready, and no load is in flight: scanTree must not call ListFiles.
@@ -465,7 +465,7 @@ func TestScanTreeUnreadyIndexWithQuickOpen(t *testing.T) {
 		case <-time.After(4 * time.Second):
 			t.Fatal("initial Quick Open ListFiles did not start")
 		}
-		if a.treeIndexReady || !a.treeIndexLoading || a.modal == nil || a.modal.Open == nil || !a.modal.Open.Loading {
+		if a.treeIndexReady || !a.treeIndexLoading || a.modal == nil || a.modal.openPicker() == nil || !a.modal.openPicker().Loading {
 			t.Fatalf("expected Quick Open loading before scanTree: ready=%v loading=%v modal=%+v",
 				a.treeIndexReady, a.treeIndexLoading, a.modal)
 		}
@@ -486,18 +486,18 @@ func TestScanTreeUnreadyIndexWithQuickOpen(t *testing.T) {
 		}
 
 		waitUpdates(t, a, func() bool {
-			return a.treeIndexReady && !a.treeIndexLoading && a.modal != nil && a.modal.Open != nil && !a.modal.Open.Loading
+			return a.treeIndexReady && !a.treeIndexLoading && a.modal != nil && a.modal.openPicker() != nil && !a.modal.openPicker().Loading
 		})
 		if listCalls.Load() != 2 {
 			t.Fatalf("expected exactly 2 ListFiles calls, got %d", listCalls.Load())
 		}
 		want := []string{first, second}
-		if !reflect.DeepEqual(a.treeFiles.Paths, want) || !reflect.DeepEqual(a.modal.Open.Index.Paths, want) {
+		if !reflect.DeepEqual(a.treeFiles.Paths, want) || !reflect.DeepEqual(a.modal.openPicker().Index.Paths, want) {
 			t.Fatalf("Quick Open did not receive refreshed index: treeFiles=%v modalIndex=%v want=%v",
-				a.treeFiles.Paths, a.modal.Open.Index.Paths, want)
+				a.treeFiles.Paths, a.modal.openPicker().Index.Paths, want)
 		}
-		if a.modal.Open.Error != "" || len(a.modal.Visible) != 2 {
-			t.Fatalf("unexpected Quick Open state after restart: err=%q visible=%+v", a.modal.Open.Error, a.modal.Visible)
+		if a.modal.openPicker().Error != "" || len(a.modal.Visible) != 2 {
+			t.Fatalf("unexpected Quick Open state after restart: err=%q visible=%+v", a.modal.openPicker().Error, a.modal.Visible)
 		}
 	})
 }
@@ -643,7 +643,7 @@ func TestScanTreeRefreshKeepsQuickOpenSelection(t *testing.T) {
 			waitUpdates(t, a, func() bool { return a.treeIndexReady })
 			a.quickOpen()
 			m := a.modal
-			if m == nil || m.Open == nil || len(m.Visible) < 3 {
+			if m == nil || m.openPicker() == nil || len(m.Visible) < 3 {
 				t.Fatalf("Quick Open entries = %+v", m)
 			}
 			m.Selected = len(m.Visible) - 1
@@ -661,8 +661,8 @@ func TestScanTreeRefreshKeepsQuickOpenSelection(t *testing.T) {
 			if m.Selected < 0 || m.Selected >= len(m.Visible) || m.Visible[m.Selected].Path != selected {
 				t.Fatalf("selection moved after background refresh: selected=%d visible=%+v want %s", m.Selected, m.Visible, selected)
 			}
-			if failRefresh && m.Open.Error != "" {
-				t.Fatalf("failed refresh replaced usable index with error %q", m.Open.Error)
+			if failRefresh && m.openPicker().Error != "" {
+				t.Fatalf("failed refresh replaced usable index with error %q", m.openPicker().Error)
 			}
 		})
 	}

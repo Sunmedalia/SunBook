@@ -441,3 +441,47 @@ func TestSSHHostOverridesKeyedByHostAliasNotAuthority(t *testing.T) {
 		t.Fatalf("expected reloaded devbox python server to remain disabled, got ok=%v rl=%+v", ok, rl2)
 	}
 }
+
+func TestToolsManagerListsCustomMultiLSPAndFormatters(t *testing.T) {
+	a, _ := testApp(t)
+	a.setToolProbeDisabled(true)
+	a.cfg.Servers["ruff-lsp"] = config.Server{
+		Command:    "ruff-custom-lsp-bin",
+		Extensions: []string{".py"},
+		LanguageID: "python",
+	}
+	a.cfg.Formatters["prettier"] = config.FormatterConfig{
+		Command: "prettier-custom-fmt-bin",
+		Args:    []string{"--stdin-filepath", "${file}"},
+	}
+
+	a.openToolsManager()
+	waitUpdates(t, a, func() bool {
+		if a.modal == nil {
+			return false
+		}
+		for _, it := range a.modal.Items {
+			if strings.Contains(it.Label, "ruff-lsp") {
+				return true
+			}
+		}
+		return false
+	})
+
+	foundLSP := false
+	foundFormatter := false
+	for _, it := range a.modal.Items {
+		if strings.Contains(it.Label, "LSP: ruff-lsp") {
+			foundLSP = true
+		}
+		if strings.Contains(it.Label, "Formatter: prettier") {
+			foundFormatter = true
+		}
+	}
+	if !foundLSP {
+		t.Fatalf("Tools & Language Servers missing custom Multi-LSP server ruff-lsp: %+v", a.modal.Items)
+	}
+	if !foundFormatter {
+		t.Fatalf("Tools & Language Servers missing custom external formatter prettier: %+v", a.modal.Items)
+	}
+}

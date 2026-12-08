@@ -284,8 +284,13 @@ func (a *App) startLanguage(d *editor.Document) {
 	if d == nil || d.Path == "" {
 		return
 	}
-	rl, ok := a.resolveLanguage(d.Path)
-	if !ok {
+	for _, rl := range a.resolveLanguages(d.Path) {
+		a.startLanguageServerForDoc(d, rl)
+	}
+}
+
+func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage) {
+	if a.readOnly || d == nil || d.Path == "" {
 		return
 	}
 	key, lang := rl.ServerKey, rl.LanguageID
@@ -295,9 +300,9 @@ func (a *App) startLanguage(d *editor.Document) {
 		return
 	}
 	if c := a.clients[key]; c != nil {
-		if a.opened[d] != c {
+		if existing := a.docBindingForKey(d, key); existing == nil || existing.Client != c {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
-			a.opened[d] = c
+			a.bindDocLSP(d, rl, c)
 			a.scheduleInlayHints(d, -1, -1, true, true)
 			if v := a.view(); v != nil && v.Doc == d {
 				a.scheduleDocHighlight()
@@ -377,7 +382,10 @@ func (a *App) startLanguage(d *editor.Document) {
 				}
 				for _, d := range a.docs {
 					if a.lspURI(d.Path) == diag.URI && (diag.Version == nil || *diag.Version == d.Buffer.Version) {
-						a.diagnostics[diag.URI] = diag
+						if a.clients[key] != nil && a.docBindingForKey(d, key) == nil {
+							break
+						}
+						a.setServerDiagnostics(d, key, diag)
 						a.reconcileProblemsCopySelection()
 						a.cachedDiagnostics(d)
 						break
@@ -448,10 +456,8 @@ func (a *App) startLanguage(d *editor.Document) {
 					if a.languageSeq != seq || a.languageKeySeq[key] != keySeq || a.clients[key] != client {
 						return
 					}
-					for doc, openedClient := range a.opened {
-						if openedClient == client {
-							a.syncCompletionForLSPClient(doc, client)
-						}
+					for _, doc := range a.docsBoundToLSPClient(client) {
+						a.syncCompletionForLSPClient(doc, client)
 					}
 				})
 			})
@@ -473,21 +479,8 @@ func (a *App) startLanguage(d *editor.Document) {
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
 						a.clearLSPProgressForServer(key)
 						a.clearDocHighlightsForClient(client)
-						for doc, c := range a.opened {
-							if c == client {
-								delete(a.opened, doc)
-								delete(a.diagnostics, a.lspURI(doc.Path))
-								delete(a.diagnosticCache, doc)
-								a.clearInlayHints(doc)
-								a.onDocHighlightDocumentClosed(doc)
-								a.cancelCompletionAcceptForDoc(doc)
-								if a.completionReq != nil && a.completionReq.Doc == doc {
-									a.cancelCompletion()
-								}
-								if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
-									a.dismissCompletion()
-								}
-							}
+						for _, doc := range a.unbindLSPClientFromAllDocs(client) {
+							a.onLSPClientDetachedFromDoc(doc, key, client)
 						}
 						a.notify(a.serverErrors[key])
 					})
@@ -496,8 +489,14 @@ func (a *App) startLanguage(d *editor.Document) {
 			}()
 			delete(a.serverErrors, key)
 			for _, doc := range a.docs {
-				if docRL, ok := a.resolveLanguage(doc.Path); ok && docRL.ServerKey == key {
-					a.startLanguage(doc)
+				if doc == nil || doc.Path == "" {
+					continue
+				}
+				for _, docRL := range a.resolveLanguages(doc.Path) {
+					if docRL.ServerKey == key {
+						a.startLanguageServerForDoc(doc, docRL)
+						break
+					}
 				}
 			}
 		})
@@ -515,36 +514,6 @@ func (a *App) startLanguage(d *editor.Document) {
 			}
 		}
 	}()
-}
-func (a *App) request(method, capability string, extra map[string]any, done func(*editor.Document, json.RawMessage)) {
-	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil {
-		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
-		return
-	}
-	if !c.Supports(capability) {
-		a.notify("Language server does not support " + method)
-		return
-	}
-	params := map[string]any{"textDocument": map[string]any{"uri": a.lspURI(d.Path)}, "position": lsp.At(d.Buffer, a.view().Head())}
-	for k, v := range extra {
-		params[k] = v
-	}
-	version := d.Buffer.Version
-	c.Request(a.ctx, method, params, func(raw json.RawMessage, err error) {
-		a.post(func() {
-			if err != nil {
-				a.showError(err)
-				return
-			}
-			if a.view().Doc != d || d.Buffer.Version != version {
-				a.notify("Document changed; request result ignored")
-				return
-			}
-			done(d, raw)
-		})
-	})
 }
 func (a *App) definition(references bool) {
 	if references {
@@ -568,10 +537,50 @@ func (a *App) navigateLocations(method, capability, title string, extra map[stri
 	if extra == nil {
 		extra = map[string]any{}
 	}
-	a.request(method, capability, extra, func(_ *editor.Document, raw json.RawMessage) {
-		locs, e := lsp.ParseLocations(raw)
-		if e != nil {
-			a.showError(e)
+	a.requestFanOut(method, capability, extra, func(_ *editor.Document, results []lspFanOutResult) {
+		type locKey struct {
+			uri   string
+			sLine int
+			sChar int
+			eLine int
+			eChar int
+		}
+		seen := map[locKey]bool{}
+		var locs []lsp.Location
+		var firstErr error
+		succeeded := 0
+		for _, res := range results {
+			if res.Err != nil {
+				if firstErr == nil {
+					firstErr = res.Err
+				}
+				continue
+			}
+			parsed, e := lsp.ParseLocations(res.Raw)
+			if e != nil {
+				if firstErr == nil {
+					firstErr = e
+				}
+				continue
+			}
+			succeeded++
+			for _, l := range parsed {
+				k := locKey{
+					uri:   l.URI,
+					sLine: l.Range.Start.Line,
+					sChar: l.Range.Start.Character,
+					eLine: l.Range.End.Line,
+					eChar: l.Range.End.Character,
+				}
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				locs = append(locs, l)
+			}
+		}
+		if succeeded == 0 && firstErr != nil {
+			a.showError(firstErr)
 			return
 		}
 		if len(locs) == 0 {
@@ -616,69 +625,13 @@ func (a *App) navigateLocations(method, capability, title string, extra map[stri
 		a.setModal(&modal{
 			Title:   title,
 			Items:   items,
-			Preview: newPickerPreview(),
+			Content: newPickerPreview(),
 			Hint:    "↑/↓ choose · Enter accepts · Esc cancels",
 		})
 	})
 }
 func (a *App) format() {
-	if a.requireEditorWritable() {
-		return
-	}
-	d := a.view().Doc
-	rl, _ := a.resolveLanguage(d.Path)
-	if rl.ServerKey == "python" {
-		s := d.Buffer.String()
-		version := d.Buffer.Version
-		path := d.Path
-		root := a.root
-		ws := a.workspace()
-		execOpts := a.currentToolExecOptions()
-		a.notify("Formatting…")
-		go func() {
-			ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
-			defer cancel()
-			out, e := ws.FormatRuffWithOptions(ctx, root, path, s, execOpts)
-			a.post(func() {
-				if e != nil {
-					a.notify(e.Error())
-					return
-				}
-				if a.view().Doc != d || d.Buffer.Version != version {
-					a.notify("Document changed; formatting ignored")
-					return
-				}
-				if out != s {
-					if a.requireDocumentWritable(d) {
-						return
-					}
-					a.apply([]text.Edit{{Start: 0, End: d.Buffer.Len(), Text: out}})
-				}
-			})
-		}()
-		return
-	}
-	a.request("textDocument/formatting", "documentFormattingProvider", map[string]any{"options": map[string]any{"tabSize": a.docIndentSize(d), "insertSpaces": a.docInsertSpaces(d)}}, func(d *editor.Document, raw json.RawMessage) {
-		var edits []lsp.TextEdit
-		if e := json.Unmarshal(raw, &edits); e != nil {
-			a.showError(e)
-			return
-		}
-		changes, e := lsp.Edits(d.Buffer, edits)
-		if e != nil {
-			a.showError(e)
-			return
-		}
-		sort.Slice(changes, func(i, j int) bool { return changes[i].Start < changes[j].Start })
-		if len(changes) > 0 {
-			if a.requireDocumentWritable(d) {
-				return
-			}
-			if !a.apply(changes) {
-				a.notify("Formatting returned overlapping edits")
-			}
-		}
-	})
+	a.formatDocument(a.view().Doc)
 }
 func (a *App) renameSymbol() {
 	if a.requireEditorWritable() {
@@ -688,7 +641,7 @@ func (a *App) renameSymbol() {
 		if strings.TrimSpace(name) == "" {
 			return
 		}
-		a.request("textDocument/rename", "renameProvider", map[string]any{"newName": name}, func(_ *editor.Document, raw json.RawMessage) {
+		a.requestPrimary("textDocument/rename", "renameProvider", map[string]any{"newName": name}, func(_ *editor.Document, raw json.RawMessage) {
 			var ws lsp.WorkspaceEdit
 			if e := json.Unmarshal(raw, &ws); e != nil {
 				a.showError(e)
@@ -704,78 +657,103 @@ func (a *App) codeActions() {
 		return
 	}
 	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil {
-		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
-		return
-	}
-	if !c.Supports("codeActionProvider") {
-		a.notify("Language server does not support textDocument/codeAction")
-		return
-	}
 	lo, hi := a.view().Selections[0].Range()
 	rng := lsp.Range{Start: lsp.At(d.Buffer, lo), End: lsp.At(d.Buffer, hi)}
 	uri := a.lspURI(d.Path)
-	diags := make([]lsp.Diagnostic, 0)
-	for _, diag := range a.diagnostics[uri].Diagnostics {
-		dLo := lsp.Offset(d.Buffer, diag.Range.Start)
-		dHi := lsp.Offset(d.Buffer, diag.Range.End)
-		if dHi >= lo && dLo <= hi {
-			diags = append(diags, diag)
-		}
-	}
-	params := map[string]any{
-		"textDocument": map[string]string{"uri": uri},
-		"range":        rng,
-		"context":      map[string]any{"diagnostics": diags},
-	}
 	version := d.Buffer.Version
-	c.Request(a.ctx, "textDocument/codeAction", params, func(raw json.RawMessage, err error) {
-		a.post(func() {
-			if err != nil {
-				a.showError(err)
-				return
+	a.requestFanOutWithParams("textDocument/codeAction", "codeActionProvider", "Document changed; code actions ignored", func(b *docLSPBinding) map[string]any {
+		diags := make([]lsp.Diagnostic, 0)
+		for _, diag := range a.serverDiagnosticsForDoc(d, b.ServerKey) {
+			dLo := lsp.Offset(d.Buffer, diag.Range.Start)
+			dHi := lsp.Offset(d.Buffer, diag.Range.End)
+			if dHi >= lo && dLo <= hi {
+				diags = append(diags, diag)
 			}
-			if a.view().Doc != d || d.Buffer.Version != version {
-				a.notify("Document changed; code actions ignored")
-				return
-			}
-			actions, err := lsp.ParseCodeActions(raw)
-			if err != nil {
-				a.showError(err)
-				return
-			}
-			if len(actions) == 0 {
-				a.notify("No code actions available")
-				return
-			}
-			sort.SliceStable(actions, func(i, j int) bool { return actions[i].IsPreferred && !actions[j].IsPreferred })
-			items := make([]item, 0, len(actions))
-			for _, act := range actions {
-				act := act
-				detail := act.Kind
-				if act.IsPreferred {
-					if detail != "" {
-						detail += " · preferred"
-					} else {
-						detail = "preferred"
-					}
+		}
+		return map[string]any{
+			"textDocument": map[string]string{"uri": uri},
+			"range":        rng,
+			"context":      map[string]any{"diagnostics": diags},
+		}
+	}, func(d *editor.Document, results []lspFanOutResult) {
+		type taggedAction struct {
+			action    lsp.CodeAction
+			client    *lsp.Client
+			serverKey string
+		}
+		var collected []taggedAction
+		var firstErr error
+		succeeded := 0
+		multiServer := len(results) > 1
+		for _, res := range results {
+			if res.Err != nil {
+				if firstErr == nil {
+					firstErr = res.Err
 				}
-				items = append(items, item{
-					Label:  act.Title,
-					Detail: detail,
-					Action: func() { a.runCodeAction(d, c, version, act) },
+				continue
+			}
+			actions, err := lsp.ParseCodeActions(res.Raw)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			succeeded++
+			for _, act := range actions {
+				collected = append(collected, taggedAction{
+					action:    act,
+					client:    res.Client,
+					serverKey: res.ServerKey,
 				})
 			}
-			a.setModal(&modal{
-				Title:        "Code Actions",
-				InputEnabled: true,
-				Filter:       true,
-				Compact:      true,
-				AutoHeight:   true,
-				Items:        items,
-				Hint:         "Type to filter · Enter applies · Esc cancels",
+		}
+		if succeeded == 0 && firstErr != nil {
+			a.showError(firstErr)
+			return
+		}
+		if len(collected) == 0 {
+			a.notify("No code actions available")
+			return
+		}
+		sort.SliceStable(collected, func(i, j int) bool {
+			return collected[i].action.IsPreferred && !collected[j].action.IsPreferred
+		})
+		items := make([]item, 0, len(collected))
+		for _, entry := range collected {
+			act := entry.action
+			client := entry.client
+			detail := act.Kind
+			if act.IsPreferred {
+				if detail != "" {
+					detail += " · preferred"
+				} else {
+					detail = "preferred"
+				}
+			}
+			if multiServer {
+				if label := lspServerDisplayLabel(entry.serverKey); label != "" {
+					if detail != "" {
+						detail += " · " + label
+					} else {
+						detail = label
+					}
+				}
+			}
+			items = append(items, item{
+				Label:  act.Title,
+				Detail: detail,
+				Action: func() { a.runCodeAction(d, client, version, act) },
 			})
+		}
+		a.setModal(&modal{
+			Title:        "Code Actions",
+			InputEnabled: true,
+			Filter:       true,
+			Compact:      true,
+			AutoHeight:   true,
+			Items:        items,
+			Hint:         "Type to filter · Enter applies · Esc cancels",
 		})
 	})
 }
@@ -870,73 +848,53 @@ func (a *App) applyCodeActionEdit(d *editor.Document, title string, ws lsp.Works
 
 func (a *App) documentSymbols() {
 	d := a.view().Doc
-	c := a.opened[d]
-	if c == nil {
-		a.notify("Language server unavailable. Run sunbook --doctor or Restart Language Servers.")
-		return
-	}
-	if !c.Supports("documentSymbolProvider") {
-		a.notify("Language server does not support textDocument/documentSymbol")
-		return
-	}
-	version := d.Buffer.Version
 	params := map[string]any{"textDocument": map[string]string{"uri": a.lspURI(d.Path)}}
-	c.Request(a.ctx, "textDocument/documentSymbol", params, func(raw json.RawMessage, err error) {
-		a.post(func() {
-			if err != nil {
-				a.showError(err)
-				return
+	a.requestPrimaryWithParams("textDocument/documentSymbol", "documentSymbolProvider", params, "Document changed; symbols ignored", func(d *editor.Document, raw json.RawMessage) {
+		symbols, err := lsp.ParseDocumentSymbols(raw)
+		if err != nil {
+			a.showError(err)
+			return
+		}
+		if len(symbols) == 0 {
+			a.notify("No symbols found in file")
+			return
+		}
+		items := make([]item, 0, len(symbols))
+		for _, sym := range symbols {
+			sym := sym
+			label := sym.Name
+			if sym.Container != "" {
+				label = sym.Container + "." + sym.Name
 			}
-			if a.view().Doc != d || d.Buffer.Version != version {
-				a.notify("Document changed; symbols ignored")
-				return
+			detail := fmt.Sprintf("%s · L%d", lsp.SymbolKindName(sym.Kind), sym.Range.Start.Line+1)
+			if sym.Detail != "" {
+				detail = sym.Detail + " · " + detail
 			}
-			symbols, err := lsp.ParseDocumentSymbols(raw)
-			if err != nil {
-				a.showError(err)
-				return
-			}
-			if len(symbols) == 0 {
-				a.notify("No symbols found in file")
-				return
-			}
-			items := make([]item, 0, len(symbols))
-			for _, sym := range symbols {
-				sym := sym
-				label := sym.Name
-				if sym.Container != "" {
-					label = sym.Container + "." + sym.Name
-				}
-				detail := fmt.Sprintf("%s · L%d", lsp.SymbolKindName(sym.Kind), sym.Range.Start.Line+1)
-				if sym.Detail != "" {
-					detail = sym.Detail + " · " + detail
-				}
-				items = append(items, item{
-					Label:  label,
-					Detail: detail,
-					Path:   d.Path,
-					Line:   sym.Range.Start.Line + 1,
-					Action: func() {
-						origin, hasOrigin := a.currentJumpLocation()
-						if a.view().Doc != d {
-							a.activate(d)
-						}
-						a.view().Set(lsp.Offset(d.Buffer, sym.Range.Start), false)
-						a.reveal()
-						a.recordJumpFrom(origin, hasOrigin)
-						a.scheduleDocHighlight()
-					},
-				})
-			}
-			a.setModal(&modal{
-				Title:        "Go to Symbol",
-				InputEnabled: true,
-				Filter:       true,
-				Placeholder:  "Symbol name…",
-				Items:        items,
-				Preview:      newPickerPreview(),
-				Hint:         "Type to filter · Enter jumps · Esc closes",
+			items = append(items, item{
+				Label:  label,
+				Detail: detail,
+				Path:   d.Path,
+				Line:   sym.Range.Start.Line + 1,
+				Action: func() {
+					origin, hasOrigin := a.currentJumpLocation()
+					if a.view().Doc != d {
+						a.activate(d)
+					}
+					a.view().Set(lsp.Offset(d.Buffer, sym.Range.Start), false)
+					a.reveal()
+					a.recordJumpFrom(origin, hasOrigin)
+					a.scheduleDocHighlight()
+				},
 			})
+		}
+		a.setModal(&modal{
+			Title:        "Go to Symbol",
+			InputEnabled: true,
+			Filter:       true,
+			Placeholder:  "Symbol name…",
+			Items:        items,
+			Content:      newPickerPreview(),
+			Hint:         "Type to filter · Enter jumps · Esc closes",
 		})
 	})
 }

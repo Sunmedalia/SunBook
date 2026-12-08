@@ -464,10 +464,7 @@ func (a *App) drawPluginStatusBarItems(y, minX, rightX int, style tcell.Style) i
 			}
 		}
 		a.put(x, y, item.width, item.label, itemStyle)
-		if a.pluginStatusBarRects == nil {
-			a.pluginStatusBarRects = make(map[string]rect)
-		}
-		a.pluginStatusBarRects[item.cand.pluginID] = rect{x, y, item.width, 1}
+		a.hitboxes.AddAnchor(pluginStatusBarAnchorKey(item.cand.pluginID), rect{x, y, item.width, 1})
 		if cmdID != "" {
 			hint := item.cand.tooltip
 			if hint == "" {
@@ -476,7 +473,7 @@ func (a *App) drawPluginStatusBarItems(y, minX, rightX int, style tcell.Style) i
 					hint += ": " + item.cand.clickTitle
 				}
 			}
-			a.buttons = append(a.buttons, button{
+			a.registerButton(button{
 				rect:    rect{x, y, item.width, 1},
 				Command: cmdID,
 				Hint:    hint,

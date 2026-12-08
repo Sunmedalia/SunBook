@@ -269,7 +269,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 					if a.focus == "editor" && a.modal == nil && !a.isActiveDocReadOnly() &&
 						a.view() != nil && a.view().Doc == c.Doc && c.Doc.Buffer.Version == c.Version &&
 						len(a.view().Selections) == 1 && a.view().Selections[0].Empty() && a.view().Head() == c.Head {
-						if client := a.opened[c.Doc]; client == nil || !client.SupportsCompletion(c.Doc.Path) {
+						if len(a.completionLSPBindings(c.Doc)) == 0 {
 							c.AllItems = a.collectLocalCompletions(c.Doc, c.Head, c.Anchor, c.MemberCtx, c.Receiver)
 							c.SourceLabel = a.localCompletionSourceLabel(c.Doc)
 							a.refilterCompletion()
@@ -294,7 +294,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 				if len(v.Selections) != 1 || !v.Selections[0].Empty() || v.Head() != p.Head {
 					return
 				}
-				if client := a.opened[p.Doc]; client != nil && client.SupportsCompletion(p.Doc.Path) {
+				if len(a.completionLSPBindings(p.Doc)) > 0 {
 					return
 				}
 				a.applyLocalCompletion(p.Doc, p.Head, p.Anchor, p.MemberCtx, p.Receiver, p.Manual)

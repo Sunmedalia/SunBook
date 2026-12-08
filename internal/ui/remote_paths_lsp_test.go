@@ -424,7 +424,7 @@ func TestRemoteLSPDefinitionAndWorkspaceEditUseRemoteOSURIs(t *testing.T) {
 	defer client.Close()
 
 	a.clients["go"] = client
-	a.opened[doc] = client
+	a.bindDocLSP(doc, resolvedLanguage{ServerKey: "go", LanguageID: "go"}, client)
 	a.view().Set(strings.Index(doc.Buffer.String(), "helper"), false)
 
 	// 1. Definition jump from a Linux language server must decode file:///srv/project/target.go

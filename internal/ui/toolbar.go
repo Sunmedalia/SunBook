@@ -66,9 +66,9 @@ func (a *App) buttonEnabled(id string) bool {
 	case "edit.redo":
 		return a.view().Doc.Buffer.CanRedo()
 	case "search.stop":
-		return a.searchRunning || !a.searchDue.IsZero()
+		return a.search.running || !a.search.due.IsZero()
 	case "search.run", "search.clear":
-		return a.searchQuery != ""
+		return a.search.query != ""
 	case "git.stage", "git.unstage", "git.selectedDiff", "git.open":
 		entry, ok := a.selectedGitEntry()
 		if !ok || a.gitBusy {
@@ -114,9 +114,13 @@ func (a *App) drawButton(x, y int, label, id, hint string, active bool) int {
 
 func (a *App) drawPaneButton(paneID, x, y int, label, id, hint string, active bool) int {
 	n := len(a.buttons)
+	hbBefore := len(a.hitboxes.boxes)
 	w := a.drawButton(x, y, label, id, hint, active)
 	if len(a.buttons) > n {
 		a.buttons[len(a.buttons)-1].PaneID = paneID
+	}
+	if len(a.hitboxes.boxes) > hbBefore {
+		a.hitboxes.SetButtonPaneID(len(a.hitboxes.boxes)-1, paneID)
 	}
 	return w
 }
@@ -205,7 +209,7 @@ func (a *App) drawButtonParts(x, y int, label, icon, rest string, hasIcon bool, 
 		}
 	}
 	if interactive {
-		a.buttons = append(a.buttons, button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
+		a.registerButton(button{rect: rect{x, y, width, 1}, Command: id, Hint: hint, Disabled: !enabled})
 	}
 	return width
 }
@@ -343,7 +347,7 @@ func (a *App) drawToolbar() {
 		actions = append(actions, struct {
 			label, id, hint        string
 			active, iconOnly, core bool
-		}{pluginLabel, "plugins.run", pluginHint, a.modal != nil && a.modal.Title == "Plugin Commands" || a.pluginPreview() != nil, false, false})
+		}{pluginLabel, "plugins.run", pluginHint, modalKindOf(a.modal) == modalKindPluginCommands || a.pluginPreview() != nil, false, false})
 	}
 	helpLabel := a.actionLabel("app.help", "Help", a.cfg.CompactUI || w < 40)
 	moreLabel := a.actionLabel("app.commands", "More", true)

@@ -1032,8 +1032,8 @@ func (a *App) openEditorFind(replaceMode bool) {
 			Buffer:        b,
 			Version:       -1,
 			PaneID:        paneID,
-			Query:         a.findQuery,
-			QueryCursor:   len(a.findQuery),
+			Query:         a.search.findQuery,
+			QueryCursor:   len(a.search.findQuery),
 			Replace:       a.findReplace,
 			ReplaceCursor: len(a.findReplace),
 			CaseSensitive: a.findCase,
@@ -1059,7 +1059,7 @@ func (a *App) openEditorFind(replaceMode bool) {
 		f.Query = prefillQuery
 		f.QueryCursor = len(prefillQuery)
 		f.QueryOffset = 0
-		a.findQuery = prefillQuery
+		a.search.findQuery = prefillQuery
 	}
 
 	if replaceMode {
@@ -1206,7 +1206,7 @@ func (a *App) refreshEditorFind(jump, inclusive bool) {
 	f.Buffer = b
 	f.PreviewValid = false
 	f.QuerySeq++
-	a.findQuery = f.Query
+	a.search.findQuery = f.Query
 	a.findReplace = f.Replace
 	a.findCase = f.CaseSensitive
 	a.findWord = f.WholeWord
@@ -1535,12 +1535,12 @@ func (a *App) repeatFind(previous bool) {
 		}
 		return
 	}
-	if a.findQuery == "" {
+	if a.search.findQuery == "" {
 		a.find(false)
 		return
 	}
 	a.focus = "editor"
-	if a.selectFileMatch(a.findQuery, previous, false) < 0 {
+	if a.selectFileMatch(a.search.findQuery, previous, false) < 0 {
 		a.notify("No match")
 	}
 }

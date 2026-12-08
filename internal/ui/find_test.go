@@ -319,7 +319,7 @@ func TestEditorFindHardeningEdgeCases(t *testing.T) {
 
 	// 2. Zero-width regex with empty replacement advances strictly past current line.
 	a.closeEditorFind()
-	a.findQuery = ""
+	a.search.findQuery = ""
 	a.findReplace = ""
 	insertSource(a, "line0\nline1\nline2")
 	a.view().Set(0, false)
@@ -340,7 +340,7 @@ func TestEditorFindHardeningEdgeCases(t *testing.T) {
 	many := strings.Repeat("x ", 10050)
 	insertSource(a, many)
 	a.closeEditorFind()
-	a.findQuery = ""
+	a.search.findQuery = ""
 	a.findReplace = ""
 	a.find(true)
 	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex off
@@ -420,7 +420,7 @@ func TestEditorFindReviewRegressions(t *testing.T) {
 
 	// Review #2: Single replace and preview must use original full-document match capture groups.
 	a.closeEditorFind()
-	a.findQuery = ""
+	a.search.findQuery = ""
 	a.findReplace = ""
 	insertSource(a, "foo\nfoo")
 	a.view().Set(0, false)
@@ -447,7 +447,7 @@ func TestEditorFindReviewRegressions(t *testing.T) {
 
 	// Review #3: Navigation (floating bar AND closed-bar F3) must cover matches beyond 10,000 highlight cap.
 	a.closeEditorFind()
-	a.findQuery = ""
+	a.search.findQuery = ""
 	a.findReplace = ""
 	a.findRegex = false
 	const totalLines = 10001
@@ -490,7 +490,7 @@ func TestEditorFindReviewRegressions(t *testing.T) {
 
 	// Review #4: Async search completion must not hijack cursor/scroll if user clicked into editor first.
 	a.closeEditorFind()
-	a.findQuery = ""
+	a.search.findQuery = ""
 	big := strings.Repeat("ordinary filler line\n", 15000) + "FAR_ASYNC_TARGET\n"
 	insertSource(a, big)
 	a.view().Set(0, false)

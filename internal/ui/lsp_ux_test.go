@@ -91,7 +91,7 @@ func attachMockUXLSP(t *testing.T, a *App, serverKey string, onMethod func(strin
 	})
 	d := a.view().Doc
 	client.OpenBuffer(d.Path, serverKey, d.Buffer)
-	a.opened[d] = client
+	a.bindDocLSP(d, resolvedLanguage{ServerKey: serverKey, LanguageID: serverKey}, client)
 	return client, srvConn
 }
 
@@ -300,7 +300,7 @@ func TestLSPUXMultiLocationPickerNoFallbackAndStaleProgressReap(t *testing.T) {
 	})
 	a.implementation()
 	waitUIUntil(t, a, 2*time.Second, func() bool {
-		return a.modal != nil && a.modal.Title == "Implementations" && len(a.modal.Items) == 2 && a.modal.Preview != nil
+		return a.modal != nil && a.modal.Title == "Implementations" && len(a.modal.Items) == 2 && a.modal.Content != nil
 	})
 	a.modal = nil
 

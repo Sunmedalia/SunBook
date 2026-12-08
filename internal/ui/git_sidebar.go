@@ -159,7 +159,7 @@ func (a *App) drawGitSidebar() {
 		if a.hoverCommand == "git.branches" {
 			branchStyle = branchStyle.Background(a.colors.hover)
 		}
-		a.buttons = append(a.buttons, button{rect: rect{r.X, r.Y + 1, r.W, 1}, Command: "git.branches", Hint: "Manage branches: switch, create, rename, merge and delete (b)", Disabled: a.gitBusy})
+		a.registerButton(button{rect: rect{r.X, r.Y + 1, r.W, 1}, Command: "git.branches", Hint: "Manage branches: switch, create, rename, merge and delete (b)", Disabled: a.gitBusy})
 	}
 	branchIcon := a.actionIcon("git.branches", "Branches")
 	branchIconSpan := text.Width(branchIcon+iconGap(branchIcon), 4)
@@ -294,7 +294,7 @@ func (a *App) drawGitSidebar() {
 			}
 			countX := a.sidebarCount(r.X+r.W-5, y, count, style)
 			a.put(r.X+1, y, max(0, countX-r.X-2), fitLabel(arrow+" "+row.Group, max(0, countX-r.X-2)), style)
-			a.buttons = append(a.buttons, button{rect: rect{r.X, y, r.W - 4, 1}, Command: "git.toggle" + row.Group, Hint: "Expand / collapse " + row.Group + " · Enter or ←/→"})
+			a.registerButton(button{rect: rect{r.X, y, r.W - 4, 1}, Command: "git.toggle" + row.Group, Hint: "Expand / collapse " + row.Group + " · Enter or ←/→"})
 			id, hint, label := "git.stage"+row.Group, "Stage entire group, including filtered files", "+"
 			if row.Group == "STAGED" {
 				id, hint, label = "git.unstageAll", "Unstage all files", "−"
@@ -336,7 +336,7 @@ func (a *App) drawGitSidebar() {
 		if dir := filepath.Dir(f.Path); dir != "." && nameW+3 < nameWidth {
 			a.put(nameX+nameW+1, y, nameWidth-nameW-1, tailLabel(dir, nameWidth-nameW-1), style.Foreground(a.colors.muted))
 		}
-		a.sideHits = append(a.sideHits, sideHit{rect{r.X, y, r.W, 1}, row.Index})
+		a.registerSidebarRow(sideHit{rect{r.X, y, r.W, 1}, row.Index})
 	}
 	a.sidebarScroll(a.gitChangesRect, a.gitTop, len(rows))
 }

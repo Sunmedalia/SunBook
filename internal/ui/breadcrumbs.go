@@ -207,7 +207,7 @@ func (a *App) drawPaneBreadcrumbsView(r rect, v *editor.View, active, split bool
 			}
 			a.put(bx, r.Y, badgeW, badge, badgeStyle)
 			if !split || active {
-				a.buttons = append(a.buttons, button{rect: rect{bx, r.Y, badgeW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
+				a.registerButton(button{rect: rect{bx, r.Y, badgeW, 1}, Command: "file.editPreview", Hint: "Read-only preview · click here, the file, or the tab again to edit"})
 			}
 			limit = bx - 2
 			avail = limit - x
@@ -274,7 +274,7 @@ func (a *App) breadcrumbMouse(x, y int, fresh bool) bool {
 			return true
 		}
 		a.setActivePane(p)
-		a.completion = nil
+		a.dismissCompletion()
 		if len(a.visiblePanes()) > 1 {
 			a.tabDrag = &tabDragState{
 				Kind:         dragPane,

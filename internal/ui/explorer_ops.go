@@ -59,12 +59,9 @@ func (a *App) remapOpenPaths(oldPath, newPath string, isDir bool) {
 			continue
 		}
 		prev := d.Path
-		if c := a.opened[d]; c != nil {
-			c.CloseDocument(prev)
-			delete(a.opened, d)
-		}
-		delete(a.diagnostics, a.lspURI(prev))
-		delete(a.diagnosticCache, d)
+		a.closeDocLSPBindings(d, prev)
+		a.clearDocDiagnostics(d, a.lspURI(prev))
+		a.clearInlayHints(d)
 		delete(a.fileStates, d)
 		delete(a.highlightPending, d)
 		a.onGitDocumentClosed(d)
@@ -146,7 +143,7 @@ func (a *App) renameExplorerSelected() {
 		}
 		dst := a.resolveTargetPath(a.pathDir(src), raw)
 		if dst == src {
-			a.modal = nil
+			a.closeModal(true)
 			return
 		}
 		if !a.withinRoot(dst) || dst == a.root {
@@ -195,7 +192,7 @@ func (a *App) renameExplorerSelected() {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		a.remapOpenPaths(src, dst, isDir)
 		a.expandAncestors(a.pathDir(dst))
 		a.treePath = dst
@@ -206,7 +203,7 @@ func (a *App) renameExplorerSelected() {
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		a.notify("Renamed to " + a.directoryLabel(dst))
@@ -335,7 +332,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 				dst = resolved
 			}
 		}
-		a.modal = nil
+		a.closeModal(true)
 		if !copyMode {
 			a.remapOpenPaths(src, dst, isDir)
 		}
@@ -348,7 +345,7 @@ func (a *App) openExplorerMoveModal(copyMode bool) {
 		}
 		a.scanTree()
 		a.refreshGit()
-		if a.searchQuery != "" {
+		if a.search.query != "" {
 			a.startWorkspaceSearch()
 		}
 		if copyMode {
@@ -449,7 +446,7 @@ func (a *App) confirmDeleteFolder(path string, info workspace.FileInfo) {
 				a.treePath = ""
 				a.scanTree()
 				a.refreshGit()
-				if a.searchQuery != "" {
+				if a.search.query != "" {
 					a.startWorkspaceSearch()
 				}
 				if a.sidebar && a.sidebarView == "Explorer" {

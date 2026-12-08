@@ -96,7 +96,7 @@ func (a *App) activateDocInPane(p *pane, d *editor.Document) {
 	a.activeEditorID = p.ID
 	a.activePaneID = p.ID
 	a.focus = "editor"
-	a.completion = nil
+	a.dismissCompletion()
 	if a.panelMaximized {
 		a.panelMaximized = false
 		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {

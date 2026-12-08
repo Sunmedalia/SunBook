@@ -30,12 +30,12 @@ func TestSearchOptionsUseLiteralCaseWordsAndGlobs(t *testing.T) {
 		{"multiple includes", "cat", searchOptions{Word: true, Include: "*.md,**/skip.txt"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a.searchOptions = tc.opts
+			a.search.options = tc.opts
 			a.setSearchQuery(tc.query)
 			a.startWorkspaceSearch()
-			waitUpdates(t, a, func() bool { return !a.searchRunning })
-			if a.searchError != "" || len(a.searchResults) != tc.count {
-				t.Fatal("search", a.searchError, len(a.searchResults), a.searchResults)
+			waitUpdates(t, a, func() bool { return !a.search.running })
+			if a.search.errMsg != "" || len(a.search.results) != tc.count {
+				t.Fatal("search", a.search.errMsg, len(a.search.results), a.search.results)
 			}
 		})
 	}
@@ -51,9 +51,9 @@ func TestSearchHighlightsLateMatchCollapsesGroupAndSelectsRange(t *testing.T) {
 	a.workspaceSearch()
 	a.setSearchQuery("needle")
 	a.startWorkspaceSearch()
-	waitUpdates(t, a, func() bool { return !a.searchRunning })
+	waitUpdates(t, a, func() bool { return !a.search.running })
 	a.draw()
-	if len(a.searchResults) != 1 || a.searchResults[0].End != len(prefix)+len("needle") {
+	if len(a.search.results) != 1 || a.search.results[0].End != len(prefix)+len("needle") {
 		t.Fatal("match end missing")
 	}
 	h := a.sideHits[0]
@@ -67,15 +67,15 @@ func TestSearchHighlightsLateMatchCollapsesGroupAndSelectsRange(t *testing.T) {
 	if !found {
 		t.Fatal("late match not visible or highlighted")
 	}
-	group := a.searchGroupHits[0]
+	group := a.search.groupHits[0]
 	click(a, group.X+1, group.Y)
 	a.draw()
-	if len(a.sideHits) != 0 || !a.searchCollapsed[path] {
+	if len(a.sideHits) != 0 || !a.search.collapsed[path] {
 		t.Fatal("group did not collapse")
 	}
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.draw()
-	if len(a.sideHits) != 1 || a.searchCollapsed[path] {
+	if len(a.sideHits) != 1 || a.search.collapsed[path] {
 		t.Fatal("keyboard navigation did not reveal result")
 	}
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
@@ -90,24 +90,24 @@ func TestSearchPathFieldsMousePasteAndOptions(t *testing.T) {
 	a.setSearchQuery("needle")
 	clickCommand(t, a, "search.paths")
 	a.draw()
-	click(a, a.searchIncludeRect.X+1, a.searchIncludeRect.Y)
+	click(a, a.search.includeRect.X+1, a.search.includeRect.Y)
 	a.paste("*.go")
 	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
 	a.paste("vendor/**")
-	if a.searchOptions.Include != "*.go" || a.searchOptions.Exclude != "vendor/**" || a.searchDue.IsZero() {
-		t.Fatal("path fields", a.searchOptions)
+	if a.search.options.Include != "*.go" || a.search.options.Exclude != "vendor/**" || a.search.due.IsZero() {
+		t.Fatal("path fields", a.search.options)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyCtrlU, "", 0))
-	if a.searchOptions.Exclude != "" || a.searchExcludeCursor != 0 {
+	if a.search.options.Exclude != "" || a.search.excludeCursor != 0 {
 		t.Fatal("exclude clear")
 	}
-	if a.searchOptions.Regex {
+	if a.search.options.Regex {
 		t.Fatal("regex should default to false")
 	}
 	clickCommand(t, a, "search.case")
 	clickCommand(t, a, "search.word")
 	clickCommand(t, a, "search.regex")
-	if !a.searchOptions.Case || !a.searchOptions.Word || !a.searchOptions.Regex {
+	if !a.search.options.Case || !a.search.options.Word || !a.search.options.Regex {
 		t.Fatal("toggle actions not wired")
 	}
 	clickCommand(t, a, "search.paths")
@@ -124,15 +124,15 @@ func TestSearchLimitAndStaleStreamingResults(t *testing.T) {
 	writeOpenFixture(t, filepath.Join(a.root, "many.txt"), strings.Repeat("needle\n", 2100))
 	a.setSearchQuery("needle")
 	a.startWorkspaceSearch()
-	waitUpdates(t, a, func() bool { return !a.searchRunning })
-	if len(a.searchResults) != 2000 || !a.searchTruncated || a.searchError != "" {
-		t.Fatal("limit not reported", len(a.searchResults), a.searchTruncated, a.searchError)
+	waitUpdates(t, a, func() bool { return !a.search.running })
+	if len(a.search.results) != 2000 || !a.search.truncated || a.search.errMsg != "" {
+		t.Fatal("limit not reported", len(a.search.results), a.search.truncated, a.search.errMsg)
 	}
-	seq := a.searchSeq
+	seq := a.search.seq
 	a.clearWorkspaceSearch()
 	a.publishSearch(seq, a.root, []searchHit{{Path: "stale"}}, "", false, false)
 	waitUpdates(t, a, func() bool { return len(a.updates) == 0 })
-	if a.searchRunning || len(a.searchResults) != 0 {
+	if a.search.running || len(a.search.results) != 0 {
 		t.Fatal("stale streaming update revived search")
 	}
 }
@@ -146,7 +146,7 @@ func TestSearchSelectionIncludesWholeCombiningGrapheme(t *testing.T) {
 	for _, query := range []string{"e", "́"} {
 		a.setSearchQuery(query)
 		a.startWorkspaceSearch()
-		waitUpdates(t, a, func() bool { return !a.searchRunning })
+		waitUpdates(t, a, func() bool { return !a.search.running })
 		a.openSearchResult()
 		lo, hi := a.view().Selections[0].Range()
 		if a.view().Doc.Buffer.String()[lo:hi] != "é" {
