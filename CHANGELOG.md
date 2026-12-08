@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.9
+
+- **LSP 与代码补全精准度、符号覆盖率全面优化（`internal/lsp` / `internal/syntax` / `internal/ui`）**：
+  - **完整 LSP 3.17 补全管线与异步延迟导入**：补全 `initialize` 能力声明（`dynamicRegistration`、`contextSupport`、`itemDefaults`、`labelDetailsSupport`、`deprecatedSupport`、`resolveSupport`、`workDoneProgress` 等），支持 `itemDefaults.editRange`/`data` 继承、动态注册/注销（含 `documentSelector` 与否定字符类 `[!...]`）、`$/progress` 索引状态显示以及遵循 LSP 3.17 Position 规范的 `lsp.Edits()`；接受补全时同步提交主编辑并异步执行 `completionItem/resolve` 补写 `additionalTextEdits`，按已同步 `didChange` 的服务端文档版本解析并仅重放快照之后的新增编辑，支持无后续按键时的单步 Undo/Redo 合并、非活动分屏光标单次映射以及导入抵达后自动重发受影响的成员补全请求。
+  - **高覆盖 AST 符号提取与纯净本地补全**：Tree-sitter 符号提取升级为声明优先的两阶段遍历（上限提升至 60,000 节点 / 2,500 符号），补齐 Go/Python/JS/TS/TSX/Rust/C 结构体字段、方法、嵌入成员与接收者 `Owner` 元数据，保留完整 Unicode 标识符并区分包级变量与函数局部变量；新增跨语言家族隔离、携带跨窗口词法状态的去注释/去字符串代码扫描器及有界异步同目录 AST 缓存（兼容本地与 Remote-SSH），LSP 活跃时严格隔离本地扫描结果，匹配排序采用分层比较器完整保留 LSP `SortText` 与 `Preselect` 并用删除线标识废弃项。
+- **6 层分层工具与语言服务器解析及隔离式托管安装器（`internal/toolpath` / `internal/toolmgr` / `internal/ui` / Remote-SSH）**：
+  - **统一 6 层可执行文件解析**：按显式覆盖（`servers.<lang>.command` / `tools.<name>` / 每 SSH 主机覆盖）→ 受信任项目本地环境（`.venv`/`venv`/`node_modules/.bin`）→ `extraPaths` → 进程/守护进程附着客户端 `$PATH` → SunBook 托管目录 → 懒加载登录 Shell 与常见工具链探测（`uv`/`pyenv`/`conda`/`mise`/`asdf`/`nvm`/`fnm`/`pnpm`/`bun`/`go`/`cargo`/Homebrew/可选 Mason）解析全部工具与 LSP，并合成子进程 `PATH`；新增内置服务器回退链（如 Python 默认 `pyright-langserver` → `basedpyright-langserver` → `pylsp`）、`disabled` 开关与每 SSH 主机独立配置。
+  - **可配置隔离式托管安装器与 TUI 管理面板**：支持无 Shell 策略（`uv-venv`、`python-venv`、`npm-prefix`、`go-install`、`github-release` 含 `gh-proxy`/SHA-256 校验与事务化符号链接回滚），可通过 `toolRecipes` / `toolCatalogDisableBuiltin` 自定义安装目录；新增 `F1 → Tools: Manage Language Servers & Tools…`、Extra PATH 编辑器、安装目录与探测选项、缺失 LSP 可操作提示、热重载自动重试、升级版 `sunbook --doctor` 报告及完整的 Remote-SSH 工具解析/安装/取消 RPC。
+
 ## 0.5.8
 
 - **无边框原生复制画布（Native Copy Sheet，`Alt+C` / `n` / 状态栏 `SHEET`）**：为禁用或屏蔽 OSC 52 的浏览器 SSH 终端（如阿里云 Workbench `xterm.js`）提供与有界内容复制模式（`Alt+M`）无缝衔接的原生复制通道。打开后自动隐藏边栏、行号、分屏线与滚动条并临时关闭鼠标上报（不改写用户保存的 `mouseCapture` 配置），以 `DECSTBM` + `DECAWM` 宿主终端原生软换行与相对 `\r\n` 输出纯净内容，保证浏览器原生拖选跨行长命令、URL、中文及多码点 Emoji 时不插多余换行、不产生空行或覆盖续行，且后台终端刷新与定时器零字节输出不打断浏览器选区；支持 `↑/↓/PgUp/PgDn/Home/End` 统一边界分页、`w` 折行切换与水平平移、`Esc/Enter/q/Alt+C/Alt+M` 关闭并退出 Copy Mode、`Backspace/b` 返回 Copy Mode 继续选区，并在打开期间隔离 `Ctrl+C`、按键与粘贴输入，同时保留 Terminal Find 浮层的 `Alt+C` 大小写切换优先级。
