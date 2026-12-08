@@ -398,6 +398,113 @@ func (a *App) copySheetBodyHeight(h int) int {
 	return max(1, h-1)
 }
 
+func (s *copySheetState) visiblePageEnd(start, w, bodyH int) int {
+	n := len(s.VisualLines)
+	if n == 0 || start >= n {
+		return n
+	}
+	if start < 0 {
+		start = 0
+	}
+	if bodyH < 1 {
+		bodyH = 1
+	}
+	if !s.Wrap || bodyH < 2 {
+		return min(n, start+bodyH)
+	}
+	usedMaxRows := 0
+	emittedLine := false
+	idx := start
+	for idx < n {
+		lineEnd := idx + 1
+		for lineEnd < n && s.VisualLines[lineEnd].Wrapped {
+			lineEnd++
+		}
+		counter := copySheetHostRowCounter{w: w, rows: 1}
+		chunkEnd := idx
+		for i := idx; i < lineEnd; i++ {
+			next := counter
+			next.advance(s.VisualLines[i].Text)
+			if emittedLine && usedMaxRows+next.rows > bodyH {
+				break
+			}
+			if !emittedLine && i > idx && next.rows > bodyH {
+				break
+			}
+			counter = next
+			chunkEnd = i + 1
+		}
+		if chunkEnd == idx {
+			break
+		}
+		emittedLine = true
+		usedMaxRows += counter.rows
+		idx = chunkEnd
+		if chunkEnd < lineEnd || usedMaxRows >= bodyH {
+			break
+		}
+	}
+	return idx
+}
+
+func (s *copySheetState) maxTop(w, bodyH int) int {
+	n := len(s.VisualLines)
+	if n == 0 {
+		return 0
+	}
+	if bodyH < 1 {
+		bodyH = 1
+	}
+	if !s.Wrap || bodyH < 2 {
+		return max(0, n-bodyH)
+	}
+	// Each rendered visual chunk consumes at least 1 worst-case host row, so
+	// visiblePageEnd(t) <= t+bodyH; the smallest start whose page reaches n
+	// always lies in [max(0, n-bodyH), n-1].
+	lo := max(0, n-bodyH)
+	for t := lo; t < n; t++ {
+		if s.visiblePageEnd(t, w, bodyH) >= n {
+			return t
+		}
+	}
+	return n - 1
+}
+
+func (s *copySheetState) nextPageTop(w, bodyH int) int {
+	maxTop := s.maxTop(w, bodyH)
+	if s.Top >= maxTop {
+		return maxTop
+	}
+	pageEnd := s.visiblePageEnd(s.Top, w, bodyH)
+	next := pageEnd - 1
+	if next <= s.Top {
+		next = s.Top + 1
+	}
+	return min(maxTop, next)
+}
+
+func (s *copySheetState) prevPageTop(w, bodyH int) int {
+	if s.Top <= 0 {
+		return 0
+	}
+	if bodyH < 1 {
+		bodyH = 1
+	}
+	if !s.Wrap || bodyH < 2 {
+		return max(0, s.Top-max(1, bodyH-1))
+	}
+	// Find the earliest start whose rendered page overlaps the current Top row
+	// (matching nextPageTop's 1-chunk overlap), always moving up at least 1.
+	target := min(len(s.VisualLines), s.Top+1)
+	lo := max(0, s.Top-bodyH)
+	for t := lo; t < s.Top; t++ {
+		if s.visiblePageEnd(t, w, bodyH) >= target {
+			return t
+		}
+	}
+	return s.Top - 1
+}
+
 func (a *App) handleCopySheetKey(e *tcell.EventKey, name string) bool {
 	s := a.copySheet
 	if s == nil {
@@ -411,7 +518,7 @@ func (a *App) handleCopySheetKey(e *tcell.EventKey, name string) bool {
 		s.rebuildVisualLines(w)
 	}
 	bodyH := a.copySheetBodyHeight(h)
-	maxTop := max(0, len(s.VisualLines)-bodyH)
+	maxTop := s.maxTop(w, bodyH)
 	maxLeft := max(0, s.MaxLineW-w)
 
 	if name == "escape" || name == "enter" || name == "q" ||
@@ -447,15 +554,13 @@ func (a *App) handleCopySheetKey(e *tcell.EventKey, name string) bool {
 			markChanged()
 		}
 	case name == "pageup" || name == "ctrl+u":
-		step := max(1, bodyH-1)
-		next := max(0, s.Top-step)
+		next := s.prevPageTop(w, bodyH)
 		if next != s.Top {
 			s.Top = next
 			markChanged()
 		}
 	case name == "pagedown" || name == "space" || name == "ctrl+d":
-		step := max(1, bodyH-1)
-		next := min(maxTop, s.Top+step)
+		next := s.nextPageTop(w, bodyH)
 		if next != s.Top {
 			s.Top = next
 			markChanged()
@@ -606,13 +711,13 @@ func (c *copySheetHostRowCounter) advance(s string) {
 // xterm.js isWrapped=true on continuation rows and prevents blank gaps or
 // overwritten continuation text when the host terminal's Unicode width table
 // disagrees with Go's uniseg (such as xterm.js default Unicode 6).
-func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h int, footerBadge, footerText string, footerStyle, badgeStyle tcell.Style) error {
+func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h, pageEnd int, footerBadge, footerText string, footerStyle, badgeStyle tcell.Style) error {
 	s := a.copySheet
 	if s == nil || tty == nil || w <= 0 || h <= 0 {
 		return nil
 	}
 	bodyH := a.copySheetBodyHeight(h)
-	visCount := min(bodyH, max(0, len(s.VisualLines)-s.Top))
+	pageEnd = max(s.Top, min(pageEnd, len(s.VisualLines)))
 
 	var b strings.Builder
 	b.Grow(w*h + 256)
@@ -625,49 +730,28 @@ func (a *App) writeCopySheetFrameToTTY(tty io.Writer, w, h int, footerBadge, foo
 		fmt.Fprintf(&b, "\x1b[1;%dr", bodyH) // DECSTBM: protect footer row h
 		b.WriteString("\x1b[1;1H")
 		b.WriteString("\x1b[?7h") // enable DECAWM for true host-terminal soft wrap
-		usedMaxRows := 0
 		emittedLine := false
-		for row := 0; row < visCount; {
-			end := row + 1
-			for end < visCount && s.VisualLines[s.Top+end].Wrapped {
-				end++
-			}
-			counter := copySheetHostRowCounter{w: w, rows: 1}
-			chunkEnd := row
-			for i := row; i < end; i++ {
-				next := counter
-				next.advance(s.VisualLines[s.Top+i].Text)
-				if emittedLine && usedMaxRows+next.rows > bodyH {
-					break
-				}
-				if !emittedLine && i > row && next.rows > bodyH {
-					break
-				}
-				counter = next
-				chunkEnd = i + 1
-			}
-			if chunkEnd == row {
-				break
+		for idx := s.Top; idx < pageEnd; {
+			lineEnd := idx + 1
+			for lineEnd < pageEnd && s.VisualLines[lineEnd].Wrapped {
+				lineEnd++
 			}
 			if emittedLine {
 				b.WriteString("\r\n")
 			}
-			for i := row; i < chunkEnd; i++ {
-				b.WriteString(s.VisualLines[s.Top+i].Text)
+			for i := idx; i < lineEnd; i++ {
+				b.WriteString(s.VisualLines[i].Text)
 			}
 			emittedLine = true
-			usedMaxRows += counter.rows
-			if chunkEnd < end || usedMaxRows >= bodyH {
-				break
-			}
-			row = end
+			idx = lineEnd
 		}
 		b.WriteString("\x1b[?7l") // restore DECAWM disabled for tcell
 		b.WriteString("\x1b[r")   // restore full-screen scroll margins
 	} else {
 		b.WriteString("\x1b[?7l")
-		for row := 0; row < visCount; row++ {
-			line := sliceCopySheetColumns(s.VisualLines[s.Top+row].Text, s.Left, w)
+		for idx := s.Top; idx < pageEnd; idx++ {
+			row := idx - s.Top
+			line := sliceCopySheetColumns(s.VisualLines[idx].Text, s.Left, w)
 			if line == "" {
 				continue
 			}
@@ -723,13 +807,14 @@ func (a *App) drawCopySheet(w, h int) {
 		s.rebuildVisualLines(w)
 	}
 	bodyH := a.copySheetBodyHeight(h)
-	maxTop := max(0, len(s.VisualLines)-bodyH)
+	maxTop := s.maxTop(w, bodyH)
 	if s.Top > maxTop {
 		s.Top = maxTop
 	}
 	if s.Top < 0 {
 		s.Top = 0
 	}
+	pageEnd := s.visiblePageEnd(s.Top, w, bodyH)
 	maxLeft := max(0, s.MaxLineW-w)
 	if s.Left > maxLeft {
 		s.Left = maxLeft
@@ -746,9 +831,9 @@ func (a *App) drawCopySheet(w, h int) {
 
 	// Populate tcell's cell buffer so headless/detached screens and cell
 	// inspections remain accurate alongside direct TTY soft-wrap rendering.
-	for row := 0; row < bodyH; row++ {
-		idx := s.Top + row
-		if idx >= len(s.VisualLines) {
+	for idx := s.Top; idx < pageEnd; idx++ {
+		row := idx - s.Top
+		if row >= bodyH {
 			break
 		}
 		line := s.VisualLines[idx].Text
@@ -782,9 +867,8 @@ func (a *App) drawCopySheet(w, h int) {
 			wrapLabel = "Wrap:Off"
 		}
 		meta := fmt.Sprintf("%s · %dL", sanitizeCopySheetControl(s.Source), len(s.RawLines))
-		if len(s.VisualLines) > bodyH {
-			endRow := min(len(s.VisualLines), s.Top+bodyH)
-			meta += fmt.Sprintf(" (%d-%d/%d)", s.Top+1, endRow, len(s.VisualLines))
+		if s.Top > 0 || pageEnd < len(s.VisualLines) {
+			meta += fmt.Sprintf(" (%d-%d/%d)", s.Top+1, pageEnd, len(s.VisualLines))
 		}
 		if s.Wrap && s.WrappedRows > 0 {
 			meta += fmt.Sprintf(" · %s (%d wrapped)", wrapLabel, s.WrappedRows)
@@ -808,7 +892,7 @@ func (a *App) drawCopySheet(w, h int) {
 	}
 
 	if tty, ok := a.screen.Tty(); ok {
-		if err := a.writeCopySheetFrameToTTY(tty, w, h, badge, textLine, footerStyle, badgeStyle); err == nil {
+		if err := a.writeCopySheetFrameToTTY(tty, w, h, pageEnd, badge, textLine, footerStyle, badgeStyle); err == nil {
 			a.copySheetNeedSync = true
 		} else {
 			a.screen.Show()

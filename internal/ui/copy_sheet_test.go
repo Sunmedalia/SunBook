@@ -1253,3 +1253,144 @@ func TestCopySheetRelativeFlowHandlesXtermUnicodeWidthMismatch(t *testing.T) {
 		}
 	}
 }
+
+func TestCopySheetPaginationAndEndReachTailUnderHostRowBudget(t *testing.T) {
+	a, raw := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
+	w, h := a.screen.Size() // 110x32
+	bodyH := a.copySheetBodyHeight(h)
+
+	// Exact reproduction: 20 lines of 58 family ZWJ emojis + FINAL_MARKER.
+	lines := make([]string, 0, 21)
+	for i := range 20 {
+		lines = append(lines, "LINE"+strconv.Itoa(i)+"_"+strings.Repeat("👨‍👩‍👧‍👦", 58))
+	}
+	lines = append(lines, "FINAL_MARKER")
+	content := strings.Join(lines, "\n") + "\n"
+
+	raw.resetOutput()
+	if !a.openCopySheet(content, "Terminal", true) {
+		t.Fatal("openCopySheet failed")
+	}
+	a.draw()
+
+	// 1. Pressing End must jump to a page whose rendered output actually contains FINAL_MARKER
+	// under every Unicode width mode, and whose footer matches the exact sent range.
+	raw.resetOutput()
+	a.key(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModNone))
+	a.draw()
+	endWire := raw.output()
+	total := len(a.copySheet.VisualLines)
+	wantEndRange := "(" + strconv.Itoa(a.copySheet.Top+1) + "-" + strconv.Itoa(total) + "/" + strconv.Itoa(total) + ")"
+	for _, mode := range []xtermWidthMode{xtermWidthUnicode6, xtermWidthUnicode11Unjoined, xtermWidthUnicode15} {
+		em := newXtermSelectionEmulatorWithMode(w, h, mode)
+		em.feed(endWire)
+		lastRow := em.lastNonEmptyBodyRow()
+		body := em.selectRows(0, lastRow)
+		if !strings.Contains(body, "FINAL_MARKER") {
+			t.Fatalf("mode %d End page missing FINAL_MARKER; Top=%d total=%d body=%q", mode, a.copySheet.Top, total, body)
+		}
+		footer := em.selectRows(h-1, h-1)
+		if !strings.Contains(footer, "NATIVE COPY") || !strings.Contains(footer, wantEndRange) {
+			t.Fatalf("mode %d End footer = %q, want NATIVE COPY and %q", mode, footer, wantEndRange)
+		}
+	}
+
+	// 2. Starting from Home, repeated PgDn must visit every line LINE0_..LINE19_ and FINAL_MARKER,
+	// with footer range matching the exact sent page on every step; repeated PgUp returns to Top=0.
+	a.key(tcell.NewEventKey(tcell.KeyHome, "", tcell.ModNone))
+	raw.resetOutput()
+	a.draw()
+	if a.copySheet.Top != 0 {
+		t.Fatalf("Home did not return to Top=0, got %d", a.copySheet.Top)
+	}
+
+	seen := make(map[string]bool, len(lines))
+	recordPage := func(wire string) {
+		em := newXtermSelectionEmulatorWithMode(w, h, xtermWidthUnicode6)
+		em.feed(wire)
+		pageEnd := a.copySheet.visiblePageEnd(a.copySheet.Top, w, bodyH)
+		wantRange := "(" + strconv.Itoa(a.copySheet.Top+1) + "-" + strconv.Itoa(pageEnd) + "/" + strconv.Itoa(total) + ")"
+		footer := em.selectRows(h-1, h-1)
+		if !strings.Contains(footer, wantRange) {
+			t.Fatalf("page Top=%d footer %q missing exact range %q", a.copySheet.Top, footer, wantRange)
+		}
+		body := em.selectRows(0, em.lastNonEmptyBodyRow())
+		for _, wantLine := range lines {
+			if strings.Contains(body, wantLine) {
+				seen[wantLine] = true
+			}
+		}
+	}
+	recordPage(raw.output())
+
+	pages := 1
+	for {
+		prevTop := a.copySheet.Top
+		raw.resetOutput()
+		a.key(tcell.NewEventKey(tcell.KeyPgDn, "", tcell.ModNone))
+		a.draw()
+		if a.copySheet.Top == prevTop {
+			break
+		}
+		if a.copySheet.Top < prevTop {
+			t.Fatalf("PgDn moved backwards: %d -> %d", prevTop, a.copySheet.Top)
+		}
+		recordPage(raw.output())
+		pages++
+		if pages > total {
+			t.Fatalf("PgDn did not converge after %d pages", pages)
+		}
+	}
+	for _, wantLine := range lines {
+		if !seen[wantLine] {
+			t.Fatalf("PgDn traversal never rendered %q (visited %d pages, final Top=%d)", wantLine, pages, a.copySheet.Top)
+		}
+	}
+
+	// PgUp must walk cleanly back to Top=0.
+	upSteps := 0
+	for a.copySheet.Top > 0 {
+		prevTop := a.copySheet.Top
+		a.key(tcell.NewEventKey(tcell.KeyPgUp, "", tcell.ModNone))
+		a.draw()
+		if a.copySheet.Top >= prevTop {
+			t.Fatalf("PgUp stalled at Top=%d", a.copySheet.Top)
+		}
+		upSteps++
+		if upSteps > total {
+			t.Fatalf("PgUp did not reach Top=0 after %d steps", upSteps)
+		}
+	}
+
+	// 3. Even when len(VisualLines) <= bodyH (e.g. 10 ZWJ lines + TAIL_10 = 21 <= 31),
+	// host-row-budget pagination must still display range in footer and let End/PgDn reach TAIL_10.
+	shortLines := make([]string, 0, 11)
+	for i := range 10 {
+		shortLines = append(shortLines, "SHORT"+strconv.Itoa(i)+"_"+strings.Repeat("👨‍👩‍👧‍👦", 58))
+	}
+	shortLines = append(shortLines, "TAIL_10")
+	raw.resetOutput()
+	a.openCopySheet(strings.Join(shortLines, "\n")+"\n", "Terminal", true)
+	a.draw()
+	if len(a.copySheet.VisualLines) > bodyH {
+		t.Fatalf("expected len(VisualLines)=%d <= bodyH=%d for short-list pagination test", len(a.copySheet.VisualLines), bodyH)
+	}
+	emShort := newXtermSelectionEmulatorWithMode(w, h, xtermWidthUnicode6)
+	emShort.feed(raw.output())
+	shortPageEnd := a.copySheet.visiblePageEnd(0, w, bodyH)
+	if shortPageEnd >= len(a.copySheet.VisualLines) {
+		t.Fatalf("expected host row budget to paginate short ZWJ list: pageEnd=%d total=%d", shortPageEnd, len(a.copySheet.VisualLines))
+	}
+	wantShortRange := "(1-" + strconv.Itoa(shortPageEnd) + "/" + strconv.Itoa(len(a.copySheet.VisualLines)) + ")"
+	if footer := emShort.selectRows(h-1, h-1); !strings.Contains(footer, wantShortRange) {
+		t.Fatalf("short paginated list footer %q missing %q", footer, wantShortRange)
+	}
+	raw.resetOutput()
+	a.key(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModNone))
+	a.draw()
+	emShortEnd := newXtermSelectionEmulatorWithMode(w, h, xtermWidthUnicode6)
+	emShortEnd.feed(raw.output())
+	if body := emShortEnd.selectRows(0, emShortEnd.lastNonEmptyBodyRow()); !strings.Contains(body, "TAIL_10") {
+		t.Fatalf("End on short paginated ZWJ list did not render TAIL_10: %q", body)
+	}
+}
