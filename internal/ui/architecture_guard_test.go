@@ -1,0 +1,182 @@
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
+	"sunbook/internal/editor"
+	"sunbook/internal/lsp"
+)
+
+func TestArchitectureGuardMouseZOrderAndModalBarrier(t *testing.T) {
+	a, mt := testApp(t)
+	body := strings.Repeat("line of text for modal scrolling\n", 40)
+	a.showText("Long Help", body)
+	a.draw()
+
+	if a.modal == nil || a.modalRect.W == 0 {
+		t.Fatal("expected modal to be drawn")
+	}
+
+	// Find the modal scrollbar and confirm dragging it works above the modal barrier.
+	var modalBar *contentScrollbar
+	for i := range a.scrollbars {
+		if a.scrollbars[i].Kind == "modal" {
+			modalBar = &a.scrollbars[i]
+			break
+		}
+	}
+	if modalBar == nil {
+		t.Fatal("expected draggable modal scrollbar to be registered")
+	}
+	a.mouse(tcell.NewEventMouse(modalBar.X, modalBar.Y+modalBar.H-1, tcell.Button1, tcell.ModNone))
+	a.mouse(tcell.NewEventMouse(modalBar.X, modalBar.Y+modalBar.H-1, 0, tcell.ModNone))
+	if a.modal.Top == 0 {
+		t.Fatal("clicking bottom of modal scrollbar should scroll modal body")
+	}
+
+	// Clicking a toolbar button outside the modal must be blocked by the modal barrier.
+	if len(a.buttons) == 0 {
+		t.Fatal("expected toolbar/workbench buttons")
+	}
+	btn := a.buttons[0]
+	beforeTitle := a.modal.Title
+	click(a, btn.X, btn.Y)
+	if a.modal == nil || a.modal.Title != beforeTitle {
+		t.Fatalf("modal should block underlying button clicks; got modal=%v", a.modal)
+	}
+
+	// Open folder modal on tiny terminal must clear FolderRect cleanly.
+	a.openFolder()
+	a.draw()
+	if a.modal == nil || a.modal.Open == nil {
+		t.Fatal("expected open folder modal")
+	}
+	mt.SetSize(vt.Coord{X: 16, Y: 5})
+	a.screen.Sync()
+	a.draw()
+	if a.modal.Open.FolderRect != (rect{}) {
+		t.Fatalf("expected FolderRect to be zeroed on tiny terminal, got %+v", a.modal.Open.FolderRect)
+	}
+}
+
+func TestArchitectureGuardQuickOpenPreviewComposition(t *testing.T) {
+	a, _ := testApp(t)
+	dir := a.root
+	p1 := filepath.Join(dir, "alpha.go")
+	p2 := filepath.Join(dir, "beta.go")
+	if err := os.WriteFile(p1, []byte(strings.Repeat("package main\n", 40)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte("package main\nfunc beta() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := buildFileIndex(context.Background(), dir, []string{p1, p2})
+	a.setTreeIndex(idx)
+
+	a.quickOpen()
+	a.draw()
+	if a.modal == nil || a.modal.Open == nil || a.modal.Preview == nil {
+		t.Fatalf("expected Quick Open to compose Open + Preview, got modal=%+v", a.modal)
+	}
+
+	// Simulate manual preview scroll and ensure background index refresh preserves it.
+	a.modal.Preview.HasManual = true
+	a.modal.Preview.ManualTop = 7
+	a.refreshOpenModalKeepingSelection(a.modal)
+	if a.modal.Preview == nil || !a.modal.Preview.HasManual || a.modal.Preview.ManualTop != 7 {
+		t.Fatalf("expected manual preview scroll to survive index refresh, got %+v", a.modal.Preview)
+	}
+}
+
+func TestArchitectureGuardWorkspaceSwitchResetsDomains(t *testing.T) {
+	a, _ := testApp(t)
+	otherDir := a.canonicalFolderPath(t.TempDir())
+	a.sessionTrusted = append(a.sessionTrusted, otherDir)
+
+	// Seed transient state across domains.
+	a.searchQuery = "needle"
+	a.searchResults = []searchHit{{Path: filepath.Join(a.root, "a.go"), Line: 1, Text: "needle"}}
+	a.gitError = "stale git error"
+	a.gitFilter = "mod"
+	a.treeQuery = "abc"
+	a.treeSelected = 3
+	a.completion = &completionState{Doc: a.view().Doc}
+	a.jumpList.push(jumpLocation{Path: filepath.Join(a.root, "a.go")})
+
+	a.applySwitchWorkspaceNoSave(otherDir, false, nil)
+
+	if a.root != a.canonicalFolderPath(otherDir) {
+		t.Fatalf("root did not switch: got %q", a.root)
+	}
+	if a.searchQuery != "" || len(a.searchResults) != 0 {
+		t.Fatalf("search state not reset: query=%q len=%d", a.searchQuery, len(a.searchResults))
+	}
+	if a.gitFilter != "" || a.gitError != "" {
+		t.Fatalf("git state not reset: filter=%q err=%q", a.gitFilter, a.gitError)
+	}
+	if a.treeQuery != "" || a.treeSelected != 0 {
+		t.Fatalf("explorer state not reset: query=%q selected=%d", a.treeQuery, a.treeSelected)
+	}
+	if a.completion != nil {
+		t.Fatal("completion state not cleared on workspace switch")
+	}
+}
+
+func TestArchitectureGuardLSPCleanupOnStopAndRename(t *testing.T) {
+	a, _ := testApp(t)
+	oldPath := filepath.Join(a.root, "old.go")
+	newPath := filepath.Join(a.root, "renamed.go")
+	if err := os.WriteFile(oldPath, []byte("package main\nfunc f() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(oldPath); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+
+	// Seed diagnostic cache and inlay hints for document.
+	a.diagnostics[lsp.URI(oldPath)] = lsp.Diagnostics{
+		URI: lsp.URI(oldPath),
+		Diagnostics: []lsp.Diagnostic{{
+			Message:  "err",
+			Severity: 1,
+		}},
+	}
+	_ = a.cachedDiagnostics(d)
+	a.inlayHints = map[*editor.Document]*inlayHintDocState{
+		d: {buffer: d.Buffer},
+	}
+
+	// Rename file via renameFile prompt and confirm caches are cleared.
+	a.renameFile()
+	if a.modal == nil {
+		t.Fatal("expected Rename File modal")
+	}
+	a.modal.Input = newPath
+	a.modalAccept()
+
+	if _, exists := a.diagnosticCache[d]; exists {
+		t.Fatal("renameFile should clear diagnosticCache for renamed doc")
+	}
+	if a.inlayHints[d] != nil {
+		t.Fatal("renameFile should clear inlayHints for renamed doc")
+	}
+
+	// Seed inlayHints + client binding and verify stopLanguageServer clears inlayHints.
+	fakeClient := attachFakeLSP(t, a, map[string]any{}, func(string, json.RawMessage) (any, error) {
+		return nil, nil
+	})
+	a.clients["go"] = fakeClient
+	a.inlayHints[d] = &inlayHintDocState{buffer: d.Buffer, client: fakeClient}
+	a.stopLanguageServer("go")
+	if a.inlayHints[d] != nil {
+		t.Fatal("stopLanguageServer should clear inlayHints for unbound doc")
+	}
+}

@@ -170,6 +170,7 @@ func (a *App) draw() {
 			s.UpRect = rect{}
 			s.GoRect = rect{}
 			s.PathRect = rect{}
+			s.FolderRect = rect{}
 		}
 	}
 	if w < 24 || h < 7 {

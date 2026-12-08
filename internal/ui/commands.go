@@ -1152,6 +1152,8 @@ func (a *App) renameFile() {
 				delete(a.opened, d)
 			}
 			delete(a.diagnostics, lsp.URI(old))
+			delete(a.diagnosticCache, d)
+			a.clearInlayHints(d)
 			d.Path = path
 			delete(a.highlightPending, d)
 			a.scheduleHighlight(d)

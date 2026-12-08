@@ -264,6 +264,7 @@ func (a *App) stopLanguageServer(key string) {
 			if openedClient == c {
 				delete(a.opened, doc)
 				delete(a.diagnostics, lsp.URI(doc.Path))
+				a.clearInlayHints(doc)
 				if a.completion != nil && a.completion.Doc == doc && a.completion.FromLSP {
 					a.dismissCompletion()
 				}
