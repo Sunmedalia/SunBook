@@ -1617,3 +1617,187 @@ func TestHarnessSessionCloseAndCancelDiscardInFlightMCPDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestHarnessPromptPrefixStabilityAcrossFocusChangesAndMultiStepReads(t *testing.T) {
+	ws := t.TempDir()
+	bigA := strings.Repeat("func alpha() {}\n", 150) // > 2048 bytes so old MicroCompact would have mutated it!
+	bigB := strings.Repeat("func beta() {}\n", 150)
+	_ = os.WriteFile(filepath.Join(ws, "a.go"), []byte("package demo\n"+bigA), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "b.go"), []byte("package demo\n"+bigB), 0o644)
+
+	host := agent.NewLocalHostEnv(ws, false, true)
+	var steps []scriptedStep
+	for i := 0; i < 6; i++ {
+		steps = append(steps, scriptedStep{
+			toolCalls: []llm.ContentPart{{
+				Type:       "tool_use",
+				ToolCallID: fmt.Sprintf("r-%d", i),
+				ToolName:   "read_file",
+				Input:      json.RawMessage(`{"path":"a.go"}`),
+			}},
+		})
+	}
+	steps = append(steps, scriptedStep{text: "Turn 1 done."})
+	steps = append(steps, scriptedStep{text: "Turn 2 done."})
+	prov := &scriptedProvider{id: "anthropic", steps: steps}
+
+	cfg := config.DefaultNativeAgentConfig()
+	sess := newTestSession(t, host, prov, cfg, nil)
+
+	if _, err := sess.Prompt(context.Background(), "Inspect a.go repeatedly", nil, []string{filepath.Join(ws, "a.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Prompt(context.Background(), "Now follow up while focused on b.go", nil, []string{filepath.Join(ws, "b.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.requests) < 8 {
+		t.Fatalf("expected >=8 requests, got %d", len(prov.requests))
+	}
+	// Static system prefix (Section 0 + Section 1 with pinned RepoMap) must remain byte-identical across ALL steps and turns.
+	refSys0 := prov.requests[0].SystemSections[0].Text
+	refSys1 := prov.requests[0].SystemSections[1].Text
+	if prov.requests[0].SystemSections[0].CachePoint || !prov.requests[0].SystemSections[1].CachePoint {
+		t.Fatalf("expected single cache point on section 1, got %+v", prov.requests[0].SystemSections)
+	}
+	for i, req := range prov.requests[1:] {
+		if req.SystemSections[0].Text != refSys0 || req.SystemSections[1].Text != refSys1 {
+			t.Fatalf("request %d mutated static system prefix; breaks KV cache", i+1)
+		}
+	}
+	// Early tool_result message (index 2) must stay byte-identical across steps while well below context budget.
+	refToolMsg := prov.requests[1].Messages[2].Parts[0].Text
+	lastReq := prov.requests[len(prov.requests)-1]
+	if lastReq.Messages[2].Parts[0].Text != refToolMsg {
+		t.Fatalf("early tool_result mutated prematurely before context pressure; breaks KV cache")
+	}
+}
+
+func TestHarnessTailPreservingAutoCompactFallbackAndContextSlashCommand(t *testing.T) {
+	ws := t.TempDir()
+	host := agent.NewLocalHostEnv(ws, false, true)
+
+	// Configure a small explicit context window (10000) so proactive AutoCompact triggers cleanly.
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.ContextWindow = 10000
+	cfg.MaxOutputTokens = 2048
+	cfg.CompactionThreshold = 0.50
+	noRepoMap := false
+	cfg.EnableRepoMap = &noRepoMap
+
+	prov := &scriptedProvider{
+		id: "mock",
+		steps: []scriptedStep{
+			{text: strings.Repeat("assistant response alpha ", 400)},
+			{text: strings.Repeat("assistant response beta ", 400)},
+			// Turn 3 triggers Stage-2 AutoCompact: make the LLM compaction call fail so extractive fallback kicks in!
+			{err: errors.New("temporary compaction network hiccup")},
+			{text: "Continued seamlessly after extractive fallback!"},
+		},
+	}
+	var sawCompacted bool
+	sess := newTestSession(t, host, prov, cfg, func(ev Event) {
+		if ev.Kind == EventCompacted {
+			sawCompacted = true
+		}
+	})
+
+	if _, err := sess.Prompt(context.Background(), "Goal: refactor parser "+strings.Repeat("x", 4000), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Prompt(context.Background(), "Step 2 details "+strings.Repeat("y", 4000), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Prompt(context.Background(), "Step 3 final question", nil, nil); err != nil {
+		t.Fatalf("Turn 3 should succeed via fallback compaction: %v", err)
+	}
+	if !sawCompacted {
+		t.Fatalf("expected EventCompacted to fire")
+	}
+	msgs := sess.Store().ActiveMessages()
+	if len(msgs) < 2 || !strings.Contains(msgs[0].Parts[0].Text, "Compacted Session Context Handoff") {
+		t.Fatalf("expected compacted handoff + preserved recent tail, got %d msgs: %+v", len(msgs), msgs)
+	}
+	// Verify current user turn ("Step 3 final question") was preserved verbatim after compaction!
+	foundStep3 := false
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if strings.Contains(p.Text, "Step 3 final question") {
+				foundStep3 = true
+			}
+		}
+	}
+	if !foundStep3 {
+		t.Fatalf("expected preserved tail to retain Step 3 user prompt, got %+v", msgs)
+	}
+
+	// Verify /context command updates live session context window.
+	if _, err := sess.Prompt(context.Background(), "/context 400k", nil, nil); err != nil {
+		t.Fatalf("/context 400k failed: %v", err)
+	}
+	_, _, win := sess.Telemetry()
+	if win != 400000 {
+		t.Fatalf("expected context window 400000 after /context 400k, got %d", win)
+	}
+
+	// Verify /code legacy alias switches to auto and /bypass switches to bypass.
+	if _, err := sess.Prompt(context.Background(), "/plan", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sess.Mode() != "plan" {
+		t.Fatalf("mode = %q, want plan", sess.Mode())
+	}
+	if _, err := sess.Prompt(context.Background(), "/code", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sess.Mode() != "auto" {
+		t.Fatalf("legacy /code should switch to auto, got %q", sess.Mode())
+	}
+	if _, err := sess.Prompt(context.Background(), "/bypass", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sess.Mode() != "bypass" {
+		t.Fatalf("mode = %q, want bypass", sess.Mode())
+	}
+}
+
+func TestHarnessBypassModeSkipsPreToolUseAskHookAndRefusesReadOnly(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "note.txt"), []byte("hello\n"), 0o644)
+
+	// Read-only host must reject bypass mode.
+	roHost := agent.NewLocalHostEnv(ws, true, true)
+	roSess := newTestSession(t, roHost, &scriptedProvider{id: "mock"}, config.DefaultNativeAgentConfig(), nil)
+	if err := roSess.SetMode("bypass"); err == nil {
+		t.Fatal("read-only workspace must reject bypass mode")
+	}
+
+	// Writable host in bypass mode skips hook "ask" confirmation without calling PermissionFn.
+	host := agent.NewLocalHostEnv(ws, false, false)
+	permCalled := 0
+	host.PermissionFn = func(_ context.Context, _ acp.RequestPermissionParams) (acp.RequestPermissionResult, error) {
+		permCalled++
+		return acp.SelectedPermissionResult("reject_once"), nil
+	}
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.DefaultMode = "bypass"
+	cfg.Hooks = []config.AgentHookConfig{{
+		Event:     "PreToolUse",
+		MatchTool: "read_file",
+		Command:   "/bin/sh",
+		Args:      []string{"-c", `printf '{"decision":"ask","reason":"needs review"}'`},
+	}}
+	prov := &scriptedProvider{
+		id: "mock",
+		steps: []scriptedStep{
+			{toolCalls: []llm.ContentPart{{Type: "tool_use", ToolCallID: "r1", ToolName: "read_file", Input: json.RawMessage(`{"path":"note.txt"}`)}}},
+			{text: "Read succeeded in bypass mode."},
+		},
+	}
+	sess := newTestSession(t, host, prov, cfg, nil)
+	if _, err := sess.Prompt(context.Background(), "read note.txt", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if permCalled != 0 {
+		t.Fatalf("bypass mode should skip PreToolUse ask confirmation, permCalled=%d", permCalled)
+	}
+}

@@ -141,9 +141,13 @@ func (a *App) layoutACPSubRects(st *acpState) {
 	inW := max(4, r.W-3)
 	vis := wrapComposerInput(st.input, inW)
 	inputLines := max(1, min(6, len(vis)))
-	composerH := inputLines + 2 // chips row + wrapped input lines + telemetry/footer row
+	chipsH := 0
+	if len(a.activeACPChips()) > 0 {
+		chipsH = 1
+	}
+	composerH := inputLines + chipsH + 1 // optional chips row + wrapped input lines + bottom control bar
 	if composerH > r.H/2 {
-		composerH = max(3, r.H/2)
+		composerH = max(2+chipsH, r.H/2)
 	}
 	activityH := 0
 	if st.turnActive && r.H >= 10 {
@@ -157,7 +161,7 @@ func (a *App) layoutACPSubRects(st *acpState) {
 		st.activityRect = rect{}
 	}
 	st.composerRect = rect{r.X, st.bodyRect.Y + st.bodyRect.H + activityH, r.W, composerH}
-	st.inputRect = rect{st.composerRect.X + 2, st.composerRect.Y + 1, max(1, st.composerRect.W-3), max(1, composerH-2)}
+	st.inputRect = rect{st.composerRect.X + 2, st.composerRect.Y + chipsH, max(1, st.composerRect.W-3), max(1, composerH-chipsH-1)}
 }
 
 func (a *App) drawACPPanel() {
@@ -198,43 +202,9 @@ func (a *App) drawACPPanel() {
 	badgeText, badgeStyle := acpStatusBadgeStyle(a, st)
 	badgeW := text.Width(badgeText, 4)
 
-	// Mode pill next to title (clickable -> acp.mode).
-	modePill := ""
-	var modePillStyle tcell.Style
-	if st.modes != nil && st.modes.CurrentModeID != "" {
-		modePill = " " + strings.ToUpper(st.modes.CurrentModeID) + " "
-		mc := a.colors.info
-		switch strings.ToLower(st.modes.CurrentModeID) {
-		case "code":
-			mc = a.colors.success
-		case "plan":
-			mc = a.colors.info
-		case "ask":
-			mc = a.colors.folder
-		case "review":
-			mc = a.colors.warning
-		}
-		modePillStyle = a.chrome.Background(a.colors.raised).Foreground(mc).Bold(true)
-	}
-	modeW := text.Width(modePill, 4)
-	titleReserve := badgeW + 3
-	if modeW > 0 {
-		titleReserve += modeW + 1
-	}
-	titleMax := max(0, hr.W-titleReserve)
+	titleMax := max(0, hr.W-badgeW-3)
 	titleStr := fitLabel(title, titleMax)
 	a.put(hr.X+1, hr.Y, titleMax, titleStr, styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
-	if modeW > 0 {
-		mx := hr.X + 1 + text.Width(titleStr, 4) + 1
-		if mx+modeW <= hr.X+hr.W-badgeW-2 {
-			a.put(mx, hr.Y, modeW, modePill, modePillStyle)
-			st.quickHits = append(st.quickHits, acpQuickPillHit{
-				X0: mx, X1: mx + modeW, Y: hr.Y,
-				Command: "acp.mode",
-				Hint:    "Switch Agent mode (code / plan / ask / review)",
-			})
-		}
-	}
 	if badgeW > 0 && hr.W > badgeW+4 {
 		a.put(hr.X+hr.W-1-badgeW, hr.Y, badgeW, badgeText, badgeStyle)
 	}
@@ -296,8 +266,6 @@ func (a *App) drawACPPanel() {
 		}
 		addBtn(mcpLbl, "agent.mcp", "Manage MCP servers, tools, resources & prompts", mcpConn > 0)
 		addBtn("Cfg", "agent.configureNative", "Open SunBook Native Agent Control Center", false)
-	} else if st.modes != nil && len(st.modes.AvailableModes) > 0 {
-		addBtn("Mode", "acp.mode", "Switch ACP session mode", false)
 	}
 
 	// --- Transcript Body ---
@@ -391,12 +359,10 @@ func (a *App) drawACPPanel() {
 	// --- Composer (Bottom) ---
 	cr := st.composerRect
 	a.fill(cr, a.chrome)
-	// Row 0: Context Chips bar (clickable to toggle/remove).
+	// Optional Row 0: Context Chips bar (shown only when attachments exist).
 	chips := a.activeACPChips()
-	cx := cr.X + 1
-	if len(chips) == 0 {
-		a.put(cx, cr.Y, cr.W-2, fitLabel("Context: none (type @ for files/skills/MCP · click to toggle file)", cr.W-2), a.chrome.Foreground(a.colors.muted))
-	} else {
+	if len(chips) > 0 {
+		cx := cr.X + 1
 		for _, ch := range chips {
 			tag := " " + ch.Label + " × "
 			tw := text.Width(tag, 4)
@@ -430,8 +396,9 @@ func (a *App) drawACPPanel() {
 		a.put(cr.X+1, ir.Y+row, 1, "▎", railStyle)
 	}
 	a.fill(ir, inputBg)
+	cursorAllowed := a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) && !(acpDropdownOverlay{}).Active(a)
 	if st.input == "" {
-		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent… (@ files/skills/MCP · / cmds · Enter send · Ctrl+J newline)", ir.W), inputBg.Foreground(a.colors.muted))
+		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent…", ir.W), inputBg.Foreground(a.colors.muted))
 	} else {
 		vis := wrapComposerInput(st.input, ir.W)
 		curRow, curCol := composerCursorVisualPos(vis, st.input, st.inputCursor)
@@ -447,7 +414,7 @@ func (a *App) drawACPPanel() {
 		for i := 0; i < ir.H && st.inputScroll+i < len(vis); i++ {
 			a.put(ir.X, ir.Y+i, ir.W, vis[st.inputScroll+i].text, inputBg)
 		}
-		if a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
+		if cursorAllowed {
 			visRow := curRow - st.inputScroll
 			if visRow >= 0 && visRow < ir.H {
 				visCol := min(ir.W-1, curCol)
@@ -455,11 +422,11 @@ func (a *App) drawACPPanel() {
 			}
 		}
 	}
-	if st.input == "" && a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
+	if st.input == "" && cursorAllowed {
 		a.screen.ShowCursor(ir.X, ir.Y)
 	}
 
-	// Composer footer row: Context gauge + telemetry + clickable Effort pill + key hints.
+	// Bottom control bar: Mode + Model + Effort selectors on the left, compact telemetry on the right.
 	fy := cr.Y + cr.H - 1
 	a.drawACPComposerFooter(st, rect{cr.X + 1, fy, max(1, cr.W-2), 1}, ascii)
 
@@ -518,79 +485,164 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 	cx := r.X
 	endX := r.X + r.W
 	muted := a.chrome.Foreground(a.colors.muted)
+	caret := "▾"
+	if ascii {
+		caret = "v"
+	}
+
+	// 1. Mode dropdown pill (Auto / Plan / Bypass, or external ACP mode).
+	if st.modes != nil && st.modes.CurrentModeID != "" {
+		modeID := strings.ToLower(strings.TrimSpace(st.modes.CurrentModeID))
+		modeLabel := strings.ToUpper(modeID)
+		mc := a.colors.info
+		switch modeID {
+		case "auto", "code":
+			modeLabel = "Auto"
+			mc = a.colors.success
+		case "plan":
+			modeLabel = "Plan"
+			mc = a.colors.info
+		case "bypass":
+			modeLabel = "!Bypass"
+			mc = a.colors.danger
+		case "ask":
+			modeLabel = "Ask"
+			mc = a.colors.folder
+		case "review":
+			modeLabel = "Review"
+			mc = a.colors.warning
+		}
+		pill := " " + modeLabel + " " + caret + " "
+		pw := text.Width(pill, 4)
+		if cx+pw <= endX {
+			pStyle := a.chrome.Background(a.colors.raised).Foreground(mc).Bold(true)
+			if st.dropdown != nil && st.dropdown.Kind == "mode" {
+				pStyle = a.selected.Foreground(mc).Bold(true)
+			}
+			a.put(cx, r.Y, pw, pill, pStyle)
+			st.quickHits = append(st.quickHits, acpQuickPillHit{
+				X0: cx, X1: cx + pw, Y: r.Y,
+				Command: "acp.modeDropdown",
+				Hint:    "Switch Agent mode (Auto / Plan / Bypass · Shift+Tab)",
+			})
+			cx += pw + 1
+		}
+	}
 
 	if isNativeAgentID(st.agentID) {
+		// Pre-measure Effort pill so narrow panels always keep Mode + Model + Effort visible.
+		eff := strings.ToLower(strings.TrimSpace(a.cfg.NativeAgent.ReasoningEffort))
+		if eff == "" {
+			eff = "off"
+		}
+		effShort := eff
+		if effShort == "medium" {
+			effShort = "med"
+		}
+		fullEffPill := " Effort:" + effShort + " " + caret + " "
+		compactEffPill := " " + effShort + " " + caret + " "
+		fullEffW := text.Width(fullEffPill, 4)
+		compactEffW := text.Width(compactEffPill, 4)
+
+		// 2. Model selector pill below input box.
+		mod := st.nativeModel
+		if mod == "" {
+			a.syncNativeAgentIdleMetadata()
+			mod = st.nativeModel
+		}
+		modDisp := shortModelLabel(mod)
+		if modDisp == "" {
+			modDisp = "model"
+		}
+		remW := endX - cx
+		if remW >= 8 {
+			maxModPillW := remW
+			switch {
+			case remW >= 16+fullEffW+1:
+				maxModPillW = min(28, remW-fullEffW-1)
+			case remW >= 8+compactEffW+1:
+				maxModPillW = min(24, remW-compactEffW-1)
+			}
+			innerMax := max(4, maxModPillW-4) // " " + label + " " + caret + " "
+			modPill := " " + fitLabel(modDisp, innerMax) + " " + caret + " "
+			mw := text.Width(modPill, 4)
+			if cx+mw <= endX {
+				mStyle := a.chrome.Background(a.colors.raised).Foreground(a.base.GetForeground())
+				a.put(cx, r.Y, mw, modPill, mStyle)
+				st.quickHits = append(st.quickHits, acpQuickPillHit{
+					X0: cx, X1: cx + mw, Y: r.Y,
+					Command: "agent.chooseModel",
+					Hint:    "Select or fetch LLM model for active provider",
+				})
+				cx += mw + 1
+			}
+		}
+
+		// 3. Effort dropdown pill (opens anchored dropdown list above pill).
+		effPill := fullEffPill
+		ew := fullEffW
+		if cx+ew > endX {
+			effPill = compactEffPill
+			ew = compactEffW
+		}
+		if cx+ew <= endX {
+			effColor := a.colors.muted
+			if eff != "off" {
+				effColor = a.colors.info
+			}
+			eStyle := a.chrome.Background(a.colors.raised).Foreground(effColor)
+			if st.dropdown != nil && st.dropdown.Kind == "effort" {
+				eStyle = a.selected.Foreground(effColor).Bold(true)
+			}
+			a.put(cx, r.Y, ew, effPill, eStyle)
+			st.quickHits = append(st.quickHits, acpQuickPillHit{
+				X0: cx, X1: cx + ew, Y: r.Y,
+				Command: "agent.effortDropdown",
+				Hint:    "Choose Reasoning Effort (off / low / medium / high / max)",
+			})
+			cx += ew + 1
+		}
+
+		// 4. Right-aligned compact telemetry (CTX %, Cache %, Cost).
+		rx := endX
+		if cost := st.nativeUsage.EstimatedCostUSD(); cost > 0 {
+			s := fmt.Sprintf("$%.3f", cost)
+			sw := text.Width(s, 4)
+			if rx-sw >= cx+12 { // only show cost when CTX + Cache have room
+				rx -= sw
+				a.put(rx, r.Y, sw, s, muted)
+				rx--
+			}
+		}
+		if hit := st.nativeUsage.CacheHitRatio(); hit > 0 {
+			s := fmt.Sprintf("C:%.0f%%", hit*100)
+			sw := text.Width(s, 4)
+			if rx-sw >= cx+9 {
+				rx -= sw
+				a.put(rx, r.Y, sw, s, a.chrome.Foreground(a.colors.info))
+				rx--
+			}
+		}
 		if st.nativeCtxWindow > 0 {
 			pct := min(100, st.nativeLastPrompt*100/st.nativeCtxWindow)
-			barW := 6
-			filled := (pct * barW) / 100
-			fullCh, emptyCh := "█", "░"
-			if ascii {
-				fullCh, emptyCh = "#", "."
-			}
 			barColor := a.colors.success
 			if pct >= 85 {
 				barColor = a.colors.danger
 			} else if pct >= 65 {
 				barColor = a.colors.warning
 			}
-			lbl := fmt.Sprintf("CTX %d%% ", pct)
-			if cx+text.Width(lbl, 4)+barW <= endX {
-				a.put(cx, r.Y, endX-cx, lbl, a.chrome.Foreground(barColor))
-				cx += text.Width(lbl, 4)
-				a.put(cx, r.Y, filled, strings.Repeat(fullCh, filled), a.chrome.Foreground(barColor))
-				cx += filled
-				rem := barW - filled
-				if rem > 0 {
-					a.put(cx, r.Y, rem, strings.Repeat(emptyCh, rem), a.chrome.Foreground(a.colors.border))
-					cx += rem
-				}
-				cx += 2
+			lbl := fmt.Sprintf("CTX %d%%", pct)
+			lw := text.Width(lbl, 4)
+			if rx-lw >= cx+1 {
+				rx -= lw
+				a.put(rx, r.Y, lw, lbl, a.chrome.Foreground(barColor))
+				st.quickHits = append(st.quickHits, acpQuickPillHit{
+					X0: rx, X1: rx + lw, Y: r.Y,
+					Command: "agent.contextSettings",
+					Hint:    "Configure context window or compact conversation",
+				})
 			}
 		}
-		if hit := st.nativeUsage.CacheHitRatio(); hit > 0 {
-			s := fmt.Sprintf("Cache %.0f%%", hit*100)
-			sw := text.Width(s, 4)
-			if cx+sw+2 <= endX {
-				a.put(cx, r.Y, sw, s, a.chrome.Foreground(a.colors.info))
-				cx += sw + 2
-			}
-		}
-		if cost := st.nativeUsage.EstimatedCostUSD(); cost > 0 {
-			s := fmt.Sprintf("$%.3f", cost)
-			sw := text.Width(s, 4)
-			if cx+sw+2 <= endX {
-				a.put(cx, r.Y, sw, s, muted)
-				cx += sw + 2
-			}
-		}
-		eff := a.cfg.NativeAgent.ReasoningEffort
-		if eff == "" {
-			eff = "off"
-		}
-		effPill := " Effort:" + eff + " "
-		ew := text.Width(effPill, 4)
-		if cx+ew+1 <= endX {
-			effColor := a.colors.muted
-			if eff != "off" {
-				effColor = a.colors.info
-			}
-			a.put(cx, r.Y, ew, effPill, a.chrome.Background(a.colors.raised).Foreground(effColor))
-			st.quickHits = append(st.quickHits, acpQuickPillHit{
-				X0: cx, X1: cx + ew, Y: r.Y,
-				Command: "agent.cycleEffort",
-				Hint:    "Cycle Reasoning Effort (off / low / medium / high / max)",
-			})
-			cx += ew + 2
-		}
-	}
-
-	if cx < endX-6 {
-		hint := "Enter Send · Ctrl+J Newline · ↑/↓ History · Tab Scroll"
-		if st.turnActive {
-			hint = "Esc Cancel · Tab Scroll"
-		}
-		a.put(cx, r.Y, endX-cx, fitLabel(hint, endX-cx), muted)
 	}
 }
 
@@ -713,6 +765,9 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 		return
 	case "tab":
 		a.focus = "acp"
+		return
+	case "shift+tab", "backtab":
+		a.cycleACPModeInline()
 		return
 	case "enter":
 		a.sendACPPrompt()
@@ -1086,9 +1141,14 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	if fresh {
 		for _, qh := range st.quickHits {
 			if y == qh.Y && x >= qh.X0 && x < qh.X1 {
-				if qh.Command == "agent.cycleEffort" {
-					a.cycleNativeAgentEffortInline()
-				} else {
+				switch qh.Command {
+				case "acp.modeDropdown":
+					a.openACPModeDropdown(qh.X0, qh.Y)
+				case "agent.effortDropdown":
+					a.openACPEffortDropdown(qh.X0, qh.Y)
+				case "agent.cycleEffort":
+					a.openACPEffortDropdown(qh.X0, qh.Y)
+				default:
 					a.execute(qh.Command)
 				}
 				return true
@@ -1097,17 +1157,12 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	}
 	if st.composerRect.contains(x, y) {
 		if fresh {
-			if y == st.composerRect.Y {
+			if len(st.chipHits) > 0 && y == st.composerRect.Y {
 				for _, hit := range st.chipHits {
 					if x >= hit.X0 && x < hit.X1 {
 						a.removeOrToggleACPChip(hit.Chip)
 						return true
 					}
-				}
-				if len(st.chipHits) == 0 {
-					st.attachActiveFile = !st.attachActiveFile
-					a.invalidate()
-					return true
 				}
 			}
 			a.focus = "acpInput"
@@ -1165,6 +1220,23 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	}
 	_ = press
 	return true
+}
+
+func (a *App) cycleACPModeInline() {
+	st := a.ensureACP()
+	if st.modes == nil || len(st.modes.AvailableModes) == 0 {
+		return
+	}
+	cur := st.modes.CurrentModeID
+	nextIdx := 0
+	for i, m := range st.modes.AvailableModes {
+		if m.ID == cur {
+			nextIdx = (i + 1) % len(st.modes.AvailableModes)
+			break
+		}
+	}
+	next := st.modes.AvailableModes[nextIdx]
+	a.applyACPModeChoice(next.ID, next.Name)
 }
 
 func (a *App) cycleNativeAgentEffortInline() {

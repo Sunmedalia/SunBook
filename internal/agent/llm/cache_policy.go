@@ -5,15 +5,20 @@ import "strings"
 // ApplyCachePolicy decorates req with provider-aware KV prompt cache breakpoints
 // without mutating the caller's slices in place.
 //
-// Strategy (inspired by Anthropic Prompt Caching & OpenCode cache-policy):
-//   - Anthropic: place up to 4 ephemeral cache breakpoints:
-//     1) Static system prefix (SystemSections[0])
-//     2) Project context section (SystemSections[1], if present)
-//     3) Last tool schema (handled by Anthropic serializer)
-//     4) Stable conversation history tail (2nd-to-last & last non-system turns)
+// Strategy (aligned with Anthropic Prompt Caching hierarchy: tools -> system -> messages):
+//   - Anthropic (max 4 ephemeral breakpoints total):
+//     1) Last tool schema (1 breakpoint, applied by encodeAnthropicTools when tools exist)
+//     2) End of the static system prefix (1 breakpoint): placed on the last non-empty
+//        SystemSection that opts in via CachePoint=true (or the last non-empty section
+//        when none explicitly opt in), avoiding wasting a breakpoint on a tiny section 0
+//        below Anthropic's 1024/2048-token cache minimum and leaving dynamic mode sections
+//        uncached after the static prefix.
+//     3-4) Trailing conversation history (up to 2 breakpoints): placed on the penultimate
+//        and final non-empty user/tool messages so every step hits the prior breakpoint
+//        while writing the new incremental turn delta into cache.
 //   - OpenAI (Chat / Responses): prefix stability is automatic; preserve SessionAffinity
-//     as prompt_cache_key without injecting Anthropic-specific markers.
-//   - Gemini: avoid moving-tail cache breakpoints that cause cache churn.
+//     as prompt_cache_key on OpenAI endpoints without injecting Anthropic-specific markers.
+//   - Gemini: implicit prefix caching benefits from byte-identical prefixes; avoid churn.
 func ApplyCachePolicy(kind string, req StreamRequest) StreamRequest {
 	out := req
 	out.SystemSections = append([]SystemSection(nil), req.SystemSections...)
@@ -28,17 +33,32 @@ func ApplyCachePolicy(kind string, req StreamRequest) StreamRequest {
 
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "anthropic":
-		// Mark up to 2 system sections (static core + repo/project memory).
-		sysMarked := 0
+		// Pick a single optimal system breakpoint: the last non-empty section
+		// explicitly flagged CachePoint=true, falling back to the last non-empty
+		// section when callers did not pre-tag static vs dynamic sections.
+		lastTagged := -1
+		lastNonEmpty := -1
 		for i := range out.SystemSections {
 			if strings.TrimSpace(out.SystemSections[i].Text) == "" {
+				out.SystemSections[i].CachePoint = false
 				continue
 			}
-			if sysMarked < 2 {
-				out.SystemSections[i].CachePoint = true
-				sysMarked++
+			lastNonEmpty = i
+			if out.SystemSections[i].CachePoint {
+				lastTagged = i
 			}
+			out.SystemSections[i].CachePoint = false
 		}
+		sysIdx := lastTagged
+		if sysIdx < 0 {
+			sysIdx = lastNonEmpty
+		}
+		sysMarked := 0
+		if sysIdx >= 0 {
+			out.SystemSections[sysIdx].CachePoint = true
+			sysMarked = 1
+		}
+
 		// Remaining breakpoints (max 4 total; 1 reserved for last tool when tools exist).
 		msgBudget := 4 - sysMarked
 		if len(out.Tools) > 0 && msgBudget > 1 {
@@ -47,16 +67,25 @@ func ApplyCachePolicy(kind string, req StreamRequest) StreamRequest {
 		if msgBudget > 2 {
 			msgBudget = 2
 		}
-		// Mark the last msgBudget user/tool messages (whose final content part carries cache_control).
+
+		// Mark the last msgBudget user/tool messages on their final cacheable content part.
 		marked := 0
 		for i := len(out.Messages) - 1; i >= 0 && marked < msgBudget; i-- {
 			m := &out.Messages[i]
-			if len(m.Parts) == 0 {
+			if m.Role != RoleUser && m.Role != RoleTool {
 				continue
 			}
-			if m.Role == RoleUser || m.Role == RoleTool {
-				m.Parts[len(m.Parts)-1].CachePoint = true
+			for j := len(m.Parts) - 1; j >= 0; j-- {
+				p := &m.Parts[j]
+				if p.Type == "thinking" || p.Type == "redacted_thinking" {
+					continue
+				}
+				if p.Type == "text" && p.Text == "" {
+					continue
+				}
+				p.CachePoint = true
 				marked++
+				break
 			}
 		}
 	}

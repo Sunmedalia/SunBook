@@ -302,7 +302,25 @@ func (a *App) renderACPBlockLinesWithMeta(blk *acpTranscriptBlock, width int) ([
 	userMutedStyle := a.base.Background(userBg).Foreground(a.colors.muted)
 	userChipStyle := a.base.Background(a.colors.raised).Foreground(a.colors.info)
 
-	thoughtTextStyle := mutedStyle.Italic(true)
+	thoughtBg := baseBg
+	thoughtFg := a.colors.muted
+	thoughtHdrFg := a.colors.muted
+	interFg := a.colors.muted
+	if !termPal {
+		thoughtBg = mix(baseBg, a.colors.inset, 55)
+		thoughtFg = mix(baseBg, a.base.GetForeground(), 44)
+		thoughtHdrFg = mix(baseBg, a.colors.muted, 72)
+		interFg = mix(baseBg, a.base.GetForeground(), 76)
+	} else {
+		thoughtFg = a.colors.disabled
+	}
+	thoughtBgStyle := a.base.Background(thoughtBg)
+	thoughtRailStyle := thoughtBgStyle.Foreground(a.colors.border)
+	thoughtHdrStyle := thoughtBgStyle.Foreground(thoughtHdrFg)
+	thoughtTextStyle := thoughtBgStyle.Foreground(thoughtFg).Italic(true)
+	thoughtDimStyle := a.base.Foreground(thoughtFg)
+	interTextStyle := a.base.Foreground(interFg)
+	resultHeaderStyle := successStyle.Bold(true)
 
 	switch blk.Kind {
 	case acpBlockUser:
@@ -367,9 +385,8 @@ func (a *App) renderACPBlockLinesWithMeta(blk *acpTranscriptBlock, width int) ([
 			if ascii {
 				lockIcon = "[*]"
 			}
-			lbl := fmt.Sprintf("▸ %s Encrypted reasoning preserved", lockIcon)
-			addRow(markdownLine{{Text: fitLabel(lbl, width), Style: &mutedStyle}}, acpBlockRowMeta{action: "toggle"})
-			addRow(markdownLine{}, acpBlockRowMeta{})
+			lbl := fmt.Sprintf("  ▸ %s Encrypted reasoning preserved", lockIcon)
+			addRow(markdownLine{{Text: fitLabel(lbl, width), Style: &thoughtDimStyle}}, acpBlockRowMeta{action: "toggle"})
 			break
 		}
 		raw := strings.TrimSpace(blk.Text.String())
@@ -387,104 +404,134 @@ func (a *App) renderACPBlockLinesWithMeta(blk *acpTranscriptBlock, width int) ([
 		}
 		metaSuffix := ""
 		if len(metaParts) > 0 {
-			metaSuffix = " (" + strings.Join(metaParts, " · ") + ")"
+			metaSuffix = " · " + strings.Join(metaParts, " · ")
 		}
 
 		if blk.Collapsed {
 			icon := "▸"
 			lbl := "Thought"
-			if dur != "" {
-				lbl = "Thought for " + dur
-				metaSuffix = ""
-				if nLines > 0 {
-					metaSuffix = fmt.Sprintf(" · %d lines", nLines)
-				}
-			}
 			if blk.Streaming {
 				lbl = acpSpinnerGlyph(animFrame, ascii) + " Thinking…"
 			}
-			textRow := fmt.Sprintf("%s %s%s  [click/Enter]", icon, lbl, metaSuffix)
-			hdrStyle := mutedStyle
-			if blk.Streaming {
-				hdrStyle = infoStyle
-			}
-			addRow(markdownLine{{Text: fitLabel(textRow, width), Style: &hdrStyle}}, acpBlockRowMeta{action: "toggle"})
+			textRow := fmt.Sprintf("  %s %s%s", icon, lbl, metaSuffix)
+			addRow(markdownLine{{Text: fitLabel(textRow, width), Style: &thoughtDimStyle}}, acpBlockRowMeta{action: "toggle"})
 		} else {
 			isRollingPreview := blk.Streaming && !blk.UserToggled && thinkMode == config.ThinkingDisplayStreamCollapse
-			topPrefix := "╭─ ▾ "
-			rail := "│ "
-			botLine := "╰" + strings.Repeat("─", max(0, min(width-1, 24)))
+			rail := "  ┆ "
 			if ascii {
-				topPrefix = "+- v "
-				rail = "| "
-				botLine = "+-" + strings.Repeat("-", max(0, min(width-2, 22)))
+				rail = "  . "
 			}
-			titleText := "Thought"
-			if dur != "" {
-				titleText = "Thought for " + dur
-			}
-			hdrStyle := mutedStyle
+			railW := text.Width(rail, 4)
+			innerW := max(8, width-railW)
+			titleText := "▾ Thought"
 			if blk.Streaming {
 				titleText = acpSpinnerGlyph(animFrame, ascii) + " Thinking…"
-				if dur != "" {
-					titleText += " " + dur
-				}
-				hdrStyle = infoStyle
 			}
-			hdrSuffix := ""
-			if nLines > 0 {
-				hdrSuffix = fmt.Sprintf(" · %d lines", nLines)
-			}
+			hdrLine := titleText + metaSuffix
 			if isRollingPreview {
-				hdrSuffix += " · live"
+				hdrLine += " · live"
 			}
+			fitHdr := fitLabel(hdrLine, innerW)
+			hdrPad := max(0, width-railW-text.Width(fitHdr, 4))
 			addRow(markdownLine{
-				{Text: topPrefix, Style: &dimBorderStyle},
-				{Text: fitLabel(titleText+hdrSuffix, max(4, width-text.Width(topPrefix, 4))), Style: &hdrStyle},
+				{Text: rail, Style: &thoughtRailStyle},
+				{Text: fitHdr + strings.Repeat(" ", hdrPad), Style: &thoughtHdrStyle},
 			}, acpBlockRowMeta{action: "toggle"})
 
-			wrappedAll := wrapPlainText(raw, max(8, width-3))
+			wrappedAll := wrapPlainText(raw, innerW)
 			displayLines := wrappedAll
 			if isRollingPreview && len(wrappedAll) > acpThinkingStreamTailLines {
 				omitted := len(wrappedAll) - acpThinkingStreamTailLines
+				omitTxt := fitLabel(fmt.Sprintf("… %d earlier lines", omitted), innerW)
+				omitPad := max(0, width-railW-text.Width(omitTxt, 4))
 				addRow(markdownLine{
-					{Text: rail, Style: &dimBorderStyle},
-					{Text: fitLabel(fmt.Sprintf("… (%d earlier lines · click to expand all)", omitted), max(6, width-3)), Style: &mutedStyle},
+					{Text: rail, Style: &thoughtRailStyle},
+					{Text: omitTxt + strings.Repeat(" ", omitPad), Style: &thoughtHdrStyle},
 				}, acpBlockRowMeta{action: "toggle"})
 				displayLines = wrappedAll[len(wrappedAll)-acpThinkingStreamTailLines:]
 			}
 			for _, wl := range displayLines {
+				pad := max(0, width-railW-text.Width(wl, 4))
 				addRow(markdownLine{
-					{Text: rail, Style: &dimBorderStyle},
-					{Text: wl, Style: &thoughtTextStyle},
+					{Text: rail, Style: &thoughtRailStyle},
+					{Text: wl + strings.Repeat(" ", pad), Style: &thoughtTextStyle},
 				}, acpBlockRowMeta{action: "toggle"})
 			}
-			addRow(markdownLine{{Text: fitLabel(botLine, width), Style: &dimBorderStyle}}, acpBlockRowMeta{action: "toggle"})
+			addRow(markdownLine{}, acpBlockRowMeta{})
 		}
-		addRow(markdownLine{}, acpBlockRowMeta{})
 
 	case acpBlockAssistant:
-		// Assistant header row with agent/model badge and timestamp.
+		// Layer 2: Intermediate narration emitted before tool/subagent calls renders
+		// softly on the vertical process rail so it visually groups with execution steps.
+		if blk.Intermediate {
+			rail := "  │ "
+			if ascii {
+				rail = "  | "
+			}
+			railW := text.Width(rail, 4)
+			bodyW := max(8, width-railW)
+			for _, wrapped := range wrapPlainText(strings.TrimSpace(blk.Text.String()), bodyW) {
+				addRow(markdownLine{
+					{Text: rail, Style: &dimBorderStyle},
+					{Text: wrapped, Style: &interTextStyle},
+				}, acpBlockRowMeta{action: "select"})
+			}
+			break
+		}
+
+		// Layer 3: Final output / result with clear visual separation from processing.
+		if blk.HasPriorProcess {
+			divLabel := " Result "
+			leftDash := "──"
+			if ascii {
+				leftDash = "--"
+			}
+			rem := max(2, width-text.Width(leftDash, 4)-text.Width(divLabel, 4))
+			rightDash := strings.Repeat("─", rem)
+			if ascii {
+				rightDash = strings.Repeat("-", rem)
+			}
+			addRow(markdownLine{
+				{Text: leftDash, Style: &dimBorderStyle},
+				{Text: divLabel, Style: &resultHeaderStyle},
+				{Text: rightDash, Style: &dimBorderStyle},
+			}, acpBlockRowMeta{action: "select"})
+		}
+
+		bar := "▎ "
 		star := "✦ "
 		if ascii {
+			bar = "| "
 			star = "* "
 		}
-		agentTitle := "Assistant"
+		heading := "Assistant"
+		if blk.HasPriorProcess {
+			heading = "Result"
+		}
+		modelTag := ""
 		if blk.Model != "" {
-			agentTitle = blk.Model
-		} else if a.acp != nil && a.acp.agentName != "" {
-			agentTitle = a.acp.agentName
+			modelTag = " · " + shortModelLabel(blk.Model)
+		} else if a.acp != nil && a.acp.agentName != "" && !isNativeAgentID(a.acp.agentID) {
+			modelTag = " · " + a.acp.agentName
 		}
 		ts := ""
 		if showTS && !blk.CreatedAt.IsZero() {
 			ts = blk.CreatedAt.Local().Format("15:04")
 		}
 		hdrRuns := markdownLine{
-			{Text: star, Style: &accentStyle},
-			{Text: fitLabel(agentTitle, max(6, width-len(ts)-4)), Style: &infoStyle},
+			{Text: bar, Style: &resultHeaderStyle},
+			{Text: star + heading, Style: &resultHeaderStyle},
+		}
+		used := text.Width(bar+star+heading, 4)
+		if modelTag != "" {
+			avail := max(0, width-used-text.Width(ts, 4)-2)
+			if avail > 4 {
+				fitMod := fitLabel(modelTag, avail)
+				hdrRuns = append(hdrRuns, markdownRun{Text: fitMod, Style: &mutedStyle})
+				used += text.Width(fitMod, 4)
+			}
 		}
 		if ts != "" {
-			used := text.Width(star, 4) + text.Width(fitLabel(agentTitle, max(6, width-len(ts)-4)), 4)
 			if pad := width - used - text.Width(ts, 4); pad >= 1 {
 				hdrRuns = append(hdrRuns,
 					markdownRun{Text: strings.Repeat(" ", pad)},
@@ -957,7 +1004,7 @@ func (a *App) renderACPWelcomeLines(st *acpState, width int) []markdownLine {
 	if agentLbl == "" {
 		agentLbl = "SunBook Native Agent"
 	}
-	modeLbl := "code"
+	modeLbl := "auto"
 	if st.modes != nil && st.modes.CurrentModeID != "" {
 		modeLbl = st.modes.CurrentModeID
 	}
@@ -981,9 +1028,8 @@ func (a *App) renderACPWelcomeLines(st *acpState, width int) []markdownLine {
 		{},
 		{{Text: fitLabel("Quick Start:", width), Style: &accent}},
 		{{Text: fitLabel("  @file / @selection / @diagnostics / @skill: / @mcp:", width), Style: &muted}},
-		{{Text: fitLabel("  /plan  /code  /review  /skills  /mcp  /history  /init", width), Style: &muted}},
-		{{Text: fitLabel("  Header: Hist (sessions) · Skills · MCP · Cfg (setup)", width), Style: &muted}},
-		{{Text: fitLabel("  Transcript: Tab cards · Enter expand · t thoughts · c copy", width), Style: &muted}},
+		{{Text: fitLabel("  /auto  /plan  /bypass  /context  /compact  /history", width), Style: &muted}},
+		{{Text: fitLabel("  Shortcuts: F1 → Help: Keyboard Shortcuts", width), Style: &muted}},
 	}
 	return lines
 }

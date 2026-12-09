@@ -1238,7 +1238,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.lastButtons = buttons
 	prevSuppressed := a.termMouseSuppressed
 	a.termMouseSuppressed &= buttons & termMouseBtnMask
-	if a.drag == "terminalMenu" || a.drag == "pluginPopover" {
+	if a.drag == "terminalMenu" || a.drag == "pluginPopover" || a.drag == "acpDropdown" {
 		if !press {
 			a.drag = ""
 		}

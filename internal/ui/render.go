@@ -140,6 +140,7 @@ func (a *App) draw() {
 	a.resetFrameHitboxes()
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
+		a.closeACPDropdown()
 		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.flushScreen()

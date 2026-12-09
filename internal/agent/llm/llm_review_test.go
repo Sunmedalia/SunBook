@@ -261,7 +261,7 @@ func TestModelCatalogLongestPrefixPricing(t *testing.T) {
 		// Unknown newer family member: context known, price left unknown.
 		{"claude-opus-4-9", 0, 0, 200000},
 		// No substring matching: "my-gpt-4o-proxy" must not resolve to gpt-4o.
-		{"my-gpt-4o-proxy", 0, 0, 128000},
+		{"my-gpt-4o-proxy", 0, 0, defaultUnknownModelContextWindow},
 	}
 	for _, c := range cases {
 		info := ResolveModelInfo(c.id, config.LLMProviderConfig{})

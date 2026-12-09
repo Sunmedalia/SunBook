@@ -8,6 +8,7 @@ import (
 
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/agent/tools"
+	"sunbook/internal/config"
 )
 
 // runSubagent executes a narrow, isolated child agent loop with a clean context
@@ -27,8 +28,8 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 	default:
 		return "", fmt.Errorf("unsupported subagent role %q", req.Role)
 	}
-	if role == "verify" && (strings.ToLower(strings.TrimSpace(parentMode)) != "code" || s.host.ReadOnly()) {
-		return "", fmt.Errorf("subagent role \"verify\" may run commands and is only available when the parent session is in code mode on a writable workspace (current mode: %s); use role \"explore\" or \"review\" instead", parentMode)
+	if role == "verify" && (!config.IsWritableMode(parentMode) || s.host.ReadOnly()) {
+		return "", fmt.Errorf("subagent role \"verify\" may run commands and is only available when the parent session is in auto or bypass mode on a writable workspace (current mode: %s); use role \"explore\" or \"review\" instead", parentMode)
 	}
 	maxSteps := req.MaxSteps
 	if maxSteps <= 0 || maxSteps > 16 {
@@ -66,7 +67,10 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 		mode = "review"
 		rolePrompt = "You are an isolated CODE REVIEW subagent. Audit recent changes and relevant files critically for bugs, race conditions, edge cases, and missing tests. Report concrete actionable findings with file:line citations."
 	case "verify":
-		mode = "code"
+		mode = "auto"
+		if strings.EqualFold(strings.TrimSpace(parentMode), "bypass") {
+			mode = "bypass"
+		}
 		rolePrompt = "You are an isolated VERIFICATION subagent. Inspect diagnostics and run read-only/test verification commands (do NOT edit source files). Report pass/fail results and exact failure outputs."
 	}
 
@@ -138,13 +142,21 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 			break
 		}
 
+		bypass := strings.EqualFold(strings.TrimSpace(parentMode), "bypass")
+		sensPolicy := s.cfg.EffectiveSensitiveFilePolicy()
+		reqPerm := s.cfg.EffectiveRequireCommandPermission()
+		if bypass {
+			sensPolicy = "allow"
+			reqPerm = false
+		}
 		ec := &tools.ExecContext{
 			Host:                     s.host,
 			Mode:                     mode,
 			AgentName:                s.agentName + " (" + role + ")",
 			ScratchDir:               s.scratchDir,
-			SensitiveFilePolicy:      s.cfg.EffectiveSensitiveFilePolicy(),
-			RequireCommandPermission: s.cfg.EffectiveRequireCommandPermission(),
+			SensitiveFilePolicy:      sensPolicy,
+			RequireCommandPermission: reqPerm,
+			BypassPermissions:        bypass,
 			SandboxCommands:          s.cfg.SandboxCommands,
 			AutoLSPVerify:            false,
 			AllowSubagent:            false,
@@ -205,7 +217,7 @@ var subagentDeniedTools = map[string]bool{
 // plan updates, and nested subagents are never included.
 func buildSubagentRegistry(parent *tools.Registry, role string) *tools.Registry {
 	subReg := tools.NewRegistry()
-	for _, spec := range parent.SpecsForMode("code", true) {
+	for _, spec := range parent.SpecsForMode("auto", true) {
 		t, ok := parent.Get(spec.Name)
 		if !ok {
 			continue

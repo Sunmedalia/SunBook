@@ -64,7 +64,12 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		return ToolOutput{IsError: true, Text: fmt.Sprintf("run_command cwd denied: %v", err)}
 	}
 	risk, reason := ClassifyCommandRisk(in.Command)
-	if ec.RequireCommandPermission || risk == RiskHigh {
+	// Bypass mode skips interactive confirmation prompts (workspace read-only and
+	// PathGuard boundaries above still apply). In auto mode, low-risk read-only
+	// commands run directly without nagging prompts, while medium/high-risk commands
+	// follow RequireCommandPermission (high-risk always prompts unless bypassed).
+	needsPrompt := !ec.BypassPermissions && (risk == RiskHigh || (ec.RequireCommandPermission && risk != RiskLow))
+	if needsPrompt {
 		rawIn, _ := json.Marshal(map[string]any{
 			"command": in.Command,
 			"cwd":     cwd,

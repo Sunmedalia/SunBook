@@ -88,6 +88,8 @@ type acpTranscriptBlock struct {
 	Streaming        bool
 	UserToggled      bool
 	RedactedThinking bool
+	Intermediate     bool
+	HasPriorProcess  bool
 	IsError          bool
 	Collapsed        bool
 	Rev              uint64
@@ -315,6 +317,7 @@ type acpState struct {
 	mentionSelected   int
 	mentionTop        int
 	mentionRect       rect
+	dropdown          *acpDropdownMenu
 }
 
 func (a *App) ensureACP() *acpState {
@@ -334,8 +337,31 @@ func (a *App) ensureACP() *acpState {
 			attachDiagnostics: false,
 		}
 		a.acp.agentID, a.acp.agentName, a.acp.agentCfg = a.resolveInitialAgent()
+		if isNativeAgentID(a.acp.agentID) {
+			a.acp.modes = harness.AvailableModes(a.cfg.NativeAgent.EffectiveMode())
+			a.acp.availableCommands = harness.AvailableCommands()
+			a.syncNativeAgentIdleMetadata()
+		}
 	}
 	return a.acp
+}
+
+// syncNativeAgentIdleMetadata populates model, provider, and context window display
+// metadata on a.acp when Native Agent is selected even before the first turn starts.
+func (a *App) syncNativeAgentIdleMetadata() {
+	if a.acp == nil || !isNativeAgentID(a.acp.agentID) {
+		return
+	}
+	na := a.cfg.NativeAgent
+	if len(na.Providers) == 0 {
+		na.Providers = config.DefaultNativeAgentProviders()
+	}
+	pid, pcfg, model := config.ResolveActiveNativeProvider(na, a.cfg.AgentSecrets)
+	a.acp.nativeProviderID = pid
+	a.acp.nativeModel = model
+	if model != "" {
+		a.acp.nativeCtxWindow = llm.ResolveModelInfoWithOverrides(model, pcfg, na.ContextWindow, na.MaxOutputTokens).ContextWindow
+	}
 }
 
 func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
@@ -355,7 +381,7 @@ func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
 		if pid, _, model := config.ResolveActiveNativeProvider(a.cfg.NativeAgent, a.cfg.AgentSecrets); pid != "" && model != "" {
 			// Prefer SunBook Native when explicitly configured with an API key or when no external ACP preset exists.
 			if key, _ := config.ResolveProviderAPIKey(pid, a.cfg.NativeAgent.Providers[pid], a.cfg.AgentSecrets); key != "" || len(a.cfg.Agents) == 0 {
-				return config.NativeAgentID, fmt.Sprintf("SunBook Native (%s)", model), config.AgentConfig{}
+				return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 			}
 		}
 	}
@@ -399,6 +425,7 @@ func (a *App) toggleACPPanel() {
 		if a.focus == "acp" || a.focus == "acpInput" {
 			st.open = false
 			st.maximized = false
+			a.closeACPDropdown()
 			a.focus = a.activeEditorPaneFocus()
 			a.invalidate()
 			return
@@ -436,6 +463,7 @@ func (a *App) closeACPPanel() {
 	a.acp.open = false
 	a.acp.maximized = false
 	a.acp.mentionOpen = false
+	a.closeACPDropdown()
 	if a.focus == "acp" || a.focus == "acpInput" {
 		a.focus = a.activeEditorPaneFocus()
 	}
@@ -526,6 +554,7 @@ func (a *App) chooseACPAgent() {
 
 func (a *App) selectACPAgent(id, name string, cfg config.AgentConfig) {
 	st := a.ensureACP()
+	a.closeACPDropdown()
 	if st.agentID != id {
 		a.stopACPSession(true)
 		st.agentID = id
@@ -750,6 +779,7 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	clear(st.execApproved)
 	st.execPermMu.Unlock()
 	st.permMinimized = false
+	a.closeACPDropdown()
 	a.releaseAllACPTerminals()
 	if st.nativeSession != nil {
 		ns := st.nativeSession
@@ -814,6 +844,7 @@ func (a *App) resetACPWorkspaceState() {
 	st.mentionOpen = false
 	st.mentionItems = nil
 	st.mentionTop = 0
+	a.closeACPDropdown()
 	st.modes = nil
 	st.configOptions = nil
 	st.availableCommands = nil
@@ -1054,7 +1085,11 @@ func (a *App) cancelACPTurn() {
 }
 
 func (a *App) chooseACPMode() {
-	if a.acp == nil || (a.acp.client == nil && a.acp.nativeSession == nil) || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
+	if a.acp == nil || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
+		a.notify("Active agent does not advertise switchable modes")
+		return
+	}
+	if a.acp.client == nil && a.acp.nativeSession == nil && !isNativeAgentID(a.acp.agentID) {
 		a.notify("Active agent does not advertise switchable modes")
 		return
 	}
@@ -1070,47 +1105,12 @@ func (a *App) chooseACPMode() {
 			Label:  lbl,
 			Detail: m.Description,
 			Action: func() {
-				if st.nativeSession == nil && st.client == nil {
-					a.notify("Agent session is no longer active")
-					return
-				}
-				if st.nativeSession != nil {
-					if err := st.nativeSession.SetMode(m.ID); err != nil {
-						a.notify("Switch mode failed: " + err.Error())
-						return
-					}
-					if a.acp != nil && a.acp.modes != nil {
-						a.acp.modes.CurrentModeID = m.ID
-					}
-					a.notify("Native Agent mode switched to " + m.Name)
-					a.invalidate()
-					return
-				}
-				cl, sid, seq := st.client, st.sessionID, st.connectSeq
-				go func() {
-					ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
-					defer cancel()
-					err := cl.SetMode(ctx, sid, m.ID)
-					a.post(func() {
-						if a.acp == nil || a.acp.connectSeq != seq {
-							return
-						}
-						if err != nil {
-							a.notify("Switch mode failed: " + err.Error())
-							return
-						}
-						if a.acp.modes != nil {
-							a.acp.modes.CurrentModeID = m.ID
-						}
-						a.notify("ACP mode switched to " + m.Name)
-						a.invalidate()
-					})
-				}()
+				a.applyACPModeChoice(m.ID, m.Name)
 			},
 		})
 	}
 	a.setModal(&modal{
-		Title:      "ACP Session Mode",
+		Title:      "Agent Session Mode",
 		Compact:    true,
 		AutoHeight: true,
 		Items:      items,
@@ -1766,6 +1766,9 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 			a.finalizeStreamingThoughts()
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, u.MessageID)
 			blk.Streaming = true
+			if !blk.HasPriorProcess && a.turnHasPriorProcess(blk) {
+				blk.HasPriorProcess = true
+			}
 			if blk.Model == "" {
 				blk.Model = st.agentName
 			}
@@ -1803,6 +1806,7 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
 		if u.ToolCall != nil {
 			a.finalizeStreamingThoughts()
+			a.markTurnAssistantsIntermediate()
 			a.applyACPToolCallUpdate(u.ToolCall)
 			a.invalidate()
 		}
@@ -1976,6 +1980,61 @@ func (a *App) finalizeStreamingAssistants() {
 			blk.Rev++
 		}
 	}
+}
+
+// markTurnAssistantsIntermediate marks any assistant text blocks emitted earlier
+// in the current turn (before tool calls or subagents) as intermediate narration
+// so they render softly on the process rail rather than competing with the final result.
+func (a *App) markTurnAssistantsIntermediate() {
+	if a.acp == nil {
+		return
+	}
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk.Kind == acpBlockUser {
+			break
+		}
+		if blk.Kind == acpBlockAssistant {
+			changed := false
+			if !blk.Intermediate {
+				blk.Intermediate = true
+				changed = true
+			}
+			if blk.Streaming {
+				blk.Streaming = false
+				changed = true
+			}
+			if changed {
+				blk.Rev++
+			}
+		}
+	}
+}
+
+// turnHasPriorProcess reports whether the current turn already contains reasoning,
+// tool calls, plan updates, or intermediate assistant narration before exclude.
+func (a *App) turnHasPriorProcess(exclude *acpTranscriptBlock) bool {
+	if a.acp == nil {
+		return false
+	}
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk == exclude {
+			continue
+		}
+		if blk.Kind == acpBlockUser {
+			break
+		}
+		switch blk.Kind {
+		case acpBlockThought, acpBlockToolCall, acpBlockPlan:
+			return true
+		case acpBlockAssistant:
+			if blk.Intermediate {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *App) pushACPInputHistory(prompt string) {

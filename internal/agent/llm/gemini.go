@@ -34,7 +34,7 @@ func (p *GeminiProvider) Kind() string { return "gemini" }
 
 func (p *GeminiProvider) Capabilities() ProviderCapabilities {
 	return ProviderCapabilities{
-		SupportsPromptCache: false,
+		SupportsPromptCache: true,
 		SupportsThinking:    true,
 		SupportsTools:       true,
 		SupportsAffinity:    false,

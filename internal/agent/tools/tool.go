@@ -54,11 +54,12 @@ type SubagentRequest struct {
 // ExecContext provides host services and harness callbacks to a tool execution.
 type ExecContext struct {
 	Host                     agent.HostEnv
-	Mode                     string // "code" | "plan" | "ask" | "review"
+	Mode                     string // "auto" | "plan" | "bypass" | "ask" | "review" (legacy "code" -> "auto")
 	AgentName                string
 	ScratchDir               string
 	SensitiveFilePolicy      string
 	RequireCommandPermission bool
+	BypassPermissions        bool
 	SandboxCommands          bool
 	AutoLSPVerify            bool
 	AllowSubagent            bool
@@ -167,24 +168,35 @@ func (r *Registry) Names() []string {
 	return append([]string(nil), r.order...)
 }
 
-// SpecsForMode returns tool schemas allowed in mode ("code", "plan", "ask", "review").
-// Non-code modes strictly filter out mutating tools at the harness level.
+// SpecsForMode returns tool schemas allowed in mode ("auto", "plan", "bypass",
+// "ask", "review"; legacy "code" maps to "auto"). Built-in tools retain their
+// canonical order while dynamically registered MCP tools are sorted alphabetically
+// so concurrent MCP connects/reconnects never churn the prompt cache prefix.
 func (r *Registry) SpecsForMode(mode string, allowSubagent bool) []llm.ToolSpec {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]llm.ToolSpec, 0, len(r.order))
+	builtins := make([]llm.ToolSpec, 0, len(r.order))
+	var mcpSpecs []llm.ToolSpec
 	for _, name := range r.order {
 		t := r.byID[name]
 		if !AllowedInMode(t, mode, allowSubagent) {
 			continue
 		}
-		out = append(out, llm.ToolSpec{
+		spec := llm.ToolSpec{
 			Name:        t.Name(),
 			Description: t.Description(),
 			InputSchema: t.Schema(),
-		})
+		}
+		if strings.HasPrefix(name, "mcp__") {
+			mcpSpecs = append(mcpSpecs, spec)
+		} else {
+			builtins = append(builtins, spec)
+		}
 	}
-	return out
+	if len(mcpSpecs) > 1 {
+		sort.Slice(mcpSpecs, func(i, j int) bool { return mcpSpecs[i].Name < mcpSpecs[j].Name })
+	}
+	return append(builtins, mcpSpecs...)
 }
 
 // AllowedInMode enforces mode-level capability boundaries deterministically.
@@ -200,7 +212,7 @@ func AllowedInMode(t Tool, mode string, allowSubagent bool) bool {
 		return t.ReadOnly() || t.Name() == "update_plan"
 	case "ask", "review":
 		return t.ReadOnly()
-	default: // "code"
+	default: // "auto", "bypass", legacy "code"
 		return true
 	}
 }
