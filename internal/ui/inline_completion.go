@@ -128,7 +128,7 @@ type inlineCompletionPending struct {
 }
 
 func (a *App) inlineCompletionActive() bool {
-	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.isActiveDocReadOnly() {
+	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.snippetActive() || a.isActiveDocReadOnly() {
 		return false
 	}
 	s := a.inlineCompletion
@@ -143,7 +143,7 @@ func (a *App) inlineCompletionActive() bool {
 }
 
 func (a *App) inlineCompletionPendingActive() bool {
-	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.isActiveDocReadOnly() {
+	if a.modal != nil || a.focus != "editor" || a.completion != nil || a.snippetActive() || a.isActiveDocReadOnly() {
 		return false
 	}
 	p := a.inlineCompletionPending
@@ -288,7 +288,7 @@ func (a *App) effectiveInlineDebounce(cfg *plugin.InlineCompletionConfig) time.D
 }
 
 func (a *App) scheduleInlineCompletion() {
-	if a.focus != "editor" || a.modal != nil || a.isActiveDocReadOnly() || a.comparing() || a.view() == nil {
+	if a.focus != "editor" || a.modal != nil || a.snippetActive() || a.isActiveDocReadOnly() || a.comparing() || a.view() == nil {
 		return
 	}
 	if !a.cfg.InlineCompletionEnabled() {
@@ -327,7 +327,7 @@ func (a *App) triggerInlineCompletion(manual bool) {
 	if !manual && !a.cfg.InlineCompletionEnabled() {
 		return
 	}
-	if !manual && a.completion != nil {
+	if !manual && (a.completion != nil || a.snippetActive()) {
 		return
 	}
 	v := a.view()

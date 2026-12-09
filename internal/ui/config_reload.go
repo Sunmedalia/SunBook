@@ -123,6 +123,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		!reflect.DeepEqual(prev.SSH.Hosts, next.SSH.Hosts)
 	otherChanged := prev.AutoPairs != next.AutoPairs ||
 		prev.RestoreSession != next.RestoreSession ||
+		prev.OverviewRulerEnabled() != next.OverviewRulerEnabled() ||
+		prev.StickyScrollEnabled() != next.StickyScrollEnabled() ||
+		prev.EffectiveStickyScrollMaxLines() != next.EffectiveStickyScrollMaxLines() ||
 		prev.AutoTriggerCompletion() != next.AutoTriggerCompletion() ||
 		prev.LocalCompletionFallback() != next.LocalCompletionFallback() ||
 		prev.InlineCompletionEnabled() != next.InlineCompletionEnabled() ||

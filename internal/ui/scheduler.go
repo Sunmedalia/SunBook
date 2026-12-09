@@ -31,10 +31,13 @@ func (a *App) nextWake(now time.Time) time.Time {
 		add(p.Due)
 	}
 	add(a.search.due)
+	add(a.nextEditorFindWake())
 	add(a.completionDue)
 	add(a.nextCompletionResolveWake())
 	add(a.nextInlineCompletionWake())
 	add(a.nextInlayHintsWake(now))
+	add(a.nextLSPProgressWake(now))
+	add(a.nextDocHighlightWake())
 	if a.message != "" {
 		add(a.messageUntil)
 	}
@@ -147,12 +150,15 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.search.due.IsZero() && !now.Before(a.search.due) {
 		a.startWorkspaceSearch()
 	}
+	a.runScheduledEditorFind(now)
 	if !a.completionDue.IsZero() && !now.Before(a.completionDue) {
 		a.runScheduledCompletion()
 	}
 	a.runScheduledCompletionResolve(now)
 	a.runScheduledInlineCompletion(now)
 	a.runScheduledInlayHints(now)
+	a.runScheduledLSPProgress(now)
+	a.runScheduledDocHighlight(now)
 	if a.message != "" && !now.Before(a.messageUntil) {
 		a.message = ""
 		a.invalidate()

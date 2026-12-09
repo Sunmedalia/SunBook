@@ -14,7 +14,7 @@ func TestBuildLinuxSandboxPolicyBoundaries(t *testing.T) {
 			Command: []string{"python3", "-B", "main.py"},
 		},
 	}
-	pol := buildLinuxSandboxPolicy(entry, "/usr/bin/python3", "/tmp/sunbook-scratch")
+	pol := buildLinuxSandboxPolicy(entry, "/usr/bin/python3", entry.Manifest.Command[1:], "/tmp/sunbook-scratch")
 	if pol.AllowNetwork {
 		t.Fatal("network should be blocked by default")
 	}
@@ -54,7 +54,7 @@ func TestBuildLinuxSandboxPolicyBoundaries(t *testing.T) {
 	}
 
 	entry.Manifest.Permissions = []string{Network}
-	netPol := buildLinuxSandboxPolicy(entry, "/usr/bin/python3", "/tmp/sunbook-scratch")
+	netPol := buildLinuxSandboxPolicy(entry, "/usr/bin/python3", entry.Manifest.Command[1:], "/tmp/sunbook-scratch")
 	if !netPol.AllowNetwork || !slices.Contains(netPol.ROFiles, "/etc/resolv.conf") {
 		t.Fatalf("network policy missing DNS access: %+v", netPol)
 	}

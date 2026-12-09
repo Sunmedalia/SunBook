@@ -20,7 +20,7 @@ SunBook 插件是通过标准输入、标准输出通信的独立进程，适合
 
 商店和插件详情提供 **[ ] Use gh-proxy for downloads** 勾选项，默认关闭。启用后目录及安装包均通过 `https://gh-proxy.com/` 加速，重启后保留选择，也可配置 `"pluginUseGHProxy": true`。目录加载前即可勾选，切换时取消旧目录请求并按新方式重新加载；下载中的安装任务保持开始时的下载方式。代理失败会提示错误，可重试或取消勾选切回直连。代理下载继续执行 SHA-256 及安装包校验；该选项仅用于公开插件下载，不修改 Git 或系统代理设置。
 
-默认目录（`schemaVersion: 2`，`index-v2.json`）与多平台 ZIP 安装包托管于 [SunBook-plugins](https://github.com/Sunmedalia/SunBook-plugins)，官方 6 款插件（AI Complete、AI Explain、Markdown Tools、Send to Terminal、System Monitor、Text Tools）均已提供**零外部运行时依赖的原生 Go 可执行文件**（按宿主 `GOOS/GOARCH` 自动匹配 `darwin/arm64`、`darwin/amd64`、`linux/arm64`、`linux/amd64`）。若默认 `index-v2.json` 尚未发布（HTTP 404），宿主会自动回退至旧版 `index.json`（`schemaVersion: 1`），旧版客户端与自定义 v1 目录保持完全兼容。`F1 → Plugins: Show Store` 可重新打开已加载目录。安装在后台执行，编辑器可继续使用；HTTP 错误、超时、包校验失败会显示错误，可重新打开商店重试。
+默认目录（`schemaVersion: 2`，`index-v2.json`）与多平台 ZIP 安装包托管于 [SunBook-plugins](https://github.com/Sunmedalia/SunBook-plugins)，官方 6 款插件（AI Complete、AI Explain、Markdown Tools、Send to Terminal、System Monitor、Text Tools）均提供**零外部运行时依赖的原生 Go 可执行文件**（按宿主 `GOOS/GOARCH` 自动匹配 `darwin/arm64`、`darwin/amd64`、`linux/arm64`、`linux/amd64`、`windows/amd64`、`windows/arm64`，并在 `windows/arm64` 缺少原生条目时自动回退至 `windows/amd64`），3 款声明式 LSP 插件（`lsp-rust`、`lsp-clangd`、`lsp-java`）提供全平台通用 ZIP。若默认 `index-v2.json` 尚未发布（HTTP 404），宿主会自动回退至旧版 `index.json`（`schemaVersion: 1`），旧版客户端与自定义 v1 目录保持完全兼容。`F1 → Plugins: Show Store` 可重新打开已加载目录。安装在后台执行，编辑器可继续使用；HTTP 错误、超时、包校验失败会显示错误，可重新打开商店重试。
 
 下载只接受 HTTPS GitHub 地址及受限重定向，目录上限 1MiB，ZIP 下载及解压总量分别最多 64MiB；校验 SHA-256 后拒绝路径穿越、符号链接、特殊文件、重复路径和超量条目，再校验插件 ID、名称、版本与 API。临时目录自动清理，最终安装复用本地安装的原子目录切换和完整包审核。下载安装不会执行插件、安装 Python 依赖或自动启用。
 
@@ -87,6 +87,15 @@ Python 示例默认不生成 `__pycache__`，HOME、TMPDIR、TEMP/TMP 和 XDG �
 - **文件系统隔离（ABI v1+）**：仅允许只读访问自身插件包与系统运行时目录（`/usr`、`/bin`、`/sbin`、`/lib*`、`/etc/ssl`、自定义 Python 运行时库等），仅允许读写独立临时 `scratch` 目录与 `/dev/null`；插件及其子进程均继承规则，不能读取用户文档或篡改已安装包。
 - **网络与 IPC 隔离（ABI v4+ / v6+）**：未声明 `network` 权限时，ABI v4+（内核 ≥ 6.7）阻止未授权 TCP 连接/绑定，ABI v6+ 同时隔离跨沙箱抽象 Unix socket 与信号；ABI v1–v3 仅限制文件访问。
 - **旧内核降级与透明标注**：若内核未启用 Landlock，宿主保持进程隔离运行，并在审核弹窗与健康面板明确标示实际保护级别（`Landlock ABI vN` 或 `Process only (Landlock unavailable)`），不会隐瞒隔离范围。
+
+### Windows 自动识别与进程隔离
+
+在 Windows 上，SunBook 对商店插件、本地目录与外部 LSP 提供自动识别能力，并透明标示隔离边界：
+
+- **商店平台自动识别**：Plugin Store 按运行中的 `GOOS/GOARCH` 自动选择 `windows/amd64` 或 `windows/arm64` 原生 `.exe` 安装包；在 Windows ARM64 上若遇到仅发布 `windows/amd64` 的第三方插件，自动回退使用 `windows/amd64`（通过 Windows x64 模拟运行）。
+- **本地与跨平台包入口自动识别**：当 `plugin.json` 的 `command` 或声明式 LSP 相对路径写成 `"./my-plugin"` 时，Windows 优先匹配同目录下的原生 PE `.exe`（不会自动解析为 `.cmd`/`.bat` 批处理，避免 `cmd.exe` 参数注入风险），再回退无后缀文件；即使同一插件目录同时包含 Unix 二进制与 Windows `.exe`，也不会误执行 Unix 二进制。
+- **旧版 Python 插件自动回退**：清单声明 `"command": ["python3", ...]` 时，Windows 宿主自动跳过 Microsoft Store 假占位别名（`WindowsApps` stub），依次探测并校验真实 `python3` → `python` → `py -3`（强制确认 Python 3），便于兼容 `examples/` 与 v1 目录插件。
+- **进程隔离边界**：插件子进程使用 `CREATE_NO_WINDOW` 启动并绑定至 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），宿主过滤环境变量、隔离临时 `HOME`/`USERPROFILE`/`APPDATA`/`TEMP`，且校验文件时通过 `FILE_FLAG_OPEN_REPARSE_POINT` 拒绝符号链接与 Junction。Windows 当前不提供 OS 级文件系统或网络沙箱，侧边栏详情与权限审核弹窗均明确标注 `process` / `Process only; network unrestricted`，启用前请仅信任已审核的插件包。
 
 ### 从旧版 WASI（`"runtime": "wasm"`）插件迁移
 
@@ -184,10 +193,16 @@ make build-plugins
 ./sunbook --check-plugin dist/plugins/text-tools
 ```
 
-生成多平台 ZIP 与 `schemaVersion: 2` 商店目录（正式发布优先使用 `.github/workflows/plugins-release.yml`；本地手动打包全部 4 平台请在 macOS 上执行并传入 `--darwin-cgo` 以保证 `system-monitor` 包含原生 Mach 每核指标）：
+生成多平台 ZIP 与 `schemaVersion: 2` 商店目录（正式发布优先使用 `.github/workflows/plugins-release.yml`；本地手动打包全部 6 平台请在 macOS 上执行并传入 `--darwin-cgo` 以保证 `system-monitor` 包含原生 Mach 每核指标）：
 
 ```sh
-go run ./cmd/pluginpack package --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 --darwin-cgo --output dist/marketplace
+go run ./cmd/pluginpack package --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64 --darwin-cgo --output dist/marketplace
+```
+
+也可在任意平台单独交叉编译 Windows 本地插件目录（产出含 `<id>.exe` 的可执行插件包）：
+
+```sh
+make build-plugins-windows
 ```
 
 `sunbookplugin.SelectedText(doc, sel)` 自动规范化反向选区并校验 UTF-8 字节边界；SDK 内置 4 MiB 帧校验、能力/结果校验与 handler `panic` 恢复（写入 `stderr` 而不污染 `stdout` 协议流）。
@@ -292,6 +307,8 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - 命令响应可返回 `terminal` 对象（不能与 `edits` 或 `preview` 同时使用），字段见 [result-v1.schema.json](plugins/result-v1.schema.json)：
   - `text`（必填）：待发送的 UTF-8 文本，最多 256 KiB，不含 NUL。宿主在写入 PTY 前自动移除原始 ESC、Bracketed Paste 结束标记（`\x1b[200~`/`\x1b[201~`）及不安全控制字符，保留 Tab、换行和 Unicode。
   - `agentText`（可选）：当目标终端被识别为 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose 等，或列入 `agentTerminalIds`）时优先使用的替代文本，适用于多终端选择弹窗按目标自动切换格式。
+  - `shellTexts`（可选）：按 Shell 族提供差异化投递文本的对象，仅允许键 `"posix"`、`"powershell"`、`"cmd"`，每个值均为非空 UTF-8 文本（最多 256 KiB，不含 NUL）。宿主对非 Agent 目标终端的 `shell` 名称取基名、去掉前导 `-` 及 `.exe` 后缀并转小写后映射：`bash`/`zsh`/`sh`/`fish`/`ash`/`dash`/`ksh`/`csh`/`tcsh` → `posix`，`pwsh`/`powershell` → `powershell`，`cmd` → `cmd`；无法识别的 Shell 回退使用 `text`。同样适用于 `startIfNeeded` 新建终端（按宿主 `effectiveShell()` 映射）。
+  - `shellErrors`（可选）：按同一套 Shell 族键（`"posix"`、`"powershell"`、`"cmd"`）声明拒绝向某类 Shell 投递的原因，每个值均为单行非空 UTF-8 文本（最多 1024 字节，不含控制字符）。对于非 Agent 目标，`shellErrors[family]` 优先于 `shellTexts[family]`，命中时宿主在选择器中标注不兼容并在选中或新建该类 Shell 时拒绝发送并提示原因（不影响其他兼容终端或 Agent 正常投递）。
   - `terminalId`（可选）：指定目标终端会话编号；省略或为 `0` 时按 `targetMode` / 当前活动终端解析。
   - `agentTerminalIds`（可选）：最多 64 个正整数终端编号，用于插件补充标记自定义 Agent 终端，使其在多终端选择弹窗中按 Agent 筛选、标注并使用 `agentText`。
   - `targetMode`（可选）：`auto`、`agent` 或 `shell`。设为 `agent` 时优先定位当前正在运行的 Agent 终端；多个 Agent 同时运行时仅列出 Agent 供选择。

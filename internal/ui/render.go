@@ -229,7 +229,13 @@ func (a *App) draw() {
 	a.drawTabDrop()
 	if !zenEditor {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
-		if a.focus == "editor" && !a.comparing() && a.isActivePreview() && !a.readOnly {
+		if a.focus == "editor" && !a.comparing() && a.editorFind != nil && a.editorFind.FocusedField != findFieldNone {
+			if a.editorFind.ReplaceMode {
+				hint = "Replace · Enter Replace · Alt+A All · Alt+Enter Multi-cursor · Alt+C/W/R/L Options · Tab Field · Esc Close"
+			} else {
+				hint = "Find · Enter/⇧Enter Next/Prev · Alt+Enter Multi-cursor · Alt+C/W/R/L Options · Ctrl+H Replace · Esc Close"
+			}
+		} else if a.focus == "editor" && !a.comparing() && a.isActivePreview() && !a.readOnly {
 			hint = "Read-only preview · click file or tab again to edit · Ctrl+C Copy · Ctrl+F Find"
 		}
 		switch a.focus {
@@ -566,6 +572,7 @@ func (a *App) drawEditorPane(p *pane) {
 	r := p.BodyRect
 	if v == nil || r.W <= 0 || r.H <= 0 {
 		p.EditorRows = nil
+		p.StickyLines = nil
 		a.syncEditorRenderMirror(p)
 		return
 	}
@@ -618,6 +625,13 @@ func (a *App) drawEditorPane(p *pane) {
 	}
 	diags := a.cachedDiagnostics(v.Doc)
 	gutterDiff := a.editorGitGutter(v.Doc)
+	edFind := a.editorFindForDoc(v.Doc)
+	snipActive, snipInactive := a.snippetSpansForDoc(v.Doc)
+	docHL := a.activeDocHighlightSpans(v.Doc)
+	var findScopes []text.Mark
+	if edFind != nil && edFind.InSelection && b.Marks().HasMarks() {
+		findScopes = b.Marks().All(editorFindScopeNamespace)
+	}
 	blameText := ""
 	if isActivePane {
 		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
@@ -740,6 +754,29 @@ func (a *App) drawEditorPane(p *pane) {
 		hasInlays := len(dr.Inlays) > 0
 		it := newGraphemeIter(rc, b, row, line, dr.StartByte, dr.EndByte)
 		spanIdx := sort.Search(len(hl.Spans), func(i int) bool { return hl.Spans[i].End > segOffset })
+		findIdx := 0
+		if edFind != nil && len(edFind.Matches) > 0 {
+			findIdx = sort.Search(len(edFind.Matches), func(i int) bool {
+				m := edFind.Matches[i]
+				return m.End > segOffset || (m.Start == m.End && m.Start >= segOffset)
+			})
+		}
+		scopeIdx := 0
+		if len(findScopes) > 0 {
+			scopeIdx = sort.Search(len(findScopes), func(i int) bool { return findScopes[i].End > segOffset })
+		}
+		snipActIdx := 0
+		if len(snipActive) > 0 {
+			snipActIdx = sort.Search(len(snipActive), func(i int) bool { return snipActive[i].End > segOffset })
+		}
+		snipInactIdx := 0
+		if len(snipInactive) > 0 {
+			snipInactIdx = sort.Search(len(snipInactive), func(i int) bool { return snipInactive[i].End > segOffset })
+		}
+		docHLIdx := 0
+		if len(docHL) > 0 {
+			docHLIdx = sort.Search(len(docHL), func(i int) bool { return docHL[i].End > segOffset })
+		}
 
 		for it.next() {
 			lo, hi := it.lo, it.hi
@@ -787,6 +824,24 @@ func (a *App) drawEditorPane(p *pane) {
 				if row == current && isActivePane {
 					style = style.Background(a.colors.line)
 				}
+			}
+			if len(findScopes) > 0 && editorFindScopeAt(findScopes, pos, &scopeIdx) && !a.usesTerminalPalette() {
+				style = style.Background(mix(style.GetBackground(), a.colors.info, 8))
+			}
+			if len(docHL) > 0 {
+				if kind := docHighlightKindAt(docHL, pos, lineOffset+hi, &docHLIdx); kind > 0 {
+					style = a.applyDocHighlightStyle(style, kind)
+				}
+			}
+			if edFind != nil {
+				if matched, active := editorFindMatchAt(edFind, pos, lineOffset+hi, &findIdx); matched {
+					style = a.applyFindMatchStyle(style, active, edFind.ReplaceMode && edFind.RegexErr == "")
+				}
+			}
+			if len(snipActive) > 0 && snippetSpanAt(snipActive, pos, lineOffset+hi, &snipActIdx) {
+				style = a.applySnippetStopStyle(style, true)
+			} else if len(snipInactive) > 0 && snippetSpanAt(snipInactive, pos, lineOffset+hi, &snipInactIdx) {
+				style = a.applySnippetStopStyle(style, false)
 			}
 			if sev := rowDiagnostics.severityAt(pos); sev > 0 {
 				style = style.Underline(tcell.UnderlineStyleCurly, a.diagnosticColor(sev))
@@ -909,11 +964,16 @@ func (a *App) drawEditorPane(p *pane) {
 		}
 	}
 
+	stickyScopes := a.computeStickyScopes(v, r.H, rows)
+	a.drawStickyScroll(p, v, r, gutter, tabSize, left, textRight, stickyScopes)
+
 	if sbW > 0 {
-		a.drawContentScrollbarForPane(r, &v.Top, b.LineCount(), "editor", max(0, a.legacyGroupIndex(p)), p.ID)
+		a.drawEditorScrollbarWithOverview(r, v, max(0, a.legacyGroupIndex(p)), p.ID, diags, gutterDiff, edFind)
 	}
 	a.syncEditorRenderMirror(p)
-	if isActivePane && a.focus == "editor" && a.modal == nil && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y && cursorY < r.Y+r.H {
+	findFocused := a.editorFind != nil && a.editorFind.FocusedField != findFieldNone
+	stickyH := len(p.StickyLines)
+	if isActivePane && a.focus == "editor" && a.modal == nil && !findFocused && cursorX >= r.X+gutter && cursorX < textRight && cursorY >= r.Y+stickyH && cursorY < r.Y+r.H {
 		a.screen.ShowCursor(cursorX, cursorY)
 	}
 }
@@ -921,6 +981,9 @@ func (a *App) drawEditorPane(p *pane) {
 func (a *App) drawInlineVirtualItem(r rect, y, gutter, col, left, textRight, tabSize int, iv editor.InlineVirtual, lineStyle tcell.Style) int {
 	if iv.Kind == editor.InlineVirtualGhost {
 		return a.drawVirtualTextRun(r, y, gutter, col, left, textRight, tabSize, iv.Text, a.inlineGhostStyle(lineStyle))
+	}
+	if iv.Kind == editor.InlineVirtualReplacePreview {
+		return a.drawVirtualTextRun(r, y, gutter, col, left, textRight, tabSize, iv.Text, a.replacePreviewStyle(lineStyle))
 	}
 	if iv.PaddingLeft {
 		xx := r.X + gutter + col - left
@@ -984,36 +1047,79 @@ func (a *App) inlayHintStyle(lineStyle tcell.Style, hintKind int) tcell.Style {
 	return st
 }
 
-// inlayProviderForDoc returns an editor.InlayProvider backed by Buffer.Marks("lsp.inlay").
-// Returns nil when no inlay hints are enabled or present so DisplayMap takes the fast path.
+func (a *App) applyFindMatchStyle(style tcell.Style, active, replacing bool) tcell.Style {
+	if a.usesTerminalPalette() {
+		if active {
+			st := style.Foreground(a.colors.warning).Bold(true).Reverse(true)
+			if replacing {
+				st = st.StrikeThrough(true)
+			}
+			return st
+		}
+		return style.Underline(tcell.UnderlineStyleDotted, a.colors.warning)
+	}
+	bg := style.GetBackground()
+	if active {
+		tint := a.colors.warning
+		if replacing {
+			tint = a.colors.danger
+			style = style.StrikeThrough(true)
+		}
+		return style.Background(mix(bg, tint, 36)).Bold(true)
+	}
+	return style.Background(mix(bg, a.colors.warning, 20))
+}
+
+func (a *App) replacePreviewStyle(lineStyle tcell.Style) tcell.Style {
+	if a.usesTerminalPalette() {
+		return lineStyle.Foreground(a.colors.success).Bold(true).Underline(true)
+	}
+	bg := mix(lineStyle.GetBackground(), a.colors.success, 20)
+	return lineStyle.Foreground(a.colors.success).Background(bg).Bold(true)
+}
+
+// inlayProviderForDoc returns an editor.InlayProvider backed by Buffer.Marks("lsp.inlay")
+// plus any active inline Find/Replace preview on d.
+// Returns nil when neither is present so DisplayMap takes the fast path.
 func (a *App) inlayProviderForDoc(d *editor.Document) editor.InlayProvider {
-	if d == nil || d.Buffer == nil || !a.inlayHintsEnabled() {
+	if d == nil || d.Buffer == nil {
 		return nil
 	}
+	hasHints := false
 	marks := d.Buffer.Marks()
-	if !marks.HasMarks() {
-		return nil
+	if a.inlayHintsEnabled() && marks.HasMarks() && len(marks.All("lsp.inlay")) > 0 {
+		hasHints = true
 	}
-	// Quick check whether this buffer has any inlay hint marks at all.
-	if len(marks.All("lsp.inlay")) == 0 {
+	hasReplacePreview := a.editorFind != nil && a.editorFind.Doc == d && a.editorFind.ReplaceMode && a.editorFind.resultsFresh(d.Buffer) && a.editorFind.hasActiveMatch() && a.editorFind.RegexErr == ""
+	if !hasHints && !hasReplacePreview {
 		return nil
 	}
 	b := d.Buffer
 	return func(row int) []editor.InlineVirtual {
-		start := b.LineStart(row)
-		end := b.LineEnd(row)
-		found := marks.Query(start, end, "lsp.inlay")
-		if len(found) == 0 {
-			return nil
-		}
-		out := make([]editor.InlineVirtual, 0, len(found))
-		for _, m := range found {
-			iv, ok := m.Data.(editor.InlineVirtual)
-			if !ok {
-				continue
+		var out []editor.InlineVirtual
+		if hasHints {
+			start := b.LineStart(row)
+			end := b.LineEnd(row)
+			found := marks.Query(start, end, "lsp.inlay")
+			if len(found) > 0 {
+				out = make([]editor.InlineVirtual, 0, len(found)+1)
+				for _, m := range found {
+					iv, ok := m.Data.(editor.InlineVirtual)
+					if !ok {
+						continue
+					}
+					iv.ByteOffset = max(0, min(m.Start-start, end-start))
+					out = append(out, iv)
+				}
 			}
-			iv.ByteOffset = max(0, min(m.Start-start, end-start))
-			out = append(out, iv)
+		}
+		if hasReplacePreview {
+			if prev, ok := a.editorFindReplacePreviewForRow(d, row); ok {
+				out = append(out, prev)
+			}
+		}
+		if len(out) == 0 {
+			return nil
 		}
 		sort.SliceStable(out, func(i, j int) bool {
 			return out[i].ByteOffset < out[j].ByteOffset

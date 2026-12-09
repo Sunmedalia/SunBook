@@ -11,6 +11,7 @@ import (
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -622,5 +623,105 @@ func TestEditorToolbarPluginButtonsCapPriorityAndNoLeftStarvation(t *testing.T) 
 	_, order = row0Buttons(120)
 	if len(order) != 0 {
 		t.Fatalf("expected zero-width toolbar label skipped, got %v", order)
+	}
+}
+
+func TestPayloadForTargetResolvesAgentShellTextsAndShellErrors(t *testing.T) {
+	act := &plugin.TerminalAction{
+		Text:      "default-payload ",
+		AgentText: "@agent-ref ",
+		ShellTexts: map[string]string{
+			"powershell": `'C:\My Name\a.go' `,
+			"posix":      `'/c/My Name/a.go' `,
+		},
+		ShellErrors: map[string]string{
+			"cmd": "cannot quote % for cmd.exe",
+		},
+	}
+	if got, errMsg := payloadForTarget("cmd.exe", true, act); got != "@agent-ref " || errMsg != "" {
+		t.Fatalf("agent target = (%q, %q), want (@agent-ref, empty)", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget(`C:\Program Files\PowerShell\7\pwsh.exe`, false, act); got != `'C:\My Name\a.go' ` || errMsg != "" {
+		t.Fatalf("pwsh target = (%q, %q), want PowerShell quoted path", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("powershell.exe", false, act); got != `'C:\My Name\a.go' ` || errMsg != "" {
+		t.Fatalf("powershell target = (%q, %q), want PowerShell quoted path", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("/bin/-zsh", false, act); got != `'/c/My Name/a.go' ` || errMsg != "" {
+		t.Fatalf("posix target = (%q, %q), want POSIX quoted path", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget(`C:\Windows\System32\cmd.exe`, false, act); got != "" || errMsg != "cannot quote % for cmd.exe" {
+		t.Fatalf("cmd target = (%q, %q), want cmd refusal error", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("conhost.exe", false, act); got != "default-payload " || errMsg != "" {
+		t.Fatalf("unknown shell target = (%q, %q), want default fallback", got, errMsg)
+	}
+	if got, errMsg := payloadForTarget("", false, nil); got != "" || errMsg != "" {
+		t.Fatalf("nil action = (%q, %q), want empty", got, errMsg)
+	}
+
+	// confirmStartAndDeliver uses a.effectiveShell() for ShellTexts / ShellErrors.
+	appCmd := newConfiguredTestApp(t, config.Default(), "")
+	appCmd.cfg.Shell = `C:\Windows\System32\cmd.exe`
+	out := &pluginOutcome{name: "Send to Terminal"}
+	appCmd.confirmStartAndDeliver(act, out, false, "editor")
+	if len(appCmd.terminals) != 0 || appCmd.modal != nil || !strings.Contains(appCmd.message, "cannot quote % for cmd.exe") {
+		t.Fatalf("expected cmd.exe ShellErrors refusal without opening modal/terminal, got terminals=%d modal=%v message=%q", len(appCmd.terminals), appCmd.modal, appCmd.message)
+	}
+
+	appPwsh := newConfiguredTestApp(t, config.Default(), "")
+	appPwsh.cfg.Shell = `C:\Program Files\PowerShell\7\pwsh.exe`
+	appPwsh.confirmStartAndDeliver(act, out, false, "editor")
+	if appPwsh.modal == nil {
+		t.Fatal("expected confirmation modal for new pwsh terminal")
+	}
+	joinedBody := strings.Join(appPwsh.modal.Body, "\n")
+	if !strings.Contains(joinedBody, `'C:\My Name\a.go'`) {
+		t.Fatalf("expected new pwsh terminal preview to use PowerShell ShellTexts, got:\n%s", joinedBody)
+	}
+
+	// choosePluginTerminal previews the active/first compatible candidate's shell
+	// payload with a per-target note and marks "+ Start New Terminal" when
+	// a.effectiveShell() hits ShellErrors.
+	actChooser := &plugin.TerminalAction{
+		Text:          "generic-fallback ",
+		AgentText:     "@agent-ref ",
+		StartIfNeeded: true,
+		ShellTexts: map[string]string{
+			"posix":      `'/c/My Name/a.go' `,
+			"powershell": `'C:\My Name\a.go' `,
+		},
+		ShellErrors: map[string]string{
+			"cmd": "cannot quote % for cmd.exe",
+		},
+	}
+	appChooser := newConfiguredTestApp(t, config.Default(), "")
+	appChooser.cfg.Shell = `C:\Windows\System32\cmd.exe`
+	bashTab := &terminalTab{id: 1}
+	cmdTab := &terminalTab{id: 2}
+	appChooser.terminalActive = bashTab
+	appChooser.choosePluginTerminal([]runningTerminal{
+		{tab: cmdTab, info: terminal.Inspection{Shell: "cmd.exe", Foreground: "cmd.exe"}},
+		{tab: bashTab, info: terminal.Inspection{Shell: "bash.exe", Foreground: "bash.exe"}},
+	}, actChooser, out, "", "editor")
+	if appChooser.modal == nil {
+		t.Fatal("expected chooser modal")
+	}
+	chooserBody := strings.Join(appChooser.modal.Body, "\n")
+	if !strings.Contains(chooserBody, `'/c/My Name/a.go'`) || !strings.Contains(chooserBody, "quoted per target shell") {
+		t.Fatalf("expected chooser preview to show active bash ShellTexts and per-shell note, got:\n%s", chooserBody)
+	}
+	foundNewUnsupported := false
+	foundCmdUnsupported := false
+	for _, it := range appChooser.modal.Items {
+		if it.Label == "+ Start New Terminal" && strings.Contains(it.Detail, "unsupported path for shell") {
+			foundNewUnsupported = true
+		}
+		if strings.HasPrefix(it.Label, "2 ·") && strings.Contains(it.Detail, "unsupported path for shell") {
+			foundCmdUnsupported = true
+		}
+	}
+	if !foundNewUnsupported || !foundCmdUnsupported {
+		t.Fatalf("expected unsupported marker on cmd entry and + Start New Terminal, items=%+v", appChooser.modal.Items)
 	}
 }

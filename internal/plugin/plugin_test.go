@@ -205,7 +205,7 @@ func TestPluginHelper(t *testing.T) {
 				if len(inv.Terminals) > 0 {
 					msg += ":" + inv.Terminals[0].Agent
 				}
-				result = Result{Message: msg, Terminal: &TerminalAction{TerminalID: 1, Text: "echo hi", AgentText: "```go\nhi\n```", Focus: true, TargetMode: "auto"}}
+				result = Result{Message: msg, Terminal: &TerminalAction{TerminalID: 1, Text: "echo hi", AgentText: "```go\nhi\n```", ShellTexts: map[string]string{"posix": "'hi'", "powershell": "'hi'"}, ShellErrors: map[string]string{"cmd": "unsafe cmd path"}, Focus: true, TargetMode: "auto"}}
 			case "terminal-only-count":
 				var inv Invocation
 				_ = json.Unmarshal(req.Params, &inv)
@@ -220,6 +220,14 @@ func TestPluginHelper(t *testing.T) {
 				result = Result{Terminal: &TerminalAction{Text: strings.Repeat("x", MaxTerminalText+1)}}
 			case "terminal-bad-agent-ids":
 				result = Result{Terminal: &TerminalAction{Text: "hi", AgentTerminalIDs: []int{0}}}
+			case "terminal-bad-shell-texts-key":
+				result = Result{Terminal: &TerminalAction{Text: "hi", ShellTexts: map[string]string{"bogus": "hi"}}}
+			case "terminal-bad-shell-texts-nul":
+				result = Result{Terminal: &TerminalAction{Text: "hi", ShellTexts: map[string]string{"posix": "a\x00b"}}}
+			case "terminal-bad-shell-errors-key":
+				result = Result{Terminal: &TerminalAction{Text: "hi", ShellErrors: map[string]string{"bogus": "err"}}}
+			case "terminal-bad-shell-errors-ctrl":
+				result = Result{Terminal: &TerminalAction{Text: "hi", ShellErrors: map[string]string{"cmd": "bad\nline"}}}
 			case "terminal-with-edits":
 				result = Result{Terminal: &TerminalAction{Text: "hi"}, Edits: []Edit{{Start: 0, End: 0, Text: "x"}}}
 			case "log-flood":

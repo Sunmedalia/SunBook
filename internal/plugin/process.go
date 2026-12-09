@@ -22,6 +22,7 @@ import (
 )
 
 const MaxTerminalText = 256 * 1024
+const MaxShellErrorBytes = 1024
 const MaxInlineCompletionText = 8 * 1024
 const MaxInlineCompletionLines = 32
 const MaxInlineCompletionItems = 3
@@ -103,30 +104,34 @@ type Edit struct {
 	Text  string `json:"text"`
 }
 type TerminalAction struct {
-	TerminalID       int    `json:"terminalId,omitempty"`
-	AgentTerminalIDs []int  `json:"agentTerminalIds,omitempty"`
-	Text             string `json:"text"`
-	AgentText        string `json:"agentText,omitempty"`
-	Submit           bool   `json:"submit,omitempty"`
-	Focus            bool   `json:"focus,omitempty"`
-	BracketedPaste   *bool  `json:"bracketedPaste,omitempty"`
-	ChooseTarget     bool   `json:"chooseTarget,omitempty"`
-	StartIfNeeded    bool   `json:"startIfNeeded,omitempty"`
-	TargetMode       string `json:"targetMode,omitempty"`
+	TerminalID       int               `json:"terminalId,omitempty"`
+	AgentTerminalIDs []int             `json:"agentTerminalIds,omitempty"`
+	Text             string            `json:"text"`
+	AgentText        string            `json:"agentText,omitempty"`
+	ShellTexts       map[string]string `json:"shellTexts,omitempty"`
+	ShellErrors      map[string]string `json:"shellErrors,omitempty"`
+	Submit           bool              `json:"submit,omitempty"`
+	Focus            bool              `json:"focus,omitempty"`
+	BracketedPaste   *bool             `json:"bracketedPaste,omitempty"`
+	ChooseTarget     bool              `json:"chooseTarget,omitempty"`
+	StartIfNeeded    bool              `json:"startIfNeeded,omitempty"`
+	TargetMode       string            `json:"targetMode,omitempty"`
 }
 
 func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
 	var fields struct {
-		TerminalID       int     `json:"terminalId"`
-		AgentTerminalIDs []int   `json:"agentTerminalIds"`
-		Text             *string `json:"text"`
-		AgentText        string  `json:"agentText"`
-		Submit           bool    `json:"submit"`
-		Focus            bool    `json:"focus"`
-		BracketedPaste   *bool   `json:"bracketedPaste"`
-		ChooseTarget     bool    `json:"chooseTarget"`
-		StartIfNeeded    bool    `json:"startIfNeeded"`
-		TargetMode       string  `json:"targetMode"`
+		TerminalID       int               `json:"terminalId"`
+		AgentTerminalIDs []int             `json:"agentTerminalIds"`
+		Text             *string           `json:"text"`
+		AgentText        string            `json:"agentText"`
+		ShellTexts       map[string]string `json:"shellTexts"`
+		ShellErrors      map[string]string `json:"shellErrors"`
+		Submit           bool              `json:"submit"`
+		Focus            bool              `json:"focus"`
+		BracketedPaste   *bool             `json:"bracketedPaste"`
+		ChooseTarget     bool              `json:"chooseTarget"`
+		StartIfNeeded    bool              `json:"startIfNeeded"`
+		TargetMode       string            `json:"targetMode"`
 	}
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
@@ -138,6 +143,8 @@ func (t *TerminalAction) UnmarshalJSON(raw []byte) error {
 	t.AgentTerminalIDs = fields.AgentTerminalIDs
 	t.Text = *fields.Text
 	t.AgentText = fields.AgentText
+	t.ShellTexts = fields.ShellTexts
+	t.ShellErrors = fields.ShellErrors
 	t.Submit = fields.Submit
 	t.Focus = fields.Focus
 	t.BracketedPaste = fields.BracketedPaste
@@ -385,16 +392,20 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 	}
 	argv := entry.Manifest.Command
 	executable := argv[0]
+	args := append([]string(nil), argv[1:]...)
 	if filepath.IsAbs(executable) || strings.ContainsAny(executable, `/\`) {
 		if !filepath.IsAbs(executable) {
 			executable = filepath.Join(entry.Directory, filepath.FromSlash(executable))
 		}
-		if goruntime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(executable), ".exe") {
-			if _, statErr := os.Stat(executable); statErr != nil {
-				if _, exeErr := os.Stat(executable + ".exe"); exeErr == nil {
-					executable += ".exe"
-				}
-			}
+		executable = resolveRelativeExecutableForOS(goruntime.GOOS, executable, os.Stat)
+	} else if goruntime.GOOS == "windows" && strings.EqualFold(executable, "python3") {
+		pyExe, prefixArgs, ok := resolveWindowsPython3(ctx)
+		if !ok {
+			return nil, errors.New("python3 runtime not found on Windows; install Python 3 (python3, python, or py -3) or install the native Go plugin from Store")
+		}
+		executable = pyExe
+		if len(prefixArgs) > 0 {
+			args = append(prefixArgs, args...)
 		}
 	} else {
 		var err error
@@ -402,6 +413,7 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 			ToolID:            executable,
 			Primary:           toolpath.Candidate{Command: executable},
 			AllowProjectLocal: false,
+			DisallowBatch:     true,
 		}); rErr == nil {
 			executable = res.Path
 		} else {
@@ -415,6 +427,9 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 	// The sandbox separately allows the resolved binary and runtime libraries.
 	executable, err = filepath.Abs(executable)
 	if err != nil {
+		return nil, err
+	}
+	if err := validatePluginExecutableForOS(goruntime.GOOS, executable); err != nil {
 		return nil, err
 	}
 	scratch, err := os.MkdirTemp("", "sunbook-plugin-"+entry.Manifest.ID+"-*")
@@ -433,7 +448,7 @@ func startProcessWithContext(ctx context.Context, entry Entry) (*process, error)
 			os.RemoveAll(scratch)
 		}
 	}()
-	cmd, err := isolatedCommand(entry, executable, scratch)
+	cmd, err := isolatedCommand(entry, executable, args, scratch)
 	if err != nil {
 		return nil, err
 	}

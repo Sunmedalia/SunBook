@@ -1,7 +1,7 @@
 {
   "id": "system-monitor",
   "name": "System Monitor",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "apiVersion": 1,
   "description": "Live CPU, memory, and disk usage in the SunBook status bar with a bottom-right floating popover dashboard and Top 3 CPU/memory process view.",
   "command": ["./system-monitor"],
@@ -52,7 +52,7 @@
       "title": "Monitored Disk Paths",
       "type": "string",
       "default": "",
-      "description": "Optional comma-separated mount paths (e.g. /,/Volumes/Data); empty auto-detects primary and mounted volumes"
+      "description": "Optional comma-separated mount paths (e.g. /,/Volumes/Data or C:\\,D:\\); empty auto-detects primary and mounted volumes"
     },
     {
       "id": "show-per-core",

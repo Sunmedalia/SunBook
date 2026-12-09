@@ -608,6 +608,52 @@ func (c *Client) InlayHints(ctx context.Context, path string, startLine, endLine
 	})
 }
 
+const (
+	HighlightText  = 1
+	HighlightRead  = 2
+	HighlightWrite = 3
+)
+
+// DocumentHighlight represents one symbol occurrence returned by textDocument/documentHighlight.
+type DocumentHighlight struct {
+	Range Range `json:"range"`
+	Kind  int   `json:"kind,omitempty"`
+}
+
+// ParseDocumentHighlights decodes a textDocument/documentHighlight response.
+func ParseDocumentHighlights(raw json.RawMessage) ([]DocumentHighlight, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	var items []DocumentHighlight
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if items[i].Kind < HighlightText || items[i].Kind > HighlightWrite {
+			items[i].Kind = HighlightText
+		}
+	}
+	return items, nil
+}
+
+// DocumentHighlight requests same-document symbol highlights at pos.
+func (c *Client) DocumentHighlight(ctx context.Context, path string, pos Position, cb func([]DocumentHighlight, error)) {
+	params := map[string]any{
+		"textDocument": map[string]string{"uri": c.URI(path)},
+		"position":     pos,
+	}
+	c.Request(ctx, "textDocument/documentHighlight", params, func(raw json.RawMessage, err error) {
+		if err != nil {
+			cb(nil, err)
+			return
+		}
+		items, parseErr := ParseDocumentHighlights(raw)
+		cb(items, parseErr)
+	})
+}
+
 func parseDocumentation(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {

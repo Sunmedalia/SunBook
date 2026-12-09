@@ -136,6 +136,64 @@ func (s *MarkSet) Get(id uint64) (Mark, bool) {
 	return Mark{}, false
 }
 
+// SetGravity updates the left/right anchoring gravities of a live mark in place
+// without changing its ID or current byte span.
+func (s *MarkSet) SetGravity(id uint64, rightGravity, endRightGravity bool) bool {
+	if s == nil || id == 0 || len(s.idNS) == 0 {
+		return false
+	}
+	ns, ok := s.idNS[id]
+	if !ok {
+		return false
+	}
+	b := s.byNS[ns]
+	if b == nil {
+		return false
+	}
+	for i := range b.marks {
+		if b.marks[i].ID == id {
+			b.marks[i].RightGravity = rightGravity
+			b.marks[i].EndRightGravity = endRightGravity
+			return true
+		}
+	}
+	return false
+}
+
+// SetSpan updates the byte span [start, end] of a live mark in place without
+// changing its ID or gravities.
+func (s *MarkSet) SetSpan(id uint64, start, end int) bool {
+	if s == nil || id == 0 || len(s.idNS) == 0 {
+		return false
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end < start {
+		end = start
+	}
+	ns, ok := s.idNS[id]
+	if !ok {
+		return false
+	}
+	b := s.byNS[ns]
+	if b == nil {
+		return false
+	}
+	for i := range b.marks {
+		if b.marks[i].ID == id {
+			b.marks[i].Start = start
+			b.marks[i].End = end
+			if span := end - start; span > b.maxSpan {
+				b.maxSpan = span
+			}
+			b.sorted = false
+			return true
+		}
+	}
+	return false
+}
+
 // Delete removes a mark by ID.
 func (s *MarkSet) Delete(id uint64) bool {
 	if s == nil || id == 0 || len(s.idNS) == 0 {

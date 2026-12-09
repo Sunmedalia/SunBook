@@ -1046,6 +1046,10 @@ func (c *clientSession) openLSP(p protocol.LSPOpenParams) (protocol.LSPOpenResul
 		cancel()
 		return protocol.LSPOpenResult{}, err
 	}
+	if err := toolpath.ValidateBatchExec(expanded.Command, expanded.Args); err != nil {
+		cancel()
+		return protocol.LSPOpenResult{}, err
+	}
 	if cacheDir != "" {
 		if err := os.MkdirAll(cacheDir, 0700); err != nil {
 			cancel()

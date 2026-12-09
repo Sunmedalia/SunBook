@@ -61,8 +61,19 @@ type Location struct {
 	URI                  string `json:"uri"`
 	Range                Range  `json:"range"`
 	TargetURI            string `json:"targetUri"`
+	TargetRange          Range  `json:"targetRange"`
 	TargetSelectionRange Range  `json:"targetSelectionRange"`
 }
+
+// ProgressEvent represents one LSP $/progress work-done notification.
+type ProgressEvent struct {
+	Token      string
+	Kind       string // "begin", "report", "end"
+	Title      string
+	Message    string
+	Percentage *int
+}
+
 type CompletionLabelDetails struct {
 	Detail      string `json:"detail,omitempty"`
 	Description string `json:"description,omitempty"`
@@ -456,6 +467,10 @@ type Client struct {
 	onInlayRefresh     func()
 	onProgress         func()
 	onCapabilityChange func()
+	progressMu         sync.Mutex
+	onProgressEvent    func(ProgressEvent)
+	pendingProgress    []ProgressEvent
+	progressDraining   bool
 	watchedFiles       map[string][]FileSystemWatcher
 	dynamicCompletion  map[string]completionProviderOptions
 	docLangs           map[string]string
@@ -655,6 +670,9 @@ func StartWithOptions(parent context.Context, root string, s config.Server, opts
 	if err != nil {
 		return nil, err
 	}
+	if err := toolpath.ValidateBatchExec(expanded.Command, expanded.Args); err != nil {
+		return nil, err
+	}
 	if cacheDir != "" {
 		if err := os.MkdirAll(cacheDir, 0700); err != nil {
 			return nil, fmt.Errorf("create LSP cache directory: %w", err)
@@ -723,7 +741,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root, targetOS 
 	opts := make([]jsonrpc2.ConnOpt, 0, 1+len(testConnOpts))
 	opts = append(opts, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	opts = append(opts, testConnOpts...)
-	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), jsonrpc2.AsyncHandler(c), opts...)
+	c.conn = jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(rw, jsonrpc2.VSCodeObjectCodec{}), clientRPCHandler{client: c, async: jsonrpc2.AsyncHandler(c)}, opts...)
 	go func() {
 		var err error
 		if wait != nil {
@@ -773,7 +791,7 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root, targetOS 
 				"dynamicRegistration": true,
 				"contextSupport":      true,
 				"completionItem": map[string]any{
-					"snippetSupport":       false,
+					"snippetSupport":       true,
 					"insertReplaceSupport": true,
 					"preselectSupport":     true,
 					"deprecatedSupport":    true,
@@ -789,8 +807,12 @@ func startClient(ctx context.Context, cancel context.CancelFunc, root, targetOS 
 					"itemDefaults": []string{"editRange", "insertTextFormat", "data"},
 				},
 			},
-			"hover":     map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
-			"inlayHint": map[string]any{"dynamicRegistration": false},
+			"hover":             map[string]any{"contentFormat": []string{"markdown", "plaintext"}},
+			"inlayHint":         map[string]any{"dynamicRegistration": false},
+			"documentHighlight": map[string]any{"dynamicRegistration": false},
+			"definition":        map[string]any{"linkSupport": true},
+			"implementation":    map[string]any{"linkSupport": true},
+			"typeDefinition":    map[string]any{"linkSupport": true},
 			"signatureHelp": map[string]any{
 				"signatureInformation": map[string]any{
 					"documentationFormat":    []string{"markdown", "plaintext"},
@@ -973,6 +995,11 @@ func (c *Client) closeTransport() {
 func (c *Client) fail(message string) {
 	c.failure.Do(func() {
 		c.cancel()
+		c.progressMu.Lock()
+		c.onProgressEvent = nil
+		clear(c.pendingProgress)
+		c.pendingProgress = nil
+		c.progressMu.Unlock()
 		c.closeTransport()
 		if c.onMessage != nil {
 			go c.onMessage(message + "; use Restart Language Servers")
@@ -1167,6 +1194,11 @@ func (c *Client) Close() {
 			cancel()
 		}
 		c.cancel()
+		c.progressMu.Lock()
+		c.onProgressEvent = nil
+		clear(c.pendingProgress)
+		c.pendingProgress = nil
+		c.progressMu.Unlock()
 		c.closeTransport()
 		if c.closeExtra != nil {
 			c.closeExtra()
@@ -1471,6 +1503,9 @@ func (c *Client) handleProgress(params json.RawMessage) {
 	if changed && cb != nil {
 		cb()
 	}
+	if ev, ok := ParseProgressEvent(params); ok {
+		c.enqueueProgress(ev)
+	}
 }
 func ParseCompletion(raw json.RawMessage) ([]Completion, error) {
 	list, err := ParseCompletionList(raw)
@@ -1495,10 +1530,201 @@ func ParseLocations(raw json.RawMessage) ([]Location, error) {
 	for i, l := range list {
 		if l.URI == "" {
 			list[i].URI = l.TargetURI
-			list[i].Range = l.TargetSelectionRange
+			if l.TargetSelectionRange != (Range{}) {
+				list[i].Range = l.TargetSelectionRange
+			} else {
+				list[i].Range = l.TargetRange
+			}
 		}
 	}
 	return list, nil
+}
+
+const maxPendingProgressEvents = 256
+
+type clientRPCHandler struct {
+	client *Client
+	async  jsonrpc2.Handler
+}
+
+// Handle preserves wire order for non-blocking $/progress notifications (even
+// during initialization before SetProgressHandler is registered) while keeping
+// all other JSON-RPC requests/notifications asynchronous.
+func (h clientRPCHandler) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	if req.Notif && req.Method == "$/progress" {
+		if req.Params != nil {
+			h.client.handleProgress(*req.Params)
+		}
+		return
+	}
+	h.async.Handle(ctx, conn, req)
+}
+
+func (c *Client) enqueueProgress(ev ProgressEvent) {
+	c.progressMu.Lock()
+	if c.ctx.Err() != nil {
+		c.progressMu.Unlock()
+		return
+	}
+	if len(c.pendingProgress) < maxPendingProgressEvents {
+		c.pendingProgress = append(c.pendingProgress, ev)
+	} else {
+		// Under backpressure, coalesce or drop superseded reports first and
+		// evict reports/begins before ever dropping an end event.
+		handled := false
+		switch ev.Kind {
+		case "report":
+			for i := len(c.pendingProgress) - 1; i >= 0; i-- {
+				if c.pendingProgress[i].Token != ev.Token {
+					continue
+				}
+				if c.pendingProgress[i].Kind == "report" {
+					if ev.Message != "" {
+						c.pendingProgress[i].Message = ev.Message
+					}
+					if ev.Percentage != nil {
+						c.pendingProgress[i].Percentage = ev.Percentage
+					}
+					handled = true
+				}
+				break
+			}
+		case "end":
+			lastEnd := -1
+			for i := len(c.pendingProgress) - 1; i >= 0; i-- {
+				if c.pendingProgress[i].Token == ev.Token && c.pendingProgress[i].Kind == "end" {
+					lastEnd = i
+					break
+				}
+			}
+			out := c.pendingProgress[:0]
+			for i, item := range c.pendingProgress {
+				if i > lastEnd && item.Token == ev.Token && item.Kind == "report" {
+					continue
+				}
+				out = append(out, item)
+			}
+			clear(c.pendingProgress[len(out):])
+			c.pendingProgress = out
+			if len(c.pendingProgress) < maxPendingProgressEvents {
+				c.pendingProgress = append(c.pendingProgress, ev)
+				handled = true
+			}
+		}
+		if !handled {
+			// Evict oldest report first, then oldest begin; never evict an end event
+			// so completed tasks never remain stuck in the UI.
+			evictIdx := -1
+			for i, item := range c.pendingProgress {
+				if item.Kind == "report" {
+					evictIdx = i
+					break
+				}
+			}
+			if evictIdx < 0 {
+				for i, item := range c.pendingProgress {
+					if item.Kind == "begin" {
+						evictIdx = i
+						break
+					}
+				}
+			}
+			if evictIdx >= 0 {
+				copy(c.pendingProgress[evictIdx:], c.pendingProgress[evictIdx+1:])
+				c.pendingProgress[len(c.pendingProgress)-1] = ev
+			} else if ev.Kind == "end" && len(c.pendingProgress) < maxPendingProgressEvents*16 {
+				c.pendingProgress = append(c.pendingProgress, ev)
+			}
+		}
+	}
+	startDrain := c.onProgressEvent != nil && !c.progressDraining
+	if startDrain {
+		c.progressDraining = true
+	}
+	c.progressMu.Unlock()
+	if startDrain {
+		go c.drainProgress()
+	}
+}
+
+func (c *Client) drainProgress() {
+	for {
+		c.progressMu.Lock()
+		if c.onProgressEvent == nil || len(c.pendingProgress) == 0 || c.ctx.Err() != nil {
+			c.progressDraining = false
+			if c.ctx.Err() != nil {
+				clear(c.pendingProgress)
+				c.pendingProgress = nil
+			}
+			c.progressMu.Unlock()
+			return
+		}
+		ev := c.pendingProgress[0]
+		c.pendingProgress[0] = ProgressEvent{}
+		c.pendingProgress = c.pendingProgress[1:]
+		if len(c.pendingProgress) == 0 {
+			c.pendingProgress = nil
+		}
+		fn := c.onProgressEvent
+		c.progressMu.Unlock()
+		fn(ev)
+	}
+}
+
+// SetProgressEventHandler registers a callback invoked on LSP $/progress notifications.
+// Any $/progress notifications received during initialization before a handler
+// was attached are replayed in strict FIFO arrival order.
+func (c *Client) SetProgressEventHandler(fn func(ProgressEvent)) {
+	if c == nil {
+		return
+	}
+	c.progressMu.Lock()
+	c.onProgressEvent = fn
+	startDrain := fn != nil && !c.progressDraining && len(c.pendingProgress) > 0
+	if startDrain {
+		c.progressDraining = true
+	}
+	c.progressMu.Unlock()
+	if startDrain {
+		go c.drainProgress()
+	}
+}
+
+// ParseProgressEvent decodes an LSP $/progress notification payload, accepting
+// both string and numeric progress tokens.
+func ParseProgressEvent(raw json.RawMessage) (ProgressEvent, bool) {
+	var p struct {
+		Token json.RawMessage `json:"token"`
+		Value struct {
+			Kind       string `json:"kind"`
+			Title      string `json:"title"`
+			Message    string `json:"message"`
+			Percentage *int   `json:"percentage"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return ProgressEvent{}, false
+	}
+	if p.Value.Kind != "begin" && p.Value.Kind != "report" && p.Value.Kind != "end" {
+		return ProgressEvent{}, false
+	}
+	tok := strings.TrimSpace(string(p.Token))
+	if tok == "" || tok == "null" {
+		return ProgressEvent{}, false
+	}
+	if tok[0] == '"' {
+		var s string
+		if err := json.Unmarshal(p.Token, &s); err == nil {
+			tok = s
+		}
+	}
+	return ProgressEvent{
+		Token:      tok,
+		Kind:       p.Value.Kind,
+		Title:      p.Value.Title,
+		Message:    p.Value.Message,
+		Percentage: p.Value.Percentage,
+	}, true
 }
 
 func ParseCodeActions(raw json.RawMessage) ([]CodeAction, error) {

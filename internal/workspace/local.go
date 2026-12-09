@@ -693,6 +693,9 @@ func (l *LocalBackend) FormatExternal(ctx context.Context, req FormatRequest) (F
 		}
 	}
 
+	if err := toolpath.ValidateBatchExec(execCmd, req.Args); err != nil {
+		return FormatResult{}, fmt.Errorf("%s: %w", req.Command, err)
+	}
 	cmd := exec.CommandContext(tctx, execCmd, req.Args...)
 	if req.Root != "" {
 		cmd.Dir = req.Root

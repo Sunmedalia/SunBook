@@ -552,7 +552,13 @@ func (a *App) editorContentRect(p *pane) rect {
 	if w <= 0 {
 		return rect{}
 	}
-	return rect{X: p.BodyRect.X + gutter, Y: p.BodyRect.Y, W: w, H: p.BodyRect.H}
+	stickyH := len(p.StickyLines)
+	y := p.BodyRect.Y + stickyH
+	h := p.BodyRect.H - stickyH
+	if h <= 0 {
+		return rect{}
+	}
+	return rect{X: p.BodyRect.X + gutter, Y: y, W: w, H: h}
 }
 
 func (a *App) terminalContentRect(p *pane) rect {
@@ -677,19 +683,20 @@ func (a *App) editorCopyPointAt(p *pane, v *editor.View, cr rect, x, y int) edit
 	var logicalRow, startByte, endByte int
 	var inlays []editor.InlineVirtual
 	var exactRowInRange bool
+	bodyY := p.BodyRect.Y
 	if rows := p.EditorRows; len(rows) > 0 {
-		rawDY := y - cr.Y
-		exactRowInRange = rawDY >= 0 && rawDY < len(rows)
-		dy := max(0, min(cy-cr.Y, len(rows)-1))
+		rawDY := y - bodyY
+		exactRowInRange = y >= cr.Y && y < cr.Y+cr.H && rawDY >= 0 && rawDY < len(rows)
+		dy := max(0, min(cy-bodyY, len(rows)-1))
 		dr := rows[dy]
 		if dr.Kind == editor.DisplayRowVirtualBlock {
 			return editorCopyPoint{pos: pos}
 		}
 		logicalRow, startByte, endByte, inlays = dr.LogicalRow, dr.StartByte, dr.EndByte, dr.Inlays
 	} else {
-		rawRow := v.Top + (y - cr.Y)
-		exactRowInRange = rawRow >= 0 && rawRow < b.LineCount()
-		logicalRow = max(0, min(v.Top+(cy-cr.Y), b.LineCount()-1))
+		rawRow := v.Top + (y - bodyY)
+		exactRowInRange = y >= cr.Y && y < cr.Y+cr.H && rawRow >= 0 && rawRow < b.LineCount()
+		logicalRow = max(0, min(v.Top+(cy-bodyY), b.LineCount()-1))
 		startByte = 0
 		endByte = len(b.Line(logicalRow))
 	}

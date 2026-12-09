@@ -49,6 +49,7 @@ func Run(ctx context.Context, root, query string, options Options, onBatch func(
 		ToolID:            "rg",
 		Primary:           toolpath.Candidate{Command: "rg"},
 		AllowProjectLocal: false,
+		DisallowBatch:     true,
 	})
 	if err != nil {
 		return Builtin(ctx, root, query, options, onBatch)
@@ -176,6 +177,7 @@ func ListFiles(ctx context.Context, root string) ([]string, error) {
 		ToolID:            "rg",
 		Primary:           toolpath.Candidate{Command: "rg"},
 		AllowProjectLocal: false,
+		DisallowBatch:     true,
 	}); lookErr == nil {
 		cmd := exec.CommandContext(ctx, rgRes.Path, "--no-config", "--files", "--null", "--hidden", "-g", "!.git", root)
 		cmd.Env = toolpath.ApplyEnv(os.Environ(), rgRes.EnvPATH, resolver.ClientEnv(), nil)

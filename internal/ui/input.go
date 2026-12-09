@@ -258,16 +258,21 @@ func (a *App) key(e *tcell.EventKey) {
 	} else if a.handleInlineCompletionKey(name) {
 		return
 	}
+	if a.handleSnippetKey(e, name) {
+		return
+	}
 	if a.prefix != "" {
 		id := a.bindings[a.prefix+" "+name]
 		a.prefix = ""
 		if id != "" {
 			a.execute(id)
+			a.onSnippetCursorMoved()
 			return
 		}
 	}
 	if id := a.bindings[name]; id != "" {
 		a.execute(id)
+		a.onSnippetCursorMoved()
 		return
 	}
 	for key, id := range a.bindings {
@@ -532,7 +537,11 @@ func (a *App) key(e *tcell.EventKey) {
 		a.indent(true)
 	case tcell.KeyEsc:
 		a.pendingLocalComp = nil
-		v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
+		if len(v.Selections) == 1 && v.Selections[0].Empty() && a.editorFind != nil && a.editorFind.FocusedField == findFieldNone {
+			a.closeEditorFind()
+		} else {
+			v.Selections = []text.Selection{{Anchor: v.Head(), Head: v.Head()}}
+		}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
 			if a.requireEditorWritable() {
@@ -548,6 +557,8 @@ func (a *App) key(e *tcell.EventKey) {
 	if changed {
 		a.changed(v.Doc)
 	}
+	a.onSnippetCursorMoved()
+	a.scheduleDocHighlight()
 	a.reveal()
 }
 func (a *App) typeInput(s string) {
@@ -1244,6 +1255,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.clearWorkbenchHover()
 	activeCopyDrag := press && !fresh && a.isCopyDrag()
 	if !activeCopyDrag {
+		a.updateScrollbarHoverHint(x, y)
 		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool {
 			return h.Layer == hitLayerControl && (h.Kind == hitPaneAction || h.Kind == hitButton)
 		}); ok {
@@ -1633,6 +1645,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			}
 			return
 		}
+		if a.stickyScrollMouse(p, x, y, fresh) {
+			return
+		}
 		if !fresh {
 			return
 		}
@@ -1677,6 +1692,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.dragPaneID = p.ID
 			a.dragGroup = max(0, a.legacyGroupIndex(p))
 		}
+		a.onSnippetCursorMoved()
+		a.scheduleDocHighlight()
 		return
 	}
 }
@@ -1799,6 +1816,42 @@ func (a *App) reveal() {
 		Inlays:    a.inlayProviderForDoc(v.Doc),
 	}
 	v.Top, v.TopSubRow = editor.RevealDisplayCursor(b, v.Head(), v.Top, v.TopSubRow, h, dispCfg)
+	// Compensate top margin when Sticky Scroll headers overlay the cursor row.
+	if ed != nil && a.cfg.StickyScrollEnabled() && area.H >= stickyScrollMinBodyHeight {
+		curRow, curByte := b.Position(v.Head())
+		for iter := 0; iter < 2; iter++ {
+			stickyH := a.stickyLineCountAt(ed, v, dispCfg)
+			if stickyH <= 0 {
+				break
+			}
+			probeRows := editor.BuildVisibleRowsInto(nil, editor.ViewportRequest{
+				Buffer:     b,
+				TopLogical: v.Top,
+				TopSubRow:  v.TopSubRow,
+				Height:     stickyH + 1,
+				Config:     dispCfg,
+			})
+			cursorDY := -1
+			for dy, dr := range probeRows {
+				if dr.Kind != editor.DisplayRowBuffer || dr.LogicalRow != curRow {
+					continue
+				}
+				hasNextCont := dy+1 < len(probeRows) && probeRows[dy+1].Kind == editor.DisplayRowBuffer && probeRows[dy+1].LogicalRow == curRow && probeRows[dy+1].Continuation
+				if curByte >= dr.StartByte && (curByte < dr.EndByte || (!hasNextCont && curByte <= dr.EndByte)) {
+					cursorDY = dy
+					break
+				}
+			}
+			if cursorDY < 0 || cursorDY >= stickyH {
+				break
+			}
+			nextTop, nextSub := editor.ScrollByDisplayRows(b, v.Top, v.TopSubRow, -(stickyH - cursorDY), dispCfg)
+			if nextTop == v.Top && nextSub == v.TopSubRow {
+				break
+			}
+			v.Top, v.TopSubRow = nextTop, nextSub
+		}
+	}
 	if a.cfg.WordWrap == "on" {
 		v.Left = 0
 	} else {

@@ -3,6 +3,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -278,5 +279,167 @@ func TestClientSignatureHelpAndWorkspaceSymbols(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for workspace/symbol")
+	}
+}
+
+func TestParseProgressDocumentHighlightAndLocationLinkFallback(t *testing.T) {
+	// String progress token.
+	ev1, ok := ParseProgressEvent(json.RawMessage(`{"token":"gopls-1","value":{"kind":"begin","title":"Indexing","message":"pkg/a","percentage":42}}`))
+	if !ok || ev1.Token != "gopls-1" || ev1.Kind != "begin" || ev1.Title != "Indexing" || ev1.Message != "pkg/a" || ev1.Percentage == nil || *ev1.Percentage != 42 {
+		t.Fatalf("unexpected string token progress: ok=%v ev=%+v", ok, ev1)
+	}
+	// Numeric progress token.
+	ev2, ok := ParseProgressEvent(json.RawMessage(`{"token":99,"value":{"kind":"end"}}`))
+	if !ok || ev2.Token != "99" || ev2.Kind != "end" {
+		t.Fatalf("unexpected numeric token progress: ok=%v ev=%+v", ok, ev2)
+	}
+	// DocumentHighlight parsing (null + Read/Write + default kind).
+	if items, err := ParseDocumentHighlights(json.RawMessage("null")); err != nil || len(items) != 0 {
+		t.Fatalf("null highlights = %+v, err=%v", items, err)
+	}
+	items, err := ParseDocumentHighlights(json.RawMessage(`[
+		{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"kind":3},
+		{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":3}}}
+	]`))
+	if err != nil || len(items) != 2 {
+		t.Fatalf("highlights = %+v, err=%v", items, err)
+	}
+	if items[0].Kind != HighlightWrite || items[1].Kind != HighlightText {
+		t.Fatalf("unexpected highlight kinds: %+v", items)
+	}
+	// LocationLink fallback to targetRange when targetSelectionRange is absent.
+	locs, err := ParseLocations(json.RawMessage(`[{
+		"targetUri":"file:///work/impl.go",
+		"targetRange":{"start":{"line":10,"character":0},"end":{"line":12,"character":1}}
+	}]`))
+	if err != nil || len(locs) != 1 || locs[0].URI != "file:///work/impl.go" || locs[0].Range.Start.Line != 10 {
+		t.Fatalf("targetRange fallback failed: locs=%+v err=%v", locs, err)
+	}
+}
+
+func TestDocumentHighlightUsesClientTargetOSURI(t *testing.T) {
+	cases := []struct {
+		name     string
+		targetOS string
+		root     string
+		path     string
+		wantURI  string
+	}{
+		{
+			name:     "windows_server",
+			targetOS: "windows",
+			root:     `C:\work`,
+			path:     `C:\work\main.go`,
+			wantURI:  "file:///C:/work/main.go",
+		},
+		{
+			name:     "linux_server_backslash_name",
+			targetOS: "linux",
+			root:     "/srv/work",
+			path:     `/srv/work/docs\main.go`,
+			wantURI:  "file:///srv/work/docs%5Cmain.go",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+
+			openCh := make(chan string, 1)
+			hlCh := make(chan string, 1)
+
+			handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+				switch req.Method {
+				case "initialize":
+					return map[string]any{"capabilities": map[string]any{
+						"documentHighlightProvider": true,
+					}}, nil
+				case "textDocument/didOpen":
+					var p struct {
+						TextDocument struct {
+							URI string `json:"uri"`
+						} `json:"textDocument"`
+					}
+					_ = json.Unmarshal(*req.Params, &p)
+					select {
+					case openCh <- p.TextDocument.URI:
+					default:
+					}
+					return nil, nil
+				case "textDocument/documentHighlight":
+					var p struct {
+						TextDocument struct {
+							URI string `json:"uri"`
+						} `json:"textDocument"`
+					}
+					_ = json.Unmarshal(*req.Params, &p)
+					select {
+					case hlCh <- p.TextDocument.URI:
+					default:
+					}
+					return []map[string]any{
+						{"range": Range{Start: Position{0, 0}, End: Position{0, 3}}, "kind": HighlightRead},
+					}, nil
+				case "shutdown":
+					return nil, nil
+				}
+				return nil, nil
+			})
+			srv := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverConn, jsonrpc2.VSCodeObjectCodec{}), handler)
+			defer srv.Close()
+
+			c, err := StartStreamWithOS(ctx, tc.root, tc.targetOS, config.Server{Command: "mock"}, clientConn, nil, nil, nil, func(Diagnostics) {}, func(string) {})
+			if err != nil {
+				t.Fatalf("StartStreamWithOS failed: %v", err)
+			}
+			defer c.Close()
+
+			c.Open(tc.path, "go", "pkg\n", 1)
+			var didOpenURI string
+			select {
+			case didOpenURI = <-openCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for didOpen")
+			}
+
+			done := make(chan error, 1)
+			c.DocumentHighlight(ctx, tc.path, Position{Line: 0, Character: 1}, func(items []DocumentHighlight, err error) {
+				if err != nil {
+					done <- err
+					return
+				}
+				if len(items) != 1 {
+					done <- os.ErrInvalid
+					return
+				}
+				done <- nil
+			})
+
+			var hlURI string
+			select {
+			case hlURI = <-hlCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for textDocument/documentHighlight")
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("DocumentHighlight callback error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for DocumentHighlight callback")
+			}
+
+			if didOpenURI != tc.wantURI {
+				t.Fatalf("didOpen URI = %q, want %q", didOpenURI, tc.wantURI)
+			}
+			if hlURI != didOpenURI {
+				t.Fatalf("documentHighlight URI = %q, want didOpen URI %q", hlURI, didOpenURI)
+			}
+		})
 	}
 }

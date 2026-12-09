@@ -89,6 +89,11 @@ type lspState struct {
 	completionTriggerChar         string
 	completionRefetch             bool
 	completionPreserving          bool
+	snippetStack                  []*snippetSession
+	nextSnippetID                 uint64
+	snippetApplyingChoice         bool
+	snippetSyncing                bool
+	snippetInUndoRedo             bool
 	inlineCompletion              *inlineCompletionState
 	inlineCompletionDue           time.Time
 	inlineCompletionPollDue       time.Time
@@ -101,6 +106,16 @@ type lspState struct {
 	inlineDiagnosticsDisabled     bool
 	inlayHintsDisabled            bool
 	inlayHints                    map[*editor.Document]*inlayHintDocState
+	lspProgress                   map[lspProgressKey]*lspProgressItem
+	lspProgressSeq                uint64
+	lspProgressFrame              int
+	lspProgressDue                time.Time
+	docHighlight                  *docHighlightState
+	docHighlightReqDoc            *editor.Document
+	docHighlightReqClient         *lsp.Client
+	docHighlightDue               time.Time
+	docHighlightCancel            context.CancelFunc
+	docHighlightSeq               uint64
 	hoverFloat                    *hoverFloatState
 	sigFloat                      *signatureFloatState
 	sigCancel                     context.CancelFunc
@@ -167,6 +182,7 @@ func (a *App) closeLSP() {
 	a.cancelFormatting()
 	a.cancelLSPNavigation()
 	a.cancelCompletionAccept()
+	a.clearDocHighlights()
 	for _, c := range a.clients {
 		c.Close()
 	}
@@ -179,6 +195,8 @@ func (a *App) setLSPReadOnly() {
 	a.dismissCompletion()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
+	a.clearAllSnippetSessions()
+	a.clearDocHighlights()
 	a.clearInlineCompletion()
 }
 
@@ -190,6 +208,8 @@ func (a *App) resetLSPForWorkspaceSwitch() {
 	a.dismissCompletion()
 	a.clearLSPFloats()
 	a.cancelLSPNavigation()
+	a.clearAllSnippetSessions()
+	a.clearDocHighlights()
 	a.clearInlineCompletion()
 	a.jumpList = jumpHistory{}
 	a.semanticSel = semanticSelectionState{}
@@ -200,6 +220,10 @@ func (a *App) onLSPClientDetachedFromDoc(doc *editor.Document, key string, clien
 	a.clearServerDiagnosticsForDoc(doc, key)
 	a.reconcileProblemsCopySelection()
 	a.clearInlayHints(doc)
+	hadHighlight := a.clearDocHighlightsForDocClient(doc, client)
+	if hadHighlight && a.view() != nil && a.view().Doc == doc && a.primaryLSPBinding(doc, "documentHighlightProvider") != nil {
+		a.scheduleDocHighlight()
+	}
 	if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
 		a.scheduleInlayHints(doc, -1, -1, true, true)
 	}
