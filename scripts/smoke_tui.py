@@ -471,7 +471,8 @@ def main():
                 wait_for(lambda: has_text(b"File Icon Theme") and has_text(b"FILES & SEMANTIC FOLDERS"),
                          "file icon picker opens with live split preview")
                 os.write(master, arrows + b"\r")
-                wait_for(lambda: json.loads(config.read_text()).get("fileIcons") == icon_theme,
+                wait_for(lambda: json.loads(config.read_text()).get("fileIcons") == icon_theme
+                         and "File Icon Theme" not in screen.text,
                          f"Settings persists {icon_theme} icons")
                 if icon_theme == "expressive":
                     wait_for(lambda: has_text("📄".encode()),
@@ -488,14 +489,17 @@ def main():
             os.write(master, b"/")
             paste("tabSize")
             os.write(master, b"\r\x1b[D")  # Enter list, step Tab Size down from 4 -> 3 in place.
-            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 3,
-                     "Settings tab steps tabSize in-place and persists")
+            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 3
+                     and "tabSize" in screen.text and "Filter settings" not in screen.text,
+                     "Settings tab steps tabSize in-place and renders active search query")
             os.write(master, b"r")  # Reset Tab Size back to default 4.
-            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 4,
+            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 4
+                     and "Modified 0" in screen.text and "Filter settings" not in screen.text,
                      "Settings tab resets tabSize back to default")
             clear_output()
             os.write(master, b"\x1b")  # First Esc clears search query while staying in Settings tab.
-            wait_for(lambda: "Filter settings" in screen.text, "First Esc clears Settings search query")
+            wait_for(lambda: "Filter settings" in screen.text and "tabSize" not in screen.text,
+                     "First Esc clears Settings search query")
             clear_output()
             os.write(master, b"\x1b")  # Second Esc closes Settings tab cleanly back to editor.
             wait_for(lambda: "Filter settings" not in screen.text and has_text(b"\x1b[?25h"),
