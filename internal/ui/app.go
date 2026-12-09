@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/review"
 	"sunbook/internal/syntax"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
@@ -131,6 +133,8 @@ type App struct {
 	remote            *remoteUIState
 	acp               *acpState
 	agentReview       *agentReviewState
+	selfWritesMu      sync.Mutex
+	selfWrites        *review.SelfWriteTracker
 	localRoot         string
 	root              string
 	readOnly          bool

@@ -11,6 +11,7 @@ import (
 	stdpath "path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -118,8 +119,10 @@ func (acc acceptedTurnState) matches(exists, isBinary, hasText bool, currText st
 type agentReviewState struct {
 	Active             bool
 	ResetGen           uint64
+	seqMu              sync.Mutex
 	NextFileSeq        uint64
 	AppliedFileSeqs    map[string]uint64
+	GitTrackedPaths    map[string]bool
 	Session            *review.Session
 	SelfWrites         *review.SelfWriteTracker
 	Baselines          *review.BaselineCache
@@ -164,25 +167,43 @@ func (st *agentReviewState) nextFileSeq() uint64 {
 	if st == nil {
 		return 0
 	}
+	st.seqMu.Lock()
 	st.NextFileSeq++
-	return st.NextFileSeq
+	seq := st.NextFileSeq
+	st.seqMu.Unlock()
+	return seq
 }
 
 func (st *agentReviewState) markFileApplied(key string, seq uint64) {
 	if st == nil || key == "" || seq == 0 {
 		return
 	}
+	st.seqMu.Lock()
 	if st.AppliedFileSeqs == nil {
 		st.AppliedFileSeqs = make(map[string]uint64)
 	}
 	if seq > st.AppliedFileSeqs[key] {
 		st.AppliedFileSeqs[key] = seq
 	}
+	st.seqMu.Unlock()
 }
 
 func (st *agentReviewState) advanceFileSeq(key string) uint64 {
-	seq := st.nextFileSeq()
-	st.markFileApplied(key, seq)
+	if st == nil {
+		return 0
+	}
+	st.seqMu.Lock()
+	st.NextFileSeq++
+	seq := st.NextFileSeq
+	if key != "" {
+		if st.AppliedFileSeqs == nil {
+			st.AppliedFileSeqs = make(map[string]uint64)
+		}
+		if seq > st.AppliedFileSeqs[key] {
+			st.AppliedFileSeqs[key] = seq
+		}
+	}
+	st.seqMu.Unlock()
 	return seq
 }
 
@@ -190,15 +211,40 @@ func (st *agentReviewState) isStaleFileSeq(key string, seq uint64) bool {
 	if st == nil || key == "" || seq == 0 {
 		return false
 	}
-	return seq < st.AppliedFileSeqs[key]
+	st.seqMu.Lock()
+	stale := seq < st.AppliedFileSeqs[key]
+	st.seqMu.Unlock()
+	return stale
+}
+
+func (st *agentReviewState) clearFileSeqs() {
+	if st == nil {
+		return
+	}
+	st.seqMu.Lock()
+	clear(st.AppliedFileSeqs)
+	st.seqMu.Unlock()
+}
+
+// selfWriteTracker returns the App-wide thread-safe SelfWriteTracker without
+// touching UI-loop-only agentReviewState fields.
+func (a *App) selfWriteTracker() *review.SelfWriteTracker {
+	a.selfWritesMu.Lock()
+	if a.selfWrites == nil {
+		a.selfWrites = review.NewSelfWriteTracker(4 * time.Second)
+	}
+	tracker := a.selfWrites
+	a.selfWritesMu.Unlock()
+	return tracker
 }
 
 func (a *App) ensureAgentReview() *agentReviewState {
 	if a.agentReview == nil {
 		a.agentReview = &agentReviewState{
 			AppliedFileSeqs:    make(map[string]uint64),
+			GitTrackedPaths:    make(map[string]bool),
 			Session:            review.NewSession("default", review.SourceACP, ""),
-			SelfWrites:         review.NewSelfWriteTracker(4 * time.Second),
+			SelfWrites:         a.selfWriteTracker(),
 			Baselines:          review.NewBaselineCache(32 << 20),
 			AcceptedTurnHashes: make(map[string]acceptedTurnState),
 			SnapshotHashes:     make(map[string]acceptedTurnState),
@@ -350,12 +396,22 @@ func (a *App) reviewSummary() review.SessionSummary {
 	return a.agentReview.Session.Summary()
 }
 
+// recordSelfWriteFingerprint records a self-write hash in the synchronized
+// SelfWriteTracker. Safe to call from background goroutines (e.g., concurrent
+// ACP WriteTextFile handlers) without touching UI-loop-only review state.
+func (a *App) recordSelfWriteFingerprint(path string, content []byte) {
+	if path == "" {
+		return
+	}
+	a.selfWriteTracker().Record(path, content)
+}
+
 func (a *App) recordSelfWrite(path string, content []byte) {
 	if path == "" {
 		return
 	}
+	a.recordSelfWriteFingerprint(path, content)
 	st := a.ensureAgentReview()
-	st.SelfWrites.Record(path, content)
 	st.advanceFileSeq(canonicalReviewKey(a.canonicalReviewPath(path)))
 }
 
@@ -364,7 +420,7 @@ func (a *App) recordSelfWriteDoc(d *editor.Document) {
 		return
 	}
 	a.recordSelfWrite(d.Path, []byte(d.Buffer.String()))
-	a.ensureAgentReview().SelfWrites.RecordHash(d.Path, d.DiskState().Hash)
+	a.selfWriteTracker().RecordHash(d.Path, d.DiskState().Hash)
 }
 
 func (a *App) addReviewWatchHint(path string) {
@@ -406,7 +462,8 @@ func (a *App) resetAgentReview() {
 	}
 	st := a.agentReview
 	st.ResetGen++
-	clear(st.AppliedFileSeqs)
+	st.clearFileSeqs()
+	clear(st.GitTrackedPaths)
 	st.Active = false
 	st.Editing = false
 	st.EditPath = ""
@@ -725,17 +782,33 @@ func (a *App) onACPToolDiff(rawPath, oldText string, oldExists bool, newText, ag
 	absPath = a.canonicalReviewPath(absPath)
 	st := a.ensureAgentReview()
 	rel := a.workspaceRelPath(absPath)
+	key := canonicalReviewKey(absPath)
+	existing := st.Session.FileByPath(absPath)
 	decodedOld, _, _ := editor.DecodeText([]byte(oldText))
 	decodedNew, _, _ := editor.DecodeText([]byte(newText))
 	baseText, baseExists := decodedOld, oldExists
 	if cached, cExists, ok := st.Baselines.Get(absPath); ok {
 		baseText, baseExists = cached, cExists
-	} else {
+	} else if existing != nil && !existing.BaseUnavailable {
+		baseText, baseExists = existing.BaseText, existing.BaseExists
 		st.Baselines.Capture(absPath, baseText, baseExists)
 	}
 	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, decodedNew, true, review.SourceACP, agentName)
 	if rf != nil {
-		key := canonicalReviewKey(absPath)
+		if existing != nil && existing.BaseUnavailable {
+			// When a watcher/Git scan created a BaseUnavailable placeholder before
+			// ACP's structured tool diff arrived, recover the baseline in turn mode
+			// once confirmed applicable (never allowing a non-existent base to override
+			// a Git-confirmed tracked file or an empty placeholder on non-empty content).
+			canResolve := (st.BaselineMode == "" || st.BaselineMode == "turn") &&
+				!(st.GitTrackedPaths[key] && !baseExists)
+			resolveUnavailableReviewBaseline(rf, baseText, baseExists, canResolve, decodedNew, true)
+			if !rf.BaseUnavailable {
+				st.Baselines.Capture(absPath, rf.BaseText, rf.BaseExists)
+			}
+		} else if existing == nil {
+			st.Baselines.Capture(absPath, baseText, baseExists)
+		}
 		toolSeq := st.advanceFileSeq(key)
 		reviewGen := st.ResetGen
 		if st.SnapshotHashes == nil {
@@ -1269,6 +1342,12 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 				}
 				rf := st.Session.UpsertFile(canon, ic.relPath, baseText, baseExists, ic.currText, ic.currExists, src, agentName)
 				if rf != nil {
+					if ic.gitConfirmedTracked {
+						if st.GitTrackedPaths == nil {
+							st.GitTrackedPaths = make(map[string]bool)
+						}
+						st.GitTrackedPaths[key] = true
+					}
 					rf.Binary = ic.binary
 					if ic.tooLarge {
 						rf.TooLarge = true
@@ -1604,6 +1683,12 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 				}
 				rf := st.Session.UpsertFile(canon, lf.relPath, baseText, baseExists, lf.currText, lf.currExists, src, agentName)
 				if rf != nil {
+					if lf.gitConfirmedTracked {
+						if st.GitTrackedPaths == nil {
+							st.GitTrackedPaths = make(map[string]bool)
+						}
+						st.GitTrackedPaths[key] = true
+					}
 					rf.Binary = lf.binary
 					if lf.tooLarge {
 						rf.TooLarge = true

@@ -2698,3 +2698,241 @@ func TestReviewFix30_OutOfOrderRemoteWatchBatchesNeverOverwriteNewerSnapshot(t *
 		t.Fatalf("stale batch 3 overwrote newer ACP write v3: got %q, want %q", rfApp.CurrText, v3)
 	}
 }
+
+func TestReviewFix31_ConcurrentACPWriteTextFileHasNoReviewDataRace(t *testing.T) {
+	root := t.TempDir()
+	app, _ := testAppAt(t, root, "")
+	// Deliberately start with app.agentReview == nil so concurrent WriteTextFile
+	// goroutines also verify zero lazy-init races on App.
+	if app.agentReview != nil {
+		t.Fatalf("expected fresh testAppAt to start with nil agentReview")
+	}
+
+	bridge := &acpHostBridge{
+		app:       app,
+		seq:       1,
+		root:      root,
+		agentName: "Mock",
+	}
+
+	// Run a single simulated UI event loop draining app.updates while concurrent
+	// ACP WriteTextFile handlers execute in parallel goroutines.
+	stopLoop := make(chan struct{})
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		for {
+			select {
+			case fn := <-app.updates:
+				fn()
+			case <-stopLoop:
+				for {
+					select {
+					case fn := <-app.updates:
+						fn()
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	const nFiles = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, nFiles)
+	paths := make([]string, nFiles)
+	contents := make([]string, nFiles)
+	for i := 0; i < nFiles; i++ {
+		paths[i] = filepath.Join(root, "concurrent_"+string(rune('a'+i))+".txt")
+		contents[i] = "file " + string(rune('a'+i)) + " line 1\n"
+	}
+
+	start := make(chan struct{})
+	for i := 0; i < nFiles; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			err := bridge.WriteTextFile(context.Background(), acp.WriteTextFileParams{
+				Path:    paths[idx],
+				Content: contents[idx],
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(stopLoop)
+	<-loopDone
+
+	for err := range errs {
+		t.Fatalf("concurrent WriteTextFile failed: %v", err)
+	}
+	if app.agentReview == nil || app.agentReview.Session == nil {
+		t.Fatal("expected agentReview session populated after concurrent ACP writes")
+	}
+	for i := 0; i < nFiles; i++ {
+		gotBytes, err := os.ReadFile(paths[i])
+		if err != nil {
+			t.Fatalf("read %s: %v", paths[i], err)
+		}
+		if string(gotBytes) != contents[i] {
+			t.Fatalf("disk mismatch for %s: got %q, want %q", paths[i], string(gotBytes), contents[i])
+		}
+		canon := app.canonicalReviewPath(paths[i])
+		rf := app.agentReview.Session.FileByPath(canon)
+		if rf == nil {
+			t.Fatalf("expected %s in review session", paths[i])
+		}
+		if rf.BaseExists || rf.BaseUnavailable || rf.CurrText != contents[i] {
+			t.Fatalf("unexpected review entry for %s: %+v", paths[i], rf)
+		}
+		if !app.selfWriteTracker().IsSelfWrite(canon, sha256.Sum256(gotBytes)) {
+			t.Fatalf("expected self-write fingerprint recorded for %s", canon)
+		}
+	}
+}
+
+func TestReviewFix32_ACPToolDiffRecoversWatcherBaseUnavailableAndProtectsValidBase(t *testing.T) {
+	// Non-Git workspace with pre-existing notes.txt.
+	root := t.TempDir()
+	notesPath := filepath.Join(root, "notes.txt")
+	orig := "line 1\n"
+	mod := "line 1\nline 2\n"
+	if err := os.WriteFile(notesPath, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.ensureACP().state = acp.StatePrompting
+	app.acp.agentName = "Claude"
+
+	// Sub-case A: Agent edits notes.txt on disk and watcher arrives BEFORE tool_call diff.
+	if err := os.WriteFile(notesPath, []byte(mod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: notesPath, Op: workspace.WatchWrite}})
+
+	notesCanon := app.canonicalReviewPath(notesPath)
+	deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(notesCanon) == nil && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf := app.agentReview.Session.FileByPath(notesCanon)
+	if rf == nil || !rf.BaseUnavailable || len(rf.Hunks) != 0 {
+		t.Fatalf("expected watcher to create BaseUnavailable entry first, got %+v", rf)
+	}
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected Reject refused while BaseUnavailable=true")
+	}
+
+	// Structured ACP tool_call diff arrives with exact oldText/newText -> must recover baseline & hunks!
+	app.onACPToolDiff(notesPath, orig, true, mod, "Claude")
+	rf = app.agentReview.Session.FileByPath(notesCanon)
+	if rf == nil || rf.BaseUnavailable || !rf.BaseExists || rf.BaseText != orig || rf.CurrText != mod {
+		t.Fatalf("expected onACPToolDiff to recover baseline from BaseUnavailable, got %+v", rf)
+	}
+	if len(rf.Hunks) != 1 || rf.Added != 1 {
+		t.Fatalf("expected 1 hunk (+1 line) after baseline recovery, got hunks=%d added=%d", len(rf.Hunks), rf.Added)
+	}
+	if cached, cExists, ok := app.agentReview.Baselines.Get(notesCanon); !ok || !cExists || cached != orig {
+		t.Fatalf("expected recovered baseline cached in Baselines, got ok=%v exists=%v text=%q", ok, cExists, cached)
+	}
+	if snap, ok := app.agentReview.SnapshotHashes[canonicalReviewKey(notesCanon)]; !ok || !snap.hasRawHash {
+		t.Fatalf("expected watcher raw disk hash preserved across tool_call diff recovery, got ok=%v snap=%+v", ok, snap)
+	}
+	if err := app.doRejectReviewFile(rf); err != nil {
+		t.Fatalf("expected Reject File to succeed after tool_call diff recovery: %v", err)
+	}
+	if got, err := os.ReadFile(notesPath); err != nil || string(got) != orig {
+		t.Fatalf("expected notes.txt reverted to original content, err=%v got=%q", err, string(got))
+	}
+
+	// Sub-case B: Existing valid baseline is protected across follow-up tool_call diffs even if Baselines evicted it.
+	keepPath := filepath.Join(root, "keep_base.txt")
+	if err := os.WriteFile(keepPath, []byte("v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPToolDiff(keepPath, "v0\n", true, "v1\n", "Claude")
+	keepCanon := app.canonicalReviewPath(keepPath)
+	app.agentReview.Baselines.Delete(keepCanon) // simulate LRU eviction
+	if err := os.WriteFile(keepPath, []byte("v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPToolDiff(keepPath, "v1\n", true, "v2\n", "Claude")
+	rfKeep := app.agentReview.Session.FileByPath(keepCanon)
+	if rfKeep == nil || rfKeep.BaseUnavailable || rfKeep.BaseText != "v0\n" || rfKeep.CurrText != "v2\n" {
+		t.Fatalf("expected existing valid baseline v0 preserved across follow-up tool diff, got %+v", rfKeep)
+	}
+
+	// Sub-case C: Non-Git brand-new file seen by watcher first -> tool_call diff with oldExists=false lifts BaseUnavailable to [NEW].
+	newPath := filepath.Join(root, "tool_new.txt")
+	if err := os.WriteFile(newPath, []byte("brand new\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: newPath, Op: workspace.WatchCreate}})
+	newCanon := app.canonicalReviewPath(newPath)
+	newDeadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(newCanon) == nil && time.Now().Before(newDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	if rfNew := app.agentReview.Session.FileByPath(newCanon); rfNew == nil || !rfNew.BaseUnavailable {
+		t.Fatalf("expected watcher-first new file to start BaseUnavailable, got %+v", rfNew)
+	}
+	app.onACPToolDiff(newPath, "", false, "brand new\n", "Claude")
+	rfNew := app.agentReview.Session.FileByPath(newCanon)
+	if rfNew == nil || rfNew.BaseUnavailable || rfNew.BaseExists || len(rfNew.Hunks) != 1 {
+		t.Fatalf("expected onACPToolDiff(oldExists=false) to recover [NEW] entry, got %+v", rfNew)
+	}
+	if err := app.doRejectReviewFile(rfNew); err != nil {
+		t.Fatalf("expected Reject File to delete recovered new file: %v", err)
+	}
+	if _, err := os.Stat(newPath); !os.IsNotExist(err) {
+		t.Fatalf("expected tool_new.txt deleted, err=%v", err)
+	}
+
+	// Sub-case D: Empty placeholder (oldText="", oldExists=true), HEAD baseline mode, and
+	// Git-confirmed tracked file with oldExists=false must NOT lift BaseUnavailable.
+	guardPath := filepath.Join(root, "guarded.txt")
+	if err := os.WriteFile(guardPath, []byte("real content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	guardCanon := app.canonicalReviewPath(guardPath)
+	guardKey := canonicalReviewKey(guardCanon)
+	rfGuard := app.agentReview.Session.UpsertFile(guardCanon, "guarded.txt", "", true, "real content\n", true, review.SourceTerminalAgent, "Codex")
+	rfGuard.BaseUnavailable = true
+	rfGuard.Recompute("real content\n", true)
+
+	// Empty placeholder must keep BaseUnavailable=true.
+	app.onACPToolDiff(guardPath, "", true, "real content\n", "Claude")
+	if !rfGuard.BaseUnavailable {
+		t.Fatal("empty placeholder oldText must not lift BaseUnavailable on non-empty file")
+	}
+
+	// Git-confirmed tracked file must refuse oldExists=false.
+	app.agentReview.GitTrackedPaths[guardKey] = true
+	app.onACPToolDiff(guardPath, "", false, "real content\n", "Claude")
+	if !rfGuard.BaseUnavailable || !rfGuard.BaseExists {
+		t.Fatalf("Git-confirmed tracked file must not flip to BaseExists=false via tool diff, got %+v", rfGuard)
+	}
+	delete(app.agentReview.GitTrackedPaths, guardKey)
+
+	// HEAD baseline mode must not lift BaseUnavailable with turn-scoped tool diff.
+	app.agentReview.BaselineMode = "head"
+	app.onACPToolDiff(guardPath, "old line\n", true, "real content\n", "Claude")
+	if !rfGuard.BaseUnavailable {
+		t.Fatal("HEAD baseline mode must not lift BaseUnavailable from turn-scoped tool diff")
+	}
+}

@@ -1346,9 +1346,11 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	}
 
 	// Register self-write fingerprint BEFORE persisting so fsnotify won't double-count.
+	// Use the goroutine-safe fingerprint path only; UI review sequence & state update
+	// happen inside the UI-loop post callback below.
 	normalized := strings.ReplaceAll(req.Content, "\r\n", "\n")
 	writtenBytes := []byte(normalized)
-	b.app.recordSelfWrite(resolved, writtenBytes)
+	b.app.recordSelfWriteFingerprint(resolved, writtenBytes)
 
 	// Use conditional save (force=false) against the captured hash & existence state
 	// so concurrent disk modifications are preserved and surfaced as editor.ErrConflict.
