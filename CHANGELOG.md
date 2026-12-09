@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.3
+
+- **原生 ACP（Agent Client Protocol）AI Agent 集成与多文件 Diff 审阅流（`internal/acp` / `internal/review` / `internal/ui` / `internal/remote` / `internal/daemon` / `internal/config`）**：
+  - **零新增依赖的原生 ACP v1 客户端**：新增 `internal/acp` 16 MiB 有界 NDJSON JSON-RPC 2.0 协议层、选择性顺序/并发分发（`session/update` 严保序，`request_permission`/`fs/*`/`terminal/*` 并发且写盘指纹登记与 UI 状态严格线程隔离）、跨平台进程组优雅退出与孤儿子进程清理；新增严格规范化符号链接路径牢笼（`PathGuard`，禁止越界与写 `.git/` 元数据）及 `sensitiveFilePolicy`（`"confirm"` / `"block"` / `"allow"`，覆盖 `.env*`/`*.pem`/`*.key`/`id_rsa*` 等）。内置 `claude`、`gemini`、`codex`、`opencode`、`goose` 预设，`sunbook --doctor` 支持本地与远端探测。
+  - **ACP Agent 面板、上下文注入与独立权限审批浮层**：新增右侧可拖宽 ACP 面板（`Ctrl+Shift+A`）、可点击 Context Chips（文件/多光标选区/诊断）、`@` 附加文件与 `/` Slash Commands、流式 Markdown / 思考块 / 可折叠工具卡片（`Tab`/`Shift+Tab` 导航），以及独立高优先级 FIFO 权限审批浮层（含词级 diff 预览、`y`/`a`/`n` 快捷审批、`Esc` 最小化与 `Ctrl+K P` 重开）。Remote-SSH 通过 `acp.open`/`acp.close`/`acp.stderr` 复用通道在远端托管 Agent 并支持断线 `session/load` 恢复；后台守护进程分离后持续运行活跃轮次并在空闲停止/自更新时保护。
+  - **纯 Go Myers Diff 引擎与多文件 Agent Diff 审阅视图（`Ctrl+K R`）**：新增 `internal/review` 线性空间 Myers Diff（50k 行 / 4 MiB 安全回退、共享词级行内差异）与多源聚合审阅视图，统一承接 ACP `fs/write_text_file`、结构化 `tool_call` diff、本地/Remote-SSH 文件监听与 Git 工作区变更；支持 Unified/Side-by-Side 视图切换（`v`）、基线切换（`b`：**Agent Turn** ↔ **Git HEAD** ↔ **Git INDEX**）、逐块/逐文件 Accept/Reject/Undo（`y`/`r`/`a`/`x`/`u`）、就地编辑（`i`）、脏缓冲区冲突解决（`[l]` Load Disk / `[m]` Keep Mine / `[c]` Compare）；全链路实施原始磁盘字节哈希与存在状态并发校验、非 Git 与未跟踪（`??`）未知基线 fail-closed 保护、结构化 `tool_call` diff 基线恢复以及按文件单调序列号丢弃过期异步监听回调。
+- **非阻塞浮动查找替换、LSP Snippets、Overview Ruler、Tree-sitter Sticky Scroll 与高感知 LSP 升级（`internal/editor` / `internal/lsp` / `internal/syntax` / `internal/text` / `internal/ui` / `internal/config`）**：
+  - **浮动文件内查找与替换（`Ctrl+F` / `Ctrl+H`）**：编辑区右上角智能避让浮层，支持大小写（`Alt+C`）、整词（`Alt+W`）、正则（`Alt+R` 含实时校验与零宽推进）、选区内查找（`Alt+L`，由 `MarkSet` 锚定）、`Alt+Enter` 多光标全选（自动展开折叠，上限 2,000）、>256 KiB 异步快照搜索、行内虚拟替换预览（支持 `$0`/`$1`/`\n`/`\t`）及原子 Replace All（`Alt+A` / `Ctrl+Alt+Enter`）。
+  - **LSP 3.17 Snippet Tabstops 会话**：声明 `snippetSupport` 与 `insertReplaceSupport`，新增两阶段 TextMate/LSP Snippet 解析器与 `MarkSet` 动态重力会话，支持默认占位符、多光标实时镜像编辑、嵌套占位符裁剪、`${1|a,b,c|}` 交互式选项浮层、标准变量（`TM_*`/`CLIPBOARD`/`CURRENT_*`）与嵌套会话栈。
+  - **Scrollbar Overview Ruler 与 Tree-sitter Sticky Scroll**：在现有 1 列滚动条上合成渲染诊断、查找匹配、光标、LSP 符号高亮与 Git 变更块（`overviewRuler` 默认开启）；基于 11 种内置 Tree-sitter 语言提取语义容器作用域在顶部固定展示（单调不动点防抖、跨视口高亮缓存、点击跳转记录 `jumpList` 与 `reveal()` 顶部补偿，支持 `stickyScroll` 与 `stickyScrollMaxLines` 1–8 配置）。
+  - **高感知 LSP 体验**：新增 `$/progress` 状态栏进度指示、`textDocument/documentHighlight`（150ms 空闲防抖、Read/Write 区分与 Overview Ruler 投射），以及 `textDocument/implementation`（`Ctrl+K I`）与 `textDocument/typeDefinition`（`Ctrl+K T`，含 `LocationLink.targetRange` 回退）。
+- **文档全面升级**：全面重构 `README.md`，补齐原生 ACP Agent、多文件审阅、现代编辑与 Multi-LSP、Remote-SSH 文件监听与端口转发及全部官方插件文档。
+
 ## 0.6.2
 
 - **Windows 原生插件完整支持与自动平台识别（`internal/plugin` / `internal/toolpath` / `internal/ui` / `plugins` / `sdk/go` / `cmd/pluginpack`）**：
