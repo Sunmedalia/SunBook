@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.6
+
+- **Native Agent Prompt Caching、大上下文与三阶段 AutoCompact 引擎（`internal/agent/harness` / `internal/agent/llm` / `internal/config`）**：
+  - **高命中率 Prompt Caching 架构**：重构 System Prompt 为稳定可缓存前缀（角色说明、工具协议与固定环境元信息）与会话级静态 RepoMap 快照，动态工作区上下文统一改为每轮独立 User 消息注入；工具定义按名称确定性排序，自动为 Anthropic（双断点 + `5m`/`1h` TTL）、OpenAI（`prompt_cache_key`）与 DeepSeek 保持字节级稳定前缀；实时计算并在底部状态栏展示缓存命中率。
+  - **大上下文窗口配置与三阶段 AutoCompact**：默认上下文窗口按主流模型升级（200k–1M，未知模型保守默认 128k），支持 Provider / Model 级自定义 `contextWindow`、`maxOutputTokens`、`compactionThreshold`、`autoCompactKeepRecent` 与 `promptCacheTTL`，以及统一的有效输入/输出预算核算（`effectiveBudgets`）；AutoCompact 升级为三阶段策略（Stage 1 零损耗旧工具结果微压缩、Stage 2 异步前置结构化摘要压缩并实时响应取消、Stage 3 上下文超限紧急重试压缩），并通过并发快照隔离彻底消除运行期热更新配置竞态。
+  - **文件工具提效与安全加固（`internal/agent/tools` / `internal/agent` / `internal/ui`）**：`read_file` 新增 `ranges` 多段同调与大文件 `outline` 符号大纲模式；`write_file` 新增 `create_only` 与 `append` 模式及条件原子写入 CAS（`WriteWorkspaceTextChecked`），防止二进制/不可读文件被误覆写及并发写入丢失更新；`edit_file` 支持 `edits` 批量编辑并返回最新行哈希减少二次读取；严格锁定 `ask` 模式为纯只读工具边界（拒绝 `run_command`）。
+- **Agent 对话面板、交互控制与配置中心体验升级（`internal/ui` / `internal/agent/llm`）**：
+  - **极简输入区、同行遥测条状图与模式升级**：将 `code` 模式重命名为 `auto`（并保持旧配置向后兼容），新增 `bypass` 自动放行模式并将 `ask` 纳入底部模式选择器；输入框升级为默认 2 行极简无干扰设计，将 `Mode`、`Model`、`Effort` 下拉选择器与左对齐 `CTX` / `Cache` 彩色条状图统一排布在输入框下方同一行（`CTX` 与 `Cache` 位于 `Effort` 右侧，极窄面板自动折行保底）；`Hist` 顶栏按钮更名为 `History`。
+  - **可点击在线模型拉取与优化的配置中心**：新增各 Provider 在线模型列表拉取（`/v1/models`、Gemini `/v1beta/models`、Ollama `/api/tags`，带缓存与过滤），点击底部 `Model` 药丸直接弹出可点选的模型选择弹窗；重构 **Agent Control Center** 配置流，将 **Providers** 精简为按当前选中 Provider 呈现的直观表单（状态徽章、一键配置 API Key、拉取/点选模型、测试连接）并在 **Harness** 标签内支持直接调节上下文窗口与自动压缩参数。
+  - **思考链与最终结果清晰视觉区分、权限弹窗可重开与全区复制**：思考链卡片改用柔和斜体缩进样式，最终回答采用高对比度左边框与清晰分段样式并彻底消除重复 Result 展示；支持鼠标拖拽选中复制 Agent/Harness 面板内任意文件路径、代码片段与日志；权限审批弹窗失焦或被外部点击收起后，可通过状态栏徽标、面板顶栏 `Approve` 按钮、输入区上方提示条或 `Ctrl+K P` 一键重新打开。
+- **外部 ACP Agent 智能启动、会话历史与动态配置选项（`internal/acp` / `internal/ui`）**：
+  - **外部 ACP 自动解析与回退启动**：启动 Claude Code / Codex / Gemini 等外部 ACP 适配器时自动识别新版命令别名（如 `claude-agent-acp` / `codex-acp`）并在未全局安装时透明回退 `npx -y` 自动拉起，显著减少 `executable file not found in $PATH` 启动失败。
+  - **外部 ACP 会话历史与动态 `configOptions` 药丸**：同时接入 ACP 协议 `session/list` / `session/load` 与带哈希防碰撞校验的本地工作区快照存储，支持打开 `History` 浏览、恢复与删除外部 ACP 历史会话；加载失败时自动隔离为只读 `SNAPSHOT` 视图且在加载期间阻止误发送，删除当前活跃会话快照后不会在退出或更新时重新复活；在外部 ACP 底部状态栏动态渲染 Agent 上报的 `configOptions`（如 Codex 的 `reasoning_effort` / `model` 等）可直接点击切换。
+
 ## 0.6.5
 
 - **Agent UI 全面重构：对话体验、消息分层、思考链与工具调用卡片（`internal/ui` / `internal/agent/harness`）**：
