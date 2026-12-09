@@ -101,25 +101,29 @@ type highlights struct {
 	Ranges  []syntax.ByteRange
 }
 type docSyntaxState struct {
-	doc               *syntax.Document
-	docVersion        int
-	docBuffer         *text.Buffer
-	path              string
-	buffer            *text.Buffer
-	pendingEdits      []gotreesitter.InputEdit
-	needsFull         bool
-	rangePending      bool
-	folds             []syntax.FoldRange
-	symbols           []syntax.CompletionSymbol
-	lastSymbols       []syntax.SymbolCrumb
-	closed            bool
-	parseCount        int
-	queryCount        int
-	lastQueryVersion  int
-	lastQueryBuffer   *text.Buffer
-	lastQueryPath     string
-	lastQueryThemeSeq int
-	lastQueryRanges   []syntax.ByteRange
+	doc                     *syntax.Document
+	docVersion              int
+	docBuffer               *text.Buffer
+	path                    string
+	buffer                  *text.Buffer
+	pendingEdits            []gotreesitter.InputEdit
+	needsFull               bool
+	rangePending            bool
+	folds                   []syntax.FoldRange
+	symbols                 []syntax.CompletionSymbol
+	lastSymbols             []syntax.SymbolCrumb
+	lastStickyScopes        []syntax.StickyScope
+	stickySpanCacheVersion  int
+	stickySpanCacheThemeSeq int
+	stickySpanCache         map[int][]tokenSpan
+	closed                  bool
+	parseCount              int
+	queryCount              int
+	lastQueryVersion        int
+	lastQueryBuffer         *text.Buffer
+	lastQueryPath           string
+	lastQueryThemeSeq       int
+	lastQueryRanges         []syntax.ByteRange
 }
 type App struct {
 	screen            tcell.Screen
@@ -214,6 +218,11 @@ type App struct {
 	fileCheckForce                   bool
 	fileStates                       map[*editor.Document]filePollState
 	search                           searchState
+	findReplace                      string
+	findCase, findWord, findRegex    bool
+	editorFind                       *editorFindState
+	findZeroWidth                    findZeroWidthState
+	findRegexCache                   *findRegexMatchCache
 	recentFiles                      []string
 	rects                            [2]rect
 	editorRows                       [2][]editor.DisplayRow
@@ -656,6 +665,9 @@ func (a *App) Close() {
 	a.closePlugins()
 	a.explorerState.closeExplorer()
 	a.search.close()
+	if a.editorFind != nil {
+		a.cancelEditorFindAsync(a.editorFind)
+	}
 	a.updater.close()
 	a.closeLSP()
 	a.closeTerminals()
@@ -772,6 +784,8 @@ func (a *App) changed(d *editor.Document) {
 func (a *App) reloadedDocument(d *editor.Document) {
 	a.clearDocDiagnostics(d, "")
 	a.clearInlayHints(d)
+	a.clearSnippetSessionsForDoc(d)
+	a.onDocHighlightBufferChanged(d)
 	a.syncDocumentChange(d, false)
 }
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
@@ -831,14 +845,19 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 			st.path = d.Path
 		} else if edits, ok := syntax.InputEdits(d.Buffer); ok {
 			st.pendingEdits = append(st.pendingEdits, edits...)
+			st.lastStickyScopes = shiftStickyScopesByEdits(st.lastStickyScopes, d.Buffer)
 		} else {
 			st.needsFull = true
 			st.pendingEdits = nil
+			st.lastStickyScopes = nil
 		}
 	}
 	a.scheduleHighlight(d)
 	a.onGitDocumentChanged(d)
+	a.onEditorFindDocumentChanged(d)
 	a.onCompletionBufferChanged(d)
+	a.onSnippetBufferChanged(d)
+	a.onDocHighlightBufferChanged(d)
 	if !a.inlineCompletionPreserving || (a.inlineCompletion != nil && a.inlineCompletion.Doc != d) {
 		a.clearInlineCompletion()
 	}
@@ -1228,6 +1247,9 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
 		a.onGitDocumentClosed(d)
+		a.onEditorFindDocumentClosed(d)
+		a.clearSnippetSessionsForDoc(d)
+		a.onDocHighlightDocumentClosed(d)
 		for i := range a.viewCache {
 			delete(a.viewCache[i], d)
 		}
@@ -1349,6 +1371,9 @@ func (a *App) status() string {
 		meta = indentLabel + " · " + meta
 	}
 	base := fmt.Sprintf("%s   %s   %s", position, meta, language)
+	if hint := a.snippetStatusHint(); hint != "" {
+		return hint + "   " + base
+	}
 	if hint := a.inlineCompletionStatusHint(); hint != "" {
 		return hint + "   " + base
 	}

@@ -73,6 +73,8 @@ func (a *App) registerCommands() {
 		{"view.copyModeNativeSheet", "Preferences: Copy Mode Native Sheet…", "", a.chooseCopyModeNativeSheet},
 		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+shift+m", a.toggleMouseCapture},
 		{"view.compactUI", "Preferences: Toggle Compact UI", "", a.toggleCompactUI},
+		{"view.overviewRuler", "View: Toggle Scrollbar Overview Ruler", "", a.toggleOverviewRuler},
+		{"view.stickyScroll", "View: Toggle Sticky Scroll", "", a.toggleStickyScroll},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},
 		{"view.actionIcons", "Preferences: Button & Sidebar Icons…", "", a.chooseActionIcons},
 		{"app.doctor", "Help: Dependency Check", "", a.showDoctor},
@@ -82,18 +84,22 @@ func (a *App) registerCommands() {
 				return
 			}
 			a.cancelCompletionAcceptForDoc(a.view().Doc)
+			a.snippetInUndoRedo = true
 			if a.view().Undo(false) {
 				a.changed(a.view().Doc)
 			}
+			a.snippetInUndoRedo = false
 		}},
 		{"edit.redo", "Edit: Redo", "ctrl+y", func() {
 			if a.requireEditorWritable() {
 				return
 			}
 			a.cancelCompletionAcceptForDoc(a.view().Doc)
+			a.snippetInUndoRedo = true
 			if a.view().Undo(true) {
 				a.changed(a.view().Doc)
 			}
+			a.snippetInUndoRedo = false
 		}},
 		{"edit.copy", "Edit: Copy", "ctrl+c", a.copy},
 		{"edit.cut", "Edit: Cut", "ctrl+x", a.cut},
@@ -226,6 +232,8 @@ func (a *App) registerCommands() {
 		{"language.signatureHelp", "Language: Signature Help", "alt+shift+h", a.signatureHelp},
 		{"language.definition", "Language: Go to Definition", "f12", func() { a.definition(false) }},
 		{"language.references", "Language: Find References", "shift+f12", func() { a.definition(true) }},
+		{"language.implementation", "Language: Go to Implementation", "ctrl+k i", a.implementation},
+		{"language.typeDefinition", "Language: Go to Type Definition", "ctrl+k t", a.typeDefinition},
 		{"language.codeAction", "Language: Code Actions…", "alt+.", a.codeActions},
 		{"language.symbols", "Language: Go to Symbol in File…", "ctrl+shift+o", a.documentSymbols},
 		{"language.workspaceSymbols", "Language: Go to Symbol in Workspace…", "ctrl+t", a.workspaceSymbols},
@@ -415,7 +423,8 @@ Click / drag             Place cursor / select text
 Double / triple click    Select word / line
 Alt+click                Add cursor
 Mouse wheel              Scroll; drag borders to resize (2x click resets 50/50)
-Content scrollbar        Click or drag the one-column track to scroll
+Content scrollbar        Click or drag the 1-col track (+ Overview Ruler markers)
+Sticky Scroll header     Click pinned scope header to jump to its definition
 Drag tab / pane header   Reorder, move across panes, swap, merge, or 4-way split
 Drag terminal / Explorer Drop onto any pane edge or workspace edge to combine
 Ctrl+K \ / Ctrl+K -      Split active editor Right / Down (nested splits)
@@ -423,6 +432,17 @@ Ctrl+K Arrows / Ctrl+O   Focus pane Left/Right/Up/Down or cycle panes
 Ctrl+K F / S / = / M     Flip axis / Swap pane / Equalize / Maximize pane
 Ctrl+K W / O / [ / ]     Close pane / Close others / Resize narrower or wider
 Click preview tab        Unlock read-only preview for editing (italic = preview)
+
+FIND, REPLACE & SNIPPETS
+Ctrl+F / Ctrl+H          Floating Find / Find & Replace bar (Esc dismisses)
+Enter / Shift+Enter      Next / previous match (or Replace one in Replace field)
+Alt+C / W / R / L        Toggle Match Case / Whole Word / Regex / In Selection
+Alt+Enter                Select all matches as multi-cursor
+Alt+A / Ctrl+Alt+Enter   Replace all matches atomically (supports $1 / $0 / \n)
+Tab / Shift+Tab (Snippet) Jump to next / previous LSP snippet tabstop (Esc exits)
+↑ / ↓ + Enter (Choice)   Cycle & confirm LSP snippet choice placeholder
+F12 / Shift+F12          Go to Definition / Find References
+Ctrl+K I / Ctrl+K T      Go to Implementation / Go to Type Definition
 
 OPEN / QUICK OPEN
 Ctrl+L                   Edit folder path in Open
@@ -858,6 +878,11 @@ func (a *App) readClipboard() {
 	termSess := a.term
 	termFind := a.termFind
 	termMenu := a.terminalMenu
+	edFind := a.editorFind
+	edFindField := findFieldNone
+	if edFind != nil {
+		edFindField = edFind.FocusedField
+	}
 	a.enqueueClipboardJob(func() {
 		go func() {
 			s, system := a.clipboard.Read()
@@ -867,7 +892,11 @@ func (a *App) readClipboard() {
 				if s := m.openPicker(); s != nil {
 					curEditingOpenPath = s.EditingPath
 				}
-				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || curEditingOpenPath != editingOpenPath {
+				curEdField := findFieldNone
+				if a.editorFind != nil {
+					curEdField = a.editorFind.FocusedField
+				}
+				if a.modal != m || a.focus != focus || a.termFind != termFind || a.terminalMenu != termMenu || a.editorFind != edFind || curEdField != edFindField || curEditingOpenPath != editingOpenPath {
 					a.notify("Paste cancelled because focus or dialog changed")
 					return
 				}
@@ -903,6 +932,10 @@ func (a *App) paste(s string) {
 	}
 	if a.termFind != nil {
 		a.insertTerminalFind(s)
+		return
+	}
+	if a.editorFind != nil && a.editorFind.FocusedField != findFieldNone && a.focus == "editor" {
+		a.insertEditorFind(s)
 		return
 	}
 	if a.focus == "terminal" {
@@ -1099,57 +1132,7 @@ func (a *App) moveLines(dir int) {
 	}
 }
 func (a *App) find(replace bool) {
-	d := a.view().Doc
-	initial := a.search.findQuery
-	sel := a.view().Selections[0]
-	if !sel.Empty() {
-		lo, hi := sel.Range()
-		initial = d.Buffer.String()[lo:hi]
-	}
-	a.focus = "editor"
-	if !replace {
-		a.showFind(initial)
-		return
-	}
-	if a.requireDocumentWritable(d) {
-		return
-	}
-	a.prompt("Find in File", initial, func(needle string) {
-		a.search.findQuery = needle
-		if needle == "" {
-			return
-		}
-		a.prompt("Replace With", "", func(replacement string) {
-			a.choose("Replace "+fmt.Sprintf("%q", needle), []item{{Label: "Replace next", Action: func() {
-				if a.requireDocumentWritable(d) {
-					return
-				}
-				if a.findNext(needle) {
-					if a.view().Insert(replacement) {
-						a.changed(d)
-					}
-				}
-			}}, {Label: "Replace all", Action: func() {
-				if a.requireDocumentWritable(d) {
-					return
-				}
-				var edits []text.Edit
-				s := d.Buffer.String()
-				for pos := 0; pos <= len(s)-len(needle); {
-					i := strings.Index(s[pos:], needle)
-					if i < 0 {
-						break
-					}
-					i += pos
-					edits = append(edits, text.Edit{Start: i, End: i + len(needle), Text: replacement})
-					pos = i + len(needle)
-				}
-				if a.apply(edits) {
-					a.notify(fmt.Sprintf("Replaced %d occurrence(s)", len(edits)))
-				}
-			}}, {Label: "Cancel"}})
-		})
-	})
+	a.openEditorFind(replace)
 }
 func (a *App) findNext(needle string) bool {
 	a.search.findQuery = needle
@@ -1169,6 +1152,7 @@ func (a *App) goLine() {
 		a.view().Set(b.LineStart(r)+text.Offset(b.Line(r), max(0, col-1), a.cfg.TabSize), false)
 		a.reveal()
 		a.recordJumpFrom(origin, hasOrigin)
+		a.scheduleDocHighlight()
 	})
 }
 func (a *App) reload() {

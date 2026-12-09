@@ -38,6 +38,15 @@ type SymbolCrumb struct {
 	Kind string
 }
 
+// StickyScope describes one enclosing multi-line semantic container (function,
+// method, class, struct, interface, impl, module, etc.) for Sticky Scroll.
+type StickyScope struct {
+	StartLine int // 0-indexed logical line of container header
+	EndLine   int // 0-indexed inclusive last line of container
+	Name      string
+	Kind      string
+}
+
 // Document owns a persistent Tree-sitter syntax tree for one buffer and
 // supports incremental reparsing, viewport range highlighting, and AST fold extraction.
 type Document struct {
@@ -651,6 +660,107 @@ func (d *Document) EnclosingSymbols(byteOffset int) []SymbolCrumb {
 		cur = next
 	}
 	return chain
+}
+
+// nodeInclusiveEndRow converts Tree-sitter's exclusive EndPoint into an
+// inclusive 0-based logical line index. When a block/function node ends at
+// column 0 of the following line (trailing newline included by grammar),
+// the inclusive last line is EndPoint.Row - 1.
+func nodeInclusiveEndRow(n *gotreesitter.Node) int {
+	if n == nil {
+		return -1
+	}
+	sp := n.StartPoint()
+	ep := n.EndPoint()
+	endRow := int(ep.Row)
+	if ep.Column == 0 && endRow > int(sp.Row) {
+		endRow--
+	}
+	return endRow
+}
+
+// StickyScopesAtRow returns enclosing multi-line semantic containers covering
+// logical line row (0-indexed), ordered outermost to innermost and deduplicated
+// by StartLine. Control-flow blocks (if/for/switch/while) are excluded.
+func (d *Document) StickyScopesAtRow(row int) []StickyScope {
+	if d == nil || row < 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tree == nil || d.tree.RootNode() == nil || len(d.source) == 0 {
+		return nil
+	}
+	root := d.tree.RootNode()
+	if row > nodeInclusiveEndRow(root) {
+		return nil
+	}
+	var scopes []StickyScope
+	cur := root
+	for cur != nil {
+		startRow := int(cur.StartPoint().Row)
+		endRow := nodeInclusiveEndRow(cur)
+		if endRow > startRow && startRow <= row && row <= endRow {
+			if sc, ok := stickyScopeForNode(cur, d.lang, d.source); ok {
+				if len(scopes) == 0 || scopes[len(scopes)-1].StartLine != sc.StartLine {
+					scopes = append(scopes, sc)
+				}
+			}
+		}
+		var next *gotreesitter.Node
+		nextEnd := -1
+		count := cur.ChildCount()
+		for i := 0; i < count; i++ {
+			ch := cur.Child(i)
+			if ch == nil {
+				continue
+			}
+			cs := int(ch.StartPoint().Row)
+			ce := nodeInclusiveEndRow(ch)
+			if cs <= row && row <= ce {
+				if next == nil || (ce > cs && nextEnd == int(next.StartPoint().Row)) || (ch.IsNamed() && !next.IsNamed()) {
+					next = ch
+					nextEnd = ce
+					if ch.IsNamed() && ce > cs {
+						break
+					}
+				}
+			}
+		}
+		cur = next
+	}
+	return scopes
+}
+
+func stickyScopeForNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (StickyScope, bool) {
+	if n == nil {
+		return StickyScope{}, false
+	}
+	startRow := int(n.StartPoint().Row)
+	endRow := nodeInclusiveEndRow(n)
+	if endRow <= startRow {
+		return StickyScope{}, false
+	}
+	if crumb, ok := symbolCrumbForNode(n, lang, source); ok {
+		return StickyScope{
+			StartLine: startRow,
+			EndLine:   endRow,
+			Name:      crumb.Name,
+			Kind:      crumb.Kind,
+		}, true
+	}
+	switch n.Type(lang) {
+	case "abstract_class_declaration", "class":
+		name := cleanSymbolName(nodeFieldText(n, "name", lang, source))
+		return StickyScope{StartLine: startRow, EndLine: endRow, Name: name, Kind: "class"}, true
+	case "func_literal":
+		return StickyScope{StartLine: startRow, EndLine: endRow, Name: "func()", Kind: "func"}, true
+	case "function_definition":
+		// Covers Bash/C/Python definitions even when name lookup differs.
+		name := cleanSymbolName(nodeFieldText(n, "name", lang, source))
+		return StickyScope{StartLine: startRow, EndLine: endRow, Name: name, Kind: "func"}, true
+	}
+	return StickyScope{}, false
 }
 
 func symbolCrumbForNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (SymbolCrumb, bool) {

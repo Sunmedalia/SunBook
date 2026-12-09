@@ -415,6 +415,7 @@ func (a *App) stopLanguageServer(key string) {
 	delete(a.serverMissing, key)
 	delete(a.clientConfigs, key)
 	delete(a.clientStderrs, key)
+	a.clearLSPProgressForServer(key)
 	if cancel := a.startCancels[key]; cancel != nil {
 		delete(a.startCancels, key)
 		cancel()
@@ -430,6 +431,7 @@ func (a *App) stopLanguageServer(key string) {
 		for _, doc := range a.unbindLSPClientFromAllDocs(c) {
 			a.onLSPClientDetachedFromDoc(doc, key, c)
 		}
+		a.clearDocHighlightsForClient(c)
 		closeDone := make(chan struct{})
 		go func(waitPrev <-chan struct{}, client *lsp.Client, done chan struct{}) {
 			defer close(done)
@@ -488,6 +490,7 @@ func (a *App) stopAllLanguageServers() {
 		keys[k] = true
 	}
 	a.languageSeq++
+	a.clearDocHighlights()
 	for k := range keys {
 		a.stopLanguageServer(k)
 	}

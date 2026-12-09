@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 )
@@ -33,6 +35,14 @@ func (a *App) settings() {
 	if !a.inlayHintsEnabled() {
 		inlayLabel = "Off"
 	}
+	overviewLabel := "On"
+	if !a.cfg.OverviewRulerEnabled() {
+		overviewLabel = "Off"
+	}
+	stickyLabel := fmt.Sprintf("On · max %d lines", a.cfg.EffectiveStickyScrollMaxLines())
+	if !a.cfg.StickyScrollEnabled() {
+		stickyLabel = "Off"
+	}
 	mdSyncLabel := "On"
 	if !a.markdownPreviewSyncScrollEnabled() {
 		mdSyncLabel = "Off"
@@ -52,10 +62,47 @@ func (a *App) settings() {
 			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
 			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
 			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
+			{Label: "Scrollbar Overview Ruler", Detail: overviewLabel, Action: a.toggleOverviewRuler},
+			{Label: "Sticky Scroll…", Detail: stickyLabel, Action: a.stickyScrollSettingsMenu},
 			{Label: "Tools & Language Servers…", Detail: a.toolsSettingsSummary(), Action: a.openToolsManager},
 			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
 			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
 		}})
+}
+
+func (a *App) stickyScrollSettingsMenu() {
+	enabled := a.cfg.StickyScrollEnabled()
+	toggleDetail := "On"
+	if !enabled {
+		toggleDetail = "Off"
+	}
+	curMax := a.cfg.EffectiveStickyScrollMaxLines()
+	items := []item{
+		{
+			Label:  "Toggle Sticky Scroll",
+			Detail: toggleDetail,
+			Action: a.toggleStickyScroll,
+		},
+	}
+	for _, n := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
+		n := n
+		label := fmt.Sprintf("Max Sticky Lines: %d", n)
+		detail := ""
+		if n == curMax {
+			detail = "current"
+		}
+		items = append(items, item{
+			Label:  label,
+			Detail: detail,
+			Action: func() { a.setStickyScrollMaxLines(n) },
+		})
+	}
+	a.setModal(&modal{
+		Title:   "Sticky Scroll",
+		Compact: true,
+		Hint:    "↑/↓ choose · Enter applies & saves · Esc closes",
+		Items:   items,
+	})
 }
 
 func (a *App) compactUILabel() string {

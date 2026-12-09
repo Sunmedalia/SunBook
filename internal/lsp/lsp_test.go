@@ -785,3 +785,252 @@ func TestCloseWithInFlightReplyDoesNotPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestInitializeAdvertisesDirection3Capabilities(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+	}()
+
+	initCh := make(chan json.RawMessage, 1)
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			if req.Params != nil {
+				initCh <- append(json.RawMessage(nil), (*req.Params)...)
+			}
+			return map[string]any{"capabilities": map[string]any{"positionEncoding": "utf-16", "textDocumentSync": 2}}, nil
+		case "shutdown":
+			return nil, nil
+		}
+		return nil, nil
+	})
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverSide, jsonrpc2.VSCodeObjectCodec{}), handler)
+	defer srvConn.Close()
+
+	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "mock"}, clientSide, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+	defer c.Close()
+
+	raw := <-initCh
+	var payload struct {
+		Capabilities struct {
+			Window struct {
+				WorkDoneProgress bool `json:"workDoneProgress"`
+			} `json:"window"`
+			TextDocument struct {
+				Completion struct {
+					CompletionItem struct {
+						SnippetSupport       bool `json:"snippetSupport"`
+						InsertReplaceSupport bool `json:"insertReplaceSupport"`
+					} `json:"completionItem"`
+				} `json:"completion"`
+				DocumentHighlight *struct {
+					DynamicRegistration bool `json:"dynamicRegistration"`
+				} `json:"documentHighlight"`
+				Definition struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"definition"`
+				Implementation struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"implementation"`
+				TypeDefinition struct {
+					LinkSupport bool `json:"linkSupport"`
+				} `json:"typeDefinition"`
+			} `json:"textDocument"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal initialize params: %v", err)
+	}
+	caps := payload.Capabilities
+	if !caps.Window.WorkDoneProgress {
+		t.Fatal("missing window.workDoneProgress capability")
+	}
+	if !caps.TextDocument.Completion.CompletionItem.SnippetSupport || !caps.TextDocument.Completion.CompletionItem.InsertReplaceSupport {
+		t.Fatalf("missing completion snippet capabilities: %+v", caps.TextDocument.Completion.CompletionItem)
+	}
+	if caps.TextDocument.DocumentHighlight == nil {
+		t.Fatal("missing textDocument.documentHighlight capability")
+	}
+	if !caps.TextDocument.Definition.LinkSupport || !caps.TextDocument.Implementation.LinkSupport || !caps.TextDocument.TypeDefinition.LinkSupport {
+		t.Fatalf("missing linkSupport capabilities: def=%v impl=%v typeDef=%v",
+			caps.TextDocument.Definition.LinkSupport,
+			caps.TextDocument.Implementation.LinkSupport,
+			caps.TextDocument.TypeDefinition.LinkSupport)
+	}
+}
+
+func TestEarlyProgressNotificationsBufferedDuringInitialize(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sentEarly := make(chan struct{})
+	handler := jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case "initialize":
+			return map[string]any{"capabilities": map[string]any{}}, nil
+		case "initialized":
+			// Immediately emit $/progress begin + report before client attaches SetProgressHandler.
+			_ = conn.Notify(ctx, "$/progress", map[string]any{
+				"token": "init-tok",
+				"value": map[string]any{"kind": "begin", "title": "Indexing workspace"},
+			})
+			_ = conn.Notify(ctx, "$/progress", map[string]any{
+				"token": "init-tok",
+				"value": map[string]any{"kind": "report", "message": "50%", "percentage": 50},
+			})
+			close(sentEarly)
+			return nil, nil
+		case "shutdown":
+			return nil, nil
+		}
+		return nil, nil
+	})
+	srvConn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(serverSide, jsonrpc2.VSCodeObjectCodec{}), handler)
+	defer srvConn.Close()
+
+	c, err := StartStream(ctx, t.TempDir(), config.Server{Command: "mock"}, clientSide, nil, nil, func(Diagnostics) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+	defer c.Close()
+
+	<-sentEarly
+	// Wait deterministically until the client read loop has buffered both early
+	// notifications while onProgressEvent is still nil.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.progressMu.Lock()
+		n := len(c.pendingProgress)
+		c.progressMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for early progress notifications to buffer (got %d)", n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Also verify that an end arriving before drain completes does not drop
+	// buffered reports while the queue is below capacity.
+	gotBegin := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	gotCh := make(chan ProgressEvent, 8)
+	c.SetProgressEventHandler(func(ev ProgressEvent) {
+		gotCh <- ev
+		if ev.Kind == "begin" {
+			close(gotBegin)
+			<-releaseDrain
+		}
+	})
+
+	select {
+	case <-gotBegin:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for begin progress event")
+	}
+
+	// Server sends end while report is still queued in pendingProgress.
+	if err := srvConn.Notify(ctx, "$/progress", map[string]any{
+		"token": "init-tok",
+		"value": map[string]any{"kind": "end"},
+	}); err != nil {
+		t.Fatalf("send end notification: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		c.progressMu.Lock()
+		hasEnd := false
+		for _, item := range c.pendingProgress {
+			if item.Token == "init-tok" && item.Kind == "end" {
+				hasEnd = true
+				break
+			}
+		}
+		c.progressMu.Unlock()
+		if hasEnd {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for end notification to enqueue")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseDrain)
+
+	wantKinds := []string{"begin", "report", "end"}
+	for i, want := range wantKinds {
+		select {
+		case ev := <-gotCh:
+			if ev.Kind != want || ev.Token != "init-tok" {
+				t.Fatalf("event %d = %+v, want kind=%q token=%q", i, ev, want, "init-tok")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for progress event %d (%q)", i, want)
+		}
+	}
+}
+
+func TestProgressQueuePreservesEndWhenSaturated(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Client{ctx: ctx}
+
+	block := make(chan struct{})
+	gotBegin := make(chan struct{})
+	var mu sync.Mutex
+	var events []ProgressEvent
+	gotIndexEnd := make(chan struct{}, 1)
+
+	c.SetProgressEventHandler(func(ev ProgressEvent) {
+		if ev.Token == "index" && ev.Kind == "begin" {
+			close(gotBegin)
+			<-block
+		}
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+		if ev.Token == "index" && ev.Kind == "end" {
+			select {
+			case gotIndexEnd <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	// 1. Consumer blocks after receiving begin("index").
+	c.enqueueProgress(ProgressEvent{Token: "index", Kind: "begin", Title: "Indexing"})
+	<-gotBegin
+
+	// 2. Enqueue end("index"), followed by 256 reports for "other" AND 260 distinct tokens' begins.
+	c.enqueueProgress(ProgressEvent{Token: "index", Kind: "end"})
+	c.enqueueProgress(ProgressEvent{Token: "other", Kind: "begin", Title: "Other"})
+	for i := 0; i < 256; i++ {
+		p := i % 100
+		c.enqueueProgress(ProgressEvent{Token: "other", Kind: "report", Message: fmt.Sprintf("step %d", i), Percentage: &p})
+	}
+	for i := 0; i < 260; i++ {
+		c.enqueueProgress(ProgressEvent{Token: fmt.Sprintf("flood-%d", i), Kind: "begin", Title: "Flood"})
+	}
+
+	// 3. Unblock consumer: end("index") must NEVER have been evicted.
+	close(block)
+	select {
+	case <-gotIndexEnd:
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		t.Fatalf("end event for 'index' was dropped under queue saturation (received %d events)", len(events))
+		mu.Unlock()
+	}
+}

@@ -166,6 +166,12 @@ func (c *Clipboard) Internal() string {
 	defer c.mu.Unlock()
 	return c.Text
 }
+
+// Cached returns the last known in-process clipboard text without invoking any
+// external helper.
+func (c *Clipboard) Cached() string {
+	return c.Internal()
+}
 func (c *Clipboard) Write(s string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
