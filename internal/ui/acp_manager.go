@@ -256,6 +256,13 @@ type acpState struct {
 	state                 acp.SessionState
 	sessionID             string
 	lastSessionID         string
+	sessionLoading        bool
+	loadingSessionID      string
+	loadSeq               uint64
+	viewingSnapshot       bool
+	snapshotTitle         string
+	deletedSessionID      string
+	pendingResumeSnapshot *acp.SessionRecord
 	modes                 *acp.SessionModeState
 	models                *acp.SessionModelState
 	configOptions         []acp.SessionConfigOption
@@ -614,19 +621,34 @@ func (a *App) startACPSession(resume bool) {
 
 	st.connectSeq++
 	seq := st.connectSeq
+	st.loadSeq++
 	st.state = acp.StateStarting
 	st.lastError = ""
 	st.stderrTail = ""
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
 	st.modes = nil
 	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
+	var pendingSnap *acp.SessionRecord
 	if !resume {
 		st.sessionID = ""
+		st.pendingResumeSnapshot = nil
+	} else {
+		pendingSnap = st.pendingResumeSnapshot
+		st.pendingResumeSnapshot = nil
 	}
 	resumeID := ""
 	if resume {
 		resumeID = st.lastSessionID
+		if resumeID != "" {
+			st.sessionLoading = true
+			st.loadingSessionID = resumeID
+		}
 	}
 
 	root := a.root
@@ -720,6 +742,8 @@ func (a *App) startACPSession(resume bool) {
 			models        *acp.SessionModelState
 			configOptions []acp.SessionConfigOption
 			sessErr       error
+			loadFailedErr error
+			loadedOK      bool
 		)
 		if resumeID != "" && initRes.AgentCapabilities.LoadSession {
 			loadRes, err := client.LoadSession(sessCtx, resumeID, root, nil)
@@ -728,9 +752,17 @@ func (a *App) startACPSession(resume bool) {
 				modes = loadRes.Modes
 				models = loadRes.Models
 				configOptions = loadRes.ConfigOptions
+				loadedOK = true
+			} else {
+				loadFailedErr = err
 			}
 		}
-		if sessionID == "" {
+		// If the user explicitly selected a saved local snapshot to resume and
+		// session/load failed or isn't supported, keep the connected client idle
+		// and present the snapshot read-only rather than silently mixing snapshot
+		// text into a brand-new live session.
+		snapshotOnly := !loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0
+		if sessionID == "" && !snapshotOnly {
 			newRes, err := client.NewSession(sessCtx, root, nil)
 			sessErr = err
 			sessionID = newRes.SessionID
@@ -744,6 +776,8 @@ func (a *App) startACPSession(resume bool) {
 				go client.Close()
 				return
 			}
+			a.acp.sessionLoading = false
+			a.acp.loadingSessionID = ""
 			a.acp.client = client
 			if sessErr != nil {
 				if len(initRes.AuthMethods) > 0 {
@@ -759,13 +793,6 @@ func (a *App) startACPSession(resume bool) {
 				a.syncDaemonState(false)
 				return
 			}
-			a.acp.sessionID = sessionID
-			a.acp.lastSessionID = sessionID
-			a.acp.modes = modes
-			a.acp.models = models
-			a.acp.configOptions = configOptions
-			a.acp.state = acp.StateReady
-			a.acp.lastError = ""
 			infoName := agName
 			if initRes.AgentInfo != nil && initRes.AgentInfo.Title != "" {
 				infoName = initRes.AgentInfo.Title
@@ -773,8 +800,49 @@ func (a *App) startACPSession(resume bool) {
 				infoName = initRes.AgentInfo.Name
 			}
 			a.acp.agentName = infoName
+			if snapshotOnly {
+				a.acp.sessionID = ""
+				a.acp.lastSessionID = ""
+				a.acp.viewingSnapshot = true
+				a.acp.snapshotTitle = pendingSnap.Title
+				a.acp.state = acp.StateReady
+				a.acp.lastError = ""
+				a.acp.blocks = nil
+				a.restoreACPLocalTranscript(*pendingSnap)
+				reason := infoName + " does not advertise session/load"
+				if loadFailedErr != nil {
+					reason = "session/load failed: " + loadFailedErr.Error()
+				}
+				a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (%s) · click New for a live chat", pendingSnap.Title, reason))
+				a.invalidate()
+				a.syncDaemonState(false)
+				return
+			}
+			a.acp.viewingSnapshot = false
+			a.acp.snapshotTitle = ""
+			a.acp.sessionID = sessionID
+			a.acp.lastSessionID = sessionID
+			a.acp.modes = modes
+			a.acp.models = models
+			a.acp.configOptions = configOptions
+			a.acp.state = acp.StateReady
+			a.acp.lastError = ""
+			if loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0 {
+				hasReplayed := false
+				for _, b := range a.acp.blocks {
+					if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
+						hasReplayed = true
+						break
+					}
+				}
+				if !hasReplayed {
+					a.restoreACPLocalTranscript(*pendingSnap)
+				}
+			}
 			msg := fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID))
-			if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
+			if loadedOK {
+				msg = fmt.Sprintf("Resumed %s session %s", infoName, shortID(sessionID))
+			} else if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
 				if saved, err := acp.ListSessionRecords(histDir, wsKey, agID, 50); err == nil && len(saved) > 0 {
 					msg += fmt.Sprintf(" · %d saved in History", len(saved))
 				}
@@ -805,6 +873,13 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	st := a.acp
 	st.connectSeq++
 	st.turnSeq++
+	st.loadSeq++
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	if st.cancelTimer != nil {
 		st.cancelTimer.Stop()
 		st.cancelTimer = nil
@@ -914,6 +989,12 @@ func (a *App) resetACPWorkspaceState() {
 	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	st.lastError = ""
 	st.stderrTail = ""
 	if a.focus == "acp" || a.focus == "acpInput" {
@@ -953,6 +1034,13 @@ func (a *App) newACPSession() {
 	}
 	st := a.ensureACP()
 	a.saveACPSessionSnapshot()
+	st.loadSeq++
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	st.blocks = nil
 	st.transcriptSize = 0
 	st.scrollTop = 0
@@ -1011,6 +1099,14 @@ func (a *App) sendACPPrompt() {
 	}
 	if isNativeAgentID(st.agentID) && st.client == nil {
 		a.sendNativeAgentPrompt(promptText)
+		return
+	}
+	if st.sessionLoading || st.state == acp.StateStarting || st.state == acp.StateInitializing {
+		a.notify("ACP session is still loading… please wait")
+		return
+	}
+	if st.viewingSnapshot {
+		a.notify("Viewing read-only transcript snapshot · click New or History to start/resume a live session")
 		return
 	}
 	if st.state == acp.StateAuthRequired {
@@ -1947,8 +2043,18 @@ func (b *acpHostBridge) OnProcessExit(err error, stderrTail string) {
 
 // --- SessionUpdate ingestion into transcript blocks ---
 
-func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
+func (a *App) applyACPSessionUpdate(sessionID string, u acp.ParsedUpdate) {
 	st := a.ensureACP()
+	if st.viewingSnapshot {
+		return
+	}
+	if st.sessionLoading {
+		if sessionID != "" && st.loadingSessionID != "" && sessionID != st.loadingSessionID {
+			return
+		}
+	} else if st.sessionID != "" && sessionID != "" && sessionID != st.sessionID {
+		return
+	}
 	switch u.Kind {
 	case acp.UpdateUserMessageChunk:
 		if u.Content != nil && u.Content.Text != "" {

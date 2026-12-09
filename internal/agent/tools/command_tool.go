@@ -64,20 +64,17 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		return ToolOutput{IsError: true, Text: fmt.Sprintf("run_command cwd denied: %v", err)}
 	}
 	risk, reason := ClassifyCommandRisk(in.Command)
-	// Ask mode is strictly read-only: permit RiskLow inspection commands directly
-	// (no confirmation friction) while blocking mutating/high-risk commands.
-	if strings.EqualFold(strings.TrimSpace(ec.Mode), "ask") && risk != RiskLow {
+	// Read-only modes (ask, plan, review) strictly forbid shell execution so PathGuard
+	// and SensitiveFilePolicy cannot be bypassed via shell arguments or side effects.
+	if m := strings.ToLower(strings.TrimSpace(ec.Mode)); m == "ask" || m == "plan" || m == "review" {
 		return ToolOutput{
 			IsError: true,
-			Title:   "Blocked in Ask mode: " + in.Command,
-			Text: fmt.Sprintf(
-				"run_command in ask mode only permits read-only inspection commands (classified as %s: %s). Use a read-only command (e.g. git status/log/diff/blame, rg, find, ls, wc, jq, go list/doc, or read-only pipes) or switch to Auto mode (/auto).",
-				risk.String(), reason,
-			),
+			Title:   "Blocked in " + m + " mode: " + in.Command,
+			Text:    fmt.Sprintf("run_command is disabled in %s mode (strictly read-only). Use path-guarded read-only tools (read_file, search_files, list_files, git_inspect, code_intel, spawn_subagent) or switch to Auto mode (/auto).", m),
 		}
 	}
 	// Bypass mode skips interactive confirmation prompts (workspace read-only and
-	// PathGuard boundaries above still apply). In auto/ask mode, low-risk read-only
+	// PathGuard boundaries above still apply). In auto mode, low-risk read-only
 	// commands run directly without nagging prompts, while medium/high-risk commands
 	// follow RequireCommandPermission (high-risk always prompts unless bypassed).
 	needsPrompt := !ec.BypassPermissions && (risk == RiskHigh || (ec.RequireCommandPermission && risk != RiskLow))

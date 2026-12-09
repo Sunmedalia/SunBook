@@ -2,11 +2,34 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"sunbook/internal/acp"
 	"sunbook/internal/workspace"
 )
+
+var (
+	// ErrFileExists is returned by conditional create_only writes when the target already exists.
+	ErrFileExists = errors.New("file already exists")
+	// ErrWriteConflict is returned when a target file changed on disk between read and conditional write.
+	ErrWriteConflict = errors.New("file changed on disk since read")
+)
+
+// WriteCondition enforces pre-write disk invariants during conditional file writes.
+type WriteCondition struct {
+	MustNotExist     bool     // fail with ErrFileExists if the target already exists
+	RequireOldState  bool     // fail with ErrWriteConflict if disk existence or bytes changed since read
+	ExpectedOldExist bool     // whether target existed on disk at read time
+	ExpectedOldHash  [32]byte // expected SHA-256 of existing disk bytes when HasExpectedHash is true
+	HasExpectedHash  bool
+}
+
+// ConditionalWriteHost is an optional HostEnv extension supporting atomic
+// pre-write checks (create_only / append CAS verification).
+type ConditionalWriteHost interface {
+	WriteWorkspaceTextChecked(ctx context.Context, absPath, content, agentName string, cond WriteCondition) (WriteOutcome, error)
+}
 
 // DiagnosticItem represents one normalized IDE/LSP diagnostic reported to the agent.
 type DiagnosticItem struct {

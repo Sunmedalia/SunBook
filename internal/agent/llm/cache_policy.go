@@ -9,13 +9,13 @@ import "strings"
 //   - Anthropic (max 4 ephemeral breakpoints total):
 //     1) Last tool schema (1 breakpoint, applied by encodeAnthropicTools when tools exist)
 //     2) End of the static system prefix (1 breakpoint): placed on the last non-empty
-//        SystemSection that opts in via CachePoint=true (or the last non-empty section
-//        when none explicitly opt in), avoiding wasting a breakpoint on a tiny section 0
-//        below Anthropic's 1024/2048-token cache minimum and leaving dynamic mode sections
-//        uncached after the static prefix.
+//     SystemSection that opts in via CachePoint=true (or the last non-empty section
+//     when none explicitly opt in), avoiding wasting a breakpoint on a tiny section 0
+//     below Anthropic's 1024/2048-token cache minimum and leaving dynamic mode sections
+//     uncached after the static prefix.
 //     3-4) Trailing conversation history (up to 2 breakpoints): placed on the penultimate
-//        and final non-empty user/tool messages so every step hits the prior breakpoint
-//        while writing the new incremental turn delta into cache.
+//     and final non-empty user/tool messages so every step hits the prior breakpoint
+//     while writing the new incremental turn delta into cache.
 //   - OpenAI (Chat / Responses): prefix stability is automatic; preserve SessionAffinity
 //     as prompt_cache_key on OpenAI endpoints without injecting Anthropic-specific markers.
 //   - Gemini: implicit prefix caching benefits from byte-identical prefixes; avoid churn.

@@ -1641,7 +1641,7 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 	switch key {
 	case "h:mode":
 		return harnessMeta{"Default Mode", na.EffectiveMode(), "auto", "nativeAgent.defaultMode",
-			"Controls the starting execution mode for new sessions: auto (read/edit + safe read-only commands auto-run), plan (read-only planning), ask (fast read-only Q&A + safe read-only commands), or bypass (skip tool/command confirmation prompts inside workspace trust & PathGuard).",
+			"Controls the starting execution mode for new sessions: auto (read/edit + approved commands), plan (read-only planning), ask (strictly read-only Q&A using path-guarded tools), or bypass (skip tool/command confirmation prompts inside workspace trust & PathGuard).",
 			"Can also be switched mid-session via the Mode dropdown below the input box, Shift+Tab, or /auto /plan /ask /bypass."}
 	case "h:effort":
 		return harnessMeta{"Reasoning Effort", nonEmpty(na.ReasoningEffort, "off"), "off", "nativeAgent.reasoningEffort",

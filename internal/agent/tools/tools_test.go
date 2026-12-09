@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,17 +184,10 @@ func TestModeToolFilteringEnforcesReadOnlyInPlanAndAsk(t *testing.T) {
 		t.Fatalf("update_plan should be available in plan mode")
 	}
 	askSpecs := reg.SpecsForMode("ask", false)
-	hasAskCmd := false
 	for _, s := range askSpecs {
-		if s.Name == "spawn_subagent" || s.Name == "edit_file" || s.Name == "write_file" {
+		if s.Name == "spawn_subagent" || s.Name == "edit_file" || s.Name == "write_file" || s.Name == "run_command" {
 			t.Fatalf("tool %q must not be exposed in ask(no subagent) mode", s.Name)
 		}
-		if s.Name == "run_command" {
-			hasAskCmd = true
-		}
-	}
-	if !hasAskCmd {
-		t.Fatalf("run_command (read-only guarded) should be exposed in ask mode")
 	}
 	for _, mode := range []string{"auto", "bypass", "code"} {
 		specs := reg.SpecsForMode(mode, true)
@@ -336,18 +330,73 @@ func TestRunCommandAutoLowRiskAndBypassMode(t *testing.T) {
 		t.Fatalf("read-only workspace must still refuse commands in bypass mode: %+v", roOut)
 	}
 
-	// Ask mode allows read-only inspection commands & read-only pipes without prompting,
-	// while refusing medium/high-risk mutating commands.
+	// Ask mode is strictly read-only and forbids shell execution even for RiskLow commands.
+	if AllowedInMode(RunCommandTool{}, "ask", true) {
+		t.Fatal("run_command must not be exposed in ask mode")
+	}
 	askEC := &ExecContext{Host: host, Mode: "ask", RequireCommandPermission: true}
-	askPipe := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"printf hello | wc -c"}`))
-	if askPipe.IsError || prompts != 1 || !strings.Contains(askPipe.Text, "5") {
-		t.Fatalf("expected read-only pipeline allowed in ask mode without prompt, out=%+v prompts=%d", askPipe, prompts)
+	askLow := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"cat /etc/hosts"}`))
+	if !askLow.IsError || !strings.Contains(askLow.Text, "disabled in ask mode") {
+		t.Fatalf("expected RiskLow shell command blocked in ask mode, out=%+v", askLow)
 	}
 	askMut := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"touch forbidden.txt"}`))
-	if !askMut.IsError || !strings.Contains(askMut.Text, "ask mode") {
+	if !askMut.IsError || !strings.Contains(askMut.Text, "disabled in ask mode") {
 		t.Fatalf("expected mutating command blocked in ask mode, out=%+v", askMut)
 	}
 	if _, err := os.Stat(filepath.Join(root, "forbidden.txt")); !os.IsNotExist(err) {
 		t.Fatalf("blocked ask-mode command must not create files")
+	}
+}
+
+func TestWriteFileCreateOnlyAndAppendProtectBinaryAndConcurrentEdits(t *testing.T) {
+	root := t.TempDir()
+	host := agent.NewLocalHostEnv(root, false, true)
+	ec := &ExecContext{Host: host, Mode: "auto", AgentName: "test"}
+
+	// 1. Binary file must NEVER be overwritten by create_only or append!
+	binPath := filepath.Join(root, "image.bin")
+	origBin := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x01, 0x02}
+	if err := os.WriteFile(binPath, origBin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	co := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"image.bin","content":"overwrite attempt","mode":"create_only"}`))
+	if !co.IsError {
+		t.Fatalf("create_only must refuse existing binary file, got %+v", co)
+	}
+	if got, _ := os.ReadFile(binPath); string(got) != string(origBin) {
+		t.Fatalf("create_only corrupted existing binary file: got %x want %x", got, origBin)
+	}
+
+	ap := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"image.bin","content":"append attempt","mode":"append"}`))
+	if !ap.IsError {
+		t.Fatalf("append must refuse existing binary file, got %+v", ap)
+	}
+	if got, _ := os.ReadFile(binPath); string(got) != string(origBin) {
+		t.Fatalf("append corrupted existing binary file: got %x want %x", got, origBin)
+	}
+
+	// 2. Conditional write CAS protects against concurrent creation/modification between read and write.
+	racePath := filepath.Join(root, "race.txt")
+	if err := os.WriteFile(racePath, []byte("existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.WriteWorkspaceTextChecked(context.Background(), racePath, "new", "test", agent.WriteCondition{MustNotExist: true}); !errors.Is(err, agent.ErrFileExists) {
+		t.Fatalf("expected ErrFileExists on MustNotExist against existing file, got %v", err)
+	}
+	if got, _ := os.ReadFile(racePath); string(got) != "existing\n" {
+		t.Fatalf("MustNotExist modified existing file: %q", string(got))
+	}
+
+	staleHash := [32]byte{1, 2, 3}
+	if _, err := host.WriteWorkspaceTextChecked(context.Background(), racePath, "stale append\n", "test", agent.WriteCondition{
+		RequireOldState:  true,
+		ExpectedOldExist: true,
+		ExpectedOldHash:  staleHash,
+		HasExpectedHash:  true,
+	}); !errors.Is(err, agent.ErrWriteConflict) {
+		t.Fatalf("expected ErrWriteConflict on stale hash append, got %v", err)
+	}
+	if got, _ := os.ReadFile(racePath); string(got) != "existing\n" {
+		t.Fatalf("stale CAS write modified file: %q", string(got))
 	}
 }

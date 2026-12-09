@@ -656,7 +656,7 @@ func (a *App) chooseNativeAgentModeModal(returnToConfig bool) {
 	opts := []struct{ id, label, desc string }{
 		{"auto", "Auto", "Read/edit workspace; safe read-only commands auto-run, risky commands prompt"},
 		{"plan", "Plan", "Read-only exploration & structured planning (no file edits or shell commands)"},
-		{"ask", "Ask", "Fast read-only Q&A with read-only tools & safe inspection commands (no file edits)"},
+		{"ask", "Ask", "Strictly read-only Q&A using path-guarded read, search, Git & LSP tools"},
 		{"bypass", "Bypass", "Full auto inside workspace: skips tool & command confirmation prompts (keeps workspace trust & PathGuard)"},
 	}
 	items := make([]item, 0, len(opts))

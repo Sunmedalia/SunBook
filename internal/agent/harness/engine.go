@@ -497,7 +497,7 @@ func (s *Session) ensureSkillsCatalog(ctx context.Context) *skills.Catalog {
 		s.mu.Unlock()
 		return cat
 	}
-	cfg := s.cfg.Skills
+	cfg := config.CloneNativeAgentConfig(s.cfg).Skills
 	cfgDir := s.configDir
 	homeDir := s.homeDir
 	s.mu.Unlock()
@@ -612,21 +612,30 @@ func (s *Session) SetProviderModel(providerID string, cfg config.LLMProviderConf
 	})
 }
 
+// runtimeConfigSnapshot returns a deep-cloned, immutable snapshot of s.cfg under s.mu.
+func (s *Session) runtimeConfigSnapshot() config.NativeAgentConfig {
+	s.mu.Lock()
+	snap := config.CloneNativeAgentConfig(s.cfg)
+	s.mu.Unlock()
+	return snap
+}
+
 // UpdateRuntimeConfig hot-applies context window, max output, and AutoCompact
 // settings to a live session without restarting or losing prompt cache state.
 func (s *Session) UpdateRuntimeConfig(naCfg config.NativeAgentConfig, provCfg config.LLMProviderConfig) {
+	cloned := config.CloneNativeAgentConfig(naCfg)
 	s.mu.Lock()
-	s.cfg.ContextWindow = naCfg.ContextWindow
-	s.cfg.MaxOutputTokens = naCfg.MaxOutputTokens
-	s.cfg.AutoCompact = config.CloneNativeAgentConfig(naCfg).AutoCompact
-	s.cfg.CompactionThreshold = naCfg.CompactionThreshold
-	s.cfg.MaxStepsPerTurn = naCfg.MaxStepsPerTurn
-	s.cfg.MaxCostUSDPerTurn = naCfg.MaxCostUSDPerTurn
-	s.cfg.AutoLSPVerify = config.CloneNativeAgentConfig(naCfg).AutoLSPVerify
-	s.cfg.EnableRepoMap = config.CloneNativeAgentConfig(naCfg).EnableRepoMap
-	s.cfg.SandboxCommands = naCfg.SandboxCommands
-	s.cfg.SensitiveFilePolicy = naCfg.SensitiveFilePolicy
-	s.cfg.RequireCommandPermission = config.CloneNativeAgentConfig(naCfg).RequireCommandPermission
+	s.cfg.ContextWindow = cloned.ContextWindow
+	s.cfg.MaxOutputTokens = cloned.MaxOutputTokens
+	s.cfg.AutoCompact = cloned.AutoCompact
+	s.cfg.CompactionThreshold = cloned.CompactionThreshold
+	s.cfg.MaxStepsPerTurn = cloned.MaxStepsPerTurn
+	s.cfg.MaxCostUSDPerTurn = cloned.MaxCostUSDPerTurn
+	s.cfg.AutoLSPVerify = cloned.AutoLSPVerify
+	s.cfg.EnableRepoMap = cloned.EnableRepoMap
+	s.cfg.SandboxCommands = cloned.SandboxCommands
+	s.cfg.SensitiveFilePolicy = cloned.SensitiveFilePolicy
+	s.cfg.RequireCommandPermission = cloned.RequireCommandPermission
 	s.providerCfg = provCfg
 	s.modelInfo = llm.ResolveModelInfoWithOverrides(s.model, provCfg, s.cfg.ContextWindow, s.cfg.MaxOutputTokens)
 	win := s.modelInfo.ContextWindow
@@ -715,7 +724,7 @@ func AvailableModes(current string) *acp.SessionModeState {
 		AvailableModes: []acp.SessionMode{
 			{ID: "auto", Name: "Auto", Description: "Read, edit files, and run approved commands"},
 			{ID: "plan", Name: "Plan", Description: "Read-only research & structured implementation plan"},
-			{ID: "ask", Name: "Ask", Description: "Fast read-only Q&A with safe inspection commands"},
+			{ID: "ask", Name: "Ask", Description: "Strictly read-only Q&A using path-guarded read, search, Git & LSP tools"},
 			{ID: "bypass", Name: "Bypass", Description: "Auto-approve all workspace commands & edits (skips prompts)"},
 		},
 	}
@@ -828,12 +837,13 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	// prefix stays byte-identical across turns and preserves provider KV caches.
 	_ = focusPaths
 	pm := s.ensureProjectMemory(ctx)
+	cfgSnap := s.runtimeConfigSnapshot()
 	repoMap := ""
-	if s.cfg.EffectiveEnableRepoMap() {
+	if cfgSnap.EffectiveEnableRepoMap() {
 		repoMap = s.ensureRepoMap(ctx)
 	}
 
-	maxSteps := s.cfg.EffectiveMaxSteps()
+	maxSteps := cfgSnap.EffectiveMaxSteps()
 	doom := &DoomLoopDetector{}
 	var (
 		editedAnyFile   bool
@@ -855,15 +865,17 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		mode = s.mode
 		effort = s.reasoningEffort
 		modelInfo = s.modelInfo
+		cfgSnap = config.CloneNativeAgentConfig(s.cfg)
 		pinnedCutoff := s.microCompactCutoff
-		autoCompactOn := s.cfg.EffectiveAutoCompact()
-		compactRatio := s.cfg.EffectiveCompactionThreshold()
 		lastPromptTok := s.lastPromptTokens
 		lastPromptMsgs := s.lastPromptMsgCount
 		lastCompactedMsgs := s.lastCompactedMsgCount
 		s.mu.Unlock()
 
-		if s.cfg.EffectiveEnableRepoMap() && repoMap == "" {
+		autoCompactOn := cfgSnap.EffectiveAutoCompact()
+		compactRatio := cfgSnap.EffectiveCompactionThreshold()
+
+		if cfgSnap.EffectiveEnableRepoMap() && repoMap == "" {
 			repoMap = s.ensureRepoMap(ctx)
 		}
 
@@ -871,19 +883,21 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		toolSpecs := s.registry.SpecsForMode(mode, true)
 		history := store.ActiveMessages()
 		compactedHistory, _ := MicroCompactUpTo(history, pinnedCutoff)
+		effBudget, effMaxOut := effectiveBudgets(modelInfo)
 
 		req := llm.StreamRequest{
 			Model:           model,
 			SystemSections:  sysSections,
 			Messages:        compactedHistory,
 			Tools:           toolSpecs,
-			MaxOutputTokens: modelInfo.MaxOutputTokens,
+			MaxOutputTokens: effMaxOut,
 			ReasoningEffort: effort,
 			SessionAffinity: store.SessionID(),
 		}
 
 		// Two-stage proactive AutoCompact calibrated against effective input budget
-		// (reserving output headroom) and actual provider-reported prompt tokens.
+		// (reserving the exact output headroom sent in req.MaxOutputTokens) and
+		// actual provider-reported prompt tokens.
 		estTokens := llm.EstimateMessagesTokens(req)
 		effectiveTokens := estTokens
 		if lastPromptTok > 0 && len(compactedHistory) >= lastPromptMsgs {
@@ -895,7 +909,6 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 				effectiveTokens = calibrated
 			}
 		}
-		effBudget := effectiveInputBudget(modelInfo)
 		threshold := int(float64(effBudget) * compactRatio)
 		if autoCompactOn && threshold > 0 && effectiveTokens > threshold && len(history) >= 4 {
 			// Stage 1: Zero-cost pinned pruning of older large tool outputs if it buys meaningful headroom.
@@ -925,8 +938,13 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			}
 			// Stage 2: Tail-preserving LLM structured handoff (with anti-thrash guard).
 			if !stage1Resolved && len(history) != lastCompactedMsgs {
-				if _, cerr := s.compactInternal(ctx, "", true, false); cerr == nil {
-					if s.cfg.EffectiveEnableRepoMap() {
+				_, cerr := s.compactInternal(ctx, "", true, false)
+				if errors.Is(cerr, context.Canceled) || ctx.Err() != nil {
+					stopReason = acp.StopReasonCancelled
+					break
+				}
+				if cerr == nil {
+					if cfgSnap.EffectiveEnableRepoMap() {
 						repoMap = s.ensureRepoMap(ctx)
 						req.SystemSections = BuildSystemSections(mode, s.host, pm, repoMap)
 					}
@@ -1059,7 +1077,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// If model finished without calling tools, run verification nudge check before completing.
 		if len(pendingCalls) == 0 {
-			if config.IsWritableMode(mode) && editedAnyFile && !ranVerification && !verifyNudged && s.cfg.EffectiveAutoLSPVerify() {
+			if config.IsWritableMode(mode) && editedAnyFile && !ranVerification && !verifyNudged && cfgSnap.EffectiveAutoLSPVerify() {
 				if errCount := s.countWorkspaceErrors(ctx); errCount > 0 {
 					verifyNudged = true
 					nudgeMsg := llm.Message{
@@ -1080,7 +1098,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 
 		// Execute tool calls: parallel for pure read-only batches, strictly serial for mutations.
-		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, pendingCalls, argErrs, doom)
+		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, cfgSnap, pendingCalls, argErrs, doom)
 		if stepEdited {
 			editedAnyFile = true
 		}
@@ -1098,8 +1116,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
 		}
-		if s.cfg.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= s.cfg.MaxCostUSDPerTurn {
-			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", s.cfg.MaxCostUSDPerTurn)})
+		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
 		}
@@ -1136,7 +1154,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	return stopReason, nil
 }
 
-func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
+func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfgSnap config.NativeAgentConfig, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
 	outputs := make([]tools.ToolOutput, len(calls))
 	durations := make([]time.Duration, len(calls))
 	isReadOnlyCall := func(call llm.ContentPart) bool {
@@ -1177,8 +1195,8 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			mcpSrv = ma.Desc.ServerID
 		}
 
-		sensPolicy := s.cfg.EffectiveSensitiveFilePolicy()
-		reqPerm := s.cfg.EffectiveRequireCommandPermission()
+		sensPolicy := cfgSnap.EffectiveSensitiveFilePolicy()
+		reqPerm := cfgSnap.EffectiveRequireCommandPermission()
 		if bypass {
 			sensPolicy = "allow"
 			reqPerm = false
@@ -1192,8 +1210,8 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			SensitiveFilePolicy:      sensPolicy,
 			RequireCommandPermission: reqPerm,
 			BypassPermissions:        bypass,
-			SandboxCommands:          s.cfg.SandboxCommands,
-			AutoLSPVerify:            s.cfg.EffectiveAutoLSPVerify(),
+			SandboxCommands:          cfgSnap.SandboxCommands,
+			AutoLSPVerify:            cfgSnap.EffectiveAutoLSPVerify(),
 			AllowSubagent:            true,
 			OnStreamTail: func(tail string) {
 				s.emit(Event{
@@ -1216,7 +1234,7 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 				return BuildRepoMap(c, s.host, focus, maxTok)
 			},
 			SpawnSubagent: func(c context.Context, req tools.SubagentRequest) (string, error) {
-				return s.runSubagent(c, mode, req)
+				return s.runSubagentWithConfig(c, mode, cfgSnap, req)
 			},
 			LoadSkill: func(c context.Context, name string) (string, error) {
 				loaded, err := s.LoadSkillBodyForModel(c, name)
@@ -1529,19 +1547,36 @@ func (s *Session) CompactWithFocus(ctx context.Context, focus string) (string, e
 	return s.compactInternal(ctx, focus, false, false)
 }
 
-func effectiveInputBudget(mi llm.ModelInfo) int {
+// effectiveBudgets derives the effective usable input budget and the matching
+// per-request MaxOutputTokens from the same clamped output cap so AutoCompact
+// headroom and actual provider requests never diverge (even when MaxOutputTokens
+// exceeds a quarter of the context window).
+func effectiveBudgets(mi llm.ModelInfo) (inputBudget int, maxOutput int) {
 	win := mi.ContextWindow
 	if win <= 0 {
 		win = 200000
 	}
-	reservedOut := mi.MaxOutputTokens
-	if reservedOut <= 0 {
-		reservedOut = 16384
+	if mi.MaxOutputTokens > 0 {
+		maxOutput = mi.MaxOutputTokens
+		if capOut := max(256, win/2); maxOutput > capOut {
+			maxOutput = capOut
+		}
+	} else {
+		maxOutput = 16384
+		if capOut := max(256, win/4); maxOutput > capOut {
+			maxOutput = capOut
+		}
 	}
-	if reservedOut > win/4 {
-		reservedOut = win / 4
+	if maxOutput >= win {
+		maxOutput = max(1, win/2)
 	}
-	return max(4096, win-reservedOut)
+	inputBudget = max(1, win-maxOutput)
+	return inputBudget, maxOutput
+}
+
+func effectiveInputBudget(mi llm.ModelInfo) int {
+	inBudget, _ := effectiveBudgets(mi)
+	return inBudget
 }
 
 func formatTokenCount(n int) string {
@@ -1574,7 +1609,7 @@ func (s *Session) compactInternal(ctx context.Context, focus string, allowFallba
 		beforeEst += estimateSingleMessageTokens(m)
 	}
 
-	effBudget := effectiveInputBudget(modelInfo)
+	effBudget, effMaxOut := effectiveBudgets(modelInfo)
 	tailBudget := min(effBudget/5, 24000)
 	if forceFull {
 		tailBudget = 0
@@ -1594,13 +1629,21 @@ func (s *Session) compactInternal(ctx context.Context, focus string, allowFallba
 		Model:           model,
 		SystemSections:  []llm.SystemSection{{Text: sysPrompt}},
 		Messages:        []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: rawTranscript}}}},
-		MaxOutputTokens: min(4096, max(2048, modelInfo.MaxOutputTokens)),
+		MaxOutputTokens: min(4096, effMaxOut),
 	}, func(ev llm.StreamEvent) {
 		if ev.Kind == llm.EventTextDelta {
 			summary.WriteString(ev.Text)
 		}
 	})
 	s.recordUsage(u, 0)
+
+	// Never fall back extractively or mutate the session tree if the turn/context was cancelled.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
 
 	sumText := strings.TrimSpace(summary.String())
 	usedFallback := false
@@ -1613,6 +1656,10 @@ func (s *Session) compactInternal(ctx context.Context, focus string, allowFallba
 		}
 		sumText = BuildExtractiveFallbackSummary(prefix, focus)
 		usedFallback = true
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
 	}
 
 	clonedTail := make([]llm.Message, len(tail))
@@ -1735,7 +1782,7 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		lastP := s.lastPromptTokens
 		tot := s.totalUsage
 		s.mu.Unlock()
-		effBudget := effectiveInputBudget(mi)
+		effBudget, effMaxOut := effectiveBudgets(mi)
 		pct := 0
 		if mi.ContextWindow > 0 {
 			pct = min(100, lastP*100/mi.ContextWindow)
@@ -1746,7 +1793,7 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		}
 		msg := fmt.Sprintf("Model: %s (%s)\nContext window: %s tokens (usable input budget: %s, max output: %s)\nCurrent prompt: %d%% (%s tokens)\nAuto-Compact: %s (threshold: %.0f%% -> %s tokens)\nKV Cache hit rate: %.0f%%\n\nTip: run `/context 400k` or `/context 1m` to adjust this session's context window.",
 			s.Model(), s.ProviderID(),
-			formatTokenCount(mi.ContextWindow), formatTokenCount(effBudget), formatTokenCount(mi.MaxOutputTokens),
+			formatTokenCount(mi.ContextWindow), formatTokenCount(effBudget), formatTokenCount(effMaxOut),
 			pct, formatTokenCount(lastP),
 			autoLbl, thr*100, formatTokenCount(int(float64(effBudget)*thr)),
 			tot.CacheHitRatio()*100)

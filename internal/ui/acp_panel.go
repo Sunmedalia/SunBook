@@ -135,8 +135,13 @@ func (a *App) reserveACPPanelWidth(startX, topY, availW, workH int) int {
 	return workW
 }
 
-func acpComposerFooterHeight(st *acpState, panelH int) int {
-	if st != nil && isNativeAgentID(st.agentID) && panelH >= 8 {
+const acpSingleRowTelemetryMinPanelW = 44
+
+func acpComposerFooterHeight(st *acpState, panelW, panelH int) int {
+	// Keep Mode, Model, Effort, CTX bar, and Cache bar on one single row whenever
+	// the panel has >= 44 cols; only wrap telemetry to a 2nd row on ultra-narrow panels
+	// so CTX/Cache gauges never disappear completely.
+	if st != nil && isNativeAgentID(st.agentID) && panelW > 0 && panelW < acpSingleRowTelemetryMinPanelW && panelH >= 8 {
 		return 2
 	}
 	return 1
@@ -160,7 +165,7 @@ func (a *App) layoutACPSubRects(st *acpState) {
 	if len(a.activeACPChips()) > 0 {
 		chipsH = 1
 	}
-	footerH := acpComposerFooterHeight(st, r.H)
+	footerH := acpComposerFooterHeight(st, r.W, r.H)
 	composerH := inputLines + chipsH + footerH // optional chips row + wrapped input lines + bottom control/telemetry bar(s)
 	if composerH > r.H/2 {
 		composerH = max(minInputLines+chipsH+footerH, r.H/2)
@@ -504,15 +509,15 @@ func (a *App) drawACPPanel() {
 		a.screen.ShowCursor(ir.X, ir.Y)
 	}
 
-	// Bottom footer bar(s):
-	// Native Agent gets 2 rows (Row 1: Mode + Model + Effort; Row 2: left-aligned CTX & Cache bar charts).
-	// External ACP gets 1 row (Mode + dynamic session configOptions / Model pills).
-	footerH := acpComposerFooterHeight(st, r.H)
+	// Bottom control & telemetry footer bar(s):
+	// Normal/wide panels render Mode + Model + Effort + CTX & Cache bars on one single row.
+	// Ultra-narrow panels (< 44 cols) wrap CTX & Cache bars onto a 2nd row so they stay visible.
+	footerH := acpComposerFooterHeight(st, r.W, r.H)
 	if footerH == 2 {
-		a.drawACPComposerFooter(st, rect{cr.X + 1, cr.Y + cr.H - 2, max(1, cr.W-2), 1}, ascii)
-		a.drawACPNativeTelemetryRow(st, rect{cr.X + 1, cr.Y + cr.H - 1, max(1, cr.W-2), 1}, ascii)
+		a.drawACPComposerFooter(st, rect{cr.X + 1, cr.Y + cr.H - 2, max(1, cr.W-2), 1}, ascii, false)
+		a.drawACPNativeTelemetryInline(st, cr.X+1, cr.Y+cr.H-1, max(1, cr.W-2), ascii)
 	} else {
-		a.drawACPComposerFooter(st, rect{cr.X + 1, cr.Y + cr.H - 1, max(1, cr.W-2), 1}, ascii)
+		a.drawACPComposerFooter(st, rect{cr.X + 1, cr.Y + cr.H - 1, max(1, cr.W-2), 1}, ascii, true)
 	}
 
 	// Draw @mention / /slash popup above composer if open.
@@ -609,67 +614,92 @@ func acpConfigOptionPriority(opt acp.SessionConfigOption) int {
 	}
 }
 
-func (a *App) drawACPNativeTelemetryRow(st *acpState, r rect, ascii bool) {
-	if r.W <= 0 || !isNativeAgentID(st.agentID) {
+func (a *App) drawACPNativeTelemetryInline(st *acpState, x, y, availW int, ascii bool) {
+	if availW <= 0 || !isNativeAgentID(st.agentID) {
 		return
 	}
 	if st.nativeCtxWindow <= 0 {
 		a.syncNativeAgentIdleMetadata()
 	}
-	cx := r.X
-	endX := r.X + r.W
+	cx := x
+	endX := x + availW
 	muted := a.chrome.Foreground(a.colors.muted)
 	emptySt := a.chrome.Foreground(a.colors.border)
-	barW := 6
-	if r.W < 38 {
-		barW = 4
-	} else if r.W >= 58 {
-		barW = 8
+
+	// Choose bar width and label verbosity adaptively so both CTX and Cache bars
+	// fit cleanly to the right of Effort across narrow and wide panels.
+	ctxPct := 0
+	if st.nativeCtxWindow > 0 {
+		ctxPct = min(100, max(0, st.nativeLastPrompt*100/st.nativeCtxWindow))
+	}
+	hitPct := max(0, min(100, int(math.Round(st.nativeUsage.CacheHitRatio()*100))))
+
+	type telSpec struct {
+		barW        int
+		ctxPrefix   string
+		ctxSep      string
+		gap         int
+		cachePrefix string
+		cacheSep    string
+	}
+	tiers := []telSpec{
+		{barW: 6, ctxPrefix: "CTX ", ctxSep: " ", gap: 2, cachePrefix: "Cache ", cacheSep: " "},
+		{barW: 5, ctxPrefix: "CTX ", ctxSep: " ", gap: 2, cachePrefix: "Cache ", cacheSep: " "},
+		{barW: 4, ctxPrefix: "CTX ", ctxSep: " ", gap: 1, cachePrefix: "Cache ", cacheSep: " "},
+		{barW: 4, ctxPrefix: "CTX ", ctxSep: " ", gap: 1, cachePrefix: "C ", cacheSep: " "},
+		{barW: 3, ctxPrefix: "CTX ", ctxSep: "", gap: 1, cachePrefix: "C ", cacheSep: ""},
+		{barW: 2, ctxPrefix: "CTX", ctxSep: "", gap: 1, cachePrefix: "C", cacheSep: ""},
+		{barW: 1, ctxPrefix: "CTX", ctxSep: "", gap: 1, cachePrefix: "C", cacheSep: ""},
+	}
+	chosen := tiers[len(tiers)-1]
+	for _, t := range tiers {
+		ctxW := text.Width(t.ctxPrefix, 4) + t.barW + text.Width(fmt.Sprintf("%s%d%%", t.ctxSep, ctxPct), 4)
+		cacheW := text.Width(t.cachePrefix, 4) + t.barW + text.Width(fmt.Sprintf("%s%d%%", t.cacheSep, hitPct), 4)
+		if ctxW+t.gap+cacheW <= availW {
+			chosen = t
+			break
+		}
 	}
 
-	// 1. Left-aligned Context window usage bar chart (clickable -> agent.contextSettings).
+	// 1. Context window usage bar chart (clickable -> agent.contextSettings).
 	if st.nativeCtxWindow > 0 {
-		pct := min(100, max(0, st.nativeLastPrompt*100/st.nativeCtxWindow))
 		barColor := a.colors.success
-		if pct >= 85 {
+		if ctxPct >= 85 {
 			barColor = a.colors.danger
-		} else if pct >= 65 {
+		} else if ctxPct >= 65 {
 			barColor = a.colors.warning
 		}
-		prefix := "CTX "
-		suffix := fmt.Sprintf(" %d%%", pct)
-		filled, empty := renderMeterBar(pct, barW, ascii)
-		pw := text.Width(prefix, 4)
+		suffix := fmt.Sprintf("%s%d%%", chosen.ctxSep, ctxPct)
+		filled, empty := renderMeterBar(ctxPct, chosen.barW, ascii)
+		pw := text.Width(chosen.ctxPrefix, 4)
 		sw := text.Width(suffix, 4)
-		totalW := pw + barW + sw
+		totalW := pw + chosen.barW + sw
 		if cx+totalW <= endX {
 			x0 := cx
-			a.put(cx, r.Y, pw, prefix, muted)
+			a.put(cx, y, pw, chosen.ctxPrefix, muted)
 			cx += pw
 			if len(filled) > 0 {
 				fw := text.Width(filled, 4)
-				a.put(cx, r.Y, fw, filled, a.chrome.Foreground(barColor))
+				a.put(cx, y, fw, filled, a.chrome.Foreground(barColor))
 				cx += fw
 			}
 			if len(empty) > 0 {
 				ew := text.Width(empty, 4)
-				a.put(cx, r.Y, ew, empty, emptySt)
+				a.put(cx, y, ew, empty, emptySt)
 				cx += ew
 			}
-			a.put(cx, r.Y, sw, suffix, a.chrome.Foreground(barColor))
+			a.put(cx, y, sw, suffix, a.chrome.Foreground(barColor))
 			cx += sw
 			st.quickHits = append(st.quickHits, acpQuickPillHit{
-				X0: x0, X1: cx, Y: r.Y,
+				X0: x0, X1: cx, Y: y,
 				Command: "agent.contextSettings",
 				Hint:    "Configure context window or compact conversation",
 			})
-			cx += 2
+			cx += chosen.gap
 		}
 	}
 
-	// 2. Left-aligned Prompt Cache hit rate bar chart (positioned right next to CTX on the left).
-	hitPct := int(math.Round(st.nativeUsage.CacheHitRatio() * 100))
-	hitPct = max(0, min(100, hitPct))
+	// 2. Prompt Cache hit rate bar chart (positioned directly right of CTX).
 	hasCacheData := st.nativeUsage.TotalPromptTokens() > 0
 	cacheColor := a.colors.muted
 	if hasCacheData {
@@ -682,48 +712,39 @@ func (a *App) drawACPNativeTelemetryRow(st *acpState, r rect, ascii bool) {
 			cacheColor = a.colors.warning
 		}
 	}
-	cachePrefix := "Cache "
-	if r.W < 38 {
-		cachePrefix = "C "
-	}
-	cacheSuffix := fmt.Sprintf(" %d%%", hitPct)
-	cFilled, cEmpty := renderMeterBar(hitPct, barW, ascii)
-	cpw := text.Width(cachePrefix, 4)
+	cacheSuffix := fmt.Sprintf("%s%d%%", chosen.cacheSep, hitPct)
+	cFilled, cEmpty := renderMeterBar(hitPct, chosen.barW, ascii)
+	cpw := text.Width(chosen.cachePrefix, 4)
 	csw := text.Width(cacheSuffix, 4)
-	cTotalW := cpw + barW + csw
-	if cx+cTotalW > endX && cachePrefix != "C " {
-		cachePrefix = "C "
-		cpw = text.Width(cachePrefix, 4)
-		cTotalW = cpw + barW + csw
-	}
+	cTotalW := cpw + chosen.barW + csw
 	if cx+cTotalW <= endX {
-		a.put(cx, r.Y, cpw, cachePrefix, muted)
+		a.put(cx, y, cpw, chosen.cachePrefix, muted)
 		cx += cpw
 		if len(cFilled) > 0 {
 			fw := text.Width(cFilled, 4)
-			a.put(cx, r.Y, fw, cFilled, a.chrome.Foreground(cacheColor))
+			a.put(cx, y, fw, cFilled, a.chrome.Foreground(cacheColor))
 			cx += fw
 		}
 		if len(cEmpty) > 0 {
 			ew := text.Width(cEmpty, 4)
-			a.put(cx, r.Y, ew, cEmpty, emptySt)
+			a.put(cx, y, ew, cEmpty, emptySt)
 			cx += ew
 		}
-		a.put(cx, r.Y, csw, cacheSuffix, a.chrome.Foreground(cacheColor))
+		a.put(cx, y, csw, cacheSuffix, a.chrome.Foreground(cacheColor))
 		cx += csw + 2
 	}
 
-	// 3. Optional session cost indicator after the bars when room allows.
+	// 3. Optional session cost indicator after Cache when room allows.
 	if cost := st.nativeUsage.EstimatedCostUSD(); cost > 0 {
 		s := fmt.Sprintf("$%.3f", cost)
 		sw := text.Width(s, 4)
 		if cx+sw <= endX {
-			a.put(cx, r.Y, sw, s, muted)
+			a.put(cx, y, sw, s, muted)
 		}
 	}
 }
 
-func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
+func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool, inlineTelemetry bool) {
 	if r.W <= 0 {
 		return
 	}
@@ -776,7 +797,8 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 	}
 
 	if isNativeAgentID(st.agentID) {
-		// Pre-measure Effort pill so narrow panels always keep Mode + Model + Effort visible.
+		// Pre-measure Effort pill + telemetry reserve so Mode, Model, Effort, CTX bar,
+		// and Cache bar all share the same row in left-to-right order.
 		eff := strings.ToLower(strings.TrimSpace(a.cfg.NativeAgent.ReasoningEffort))
 		if eff == "" {
 			eff = "off"
@@ -787,10 +809,12 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 		}
 		fullEffPill := " Effort:" + effShort + " " + caret + " "
 		compactEffPill := " " + effShort + " " + caret + " "
+		microEffPill := " " + effShort + caret
 		fullEffW := text.Width(fullEffPill, 4)
 		compactEffW := text.Width(compactEffPill, 4)
+		microEffW := text.Width(microEffPill, 4)
 
-		// 2. Model selector pill below input box.
+		// 2. Model selector pill below input box (size adapts to keep Effort + CTX + Cache visible).
 		mod := st.nativeModel
 		if mod == "" {
 			a.syncNativeAgentIdleMetadata()
@@ -801,16 +825,41 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 			modDisp = "model"
 		}
 		remW := endX - cx
-		if remW >= 8 {
+		useMicroPills := false
+		if remW >= 6 {
+			const (
+				wideTelReserve    = 32 // CTX ██████ 30%  Cache █████░ 90%
+				medTelReserve     = 23 // CTX ████ 30% C ████ 90%
+				compactTelReserve = 17 // CTX██100% C██100%
+			)
 			maxModPillW := remW
 			switch {
-			case remW >= 16+fullEffW+1:
-				maxModPillW = min(28, remW-fullEffW-1)
+			case !inlineTelemetry:
+				if remW >= 16+fullEffW+1 {
+					maxModPillW = min(24, remW-fullEffW-1)
+				} else if remW >= 8+compactEffW+1 {
+					maxModPillW = min(20, remW-compactEffW-1)
+				}
+			case remW >= 16+fullEffW+1+wideTelReserve+1:
+				maxModPillW = min(24, remW-fullEffW-1-wideTelReserve-1)
+			case remW >= 10+fullEffW+1+medTelReserve+1:
+				maxModPillW = min(18, remW-fullEffW-1-medTelReserve-1)
+			case remW >= 8+compactEffW+1+compactTelReserve+1:
+				maxModPillW = min(14, remW-compactEffW-1-compactTelReserve-1)
+			case remW >= 6+microEffW+1+compactTelReserve+1:
+				useMicroPills = true
+				maxModPillW = min(10, remW-microEffW-1-compactTelReserve-1)
 			case remW >= 8+compactEffW+1:
-				maxModPillW = min(24, remW-compactEffW-1)
+				maxModPillW = min(20, remW-compactEffW-1)
 			}
-			innerMax := max(4, maxModPillW-4) // " " + label + " " + caret + " "
-			modPill := " " + fitLabel(modDisp, innerMax) + " " + caret + " "
+			var modPill string
+			if useMicroPills {
+				innerMax := max(3, maxModPillW-3) // " " + label + caret + " "
+				modPill = " " + fitLabel(modDisp, innerMax) + caret + " "
+			} else {
+				innerMax := max(4, maxModPillW-4) // " " + label + " " + caret + " "
+				modPill = " " + fitLabel(modDisp, innerMax) + " " + caret + " "
+			}
 			mw := text.Width(modPill, 4)
 			if cx+mw <= endX {
 				mStyle := a.chrome.Background(a.colors.raised).Foreground(a.base.GetForeground())
@@ -827,9 +876,20 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 		// 3. Effort dropdown pill (opens anchored dropdown list above pill).
 		effPill := fullEffPill
 		ew := fullEffW
+		if useMicroPills {
+			effPill = microEffPill
+			ew = microEffW
+		} else if inlineTelemetry && cx+ew+1+17 > endX && cx+compactEffW <= endX {
+			effPill = compactEffPill
+			ew = compactEffW
+		}
 		if cx+ew > endX {
 			effPill = compactEffPill
 			ew = compactEffW
+		}
+		if cx+ew > endX {
+			effPill = microEffPill
+			ew = microEffW
 		}
 		if cx+ew <= endX {
 			effColor := a.colors.muted
@@ -846,6 +906,12 @@ func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
 				Command: "agent.effortDropdown",
 				Hint:    "Choose Reasoning Effort (off / low / medium / high / max)",
 			})
+			cx += ew + 1
+		}
+
+		// 4. CTX and Cache bar charts directly to the right of Effort on the same row.
+		if inlineTelemetry && endX-cx >= 8 {
+			a.drawACPNativeTelemetryInline(st, cx, r.Y, endX-cx, ascii)
 		}
 		return
 	}

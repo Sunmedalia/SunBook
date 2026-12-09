@@ -14,21 +14,21 @@ import (
 
 type acpHistoryModal struct {
 	baseModalContent
-	WorkspaceKey string
-	HistoryDir   string
-	AgentID      string
-	AgentName    string
-	ActiveID     string
+	WorkspaceKey   string
+	HistoryDir     string
+	AgentID        string
+	AgentName      string
+	ActiveID       string
 	Loadable       bool
 	Loading        bool
 	RemoteSynced   bool
 	UserInteracted bool
 	Records        map[string]acp.SessionRecord
-	Actions      []agentModalAction
-	DetailRect   rect
-	DetailTop    int
-	DetailLines  int
-	DetailCopy   string
+	Actions        []agentModalAction
+	DetailRect     rect
+	DetailTop      int
+	DetailLines    int
+	DetailCopy     string
 }
 
 func newACPHistoryModal(wsKey, histDir, agentID, agentName, activeID string, loadable, loading bool, list []acp.SessionRecord) *acpHistoryModal {
@@ -335,14 +335,17 @@ func (a *App) acpHistoryPaths() (wsKey, histDir string) {
 }
 
 func (a *App) saveACPSessionSnapshot() {
-	if a.acp == nil || isNativeAgentID(a.acp.agentID) || strings.TrimSpace(a.acp.sessionID) == "" {
+	if a.acp == nil || isNativeAgentID(a.acp.agentID) {
+		return
+	}
+	st := a.acp
+	if st.viewingSnapshot || st.sessionLoading || strings.TrimSpace(st.sessionID) == "" || st.deletedSessionID == st.sessionID {
 		return
 	}
 	wsKey, histDir := a.acpHistoryPaths()
 	if histDir == "" {
 		return
 	}
-	st := a.acp
 	var msgs []acp.SessionPreviewMessage
 	turns := 0
 	firstPrompt := ""
@@ -640,16 +643,16 @@ func (a *App) restoreACPLocalTranscript(rec acp.SessionRecord) {
 
 func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 	st := a.ensureACP()
-	if st.turnActive {
-		a.notify("Wait for the current turn to finish (or press Esc) before switching sessions")
+	if st.turnActive || st.sessionLoading {
+		a.notify("Wait for the current turn or session load to finish before switching sessions")
 		return
 	}
 	a.saveACPSessionSnapshot()
 	st.open = true
 	a.focus = "acpInput"
 
-	// Already on this active session? Just ensure panel is focused.
-	if st.client != nil && st.sessionID == rec.SessionID && st.state == acp.StateReady {
+	// Already on this active live session? Just ensure panel is focused.
+	if st.client != nil && !st.viewingSnapshot && st.sessionID == rec.SessionID && st.state == acp.StateReady {
 		if len(st.blocks) == 0 && len(rec.Messages) > 0 {
 			a.restoreACPLocalTranscript(rec)
 		}
@@ -658,16 +661,31 @@ func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 		return
 	}
 
-	st.blocks = nil
-	st.transcriptSize = 0
-	st.scrollTop = 0
-	st.autoFollow = true
-	st.lastSessionID = rec.SessionID
-
 	// Case 1: Live ACP connection supports session/load -> call session/load directly!
 	if st.client != nil && st.state == acp.StateReady && st.client.InitResult().AgentCapabilities.LoadSession {
+		prevBlocks := st.blocks
+		prevTranscriptSize := st.transcriptSize
+		prevScrollTop := st.scrollTop
+		prevSessionID := st.sessionID
+		prevLastSessionID := st.lastSessionID
+		prevViewingSnapshot := st.viewingSnapshot
+		prevSnapshotTitle := st.snapshotTitle
+		prevModes := st.modes
+		prevModels := st.models
+		prevConfigOptions := st.configOptions
+
 		cl, seq, root := st.client, st.connectSeq, a.root
+		st.loadSeq++
+		loadSeq := st.loadSeq
+		st.sessionLoading = true
+		st.loadingSessionID = rec.SessionID
+		st.viewingSnapshot = false
+		st.snapshotTitle = ""
 		st.state = acp.StateStarting
+		st.blocks = nil
+		st.transcriptSize = 0
+		st.scrollTop = 0
+		st.autoFollow = true
 		a.appendACPSystemBlock("Loading session " + shortID(rec.SessionID) + "…")
 		a.invalidate()
 		go func() {
@@ -675,22 +693,49 @@ func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 			defer cancel()
 			loadRes, err := cl.LoadSession(ctx, rec.SessionID, root, nil)
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq {
+				if a.acp == nil || a.acp.connectSeq != seq || a.acp.loadSeq != loadSeq {
 					return
 				}
-				a.acp.state = acp.StateReady
+				a.acp.sessionLoading = false
+				a.acp.loadingSessionID = ""
 				if err != nil {
 					if len(rec.Messages) > 0 {
+						// Enter explicit read-only snapshot mode detached from prevSessionID so
+						// prompts cannot accidentally go to the old session or pollute its history.
+						a.acp.blocks = nil
+						a.acp.transcriptSize = 0
+						a.acp.scrollTop = 0
+						a.acp.sessionID = ""
+						a.acp.lastSessionID = ""
+						a.acp.viewingSnapshot = true
+						a.acp.snapshotTitle = rec.Title
+						a.acp.state = acp.StateReady
 						a.restoreACPLocalTranscript(rec)
-						a.appendACPSystemBlock("Restored local transcript snapshot (session/load failed: " + err.Error() + ")")
+						a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (session/load failed: %v) · click New for a live chat", rec.Title, err))
 					} else {
+						// No local snapshot available: restore the previous live session intact.
+						a.acp.blocks = prevBlocks
+						a.acp.transcriptSize = prevTranscriptSize
+						a.acp.scrollTop = prevScrollTop
+						a.acp.sessionID = prevSessionID
+						a.acp.lastSessionID = prevLastSessionID
+						a.acp.viewingSnapshot = prevViewingSnapshot
+						a.acp.snapshotTitle = prevSnapshotTitle
+						a.acp.modes = prevModes
+						a.acp.models = prevModels
+						a.acp.configOptions = prevConfigOptions
+						a.acp.state = acp.StateReady
 						a.appendACPSystemBlock("Failed to load session " + shortID(rec.SessionID) + ": " + err.Error())
 					}
 					a.invalidate()
 					return
 				}
+				a.acp.viewingSnapshot = false
+				a.acp.snapshotTitle = ""
+				a.acp.deletedSessionID = ""
 				a.acp.sessionID = rec.SessionID
 				a.acp.lastSessionID = rec.SessionID
+				a.acp.state = acp.StateReady
 				if loadRes.Modes != nil {
 					a.acp.modes = loadRes.Modes
 				}
@@ -717,22 +762,34 @@ func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 		return
 	}
 
-	// Case 2: Live ACP connection does NOT support session/load -> restore local snapshot for reference.
+	// Case 2: Live ACP connection does NOT support session/load -> display local snapshot read-only.
 	if st.client != nil && st.state == acp.StateReady {
 		if len(rec.Messages) > 0 {
+			st.blocks = nil
+			st.transcriptSize = 0
+			st.scrollTop = 0
+			st.autoFollow = true
+			st.sessionID = ""
+			st.lastSessionID = ""
+			st.viewingSnapshot = true
+			st.snapshotTitle = rec.Title
 			a.restoreACPLocalTranscript(rec)
-			a.appendACPSystemBlock(fmt.Sprintf("Restored local transcript snapshot of %q (%s does not advertise session/load)", rec.Title, nonEmpty(st.agentName, st.agentID)))
+			a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (%s does not advertise session/load) · click New for a live chat", rec.Title, nonEmpty(st.agentName, st.agentID)))
 		} else {
-			a.appendACPSystemBlock(fmt.Sprintf("%s does not advertise session/load", nonEmpty(st.agentName, st.agentID)))
+			a.notify(fmt.Sprintf("%s does not advertise session/load and no local snapshot is saved", nonEmpty(st.agentName, st.agentID)))
 		}
 		a.invalidate()
 		return
 	}
 
-	// Case 3: Not connected yet -> restore local snapshot if available & start ACP with resume=true.
-	if len(rec.Messages) > 0 {
-		a.restoreACPLocalTranscript(rec)
-	}
+	// Case 3: Not connected yet -> start ACP with resume=true and fall back to read-only snapshot on failure.
+	st.blocks = nil
+	st.transcriptSize = 0
+	st.scrollTop = 0
+	st.autoFollow = true
+	st.lastSessionID = rec.SessionID
+	cp := rec
+	st.pendingResumeSnapshot = &cp
 	a.startACPSession(true)
 }
 
@@ -766,6 +823,9 @@ func (a *App) confirmDeleteACPSession(h *acpHistoryModal, rec acp.SessionRecord)
 					if err := acp.DeleteSessionRecord(h.HistoryDir, h.WorkspaceKey, h.AgentID, rec.SessionID); err != nil {
 						a.notify("Delete failed: " + err.Error())
 					} else {
+						if a.acp != nil && a.acp.sessionID == rec.SessionID {
+							a.acp.deletedSessionID = rec.SessionID
+						}
 						a.notify("Deleted local record for " + shortID(rec.SessionID))
 					}
 					a.openACPHistoryModal("")

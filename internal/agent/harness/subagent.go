@@ -19,6 +19,10 @@ import (
 // never gain capabilities its parent does not have (verify, which may run
 // commands, requires a writable workspace and a parent in code mode).
 func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.SubagentRequest) (string, error) {
+	return s.runSubagentWithConfig(ctx, parentMode, s.runtimeConfigSnapshot(), req)
+}
+
+func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, cfgSnap config.NativeAgentConfig, req tools.SubagentRequest) (string, error) {
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {
 		role = "explore"
@@ -36,6 +40,7 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 		maxSteps = 10
 	}
 
+	s.mu.Lock()
 	subProvider := s.subagentProvider
 	subModel := s.subagentModel
 	if subProvider == nil {
@@ -44,6 +49,7 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 	if strings.TrimSpace(subModel) == "" {
 		subModel = s.model
 	}
+	s.mu.Unlock()
 	if subProvider == nil || subModel == "" {
 		return "", fmt.Errorf("no LLM provider/model configured for subagent")
 	}
@@ -143,8 +149,8 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 		}
 
 		bypass := strings.EqualFold(strings.TrimSpace(parentMode), "bypass")
-		sensPolicy := s.cfg.EffectiveSensitiveFilePolicy()
-		reqPerm := s.cfg.EffectiveRequireCommandPermission()
+		sensPolicy := cfgSnap.EffectiveSensitiveFilePolicy()
+		reqPerm := cfgSnap.EffectiveRequireCommandPermission()
 		if bypass {
 			sensPolicy = "allow"
 			reqPerm = false
@@ -157,7 +163,7 @@ func (s *Session) runSubagent(ctx context.Context, parentMode string, req tools.
 			SensitiveFilePolicy:      sensPolicy,
 			RequireCommandPermission: reqPerm,
 			BypassPermissions:        bypass,
-			SandboxCommands:          s.cfg.SandboxCommands,
+			SandboxCommands:          cfgSnap.SandboxCommands,
 			AutoLSPVerify:            false,
 			AllowSubagent:            false,
 			RecordBeforeWrite:        s.recordBeforeWrite,

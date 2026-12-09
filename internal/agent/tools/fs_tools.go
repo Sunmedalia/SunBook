@@ -1,17 +1,21 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"sunbook/internal/acp"
 	"sunbook/internal/agent"
+	"sunbook/internal/editor"
 )
 
 const (
@@ -615,14 +619,87 @@ func (WriteFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawM
 	}
 	rel := relDisplay(ec.Host.WorkspaceRoot(), resolved, ec.Host.IsRemote())
 
-	existing, _, readErr := ec.Host.ReadWorkspaceText(ctx, resolved)
+	existing, dirty, readErr := ec.Host.ReadWorkspaceText(ctx, resolved)
+	notExist := errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, fs.ErrNotExist)
 	exists := readErr == nil
+
+	if readErr != nil && !notExist {
+		switch mode {
+		case "create_only":
+			if errors.Is(readErr, acp.ErrInvalidTextContent) || errors.Is(readErr, acp.ErrFileTooLarge) {
+				return ToolOutput{
+					IsError: true,
+					Title:   "Write " + rel + " (exists)",
+					Text:    fmt.Sprintf("write_file refused: %s already exists (mode=\"create_only\"). Use edit_file or mode=\"overwrite\".", rel),
+				}
+			}
+			return ToolOutput{
+				IsError: true,
+				Title:   "Write " + rel,
+				Text:    fmt.Sprintf("write_file refused: cannot verify target %s (%v).", rel, readErr),
+			}
+		case "append":
+			return ToolOutput{
+				IsError: true,
+				Title:   "Append " + rel,
+				Text:    fmt.Sprintf("write_file append refused on %s: %v", rel, readErr),
+			}
+		}
+	}
 
 	if mode == "create_only" && exists {
 		return ToolOutput{
 			IsError: true,
 			Title:   "Write " + rel + " (exists)",
 			Text:    fmt.Sprintf("write_file refused: %s already exists (mode=\"create_only\"). Use edit_file or mode=\"overwrite\".", rel),
+		}
+	}
+
+	var (
+		diskExists  bool
+		diskHash    [32]byte
+		hasDiskSnap bool
+	)
+	if mode == "append" && ec.Host.Backend() != nil && ec.Host.Backend().FileStore() != nil {
+		_, rawData, dExists, dState, openErr := ec.Host.Backend().FileStore().OpenData(resolved)
+		if openErr != nil {
+			return ToolOutput{
+				IsError: true,
+				Title:   "Append " + rel,
+				Text:    fmt.Sprintf("write_file append refused on %s: %v", rel, openErr),
+			}
+		}
+		if dExists {
+			if bytes.IndexByte(rawData, 0) >= 0 || !utf8.Valid(rawData) {
+				return ToolOutput{
+					IsError: true,
+					Title:   "Append " + rel,
+					Text:    fmt.Sprintf("write_file append refused on %s: %v", rel, acp.ErrInvalidTextContent),
+				}
+			}
+			if !dirty {
+				decoded, _, _ := editor.DecodeText(rawData)
+				if !exists || strings.ReplaceAll(decoded, "\r\n", "\n") != strings.ReplaceAll(existing, "\r\n", "\n") {
+					return ToolOutput{
+						IsError: true,
+						Title:   "Append " + rel + " (conflict)",
+						Text:    fmt.Sprintf("write_file conflict: %s changed on disk since read; re-read and retry.", rel),
+					}
+				}
+			}
+			diskExists = true
+			diskHash = dState.Hash
+			hasDiskSnap = true
+		} else {
+			if exists && !dirty {
+				return ToolOutput{
+					IsError: true,
+					Title:   "Append " + rel + " (conflict)",
+					Text:    fmt.Sprintf("write_file conflict: %s changed on disk since read; re-read and retry.", rel),
+				}
+			}
+			diskExists = false
+			hasDiskSnap = true
 		}
 	}
 
@@ -653,9 +730,47 @@ func (WriteFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawM
 		preDiags, _ = ec.Host.ActiveDiagnostics(ctx, resolved)
 	}
 	checkpointWarn := recordCheckpoint(ctx, ec, resolved, rel)
-	outcome, err := ec.Host.WriteWorkspaceText(ctx, resolved, targetContent, ec.AgentName)
-	if err != nil {
-		return ToolOutput{IsError: true, Title: "Write " + rel, Text: fmt.Sprintf("write_file %s failed: %v", rel, err)}
+
+	var (
+		outcome agent.WriteOutcome
+		werr    error
+	)
+	cond := agent.WriteCondition{}
+	switch mode {
+	case "create_only":
+		cond.MustNotExist = true
+	case "append":
+		cond.RequireOldState = true
+		cond.ExpectedOldExist = diskExists
+		cond.ExpectedOldHash = diskHash
+		cond.HasExpectedHash = hasDiskSnap
+	}
+	if (cond.MustNotExist || cond.RequireOldState) && ec.Host != nil {
+		if cw, ok := ec.Host.(agent.ConditionalWriteHost); ok {
+			outcome, werr = cw.WriteWorkspaceTextChecked(ctx, resolved, targetContent, ec.AgentName, cond)
+		} else {
+			outcome, werr = ec.Host.WriteWorkspaceText(ctx, resolved, targetContent, ec.AgentName)
+		}
+	} else {
+		outcome, werr = ec.Host.WriteWorkspaceText(ctx, resolved, targetContent, ec.AgentName)
+	}
+	if werr != nil {
+		switch {
+		case errors.Is(werr, agent.ErrFileExists):
+			return ToolOutput{
+				IsError: true,
+				Title:   "Write " + rel + " (exists)",
+				Text:    fmt.Sprintf("write_file refused: %s already exists (mode=\"create_only\"). Use edit_file or mode=\"overwrite\".", rel),
+			}
+		case errors.Is(werr, agent.ErrWriteConflict):
+			return ToolOutput{
+				IsError: true,
+				Title:   "Write " + rel + " (conflict)",
+				Text:    fmt.Sprintf("write_file conflict: %s changed on disk since read; re-read and retry.", rel),
+			}
+		default:
+			return ToolOutput{IsError: true, Title: "Write " + rel, Text: fmt.Sprintf("write_file %s failed: %v", rel, werr)}
+		}
 	}
 	action := "Updated"
 	if !outcome.OldExists {

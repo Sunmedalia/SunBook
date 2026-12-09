@@ -75,20 +75,36 @@ func sanitizeHistoryComponent(s string) string {
 	return out
 }
 
+func hashedHistoryComponent(raw, fallback string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if fallback == "" {
+			return ""
+		}
+		raw = fallback
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hash := hex.EncodeToString(sum[:12])
+	prefix := sanitizeHistoryComponent(raw)
+	if len(prefix) > 48 {
+		prefix = prefix[:48]
+	}
+	if prefix == "" {
+		return hash
+	}
+	return prefix + "-" + hash
+}
+
 func sessionRecordDir(baseDir, wsKey, agentID string) string {
 	if baseDir == "" {
 		return ""
 	}
-	ag := sanitizeHistoryComponent(agentID)
-	if ag == "" {
-		ag = "acp"
-	}
-	return filepath.Join(baseDir, workspaceHistorySlug(wsKey), ag)
+	return filepath.Join(baseDir, workspaceHistorySlug(wsKey), hashedHistoryComponent(agentID, "acp"))
 }
 
 func sessionRecordPath(baseDir, wsKey, agentID, sessionID string) string {
 	dir := sessionRecordDir(baseDir, wsKey, agentID)
-	sid := sanitizeHistoryComponent(sessionID)
+	sid := hashedHistoryComponent(sessionID, "")
 	if dir == "" || sid == "" {
 		return ""
 	}
@@ -162,6 +178,12 @@ func LoadSessionRecord(baseDir, wsKey, agentID, sessionID string) (SessionRecord
 	if err := json.Unmarshal(data, &rec); err != nil || rec.SessionID == "" {
 		return SessionRecord{}, false
 	}
+	if rec.SessionID != sessionID {
+		return SessionRecord{}, false
+	}
+	if agentID != "" && rec.AgentID != "" && rec.AgentID != agentID {
+		return SessionRecord{}, false
+	}
 	return rec, true
 }
 
@@ -189,6 +211,9 @@ func ListSessionRecords(baseDir, wsKey, agentID string, limit int) ([]SessionRec
 		}
 		var rec SessionRecord
 		if err := json.Unmarshal(data, &rec); err != nil || rec.SessionID == "" {
+			continue
+		}
+		if agentID != "" && rec.AgentID != "" && rec.AgentID != agentID {
 			continue
 		}
 		out = append(out, rec)

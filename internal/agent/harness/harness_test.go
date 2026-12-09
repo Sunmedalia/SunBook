@@ -1801,3 +1801,141 @@ func TestHarnessBypassModeSkipsPreToolUseAskHookAndRefusesReadOnly(t *testing.T)
 		t.Fatalf("bypass mode should skip PreToolUse ask confirmation, permCalled=%d", permCalled)
 	}
 }
+
+func TestHarnessConcurrentUpdateRuntimeConfigNoRace(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "a.go"), []byte("package a\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "b.go"), []byte("package b\n"), 0o644)
+
+	host := agent.NewLocalHostEnv(ws, false, true)
+	cfg := config.DefaultNativeAgentConfig()
+	noRepo := false
+	cfg.EnableRepoMap = &noRepo
+
+	prov := &scriptedProvider{
+		id: "mock",
+		steps: []scriptedStep{
+			{toolCalls: []llm.ContentPart{
+				{Type: "tool_use", ToolCallID: "r1", ToolName: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)},
+				{Type: "tool_use", ToolCallID: "r2", ToolName: "read_file", Input: json.RawMessage(`{"path":"b.go"}`)},
+			}},
+			{text: "Read both files."},
+		},
+	}
+	sess := newTestSession(t, host, prov, cfg, nil)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				next := config.DefaultNativeAgentConfig()
+				next.SandboxCommands = i%2 == 0
+				if i%2 == 0 {
+					next.SensitiveFilePolicy = "confirm"
+				} else {
+					next.SensitiveFilePolicy = "block"
+				}
+				next.ContextWindow = 100000 + (i%4)*10000
+				on := i%2 == 0
+				next.AutoCompact = &on
+				next.AutoLSPVerify = &on
+				next.RequireCommandPermission = &on
+				sess.UpdateRuntimeConfig(next, config.LLMProviderConfig{})
+			}
+		}
+	}()
+
+	if _, err := sess.Prompt(context.Background(), "Read a.go and b.go", nil, nil); err != nil {
+		close(stop)
+		<-done
+		t.Fatalf("Prompt failed during concurrent UpdateRuntimeConfig: %v", err)
+	}
+	close(stop)
+	<-done
+}
+
+type cancellingCompactionProvider struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (p *cancellingCompactionProvider) ID() string   { return "cancel-mock" }
+func (p *cancellingCompactionProvider) Kind() string { return "mock" }
+func (p *cancellingCompactionProvider) Capabilities() llm.ProviderCapabilities {
+	return llm.ProviderCapabilities{}
+}
+func (p *cancellingCompactionProvider) Stream(ctx context.Context, _ llm.StreamRequest, onEvent func(llm.StreamEvent)) (llm.Usage, string, error) {
+	p.calls++
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return llm.Usage{}, "", context.Canceled
+}
+
+func TestHarnessAutoCompactCancelledDoesNotAppendCompactionNode(t *testing.T) {
+	ws := t.TempDir()
+	host := agent.NewLocalHostEnv(ws, false, true)
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.ContextWindow = 10000
+	cfg.MaxOutputTokens = 2048
+
+	ctx, cancel := context.WithCancel(context.Background())
+	prov := &cancellingCompactionProvider{cancel: cancel}
+	sess := newTestSession(t, host, prov, cfg, nil)
+
+	// Seed 4 conversation nodes so compactInternal reaches provider.Stream.
+	for i := 0; i < 2; i++ {
+		uMsg := llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "User prompt " + strings.Repeat("u", 200)}}}
+		aMsg := llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{{Type: "text", Text: "Assistant answer " + strings.Repeat("a", 200)}}}
+		_, _ = sess.Store().Append(SessionNode{Kind: NodeMessage, Message: &uMsg})
+		_, _ = sess.Store().Append(SessionNode{Kind: NodeMessage, Message: &aMsg})
+	}
+	beforeLeaf := sess.Store().LeafID()
+	beforeNodes := len(sess.Store().ActiveMessages())
+
+	_, err := sess.compactInternal(ctx, "", true, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled auto-compact, got %v", err)
+	}
+	if sess.Store().LeafID() != beforeLeaf {
+		t.Fatalf("cancelled compaction mutated LeafID: got %q want %q", sess.Store().LeafID(), beforeLeaf)
+	}
+	if len(sess.Store().ActiveMessages()) != beforeNodes {
+		t.Fatalf("cancelled compaction altered ActiveMessages count: got %d want %d", len(sess.Store().ActiveMessages()), beforeNodes)
+	}
+}
+
+func TestHarnessEffectiveOutputBudgetMatchesStreamRequest(t *testing.T) {
+	// 1. Direct unit check: 8192 window with 4096 maxOutput (> win/4) keeps input + output == 8192.
+	inB, outCap := effectiveBudgets(llm.ModelInfo{ContextWindow: 8192, MaxOutputTokens: 4096})
+	if inB != 4096 || outCap != 4096 || inB+outCap != 8192 {
+		t.Fatalf("effectiveBudgets(8192, 4096) = (%d, %d), want (4096, 4096)", inB, outCap)
+	}
+	// 2. Oversized maxOutput (6000 on 8192 window) clamps consistently for both input budget & request.
+	inB2, outCap2 := effectiveBudgets(llm.ModelInfo{ContextWindow: 8192, MaxOutputTokens: 6000})
+	if inB2 != 4096 || outCap2 != 4096 || inB2+outCap2 != 8192 {
+		t.Fatalf("effectiveBudgets(8192, 6000) = (%d, %d), want (4096, 4096)", inB2, outCap2)
+	}
+
+	// 3. End-to-end Prompt sends the exact clamped MaxOutputTokens matching effectiveBudgets.
+	ws := t.TempDir()
+	host := agent.NewLocalHostEnv(ws, false, true)
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.ContextWindow = 8192
+	cfg.MaxOutputTokens = 6000
+	noRepo := false
+	cfg.EnableRepoMap = &noRepo
+	prov := &scriptedProvider{id: "mock", steps: []scriptedStep{{text: "ok"}}}
+	sess := newTestSession(t, host, prov, cfg, nil)
+	if _, err := sess.Prompt(context.Background(), "hello", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.requests) != 1 || prov.requests[0].MaxOutputTokens != outCap2 {
+		t.Fatalf("StreamRequest.MaxOutputTokens = %d, want %d (matching effectiveBudgets)", prov.requests[0].MaxOutputTokens, outCap2)
+	}
+}

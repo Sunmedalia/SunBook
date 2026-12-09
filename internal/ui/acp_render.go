@@ -1090,6 +1090,9 @@ func acpStatusBadgeStyle(a *App, st *acpState) (string, tcell.Style) {
 	if st.permQueue != nil && st.permQueue.Len() > 0 {
 		return fmt.Sprintf(" PERM (%d) ", st.permQueue.Len()), base.Foreground(a.colors.warning).Bold(true)
 	}
+	if st.viewingSnapshot {
+		return " SNAPSHOT ", base.Foreground(a.colors.info).Bold(true)
+	}
 	ascii := a.effectiveActivityIcons() == "ascii"
 	switch st.state {
 	case "starting", "initializing":

@@ -88,56 +88,42 @@ func TestAgentUXCleanComposerAndFooterPills(t *testing.T) {
 		t.Fatalf("expected concise 'Ask agent…' placeholder in empty composer:\n%s", rendered)
 	}
 
-	// Mode, Model, and Effort controls live on footer row 1; left-aligned CTX and Cache bar charts live on footer row 2.
+	// Mode, Model, Effort, and CTX/Cache bar charts all live on the same single footer row
+	// when the panel has standard width (>= 40 cols), with CTX and Cache directly right of Effort.
+	st.width = 58
 	st.nativeLastPrompt = 60000
 	st.nativeCtxWindow = 200000
 	st.nativeUsage = llm.Usage{InputTokens: 2000, CacheReadTokens: 18000}
 	a.draw()
 
-	controlY := st.composerRect.Y + st.composerRect.H - 2
-	telemetryY := st.composerRect.Y + st.composerRect.H - 1
-	foundControl := map[string]bool{}
-	foundCtx := false
-	var ctxPill acpQuickPillHit
+	footerY := st.composerRect.Y + st.composerRect.H - 1
+	foundFooter := map[string]acpQuickPillHit{}
 	for _, qh := range st.quickHits {
-		if qh.Y == controlY {
-			foundControl[qh.Command] = true
-		}
-		if qh.Command == "acp.mode" || qh.Command == "acp.modeDropdown" {
-			if qh.Y != controlY {
-				t.Fatalf("expected Mode pill on control footer row %d, got row %d", controlY, qh.Y)
-			}
-		}
-		if qh.Command == "agent.contextSettings" {
-			foundCtx = true
-			ctxPill = qh
+		if qh.Y == footerY {
+			foundFooter[qh.Command] = qh
 		}
 	}
-	for _, want := range []string{"acp.modeDropdown", "agent.chooseModel", "agent.effortDropdown"} {
-		if !foundControl[want] {
-			t.Fatalf("expected control pill %q on row %d, got quickHits=%+v", want, controlY, st.quickHits)
+	for _, want := range []string{"acp.modeDropdown", "agent.chooseModel", "agent.effortDropdown", "agent.contextSettings"} {
+		if _, ok := foundFooter[want]; !ok {
+			t.Fatalf("expected footer control %q on row %d, got quickHits=%+v", want, footerY, st.quickHits)
 		}
 	}
-	if !foundCtx || ctxPill.Y != telemetryY {
-		t.Fatalf("expected clickable CTX bar chart on telemetry row %d, got found=%v pill=%+v", telemetryY, foundCtx, ctxPill)
+	effPill := foundFooter["agent.effortDropdown"]
+	ctxPill := foundFooter["agent.contextSettings"]
+	if ctxPill.Y != effPill.Y || ctxPill.X0 < effPill.X1 {
+		t.Fatalf("expected CTX bar chart on same row and right of Effort pill (effort=%+v ctx=%+v)", effPill, ctxPill)
 	}
-	if ctxPill.X0 != st.composerRect.X+1 {
-		t.Fatalf("expected CTX bar chart anchored on the left (X=%d), got X=%d", st.composerRect.X+1, ctxPill.X0)
+	footerRow := agentPanelRowText(a, footerY, st.composerRect.X+1, st.composerRect.X+st.composerRect.W-1)
+	if !strings.Contains(footerRow, "CTX") || !strings.Contains(footerRow, "█") || !strings.Contains(footerRow, "30%") {
+		t.Fatalf("expected CTX bar chart on footer row, got %q", footerRow)
 	}
-	telemetryRow := agentPanelRowText(a, telemetryY, st.composerRect.X+1, st.composerRect.X+st.composerRect.W-1)
-	if !strings.Contains(telemetryRow, "CTX ") || !strings.Contains(telemetryRow, "█") || !strings.Contains(telemetryRow, "30%") {
-		t.Fatalf("expected CTX bar chart on telemetry row, got %q", telemetryRow)
+	if !strings.Contains(footerRow, "90%") {
+		t.Fatalf("expected Cache hit-rate bar chart beside CTX on footer row, got %q", footerRow)
 	}
-	if (!strings.Contains(telemetryRow, "Cache ") && !strings.Contains(telemetryRow, "C ")) || !strings.Contains(telemetryRow, "90%") {
-		t.Fatalf("expected Cache hit-rate bar chart beside CTX on telemetry row, got %q", telemetryRow)
-	}
-	ctxIdx := strings.Index(telemetryRow, "CTX ")
-	cacheIdx := strings.Index(telemetryRow, "Cache ")
-	if cacheIdx < 0 {
-		cacheIdx = strings.Index(telemetryRow, "C ")
-	}
-	if ctxIdx != 0 || cacheIdx <= ctxIdx || cacheIdx > len(telemetryRow)/2+4 {
-		t.Fatalf("expected CTX and Cache bar charts positioned near the left, got %q (ctxIdx=%d cacheIdx=%d)", telemetryRow, ctxIdx, cacheIdx)
+	ctxIdx := strings.Index(footerRow, "CTX")
+	cacheIdx := strings.Index(footerRow, "90%")
+	if ctxIdx < 0 || cacheIdx <= ctxIdx {
+		t.Fatalf("expected Cache bar chart directly right of CTX on same row, got %q (ctxIdx=%d cacheIdx=%d)", footerRow, ctxIdx, cacheIdx)
 	}
 
 	// Pinning a chip dynamically allocates the top chips row again.
@@ -986,5 +972,131 @@ func TestAgentUXConfigPageClickInspectAndRightPaneFieldEdit(t *testing.T) {
 	a.modalAccept()
 	if a.modal == nil || !a.modal.Secret || !strings.Contains(a.modal.Title, "API Key") {
 		t.Fatalf("expected Enter on unconfigured provider to open API Key prompt, got %+v", a.modal)
+	}
+}
+
+func TestAgentUXACPResumeFailureReadOnlySnapshotAndActiveDeleteNoResurrect(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = "codex"
+	st.agentName = "Codex (ACP)"
+	st.sessionID = "codex-old"
+	st.lastSessionID = "codex-old"
+	st.connectSeq = 1
+	st.state = acp.StateReady
+	a.appendACPUserBlock("Old session prompt", nil)
+
+	wsKey, histDir := a.acpHistoryPaths()
+	a.saveACPSessionSnapshot()
+
+	brokenRec := acp.SessionRecord{
+		SessionID:    "codex-broken",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		Title:        "Broken session snapshot",
+		TurnCount:    1,
+		UpdatedAt:    time.Now().Add(-10 * time.Minute),
+		Messages: []acp.SessionPreviewMessage{
+			{Role: "user", Text: "Old broken prompt"},
+			{Role: "assistant", Text: "Old broken reply"},
+		},
+	}
+	if err := acp.SaveSessionRecord(histDir, brokenRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock ACP server that rejects session/load and records any session/prompt calls.
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	cConn := &uiTestPipeConn{r: r1, w: w2}
+	sConn := &uiTestPipeConn{r: r2, w: w1}
+	defer cConn.Close()
+	defer sConn.Close()
+
+	loadRelease := make(chan struct{})
+	var mu sync.Mutex
+	var promptSessionIDs []string
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, acp.NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case acp.MethodInitialize:
+			return acp.InitializeResult{
+				ProtocolVersion:   acp.ProtocolVersion,
+				AgentCapabilities: acp.AgentCapabilities{LoadSession: true},
+			}, nil
+		case acp.MethodSessionLoad:
+			<-loadRelease
+			return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeInvalidParams, Message: "session expired"}
+		case acp.MethodSessionPrompt:
+			var p acp.SessionPromptParams
+			_ = json.Unmarshal(*req.Params, &p)
+			mu.Lock()
+			promptSessionIDs = append(promptSessionIDs, p.SessionID)
+			mu.Unlock()
+			return acp.SessionPromptResult{StopReason: acp.StopReasonEndTurn}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := acp.StartStreamWithStderr(ctx, acp.StartOptions{Command: "codex-acp"}, cConn, nil, nil, nil, &acpHostBridge{app: a, seq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	st.client = cl
+
+	// 1. Start resuming codex-broken: sending while loading must be blocked!
+	a.resumeACPSessionFromHistory(brokenRec)
+	if !st.sessionLoading {
+		t.Fatal("expected sessionLoading=true while session/load is in flight")
+	}
+	st.input = "too early"
+	a.sendACPPrompt()
+	if st.input != "too early" {
+		t.Fatal("sendACPPrompt must not send while session/load is in flight")
+	}
+
+	// 2. Release rejected session/load -> falls back to READ-ONLY snapshot detached from codex-old!
+	close(loadRelease)
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		return !st.sessionLoading && st.viewingSnapshot
+	})
+	if st.sessionID != "" {
+		t.Fatalf("expected sessionID cleared in read-only snapshot mode, got %q", st.sessionID)
+	}
+	st.input = "must not go to codex-old"
+	a.sendACPPrompt()
+	mu.Lock()
+	sentCount := len(promptSessionIDs)
+	mu.Unlock()
+	if sentCount != 0 {
+		t.Fatalf("sendACPPrompt leaked prompt to %v while viewing failed-resume snapshot", promptSessionIDs)
+	}
+	// Verify codex-old's saved snapshot was NOT polluted with brokenRec's transcript!
+	oldSaved, ok := acp.LoadSessionRecord(histDir, wsKey, "codex", "codex-old")
+	if !ok || len(oldSaved.Messages) != 1 || oldSaved.Messages[0].Text != "Old session prompt" {
+		t.Fatalf("codex-old history was corrupted: ok=%v rec=%+v", ok, oldSaved)
+	}
+
+	// 3. Deleting the ACTIVE ACP session's local snapshot must NOT recreate it when reopening History!
+	st.viewingSnapshot = false
+	st.sessionID = "codex-old"
+	st.lastSessionID = "codex-old"
+	st.blocks = nil
+	a.appendACPUserBlock("Old session prompt", nil)
+	a.saveACPSessionSnapshot()
+	if _, ok := acp.LoadSessionRecord(histDir, wsKey, "codex", "codex-old"); !ok {
+		t.Fatal("expected codex-old saved before delete")
+	}
+	hist := newACPHistoryModal(wsKey, histDir, "codex", "Codex (ACP)", "codex-old", true, false, []acp.SessionRecord{oldSaved})
+	a.confirmDeleteACPSession(hist, oldSaved)
+	a.modal.Items[0].Action() // "Delete local record" -> deletes & calls openACPHistoryModal("")
+	if _, ok := acp.LoadSessionRecord(histDir, wsKey, "codex", "codex-old"); ok {
+		t.Fatal("deleting active ACP session local snapshot immediately recreated it on disk")
 	}
 }

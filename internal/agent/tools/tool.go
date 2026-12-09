@@ -210,9 +210,7 @@ func AllowedInMode(t Tool, mode string, allowSubagent bool) bool {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "plan":
 		return t.ReadOnly() || t.Name() == "update_plan"
-	case "ask":
-		return t.ReadOnly() || t.Name() == "run_command"
-	case "review":
+	case "ask", "review":
 		return t.ReadOnly()
 	default: // "auto", "bypass", legacy "code"
 		return true

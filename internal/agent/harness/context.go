@@ -190,7 +190,7 @@ Core Operating Rules:
 	case "bypass":
 		modeDirective = "CURRENT MODE: BYPASS (AUTONOMOUS — PERMISSION PROMPTS BYPASSED). You have direct authorization to read, edit files, and run workspace commands without interactive confirmation prompts. Work methodically, verify edits with diagnostics/tests, stay strictly inside the workspace boundary, and conclude with a concise summary of changes and verification results."
 	case "ask":
-		modeDirective = "CURRENT MODE: ASK (READ-ONLY). Answer questions accurately grounded in workspace code without modifying files. You may use all read-only tools plus run_command for fast read-only inspection commands (git status/log/diff/blame, rg, find, ls, wc, jq, go list/doc, and read-only pipes)."
+		modeDirective = "CURRENT MODE: ASK (STRICTLY READ-ONLY). Answer questions accurately grounded in workspace code without modifying files or running shell commands. Batch parallel read-only tool calls (read_file with files/ranges, search_files, list_files, git_inspect, code_intel, and explore subagents) to inspect code quickly in minimal turns."
 	case "review":
 		modeDirective = "CURRENT MODE: REVIEW (READ-ONLY). Inspect diffs and code critically for bugs, regressions, security issues, and missing tests without modifying files."
 	default: // "auto"

@@ -1067,3 +1067,46 @@ func TestACPSessionHistoryStoreAndListRPC(t *testing.T) {
 		t.Fatalf("ListSessions got %+v err=%v", res, err)
 	}
 }
+
+func TestACPSessionHistoryHashedIDsNoCollisionAndIdentityCheck(t *testing.T) {
+	baseDir := t.TempDir()
+	wsKey := "/tmp/project-collision"
+	now := time.Now().Truncate(time.Second)
+
+	// Two distinct session IDs whose naive sanitized form would collide ("sess_a_b").
+	id1 := "sess/a:b"
+	id2 := "sess_a_b"
+	if err := SaveSessionRecord(baseDir, SessionRecord{
+		SessionID: id1, AgentID: "codex", WorkspaceKey: wsKey, Title: "First session", UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("save id1: %v", err)
+	}
+	if err := SaveSessionRecord(baseDir, SessionRecord{
+		SessionID: id2, AgentID: "codex", WorkspaceKey: wsKey, Title: "Second session", UpdatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("save id2: %v", err)
+	}
+
+	got1, ok1 := LoadSessionRecord(baseDir, wsKey, "codex", id1)
+	got2, ok2 := LoadSessionRecord(baseDir, wsKey, "codex", id2)
+	if !ok1 || got1.SessionID != id1 || got1.Title != "First session" {
+		t.Fatalf("LoadSessionRecord(%q) corrupted: ok=%v rec=%+v", id1, ok1, got1)
+	}
+	if !ok2 || got2.SessionID != id2 || got2.Title != "Second session" {
+		t.Fatalf("LoadSessionRecord(%q) corrupted: ok=%v rec=%+v", id2, ok2, got2)
+	}
+	all, err := ListSessionRecords(baseDir, wsKey, "codex", 10)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 distinct records, got %+v err=%v", all, err)
+	}
+
+	// Tampering internal sessionId inside the JSON file must fail identity verification on LoadSessionRecord.
+	p1 := sessionRecordPath(baseDir, wsKey, "codex", id1)
+	tampered := `{"sessionId":"different-id","agentId":"codex","title":"Tampered"}`
+	if err := os.WriteFile(p1, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadSessionRecord(baseDir, wsKey, "codex", id1); ok {
+		t.Fatal("LoadSessionRecord must reject mismatched record sessionId")
+	}
+}

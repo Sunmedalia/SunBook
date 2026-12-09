@@ -194,6 +194,10 @@ func (h *uiAgentHost) ReadWorkspaceText(ctx context.Context, absPath string) (st
 }
 
 func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, agentName string) (agent.WriteOutcome, error) {
+	return h.WriteWorkspaceTextChecked(ctx, absPath, content, agentName, agent.WriteCondition{})
+}
+
+func (h *uiAgentHost) WriteWorkspaceTextChecked(ctx context.Context, absPath, content, agentName string, cond agent.WriteCondition) (agent.WriteOutcome, error) {
 	if h.ReadOnly() {
 		return agent.WriteOutcome{}, errors.New("workspace is read-only")
 	}
@@ -203,6 +207,27 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 	resolved, err := h.PathGuard().ResolveWrite(ctx, h.root, absPath)
 	if err != nil {
 		return agent.WriteOutcome{}, err
+	}
+	if cond.MustNotExist {
+		openCh := make(chan bool, 1)
+		h.app.post(func() {
+			for _, d := range h.app.docs {
+				if d != nil && d.Buffer != nil && sameCanonicalPath(d.Path, resolved) {
+					openCh <- true
+					return
+				}
+			}
+			openCh <- false
+		})
+		select {
+		case hasOpen := <-openCh:
+			if hasOpen {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+			}
+		case <-ctx.Done():
+			return agent.WriteOutcome{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
 	}
 	ws := h.ws
 	parentDir := filepath.Dir(resolved)
@@ -227,6 +252,22 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 	if err != nil {
 		return agent.WriteOutcome{}, err
 	}
+	if cond.MustNotExist && exists {
+		return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+	}
+	if cond.RequireOldState {
+		if exists != cond.ExpectedOldExist {
+			return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+		}
+		if exists {
+			if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", acp.ErrInvalidTextContent, absPath)
+			}
+			if cond.HasExpectedHash && st.Hash != cond.ExpectedOldHash {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+			}
+		}
+	}
 	if exists {
 		diskExists = true
 		diskState = st
@@ -245,6 +286,12 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 
 	savedState, err := ws.FileStore().SaveData(resolved, writtenBytes, diskState.Hash, diskExists, false)
 	if err != nil {
+		if errors.Is(err, editor.ErrConflict) {
+			if cond.MustNotExist {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+			}
+			return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+		}
 		return agent.WriteOutcome{}, err
 	}
 	diffRes := review.ComputeDiff(diskBase, decodedText, 1)
