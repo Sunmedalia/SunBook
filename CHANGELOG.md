@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2
+
+- **Windows 原生插件完整支持与自动平台识别（`internal/plugin` / `internal/toolpath` / `internal/ui` / `plugins` / `sdk/go` / `cmd/pluginpack`）**：
+  - **插件商店与运行环境自动识别**：`StorePlugin.ResolveArtifact` 优先精确匹配 `GOOS/GOARCH`，并在 `windows/arm64` 缺少原生条目时自动回退匹配 `windows/amd64`；Windows 相对插件/LSP 入口优先自动解析为同目录原生 PE `.exe`（拒绝自动解析 `.cmd`/`.bat` 防范 BatBadBut）；兼容旧版 `"command": ["python3", ...]` 清单，自动跳过 `WindowsApps` 占位别名并按 `python3` → `python` → `py -3` 探测真实 Python 3，解包 `pyenv-win`/Scoop/`py -3` shim 为具体 `python.exe` 直接启动（补充 Conda `Library\bin`/`DLLs` 路径，直连解释器常驻缓存、动态 shim 仅对确定性非零失败做 45s 短时缓存并随版本环境变量失效）；更新与卸载在 Windows 上增加短暂退避重试规避瞬时文件锁，侧边栏详情准确展示 `process` 隔离边界。
+  - **Windows 工具链探测与 BatBadBut 安全加固**：`internal/toolpath` 补充扫描 Windows 常见工具链目录（`npm`、`pnpm`、`Python3*`、`mason\bin`、`scoop\shims`、`pyenv-win`、Conda、`Chocolatey`、`LLVM`、`nodejs` 等）并优先识别 `.exe`/`.cmd`/`.bat`/`.com`；新增 `ResolveRequest.DisallowBatch`（插件 worker、`git`、`rg` 跳过批处理与无扩展名 POSIX sh shim）以及 `toolpath.ValidateBatchExec`（本地 LSP、Remote-SSH LSP、外部 formatter 与 `toolmgr` 在调用 Windows `.cmd`/`.bat` 前拦截命令路径与参数中的 `&|<>^%"` 及控制字符，同时放行 `Program Files (x86)` 与含空格/括号路径）。
+  - **官方插件 Windows 适配与按 Shell 族投递协议（`shellTexts` / `shellErrors`）**：`TerminalAction` 向后兼容新增可选 `shellTexts` 与 `shellErrors`（支持 `posix` / `powershell` / `cmd` 三族，含宿主与 Go SDK 校验、终端选择器按目标 Shell 预览与不兼容标注、以及 `startIfNeeded` 按 `effectiveShell()` 自动匹配）；`send-to-terminal`（`2.0.1`）适配 PowerShell 单引号与智能引号（`U+2018..U+201B`、`U+201C..U+201F`）、`cmd.exe` `%`/`!` 防展开拒绝、未知 Windows Shell 中文/非 ASCII 双引号兼容、自定义 `agent-patterns` `.exe` 归一化及 `.ps1`/`.bat`/`.cmd`/`.cs` 语法标识；`system-monitor`（`2.2.1`）补充 Windows 盘符配置示例。
+  - **6 平台发布流水线与目录门禁**：`cmd/pluginpack` 新增 `verify-catalog` 子命令（校验 6 平台覆盖、Windows `.exe` PE `MZ` 魔数头、Unix 可执行位、ZIP SHA-256 与去重 `SHA256SUMS`）；`plugins-release.yml` 增加 Windows `sunbook.exe --check-plugin` 全量插件验证与 `verify-catalog` 门禁，`Makefile` 新增 `build-plugins-windows`。
+
 ## 0.6.1
 
 - **Remote-SSH 远端文件监听与通用端口转发（`internal/remote` / `internal/ui` / `internal/daemon` / `internal/config`）**：
