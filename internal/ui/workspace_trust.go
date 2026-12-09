@@ -210,6 +210,7 @@ func (a *App) setReadOnly(ro bool) {
 			a.focus = "editor"
 		}
 	}
+	a.invalidateWorkspaceMCPCache(!ro && a.acp != nil && a.acp.open)
 	a.setGitReadOnly(ro)
 	a.syncWatchDirs()
 	a.updateWindowTitle()

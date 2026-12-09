@@ -236,28 +236,36 @@ type acpState struct {
 	// nativeSession; nativeConfigStale is non-empty when a config hot reload
 	// changed the active provider/model/endpoint/key and the session must be
 	// rebuilt before the next prompt.
-	nativeHost        *uiAgentHost
-	nativeConfigStale string
-	nativeFingerprint string
-	mcpStatuses       []tools.MCPServerStatus
-	skillsCache       []skills.Skill
-	skillsCacheLoaded bool
-	state             acp.SessionState
-	sessionID         string
-	lastSessionID     string
-	modes             *acp.SessionModeState
-	configOptions     []acp.SessionConfigOption
-	availableCommands []acp.AvailableCommand
-	lastError         string
-	stderrTail        string
-	connectSeq        uint64
-	turnSeq           uint64
-	turnCancel        context.CancelFunc
-	cancelTimer       *time.Timer
-	turnActive        bool
-	turnStartedAt     time.Time
-	animFrame         int
-	lastAnimTick      time.Time
+	nativeHost            *uiAgentHost
+	nativeCtx             context.Context
+	nativeCancel          context.CancelFunc
+	nativeConfigStale     string
+	nativeFingerprint     string
+	mcpStatuses           []tools.MCPServerStatus
+	mcpWorkspaceCache     []config.DiscoveredMCPServer
+	mcpWorkspaceCacheRoot string
+	mcpWorkspaceCacheRO   bool
+	mcpWorkspaceLoaded    bool
+	mcpWorkspaceLoading   bool
+	mcpWorkspaceSeq       uint64
+	skillsCache           []skills.Skill
+	skillsCacheLoaded     bool
+	state                 acp.SessionState
+	sessionID             string
+	lastSessionID         string
+	modes                 *acp.SessionModeState
+	configOptions         []acp.SessionConfigOption
+	availableCommands     []acp.AvailableCommand
+	lastError             string
+	stderrTail            string
+	connectSeq            uint64
+	turnSeq               uint64
+	turnCancel            context.CancelFunc
+	cancelTimer           *time.Timer
+	turnActive            bool
+	turnStartedAt         time.Time
+	animFrame             int
+	lastAnimTick          time.Time
 
 	// Approval policy memory & FIFO permission queue.
 	approvals     *acp.ApprovalMemory
@@ -716,6 +724,11 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 		st.turnCancel()
 		st.turnCancel = nil
 	}
+	if st.nativeCancel != nil {
+		st.nativeCancel()
+		st.nativeCancel = nil
+	}
+	st.nativeCtx = nil
 	st.turnActive = false
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
@@ -781,6 +794,12 @@ func (a *App) resetACPWorkspaceState() {
 	st.quickHits = nil
 	st.activityRect = rect{}
 	st.mcpStatuses = nil
+	st.mcpWorkspaceCache = nil
+	st.mcpWorkspaceCacheRoot = ""
+	st.mcpWorkspaceCacheRO = false
+	st.mcpWorkspaceLoaded = false
+	st.mcpWorkspaceLoading = false
+	st.mcpWorkspaceSeq++
 	st.skillsCache = nil
 	st.skillsCacheLoaded = false
 	st.input = ""
@@ -2170,8 +2189,84 @@ func (a *App) refreshAgentSkillsCache() []skills.Skill {
 	return st.skillsCache
 }
 
+// invalidateWorkspaceMCPCache clears cached idle workspace MCP discovery so the
+// next status read (or immediate background refresh) picks up workspace/trust/config changes.
+func (a *App) invalidateWorkspaceMCPCache(triggerRefresh bool) {
+	if a.acp == nil {
+		return
+	}
+	st := a.acp
+	st.mcpWorkspaceCache = nil
+	st.mcpWorkspaceCacheRoot = ""
+	st.mcpWorkspaceCacheRO = false
+	st.mcpWorkspaceLoaded = false
+	st.mcpWorkspaceLoading = false
+	st.mcpWorkspaceSeq++
+	if triggerRefresh && !a.readOnly && st.nativeSession == nil {
+		a.refreshWorkspaceMCPCacheAsync()
+	}
+}
+
+// refreshWorkspaceMCPCacheAsync reads workspace .mcp.json / .sunbook/mcp.json off the UI
+// goroutine and caches both empty and populated results so redraws never block on disk/SSH RPCs.
+func (a *App) refreshWorkspaceMCPCacheAsync() {
+	st := a.ensureACP()
+	if a.readOnly || strings.TrimSpace(a.root) == "" {
+		st.mcpWorkspaceCache = nil
+		st.mcpWorkspaceCacheRoot = a.root
+		st.mcpWorkspaceCacheRO = a.readOnly
+		st.mcpWorkspaceLoaded = true
+		st.mcpWorkspaceLoading = false
+		return
+	}
+	if st.mcpWorkspaceLoading && st.mcpWorkspaceCacheRoot == a.root && st.mcpWorkspaceCacheRO == a.readOnly {
+		return
+	}
+	st.mcpWorkspaceSeq++
+	seq := st.mcpWorkspaceSeq
+	root := a.root
+	isRemote := a.isRemote()
+	backend := a.workspace()
+	st.mcpWorkspaceCacheRoot = root
+	st.mcpWorkspaceCacheRO = false
+	st.mcpWorkspaceLoading = true
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		wsMCP := tools.DiscoverWorkspaceMCP(ctx, backend, root, isRemote)
+		a.post(func() {
+			if a.acp == nil || a.acp.mcpWorkspaceSeq != seq {
+				return
+			}
+			if a.root != root || a.readOnly {
+				a.acp.mcpWorkspaceLoading = false
+				return
+			}
+			a.acp.mcpWorkspaceCache = wsMCP
+			a.acp.mcpWorkspaceCacheRoot = root
+			a.acp.mcpWorkspaceCacheRO = false
+			a.acp.mcpWorkspaceLoaded = true
+			a.acp.mcpWorkspaceLoading = false
+			if modalKindOf(a.modal) == modalKindAgentConfig {
+				if cm := a.modal.agentConfig(); cm != nil && cm.ActiveTab == agentTabMCP {
+					selKey := ""
+					if a.modal.Selected >= 0 && a.modal.Selected < len(a.modal.Visible) {
+						selKey = a.modal.Visible[a.modal.Selected].Path
+					}
+					a.openAgentConfigModal(agentTabMCP, selKey)
+					return
+				}
+			}
+			a.invalidate()
+		})
+	}()
+}
+
 // agentMCPStatuses returns live MCP server statuses when a native session is active,
-// or static discovered statuses (global + trusted workspace) when idle.
+// or cached discovered statuses (global + trusted workspace) when idle.
+// It never performs synchronous disk or Remote-SSH reads during UI redraws.
 func (a *App) agentMCPStatuses() []tools.MCPServerStatus {
 	st := a.ensureACP()
 	if st.nativeSession != nil {
@@ -2185,7 +2280,12 @@ func (a *App) agentMCPStatuses() []tools.MCPServerStatus {
 	}
 	var wsMCP []config.DiscoveredMCPServer
 	if !a.readOnly {
-		wsMCP = tools.DiscoverWorkspaceMCP(a.ctx, a.workspace(), a.root, a.isRemote())
+		if !st.mcpWorkspaceLoaded || st.mcpWorkspaceCacheRoot != a.root || st.mcpWorkspaceCacheRO != a.readOnly {
+			a.refreshWorkspaceMCPCacheAsync()
+		}
+		if st.mcpWorkspaceLoaded && st.mcpWorkspaceCacheRoot == a.root && st.mcpWorkspaceCacheRO == a.readOnly {
+			wsMCP = st.mcpWorkspaceCache
+		}
 	}
 	merged := config.MergeMCPServers(a.cfg.NativeAgent.MCPServers, wsMCP)
 	out := make([]tools.MCPServerStatus, 0, len(merged))
@@ -2196,12 +2296,15 @@ func (a *App) agentMCPStatuses() []tools.MCPServerStatus {
 		} else if entry.Config.Disabled {
 			state = tools.MCPStateDisabled
 		}
+		_, rebindReq := config.ResolveBoundMCPSecrets(entry, a.cfg.AgentMCPSecrets)
 		out = append(out, tools.MCPServerStatus{
-			ID:        entry.ID,
-			Source:    entry.Source,
-			Config:    entry.Config,
-			State:     state,
-			LastError: entry.Error,
+			ID:                   entry.ID,
+			Source:               entry.Source,
+			BindingScope:         entry.BindingScope,
+			Config:               config.CloneMCPServerConfig(entry.Config),
+			State:                state,
+			LastError:            entry.Error,
+			SecretRebindRequired: rebindReq,
 		})
 	}
 	return out

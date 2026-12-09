@@ -728,7 +728,16 @@ func (a *App) onNativeAgentConfigReloaded() {
 		return
 	}
 	st.skillsCacheLoaded = false
+	a.invalidateWorkspaceMCPCache(st.nativeSession == nil && st.open)
 	if st.nativeSession == nil {
+		return
+	}
+	fingerprintChanged := st.nativeFingerprint != nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets)
+	if fingerprintChanged && !(st.turnActive || st.state == acp.StateCancelling) {
+		resumeID := st.lastSessionID
+		a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · rebuilding session…")
+		a.stopACPSession(false)
+		a.startNativeAgentSession(resumeID)
 		return
 	}
 	sess := st.nativeSession
@@ -736,36 +745,34 @@ func (a *App) onNativeAgentConfigReloaded() {
 	// Refresh skills live.
 	st.skillsCache = sess.ReloadSkills(a.ctx, a.cfg.NativeAgent.Skills)
 	st.skillsCacheLoaded = true
-	// Reconcile MCP servers live in background.
-	naCfg := a.cfg.NativeAgent
-	mcpSecrets := a.cfg.AgentMCPSecrets
+	// Reconcile MCP servers live in background using an immutable deep snapshot.
+	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
+	mcpSecrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
+	runCtx := st.nativeCtx
+	if runCtx == nil {
+		runCtx = a.ctx
+	}
 	go func() {
-		notes := sess.ReconcileMCPServers(a.ctx, naCfg, mcpSecrets)
+		notes := sess.ReconcileMCPServers(runCtx, naCfg, mcpSecrets)
+		statuses := sess.MCPStatus()
 		a.post(func() {
 			if a.acp == nil || a.acp.connectSeq != seq {
 				return
 			}
-			a.acp.mcpStatuses = sess.MCPStatus()
+			a.acp.mcpStatuses = statuses
 			for _, n := range notes {
 				a.appendACPSystemBlockKind("mcp", n)
 			}
 			a.invalidate()
 		})
 	}()
-	if st.nativeFingerprint == nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets) {
+	if !fingerprintChanged {
 		return
 	}
 	const reason = "provider configuration changed"
-	if st.turnActive || st.state == acp.StateCancelling {
-		st.nativeConfigStale = reason
-		a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · the session will be rebuilt before the next prompt")
-		a.invalidate()
-		return
-	}
-	resumeID := st.lastSessionID
-	a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · rebuilding session…")
-	a.stopACPSession(false)
-	a.startNativeAgentSession(resumeID)
+	st.nativeConfigStale = reason
+	a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · the session will be rebuilt before the next prompt")
+	a.invalidate()
 }
 
 func (a *App) startNativeAgentSession(resumeSessionID string) {
@@ -864,21 +871,22 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	}
 
 	sess, err := harness.NewSession(harness.Options{
-		AgentName:        agName,
-		WorkspaceKey:     wsKey,
-		SessionID:        resumeSessionID,
-		SessionDir:       sessDir,
-		CheckpointDir:    cpDir,
-		ConfigDir:        cfgDir,
-		Config:           naCfg,
-		MCPSecrets:       a.cfg.AgentMCPSecrets,
-		ProviderID:       providerID,
-		ProviderCfg:      providerCfg,
-		Provider:         provider,
-		Model:            model,
-		SubagentProvider: subProv,
-		SubagentModel:    subModel,
-		Host:             host,
+		AgentName:           agName,
+		WorkspaceKey:        wsKey,
+		SessionID:           resumeSessionID,
+		SessionDir:          sessDir,
+		CheckpointDir:       cpDir,
+		ConfigDir:           cfgDir,
+		Config:              config.CloneNativeAgentConfig(naCfg),
+		MCPSecrets:          config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets),
+		WorkspaceMCPTrusted: !a.readOnly,
+		ProviderID:          providerID,
+		ProviderCfg:         providerCfg,
+		Provider:            provider,
+		Model:               model,
+		SubagentProvider:    subProv,
+		SubagentModel:       subModel,
+		Host:                host,
 		OnEvent: func(ev harness.Event) {
 			a.post(func() {
 				if a.acp == nil || a.acp.connectSeq != seq {
@@ -897,8 +905,15 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 		return
 	}
 
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	sessCtx, sessCancel := context.WithCancel(baseCtx)
 	st.nativeSession = sess
 	st.nativeHost = host
+	st.nativeCtx = sessCtx
+	st.nativeCancel = sessCancel
 	st.nativeConfigStale = ""
 	st.nativeFingerprint = nativeProviderFingerprint(naCfg, a.cfg.AgentSecrets)
 	st.nativeProviderID = providerID
@@ -936,7 +951,7 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 
 	// Connect configured global and trusted-workspace MCP servers asynchronously so UI never stalls.
 	go func() {
-		notes := sess.ConnectMCPServers(a.ctx)
+		notes := sess.ConnectMCPServers(sessCtx)
 		statuses := sess.MCPStatus()
 		if len(notes) == 0 && len(statuses) == 0 {
 			return

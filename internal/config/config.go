@@ -265,7 +265,7 @@ type Config struct {
 	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
 	AgentSecrets               map[string]string                    `json:"-"`
-	AgentMCPSecrets            map[string]map[string]string         `json:"-"`
+	AgentMCPSecrets            map[string]BoundMCPSecret            `json:"-"`
 	// LoadWarnings collects non-fatal problems found while loading (for example a
 	// corrupt .agent-secrets.json sidecar) so callers can surface them.
 	LoadWarnings []string                   `json:"-"`

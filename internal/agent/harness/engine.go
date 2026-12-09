@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,25 +80,30 @@ type Event struct {
 
 // Options configures a Harness Session.
 type Options struct {
-	AgentName        string
-	WorkspaceKey     string
-	SessionID        string
-	SessionDir       string // optional override for tests
-	CheckpointDir    string // optional override for tests
-	ScratchDir       string // optional override for tests
-	ConfigDir        string // directory containing config.json (used for user skills)
-	HomeDir          string // optional override for tests
-	Config           config.NativeAgentConfig
-	MCPSecrets       map[string]map[string]string
-	ProviderID       string
-	ProviderCfg      config.LLMProviderConfig
-	Provider         llm.Provider
-	Model            string
-	SubagentProvider llm.Provider
-	SubagentModel    string
-	Host             agent.HostEnv
-	Registry         *tools.Registry
-	OnEvent          func(Event)
+	AgentName     string
+	WorkspaceKey  string
+	SessionID     string
+	SessionDir    string // optional override for tests
+	CheckpointDir string // optional override for tests
+	ScratchDir    string // optional override for tests
+	ConfigDir     string // directory containing config.json (used for user skills)
+	HomeDir       string // optional override for tests
+	Config        config.NativeAgentConfig
+	MCPSecrets    map[string]config.BoundMCPSecret
+	// WorkspaceMCPTrusted controls whether project-level .sunbook/mcp.json and
+	// .mcp.json servers may be discovered and launched. Defaults to false unless
+	// explicitly granted by a trusted TUI workspace, saved trustedFolders match,
+	// or explicit CLI opt-in.
+	WorkspaceMCPTrusted bool
+	ProviderID          string
+	ProviderCfg         config.LLMProviderConfig
+	Provider            llm.Provider
+	Model               string
+	SubagentProvider    llm.Provider
+	SubagentModel       string
+	Host                agent.HostEnv
+	Registry            *tools.Registry
+	OnEvent             func(Event)
 }
 
 // ErrSessionBusy is returned by Prompt when another turn is already running
@@ -106,36 +112,37 @@ var ErrSessionBusy = errors.New("harness: a prompt turn is already running for t
 
 // Session owns the full stateful Agent Harness runtime for one workspace conversation.
 type Session struct {
-	mu               sync.Mutex
-	emitMu           sync.Mutex // serializes onEvent callbacks (tools may run in parallel)
-	busy             atomic.Bool
-	agentName        string
-	workspaceKey     string
-	sessionDir       string
-	checkpointDir    string
-	scratchDir       string
-	ownsScratch      bool
-	configDir        string
-	homeDir          string
-	cfg              config.NativeAgentConfig
-	mcpSecrets       map[string]map[string]string
-	providerID       string
-	providerCfg      config.LLMProviderConfig
-	provider         llm.Provider
-	model            string
-	modelInfo        llm.ModelInfo
-	subagentProvider llm.Provider
-	subagentModel    string
-	mode             string
-	reasoningEffort  string
-	host             agent.HostEnv
-	registry         *tools.Registry
-	store            *SessionStore
-	checkpoints      *CheckpointStore
-	hooks            *HookRunner
-	mcpMgr           *tools.MCPManager
-	skillsCatalog    *skills.Catalog
-	onEvent          func(Event)
+	mu                  sync.Mutex
+	emitMu              sync.Mutex // serializes onEvent callbacks (tools may run in parallel)
+	busy                atomic.Bool
+	agentName           string
+	workspaceKey        string
+	sessionDir          string
+	checkpointDir       string
+	scratchDir          string
+	ownsScratch         bool
+	configDir           string
+	homeDir             string
+	cfg                 config.NativeAgentConfig
+	mcpSecrets          map[string]config.BoundMCPSecret
+	workspaceMCPTrusted bool
+	providerID          string
+	providerCfg         config.LLMProviderConfig
+	provider            llm.Provider
+	model               string
+	modelInfo           llm.ModelInfo
+	subagentProvider    llm.Provider
+	subagentModel       string
+	mode                string
+	reasoningEffort     string
+	host                agent.HostEnv
+	registry            *tools.Registry
+	store               *SessionStore
+	checkpoints         *CheckpointStore
+	hooks               *HookRunner
+	mcpMgr              *tools.MCPManager
+	skillsCatalog       *skills.Catalog
+	onEvent             func(Event)
 
 	projectMem       ProjectMemory
 	projectMemLoaded bool
@@ -184,31 +191,32 @@ func NewSession(opts Options) (*Session, error) {
 		mode = "ask"
 	}
 	s := &Session{
-		agentName:        opts.AgentName,
-		workspaceKey:     wsKey,
-		sessionDir:       opts.SessionDir,
-		checkpointDir:    opts.CheckpointDir,
-		scratchDir:       scratch,
-		ownsScratch:      ownsScratch,
-		configDir:        opts.ConfigDir,
-		homeDir:          opts.HomeDir,
-		cfg:              opts.Config,
-		mcpSecrets:       opts.MCPSecrets,
-		providerID:       opts.ProviderID,
-		providerCfg:      opts.ProviderCfg,
-		provider:         opts.Provider,
-		model:            opts.Model,
-		modelInfo:        llm.ResolveModelInfo(opts.Model, opts.ProviderCfg),
-		subagentProvider: opts.SubagentProvider,
-		subagentModel:    opts.SubagentModel,
-		mode:             mode,
-		reasoningEffort:  opts.Config.ReasoningEffort,
-		host:             opts.Host,
-		registry:         reg,
-		store:            store,
-		checkpoints:      cpStore,
-		hooks:            NewHookRunner(opts.Host.WorkspaceRoot(), opts.Host.ReadOnly(), opts.Host.IsRemote(), opts.Config.Hooks),
-		onEvent:          opts.OnEvent,
+		agentName:           opts.AgentName,
+		workspaceKey:        wsKey,
+		sessionDir:          opts.SessionDir,
+		checkpointDir:       opts.CheckpointDir,
+		scratchDir:          scratch,
+		ownsScratch:         ownsScratch,
+		configDir:           opts.ConfigDir,
+		homeDir:             opts.HomeDir,
+		cfg:                 config.CloneNativeAgentConfig(opts.Config),
+		mcpSecrets:          config.CloneAgentMCPSecrets(opts.MCPSecrets),
+		workspaceMCPTrusted: opts.WorkspaceMCPTrusted,
+		providerID:          opts.ProviderID,
+		providerCfg:         opts.ProviderCfg,
+		provider:            opts.Provider,
+		model:               opts.Model,
+		modelInfo:           llm.ResolveModelInfo(opts.Model, opts.ProviderCfg),
+		subagentProvider:    opts.SubagentProvider,
+		subagentModel:       opts.SubagentModel,
+		mode:                mode,
+		reasoningEffort:     opts.Config.ReasoningEffort,
+		host:                opts.Host,
+		registry:            reg,
+		store:               store,
+		checkpoints:         cpStore,
+		hooks:               NewHookRunner(opts.Host.WorkspaceRoot(), opts.Host.ReadOnly(), opts.Host.IsRemote(), opts.Config.Hooks),
+		onEvent:             opts.OnEvent,
 	}
 	s.mcpMgr = tools.NewMCPManager(reg, agent.ProviderSecretEnvNames(opts.Config), func(statuses []tools.MCPServerStatus) {
 		s.emit(Event{Kind: EventMCPStatusChanged, MCPServers: statuses})
@@ -216,16 +224,22 @@ func NewSession(opts Options) (*Session, error) {
 	return s, nil
 }
 
-// ConnectMCPServers attaches configured global and trusted-workspace MCP servers.
+// ConnectMCPServers attaches configured global MCP servers and, only when the
+// workspace is explicitly trusted for project MCP execution, workspace-declared
+// .sunbook/mcp.json / .mcp.json servers.
 func (s *Session) ConnectMCPServers(ctx context.Context) []string {
 	if s.host.ReadOnly() {
 		return nil
 	}
 	s.mu.Lock()
-	globalMCP := s.cfg.MCPServers
-	secrets := s.mcpSecrets
+	globalMCP := config.CloneMCPServersMap(s.cfg.MCPServers)
+	secrets := config.CloneAgentMCPSecrets(s.mcpSecrets)
+	trustWS := s.workspaceMCPTrusted
 	s.mu.Unlock()
-	wsMCP := tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	var wsMCP []config.DiscoveredMCPServer
+	if trustWS {
+		wsMCP = tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	}
 	merged := config.MergeMCPServers(globalMCP, wsMCP)
 	if len(merged) == 0 {
 		return nil
@@ -234,18 +248,31 @@ func (s *Session) ConnectMCPServers(ctx context.Context) []string {
 }
 
 // ReconcileMCPServers hot-reloads MCP server connections without restarting the session.
-func (s *Session) ReconcileMCPServers(ctx context.Context, cfg config.NativeAgentConfig, mcpSecrets map[string]map[string]string) []string {
+func (s *Session) ReconcileMCPServers(ctx context.Context, cfg config.NativeAgentConfig, mcpSecrets map[string]config.BoundMCPSecret) []string {
+	clonedMCP := config.CloneMCPServersMap(cfg.MCPServers)
+	clonedSecrets := config.CloneAgentMCPSecrets(mcpSecrets)
 	s.mu.Lock()
-	s.cfg.MCPServers = cfg.MCPServers
-	s.mcpSecrets = mcpSecrets
+	s.cfg.MCPServers = clonedMCP
+	s.mcpSecrets = clonedSecrets
+	trustWS := s.workspaceMCPTrusted
 	s.mu.Unlock()
 	if s.host.ReadOnly() {
 		s.mcpMgr.CloseAll()
 		return nil
 	}
-	wsMCP := tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
-	merged := config.MergeMCPServers(cfg.MCPServers, wsMCP)
-	return s.mcpMgr.Reconcile(ctx, merged, mcpSecrets)
+	var wsMCP []config.DiscoveredMCPServer
+	if trustWS {
+		wsMCP = tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	}
+	merged := config.MergeMCPServers(clonedMCP, wsMCP)
+	return s.mcpMgr.Reconcile(ctx, merged, clonedSecrets)
+}
+
+// SetMCPHTTPTransport overrides the HTTP transport used by managed HTTP MCP servers (primarily for tests).
+func (s *Session) SetMCPHTTPTransport(rt http.RoundTripper) {
+	if s.mcpMgr != nil {
+		s.mcpMgr.SetHTTPTransport(rt)
+	}
 }
 
 // ReconnectMCPServer reconnects one managed MCP server by ID.
@@ -316,8 +343,19 @@ func (s *Session) ReloadSkills(ctx context.Context, skillsCfg config.NativeSkill
 	return s.ensureSkillsCatalog(ctx).All()
 }
 
-// LoadSkillBody loads the full body of an enabled skill by ID or name.
+// LoadSkillBody loads the full body of an enabled skill by ID or name for explicit
+// user invocations (/skill, /<skill-name>, @skill:).
 func (s *Session) LoadSkillBody(ctx context.Context, name string) (skills.LoadedSkill, error) {
+	return s.loadSkillBody(ctx, name, false)
+}
+
+// LoadSkillBodyForModel loads an enabled skill for an autonomous model tool call
+// (load_skill), enforcing frontmatter disable-model-invocation restrictions.
+func (s *Session) LoadSkillBodyForModel(ctx context.Context, name string) (skills.LoadedSkill, error) {
+	return s.loadSkillBody(ctx, name, true)
+}
+
+func (s *Session) loadSkillBody(ctx context.Context, name string, forModel bool) (skills.LoadedSkill, error) {
 	cat := s.ensureSkillsCatalog(ctx)
 	sk, ok := cat.Find(name)
 	if !ok {
@@ -325,6 +363,9 @@ func (s *Session) LoadSkillBody(ctx context.Context, name string) (skills.Loaded
 			return skills.LoadedSkill{}, fmt.Errorf("skill %q is disabled in configuration", dis.ID)
 		}
 		return skills.LoadedSkill{}, fmt.Errorf("unknown skill %q", name)
+	}
+	if forModel && sk.DisableModelInvocation {
+		return skills.LoadedSkill{}, fmt.Errorf("skill %q disables model invocation and must be invoked explicitly by the user (/skill %s)", sk.ID, sk.ID)
 	}
 	return skills.LoadBody(ctx, s.host.Backend(), sk)
 }
@@ -916,7 +957,7 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 				return s.runSubagent(c, mode, req)
 			},
 			LoadSkill: func(c context.Context, name string) (string, error) {
-				loaded, err := s.LoadSkillBody(c, name)
+				loaded, err := s.LoadSkillBodyForModel(c, name)
 				if err != nil {
 					return "", err
 				}
@@ -1298,8 +1339,9 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 	if len(fields) == 0 {
 		return false, "", "", nil
 	}
-	cmd := strings.ToLower(fields[0])
-	arg := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
+	rawCmd := fields[0]
+	cmd := strings.ToLower(rawCmd)
+	arg := strings.TrimSpace(strings.TrimPrefix(raw, rawCmd))
 
 	switch cmd {
 	case "/plan", "/code", "/ask", "/review":
@@ -1443,9 +1485,10 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		return false, "Inspect this repository (files, build/test commands, architecture, coding conventions) and draft a concise, high-signal AGENTS.md at the workspace root. Verify all commands exist before writing.", "", nil
 	}
 
-	// Support /mcp:<server>:<prompt> [args]
-	if strings.HasPrefix(cmd, "/mcp:") {
-		spec := strings.TrimPrefix(cmd, "/mcp:")
+	// Support /mcp:<server>:<prompt> [args]: match /mcp: case-insensitively while
+	// preserving exact server ID and prompt name casing from the raw command.
+	if len(rawCmd) > len("/mcp:") && strings.EqualFold(rawCmd[:len("/mcp:")], "/mcp:") {
+		spec := rawCmd[len("/mcp:"):]
 		srvID, promptName, ok := strings.Cut(spec, ":")
 		if ok && srvID != "" && promptName != "" {
 			promptArgs := parseMCPPromptArgs(arg)

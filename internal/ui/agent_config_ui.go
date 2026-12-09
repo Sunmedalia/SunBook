@@ -531,10 +531,14 @@ func (c *agentConfigModal) renderMCPDetail(a *App, area rect, key string) {
 	if target.Config.EffectiveTransport() == "stdio" {
 		endpoint = strings.TrimSpace(target.Config.Command + " " + strings.Join(target.Config.Args, " "))
 	}
-	secretCount := len(a.cfg.AgentMCPSecrets[target.ID])
+	boundSecrets, rebindNeeded := config.ResolveBoundMCPSecrets(target.DiscoveredEntry(), a.cfg.AgentMCPSecrets)
 	secretInfo := "none"
-	if secretCount > 0 {
-		secretInfo = fmt.Sprintf("%d secret(s) in 0600 sidecar", secretCount)
+	secretStyle := a.muted
+	if len(boundSecrets) > 0 {
+		secretInfo = fmt.Sprintf("%d bound secret(s) in 0600 sidecar", len(boundSecrets))
+	} else if rebindNeeded || target.SecretRebindRequired {
+		secretInfo = "re-bind required (source or target changed)"
+		secretStyle = a.base.Foreground(a.colors.warning).Bold(true)
 	}
 
 	lines := []configDetailLine{
@@ -543,7 +547,7 @@ func (c *agentConfigModal) renderMCPDetail(a *App, area rect, key string) {
 		{key: "Transport", val: target.Config.EffectiveTransport(), style: a.base},
 		{key: "Endpoint", val: endpoint, style: a.base},
 		{key: "Timeout", val: fmt.Sprintf("%ds", target.Config.EffectiveTimeoutSec()), style: a.muted},
-		{key: "Secrets", val: secretInfo, style: a.muted},
+		{key: "Secrets", val: secretInfo, style: secretStyle},
 	}
 	if target.LastError != "" {
 		lines = append(lines, configDetailLine{val: "", style: a.base})
@@ -1988,10 +1992,15 @@ func (a *App) reconcileActiveNativeMCPAsync() {
 	}
 	sess := a.acp.nativeSession
 	seq := a.acp.connectSeq
-	naCfg := a.cfg.NativeAgent
-	secrets := a.cfg.AgentMCPSecrets
+	// Create immutable deep snapshots on the UI goroutine before handing off to background goroutine.
+	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
+	secrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
+	runCtx := a.acp.nativeCtx
+	if runCtx == nil {
+		runCtx = a.ctx
+	}
 	go func() {
-		notes := sess.ReconcileMCPServers(a.ctx, naCfg, secrets)
+		notes := sess.ReconcileMCPServers(runCtx, naCfg, secrets)
 		statuses := sess.MCPStatus()
 		a.post(func() {
 			if a.acp == nil || a.acp.connectSeq != seq {
@@ -2096,19 +2105,25 @@ func (a *App) toggleMCPServerDisabled(id string) {
 }
 
 func (a *App) editMCPServerSecret(id string) {
-	tr := "stdio"
+	var target *tools.MCPServerStatus
 	for _, st := range a.agentMCPStatuses() {
 		if st.ID == id {
-			tr = st.Config.EffectiveTransport()
+			cp := st
+			target = &cp
 			break
 		}
 	}
+	if target == nil {
+		return
+	}
+	targetEntry := target.DiscoveredEntry()
+	tr := target.Config.EffectiveTransport()
 	secretKey := "Authorization"
-	sub := "Saved to 0600 .agent-secrets.json under mcpSecrets." + id + ".Authorization · Ctrl+D clears"
+	sub := fmt.Sprintf("Bound to %s (%s) in 0600 .agent-secrets.json · Ctrl+D clears", targetEntry.EffectiveSource(), tr)
 	placeholder := "Bearer <token> (leave blank to keep current)"
 	if tr == "stdio" {
 		secretKey = "MCP_API_TOKEN"
-		sub = "Saved as env MCP_API_TOKEN in 0600 .agent-secrets.json · Ctrl+D clears"
+		sub = fmt.Sprintf("Bound to %s (stdio env MCP_API_TOKEN) in 0600 .agent-secrets.json · Ctrl+D clears", targetEntry.EffectiveSource())
 		placeholder = "Secret token value…"
 	}
 	a.setModal(&modal{
@@ -2120,7 +2135,7 @@ func (a *App) editMCPServerSecret(id string) {
 		Placeholder:  placeholder,
 		ClearSecret: func() {
 			if a.cfg.AgentMCPSecrets != nil {
-				delete(a.cfg.AgentMCPSecrets, id)
+				config.DeleteBoundMCPSecret(a.cfg.AgentMCPSecrets, targetEntry)
 				if a.cfg.FilePath != "" {
 					_ = config.SaveAgentMCPSecrets(a.cfg.FilePath, a.cfg.AgentMCPSecrets)
 				}
@@ -2132,13 +2147,7 @@ func (a *App) editMCPServerSecret(id string) {
 		Submit: func(val string, _ int) {
 			val = strings.TrimSpace(val)
 			if val != "" {
-				if a.cfg.AgentMCPSecrets == nil {
-					a.cfg.AgentMCPSecrets = make(map[string]map[string]string)
-				}
-				if a.cfg.AgentMCPSecrets[id] == nil {
-					a.cfg.AgentMCPSecrets[id] = make(map[string]string)
-				}
-				a.cfg.AgentMCPSecrets[id][secretKey] = val
+				a.cfg.AgentMCPSecrets = config.SetBoundMCPSecret(a.cfg.AgentMCPSecrets, targetEntry, secretKey, val)
 				if a.cfg.FilePath != "" {
 					if err := config.SaveAgentMCPSecrets(a.cfg.FilePath, a.cfg.AgentMCPSecrets); err != nil {
 						a.notify("Failed saving MCP secret: " + err.Error())
@@ -2146,7 +2155,7 @@ func (a *App) editMCPServerSecret(id string) {
 					}
 				}
 				a.reconcileActiveNativeMCPAsync()
-				a.notify("Saved MCP secret for " + id + " (0600)")
+				a.notify("Saved bound MCP secret for " + id + " (0600)")
 			}
 			a.openAgentConfigModal(agentTabMCP, id)
 		},
@@ -2198,9 +2207,9 @@ func (a *App) testOrReconnectMCPServer(id string) {
 		return
 	}
 
-	secrets := a.cfg.AgentMCPSecrets[id]
+	secrets, _ := config.ResolveBoundMCPSecrets(target.DiscoveredEntry(), a.cfg.AgentMCPSecrets)
 	secretEnvs := agent.ProviderSecretEnvNames(a.cfg.NativeAgent)
-	cfgCopy := target.Config
+	cfgCopy := config.CloneMCPServerConfig(target.Config)
 	a.notify("Testing MCP server " + id + "…")
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
@@ -2257,14 +2266,19 @@ func (a *App) showMCPServerLogs(id string) {
 }
 
 func (a *App) removeMCPServer(id string) {
-	if _, ok := a.cfg.NativeAgent.MCPServers[id]; !ok {
+	mcfg, ok := a.cfg.NativeAgent.MCPServers[id]
+	if !ok {
 		a.notify("Workspace MCP servers must be removed from .sunbook/mcp.json or .mcp.json")
 		return
 	}
 	delete(a.cfg.NativeAgent.MCPServers, id)
 	a.persistNativeAgentConfig()
 	if a.cfg.AgentMCPSecrets != nil {
-		delete(a.cfg.AgentMCPSecrets, id)
+		config.DeleteBoundMCPSecret(a.cfg.AgentMCPSecrets, config.DiscoveredMCPServer{
+			ID:     id,
+			Source: "global",
+			Config: mcfg,
+		})
 		if a.cfg.FilePath != "" {
 			_ = config.SaveAgentMCPSecrets(a.cfg.FilePath, a.cfg.AgentMCPSecrets)
 		}

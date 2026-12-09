@@ -374,26 +374,20 @@ func RenameSession(baseDir, workspaceKey, sessionID, title string) error {
 	return err
 }
 
-// DeleteSession removes a persisted session file and its scoped checkpoint directory.
+// DeleteSession removes a persisted session file and its scoped checkpoint index.
 func DeleteSession(baseDir, workspaceKey, sessionID, checkpointDir string) error {
 	if !ValidSessionID(sessionID) {
 		return ErrInvalidSessionID
 	}
 	wsHash := hashShort(workspaceKey)
+	cpIndexPath := checkpointSessionIndexPath(checkpointDir, workspaceKey, sessionID)
+	if err := os.Remove(cpIndexPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove session checkpoint index: %w", err)
+	}
 	sessPath := filepath.Join(defaultSessionBaseDir(baseDir), wsHash, sessionID+".jsonl")
 	if err := os.Remove(sessPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	cpBase := checkpointDir
-	if cpBase == "" {
-		ucd, err := os.UserConfigDir()
-		if err != nil || ucd == "" {
-			ucd = os.TempDir()
-		}
-		cpBase = filepath.Join(ucd, "SunBook", "agent-checkpoints")
-	}
-	cpSessionDir := filepath.Join(cpBase, wsHash, sessionID)
-	_ = os.RemoveAll(cpSessionDir)
 	return nil
 }
 

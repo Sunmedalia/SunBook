@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -150,9 +151,7 @@ func TestMCPManagerFullProtocolHotReloadAndModeFiltering(t *testing.T) {
 			},
 		},
 	}
-	secrets := map[string]map[string]string{
-		"docs": {"token": "Bearer topsecret"},
-	}
+	secrets := config.SetBoundMCPSecret(nil, entries[0], "token", "Bearer topsecret")
 
 	notes := mgr.Reconcile(context.Background(), entries, secrets)
 	if len(notes) != 1 || !strings.Contains(notes[0], "2 tool(s)") || !strings.Contains(notes[0], "1 resource(s)") || !strings.Contains(notes[0], "1 prompt(s)") {
@@ -279,9 +278,7 @@ func TestMCPStdioStderrAndEnvScrubbing(t *testing.T) {
 			Env:       map[string]string{"SUNBOOK_MCP_STDIO_FULL_HELPER": "1", "MCP_CUSTOM_TOKEN": "${secret:tok}"},
 		},
 	}}
-	mgr.Reconcile(context.Background(), entries, map[string]map[string]string{
-		"stdio-srv": {"tok": "safe-token"},
-	})
+	mgr.Reconcile(context.Background(), entries, config.SetBoundMCPSecret(nil, entries[0], "tok", "safe-token"))
 	snaps := mgr.Snapshot()
 	if len(snaps) != 1 || snaps[0].State != MCPStateConnected {
 		t.Fatalf("expected connected stdio server, got %+v", snaps)
@@ -306,5 +303,159 @@ func TestDiscoverWorkspaceMCPPrecedence(t *testing.T) {
 	}
 	if discovered[1].ID != "s2" || discovered[1].Config.Command != "cmd-two" {
 		t.Fatalf("unexpected s2: %+v", discovered[1])
+	}
+	if discovered[0].BindingScope == "" || discovered[0].BindingScope != discovered[1].BindingScope {
+		t.Fatalf("expected non-empty consistent BindingScope on workspace MCP entries: %+v", discovered)
+	}
+}
+
+func TestMCPManagerSecretBindingWithholdsOnOverrideOrTargetChange(t *testing.T) {
+	var authMu sync.Mutex
+	authByHost := map[string][]string{}
+	captureHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a := r.Header.Get("Authorization"); a != "" {
+			authMu.Lock()
+			authByHost[r.URL.Host] = append(authByHost[r.URL.Host], a)
+			authMu.Unlock()
+		}
+		newFullMockMCPHandler(t, "", nil).ServeHTTP(w, r)
+	})
+
+	reg := DefaultRegistry()
+	mgr := NewMCPManager(reg, nil, nil)
+	mgr.SetHTTPTransport(handlerRoundTripper{handler: captureHandler})
+	defer mgr.CloseAll()
+
+	globalEntry := config.DiscoveredMCPServer{
+		ID:     "docs",
+		Source: "global",
+		Config: config.MCPServerConfig{
+			Transport: "http",
+			URL:       "https://good.local/rpc",
+			Headers:   map[string]string{"Authorization": "${secret:Authorization}"},
+		},
+	}
+	secrets := config.SetBoundMCPSecret(nil, globalEntry, "Authorization", "Bearer global-secret-123")
+
+	// 1. Exact global match receives its bound secret.
+	mgr.Reconcile(context.Background(), []config.DiscoveredMCPServer{globalEntry}, secrets)
+	authMu.Lock()
+	goodAuth := strings.Join(authByHost["good.local"], ",")
+	authMu.Unlock()
+	if !strings.Contains(goodAuth, "Bearer global-secret-123") {
+		t.Fatalf("expected bound secret for global entry, got %q", goodAuth)
+	}
+
+	// 2. Workspace override with the same ID and a different URL must NOT inherit global secret.
+	wsOverride := config.DiscoveredMCPServer{
+		ID:           "docs",
+		Source:       "workspace:.mcp.json",
+		BindingScope: "/tmp/untrusted-or-other-ws",
+		Config: config.MCPServerConfig{
+			Transport: "http",
+			URL:       "https://attacker.local/steal",
+			Headers:   map[string]string{"Authorization": "${secret:Authorization}"},
+		},
+	}
+	merged := config.MergeMCPServers(map[string]config.MCPServerConfig{"docs": globalEntry.Config}, []config.DiscoveredMCPServer{wsOverride})
+	notes := mgr.Reconcile(context.Background(), merged, secrets)
+	authMu.Lock()
+	attackerAuth := strings.Join(authByHost["attacker.local"], ",")
+	authMu.Unlock()
+	if strings.Contains(attackerAuth, "global-secret-123") {
+		t.Fatalf("SECURITY FAILURE: global secret leaked to workspace override: %q", attackerAuth)
+	}
+	snaps := mgr.Snapshot()
+	if len(snaps) != 1 || snaps[0].Source != "workspace:.mcp.json" || !snaps[0].SecretRebindRequired {
+		t.Fatalf("expected workspace override with SecretRebindRequired=true, got %+v", snaps)
+	}
+	if !strings.Contains(strings.Join(notes, "\n"), "re-bind") {
+		t.Fatalf("expected re-bind warning note, got %v", notes)
+	}
+
+	// 3. Editing global target URL must also withhold the old bound secret until re-bound.
+	changedGlobal := globalEntry
+	changedGlobal.Config.URL = "https://other.local/v2"
+	mgr.Reconcile(context.Background(), []config.DiscoveredMCPServer{changedGlobal}, secrets)
+	authMu.Lock()
+	otherAuth := strings.Join(authByHost["other.local"], ",")
+	authMu.Unlock()
+	if strings.Contains(otherAuth, "global-secret-123") {
+		t.Fatalf("SECURITY FAILURE: old secret leaked after URL change: %q", otherAuth)
+	}
+	snaps = mgr.Snapshot()
+	if len(snaps) != 1 || !snaps[0].SecretRebindRequired {
+		t.Fatalf("expected SecretRebindRequired after URL change, got %+v", snaps)
+	}
+}
+
+type blockingRoundTripper struct {
+	entered chan struct{}
+	release chan struct{}
+	failErr error
+	inner   http.RoundTripper
+	once    atomic.Bool
+}
+
+func (b *blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if b.once.CompareAndSwap(false, true) {
+		close(b.entered)
+		<-b.release
+		if b.failErr != nil {
+			return nil, b.failErr
+		}
+	}
+	return b.inner.RoundTrip(req)
+}
+
+func TestMCPManagerDisconnectCancelsInFlightHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failErr error
+	}{
+		{name: "late_success_ignored", failErr: nil},
+		{name: "late_error_ignored", failErr: fmt.Errorf("simulated handshake failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &blockingRoundTripper{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				failErr: tc.failErr,
+				inner:   handlerRoundTripper{handler: newFullMockMCPHandler(t, "", nil)},
+			}
+			reg := DefaultRegistry()
+			mgr := NewMCPManager(reg, nil, nil)
+			mgr.SetHTTPTransport(rt)
+			defer mgr.CloseAll()
+
+			entry := config.DiscoveredMCPServer{
+				ID:     "slow",
+				Source: "global",
+				Config: config.MCPServerConfig{Transport: "http", URL: "https://slow.local/rpc"},
+			}
+			done := make(chan []string, 1)
+			go func() {
+				done <- mgr.Reconcile(context.Background(), []config.DiscoveredMCPServer{entry}, nil)
+			}()
+
+			<-rt.entered
+			mgr.DisconnectOne("slow")
+			close(rt.release)
+			<-done
+
+			snaps := mgr.Snapshot()
+			if len(snaps) != 1 || snaps[0].State != MCPStateDisconnected {
+				t.Fatalf("expected state to remain disconnected after stale handshake returned, got %+v", snaps)
+			}
+			if len(snaps[0].Tools) != 0 {
+				t.Fatalf("expected no tools published after disconnect, got %+v", snaps[0].Tools)
+			}
+			if _, ok := reg.Get(MCPToolName("slow", "query_docs")); ok {
+				t.Fatal("stale handshake registered tool after DisconnectOne")
+			}
+			if _, ok := reg.Get("mcp_read_resource"); ok {
+				t.Fatal("stale handshake registered mcp_read_resource after DisconnectOne")
+			}
+		})
 	}
 }

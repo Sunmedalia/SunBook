@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/config"
+	"sunbook/internal/workspace"
 )
 
 func TestAgentUIThinkingStreamAutoCollapseAndToggle(t *testing.T) {
@@ -374,8 +377,20 @@ func TestAgentControlCenterTabsSkillsMCPAndTinyTerminalGuard(t *testing.T) {
 	}
 	a.modal.Submit("Bearer mcp-tok-99", 0)
 	bundle, err := config.LoadAllAgentSecrets(a.cfg.FilePath)
-	if err != nil || bundle.MCPSecrets["my-mcp"]["Authorization"] != "Bearer mcp-tok-99" {
-		t.Fatalf("expected MCP secret persisted to 0600 sidecar, got (%+v, %v)", bundle, err)
+	myMCPEntry := config.DiscoveredMCPServer{
+		ID:     "my-mcp",
+		Source: "global",
+		Config: a.cfg.NativeAgent.MCPServers["my-mcp"],
+	}
+	resolvedSec, rebindReq := config.ResolveBoundMCPSecrets(myMCPEntry, bundle.MCPSecrets)
+	if err != nil || rebindReq || resolvedSec["Authorization"] != "Bearer mcp-tok-99" {
+		t.Fatalf("expected bound MCP secret persisted to 0600 sidecar, got (%v, rebind=%v, err=%v)", resolvedSec, rebindReq, err)
+	}
+	// Editing URL breaks credential binding until re-bound.
+	changedEntry := myMCPEntry
+	changedEntry.Config.URL = "https://other.example.com/rpc"
+	if sec, needsRebind := config.ResolveBoundMCPSecrets(changedEntry, bundle.MCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("expected URL change to require credential re-binding, got (%v, rebind=%v)", sec, needsRebind)
 	}
 	a.removeMCPServer("my-mcp")
 	if _, ok := a.cfg.NativeAgent.MCPServers["my-mcp"]; ok {
@@ -390,4 +405,110 @@ func TestAgentControlCenterTabsSkillsMCPAndTinyTerminalGuard(t *testing.T) {
 	if a.modal.agentConfig().DetailRect != (rect{}) || len(a.modal.agentConfig().Tabs) != 0 || len(a.modal.agentConfig().Actions) != 0 {
 		t.Fatalf("expected Agent Control Center rects cleared on tiny terminal")
 	}
+}
+
+type countingPreviewBackend struct {
+	workspace.Backend
+	previewCalls atomic.Int32
+}
+
+func (b *countingPreviewBackend) ReadPreview(ctx context.Context, path string, maxBytes int64) (workspace.PreviewData, error) {
+	b.previewCalls.Add(1)
+	return b.Backend.ReadPreview(ctx, path, maxBytes)
+}
+
+func TestAgentMCPBadgeCachesEmptyAndPopulatedWorkspaceDiscovery(t *testing.T) {
+	a, _ := testApp(t)
+	spy := &countingPreviewBackend{Backend: a.workspace()}
+	a.ws = spy
+	a.openACPPanel()
+	a.ensureACP().agentID = config.NativeAgentID
+
+	// 1. Empty workspace: calling agentMCPCounts/draw must NOT read workspace MCP files synchronously on UI thread,
+	// and once the single background refresh completes, repeated redraws must reuse the cached empty result.
+	conn, tot := a.agentMCPCounts()
+	if conn != 0 || tot != 0 {
+		t.Fatalf("initial counts = (%d, %d), want (0, 0)", conn, tot)
+	}
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && !a.acp.mcpWorkspaceLoading
+	}) {
+		t.Fatal("background workspace MCP discovery did not settle")
+	}
+	afterFirst := spy.previewCalls.Load()
+	if afterFirst != 2 {
+		t.Fatalf("expected exactly 2 ReadPreview calls (.mcp.json + .sunbook/mcp.json), got %d", afterFirst)
+	}
+	for i := 0; i < 5; i++ {
+		a.agentMCPCounts()
+		a.draw()
+	}
+	if got := spy.previewCalls.Load(); got != afterFirst {
+		t.Fatalf("expected cached empty workspace MCP result with 0 extra reads during redraws, got %d -> %d", afterFirst, got)
+	}
+
+	// 2. Adding .sunbook/mcp.json + config reload triggers one background refresh and caches populated result.
+	if err := os.MkdirAll(filepath.Join(a.root, ".sunbook"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.root, ".sunbook", "mcp.json"), []byte(`{"mcpServers":{"proj":{"transport":"http","url":"https://proj.local/rpc"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.onNativeAgentConfigReloaded()
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && len(a.acp.mcpWorkspaceCache) == 1
+	}) {
+		t.Fatal("background workspace MCP reload did not populate cache")
+	}
+	afterReload := spy.previewCalls.Load()
+	conn, tot = a.agentMCPCounts()
+	if conn != 0 || tot != 1 {
+		t.Fatalf("counts after reload = (%d, %d), want (0, 1)", conn, tot)
+	}
+	for i := 0; i < 4; i++ {
+		a.agentMCPCounts()
+		a.draw()
+	}
+	if got := spy.previewCalls.Load(); got != afterReload {
+		t.Fatalf("expected cached populated workspace MCP result with 0 extra reads, got %d -> %d", afterReload, got)
+	}
+}
+
+func TestReconcileActiveNativeMCPAsyncClonesMutableMaps(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.cfg.NativeAgent = config.DefaultNativeAgentConfig()
+	a.cfg.AgentSecrets = map[string]string{"anthropic": "sk-test-race"}
+	a.nativeProviderFactory = func(_ string, _ config.LLMProviderConfig, _, _ string) (llm.Provider, error) {
+		return &uiMockProvider{}, nil
+	}
+	a.startNativeAgentSession("")
+	if a.acp == nil || a.acp.nativeSession == nil {
+		t.Fatal("expected native session started")
+	}
+	defer a.stopACPSessionSync(true)
+
+	// Concurrently fire background reconciles while mutating MCPServers and AgentMCPSecrets maps in place on UI thread.
+	for i := 0; i < 25; i++ {
+		id := "srv"
+		cfg := config.MCPServerConfig{
+			Transport: "http",
+			URL:       "https://disabled.local/rpc",
+			Headers:   map[string]string{"X-Iter": string(rune('a' + (i % 26)))},
+			Disabled:  true,
+		}
+		if a.cfg.NativeAgent.MCPServers == nil {
+			a.cfg.NativeAgent.MCPServers = map[string]config.MCPServerConfig{}
+		}
+		a.cfg.NativeAgent.MCPServers[id] = cfg
+		entry := config.DiscoveredMCPServer{ID: id, Source: "global", Config: cfg}
+		a.cfg.AgentMCPSecrets = config.SetBoundMCPSecret(a.cfg.AgentMCPSecrets, entry, "Authorization", "Bearer tok")
+		a.reconcileActiveNativeMCPAsync()
+		// Immediately mutate maps in place while background goroutine enumerates its snapshot.
+		cfg.Headers["X-Mut"] = "mutated"
+		a.cfg.NativeAgent.MCPServers["extra"] = config.MCPServerConfig{Transport: "http", URL: "https://extra.local/rpc", Disabled: true}
+		delete(a.cfg.NativeAgent.MCPServers, "extra")
+		config.DeleteBoundMCPSecret(a.cfg.AgentMCPSecrets, entry)
+	}
+	drainUpdates(a, 500*time.Millisecond, func() bool { return false })
 }

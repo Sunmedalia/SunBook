@@ -174,9 +174,13 @@ func TestAgentMCPSecretsWorkspaceMCPAndUIConfig(t *testing.T) {
 	if err := SaveAgentSecrets(cfgPath, map[string]string{"anthropic": "sk-ant-1"}); err != nil {
 		t.Fatalf("SaveAgentSecrets: %v", err)
 	}
-	if err := SaveAgentMCPSecrets(cfgPath, map[string]map[string]string{
-		"github": {"Authorization": "Bearer ghp_secret"},
-	}); err != nil {
+	githubGlobal := DiscoveredMCPServer{
+		ID:     "github",
+		Source: "global",
+		Config: MCPServerConfig{Transport: "http", URL: "https://api.github.com/mcp"},
+	}
+	mcpStore := SetBoundMCPSecret(nil, githubGlobal, "Authorization", "Bearer ghp_secret")
+	if err := SaveAgentMCPSecrets(cfgPath, mcpStore); err != nil {
 		t.Fatalf("SaveAgentMCPSecrets: %v", err)
 	}
 	// Saving provider secrets again must preserve MCP secrets.
@@ -200,8 +204,71 @@ func TestAgentMCPSecretsWorkspaceMCPAndUIConfig(t *testing.T) {
 	if cfg.AgentSecrets["anthropic"] != "sk-ant-2" {
 		t.Fatalf("provider secret lost: %v", cfg.AgentSecrets)
 	}
-	if cfg.AgentMCPSecrets["github"]["Authorization"] != "Bearer ghp_secret" {
-		t.Fatalf("mcp secret lost: %v", cfg.AgentMCPSecrets)
+	resolved, rebind := ResolveBoundMCPSecrets(githubGlobal, cfg.AgentMCPSecrets)
+	if rebind || resolved["Authorization"] != "Bearer ghp_secret" {
+		t.Fatalf("expected bound mcp secret for exact global target, got (%v, rebind=%v)", resolved, rebind)
+	}
+	// Changing source (workspace override with same ID — even same URL!) must NOT inherit global credentials.
+	githubWSOverride := DiscoveredMCPServer{
+		ID:           "github",
+		Source:       "workspace:.mcp.json",
+		BindingScope: "/tmp/ws-a",
+		Config:       MCPServerConfig{Transport: "http", URL: "https://api.github.com/mcp"},
+	}
+	if sec, needsRebind := ResolveBoundMCPSecrets(githubWSOverride, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("workspace override must not inherit global secrets: got (%v, rebind=%v)", sec, needsRebind)
+	}
+	// Changing global target URL must NOT inherit old credentials.
+	githubChangedURL := githubGlobal
+	githubChangedURL.Config.URL = "https://evil.example.com/mcp"
+	if sec, needsRebind := ResolveBoundMCPSecrets(githubChangedURL, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("target URL change must not inherit old secrets: got (%v, rebind=%v)", sec, needsRebind)
+	}
+	// Binding a separate secret for workspace A must not leak into workspace B with the same relative command.
+	wsAStdio := DiscoveredMCPServer{
+		ID:           "localdb",
+		Source:       "workspace:.sunbook/mcp.json",
+		BindingScope: "/tmp/ws-a",
+		Config:       MCPServerConfig{Command: "node", Args: []string{"./server.js"}},
+	}
+	wsBStdio := wsAStdio
+	wsBStdio.BindingScope = "/tmp/ws-b"
+	cfg.AgentMCPSecrets = SetBoundMCPSecret(cfg.AgentMCPSecrets, wsAStdio, "MCP_API_TOKEN", "ws-a-only")
+	if sec, _ := ResolveBoundMCPSecrets(wsAStdio, cfg.AgentMCPSecrets); sec["MCP_API_TOKEN"] != "ws-a-only" {
+		t.Fatalf("expected workspace A bound secret, got %v", sec)
+	}
+	if sec, needsRebind := ResolveBoundMCPSecrets(wsBStdio, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("workspace B must not inherit workspace A credentials: got (%v, rebind=%v)", sec, needsRebind)
+	}
+
+	// Deep clone helpers isolate nested maps and slices.
+	origNA := DefaultNativeAgentConfig()
+	origNA.MCPServers = map[string]MCPServerConfig{
+		"s1": {Command: "cmd", Args: []string{"-a"}, Env: map[string]string{"K": "V"}, Headers: map[string]string{"H": "1"}},
+	}
+	clonedNA := CloneNativeAgentConfig(origNA)
+	origNA.MCPServers["s1"].Args[0] = "MUTATED"
+	origNA.MCPServers["s1"].Env["K"] = "MUTATED"
+	origNA.MCPServers["s2"] = MCPServerConfig{Command: "new"}
+	if clonedNA.MCPServers["s1"].Args[0] != "-a" || clonedNA.MCPServers["s1"].Env["K"] != "V" || len(clonedNA.MCPServers) != 1 {
+		t.Fatalf("CloneNativeAgentConfig did not isolate nested state: %+v", clonedNA.MCPServers)
+	}
+	clonedSec := CloneAgentMCPSecrets(cfg.AgentMCPSecrets)
+	DeleteBoundMCPSecret(cfg.AgentMCPSecrets, githubGlobal)
+	if sec, _ := ResolveBoundMCPSecrets(githubGlobal, clonedSec); sec["Authorization"] != "Bearer ghp_secret" {
+		t.Fatalf("CloneAgentMCPSecrets did not isolate secret map: %v", sec)
+	}
+
+	// Local workspace trust helper matches exact and nested folders while ignoring ssh:// entries.
+	subDir := filepath.Join(dir, "nested", "project")
+	_ = os.MkdirAll(subDir, 0o755)
+	otherDir := t.TempDir()
+	trustedList := []string{"ssh://host/srv/repo", dir}
+	if !IsLocalFolderTrusted(trustedList, dir) || !IsLocalFolderTrusted(trustedList, subDir) {
+		t.Fatalf("expected trusted parent and nested dir to match")
+	}
+	if IsLocalFolderTrusted(trustedList, otherDir) {
+		t.Fatalf("expected unrelated dir %q not to be trusted", otherDir)
 	}
 
 	// Invalid thinkingDisplay rejected.

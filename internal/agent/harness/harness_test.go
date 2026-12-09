@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -995,5 +997,309 @@ Always verify migrations and smoke tests before deploying.
 	exists, err := SessionExists(sessDir, ws, sid)
 	if err != nil || exists {
 		t.Fatalf("expected session deleted, exists=%v err=%v", exists, err)
+	}
+}
+
+func TestDeleteSessionRemovesCheckpointIndexAndPropagatesError(t *testing.T) {
+	ws := t.TempDir()
+	targetFile := filepath.Join(ws, "hello.txt")
+	_ = os.WriteFile(targetFile, []byte("before\n"), 0o644)
+	host := agent.NewLocalHostEnv(ws, false, true)
+
+	// 1. Explicit checkpointDir: real CheckpointStore creates <cpDir>/<wsHash>/sessions/<sid>.json.
+	t.Run("explicit_checkpoint_dir", func(t *testing.T) {
+		sessDir := t.TempDir()
+		cpDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-explicit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cp, err := NewCheckpointStore(cpDir, ws, st.SessionID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginTurn("t1", "edit", "")
+		if err := cp.RecordBeforeWrite(context.Background(), host, targetFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cp.CommitTurn(); err != nil {
+			t.Fatal(err)
+		}
+		cpIndex := checkpointSessionIndexPath(cpDir, ws, st.SessionID())
+		if _, err := os.Stat(cpIndex); err != nil {
+			t.Fatalf("expected checkpoint index on disk at %s: %v", cpIndex, err)
+		}
+
+		if err := DeleteSession(sessDir, ws, st.SessionID(), cpDir); err != nil {
+			t.Fatalf("DeleteSession: %v", err)
+		}
+		if _, err := os.Stat(cpIndex); !os.IsNotExist(err) {
+			t.Fatalf("expected checkpoint index %s removed, stat err=%v", cpIndex, err)
+		}
+		if exists, _ := SessionExists(sessDir, ws, st.SessionID()); exists {
+			t.Fatal("expected session jsonl removed")
+		}
+	})
+
+	// 2. Empty checkpointDir uses os.UserCacheDir() — verify default path matches NewCheckpointStore.
+	t.Run("default_cache_dir", func(t *testing.T) {
+		cacheRoot := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", cacheRoot)
+		t.Setenv("HOME", cacheRoot)
+		t.Setenv("LocalAppData", cacheRoot)
+
+		sessDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cp, err := NewCheckpointStore("", ws, st.SessionID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginTurn("t1", "edit", "")
+		if err := cp.RecordBeforeWrite(context.Background(), host, targetFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cp.CommitTurn(); err != nil {
+			t.Fatal(err)
+		}
+		cpIndex := checkpointSessionIndexPath("", ws, st.SessionID())
+		if _, err := os.Stat(cpIndex); err != nil {
+			t.Fatalf("expected default checkpoint index at %s: %v", cpIndex, err)
+		}
+		if err := DeleteSession(sessDir, ws, st.SessionID(), ""); err != nil {
+			t.Fatalf("DeleteSession default cache: %v", err)
+		}
+		if _, err := os.Stat(cpIndex); !os.IsNotExist(err) {
+			t.Fatalf("expected default checkpoint index %s removed, stat err=%v", cpIndex, err)
+		}
+	})
+
+	// 3. Removal error on checkpoint index must be returned (not swallowed) so UI can alert user.
+	t.Run("delete_error_propagated", func(t *testing.T) {
+		sessDir := t.TempDir()
+		cpDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-fail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cpIndex := checkpointSessionIndexPath(cpDir, ws, st.SessionID())
+		// Make cpIndex a non-empty directory so os.Remove deterministically fails across OSes/root.
+		if err := os.MkdirAll(filepath.Join(cpIndex, "blocker"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := DeleteSession(sessDir, ws, st.SessionID(), cpDir); err == nil {
+			t.Fatal("expected DeleteSession to return error when checkpoint index cannot be removed")
+		}
+		// Session file stays intact when checkpoint removal fails first, avoiding silent partial state.
+		if exists, _ := SessionExists(sessDir, ws, st.SessionID()); !exists {
+			t.Fatal("expected session file to remain when checkpoint deletion failed")
+		}
+	})
+}
+
+type harnessRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn harnessRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestHarnessMCPPromptPreservesMixedCaseServerAndPrompt(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		gotPromptNames []string
+		gotArgs        []map[string]string
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Name      string            `json:"name"`
+				Arguments map[string]string `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(res any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "initialize":
+			reply(map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "MixedCaseMCP", "version": "1.0"},
+				"capabilities":    map[string]any{"prompts": map[string]any{}},
+			})
+		case "prompts/list":
+			reply(map[string]any{
+				"prompts": []map[string]any{{"name": "SummarizePR", "description": "Summarize pull request"}},
+			})
+		case "prompts/get":
+			mu.Lock()
+			gotPromptNames = append(gotPromptNames, req.Params.Name)
+			gotArgs = append(gotArgs, req.Params.Arguments)
+			mu.Unlock()
+			if req.Params.Name != "SummarizePR" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32602, "message": "unknown prompt " + req.Params.Name},
+				})
+				return
+			}
+			reply(map[string]any{
+				"messages": []map[string]any{
+					{"role": "user", "content": map[string]any{"type": "text", "text": "Review PR #" + req.Params.Arguments["pr"]}},
+				},
+			})
+		default:
+			reply(map[string]any{})
+		}
+	})
+
+	ws := t.TempDir()
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.MCPServers = map[string]config.MCPServerConfig{
+		"GitHubMCP": {Transport: "http", URL: "https://mixedcase.local/rpc"},
+	}
+	prov := &eventProvider{steps: []func(func(llm.StreamEvent)) (string, error){
+		textStep("summary 1"),
+		textStep("summary 2"),
+	}}
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    t.TempDir(),
+		CheckpointDir: t.TempDir(),
+		ConfigDir:     t.TempDir(),
+		HomeDir:       t.TempDir(),
+		Config:        cfg,
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sess.SetMCPHTTPTransport(harnessRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	}))
+	sess.ConnectMCPServers(context.Background())
+
+	// Invoke with exact mixed-case server & prompt name, and with uppercase /MCP: prefix.
+	for _, cmd := range []string{"/mcp:GitHubMCP:SummarizePR pr=54", "/MCP:GitHubMCP:SummarizePR pr=55"} {
+		if _, err := sess.Prompt(context.Background(), cmd, nil, nil); err != nil {
+			t.Fatalf("Prompt(%q): %v", cmd, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotPromptNames) != 2 || gotPromptNames[0] != "SummarizePR" || gotPromptNames[1] != "SummarizePR" {
+		t.Fatalf("expected exact mixed-case prompt name SummarizePR twice, got %v", gotPromptNames)
+	}
+	if gotArgs[0]["pr"] != "54" || gotArgs[1]["pr"] != "55" {
+		t.Fatalf("unexpected prompt args: %+v", gotArgs)
+	}
+	lastUser := prov.requests[len(prov.requests)-1].Messages
+	if !strings.Contains(lastUser[len(lastUser)-1].Parts[0].Text, "Review PR #55") {
+		t.Fatalf("expected expanded MCP prompt in LLM request, got %+v", lastUser)
+	}
+}
+
+func TestHarnessSkillDisableModelInvocationEnforced(t *testing.T) {
+	ws := t.TempDir()
+	skillDir := filepath.Join(ws, ".sunbook", "skills", "release-prod")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(`---
+name: release-prod
+description: Production release runbook
+disable-model-invocation: true
+---
+SENSITIVE-RELEASE-INSTRUCTIONS: Only run after explicit human sign-off.
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &eventProvider{steps: []func(func(llm.StreamEvent)) (string, error){
+		// Turn 1: model tries to autonomously invoke load_skill on a disable-model-invocation skill.
+		func(on func(llm.StreamEvent)) (string, error) {
+			on(llm.StreamEvent{Kind: llm.EventToolCallStart, ToolCallID: "sk-deny", ToolName: "load_skill"})
+			on(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: "sk-deny", ToolName: "load_skill", Args: json.RawMessage(`{"name":"release-prod"}`)})
+			return "tool_use", nil
+		},
+		textStep("Cannot load autonomously."),
+		// Turn 2: user explicitly runs /skill release-prod.
+		textStep("Explicit /skill loaded."),
+		// Turn 3: user explicitly runs /release-prod.
+		textStep("Explicit /release-prod loaded."),
+	}}
+
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    t.TempDir(),
+		CheckpointDir: t.TempDir(),
+		ConfigDir:     t.TempDir(),
+		HomeDir:       t.TempDir(),
+		Config:        config.DefaultNativeAgentConfig(),
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// 1. Model tool call must be blocked.
+	if _, err := sess.Prompt(context.Background(), "ship prod", nil, nil); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+	sawBlockedErr := false
+	for _, m := range prov.requests[1].Messages {
+		for _, p := range m.Parts {
+			if p.Type == "tool_result" && p.ToolCallID == "sk-deny" {
+				if !p.IsError || !strings.Contains(p.Text, "disables model invocation") || strings.Contains(p.Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+					t.Fatalf("expected model load_skill blocked without leaking body, got %+v", p)
+				}
+				sawBlockedErr = true
+			}
+		}
+	}
+	if !sawBlockedErr {
+		t.Fatal("missing tool_result for blocked load_skill call")
+	}
+
+	// 2. Explicit user /skill release-prod must succeed and inject skill instructions.
+	if _, err := sess.Prompt(context.Background(), "/skill release-prod check tag", nil, nil); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	req2 := prov.requests[2].Messages
+	if !strings.Contains(req2[len(req2)-1].Parts[0].Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+		t.Fatalf("expected explicit /skill to inject body, got %+v", req2[len(req2)-1].Parts)
+	}
+
+	// 3. Explicit user /release-prod must also succeed.
+	if _, err := sess.Prompt(context.Background(), "/release-prod verify", nil, nil); err != nil {
+		t.Fatalf("Prompt 3: %v", err)
+	}
+	req3 := prov.requests[3].Messages
+	if !strings.Contains(req3[len(req3)-1].Parts[0].Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+		t.Fatalf("expected explicit /release-prod to inject body, got %+v", req3[len(req3)-1].Parts)
 	}
 }

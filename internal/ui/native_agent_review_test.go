@@ -145,9 +145,20 @@ func TestNativeSessionRebuiltWhenStale(t *testing.T) {
 	}
 
 	// A different workspace root must never reuse the session/host.
+	// Use an independent host snapshot instead of mutating the live host shared with background MCP startup.
 	a.cfg.AgentSecrets = map[string]string{"anthropic": "sk-test-ui-key"}
 	a.onNativeAgentConfigReloaded()
-	a.acp.nativeHost.root = filepath.Join(a.root, "elsewhere")
+	prevHost := a.acp.nativeHost
+	a.acp.nativeHost = &uiAgentHost{
+		app:       prevHost.app,
+		seq:       prevHost.seq,
+		root:      filepath.Join(a.root, "elsewhere"),
+		agentName: prevHost.agentName,
+		bridge:    prevHost.bridge,
+		ws:        prevHost.ws,
+		isRemote:  prevHost.isRemote,
+		targetOS:  prevHost.targetOS,
+	}
 	if r := a.nativeSessionStaleReason(); r != "workspace changed" {
 		t.Fatalf("stale reason = %q", r)
 	}

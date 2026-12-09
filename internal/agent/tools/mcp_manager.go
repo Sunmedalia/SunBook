@@ -29,19 +29,31 @@ const (
 
 // MCPServerStatus captures the live connection state and capabilities of one MCP server.
 type MCPServerStatus struct {
-	ID            string
-	Source        string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
-	Config        config.MCPServerConfig
-	State         string
-	ServerName    string
-	ServerVersion string
-	Capabilities  MCPServerCapabilities
-	Tools         []MCPToolDescriptor
-	Resources     []MCPResourceDescriptor
-	Prompts       []MCPPromptDescriptor
-	LastError     string
-	StderrTail    string
-	ConnectedAt   time.Time
+	ID                   string
+	Source               string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
+	BindingScope         string // canonical workspace identity for workspace-declared servers
+	Config               config.MCPServerConfig
+	State                string
+	ServerName           string
+	ServerVersion        string
+	Capabilities         MCPServerCapabilities
+	Tools                []MCPToolDescriptor
+	Resources            []MCPResourceDescriptor
+	Prompts              []MCPPromptDescriptor
+	LastError            string
+	StderrTail           string
+	SecretRebindRequired bool
+	ConnectedAt          time.Time
+}
+
+// DiscoveredEntry returns the canonical DiscoveredMCPServer corresponding to s for credential binding.
+func (s MCPServerStatus) DiscoveredEntry() config.DiscoveredMCPServer {
+	return config.DiscoveredMCPServer{
+		ID:           s.ID,
+		Source:       s.Source,
+		BindingScope: s.BindingScope,
+		Config:       s.Config,
+	}
 }
 
 // MCPTestResult reports the outcome of a standalone MCP server smoke test.
@@ -58,22 +70,64 @@ type MCPTestResult struct {
 }
 
 type managedMCPServer struct {
-	entry       config.DiscoveredMCPServer
-	secrets     map[string]string
-	fingerprint string
-	client      *MCPClient
-	status      MCPServerStatus
+	entry                config.DiscoveredMCPServer
+	secrets              map[string]string
+	secretRebindRequired bool
+	fingerprint          string
+	attemptGen           uint64
+	cancel               context.CancelFunc
+	client               *MCPClient
+	status               MCPServerStatus
 }
 
 // MCPManager manages the lifecycle, dynamic tool registration, resources, and prompts
 // of all configured global and trusted-workspace MCP servers for one session.
 type MCPManager struct {
 	mu             sync.Mutex
+	genSeq         uint64
 	registry       *Registry
 	secretEnvNames []string
 	httpTransport  http.RoundTripper
 	onChange       func([]MCPServerStatus)
 	servers        map[string]*managedMCPServer
+}
+
+// SetHTTPTransport overrides the HTTP RoundTripper used for Streamable HTTP MCP servers (primarily for tests).
+func (m *MCPManager) SetHTTPTransport(rt http.RoundTripper) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.httpTransport = rt
+	m.mu.Unlock()
+}
+
+func (m *MCPManager) nextGenLocked() uint64 {
+	m.genSeq++
+	return m.genSeq
+}
+
+func canonicalWorkspaceMCPScope(backend workspace.Backend, root string, isRemote bool) string {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ""
+	}
+	if backend != nil {
+		if k := strings.TrimSpace(backend.TrustKey(root)); k != "" {
+			return k
+		}
+	}
+	if isRemote {
+		return "remote:" + strings.TrimRight(root, "/")
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	root = filepath.Clean(root)
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = filepath.Clean(real)
+	}
+	return root
 }
 
 // NewMCPManager creates an MCPManager bound to reg.
@@ -116,6 +170,7 @@ func DiscoverWorkspaceMCP(ctx context.Context, backend workspace.Backend, root s
 		return data, true
 	}
 
+	scope := canonicalWorkspaceMCPScope(backend, root, isRemote)
 	var batches [][]config.DiscoveredMCPServer
 	for _, rel := range []string{".mcp.json", ".sunbook/mcp.json"} {
 		data, ok := readRel(rel)
@@ -126,13 +181,17 @@ func DiscoverWorkspaceMCP(ctx context.Context, backend workspace.Backend, root s
 		parsed, err := config.ParseMCPConfigFile(data, source)
 		if err != nil {
 			batches = append(batches, []config.DiscoveredMCPServer{{
-				ID:     rel,
-				Source: source,
-				Error:  err.Error(),
+				ID:           rel,
+				Source:       source,
+				BindingScope: scope,
+				Error:        err.Error(),
 			}})
 			continue
 		}
 		if len(parsed) > 0 {
+			for i := range parsed {
+				parsed[i].BindingScope = scope
+			}
 			batches = append(batches, parsed)
 		}
 	}
@@ -142,10 +201,17 @@ func DiscoverWorkspaceMCP(ctx context.Context, backend workspace.Backend, root s
 	return config.MergeMCPServers(nil, batches...)
 }
 
+type mcpConnectTask struct {
+	id  string
+	gen uint64
+}
+
 // Reconcile synchronizes live MCP connections with targetEntries.
 // Unchanged healthy connections are kept alive; removed/disabled/changed servers
 // are cleanly disconnected and their tools unregistered before reconnecting.
-func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.DiscoveredMCPServer, mcpSecrets map[string]map[string]string) []string {
+// Credentials are resolved strictly by (server ID, config source, workspace scope,
+// connection target) binding so overrides or target changes never inherit prior secrets.
+func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.DiscoveredMCPServer, mcpSecrets map[string]config.BoundMCPSecret) []string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -156,7 +222,8 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 
 	var (
 		toClose   []*MCPClient
-		toConnect []string
+		toCancel  []context.CancelFunc
+		toConnect []mcpConnectTask
 		notes     []string
 	)
 
@@ -164,8 +231,14 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 	// 1. Remove servers no longer in targetEntries.
 	for id, srv := range m.servers {
 		if _, ok := targetByID[id]; !ok {
+			if srv.cancel != nil {
+				toCancel = append(toCancel, srv.cancel)
+				srv.cancel = nil
+			}
+			srv.attemptGen = m.nextGenLocked()
 			if srv.client != nil {
 				toClose = append(toClose, srv.client)
+				srv.client = nil
 			}
 			m.unregisterServerToolsLocked(id)
 			delete(m.servers, id)
@@ -173,26 +246,42 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 	}
 
 	// 2. Reconcile existing & new entries.
-	for _, entry := range targetEntries {
-		secrets := cloneStringMap(mcpSecrets[entry.ID])
+	for _, rawEntry := range targetEntries {
+		entry := rawEntry
+		entry.Source = entry.EffectiveSource()
+		entry.BindingScope = entry.EffectiveBindingScope()
+		entry.Config = config.CloneMCPServerConfig(rawEntry.Config)
+
+		secrets, rebindRequired := config.ResolveBoundMCPSecrets(entry, mcpSecrets)
 		fp := mcpEntryFingerprint(entry, secrets)
 		existing := m.servers[entry.ID]
 
 		if entry.Error != "" {
-			if existing != nil && existing.client != nil {
-				toClose = append(toClose, existing.client)
-				m.unregisterServerToolsLocked(entry.ID)
+			if existing != nil {
+				if existing.cancel != nil {
+					toCancel = append(toCancel, existing.cancel)
+					existing.cancel = nil
+				}
+				if existing.client != nil {
+					toClose = append(toClose, existing.client)
+					m.unregisterServerToolsLocked(entry.ID)
+				}
 			}
+			gen := m.nextGenLocked()
 			m.servers[entry.ID] = &managedMCPServer{
-				entry:       entry,
-				secrets:     secrets,
-				fingerprint: fp,
+				entry:                entry,
+				secrets:              secrets,
+				secretRebindRequired: rebindRequired,
+				fingerprint:          fp,
+				attemptGen:           gen,
 				status: MCPServerStatus{
-					ID:        entry.ID,
-					Source:    entry.Source,
-					Config:    entry.Config,
-					State:     MCPStateError,
-					LastError: entry.Error,
+					ID:                   entry.ID,
+					Source:               entry.Source,
+					BindingScope:         entry.BindingScope,
+					Config:               config.CloneMCPServerConfig(entry.Config),
+					State:                MCPStateError,
+					LastError:            entry.Error,
+					SecretRebindRequired: rebindRequired,
 				},
 			}
 			notes = append(notes, fmt.Sprintf("MCP %s config error: %s", entry.ID, entry.Error))
@@ -200,59 +289,91 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 		}
 
 		if entry.Config.Disabled {
-			if existing != nil && existing.client != nil {
-				toClose = append(toClose, existing.client)
-				m.unregisterServerToolsLocked(entry.ID)
+			if existing != nil {
+				if existing.cancel != nil {
+					toCancel = append(toCancel, existing.cancel)
+					existing.cancel = nil
+				}
+				if existing.client != nil {
+					toClose = append(toClose, existing.client)
+					m.unregisterServerToolsLocked(entry.ID)
+				}
 			}
+			gen := m.nextGenLocked()
 			m.servers[entry.ID] = &managedMCPServer{
-				entry:       entry,
-				secrets:     secrets,
-				fingerprint: fp,
+				entry:                entry,
+				secrets:              secrets,
+				secretRebindRequired: rebindRequired,
+				fingerprint:          fp,
+				attemptGen:           gen,
 				status: MCPServerStatus{
-					ID:     entry.ID,
-					Source: entry.Source,
-					Config: entry.Config,
-					State:  MCPStateDisabled,
+					ID:                   entry.ID,
+					Source:               entry.Source,
+					BindingScope:         entry.BindingScope,
+					Config:               config.CloneMCPServerConfig(entry.Config),
+					State:                MCPStateDisabled,
+					SecretRebindRequired: rebindRequired,
 				},
 			}
 			continue
 		}
 
+		if rebindRequired {
+			notes = append(notes, fmt.Sprintf("MCP %s: saved credentials belong to a different source or target and were withheld; re-bind in Agent Config → MCP", entry.ID))
+		}
+
 		// Keep healthy unchanged connections intact.
 		if existing != nil && existing.fingerprint == fp && existing.client != nil && existing.status.State == MCPStateConnected {
 			existing.entry = entry
+			existing.secretRebindRequired = rebindRequired
 			existing.status.Source = entry.Source
+			existing.status.BindingScope = entry.BindingScope
+			existing.status.SecretRebindRequired = rebindRequired
 			continue
 		}
 
-		if existing != nil && existing.client != nil {
-			toClose = append(toClose, existing.client)
-			m.unregisterServerToolsLocked(entry.ID)
+		if existing != nil {
+			if existing.cancel != nil {
+				toCancel = append(toCancel, existing.cancel)
+				existing.cancel = nil
+			}
+			if existing.client != nil {
+				toClose = append(toClose, existing.client)
+				m.unregisterServerToolsLocked(entry.ID)
+			}
 		}
+		gen := m.nextGenLocked()
 		m.servers[entry.ID] = &managedMCPServer{
-			entry:       entry,
-			secrets:     secrets,
-			fingerprint: fp,
+			entry:                entry,
+			secrets:              secrets,
+			secretRebindRequired: rebindRequired,
+			fingerprint:          fp,
+			attemptGen:           gen,
 			status: MCPServerStatus{
-				ID:     entry.ID,
-				Source: entry.Source,
-				Config: entry.Config,
-				State:  MCPStateConnecting,
+				ID:                   entry.ID,
+				Source:               entry.Source,
+				BindingScope:         entry.BindingScope,
+				Config:               config.CloneMCPServerConfig(entry.Config),
+				State:                MCPStateConnecting,
+				SecretRebindRequired: rebindRequired,
 			},
 		}
-		toConnect = append(toConnect, entry.ID)
+		toConnect = append(toConnect, mcpConnectTask{id: entry.ID, gen: gen})
 	}
 	m.syncResourceToolLocked()
 	m.mu.Unlock()
 
+	for _, cancel := range toCancel {
+		cancel()
+	}
 	for _, cl := range toClose {
 		_ = cl.Close()
 	}
 	m.notifyChanged()
 
-	for _, id := range toConnect {
-		if note, err := m.connectServer(ctx, id); err != nil {
-			notes = append(notes, fmt.Sprintf("MCP %s unavailable: %v", id, err))
+	for _, task := range toConnect {
+		if note, err := m.connectServer(ctx, task.id, task.gen); err != nil {
+			notes = append(notes, fmt.Sprintf("MCP %s unavailable: %v", task.id, err))
 		} else if note != "" {
 			notes = append(notes, note)
 		}
@@ -262,6 +383,9 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 
 // ReconnectOne disconnects (if connected) and reconnects server id.
 func (m *MCPManager) ReconnectOne(ctx context.Context, id string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.DisconnectOne(id)
 	m.mu.Lock()
 	srv, ok := m.servers[id]
@@ -273,19 +397,32 @@ func (m *MCPManager) ReconnectOne(ctx context.Context, id string) (string, error
 		m.mu.Unlock()
 		return "", fmt.Errorf("MCP server %q is disabled", id)
 	}
+	if srv.cancel != nil {
+		prevCancel := srv.cancel
+		srv.cancel = nil
+		prevCancel()
+	}
+	gen := m.nextGenLocked()
+	srv.attemptGen = gen
 	srv.status.State = MCPStateConnecting
 	srv.status.LastError = ""
 	m.mu.Unlock()
 	m.notifyChanged()
-	return m.connectServer(ctx, id)
+	return m.connectServer(ctx, id, gen)
 }
 
-// DisconnectOne closes server id and unregisters its tools.
+// DisconnectOne closes server id, cancels any in-flight handshake, and unregisters its tools.
 func (m *MCPManager) DisconnectOne(id string) {
 	m.mu.Lock()
 	srv := m.servers[id]
-	var cl *MCPClient
+	var (
+		cl     *MCPClient
+		cancel context.CancelFunc
+	)
 	if srv != nil {
+		cancel = srv.cancel
+		srv.cancel = nil
+		srv.attemptGen = m.nextGenLocked()
 		cl = srv.client
 		srv.client = nil
 		m.unregisterServerToolsLocked(id)
@@ -294,6 +431,7 @@ func (m *MCPManager) DisconnectOne(id string) {
 		} else {
 			srv.status.State = MCPStateDisconnected
 		}
+		srv.status.LastError = ""
 		srv.status.Tools = nil
 		srv.status.Resources = nil
 		srv.status.Prompts = nil
@@ -303,36 +441,55 @@ func (m *MCPManager) DisconnectOne(id string) {
 		m.syncResourceToolLocked()
 	}
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if cl != nil {
 		_ = cl.Close()
 	}
 	m.notifyChanged()
 }
 
-func (m *MCPManager) connectServer(ctx context.Context, id string) (string, error) {
+func (m *MCPManager) connectServer(ctx context.Context, id string, expectedGen uint64) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	srv, ok := m.servers[id]
-	if !ok {
+	if !ok || srv.attemptGen != expectedGen {
 		m.mu.Unlock()
-		return "", fmt.Errorf("unknown MCP server %q", id)
+		return "", nil
 	}
+	attemptCtx, cancel := context.WithCancel(ctx)
+	if srv.cancel != nil {
+		prev := srv.cancel
+		prev()
+	}
+	srv.cancel = cancel
 	entry := srv.entry
+	entry.Config = config.CloneMCPServerConfig(srv.entry.Config)
 	secrets := cloneStringMap(srv.secrets)
-	fp := srv.fingerprint
+	rebindRequired := srv.secretRebindRequired
 	secretEnvs := append([]string(nil), m.secretEnvNames...)
+	rt := m.httpTransport
 	m.mu.Unlock()
+	defer cancel()
 
-	client, err := ConnectMCPWithOptions(ctx, id, entry.Config, ConnectMCPOptions{
+	client, err := ConnectMCPWithOptions(attemptCtx, id, entry.Config, ConnectMCPOptions{
 		Secrets:        secrets,
 		SecretEnvNames: secretEnvs,
-		HTTPTransport:  m.httpTransport,
+		HTTPTransport:  rt,
 	})
 	if err != nil {
 		m.mu.Lock()
-		if cur := m.servers[id]; cur != nil && cur.fingerprint == fp {
-			cur.status.State = MCPStateError
-			cur.status.LastError = err.Error()
+		cur := m.servers[id]
+		if cur == nil || cur.attemptGen != expectedGen {
+			m.mu.Unlock()
+			return "", nil
 		}
+		cur.cancel = nil
+		cur.status.State = MCPStateError
+		cur.status.LastError = err.Error()
 		m.mu.Unlock()
 		m.notifyChanged()
 		return "", err
@@ -346,57 +503,64 @@ func (m *MCPManager) connectServer(ctx context.Context, id string) (string, erro
 		resDescs  []MCPResourceDescriptor
 		prmDescs  []MCPPromptDescriptor
 	)
-	if list, lerr := client.ListTools(ctx); lerr == nil {
+	if list, lerr := client.ListTools(attemptCtx); lerr == nil {
 		toolDescs = list
 	} else if caps.Tools || (!caps.Resources && !caps.Prompts) {
 		stderr := client.RecentStderr()
 		_ = client.Close()
 		m.mu.Lock()
-		if cur := m.servers[id]; cur != nil && cur.fingerprint == fp {
-			cur.status.State = MCPStateError
-			cur.status.LastError = fmt.Sprintf("tools/list failed: %v", lerr)
-			cur.status.StderrTail = stderr
+		cur := m.servers[id]
+		if cur == nil || cur.attemptGen != expectedGen {
+			m.mu.Unlock()
+			return "", nil
 		}
+		cur.cancel = nil
+		cur.status.State = MCPStateError
+		cur.status.LastError = fmt.Sprintf("tools/list failed: %v", lerr)
+		cur.status.StderrTail = stderr
 		m.mu.Unlock()
 		m.notifyChanged()
 		return "", fmt.Errorf("tools/list failed: %w", lerr)
 	}
 	if caps.Resources {
-		if list, rerr := client.ListResources(ctx); rerr == nil {
+		if list, rerr := client.ListResources(attemptCtx); rerr == nil {
 			resDescs = list
 		}
 	}
 	if caps.Prompts {
-		if list, perr := client.ListPrompts(ctx); perr == nil {
+		if list, perr := client.ListPrompts(attemptCtx); perr == nil {
 			prmDescs = list
 		}
 	}
 
 	m.mu.Lock()
 	cur := m.servers[id]
-	if cur == nil || cur.fingerprint != fp {
+	if cur == nil || cur.attemptGen != expectedGen {
 		m.mu.Unlock()
 		_ = client.Close()
 		return "", nil
 	}
+	cur.cancel = nil
 	if cur.client != nil {
 		old := cur.client
 		go old.Close()
 	}
 	cur.client = client
 	cur.status = MCPServerStatus{
-		ID:            id,
-		Source:        entry.Source,
-		Config:        entry.Config,
-		State:         MCPStateConnected,
-		ServerName:    info.Name,
-		ServerVersion: info.Version,
-		Capabilities:  caps,
-		Tools:         toolDescs,
-		Resources:     resDescs,
-		Prompts:       prmDescs,
-		StderrTail:    client.RecentStderr(),
-		ConnectedAt:   time.Now(),
+		ID:                   id,
+		Source:               entry.Source,
+		BindingScope:         entry.BindingScope,
+		Config:               config.CloneMCPServerConfig(entry.Config),
+		State:                MCPStateConnected,
+		ServerName:           info.Name,
+		ServerVersion:        info.Version,
+		Capabilities:         caps,
+		Tools:                toolDescs,
+		Resources:            resDescs,
+		Prompts:              prmDescs,
+		StderrTail:           client.RecentStderr(),
+		SecretRebindRequired: rebindRequired,
+		ConnectedAt:          time.Now(),
 	}
 	m.unregisterServerToolsLocked(id)
 	if m.registry != nil {
@@ -459,6 +623,7 @@ func (m *MCPManager) Snapshot() []MCPServerStatus {
 	out := make([]MCPServerStatus, 0, len(m.servers))
 	for _, srv := range m.servers {
 		st := srv.status
+		st.Config = config.CloneMCPServerConfig(st.Config)
 		if srv.client != nil {
 			if tail := srv.client.RecentStderr(); tail != "" {
 				st.StderrTail = tail
@@ -529,14 +694,22 @@ func (m *MCPManager) GetPrompt(ctx context.Context, serverID, name string, args 
 	return cl.GetPrompt(ctx, name, args)
 }
 
-// CloseAll closes all managed MCP clients and unregisters their tools.
+// CloseAll closes all managed MCP clients, cancels in-flight handshakes, and unregisters their tools.
 func (m *MCPManager) CloseAll() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	var toClose []*MCPClient
+	var (
+		toClose  []*MCPClient
+		toCancel []context.CancelFunc
+	)
 	for id, srv := range m.servers {
+		if srv.cancel != nil {
+			toCancel = append(toCancel, srv.cancel)
+			srv.cancel = nil
+		}
+		srv.attemptGen = m.nextGenLocked()
 		if srv.client != nil {
 			toClose = append(toClose, srv.client)
 			srv.client = nil
@@ -546,6 +719,9 @@ func (m *MCPManager) CloseAll() {
 	clear(m.servers)
 	m.syncResourceToolLocked()
 	m.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
 	for _, cl := range toClose {
 		_ = cl.Close()
 	}
@@ -662,7 +838,7 @@ func (MCPReadResourceTool) Execute(ctx context.Context, ec *ExecContext, raw jso
 func mcpEntryFingerprint(entry config.DiscoveredMCPServer, secrets map[string]string) string {
 	b, _ := json.Marshal(entry.Config)
 	h := sha256.New()
-	_, _ = h.Write([]byte(entry.ID + "\x00" + entry.Error + "\x00"))
+	_, _ = h.Write([]byte(entry.ID + "\x00" + entry.EffectiveSource() + "\x00" + entry.EffectiveBindingScope() + "\x00" + entry.Error + "\x00"))
 	_, _ = h.Write(b)
 	if len(secrets) > 0 {
 		keys := sortedKeys(secrets)

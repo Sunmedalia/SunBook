@@ -1,10 +1,13 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -579,10 +582,315 @@ func ValidateMCPServerConfig(id string, m MCPServerConfig) error {
 
 // DiscoveredMCPServer represents an MCP server declaration together with its config source.
 type DiscoveredMCPServer struct {
-	ID     string
-	Source string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
-	Config MCPServerConfig
-	Error  string
+	ID           string
+	Source       string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
+	BindingScope string // canonical workspace identity for non-global entries (empty for global)
+	Config       MCPServerConfig
+	Error        string
+}
+
+// EffectiveSource returns the normalized config source ("global" when empty).
+func (d DiscoveredMCPServer) EffectiveSource() string {
+	s := strings.TrimSpace(d.Source)
+	if s == "" {
+		return "global"
+	}
+	return s
+}
+
+// EffectiveBindingScope returns the scope binding key (always empty for global entries).
+func (d DiscoveredMCPServer) EffectiveBindingScope() string {
+	if d.EffectiveSource() == "global" {
+		return ""
+	}
+	return strings.TrimSpace(d.BindingScope)
+}
+
+// MCPTargetIdentity returns a deterministic canonical description of an MCP server's
+// connection target: normalized HTTP(S) URL for http transport, or command + args + workDir
+// for stdio transport.
+func MCPTargetIdentity(cfg MCPServerConfig) string {
+	if cfg.EffectiveTransport() == "http" {
+		raw := strings.TrimSpace(cfg.URL)
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			scheme := strings.ToLower(u.Scheme)
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+				port = ""
+			}
+			hostPort := host
+			if strings.Contains(host, ":") {
+				hostPort = "[" + host + "]"
+			}
+			if port != "" {
+				hostPort += ":" + port
+			}
+			out := "http:" + scheme + "://" + hostPort + u.EscapedPath()
+			if u.RawQuery != "" {
+				out += "?" + u.RawQuery
+			}
+			return out
+		}
+		return "http:" + raw
+	}
+	args := cfg.Args
+	if args == nil {
+		args = []string{}
+	}
+	b, _ := json.Marshal(struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}{
+		Command: strings.TrimSpace(cfg.Command),
+		Args:    args,
+	})
+	return "stdio:" + string(b)
+}
+
+// MCPSecretBindingKey returns the deterministic binding key tying saved MCP credentials
+// to a specific server ID, config source, workspace scope (for non-global entries), and
+// connection target (URL or stdio command/args/workDir).
+func MCPSecretBindingKey(entry DiscoveredMCPServer) string {
+	b, _ := json.Marshal(struct {
+		ID     string `json:"id"`
+		Source string `json:"source"`
+		Scope  string `json:"scope,omitempty"`
+		Target string `json:"target"`
+	}{
+		ID:     strings.TrimSpace(entry.ID),
+		Source: entry.EffectiveSource(),
+		Scope:  entry.EffectiveBindingScope(),
+		Target: MCPTargetIdentity(entry.Config),
+	})
+	sum := sha256.Sum256(b)
+	return "v1:" + hex.EncodeToString(sum[:16])
+}
+
+// BoundMCPSecret stores owner-only MCP credentials bound to a specific server ID,
+// config source, workspace scope, and connection target. If the server is overridden
+// by another config source or its connection target changes, the binding no longer
+// matches and saved credentials are withheld until re-bound.
+type BoundMCPSecret struct {
+	ServerID string            `json:"serverId"`
+	Source   string            `json:"source"`
+	Scope    string            `json:"scope,omitempty"`
+	Target   string            `json:"target"`
+	Secrets  map[string]string `json:"secrets,omitempty"`
+}
+
+// ResolveBoundMCPSecrets returns a cloned copy of credentials bound to entry's exact
+// (ID, source, workspace scope, connection target). When no exact match exists but
+// another bound credential record exists for the same ServerID, rebindRequired is true.
+func ResolveBoundMCPSecrets(entry DiscoveredMCPServer, store map[string]BoundMCPSecret) (secrets map[string]string, rebindRequired bool) {
+	if len(store) == 0 || strings.TrimSpace(entry.ID) == "" {
+		return nil, false
+	}
+	key := MCPSecretBindingKey(entry)
+	wantSource := entry.EffectiveSource()
+	wantScope := entry.EffectiveBindingScope()
+	wantTarget := MCPTargetIdentity(entry.Config)
+	if rec, ok := store[key]; ok {
+		if rec.ServerID == entry.ID &&
+			rec.Source == wantSource &&
+			rec.Scope == wantScope &&
+			rec.Target == wantTarget &&
+			len(rec.Secrets) > 0 {
+			out := make(map[string]string, len(rec.Secrets))
+			for k, v := range rec.Secrets {
+				out[k] = v
+			}
+			return out, false
+		}
+	}
+	for _, rec := range store {
+		if rec.ServerID == entry.ID && len(rec.Secrets) > 0 {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// SetBoundMCPSecret stores secretKey=secretVal bound to entry's current source and target.
+func SetBoundMCPSecret(store map[string]BoundMCPSecret, entry DiscoveredMCPServer, secretKey, secretVal string) map[string]BoundMCPSecret {
+	if store == nil {
+		store = make(map[string]BoundMCPSecret)
+	}
+	key := MCPSecretBindingKey(entry)
+	rec := store[key]
+	rec.ServerID = strings.TrimSpace(entry.ID)
+	rec.Source = entry.EffectiveSource()
+	rec.Scope = entry.EffectiveBindingScope()
+	rec.Target = MCPTargetIdentity(entry.Config)
+	nextSecrets := make(map[string]string, len(rec.Secrets)+1)
+	for k, v := range rec.Secrets {
+		nextSecrets[k] = v
+	}
+	nextSecrets[strings.TrimSpace(secretKey)] = strings.TrimSpace(secretVal)
+	rec.Secrets = nextSecrets
+	store[key] = rec
+	return store
+}
+
+// DeleteBoundMCPSecret removes credentials bound specifically to entry's source and target.
+func DeleteBoundMCPSecret(store map[string]BoundMCPSecret, entry DiscoveredMCPServer) {
+	if store == nil {
+		return
+	}
+	delete(store, MCPSecretBindingKey(entry))
+}
+
+// CloneMCPServerConfig returns a deep copy of m with independent slices and maps.
+func CloneMCPServerConfig(m MCPServerConfig) MCPServerConfig {
+	out := m
+	if len(m.Args) > 0 {
+		out.Args = append([]string(nil), m.Args...)
+	} else {
+		out.Args = nil
+	}
+	if len(m.Env) > 0 {
+		out.Env = make(map[string]string, len(m.Env))
+		for k, v := range m.Env {
+			out.Env[k] = v
+		}
+	} else {
+		out.Env = nil
+	}
+	if len(m.Headers) > 0 {
+		out.Headers = make(map[string]string, len(m.Headers))
+		for k, v := range m.Headers {
+			out.Headers[k] = v
+		}
+	} else {
+		out.Headers = nil
+	}
+	return out
+}
+
+// CloneMCPServersMap returns a deep copy of an MCP server configuration map.
+func CloneMCPServersMap(m map[string]MCPServerConfig) map[string]MCPServerConfig {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]MCPServerConfig, len(m))
+	for id, cfg := range m {
+		out[id] = CloneMCPServerConfig(cfg)
+	}
+	return out
+}
+
+// CloneNativeAgentConfig returns a deep copy of na safe to pass across goroutines.
+func CloneNativeAgentConfig(na NativeAgentConfig) NativeAgentConfig {
+	out := na
+	if na.Providers != nil {
+		out.Providers = make(map[string]LLMProviderConfig, len(na.Providers))
+		for id, p := range na.Providers {
+			cp := p
+			if len(p.Models) > 0 {
+				cp.Models = append([]ModelConfig(nil), p.Models...)
+				for i := range cp.Models {
+					if cp.Models[i].SupportsThinking != nil {
+						v := *cp.Models[i].SupportsThinking
+						cp.Models[i].SupportsThinking = &v
+					}
+					if cp.Models[i].SupportsTools != nil {
+						v := *cp.Models[i].SupportsTools
+						cp.Models[i].SupportsTools = &v
+					}
+				}
+			} else {
+				cp.Models = nil
+			}
+			if len(p.Headers) > 0 {
+				cp.Headers = make(map[string]string, len(p.Headers))
+				for hk, hv := range p.Headers {
+					cp.Headers[hk] = hv
+				}
+			} else {
+				cp.Headers = nil
+			}
+			out.Providers[id] = cp
+		}
+	}
+	if len(na.Hooks) > 0 {
+		out.Hooks = make([]AgentHookConfig, len(na.Hooks))
+		for i, h := range na.Hooks {
+			cp := h
+			if len(h.Args) > 0 {
+				cp.Args = append([]string(nil), h.Args...)
+			} else {
+				cp.Args = nil
+			}
+			out.Hooks[i] = cp
+		}
+	} else {
+		out.Hooks = nil
+	}
+	out.MCPServers = CloneMCPServersMap(na.MCPServers)
+	if len(na.Skills.ExtraDirs) > 0 {
+		out.Skills.ExtraDirs = append([]string(nil), na.Skills.ExtraDirs...)
+	} else {
+		out.Skills.ExtraDirs = nil
+	}
+	if len(na.Skills.Disabled) > 0 {
+		out.Skills.Disabled = append([]string(nil), na.Skills.Disabled...)
+	} else {
+		out.Skills.Disabled = nil
+	}
+	return out
+}
+
+// CloneAgentMCPSecrets returns a deep copy of bound MCP secrets safe to pass across goroutines.
+func CloneAgentMCPSecrets(m map[string]BoundMCPSecret) map[string]BoundMCPSecret {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]BoundMCPSecret, len(m))
+	for k, rec := range m {
+		cp := rec
+		if len(rec.Secrets) > 0 {
+			cp.Secrets = make(map[string]string, len(rec.Secrets))
+			for sk, sv := range rec.Secrets {
+				cp.Secrets[sk] = sv
+			}
+		} else {
+			cp.Secrets = nil
+		}
+		out[k] = cp
+	}
+	return out
+}
+
+// IsLocalFolderTrusted reports whether local directory dir matches or lies inside
+// any local folder recorded in trustedFolders (matching TUI workspace trust semantics).
+func IsLocalFolderTrusted(trustedFolders []string, dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || strings.HasPrefix(dir, "ssh://") || len(trustedFolders) == 0 {
+		return false
+	}
+	canon := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = filepath.Clean(real)
+		}
+		return p
+	}
+	target := canon(dir)
+	for _, tf := range trustedFolders {
+		tf = strings.TrimSpace(tf)
+		if tf == "" || strings.HasPrefix(tf, "ssh://") {
+			continue
+		}
+		base := canon(tf)
+		rel, err := filepath.Rel(base, target)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseMCPConfigFile parses a project-level .mcp.json or .sunbook/mcp.json file.
@@ -660,8 +968,8 @@ func MergeMCPServers(global map[string]MCPServerConfig, workspace ...[]Discovere
 
 // AgentSecretsBundle holds owner-only credentials stored in .agent-secrets.json (0600).
 type AgentSecretsBundle struct {
-	Providers  map[string]string            `json:"providers,omitempty"`
-	MCPSecrets map[string]map[string]string `json:"mcpSecrets,omitempty"`
+	Providers  map[string]string         `json:"providers,omitempty"`
+	MCPSecrets map[string]BoundMCPSecret `json:"mcpSecrets,omitempty"`
 }
 
 // AgentSecretsPath returns the owner-only sidecar file storing Native Agent API keys.
@@ -669,7 +977,7 @@ func AgentSecretsPath(configPath string) string {
 	return configPath + ".agent-secrets.json"
 }
 
-// LoadAllAgentSecrets reads provider API keys and MCP server secrets from the owner-only sidecar file.
+// LoadAllAgentSecrets reads provider API keys and bound MCP server secrets from the owner-only sidecar file.
 func LoadAllAgentSecrets(configPath string) (AgentSecretsBundle, error) {
 	if strings.TrimSpace(configPath) == "" {
 		return AgentSecretsBundle{}, nil
@@ -681,14 +989,41 @@ func LoadAllAgentSecrets(configPath string) (AgentSecretsBundle, error) {
 	if err != nil {
 		return AgentSecretsBundle{}, fmt.Errorf("read agent secrets: %w", err)
 	}
-	var payload AgentSecretsBundle
-	if err := json.Unmarshal(data, &payload); err != nil {
+	var raw struct {
+		Providers  map[string]string          `json:"providers,omitempty"`
+		MCPSecrets map[string]json.RawMessage `json:"mcpSecrets,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return AgentSecretsBundle{}, fmt.Errorf("invalid agent secrets file")
 	}
-	return payload, nil
+	bundle := AgentSecretsBundle{
+		Providers: raw.Providers,
+	}
+	if len(raw.MCPSecrets) > 0 {
+		bundle.MCPSecrets = make(map[string]BoundMCPSecret, len(raw.MCPSecrets))
+		for k, item := range raw.MCPSecrets {
+			var rec BoundMCPSecret
+			if err := json.Unmarshal(item, &rec); err != nil {
+				// Ignore legacy/unbound records rather than leaking credentials across sources/targets.
+				continue
+			}
+			rec.ServerID = strings.TrimSpace(rec.ServerID)
+			rec.Source = strings.TrimSpace(rec.Source)
+			rec.Scope = strings.TrimSpace(rec.Scope)
+			rec.Target = strings.TrimSpace(rec.Target)
+			if rec.ServerID == "" || rec.Source == "" || rec.Target == "" || len(rec.Secrets) == 0 {
+				continue
+			}
+			bundle.MCPSecrets[k] = rec
+		}
+		if len(bundle.MCPSecrets) == 0 {
+			bundle.MCPSecrets = nil
+		}
+	}
+	return bundle, nil
 }
 
-// SaveAllAgentSecrets atomically writes provider API keys and MCP server secrets with 0600 permissions.
+// SaveAllAgentSecrets atomically writes provider API keys and bound MCP server secrets with 0600 permissions.
 func SaveAllAgentSecrets(configPath string, bundle AgentSecretsBundle) error {
 	cleanedProviders := make(map[string]string, len(bundle.Providers))
 	for k, v := range bundle.Providers {
@@ -702,35 +1037,36 @@ func SaveAllAgentSecrets(configPath string, bundle AgentSecretsBundle) error {
 		}
 		cleanedProviders[k] = v
 	}
-	cleanedMCP := make(map[string]map[string]string, len(bundle.MCPSecrets))
-	for srvID, kv := range bundle.MCPSecrets {
-		srvID = strings.TrimSpace(srvID)
-		if srvID == "" || len(kv) == 0 {
+	cleanedMCP := make(map[string]BoundMCPSecret, len(bundle.MCPSecrets))
+	for bindKey, rec := range bundle.MCPSecrets {
+		bindKey = strings.TrimSpace(bindKey)
+		rec.ServerID = strings.TrimSpace(rec.ServerID)
+		rec.Source = strings.TrimSpace(rec.Source)
+		rec.Scope = strings.TrimSpace(rec.Scope)
+		rec.Target = strings.TrimSpace(rec.Target)
+		if bindKey == "" || rec.ServerID == "" || rec.Source == "" || rec.Target == "" || len(rec.Secrets) == 0 {
 			continue
 		}
-		sub := make(map[string]string, len(kv))
-		for hk, hv := range kv {
+		sub := make(map[string]string, len(rec.Secrets))
+		for hk, hv := range rec.Secrets {
 			hk = strings.TrimSpace(hk)
 			hv = strings.TrimSpace(hv)
 			if hk == "" || hv == "" {
 				continue
 			}
 			if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") || len(hv) > 4096 {
-				return fmt.Errorf("invalid secret %q for MCP server %q", hk, srvID)
+				return fmt.Errorf("invalid secret %q for MCP server %q", hk, rec.ServerID)
 			}
 			sub[hk] = hv
 		}
 		if len(sub) > 0 {
-			cleanedMCP[srvID] = sub
+			rec.Secrets = sub
+			cleanedMCP[bindKey] = rec
 		}
 	}
 	changes := map[string]any{
-		"providers": cleanedProviders,
-	}
-	if len(cleanedMCP) > 0 {
-		changes["mcpSecrets"] = cleanedMCP
-	} else {
-		changes["mcpSecrets"] = map[string]map[string]string{}
+		"providers":  cleanedProviders,
+		"mcpSecrets": cleanedMCP,
 	}
 	return saveSettingsMode(AgentSecretsPath(configPath), changes, true)
 }
@@ -753,8 +1089,8 @@ func SaveAgentSecrets(configPath string, secrets map[string]string) error {
 	})
 }
 
-// SaveAgentMCPSecrets atomically writes MCP secrets with 0600 permissions while preserving provider API keys.
-func SaveAgentMCPSecrets(configPath string, mcpSecrets map[string]map[string]string) error {
+// SaveAgentMCPSecrets atomically writes bound MCP secrets with 0600 permissions while preserving provider API keys.
+func SaveAgentMCPSecrets(configPath string, mcpSecrets map[string]BoundMCPSecret) error {
 	existing, _ := LoadAllAgentSecrets(configPath)
 	return SaveAllAgentSecrets(configPath, AgentSecretsBundle{
 		Providers:  existing.Providers,
