@@ -683,3 +683,47 @@ func TestEditorFindSecondReviewRegressions(t *testing.T) {
 		t.Fatalf("single-line large regex backward match = %+v ok=%v, want start=%d", m3, ok3, singleOff-2)
 	}
 }
+
+func TestLargeSingleLineRegexNavigationPreservesWholeLineBoundaries(t *testing.T) {
+	a, _ := testApp(t)
+	insertSource(a, strings.Repeat("a", 70000))
+	a.view().Set(0, false)
+	a.find(false)
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModAlt)) // Regex on
+	a.paste("(aa)")
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0)) // Close find bar
+	if a.editorFind != nil {
+		t.Fatal("expected find bar closed after Esc")
+	}
+
+	// Whole-line non-overlapping matches for (aa) all start at even offsets.
+	// From odd byte 24001, F3 must jump to [24002,24004) and Shift+F3 to [24000,24002).
+	a.view().Set(24001, false)
+	a.repeatFind(false)
+	if lo, hi := a.view().Selections[0].Range(); lo != 24002 || hi != 24004 {
+		t.Fatalf("F3 on 70k line from 24001 = [%d,%d), want [24002,24004)", lo, hi)
+	}
+
+	a.view().Set(24001, false)
+	a.repeatFind(true)
+	if lo, hi := a.view().Selections[0].Range(); lo != 24000 || hi != 24002 {
+		t.Fatalf("Shift+F3 on 70k line from 24001 = [%d,%d), want [24000,24002)", lo, hi)
+	}
+
+	// Also verify navigation beyond the 10k highlight cache while the Find bar is open
+	// preserves exact even-aligned boundaries and capture-group replacement preview.
+	a.view().Set(24001, false)
+	a.find(true)
+	a.editorFind.FocusedField = findFieldReplace
+	a.paste("<$1>")
+	if lo, hi := a.view().Selections[0].Range(); lo != 24002 || hi != 24004 {
+		t.Fatalf("open find bar beyond-cap landing from 24001 = [%d,%d), want [24002,24004)", lo, hi)
+	}
+	if prev, ok := a.editorFindActivePreview(a.editorFind); !ok || prev != "<aa>" {
+		t.Fatalf("beyond-cap replace preview = %q ok=%v, want <aa>", prev, ok)
+	}
+	a.stepEditorFind(true)
+	if lo, hi := a.view().Selections[0].Range(); lo != 24000 || hi != 24002 {
+		t.Fatalf("open find bar Shift+Enter from [24002,24004) = [%d,%d), want [24000,24002)", lo, hi)
+	}
+}

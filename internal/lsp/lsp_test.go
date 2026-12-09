@@ -906,21 +906,68 @@ func TestEarlyProgressNotificationsBufferedDuringInitialize(t *testing.T) {
 	defer c.Close()
 
 	<-sentEarly
-	// Give the client read loop a moment to receive both notifications while onProgress is still nil.
-	time.Sleep(30 * time.Millisecond)
+	// Wait deterministically until the client read loop has buffered both early
+	// notifications while onProgressEvent is still nil.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.progressMu.Lock()
+		n := len(c.pendingProgress)
+		c.progressMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for early progress notifications to buffer (got %d)", n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 
+	// Also verify that an end arriving before drain completes does not drop
+	// buffered reports while the queue is below capacity.
+	gotBegin := make(chan struct{})
+	releaseDrain := make(chan struct{})
 	gotCh := make(chan ProgressEvent, 8)
 	c.SetProgressEventHandler(func(ev ProgressEvent) {
 		gotCh <- ev
+		if ev.Kind == "begin" {
+			close(gotBegin)
+			<-releaseDrain
+		}
 	})
 
-	// Server later sends ONLY end.
+	select {
+	case <-gotBegin:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for begin progress event")
+	}
+
+	// Server sends end while report is still queued in pendingProgress.
 	if err := srvConn.Notify(ctx, "$/progress", map[string]any{
 		"token": "init-tok",
 		"value": map[string]any{"kind": "end"},
 	}); err != nil {
 		t.Fatalf("send end notification: %v", err)
 	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		c.progressMu.Lock()
+		hasEnd := false
+		for _, item := range c.pendingProgress {
+			if item.Token == "init-tok" && item.Kind == "end" {
+				hasEnd = true
+				break
+			}
+		}
+		c.progressMu.Unlock()
+		if hasEnd {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for end notification to enqueue")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseDrain)
 
 	wantKinds := []string{"begin", "report", "end"}
 	for i, want := range wantKinds {

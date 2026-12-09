@@ -46,6 +46,36 @@ func (a *App) clearDocHighlightsForClient(c *lsp.Client) {
 	}
 }
 
+func (a *App) clearDocHighlightsForDocClient(d *editor.Document, c *lsp.Client) bool {
+	if d == nil || c == nil {
+		return false
+	}
+	matchedReq := a.docHighlightReqClient == c && (a.docHighlightReqDoc == nil || a.docHighlightReqDoc == d)
+	matchedState := a.docHighlight != nil && a.docHighlight.Doc == d && a.docHighlight.Client == c
+	if !matchedReq && !matchedState {
+		return false
+	}
+	if matchedReq && matchedState {
+		a.clearDocHighlights()
+		return true
+	}
+	if matchedReq {
+		if a.docHighlightCancel != nil {
+			a.docHighlightCancel()
+			a.docHighlightCancel = nil
+		}
+		a.docHighlightReqDoc = nil
+		a.docHighlightReqClient = nil
+		a.docHighlightDue = zeroTime
+		a.docHighlightSeq++
+	}
+	if matchedState {
+		a.docHighlight = nil
+		a.invalidate()
+	}
+	return true
+}
+
 func (a *App) onDocHighlightBufferChanged(d *editor.Document) {
 	if d == nil {
 		return

@@ -136,11 +136,11 @@ def main():
             clear_output()
             os.write(master, b"\x06\x15")  # Ctrl+F, Ctrl+U
             paste("original")
-            wait_for(lambda: "1/1" in screen.text and "Find in File" in screen.text, "live file find")
+            wait_for(lambda: "Find · 1/1" in screen.text and "Ctrl+H replace" in screen.text, "live file find")
             os.write(master, b"\r")
-            wait_for(lambda: "1/1" in screen.text and "Find in File" in screen.text, "find wraps without closing")
+            wait_for(lambda: "Find · 1/1" in screen.text and "Ctrl+H replace" in screen.text, "find wraps without closing")
             os.write(master, b"\x1b")
-            wait_for(lambda: "Find in File" not in screen.text, "close find")
+            wait_for(lambda: "Find · 1/1" not in screen.text and "Ctrl+H replace" not in screen.text, "close find")
 
             # F4 focuses the shell. Ctrl+J and Hide must preserve its session.
             clear_output()

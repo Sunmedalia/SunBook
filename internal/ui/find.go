@@ -145,6 +145,9 @@ type findRegexMatchCache struct {
 	Regex         bool
 	InSelection   bool
 	Scopes        []editorFindMatch
+	HasLineSpan   bool
+	LineStart     int
+	LineEnd       int
 	Matches       []editorFindMatch
 }
 
@@ -175,16 +178,16 @@ func compileEditorFindPattern(query string, caseSensitive, regex bool) (*regexp.
 	return regexp.Compile(pat)
 }
 
-func analyzeEditorFindRegex(query string, caseSensitive, regex bool) (canScanByLine, anchorFree bool) {
+func analyzeEditorFindRegex(query string, caseSensitive, regex bool) (canScanByLine bool) {
 	pat := buildEditorFindPattern(query, caseSensitive, regex)
 	if pat == "" {
-		return false, false
+		return false
 	}
 	ast, err := resyntax.Parse(pat, resyntax.Perl)
 	if err != nil {
-		return false, false
+		return false
 	}
-	var hasDocAnchor, hasAnyAnchor, canMatchNL bool
+	var hasDocAnchor, canMatchNL bool
 	var walk func(r *resyntax.Regexp)
 	walk = func(r *resyntax.Regexp) {
 		if r == nil {
@@ -193,9 +196,6 @@ func analyzeEditorFindRegex(query string, caseSensitive, regex bool) (canScanByL
 		switch r.Op {
 		case resyntax.OpBeginText, resyntax.OpEndText:
 			hasDocAnchor = true
-			hasAnyAnchor = true
-		case resyntax.OpBeginLine, resyntax.OpEndLine, resyntax.OpWordBoundary, resyntax.OpNoWordBoundary:
-			hasAnyAnchor = true
 		case resyntax.OpAnyChar:
 			canMatchNL = true
 		case resyntax.OpLiteral:
@@ -218,7 +218,7 @@ func analyzeEditorFindRegex(query string, caseSensitive, regex bool) (canScanByL
 		}
 	}
 	walk(ast)
-	return !hasDocAnchor && !canMatchNL, !hasAnyAnchor && !canMatchNL
+	return !hasDocAnchor && !canMatchNL
 }
 
 // unescapeRegexReplacement expands \n, \t, and \\ in regex replacement strings
@@ -485,10 +485,68 @@ func lineBoundsAt(source string, offset int) (int, int) {
 
 const editorFindLargeLineThreshold = 64 * 1024
 
+func (a *App) cachedRegexMatchesForLine(
+	b *text.Buffer,
+	source, query string,
+	re *regexp.Regexp,
+	caseSensitive, wholeWord, regex, inSelection bool,
+	scopes []editorFindMatch,
+	ls, le int,
+	accept func(start, end int, sub []int) (editorFindMatch, bool),
+) []editorFindMatch {
+	if a != nil && b != nil && a.findRegexCache != nil &&
+		a.findRegexCache.HasLineSpan &&
+		a.findRegexCache.LineStart == ls &&
+		a.findRegexCache.LineEnd == le &&
+		a.findRegexCache.Buffer == b &&
+		a.findRegexCache.Version == b.Version &&
+		a.findRegexCache.Query == query &&
+		a.findRegexCache.CaseSensitive == caseSensitive &&
+		a.findRegexCache.WholeWord == wholeWord &&
+		a.findRegexCache.Regex == regex &&
+		a.findRegexCache.InSelection == inSelection &&
+		scopesEqual(a.findRegexCache.Scopes, scopes) {
+		return a.findRegexCache.Matches
+	}
+	line := source[ls:le]
+	var out []editorFindMatch
+	if regex {
+		for _, raw := range re.FindAllStringSubmatchIndex(line, -1) {
+			if m, ok := accept(ls+raw[0], ls+raw[1], offsetSubmatches(raw, ls)); ok {
+				out = append(out, m)
+			}
+		}
+	} else {
+		for _, raw := range re.FindAllStringIndex(line, -1) {
+			if m, ok := accept(ls+raw[0], ls+raw[1], nil); ok {
+				out = append(out, m)
+			}
+		}
+	}
+	if a != nil && b != nil {
+		a.findRegexCache = &findRegexMatchCache{
+			Buffer:        b,
+			Version:       b.Version,
+			Query:         query,
+			CaseSensitive: caseSensitive,
+			WholeWord:     wholeWord,
+			Regex:         regex,
+			InSelection:   inSelection,
+			Scopes:        append([]editorFindMatch(nil), scopes...),
+			HasLineSpan:   true,
+			LineStart:     ls,
+			LineEnd:       le,
+			Matches:       out,
+		}
+	}
+	return out
+}
+
 // findRegexMatchByLine performs early-stopping forward or backward regex
 // navigation for patterns without \A/\z that cannot span '\n', avoiding
-// full-document FindAll allocations on huge files.
-func findRegexMatchByLine(source string, re *regexp.Regexp, regex, anchorFree, wholeWord, inSelection bool, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, bool) {
+// full-document FindAll allocations on huge files while always preserving
+// full-line non-overlapping match boundaries.
+func (a *App) findRegexMatchByLine(b *text.Buffer, source, query string, re *regexp.Regexp, caseSensitive, wholeWord, regex, inSelection bool, scopes []editorFindMatch, pos int, previous, strictAfter bool) (editorFindMatch, bool) {
 	pos = max(0, min(pos, len(source)))
 	accept := func(start, end int, sub []int) (editorFindMatch, bool) {
 		if wholeWord && (end <= start || !search.WholeWord(source, start, end)) {
@@ -502,36 +560,16 @@ func findRegexMatchByLine(source string, re *regexp.Regexp, regex, anchorFree, w
 
 	// Scan one line [ls, le] forward from minStart (inclusive/strict).
 	findForwardInLine := func(ls, le, minStart int, strict bool) (editorFindMatch, bool) {
-		if anchorFree && le-ls > editorFindLargeLineThreshold {
-			cur := max(ls, minStart)
-			for cur <= le {
-				var raw []int
-				if regex {
-					raw = re.FindStringSubmatchIndex(source[cur:le])
-				} else {
-					raw = re.FindStringIndex(source[cur:le])
+		if le-ls > editorFindLargeLineThreshold {
+			matches := a.cachedRegexMatchesForLine(b, source, query, re, caseSensitive, wholeWord, regex, inSelection, scopes, ls, le, accept)
+			idx := sort.Search(len(matches), func(i int) bool {
+				if strict {
+					return matches[i].Start > minStart
 				}
-				if raw == nil {
-					return editorFindMatch{}, false
-				}
-				start, end := cur+raw[0], cur+raw[1]
-				if (!strict && start >= minStart) || (strict && start > minStart) {
-					var sub []int
-					if regex {
-						sub = offsetSubmatches(raw, cur)
-					}
-					if m, ok := accept(start, end, sub); ok {
-						return m, true
-					}
-				}
-				if end > cur {
-					cur = end
-				} else if cur < le {
-					_, w := utf8.DecodeRuneInString(source[cur:le])
-					cur += max(1, w)
-				} else {
-					break
-				}
+				return matches[i].Start >= minStart
+			})
+			if idx < len(matches) {
+				return matches[idx], true
 			}
 			return editorFindMatch{}, false
 		}
@@ -570,42 +608,15 @@ func findRegexMatchByLine(source string, re *regexp.Regexp, regex, anchorFree, w
 
 	// Scan one line [ls, le] backward for the last match starting before maxStart.
 	findBackwardInLine := func(ls, le, maxStart int) (editorFindMatch, bool) {
-		if anchorFree && le-ls > editorFindLargeLineThreshold {
-			bound := min(le, maxStart)
-			win := 4096
-			for {
-				cs := max(ls, bound-win)
-				ce := min(le, bound+win)
-				var raws [][]int
-				if regex {
-					raws = re.FindAllStringSubmatchIndex(source[cs:ce], -1)
-				} else {
-					raws = re.FindAllStringIndex(source[cs:ce], -1)
-				}
-				for i := len(raws) - 1; i >= 0; i-- {
-					start, end := cs+raws[i][0], cs+raws[i][1]
-					if start >= maxStart {
-						continue
-					}
-					if cs > ls && start == cs {
-						continue
-					}
-					if ce < le && end == ce {
-						continue
-					}
-					var sub []int
-					if regex {
-						sub = offsetSubmatches(raws[i], cs)
-					}
-					if m, ok := accept(start, end, sub); ok {
-						return m, true
-					}
-				}
-				if cs == ls && ce == le {
-					return editorFindMatch{}, false
-				}
-				win *= 4
+		if le-ls > editorFindLargeLineThreshold {
+			matches := a.cachedRegexMatchesForLine(b, source, query, re, caseSensitive, wholeWord, regex, inSelection, scopes, ls, le, accept)
+			idx := sort.Search(len(matches), func(i int) bool {
+				return matches[i].Start >= maxStart
+			}) - 1
+			if idx >= 0 {
+				return matches[idx], true
 			}
+			return editorFindMatch{}, false
 		}
 		line := source[ls:le]
 		if regex {
@@ -826,10 +837,10 @@ func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensit
 		}
 	}
 
-	// Fast early-stopping line/chunk regex navigation when the pattern has no
+	// Fast early-stopping line regex navigation when the pattern has no
 	// document-level anchors (\A/\z) and cannot span newlines.
-	if canByLine, anchorFree := analyzeEditorFindRegex(query, caseSensitive, regex); canByLine {
-		if m, ok := findRegexMatchByLine(source, re, regex, anchorFree, wholeWord, inSelection, scopes, pos, previous, strictAfter); ok {
+	if analyzeEditorFindRegex(query, caseSensitive, regex) {
+		if m, ok := a.findRegexMatchByLine(b, source, query, re, caseSensitive, wholeWord, regex, inSelection, scopes, pos, previous, strictAfter); ok {
 			return m, 0, true
 		}
 		return editorFindMatch{}, -1, false
@@ -839,6 +850,7 @@ func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensit
 	// per (buffer, version, query, options, scopes) so repeated navigation is O(log M).
 	var all []editorFindMatch
 	if a != nil && b != nil && a.findRegexCache != nil &&
+		!a.findRegexCache.HasLineSpan &&
 		a.findRegexCache.Buffer == b &&
 		a.findRegexCache.Version == b.Version &&
 		a.findRegexCache.Query == query &&

@@ -1566,82 +1566,75 @@ func (c *Client) enqueueProgress(ev ProgressEvent) {
 		c.progressMu.Unlock()
 		return
 	}
-	switch ev.Kind {
-	case "report":
-		// Coalesce consecutive pending reports for the same token in place so
-		// rapid progress chatter cannot crowd out other tokens' end events.
-		merged := false
-		for i := len(c.pendingProgress) - 1; i >= 0; i-- {
-			if c.pendingProgress[i].Token != ev.Token {
-				continue
-			}
-			if c.pendingProgress[i].Kind == "report" {
-				if ev.Message != "" {
-					c.pendingProgress[i].Message = ev.Message
-				}
-				if ev.Percentage != nil {
-					c.pendingProgress[i].Percentage = ev.Percentage
-				}
-				merged = true
-			}
-			break
-		}
-		if merged {
-			startDrain := c.onProgressEvent != nil && !c.progressDraining
-			if startDrain {
-				c.progressDraining = true
-			}
-			c.progressMu.Unlock()
-			if startDrain {
-				go c.drainProgress()
-			}
-			return
-		}
-	case "end":
-		// Drop superseded pending reports for this token since end finishes it.
-		lastEnd := -1
-		for i := len(c.pendingProgress) - 1; i >= 0; i-- {
-			if c.pendingProgress[i].Token == ev.Token && c.pendingProgress[i].Kind == "end" {
-				lastEnd = i
-				break
-			}
-		}
-		out := c.pendingProgress[:0]
-		for i, item := range c.pendingProgress {
-			if i > lastEnd && item.Token == ev.Token && item.Kind == "report" {
-				continue
-			}
-			out = append(out, item)
-		}
-		clear(c.pendingProgress[len(out):])
-		c.pendingProgress = out
-	}
-
 	if len(c.pendingProgress) < maxPendingProgressEvents {
 		c.pendingProgress = append(c.pendingProgress, ev)
 	} else {
-		// Evict oldest report first, then oldest begin; never evict an end event
-		// so completed tasks never remain stuck in the UI.
-		evictIdx := -1
-		for i, item := range c.pendingProgress {
-			if item.Kind == "report" {
-				evictIdx = i
+		// Under backpressure, coalesce or drop superseded reports first and
+		// evict reports/begins before ever dropping an end event.
+		handled := false
+		switch ev.Kind {
+		case "report":
+			for i := len(c.pendingProgress) - 1; i >= 0; i-- {
+				if c.pendingProgress[i].Token != ev.Token {
+					continue
+				}
+				if c.pendingProgress[i].Kind == "report" {
+					if ev.Message != "" {
+						c.pendingProgress[i].Message = ev.Message
+					}
+					if ev.Percentage != nil {
+						c.pendingProgress[i].Percentage = ev.Percentage
+					}
+					handled = true
+				}
 				break
 			}
-		}
-		if evictIdx < 0 {
+		case "end":
+			lastEnd := -1
+			for i := len(c.pendingProgress) - 1; i >= 0; i-- {
+				if c.pendingProgress[i].Token == ev.Token && c.pendingProgress[i].Kind == "end" {
+					lastEnd = i
+					break
+				}
+			}
+			out := c.pendingProgress[:0]
 			for i, item := range c.pendingProgress {
-				if item.Kind == "begin" {
+				if i > lastEnd && item.Token == ev.Token && item.Kind == "report" {
+					continue
+				}
+				out = append(out, item)
+			}
+			clear(c.pendingProgress[len(out):])
+			c.pendingProgress = out
+			if len(c.pendingProgress) < maxPendingProgressEvents {
+				c.pendingProgress = append(c.pendingProgress, ev)
+				handled = true
+			}
+		}
+		if !handled {
+			// Evict oldest report first, then oldest begin; never evict an end event
+			// so completed tasks never remain stuck in the UI.
+			evictIdx := -1
+			for i, item := range c.pendingProgress {
+				if item.Kind == "report" {
 					evictIdx = i
 					break
 				}
 			}
-		}
-		if evictIdx >= 0 {
-			copy(c.pendingProgress[evictIdx:], c.pendingProgress[evictIdx+1:])
-			c.pendingProgress[len(c.pendingProgress)-1] = ev
-		} else if ev.Kind == "end" && len(c.pendingProgress) < maxPendingProgressEvents*16 {
-			c.pendingProgress = append(c.pendingProgress, ev)
+			if evictIdx < 0 {
+				for i, item := range c.pendingProgress {
+					if item.Kind == "begin" {
+						evictIdx = i
+						break
+					}
+				}
+			}
+			if evictIdx >= 0 {
+				copy(c.pendingProgress[evictIdx:], c.pendingProgress[evictIdx+1:])
+				c.pendingProgress[len(c.pendingProgress)-1] = ev
+			} else if ev.Kind == "end" && len(c.pendingProgress) < maxPendingProgressEvents*16 {
+				c.pendingProgress = append(c.pendingProgress, ev)
+			}
 		}
 	}
 	startDrain := c.onProgressEvent != nil && !c.progressDraining

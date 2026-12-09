@@ -428,10 +428,10 @@ func (a *App) stopLanguageServer(key string) {
 	c := a.clients[key]
 	if c != nil {
 		delete(a.clients, key)
-		a.clearDocHighlightsForClient(c)
 		for _, doc := range a.unbindLSPClientFromAllDocs(c) {
 			a.onLSPClientDetachedFromDoc(doc, key, c)
 		}
+		a.clearDocHighlightsForClient(c)
 		closeDone := make(chan struct{})
 		go func(waitPrev <-chan struct{}, client *lsp.Client, done chan struct{}) {
 			defer close(done)

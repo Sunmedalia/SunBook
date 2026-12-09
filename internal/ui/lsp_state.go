@@ -220,8 +220,10 @@ func (a *App) onLSPClientDetachedFromDoc(doc *editor.Document, key string, clien
 	a.clearServerDiagnosticsForDoc(doc, key)
 	a.reconcileProblemsCopySelection()
 	a.clearInlayHints(doc)
-	a.clearDocHighlightsForClient(client)
-	a.onDocHighlightDocumentClosed(doc)
+	hadHighlight := a.clearDocHighlightsForDocClient(doc, client)
+	if hadHighlight && a.view() != nil && a.view().Doc == doc && a.primaryLSPBinding(doc, "documentHighlightProvider") != nil {
+		a.scheduleDocHighlight()
+	}
 	if a.primaryLSPBinding(doc, "inlayHintProvider") != nil {
 		a.scheduleInlayHints(doc, -1, -1, true, true)
 	}

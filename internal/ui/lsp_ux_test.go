@@ -439,3 +439,63 @@ func TestDocHighlightDiscardsQueuedResponseAfterServerStop(t *testing.T) {
 		t.Fatalf("stopped LSP server highlights leaked into editor: %+v", spans)
 	}
 }
+
+func TestDocHighlightPreservedWhenSecondaryServerDetaches(t *testing.T) {
+	a, _ := testApp(t)
+	d := a.view().Doc
+	d.Path = filepath.Join(a.root, "multi_hl.go")
+	insertSource(a, "package p\nvar target = target + 1\n")
+	a.view().Set(len("package p\nvar "), false)
+
+	primaryClient, _ := attachMockUXLSP(t, a, "alpha-primary", func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/documentHighlight" {
+			return []lsp.DocumentHighlight{
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 4}, End: lsp.Position{Line: 1, Character: 10}}, Kind: lsp.HighlightWrite},
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 13}, End: lsp.Position{Line: 1, Character: 19}}, Kind: lsp.HighlightRead},
+			}, nil
+		}
+		return nil, nil
+	})
+	attachMockUXLSP(t, a, "beta-secondary", func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/documentHighlight" {
+			return []lsp.DocumentHighlight{
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 4}, End: lsp.Position{Line: 1, Character: 10}}, Kind: lsp.HighlightText},
+			}, nil
+		}
+		return nil, nil
+	})
+	fallbackClient, _ := attachMockUXLSP(t, a, "gamma-fallback", func(method string, _ json.RawMessage) (any, error) {
+		if method == "textDocument/documentHighlight" {
+			return []lsp.DocumentHighlight{
+				{Range: lsp.Range{Start: lsp.Position{Line: 1, Character: 13}, End: lsp.Position{Line: 1, Character: 19}}, Kind: lsp.HighlightRead},
+			}, nil
+		}
+		return nil, nil
+	})
+
+	// 1. Primary server populates highlights.
+	a.scheduleDocHighlight()
+	a.runScheduledDocHighlight(time.Now().Add(time.Second))
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		return a.docHighlight != nil && a.docHighlight.Client == primaryClient && len(a.activeDocHighlightSpans(d)) == 2
+	})
+
+	// 2. Stopping secondary server must preserve primary server's active highlights.
+	a.stopLanguageServer("beta-secondary")
+	if a.docHighlight == nil || a.docHighlight.Client != primaryClient || len(a.activeDocHighlightSpans(d)) != 2 {
+		t.Fatalf("stopping secondary server cleared primary highlights: state=%+v", a.docHighlight)
+	}
+
+	// 3. Stopping primary server clears primary highlights and reschedules from the remaining provider.
+	a.stopLanguageServer("alpha-primary")
+	if a.docHighlight != nil {
+		t.Fatalf("expected primary highlights cleared after stopping primary server, got %+v", a.docHighlight)
+	}
+	if a.docHighlightDue.IsZero() {
+		t.Fatal("expected highlight refresh scheduled for remaining provider after primary stopped")
+	}
+	a.runScheduledDocHighlight(time.Now().Add(time.Second))
+	waitUIUntil(t, a, 2*time.Second, func() bool {
+		return a.docHighlight != nil && a.docHighlight.Client == fallbackClient && len(a.activeDocHighlightSpans(d)) == 1
+	})
+}

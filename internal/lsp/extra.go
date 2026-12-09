@@ -641,7 +641,7 @@ func ParseDocumentHighlights(raw json.RawMessage) ([]DocumentHighlight, error) {
 // DocumentHighlight requests same-document symbol highlights at pos.
 func (c *Client) DocumentHighlight(ctx context.Context, path string, pos Position, cb func([]DocumentHighlight, error)) {
 	params := map[string]any{
-		"textDocument": map[string]string{"uri": URI(path)},
+		"textDocument": map[string]string{"uri": c.URI(path)},
 		"position":     pos,
 	}
 	c.Request(ctx, "textDocument/documentHighlight", params, func(raw json.RawMessage, err error) {

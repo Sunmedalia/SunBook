@@ -478,10 +478,10 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 						}
 						a.serverErrors[key] = "Language server exited; use Restart Language Servers"
 						a.clearLSPProgressForServer(key)
-						a.clearDocHighlightsForClient(client)
 						for _, doc := range a.unbindLSPClientFromAllDocs(client) {
 							a.onLSPClientDetachedFromDoc(doc, key, client)
 						}
+						a.clearDocHighlightsForClient(client)
 						a.notify(a.serverErrors[key])
 					})
 				case <-a.ctx.Done():
