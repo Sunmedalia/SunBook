@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/review"
@@ -1900,5 +1901,221 @@ func TestReviewFix22_BOMFileRejectHunkNoFalseConflictAndNoDoubleBOM(t *testing.T
 	wantSaved := append(append([]byte(nil), bom...), []byte(extText)...)
 	if !bytes.Equal(raw, wantSaved) {
 		t.Fatalf("double BOM or corrupted bytes on Save after refresh: got %x, want %x", raw, wantSaved)
+	}
+}
+
+func TestReviewFix23_ACPWriteTextFileWithBOMOnOpenBOMDocNeverWritesDoubleBOM(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "bom_acp.go")
+	bom := []byte{0xef, 0xbb, 0xbf}
+	v1 := "package demo\nvar a = 1\n"
+	v2 := "package demo\nvar a = 2\n"
+	v3 := "package demo\nvar a = 3\n"
+	if err := os.WriteFile(path, append(append([]byte(nil), bom...), []byte(v1)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	if err := app.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	if !doc.BOM || doc.Buffer.String() != v1 {
+		t.Fatalf("expected opened BOM doc, got BOM=%v buf=%q", doc.BOM, doc.Buffer.String())
+	}
+
+	bridge := &acpHostBridge{
+		app:       app,
+		root:      app.root,
+		agentName: "Claude",
+		agentCfg:  config.DefaultAgents()["claude"],
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- bridge.WriteTextFile(context.Background(), acp.WriteTextFileParams{
+			Path:    path,
+			Content: "\ufeff" + v2,
+		})
+	}()
+
+	// Pump app.updates so WriteTextFile's UI sync callback executes.
+	var writeErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case writeErr = <-writeDone:
+			goto writeFinished
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for WriteTextFile")
+			}
+		}
+	}
+writeFinished:
+	if writeErr != nil {
+		t.Fatalf("WriteTextFile failed: %v", writeErr)
+	}
+	if !doc.BOM {
+		t.Fatal("expected doc.BOM=true after BOM ACP write")
+	}
+	if doc.Dirty() {
+		t.Fatal("expected clean doc after synced ACP write")
+	}
+	if strings.HasPrefix(doc.Buffer.String(), "\ufeff") || doc.Buffer.String() != v2 {
+		t.Fatalf("expected BOM-free doc buffer %q after WriteTextFile, got %q", v2, doc.Buffer.String())
+	}
+	rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(path))
+	if rf == nil || strings.HasPrefix(rf.CurrText, "\ufeff") || rf.CurrText != v2 {
+		t.Fatalf("expected BOM-free review CurrText %q, got %+v", v2, rf)
+	}
+
+	// Subsequent normal user edit + Save MUST write exactly ONE BOM (never double BOM).
+	app.applyEditsToDoc(doc, []text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: v3}})
+	if err := doc.Save(false); err != nil {
+		t.Fatalf("normal doc.Save after BOM WriteTextFile failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(append([]byte(nil), bom...), []byte(v3)...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("double BOM or wrong bytes after normal Save: got %x, want %x", raw, want)
+	}
+}
+
+func TestReviewFix24_LoadDiskSyncsDocumentHashSoNextSaveHasNoConflict(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "conflict_load.go")
+	v0 := "package demo\nvar x = 1\n"
+	userBuf := "package demo\nvar x = 1\n// user unsaved edit\n"
+	bom := []byte{0xef, 0xbb, 0xbf}
+	agentRaw := append(append([]byte(nil), bom...), []byte("package demo\r\nvar x = 2\r\n")...)
+	agentDecoded := "package demo\nvar x = 2\n"
+	if err := os.WriteFile(path, []byte(v0), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	if err := app.open(path); err != nil {
+		t.Fatal(err)
+	}
+	doc := app.view().Doc
+	app.applyEditsToDoc(doc, []text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: userBuf}})
+	if !doc.Dirty() {
+		t.Fatal("expected dirty user document")
+	}
+
+	// ACP writes BOM+CRLF content to disk while doc has unsaved user edits -> triggers conflict.
+	if err := os.WriteFile(path, agentRaw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(path, v0, true, agentDecoded, "Claude")
+	canon := app.canonicalReviewPath(path)
+	rf := app.agentReview.Session.FileByPath(canon)
+	if rf == nil || !rf.ExternalConflict {
+		t.Fatalf("expected ExternalConflict=true for dirty doc, got %+v", rf)
+	}
+
+	// User resolves conflict by selecting Load Disk ([l]).
+	app.openAgentReview()
+	app.reviewResolveConflict(true)
+
+	if rf.ExternalConflict {
+		t.Fatal("expected ExternalConflict cleared after Load Disk")
+	}
+	if rf.BaseText != userBuf {
+		t.Fatalf("expected user's previous unsaved buffer preserved as diff base %q, got %q", userBuf, rf.BaseText)
+	}
+	if doc.Dirty() || doc.Buffer.String() != agentDecoded {
+		t.Fatalf("expected clean doc synced to disk text %q, dirty=%v buf=%q", agentDecoded, doc.Dirty(), doc.Buffer.String())
+	}
+	if !doc.BOM || !doc.CRLF {
+		t.Fatalf("expected Load Disk to sync BOM=true CRLF=true metadata, got BOM=%v CRLF=%v", doc.BOM, doc.CRLF)
+	}
+
+	// Immediate normal Save AND post-edit normal Save MUST succeed without ErrConflict!
+	if err := doc.Save(false); err != nil {
+		t.Fatalf("normal Save right after Load Disk failed with spurious conflict: %v", err)
+	}
+	nextBuf := agentDecoded + "// follow-up edit\n"
+	app.applyEditsToDoc(doc, []text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: nextBuf}})
+	if err := doc.Save(false); err != nil {
+		t.Fatalf("normal Save after editing post-Load-Disk doc failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRaw := append(append([]byte(nil), bom...), []byte("package demo\r\nvar x = 2\r\n// follow-up edit\r\n")...)
+	if !bytes.Equal(raw, wantRaw) {
+		t.Fatalf("expected single BOM + CRLF preserved on Save, got %x (want %x)", raw, wantRaw)
+	}
+}
+
+func TestReviewFix25_RejectUnopenedNewFileDetectsBOMOrCRLFRewriteBeforeDelete(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "new_lf.go")
+	lfText := "package demo\nline1\nline2\n"
+	bomCRLF := append([]byte{0xef, 0xbb, 0xbf}, []byte("package demo\r\nline1\r\nline2\r\n")...)
+	if err := os.WriteFile(path, []byte(lfText), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// File is NOT open in editor tabs.
+	app, _ := testAppAt(t, root, "")
+	app.onACPFileWritten(path, "", false, lfText, "Claude")
+	app.openAgentReview()
+
+	// Open Reject File confirmation modal while disk holds the original LF bytes.
+	app.reviewRejectCurrentFile()
+	if app.modal == nil {
+		t.Fatal("expected Reject File confirmation modal")
+	}
+	var rejectAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	if rejectAction == nil {
+		t.Fatal("expected Reject file modal action")
+	}
+
+	// Rewrite disk file from LF to UTF-8 BOM + CRLF while confirmation modal is open.
+	if err := os.WriteFile(path, bomCRLF, 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectAction()
+
+	// File MUST NOT be deleted because raw disk bytes changed to BOM+CRLF!
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("unopened agent-created file rewritten to BOM+CRLF was deleted: %v", err)
+	}
+	if !bytes.Equal(raw, bomCRLF) {
+		t.Fatalf("expected BOM+CRLF file preserved verbatim, got %x", raw)
+	}
+	if rf := app.agentReview.Session.FileByPath(app.canonicalReviewPath(path)); rf == nil {
+		t.Fatal("expected review entry retained after BOM+CRLF conflict")
+	}
+
+	// Re-opening Reject File modal now captures the updated BOM+CRLF hash and deletes cleanly.
+	app.reviewRejectCurrentFile()
+	rejectAction = nil
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	app.modal = nil
+	rejectAction()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected file deleted after re-confirming updated BOM+CRLF snapshot, err=%v", err)
 	}
 }

@@ -1347,19 +1347,21 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 
 	// Register self-write fingerprint BEFORE persisting so fsnotify won't double-count.
 	normalized := strings.ReplaceAll(req.Content, "\r\n", "\n")
-	b.app.recordSelfWrite(resolved, []byte(normalized))
+	writtenBytes := []byte(normalized)
+	b.app.recordSelfWrite(resolved, writtenBytes)
 
 	// Use conditional save (force=false) against the captured hash & existence state
 	// so concurrent disk modifications are preserved and surfaced as editor.ErrConflict.
-	savedState, err := ws.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, diskExists, false)
+	savedState, err := ws.FileStore().SaveData(resolved, writtenBytes, diskState.Hash, diskExists, false)
 	if err != nil {
 		return err
 	}
+	decodedText, savedBOM, savedCRLF := editor.DecodeText(writtenBytes)
 
 	doneCh := make(chan struct{}, 1)
 	b.app.post(func() {
 		defer func() { doneCh <- struct{}{} }()
-		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, normalized, b.agentName, savedState)
+		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, b.agentName, savedState)
 	})
 	select {
 	case <-doneCh:
