@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolveRelativeExecutableForOS(t *testing.T) {
@@ -299,7 +300,57 @@ func TestProbePython3CacheSkipsTransientFailuresAndCachesDefinitiveResults(t *te
 		})
 	}
 
-	// 5. Plugin executable guard rejects Windows .cmd/.bat binaries.
+	// 5. Dynamic shim definitive failures ARE cached briefly (TTL) and invalidated
+	// immediately when version env vars (e.g. PYENV_VERSION) change or TTL expires.
+	t.Run("dynamic_shim_definitive_failure_short_ttl_and_env_invalidation", func(t *testing.T) {
+		failShim := filepath.Join(dir, "pyenv-win", "shims", "python-missing.bat")
+		if err := os.WriteFile(failShim, []byte("@echo off\r\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		baseTime := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+		curTime := baseTime
+		python3ProbeMu.Lock()
+		prevNow := python3ProbeNow
+		python3ProbeNow = func() time.Time { return curTime }
+		python3ProbeMu.Unlock()
+		defer func() {
+			python3ProbeMu.Lock()
+			python3ProbeNow = prevNow
+			python3ProbeMu.Unlock()
+		}()
+
+		t.Setenv("PYENV_VERSION", "")
+		calls := 0
+		shimRunner := func(_ context.Context, _ string, _ []string) python3ProbeOutcome {
+			calls++
+			if os.Getenv("PYENV_VERSION") == "3.13.0" {
+				return python3ProbeOutcome{ok: true, resolvedExe: filepath.Join(dir, "v313", "python.exe"), cacheable: true}
+			}
+			return python3ProbeOutcome{ok: false, cacheable: true}
+		}
+		// First definitive failure is cached for 45s.
+		if _, ok := probePython3ExecutableWith(context.Background(), failShim, nil, os.Stat, shimRunner); ok || calls != 1 {
+			t.Fatalf("first probe expected failure (calls=1), got ok=%v calls=%d", ok, calls)
+		}
+		// Within TTL, cached failure avoids re-spawning the shim.
+		curTime = baseTime.Add(20 * time.Second)
+		if _, ok := probePython3ExecutableWith(context.Background(), failShim, nil, os.Stat, shimRunner); ok || calls != 1 {
+			t.Fatalf("expected cached shim failure within TTL (calls=1), got ok=%v calls=%d", ok, calls)
+		}
+		// After TTL expires, shim is probed again.
+		curTime = baseTime.Add(dynamicShimFailCacheTTL + time.Second)
+		if _, ok := probePython3ExecutableWith(context.Background(), failShim, nil, os.Stat, shimRunner); ok || calls != 2 {
+			t.Fatalf("expected re-probe after TTL expiry (calls=2), got ok=%v calls=%d", ok, calls)
+		}
+		// Changing PYENV_VERSION immediately bypasses the cached failure and succeeds.
+		t.Setenv("PYENV_VERSION", "3.13.0")
+		gotExe, ok := probePython3ExecutableWith(context.Background(), failShim, nil, os.Stat, shimRunner)
+		if !ok || !strings.HasSuffix(gotExe, filepath.Join("v313", "python.exe")) || calls != 3 {
+			t.Fatalf("expected immediate re-probe on PYENV_VERSION change (calls=3), got exe=%q ok=%v calls=%d", gotExe, ok, calls)
+		}
+	})
+
+	// 6. Plugin executable guard rejects Windows .cmd/.bat binaries.
 	if err := validatePluginExecutableForOS("windows", `C:\tools\plugin.cmd`); err == nil {
 		t.Fatal("expected Windows .cmd plugin executable to be rejected")
 	}

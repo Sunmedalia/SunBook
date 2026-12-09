@@ -166,6 +166,9 @@ type Resolver struct {
 	probedDirs   []ProbedDir
 	probeRunning bool
 	probeDone    chan struct{}
+
+	// goos optionally overrides runtime.GOOS for cross-OS unit tests.
+	goos string
 }
 
 // NewResolver constructs a Resolver with cfg.
@@ -412,6 +415,10 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 	}
 
 	allowBatch := !req.DisallowBatch
+	targetOS := r.goos
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
 
 	// Tier 1: Explicit path candidates (absolute, ~/, or containing path separator).
 	type indexedCandidate struct {
@@ -456,7 +463,7 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 				}
 				expanded = filepath.Join(absWorkspaceRoot, expanded)
 			}
-			if found, ok := checkExecutablePathWithOptions(expanded, allowBatch); ok {
+			if found, ok := checkExecutablePathForOS(targetOS, expanded, allowBatch, os.Stat); ok {
 				return finish(idx, c, found, SourceExplicit, detail, nil), nil
 			}
 			attempts = append(attempts, Attempt{
@@ -485,7 +492,7 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 		}
 		for _, ic := range bare {
 			for _, sd := range dirs {
-				if found, ok := findInDirWithOptions(sd.Dir, ic.cand.Command, allowBatch); ok {
+				if found, ok := findInDirForOS(targetOS, sd.Dir, ic.cand.Command, allowBatch); ok {
 					detail := sd.Detail
 					if ic.index == 0 && overrideOrigin != "" {
 						if detail != "" {
@@ -834,16 +841,18 @@ func hasCmdMetachar(s string) bool {
 			return true
 		}
 		switch r {
-		case '&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '`':
+		case '&', '|', '<', '>', '^', '%', '"':
 			return true
 		}
 	}
 	return false
 }
 
-// ValidateBatchExec rejects Windows .cmd/.bat invocations whose command path or
-// arguments contain cmd.exe metacharacters, mitigating BatBadBut argument
-// splitting and command injection when invoking npm/Mason/Scoop batch shims.
+// ValidateBatchExec rejects Windows .cmd/.bat invocations whose arguments
+// contain cmd.exe metacharacters, mitigating BatBadBut argument splitting and
+// command injection when invoking npm/Mason/Scoop batch shims. The command path
+// itself is quoted by CreateProcess and is not rejected for paths such as
+// "C:\Program Files (x86)\...".
 func ValidateBatchExec(command string, args []string) error {
 	return ValidateBatchExecForOS(runtime.GOOS, command, args)
 }
@@ -852,9 +861,6 @@ func ValidateBatchExec(command string, args []string) error {
 func ValidateBatchExecForOS(goos, command string, args []string) error {
 	if goos != "windows" || !IsWindowsBatch(command) {
 		return nil
-	}
-	if hasCmdMetachar(command) {
-		return fmt.Errorf("refusing to invoke Windows batch script %q: path contains cmd.exe metacharacters", filepath.Base(command))
 	}
 	for _, arg := range args {
 		if hasCmdMetachar(arg) {
@@ -865,22 +871,18 @@ func ValidateBatchExecForOS(goos, command string, args []string) error {
 }
 
 func findInDir(dir, name string) (string, bool) {
-	return findInDirWithOptions(dir, name, true)
+	return findInDirForOS(runtime.GOOS, dir, name, true)
 }
 
-func findInDirWithOptions(dir, name string, allowBatch bool) (string, bool) {
+func findInDirForOS(goos, dir, name string, allowBatch bool) (string, bool) {
 	if dir == "" || name == "" || !filepath.IsAbs(dir) {
 		return "", false
 	}
-	return checkExecutablePathWithOptions(filepath.Join(dir, name), allowBatch)
+	return checkExecutablePathForOS(goos, filepath.Join(dir, name), allowBatch, os.Stat)
 }
 
 func checkExecutablePath(path string) (string, bool) {
-	return checkExecutablePathWithOptions(path, true)
-}
-
-func checkExecutablePathWithOptions(path string, allowBatch bool) (string, bool) {
-	return checkExecutablePathForOS(runtime.GOOS, path, allowBatch, os.Stat)
+	return checkExecutablePathForOS(runtime.GOOS, path, true, os.Stat)
 }
 
 func checkExecutablePathForOS(goos, path string, allowBatch bool, statFn func(string) (os.FileInfo, error)) (string, bool) {
@@ -906,7 +908,8 @@ func checkExecutablePathForOS(goos, path string, allowBatch bool, statFn func(st
 			// On Windows, prefer executable extensions ahead of an extensionless
 			// file so npm/Mason/Scoop directories containing both a POSIX sh shim
 			// and a Windows entry select the Windows entry. Callers that never
-			// execute batch wrappers pass DisallowBatch to skip .cmd/.bat.
+			// execute batch wrappers pass DisallowBatch to skip .cmd/.bat and
+			// extensionless POSIX shims so later PATH directories can supply .exe.
 			exts := []string{".exe", ".cmd", ".bat", ".com"}
 			if !allowBatch {
 				exts = []string{".exe", ".com"}
@@ -916,6 +919,9 @@ func checkExecutablePathForOS(goos, path string, allowBatch bool, statFn func(st
 				if isExec(cand) {
 					return cand, true
 				}
+			}
+			if !allowBatch {
+				return "", false
 			}
 		}
 	}

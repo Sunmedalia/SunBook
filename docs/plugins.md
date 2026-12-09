@@ -307,6 +307,8 @@ AI Explain 以一条固定消息执行真实聊天补全，检查配置、连接
 - 命令响应可返回 `terminal` 对象（不能与 `edits` 或 `preview` 同时使用），字段见 [result-v1.schema.json](plugins/result-v1.schema.json)：
   - `text`（必填）：待发送的 UTF-8 文本，最多 256 KiB，不含 NUL。宿主在写入 PTY 前自动移除原始 ESC、Bracketed Paste 结束标记（`\x1b[200~`/`\x1b[201~`）及不安全控制字符，保留 Tab、换行和 Unicode。
   - `agentText`（可选）：当目标终端被识别为 AI Agent（如 Claude Code、Codex、Gemini CLI、OpenCode、Aider、Goose 等，或列入 `agentTerminalIds`）时优先使用的替代文本，适用于多终端选择弹窗按目标自动切换格式。
+  - `shellTexts`（可选）：按 Shell 族提供差异化投递文本的对象，仅允许键 `"posix"`、`"powershell"`、`"cmd"`，每个值均为非空 UTF-8 文本（最多 256 KiB，不含 NUL）。宿主对非 Agent 目标终端的 `shell` 名称取基名、去掉前导 `-` 及 `.exe` 后缀并转小写后映射：`bash`/`zsh`/`sh`/`fish`/`ash`/`dash`/`ksh`/`csh`/`tcsh` → `posix`，`pwsh`/`powershell` → `powershell`，`cmd` → `cmd`；无法识别的 Shell 回退使用 `text`。同样适用于 `startIfNeeded` 新建终端（按宿主 `effectiveShell()` 映射）。
+  - `shellErrors`（可选）：按同一套 Shell 族键（`"posix"`、`"powershell"`、`"cmd"`）声明拒绝向某类 Shell 投递的原因，每个值均为单行非空 UTF-8 文本（最多 1024 字节，不含控制字符）。对于非 Agent 目标，`shellErrors[family]` 优先于 `shellTexts[family]`，命中时宿主在选择器中标注不兼容并在选中或新建该类 Shell 时拒绝发送并提示原因（不影响其他兼容终端或 Agent 正常投递）。
   - `terminalId`（可选）：指定目标终端会话编号；省略或为 `0` 时按 `targetMode` / 当前活动终端解析。
   - `agentTerminalIds`（可选）：最多 64 个正整数终端编号，用于插件补充标记自定义 Agent 终端，使其在多终端选择弹窗中按 Agent 筛选、标注并使用 `agentText`。
   - `targetMode`（可选）：`auto`、`agent` 或 `shell`。设为 `agent` 时优先定位当前正在运行的 Agent 终端；多个 Agent 同时运行时仅列出 Agent 供选择。

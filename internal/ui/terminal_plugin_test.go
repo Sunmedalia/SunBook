@@ -11,6 +11,7 @@ import (
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/plugin"
+	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 )
 
@@ -677,5 +678,50 @@ func TestPayloadForTargetResolvesAgentShellTextsAndShellErrors(t *testing.T) {
 	joinedBody := strings.Join(appPwsh.modal.Body, "\n")
 	if !strings.Contains(joinedBody, `'C:\My Name\a.go'`) {
 		t.Fatalf("expected new pwsh terminal preview to use PowerShell ShellTexts, got:\n%s", joinedBody)
+	}
+
+	// choosePluginTerminal previews the active/first compatible candidate's shell
+	// payload with a per-target note and marks "+ Start New Terminal" when
+	// a.effectiveShell() hits ShellErrors.
+	actChooser := &plugin.TerminalAction{
+		Text:          "generic-fallback ",
+		AgentText:     "@agent-ref ",
+		StartIfNeeded: true,
+		ShellTexts: map[string]string{
+			"posix":      `'/c/My Name/a.go' `,
+			"powershell": `'C:\My Name\a.go' `,
+		},
+		ShellErrors: map[string]string{
+			"cmd": "cannot quote % for cmd.exe",
+		},
+	}
+	appChooser := newConfiguredTestApp(t, config.Default(), "")
+	appChooser.cfg.Shell = `C:\Windows\System32\cmd.exe`
+	bashTab := &terminalTab{id: 1}
+	cmdTab := &terminalTab{id: 2}
+	appChooser.terminalActive = bashTab
+	appChooser.choosePluginTerminal([]runningTerminal{
+		{tab: cmdTab, info: terminal.Inspection{Shell: "cmd.exe", Foreground: "cmd.exe"}},
+		{tab: bashTab, info: terminal.Inspection{Shell: "bash.exe", Foreground: "bash.exe"}},
+	}, actChooser, out, "", "editor")
+	if appChooser.modal == nil {
+		t.Fatal("expected chooser modal")
+	}
+	chooserBody := strings.Join(appChooser.modal.Body, "\n")
+	if !strings.Contains(chooserBody, `'/c/My Name/a.go'`) || !strings.Contains(chooserBody, "quoted per target shell") {
+		t.Fatalf("expected chooser preview to show active bash ShellTexts and per-shell note, got:\n%s", chooserBody)
+	}
+	foundNewUnsupported := false
+	foundCmdUnsupported := false
+	for _, it := range appChooser.modal.Items {
+		if it.Label == "+ Start New Terminal" && strings.Contains(it.Detail, "unsupported path for shell") {
+			foundNewUnsupported = true
+		}
+		if strings.HasPrefix(it.Label, "2 ·") && strings.Contains(it.Detail, "unsupported path for shell") {
+			foundCmdUnsupported = true
+		}
+	}
+	if !foundNewUnsupported || !foundCmdUnsupported {
+		t.Fatalf("expected unsupported marker on cmd entry and + Start New Terminal, items=%+v", appChooser.modal.Items)
 	}
 }

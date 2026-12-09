@@ -515,9 +515,13 @@ func (a *App) choosePluginTerminal(candidates []runningTerminal, act *plugin.Ter
 		})
 	}
 	if act.StartIfNeeded {
+		newDetail := "Open a new SunBook shell session and send content"
+		if _, shellErr := payloadForTarget(a.effectiveShell(), false, act); shellErr != "" {
+			newDetail += " · unsupported path for shell"
+		}
 		items = append(items, item{
 			Label:  "+ Start New Terminal",
-			Detail: "Open a new SunBook shell session and send content",
+			Detail: newDetail,
 			Action: func() { a.confirmStartAndDeliver(act, out, true, originFocus) },
 		})
 	}
@@ -534,7 +538,7 @@ func (a *App) choosePluginTerminal(candidates []runningTerminal, act *plugin.Ter
 	} else {
 		a.modal.Subtitle = "Choose a SunBook terminal or agent input box"
 	}
-	a.modal.Body = terminalPayloadPreview(act)
+	a.modal.Body = terminalPayloadPreview(sorted, act)
 }
 
 func (a *App) deliverToTerminal(tab *terminalTab, info terminal.Inspection, payload string, act *plugin.TerminalAction, out *pluginOutcome, chosenManually, allowUnbracketedMultiline bool, originFocus string) {
@@ -640,12 +644,30 @@ func terminalTargetDescription(tabID int, info terminal.Inspection, agent bool) 
 	return fmt.Sprintf("Terminal %d (%s)", tabID, name)
 }
 
-func terminalPayloadPreview(act *plugin.TerminalAction) []string {
-	sample := terminal.SanitizeInput(act.Text)
-	if sample == "" && act.AgentText != "" {
-		sample = terminal.SanitizeInput(act.AgentText)
+func terminalPayloadPreview(candidates []runningTerminal, act *plugin.TerminalAction) []string {
+	var raw string
+	for _, rt := range candidates {
+		if rt.tab == nil {
+			continue
+		}
+		p, errMsg := payloadForTarget(rt.info.Shell, isTargetAgent(rt.tab.id, rt.info, act), act)
+		if errMsg == "" && p != "" {
+			raw = p
+			break
+		}
 	}
-	return terminalPayloadPreviewForText(sample, act.Submit)
+	if raw == "" {
+		raw = act.Text
+		if raw == "" {
+			raw = act.AgentText
+		}
+	}
+	sample := terminal.SanitizeInput(raw)
+	body := terminalPayloadPreviewForText(sample, act.Submit)
+	if len(body) > 0 && (len(act.ShellTexts) > 0 || len(act.ShellErrors) > 0) {
+		body[0] += " · quoted per target shell"
+	}
+	return body
 }
 
 func terminalPayloadPreviewForText(sample string, submit bool) []string {

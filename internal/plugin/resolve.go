@@ -113,16 +113,20 @@ func prioritizeNonWindowsApps(paths []string) []string {
 	return append(regular, storeApps...)
 }
 
+const dynamicShimFailCacheTTL = 45 * time.Second
+
 type python3ProbeKey struct {
 	path    string
 	extra   string
 	size    int64
 	modNano int64
+	envSig  string
 }
 
 type python3ProbeEntry struct {
 	ok          bool
 	resolvedExe string
+	expiresAt   time.Time
 }
 
 type python3ProbeOutcome struct {
@@ -134,7 +138,19 @@ type python3ProbeOutcome struct {
 var (
 	python3ProbeMu    sync.Mutex
 	python3ProbeCache = map[python3ProbeKey]python3ProbeEntry{}
+	python3ProbeNow   = time.Now
 )
+
+func python3DynamicShimEnvSignature() string {
+	return strings.Join([]string{
+		os.Getenv("PYENV_VERSION"),
+		os.Getenv("PYENV_ROOT"),
+		os.Getenv("PYENV_HOME"),
+		os.Getenv("PY_PYTHON"),
+		os.Getenv("PY_PYTHON3"),
+		os.Getenv("CONDA_PREFIX"),
+	}, "\x00")
+}
 
 func resolveWindowsPython3(ctx context.Context) (string, []string, bool) {
 	return resolveWindowsPython3With(
@@ -344,9 +360,11 @@ func probePython3ExecutableWith(
 	if err != nil || info == nil || info.IsDir() {
 		return "", false
 	}
-	// Never cache dynamic shims/launchers (pyenv-win, scoop shims, py -3) so
-	// switching versions (pyenv global, PYENV_VERSION, uninstalling an old
-	// interpreter) takes effect on the next plugin start without restarting.
+	// Never cache successful unwraps of dynamic shims/launchers (pyenv-win,
+	// scoop shims, py -3) so switching versions or uninstalling an old
+	// interpreter takes effect immediately. Definitive shim failures (non-zero
+	// exit) are cached briefly (45s, keyed by version env vars) so crash-restarts
+	// do not repeatedly re-spawn broken shims.
 	dynamicShim := isDynamicPythonShim(path, extraArgs, "")
 	key := python3ProbeKey{
 		path:    strings.ToLower(filepath.Clean(path)),
@@ -354,26 +372,41 @@ func probePython3ExecutableWith(
 		size:    info.Size(),
 		modNano: info.ModTime().UnixNano(),
 	}
-	if !dynamicShim {
-		python3ProbeMu.Lock()
-		if cached, ok := python3ProbeCache[key]; ok {
+	if dynamicShim {
+		key.envSig = python3DynamicShimEnvSignature()
+	}
+
+	python3ProbeMu.Lock()
+	now := python3ProbeNow()
+	if cached, ok := python3ProbeCache[key]; ok {
+		if !cached.expiresAt.IsZero() && !now.Before(cached.expiresAt) {
+			delete(python3ProbeCache, key)
+		} else if !dynamicShim || !cached.ok {
 			python3ProbeMu.Unlock()
 			return cached.resolvedExe, cached.ok
 		}
-		python3ProbeMu.Unlock()
 	}
+	python3ProbeMu.Unlock()
 
 	outcome := runner(ctx, path, extraArgs)
-	if outcome.cacheable && !dynamicShim && !isDynamicPythonShim(path, extraArgs, outcome.resolvedExe) {
-		python3ProbeMu.Lock()
-		if len(python3ProbeCache) >= 64 {
-			clear(python3ProbeCache)
+	if outcome.cacheable {
+		isShim := dynamicShim || isDynamicPythonShim(path, extraArgs, outcome.resolvedExe)
+		if !isShim || !outcome.ok {
+			python3ProbeMu.Lock()
+			now = python3ProbeNow()
+			if len(python3ProbeCache) >= 64 {
+				clear(python3ProbeCache)
+			}
+			entry := python3ProbeEntry{
+				ok:          outcome.ok,
+				resolvedExe: outcome.resolvedExe,
+			}
+			if isShim {
+				entry.expiresAt = now.Add(dynamicShimFailCacheTTL)
+			}
+			python3ProbeCache[key] = entry
+			python3ProbeMu.Unlock()
 		}
-		python3ProbeCache[key] = python3ProbeEntry{
-			ok:          outcome.ok,
-			resolvedExe: outcome.resolvedExe,
-		}
-		python3ProbeMu.Unlock()
 	}
 	return outcome.resolvedExe, outcome.ok
 }

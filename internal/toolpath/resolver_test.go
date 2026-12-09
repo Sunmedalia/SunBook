@@ -512,7 +512,10 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 	if !ok || gotWin != cmdShim {
 		t.Fatalf("windows checkExecutablePath = (%q, %v), want (%q, true)", gotWin, ok, cmdShim)
 	}
-	// When allowBatch is false, .cmd/.bat are skipped (both auto-resolved and explicit).
+	// When allowBatch is false, .cmd/.bat and extensionless POSIX sh shims are both skipped.
+	if gotNoBatch, ok := checkExecutablePathForOS("windows", shShim, false, os.Stat); ok || gotNoBatch != "" {
+		t.Fatalf("windows DisallowBatch extensionless sh shim + .cmd = (%q, %v), want empty/false", gotNoBatch, ok)
+	}
 	if gotNoBatch, ok := checkExecutablePathForOS("windows", cmdShim, false, os.Stat); ok || gotNoBatch != "" {
 		t.Fatalf("windows DisallowBatch explicit .cmd = (%q, %v), want empty/false", gotNoBatch, ok)
 	}
@@ -558,10 +561,67 @@ func TestCheckExecutablePathForOSWindowsPrefersExecExtensions(t *testing.T) {
 	}
 }
 
+func TestResolverWindowsDisallowBatchSkipsPOSIXShimAndFindsLaterExe(t *testing.T) {
+	npmDir := t.TempDir()
+	nativeDir := t.TempDir()
+	// Earlier directory mimics %APPDATA%\npm containing POSIX sh shim + .cmd + .ps1 (no .exe).
+	for _, name := range []string{"foo", "foo.cmd", "foo.ps1"} {
+		if err := os.WriteFile(filepath.Join(npmDir, name), []byte("shim"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nativeExe := filepath.Join(nativeDir, "foo.exe")
+	if err := os.WriteFile(nativeExe, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewResolver(ResolverConfig{
+		ExtraPaths:         []string{npmDir, nativeDir},
+		ShellProbeMode:     ShellProbeOff,
+		DisableSystemProbe: true,
+	})
+	r.goos = "windows"
+
+	// With DisallowBatch, Resolve skips both foo (POSIX shim) and foo.cmd in npmDir
+	// and finds nativeDir/foo.exe instead.
+	res, err := r.Resolve(ResolveRequest{
+		Primary:       Candidate{Command: "foo"},
+		DisallowBatch: true,
+	})
+	if err != nil {
+		t.Fatalf("expected later foo.exe to be found, got err=%v", err)
+	}
+	if res.Path != nativeExe {
+		t.Fatalf("Resolve(DisallowBatch=true) = %q, want %q", res.Path, nativeExe)
+	}
+
+	// If no .exe exists anywhere, DisallowBatch returns ErrNotFound instead of the POSIX sh shim.
+	rOnlyShim := NewResolver(ResolverConfig{
+		ExtraPaths:         []string{npmDir},
+		ShellProbeMode:     ShellProbeOff,
+		DisableSystemProbe: true,
+	})
+	rOnlyShim.goos = "windows"
+	if res, err := rOnlyShim.Resolve(ResolveRequest{
+		Primary:       Candidate{Command: "foo"},
+		DisallowBatch: true,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when only POSIX sh shim + .cmd exist, got res=%+v err=%v", res, err)
+	}
+}
+
 func TestValidateBatchExecForOS(t *testing.T) {
-	// Safe arguments to npm/Mason .cmd/.bat shims pass.
+	// Safe arguments to npm/Mason .cmd/.bat shims pass, including ordinary Windows
+	// paths with spaces, parentheses, and exclamation marks, plus batch shims under
+	// C:\Program Files (x86)\...
 	if err := ValidateBatchExecForOS("windows", `C:\Users\alice\AppData\Roaming\npm\pyright-langserver.cmd`, []string{"--stdio"}); err != nil {
 		t.Fatalf("expected safe .cmd args to pass, got %v", err)
+	}
+	if err := ValidateBatchExecForOS("windows", `C:\Program Files (x86)\nodejs\npm.cmd`, []string{"install", "--prefix", `C:\Users\me\proj (1)`}); err != nil {
+		t.Fatalf("expected Program Files (x86) batch path and proj (1) arg to pass, got %v", err)
+	}
+	if err := ValidateBatchExecForOS("windows", `C:\Users\alice\AppData\Roaming\npm\prettier.cmd`, []string{"--stdin-filepath", `C:\Users\me\proj (1)\Foo (copy).ts`}); err != nil {
+		t.Fatalf("expected parenthesized formatter filepath to pass, got %v", err)
 	}
 	if err := ValidateBatchExecForOS("windows", `C:\tools\jdtls\bin\jdtls.bat`, []string{"-data", `C:\Users\My Name\AppData\Local\SunBook\lsp\jdtls\abc123`, "--jvm-arg=-Xmx2G"}); err != nil {
 		t.Fatalf("expected safe jdtls .bat args to pass, got %v", err)
@@ -574,26 +634,22 @@ func TestValidateBatchExecForOS(t *testing.T) {
 	if err := ValidateBatchExecForOS("linux", `/tmp/tool.cmd`, []string{"a&b"}); err != nil {
 		t.Fatalf("linux should not be blocked by windows batch guard, got %v", err)
 	}
-	// Unsafe cmd.exe metacharacters in args or batch command path must be rejected on Windows.
+	// Unsafe cmd.exe metacharacters in args must be rejected on Windows.
 	unsafeArgs := []string{
 		`C:\proj\a&calc\f`,
 		`C:\proj\a|whoami`,
 		`C:\proj\a^b`,
 		`C:\proj\%COMSPEC%\f`,
-		`C:\proj\!VAR!\f`,
 		`C:\proj\a>out`,
 		`C:\proj\a<in`,
 		`C:\proj\a"b`,
-		`C:\proj\a(b)`,
-		"C:\\proj\\a`b",
 		"C:\\proj\\a\nb",
+		"C:\\proj\\a\rb",
+		"C:\\proj\\a\x00b",
 	}
 	for _, arg := range unsafeArgs {
 		if err := ValidateBatchExecForOS("windows", `C:\npm\pyright-langserver.cmd`, []string{"--root", arg}); err == nil {
 			t.Fatalf("expected unsafe batch arg %q to be rejected", arg)
 		}
-	}
-	if err := ValidateBatchExecForOS("windows", `C:\Users\a&calc\npm\tool.cmd`, []string{"--stdio"}); err == nil {
-		t.Fatal("expected unsafe batch command path to be rejected")
 	}
 }
