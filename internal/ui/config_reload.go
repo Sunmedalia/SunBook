@@ -120,7 +120,8 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		!reflect.DeepEqual(prev.Agents, next.Agents) ||
 		!reflect.DeepEqual(prev.AgentReview, next.AgentReview) ||
 		!reflect.DeepEqual(prev.NativeAgent, next.NativeAgent) ||
-		!maps.Equal(prev.AgentSecrets, next.AgentSecrets)
+		!maps.Equal(prev.AgentSecrets, next.AgentSecrets) ||
+		!reflect.DeepEqual(prev.AgentMCPSecrets, next.AgentMCPSecrets)
 	remoteWatcherChanged := prev.EffectiveSSHRemoteWatcher() != next.EffectiveSSHRemoteWatcher()
 	autoForwardChanged := prev.EffectiveSSHAutoForwardPorts() != next.EffectiveSSHAutoForwardPorts()
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||

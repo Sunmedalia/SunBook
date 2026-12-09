@@ -1,0 +1,688 @@
+package tools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"sunbook/internal/config"
+	"sunbook/internal/workspace"
+)
+
+const (
+	MCPStateDisabled     = "disabled"
+	MCPStateDisconnected = "disconnected"
+	MCPStateConnecting   = "connecting"
+	MCPStateConnected    = "connected"
+	MCPStateError        = "error"
+)
+
+// MCPServerStatus captures the live connection state and capabilities of one MCP server.
+type MCPServerStatus struct {
+	ID            string
+	Source        string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
+	Config        config.MCPServerConfig
+	State         string
+	ServerName    string
+	ServerVersion string
+	Capabilities  MCPServerCapabilities
+	Tools         []MCPToolDescriptor
+	Resources     []MCPResourceDescriptor
+	Prompts       []MCPPromptDescriptor
+	LastError     string
+	StderrTail    string
+	ConnectedAt   time.Time
+}
+
+// MCPTestResult reports the outcome of a standalone MCP server smoke test.
+type MCPTestResult struct {
+	ServerID     string
+	ServerInfo   MCPServerInfo
+	Capabilities MCPServerCapabilities
+	Tools        []MCPToolDescriptor
+	Resources    []MCPResourceDescriptor
+	Prompts      []MCPPromptDescriptor
+	StderrTail   string
+	Elapsed      time.Duration
+	Err          error
+}
+
+type managedMCPServer struct {
+	entry       config.DiscoveredMCPServer
+	secrets     map[string]string
+	fingerprint string
+	client      *MCPClient
+	status      MCPServerStatus
+}
+
+// MCPManager manages the lifecycle, dynamic tool registration, resources, and prompts
+// of all configured global and trusted-workspace MCP servers for one session.
+type MCPManager struct {
+	mu             sync.Mutex
+	registry       *Registry
+	secretEnvNames []string
+	httpTransport  http.RoundTripper
+	onChange       func([]MCPServerStatus)
+	servers        map[string]*managedMCPServer
+}
+
+// NewMCPManager creates an MCPManager bound to reg.
+func NewMCPManager(reg *Registry, secretEnvNames []string, onChange func([]MCPServerStatus)) *MCPManager {
+	return &MCPManager{
+		registry:       reg,
+		secretEnvNames: append([]string(nil), secretEnvNames...),
+		onChange:       onChange,
+		servers:        make(map[string]*managedMCPServer),
+	}
+}
+
+// DiscoverWorkspaceMCP reads project-level .mcp.json and .sunbook/mcp.json (in order,
+// with .sunbook/mcp.json taking precedence). Callers must ONLY invoke this for trusted workspaces.
+func DiscoverWorkspaceMCP(ctx context.Context, backend workspace.Backend, root string, isRemote bool) []config.DiscoveredMCPServer {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readRel := func(rel string) ([]byte, bool) {
+		var abs string
+		if isRemote {
+			abs = strings.TrimRight(root, "/") + "/" + strings.TrimLeft(rel, "/")
+		} else {
+			abs = filepath.Join(root, filepath.FromSlash(rel))
+		}
+		if backend != nil {
+			prev, err := backend.ReadPreview(ctx, abs, 128*1024)
+			if err != nil || len(prev.Data) == 0 {
+				return nil, false
+			}
+			return prev.Data, true
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil || len(data) == 0 {
+			return nil, false
+		}
+		return data, true
+	}
+
+	var batches [][]config.DiscoveredMCPServer
+	for _, rel := range []string{".mcp.json", ".sunbook/mcp.json"} {
+		data, ok := readRel(rel)
+		if !ok {
+			continue
+		}
+		source := "workspace:" + rel
+		parsed, err := config.ParseMCPConfigFile(data, source)
+		if err != nil {
+			batches = append(batches, []config.DiscoveredMCPServer{{
+				ID:     rel,
+				Source: source,
+				Error:  err.Error(),
+			}})
+			continue
+		}
+		if len(parsed) > 0 {
+			batches = append(batches, parsed)
+		}
+	}
+	if len(batches) == 0 {
+		return nil
+	}
+	return config.MergeMCPServers(nil, batches...)
+}
+
+// Reconcile synchronizes live MCP connections with targetEntries.
+// Unchanged healthy connections are kept alive; removed/disabled/changed servers
+// are cleanly disconnected and their tools unregistered before reconnecting.
+func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.DiscoveredMCPServer, mcpSecrets map[string]map[string]string) []string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetByID := make(map[string]config.DiscoveredMCPServer, len(targetEntries))
+	for _, e := range targetEntries {
+		targetByID[e.ID] = e
+	}
+
+	var (
+		toClose   []*MCPClient
+		toConnect []string
+		notes     []string
+	)
+
+	m.mu.Lock()
+	// 1. Remove servers no longer in targetEntries.
+	for id, srv := range m.servers {
+		if _, ok := targetByID[id]; !ok {
+			if srv.client != nil {
+				toClose = append(toClose, srv.client)
+			}
+			m.unregisterServerToolsLocked(id)
+			delete(m.servers, id)
+		}
+	}
+
+	// 2. Reconcile existing & new entries.
+	for _, entry := range targetEntries {
+		secrets := cloneStringMap(mcpSecrets[entry.ID])
+		fp := mcpEntryFingerprint(entry, secrets)
+		existing := m.servers[entry.ID]
+
+		if entry.Error != "" {
+			if existing != nil && existing.client != nil {
+				toClose = append(toClose, existing.client)
+				m.unregisterServerToolsLocked(entry.ID)
+			}
+			m.servers[entry.ID] = &managedMCPServer{
+				entry:       entry,
+				secrets:     secrets,
+				fingerprint: fp,
+				status: MCPServerStatus{
+					ID:        entry.ID,
+					Source:    entry.Source,
+					Config:    entry.Config,
+					State:     MCPStateError,
+					LastError: entry.Error,
+				},
+			}
+			notes = append(notes, fmt.Sprintf("MCP %s config error: %s", entry.ID, entry.Error))
+			continue
+		}
+
+		if entry.Config.Disabled {
+			if existing != nil && existing.client != nil {
+				toClose = append(toClose, existing.client)
+				m.unregisterServerToolsLocked(entry.ID)
+			}
+			m.servers[entry.ID] = &managedMCPServer{
+				entry:       entry,
+				secrets:     secrets,
+				fingerprint: fp,
+				status: MCPServerStatus{
+					ID:     entry.ID,
+					Source: entry.Source,
+					Config: entry.Config,
+					State:  MCPStateDisabled,
+				},
+			}
+			continue
+		}
+
+		// Keep healthy unchanged connections intact.
+		if existing != nil && existing.fingerprint == fp && existing.client != nil && existing.status.State == MCPStateConnected {
+			existing.entry = entry
+			existing.status.Source = entry.Source
+			continue
+		}
+
+		if existing != nil && existing.client != nil {
+			toClose = append(toClose, existing.client)
+			m.unregisterServerToolsLocked(entry.ID)
+		}
+		m.servers[entry.ID] = &managedMCPServer{
+			entry:       entry,
+			secrets:     secrets,
+			fingerprint: fp,
+			status: MCPServerStatus{
+				ID:     entry.ID,
+				Source: entry.Source,
+				Config: entry.Config,
+				State:  MCPStateConnecting,
+			},
+		}
+		toConnect = append(toConnect, entry.ID)
+	}
+	m.syncResourceToolLocked()
+	m.mu.Unlock()
+
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+	m.notifyChanged()
+
+	for _, id := range toConnect {
+		if note, err := m.connectServer(ctx, id); err != nil {
+			notes = append(notes, fmt.Sprintf("MCP %s unavailable: %v", id, err))
+		} else if note != "" {
+			notes = append(notes, note)
+		}
+	}
+	return notes
+}
+
+// ReconnectOne disconnects (if connected) and reconnects server id.
+func (m *MCPManager) ReconnectOne(ctx context.Context, id string) (string, error) {
+	m.DisconnectOne(id)
+	m.mu.Lock()
+	srv, ok := m.servers[id]
+	if !ok {
+		m.mu.Unlock()
+		return "", fmt.Errorf("unknown MCP server %q", id)
+	}
+	if srv.entry.Config.Disabled {
+		m.mu.Unlock()
+		return "", fmt.Errorf("MCP server %q is disabled", id)
+	}
+	srv.status.State = MCPStateConnecting
+	srv.status.LastError = ""
+	m.mu.Unlock()
+	m.notifyChanged()
+	return m.connectServer(ctx, id)
+}
+
+// DisconnectOne closes server id and unregisters its tools.
+func (m *MCPManager) DisconnectOne(id string) {
+	m.mu.Lock()
+	srv := m.servers[id]
+	var cl *MCPClient
+	if srv != nil {
+		cl = srv.client
+		srv.client = nil
+		m.unregisterServerToolsLocked(id)
+		if srv.entry.Config.Disabled {
+			srv.status.State = MCPStateDisabled
+		} else {
+			srv.status.State = MCPStateDisconnected
+		}
+		srv.status.Tools = nil
+		srv.status.Resources = nil
+		srv.status.Prompts = nil
+		if cl != nil {
+			srv.status.StderrTail = cl.RecentStderr()
+		}
+		m.syncResourceToolLocked()
+	}
+	m.mu.Unlock()
+	if cl != nil {
+		_ = cl.Close()
+	}
+	m.notifyChanged()
+}
+
+func (m *MCPManager) connectServer(ctx context.Context, id string) (string, error) {
+	m.mu.Lock()
+	srv, ok := m.servers[id]
+	if !ok {
+		m.mu.Unlock()
+		return "", fmt.Errorf("unknown MCP server %q", id)
+	}
+	entry := srv.entry
+	secrets := cloneStringMap(srv.secrets)
+	fp := srv.fingerprint
+	secretEnvs := append([]string(nil), m.secretEnvNames...)
+	m.mu.Unlock()
+
+	client, err := ConnectMCPWithOptions(ctx, id, entry.Config, ConnectMCPOptions{
+		Secrets:        secrets,
+		SecretEnvNames: secretEnvs,
+		HTTPTransport:  m.httpTransport,
+	})
+	if err != nil {
+		m.mu.Lock()
+		if cur := m.servers[id]; cur != nil && cur.fingerprint == fp {
+			cur.status.State = MCPStateError
+			cur.status.LastError = err.Error()
+		}
+		m.mu.Unlock()
+		m.notifyChanged()
+		return "", err
+	}
+
+	caps := client.Capabilities()
+	info := client.ServerInfo()
+
+	var (
+		toolDescs []MCPToolDescriptor
+		resDescs  []MCPResourceDescriptor
+		prmDescs  []MCPPromptDescriptor
+	)
+	if list, lerr := client.ListTools(ctx); lerr == nil {
+		toolDescs = list
+	} else if caps.Tools || (!caps.Resources && !caps.Prompts) {
+		stderr := client.RecentStderr()
+		_ = client.Close()
+		m.mu.Lock()
+		if cur := m.servers[id]; cur != nil && cur.fingerprint == fp {
+			cur.status.State = MCPStateError
+			cur.status.LastError = fmt.Sprintf("tools/list failed: %v", lerr)
+			cur.status.StderrTail = stderr
+		}
+		m.mu.Unlock()
+		m.notifyChanged()
+		return "", fmt.Errorf("tools/list failed: %w", lerr)
+	}
+	if caps.Resources {
+		if list, rerr := client.ListResources(ctx); rerr == nil {
+			resDescs = list
+		}
+	}
+	if caps.Prompts {
+		if list, perr := client.ListPrompts(ctx); perr == nil {
+			prmDescs = list
+		}
+	}
+
+	m.mu.Lock()
+	cur := m.servers[id]
+	if cur == nil || cur.fingerprint != fp {
+		m.mu.Unlock()
+		_ = client.Close()
+		return "", nil
+	}
+	if cur.client != nil {
+		old := cur.client
+		go old.Close()
+	}
+	cur.client = client
+	cur.status = MCPServerStatus{
+		ID:            id,
+		Source:        entry.Source,
+		Config:        entry.Config,
+		State:         MCPStateConnected,
+		ServerName:    info.Name,
+		ServerVersion: info.Version,
+		Capabilities:  caps,
+		Tools:         toolDescs,
+		Resources:     resDescs,
+		Prompts:       prmDescs,
+		StderrTail:    client.RecentStderr(),
+		ConnectedAt:   time.Now(),
+	}
+	m.unregisterServerToolsLocked(id)
+	if m.registry != nil {
+		for _, d := range toolDescs {
+			m.registry.Register(MCPToolAdapter{Client: client, Desc: d})
+		}
+	}
+	m.syncResourceToolLocked()
+	m.mu.Unlock()
+	m.notifyChanged()
+
+	var capsSummary []string
+	capsSummary = append(capsSummary, fmt.Sprintf("%d tool(s)", len(toolDescs)))
+	if len(resDescs) > 0 {
+		capsSummary = append(capsSummary, fmt.Sprintf("%d resource(s)", len(resDescs)))
+	}
+	if len(prmDescs) > 0 {
+		capsSummary = append(capsSummary, fmt.Sprintf("%d prompt(s)", len(prmDescs)))
+	}
+	return fmt.Sprintf("MCP %s connected (%s)", id, strings.Join(capsSummary, ", ")), nil
+}
+
+func (m *MCPManager) unregisterServerToolsLocked(serverID string) {
+	if m.registry == nil {
+		return
+	}
+	m.registry.UnregisterWhere(func(t Tool) bool {
+		if adapter, ok := t.(MCPToolAdapter); ok {
+			return adapter.Desc.ServerID == serverID
+		}
+		return false
+	})
+}
+
+func (m *MCPManager) syncResourceToolLocked() {
+	if m.registry == nil {
+		return
+	}
+	hasResources := false
+	for _, srv := range m.servers {
+		if srv.client != nil && srv.status.State == MCPStateConnected && (srv.status.Capabilities.Resources || len(srv.status.Resources) > 0) {
+			hasResources = true
+			break
+		}
+	}
+	if hasResources {
+		m.registry.Register(MCPReadResourceTool{})
+	} else {
+		m.registry.Unregister("mcp_read_resource")
+	}
+}
+
+// Snapshot returns a sorted copy of every managed MCP server status.
+func (m *MCPManager) Snapshot() []MCPServerStatus {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]MCPServerStatus, 0, len(m.servers))
+	for _, srv := range m.servers {
+		st := srv.status
+		if srv.client != nil {
+			if tail := srv.client.RecentStderr(); tail != "" {
+				st.StderrTail = tail
+			}
+		}
+		st.Tools = append([]MCPToolDescriptor(nil), st.Tools...)
+		st.Resources = append([]MCPResourceDescriptor(nil), st.Resources...)
+		st.Prompts = append([]MCPPromptDescriptor(nil), st.Prompts...)
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// AllResources returns all resources advertised by currently connected MCP servers.
+func (m *MCPManager) AllResources() []MCPResourceDescriptor {
+	snaps := m.Snapshot()
+	var out []MCPResourceDescriptor
+	for _, s := range snaps {
+		if s.State == MCPStateConnected {
+			out = append(out, s.Resources...)
+		}
+	}
+	return out
+}
+
+// AllPrompts returns all prompts advertised by currently connected MCP servers.
+func (m *MCPManager) AllPrompts() []MCPPromptDescriptor {
+	snaps := m.Snapshot()
+	var out []MCPPromptDescriptor
+	for _, s := range snaps {
+		if s.State == MCPStateConnected {
+			out = append(out, s.Prompts...)
+		}
+	}
+	return out
+}
+
+// ReadResource reads uri from connected serverID.
+func (m *MCPManager) ReadResource(ctx context.Context, serverID, uri string) (string, string, error) {
+	m.mu.Lock()
+	srv := m.servers[serverID]
+	var cl *MCPClient
+	if srv != nil {
+		cl = srv.client
+	}
+	m.mu.Unlock()
+	if cl == nil {
+		return "", "", fmt.Errorf("MCP server %q is not connected", serverID)
+	}
+	return cl.ReadResource(ctx, uri)
+}
+
+// GetPrompt fetches prompt name from connected serverID.
+func (m *MCPManager) GetPrompt(ctx context.Context, serverID, name string, args map[string]string) (string, error) {
+	m.mu.Lock()
+	srv := m.servers[serverID]
+	var cl *MCPClient
+	if srv != nil {
+		cl = srv.client
+	}
+	m.mu.Unlock()
+	if cl == nil {
+		return "", fmt.Errorf("MCP server %q is not connected", serverID)
+	}
+	return cl.GetPrompt(ctx, name, args)
+}
+
+// CloseAll closes all managed MCP clients and unregisters their tools.
+func (m *MCPManager) CloseAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	var toClose []*MCPClient
+	for id, srv := range m.servers {
+		if srv.client != nil {
+			toClose = append(toClose, srv.client)
+			srv.client = nil
+		}
+		m.unregisterServerToolsLocked(id)
+	}
+	clear(m.servers)
+	m.syncResourceToolLocked()
+	m.mu.Unlock()
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+}
+
+func (m *MCPManager) notifyChanged() {
+	if m == nil || m.onChange == nil {
+		return
+	}
+	m.onChange(m.Snapshot())
+}
+
+// TestMCPServer performs a standalone connect + discovery check without modifying any live session.
+func TestMCPServer(ctx context.Context, id string, cfg config.MCPServerConfig, secrets map[string]string, secretEnvNames []string) MCPTestResult {
+	return TestMCPServerWithOptions(ctx, id, cfg, ConnectMCPOptions{
+		Secrets:        secrets,
+		SecretEnvNames: secretEnvNames,
+	})
+}
+
+// TestMCPServerWithOptions performs a standalone connect + discovery check with explicit ConnectMCPOptions.
+func TestMCPServerWithOptions(ctx context.Context, id string, cfg config.MCPServerConfig, opts ConnectMCPOptions) MCPTestResult {
+	start := time.Now()
+	res := MCPTestResult{ServerID: id}
+	if err := config.ValidateMCPServerConfig(id, cfg); err != nil {
+		res.Err = err
+		res.Elapsed = time.Since(start)
+		return res
+	}
+	cfg.Disabled = false
+	cl, err := ConnectMCPWithOptions(ctx, id, cfg, opts)
+	if err != nil {
+		res.Err = err
+		res.Elapsed = time.Since(start)
+		return res
+	}
+	defer cl.Close()
+	res.ServerInfo = cl.ServerInfo()
+	res.Capabilities = cl.Capabilities()
+	if list, lerr := cl.ListTools(ctx); lerr == nil {
+		res.Tools = list
+	} else if res.Capabilities.Tools || (!res.Capabilities.Resources && !res.Capabilities.Prompts) {
+		res.Err = fmt.Errorf("tools/list failed: %w", lerr)
+	}
+	if res.Capabilities.Resources {
+		if list, rerr := cl.ListResources(ctx); rerr == nil {
+			res.Resources = list
+		}
+	}
+	if res.Capabilities.Prompts {
+		if list, perr := cl.ListPrompts(ctx); perr == nil {
+			res.Prompts = list
+		}
+	}
+	res.StderrTail = cl.RecentStderr()
+	res.Elapsed = time.Since(start)
+	return res
+}
+
+// MCPReadResourceTool lets the agent read a resource exposed by a connected MCP server.
+type MCPReadResourceTool struct{}
+
+func (MCPReadResourceTool) Name() string   { return "mcp_read_resource" }
+func (MCPReadResourceTool) Kind() string   { return "read" }
+func (MCPReadResourceTool) ReadOnly() bool { return true }
+func (MCPReadResourceTool) Description() string {
+	return "Read a resource URI exposed by a connected MCP server."
+}
+func (MCPReadResourceTool) Schema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "server": {"type": "string", "description": "Connected MCP server ID"},
+    "uri": {"type": "string", "description": "Resource URI advertised by the MCP server"}
+  },
+  "required": ["server", "uri"],
+  "additionalProperties": false
+}`)
+}
+
+func (MCPReadResourceTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawMessage) ToolOutput {
+	var args struct {
+		Server string `json:"server"`
+		URI    string `json:"uri"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return ToolOutput{IsError: true, Title: "mcp_read_resource", Text: fmt.Sprintf("invalid arguments: %v", err)}
+	}
+	args.Server = strings.TrimSpace(args.Server)
+	args.URI = strings.TrimSpace(args.URI)
+	if args.Server == "" || args.URI == "" {
+		return ToolOutput{IsError: true, Title: "mcp_read_resource", Text: "both server and uri are required"}
+	}
+	if ec == nil || ec.ReadMCPResource == nil {
+		return ToolOutput{IsError: true, Title: "mcp_read_resource", Text: "MCP resource reader is unavailable"}
+	}
+	content, mime, err := ec.ReadMCPResource(ctx, args.Server, args.URI)
+	if err != nil {
+		return ToolOutput{IsError: true, Title: fmt.Sprintf("MCP %s read %s", args.Server, args.URI), Text: err.Error()}
+	}
+	shaped, spill := ShapeOutput(content, ec.ScratchDir, "mcp-res-"+args.Server, 16*1024)
+	header := ""
+	if mime != "" {
+		header = fmt.Sprintf("[MIME: %s]\n", mime)
+	}
+	return ToolOutput{
+		Title:     fmt.Sprintf("MCP %s: %s", args.Server, args.URI),
+		Text:      header + shaped,
+		SpillPath: spill,
+		Metadata:  map[string]any{"mcpServer": args.Server, "uri": args.URI},
+	}
+}
+
+func mcpEntryFingerprint(entry config.DiscoveredMCPServer, secrets map[string]string) string {
+	b, _ := json.Marshal(entry.Config)
+	h := sha256.New()
+	_, _ = h.Write([]byte(entry.ID + "\x00" + entry.Error + "\x00"))
+	_, _ = h.Write(b)
+	if len(secrets) > 0 {
+		keys := sortedKeys(secrets)
+		for _, k := range keys {
+			_, _ = h.Write([]byte("\x00" + k + "=" + secrets[k]))
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// ErrMCPNotConnected indicates an operation targeted an unconnected MCP server.
+var ErrMCPNotConnected = errors.New("mcp server not connected")

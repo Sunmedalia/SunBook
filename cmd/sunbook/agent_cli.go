@@ -95,10 +95,16 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	enc := json.NewEncoder(os.Stdout)
 	var outMu sync.Mutex // harness already serializes events; keep output writes atomic regardless
 
+	cfgDir := ""
+	if cfg.FilePath != "" {
+		cfgDir = filepath.Dir(cfg.FilePath)
+	}
 	sess, err := harness.NewSession(harness.Options{
 		AgentName:    "SunBook Native",
 		WorkspaceKey: ws,
+		ConfigDir:    cfgDir,
 		Config:       na,
+		MCPSecrets:   cfg.AgentMCPSecrets,
 		ProviderID:   provID,
 		ProviderCfg:  provCfg,
 		Provider:     provider,
@@ -129,6 +135,13 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		return 1, err
 	}
 	defer sess.Close()
+	if !host.ReadOnly() {
+		for _, note := range sess.ConnectMCPServers(ctx) {
+			if !opts.JSONOutput {
+				fmt.Fprintf(os.Stderr, "[mcp] %s\n", note)
+			}
+		}
+	}
 
 	stopReason, err := sess.Prompt(ctx, opts.Prompt, nil, nil)
 	if !opts.JSONOutput {

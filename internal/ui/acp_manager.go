@@ -18,6 +18,8 @@ import (
 	"sunbook/internal/acp"
 	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
+	"sunbook/internal/agent/skills"
+	"sunbook/internal/agent/tools"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/review"
@@ -28,11 +30,13 @@ import (
 
 const (
 	acpRenderDebounce       = 66 * time.Millisecond
+	acpAnimTickInterval     = 220 * time.Millisecond
 	acpDefaultPermTimeout   = 10 * time.Minute
 	acpMaxTranscriptBytes   = 8 << 20 // 8 MiB soft transcript memory cap
 	acpDefaultTermOutLimit  = 256 * 1024
 	acpMinPanelWidth        = 32
 	acpDefaultPanelWidthPct = 38
+	acpMaxInputHistory      = 50
 )
 
 // acpCancelAckTimeout is the maximum time to wait for an ACP agent to conclude
@@ -52,24 +56,41 @@ const (
 )
 
 type acpTranscriptBlock struct {
-	ID         string
-	Kind       acpBlockKind
-	MessageID  string
-	ToolCallID string
-	Title      string
-	ToolKind   string
-	Status     string // "pending" | "in_progress" | "completed" | "failed"
-	Text       strings.Builder
-	Chips      []string
-	Plan       []acp.PlanEntry
-	Locations  []acp.ToolCallLocation
-	DiffPaths  []string
-	DiffAdded  int
-	DiffRem    int
-	TermID     string
-	TermTail   string
-	Collapsed  bool
-	Rev        uint64
+	ID               string
+	Kind             acpBlockKind
+	MessageID        string
+	ToolCallID       string
+	ToolName         string
+	Title            string
+	ToolKind         string
+	Status           string // "pending" | "in_progress" | "completed" | "failed"
+	Text             strings.Builder
+	Chips            []string
+	Plan             []acp.PlanEntry
+	Locations        []acp.ToolCallLocation
+	DiffPaths        []string
+	DiffAdded        int
+	DiffRem          int
+	TermID           string
+	TermTail         string
+	RawInput         json.RawMessage
+	ArgSummary       string
+	SpillPath        string
+	MCPServer        string
+	SubagentRole     string
+	SystemKind       string // "info" | "notice" | "error" | "checkpoint" | "compaction" | "skill" | "mcp"
+	Model            string
+	Usage            *llm.Usage
+	CreatedAt        time.Time
+	StartedAt        time.Time
+	FinishedAt       time.Time
+	DurationMs       int64
+	Streaming        bool
+	UserToggled      bool
+	RedactedThinking bool
+	IsError          bool
+	Collapsed        bool
+	Rev              uint64
 
 	// Incremental render cache (recomputed only when Rev/Width/ThemeSeq changes).
 	cachedWidth    int
@@ -79,17 +100,21 @@ type acpTranscriptBlock struct {
 }
 
 type acpContextChip struct {
-	Kind   string // "file" | "selection" | "diagnostics"
-	Path   string // absolute path for file chips
-	Label  string
-	Pinned bool // true when explicitly added via @mention
+	Kind     string // "file" | "selection" | "diagnostics" | "skill" | "mcp_resource"
+	Path     string // absolute path for file chips, or URI for mcp_resource
+	ServerID string // MCP server ID for mcp_resource chips
+	SkillID  string // skill ID for skill chips
+	Label    string
+	Pinned   bool // true when explicitly added via @mention or Skills UI
 }
 
 type acpMentionItem struct {
-	Kind   string // "file" | "selection" | "diagnostics" | "slash"
-	Label  string
-	Detail string
-	Value  string
+	Kind     string // "file" | "selection" | "diagnostics" | "skill" | "mcp_resource" | "slash" | "mcp_prompt"
+	Badge    string // "FILE" | "CTX" | "SKILL" | "MCP" | "CMD" | "PROMPT"
+	Label    string
+	Detail   string
+	Value    string
+	ServerID string
 }
 
 type acpChipHit struct {
@@ -101,9 +126,16 @@ type acpChipHit struct {
 type acpBlockHit struct {
 	Y0, Y1 int
 	Block  *acpTranscriptBlock
-	Action string // "toggle" | "review" | "jump"
+	Action string // "toggle" | "review" | "jump" | "inspect" | "checkpoint" | "select"
 	Path   string
 	Line   int
+}
+
+type acpQuickPillHit struct {
+	X0, X1  int
+	Y       int
+	Command string
+	Hint    string
 }
 
 type acpManagedTerminal struct {
@@ -185,6 +217,7 @@ type acpState struct {
 	dividerRect  rect
 	headerRect   rect
 	bodyRect     rect
+	activityRect rect
 	composerRect rect
 	inputRect    rect
 
@@ -206,6 +239,9 @@ type acpState struct {
 	nativeHost        *uiAgentHost
 	nativeConfigStale string
 	nativeFingerprint string
+	mcpStatuses       []tools.MCPServerStatus
+	skillsCache       []skills.Skill
+	skillsCacheLoaded bool
 	state             acp.SessionState
 	sessionID         string
 	lastSessionID     string
@@ -219,6 +255,9 @@ type acpState struct {
 	turnCancel        context.CancelFunc
 	cancelTimer       *time.Timer
 	turnActive        bool
+	turnStartedAt     time.Time
+	animFrame         int
+	lastAnimTick      time.Time
 
 	// Approval policy memory & FIFO permission queue.
 	approvals     *acp.ApprovalMemory
@@ -246,11 +285,15 @@ type acpState struct {
 	totalLines     int
 	blockHits      []acpBlockHit
 	chipHits       []acpChipHit
+	quickHits      []acpQuickPillHit
 
 	// Composer & context attachment state.
 	input             string
 	inputCursor       int
 	inputScroll       int
+	inputHistory      []string
+	historyIdx        int
+	historyDraft      string
 	attachActiveFile  bool
 	attachSelection   bool
 	attachDiagnostics bool
@@ -261,6 +304,7 @@ type acpState struct {
 	mentionQuery      string
 	mentionItems      []acpMentionItem
 	mentionSelected   int
+	mentionTop        int
 	mentionRect       rect
 }
 
@@ -275,6 +319,7 @@ func (a *App) ensureACP() *acpState {
 			terms:             make(map[string]*acpManagedTerminal),
 			autoFollow:        true,
 			selectedBlock:     -1,
+			historyIdx:        -1,
 			attachActiveFile:  autoCtx,
 			attachSelection:   autoCtx,
 			attachDiagnostics: false,
@@ -733,12 +778,20 @@ func (a *App) resetACPWorkspaceState() {
 	st.selectedBlock = -1
 	st.blockHits = nil
 	st.chipHits = nil
+	st.quickHits = nil
+	st.activityRect = rect{}
+	st.mcpStatuses = nil
+	st.skillsCache = nil
+	st.skillsCacheLoaded = false
 	st.input = ""
 	st.inputCursor = 0
 	st.inputScroll = 0
+	st.historyIdx = -1
+	st.historyDraft = ""
 	st.pinnedChips = nil
 	st.mentionOpen = false
 	st.mentionItems = nil
+	st.mentionTop = 0
 	st.modes = nil
 	st.configOptions = nil
 	st.availableCommands = nil
@@ -867,12 +920,14 @@ func (a *App) sendACPPrompt() {
 	st.pinnedChips = nil
 	st.autoFollow = true
 
+	a.pushACPInputHistory(promptText)
 	a.appendACPUserBlock(promptText, chipLabels)
 	st.turnSeq++
 	turnSeq := st.turnSeq
 	turnCtx, cancel := context.WithCancel(a.ctx)
 	st.turnCancel = cancel
 	st.turnActive = true
+	st.turnStartedAt = time.Now()
 	st.state = acp.StatePrompting
 	st.lastError = ""
 	a.onACPTurnStarted(st.agentName, fmt.Sprintf("turn-%d", turnSeq))
@@ -896,6 +951,8 @@ func (a *App) sendACPPrompt() {
 			wasCancelling := a.acp.state == acp.StateCancelling
 			a.acp.turnActive = false
 			a.acp.turnCancel = nil
+			a.finalizeStreamingThoughts()
+			a.finalizeStreamingAssistants()
 			if err != nil {
 				if wasCancelling || errors.Is(err, context.Canceled) {
 					a.acp.state = acp.StateReady
@@ -1684,13 +1741,22 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 		}
 	case acp.UpdateAgentMessageChunk:
 		if u.Content != nil && u.Content.Text != "" {
+			a.finalizeStreamingThoughts()
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, u.MessageID)
+			blk.Streaming = true
+			if blk.Model == "" {
+				blk.Model = st.agentName
+			}
 			a.appendToACPBlock(blk, u.Content.Text)
 			a.scheduleACPRender()
 		}
 	case acp.UpdateAgentThoughtChunk:
 		if u.Content != nil && u.Content.Text != "" {
 			blk := a.ensureStreamingACPBlock(acpBlockThought, u.MessageID)
+			if blk.StartedAt.IsZero() {
+				blk.StartedAt = time.Now()
+			}
+			blk.Streaming = true
 			a.appendToACPBlock(blk, u.Content.Text)
 			a.scheduleACPRender()
 		}
@@ -1714,6 +1780,7 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 		a.invalidate()
 	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
 		if u.ToolCall != nil {
+			a.finalizeStreamingThoughts()
 			a.applyACPToolCallUpdate(u.ToolCall)
 			a.invalidate()
 		}
@@ -1760,6 +1827,7 @@ func (a *App) applyACPToolCallUpdate(tc *acp.ToolCallUpdatePayload) {
 		blk = a.newACPBlock(acpBlockToolCall)
 		blk.ToolCallID = tc.ToolCallID
 		blk.Status = "pending"
+		blk.StartedAt = time.Now()
 		blk.Collapsed = true
 	}
 	if tc.Title != nil && *tc.Title != "" {
@@ -1770,6 +1838,18 @@ func (a *App) applyACPToolCallUpdate(tc *acp.ToolCallUpdatePayload) {
 	}
 	if tc.Status != nil && *tc.Status != "" {
 		blk.Status = *tc.Status
+		if *tc.Status == "completed" || *tc.Status == "failed" {
+			if blk.FinishedAt.IsZero() {
+				blk.FinishedAt = time.Now()
+			}
+			if *tc.Status == "failed" {
+				blk.IsError = true
+			}
+		}
+	}
+	if len(tc.RawInput) > 0 && len(blk.RawInput) == 0 {
+		blk.RawInput = append(json.RawMessage(nil), tc.RawInput...)
+		blk.ArgSummary = summarizeToolArgs(blk.ToolName, blk.RawInput)
 	}
 	if len(tc.Locations) > 0 {
 		blk.Locations = append([]acp.ToolCallLocation(nil), tc.Locations...)
@@ -1820,15 +1900,334 @@ func (a *App) applyACPToolCallUpdate(tc *acp.ToolCallUpdatePayload) {
 func (a *App) newACPBlock(kind acpBlockKind) *acpTranscriptBlock {
 	st := a.ensureACP()
 	st.blockSeq++
+	collapsed := false
+	if kind == acpBlockThought {
+		collapsed = a.cfg.NativeAgent.UI.EffectiveThinkingDisplay() == config.ThinkingDisplayCollapsed
+	}
 	blk := &acpTranscriptBlock{
 		ID:          fmt.Sprintf("b-%d", st.blockSeq),
 		Kind:        kind,
-		Collapsed:   kind == acpBlockThought,
+		CreatedAt:   time.Now(),
+		Collapsed:   collapsed,
 		cachedWidth: -1,
 		Rev:         1,
 	}
 	st.blocks = append(st.blocks, blk)
 	return blk
+}
+
+// finalizeStreamingThoughts marks any currently streaming thought block complete
+// and auto-collapses it when thinkingDisplay is "stream_collapse" (unless manually toggled).
+func (a *App) finalizeStreamingThoughts() {
+	if a.acp == nil {
+		return
+	}
+	autoCollapse := a.cfg.NativeAgent.UI.EffectiveThinkingDisplay() == config.ThinkingDisplayStreamCollapse
+	now := time.Now()
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk.Kind == acpBlockThought && blk.Streaming {
+			blk.Streaming = false
+			if blk.FinishedAt.IsZero() {
+				blk.FinishedAt = now
+			}
+			if autoCollapse && !blk.UserToggled {
+				blk.Collapsed = true
+			}
+			blk.Rev++
+		}
+	}
+}
+
+func (a *App) finalizeStreamingAssistants() {
+	if a.acp == nil {
+		return
+	}
+	now := time.Now()
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk.Kind == acpBlockAssistant && blk.Streaming {
+			blk.Streaming = false
+			if blk.FinishedAt.IsZero() {
+				blk.FinishedAt = now
+			}
+			blk.Rev++
+		}
+	}
+}
+
+func (a *App) pushACPInputHistory(prompt string) {
+	st := a.ensureACP()
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return
+	}
+	if n := len(st.inputHistory); n > 0 && st.inputHistory[n-1] == prompt {
+		st.historyIdx = -1
+		st.historyDraft = ""
+		return
+	}
+	st.inputHistory = append(st.inputHistory, prompt)
+	if len(st.inputHistory) > acpMaxInputHistory {
+		st.inputHistory = st.inputHistory[len(st.inputHistory)-acpMaxInputHistory:]
+	}
+	st.historyIdx = -1
+	st.historyDraft = ""
+}
+
+func (a *App) toggleACPMaximize() {
+	st := a.ensureACP()
+	if !st.open {
+		a.openACPPanel()
+		if !st.open {
+			return
+		}
+	}
+	st.maximized = !st.maximized
+	a.invalidate()
+}
+
+func (a *App) toggleAllACPThoughts() {
+	if a.acp == nil {
+		return
+	}
+	anyExpanded := false
+	count := 0
+	for _, blk := range a.acp.blocks {
+		if blk.Kind == acpBlockThought {
+			count++
+			if !blk.Collapsed {
+				anyExpanded = true
+			}
+		}
+	}
+	if count == 0 {
+		a.notify("No thinking blocks in current conversation")
+		return
+	}
+	nextCollapsed := anyExpanded
+	for _, blk := range a.acp.blocks {
+		if blk.Kind == acpBlockThought {
+			blk.Collapsed = nextCollapsed
+			blk.UserToggled = true
+			blk.Rev++
+		}
+	}
+	if nextCollapsed {
+		a.notify(fmt.Sprintf("Collapsed %d thinking block(s)", count))
+	} else {
+		a.notify(fmt.Sprintf("Expanded %d thinking block(s)", count))
+	}
+	a.invalidate()
+}
+
+func (a *App) copySelectedACPBlock() {
+	if a.acp == nil || len(a.acp.blocks) == 0 {
+		a.notify("Agent transcript is empty")
+		return
+	}
+	st := a.acp
+	var target *acpTranscriptBlock
+	if st.selectedBlock >= 0 && st.selectedBlock < len(st.blocks) {
+		target = st.blocks[st.selectedBlock]
+	}
+	if target == nil {
+		for i := len(st.blocks) - 1; i >= 0; i-- {
+			if st.blocks[i].Kind == acpBlockAssistant && strings.TrimSpace(st.blocks[i].Text.String()) != "" {
+				target = st.blocks[i]
+				break
+			}
+		}
+	}
+	if target == nil {
+		target = st.blocks[len(st.blocks)-1]
+	}
+	content := strings.TrimSpace(target.Text.String())
+	if content == "" && target.TermTail != "" {
+		content = target.TermTail
+	}
+	if content == "" && target.Title != "" {
+		content = target.Title
+	}
+	if content == "" {
+		a.notify("Selected block has no text to copy")
+		return
+	}
+	a.writeClipboard(content, false)
+	a.notify("Copied agent block to clipboard")
+}
+
+func (a *App) inspectACPToolBlock(blk *acpTranscriptBlock) {
+	if blk == nil {
+		return
+	}
+	var sb strings.Builder
+	title := blk.Title
+	if title == "" {
+		title = blk.ToolName
+	}
+	if title == "" {
+		title = "Tool Output"
+	}
+	fmt.Fprintf(&sb, "Tool:     %s\n", title)
+	if blk.ToolName != "" && blk.ToolName != title {
+		fmt.Fprintf(&sb, "Name:     %s\n", blk.ToolName)
+	}
+	if blk.MCPServer != "" {
+		fmt.Fprintf(&sb, "MCP:      %s\n", blk.MCPServer)
+	}
+	if blk.SubagentRole != "" {
+		fmt.Fprintf(&sb, "Subagent: %s\n", blk.SubagentRole)
+	}
+	fmt.Fprintf(&sb, "Status:   %s\n", blk.Status)
+	if dur := formatBlockDuration(blk); dur != "" {
+		fmt.Fprintf(&sb, "Duration: %s\n", dur)
+	}
+	if len(blk.Locations) > 0 {
+		sb.WriteString("\nLocations:\n")
+		for _, loc := range blk.Locations {
+			if loc.Line != nil && *loc.Line > 0 {
+				fmt.Fprintf(&sb, "  - %s:%d\n", a.workspaceRelPath(loc.Path), *loc.Line)
+			} else {
+				fmt.Fprintf(&sb, "  - %s\n", a.workspaceRelPath(loc.Path))
+			}
+		}
+	}
+	if len(blk.RawInput) > 0 {
+		sb.WriteString("\nArguments:\n")
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, blk.RawInput, "  ", "  ") == nil {
+			sb.WriteString("  ")
+			sb.WriteString(pretty.String())
+			sb.WriteByte('\n')
+		} else {
+			sb.WriteString("  ")
+			sb.WriteString(string(blk.RawInput))
+			sb.WriteByte('\n')
+		}
+	}
+	output := blk.Text.String()
+	if blk.SpillPath != "" {
+		if data, err := os.ReadFile(blk.SpillPath); err == nil && len(data) > 0 {
+			output = string(data)
+		}
+	}
+	if strings.TrimSpace(blk.TermTail) != "" {
+		sb.WriteString("\nTerminal Output:\n")
+		sb.WriteString(blk.TermTail)
+		sb.WriteByte('\n')
+	}
+	if strings.TrimSpace(output) != "" {
+		sb.WriteString("\nOutput:\n")
+		sb.WriteString(output)
+		sb.WriteByte('\n')
+	}
+	a.showText("Tool Details · "+title, sb.String())
+}
+
+func (a *App) agentSkillsConfigDir() string {
+	if a.cfg.FilePath != "" {
+		return filepath.Dir(a.cfg.FilePath)
+	}
+	if ucd, err := os.UserConfigDir(); err == nil && ucd != "" {
+		return filepath.Join(ucd, "SunBook")
+	}
+	return ""
+}
+
+// agentSkills returns the discovered skill catalog for the current workspace.
+func (a *App) agentSkills() []skills.Skill {
+	st := a.ensureACP()
+	if st.nativeSession != nil {
+		list := st.nativeSession.Skills(a.ctx)
+		st.skillsCache = list
+		st.skillsCacheLoaded = true
+		return list
+	}
+	if !st.skillsCacheLoaded {
+		a.refreshAgentSkillsCache()
+	}
+	return st.skillsCache
+}
+
+func (a *App) refreshAgentSkillsCache() []skills.Skill {
+	st := a.ensureACP()
+	if st.nativeSession != nil {
+		list := st.nativeSession.ReloadSkills(a.ctx, a.cfg.NativeAgent.Skills)
+		st.skillsCache = list
+		st.skillsCacheLoaded = true
+		return list
+	}
+	cat := skills.Discover(a.ctx, skills.DiscoverOptions{
+		WorkspaceRoot: a.root,
+		IsRemote:      a.isRemote(),
+		Backend:       a.workspace(),
+		ConfigDir:     a.agentSkillsConfigDir(),
+		Config:        a.cfg.NativeAgent.Skills,
+	})
+	st.skillsCache = cat.All()
+	st.skillsCacheLoaded = true
+	return st.skillsCache
+}
+
+// agentMCPStatuses returns live MCP server statuses when a native session is active,
+// or static discovered statuses (global + trusted workspace) when idle.
+func (a *App) agentMCPStatuses() []tools.MCPServerStatus {
+	st := a.ensureACP()
+	if st.nativeSession != nil {
+		live := st.nativeSession.MCPStatus()
+		if len(live) > 0 || len(st.mcpStatuses) > 0 {
+			st.mcpStatuses = live
+		}
+		if len(live) > 0 {
+			return live
+		}
+	}
+	var wsMCP []config.DiscoveredMCPServer
+	if !a.readOnly {
+		wsMCP = tools.DiscoverWorkspaceMCP(a.ctx, a.workspace(), a.root, a.isRemote())
+	}
+	merged := config.MergeMCPServers(a.cfg.NativeAgent.MCPServers, wsMCP)
+	out := make([]tools.MCPServerStatus, 0, len(merged))
+	for _, entry := range merged {
+		state := tools.MCPStateDisconnected
+		if entry.Error != "" {
+			state = tools.MCPStateError
+		} else if entry.Config.Disabled {
+			state = tools.MCPStateDisabled
+		}
+		out = append(out, tools.MCPServerStatus{
+			ID:        entry.ID,
+			Source:    entry.Source,
+			Config:    entry.Config,
+			State:     state,
+			LastError: entry.Error,
+		})
+	}
+	return out
+}
+
+func (a *App) agentMCPCounts() (connected, total int) {
+	for _, s := range a.agentMCPStatuses() {
+		if s.State == tools.MCPStateDisabled {
+			continue
+		}
+		total++
+		if s.State == tools.MCPStateConnected {
+			connected++
+		}
+	}
+	return connected, total
+}
+
+func (a *App) agentEnabledSkillCount() int {
+	n := 0
+	for _, s := range a.agentSkills() {
+		if !s.Disabled {
+			n++
+		}
+	}
+	return n
 }
 
 func (a *App) ensureStreamingACPBlock(kind acpBlockKind, messageID string) *acpTranscriptBlock {
@@ -1903,7 +2302,26 @@ func (a *App) appendACPUserBlock(promptText string, chips []string) {
 }
 
 func (a *App) appendACPSystemBlock(msg string) {
+	kind := "info"
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "error") || strings.Contains(low, "fail") || strings.Contains(low, "blocked"):
+		kind = "error"
+	case strings.Contains(low, "checkpoint"):
+		kind = "checkpoint"
+	case strings.Contains(low, "compact"):
+		kind = "compaction"
+	case strings.HasPrefix(low, "mcp "):
+		kind = "mcp"
+	case strings.HasPrefix(low, "skill "):
+		kind = "skill"
+	}
+	a.appendACPSystemBlockKind(kind, msg)
+}
+
+func (a *App) appendACPSystemBlockKind(kind, msg string) {
 	blk := a.newACPBlock(acpBlockSystem)
+	blk.SystemKind = kind
 	blk.Text.WriteString(msg)
 	blk.Rev++
 }
@@ -1921,15 +2339,45 @@ func (a *App) nextACPWake() time.Time {
 	if a.acp == nil {
 		return zeroTime
 	}
-	return a.acp.renderDue
+	due := a.acp.renderDue
+	if a.acp.turnActive && a.acp.open {
+		nextAnim := a.acp.lastAnimTick.Add(acpAnimTickInterval)
+		if a.acp.lastAnimTick.IsZero() {
+			nextAnim = time.Now().Add(acpAnimTickInterval)
+		}
+		if due.IsZero() || nextAnim.Before(due) {
+			due = nextAnim
+		}
+	}
+	return due
 }
 
 func (a *App) flushACPScheduled(now time.Time) {
-	if a.acp == nil || a.acp.renderDue.IsZero() || now.Before(a.acp.renderDue) {
+	if a.acp == nil {
 		return
 	}
-	a.acp.renderDue = zeroTime
-	a.invalidate()
+	dirty := false
+	if !a.acp.renderDue.IsZero() && !now.Before(a.acp.renderDue) {
+		a.acp.renderDue = zeroTime
+		dirty = true
+	}
+	if a.acp.turnActive && a.acp.open {
+		if a.acp.lastAnimTick.IsZero() || !now.Before(a.acp.lastAnimTick.Add(acpAnimTickInterval)) {
+			a.acp.lastAnimTick = now
+			a.acp.animFrame++
+			// Invalidate active streaming thoughts and running tool cards so live duration & spinner tick cleanly.
+			for _, blk := range a.acp.blocks {
+				if (blk.Kind == acpBlockThought && blk.Streaming) ||
+					(blk.Kind == acpBlockToolCall && (blk.Status == "in_progress" || blk.Status == "pending")) {
+					blk.Rev++
+				}
+			}
+			dirty = true
+		}
+	}
+	if dirty {
+		a.invalidate()
+	}
 }
 
 func shortID(s string) string {

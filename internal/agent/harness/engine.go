@@ -15,6 +15,7 @@ import (
 	"sunbook/internal/acp"
 	"sunbook/internal/agent"
 	"sunbook/internal/agent/llm"
+	"sunbook/internal/agent/skills"
 	"sunbook/internal/agent/tools"
 	"sunbook/internal/config"
 )
@@ -26,6 +27,7 @@ const (
 	EventTurnStart EventKind = iota
 	EventTextDelta
 	EventThinkingDelta
+	EventThinkingDone
 	EventPlanUpdate
 	EventToolStart
 	EventToolUpdate
@@ -36,6 +38,7 @@ const (
 	EventModeChanged
 	EventCompacted
 	EventCheckpointCreated
+	EventMCPStatusChanged
 	EventSystemNotice
 	EventTurnDone
 )
@@ -51,6 +54,12 @@ type Event struct {
 	ToolName         string
 	ToolKind         string
 	Status           string // "pending" | "in_progress" | "completed" | "failed"
+	RawInput         json.RawMessage
+	DurationMs       int64
+	SpillPath        string
+	MCPServer        string
+	SystemKind       string // "info" | "notice" | "error" | "checkpoint" | "compaction" | "skill" | "mcp"
+	Redacted         bool
 	Locations        []acp.ToolCallLocation
 	Diffs            []tools.FileDiff
 	TermTail         string
@@ -63,6 +72,7 @@ type Event struct {
 	TotalUsage       *llm.Usage
 	LastPromptTokens int
 	ContextWindow    int
+	MCPServers       []tools.MCPServerStatus
 	StopReason       string
 	IsError          bool
 }
@@ -75,7 +85,10 @@ type Options struct {
 	SessionDir       string // optional override for tests
 	CheckpointDir    string // optional override for tests
 	ScratchDir       string // optional override for tests
+	ConfigDir        string // directory containing config.json (used for user skills)
+	HomeDir          string // optional override for tests
 	Config           config.NativeAgentConfig
+	MCPSecrets       map[string]map[string]string
 	ProviderID       string
 	ProviderCfg      config.LLMProviderConfig
 	Provider         llm.Provider
@@ -102,7 +115,10 @@ type Session struct {
 	checkpointDir    string
 	scratchDir       string
 	ownsScratch      bool
+	configDir        string
+	homeDir          string
 	cfg              config.NativeAgentConfig
+	mcpSecrets       map[string]map[string]string
 	providerID       string
 	providerCfg      config.LLMProviderConfig
 	provider         llm.Provider
@@ -117,7 +133,8 @@ type Session struct {
 	store            *SessionStore
 	checkpoints      *CheckpointStore
 	hooks            *HookRunner
-	mcpClients       []*tools.MCPClient
+	mcpMgr           *tools.MCPManager
+	skillsCatalog    *skills.Catalog
 	onEvent          func(Event)
 
 	projectMem       ProjectMemory
@@ -173,7 +190,10 @@ func NewSession(opts Options) (*Session, error) {
 		checkpointDir:    opts.CheckpointDir,
 		scratchDir:       scratch,
 		ownsScratch:      ownsScratch,
+		configDir:        opts.ConfigDir,
+		homeDir:          opts.HomeDir,
 		cfg:              opts.Config,
+		mcpSecrets:       opts.MCPSecrets,
 		providerID:       opts.ProviderID,
 		providerCfg:      opts.ProviderCfg,
 		provider:         opts.Provider,
@@ -190,49 +210,155 @@ func NewSession(opts Options) (*Session, error) {
 		hooks:            NewHookRunner(opts.Host.WorkspaceRoot(), opts.Host.ReadOnly(), opts.Host.IsRemote(), opts.Config.Hooks),
 		onEvent:          opts.OnEvent,
 	}
+	s.mcpMgr = tools.NewMCPManager(reg, agent.ProviderSecretEnvNames(opts.Config), func(statuses []tools.MCPServerStatus) {
+		s.emit(Event{Kind: EventMCPStatusChanged, MCPServers: statuses})
+	})
 	return s, nil
 }
 
-// ConnectMCPServers attaches any configured, enabled MCP servers in trusted workspaces.
+// ConnectMCPServers attaches configured global and trusted-workspace MCP servers.
 func (s *Session) ConnectMCPServers(ctx context.Context) []string {
-	if s.host.ReadOnly() || len(s.cfg.MCPServers) == 0 {
+	if s.host.ReadOnly() {
 		return nil
 	}
-	var notes []string
-	for id, mcfg := range s.cfg.MCPServers {
-		if mcfg.Disabled {
-			continue
-		}
-		client, err := tools.ConnectMCP(ctx, id, mcfg)
-		if err != nil {
-			notes = append(notes, fmt.Sprintf("MCP %s unavailable: %v", id, err))
-			continue
-		}
-		descs, err := client.ListTools(ctx)
-		if err != nil {
-			_ = client.Close()
-			notes = append(notes, fmt.Sprintf("MCP %s tools/list failed: %v", id, err))
-			continue
-		}
-		s.mu.Lock()
-		s.mcpClients = append(s.mcpClients, client)
-		for _, d := range descs {
-			s.registry.Register(tools.MCPToolAdapter{Client: client, Desc: d})
-		}
-		s.mu.Unlock()
-		notes = append(notes, fmt.Sprintf("MCP %s connected (%d tool(s))", id, len(descs)))
+	s.mu.Lock()
+	globalMCP := s.cfg.MCPServers
+	secrets := s.mcpSecrets
+	s.mu.Unlock()
+	wsMCP := tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	merged := config.MergeMCPServers(globalMCP, wsMCP)
+	if len(merged) == 0 {
+		return nil
 	}
-	return notes
+	return s.mcpMgr.Reconcile(ctx, merged, secrets)
+}
+
+// ReconcileMCPServers hot-reloads MCP server connections without restarting the session.
+func (s *Session) ReconcileMCPServers(ctx context.Context, cfg config.NativeAgentConfig, mcpSecrets map[string]map[string]string) []string {
+	s.mu.Lock()
+	s.cfg.MCPServers = cfg.MCPServers
+	s.mcpSecrets = mcpSecrets
+	s.mu.Unlock()
+	if s.host.ReadOnly() {
+		s.mcpMgr.CloseAll()
+		return nil
+	}
+	wsMCP := tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	merged := config.MergeMCPServers(cfg.MCPServers, wsMCP)
+	return s.mcpMgr.Reconcile(ctx, merged, mcpSecrets)
+}
+
+// ReconnectMCPServer reconnects one managed MCP server by ID.
+func (s *Session) ReconnectMCPServer(ctx context.Context, serverID string) (string, error) {
+	if s.host.ReadOnly() {
+		return "", errors.New("workspace is read-only")
+	}
+	return s.mcpMgr.ReconnectOne(ctx, serverID)
+}
+
+// DisconnectMCPServer disconnects one managed MCP server by ID.
+func (s *Session) DisconnectMCPServer(serverID string) {
+	s.mcpMgr.DisconnectOne(serverID)
+}
+
+// MCPStatus returns live status snapshots for all configured MCP servers.
+func (s *Session) MCPStatus() []tools.MCPServerStatus {
+	if s.mcpMgr == nil {
+		return nil
+	}
+	return s.mcpMgr.Snapshot()
+}
+
+// MCPResources returns all resources exposed by connected MCP servers.
+func (s *Session) MCPResources() []tools.MCPResourceDescriptor {
+	if s.mcpMgr == nil {
+		return nil
+	}
+	return s.mcpMgr.AllResources()
+}
+
+// MCPPrompts returns all prompt templates exposed by connected MCP servers.
+func (s *Session) MCPPrompts() []tools.MCPPromptDescriptor {
+	if s.mcpMgr == nil {
+		return nil
+	}
+	return s.mcpMgr.AllPrompts()
+}
+
+// ReadMCPResource reads a resource URI from a connected MCP server.
+func (s *Session) ReadMCPResource(ctx context.Context, serverID, uri string) (string, string, error) {
+	if s.mcpMgr == nil {
+		return "", "", tools.ErrMCPNotConnected
+	}
+	return s.mcpMgr.ReadResource(ctx, serverID, uri)
+}
+
+// GetMCPPrompt retrieves an expanded prompt from a connected MCP server.
+func (s *Session) GetMCPPrompt(ctx context.Context, serverID, name string, args map[string]string) (string, error) {
+	if s.mcpMgr == nil {
+		return "", tools.ErrMCPNotConnected
+	}
+	return s.mcpMgr.GetPrompt(ctx, serverID, name, args)
+}
+
+// Skills returns discovered skills for this session, lazily scanning on first access.
+func (s *Session) Skills(ctx context.Context) []skills.Skill {
+	return s.ensureSkillsCatalog(ctx).All()
+}
+
+// ReloadSkills rescans all skill directories and refreshes cached project memory.
+func (s *Session) ReloadSkills(ctx context.Context, skillsCfg config.NativeSkillsConfig) []skills.Skill {
+	s.mu.Lock()
+	s.cfg.Skills = skillsCfg
+	s.skillsCatalog = nil
+	s.projectMemLoaded = false
+	s.mu.Unlock()
+	return s.ensureSkillsCatalog(ctx).All()
+}
+
+// LoadSkillBody loads the full body of an enabled skill by ID or name.
+func (s *Session) LoadSkillBody(ctx context.Context, name string) (skills.LoadedSkill, error) {
+	cat := s.ensureSkillsCatalog(ctx)
+	sk, ok := cat.Find(name)
+	if !ok {
+		if dis, exists := cat.FindAny(name); exists && dis.Disabled {
+			return skills.LoadedSkill{}, fmt.Errorf("skill %q is disabled in configuration", dis.ID)
+		}
+		return skills.LoadedSkill{}, fmt.Errorf("unknown skill %q", name)
+	}
+	return skills.LoadBody(ctx, s.host.Backend(), sk)
+}
+
+func (s *Session) ensureSkillsCatalog(ctx context.Context) *skills.Catalog {
+	s.mu.Lock()
+	if s.skillsCatalog != nil {
+		cat := s.skillsCatalog
+		s.mu.Unlock()
+		return cat
+	}
+	cfg := s.cfg.Skills
+	cfgDir := s.configDir
+	homeDir := s.homeDir
+	s.mu.Unlock()
+
+	cat := skills.Discover(ctx, skills.DiscoverOptions{
+		WorkspaceRoot: s.host.WorkspaceRoot(),
+		IsRemote:      s.host.IsRemote(),
+		Backend:       s.host.Backend(),
+		ConfigDir:     cfgDir,
+		HomeDir:       homeDir,
+		Config:        cfg,
+	})
+	s.mu.Lock()
+	s.skillsCatalog = cat
+	s.mu.Unlock()
+	return cat
 }
 
 func (s *Session) Close() {
 	s.Cancel()
-	s.mu.Lock()
-	clients := s.mcpClients
-	s.mcpClients = nil
-	s.mu.Unlock()
-	for _, c := range clients {
-		_ = c.Close()
+	if s.mcpMgr != nil {
+		s.mcpMgr.CloseAll()
 	}
 	if s.ownsScratch && isStrictChild(scratchBaseDir(), s.scratchDir) {
 		_ = os.RemoveAll(s.scratchDir)
@@ -373,6 +499,9 @@ func AvailableCommands() []acp.AvailableCommand {
 		{Name: "rewind", Description: "Rewind files & conversation to the latest (or specified) checkpoint"},
 		{Name: "fork", Description: "Fork conversation into a new session branch from current state"},
 		{Name: "cost", Description: "Show token usage, KV cache hit rate, and estimated cost"},
+		{Name: "skills", Description: "List discovered workspace and user skills"},
+		{Name: "skill", Description: "Invoke an enabled skill: /skill <name> [instructions]"},
+		{Name: "mcp", Description: "Show MCP servers, connected tools, resources, and prompts"},
 		{Name: "init", Description: "Generate a project AGENTS.md guide from the current codebase"},
 	}
 }
@@ -515,10 +644,11 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		msgID := fmt.Sprintf("%s-step-%d", turnID, step)
 		var (
-			textBuf       strings.Builder
-			thinkingParts []llm.ContentPart // complete reasoning blocks, in stream order
-			pendingCalls  []llm.ContentPart
-			argErrs       []string // aligned with pendingCalls; non-empty => malformed args
+			textBuf         strings.Builder
+			thinkingParts   []llm.ContentPart // complete reasoning blocks, in stream order
+			pendingCalls    []llm.ContentPart
+			argErrs         []string // aligned with pendingCalls; non-empty => malformed args
+			thinkingStarted time.Time
 		)
 
 		usage, stepStop, err := provider.Stream(ctx, req, func(ev llm.StreamEvent) {
@@ -529,18 +659,43 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			case llm.EventThinkingDelta:
 				// Deltas are for live display only; persistence uses EventThinkingBlockDone.
 				if ev.Text != "" {
+					if thinkingStarted.IsZero() {
+						thinkingStarted = time.Now()
+					}
 					s.emit(Event{Kind: EventThinkingDelta, TurnID: turnID, MessageID: msgID, Text: ev.Text})
 				}
 			case llm.EventThinkingBlockDone:
 				if b := thinkingBlockPart(ev); b != nil {
 					thinkingParts = append(thinkingParts, *b)
+					var durMs int64
+					if !thinkingStarted.IsZero() {
+						durMs = time.Since(thinkingStarted).Milliseconds()
+					}
+					thinkingStarted = time.Time{}
+					s.emit(Event{
+						Kind:       EventThinkingDone,
+						TurnID:     turnID,
+						MessageID:  msgID,
+						DurationMs: durMs,
+						Redacted:   b.Type == "redacted_thinking",
+					})
 				}
 			case llm.EventToolCallStart:
+				tKind := "other"
+				mcpSrv := ""
+				if t, ok := s.registry.Get(ev.ToolName); ok {
+					tKind = t.Kind()
+					if ma, ok := t.(tools.MCPToolAdapter); ok {
+						mcpSrv = ma.Desc.ServerID
+					}
+				}
 				s.emit(Event{
 					Kind:       EventToolStart,
 					TurnID:     turnID,
 					ToolCallID: ev.ToolCallID,
 					ToolName:   ev.ToolName,
+					ToolKind:   tKind,
+					MCPServer:  mcpSrv,
 					Title:      ev.ToolName,
 					Status:     "pending",
 				})
@@ -694,7 +849,12 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 	}
 
 	outputs := make([]tools.ToolOutput, len(calls))
+	durations := make([]time.Duration, len(calls))
 	runOne := func(i int, call llm.ContentPart) {
+		started := time.Now()
+		defer func() {
+			durations[i] = time.Since(started)
+		}()
 		if i < len(argErrs) && argErrs[i] != "" {
 			outputs[i] = invalidArgsOutput(call.ToolName, argErrs[i])
 			return
@@ -717,6 +877,11 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			return
 		}
 
+		mcpSrv := ""
+		if ma, ok := t.(tools.MCPToolAdapter); ok {
+			mcpSrv = ma.Desc.ServerID
+		}
+
 		ec := &tools.ExecContext{
 			Host:                     s.host,
 			Mode:                     mode,
@@ -734,6 +899,8 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 					ToolCallID: call.ToolCallID,
 					ToolName:   call.ToolName,
 					ToolKind:   t.Kind(),
+					MCPServer:  mcpSrv,
+					RawInput:   call.Input,
 					Status:     "in_progress",
 					TermTail:   tail,
 				})
@@ -748,6 +915,16 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			SpawnSubagent: func(c context.Context, req tools.SubagentRequest) (string, error) {
 				return s.runSubagent(c, mode, req)
 			},
+			LoadSkill: func(c context.Context, name string) (string, error) {
+				loaded, err := s.LoadSkillBody(c, name)
+				if err != nil {
+					return "", err
+				}
+				return skills.FormatLoadedSkill(loaded), nil
+			},
+			ReadMCPResource: func(c context.Context, serverID, uri string) (string, string, error) {
+				return s.ReadMCPResource(c, serverID, uri)
+			},
 		}
 
 		outputs[i] = s.runToolGated(ctx, t, call, ec, func() {
@@ -757,6 +934,8 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 				ToolCallID: call.ToolCallID,
 				ToolName:   call.ToolName,
 				ToolKind:   t.Kind(),
+				MCPServer:  mcpSrv,
+				RawInput:   call.Input,
 				Title:      call.ToolName,
 				Status:     "in_progress",
 			})
@@ -798,8 +977,17 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			title = call.ToolName
 		}
 		tKind := "other"
+		mcpSrv := ""
 		if t, ok := s.registry.Get(call.ToolName); ok {
 			tKind = t.Kind()
+			if ma, ok := t.(tools.MCPToolAdapter); ok {
+				mcpSrv = ma.Desc.ServerID
+			}
+		}
+		if mcpSrv == "" && out.Metadata != nil {
+			if srv, ok := out.Metadata["mcpServer"].(string); ok {
+				mcpSrv = srv
+			}
 		}
 		if len(out.Diffs) > 0 && !out.IsError {
 			edited = true
@@ -823,6 +1011,10 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			ToolCallID: call.ToolCallID,
 			ToolName:   call.ToolName,
 			ToolKind:   tKind,
+			MCPServer:  mcpSrv,
+			RawInput:   call.Input,
+			DurationMs: durations[i].Milliseconds(),
+			SpillPath:  out.SpillPath,
 			Title:      title,
 			Status:     status,
 			Locations:  out.Locations,
@@ -1190,10 +1382,115 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		s.emit(Event{Kind: EventTextDelta, Text: msg})
 		return true, "", acp.StopReasonEndTurn, nil
 
+	case "/skills":
+		list := s.Skills(ctx)
+		if len(list) == 0 {
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "skill", Text: "No skills discovered (.sunbook/skills, .agents/skills, .claude/skills, or user config/skills)."})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		var sb strings.Builder
+		sb.WriteString("### Discovered Skills\n")
+		for _, sk := range list {
+			state := "ON"
+			if sk.Disabled {
+				state = "OFF"
+			}
+			fmt.Fprintf(&sb, "- `%s` [%s · %s] — %s\n", sk.ID, sk.ScopeTag(), state, sk.Description)
+		}
+		sb.WriteString("\nInvoke with `/skill <name> [instructions]` or `/<name> [instructions]`.")
+		s.emit(Event{Kind: EventTextDelta, Text: sb.String()})
+		return true, "", acp.StopReasonEndTurn, nil
+
+	case "/skill":
+		if arg == "" {
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "skill", Text: "Usage: /skill <skill-name> [instructions]"})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		parts := strings.Fields(arg)
+		skillName := parts[0]
+		rest := strings.TrimSpace(strings.TrimPrefix(arg, skillName))
+		loaded, err := s.LoadSkillBody(ctx, skillName)
+		if err != nil {
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "error", Text: "Skill load failed: " + err.Error(), IsError: true})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		s.emit(Event{Kind: EventSystemNotice, SystemKind: "skill", Text: fmt.Sprintf("Skill loaded: %s (%s)", loaded.Skill.ID, loaded.Skill.SourceLabel)})
+		if rest == "" {
+			rest = fmt.Sprintf("Follow the %s skill instructions for the current workspace context.", loaded.Skill.ID)
+		}
+		return false, skills.FormatLoadedSkill(loaded) + "\n\n" + rest, "", nil
+
+	case "/mcp":
+		snaps := s.MCPStatus()
+		if len(snaps) == 0 {
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "mcp", Text: "No MCP servers configured. Open Agent Config → MCP tab or add .sunbook/mcp.json."})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		var sb strings.Builder
+		sb.WriteString("### MCP Servers\n")
+		for _, st := range snaps {
+			fmt.Fprintf(&sb, "- `%s` [%s · %s] — %d tool(s), %d resource(s), %d prompt(s)",
+				st.ID, st.State, st.Source, len(st.Tools), len(st.Resources), len(st.Prompts))
+			if st.LastError != "" {
+				fmt.Fprintf(&sb, " · error: %s", st.LastError)
+			}
+			sb.WriteByte('\n')
+		}
+		s.emit(Event{Kind: EventTextDelta, Text: sb.String()})
+		return true, "", acp.StopReasonEndTurn, nil
+
 	case "/init":
 		return false, "Inspect this repository (files, build/test commands, architecture, coding conventions) and draft a concise, high-signal AGENTS.md at the workspace root. Verify all commands exist before writing.", "", nil
 	}
+
+	// Support /mcp:<server>:<prompt> [args]
+	if strings.HasPrefix(cmd, "/mcp:") {
+		spec := strings.TrimPrefix(cmd, "/mcp:")
+		srvID, promptName, ok := strings.Cut(spec, ":")
+		if ok && srvID != "" && promptName != "" {
+			promptArgs := parseMCPPromptArgs(arg)
+			expanded, err := s.GetMCPPrompt(ctx, srvID, promptName, promptArgs)
+			if err != nil {
+				s.emit(Event{Kind: EventSystemNotice, SystemKind: "error", Text: fmt.Sprintf("MCP prompt %s/%s failed: %v", srvID, promptName, err), IsError: true})
+				return true, "", acp.StopReasonEndTurn, nil
+			}
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "mcp", Text: fmt.Sprintf("MCP prompt loaded: %s/%s", srvID, promptName)})
+			if arg != "" && len(promptArgs) == 0 {
+				expanded += "\n\n" + arg
+			}
+			return false, expanded, "", nil
+		}
+	}
+
+	// Support direct /<skill-name> [instructions] for enabled user-invocable skills.
+	if candidate := strings.TrimPrefix(cmd, "/"); candidate != "" {
+		cat := s.ensureSkillsCatalog(ctx)
+		if sk, ok := cat.Find(candidate); ok && sk.UserInvocable {
+			loaded, err := skills.LoadBody(ctx, s.host.Backend(), sk)
+			if err != nil {
+				s.emit(Event{Kind: EventSystemNotice, SystemKind: "error", Text: "Skill load failed: " + err.Error(), IsError: true})
+				return true, "", acp.StopReasonEndTurn, nil
+			}
+			s.emit(Event{Kind: EventSystemNotice, SystemKind: "skill", Text: fmt.Sprintf("Skill loaded: %s (%s)", loaded.Skill.ID, loaded.Skill.SourceLabel)})
+			rest := arg
+			if rest == "" {
+				rest = fmt.Sprintf("Follow the %s skill instructions for the current workspace context.", loaded.Skill.ID)
+			}
+			return false, skills.FormatLoadedSkill(loaded) + "\n\n" + rest, "", nil
+		}
+	}
 	return false, "", "", nil
+}
+
+func parseMCPPromptArgs(raw string) map[string]string {
+	out := map[string]string{}
+	for _, field := range strings.Fields(raw) {
+		k, v, ok := strings.Cut(field, "=")
+		if ok && k != "" {
+			out[k] = strings.Trim(v, `"'`)
+		}
+	}
+	return out
 }
 
 func (s *Session) ensureProjectMemory(ctx context.Context) ProjectMemory {
@@ -1204,7 +1501,8 @@ func (s *Session) ensureProjectMemory(ctx context.Context) ProjectMemory {
 		return pm
 	}
 	s.mu.Unlock()
-	pm := LoadProjectMemory(ctx, s.host)
+	cat := s.ensureSkillsCatalog(ctx)
+	pm := LoadProjectMemoryWithSkills(ctx, s.host, cat)
 	s.mu.Lock()
 	s.projectMem = pm
 	s.projectMemLoaded = true

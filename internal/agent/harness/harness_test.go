@@ -881,3 +881,119 @@ func TestTruncatedStreamDiscardsPartialAndRetries(t *testing.T) {
 		t.Fatalf("expected 3 attempts, got %d", len(prov2.requests))
 	}
 }
+
+func TestHarnessLoadSkillSlashCommandAndSessionLifecycle(t *testing.T) {
+	ws := t.TempDir()
+	cfgDir := t.TempDir()
+	sessDir := t.TempDir()
+	cpDir := t.TempDir()
+
+	// Create a user-global skill (outside workspace root!) to confirm load_skill can read it safely.
+	userSkillDir := filepath.Join(cfgDir, "skills", "deploy-check")
+	if err := os.MkdirAll(userSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userSkillDir, "SKILL.md"), []byte(`---
+name: deploy-check
+description: Verify deployment checklist
+---
+Always verify migrations and smoke tests before deploying.
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		sawThinkDone bool
+		sawToolArgs  bool
+	)
+	prov := &eventProvider{
+		steps: []func(func(llm.StreamEvent)) (string, error){
+			func(on func(llm.StreamEvent)) (string, error) {
+				on(llm.StreamEvent{Kind: llm.EventThinkingDelta, Text: "Checking deploy-check skill"})
+				on(llm.StreamEvent{Kind: llm.EventThinkingBlockDone, Block: &llm.ContentPart{Type: "thinking", Text: "Checking deploy-check skill"}})
+				on(llm.StreamEvent{Kind: llm.EventToolCallStart, ToolCallID: "sk1", ToolName: "load_skill"})
+				on(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: "sk1", ToolName: "load_skill", Args: json.RawMessage(`{"name":"deploy-check"}`)})
+				return "tool_use", nil
+			},
+			textStep("Checklist verified."),
+			textStep("Direct slash skill executed."),
+		},
+	}
+
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    sessDir,
+		CheckpointDir: cpDir,
+		ConfigDir:     cfgDir,
+		HomeDir:       t.TempDir(),
+		Config:        config.DefaultNativeAgentConfig(),
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+		OnEvent: func(ev Event) {
+			if ev.Kind == EventThinkingDone {
+				sawThinkDone = true
+			}
+			if ev.Kind == EventToolDone && ev.ToolName == "load_skill" && strings.Contains(string(ev.RawInput), "deploy-check") {
+				sawToolArgs = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if _, err := sess.Prompt(context.Background(), "help deploy", nil, nil); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+	if !sawThinkDone || !sawToolArgs {
+		t.Fatalf("expected thinkingDone=%v and toolArgs=%v", sawThinkDone, sawToolArgs)
+	}
+	// Verify second step received the loaded skill body via tool_result.
+	sawLoaded := false
+	for _, m := range prov.requests[1].Messages {
+		for _, p := range m.Parts {
+			if p.Type == "tool_result" && strings.Contains(p.Text, "Always verify migrations") {
+				sawLoaded = true
+			}
+		}
+	}
+	if !sawLoaded {
+		t.Fatal("expected load_skill tool_result to contain global SKILL.md body")
+	}
+
+	// Direct /deploy-check slash invocation injects <active_skill>.
+	if _, err := sess.Prompt(context.Background(), "/deploy-check check staging", nil, nil); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	lastReq := prov.requests[len(prov.requests)-1]
+	lastUser := lastReq.Messages[len(lastReq.Messages)-1]
+	if len(lastUser.Parts) == 0 || !strings.Contains(lastUser.Parts[len(lastUser.Parts)-1].Text, `<active_skill name="deploy-check"`) {
+		t.Fatalf("expected /deploy-check to inject active_skill block, got %+v", lastUser.Parts)
+	}
+
+	// Rename, preview, and delete session lifecycle.
+	sid := sess.SessionID()
+	if err := RenameSession(sessDir, ws, sid, "Staging Deployment Audit"); err != nil {
+		t.Fatalf("RenameSession: %v", err)
+	}
+	sum, preview, err := LoadSessionPreview(sessDir, ws, sid, 20)
+	if err != nil {
+		t.Fatalf("LoadSessionPreview: %v", err)
+	}
+	if sum.Title != "Staging Deployment Audit" || !sum.CustomTitle || sum.TurnCount < 2 {
+		t.Fatalf("unexpected summary after rename: %+v", sum)
+	}
+	if len(preview) < 3 {
+		t.Fatalf("expected preview entries for user/thinking/tool/assistant, got %+v", preview)
+	}
+	if err := DeleteSession(sessDir, ws, sid, cpDir); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	exists, err := SessionExists(sessDir, ws, sid)
+	if err != nil || exists {
+		t.Fatalf("expected session deleted, exists=%v err=%v", exists, err)
+	}
+}

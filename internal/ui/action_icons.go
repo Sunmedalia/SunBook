@@ -70,6 +70,16 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf233", "⇄", "R"
 	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace":
 		nerd, uni, asc = "\uf0d0", "✦", "A"
+	case "agent.sessions":
+		nerd, uni, asc = "\uf1da", "◷", "H"
+	case "agent.skills":
+		nerd, uni, asc = "\uf02d", "◆", "S"
+	case "agent.mcp":
+		nerd, uni, asc = "\uf1e6", "⬡", "M"
+	case "agent.configureNative":
+		nerd, uni, asc = "\uf013", "⚙", "*"
+	case "acp.maximize":
+		nerd, uni, asc = "\uf065", "⤢", "^"
 	case "remote.connect", "remote.forwardPort":
 		nerd, uni, asc = "+", "+", "+"
 	case "remote.log":

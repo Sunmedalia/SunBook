@@ -3,10 +3,95 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/text"
 )
+
+type composerVisualLine struct {
+	text      string
+	startByte int
+	endByte   int
+}
+
+func wrapComposerInput(input string, width int) []composerVisualLine {
+	if width <= 2 {
+		return []composerVisualLine{{text: input, startByte: 0, endByte: len(input)}}
+	}
+	if input == "" {
+		return []composerVisualLine{{text: "", startByte: 0, endByte: 0}}
+	}
+	var out []composerVisualLine
+	offset := 0
+	for offset <= len(input) {
+		nl := strings.IndexByte(input[offset:], '\n')
+		lineEnd := len(input)
+		hasNL := false
+		if nl >= 0 {
+			lineEnd = offset + nl
+			hasNL = true
+		}
+		seg := input[offset:lineEnd]
+		if seg == "" {
+			out = append(out, composerVisualLine{text: "", startByte: offset, endByte: offset})
+		} else {
+			segOff := 0
+			for segOff < len(seg) {
+				rem := seg[segOff:]
+				if text.Width(rem, 4) <= width {
+					out = append(out, composerVisualLine{
+						text:      rem,
+						startByte: offset + segOff,
+						endByte:   offset + len(seg),
+					})
+					break
+				}
+				cut := text.Offset(rem, width, 4)
+				if cut <= 0 {
+					cut = nextRuneOffset(rem, 0)
+				}
+				out = append(out, composerVisualLine{
+					text:      rem[:cut],
+					startByte: offset + segOff,
+					endByte:   offset + segOff + cut,
+				})
+				segOff += cut
+			}
+		}
+		if !hasNL {
+			break
+		}
+		offset = lineEnd + 1
+		if offset == len(input) {
+			out = append(out, composerVisualLine{text: "", startByte: offset, endByte: offset})
+			break
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, composerVisualLine{})
+	}
+	return out
+}
+
+func composerCursorVisualPos(vis []composerVisualLine, input string, cursor int) (row int, col int) {
+	if len(vis) == 0 {
+		return 0, 0
+	}
+	cursor = max(0, min(cursor, len(input)))
+	for i, vl := range vis {
+		// Cursor falls on this visual line when within [startByte, endByte], preferring
+		// the next line if another wrapped segment starts at the exact same byte (except end of logical line).
+		if cursor >= vl.startByte && cursor <= vl.endByte {
+			if cursor == vl.endByte && i+1 < len(vis) && vis[i+1].startByte == cursor {
+				continue
+			}
+			return i, text.Width(input[vl.startByte:cursor], 4)
+		}
+	}
+	last := vis[len(vis)-1]
+	return len(vis) - 1, text.Width(last.text, 4)
+}
 
 // reserveACPPanelWidth carves out the right-docked ACP Agent panel from the
 // available work area width, returning the remaining width for editor/terminal panes.
@@ -17,8 +102,13 @@ func (a *App) reserveACPPanelWidth(startX, topY, availW, workH int) int {
 			a.acp.dividerRect = rect{}
 			a.acp.headerRect = rect{}
 			a.acp.bodyRect = rect{}
+			a.acp.activityRect = rect{}
 			a.acp.composerRect = rect{}
 			a.acp.inputRect = rect{}
+			a.acp.blockHits = a.acp.blockHits[:0]
+			a.acp.chipHits = a.acp.chipHits[:0]
+			a.acp.quickHits = a.acp.quickHits[:0]
+			a.acp.mentionRect = rect{}
 		}
 		return availW
 	}
@@ -44,19 +134,30 @@ func (a *App) reserveACPPanelWidth(startX, topY, availW, workH int) int {
 func (a *App) layoutACPSubRects(st *acpState) {
 	r := st.panelRect
 	if r.W <= 0 || r.H < 6 {
-		st.headerRect, st.bodyRect, st.composerRect, st.inputRect = rect{}, rect{}, rect{}, rect{}
+		st.headerRect, st.bodyRect, st.activityRect, st.composerRect, st.inputRect = rect{}, rect{}, rect{}, rect{}, rect{}
 		return
 	}
 	st.headerRect = rect{r.X, r.Y, r.W, 2}
-	inputLines := max(1, min(4, strings.Count(st.input, "\n")+1))
-	composerH := inputLines + 2 // chips row + input lines + action hint row
+	inW := max(4, r.W-3)
+	vis := wrapComposerInput(st.input, inW)
+	inputLines := max(1, min(6, len(vis)))
+	composerH := inputLines + 2 // chips row + wrapped input lines + telemetry/footer row
 	if composerH > r.H/2 {
 		composerH = max(3, r.H/2)
 	}
-	bodyH := max(1, r.H-st.headerRect.H-composerH)
+	activityH := 0
+	if st.turnActive && r.H >= 10 {
+		activityH = 1
+	}
+	bodyH := max(1, r.H-st.headerRect.H-activityH-composerH)
 	st.bodyRect = rect{r.X, r.Y + st.headerRect.H, r.W, bodyH}
-	st.composerRect = rect{r.X, st.bodyRect.Y + st.bodyRect.H, r.W, composerH}
-	st.inputRect = rect{st.composerRect.X + 1, st.composerRect.Y + 1, max(1, st.composerRect.W-2), max(1, composerH-2)}
+	if activityH > 0 {
+		st.activityRect = rect{r.X, st.bodyRect.Y + st.bodyRect.H, r.W, 1}
+	} else {
+		st.activityRect = rect{}
+	}
+	st.composerRect = rect{r.X, st.bodyRect.Y + st.bodyRect.H + activityH, r.W, composerH}
+	st.inputRect = rect{st.composerRect.X + 2, st.composerRect.Y + 1, max(1, st.composerRect.W-3), max(1, composerH-2)}
 }
 
 func (a *App) drawACPPanel() {
@@ -65,6 +166,11 @@ func (a *App) drawACPPanel() {
 	}
 	st := a.acp
 	r := st.panelRect
+	st.blockHits = st.blockHits[:0]
+	st.chipHits = st.chipHits[:0]
+	st.quickHits = st.quickHits[:0]
+	st.mentionRect = rect{}
+
 	if st.dividerRect.W > 0 {
 		divStyle := a.base.Foreground(a.colors.border)
 		if a.drag == "acpDivider" {
@@ -75,6 +181,8 @@ func (a *App) drawACPPanel() {
 		}
 	}
 	a.fill(r, a.base)
+
+	ascii := a.effectiveActivityIcons() == "ascii"
 
 	// --- Header (2 rows) ---
 	hr := st.headerRect
@@ -87,22 +195,77 @@ func (a *App) drawACPPanel() {
 	if title == "" {
 		title = "ACP Agent"
 	}
-	if st.modes != nil && st.modes.CurrentModeID != "" {
-		title += " · " + st.modes.CurrentModeID
-	}
 	badgeText, badgeStyle := acpStatusBadgeStyle(a, st)
 	badgeW := text.Width(badgeText, 4)
-	titleMax := max(0, hr.W-badgeW-3)
-	a.put(hr.X+1, hr.Y, titleMax, fitLabel(title, titleMax), styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
+
+	// Mode pill next to title (clickable -> acp.mode).
+	modePill := ""
+	var modePillStyle tcell.Style
+	if st.modes != nil && st.modes.CurrentModeID != "" {
+		modePill = " " + strings.ToUpper(st.modes.CurrentModeID) + " "
+		mc := a.colors.info
+		switch strings.ToLower(st.modes.CurrentModeID) {
+		case "code":
+			mc = a.colors.success
+		case "plan":
+			mc = a.colors.info
+		case "ask":
+			mc = a.colors.folder
+		case "review":
+			mc = a.colors.warning
+		}
+		modePillStyle = a.chrome.Background(a.colors.raised).Foreground(mc).Bold(true)
+	}
+	modeW := text.Width(modePill, 4)
+	titleReserve := badgeW + 3
+	if modeW > 0 {
+		titleReserve += modeW + 1
+	}
+	titleMax := max(0, hr.W-titleReserve)
+	titleStr := fitLabel(title, titleMax)
+	a.put(hr.X+1, hr.Y, titleMax, titleStr, styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
+	if modeW > 0 {
+		mx := hr.X + 1 + text.Width(titleStr, 4) + 1
+		if mx+modeW <= hr.X+hr.W-badgeW-2 {
+			a.put(mx, hr.Y, modeW, modePill, modePillStyle)
+			st.quickHits = append(st.quickHits, acpQuickPillHit{
+				X0: mx, X1: mx + modeW, Y: hr.Y,
+				Command: "acp.mode",
+				Hint:    "Switch Agent mode (code / plan / ask / review)",
+			})
+		}
+	}
 	if badgeW > 0 && hr.W > badgeW+4 {
 		a.put(hr.X+hr.W-1-badgeW, hr.Y, badgeW, badgeText, badgeStyle)
 	}
 
-	// Row 2: Action buttons.
+	// Row 2: Action buttons (right-pin Maximize & Close so they stay accessible on narrow widths).
+	maxGlyph := "⤢"
+	if st.maximized {
+		maxGlyph = "⤡"
+	}
+	if ascii {
+		maxGlyph = "^"
+		if st.maximized {
+			maxGlyph = "v"
+		}
+	}
+	closeLbl := "×"
+	closeW := text.Width(closeLbl, 4) + 2
+	maxW := text.Width(maxGlyph, 4) + 2
+	rightBound := hr.X + hr.W - 1
+	if hr.W > closeW+maxW+8 {
+		closeX := rightBound - closeW
+		maxX := closeX - 1 - maxW
+		a.drawButton(maxX, hr.Y+1, maxGlyph, "acp.maximize", "Maximize / Restore Agent Panel", st.maximized)
+		a.drawButton(closeX, hr.Y+1, closeLbl, "acp.close", "Hide Agent panel (Ctrl+Shift+A)", false)
+		rightBound = maxX - 1
+	}
+
 	bx := hr.X + 1
 	addBtn := func(lbl, cmd, hint string, active bool) {
 		bw := text.Width(lbl, 4) + 2
-		if bx+bw > hr.X+hr.W-1 {
+		if bx+bw > rightBound {
 			return
 		}
 		a.drawButton(bx, hr.Y+1, lbl, cmd, hint, active)
@@ -110,19 +273,32 @@ func (a *App) drawACPPanel() {
 	}
 	addBtn("Agent", "acp.chooseAgent", "Select or switch coding agent (Native / ACP)", false)
 	if isNativeAgentID(st.agentID) {
-		addBtn("Cfg", "agent.configureNative", "Configure SunBook Native Agent (Provider / Model / API Key)", false)
+		addBtn("Hist", "agent.sessions", "Browse & resume saved sessions (History)", false)
 	}
 	addBtn("New", "acp.newSession", "Start a fresh agent session", false)
 	if st.turnActive {
 		addBtn("Stop", "acp.cancel", "Cancel current agent turn (Esc)", true)
 	}
-	if st.modes != nil && len(st.modes.AvailableModes) > 0 {
-		addBtn("Mode", "acp.mode", "Switch ACP session mode", false)
-	}
 	if sum := a.reviewSummary(); sum.PendingFiles > 0 {
 		addBtn(fmt.Sprintf("Review(%d)", sum.PendingFiles), "review.open", "Open multi-file Agent Diff Review", true)
 	}
-	addBtn("×", "acp.close", "Hide ACP panel (Ctrl+Shift+A)", false)
+	if isNativeAgentID(st.agentID) {
+		skLbl := "Skills"
+		if n := a.agentEnabledSkillCount(); n > 0 {
+			skLbl = fmt.Sprintf("Skills(%d)", n)
+		}
+		addBtn(skLbl, "agent.skills", "Manage workspace & user Skills", false)
+
+		mcpConn, mcpTotal := a.agentMCPCounts()
+		mcpLbl := "MCP"
+		if mcpTotal > 0 {
+			mcpLbl = fmt.Sprintf("MCP %d/%d", mcpConn, mcpTotal)
+		}
+		addBtn(mcpLbl, "agent.mcp", "Manage MCP servers, tools, resources & prompts", mcpConn > 0)
+		addBtn("Cfg", "agent.configureNative", "Open SunBook Native Agent Control Center", false)
+	} else if st.modes != nil && len(st.modes.AvailableModes) > 0 {
+		addBtn("Mode", "acp.mode", "Switch ACP session mode", false)
+	}
 
 	// --- Transcript Body ---
 	br := st.bodyRect
@@ -135,22 +311,22 @@ func (a *App) drawACPPanel() {
 		block    *acpTranscriptBlock
 		blockIdx int
 		rowInBlk int
+		meta     acpBlockRowMeta
 	}
 	var allRows []renderedRow
-	st.blockHits = st.blockHits[:0]
-	st.chipHits = st.chipHits[:0]
 	if len(st.blocks) == 0 {
-		muted := a.base.Foreground(a.colors.muted)
-		allRows = append(allRows,
-			renderedRow{line: markdownLine{{Text: "SunBook Agent Panel (Native Harness + ACP)", Style: &muted}}, blockIdx: -1},
-			renderedRow{line: markdownLine{{Text: "Type a prompt below, @ to attach files/diagnostics, / for commands,", Style: &muted}}, blockIdx: -1},
-			renderedRow{line: markdownLine{{Text: "or click Agent to pick SunBook Native / Claude / Gemini / Codex.", Style: &muted}}, blockIdx: -1},
-		)
+		for _, wl := range a.renderACPWelcomeLines(st, contentW) {
+			allRows = append(allRows, renderedRow{line: wl, blockIdx: -1})
+		}
 	} else {
 		for bi, blk := range st.blocks {
-			bLines := a.renderACPBlockLines(blk, contentW)
+			bLines, bMetas := a.renderACPBlockLinesWithMeta(blk, contentW)
 			for ri, ml := range bLines {
-				allRows = append(allRows, renderedRow{line: ml, block: blk, blockIdx: bi, rowInBlk: ri})
+				var meta acpBlockRowMeta
+				if ri < len(bMetas) {
+					meta = bMetas[ri]
+				}
+				allRows = append(allRows, renderedRow{line: ml, block: blk, blockIdx: bi, rowInBlk: ri, meta: meta})
 			}
 		}
 	}
@@ -172,26 +348,10 @@ func (a *App) drawACPPanel() {
 			a.fill(rect{br.X + 1, y, contentW, 1}, rowBg)
 		}
 		a.drawMarkdownLine(br.X+1, y, contentW, rr.line, rowBg)
-		if rr.block != nil && (rr.block.Kind == acpBlockThought || rr.block.Kind == acpBlockToolCall) {
-			action := "toggle"
-			path := ""
-			lineNo := 0
-			if rr.block.Kind == acpBlockToolCall && !rr.block.Collapsed && rr.rowInBlk > 0 {
-				locIdx := rr.rowInBlk - 1
-				if locIdx >= 0 && locIdx < len(rr.block.Locations) {
-					action = "jump"
-					path = rr.block.Locations[locIdx].Path
-					if rr.block.Locations[locIdx].Line != nil {
-						lineNo = *rr.block.Locations[locIdx].Line
-					}
-				} else if len(rr.block.DiffPaths) > 0 {
-					action = "review"
-					path = rr.block.DiffPaths[0]
-				}
-			}
-			if curHit == nil || curHit.Block != rr.block || curHit.Action != action || curHit.Path != path || curHit.Line != lineNo {
+		if rr.block != nil && rr.meta.action != "" {
+			if curHit == nil || curHit.Block != rr.block || curHit.Action != rr.meta.action || curHit.Path != rr.meta.path || curHit.Line != rr.meta.line {
 				st.blockHits = append(st.blockHits, acpBlockHit{
-					Y0: y, Y1: y, Block: rr.block, Action: action, Path: path, Line: lineNo,
+					Y0: y, Y1: y, Block: rr.block, Action: rr.meta.action, Path: rr.meta.path, Line: rr.meta.line,
 				})
 				curHit = &st.blockHits[len(st.blockHits)-1]
 			} else {
@@ -210,6 +370,24 @@ func (a *App) drawACPPanel() {
 	}
 	a.drawContentScrollbar(br, &st.scrollTop, st.totalLines, "acp", 0)
 
+	// --- Live Activity Bar (visible during active turns) ---
+	if st.activityRect.H > 0 {
+		ar := st.activityRect
+		actBg := a.chrome.Background(a.colors.raised)
+		if a.usesTerminalPalette() {
+			actBg = a.chrome
+		}
+		a.fill(ar, actBg)
+		summary := formatACPActivityBar(st, ascii)
+		cancelHint := "Esc Cancel"
+		chW := text.Width(cancelHint, 4)
+		leftW := max(4, ar.W-chW-3)
+		a.put(ar.X+1, ar.Y, leftW, fitLabel(summary, leftW), actBg.Foreground(a.accent.GetForeground()).Bold(true))
+		if ar.W > chW+6 {
+			a.put(ar.X+ar.W-chW-1, ar.Y, chW, cancelHint, actBg.Foreground(a.colors.muted))
+		}
+	}
+
 	// --- Composer (Bottom) ---
 	cr := st.composerRect
 	a.fill(cr, a.chrome)
@@ -217,44 +395,62 @@ func (a *App) drawACPPanel() {
 	chips := a.activeACPChips()
 	cx := cr.X + 1
 	if len(chips) == 0 {
-		a.put(cx, cr.Y, cr.W-2, fitLabel("Context: none (type @ to attach · click to toggle file)", cr.W-2), a.chrome.Foreground(a.colors.muted))
+		a.put(cx, cr.Y, cr.W-2, fitLabel("Context: none (type @ for files/skills/MCP · click to toggle file)", cr.W-2), a.chrome.Foreground(a.colors.muted))
 	} else {
-		chipStyle := a.chrome.Background(a.colors.raised).Foreground(a.accent.GetForeground())
 		for _, ch := range chips {
 			tag := " " + ch.Label + " × "
 			tw := text.Width(tag, 4)
 			if cx+tw > cr.X+cr.W-1 {
 				break
 			}
+			chipFg := a.accent.GetForeground()
+			switch ch.Kind {
+			case "skill":
+				chipFg = a.colors.info
+			case "mcp_resource":
+				chipFg = a.colors.folder
+			case "diagnostics":
+				chipFg = a.colors.warning
+			}
+			chipStyle := a.chrome.Background(a.colors.raised).Foreground(chipFg)
 			a.put(cx, cr.Y, tw, tag, chipStyle)
 			st.chipHits = append(st.chipHits, acpChipHit{X0: cx, X1: cx + tw, Y: cr.Y, Chip: ch})
 			cx += tw + 1
 		}
 	}
 
-	// Input lines.
+	// Soft-wrapped multi-line Input area with focus rail.
 	ir := st.inputRect
 	inputBg := a.base.Background(a.colors.inset)
+	railStyle := a.chrome.Foreground(a.colors.border)
+	if a.focus == "acpInput" {
+		railStyle = a.accent.Background(a.chrome.GetBackground()).Bold(true)
+	}
+	for row := 0; row < ir.H; row++ {
+		a.put(cr.X+1, ir.Y+row, 1, "▎", railStyle)
+	}
 	a.fill(ir, inputBg)
 	if st.input == "" {
-		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent… (@ context · Enter send · Ctrl+J newline)", ir.W), inputBg.Foreground(a.colors.muted))
+		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent… (@ files/skills/MCP · / cmds · Enter send · Ctrl+J newline)", ir.W), inputBg.Foreground(a.colors.muted))
 	} else {
-		inLines := strings.Split(st.input, "\n")
-		curRow, curCol := byteOffsetToLineCol(st.input, st.inputCursor)
+		vis := wrapComposerInput(st.input, ir.W)
+		curRow, curCol := composerCursorVisualPos(vis, st.input, st.inputCursor)
 		if curRow < st.inputScroll {
 			st.inputScroll = curRow
 		}
 		if curRow >= st.inputScroll+ir.H {
 			st.inputScroll = curRow - ir.H + 1
 		}
-		for i := 0; i < ir.H && st.inputScroll+i < len(inLines); i++ {
-			line := inLines[st.inputScroll+i]
-			a.put(ir.X, ir.Y+i, ir.W, fitLabel(line, ir.W), inputBg)
+		if st.inputScroll > max(0, len(vis)-ir.H) {
+			st.inputScroll = max(0, len(vis)-ir.H)
+		}
+		for i := 0; i < ir.H && st.inputScroll+i < len(vis); i++ {
+			a.put(ir.X, ir.Y+i, ir.W, vis[st.inputScroll+i].text, inputBg)
 		}
 		if a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) {
 			visRow := curRow - st.inputScroll
 			if visRow >= 0 && visRow < ir.H {
-				visCol := min(ir.W-1, text.Width(inLines[curRow][:min(curCol, len(inLines[curRow]))], 4))
+				visCol := min(ir.W-1, curCol)
 				a.screen.ShowCursor(ir.X+visCol, ir.Y+visRow)
 			}
 		}
@@ -263,15 +459,9 @@ func (a *App) drawACPPanel() {
 		a.screen.ShowCursor(ir.X, ir.Y)
 	}
 
-	// Composer footer row.
-	footer := "Enter Send · Ctrl+J Newline · @ Context · / Cmds · Tab Scroll · Esc Editor"
-	if st.turnActive {
-		footer = "Agent working… · Esc Cancel turn · Tab Scroll transcript"
-	}
-	if strip := formatNativeTelemetryStrip(st); strip != "" {
-		footer = strip + " · " + footer
-	}
-	a.put(cr.X+1, cr.Y+cr.H-1, cr.W-2, fitLabel(footer, cr.W-2), a.chrome.Foreground(a.colors.muted))
+	// Composer footer row: Context gauge + telemetry + clickable Effort pill + key hints.
+	fy := cr.Y + cr.H - 1
+	a.drawACPComposerFooter(st, rect{cr.X + 1, fy, max(1, cr.W-2), 1}, ascii)
 
 	// Draw @mention / /slash popup above composer if open.
 	if st.mentionOpen && len(st.mentionItems) > 0 {
@@ -279,33 +469,211 @@ func (a *App) drawACPPanel() {
 	}
 }
 
+func formatACPActivityBar(st *acpState, ascii bool) string {
+	spin := acpSpinnerGlyph(st.animFrame, ascii)
+	var runningTools []string
+	var thinkingBlk *acpTranscriptBlock
+	for i := len(st.blocks) - 1; i >= 0; i-- {
+		b := st.blocks[i]
+		if b.Kind == acpBlockToolCall && (b.Status == "in_progress" || b.Status == "pending") {
+			name := b.ToolName
+			if name == "" {
+				name = b.Title
+			}
+			if name == "" {
+				name = "tool"
+			}
+			runningTools = append(runningTools, name)
+		} else if b.Kind == acpBlockThought && b.Streaming && thinkingBlk == nil {
+			thinkingBlk = b
+		}
+		if b.Kind == acpBlockUser {
+			break
+		}
+	}
+	elapsed := ""
+	if !st.turnStartedAt.IsZero() {
+		elapsed = " · " + formatElapsedMs(time.Since(st.turnStartedAt).Milliseconds())
+	}
+	if len(runningTools) > 0 {
+		if len(runningTools) == 1 {
+			return fmt.Sprintf("%s Running %s%s", spin, runningTools[0], elapsed)
+		}
+		shown := runningTools
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		return fmt.Sprintf("%s Running %d tools (%s)%s", spin, len(runningTools), strings.Join(shown, ", "), elapsed)
+	}
+	if thinkingBlk != nil {
+		return fmt.Sprintf("%s Reasoning…%s", spin, elapsed)
+	}
+	return fmt.Sprintf("%s Agent working…%s", spin, elapsed)
+}
+
+func (a *App) drawACPComposerFooter(st *acpState, r rect, ascii bool) {
+	if r.W <= 0 {
+		return
+	}
+	cx := r.X
+	endX := r.X + r.W
+	muted := a.chrome.Foreground(a.colors.muted)
+
+	if isNativeAgentID(st.agentID) {
+		if st.nativeCtxWindow > 0 {
+			pct := min(100, st.nativeLastPrompt*100/st.nativeCtxWindow)
+			barW := 6
+			filled := (pct * barW) / 100
+			fullCh, emptyCh := "█", "░"
+			if ascii {
+				fullCh, emptyCh = "#", "."
+			}
+			barColor := a.colors.success
+			if pct >= 85 {
+				barColor = a.colors.danger
+			} else if pct >= 65 {
+				barColor = a.colors.warning
+			}
+			lbl := fmt.Sprintf("CTX %d%% ", pct)
+			if cx+text.Width(lbl, 4)+barW <= endX {
+				a.put(cx, r.Y, endX-cx, lbl, a.chrome.Foreground(barColor))
+				cx += text.Width(lbl, 4)
+				a.put(cx, r.Y, filled, strings.Repeat(fullCh, filled), a.chrome.Foreground(barColor))
+				cx += filled
+				rem := barW - filled
+				if rem > 0 {
+					a.put(cx, r.Y, rem, strings.Repeat(emptyCh, rem), a.chrome.Foreground(a.colors.border))
+					cx += rem
+				}
+				cx += 2
+			}
+		}
+		if hit := st.nativeUsage.CacheHitRatio(); hit > 0 {
+			s := fmt.Sprintf("Cache %.0f%%", hit*100)
+			sw := text.Width(s, 4)
+			if cx+sw+2 <= endX {
+				a.put(cx, r.Y, sw, s, a.chrome.Foreground(a.colors.info))
+				cx += sw + 2
+			}
+		}
+		if cost := st.nativeUsage.EstimatedCostUSD(); cost > 0 {
+			s := fmt.Sprintf("$%.3f", cost)
+			sw := text.Width(s, 4)
+			if cx+sw+2 <= endX {
+				a.put(cx, r.Y, sw, s, muted)
+				cx += sw + 2
+			}
+		}
+		eff := a.cfg.NativeAgent.ReasoningEffort
+		if eff == "" {
+			eff = "off"
+		}
+		effPill := " Effort:" + eff + " "
+		ew := text.Width(effPill, 4)
+		if cx+ew+1 <= endX {
+			effColor := a.colors.muted
+			if eff != "off" {
+				effColor = a.colors.info
+			}
+			a.put(cx, r.Y, ew, effPill, a.chrome.Background(a.colors.raised).Foreground(effColor))
+			st.quickHits = append(st.quickHits, acpQuickPillHit{
+				X0: cx, X1: cx + ew, Y: r.Y,
+				Command: "agent.cycleEffort",
+				Hint:    "Cycle Reasoning Effort (off / low / medium / high / max)",
+			})
+			cx += ew + 2
+		}
+	}
+
+	if cx < endX-6 {
+		hint := "Enter Send · Ctrl+J Newline · ↑/↓ History · Tab Scroll"
+		if st.turnActive {
+			hint = "Esc Cancel · Tab Scroll"
+		}
+		a.put(cx, r.Y, endX-cx, fitLabel(hint, endX-cx), muted)
+	}
+}
+
 func (a *App) drawACPMentionPopup(st *acpState) {
 	items := st.mentionItems
-	ph := min(len(items)+2, max(3, st.bodyRect.H))
-	pw := min(st.composerRect.W-2, 56)
+	maxVis := min(10, max(1, st.bodyRect.H-2))
+	vis := min(len(items), maxVis)
+	if vis <= 0 {
+		return
+	}
+	ph := vis + 2
+	pw := min(st.composerRect.W-2, 62)
+	if pw < 20 {
+		pw = max(12, st.composerRect.W-2)
+	}
 	px := st.composerRect.X + 1
 	py := max(st.headerRect.Y+st.headerRect.H, st.composerRect.Y-ph)
 	mr := rect{px, py, pw, ph}
 	st.mentionRect = mr
-	a.fill(mr, a.chrome)
+
+	bg := a.chrome
+	border := bg.Foreground(a.colors.border)
+	a.fill(mr, bg)
+	a.put(mr.X, mr.Y, mr.W, "╭"+strings.Repeat("─", max(0, mr.W-2))+"╮", border)
+	a.put(mr.X, mr.Y+mr.H-1, mr.W, "╰"+strings.Repeat("─", max(0, mr.W-2))+"╯", border)
+	for row := mr.Y + 1; row < mr.Y+mr.H-1; row++ {
+		a.put(mr.X, row, 1, "│", border)
+		a.put(mr.X+mr.W-1, row, 1, "│", border)
+	}
+
 	hdr := " Attach Context (@) "
 	if st.mentionTrigger == '/' {
-		hdr = " Agent Commands (/) "
+		hdr = " Commands & Skills (/) "
 	}
-	a.put(mr.X+1, mr.Y, mr.W-2, fitLabel(hdr, mr.W-2), a.chrome.Foreground(a.accent.GetForeground()).Bold(true))
-	vis := max(0, mr.H-2)
-	for i := 0; i < vis && i < len(items); i++ {
-		it := items[i]
-		rowStyle := a.chrome
-		if i == st.mentionSelected {
-			rowStyle = a.chrome.Background(a.colors.selection).Foreground(a.accent.GetForeground()).Bold(true)
+	if len(items) > vis {
+		hdr = fmt.Sprintf("%s %d/%d ", strings.TrimSpace(hdr), st.mentionSelected+1, len(items))
+	}
+	a.put(mr.X+2, mr.Y, max(1, mr.W-4), fitLabel(hdr, max(1, mr.W-4)), bg.Foreground(a.accent.GetForeground()).Bold(true))
+
+	// Keep selection inside visible window.
+	if st.mentionSelected < st.mentionTop {
+		st.mentionTop = st.mentionSelected
+	}
+	if st.mentionSelected >= st.mentionTop+vis {
+		st.mentionTop = st.mentionSelected - vis + 1
+	}
+	st.mentionTop = max(0, min(st.mentionTop, max(0, len(items)-vis)))
+
+	innerW := max(1, mr.W-2)
+	for i := 0; i < vis && st.mentionTop+i < len(items); i++ {
+		idx := st.mentionTop + i
+		it := items[idx]
+		rowStyle := bg
+		badgeColor := a.colors.muted
+		switch it.Badge {
+		case "SKILL":
+			badgeColor = a.colors.info
+		case "MCP", "PROMPT":
+			badgeColor = a.colors.folder
+		case "CTX":
+			badgeColor = a.colors.warning
+		case "CMD":
+			badgeColor = a.accent.GetForeground()
 		}
-		a.fill(rect{mr.X + 1, mr.Y + 1 + i, mr.W - 2, 1}, rowStyle)
+		if idx == st.mentionSelected {
+			rowStyle = bg.Background(a.colors.selection).Foreground(a.accent.GetForeground()).Bold(true)
+		}
+		y := mr.Y + 1 + i
+		a.fill(rect{mr.X + 1, y, innerW, 1}, rowStyle)
+		x := mr.X + 1
+		remW := innerW
+		if it.Badge != "" && remW > 12 {
+			bTxt := fmt.Sprintf("%-6s", it.Badge)
+			bSt := rowStyle.Foreground(badgeColor)
+			a.put(x, y, 6, bTxt, bSt)
+			x += 7
+			remW -= 7
+		}
 		line := it.Label
 		if it.Detail != "" {
 			line += "  " + it.Detail
 		}
-		a.put(mr.X+1, mr.Y+1+i, mr.W-2, fitLabel(line, mr.W-2), rowStyle)
+		a.put(x, y, max(1, remW), fitLabel(line, max(1, remW)), rowStyle)
 	}
 }
 
@@ -318,6 +686,12 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 			return
 		case "down":
 			st.mentionSelected = (st.mentionSelected + 1) % len(st.mentionItems)
+			return
+		case "pageup":
+			st.mentionSelected = max(0, st.mentionSelected-5)
+			return
+		case "pagedown":
+			st.mentionSelected = min(len(st.mentionItems)-1, st.mentionSelected+5)
 			return
 		case "enter", "tab":
 			if a.acceptACPMention() {
@@ -346,11 +720,47 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 	case "ctrl+j", "shift+enter":
 		a.acpInsertText("\n")
 		return
+	case "up":
+		if a.acpMoveComposerVertical(-1) {
+			return
+		}
+		// On top visual line: navigate previous prompt history.
+		if len(st.inputHistory) > 0 {
+			if st.historyIdx < 0 {
+				st.historyDraft = st.input
+				st.historyIdx = len(st.inputHistory) - 1
+			} else if st.historyIdx > 0 {
+				st.historyIdx--
+			}
+			st.input = st.inputHistory[st.historyIdx]
+			st.inputCursor = len(st.input)
+			st.mentionOpen = false
+		}
+		return
+	case "down":
+		if a.acpMoveComposerVertical(1) {
+			return
+		}
+		// On bottom visual line: step forward through prompt history / restore draft.
+		if st.historyIdx >= 0 {
+			if st.historyIdx < len(st.inputHistory)-1 {
+				st.historyIdx++
+				st.input = st.inputHistory[st.historyIdx]
+			} else {
+				st.historyIdx = -1
+				st.input = st.historyDraft
+				st.historyDraft = ""
+			}
+			st.inputCursor = len(st.input)
+			st.mentionOpen = false
+		}
+		return
 	case "backspace", "backspace2":
 		if st.inputCursor > 0 {
 			prev := prevRuneOffset(st.input, st.inputCursor)
 			st.input = st.input[:prev] + st.input[st.inputCursor:]
 			st.inputCursor = prev
+			st.historyIdx = -1
 			a.updateACPMentionState()
 		} else if len(st.pinnedChips) > 0 {
 			st.pinnedChips = st.pinnedChips[:len(st.pinnedChips)-1]
@@ -360,6 +770,7 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 		if st.inputCursor < len(st.input) {
 			next := nextRuneOffset(st.input, st.inputCursor)
 			st.input = st.input[:st.inputCursor] + st.input[next:]
+			st.historyIdx = -1
 			a.updateACPMentionState()
 		}
 		return
@@ -386,6 +797,7 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 	case "ctrl+u":
 		st.input = ""
 		st.inputCursor = 0
+		st.historyIdx = -1
 		st.mentionOpen = false
 		return
 	case "ctrl+v":
@@ -409,6 +821,31 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 	}
 }
 
+func (a *App) acpMoveComposerVertical(dir int) bool {
+	st := a.ensureACP()
+	if st.input == "" {
+		return false
+	}
+	w := st.inputRect.W
+	if w <= 2 {
+		w = max(8, st.panelRect.W-4)
+	}
+	vis := wrapComposerInput(st.input, w)
+	if len(vis) <= 1 {
+		return false
+	}
+	row, col := composerCursorVisualPos(vis, st.input, st.inputCursor)
+	nextRow := row + dir
+	if nextRow < 0 || nextRow >= len(vis) {
+		return false
+	}
+	target := vis[nextRow]
+	relOff := text.Offset(target.text, col, 4)
+	st.inputCursor = min(target.endByte, target.startByte+relOff)
+	a.updateACPMentionState()
+	return true
+}
+
 func (a *App) acpInsertText(s string) {
 	st := a.ensureACP()
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
@@ -420,6 +857,7 @@ func (a *App) acpInsertText(s string) {
 	}
 	st.input = st.input[:st.inputCursor] + s + st.input[st.inputCursor:]
 	st.inputCursor += len(s)
+	st.historyIdx = -1
 	a.updateACPMentionState()
 }
 
@@ -437,13 +875,17 @@ func (a *App) acpTranscriptKey(name string) {
 	case "i":
 		a.focus = "acpInput"
 	case "tab":
-		if !a.cycleACPSelectedBlock(1) {
+		if !a.cycleACPSelectedBlock(1, false) {
 			a.focus = "acpInput"
 		}
 	case "backtab", "shift+tab":
-		if !a.cycleACPSelectedBlock(-1) {
+		if !a.cycleACPSelectedBlock(-1, false) {
 			a.focus = "acpInput"
 		}
+	case "n", "]":
+		a.cycleACPSelectedBlock(1, true)
+	case "p", "[":
+		a.cycleACPSelectedBlock(-1, true)
 	case "up", "k":
 		st.autoFollow = false
 		st.scrollTop = max(0, st.scrollTop-1)
@@ -466,9 +908,19 @@ func (a *App) acpTranscriptKey(name string) {
 	case "end":
 		st.scrollTop = maxTop
 		st.autoFollow = true
+	case "t":
+		a.toggleAllACPThoughts()
+	case "c", "y":
+		a.copySelectedACPBlock()
+	case "h":
+		if isNativeAgentID(st.agentID) {
+			a.chooseNativeAgentSessions()
+		}
+	case "o":
+		if target := a.selectedOrLatestToolBlock(); target != nil {
+			a.inspectACPToolBlock(target)
+		}
 	case "enter", "space":
-		// Toggle collapse (or jump/open review on expanded tool card) for the selected
-		// collapsible block, falling back to the latest thought/tool block.
 		var target *acpTranscriptBlock
 		if st.selectedBlock >= 0 && st.selectedBlock < len(st.blocks) {
 			b := st.blocks[st.selectedBlock]
@@ -502,6 +954,7 @@ func (a *App) acpTranscriptKey(name string) {
 				}
 			}
 			target.Collapsed = !target.Collapsed
+			target.UserToggled = true
 			target.Rev++
 		}
 	case "d":
@@ -511,11 +964,27 @@ func (a *App) acpTranscriptKey(name string) {
 	}
 }
 
-func (a *App) cycleACPSelectedBlock(dir int) bool {
+func (a *App) selectedOrLatestToolBlock() *acpTranscriptBlock {
+	if a.acp == nil {
+		return nil
+	}
+	st := a.acp
+	if st.selectedBlock >= 0 && st.selectedBlock < len(st.blocks) && st.blocks[st.selectedBlock].Kind == acpBlockToolCall {
+		return st.blocks[st.selectedBlock]
+	}
+	for i := len(st.blocks) - 1; i >= 0; i-- {
+		if st.blocks[i].Kind == acpBlockToolCall {
+			return st.blocks[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) cycleACPSelectedBlock(dir int, includeAll bool) bool {
 	st := a.ensureACP()
 	var indices []int
 	for i, b := range st.blocks {
-		if b.Kind == acpBlockThought || b.Kind == acpBlockToolCall {
+		if includeAll || b.Kind == acpBlockThought || b.Kind == acpBlockToolCall {
 			indices = append(indices, i)
 		}
 	}
@@ -539,12 +1008,16 @@ func (a *App) cycleACPSelectedBlock(dir int) bool {
 	} else {
 		nextPos := curPos + dir
 		if nextPos < 0 || nextPos >= len(indices) {
-			st.selectedBlock = -1
-			return false
+			if includeAll {
+				nextPos = (nextPos + len(indices)) % len(indices)
+			} else {
+				st.selectedBlock = -1
+				return false
+			}
 		}
 		st.selectedBlock = indices[nextPos]
 	}
-	contentW := max(10, st.bodyRect.W-2)
+	contentW := max(10, st.bodyRect.W-3)
 	rowOffset := 0
 	for i, b := range st.blocks {
 		if i == st.selectedBlock {
@@ -565,7 +1038,7 @@ func (a *App) removeOrToggleACPChip(chip acpContextChip) {
 	st := a.ensureACP()
 	if chip.Pinned {
 		for i, p := range st.pinnedChips {
-			if p.Kind == chip.Kind && p.Path == chip.Path {
+			if p.Kind == chip.Kind && p.Path == chip.Path && p.SkillID == chip.SkillID && p.ServerID == chip.ServerID {
 				st.pinnedChips = append(st.pinnedChips[:i], st.pinnedChips[i+1:]...)
 				break
 			}
@@ -594,8 +1067,12 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 		return true
 	}
 	if st.mentionOpen && st.mentionRect.contains(x, y) {
+		if wheel != 0 && len(st.mentionItems) > 0 {
+			st.mentionSelected = max(0, min(len(st.mentionItems)-1, st.mentionSelected+wheel))
+			return true
+		}
 		if fresh {
-			idx := y - (st.mentionRect.Y + 1)
+			idx := st.mentionTop + (y - (st.mentionRect.Y + 1))
 			if idx >= 0 && idx < len(st.mentionItems) {
 				st.mentionSelected = idx
 				a.acceptACPMention()
@@ -605,6 +1082,18 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	}
 	if !st.panelRect.contains(x, y) {
 		return false
+	}
+	if fresh {
+		for _, qh := range st.quickHits {
+			if y == qh.Y && x >= qh.X0 && x < qh.X1 {
+				if qh.Command == "agent.cycleEffort" {
+					a.cycleNativeAgentEffortInline()
+				} else {
+					a.execute(qh.Command)
+				}
+				return true
+			}
+		}
 	}
 	if st.composerRect.contains(x, y) {
 		if fresh {
@@ -630,17 +1119,36 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 			a.focus = "acp"
 			for _, hit := range st.blockHits {
 				if y >= hit.Y0 && y <= hit.Y1 {
-					if hit.Action == "jump" && hit.Path != "" {
-						a.jump(hit.Path, max(0, hit.Line-1), 0)
-						return true
+					// Keep selectedBlock aligned with clicked block.
+					for bi, blk := range st.blocks {
+						if blk == hit.Block {
+							st.selectedBlock = bi
+							break
+						}
 					}
-					if hit.Action == "review" {
+					switch hit.Action {
+					case "jump":
+						if hit.Path != "" {
+							a.jump(hit.Path, max(0, hit.Line-1), 0)
+							return true
+						}
+					case "review":
 						a.openAgentReview()
 						return true
+					case "inspect":
+						a.inspectACPToolBlock(hit.Block)
+						return true
+					case "checkpoint":
+						a.chooseNativeAgentCheckpoints()
+						return true
+					case "toggle":
+						hit.Block.Collapsed = !hit.Block.Collapsed
+						hit.Block.UserToggled = true
+						hit.Block.Rev++
+						return true
+					case "select":
+						return true
 					}
-					hit.Block.Collapsed = !hit.Block.Collapsed
-					hit.Block.Rev++
-					return true
 				}
 			}
 		}
@@ -657,6 +1165,29 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool) bool {
 	}
 	_ = press
 	return true
+}
+
+func (a *App) cycleNativeAgentEffortInline() {
+	order := []string{"", "low", "medium", "high", "max"}
+	cur := strings.ToLower(strings.TrimSpace(a.cfg.NativeAgent.ReasoningEffort))
+	next := order[0]
+	for i, v := range order {
+		if v == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	a.cfg.NativeAgent.ReasoningEffort = next
+	a.persistNativeAgentConfig()
+	if a.acp != nil && a.acp.nativeSession != nil {
+		a.acp.nativeSession.SetReasoningEffort(next)
+	}
+	lbl := next
+	if lbl == "" {
+		lbl = "off"
+	}
+	a.notify("Reasoning Effort: " + lbl)
+	a.invalidate()
 }
 
 func (a *App) dragACPDivider(x int) {

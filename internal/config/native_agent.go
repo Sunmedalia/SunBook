@@ -128,6 +128,68 @@ func (m MCPServerConfig) EffectiveTimeoutSec() int {
 	return m.TimeoutSec
 }
 
+// NativeSkillsConfig controls workspace and user skill discovery.
+type NativeSkillsConfig struct {
+	Disabled          []string `json:"disabled,omitempty"`
+	ExtraDirs         []string `json:"extraDirs,omitempty"`
+	DisableCompatDirs bool     `json:"disableCompatDirs,omitempty"`
+}
+
+// IsDisabled reports whether skillID is explicitly disabled.
+func (s NativeSkillsConfig) IsDisabled(skillID string) bool {
+	target := strings.ToLower(strings.TrimSpace(skillID))
+	if target == "" {
+		return false
+	}
+	for _, d := range s.Disabled {
+		if strings.ToLower(strings.TrimSpace(d)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	ThinkingDisplayStreamCollapse = "stream_collapse"
+	ThinkingDisplayCollapsed      = "collapsed"
+	ThinkingDisplayExpanded       = "expanded"
+)
+
+// ValidThinkingDisplay reports whether mode is a supported thinking display policy.
+func ValidThinkingDisplay(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", ThinkingDisplayStreamCollapse, ThinkingDisplayCollapsed, ThinkingDisplayExpanded:
+		return true
+	}
+	return false
+}
+
+// AgentUIConfig stores presentation preferences for the unified Agent panel.
+type AgentUIConfig struct {
+	ThinkingDisplay string `json:"thinkingDisplay,omitempty"` // "stream_collapse" (default) | "collapsed" | "expanded"
+	ShowToolArgs    *bool  `json:"showToolArgs,omitempty"`
+	ShowTimestamps  *bool  `json:"showTimestamps,omitempty"`
+}
+
+func (u AgentUIConfig) EffectiveThinkingDisplay() string {
+	switch strings.ToLower(strings.TrimSpace(u.ThinkingDisplay)) {
+	case ThinkingDisplayCollapsed:
+		return ThinkingDisplayCollapsed
+	case ThinkingDisplayExpanded:
+		return ThinkingDisplayExpanded
+	default:
+		return ThinkingDisplayStreamCollapse
+	}
+}
+
+func (u AgentUIConfig) EffectiveShowToolArgs() bool {
+	return u.ShowToolArgs == nil || *u.ShowToolArgs
+}
+
+func (u AgentUIConfig) EffectiveShowTimestamps() bool {
+	return u.ShowTimestamps == nil || *u.ShowTimestamps
+}
+
 // NativeAgentConfig configures SunBook's built-in Go Agent Harness.
 type NativeAgentConfig struct {
 	Enabled                  *bool                        `json:"enabled,omitempty"`
@@ -149,6 +211,8 @@ type NativeAgentConfig struct {
 	Providers                map[string]LLMProviderConfig `json:"providers,omitempty"`
 	Hooks                    []AgentHookConfig            `json:"hooks,omitempty"`
 	MCPServers               map[string]MCPServerConfig   `json:"mcpServers,omitempty"`
+	Skills                   NativeSkillsConfig           `json:"skills,omitempty"`
+	UI                       AgentUIConfig                `json:"ui,omitempty"`
 }
 
 func (n NativeAgentConfig) IsEnabled() bool {
@@ -356,6 +420,11 @@ func ResolveActiveNativeProvider(na NativeAgentConfig, secrets map[string]string
 	return "", LLMProviderConfig{}, ""
 }
 
+// ValidateEndpointURL validates an HTTP(S) provider or MCP endpoint URL.
+func ValidateEndpointURL(raw string, field string) error {
+	return validateEndpointURL(raw, field)
+}
+
 func validateEndpointURL(raw string, field string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -376,6 +445,11 @@ func validateEndpointURL(raw string, field string) error {
 		return fmt.Errorf("%s: remote endpoints must use HTTPS (plain HTTP is allowed only for localhost/loopback)", field)
 	}
 	return nil
+}
+
+// ValidProviderKind reports whether kind is a supported LLM API adapter.
+func ValidProviderKind(kind string) bool {
+	return isValidProviderKind(kind)
 }
 
 func isValidProviderKind(kind string) bool {
@@ -457,28 +531,137 @@ func (c *Config) normalizeNativeAgent() error {
 			return fmt.Errorf("nativeAgent.hooks[%d]: timeoutSec must be between 0 and 120", i)
 		}
 	}
+	if !ValidThinkingDisplay(na.UI.ThinkingDisplay) {
+		return fmt.Errorf("nativeAgent.ui.thinkingDisplay must be stream_collapse, collapsed, or expanded")
+	}
+	na.UI.ThinkingDisplay = strings.ToLower(strings.TrimSpace(na.UI.ThinkingDisplay))
 	for id, m := range na.MCPServers {
-		if strings.TrimSpace(id) == "" {
-			return fmt.Errorf("nativeAgent.mcpServers: empty server key")
-		}
-		tr := m.EffectiveTransport()
-		if !m.Disabled {
-			if tr == "http" {
-				if strings.TrimSpace(m.URL) == "" {
-					return fmt.Errorf("nativeAgent.mcpServers.%s: url is required for http transport", id)
-				}
-				if err := validateEndpointURL(m.URL, fmt.Sprintf("nativeAgent.mcpServers.%s.url", id)); err != nil {
-					return err
-				}
-			} else if strings.TrimSpace(m.Command) == "" {
-				return fmt.Errorf("nativeAgent.mcpServers.%s: command is required for stdio transport", id)
-			}
-		}
-		if m.TimeoutSec < 0 || m.TimeoutSec > 300 {
-			return fmt.Errorf("nativeAgent.mcpServers.%s: timeoutSec must be between 0 and 300", id)
+		if err := ValidateMCPServerConfig(id, m); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ValidateMCPServerConfig checks one MCP server entry for structural and URL safety.
+func ValidateMCPServerConfig(id string, m MCPServerConfig) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("nativeAgent.mcpServers: empty server key")
+	}
+	tr := m.EffectiveTransport()
+	if !m.Disabled {
+		if tr == "http" {
+			if strings.TrimSpace(m.URL) == "" {
+				return fmt.Errorf("nativeAgent.mcpServers.%s: url is required for http transport", id)
+			}
+			if err := validateEndpointURL(m.URL, fmt.Sprintf("nativeAgent.mcpServers.%s.url", id)); err != nil {
+				return err
+			}
+		} else if strings.TrimSpace(m.Command) == "" {
+			return fmt.Errorf("nativeAgent.mcpServers.%s: command is required for stdio transport", id)
+		}
+	}
+	if m.TimeoutSec < 0 || m.TimeoutSec > 300 {
+		return fmt.Errorf("nativeAgent.mcpServers.%s: timeoutSec must be between 0 and 300", id)
+	}
+	for k, v := range m.Env {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00\r\n") || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("nativeAgent.mcpServers.%s: invalid env key %q", id, k)
+		}
+	}
+	for hk, hv := range m.Headers {
+		if strings.TrimSpace(hk) == "" || strings.ContainsAny(hk, "\r\n\x00:") || strings.ContainsAny(hv, "\r\n\x00") {
+			return fmt.Errorf("nativeAgent.mcpServers.%s: invalid header %q", id, hk)
+		}
+	}
+	return nil
+}
+
+// DiscoveredMCPServer represents an MCP server declaration together with its config source.
+type DiscoveredMCPServer struct {
+	ID     string
+	Source string // "global" | "workspace:.sunbook/mcp.json" | "workspace:.mcp.json"
+	Config MCPServerConfig
+	Error  string
+}
+
+// ParseMCPConfigFile parses a project-level .mcp.json or .sunbook/mcp.json file.
+// It accepts standard {"mcpServers": {...}} (and falls back to {"servers": {...}}).
+func ParseMCPConfigFile(data []byte, source string) ([]DiscoveredMCPServer, error) {
+	var raw struct {
+		MCPServers map[string]MCPServerConfig `json:"mcpServers"`
+		Servers    map[string]MCPServerConfig `json:"servers"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", source, err)
+	}
+	entries := raw.MCPServers
+	if len(entries) == 0 && len(raw.Servers) > 0 {
+		entries = raw.Servers
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]DiscoveredMCPServer, 0, len(ids))
+	for _, id := range ids {
+		cfg := entries[id]
+		item := DiscoveredMCPServer{
+			ID:     id,
+			Source: source,
+			Config: cfg,
+		}
+		if err := ValidateMCPServerConfig(id, cfg); err != nil {
+			item.Error = err.Error()
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// MergeMCPServers merges global config.json MCP servers with workspace-discovered
+// entries in deterministic order. Later entries override earlier ones by server ID.
+func MergeMCPServers(global map[string]MCPServerConfig, workspace ...[]DiscoveredMCPServer) []DiscoveredMCPServer {
+	byID := make(map[string]DiscoveredMCPServer, len(global))
+	for id, cfg := range global {
+		entry := DiscoveredMCPServer{
+			ID:     id,
+			Source: "global",
+			Config: cfg,
+		}
+		if err := ValidateMCPServerConfig(id, cfg); err != nil {
+			entry.Error = err.Error()
+		}
+		byID[id] = entry
+	}
+	for _, list := range workspace {
+		for _, item := range list {
+			if strings.TrimSpace(item.ID) == "" {
+				continue
+			}
+			byID[item.ID] = item
+		}
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]DiscoveredMCPServer, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, byID[id])
+	}
+	return out
+}
+
+// AgentSecretsBundle holds owner-only credentials stored in .agent-secrets.json (0600).
+type AgentSecretsBundle struct {
+	Providers  map[string]string            `json:"providers,omitempty"`
+	MCPSecrets map[string]map[string]string `json:"mcpSecrets,omitempty"`
 }
 
 // AgentSecretsPath returns the owner-only sidecar file storing Native Agent API keys.
@@ -486,31 +669,29 @@ func AgentSecretsPath(configPath string) string {
 	return configPath + ".agent-secrets.json"
 }
 
-// LoadAgentSecrets reads provider API keys from the owner-only sidecar file.
-func LoadAgentSecrets(configPath string) (map[string]string, error) {
+// LoadAllAgentSecrets reads provider API keys and MCP server secrets from the owner-only sidecar file.
+func LoadAllAgentSecrets(configPath string) (AgentSecretsBundle, error) {
 	if strings.TrimSpace(configPath) == "" {
-		return nil, nil
+		return AgentSecretsBundle{}, nil
 	}
 	data, err := os.ReadFile(AgentSecretsPath(configPath))
 	if os.IsNotExist(err) {
-		return nil, nil
+		return AgentSecretsBundle{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read agent secrets: %w", err)
+		return AgentSecretsBundle{}, fmt.Errorf("read agent secrets: %w", err)
 	}
-	var payload struct {
-		Providers map[string]string `json:"providers"`
-	}
+	var payload AgentSecretsBundle
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, fmt.Errorf("invalid agent secrets file")
+		return AgentSecretsBundle{}, fmt.Errorf("invalid agent secrets file")
 	}
-	return payload.Providers, nil
+	return payload, nil
 }
 
-// SaveAgentSecrets atomically writes provider API keys with 0600 permissions.
-func SaveAgentSecrets(configPath string, secrets map[string]string) error {
-	cleaned := make(map[string]string, len(secrets))
-	for k, v := range secrets {
+// SaveAllAgentSecrets atomically writes provider API keys and MCP server secrets with 0600 permissions.
+func SaveAllAgentSecrets(configPath string, bundle AgentSecretsBundle) error {
+	cleanedProviders := make(map[string]string, len(bundle.Providers))
+	for k, v := range bundle.Providers {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if k == "" || v == "" {
@@ -519,9 +700,66 @@ func SaveAgentSecrets(configPath string, secrets map[string]string) error {
 		if strings.ContainsAny(v, "\r\n\x00") || len(v) > 4096 {
 			return fmt.Errorf("invalid API key for provider %q", k)
 		}
-		cleaned[k] = v
+		cleanedProviders[k] = v
 	}
-	return saveSettingsMode(AgentSecretsPath(configPath), map[string]any{"providers": cleaned}, true)
+	cleanedMCP := make(map[string]map[string]string, len(bundle.MCPSecrets))
+	for srvID, kv := range bundle.MCPSecrets {
+		srvID = strings.TrimSpace(srvID)
+		if srvID == "" || len(kv) == 0 {
+			continue
+		}
+		sub := make(map[string]string, len(kv))
+		for hk, hv := range kv {
+			hk = strings.TrimSpace(hk)
+			hv = strings.TrimSpace(hv)
+			if hk == "" || hv == "" {
+				continue
+			}
+			if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") || len(hv) > 4096 {
+				return fmt.Errorf("invalid secret %q for MCP server %q", hk, srvID)
+			}
+			sub[hk] = hv
+		}
+		if len(sub) > 0 {
+			cleanedMCP[srvID] = sub
+		}
+	}
+	changes := map[string]any{
+		"providers": cleanedProviders,
+	}
+	if len(cleanedMCP) > 0 {
+		changes["mcpSecrets"] = cleanedMCP
+	} else {
+		changes["mcpSecrets"] = map[string]map[string]string{}
+	}
+	return saveSettingsMode(AgentSecretsPath(configPath), changes, true)
+}
+
+// LoadAgentSecrets reads provider API keys from the owner-only sidecar file.
+func LoadAgentSecrets(configPath string) (map[string]string, error) {
+	bundle, err := LoadAllAgentSecrets(configPath)
+	if err != nil {
+		return nil, err
+	}
+	return bundle.Providers, nil
+}
+
+// SaveAgentSecrets atomically writes provider API keys with 0600 permissions while preserving mcpSecrets.
+func SaveAgentSecrets(configPath string, secrets map[string]string) error {
+	existing, _ := LoadAllAgentSecrets(configPath)
+	return SaveAllAgentSecrets(configPath, AgentSecretsBundle{
+		Providers:  secrets,
+		MCPSecrets: existing.MCPSecrets,
+	})
+}
+
+// SaveAgentMCPSecrets atomically writes MCP secrets with 0600 permissions while preserving provider API keys.
+func SaveAgentMCPSecrets(configPath string, mcpSecrets map[string]map[string]string) error {
+	existing, _ := LoadAllAgentSecrets(configPath)
+	return SaveAllAgentSecrets(configPath, AgentSecretsBundle{
+		Providers:  existing.Providers,
+		MCPSecrets: mcpSecrets,
+	})
 }
 
 // SaveNativeAgent persists the non-secret nativeAgent configuration atomically.

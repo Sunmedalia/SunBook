@@ -46,14 +46,31 @@ type SessionNode struct {
 	Usage        *llm.Usage      `json:"usage,omitempty"`
 }
 
-// SessionSummary summarizes a saved session on disk for /sessions selection.
+// SessionSummary summarizes a saved session on disk for History browsing.
 type SessionSummary struct {
-	SessionID string
+	SessionID      string
+	Title          string
+	CustomTitle    bool
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	NodeCount      int
+	MessageCount   int
+	TurnCount      int
+	LeafID         string
+	Provider       string
+	Model          string
+	Mode           string
+	TotalCostUSD   float64
+	PreviewSnippet string
+}
+
+// SessionPreviewEntry is one concise transcript item displayed in the History preview pane.
+type SessionPreviewEntry struct {
+	Role      string // "user" | "assistant" | "thinking" | "tool" | "compaction" | "checkpoint"
 	Title     string
-	UpdatedAt time.Time
-	NodeCount int
-	LeafID    string
-	Model     string
+	Text      string
+	Timestamp time.Time
+	IsError   bool
 }
 
 // SessionStore persists append-only JSONL branching session trees per workspace.
@@ -213,9 +230,10 @@ func (s *SessionStore) Nodes() []SessionNode {
 	return append([]SessionNode(nil), s.nodes...)
 }
 
-// ActiveMessages reconstructs the active branch from the latest Compaction node
-// (or root) through leafID into normalized llm.Message slices ready for inference.
-func (s *SessionStore) ActiveMessages() []llm.Message {
+// ActiveLineageNodes returns the active branch from the latest Compaction node
+// (inclusive) or root through leafID in chronological order, preserving timestamps,
+// usage, checkpoints, and tool calls for faithful UI replay and preview.
+func (s *SessionStore) ActiveLineageNodes() []SessionNode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.leafID == "" {
@@ -231,17 +249,33 @@ func (s *SessionStore) ActiveMessages() []llm.Message {
 			break
 		}
 		n := s.nodes[idx]
+		if n.Message != nil {
+			cloned := cloneMessage(*n.Message)
+			n.Message = &cloned
+		}
+		if n.Usage != nil {
+			uCopy := *n.Usage
+			n.Usage = &uCopy
+		}
 		chain = append(chain, n)
 		if n.Kind == NodeCompaction {
 			break
 		}
 		cur = n.ParentID
 	}
-	// Reverse root/compaction -> leaf.
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
+	return chain
+}
 
+// ActiveMessages reconstructs the active branch from the latest Compaction node
+// (or root) through leafID into normalized llm.Message slices ready for inference.
+func (s *SessionStore) ActiveMessages() []llm.Message {
+	chain := s.ActiveLineageNodes()
+	if len(chain) == 0 {
+		return nil
+	}
 	out := make([]llm.Message, 0, len(chain))
 	for _, n := range chain {
 		switch n.Kind {
@@ -311,6 +345,246 @@ func (s *SessionStore) Fork(baseDir, workspaceKey, fromNodeID string) (*SessionS
 	return child, nil
 }
 
+const sessionTitleMetaPrefix = "title:"
+
+// RenameSession appends a NodeMeta title override to an existing session JSONL file.
+func RenameSession(baseDir, workspaceKey, sessionID, title string) error {
+	title = strings.TrimSpace(strings.ReplaceAll(title, "\n", " "))
+	if title == "" {
+		return errors.New("session title cannot be empty")
+	}
+	if len(title) > 120 {
+		title = title[:120]
+	}
+	exists, err := SessionExists(baseDir, workspaceKey, sessionID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("session %q does not exist", sessionID)
+	}
+	st, err := OpenSessionStore(baseDir, workspaceKey, sessionID)
+	if err != nil {
+		return err
+	}
+	_, err = st.Append(SessionNode{
+		Kind:  NodeMeta,
+		Label: sessionTitleMetaPrefix + title,
+	})
+	return err
+}
+
+// DeleteSession removes a persisted session file and its scoped checkpoint directory.
+func DeleteSession(baseDir, workspaceKey, sessionID, checkpointDir string) error {
+	if !ValidSessionID(sessionID) {
+		return ErrInvalidSessionID
+	}
+	wsHash := hashShort(workspaceKey)
+	sessPath := filepath.Join(defaultSessionBaseDir(baseDir), wsHash, sessionID+".jsonl")
+	if err := os.Remove(sessPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	cpBase := checkpointDir
+	if cpBase == "" {
+		ucd, err := os.UserConfigDir()
+		if err != nil || ucd == "" {
+			ucd = os.TempDir()
+		}
+		cpBase = filepath.Join(ucd, "SunBook", "agent-checkpoints")
+	}
+	cpSessionDir := filepath.Join(cpBase, wsHash, sessionID)
+	_ = os.RemoveAll(cpSessionDir)
+	return nil
+}
+
+func summarizeSessionNodes(sid, leafID string, nodes []SessionNode) SessionSummary {
+	sum := SessionSummary{
+		SessionID: sid,
+		NodeCount: len(nodes),
+		LeafID:    leafID,
+		CreatedAt: nodes[0].Timestamp,
+		UpdatedAt: nodes[len(nodes)-1].Timestamp,
+	}
+	var totalCostNano int64
+	var firstUserTitle string
+	for _, n := range nodes {
+		if n.Provider != "" {
+			sum.Provider = n.Provider
+		}
+		if n.Model != "" {
+			sum.Model = n.Model
+		}
+		if n.Mode != "" {
+			sum.Mode = n.Mode
+		}
+		if n.Usage != nil {
+			totalCostNano += n.Usage.EstimatedCostNano
+		}
+		if n.Kind == NodeMeta && strings.HasPrefix(n.Label, sessionTitleMetaPrefix) {
+			if custom := strings.TrimSpace(strings.TrimPrefix(n.Label, sessionTitleMetaPrefix)); custom != "" {
+				sum.Title = custom
+				sum.CustomTitle = true
+			}
+		}
+		if n.Kind == NodeMessage && n.Message != nil {
+			sum.MessageCount++
+			if n.Message.Role == llm.RoleUser {
+				sum.TurnCount++
+				for i := len(n.Message.Parts) - 1; i >= 0; i-- {
+					p := n.Message.Parts[i]
+					if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+						line, _, _ := strings.Cut(strings.TrimSpace(p.Text), "\n")
+						if len(line) > 72 {
+							line = line[:72] + "…"
+						}
+						if firstUserTitle == "" {
+							firstUserTitle = line
+						}
+						sum.PreviewSnippet = line
+						break
+					}
+				}
+			} else if n.Message.Role == llm.RoleAssistant {
+				for _, p := range n.Message.Parts {
+					if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+						line, _, _ := strings.Cut(strings.TrimSpace(p.Text), "\n")
+						if len(line) > 96 {
+							line = line[:96] + "…"
+						}
+						sum.PreviewSnippet = line
+						break
+					}
+				}
+			}
+		}
+	}
+	sum.TotalCostUSD = float64(totalCostNano) / 1e9
+	if sum.Title == "" {
+		sum.Title = firstUserTitle
+	}
+	if sum.Title == "" {
+		sum.Title = "Session " + sid[:min(8, len(sid))]
+	}
+	return sum
+}
+
+// LoadSessionPreview returns summary metadata and bounded transcript entries for History preview UI.
+func LoadSessionPreview(baseDir, workspaceKey, sessionID string, maxEntries int) (SessionSummary, []SessionPreviewEntry, error) {
+	if maxEntries <= 0 {
+		maxEntries = 32
+	}
+	st, err := OpenSessionStore(baseDir, workspaceKey, sessionID)
+	if err != nil {
+		return SessionSummary{}, nil, err
+	}
+	allNodes := st.Nodes()
+	if len(allNodes) == 0 {
+		return SessionSummary{SessionID: sessionID, Title: "Empty session"}, nil, nil
+	}
+	sum := summarizeSessionNodes(sessionID, st.LeafID(), allNodes)
+	lineage := st.ActiveLineageNodes()
+	var entries []SessionPreviewEntry
+	for _, n := range lineage {
+		switch n.Kind {
+		case NodeCompaction:
+			entries = append(entries, SessionPreviewEntry{
+				Role:      "compaction",
+				Title:     "Context Compacted",
+				Text:      truncatePreview(n.Summary, 220),
+				Timestamp: n.Timestamp,
+			})
+		case NodeCheckpoint:
+			entries = append(entries, SessionPreviewEntry{
+				Role:      "checkpoint",
+				Title:     "Checkpoint " + n.CheckpointID,
+				Text:      n.Label,
+				Timestamp: n.Timestamp,
+			})
+		case NodeMessage:
+			if n.Message == nil {
+				continue
+			}
+			switch n.Message.Role {
+			case llm.RoleUser:
+				// Last text part is the actual user prompt (earlier parts may be injected context).
+				prompt := ""
+				for i := len(n.Message.Parts) - 1; i >= 0; i-- {
+					if n.Message.Parts[i].Type == "text" && strings.TrimSpace(n.Message.Parts[i].Text) != "" {
+						prompt = n.Message.Parts[i].Text
+						break
+					}
+				}
+				if prompt != "" {
+					entries = append(entries, SessionPreviewEntry{
+						Role:      "user",
+						Title:     "You",
+						Text:      truncatePreview(prompt, 320),
+						Timestamp: n.Timestamp,
+					})
+				}
+			case llm.RoleAssistant:
+				var thinkChars int
+				var toolNames []string
+				var textBuf strings.Builder
+				for _, p := range n.Message.Parts {
+					switch p.Type {
+					case "thinking":
+						thinkChars += len(strings.TrimSpace(p.Text))
+					case "redacted_thinking":
+						thinkChars += 1
+					case "tool_use":
+						if p.ToolName != "" {
+							toolNames = append(toolNames, p.ToolName)
+						}
+					case "text":
+						textBuf.WriteString(p.Text)
+					}
+				}
+				if thinkChars > 0 {
+					entries = append(entries, SessionPreviewEntry{
+						Role:      "thinking",
+						Title:     "Thinking",
+						Text:      fmt.Sprintf("%d chars of reasoning", thinkChars),
+						Timestamp: n.Timestamp,
+					})
+				}
+				if len(toolNames) > 0 {
+					entries = append(entries, SessionPreviewEntry{
+						Role:      "tool",
+						Title:     fmt.Sprintf("Tools (%d)", len(toolNames)),
+						Text:      strings.Join(toolNames, ", "),
+						Timestamp: n.Timestamp,
+					})
+				}
+				if s := strings.TrimSpace(textBuf.String()); s != "" {
+					entries = append(entries, SessionPreviewEntry{
+						Role:      "assistant",
+						Title:     "Assistant",
+						Text:      truncatePreview(s, 360),
+						Timestamp: n.Timestamp,
+					})
+				}
+			}
+		}
+	}
+	if len(entries) > maxEntries {
+		entries = entries[len(entries)-maxEntries:]
+	}
+	return sum, entries, nil
+}
+
+func truncatePreview(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxChars {
+		return s
+	}
+	cut := maxChars
+	for cut > 0 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + "…"
+}
+
 // ListWorkspaceSessions scans saved JSONL sessions for workspaceKey sorted newest-first.
 func ListWorkspaceSessions(baseDir, workspaceKey string, limit int) ([]SessionSummary, error) {
 	baseDir = defaultSessionBaseDir(baseDir)
@@ -339,33 +613,7 @@ func ListWorkspaceSessions(baseDir, workspaceKey string, limit int) ([]SessionSu
 		if len(nodes) == 0 {
 			continue
 		}
-		sum := SessionSummary{
-			SessionID: sid,
-			NodeCount: len(nodes),
-			LeafID:    st.LeafID(),
-			UpdatedAt: nodes[len(nodes)-1].Timestamp,
-		}
-		for _, n := range nodes {
-			if n.Model != "" {
-				sum.Model = n.Model
-			}
-			if sum.Title == "" && n.Kind == NodeMessage && n.Message != nil && n.Message.Role == llm.RoleUser {
-				for _, p := range n.Message.Parts {
-					if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
-						line, _, _ := strings.Cut(strings.TrimSpace(p.Text), "\n")
-						if len(line) > 72 {
-							line = line[:72] + "…"
-						}
-						sum.Title = line
-						break
-					}
-				}
-			}
-		}
-		if sum.Title == "" {
-			sum.Title = "Session " + sid[:min(8, len(sid))]
-		}
-		out = append(out, sum)
+		out = append(out, summarizeSessionNodes(sid, st.LeafID(), nodes))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)

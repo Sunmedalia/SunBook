@@ -249,6 +249,13 @@ func SaveDefaultAgent(path, agentID string) error {
 	return saveSettings(path, map[string]any{"defaultAgent": strings.TrimSpace(agentID)})
 }
 
+func SaveAgents(path string, agents map[string]AgentConfig) error {
+	if agents == nil {
+		agents = map[string]AgentConfig{}
+	}
+	return saveSettings(path, map[string]any{"agents": agents})
+}
+
 func SaveAgentReview(path string, review AgentReviewConfig) error {
 	return saveSettings(path, map[string]any{"agentReview": review})
 }

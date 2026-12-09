@@ -158,3 +158,95 @@ func TestLoadSurvivesCorruptAgentSecrets(t *testing.T) {
 		t.Fatalf("secrets=%v warnings=%v", c.AgentSecrets, c.LoadWarnings)
 	}
 }
+
+func TestAgentMCPSecretsWorkspaceMCPAndUIConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := `{
+  "nativeAgent": {
+    "ui": {"thinkingDisplay": "expanded", "showToolArgs": false},
+    "skills": {"disabled": ["legacy-skill"], "extraDirs": ["/tmp/custom-skills"]}
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveAgentSecrets(cfgPath, map[string]string{"anthropic": "sk-ant-1"}); err != nil {
+		t.Fatalf("SaveAgentSecrets: %v", err)
+	}
+	if err := SaveAgentMCPSecrets(cfgPath, map[string]map[string]string{
+		"github": {"Authorization": "Bearer ghp_secret"},
+	}); err != nil {
+		t.Fatalf("SaveAgentMCPSecrets: %v", err)
+	}
+	// Saving provider secrets again must preserve MCP secrets.
+	if err := SaveAgentSecrets(cfgPath, map[string]string{"anthropic": "sk-ant-2"}); err != nil {
+		t.Fatalf("SaveAgentSecrets #2: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.NativeAgent.UI.EffectiveThinkingDisplay() != ThinkingDisplayExpanded {
+		t.Fatalf("thinkingDisplay = %q", cfg.NativeAgent.UI.EffectiveThinkingDisplay())
+	}
+	if cfg.NativeAgent.UI.EffectiveShowToolArgs() {
+		t.Fatalf("expected showToolArgs=false")
+	}
+	if !cfg.NativeAgent.Skills.IsDisabled("LEGACY-SKILL") {
+		t.Fatalf("expected legacy-skill disabled")
+	}
+	if cfg.AgentSecrets["anthropic"] != "sk-ant-2" {
+		t.Fatalf("provider secret lost: %v", cfg.AgentSecrets)
+	}
+	if cfg.AgentMCPSecrets["github"]["Authorization"] != "Bearer ghp_secret" {
+		t.Fatalf("mcp secret lost: %v", cfg.AgentMCPSecrets)
+	}
+
+	// Invalid thinkingDisplay rejected.
+	badPath := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badPath, []byte(`{"nativeAgent":{"ui":{"thinkingDisplay":"weird"}}}`), 0o600)
+	if _, err := Load(badPath); err == nil || !strings.Contains(err.Error(), "thinkingDisplay") {
+		t.Fatalf("expected thinkingDisplay validation error, got %v", err)
+	}
+
+	// Workspace .mcp.json and .sunbook/mcp.json merge precedence + validation.
+	ws1, err := ParseMCPConfigFile([]byte(`{
+  "mcpServers": {
+    "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
+    "bad": {"transport": "http", "url": "http://remote.example.com/mcp"}
+  }
+}`), "workspace:.mcp.json")
+	if err != nil {
+		t.Fatalf("ParseMCPConfigFile ws1: %v", err)
+	}
+	ws2, err := ParseMCPConfigFile([]byte(`{
+  "mcpServers": {
+    "fs": {"command": "mcp-fs-override"}
+  }
+}`), "workspace:.sunbook/mcp.json")
+	if err != nil {
+		t.Fatalf("ParseMCPConfigFile ws2: %v", err)
+	}
+	merged := MergeMCPServers(map[string]MCPServerConfig{
+		"globalOnly": {Command: "mcp-global"},
+		"fs":         {Command: "mcp-fs-global"},
+	}, ws1, ws2)
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 merged MCP entries, got %d: %+v", len(merged), merged)
+	}
+	byID := map[string]DiscoveredMCPServer{}
+	for _, m := range merged {
+		byID[m.ID] = m
+	}
+	if byID["fs"].Config.Command != "mcp-fs-override" || byID["fs"].Source != "workspace:.sunbook/mcp.json" {
+		t.Fatalf("expected .sunbook/mcp.json override, got %+v", byID["fs"])
+	}
+	if byID["bad"].Error == "" || !strings.Contains(byID["bad"].Error, "HTTPS") {
+		t.Fatalf("expected insecure remote http MCP flagged with error, got %+v", byID["bad"])
+	}
+	if byID["globalOnly"].Source != "global" {
+		t.Fatalf("expected globalOnly source=global, got %+v", byID["globalOnly"])
+	}
+}

@@ -721,11 +721,37 @@ func (a *App) nativeSessionStaleReason() string {
 // provider/model/endpoint/key of the live native session changed, it tells the
 // user and rebuilds the session immediately if idle (resuming the same
 // transcript), or marks it stale so the next prompt rebuilds it.
+// Changes to Skills or MCP servers are applied live without restarting the session.
 func (a *App) onNativeAgentConfigReloaded() {
 	st := a.acp
-	if st == nil || st.nativeSession == nil {
+	if st == nil {
 		return
 	}
+	st.skillsCacheLoaded = false
+	if st.nativeSession == nil {
+		return
+	}
+	sess := st.nativeSession
+	seq := st.connectSeq
+	// Refresh skills live.
+	st.skillsCache = sess.ReloadSkills(a.ctx, a.cfg.NativeAgent.Skills)
+	st.skillsCacheLoaded = true
+	// Reconcile MCP servers live in background.
+	naCfg := a.cfg.NativeAgent
+	mcpSecrets := a.cfg.AgentMCPSecrets
+	go func() {
+		notes := sess.ReconcileMCPServers(a.ctx, naCfg, mcpSecrets)
+		a.post(func() {
+			if a.acp == nil || a.acp.connectSeq != seq {
+				return
+			}
+			a.acp.mcpStatuses = sess.MCPStatus()
+			for _, n := range notes {
+				a.appendACPSystemBlockKind("mcp", n)
+			}
+			a.invalidate()
+		})
+	}()
 	if st.nativeFingerprint == nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets) {
 		return
 	}
@@ -830,10 +856,11 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	}
 	sessDir := ""
 	cpDir := ""
+	cfgDir := a.agentSkillsConfigDir()
 	if a.cfg.FilePath != "" {
-		cfgDir := filepath.Dir(a.cfg.FilePath)
-		sessDir = filepath.Join(cfgDir, "agent-sessions")
-		cpDir = filepath.Join(cfgDir, "agent-checkpoints")
+		dir := filepath.Dir(a.cfg.FilePath)
+		sessDir = filepath.Join(dir, "agent-sessions")
+		cpDir = filepath.Join(dir, "agent-checkpoints")
 	}
 
 	sess, err := harness.NewSession(harness.Options{
@@ -842,7 +869,9 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 		SessionID:        resumeSessionID,
 		SessionDir:       sessDir,
 		CheckpointDir:    cpDir,
+		ConfigDir:        cfgDir,
 		Config:           naCfg,
+		MCPSecrets:       a.cfg.AgentMCPSecrets,
 		ProviderID:       providerID,
 		ProviderCfg:      providerCfg,
 		Provider:         provider,
@@ -882,6 +911,9 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	st.lastSessionID = sess.SessionID()
 	st.modes = harness.AvailableModes(sess.Mode())
 	st.availableCommands = harness.AvailableCommands()
+	st.skillsCache = sess.Skills(a.ctx)
+	st.skillsCacheLoaded = true
+	st.mcpStatuses = sess.MCPStatus()
 	st.state = acp.StateReady
 	st.lastError = ""
 
@@ -902,58 +934,214 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	a.invalidate()
 	a.syncDaemonState(false)
 
-	// Connect any configured MCP servers asynchronously so UI never stalls.
-	if len(naCfg.MCPServers) > 0 {
-		go func() {
-			notes := sess.ConnectMCPServers(a.ctx)
-			if len(notes) == 0 {
+	// Connect configured global and trusted-workspace MCP servers asynchronously so UI never stalls.
+	go func() {
+		notes := sess.ConnectMCPServers(a.ctx)
+		statuses := sess.MCPStatus()
+		if len(notes) == 0 && len(statuses) == 0 {
+			return
+		}
+		a.post(func() {
+			if a.acp == nil || a.acp.connectSeq != seq {
 				return
 			}
-			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq {
-					return
-				}
-				for _, n := range notes {
-					a.appendACPSystemBlock(n)
-				}
-				a.invalidate()
-			})
-		}()
-	}
+			a.acp.mcpStatuses = statuses
+			for _, n := range notes {
+				a.appendACPSystemBlockKind("mcp", n)
+			}
+			a.invalidate()
+		})
+	}()
 }
 
+// replayNativeSessionTranscript reconstructs the full active branch from disk
+// (User prompts, Thinking chains, Tool calls + results, Assistant markdown,
+// Compactions, Checkpoints, and cumulative token/cost telemetry).
 func (a *App) replayNativeSessionTranscript(sess *harness.Session) {
 	if sess == nil {
 		return
 	}
-	msgs := sess.Store().ActiveMessages()
-	for _, m := range msgs {
-		switch m.Role {
-		case llm.RoleUser:
-			var sb strings.Builder
-			for _, p := range m.Parts {
-				if p.Type == "text" {
-					if sb.Len() > 0 {
-						sb.WriteByte('\n')
-					}
-					sb.WriteString(p.Text)
-				}
-			}
-			if sb.Len() > 0 {
-				a.appendACPUserBlock(sb.String(), nil)
-			}
-		case llm.RoleAssistant:
-			var sb strings.Builder
-			for _, p := range m.Parts {
-				if p.Type == "text" {
-					sb.WriteString(p.Text)
-				}
-			}
-			if sb.Len() > 0 {
-				blk := a.newACPBlock(acpBlockAssistant)
-				a.appendToACPBlock(blk, sb.String())
+	st := a.ensureACP()
+	nodes := sess.Store().ActiveLineageNodes()
+	toolBlocksByID := make(map[string]*acpTranscriptBlock)
+	var totalUsage llm.Usage
+	lastPrompt := 0
+
+	for _, n := range nodes {
+		if n.Usage != nil {
+			totalUsage.Add(*n.Usage)
+			if tp := n.Usage.TotalPromptTokens(); tp > 0 {
+				lastPrompt = tp
 			}
 		}
+		switch n.Kind {
+		case harness.NodeCompaction:
+			if strings.TrimSpace(n.Summary) != "" {
+				blk := a.newACPBlock(acpBlockSystem)
+				blk.SystemKind = "compaction"
+				blk.CreatedAt = n.Timestamp
+				blk.Text.WriteString("Context compacted into structured handoff")
+				blk.Rev++
+			}
+		case harness.NodeCheckpoint:
+			lbl := fmt.Sprintf("Checkpoint %s", n.CheckpointID)
+			if n.Label != "" {
+				lbl += " · " + n.Label
+			}
+			blk := a.newACPBlock(acpBlockSystem)
+			blk.SystemKind = "checkpoint"
+			blk.CreatedAt = n.Timestamp
+			blk.Text.WriteString(lbl)
+			blk.Rev++
+		case harness.NodeMessage:
+			if n.Message == nil {
+				continue
+			}
+			m := n.Message
+			switch m.Role {
+			case llm.RoleUser:
+				// Only display the final user prompt part (earlier parts are attached workspace context).
+				promptText := ""
+				var chips []string
+				for i, p := range m.Parts {
+					if p.Type != "text" || strings.TrimSpace(p.Text) == "" {
+						continue
+					}
+					if i == len(m.Parts)-1 {
+						promptText = p.Text
+					} else if strings.HasPrefix(p.Text, "[Attached ") {
+						if end := strings.IndexByte(p.Text, ']'); end > 10 {
+							chips = append(chips, "file:"+filepath.Base(p.Text[10:end]))
+						}
+					} else if strings.HasPrefix(p.Text, "<active_skill name=\"") {
+						rest := strings.TrimPrefix(p.Text, "<active_skill name=\"")
+						if name, _, ok := strings.Cut(rest, "\""); ok && name != "" {
+							chips = append(chips, "skill:"+name)
+						}
+					}
+				}
+				if promptText == "" {
+					for _, p := range m.Parts {
+						if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+							promptText = p.Text
+							break
+						}
+					}
+				}
+				if promptText != "" {
+					blk := a.newACPBlock(acpBlockUser)
+					blk.CreatedAt = n.Timestamp
+					blk.Chips = chips
+					blk.Text.WriteString(promptText)
+					blk.Rev++
+				}
+
+			case llm.RoleAssistant:
+				var textBuf strings.Builder
+				for _, p := range m.Parts {
+					switch p.Type {
+					case "thinking":
+						if strings.TrimSpace(p.Text) != "" {
+							blk := a.newACPBlock(acpBlockThought)
+							blk.CreatedAt = n.Timestamp
+							blk.Collapsed = true
+							blk.Text.WriteString(p.Text)
+							blk.Rev++
+						}
+					case "redacted_thinking":
+						blk := a.newACPBlock(acpBlockThought)
+						blk.CreatedAt = n.Timestamp
+						blk.Collapsed = true
+						blk.RedactedThinking = true
+						blk.Rev++
+					case "text":
+						textBuf.WriteString(p.Text)
+					case "tool_use":
+						// Flush any preceding text before tool calls to preserve stream order.
+						if textBuf.Len() > 0 {
+							ab := a.newACPBlock(acpBlockAssistant)
+							ab.CreatedAt = n.Timestamp
+							ab.Model = n.Model
+							a.appendToACPBlock(ab, textBuf.String())
+							textBuf.Reset()
+						}
+						tb := a.newACPBlock(acpBlockToolCall)
+						tb.CreatedAt = n.Timestamp
+						tb.ToolCallID = p.ToolCallID
+						tb.ToolName = p.ToolName
+						tb.Title = p.ToolName
+						tb.ToolKind = inferToolKindFromName(p.ToolName)
+						if strings.HasPrefix(p.ToolName, "mcp__") {
+							parts := strings.SplitN(strings.TrimPrefix(p.ToolName, "mcp__"), "__", 2)
+							if len(parts) == 2 {
+								tb.MCPServer = parts[0]
+								tb.Title = fmt.Sprintf("MCP %s/%s", parts[0], parts[1])
+							}
+						}
+						tb.Status = "completed"
+						tb.Collapsed = true
+						if len(p.Input) > 0 {
+							tb.RawInput = append(json.RawMessage(nil), p.Input...)
+							tb.ArgSummary = summarizeToolArgs(p.ToolName, p.Input)
+						}
+						tb.Rev++
+						if p.ToolCallID != "" {
+							toolBlocksByID[p.ToolCallID] = tb
+						}
+					}
+				}
+				if textBuf.Len() > 0 {
+					ab := a.newACPBlock(acpBlockAssistant)
+					ab.CreatedAt = n.Timestamp
+					ab.Model = n.Model
+					if n.Usage != nil {
+						uCopy := *n.Usage
+						ab.Usage = &uCopy
+					}
+					a.appendToACPBlock(ab, textBuf.String())
+				}
+
+			case llm.RoleTool:
+				for _, p := range m.Parts {
+					if p.Type != "tool_result" {
+						continue
+					}
+					tb := toolBlocksByID[p.ToolCallID]
+					if tb == nil {
+						continue
+					}
+					if p.IsError {
+						tb.Status = "failed"
+						tb.IsError = true
+					}
+					if p.Text != "" {
+						a.appendToACPBlock(tb, p.Text)
+					}
+					tb.Rev++
+				}
+			}
+		}
+	}
+	if totalUsage.TotalPromptTokens() > 0 || totalUsage.OutputTokens > 0 {
+		st.nativeUsage = totalUsage
+		st.nativeLastPrompt = lastPrompt
+	}
+}
+
+func inferToolKindFromName(name string) string {
+	switch name {
+	case "read_file", "list_files", "load_skill", "mcp_read_resource":
+		return "read"
+	case "search_files", "code_intel", "git_inspect":
+		return "search"
+	case "edit_file", "write_file":
+		return "edit"
+	case "run_command":
+		return "execute"
+	case "spawn_subagent", "update_plan":
+		return "think"
+	default:
+		return "other"
 	}
 }
 
@@ -961,6 +1149,17 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	st := a.ensureACP()
 	if st.turnActive || st.state == acp.StateCancelling {
 		a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
+		return
+	}
+	// Pure-UI slash shortcuts open interactive management modals directly.
+	switch strings.ToLower(strings.TrimSpace(promptText)) {
+	case "/history":
+		st.input, st.inputCursor, st.inputScroll, st.mentionOpen = "", 0, 0, false
+		a.chooseNativeAgentSessions()
+		return
+	case "/config":
+		st.input, st.inputCursor, st.inputScroll, st.mentionOpen = "", 0, 0, false
+		a.configureNativeAgent()
 		return
 	}
 	if reason := a.nativeSessionStaleReason(); reason != "" {
@@ -1008,6 +1207,7 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	st.pinnedChips = nil
 	st.autoFollow = true
 
+	a.pushACPInputHistory(promptText)
 	a.appendACPUserBlock(promptText, chipLabels)
 	st.turnSeq++
 	turnSeq := st.turnSeq
@@ -1015,8 +1215,10 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	turnCtx, cancel := context.WithCancel(a.ctx)
 	st.turnCancel = cancel
 	st.turnActive = true
+	st.turnStartedAt = time.Now()
 	st.state = acp.StatePrompting
 	st.lastError = ""
+	usageBefore := st.nativeUsage
 	a.onACPTurnStarted(st.agentName, fmt.Sprintf("native-turn-%d", turnSeq))
 	a.invalidate()
 	a.syncDaemonState(false)
@@ -1032,12 +1234,39 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 			a.acp.turnActive = false
 			a.acp.turnCancel = nil
 			a.acp.state = acp.StateReady
+			a.finalizeStreamingThoughts()
+			a.finalizeStreamingAssistants()
+			// Attach turn usage delta + duration to the last assistant block of this turn.
+			turnElapsedMs := time.Since(a.acp.turnStartedAt).Milliseconds()
+			turnDelta := llm.Usage{
+				InputTokens:       max(0, a.acp.nativeUsage.InputTokens-usageBefore.InputTokens),
+				OutputTokens:      max(0, a.acp.nativeUsage.OutputTokens-usageBefore.OutputTokens),
+				CacheReadTokens:   max(0, a.acp.nativeUsage.CacheReadTokens-usageBefore.CacheReadTokens),
+				CacheWriteTokens:  max(0, a.acp.nativeUsage.CacheWriteTokens-usageBefore.CacheWriteTokens),
+				ReasoningTokens:   max(0, a.acp.nativeUsage.ReasoningTokens-usageBefore.ReasoningTokens),
+				EstimatedCostNano: max(int64(0), a.acp.nativeUsage.EstimatedCostNano-usageBefore.EstimatedCostNano),
+			}
+			for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+				b := a.acp.blocks[i]
+				if b.Kind == acpBlockUser {
+					break
+				}
+				if b.Kind == acpBlockAssistant {
+					if turnDelta.TotalPromptTokens() > 0 || turnDelta.OutputTokens > 0 {
+						uCopy := turnDelta
+						b.Usage = &uCopy
+					}
+					b.DurationMs = turnElapsedMs
+					b.Rev++
+					break
+				}
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					a.appendACPSystemBlock("Turn cancelled")
 				} else {
 					a.acp.lastError = err.Error()
-					a.appendACPSystemBlock("Native Agent error: " + err.Error())
+					a.appendACPSystemBlockKind("error", "Native Agent error: "+err.Error())
 				}
 			} else if stopReason != "" && stopReason != acp.StopReasonEndTurn {
 				a.appendACPSystemBlock("Stopped: " + stopReason)
@@ -1054,16 +1283,55 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 	switch ev.Kind {
 	case harness.EventTextDelta:
 		if ev.Text != "" {
+			a.finalizeStreamingThoughts()
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, ev.MessageID)
+			blk.Streaming = true
+			if blk.StartedAt.IsZero() {
+				blk.StartedAt = time.Now()
+			}
+			if blk.Model == "" {
+				blk.Model = st.nativeModel
+			}
 			a.appendToACPBlock(blk, ev.Text)
 			a.scheduleACPRender()
 		}
 	case harness.EventThinkingDelta:
 		if ev.Text != "" {
 			blk := a.ensureStreamingACPBlock(acpBlockThought, ev.MessageID)
+			if blk.StartedAt.IsZero() {
+				blk.StartedAt = time.Now()
+			}
+			blk.Streaming = true
 			a.appendToACPBlock(blk, ev.Text)
 			a.scheduleACPRender()
 		}
+	case harness.EventThinkingDone:
+		if ev.Redacted {
+			blk := a.newACPBlock(acpBlockThought)
+			blk.MessageID = ev.MessageID
+			blk.RedactedThinking = true
+			blk.Collapsed = true
+			blk.Rev++
+			a.invalidate()
+			return
+		}
+		autoCollapse := a.cfg.NativeAgent.UI.EffectiveThinkingDisplay() == config.ThinkingDisplayStreamCollapse
+		for i := len(st.blocks) - 1; i >= 0; i-- {
+			b := st.blocks[i]
+			if b.Kind == acpBlockThought && (ev.MessageID == "" || b.MessageID == ev.MessageID) {
+				b.Streaming = false
+				b.FinishedAt = time.Now()
+				if ev.DurationMs > 0 {
+					b.DurationMs = ev.DurationMs
+				}
+				if autoCollapse && !b.UserToggled {
+					b.Collapsed = true
+				}
+				b.Rev++
+				break
+			}
+		}
+		a.invalidate()
 	case harness.EventPlanUpdate:
 		a.applyACPSessionUpdate(st.sessionID, acp.ParsedUpdate{
 			Kind: acp.UpdatePlan,
@@ -1077,6 +1345,7 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 		}
 		a.invalidate()
 	case harness.EventToolStart, harness.EventToolUpdate, harness.EventToolDone:
+		a.finalizeStreamingThoughts()
 		title := ev.Title
 		kind := ev.ToolKind
 		status := ev.Status
@@ -1086,6 +1355,7 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 			Kind:       &kind,
 			Status:     &status,
 			Locations:  ev.Locations,
+			RawInput:   ev.RawInput,
 		}
 		for _, d := range ev.Diffs {
 			var oldPtr *string
@@ -1107,22 +1377,46 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 			})
 		}
 		a.applyACPToolCallUpdate(tc)
-		if ev.TermTail != "" {
-			for i := len(st.blocks) - 1; i >= 0; i-- {
-				if st.blocks[i].Kind == acpBlockToolCall && st.blocks[i].ToolCallID == ev.ToolCallID {
-					st.blocks[i].TermTail = ev.TermTail
-					st.blocks[i].Rev++
-					break
+		for i := len(st.blocks) - 1; i >= 0; i-- {
+			b := st.blocks[i]
+			if b.Kind == acpBlockToolCall && b.ToolCallID == ev.ToolCallID {
+				if ev.ToolName != "" {
+					b.ToolName = ev.ToolName
 				}
+				if ev.MCPServer != "" {
+					b.MCPServer = ev.MCPServer
+				}
+				if len(ev.RawInput) > 0 {
+					b.RawInput = append(json.RawMessage(nil), ev.RawInput...)
+					b.ArgSummary = summarizeToolArgs(b.ToolName, b.RawInput)
+				}
+				if ev.SpillPath != "" {
+					b.SpillPath = ev.SpillPath
+				}
+				if ev.DurationMs > 0 {
+					b.DurationMs = ev.DurationMs
+				}
+				if ev.IsError {
+					b.IsError = true
+				}
+				if ev.TermTail != "" {
+					b.TermTail = ev.TermTail
+				}
+				b.Rev++
+				break
 			}
 		}
 		a.invalidate()
 	case harness.EventSubagentStart:
+		a.finalizeStreamingThoughts()
 		blk := a.newACPBlock(acpBlockToolCall)
 		blk.ToolCallID = ev.SubagentID
+		blk.ToolName = "spawn_subagent"
+		blk.SubagentRole = ev.SubagentRole
 		blk.Title = ev.Title
 		blk.ToolKind = "think"
 		blk.Status = "in_progress"
+		blk.StartedAt = time.Now()
 		blk.Collapsed = true
 		if ev.Text != "" {
 			a.appendToACPBlock(blk, "Task: "+ev.Text)
@@ -1135,8 +1429,10 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 				if ev.Title != "" {
 					blk.Title = ev.Title
 				}
+				blk.FinishedAt = time.Now()
 				if ev.IsError {
 					blk.Status = "failed"
+					blk.IsError = true
 				} else {
 					blk.Status = "completed"
 				}
@@ -1159,9 +1455,32 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 			st.nativeCtxWindow = ev.ContextWindow
 		}
 		a.invalidate()
-	case harness.EventCompacted, harness.EventCheckpointCreated, harness.EventSystemNotice:
+	case harness.EventMCPStatusChanged:
+		st.mcpStatuses = ev.MCPServers
+		a.invalidate()
+	case harness.EventCompacted:
 		if ev.Text != "" {
-			a.appendACPSystemBlock(ev.Text)
+			a.appendACPSystemBlockKind("compaction", ev.Text)
+			a.invalidate()
+		}
+	case harness.EventCheckpointCreated:
+		if ev.Text != "" {
+			a.appendACPSystemBlockKind("checkpoint", ev.Text)
+			a.invalidate()
+		}
+	case harness.EventSystemNotice:
+		if ev.Text != "" {
+			kind := ev.SystemKind
+			if kind == "" {
+				if ev.IsError {
+					kind = "error"
+				} else {
+					a.appendACPSystemBlock(ev.Text)
+					a.invalidate()
+					return
+				}
+			}
+			a.appendACPSystemBlockKind(kind, ev.Text)
 			a.invalidate()
 		}
 	}
