@@ -183,10 +183,17 @@ func TestModeToolFilteringEnforcesReadOnlyInPlanAndAsk(t *testing.T) {
 		t.Fatalf("update_plan should be available in plan mode")
 	}
 	askSpecs := reg.SpecsForMode("ask", false)
+	hasAskCmd := false
 	for _, s := range askSpecs {
-		if s.Name == "spawn_subagent" || s.Name == "edit_file" || s.Name == "write_file" || s.Name == "run_command" {
+		if s.Name == "spawn_subagent" || s.Name == "edit_file" || s.Name == "write_file" {
 			t.Fatalf("tool %q must not be exposed in ask(no subagent) mode", s.Name)
 		}
+		if s.Name == "run_command" {
+			hasAskCmd = true
+		}
+	}
+	if !hasAskCmd {
+		t.Fatalf("run_command (read-only guarded) should be exposed in ask mode")
 	}
 	for _, mode := range []string{"auto", "bypass", "code"} {
 		specs := reg.SpecsForMode(mode, true)
@@ -327,5 +334,20 @@ func TestRunCommandAutoLowRiskAndBypassMode(t *testing.T) {
 	roOut := (RunCommandTool{}).Execute(context.Background(), roBypass, json.RawMessage(`{"command":"echo nope"}`))
 	if !roOut.IsError || !strings.Contains(roOut.Text, "read-only") {
 		t.Fatalf("read-only workspace must still refuse commands in bypass mode: %+v", roOut)
+	}
+
+	// Ask mode allows read-only inspection commands & read-only pipes without prompting,
+	// while refusing medium/high-risk mutating commands.
+	askEC := &ExecContext{Host: host, Mode: "ask", RequireCommandPermission: true}
+	askPipe := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"printf hello | wc -c"}`))
+	if askPipe.IsError || prompts != 1 || !strings.Contains(askPipe.Text, "5") {
+		t.Fatalf("expected read-only pipeline allowed in ask mode without prompt, out=%+v prompts=%d", askPipe, prompts)
+	}
+	askMut := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"touch forbidden.txt"}`))
+	if !askMut.IsError || !strings.Contains(askMut.Text, "ask mode") {
+		t.Fatalf("expected mutating command blocked in ask mode, out=%+v", askMut)
+	}
+	if _, err := os.Stat(filepath.Join(root, "forbidden.txt")); !os.IsNotExist(err) {
+		t.Fatalf("blocked ask-mode command must not create files")
 	}
 }

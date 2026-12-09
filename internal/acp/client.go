@@ -636,7 +636,7 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) error {
 	}, nil)
 }
 
-// SetConfigOption updates a session-scoped config option (such as model selection).
+// SetConfigOption updates a session-scoped config option (such as model or reasoning_effort).
 func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) (SessionSetConfigOptionResult, error) {
 	var res SessionSetConfigOptionResult
 	err := c.call(ctx, MethodSessionSetConfigOption, SessionSetConfigOptionParams{
@@ -645,6 +645,14 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 		Value:     value,
 	}, &res)
 	return res, err
+}
+
+// SetModel switches the active model for ACP agents advertising legacy session models state.
+func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error {
+	return c.call(ctx, MethodSessionSetModel, SessionSetModelParams{
+		SessionID: sessionID,
+		ModelID:   modelID,
+	}, nil)
 }
 
 func (c *Client) call(ctx context.Context, method string, params, out any) error {

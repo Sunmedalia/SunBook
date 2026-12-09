@@ -17,6 +17,7 @@ const (
 	MethodSessionPrompt          = "session/prompt"
 	MethodSessionCancel          = "session/cancel"
 	MethodSessionSetMode         = "session/set_mode"
+	MethodSessionSetModel        = "session/set_model"
 	MethodSessionSetConfigOption = "session/set_config_option"
 
 	// Agent -> Client JSON-RPC notifications & requests.
@@ -136,10 +137,27 @@ type SessionModeState struct {
 	AvailableModes []SessionMode `json:"availableModes,omitempty"`
 }
 
+type SessionModel struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type SessionModelState struct {
+	CurrentModelID  string         `json:"currentModelId"`
+	AvailableModels []SessionModel `json:"availableModels,omitempty"`
+}
+
+type SessionSetModelParams struct {
+	SessionID string `json:"sessionId"`
+	ModelID   string `json:"modelId"`
+}
+
 type ConfigOptionValue struct {
 	Value       string `json:"value"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	Group       string `json:"group,omitempty"`
 }
 
 type SessionConfigOption struct {
@@ -152,14 +170,93 @@ type SessionConfigOption struct {
 	Options      []ConfigOptionValue `json:"options,omitempty"`
 }
 
+// UnmarshalJSON decodes ACP v1 SessionConfigOption payloads, supporting both flat
+// option lists ([{value, name, description}]) and grouped option lists
+// ([{group, name, options: [{value, name, description}]}]), as well as boolean/scalar currentValue.
+func (o *SessionConfigOption) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID           string            `json:"id"`
+		Name         string            `json:"name"`
+		Description  string            `json:"description"`
+		Category     string            `json:"category"`
+		Type         string            `json:"type"`
+		CurrentValue json.RawMessage   `json:"currentValue"`
+		Options      []json.RawMessage `json:"options"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	o.ID = raw.ID
+	o.Name = raw.Name
+	o.Description = raw.Description
+	o.Category = raw.Category
+	o.Type = raw.Type
+	if len(raw.CurrentValue) > 0 && string(raw.CurrentValue) != "null" {
+		var s string
+		if json.Unmarshal(raw.CurrentValue, &s) == nil {
+			o.CurrentValue = s
+		} else {
+			o.CurrentValue = string(raw.CurrentValue)
+		}
+	}
+	var flat []ConfigOptionValue
+	for _, entry := range raw.Options {
+		var grp struct {
+			Group   string              `json:"group"`
+			Name    string              `json:"name"`
+			Options []ConfigOptionValue `json:"options"`
+		}
+		if json.Unmarshal(entry, &grp) == nil && len(grp.Options) > 0 {
+			groupLabel := grp.Name
+			if groupLabel == "" {
+				groupLabel = grp.Group
+			}
+			for _, sub := range grp.Options {
+				if sub.Group == "" {
+					sub.Group = groupLabel
+				}
+				flat = append(flat, sub)
+			}
+			continue
+		}
+		var val ConfigOptionValue
+		if json.Unmarshal(entry, &val) == nil && (val.Value != "" || val.Name != "") {
+			flat = append(flat, val)
+		}
+	}
+	if len(flat) == 0 && o.Type == "boolean" {
+		flat = []ConfigOptionValue{
+			{Value: "true", Name: "On"},
+			{Value: "false", Name: "Off"},
+		}
+	}
+	o.Options = flat
+	return nil
+}
+
+// EffectiveLabel returns a concise human-readable label for this config option's current value.
+func (o SessionConfigOption) EffectiveValueLabel() string {
+	for _, opt := range o.Options {
+		if opt.Value == o.CurrentValue && opt.Name != "" {
+			return opt.Name
+		}
+	}
+	if o.CurrentValue != "" {
+		return o.CurrentValue
+	}
+	return "default"
+}
+
 type SessionNewResult struct {
 	SessionID     string                `json:"sessionId"`
 	Modes         *SessionModeState     `json:"modes,omitempty"`
+	Models        *SessionModelState    `json:"models,omitempty"`
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 type SessionLoadResult struct {
 	Modes         *SessionModeState     `json:"modes,omitempty"`
+	Models        *SessionModelState    `json:"models,omitempty"`
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 

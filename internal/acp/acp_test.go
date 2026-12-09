@@ -811,3 +811,154 @@ func TestClientWriteTimeoutWatchdog(t *testing.T) {
 		t.Fatal("expected stalled pipe StartStreamWithStderr to fail via write watchdog")
 	}
 }
+
+func TestSessionConfigOptionsUnmarshalAndRPC(t *testing.T) {
+	raw := `[
+		{
+			"id": "model",
+			"name": "Model",
+			"category": "model",
+			"type": "select",
+			"currentValue": "gpt-5.4",
+			"options": [
+				{
+					"group": "gpt5",
+					"name": "GPT-5 Series",
+					"options": [
+						{"value": "gpt-5.4", "name": "GPT-5.4", "description": "Latest flagship"},
+						{"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"}
+					]
+				}
+			]
+		},
+		{
+			"id": "reasoning_effort",
+			"name": "Reasoning Effort",
+			"category": "thought_level",
+			"type": "select",
+			"currentValue": "medium",
+			"options": [
+				{"value": "low", "name": "Low"},
+				{"value": "medium", "name": "Medium"},
+				{"value": "high", "name": "High"}
+			]
+		},
+		{
+			"id": "web_search",
+			"name": "Web Search",
+			"type": "boolean",
+			"currentValue": true
+		}
+	]`
+	var opts []SessionConfigOption
+	if err := json.Unmarshal([]byte(raw), &opts); err != nil {
+		t.Fatalf("Unmarshal configOptions failed: %v", err)
+	}
+	if len(opts) != 3 {
+		t.Fatalf("expected 3 options, got %d", len(opts))
+	}
+	if len(opts[0].Options) != 2 || opts[0].Options[0].Group != "GPT-5 Series" || opts[0].EffectiveValueLabel() != "GPT-5.4" {
+		t.Fatalf("unexpected grouped model option: %+v", opts[0])
+	}
+	if opts[1].Category != "thought_level" || len(opts[1].Options) != 3 || opts[1].EffectiveValueLabel() != "Medium" {
+		t.Fatalf("unexpected reasoning_effort option: %+v", opts[1])
+	}
+	if opts[2].CurrentValue != "true" || len(opts[2].Options) != 2 || opts[2].EffectiveValueLabel() != "On" {
+		t.Fatalf("unexpected boolean option: %+v", opts[2])
+	}
+
+	// Verify Client.SetConfigOption and Client.SetModel round-trip.
+	cConn, sConn := newPipePair()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var gotCfgID, gotCfgVal, gotModelID string
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case MethodInitialize:
+			return InitializeResult{ProtocolVersion: ProtocolVersion}, nil
+		case MethodSessionSetConfigOption:
+			var p SessionSetConfigOptionParams
+			_ = json.Unmarshal(*req.Params, &p)
+			gotCfgID, gotCfgVal = p.ConfigID, p.Value
+			return SessionSetConfigOptionResult{
+				ConfigOptions: []SessionConfigOption{{
+					ID: "reasoning_effort", Name: "Reasoning Effort", Category: "thought_level",
+					CurrentValue: p.Value,
+					Options:      []ConfigOptionValue{{Value: "low", Name: "Low"}, {Value: "high", Name: "High"}},
+				}},
+			}, nil
+		case MethodSessionSetModel:
+			var p SessionSetModelParams
+			_ = json.Unmarshal(*req.Params, &p)
+			gotModelID = p.ModelID
+			return map[string]any{}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := StartStreamWithStderr(ctx, StartOptions{Command: "mock-codex"}, cConn, nil, nil, nil, &recordingHost{})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr failed: %v", err)
+	}
+	defer cl.Close()
+
+	res, err := cl.SetConfigOption(ctx, "sess-1", "reasoning_effort", "high")
+	if err != nil {
+		t.Fatalf("SetConfigOption failed: %v", err)
+	}
+	if gotCfgID != "reasoning_effort" || gotCfgVal != "high" || len(res.ConfigOptions) != 1 || res.ConfigOptions[0].CurrentValue != "high" {
+		t.Fatalf("unexpected SetConfigOption result: id=%q val=%q res=%+v", gotCfgID, gotCfgVal, res)
+	}
+	if err := cl.SetModel(ctx, "sess-1", "gpt-5.4"); err != nil {
+		t.Fatalf("SetModel failed: %v", err)
+	}
+	if gotModelID != "gpt-5.4" {
+		t.Fatalf("SetModel got %q, want gpt-5.4", gotModelID)
+	}
+}
+
+func TestCommandRiskSafeReadOnlyPipelines(t *testing.T) {
+	lowCases := []string{
+		"git status",
+		"git log -n 5 | head -n 10",
+		"grep -rn foo internal/ | wc -l",
+		"ls -la | sort | uniq -c | head -n 20",
+		"go list ./...",
+		"go doc fmt.Println",
+		"git branch -a",
+		"git remote -v",
+		"git config --list",
+		"go version",
+		"diff -u a.go b.go | head -n 40",
+	}
+	for _, cmd := range lowCases {
+		if risk, _ := ClassifyCommandRisk(cmd); risk != RiskLow {
+			t.Fatalf("expected RiskLow for %q, got %v", cmd, risk)
+		}
+	}
+
+	nonLowCases := []string{
+		"git branch -D old-branch",
+		"git branch new-branch",
+		"git tag v1.0.0",
+		"git config user.name attacker",
+		"sort -o out.txt in.txt",
+		"cat a.go | tee b.go",
+		"ls -la > out.txt",
+		"ls && rm -rf /tmp/foo",
+		"ls || echo bad",
+		"git status; whoami",
+		"cat $(echo secret)",
+		"echo `id`",
+		"go env -w GOPROXY=evil",
+	}
+	for _, cmd := range nonLowCases {
+		if risk, _ := ClassifyCommandRisk(cmd); risk == RiskLow {
+			t.Fatalf("expected non-RiskLow for %q, got RiskLow", cmd)
+		}
+	}
+}

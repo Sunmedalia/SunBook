@@ -153,6 +153,7 @@ func (a *App) acpPermissionMouse(x, y int, fresh bool, wheel int) bool {
 	if !r.contains(x, y) {
 		if fresh {
 			a.acp.permMinimized = true
+			a.notify(fmt.Sprintf("Permission minimized (%d pending) · click Perm(%d), status bar, or press Ctrl+K P to reopen", a.acp.permQueue.Len(), a.acp.permQueue.Len()))
 			a.invalidate()
 		}
 		return true

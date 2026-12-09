@@ -132,8 +132,8 @@ func TestACPServerRoundTripWithSunBookACPClient(t *testing.T) {
 	if err != nil || newRes.SessionID == "" {
 		t.Fatalf("NewSession = (%+v, %v)", newRes, err)
 	}
-	if newRes.Modes == nil || len(newRes.Modes.AvailableModes) != 3 || newRes.Modes.CurrentModeID != "auto" {
-		t.Fatalf("expected 3 primary modes (auto/plan/bypass), got %+v", newRes.Modes)
+	if newRes.Modes == nil || len(newRes.Modes.AvailableModes) != 4 || newRes.Modes.CurrentModeID != "auto" {
+		t.Fatalf("expected 4 primary modes (auto/plan/ask/bypass), got %+v", newRes.Modes)
 	}
 
 	promptRes, err := client.Prompt(ctx, newRes.SessionID, []acp.ContentBlock{{Type: "text", Text: "Create hello.txt"}})

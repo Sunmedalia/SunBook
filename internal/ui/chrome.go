@@ -641,7 +641,7 @@ func (a *App) drawStatus(width, y int) {
 		pw := text.Width(pLbl, 4)
 		if pw > 0 && badgeX+pw < rightX-1 {
 			a.put(badgeX, y, pw, pLbl, style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, pw, 1}, Command: "acp.permission", Hint: "Pending ACP permission approval · click or Ctrl+K P"})
+			a.registerButton(button{rect: rect{badgeX, y, pw, 1}, Command: "acp.permission", Hint: "Pending ACP permission approval · click or Ctrl+K P"})
 			badgeX += pw + 1
 		}
 	} else if a.acp != nil && a.acp.state.Active() {
@@ -656,7 +656,7 @@ func (a *App) drawStatus(width, y int) {
 				aStyle = style.Foreground(a.accent.GetForeground()).Bold(true)
 			}
 			a.put(badgeX, y, aw, aLbl, aStyle)
-			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, aw, 1}, Command: "acp.toggle", Hint: "Toggle ACP Agent Panel (Ctrl+Shift+A)"})
+			a.registerButton(button{rect: rect{badgeX, y, aw, 1}, Command: "acp.toggle", Hint: "Toggle ACP Agent Panel (Ctrl+Shift+A)"})
 			badgeX += aw + 2
 		}
 	}
@@ -665,7 +665,7 @@ func (a *App) drawStatus(width, y int) {
 		rw := text.Width(rLbl, 4)
 		if rw > 0 && badgeX+rw < rightX-1 {
 			a.put(badgeX, y, rw, rLbl, style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true))
-			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, rw, 1}, Command: "review.open", Hint: "Open multi-file Agent Diff Review (Ctrl+K R)"})
+			a.registerButton(button{rect: rect{badgeX, y, rw, 1}, Command: "review.open", Hint: "Open multi-file Agent Diff Review (Ctrl+K R)"})
 			badgeX += rw + 1
 		}
 	}

@@ -51,6 +51,7 @@ type agentConfigModal struct {
 	DetailRect      rect
 	DetailTop       int
 	DetailLines     int
+	DetailCopyText  string
 	SkillBodyCache  map[string]skills.LoadedSkill
 	SkillErrorCache map[string]string
 }
@@ -235,6 +236,26 @@ func (c *agentConfigModal) drawDetailPane(a *App, area rect, title, subtitle str
 	actionRowY := area.Y + area.H - 1
 	bodyH := max(0, actionRowY-y-1)
 	c.DetailLines = len(lines)
+	var copyBuf strings.Builder
+	if title != "" {
+		copyBuf.WriteString(title)
+		copyBuf.WriteByte('\n')
+	}
+	if subtitle != "" {
+		copyBuf.WriteString(subtitle)
+		copyBuf.WriteByte('\n')
+	}
+	for _, dl := range lines {
+		if dl.key != "" {
+			copyBuf.WriteString(dl.key)
+			copyBuf.WriteString(": ")
+			copyBuf.WriteString(dl.val)
+		} else {
+			copyBuf.WriteString(dl.val)
+		}
+		copyBuf.WriteByte('\n')
+	}
+	c.DetailCopyText = strings.TrimSpace(copyBuf.String())
 	maxTop := max(0, len(lines)-max(1, bodyH))
 	c.DetailTop = max(0, min(c.DetailTop, maxTop))
 
@@ -374,6 +395,7 @@ func (c *agentConfigModal) renderHarnessDetail(a *App, area rect, key string) {
 	}
 	c.drawDetailPane(a, area, info.title, "Harness & Agent UI Runtime Setting", a.accent.Background(a.base.GetBackground()).Bold(true), lines, []agentModalAction{
 		{ID: "harness.apply", Label: "Edit / Toggle", Primary: true},
+		{ID: "detail.copy", Label: "Copy"},
 		{ID: "prov.open", Label: "Open Agent Panel"},
 	})
 }
@@ -474,6 +496,7 @@ func (c *agentConfigModal) renderSkillDetail(a *App, area rect, key string) {
 		{ID: "skill.toggle", Label: toggleLbl, Primary: target.Disabled},
 		{ID: "skill.pin", Label: "Use in Chat", Disabled: target.Disabled},
 		{ID: "skill.open", Label: "Open File"},
+		{ID: "detail.copy", Label: "Copy"},
 		{ID: "skill.reload", Label: "Reload"},
 	})
 }
@@ -731,6 +754,12 @@ func (c *agentConfigModal) HandleKey(a *App, m *modal, _ *tcell.EventKey, name s
 	case "5":
 		a.openAgentConfigModal(agentTabACP, "")
 		return true
+	case "ctrl+c", "ctrl+shift+c":
+		if strings.TrimSpace(c.DetailCopyText) != "" {
+			a.writeClipboard(c.DetailCopyText, false)
+			a.notify("Copied detail text to clipboard")
+			return true
+		}
 	}
 
 	key := c.selectedItemKey(m)
@@ -955,6 +984,11 @@ func (a *App) runAgentConfigAction(c *agentConfigModal, m *modal, actionID, key 
 		if m != nil && m.Selected >= 0 && m.Selected < len(m.Visible) && m.Visible[m.Selected].Action != nil {
 			m.Visible[m.Selected].Action()
 		}
+	case "detail.copy":
+		if strings.TrimSpace(c.DetailCopyText) != "" {
+			a.writeClipboard(c.DetailCopyText, false)
+			a.notify("Copied detail text to clipboard")
+		}
 	case "skill.create":
 		a.createNewSkillWizard(key == "__new_ws_skill__")
 	case "skill.new_ws":
@@ -1082,7 +1116,7 @@ func (a *App) openAgentConfigModal(tab, selectKey string) {
 
 	case agentTabHarness:
 		subtitle = fmt.Sprintf("Mode: %s · Steps: %d · Thinking: %s", na.EffectiveMode(), na.EffectiveMaxSteps(), na.UI.EffectiveThinkingDisplay())
-		hint = "Tab/1-5 Tabs · Enter Edit/Toggle · Ctrl+↑/↓ Scroll Detail · Esc Close"
+		hint = "Tab/1-5 Tabs · Enter Edit/Toggle · Ctrl+C Copy · Ctrl+↑/↓ Scroll · Esc Close"
 		items = a.buildHarnessSettingsItems()
 
 	case agentTabSkills:

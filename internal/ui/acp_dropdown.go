@@ -2,10 +2,12 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/acp"
 	"sunbook/internal/text"
 )
 
@@ -147,6 +149,8 @@ func (a *App) openACPModeDropdown(anchorX, anchorY int) {
 			tone = "success"
 		case "plan":
 			tone = "info"
+		case "ask":
+			tone = "folder"
 		case "bypass":
 			tone = "danger"
 		}
@@ -221,6 +225,186 @@ func (a *App) applyACPModeChoice(modeID, modeName string) {
 				a.acp.modes.CurrentModeID = modeID
 			}
 			a.notify("Mode: " + modeName)
+			a.invalidate()
+		})
+	}()
+}
+
+func (a *App) openACPConfigOptionDropdown(configID string, anchorX, anchorY int) {
+	st := a.ensureACP()
+	kind := "cfg:" + configID
+	if st.dropdown != nil && st.dropdown.Kind == kind {
+		st.dropdown = nil
+		a.invalidate()
+		return
+	}
+	var target *acp.SessionConfigOption
+	for i := range st.configOptions {
+		if st.configOptions[i].ID == configID {
+			target = &st.configOptions[i]
+			break
+		}
+	}
+	if target == nil || len(target.Options) == 0 {
+		a.notify("No selectable values advertised for option " + configID)
+		return
+	}
+	optID := target.ID
+	optName := target.Name
+	if optName == "" {
+		optName = optID
+	}
+	items := make([]acpDropdownItem, 0, len(target.Options))
+	selected := 0
+	for i, val := range target.Options {
+		val := val
+		active := val.Value == target.CurrentValue
+		if active {
+			selected = i
+		}
+		lbl := val.Name
+		if lbl == "" {
+			lbl = val.Value
+		}
+		det := val.Description
+		if val.Group != "" {
+			if det != "" {
+				det = "[" + val.Group + "] " + det
+			} else {
+				det = val.Group
+			}
+		}
+		items = append(items, acpDropdownItem{
+			ID:     val.Value,
+			Label:  lbl,
+			Detail: det,
+			Active: active,
+			OnSelect: func() {
+				a.applyACPConfigOption(optID, optName, val.Value, lbl)
+			},
+		})
+	}
+	st.dropdown = &acpDropdownMenu{
+		Kind:     kind,
+		Title:    optName,
+		AnchorX:  anchorX,
+		AnchorY:  anchorY,
+		Items:    items,
+		Selected: selected,
+	}
+	a.invalidate()
+}
+
+func (a *App) applyACPConfigOption(configID, configName, value, valueLabel string) {
+	if a.acp == nil || a.acp.client == nil || a.acp.sessionID == "" {
+		a.notify("ACP session is not connected")
+		return
+	}
+	st := a.acp
+	cl, sid, seq := st.client, st.sessionID, st.connectSeq
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+		defer cancel()
+		res, err := cl.SetConfigOption(ctx, sid, configID, value)
+		a.post(func() {
+			if a.acp == nil || a.acp.connectSeq != seq {
+				return
+			}
+			if err != nil {
+				a.notify(fmt.Sprintf("Set %s failed: %v", configName, err))
+				return
+			}
+			if len(res.ConfigOptions) > 0 {
+				a.acp.configOptions = res.ConfigOptions
+			} else {
+				for i := range a.acp.configOptions {
+					if a.acp.configOptions[i].ID == configID {
+						a.acp.configOptions[i].CurrentValue = value
+						break
+					}
+				}
+			}
+			// Keep st.modes aligned if the agent represents mode via a config option.
+			if strings.EqualFold(configID, "mode") && a.acp.modes != nil {
+				a.acp.modes.CurrentModeID = value
+			}
+			disp := valueLabel
+			if disp == "" {
+				disp = value
+			}
+			a.notify(configName + ": " + disp)
+			a.invalidate()
+		})
+	}()
+}
+
+func (a *App) openACPModelDropdown(anchorX, anchorY int) {
+	st := a.ensureACP()
+	if st.dropdown != nil && st.dropdown.Kind == "acpModel" {
+		st.dropdown = nil
+		a.invalidate()
+		return
+	}
+	if st.models == nil || len(st.models.AvailableModels) == 0 {
+		a.notify("Active ACP agent does not advertise selectable models")
+		return
+	}
+	items := make([]acpDropdownItem, 0, len(st.models.AvailableModels))
+	selected := 0
+	for i, m := range st.models.AvailableModels {
+		m := m
+		active := m.ModelID == st.models.CurrentModelID
+		if active {
+			selected = i
+		}
+		lbl := m.Name
+		if lbl == "" {
+			lbl = m.ModelID
+		}
+		items = append(items, acpDropdownItem{
+			ID:     m.ModelID,
+			Label:  lbl,
+			Detail: m.Description,
+			Active: active,
+			OnSelect: func() {
+				a.applyACPModelChoice(m.ModelID, lbl)
+			},
+		})
+	}
+	st.dropdown = &acpDropdownMenu{
+		Kind:     "acpModel",
+		Title:    "Model",
+		AnchorX:  anchorX,
+		AnchorY:  anchorY,
+		Items:    items,
+		Selected: selected,
+	}
+	a.invalidate()
+}
+
+func (a *App) applyACPModelChoice(modelID, modelName string) {
+	if a.acp == nil || a.acp.client == nil || a.acp.sessionID == "" {
+		a.notify("ACP session is not connected")
+		return
+	}
+	st := a.acp
+	cl, sid, seq := st.client, st.sessionID, st.connectSeq
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+		defer cancel()
+		err := cl.SetModel(ctx, sid, modelID)
+		a.post(func() {
+			if a.acp == nil || a.acp.connectSeq != seq {
+				return
+			}
+			if err != nil {
+				a.notify("Switch model failed: " + err.Error())
+				return
+			}
+			if a.acp.models != nil {
+				a.acp.models.CurrentModelID = modelID
+			}
+			a.notify("Model: " + modelName)
 			a.invalidate()
 		})
 	}()
@@ -325,6 +509,8 @@ func (a *App) drawACPDropdown() {
 			lblStyle = lblStyle.Foreground(a.colors.success)
 		case "info":
 			lblStyle = lblStyle.Foreground(a.colors.info)
+		case "folder":
+			lblStyle = lblStyle.Foreground(a.colors.folder)
 		case "warning":
 			lblStyle = lblStyle.Foreground(a.colors.warning)
 		case "danger":

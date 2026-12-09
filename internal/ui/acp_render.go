@@ -479,34 +479,14 @@ func (a *App) renderACPBlockLinesWithMeta(blk *acpTranscriptBlock, width int) ([
 			break
 		}
 
-		// Layer 3: Final output / result with clear visual separation from processing.
-		if blk.HasPriorProcess {
-			divLabel := " Result "
-			leftDash := "──"
-			if ascii {
-				leftDash = "--"
-			}
-			rem := max(2, width-text.Width(leftDash, 4)-text.Width(divLabel, 4))
-			rightDash := strings.Repeat("─", rem)
-			if ascii {
-				rightDash = strings.Repeat("-", rem)
-			}
-			addRow(markdownLine{
-				{Text: leftDash, Style: &dimBorderStyle},
-				{Text: divLabel, Style: &resultHeaderStyle},
-				{Text: rightDash, Style: &dimBorderStyle},
-			}, acpBlockRowMeta{action: "select"})
-		}
-
+		// Layer 3: Final output / result with a single clean header (no duplicated Result lines).
 		bar := "▎ "
 		star := "✦ "
+		dash := "─"
 		if ascii {
 			bar = "| "
 			star = "* "
-		}
-		heading := "Assistant"
-		if blk.HasPriorProcess {
-			heading = "Result"
+			dash = "-"
 		}
 		modelTag := ""
 		if blk.Model != "" {
@@ -518,28 +498,62 @@ func (a *App) renderACPBlockLinesWithMeta(blk *acpTranscriptBlock, width int) ([
 		if showTS && !blk.CreatedAt.IsZero() {
 			ts = blk.CreatedAt.Local().Format("15:04")
 		}
-		hdrRuns := markdownLine{
-			{Text: bar, Style: &resultHeaderStyle},
-			{Text: star + heading, Style: &resultHeaderStyle},
-		}
-		used := text.Width(bar+star+heading, 4)
-		if modelTag != "" {
-			avail := max(0, width-used-text.Width(ts, 4)-2)
-			if avail > 4 {
-				fitMod := fitLabel(modelTag, avail)
-				hdrRuns = append(hdrRuns, markdownRun{Text: fitMod, Style: &mutedStyle})
-				used += text.Width(fitMod, 4)
+		if blk.HasPriorProcess {
+			// Single unified separator-header clearly dividing prior thinking/tools from the final result.
+			leftDash := dash + dash + " "
+			title := star + "Result"
+			hdrRuns := markdownLine{
+				{Text: leftDash, Style: &dimBorderStyle},
+				{Text: title, Style: &resultHeaderStyle},
 			}
-		}
-		if ts != "" {
-			if pad := width - used - text.Width(ts, 4); pad >= 1 {
-				hdrRuns = append(hdrRuns,
-					markdownRun{Text: strings.Repeat(" ", pad)},
-					markdownRun{Text: ts, Style: &mutedStyle},
-				)
+			used := text.Width(leftDash+title, 4)
+			tsW := 0
+			if ts != "" {
+				tsW = text.Width(" "+ts, 4)
 			}
+			if modelTag != "" {
+				avail := max(0, width-used-tsW-4)
+				if avail > 4 {
+					fitMod := fitLabel(modelTag, avail)
+					hdrRuns = append(hdrRuns, markdownRun{Text: fitMod, Style: &mutedStyle})
+					used += text.Width(fitMod, 4)
+				}
+			}
+			rem := width - used - tsW
+			if rem >= 2 {
+				hdrRuns = append(hdrRuns, markdownRun{Text: " " + strings.Repeat(dash, rem-1), Style: &dimBorderStyle})
+			} else if rem == 1 {
+				hdrRuns = append(hdrRuns, markdownRun{Text: " "})
+			}
+			if ts != "" && width-used >= tsW {
+				hdrRuns = append(hdrRuns, markdownRun{Text: " " + ts, Style: &mutedStyle})
+			}
+			addRow(hdrRuns, acpBlockRowMeta{action: "select"})
+		} else {
+			heading := "Assistant"
+			hdrRuns := markdownLine{
+				{Text: bar, Style: &resultHeaderStyle},
+				{Text: star + heading, Style: &resultHeaderStyle},
+			}
+			used := text.Width(bar+star+heading, 4)
+			if modelTag != "" {
+				avail := max(0, width-used-text.Width(ts, 4)-2)
+				if avail > 4 {
+					fitMod := fitLabel(modelTag, avail)
+					hdrRuns = append(hdrRuns, markdownRun{Text: fitMod, Style: &mutedStyle})
+					used += text.Width(fitMod, 4)
+				}
+			}
+			if ts != "" {
+				if pad := width - used - text.Width(ts, 4); pad >= 1 {
+					hdrRuns = append(hdrRuns,
+						markdownRun{Text: strings.Repeat(" ", pad)},
+						markdownRun{Text: ts, Style: &mutedStyle},
+					)
+				}
+			}
+			addRow(hdrRuns, acpBlockRowMeta{action: "select"})
 		}
-		addRow(hdrRuns, acpBlockRowMeta{action: "select"})
 
 		src := blk.Text.String()
 		bodyW := max(8, width-2)
@@ -1028,7 +1042,7 @@ func (a *App) renderACPWelcomeLines(st *acpState, width int) []markdownLine {
 		{},
 		{{Text: fitLabel("Quick Start:", width), Style: &accent}},
 		{{Text: fitLabel("  @file / @selection / @diagnostics / @skill: / @mcp:", width), Style: &muted}},
-		{{Text: fitLabel("  /auto  /plan  /bypass  /context  /compact  /history", width), Style: &muted}},
+		{{Text: fitLabel("  /auto  /plan  /ask  /bypass  /context  /compact", width), Style: &muted}},
 		{{Text: fitLabel("  Shortcuts: F1 → Help: Keyboard Shortcuts", width), Style: &muted}},
 	}
 	return lines
@@ -1072,6 +1086,9 @@ func acpStatusBadgeStyle(a *App, st *acpState) (string, tcell.Style) {
 	base := a.chrome.Background(a.colors.raised)
 	if st == nil {
 		return " STOPPED ", base.Foreground(a.colors.muted)
+	}
+	if st.permQueue != nil && st.permQueue.Len() > 0 {
+		return fmt.Sprintf(" PERM (%d) ", st.permQueue.Len()), base.Foreground(a.colors.warning).Bold(true)
 	}
 	ascii := a.effectiveActivityIcons() == "ascii"
 	switch st.state {

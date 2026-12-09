@@ -257,6 +257,7 @@ type acpState struct {
 	sessionID             string
 	lastSessionID         string
 	modes                 *acp.SessionModeState
+	models                *acp.SessionModelState
 	configOptions         []acp.SessionConfigOption
 	availableCommands     []acp.AvailableCommand
 	lastError             string
@@ -294,6 +295,11 @@ type acpState struct {
 	selectedBlock  int
 	renderDue      time.Time
 	totalLines     int
+	renderedLines  []markdownLine
+	renderedWidth  int
+	renderedSig    uint64
+	renderedSeq    uint64
+	pendingClick   *acpBlockHit
 	blockHits      []acpBlockHit
 	chipHits       []acpChipHit
 	quickHits      []acpQuickPillHit
@@ -455,6 +461,8 @@ func (a *App) closeACPPanel() {
 	a.acp.open = false
 	a.acp.maximized = false
 	a.acp.mentionOpen = false
+	a.acp.pendingClick = nil
+	a.clearACPCopySelection()
 	a.closeACPDropdown()
 	if a.focus == "acp" || a.focus == "acpInput" {
 		a.focus = a.activeEditorPaneFocus()
@@ -609,6 +617,7 @@ func (a *App) startACPSession(resume bool) {
 	st.lastError = ""
 	st.stderrTail = ""
 	st.modes = nil
+	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
 	if !resume {
@@ -707,6 +716,7 @@ func (a *App) startACPSession(resume bool) {
 		var (
 			sessionID     string
 			modes         *acp.SessionModeState
+			models        *acp.SessionModelState
 			configOptions []acp.SessionConfigOption
 			sessErr       error
 		)
@@ -715,6 +725,7 @@ func (a *App) startACPSession(resume bool) {
 			if err == nil {
 				sessionID = resumeID
 				modes = loadRes.Modes
+				models = loadRes.Models
 				configOptions = loadRes.ConfigOptions
 			}
 		}
@@ -723,6 +734,7 @@ func (a *App) startACPSession(resume bool) {
 			sessErr = err
 			sessionID = newRes.SessionID
 			modes = newRes.Modes
+			models = newRes.Models
 			configOptions = newRes.ConfigOptions
 		}
 
@@ -749,6 +761,7 @@ func (a *App) startACPSession(resume bool) {
 			a.acp.sessionID = sessionID
 			a.acp.lastSessionID = sessionID
 			a.acp.modes = modes
+			a.acp.models = models
 			a.acp.configOptions = configOptions
 			a.acp.state = acp.StateReady
 			a.acp.lastError = ""
@@ -863,6 +876,12 @@ func (a *App) resetACPWorkspaceState() {
 	st.blockHits = nil
 	st.chipHits = nil
 	st.quickHits = nil
+	st.renderedLines = nil
+	st.renderedWidth = 0
+	st.renderedSig = 0
+	st.renderedSeq++
+	st.pendingClick = nil
+	a.clearACPCopySelection()
 	st.activityRect = rect{}
 	st.mcpStatuses = nil
 	st.mcpAppliedRev = 0
@@ -885,6 +904,7 @@ func (a *App) resetACPWorkspaceState() {
 	st.mentionTop = 0
 	a.closeACPDropdown()
 	st.modes = nil
+	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
 	st.lastError = ""
@@ -962,6 +982,7 @@ func (a *App) newACPSession() {
 			a.acp.sessionID = res.SessionID
 			a.acp.lastSessionID = res.SessionID
 			a.acp.modes = res.Modes
+			a.acp.models = res.Models
 			a.acp.configOptions = res.ConfigOptions
 			a.acp.state = acp.StateReady
 			a.appendACPSystemBlock("Started new session " + shortID(res.SessionID))
@@ -980,7 +1001,7 @@ func (a *App) sendACPPrompt() {
 	if promptText == "" {
 		return
 	}
-	if isNativeAgentID(st.agentID) {
+	if isNativeAgentID(st.agentID) && st.client == nil {
 		a.sendNativeAgentPrompt(promptText)
 		return
 	}
@@ -1154,6 +1175,131 @@ func (a *App) chooseACPMode() {
 		AutoHeight: true,
 		Items:      items,
 		Hint:       "↑/↓ choose · Enter switches mode · Esc closes",
+	})
+}
+
+// chooseACPConfigOption opens a picker for all session config options (Model,
+// Reasoning Effort, Approval Mode, etc.) advertised by an external ACP agent.
+func (a *App) chooseACPConfigOption() {
+	if a.acp == nil || a.acp.client == nil || a.acp.sessionID == "" {
+		a.notify("Connect an external ACP agent session first")
+		return
+	}
+	st := a.acp
+	var items []item
+	hasModelCfg := false
+	for _, opt := range st.configOptions {
+		opt := opt
+		if strings.EqualFold(opt.Category, "model") || strings.EqualFold(opt.ID, "model") {
+			hasModelCfg = true
+		}
+		if len(opt.Options) == 0 {
+			continue
+		}
+		name := opt.Name
+		if name == "" {
+			name = opt.ID
+		}
+		items = append(items, item{
+			Label:  name + ": " + opt.EffectiveValueLabel(),
+			Detail: opt.Description,
+			Action: func() {
+				a.chooseACPConfigOptionValues(opt)
+			},
+		})
+	}
+	if !hasModelCfg && st.models != nil && len(st.models.AvailableModels) > 0 {
+		cur := st.models.CurrentModelID
+		for _, m := range st.models.AvailableModels {
+			if m.ModelID == cur && m.Name != "" {
+				cur = m.Name
+				break
+			}
+		}
+		items = append(items, item{
+			Label:  "Model: " + cur,
+			Detail: "Switch active ACP session model",
+			Action: func() {
+				var mItems []item
+				for _, m := range st.models.AvailableModels {
+					m := m
+					lbl := m.Name
+					if lbl == "" {
+						lbl = m.ModelID
+					}
+					if m.ModelID == st.models.CurrentModelID {
+						lbl += " (active)"
+					}
+					mItems = append(mItems, item{
+						Label:  lbl,
+						Detail: m.Description,
+						Action: func() { a.applyACPModelChoice(m.ModelID, m.Name) },
+					})
+				}
+				a.setModal(&modal{
+					Title:      "ACP Model · " + st.agentName,
+					Compact:    true,
+					AutoHeight: true,
+					Items:      mItems,
+					Hint:       "Enter selects model · Esc closes",
+				})
+			},
+		})
+	}
+	if len(items) == 0 {
+		a.notify(st.agentName + " did not advertise configurable session options")
+		return
+	}
+	a.setModal(&modal{
+		Title:      "ACP Session Options · " + st.agentName,
+		Compact:    true,
+		AutoHeight: true,
+		Items:      items,
+		Hint:       "Enter configures option · Esc closes",
+	})
+}
+
+func (a *App) chooseACPConfigOptionValues(opt acp.SessionConfigOption) {
+	name := opt.Name
+	if name == "" {
+		name = opt.ID
+	}
+	items := make([]item, 0, len(opt.Options))
+	selected := 0
+	for i, val := range opt.Options {
+		val := val
+		lbl := val.Name
+		if lbl == "" {
+			lbl = val.Value
+		}
+		if val.Value == opt.CurrentValue {
+			lbl += " (active)"
+			selected = i
+		}
+		det := val.Description
+		if val.Group != "" {
+			if det != "" {
+				det = "[" + val.Group + "] " + det
+			} else {
+				det = val.Group
+			}
+		}
+		items = append(items, item{
+			Label:  lbl,
+			Detail: det,
+			Action: func() {
+				a.applyACPConfigOption(opt.ID, name, val.Value, val.Name)
+			},
+		})
+	}
+	a.setModal(&modal{
+		Title:      name,
+		Subtitle:   opt.Description,
+		Compact:    true,
+		AutoHeight: true,
+		Items:      items,
+		Selected:   selected,
+		Hint:       "Enter applies setting · Esc closes",
 	})
 }
 

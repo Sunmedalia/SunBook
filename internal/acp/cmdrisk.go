@@ -83,6 +83,29 @@ func ClassifyCommandRisk(command string) (CommandRisk, string) {
 		return RiskHigh, "redirection outside workspace"
 	}
 
+	// Allow simple read-only pipelines (a | b | c) where NO other shell
+	// metacharacters (;, &, >, <, `, $, (), {}, \n, ||) appear and every stage is RiskLow.
+	if strings.Contains(trimmed, "|") && !strings.Contains(trimmed, "||") && !strings.ContainsAny(trimmed, ";&><`$(){}\n") {
+		parts := strings.Split(trimmed, "|")
+		allLow := len(parts) >= 2
+		for _, part := range parts {
+			seg := strings.TrimSpace(part)
+			if seg == "" {
+				allLow = false
+				break
+			}
+			r, _ := ClassifyCommandRisk(seg)
+			if r != RiskLow {
+				allLow = false
+				break
+			}
+		}
+		if allLow {
+			return RiskLow, "read-only pipeline"
+		}
+		return RiskMedium, "compound shell expression"
+	}
+
 	// Shell metacharacters prevent guaranteeing pure read-only execution.
 	if strings.ContainsAny(trimmed, ";|&><`$(){}\n") {
 		return RiskMedium, "compound shell expression"
@@ -94,8 +117,17 @@ func ClassifyCommandRisk(command string) (CommandRisk, string) {
 	}
 	bin := strings.ToLower(fields[0])
 	switch bin {
-	case "ls", "pwd", "cat", "head", "tail", "wc", "stat", "which", "where", "file", "echo", "printf", "uname":
+	case "ls", "pwd", "cat", "head", "tail", "wc", "stat", "which", "where", "file", "echo", "printf", "uname",
+		"nl", "cut", "tr", "uniq", "basename", "dirname", "realpath", "du", "df", "date", "whoami", "hostname", "jq", "diff":
 		return RiskLow, "read-only command"
+	case "sort":
+		for _, f := range fields[1:] {
+			lf := strings.ToLower(f)
+			if lf == "-o" || strings.HasPrefix(lf, "-o") || strings.HasPrefix(lf, "--output") {
+				return RiskMedium, "sort writes output file"
+			}
+		}
+		return RiskLow, "read-only sort"
 	case "rg", "grep", "tree":
 		if bin == "rg" && (strings.Contains(lower, "--pre") || strings.Contains(lower, "--search-zip") || strings.Contains(lower, " -z")) {
 			return RiskMedium, "ripgrep preprocessor executes commands"
@@ -116,20 +148,66 @@ func ClassifyCommandRisk(command string) (CommandRisk, string) {
 		return RiskLow, "read-only search"
 	case "git":
 		if len(fields) >= 2 {
-			switch strings.ToLower(fields[1]) {
-			case "status", "diff", "log", "show", "rev-parse", "blame", "ls-files":
+			sub := strings.ToLower(fields[1])
+			switch sub {
+			case "status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "ls-tree", "describe", "shortlog", "rev-list", "cat-file", "grep", "--version":
 				if strings.Contains(lower, "--output") || strings.Contains(lower, "--ext-diff") {
 					return RiskMedium, "git writes output or runs external diff"
 				}
 				return RiskLow, "read-only git query"
+			case "branch":
+				// Read-only only when listing/showing branches (no positional branch creation or delete/move/copy flags).
+				readOnly := true
+				for _, f := range fields[2:] {
+					if !strings.HasPrefix(f, "-") {
+						readOnly = false
+						break
+					}
+					switch f {
+					case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--show-current", "--merged", "--no-merged", "--contains":
+					default:
+						readOnly = false
+					}
+				}
+				if readOnly {
+					return RiskLow, "read-only git branch query"
+				}
+			case "tag":
+				if len(fields) == 2 || (len(fields) == 3 && (fields[2] == "-l" || fields[2] == "--list")) {
+					return RiskLow, "read-only git tag list"
+				}
+			case "remote":
+				if len(fields) == 2 || (len(fields) == 3 && (fields[2] == "-v" || fields[2] == "--verbose")) {
+					return RiskLow, "read-only git remote list"
+				}
+			case "config":
+				if len(fields) >= 3 && (fields[2] == "--get" || fields[2] == "--get-all" || fields[2] == "--list" || fields[2] == "-l") {
+					return RiskLow, "read-only git config query"
+				}
 			}
 		}
 		return RiskMedium, "git mutation"
 	case "go":
-		if len(fields) == 2 && (fields[1] == "version" || fields[1] == "env" || fields[1] == "list") {
-			return RiskLow, "read-only go inspection"
+		if len(fields) >= 2 {
+			switch fields[1] {
+			case "version":
+				return RiskLow, "read-only go inspection"
+			case "env":
+				for _, f := range fields[2:] {
+					if f == "-w" || f == "-u" || strings.HasPrefix(f, "-w=") || strings.HasPrefix(f, "-u=") {
+						return RiskMedium, "go env mutation"
+					}
+				}
+				return RiskLow, "read-only go inspection"
+			case "list", "doc":
+				return RiskLow, "read-only go inspection"
+			}
 		}
 		return RiskMedium, "go toolchain command"
+	case "node", "npm", "npx", "python", "python3", "rustc", "cargo", "gh":
+		if len(fields) == 2 && (fields[1] == "--version" || fields[1] == "-v" || fields[1] == "-V") {
+			return RiskLow, "read-only version check"
+		}
 	}
 	return RiskMedium, "workspace command"
 }

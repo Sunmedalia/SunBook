@@ -715,6 +715,7 @@ func AvailableModes(current string) *acp.SessionModeState {
 		AvailableModes: []acp.SessionMode{
 			{ID: "auto", Name: "Auto", Description: "Read, edit files, and run approved commands"},
 			{ID: "plan", Name: "Plan", Description: "Read-only research & structured implementation plan"},
+			{ID: "ask", Name: "Ask", Description: "Fast read-only Q&A with safe inspection commands"},
 			{ID: "bypass", Name: "Bypass", Description: "Auto-approve all workspace commands & edits (skips prompts)"},
 		},
 	}

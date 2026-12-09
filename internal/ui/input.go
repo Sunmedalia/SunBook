@@ -964,7 +964,7 @@ func (a *App) choose(title string, items []item) {
 	a.setModal(&modal{Title: title, Items: items, Hint: "↑/↓ choose · Enter accepts · Esc cancels"})
 }
 func (a *App) showText(title, body string) {
-	a.setModal(&modal{Title: title, Body: strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n"), Hint: "↑/↓ or wheel scrolls · Esc closes"})
+	a.setModal(&modal{Title: title, Body: strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n"), Hint: "↑/↓ or wheel scrolls · Ctrl+C/c copies · Esc closes"})
 }
 func fuzzy(hay, needle string) bool {
 	return fuzzyLower(strings.ToLower(hay), strings.ToLower(needle))
@@ -1103,6 +1103,15 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 		case "end":
 			m.Top = max(0, len(m.Body)-max(1, m.ListH))
 			return
+		case "ctrl+c", "ctrl+shift+c", "c", "y":
+			if len(m.Visible) == 0 {
+				content := strings.Join(m.Body, "\n")
+				if strings.TrimSpace(content) != "" {
+					a.writeClipboard(content, false)
+					a.notify("Copied text to clipboard")
+				}
+				return
+			}
 		}
 	}
 	switch name {
@@ -1482,7 +1491,12 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.sidebarMouse(e, fresh, wheel)
 		return
 	}
-	if a.acpMouse(x, y, wheel, press, fresh) {
+	if rightClick && a.acpContentRect().contains(x, y) && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxACP {
+		a.focus = "acp"
+		a.copySurfaceSelectionNow()
+		return
+	}
+	if a.acpMouse(x, y, wheel, press, fresh, e.Modifiers()) {
 		return
 	}
 	if a.agentReviewMouse(x, y, wheel, fresh) {

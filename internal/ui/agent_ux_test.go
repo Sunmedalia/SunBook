@@ -3,13 +3,17 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
+	"github.com/sourcegraph/jsonrpc2"
+	"sunbook/internal/acp"
 	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/config"
@@ -76,23 +80,56 @@ func TestAgentUXCleanComposerAndFooterPills(t *testing.T) {
 		t.Fatalf("expected concise 'Ask agent…' placeholder in empty composer:\n%s", rendered)
 	}
 
-	// Mode, Model, Effort, and Context controls must live on the footer row below the input box.
-	footerY := st.composerRect.Y + st.composerRect.H - 1
-	found := map[string]bool{}
+	// Mode, Model, and Effort controls live on footer row 1; left-aligned CTX and Cache bar charts live on footer row 2.
+	st.nativeLastPrompt = 60000
+	st.nativeCtxWindow = 200000
+	st.nativeUsage = llm.Usage{InputTokens: 2000, CacheReadTokens: 18000}
+	a.draw()
+
+	controlY := st.composerRect.Y + st.composerRect.H - 2
+	telemetryY := st.composerRect.Y + st.composerRect.H - 1
+	foundControl := map[string]bool{}
+	foundCtx := false
+	var ctxPill acpQuickPillHit
 	for _, qh := range st.quickHits {
-		if qh.Y == footerY {
-			found[qh.Command] = true
+		if qh.Y == controlY {
+			foundControl[qh.Command] = true
 		}
 		if qh.Command == "acp.mode" || qh.Command == "acp.modeDropdown" {
-			if qh.Y != footerY {
-				t.Fatalf("expected Mode pill on footer row %d, got row %d", footerY, qh.Y)
+			if qh.Y != controlY {
+				t.Fatalf("expected Mode pill on control footer row %d, got row %d", controlY, qh.Y)
 			}
+		}
+		if qh.Command == "agent.contextSettings" {
+			foundCtx = true
+			ctxPill = qh
 		}
 	}
 	for _, want := range []string{"acp.modeDropdown", "agent.chooseModel", "agent.effortDropdown"} {
-		if !found[want] {
-			t.Fatalf("expected footer pill %q on row %d, got quickHits=%+v", want, footerY, st.quickHits)
+		if !foundControl[want] {
+			t.Fatalf("expected control pill %q on row %d, got quickHits=%+v", want, controlY, st.quickHits)
 		}
+	}
+	if !foundCtx || ctxPill.Y != telemetryY {
+		t.Fatalf("expected clickable CTX bar chart on telemetry row %d, got found=%v pill=%+v", telemetryY, foundCtx, ctxPill)
+	}
+	if ctxPill.X0 != st.composerRect.X+1 {
+		t.Fatalf("expected CTX bar chart anchored on the left (X=%d), got X=%d", st.composerRect.X+1, ctxPill.X0)
+	}
+	telemetryRow := agentPanelRowText(a, telemetryY, st.composerRect.X+1, st.composerRect.X+st.composerRect.W-1)
+	if !strings.Contains(telemetryRow, "CTX ") || !strings.Contains(telemetryRow, "█") || !strings.Contains(telemetryRow, "30%") {
+		t.Fatalf("expected CTX bar chart on telemetry row, got %q", telemetryRow)
+	}
+	if (!strings.Contains(telemetryRow, "Cache ") && !strings.Contains(telemetryRow, "C ")) || !strings.Contains(telemetryRow, "90%") {
+		t.Fatalf("expected Cache hit-rate bar chart beside CTX on telemetry row, got %q", telemetryRow)
+	}
+	ctxIdx := strings.Index(telemetryRow, "CTX ")
+	cacheIdx := strings.Index(telemetryRow, "Cache ")
+	if cacheIdx < 0 {
+		cacheIdx = strings.Index(telemetryRow, "C ")
+	}
+	if ctxIdx != 0 || cacheIdx <= ctxIdx || cacheIdx > len(telemetryRow)/2+4 {
+		t.Fatalf("expected CTX and Cache bar charts positioned near the left, got %q (ctxIdx=%d cacheIdx=%d)", telemetryRow, ctxIdx, cacheIdx)
 	}
 
 	// Pinning a chip dynamically allocates the top chips row again.
@@ -142,23 +179,32 @@ func TestAgentUXEffortAndModeDropdownsAndShiftTab(t *testing.T) {
 		t.Fatalf("ReasoningEffort = %q, want high", a.cfg.NativeAgent.ReasoningEffort)
 	}
 
-	// 2. Clicking Mode pill opens dropdown with exactly 3 core modes (Auto, Plan, Bypass).
+	// 2. Clicking Mode pill opens dropdown with 4 modes (Auto, Plan, Ask, Bypass).
 	modePill := findPill("acp.modeDropdown")
 	click(a, modePill.X0+1, modePill.Y)
 	a.draw()
-	if !(acpDropdownOverlay{}).Active(a) || st.dropdown == nil || st.dropdown.Kind != "mode" || len(st.dropdown.Items) != 3 {
-		t.Fatalf("expected mode dropdown with 3 items, got %+v", st.dropdown)
+	if !(acpDropdownOverlay{}).Active(a) || st.dropdown == nil || st.dropdown.Kind != "mode" || len(st.dropdown.Items) != 4 {
+		t.Fatalf("expected mode dropdown with 4 items (Auto, Plan, Ask, Bypass), got %+v", st.dropdown)
 	}
-	// Select Bypass (index 2) via keyboard ('3').
+	// Select Ask (index 2) via keyboard ('3').
 	a.overlays.HandleKey(a, tcell.NewEventKey(tcell.KeyRune, "3", 0), "3")
 	if st.dropdown != nil {
-		t.Fatal("expected mode dropdown closed after selecting item")
+		t.Fatal("expected mode dropdown closed after selecting Ask")
 	}
+	if st.modes.CurrentModeID != "ask" {
+		t.Fatalf("CurrentModeID = %q, want ask", st.modes.CurrentModeID)
+	}
+	// Reopen and select Bypass (index 3) via keyboard ('4').
+	a.draw()
+	modePill = findPill("acp.modeDropdown")
+	click(a, modePill.X0+1, modePill.Y)
+	a.draw()
+	a.overlays.HandleKey(a, tcell.NewEventKey(tcell.KeyRune, "4", 0), "4")
 	if st.modes.CurrentModeID != "bypass" {
 		t.Fatalf("CurrentModeID = %q, want bypass", st.modes.CurrentModeID)
 	}
 
-	// 3. Shift+Tab in acpInput cycles modes: bypass -> auto -> plan -> bypass.
+	// 3. Shift+Tab in acpInput cycles modes: bypass -> auto -> plan -> ask -> bypass.
 	a.focus = "acpInput"
 	a.acpInputKey(tcell.NewEventKey(tcell.KeyBacktab, "", 0), "backtab")
 	if st.modes.CurrentModeID != "auto" {
@@ -169,8 +215,12 @@ func TestAgentUXEffortAndModeDropdownsAndShiftTab(t *testing.T) {
 		t.Fatalf("after 2nd Shift+Tab want plan, got %q", st.modes.CurrentModeID)
 	}
 	a.acpInputKey(tcell.NewEventKey(tcell.KeyBacktab, "", 0), "backtab")
+	if st.modes.CurrentModeID != "ask" {
+		t.Fatalf("after 3rd Shift+Tab want ask, got %q", st.modes.CurrentModeID)
+	}
+	a.acpInputKey(tcell.NewEventKey(tcell.KeyBacktab, "", 0), "backtab")
 	if st.modes.CurrentModeID != "bypass" {
-		t.Fatalf("after 3rd Shift+Tab want bypass, got %q", st.modes.CurrentModeID)
+		t.Fatalf("after 4th Shift+Tab want bypass, got %q", st.modes.CurrentModeID)
 	}
 
 	// 4. Tiny terminal clears dropdown Rect/List and dismisses overlay cleanly.
@@ -370,8 +420,11 @@ func TestAgentUXThinkingVsIntermediateVsResultVisualHierarchy(t *testing.T) {
 		t.Fatalf("expected final answer Intermediate=false HasPriorProcess=true, got inter=%v prior=%v", finalRes.Intermediate, finalRes.HasPriorProcess)
 	}
 	finalTxt := flattenMarkdownLines(a.renderACPBlockLines(finalRes, 60))
-	if !strings.Contains(finalTxt, "── Result ") || !strings.Contains(finalTxt, "▎ ✦ Result") {
-		t.Fatalf("expected clear Result separator and accent header on final output, got:\n%s", finalTxt)
+	if !strings.Contains(finalTxt, "── ✦ Result") {
+		t.Fatalf("expected single unified Result header on final output, got:\n%s", finalTxt)
+	}
+	if strings.Count(finalTxt, "Result") != 1 {
+		t.Fatalf("expected Result label to appear exactly once (no duplicate Result), got:\n%s", finalTxt)
 	}
 }
 
@@ -419,5 +472,288 @@ func TestAgentUXHelpShortcutsIncludesAgentPanelSection(t *testing.T) {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("Keyboard Shortcuts help missing %q", needle)
 		}
+	}
+}
+
+func TestAgentUXPermissionMinimizeReopenViaStatusBarHeaderAndBanner(t *testing.T) {
+	a, _ := testApp(t)
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = config.NativeAgentID
+	st.state = acp.StateWaitingPermission
+	st.permQueue.Enqueue("SunBook Native", acp.RequestPermissionParams{
+		SessionID: "s1",
+		ToolCall:  acp.ToolCallSummary{ToolCallID: "tc1", Title: "Run go test", Kind: "execute"},
+		Options: []acp.PermissionOption{
+			{OptionID: "allow", Name: "Allow once", Kind: acp.PermissionAllowOnce},
+			{OptionID: "reject", Name: "Reject", Kind: acp.PermissionRejectOnce},
+		},
+	})
+	a.draw()
+	if !(acpPermissionOverlay{}).Active(a) {
+		t.Fatal("expected permission overlay active initially")
+	}
+
+	// 1. Clicking outside overlay minimizes it cleanly.
+	click(a, 0, 0)
+	a.draw()
+	if !st.permMinimized || (acpPermissionOverlay{}).Active(a) {
+		t.Fatal("expected clicking outside permission overlay to minimize it")
+	}
+
+	// 2. Clicking status bar "⚠ ACP: 1 perm" badge via real hitboxes reopens overlay.
+	var statusPermBtn *button
+	_, sh := a.screen.Size()
+	for i := range a.buttons {
+		if a.buttons[i].Command == "acp.permission" && a.buttons[i].Y == sh-1 {
+			statusPermBtn = &a.buttons[i]
+			break
+		}
+	}
+	if statusPermBtn == nil {
+		t.Fatalf("expected status bar acp.permission button on row %d, got buttons=%+v", sh-1, a.buttons)
+	}
+	click(a, statusPermBtn.X+1, statusPermBtn.Y)
+	a.draw()
+	if st.permMinimized || !(acpPermissionOverlay{}).Active(a) {
+		t.Fatal("expected clicking status bar permission badge to reopen permission overlay")
+	}
+
+	// 3. Minimize again, then reopen via Agent panel Header Row 2 Perm(1) button.
+	click(a, 0, 0)
+	a.draw()
+	if !st.permMinimized {
+		t.Fatal("expected permission overlay minimized")
+	}
+	var hdrPermBtn *button
+	for i := range a.buttons {
+		if a.buttons[i].Command == "acp.permission" && a.buttons[i].Y == st.headerRect.Y+1 {
+			hdrPermBtn = &a.buttons[i]
+			break
+		}
+	}
+	if hdrPermBtn == nil {
+		t.Fatalf("expected Perm(1) button on header row %d", st.headerRect.Y+1)
+	}
+	click(a, hdrPermBtn.X+1, hdrPermBtn.Y)
+	a.draw()
+	if st.permMinimized || !(acpPermissionOverlay{}).Active(a) {
+		t.Fatal("expected clicking Header Perm(1) button to reopen permission overlay")
+	}
+
+	// 4. Minimize again, then reopen via the minimized permission banner above composer.
+	click(a, 0, 0)
+	a.draw()
+	if !st.permMinimized || st.activityRect.H == 0 {
+		t.Fatalf("expected minimized permission activity banner allocated, got permMinimized=%v activityRect=%+v", st.permMinimized, st.activityRect)
+	}
+	click(a, st.activityRect.X+2, st.activityRect.Y)
+	a.draw()
+	if st.permMinimized || !(acpPermissionOverlay{}).Active(a) {
+		t.Fatal("expected clicking minimized permission banner to reopen permission overlay")
+	}
+}
+
+func TestAgentUXTranscriptDragSelectCopyAndHarnessModalCopy(t *testing.T) {
+	a, _ := testApp(t)
+	a.clipboardWriteFn = func(string) bool { return true }
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = config.NativeAgentID
+	st.blocks = []*acpTranscriptBlock{
+		{ID: "b1", Kind: acpBlockThought, Collapsed: true, Rev: 1},
+		{ID: "b2", Kind: acpBlockAssistant, Rev: 1},
+	}
+	st.blocks[0].Text.WriteString("Internal reasoning note")
+	st.blocks[1].Text.WriteString("Check internal/agent/harness/engine.go carefully")
+	a.draw()
+
+	// Locate the row containing "engine.go" inside st.renderedLines.
+	cr := a.acpContentRect()
+	targetRow := -1
+	targetColStart := -1
+	for i, ml := range st.renderedLines {
+		plain := markdownLinePlainText(ml)
+		if idx := strings.Index(plain, "engine.go"); idx >= 0 {
+			targetRow = i
+			targetColStart = idx
+			break
+		}
+	}
+	if targetRow < 0 {
+		t.Fatalf("expected 'engine.go' in renderedLines, got %d lines", len(st.renderedLines))
+	}
+	screenY := cr.Y + (targetRow - st.scrollTop)
+	x0 := cr.X + targetColStart
+	x1 := x0 + len("engine.go") - 1
+
+	// 1. Direct mouse drag-select in normal mode (Copy Mode OFF) copies exact substring.
+	a.mouse(tcell.NewEventMouse(x0, screenY, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(x1, screenY, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(x1, screenY, tcell.ButtonNone, 0))
+	if !a.copySel.Active || a.copySel.Kind != copyBoxACP {
+		t.Fatalf("expected active copyBoxACP selection after drag, got %+v", a.copySel)
+	}
+	if got := a.clipboard.Internal(); got != "engine.go" {
+		t.Fatalf("copied transcript selection = %q, want %q", got, "engine.go")
+	}
+
+	// 2. Single click (press + release at same cell) on collapsed thought block still toggles it!
+	var thoughtHit *acpBlockHit
+	for i := range st.blockHits {
+		if st.blockHits[i].Block == st.blocks[0] && st.blockHits[i].Action == "toggle" {
+			thoughtHit = &st.blockHits[i]
+			break
+		}
+	}
+	if thoughtHit == nil {
+		t.Fatalf("expected toggle blockHit for thought block, got %+v", st.blockHits)
+	}
+	a.mouse(tcell.NewEventMouse(cr.X+1, thoughtHit.Y0, tcell.Button1, 0))
+	a.mouse(tcell.NewEventMouse(cr.X+1, thoughtHit.Y0, tcell.ButtonNone, 0))
+	if st.blocks[0].Collapsed {
+		t.Fatal("expected single-click on collapsed thought block to expand it")
+	}
+
+	// 3. Agent Control Center -> Harness tab supports Ctrl+C detail copy.
+	a.openAgentConfigModal(agentTabHarness, "")
+	a.draw()
+	a.modalKey(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl), "ctrl+c")
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		return strings.Contains(a.clipboard.Internal(), "Harness") || strings.Contains(a.clipboard.Internal(), "Config Key")
+	})
+
+	// 4. Read-only text modal (showText) supports Ctrl+C copy.
+	a.showText("Tool Details", "line one\nline two")
+	a.modalKey(tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl), "ctrl+c")
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		return a.clipboard.Internal() == "line one\nline two"
+	})
+}
+
+type uiTestPipeConn struct {
+	r io.ReadCloser
+	w io.WriteCloser
+}
+
+func (p *uiTestPipeConn) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *uiTestPipeConn) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *uiTestPipeConn) Close() error {
+	_ = p.w.Close()
+	return p.r.Close()
+}
+
+func TestAgentUXExternalACPConfigOptionsDropdown(t *testing.T) {
+	a, _ := testApp(t)
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = "codex"
+	st.agentName = "Codex (ACP)"
+	st.sessionID = "codex-sess-1"
+	st.connectSeq = 1
+	st.state = acp.StateReady
+	st.modes = &acp.SessionModeState{
+		CurrentModeID:  "code",
+		AvailableModes: []acp.SessionMode{{ID: "code", Name: "Code"}, {ID: "plan", Name: "Plan"}},
+	}
+	st.configOptions = []acp.SessionConfigOption{
+		{
+			ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gpt-5.4",
+			Options: []acp.ConfigOptionValue{
+				{Value: "gpt-5.4", Name: "GPT-5.4"},
+				{Value: "gpt-5.3-codex", Name: "GPT-5.3 Codex"},
+			},
+		},
+		{
+			ID: "reasoning_effort", Name: "Reasoning Effort", Category: "thought_level", Type: "select", CurrentValue: "medium",
+			Options: []acp.ConfigOptionValue{
+				{Value: "low", Name: "Low"},
+				{Value: "medium", Name: "Medium"},
+				{Value: "high", Name: "High"},
+				{Value: "xhigh", Name: "Extra High"},
+			},
+		},
+	}
+
+	// Wire a live in-memory ACP stream client to verify session/set_config_option RPC!
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	cConn := &uiTestPipeConn{r: r1, w: w2}
+	sConn := &uiTestPipeConn{r: r2, w: w1}
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var mu sync.Mutex
+	var gotConfigID, gotValue string
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, acp.NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case acp.MethodInitialize:
+			return acp.InitializeResult{ProtocolVersion: acp.ProtocolVersion}, nil
+		case acp.MethodSessionSetConfigOption:
+			var p acp.SessionSetConfigOptionParams
+			_ = json.Unmarshal(*req.Params, &p)
+			mu.Lock()
+			gotConfigID, gotValue = p.ConfigID, p.Value
+			mu.Unlock()
+			return acp.SessionSetConfigOptionResult{
+				ConfigOptions: []acp.SessionConfigOption{
+					st.configOptions[0],
+					{
+						ID: "reasoning_effort", Name: "Reasoning Effort", Category: "thought_level", Type: "select", CurrentValue: p.Value,
+						Options: st.configOptions[1].Options,
+					},
+				},
+			}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := acp.StartStreamWithStderr(ctx, acp.StartOptions{Command: "codex-acp"}, cConn, nil, nil, nil, &acpHostBridge{app: a, seq: 1})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr failed: %v", err)
+	}
+	defer cl.Close()
+	st.client = cl
+
+	a.draw()
+
+	// Verify footer exposes both model and reasoning_effort pills for Codex ACP.
+	var effortPill, modelPill *acpQuickPillHit
+	for i := range st.quickHits {
+		switch st.quickHits[i].Command {
+		case "acp.cfgDropdown:reasoning_effort":
+			effortPill = &st.quickHits[i]
+		case "acp.cfgDropdown:model":
+			modelPill = &st.quickHits[i]
+		}
+	}
+	if modelPill == nil || effortPill == nil {
+		t.Fatalf("expected Codex ACP model and reasoning_effort footer pills, got quickHits=%+v", st.quickHits)
+	}
+
+	// Click Effort pill -> opens dropdown with 4 levels -> pick "high" (key '3').
+	click(a, effortPill.X0+1, effortPill.Y)
+	a.draw()
+	if !(acpDropdownOverlay{}).Active(a) || st.dropdown == nil || st.dropdown.Kind != "cfg:reasoning_effort" || len(st.dropdown.Items) != 4 {
+		t.Fatalf("expected reasoning_effort dropdown with 4 options, got %+v", st.dropdown)
+	}
+	a.overlays.HandleKey(a, tcell.NewEventKey(tcell.KeyRune, "3", 0), "3")
+
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		for _, opt := range st.configOptions {
+			if opt.ID == "reasoning_effort" && opt.CurrentValue == "high" {
+				return true
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	cid, val := gotConfigID, gotValue
+	mu.Unlock()
+	if cid != "reasoning_effort" || val != "high" {
+		t.Fatalf("SetConfigOption RPC got (%q, %q), want (reasoning_effort, high)", cid, val)
 	}
 }

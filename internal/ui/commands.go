@@ -318,6 +318,7 @@ func (a *App) registerCommands() {
 		{"acp.newSession", "ACP: New Session", "", a.newACPSession},
 		{"acp.cancel", "ACP: Cancel Current Turn", "", a.cancelACPTurn},
 		{"acp.mode", "ACP: Switch Session Mode…", "", a.chooseACPMode},
+		{"acp.configOption", "ACP: Session Options (Model / Effort / Config)…", "", a.chooseACPConfigOption},
 		{"acp.authenticate", "ACP: Authenticate Agent…", "", a.authenticateACPAgent},
 		{"acp.permission", "ACP: Show Pending Permission Request", "ctrl+k p", a.openACPPermissionOverlay},
 		{"acp.resetApprovals", "ACP: Reset Session Approval Rules", "", a.resetACPApprovals},
