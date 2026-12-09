@@ -206,6 +206,12 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 		}
 		return
 	}
+	if bar.Kind == "settingsList" {
+		if a.settingsTab != nil {
+			a.settingsTab.ensureSelectedVisible = false
+		}
+		return
+	}
 	if bar.Kind == "acp" {
 		if a.acp != nil {
 			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))

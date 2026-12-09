@@ -546,7 +546,7 @@ func (a *App) removePaneNode(targetID int) bool {
 	if a.activePaneID == targetID {
 		a.activePaneID = a.activeEditorID
 		if p := a.findPane(a.activePaneID); p != nil && p.Kind == paneEditor {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 	}
 	return true

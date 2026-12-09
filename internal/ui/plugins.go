@@ -1311,7 +1311,7 @@ func (a *App) pluginKey(e *tcell.EventKey, name string) {
 		if a.pluginFilter != "" {
 			a.setPluginFilter("")
 		} else {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 	default:
 		if len(name) == 1 && name[0] >= '1' && name[0] <= '9' && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {

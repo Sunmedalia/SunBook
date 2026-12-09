@@ -316,7 +316,7 @@ func (a *App) toggleACPPanel() {
 		if a.focus == "acp" || a.focus == "acpInput" {
 			st.open = false
 			st.maximized = false
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 			a.invalidate()
 			return
 		}
@@ -354,7 +354,7 @@ func (a *App) closeACPPanel() {
 	a.acp.maximized = false
 	a.acp.mentionOpen = false
 	if a.focus == "acp" || a.focus == "acpInput" {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	a.invalidate()
 }
@@ -654,7 +654,7 @@ func (a *App) resetACPWorkspaceState() {
 	st.lastError = ""
 	st.stderrTail = ""
 	if a.focus == "acp" || a.focus == "acpInput" {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 

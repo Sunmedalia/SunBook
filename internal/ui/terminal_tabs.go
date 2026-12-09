@@ -711,10 +711,10 @@ func (a *App) newTerminalInPane(p *pane, dir string) {
 		if len(p.Terms) == 0 && len(a.panelPanes()) > 1 {
 			a.removePaneNode(p.ID)
 		}
-		a.focus = "editor"
 		if ed := a.activeEditorPane(); ed != nil {
 			a.activePaneID = ed.ID
 		}
+		a.focus = a.activeEditorPaneFocus()
 		a.syncLegacyMirrors()
 		return
 	}

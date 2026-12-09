@@ -143,10 +143,12 @@ type settingsTabState struct {
 	OnlyModified bool
 	AllEntries   []settingsEntry
 	Visible      []settingsEntry
-	Selected     int
-	Top          int
-	DetailTop    int
-	DetailLines  int
+	Selected               int
+	Top                    int
+	DetailTop              int
+	DetailLines            int
+	ensureActiveTabVisible bool
+	ensureSelectedVisible  bool
 
 	// Expand-view restore state.
 	Expanded         bool
@@ -249,6 +251,27 @@ func (a *App) settingsTabRect(p *pane) rect {
 	return rect{X: p.Rect.X, Y: topY, W: p.Rect.W, H: h}
 }
 
+// activeEditorPaneFocus returns the proper focus target for the active editor
+// pane so closing sidebars, panels, or auxiliary views always hands keyboard
+// focus back to what is actually displayed in the active editor pane.
+func (a *App) activeEditorPaneFocus() string {
+	if a.comparing() {
+		return "diff"
+	}
+	if a.reviewingAgent() {
+		return "agentReview"
+	}
+	if a.settingsTabActiveInPane(a.activeEditorPane()) {
+		return "settings"
+	}
+	return "editor"
+}
+
+func (a *App) activeEditorShowsSettings() bool {
+	return a.focus == "settings" || a.focus == "settingsSearch" ||
+		(a.focus == "editor" && a.settingsTabActiveInPane(a.activeEditorPane()))
+}
+
 func (a *App) openSettingsTab() {
 	a.openSettingsTabCategory("")
 }
@@ -275,37 +298,25 @@ func (a *App) openSettingsTabCategory(category string) {
 		st.Selected = 0
 		st.Top = 0
 		st.DetailTop = 0
+		st.ensureActiveTabVisible = true
+		st.ensureSelectedVisible = true
 	}
 	if category != "" {
 		st.Category = category
+		st.Query = ""
+		st.Cursor = 0
+		st.InputOffset = 0
+		st.OnlyModified = false
 		st.Selected = 0
 		st.Top = 0
 		st.DetailTop = 0
+		st.ensureActiveTabVisible = true
+		st.ensureSelectedVisible = true
 	}
 	if st.Category == "" {
 		st.Category = settingsCatAll
 	}
-	if a.comparison != nil {
-		a.comparison.Active = false
-	}
-	if a.agentReview != nil {
-		a.agentReview.Active = false
-	}
-	a.activeEditorID = st.PaneID
-	a.activePaneID = st.PaneID
-	a.focus = "settings"
-	a.cancelCompletion()
-	a.dismissCompletion()
-	a.clearLSPFloats()
-	if a.panelMaximized {
-		a.panelMaximized = false
-		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
-			a.maximizedPaneID = 0
-		}
-	}
-	a.syncLegacyMirrors()
-	a.refreshSettingsTab()
-	a.invalidate()
+	a.focusSettingsHostPane(st.PaneID)
 }
 
 func (a *App) activateSettingsTab() {
@@ -320,11 +331,28 @@ func (a *App) activateSettingsTab() {
 		st.PaneID = paneID
 	}
 	st.Active = true
+	a.focusSettingsHostPane(paneID)
+}
+
+// focusSettingsHostPane routes all Settings Tab activation through one path:
+// clears any competing maximized pane (editor or panel) so the host pane is
+// guaranteed visible, deactivates overlapping full-editor modes, focuses the
+// host pane, and refreshes live settings values.
+func (a *App) focusSettingsHostPane(paneID int) {
 	if a.comparison != nil {
 		a.comparison.Active = false
 	}
 	if a.agentReview != nil {
 		a.agentReview.Active = false
+	}
+	if a.maximizedPaneID != 0 && a.maximizedPaneID != paneID {
+		a.maximizedPaneID = 0
+		a.panelMaximized = false
+	} else if a.panelMaximized {
+		a.panelMaximized = false
+		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
+			a.maximizedPaneID = 0
+		}
 	}
 	a.activeEditorID = paneID
 	a.activePaneID = paneID
@@ -332,12 +360,6 @@ func (a *App) activateSettingsTab() {
 	a.cancelCompletion()
 	a.dismissCompletion()
 	a.clearLSPFloats()
-	if a.panelMaximized {
-		a.panelMaximized = false
-		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
-			a.maximizedPaneID = 0
-		}
-	}
 	a.syncLegacyMirrors()
 	a.refreshSettingsTab()
 	a.invalidate()
@@ -404,7 +426,12 @@ func (a *App) restoreSettingsExpand() {
 }
 
 func (a *App) setSettingsCategory(catID string) {
-	if a.settingsTab == nil {
+	a.selectSettingsCategory(catID, false)
+}
+
+func (a *App) selectSettingsCategory(catID string, clearFilters bool) {
+	st := a.settingsTab
+	if st == nil {
 		return
 	}
 	valid := false
@@ -417,13 +444,27 @@ func (a *App) setSettingsCategory(catID string) {
 	if !valid {
 		catID = settingsCatAll
 	}
-	if a.settingsTab.Category == catID {
+	filtersChanged := false
+	if clearFilters {
+		if st.Query != "" || st.Cursor != 0 || st.InputOffset != 0 || st.OnlyModified {
+			filtersChanged = true
+		}
+		st.Query = ""
+		st.Cursor = 0
+		st.InputOffset = 0
+		st.OnlyModified = false
+	}
+	catChanged := st.Category != catID
+	if !catChanged && !filtersChanged {
+		st.ensureActiveTabVisible = true
 		return
 	}
-	a.settingsTab.Category = catID
-	a.settingsTab.Selected = 0
-	a.settingsTab.Top = 0
-	a.settingsTab.DetailTop = 0
+	st.Category = catID
+	st.Selected = 0
+	st.Top = 0
+	st.DetailTop = 0
+	st.ensureActiveTabVisible = true
+	st.ensureSelectedVisible = true
 	a.filterSettingsTab()
 	a.invalidate()
 }
@@ -440,7 +481,7 @@ func (a *App) cycleSettingsCategory(dir int) {
 		}
 	}
 	next := settingsCategories[(idx+dir+len(settingsCategories))%len(settingsCategories)]
-	a.setSettingsCategory(next.ID)
+	a.selectSettingsCategory(next.ID, true)
 }
 
 func (a *App) toggleSettingsOnlyModified() {
@@ -451,6 +492,7 @@ func (a *App) toggleSettingsOnlyModified() {
 	a.settingsTab.Selected = 0
 	a.settingsTab.Top = 0
 	a.settingsTab.DetailTop = 0
+	a.settingsTab.ensureSelectedVisible = true
 	a.filterSettingsTab()
 	a.invalidate()
 }
@@ -1994,8 +2036,12 @@ func (a *App) reloadSettingsFromDisk() {
 		a.notify("No config.json path configured for this session")
 		return
 	}
-	changed := a.reloadConfigFromDisk(true, true)
+	changed, err := a.reloadConfigFromDiskStatus(true, false, true)
 	a.refreshSettingsTab()
+	if err != nil {
+		a.notify("Config reload failed (" + filepath.Base(a.cfg.FilePath) + "): " + err.Error())
+		return
+	}
 	if changed {
 		a.notify("Reloaded " + filepath.Base(a.cfg.FilePath))
 	} else {

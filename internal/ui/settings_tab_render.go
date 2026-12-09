@@ -366,23 +366,49 @@ func (a *App) drawSettingsCategoryTabs(st *settingsTabState, r rect, ascii bool)
 	first := max(0, min(st.TabScroll, len(tabs)-1))
 	if total <= avail {
 		first = 0
+		st.ensureActiveTabVisible = false
 	} else {
-		if activeIdx < first {
-			first = activeIdx
-		}
-		for first < activeIdx {
-			used := 0
-			for i := first; i <= activeIdx; i++ {
-				used += tabs[i].width
-				if i > first {
-					used++
-				}
-			}
-			if used <= avail-4 {
+		// Compute the rightmost start index that keeps the trailing tabs fitting
+		// with room for the left scroll arrow, so manual arrow clicks never scroll
+		// past the end into blank space.
+		maxFirst := len(tabs) - 1
+		tailAvail := max(6, avail-2)
+		tailUsed := tabs[len(tabs)-1].width
+		for i := len(tabs) - 2; i >= 0; i-- {
+			if tailUsed+1+tabs[i].width <= tailAvail {
+				tailUsed += 1 + tabs[i].width
+				maxFirst = i
+			} else {
 				break
 			}
-			first++
 		}
+		if st.ensureActiveTabVisible {
+			if activeIdx < first {
+				first = activeIdx
+			}
+			for first < activeIdx {
+				used := 0
+				for i := first; i <= activeIdx; i++ {
+					used += tabs[i].width
+					if i > first {
+						used++
+					}
+				}
+				allowed := avail
+				if first > 0 {
+					allowed -= 2
+				}
+				if activeIdx < len(tabs)-1 {
+					allowed -= 2
+				}
+				if used <= max(6, allowed) {
+					break
+				}
+				first++
+			}
+			st.ensureActiveTabVisible = false
+		}
+		first = max(0, min(first, maxFirst))
 	}
 	st.TabScroll = first
 
@@ -473,11 +499,14 @@ func (a *App) drawSettingsList(p *pane, st *settingsTabState, area rect, ascii b
 	if st.Selected >= len(st.Visible) {
 		st.Selected = len(st.Visible) - 1
 	}
-	if st.Selected < st.Top {
-		st.Top = st.Selected
-	}
-	if st.Selected >= st.Top+area.H {
-		st.Top = st.Selected - area.H + 1
+	if st.ensureSelectedVisible {
+		if st.Selected < st.Top {
+			st.Top = st.Selected
+		}
+		if st.Selected >= st.Top+area.H {
+			st.Top = st.Selected - area.H + 1
+		}
+		st.ensureSelectedVisible = false
 	}
 	st.Top = max(0, min(st.Top, max(0, len(st.Visible)-area.H)))
 

@@ -300,7 +300,7 @@ func (a *App) toggleZenMode() {
 		a.sidebar = false
 		a.panelVisible = false
 		if sidebarFocus(a.focus) || a.focus == "terminal" || a.focus == "problems" {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 		a.notify("Zen Mode enabled · Ctrl+K Z to exit")
 		return

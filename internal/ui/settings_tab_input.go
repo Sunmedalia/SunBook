@@ -55,6 +55,29 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 		return
 	}
 
+	// Inspect raw uppercase runes before case-insensitive keyName dispatch so
+	// legacy terminals that report uppercase characters without ModShift do not
+	// accidentally trigger lowercase shortcuts (e.g., R triggering Reset Default
+	// instead of Reload, or E opening config.json in-place instead of Split JSON).
+	if e != nil && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt) == 0 {
+		switch e.Str() {
+		case "E":
+			a.openConfigJSON(true)
+			return
+		case "R":
+			a.reloadSettingsFromDisk()
+			return
+		case "D":
+			a.showDoctor()
+			return
+		case " ":
+			if entry, ok := a.selectedSettingsEntry(); ok {
+				a.adjustSettingsEntry(*entry, 1)
+			}
+			return
+		}
+	}
+
 	switch name {
 	case "escape":
 		if st.Query != "" {
@@ -64,6 +87,7 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			st.Selected = 0
 			st.Top = 0
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 			a.filterSettingsTab()
 			return
 		}
@@ -72,6 +96,7 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			st.Selected = 0
 			st.Top = 0
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 			a.filterSettingsTab()
 			return
 		}
@@ -81,12 +106,14 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 		if len(st.Visible) > 0 && st.Selected > 0 {
 			st.Selected--
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "down", "j":
 		if len(st.Visible) > 0 && st.Selected < len(st.Visible)-1 {
 			st.Selected++
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "pageup":
@@ -94,6 +121,7 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			step := max(5, st.ListRect.H-1)
 			st.Selected = max(0, st.Selected-step)
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "pagedown":
@@ -101,6 +129,7 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			step := max(5, st.ListRect.H-1)
 			st.Selected = min(len(st.Visible)-1, st.Selected+step)
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "home":
@@ -108,12 +137,14 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			st.Selected = 0
 			st.Top = 0
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "end":
 		if len(st.Visible) > 0 {
 			st.Selected = len(st.Visible) - 1
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "ctrl+up":
@@ -128,21 +159,15 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 		}
 		return
 	case "tab", "]":
-		st.Query = ""
-		st.Cursor = 0
 		a.cycleSettingsCategory(1)
 		return
 	case "shift+tab", "[":
-		st.Query = ""
-		st.Cursor = 0
 		a.cycleSettingsCategory(-1)
 		return
 	case "1", "2", "3", "4", "5", "6":
 		idx := int(name[0] - '1')
 		if idx >= 0 && idx < len(settingsCategories) {
-			st.Query = ""
-			st.Cursor = 0
-			a.setSettingsCategory(settingsCategories[idx].ID)
+			a.selectSettingsCategory(settingsCategories[idx].ID, true)
 		}
 		return
 	case "enter":
@@ -186,22 +211,6 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 	case "f":
 		a.toggleSettingsExpand()
 		return
-	}
-
-	// Allow single-key runes like Space / Shift+E / Shift+R / Shift+D through e.Str().
-	if e != nil && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt) == 0 {
-		switch e.Str() {
-		case " ":
-			if entry, ok := a.selectedSettingsEntry(); ok {
-				a.adjustSettingsEntry(*entry, 1)
-			}
-		case "E":
-			a.openConfigJSON(true)
-		case "R":
-			a.reloadSettingsFromDisk()
-		case "D":
-			a.showDoctor()
-		}
 	}
 }
 
@@ -265,17 +274,14 @@ func (a *App) settingsSearchKey(e *tcell.EventKey, name string) {
 		if len(st.Visible) > 0 && st.Selected > 0 {
 			st.Selected--
 			st.DetailTop = 0
+			st.ensureSelectedVisible = true
 		}
 		return
 	case "tab":
-		st.Query = ""
-		st.Cursor = 0
 		a.cycleSettingsCategory(1)
 		a.focus = "settings"
 		return
 	case "shift+tab":
-		st.Query = ""
-		st.Cursor = 0
 		a.cycleSettingsCategory(-1)
 		a.focus = "settings"
 		return
@@ -343,13 +349,7 @@ func (a *App) settingsTabMouse(x, y, wheel int, fresh bool) bool {
 		if st.ListRect.contains(x, y) && len(st.Visible) > 0 {
 			maxTop := max(0, len(st.Visible)-max(1, st.ListRect.H))
 			st.Top = max(0, min(maxTop, st.Top+wheel))
-			if st.Selected < st.Top {
-				st.Selected = st.Top
-				st.DetailTop = 0
-			} else if st.Selected >= st.Top+max(1, st.ListRect.H) {
-				st.Selected = min(len(st.Visible)-1, st.Top+max(1, st.ListRect.H)-1)
-				st.DetailTop = 0
-			}
+			st.ensureSelectedVisible = false
 			return true
 		}
 		return true
@@ -458,19 +458,17 @@ func (a *App) settingsTabMouse(x, y, wheel int, fresh bool) bool {
 	// 4. Category tab scroll arrows & category tabs.
 	if st.TabPrevRect.W > 0 && st.TabPrevRect.contains(x, y) {
 		st.TabScroll = max(0, st.TabScroll-1)
+		st.ensureActiveTabVisible = false
 		return true
 	}
 	if st.TabNextRect.W > 0 && st.TabNextRect.contains(x, y) {
 		st.TabScroll = min(len(settingsCategories)-1, st.TabScroll+1)
+		st.ensureActiveTabVisible = false
 		return true
 	}
 	for _, tab := range st.CategoryTabs {
 		if tab.Rect.contains(x, y) {
-			st.Query = ""
-			st.Cursor = 0
-			st.InputOffset = 0
-			st.OnlyModified = false
-			a.setSettingsCategory(tab.ID)
+			a.selectSettingsCategory(tab.ID, true)
 			return true
 		}
 	}

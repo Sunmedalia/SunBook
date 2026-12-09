@@ -21,34 +21,39 @@ func (a *App) reloadConfigFromDisk(force, notifyUser bool) bool {
 }
 
 func (a *App) reloadConfigFromDiskWith(force, notifyUser, applyMouse bool) bool {
+	changed, _ := a.reloadConfigFromDiskStatus(force, notifyUser, applyMouse)
+	return changed
+}
+
+func (a *App) reloadConfigFromDiskStatus(force, notifyUser, applyMouse bool) (bool, error) {
 	if a.cfg.FilePath == "" {
-		return false
+		return false, nil
 	}
 	curCfg, cfgErr := statMouseCaptureFile(a.cfg.FilePath)
 	if cfgErr != nil {
-		return false
+		return false, cfgErr
 	}
 	pluginSettingsPath := config.PluginSettingsPath(a.cfg.FilePath)
 	curPS, _ := statMouseCaptureFile(pluginSettingsPath)
 
 	if !force && a.configSync.sameAs(curCfg) && a.pluginSettingsSync.sameAs(curPS) {
-		return false
+		return false, nil
 	}
 	// If config.json had a parse/validation error on this exact file version,
 	// stay silent until the file actually changes again on disk.
 	if !force && a.configReloadFailedDisk.initialized && a.configReloadFailedDisk.sameAs(curCfg) && a.pluginSettingsSync.sameAs(curPS) {
-		return false
+		return false, nil
 	}
 
 	next, err := config.Load(a.cfg.FilePath)
 	if err != nil {
-		if !a.configReloadFailedDisk.sameAs(curCfg) {
+		if force || !a.configReloadFailedDisk.sameAs(curCfg) {
 			a.configReloadFailedDisk = curCfg
 			if notifyUser && !a.isDetached() {
 				a.notify("Config reload skipped (" + filepath.Base(a.cfg.FilePath) + "): " + err.Error())
 			}
 		}
-		return false
+		return false, err
 	}
 	a.configSync = curCfg
 	a.pluginSettingsSync = curPS
@@ -64,7 +69,7 @@ func (a *App) reloadConfigFromDiskWith(force, notifyUser, applyMouse bool) bool 
 		a.mouseCaptureSync = curCfg
 	}
 
-	return a.applyReloadedConfig(next, notifyUser, applyMouse)
+	return a.applyReloadedConfig(next, notifyUser, applyMouse), nil
 }
 
 func samePluginPrefs(a, b map[string]plugin.Preference) bool {

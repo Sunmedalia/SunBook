@@ -220,7 +220,8 @@ func (a *App) key(e *tcell.EventKey) {
 		a.settingsSearchKey(e, name)
 		return
 	}
-	if a.focus == "settings" {
+	if a.focus == "settings" || (a.focus == "editor" && a.settingsTabActiveInPane(a.activeEditorPane())) {
+		a.focus = "settings"
 		a.settingsTabKey(e, name)
 		return
 	}
@@ -318,7 +319,7 @@ func (a *App) key(e *tcell.EventKey) {
 			if a.treeQuery != "" {
 				a.setTreeQuery("")
 			} else {
-				a.focus = "editor"
+				a.focus = a.activeEditorPaneFocus()
 			}
 		default:
 			if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
@@ -398,7 +399,7 @@ func (a *App) key(e *tcell.EventKey) {
 			if a.gitFilter != "" {
 				a.setGitFilter("")
 			} else {
-				a.focus = "editor"
+				a.focus = a.activeEditorPaneFocus()
 			}
 		}
 		return
@@ -415,7 +416,7 @@ func (a *App) key(e *tcell.EventKey) {
 				p[a.problemSelected].Action()
 			}
 		case "escape":
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 		return
 	}
@@ -700,7 +701,7 @@ func (a *App) cycleFocus() {
 	if ed := a.activeEditorPane(); ed != nil {
 		a.setActivePane(ed)
 	} else {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 func terminalKeyCtrlL() uv.Key {

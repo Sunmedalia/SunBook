@@ -426,3 +426,278 @@ func TestSettingsTabUtilitiesExpandSplitJSONAndNarrowFallback(t *testing.T) {
 		t.Fatalf("tiny terminal did not clear Settings hitboxes: area=%+v rows=%d", a.settingsTab.AreaRect, len(a.settingsTab.ListRows))
 	}
 }
+
+func TestSettingsTabSidebarAndPanelCloseReturnsFocusToSettingsNotHiddenFile(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 32})
+	a.screen.Sync()
+	filePath := filepath.Join(t.TempDir(), "note.txt")
+	if err := os.WriteFile(filePath, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(filePath); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+
+	// Open Settings tab, focus Explorer (Ctrl+Shift+E), then collapse sidebar (Ctrl+B).
+	a.settings()
+	a.draw()
+	a.execute("view.explorer")
+	if a.focus != "tree" {
+		t.Fatalf("expected tree focus, got %q", a.focus)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModCtrl))
+	if a.sidebar || a.focus != "settings" {
+		t.Fatalf("closing sidebar while Settings is active must focus settings: sidebar=%v focus=%q", a.sidebar, a.focus)
+	}
+
+	// Pressing 'j' and Ctrl+S must navigate Settings and never modify or save the hidden file.
+	prevSel := a.settingsTab.Selected
+	a.key(tcell.NewEventKey(tcell.KeyRune, "j", 0))
+	a.key(tcell.NewEventKey(tcell.KeyCtrlS, "", tcell.ModCtrl))
+	if a.settingsTab.Selected != prevSel+1 {
+		t.Fatalf("'j' did not move Settings selection: %d -> %d", prevSel, a.settingsTab.Selected)
+	}
+	if doc.Buffer.String() != "original" || doc.Dirty() {
+		t.Fatalf("hidden document was modified while Settings was visible: %q dirty=%v", doc.Buffer.String(), doc.Dirty())
+	}
+	disk, err := os.ReadFile(filePath)
+	if err != nil || string(disk) != "original" {
+		t.Fatalf("hidden file on disk was modified: %q err=%v", string(disk), err)
+	}
+
+	// Esc from Explorer and closing Problems/Zen also return focus to Settings.
+	a.execute("view.explorer")
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if a.focus != "settings" {
+		t.Fatalf("Esc from Explorer returned focus %q, want settings", a.focus)
+	}
+	a.execute("view.problems")
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if a.focus != "settings" {
+		t.Fatalf("Esc from Problems returned focus %q, want settings", a.focus)
+	}
+
+	// Defense in depth: even if focus is coerced to "editor" while Settings is active, keys stay in Settings.
+	a.focus = "editor"
+	a.key(tcell.NewEventKey(tcell.KeyRune, "j", 0))
+	a.key(tcell.NewEventKey(tcell.KeyCtrlS, "", tcell.ModCtrl))
+	if a.focus != "settings" || doc.Buffer.String() != "original" {
+		t.Fatalf("editor fallback leaked input into hidden doc: focus=%q text=%q", a.focus, doc.Buffer.String())
+	}
+}
+
+func TestSettingsTabReopenUnmaximizesCompetingEditorPane(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 32})
+	a.screen.Sync()
+	a.settings()
+	leftPaneID := a.settingsTabHostPaneID()
+	a.draw()
+
+	// Split editor right and maximize the right pane, hiding the left Settings host pane.
+	rightPane := a.splitEditorAxis(splitHorizontal)
+	if rightPane == nil || rightPane.ID == leftPaneID {
+		t.Fatalf("expected distinct right split pane, left=%d right=%+v", leftPaneID, rightPane)
+	}
+	a.maximizedPaneID = rightPane.ID
+	a.draw()
+	if !a.findPane(leftPaneID).Collapsed {
+		t.Fatal("expected left Settings host pane to be collapsed while right pane is maximized")
+	}
+
+	// Re-invoking app.settings must clear the competing maximize and reveal Settings.
+	a.execute("app.settings")
+	a.draw()
+	if a.maximizedPaneID != 0 {
+		t.Fatalf("expected competing maximizedPaneID to clear, got %d", a.maximizedPaneID)
+	}
+	if a.findPane(leftPaneID).Collapsed || a.settingsTab.AreaRect.W == 0 {
+		t.Fatalf("Settings host pane remained hidden after reopen: collapsed=%v area=%+v", a.findPane(leftPaneID).Collapsed, a.settingsTab.AreaRect)
+	}
+	if a.activeEditorID != leftPaneID || a.focus != "settings" {
+		t.Fatalf("unexpected focus/pane after reopen: editorID=%d focus=%q", a.activeEditorID, a.focus)
+	}
+}
+
+func TestSettingsTabLegacyUppercaseShortcutsWithoutShiftMod(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  tcell.ModMask
+	}{
+		{"legacy_no_shift_mod", 0},
+		{"modern_with_shift_mod", tcell.ModShift},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, mt := testApp(t)
+			mt.SetSize(vt.Coord{X: 120, Y: 32})
+			a.screen.Sync()
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2}`+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.cfg.FilePath = cfgPath
+			a.cfg.TabSize = 2
+
+			a.settings()
+			// Select Tab Size (modified from default 4 -> 2).
+			for i, e := range a.settingsTab.Visible {
+				if e.ID == "tabSize" {
+					a.settingsTab.Selected = i
+					break
+				}
+			}
+
+			// Uppercase 'R' must reload from disk, NOT reset Tab Size back to 4!
+			a.key(tcell.NewEventKey(tcell.KeyRune, "R", tc.mod))
+			if a.cfg.TabSize != 2 {
+				t.Fatalf("'R' (mod=%v) reset tabSize to %d instead of reloading", tc.mod, a.cfg.TabSize)
+			}
+			if !strings.Contains(a.message, "up to date") && !strings.Contains(a.message, "Reloaded") {
+				t.Fatalf("'R' (mod=%v) did not trigger reload notice, got %q", tc.mod, a.message)
+			}
+
+			// Uppercase 'D' must open Dependency Check modal.
+			a.key(tcell.NewEventKey(tcell.KeyRune, "D", tc.mod))
+			if a.modal == nil {
+				t.Fatalf("'D' (mod=%v) did not open Doctor modal", tc.mod)
+			}
+			a.dismissModal()
+
+			// Uppercase 'E' must open config.json in a side-by-side split pane while keeping Settings active.
+			a.key(tcell.NewEventKey(tcell.KeyRune, "E", tc.mod))
+			if len(a.editorPanes()) != 2 {
+				t.Fatalf("'E' (mod=%v) opened in same pane instead of split: panes=%d", tc.mod, len(a.editorPanes()))
+			}
+			if !a.settingsTabActive() || filepath.Base(a.view().Doc.Path) != "config.json" {
+				t.Fatalf("'E' (mod=%v) split state unexpected: settingsActive=%v doc=%q", tc.mod, a.settingsTabActive(), a.view().Doc.Path)
+			}
+		})
+	}
+}
+
+func TestSettingsTabReloadReportsInvalidConfigError(t *testing.T) {
+	a, _ := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.FilePath = cfgPath
+	a.settings()
+
+	// Invalid JSON must report failure, never "already up to date", even on repeated presses.
+	for attempt := 0; attempt < 2; attempt++ {
+		a.reloadSettingsFromDisk()
+		if !strings.Contains(a.message, "Config reload failed") {
+			t.Fatalf("attempt %d: invalid config reported %q, want failure message", attempt, a.message)
+		}
+		if strings.Contains(a.message, "up to date") {
+			t.Fatalf("attempt %d: invalid config falsely reported up to date: %q", attempt, a.message)
+		}
+	}
+
+	// Fixing config.json reloads cleanly and applies new setting, then second reload reports up to date.
+	if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.reloadSettingsFromDisk()
+	if a.cfg.TabSize != 2 || !strings.Contains(a.message, "Reloaded") {
+		t.Fatalf("valid reload failed: tabSize=%d msg=%q", a.cfg.TabSize, a.message)
+	}
+	a.reloadSettingsFromDisk()
+	if !strings.Contains(a.message, "already up to date") {
+		t.Fatalf("no-op reload msg = %q, want already up to date", a.message)
+	}
+}
+
+func TestSettingsTabReselectSameCategoryClearsSearchResults(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 32})
+	a.screen.Sync()
+	a.settings()
+	total := len(a.settingsTab.AllEntries)
+
+	// Search "tabSize" on All tab, press Enter, then press '1' (All again).
+	a.key(tcell.NewEventKey(tcell.KeyRune, "/", 0))
+	a.paste("tabSize")
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if len(a.settingsTab.Visible) != 1 {
+		t.Fatalf("expected 1 search result, got %d", len(a.settingsTab.Visible))
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "1", 0))
+	if a.settingsTab.Query != "" || len(a.settingsTab.Visible) != total {
+		t.Fatalf("pressing '1' on All did not restore full list: query=%q visible=%d want=%d", a.settingsTab.Query, len(a.settingsTab.Visible), total)
+	}
+
+	// Same via mouse click on the active All category tab pill.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "/", 0))
+	a.paste("tabSize")
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	a.draw()
+	clickedAll := false
+	for _, tab := range a.settingsTab.CategoryTabs {
+		if tab.ID == settingsCatAll {
+			click(a, tab.Rect.X+1, tab.Rect.Y)
+			clickedAll = true
+			break
+		}
+	}
+	if !clickedAll || a.settingsTab.Query != "" || len(a.settingsTab.Visible) != total {
+		t.Fatalf("clicking All tab did not clear search results: clicked=%v query=%q visible=%d want=%d", clickedAll, a.settingsTab.Query, len(a.settingsTab.Visible), total)
+	}
+}
+
+func TestSettingsTabNarrowCategoryArrowAndListScrollbarStayScrolled(t *testing.T) {
+	// 1. Narrow 36-col terminal: clicking the category bar right arrow scrolls and stays scrolled.
+	a, mt := testApp(t)
+	a.sidebar = false
+	mt.SetSize(vt.Coord{X: 36, Y: 24})
+	a.screen.Sync()
+	a.settings()
+	a.draw()
+	if a.settingsTab.TabNextRect.W == 0 {
+		t.Fatalf("expected category right scroll arrow on 36-col terminal, area=%+v tabs=%+v", a.settingsTab.AreaRect, a.settingsTab.CategoryTabs)
+	}
+	click(a, a.settingsTab.TabNextRect.X, a.settingsTab.TabNextRect.Y)
+	a.draw()
+	if a.settingsTab.TabScroll != 1 {
+		t.Fatalf("category right arrow snapped back to %d, want 1", a.settingsTab.TabScroll)
+	}
+	if a.settingsTab.TabPrevRect.W == 0 {
+		t.Fatal("expected category left scroll arrow after scrolling right")
+	}
+
+	// 2. Clicking near the bottom of the Settings list scrollbar keeps Top scrolled on next frame.
+	mt.SetSize(vt.Coord{X: 110, Y: 22})
+	a.screen.Sync()
+	a.draw()
+	var listBar contentScrollbar
+	foundBar := false
+	for _, sb := range a.scrollbars {
+		if sb.Kind == "settingsList" {
+			listBar = sb
+			foundBar = true
+			break
+		}
+	}
+	if !foundBar {
+		t.Fatal("expected settingsList scrollbar on 110x22 terminal")
+	}
+	click(a, listBar.X, listBar.Y+listBar.H-1)
+	scrolledTop := a.settingsTab.Top
+	if scrolledTop == 0 {
+		t.Fatal("clicking bottom of settingsList scrollbar did not scroll Top")
+	}
+	a.draw()
+	if a.settingsTab.Top != scrolledTop {
+		t.Fatalf("settingsList scrollbar jumped back on redraw: %d -> %d", scrolledTop, a.settingsTab.Top)
+	}
+
+	// Pressing Down reveals the active selection smoothly again.
+	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	a.draw()
+	if a.settingsTab.Selected < a.settingsTab.Top || a.settingsTab.Selected >= a.settingsTab.Top+a.settingsTab.ListRect.H {
+		t.Fatalf("keyboard Down did not bring Selected=%d into viewport [%d, %d)", a.settingsTab.Selected, a.settingsTab.Top, a.settingsTab.Top+a.settingsTab.ListRect.H)
+	}
+}

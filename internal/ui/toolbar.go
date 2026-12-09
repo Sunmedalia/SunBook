@@ -28,7 +28,7 @@ func (a *App) buttonEnabled(id string) bool {
 	if a.comparing() && comparisonReadOnlyCommand(id) {
 		return false
 	}
-	if (a.focus == "settings" || a.focus == "settingsSearch") && comparisonReadOnlyCommand(id) {
+	if a.activeEditorShowsSettings() && comparisonReadOnlyCommand(id) {
 		return false
 	}
 	if a.readOnly && readOnlyBlockedCommand(id) {

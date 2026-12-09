@@ -25,7 +25,7 @@ func (a *App) registerCommands() {
 		{"file.saveAs", "File: Save As…", "ctrl+shift+s", func() { a.saveAs(a.view().Doc, nil) }},
 		{"file.saveAll", "File: Save All", "", a.saveAll},
 		{"file.close", "File: Close Tab", "ctrl+w", func() {
-			if a.settingsTabActive() && (a.focus == "settings" || a.focus == "settingsSearch") {
+			if a.activeEditorShowsSettings() {
 				a.closeSettingsTab()
 				return
 			}
@@ -1041,7 +1041,7 @@ func (a *App) paste(s string) {
 		a.insertSettingsSearch(s)
 		return
 	}
-	if a.focus == "settings" {
+	if a.activeEditorShowsSettings() {
 		return
 	}
 	if a.comparing() {

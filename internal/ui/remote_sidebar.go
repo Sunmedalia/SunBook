@@ -544,7 +544,7 @@ func (a *App) remoteKey(e *tcell.EventKey, name string) {
 		if rs.filter != "" {
 			a.setRemoteFilter("")
 		} else {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {

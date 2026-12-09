@@ -249,7 +249,7 @@ func (a *App) closeTabInPane(p *pane, doc *editor.Document) {
 		}
 		if ed := a.activeEditorPane(); ed != nil && ed.ActiveDoc != nil {
 			a.activePaneID = ed.ID
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 		a.syncLegacyMirrors()
 		return
@@ -447,7 +447,7 @@ func (a *App) closePaneByID(paneID int) {
 			} else if ed := a.activeEditorPane(); ed != nil {
 				a.setActivePane(ed)
 			} else {
-				a.focus = "editor"
+				a.focus = a.activeEditorPaneFocus()
 			}
 		}
 		if a.terminalActive == nil {
@@ -953,7 +953,7 @@ func (a *App) hidePanelPanes() {
 		if ed := a.activeEditorPane(); ed != nil {
 			a.activePaneID = ed.ID
 		}
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	a.syncLegacyMirrors()
 	a.syncTerminalFocus()

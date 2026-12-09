@@ -56,7 +56,7 @@ func (a *App) showSidebar(view string) {
 func (a *App) toggleSidebar() {
 	a.sidebar = !a.sidebar
 	if !a.sidebar && sidebarFocus(a.focus) {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 func (a *App) toggleSidebarView(view string) {

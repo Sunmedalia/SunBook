@@ -105,16 +105,16 @@ func (a *App) layout() {
 	}
 
 	if sidebarFocus(a.focus) && side == 0 {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	if (a.focus == "acp" || a.focus == "acpInput") && (a.acp == nil || !a.acp.open || a.acp.panelRect.W == 0) {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
-		a.focus = "editor"
 		if ed := a.activeEditorPane(); ed != nil {
 			a.activePaneID = ed.ID
 		}
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 func (a *App) flushScreen() {

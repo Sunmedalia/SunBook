@@ -62,7 +62,7 @@ func (a *App) setGitReadOnly(ro bool) {
 		if a.focus == "gitMessage" {
 			a.focus = "git"
 		} else if a.focus == "diff" {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 		return
 	}

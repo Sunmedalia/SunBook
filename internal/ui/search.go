@@ -109,7 +109,7 @@ func (a *App) publishSearch(seq int, root string, results []searchHit, message s
 func (a *App) searchInputKey(e *tcell.EventKey, name string) {
 	switch name {
 	case "escape":
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	case "enter":
 		a.startWorkspaceSearch()
 		a.focus = "search"
@@ -166,7 +166,7 @@ func (a *App) searchResultsKey(e *tcell.EventKey, name string) {
 		a.focus = "searchInput"
 		a.search.cursor = len(a.search.query)
 	case "escape":
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	default:
 		if e.Str() != "" && e.Modifiers()&(tcell.ModCtrl|tcell.ModAlt|tcell.ModMeta) == 0 {
 			a.focus = "searchInput"

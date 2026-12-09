@@ -329,7 +329,7 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 			a.cancelACPTurn()
 			return
 		}
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 		return
 	case "tab":
 		a.focus = "acp"
@@ -427,7 +427,7 @@ func (a *App) acpTranscriptKey(name string) {
 			a.cancelACPTurn()
 			return
 		}
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	case "i":
 		a.focus = "acpInput"
 	case "tab":

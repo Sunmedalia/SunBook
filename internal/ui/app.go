@@ -924,7 +924,7 @@ func (a *App) splitEditor() {
 	} else {
 		a.splitEditorAxis(splitHorizontal)
 	}
-	a.focus = "editor"
+	a.focus = a.activeEditorPaneFocus()
 }
 func (a *App) setCursorStyle(cs tcell.CursorStyle) {
 	if a.lastCursorStyle == cs {
@@ -945,7 +945,7 @@ func (a *App) toggleTerminal() {
 		if ed := a.activeEditorPane(); ed != nil {
 			a.activePaneID = ed.ID
 		}
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 		a.syncLegacyMirrors()
 		a.syncTerminalFocus()
 		return
