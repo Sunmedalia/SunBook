@@ -59,7 +59,7 @@ func (a *App) drawActivityBar() {
 		if a.hoverCommand == "app.settings" {
 			style = style.Background(a.colors.hover).Foreground(a.accent.GetForeground())
 		}
-		if modalKindOf(a.modal).isSettingsFamily() {
+		if a.settingsTabActive() || modalKindOf(a.modal).isSettingsFamily() {
 			style = style.Background(a.colors.selection).Foreground(a.accent.GetForeground())
 		}
 		face := rect{tile.X + 1, tile.Y + 1, tile.W - 2, 1}

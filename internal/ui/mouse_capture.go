@@ -288,6 +288,9 @@ func (a *App) mouseCaptureToggleHint() string {
 // m.Visible, which holds copies of m.Items, so both are updated; selection and
 // scroll stay where they are.
 func (a *App) refreshSettingsMouseCapture() {
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 	m := a.modal
 	if modalKindOf(m) != modalKindSettings {
 		return

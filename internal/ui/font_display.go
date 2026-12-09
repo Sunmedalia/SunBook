@@ -108,6 +108,9 @@ func (a *App) applyFontDisplay(name string) {
 		c.Highlights = [2][]tokenSpan{}
 		a.rehighlightComparison(c)
 	}
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 }
 
 func (a *App) chooseFontDisplay() {

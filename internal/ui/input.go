@@ -216,6 +216,14 @@ func (a *App) key(e *tcell.EventKey) {
 		a.agentReviewKey(e, name)
 		return
 	}
+	if a.focus == "settingsSearch" {
+		a.settingsSearchKey(e, name)
+		return
+	}
+	if a.focus == "settings" {
+		a.settingsTabKey(e, name)
+		return
+	}
 	if a.focus == "git" && (name == "ctrl+f" || name == "/") {
 		a.focusGitFilter()
 		return
@@ -1049,6 +1057,9 @@ func (a *App) modalAccept() {
 	} else if idx >= 0 && idx < len(m.Visible) && m.Visible[idx].Action != nil {
 		m.Visible[idx].Action()
 	}
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 	a.reveal()
 }
 func (a *App) modalKey(e *tcell.EventKey, name string) {
@@ -1479,7 +1490,19 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.
 	if !a.zen {
 		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitPaneTab }); ok {
-			tab := paneTabHit{rect: hb.Rect, PaneID: hb.PaneID, Doc: hb.Doc}
+			tab := paneTabHit{rect: hb.Rect, PaneID: hb.PaneID, Doc: hb.Doc, Special: hb.ID}
+			if tab.Special == "settings" {
+				a.hoverHint = "Settings · Manage SunBook preferences (click × or Ctrl+W to close)"
+				if !fresh {
+					return
+				}
+				if x >= tab.X+tab.W-2 {
+					a.closeSettingsTab()
+				} else {
+					a.activateSettingsTab()
+				}
+				return
+			}
 			if tab.Doc != nil {
 				a.hoverHint = a.fileHintLabel(tab.Doc.Path)
 				if tab.Doc == a.preview {
@@ -1621,6 +1644,9 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		return
 	}
 	if a.comparisonMouse(x, y, wheel, fresh, e.Modifiers()) {
+		return
+	}
+	if a.settingsTabMouse(x, y, wheel, fresh) {
 		return
 	}
 	if a.breadcrumbMouse(x, y, fresh) {

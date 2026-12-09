@@ -262,6 +262,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		a.scheduleNextPortDetect(time.Now().Add(500 * time.Millisecond))
 	}
 
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 	a.invalidate()
 	if notifyUser && !a.isDetached() {
 		if mouseChanged {

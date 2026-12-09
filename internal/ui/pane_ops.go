@@ -88,6 +88,9 @@ func (a *App) activateDocInPane(p *pane, d *editor.Document) {
 	if a.comparison != nil {
 		a.comparison.Active = false
 	}
+	if a.settingsTab != nil && a.settingsTab.Open && a.settingsTab.PaneID == p.ID {
+		a.settingsTab.Active = false
+	}
 	if !p.hasDoc(d) {
 		p.Tabs = append(p.Tabs, d)
 	}

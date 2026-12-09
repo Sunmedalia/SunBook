@@ -24,7 +24,13 @@ func (a *App) registerCommands() {
 		{"file.save", "File: Save", "ctrl+s", func() { a.save(a.view().Doc, nil) }},
 		{"file.saveAs", "File: Save As…", "ctrl+shift+s", func() { a.saveAs(a.view().Doc, nil) }},
 		{"file.saveAll", "File: Save All", "", a.saveAll},
-		{"file.close", "File: Close Tab", "ctrl+w", func() { a.closeTabInPane(a.activeEditorPane(), a.view().Doc) }},
+		{"file.close", "File: Close Tab", "ctrl+w", func() {
+			if a.settingsTabActive() && (a.focus == "settings" || a.focus == "settingsSearch") {
+				a.closeSettingsTab()
+				return
+			}
+			a.closeTabInPane(a.activeEditorPane(), a.view().Doc)
+		}},
 		{"file.editPreview", "File: Edit Preview Tab", "", a.editPreviewDocument},
 		{"file.rename", "File: Rename…", "", a.renameFile},
 		{"file.delete", "File: Delete Current File…", "", func() { a.confirmDeleteFile(a.view().Doc.Path) }},
@@ -67,6 +73,7 @@ func (a *App) registerCommands() {
 		{"plugins.selectedDetails", "Plugins: Open Plugin Menu", "", a.pluginDetails},
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
+		{"app.openConfig", "Preferences: Open config.json", "", func() { a.openConfigJSON(false) }},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
 		{"view.copySheet", "View: Open Native Copy Sheet (clean full-screen browser select)", "alt+c", a.openCopySheetCommand},
@@ -592,27 +599,51 @@ func (a *App) nextTab(dir int) {
 	if len(docs) == 0 {
 		return
 	}
-	n := len(docs)
-	index := 0
-	for i, d := range docs {
-		if d == a.view().Doc {
-			index = i
-		}
+	type cycleItem struct {
+		doc     *editor.Document
+		special string
+	}
+	items := make([]cycleItem, 0, len(docs)+2)
+	for _, d := range docs {
+		items = append(items, cycleItem{doc: d})
 	}
 	if a.comparison != nil {
-		if a.comparing() {
-			index = n
-		}
-		n++
+		items = append(items, cycleItem{special: "diff"})
 	}
-	index = (index + dir + n) % n
-	if index == len(docs) {
+	if ed != nil && a.settingsTabOpenInPane(ed.ID) {
+		items = append(items, cycleItem{special: "settings"})
+	}
+	index := 0
+	for i, it := range items {
+		switch it.special {
+		case "diff":
+			if a.comparing() {
+				index = i
+			}
+		case "settings":
+			if a.settingsTabActiveInPane(ed) {
+				index = i
+			}
+		default:
+			if !a.comparing() && !a.settingsTabActiveInPane(ed) && it.doc == a.view().Doc {
+				index = i
+			}
+		}
+	}
+	index = (index + dir + len(items)) % len(items)
+	target := items[index]
+	switch target.special {
+	case "diff":
 		a.comparison.Active = true
 		a.focus = "diff"
-	} else if ed != nil {
-		a.activateDocInPane(ed, docs[index])
-	} else {
-		a.activate(docs[index])
+	case "settings":
+		a.activateSettingsTab()
+	default:
+		if ed != nil {
+			a.activateDocInPane(ed, target.doc)
+		} else {
+			a.activate(target.doc)
+		}
 	}
 }
 
@@ -1004,6 +1035,13 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "agentReviewEdit" {
 		a.reviewPasteText(s)
+		return
+	}
+	if a.focus == "settingsSearch" {
+		a.insertSettingsSearch(s)
+		return
+	}
+	if a.focus == "settings" {
 		return
 	}
 	if a.comparing() {

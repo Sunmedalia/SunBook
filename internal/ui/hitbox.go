@@ -152,6 +152,7 @@ func (r *HitboxRegistry) AddPaneTab(tab paneTabHit) int {
 		Kind:      hitPaneTab,
 		Opaque:    true,
 		WheelPass: false,
+		ID:        tab.Special,
 		PaneID:    tab.PaneID,
 		Doc:       tab.Doc,
 		ScrollIdx: -1,
@@ -380,6 +381,9 @@ func (a *App) resetFrameHitboxes() {
 	a.pluginCommandHits = a.pluginCommandHits[:0]
 	a.sideHits = a.sideHits[:0]
 	a.modalRect = rect{}
+	if a.settingsTab != nil {
+		a.settingsTab.ResetFrameGeometry()
+	}
 	if a.remote != nil {
 		a.remote.filterRect = rect{}
 		a.remote.listRect = rect{}

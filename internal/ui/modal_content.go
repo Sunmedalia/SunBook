@@ -197,6 +197,9 @@ func (a *App) closeModal(accepted bool) {
 		m.Cancel = nil
 		fn()
 	}
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 }
 
 // dismissModal closes the active modal as cancelled and invokes its Cancel hook if present.

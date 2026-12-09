@@ -191,6 +191,7 @@ type App struct {
 	panelVisible                               bool
 	explorerState
 	modal            *modal
+	settingsTab      *settingsTabState
 	pickerCache      *pickerPreviewCache
 	overlays         overlayCompositor
 	commands         []command

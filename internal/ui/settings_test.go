@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/config"
 	"sunbook/internal/text"
 )
@@ -20,11 +21,11 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 	a.typeInput("draft 👩‍💻")
 	doc, head := a.view().Doc, a.view().Head()
 	clickCommand(t, a, "app.settings")
-	if a.modal == nil || a.modal.Title != "Settings" {
-		t.Fatal("activity gear did not open Settings")
+	if !a.settingsTabActive() {
+		t.Fatal("activity gear did not open Settings tab")
 	}
-	a.modal.Selected = 1
-	a.modalAccept()
+	a.settingsTab.Selected = 1
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.modal == nil || a.modal.Title != "File Icon Theme" {
 		t.Fatal("Settings did not open file icons")
 	}
@@ -36,6 +37,9 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 	if a.cfg.FileIcons != "classic" || a.modal != nil {
 		t.Fatal("Classic selection did not apply", a.cfg.FileIcons)
 	}
+	if !a.settingsTabActive() {
+		t.Fatal("returning from File Icon Theme should stay on Settings tab")
+	}
 	cfg, err := config.Load(a.cfg.FilePath)
 	if err != nil || cfg.FileIcons != "classic" || cfg.ActivityIcons != a.cfg.ActivityIcons || cfg.Theme.Name != "nord" || cfg.TabSize != 2 {
 		t.Fatal("icon settings did not persist or overwrote theme/editor settings", cfg, err)
@@ -44,8 +48,8 @@ func TestSettingsSwitchIconsPersistsAndPreservesEditorState(t *testing.T) {
 		t.Fatal("Classic no longer contains the original Python icon", mark)
 	}
 	clickCommand(t, a, "app.settings")
-	a.modal.Selected = 2
-	a.modalAccept()
+	a.settingsTab.Selected = 2
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	// Button & Sidebar Icons choices: 0=Auto, 1=Nerd Font, 2=Unicode, 3=ASCII.
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
 	a.key(tcell.NewEventKey(tcell.KeyDown, "", 0))
@@ -78,8 +82,8 @@ func TestSettingsThemeEntryShowsCurrentThemeAndPersistsSelection(t *testing.T) {
 	a.typeInput("keep my draft")
 	doc := a.view().Doc
 	clickCommand(t, a, "app.settings")
-	if a.modal.Visible[0].Label != "Theme…" || a.modal.Visible[0].Detail != "SunBook" {
-		t.Fatal("Settings must expose the current theme as its first entry", a.modal.Visible)
+	if !a.settingsTabActive() || a.settingsTab.Visible[0].Label != "Theme…" || a.settingsTab.Visible[0].Detail != "SunBook" {
+		t.Fatal("Settings must expose the current theme as its first entry", a.settingsTab)
 	}
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.modal == nil || a.modal.Title != "Color Theme" {
@@ -91,11 +95,10 @@ func TestSettingsThemeEntryShowsCurrentThemeAndPersistsSelection(t *testing.T) {
 	if err != nil || cfg.Theme.Name != "github-light" || a.view().Doc != doc || doc.Buffer.String() != "keep my draft" {
 		t.Fatal("Settings did not save the chosen theme or changed the document", err)
 	}
-	clickCommand(t, a, "app.settings")
-	if a.modal.Visible[0].Detail != "GitHub Light" {
-		t.Fatal("Settings did not refresh the current theme name")
+	if !a.settingsTabActive() || a.settingsTab.Visible[0].Detail != "GitHub Light" {
+		t.Fatal("Settings tab did not stay open and refresh the current theme name")
 	}
-	a.modalAccept()
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	for _, name := range []string{"Auto", "Terminal Default"} {
 		found := false
 		for _, choice := range a.modal.Visible {
@@ -158,8 +161,268 @@ func TestIconSettingsSaveFailureStillAppliesForSession(t *testing.T) {
 	if a.cfg.FileIcons != "classic" || !strings.Contains(a.message, "could not save") {
 		t.Fatal("save failure lost the chosen icons or did not report persistence failure")
 	}
-	data, _ := os.ReadFile(a.cfg.FilePath)
-	if string(data) != "invalid" {
+	raw, _ := os.ReadFile(a.cfg.FilePath)
+	if string(raw) != "invalid" {
 		t.Fatal("icon picker overwrote an invalid config")
+	}
+}
+
+func TestSettingsWorkspaceTabLifecycleSwitchingAndClose(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 34})
+	a.screen.Sync()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.typeInput("hello world")
+	doc := a.view().Doc
+
+	// Open Settings as an editor workspace tab alongside the file tab.
+	clickCommand(t, a, "app.settings")
+	a.draw()
+	if !a.settingsTabActive() || a.focus != "settings" {
+		t.Fatalf("expected active Settings workspace tab, active=%v focus=%q", a.settingsTabActive(), a.focus)
+	}
+	if a.modal != nil {
+		t.Fatal("Settings should open as a workspace tab, not a modal")
+	}
+	// Must occupy full editor pane area (reclaiming breadcrumbs height) and show two columns on 120 cols.
+	if a.settingsTab.AreaRect.W < 80 || a.settingsTab.AreaRect.H < 24 {
+		t.Fatalf("Settings tab area too small: %+v", a.settingsTab.AreaRect)
+	}
+	if a.settingsTab.DetailRect.W < 30 {
+		t.Fatalf("expected wide two-column inspector pane, got DetailRect=%+v", a.settingsTab.DetailRect)
+	}
+
+	// Verify ⚙ Settings tab sits in the editor tab bar alongside the document tab.
+	var docTab, settingsTab paneTabHit
+	for _, h := range a.paneTabHits {
+		if h.Special == "settings" {
+			settingsTab = h
+		} else if h.Doc == doc {
+			docTab = h
+		}
+	}
+	if settingsTab.W == 0 || docTab.W == 0 {
+		t.Fatalf("expected both doc tab and Settings tab in paneTabHits: %+v", a.paneTabHits)
+	}
+
+	// Clicking the file tab deactivates Settings while keeping the Settings tab pinned in the tab bar.
+	click(a, docTab.X+2, docTab.Y)
+	if a.settingsTabActive() || !a.settingsTabOpen() || a.focus != "editor" {
+		t.Fatalf("clicking file tab did not switch cleanly: open=%v active=%v focus=%q", a.settingsTabOpen(), a.settingsTabActive(), a.focus)
+	}
+
+	// Ctrl+Tab cycles back to the Settings tab.
+	a.execute("view.nextTab")
+	if !a.settingsTabActive() || a.focus != "settings" {
+		t.Fatalf("Ctrl+Tab did not cycle back to Settings tab: active=%v focus=%q", a.settingsTabActive(), a.focus)
+	}
+
+	// Clicking the file tab and then clicking the Settings tab body re-activates it.
+	a.draw()
+	click(a, docTab.X+2, docTab.Y)
+	a.draw()
+	click(a, settingsTab.X+2, settingsTab.Y)
+	if !a.settingsTabActive() || a.focus != "settings" {
+		t.Fatal("clicking Settings tab did not re-activate it")
+	}
+
+	// Clicking × on the Settings tab closes it and returns focus to the editor without touching doc.
+	a.draw()
+	for _, h := range a.paneTabHits {
+		if h.Special == "settings" {
+			settingsTab = h
+		}
+	}
+	click(a, settingsTab.X+settingsTab.W-2, settingsTab.Y)
+	if a.settingsTabOpen() || a.focus != "editor" || a.view().Doc != doc || doc.Buffer.String() != "hello world" {
+		t.Fatalf("closing Settings tab failed: open=%v focus=%q text=%q", a.settingsTabOpen(), a.focus, doc.Buffer.String())
+	}
+
+	// Re-open and close with Ctrl+W.
+	a.settings()
+	a.key(tcell.NewEventKey(tcell.KeyCtrlW, "", tcell.ModCtrl))
+	if a.settingsTabOpen() || a.focus != "editor" {
+		t.Fatalf("Ctrl+W did not close Settings tab: open=%v focus=%q", a.settingsTabOpen(), a.focus)
+	}
+}
+
+func TestSettingsTabCategoriesSearchInPlaceControlsAndReset(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 124, Y: 36})
+	a.screen.Sync()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+
+	a.settings()
+	a.draw()
+
+	// 1. Switch category tabs via keyboard (1..6, Tab, Shift+Tab) and mouse click.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "3", 0)) // Editor category
+	if a.settingsTab.Category != settingsCatEditor || len(a.settingsTab.Visible) == 0 {
+		t.Fatalf("key '3' did not switch to Editor tab: cat=%q count=%d", a.settingsTab.Category, len(a.settingsTab.Visible))
+	}
+	for _, e := range a.settingsTab.Visible {
+		if e.Category != settingsCatEditor {
+			t.Fatalf("non-editor entry %q leaked into Editor tab", e.Label)
+		}
+	}
+	a.key(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if a.settingsTab.Category != settingsCatCodeAI {
+		t.Fatalf("Tab did not advance to Code & AI, got %q", a.settingsTab.Category)
+	}
+	a.draw()
+	// Click "Tools & Remote" category tab.
+	clickedTools := false
+	for _, tab := range a.settingsTab.CategoryTabs {
+		if tab.ID == settingsCatToolsRemote {
+			click(a, tab.Rect.X+2, tab.Rect.Y)
+			clickedTools = true
+			break
+		}
+	}
+	if !clickedTools || a.settingsTab.Category != settingsCatToolsRemote {
+		t.Fatalf("clicking Tools & Remote tab failed: clicked=%v cat=%q", clickedTools, a.settingsTab.Category)
+	}
+
+	// 2. Real-time cross-category search via '/' finds Tab Size even while on Tools & Remote tab!
+	a.key(tcell.NewEventKey(tcell.KeyRune, "/", 0))
+	if a.focus != "settingsSearch" {
+		t.Fatalf("'/' did not focus settingsSearch, got %q", a.focus)
+	}
+	a.paste("tabSize")
+	if len(a.settingsTab.Visible) != 1 || a.settingsTab.Visible[0].ID != "tabSize" {
+		t.Fatalf("cross-category search for tabSize failed: %+v", a.settingsTab.Visible)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if a.focus != "settings" {
+		t.Fatalf("Enter in settingsSearch should move focus to settings list, got %q", a.focus)
+	}
+
+	// 3. In-place stepper adjustment via keyboard (←/→) and inline mouse [+]/[-] without closing Settings.
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	a.key(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	if a.cfg.TabSize != 2 || !a.settingsTabActive() {
+		t.Fatalf("← on Tab Size failed: tabSize=%d active=%v", a.cfg.TabSize, a.settingsTabActive())
+	}
+	a.draw()
+	if len(a.settingsTab.ListRows) == 0 || a.settingsTab.ListRows[0].IncRect.W == 0 {
+		t.Fatalf("missing inline stepper hit rects on Tab Size row: %+v", a.settingsTab.ListRows)
+	}
+	inc := a.settingsTab.ListRows[0].IncRect
+	click(a, inc.X+1, inc.Y)
+	if a.cfg.TabSize != 3 {
+		t.Fatalf("clicking inline [+] did not increment tabSize to 3, got %d", a.cfg.TabSize)
+	}
+	// Click preset chip "8" in the right inspector!
+	a.draw()
+	clickedPreset := false
+	for _, opt := range a.settingsTab.OptionHits {
+		if opt.Value == "8" {
+			click(a, opt.Rect.X+1, opt.Rect.Y)
+			clickedPreset = true
+			break
+		}
+	}
+	if !clickedPreset || a.cfg.TabSize != 8 {
+		t.Fatalf("clicking right-pane preset 8 failed: clicked=%v tabSize=%d", clickedPreset, a.cfg.TabSize)
+	}
+	saved, err := config.Load(a.cfg.FilePath)
+	if err != nil || saved.TabSize != 8 {
+		t.Fatalf("TabSize=8 did not persist: cfg=%+v err=%v", saved, err)
+	}
+
+	// 4. Modified-only filter shows Tab Size, and 'r' resets it back to default 4!
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0)) // clears search query, stays open
+	if !a.settingsTabActive() || a.settingsTab.Query != "" {
+		t.Fatalf("Esc with active query should clear query without closing tab: active=%v q=%q", a.settingsTabActive(), a.settingsTab.Query)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "m", 0))
+	if !a.settingsTab.OnlyModified || len(a.settingsTab.Visible) != 1 || a.settingsTab.Visible[0].ID != "tabSize" {
+		t.Fatalf("Modified filter did not isolate tabSize: onlyMod=%v vis=%+v", a.settingsTab.OnlyModified, a.settingsTab.Visible)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "r", 0))
+	if a.cfg.TabSize != config.Default().TabSize {
+		t.Fatalf("'r' did not reset TabSize to default 4, got %d", a.cfg.TabSize)
+	}
+	if len(a.settingsTab.Visible) != 0 {
+		t.Fatalf("expected 0 modified entries after reset, got %d", len(a.settingsTab.Visible))
+	}
+	// Esc clears OnlyModified filter without closing Settings.
+	a.key(tcell.NewEventKey(tcell.KeyEsc, "", 0))
+	if !a.settingsTabActive() || a.settingsTab.OnlyModified {
+		t.Fatalf("Esc should clear OnlyModified first: active=%v mod=%v", a.settingsTabActive(), a.settingsTab.OnlyModified)
+	}
+
+	// 5. Right-pane 1-click enum option card (Tool Probe Shell: interactive) applies immediately.
+	a.setSettingsCategory(settingsCatToolsRemote)
+	for i, e := range a.settingsTab.Visible {
+		if e.ID == "toolProbeShell" {
+			a.settingsTab.Selected = i
+			break
+		}
+	}
+	a.draw()
+	clickedOpt := false
+	for _, opt := range a.settingsTab.OptionHits {
+		if opt.Value == "interactive" {
+			click(a, opt.Rect.X+2, opt.Rect.Y)
+			clickedOpt = true
+			break
+		}
+	}
+	if !clickedOpt || a.cfg.EffectiveToolProbeShell() != "interactive" {
+		t.Fatalf("clicking interactive option card failed: clicked=%v got=%q", clickedOpt, a.cfg.EffectiveToolProbeShell())
+	}
+}
+
+func TestSettingsTabUtilitiesExpandSplitJSONAndNarrowFallback(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 32})
+	a.screen.Sync()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(a.cfg.FilePath, []byte(`{"tabSize":4}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.sidebar = true
+	a.settings()
+	a.draw()
+	normalW := a.settingsTab.AreaRect.W
+
+	// Expand mode hides sidebar and gives Settings wider space, then restores cleanly.
+	a.key(tcell.NewEventKey(tcell.KeyRune, "f", 0))
+	a.draw()
+	if !a.settingsTab.Expanded || a.sidebar || a.settingsTab.AreaRect.W <= normalW {
+		t.Fatalf("Expand did not enlarge Settings tab: exp=%v sidebar=%v w=%d->%d", a.settingsTab.Expanded, a.sidebar, normalW, a.settingsTab.AreaRect.W)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyRune, "f", 0))
+	a.draw()
+	if a.settingsTab.Expanded || !a.sidebar {
+		t.Fatalf("Restore did not restore sidebar: exp=%v sidebar=%v", a.settingsTab.Expanded, a.sidebar)
+	}
+
+	// Split JSON opens config.json in a side-by-side pane while keeping Settings tab live!
+	a.openConfigJSON(true)
+	a.draw()
+	if len(a.editorPanes()) != 2 {
+		t.Fatalf("Split JSON expected 2 editor panes, got %d", len(a.editorPanes()))
+	}
+	if !a.settingsTabActive() {
+		t.Fatal("Settings tab should remain active in left pane after Split JSON")
+	}
+	if filepath.Base(a.view().Doc.Path) != "config.json" {
+		t.Fatalf("active right split doc = %q, want config.json", a.view().Doc.Path)
+	}
+
+	// Narrow/tiny terminal gracefully falls back to single column and clears geometry when tiny.
+	mt.SetSize(vt.Coord{X: 60, Y: 22})
+	a.screen.Sync()
+	a.draw()
+	if a.settingsTab.ListRect.W == 0 {
+		t.Fatal("narrow fallback did not render Settings list")
+	}
+	mt.SetSize(vt.Coord{X: 16, Y: 5})
+	a.screen.Sync()
+	a.draw()
+	if a.settingsTab.AreaRect != (rect{}) || len(a.settingsTab.ListRows) != 0 {
+		t.Fatalf("tiny terminal did not clear Settings hitboxes: area=%+v rows=%d", a.settingsTab.AreaRect, len(a.settingsTab.ListRows))
 	}
 }

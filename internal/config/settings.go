@@ -108,6 +108,24 @@ func SaveWordWrap(path, mode string) error {
 	return saveSettings(path, map[string]any{"wordWrap": mode})
 }
 
+func SaveTabSize(path string, size int) error {
+	if size < 1 || size > 16 {
+		return fmt.Errorf("tabSize must be between 1 and 16")
+	}
+	return saveSettings(path, map[string]any{"tabSize": size})
+}
+
+func SaveInsertSpaces(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"insertSpaces": enabled})
+}
+
+func SaveTerminalScrollback(path string, lines int) error {
+	if lines < 500 || lines > 100000 {
+		return fmt.Errorf("terminalScrollback must be between 500 and 100000")
+	}
+	return saveSettings(path, map[string]any{"terminalScrollback": lines})
+}
+
 func SaveAutoPairs(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"autoPairs": enabled})
 }

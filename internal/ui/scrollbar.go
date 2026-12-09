@@ -157,6 +157,14 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))
 			a.acp.autoFollow = *bar.Top >= maxTop
 		}
+	case "settingsList", "settingsDetail":
+		if bar.PaneID != 0 {
+			if p := a.findPane(bar.PaneID); p != nil {
+				a.activeEditorID = p.ID
+				a.activePaneID = p.ID
+			}
+		}
+		a.focus = "settings"
 	case "terminal":
 		if bar.PaneID != 0 {
 			if p := a.findPane(bar.PaneID); p != nil {

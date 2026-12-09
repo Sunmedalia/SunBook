@@ -676,8 +676,11 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 	a.cfg.FilePath = cfgPath
 
 	a.settings()
+	if !a.settingsTabActive() {
+		t.Fatal("expected Settings tab to be active")
+	}
 	mouseIdx, sheetIdx := -1, -1
-	for i, it := range a.modal.Items {
+	for i, it := range a.settingsTab.AllEntries {
 		if it.Label == "Mouse Capture" {
 			mouseIdx = i
 		}
@@ -689,9 +692,9 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 		t.Fatalf("Copy Mode Native Sheet… should appear directly below Mouse Capture: mouseIdx=%d sheetIdx=%d", mouseIdx, sheetIdx)
 	}
 
-	// Open picker and choose "Unconfirmed (Recommended for Web SSH)".
-	a.modal.Selected = sheetIdx
-	a.modalAccept()
+	// Open picker via Enter and choose "Unconfirmed (Recommended for Web SSH)".
+	a.settingsTab.Selected = sheetIdx
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.modal == nil || a.modal.Title != "Copy Mode Native Sheet" {
 		t.Fatalf("expected Copy Mode Native Sheet modal, got %+v", a.modal)
 	}
@@ -705,7 +708,7 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 		t.Fatalf("persisted config = %+v, err=%v", diskCfg, err)
 	}
 
-	// External edit to config.json hot-reloads and updates open Settings modal in place.
+	// External edit to config.json hot-reloads and updates open Settings tab in place.
 	a.settings()
 	if err := os.WriteFile(cfgPath, []byte(`{"tabSize":2,"copyModeNativeSheet":"always"}`), 0600); err != nil {
 		t.Fatal(err)
@@ -717,13 +720,13 @@ func TestCopySheetSettingsPickerPersistenceAndHotReload(t *testing.T) {
 		t.Fatalf("hot-reloaded CopyModeNativeSheet = %q, want always", a.cfg.CopyModeNativeSheet)
 	}
 	foundUpdated := false
-	for _, it := range a.modal.Items {
+	for _, it := range a.settingsTab.AllEntries {
 		if it.Label == "Copy Mode Native Sheet…" && strings.HasPrefix(it.Detail, "Always") {
 			foundUpdated = true
 		}
 	}
 	if !foundUpdated {
-		t.Fatalf("open Settings modal detail did not hot-refresh: %+v", a.modal.Items)
+		t.Fatalf("open Settings tab detail did not hot-refresh: %+v", a.settingsTab.AllEntries)
 	}
 }
 
