@@ -242,6 +242,7 @@ type acpState struct {
 	nativeConfigStale     string
 	nativeFingerprint     string
 	mcpStatuses           []tools.MCPServerStatus
+	mcpAppliedRev         uint64
 	mcpWorkspaceCache     []config.DiscoveredMCPServer
 	mcpWorkspaceCacheRoot string
 	mcpWorkspaceCacheRO   bool
@@ -741,6 +742,7 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	}
 	st.nativeHost = nil
 	st.nativeConfigStale = ""
+	st.mcpAppliedRev = 0
 	if st.approvals != nil {
 		st.approvals.Reset()
 	}
@@ -794,6 +796,7 @@ func (a *App) resetACPWorkspaceState() {
 	st.quickHits = nil
 	st.activityRect = rect{}
 	st.mcpStatuses = nil
+	st.mcpAppliedRev = 0
 	st.mcpWorkspaceCache = nil
 	st.mcpWorkspaceCacheRoot = ""
 	st.mcpWorkspaceCacheRO = false
@@ -2205,6 +2208,24 @@ func (a *App) invalidateWorkspaceMCPCache(triggerRefresh bool) {
 	if triggerRefresh && !a.readOnly && st.nativeSession == nil {
 		a.refreshWorkspaceMCPCacheAsync()
 	}
+}
+
+// onWorkspaceMCPFilesChanged responds to file watcher create/write/remove/rename
+// events (and watcher overflow) affecting workspace .mcp.json or .sunbook/mcp.json.
+func (a *App) onWorkspaceMCPFilesChanged() {
+	if a.acp == nil {
+		return
+	}
+	if a.readOnly {
+		a.invalidateWorkspaceMCPCache(false)
+		return
+	}
+	if a.acp.nativeSession != nil {
+		a.invalidateWorkspaceMCPCache(false)
+		a.reconcileActiveNativeMCPAsync()
+		return
+	}
+	a.invalidateWorkspaceMCPCache(true)
 }
 
 // refreshWorkspaceMCPCacheAsync reads workspace .mcp.json / .sunbook/mcp.json off the UI

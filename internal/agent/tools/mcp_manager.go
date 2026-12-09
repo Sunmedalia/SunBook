@@ -84,7 +84,10 @@ type managedMCPServer struct {
 // of all configured global and trusted-workspace MCP servers for one session.
 type MCPManager struct {
 	mu             sync.Mutex
+	notifyMu       sync.Mutex // serializes onChange notifications so newer snapshots are never overtaken
 	genSeq         uint64
+	appliedRev     uint64
+	closed         bool
 	registry       *Registry
 	secretEnvNames []string
 	httpTransport  http.RoundTripper
@@ -212,8 +215,19 @@ type mcpConnectTask struct {
 // Credentials are resolved strictly by (server ID, config source, workspace scope,
 // connection target) binding so overrides or target changes never inherit prior secrets.
 func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.DiscoveredMCPServer, mcpSecrets map[string]config.BoundMCPSecret) []string {
+	notes, _ := m.ReconcileWithRevision(ctx, 0, targetEntries, mcpSecrets)
+	return notes
+}
+
+// ReconcileWithRevision synchronizes live MCP connections with targetEntries only if
+// the manager is still open, ctx is not cancelled, and rev is at least the highest
+// revision already applied (when rev > 0). Returns (notes, applied).
+func (m *MCPManager) ReconcileWithRevision(ctx context.Context, rev uint64, targetEntries []config.DiscoveredMCPServer, mcpSecrets map[string]config.BoundMCPSecret) ([]string, bool) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, false
 	}
 	targetByID := make(map[string]config.DiscoveredMCPServer, len(targetEntries))
 	for _, e := range targetEntries {
@@ -228,6 +242,21 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 	)
 
 	m.mu.Lock()
+	if m.closed || ctx.Err() != nil {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if rev > 0 && rev < m.appliedRev {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if rev > m.appliedRev {
+		m.appliedRev = rev
+	}
+	if len(m.servers) == 0 && len(targetEntries) == 0 {
+		m.mu.Unlock()
+		return nil, true
+	}
 	// 1. Remove servers no longer in targetEntries.
 	for id, srv := range m.servers {
 		if _, ok := targetByID[id]; !ok {
@@ -372,13 +401,16 @@ func (m *MCPManager) Reconcile(ctx context.Context, targetEntries []config.Disco
 	m.notifyChanged()
 
 	for _, task := range toConnect {
+		if ctx.Err() != nil {
+			break
+		}
 		if note, err := m.connectServer(ctx, task.id, task.gen); err != nil {
 			notes = append(notes, fmt.Sprintf("MCP %s unavailable: %v", task.id, err))
 		} else if note != "" {
 			notes = append(notes, note)
 		}
 	}
-	return notes
+	return notes, true
 }
 
 // ReconnectOne disconnects (if connected) and reconnects server id.
@@ -388,6 +420,10 @@ func (m *MCPManager) ReconnectOne(ctx context.Context, id string) (string, error
 	}
 	m.DisconnectOne(id)
 	m.mu.Lock()
+	if m.closed || ctx.Err() != nil {
+		m.mu.Unlock()
+		return "", ErrMCPNotConnected
+	}
 	srv, ok := m.servers[id]
 	if !ok {
 		m.mu.Unlock()
@@ -456,7 +492,7 @@ func (m *MCPManager) connectServer(ctx context.Context, id string, expectedGen u
 	}
 	m.mu.Lock()
 	srv, ok := m.servers[id]
-	if !ok || srv.attemptGen != expectedGen {
+	if m.closed || !ok || srv.attemptGen != expectedGen || ctx.Err() != nil {
 		m.mu.Unlock()
 		return "", nil
 	}
@@ -483,7 +519,7 @@ func (m *MCPManager) connectServer(ctx context.Context, id string, expectedGen u
 	if err != nil {
 		m.mu.Lock()
 		cur := m.servers[id]
-		if cur == nil || cur.attemptGen != expectedGen {
+		if m.closed || cur == nil || cur.attemptGen != expectedGen {
 			m.mu.Unlock()
 			return "", nil
 		}
@@ -510,7 +546,7 @@ func (m *MCPManager) connectServer(ctx context.Context, id string, expectedGen u
 		_ = client.Close()
 		m.mu.Lock()
 		cur := m.servers[id]
-		if cur == nil || cur.attemptGen != expectedGen {
+		if m.closed || cur == nil || cur.attemptGen != expectedGen {
 			m.mu.Unlock()
 			return "", nil
 		}
@@ -535,7 +571,7 @@ func (m *MCPManager) connectServer(ctx context.Context, id string, expectedGen u
 
 	m.mu.Lock()
 	cur := m.servers[id]
-	if cur == nil || cur.attemptGen != expectedGen {
+	if m.closed || cur == nil || cur.attemptGen != expectedGen {
 		m.mu.Unlock()
 		_ = client.Close()
 		return "", nil
@@ -694,12 +730,15 @@ func (m *MCPManager) GetPrompt(ctx context.Context, serverID, name string, args 
 	return cl.GetPrompt(ctx, name, args)
 }
 
-// CloseAll closes all managed MCP clients, cancels in-flight handshakes, and unregisters their tools.
+// CloseAll permanently closes the manager, closes all managed MCP clients,
+// cancels in-flight handshakes, and unregisters their tools so subsequent stale
+// reconciles can never repopulate state after shutdown.
 func (m *MCPManager) CloseAll() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	m.closed = true
 	var (
 		toClose  []*MCPClient
 		toCancel []context.CancelFunc
@@ -729,6 +768,14 @@ func (m *MCPManager) CloseAll() {
 
 func (m *MCPManager) notifyChanged() {
 	if m == nil || m.onChange == nil {
+		return
+	}
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
 		return
 	}
 	m.onChange(m.Snapshot())

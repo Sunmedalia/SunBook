@@ -745,20 +745,26 @@ func (a *App) onNativeAgentConfigReloaded() {
 	// Refresh skills live.
 	st.skillsCache = sess.ReloadSkills(a.ctx, a.cfg.NativeAgent.Skills)
 	st.skillsCacheLoaded = true
-	// Reconcile MCP servers live in background using an immutable deep snapshot.
+	// Reconcile MCP servers live in background using an immutable deep snapshot and
+	// a UI-allocated monotonic revision so slower discoveries can never overwrite newer saves.
 	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
 	mcpSecrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
+	rev := sess.AllocateMCPRevision()
 	runCtx := st.nativeCtx
 	if runCtx == nil {
 		runCtx = a.ctx
 	}
 	go func() {
-		notes := sess.ReconcileMCPServers(runCtx, naCfg, mcpSecrets)
+		notes, applied := sess.ReconcileMCPServersWithRevision(runCtx, rev, naCfg, mcpSecrets)
+		if !applied {
+			return
+		}
 		statuses := sess.MCPStatus()
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
+			if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
 				return
 			}
+			a.acp.mcpAppliedRev = rev
 			a.acp.mcpStatuses = statuses
 			for _, n := range notes {
 				a.appendACPSystemBlockKind("mcp", n)
@@ -928,6 +934,7 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	st.availableCommands = harness.AvailableCommands()
 	st.skillsCache = sess.Skills(a.ctx)
 	st.skillsCacheLoaded = true
+	st.mcpAppliedRev = 0
 	st.mcpStatuses = sess.MCPStatus()
 	st.state = acp.StateReady
 	st.lastError = ""
@@ -950,16 +957,22 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	a.syncDaemonState(false)
 
 	// Connect configured global and trusted-workspace MCP servers asynchronously so UI never stalls.
+	// Allocate revision synchronously on the UI goroutine so any immediate config save takes precedence.
+	initRev := sess.AllocateMCPRevision()
 	go func() {
-		notes := sess.ConnectMCPServers(sessCtx)
+		notes, applied := sess.ConnectMCPServersWithRevision(sessCtx, initRev)
+		if !applied {
+			return
+		}
 		statuses := sess.MCPStatus()
 		if len(notes) == 0 && len(statuses) == 0 {
 			return
 		}
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
+			if a.acp == nil || a.acp.connectSeq != seq || initRev < a.acp.mcpAppliedRev {
 				return
 			}
+			a.acp.mcpAppliedRev = initRev
 			a.acp.mcpStatuses = statuses
 			for _, n := range notes {
 				a.appendACPSystemBlockKind("mcp", n)

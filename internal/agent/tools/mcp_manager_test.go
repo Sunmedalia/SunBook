@@ -459,3 +459,52 @@ func TestMCPManagerDisconnectCancelsInFlightHandshake(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPManagerRevisionOrderingAndClosedRejectsLateReconcile(t *testing.T) {
+	reg := DefaultRegistry()
+	mgr := NewMCPManager(reg, nil, nil)
+	mgr.SetHTTPTransport(handlerRoundTripper{handler: newFullMockMCPHandler(t, "", nil)})
+
+	srvEnabled := []config.DiscoveredMCPServer{{
+		ID:     "docs",
+		Source: "global",
+		Config: config.MCPServerConfig{Transport: "http", URL: "https://mock.local/rpc"},
+	}}
+	srvDisabled := []config.DiscoveredMCPServer{{
+		ID:     "docs",
+		Source: "global",
+		Config: config.MCPServerConfig{Transport: "http", URL: "https://mock.local/rpc", Disabled: true},
+	}}
+
+	// Apply newer revision 2 (disabled) first, then stale revision 1 (enabled).
+	if _, applied := mgr.ReconcileWithRevision(context.Background(), 2, srvDisabled, nil); !applied {
+		t.Fatal("expected rev 2 applied")
+	}
+	if _, applied := mgr.ReconcileWithRevision(context.Background(), 1, srvEnabled, nil); applied {
+		t.Fatal("expected stale rev 1 rejected")
+	}
+	snaps := mgr.Snapshot()
+	if len(snaps) != 1 || snaps[0].State != MCPStateDisabled {
+		t.Fatalf("stale rev 1 overwrote rev 2: %+v", snaps)
+	}
+
+	// Cancelled context must not apply even with a higher revision.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, applied := mgr.ReconcileWithRevision(canceledCtx, 3, srvEnabled, nil); applied {
+		t.Fatal("expected cancelled context reconcile rejected")
+	}
+	snaps = mgr.Snapshot()
+	if len(snaps) != 1 || snaps[0].State != MCPStateDisabled {
+		t.Fatalf("cancelled reconcile mutated state: %+v", snaps)
+	}
+
+	// After CloseAll, even a disabled entry with a higher revision must not repopulate manager.
+	mgr.CloseAll()
+	if _, applied := mgr.ReconcileWithRevision(context.Background(), 4, srvDisabled, nil); applied {
+		t.Fatal("expected post-CloseAll reconcile rejected")
+	}
+	if snaps := mgr.Snapshot(); len(snaps) != 0 {
+		t.Fatalf("expected empty snapshot after CloseAll, got %+v", snaps)
+	}
+}

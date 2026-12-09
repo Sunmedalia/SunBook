@@ -512,3 +512,89 @@ func TestReconcileActiveNativeMCPAsyncClonesMutableMaps(t *testing.T) {
 	}
 	drainUpdates(a, 500*time.Millisecond, func() bool { return false })
 }
+
+func TestAgentMCPWorkspaceWatcherRefreshesIdleCacheOnCreateWriteDelete(t *testing.T) {
+	a, _ := testApp(t)
+	spy := &countingPreviewBackend{Backend: a.workspace()}
+	a.ws = spy
+	a.openACPPanel()
+	a.ensureACP().agentID = config.NativeAgentID
+
+	// 1. Prime idle cache with an empty workspace.
+	a.agentMCPCounts()
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && !a.acp.mcpWorkspaceLoading
+	}) {
+		t.Fatal("initial empty workspace MCP discovery did not settle")
+	}
+	if _, tot := a.agentMCPCounts(); tot != 0 {
+		t.Fatalf("expected 0 servers initially, got %d", tot)
+	}
+
+	// 2. Create .mcp.json and deliver normal watcher WatchCreate event (no config.json reload).
+	rootMCP := filepath.Join(a.root, ".mcp.json")
+	if err := os.WriteFile(rootMCP, []byte(`{"mcpServers":{"from-root":{"transport":"http","url":"https://root.local/rpc"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.handleWatchBatch(workspace.WatchBatch{
+		Events: []workspace.WatchEvent{{Path: rootMCP, Op: workspace.WatchCreate}},
+	})
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && len(a.acp.mcpWorkspaceCache) == 1
+	}) {
+		t.Fatal("watcher WatchCreate on .mcp.json did not refresh idle MCP cache")
+	}
+	a.openAgentConfigModal(agentTabMCP, "")
+	if _, tot := a.agentMCPCounts(); tot != 1 {
+		t.Fatalf("expected 1 MCP server after .mcp.json create, got %d", tot)
+	}
+
+	// 3. Modify .mcp.json (WatchWrite) to add a second server.
+	if err := os.WriteFile(rootMCP, []byte(`{"mcpServers":{"from-root":{"transport":"http","url":"https://root.local/rpc"},"second":{"transport":"http","url":"https://second.local/rpc"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.handleWatchBatch(workspace.WatchBatch{
+		Events: []workspace.WatchEvent{{Path: rootMCP, Op: workspace.WatchWrite}},
+	})
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && len(a.acp.mcpWorkspaceCache) == 2
+	}) {
+		t.Fatal("watcher WatchWrite on .mcp.json did not refresh idle MCP cache")
+	}
+
+	// 4. Create .sunbook/mcp.json and deliver WatchCreate event.
+	sbDir := filepath.Join(a.root, ".sunbook")
+	if err := os.MkdirAll(sbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sbMCP := filepath.Join(sbDir, "mcp.json")
+	if err := os.WriteFile(sbMCP, []byte(`{"mcpServers":{"from-sunbook":{"transport":"http","url":"https://sb.local/rpc"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.handleWatchBatch(workspace.WatchBatch{
+		Events: []workspace.WatchEvent{{Path: sbMCP, Op: workspace.WatchCreate}},
+	})
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && len(a.acp.mcpWorkspaceCache) == 3
+	}) {
+		t.Fatal("watcher WatchCreate on .sunbook/mcp.json did not refresh idle MCP cache")
+	}
+
+	// 5. Delete both files and deliver WatchRemove events.
+	_ = os.Remove(rootMCP)
+	_ = os.Remove(sbMCP)
+	a.handleWatchBatch(workspace.WatchBatch{
+		Events: []workspace.WatchEvent{
+			{Path: rootMCP, Op: workspace.WatchRemove},
+			{Path: sbMCP, Op: workspace.WatchRemove},
+		},
+	})
+	if !drainUpdates(a, 2*time.Second, func() bool {
+		return a.acp != nil && a.acp.mcpWorkspaceLoaded && len(a.acp.mcpWorkspaceCache) == 0
+	}) {
+		t.Fatal("watcher WatchRemove on workspace MCP files did not clear idle MCP cache")
+	}
+	if _, tot := a.agentMCPCounts(); tot != 0 {
+		t.Fatalf("expected 0 servers after removal, got %d", tot)
+	}
+}

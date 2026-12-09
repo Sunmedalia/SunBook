@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/agent/tools"
 	"sunbook/internal/config"
+	"sunbook/internal/workspace"
 )
 
 type scriptedStep struct {
@@ -1302,4 +1304,316 @@ SENSITIVE-RELEASE-INSTRUCTIONS: Only run after explicit human sign-off.
 	if !strings.Contains(req3[len(req3)-1].Parts[0].Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
 		t.Fatalf("expected explicit /release-prod to inject body, got %+v", req3[len(req3)-1].Parts)
 	}
+}
+
+type blockingPreviewBackend struct {
+	workspace.Backend
+	entered   chan struct{}
+	release   chan struct{}
+	blockOnce atomic.Bool
+	ignoreCtx bool
+}
+
+func (b *blockingPreviewBackend) ReadPreview(ctx context.Context, path string, maxBytes int64) (workspace.PreviewData, error) {
+	if b.blockOnce.CompareAndSwap(false, true) {
+		close(b.entered)
+		if b.ignoreCtx {
+			<-b.release
+		} else {
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+				return workspace.PreviewData{}, ctx.Err()
+			}
+		}
+	}
+	return b.Backend.ReadPreview(ctx, path, maxBytes)
+}
+
+type hostWithCustomBackend struct {
+	*agent.LocalHostEnv
+	backend workspace.Backend
+}
+
+func (h *hostWithCustomBackend) Backend() workspace.Backend { return h.backend }
+
+func TestHarnessStaleMCPReconcileAndStartupNeverOverwriteNewerConfig(t *testing.T) {
+	mockMCPHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "order-mcp", "version": "1.0"},
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+			}
+		case "tools/list":
+			res = map[string]any{"tools": []any{}}
+		default:
+			res = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	})
+	rt := harnessRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		mockMCPHandler.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+
+	t.Run("slow_first_reconcile_cannot_overwrite_newer_disable_or_delete", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfgEnabled := config.DefaultNativeAgentConfig()
+		cfgEnabled.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc"},
+		}
+		cfgDisabled := config.DefaultNativeAgentConfig()
+		cfgDisabled.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc", Disabled: true},
+		}
+
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfgEnabled,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		sess.SetMCPHTTPTransport(rt)
+
+		// Save #1 (enabled) blocks during workspace ReadPreview.
+		rev1 := sess.AllocateMCPRevision()
+		done1 := make(chan bool, 1)
+		go func() {
+			_, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev1, cfgEnabled, nil)
+			done1 <- applied
+		}()
+		<-be.entered
+
+		// Save #2 (disabled) completes quickly while Save #1 is still blocked in discovery.
+		rev2 := sess.AllocateMCPRevision()
+		if _, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev2, cfgDisabled, nil); !applied {
+			t.Fatal("expected newer rev2 reconcile applied")
+		}
+		snaps := sess.MCPStatus()
+		if len(snaps) != 1 || snaps[0].State != tools.MCPStateDisabled {
+			t.Fatalf("expected disabled after rev2, got %+v", snaps)
+		}
+
+		// Release Save #1's blocked ReadPreview; it must NOT revert rev2 back to enabled/connected.
+		close(be.release)
+		if applied1 := <-done1; applied1 {
+			t.Fatal("expected stale rev1 reconcile to be rejected")
+		}
+		snaps = sess.MCPStatus()
+		if len(snaps) != 1 || snaps[0].State != tools.MCPStateDisabled {
+			t.Fatalf("stale rev1 overwrote newer rev2 state: %+v", snaps)
+		}
+	})
+
+	t.Run("slow_startup_discovery_cannot_overwrite_newer_delete", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfgInitial := config.DefaultNativeAgentConfig()
+		cfgInitial.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc"},
+		}
+		cfgRemoved := config.DefaultNativeAgentConfig()
+		cfgRemoved.MCPServers = map[string]config.MCPServerConfig{}
+
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfgInitial,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		sess.SetMCPHTTPTransport(rt)
+
+		initRev := sess.AllocateMCPRevision()
+		doneInit := make(chan bool, 1)
+		go func() {
+			_, applied := sess.ConnectMCPServersWithRevision(context.Background(), initRev)
+			doneInit <- applied
+		}()
+		<-be.entered
+
+		// User deletes server before startup discovery finishes.
+		rev2 := sess.AllocateMCPRevision()
+		if _, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev2, cfgRemoved, nil); !applied {
+			t.Fatal("expected delete reconcile applied")
+		}
+
+		close(be.release)
+		if applied := <-doneInit; applied {
+			t.Fatal("expected stale startup connect to be rejected")
+		}
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("stale startup discovery resurrected removed server: %+v", snaps)
+		}
+	})
+}
+
+func TestHarnessSessionCloseAndCancelDiscardInFlightMCPDiscovery(t *testing.T) {
+	t.Run("close_during_blocked_discovery_does_not_repopulate_disabled_global", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend:   workspace.NewLocalBackend(),
+			entered:   make(chan struct{}),
+			release:   make(chan struct{}),
+			ignoreCtx: true, // force post-CloseAll return to verify lifecycle check
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"disabled-srv": {Transport: "http", URL: "https://disabled.local/rpc", Disabled: true},
+		}
+		var postCloseEvents atomic.Int32
+		var closedFlag atomic.Bool
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfg,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+			OnEvent: func(ev Event) {
+				if closedFlag.Load() && ev.Kind == EventMCPStatusChanged {
+					postCloseEvents.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			sess.ConnectMCPServers(context.Background())
+			close(done)
+		}()
+		<-be.entered
+
+		// Close session completely while discovery is blocked.
+		sess.Close()
+		closedFlag.Store(true)
+		close(be.release)
+		<-done
+
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("expected MCPStatus empty after Session.Close, got %+v", snaps)
+		}
+		if n := postCloseEvents.Load(); n != 0 {
+			t.Fatalf("expected 0 EventMCPStatusChanged after Close, got %d", n)
+		}
+	})
+
+	t.Run("cancelled_context_during_discovery_discards_merge", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"disabled-srv": {Transport: "http", URL: "https://disabled.local/rpc", Disabled: true},
+		}
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              config.DefaultNativeAgentConfig(),
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			rev := sess.AllocateMCPRevision()
+			_, applied := sess.ReconcileMCPServersWithRevision(ctx, rev, cfg, nil)
+			done <- applied
+		}()
+		<-be.entered
+		cancel()
+		close(be.release)
+		if applied := <-done; applied {
+			t.Fatal("expected cancelled reconcile not applied")
+		}
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("expected cancelled discovery not to populate MCPStatus, got %+v", snaps)
+		}
+	})
 }

@@ -1992,20 +1992,26 @@ func (a *App) reconcileActiveNativeMCPAsync() {
 	}
 	sess := a.acp.nativeSession
 	seq := a.acp.connectSeq
-	// Create immutable deep snapshots on the UI goroutine before handing off to background goroutine.
+	// Create immutable deep snapshots and allocate a monotonic revision on the UI
+	// goroutine before handing off to a background goroutine.
 	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
 	secrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
+	rev := sess.AllocateMCPRevision()
 	runCtx := a.acp.nativeCtx
 	if runCtx == nil {
 		runCtx = a.ctx
 	}
 	go func() {
-		notes := sess.ReconcileMCPServers(runCtx, naCfg, secrets)
+		notes, applied := sess.ReconcileMCPServersWithRevision(runCtx, rev, naCfg, secrets)
+		if !applied {
+			return
+		}
 		statuses := sess.MCPStatus()
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
+			if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
 				return
 			}
+			a.acp.mcpAppliedRev = rev
 			a.acp.mcpStatuses = statuses
 			for _, n := range notes {
 				a.appendACPSystemBlockKind("mcp", n)

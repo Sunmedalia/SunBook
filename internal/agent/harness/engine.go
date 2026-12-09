@@ -126,6 +126,11 @@ type Session struct {
 	cfg                 config.NativeAgentConfig
 	mcpSecrets          map[string]config.BoundMCPSecret
 	workspaceMCPTrusted bool
+	mcpAllocRev         uint64
+	mcpAppliedConfigRev uint64
+	closed              bool
+	sessionCtx          context.Context
+	sessionCancel       context.CancelFunc
 	providerID          string
 	providerCfg         config.LLMProviderConfig
 	provider            llm.Provider
@@ -190,6 +195,7 @@ func NewSession(opts Options) (*Session, error) {
 	if opts.Host.ReadOnly() && mode == "code" {
 		mode = "ask"
 	}
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s := &Session{
 		agentName:           opts.AgentName,
 		workspaceKey:        wsKey,
@@ -202,6 +208,8 @@ func NewSession(opts Options) (*Session, error) {
 		cfg:                 config.CloneNativeAgentConfig(opts.Config),
 		mcpSecrets:          config.CloneAgentMCPSecrets(opts.MCPSecrets),
 		workspaceMCPTrusted: opts.WorkspaceMCPTrusted,
+		sessionCtx:          sessCtx,
+		sessionCancel:       sessCancel,
 		providerID:          opts.ProviderID,
 		providerCfg:         opts.ProviderCfg,
 		provider:            opts.Provider,
@@ -224,48 +232,156 @@ func NewSession(opts Options) (*Session, error) {
 	return s, nil
 }
 
+// AllocateMCPRevision allocates the next monotonic MCP config revision for this session.
+// Callers submitting async MCP startup or reconcile tasks should allocate a revision on
+// the submitting thread before spawning a goroutine so slower workspace discovery can
+// never overwrite a newer configuration snapshot.
+func (s *Session) AllocateMCPRevision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mcpAllocRev++
+	return s.mcpAllocRev
+}
+
+type combinedSessionContext struct {
+	context.Context
+	caller context.Context
+}
+
+func (c combinedSessionContext) Err() error {
+	if c.caller != nil {
+		if err := c.caller.Err(); err != nil {
+			return err
+		}
+	}
+	return c.Context.Err()
+}
+
+func (s *Session) deriveSessionContext(ctx context.Context) (context.Context, func()) {
+	s.mu.Lock()
+	base := s.sessionCtx
+	s.mu.Unlock()
+	if base == nil {
+		if ctx == nil {
+			return context.Background(), func() {}
+		}
+		return ctx, func() {}
+	}
+	runCtx, cancel := context.WithCancel(base)
+	if ctx == nil {
+		return runCtx, cancel
+	}
+	stopAfter := context.AfterFunc(ctx, cancel)
+	if ctx.Err() != nil {
+		cancel()
+	}
+	return combinedSessionContext{Context: runCtx, caller: ctx}, func() {
+		stopAfter()
+		cancel()
+	}
+}
+
 // ConnectMCPServers attaches configured global MCP servers and, only when the
 // workspace is explicitly trusted for project MCP execution, workspace-declared
 // .sunbook/mcp.json / .mcp.json servers.
 func (s *Session) ConnectMCPServers(ctx context.Context) []string {
+	rev := s.AllocateMCPRevision()
+	notes, _ := s.ConnectMCPServersWithRevision(ctx, rev)
+	return notes
+}
+
+// ConnectMCPServersWithRevision connects MCP servers using a caller-allocated monotonic
+// revision. Stale revisions and closed/cancelled sessions are rejected before updating
+// MCPManager state.
+func (s *Session) ConnectMCPServersWithRevision(ctx context.Context, rev uint64) ([]string, bool) {
 	if s.host.ReadOnly() {
-		return nil
+		return nil, false
 	}
 	s.mu.Lock()
+	if s.closed || (rev > 0 && rev < s.mcpAllocRev) {
+		s.mu.Unlock()
+		return nil, false
+	}
+	if rev == 0 {
+		s.mcpAllocRev++
+		rev = s.mcpAllocRev
+	}
 	globalMCP := config.CloneMCPServersMap(s.cfg.MCPServers)
 	secrets := config.CloneAgentMCPSecrets(s.mcpSecrets)
 	trustWS := s.workspaceMCPTrusted
 	s.mu.Unlock()
+
+	runCtx, stop := s.deriveSessionContext(ctx)
+	defer stop()
+	if runCtx.Err() != nil {
+		return nil, false
+	}
 	var wsMCP []config.DiscoveredMCPServer
 	if trustWS {
-		wsMCP = tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+		wsMCP = tools.DiscoverWorkspaceMCP(runCtx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	}
+	s.mu.Lock()
+	stale := s.closed || runCtx.Err() != nil || (rev > 0 && rev < s.mcpAllocRev)
+	s.mu.Unlock()
+	if stale || s.host.ReadOnly() {
+		return nil, false
 	}
 	merged := config.MergeMCPServers(globalMCP, wsMCP)
-	if len(merged) == 0 {
-		return nil
-	}
-	return s.mcpMgr.Reconcile(ctx, merged, secrets)
+	return s.mcpMgr.ReconcileWithRevision(runCtx, rev, merged, secrets)
 }
 
 // ReconcileMCPServers hot-reloads MCP server connections without restarting the session.
 func (s *Session) ReconcileMCPServers(ctx context.Context, cfg config.NativeAgentConfig, mcpSecrets map[string]config.BoundMCPSecret) []string {
+	rev := s.AllocateMCPRevision()
+	notes, _ := s.ReconcileMCPServersWithRevision(ctx, rev, cfg, mcpSecrets)
+	return notes
+}
+
+// ReconcileMCPServersWithRevision hot-reloads MCP server connections using a monotonic
+// revision so out-of-order background reloads or post-Close discoveries are discarded.
+func (s *Session) ReconcileMCPServersWithRevision(ctx context.Context, rev uint64, cfg config.NativeAgentConfig, mcpSecrets map[string]config.BoundMCPSecret) ([]string, bool) {
 	clonedMCP := config.CloneMCPServersMap(cfg.MCPServers)
 	clonedSecrets := config.CloneAgentMCPSecrets(mcpSecrets)
 	s.mu.Lock()
-	s.cfg.MCPServers = clonedMCP
-	s.mcpSecrets = clonedSecrets
+	if s.closed || (rev > 0 && rev < s.mcpAllocRev) {
+		s.mu.Unlock()
+		return nil, false
+	}
+	if rev == 0 {
+		s.mcpAllocRev++
+		rev = s.mcpAllocRev
+	}
+	if rev >= s.mcpAppliedConfigRev {
+		s.mcpAppliedConfigRev = rev
+		s.cfg.MCPServers = clonedMCP
+		s.mcpSecrets = clonedSecrets
+	}
 	trustWS := s.workspaceMCPTrusted
 	s.mu.Unlock()
+
+	runCtx, stop := s.deriveSessionContext(ctx)
+	defer stop()
+	if runCtx.Err() != nil {
+		return nil, false
+	}
 	if s.host.ReadOnly() {
-		s.mcpMgr.CloseAll()
-		return nil
+		return s.mcpMgr.ReconcileWithRevision(runCtx, rev, nil, nil)
 	}
 	var wsMCP []config.DiscoveredMCPServer
 	if trustWS {
-		wsMCP = tools.DiscoverWorkspaceMCP(ctx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+		wsMCP = tools.DiscoverWorkspaceMCP(runCtx, s.host.Backend(), s.host.WorkspaceRoot(), s.host.IsRemote())
+	}
+	s.mu.Lock()
+	stale := s.closed || runCtx.Err() != nil || (rev > 0 && rev < s.mcpAllocRev)
+	s.mu.Unlock()
+	if stale {
+		return nil, false
+	}
+	if s.host.ReadOnly() {
+		return s.mcpMgr.ReconcileWithRevision(runCtx, rev, nil, nil)
 	}
 	merged := config.MergeMCPServers(clonedMCP, wsMCP)
-	return s.mcpMgr.Reconcile(ctx, merged, clonedSecrets)
+	return s.mcpMgr.ReconcileWithRevision(runCtx, rev, merged, clonedSecrets)
 }
 
 // SetMCPHTTPTransport overrides the HTTP transport used by managed HTTP MCP servers (primarily for tests).
@@ -397,6 +513,13 @@ func (s *Session) ensureSkillsCatalog(ctx context.Context) *skills.Catalog {
 }
 
 func (s *Session) Close() {
+	s.mu.Lock()
+	s.closed = true
+	cancel := s.sessionCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.Cancel()
 	if s.mcpMgr != nil {
 		s.mcpMgr.CloseAll()
