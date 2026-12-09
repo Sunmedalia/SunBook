@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -524,7 +525,7 @@ func (a *App) canonicalReviewPath(p string) string {
 		return ""
 	}
 	if a.isRemote() {
-		return filepath.ToSlash(filepath.Clean(p))
+		return a.pathClean(p)
 	}
 	return canonicalFSPath(p)
 }
@@ -674,29 +675,68 @@ func (a *App) onACPToolDiff(rawPath, oldText string, oldExists bool, newText, ag
 		return
 	}
 	absPath := rawPath
-	if !filepath.IsAbs(absPath) && a.root != "" {
-		absPath = filepath.Join(a.root, rawPath)
+	if !a.pathIsAbs(absPath) && a.root != "" {
+		absPath = a.pathJoin(a.root, rawPath)
 	}
 	absPath = a.canonicalReviewPath(absPath)
 	st := a.ensureAgentReview()
 	rel := a.workspaceRelPath(absPath)
-	baseText, baseExists := oldText, oldExists
+	decodedOld, _, _ := editor.DecodeText([]byte(oldText))
+	decodedNew, _, _ := editor.DecodeText([]byte(newText))
+	baseText, baseExists := decodedOld, oldExists
 	if cached, cExists, ok := st.Baselines.Get(absPath); ok {
 		baseText, baseExists = cached, cExists
 	} else {
 		st.Baselines.Capture(absPath, baseText, baseExists)
 	}
-	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, newText, true, review.SourceACP, agentName)
+	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, decodedNew, true, review.SourceACP, agentName)
 	if rf != nil {
 		key := canonicalReviewKey(absPath)
 		if st.SnapshotHashes == nil {
 			st.SnapshotHashes = make(map[string]acceptedTurnState)
 		}
-		st.SnapshotHashes[key] = acceptedTurnState{exists: true, isText: true, hash: sha256.Sum256([]byte(newText))}
+		newTextHash := sha256.Sum256([]byte(decodedNew))
+		prev, hasPrev := st.SnapshotHashes[key]
+		if hasPrev && prev.exists && prev.isText && prev.hash == newTextHash && prev.hasRawHash {
+			// Same logical snapshot already has a verified raw disk hash (e.g., from
+			// preceding fs/write_text_file); preserve it so Reject detects BOM/CRLF changes.
+			st.SnapshotHashes[key] = prev
+		} else {
+			snap := acceptedTurnState{exists: true, isText: true, hash: newTextHash}
+			if !a.isRemote() {
+				if _, data, exists, dstate, err := a.workspace().FileStore().OpenData(absPath); err == nil && exists && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
+					if diskDecoded, _, _ := editor.DecodeText(data); diskDecoded == decodedNew && dstate.Hash != ([32]byte{}) {
+						snap.rawHash = dstate.Hash
+						snap.hasRawHash = true
+					}
+				}
+			} else {
+				ws := a.workspace()
+				wsGen := a.workspaceGen
+				go func() {
+					_, data, exists, dstate, err := ws.FileStore().OpenData(absPath)
+					if err != nil || !exists || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) || dstate.Hash == ([32]byte{}) {
+						return
+					}
+					if diskDecoded, _, _ := editor.DecodeText(data); diskDecoded != decodedNew {
+						return
+					}
+					a.post(func() {
+						if a.workspaceGen != wsGen || a.agentReview == nil {
+							return
+						}
+						if cur, ok := a.agentReview.SnapshotHashes[key]; ok && cur.exists && cur.isText && cur.hash == newTextHash && !cur.hasRawHash {
+							cur.rawHash = dstate.Hash
+							cur.hasRawHash = true
+							a.agentReview.SnapshotHashes[key] = cur
+						}
+					})
+				}()
+			}
+			st.SnapshotHashes[key] = snap
+		}
 		delete(st.AcceptedTurnHashes, key)
-	}
-	if rf != nil {
-		delete(st.Highlights, canonicalReviewKey(absPath))
+		delete(st.Highlights, key)
 	}
 	a.addReviewWatchHint(absPath)
 	if st.Active {
@@ -781,27 +821,38 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 		agentName = "External"
 		src = review.SourceTerminalAgent
 	}
-	if a.isRemote() {
-		// Remote-SSH watch events refer to remote host paths; scan via remote Git/FileStore.
-		a.syncGitAgentChangesAsync(src, agentName, false)
-		return
-	}
 
 	ws := a.workspace()
+	isRemote := a.isRemote()
+	remotePOSIX := a.usesRemotePOSIXPaths()
 	gitRoot := a.resolvedGitRoot()
 	root := a.root
-	if !a.isRemote() {
+	if !isRemote {
 		if root != "" {
 			root = canonicalFSPath(root)
 		}
 		if gitRoot != "" {
 			gitRoot = canonicalFSPath(gitRoot)
 		}
+	} else {
+		if root != "" {
+			root = a.pathClean(root)
+		}
+		if gitRoot != "" {
+			gitRoot = a.pathClean(gitRoot)
+		}
 	}
 	wsGen := a.workspaceGen
 	var candidates []workspace.WatchEvent
 	for _, ev := range events {
-		if ev.Path == "" || hasIgnoredWatchSegment(a.root, ev.Path) {
+		if ev.Path == "" {
+			continue
+		}
+		if remotePOSIX {
+			if hasIgnoredWatchSegmentRemote(root, ev.Path) {
+				continue
+			}
+		} else if hasIgnoredWatchSegment(a.root, ev.Path) {
 			continue
 		}
 		candidates = append(candidates, ev)
@@ -814,18 +865,20 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 	}
 
 	type inspectedChange struct {
-		absPath         string
-		relPath         string
-		currText        string
-		currExists      bool
-		currHash        [32]byte
-		hasCurrHash     bool
-		binary          bool
-		tooLarge        bool
-		gitBase         string
-		gitTracked      bool
-		baseUnavailable bool
-		skip            bool
+		absPath             string
+		relPath             string
+		currText            string
+		currExists          bool
+		currHash            [32]byte
+		hasCurrHash         bool
+		binary              bool
+		tooLarge            bool
+		gitBase             string
+		gitTracked          bool
+		gitConfirmedTracked bool
+		baseUnavailable     bool
+		baseUnavailableMsg  string
+		skip                bool
 	}
 	knownTrackedGit := make(map[string]bool, len(a.git.Files))
 	for _, gf := range a.git.Files {
@@ -833,9 +886,22 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 			knownTrackedGit[gf.Path] = true
 		}
 	}
-	isRemote := a.isRemote()
+
+	relForPath := func(base, target string) (string, error) {
+		if remotePOSIX {
+			return posixRel(base, target)
+		}
+		rel, err := filepath.Rel(base, target)
+		if err != nil {
+			return "", err
+		}
+		return filepath.ToSlash(rel), nil
+	}
 
 	go func() {
+		batchCtx, batchCancel := context.WithTimeout(a.ctx, 8*time.Second)
+		defer batchCancel()
+
 		var (
 			liveStatusQueried bool
 			liveStatusErr     error
@@ -847,7 +913,7 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 				return liveStatusFiles, liveStatusErr
 			}
 			liveStatusQueried = true
-			ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
+			ctx, cancel := context.WithTimeout(batchCtx, 3*time.Second)
 			defer cancel()
 			status, err := ws.GitReadStatus(ctx, dir)
 			if err != nil {
@@ -868,88 +934,157 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 				resolvedGitRoot = liveStatusRoot
 				if !isRemote {
 					resolvedGitRoot = canonicalFSPath(resolvedGitRoot)
+				} else if remotePOSIX {
+					resolvedGitRoot = stdpath.Clean(resolvedGitRoot)
+				} else {
+					resolvedGitRoot = filepath.Clean(resolvedGitRoot)
 				}
 			}
 		}
 
 		var changes []inspectedChange
 		for _, ev := range candidates {
-			info, err := os.Stat(ev.Path)
-			if err == nil && info.IsDir() {
-				continue
-			}
-			absPath := filepath.Clean(ev.Path)
+			var absPath string
 			if !isRemote {
-				absPath = canonicalFSPath(absPath)
+				absPath = canonicalFSPath(filepath.Clean(ev.Path))
+			} else if remotePOSIX {
+				absPath = stdpath.Clean(ev.Path)
+			} else {
+				absPath = filepath.Clean(ev.Path)
 			}
 			ic := inspectedChange{
 				absPath: absPath,
 			}
-			if rel, err := filepath.Rel(root, ic.absPath); err == nil && !strings.HasPrefix(rel, "..") {
-				ic.relPath = filepath.ToSlash(rel)
+			if root != "" {
+				if rel, err := relForPath(root, ic.absPath); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+					ic.relPath = rel
+				} else {
+					ic.relPath = ic.absPath
+				}
 			} else {
 				ic.relPath = ic.absPath
 			}
-			if err != nil {
-				if os.IsNotExist(err) {
-					ic.currExists = false
-					ic.currHash = sha256.Sum256(nil)
-					ic.hasCurrHash = true
-				} else {
+
+			if isRemote {
+				fi, serr := ws.Stat(batchCtx, ic.absPath)
+				if serr == nil && fi.IsDir {
 					continue
 				}
-			} else if info.Mode().IsRegular() {
-				if info.Size() > review.MaxDiffBytes {
-					ic.currExists = true
-					// Distinguish large UTF-8 text from true binary using an 8 KiB prefix sniff.
-					if isFileBinaryPrefix(ic.absPath) {
-						ic.binary = true
-					} else if info.Size() <= 16<<20 {
-						if data, rerr := os.ReadFile(ic.absPath); rerr == nil {
-							sum := sha256.Sum256(data)
+				if serr != nil {
+					if os.IsNotExist(serr) || errors.Is(serr, os.ErrNotExist) {
+						ic.currExists = false
+						ic.currHash = sha256.Sum256(nil)
+						ic.hasCurrHash = true
+					} else {
+						continue
+					}
+				} else if fi.IsRegular {
+					if fi.Size > 16<<20 {
+						ic.currExists = true
+						ic.tooLarge = true
+					} else {
+						_, data, exists, dstate, oerr := ws.FileStore().OpenData(ic.absPath)
+						if oerr != nil {
+							continue
+						}
+						if !exists {
+							ic.currExists = false
+							ic.currHash = sha256.Sum256(nil)
+							ic.hasCurrHash = true
+						} else {
+							sum := dstate.Hash
+							if sum == ([32]byte{}) {
+								sum = sha256.Sum256(data)
+							}
 							if st.SelfWrites.IsSelfWrite(ic.absPath, sum) {
 								continue
 							}
+							ic.currExists = true
 							ic.currHash = sum
 							ic.hasCurrHash = true
-							ic.currText, _, _ = editor.DecodeText(data)
+							if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+								ic.binary = true
+							} else {
+								ic.currText, _, _ = editor.DecodeText(data)
+								if len(data) > review.MaxDiffBytes {
+									ic.tooLarge = true
+								}
+							}
+						}
+					}
+				} else {
+					continue
+				}
+			} else {
+				info, err := os.Stat(ev.Path)
+				if err == nil && info.IsDir() {
+					continue
+				}
+				if err != nil {
+					if os.IsNotExist(err) {
+						ic.currExists = false
+						ic.currHash = sha256.Sum256(nil)
+						ic.hasCurrHash = true
+					} else {
+						continue
+					}
+				} else if info.Mode().IsRegular() {
+					if info.Size() > review.MaxDiffBytes {
+						ic.currExists = true
+						// Distinguish large UTF-8 text from true binary using an 8 KiB prefix sniff.
+						if isFileBinaryPrefix(ic.absPath) {
+							ic.binary = true
+						} else if info.Size() <= 16<<20 {
+							if data, rerr := os.ReadFile(ic.absPath); rerr == nil {
+								sum := sha256.Sum256(data)
+								if st.SelfWrites.IsSelfWrite(ic.absPath, sum) {
+									continue
+								}
+								ic.currHash = sum
+								ic.hasCurrHash = true
+								ic.currText, _, _ = editor.DecodeText(data)
+								ic.tooLarge = true
+							}
+						} else {
 							ic.tooLarge = true
 						}
 					} else {
-						ic.tooLarge = true
+						data, rerr := os.ReadFile(ic.absPath)
+						if rerr != nil {
+							continue
+						}
+						sum := sha256.Sum256(data)
+						if st.SelfWrites.IsSelfWrite(ic.absPath, sum) {
+							continue
+						}
+						ic.currExists = true
+						ic.currHash = sum
+						ic.hasCurrHash = true
+						if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+							ic.binary = true
+						} else {
+							ic.currText, _, _ = editor.DecodeText(data)
+						}
 					}
 				} else {
-					data, rerr := os.ReadFile(ic.absPath)
-					if rerr != nil {
-						continue
-					}
-					sum := sha256.Sum256(data)
-					if st.SelfWrites.IsSelfWrite(ic.absPath, sum) {
-						continue
-					}
-					ic.currExists = true
-					ic.currHash = sum
-					ic.hasCurrHash = true
-					if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-						ic.binary = true
-					} else {
-						ic.currText, _, _ = editor.DecodeText(data)
-					}
+					continue
 				}
-			} else {
-				continue
 			}
 
+			gitChecked := false
 			if resolvedGitRoot != "" {
-				if relGit, err := filepath.Rel(resolvedGitRoot, ic.absPath); err == nil && !strings.HasPrefix(relGit, "..") {
-					slashRel := filepath.ToSlash(relGit)
-					if base, ok, gerr := ws.GitReadBaseContent(a.ctx, resolvedGitRoot, slashRel); gerr == nil && ok {
+				if slashRel, err := relForPath(resolvedGitRoot, ic.absPath); err == nil && slashRel != "" && !strings.HasPrefix(slashRel, "..") {
+					gitChecked = true
+					if base, ok, gerr := ws.GitReadBaseContent(batchCtx, resolvedGitRoot, slashRel); gerr == nil && ok {
 						ic.gitBase = decodeGitText(base)
 						ic.gitTracked = true
+						ic.gitConfirmedTracked = true
 					} else if knownTrackedGit[slashRel] {
 						// File is tracked in Git but its base exceeded MaxGutterBytes (1 MiB) or failed to read.
 						ic.gitTracked = true
+						ic.gitConfirmedTracked = true
 						ic.baseUnavailable = true
+						ic.baseUnavailableMsg = "Git baseline exceeds 1 MiB limit or could not be read; use Git to revert"
 					} else {
 						// Never assume a file is untracked from a stale a.git.Files snapshot
 						// (clean repos have empty a.git.Files on first edit). Query live
@@ -957,20 +1092,34 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 						files, serr := queryLiveGitStatus(resolvedGitRoot)
 						if serr != nil {
 							ic.gitTracked = true
+							ic.gitConfirmedTracked = true
 							ic.baseUnavailable = true
+							ic.baseUnavailableMsg = "Git baseline could not be verified; use Git to revert"
 						} else if f, found := files[slashRel]; found {
 							if !f.Untracked() {
 								ic.gitTracked = true
+								ic.gitConfirmedTracked = true
 								ic.baseUnavailable = true
+								ic.baseUnavailableMsg = "Git baseline exceeds 1 MiB limit or could not be read; use Git to revert"
 							}
 						} else if ic.currExists {
 							// Existing file not reported as untracked (e.g., clean tracked >1 MiB
 							// or ignored): fail closed so Reject File can never delete it.
 							ic.gitTracked = true
+							ic.gitConfirmedTracked = true
 							ic.baseUnavailable = true
+							ic.baseUnavailableMsg = "Git baseline exceeds 1 MiB limit or file is ignored; use Git to revert"
 						}
 					}
 				}
+			}
+			if !gitChecked {
+				// Outside a Git repository (local or Remote-SSH), a watch event alone
+				// does NOT prove whether the file existed before the edit. Fail closed
+				// as BaseUnavailable unless a pre-captured baseline exists in st.Baselines.
+				ic.gitTracked = true
+				ic.baseUnavailable = true
+				ic.baseUnavailableMsg = "No Git baseline or pre-edit snapshot available; destructive Reject disabled"
 			}
 			if ic.gitTracked && !ic.baseUnavailable && ic.currExists && !ic.binary && !ic.tooLarge && ic.currText == ic.gitBase {
 				ic.skip = true
@@ -1013,17 +1162,22 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 				}
 				baseText, baseExists := ic.gitBase, ic.gitTracked
 				baseUnavailable := ic.baseUnavailable
+				baseUnavailableMsg := ic.baseUnavailableMsg
 				if cached, cExists, ok := st.Baselines.Get(canon); ok {
-					// Never let a stale false-untracked ("", false) override a positively tracked Git file.
-					if baseUnavailable && baseExists && !cExists && cached == "" {
+					// Never let a stale false-untracked ("", false) override a positively Git-tracked file.
+					if ic.gitConfirmedTracked && baseUnavailable && baseExists && !cExists && cached == "" {
 						st.Baselines.Delete(canon)
 					} else {
 						baseText, baseExists = cached, cExists
 						baseUnavailable = false
+						baseUnavailableMsg = ""
 					}
 				} else if existing != nil {
 					baseText, baseExists = existing.BaseText, existing.BaseExists
 					baseUnavailable = existing.BaseUnavailable
+					if existing.BaseUnavailableMsg != "" {
+						baseUnavailableMsg = existing.BaseUnavailableMsg
+					}
 				} else if !baseUnavailable {
 					st.Baselines.Capture(canon, baseText, baseExists)
 				}
@@ -1038,7 +1192,10 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 					}
 					if baseUnavailable {
 						rf.BaseUnavailable = true
-						rf.BaseUnavailableMsg = "Git baseline exceeds 1 MiB limit or could not be read; use Git to revert"
+						if baseUnavailableMsg == "" {
+							baseUnavailableMsg = "Baseline unavailable; destructive Reject disabled"
+						}
+						rf.BaseUnavailableMsg = baseUnavailableMsg
 						rf.Recompute(ic.currText, ic.currExists)
 					} else if rf.BaseUnavailable {
 						resolveUnavailableReviewBaseline(rf, baseText, baseExists, true, ic.currText, ic.currExists)

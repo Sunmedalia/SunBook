@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
+	gitservice "sunbook/internal/git"
 	"sunbook/internal/review"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -2117,5 +2119,247 @@ func TestReviewFix25_RejectUnopenedNewFileDetectsBOMOrCRLFRewriteBeforeDelete(t 
 	rejectAction()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("expected file deleted after re-confirming updated BOM+CRLF snapshot, err=%v", err)
+	}
+}
+
+func TestReviewFix26_NonGitExistingFileNotDeletedByReject(t *testing.T) {
+	// Non-Git directory containing a pre-existing file notes.txt.
+	root := t.TempDir()
+	notesPath := filepath.Join(root, "notes.txt")
+	orig := "original line\n"
+	mod := "original line\nagent appended line\n"
+	if err := os.WriteFile(notesPath, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.ensureAgentReview().ActiveTerminalAgent = "Codex"
+
+	// External agent modifies unopened pre-existing notes.txt without a pre-captured baseline.
+	if err := os.WriteFile(notesPath, []byte(mod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: notesPath, Op: workspace.WatchWrite}})
+
+	notesCanon := app.canonicalReviewPath(notesPath)
+	deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(notesCanon) == nil && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf := app.agentReview.Session.FileByPath(notesCanon)
+	if rf == nil {
+		t.Fatal("expected notes.txt ingested into review session")
+	}
+	if !rf.BaseExists || !rf.BaseUnavailable {
+		t.Fatalf("expected non-Git file with unknown baseline to set BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rf.BaseExists, rf.BaseUnavailable)
+	}
+	if _, _, cached := app.agentReview.Baselines.Get(notesCanon); cached {
+		t.Fatal("must not cache false-untracked baseline for non-Git file with unknown baseline")
+	}
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse when baseline is unknown in non-Git workspace")
+	}
+	got, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatalf("pre-existing non-Git file notes.txt was deleted on Reject File: %v", err)
+	}
+	if string(got) != mod {
+		t.Fatalf("notes.txt content changed unexpectedly: %q", string(got))
+	}
+
+	// Contrast: a file genuinely created via ACP WriteTextFile in the same non-Git dir
+	// still preserves its known ("", false) baseline even if a watcher event follows.
+	acpNewPath := filepath.Join(root, "acp_created.txt")
+	if err := os.WriteFile(acpNewPath, []byte("brand new\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(acpNewPath, "", false, "brand new\n", "Claude")
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: acpNewPath, Op: workspace.WatchWrite}})
+	// Drain watcher callback.
+	drainDeadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(drainDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	rfNew := app.agentReview.Session.FileByPath(app.canonicalReviewPath(acpNewPath))
+	if rfNew == nil || rfNew.BaseExists || rfNew.BaseUnavailable {
+		t.Fatalf("expected ACP-created file to retain BaseExists=false BaseUnavailable=false, got %+v", rfNew)
+	}
+}
+
+func TestReviewFix27_ACPToolDiffAfterWriteTextFilePreservesRawDiskHash(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "new_tool.go")
+	lfText := "package demo\nfunc hi() {}\n"
+	bomCRLF := append([]byte{0xef, 0xbb, 0xbf}, []byte("package demo\r\nfunc hi() {}\r\n")...)
+	if err := os.WriteFile(path, []byte(lfText), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	// First fs/write_text_file records the raw LF disk hash, then tool_call diff arrives with same text.
+	app.onACPFileWritten(path, "", false, lfText, "Claude")
+	app.onACPToolDiff(path, "", false, lfText, "Claude")
+
+	app.openAgentReview()
+	app.reviewRejectCurrentFile()
+	if app.modal == nil {
+		t.Fatal("expected Reject File confirmation modal")
+	}
+	var rejectAction func()
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	if rejectAction == nil {
+		t.Fatal("expected Reject file modal action")
+	}
+
+	// Rewrite disk file to UTF-8 BOM + CRLF before confirming Reject File.
+	if err := os.WriteFile(path, bomCRLF, 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectAction()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("new_tool.go was deleted after tool_call diff dropped raw disk hash: %v", err)
+	}
+	if !bytes.Equal(raw, bomCRLF) {
+		t.Fatalf("expected BOM+CRLF file preserved, got %x", raw)
+	}
+
+	// Also verify a direct-disk tool_call diff with updated text captures the matching disk raw hash.
+	v2LF := "package demo\nfunc hi() { println(1) }\n"
+	v2BOMCRLF := append([]byte{0xef, 0xbb, 0xbf}, []byte("package demo\r\nfunc hi() { println(1) }\r\n")...)
+	if err := os.WriteFile(path, []byte(v2LF), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPToolDiff(path, "", false, v2LF, "Claude")
+	app.reviewRejectCurrentFile()
+	rejectAction = nil
+	for _, it := range app.modal.Items {
+		if it.Label == "Reject file" {
+			rejectAction = it.Action
+			break
+		}
+	}
+	if err := os.WriteFile(path, v2BOMCRLF, 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.modal = nil
+	rejectAction()
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, v2BOMCRLF) {
+		t.Fatalf("expected v2 BOM+CRLF file preserved after direct tool_call diff, err=%v raw=%x", err, raw)
+	}
+}
+
+type mappedRemoteFileStore struct {
+	local   editor.FileStore
+	pathMap map[string]string
+}
+
+func (s *mappedRemoteFileStore) mapPath(p string) string {
+	if mapped, ok := s.pathMap[p]; ok {
+		return mapped
+	}
+	return p
+}
+
+func (s *mappedRemoteFileStore) OpenData(path string) (string, []byte, bool, editor.DiskState, error) {
+	_, data, exists, st, err := s.local.OpenData(s.mapPath(path))
+	return path, data, exists, st, err
+}
+
+func (s *mappedRemoteFileStore) InspectDisk(path string, previous editor.DiskState, full bool) (editor.DiskState, error) {
+	return s.local.InspectDisk(s.mapPath(path), previous, full)
+}
+
+func (s *mappedRemoteFileStore) SaveData(path string, content []byte, expectedHash [32]byte, existed bool, force bool) (editor.DiskState, error) {
+	return s.local.SaveData(s.mapPath(path), content, expectedHash, existed, force)
+}
+
+type fakeRemoteNonGitBackend struct {
+	workspace.Backend
+	store   *mappedRemoteFileStore
+	pathMap map[string]string
+}
+
+func (b *fakeRemoteNonGitBackend) Target() workspace.Target {
+	return workspace.Target{IsRemote: true, Host: "devbox", OS: "linux"}
+}
+
+func (b *fakeRemoteNonGitBackend) FileStore() editor.FileStore { return b.store }
+
+func (b *fakeRemoteNonGitBackend) Stat(ctx context.Context, path string) (workspace.FileInfo, error) {
+	if mapped, ok := b.pathMap[path]; ok {
+		return b.Backend.Stat(ctx, mapped)
+	}
+	return workspace.FileInfo{}, os.ErrNotExist
+}
+
+func (b *fakeRemoteNonGitBackend) GitReadStatus(context.Context, string) (gitservice.Status, error) {
+	return gitservice.Status{}, errors.New("not a git repository")
+}
+
+func TestReviewFix28_RemoteNonGitWatcherIngestsUnopenedFileWithBaseUnavailable(t *testing.T) {
+	backingDir := t.TempDir()
+	backingFile := filepath.Join(backingDir, "agent_new.go")
+	body := "package demo\nfunc remoteCreated() {}\n"
+	if err := os.WriteFile(backingFile, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteRoot := "/remote-virtual-non-git/proj"
+	remoteFile := remoteRoot + "/agent_new.go"
+
+	app, _ := testAppAt(t, backingDir, "")
+	pathMap := map[string]string{remoteFile: backingFile}
+	app.ws = &fakeRemoteNonGitBackend{
+		Backend: app.ws,
+		store:   &mappedRemoteFileStore{local: app.ws.FileStore(), pathMap: pathMap},
+		pathMap: pathMap,
+	}
+	app.root = remoteRoot
+	app.git = gitservice.Status{}
+	app.ensureAgentReview().ActiveTerminalAgent = "Claude"
+
+	// Remote watcher delivers an event for an unopened file in a non-Git remote workspace.
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: remoteFile, Op: workspace.WatchCreate}})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(remoteFile) == nil && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	rf := app.agentReview.Session.FileByPath(remoteFile)
+	if rf == nil {
+		t.Fatal("expected unopened file in Remote-SSH non-Git workspace to appear in Agent Review")
+	}
+	if rf.CurrText != body || rf.RelPath != "agent_new.go" {
+		t.Fatalf("unexpected remote review entry: rel=%q curr=%q", rf.RelPath, rf.CurrText)
+	}
+	if !rf.BaseExists || !rf.BaseUnavailable {
+		t.Fatalf("expected unknown baseline in remote non-Git workspace to set BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rf.BaseExists, rf.BaseUnavailable)
+	}
+	if err := app.doRejectReviewFile(rf); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse destructive reject when remote baseline is unknown")
+	}
+	if _, err := os.Stat(backingFile); err != nil {
+		t.Fatalf("remote backing file must not be deleted: %v", err)
 	}
 }
