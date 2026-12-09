@@ -108,8 +108,11 @@ func (a *App) drawACPPanel() {
 		a.drawButton(bx, hr.Y+1, lbl, cmd, hint, active)
 		bx += bw + 1
 	}
-	addBtn("Agent", "acp.chooseAgent", "Select or switch ACP agent", false)
-	addBtn("New", "acp.newSession", "Start a fresh ACP session", false)
+	addBtn("Agent", "acp.chooseAgent", "Select or switch coding agent (Native / ACP)", false)
+	if isNativeAgentID(st.agentID) {
+		addBtn("Cfg", "agent.configureNative", "Configure SunBook Native Agent (Provider / Model / API Key)", false)
+	}
+	addBtn("New", "acp.newSession", "Start a fresh agent session", false)
 	if st.turnActive {
 		addBtn("Stop", "acp.cancel", "Cancel current agent turn (Esc)", true)
 	}
@@ -139,9 +142,9 @@ func (a *App) drawACPPanel() {
 	if len(st.blocks) == 0 {
 		muted := a.base.Foreground(a.colors.muted)
 		allRows = append(allRows,
-			renderedRow{line: markdownLine{{Text: "Native ACP Agent Panel", Style: &muted}}, blockIdx: -1},
-			renderedRow{line: markdownLine{{Text: "Type a prompt below, @ to attach files/diagnostics,", Style: &muted}}, blockIdx: -1},
-			renderedRow{line: markdownLine{{Text: "or click Agent to pick Claude/Gemini/Codex/OpenCode.", Style: &muted}}, blockIdx: -1},
+			renderedRow{line: markdownLine{{Text: "SunBook Agent Panel (Native Harness + ACP)", Style: &muted}}, blockIdx: -1},
+			renderedRow{line: markdownLine{{Text: "Type a prompt below, @ to attach files/diagnostics, / for commands,", Style: &muted}}, blockIdx: -1},
+			renderedRow{line: markdownLine{{Text: "or click Agent to pick SunBook Native / Claude / Gemini / Codex.", Style: &muted}}, blockIdx: -1},
 		)
 	} else {
 		for bi, blk := range st.blocks {
@@ -261,9 +264,12 @@ func (a *App) drawACPPanel() {
 	}
 
 	// Composer footer row.
-	footer := "Enter Send · Ctrl+J Newline · @ Context · Tab Transcript · Esc Editor"
+	footer := "Enter Send · Ctrl+J Newline · @ Context · / Cmds · Tab Scroll · Esc Editor"
 	if st.turnActive {
 		footer = "Agent working… · Esc Cancel turn · Tab Scroll transcript"
+	}
+	if strip := formatNativeTelemetryStrip(st); strip != "" {
+		footer = strip + " · " + footer
 	}
 	a.put(cr.X+1, cr.Y+cr.H-1, cr.W-2, fitLabel(footer, cr.W-2), a.chrome.Foreground(a.colors.muted))
 

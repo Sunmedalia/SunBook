@@ -109,7 +109,9 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
 	acpChanged := prev.DefaultAgent != next.DefaultAgent ||
 		!reflect.DeepEqual(prev.Agents, next.Agents) ||
-		!reflect.DeepEqual(prev.AgentReview, next.AgentReview)
+		!reflect.DeepEqual(prev.AgentReview, next.AgentReview) ||
+		!reflect.DeepEqual(prev.NativeAgent, next.NativeAgent) ||
+		!maps.Equal(prev.AgentSecrets, next.AgentSecrets)
 	remoteWatcherChanged := prev.EffectiveSSHRemoteWatcher() != next.EffectiveSSHRemoteWatcher()
 	autoForwardChanged := prev.EffectiveSSHAutoForwardPorts() != next.EffectiveSSHAutoForwardPorts()
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
@@ -162,10 +164,14 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		if len(agents) == 0 {
 			agents = config.DefaultAgents()
 		}
-		if ag, ok := agents[a.acp.agentID]; ok && !ag.Disabled && ag.Command != "" {
+		if isNativeAgentID(a.acp.agentID) {
+			if a.acp.nativeSession != nil {
+				a.acp.nativeSession.SetReasoningEffort(a.cfg.NativeAgent.ReasoningEffort)
+			}
+		} else if ag, ok := agents[a.acp.agentID]; ok && !ag.Disabled && ag.Command != "" {
 			a.acp.agentCfg = ag
 			a.acp.agentName = ag.EffectiveName(a.acp.agentID)
-		} else if a.acp.client == nil {
+		} else if a.acp.client == nil && a.acp.nativeSession == nil {
 			a.acp.agentID, a.acp.agentName, a.acp.agentCfg = a.resolveInitialAgent()
 		}
 		if a.agentReview != nil && a.agentReview.ViewMode == "" {

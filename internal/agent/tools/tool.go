@@ -1,0 +1,265 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"sunbook/internal/acp"
+	"sunbook/internal/agent"
+	"sunbook/internal/agent/llm"
+)
+
+const (
+	defaultOutputMaxBytes = 16 * 1024
+	headKeepBytes         = 4 * 1024
+	tailKeepBytes         = 11 * 1024
+)
+
+// FileDiff records a single file change produced by a tool call for UI & Review.
+type FileDiff struct {
+	Path      string
+	OldText   string
+	OldExists bool
+	NewText   string
+	Added     int
+	Removed   int
+}
+
+// ToolOutput is the structured result returned by Tool.Execute.
+type ToolOutput struct {
+	Text      string
+	IsError   bool
+	Title     string
+	Locations []acp.ToolCallLocation
+	Diffs     []FileDiff
+	TermTail  string
+	SpillPath string
+	Metadata  map[string]any
+}
+
+// SubagentRequest is passed by spawn_subagent to the harness orchestrator.
+type SubagentRequest struct {
+	Role     string
+	Prompt   string
+	MaxSteps int
+}
+
+// ExecContext provides host services and harness callbacks to a tool execution.
+type ExecContext struct {
+	Host                     agent.HostEnv
+	Mode                     string // "code" | "plan" | "ask" | "review"
+	AgentName                string
+	ScratchDir               string
+	SensitiveFilePolicy      string
+	RequireCommandPermission bool
+	SandboxCommands          bool
+	AutoLSPVerify            bool
+	AllowSubagent            bool
+
+	OnStreamTail      func(tail string)
+	OnPlanUpdate      func(entries []acp.PlanEntry)
+	RecordBeforeWrite func(ctx context.Context, absPath string) error
+	BuildRepoMap      func(ctx context.Context, focusPaths []string, maxTokens int) (string, error)
+	SpawnSubagent     func(ctx context.Context, req SubagentRequest) (string, error)
+}
+
+// Tool defines one callable ACI primitive in the Native Agent harness.
+type Tool interface {
+	Name() string
+	Description() string
+	Kind() string // "read" | "edit" | "execute" | "search" | "think" | "other"
+	ReadOnly() bool
+	Schema() json.RawMessage
+	Execute(ctx context.Context, ec *ExecContext, rawInput json.RawMessage) ToolOutput
+}
+
+// Registry holds built-in and dynamically attached (e.g. MCP) tools.
+type Registry struct {
+	order []string
+	byID  map[string]Tool
+}
+
+func NewRegistry(tools ...Tool) *Registry {
+	r := &Registry{byID: make(map[string]Tool, len(tools))}
+	for _, t := range tools {
+		r.Register(t)
+	}
+	return r
+}
+
+func (r *Registry) Register(t Tool) {
+	if t == nil || t.Name() == "" {
+		return
+	}
+	if _, exists := r.byID[t.Name()]; !exists {
+		r.order = append(r.order, t.Name())
+	}
+	r.byID[t.Name()] = t
+}
+
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.byID[name]
+	return t, ok
+}
+
+// SpecsForMode returns tool schemas allowed in mode ("code", "plan", "ask", "review").
+// Non-code modes strictly filter out mutating tools at the harness level.
+func (r *Registry) SpecsForMode(mode string, allowSubagent bool) []llm.ToolSpec {
+	out := make([]llm.ToolSpec, 0, len(r.order))
+	for _, name := range r.order {
+		t := r.byID[name]
+		if !AllowedInMode(t, mode, allowSubagent) {
+			continue
+		}
+		out = append(out, llm.ToolSpec{
+			Name:        t.Name(),
+			Description: t.Description(),
+			InputSchema: t.Schema(),
+		})
+	}
+	return out
+}
+
+// AllowedInMode enforces mode-level capability boundaries deterministically.
+func AllowedInMode(t Tool, mode string, allowSubagent bool) bool {
+	if t == nil {
+		return false
+	}
+	if t.Name() == "spawn_subagent" && !allowSubagent {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return t.ReadOnly() || t.Name() == "update_plan"
+	case "ask", "review":
+		return t.ReadOnly()
+	default: // "code"
+		return true
+	}
+}
+
+// DefaultRegistry builds the standard SunBook IDE-native ACI toolset.
+func DefaultRegistry() *Registry {
+	return NewRegistry(
+		ReadFileTool{},
+		EditFileTool{},
+		WriteFileTool{},
+		ListFilesTool{},
+		SearchFilesTool{},
+		CodeIntelTool{},
+		GitInspectTool{},
+		RunCommandTool{},
+		UpdatePlanTool{},
+		SpawnSubagentTool{},
+	)
+}
+
+var spillSeq atomic.Uint64
+
+// ShapeOutput enforces SWE-agent ACI bounded-output discipline: if text exceeds
+// maxBytes, it keeps head + tail and spills the complete output into scratchDir
+// with an actionable file pointer so the model never suffers context blow-up.
+func ShapeOutput(text, scratchDir, tag string, maxBytes int) (shaped string, spillPath string) {
+	if maxBytes <= 0 {
+		maxBytes = defaultOutputMaxBytes
+	}
+	if len(text) <= maxBytes {
+		return text, ""
+	}
+	head := headKeepBytes
+	tail := tailKeepBytes
+	if head+tail >= maxBytes {
+		head = maxBytes / 3
+		tail = maxBytes - head - 256
+		if tail < 256 {
+			tail = maxBytes / 2
+			head = maxBytes - tail
+		}
+	}
+	headStr := validUTF8Prefix(text, head)
+	tailStr := validUTF8Suffix(text, tail)
+	omitted := len(text) - len(headStr) - len(tailStr)
+	totalLines := strings.Count(text, "\n") + 1
+
+	note := fmt.Sprintf("\n\n... [output truncated: %d bytes omitted across %d total lines", omitted, totalLines)
+	if scratchDir != "" {
+		if err := os.MkdirAll(scratchDir, 0700); err == nil {
+			safeTag := sanitizeTag(tag)
+			fname := fmt.Sprintf("%s-%d.txt", safeTag, spillSeq.Add(1))
+			full := filepath.Join(scratchDir, fname)
+			if err := os.WriteFile(full, []byte(text), 0600); err == nil {
+				spillPath = full
+				note += fmt.Sprintf("; full output saved to %s", full)
+			}
+		}
+	}
+	note += "] ...\n\n"
+	return headStr + note + tailStr, spillPath
+}
+
+func validUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && (s[i]&0xC0) == 0x80 {
+		i--
+	}
+	return s[:i]
+}
+
+func validUTF8Suffix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := len(s) - maxBytes
+	for i < len(s) && (s[i]&0xC0) == 0x80 {
+		i++
+	}
+	return s[i:]
+}
+
+func sanitizeTag(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 24 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "tool"
+	}
+	return b.String()
+}
+
+func relDisplay(root, abs string, isRemote bool) string {
+	if isRemote {
+		trimmed := strings.TrimPrefix(abs, strings.TrimSuffix(root, "/")+"/")
+		if trimmed != abs {
+			return strings.TrimPrefix(trimmed, "/")
+		}
+		return abs
+	}
+	if rel, err := filepath.Rel(root, abs); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return abs
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

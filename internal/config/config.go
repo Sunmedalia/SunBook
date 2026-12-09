@@ -263,6 +263,8 @@ type Config struct {
 	Agents                     map[string]AgentConfig               `json:"agents,omitempty"`
 	DefaultAgent               string                               `json:"defaultAgent,omitempty"`
 	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
+	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
+	AgentSecrets               map[string]string                    `json:"-"`
 	Formatters                 map[string]FormatterConfig           `json:"formatters,omitempty"`
 	FormatByLang               map[string]FormatRule                `json:"formatByLanguage,omitempty"`
 	SSH                        SSHConfig                            `json:"ssh,omitempty"`
@@ -281,7 +283,7 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, Agents: DefaultAgents(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
+	}, Agents: DefaultAgents(), NativeAgent: DefaultNativeAgentConfig(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -299,6 +301,11 @@ func Load(path string) (Config, error) {
 	}
 	c.PluginSettings = values
 	c.HostPluginSettings = hostValues
+	agentSecrets, err := LoadAgentSecrets(c.FilePath)
+	if err != nil {
+		return c, err
+	}
+	c.AgentSecrets = agentSecrets
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return c, nil
@@ -315,8 +322,11 @@ func Load(path string) (Config, error) {
 	defaultFormatters := DefaultFormatters()
 	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
-		Servers      map[string]json.RawMessage `json:"servers"`
-		Agents       map[string]json.RawMessage `json:"agents"`
+		Servers     map[string]json.RawMessage `json:"servers"`
+		Agents      map[string]json.RawMessage `json:"agents"`
+		NativeAgent *struct {
+			Providers map[string]json.RawMessage `json:"providers"`
+		} `json:"nativeAgent"`
 		Formatters   map[string]json.RawMessage `json:"formatters"`
 		FormatByLang map[string]json.RawMessage `json:"formatByLanguage"`
 		Theme        json.RawMessage            `json:"theme"`
@@ -370,6 +380,21 @@ func Load(path string) (Config, error) {
 		c.Agents = merged
 	}
 	if err = c.normalizeAgents(); err != nil {
+		return c, err
+	}
+	if partial.NativeAgent != nil && len(partial.NativeAgent.Providers) > 0 {
+		defaultProviders := DefaultNativeAgentProviders()
+		mergedProviders := DefaultNativeAgentProviders()
+		for key, raw := range partial.NativeAgent.Providers {
+			prov := defaultProviders[key]
+			if err = json.Unmarshal(raw, &prov); err != nil {
+				return c, fmt.Errorf("nativeAgent.providers.%s: %w", key, err)
+			}
+			mergedProviders[key] = prov
+		}
+		c.NativeAgent.Providers = mergedProviders
+	}
+	if err = c.normalizeNativeAgent(); err != nil {
 		return c, err
 	}
 	mergedFormatters := DefaultFormatters()

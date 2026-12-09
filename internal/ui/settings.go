@@ -101,7 +101,10 @@ func (a *App) acpSettingsMenu() {
 		Compact:    true,
 		AutoHeight: true,
 		Items: []item{
-			{Label: "Select / Connect ACP Agent…", Detail: a.acpSettingsSummary(), Action: a.chooseACPAgent},
+			{Label: "Configure SunBook Native Agent…", Detail: "Built-in Harness · Provider, Model, API Key (0600), Sandbox & Test", Action: a.configureNativeAgent},
+			{Label: "Select / Connect Coding Agent…", Detail: a.acpSettingsSummary(), Action: a.chooseACPAgent},
+			{Label: "Resume Saved Native Agent Session…", Detail: "Browse workspace JSONL session history", Action: a.chooseNativeAgentSessions},
+			{Label: "Rewind to Native Agent Checkpoint…", Detail: "Restore pre-turn files & conversation branch", Action: a.chooseNativeAgentCheckpoints},
 			{Label: "Auto-Save Clean Files on Reject Hunk", Detail: autoSave, Action: func() {
 				next := !a.cfg.AgentReview.EffectiveAutoSaveOnReject()
 				a.cfg.AgentReview.AutoSaveOnReject = config.BoolPtr(next)

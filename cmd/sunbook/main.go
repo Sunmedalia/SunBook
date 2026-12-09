@@ -167,6 +167,15 @@ func run() (int, error) {
 	showVersion := flag.Bool("version", false, "print version")
 	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
 
+	// Built-in Native Agent headless CLI & standard ACP v1 stdio server flags.
+	agentRun := flag.String("agent-run", "", "run SunBook's built-in Native Agent headlessly on a single prompt")
+	agentMode := flag.String("agent-mode", "", "override Native Agent mode for --agent-run (code|plan|ask|review)")
+	agentProvider := flag.String("agent-provider", "", "override Native Agent LLM provider ID for --agent-run")
+	agentModel := flag.String("agent-model", "", "override Native Agent model ID for --agent-run")
+	agentAutoApprove := flag.Bool("agent-auto-approve", false, "auto-approve tool permissions in --agent-run or --acp-serve mode")
+	agentJSON := flag.Bool("agent-json", false, "emit NDJSON harness events to stdout during --agent-run")
+	acpServe := flag.Bool("acp-serve", false, "expose SunBook's built-in Native Agent as a standard ACP v1 stdio server")
+
 	// Remote headless server flags (invoked automatically by Remote-SSH bootstrap).
 	serverMode := flag.Bool("server", false, "run headless remote SunBook server daemon")
 	serverAttach := flag.Bool("server-attach", false, "bridge stdin/stdout to a running remote SunBook server socket")
@@ -280,6 +289,20 @@ func run() (int, error) {
 	}
 	if *noSession {
 		cfg.RestoreSession = false
+	}
+	if *acpServe {
+		return 0, runACPServerCLI(cfg, *agentAutoApprove)
+	}
+	if strings.TrimSpace(*agentRun) != "" {
+		return runNativeAgentCLI(cfg, agentCLIOptions{
+			Prompt:      *agentRun,
+			Mode:        *agentMode,
+			ProviderID:  *agentProvider,
+			Model:       *agentModel,
+			AutoApprove: *agentAutoApprove,
+			JSONOutput:  *agentJSON,
+			Workspace:   flag.Arg(0),
+		})
 	}
 	if *doctor {
 		cwd, _ := os.Getwd()
