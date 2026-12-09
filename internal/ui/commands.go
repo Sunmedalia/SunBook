@@ -371,6 +371,10 @@ func (a *App) execute(id string) {
 			return
 		}
 	}
+	if a.activeEditorShowsSettings() && settingsBlockedDocumentCommand(id) {
+		a.notify("Settings tab is active · switch to a file tab to edit or save documents")
+		return
+	}
 	if a.readOnly && readOnlyBlockedCommand(id) {
 		a.requireWritable()
 		return
@@ -649,6 +653,28 @@ func (a *App) nextTab(dir int) {
 
 func comparisonReadOnlyCommand(id string) bool {
 	return strings.HasPrefix(id, "edit.") || strings.HasPrefix(id, "language.") || id == "file.save" || id == "file.saveAs" || id == "file.rename" || id == "file.delete" || id == "file.reload" || id == "search.find" || id == "search.replace" || id == "navigate.line"
+}
+
+// settingsBlockedDocumentCommand reports commands that mutate, save, or inspect
+// the hidden code buffer behind an active Settings tab while allowing global
+// preference toggles and workspace/tab/pane navigation commands.
+func settingsBlockedDocumentCommand(id string) bool {
+	switch id {
+	case "edit.autoPairs", "language.toggleInlayHints", "language.restart", "language.workspaceSymbols", "inlineCompletion.toggle":
+		return false
+	}
+	if comparisonReadOnlyCommand(id) {
+		return true
+	}
+	if strings.HasPrefix(id, "inlineCompletion.") {
+		return true
+	}
+	switch id {
+	case "file.saveAll", "file.editPreview", "search.next", "search.previous",
+		"view.fold", "view.unfoldAll", "git.nextChange", "git.prevChange":
+		return true
+	}
+	return false
 }
 func (a *App) saveAll() {
 	var next func(int)

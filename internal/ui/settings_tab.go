@@ -132,17 +132,17 @@ type settingsOptionHit struct {
 }
 
 type settingsTabState struct {
-	Open         bool
-	Active       bool
-	PaneID       int
-	Category     string
-	TabScroll    int
-	Query        string
-	Cursor       int
-	InputOffset  int
-	OnlyModified bool
-	AllEntries   []settingsEntry
-	Visible      []settingsEntry
+	Open                   bool
+	Active                 bool
+	PaneID                 int
+	Category               string
+	TabScroll              int
+	Query                  string
+	Cursor                 int
+	InputOffset            int
+	OnlyModified           bool
+	AllEntries             []settingsEntry
+	Visible                []settingsEntry
 	Selected               int
 	Top                    int
 	DetailTop              int
@@ -270,6 +270,37 @@ func (a *App) activeEditorPaneFocus() string {
 func (a *App) activeEditorShowsSettings() bool {
 	return a.focus == "settings" || a.focus == "settingsSearch" ||
 		(a.focus == "editor" && a.settingsTabActiveInPane(a.activeEditorPane()))
+}
+
+// syncSettingsSelectionForNoDetailPane keeps Selected inside the scrolled list
+// viewport when neither the right inspector nor the compact footer is rendered
+// (e.g., short/narrow panes), ensuring there is always visible selection
+// feedback and off-screen entries cannot be mutated blindly.
+func (a *App) syncSettingsSelectionForNoDetailPane(st *settingsTabState) {
+	if st == nil || st.DetailRect.W > 0 || st.ListRect.H <= 0 || len(st.Visible) == 0 {
+		return
+	}
+	if st.Selected < st.Top {
+		st.Selected = st.Top
+		st.DetailTop = 0
+	} else if st.Selected >= st.Top+st.ListRect.H {
+		st.Selected = min(len(st.Visible)-1, st.Top+st.ListRect.H-1)
+		st.DetailTop = 0
+	}
+}
+
+func (a *App) settingsSelectionCanMutate(st *settingsTabState) bool {
+	if st == nil || len(st.Visible) == 0 {
+		return false
+	}
+	if st.DetailRect.W > 0 || st.ListRect.H <= 0 {
+		return true
+	}
+	if st.Selected >= st.Top && st.Selected < st.Top+st.ListRect.H {
+		return true
+	}
+	a.syncSettingsSelectionForNoDetailPane(st)
+	return false
 }
 
 func (a *App) openSettingsTab() {
@@ -1283,7 +1314,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			Search:       "lsp type parameter hints inline annotations",
 			ConfigKey:    "inlayHints",
 			Description:  "Display LSP inline type and parameter name annotations directly inside code lines.",
-			CommandID:    "language.inlayHints",
+			CommandID:    "language.toggleInlayHints",
 			Kind:         settingToggle,
 			Detail:       onOff(inlayOn),
 			DefaultLabel: "On",

@@ -509,6 +509,7 @@ func (a *App) drawSettingsList(p *pane, st *settingsTabState, area rect, ascii b
 		st.ensureSelectedVisible = false
 	}
 	st.Top = max(0, min(st.Top, max(0, len(st.Visible)-area.H)))
+	a.syncSettingsSelectionForNoDetailPane(st)
 
 	needScroll := len(st.Visible) > area.H
 	contentW := area.W

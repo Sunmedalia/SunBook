@@ -701,3 +701,105 @@ func TestSettingsTabNarrowCategoryArrowAndListScrollbarStayScrolled(t *testing.T
 		t.Fatalf("keyboard Down did not bring Selected=%d into viewport [%d, %d)", a.settingsTab.Selected, a.settingsTab.Top, a.settingsTab.Top+a.settingsTab.ListRect.H)
 	}
 }
+
+func TestSettingsTabBlocksDocumentMutatingCommandsFromPalette(t *testing.T) {
+	a, mt := testApp(t)
+	mt.SetSize(vt.Coord{X: 120, Y: 32})
+	a.screen.Sync()
+	filePath := filepath.Join(t.TempDir(), "draft.txt")
+	if err := os.WriteFile(filePath, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(filePath); err != nil {
+		t.Fatal(err)
+	}
+	doc := a.view().Doc
+	a.typeInput("edited ")
+	if doc.Buffer.String() != "edited original" || !doc.Dirty() {
+		t.Fatalf("expected dirty modified buffer, got %q dirty=%v", doc.Buffer.String(), doc.Dirty())
+	}
+
+	a.settings()
+	a.draw()
+	if !a.settingsTabActive() || a.focus != "settings" {
+		t.Fatalf("expected active Settings tab, active=%v focus=%q", a.settingsTabActive(), a.focus)
+	}
+
+	// Run "Edit: Undo" and "File: Save" via Command Palette (F1) while Settings is active.
+	runPaletteCmd := func(query string) {
+		a.key(tcell.NewEventKey(tcell.KeyF1, "", 0))
+		if a.modal == nil || a.modal.Title != "Command Palette" {
+			t.Fatalf("F1 did not open Command Palette: %+v", a.modal)
+		}
+		a.paste(query)
+		a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	}
+	runPaletteCmd("Edit: Undo")
+	if doc.Buffer.String() != "edited original" {
+		t.Fatalf("Edit: Undo from palette mutated hidden document: %q", doc.Buffer.String())
+	}
+	runPaletteCmd("File: Save")
+	disk, err := os.ReadFile(filePath)
+	if err != nil || string(disk) != "original" {
+		t.Fatalf("File: Save from palette wrote hidden document to disk: %q err=%v", string(disk), err)
+	}
+	if !doc.Dirty() {
+		t.Fatal("File: Save cleared dirty state of hidden document")
+	}
+
+	// Global preference toggle and tab switching via palette must still work!
+	prevAutoPairs := a.cfg.AutoPairs
+	runPaletteCmd("Edit: Toggle Auto-Pairs")
+	if a.cfg.AutoPairs == prevAutoPairs {
+		t.Fatal("Edit: Toggle Auto-Pairs should remain allowed while Settings is active")
+	}
+	runPaletteCmd("View: Next Tab")
+	if a.settingsTabActive() || a.focus != "editor" {
+		t.Fatalf("View: Next Tab should still switch away from Settings: active=%v focus=%q", a.settingsTabActive(), a.focus)
+	}
+}
+
+func TestSettingsTabShortPaneScrollPreventsOffScreenMutation(t *testing.T) {
+	a, mt := testApp(t)
+	a.sidebar = false
+	mt.SetSize(vt.Coord{X: 62, Y: 12})
+	a.screen.Sync()
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.settings()
+	a.draw()
+
+	if a.settingsTab.DetailRect.W != 0 {
+		t.Fatalf("expected no detail pane on 62x12 terminal, got DetailRect=%+v", a.settingsTab.DetailRect)
+	}
+	if a.settingsTab.Selected != 0 || a.cfg.Theme.Name != "sunbook" {
+		t.Fatalf("unexpected initial state: sel=%d theme=%q", a.settingsTab.Selected, a.cfg.Theme.Name)
+	}
+
+	// Scroll list down with mouse wheel away from row 0 (Theme).
+	a.mouse(tcell.NewEventMouse(a.settingsTab.ListRect.X+2, a.settingsTab.ListRect.Y+1, tcell.WheelDown, tcell.ModNone))
+	a.draw()
+	if a.settingsTab.Top == 0 {
+		t.Fatal("mouse wheel did not scroll short Settings list")
+	}
+	if a.settingsTab.Selected < a.settingsTab.Top || a.settingsTab.Selected >= a.settingsTab.Top+a.settingsTab.ListRect.H {
+		t.Fatalf("short pane scroll left Selected=%d outside visible range [%d, %d)", a.settingsTab.Selected, a.settingsTab.Top, a.settingsTab.Top+a.settingsTab.ListRect.H)
+	}
+
+	// Pressing Space must NOT mutate off-screen Theme (row 0)!
+	a.key(tcell.NewEventKey(tcell.KeyRune, " ", 0))
+	if a.cfg.Theme.Name != "sunbook" {
+		t.Fatalf("pressing Space after scrolling short pane mutated off-screen Theme to %q", a.cfg.Theme.Name)
+	}
+
+	// Defense-in-depth: even if Selected is forced off-screen without redraw, Space reveals instead of mutating!
+	a.modal = nil
+	a.settingsTab.Selected = 0
+	a.settingsTab.Top = 6
+	a.key(tcell.NewEventKey(tcell.KeyRune, " ", 0))
+	if a.cfg.Theme.Name != "sunbook" {
+		t.Fatalf("off-screen Space mutated Theme to %q instead of clamping selection", a.cfg.Theme.Name)
+	}
+	if a.settingsTab.Selected != 6 {
+		t.Fatalf("expected off-screen Space guard to move Selected to visible Top=6, got %d", a.settingsTab.Selected)
+	}
+}

@@ -13,7 +13,7 @@ func settingsGlobalCommandAllowed(id string) bool {
 	case "app.commands", "app.quit", "app.help", "app.settings", "app.openConfig", "app.doctor", "app.checkUpdate",
 		"file.open", "file.quickOpen", "file.folder", "file.close",
 		"view.sidebar", "view.explorer", "view.terminal", "view.problems", "view.zen",
-		"view.nextTab", "view.prevTab", "view.mouseCapture", "view.copyMode", "view.copySheet",
+		"view.nextTab", "view.previousTab", "view.mouseCapture", "view.copyMode", "view.copySheet",
 		"view.split", "view.splitRight", "view.splitDown", "view.closePane", "view.other",
 		"view.focusLeft", "view.focusRight", "view.focusUp", "view.focusDown", "view.paneMaximize",
 		"activity.explorer", "activity.search", "activity.git", "activity.plugins", "activity.remote", "activity.acp",
@@ -71,8 +71,10 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 			a.showDoctor()
 			return
 		case " ":
-			if entry, ok := a.selectedSettingsEntry(); ok {
-				a.adjustSettingsEntry(*entry, 1)
+			if a.settingsSelectionCanMutate(st) {
+				if entry, ok := a.selectedSettingsEntry(); ok {
+					a.adjustSettingsEntry(*entry, 1)
+				}
 			}
 			return
 		}
@@ -171,27 +173,37 @@ func (a *App) settingsTabKey(e *tcell.EventKey, name string) {
 		}
 		return
 	case "enter":
-		if entry, ok := a.selectedSettingsEntry(); ok {
-			a.activateSettingsEntry(*entry)
+		if a.settingsSelectionCanMutate(st) {
+			if entry, ok := a.selectedSettingsEntry(); ok {
+				a.activateSettingsEntry(*entry)
+			}
 		}
 		return
 	case " ", "space":
-		if entry, ok := a.selectedSettingsEntry(); ok {
-			a.adjustSettingsEntry(*entry, 1)
+		if a.settingsSelectionCanMutate(st) {
+			if entry, ok := a.selectedSettingsEntry(); ok {
+				a.adjustSettingsEntry(*entry, 1)
+			}
 		}
 		return
 	case "left", "-":
-		if entry, ok := a.selectedSettingsEntry(); ok {
-			a.adjustSettingsEntry(*entry, -1)
+		if a.settingsSelectionCanMutate(st) {
+			if entry, ok := a.selectedSettingsEntry(); ok {
+				a.adjustSettingsEntry(*entry, -1)
+			}
 		}
 		return
 	case "right", "+", "=":
-		if entry, ok := a.selectedSettingsEntry(); ok {
-			a.adjustSettingsEntry(*entry, 1)
+		if a.settingsSelectionCanMutate(st) {
+			if entry, ok := a.selectedSettingsEntry(); ok {
+				a.adjustSettingsEntry(*entry, 1)
+			}
 		}
 		return
 	case "r", "backspace", "backspace2":
-		a.resetSelectedSetting()
+		if a.settingsSelectionCanMutate(st) {
+			a.resetSelectedSetting()
+		}
 		return
 	case "m":
 		a.toggleSettingsOnlyModified()
@@ -250,7 +262,7 @@ func (a *App) settingsSearchKey(e *tcell.EventKey, name string) {
 		a.closeSettingsTab()
 		return
 	}
-	if id := a.bindings[name]; id != "" && (id == "app.commands" || id == "app.quit" || id == "file.quickOpen" || id == "view.nextTab" || id == "view.prevTab") {
+	if id := a.bindings[name]; id != "" && (id == "app.commands" || id == "app.quit" || id == "file.quickOpen" || id == "view.nextTab" || id == "view.previousTab") {
 		a.execute(id)
 		return
 	}
@@ -350,6 +362,7 @@ func (a *App) settingsTabMouse(x, y, wheel int, fresh bool) bool {
 			maxTop := max(0, len(st.Visible)-max(1, st.ListRect.H))
 			st.Top = max(0, min(maxTop, st.Top+wheel))
 			st.ensureSelectedVisible = false
+			a.syncSettingsSelectionForNoDetailPane(st)
 			return true
 		}
 		return true

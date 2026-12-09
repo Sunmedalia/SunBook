@@ -209,6 +209,7 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	if bar.Kind == "settingsList" {
 		if a.settingsTab != nil {
 			a.settingsTab.ensureSelectedVisible = false
+			a.syncSettingsSelectionForNoDetailPane(a.settingsTab)
 		}
 		return
 	}
