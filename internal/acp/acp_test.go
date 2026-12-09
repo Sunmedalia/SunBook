@@ -729,7 +729,60 @@ func TestParseSessionUpdateAllVariantsAndPresets(t *testing.T) {
 		}
 	}
 	if !foundAvail {
-		t.Fatalf("expected ProbeAgents to mark claude available: %+v", probed)
+		t.Fatalf("expected ProbeAgents to mark claude available via legacy binary alias: %+v", probed)
+	}
+
+	// Verify npx fallback + priority sorting (direct binary > npx fallback > unavailable).
+	probedNPX := ProbeAgents(context.Background(), map[string]config.AgentConfig{
+		"claude":   {Name: "Claude Code (ACP)", Command: "claude-code-acp", Args: []string{"--debug"}},
+		"codex":    {Name: "Codex (ACP)", Command: "codex-acp"},
+		"opencode": {Name: "OpenCode (ACP)", Command: "opencode", Args: []string{"acp"}},
+		"goose":    {Name: "Goose (ACP)", Command: "goose", Args: []string{"acp"}},
+	}, func(_ context.Context, bin string) (string, error) {
+		switch bin {
+		case "opencode":
+			return "/opt/homebrew/bin/opencode", nil
+		case "npx":
+			return "/opt/homebrew/bin/npx", nil
+		}
+		return "", errors.New("not found")
+	})
+	if len(probedNPX) != 4 || probedNPX[0].ID != "opencode" || probedNPX[0].Launch.ViaFallback {
+		t.Fatalf("expected direct binary opencode sorted first, got %+v", probedNPX)
+	}
+	var claudeDesc, codexDesc, gooseDesc *AgentDescriptor
+	for i := range probedNPX {
+		switch probedNPX[i].ID {
+		case "claude":
+			claudeDesc = &probedNPX[i]
+		case "codex":
+			codexDesc = &probedNPX[i]
+		case "goose":
+			gooseDesc = &probedNPX[i]
+		}
+	}
+	if claudeDesc == nil || !claudeDesc.Available || !claudeDesc.Launch.ViaFallback ||
+		claudeDesc.Launch.Command != "/opt/homebrew/bin/npx" ||
+		len(claudeDesc.Launch.Args) != 4 || claudeDesc.Launch.Args[2] != "@agentclientprotocol/claude-agent-acp" || claudeDesc.Launch.Args[3] != "--debug" ||
+		claudeDesc.Launch.MinInitTimeout < 60*time.Second {
+		t.Fatalf("unexpected claude npx fallback: %+v", claudeDesc)
+	}
+	if codexDesc == nil || !codexDesc.Available || !codexDesc.Launch.ViaFallback ||
+		len(codexDesc.Launch.Args) < 3 || codexDesc.Launch.Args[2] != "@agentclientprotocol/codex-acp" {
+		t.Fatalf("unexpected codex npx fallback: %+v", codexDesc)
+	}
+	if gooseDesc == nil || gooseDesc.Available || gooseDesc.Launch.InstallHint == "" {
+		t.Fatalf("expected goose unavailable with install hint, got %+v", gooseDesc)
+	}
+	// Custom command on claude must NOT be silently replaced with npx.
+	customLaunch := ResolveAgentLaunch(context.Background(), "claude", config.AgentConfig{Command: "/custom/my-claude-acp"}, func(_ context.Context, bin string) (string, error) {
+		if bin == "npx" {
+			return "/opt/homebrew/bin/npx", nil
+		}
+		return "", errors.New("not found")
+	})
+	if customLaunch.Available {
+		t.Fatalf("expected custom non-preset command not to fall back to npx: %+v", customLaunch)
 	}
 	falseVal := false
 	caps := CapabilitiesFromConfig(config.AgentConfig{EnableFS: &falseVal, EnableTerminal: &falseVal})

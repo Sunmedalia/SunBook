@@ -617,7 +617,7 @@ func (c *agentConfigModal) renderACPDetail(a *App, area rect, key string) {
 	case key == "__add_acp__":
 		lines := []configDetailLine{
 			{val: "Register an external ACP v1 coding agent executable (stdio JSON-RPC).", style: a.base},
-			{val: "Examples: claude-code-acp, gemini --experimental-acp, codex-acp.", style: a.muted},
+			{val: "Examples: claude-agent-acp, gemini --experimental-acp, codex-acp, opencode acp.", style: a.muted},
 		}
 		c.drawDetailPane(a, area, "+ Add External ACP Agent", "Saved to config.json agents map", a.accent.Background(a.base.GetBackground()).Bold(true), lines, []agentModalAction{
 			{ID: "acp.add", Label: "Add ACP Agent", Primary: true},

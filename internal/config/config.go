@@ -996,6 +996,10 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		p := "not found (optional)"
 		if e == nil {
 			p = fmt.Sprintf("%s %s", res.Path, res.Tag())
+		} else if id == "claude" || id == "codex" || id == "gemini" {
+			if npxRes, ne := r.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "npx"}}); ne == nil {
+				p = fmt.Sprintf("auto via %s", npxRes.Path)
+			}
 		}
 		out += fmt.Sprintf("  %-25s %s (%s)\n", id, p, ag.Command)
 	}

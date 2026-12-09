@@ -378,19 +378,11 @@ func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
 		}
 	}
 	if a.cfg.NativeAgent.IsEnabled() {
-		if pid, _, model := config.ResolveActiveNativeProvider(a.cfg.NativeAgent, a.cfg.AgentSecrets); pid != "" && model != "" {
-			// Prefer SunBook Native when explicitly configured with an API key or when no external ACP preset exists.
-			if key, _ := config.ResolveProviderAPIKey(pid, a.cfg.NativeAgent.Providers[pid], a.cfg.AgentSecrets); key != "" || len(a.cfg.Agents) == 0 {
-				return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
-			}
-		}
+		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 	}
 	resolved := acp.ResolveAgents(agents)
 	if len(resolved) > 0 {
 		return resolved[0].ID, resolved[0].Name, resolved[0].Config
-	}
-	if a.cfg.NativeAgent.IsEnabled() {
-		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 	}
 	return "", "", config.AgentConfig{}
 }
@@ -523,7 +515,13 @@ func (a *App) chooseACPAgent() {
 				desc := desc
 				status := "not found on PATH"
 				if desc.Available {
-					status = desc.ResolvedPath
+					if desc.Launch.ViaFallback && desc.Launch.FallbackNote != "" {
+						status = "auto (" + desc.Launch.FallbackNote + ")"
+					} else {
+						status = desc.ResolvedPath
+					}
+				} else if desc.Launch.InstallHint != "" {
+					status = "not found · " + desc.Launch.InstallHint
 				}
 				label := desc.Name
 				if desc.ID == st.agentID {
@@ -643,7 +641,48 @@ func (a *App) startACPSession(resume bool) {
 	a.syncDaemonState(false)
 
 	go func() {
-		client, err := ws.StartACP(a.ctx, opts, bridge)
+		resolveCtx, resolveCancel := context.WithTimeout(a.ctx, 5*time.Second)
+		launch := acp.ResolveAgentLaunch(resolveCtx, agID, agCfg, ws.LookPath)
+		resolveCancel()
+		isRelCmd := strings.HasPrefix(agCfg.Command, "./") || strings.HasPrefix(agCfg.Command, "../")
+		if !launch.Available && !isRelCmd {
+			msg := fmt.Sprintf("command %q not found in $PATH", agCfg.Command)
+			if launch.InstallHint != "" {
+				msg += " · install: " + launch.InstallHint
+			}
+			a.post(func() {
+				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+					return
+				}
+				a.acp.state = acp.StateError
+				a.acp.lastError = msg
+				a.appendACPSystemBlock("Failed to start " + agName + ": " + msg)
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
+			return
+		}
+		launchOpts := opts
+		if launch.Available {
+			launchOpts.Command = launch.Command
+			launchOpts.Args = launch.Args
+			launchOpts.Env = launch.Env
+			if launch.MinInitTimeout > launchOpts.InitTimeout {
+				launchOpts.InitTimeout = launch.MinInitTimeout
+			}
+		}
+		if launch.ViaFallback && launch.FallbackNote != "" {
+			note := "Launching " + agName + " " + launch.FallbackNote + "…"
+			a.post(func() {
+				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+					return
+				}
+				a.appendACPSystemBlock(note)
+				a.invalidate()
+			})
+		}
+
+		client, err := ws.StartACP(a.ctx, launchOpts, bridge)
 		if err != nil {
 			a.post(func() {
 				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {

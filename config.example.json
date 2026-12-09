@@ -78,7 +78,7 @@
   "agents": {
     "claude": {
       "name": "Claude Code (ACP)",
-      "command": "claude-code-acp",
+      "command": "claude-agent-acp",
       "args": [],
       "sensitiveFilePolicy": "confirm",
       "permissionTimeoutSec": 600

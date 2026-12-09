@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,11 +154,7 @@ func Start(parent context.Context, opts StartOptions, handler HostHandler) (*Cli
 	}
 	configureProcGroup(cmd)
 	if len(opts.Env) > 0 {
-		env := append([]string(nil), os.Environ()...)
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
+		cmd.Env = mergeProcessEnv(os.Environ(), opts.Env)
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -768,4 +765,42 @@ func lastNonEmptyLine(s string, maxChars int) string {
 		}
 	}
 	return ""
+}
+
+func mergeProcessEnv(base []string, overrides map[string]string) []string {
+	norm := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	idx := make(map[string]int, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		nk := norm(k)
+		if pos, exists := idx[nk]; exists {
+			out[pos] = kv
+		} else {
+			idx[nk] = len(out)
+			out = append(out, kv)
+		}
+	}
+	for k, v := range overrides {
+		if k == "" {
+			continue
+		}
+		nk := norm(k)
+		kv := k + "=" + v
+		if pos, exists := idx[nk]; exists {
+			out[pos] = kv
+		} else {
+			idx[nk] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
 }
