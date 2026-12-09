@@ -153,6 +153,7 @@ type WelcomeResponse struct {
 	OpenDocs           int       `json:"openDocs,omitempty"`
 	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
 	Terminals          int       `json:"terminals,omitempty"`
+	ForwardedPorts     int       `json:"forwardedPorts,omitempty"`
 	ActiveAgents       int       `json:"activeAgents,omitempty"`
 	PendingPermissions int       `json:"pendingPermissions,omitempty"`
 	PendingReviews     int       `json:"pendingReviews,omitempty"`

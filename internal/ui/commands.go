@@ -283,6 +283,19 @@ func (a *App) registerCommands() {
 		{"remote.killServer", "Remote-SSH: Kill Remote Server on Host…", "", a.remoteKillServerPrompt},
 		{"remote.settings", "Remote-SSH: Settings…", "", a.remoteSettingsMenu},
 		{"remote.downloadMode", "Remote-SSH: Server Download Strategy…", "", a.chooseRemoteDownloadStrategy},
+		{"remote.ports", "Remote-SSH: Manage Forwarded Ports…", "", a.showPortsManager},
+		{"remote.forwardPort", "Remote-SSH: Forward a Port…", "", a.promptForwardPort},
+		{"remote.stopPort", "Remote-SSH: Stop Forwarded Port…", "", a.stopPortPrompt},
+		{"remote.stopAllPorts", "Remote-SSH: Stop All Forwarded Ports", "", a.stopAllForwardedPorts},
+		{"remote.refreshPorts", "Remote-SSH: Detect Remote Listening Ports", "", func() {
+			if a.portManager() == nil {
+				a.notify("Port detection requires an active Remote-SSH connection")
+				return
+			}
+			a.refreshDetectedRemotePorts(false)
+			a.notify("Detecting remote listening ports…")
+		}},
+		{"remote.toggleWatcher", "Remote-SSH: Toggle Remote File Watcher", "", a.toggleRemoteWatcher},
 		{"activity.acp", "Activity: Toggle ACP Agent Panel", "", a.toggleACPPanel},
 		{"acp.toggle", "ACP: Toggle Agent Panel", "ctrl+shift+a", a.toggleACPPanel},
 		{"acp.chooseAgent", "ACP: Select / Connect Agent…", "", a.chooseACPAgent},

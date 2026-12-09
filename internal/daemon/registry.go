@@ -38,6 +38,7 @@ type Metadata struct {
 	OpenDocs           int       `json:"openDocs,omitempty"`
 	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
 	Terminals          int       `json:"terminals,omitempty"`
+	ForwardedPorts     int       `json:"forwardedPorts,omitempty"`
 	ActiveAgents       int       `json:"activeAgents,omitempty"`
 	PendingPermissions int       `json:"pendingPermissions,omitempty"`
 	PendingReviews     int       `json:"pendingReviews,omitempty"`
@@ -54,6 +55,7 @@ type Info struct {
 	OpenDocs           int
 	DirtyDocs          int
 	Terminals          int
+	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
@@ -465,6 +467,11 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", pingResp.Root, pingResp.Terminals),
 				}
 			}
+			if pingResp.ForwardedPorts > 0 {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", pingResp.Root, pingResp.ForwardedPorts),
+				}
+			}
 			if pingResp.ActiveAgents > 0 || pingResp.PendingPermissions > 0 {
 				return &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", pingResp.Root, pingResp.ActiveAgents, pingResp.PendingPermissions),
@@ -604,6 +611,7 @@ func ListInDir(dir string) ([]Info, error) {
 			OpenDocs:           resp.OpenDocs,
 			DirtyDocs:          resp.DirtyDocs,
 			Terminals:          resp.Terminals,
+			ForwardedPorts:     resp.ForwardedPorts,
 			ActiveAgents:       resp.ActiveAgents,
 			PendingPermissions: resp.PendingPermissions,
 			PendingReviews:     resp.PendingReviews,
@@ -705,6 +713,11 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 	if info.Terminals > 0 {
 		return &ShutdownRefusedError{
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", info.Root, info.Terminals),
+		}
+	}
+	if info.ForwardedPorts > 0 {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", info.Root, info.ForwardedPorts),
 		}
 	}
 	if info.ActiveAgents > 0 || info.PendingPermissions > 0 {

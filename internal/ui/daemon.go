@@ -52,6 +52,7 @@ type DaemonBusyError struct {
 	Root               string
 	Attached           bool
 	Terminals          int
+	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
 }
@@ -67,6 +68,13 @@ func (e *DaemonBusyError) Error() string {
 			unit = "terminal"
 		}
 		reasons = append(reasons, fmt.Sprintf("%d running %s", e.Terminals, unit))
+	}
+	if e.ForwardedPorts > 0 {
+		unit := "forwarded ports"
+		if e.ForwardedPorts == 1 {
+			unit = "forwarded port"
+		}
+		reasons = append(reasons, fmt.Sprintf("%d %s", e.ForwardedPorts, unit))
 	}
 	if e.ActiveAgents > 0 {
 		reasons = append(reasons, fmt.Sprintf("%d active ACP agent(s)", e.ActiveAgents))
@@ -172,6 +180,7 @@ type DaemonSnapshot struct {
 	OpenDocs           int
 	DirtyDocs          int
 	Terminals          int
+	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
@@ -187,6 +196,7 @@ type DaemonInfo struct {
 	OpenDocs           int
 	DirtyDocs          int
 	Terminals          int
+	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
@@ -252,6 +262,7 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 		OpenDocs:           len(a.docs),
 		DirtyDocs:          dirty,
 		Terminals:          terms,
+		ForwardedPorts:     a.activeForwardedPortCount(),
 		ActiveAgents:       a.acpActiveCount(),
 		PendingPermissions: a.acpPendingPermissionCount(),
 		PendingReviews:     a.reviewSummary().PendingFiles,
@@ -519,14 +530,16 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 						runningTerms++
 					}
 				}
+				forwardedPorts := a.activeForwardedPortCount()
 				activeAgents := a.acpActiveCount()
 				pendingPerms := a.acpPendingPermissionCount()
-				if a.attached || runningTerms > 0 || activeAgents > 0 || pendingPerms > 0 {
+				if a.attached || runningTerms > 0 || forwardedPorts > 0 || activeAgents > 0 || pendingPerms > 0 {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
 						respCh <- &DaemonBusyError{
 							Root:               a.root,
 							Attached:           a.attached,
 							Terminals:          runningTerms,
+							ForwardedPorts:     forwardedPorts,
 							ActiveAgents:       activeAgents,
 							PendingPermissions: pendingPerms,
 						}
@@ -588,6 +601,7 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 
 func (a *App) daemonSessionSummary() string {
 	snap := a.daemonSnapshot()
+	parts := []string{}
 	filePart := fmt.Sprintf("%d open file", snap.OpenDocs)
 	if snap.OpenDocs != 1 {
 		filePart += "s"
@@ -595,13 +609,20 @@ func (a *App) daemonSessionSummary() string {
 	if snap.DirtyDocs > 0 {
 		filePart += fmt.Sprintf(" (%d unsaved)", snap.DirtyDocs)
 	}
-	parts := []string{filePart}
+	parts = append(parts, filePart)
 	if snap.Terminals > 0 {
 		termPart := fmt.Sprintf("%d running terminal", snap.Terminals)
 		if snap.Terminals != 1 {
 			termPart += "s"
 		}
 		parts = append(parts, termPart)
+	}
+	if snap.ForwardedPorts > 0 {
+		portPart := fmt.Sprintf("%d forwarded port", snap.ForwardedPorts)
+		if snap.ForwardedPorts != 1 {
+			portPart += "s"
+		}
+		parts = append(parts, portPart)
 	}
 	if snap.ActiveAgents > 0 {
 		agentPart := fmt.Sprintf("%d active ACP agent", snap.ActiveAgents)
@@ -631,7 +652,7 @@ func (a *App) promptDaemonExit() {
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),
-			"Keeping " + name + " in the background preserves open tabs, terminals, LSP, and active ACP agents.",
+			"Keeping " + name + " in the background preserves open tabs, terminals, LSP, forwarded ports, and active ACP agents.",
 		},
 		Items: []item{
 			{
@@ -684,17 +705,20 @@ func (a *App) manageBackgroundDaemons() {
 		if info.DirtyDocs > 0 {
 			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		extra := ""
+		detail := fmt.Sprintf("%s · pid %d · %s · %d terms", state, info.PID, docsDetail, info.Terminals)
+		if info.ForwardedPorts > 0 {
+			detail += fmt.Sprintf(" · %d ports", info.ForwardedPorts)
+		}
 		if info.ActiveAgents > 0 {
-			extra += fmt.Sprintf(" · %d agents", info.ActiveAgents)
+			detail += fmt.Sprintf(" · %d agents", info.ActiveAgents)
 		}
 		if info.PendingPermissions > 0 {
-			extra += fmt.Sprintf(" · %d perms", info.PendingPermissions)
+			detail += fmt.Sprintf(" · %d perms", info.PendingPermissions)
 		}
 		if info.PendingReviews > 0 {
-			extra += fmt.Sprintf(" · %d reviews", info.PendingReviews)
+			detail += fmt.Sprintf(" · %d reviews", info.PendingReviews)
 		}
-		detail := fmt.Sprintf("%s · pid %d · %s · %d terms%s · %s", state, info.PID, docsDetail, info.Terminals, extra, info.Root)
+		detail += " · " + info.Root
 		items = append(items, item{
 			Label:  label,
 			Detail: detail,

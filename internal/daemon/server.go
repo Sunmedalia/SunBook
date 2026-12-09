@@ -33,6 +33,7 @@ type StateSnapshot struct {
 	OpenDocs           int
 	DirtyDocs          int
 	Terminals          int
+	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
@@ -185,6 +186,7 @@ func (s *Server) writeMetadataLocked() error {
 		OpenDocs:           s.state.OpenDocs,
 		DirtyDocs:          s.state.DirtyDocs,
 		Terminals:          s.state.Terminals,
+		ForwardedPorts:     s.state.ForwardedPorts,
 		ActiveAgents:       s.state.ActiveAgents,
 		PendingPermissions: s.state.PendingPermissions,
 		PendingReviews:     s.state.PendingReviews,
@@ -207,6 +209,7 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		OpenDocs:           st.OpenDocs,
 		DirtyDocs:          st.DirtyDocs,
 		Terminals:          st.Terminals,
+		ForwardedPorts:     st.ForwardedPorts,
 		ActiveAgents:       st.ActiveAgents,
 		PendingPermissions: st.PendingPermissions,
 		PendingReviews:     st.PendingReviews,
@@ -324,6 +327,10 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 			} else if st.Terminals > 0 {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", st.Root, st.Terminals),
+				}
+			} else if st.ForwardedPorts > 0 {
+				err = &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", st.Root, st.ForwardedPorts),
 				}
 			} else if st.ActiveAgents > 0 || st.PendingPermissions > 0 {
 				err = &ShutdownRefusedError{

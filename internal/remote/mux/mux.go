@@ -29,12 +29,13 @@ const (
 )
 
 const (
-	headerSize     = 10
-	maxFrameLen    = 4 << 20 // 4 MiB hard cap per frame
-	maxChunkSize   = 32 * 1024
-	initialWindow  = 256 * 1024
-	controlWindow  = 8 << 20
-	windowRefillAt = 64 * 1024
+	headerSize         = 10
+	maxFrameLen        = 4 << 20 // 4 MiB hard cap per frame
+	maxChunkSize       = 32 * 1024
+	initialWindow      = 256 * 1024
+	controlWindow      = 8 << 20
+	windowRefillAt     = 64 * 1024
+	maxResetTombstones = 8192
 )
 
 var (
@@ -57,11 +58,13 @@ type Session struct {
 
 	nextID atomic.Uint32
 
-	mu       sync.Mutex
-	streams  map[uint32]*Stream
-	closed   bool
-	closeCh  chan struct{}
-	closeErr error
+	mu           sync.Mutex
+	streams      map[uint32]*Stream
+	resetStreams map[uint32]struct{}
+	resetOrder   []uint32
+	closed       bool
+	closeCh      chan struct{}
+	closeErr     error
 
 	hiWrite   chan frame
 	loWrite   chan frame
@@ -89,15 +92,16 @@ func NewServer(rw io.ReadWriteCloser) *Session {
 
 func newSession(rw io.ReadWriteCloser, isServer bool) *Session {
 	s := &Session{
-		rw:          rw,
-		isServer:    isServer,
-		streams:     make(map[uint32]*Stream),
-		closeCh:     make(chan struct{}),
-		hiWrite:     make(chan frame, 512),
-		loWrite:     make(chan frame, 512),
-		writeWake:   make(chan struct{}, 1),
-		pingWaiters: make(map[uint64]chan struct{}),
-		done:        make(chan struct{}),
+		rw:           rw,
+		isServer:     isServer,
+		streams:      make(map[uint32]*Stream),
+		resetStreams: make(map[uint32]struct{}),
+		closeCh:      make(chan struct{}),
+		hiWrite:      make(chan frame, 512),
+		loWrite:      make(chan frame, 512),
+		writeWake:    make(chan struct{}, 1),
+		pingWaiters:  make(map[uint64]chan struct{}),
+		done:         make(chan struct{}),
 	}
 	if isServer {
 		s.nextID.Store(2)
@@ -159,12 +163,41 @@ func (s *Session) GetOrCreateStream(id uint32) (*Stream, error) {
 	if s.closed {
 		return nil, ErrSessionClosed
 	}
+	if _, reset := s.resetStreams[id]; reset {
+		return nil, ErrStreamClosed
+	}
 	if st, ok := s.streams[id]; ok {
 		return st, nil
 	}
 	st := newStream(s, id, false)
 	s.streams[id] = st
 	return st, nil
+}
+
+func (s *Session) markStreamResetLocked(id uint32) {
+	if id == 0 {
+		return
+	}
+	if _, exists := s.resetStreams[id]; exists {
+		return
+	}
+	if len(s.resetOrder) >= maxResetTombstones {
+		oldest := s.resetOrder[0]
+		s.resetOrder = s.resetOrder[1:]
+		delete(s.resetStreams, oldest)
+	}
+	s.resetStreams[id] = struct{}{}
+	s.resetOrder = append(s.resetOrder, id)
+}
+
+func (s *Session) markStreamReset(id uint32) {
+	if id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.streams, id)
+	s.markStreamResetLocked(id)
+	s.mu.Unlock()
 }
 
 // Done is closed when the session read loop exits.
@@ -395,13 +428,19 @@ func (s *Session) readLoop() {
 		case FrameData:
 			st, err := s.GetOrCreateStream(streamID)
 			if err != nil {
+				if errors.Is(err, ErrStreamClosed) {
+					continue
+				}
 				return
 			}
 			st.pushData(payload)
 		case FrameWindowUpdate:
 			if len(payload) == 4 {
 				delta := int(binary.BigEndian.Uint32(payload))
-				if st, err := s.GetOrCreateStream(streamID); err == nil {
+				s.mu.Lock()
+				st := s.streams[streamID]
+				s.mu.Unlock()
+				if st != nil {
 					st.addSendWindow(delta)
 				}
 			}
@@ -417,6 +456,7 @@ func (s *Session) readLoop() {
 			st := s.streams[streamID]
 			if streamID != 0 {
 				delete(s.streams, streamID)
+				s.markStreamResetLocked(streamID)
 			}
 			s.mu.Unlock()
 			if st != nil {
@@ -448,6 +488,10 @@ type Stream struct {
 
 	sendMu    sync.Mutex
 	closeSent bool
+	resetSent bool
+
+	resetOnce sync.Once
+	resetCh   chan struct{}
 }
 
 func newStream(s *Session, id uint32, control bool) *Stream {
@@ -462,6 +506,7 @@ func newStream(s *Session, id uint32, control bool) *Stream {
 		readNotify: make(chan struct{}, 1),
 		sendWindow: win,
 		winNotify:  make(chan struct{}, 1),
+		resetCh:    make(chan struct{}),
 	}
 }
 
@@ -474,6 +519,25 @@ func (st *Stream) IsRemoteClosed() bool {
 	closed := st.remoteEOF || st.readErr != nil
 	st.readMu.Unlock()
 	return closed
+}
+
+// IsBothClosed reports whether both local write and remote write directions
+// have closed cleanly or via reset.
+func (st *Stream) IsBothClosed() bool {
+	st.writeMu.Lock()
+	localClosed := st.localClosed
+	st.writeMu.Unlock()
+	if !localClosed {
+		return false
+	}
+	return st.IsRemoteClosed()
+}
+
+// ResetNotify returns a channel closed when the stream is forcefully reset
+// (locally or by a peer FrameReset) or when the underlying session closes.
+// Graceful half-close (FrameClose) does NOT close this channel.
+func (st *Stream) ResetNotify() <-chan struct{} {
+	return st.resetCh
 }
 
 func (st *Stream) pushData(data []byte) {
@@ -505,6 +569,12 @@ func (st *Stream) markRemoteEOF() {
 	case st.readNotify <- struct{}{}:
 	default:
 	}
+	st.writeMu.Lock()
+	localClosed := st.localClosed
+	st.writeMu.Unlock()
+	if localClosed {
+		st.session.removeStream(st.id)
+	}
 }
 
 func (st *Stream) fail(err error) {
@@ -532,6 +602,9 @@ func (st *Stream) fail(err error) {
 	case st.winNotify <- struct{}{}:
 	default:
 	}
+	st.resetOnce.Do(func() {
+		close(st.resetCh)
+	})
 }
 
 func (st *Stream) addSendWindow(delta int) {
@@ -670,7 +743,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (st *Stream) Close() error {
+// CloseWrite closes the local write side of the stream and sends FrameClose to
+// signal EOF to the remote peer while keeping the read side open so any
+// remaining response data from the peer can still be received (TCP half-close).
+func (st *Stream) CloseWrite() error {
 	st.writeMu.Lock()
 	st.localClosed = true
 	st.writeMu.Unlock()
@@ -687,6 +763,33 @@ func (st *Stream) Close() error {
 		_ = st.session.enqueue(frame{typ: FrameClose, streamID: st.id}, st.control)
 	}
 	st.sendMu.Unlock()
+
+	if st.IsRemoteClosed() {
+		st.session.removeStream(st.id)
+	}
+	return nil
+}
+
+// Reset forcefully aborts both directions of the stream and sends FrameReset so
+// the remote peer immediately terminates any attached resource (such as a remote
+// TCP tunnel socket) even if FrameClose was already sent for half-close.
+func (st *Stream) Reset() error {
+	st.sendMu.Lock()
+	st.closeSent = true
+	sendReset := !st.resetSent
+	st.resetSent = true
+	if sendReset {
+		_ = st.session.enqueue(frame{typ: FrameReset, streamID: st.id}, true)
+	}
+	st.sendMu.Unlock()
+
+	st.fail(ErrStreamClosed)
+	st.session.markStreamReset(st.id)
+	return nil
+}
+
+func (st *Stream) Close() error {
+	_ = st.CloseWrite()
 
 	st.readMu.Lock()
 	st.remoteEOF = true

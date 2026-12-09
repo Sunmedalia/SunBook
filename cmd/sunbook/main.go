@@ -528,6 +528,7 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				OpenDocs:           snap.OpenDocs,
 				DirtyDocs:          snap.DirtyDocs,
 				Terminals:          snap.Terminals,
+				ForwardedPorts:     snap.ForwardedPorts,
 				ActiveAgents:       snap.ActiveAgents,
 				PendingPermissions: snap.PendingPermissions,
 				PendingReviews:     snap.PendingReviews,
@@ -664,7 +665,7 @@ func runListDaemons(cfgPath string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tAGENTS\tROOT")
+	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tAGENTS\tROOT")
 	for _, info := range list {
 		state := "background"
 		if info.Attached {
@@ -685,7 +686,7 @@ func runListDaemons(cfgPath string) error {
 		if len(extra) > 0 {
 			agents += " (" + strings.Join(extra, ", ") + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\t%s\n", info.ID, info.PID, state, docs, info.Terminals, agents, info.Root)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, agents, info.Root)
 	}
 	return tw.Flush()
 }

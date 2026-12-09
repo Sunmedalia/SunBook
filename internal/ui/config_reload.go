@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -109,6 +110,8 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	acpChanged := prev.DefaultAgent != next.DefaultAgent ||
 		!reflect.DeepEqual(prev.Agents, next.Agents) ||
 		!reflect.DeepEqual(prev.AgentReview, next.AgentReview)
+	remoteWatcherChanged := prev.EffectiveSSHRemoteWatcher() != next.EffectiveSSHRemoteWatcher()
+	autoForwardChanged := prev.EffectiveSSHAutoForwardPorts() != next.EffectiveSSHAutoForwardPorts()
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
 		!maps.Equal(prev.Tools, next.Tools) ||
 		!reflect.DeepEqual(prev.ToolsUseGHProxy, next.ToolsUseGHProxy) ||
@@ -243,6 +246,17 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	}
 	if toolsChanged || prev.PythonPath != next.PythonPath {
 		a.retryMissingLanguageServers()
+	}
+	if a.isRemote() && remoteWatcherChanged {
+		if a.cfg.EffectiveSSHRemoteWatcher() {
+			a.initWorkspaceWatcher()
+		} else {
+			a.closeWorkspaceWatcher()
+			a.tightenFallbackPollDeadline()
+		}
+	}
+	if a.isRemote() && autoForwardChanged {
+		a.scheduleNextPortDetect(time.Now().Add(500 * time.Millisecond))
 	}
 
 	a.invalidate()
