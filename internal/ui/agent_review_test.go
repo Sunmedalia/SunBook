@@ -3,11 +3,13 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -717,13 +719,17 @@ func TestReviewFix9_WatcherLargeTrackedFileFromCleanGitNeverDeleted(t *testing.T
 		t.Fatalf("expected large tracked file content preserved (%d bytes), got %d bytes", len(modBody), len(data))
 	}
 
-	// Genuinely untracked file must still be classified as new (BaseExists=false, BaseUnavailable=false).
+	// Untracked file WITHOUT a pre-edit baseline cannot be distinguished from a
+	// pre-existing untracked user draft, so watcher fails closed (BaseUnavailable=true).
 	rfNew := app.agentReview.Session.FileByPath(newCanon)
 	if rfNew == nil {
 		t.Fatal("expected brand_new.go ingested via watcher")
 	}
-	if rfNew.BaseExists || rfNew.BaseUnavailable {
-		t.Fatalf("expected untracked brand_new.go BaseExists=false BaseUnavailable=false, got BaseExists=%v BaseUnavailable=%v", rfNew.BaseExists, rfNew.BaseUnavailable)
+	if !rfNew.BaseExists || !rfNew.BaseUnavailable {
+		t.Fatalf("expected untracked brand_new.go without pre-edit snapshot to set BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rfNew.BaseExists, rfNew.BaseUnavailable)
+	}
+	if err := app.doRejectReviewFile(rfNew); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse for untracked file without pre-edit snapshot")
 	}
 
 	// Even if a stale false-untracked ("", false) baseline were injected, syncGitAgentChangesAsync must purge it.
@@ -2332,7 +2338,8 @@ func TestReviewFix28_RemoteNonGitWatcherIngestsUnopenedFileWithBaseUnavailable(t
 	}
 	app.root = remoteRoot
 	app.git = gitservice.Status{}
-	app.ensureAgentReview().ActiveTerminalAgent = "Claude"
+	app.ensureACP().state = acp.StatePrompting
+	app.acp.agentName = "Claude"
 
 	// Remote watcher delivers an event for an unopened file in a non-Git remote workspace.
 	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: remoteFile, Op: workspace.WatchCreate}})
@@ -2361,5 +2368,333 @@ func TestReviewFix28_RemoteNonGitWatcherIngestsUnopenedFileWithBaseUnavailable(t
 	}
 	if _, err := os.Stat(backingFile); err != nil {
 		t.Fatalf("remote backing file must not be deleted: %v", err)
+	}
+}
+
+func TestReviewFix29_GitUntrackedExistingDraftNotDeletedByReject(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("init\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	// Pre-existing untracked user drafts in the Git repo.
+	draft1 := filepath.Join(root, "user_draft.txt")
+	draft2 := filepath.Join(root, "user_draft_sweep.txt")
+	draft3 := filepath.Join(root, "user_draft_snap.txt")
+	if err := os.WriteFile(draft1, []byte("important draft line 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(draft2, []byte("sweep draft line 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(draft3, []byte("snap draft v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := testAppAt(t, root, "")
+	app.ensureAgentReview().ActiveTerminalAgent = "Codex"
+
+	// Sub-case A: External terminal agent appends to pre-existing untracked draft1; watcher fires WatchWrite.
+	mod1 := "important draft line 1\nagent appended line\n"
+	if err := os.WriteFile(draft1, []byte(mod1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: draft1, Op: workspace.WatchWrite}})
+
+	draft1Canon := app.canonicalReviewPath(draft1)
+	deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(draft1Canon) == nil && time.Now().Before(deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rf1 := app.agentReview.Session.FileByPath(draft1Canon)
+	if rf1 == nil {
+		t.Fatal("expected untracked draft1 ingested via watcher")
+	}
+	if !rf1.BaseExists || !rf1.BaseUnavailable {
+		t.Fatalf("expected untracked draft1 BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rf1.BaseExists, rf1.BaseUnavailable)
+	}
+	if _, _, cached := app.agentReview.Baselines.Get(draft1Canon); cached {
+		t.Fatal("must not cache false-new baseline for untracked draft without pre-edit snapshot")
+	}
+	if err := app.doRejectReviewFile(rf1); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse deleting untracked draft1")
+	}
+	if got, err := os.ReadFile(draft1); err != nil || string(got) != mod1 {
+		t.Fatalf("untracked user draft1 was deleted or altered: err=%v got=%q", err, string(got))
+	}
+
+	// Sub-case B: Agent-turn Git sweep (syncGitAgentChangesAsync) also refuses deleting untracked draft2.
+	mod2 := "sweep draft line 1\nagent sweep line\n"
+	if err := os.WriteFile(draft2, []byte(mod2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Sub-case D setup: draft3 has an explicit pre-captured baseline before edit.
+	draft3Canon := app.canonicalReviewPath(draft3)
+	app.agentReview.Baselines.Capture(draft3Canon, "snap draft v1\n", true)
+	mod3 := "snap draft v1\nagent edit\n"
+	if err := os.WriteFile(draft3, []byte(mod3), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Sub-case C setup: ACP WriteTextFile creates a confirmed brand-new untracked file.
+	acpNew := filepath.Join(root, "acp_brand_new.go")
+	acpNewBody := "package demo\nfunc createdByACP() {}\n"
+	if err := os.WriteFile(acpNew, []byte(acpNewBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWritten(acpNew, "", false, acpNewBody, "Claude")
+
+	// Trigger watcher on acpNew and full Git sweep across all untracked files.
+	app.onExternalWatchEvents([]workspace.WatchEvent{{Path: acpNew, Op: workspace.WatchWrite}})
+	app.syncGitAgentChangesAsync(review.SourceTerminalAgent, "Codex", false)
+
+	draft2Canon := app.canonicalReviewPath(draft2)
+	acpNewCanon := app.canonicalReviewPath(acpNew)
+	sweepDeadline := time.Now().Add(5 * time.Second)
+	for (app.agentReview.Session.FileByPath(draft2Canon) == nil || app.agentReview.Session.FileByPath(draft3Canon) == nil) && time.Now().Before(sweepDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	// Drain any remaining posted callbacks.
+	drainEnd := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(drainEnd) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	rf2 := app.agentReview.Session.FileByPath(draft2Canon)
+	if rf2 == nil {
+		t.Fatal("expected untracked draft2 ingested via syncGitAgentChangesAsync")
+	}
+	if !rf2.BaseExists || !rf2.BaseUnavailable {
+		t.Fatalf("expected Git sweep untracked draft2 BaseExists=true BaseUnavailable=true, got BaseExists=%v BaseUnavailable=%v", rf2.BaseExists, rf2.BaseUnavailable)
+	}
+	if err := app.doRejectReviewFile(rf2); err == nil {
+		t.Fatal("expected doRejectReviewFile to refuse deleting Git-sweep untracked draft2")
+	}
+	if got, err := os.ReadFile(draft2); err != nil || string(got) != mod2 {
+		t.Fatalf("untracked user draft2 was deleted or altered: err=%v got=%q", err, string(got))
+	}
+
+	// Confirmed ACP-created untracked file MUST remain BaseExists=false, BaseUnavailable=false and deletable on Reject.
+	rfNew := app.agentReview.Session.FileByPath(acpNewCanon)
+	if rfNew == nil || rfNew.BaseExists || rfNew.BaseUnavailable {
+		t.Fatalf("expected ACP-created untracked file to keep BaseExists=false BaseUnavailable=false after watcher+Git sweep, got %+v", rfNew)
+	}
+	if err := app.doRejectReviewFile(rfNew); err != nil {
+		t.Fatalf("expected confirmed ACP-created file to be deletable on Reject: %v", err)
+	}
+	if _, err := os.Stat(acpNew); !os.IsNotExist(err) {
+		t.Fatalf("expected confirmed ACP-created file deleted after Reject, err=%v", err)
+	}
+
+	// Pre-snapshotted untracked draft3 MUST revert to its captured baseline ("snap draft v1\n") without deleting it.
+	rf3 := app.agentReview.Session.FileByPath(draft3Canon)
+	if rf3 == nil || !rf3.BaseExists || rf3.BaseUnavailable || rf3.BaseText != "snap draft v1\n" {
+		t.Fatalf("expected pre-snapshotted draft3 to use captured baseline, got %+v", rf3)
+	}
+	if err := app.doRejectReviewFile(rf3); err != nil {
+		t.Fatalf("expected pre-snapshotted draft3 reject to revert cleanly: %v", err)
+	}
+	if got, err := os.ReadFile(draft3); err != nil || string(got) != "snap draft v1\n" {
+		t.Fatalf("expected draft3 reverted to v1, err=%v got=%q", err, string(got))
+	}
+}
+
+type gatedRemoteFileStore struct {
+	*mappedRemoteFileStore
+	mu       sync.Mutex
+	gatePath string
+	onRead   func(callNum int, path string)
+	calls    map[string]int
+}
+
+func (s *gatedRemoteFileStore) OpenData(path string) (string, []byte, bool, editor.DiskState, error) {
+	resolved, data, exists, st, err := s.mappedRemoteFileStore.OpenData(path)
+	s.mu.Lock()
+	if s.calls == nil {
+		s.calls = make(map[string]int)
+	}
+	s.calls[path]++
+	n := s.calls[path]
+	cb := s.onRead
+	gate := s.gatePath
+	s.mu.Unlock()
+	if cb != nil && (gate == "" || path == gate) {
+		cb(n, path)
+	}
+	return resolved, data, exists, st, err
+}
+
+type fakeRemoteGatedBackend struct {
+	*fakeRemoteNonGitBackend
+	gated editor.FileStore
+}
+
+func (b *fakeRemoteGatedBackend) FileStore() editor.FileStore { return b.gated }
+
+func TestReviewFix30_OutOfOrderRemoteWatchBatchesNeverOverwriteNewerSnapshot(t *testing.T) {
+	backingDir := t.TempDir()
+	backingApp := filepath.Join(backingDir, "app.go")
+	backingOther := filepath.Join(backingDir, "other.go")
+	v1 := "package demo\nfunc version() int { return 1 }\n"
+	v2 := "package demo\nfunc version() int { return 2 }\n"
+	v3 := "package demo\nfunc version() int { return 3 }\n"
+	otherBody := "package demo\nfunc other() {}\n"
+	if err := os.WriteFile(backingApp, []byte(v1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backingOther, []byte(otherBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteRoot := "/remote-order/proj"
+	remoteApp := remoteRoot + "/app.go"
+	remoteOther := remoteRoot + "/other.go"
+	pathMap := map[string]string{
+		remoteApp:   backingApp,
+		remoteOther: backingOther,
+	}
+
+	firstReadDone := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	thirdReadDone := make(chan struct{})
+	releaseThird := make(chan struct{})
+
+	app, _ := testAppAt(t, backingDir, "")
+	baseStore := &mappedRemoteFileStore{local: app.ws.FileStore(), pathMap: pathMap}
+	gatedStore := &gatedRemoteFileStore{
+		mappedRemoteFileStore: baseStore,
+		gatePath:              remoteApp,
+		onRead: func(callNum int, _ string) {
+			switch callNum {
+			case 1:
+				close(firstReadDone)
+				<-releaseFirst
+			case 3:
+				close(thirdReadDone)
+				<-releaseThird
+			}
+		},
+	}
+	baseRemote := &fakeRemoteNonGitBackend{
+		Backend: app.ws,
+		store:   baseStore,
+		pathMap: pathMap,
+	}
+	app.ws = &fakeRemoteGatedBackend{
+		fakeRemoteNonGitBackend: baseRemote,
+		gated:                   gatedStore,
+	}
+	app.root = remoteRoot
+	app.git = gitservice.Status{}
+	app.ensureACP().state = acp.StatePrompting
+	app.acp.agentName = "Claude"
+
+	// Batch 1 reads old v1 for app.go (plus independent other.go) and stalls before returning.
+	app.onExternalWatchEvents([]workspace.WatchEvent{
+		{Path: remoteApp, Op: workspace.WatchWrite},
+		{Path: remoteOther, Op: workspace.WatchWrite},
+	})
+	select {
+	case <-firstReadDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for batch 1 to read v1")
+	}
+
+	// Disk advances to v2 and Batch 2 arrives and completes first.
+	if err := os.WriteFile(backingApp, []byte(v2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onExternalWatchEvents([]workspace.WatchEvent{
+		{Path: remoteApp, Op: workspace.WatchWrite},
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rf := app.agentReview.Session.FileByPath(remoteApp); rf != nil && rf.CurrText == v2 {
+			break
+		}
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	if rf := app.agentReview.Session.FileByPath(remoteApp); rf == nil || rf.CurrText != v2 {
+		t.Fatalf("expected batch 2 to display v2 first, got %+v", rf)
+	}
+
+	// Release stalled Batch 1; wait until its independent other.go entry lands in review
+	// (proving Batch 1's UI callback actually executed).
+	close(releaseFirst)
+	batch1Deadline := time.Now().Add(5 * time.Second)
+	for app.agentReview.Session.FileByPath(remoteOther) == nil && time.Now().Before(batch1Deadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	if rfOther := app.agentReview.Session.FileByPath(remoteOther); rfOther == nil || rfOther.CurrText != otherBody {
+		t.Fatalf("expected unrelated other.go from batch 1 still applied, got %+v", rfOther)
+	}
+	rfApp := app.agentReview.Session.FileByPath(remoteApp)
+	if rfApp == nil || rfApp.CurrText != v2 {
+		t.Fatalf("stale batch 1 overwrote newer v2 snapshot on app.go: got %q, want %q", rfApp.CurrText, v2)
+	}
+	if snap, ok := app.agentReview.SnapshotHashes[canonicalReviewKey(remoteApp)]; !ok || snap.hash != sha256.Sum256([]byte(v2)) {
+		t.Fatalf("expected SnapshotHashes for app.go to remain at v2, got ok=%v", ok)
+	}
+
+	// Sub-case B: Stalled watcher Batch 3 reading v2 must also not overwrite a newer synchronous ACP write v3.
+	app.onExternalWatchEvents([]workspace.WatchEvent{
+		{Path: remoteApp, Op: workspace.WatchWrite},
+	})
+	select {
+	case <-thirdReadDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for batch 3 to read v2")
+	}
+	if err := os.WriteFile(backingApp, []byte(v3), 0644); err != nil {
+		t.Fatal(err)
+	}
+	app.onACPFileWrittenWithState(remoteApp, v2, true, true, v3, false, false, "Claude", editor.DiskState{Hash: sha256.Sum256([]byte(v3))})
+	close(releaseThird)
+	drainDeadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(drainDeadline) {
+		select {
+		case fn := <-app.updates:
+			fn()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	rfApp = app.agentReview.Session.FileByPath(remoteApp)
+	if rfApp == nil || rfApp.CurrText != v3 {
+		t.Fatalf("stale batch 3 overwrote newer ACP write v3: got %q, want %q", rfApp.CurrText, v3)
 	}
 }

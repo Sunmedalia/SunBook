@@ -117,6 +117,9 @@ func (acc acceptedTurnState) matches(exists, isBinary, hasText bool, currText st
 
 type agentReviewState struct {
 	Active             bool
+	ResetGen           uint64
+	NextFileSeq        uint64
+	AppliedFileSeqs    map[string]uint64
 	Session            *review.Session
 	SelfWrites         *review.SelfWriteTracker
 	Baselines          *review.BaselineCache
@@ -157,9 +160,43 @@ type agentReviewState struct {
 	LastAgentProbe      time.Time
 }
 
+func (st *agentReviewState) nextFileSeq() uint64 {
+	if st == nil {
+		return 0
+	}
+	st.NextFileSeq++
+	return st.NextFileSeq
+}
+
+func (st *agentReviewState) markFileApplied(key string, seq uint64) {
+	if st == nil || key == "" || seq == 0 {
+		return
+	}
+	if st.AppliedFileSeqs == nil {
+		st.AppliedFileSeqs = make(map[string]uint64)
+	}
+	if seq > st.AppliedFileSeqs[key] {
+		st.AppliedFileSeqs[key] = seq
+	}
+}
+
+func (st *agentReviewState) advanceFileSeq(key string) uint64 {
+	seq := st.nextFileSeq()
+	st.markFileApplied(key, seq)
+	return seq
+}
+
+func (st *agentReviewState) isStaleFileSeq(key string, seq uint64) bool {
+	if st == nil || key == "" || seq == 0 {
+		return false
+	}
+	return seq < st.AppliedFileSeqs[key]
+}
+
 func (a *App) ensureAgentReview() *agentReviewState {
 	if a.agentReview == nil {
 		a.agentReview = &agentReviewState{
+			AppliedFileSeqs:    make(map[string]uint64),
 			Session:            review.NewSession("default", review.SourceACP, ""),
 			SelfWrites:         review.NewSelfWriteTracker(4 * time.Second),
 			Baselines:          review.NewBaselineCache(32 << 20),
@@ -291,7 +328,9 @@ func (a *App) onAgentReviewDocumentClosed(d *editor.Document) {
 			rf.ExternalConflict = false
 			rf.Recompute(diskText, true)
 		}
-		delete(st.Highlights, canonicalReviewKey(canon))
+		key := canonicalReviewKey(canon)
+		st.advanceFileSeq(key)
+		delete(st.Highlights, key)
 		st.Session.PruneClean()
 		if st.Active {
 			a.rebuildReviewRows()
@@ -317,6 +356,7 @@ func (a *App) recordSelfWrite(path string, content []byte) {
 	}
 	st := a.ensureAgentReview()
 	st.SelfWrites.Record(path, content)
+	st.advanceFileSeq(canonicalReviewKey(a.canonicalReviewPath(path)))
 }
 
 func (a *App) recordSelfWriteDoc(d *editor.Document) {
@@ -365,6 +405,8 @@ func (a *App) resetAgentReview() {
 		return
 	}
 	st := a.agentReview
+	st.ResetGen++
+	clear(st.AppliedFileSeqs)
 	st.Active = false
 	st.Editing = false
 	st.EditPath = ""
@@ -612,6 +654,7 @@ func (a *App) onACPFileWrittenWithState(absPath, diskBase string, diskExists, di
 				st.SnapshotHashes = make(map[string]acceptedTurnState)
 			}
 			st.SnapshotHashes[key] = newTextSnapshotHash(newContent, rawHash, hasRawHash)
+			st.advanceFileSeq(key)
 			a.addReviewWatchHint(absPath)
 			if st.Active {
 				a.rebuildReviewRows()
@@ -656,6 +699,7 @@ func (a *App) onACPFileWrittenWithState(absPath, diskBase string, diskExists, di
 			st.SnapshotHashes = make(map[string]acceptedTurnState)
 		}
 		st.SnapshotHashes[key] = newTextSnapshotHash(newContent, rawHash, hasRawHash)
+		st.advanceFileSeq(key)
 		delete(st.AcceptedTurnHashes, key)
 		delete(st.Highlights, key)
 	}
@@ -692,6 +736,8 @@ func (a *App) onACPToolDiff(rawPath, oldText string, oldExists bool, newText, ag
 	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, decodedNew, true, review.SourceACP, agentName)
 	if rf != nil {
 		key := canonicalReviewKey(absPath)
+		toolSeq := st.advanceFileSeq(key)
+		reviewGen := st.ResetGen
 		if st.SnapshotHashes == nil {
 			st.SnapshotHashes = make(map[string]acceptedTurnState)
 		}
@@ -722,7 +768,7 @@ func (a *App) onACPToolDiff(rawPath, oldText string, oldExists bool, newText, ag
 						return
 					}
 					a.post(func() {
-						if a.workspaceGen != wsGen || a.agentReview == nil {
+						if a.workspaceGen != wsGen || a.agentReview == nil || a.agentReview.ResetGen != reviewGen || a.agentReview.isStaleFileSeq(key, toolSeq) {
 							return
 						}
 						if cur, ok := a.agentReview.SnapshotHashes[key]; ok && cur.exists && cur.isText && cur.hash == newTextHash && !cur.hasRawHash {
@@ -760,15 +806,18 @@ func (a *App) onExternalOpenDocReloaded(d *editor.Document, prevText string, pre
 	if !active && st.Session.FileByPath(d.Path) == nil {
 		return
 	}
+	canon := a.canonicalReviewPath(d.Path)
+	key := canonicalReviewKey(canon)
 	baseText, baseExists := prevText, prevExists
-	if cached, cExists, ok := st.Baselines.Get(d.Path); ok {
+	if cached, cExists, ok := st.Baselines.Get(canon); ok {
 		baseText, baseExists = cached, cExists
 	} else {
-		st.Baselines.Capture(d.Path, baseText, baseExists)
+		st.Baselines.Capture(canon, baseText, baseExists)
 	}
-	st.Docs[canonicalReviewKey(d.Path)] = d
-	st.Session.UpsertFile(d.Path, a.workspaceRelPath(d.Path), baseText, baseExists, newText, true, src, agentName)
-	delete(st.Highlights, canonicalReviewKey(d.Path))
+	st.Docs[key] = d
+	st.Session.UpsertFile(canon, a.workspaceRelPath(canon), baseText, baseExists, newText, true, src, agentName)
+	st.advanceFileSeq(key)
+	delete(st.Highlights, key)
 	if st.Active {
 		a.rebuildReviewRows()
 	}
@@ -787,11 +836,13 @@ func (a *App) onExternalDirtyDocConflict(d *editor.Document) {
 	if !active && st.Session.FileByPath(canon) == nil {
 		return
 	}
+	key := canonicalReviewKey(canon)
 	rf := st.Session.UpsertFile(canon, a.workspaceRelPath(canon), d.Buffer.String(), d.Exists, d.Buffer.String(), true, src, agentName)
 	if rf != nil {
 		rf.ExternalConflict = true
 	}
-	st.Docs[canonicalReviewKey(canon)] = d
+	st.Docs[key] = d
+	st.advanceFileSeq(key)
 	if st.Active {
 		a.rebuildReviewRows()
 	}
@@ -843,7 +894,9 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 		}
 	}
 	wsGen := a.workspaceGen
+	reviewGen := st.ResetGen
 	var candidates []workspace.WatchEvent
+	seenCandidate := make(map[string]int, len(events))
 	for _, ev := range events {
 		if ev.Path == "" {
 			continue
@@ -855,6 +908,17 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 		} else if hasIgnoredWatchSegment(a.root, ev.Path) {
 			continue
 		}
+		var dedupKey string
+		if remotePOSIX {
+			dedupKey = stdpath.Clean(ev.Path)
+		} else {
+			dedupKey = canonicalReviewKey(ev.Path)
+		}
+		if idx, exists := seenCandidate[dedupKey]; exists {
+			candidates[idx] = ev
+			continue
+		}
+		seenCandidate[dedupKey] = len(candidates)
 		candidates = append(candidates, ev)
 		if len(candidates) >= 64 {
 			break
@@ -863,6 +927,7 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 	if len(candidates) == 0 {
 		return
 	}
+	batchSeq := st.nextFileSeq()
 
 	type inspectedChange struct {
 		absPath             string
@@ -1101,6 +1166,15 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 								ic.gitConfirmedTracked = true
 								ic.baseUnavailable = true
 								ic.baseUnavailableMsg = "Git baseline exceeds 1 MiB limit or could not be read; use Git to revert"
+							} else if ic.currExists {
+								// Git "??" only indicates an untracked path, NOT that the file
+								// was absent before the agent edited it (it may be a pre-existing
+								// untracked user draft). Leave gitConfirmedTracked=false so a
+								// pre-captured ("", false) baseline (e.g., ACP WriteTextFile) is
+								// honored while unknown untracked files fail closed with Reject disabled.
+								ic.gitTracked = true
+								ic.baseUnavailable = true
+								ic.baseUnavailableMsg = "Untracked file has no Git baseline or pre-edit snapshot; destructive Reject disabled"
 							}
 						} else if ic.currExists {
 							// Existing file not reported as untracked (e.g., clean tracked >1 MiB
@@ -1130,13 +1204,16 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 			return
 		}
 		a.post(func() {
-			if a.workspaceGen != wsGen || a.agentReview == nil {
+			if a.workspaceGen != wsGen || a.agentReview == nil || a.agentReview.ResetGen != reviewGen {
 				return
 			}
 			updated := false
 			for _, ic := range changes {
 				canon := a.canonicalReviewPath(ic.absPath)
 				key := canonicalReviewKey(canon)
+				if st.isStaleFileSeq(key, batchSeq) {
+					continue
+				}
 				// Never clobber an open dirty document with external disk content.
 				var dirtyDoc *editor.Document
 				for _, d := range a.docs {
@@ -1147,16 +1224,19 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 				}
 				if dirtyDoc != nil {
 					a.onExternalDirtyDocConflict(dirtyDoc)
+					st.markFileApplied(key, batchSeq)
 					updated = true
 					continue
 				}
 				existing := st.Session.FileByPath(canon)
 				if ic.skip && existing == nil {
+					st.markFileApplied(key, batchSeq)
 					continue
 				}
 				if existing == nil {
 					hasText := !ic.binary && (!ic.tooLarge || ic.currText != "")
 					if acc, ok := st.AcceptedTurnHashes[key]; ok && acc.matches(ic.currExists, ic.binary, hasText, ic.currText, ic.currHash, ic.hasCurrHash) {
+						st.markFileApplied(key, batchSeq)
 						continue
 					}
 				}
@@ -1173,15 +1253,18 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 						baseUnavailableMsg = ""
 					}
 				} else if existing != nil {
-					baseText, baseExists = existing.BaseText, existing.BaseExists
-					baseUnavailable = existing.BaseUnavailable
-					if existing.BaseUnavailableMsg != "" {
-						baseUnavailableMsg = existing.BaseUnavailableMsg
+					if !(ic.gitConfirmedTracked && baseUnavailable && !existing.BaseExists && existing.BaseText == "") {
+						baseText, baseExists = existing.BaseText, existing.BaseExists
+						baseUnavailable = existing.BaseUnavailable
+						if existing.BaseUnavailableMsg != "" {
+							baseUnavailableMsg = existing.BaseUnavailableMsg
+						}
 					}
 				} else if !baseUnavailable {
 					st.Baselines.Capture(canon, baseText, baseExists)
 				}
 				if !ic.binary && !ic.tooLarge && !baseUnavailable && baseText == ic.currText && baseExists == ic.currExists && existing == nil {
+					st.markFileApplied(key, batchSeq)
 					continue
 				}
 				rf := st.Session.UpsertFile(canon, ic.relPath, baseText, baseExists, ic.currText, ic.currExists, src, agentName)
@@ -1210,6 +1293,7 @@ func (a *App) onExternalWatchEvents(events []workspace.WatchEvent) {
 					} else if ic.hasCurrHash {
 						st.SnapshotHashes[key] = acceptedTurnState{exists: true, isText: false, hash: ic.currHash, rawHash: ic.currHash, hasRawHash: true}
 					}
+					st.markFileApplied(key, batchSeq)
 					delete(st.AcceptedTurnHashes, key)
 					delete(st.Highlights, key)
 					updated = true
@@ -1318,6 +1402,7 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 		return
 	}
 	ws := a.workspace()
+	remotePOSIX := a.usesRemotePOSIXPaths()
 	root := a.root
 	gitRoot := a.resolvedGitRoot()
 	if gitRoot == "" {
@@ -1325,6 +1410,8 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 	}
 	wsGen := a.workspaceGen
 	st := a.ensureAgentReview()
+	reviewGen := st.ResetGen
+	batchSeq := st.nextFileSeq()
 	baselineMode := st.BaselineMode
 	if baselineMode == "" {
 		baselineMode = "turn"
@@ -1351,45 +1438,58 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 			return
 		}
 		type gitLoadedFile struct {
-			absPath            string
-			relPath            string
-			baseText           string
-			baseExists         bool
-			baseUnavailable    bool
-			baseUnavailableMsg string
-			currText           string
-			currExists         bool
-			currHash           [32]byte
-			binary             bool
-			tooLarge           bool
-			preExisted         bool
+			absPath             string
+			relPath             string
+			baseText            string
+			baseExists          bool
+			gitConfirmedTracked bool
+			baseUnavailable     bool
+			baseUnavailableMsg  string
+			currText            string
+			currExists          bool
+			currHash            [32]byte
+			binary              bool
+			tooLarge            bool
+			preExisted          bool
 		}
 		var loaded []gitLoadedFile
 		for _, f := range status.Files {
 			if len(loaded) >= 64 {
 				break
 			}
-			absPath := filepath.Join(status.Root, filepath.FromSlash(f.Path))
-			relPath := f.Path
-			// Determine whether a baseline exists in Git independently of ReadBaseContent's
-			// 1 MiB gutter cap so large tracked files are NEVER misclassified as untracked
-			// new files and deleted by Reject File.
-			var baseExists bool
-			switch {
-			case f.Untracked():
-				baseExists = false
-			case baselineMode == "index":
-				baseExists = f.Index != "D"
-			case baselineMode == "head":
-				baseExists = f.Index != "A"
-			default: // "turn": HEAD or staged index
-				baseExists = true
+			var absPath string
+			if remotePOSIX {
+				absPath = stdpath.Join(stdpath.Clean(status.Root), f.Path)
+			} else {
+				absPath = filepath.Join(status.Root, filepath.FromSlash(f.Path))
 			}
-
+			relPath := f.Path
+			// Separate "untracked in Git (??)" from "proven absent before agent edit",
+			// and determine tracked baseline existence independently of ReadBaseContent's
+			// 1 MiB gutter cap so neither pre-existing untracked drafts nor large tracked
+			// files can be deleted by Reject File.
+			var baseExists bool
+			var gitConfirmedTracked bool
 			var baseText string
 			var baseUnavailable bool
 			var baseUnavailableMsg string
-			if baseExists {
+			switch {
+			case f.Untracked():
+				baseExists = true
+				baseUnavailable = true
+				baseUnavailableMsg = "Untracked file has no Git baseline or pre-edit snapshot; destructive Reject disabled"
+			case baselineMode == "index":
+				gitConfirmedTracked = true
+				baseExists = f.Index != "D"
+			case baselineMode == "head":
+				gitConfirmedTracked = true
+				baseExists = f.Index != "A"
+			default: // "turn": HEAD or staged index
+				gitConfirmedTracked = true
+				baseExists = true
+			}
+
+			if baseExists && !baseUnavailable {
 				switch baselineMode {
 				case "index":
 					cmp, cerr := ws.GitCompare(ctx, status.Root, f, false)
@@ -1429,33 +1529,40 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 					}
 				}
 			}
+			if f.Untracked() && !currExists {
+				continue
+			}
 			if !binary && !tooLarge && !baseUnavailable && baseText == currText && baseExists == currExists {
 				continue
 			}
 			_, preExisted := preTurnCopy[f.Path]
 			loaded = append(loaded, gitLoadedFile{
-				absPath:            absPath,
-				relPath:            relPath,
-				baseText:           baseText,
-				baseExists:         baseExists,
-				baseUnavailable:    baseUnavailable,
-				baseUnavailableMsg: baseUnavailableMsg,
-				currText:           currText,
-				currExists:         currExists,
-				currHash:           currHash,
-				binary:             binary,
-				tooLarge:           tooLarge,
-				preExisted:         preExisted,
+				absPath:             absPath,
+				relPath:             relPath,
+				baseText:            baseText,
+				baseExists:          baseExists,
+				gitConfirmedTracked: gitConfirmedTracked,
+				baseUnavailable:     baseUnavailable,
+				baseUnavailableMsg:  baseUnavailableMsg,
+				currText:            currText,
+				currExists:          currExists,
+				currHash:            currHash,
+				binary:              binary,
+				tooLarge:            tooLarge,
+				preExisted:          preExisted,
 			})
 		}
 
 		a.post(func() {
-			if a.workspaceGen != wsGen {
+			if a.workspaceGen != wsGen || a.agentReview == nil || a.agentReview.ResetGen != reviewGen {
 				return
 			}
 			for _, lf := range loaded {
 				canon := a.canonicalReviewPath(lf.absPath)
 				key := canonicalReviewKey(canon)
+				if st.isStaleFileSeq(key, batchSeq) {
+					continue
+				}
 				baseText, baseExists := lf.baseText, lf.baseExists
 				baseUnavailable, baseUnavailableMsg := lf.baseUnavailable, lf.baseUnavailableMsg
 				if baselineMode == "turn" {
@@ -1463,12 +1570,13 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 						hasText := !lf.binary && (!lf.tooLarge || lf.currText != "")
 						if acc, ok := st.AcceptedTurnHashes[key]; ok && acc.matches(lf.currExists, lf.binary, hasText, lf.currText, lf.currHash, true) {
 							// File was already accepted and has not changed on disk since acceptance.
+							st.markFileApplied(key, batchSeq)
 							continue
 						}
 					}
 					if cached, cExists, ok := st.Baselines.Get(canon); ok {
 						// Never let a stale false-untracked ("", false) override a Git-tracked file.
-						if baseUnavailable && baseExists && !cExists && cached == "" {
+						if lf.gitConfirmedTracked && baseUnavailable && baseExists && !cExists && cached == "" {
 							st.Baselines.Delete(canon)
 						} else {
 							baseText, baseExists = cached, cExists
@@ -1476,11 +1584,21 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 							// If content already matches the captured/accepted turn baseline,
 							// skip re-listing it during auto-sync.
 							if !openAfter && !lf.binary && !lf.tooLarge && baseText == lf.currText && baseExists == lf.currExists {
+								st.markFileApplied(key, batchSeq)
 								continue
 							}
 						}
+					} else if existing := st.Session.FileByPath(canon); existing != nil && !existing.BaseUnavailable &&
+						!(lf.gitConfirmedTracked && baseUnavailable && baseExists && !existing.BaseExists && existing.BaseText == "") {
+						baseText, baseExists = existing.BaseText, existing.BaseExists
+						baseUnavailable, baseUnavailableMsg = false, ""
+						if !openAfter && !lf.binary && !lf.tooLarge && baseText == lf.currText && baseExists == lf.currExists {
+							st.markFileApplied(key, batchSeq)
+							continue
+						}
 					} else if !openAfter && len(preTurnCopy) > 0 && lf.preExisted && st.Session.FileByPath(canon) == nil {
 						// Pre-existing dirty file not touched by this turn.
+						st.markFileApplied(key, batchSeq)
 						continue
 					}
 				}
@@ -1513,6 +1631,7 @@ func (a *App) syncGitAgentChangesAsync(src review.Source, agentName string, open
 					} else {
 						st.SnapshotHashes[key] = acceptedTurnState{exists: true, isText: false, hash: lf.currHash, rawHash: lf.currHash, hasRawHash: true}
 					}
+					st.markFileApplied(key, batchSeq)
 					delete(st.Highlights, key)
 				}
 			}
@@ -1683,6 +1802,7 @@ func (a *App) recordAcceptedReviewFile(rf *review.File, wasBinary, wasBaseUnavai
 	st := a.agentReview
 	canon := a.canonicalReviewPath(rf.AbsPath)
 	key := canonicalReviewKey(canon)
+	st.advanceFileSeq(key)
 	if !wasBinary && !wasBaseUnavailable && !rf.TooLarge {
 		st.Baselines.Set(canon, rf.BaseText, rf.BaseExists)
 	} else {
@@ -1804,6 +1924,7 @@ func (a *App) reviewUndoAccept() {
 				st.Baselines.Set(rf.AbsPath, entry.PrevBaseText, entry.PrevBaseExists)
 			}
 			key := canonicalReviewKey(rf.AbsPath)
+			st.advanceFileSeq(key)
 			delete(st.AcceptedTurnHashes, key)
 			delete(st.Highlights, key)
 			a.rebuildReviewRows()
@@ -1831,6 +1952,7 @@ func (a *App) reviewUndoAccept() {
 			st.Baselines.Set(rf.AbsPath, rf.BaseText, rf.BaseExists)
 		}
 		key := canonicalReviewKey(rf.AbsPath)
+		st.advanceFileSeq(key)
 		delete(st.AcceptedTurnHashes, key)
 		delete(st.Highlights, key)
 		a.rebuildReviewRows()
@@ -2010,6 +2132,7 @@ func (a *App) reviewRejectCurrentHunk() {
 				st.Baselines.Delete(path)
 				delete(st.AcceptedTurnHashes, key)
 				delete(st.SnapshotHashes, key)
+				st.advanceFileSeq(key)
 				a.rebuildReviewRows()
 				a.clampReviewSelection()
 				a.refreshGit()
@@ -2039,7 +2162,8 @@ func (a *App) reviewRejectCurrentHunk() {
 			}},
 		})
 		rf.Recompute(nextText, true)
-		delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
+		st.advanceFileSeq(key)
+		delete(st.Highlights, key)
 		a.rebuildReviewRows()
 		a.syncDaemonState(false)
 		return
@@ -2073,7 +2197,8 @@ func (a *App) reviewRejectCurrentHunk() {
 		a.notify("Rejected hunk in buffer (unsaved · Ctrl+S to save, Ctrl+Z to undo)")
 	}
 	rf.Recompute(nextText, true)
-	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
+	st.advanceFileSeq(key)
+	delete(st.Highlights, key)
 	st.Session.PruneClean()
 	a.rebuildReviewRows()
 	a.clampReviewSelection()
@@ -2249,7 +2374,9 @@ func (a *App) refreshReviewFileFromLiveDisk(rf *review.File, doc *editor.Documen
 	if !exists {
 		rf.Recompute("", false)
 		if a.agentReview != nil {
-			delete(a.agentReview.Highlights, canonicalReviewKey(rf.AbsPath))
+			key := canonicalReviewKey(rf.AbsPath)
+			a.agentReview.advanceFileSeq(key)
+			delete(a.agentReview.Highlights, key)
 		}
 		return
 	}
@@ -2315,6 +2442,7 @@ func (a *App) refreshReviewFileAfterDiskChange(rf *review.File, diskText string,
 	} else {
 		st.SnapshotHashes[key] = newTextSnapshotHash(diskText, diskState.Hash, diskState.Hash != ([32]byte{}))
 	}
+	st.advanceFileSeq(key)
 	delete(st.Highlights, key)
 }
 
@@ -2384,6 +2512,7 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string, e
 		st.Baselines.Delete(rf.AbsPath)
 		delete(st.AcceptedTurnHashes, key)
 		delete(st.SnapshotHashes, key)
+		st.advanceFileSeq(key)
 		a.scanTree()
 		return nil
 	}
@@ -2461,6 +2590,7 @@ func (a *App) doRejectReviewFileExpected(rf *review.File, expectedText string, e
 	}
 	rf.ExternalConflict = false
 	rf.Recompute(doc.Buffer.String(), true)
+	st.advanceFileSeq(key)
 	delete(st.Highlights, key)
 	return saveErr
 }
@@ -2581,7 +2711,9 @@ func (a *App) reviewResolveConflict(loadDisk bool) {
 		st.Session.PruneClean()
 		a.notify("Kept your unsaved editor buffer for " + rf.RelPath)
 	}
-	delete(st.Highlights, canonicalReviewKey(rf.AbsPath))
+	key := canonicalReviewKey(rf.AbsPath)
+	st.advanceFileSeq(key)
+	delete(st.Highlights, key)
 	a.rebuildReviewRows()
 	a.clampReviewSelection()
 	if len(st.Session.Files) == 0 {
