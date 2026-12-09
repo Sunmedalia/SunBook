@@ -16,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"sunbook/internal/acp"
+	"sunbook/internal/agent/harness"
+	"sunbook/internal/agent/llm"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/review"
@@ -186,11 +188,24 @@ type acpState struct {
 	composerRect rect
 	inputRect    rect
 
-	// Connection & ACP session state.
-	agentID           string
-	agentName         string
-	agentCfg          config.AgentConfig
-	client            *acp.Client
+	// Connection & ACP / Native Agent session state.
+	agentID          string
+	agentName        string
+	agentCfg         config.AgentConfig
+	client           *acp.Client
+	nativeSession    *harness.Session
+	nativeProviderID string
+	nativeModel      string
+	nativeUsage      llm.Usage
+	nativeLastPrompt int
+	nativeCtxWindow  int
+	// nativeHost is the host bridge snapshot (root/backend/read-only) bound to
+	// nativeSession; nativeConfigStale is non-empty when a config hot reload
+	// changed the active provider/model/endpoint/key and the session must be
+	// rebuilt before the next prompt.
+	nativeHost        *uiAgentHost
+	nativeConfigStale string
+	nativeFingerprint string
 	state             acp.SessionState
 	sessionID         string
 	lastSessionID     string
@@ -270,6 +285,9 @@ func (a *App) ensureACP() *acpState {
 }
 
 func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
+	if a.cfg.DefaultAgent == config.NativeAgentID && a.cfg.NativeAgent.IsEnabled() {
+		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
+	}
 	agents := a.cfg.Agents
 	if len(agents) == 0 {
 		agents = config.DefaultAgents()
@@ -279,9 +297,20 @@ func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
 			return id, ag.EffectiveName(id), ag
 		}
 	}
+	if a.cfg.NativeAgent.IsEnabled() {
+		if pid, _, model := config.ResolveActiveNativeProvider(a.cfg.NativeAgent, a.cfg.AgentSecrets); pid != "" && model != "" {
+			// Prefer SunBook Native when explicitly configured with an API key or when no external ACP preset exists.
+			if key, _ := config.ResolveProviderAPIKey(pid, a.cfg.NativeAgent.Providers[pid], a.cfg.AgentSecrets); key != "" || len(a.cfg.Agents) == 0 {
+				return config.NativeAgentID, fmt.Sprintf("SunBook Native (%s)", model), config.AgentConfig{}
+			}
+		}
+	}
 	resolved := acp.ResolveAgents(agents)
 	if len(resolved) > 0 {
 		return resolved[0].ID, resolved[0].Name, resolved[0].Config
+	}
+	if a.cfg.NativeAgent.IsEnabled() {
+		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 	}
 	return "", "", config.AgentConfig{}
 }
@@ -377,7 +406,37 @@ func (a *App) chooseACPAgent() {
 		probed := acp.ProbeAgents(ctx, agents, ws.LookPath)
 		a.post(func() {
 			a.message = ""
-			items := make([]item, 0, len(probed))
+			items := make([]item, 0, len(probed)+2)
+			if a.cfg.NativeAgent.IsEnabled() {
+				pid, pcfg, mod := config.ResolveActiveNativeProvider(a.cfg.NativeAgent, a.cfg.AgentSecrets)
+				nLabel := "SunBook Native (Built-in)"
+				if st.agentID == config.NativeAgentID {
+					nLabel += " (selected)"
+				}
+				nDetail := "Built-in Go Harness · LSP/AST/Hashline/Checkpoints"
+				if pid != "" && mod != "" {
+					_, ksrc := config.ResolveProviderAPIKey(pid, pcfg, a.cfg.AgentSecrets)
+					kinfo := "configure API key"
+					if ksrc != "" {
+						kinfo = ksrc
+					} else if pid == "ollama" {
+						kinfo = "local"
+					}
+					nDetail = fmt.Sprintf("%s / %s · %s", pcfg.EffectiveName(pid), mod, kinfo)
+				}
+				items = append(items, item{
+					Label:  nLabel,
+					Detail: nDetail,
+					Action: func() {
+						a.selectACPAgent(config.NativeAgentID, "SunBook Native", config.AgentConfig{})
+					},
+				})
+				items = append(items, item{
+					Label:  "Configure SunBook Native Agent…",
+					Detail: "Provider, Model, API Key (0600), Reasoning, Sandbox & Connection Test",
+					Action: a.configureNativeAgent,
+				})
+			}
 			for _, desc := range probed {
 				desc := desc
 				status := "not found on PATH"
@@ -439,8 +498,23 @@ func (a *App) startACPSession(resume bool) {
 		return
 	}
 	st := a.ensureACP()
+	if st.agentID == "" && st.agentCfg.Command == "" {
+		st.agentID, st.agentName, st.agentCfg = a.resolveInitialAgent()
+	}
+	if isNativeAgentID(st.agentID) {
+		resumeID := ""
+		if resume {
+			resumeID = st.lastSessionID
+		}
+		a.startNativeAgentSession(resumeID)
+		return
+	}
 	if st.agentCfg.Command == "" {
 		st.agentID, st.agentName, st.agentCfg = a.resolveInitialAgent()
+	}
+	if isNativeAgentID(st.agentID) {
+		a.startNativeAgentSession("")
+		return
 	}
 	if st.agentCfg.Command == "" {
 		a.notify("No ACP agent configured")
@@ -601,6 +675,14 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
 	}
+	if st.nativeSession != nil {
+		// Cancel the in-flight native turn first; the session is then closed and
+		// released below together with approvals, exec grants, terminals, and
+		// state so a native stop tears down exactly like an ACP stop.
+		st.nativeSession.Cancel()
+	}
+	st.nativeHost = nil
+	st.nativeConfigStale = ""
 	if st.approvals != nil {
 		st.approvals.Reset()
 	}
@@ -609,6 +691,15 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	st.execPermMu.Unlock()
 	st.permMinimized = false
 	a.releaseAllACPTerminals()
+	if st.nativeSession != nil {
+		ns := st.nativeSession
+		st.nativeSession = nil
+		if syncClose {
+			ns.Close()
+		} else {
+			go ns.Close()
+		}
+	}
 	if st.client != nil {
 		cl := st.client
 		st.client = nil
@@ -694,6 +785,10 @@ func (a *App) newACPSession() {
 	st.scrollTop = 0
 	st.autoFollow = true
 	st.lastSessionID = ""
+	if isNativeAgentID(st.agentID) {
+		a.startNativeAgentSession("")
+		return
+	}
 	if st.client == nil || !st.state.Active() {
 		a.startACPSession(false)
 		return
@@ -738,6 +833,10 @@ func (a *App) sendACPPrompt() {
 	st := a.ensureACP()
 	promptText := strings.TrimSpace(st.input)
 	if promptText == "" {
+		return
+	}
+	if isNativeAgentID(st.agentID) {
+		a.sendNativeAgentPrompt(promptText)
 		return
 	}
 	if st.state == acp.StateAuthRequired {
@@ -831,6 +930,15 @@ func (a *App) cancelACPTurn() {
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
 	}
+	if st.nativeSession != nil {
+		st.nativeSession.Cancel()
+		if st.turnCancel != nil {
+			st.turnCancel()
+		}
+		a.invalidate()
+		a.syncDaemonState(false)
+		return
+	}
 	if st.client != nil && st.sessionID != "" {
 		cl, sid := st.client, st.sessionID
 		go func() {
@@ -867,8 +975,8 @@ func (a *App) cancelACPTurn() {
 }
 
 func (a *App) chooseACPMode() {
-	if a.acp == nil || a.acp.client == nil || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
-		a.notify("Active ACP agent does not advertise switchable modes")
+	if a.acp == nil || (a.acp.client == nil && a.acp.nativeSession == nil) || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
+		a.notify("Active agent does not advertise switchable modes")
 		return
 	}
 	st := a.acp
@@ -883,6 +991,22 @@ func (a *App) chooseACPMode() {
 			Label:  lbl,
 			Detail: m.Description,
 			Action: func() {
+				if st.nativeSession == nil && st.client == nil {
+					a.notify("Agent session is no longer active")
+					return
+				}
+				if st.nativeSession != nil {
+					if err := st.nativeSession.SetMode(m.ID); err != nil {
+						a.notify("Switch mode failed: " + err.Error())
+						return
+					}
+					if a.acp != nil && a.acp.modes != nil {
+						a.acp.modes.CurrentModeID = m.ID
+					}
+					a.notify("Native Agent mode switched to " + m.Name)
+					a.invalidate()
+					return
+				}
 				cl, sid, seq := st.client, st.sessionID, st.connectSeq
 				go func() {
 					ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)

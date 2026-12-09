@@ -17,6 +17,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/odvcencio/gotreesitter"
+	"sunbook/internal/agent/llm"
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -128,21 +129,22 @@ type docSyntaxState struct {
 	lastQueryRanges         []syntax.ByteRange
 }
 type App struct {
-	screen            tcell.Screen
-	cfg               config.Config
-	ws                workspace.Backend
-	workspaceGen      uint64
-	localTools        *toolpath.Resolver
-	toolProbeDisabled bool
-	remote            *remoteUIState
-	acp               *acpState
-	agentReview       *agentReviewState
-	selfWritesMu      sync.Mutex
-	selfWrites        *review.SelfWriteTracker
-	localRoot         string
-	root              string
-	readOnly          bool
-	sessionTrusted    []string
+	screen                tcell.Screen
+	cfg                   config.Config
+	ws                    workspace.Backend
+	workspaceGen          uint64
+	localTools            *toolpath.Resolver
+	toolProbeDisabled     bool
+	remote                *remoteUIState
+	acp                   *acpState
+	nativeProviderFactory func(id string, cfg config.LLMProviderConfig, apiKey, proxyURL string) (llm.Provider, error)
+	agentReview           *agentReviewState
+	selfWritesMu          sync.Mutex
+	selfWrites            *review.SelfWriteTracker
+	localRoot             string
+	root                  string
+	readOnly              bool
+	sessionTrusted        []string
 	pluginState
 	updater                                    updaterState
 	ctx                                        context.Context
@@ -388,6 +390,9 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		}
 	} else if !a.restoreSession() {
 		a.addDocument(editor.New())
+	}
+	if len(cfg.LoadWarnings) > 0 {
+		a.notify("Config warning: " + strings.Join(cfg.LoadWarnings, "; "))
 	}
 	return a, nil
 }

@@ -206,7 +206,7 @@ func (c *Config) normalizeAgents() error {
 	if mode := c.AgentReview.DefaultViewMode; mode != "" && mode != "unified" && mode != "split" {
 		return fmt.Errorf("agentReview.defaultViewMode must be unified or split")
 	}
-	if c.DefaultAgent != "" {
+	if c.DefaultAgent != "" && c.DefaultAgent != NativeAgentID {
 		if _, ok := c.Agents[c.DefaultAgent]; !ok {
 			// Keep config load resilient if a user removed a previously saved default agent.
 			c.DefaultAgent = ""

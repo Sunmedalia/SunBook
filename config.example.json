@@ -101,6 +101,46 @@
     "autoAttachContext": true,
     "defaultViewMode": "unified"
   },
+  "nativeAgent": {
+    "defaultProvider": "anthropic",
+    "defaultModel": "claude-sonnet-4-5",
+    "defaultMode": "code",
+    "maxStepsPerTurn": 30,
+    "compactionThreshold": 0.78,
+    "autoLSPVerify": true,
+    "enableRepoMap": true,
+    "sandboxCommands": false,
+    "sensitiveFilePolicy": "confirm",
+    "providers": {
+      "anthropic": {
+        "kind": "anthropic",
+        "name": "Anthropic Claude",
+        "baseURL": "https://api.anthropic.com",
+        "apiKeyEnv": "ANTHROPIC_API_KEY",
+        "defaultModel": "claude-sonnet-4-5"
+      },
+      "openai": {
+        "kind": "openai-responses",
+        "name": "OpenAI",
+        "baseURL": "https://api.openai.com/v1",
+        "apiKeyEnv": "OPENAI_API_KEY",
+        "defaultModel": "gpt-4.1"
+      },
+      "gemini": {
+        "kind": "gemini",
+        "name": "Google Gemini",
+        "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+        "apiKeyEnv": "GEMINI_API_KEY",
+        "defaultModel": "gemini-2.5-pro"
+      },
+      "ollama": {
+        "kind": "openai-chat",
+        "name": "Ollama (Local)",
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "defaultModel": "qwen2.5-coder:14b"
+      }
+    }
+  },
   "ssh": {
     "binary": "ssh",
     "serverDownload": "auto",
