@@ -20,12 +20,14 @@ const (
 	modalKindRemoteConnect
 	modalKindRemotePorts
 	modalKindExitPrompt
+	modalKindAgentHistory
+	modalKindAgentConfig
 )
 
 func (k modalKind) isSettingsFamily() bool {
 	switch k {
 	case modalKindSettings, modalKindAppUpdate, modalKindThemePreview,
-		modalKindIconPreview, modalKindFontPreview:
+		modalKindIconPreview, modalKindFontPreview, modalKindAgentConfig:
 		return true
 	}
 	return false
@@ -146,6 +148,16 @@ func (m *modal) appUpdate() *appUpdateModal {
 func (m *modal) pluginStore() *pluginStoreModal {
 	s, _ := modalContentAs[*pluginStoreModal](m)
 	return s
+}
+
+func (m *modal) agentHistory() *agentHistoryModal {
+	h, _ := modalContentAs[*agentHistoryModal](m)
+	return h
+}
+
+func (m *modal) agentConfig() *agentConfigModal {
+	c, _ := modalContentAs[*agentConfigModal](m)
+	return c
 }
 
 func (m *modal) openPicker() *openPicker {

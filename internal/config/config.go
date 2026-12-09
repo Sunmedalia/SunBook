@@ -265,6 +265,7 @@ type Config struct {
 	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
 	AgentSecrets               map[string]string                    `json:"-"`
+	AgentMCPSecrets            map[string]BoundMCPSecret            `json:"-"`
 	// LoadWarnings collects non-fatal problems found while loading (for example a
 	// corrupt .agent-secrets.json sidecar) so callers can surface them.
 	LoadWarnings []string                   `json:"-"`
@@ -306,12 +307,13 @@ func Load(path string) (Config, error) {
 	c.HostPluginSettings = hostValues
 	// A corrupt or unreadable secrets sidecar must never prevent config.json
 	// from loading; continue with empty secrets and surface a warning.
-	agentSecrets, serr := LoadAgentSecrets(c.FilePath)
+	secretBundle, serr := LoadAllAgentSecrets(c.FilePath)
 	if serr != nil {
 		c.LoadWarnings = append(c.LoadWarnings, fmt.Sprintf("ignoring %s: %v (API keys from it are unavailable)", filepath.Base(AgentSecretsPath(c.FilePath)), serr))
-		agentSecrets = nil
+		secretBundle = AgentSecretsBundle{}
 	}
-	c.AgentSecrets = agentSecrets
+	c.AgentSecrets = secretBundle.Providers
+	c.AgentMCPSecrets = secretBundle.MCPSecrets
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return c, nil

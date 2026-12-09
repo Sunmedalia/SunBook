@@ -223,8 +223,11 @@ func (a *App) syncWatchDirs() {
 		}
 	}
 
-	// Tier 3: workspace root and expanded Explorer directories.
+	// Tier 3: workspace root, .sunbook config directory (if present), and expanded Explorer directories.
 	addDir(a.root)
+	if a.root != "" {
+		addDir(filepath.Join(a.root, ".sunbook"))
+	}
 	if len(a.expanded) > 0 {
 		expDirs := make([]string, 0, len(a.expanded))
 		for dir, open := range a.expanded {
@@ -303,10 +306,11 @@ func (a *App) syncRemoteWatchDirs() {
 		}
 	}
 
-	// Tier 3 (Remote): workspace root and expanded Explorer directories.
-	dirs := make([]string, 0, 1+len(a.expanded))
+	// Tier 3 (Remote): workspace root, .sunbook config directory, and expanded Explorer directories.
+	dirs := make([]string, 0, 2+len(a.expanded))
 	if rootClean != "" {
 		dirs = append(dirs, rootClean)
+		dirs = append(dirs, cleanWatchPath(a.pathJoin(rootClean, ".sunbook"), posix))
 	}
 	if len(a.expanded) > 0 {
 		expDirs := make([]string, 0, len(a.expanded))
@@ -377,6 +381,10 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			a.scheduleWatchGitRefresh()
 		}
 		a.scheduleWatchTreeRefresh()
+		if a.acp != nil {
+			a.acp.skillsCacheLoaded = false
+		}
+		a.onWorkspaceMCPFilesChanged()
 		if name, src, active := a.detectActiveExternalAgent(); active {
 			a.syncGitAgentChangesAsync(src, name, false)
 		}
@@ -407,6 +415,40 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		rootPrefix = rootClean + string(filepath.Separator)
 	}
 
+	var (
+		wsRootMCP         string
+		wsRootMCPCanon    string
+		wsSunbookDir      string
+		wsSunbookDirCanon string
+		wsSunbookMCP      string
+		wsSunbookMCPCanon string
+	)
+	if rootClean != "" {
+		if posix {
+			wsRootMCP = stdpath.Join(rootClean, ".mcp.json")
+			wsSunbookDir = stdpath.Join(rootClean, ".sunbook")
+			wsSunbookMCP = stdpath.Join(wsSunbookDir, "mcp.json")
+		} else {
+			wsRootMCP = filepath.Join(rootClean, ".mcp.json")
+			wsSunbookDir = filepath.Join(rootClean, ".sunbook")
+			wsSunbookMCP = filepath.Join(wsSunbookDir, "mcp.json")
+			if !remote {
+				wsRootMCPCanon = canonicalFSPath(wsRootMCP)
+				wsSunbookDirCanon = canonicalFSPath(wsSunbookDir)
+				wsSunbookMCPCanon = canonicalFSPath(wsSunbookMCP)
+			}
+		}
+	}
+	matchesWatchTarget := func(clean, canon, rawTarget, canonTarget string) bool {
+		if rawTarget != "" && (clean == rawTarget || canon == rawTarget) {
+			return true
+		}
+		if canonTarget != "" && (clean == canonTarget || canon == canonTarget) {
+			return true
+		}
+		return false
+	}
+
 	openByPath := make(map[string]*editor.Document, len(a.docs))
 	for _, d := range a.docs {
 		if d != nil && d.Path != "" {
@@ -419,16 +461,18 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 
 	var (
-		reloadConfig bool
-		reloadEC     bool
-		refreshGit   bool
-		refreshTree  bool
-		targetedDocs []*editor.Document
-		seenDocs     = make(map[*editor.Document]bool)
-		createdPaths []string
-		removedPaths []string
-		lspEvents    []lsp.FileEvent
-		reviewEvents []workspace.WatchEvent
+		reloadConfig        bool
+		reloadEC            bool
+		refreshGit          bool
+		refreshTree         bool
+		refreshWorkspaceMCP bool
+		resyncWatchDirs     bool
+		targetedDocs        []*editor.Document
+		seenDocs            = make(map[*editor.Document]bool)
+		createdPaths        []string
+		removedPaths        []string
+		lspEvents           []lsp.FileEvent
+		reviewEvents        []workspace.WatchEvent
 	)
 
 	for _, ev := range batch.Events {
@@ -450,6 +494,15 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		}
 		if baseName == ".editorconfig" {
 			reloadEC = true
+		}
+		if ev.Op&(workspace.WatchCreate|workspace.WatchWrite|workspace.WatchRemove|workspace.WatchRename) != 0 {
+			if matchesWatchTarget(clean, canon, wsRootMCP, wsRootMCPCanon) ||
+				matchesWatchTarget(clean, canon, wsSunbookMCP, wsSunbookMCPCanon) {
+				refreshWorkspaceMCP = true
+			} else if matchesWatchTarget(clean, canon, wsSunbookDir, wsSunbookDirCanon) {
+				refreshWorkspaceMCP = true
+				resyncWatchDirs = true
+			}
 		}
 		if d := openByPath[clean]; d != nil && !seenDocs[d] {
 			seenDocs[d] = true
@@ -556,6 +609,12 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 	if len(lspEvents) > 0 {
 		a.dispatchLSPWatchedFiles(lspEvents)
+	}
+	if resyncWatchDirs {
+		a.syncWatchDirs()
+	}
+	if refreshWorkspaceMCP {
+		a.onWorkspaceMCPFilesChanged()
 	}
 	if len(reviewEvents) > 0 {
 		a.onExternalWatchEvents(reviewEvents)

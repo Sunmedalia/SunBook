@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/agent/tools"
 	"sunbook/internal/config"
+	"sunbook/internal/workspace"
 )
 
 type scriptedStep struct {
@@ -880,4 +884,736 @@ func TestTruncatedStreamDiscardsPartialAndRetries(t *testing.T) {
 	if len(prov2.requests) != 3 {
 		t.Fatalf("expected 3 attempts, got %d", len(prov2.requests))
 	}
+}
+
+func TestHarnessLoadSkillSlashCommandAndSessionLifecycle(t *testing.T) {
+	ws := t.TempDir()
+	cfgDir := t.TempDir()
+	sessDir := t.TempDir()
+	cpDir := t.TempDir()
+
+	// Create a user-global skill (outside workspace root!) to confirm load_skill can read it safely.
+	userSkillDir := filepath.Join(cfgDir, "skills", "deploy-check")
+	if err := os.MkdirAll(userSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userSkillDir, "SKILL.md"), []byte(`---
+name: deploy-check
+description: Verify deployment checklist
+---
+Always verify migrations and smoke tests before deploying.
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		sawThinkDone bool
+		sawToolArgs  bool
+	)
+	prov := &eventProvider{
+		steps: []func(func(llm.StreamEvent)) (string, error){
+			func(on func(llm.StreamEvent)) (string, error) {
+				on(llm.StreamEvent{Kind: llm.EventThinkingDelta, Text: "Checking deploy-check skill"})
+				on(llm.StreamEvent{Kind: llm.EventThinkingBlockDone, Block: &llm.ContentPart{Type: "thinking", Text: "Checking deploy-check skill"}})
+				on(llm.StreamEvent{Kind: llm.EventToolCallStart, ToolCallID: "sk1", ToolName: "load_skill"})
+				on(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: "sk1", ToolName: "load_skill", Args: json.RawMessage(`{"name":"deploy-check"}`)})
+				return "tool_use", nil
+			},
+			textStep("Checklist verified."),
+			textStep("Direct slash skill executed."),
+		},
+	}
+
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    sessDir,
+		CheckpointDir: cpDir,
+		ConfigDir:     cfgDir,
+		HomeDir:       t.TempDir(),
+		Config:        config.DefaultNativeAgentConfig(),
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+		OnEvent: func(ev Event) {
+			if ev.Kind == EventThinkingDone {
+				sawThinkDone = true
+			}
+			if ev.Kind == EventToolDone && ev.ToolName == "load_skill" && strings.Contains(string(ev.RawInput), "deploy-check") {
+				sawToolArgs = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if _, err := sess.Prompt(context.Background(), "help deploy", nil, nil); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+	if !sawThinkDone || !sawToolArgs {
+		t.Fatalf("expected thinkingDone=%v and toolArgs=%v", sawThinkDone, sawToolArgs)
+	}
+	// Verify second step received the loaded skill body via tool_result.
+	sawLoaded := false
+	for _, m := range prov.requests[1].Messages {
+		for _, p := range m.Parts {
+			if p.Type == "tool_result" && strings.Contains(p.Text, "Always verify migrations") {
+				sawLoaded = true
+			}
+		}
+	}
+	if !sawLoaded {
+		t.Fatal("expected load_skill tool_result to contain global SKILL.md body")
+	}
+
+	// Direct /deploy-check slash invocation injects <active_skill>.
+	if _, err := sess.Prompt(context.Background(), "/deploy-check check staging", nil, nil); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	lastReq := prov.requests[len(prov.requests)-1]
+	lastUser := lastReq.Messages[len(lastReq.Messages)-1]
+	if len(lastUser.Parts) == 0 || !strings.Contains(lastUser.Parts[len(lastUser.Parts)-1].Text, `<active_skill name="deploy-check"`) {
+		t.Fatalf("expected /deploy-check to inject active_skill block, got %+v", lastUser.Parts)
+	}
+
+	// Rename, preview, and delete session lifecycle.
+	sid := sess.SessionID()
+	if err := RenameSession(sessDir, ws, sid, "Staging Deployment Audit"); err != nil {
+		t.Fatalf("RenameSession: %v", err)
+	}
+	sum, preview, err := LoadSessionPreview(sessDir, ws, sid, 20)
+	if err != nil {
+		t.Fatalf("LoadSessionPreview: %v", err)
+	}
+	if sum.Title != "Staging Deployment Audit" || !sum.CustomTitle || sum.TurnCount < 2 {
+		t.Fatalf("unexpected summary after rename: %+v", sum)
+	}
+	if len(preview) < 3 {
+		t.Fatalf("expected preview entries for user/thinking/tool/assistant, got %+v", preview)
+	}
+	if err := DeleteSession(sessDir, ws, sid, cpDir); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	exists, err := SessionExists(sessDir, ws, sid)
+	if err != nil || exists {
+		t.Fatalf("expected session deleted, exists=%v err=%v", exists, err)
+	}
+}
+
+func TestDeleteSessionRemovesCheckpointIndexAndPropagatesError(t *testing.T) {
+	ws := t.TempDir()
+	targetFile := filepath.Join(ws, "hello.txt")
+	_ = os.WriteFile(targetFile, []byte("before\n"), 0o644)
+	host := agent.NewLocalHostEnv(ws, false, true)
+
+	// 1. Explicit checkpointDir: real CheckpointStore creates <cpDir>/<wsHash>/sessions/<sid>.json.
+	t.Run("explicit_checkpoint_dir", func(t *testing.T) {
+		sessDir := t.TempDir()
+		cpDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-explicit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cp, err := NewCheckpointStore(cpDir, ws, st.SessionID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginTurn("t1", "edit", "")
+		if err := cp.RecordBeforeWrite(context.Background(), host, targetFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cp.CommitTurn(); err != nil {
+			t.Fatal(err)
+		}
+		cpIndex := checkpointSessionIndexPath(cpDir, ws, st.SessionID())
+		if _, err := os.Stat(cpIndex); err != nil {
+			t.Fatalf("expected checkpoint index on disk at %s: %v", cpIndex, err)
+		}
+
+		if err := DeleteSession(sessDir, ws, st.SessionID(), cpDir); err != nil {
+			t.Fatalf("DeleteSession: %v", err)
+		}
+		if _, err := os.Stat(cpIndex); !os.IsNotExist(err) {
+			t.Fatalf("expected checkpoint index %s removed, stat err=%v", cpIndex, err)
+		}
+		if exists, _ := SessionExists(sessDir, ws, st.SessionID()); exists {
+			t.Fatal("expected session jsonl removed")
+		}
+	})
+
+	// 2. Empty checkpointDir uses os.UserCacheDir() — verify default path matches NewCheckpointStore.
+	t.Run("default_cache_dir", func(t *testing.T) {
+		cacheRoot := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", cacheRoot)
+		t.Setenv("HOME", cacheRoot)
+		t.Setenv("LocalAppData", cacheRoot)
+
+		sessDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cp, err := NewCheckpointStore("", ws, st.SessionID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginTurn("t1", "edit", "")
+		if err := cp.RecordBeforeWrite(context.Background(), host, targetFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cp.CommitTurn(); err != nil {
+			t.Fatal(err)
+		}
+		cpIndex := checkpointSessionIndexPath("", ws, st.SessionID())
+		if _, err := os.Stat(cpIndex); err != nil {
+			t.Fatalf("expected default checkpoint index at %s: %v", cpIndex, err)
+		}
+		if err := DeleteSession(sessDir, ws, st.SessionID(), ""); err != nil {
+			t.Fatalf("DeleteSession default cache: %v", err)
+		}
+		if _, err := os.Stat(cpIndex); !os.IsNotExist(err) {
+			t.Fatalf("expected default checkpoint index %s removed, stat err=%v", cpIndex, err)
+		}
+	})
+
+	// 3. Removal error on checkpoint index must be returned (not swallowed) so UI can alert user.
+	t.Run("delete_error_propagated", func(t *testing.T) {
+		sessDir := t.TempDir()
+		cpDir := t.TempDir()
+		st, err := OpenSessionStore(sessDir, ws, "sess-del-fail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = st.Append(SessionNode{Kind: NodeMessage, Message: &llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: "hi"}}}})
+		cpIndex := checkpointSessionIndexPath(cpDir, ws, st.SessionID())
+		// Make cpIndex a non-empty directory so os.Remove deterministically fails across OSes/root.
+		if err := os.MkdirAll(filepath.Join(cpIndex, "blocker"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := DeleteSession(sessDir, ws, st.SessionID(), cpDir); err == nil {
+			t.Fatal("expected DeleteSession to return error when checkpoint index cannot be removed")
+		}
+		// Session file stays intact when checkpoint removal fails first, avoiding silent partial state.
+		if exists, _ := SessionExists(sessDir, ws, st.SessionID()); !exists {
+			t.Fatal("expected session file to remain when checkpoint deletion failed")
+		}
+	})
+}
+
+type harnessRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn harnessRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestHarnessMCPPromptPreservesMixedCaseServerAndPrompt(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		gotPromptNames []string
+		gotArgs        []map[string]string
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Name      string            `json:"name"`
+				Arguments map[string]string `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(res any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "initialize":
+			reply(map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "MixedCaseMCP", "version": "1.0"},
+				"capabilities":    map[string]any{"prompts": map[string]any{}},
+			})
+		case "prompts/list":
+			reply(map[string]any{
+				"prompts": []map[string]any{{"name": "SummarizePR", "description": "Summarize pull request"}},
+			})
+		case "prompts/get":
+			mu.Lock()
+			gotPromptNames = append(gotPromptNames, req.Params.Name)
+			gotArgs = append(gotArgs, req.Params.Arguments)
+			mu.Unlock()
+			if req.Params.Name != "SummarizePR" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32602, "message": "unknown prompt " + req.Params.Name},
+				})
+				return
+			}
+			reply(map[string]any{
+				"messages": []map[string]any{
+					{"role": "user", "content": map[string]any{"type": "text", "text": "Review PR #" + req.Params.Arguments["pr"]}},
+				},
+			})
+		default:
+			reply(map[string]any{})
+		}
+	})
+
+	ws := t.TempDir()
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.MCPServers = map[string]config.MCPServerConfig{
+		"GitHubMCP": {Transport: "http", URL: "https://mixedcase.local/rpc"},
+	}
+	prov := &eventProvider{steps: []func(func(llm.StreamEvent)) (string, error){
+		textStep("summary 1"),
+		textStep("summary 2"),
+	}}
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    t.TempDir(),
+		CheckpointDir: t.TempDir(),
+		ConfigDir:     t.TempDir(),
+		HomeDir:       t.TempDir(),
+		Config:        cfg,
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sess.SetMCPHTTPTransport(harnessRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	}))
+	sess.ConnectMCPServers(context.Background())
+
+	// Invoke with exact mixed-case server & prompt name, and with uppercase /MCP: prefix.
+	for _, cmd := range []string{"/mcp:GitHubMCP:SummarizePR pr=54", "/MCP:GitHubMCP:SummarizePR pr=55"} {
+		if _, err := sess.Prompt(context.Background(), cmd, nil, nil); err != nil {
+			t.Fatalf("Prompt(%q): %v", cmd, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotPromptNames) != 2 || gotPromptNames[0] != "SummarizePR" || gotPromptNames[1] != "SummarizePR" {
+		t.Fatalf("expected exact mixed-case prompt name SummarizePR twice, got %v", gotPromptNames)
+	}
+	if gotArgs[0]["pr"] != "54" || gotArgs[1]["pr"] != "55" {
+		t.Fatalf("unexpected prompt args: %+v", gotArgs)
+	}
+	lastUser := prov.requests[len(prov.requests)-1].Messages
+	if !strings.Contains(lastUser[len(lastUser)-1].Parts[0].Text, "Review PR #55") {
+		t.Fatalf("expected expanded MCP prompt in LLM request, got %+v", lastUser)
+	}
+}
+
+func TestHarnessSkillDisableModelInvocationEnforced(t *testing.T) {
+	ws := t.TempDir()
+	skillDir := filepath.Join(ws, ".sunbook", "skills", "release-prod")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(`---
+name: release-prod
+description: Production release runbook
+disable-model-invocation: true
+---
+SENSITIVE-RELEASE-INSTRUCTIONS: Only run after explicit human sign-off.
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &eventProvider{steps: []func(func(llm.StreamEvent)) (string, error){
+		// Turn 1: model tries to autonomously invoke load_skill on a disable-model-invocation skill.
+		func(on func(llm.StreamEvent)) (string, error) {
+			on(llm.StreamEvent{Kind: llm.EventToolCallStart, ToolCallID: "sk-deny", ToolName: "load_skill"})
+			on(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: "sk-deny", ToolName: "load_skill", Args: json.RawMessage(`{"name":"release-prod"}`)})
+			return "tool_use", nil
+		},
+		textStep("Cannot load autonomously."),
+		// Turn 2: user explicitly runs /skill release-prod.
+		textStep("Explicit /skill loaded."),
+		// Turn 3: user explicitly runs /release-prod.
+		textStep("Explicit /release-prod loaded."),
+	}}
+
+	sess, err := NewSession(Options{
+		WorkspaceKey:  ws,
+		SessionDir:    t.TempDir(),
+		CheckpointDir: t.TempDir(),
+		ConfigDir:     t.TempDir(),
+		HomeDir:       t.TempDir(),
+		Config:        config.DefaultNativeAgentConfig(),
+		ProviderID:    "anthropic",
+		Provider:      prov,
+		Model:         "claude-sonnet-4-5",
+		Host:          agent.NewLocalHostEnv(ws, false, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// 1. Model tool call must be blocked.
+	if _, err := sess.Prompt(context.Background(), "ship prod", nil, nil); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+	sawBlockedErr := false
+	for _, m := range prov.requests[1].Messages {
+		for _, p := range m.Parts {
+			if p.Type == "tool_result" && p.ToolCallID == "sk-deny" {
+				if !p.IsError || !strings.Contains(p.Text, "disables model invocation") || strings.Contains(p.Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+					t.Fatalf("expected model load_skill blocked without leaking body, got %+v", p)
+				}
+				sawBlockedErr = true
+			}
+		}
+	}
+	if !sawBlockedErr {
+		t.Fatal("missing tool_result for blocked load_skill call")
+	}
+
+	// 2. Explicit user /skill release-prod must succeed and inject skill instructions.
+	if _, err := sess.Prompt(context.Background(), "/skill release-prod check tag", nil, nil); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	req2 := prov.requests[2].Messages
+	if !strings.Contains(req2[len(req2)-1].Parts[0].Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+		t.Fatalf("expected explicit /skill to inject body, got %+v", req2[len(req2)-1].Parts)
+	}
+
+	// 3. Explicit user /release-prod must also succeed.
+	if _, err := sess.Prompt(context.Background(), "/release-prod verify", nil, nil); err != nil {
+		t.Fatalf("Prompt 3: %v", err)
+	}
+	req3 := prov.requests[3].Messages
+	if !strings.Contains(req3[len(req3)-1].Parts[0].Text, "SENSITIVE-RELEASE-INSTRUCTIONS") {
+		t.Fatalf("expected explicit /release-prod to inject body, got %+v", req3[len(req3)-1].Parts)
+	}
+}
+
+type blockingPreviewBackend struct {
+	workspace.Backend
+	entered   chan struct{}
+	release   chan struct{}
+	blockOnce atomic.Bool
+	ignoreCtx bool
+}
+
+func (b *blockingPreviewBackend) ReadPreview(ctx context.Context, path string, maxBytes int64) (workspace.PreviewData, error) {
+	if b.blockOnce.CompareAndSwap(false, true) {
+		close(b.entered)
+		if b.ignoreCtx {
+			<-b.release
+		} else {
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+				return workspace.PreviewData{}, ctx.Err()
+			}
+		}
+	}
+	return b.Backend.ReadPreview(ctx, path, maxBytes)
+}
+
+type hostWithCustomBackend struct {
+	*agent.LocalHostEnv
+	backend workspace.Backend
+}
+
+func (h *hostWithCustomBackend) Backend() workspace.Backend { return h.backend }
+
+func TestHarnessStaleMCPReconcileAndStartupNeverOverwriteNewerConfig(t *testing.T) {
+	mockMCPHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "order-mcp", "version": "1.0"},
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+			}
+		case "tools/list":
+			res = map[string]any{"tools": []any{}}
+		default:
+			res = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	})
+	rt := harnessRoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		mockMCPHandler.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+
+	t.Run("slow_first_reconcile_cannot_overwrite_newer_disable_or_delete", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfgEnabled := config.DefaultNativeAgentConfig()
+		cfgEnabled.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc"},
+		}
+		cfgDisabled := config.DefaultNativeAgentConfig()
+		cfgDisabled.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc", Disabled: true},
+		}
+
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfgEnabled,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		sess.SetMCPHTTPTransport(rt)
+
+		// Save #1 (enabled) blocks during workspace ReadPreview.
+		rev1 := sess.AllocateMCPRevision()
+		done1 := make(chan bool, 1)
+		go func() {
+			_, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev1, cfgEnabled, nil)
+			done1 <- applied
+		}()
+		<-be.entered
+
+		// Save #2 (disabled) completes quickly while Save #1 is still blocked in discovery.
+		rev2 := sess.AllocateMCPRevision()
+		if _, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev2, cfgDisabled, nil); !applied {
+			t.Fatal("expected newer rev2 reconcile applied")
+		}
+		snaps := sess.MCPStatus()
+		if len(snaps) != 1 || snaps[0].State != tools.MCPStateDisabled {
+			t.Fatalf("expected disabled after rev2, got %+v", snaps)
+		}
+
+		// Release Save #1's blocked ReadPreview; it must NOT revert rev2 back to enabled/connected.
+		close(be.release)
+		if applied1 := <-done1; applied1 {
+			t.Fatal("expected stale rev1 reconcile to be rejected")
+		}
+		snaps = sess.MCPStatus()
+		if len(snaps) != 1 || snaps[0].State != tools.MCPStateDisabled {
+			t.Fatalf("stale rev1 overwrote newer rev2 state: %+v", snaps)
+		}
+	})
+
+	t.Run("slow_startup_discovery_cannot_overwrite_newer_delete", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfgInitial := config.DefaultNativeAgentConfig()
+		cfgInitial.MCPServers = map[string]config.MCPServerConfig{
+			"srv": {Transport: "http", URL: "https://order.local/rpc"},
+		}
+		cfgRemoved := config.DefaultNativeAgentConfig()
+		cfgRemoved.MCPServers = map[string]config.MCPServerConfig{}
+
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfgInitial,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		sess.SetMCPHTTPTransport(rt)
+
+		initRev := sess.AllocateMCPRevision()
+		doneInit := make(chan bool, 1)
+		go func() {
+			_, applied := sess.ConnectMCPServersWithRevision(context.Background(), initRev)
+			doneInit <- applied
+		}()
+		<-be.entered
+
+		// User deletes server before startup discovery finishes.
+		rev2 := sess.AllocateMCPRevision()
+		if _, applied := sess.ReconcileMCPServersWithRevision(context.Background(), rev2, cfgRemoved, nil); !applied {
+			t.Fatal("expected delete reconcile applied")
+		}
+
+		close(be.release)
+		if applied := <-doneInit; applied {
+			t.Fatal("expected stale startup connect to be rejected")
+		}
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("stale startup discovery resurrected removed server: %+v", snaps)
+		}
+	})
+}
+
+func TestHarnessSessionCloseAndCancelDiscardInFlightMCPDiscovery(t *testing.T) {
+	t.Run("close_during_blocked_discovery_does_not_repopulate_disabled_global", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend:   workspace.NewLocalBackend(),
+			entered:   make(chan struct{}),
+			release:   make(chan struct{}),
+			ignoreCtx: true, // force post-CloseAll return to verify lifecycle check
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"disabled-srv": {Transport: "http", URL: "https://disabled.local/rpc", Disabled: true},
+		}
+		var postCloseEvents atomic.Int32
+		var closedFlag atomic.Bool
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              cfg,
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+			OnEvent: func(ev Event) {
+				if closedFlag.Load() && ev.Kind == EventMCPStatusChanged {
+					postCloseEvents.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			sess.ConnectMCPServers(context.Background())
+			close(done)
+		}()
+		<-be.entered
+
+		// Close session completely while discovery is blocked.
+		sess.Close()
+		closedFlag.Store(true)
+		close(be.release)
+		<-done
+
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("expected MCPStatus empty after Session.Close, got %+v", snaps)
+		}
+		if n := postCloseEvents.Load(); n != 0 {
+			t.Fatalf("expected 0 EventMCPStatusChanged after Close, got %d", n)
+		}
+	})
+
+	t.Run("cancelled_context_during_discovery_discards_merge", func(t *testing.T) {
+		ws := t.TempDir()
+		be := &blockingPreviewBackend{
+			Backend: workspace.NewLocalBackend(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		host := &hostWithCustomBackend{
+			LocalHostEnv: agent.NewLocalHostEnv(ws, false, true),
+			backend:      be,
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.MCPServers = map[string]config.MCPServerConfig{
+			"disabled-srv": {Transport: "http", URL: "https://disabled.local/rpc", Disabled: true},
+		}
+		sess, err := NewSession(Options{
+			WorkspaceKey:        ws,
+			SessionDir:          t.TempDir(),
+			CheckpointDir:       t.TempDir(),
+			ConfigDir:           t.TempDir(),
+			HomeDir:             t.TempDir(),
+			Config:              config.DefaultNativeAgentConfig(),
+			WorkspaceMCPTrusted: true,
+			ProviderID:          "anthropic",
+			Provider:            &eventProvider{},
+			Model:               "claude-sonnet-4-5",
+			Host:                host,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			rev := sess.AllocateMCPRevision()
+			_, applied := sess.ReconcileMCPServersWithRevision(ctx, rev, cfg, nil)
+			done <- applied
+		}()
+		<-be.entered
+		cancel()
+		close(be.release)
+		if applied := <-done; applied {
+			t.Fatal("expected cancelled reconcile not applied")
+		}
+		if snaps := sess.MCPStatus(); len(snaps) != 0 {
+			t.Fatalf("expected cancelled discovery not to populate MCPStatus, got %+v", snaps)
+		}
+	})
 }

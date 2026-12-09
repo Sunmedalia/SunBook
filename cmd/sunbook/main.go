@@ -173,6 +173,7 @@ func run() (int, error) {
 	agentProvider := flag.String("agent-provider", "", "override Native Agent LLM provider ID for --agent-run")
 	agentModel := flag.String("agent-model", "", "override Native Agent model ID for --agent-run")
 	agentAutoApprove := flag.Bool("agent-auto-approve", false, "auto-approve tool permissions in --agent-run or --acp-serve mode")
+	agentTrustWorkspaceMCP := flag.Bool("agent-trust-workspace-mcp", false, "trust and launch workspace .sunbook/mcp.json / .mcp.json servers during --agent-run")
 	agentJSON := flag.Bool("agent-json", false, "emit NDJSON harness events to stdout during --agent-run")
 	acpServe := flag.Bool("acp-serve", false, "expose SunBook's built-in Native Agent as a standard ACP v1 stdio server")
 
@@ -295,13 +296,14 @@ func run() (int, error) {
 	}
 	if strings.TrimSpace(*agentRun) != "" {
 		return runNativeAgentCLI(cfg, agentCLIOptions{
-			Prompt:      *agentRun,
-			Mode:        *agentMode,
-			ProviderID:  *agentProvider,
-			Model:       *agentModel,
-			AutoApprove: *agentAutoApprove,
-			JSONOutput:  *agentJSON,
-			Workspace:   flag.Arg(0),
+			Prompt:            *agentRun,
+			Mode:              *agentMode,
+			ProviderID:        *agentProvider,
+			Model:             *agentModel,
+			AutoApprove:       *agentAutoApprove,
+			TrustWorkspaceMCP: *agentTrustWorkspaceMCP,
+			JSONOutput:        *agentJSON,
+			Workspace:         flag.Arg(0),
 		})
 	}
 	if *doctor {
@@ -317,23 +319,7 @@ func run() (int, error) {
 				}
 			}
 		}
-		trusted := false
-		if cwd != "" {
-			cleanCWD := filepath.Clean(cwd)
-			if real, err := filepath.EvalSymlinks(cleanCWD); err == nil {
-				cleanCWD = filepath.Clean(real)
-			}
-			for _, tf := range cfg.TrustedFolders {
-				cleanTF := filepath.Clean(tf)
-				if real, err := filepath.EvalSymlinks(cleanTF); err == nil {
-					cleanTF = filepath.Clean(real)
-				}
-				if rel, err := filepath.Rel(cleanTF, cleanCWD); err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
-					trusted = true
-					break
-				}
-			}
-		}
+		trusted := config.IsLocalFolderTrusted(cfg.TrustedFolders, cwd)
 		fmt.Print(config.DoctorWithOptions(cfg, config.DoctorOptions{
 			WorkspaceRoot: cwd,
 			Trusted:       trusted,

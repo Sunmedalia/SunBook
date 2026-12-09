@@ -41,9 +41,11 @@ func (a *App) acpSettingsMenu() {
 		Compact:    true,
 		AutoHeight: true,
 		Items: []item{
-			{Label: "Configure SunBook Native Agent…", Detail: "Built-in Harness · Provider, Model, API Key (0600), Sandbox & Test", Action: a.configureNativeAgent},
+			{Label: "Configure SunBook Native Agent…", Detail: "Control Center · Providers, Harness, Skills, MCP & Hooks", Action: a.configureNativeAgent},
+			{Label: "Manage Agent Skills…", Detail: fmt.Sprintf("%d enabled · .sunbook / .agents / .claude / user", a.agentEnabledSkillCount()), Action: a.openAgentSkillsManager},
+			{Label: "Manage MCP Servers…", Detail: "Global & Workspace MCP · Tools, Resources & Prompts", Action: a.openAgentMCPManager},
 			{Label: "Select / Connect Coding Agent…", Detail: a.acpSettingsSummary(), Action: a.chooseACPAgent},
-			{Label: "Resume Saved Native Agent Session…", Detail: "Browse workspace JSONL session history", Action: a.chooseNativeAgentSessions},
+			{Label: "Agent Session History…", Detail: "Search, preview, resume, fork, rename & delete sessions", Action: a.chooseNativeAgentSessions},
 			{Label: "Rewind to Native Agent Checkpoint…", Detail: "Restore pre-turn files & conversation branch", Action: a.chooseNativeAgentCheckpoints},
 			{Label: "Auto-Save Clean Files on Reject Hunk", Detail: autoSave, Action: func() {
 				next := !a.cfg.AgentReview.EffectiveAutoSaveOnReject()

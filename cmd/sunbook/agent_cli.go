@@ -32,13 +32,29 @@ const (
 const agentRunExitCodeHelp = "exit codes: 0 = completed, 1 = error, 2 = cancelled / turn limit reached / max_tokens / refusal"
 
 type agentCLIOptions struct {
-	Prompt      string
-	Mode        string
-	ProviderID  string
-	Model       string
-	AutoApprove bool
-	JSONOutput  bool
-	Workspace   string
+	Prompt            string
+	Mode              string
+	ProviderID        string
+	Model             string
+	AutoApprove       bool
+	TrustWorkspaceMCP bool
+	JSONOutput        bool
+	Workspace         string
+}
+
+var newAgentCLIProvider = llm.NewProvider
+
+func resolveCLIWorkspaceMCPTrust(cfg config.Config, ws string, explicitOptIn bool) bool {
+	return explicitOptIn || config.IsLocalFolderTrusted(cfg.TrustedFolders, ws)
+}
+
+func hasWorkspaceMCPConfig(ws string) bool {
+	for _, rel := range []string{".mcp.json", filepath.Join(".sunbook", "mcp.json")} {
+		if info, err := os.Stat(filepath.Join(ws, rel)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // printConfigLoadWarnings surfaces non-fatal config.Load problems on stderr
@@ -85,7 +101,7 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		return 1, errors.New("no LLM provider/model configured; configure nativeAgent in config.json or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY")
 	}
 	apiKey, _ := config.ResolveProviderAPIKey(provID, provCfg, cfg.AgentSecrets)
-	provider, err := llm.NewProvider(provID, provCfg, apiKey, "")
+	provider, err := newAgentCLIProvider(provID, provCfg, apiKey, "")
 	if err != nil {
 		return 1, err
 	}
@@ -95,15 +111,23 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	enc := json.NewEncoder(os.Stdout)
 	var outMu sync.Mutex // harness already serializes events; keep output writes atomic regardless
 
+	cfgDir := ""
+	if cfg.FilePath != "" {
+		cfgDir = filepath.Dir(cfg.FilePath)
+	}
+	workspaceMCPTrusted := resolveCLIWorkspaceMCPTrust(cfg, ws, opts.TrustWorkspaceMCP)
 	sess, err := harness.NewSession(harness.Options{
-		AgentName:    "SunBook Native",
-		WorkspaceKey: ws,
-		Config:       na,
-		ProviderID:   provID,
-		ProviderCfg:  provCfg,
-		Provider:     provider,
-		Model:        model,
-		Host:         host,
+		AgentName:           "SunBook Native",
+		WorkspaceKey:        ws,
+		ConfigDir:           cfgDir,
+		Config:              na,
+		MCPSecrets:          cfg.AgentMCPSecrets,
+		WorkspaceMCPTrusted: workspaceMCPTrusted,
+		ProviderID:          provID,
+		ProviderCfg:         provCfg,
+		Provider:            provider,
+		Model:               model,
+		Host:                host,
 		OnEvent: func(ev harness.Event) {
 			outMu.Lock()
 			defer outMu.Unlock()
@@ -129,6 +153,16 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		return 1, err
 	}
 	defer sess.Close()
+	if !host.ReadOnly() {
+		if !workspaceMCPTrusted && hasWorkspaceMCPConfig(ws) && !opts.JSONOutput {
+			fmt.Fprintf(os.Stderr, "[mcp] skipped workspace MCP config in %s (directory not in trustedFolders; pass --agent-trust-workspace-mcp to opt in)\n", ws)
+		}
+		for _, note := range sess.ConnectMCPServers(ctx) {
+			if !opts.JSONOutput {
+				fmt.Fprintf(os.Stderr, "[mcp] %s\n", note)
+			}
+		}
+	}
 
 	stopReason, err := sess.Prompt(ctx, opts.Prompt, nil, nil)
 	if !opts.JSONOutput {

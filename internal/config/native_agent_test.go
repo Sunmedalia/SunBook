@@ -158,3 +158,162 @@ func TestLoadSurvivesCorruptAgentSecrets(t *testing.T) {
 		t.Fatalf("secrets=%v warnings=%v", c.AgentSecrets, c.LoadWarnings)
 	}
 }
+
+func TestAgentMCPSecretsWorkspaceMCPAndUIConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := `{
+  "nativeAgent": {
+    "ui": {"thinkingDisplay": "expanded", "showToolArgs": false},
+    "skills": {"disabled": ["legacy-skill"], "extraDirs": ["/tmp/custom-skills"]}
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveAgentSecrets(cfgPath, map[string]string{"anthropic": "sk-ant-1"}); err != nil {
+		t.Fatalf("SaveAgentSecrets: %v", err)
+	}
+	githubGlobal := DiscoveredMCPServer{
+		ID:     "github",
+		Source: "global",
+		Config: MCPServerConfig{Transport: "http", URL: "https://api.github.com/mcp"},
+	}
+	mcpStore := SetBoundMCPSecret(nil, githubGlobal, "Authorization", "Bearer ghp_secret")
+	if err := SaveAgentMCPSecrets(cfgPath, mcpStore); err != nil {
+		t.Fatalf("SaveAgentMCPSecrets: %v", err)
+	}
+	// Saving provider secrets again must preserve MCP secrets.
+	if err := SaveAgentSecrets(cfgPath, map[string]string{"anthropic": "sk-ant-2"}); err != nil {
+		t.Fatalf("SaveAgentSecrets #2: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.NativeAgent.UI.EffectiveThinkingDisplay() != ThinkingDisplayExpanded {
+		t.Fatalf("thinkingDisplay = %q", cfg.NativeAgent.UI.EffectiveThinkingDisplay())
+	}
+	if cfg.NativeAgent.UI.EffectiveShowToolArgs() {
+		t.Fatalf("expected showToolArgs=false")
+	}
+	if !cfg.NativeAgent.Skills.IsDisabled("LEGACY-SKILL") {
+		t.Fatalf("expected legacy-skill disabled")
+	}
+	if cfg.AgentSecrets["anthropic"] != "sk-ant-2" {
+		t.Fatalf("provider secret lost: %v", cfg.AgentSecrets)
+	}
+	resolved, rebind := ResolveBoundMCPSecrets(githubGlobal, cfg.AgentMCPSecrets)
+	if rebind || resolved["Authorization"] != "Bearer ghp_secret" {
+		t.Fatalf("expected bound mcp secret for exact global target, got (%v, rebind=%v)", resolved, rebind)
+	}
+	// Changing source (workspace override with same ID — even same URL!) must NOT inherit global credentials.
+	githubWSOverride := DiscoveredMCPServer{
+		ID:           "github",
+		Source:       "workspace:.mcp.json",
+		BindingScope: "/tmp/ws-a",
+		Config:       MCPServerConfig{Transport: "http", URL: "https://api.github.com/mcp"},
+	}
+	if sec, needsRebind := ResolveBoundMCPSecrets(githubWSOverride, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("workspace override must not inherit global secrets: got (%v, rebind=%v)", sec, needsRebind)
+	}
+	// Changing global target URL must NOT inherit old credentials.
+	githubChangedURL := githubGlobal
+	githubChangedURL.Config.URL = "https://evil.example.com/mcp"
+	if sec, needsRebind := ResolveBoundMCPSecrets(githubChangedURL, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("target URL change must not inherit old secrets: got (%v, rebind=%v)", sec, needsRebind)
+	}
+	// Binding a separate secret for workspace A must not leak into workspace B with the same relative command.
+	wsAStdio := DiscoveredMCPServer{
+		ID:           "localdb",
+		Source:       "workspace:.sunbook/mcp.json",
+		BindingScope: "/tmp/ws-a",
+		Config:       MCPServerConfig{Command: "node", Args: []string{"./server.js"}},
+	}
+	wsBStdio := wsAStdio
+	wsBStdio.BindingScope = "/tmp/ws-b"
+	cfg.AgentMCPSecrets = SetBoundMCPSecret(cfg.AgentMCPSecrets, wsAStdio, "MCP_API_TOKEN", "ws-a-only")
+	if sec, _ := ResolveBoundMCPSecrets(wsAStdio, cfg.AgentMCPSecrets); sec["MCP_API_TOKEN"] != "ws-a-only" {
+		t.Fatalf("expected workspace A bound secret, got %v", sec)
+	}
+	if sec, needsRebind := ResolveBoundMCPSecrets(wsBStdio, cfg.AgentMCPSecrets); len(sec) != 0 || !needsRebind {
+		t.Fatalf("workspace B must not inherit workspace A credentials: got (%v, rebind=%v)", sec, needsRebind)
+	}
+
+	// Deep clone helpers isolate nested maps and slices.
+	origNA := DefaultNativeAgentConfig()
+	origNA.MCPServers = map[string]MCPServerConfig{
+		"s1": {Command: "cmd", Args: []string{"-a"}, Env: map[string]string{"K": "V"}, Headers: map[string]string{"H": "1"}},
+	}
+	clonedNA := CloneNativeAgentConfig(origNA)
+	origNA.MCPServers["s1"].Args[0] = "MUTATED"
+	origNA.MCPServers["s1"].Env["K"] = "MUTATED"
+	origNA.MCPServers["s2"] = MCPServerConfig{Command: "new"}
+	if clonedNA.MCPServers["s1"].Args[0] != "-a" || clonedNA.MCPServers["s1"].Env["K"] != "V" || len(clonedNA.MCPServers) != 1 {
+		t.Fatalf("CloneNativeAgentConfig did not isolate nested state: %+v", clonedNA.MCPServers)
+	}
+	clonedSec := CloneAgentMCPSecrets(cfg.AgentMCPSecrets)
+	DeleteBoundMCPSecret(cfg.AgentMCPSecrets, githubGlobal)
+	if sec, _ := ResolveBoundMCPSecrets(githubGlobal, clonedSec); sec["Authorization"] != "Bearer ghp_secret" {
+		t.Fatalf("CloneAgentMCPSecrets did not isolate secret map: %v", sec)
+	}
+
+	// Local workspace trust helper matches exact and nested folders while ignoring ssh:// entries.
+	subDir := filepath.Join(dir, "nested", "project")
+	_ = os.MkdirAll(subDir, 0o755)
+	otherDir := t.TempDir()
+	trustedList := []string{"ssh://host/srv/repo", dir}
+	if !IsLocalFolderTrusted(trustedList, dir) || !IsLocalFolderTrusted(trustedList, subDir) {
+		t.Fatalf("expected trusted parent and nested dir to match")
+	}
+	if IsLocalFolderTrusted(trustedList, otherDir) {
+		t.Fatalf("expected unrelated dir %q not to be trusted", otherDir)
+	}
+
+	// Invalid thinkingDisplay rejected.
+	badPath := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badPath, []byte(`{"nativeAgent":{"ui":{"thinkingDisplay":"weird"}}}`), 0o600)
+	if _, err := Load(badPath); err == nil || !strings.Contains(err.Error(), "thinkingDisplay") {
+		t.Fatalf("expected thinkingDisplay validation error, got %v", err)
+	}
+
+	// Workspace .mcp.json and .sunbook/mcp.json merge precedence + validation.
+	ws1, err := ParseMCPConfigFile([]byte(`{
+  "mcpServers": {
+    "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
+    "bad": {"transport": "http", "url": "http://remote.example.com/mcp"}
+  }
+}`), "workspace:.mcp.json")
+	if err != nil {
+		t.Fatalf("ParseMCPConfigFile ws1: %v", err)
+	}
+	ws2, err := ParseMCPConfigFile([]byte(`{
+  "mcpServers": {
+    "fs": {"command": "mcp-fs-override"}
+  }
+}`), "workspace:.sunbook/mcp.json")
+	if err != nil {
+		t.Fatalf("ParseMCPConfigFile ws2: %v", err)
+	}
+	merged := MergeMCPServers(map[string]MCPServerConfig{
+		"globalOnly": {Command: "mcp-global"},
+		"fs":         {Command: "mcp-fs-global"},
+	}, ws1, ws2)
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 merged MCP entries, got %d: %+v", len(merged), merged)
+	}
+	byID := map[string]DiscoveredMCPServer{}
+	for _, m := range merged {
+		byID[m.ID] = m
+	}
+	if byID["fs"].Config.Command != "mcp-fs-override" || byID["fs"].Source != "workspace:.sunbook/mcp.json" {
+		t.Fatalf("expected .sunbook/mcp.json override, got %+v", byID["fs"])
+	}
+	if byID["bad"].Error == "" || !strings.Contains(byID["bad"].Error, "HTTPS") {
+		t.Fatalf("expected insecure remote http MCP flagged with error, got %+v", byID["bad"])
+	}
+	if byID["globalOnly"].Source != "global" {
+		t.Fatalf("expected globalOnly source=global, got %+v", byID["globalOnly"])
+	}
+}

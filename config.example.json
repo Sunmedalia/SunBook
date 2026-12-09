@@ -111,6 +111,13 @@
     "enableRepoMap": true,
     "sandboxCommands": false,
     "sensitiveFilePolicy": "confirm",
+    "ui": {
+      "thinkingDisplay": "stream_collapse"
+    },
+    "skills": {
+      "disabled": []
+    },
+    "mcpServers": {},
     "providers": {
       "anthropic": {
         "kind": "anthropic",

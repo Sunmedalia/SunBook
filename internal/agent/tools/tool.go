@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"sunbook/internal/acp"
@@ -67,6 +68,8 @@ type ExecContext struct {
 	RecordBeforeWrite func(ctx context.Context, absPath string) error
 	BuildRepoMap      func(ctx context.Context, focusPaths []string, maxTokens int) (string, error)
 	SpawnSubagent     func(ctx context.Context, req SubagentRequest) (string, error)
+	LoadSkill         func(ctx context.Context, name string) (string, error)
+	ReadMCPResource   func(ctx context.Context, serverID, uri string) (string, string, error)
 }
 
 // Tool defines one callable ACI primitive in the Native Agent harness.
@@ -80,7 +83,9 @@ type Tool interface {
 }
 
 // Registry holds built-in and dynamically attached (e.g. MCP) tools.
+// All operations are safe for concurrent use while MCP servers attach/detach.
 type Registry struct {
+	mu    sync.RWMutex
 	order []string
 	byID  map[string]Tool
 }
@@ -97,20 +102,76 @@ func (r *Registry) Register(t Tool) {
 	if t == nil || t.Name() == "" {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byID == nil {
+		r.byID = make(map[string]Tool)
+	}
 	if _, exists := r.byID[t.Name()]; !exists {
 		r.order = append(r.order, t.Name())
 	}
 	r.byID[t.Name()] = t
 }
 
+func (r *Registry) Unregister(name string) {
+	if name == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.byID[name]; !exists {
+		return
+	}
+	delete(r.byID, name)
+	for i, n := range r.order {
+		if n == name {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// UnregisterWhere removes every tool matching pred.
+func (r *Registry) UnregisterWhere(pred func(Tool) bool) int {
+	if pred == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := 0
+	kept := r.order[:0]
+	for _, name := range r.order {
+		t := r.byID[name]
+		if t != nil && pred(t) {
+			delete(r.byID, name)
+			removed++
+			continue
+		}
+		kept = append(kept, name)
+	}
+	r.order = kept
+	return removed
+}
+
 func (r *Registry) Get(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.byID[name]
 	return t, ok
+}
+
+// Names returns registered tool names in registration order.
+func (r *Registry) Names() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.order...)
 }
 
 // SpecsForMode returns tool schemas allowed in mode ("code", "plan", "ask", "review").
 // Non-code modes strictly filter out mutating tools at the harness level.
 func (r *Registry) SpecsForMode(mode string, allowSubagent bool) []llm.ToolSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make([]llm.ToolSpec, 0, len(r.order))
 	for _, name := range r.order {
 		t := r.byID[name]
@@ -157,6 +218,7 @@ func DefaultRegistry() *Registry {
 		RunCommandTool{},
 		UpdatePlanTool{},
 		SpawnSubagentTool{},
+		LoadSkillTool{},
 	)
 }
 

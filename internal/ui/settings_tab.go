@@ -1351,6 +1351,10 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			PrimaryLabel: "Select / Connect Agent…",
 			OnOpen:       a.chooseACPAgent,
 			SecondaryActions: []settingsSecondaryAction{
+				{ID: "nativeAgentCfg", Label: "Agent Config", Hint: "Configure Native Agent Providers, Harness, Skills & MCP", Run: a.configureNativeAgent},
+				{ID: "agentSkills", Label: "Skills", Hint: "Manage workspace & user Skills", Run: a.openAgentSkillsManager},
+				{ID: "agentMCP", Label: "MCP", Hint: "Manage MCP servers, tools, resources & prompts", Run: a.openAgentMCPManager},
+				{ID: "agentHistory", Label: "History", Hint: "Browse, preview, resume, fork & rename sessions", Run: a.chooseNativeAgentSessions},
 				{ID: "acpLogs", Label: "Agent Logs", Hint: "Inspect bounded ACP stderr logs", Run: a.showACPStderr},
 				{ID: "acpResetRules", Label: "Reset Approvals", Hint: "Clear session allow_always / reject_always rules", Run: a.resetACPApprovals},
 			},

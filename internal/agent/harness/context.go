@@ -9,6 +9,7 @@ import (
 
 	"sunbook/internal/agent"
 	"sunbook/internal/agent/llm"
+	"sunbook/internal/agent/skills"
 )
 
 const (
@@ -29,9 +30,14 @@ type ProjectMemory struct {
 }
 
 // LoadProjectMemory discovers repository instructions (SUNBOOK.md, AGENTS.md,
-// CLAUDE.md, .sunbook/rules/*.md) and skill metadata stubs (.sunbook/skills/*/SKILL.md)
-// using bounded reads so initial context remains crisp and cacheable.
+// CLAUDE.md, .sunbook/rules/*.md) and skill metadata stubs using bounded reads.
 func LoadProjectMemory(ctx context.Context, host agent.HostEnv) ProjectMemory {
+	return LoadProjectMemoryWithSkills(ctx, host, nil)
+}
+
+// LoadProjectMemoryWithSkills discovers repository instructions and formats
+// progressive-disclosure skill stubs from catalog (falling back to workspace scan when nil).
+func LoadProjectMemoryWithSkills(ctx context.Context, host agent.HostEnv, catalog *skills.Catalog) ProjectMemory {
 	root := host.WorkspaceRoot()
 	ws := host.Backend()
 	var pm ProjectMemory
@@ -75,26 +81,30 @@ func LoadProjectMemory(ctx context.Context, host agent.HostEnv) ProjectMemory {
 		}
 	}
 
-	// Progressive skill disclosure: emit ONLY name + short description from SKILL.md frontmatter/first line.
-	skillsDir := joinHostPath(root, ".sunbook/skills", host.IsRemote())
-	if entries, err := ws.ReadDir(ctx, skillsDir); err == nil {
-		var skillLines []string
-		for _, e := range entries {
-			if !e.IsDir {
-				continue
+	if catalog != nil {
+		pm.SkillStubs = catalog.FormatPromptCatalog()
+	} else {
+		// Fallback progressive skill disclosure when called standalone without a Catalog.
+		skillsDir := joinHostPath(root, ".sunbook/skills", host.IsRemote())
+		if entries, err := ws.ReadDir(ctx, skillsDir); err == nil {
+			var skillLines []string
+			for _, e := range entries {
+				if !e.IsDir {
+					continue
+				}
+				rel := ".sunbook/skills/" + e.Name + "/SKILL.md"
+				abs := joinHostPath(root, rel, host.IsRemote())
+				prev, perr := ws.ReadPreview(ctx, abs, 2048)
+				if perr != nil || len(prev.Data) == 0 {
+					continue
+				}
+				desc := extractSkillSummary(string(prev.Data))
+				skillLines = append(skillLines, fmt.Sprintf("- **%s** (`%s`): %s", e.Name, rel, desc))
 			}
-			rel := ".sunbook/skills/" + e.Name + "/SKILL.md"
-			abs := joinHostPath(root, rel, host.IsRemote())
-			prev, perr := ws.ReadPreview(ctx, abs, 2048)
-			if perr != nil || len(prev.Data) == 0 {
-				continue
+			sort.Strings(skillLines)
+			if len(skillLines) > 0 {
+				pm.SkillStubs = "### Available Workspace Skills (call load_skill or read SKILL.md when relevant)\n" + strings.Join(skillLines, "\n")
 			}
-			desc := extractSkillSummary(string(prev.Data))
-			skillLines = append(skillLines, fmt.Sprintf("- **%s** (`%s`): %s", e.Name, rel, desc))
-		}
-		sort.Strings(skillLines)
-		if len(skillLines) > 0 {
-			pm.SkillStubs = "### Available Workspace Skills (read the SKILL.md via read_file when relevant)\n" + strings.Join(skillLines, "\n")
 		}
 	}
 
@@ -145,8 +155,9 @@ Core Operating Rules:
    - Check any LSP diagnostics automatically returned by edit_file and fix newly introduced errors immediately.
 3. Leverage IDE-native tools: use code_intel (outline, repo_map, diagnostics, definition, references, hover) and search_files before resorting to shell grep.
 4. Use update_plan for multi-step work, keeping one step in_progress at a time.
-5. Delegate broad read-only codebase exploration or review to spawn_subagent when helpful so your main context stays focused.
-6. Respect security boundaries: never attempt to escape the workspace root or modify .git internals.`)
+5. When a listed Skill applies to the task, call load_skill(name=...) first and follow its instructions; when MCP resources are relevant, use mcp_read_resource.
+6. Delegate broad read-only codebase exploration or review to spawn_subagent when helpful so your main context stays focused.
+7. Respect security boundaries: never attempt to escape the workspace root or modify .git internals.`)
 
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "plan":

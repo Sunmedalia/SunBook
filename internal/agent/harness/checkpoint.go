@@ -50,17 +50,27 @@ type CheckpointStore struct {
 	active      *Checkpoint
 }
 
+func defaultCheckpointBaseDir(baseDir string) string {
+	if baseDir != "" {
+		return baseDir
+	}
+	ucd, err := os.UserCacheDir()
+	if err != nil || ucd == "" {
+		ucd = os.TempDir()
+	}
+	return filepath.Join(ucd, "SunBook", "agent-checkpoints")
+}
+
+func checkpointSessionIndexPath(baseDir, workspaceKey, sessionID string) string {
+	rootDir := filepath.Join(defaultCheckpointBaseDir(baseDir), hashShort(workspaceKey))
+	return filepath.Join(rootDir, "sessions", sessionID+".json")
+}
+
 func NewCheckpointStore(baseDir, workspaceKey, sessionID string) (*CheckpointStore, error) {
 	if !ValidSessionID(sessionID) {
 		return nil, ErrInvalidSessionID
 	}
-	if baseDir == "" {
-		ucd, err := os.UserCacheDir()
-		if err != nil || ucd == "" {
-			ucd = os.TempDir()
-		}
-		baseDir = filepath.Join(ucd, "SunBook", "agent-checkpoints")
-	}
+	baseDir = defaultCheckpointBaseDir(baseDir)
 	rootDir := filepath.Join(baseDir, hashShort(workspaceKey))
 	blobsDir := filepath.Join(rootDir, "blobs")
 	sessDir := filepath.Join(rootDir, "sessions")
@@ -72,7 +82,7 @@ func NewCheckpointStore(baseDir, workspaceKey, sessionID string) (*CheckpointSto
 	cs := &CheckpointStore{
 		rootDir:   rootDir,
 		blobsDir:  blobsDir,
-		indexPath: filepath.Join(sessDir, sessionID+".json"),
+		indexPath: checkpointSessionIndexPath(baseDir, workspaceKey, sessionID),
 		sessionID: sessionID,
 	}
 	_ = cs.loadIndex()

@@ -3,124 +3,17 @@ package ui
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/config"
 )
 
-// configureNativeAgent opens an interactive TUI modal to configure SunBook's
-// built-in Native Agent provider, model, base URL, API key (saved to 0600
-// .agent-secrets.json), reasoning effort, harness toggles, and connection test.
+// configureNativeAgent opens SunBook's 5-tab split-pane Native Agent Control Center
+// (Providers, Harness, Skills, MCP, ACP & Hooks).
 func (a *App) configureNativeAgent() {
-	na := a.cfg.NativeAgent
-	if len(na.Providers) == 0 {
-		na.Providers = config.DefaultNativeAgentProviders()
-		a.cfg.NativeAgent = na
-	}
-	provID, provCfg, activeModel := config.ResolveActiveNativeProvider(na, a.cfg.AgentSecrets)
-	if provID == "" {
-		provID = "anthropic"
-		provCfg = na.Providers[provID]
-	}
-
-	_, keySrc := config.ResolveProviderAPIKey(provID, provCfg, a.cfg.AgentSecrets)
-	keyStatus := "not set"
-	if keySrc != "" {
-		keyStatus = "configured (" + keySrc + ")"
-	}
-	effort := na.ReasoningEffort
-	if effort == "" {
-		effort = "off"
-	}
-	autoLSP := "On"
-	if !na.EffectiveAutoLSPVerify() {
-		autoLSP = "Off"
-	}
-	repoMap := "On"
-	if !na.EffectiveEnableRepoMap() {
-		repoMap = "Off"
-	}
-	sandbox := "Off"
-	if na.SandboxCommands {
-		sandbox = "On"
-	}
-	sshNet := "Off"
-	if provCfg.UseSSHNetwork {
-		sshNet = "On"
-	}
-
-	items := []item{
-		{
-			Label:  "Provider: " + provCfg.EffectiveName(provID) + " (" + provID + ")",
-			Detail: "Kind: " + provCfg.Kind + " · switch active LLM provider",
-			Action: a.chooseNativeAgentProvider,
-		},
-		{
-			Label:  "Model: " + activeModel,
-			Detail: "Edit default model ID for " + provID,
-			Action: func() { a.editNativeAgentModel(provID) },
-		},
-		{
-			Label:  "API Key: " + keyStatus,
-			Detail: "Saved atomically to 0600 .agent-secrets.json (never config.json)",
-			Action: func() { a.editNativeAgentAPIKey(provID) },
-		},
-		{
-			Label:  "Base URL: " + provCfg.BaseURL,
-			Detail: "Custom OpenAI/Anthropic/Gemini/Ollama endpoint URL",
-			Action: func() { a.editNativeAgentBaseURL(provID) },
-		},
-		{
-			Label:  "Reasoning Effort: " + effort,
-			Detail: "Cycle off / low / medium / high / max",
-			Action: a.cycleNativeAgentReasoningEffort,
-		},
-		{
-			Label:  "Auto LSP Verification after Edits: " + autoLSP,
-			Detail: "Inject newly introduced LSP errors straight back to agent after edit_file",
-			Action: a.toggleNativeAgentAutoLSP,
-		},
-		{
-			Label:  "Tree-sitter Repo Map: " + repoMap,
-			Detail: "Include token-budgeted symbol skeleton in cached project context",
-			Action: a.toggleNativeAgentRepoMap,
-		},
-		{
-			Label:  "OS Command Sandbox (Seatbelt): " + sandbox,
-			Detail: "Restrict local run_command writes to workspace & temp directories",
-			Action: a.toggleNativeAgentSandbox,
-		},
-		{
-			Label:  "Route Provider via Remote-SSH Proxy: " + sshNet,
-			Detail: "Use net.dial tunnel to reach remote Ollama/vLLM over SSH",
-			Action: func() { a.toggleNativeAgentSSHNetwork(provID) },
-		},
-		{
-			Label:  "Test Connection…",
-			Detail: fmt.Sprintf("Run live smoke check against %s (%s)", provID, activeModel),
-			Action: func() { a.testNativeAgentConnection(provID, activeModel) },
-		},
-		{
-			Label:  "Connect & Open SunBook Native Agent",
-			Detail: "Apply settings and open the Agent panel",
-			Action: func() {
-				a.selectACPAgent(config.NativeAgentID, "SunBook Native", config.AgentConfig{})
-			},
-		},
-	}
-
-	a.setModal(&modal{
-		Title:      "Configure SunBook Native Agent",
-		Subtitle:   fmt.Sprintf("Active: %s / %s", provID, activeModel),
-		Compact:    true,
-		AutoHeight: true,
-		Items:      items,
-		Hint:       "Enter edits/toggles · Esc closes",
-	})
+	a.openAgentConfigModal(agentTabProviders, "")
 }
 
 func (a *App) chooseNativeAgentProvider() {
@@ -180,7 +73,7 @@ func (a *App) editNativeAgentModel(provID string) {
 		p.DefaultModel = val
 		a.cfg.NativeAgent.Providers[provID] = p
 		a.persistNativeAgentConfig()
-		a.configureNativeAgent()
+		a.openAgentConfigModal(agentTabProviders, provID)
 	})
 }
 
@@ -188,10 +81,15 @@ func (a *App) editNativeAgentBaseURL(provID string) {
 	p := a.cfg.NativeAgent.Providers[provID]
 	a.prompt("Base URL for "+provID, p.BaseURL, func(val string) {
 		val = strings.TrimSpace(val)
+		if err := config.ValidateEndpointURL(val, "baseURL"); err != nil {
+			a.notify(err.Error())
+			a.openAgentConfigModal(agentTabProviders, provID)
+			return
+		}
 		p.BaseURL = val
 		a.cfg.NativeAgent.Providers[provID] = p
 		a.persistNativeAgentConfig()
-		a.configureNativeAgent()
+		a.openAgentConfigModal(agentTabProviders, provID)
 	})
 }
 
@@ -211,7 +109,7 @@ func (a *App) editNativeAgentAPIKey(provID string) {
 				}
 			}
 			a.notify("Cleared saved API key for " + provID)
-			a.configureNativeAgent()
+			a.openAgentConfigModal(agentTabProviders, provID)
 		},
 		Submit: func(val string, _ int) {
 			val = strings.TrimSpace(val)
@@ -228,7 +126,7 @@ func (a *App) editNativeAgentAPIKey(provID string) {
 				}
 				a.notify("Saved API key for " + provID + " (0600)")
 			}
-			a.configureNativeAgent()
+			a.openAgentConfigModal(agentTabProviders, provID)
 		},
 	}
 	a.setModal(m)
@@ -277,7 +175,7 @@ func (a *App) toggleNativeAgentSSHNetwork(provID string) {
 	p.UseSSHNetwork = !p.UseSSHNetwork
 	a.cfg.NativeAgent.Providers[provID] = p
 	a.persistNativeAgentConfig()
-	a.configureNativeAgent()
+	a.openAgentConfigModal(agentTabProviders, provID)
 }
 
 func (a *App) persistNativeAgentConfig() {
@@ -333,48 +231,9 @@ func (a *App) testNativeAgentConnection(provID, model string) {
 	}()
 }
 
-// chooseNativeAgentSessions opens a modal listing saved JSONL sessions for the current workspace.
+// chooseNativeAgentSessions opens the split-pane Session History browser for the current workspace.
 func (a *App) chooseNativeAgentSessions() {
-	wsKey := a.workspace().SessionKey(a.root)
-	if wsKey == "" {
-		wsKey = a.root
-	}
-	sessDir := ""
-	if a.cfg.FilePath != "" {
-		sessDir = filepath.Join(filepath.Dir(a.cfg.FilePath), "agent-sessions")
-	}
-	list, err := harness.ListWorkspaceSessions(sessDir, wsKey, 30)
-	if err != nil {
-		a.notify("Could not read saved sessions: " + err.Error())
-		return
-	}
-	if len(list) == 0 {
-		a.notify("No saved SunBook Native Agent sessions for this workspace")
-		return
-	}
-	items := make([]item, 0, len(list))
-	for _, s := range list {
-		s := s
-		items = append(items, item{
-			Label:  s.Title,
-			Detail: fmt.Sprintf("%s · %d nodes · %s · %s", shortID(s.SessionID), s.NodeCount, s.Model, s.UpdatedAt.Local().Format("01-02 15:04")),
-			Action: func() {
-				st := a.ensureACP()
-				st.open = true
-				st.blocks = nil
-				st.transcriptSize = 0
-				a.focus = "acpInput"
-				a.startNativeAgentSession(s.SessionID)
-			},
-		})
-	}
-	a.setModal(&modal{
-		Title:      "Resume Native Agent Session",
-		Compact:    true,
-		AutoHeight: true,
-		Items:      items,
-		Hint:       "Enter resumes session · Esc closes",
-	})
+	a.openAgentHistoryModal("")
 }
 
 // chooseNativeAgentCheckpoints lists captured turn checkpoints and lets the user rewind.

@@ -301,10 +301,10 @@ func (a *App) draw() {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
 		}
 		if a.focus == "acpInput" {
-			hint = "ACP Agent · Enter Send · Ctrl+J Newline · @ Context · / Command · Tab Transcript · Esc Editor/Cancel"
+			hint = "Agent · Enter Send · Ctrl+J Newline · ↑/↓ History · @ Files/Skills/MCP · / Cmds · Tab Scroll · Esc Editor/Cancel"
 		}
 		if a.focus == "acp" {
-			hint = "ACP Transcript · ↑/↓ Scroll · Enter Fold/Expand · d Review Changes · i Compose · Esc Editor"
+			hint = "Agent Transcript · ↑/↓ Scroll · Tab Cards · Enter Fold/Jump · t Thoughts · o Output · c Copy · h History · d Review · i Input"
 		}
 		if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "editor") {
 			hint = "Agent Review · n/p Next/Prev Hunk · ]/[ File · y Accept · r Reject · i Edit In-Place · v Unified/Split · Esc Close"
