@@ -192,6 +192,10 @@ const gitReadOnlyDisabledMessage = "Git is disabled in Read-Only mode · trust f
 
 func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
+	if a.acp != nil && a.acp.nativeHost != nil {
+		// Propagate to in-flight native tool goroutines before teardown.
+		a.acp.nativeHost.readOnly.Store(ro)
+	}
 	if ro {
 		a.search.bumpReplaceSeq()
 		a.setLSPReadOnly()

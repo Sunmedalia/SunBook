@@ -15,6 +15,10 @@ const (
 	maxProjectMemoryBytes = 24 * 1024
 	microCompactKeepTail  = 6
 	microCompactMinBytes  = 1400
+	// microCompactChunk quantizes the compaction cutoff so it only advances in
+	// fixed steps; the compacted prefix stays byte-identical across steps and
+	// keeps the provider prompt cache warm.
+	microCompactChunk = 8
 )
 
 // ProjectMemory holds progressively discovered project instructions & skill stubs.
@@ -190,7 +194,10 @@ func MicroCompact(messages []llm.Message) ([]llm.Message, int) {
 	if len(messages) <= microCompactKeepTail {
 		return messages, 0
 	}
-	cutoff := len(messages) - microCompactKeepTail
+	cutoff := ((len(messages) - microCompactKeepTail) / microCompactChunk) * microCompactChunk
+	if cutoff <= 0 {
+		return messages, 0
+	}
 	out := make([]llm.Message, len(messages))
 	compactedCount := 0
 	for i, m := range messages {

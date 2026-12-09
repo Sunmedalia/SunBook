@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"sunbook/internal/agent"
@@ -153,7 +154,12 @@ func runScenario(ctx context.Context, sc Scenario) ScenarioResult {
 		host = sc.HostWrapper(baseHost)
 	}
 
-	var events []harness.Event
+	// Harness serializes OnEvent; the mutex keeps this collector safe even if
+	// that contract is relaxed (read-only tool batches run in parallel).
+	var (
+		evMu   sync.Mutex
+		events []harness.Event
+	)
 	sess, err := harness.NewSession(harness.Options{
 		WorkspaceKey:     root,
 		SessionDir:       filepath.Join(stateDir, "sessions"),
@@ -167,6 +173,8 @@ func runScenario(ctx context.Context, sc Scenario) ScenarioResult {
 		SubagentModel:    sc.SubagentModel,
 		Host:             host,
 		OnEvent: func(ev harness.Event) {
+			evMu.Lock()
+			defer evMu.Unlock()
 			events = append(events, ev)
 			switch ev.Kind {
 			case harness.EventToolDone:
@@ -211,7 +219,10 @@ func runScenario(ctx context.Context, sc Scenario) ScenarioResult {
 		return res
 	}
 	if sc.Verify != nil {
-		if verr := sc.Verify(root, sess, events); verr != nil {
+		evMu.Lock()
+		evSnapshot := append([]harness.Event(nil), events...)
+		evMu.Unlock()
+		if verr := sc.Verify(root, sess, evSnapshot); verr != nil {
 			res.Error = verr.Error()
 			return res
 		}

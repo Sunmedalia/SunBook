@@ -28,6 +28,7 @@ type FileBaseline struct {
 // without polluting user Git history or stashes.
 type Checkpoint struct {
 	ID           string                  `json:"id"`
+	SessionID    string                  `json:"sessionId,omitempty"`
 	TurnID       string                  `json:"turnId"`
 	Label        string                  `json:"label"`
 	BeforeNodeID string                  `json:"beforeNodeId,omitempty"`
@@ -35,17 +36,24 @@ type Checkpoint struct {
 	Files        map[string]FileBaseline `json:"files"`
 }
 
-// CheckpointStore manages content-addressed file blobs and turn checkpoints.
+// CheckpointStore manages content-addressed file blobs (shared per workspace)
+// and turn checkpoints scoped to a single session (one index file per session),
+// so concurrent sessions in the same workspace never see or clobber each
+// other's checkpoints.
 type CheckpointStore struct {
 	mu          sync.Mutex
 	rootDir     string
 	blobsDir    string
 	indexPath   string
+	sessionID   string
 	checkpoints []Checkpoint
 	active      *Checkpoint
 }
 
-func NewCheckpointStore(baseDir, workspaceKey string) (*CheckpointStore, error) {
+func NewCheckpointStore(baseDir, workspaceKey, sessionID string) (*CheckpointStore, error) {
+	if !ValidSessionID(sessionID) {
+		return nil, ErrInvalidSessionID
+	}
 	if baseDir == "" {
 		ucd, err := os.UserCacheDir()
 		if err != nil || ucd == "" {
@@ -55,13 +63,17 @@ func NewCheckpointStore(baseDir, workspaceKey string) (*CheckpointStore, error) 
 	}
 	rootDir := filepath.Join(baseDir, hashShort(workspaceKey))
 	blobsDir := filepath.Join(rootDir, "blobs")
-	if err := os.MkdirAll(blobsDir, 0700); err != nil {
-		return nil, fmt.Errorf("create checkpoint dir: %w", err)
+	sessDir := filepath.Join(rootDir, "sessions")
+	for _, d := range []string{blobsDir, sessDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			return nil, fmt.Errorf("create checkpoint dir: %w", err)
+		}
 	}
 	cs := &CheckpointStore{
 		rootDir:   rootDir,
 		blobsDir:  blobsDir,
-		indexPath: filepath.Join(rootDir, "checkpoints.json"),
+		indexPath: filepath.Join(sessDir, sessionID+".json"),
+		sessionID: sessionID,
 	}
 	_ = cs.loadIndex()
 	return cs, nil
@@ -74,6 +86,7 @@ func (c *CheckpointStore) BeginTurn(turnID, label, beforeNodeID string) {
 	defer c.mu.Unlock()
 	c.active = &Checkpoint{
 		ID:           fmt.Sprintf("cp-%d-%s", len(c.checkpoints)+1, randomHex(3)),
+		SessionID:    c.sessionID,
 		TurnID:       turnID,
 		Label:        strings.TrimSpace(label),
 		BeforeNodeID: beforeNodeID,
@@ -143,28 +156,50 @@ func (c *CheckpointStore) CommitTurn() (*Checkpoint, error) {
 	return &cp, nil
 }
 
-// List returns checkpoints newest-first.
+// List returns this session's checkpoints newest-first.
 func (c *CheckpointStore) List() []Checkpoint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]Checkpoint, len(c.checkpoints))
-	for i := range c.checkpoints {
-		out[len(c.checkpoints)-1-i] = c.checkpoints[i]
+	out := make([]Checkpoint, 0, len(c.checkpoints))
+	for i := len(c.checkpoints) - 1; i >= 0; i-- {
+		if c.checkpoints[i].SessionID == c.sessionID {
+			out = append(out, c.checkpoints[i])
+		}
 	}
 	return out
+}
+
+type rewindOp struct {
+	origPath string
+	resolved string
+	existed  bool
+	blob     []byte
 }
 
 // Rewind restores all files modified in checkpointID and any subsequent
 // checkpoints back to their earliest captured pre-edit baselines, returning
 // the target BeforeNodeID and list of restored paths.
-func (c *CheckpointStore) Rewind(ctx context.Context, host agent.HostEnv, checkpointID, agentName string) (beforeNodeID string, restored []string, err error) {
+//
+// Everything is validated before any file is touched: the workspace must be
+// writable, nodeExists must accept the target conversation node, every path
+// must resolve inside the workspace via PathGuard.ResolveWrite, and every
+// referenced blob must be readable.
+func (c *CheckpointStore) Rewind(ctx context.Context, host agent.HostEnv, checkpointID, agentName string, nodeExists func(string) bool) (beforeNodeID string, restored []string, err error) {
+	if host.ReadOnly() {
+		return "", nil, errors.New("cannot rewind in a read-only workspace")
+	}
 	c.mu.Lock()
 	targetIdx := -1
-	if checkpointID == "" && len(c.checkpoints) > 0 {
-		targetIdx = len(c.checkpoints) - 1
+	if checkpointID == "" {
+		for i := len(c.checkpoints) - 1; i >= 0; i-- {
+			if c.checkpoints[i].SessionID == c.sessionID {
+				targetIdx = i
+				break
+			}
+		}
 	} else {
 		for i := range c.checkpoints {
-			if c.checkpoints[i].ID == checkpointID {
+			if c.checkpoints[i].ID == checkpointID && c.checkpoints[i].SessionID == c.sessionID {
 				targetIdx = i
 				break
 			}
@@ -172,43 +207,78 @@ func (c *CheckpointStore) Rewind(ctx context.Context, host agent.HostEnv, checkp
 	}
 	if targetIdx < 0 {
 		c.mu.Unlock()
-		return "", nil, fmt.Errorf("checkpoint %q not found", checkpointID)
+		return "", nil, fmt.Errorf("checkpoint %q not found in this session", checkpointID)
 	}
-	beforeNodeID = c.checkpoints[targetIdx].BeforeNodeID
+	target := c.checkpoints[targetIdx]
+	beforeNodeID = target.BeforeNodeID
 	// Earliest baseline across [targetIdx .. end] wins for each path.
 	toRestore := make(map[string]FileBaseline)
+	var order []string
 	for i := targetIdx; i < len(c.checkpoints); i++ {
+		if c.checkpoints[i].SessionID != c.sessionID {
+			continue
+		}
 		for p, fb := range c.checkpoints[i].Files {
 			if _, exists := toRestore[p]; !exists {
 				toRestore[p] = fb
+				order = append(order, p)
 			}
 		}
 	}
 	c.mu.Unlock()
 
-	for absPath, fb := range toRestore {
+	if nodeExists != nil && !nodeExists(beforeNodeID) {
+		return "", nil, fmt.Errorf("checkpoint %s references conversation node %q which is not present in the current session", target.ID, beforeNodeID)
+	}
+
+	// Phase 1: validate every path and blob before mutating anything.
+	guard := host.PathGuard()
+	root := host.WorkspaceRoot()
+	ops := make([]rewindOp, 0, len(order))
+	for _, absPath := range order {
+		fb := toRestore[absPath]
+		resolved, rerr := guard.ResolveWrite(ctx, root, absPath)
+		if rerr != nil {
+			return "", nil, fmt.Errorf("refusing to rewind %s: %w", absPath, rerr)
+		}
+		op := rewindOp{origPath: absPath, resolved: resolved, existed: fb.Existed}
 		if fb.Existed {
-			blob, rerr := c.readBlob(fb.BlobHash)
-			if rerr != nil {
-				return "", restored, fmt.Errorf("read checkpoint blob for %s: %w", absPath, rerr)
+			blob, berr := c.readBlob(fb.BlobHash)
+			if berr != nil {
+				return "", nil, fmt.Errorf("read checkpoint blob for %s: %w", absPath, berr)
 			}
-			if _, werr := host.WriteWorkspaceText(ctx, absPath, string(blob), agentName+" (rewind)"); werr != nil {
-				return "", restored, fmt.Errorf("restore %s: %w", absPath, werr)
+			op.blob = blob
+		}
+		ops = append(ops, op)
+	}
+
+	// Phase 2: apply.
+	for _, op := range ops {
+		if op.existed {
+			if _, werr := host.WriteWorkspaceText(ctx, op.resolved, string(op.blob), agentName+" (rewind)"); werr != nil {
+				return "", restored, fmt.Errorf("restore %s: %w", op.origPath, werr)
 			}
 		} else {
-			if rerr := host.Backend().Remove(ctx, absPath, nil); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				return "", restored, fmt.Errorf("remove newly created %s: %w", absPath, rerr)
+			if rerr := host.Backend().Remove(ctx, op.resolved, nil); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return "", restored, fmt.Errorf("remove newly created %s: %w", op.origPath, rerr)
 			}
 		}
-		restored = append(restored, absPath)
+		restored = append(restored, op.origPath)
 	}
 
 	c.mu.Lock()
-	if targetIdx < len(c.checkpoints) {
-		c.checkpoints = c.checkpoints[:targetIdx]
-		_ = c.saveIndexLocked()
+	// Drop the target and every later checkpoint (all belong to this session's index).
+	for i := range c.checkpoints {
+		if c.checkpoints[i].ID == target.ID {
+			c.checkpoints = c.checkpoints[:i]
+			break
+		}
 	}
+	serr := c.saveIndexLocked()
 	c.mu.Unlock()
+	if serr != nil {
+		return beforeNodeID, restored, fmt.Errorf("files restored but checkpoint index update failed: %w", serr)
+	}
 	return beforeNodeID, restored, nil
 }
 
@@ -239,7 +309,21 @@ func (c *CheckpointStore) writeBlob(data []byte) (string, error) {
 }
 
 func (c *CheckpointStore) readBlob(hash string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(c.blobsDir, hash))
+	if len(hash) != 64 {
+		return nil, fmt.Errorf("invalid blob hash %q", hash)
+	}
+	if _, err := hex.DecodeString(hash); err != nil {
+		return nil, fmt.Errorf("invalid blob hash %q", hash)
+	}
+	data, err := os.ReadFile(filepath.Join(c.blobsDir, hash))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != hash {
+		return nil, fmt.Errorf("checkpoint blob %s is corrupted", hash)
+	}
+	return data, nil
 }
 
 func (c *CheckpointStore) loadIndex() error {
@@ -251,7 +335,13 @@ func (c *CheckpointStore) loadIndex() error {
 	if err := json.Unmarshal(data, &list); err != nil {
 		return err
 	}
-	c.checkpoints = list
+	kept := list[:0]
+	for _, cp := range list {
+		if cp.SessionID == c.sessionID {
+			kept = append(kept, cp)
+		}
+	}
+	c.checkpoints = kept
 	return nil
 }
 
@@ -260,7 +350,7 @@ func (c *CheckpointStore) saveIndexLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(c.rootDir, ".cp-index-*")
+	tmp, err := os.CreateTemp(filepath.Dir(c.indexPath), ".cp-index-*")
 	if err != nil {
 		return err
 	}

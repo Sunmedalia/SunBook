@@ -295,21 +295,23 @@ func (a *App) testNativeAgentConnection(provID, model string) {
 	pCfg := a.cfg.NativeAgent.Providers[provID]
 	apiKey, _ := config.ResolveProviderAPIKey(provID, pCfg, a.cfg.AgentSecrets)
 	a.notify(fmt.Sprintf("Testing %s (%s)…", provID, model))
+	// Snapshot UI-goroutine state before handing off to the worker goroutine.
+	ws := a.workspace()
+	factory := a.nativeProviderFactory
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 25*time.Second)
 		defer cancel()
-		proxyURL := ""
-		if pCfg.UseSSHNetwork && a.workspace().Target().IsRemote {
-			proxyURL, _ = a.workspace().RemoteProxyURL(ctx)
-		}
 		var (
 			prov llm.Provider
 			err  error
 		)
-		if a.nativeProviderFactory != nil {
-			prov, err = a.nativeProviderFactory(provID, pCfg, apiKey, proxyURL)
-		} else {
-			prov, err = llm.NewProvider(provID, pCfg, apiKey, proxyURL)
+		proxyURL, err := resolveNativeProxyURL(ctx, ws, pCfg)
+		if err == nil {
+			if factory != nil {
+				prov, err = factory(provID, pCfg, apiKey, proxyURL)
+			} else {
+				prov, err = llm.NewProvider(provID, pCfg, apiKey, proxyURL)
+			}
 		}
 		if err != nil {
 			a.post(func() {

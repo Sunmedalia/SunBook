@@ -72,6 +72,11 @@ func (m *ApprovalMemory) Check(workspace string, req RequestPermissionParams) (o
 	if !exists {
 		return "", "", false
 	}
+	// Remembered allow rules never auto-approve a high-risk command; the user
+	// must confirm each destructive execution explicitly.
+	if entry.OptionKind == PermissionAllowAlways && isHighRiskExecute(req.ToolCall) {
+		return "", "", false
+	}
 	// Match the agent-provided option corresponding to the remembered policy kind.
 	wantKinds := []string{entry.OptionKind}
 	if entry.OptionKind == PermissionAllowAlways {
@@ -95,6 +100,9 @@ func (m *ApprovalMemory) Record(workspace string, req RequestPermissionParams, c
 		return
 	}
 	if chosen.Kind != PermissionAllowAlways && chosen.Kind != PermissionRejectAlways {
+		return
+	}
+	if chosen.Kind == PermissionAllowAlways && isHighRiskExecute(req.ToolCall) {
 		return
 	}
 	key := buildApprovalKey(workspace, req)
@@ -143,9 +151,11 @@ func buildApprovalKey(workspace string, req RequestPermissionParams) approvalSco
 }
 
 func approvalTargetSignature(kind string, tc ToolCallSummary) string {
-	// For command execution, scope always-allow by the executable token (not arbitrary shell commands).
+	// For command execution, scope always-allow to the exact (whitespace-normalized)
+	// command line. Keying by the executable token alone would let an approval for
+	// "rm build.log" or "git add x" silently cover "rm -rf ~" or "git push -f".
 	if kind == "execute" {
-		if cmd := extractCommandPrefix(tc); cmd != "" {
+		if cmd := extractCommandLine(tc); cmd != "" {
 			return "cmd:" + cmd
 		}
 	}
@@ -160,21 +170,58 @@ func approvalTargetSignature(kind string, tc ToolCallSummary) string {
 	return title
 }
 
-func extractCommandPrefix(tc ToolCallSummary) string {
-	if len(tc.RawInput) > 0 {
-		var obj map[string]any
-		if json.Unmarshal(tc.RawInput, &obj) == nil {
-			for _, field := range []string{"command", "cmd"} {
-				if raw, ok := obj[field].(string); ok {
-					fields := strings.Fields(raw)
-					if len(fields) > 0 {
-						return strings.ToLower(fields[0])
-					}
+// extractCommandLine returns the whitespace-normalized command line from a tool
+// call's raw input ("command"/"cmd" as a string or argv array).
+func extractCommandLine(tc ToolCallSummary) string {
+	if len(tc.RawInput) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(tc.RawInput, &obj) != nil {
+		return ""
+	}
+	for _, field := range []string{"command", "cmd"} {
+		switch v := obj[field].(type) {
+		case string:
+			if line := strings.Join(strings.Fields(v), " "); line != "" {
+				return line
+			}
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, p := range v {
+				if s, ok := p.(string); ok {
+					parts = append(parts, s)
 				}
+			}
+			if line := strings.Join(strings.Fields(strings.Join(parts, " ")), " "); line != "" {
+				return line
 			}
 		}
 	}
 	return ""
+}
+
+// isHighRiskExecute reports whether tc is a command execution classified as
+// high risk, either by the requesting agent ("risk":"high" in raw input) or by
+// SunBook's own classifier.
+func isHighRiskExecute(tc ToolCallSummary) bool {
+	if !strings.EqualFold(strings.TrimSpace(tc.Kind), "execute") {
+		return false
+	}
+	if len(tc.RawInput) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(tc.RawInput, &obj) == nil {
+			if r, ok := obj["risk"].(string); ok && strings.EqualFold(r, "high") {
+				return true
+			}
+		}
+	}
+	line := extractCommandLine(tc)
+	if line == "" {
+		return false
+	}
+	risk, _ := ClassifyCommandRisk(line)
+	return risk == RiskHigh
 }
 
 // PendingPermission represents one queued Agent -> Client permission request.

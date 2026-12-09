@@ -3,6 +3,7 @@ package acpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/acp"
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/agent/tools"
@@ -165,4 +167,221 @@ func TestACPServerRoundTripWithSunBookACPClient(t *testing.T) {
 		t.Fatalf("expected text and diff updates over ACP, got sawText=%v sawDiff=%v (n=%d)", sawText, sawDiff, len(updates))
 	}
 	_ = tools.LineHash("") // keep package linked cleanly
+}
+
+// ---- Review-fix regression tests ----
+
+type funcProvider struct {
+	stream func(ctx context.Context, turn int, onEvent func(llm.StreamEvent)) (llm.Usage, string, error)
+	mu     sync.Mutex
+	turn   int
+}
+
+func (f *funcProvider) ID() string   { return "mock" }
+func (f *funcProvider) Kind() string { return "anthropic" }
+func (f *funcProvider) Capabilities() llm.ProviderCapabilities {
+	return llm.ProviderCapabilities{SupportsTools: true}
+}
+func (f *funcProvider) Stream(ctx context.Context, _ llm.StreamRequest, onEvent func(llm.StreamEvent)) (llm.Usage, string, error) {
+	f.mu.Lock()
+	t := f.turn
+	f.turn++
+	f.mu.Unlock()
+	return f.stream(ctx, t, onEvent)
+}
+
+type rawClient struct {
+	mu          sync.Mutex
+	permissions []acp.RequestPermissionParams
+	updates     []json.RawMessage
+}
+
+func (c *rawClient) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
+	switch req.Method {
+	case acp.MethodSessionRequestPermission:
+		var p acp.RequestPermissionParams
+		_ = json.Unmarshal(*req.Params, &p)
+		c.mu.Lock()
+		c.permissions = append(c.permissions, p)
+		c.mu.Unlock()
+		_ = conn.Reply(ctx, req.ID, acp.SelectedPermissionResult("reject_once"))
+	case acp.MethodSessionUpdate:
+		if req.Params != nil {
+			c.mu.Lock()
+			c.updates = append(c.updates, append(json.RawMessage(nil), *req.Params...))
+			c.mu.Unlock()
+		}
+	default:
+		if !req.Notif {
+			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: req.Method})
+		}
+	}
+}
+
+func startRawServer(t *testing.T, prov llm.Provider, autoApprove bool) (*jsonrpc2.Conn, *rawClient, string, context.Context) {
+	t.Helper()
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	sessDir := filepath.Join(t.TempDir(), "s")
+	go func() {
+		_ = ServeStream(ctx, pipeConn{r: c2sR, w: s2cW}, Options{
+			Config:        config.DefaultNativeAgentConfig(),
+			ProviderID:    "mock",
+			Provider:      prov,
+			Model:         "mock-model",
+			AutoApprove:   autoApprove,
+			SessionDir:    sessDir,
+			CheckpointDir: filepath.Join(t.TempDir(), "c"),
+		})
+	}()
+	h := &rawClient{}
+	conn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(pipeConn{r: s2cR, w: c2sW}, acp.NDJSONObjectCodec{}), jsonrpc2.AsyncHandler(h))
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, h, sessDir, ctx
+}
+
+func rpcCode(err error) int64 {
+	var je *jsonrpc2.Error
+	if errors.As(err, &je) {
+		return je.Code
+	}
+	return 0
+}
+
+func TestRequiresHumanApprovalAndValidateCWD(t *testing.T) {
+	mk := func(raw string) acp.RequestPermissionParams {
+		return acp.RequestPermissionParams{ToolCall: acp.ToolCallSummary{RawInput: json.RawMessage(raw)}}
+	}
+	if !requiresHumanApproval(mk(`{"command":"rm -rf /","risk":"high"}`)) || !requiresHumanApproval(mk(`{"risk":"HIGH"}`)) {
+		t.Fatalf("high-risk request must require human approval")
+	}
+	if !requiresHumanApproval(mk(`{"hook":"PreToolUse","tool":"read_file"}`)) {
+		t.Fatalf("hook ask must require human approval")
+	}
+	if requiresHumanApproval(mk(`{"command":"go test ./...","risk":"medium"}`)) || requiresHumanApproval(mk(``)) {
+		t.Fatalf("non-high-risk request should be auto-approvable")
+	}
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "f.txt")
+	_ = os.WriteFile(file, []byte("x"), 0644)
+	for _, bad := range []string{"", "relative/dir", "/", file, filepath.Join(dir, "missing")} {
+		if _, err := validateCWD(bad); err == nil {
+			t.Fatalf("validateCWD(%q) accepted", bad)
+		}
+	}
+	if got, err := validateCWD(dir + string(filepath.Separator)); err != nil || got != filepath.Clean(dir) {
+		t.Fatalf("validateCWD(dir) = (%q, %v)", got, err)
+	}
+}
+
+func TestACPServerAutoApproveNeverCoversHighRiskCommands(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "build")
+	if err := os.MkdirAll(victim, 0755); err != nil {
+		t.Fatal(err)
+	}
+	prov := &funcProvider{stream: func(_ context.Context, turn int, onEvent func(llm.StreamEvent)) (llm.Usage, string, error) {
+		if turn == 0 {
+			onEvent(llm.StreamEvent{Kind: llm.EventToolCallStart, ToolCallID: "c1", ToolName: "run_command"})
+			onEvent(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: "c1", ToolName: "run_command", Args: json.RawMessage(`{"command":"rm -rf build"}`)})
+			return llm.Usage{}, "tool_use", nil
+		}
+		onEvent(llm.StreamEvent{Kind: llm.EventTextDelta, Text: "done"})
+		return llm.Usage{}, "end_turn", nil
+	}}
+	conn, h, _, ctx := startRawServer(t, prov, true)
+	var newRes acp.SessionNewResult
+	if err := conn.Call(ctx, acp.MethodSessionNew, acp.SessionNewParams{CWD: root}, &newRes); err != nil {
+		t.Fatal(err)
+	}
+	var pr acp.SessionPromptResult
+	if err := conn.Call(ctx, acp.MethodSessionPrompt, acp.SessionPromptParams{SessionID: newRes.SessionID, Prompt: []acp.ContentBlock{{Type: "text", Text: "clean"}}}, &pr); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	perms := append([]acp.RequestPermissionParams(nil), h.permissions...)
+	h.mu.Unlock()
+	if len(perms) != 1 || !strings.Contains(string(perms[0].ToolCall.RawInput), `"risk":"high"`) {
+		t.Fatalf("high-risk command must be forwarded to the client despite AutoApprove, got %+v", perms)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("rejected high-risk command still ran: %v", err)
+	}
+}
+
+func TestACPServerRejectsConcurrentPromptAndBadSessions(t *testing.T) {
+	root := t.TempDir()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	prov := &funcProvider{stream: func(ctx context.Context, _ int, onEvent func(llm.StreamEvent)) (llm.Usage, string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return llm.Usage{}, "", ctx.Err()
+		}
+		onEvent(llm.StreamEvent{Kind: llm.EventTextDelta, Text: "hi"})
+		return llm.Usage{}, "end_turn", nil
+	}}
+	conn, h, _, ctx := startRawServer(t, prov, false)
+
+	for _, cwd := range []string{"/", "relative", filepath.Join(root, "nope")} {
+		var r acp.SessionNewResult
+		if err := conn.Call(ctx, acp.MethodSessionNew, acp.SessionNewParams{CWD: cwd}, &r); err == nil {
+			t.Fatalf("session/new accepted cwd %q", cwd)
+		}
+	}
+	var lr acp.SessionLoadResult
+	if err := conn.Call(ctx, acp.MethodSessionLoad, acp.SessionLoadParams{SessionID: "../../etc/passwd", CWD: root}, &lr); rpcCode(err) != jsonrpc2.CodeInvalidParams {
+		t.Fatalf("session/load traversal id: err = %v", err)
+	}
+	if err := conn.Call(ctx, acp.MethodSessionLoad, acp.SessionLoadParams{SessionID: "does-not-exist", CWD: root}, &lr); err == nil {
+		t.Fatalf("session/load of a missing session must fail")
+	}
+
+	var newRes acp.SessionNewResult
+	if err := conn.Call(ctx, acp.MethodSessionNew, acp.SessionNewParams{CWD: root}, &newRes); err != nil {
+		t.Fatal(err)
+	}
+	params := acp.SessionPromptParams{SessionID: newRes.SessionID, Prompt: []acp.ContentBlock{{Type: "text", Text: "first"}}}
+	first, err := conn.DispatchCall(ctx, acp.MethodSessionPrompt, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	var pr acp.SessionPromptResult
+	if err := conn.Call(ctx, acp.MethodSessionPrompt, params, &pr); rpcCode(err) != jsonrpc2.CodeInvalidRequest {
+		t.Fatalf("concurrent session/prompt: err = %v, want JSON-RPC InvalidRequest", err)
+	}
+	close(release)
+	if err := first.Wait(ctx, &pr); err != nil || pr.StopReason != acp.StopReasonEndTurn {
+		t.Fatalf("first prompt = (%+v, %v)", pr, err)
+	}
+
+	// Loading the live session reuses it and replays history before responding.
+	h.mu.Lock()
+	h.updates = nil
+	h.mu.Unlock()
+	if err := conn.Call(ctx, acp.MethodSessionLoad, acp.SessionLoadParams{SessionID: newRes.SessionID, CWD: root}, &lr); err != nil {
+		t.Fatalf("session/load existing: %v", err)
+	}
+	h.mu.Lock()
+	var sawUser, sawAgent bool
+	for _, u := range h.updates {
+		s := string(u)
+		if strings.Contains(s, acp.UpdateUserMessageChunk) && strings.Contains(s, "first") {
+			sawUser = true
+		}
+		if strings.Contains(s, acp.UpdateAgentMessageChunk) && strings.Contains(s, "hi") {
+			sawAgent = true
+		}
+	}
+	h.mu.Unlock()
+	if !sawUser || !sawAgent {
+		t.Fatalf("session/load did not replay history (user=%v agent=%v)", sawUser, sawAgent)
+	}
 }

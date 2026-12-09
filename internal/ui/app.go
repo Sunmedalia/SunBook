@@ -391,6 +391,9 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	} else if !a.restoreSession() {
 		a.addDocument(editor.New())
 	}
+	if len(cfg.LoadWarnings) > 0 {
+		a.notify("Config warning: " + strings.Join(cfg.LoadWarnings, "; "))
+	}
 	return a, nil
 }
 func (a *App) workspace() workspace.Backend {

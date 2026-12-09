@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"sunbook/internal/config"
@@ -110,7 +111,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 			code = env.Error.Type
 			msg = env.Error.Message
 		}
-		return classifyProviderError(p.id, status, code, msg, parseRetryAfter(hdr), p.apiKey)
+		return classifyProviderError(p.id, status, code, msg, parseRetryAfter(hdr), p.secrets()...)
 	})
 	if err != nil {
 		return Usage{}, "", err
@@ -118,14 +119,37 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 	defer resp.Body.Close()
 
 	type activeBlock struct {
-		kind string
-		id   string
-		name string
-		args strings.Builder
+		kind      string
+		id        string
+		name      string
+		args      strings.Builder
+		thinking  strings.Builder
+		signature string
+		data      string
 	}
 	blocks := map[int]*activeBlock{}
 	var usage Usage
 	stopReason := "end_turn"
+	sawMessageStop := false
+
+	// finishBlock emits the terminal event for a completed content block.
+	finishBlock := func(ab *activeBlock) {
+		if onEvent == nil {
+			return
+		}
+		switch ab.kind {
+		case "tool_use":
+			onEvent(toolCallDoneEvent(ab.id, ab.name, ab.args.String(), ""))
+		case "thinking":
+			if ab.thinking.Len() > 0 || ab.signature != "" {
+				onEvent(StreamEvent{Kind: EventThinkingBlockDone, Block: &ContentPart{Type: "thinking", Text: ab.thinking.String(), Signature: ab.signature}})
+			}
+		case "redacted_thinking":
+			if ab.data != "" {
+				onEvent(StreamEvent{Kind: EventThinkingBlockDone, Block: &ContentPart{Type: "redacted_thinking", Data: ab.data}})
+			}
+		}
+	}
 
 	err = scanSSE(ctx, resp.Body, func(ev sseEvent) error {
 		if ev.Data == "" || ev.Data == "[DONE]" {
@@ -145,7 +169,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 		switch base.Type {
 		case "error":
 			if base.Error != nil {
-				return classifyProviderError(p.id, 0, base.Error.Type, base.Error.Message, 0, p.apiKey)
+				return classifyProviderError(p.id, 0, base.Error.Type, base.Error.Message, 0, p.secrets()...)
 			}
 		case "message_start":
 			var ms struct {
@@ -168,18 +192,24 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 			var cbs struct {
 				Index        int `json:"index"`
 				ContentBlock struct {
-					Type  string          `json:"type"`
-					ID    string          `json:"id"`
-					Name  string          `json:"name"`
-					Input json.RawMessage `json:"input"`
+					Type      string          `json:"type"`
+					ID        string          `json:"id"`
+					Name      string          `json:"name"`
+					Input     json.RawMessage `json:"input"`
+					Data      string          `json:"data"`
+					Thinking  string          `json:"thinking"`
+					Signature string          `json:"signature"`
 				} `json:"content_block"`
 			}
 			if json.Unmarshal([]byte(ev.Data), &cbs) == nil {
 				ab := &activeBlock{
-					kind: cbs.ContentBlock.Type,
-					id:   cbs.ContentBlock.ID,
-					name: cbs.ContentBlock.Name,
+					kind:      cbs.ContentBlock.Type,
+					id:        cbs.ContentBlock.ID,
+					name:      cbs.ContentBlock.Name,
+					data:      cbs.ContentBlock.Data,
+					signature: cbs.ContentBlock.Signature,
 				}
+				ab.thinking.WriteString(cbs.ContentBlock.Thinking)
 				blocks[cbs.Index] = ab
 				if ab.kind == "tool_use" && onEvent != nil {
 					onEvent(StreamEvent{
@@ -208,10 +238,18 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 						onEvent(StreamEvent{Kind: EventTextDelta, Text: cbd.Delta.Text})
 					}
 				case "thinking_delta":
+					if ab != nil {
+						ab.thinking.WriteString(cbd.Delta.Thinking)
+					}
 					if onEvent != nil && cbd.Delta.Thinking != "" {
 						onEvent(StreamEvent{Kind: EventThinkingDelta, Text: cbd.Delta.Thinking})
 					}
 				case "signature_delta":
+					if ab != nil {
+						ab.signature += cbd.Delta.Signature
+					}
+					// Legacy: harness versions that predate EventThinkingBlockDone
+					// accumulate this. Prefer the per-block event.
 					if onEvent != nil && cbd.Delta.Signature != "" {
 						onEvent(StreamEvent{Kind: EventThinkingDelta, Signature: cbd.Delta.Signature})
 					}
@@ -231,19 +269,21 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 			}
 		case "content_block_stop":
 			if ab := blocks[base.Index]; ab != nil {
-				if ab.kind == "tool_use" && onEvent != nil {
-					rawArgs := strings.TrimSpace(ab.args.String())
-					if rawArgs == "" {
-						rawArgs = "{}"
-					}
-					onEvent(StreamEvent{
-						Kind:       EventToolCallDone,
-						ToolCallID: ab.id,
-						ToolName:   ab.name,
-						Args:       json.RawMessage(rawArgs),
-					})
-				}
+				finishBlock(ab)
 				delete(blocks, base.Index)
+			}
+		case "message_stop":
+			sawMessageStop = true
+			// Flush blocks the server never closed (in index order) rather
+			// than silently dropping a tool_use.
+			idxs := make([]int, 0, len(blocks))
+			for i := range blocks {
+				idxs = append(idxs, i)
+			}
+			sort.Ints(idxs)
+			for _, i := range idxs {
+				finishBlock(blocks[i])
+				delete(blocks, i)
 			}
 		case "message_delta":
 			var md struct {
@@ -267,6 +307,13 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest, onEve
 	})
 	if err != nil {
 		return usage, stopReason, err
+	}
+	if !sawMessageStop {
+		detail := "missing message_stop"
+		if len(blocks) > 0 {
+			detail += fmt.Sprintf(" (%d content block(s) left open)", len(blocks))
+		}
+		return usage, stopReason, newTruncatedError(p.id, detail)
 	}
 	usage.EstimatedCostNano = EstimateCostNano(usage, modelInfo)
 	if onEvent != nil {
@@ -360,6 +407,11 @@ func encodeAnthropicMessages(msgs []Message) []map[string]any {
 					"thinking":  p.Text,
 					"signature": p.Signature,
 				}
+			case "redacted_thinking":
+				if p.Data == "" {
+					continue
+				}
+				blk = map[string]any{"type": "redacted_thinking", "data": p.Data}
 			case "tool_use":
 				in := p.Input
 				if len(bytes.TrimSpace(in)) == 0 {
@@ -382,7 +434,7 @@ func encodeAnthropicMessages(msgs []Message) []map[string]any {
 				}
 			}
 			if blk != nil {
-				if p.CachePoint && p.Type != "thinking" {
+				if p.CachePoint && p.Type != "thinking" && p.Type != "redacted_thinking" {
 					blk["cache_control"] = map[string]string{"type": "ephemeral"}
 				}
 				blocks = append(blocks, blk)

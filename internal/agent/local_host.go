@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"sunbook/internal/acp"
+	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/review"
 	"sunbook/internal/workspace"
@@ -27,6 +28,9 @@ type LocalHostEnv struct {
 	Root         string
 	ReadOnlyMode bool
 	AutoApprove  bool
+	// SecretEnv names extra environment variables (e.g. configured provider
+	// apiKeyEnv values) stripped from agent-run commands.
+	SecretEnv    []string
 	backend      workspace.Backend
 	PermissionFn func(ctx context.Context, req acp.RequestPermissionParams) (acp.RequestPermissionResult, error)
 }
@@ -100,7 +104,7 @@ func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content,
 		}
 	}
 	var oldText string
-	var oldExists bool
+	var oldExists, oldBOM, oldCRLF bool
 	var diskState editor.DiskState
 	_, data, exists, st, err := h.backend.FileStore().OpenData(resolved)
 	if err != nil {
@@ -110,11 +114,11 @@ func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content,
 		oldExists = true
 		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
-			oldText, _, _ = editor.DecodeText(data)
+			oldText, oldBOM, oldCRLF = editor.DecodeText(data)
 		}
 	}
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	if _, err := h.backend.FileStore().SaveData(resolved, []byte(normalized), diskState.Hash, oldExists, false); err != nil {
+	if _, err := h.backend.FileStore().SaveData(resolved, EncodeTextLike(normalized, oldBOM, oldCRLF), diskState.Hash, oldExists, false); err != nil {
 		return WriteOutcome{}, err
 	}
 	diffRes := review.ComputeDiff(oldText, normalized, 1)
@@ -163,6 +167,9 @@ func (h *LocalHostEnv) RunHostCommand(ctx context.Context, req CommandRequest, o
 	if strings.TrimSpace(req.Command) == "" {
 		return CommandResult{}, errors.New("command is required")
 	}
+	if h.ReadOnlyMode {
+		return CommandResult{}, errors.New("workspace is read-only")
+	}
 	cwd, err := h.PathGuard().ResolveDir(ctx, req.CWD)
 	if err != nil {
 		return CommandResult{}, err
@@ -175,7 +182,10 @@ func (h *LocalHostEnv) RunHostCommand(ctx context.Context, req CommandRequest, o
 	defer cancel()
 
 	cmd := buildSandboxedShellCommand(runCtx, h.Root, cwd, req.Command, req.Sandbox)
-	cmd.Env = sanitizedCommandEnv()
+	cmd.Env = SanitizedCommandEnv(h.SecretEnv...)
+	configureCommandProcGroup(cmd)
+	// Don't let lingering grandchildren holding stdout/stderr block Wait forever.
+	cmd.WaitDelay = time.Second
 
 	capBytes := req.OutputCap
 	if capBytes <= 0 {
@@ -213,6 +223,18 @@ func (h *LocalHostEnv) RunHostCommand(ctx context.Context, req CommandRequest, o
 	start := time.Now()
 	runErr := cmd.Run()
 	elapsed := time.Since(start)
+	killCommandProcGroup(cmd)
+	shellExited := errors.Is(runErr, exec.ErrWaitDelay)
+	if shellExited {
+		// The shell exited but background children kept the output pipes open;
+		// they were killed above. Report the shell's own exit status.
+		runErr = nil
+		if cmd.ProcessState != nil {
+			if code := cmd.ProcessState.ExitCode(); code > 0 {
+				runErr = &exec.ExitError{ProcessState: cmd.ProcessState}
+			}
+		}
+	}
 
 	exitCode := 0
 	if runErr != nil {
@@ -223,7 +245,9 @@ func (h *LocalHostEnv) RunHostCommand(ctx context.Context, req CommandRequest, o
 			exitCode = -1
 		}
 	}
-	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	// When the shell itself exited and only lingering children were reaped,
+	// that's a normal completion even if the deadline passed meanwhile.
+	timedOut := !shellExited && errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	if timedOut {
 		exitCode = -1
 	}
@@ -258,9 +282,35 @@ func (w *callbackWriter) Write(p []byte) (int, error) {
 
 var _ io.Writer = (*callbackWriter)(nil)
 
-// sanitizedCommandEnv filters obvious SunBook-internal secret env vars while
+// providerSecretEnv lists LLM provider credential variables that agent-run
+// commands never need; stripping them keeps a prompt-injected `env` or curl
+// from exfiltrating the keys the native agent itself authenticates with.
+var providerSecretEnv = map[string]bool{
+	"ANTHROPIC_API_KEY":    true,
+	"ANTHROPIC_AUTH_TOKEN": true,
+	"OPENAI_API_KEY":       true,
+	"GEMINI_API_KEY":       true,
+	"GOOGLE_API_KEY":       true,
+	"DEEPSEEK_API_KEY":     true,
+	"OPENROUTER_API_KEY":   true,
+	"DASHSCOPE_API_KEY":    true,
+	"MOONSHOT_API_KEY":     true,
+	"XAI_API_KEY":          true,
+	"GROQ_API_KEY":         true,
+	"MISTRAL_API_KEY":      true,
+	"AZURE_OPENAI_API_KEY": true,
+}
+
+// SanitizedCommandEnv filters SunBook-internal secrets and LLM provider API keys
+// (plus any names passed in extra, e.g. configured apiKeyEnv values) while
 // preserving developer toolchains (PATH, GOPATH, HOME, etc.).
-func sanitizedCommandEnv() []string {
+func SanitizedCommandEnv(extra ...string) []string {
+	drop := make(map[string]bool, len(extra))
+	for _, e := range extra {
+		if e = strings.TrimSpace(e); e != "" {
+			drop[strings.ToUpper(e)] = true
+		}
+	}
 	var out []string
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
@@ -268,10 +318,35 @@ func sanitizedCommandEnv() []string {
 			continue
 		}
 		upper := strings.ToUpper(k)
-		if strings.HasPrefix(upper, "SUNBOOK_AGENT_SECRET") {
+		if strings.HasPrefix(upper, "SUNBOOK_AGENT_SECRET") || providerSecretEnv[upper] || drop[upper] {
 			continue
 		}
 		out = append(out, kv)
+	}
+	return out
+}
+
+// EncodeTextLike re-applies the original file's BOM and CRLF line endings to
+// LF-normalized agent output so edits don't rewrite every line of a Windows file.
+func EncodeTextLike(normalized string, bom, crlf bool) []byte {
+	text := normalized
+	if crlf {
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	if bom {
+		return append([]byte{0xef, 0xbb, 0xbf}, text...)
+	}
+	return []byte(text)
+}
+
+// ProviderSecretEnvNames returns the apiKeyEnv variable names of all configured
+// providers, for LocalHostEnv.SecretEnv.
+func ProviderSecretEnvNames(na config.NativeAgentConfig) []string {
+	var out []string
+	for _, p := range na.Providers {
+		if n := strings.TrimSpace(p.APIKeyEnv); n != "" {
+			out = append(out, n)
+		}
 	}
 	return out
 }

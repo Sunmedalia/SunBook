@@ -137,3 +137,24 @@ func TestResolveProviderAPIKeyFallbackToEnv(t *testing.T) {
 		t.Fatalf("got (%q, %q)", key, src)
 	}
 }
+
+func TestLoadSurvivesCorruptAgentSecrets(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"defaultAgent":"sunbook-native"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(AgentSecretsPath(cfgPath), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("corrupt secrets must not abort config load: %v", err)
+	}
+	if c.DefaultAgent != "sunbook-native" {
+		t.Fatalf("config.json not applied: %q", c.DefaultAgent)
+	}
+	if len(c.AgentSecrets) != 0 || len(c.LoadWarnings) != 1 || !strings.Contains(c.LoadWarnings[0], "agent-secrets") {
+		t.Fatalf("secrets=%v warnings=%v", c.AgentSecrets, c.LoadWarnings)
+	}
+}

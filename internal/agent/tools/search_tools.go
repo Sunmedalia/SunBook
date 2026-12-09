@@ -154,8 +154,31 @@ func (SearchFilesTool) Execute(ctx context.Context, ec *ExecContext, raw json.Ra
 	if err != nil {
 		return ToolOutput{IsError: true, Title: "Search: " + in.Query, Text: fmt.Sprintf("search_files failed: %v", err)}
 	}
+	// Never let search leak contents of files read_file would block or gate.
+	hiddenSensitive := map[string]bool{}
+	if ec.SensitiveFilePolicy != "allow" {
+		kept := hits[:0]
+		for _, h := range hits {
+			rel := relDisplay(ec.Host.WorkspaceRoot(), h.Path, ec.Host.IsRemote())
+			if acp.IsSensitiveReadPath(rel) {
+				hiddenSensitive[rel] = true
+				continue
+			}
+			kept = append(kept, h)
+		}
+		hits = kept
+	}
+	sensitiveNote := ""
+	if len(hiddenSensitive) > 0 {
+		names := make([]string, 0, len(hiddenSensitive))
+		for n := range hiddenSensitive {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		sensitiveNote = fmt.Sprintf("\n(Matches in %d sensitive file(s) were withheld by policy: %s. Use read_file to request access if truly required.)\n", len(names), strings.Join(names, ", "))
+	}
 	if len(hits) == 0 {
-		return ToolOutput{Title: "Search: " + in.Query, Text: fmt.Sprintf("No matches for %q.", in.Query)}
+		return ToolOutput{Title: "Search: " + in.Query, Text: fmt.Sprintf("No matches for %q.%s", in.Query, sensitiveNote)}
 	}
 
 	var sb strings.Builder
@@ -183,6 +206,7 @@ func (SearchFilesTool) Execute(ctx context.Context, ec *ExecContext, raw json.Ra
 			locs = append(locs, acp.ToolCallLocation{Path: h.Path, Line: &ln})
 		}
 	}
+	sb.WriteString(sensitiveNote)
 	body, spill := ShapeOutput(sb.String(), ec.ScratchDir, "search", 24*1024)
 	return ToolOutput{
 		Title:     fmt.Sprintf("Search %q (%d hits)", in.Query, len(hits)),

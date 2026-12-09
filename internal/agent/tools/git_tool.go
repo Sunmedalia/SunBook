@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"sunbook/internal/acp"
 	gitservice "sunbook/internal/git"
 )
 
@@ -103,7 +104,22 @@ func (GitInspectTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		if len(targets) == 0 {
 			return ToolOutput{Title: "Git diff (empty)", Text: "No matching diffs."}
 		}
+		var withheld []string
+		if ec.SensitiveFilePolicy != "allow" {
+			kept := targets[:0]
+			for _, f := range targets {
+				if acp.IsSensitiveReadPath(f.Path) || (f.OldPath != "" && acp.IsSensitiveReadPath(f.OldPath)) {
+					withheld = append(withheld, f.Path)
+					continue
+				}
+				kept = append(kept, f)
+			}
+			targets = kept
+		}
 		var sb strings.Builder
+		if len(withheld) > 0 {
+			fmt.Fprintf(&sb, "(Diff of %d sensitive file(s) withheld by policy: %s)\n", len(withheld), strings.Join(withheld, ", "))
+		}
 		for i, f := range targets {
 			if i >= 12 {
 				fmt.Fprintf(&sb, "\n... (%d more files omitted; pass \"path\" to inspect individually)\n", len(targets)-i)

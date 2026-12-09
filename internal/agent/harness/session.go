@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -65,22 +67,56 @@ type SessionStore struct {
 	leafID    string
 }
 
+// ErrInvalidSessionID is returned when a session ID could escape its storage
+// directory or otherwise fails the strict identifier format.
+var ErrInvalidSessionID = errors.New("invalid session id (expected 1-64 chars of [A-Za-z0-9_-])")
+
+var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// ValidSessionID reports whether id is safe to embed in file system paths.
+func ValidSessionID(id string) bool {
+	return sessionIDPattern.MatchString(id)
+}
+
+func defaultSessionBaseDir(baseDir string) string {
+	if baseDir != "" {
+		return baseDir
+	}
+	ucd, err := os.UserConfigDir()
+	if err != nil || ucd == "" {
+		ucd = os.TempDir()
+	}
+	return filepath.Join(ucd, "SunBook", "agent-sessions")
+}
+
+// SessionExists reports whether a persisted session file exists for sessionID.
+func SessionExists(baseDir, workspaceKey, sessionID string) (bool, error) {
+	if !ValidSessionID(sessionID) {
+		return false, ErrInvalidSessionID
+	}
+	p := filepath.Join(defaultSessionBaseDir(baseDir), hashShort(workspaceKey), sessionID+".jsonl")
+	st, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return st.Mode().IsRegular(), nil
+}
+
 // OpenSessionStore initializes or loads a session JSONL file under baseDir.
 func OpenSessionStore(baseDir, workspaceKey, sessionID string) (*SessionStore, error) {
-	if baseDir == "" {
-		ucd, err := os.UserConfigDir()
-		if err != nil || ucd == "" {
-			ucd = os.TempDir()
-		}
-		baseDir = filepath.Join(ucd, "SunBook", "agent-sessions")
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = newSessionID()
+	} else if !ValidSessionID(sessionID) {
+		return nil, ErrInvalidSessionID
 	}
+	baseDir = defaultSessionBaseDir(baseDir)
 	wsHash := hashShort(workspaceKey)
 	dir := filepath.Join(baseDir, wsHash)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
-	}
-	if strings.TrimSpace(sessionID) == "" {
-		sessionID = newSessionID()
 	}
 	s := &SessionStore{
 		dir:       dir,
@@ -110,6 +146,17 @@ func (s *SessionStore) LeafID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.leafID
+}
+
+// HasNode reports whether nodeID exists in the tree ("" denotes the empty root).
+func (s *SessionStore) HasNode(nodeID string) bool {
+	if nodeID == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.byID[nodeID]
+	return ok
 }
 
 func (s *SessionStore) SetLeaf(nodeID string) bool {
@@ -266,13 +313,7 @@ func (s *SessionStore) Fork(baseDir, workspaceKey, fromNodeID string) (*SessionS
 
 // ListWorkspaceSessions scans saved JSONL sessions for workspaceKey sorted newest-first.
 func ListWorkspaceSessions(baseDir, workspaceKey string, limit int) ([]SessionSummary, error) {
-	if baseDir == "" {
-		ucd, err := os.UserConfigDir()
-		if err != nil || ucd == "" {
-			ucd = os.TempDir()
-		}
-		baseDir = filepath.Join(ucd, "SunBook", "agent-sessions")
-	}
+	baseDir = defaultSessionBaseDir(baseDir)
 	dir := filepath.Join(baseDir, hashShort(workspaceKey))
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -287,6 +328,9 @@ func ListWorkspaceSessions(baseDir, workspaceKey string, limit int) ([]SessionSu
 			continue
 		}
 		sid := strings.TrimSuffix(e.Name(), ".jsonl")
+		if !ValidSessionID(sid) {
+			continue
+		}
 		st, err := OpenSessionStore(baseDir, workspaceKey, sid)
 		if err != nil {
 			continue

@@ -49,8 +49,32 @@ func buildSandboxedShellCommand(ctx context.Context, root, cwd, command string, 
   (literal "/dev/null")
   (literal "/dev/tty"))
 (deny file-write* (subpath "%s/.git"))
-`, esc(absRoot), esc(tmpDir), esc(absRoot))
+%s`, esc(absRoot), esc(tmpDir), esc(absRoot), credentialReadDenies(esc))
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", command)
 	cmd.Dir = cwd
 	return cmd
+}
+
+// credentialReadDenies blocks sandboxed commands from reading common credential
+// stores in the user's home directory (SSH keys, cloud CLIs, GPG, SunBook's own
+// agent secrets), which a prompt-injected command could otherwise exfiltrate.
+func credentialReadDenies(esc func(string) string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
+	var b strings.Builder
+	for _, rel := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gcloud", ".config/gh", ".netrc", ".npmrc", ".pypirc"} {
+		fmt.Fprintf(&b, "(deny file-read* (subpath \"%s\"))\n", esc(filepath.Join(home, rel)))
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil {
+		if real, err := filepath.EvalSymlinks(cfgDir); err == nil {
+			cfgDir = real
+		}
+		fmt.Fprintf(&b, "(deny file-read* (subpath \"%s\"))\n", esc(filepath.Join(cfgDir, "SunBook")))
+	}
+	return b.String()
 }

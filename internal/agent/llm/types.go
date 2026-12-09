@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,7 +21,16 @@ var (
 	ErrRateLimit       = errors.New("llm: rate limit exceeded")
 	ErrAuth            = errors.New("llm: authentication failed")
 	ErrEmptyResponse   = errors.New("llm: empty response stream")
+	// ErrStreamTruncated marks a response stream that ended (EOF or idle
+	// timeout) before the provider's terminal event. It is retryable: the
+	// partial assistant output must be discarded and the request re-sent.
+	ErrStreamTruncated = errors.New("llm: response stream truncated before completion")
 )
+
+// newTruncatedError builds a retryable APIError wrapping ErrStreamTruncated.
+func newTruncatedError(provider, detail string) *APIError {
+	return &APIError{Provider: provider, Message: "response stream truncated: " + detail, Kind: ErrStreamTruncated}
+}
 
 // APIError captures structured HTTP/provider failure details with secrets redacted.
 type APIError struct {
@@ -46,7 +58,7 @@ func (e *APIError) Retryable() bool {
 	if e == nil {
 		return false
 	}
-	if errors.Is(e.Kind, ErrRateLimit) {
+	if errors.Is(e.Kind, ErrRateLimit) || errors.Is(e.Kind, ErrStreamTruncated) {
 		return true
 	}
 	switch e.StatusCode {
@@ -68,9 +80,13 @@ const (
 
 // ContentPart is a provider-agnostic message block.
 type ContentPart struct {
-	Type       string          `json:"type"` // "text" | "thinking" | "tool_use" | "tool_result"
-	Text       string          `json:"text,omitempty"`
-	Signature  string          `json:"signature,omitempty"` // Anthropic thinking signature / Gemini thoughtSignature
+	Type string `json:"type"` // "text" | "thinking" | "redacted_thinking" | "tool_use" | "tool_result"
+	Text string `json:"text,omitempty"`
+	// Signature is the Anthropic per-block thinking signature, or, on a
+	// "tool_use" part, the Gemini thoughtSignature of that functionCall part.
+	Signature string `json:"signature,omitempty"`
+	// Data holds the opaque payload of an Anthropic "redacted_thinking" block.
+	Data       string          `json:"data,omitempty"`
 	ToolCallID string          `json:"toolCallId,omitempty"`
 	ToolName   string          `json:"toolName,omitempty"`
 	Input      json.RawMessage `json:"input,omitempty"`
@@ -148,6 +164,11 @@ const (
 	EventToolCallDone
 	EventUsage
 	EventDone
+	// EventThinkingBlockDone carries one complete reasoning block (Block) that
+	// must be persisted verbatim, in order, into the assistant message:
+	// Anthropic "thinking" (with its own Signature) or "redacted_thinking"
+	// (with Data). Thinking deltas are still emitted for live display.
+	EventThinkingBlockDone
 )
 
 // StreamEvent carries one streaming update emitted by a Provider.
@@ -158,9 +179,56 @@ type StreamEvent struct {
 	ToolCallID string
 	ToolName   string
 	ArgsDelta  string
-	Args       json.RawMessage
-	StopReason string // "end_turn" | "tool_use" | "max_tokens" | "cancelled"
-	Usage      *Usage
+	// Args is always a valid JSON object on EventToolCallDone. When the model
+	// produced empty args it is {}; when it produced malformed/non-object JSON,
+	// ArgsInvalid is set, ArgsError describes why, and Args is
+	// {"_invalid_json":"<raw>"} so history stays serializable. The harness
+	// should not execute such a call but return a tool error to the model.
+	Args        json.RawMessage
+	ArgsInvalid bool
+	ArgsError   string
+	StopReason  string // "end_turn" | "tool_use" | "max_tokens" | "cancelled"
+	Usage       *Usage
+	// Block is set on EventThinkingBlockDone.
+	Block *ContentPart
+}
+
+const maxInvalidArgsEcho = 16 * 1024
+
+// finalizeToolArgs validates streamed tool-call arguments. Empty input becomes
+// {}; anything that is not a JSON object is wrapped as {"_invalid_json": raw}.
+func finalizeToolArgs(raw string) (args json.RawMessage, invalid bool, reason string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return json.RawMessage(`{}`), false, ""
+	}
+	if !json.Valid([]byte(trimmed)) {
+		reason = "tool call arguments are not valid JSON"
+	} else if trimmed[0] != '{' {
+		reason = "tool call arguments must be a JSON object"
+	} else {
+		return json.RawMessage(trimmed), false, ""
+	}
+	echo := trimmed
+	if len(echo) > maxInvalidArgsEcho {
+		echo = echo[:maxInvalidArgsEcho]
+	}
+	b, _ := json.Marshal(map[string]string{"_invalid_json": echo})
+	return json.RawMessage(b), true, reason
+}
+
+// toolCallDoneEvent builds a validated EventToolCallDone.
+func toolCallDoneEvent(id, name, rawArgs, signature string) StreamEvent {
+	args, invalid, reason := finalizeToolArgs(rawArgs)
+	return StreamEvent{
+		Kind:        EventToolCallDone,
+		ToolCallID:  id,
+		ToolName:    name,
+		Args:        args,
+		ArgsInvalid: invalid,
+		ArgsError:   reason,
+		Signature:   signature,
+	}
 }
 
 // StreamRequest is the normalized input to Provider.Stream.
@@ -204,41 +272,98 @@ type ModelInfo struct {
 	SupportsTools          bool
 }
 
+// builtinModelCatalog is matched by longest ID prefix. Prices are USD per
+// million tokens and only filled in where they are known; entries with zero
+// prices (family fallbacks such as "claude-opus-4") deliberately report unknown
+// cost rather than a guess for newer, unlisted versions.
 var builtinModelCatalog = []ModelInfo{
-	{ID: "claude-opus-4", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
+	// Anthropic
+	{ID: "claude-opus-4-5", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 5.0, OutputPricePerMTok: 25.0, CacheReadPricePerMTok: 0.50, CacheWritePricePerMTok: 6.25, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-opus-4-1", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-opus-4-0", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-opus-4-2025", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-opus-4", ContextWindow: 200000, MaxOutputTokens: 32000, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-sonnet-4", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: true, SupportsTools: true},
-	{ID: "claude-haiku-4", ContextWindow: 200000, MaxOutputTokens: 8192, InputPricePerMTok: 0.80, OutputPricePerMTok: 4.0, CacheReadPricePerMTok: 0.08, CacheWritePricePerMTok: 1.0, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-haiku-4-5", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 1.0, OutputPricePerMTok: 5.0, CacheReadPricePerMTok: 0.10, CacheWritePricePerMTok: 1.25, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-haiku-4", ContextWindow: 200000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-3-7-sonnet", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-3-5-sonnet", ContextWindow: 200000, MaxOutputTokens: 8192, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: false, SupportsTools: true},
+	{ID: "claude-3-5-haiku", ContextWindow: 200000, MaxOutputTokens: 8192, InputPricePerMTok: 0.80, OutputPricePerMTok: 4.0, CacheReadPricePerMTok: 0.08, CacheWritePricePerMTok: 1.0, SupportsThinking: false, SupportsTools: true},
+	// OpenAI
+	{ID: "gpt-5-mini", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 0.25, OutputPricePerMTok: 2.0, CacheReadPricePerMTok: 0.025, SupportsThinking: true, SupportsTools: true},
+	{ID: "gpt-5-nano", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 0.05, OutputPricePerMTok: 0.40, CacheReadPricePerMTok: 0.005, SupportsThinking: true, SupportsTools: true},
 	{ID: "gpt-5", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 1.25, OutputPricePerMTok: 10.0, CacheReadPricePerMTok: 0.125, SupportsThinking: true, SupportsTools: true},
+	{ID: "gpt-4.1-nano", ContextWindow: 1000000, MaxOutputTokens: 16384, InputPricePerMTok: 0.10, OutputPricePerMTok: 0.40, CacheReadPricePerMTok: 0.025, SupportsThinking: false, SupportsTools: true},
 	{ID: "gpt-4.1-mini", ContextWindow: 1000000, MaxOutputTokens: 16384, InputPricePerMTok: 0.40, OutputPricePerMTok: 1.60, CacheReadPricePerMTok: 0.10, SupportsThinking: false, SupportsTools: true},
 	{ID: "gpt-4.1", ContextWindow: 1000000, MaxOutputTokens: 32768, InputPricePerMTok: 2.0, OutputPricePerMTok: 8.0, CacheReadPricePerMTok: 0.50, SupportsThinking: false, SupportsTools: true},
+	{ID: "gpt-4o-mini", ContextWindow: 128000, MaxOutputTokens: 16384, InputPricePerMTok: 0.15, OutputPricePerMTok: 0.60, CacheReadPricePerMTok: 0.075, SupportsThinking: false, SupportsTools: true},
 	{ID: "gpt-4o", ContextWindow: 128000, MaxOutputTokens: 16384, InputPricePerMTok: 2.5, OutputPricePerMTok: 10.0, CacheReadPricePerMTok: 1.25, SupportsThinking: false, SupportsTools: true},
+	{ID: "o3-mini", ContextWindow: 200000, MaxOutputTokens: 32768, InputPricePerMTok: 1.10, OutputPricePerMTok: 4.40, CacheReadPricePerMTok: 0.55, SupportsThinking: true, SupportsTools: true},
 	{ID: "o3", ContextWindow: 200000, MaxOutputTokens: 32768, InputPricePerMTok: 2.0, OutputPricePerMTok: 8.0, CacheReadPricePerMTok: 0.50, SupportsThinking: true, SupportsTools: true},
 	{ID: "o4-mini", ContextWindow: 200000, MaxOutputTokens: 32768, InputPricePerMTok: 1.10, OutputPricePerMTok: 4.40, CacheReadPricePerMTok: 0.275, SupportsThinking: true, SupportsTools: true},
+	// Google
 	{ID: "gemini-2.5-pro", ContextWindow: 1000000, MaxOutputTokens: 65536, InputPricePerMTok: 1.25, OutputPricePerMTok: 10.0, CacheReadPricePerMTok: 0.31, SupportsThinking: true, SupportsTools: true},
 	{ID: "gemini-2.5-flash", ContextWindow: 1000000, MaxOutputTokens: 65536, InputPricePerMTok: 0.30, OutputPricePerMTok: 2.50, CacheReadPricePerMTok: 0.075, SupportsThinking: true, SupportsTools: true},
-	{ID: "deepseek-reasoner", ContextWindow: 128000, MaxOutputTokens: 8192, InputPricePerMTok: 0.55, OutputPricePerMTok: 2.19, CacheReadPricePerMTok: 0.14, SupportsThinking: true, SupportsTools: true},
-	{ID: "deepseek-chat", ContextWindow: 128000, MaxOutputTokens: 8192, InputPricePerMTok: 0.27, OutputPricePerMTok: 1.10, CacheReadPricePerMTok: 0.07, SupportsThinking: false, SupportsTools: true},
+	// DeepSeek pricing has changed repeatedly; leave cost unknown.
+	{ID: "deepseek-reasoner", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
+	{ID: "deepseek-chat", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: false, SupportsTools: true},
 	{ID: "qwen", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
+}
+
+// catalogByPrefixLen is builtinModelCatalog ordered by descending ID length so
+// the first HasPrefix hit is the longest (most specific) match.
+var catalogByPrefixLen = func() []ModelInfo {
+	out := slices.Clone(builtinModelCatalog)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].ID) > len(out[j].ID) })
+	return out
+}()
+
+// localUnknownModelContextWindow is a conservative context window for models
+// served from a local endpoint (Ollama, llama.cpp, LM Studio) that are not in
+// the catalog: such servers often default to a small num_ctx and silently
+// truncate prompts, so budgeting against 128k would never trigger compaction.
+const localUnknownModelContextWindow = 32768
+
+func lookupBuiltinModel(modelID string) (ModelInfo, bool) {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	// Strip routing prefixes such as "models/" or "openrouter-vendor/".
+	if i := strings.LastIndex(lower, "/"); i >= 0 {
+		lower = lower[i+1:]
+	}
+	for _, m := range catalogByPrefixLen {
+		if strings.HasPrefix(lower, m.ID) {
+			return m, true
+		}
+	}
+	return ModelInfo{}, false
+}
+
+func isLocalEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // ResolveModelInfo resolves context window and pricing metadata for modelID,
 // giving precedence to explicit overrides in providerCfg.Models.
 func ResolveModelInfo(modelID string, providerCfg config.LLMProviderConfig) ModelInfo {
-	lower := strings.ToLower(strings.TrimSpace(modelID))
 	info := ModelInfo{
 		ID:              modelID,
 		ContextWindow:   128000,
 		MaxOutputTokens: 8192,
 		SupportsTools:   true,
 	}
-	for _, m := range builtinModelCatalog {
-		if strings.HasPrefix(lower, m.ID) || strings.Contains(lower, m.ID) {
-			info = m
-			info.ID = modelID
-			break
-		}
+	if m, ok := lookupBuiltinModel(modelID); ok {
+		info = m
+		info.ID = modelID
+	} else if isLocalEndpoint(providerCfg.BaseURL) {
+		info.ContextWindow = localUnknownModelContextWindow
 	}
 	for _, custom := range providerCfg.Models {
 		if strings.EqualFold(strings.TrimSpace(custom.ID), strings.TrimSpace(modelID)) {
@@ -352,6 +477,13 @@ func redactSecrets(s string, secrets ...string) string {
 		sec = strings.TrimSpace(sec)
 		if len(sec) >= 6 {
 			out = strings.ReplaceAll(out, sec, "[REDACTED]")
+		}
+		// "Bearer <token>" / "Basic <cred>" style header values: also redact the
+		// credential on its own, since providers often echo just the token.
+		if _, tok, ok := strings.Cut(sec, " "); ok {
+			if tok = strings.TrimSpace(tok); len(tok) >= 6 {
+				out = strings.ReplaceAll(out, tok, "[REDACTED]")
+			}
 		}
 	}
 	return out

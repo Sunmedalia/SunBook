@@ -54,16 +54,26 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 		"messages":       encodeOpenAIChatMessages(req.SystemSections, req.Messages),
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
-		"max_tokens":     maxOut,
+	}
+	reasoningModel := isOpenAIReasoningModel(req.Model)
+	if reasoningModel {
+		// o-series / gpt-5 reject max_tokens and non-default temperature.
+		payload["max_completion_tokens"] = maxOut
+	} else {
+		payload["max_tokens"] = maxOut
+		if req.Temperature != nil {
+			payload["temperature"] = *req.Temperature
+		}
 	}
 	if len(req.Tools) > 0 {
 		payload["tools"] = encodeOpenAIChatTools(req.Tools)
 	}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
 	if req.ReasoningEffort != "" && modelInfo.SupportsThinking {
-		payload["reasoning_effort"] = req.ReasoningEffort
+		effort := strings.ToLower(req.ReasoningEffort)
+		if effort == "max" {
+			effort = "high"
+		}
+		payload["reasoning_effort"] = effort
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -88,7 +98,7 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 		}
 		return httpReq, nil
 	}, func(status int, raw []byte, hdr http.Header) *APIError {
-		return parseOpenAIError(p.id, status, raw, hdr, p.apiKey)
+		return parseOpenAIError(p.id, status, raw, hdr, p.secrets()...)
 	})
 	if err != nil {
 		return Usage{}, "", err
@@ -105,6 +115,7 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 	toolMap := map[int]*pendingTool{}
 	var usage Usage
 	stopReason := "end_turn"
+	sawTerminal := false // [DONE] or a finish_reason
 	var thinkSplit thinkTagSplitter
 
 	emitText := func(delta string) {
@@ -122,7 +133,11 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 
 	err = scanSSE(ctx, resp.Body, func(ev sseEvent) error {
 		data := strings.TrimSpace(ev.Data)
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			sawTerminal = true
+			return nil
+		}
+		if data == "" {
 			return nil
 		}
 		var chunk struct {
@@ -161,7 +176,7 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 			return nil
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return classifyProviderError(p.id, 0, chunk.Error.Code, chunk.Error.Message, 0, p.apiKey)
+			return classifyProviderError(p.id, 0, chunk.Error.Code, chunk.Error.Message, 0, p.secrets()...)
 		}
 		if chunk.Usage != nil {
 			cached := 0
@@ -222,6 +237,7 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 				}
 			}
 			if ch.FinishReason != "" {
+				sawTerminal = true
 				stopReason = normalizeOpenAIStopReason(ch.FinishReason)
 			}
 		}
@@ -229,6 +245,9 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 	})
 	if err != nil {
 		return usage, stopReason, err
+	}
+	if !sawTerminal {
+		return usage, stopReason, newTruncatedError(p.id, "missing finish_reason / [DONE]")
 	}
 
 	if think, text := thinkSplit.Flush(); onEvent != nil {
@@ -257,16 +276,7 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 				}
 				onEvent(StreamEvent{Kind: EventToolCallStart, ToolCallID: pt.id, ToolName: pt.name})
 			}
-			rawArgs := strings.TrimSpace(pt.args.String())
-			if rawArgs == "" {
-				rawArgs = "{}"
-			}
-			onEvent(StreamEvent{
-				Kind:       EventToolCallDone,
-				ToolCallID: pt.id,
-				ToolName:   pt.name,
-				Args:       json.RawMessage(rawArgs),
-			})
+			onEvent(toolCallDoneEvent(pt.id, pt.name, pt.args.String(), ""))
 		}
 		if stopReason == "end_turn" {
 			stopReason = "tool_use"
@@ -381,7 +391,7 @@ func encodeOpenAIChatTools(tools []ToolSpec) []map[string]any {
 	return out
 }
 
-func parseOpenAIError(provider string, status int, raw []byte, hdr http.Header, secret string) *APIError {
+func parseOpenAIError(provider string, status int, raw []byte, hdr http.Header, secrets ...string) *APIError {
 	var env struct {
 		Error struct {
 			Message string `json:"message"`
@@ -399,7 +409,23 @@ func parseOpenAIError(provider string, status int, raw []byte, hdr http.Header, 
 			code = env.Error.Type
 		}
 	}
-	return classifyProviderError(provider, status, code, msg, parseRetryAfter(hdr), secret)
+	return classifyProviderError(provider, status, code, msg, parseRetryAfter(hdr), secrets...)
+}
+
+// isOpenAIReasoningModel reports o-series and gpt-5 family models, which take
+// max_completion_tokens instead of max_tokens.
+func isOpenAIReasoningModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	if strings.HasPrefix(m, "gpt-5") {
+		return true
+	}
+	if len(m) >= 2 && m[0] == 'o' && m[1] >= '1' && m[1] <= '9' {
+		return true
+	}
+	return false
 }
 
 func normalizeOpenAIStopReason(r string) string {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +46,9 @@ func (ReadFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawMe
 	}
 	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.Path) == "" {
 		return ToolOutput{IsError: true, Text: "read_file requires a valid JSON object with non-empty \"path\"."}
+	}
+	if spill, ok := scratchSpillPath(ec.ScratchDir, in.Path); ok {
+		return readScratchSpill(ec, spill, in.StartLine, in.Limit)
 	}
 	resolved, err := ec.Host.PathGuard().ResolveRead(ctx, ec.Host.WorkspaceRoot(), in.Path)
 	if err != nil {
@@ -199,9 +204,7 @@ func (EditFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawMe
 		return ToolOutput{Title: "Edit " + rel + " (no change)", Text: fmt.Sprintf("No changes made to %s (content unchanged).", rel)}
 	}
 
-	if ec.RecordBeforeWrite != nil {
-		_ = ec.RecordBeforeWrite(ctx, resolved)
-	}
+	checkpointWarn := recordCheckpoint(ctx, ec, resolved, rel)
 	outcome, err := ec.Host.WriteWorkspaceText(ctx, resolved, updated, ec.AgentName)
 	if err != nil {
 		return ToolOutput{IsError: true, Title: "Edit " + rel, Text: fmt.Sprintf("failed writing %s: %v", rel, err)}
@@ -209,6 +212,7 @@ func (EditFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawMe
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Applied %d edit(s) to %s (+%d -%d lines).", applied, rel, outcome.Added, outcome.Removed)
+	sb.WriteString(checkpointWarn)
 	if ec.AutoLSPVerify {
 		if diagNote := collectNewDiagnosticsNote(ctx, ec.Host, resolved, rel, preDiags); diagNote != "" {
 			sb.WriteString("\n\n")
@@ -304,9 +308,7 @@ func (WriteFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawM
 	if ec.AutoLSPVerify {
 		preDiags, _ = ec.Host.ActiveDiagnostics(ctx, resolved)
 	}
-	if ec.RecordBeforeWrite != nil {
-		_ = ec.RecordBeforeWrite(ctx, resolved)
-	}
+	checkpointWarn := recordCheckpoint(ctx, ec, resolved, rel)
 	outcome, err := ec.Host.WriteWorkspaceText(ctx, resolved, in.Content, ec.AgentName)
 	if err != nil {
 		return ToolOutput{IsError: true, Title: "Write " + rel, Text: fmt.Sprintf("write_file %s failed: %v", rel, err)}
@@ -317,6 +319,7 @@ func (WriteFileTool) Execute(ctx context.Context, ec *ExecContext, raw json.RawM
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s %s (+%d -%d lines).", action, rel, outcome.Added, outcome.Removed)
+	sb.WriteString(checkpointWarn)
 	if ec.AutoLSPVerify {
 		if diagNote := collectNewDiagnosticsNote(ctx, ec.Host, resolved, rel, preDiags); diagNote != "" {
 			sb.WriteString("\n\n")
@@ -377,4 +380,67 @@ func collectNewDiagnosticsNote(ctx context.Context, host agent.HostEnv, absPath,
 		fmt.Fprintf(&sb, "\n  ... and %d more", len(added)-limit)
 	}
 	return sb.String()
+}
+
+// recordCheckpoint snapshots a file before an agent write. A failure does not
+// block the edit, but the model (and user transcript) are told rewind can't
+// restore this file instead of the error being silently dropped.
+func recordCheckpoint(ctx context.Context, ec *ExecContext, resolved, rel string) string {
+	if ec.RecordBeforeWrite == nil {
+		return ""
+	}
+	if err := ec.RecordBeforeWrite(ctx, resolved); err != nil {
+		return fmt.Sprintf("\nWarning: checkpoint for %s failed (%v); /rewind will not be able to restore this file.", rel, err)
+	}
+	return ""
+}
+
+// scratchSpillPath reports whether requested names a file inside the local
+// scratch directory where truncated tool output is spilled, so the model can
+// page through "full output saved to ..." files that live outside the workspace.
+func scratchSpillPath(scratchDir, requested string) (string, bool) {
+	if strings.TrimSpace(scratchDir) == "" || !filepath.IsAbs(requested) {
+		return "", false
+	}
+	base, err := filepath.EvalSymlinks(scratchDir)
+	if err != nil {
+		return "", false
+	}
+	target, err := filepath.EvalSymlinks(filepath.Clean(requested))
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return target, true
+}
+
+func readScratchSpill(ec *ExecContext, path string, startLine, limit int) ToolOutput {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ToolOutput{IsError: true, Text: fmt.Sprintf("read_file %s failed: %v", path, err)}
+	}
+	if startLine <= 0 {
+		startLine = 1
+	}
+	if limit <= 0 {
+		limit = 300
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	formatted, total, truncated := FormatHashlines(strings.ToValidUTF8(string(data), "\uFFFD"), startLine, limit, false)
+	var header strings.Builder
+	fmt.Fprintf(&header, "Spilled output: %s (%d lines", filepath.Base(path), total)
+	if truncated {
+		fmt.Fprintf(&header, ", showing L%d-%d; call read_file with start_line=%d for more", startLine, startLine+limit-1, startLine+limit)
+	}
+	header.WriteString(")\n")
+	body, _ := ShapeOutput(header.String()+formatted, "", "", 48*1024)
+	return ToolOutput{Title: fmt.Sprintf("Read spilled output (L%d)", startLine), Text: body}
 }

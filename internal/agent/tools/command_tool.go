@@ -12,101 +12,18 @@ import (
 )
 
 // CommandRisk classifies shell command blast radius for deterministic approval policy.
-type CommandRisk uint8
+// The classifier lives in internal/acp so approval memory can enforce the same rules.
+type CommandRisk = acp.CommandRisk
 
 const (
-	RiskLow    CommandRisk = iota // clearly read-only inspection commands
-	RiskMedium                    // workspace builds, tests, formatters, normal dev commands
-	RiskHigh                      // destructive, privilege-escalating, piped network exec, or git history rewrite
+	RiskLow    = acp.RiskLow
+	RiskMedium = acp.RiskMedium
+	RiskHigh   = acp.RiskHigh
 )
 
-func (r CommandRisk) String() string {
-	switch r {
-	case RiskLow:
-		return "low"
-	case RiskHigh:
-		return "high"
-	default:
-		return "medium"
-	}
-}
-
 // ClassifyCommandRisk inspects a shell command string conservatively.
-// Any shell chaining, redirection, or subshell defaults to at least Medium;
-// destructive/network-pipe/privilege patterns always escalate to High.
 func ClassifyCommandRisk(command string) (CommandRisk, string) {
-	trimmed := strings.TrimSpace(command)
-	lower := strings.ToLower(trimmed)
-	if trimmed == "" {
-		return RiskHigh, "empty command"
-	}
-
-	highPatterns := []struct {
-		needle string
-		reason string
-	}{
-		{"rm -rf", "recursive force delete"},
-		{"rm -fr", "recursive force delete"},
-		{"sudo ", "privilege escalation"},
-		{"su ", "privilege escalation"},
-		{"mkfs", "filesystem format"},
-		{"dd if=", "raw disk write"},
-		{"git push --force", "force push"},
-		{"git push -f", "force push"},
-		{"git reset --hard", "hard git reset"},
-		{"git clean -f", "force clean untracked files"},
-		{"chmod -r 777", "broad permission change"},
-		{":(){ :|:& };:", "fork bomb"},
-	}
-	for _, hp := range highPatterns {
-		if strings.Contains(lower, hp.needle) {
-			return RiskHigh, hp.reason
-		}
-	}
-	if (strings.Contains(lower, "curl ") || strings.Contains(lower, "wget ")) &&
-		(strings.Contains(lower, "| sh") || strings.Contains(lower, "| bash") || strings.Contains(lower, "| zsh") || strings.Contains(lower, "|sh") || strings.Contains(lower, "|bash")) {
-		return RiskHigh, "piped remote script execution"
-	}
-	if strings.Contains(lower, " > /") || strings.Contains(lower, " >> /") {
-		return RiskHigh, "absolute path redirection"
-	}
-
-	// Shell metacharacters prevent guaranteeing pure read-only execution.
-	if strings.ContainsAny(trimmed, ";|&><`$") || strings.Contains(trimmed, "\n") {
-		return RiskMedium, "compound shell expression"
-	}
-
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return RiskMedium, ""
-	}
-	bin := strings.ToLower(fields[0])
-	switch bin {
-	case "ls", "pwd", "cat", "head", "tail", "wc", "stat", "which", "where", "file", "echo", "printf", "uname", "env":
-		return RiskLow, "read-only command"
-	case "rg", "grep", "find", "tree":
-		if bin == "find" && (strings.Contains(lower, "-exec") || strings.Contains(lower, "-delete")) {
-			return RiskHigh, "find with exec/delete"
-		}
-		return RiskLow, "read-only search"
-	case "git":
-		if len(fields) >= 2 {
-			switch strings.ToLower(fields[1]) {
-			case "status", "diff", "log", "show", "branch", "rev-parse", "blame", "ls-files":
-				if strings.Contains(lower, " -d ") || strings.Contains(lower, " -D ") {
-					return RiskHigh, "branch deletion"
-				}
-				return RiskLow, "read-only git query"
-			}
-		}
-		return RiskMedium, "git mutation"
-	case "go":
-		if len(fields) >= 2 && (fields[1] == "version" || fields[1] == "env" || fields[1] == "list") {
-			return RiskLow, "read-only go inspection"
-		}
-		return RiskMedium, "go toolchain command"
-	}
-	return RiskMedium, "workspace command"
+	return acp.ClassifyCommandRisk(command)
 }
 
 // RunCommandTool executes workspace commands via HostEnv (works on local & Remote-SSH).
@@ -139,13 +56,15 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.Command) == "" {
 		return ToolOutput{IsError: true, Text: "run_command requires non-empty \"command\"."}
 	}
+	if ec.Host.ReadOnly() {
+		return ToolOutput{IsError: true, Title: "Run: " + in.Command, Text: "run_command is unavailable: the workspace is read-only (untrusted). Ask the user to trust the folder first."}
+	}
 	cwd, err := ec.Host.PathGuard().ResolveDir(ctx, in.CWD)
 	if err != nil {
 		return ToolOutput{IsError: true, Text: fmt.Sprintf("run_command cwd denied: %v", err)}
 	}
 	risk, reason := ClassifyCommandRisk(in.Command)
-	needApproval := ec.RequireCommandPermission || risk == RiskHigh
-	if needApproval && !(risk == RiskLow && !ec.RequireCommandPermission) {
+	if ec.RequireCommandPermission || risk == RiskHigh {
 		rawIn, _ := json.Marshal(map[string]any{
 			"command": in.Command,
 			"cwd":     cwd,
@@ -159,7 +78,7 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		if risk != RiskHigh {
 			opts = append(opts, acp.PermissionOption{
 				OptionID: "allow_always",
-				Name:     "Allow always (this command prefix)",
+				Name:     "Allow always (this exact command)",
 				Kind:     acp.PermissionAllowAlways,
 			})
 		}

@@ -265,9 +265,12 @@ type Config struct {
 	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
 	AgentSecrets               map[string]string                    `json:"-"`
-	Formatters                 map[string]FormatterConfig           `json:"formatters,omitempty"`
-	FormatByLang               map[string]FormatRule                `json:"formatByLanguage,omitempty"`
-	SSH                        SSHConfig                            `json:"ssh,omitempty"`
+	// LoadWarnings collects non-fatal problems found while loading (for example a
+	// corrupt .agent-secrets.json sidecar) so callers can surface them.
+	LoadWarnings []string                   `json:"-"`
+	Formatters   map[string]FormatterConfig `json:"formatters,omitempty"`
+	FormatByLang map[string]FormatRule      `json:"formatByLanguage,omitempty"`
+	SSH          SSHConfig                  `json:"ssh,omitempty"`
 }
 
 func Default() Config {
@@ -301,9 +304,12 @@ func Load(path string) (Config, error) {
 	}
 	c.PluginSettings = values
 	c.HostPluginSettings = hostValues
-	agentSecrets, err := LoadAgentSecrets(c.FilePath)
-	if err != nil {
-		return c, err
+	// A corrupt or unreadable secrets sidecar must never prevent config.json
+	// from loading; continue with empty secrets and surface a warning.
+	agentSecrets, serr := LoadAgentSecrets(c.FilePath)
+	if serr != nil {
+		c.LoadWarnings = append(c.LoadWarnings, fmt.Sprintf("ignoring %s: %v (API keys from it are unavailable)", filepath.Base(AgentSecretsPath(c.FilePath)), serr))
+		agentSecrets = nil
 	}
 	c.AgentSecrets = agentSecrets
 	data, err := os.ReadFile(path)

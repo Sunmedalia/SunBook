@@ -189,16 +189,23 @@ type acpState struct {
 	inputRect    rect
 
 	// Connection & ACP / Native Agent session state.
-	agentID           string
-	agentName         string
-	agentCfg          config.AgentConfig
-	client            *acp.Client
-	nativeSession     *harness.Session
-	nativeProviderID  string
-	nativeModel       string
-	nativeUsage       llm.Usage
-	nativeLastPrompt  int
-	nativeCtxWindow   int
+	agentID          string
+	agentName        string
+	agentCfg         config.AgentConfig
+	client           *acp.Client
+	nativeSession    *harness.Session
+	nativeProviderID string
+	nativeModel      string
+	nativeUsage      llm.Usage
+	nativeLastPrompt int
+	nativeCtxWindow  int
+	// nativeHost is the host bridge snapshot (root/backend/read-only) bound to
+	// nativeSession; nativeConfigStale is non-empty when a config hot reload
+	// changed the active provider/model/endpoint/key and the session must be
+	// rebuilt before the next prompt.
+	nativeHost        *uiAgentHost
+	nativeConfigStale string
+	nativeFingerprint string
 	state             acp.SessionState
 	sessionID         string
 	lastSessionID     string
@@ -669,14 +676,13 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 		st.permQueue.CancelAll()
 	}
 	if st.nativeSession != nil {
+		// Cancel the in-flight native turn first; the session is then closed and
+		// released below together with approvals, exec grants, terminals, and
+		// state so a native stop tears down exactly like an ACP stop.
 		st.nativeSession.Cancel()
-		if st.turnCancel != nil {
-			st.turnCancel()
-		}
-		a.invalidate()
-		a.syncDaemonState(false)
-		return
 	}
+	st.nativeHost = nil
+	st.nativeConfigStale = ""
 	if st.approvals != nil {
 		st.approvals.Reset()
 	}
@@ -985,6 +991,10 @@ func (a *App) chooseACPMode() {
 			Label:  lbl,
 			Detail: m.Description,
 			Action: func() {
+				if st.nativeSession == nil && st.client == nil {
+					a.notify("Agent session is no longer active")
+					return
+				}
 				if st.nativeSession != nil {
 					if err := st.nativeSession.SetMode(m.ID); err != nil {
 						a.notify("Switch mode failed: " + err.Error())

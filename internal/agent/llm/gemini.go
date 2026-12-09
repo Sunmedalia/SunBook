@@ -3,11 +3,14 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"sunbook/internal/config"
 )
@@ -117,7 +120,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest, onEvent 
 			msg = env.Error.Message
 			code = env.Error.Status
 		}
-		return classifyProviderError(p.id, status, code, msg, parseRetryAfter(hdr), p.apiKey)
+		return classifyProviderError(p.id, status, code, msg, parseRetryAfter(hdr), p.secrets()...)
 	})
 	if err != nil {
 		return Usage{}, "", err
@@ -127,7 +130,9 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest, onEvent 
 	var usage Usage
 	stopReason := "end_turn"
 	callSeq := 0
+	callPrefix := newGeminiCallPrefix()
 	hasToolCalls := false
+	sawFinish := false
 
 	err = scanSSE(ctx, resp.Body, func(ev sseEvent) error {
 		data := strings.TrimSpace(ev.Data)
@@ -165,13 +170,14 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest, onEvent 
 			return nil
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return classifyProviderError(p.id, 0, chunk.Error.Status, chunk.Error.Message, 0, p.apiKey)
+			return classifyProviderError(p.id, 0, chunk.Error.Status, chunk.Error.Message, 0, p.secrets()...)
 		}
 		if chunk.UsageMetadata != nil {
 			cached := chunk.UsageMetadata.CachedContentTokenCount
 			usage.CacheReadTokens = cached
 			usage.InputTokens = max(0, chunk.UsageMetadata.PromptTokenCount-cached)
-			usage.OutputTokens = chunk.UsageMetadata.CandidatesTokenCount
+			// Thinking tokens are billed as output but reported separately.
+			usage.OutputTokens = chunk.UsageMetadata.CandidatesTokenCount + chunk.UsageMetadata.ThoughtsTokenCount
 			usage.ReasoningTokens = chunk.UsageMetadata.ThoughtsTokenCount
 		}
 		for _, cand := range chunk.Candidates {
@@ -181,30 +187,31 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest, onEvent 
 					callSeq++
 					callID := part.FunctionCall.ID
 					if callID == "" {
-						callID = fmt.Sprintf("gemini_call_%d", callSeq)
-					}
-					args := part.FunctionCall.Args
-					if len(bytes.TrimSpace(args)) == 0 {
-						args = json.RawMessage(`{}`)
+						// Unique across Stream calls so history never holds duplicate IDs.
+						callID = fmt.Sprintf("%s_%d", callPrefix, callSeq)
 					}
 					if onEvent != nil {
-						if part.ThoughtSignature != "" {
-							onEvent(StreamEvent{Kind: EventThinkingDelta, Signature: part.ThoughtSignature})
-						}
-						onEvent(StreamEvent{Kind: EventToolCallStart, ToolCallID: callID, ToolName: part.FunctionCall.Name})
-						onEvent(StreamEvent{Kind: EventToolCallDone, ToolCallID: callID, ToolName: part.FunctionCall.Name, Args: args})
+						// The thoughtSignature belongs to this functionCall part and
+						// must be replayed on it (see encodeGeminiContents).
+						onEvent(StreamEvent{Kind: EventToolCallStart, ToolCallID: callID, ToolName: part.FunctionCall.Name, Signature: part.ThoughtSignature})
+						onEvent(toolCallDoneEvent(callID, part.FunctionCall.Name, string(part.FunctionCall.Args), part.ThoughtSignature))
 					}
 					continue
 				}
 				if part.Thought {
-					if onEvent != nil && (part.Text != "" || part.ThoughtSignature != "") {
-						onEvent(StreamEvent{Kind: EventThinkingDelta, Text: part.Text, Signature: part.ThoughtSignature})
+					// Thought summaries are display-only; their signatures are not
+					// replayed (never merged into a combined thinking signature).
+					if onEvent != nil && part.Text != "" {
+						onEvent(StreamEvent{Kind: EventThinkingDelta, Text: part.Text})
 					}
 					continue
 				}
 				if part.Text != "" && onEvent != nil {
 					onEvent(StreamEvent{Kind: EventTextDelta, Text: part.Text})
 				}
+			}
+			if cand.FinishReason != "" {
+				sawFinish = true
 			}
 			switch cand.FinishReason {
 			case "MAX_TOKENS":
@@ -217,6 +224,9 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest, onEvent 
 	})
 	if err != nil {
 		return usage, stopReason, err
+	}
+	if !sawFinish {
+		return usage, stopReason, newTruncatedError(p.id, "missing finishReason")
 	}
 	if hasToolCalls && stopReason == "end_turn" {
 		stopReason = "tool_use"
@@ -263,14 +273,10 @@ func encodeGeminiContents(msgs []Message) []map[string]any {
 				if p.Text != "" {
 					parts = append(parts, map[string]any{"text": p.Text})
 				}
-			case "thinking":
-				if p.Text != "" || p.Signature != "" {
-					blk := map[string]any{"thought": true, "text": p.Text}
-					if p.Signature != "" {
-						blk["thoughtSignature"] = p.Signature
-					}
-					parts = append(parts, blk)
-				}
+			case "thinking", "redacted_thinking":
+				// Thought summaries are not replayed: Gemini validates only the
+				// thoughtSignature attached to the original functionCall part.
+				continue
 			case "tool_use":
 				var args any
 				if len(bytes.TrimSpace(p.Input)) > 0 {
@@ -286,7 +292,11 @@ func encodeGeminiContents(msgs []Message) []map[string]any {
 				if p.ToolCallID != "" {
 					fc["id"] = p.ToolCallID
 				}
-				parts = append(parts, map[string]any{"functionCall": fc})
+				part := map[string]any{"functionCall": fc}
+				if p.Signature != "" {
+					part["thoughtSignature"] = p.Signature
+				}
+				parts = append(parts, part)
 			case "tool_result":
 				respObj := map[string]any{"result": p.Text}
 				if p.IsError {
@@ -310,20 +320,34 @@ func encodeGeminiContents(msgs []Message) []map[string]any {
 func encodeGeminiTools(tools []ToolSpec) []map[string]any {
 	out := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		var schema any
+		var schema map[string]any
 		if len(bytes.TrimSpace(t.InputSchema)) > 0 {
 			_ = json.Unmarshal(t.InputSchema, &schema)
 		}
 		if schema == nil {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
+		// parametersJsonSchema accepts standard JSON Schema (additionalProperties,
+		// $ref/$defs, anyOf, ...) unlike the OpenAPI-subset "parameters" field,
+		// which rejects such keys. Only the meta-schema marker is dropped.
+		delete(schema, "$schema")
 		out = append(out, map[string]any{
-			"name":        t.Name,
-			"description": t.Description,
-			"parameters":  schema,
+			"name":                 t.Name,
+			"description":          t.Description,
+			"parametersJsonSchema": schema,
 		})
 	}
 	return out
+}
+
+// newGeminiCallPrefix returns a random per-response prefix for synthesized
+// function call IDs.
+func newGeminiCallPrefix() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("gemini_call_%x", time.Now().UnixNano())
+	}
+	return "gemini_call_" + hex.EncodeToString(b[:])
 }
 
 func geminiThinkingBudget(effort string, supported bool) int {

@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,8 +11,10 @@ import (
 	stdpath "path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,28 +37,106 @@ func isNativeAgentID(id string) bool {
 // uiAgentHost bridges internal/agent.HostEnv to SunBook's live App event loop,
 // open Piece-Tree buffers, Multi-LSP clients, Permission overlay, Review engine,
 // and Local/Remote-SSH workspace.Backend.
+//
+// Harness tools call these methods from worker goroutines, so everything that
+// would otherwise read App UI-goroutine state (a.root, a.ws, a.readOnly) is
+// snapshotted at session creation. readOnly is kept current by setReadOnly via
+// an atomic so a trust toggle takes effect immediately for an in-flight turn.
 type uiAgentHost struct {
 	app       *App
 	seq       uint64
 	root      string
 	agentName string
 	bridge    *acpHostBridge
+	ws        workspace.Backend
+	isRemote  bool
+	targetOS  string
+	readOnly  atomic.Bool
+	// secretEnv lists configured provider apiKeyEnv names that agent-run
+	// commands must not inherit.
+	secretEnv []string
+}
+
+// newUIAgentHost snapshots workspace state; it must run on the UI goroutine.
+func newUIAgentHost(a *App, seq uint64, agentName string, bridge *acpHostBridge) *uiAgentHost {
+	ws := a.workspace()
+	target := ws.Target()
+	h := &uiAgentHost{
+		app:       a,
+		seq:       seq,
+		root:      a.root,
+		agentName: agentName,
+		bridge:    bridge,
+		ws:        ws,
+		isRemote:  target.IsRemote,
+		targetOS:  runtime.GOOS,
+	}
+	if target.IsRemote && target.OS != "" {
+		h.targetOS = target.OS
+	}
+	h.readOnly.Store(a.readOnly)
+	return h
 }
 
 func (h *uiAgentHost) WorkspaceRoot() string      { return h.root }
-func (h *uiAgentHost) IsRemote() bool             { return h.app.workspace().Target().IsRemote }
-func (h *uiAgentHost) ReadOnly() bool             { return h.app.readOnly }
-func (h *uiAgentHost) Backend() workspace.Backend { return h.app.workspace() }
-
-func (h *uiAgentHost) TargetOS() string {
-	if t := h.app.workspace().Target(); t.IsRemote && t.OS != "" {
-		return t.OS
-	}
-	return runtime.GOOS
-}
+func (h *uiAgentHost) IsRemote() bool             { return h.isRemote }
+func (h *uiAgentHost) ReadOnly() bool             { return h.readOnly.Load() }
+func (h *uiAgentHost) Backend() workspace.Backend { return h.ws }
+func (h *uiAgentHost) TargetOS() string           { return h.targetOS }
 
 func (h *uiAgentHost) PathGuard() acp.PathGuard {
-	return h.bridge.pathGuard()
+	ws := h.ws
+	return acp.PathGuard{
+		Root:     h.root,
+		IsRemote: h.isRemote,
+		EvalSymlinks: func(ctx context.Context, p string) (string, error) {
+			return ws.EvalSymlinks(ctx, p)
+		},
+	}
+}
+
+// relPath renders absPath relative to the snapshotted workspace root without
+// touching App state from a worker goroutine.
+func (h *uiAgentHost) relPath(absPath string) string {
+	if absPath == "" {
+		return ""
+	}
+	if h.root != "" {
+		if rel, err := filepath.Rel(h.root, absPath); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return absPath
+}
+
+// encodeAgentWriteBytes re-applies the on-disk file's CRLF line endings and
+// UTF-8 BOM to agent-produced LF text so agent edits do not silently convert
+// Windows-style files. A BOM supplied by the agent itself is honored too.
+func encodeAgentWriteBytes(normalized string, bom, crlf bool) (text string, out []byte, outBOM bool) {
+	if strings.HasPrefix(normalized, "\ufeff") {
+		normalized = strings.TrimPrefix(normalized, "\ufeff")
+		bom = true
+	}
+	return normalized, agent.EncodeTextLike(normalized, bom, crlf), bom
+}
+
+// scrubbedSecretEnv returns NAME= overrides that blank every LLM credential
+// variable in this process environment. terminal.StartOptions.Env is appended
+// to the inherited environment, so blanking (rather than passing a filtered
+// copy) is what actually hides the values from local agent commands.
+func scrubbedSecretEnv(extra []string) []string {
+	keep := map[string]bool{}
+	for _, kv := range agent.SanitizedCommandEnv(extra...) {
+		k, _, _ := strings.Cut(kv, "=")
+		keep[k] = true
+	}
+	var out []string
+	for _, kv := range os.Environ() {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" && !keep[k] {
+			out = append(out, k+"=")
+		}
+	}
+	return out
 }
 
 func (h *uiAgentHost) ReadWorkspaceText(ctx context.Context, absPath string) (string, bool, error) {
@@ -91,7 +172,7 @@ func (h *uiAgentHost) ReadWorkspaceText(ctx context.Context, absPath string) (st
 	case <-time.After(2 * time.Second):
 	}
 
-	ws := h.app.workspace()
+	ws := h.ws
 	if info, serr := ws.Stat(ctx, resolved); serr == nil && info.Size > acp.MaxReadFileBytes {
 		return "", false, acp.ErrFileTooLarge
 	}
@@ -113,7 +194,7 @@ func (h *uiAgentHost) ReadWorkspaceText(ctx context.Context, absPath string) (st
 }
 
 func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, agentName string) (agent.WriteOutcome, error) {
-	if h.app.readOnly {
+	if h.ReadOnly() {
 		return agent.WriteOutcome{}, errors.New("workspace is read-only")
 	}
 	if err := acp.ValidateTextPayload(content, acp.MaxWriteFileBytes); err != nil {
@@ -123,9 +204,9 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 	if err != nil {
 		return agent.WriteOutcome{}, err
 	}
-	ws := h.app.workspace()
+	ws := h.ws
 	parentDir := filepath.Dir(resolved)
-	if ws.Target().IsRemote {
+	if h.isRemote {
 		parentDir = stdpath.Dir(resolved)
 	}
 	if parentDir != "" && parentDir != "." && parentDir != "/" {
@@ -139,6 +220,8 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 		diskExists    bool
 		diskBaseValid = true
 		diskState     editor.DiskState
+		diskBOM       bool
+		diskCRLF      bool
 	)
 	_, data, exists, st, err := ws.FileStore().OpenData(resolved)
 	if err != nil {
@@ -148,21 +231,22 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 		diskExists = true
 		diskState = st
 		if bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
-			diskBase, _, _ = editor.DecodeText(data)
+			diskBase, diskBOM, diskCRLF = editor.DecodeText(data)
 		} else {
 			diskBaseValid = false
 		}
 	}
 
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	writtenBytes := []byte(normalized)
+	// Keep OldText/NewText LF-normalized for diffs/review, but write bytes back
+	// with the existing file's CRLF/BOM conventions.
+	decodedText, writtenBytes, savedBOM := encodeAgentWriteBytes(strings.ReplaceAll(content, "\r\n", "\n"), diskBOM, diskCRLF)
+	savedCRLF := diskCRLF
 	h.app.recordSelfWriteFingerprint(resolved, writtenBytes)
 
 	savedState, err := ws.FileStore().SaveData(resolved, writtenBytes, diskState.Hash, diskExists, false)
 	if err != nil {
 		return agent.WriteOutcome{}, err
 	}
-	decodedText, savedBOM, savedCRLF := editor.DecodeText(writtenBytes)
 	diffRes := review.ComputeDiff(diskBase, decodedText, 1)
 
 	doneCh := make(chan struct{}, 1)
@@ -374,7 +458,7 @@ func (h *uiAgentHost) QueryLSP(ctx context.Context, req agent.LSPQuery) (agent.L
 				p = uri
 			}
 			ln := r.Start.Line + 1
-			fmt.Fprintf(&sb, "  - %s:%d:%d\n", h.app.workspaceRelPath(p), ln, r.Start.Character+1)
+			fmt.Fprintf(&sb, "  - %s:%d:%d\n", h.relPath(p), ln, r.Start.Character+1)
 			if len(acpLocs) < 12 {
 				lnCopy := ln
 				acpLocs = append(acpLocs, acp.ToolCallLocation{Path: p, Line: &lnCopy})
@@ -411,7 +495,7 @@ func (h *uiAgentHost) QueryLSP(ctx context.Context, req agent.LSPQuery) (agent.L
 				p = s.URI
 			}
 			ln := s.Range.Start.Line + 1
-			fmt.Fprintf(&sb, "  - [%s] %s — %s:%d\n", lsp.SymbolKindName(s.Kind), s.Name, h.app.workspaceRelPath(p), ln)
+			fmt.Fprintf(&sb, "  - [%s] %s — %s:%d\n", lsp.SymbolKindName(s.Kind), s.Name, h.relPath(p), ln)
 			if len(acpLocs) < 12 {
 				lnCopy := ln
 				acpLocs = append(acpLocs, acp.ToolCallLocation{Path: p, Line: &lnCopy})
@@ -427,12 +511,18 @@ func (h *uiAgentHost) RequestPermission(ctx context.Context, req acp.RequestPerm
 }
 
 func (h *uiAgentHost) RunHostCommand(ctx context.Context, req agent.CommandRequest, onOutput func([]byte)) (agent.CommandResult, error) {
+	if h.ReadOnly() {
+		// Shell commands can mutate the workspace arbitrarily; refuse them in
+		// Read-Only (untrusted) mode just like WriteWorkspaceText.
+		return agent.CommandResult{}, errors.New("workspace is read-only: running commands is disabled until the folder is trusted")
+	}
 	if !h.IsRemote() && req.Sandbox {
 		// Use LocalHostEnv's OS sandbox wrapper (macOS Seatbelt) when explicitly enabled locally.
-		local := agent.NewLocalHostEnv(h.root, h.app.readOnly, true)
+		local := agent.NewLocalHostEnv(h.root, false, true)
+		local.SecretEnv = h.secretEnv
 		return local.RunHostCommand(ctx, req, onOutput)
 	}
-	ws := h.app.workspace()
+	ws := h.ws
 	cwd, err := h.PathGuard().ResolveDir(ctx, req.CWD)
 	if err != nil {
 		return agent.CommandResult{}, err
@@ -464,9 +554,15 @@ func (h *uiAgentHost) RunHostCommand(ctx context.Context, req agent.CommandReque
 		exitOnce  sync.Once
 	)
 	start := time.Now()
+	var cmdEnv []string
+	if !h.isRemote {
+		// Remote shells never inherit this process's environment.
+		cmdEnv = scrubbedSecretEnv(h.secretEnv)
+	}
 	sess, err := ws.StartTerminalWithOptions(runCtx, terminal.StartOptions{
 		Shell:  shellBin,
 		Args:   shellArgs,
+		Env:    cmdEnv,
 		Dir:    cwd,
 		Width:  120,
 		Height: 30,
@@ -529,7 +625,7 @@ func (h *uiAgentHost) RunHostCommand(ctx context.Context, req agent.CommandReque
 }
 
 func (h *uiAgentHost) RemoteProxyURL(ctx context.Context) (string, error) {
-	return h.app.workspace().RemoteProxyURL(ctx)
+	return h.ws.RemoteProxyURL(ctx)
 }
 
 func lspSeverityLabel(sev int) string {
@@ -547,13 +643,115 @@ func lspSeverityLabel(sev int) string {
 
 // --- Native Agent Session Lifecycle in Unified Agent Panel ---
 
+// resolveNativeProxyURL returns the SSH-tunnelled proxy URL for a provider that
+// opted into useSSHNetwork on a remote workspace. When the user explicitly asked
+// for SSH networking but the proxy is unavailable, it fails closed instead of
+// silently falling back to a direct connection from this machine.
+func resolveNativeProxyURL(ctx context.Context, ws workspace.Backend, cfg config.LLMProviderConfig) (string, error) {
+	if !cfg.UseSSHNetwork || ws == nil || !ws.Target().IsRemote {
+		return "", nil
+	}
+	pu, err := ws.RemoteProxyURL(ctx)
+	if err != nil {
+		return "", fmt.Errorf("useSSHNetwork is enabled but the SSH network proxy is unavailable (refusing direct connection): %w", err)
+	}
+	if strings.TrimSpace(pu) == "" {
+		return "", errors.New("useSSHNetwork is enabled but the SSH network proxy returned no URL (refusing direct connection)")
+	}
+	return pu, nil
+}
+
+func (a *App) newNativeProvider(id string, cfg config.LLMProviderConfig, apiKey, proxyURL string) (llm.Provider, error) {
+	if a.nativeProviderFactory != nil {
+		return a.nativeProviderFactory(id, cfg, apiKey, proxyURL)
+	}
+	return llm.NewProvider(id, cfg, apiKey, proxyURL)
+}
+
+// nativeProviderFingerprint summarizes every setting that is baked into a live
+// Native Agent provider (active provider, kind, model, endpoint, headers,
+// network routing, timeout, and a hash of the resolved API key) so config hot
+// reload can detect when the running session is stale.
+func nativeProviderFingerprint(na config.NativeAgentConfig, secrets map[string]string) string {
+	if len(na.Providers) == 0 {
+		na.Providers = config.DefaultNativeAgentProviders()
+	}
+	pid, pc, model := config.ResolveActiveNativeProvider(na, secrets)
+	key, _ := config.ResolveProviderAPIKey(pid, pc, secrets)
+	keySum := sha256.Sum256([]byte(key))
+	hdrKeys := make([]string, 0, len(pc.Headers))
+	for k := range pc.Headers {
+		hdrKeys = append(hdrKeys, k)
+	}
+	sort.Strings(hdrKeys)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s|%s|%s|%s|%t|%d|%x", pid, strings.ToLower(pc.Kind), model, strings.TrimRight(strings.TrimSpace(pc.BaseURL), "/"), pc.UseSSHNetwork, pc.EffectiveTimeoutSec(), keySum[:8])
+	for _, k := range hdrKeys {
+		hs := sha256.Sum256([]byte(pc.Headers[k]))
+		fmt.Fprintf(&sb, "|%s=%x", strings.ToLower(k), hs[:4])
+	}
+	fmt.Fprintf(&sb, "|sub=%s/%s", strings.TrimSpace(na.SubagentProvider), strings.TrimSpace(na.SubagentModel))
+	return sb.String()
+}
+
+// nativeSessionStaleReason reports why the current native session must be
+// rebuilt before it can accept a new prompt ("" when it is still valid).
+func (a *App) nativeSessionStaleReason() string {
+	st := a.acp
+	if st == nil || st.nativeSession == nil {
+		return ""
+	}
+	switch {
+	case st.nativeHost == nil:
+		return "session host missing"
+	case st.nativeHost.root != a.root:
+		return "workspace changed"
+	case a.readOnly || st.nativeHost.ReadOnly():
+		return "workspace trust changed"
+	case st.nativeConfigStale != "":
+		return st.nativeConfigStale
+	case st.nativeFingerprint != "" && st.nativeFingerprint != nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets):
+		// Covers in-app config edits that mutate a.cfg directly without a reload diff.
+		return "provider configuration changed"
+	}
+	return ""
+}
+
+// onNativeAgentConfigReloaded is called after a config hot reload. When the
+// provider/model/endpoint/key of the live native session changed, it tells the
+// user and rebuilds the session immediately if idle (resuming the same
+// transcript), or marks it stale so the next prompt rebuilds it.
+func (a *App) onNativeAgentConfigReloaded() {
+	st := a.acp
+	if st == nil || st.nativeSession == nil {
+		return
+	}
+	if st.nativeFingerprint == nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets) {
+		return
+	}
+	const reason = "provider configuration changed"
+	if st.turnActive || st.state == acp.StateCancelling {
+		st.nativeConfigStale = reason
+		a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · the session will be rebuilt before the next prompt")
+		a.invalidate()
+		return
+	}
+	resumeID := st.lastSessionID
+	a.appendACPSystemBlock("Native Agent provider/model/endpoint/key changed · rebuilding session…")
+	a.stopACPSession(false)
+	a.startNativeAgentSession(resumeID)
+}
+
 func (a *App) startNativeAgentSession(resumeSessionID string) {
 	if a.readOnly {
 		a.notify("Read-Only workspace · trust folder before starting SunBook Native Agent")
 		a.promptTrustFolder(a.root, true)
 		return
 	}
+	// Only replay a resumed transcript into an empty panel; rebuilding a session
+	// in place (stop → prompt, config reload) keeps the visible transcript.
 	st := a.ensureACP()
+	replayTranscript := len(st.blocks) == 0
 	a.stopACPSession(false)
 
 	st.connectSeq++
@@ -578,19 +776,10 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	}
 
 	apiKey, keySrc := config.ResolveProviderAPIKey(providerID, providerCfg, a.cfg.AgentSecrets)
-	proxyURL := ""
-	if providerCfg.UseSSHNetwork && a.workspace().Target().IsRemote {
-		if pu, err := a.workspace().RemoteProxyURL(a.ctx); err == nil {
-			proxyURL = pu
-		}
-	}
-
 	var provider llm.Provider
-	var provErr error
-	if a.nativeProviderFactory != nil {
-		provider, provErr = a.nativeProviderFactory(providerID, providerCfg, apiKey, proxyURL)
-	} else {
-		provider, provErr = llm.NewProvider(providerID, providerCfg, apiKey, proxyURL)
+	proxyURL, provErr := resolveNativeProxyURL(a.ctx, a.workspace(), providerCfg)
+	if provErr == nil {
+		provider, provErr = a.newNativeProvider(providerID, providerCfg, apiKey, proxyURL)
 	}
 	if provErr != nil {
 		st.agentName = "SunBook Native"
@@ -607,12 +796,14 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	if subPID := strings.TrimSpace(naCfg.SubagentProvider); subPID != "" {
 		if spCfg, ok := naCfg.Providers[subPID]; ok && !spCfg.Disabled {
 			sk, _ := config.ResolveProviderAPIKey(subPID, spCfg, a.cfg.AgentSecrets)
-			if a.nativeProviderFactory != nil {
-				subProv, _ = a.nativeProviderFactory(subPID, spCfg, sk, proxyURL)
-			} else {
-				subProv, _ = llm.NewProvider(subPID, spCfg, sk, proxyURL)
+			subProxy, perr := resolveNativeProxyURL(a.ctx, a.workspace(), spCfg)
+			if perr == nil {
+				subProv, perr = a.newNativeProvider(subPID, spCfg, sk, subProxy)
 			}
-			if subModel == "" {
+			if perr != nil {
+				subProv = nil
+				a.appendACPSystemBlock("Subagent provider " + subPID + " unavailable (using main provider): " + perr.Error())
+			} else if subModel == "" {
 				subModel = spCfg.DefaultModel
 			}
 		}
@@ -630,13 +821,8 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 			SensitiveFilePolicy:  naCfg.EffectiveSensitiveFilePolicy(),
 		},
 	}
-	host := &uiAgentHost{
-		app:       a,
-		seq:       seq,
-		root:      a.root,
-		agentName: agName,
-		bridge:    bridge,
-	}
+	host := newUIAgentHost(a, seq, agName, bridge)
+	host.secretEnv = agent.ProviderSecretEnvNames(naCfg)
 
 	wsKey := a.workspace().SessionKey(a.root)
 	if wsKey == "" {
@@ -683,6 +869,9 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	}
 
 	st.nativeSession = sess
+	st.nativeHost = host
+	st.nativeConfigStale = ""
+	st.nativeFingerprint = nativeProviderFingerprint(naCfg, a.cfg.AgentSecrets)
 	st.nativeProviderID = providerID
 	st.nativeModel = model
 	st.nativeUsage = llm.Usage{}
@@ -707,7 +896,7 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	if keySrc == "" && providerID != "ollama" {
 		a.appendACPSystemBlock("Tip: click Cfg (or F1 → Agent: Configure Native Agent…) to add an API key or switch to Ollama.")
 	}
-	if resumeSessionID != "" {
+	if resumeSessionID != "" && replayTranscript {
 		a.replayNativeSessionTranscript(sess)
 	}
 	a.invalidate()
@@ -770,15 +959,28 @@ func (a *App) replayNativeSessionTranscript(sess *harness.Session) {
 
 func (a *App) sendNativeAgentPrompt(promptText string) {
 	st := a.ensureACP()
+	if st.turnActive || st.state == acp.StateCancelling {
+		a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
+		return
+	}
+	if reason := a.nativeSessionStaleReason(); reason != "" {
+		resumeID := st.lastSessionID
+		if st.nativeHost == nil || st.nativeHost.root != a.root {
+			// Never resume a transcript (or reuse a host) bound to another workspace root.
+			resumeID = ""
+		}
+		a.appendACPSystemBlock("Rebuilding Native Agent session (" + reason + ")…")
+		a.stopACPSession(false)
+		a.startNativeAgentSession(resumeID)
+		if st.nativeSession == nil {
+			return
+		}
+	}
 	if st.nativeSession == nil || st.state == acp.StateStopped || st.state == acp.StateError {
 		a.startNativeAgentSession(st.lastSessionID)
 		if st.nativeSession == nil {
 			return
 		}
-	}
-	if st.turnActive || st.state == acp.StateCancelling {
-		a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
-		return
 	}
 
 	blocks, chipLabels := a.collectACPContextBlocks(promptText, true)

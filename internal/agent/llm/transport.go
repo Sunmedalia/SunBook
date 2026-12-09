@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"sunbook/internal/config"
@@ -23,6 +24,10 @@ const (
 	maxErrorBodySize = 64 * 1024
 	maxHTTPRetries   = 3
 )
+
+// streamIdleTimeout aborts a response body that delivers no bytes for this
+// long (stalled proxy / half-open TCP). Variable for tests.
+var streamIdleTimeout = 90 * time.Second
 
 type baseHTTPClient struct {
 	id         string
@@ -60,9 +65,13 @@ func newBaseHTTPClient(id string, cfg config.LLMProviderConfig, apiKey, proxyURL
 		ResponseHeaderTimeout: time.Duration(cfg.EffectiveTimeoutSec()) * time.Second,
 	}
 	if cfg.UseSSHNetwork && strings.TrimSpace(proxyURL) != "" {
-		if pu, perr := url.Parse(proxyURL); perr == nil {
-			tr.Proxy = http.ProxyURL(pu)
+		// Fail closed: an explicitly requested SSH-network proxy must never
+		// silently degrade to a direct connection from this machine.
+		pu, perr := url.Parse(strings.TrimSpace(proxyURL))
+		if perr != nil || pu.Host == "" {
+			return nil, fmt.Errorf("provider %s: invalid SSH network proxy URL", id)
 		}
+		tr.Proxy = http.ProxyURL(pu)
 	} else {
 		tr.Proxy = http.ProxyFromEnvironment
 	}
@@ -76,6 +85,18 @@ func newBaseHTTPClient(id string, cfg config.LLMProviderConfig, apiKey, proxyURL
 			Transport: tr,
 		},
 	}, nil
+}
+
+// secrets returns every credential that must be scrubbed from errors: the API
+// key and the values of all configured custom headers (Authorization,
+// x-api-key, ...).
+func (b *baseHTTPClient) secrets() []string {
+	out := make([]string, 0, 1+len(b.cfg.Headers))
+	out = append(out, b.apiKey)
+	for _, v := range b.cfg.Headers {
+		out = append(out, v)
+	}
+	return out
 }
 
 // doWithRetry executes an HTTP request with bounded retry/backoff on transient
@@ -100,7 +121,7 @@ func (b *baseHTTPClient) doWithRetry(ctx context.Context, buildReq func() (*http
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			lastErr = fmt.Errorf("%s request failed: %s", b.id, redactSecrets(err.Error(), b.apiKey))
+			lastErr = fmt.Errorf("%s request failed: %s", b.id, redactSecrets(err.Error(), b.secrets()...))
 			if attempt < maxHTTPRetries {
 				if !sleepContext(ctx, retryDelay(attempt, 0)) {
 					return nil, ctx.Err()
@@ -110,6 +131,7 @@ func (b *baseHTTPClient) doWithRetry(ctx context.Context, buildReq func() (*http
 			return nil, lastErr
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			resp.Body = newIdleTimeoutBody(resp.Body, b.id, streamIdleTimeout)
 			return resp, nil
 		}
 		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
@@ -125,6 +147,44 @@ func (b *baseHTTPClient) doWithRetry(ctx context.Context, buildReq func() (*http
 		return nil, apiErr
 	}
 	return nil, lastErr
+}
+
+// idleTimeoutBody closes the underlying body when no bytes arrive for idle,
+// turning a silent stall into a clear, retryable ErrStreamTruncated error.
+type idleTimeoutBody struct {
+	rc       io.ReadCloser
+	provider string
+	idle     time.Duration
+	timer    *time.Timer
+	fired    atomic.Bool
+}
+
+func newIdleTimeoutBody(rc io.ReadCloser, provider string, idle time.Duration) io.ReadCloser {
+	if idle <= 0 {
+		return rc
+	}
+	b := &idleTimeoutBody{rc: rc, provider: provider, idle: idle}
+	b.timer = time.AfterFunc(idle, func() {
+		b.fired.Store(true)
+		_ = rc.Close()
+	})
+	return b
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if b.fired.Load() {
+		return n, newTruncatedError(b.provider, fmt.Sprintf("no data received for %s; stream aborted", b.idle))
+	}
+	if n > 0 {
+		b.timer.Reset(b.idle)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	return b.rc.Close()
 }
 
 func retryDelay(attempt int, retryAfter time.Duration) time.Duration {

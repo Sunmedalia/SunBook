@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"sunbook/internal/config"
@@ -53,6 +54,9 @@ func (a *App) reloadConfigFromDiskWith(force, notifyUser, applyMouse bool) bool 
 	a.configSync = curCfg
 	a.pluginSettingsSync = curPS
 	a.configReloadFailedDisk = mouseCaptureFileState{}
+	if len(next.LoadWarnings) > 0 && notifyUser && !a.isDetached() {
+		a.notify("Config reload warning: " + strings.Join(next.LoadWarnings, "; "))
+	}
 
 	// Respect the session-local mouseCapture override if an earlier in-editor
 	// save of mouseCapture failed and the on-disk file hasn't changed since.
@@ -167,6 +171,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		if isNativeAgentID(a.acp.agentID) {
 			if a.acp.nativeSession != nil {
 				a.acp.nativeSession.SetReasoningEffort(a.cfg.NativeAgent.ReasoningEffort)
+				a.onNativeAgentConfigReloaded()
 			}
 		} else if ag, ok := agents[a.acp.agentID]; ok && !ag.Disabled && ag.Command != "" {
 			a.acp.agentCfg = ag

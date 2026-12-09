@@ -87,13 +87,21 @@ type Options struct {
 	OnEvent          func(Event)
 }
 
+// ErrSessionBusy is returned by Prompt when another turn is already running
+// on the same Session; turns must be strictly serialized per session.
+var ErrSessionBusy = errors.New("harness: a prompt turn is already running for this session")
+
 // Session owns the full stateful Agent Harness runtime for one workspace conversation.
 type Session struct {
 	mu               sync.Mutex
+	emitMu           sync.Mutex // serializes onEvent callbacks (tools may run in parallel)
+	busy             atomic.Bool
 	agentName        string
 	workspaceKey     string
 	sessionDir       string
+	checkpointDir    string
 	scratchDir       string
+	ownsScratch      bool
 	cfg              config.NativeAgentConfig
 	providerID       string
 	providerCfg      config.LLMProviderConfig
@@ -140,13 +148,15 @@ func NewSession(opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	cpStore, err := NewCheckpointStore(opts.CheckpointDir, wsKey)
+	cpStore, err := NewCheckpointStore(opts.CheckpointDir, wsKey, store.SessionID())
 	if err != nil {
 		return nil, err
 	}
 	scratch := opts.ScratchDir
+	ownsScratch := false
 	if scratch == "" {
-		scratch = filepath.Join(os.TempDir(), "sunbook-agent-scratch", store.SessionID())
+		scratch = filepath.Join(scratchBaseDir(), store.SessionID())
+		ownsScratch = true
 	}
 	reg := opts.Registry
 	if reg == nil {
@@ -160,7 +170,9 @@ func NewSession(opts Options) (*Session, error) {
 		agentName:        opts.AgentName,
 		workspaceKey:     wsKey,
 		sessionDir:       opts.SessionDir,
+		checkpointDir:    opts.CheckpointDir,
 		scratchDir:       scratch,
+		ownsScratch:      ownsScratch,
 		cfg:              opts.Config,
 		providerID:       opts.ProviderID,
 		providerCfg:      opts.ProviderCfg,
@@ -222,12 +234,39 @@ func (s *Session) Close() {
 	for _, c := range clients {
 		_ = c.Close()
 	}
-	if s.scratchDir != "" && strings.Contains(s.scratchDir, "sunbook-agent-scratch") {
+	if s.ownsScratch && isStrictChild(scratchBaseDir(), s.scratchDir) {
 		_ = os.RemoveAll(s.scratchDir)
 	}
 }
 
-func (s *Session) SessionID() string { return s.store.SessionID() }
+func scratchBaseDir() string {
+	return filepath.Join(os.TempDir(), "sunbook-agent-scratch")
+}
+
+// isStrictChild reports whether child lies strictly inside base (never base itself).
+func isStrictChild(base, child string) bool {
+	if base == "" || child == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(child))
+	if err != nil || rel == "." || filepath.IsAbs(rel) {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Session) SessionID() string { return s.Store().SessionID() }
+
+// Busy reports whether a prompt turn is currently running.
+func (s *Session) Busy() bool { return s.busy.Load() }
 func (s *Session) Mode() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -284,10 +323,21 @@ func (s *Session) Telemetry() (total llm.Usage, lastPrompt int, ctxWindow int) {
 }
 
 func (s *Session) Checkpoints() []Checkpoint {
-	return s.checkpoints.List()
+	return s.cps().List()
 }
 
-func (s *Session) Store() *SessionStore { return s.store }
+// Store returns the active session store (swapped by /fork), safe for concurrent use.
+func (s *Session) Store() *SessionStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store
+}
+
+func (s *Session) cps() *CheckpointStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkpoints
+}
 
 func (s *Session) Cancel() {
 	s.mu.Lock()
@@ -330,6 +380,10 @@ func AvailableCommands() []acp.AvailableCommand {
 // Prompt executes one user turn (including slash commands, multi-step tool loop,
 // automatic LSP verification, compaction, checkpoints, guardrails, and hooks).
 func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext []string, focusPaths []string) (string, error) {
+	if !s.busy.CompareAndSwap(false, true) {
+		return "error", ErrSessionBusy
+	}
+	defer s.busy.Store(false)
 	ctx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
 	s.activeCancel = cancel
@@ -358,15 +412,20 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	mode := s.mode
 	effort := s.reasoningEffort
 	modelInfo := s.modelInfo
+	providerID := s.providerID
 	s.mu.Unlock()
 
 	if provider == nil || strings.TrimSpace(model) == "" {
 		return "error", errors.New("no LLM provider or model configured; open Configure Native Agent to set a provider and API key")
 	}
 
+	// /fork (handled above) may have swapped the store; pin it for this turn.
+	store := s.Store()
+	checkpoints := s.cps()
+
 	turnID := fmt.Sprintf("turn-%d", s.turnSeq.Add(1))
-	beforeNodeID := s.store.LeafID()
-	s.checkpoints.BeginTurn(turnID, summarizeLabel(userPrompt), beforeNodeID)
+	beforeNodeID := store.LeafID()
+	checkpoints.BeginTurn(turnID, summarizeLabel(userPrompt), beforeNodeID)
 	s.emit(Event{Kind: EventTurnStart, TurnID: turnID, Mode: mode})
 
 	// Assemble user message (context blocks + prompt text).
@@ -378,14 +437,25 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	}
 	userParts = append(userParts, llm.ContentPart{Type: "text", Text: userPrompt})
 	userMsg := llm.Message{Role: llm.RoleUser, Parts: userParts}
-	if _, err := s.store.Append(SessionNode{
+	// failTurn aborts the turn with an error event, still committing any file
+	// baselines so the user can /rewind partial edits.
+	failTurn := func(err error) (string, error) {
+		if cp, cerr := checkpoints.CommitTurn(); cerr == nil && cp != nil {
+			s.emit(Event{Kind: EventCheckpointCreated, TurnID: turnID, CheckpointID: cp.ID,
+				Text: fmt.Sprintf("Checkpoint %s saved (%d file(s))", cp.ID, len(cp.Files))})
+		}
+		s.emit(Event{Kind: EventTurnDone, TurnID: turnID, StopReason: "error", IsError: true, Text: err.Error()})
+		return "error", err
+	}
+
+	if _, err := store.Append(SessionNode{
 		Kind:     NodeMessage,
 		Mode:     mode,
-		Provider: s.providerID,
+		Provider: providerID,
 		Model:    model,
 		Message:  &userMsg,
 	}); err != nil {
-		return "error", err
+		return failTurn(fmt.Errorf("persist user message: %w", err))
 	}
 
 	// Lazily load project memory and cached Tree-sitter Repo Map.
@@ -404,6 +474,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		turnCostNano    int64
 		stopReason      = acp.StopReasonEndTurn
 		overflowRetried bool
+		streamRetries   int
 	)
 
 	for step := 1; step <= maxSteps; step++ {
@@ -419,7 +490,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		sysSections := BuildSystemSections(mode, s.host, pm, repoMap)
 		toolSpecs := s.registry.SpecsForMode(mode, true)
-		history := s.store.ActiveMessages()
+		history := store.ActiveMessages()
 		compactedHistory, _ := MicroCompact(history)
 
 		req := llm.StreamRequest{
@@ -429,7 +500,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			Tools:           toolSpecs,
 			MaxOutputTokens: modelInfo.MaxOutputTokens,
 			ReasoningEffort: effort,
-			SessionAffinity: s.store.SessionID(),
+			SessionAffinity: store.SessionID(),
 		}
 
 		// Tier-3 automatic proactive compaction when approaching context window threshold.
@@ -437,17 +508,17 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		threshold := int(float64(modelInfo.ContextWindow) * s.cfg.EffectiveCompactionThreshold())
 		if threshold > 0 && estTokens > threshold && len(history) >= 6 {
 			if _, cerr := s.Compact(ctx); cerr == nil {
-				history = s.store.ActiveMessages()
+				history = store.ActiveMessages()
 				req.Messages, _ = MicroCompact(history)
 			}
 		}
 
 		msgID := fmt.Sprintf("%s-step-%d", turnID, step)
 		var (
-			textBuf      strings.Builder
-			thinkBuf     strings.Builder
-			thinkSigBuf  strings.Builder
-			pendingCalls []llm.ContentPart
+			textBuf       strings.Builder
+			thinkingParts []llm.ContentPart // complete reasoning blocks, in stream order
+			pendingCalls  []llm.ContentPart
+			argErrs       []string // aligned with pendingCalls; non-empty => malformed args
 		)
 
 		usage, stepStop, err := provider.Stream(ctx, req, func(ev llm.StreamEvent) {
@@ -456,12 +527,13 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 				textBuf.WriteString(ev.Text)
 				s.emit(Event{Kind: EventTextDelta, TurnID: turnID, MessageID: msgID, Text: ev.Text})
 			case llm.EventThinkingDelta:
+				// Deltas are for live display only; persistence uses EventThinkingBlockDone.
 				if ev.Text != "" {
-					thinkBuf.WriteString(ev.Text)
 					s.emit(Event{Kind: EventThinkingDelta, TurnID: turnID, MessageID: msgID, Text: ev.Text})
 				}
-				if ev.Signature != "" {
-					thinkSigBuf.WriteString(ev.Signature)
+			case llm.EventThinkingBlockDone:
+				if b := thinkingBlockPart(ev); b != nil {
+					thinkingParts = append(thinkingParts, *b)
 				}
 			case llm.EventToolCallStart:
 				s.emit(Event{
@@ -473,12 +545,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 					Status:     "pending",
 				})
 			case llm.EventToolCallDone:
-				pendingCalls = append(pendingCalls, llm.ContentPart{
-					Type:       "tool_use",
-					ToolCallID: ev.ToolCallID,
-					ToolName:   ev.ToolName,
-					Input:      ev.Args,
-				})
+				pendingCalls = append(pendingCalls, toolUsePart(ev))
+				argErrs = append(argErrs, invalidArgsReason(ev))
 			}
 		})
 
@@ -491,23 +559,31 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 					continue
 				}
 			}
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				stopReason = acp.StopReasonCancelled
 				break
 			}
-			_, _ = s.checkpoints.CommitTurn()
-			s.emit(Event{Kind: EventTurnDone, TurnID: turnID, StopReason: "error", IsError: true, Text: err.Error()})
-			return "error", err
+			if isRetryableStreamError(err) && streamRetries < maxStreamRetries {
+				// Discard this step's partial text / thinking / tool calls (nothing was
+				// persisted yet) and retry the same step.
+				streamRetries++
+				s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, IsError: true, Text: fmt.Sprintf(
+					"Model response was interrupted (%v); discarding partial output and retrying (%d/%d)…", err, streamRetries, maxStreamRetries)})
+				if !sleepCtx(ctx, time.Duration(streamRetries)*streamRetryBackoff) {
+					stopReason = acp.StopReasonCancelled
+					break
+				}
+				step--
+				continue
+			}
+			return failTurn(err)
 		}
 
 		turnCostNano += usage.EstimatedCostNano
 		s.recordUsage(usage, usage.TotalPromptTokens())
 
 		// Persist assistant message node.
-		var aParts []llm.ContentPart
-		if thinkBuf.Len() > 0 || thinkSigBuf.Len() > 0 {
-			aParts = append(aParts, llm.ContentPart{Type: "thinking", Text: thinkBuf.String(), Signature: thinkSigBuf.String()})
-		}
+		aParts := append([]llm.ContentPart(nil), thinkingParts...)
 		if textBuf.Len() > 0 {
 			aParts = append(aParts, llm.ContentPart{Type: "text", Text: textBuf.String()})
 		}
@@ -515,14 +591,17 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		if len(aParts) > 0 {
 			aMsg := llm.Message{Role: llm.RoleAssistant, Parts: aParts}
 			uCopy := usage
-			_, _ = s.store.Append(SessionNode{
+			if _, err := store.Append(SessionNode{
 				Kind:     NodeMessage,
 				Mode:     mode,
-				Provider: s.providerID,
+				Provider: providerID,
 				Model:    model,
 				Message:  &aMsg,
 				Usage:    &uCopy,
-			})
+			}); err != nil {
+				// Never execute tool calls whose tool_use was not persisted: history would be corrupt.
+				return failTurn(fmt.Errorf("persist assistant message: %w", err))
+			}
 		}
 
 		// If model finished without calling tools, run verification nudge check before completing.
@@ -537,7 +616,9 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 							Text: fmt.Sprintf("Harness verification notice: %d active LSP error(s) remain in the workspace after your edits. Call code_intel(action=\"diagnostics\") to inspect and fix them before concluding.", errCount),
 						}},
 					}
-					_, _ = s.store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Message: &nudgeMsg})
+					if _, err := store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Message: &nudgeMsg}); err != nil {
+						return failTurn(fmt.Errorf("persist verification notice: %w", err))
+					}
 					continue
 				}
 			}
@@ -546,7 +627,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 
 		// Execute tool calls: parallel for pure read-only batches, strictly serial for mutations.
-		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, pendingCalls, doom)
+		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, pendingCalls, argErrs, doom)
 		if stepEdited {
 			editedAnyFile = true
 		}
@@ -555,7 +636,9 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 
 		toolMsg := llm.Message{Role: llm.RoleTool, Parts: results}
-		_, _ = s.store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Message: &toolMsg})
+		if _, err := store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Message: &toolMsg}); err != nil {
+			return failTurn(fmt.Errorf("persist tool results: %w", err))
+		}
 
 		if doomHalt {
 			s.emit(Event{Kind: EventSystemNotice, Text: doomNotice, IsError: true})
@@ -573,12 +656,16 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 	}
 
-	if cp, err := s.checkpoints.CommitTurn(); err == nil && cp != nil {
-		_, _ = s.store.Append(SessionNode{
+	if cp, err := checkpoints.CommitTurn(); err != nil {
+		s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, IsError: true, Text: "Failed to save checkpoint: " + err.Error()})
+	} else if cp != nil {
+		if _, aerr := store.Append(SessionNode{
 			Kind:         NodeCheckpoint,
 			CheckpointID: cp.ID,
 			Label:        cp.Label,
-		})
+		}); aerr != nil {
+			s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, IsError: true, Text: "Failed to record checkpoint in session: " + aerr.Error()})
+		}
 		s.emit(Event{
 			Kind:         EventCheckpointCreated,
 			TurnID:       turnID,
@@ -596,7 +683,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	return stopReason, nil
 }
 
-func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, calls []llm.ContentPart, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
+func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
 	allReadOnly := len(calls) > 1
 	for _, c := range calls {
 		t, ok := s.registry.Get(c.ToolName)
@@ -608,6 +695,10 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 
 	outputs := make([]tools.ToolOutput, len(calls))
 	runOne := func(i int, call llm.ContentPart) {
+		if i < len(argErrs) && argErrs[i] != "" {
+			outputs[i] = invalidArgsOutput(call.ToolName, argErrs[i])
+			return
+		}
 		t, ok := s.registry.Get(call.ToolName)
 		if !ok {
 			outputs[i] = tools.ToolOutput{
@@ -625,28 +716,6 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			}
 			return
 		}
-
-		// PreToolUse deterministic hook gate.
-		var rawMap map[string]any
-		_ = json.Unmarshal(call.Input, &rawMap)
-		if dec := s.hooks.RunEvent(ctx, "PreToolUse", call.ToolName, rawMap); dec.Decision == "deny" {
-			outputs[i] = tools.ToolOutput{
-				IsError: true,
-				Title:   call.ToolName + " (blocked by hook)",
-				Text:    "Blocked by PreToolUse hook: " + dec.Reason,
-			}
-			return
-		}
-
-		s.emit(Event{
-			Kind:       EventToolUpdate,
-			TurnID:     turnID,
-			ToolCallID: call.ToolCallID,
-			ToolName:   call.ToolName,
-			ToolKind:   t.Kind(),
-			Title:      call.ToolName,
-			Status:     "in_progress",
-		})
 
 		ec := &tools.ExecContext{
 			Host:                     s.host,
@@ -672,29 +741,26 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			OnPlanUpdate: func(entries []acp.PlanEntry) {
 				s.emit(Event{Kind: EventPlanUpdate, TurnID: turnID, Plan: entries})
 			},
-			RecordBeforeWrite: func(c context.Context, absPath string) error {
-				return s.checkpoints.RecordBeforeWrite(c, s.host, absPath)
-			},
+			RecordBeforeWrite: s.recordBeforeWrite,
 			BuildRepoMap: func(c context.Context, focus []string, maxTok int) (string, error) {
 				return BuildRepoMap(c, s.host, focus, maxTok)
 			},
 			SpawnSubagent: func(c context.Context, req tools.SubagentRequest) (string, error) {
-				return s.runSubagent(c, req)
+				return s.runSubagent(c, mode, req)
 			},
 		}
 
-		out := t.Execute(ctx, ec, call.Input)
-
-		// PostEdit & PostToolUse hooks append deterministic feedback back into observation.
-		if !out.IsError && len(out.Diffs) > 0 {
-			if dec := s.hooks.RunEvent(ctx, "PostEdit", call.ToolName, map[string]any{"path": out.Diffs[0].Path}); dec.Feedback != "" {
-				out.Text += "\n\n[PostEdit Hook]\n" + dec.Feedback
-			}
-		}
-		if dec := s.hooks.RunEvent(ctx, "PostToolUse", call.ToolName, map[string]any{"isError": out.IsError, "title": out.Title}); dec.Feedback != "" {
-			out.Text += "\n\n[PostToolUse Hook]\n" + dec.Feedback
-		}
-		outputs[i] = out
+		outputs[i] = s.runToolGated(ctx, t, call, ec, func() {
+			s.emit(Event{
+				Kind:       EventToolUpdate,
+				TurnID:     turnID,
+				ToolCallID: call.ToolCallID,
+				ToolName:   call.ToolName,
+				ToolKind:   t.Kind(),
+				Title:      call.ToolName,
+				Status:     "in_progress",
+			})
+		})
 	}
 
 	if allReadOnly {
@@ -777,6 +843,173 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 	return parts, doomHalt, doomNotice, edited, verified
 }
 
+// Bounded retry policy for truncated / transiently failed model streams.
+const maxStreamRetries = 2
+
+var streamRetryBackoff = 500 * time.Millisecond
+
+func isRetryableStreamError(err error) bool {
+	if err == nil || errors.Is(err, llm.ErrContextOverflow) {
+		return false
+	}
+	if errors.Is(err, llm.ErrStreamTruncated) {
+		return true
+	}
+	var apiErr *llm.APIError
+	return errors.As(err, &apiErr) && apiErr.Retryable()
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// thinkingBlockPart returns a verbatim copy of a completed reasoning block.
+func thinkingBlockPart(ev llm.StreamEvent) *llm.ContentPart {
+	if ev.Block == nil {
+		return nil
+	}
+	b := *ev.Block
+	switch b.Type {
+	case "thinking":
+		if b.Text == "" && b.Signature == "" {
+			return nil
+		}
+	case "redacted_thinking":
+		if b.Data == "" {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return &b
+}
+
+// toolUsePart converts EventToolCallDone into a tool_use part, preserving the
+// provider signature (Gemini thoughtSignature must round-trip on this part).
+func toolUsePart(ev llm.StreamEvent) llm.ContentPart {
+	return llm.ContentPart{
+		Type:       "tool_use",
+		ToolCallID: ev.ToolCallID,
+		ToolName:   ev.ToolName,
+		Input:      ev.Args,
+		Signature:  ev.Signature,
+	}
+}
+
+func invalidArgsReason(ev llm.StreamEvent) string {
+	if !ev.ArgsInvalid {
+		return ""
+	}
+	if strings.TrimSpace(ev.ArgsError) != "" {
+		return ev.ArgsError
+	}
+	return "tool call arguments are not a valid JSON object"
+}
+
+func invalidArgsOutput(toolName, reason string) tools.ToolOutput {
+	return tools.ToolOutput{
+		IsError: true,
+		Title:   toolName + " (invalid arguments)",
+		Text: fmt.Sprintf("Tool %q was NOT executed: %s. Resend the call with arguments as a single valid JSON object matching the tool's input schema.",
+			toolName, reason),
+	}
+}
+
+func (s *Session) recordBeforeWrite(c context.Context, absPath string) error {
+	return s.cps().RecordBeforeWrite(c, s.host, absPath)
+}
+
+// runToolGated executes one tool call through the shared deterministic gate
+// used by both the main loop and subagents: PreToolUse hooks (deny / ask with
+// host permission), execution, then PostEdit / PostToolUse hook feedback.
+func (s *Session) runToolGated(ctx context.Context, t tools.Tool, call llm.ContentPart, ec *tools.ExecContext, onStart func()) tools.ToolOutput {
+	var rawMap map[string]any
+	_ = json.Unmarshal(call.Input, &rawMap)
+	dec := s.hooks.RunEvent(ctx, "PreToolUse", call.ToolName, rawMap)
+	switch dec.Decision {
+	case "allow":
+	case "ask":
+		if !s.confirmHookAsk(ctx, t, call, dec) {
+			reason := dec.Reason
+			if reason == "" {
+				reason = "approval requested by hook was not granted"
+			}
+			return tools.ToolOutput{
+				IsError: true,
+				Title:   call.ToolName + " (not approved)",
+				Text:    "Blocked by PreToolUse hook (approval denied): " + reason,
+			}
+		}
+	default: // "deny" and anything unexpected fail closed
+		return tools.ToolOutput{
+			IsError: true,
+			Title:   call.ToolName + " (blocked by hook)",
+			Text:    "Blocked by PreToolUse hook: " + dec.Reason,
+		}
+	}
+
+	if onStart != nil {
+		onStart()
+	}
+	out := t.Execute(ctx, ec, call.Input)
+
+	// PostEdit & PostToolUse hooks append deterministic feedback back into observation.
+	if !out.IsError && len(out.Diffs) > 0 {
+		if pd := s.hooks.RunEvent(ctx, "PostEdit", call.ToolName, map[string]any{"path": out.Diffs[0].Path}); pd.Feedback != "" {
+			out.Text += "\n\n[PostEdit Hook]\n" + pd.Feedback
+		}
+	}
+	if pd := s.hooks.RunEvent(ctx, "PostToolUse", call.ToolName, map[string]any{"isError": out.IsError, "title": out.Title}); pd.Feedback != "" {
+		out.Text += "\n\n[PostToolUse Hook]\n" + pd.Feedback
+	}
+	return out
+}
+
+// confirmHookAsk asks the host/user to approve a tool call that a PreToolUse
+// hook flagged with decision "ask". Only an explicit allow_once selection passes.
+func (s *Session) confirmHookAsk(ctx context.Context, t tools.Tool, call llm.ContentPart, dec HookDecision) bool {
+	rawIn, _ := json.Marshal(map[string]any{
+		"hook":   "PreToolUse",
+		"tool":   call.ToolName,
+		"reason": dec.Reason,
+		"input":  json.RawMessage(nonEmptyJSON(call.Input)),
+	})
+	title := fmt.Sprintf("Hook requests approval for %s", call.ToolName)
+	if dec.Reason != "" {
+		title += ": " + dec.Reason
+	}
+	res, err := s.host.RequestPermission(ctx, acp.RequestPermissionParams{
+		ToolCall: acp.ToolCallSummary{
+			ToolCallID: call.ToolCallID,
+			Title:      title,
+			Kind:       t.Kind(),
+			RawInput:   rawIn,
+		},
+		Options: []acp.PermissionOption{
+			{OptionID: "allow_once", Name: "Allow once", Kind: acp.PermissionAllowOnce},
+			{OptionID: "reject_once", Name: "Reject", Kind: acp.PermissionRejectOnce},
+		},
+	})
+	return err == nil && res.Outcome.Outcome == acp.OutcomeSelected && res.Outcome.OptionID == "allow_once"
+}
+
+func nonEmptyJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return json.RawMessage("null")
+	}
+	return raw
+}
+
 // Compact executes Tier-3 structured context compaction via LLM and appends a
 // NodeCompaction record to the session tree (original history stays intact on disk).
 func (s *Session) Compact(ctx context.Context) (string, error) {
@@ -787,7 +1020,8 @@ func (s *Session) Compact(ctx context.Context) (string, error) {
 	if provider == nil || model == "" {
 		return "", errors.New("cannot compact without a configured LLM provider")
 	}
-	msgs := s.store.ActiveMessages()
+	store := s.Store()
+	msgs := store.ActiveMessages()
 	if len(msgs) < 2 {
 		return "Conversation is already concise; nothing to compact.", nil
 	}
@@ -836,7 +1070,7 @@ func (s *Session) Compact(ctx context.Context) (string, error) {
 	if sumText == "" {
 		return "", errors.New("compaction returned empty summary")
 	}
-	if _, err := s.store.Append(SessionNode{
+	if _, err := store.Append(SessionNode{
 		Kind:    NodeCompaction,
 		Summary: sumText,
 		Model:   model,
@@ -852,11 +1086,14 @@ func (s *Session) Compact(ctx context.Context) (string, error) {
 
 // Rewind restores files and session branch state to before checkpointID.
 func (s *Session) Rewind(ctx context.Context, checkpointID string) ([]string, error) {
-	beforeNodeID, restored, err := s.checkpoints.Rewind(ctx, s.host, checkpointID, s.agentName)
+	store := s.Store()
+	beforeNodeID, restored, err := s.cps().Rewind(ctx, s.host, checkpointID, s.agentName, store.HasNode)
 	if err != nil {
-		return nil, err
+		return restored, err
 	}
-	s.store.SetLeaf(beforeNodeID)
+	if !store.SetLeaf(beforeNodeID) {
+		return restored, fmt.Errorf("files restored but conversation node %q for checkpoint %s was not found; conversation left unchanged", beforeNodeID, checkpointID)
+	}
 	s.emit(Event{
 		Kind: EventSystemNotice,
 		Text: fmt.Sprintf("Rewound %d file(s) and restored conversation to checkpoint %s", len(restored), checkpointID),
@@ -895,7 +1132,7 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		return true, "", acp.StopReasonEndTurn, nil
 
 	case "/checkpoint", "/checkpoints":
-		cps := s.checkpoints.List()
+		cps := s.cps().List()
 		if len(cps) == 0 {
 			s.emit(Event{Kind: EventSystemNotice, Text: "No checkpoints recorded yet in this workspace."})
 			return true, "", acp.StopReasonEndTurn, nil
@@ -924,13 +1161,19 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 		return true, "", acp.StopReasonEndTurn, nil
 
 	case "/fork":
-		forked, err := s.store.Fork(s.sessionDir, s.workspaceKey, "")
+		forked, err := s.Store().Fork(s.sessionDir, s.workspaceKey, "")
+		if err != nil {
+			s.emit(Event{Kind: EventSystemNotice, Text: "Fork failed: " + err.Error(), IsError: true})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		forkedCPs, err := NewCheckpointStore(s.checkpointDir, s.workspaceKey, forked.SessionID())
 		if err != nil {
 			s.emit(Event{Kind: EventSystemNotice, Text: "Fork failed: " + err.Error(), IsError: true})
 			return true, "", acp.StopReasonEndTurn, nil
 		}
 		s.mu.Lock()
 		s.store = forked
+		s.checkpoints = forkedCPs
 		s.mu.Unlock()
 		s.emit(Event{Kind: EventSystemNotice, Text: "Forked into new session branch " + forked.SessionID()})
 		return true, "", acp.StopReasonEndTurn, nil
@@ -1024,10 +1267,16 @@ func (s *Session) recordUsage(delta llm.Usage, promptTokens int) {
 	})
 }
 
+// emit delivers ev to the OnEvent callback. Calls are serialized because
+// read-only tool batches execute concurrently; callbacks must not call back
+// into methods of this Session that emit (that would self-deadlock).
 func (s *Session) emit(ev Event) {
-	if s.onEvent != nil {
-		s.onEvent(ev)
+	if s.onEvent == nil {
+		return
 	}
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+	s.onEvent(ev)
 }
 
 func mapStopReason(r string) string {

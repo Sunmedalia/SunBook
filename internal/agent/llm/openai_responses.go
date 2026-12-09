@@ -104,7 +104,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 		}
 		return httpReq, nil
 	}, func(status int, raw []byte, hdr http.Header) *APIError {
-		return parseOpenAIError(p.id, status, raw, hdr, p.apiKey)
+		return parseOpenAIError(p.id, status, raw, hdr, p.secrets()...)
 	})
 	if err != nil {
 		return Usage{}, "", err
@@ -118,9 +118,11 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 		emitted bool
 	}
 	byItemID := map[string]*fnItem{}
+	var itemOrder []*fnItem
 	var usage Usage
 	stopReason := "end_turn"
 	hasToolCalls := false
+	sawTerminal := false
 
 	err = scanSSE(ctx, resp.Body, func(ev sseEvent) error {
 		data := strings.TrimSpace(ev.Data)
@@ -165,6 +167,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 				}
 				it := &fnItem{callID: callID, name: added.Item.Name}
 				byItemID[added.Item.ID] = it
+				itemOrder = append(itemOrder, it)
 				if onEvent != nil {
 					onEvent(StreamEvent{
 						Kind:       EventToolCallStart,
@@ -201,18 +204,10 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 					it.emitted = true
 					rawArgs := strings.TrimSpace(d.Arguments)
 					if rawArgs == "" {
-						rawArgs = strings.TrimSpace(it.args.String())
-					}
-					if rawArgs == "" {
-						rawArgs = "{}"
+						rawArgs = it.args.String()
 					}
 					if onEvent != nil {
-						onEvent(StreamEvent{
-							Kind:       EventToolCallDone,
-							ToolCallID: it.callID,
-							ToolName:   it.name,
-							Args:       json.RawMessage(rawArgs),
-						})
+						onEvent(toolCallDoneEvent(it.callID, it.name, rawArgs, ""))
 					}
 				}
 			}
@@ -235,6 +230,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 					}
 					it = &fnItem{callID: callID, name: d.Item.Name}
 					byItemID[d.Item.ID] = it
+					itemOrder = append(itemOrder, it)
 					hasToolCalls = true
 					if onEvent != nil {
 						onEvent(StreamEvent{Kind: EventToolCallStart, ToolCallID: it.callID, ToolName: it.name})
@@ -244,22 +240,15 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 					it.emitted = true
 					rawArgs := strings.TrimSpace(d.Item.Arguments)
 					if rawArgs == "" {
-						rawArgs = strings.TrimSpace(it.args.String())
-					}
-					if rawArgs == "" {
-						rawArgs = "{}"
+						rawArgs = it.args.String()
 					}
 					if onEvent != nil {
-						onEvent(StreamEvent{
-							Kind:       EventToolCallDone,
-							ToolCallID: it.callID,
-							ToolName:   it.name,
-							Args:       json.RawMessage(rawArgs),
-						})
+						onEvent(toolCallDoneEvent(it.callID, it.name, rawArgs, ""))
 					}
 				}
 			}
 		case "response.completed", "response.incomplete":
+			sawTerminal = true
 			var comp struct {
 				Response struct {
 					Status            string `json:"status"`
@@ -310,10 +299,10 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 			}
 			if json.Unmarshal([]byte(data), &fe) == nil {
 				if fe.Response != nil && fe.Response.Error != nil {
-					return classifyProviderError(p.id, 0, fe.Response.Error.Code, fe.Response.Error.Message, 0, p.apiKey)
+					return classifyProviderError(p.id, 0, fe.Response.Error.Code, fe.Response.Error.Message, 0, p.secrets()...)
 				}
 				if fe.Error != nil {
-					return classifyProviderError(p.id, 0, fe.Error.Code, fe.Error.Message, 0, p.apiKey)
+					return classifyProviderError(p.id, 0, fe.Error.Code, fe.Error.Message, 0, p.secrets()...)
 				}
 			}
 		}
@@ -321,6 +310,16 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest,
 	})
 	if err != nil {
 		return usage, stopReason, err
+	}
+	if !sawTerminal {
+		return usage, stopReason, newTruncatedError(p.id, "missing response.completed / response.incomplete")
+	}
+	// Flush function calls whose arguments never got a done event.
+	for _, it := range itemOrder {
+		if !it.emitted && onEvent != nil {
+			it.emitted = true
+			onEvent(toolCallDoneEvent(it.callID, it.name, it.args.String(), ""))
+		}
 	}
 	if hasToolCalls && stopReason == "end_turn" {
 		stopReason = "tool_use"

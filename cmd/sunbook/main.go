@@ -168,7 +168,7 @@ func run() (int, error) {
 	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
 
 	// Built-in Native Agent headless CLI & standard ACP v1 stdio server flags.
-	agentRun := flag.String("agent-run", "", "run SunBook's built-in Native Agent headlessly on a single prompt")
+	agentRun := flag.String("agent-run", "", "run SunBook's built-in Native Agent headlessly on a single prompt ("+agentRunExitCodeHelp+")")
 	agentMode := flag.String("agent-mode", "", "override Native Agent mode for --agent-run (code|plan|ask|review)")
 	agentProvider := flag.String("agent-provider", "", "override Native Agent LLM provider ID for --agent-run")
 	agentModel := flag.String("agent-model", "", "override Native Agent model ID for --agent-run")

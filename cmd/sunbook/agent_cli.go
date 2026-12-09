@@ -5,18 +5,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
+	"sunbook/internal/acp"
 	"sunbook/internal/agent"
 	"sunbook/internal/agent/acpserver"
 	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
 	"sunbook/internal/config"
 )
+
+// Exit codes for --agent-run (keep in sync with the flag help text).
+const (
+	agentExitOK         = 0 // turn ended normally (end_turn)
+	agentExitError      = 1 // configuration, provider, or harness error
+	agentExitIncomplete = 2 // cancelled, step/cost limit reached (max_turn_requests), max_tokens, or refusal
+)
+
+// agentRunExitCodeHelp documents --agent-run exit codes for flag help.
+const agentRunExitCodeHelp = "exit codes: 0 = completed, 1 = error, 2 = cancelled / turn limit reached / max_tokens / refusal"
 
 type agentCLIOptions struct {
 	Prompt      string
@@ -28,7 +41,16 @@ type agentCLIOptions struct {
 	Workspace   string
 }
 
+// printConfigLoadWarnings surfaces non-fatal config.Load problems on stderr
+// (stdout is reserved for agent output / NDJSON / the ACP stream).
+func printConfigLoadWarnings(w io.Writer, cfg config.Config) {
+	for _, warn := range cfg.LoadWarnings {
+		fmt.Fprintf(w, "sunbook: warning: %s\n", warn)
+	}
+}
+
 func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
+	printConfigLoadWarnings(os.Stderr, cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -69,7 +91,9 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	}
 
 	host := agent.NewLocalHostEnv(ws, na.EffectiveMode() != "code", opts.AutoApprove)
+	host.SecretEnv = agent.ProviderSecretEnvNames(na)
 	enc := json.NewEncoder(os.Stdout)
+	var outMu sync.Mutex // harness already serializes events; keep output writes atomic regardless
 
 	sess, err := harness.NewSession(harness.Options{
 		AgentName:    "SunBook Native",
@@ -81,6 +105,8 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		Model:        model,
 		Host:         host,
 		OnEvent: func(ev harness.Event) {
+			outMu.Lock()
+			defer outMu.Unlock()
 			if opts.JSONOutput {
 				_ = enc.Encode(ev)
 				return
@@ -108,16 +134,33 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	if !opts.JSONOutput {
 		fmt.Println()
 	}
+	code := agentExitCode(stopReason, err)
+	if err == nil && code != agentExitOK {
+		fmt.Fprintf(os.Stderr, "[harness] turn stopped: %s\n", stopReason)
+	}
+	return code, err
+}
+
+// agentExitCode maps a turn outcome to the documented --agent-run exit code.
+func agentExitCode(stopReason string, err error) int {
 	if err != nil {
-		return 1, err
+		if errors.Is(err, context.Canceled) {
+			return agentExitIncomplete
+		}
+		return agentExitError
 	}
-	if stopReason == "error" {
-		return 1, nil
+	switch stopReason {
+	case acp.StopReasonEndTurn:
+		return agentExitOK
+	case acp.StopReasonCancelled, acp.StopReasonMaxTurnRequests, acp.StopReasonMaxTokens, acp.StopReasonRefusal:
+		return agentExitIncomplete
+	default:
+		return agentExitError
 	}
-	return 0, nil
 }
 
 func runACPServerCLI(cfg config.Config, autoApprove bool) error {
+	printConfigLoadWarnings(os.Stderr, cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return acpserver.ServeStdio(ctx, acpserver.Options{

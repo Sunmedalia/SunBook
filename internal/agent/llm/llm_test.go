@@ -220,7 +220,7 @@ func TestGeminiStreamAndHeaderAuth(t *testing.T) {
 		gotQuery = r.URL.RawQuery
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, ""+
-			"data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\",\"thoughtSignature\":\"gsig\"},{\"text\":\"Hi!\"},{\"functionCall\":{\"id\":\"gc1\",\"name\":\"list_files\",\"args\":{\"path\":\".\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":20,\"cachedContentTokenCount\":100,\"thoughtsTokenCount\":5}}\n\n")
+			"data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"Hi!\"},{\"functionCall\":{\"id\":\"gc1\",\"name\":\"list_files\",\"args\":{\"path\":\".\"}},\"thoughtSignature\":\"gsig\"}]}}],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":20,\"cachedContentTokenCount\":100,\"thoughtsTokenCount\":5}}\n\n")
 	})
 	var text, think, sig, fnName string
 	usage, stop, err := p.Stream(context.Background(), StreamRequest{
@@ -233,9 +233,12 @@ func TestGeminiStreamAndHeaderAuth(t *testing.T) {
 			text += ev.Text
 		case EventThinkingDelta:
 			think += ev.Text
-			sig += ev.Signature
+			if ev.Signature != "" {
+				t.Errorf("gemini signature must not be emitted as a thinking signature")
+			}
 		case EventToolCallDone:
 			fnName = ev.ToolName
+			sig = ev.Signature
 		}
 	})
 	if err != nil {
@@ -244,7 +247,7 @@ func TestGeminiStreamAndHeaderAuth(t *testing.T) {
 	if gotKey != "AIza-secret-key" || strings.Contains(gotQuery, "AIza") {
 		t.Fatalf("expected key in header only, got key=%q query=%q", gotKey, gotQuery)
 	}
-	if text != "Hi!" || think != "hmm" || sig != "gsig" || fnName != "list_files" || stop != "tool_use" || usage.ReasoningTokens != 5 {
+	if text != "Hi!" || think != "hmm" || sig != "gsig" || fnName != "list_files" || stop != "tool_use" || usage.ReasoningTokens != 5 || usage.OutputTokens != 25 {
 		t.Fatalf("unexpected: text=%q think=%q sig=%q fn=%q stop=%q usage=%+v", text, think, sig, fnName, stop, usage)
 	}
 }

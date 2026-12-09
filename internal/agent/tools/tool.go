@@ -195,7 +195,7 @@ func ShapeOutput(text, scratchDir, tag string, maxBytes int) (shaped string, spi
 			full := filepath.Join(scratchDir, fname)
 			if err := os.WriteFile(full, []byte(text), 0600); err == nil {
 				spillPath = full
-				note += fmt.Sprintf("; full output saved to %s", full)
+				note += fmt.Sprintf("; full output saved to %s (page through it with read_file path=<that path> start_line=N)", full)
 			}
 		}
 	}
