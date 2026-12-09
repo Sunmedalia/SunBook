@@ -195,6 +195,16 @@ func (a *App) setReadOnly(ro bool) {
 	if ro {
 		a.search.bumpReplaceSeq()
 		a.setLSPReadOnly()
+		a.stopACPSession(true)
+		a.resetAgentReview()
+		if a.acp != nil {
+			a.acp.open = false
+			a.acp.maximized = false
+			a.acp.mentionOpen = false
+		}
+		if a.focus == "acp" || a.focus == "acpInput" || a.focus == "agentReview" || a.focus == "agentReviewEdit" {
+			a.focus = "editor"
+		}
 	}
 	a.setGitReadOnly(ro)
 	a.syncWatchDirs()
@@ -239,7 +249,9 @@ func readOnlyBlockedCommand(id string) bool {
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
 		"git.branches", "git.stash", "git.more",
-		"plugins.reviewEdits":
+		"plugins.reviewEdits",
+		"acp.cancel", "acp.mode", "acp.authenticate", "acp.restart",
+		"review.open", "review.workspace", "review.acceptHunk", "review.rejectHunk", "review.acceptFile", "review.rejectFile", "review.editHunk", "review.acceptAll", "review.rejectAll":
 		return true
 	}
 	return false
@@ -438,6 +450,9 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		_ = a.saveSession()
 	}
 	a.resetLSPForWorkspaceSwitch()
+	a.stopACPSession(true)
+	a.resetACPWorkspaceState()
+	a.resetAgentReview()
 	a.resetPluginsForWorkspaceSwitch()
 	a.search.resetForWorkspaceSwitch()
 	a.fileStates = nil

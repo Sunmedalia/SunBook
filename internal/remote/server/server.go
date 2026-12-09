@@ -105,10 +105,31 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 		_ = os.MkdirAll(filepath.Dir(opts.PIDFile), 0700)
 		_ = os.WriteFile(opts.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 	}
+	return startWithListener(parent, opts, token, ln), nil
+}
 
+// StartWithListener launches a headless remote server accepting connections from ln
+// (useful for testing without binding filesystem Unix sockets).
+func StartWithListener(parent context.Context, opts Options, ln net.Listener) (*Server, error) {
+	if ln == nil {
+		return nil, errors.New("listener is required")
+	}
+	if opts.Version == "" {
+		opts.Version = "dev"
+	}
+	if opts.BuildID == "" {
+		opts.BuildID = opts.Version
+	}
+	token, err := prepareToken(opts.Token, opts.TokenFile)
+	if err != nil {
+		return nil, err
+	}
+	return startWithListener(parent, opts, token, ln), nil
+}
+
+func startWithListener(parent context.Context, opts Options, token string, ln net.Listener) *Server {
 	localBackend := workspace.NewLocalBackend()
 	configureServerTools(localBackend, opts.SkipEnvProbe)
-
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
 		opts:      opts,
@@ -138,7 +159,7 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 	}
 
 	go s.acceptLoop()
-	return s, nil
+	return s
 }
 
 // Run starts the server and blocks until SIGINT/SIGTERM, idle timeout, or RPC shutdown.
@@ -349,6 +370,10 @@ type clientSession struct {
 	lspsByStream         map[uint32]*managedLSP
 	openingLSP           map[uint32]*openingLSPState
 	canceledLSPStreams   map[uint32]struct{}
+	acps                 map[uint64]*managedLSP
+	acpsByStream         map[uint32]*managedLSP
+	openingACP           map[uint32]*openingLSPState
+	canceledACPStreams   map[uint32]struct{}
 	tunnels              map[uint32]*managedTunnel
 	watchOpMu            sync.Mutex
 	watcher              *managedWatcher
@@ -375,6 +400,10 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		lspsByStream:         make(map[uint32]*managedLSP),
 		openingLSP:           make(map[uint32]*openingLSPState),
 		canceledLSPStreams:   make(map[uint32]struct{}),
+		acps:                 make(map[uint64]*managedLSP),
+		acpsByStream:         make(map[uint32]*managedLSP),
+		openingACP:           make(map[uint32]*openingLSPState),
+		canceledACPStreams:   make(map[uint32]struct{}),
 		tunnels:              make(map[uint32]*managedTunnel),
 	}
 }
@@ -470,6 +499,17 @@ func (c *clientSession) close() {
 		opening = append(opening, op)
 	}
 	clear(c.canceledLSPStreams)
+	acps := make([]*managedLSP, 0, len(c.acps))
+	for _, a := range c.acps {
+		acps = append(acps, a)
+	}
+	clear(c.acps)
+	clear(c.acpsByStream)
+	for _, op := range c.openingACP {
+		op.canceled = true
+		opening = append(opening, op)
+	}
+	clear(c.canceledACPStreams)
 	tunnels := make([]*managedTunnel, 0, len(c.tunnels))
 	for _, tun := range c.tunnels {
 		tunnels = append(tunnels, tun)
@@ -493,6 +533,9 @@ func (c *clientSession) close() {
 	}
 	for _, l := range lsps {
 		l.stop()
+	}
+	for _, a := range acps {
+		a.stop()
 	}
 	for _, tun := range tunnels {
 		tun.stop()

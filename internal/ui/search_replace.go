@@ -354,10 +354,12 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 				failed++
 				continue
 			}
+			a.recordSelfWrite(doc.Path, []byte(doc.Buffer.String()))
 			if err := doc.Save(false); err != nil {
 				failed++
 				continue
 			}
+			a.recordSelfWriteDoc(doc)
 			delete(a.fileStates, doc)
 			a.invalidatePickerPreview(doc.Path)
 			a.notifyDocLSPSaved(doc)
@@ -386,6 +388,9 @@ func (a *App) applyWorkspaceReplace(plan workspaceReplacePlan, includeDirtyInMem
 	}
 
 	if len(closedBatch) > 0 {
+		for _, bf := range closedBatch {
+			a.recordSelfWrite(bf.Path, bf.Content)
+		}
 		outcomes, err := a.workspace().BatchReplaceWrite(a.ctx, closedBatch)
 		if err != nil {
 			failed += len(closedBatch)

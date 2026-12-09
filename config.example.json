@@ -74,6 +74,33 @@
   },
   "pluginUseGHProxy": false,
   "plugins": {},
+  "defaultAgent": "claude",
+  "agents": {
+    "claude": {
+      "name": "Claude Code (ACP)",
+      "command": "claude-code-acp",
+      "args": [],
+      "sensitiveFilePolicy": "confirm",
+      "permissionTimeoutSec": 600
+    },
+    "gemini": {
+      "name": "Gemini CLI (ACP)",
+      "command": "gemini",
+      "args": [
+        "--experimental-acp"
+      ]
+    },
+    "codex": {
+      "name": "Codex (ACP)",
+      "command": "codex-acp",
+      "args": []
+    }
+  },
+  "agentReview": {
+    "autoSaveOnReject": true,
+    "autoAttachContext": true,
+    "defaultViewMode": "unified"
+  },
   "ssh": {
     "binary": "ssh",
     "serverDownload": "auto",

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/remote/askpass"
 	"sunbook/internal/remote/sshcfg"
@@ -600,6 +601,12 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 				if detail == "" {
 					a.notify("Reconnected to SSH: " + rb.Target().Authority())
 					a.bumpWorkspaceGeneration()
+					if a.acp != nil && a.acp.state == acp.StateError && a.acp.lastSessionID != "" {
+						a.appendACPSystemBlock("SSH reconnected · resuming session via ACP: Restart / Reconnect Agent")
+						if a.acp.open && !a.readOnly {
+							a.startACPSession(true)
+						}
+					}
 				}
 				if a.watcher == nil && a.cfg.EffectiveSSHRemoteWatcher() {
 					a.initWorkspaceWatcher()
@@ -752,6 +759,12 @@ func (a *App) reconnectRemote() {
 				return
 			}
 			a.notify("Reconnected to " + rb.Target().Authority())
+			if a.acp != nil && a.acp.state == acp.StateError && a.acp.lastSessionID != "" {
+				a.appendACPSystemBlock("SSH reconnected · resuming session via ACP: Restart / Reconnect Agent")
+				if a.acp.open && !a.readOnly {
+					a.startACPSession(true)
+				}
+			}
 			a.scanTree()
 			a.refreshGit()
 		})

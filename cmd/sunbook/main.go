@@ -523,12 +523,15 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				return
 			}
 			s.UpdateState(daemon.StateSnapshot{
-				Root:           snap.Root,
-				Attached:       snap.Attached,
-				OpenDocs:       snap.OpenDocs,
-				DirtyDocs:      snap.DirtyDocs,
-				Terminals:      snap.Terminals,
-				ForwardedPorts: snap.ForwardedPorts,
+				Root:               snap.Root,
+				Attached:           snap.Attached,
+				OpenDocs:           snap.OpenDocs,
+				DirtyDocs:          snap.DirtyDocs,
+				Terminals:          snap.Terminals,
+				ForwardedPorts:     snap.ForwardedPorts,
+				ActiveAgents:       snap.ActiveAgents,
+				PendingPermissions: snap.PendingPermissions,
+				PendingReviews:     snap.PendingReviews,
 			})
 		},
 		OnShutdownBegin: func() {
@@ -662,7 +665,7 @@ func runListDaemons(cfgPath string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tROOT")
+	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tAGENTS\tROOT")
 	for _, info := range list {
 		state := "background"
 		if info.Attached {
@@ -672,7 +675,18 @@ func runListDaemons(cfgPath string) error {
 		if info.DirtyDocs > 0 {
 			docs = fmt.Sprintf("%d (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, info.Root)
+		agents := fmt.Sprintf("%d", info.ActiveAgents)
+		var extra []string
+		if info.PendingPermissions > 0 {
+			extra = append(extra, fmt.Sprintf("%d perm", info.PendingPermissions))
+		}
+		if info.PendingReviews > 0 {
+			extra = append(extra, fmt.Sprintf("%d review", info.PendingReviews))
+		}
+		if len(extra) > 0 {
+			agents += " (" + strings.Join(extra, ", ") + ")"
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, agents, info.Root)
 	}
 	return tw.Flush()
 }

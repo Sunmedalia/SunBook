@@ -143,11 +143,15 @@ func (a *App) key(e *tcell.EventKey) {
 			return
 		}
 	}
-	if a.focus == "gitMessage" && name == "ctrl+j" {
-		a.gitInputKey(e, name)
+	if (a.focus == "gitMessage" || a.focus == "acpInput") && name == "ctrl+j" {
+		if a.focus == "acpInput" {
+			a.acpInputKey(e, name)
+		} else {
+			a.gitInputKey(e, name)
+		}
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" || id == "acp.toggle" {
 		a.execute(id)
 		return
 	}
@@ -179,12 +183,37 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitLogKey(e, name)
 		return
 	}
+	if a.focus == "acpInput" || a.focus == "acp" {
+		if a.prefix != "" {
+			id := a.bindings[a.prefix+" "+name]
+			a.prefix = ""
+			if id != "" {
+				a.execute(id)
+				return
+			}
+		}
+		if name == "ctrl+k" {
+			a.prefix = name
+			a.notify(name + " …")
+			return
+		}
+		if a.focus == "acpInput" {
+			a.acpInputKey(e, name)
+		} else {
+			a.acpTranscriptKey(name)
+		}
+		return
+	}
 	if a.focus == "markdown" {
 		a.pluginSplitKey(e, name)
 		return
 	}
 	if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 		a.comparisonKey(e, name)
+		return
+	}
+	if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "agentReviewEdit" || a.focus == "editor") {
+		a.agentReviewKey(e, name)
 		return
 	}
 	if a.focus == "git" && (name == "ctrl+f" || name == "/") {
@@ -1329,6 +1358,8 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		switch a.drag {
 		case "sidebar":
 			a.sidebarWidth = max(20, x-a.sideRect.X)
+		case "acpDivider":
+			a.dragACPDivider(x)
 		case "paneDivider":
 			a.dragPaneDividerTo(x, y)
 		case "markdownSplit":
@@ -1437,6 +1468,12 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	if a.sidebar && a.sideRect.contains(x, y) {
 		a.sidebarMouse(e, fresh, wheel)
+		return
+	}
+	if a.acpMouse(x, y, wheel, press, fresh) {
+		return
+	}
+	if a.agentReviewMouse(x, y, wheel, fresh) {
 		return
 	}
 	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.

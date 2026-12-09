@@ -260,6 +260,9 @@ type Config struct {
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
+	Agents                     map[string]AgentConfig               `json:"agents,omitempty"`
+	DefaultAgent               string                               `json:"defaultAgent,omitempty"`
+	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	Formatters                 map[string]FormatterConfig           `json:"formatters,omitempty"`
 	FormatByLang               map[string]FormatRule                `json:"formatByLanguage,omitempty"`
 	SSH                        SSHConfig                            `json:"ssh,omitempty"`
@@ -278,7 +281,7 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
+	}, Agents: DefaultAgents(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -306,12 +309,14 @@ func Load(path string) (Config, error) {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server and formatter overrides with their defaults.
+	// JSON replaces map values, so merge server, agent, and formatter overrides with their defaults.
 	defaults := Default().Servers
+	defaultAgents := DefaultAgents()
 	defaultFormatters := DefaultFormatters()
 	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
 		Servers      map[string]json.RawMessage `json:"servers"`
+		Agents       map[string]json.RawMessage `json:"agents"`
 		Formatters   map[string]json.RawMessage `json:"formatters"`
 		FormatByLang map[string]json.RawMessage `json:"formatByLanguage"`
 		Theme        json.RawMessage            `json:"theme"`
@@ -352,6 +357,20 @@ func Load(path string) (Config, error) {
 			}
 		}
 		c.Servers[key] = server
+	}
+	if len(partial.Agents) > 0 {
+		merged := DefaultAgents()
+		for key, raw := range partial.Agents {
+			agent := defaultAgents[key]
+			if err = json.Unmarshal(raw, &agent); err != nil {
+				return c, fmt.Errorf("agents.%s: %w", key, err)
+			}
+			merged[key] = agent
+		}
+		c.Agents = merged
+	}
+	if err = c.normalizeAgents(); err != nil {
+		return c, err
 	}
 	mergedFormatters := DefaultFormatters()
 	for key, raw := range partial.Formatters {
@@ -930,6 +949,23 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 	}
 	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
 	out += fmt.Sprintf("Copy sheet:     %s\n", c.EffectiveCopyModeNativeSheet())
+	out += "\nACP Agents (optional; run in trusted workspaces):\n"
+	for _, id := range SortedAgentIDs(c.Agents) {
+		ag := c.Agents[id]
+		if ag.Disabled {
+			out += fmt.Sprintf("  %-25s disabled\n", id)
+			continue
+		}
+		res, e := r.Resolve(toolpath.ResolveRequest{
+			ToolID:  "acp:" + id,
+			Primary: toolpath.Candidate{Command: ag.Command},
+		})
+		p := "not found (optional)"
+		if e == nil {
+			p = fmt.Sprintf("%s %s", res.Path, res.Tag())
+		}
+		out += fmt.Sprintf("  %-25s %s (%s)\n", id, p, ag.Command)
+	}
 	out += "\nInstall missing tools via F1 -> Tools: Manage Language Servers & Tools, or add extraPaths in config.json.\n"
 	return out
 }

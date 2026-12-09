@@ -227,6 +227,14 @@ func SaveTrustedFolders(path string, folders []string) error {
 	return saveSettings(path, map[string]any{"trustedFolders": folders})
 }
 
+func SaveDefaultAgent(path, agentID string) error {
+	return saveSettings(path, map[string]any{"defaultAgent": strings.TrimSpace(agentID)})
+}
+
+func SaveAgentReview(path string, review AgentReviewConfig) error {
+	return saveSettings(path, map[string]any{"agentReview": review})
+}
+
 func SaveExtraPaths(path string, paths []string) error {
 	if paths == nil {
 		paths = []string{}

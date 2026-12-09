@@ -50,6 +50,8 @@ func (a *App) nextWake(now time.Time) time.Time {
 		}
 	}
 	add(a.nextGitUXWake(now))
+	add(a.nextACPWake())
+	add(a.nextReviewWake())
 	if !a.isDetached() {
 		add(a.nextPluginStatusBarWake(now))
 		add(a.nextPluginPopoverWake(now))
@@ -78,6 +80,8 @@ func (a *App) runScheduled(now time.Time) {
 		p.Due = zeroTime
 		a.invalidate()
 	}
+	a.flushACPScheduled(now)
+	a.flushReviewEditRecompute(false)
 	if !a.nextPluginScan.IsZero() && !now.Before(a.nextPluginScan) {
 		a.nextPluginScan = now.Add(30 * time.Second)
 		a.refreshPlugins()
@@ -85,6 +89,10 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.watchGitDue.IsZero() && !now.Before(a.watchGitDue) {
 		a.watchGitDue = zeroTime
 		a.refreshGit()
+		a.maybeProbeTerminalAgentAsync()
+		if name, src, active := a.detectActiveExternalAgent(); active {
+			a.syncGitAgentChangesAsync(src, name, false)
+		}
 	}
 	if !a.watchTreeDue.IsZero() && !now.Before(a.watchTreeDue) {
 		a.watchTreeDue = zeroTime
@@ -125,6 +133,9 @@ func (a *App) runScheduled(now time.Time) {
 			}
 			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
 				a.refreshTerminalMetadata()
+			}
+			if len(a.terminals) > 0 || (a.agentReview != nil && a.agentReview.ActiveTerminalAgent != "") {
+				a.maybeProbeTerminalAgentAsync()
 			}
 		}
 	}

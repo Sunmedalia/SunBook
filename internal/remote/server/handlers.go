@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -529,6 +530,21 @@ func (c *clientSession) dispatch(ctx context.Context, req *jsonrpc2.Request) (an
 			return nil, err
 		}
 		c.closeLSP(p.ID, p.StreamID)
+		return protocol.BoolResult{Value: true}, nil
+
+	case protocol.MethodACPOpen:
+		var p protocol.ACPOpenParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		return c.openACP(p)
+
+	case protocol.MethodACPClose:
+		var p protocol.ACPCloseParams
+		if err := unmarshalParams(req, &p); err != nil {
+			return nil, err
+		}
+		c.closeACP(p.ID, p.StreamID)
 		return protocol.BoolResult{Value: true}, nil
 
 	case protocol.MethodFormatRuff:
@@ -1220,6 +1236,259 @@ func (c *clientSession) closeLSP(id uint64, streamID uint32) {
 	c.mu.Unlock()
 }
 
+func isUnsafeRemoteEnvKey(k string) bool {
+	u := strings.ToUpper(strings.TrimSpace(k))
+	switch u {
+	case "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "BASH_ENV", "ENV", "ZDOTDIR", "IFS", "PROMPT_COMMAND":
+		return true
+	}
+	return strings.HasPrefix(u, "DYLD_") || strings.HasPrefix(u, "LD_")
+}
+
+func (c *clientSession) openACP(p protocol.ACPOpenParams) (protocol.ACPOpenResult, error) {
+	if p.StreamID == 0 || strings.TrimSpace(p.Command) == "" {
+		return protocol.ACPOpenResult{}, errors.New("invalid acp.open parameters")
+	}
+	if strings.ContainsRune(p.Command, 0) || !utf8.ValidString(p.Command) {
+		return protocol.ACPOpenResult{}, errors.New("invalid acp command")
+	}
+	if strings.HasPrefix(p.Command, "./") || strings.HasPrefix(p.Command, "../") || strings.Contains(p.Command, "/../") {
+		return protocol.ACPOpenResult{}, errors.New("relative traversal acp command is not allowed")
+	}
+	var rootDir string
+	if p.Root != "" {
+		if strings.ContainsRune(p.Root, 0) || !utf8.ValidString(p.Root) || !filepath.IsAbs(p.Root) {
+			return protocol.ACPOpenResult{}, errors.New("invalid acp root path")
+		}
+		rootDir = filepath.Clean(p.Root)
+		if info, err := os.Stat(rootDir); err != nil || !info.IsDir() {
+			return protocol.ACPOpenResult{}, fmt.Errorf("invalid acp root directory: %s", rootDir)
+		}
+	}
+	for k, v := range p.Env {
+		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
+			return protocol.ACPOpenResult{}, fmt.Errorf("invalid acp env variable %q", k)
+		}
+		if isUnsafeRemoteEnvKey(k) {
+			return protocol.ACPOpenResult{}, fmt.Errorf("disallowed acp env variable %q", k)
+		}
+	}
+
+	actx, cancel := context.WithCancel(c.ctx)
+	op := &openingLSPState{cancel: cancel, done: make(chan struct{})}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		cancel()
+		return protocol.ACPOpenResult{}, context.Canceled
+	}
+	if _, canceled := c.canceledACPStreams[p.StreamID]; canceled {
+		delete(c.canceledACPStreams, p.StreamID)
+		c.mu.Unlock()
+		cancel()
+		return protocol.ACPOpenResult{}, context.Canceled
+	}
+	if c.openingACP == nil {
+		c.openingACP = make(map[uint32]*openingLSPState)
+	}
+	if c.acpsByStream == nil {
+		c.acpsByStream = make(map[uint32]*managedLSP)
+	}
+	c.openingACP[p.StreamID] = op
+	c.mu.Unlock()
+
+	openingCleared := false
+	finishOpening := func() {
+		if !openingCleared {
+			openingCleared = true
+			c.mu.Lock()
+			if c.openingACP[p.StreamID] == op {
+				delete(c.openingACP, p.StreamID)
+			}
+			c.mu.Unlock()
+		}
+		close(op.done)
+	}
+	defer finishOpening()
+
+	st, err := c.mux.GetOrCreateStream(p.StreamID)
+	if err != nil {
+		cancel()
+		return protocol.ACPOpenResult{}, err
+	}
+	if st.IsRemoteClosed() || actx.Err() != nil {
+		cancel()
+		_ = st.Close()
+		return protocol.ACPOpenResult{}, context.Canceled
+	}
+	cmd := exec.CommandContext(actx, p.Command, p.Args...)
+	if rootDir != "" {
+		cmd.Dir = rootDir
+	}
+	if len(p.Env) > 0 {
+		env := append([]string(nil), os.Environ()...)
+		for k, v := range p.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+	setProcessGroup(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		_ = st.Close()
+		return protocol.ACPOpenResult{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		cancel()
+		_ = st.Close()
+		return protocol.ACPOpenResult{}, err
+	}
+	stderrWriter := newRemoteStderrWriter(p.StreamID, c, protocol.NotifyACPStderr)
+	cmd.Stderr = stderrWriter
+	if err := cmd.Start(); err != nil {
+		stderrWriter.Close()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		cancel()
+		_ = st.Close()
+		return protocol.ACPOpenResult{}, err
+	}
+
+	c.mu.Lock()
+	aborted := c.closed || op.canceled || actx.Err() != nil || st.IsRemoteClosed()
+	if aborted {
+		if c.openingACP[p.StreamID] == op {
+			delete(c.openingACP, p.StreamID)
+		}
+		openingCleared = true
+		c.mu.Unlock()
+		cancel()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = st.Close()
+		var pid int
+		if cmd.Process != nil {
+			pid = cmd.Process.Pid
+			signalProcessGroupKILL(pid)
+			_ = cmd.Process.Kill()
+		}
+		waitDone := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(waitDone)
+		}()
+		waitProcessGroupGone(pid, waitDone, 500*time.Millisecond)
+		stderrWriter.Close()
+		return protocol.ACPOpenResult{}, context.Canceled
+	}
+	c.nextID++
+	id := c.nextID
+	ma := &managedLSP{
+		id:       id,
+		streamID: p.StreamID,
+		cmd:      cmd,
+		stream:   st,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		stopped:  make(chan struct{}),
+	}
+	c.acps[id] = ma
+	c.acpsByStream[p.StreamID] = ma
+	if c.openingACP[p.StreamID] == op {
+		delete(c.openingACP, p.StreamID)
+	}
+	openingCleared = true
+	c.mu.Unlock()
+
+	go func() {
+		_, _ = io.Copy(stdin, st)
+		_ = stdin.Close()
+		ma.stop()
+	}()
+	go func() {
+		_, _ = io.Copy(st, stdout)
+		_ = cmd.Wait()
+		stderrWriter.Close()
+		close(ma.done)
+		ma.stop()
+		c.mu.Lock()
+		if c.acps[id] == ma {
+			delete(c.acps, id)
+		}
+		if c.acpsByStream[p.StreamID] == ma {
+			delete(c.acpsByStream, p.StreamID)
+		}
+		c.mu.Unlock()
+	}()
+
+	return protocol.ACPOpenResult{ID: id}, nil
+}
+
+func (c *clientSession) closeACP(id uint64, streamID uint32) {
+	if id != 0 {
+		c.mu.Lock()
+		ma := c.acps[id]
+		if ma != nil {
+			delete(c.acps, id)
+			if c.acpsByStream[ma.streamID] == ma {
+				delete(c.acpsByStream, ma.streamID)
+			}
+		}
+		c.mu.Unlock()
+		if ma != nil {
+			ma.stop()
+		}
+		return
+	}
+	if streamID == 0 {
+		return
+	}
+	c.mu.Lock()
+	if ma := c.acpsByStream[streamID]; ma != nil {
+		delete(c.acpsByStream, streamID)
+		if c.acps[ma.id] == ma {
+			delete(c.acps, ma.id)
+		}
+		c.mu.Unlock()
+		ma.stop()
+		return
+	}
+	if op := c.openingACP[streamID]; op != nil {
+		op.canceled = true
+		cancel := op.cancel
+		done := op.done
+		c.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		<-done
+		c.mu.Lock()
+		ma := c.acpsByStream[streamID]
+		if ma != nil {
+			delete(c.acpsByStream, streamID)
+			if c.acps[ma.id] == ma {
+				delete(c.acps, ma.id)
+			}
+		}
+		c.mu.Unlock()
+		if ma != nil {
+			ma.stop()
+		}
+		return
+	}
+	if c.canceledACPStreams == nil {
+		c.canceledACPStreams = make(map[uint32]struct{})
+	}
+	if len(c.canceledACPStreams) >= 256 {
+		clear(c.canceledACPStreams)
+	}
+	c.canceledACPStreams[streamID] = struct{}{}
+	c.mu.Unlock()
+}
+
 func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResult, error) {
 	if p.StreamID == 0 {
 		return protocol.PTYOpenResult{}, errors.New("invalid pty.open streamID")
@@ -1231,13 +1500,14 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	shell := strings.TrimSpace(p.Shell)
 	if shell == "" {
 		shell = defaultShell()
-	}
-	if _, err := exec.LookPath(shell); err != nil {
-		shell = defaultShell()
+	} else if len(p.Args) == 0 {
+		if _, err := exec.LookPath(shell); err != nil {
+			shell = defaultShell()
+		}
 	}
 	w := max(1, p.Width)
 	h := max(1, p.Height)
-	cmd := exec.Command(shell)
+	cmd := exec.Command(shell, p.Args...)
 	if p.Dir != "" {
 		cmd.Dir = p.Dir
 	}
@@ -1254,6 +1524,13 @@ func (c *clientSession) openPTY(p protocol.PTYOpenParams) (protocol.PTYOpenResul
 	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=SunBook")
 	if !hasPiOSC52 {
 		cmd.Env = append(cmd.Env, "PI_CLIPBOARD_OSC52=1")
+	}
+	for _, kv := range p.Env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) || isUnsafeRemoteEnvKey(k) {
+			continue
+		}
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	ptmx, err := startServerPTY(cmd, w, h)
 	if err != nil {
@@ -1363,6 +1640,7 @@ const (
 type remoteLSPStderrWriter struct {
 	streamID uint32
 	session  *clientSession
+	method   string
 
 	mu       sync.Mutex
 	pending  []byte
@@ -1376,9 +1654,14 @@ type remoteLSPStderrWriter struct {
 }
 
 func newRemoteLSPStderrWriter(streamID uint32, session *clientSession) *remoteLSPStderrWriter {
+	return newRemoteStderrWriter(streamID, session, protocol.NotifyLSPStderr)
+}
+
+func newRemoteStderrWriter(streamID uint32, session *clientSession, method string) *remoteLSPStderrWriter {
 	w := &remoteLSPStderrWriter{
 		streamID: streamID,
 		session:  session,
+		method:   method,
 		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
@@ -1440,7 +1723,11 @@ func (w *remoteLSPStderrWriter) flushChunks(force bool) {
 		w.winBytes += n
 		w.mu.Unlock()
 
-		w.session.notify(protocol.NotifyLSPStderr, protocol.LSPStderrNotification{
+		notifyMethod := w.method
+		if notifyMethod == "" {
+			notifyMethod = protocol.NotifyLSPStderr
+		}
+		w.session.notify(notifyMethod, protocol.LSPStderrNotification{
 			StreamID: w.streamID,
 			Data:     strings.ToValidUTF8(chunk, "\ufffd"),
 		})

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -620,6 +621,10 @@ func (l *LocalBackend) StartLSPWithOptions(ctx context.Context, root string, ser
 		ExtraPaths:    opts.ExtraPaths,
 		ToolOverrides: opts.ToolOverrides,
 	}, onDiagnostics, onMessage)
+}
+
+func (l *LocalBackend) StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error) {
+	return acp.Start(ctx, opts, handler)
 }
 
 type limitedBuffer struct {

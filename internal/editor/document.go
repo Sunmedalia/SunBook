@@ -93,15 +93,24 @@ func OpenWith(store FileStore, path string) (*Document, error) {
 		diskState: state,
 		store:     store,
 	}
-	d.BOM = bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	if d.BOM {
-		data = data[3:]
-	}
-	d.CRLF = bytes.Contains(data, []byte("\r\n"))
-	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	s, bom, crlf := DecodeText(data)
+	d.BOM = bom
+	d.CRLF = crlf
 	d.Buffer = text.New(s)
 	d.saved = s
 	return d, nil
+}
+
+// DecodeText converts valid UTF-8 file bytes into normalized LF editor text
+// while reporting UTF-8 BOM and CRLF metadata without leaking the BOM into the
+// buffer text.
+func DecodeText(data []byte) (decoded string, bom, crlf bool) {
+	bom = bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	if bom {
+		data = data[3:]
+	}
+	crlf = bytes.Contains(data, []byte("\r\n"))
+	return strings.ReplaceAll(string(data), "\r\n", "\n"), bom, crlf
 }
 func (d *Document) Dirty() bool {
 	c := d.dirty
@@ -161,6 +170,35 @@ func (d *Document) SaveText(s string, force bool) error {
 		d.Buffer.BreakUndoGroup()
 	}
 	return nil
+}
+
+// SyncCleanDiskState updates d's saved text and disk metadata after an external
+// synchronized write (such as ACP fs/write_text_file applied onto a clean open
+// buffer) so d stays clean and file polling does not report a spurious conflict
+// while preserving the buffer's Undo history.
+func (d *Document) SyncCleanDiskState(savedText string, state DiskState, exists bool) {
+	if d == nil {
+		return
+	}
+	d.saved = savedText
+	d.diskHash = state.Hash
+	d.diskState = state
+	d.Exists = exists
+	d.saveGeneration++
+	if d.Buffer != nil {
+		d.Buffer.BreakUndoGroup()
+	}
+}
+
+// UpdateDiskState refreshes d's observed on-disk hash/metadata without clearing
+// d.Dirty() when d already carries unsaved user edits.
+func (d *Document) UpdateDiskState(state DiskState, exists bool) {
+	if d == nil {
+		return
+	}
+	d.diskHash = state.Hash
+	d.diskState = state
+	d.Exists = exists
 }
 
 type View struct {

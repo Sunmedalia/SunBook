@@ -151,6 +151,12 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 		a.comparison.Pane, a.focus = bar.Group, "diff"
 	case "pluginPreview":
 		a.focus = "markdown"
+	case "acp":
+		a.focus = "acp"
+		if a.acp != nil {
+			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))
+			a.acp.autoFollow = *bar.Top >= maxTop
+		}
 	case "terminal":
 		if bar.PaneID != 0 {
 			if p := a.findPane(bar.PaneID); p != nil {
@@ -189,6 +195,13 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 	if bar.Kind == "pluginPreview" {
 		if preview := a.pluginPreview(); preview != nil {
 			a.onPluginPreviewScrolled(preview)
+		}
+		return
+	}
+	if bar.Kind == "acp" {
+		if a.acp != nil {
+			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))
+			a.acp.autoFollow = *bar.Top >= maxTop
 		}
 		return
 	}

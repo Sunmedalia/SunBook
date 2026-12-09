@@ -365,6 +365,14 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REMOTE"
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
+	case "acp":
+		focus = "ACP"
+	case "acpInput":
+		focus = "ACP INPUT"
+	case "agentReview":
+		focus = "REVIEW"
+	case "agentReviewEdit":
+		focus = "REVIEW EDIT"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():
@@ -574,6 +582,39 @@ func (a *App) drawStatus(width, y int) {
 		a.put(badgeX, y, badgeW, badge, badgeStyle)
 		a.registerButton(button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
+	}
+	if permN := a.acpPendingPermissionCount(); permN > 0 {
+		pLbl := fmt.Sprintf(" ⚠ ACP: %d perm ", permN)
+		pw := text.Width(pLbl, 4)
+		if pw > 0 && badgeX+pw < rightX-1 {
+			a.put(badgeX, y, pw, pLbl, style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, pw, 1}, Command: "acp.permission", Hint: "Pending ACP permission approval · click or Ctrl+K P"})
+			badgeX += pw + 1
+		}
+	} else if a.acp != nil && a.acp.state.Active() {
+		aLbl := "✦ ACP"
+		if a.acp.state.Busy() {
+			aLbl = "✦ ACP…"
+		}
+		aw := text.Width(aLbl, 4)
+		if aw > 0 && badgeX+aw < rightX-1 {
+			aStyle := style.Foreground(a.colors.success)
+			if a.acp.state.Busy() {
+				aStyle = style.Foreground(a.accent.GetForeground()).Bold(true)
+			}
+			a.put(badgeX, y, aw, aLbl, aStyle)
+			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, aw, 1}, Command: "acp.toggle", Hint: "Toggle ACP Agent Panel (Ctrl+Shift+A)"})
+			badgeX += aw + 2
+		}
+	}
+	if sum := a.reviewSummary(); sum.PendingFiles > 0 {
+		rLbl := fmt.Sprintf(" ✦ Review: %d (+%d -%d) ", sum.PendingFiles, sum.Added, sum.Removed)
+		rw := text.Width(rLbl, 4)
+		if rw > 0 && badgeX+rw < rightX-1 {
+			a.put(badgeX, y, rw, rLbl, style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true))
+			a.buttons = append(a.buttons, button{rect: rect{badgeX, y, rw, 1}, Command: "review.open", Hint: "Open multi-file Agent Diff Review (Ctrl+K R)"})
+			badgeX += rw + 1
+		}
 	}
 	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
 	if prog := a.lspProgressLabel(); prog != "" && statusRightX-badgeX >= 10 {

@@ -304,6 +304,31 @@ func (a *App) registerCommands() {
 			a.notify("Detecting remote listening ports…")
 		}},
 		{"remote.toggleWatcher", "Remote-SSH: Toggle Remote File Watcher", "", a.toggleRemoteWatcher},
+		{"activity.acp", "Activity: Toggle ACP Agent Panel", "", a.toggleACPPanel},
+		{"acp.toggle", "ACP: Toggle Agent Panel", "ctrl+shift+a", a.toggleACPPanel},
+		{"acp.chooseAgent", "ACP: Select / Connect Agent…", "", a.chooseACPAgent},
+		{"acp.restart", "ACP: Restart / Reconnect Agent", "", a.restartACPSession},
+		{"acp.newSession", "ACP: New Session", "", a.newACPSession},
+		{"acp.cancel", "ACP: Cancel Current Turn", "", a.cancelACPTurn},
+		{"acp.mode", "ACP: Switch Session Mode…", "", a.chooseACPMode},
+		{"acp.authenticate", "ACP: Authenticate Agent…", "", a.authenticateACPAgent},
+		{"acp.permission", "ACP: Show Pending Permission Request", "ctrl+k p", a.openACPPermissionOverlay},
+		{"acp.resetApprovals", "ACP: Reset Session Approval Rules", "", a.resetACPApprovals},
+		{"acp.logs", "ACP: View Agent Stderr Logs", "", a.showACPStderr},
+		{"acp.close", "ACP: Hide Agent Panel", "", a.closeACPPanel},
+		{"review.open", "Agent Review: Open Multi-File Diff Review", "ctrl+k r", a.openAgentReview},
+		{"review.workspace", "Agent Review: Review All Workspace Changes", "", a.openWorkspaceChangesReview},
+		{"review.snapshotBaseline", "Agent Review: Snapshot Pre-Edit Baseline", "", a.snapshotReviewBaseline},
+		{"review.baseline", "Agent Review: Switch Diff Baseline (Turn / HEAD / INDEX)", "", a.reviewCycleBaseline},
+		{"review.acceptHunk", "Agent Review: Accept Current Hunk", "", a.reviewAcceptCurrentHunk},
+		{"review.rejectHunk", "Agent Review: Reject Current Hunk", "", a.reviewRejectCurrentHunk},
+		{"review.acceptFile", "Agent Review: Accept Current File", "", a.reviewAcceptCurrentFile},
+		{"review.rejectFile", "Agent Review: Reject Current File", "", a.reviewRejectCurrentFile},
+		{"review.editHunk", "Agent Review: Edit Current Hunk In-Place", "", func() { a.enterReviewInlineEdit(-1) }},
+		{"review.acceptAll", "Agent Review: Accept All Changes", "", a.reviewAcceptAll},
+		{"review.rejectAll", "Agent Review: Reject All Changes", "", a.reviewRejectAll},
+		{"review.toggleMode", "Agent Review: Toggle Unified / Side-by-Side", "", a.reviewToggleViewMode},
+		{"review.close", "Agent Review: Close Review", "", a.closeAgentReview},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
@@ -971,6 +996,14 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "gitMessage" || a.focus == "gitFilter" {
 		a.insertGitInput(s)
+		return
+	}
+	if a.focus == "acpInput" {
+		a.acpInsertText(s)
+		return
+	}
+	if a.focus == "agentReviewEdit" {
+		a.reviewPasteText(s)
 		return
 	}
 	if a.comparing() {

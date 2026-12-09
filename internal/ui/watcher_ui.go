@@ -198,6 +198,9 @@ func (a *App) syncWatchDirs() {
 			addDir(filepath.Dir(d.Path))
 		}
 	}
+	for _, hintDir := range a.reviewExtraWatchDirs() {
+		addDir(hintDir)
+	}
 	if a.root != "" {
 		for cur := filepath.Clean(a.root); ; {
 			addDir(cur)
@@ -374,6 +377,9 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			a.scheduleWatchGitRefresh()
 		}
 		a.scheduleWatchTreeRefresh()
+		if name, src, active := a.detectActiveExternalAgent(); active {
+			a.syncGitAgentChangesAsync(src, name, false)
+		}
 		return
 	}
 	if len(batch.Events) == 0 {
@@ -422,6 +428,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		createdPaths []string
 		removedPaths []string
 		lspEvents    []lsp.FileEvent
+		reviewEvents []workspace.WatchEvent
 	)
 
 	for _, ev := range batch.Events {
@@ -522,6 +529,7 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 				lspEvents = append(lspEvents, lsp.FileEvent{URI: a.lspURI(clean), Type: ct})
 				a.invalidateDirSymbols(a.pathDir(clean))
 			}
+			reviewEvents = append(reviewEvents, workspace.WatchEvent{Path: clean, Op: ev.Op})
 		}
 	}
 
@@ -548,6 +556,9 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 	if len(lspEvents) > 0 {
 		a.dispatchLSPWatchedFiles(lspEvents)
+	}
+	if len(reviewEvents) > 0 {
+		a.onExternalWatchEvents(reviewEvents)
 	}
 }
 

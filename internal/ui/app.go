@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/review"
 	"sunbook/internal/syntax"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
@@ -133,6 +135,10 @@ type App struct {
 	localTools        *toolpath.Resolver
 	toolProbeDisabled bool
 	remote            *remoteUIState
+	acp               *acpState
+	agentReview       *agentReviewState
+	selfWritesMu      sync.Mutex
+	selfWrites        *review.SelfWriteTracker
 	localRoot         string
 	root              string
 	readOnly          bool
@@ -670,6 +676,7 @@ func (a *App) Close() {
 	}
 	a.updater.close()
 	a.closeLSP()
+	a.stopACPSessionSync(true)
 	a.closeTerminals()
 	for _, st := range a.syntaxDocs {
 		st.closed = true
@@ -707,7 +714,7 @@ func (a *App) openFile(path string, preview bool) error {
 func (a *App) openNavigate(path string) error {
 	resolved := a.resolveOpenDocPath(path)
 	for _, d := range a.docs {
-		if d.Path == resolved {
+		if d.Path == resolved || sameCanonicalPath(d.Path, resolved) {
 			a.activate(d)
 			return nil
 		}
@@ -719,7 +726,7 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 	targetPane := a.ensurePaneTree()
 	ws := a.workspace()
 	for _, d := range a.docs {
-		if d.Path == path {
+		if d.Path == path || sameCanonicalPath(d.Path, path) {
 			wasPreview := a.isPreviewDoc(d)
 			if !preview {
 				a.keepDocument(d)
@@ -731,9 +738,17 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 			return nil
 		}
 	}
-	d, e := editor.OpenWith(ws.FileStore(), path)
-	if e != nil {
-		return e
+	var (
+		d *editor.Document
+		e error
+	)
+	if cached := a.cachedReviewDocForPath(path); cached != nil {
+		d = cached
+	} else {
+		d, e = editor.OpenWith(ws.FileStore(), path)
+		if e != nil {
+			return e
+		}
 	}
 	// Read successfully before replacing a preview. A failed open must leave
 	// the current document and its selection intact.
@@ -1024,6 +1039,7 @@ func (a *App) save(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
+	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, false); e == editor.ErrConflict {
 		a.choose("File changed on disk", []item{{Label: "Reload disk version (discard buffer)", Action: func() {
 			fresh, err := editor.OpenWith(a.workspace().FileStore(), d.Path)
@@ -1053,6 +1069,7 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
+	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, true); e != nil {
 		a.showError(e)
 		return
@@ -1064,6 +1081,7 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 	}
 }
 func (a *App) saved(d *editor.Document) {
+	a.recordSelfWriteDoc(d)
 	delete(a.newFileDirs, d)
 	delete(a.fileStates, d)
 	a.keepDocument(d)
@@ -1247,6 +1265,7 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
 		a.onGitDocumentClosed(d)
+		a.onAgentReviewDocumentClosed(d)
 		a.onEditorFindDocumentClosed(d)
 		a.clearSnippetSessionsForDoc(d)
 		a.onDocHighlightDocumentClosed(d)

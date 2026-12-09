@@ -25,40 +25,46 @@ const (
 )
 
 type Metadata struct {
-	ProtocolVersion int       `json:"protocolVersion"`
-	ID              string    `json:"id"`
-	PID             int       `json:"pid"`
-	Root            string    `json:"root"`
-	ConfigPath      string    `json:"configPath"`
-	SocketPath      string    `json:"socketPath"`
-	Version         string    `json:"version,omitempty"`
-	StartedAt       time.Time `json:"startedAt"`
-	Attached        bool      `json:"attached"`
-	LastAttachedAt  time.Time `json:"lastAttachedAt,omitempty"`
-	OpenDocs        int       `json:"openDocs,omitempty"`
-	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
-	Terminals       int       `json:"terminals,omitempty"`
-	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
+	ProtocolVersion    int       `json:"protocolVersion"`
+	ID                 string    `json:"id"`
+	PID                int       `json:"pid"`
+	Root               string    `json:"root"`
+	ConfigPath         string    `json:"configPath"`
+	SocketPath         string    `json:"socketPath"`
+	Version            string    `json:"version,omitempty"`
+	StartedAt          time.Time `json:"startedAt"`
+	Attached           bool      `json:"attached"`
+	LastAttachedAt     time.Time `json:"lastAttachedAt,omitempty"`
+	OpenDocs           int       `json:"openDocs,omitempty"`
+	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
+	Terminals          int       `json:"terminals,omitempty"`
+	ForwardedPorts     int       `json:"forwardedPorts,omitempty"`
+	ActiveAgents       int       `json:"activeAgents,omitempty"`
+	PendingPermissions int       `json:"pendingPermissions,omitempty"`
+	PendingReviews     int       `json:"pendingReviews,omitempty"`
 }
 
 type Info struct {
-	ID              string
-	PID             int
-	Root            string
-	ConfigPath      string
-	SocketPath      string
-	MetaPath        string
-	Attached        bool
-	OpenDocs        int
-	DirtyDocs       int
-	Terminals       int
-	ForwardedPorts  int
-	StartedAt       time.Time
-	LastAttachedAt  time.Time
-	Version         string
-	ProtocolVersion int
-	SafeShutdown    bool
-	IdleShutdown    bool
+	ID                 string
+	PID                int
+	Root               string
+	ConfigPath         string
+	SocketPath         string
+	MetaPath           string
+	Attached           bool
+	OpenDocs           int
+	DirtyDocs          int
+	Terminals          int
+	ForwardedPorts     int
+	ActiveAgents       int
+	PendingPermissions int
+	PendingReviews     int
+	StartedAt          time.Time
+	LastAttachedAt     time.Time
+	Version            string
+	ProtocolVersion    int
+	SafeShutdown       bool
+	IdleShutdown       bool
 }
 
 // CanonicalPath returns an absolute, clean path with symlinks resolved on the
@@ -466,6 +472,11 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", pingResp.Root, pingResp.ForwardedPorts),
 				}
 			}
+			if pingResp.ActiveAgents > 0 || pingResp.PendingPermissions > 0 {
+				return &ShutdownRefusedError{
+					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", pingResp.Root, pingResp.ActiveAgents, pingResp.PendingPermissions),
+				}
+			}
 		}
 	}
 	remaining := time.Until(deadline)
@@ -590,23 +601,26 @@ func ListInDir(dir string) ([]Info, error) {
 			started = meta.StartedAt
 		}
 		live = append(live, Info{
-			ID:              id,
-			PID:             pid,
-			Root:            CanonicalPath(root),
-			ConfigPath:      CanonicalPath(meta.ConfigPath),
-			SocketPath:      sockPath,
-			MetaPath:        metaPath,
-			Attached:        resp.Attached,
-			OpenDocs:        resp.OpenDocs,
-			DirtyDocs:       resp.DirtyDocs,
-			Terminals:       resp.Terminals,
-			ForwardedPorts:  resp.ForwardedPorts,
-			StartedAt:       started,
-			LastAttachedAt:  meta.LastAttachedAt,
-			Version:         meta.Version,
-			ProtocolVersion: resp.ProtocolVersion,
-			SafeShutdown:    resp.SafeShutdown,
-			IdleShutdown:    resp.IdleShutdown,
+			ID:                 id,
+			PID:                pid,
+			Root:               CanonicalPath(root),
+			ConfigPath:         CanonicalPath(meta.ConfigPath),
+			SocketPath:         sockPath,
+			MetaPath:           metaPath,
+			Attached:           resp.Attached,
+			OpenDocs:           resp.OpenDocs,
+			DirtyDocs:          resp.DirtyDocs,
+			Terminals:          resp.Terminals,
+			ForwardedPorts:     resp.ForwardedPorts,
+			ActiveAgents:       resp.ActiveAgents,
+			PendingPermissions: resp.PendingPermissions,
+			PendingReviews:     resp.PendingReviews,
+			StartedAt:          started,
+			LastAttachedAt:     meta.LastAttachedAt,
+			Version:            meta.Version,
+			ProtocolVersion:    resp.ProtocolVersion,
+			SafeShutdown:       resp.SafeShutdown,
+			IdleShutdown:       resp.IdleShutdown,
 		})
 	}
 	// Clean up orphaned sockets that have no matching metadata file.
@@ -704,6 +718,11 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 	if info.ForwardedPorts > 0 {
 		return &ShutdownRefusedError{
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", info.Root, info.ForwardedPorts),
+		}
+	}
+	if info.ActiveAgents > 0 || info.PendingPermissions > 0 {
+		return &ShutdownRefusedError{
+			Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", info.Root, info.ActiveAgents, info.PendingPermissions),
 		}
 	}
 	return stopDaemonWithOptions(info, false, true, timeout)

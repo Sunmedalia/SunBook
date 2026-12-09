@@ -44,6 +44,7 @@ type ExitInfo struct {
 type StartOptions struct {
 	Shell           string
 	Args            []string
+	Env             []string
 	Dir             string
 	Width, Height   int
 	ScrollbackLines int
@@ -214,6 +215,11 @@ func StartWithOptions(opts StartOptions) (*Session, error) {
 		// SunBook intercepts child OSC 52 writes and syncs them to the active
 		// local/host clipboard (including daemon and web-terminal sessions).
 		env = append(env, "PI_CLIPBOARD_OSC52=1")
+	}
+	for _, kv := range opts.Env {
+		if kv != "" && strings.Contains(kv, "=") && !strings.ContainsRune(kv, 0) {
+			env = append(env, kv)
+		}
 	}
 
 	rw, f, cmd, local, err := startLocalPTY(shell, opts.Args, opts.Dir, env, w, h)
