@@ -19,7 +19,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 
 | 领域 | 亮点能力 |
 | --- | --- |
-| **原生 AI Agent 与审阅** | 内置纯 Go **Native Coding Agent & Harness**（支持 Anthropic / OpenAI / Gemini / DeepSeek / Ollama、多模式、检查点回滚、JSONL 会话、Hooks、MCP 与 `--agent-run`/`--acp-serve`）以及 **ACP v1** 客户端（`Ctrl+Shift+A`，支持 Claude Code / Gemini CLI / Codex / OpenCode / Goose 预设、上下文芯片、`@`/`/` 注入与独立 FIFO 权限审批浮层 `Ctrl+K P`）；**多文件 Diff 审阅流**（`Ctrl+K R`）集中审阅 Agent 与 Git 改动，支持逐块/逐文件 Accept/Reject/Undo、就地编辑（`i`）与冲突解决 |
+| **原生 AI Agent 与审阅** | 内置纯 Go **Native Coding Agent & Harness**（支持 Anthropic / OpenAI / Gemini / DeepSeek / Ollama、多模式、流式思考链、分类工具卡片、分栏历史会话、5 标签配置中心、多作用域 **Skills**、完整 **MCP Tools/Resources/Prompts**、检查点回滚、Hooks 与 `--agent-run`/`--acp-serve`）以及 **ACP v1** 客户端（`Ctrl+Shift+A`，支持 Claude Code / Gemini CLI / Codex / OpenCode / Goose 预设、上下文芯片、`@`/`/` 注入与独立 FIFO 权限审批浮层 `Ctrl+K P`）；**多文件 Diff 审阅流**（`Ctrl+K R`）集中审阅 Agent 与 Git 改动，支持逐块/逐文件 Accept/Reject/Undo、就地编辑（`i`）与冲突解决 |
 | **现代编辑与视口增强** | AVL Piece Tree + 纯 Go 增量 Tree-sitter（11 种语言，最大 16 MiB）+ `.editorconfig`；非阻塞右上角浮动查找/替换（`Ctrl+F`/`Ctrl+H`、正则实时预览、多光标全选 `Alt+Enter`）、**Tree-sitter Sticky Scroll**、**滚动条 Overview Ruler**、软换行（`Alt+Z`）、代码折叠、多光标、嵌套分屏、自动配对与会话恢复 |
 | **Multi-LSP 与工具链** | 支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
 | **Remote-SSH 远程开发** | 复用本机 OpenSSH 与 `~/.ssh/config` 自动部署同版本服务端；本地流畅渲染、远端执行文件/搜索/Git/LSP/ACP/PTY；支持事件驱动 **Remote File Watcher**（`watch.v1`）与 **通用 TCP 端口转发 / 远端端口自动探测**（`FORWARDED PORTS` / `DETECTED PORTS`） |
@@ -30,7 +30,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 | **文件浏览与搜索** | Explorer 支持路径过滤、语义目录与自适应图标、Git 状态徽标、重命名（`F2`）/移动/复制/安全删除与 **Trust & Edit / Read-Only** 工作区信任；`Ctrl+P` 宽屏实时预览；工作区搜索优先 `rg`、内置零依赖 Go RE2 自动兜底，支持带预览确认的批量替换 |
 | **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、42 项配置就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
 
-本版新增功能和升级说明见 [v0.6.4 发布说明](docs/releases/v0.6.4.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.6.5 发布说明](docs/releases/v0.6.5.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -40,22 +40,22 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook`（Windows 为 `sunbook.exe`）单个可执行文件。
 
-| 平台 | v0.6.4 安装包 |
+| 平台 | v0.6.5 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.6.4_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.6.4_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.6.4_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.6.4_linux_arm64.tar.gz` |
-| Windows · x86-64 | `sunbook_0.6.4_windows_amd64.zip` |
+| macOS · Apple Silicon | `sunbook_0.6.5_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.6.5_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.6.5_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.6.5_linux_arm64.tar.gz` |
+| Windows · x86-64 | `sunbook_0.6.5_windows_amd64.zip` |
 
 **macOS / Linux**（以 Apple Silicon 为例；Linux 用 `sha256sum` 校验）：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.4/sunbook_0.6.4_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.4/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.5/sunbook_0.6.5_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.5/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.6.4_darwin_arm64.tar.gz
+tar -xzf sunbook_0.6.5_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -64,12 +64,12 @@ install -m 755 sunbook "$HOME/.local/bin/sunbook"
 **Windows**（推荐 Windows 10 1809+ / Windows 11 搭配 **Windows Terminal**）：
 
 ```powershell
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.4/sunbook_0.6.4_windows_amd64.zip -OutFile sunbook_0.6.4_windows_amd64.zip
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.4/SHA256SUMS -OutFile SHA256SUMS
-(Get-FileHash sunbook_0.6.4_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
-Select-String "sunbook_0.6.4_windows_amd64.zip" SHA256SUMS
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.5/sunbook_0.6.5_windows_amd64.zip -OutFile sunbook_0.6.5_windows_amd64.zip
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.5/SHA256SUMS -OutFile SHA256SUMS
+(Get-FileHash sunbook_0.6.5_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+Select-String "sunbook_0.6.5_windows_amd64.zip" SHA256SUMS
 
-Expand-Archive -Path sunbook_0.6.4_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
+Expand-Archive -Path sunbook_0.6.5_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
 & "$HOME\bin\sunbook.exe" --version
 & "$HOME\bin\sunbook.exe" .
 ```
@@ -132,7 +132,7 @@ SunBook 原生实现 **ACP（Agent Client Protocol）v1** 客户端与聚合式 
 
 ### 内置 Native Coding Agent 与原生 ACP 客户端（`Ctrl+Shift+A`）
 
-- **内置纯 Go Native Agent 与 Harness（`sunbook-native`）**：零外部 Agent CLI 依赖即可开箱即用，内置 Anthropic / OpenAI / Gemini / DeepSeek / Ollama 多 Provider 流式客户端，支持 `code` / `plan` / `ask` / `review` 模式、Tree-sitter RepoMap、上下文自动/手动压缩、JSONL 会话恢复（`F1 → Agent: Resume Saved Native Session…`）、文件/分支检查点回滚（`F1 → Agent: Rewind to Checkpoint…`）、生命周期 Hooks（`PreToolUse` / `PostToolUse` / `PostEdit` / `Stop`）与外部 MCP Server（Stdio / Streamable HTTP）；通过 `F1 → Agent: Configure Native Agent…` 配置模型并将 API Key 独立保存在 `0600` 权限的 `.agent-secrets.json` 中，同时提供无头 CLI（`--agent-run`）与标准 ACP v1 服务端（`--acp-serve`）。
+- **内置纯 Go Native Agent 与 Harness（`sunbook-native`）**：零外部 Agent CLI 依赖即可开箱即用，内置 Anthropic / OpenAI / Gemini / DeepSeek / Ollama 多 Provider 流式客户端，支持 `code` / `plan` / `ask` / `review` 模式、流式自动折叠思考链、分类工具卡片与完整输出检查器、Tree-sitter RepoMap、上下文自动/手动压缩、分栏 **Session History**（检索、预览、Resume / Fork / Rename / Delete 与 JSONL 无损回放）、文件/分支检查点回滚（`F1 → Agent: Rewind to Checkpoint…`）、多作用域 **Skills**（`.sunbook/skills` / `.agents/skills` / `.claude/skills` / 用户目录、`load_skill`、`/skill`、`@skill:`）、完整 **MCP**（Tools + Resources + Prompts、工作区 `.sunbook/mcp.json` / `.mcp.json` 热重载与按来源/目标绑定的 `0600` 凭据隔离）及生命周期 Hooks；通过 5 标签 **Agent Control Center**（`F1 → Agent: Configure Native Agent…`）集中配置并将密钥独立保存在 `0600` 权限的 `.agent-secrets.json` 中，同时提供无头 CLI（`--agent-run`、`--agent-trust-workspace-mcp`）与标准 ACP v1 服务端（`--acp-serve`）。
 - **内置外部 ACP 预设与自动探测**：按 `Ctrl+Shift+A`、点击左侧活动栏 **Agent** 图标或运行 `F1 → ACP: Toggle Agent Panel` 打开右侧可拖宽 Agent 面板；内置 `claude`、`gemini`、`codex`、`opencode`、`goose` 预设，支持在 `config.json` 的 `"agents"` 段自定义命令、参数与环境变量，运行 `sunbook --doctor` 可检测本地与远端可用 Agent。
 - **透明上下文注入**：输入框上方实时显示可点击 **Context Chips**（当前文件、多光标选区、当前文件诊断），输入 `@` 补全附加工作区文件 / `@selection` / `@diagnostics`，行首输入 `/` 调用 Agent 声明的 Slash Commands，支持 `Ctrl+J` 多行输入、流式 Markdown / 思考块 / 可折叠工具卡片（`Tab`/`Shift+Tab` 切换）与 `Esc` 取消当前轮次。
 - **严格工作区信任与路径安全**：ACP 仅允许在受信任工作区启动，撤销信任或切换工作区时立即终止进程组并清理待审批队列；客户端托管的 `fs/read_text_file` 与 `fs/write_text_file` 经规范化符号链接路径牢笼严格限制在工作区根内，禁止写 `.git/` 元数据并按 `sensitiveFilePolicy`（`"confirm"` / `"block"` / `"allow"`）拦截 `.env*`、`*.pem`、`*.key`、`id_rsa*` 等敏感文件，写入使用条件并发校验避免覆盖并发磁盘修改。
@@ -365,8 +365,8 @@ make build-windows          # 交叉构建 Windows x86-64 (sunbook.exe，含 PE 
 make build-plugins          # 构建当前平台原生 Go 官方插件
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.6.4 --os darwin --arch arm64
-python3 scripts/package_release.py --version 0.6.4 --os windows --arch amd64
+python3 scripts/package_release.py --version 0.6.5 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.6.5 --os windows --arch amd64
 python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
 ```
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.5
+
+- **Agent UI 全面重构：对话体验、消息分层、思考链与工具调用卡片（`internal/ui` / `internal/agent/harness`）**：
+  - **面板顶栏、实时活动栏与多行软换行输入区**：顶栏集成可点击 Mode 药丸、连接状态徽章与 `Agent` / `Hist` / `New` / `Skills(N)` / `MCP c/t` / `Cfg` / `Review(N)` / `Stop` / `⤢` 最大化按钮；活动回合显示 1 行 **Live Activity Bar**（当前步骤、工具数与耗时）；输入区支持 CJK 宽字符安全软换行、`↑`/`↓` 视觉行与输入历史回溯、上下文占用率进度条、可点击 `Effort` 药丸及带分类徽章的 `@`/`/` 补全弹层；Transcript 新增 `Tab`/`Shift+Tab`、`n`/`p`、`o`（完整/溢盘输出检查器）、`c`/`y` 复制、`t` 全局思考链开关、`h` 历史会话、`d` Review 与 `i` 返回输入快捷键。
+  - **消息卡片分层与流式思考链**：User 浅底色气泡 + 上下文 Chip + 时间戳、Assistant 流式光标 `▍` 与单回合 Token/Cost 脚注、Plan 可视化进度条卡片、语义分级 System 块与空会话 Welcome 卡片；思考链支持推理阶段实时滚动展开与计时，并在正文或工具调用开始时按策略（`stream_collapse` / `collapsed` / `expanded`）自动折叠为耗时与行数摘要（尊重用户手动展开/折叠状态，兼容 `redacted_thinking`）；工具调用卡片按 Read / Search / Edit / Execute / MCP / Subagent 分类着色、自动脱敏敏感参数、支持位置跳转与 `SpillPath` 完整输出查看。
+  - **左右分栏历史会话浏览器与无损回放（`internal/ui/agent_history_ui.go`）**：新增分栏式 **Session History** 弹窗（左侧实时检索，右侧带缓存完整对话预览），支持 **Resume / Fork / Rename / Delete / New**，基于 JSONL `ActiveLineageNodes()` 无损恢复历史 User、Thinking、ToolCall+Result、Assistant、Compaction、Checkpoint 与累计 Token/Cost，并在删除会话时同步清理检查点索引。
+  - **5 标签分栏 Agent Control Center（`internal/ui/agent_config_ui.go`）**：将 Native Agent 配置升级为 `Providers` / `Harness` / `Skills` / `MCP` / `ACP & Hooks` 五标签分栏控制中心，支持自定义 OpenAI-Compatible Provider 向导、模型预设、测试连接、Skill 启停/新建/重载、MCP 增删改/密钥绑定/测试/重连/日志查看与配置热重载，并与 Settings 标签页及命令面板打通。
+- **多作用域 Skills 引擎与完整 MCP（Tools + Resources + Prompts）支持（`internal/agent/skills` / `internal/agent/tools` / `internal/config` / `cmd/sunbook`）**：
+  - **多目录 Skills 自动发现与 `load_skill` 工具**：按确定性优先级扫描 `.sunbook/skills` > `.agents/skills` > `.claude/skills` > `<configDir>/skills` > `~/.agents/skills` > `~/.claude/skills` > `extraDirs`（支持 Remote-SSH 工作区），零依赖 YAML Frontmatter 解析、64 KiB 正文保护与附属资源索引；内置只读 `load_skill` 工具并在模型调用入口严格执行 `disable-model-invocation`，同时保留用户显式 `/skill`、`/<skill-id>` 与 `@skill:` 路径。
+  - **完整 MCP 协议、热重载与纵深安全**：完整支持 **Tools（含 `ReadOnlyHint` 注解）+ Resources（`mcp_read_resource` 与 `@mcp:<server>/<uri>`）+ Prompts（保留大小写的 `/mcp:<server>:<prompt>`）**；支持全局 `config.json` 与受信任工作区 `.sunbook/mcp.json` / `.mcp.json`（只读工作区及未受信任的默认 `--agent-run` CLI 自动阻断，CLI 新增 `--agent-trust-workspace-mcp` 显式 opt-in）；`MCPManager` 支持单调修订号有序热重载、断开取消在途握手、会话关闭生命周期拦截、Stdio API Key 环境变量剥离、32 KiB Stderr 环形日志、`0600` `.agent-secrets.json` 按来源/工作区/连接目标绑定的 MCP 凭据隔离，以及工作区 MCP 配置文件 Watcher 自动缓存刷新。
+
 ## 0.6.4
 
 - **内置原生 AI 编程 Agent 与 Harness 运行时（`internal/agent` / `internal/acp` / `internal/ui` / `internal/config` / `cmd/sunbook`）**：
