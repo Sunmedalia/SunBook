@@ -53,6 +53,7 @@ func (a *App) nextWake(now time.Time) time.Time {
 	if !a.isDetached() {
 		add(a.nextPluginStatusBarWake(now))
 		add(a.nextPluginPopoverWake(now))
+		add(a.nextRemotePortDetectWake())
 		if a.repaint {
 			add(maxTime(now, a.lastDraw.Add(frameInterval)))
 		}
@@ -132,6 +133,7 @@ func (a *App) runScheduled(now time.Time) {
 	if !a.isDetached() {
 		a.runScheduledPluginStatusBars(now)
 		a.runScheduledPluginPopover(now)
+		a.runScheduledPortDetect(now)
 	}
 	a.flushMaintenance(now)
 	if !a.search.due.IsZero() && !now.Before(a.search.due) {

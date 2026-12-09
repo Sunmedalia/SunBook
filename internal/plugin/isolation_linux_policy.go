@@ -23,7 +23,7 @@ type linuxSandboxPolicy struct {
 
 var linuxPythonLibrary = regexp.MustCompile(`^(python[0-9]+\.[0-9]+|libpython[0-9]+\.[0-9]+.*\.so.*)$`)
 
-func buildLinuxSandboxPolicy(entry Entry, executable, scratch string) linuxSandboxPolicy {
+func buildLinuxSandboxPolicy(entry Entry, executable string, args []string, scratch string) linuxSandboxPolicy {
 	roDirs := []string{
 		"/usr",
 		"/bin",
@@ -68,9 +68,9 @@ func buildLinuxSandboxPolicy(entry Entry, executable, scratch string) linuxSandb
 		)
 	}
 
-	argv := make([]string, len(entry.Manifest.Command))
-	copy(argv, entry.Manifest.Command)
-	argv[0] = executable
+	argv := make([]string, 0, 1+len(args))
+	argv = append(argv, executable)
+	argv = append(argv, args...)
 
 	return linuxSandboxPolicy{
 		RODirs:       dedupeStrings(roDirs),

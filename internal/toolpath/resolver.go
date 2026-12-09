@@ -116,6 +116,7 @@ type ResolveRequest struct {
 	WorkspaceRoot     string            `json:"workspaceRoot,omitempty"`
 	Trusted           bool              `json:"trusted,omitempty"`
 	AllowProjectLocal bool              `json:"allowProjectLocal,omitempty"`
+	DisallowBatch     bool              `json:"disallowBatch,omitempty"`
 	PythonPath        string            `json:"pythonPath,omitempty"`
 	ExtraPaths        []string          `json:"extraPaths,omitempty"`
 	ToolOverrides     map[string]string `json:"toolOverrides,omitempty"`
@@ -165,6 +166,9 @@ type Resolver struct {
 	probedDirs   []ProbedDir
 	probeRunning bool
 	probeDone    chan struct{}
+
+	// goos optionally overrides runtime.GOOS for cross-OS unit tests.
+	goos string
 }
 
 // NewResolver constructs a Resolver with cfg.
@@ -410,6 +414,12 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 		}
 	}
 
+	allowBatch := !req.DisallowBatch
+	targetOS := r.goos
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+
 	// Tier 1: Explicit path candidates (absolute, ~/, or containing path separator).
 	type indexedCandidate struct {
 		index int
@@ -453,7 +463,7 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 				}
 				expanded = filepath.Join(absWorkspaceRoot, expanded)
 			}
-			if found, ok := checkExecutablePath(expanded); ok {
+			if found, ok := checkExecutablePathForOS(targetOS, expanded, allowBatch, os.Stat); ok {
 				return finish(idx, c, found, SourceExplicit, detail, nil), nil
 			}
 			attempts = append(attempts, Attempt{
@@ -482,7 +492,7 @@ func (r *Resolver) Resolve(req ResolveRequest) (Resolution, error) {
 		}
 		for _, ic := range bare {
 			for _, sd := range dirs {
-				if found, ok := findInDir(sd.Dir, ic.cand.Command); ok {
+				if found, ok := findInDirForOS(targetOS, sd.Dir, ic.cand.Command, allowBatch); ok {
 					detail := sd.Detail
 					if ic.index == 0 && overrideOrigin != "" {
 						if detail != "" {
@@ -818,41 +828,112 @@ func buildChildPATH(resolvedPath string, projDirs []SearchDir, extraDirs, envDir
 	return strings.Join(parts, string(os.PathListSeparator))
 }
 
+// IsWindowsBatch reports whether path has a Windows batch script extension
+// (.cmd or .bat), which Windows CreateProcess executes indirectly via cmd.exe.
+func IsWindowsBatch(path string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	return ext == ".cmd" || ext == ".bat"
+}
+
+func hasCmdMetachar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+		switch r {
+		case '&', '|', '<', '>', '^', '%', '"':
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateBatchExec rejects Windows .cmd/.bat invocations whose command path or
+// arguments contain cmd.exe metacharacters (&|<>^%" or control characters),
+// mitigating BatBadBut argument splitting and command injection when invoking
+// npm/Mason/Scoop batch shims. Go only quotes argv[0] when it contains a space,
+// tab, or quote, and cmd.exe expands %VAR% even inside quotes, so both command
+// and args are checked while still allowing spaces and parentheses such as
+// "C:\Program Files (x86)\..." and "proj (1)".
+func ValidateBatchExec(command string, args []string) error {
+	return ValidateBatchExecForOS(runtime.GOOS, command, args)
+}
+
+// ValidateBatchExecForOS is the OS-parameterized implementation of ValidateBatchExec.
+func ValidateBatchExecForOS(goos, command string, args []string) error {
+	if goos != "windows" || !IsWindowsBatch(command) {
+		return nil
+	}
+	if hasCmdMetachar(command) {
+		return fmt.Errorf("refusing to invoke Windows batch script %q: path contains cmd.exe metacharacters", filepath.Base(command))
+	}
+	for _, arg := range args {
+		if hasCmdMetachar(arg) {
+			return fmt.Errorf("refusing to invoke Windows batch script %q with cmd.exe metacharacters in arguments", filepath.Base(command))
+		}
+	}
+	return nil
+}
+
 func findInDir(dir, name string) (string, bool) {
+	return findInDirForOS(runtime.GOOS, dir, name, true)
+}
+
+func findInDirForOS(goos, dir, name string, allowBatch bool) (string, bool) {
 	if dir == "" || name == "" || !filepath.IsAbs(dir) {
 		return "", false
 	}
-	return checkExecutablePath(filepath.Join(dir, name))
+	return checkExecutablePathForOS(goos, filepath.Join(dir, name), allowBatch, os.Stat)
 }
 
 func checkExecutablePath(path string) (string, bool) {
+	return checkExecutablePathForOS(runtime.GOOS, path, true, os.Stat)
+}
+
+func checkExecutablePathForOS(goos, path string, allowBatch bool, statFn func(string) (os.FileInfo, error)) (string, bool) {
 	if path == "" || !filepath.IsAbs(path) {
 		return "", false
 	}
 	path = filepath.Clean(path)
-	if isExecutableFile(path) {
-		return path, true
+	isExec := func(p string) bool {
+		st, err := statFn(p)
+		if err != nil || st == nil || st.IsDir() {
+			return false
+		}
+		if goos == "windows" {
+			return true
+		}
+		return st.Mode().Perm()&0111 != 0
 	}
-	if runtime.GOOS == "windows" && filepath.Ext(path) == "" {
-		for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
-			cand := path + ext
-			if isExecutableFile(cand) {
-				return cand, true
+	if goos == "windows" {
+		if !allowBatch && IsWindowsBatch(path) {
+			return "", false
+		}
+		if filepath.Ext(path) == "" {
+			// On Windows, prefer executable extensions ahead of an extensionless
+			// file so npm/Mason/Scoop directories containing both a POSIX sh shim
+			// and a Windows entry select the Windows entry. Callers that never
+			// execute batch wrappers pass DisallowBatch to skip .cmd/.bat and
+			// extensionless POSIX shims so later PATH directories can supply .exe.
+			exts := []string{".exe", ".cmd", ".bat", ".com"}
+			if !allowBatch {
+				exts = []string{".exe", ".com"}
+			}
+			for _, ext := range exts {
+				cand := path + ext
+				if isExec(cand) {
+					return cand, true
+				}
+			}
+			if !allowBatch {
+				return "", false
 			}
 		}
 	}
+	if isExec(path) {
+		return path, true
+	}
 	return "", false
-}
-
-func isExecutableFile(path string) bool {
-	st, err := os.Stat(path)
-	if err != nil || st.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	return st.Mode().Perm()&0111 != 0
 }
 
 type ctxKey struct{}

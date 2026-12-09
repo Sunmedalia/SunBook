@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+- Added native Windows (`windows/amd64`, `windows/arm64`) release packaging using pure-Go Win32/NT per-core CPU, memory/pagefile, and fixed-drive collectors.
+- Documented Windows drive-letter examples (`C:\,D:\`) in the `disk-paths` setting description.
+
 ## 2.2.0
 
 - Display System Monitor details in a compact bottom-right floating popover anchored directly above the status bar (`popover.v1`), auto-dismissing when clicking outside, with automatic fallback to split preview on older hosts.

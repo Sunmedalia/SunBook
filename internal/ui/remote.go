@@ -25,9 +25,9 @@ type BuildInfo struct {
 }
 
 var currentBuildInfo = BuildInfo{
-	Version:       "0.6.0",
+	Version:       "0.6.2",
 	RawBuildID:    "dev",
-	ServerBuildID: "0.6.0-dev",
+	ServerBuildID: "0.6.2-dev",
 }
 
 // SetBuildInfo configures the version/build identity used when deploying remote servers.
@@ -59,6 +59,15 @@ type remoteUIState struct {
 
 	lastLog     string
 	stateDetail string
+
+	detectedPorts       []workspace.RemoteListeningPort
+	detectedSource      string
+	detectedErr         string
+	detectedLoaded      bool
+	initialDetectSeeded bool
+	seenDetectedPorts   map[string]bool
+	portDetectRunning   bool
+	nextPortDetect      time.Time
 
 	pendingTarget *sshcfg.Target
 }
@@ -234,8 +243,17 @@ func (a *App) remoteMenu() {
 	}
 	t := ws.Target()
 	st := ws.ConnState()
+	fwdCount := len(a.forwardedPorts())
+	portsDetail := "No forwarded ports"
+	if fwdCount == 1 {
+		portsDetail = "1 forwarded port"
+	} else if fwdCount > 1 {
+		portsDetail = fmt.Sprintf("%d forwarded ports", fwdCount)
+	}
 	items := []item{
 		{Label: "Open Folder on " + t.Authority() + "…", Detail: a.root, Action: a.openFolder},
+		{Label: "Forward a Port…", Detail: "127.0.0.1:<local> → remote loopback/intranet", Action: a.promptForwardPort},
+		{Label: "Manage Forwarded Ports…", Detail: portsDetail, Action: a.showPortsManager},
 		{Label: "Connect to Another Host…", Detail: "Switch SSH host", Action: a.remoteConnectPrompt},
 	}
 	if st != workspace.StateConnected {
@@ -270,12 +288,18 @@ func (a *App) remoteSettingsMenu() {
 	if !a.cfg.EffectiveSSHAllowDevCrossBuild() {
 		xbuild = "Off"
 	}
+	rwatch := "On"
+	if !a.cfg.EffectiveSSHRemoteWatcher() {
+		rwatch = "Off"
+	}
 	a.setModal(&modal{
 		Title:      "Remote-SSH Settings",
 		Compact:    true,
 		AutoHeight: true,
 		Hint:       "↑/↓ choose · Enter toggles/changes · Esc closes",
 		Items: []item{
+			{Label: "Remote File Watcher", Detail: rwatch, Action: a.toggleRemoteWatcher},
+			{Label: "Remote Port Auto-Detection…", Detail: a.effectiveAutoForwardLabel(), Action: a.chooseRemoteAutoForwardMode},
 			{Label: "Server Download Strategy…", Detail: a.cfg.SSH.ServerDownload, Action: a.chooseRemoteDownloadStrategy},
 			{Label: "Use gh-proxy for Server Downloads", Detail: ghProxy, Action: func() {
 				v := !a.cfg.EffectiveSSHUseGHProxy()
@@ -335,6 +359,7 @@ func (a *App) saveSSHConfigNotice(msg string) {
 			a.notify(msg + " (could not save: " + err.Error() + ")")
 			return
 		}
+		a.notifyConfigChanged()
 	}
 	a.notify(msg)
 }
@@ -566,13 +591,18 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 			r.lastLog = rb.Logs()
 			switch st {
 			case workspace.StateReconnecting:
+				a.tightenFallbackPollDeadline()
 				a.notify("SSH (" + rb.Target().Authority() + "): " + detail)
 			case workspace.StateDisconnected:
+				a.tightenFallbackPollDeadline()
 				a.notify("SSH (" + rb.Target().Authority() + "): " + detail)
 			case workspace.StateConnected:
 				if detail == "" {
 					a.notify("Reconnected to SSH: " + rb.Target().Authority())
 					a.bumpWorkspaceGeneration()
+				}
+				if a.watcher == nil && a.cfg.EffectiveSSHRemoteWatcher() {
+					a.initWorkspaceWatcher()
 				}
 				a.scanTree()
 				a.refreshGit()
@@ -580,8 +610,31 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 		})
 	})
 
+	r := a.ensureRemote()
+	r.detectedPorts = nil
+	r.detectedSource = ""
+	r.detectedErr = ""
+	r.detectedLoaded = false
+	r.initialDetectSeeded = false
+	r.seenDetectedPorts = map[string]bool{}
+	r.portDetectRunning = false
+	r.nextPortDetect = zeroTime
+
+	rb.SetPortsChangeListener(func() {
+		a.postQuiet(func() {
+			if a.ws != rb {
+				return
+			}
+			a.syncDaemonState(false)
+			if !a.isDetached() {
+				a.invalidate()
+			}
+		})
+	})
+
 	a.ws = rb
 	a.configureWorkspaceTools()
+	a.closeWorkspaceWatcher()
 	if oldWS != nil && oldWS != rb {
 		_ = oldWS.Close()
 	}
@@ -628,8 +681,13 @@ func (a *App) activateRemoteBackend(rb *sshclient.RemoteBackend, target sshcfg.T
 	if openFile != "" {
 		a.showError(a.open(openFile))
 	}
+	a.initWorkspaceWatcher()
 	if !readOnly {
+		a.restoreHostSavedPorts()
+		a.scheduleNextPortDetect(time.Now().Add(500 * time.Millisecond))
 		a.notify(fmt.Sprintf("Connected to SSH: %s (%s/%s)", rb.Target().Authority(), rb.Target().OS, rb.Target().Arch))
+	} else {
+		a.scheduleNextPortDetect(time.Now().Add(remotePortDetectInterval))
 	}
 	a.recordRecentRemote(rb.Target(), remotePath)
 }
@@ -650,8 +708,18 @@ func (a *App) disconnectRemote() {
 		if rb, ok := oldWS.(*sshclient.RemoteBackend); ok {
 			a.ensureRemote().lastLog = rb.Logs()
 		}
+		r := a.ensureRemote()
+		r.detectedPorts = nil
+		r.detectedSource = ""
+		r.detectedErr = ""
+		r.detectedLoaded = false
+		r.initialDetectSeeded = false
+		r.seenDetectedPorts = nil
+		r.portDetectRunning = false
+		r.nextPortDetect = zeroTime
 		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
 		a.configureWorkspaceTools()
+		a.closeWorkspaceWatcher()
 		if oldWS != nil {
 			_ = oldWS.Close()
 		}
@@ -660,6 +728,7 @@ func (a *App) disconnectRemote() {
 			targetRoot, _ = os.Getwd()
 		}
 		a.applySwitchWorkspaceNoSave(targetRoot, false, nil)
+		a.initWorkspaceWatcher()
 		a.notify("Disconnected from SSH · returned to local workspace")
 	}
 	next(0)

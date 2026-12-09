@@ -304,6 +304,35 @@ func TestSplitArgsAndBooleanSettingsAndLSPResolve(t *testing.T) {
 	}
 }
 
+func TestValidateRelativePluginBinaryPrefersWindowsExecExt(t *testing.T) {
+	dir := t.TempDir()
+	unixPath := filepath.Join(dir, "srv")
+	winExePath := filepath.Join(dir, "srv.exe")
+	if err := os.WriteFile(unixPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(winExePath, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gotWin, err := validateRelativePluginBinaryForOS("windows", dir, "./srv", openPluginFile)
+	if err != nil || gotWin != winExePath {
+		t.Fatalf("windows relative LSP binary = (%q, %v), want %q", gotWin, err, winExePath)
+	}
+	gotUnix, err := validateRelativePluginBinaryForOS("linux", dir, "./srv", openPluginFile)
+	if err != nil || gotUnix != unixPath {
+		t.Fatalf("linux relative LSP binary = (%q, %v), want %q", gotUnix, err, unixPath)
+	}
+
+	// Must never auto-resolve an extensionless relative LSP command to .cmd/.bat.
+	batOnly := filepath.Join(dir, "batchonly.bat")
+	if err := os.WriteFile(batOnly, []byte("@echo off\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := validateRelativePluginBinaryForOS("windows", dir, "./batchonly", openPluginFile); err == nil {
+		t.Fatalf("windows must not auto-resolve relative LSP command to .bat, got %q", got)
+	}
+}
+
 func TestMultiLSPManifestSharedExtensionsAndMetadata(t *testing.T) {
 	root := t.TempDir()
 	// Two servers in the same plugin may share .py for parallel Multi-LSP collaboration.

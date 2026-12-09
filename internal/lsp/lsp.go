@@ -670,6 +670,9 @@ func StartWithOptions(parent context.Context, root string, s config.Server, opts
 	if err != nil {
 		return nil, err
 	}
+	if err := toolpath.ValidateBatchExec(expanded.Command, expanded.Args); err != nil {
+		return nil, err
+	}
 	if cacheDir != "" {
 		if err := os.MkdirAll(cacheDir, 0700); err != nil {
 			return nil, fmt.Errorf("create LSP cache directory: %w", err)

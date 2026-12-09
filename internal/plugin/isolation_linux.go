@@ -47,15 +47,20 @@ func FileAccessDescription() string {
 	return linuxFileAccessDescription(detectedLandlockABI())
 }
 
-func isolatedCommand(entry Entry, executable, scratch string) (*exec.Cmd, error) {
+// HasOSSandbox reports whether the host enforces an OS-level filesystem sandbox.
+func HasOSSandbox() bool {
+	return detectedLandlockABI() >= 1
+}
+
+func isolatedCommand(entry Entry, executable string, args []string, scratch string) (*exec.Cmd, error) {
 	if detectedLandlockABI() < 1 {
-		return exec.Command(executable, entry.Manifest.Command[1:]...), nil
+		return exec.Command(executable, args...), nil
 	}
 	self, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("locate sunbook executable for Landlock sandbox: %w", err)
 	}
-	policy := buildLinuxSandboxPolicy(entry, executable, scratch)
+	policy := buildLinuxSandboxPolicy(entry, executable, args, scratch)
 	encoded, err := policy.encode()
 	if err != nil {
 		return nil, err

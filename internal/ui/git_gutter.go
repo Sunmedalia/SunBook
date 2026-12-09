@@ -130,6 +130,12 @@ func (a *App) resolvedGitRoot() string {
 	if a.git.Root == "" {
 		return ""
 	}
+	if a.isRemote() {
+		// Never run local filepath.EvalSymlinks on remote paths; pathClean uses
+		// POSIX path.Clean on Unix remotes (preserving literal backslashes) and
+		// filepath.Clean on Windows remotes.
+		return a.pathClean(a.git.Root)
+	}
 	ux := a.ensureGitUX()
 	if ux.rawRoot == a.git.Root && ux.resolvedRoot != "" {
 		return ux.resolvedRoot
@@ -150,6 +156,28 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 	root := a.resolvedGitRoot()
 	if root == "" {
 		return "", false
+	}
+	if a.isRemote() {
+		clean := a.pathClean(docPath)
+		if clean == root {
+			return "", false
+		}
+		sep := a.pathSep()
+		prefix := root
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
+		}
+		if !strings.HasPrefix(clean, prefix) {
+			return "", false
+		}
+		rel := strings.TrimPrefix(clean, prefix)
+		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+			return "", false
+		}
+		if !a.usesRemotePOSIXPaths() {
+			rel = filepath.ToSlash(rel)
+		}
+		return rel, true
 	}
 	clean := filepath.Clean(docPath)
 	rel, err := filepath.Rel(root, clean)

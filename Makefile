@@ -1,4 +1,4 @@
-.PHONY: build build-windows build-plugins package-plugins test test-plugins check run smoke bench clean
+.PHONY: build build-windows build-plugins build-plugins-windows package-plugins test test-plugins check run smoke bench clean
 
 LDFLAGS ?= -s -w
 
@@ -14,8 +14,16 @@ build-windows:
 build-plugins:
 	go run ./cmd/pluginpack build --output dist/plugins
 
+build-plugins-windows:
+	go run ./cmd/pluginpack build --os windows --arch amd64 --output dist/plugins-windows-amd64
+
 package-plugins:
 	go run ./cmd/pluginpack package --output dist/marketplace
+	go run ./cmd/pluginpack verify-catalog \
+		--catalog dist/marketplace/index-v2.json \
+		--packages-dir dist/marketplace/packages \
+		--checksums dist/marketplace/SHA256SUMS \
+		--require-platforms darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64
 
 run:
 	go run ./cmd/sunbook .

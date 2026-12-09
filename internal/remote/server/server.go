@@ -24,6 +24,7 @@ import (
 
 	"github.com/sourcegraph/jsonrpc2"
 	"sunbook/internal/remote/mux"
+	"sunbook/internal/remote/protocol"
 	"sunbook/internal/sysmetrics"
 	"sunbook/internal/toolpath"
 	"sunbook/internal/workspace"
@@ -31,26 +32,30 @@ import (
 
 // Options configures a headless remote server instance.
 type Options struct {
-	SocketPath   string
-	TokenFile    string
-	Token        string // optional pre-set token (mainly for tests)
-	PIDFile      string
-	Version      string
-	BuildID      string
-	IdleTimeout  time.Duration
-	SkipEnvProbe bool
+	SocketPath          string
+	TokenFile           string
+	Token               string // optional pre-set token (mainly for tests)
+	PIDFile             string
+	Version             string
+	BuildID             string
+	IdleTimeout         time.Duration
+	SkipEnvProbe        bool
+	PortProbeFunc       func(ctx context.Context, includeSystem bool) protocol.NetListPortsResult
+	PeerOwnerVerifyFunc func(ctx context.Context, localAddr, remoteAddr *net.TCPAddr) error
 }
 
 // Server owns the Unix socket listener and active remote client sessions.
 type Server struct {
-	opts    Options
-	token   string
-	local   *workspace.LocalBackend
-	metrics *sysmetrics.Collector
-	ln      net.Listener
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
+	opts      Options
+	watchOpts watchOptions
+	token     string
+	local     *workspace.LocalBackend
+	metrics   *sysmetrics.Collector
+	portProbe *portProbeCache
+	ln        net.Listener
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
 
 	mu          sync.Mutex
 	activeConns int
@@ -106,15 +111,17 @@ func Start(parent context.Context, opts Options) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
-		opts:     opts,
-		token:    token,
-		local:    localBackend,
-		metrics:  sysmetrics.NewCollector(150 * time.Millisecond),
-		ln:       ln,
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		sessions: make(map[*clientSession]struct{}),
+		opts:      opts,
+		watchOpts: defaultWatchOptions(),
+		token:     token,
+		local:     localBackend,
+		metrics:   sysmetrics.NewCollector(150 * time.Millisecond),
+		portProbe: newPortProbeCacheWith(opts.PortProbeFunc, opts.PeerOwnerVerifyFunc),
+		ln:        ln,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		sessions:  make(map[*clientSession]struct{}),
 	}
 
 	if opts.IdleTimeout > 0 {
@@ -309,7 +316,11 @@ func (t *managedTunnel) stop() {
 			_ = t.conn.Close()
 		}
 		if t.stream != nil {
-			_ = t.stream.Close()
+			if t.stream.IsBothClosed() {
+				_ = t.stream.Close()
+			} else {
+				_ = t.stream.Reset()
+			}
 		}
 	})
 }
@@ -339,6 +350,12 @@ type clientSession struct {
 	openingLSP           map[uint32]*openingLSPState
 	canceledLSPStreams   map[uint32]struct{}
 	tunnels              map[uint32]*managedTunnel
+	watchOpMu            sync.Mutex
+	watcher              *managedWatcher
+	watcherID            uint64
+	watcherLastSync      uint64
+	closedWatchID        uint64
+	closedLegacySync     uint64
 }
 
 func newClientSession(srv *Server, m *mux.Session) *clientSession {
@@ -360,6 +377,44 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		canceledLSPStreams:   make(map[uint32]struct{}),
 		tunnels:              make(map[uint32]*managedTunnel),
 	}
+}
+
+// ActiveTunnels returns the number of currently active net.dial tunnels across
+// all connected client sessions.
+func (s *Server) ActiveTunnels() int {
+	s.mu.Lock()
+	sessions := make([]*clientSession, 0, len(s.sessions))
+	for cs := range s.sessions {
+		sessions = append(sessions, cs)
+	}
+	s.mu.Unlock()
+	total := 0
+	for _, cs := range sessions {
+		cs.mu.Lock()
+		total += len(cs.tunnels)
+		cs.mu.Unlock()
+	}
+	return total
+}
+
+// ActiveWatchers returns the number of currently active OS file watchers across
+// all connected client sessions.
+func (s *Server) ActiveWatchers() int {
+	s.mu.Lock()
+	sessions := make([]*clientSession, 0, len(s.sessions))
+	for cs := range s.sessions {
+		sessions = append(sessions, cs)
+	}
+	s.mu.Unlock()
+	total := 0
+	for _, cs := range sessions {
+		cs.mu.Lock()
+		if cs.watcher != nil {
+			total++
+		}
+		cs.mu.Unlock()
+	}
+	return total
 }
 
 func (c *clientSession) setRPCConn(conn *jsonrpc2.Conn) {
@@ -420,9 +475,14 @@ func (c *clientSession) close() {
 		tunnels = append(tunnels, tun)
 	}
 	clear(c.tunnels)
+	watcher := c.watcher
+	c.watcher = nil
 	c.mu.Unlock()
 
 	c.cancel()
+	if watcher != nil {
+		watcher.stop()
+	}
 	for _, op := range opening {
 		if op.cancel != nil {
 			op.cancel()

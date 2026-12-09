@@ -317,3 +317,80 @@ func TestProbeShellPATHDoesNotHangOnBackgroundChildHoldingStdout(t *testing.T) {
 		}
 	})
 }
+
+func TestScanWellKnownToolchainsForWindows(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	appData := filepath.Join(root, "AppData", "Roaming")
+	localAppData := filepath.Join(root, "AppData", "Local")
+	progData := filepath.Join(root, "ProgramData")
+	progFiles := filepath.Join(root, "ProgramFiles")
+
+	pyRoot := filepath.Join(localAppData, "Programs", "Python")
+	for _, v := range []string{"Python39", "Python312", "Python313"} {
+		if err := os.MkdirAll(filepath.Join(pyRoot, v, "Scripts"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := map[string]string{
+		"APPDATA":      appData,
+		"LOCALAPPDATA": localAppData,
+		"ProgramData":  progData,
+		"ProgramFiles": progFiles,
+	}
+	dirs := scanWellKnownToolchainsForOS("windows", home, env, true)
+
+	has := func(dir, label string) bool {
+		for _, d := range dirs {
+			if d.Dir == dir && d.Label == label {
+				return true
+			}
+		}
+		return false
+	}
+
+	wantEntries := []struct{ dir, label string }{
+		{filepath.Join(home, "scoop", "shims"), "scoop"},
+		{filepath.Join(appData, "npm"), "npm"},
+		{filepath.Join(localAppData, "nvim-data", "mason", "bin"), "mason"},
+		{filepath.Join(progData, "chocolatey", "bin"), "chocolatey"},
+		{filepath.Join(progFiles, "LLVM", "bin"), "llvm"},
+		{filepath.Join(progFiles, "Go", "bin"), "go"},
+		{filepath.Join(progFiles, "nodejs"), "node"},
+		{filepath.Join(pyRoot, "Python313"), "python"},
+		{filepath.Join(pyRoot, "Python313", "Scripts"), "python"},
+	}
+	for _, want := range wantEntries {
+		if !has(want.dir, want.label) {
+			t.Fatalf("missing Windows probed dir %q (%s) in %+v", want.dir, want.label, dirs)
+		}
+	}
+
+	// Verify Python313 precedes Python312 precedes Python39.
+	pyDirs := discoverWindowsPythonDirs(pyRoot)
+	wantPyOrder := []string{
+		filepath.Join(pyRoot, "Python313"),
+		filepath.Join(pyRoot, "Python313", "Scripts"),
+		filepath.Join(pyRoot, "Python312"),
+		filepath.Join(pyRoot, "Python312", "Scripts"),
+		filepath.Join(pyRoot, "Python39"),
+		filepath.Join(pyRoot, "Python39", "Scripts"),
+	}
+	if len(pyDirs) != len(wantPyOrder) {
+		t.Fatalf("discoverWindowsPythonDirs = %v, want %v", pyDirs, wantPyOrder)
+	}
+	for i := range wantPyOrder {
+		if pyDirs[i] != wantPyOrder[i] {
+			t.Fatalf("discoverWindowsPythonDirs[%d] = %q, want %q", i, pyDirs[i], wantPyOrder[i])
+		}
+	}
+
+	// With detectMason=false, nvim-data\mason\bin is excluded.
+	dirsNoMason := scanWellKnownToolchainsForOS("windows", home, env, false)
+	for _, d := range dirsNoMason {
+		if d.Label == "mason" {
+			t.Fatalf("unexpected mason dir when detectMason=false: %+v", d)
+		}
+	}
+}

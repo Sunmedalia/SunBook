@@ -327,7 +327,7 @@ func (r *runtime) loop(healthEvery time.Duration) {
 						err = &RPCError{Code: -32602, Message: "plugin lacks terminal.write permission"}
 					} else if len(result.Edits) > 0 || result.Preview != nil {
 						err = &RPCError{Code: -32602, Message: "terminal actions cannot be combined with document edits or previews"}
-					} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
+					} else if act.TerminalID < 0 || !validAgentTerminalIDs(act.AgentTerminalIDs) || !validShellTexts(act.ShellTexts) || !validShellErrors(act.ShellErrors) || act.Text == "" || len(act.Text) > MaxTerminalText || !utf8.ValidString(act.Text) || strings.ContainsRune(act.Text, 0) ||
 						(act.AgentText != "" && (len(act.AgentText) > MaxTerminalText || !utf8.ValidString(act.AgentText) || strings.ContainsRune(act.AgentText, 0))) ||
 						(act.TargetMode != "" && act.TargetMode != "auto" && act.TargetMode != "agent" && act.TargetMode != "shell") {
 						err = errors.New("invalid terminal action; expected non-empty UTF-8 text up to 256 KiB without NUL")
@@ -365,6 +365,43 @@ func validAgentTerminalIDs(ids []int) bool {
 	}
 	for _, id := range ids {
 		if id <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func validShellFamilyKey(k string) bool {
+	switch k {
+	case "posix", "powershell", "cmd":
+		return true
+	}
+	return false
+}
+
+func validShellTexts(texts map[string]string) bool {
+	if len(texts) > 3 {
+		return false
+	}
+	total := 0
+	for k, txt := range texts {
+		if !validShellFamilyKey(k) || txt == "" || len(txt) > MaxTerminalText || !utf8.ValidString(txt) || strings.ContainsRune(txt, 0) {
+			return false
+		}
+		total += len(txt)
+		if total > 3*MaxTerminalText {
+			return false
+		}
+	}
+	return true
+}
+
+func validShellErrors(errs map[string]string) bool {
+	if len(errs) > 3 {
+		return false
+	}
+	for k, msg := range errs {
+		if !validShellFamilyKey(k) || msg == "" || len(msg) > MaxShellErrorBytes || !utf8.ValidString(msg) || strings.IndexFunc(msg, unicode.IsControl) >= 0 {
 			return false
 		}
 	}

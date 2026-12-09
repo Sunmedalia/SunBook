@@ -424,6 +424,39 @@ func (a *App) drawStatus(width, y int) {
 		} else {
 			leftX = 1
 		}
+		if t.IsRemote {
+			if forwards := a.forwardedPorts(); len(forwards) > 0 {
+				hasAlert := false
+				var preview []string
+				for _, f := range forwards {
+					if f.State == workspace.PortStatePaused || f.State == workspace.PortStateError {
+						hasAlert = true
+					}
+					if len(preview) < 3 && f.LocalAddr != "" {
+						preview = append(preview, f.LocalAddr+"→"+formatRemoteTarget(f.Spec))
+					}
+				}
+				portsLabel := fmt.Sprintf(" ⇄ %d ", len(forwards))
+				if a.effectiveActivityIcons() == "ascii" {
+					portsLabel = fmt.Sprintf(" Ports:%d ", len(forwards))
+				}
+				pw := text.Width(portsLabel, 4)
+				if pw > 0 && leftX+pw < rightX-1 {
+					pStyle := style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
+					if hasAlert {
+						pStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
+					}
+					pHint := fmt.Sprintf("%d forwarded port(s)", len(forwards))
+					if len(preview) > 0 {
+						pHint += " (" + strings.Join(preview, ", ") + ")"
+					}
+					pHint += " · click to manage"
+					a.put(leftX, y, pw, portsLabel, pStyle)
+					a.registerButton(button{rect: rect{leftX, y, pw, 1}, Command: "remote.ports", Hint: pHint})
+					leftX += pw + 1
+				}
+			}
+		}
 	}
 	if a.readOnly {
 		roLabel := "READ-ONLY"

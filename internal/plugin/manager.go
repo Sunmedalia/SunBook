@@ -526,7 +526,7 @@ func (m *Manager) Install(source string) (string, error) {
 	return entry.Manifest.ID, nil
 }
 
-var renamePluginPath = os.Rename
+var renamePluginPath = renamePluginDir
 
 // Update atomically replaces an already-installed plugin directory with a
 // validated package from source. Any running worker for the plugin is stopped
@@ -688,7 +688,7 @@ func (m *Manager) Remove(id string) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("plugin directory is not a regular directory")
 	}
-	if err = os.RemoveAll(target); err != nil {
+	if err = removeAllPluginDir(target); err != nil {
 		return err
 	}
 	m.mu.Lock()

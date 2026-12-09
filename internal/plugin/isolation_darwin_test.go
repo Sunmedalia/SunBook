@@ -173,7 +173,7 @@ func TestMacSandboxPermitsNativeTLSCertificateValidation(t *testing.T) {
 
 func TestMacSandboxUnavailableFailsClosed(t *testing.T) {
 	_, entry := fixture(t, "isolation", nil)
-	cmd, err := macSandboxCommand(entry, entry.Manifest.Command[0], t.TempDir(), filepath.Join(t.TempDir(), "missing-sandbox"))
+	cmd, err := macSandboxCommand(entry, entry.Manifest.Command[0], entry.Manifest.Command[1:], t.TempDir(), filepath.Join(t.TempDir(), "missing-sandbox"))
 	if err == nil || cmd != nil || !strings.Contains(err.Error(), "refusing unsandboxed") {
 		t.Fatal("missing backend allowed unrestricted fallback", cmd, err)
 	}

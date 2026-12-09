@@ -197,6 +197,7 @@ func (a *App) setReadOnly(ro bool) {
 		a.setLSPReadOnly()
 	}
 	a.setGitReadOnly(ro)
+	a.syncWatchDirs()
 	a.updateWindowTitle()
 	a.invalidate()
 }
@@ -357,6 +358,11 @@ func (a *App) promptTrustFolder(dir string, current bool) {
 					saveErr := a.trustFolder(dir)
 					a.setReadOnly(false)
 					a.refreshGit()
+					a.syncWatchDirs()
+					if a.isRemote() {
+						a.restoreHostSavedPorts()
+						a.scheduleNextPortDetect(time.Now().Add(200 * time.Millisecond))
+					}
 					for _, d := range a.docs {
 						a.startLanguage(d)
 					}

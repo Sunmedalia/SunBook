@@ -276,7 +276,9 @@ type App struct {
 	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
 	watcher                               workspace.Watcher
+	watcherBackend                        workspace.Backend
 	watcherDegraded                       bool
+	remoteGitWatchDirs                    []string
 	watchGitDue                           time.Time
 	watchTreeDue                          time.Time
 	editorConfigCache                     map[string]editorConfigCacheEntry
@@ -520,8 +522,13 @@ func (a *App) Run() error {
 			a.detachClient("disconnect", "", 0, true)
 		case batch, ok := <-watchCh:
 			if !ok {
-				a.watcher = nil
-				a.watcherDegraded = false
+				if a.watcher != nil && a.watcher.Events() == watchCh {
+					a.watcher = nil
+					a.watcherBackend = nil
+					a.watcherDegraded = false
+					a.remoteGitWatchDirs = nil
+					a.tightenFallbackPollDeadline()
+				}
 			} else {
 				a.handleWatchBatch(batch)
 			}

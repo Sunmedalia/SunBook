@@ -20,6 +20,15 @@ import (
 
 const ProtocolVersion = 1
 
+// Additive capability tokens negotiated during auth.hello while preserving
+// ProtocolVersion = 1 compatibility with older remote sunbook-server binaries.
+const (
+	CapWatchV1        = "watch.v1"
+	CapNetDialV1      = "net.dial.v1"
+	CapNetDialOwnerV1 = "net.dial.owner.v1"
+	CapNetPortsV1     = "net.ports.v1"
+)
+
 // Structured JSON-RPC error codes preserving OS and editor sentinel semantics.
 const (
 	CodeNotExist         int64 = -32001
@@ -121,6 +130,11 @@ const (
 	MethodToolsUninstall     = "tools.uninstall"
 	NotifyToolsProgress      = "tools.progress"
 	MethodNetDial            = "net.dial"
+	MethodNetListPorts       = "net.listPorts"
+
+	MethodWatchSync   = "watch.sync"
+	MethodWatchClose  = "watch.close"
+	NotifyWatchEvents = "watch.events"
 )
 
 // EncodeError maps Go sentinel errors to structured jsonrpc2.Error values.
@@ -180,21 +194,23 @@ func DecodeError(err error) error {
 
 // Handshake
 type AuthHelloParams struct {
-	ProtocolVersion int    `json:"protocolVersion"`
-	ClientBuildID   string `json:"clientBuildID"`
-	Token           string `json:"token"`
+	ProtocolVersion int      `json:"protocolVersion"`
+	ClientBuildID   string   `json:"clientBuildID"`
+	Token           string   `json:"token"`
+	Capabilities    []string `json:"capabilities,omitempty"`
 }
 
 type AuthHelloResult struct {
-	ProtocolVersion int    `json:"protocolVersion"`
-	ServerVersion   string `json:"serverVersion"`
-	ServerBuildID   string `json:"serverBuildID"`
-	OS              string `json:"os"`
-	Arch            string `json:"arch"`
-	Home            string `json:"home"`
-	Shell           string `json:"shell"`
-	Hostname        string `json:"hostname"`
-	PID             int    `json:"pid"`
+	ProtocolVersion int      `json:"protocolVersion"`
+	ServerVersion   string   `json:"serverVersion"`
+	ServerBuildID   string   `json:"serverBuildID"`
+	OS              string   `json:"os"`
+	Arch            string   `json:"arch"`
+	Home            string   `json:"home"`
+	Shell           string   `json:"shell"`
+	Hostname        string   `json:"hostname"`
+	PID             int      `json:"pid"`
+	Capabilities    []string `json:"capabilities,omitempty"`
 }
 
 // Filesystem payloads
@@ -555,9 +571,55 @@ type ToolsProgressNotification struct {
 }
 
 type NetDialParams struct {
-	StreamID uint32 `json:"streamID"`
-	Network  string `json:"network"`
-	Address  string `json:"address"`
+	StreamID           uint32 `json:"streamID"`
+	Network            string `json:"network"`
+	Address            string `json:"address"`
+	RequireOwnedBySelf bool   `json:"requireOwnedBySelf,omitempty"`
+}
+
+type NetListPortsParams struct {
+	IncludeSystem bool `json:"includeSystem,omitempty"`
+}
+
+type NetListPortsResult struct {
+	Ports   []workspace.RemoteListeningPort `json:"ports"`
+	Source  string                          `json:"source,omitempty"`
+	Limited bool                            `json:"limited,omitempty"`
+}
+
+// Remote Filesystem Watching payloads
+type WatchSyncParams struct {
+	WatcherID    uint64   `json:"watcherID,omitempty"`
+	SyncID       uint64   `json:"syncID"`
+	PriorityDirs []string `json:"priorityDirs,omitempty"`
+	GitRoot      string   `json:"gitRoot,omitempty"`
+	Dirs         []string `json:"dirs,omitempty"`
+}
+
+type WatchCloseParams struct {
+	WatcherID uint64 `json:"watcherID,omitempty"`
+	SyncID    uint64 `json:"syncID,omitempty"`
+}
+
+type WatchSyncResult struct {
+	SyncID   uint64   `json:"syncID"`
+	Watched  int      `json:"watched"`
+	Degraded bool     `json:"degraded"`
+	MaxDirs  int      `json:"maxDirs"`
+	GitDirs  []string `json:"gitDirs,omitempty"`
+}
+
+type WatchWireEvent struct {
+	Path string                   `json:"path"`
+	Op   workspace.WatchOp        `json:"op"`
+	Kind workspace.WatchEntryKind `json:"kind,omitempty"`
+}
+
+type WatchEventsNotification struct {
+	Seq      uint64           `json:"seq"`
+	Events   []WatchWireEvent `json:"events,omitempty"`
+	Overflow bool             `json:"overflow,omitempty"`
+	Degraded bool             `json:"degraded,omitempty"`
 }
 
 // Doctor

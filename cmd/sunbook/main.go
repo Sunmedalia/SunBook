@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	version = "0.6.0"
+	version = "0.6.2"
 	buildID = "dev"
 )
 
@@ -523,11 +523,12 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				return
 			}
 			s.UpdateState(daemon.StateSnapshot{
-				Root:      snap.Root,
-				Attached:  snap.Attached,
-				OpenDocs:  snap.OpenDocs,
-				DirtyDocs: snap.DirtyDocs,
-				Terminals: snap.Terminals,
+				Root:           snap.Root,
+				Attached:       snap.Attached,
+				OpenDocs:       snap.OpenDocs,
+				DirtyDocs:      snap.DirtyDocs,
+				Terminals:      snap.Terminals,
+				ForwardedPorts: snap.ForwardedPorts,
 			})
 		},
 		OnShutdownBegin: func() {
@@ -661,7 +662,7 @@ func runListDaemons(cfgPath string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tROOT")
+	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tROOT")
 	for _, info := range list {
 		state := "background"
 		if info.Attached {
@@ -671,7 +672,7 @@ func runListDaemons(cfgPath string) error {
 		if info.DirtyDocs > 0 {
 			docs = fmt.Sprintf("%d (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.Root)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, info.Root)
 	}
 	return tw.Flush()
 }

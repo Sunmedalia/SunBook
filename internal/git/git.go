@@ -75,6 +75,7 @@ func gitCommand(ctx context.Context, args ...string) *exec.Cmd {
 		ToolID:            "git",
 		Primary:           toolpath.Candidate{Command: "git"},
 		AllowProjectLocal: false,
+		DisallowBatch:     true,
 	}); err == nil {
 		bin = res.Path
 		envPATH = res.EnvPATH

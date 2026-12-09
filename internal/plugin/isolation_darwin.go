@@ -27,17 +27,22 @@ func FileAccessDescription() string {
 	return "Files: plugin/runtime reads; private temporary writes"
 }
 
-func isolatedCommand(entry Entry, executable, scratch string) (*exec.Cmd, error) {
-	return macSandboxCommand(entry, executable, scratch, sandboxExecutable)
+// HasOSSandbox reports whether the host enforces an OS-level filesystem sandbox.
+func HasOSSandbox() bool {
+	return true
 }
 
-func macSandboxCommand(entry Entry, executable, scratch, backend string) (*exec.Cmd, error) {
+func isolatedCommand(entry Entry, executable string, args []string, scratch string) (*exec.Cmd, error) {
+	return macSandboxCommand(entry, executable, args, scratch, sandboxExecutable)
+}
+
+func macSandboxCommand(entry Entry, executable string, args []string, scratch, backend string) (*exec.Cmd, error) {
 	if _, err := exec.LookPath(backend); err != nil {
 		return nil, fmt.Errorf("macOS plugin sandbox unavailable; refusing unsandboxed execution: %w", err)
 	}
 	profile := sandboxProfile(entry, executable, scratch)
-	args := append([]string{"-p", profile, executable}, entry.Manifest.Command[1:]...)
-	return exec.Command(backend, args...), nil
+	cmdArgs := append([]string{"-p", profile, executable}, args...)
+	return exec.Command(backend, cmdArgs...), nil
 }
 
 func sandboxProfile(entry Entry, executable, scratch string) string {
