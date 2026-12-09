@@ -652,4 +652,18 @@ func TestValidateBatchExecForOS(t *testing.T) {
 			t.Fatalf("expected unsafe batch arg %q to be rejected", arg)
 		}
 	}
+	// Unsafe cmd.exe metacharacters in the batch command path itself must also be rejected
+	// (Go leaves argv[0] unquoted when it has no spaces, and %VAR% expands even inside quotes).
+	unsafeCmds := []string{
+		`C:\work\R&D\app\node_modules\.bin\typescript-language-server.cmd`,
+		`C:\Users\My Name\%COMSPEC%\npm\pyright-langserver.cmd`,
+		`C:\work\a|calc\tool.bat`,
+		`C:\work\a^b\tool.cmd`,
+		"C:\\work\\a\nb\\tool.cmd",
+	}
+	for _, cmdPath := range unsafeCmds {
+		if err := ValidateBatchExecForOS("windows", cmdPath, []string{"--stdio"}); err == nil {
+			t.Fatalf("expected unsafe batch command path %q to be rejected", cmdPath)
+		}
+	}
 }

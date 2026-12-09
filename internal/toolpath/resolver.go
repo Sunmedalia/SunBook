@@ -848,11 +848,13 @@ func hasCmdMetachar(s string) bool {
 	return false
 }
 
-// ValidateBatchExec rejects Windows .cmd/.bat invocations whose arguments
-// contain cmd.exe metacharacters, mitigating BatBadBut argument splitting and
-// command injection when invoking npm/Mason/Scoop batch shims. The command path
-// itself is quoted by CreateProcess and is not rejected for paths such as
-// "C:\Program Files (x86)\...".
+// ValidateBatchExec rejects Windows .cmd/.bat invocations whose command path or
+// arguments contain cmd.exe metacharacters (&|<>^%" or control characters),
+// mitigating BatBadBut argument splitting and command injection when invoking
+// npm/Mason/Scoop batch shims. Go only quotes argv[0] when it contains a space,
+// tab, or quote, and cmd.exe expands %VAR% even inside quotes, so both command
+// and args are checked while still allowing spaces and parentheses such as
+// "C:\Program Files (x86)\..." and "proj (1)".
 func ValidateBatchExec(command string, args []string) error {
 	return ValidateBatchExecForOS(runtime.GOOS, command, args)
 }
@@ -861,6 +863,9 @@ func ValidateBatchExec(command string, args []string) error {
 func ValidateBatchExecForOS(goos, command string, args []string) error {
 	if goos != "windows" || !IsWindowsBatch(command) {
 		return nil
+	}
+	if hasCmdMetachar(command) {
+		return fmt.Errorf("refusing to invoke Windows batch script %q: path contains cmd.exe metacharacters", filepath.Base(command))
 	}
 	for _, arg := range args {
 		if hasCmdMetachar(arg) {
