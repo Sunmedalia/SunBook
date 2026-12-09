@@ -747,12 +747,45 @@ func TestSettingsTabBlocksDocumentMutatingCommandsFromPalette(t *testing.T) {
 		t.Fatal("File: Save cleared dirty state of hidden document")
 	}
 
-	// Global preference toggle and tab switching via palette must still work!
+	// Moving focus to Explorer (Ctrl+Shift+E) or Git while Settings stays visible
+	// in the active editor pane must still block Undo and Save via Command Palette.
+	for _, focusCmd := range []string{"view.explorer", "view.git", "view.problems"} {
+		a.execute(focusCmd)
+		runPaletteCmd("Edit: Undo")
+		if doc.Buffer.String() != "edited original" {
+			t.Fatalf("after %s, Edit: Undo from palette mutated hidden document: %q", focusCmd, doc.Buffer.String())
+		}
+		runPaletteCmd("File: Save")
+		disk, err = os.ReadFile(filePath)
+		if err != nil || string(disk) != "original" || !doc.Dirty() {
+			t.Fatalf("after %s, File: Save from palette wrote hidden document: disk=%q dirty=%v err=%v", focusCmd, string(disk), doc.Dirty(), err)
+		}
+	}
+
+	// Return focus to Settings; global preference toggle and tab switching must still work.
+	a.activateSettingsTab()
 	prevAutoPairs := a.cfg.AutoPairs
 	runPaletteCmd("Edit: Toggle Auto-Pairs")
 	if a.cfg.AutoPairs == prevAutoPairs {
 		t.Fatal("Edit: Toggle Auto-Pairs should remain allowed while Settings is active")
 	}
+
+	// Splitting so a visible file pane is active while Settings stays open in the
+	// sibling pane must allow Edit: Undo and File: Save on the active file pane.
+	right := a.splitEditorAxis(splitHorizontal)
+	if right == nil {
+		t.Fatal("failed to split editor pane")
+	}
+	a.activateDocInPane(right, doc)
+	a.execute("view.explorer")
+	runPaletteCmd("File: Save")
+	disk, err = os.ReadFile(filePath)
+	if err != nil || string(disk) != "edited original" || doc.Dirty() {
+		t.Fatalf("File: Save should succeed when active editor pane displays the file: disk=%q dirty=%v err=%v", string(disk), doc.Dirty(), err)
+	}
+
+	// Switch back to Settings pane and verify View: Next Tab still switches away cleanly.
+	a.activateSettingsTab()
 	runPaletteCmd("View: Next Tab")
 	if a.settingsTabActive() || a.focus != "editor" {
 		t.Fatalf("View: Next Tab should still switch away from Settings: active=%v focus=%q", a.settingsTabActive(), a.focus)

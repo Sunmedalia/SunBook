@@ -267,9 +267,13 @@ func (a *App) activeEditorPaneFocus() string {
 	return "editor"
 }
 
+// activeEditorShowsSettings reports whether the active editor pane is currently
+// displaying the Settings tab (regardless of whether keyboard focus is inside
+// Settings, a sidebar like Explorer/Git, or a panel), so document-targeted
+// commands and toolbar actions cannot mutate or save a hidden file behind it.
 func (a *App) activeEditorShowsSettings() bool {
 	return a.focus == "settings" || a.focus == "settingsSearch" ||
-		(a.focus == "editor" && a.settingsTabActiveInPane(a.activeEditorPane()))
+		a.settingsTabActiveInPane(a.activeEditorPane())
 }
 
 // syncSettingsSelectionForNoDetailPane keeps Selected inside the scrolled list
