@@ -71,7 +71,7 @@ Expand-Archive -Path sunbook_0.6.1_windows_amd64.zip -DestinationPath "$HOME\bin
 & "$HOME\bin\sunbook.exe" .
 ```
 
-将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools**，均仅依赖 Python 3.9+ 标准库）可通过 **F1 → Plugins: Browse Store…** 在线安装，离线环境可从仓库 `examples/` 目录本地安装。
+将 `~/.local/bin` 加入 `PATH` 后即可直接运行 `sunbook`。Linux 可使用 `sha256sum --check --ignore-missing SHA256SUMS` 校验。官方插件（**AI Complete**、**AI Explain**、**Markdown Tools**、**Send to Terminal**、**System Monitor**、**Text Tools** 以及 **Rust / C++ / Java** 声明式 LSP 插件）通过 **F1 → Plugins: Browse Store…** 在线安装，支持按当前操作系统与架构自动识别下载对应的零依赖原生 Go 二进制（覆盖 macOS / Linux / Windows，无需预先安装 Python）；离线环境可通过 `make build-plugins` / `make build-plugins-windows` 本地构建或从仓库 `examples/` 目录本地安装。
 
 ### 在线更新（同步 GitHub Releases）
 
@@ -247,11 +247,11 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 点击左侧拼图图标或按 `Ctrl+Shift+X` 打开重设计后的 **Plugins** 侧边栏（支持语义健康摘要、`/` 实时过滤、单键操作 `x`/`1-9`/`e`/`c`/`R`/`l`/`d` 与顶栏 `Plugins (N)` 快捷运行入口）：
 
 - **两栏式 Plugin Store 与一键安全更新**：点击 **Store…** 或 `F1 → Plugins: Browse Store…` 浏览托管于 GitHub 的插件商店，支持 `All` / `Avail` / `Inst` / `Upd` 分类标签与右侧详情预览；GitHub 访问受限时可勾选 **Use gh-proxy for downloads** 加速目录与安装包下载。当商店有更高 SemVer 版本时，可在 `Upd` 列表、预览区 **Update**（`Ctrl+D`）或插件详情一键更新——宿主会先下载并校验 SHA-256 与清单完整性，再停用旧进程并原子替换目录（失败自动回滚、保留 `.plugin-settings.json`），新版本保持禁用直至完成权限重新审核。本地插件可通过 **Local…** 安装。
-- **多平台沙箱与容错**：插件默认禁用，审核权限后启用；文本修改经过预览确认（多块修改支持按 Hunk 逐块勾选采纳）并可一次撤销。外部进程运行时提供超时、30 秒健康检查、重启退避与熔断，macOS 强制启用 Seatbelt 沙箱，Linux 在内核 ≥ 5.13（Landlock LSM，ABI v4+ 含 TCP 限制、ABI v6+ 含 IPC 隔离）启用非特权内核沙箱，两端均过滤宿主环境变量与独立临时 HOME，代码或清单变更自动要求重新审核；声明式 LSP 插件（`"runtime": "declarative"`）直接由宿主在受信任工作区托管外部语言服务器。
+- **多平台自动识别、沙箱与容错**：插件默认禁用，审核权限后启用；文本修改经过预览确认（多块修改支持按 Hunk 逐块勾选采纳）并可一次撤销。商店与本地运行时均按宿主平台自动识别匹配二进制（含 Windows `.exe` 自动解析、Windows ARM64 → AMD64 回退以及旧版 `python3` 插件自动探测）。外部进程运行时提供超时、30 秒健康检查、重启退避与熔断，macOS 强制启用 Seatbelt 沙箱，Linux 在内核 ≥ 5.13（Landlock LSM，ABI v4+ 含 TCP 限制、ABI v6+ 含 IPC 隔离）启用非特权内核沙箱，Windows 采用 Job Object 进程树隔离与环境/临时目录过滤（无 OS 文件系统沙箱，界面明确标注 `process`），代码或清单变更自动要求重新审核；声明式 LSP 插件（`"runtime": "declarative"`）直接由宿主在受信任工作区托管外部语言服务器。
 
 ### 官方插件
 
-所有官方插件均托管于插件商店，源码位于仓库 `examples/`，仅依赖 Python 3.9+ 标准库：
+官方原生 Go 插件源码位于仓库 `plugins/`（依赖零第三方库的 `sdk/go`，编译为 macOS / Linux / Windows 独立二进制并通过 Plugin Store 按系统自动识别安装），同时保留 `examples/` Python 3.9+ 参考实现：
 
 | 插件 | 核心能力 | 所需权限 |
 | --- | --- | --- |

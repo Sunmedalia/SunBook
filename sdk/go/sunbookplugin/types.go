@@ -23,6 +23,7 @@ const (
 	MaxEdits                 = 10000
 	MaxPreviewBytes          = 1024 * 1024
 	MaxTerminalText          = 256 * 1024
+	MaxShellErrorBytes       = 1024
 	MaxAgentTerminalIDs      = 64
 	MaxStatusBarTextBytes    = 160
 	MaxStatusBarShortBytes   = 80
@@ -136,16 +137,18 @@ type Preview struct {
 
 // TerminalAction sends sanitized text to a SunBook built-in terminal or agent.
 type TerminalAction struct {
-	TerminalID       int    `json:"terminalId,omitempty"`
-	AgentTerminalIDs []int  `json:"agentTerminalIds,omitempty"`
-	Text             string `json:"text"`
-	AgentText        string `json:"agentText,omitempty"`
-	Submit           bool   `json:"submit,omitempty"`
-	Focus            bool   `json:"focus,omitempty"`
-	BracketedPaste   *bool  `json:"bracketedPaste,omitempty"`
-	ChooseTarget     bool   `json:"chooseTarget,omitempty"`
-	StartIfNeeded    bool   `json:"startIfNeeded,omitempty"`
-	TargetMode       string `json:"targetMode,omitempty"`
+	TerminalID       int               `json:"terminalId,omitempty"`
+	AgentTerminalIDs []int             `json:"agentTerminalIds,omitempty"`
+	Text             string            `json:"text"`
+	AgentText        string            `json:"agentText,omitempty"`
+	ShellTexts       map[string]string `json:"shellTexts,omitempty"`
+	ShellErrors      map[string]string `json:"shellErrors,omitempty"`
+	Submit           bool              `json:"submit,omitempty"`
+	Focus            bool              `json:"focus,omitempty"`
+	BracketedPaste   *bool             `json:"bracketedPaste,omitempty"`
+	ChooseTarget     bool              `json:"chooseTarget,omitempty"`
+	StartIfNeeded    bool              `json:"startIfNeeded,omitempty"`
+	TargetMode       string            `json:"targetMode,omitempty"`
 }
 
 // StatusBarResult updates a persistent bottom status bar widget (statusbar.v1).

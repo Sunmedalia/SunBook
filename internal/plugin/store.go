@@ -65,7 +65,8 @@ type StorePlugin struct {
 }
 
 // ResolveArtifact returns the best downloadable package for goos/goarch,
-// preferring an exact platform entry and falling back to the universal URL/SHA256.
+// preferring an exact platform entry, falling back from windows/arm64 to
+// windows/amd64 (x64 emulation on Windows ARM64), and finally to universal URL/SHA256.
 func (p StorePlugin) ResolveArtifact(goos, goarch string) (StoreArtifact, bool) {
 	if len(p.Platforms) > 0 {
 		if art, ok := p.Platforms[goos+"/"+goarch]; ok {
@@ -73,6 +74,14 @@ func (p StorePlugin) ResolveArtifact(goos, goarch string) (StoreArtifact, bool) 
 				art.Runtime = p.Runtime
 			}
 			return art, true
+		}
+		if goos == "windows" && goarch == "arm64" {
+			if art, ok := p.Platforms["windows/amd64"]; ok {
+				if art.Runtime == "" {
+					art.Runtime = p.Runtime
+				}
+				return art, true
+			}
 		}
 	}
 	if p.URL != "" && p.SHA256 != "" {

@@ -406,6 +406,22 @@ func validateResult(res *Result, caps map[string]bool) *Error {
 				return NewError("terminal.agentTerminalIds must be an array of at most 64 positive integers")
 			}
 		}
+		if len(t.ShellTexts) > 3 {
+			return NewError("terminal.shellTexts supports only posix, powershell, and cmd entries")
+		}
+		for fam, txt := range t.ShellTexts {
+			if (fam != "posix" && fam != "powershell" && fam != "cmd") || txt == "" || len(txt) > MaxTerminalText || !utf8.ValidString(txt) || strings.ContainsRune(txt, 0) {
+				return NewError("terminal.shellTexts entries must map posix/powershell/cmd to non-empty UTF-8 text up to 256 KiB without NUL")
+			}
+		}
+		if len(t.ShellErrors) > 3 {
+			return NewError("terminal.shellErrors supports only posix, powershell, and cmd entries")
+		}
+		for fam, msg := range t.ShellErrors {
+			if (fam != "posix" && fam != "powershell" && fam != "cmd") || msg == "" || len(msg) > MaxShellErrorBytes || !utf8.ValidString(msg) || strings.IndexFunc(msg, unicode.IsControl) >= 0 {
+				return NewError("terminal.shellErrors entries must map posix/powershell/cmd to non-empty single-line UTF-8 text up to 1024 bytes")
+			}
+		}
 		switch t.TargetMode {
 		case "", "auto", "agent", "shell":
 		default:

@@ -12,20 +12,28 @@ GitHub 托管仓库：https://github.com/Sunmedalia/SunBook-plugins
 ### 推荐官方发布路径（CI 工作流）
 
 官方正式发布统一通过 [.github/workflows/plugins-release.yml](../.github/workflows/plugins-release.yml) 产出（`plugins-v*` tag 或手动 `workflow_dispatch`）：
-- `ubuntu-latest` 构建 `linux/amd64`、`linux/arm64`；
+- `ubuntu-latest` 构建 `linux/amd64`、`linux/arm64`（含 3 个通用声明式 LSP 插件）；
 - `macos-latest` 启用 `--darwin-cgo` 构建 `darwin/arm64`、`darwin/amd64`（确保 macOS 版 `system-monitor` 内含原生 Mach 每核 CPU 与内存指标），并自动解压校验 `dashboard` 输出包含每核指标行 `| CPU 0 |`；
-- `assemble` 任务合并生成全部 24 个 ZIP、`index-v2.json` 与 `SHA256SUMS`（产物不提交到主仓库 Git 历史）。
+- `windows-latest` 构建 `windows/amd64`、`windows/arm64`（纯 Go 零 CGO，内含 Win32/NT 系统指标与 `.exe` 可执行文件），并用编译出的 `sunbook.exe --check-plugin` 逐一验证全部 6 款 Windows 原生插件及 3 款声明式 LSP 插件的自动识别与握手；
+- `assemble` 任务合并并去重生成全部 **39 个 ZIP**（6 款原生插件 × 6 平台 + 3 款全平台声明式 LSP 插件）、`index-v2.json` 与 `SHA256SUMS`，并执行 `pluginpack verify-catalog` 校验所有 ZIP 哈希、必填 6 平台与 Windows PE `MZ` 文件头（产物不提交到主仓库 Git 历史）。
 
 ### 手动打包（必须在 macOS 上执行以包含 Mach 指标）
 
-如需本地手动生成全部 4 平台发布包，请**在 macOS 主机**运行并显式传入 `--darwin-cgo`（在 macOS 上默认开启；在非 macOS 主机上打包 `darwin` 目标的 `system-monitor` 会直接拒绝，避免误发缺少每核指标的降级包）：
+如需本地手动生成全部 6 平台发布包，请**在 macOS 主机**运行并显式传入 `--darwin-cgo`（在 macOS 上默认开启；在非 macOS 主机上打包 `darwin` 目标的 `system-monitor` 会直接拒绝，避免误发缺少每核指标的降级包）：
 
 ```sh
+TAG=plugins-v2.1.0
 go run ./cmd/pluginpack package \
-  --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64 \
+  --targets darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64 \
   --darwin-cgo \
-  --base-url https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.0.0 \
+  --base-url "https://github.com/Sunmedalia/SunBook-plugins/releases/download/${TAG}" \
   --output dist/marketplace
+
+go run ./cmd/pluginpack verify-catalog \
+  --catalog dist/marketplace/index-v2.json \
+  --packages-dir dist/marketplace/packages \
+  --checksums dist/marketplace/SHA256SUMS \
+  --require-platforms darwin/arm64,darwin/amd64,linux/arm64,linux/amd64,windows/amd64,windows/arm64
 ```
 
 手动发布前请校验打包出的 macOS `system-monitor` ZIP 确实报告原生 Mach 每核指标而非负载均值估算：
@@ -40,9 +48,25 @@ printf '%s\n%s\n' \
 rm -rf "$tmp"
 ```
 
-发布时将 `dist/marketplace/packages/*.zip` 与 `SHA256SUMS` 上传至 `SunBook-plugins` 的 GitHub Release，仅提交 `index-v2.json` 到仓库主分支。
+### 同步到 `SunBook-plugins` 商店仓库
 
-`schemaVersion: 2` 条目新增可选 `platforms` 映射（如 `"darwin/arm64"` → `{ "url", "sha256", "runtime" }`），也允许继续提供顶层通用 `url` / `sha256`（用于跨平台脚本或声明式 LSP 插件）。新客户端会按当前 `GOOS/GOARCH` 自动匹配产物；若默认 `index-v2.json` 返回 404，则自动回退读取 `index.json`。
+发布时必须**先上传 ZIP 与 `SHA256SUMS` 到 GitHub Release，再更新 `index-v2.json`**（避免线上客户端拉取到新索引后下载 404）：
+
+```sh
+# 1. 创建 Release 并上传全部 39 个 ZIP 与 SHA256SUMS
+gh release create "$TAG" \
+  --repo Sunmedalia/SunBook-plugins \
+  --title "SunBook Plugins $TAG" \
+  dist/marketplace/packages/*.zip dist/marketplace/SHA256SUMS
+
+# 2. 在 SunBook-plugins 本地克隆目录提交并推送 index-v2.json
+cp dist/marketplace/index-v2.json /path/to/SunBook-plugins/index-v2.json
+git -C /path/to/SunBook-plugins add index-v2.json
+git -C /path/to/SunBook-plugins commit -m "chore(catalog): publish $TAG with Windows amd64/arm64 plugins"
+git -C /path/to/SunBook-plugins push origin main
+```
+
+`schemaVersion: 2` 条目新增可选 `platforms` 映射（如 `"darwin/arm64"`、`"windows/amd64"`、`"windows/arm64"` → `{ "url", "sha256", "runtime" }`），也允许继续提供顶层通用 `url` / `sha256`（用于跨平台脚本或声明式 LSP 插件）。客户端会按当前 `GOOS/GOARCH` 自动匹配产物（在 `windows/arm64` 上若缺少原生条目会自动回退 `windows/amd64`）；若默认 `index-v2.json` 返回 404，则自动回退读取 `index.json`。
 
 ## 旧版 Python 示例包（Schema v1）
 

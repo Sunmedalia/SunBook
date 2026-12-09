@@ -779,3 +779,48 @@ func TestStoreSchemaV2MultiPlatformAndLegacyFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestStoreResolveArtifactWindowsPlatformsAndArm64Fallback(t *testing.T) {
+	amd64Art := StoreArtifact{
+		URL:     "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.1.0/text-tools-2.0.0-windows-amd64.zip",
+		SHA256:  strings.Repeat("a", 64),
+		Runtime: "Native Go (windows/amd64)",
+	}
+	arm64Art := StoreArtifact{
+		URL:     "https://github.com/Sunmedalia/SunBook-plugins/releases/download/plugins-v2.1.0/text-tools-2.0.0-windows-arm64.zip",
+		SHA256:  strings.Repeat("b", 64),
+		Runtime: "Native Go (windows/arm64)",
+	}
+
+	both := StorePlugin{
+		ID:      "text-tools",
+		Runtime: "Native Go binary",
+		Platforms: map[string]StoreArtifact{
+			"windows/amd64": amd64Art,
+			"windows/arm64": arm64Art,
+		},
+	}
+	if got, ok := both.ResolveArtifact("windows", "amd64"); !ok || got != amd64Art {
+		t.Fatalf("windows/amd64 exact match = (%+v, %v), want %+v", got, ok, amd64Art)
+	}
+	if got, ok := both.ResolveArtifact("windows", "arm64"); !ok || got != arm64Art {
+		t.Fatalf("windows/arm64 exact match = (%+v, %v), want %+v", got, ok, arm64Art)
+	}
+
+	amd64Only := StorePlugin{
+		ID:      "text-tools",
+		Runtime: "Native Go binary",
+		Platforms: map[string]StoreArtifact{
+			"windows/amd64": amd64Art,
+		},
+	}
+	if got, ok := amd64Only.ResolveArtifact("windows", "arm64"); !ok || got != amd64Art {
+		t.Fatalf("windows/arm64 fallback to windows/amd64 = (%+v, %v), want %+v", got, ok, amd64Art)
+	}
+	if _, ok := amd64Only.ResolveArtifact("windows", "386"); ok {
+		t.Fatal("windows/386 must not fall back to windows/amd64")
+	}
+	if _, ok := amd64Only.ResolveArtifact("linux", "arm64"); ok {
+		t.Fatal("linux/arm64 must not match windows/amd64")
+	}
+}
