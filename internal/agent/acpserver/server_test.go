@@ -103,7 +103,7 @@ func TestACPServerRoundTripWithSunBookACPClient(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- ServeStream(ctx, serverEnd, Options{
-			Version:       "0.6.3-test",
+			Version:       "0.6.4-test",
 			Config:        config.DefaultNativeAgentConfig(),
 			ProviderID:    "mock",
 			Provider:      &mockACPProvider{},

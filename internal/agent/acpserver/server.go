@@ -52,7 +52,7 @@ func ServeStdio(ctx context.Context, opts Options) error {
 // ServeStream serves ACP v1 over any bidirectional byte stream (including pipes in tests).
 func ServeStream(ctx context.Context, rw io.ReadWriteCloser, opts Options) error {
 	if opts.Version == "" {
-		opts.Version = "0.6.3"
+		opts.Version = "0.6.4"
 	}
 	srv := &Server{
 		opts:     opts,

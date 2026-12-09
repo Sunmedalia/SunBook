@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.4
+
+- **内置原生 AI 编程 Agent 与 Harness 运行时（`internal/agent` / `internal/acp` / `internal/ui` / `internal/config` / `cmd/sunbook`）**：
+  - **纯 Go 原生多 Provider LLM 客户端与流式引擎（`internal/agent/llm`）**：内置 Anthropic Messages、OpenAI Responses API、OpenAI Chat Completions 与 Google Gemini 流式客户端，预置 `anthropic`、`openai`、`gemini`、`deepseek`、`ollama` 五大 Provider 及最长前缀模型计费；支持扩展思考块往返（Anthropic 逐块 thinking signature / `redacted_thinking` 与 Gemini `thoughtSignature`）、Prompt Caching、请求体空闲超时、断流检测与自动重试、工具参数 JSON 校验、敏感 Header 脱敏以及按需 SSH 远端网络代理（不静默回退直连）。
+  - **Agent Harness 引擎、工具链、会话/检查点与安全加固（`internal/agent/harness` / `internal/agent/tools` / `internal/acp`）**：支持 `code` / `plan` / `ask` / `review` 四种模式、基于 Tree-sitter 的仓库地图（RepoMap）、自动/手动上下文压缩（`compactionThreshold`）、可恢复的工作区 JSONL 会话、按会话隔离的文件与分支检查点回滚、受只读白名单约束的子代理（`spawn_subagent`）、生命周期钩子（`PreToolUse` / `PostToolUse` / `PostEdit` / `Stop`，非零退出 fail-closed，`"ask"` 触发真实权限审批）及 MCP Server 客户端（Stdio 单读协程与 Streamable HTTP SSE + `Mcp-Session-Id`）；内置文件系统（保留 CRLF/UTF-8 BOM、Hashline 精准定位编辑）、搜索、Git、LSP 自动校验与命令执行工具，严格实施 `PathGuard`、敏感文件策略、精细化命令风险分类（高风险命令永不自动放行）、只读工作区拒写、进程组超时清理、API Key 环境变量剥离与可选 macOS Seatbelt 沙箱。
+  - **TUI 配置向导、无头 CLI 与标准 ACP v1 服务端（`internal/ui` / `internal/agent/acpserver` / `cmd/sunbook`）**：在 Agent 面板与 Settings 中新增 **Configure SunBook Native Agent…** 向导（API Key 独立写入 `0600` 权限的 `.agent-secrets.json` 而不污染 `config.json`，支持连接测试、会话恢复与检查点回滚）；新增无头单轮执行 CLI（`--agent-run` / `--agent-mode` / `--agent-provider` / `--agent-model` / `--agent-auto-approve` / `--agent-json`，规范区分 `0` 完成 / `1` 错误 / `2` 取消或超限退出码）与标准 ACP v1 stdio 服务端（`sunbook --acp-serve`）。
+- **Settings TUI 升级为全窗格工作区标签页（`internal/ui` / `internal/config`）**：
+  - **工作区标签页（`⚙ Settings ×`）与双栏可操作界面**：取代原 `64×11` 紧凑弹窗，升级为与代码文件并列的全窗格工作区标签页（复用面包屑高度，支持 `Ctrl+Tab` 切换、`Ctrl+W`/`Esc` 关闭与标签栏点击，不注入伪文档）；新增 **2 行分类标签栏**（`All`、`Appearance`、`Editor`、`Code & AI`、`Tools & Remote`、`Plugins & System` 6 大分类，带实时计数、`• Modified N` 徽标与三档自适应宽度标签）、顶部快捷工具栏（`config.json`、`Split JSON`、`Reload`、`Doctor`、`Expand`）与宽屏双栏列表 + Inspector 控制面板（窄屏自动回退单栏）。
+  - **42 项配置就地编辑、跨分类实时搜索与隐藏文件安全保护**：支持键盘（`Space`/`Enter`/`←`/`→`/`-`/`+`/`r`）与鼠标单击就地切换开关、单选枚举卡片与数值步进/预设芯片而不关闭面板；新增 `tabSize`（1–16）、`insertSpaces`、`autoPairs`、`restoreSession`、`terminalScrollback`（500–100000）直接配置与原子持久化，并扁平化常用子菜单选项；支持 `/` / `Ctrl+F` 跨分类相关性排序搜索、`m` 筛选已修改项、外部 `config.json` 热重载实时刷新（含无效 JSON 错误反馈）、与实时预览选择器无缝往返，以及在侧栏/面板聚焦、命令面板与窄短窗格下的隐藏文档防误写护栏。
+
 ## 0.6.3
 
 - **原生 ACP（Agent Client Protocol）AI Agent 集成与多文件 Diff 审阅流（`internal/acp` / `internal/review` / `internal/ui` / `internal/remote` / `internal/daemon` / `internal/config`）**：

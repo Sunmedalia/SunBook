@@ -26,9 +26,9 @@ type BuildInfo struct {
 }
 
 var currentBuildInfo = BuildInfo{
-	Version:       "0.6.3",
+	Version:       "0.6.4",
 	RawBuildID:    "dev",
-	ServerBuildID: "0.6.3-dev",
+	ServerBuildID: "0.6.4-dev",
 }
 
 // SetBuildInfo configures the version/build identity used when deploying remote servers.
