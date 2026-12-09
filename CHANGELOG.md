@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+- **Remote-SSH 远端文件监听与通用端口转发（`internal/remote` / `internal/ui` / `internal/daemon` / `internal/config`）**：
+  - **事件驱动的远端文件监听（Remote Watcher）**：在 `ProtocolVersion = 1` 下通过增量能力协商（`watch.v1`）兼容旧版 `sunbook-server`；远端复用 `LocalWatcher` 实现三层优先级目录监听、服务端 Git/Worktree 符号链接解析、主机侧 `WatchEntryKind` 文件类型标注以及 200ms / 256 事件 / 128 KiB/s 突发限流（溢出折叠为 `overflow: true`）。客户端 `RemoteWatcher` 支持 50ms 合并幂等 `watch.sync`、代次隔离（`WatcherID`）、断线重连后自动恢复订阅与合成溢出对账，并将健康状态下的远端轮询放宽至 30s（后台 60s）、降级或断开时立即收紧。
+  - **基于多路复用通道的通用 TCP 端口转发与自动探测**：为 `mux.Stream` 新增兼容旧线的 TCP 半关闭（`CloseWrite()`）与即时中断（`FrameReset` + 有界墓碑防重建），在 `AllowTcpForwarding no` 的 SSH 服务器下亦可经 `net.dial` 稳定转发远端环回或内网端口；本地严格仅监听 `127.0.0.1`（`tcp4`），支持自动/指定本地端口、Windows Winsock 与 Unix 端口冲突自动回退、热更换本地端口、重连保留原本地端口（`Active → Paused → Active`）与流量/连接数统计。内置零外部依赖 Linux `/proc/net/tcp{,6}` 与 macOS `lsof` 远端监听端口探测（`net.listPorts`），自动转发严格遵循工作区信任边界并在拨号前/拨号后执行实时对端四元组与 UID 归属校验（支持可传输半关闭状态及服务 `Accept()` 后关闭监听器的场景）。
+  - **Remote 侧栏、Ports 管理面板与后台守护进程保护**：新增 Remote 侧栏 `FORWARDED PORTS` / `DETECTED PORTS` 区块、状态栏可点击 `Ports` 徽标、命令面板端口操作、每主机 `ssh.hosts.<host>.forwardedPorts` 持久化与 `ssh.remoteWatcher` / `ssh.autoForwardPorts`（`"off" | "notify" | "auto"`）热重载；后台守护进程分离后保持活动端口转发存活，并在 `--list-daemons`、空闲关闭与在线自更新重启守护进程前拒绝中断存在活动转发端口的会话。
+- **通用声明式外部格式化管线、Multi-LSP 路由与 UI 架构模块化（`internal/config` / `internal/workspace` / `internal/lsp` / `internal/remote` / `internal/ui`）**：
+  - **声明式外部格式化工具（`formatters` / `formatByLanguage`）**：支持按语言配置多个外部格式化器（`mode`、`lspFallback`、工作区根边界检查、Unix/Windows 进程管理与 `${file}` POSIX 路径语义展开），严格受工作区信任门控；新增 Remote-SSH `format.external` 与请求级 `format.cancel` RPC，在编辑切换或取消时立即终止远端格式化子进程。
+  - **Multi-LSP 文档绑定与扇出聚合路由**：语言服务器配置新增 `extensions`、`fileNames`、`languageIds`、`priority`、`exclusive` 与 `disabledCapabilities`；支持单文件绑定多个语言服务器、按客户端分区的诊断汇总、带宽限超时与请求取消的多服务器请求扇出聚合（补全/定义/引用/悬浮/符号等），以及配置热重载时自动协调已打开文档的 LSP 绑定。
+  - **UI 架构模块化重构**：从 `App` 拆分 `updaterState`、`searchState`、`explorerState`、`gitState`、`lspState`、`pluginState`、`terminalState` 领域状态；引入 `ModalContent` 接口、`modalKind` 与统一 `closeModal` 生命周期移除全部特化弹窗指针；以 `HitboxRegistry` 统一整帧命中测试与鼠标派发，并新增 `architecture_guard_test.go` 架构守卫测试。
+
 ## 0.6.0
 
 - **原生 Windows x86-64（`sunbook.exe`）正式支持**：
