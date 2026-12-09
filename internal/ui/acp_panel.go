@@ -151,7 +151,11 @@ func (a *App) layoutACPSubRects(st *acpState) {
 	st.headerRect = rect{r.X, r.Y, r.W, 2}
 	inW := max(4, r.W-3)
 	vis := wrapComposerInput(st.input, inW)
-	inputLines := max(1, min(6, len(vis)))
+	minInputLines := 2
+	if r.H < 10 {
+		minInputLines = 1
+	}
+	inputLines := max(minInputLines, min(7, len(vis)))
 	chipsH := 0
 	if len(a.activeACPChips()) > 0 {
 		chipsH = 1
@@ -159,7 +163,7 @@ func (a *App) layoutACPSubRects(st *acpState) {
 	footerH := acpComposerFooterHeight(st, r.H)
 	composerH := inputLines + chipsH + footerH // optional chips row + wrapped input lines + bottom control/telemetry bar(s)
 	if composerH > r.H/2 {
-		composerH = max(1+chipsH+footerH, r.H/2)
+		composerH = max(minInputLines+chipsH+footerH, r.H/2)
 	}
 	activityH := 0
 	if (st.turnActive || (a.acpPendingPermissionCount() > 0 && st.permMinimized)) && r.H >= 10 {
@@ -265,9 +269,7 @@ func (a *App) drawACPPanel() {
 		addBtn(fmt.Sprintf("Perm(%d)", permN), "acp.permission", "Open pending permission approval (Ctrl+K P)", true)
 	}
 	addBtn("Agent", "acp.chooseAgent", "Select or switch coding agent (Native / ACP)", false)
-	if isNativeAgentID(st.agentID) {
-		addBtn("Hist", "agent.sessions", "Browse & resume saved sessions (History)", false)
-	}
+	addBtn("History", "agent.sessions", "Browse & resume saved sessions (History)", false)
 	addBtn("New", "acp.newSession", "Start a fresh agent session", false)
 	if st.turnActive {
 		addBtn("Stop", "acp.cancel", "Cancel current agent turn (Esc)", true)
@@ -279,6 +281,8 @@ func (a *App) drawACPPanel() {
 		addBtn("Opts", "acp.configOption", "Configure ACP session options (Model / Effort / Config)", false)
 	}
 	if isNativeAgentID(st.agentID) {
+		addBtn("Cfg", "agent.configureNative", "Open SunBook Native Agent Control Center", false)
+
 		skLbl := "Skills"
 		if n := a.agentEnabledSkillCount(); n > 0 {
 			skLbl = fmt.Sprintf("Skills(%d)", n)
@@ -291,7 +295,6 @@ func (a *App) drawACPPanel() {
 			mcpLbl = fmt.Sprintf("MCP %d/%d", mcpConn, mcpTotal)
 		}
 		addBtn(mcpLbl, "agent.mcp", "Manage MCP servers, tools, resources & prompts", mcpConn > 0)
-		addBtn("Cfg", "agent.configureNative", "Open SunBook Native Agent Control Center", false)
 	}
 
 	// --- Transcript Body ---
@@ -1335,9 +1338,7 @@ func (a *App) acpTranscriptKey(name string) {
 		}
 		a.copySelectedACPBlock()
 	case "h":
-		if isNativeAgentID(st.agentID) {
-			a.chooseNativeAgentSessions()
-		}
+		a.chooseNativeAgentSessions()
 	case "o":
 		if target := a.selectedOrLatestToolBlock(); target != nil {
 			a.inspectACPToolBlock(target)

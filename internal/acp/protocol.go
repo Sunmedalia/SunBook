@@ -14,6 +14,7 @@ const (
 	MethodAuthenticate           = "authenticate"
 	MethodSessionNew             = "session/new"
 	MethodSessionLoad            = "session/load"
+	MethodSessionList            = "session/list"
 	MethodSessionPrompt          = "session/prompt"
 	MethodSessionCancel          = "session/cancel"
 	MethodSessionSetMode         = "session/set_mode"
@@ -92,10 +93,17 @@ type PromptCapabilities struct {
 	EmbeddedContext bool `json:"embeddedContext,omitempty"`
 }
 
+type SessionListCapabilities struct{}
+
+type SessionCapabilities struct {
+	List *SessionListCapabilities `json:"list,omitempty"`
+}
+
 type AgentCapabilities struct {
-	LoadSession        bool               `json:"loadSession,omitempty"`
-	PromptCapabilities PromptCapabilities `json:"promptCapabilities,omitempty"`
-	Meta               map[string]any     `json:"_meta,omitempty"`
+	LoadSession         bool                `json:"loadSession,omitempty"`
+	PromptCapabilities  PromptCapabilities  `json:"promptCapabilities,omitempty"`
+	SessionCapabilities SessionCapabilities `json:"sessionCapabilities,omitempty"`
+	Meta                map[string]any      `json:"_meta,omitempty"`
 }
 
 type AuthMethod struct {
@@ -124,6 +132,24 @@ type SessionLoadParams struct {
 	SessionID  string           `json:"sessionId"`
 	CWD        string           `json:"cwd"`
 	MCPServers []map[string]any `json:"mcpServers"`
+}
+
+type SessionListParams struct {
+	CWD    string `json:"cwd,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type SessionInfo struct {
+	SessionID string         `json:"sessionId"`
+	CWD       string         `json:"cwd,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	UpdatedAt string         `json:"updatedAt,omitempty"`
+	Meta      map[string]any `json:"_meta,omitempty"`
+}
+
+type SessionListResult struct {
+	Sessions   []SessionInfo `json:"sessions"`
+	NextCursor string        `json:"nextCursor,omitempty"`
 }
 
 type SessionMode struct {

@@ -562,6 +562,7 @@ func (a *App) selectACPAgent(id, name string, cfg config.AgentConfig) {
 	st := a.ensureACP()
 	a.closeACPDropdown()
 	if st.agentID != id {
+		a.saveACPSessionSnapshot()
 		a.stopACPSession(true)
 		st.agentID = id
 		st.agentName = name
@@ -772,7 +773,13 @@ func (a *App) startACPSession(resume bool) {
 				infoName = initRes.AgentInfo.Name
 			}
 			a.acp.agentName = infoName
-			a.appendACPSystemBlock(fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID)))
+			msg := fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID))
+			if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
+				if saved, err := acp.ListSessionRecords(histDir, wsKey, agID, 50); err == nil && len(saved) > 0 {
+					msg += fmt.Sprintf(" · %d saved in History", len(saved))
+				}
+			}
+			a.appendACPSystemBlock(msg)
 			a.invalidate()
 			a.syncDaemonState(false)
 		})
@@ -945,6 +952,7 @@ func (a *App) newACPSession() {
 		return
 	}
 	st := a.ensureACP()
+	a.saveACPSessionSnapshot()
 	st.blocks = nil
 	st.transcriptSize = 0
 	st.scrollTop = 0
@@ -1035,6 +1043,7 @@ func (a *App) sendACPPrompt() {
 
 	a.pushACPInputHistory(promptText)
 	a.appendACPUserBlock(promptText, chipLabels)
+	a.saveACPSessionSnapshot()
 	st.turnSeq++
 	turnSeq := st.turnSeq
 	turnCtx, cancel := context.WithCancel(a.ctx)
@@ -1082,6 +1091,7 @@ func (a *App) sendACPPrompt() {
 				}
 			}
 			a.onACPTurnFinished(a.acp.agentName)
+			a.saveACPSessionSnapshot()
 			a.invalidate()
 			a.syncDaemonState(false)
 		})

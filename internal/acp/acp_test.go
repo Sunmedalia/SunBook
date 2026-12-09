@@ -962,3 +962,108 @@ func TestCommandRiskSafeReadOnlyPipelines(t *testing.T) {
 		}
 	}
 }
+
+func TestACPSessionHistoryStoreAndListRPC(t *testing.T) {
+	baseDir := t.TempDir()
+	wsKey := "/tmp/project-a"
+	now := time.Now().Truncate(time.Second)
+
+	rec1 := SessionRecord{
+		SessionID:    "sess-old",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		CWD:          wsKey,
+		Title:        "Investigate cache hit rate",
+		Model:        "gpt-5.4",
+		TurnCount:    2,
+		CreatedAt:    now.Add(-2 * time.Hour),
+		UpdatedAt:    now.Add(-1 * time.Hour),
+		Messages: []SessionPreviewMessage{
+			{Role: "user", Text: "Check cache hit rate", Timestamp: now.Add(-2 * time.Hour)},
+			{Role: "assistant", Text: "Cache ratio is 91%.", Timestamp: now.Add(-1 * time.Hour)},
+		},
+	}
+	rec2 := SessionRecord{
+		SessionID:    "sess-new",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		CWD:          wsKey,
+		Title:        "Refactor auth middleware",
+		TurnCount:    1,
+		CreatedAt:    now.Add(-10 * time.Minute),
+		UpdatedAt:    now,
+	}
+	if err := SaveSessionRecord(baseDir, rec1); err != nil {
+		t.Fatalf("SaveSessionRecord rec1: %v", err)
+	}
+	if err := SaveSessionRecord(baseDir, rec2); err != nil {
+		t.Fatalf("SaveSessionRecord rec2: %v", err)
+	}
+	list, err := ListSessionRecords(baseDir, wsKey, "codex", 10)
+	if err != nil || len(list) != 2 || list[0].SessionID != "sess-new" || list[1].SessionID != "sess-old" {
+		t.Fatalf("unexpected ListSessionRecords: %+v err=%v", list, err)
+	}
+	if err := RenameSessionRecord(baseDir, wsKey, "codex", "sess-old", "Cache audit"); err != nil {
+		t.Fatalf("RenameSessionRecord: %v", err)
+	}
+	loaded, ok := LoadSessionRecord(baseDir, wsKey, "codex", "sess-old")
+	if !ok || loaded.Title != "Cache audit" || len(loaded.Messages) != 2 {
+		t.Fatalf("unexpected loaded renamed record: ok=%v rec=%+v", ok, loaded)
+	}
+
+	merged := MergeRemoteSessions(list, []SessionInfo{
+		{SessionID: "sess-remote-1", Title: "Remote CLI session", UpdatedAt: now.Add(5 * time.Minute).UTC().Format(time.RFC3339)},
+		{SessionID: "sess-old", Title: "Old title from server"},
+	}, "codex", "Codex (ACP)", wsKey, true)
+	if len(merged) != 3 || merged[0].SessionID != "sess-remote-1" || !merged[0].Remote || !merged[0].Loadable {
+		t.Fatalf("unexpected MergeRemoteSessions: %+v", merged)
+	}
+
+	if err := DeleteSessionRecord(baseDir, wsKey, "codex", "sess-new"); err != nil {
+		t.Fatalf("DeleteSessionRecord: %v", err)
+	}
+	if _, ok := LoadSessionRecord(baseDir, wsKey, "codex", "sess-new"); ok {
+		t.Fatal("expected deleted record to be absent")
+	}
+
+	// Verify Client.ListSessions RPC round-trip.
+	cConn, sConn := newPipePair()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case MethodInitialize:
+			return InitializeResult{
+				ProtocolVersion: ProtocolVersion,
+				AgentCapabilities: AgentCapabilities{
+					LoadSession:         true,
+					SessionCapabilities: SessionCapabilities{List: &SessionListCapabilities{}},
+				},
+			}, nil
+		case MethodSessionList:
+			return SessionListResult{
+				Sessions: []SessionInfo{{SessionID: "codex-42", Title: "Fix tests", CWD: wsKey}},
+			}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := StartStreamWithStderr(ctx, StartOptions{Command: "codex-acp"}, cConn, nil, nil, nil, &recordingHost{})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr: %v", err)
+	}
+	defer cl.Close()
+	if cl.InitResult().AgentCapabilities.SessionCapabilities.List == nil {
+		t.Fatal("expected SessionCapabilities.List advertised")
+	}
+	res, err := cl.ListSessions(ctx, wsKey, "")
+	if err != nil || len(res.Sessions) != 1 || res.Sessions[0].SessionID != "codex-42" {
+		t.Fatalf("ListSessions got %+v err=%v", res, err)
+	}
+}

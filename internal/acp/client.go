@@ -591,6 +591,18 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServ
 	return res, nil
 }
 
+// ListSessions queries an ACP agent's session/list endpoint for resumable sessions.
+func (c *Client) ListSessions(ctx context.Context, cwd, cursor string) (SessionListResult, error) {
+	var res SessionListResult
+	if err := c.call(ctx, MethodSessionList, SessionListParams{
+		CWD:    cwd,
+		Cursor: cursor,
+	}, &res); err != nil {
+		return SessionListResult{}, err
+	}
+	return res, nil
+}
+
 // Prompt sends a user turn and blocks until the agent finishes and returns StopReason.
 // While waiting, session/update notifications and agent requests flow asynchronously.
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentBlock) (SessionPromptResult, error) {

@@ -60,9 +60,17 @@ func TestAgentUXCleanComposerAndFooterPills(t *testing.T) {
 	a.syncNativeAgentIdleMetadata()
 	a.draw()
 
-	// Without chips, composer hides the redundant "Context: none..." row so input starts at composerRect.Y.
+	// Without chips, composer hides the redundant "Context: none..." row so input starts at composerRect.Y,
+	// and the input box is 2 rows tall by default.
 	if st.inputRect.Y != st.composerRect.Y {
 		t.Fatalf("expected inputRect.Y == composerRect.Y (%d) when no chips, got %d", st.composerRect.Y, st.inputRect.Y)
+	}
+	if st.inputRect.H != 2 {
+		t.Fatalf("expected default empty composer input box height == 2 rows, got %d", st.inputRect.H)
+	}
+	headerRow2 := agentPanelRowText(a, st.headerRect.Y+1, st.headerRect.X, st.headerRect.X+st.headerRect.W)
+	if !strings.Contains(headerRow2, "History") || strings.Contains(headerRow2, " Hist ") {
+		t.Fatalf("expected Header Row 2 to show 'History' instead of 'Hist', got %q", headerRow2)
 	}
 	var panelBuf strings.Builder
 	for y := st.panelRect.Y; y < st.panelRect.Y+st.panelRect.H; y++ {
@@ -755,5 +763,228 @@ func TestAgentUXExternalACPConfigOptionsDropdown(t *testing.T) {
 	mu.Unlock()
 	if cid != "reasoning_effort" || val != "high" {
 		t.Fatalf("SetConfigOption RPC got (%q, %q), want (reasoning_effort, high)", cid, val)
+	}
+}
+
+func TestAgentUXModelPickerDirectClickSelect(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.cfg.NativeAgent = config.DefaultNativeAgentConfig()
+	a.cfg.NativeAgent.DefaultProvider = "anthropic"
+	a.cfg.NativeAgent.DefaultModel = "claude-sonnet-4-5"
+	a.fetchedNativeModels = map[string][]llm.RemoteModel{
+		"anthropic": {
+			{ID: "claude-sonnet-4-5", ContextWindow: 200000, MaxOutputTokens: 16384},
+			{ID: "claude-opus-4-6", ContextWindow: 1000000, MaxOutputTokens: 32000},
+		},
+	}
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = config.NativeAgentID
+	a.syncNativeAgentIdleMetadata()
+	a.draw()
+
+	// Click the Model pill below the composer.
+	var modPill *acpQuickPillHit
+	for i := range st.quickHits {
+		if st.quickHits[i].Command == "agent.chooseModel" {
+			modPill = &st.quickHits[i]
+			break
+		}
+	}
+	if modPill == nil {
+		t.Fatalf("expected agent.chooseModel footer pill, got %+v", st.quickHits)
+	}
+	click(a, modPill.X0+1, modPill.Y)
+	a.draw()
+
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Select Model") {
+		t.Fatalf("expected Select Model picker modal, got %+v", a.modal)
+	}
+	if a.modal.ListH < 2 {
+		t.Fatalf("expected clickable model rows rendered (ListH >= 2), got ListH=%d modalRect=%+v", a.modal.ListH, a.modalRect)
+	}
+	if !strings.HasPrefix(a.modal.Visible[0].Label, "claude-sonnet-4-5") || !strings.HasPrefix(a.modal.Visible[1].Label, "claude-opus-4-6") {
+		t.Fatalf("expected selectable models placed at top of picker, got %+v", a.modal.Visible[:min(3, len(a.modal.Visible))])
+	}
+
+	// Single-click directly on row 1 (claude-opus-4-6) to select without typing any model ID!
+	click(a, a.modalRect.X+4, a.modal.ListY+1)
+	if a.modal != nil {
+		t.Fatalf("expected model picker to close after direct click selection")
+	}
+	if a.cfg.NativeAgent.DefaultModel != "claude-opus-4-6" {
+		t.Fatalf("DefaultModel = %q, want claude-opus-4-6", a.cfg.NativeAgent.DefaultModel)
+	}
+}
+
+func TestAgentUXExternalACPHistoryAndSessionListResume(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.openACPPanel()
+	st := a.ensureACP()
+	st.agentID = "codex"
+	st.agentName = "Codex (ACP)"
+	st.sessionID = "codex-active"
+	st.connectSeq = 1
+	st.state = acp.StateReady
+
+	// Save a local ACP session record to disk for this workspace + agent.
+	wsKey, histDir := a.acpHistoryPaths()
+	if err := acp.SaveSessionRecord(histDir, acp.SessionRecord{
+		SessionID:    "codex-local-1",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		Title:        "Local saved Codex chat",
+		TurnCount:    2,
+		UpdatedAt:    time.Now().Add(-5 * time.Minute),
+		Messages: []acp.SessionPreviewMessage{
+			{Role: "user", Text: "Explain auth flow"},
+			{Role: "assistant", Text: "Auth uses JWT middleware."},
+		},
+	}); err != nil {
+		t.Fatalf("SaveSessionRecord: %v", err)
+	}
+
+	// Attach mock ACP server supporting session/list and session/load.
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	cConn := &uiTestPipeConn{r: r1, w: w2}
+	sConn := &uiTestPipeConn{r: r2, w: w1}
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var mu sync.Mutex
+	var loadedSessionID string
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, acp.NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case acp.MethodInitialize:
+			return acp.InitializeResult{
+				ProtocolVersion: acp.ProtocolVersion,
+				AgentCapabilities: acp.AgentCapabilities{
+					LoadSession:         true,
+					SessionCapabilities: acp.SessionCapabilities{List: &acp.SessionListCapabilities{}},
+				},
+			}, nil
+		case acp.MethodSessionList:
+			return acp.SessionListResult{
+				Sessions: []acp.SessionInfo{
+					{SessionID: "codex-remote-9", Title: "Remote Codex session", UpdatedAt: time.Now().UTC().Format(time.RFC3339)},
+				},
+			}, nil
+		case acp.MethodSessionLoad:
+			var p acp.SessionLoadParams
+			_ = json.Unmarshal(*req.Params, &p)
+			mu.Lock()
+			loadedSessionID = p.SessionID
+			mu.Unlock()
+			return acp.SessionLoadResult{}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := acp.StartStreamWithStderr(ctx, acp.StartOptions{Command: "codex-acp"}, cConn, nil, nil, nil, &acpHostBridge{app: a, seq: 1})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr: %v", err)
+	}
+	defer cl.Close()
+	st.client = cl
+	a.draw()
+
+	// Verify History button is visible on Header Row 2 for external ACP!
+	var histBtn *button
+	for i := range a.buttons {
+		if a.buttons[i].Command == "agent.sessions" && a.buttons[i].Y == st.headerRect.Y+1 {
+			histBtn = &a.buttons[i]
+			break
+		}
+	}
+	if histBtn == nil {
+		t.Fatalf("expected History button on external ACP Header Row 2, got buttons=%+v", a.buttons)
+	}
+	click(a, histBtn.X+1, histBtn.Y)
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		return a.modal != nil && len(a.modal.Items) == 2
+	})
+	if a.modal.Items[0].Path != "codex-remote-9" {
+		t.Fatalf("expected newest synced remote session first, got %+v", a.modal.Items)
+	}
+
+	// Accept to resume remote session via session/load RPC.
+	a.modalAccept()
+	waitNativeAgentUntil(t, a, 2*time.Second, func() bool {
+		return st.sessionID == "codex-remote-9" && st.state == acp.StateReady
+	})
+	mu.Lock()
+	gotLoaded := loadedSessionID
+	mu.Unlock()
+	if gotLoaded != "codex-remote-9" {
+		t.Fatalf("session/load received %q, want codex-remote-9", gotLoaded)
+	}
+}
+
+func TestAgentUXConfigPageClickInspectAndRightPaneFieldEdit(t *testing.T) {
+	a, _ := testApp(t)
+	a.cfg.FilePath = filepath.Join(t.TempDir(), "config.json")
+	a.cfg.NativeAgent = config.DefaultNativeAgentConfig()
+	a.cfg.NativeAgent.DefaultProvider = "anthropic"
+	a.cfg.AgentSecrets = map[string]string{"anthropic": "sk-ant-ok"}
+
+	a.configureNativeAgent()
+	a.draw()
+	cm := a.modal.agentConfig()
+	if cm == nil {
+		t.Fatal("expected agentConfigModal")
+	}
+
+	// Locate "openai" in left list (not active, has no API key).
+	openaiIdx := -1
+	for i, it := range a.modal.Visible {
+		if it.Path == "openai" {
+			openaiIdx = i
+			break
+		}
+	}
+	if openaiIdx < 0 {
+		t.Fatalf("openai not found in Providers list: %+v", a.modal.Visible)
+	}
+
+	// 1. Clicking unselected "openai" on left inspects it WITHOUT changing active provider!
+	click(a, a.modalRect.X+4, a.modal.ListY+openaiIdx)
+	a.draw()
+	if a.modal.Selected != openaiIdx {
+		t.Fatalf("expected Selected=%d after left-list click, got %d", openaiIdx, a.modal.Selected)
+	}
+	if a.cfg.NativeAgent.DefaultProvider != "anthropic" {
+		t.Fatalf("inspecting openai must not change active provider, got %q", a.cfg.NativeAgent.DefaultProvider)
+	}
+
+	// 2. Right pane exposes clickable field rows (API Key, Model, Base URL, Context, Max Out, SSH Proxy).
+	var modelRowHit *agentModalAction
+	for i := range cm.DetailHits {
+		if cm.DetailHits[i].ID == "prov.model" {
+			modelRowHit = &cm.DetailHits[i]
+			break
+		}
+	}
+	if modelRowHit == nil {
+		t.Fatalf("expected clickable prov.model row in right pane DetailHits, got %+v", cm.DetailHits)
+	}
+	click(a, modelRowHit.Rect.X+2, modelRowHit.Rect.Y)
+	a.draw()
+	if a.modal == nil || !strings.Contains(a.modal.Title, "Select Model") || a.modal.ListH < 2 {
+		t.Fatalf("expected clicking Model field row to open clickable Select Model picker, got modal=%+v", a.modal)
+	}
+
+	// 3. Pressing Enter on keyless openai guides user directly to API Key setup.
+	a.openAgentConfigModal(agentTabProviders, "openai")
+	a.draw()
+	a.modalAccept()
+	if a.modal == nil || !a.modal.Secret || !strings.Contains(a.modal.Title, "API Key") {
+		t.Fatalf("expected Enter on unconfigured provider to open API Key prompt, got %+v", a.modal)
 	}
 }

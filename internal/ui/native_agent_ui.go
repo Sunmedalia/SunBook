@@ -289,18 +289,10 @@ func (a *App) openNativeModelPicker(provID string, returnToConfig bool, autoFetc
 	na := a.cfg.NativeAgent
 	var items []item
 
-	items = append(items, item{
-		Label:  "↻ Fetch / Refresh Models from API",
-		Detail: "Query live /models endpoint for " + p.EffectiveName(provID),
-		Action: func() {
-			a.fetchNativeAgentModelsAndPick(provID, returnToConfig)
-		},
-	})
-
 	seen := map[string]bool{}
 	selected := 0
 
-	// 1. Live models fetched from provider API.
+	// 1. Live models fetched from provider API (placed first so users can click directly).
 	live := a.fetchedNativeModels[provID]
 	for _, rm := range live {
 		id := strings.TrimSpace(rm.ID)
@@ -366,26 +358,35 @@ func (a *App) openNativeModelPicker(provID string, returnToConfig bool, autoFetc
 		})
 	}
 
-	items = append(items, item{
-		Label:  "Enter Custom Model ID…",
-		Detail: "Type any model identifier supported by " + provID,
-		Action: func() { a.editNativeAgentModelWithReturn(provID, returnToConfig) },
-	})
+	items = append(items,
+		item{
+			Label:  "↻ Fetch / Refresh Models from API",
+			Detail: "Query live /models endpoint for " + p.EffectiveName(provID),
+			Action: func() {
+				a.fetchNativeAgentModelsAndPick(provID, returnToConfig)
+			},
+		},
+		item{
+			Label:  "Enter Custom Model ID…",
+			Detail: "Type any model identifier supported by " + provID,
+			Action: func() { a.editNativeAgentModelWithReturn(provID, returnToConfig) },
+		},
+	)
 
-	sub := fmt.Sprintf("Active: %s · type to filter", nonEmpty(cur, "none"))
+	sub := fmt.Sprintf("Active: %s · click any model or type to filter", nonEmpty(cur, "none"))
 	if len(live) > 0 {
-		sub = fmt.Sprintf("%d live model(s) from API · type to filter", len(live))
+		sub = fmt.Sprintf("%d live model(s) from API · click any model or type to filter", len(live))
 	}
 	a.setModal(&modal{
 		Title:        "Select Model · " + p.EffectiveName(provID),
 		Subtitle:     sub,
 		InputEnabled: true,
 		Filter:       true,
-		Compact:      true,
-		Placeholder:  "Filter models…",
+		AutoHeight:   true,
+		Placeholder:  "Type to filter models (optional)…",
 		Items:        items,
 		Selected:     selected,
-		Hint:         "Type to filter · Enter selects model · Esc closes",
+		Hint:         "Click or Enter selects model · Type to filter · Esc closes",
 	})
 	if autoFetchIfEmpty && len(live) == 0 {
 		a.refreshNativeModelsIntoOpenModal(provID, returnToConfig)
@@ -910,8 +911,13 @@ func (a *App) testNativeAgentConnection(provID, model string) {
 	}()
 }
 
-// chooseNativeAgentSessions opens the split-pane Session History browser for the current workspace.
+// chooseNativeAgentSessions opens the split-pane Session History browser for the
+// active agent (SunBook Native Agent or External ACP Agent) in the current workspace.
 func (a *App) chooseNativeAgentSessions() {
+	if a.acp != nil && a.acp.agentID != "" && !isNativeAgentID(a.acp.agentID) {
+		a.openACPHistoryModal("")
+		return
+	}
 	a.openAgentHistoryModal("")
 }
 
