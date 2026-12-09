@@ -106,7 +106,7 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		return 1, err
 	}
 
-	host := agent.NewLocalHostEnv(ws, na.EffectiveMode() != "code", opts.AutoApprove)
+	host := agent.NewLocalHostEnv(ws, !config.IsWritableMode(na.EffectiveMode()), opts.AutoApprove || na.EffectiveMode() == "bypass")
 	host.SecretEnv = agent.ProviderSecretEnvNames(na)
 	enc := json.NewEncoder(os.Stdout)
 	var outMu sync.Mutex // harness already serializes events; keep output writes atomic regardless

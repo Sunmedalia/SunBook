@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,11 +154,7 @@ func Start(parent context.Context, opts StartOptions, handler HostHandler) (*Cli
 	}
 	configureProcGroup(cmd)
 	if len(opts.Env) > 0 {
-		env := append([]string(nil), os.Environ()...)
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
+		cmd.Env = mergeProcessEnv(os.Environ(), opts.Env)
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -594,6 +591,18 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServ
 	return res, nil
 }
 
+// ListSessions queries an ACP agent's session/list endpoint for resumable sessions.
+func (c *Client) ListSessions(ctx context.Context, cwd, cursor string) (SessionListResult, error) {
+	var res SessionListResult
+	if err := c.call(ctx, MethodSessionList, SessionListParams{
+		CWD:    cwd,
+		Cursor: cursor,
+	}, &res); err != nil {
+		return SessionListResult{}, err
+	}
+	return res, nil
+}
+
 // Prompt sends a user turn and blocks until the agent finishes and returns StopReason.
 // While waiting, session/update notifications and agent requests flow asynchronously.
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentBlock) (SessionPromptResult, error) {
@@ -639,7 +648,7 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) error {
 	}, nil)
 }
 
-// SetConfigOption updates a session-scoped config option (such as model selection).
+// SetConfigOption updates a session-scoped config option (such as model or reasoning_effort).
 func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) (SessionSetConfigOptionResult, error) {
 	var res SessionSetConfigOptionResult
 	err := c.call(ctx, MethodSessionSetConfigOption, SessionSetConfigOptionParams{
@@ -648,6 +657,14 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 		Value:     value,
 	}, &res)
 	return res, err
+}
+
+// SetModel switches the active model for ACP agents advertising legacy session models state.
+func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error {
+	return c.call(ctx, MethodSessionSetModel, SessionSetModelParams{
+		SessionID: sessionID,
+		ModelID:   modelID,
+	}, nil)
 }
 
 func (c *Client) call(ctx context.Context, method string, params, out any) error {
@@ -768,4 +785,42 @@ func lastNonEmptyLine(s string, maxChars int) string {
 		}
 	}
 	return ""
+}
+
+func mergeProcessEnv(base []string, overrides map[string]string) []string {
+	norm := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	idx := make(map[string]int, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		nk := norm(k)
+		if pos, exists := idx[nk]; exists {
+			out[pos] = kv
+		} else {
+			idx[nk] = len(out)
+			out = append(out, kv)
+		}
+	}
+	for k, v := range overrides {
+		if k == "" {
+			continue
+		}
+		nk := norm(k)
+		kv := k + "=" + v
+		if pos, exists := idx[nk]; exists {
+			out[pos] = kv
+		} else {
+			idx[nk] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
 }

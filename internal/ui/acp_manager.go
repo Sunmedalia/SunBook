@@ -88,6 +88,8 @@ type acpTranscriptBlock struct {
 	Streaming        bool
 	UserToggled      bool
 	RedactedThinking bool
+	Intermediate     bool
+	HasPriorProcess  bool
 	IsError          bool
 	Collapsed        bool
 	Rev              uint64
@@ -254,7 +256,15 @@ type acpState struct {
 	state                 acp.SessionState
 	sessionID             string
 	lastSessionID         string
+	sessionLoading        bool
+	loadingSessionID      string
+	loadSeq               uint64
+	viewingSnapshot       bool
+	snapshotTitle         string
+	deletedSessionID      string
+	pendingResumeSnapshot *acp.SessionRecord
 	modes                 *acp.SessionModeState
+	models                *acp.SessionModelState
 	configOptions         []acp.SessionConfigOption
 	availableCommands     []acp.AvailableCommand
 	lastError             string
@@ -292,6 +302,11 @@ type acpState struct {
 	selectedBlock  int
 	renderDue      time.Time
 	totalLines     int
+	renderedLines  []markdownLine
+	renderedWidth  int
+	renderedSig    uint64
+	renderedSeq    uint64
+	pendingClick   *acpBlockHit
 	blockHits      []acpBlockHit
 	chipHits       []acpChipHit
 	quickHits      []acpQuickPillHit
@@ -315,6 +330,7 @@ type acpState struct {
 	mentionSelected   int
 	mentionTop        int
 	mentionRect       rect
+	dropdown          *acpDropdownMenu
 }
 
 func (a *App) ensureACP() *acpState {
@@ -334,8 +350,31 @@ func (a *App) ensureACP() *acpState {
 			attachDiagnostics: false,
 		}
 		a.acp.agentID, a.acp.agentName, a.acp.agentCfg = a.resolveInitialAgent()
+		if isNativeAgentID(a.acp.agentID) {
+			a.acp.modes = harness.AvailableModes(a.cfg.NativeAgent.EffectiveMode())
+			a.acp.availableCommands = harness.AvailableCommands()
+			a.syncNativeAgentIdleMetadata()
+		}
 	}
 	return a.acp
+}
+
+// syncNativeAgentIdleMetadata populates model, provider, and context window display
+// metadata on a.acp when Native Agent is selected even before the first turn starts.
+func (a *App) syncNativeAgentIdleMetadata() {
+	if a.acp == nil || !isNativeAgentID(a.acp.agentID) {
+		return
+	}
+	na := a.cfg.NativeAgent
+	if len(na.Providers) == 0 {
+		na.Providers = config.DefaultNativeAgentProviders()
+	}
+	pid, pcfg, model := config.ResolveActiveNativeProvider(na, a.cfg.AgentSecrets)
+	a.acp.nativeProviderID = pid
+	a.acp.nativeModel = model
+	if model != "" {
+		a.acp.nativeCtxWindow = llm.ResolveModelInfoWithOverrides(model, pcfg, na.ContextWindow, na.MaxOutputTokens).ContextWindow
+	}
 }
 
 func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
@@ -352,19 +391,11 @@ func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
 		}
 	}
 	if a.cfg.NativeAgent.IsEnabled() {
-		if pid, _, model := config.ResolveActiveNativeProvider(a.cfg.NativeAgent, a.cfg.AgentSecrets); pid != "" && model != "" {
-			// Prefer SunBook Native when explicitly configured with an API key or when no external ACP preset exists.
-			if key, _ := config.ResolveProviderAPIKey(pid, a.cfg.NativeAgent.Providers[pid], a.cfg.AgentSecrets); key != "" || len(a.cfg.Agents) == 0 {
-				return config.NativeAgentID, fmt.Sprintf("SunBook Native (%s)", model), config.AgentConfig{}
-			}
-		}
+		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 	}
 	resolved := acp.ResolveAgents(agents)
 	if len(resolved) > 0 {
 		return resolved[0].ID, resolved[0].Name, resolved[0].Config
-	}
-	if a.cfg.NativeAgent.IsEnabled() {
-		return config.NativeAgentID, "SunBook Native", config.AgentConfig{}
 	}
 	return "", "", config.AgentConfig{}
 }
@@ -399,6 +430,7 @@ func (a *App) toggleACPPanel() {
 		if a.focus == "acp" || a.focus == "acpInput" {
 			st.open = false
 			st.maximized = false
+			a.closeACPDropdown()
 			a.focus = a.activeEditorPaneFocus()
 			a.invalidate()
 			return
@@ -436,6 +468,9 @@ func (a *App) closeACPPanel() {
 	a.acp.open = false
 	a.acp.maximized = false
 	a.acp.mentionOpen = false
+	a.acp.pendingClick = nil
+	a.clearACPCopySelection()
+	a.closeACPDropdown()
 	if a.focus == "acp" || a.focus == "acpInput" {
 		a.focus = a.activeEditorPaneFocus()
 	}
@@ -495,7 +530,13 @@ func (a *App) chooseACPAgent() {
 				desc := desc
 				status := "not found on PATH"
 				if desc.Available {
-					status = desc.ResolvedPath
+					if desc.Launch.ViaFallback && desc.Launch.FallbackNote != "" {
+						status = "auto (" + desc.Launch.FallbackNote + ")"
+					} else {
+						status = desc.ResolvedPath
+					}
+				} else if desc.Launch.InstallHint != "" {
+					status = "not found · " + desc.Launch.InstallHint
 				}
 				label := desc.Name
 				if desc.ID == st.agentID {
@@ -526,7 +567,9 @@ func (a *App) chooseACPAgent() {
 
 func (a *App) selectACPAgent(id, name string, cfg config.AgentConfig) {
 	st := a.ensureACP()
+	a.closeACPDropdown()
 	if st.agentID != id {
+		a.saveACPSessionSnapshot()
 		a.stopACPSession(true)
 		st.agentID = id
 		st.agentName = name
@@ -578,18 +621,34 @@ func (a *App) startACPSession(resume bool) {
 
 	st.connectSeq++
 	seq := st.connectSeq
+	st.loadSeq++
 	st.state = acp.StateStarting
 	st.lastError = ""
 	st.stderrTail = ""
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
 	st.modes = nil
+	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
+	var pendingSnap *acp.SessionRecord
 	if !resume {
 		st.sessionID = ""
+		st.pendingResumeSnapshot = nil
+	} else {
+		pendingSnap = st.pendingResumeSnapshot
+		st.pendingResumeSnapshot = nil
 	}
 	resumeID := ""
 	if resume {
 		resumeID = st.lastSessionID
+		if resumeID != "" {
+			st.sessionLoading = true
+			st.loadingSessionID = resumeID
+		}
 	}
 
 	root := a.root
@@ -614,7 +673,48 @@ func (a *App) startACPSession(resume bool) {
 	a.syncDaemonState(false)
 
 	go func() {
-		client, err := ws.StartACP(a.ctx, opts, bridge)
+		resolveCtx, resolveCancel := context.WithTimeout(a.ctx, 5*time.Second)
+		launch := acp.ResolveAgentLaunch(resolveCtx, agID, agCfg, ws.LookPath)
+		resolveCancel()
+		isRelCmd := strings.HasPrefix(agCfg.Command, "./") || strings.HasPrefix(agCfg.Command, "../")
+		if !launch.Available && !isRelCmd {
+			msg := fmt.Sprintf("command %q not found in $PATH", agCfg.Command)
+			if launch.InstallHint != "" {
+				msg += " · install: " + launch.InstallHint
+			}
+			a.post(func() {
+				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+					return
+				}
+				a.acp.state = acp.StateError
+				a.acp.lastError = msg
+				a.appendACPSystemBlock("Failed to start " + agName + ": " + msg)
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
+			return
+		}
+		launchOpts := opts
+		if launch.Available {
+			launchOpts.Command = launch.Command
+			launchOpts.Args = launch.Args
+			launchOpts.Env = launch.Env
+			if launch.MinInitTimeout > launchOpts.InitTimeout {
+				launchOpts.InitTimeout = launch.MinInitTimeout
+			}
+		}
+		if launch.ViaFallback && launch.FallbackNote != "" {
+			note := "Launching " + agName + " " + launch.FallbackNote + "…"
+			a.post(func() {
+				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+					return
+				}
+				a.appendACPSystemBlock(note)
+				a.invalidate()
+			})
+		}
+
+		client, err := ws.StartACP(a.ctx, launchOpts, bridge)
 		if err != nil {
 			a.post(func() {
 				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
@@ -639,22 +739,35 @@ func (a *App) startACPSession(resume bool) {
 		var (
 			sessionID     string
 			modes         *acp.SessionModeState
+			models        *acp.SessionModelState
 			configOptions []acp.SessionConfigOption
 			sessErr       error
+			loadFailedErr error
+			loadedOK      bool
 		)
 		if resumeID != "" && initRes.AgentCapabilities.LoadSession {
 			loadRes, err := client.LoadSession(sessCtx, resumeID, root, nil)
 			if err == nil {
 				sessionID = resumeID
 				modes = loadRes.Modes
+				models = loadRes.Models
 				configOptions = loadRes.ConfigOptions
+				loadedOK = true
+			} else {
+				loadFailedErr = err
 			}
 		}
-		if sessionID == "" {
+		// If the user explicitly selected a saved local snapshot to resume and
+		// session/load failed or isn't supported, keep the connected client idle
+		// and present the snapshot read-only rather than silently mixing snapshot
+		// text into a brand-new live session.
+		snapshotOnly := !loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0
+		if sessionID == "" && !snapshotOnly {
 			newRes, err := client.NewSession(sessCtx, root, nil)
 			sessErr = err
 			sessionID = newRes.SessionID
 			modes = newRes.Modes
+			models = newRes.Models
 			configOptions = newRes.ConfigOptions
 		}
 
@@ -663,6 +776,8 @@ func (a *App) startACPSession(resume bool) {
 				go client.Close()
 				return
 			}
+			a.acp.sessionLoading = false
+			a.acp.loadingSessionID = ""
 			a.acp.client = client
 			if sessErr != nil {
 				if len(initRes.AuthMethods) > 0 {
@@ -678,12 +793,6 @@ func (a *App) startACPSession(resume bool) {
 				a.syncDaemonState(false)
 				return
 			}
-			a.acp.sessionID = sessionID
-			a.acp.lastSessionID = sessionID
-			a.acp.modes = modes
-			a.acp.configOptions = configOptions
-			a.acp.state = acp.StateReady
-			a.acp.lastError = ""
 			infoName := agName
 			if initRes.AgentInfo != nil && initRes.AgentInfo.Title != "" {
 				infoName = initRes.AgentInfo.Title
@@ -691,7 +800,54 @@ func (a *App) startACPSession(resume bool) {
 				infoName = initRes.AgentInfo.Name
 			}
 			a.acp.agentName = infoName
-			a.appendACPSystemBlock(fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID)))
+			if snapshotOnly {
+				a.acp.sessionID = ""
+				a.acp.lastSessionID = ""
+				a.acp.viewingSnapshot = true
+				a.acp.snapshotTitle = pendingSnap.Title
+				a.acp.state = acp.StateReady
+				a.acp.lastError = ""
+				a.acp.blocks = nil
+				a.restoreACPLocalTranscript(*pendingSnap)
+				reason := infoName + " does not advertise session/load"
+				if loadFailedErr != nil {
+					reason = "session/load failed: " + loadFailedErr.Error()
+				}
+				a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (%s) · click New for a live chat", pendingSnap.Title, reason))
+				a.invalidate()
+				a.syncDaemonState(false)
+				return
+			}
+			a.acp.viewingSnapshot = false
+			a.acp.snapshotTitle = ""
+			a.acp.sessionID = sessionID
+			a.acp.lastSessionID = sessionID
+			a.acp.modes = modes
+			a.acp.models = models
+			a.acp.configOptions = configOptions
+			a.acp.state = acp.StateReady
+			a.acp.lastError = ""
+			if loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0 {
+				hasReplayed := false
+				for _, b := range a.acp.blocks {
+					if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
+						hasReplayed = true
+						break
+					}
+				}
+				if !hasReplayed {
+					a.restoreACPLocalTranscript(*pendingSnap)
+				}
+			}
+			msg := fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID))
+			if loadedOK {
+				msg = fmt.Sprintf("Resumed %s session %s", infoName, shortID(sessionID))
+			} else if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
+				if saved, err := acp.ListSessionRecords(histDir, wsKey, agID, 50); err == nil && len(saved) > 0 {
+					msg += fmt.Sprintf(" · %d saved in History", len(saved))
+				}
+			}
+			a.appendACPSystemBlock(msg)
 			a.invalidate()
 			a.syncDaemonState(false)
 		})
@@ -717,6 +873,13 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	st := a.acp
 	st.connectSeq++
 	st.turnSeq++
+	st.loadSeq++
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	if st.cancelTimer != nil {
 		st.cancelTimer.Stop()
 		st.cancelTimer = nil
@@ -750,6 +913,7 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	clear(st.execApproved)
 	st.execPermMu.Unlock()
 	st.permMinimized = false
+	a.closeACPDropdown()
 	a.releaseAllACPTerminals()
 	if st.nativeSession != nil {
 		ns := st.nativeSession
@@ -794,6 +958,12 @@ func (a *App) resetACPWorkspaceState() {
 	st.blockHits = nil
 	st.chipHits = nil
 	st.quickHits = nil
+	st.renderedLines = nil
+	st.renderedWidth = 0
+	st.renderedSig = 0
+	st.renderedSeq++
+	st.pendingClick = nil
+	a.clearACPCopySelection()
 	st.activityRect = rect{}
 	st.mcpStatuses = nil
 	st.mcpAppliedRev = 0
@@ -814,9 +984,17 @@ func (a *App) resetACPWorkspaceState() {
 	st.mentionOpen = false
 	st.mentionItems = nil
 	st.mentionTop = 0
+	a.closeACPDropdown()
 	st.modes = nil
+	st.models = nil
 	st.configOptions = nil
 	st.availableCommands = nil
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	st.lastError = ""
 	st.stderrTail = ""
 	if a.focus == "acp" || a.focus == "acpInput" {
@@ -855,6 +1033,14 @@ func (a *App) newACPSession() {
 		return
 	}
 	st := a.ensureACP()
+	a.saveACPSessionSnapshot()
+	st.loadSeq++
+	st.sessionLoading = false
+	st.loadingSessionID = ""
+	st.viewingSnapshot = false
+	st.snapshotTitle = ""
+	st.deletedSessionID = ""
+	st.pendingResumeSnapshot = nil
 	st.blocks = nil
 	st.transcriptSize = 0
 	st.scrollTop = 0
@@ -892,6 +1078,7 @@ func (a *App) newACPSession() {
 			a.acp.sessionID = res.SessionID
 			a.acp.lastSessionID = res.SessionID
 			a.acp.modes = res.Modes
+			a.acp.models = res.Models
 			a.acp.configOptions = res.ConfigOptions
 			a.acp.state = acp.StateReady
 			a.appendACPSystemBlock("Started new session " + shortID(res.SessionID))
@@ -910,8 +1097,16 @@ func (a *App) sendACPPrompt() {
 	if promptText == "" {
 		return
 	}
-	if isNativeAgentID(st.agentID) {
+	if isNativeAgentID(st.agentID) && st.client == nil {
 		a.sendNativeAgentPrompt(promptText)
+		return
+	}
+	if st.sessionLoading || st.state == acp.StateStarting || st.state == acp.StateInitializing {
+		a.notify("ACP session is still loading… please wait")
+		return
+	}
+	if st.viewingSnapshot {
+		a.notify("Viewing read-only transcript snapshot · click New or History to start/resume a live session")
 		return
 	}
 	if st.state == acp.StateAuthRequired {
@@ -944,6 +1139,7 @@ func (a *App) sendACPPrompt() {
 
 	a.pushACPInputHistory(promptText)
 	a.appendACPUserBlock(promptText, chipLabels)
+	a.saveACPSessionSnapshot()
 	st.turnSeq++
 	turnSeq := st.turnSeq
 	turnCtx, cancel := context.WithCancel(a.ctx)
@@ -991,6 +1187,7 @@ func (a *App) sendACPPrompt() {
 				}
 			}
 			a.onACPTurnFinished(a.acp.agentName)
+			a.saveACPSessionSnapshot()
 			a.invalidate()
 			a.syncDaemonState(false)
 		})
@@ -1054,7 +1251,11 @@ func (a *App) cancelACPTurn() {
 }
 
 func (a *App) chooseACPMode() {
-	if a.acp == nil || (a.acp.client == nil && a.acp.nativeSession == nil) || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
+	if a.acp == nil || a.acp.modes == nil || len(a.acp.modes.AvailableModes) == 0 {
+		a.notify("Active agent does not advertise switchable modes")
+		return
+	}
+	if a.acp.client == nil && a.acp.nativeSession == nil && !isNativeAgentID(a.acp.agentID) {
 		a.notify("Active agent does not advertise switchable modes")
 		return
 	}
@@ -1070,51 +1271,141 @@ func (a *App) chooseACPMode() {
 			Label:  lbl,
 			Detail: m.Description,
 			Action: func() {
-				if st.nativeSession == nil && st.client == nil {
-					a.notify("Agent session is no longer active")
-					return
-				}
-				if st.nativeSession != nil {
-					if err := st.nativeSession.SetMode(m.ID); err != nil {
-						a.notify("Switch mode failed: " + err.Error())
-						return
-					}
-					if a.acp != nil && a.acp.modes != nil {
-						a.acp.modes.CurrentModeID = m.ID
-					}
-					a.notify("Native Agent mode switched to " + m.Name)
-					a.invalidate()
-					return
-				}
-				cl, sid, seq := st.client, st.sessionID, st.connectSeq
-				go func() {
-					ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
-					defer cancel()
-					err := cl.SetMode(ctx, sid, m.ID)
-					a.post(func() {
-						if a.acp == nil || a.acp.connectSeq != seq {
-							return
-						}
-						if err != nil {
-							a.notify("Switch mode failed: " + err.Error())
-							return
-						}
-						if a.acp.modes != nil {
-							a.acp.modes.CurrentModeID = m.ID
-						}
-						a.notify("ACP mode switched to " + m.Name)
-						a.invalidate()
-					})
-				}()
+				a.applyACPModeChoice(m.ID, m.Name)
 			},
 		})
 	}
 	a.setModal(&modal{
-		Title:      "ACP Session Mode",
+		Title:      "Agent Session Mode",
 		Compact:    true,
 		AutoHeight: true,
 		Items:      items,
 		Hint:       "↑/↓ choose · Enter switches mode · Esc closes",
+	})
+}
+
+// chooseACPConfigOption opens a picker for all session config options (Model,
+// Reasoning Effort, Approval Mode, etc.) advertised by an external ACP agent.
+func (a *App) chooseACPConfigOption() {
+	if a.acp == nil || a.acp.client == nil || a.acp.sessionID == "" {
+		a.notify("Connect an external ACP agent session first")
+		return
+	}
+	st := a.acp
+	var items []item
+	hasModelCfg := false
+	for _, opt := range st.configOptions {
+		opt := opt
+		if strings.EqualFold(opt.Category, "model") || strings.EqualFold(opt.ID, "model") {
+			hasModelCfg = true
+		}
+		if len(opt.Options) == 0 {
+			continue
+		}
+		name := opt.Name
+		if name == "" {
+			name = opt.ID
+		}
+		items = append(items, item{
+			Label:  name + ": " + opt.EffectiveValueLabel(),
+			Detail: opt.Description,
+			Action: func() {
+				a.chooseACPConfigOptionValues(opt)
+			},
+		})
+	}
+	if !hasModelCfg && st.models != nil && len(st.models.AvailableModels) > 0 {
+		cur := st.models.CurrentModelID
+		for _, m := range st.models.AvailableModels {
+			if m.ModelID == cur && m.Name != "" {
+				cur = m.Name
+				break
+			}
+		}
+		items = append(items, item{
+			Label:  "Model: " + cur,
+			Detail: "Switch active ACP session model",
+			Action: func() {
+				var mItems []item
+				for _, m := range st.models.AvailableModels {
+					m := m
+					lbl := m.Name
+					if lbl == "" {
+						lbl = m.ModelID
+					}
+					if m.ModelID == st.models.CurrentModelID {
+						lbl += " (active)"
+					}
+					mItems = append(mItems, item{
+						Label:  lbl,
+						Detail: m.Description,
+						Action: func() { a.applyACPModelChoice(m.ModelID, m.Name) },
+					})
+				}
+				a.setModal(&modal{
+					Title:      "ACP Model · " + st.agentName,
+					Compact:    true,
+					AutoHeight: true,
+					Items:      mItems,
+					Hint:       "Enter selects model · Esc closes",
+				})
+			},
+		})
+	}
+	if len(items) == 0 {
+		a.notify(st.agentName + " did not advertise configurable session options")
+		return
+	}
+	a.setModal(&modal{
+		Title:      "ACP Session Options · " + st.agentName,
+		Compact:    true,
+		AutoHeight: true,
+		Items:      items,
+		Hint:       "Enter configures option · Esc closes",
+	})
+}
+
+func (a *App) chooseACPConfigOptionValues(opt acp.SessionConfigOption) {
+	name := opt.Name
+	if name == "" {
+		name = opt.ID
+	}
+	items := make([]item, 0, len(opt.Options))
+	selected := 0
+	for i, val := range opt.Options {
+		val := val
+		lbl := val.Name
+		if lbl == "" {
+			lbl = val.Value
+		}
+		if val.Value == opt.CurrentValue {
+			lbl += " (active)"
+			selected = i
+		}
+		det := val.Description
+		if val.Group != "" {
+			if det != "" {
+				det = "[" + val.Group + "] " + det
+			} else {
+				det = val.Group
+			}
+		}
+		items = append(items, item{
+			Label:  lbl,
+			Detail: det,
+			Action: func() {
+				a.applyACPConfigOption(opt.ID, name, val.Value, val.Name)
+			},
+		})
+	}
+	a.setModal(&modal{
+		Title:      name,
+		Subtitle:   opt.Description,
+		Compact:    true,
+		AutoHeight: true,
+		Items:      items,
+		Selected:   selected,
+		Hint:       "Enter applies setting · Esc closes",
 	})
 }
 
@@ -1752,8 +2043,18 @@ func (b *acpHostBridge) OnProcessExit(err error, stderrTail string) {
 
 // --- SessionUpdate ingestion into transcript blocks ---
 
-func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
+func (a *App) applyACPSessionUpdate(sessionID string, u acp.ParsedUpdate) {
 	st := a.ensureACP()
+	if st.viewingSnapshot {
+		return
+	}
+	if st.sessionLoading {
+		if sessionID != "" && st.loadingSessionID != "" && sessionID != st.loadingSessionID {
+			return
+		}
+	} else if st.sessionID != "" && sessionID != "" && sessionID != st.sessionID {
+		return
+	}
 	switch u.Kind {
 	case acp.UpdateUserMessageChunk:
 		if u.Content != nil && u.Content.Text != "" {
@@ -1766,6 +2067,9 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 			a.finalizeStreamingThoughts()
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, u.MessageID)
 			blk.Streaming = true
+			if !blk.HasPriorProcess && a.turnHasPriorProcess(blk) {
+				blk.HasPriorProcess = true
+			}
 			if blk.Model == "" {
 				blk.Model = st.agentName
 			}
@@ -1803,6 +2107,7 @@ func (a *App) applyACPSessionUpdate(_ string, u acp.ParsedUpdate) {
 	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
 		if u.ToolCall != nil {
 			a.finalizeStreamingThoughts()
+			a.markTurnAssistantsIntermediate()
 			a.applyACPToolCallUpdate(u.ToolCall)
 			a.invalidate()
 		}
@@ -1976,6 +2281,61 @@ func (a *App) finalizeStreamingAssistants() {
 			blk.Rev++
 		}
 	}
+}
+
+// markTurnAssistantsIntermediate marks any assistant text blocks emitted earlier
+// in the current turn (before tool calls or subagents) as intermediate narration
+// so they render softly on the process rail rather than competing with the final result.
+func (a *App) markTurnAssistantsIntermediate() {
+	if a.acp == nil {
+		return
+	}
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk.Kind == acpBlockUser {
+			break
+		}
+		if blk.Kind == acpBlockAssistant {
+			changed := false
+			if !blk.Intermediate {
+				blk.Intermediate = true
+				changed = true
+			}
+			if blk.Streaming {
+				blk.Streaming = false
+				changed = true
+			}
+			if changed {
+				blk.Rev++
+			}
+		}
+	}
+}
+
+// turnHasPriorProcess reports whether the current turn already contains reasoning,
+// tool calls, plan updates, or intermediate assistant narration before exclude.
+func (a *App) turnHasPriorProcess(exclude *acpTranscriptBlock) bool {
+	if a.acp == nil {
+		return false
+	}
+	for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+		blk := a.acp.blocks[i]
+		if blk == exclude {
+			continue
+		}
+		if blk.Kind == acpBlockUser {
+			break
+		}
+		switch blk.Kind {
+		case acpBlockThought, acpBlockToolCall, acpBlockPlan:
+			return true
+		case acpBlockAssistant:
+			if blk.Intermediate {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *App) pushACPInputHistory(prompt string) {

@@ -317,3 +317,57 @@ func TestAgentMCPSecretsWorkspaceMCPAndUIConfig(t *testing.T) {
 		t.Fatalf("expected globalOnly source=global, got %+v", byID["globalOnly"])
 	}
 }
+
+func TestNativeAgentModesContextWindowAndAutoCompactConfig(t *testing.T) {
+	// Legacy "code" mode normalizes seamlessly to "auto".
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := `{
+  "nativeAgent": {
+    "defaultMode": "code",
+    "contextWindow": 400000,
+    "maxOutputTokens": 32768,
+    "autoCompact": false,
+    "providers": {
+      "openai": {
+        "contextWindow": 512000,
+        "maxOutputTokens": 65536
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.NativeAgent.EffectiveMode() != "auto" {
+		t.Fatalf("legacy code mode should normalize to auto, got %q", cfg.NativeAgent.EffectiveMode())
+	}
+	if cfg.NativeAgent.ContextWindow != 400000 || cfg.NativeAgent.MaxOutputTokens != 32768 {
+		t.Fatalf("unexpected context overrides: %+v", cfg.NativeAgent)
+	}
+	if cfg.NativeAgent.EffectiveAutoCompact() {
+		t.Fatalf("expected autoCompact=false")
+	}
+	if cfg.NativeAgent.Providers["openai"].ContextWindow != 512000 {
+		t.Fatalf("provider contextWindow lost: %+v", cfg.NativeAgent.Providers["openai"])
+	}
+
+	// Bypass mode accepted and writable; plan is read-only.
+	if !IsWritableMode("auto") || !IsWritableMode("bypass") || !IsWritableMode("code") {
+		t.Fatalf("expected auto, bypass, and legacy code to be writable")
+	}
+	if IsWritableMode("plan") || IsWritableMode("ask") || IsWritableMode("review") {
+		t.Fatalf("expected plan/ask/review to be non-writable")
+	}
+
+	// Invalid context window rejected.
+	badPath := filepath.Join(dir, "bad_ctx.json")
+	_ = os.WriteFile(badPath, []byte(`{"nativeAgent":{"contextWindow":100}}`), 0o600)
+	if _, err := Load(badPath); err == nil || !strings.Contains(err.Error(), "contextWindow") {
+		t.Fatalf("expected contextWindow validation error, got %v", err)
+	}
+}

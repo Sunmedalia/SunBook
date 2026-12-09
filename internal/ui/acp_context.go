@@ -518,6 +518,26 @@ func (a *App) buildACPMentionItems(trigger byte, query string) []acpMentionItem 
 				}
 			}
 		}
+		if query != "" && len(items) > 1 {
+			slashRank := func(it acpMentionItem) int {
+				low := strings.ToLower(strings.TrimPrefix(it.Label, "/"))
+				switch {
+				case low == query:
+					return 0
+				case strings.HasPrefix(low, query):
+					return 1
+				case strings.Contains(low, query):
+					return 2
+				case fuzzy(low, query):
+					return 3
+				default:
+					return 4
+				}
+			}
+			sort.SliceStable(items, func(i, j int) bool {
+				return slashRank(items[i]) < slashRank(items[j])
+			})
+		}
 		if len(items) > 40 {
 			items = items[:40]
 		}

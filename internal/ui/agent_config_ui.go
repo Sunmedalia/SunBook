@@ -48,9 +48,11 @@ type agentConfigModal struct {
 	ActiveTab       string
 	Tabs            []agentConfigTabHit
 	Actions         []agentModalAction
+	DetailHits      []agentModalAction
 	DetailRect      rect
 	DetailTop       int
 	DetailLines     int
+	DetailCopyText  string
 	SkillBodyCache  map[string]skills.LoadedSkill
 	SkillErrorCache map[string]string
 }
@@ -70,6 +72,7 @@ func newAgentConfigModal(tab string) *agentConfigModal {
 func (c *agentConfigModal) ResetFrameGeometry() {
 	c.Tabs = nil
 	c.Actions = nil
+	c.DetailHits = nil
 	c.DetailRect = rect{}
 }
 
@@ -196,6 +199,7 @@ func (c *agentConfigModal) RenderRightPane(a *App, m *modal, area rect) {
 	}
 	c.DetailRect = area
 	c.Actions = nil
+	c.DetailHits = nil
 	a.fill(area, a.base)
 
 	key := c.selectedItemKey(m)
@@ -214,9 +218,11 @@ func (c *agentConfigModal) RenderRightPane(a *App, m *modal, area rect) {
 }
 
 type configDetailLine struct {
-	key   string
-	val   string
-	style tcell.Style
+	key         string
+	val         string
+	style       tcell.Style
+	actionID    string
+	actionLabel string
 }
 
 func (c *agentConfigModal) drawDetailPane(a *App, area rect, title, subtitle string, titleStyle tcell.Style, lines []configDetailLine, actions []agentModalAction) {
@@ -235,6 +241,26 @@ func (c *agentConfigModal) drawDetailPane(a *App, area rect, title, subtitle str
 	actionRowY := area.Y + area.H - 1
 	bodyH := max(0, actionRowY-y-1)
 	c.DetailLines = len(lines)
+	var copyBuf strings.Builder
+	if title != "" {
+		copyBuf.WriteString(title)
+		copyBuf.WriteByte('\n')
+	}
+	if subtitle != "" {
+		copyBuf.WriteString(subtitle)
+		copyBuf.WriteByte('\n')
+	}
+	for _, dl := range lines {
+		if dl.key != "" {
+			copyBuf.WriteString(dl.key)
+			copyBuf.WriteString(": ")
+			copyBuf.WriteString(dl.val)
+		} else {
+			copyBuf.WriteString(dl.val)
+		}
+		copyBuf.WriteByte('\n')
+	}
+	c.DetailCopyText = strings.TrimSpace(copyBuf.String())
 	maxTop := max(0, len(lines)-max(1, bodyH))
 	c.DetailTop = max(0, min(c.DetailTop, maxTop))
 
@@ -242,11 +268,32 @@ func (c *agentConfigModal) drawDetailPane(a *App, area rect, title, subtitle str
 	valW := max(4, innerW-keyW-1)
 	for i := 0; i < bodyH && c.DetailTop+i < len(lines); i++ {
 		dl := lines[c.DetailTop+i]
+		rowY := y + i
+		cue := ""
+		cueW := 0
+		if dl.actionID != "" {
+			if innerW >= 34 && dl.actionLabel != "" {
+				cue = " " + dl.actionLabel + " ›"
+			} else {
+				cue = " ›"
+			}
+			cueW = text.Width(cue, 4)
+		}
 		if dl.key != "" {
-			a.put(area.X+1, y+i, keyW, fitLabel(dl.key, keyW), a.muted)
-			a.put(area.X+1+keyW+1, y+i, valW, fitLabel(dl.val, valW), dl.style)
+			a.put(area.X+1, rowY, keyW, fitLabel(dl.key, keyW), a.muted)
+			availValW := max(4, valW-cueW)
+			a.put(area.X+1+keyW+1, rowY, availValW, fitLabel(dl.val, availValW), dl.style)
 		} else {
-			a.put(area.X+1, y+i, innerW, fitLabel(dl.val, innerW), dl.style)
+			availW := max(4, innerW-cueW)
+			a.put(area.X+1, rowY, availW, fitLabel(dl.val, availW), dl.style)
+		}
+		if dl.actionID != "" && cueW > 0 {
+			a.put(area.X+1+innerW-cueW, rowY, cueW, cue, a.accent.Background(a.base.GetBackground()))
+			c.DetailHits = append(c.DetailHits, agentModalAction{
+				ID:    dl.actionID,
+				Label: dl.actionLabel,
+				Rect:  rect{area.X + 1, rowY, innerW, 1},
+			})
 		}
 	}
 	if bodyH > 0 && actionRowY > y {
@@ -288,63 +335,100 @@ func (c *agentConfigModal) renderProviderDetail(a *App, area rect, key string) {
 	activeID, _, activeModel := config.ResolveActiveNativeProvider(na, a.cfg.AgentSecrets)
 	isActive := key == activeID
 	_, keySrc := config.ResolveProviderAPIKey(key, prov, a.cfg.AgentSecrets)
-	keyDesc := "Not configured"
-	keyStyle := a.base.Foreground(a.colors.warning)
+	keyDesc := "Not set — click to configure"
+	keyStyle := a.base.Foreground(a.colors.warning).Bold(true)
+	keyCue := "Set"
+	needsKey := key != "ollama"
 	if keySrc != "" {
 		keyDesc = "Configured (" + keySrc + ")"
 		keyStyle = a.base.Foreground(a.colors.success)
+		keyCue = "Edit"
+		needsKey = false
 	} else if key == "ollama" {
 		keyDesc = "Not required (local loopback)"
 		keyStyle = a.base.Foreground(a.colors.info)
+		keyCue = "Edit"
+		needsKey = false
 	}
 	modelID := prov.DefaultModel
 	if isActive && activeModel != "" {
 		modelID = activeModel
 	}
-	mi := llm.ResolveModelInfo(modelID, prov)
+	mi := llm.ResolveModelInfoWithOverrides(modelID, prov, na.ContextWindow, na.MaxOutputTokens)
 	sshNet := "Off"
 	if prov.UseSSHNetwork {
-		sshNet = "On (via Remote-SSH net.dial)"
+		sshNet = "On (Remote-SSH)"
 	}
-	statusTxt := "Enabled"
-	statusSt := a.base.Foreground(a.colors.success)
+	statusTxt := "Ready (inactive)"
+	statusSt := a.base.Foreground(a.colors.info)
+	subTxt := "Provider: " + key + " · click Set Active to use"
 	if prov.Disabled {
 		statusTxt = "Disabled"
 		statusSt = a.base.Foreground(a.colors.danger)
+		subTxt = "Provider: " + key + " · disabled"
+	} else if needsKey {
+		statusTxt = "Setup required (missing API key)"
+		statusSt = a.base.Foreground(a.colors.warning).Bold(true)
+		subTxt = "Step 1: Set API Key → Step 2: Pick Model"
 	} else if isActive {
-		statusTxt = "Active default provider"
+		statusTxt = "● Active default provider"
 		statusSt = a.base.Foreground(a.colors.success).Bold(true)
+		subTxt = "Provider: " + key + " · active & ready"
+	}
+	ctxVal := fmt.Sprintf("%s tokens", formatCompactTokens(mi.ContextWindow))
+	if prov.ContextWindow > 0 {
+		ctxVal += " [custom]"
+	}
+	outVal := fmt.Sprintf("%s tokens", formatCompactTokens(mi.MaxOutputTokens))
+	if prov.MaxOutputTokens > 0 {
+		outVal += " [custom]"
 	}
 	lines := []configDetailLine{
 		{key: "Status", val: statusTxt, style: statusSt},
-		{key: "Adapter", val: prov.Kind, style: a.base.Foreground(a.colors.info)},
-		{key: "Model", val: modelID, style: a.base.Bold(true)},
-		{key: "Context", val: fmt.Sprintf("%s tokens (max out %s)", formatCompactTokens(mi.ContextWindow), formatCompactTokens(mi.MaxOutputTokens)), style: a.muted},
-		{key: "API Key", val: keyDesc, style: keyStyle},
-		{key: "Base URL", val: prov.BaseURL, style: a.base},
-		{key: "SSH Proxy", val: sshNet, style: a.muted},
-		{key: "Timeout", val: fmt.Sprintf("%ds", prov.EffectiveTimeoutSec()), style: a.muted},
+		{key: "1. API Key", val: keyDesc, style: keyStyle, actionID: "prov.key", actionLabel: keyCue},
+		{key: "2. Model", val: nonEmpty(modelID, "not selected"), style: a.base.Bold(true), actionID: "prov.model", actionLabel: "Pick"},
+		{key: "3. Base URL", val: prov.BaseURL, style: a.base, actionID: "prov.url", actionLabel: "Edit"},
+		{key: "4. Context", val: ctxVal, style: a.base.Foreground(a.colors.info), actionID: "prov.ctx", actionLabel: "Edit"},
+		{key: "5. Max Out", val: outVal, style: a.muted, actionID: "prov.maxout", actionLabel: "Edit"},
+		{key: "Adapter", val: prov.Kind, style: a.muted},
+		{key: "SSH Proxy", val: sshNet, style: a.muted, actionID: "prov.ssh", actionLabel: "Toggle"},
 	}
 	if prov.APIKeyEnv != "" {
 		lines = append(lines, configDetailLine{key: "Env Var", val: prov.APIKeyEnv, style: a.muted})
 	}
 	lines = append(lines, configDetailLine{val: "", style: a.base})
-	for _, wl := range wrapPlainText("Shortcuts: Enter Set Active · m Model · k API Key · u Base URL · t Test · s SSH Proxy · a Add", innerW) {
+	for _, wl := range wrapPlainText("Click any row above to edit directly · Keys: k Key · m Model · f Fetch · c Context · u URL · t Test", innerW) {
 		lines = append(lines, configDetailLine{val: wl, style: a.muted})
 	}
 	isBuiltin := isBuiltinNativeProvider(key)
-	actions := []agentModalAction{
-		{ID: "prov.activate", Label: "Set Active", Primary: !isActive, Active: isActive},
-		{ID: "prov.model", Label: "Model"},
-		{ID: "prov.key", Label: "API Key"},
-		{ID: "prov.url", Label: "URL"},
-		{ID: "prov.test", Label: "Test"},
-		{ID: "prov.open", Label: "Open Chat"},
+	var actions []agentModalAction
+	switch {
+	case needsKey:
+		actions = []agentModalAction{
+			{ID: "prov.key", Label: "Set API Key", Primary: true},
+			{ID: "prov.model", Label: "Model"},
+			{ID: "prov.test", Label: "Test"},
+			{ID: "prov.activate", Label: "Set Active"},
+		}
+	case isActive:
+		actions = []agentModalAction{
+			{ID: "prov.open", Label: "Open Chat", Primary: true},
+			{ID: "prov.model", Label: "Model"},
+			{ID: "prov.key", Label: "API Key"},
+			{ID: "prov.test", Label: "Test"},
+		}
+	default:
+		actions = []agentModalAction{
+			{ID: "prov.activate", Label: "Set Active", Primary: true},
+			{ID: "prov.model", Label: "Model"},
+			{ID: "prov.test", Label: "Test"},
+			{ID: "prov.open", Label: "Chat"},
+		}
 	}
 	if !isBuiltin {
 		actions = append(actions, agentModalAction{ID: "prov.delete", Label: "Del"})
 	}
-	c.drawDetailPane(a, area, prov.EffectiveName(key), "Provider ID: "+key, a.accent.Background(a.base.GetBackground()).Bold(true), lines, actions)
+	c.drawDetailPane(a, area, prov.EffectiveName(key), subTxt, a.accent.Background(a.base.GetBackground()).Bold(true), lines, actions)
 }
 
 func (c *agentConfigModal) renderHarnessDetail(a *App, area rect, key string) {
@@ -352,7 +436,7 @@ func (c *agentConfigModal) renderHarnessDetail(a *App, area rect, key string) {
 	info := harnessSettingMeta(a, key)
 	var lines []configDetailLine
 	lines = append(lines,
-		configDetailLine{key: "Current", val: info.current, style: a.base.Foreground(a.colors.info).Bold(true)},
+		configDetailLine{key: "Current", val: info.current, style: a.base.Foreground(a.colors.info).Bold(true), actionID: "harness.apply", actionLabel: "Edit"},
 		configDetailLine{key: "Default", val: info.defVal, style: a.muted},
 		configDetailLine{key: "Config Key", val: info.configKey, style: a.muted},
 		configDetailLine{val: "", style: a.base},
@@ -368,6 +452,7 @@ func (c *agentConfigModal) renderHarnessDetail(a *App, area rect, key string) {
 	}
 	c.drawDetailPane(a, area, info.title, "Harness & Agent UI Runtime Setting", a.accent.Background(a.base.GetBackground()).Bold(true), lines, []agentModalAction{
 		{ID: "harness.apply", Label: "Edit / Toggle", Primary: true},
+		{ID: "detail.copy", Label: "Copy"},
 		{ID: "prov.open", Label: "Open Agent Panel"},
 	})
 }
@@ -423,10 +508,10 @@ func (c *agentConfigModal) renderSkillDetail(a *App, area rect, key string) {
 		statusSt = a.base.Foreground(a.colors.danger)
 	}
 	lines := []configDetailLine{
-		{key: "Status", val: statusStr, style: statusSt},
+		{key: "Status", val: statusStr, style: statusSt, actionID: "skill.toggle", actionLabel: "Toggle"},
 		{key: "Scope", val: target.ScopeTag() + " (" + target.SourceLabel + ")", style: a.base.Foreground(a.colors.info)},
 		{key: "Invoke", val: fmt.Sprintf("/%s  or  @skill:%s", target.ID, target.ID), style: a.base.Foreground(a.colors.folder)},
-		{key: "File", val: target.FilePath, style: a.muted},
+		{key: "File", val: target.FilePath, style: a.muted, actionID: "skill.open", actionLabel: "Open"},
 	}
 	if len(target.Triggers) > 0 {
 		lines = append(lines, configDetailLine{key: "Triggers", val: strings.Join(target.Triggers, ", "), style: a.muted})
@@ -468,6 +553,7 @@ func (c *agentConfigModal) renderSkillDetail(a *App, area rect, key string) {
 		{ID: "skill.toggle", Label: toggleLbl, Primary: target.Disabled},
 		{ID: "skill.pin", Label: "Use in Chat", Disabled: target.Disabled},
 		{ID: "skill.open", Label: "Open File"},
+		{ID: "detail.copy", Label: "Copy"},
 		{ID: "skill.reload", Label: "Reload"},
 	})
 }
@@ -541,13 +627,19 @@ func (c *agentConfigModal) renderMCPDetail(a *App, area rect, key string) {
 		secretStyle = a.base.Foreground(a.colors.warning).Bold(true)
 	}
 
+	endpointAction := ""
+	endpointCue := ""
+	if target.Source == "global" {
+		endpointAction = "mcp.edit"
+		endpointCue = "Edit"
+	}
 	lines := []configDetailLine{
-		{key: "Status", val: stateText, style: stateSt},
+		{key: "Status", val: stateText, style: stateSt, actionID: "mcp.test", actionLabel: "Test"},
 		{key: "Source", val: target.Source, style: a.base.Foreground(a.colors.info)},
 		{key: "Transport", val: target.Config.EffectiveTransport(), style: a.base},
-		{key: "Endpoint", val: endpoint, style: a.base},
+		{key: "Endpoint", val: endpoint, style: a.base, actionID: endpointAction, actionLabel: endpointCue},
 		{key: "Timeout", val: fmt.Sprintf("%ds", target.Config.EffectiveTimeoutSec()), style: a.muted},
-		{key: "Secrets", val: secretInfo, style: secretStyle},
+		{key: "Secrets", val: secretInfo, style: secretStyle, actionID: "mcp.secret", actionLabel: "Edit"},
 	}
 	if target.LastError != "" {
 		lines = append(lines, configDetailLine{val: "", style: a.base})
@@ -611,7 +703,7 @@ func (c *agentConfigModal) renderACPDetail(a *App, area rect, key string) {
 	case key == "__add_acp__":
 		lines := []configDetailLine{
 			{val: "Register an external ACP v1 coding agent executable (stdio JSON-RPC).", style: a.base},
-			{val: "Examples: claude-code-acp, gemini --experimental-acp, codex-acp.", style: a.muted},
+			{val: "Examples: claude-agent-acp, gemini --experimental-acp, codex-acp, opencode acp.", style: a.muted},
 		}
 		c.drawDetailPane(a, area, "+ Add External ACP Agent", "Saved to config.json agents map", a.accent.Background(a.base.GetBackground()).Bold(true), lines, []agentModalAction{
 			{ID: "acp.add", Label: "Add ACP Agent", Primary: true},
@@ -641,8 +733,8 @@ func (c *agentConfigModal) renderACPDetail(a *App, area rect, key string) {
 			stStyle = a.base.Foreground(a.colors.danger)
 		}
 		lines := []configDetailLine{
-			{key: "Status", val: stTxt, style: stStyle},
-			{key: "Command", val: strings.TrimSpace(ag.Command + " " + strings.Join(ag.Args, " ")), style: a.base},
+			{key: "Status", val: stTxt, style: stStyle, actionID: "acp.toggle", actionLabel: "Toggle"},
+			{key: "Command", val: strings.TrimSpace(ag.Command + " " + strings.Join(ag.Args, " ")), style: a.base, actionID: "acp.edit", actionLabel: "Edit"},
 			{key: "Sensitive", val: ag.EffectiveSensitiveFilePolicy(), style: a.muted},
 			{key: "Perm Timeout", val: fmt.Sprintf("%ds", ag.EffectivePermissionTimeoutSec()), style: a.muted},
 		}
@@ -675,7 +767,7 @@ func (c *agentConfigModal) renderACPDetail(a *App, area rect, key string) {
 		}
 		lines := []configDetailLine{
 			{key: "Event", val: hk.Event, style: a.base.Foreground(a.colors.info).Bold(true)},
-			{key: "Status", val: stTxt, style: stStyle},
+			{key: "Status", val: stTxt, style: stStyle, actionID: "hook.toggle", actionLabel: "Toggle"},
 			{key: "Match Tool", val: matchTool, style: a.base},
 			{key: "Command", val: strings.TrimSpace(hk.Command + " " + strings.Join(hk.Args, " ")), style: a.base},
 			{key: "Timeout", val: fmt.Sprintf("%ds", hk.EffectiveTimeoutSec()), style: a.muted},
@@ -725,6 +817,12 @@ func (c *agentConfigModal) HandleKey(a *App, m *modal, _ *tcell.EventKey, name s
 	case "5":
 		a.openAgentConfigModal(agentTabACP, "")
 		return true
+	case "ctrl+c", "ctrl+shift+c":
+		if strings.TrimSpace(c.DetailCopyText) != "" {
+			a.writeClipboard(c.DetailCopyText, false)
+			a.notify("Copied detail text to clipboard")
+			return true
+		}
 	}
 
 	key := c.selectedItemKey(m)
@@ -737,6 +835,23 @@ func (c *agentConfigModal) HandleKey(a *App, m *modal, _ *tcell.EventKey, name s
 		case "m":
 			if key != "" && key != "__add_provider__" {
 				a.chooseNativeAgentModel(key)
+				return true
+			}
+		case "f":
+			if key != "" && key != "__add_provider__" {
+				a.fetchNativeAgentModelsAndPick(key, true)
+				return true
+			}
+		case "c":
+			if key != "" && key != "__add_provider__" {
+				model := ""
+				if p, ok := a.cfg.NativeAgent.Providers[key]; ok {
+					model = p.DefaultModel
+					if key == a.cfg.NativeAgent.DefaultProvider && a.cfg.NativeAgent.DefaultModel != "" {
+						model = a.cfg.NativeAgent.DefaultModel
+					}
+				}
+				a.chooseNativeAgentContextWindow(key, model, true)
 				return true
 			}
 		case "k":
@@ -880,6 +995,12 @@ func (c *agentConfigModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, w
 		}
 		if fresh {
 			key := c.selectedItemKey(m)
+			for _, hit := range c.DetailHits {
+				if hit.Rect.contains(x, y) {
+					a.runAgentConfigAction(c, m, hit.ID, key)
+					return true
+				}
+			}
 			for _, act := range c.Actions {
 				if !act.Disabled && act.Rect.contains(x, y) {
 					a.runAgentConfigAction(c, m, act.ID, key)
@@ -888,6 +1009,25 @@ func (c *agentConfigModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, w
 			}
 		}
 		return true
+	}
+	// Left-pane list click: clicking an unselected item focuses it to inspect & edit on
+	// the right pane without accidentally activating an unconfigured provider or toggling
+	// a setting; clicking the already-selected item runs its primary action.
+	listRight := a.modalRect.X + a.modalRect.W - 1
+	if m != nil && m.ListW > 0 {
+		listRight = a.modalRect.X + m.ListW
+	}
+	if fresh && m != nil && x > a.modalRect.X && x < listRight && y >= m.ListY && y < m.ListY+m.ListH {
+		idx := y - m.ListY + m.Top
+		if idx >= 0 && idx < len(m.Visible) {
+			if idx != m.Selected {
+				m.Selected = idx
+				c.DetailTop = 0
+				return true
+			}
+			a.modalAccept()
+			return true
+		}
 	}
 	return false
 }
@@ -900,6 +1040,21 @@ func (a *App) runAgentConfigAction(c *agentConfigModal, m *modal, actionID, key 
 		a.activateNativeProvider(key)
 	case "prov.model":
 		a.chooseNativeAgentModel(key)
+	case "prov.fetch":
+		a.fetchNativeAgentModelsAndPick(key, true)
+	case "prov.ctx":
+		model := ""
+		if p, ok := a.cfg.NativeAgent.Providers[key]; ok {
+			model = p.DefaultModel
+			if key == a.cfg.NativeAgent.DefaultProvider && a.cfg.NativeAgent.DefaultModel != "" {
+				model = a.cfg.NativeAgent.DefaultModel
+			}
+		}
+		a.chooseNativeAgentContextWindow(key, model, true)
+	case "prov.maxout":
+		a.chooseNativeAgentMaxOutput(key, true)
+	case "prov.ssh":
+		a.toggleNativeAgentSSHNetwork(key)
 	case "prov.key":
 		a.editNativeAgentAPIKey(key)
 	case "prov.url":
@@ -920,6 +1075,11 @@ func (a *App) runAgentConfigAction(c *agentConfigModal, m *modal, actionID, key 
 	case "harness.apply":
 		if m != nil && m.Selected >= 0 && m.Selected < len(m.Visible) && m.Visible[m.Selected].Action != nil {
 			m.Visible[m.Selected].Action()
+		}
+	case "detail.copy":
+		if strings.TrimSpace(c.DetailCopyText) != "" {
+			a.writeClipboard(c.DetailCopyText, false)
+			a.notify("Copied detail text to clipboard")
 		}
 	case "skill.create":
 		a.createNewSkillWizard(key == "__new_ws_skill__")
@@ -1003,31 +1163,33 @@ func (a *App) openAgentConfigModal(tab, selectKey string) {
 
 	switch tab {
 	case agentTabProviders:
-		subtitle = fmt.Sprintf("Active: %s / %s", provID, activeModel)
-		hint = "Tab/1-5 Tabs · Enter Set Active · m Model · k Key · u URL · t Test · a Add · Esc Close"
+		subtitle = fmt.Sprintf("Active: %s / %s", provID, nonEmpty(activeModel, "unset"))
+		hint = "Click left to inspect · Click right fields to edit · Enter guides setup · Tab/1-5 Tabs · Esc Close"
 		for _, id := range config.SortedProviderIDs(na.Providers) {
 			id := id
 			p := na.Providers[id]
 			_, ksrc := config.ResolveProviderAPIKey(id, p, a.cfg.AgentSecrets)
 			badge := "warn"
-			status := "no key"
+			status := "needs key"
+			needsKey := id != "ollama" && ksrc == ""
 			if p.Disabled {
 				badge = "error"
 				status = "disabled"
 			} else if ksrc != "" {
 				badge = "ready"
-				status = ksrc
+				status = "ready"
 			} else if id == "ollama" {
 				badge = "info"
 				status = "local"
 			}
 			lbl := p.EffectiveName(id)
-			if id == provID {
+			isActiveProv := id == provID
+			if isActiveProv {
 				lbl = "● " + lbl
 				badge = "active"
 			}
 			mod := p.DefaultModel
-			if id == provID && activeModel != "" {
+			if isActiveProv && activeModel != "" {
 				mod = activeModel
 			}
 			items = append(items, item{
@@ -1035,7 +1197,16 @@ func (a *App) openAgentConfigModal(tab, selectKey string) {
 				Detail:    fmt.Sprintf("%s · %s", shortModelLabel(mod), status),
 				Path:      id,
 				BadgeKind: badge,
-				Action:    func() { a.activateNativeProvider(id) },
+				Action: func() {
+					switch {
+					case needsKey:
+						a.editNativeAgentAPIKey(id)
+					case !isActiveProv:
+						a.activateNativeProvider(id)
+					default:
+						a.chooseNativeAgentModel(id)
+					}
+				},
 			})
 		}
 		items = append(items, item{
@@ -1048,7 +1219,7 @@ func (a *App) openAgentConfigModal(tab, selectKey string) {
 
 	case agentTabHarness:
 		subtitle = fmt.Sprintf("Mode: %s · Steps: %d · Thinking: %s", na.EffectiveMode(), na.EffectiveMaxSteps(), na.UI.EffectiveThinkingDisplay())
-		hint = "Tab/1-5 Tabs · Enter Edit/Toggle · Ctrl+↑/↓ Scroll Detail · Esc Close"
+		hint = "Tab/1-5 Tabs · Enter Edit/Toggle · Ctrl+C Copy · Ctrl+↑/↓ Scroll · Esc Close"
 		items = a.buildHarnessSettingsItems()
 
 	case agentTabSkills:
@@ -1333,75 +1504,21 @@ func (a *App) activateNativeProvider(provID string) {
 }
 
 func (a *App) chooseNativeAgentModel(provID string) {
-	p := a.cfg.NativeAgent.Providers[provID]
-	cur := p.DefaultModel
-	if provID == a.cfg.NativeAgent.DefaultProvider && a.cfg.NativeAgent.DefaultModel != "" {
-		cur = a.cfg.NativeAgent.DefaultModel
-	}
-	presets := presetModelsForProvider(provID, p.Kind)
-	seen := map[string]bool{}
-	var items []item
-	for _, mc := range p.Models {
-		if mc.ID != "" && !seen[mc.ID] {
-			seen[mc.ID] = true
-			presets = append([]string{mc.ID}, presets...)
-		}
-	}
-	if cur != "" && !seen[cur] {
-		presets = append([]string{cur}, presets...)
-	}
-	seen = map[string]bool{}
-	for _, mod := range presets {
-		if mod == "" || seen[mod] {
-			continue
-		}
-		seen[mod] = true
-		mod := mod
-		mi := llm.ResolveModelInfo(mod, p)
-		lbl := mod
-		if mod == cur {
-			lbl += " (active)"
-		}
-		items = append(items, item{
-			Label:  lbl,
-			Detail: fmt.Sprintf("ctx %s · out %s", formatCompactTokens(mi.ContextWindow), formatCompactTokens(mi.MaxOutputTokens)),
-			Action: func() {
-				a.cfg.NativeAgent.DefaultProvider = provID
-				a.cfg.NativeAgent.DefaultModel = mod
-				p := a.cfg.NativeAgent.Providers[provID]
-				p.DefaultModel = mod
-				a.cfg.NativeAgent.Providers[provID] = p
-				a.persistNativeAgentConfig()
-				a.openAgentConfigModal(agentTabProviders, provID)
-			},
-		})
-	}
-	items = append(items, item{
-		Label:  "Enter Custom Model ID…",
-		Detail: "Type any model identifier supported by " + provID,
-		Action: func() { a.editNativeAgentModel(provID) },
-	})
-	a.setModal(&modal{
-		Title:      "Select Model · " + p.EffectiveName(provID),
-		Compact:    true,
-		AutoHeight: true,
-		Items:      items,
-		Hint:       "Enter selects model · Esc back",
-	})
+	a.openNativeModelPicker(provID, true, true)
 }
 
 func presetModelsForProvider(id, kind string) []string {
 	switch id {
 	case "anthropic":
-		return []string{"claude-sonnet-4-5", "claude-opus-4-6", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"}
+		return []string{"claude-sonnet-4-5", "claude-opus-4-6", "claude-haiku-4-5", "claude-3-7-sonnet-latest"}
 	case "openai":
-		return []string{"gpt-4.1", "gpt-4.1-mini", "o4-mini", "o3"}
+		return []string{"gpt-5.2", "gpt-5", "gpt-4.1", "gpt-4.1-mini", "o4-mini", "o3"}
 	case "gemini":
 		return []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"}
 	case "deepseek":
 		return []string{"deepseek-chat", "deepseek-reasoner"}
 	case "ollama":
-		return []string{"qwen2.5-coder:14b", "qwen3-coder", "deepseek-r1:14b", "llama3.3"}
+		return []string{"qwen3-coder", "qwen2.5-coder:14b", "deepseek-r1:14b", "llama3.3"}
 	}
 	switch kind {
 	case "anthropic":
@@ -1409,7 +1526,7 @@ func presetModelsForProvider(id, kind string) []string {
 	case "gemini":
 		return []string{"gemini-2.5-pro", "gemini-2.5-flash"}
 	default:
-		return []string{"gpt-4.1", "qwen2.5-coder:14b"}
+		return []string{"gpt-4.1", "qwen3-coder"}
 	}
 }
 
@@ -1446,24 +1563,37 @@ func (a *App) addCustomNativeProviderWizard() {
 							a.openAgentConfigModal(agentTabProviders, "")
 							return
 						}
-						a.prompt("Default Model ID for "+id, "", func(model string) {
-							model = strings.TrimSpace(model)
-							if a.cfg.NativeAgent.Providers == nil {
-								a.cfg.NativeAgent.Providers = config.DefaultNativeAgentProviders()
-							}
-							a.cfg.NativeAgent.Providers[id] = config.LLMProviderConfig{
-								Kind:         k.id,
-								Name:         id,
-								BaseURL:      rawURL,
-								DefaultModel: model,
-							}
-							a.cfg.NativeAgent.DefaultProvider = id
-							if model != "" {
-								a.cfg.NativeAgent.DefaultModel = model
-							}
-							a.persistNativeAgentConfig()
-							a.notify("Added custom provider " + id)
-							a.openAgentConfigModal(agentTabProviders, id)
+						a.setModal(&modal{
+							Title:        "API Key for " + id + " (optional)",
+							Subtitle:     "Stored in 0600 .agent-secrets.json · leave blank if local/no-auth · auto-fetches models next",
+							InputEnabled: true,
+							Secret:       true,
+							Compact:      true,
+							Placeholder:  "Enter API key or press Enter to skip…",
+							Submit: func(apiKey string, _ int) {
+								if len(a.cfg.NativeAgent.Providers) == 0 {
+									a.cfg.NativeAgent.Providers = config.DefaultNativeAgentProviders()
+								}
+								a.cfg.NativeAgent.Providers[id] = config.LLMProviderConfig{
+									Kind:    k.id,
+									Name:    id,
+									BaseURL: rawURL,
+								}
+								a.cfg.NativeAgent.DefaultProvider = id
+								apiKey = strings.TrimSpace(apiKey)
+								if apiKey != "" {
+									if a.cfg.AgentSecrets == nil {
+										a.cfg.AgentSecrets = make(map[string]string)
+									}
+									a.cfg.AgentSecrets[id] = apiKey
+									if a.cfg.FilePath != "" {
+										_ = config.SaveAgentSecrets(a.cfg.FilePath, a.cfg.AgentSecrets)
+									}
+								}
+								a.persistNativeAgentConfig()
+								a.notify("Added custom provider " + id)
+								a.fetchNativeAgentModelsAndPick(id, true)
+							},
 						})
 					})
 				},
@@ -1510,13 +1640,33 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 	na := a.cfg.NativeAgent
 	switch key {
 	case "h:mode":
-		return harnessMeta{"Default Mode", na.EffectiveMode(), "code", "nativeAgent.defaultMode",
-			"Controls the starting capability boundary for new sessions: code (full read/edit/commands), plan (read-only planning), ask (read-only Q&A), or review (read-only audit).",
-			"Can also be switched mid-session via the header Mode pill or /plan /code /ask /review."}
+		return harnessMeta{"Default Mode", na.EffectiveMode(), "auto", "nativeAgent.defaultMode",
+			"Controls the starting execution mode for new sessions: auto (read/edit + approved commands), plan (read-only planning), ask (strictly read-only Q&A using path-guarded tools), or bypass (skip tool/command confirmation prompts inside workspace trust & PathGuard).",
+			"Can also be switched mid-session via the Mode dropdown below the input box, Shift+Tab, or /auto /plan /ask /bypass."}
 	case "h:effort":
 		return harnessMeta{"Reasoning Effort", nonEmpty(na.ReasoningEffort, "off"), "off", "nativeAgent.reasoningEffort",
 			"Controls extended thinking / reasoning budget for supported Claude, OpenAI reasoning, and Gemini models (off / low / medium / high / max).",
 			"Takes effect immediately on the active Native Agent session."}
+	case "h:ctxWin":
+		cur := "Auto (200K fallback)"
+		if na.ContextWindow > 0 {
+			cur = formatCompactTokens(na.ContextWindow) + " tokens"
+		}
+		return harnessMeta{"Context Window Override", cur, "Auto (200K fallback)", "nativeAgent.contextWindow",
+			"Global context window token budget (8K–2M, or Auto to use per-model/provider catalog with 200K fallback). Applies live without restarting the session.",
+			"You can also override context window per provider (Providers tab → c) or inline via /context 400k."}
+	case "h:maxOut":
+		cur := "Auto (16K fallback)"
+		if na.MaxOutputTokens > 0 {
+			cur = formatCompactTokens(na.MaxOutputTokens) + " tokens"
+		}
+		return harnessMeta{"Max Output Tokens", cur, "Auto (16K fallback)", "nativeAgent.maxOutputTokens",
+			"Global maximum output token limit (256–200K, or Auto to use model default). Reserved when computing Auto-Compact input headroom.",
+			"Applies immediately to the active Native Agent session."}
+	case "h:autoCompact":
+		return harnessMeta{"Auto-Compact Context", onOff(na.EffectiveAutoCompact()), "On", "nativeAgent.autoCompact",
+			"Automatically runs 2-stage compaction when prompt tokens approach the effective input budget: Stage 1 micro-prunes old tool outputs, Stage 2 summarizes older turns while preserving recent context and falling back extractively if summarization fails.",
+			"Original conversation nodes remain preserved in the JSONL session tree; run /compact manually anytime."}
 	case "h:subagent":
 		cur := "Same as main provider"
 		if na.SubagentProvider != "" || na.SubagentModel != "" {
@@ -1538,8 +1688,8 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 			"Optional estimated USD guardrail per turn (0–1000). Set to 0 to disable.",
 			"When exceeded, the harness pauses cleanly so you can review and continue."}
 	case "h:compact":
-		return harnessMeta{"Compaction Threshold", fmt.Sprintf("%.0f%%", na.EffectiveCompactionThreshold()*100), "78%", "nativeAgent.compactionThreshold",
-			"Context window utilization ratio (0.40–0.95) at which Tier-3 automatic structured compaction triggers.",
+		return harnessMeta{"Compaction Threshold", fmt.Sprintf("%.0f%%", na.EffectiveCompactionThreshold()*100), "80%", "nativeAgent.compactionThreshold",
+			"Effective input-budget utilization ratio (0.40–0.95) at which automatic 2-stage compaction triggers.",
 			"Original conversation nodes remain safely preserved in the JSONL session tree."}
 	case "h:autoLSP":
 		return harnessMeta{"Auto LSP Verification", onOff(na.EffectiveAutoLSPVerify()), "On", "nativeAgent.autoLSPVerify",
@@ -1595,29 +1745,47 @@ func (a *App) buildHarnessSettingsItems() []item {
 	if na.MaxCostUSDPerTurn > 0 {
 		costVal = fmt.Sprintf("$%.2f", na.MaxCostUSDPerTurn)
 	}
+	ctxVal := "auto"
+	if na.ContextWindow > 0 {
+		ctxVal = formatCompactTokens(na.ContextWindow)
+	}
+	outVal := "auto"
+	if na.MaxOutputTokens > 0 {
+		outVal = formatCompactTokens(na.MaxOutputTokens)
+	}
 	return []item{
 		{
 			Label: "Default Mode", Detail: na.EffectiveMode(), Path: "h:mode", BadgeKind: "info",
 			Action: func() {
-				order := []string{"code", "plan", "ask", "review"}
-				cur := na.EffectiveMode()
-				next := order[0]
-				for i, v := range order {
-					if v == cur {
-						next = order[(i+1)%len(order)]
-						break
-					}
-				}
-				a.cfg.NativeAgent.DefaultMode = next
-				a.persistNativeAgentConfig()
-				a.openAgentConfigModal(agentTabHarness, "h:mode")
+				a.chooseNativeAgentModeModal(true)
 			},
 		},
 		{
 			Label: "Reasoning Effort", Detail: nonEmpty(na.ReasoningEffort, "off"), Path: "h:effort", BadgeKind: "info",
 			Action: func() {
-				a.cycleNativeAgentEffortInline()
-				a.openAgentConfigModal(agentTabHarness, "h:effort")
+				a.chooseNativeAgentEffortModal(true)
+			},
+		},
+		{
+			Label: "Context Window", Detail: ctxVal, Path: "h:ctxWin", BadgeKind: "info",
+			Action: func() {
+				a.chooseNativeAgentContextWindow("", "", true)
+			},
+		},
+		{
+			Label: "Max Output Tokens", Detail: outVal, Path: "h:maxOut",
+			Action: func() {
+				a.chooseNativeAgentMaxOutput("", true)
+			},
+		},
+		{
+			Label: "Auto-Compact", Detail: onOff(na.EffectiveAutoCompact()), Path: "h:autoCompact", BadgeKind: "info",
+			Action: func() {
+				next := !a.cfg.NativeAgent.EffectiveAutoCompact()
+				a.cfg.NativeAgent.AutoCompact = config.BoolPtr(next)
+				a.persistNativeAgentConfig()
+				a.applyNativeRuntimeConfigNow()
+				a.openAgentConfigModal(agentTabHarness, "h:autoCompact")
 			},
 		},
 		{
@@ -1675,6 +1843,7 @@ func (a *App) buildHarnessSettingsItems() []item {
 					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && f >= 0.40 && f <= 0.95 {
 						a.cfg.NativeAgent.CompactionThreshold = f
 						a.persistNativeAgentConfig()
+						a.applyNativeRuntimeConfigNow()
 					} else {
 						a.notify("Compaction threshold must be between 0.40 and 0.95")
 					}

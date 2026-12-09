@@ -35,7 +35,7 @@ func TestAgentConfigDefaultsAndMerge(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected claude preset merged")
 	}
-	if cl.Command != "claude-code-acp" {
+	if cl.Command != "claude-agent-acp" {
 		t.Fatalf("expected claude default command preserved, got %q", cl.Command)
 	}
 	if len(cl.Args) != 1 || cl.Args[0] != "--debug" {

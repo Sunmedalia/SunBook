@@ -591,6 +591,7 @@ func TestReviewFix6_CancelWaitsForAgentAckAndTimesOutSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.agentID = "mock"
 	st.client = cl
 	st.sessionID = sess.SessionID
 	st.lastSessionID = sess.SessionID

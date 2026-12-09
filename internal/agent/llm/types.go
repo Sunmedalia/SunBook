@@ -278,11 +278,14 @@ type ModelInfo struct {
 // cost rather than a guess for newer, unlisted versions.
 var builtinModelCatalog = []ModelInfo{
 	// Anthropic
+	{ID: "claude-opus-4-6", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 5.0, OutputPricePerMTok: 25.0, CacheReadPricePerMTok: 0.50, CacheWritePricePerMTok: 6.25, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-opus-4-5", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 5.0, OutputPricePerMTok: 25.0, CacheReadPricePerMTok: 0.50, CacheWritePricePerMTok: 6.25, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-opus-4-1", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-opus-4-0", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-opus-4-2025", ContextWindow: 200000, MaxOutputTokens: 32000, InputPricePerMTok: 15.0, OutputPricePerMTok: 75.0, CacheReadPricePerMTok: 1.5, CacheWritePricePerMTok: 18.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-opus-4", ContextWindow: 200000, MaxOutputTokens: 32000, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-sonnet-4-6", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: true, SupportsTools: true},
+	{ID: "claude-sonnet-4-5", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-sonnet-4", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-haiku-4-5", ContextWindow: 200000, MaxOutputTokens: 16384, InputPricePerMTok: 1.0, OutputPricePerMTok: 5.0, CacheReadPricePerMTok: 0.10, CacheWritePricePerMTok: 1.25, SupportsThinking: true, SupportsTools: true},
 	{ID: "claude-haiku-4", ContextWindow: 200000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
@@ -290,6 +293,10 @@ var builtinModelCatalog = []ModelInfo{
 	{ID: "claude-3-5-sonnet", ContextWindow: 200000, MaxOutputTokens: 8192, InputPricePerMTok: 3.0, OutputPricePerMTok: 15.0, CacheReadPricePerMTok: 0.30, CacheWritePricePerMTok: 3.75, SupportsThinking: false, SupportsTools: true},
 	{ID: "claude-3-5-haiku", ContextWindow: 200000, MaxOutputTokens: 8192, InputPricePerMTok: 0.80, OutputPricePerMTok: 4.0, CacheReadPricePerMTok: 0.08, CacheWritePricePerMTok: 1.0, SupportsThinking: false, SupportsTools: true},
 	// OpenAI
+	{ID: "gpt-5.4", ContextWindow: 400000, MaxOutputTokens: 32768, SupportsThinking: true, SupportsTools: true},
+	{ID: "gpt-5.3", ContextWindow: 400000, MaxOutputTokens: 32768, SupportsThinking: true, SupportsTools: true},
+	{ID: "gpt-5.2", ContextWindow: 400000, MaxOutputTokens: 32768, SupportsThinking: true, SupportsTools: true},
+	{ID: "gpt-5.1", ContextWindow: 400000, MaxOutputTokens: 32768, SupportsThinking: true, SupportsTools: true},
 	{ID: "gpt-5-mini", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 0.25, OutputPricePerMTok: 2.0, CacheReadPricePerMTok: 0.025, SupportsThinking: true, SupportsTools: true},
 	{ID: "gpt-5-nano", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 0.05, OutputPricePerMTok: 0.40, CacheReadPricePerMTok: 0.005, SupportsThinking: true, SupportsTools: true},
 	{ID: "gpt-5", ContextWindow: 400000, MaxOutputTokens: 32768, InputPricePerMTok: 1.25, OutputPricePerMTok: 10.0, CacheReadPricePerMTok: 0.125, SupportsThinking: true, SupportsTools: true},
@@ -302,12 +309,21 @@ var builtinModelCatalog = []ModelInfo{
 	{ID: "o3", ContextWindow: 200000, MaxOutputTokens: 32768, InputPricePerMTok: 2.0, OutputPricePerMTok: 8.0, CacheReadPricePerMTok: 0.50, SupportsThinking: true, SupportsTools: true},
 	{ID: "o4-mini", ContextWindow: 200000, MaxOutputTokens: 32768, InputPricePerMTok: 1.10, OutputPricePerMTok: 4.40, CacheReadPricePerMTok: 0.275, SupportsThinking: true, SupportsTools: true},
 	// Google
+	{ID: "gemini-3", ContextWindow: 1000000, MaxOutputTokens: 65536, SupportsThinking: true, SupportsTools: true},
 	{ID: "gemini-2.5-pro", ContextWindow: 1000000, MaxOutputTokens: 65536, InputPricePerMTok: 1.25, OutputPricePerMTok: 10.0, CacheReadPricePerMTok: 0.31, SupportsThinking: true, SupportsTools: true},
 	{ID: "gemini-2.5-flash", ContextWindow: 1000000, MaxOutputTokens: 65536, InputPricePerMTok: 0.30, OutputPricePerMTok: 2.50, CacheReadPricePerMTok: 0.075, SupportsThinking: true, SupportsTools: true},
-	// DeepSeek pricing has changed repeatedly; leave cost unknown.
-	{ID: "deepseek-reasoner", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
+	// DeepSeek, Qwen, GLM, Kimi, MiniMax, Llama (leave volatile pricing unknown)
+	{ID: "deepseek-reasoner", ContextWindow: 128000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
 	{ID: "deepseek-chat", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: false, SupportsTools: true},
-	{ID: "qwen", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: true, SupportsTools: true},
+	{ID: "deepseek-r1", ContextWindow: 128000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "deepseek-v3", ContextWindow: 128000, MaxOutputTokens: 8192, SupportsThinking: false, SupportsTools: true},
+	{ID: "qwen3", ContextWindow: 262144, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "qwen", ContextWindow: 128000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "glm-5", ContextWindow: 200000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "glm-4", ContextWindow: 128000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "kimi", ContextWindow: 256000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "minimax", ContextWindow: 200000, MaxOutputTokens: 16384, SupportsThinking: true, SupportsTools: true},
+	{ID: "llama-4", ContextWindow: 256000, MaxOutputTokens: 16384, SupportsThinking: false, SupportsTools: true},
 }
 
 // catalogByPrefixLen is builtinModelCatalog ordered by descending ID length so
@@ -318,11 +334,13 @@ var catalogByPrefixLen = func() []ModelInfo {
 	return out
 }()
 
-// localUnknownModelContextWindow is a conservative context window for models
-// served from a local endpoint (Ollama, llama.cpp, LM Studio) that are not in
-// the catalog: such servers often default to a small num_ctx and silently
-// truncate prompts, so budgeting against 128k would never trigger compaction.
-const localUnknownModelContextWindow = 32768
+// Default context window fallbacks for models absent from builtinModelCatalog.
+// Users can override these at the global, provider, or per-model level.
+const (
+	defaultUnknownModelContextWindow = 200000
+	defaultUnknownModelMaxOutput     = 16384
+	localUnknownModelContextWindow   = 128000
+)
 
 func lookupBuiltinModel(modelID string) (ModelInfo, bool) {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
@@ -351,12 +369,18 @@ func isLocalEndpoint(baseURL string) bool {
 }
 
 // ResolveModelInfo resolves context window and pricing metadata for modelID,
-// giving precedence to explicit overrides in providerCfg.Models.
+// giving precedence to explicit overrides in providerCfg.Models and providerCfg.
 func ResolveModelInfo(modelID string, providerCfg config.LLMProviderConfig) ModelInfo {
+	return ResolveModelInfoWithOverrides(modelID, providerCfg, 0, 0)
+}
+
+// ResolveModelInfoWithOverrides resolves model metadata using precedence:
+// per-model config > provider default override > global override > builtin catalog > defaults.
+func ResolveModelInfoWithOverrides(modelID string, providerCfg config.LLMProviderConfig, globalContextWindow, globalMaxOutput int) ModelInfo {
 	info := ModelInfo{
 		ID:              modelID,
-		ContextWindow:   128000,
-		MaxOutputTokens: 8192,
+		ContextWindow:   defaultUnknownModelContextWindow,
+		MaxOutputTokens: defaultUnknownModelMaxOutput,
 		SupportsTools:   true,
 	}
 	if m, ok := lookupBuiltinModel(modelID); ok {
@@ -364,6 +388,18 @@ func ResolveModelInfo(modelID string, providerCfg config.LLMProviderConfig) Mode
 		info.ID = modelID
 	} else if isLocalEndpoint(providerCfg.BaseURL) {
 		info.ContextWindow = localUnknownModelContextWindow
+	}
+	if globalContextWindow > 0 {
+		info.ContextWindow = globalContextWindow
+	}
+	if globalMaxOutput > 0 {
+		info.MaxOutputTokens = globalMaxOutput
+	}
+	if providerCfg.ContextWindow > 0 {
+		info.ContextWindow = providerCfg.ContextWindow
+	}
+	if providerCfg.MaxOutputTokens > 0 {
+		info.MaxOutputTokens = providerCfg.MaxOutputTokens
 	}
 	for _, custom := range providerCfg.Models {
 		if strings.EqualFold(strings.TrimSpace(custom.ID), strings.TrimSpace(modelID)) {
@@ -410,13 +446,24 @@ func EstimateCostNano(u Usage, info ModelInfo) int64 {
 	return int64(cost + 0.5)
 }
 
-// EstimateTokens provides a fast UTF-8 aware heuristic token estimate for
-// client-side budgeting and compaction triggers (~3.6 bytes/token for mixed code/CJK).
+// EstimateTokens provides a fast UTF-8 / CJK aware heuristic token estimate for
+// client-side budgeting and compaction triggers: ~3.6 bytes/token for ASCII code
+// and ~2.0 bytes/token for multi-byte UTF-8 (e.g., CJK 3-byte chars ≈ 1.5 tokens).
 func EstimateTokens(text string) int {
 	if text == "" {
 		return 0
 	}
-	n := (len(text) + 3) / 4
+	asciiBytes := 0
+	nonASCIIBytes := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x80 {
+			asciiBytes++
+		} else {
+			nonASCIIBytes++
+		}
+	}
+	// asciiBytes/3.6 ≈ asciiBytes*10/36, nonASCIIBytes/2.0 = nonASCIIBytes/2
+	n := (asciiBytes*10+35)/36 + (nonASCIIBytes+1)/2
 	if n < 1 {
 		return 1
 	}

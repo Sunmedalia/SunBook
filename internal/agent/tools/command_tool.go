@@ -64,7 +64,21 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		return ToolOutput{IsError: true, Text: fmt.Sprintf("run_command cwd denied: %v", err)}
 	}
 	risk, reason := ClassifyCommandRisk(in.Command)
-	if ec.RequireCommandPermission || risk == RiskHigh {
+	// Read-only modes (ask, plan, review) strictly forbid shell execution so PathGuard
+	// and SensitiveFilePolicy cannot be bypassed via shell arguments or side effects.
+	if m := strings.ToLower(strings.TrimSpace(ec.Mode)); m == "ask" || m == "plan" || m == "review" {
+		return ToolOutput{
+			IsError: true,
+			Title:   "Blocked in " + m + " mode: " + in.Command,
+			Text:    fmt.Sprintf("run_command is disabled in %s mode (strictly read-only). Use path-guarded read-only tools (read_file, search_files, list_files, git_inspect, code_intel, spawn_subagent) or switch to Auto mode (/auto).", m),
+		}
+	}
+	// Bypass mode skips interactive confirmation prompts (workspace read-only and
+	// PathGuard boundaries above still apply). In auto mode, low-risk read-only
+	// commands run directly without nagging prompts, while medium/high-risk commands
+	// follow RequireCommandPermission (high-risk always prompts unless bypassed).
+	needsPrompt := !ec.BypassPermissions && (risk == RiskHigh || (ec.RequireCommandPermission && risk != RiskLow))
+	if needsPrompt {
 		rawIn, _ := json.Marshal(map[string]any{
 			"command": in.Command,
 			"cwd":     cwd,

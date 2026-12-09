@@ -140,6 +140,7 @@ func (a *App) draw() {
 	a.resetFrameHitboxes()
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
+		a.closeACPDropdown()
 		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.flushScreen()
@@ -2037,9 +2038,14 @@ func (a *App) drawModal() {
 		}
 		if m.Compact {
 			width = max(1, min(64, w-4))
-			height = min(h-2, 3+min(8, len(m.Visible)))
 			if m.InputEnabled {
-				height = min(h-2, 4)
+				if len(m.Items) > 0 {
+					height = min(h-2, 4+min(10, max(1, len(m.Visible))))
+				} else {
+					height = min(h-2, 4)
+				}
+			} else {
+				height = min(h-2, 3+min(8, len(m.Visible)))
 			}
 		}
 		if height < 3 {

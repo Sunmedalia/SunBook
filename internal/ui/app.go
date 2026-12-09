@@ -138,6 +138,9 @@ type App struct {
 	remote                *remoteUIState
 	acp                   *acpState
 	nativeProviderFactory func(id string, cfg config.LLMProviderConfig, apiKey, proxyURL string) (llm.Provider, error)
+	nativeModelsFetcher   func(ctx context.Context, providerID string, cfg config.LLMProviderConfig, apiKey, proxyURL string) ([]llm.RemoteModel, error)
+	fetchedNativeModels   map[string][]llm.RemoteModel
+	fetchModelsSeq        uint64
 	agentReview           *agentReviewState
 	selfWritesMu          sync.Mutex
 	selfWrites            *review.SelfWriteTracker

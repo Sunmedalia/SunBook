@@ -415,6 +415,10 @@ func (a *App) resetFrameHitboxes() {
 		a.terminalMenu.rect = rect{}
 		a.terminalMenu.List = rect{}
 	}
+	if a.acp != nil && a.acp.dropdown != nil {
+		a.acp.dropdown.Rect = rect{}
+		a.acp.dropdown.List = rect{}
+	}
 	if m := a.modal; m != nil {
 		m.InputRect = rect{}
 		m.ListY = 0

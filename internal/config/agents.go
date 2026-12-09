@@ -128,7 +128,7 @@ func DefaultAgents() map[string]AgentConfig {
 	return map[string]AgentConfig{
 		"claude": {
 			Name:    "Claude Code (ACP)",
-			Command: "claude-code-acp",
+			Command: "claude-agent-acp",
 		},
 		"gemini": {
 			Name:    "Gemini CLI (ACP)",

@@ -113,14 +113,18 @@ func TestAnthropicStreamThinkingToolsAndCachePolicy(t *testing.T) {
 	if usage.CacheHitRatio() < 0.8 {
 		t.Fatalf("expected high cache hit ratio, got %.2f", usage.CacheHitRatio())
 	}
-	// Verify system cache_control breakpoints were applied.
+	// Verify single optimal system cache_control breakpoint was placed at end of static system prefix.
 	sysList, ok := gotBody["system"].([]any)
 	if !ok || len(sysList) != 2 {
 		t.Fatalf("expected 2 system sections, got %#v", gotBody["system"])
 	}
 	firstSys := sysList[0].(map[string]any)
-	if firstSys["cache_control"] == nil {
-		t.Fatalf("expected cache_control on system[0]: %#v", firstSys)
+	lastSys := sysList[1].(map[string]any)
+	if firstSys["cache_control"] != nil {
+		t.Fatalf("did not expect wasted cache_control on system[0]: %#v", firstSys)
+	}
+	if lastSys["cache_control"] == nil {
+		t.Fatalf("expected cache_control on last static system section[1]: %#v", lastSys)
 	}
 }
 
@@ -297,5 +301,156 @@ func TestConnectionSmoke(t *testing.T) {
 	reply, _, _, err := TestConnection(context.Background(), p, "qwen2.5-coder")
 	if err != nil || reply != "OK" {
 		t.Fatalf("TestConnection = (%q, %v)", reply, err)
+	}
+}
+
+func TestApplyCachePolicyPreservesDynamicSectionAndMarksTwoMessageTurns(t *testing.T) {
+	req := StreamRequest{
+		SystemSections: []SystemSection{
+			{Text: "Static core rules"},
+			{Text: "Project memory + pinned repo map", CachePoint: true},
+			{Text: "CURRENT MODE: AUTO"},
+		},
+		Tools: []ToolSpec{{Name: "read_file", Description: "Read"}},
+		Messages: []Message{
+			{Role: RoleUser, Parts: []ContentPart{{Type: "text", Text: "turn 1"}}},
+			{Role: RoleAssistant, Parts: []ContentPart{{Type: "tool_use", ToolCallID: "t1", ToolName: "read_file"}}},
+			{Role: RoleTool, Parts: []ContentPart{{Type: "tool_result", ToolCallID: "t1", Text: "content 1"}}},
+			{Role: RoleAssistant, Parts: []ContentPart{{Type: "tool_use", ToolCallID: "t2", ToolName: "read_file"}}},
+			{Role: RoleTool, Parts: []ContentPart{{Type: "tool_result", ToolCallID: "t2", Text: "content 2"}}},
+		},
+	}
+	out := ApplyCachePolicy("anthropic", req)
+	if out.SystemSections[0].CachePoint || !out.SystemSections[1].CachePoint || out.SystemSections[2].CachePoint {
+		t.Fatalf("unexpected system breakpoints: %+v", out.SystemSections)
+	}
+	// Tool takes 1, system takes 1 => 2 remaining breakpoints placed on last two user/tool messages (indices 2 and 4).
+	if out.Messages[0].Parts[0].CachePoint || !out.Messages[2].Parts[0].CachePoint || !out.Messages[4].Parts[0].CachePoint {
+		t.Fatalf("unexpected message breakpoints: m0=%v m2=%v m4=%v",
+			out.Messages[0].Parts[0].CachePoint, out.Messages[2].Parts[0].CachePoint, out.Messages[4].Parts[0].CachePoint)
+	}
+}
+
+func TestOpenAIChatAffinityOnlyForOfficialEndpoint(t *testing.T) {
+	var officialBody, thirdPartyBody map[string]any
+	official, err := NewOpenAIChatProvider("openai", config.LLMProviderConfig{Kind: "openai-chat", BaseURL: "https://api.openai.com/v1"}, "sk-oa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installMockHandler(official.baseHTTPClient, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&officialBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	})
+	if _, _, err := official.Stream(context.Background(), StreamRequest{
+		Model: "gpt-4.1", SessionAffinity: "sess-1", Messages: []Message{{Role: RoleUser, Parts: []ContentPart{{Type: "text", Text: "hi"}}}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if officialBody["prompt_cache_key"] != "sess-1" {
+		t.Fatalf("expected prompt_cache_key for api.openai.com, got %v", officialBody["prompt_cache_key"])
+	}
+
+	ds, err := NewOpenAIChatProvider("deepseek", config.LLMProviderConfig{Kind: "openai-chat", BaseURL: "https://api.deepseek.com/v1"}, "sk-ds", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installMockHandler(ds.baseHTTPClient, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&thirdPartyBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	})
+	if _, _, err := ds.Stream(context.Background(), StreamRequest{
+		Model: "deepseek-chat", SessionAffinity: "sess-1", Messages: []Message{{Role: RoleUser, Parts: []ContentPart{{Type: "text", Text: "hi"}}}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if thirdPartyBody["prompt_cache_key"] != nil {
+		t.Fatalf("unexpected prompt_cache_key for third-party openai-chat endpoint: %v", thirdPartyBody["prompt_cache_key"])
+	}
+}
+
+func TestFetchModelsAllProvidersAndOverrides(t *testing.T) {
+	// 1. OpenAI-compatible with /chat/completions suffix + context_length metadata + utility filtering.
+	oaBase, err := newBaseHTTPClient("openrouter", config.LLMProviderConfig{
+		Kind:    "openai-chat",
+		BaseURL: "https://openrouter.ai/api/v1/chat/completions",
+	}, "sk-or-secret", "", defaultOpenAIBaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oaPath, oaAuth string
+	installMockHandler(oaBase, func(w http.ResponseWriter, r *http.Request) {
+		oaPath = r.URL.Path
+		oaAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"data":[
+			{"id":"text-embedding-3-small"},
+			{"id":"anthropic/claude-sonnet-4-6","name":"Claude Sonnet 4.6","context_length":200000,"top_provider":{"max_completion_tokens":16384}},
+			{"id":"openai/gpt-5.2","context_length":400000}
+		]}`)
+	})
+	oaModels, err := oaBase.fetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("openai fetchModels: %v", err)
+	}
+	if oaPath != "/api/v1/models" || oaAuth != "Bearer sk-or-secret" {
+		t.Fatalf("unexpected openai models request: path=%q auth=%q", oaPath, oaAuth)
+	}
+	if len(oaModels) != 2 || oaModels[0].ID != "anthropic/claude-sonnet-4-6" || oaModels[0].ContextWindow != 200000 || oaModels[0].MaxOutputTokens != 16384 {
+		t.Fatalf("unexpected openai models: %+v", oaModels)
+	}
+
+	// 2. Anthropic /v1/models.
+	antBase, err := newBaseHTTPClient("anthropic", config.LLMProviderConfig{Kind: "anthropic", BaseURL: "https://api.anthropic.com"}, "sk-ant", "", defaultAnthropicBaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installMockHandler(antBase, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "sk-ant" || !strings.HasPrefix(r.URL.Path, "/v1/models") {
+			t.Errorf("bad anthropic models req: %s %v", r.URL.Path, r.Header)
+		}
+		fmt.Fprint(w, `{"data":[{"id":"claude-opus-4-6","display_name":"Claude Opus 4.6"},{"id":"claude-sonnet-4-6","display_name":"Claude Sonnet 4.6"}]}`)
+	})
+	antModels, err := antBase.fetchModels(context.Background())
+	if err != nil || len(antModels) != 2 || antModels[0].ID != "claude-opus-4-6" {
+		t.Fatalf("anthropic fetchModels = (%+v, %v)", antModels, err)
+	}
+
+	// 3. Gemini /models with generateContent filtering and token limits.
+	gemBase, err := newBaseHTTPClient("gemini", config.LLMProviderConfig{Kind: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta"}, "AIza-test", "", defaultGeminiBaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installMockHandler(gemBase, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "AIza-test" {
+			t.Errorf("missing x-goog-api-key")
+		}
+		fmt.Fprint(w, `{"models":[
+			{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
+			{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}
+		]}`)
+	})
+	gemModels, err := gemBase.fetchModels(context.Background())
+	if err != nil || len(gemModels) != 1 || gemModels[0].ID != "gemini-2.5-pro" || gemModels[0].ContextWindow != 1048576 || gemModels[0].MaxOutputTokens != 65536 {
+		t.Fatalf("gemini fetchModels = (%+v, %v)", gemModels, err)
+	}
+
+	// 4. Context window override precedence & CJK-aware token estimation.
+	provCfg := config.LLMProviderConfig{
+		ContextWindow:   300000,
+		MaxOutputTokens: 24000,
+		Models:          []config.ModelConfig{{ID: "custom-a", ContextWindow: 500000}},
+	}
+	mA := ResolveModelInfoWithOverrides("custom-a", provCfg, 250000, 12000)
+	if mA.ContextWindow != 500000 || mA.MaxOutputTokens != 24000 {
+		t.Fatalf("expected per-model > provider override, got %+v", mA)
+	}
+	mB := ResolveModelInfoWithOverrides("custom-b", config.LLMProviderConfig{}, 400000, 32000)
+	if mB.ContextWindow != 400000 || mB.MaxOutputTokens != 32000 {
+		t.Fatalf("expected global override, got %+v", mB)
+	}
+	cjk := "优化缓存命中率与上下文窗口配置以及自动压缩模式"
+	if got := EstimateTokens(cjk); got < len([]rune(cjk)) {
+		t.Fatalf("expected CJK token estimate >= rune count (%d), got %d", len([]rune(cjk)), got)
 	}
 }

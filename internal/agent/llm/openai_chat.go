@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -33,8 +34,17 @@ func (p *OpenAIChatProvider) Capabilities() ProviderCapabilities {
 		SupportsPromptCache: true,
 		SupportsThinking:    true,
 		SupportsTools:       true,
-		SupportsAffinity:    false,
+		SupportsAffinity:    isOfficialOpenAIEndpoint(p.baseURL),
 	}
+}
+
+func isOfficialOpenAIEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "api.openai.com" || strings.HasSuffix(host, ".openai.com")
 }
 
 func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEvent func(StreamEvent)) (Usage, string, error) {
@@ -67,6 +77,9 @@ func (p *OpenAIChatProvider) Stream(ctx context.Context, req StreamRequest, onEv
 	}
 	if len(req.Tools) > 0 {
 		payload["tools"] = encodeOpenAIChatTools(req.Tools)
+	}
+	if req.SessionAffinity != "" && isOfficialOpenAIEndpoint(p.baseURL) {
+		payload["prompt_cache_key"] = req.SessionAffinity
 	}
 	if req.ReasoningEffort != "" && modelInfo.SupportsThinking {
 		effort := strings.ToLower(req.ReasoningEffort)

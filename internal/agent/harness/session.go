@@ -32,18 +32,19 @@ const (
 // SessionNode is one immutable record in the workspace session tree (inspired by Pi).
 // Branching is represented via ParentID so /fork and /rewind never destroy prior work.
 type SessionNode struct {
-	ID           string          `json:"id"`
-	ParentID     string          `json:"parentId,omitempty"`
-	Kind         SessionNodeKind `json:"kind"`
-	Timestamp    time.Time       `json:"timestamp"`
-	Mode         string          `json:"mode,omitempty"`
-	Provider     string          `json:"provider,omitempty"`
-	Model        string          `json:"model,omitempty"`
-	Message      *llm.Message    `json:"message,omitempty"`
-	Summary      string          `json:"summary,omitempty"`
-	CheckpointID string          `json:"checkpointId,omitempty"`
-	Label        string          `json:"label,omitempty"`
-	Usage        *llm.Usage      `json:"usage,omitempty"`
+	ID            string          `json:"id"`
+	ParentID      string          `json:"parentId,omitempty"`
+	Kind          SessionNodeKind `json:"kind"`
+	Timestamp     time.Time       `json:"timestamp"`
+	Mode          string          `json:"mode,omitempty"`
+	Provider      string          `json:"provider,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Message       *llm.Message    `json:"message,omitempty"`
+	Summary       string          `json:"summary,omitempty"`
+	PreservedTail []llm.Message   `json:"preservedTail,omitempty"`
+	CheckpointID  string          `json:"checkpointId,omitempty"`
+	Label         string          `json:"label,omitempty"`
+	Usage         *llm.Usage      `json:"usage,omitempty"`
 }
 
 // SessionSummary summarizes a saved session on disk for History browsing.
@@ -253,6 +254,13 @@ func (s *SessionStore) ActiveLineageNodes() []SessionNode {
 			cloned := cloneMessage(*n.Message)
 			n.Message = &cloned
 		}
+		if len(n.PreservedTail) > 0 {
+			clonedTail := make([]llm.Message, len(n.PreservedTail))
+			for i, tm := range n.PreservedTail {
+				clonedTail[i] = cloneMessage(tm)
+			}
+			n.PreservedTail = clonedTail
+		}
 		if n.Usage != nil {
 			uCopy := *n.Usage
 			n.Usage = &uCopy
@@ -288,6 +296,9 @@ func (s *SessionStore) ActiveMessages() []llm.Message {
 						Text: "[Compacted Session Context Handoff]\n" + n.Summary,
 					}},
 				})
+			}
+			for _, tm := range n.PreservedTail {
+				out = append(out, cloneMessage(tm))
 			}
 		case NodeMessage:
 			if n.Message != nil {

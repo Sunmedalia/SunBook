@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,10 +150,13 @@ type Session struct {
 	skillsCatalog       *skills.Catalog
 	onEvent             func(Event)
 
-	projectMem       ProjectMemory
-	projectMemLoaded bool
-	repoMapCache     string
-	repoMapAt        time.Time
+	projectMem            ProjectMemory
+	projectMemLoaded      bool
+	repoMapCache          string
+	repoMapAt             time.Time
+	microCompactCutoff    int
+	lastPromptMsgCount    int
+	lastCompactedMsgCount int
 
 	totalUsage       llm.Usage
 	lastPromptTokens int
@@ -192,8 +196,8 @@ func NewSession(opts Options) (*Session, error) {
 		reg = tools.DefaultRegistry()
 	}
 	mode := opts.Config.EffectiveMode()
-	if opts.Host.ReadOnly() && mode == "code" {
-		mode = "ask"
+	if opts.Host.ReadOnly() && config.IsWritableMode(mode) {
+		mode = "plan"
 	}
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s := &Session{
@@ -214,7 +218,7 @@ func NewSession(opts Options) (*Session, error) {
 		providerCfg:         opts.ProviderCfg,
 		provider:            opts.Provider,
 		model:               opts.Model,
-		modelInfo:           llm.ResolveModelInfo(opts.Model, opts.ProviderCfg),
+		modelInfo:           llm.ResolveModelInfoWithOverrides(opts.Model, opts.ProviderCfg, opts.Config.ContextWindow, opts.Config.MaxOutputTokens),
 		subagentProvider:    opts.SubagentProvider,
 		subagentModel:       opts.SubagentModel,
 		mode:                mode,
@@ -493,7 +497,7 @@ func (s *Session) ensureSkillsCatalog(ctx context.Context) *skills.Catalog {
 		s.mu.Unlock()
 		return cat
 	}
-	cfg := s.cfg.Skills
+	cfg := config.CloneNativeAgentConfig(s.cfg).Skills
 	cfgDir := s.configDir
 	homeDir := s.homeDir
 	s.mu.Unlock()
@@ -574,14 +578,12 @@ func (s *Session) ProviderID() string {
 }
 
 func (s *Session) SetMode(mode string) error {
-	m := strings.ToLower(strings.TrimSpace(mode))
-	switch m {
-	case "code", "plan", "ask", "review":
-	default:
-		return fmt.Errorf("unknown mode %q (expected code, plan, ask, or review)", mode)
+	m, ok := config.NormalizeAgentMode(mode)
+	if !ok || m == "" {
+		return fmt.Errorf("unknown mode %q (expected auto, plan, bypass, ask, or review)", mode)
 	}
-	if s.host.ReadOnly() && m == "code" {
-		return errors.New("cannot enter code mode in a read-only workspace")
+	if s.host.ReadOnly() && config.IsWritableMode(m) {
+		return fmt.Errorf("cannot enter %s mode in a read-only workspace", m)
 	}
 	s.mu.Lock()
 	s.mode = m
@@ -596,8 +598,82 @@ func (s *Session) SetProviderModel(providerID string, cfg config.LLMProviderConf
 	s.providerCfg = cfg
 	s.provider = provider
 	s.model = model
-	s.modelInfo = llm.ResolveModelInfo(model, cfg)
+	s.modelInfo = llm.ResolveModelInfoWithOverrides(model, cfg, s.cfg.ContextWindow, s.cfg.MaxOutputTokens)
+	win := s.modelInfo.ContextWindow
+	tot := s.totalUsage
+	lastP := s.lastPromptTokens
 	s.mu.Unlock()
+	tCopy := tot
+	s.emit(Event{
+		Kind:             EventUsageUpdate,
+		TotalUsage:       &tCopy,
+		LastPromptTokens: lastP,
+		ContextWindow:    win,
+	})
+}
+
+// runtimeConfigSnapshot returns a deep-cloned, immutable snapshot of s.cfg under s.mu.
+func (s *Session) runtimeConfigSnapshot() config.NativeAgentConfig {
+	s.mu.Lock()
+	snap := config.CloneNativeAgentConfig(s.cfg)
+	s.mu.Unlock()
+	return snap
+}
+
+// UpdateRuntimeConfig hot-applies context window, max output, and AutoCompact
+// settings to a live session without restarting or losing prompt cache state.
+func (s *Session) UpdateRuntimeConfig(naCfg config.NativeAgentConfig, provCfg config.LLMProviderConfig) {
+	cloned := config.CloneNativeAgentConfig(naCfg)
+	s.mu.Lock()
+	s.cfg.ContextWindow = cloned.ContextWindow
+	s.cfg.MaxOutputTokens = cloned.MaxOutputTokens
+	s.cfg.AutoCompact = cloned.AutoCompact
+	s.cfg.CompactionThreshold = cloned.CompactionThreshold
+	s.cfg.MaxStepsPerTurn = cloned.MaxStepsPerTurn
+	s.cfg.MaxCostUSDPerTurn = cloned.MaxCostUSDPerTurn
+	s.cfg.AutoLSPVerify = cloned.AutoLSPVerify
+	s.cfg.EnableRepoMap = cloned.EnableRepoMap
+	s.cfg.SandboxCommands = cloned.SandboxCommands
+	s.cfg.SensitiveFilePolicy = cloned.SensitiveFilePolicy
+	s.cfg.RequireCommandPermission = cloned.RequireCommandPermission
+	s.providerCfg = provCfg
+	s.modelInfo = llm.ResolveModelInfoWithOverrides(s.model, provCfg, s.cfg.ContextWindow, s.cfg.MaxOutputTokens)
+	win := s.modelInfo.ContextWindow
+	tot := s.totalUsage
+	lastP := s.lastPromptTokens
+	s.mu.Unlock()
+	tCopy := tot
+	s.emit(Event{
+		Kind:             EventUsageUpdate,
+		TotalUsage:       &tCopy,
+		LastPromptTokens: lastP,
+		ContextWindow:    win,
+	})
+}
+
+// SetContextWindow overrides the active session's context window and max output
+// tokens immediately without rebuilding the session.
+func (s *Session) SetContextWindow(contextWindow, maxOutput int) {
+	s.mu.Lock()
+	if contextWindow > 0 {
+		s.cfg.ContextWindow = contextWindow
+		s.modelInfo.ContextWindow = contextWindow
+	}
+	if maxOutput > 0 {
+		s.cfg.MaxOutputTokens = maxOutput
+		s.modelInfo.MaxOutputTokens = maxOutput
+	}
+	win := s.modelInfo.ContextWindow
+	tot := s.totalUsage
+	lastP := s.lastPromptTokens
+	s.mu.Unlock()
+	tCopy := tot
+	s.emit(Event{
+		Kind:             EventUsageUpdate,
+		TotalUsage:       &tCopy,
+		LastPromptTokens: lastP,
+		ContextWindow:    win,
+	})
 }
 
 func (s *Session) SetReasoningEffort(effort string) {
@@ -638,15 +714,18 @@ func (s *Session) Cancel() {
 	}
 }
 
-// AvailableModes returns the ACP-compatible mode list for UI mode switchers.
+// AvailableModes returns the ACP-compatible primary mode list for UI mode switchers.
 func AvailableModes(current string) *acp.SessionModeState {
+	if norm, ok := config.NormalizeAgentMode(current); ok && norm != "" {
+		current = norm
+	}
 	return &acp.SessionModeState{
 		CurrentModeID: current,
 		AvailableModes: []acp.SessionMode{
-			{ID: "code", Name: "Code", Description: "Full read, edit, and approved verification commands"},
+			{ID: "auto", Name: "Auto", Description: "Read, edit files, and run approved commands"},
 			{ID: "plan", Name: "Plan", Description: "Read-only research & structured implementation plan"},
-			{ID: "ask", Name: "Ask", Description: "Read-only Q&A grounded in workspace code"},
-			{ID: "review", Name: "Review", Description: "Read-only diff & architecture audit"},
+			{ID: "ask", Name: "Ask", Description: "Strictly read-only Q&A using path-guarded read, search, Git & LSP tools"},
+			{ID: "bypass", Name: "Bypass", Description: "Auto-approve all workspace commands & edits (skips prompts)"},
 		},
 	}
 }
@@ -654,11 +733,13 @@ func AvailableModes(current string) *acp.SessionModeState {
 // AvailableCommands advertises built-in harness slash commands for the composer picker.
 func AvailableCommands() []acp.AvailableCommand {
 	return []acp.AvailableCommand{
+		{Name: "auto", Description: "Switch to Auto editing mode"},
 		{Name: "plan", Description: "Switch to read-only Plan mode"},
-		{Name: "code", Description: "Switch to full Code editing mode"},
+		{Name: "bypass", Description: "Switch to Bypass mode (skip confirmation prompts in workspace)"},
 		{Name: "ask", Description: "Switch to read-only Ask mode"},
 		{Name: "review", Description: "Switch to read-only Review mode"},
-		{Name: "compact", Description: "Compact conversation context into a structured handoff"},
+		{Name: "compact", Description: "Compact conversation context: /compact [focus]"},
+		{Name: "context", Description: "Show or set context window size: /context [e.g. 200k, 1m]"},
 		{Name: "checkpoint", Description: "List workspace checkpoints captured this session"},
 		{Name: "rewind", Description: "Rewind files & conversation to the latest (or specified) checkpoint"},
 		{Name: "fork", Description: "Fork conversation into a new session branch from current state"},
@@ -751,14 +832,18 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		return failTurn(fmt.Errorf("persist user message: %w", err))
 	}
 
-	// Lazily load project memory and cached Tree-sitter Repo Map.
+	// Lazily load project memory and session-pinned Tree-sitter Repo Map.
+	// Deliberately ignore ephemeral active-tab focusPaths so the static system
+	// prefix stays byte-identical across turns and preserves provider KV caches.
+	_ = focusPaths
 	pm := s.ensureProjectMemory(ctx)
+	cfgSnap := s.runtimeConfigSnapshot()
 	repoMap := ""
-	if s.cfg.EffectiveEnableRepoMap() {
-		repoMap = s.ensureRepoMap(ctx, focusPaths)
+	if cfgSnap.EffectiveEnableRepoMap() {
+		repoMap = s.ensureRepoMap(ctx)
 	}
 
-	maxSteps := s.cfg.EffectiveMaxSteps()
+	maxSteps := cfgSnap.EffectiveMaxSteps()
 	doom := &DoomLoopDetector{}
 	var (
 		editedAnyFile   bool
@@ -779,30 +864,96 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		s.mu.Lock()
 		mode = s.mode
 		effort = s.reasoningEffort
+		modelInfo = s.modelInfo
+		cfgSnap = config.CloneNativeAgentConfig(s.cfg)
+		pinnedCutoff := s.microCompactCutoff
+		lastPromptTok := s.lastPromptTokens
+		lastPromptMsgs := s.lastPromptMsgCount
+		lastCompactedMsgs := s.lastCompactedMsgCount
 		s.mu.Unlock()
+
+		autoCompactOn := cfgSnap.EffectiveAutoCompact()
+		compactRatio := cfgSnap.EffectiveCompactionThreshold()
+
+		if cfgSnap.EffectiveEnableRepoMap() && repoMap == "" {
+			repoMap = s.ensureRepoMap(ctx)
+		}
 
 		sysSections := BuildSystemSections(mode, s.host, pm, repoMap)
 		toolSpecs := s.registry.SpecsForMode(mode, true)
 		history := store.ActiveMessages()
-		compactedHistory, _ := MicroCompact(history)
+		compactedHistory, _ := MicroCompactUpTo(history, pinnedCutoff)
+		effBudget, effMaxOut := effectiveBudgets(modelInfo)
 
 		req := llm.StreamRequest{
 			Model:           model,
 			SystemSections:  sysSections,
 			Messages:        compactedHistory,
 			Tools:           toolSpecs,
-			MaxOutputTokens: modelInfo.MaxOutputTokens,
+			MaxOutputTokens: effMaxOut,
 			ReasoningEffort: effort,
 			SessionAffinity: store.SessionID(),
 		}
 
-		// Tier-3 automatic proactive compaction when approaching context window threshold.
+		// Two-stage proactive AutoCompact calibrated against effective input budget
+		// (reserving the exact output headroom sent in req.MaxOutputTokens) and
+		// actual provider-reported prompt tokens.
 		estTokens := llm.EstimateMessagesTokens(req)
-		threshold := int(float64(modelInfo.ContextWindow) * s.cfg.EffectiveCompactionThreshold())
-		if threshold > 0 && estTokens > threshold && len(history) >= 6 {
-			if _, cerr := s.Compact(ctx); cerr == nil {
-				history = store.ActiveMessages()
-				req.Messages, _ = MicroCompact(history)
+		effectiveTokens := estTokens
+		if lastPromptTok > 0 && len(compactedHistory) >= lastPromptMsgs {
+			delta := 0
+			for i := lastPromptMsgs; i < len(compactedHistory); i++ {
+				delta += estimateSingleMessageTokens(compactedHistory[i])
+			}
+			if calibrated := lastPromptTok + delta; calibrated > effectiveTokens {
+				effectiveTokens = calibrated
+			}
+		}
+		threshold := int(float64(effBudget) * compactRatio)
+		if autoCompactOn && threshold > 0 && effectiveTokens > threshold && len(history) >= 4 {
+			// Stage 1: Zero-cost pinned pruning of older large tool outputs if it buys meaningful headroom.
+			stage1Resolved := false
+			candidateCutoff := len(history) - microCompactKeepTail
+			if candidateCutoff > pinnedCutoff && candidateCutoff > 0 {
+				pruned, prunedCount := MicroCompactUpTo(history, candidateCutoff)
+				if prunedCount > 0 {
+					prunedReq := req
+					prunedReq.Messages = pruned
+					prunedEst := llm.EstimateMessagesTokens(prunedReq)
+					if prunedEst <= int(float64(threshold)*0.85) {
+						s.mu.Lock()
+						s.microCompactCutoff = candidateCutoff
+						s.mu.Unlock()
+						req.Messages = pruned
+						stage1Resolved = true
+						saved := max(0, estTokens-prunedEst)
+						s.emit(Event{
+							Kind:       EventCompacted,
+							TurnID:     turnID,
+							SystemKind: "compaction",
+							Text:       fmt.Sprintf("Pruned %d older tool output(s) to preserve context headroom (~%s tokens saved)", prunedCount, formatTokenCount(saved)),
+						})
+					}
+				}
+			}
+			// Stage 2: Tail-preserving LLM structured handoff (with anti-thrash guard).
+			if !stage1Resolved && len(history) != lastCompactedMsgs {
+				_, cerr := s.compactInternal(ctx, "", true, false)
+				if errors.Is(cerr, context.Canceled) || ctx.Err() != nil {
+					stopReason = acp.StopReasonCancelled
+					break
+				}
+				if cerr == nil {
+					if cfgSnap.EffectiveEnableRepoMap() {
+						repoMap = s.ensureRepoMap(ctx)
+						req.SystemSections = BuildSystemSections(mode, s.host, pm, repoMap)
+					}
+					history = store.ActiveMessages()
+					req.Messages = history
+					s.mu.Lock()
+					s.lastCompactedMsgCount = len(history)
+					s.mu.Unlock()
+				}
 			}
 		}
 
@@ -872,8 +1023,9 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		if err != nil {
 			if errors.Is(err, llm.ErrContextOverflow) && !overflowRetried {
 				overflowRetried = true
-				s.emit(Event{Kind: EventSystemNotice, Text: "Context window exceeded; running automatic structured compaction and retrying…"})
-				if _, cerr := s.Compact(ctx); cerr == nil {
+				s.emit(Event{Kind: EventSystemNotice, SystemKind: "compaction", Text: "Context window exceeded; running emergency structured compaction and retrying…"})
+				if _, cerr := s.compactInternal(ctx, "", true, false); cerr == nil {
+					repoMap = ""
 					step--
 					continue
 				}
@@ -899,7 +1051,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 
 		turnCostNano += usage.EstimatedCostNano
-		s.recordUsage(usage, usage.TotalPromptTokens())
+		s.recordUsageWithCount(usage, usage.TotalPromptTokens(), len(req.Messages))
 
 		// Persist assistant message node.
 		aParts := append([]llm.ContentPart(nil), thinkingParts...)
@@ -925,7 +1077,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// If model finished without calling tools, run verification nudge check before completing.
 		if len(pendingCalls) == 0 {
-			if mode == "code" && editedAnyFile && !ranVerification && !verifyNudged && s.cfg.EffectiveAutoLSPVerify() {
+			if config.IsWritableMode(mode) && editedAnyFile && !ranVerification && !verifyNudged && cfgSnap.EffectiveAutoLSPVerify() {
 				if errCount := s.countWorkspaceErrors(ctx); errCount > 0 {
 					verifyNudged = true
 					nudgeMsg := llm.Message{
@@ -946,7 +1098,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		}
 
 		// Execute tool calls: parallel for pure read-only batches, strictly serial for mutations.
-		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, pendingCalls, argErrs, doom)
+		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, cfgSnap, pendingCalls, argErrs, doom)
 		if stepEdited {
 			editedAnyFile = true
 		}
@@ -964,8 +1116,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
 		}
-		if s.cfg.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= s.cfg.MaxCostUSDPerTurn {
-			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", s.cfg.MaxCostUSDPerTurn)})
+		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
 		}
@@ -1002,18 +1154,15 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	return stopReason, nil
 }
 
-func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
-	allReadOnly := len(calls) > 1
-	for _, c := range calls {
-		t, ok := s.registry.Get(c.ToolName)
-		if !ok || !t.ReadOnly() {
-			allReadOnly = false
-			break
-		}
-	}
-
+func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfgSnap config.NativeAgentConfig, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
 	outputs := make([]tools.ToolOutput, len(calls))
 	durations := make([]time.Duration, len(calls))
+	isReadOnlyCall := func(call llm.ContentPart) bool {
+		t, ok := s.registry.Get(call.ToolName)
+		return ok && t.ReadOnly()
+	}
+	bypass := strings.EqualFold(strings.TrimSpace(mode), "bypass")
+
 	runOne := func(i int, call llm.ContentPart) {
 		started := time.Now()
 		defer func() {
@@ -1036,7 +1185,7 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			outputs[i] = tools.ToolOutput{
 				IsError: true,
 				Title:   call.ToolName,
-				Text:    fmt.Sprintf("tool %q is disabled in %s mode (read-only). Switch to code mode via /code to modify files.", call.ToolName, mode),
+				Text:    fmt.Sprintf("tool %q is disabled in %s mode (read-only). Switch to auto mode via /auto (or Shift+Tab) to modify files.", call.ToolName, mode),
 			}
 			return
 		}
@@ -1046,15 +1195,23 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 			mcpSrv = ma.Desc.ServerID
 		}
 
+		sensPolicy := cfgSnap.EffectiveSensitiveFilePolicy()
+		reqPerm := cfgSnap.EffectiveRequireCommandPermission()
+		if bypass {
+			sensPolicy = "allow"
+			reqPerm = false
+		}
+
 		ec := &tools.ExecContext{
 			Host:                     s.host,
 			Mode:                     mode,
 			AgentName:                s.agentName,
 			ScratchDir:               s.scratchDir,
-			SensitiveFilePolicy:      s.cfg.EffectiveSensitiveFilePolicy(),
-			RequireCommandPermission: s.cfg.EffectiveRequireCommandPermission(),
-			SandboxCommands:          s.cfg.SandboxCommands,
-			AutoLSPVerify:            s.cfg.EffectiveAutoLSPVerify(),
+			SensitiveFilePolicy:      sensPolicy,
+			RequireCommandPermission: reqPerm,
+			BypassPermissions:        bypass,
+			SandboxCommands:          cfgSnap.SandboxCommands,
+			AutoLSPVerify:            cfgSnap.EffectiveAutoLSPVerify(),
 			AllowSubagent:            true,
 			OnStreamTail: func(tail string) {
 				s.emit(Event{
@@ -1077,7 +1234,7 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 				return BuildRepoMap(c, s.host, focus, maxTok)
 			},
 			SpawnSubagent: func(c context.Context, req tools.SubagentRequest) (string, error) {
-				return s.runSubagent(c, mode, req)
+				return s.runSubagentWithConfig(c, mode, cfgSnap, req)
 			},
 			LoadSkill: func(c context.Context, name string) (string, error) {
 				loaded, err := s.LoadSkillBodyForModel(c, name)
@@ -1106,27 +1263,40 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cal
 		})
 	}
 
-	if allReadOnly {
-		sem := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-		for i, call := range calls {
-			wg.Add(1)
-			go func(idx int, c llm.ContentPart) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				runOne(idx, c)
-			}(i, call)
+	// Execute contiguous read-only tool runs concurrently (up to 8 goroutines) while
+	// keeping mutating tool calls strictly serial for deterministic checkpoints & diffs.
+	for i := 0; i < len(calls); {
+		if ctx.Err() != nil {
+			outputs[i] = tools.ToolOutput{IsError: true, Text: "cancelled"}
+			i++
+			continue
 		}
-		wg.Wait()
-	} else {
-		for i, call := range calls {
-			if ctx.Err() != nil {
-				outputs[i] = tools.ToolOutput{IsError: true, Text: "cancelled"}
-				continue
+		if !isReadOnlyCall(calls[i]) {
+			runOne(i, calls[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(calls) && isReadOnlyCall(calls[j]) {
+			j++
+		}
+		if j-i == 1 {
+			runOne(i, calls[i])
+		} else {
+			sem := make(chan struct{}, 8)
+			var wg sync.WaitGroup
+			for k := i; k < j; k++ {
+				wg.Add(1)
+				go func(idx int, c llm.ContentPart) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					runOne(idx, c)
+				}(k, calls[k])
 			}
-			runOne(i, call)
+			wg.Wait()
 		}
+		i = j
 	}
 
 	parts = make([]llm.ContentPart, 0, len(calls))
@@ -1295,7 +1465,7 @@ func (s *Session) runToolGated(ctx context.Context, t tools.Tool, call llm.Conte
 	switch dec.Decision {
 	case "allow":
 	case "ask":
-		if !s.confirmHookAsk(ctx, t, call, dec) {
+		if !ec.BypassPermissions && !s.confirmHookAsk(ctx, t, call, dec) {
 			reason := dec.Reason
 			if reason == "" {
 				reason = "approval requested by hook was not granted"
@@ -1366,12 +1536,64 @@ func nonEmptyJSON(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// Compact executes Tier-3 structured context compaction via LLM and appends a
-// NodeCompaction record to the session tree (original history stays intact on disk).
+// Compact executes tail-preserving structured context compaction via LLM and
+// appends a NodeCompaction record to the session tree (original history stays intact).
 func (s *Session) Compact(ctx context.Context) (string, error) {
+	return s.compactInternal(ctx, "", false, false)
+}
+
+// CompactWithFocus compacts conversation context with optional focus instructions.
+func (s *Session) CompactWithFocus(ctx context.Context, focus string) (string, error) {
+	return s.compactInternal(ctx, focus, false, false)
+}
+
+// effectiveBudgets derives the effective usable input budget and the matching
+// per-request MaxOutputTokens from the same clamped output cap so AutoCompact
+// headroom and actual provider requests never diverge (even when MaxOutputTokens
+// exceeds a quarter of the context window).
+func effectiveBudgets(mi llm.ModelInfo) (inputBudget int, maxOutput int) {
+	win := mi.ContextWindow
+	if win <= 0 {
+		win = 200000
+	}
+	if mi.MaxOutputTokens > 0 {
+		maxOutput = mi.MaxOutputTokens
+		if capOut := max(256, win/2); maxOutput > capOut {
+			maxOutput = capOut
+		}
+	} else {
+		maxOutput = 16384
+		if capOut := max(256, win/4); maxOutput > capOut {
+			maxOutput = capOut
+		}
+	}
+	if maxOutput >= win {
+		maxOutput = max(1, win/2)
+	}
+	inputBudget = max(1, win-maxOutput)
+	return inputBudget, maxOutput
+}
+
+func effectiveInputBudget(mi llm.ModelInfo) int {
+	inBudget, _ := effectiveBudgets(mi)
+	return inBudget
+}
+
+func formatTokenCount(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	}
+	return strconv.Itoa(n)
+}
+
+func (s *Session) compactInternal(ctx context.Context, focus string, allowFallback bool, forceFull bool) (string, error) {
 	s.mu.Lock()
 	provider := s.provider
 	model := s.model
+	modelInfo := s.modelInfo
 	s.mu.Unlock()
 	if provider == nil || model == "" {
 		return "", errors.New("cannot compact without a configured LLM provider")
@@ -1382,60 +1604,113 @@ func (s *Session) Compact(ctx context.Context) (string, error) {
 		return "Conversation is already concise; nothing to compact.", nil
 	}
 
-	var transcript strings.Builder
+	beforeEst := 0
 	for _, m := range msgs {
-		fmt.Fprintf(&transcript, "[%s]\n", strings.ToUpper(string(m.Role)))
-		for _, p := range m.Parts {
-			switch p.Type {
-			case "text":
-				transcript.WriteString(p.Text)
-				transcript.WriteByte('\n')
-			case "tool_use":
-				fmt.Fprintf(&transcript, "-> call %s(%s)\n", p.ToolName, string(p.Input))
-			case "tool_result":
-				txt := p.Text
-				if len(txt) > 800 {
-					txt = txt[:800] + "…"
-				}
-				fmt.Fprintf(&transcript, "<- result %s: %s\n", p.ToolName, txt)
-			}
-		}
-		transcript.WriteByte('\n')
+		beforeEst += estimateSingleMessageTokens(m)
 	}
-	rawTranscript := transcript.String()
-	if len(rawTranscript) > 64*1024 {
-		rawTranscript = rawTranscript[len(rawTranscript)-64*1024:]
+
+	effBudget, effMaxOut := effectiveBudgets(modelInfo)
+	tailBudget := min(effBudget/5, 24000)
+	if forceFull {
+		tailBudget = 0
+	}
+	splitIdx := SelectCompactionSplit(msgs, tailBudget)
+	prefix := msgs[:splitIdx]
+	tail := msgs[splitIdx:]
+
+	rawTranscript := BuildCompactionTranscript(prefix, 64*1024)
+	sysPrompt := compactionSystemPrompt
+	if focus = strings.TrimSpace(focus); focus != "" {
+		sysPrompt += "\n\nAdditional user focus to preserve carefully:\n" + focus
 	}
 
 	var summary strings.Builder
 	u, _, err := provider.Stream(ctx, llm.StreamRequest{
 		Model:           model,
-		SystemSections:  []llm.SystemSection{{Text: compactionSystemPrompt}},
+		SystemSections:  []llm.SystemSection{{Text: sysPrompt}},
 		Messages:        []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: rawTranscript}}}},
-		MaxOutputTokens: 2048,
+		MaxOutputTokens: min(4096, effMaxOut),
 	}, func(ev llm.StreamEvent) {
 		if ev.Kind == llm.EventTextDelta {
 			summary.WriteString(ev.Text)
 		}
 	})
 	s.recordUsage(u, 0)
-	if err != nil {
+
+	// Never fall back extractively or mutate the session tree if the turn/context was cancelled.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "", err
 	}
+
 	sumText := strings.TrimSpace(summary.String())
-	if sumText == "" {
-		return "", errors.New("compaction returned empty summary")
+	usedFallback := false
+	if err != nil || sumText == "" {
+		if !allowFallback {
+			if err != nil {
+				return "", err
+			}
+			return "", errors.New("compaction returned empty summary")
+		}
+		sumText = BuildExtractiveFallbackSummary(prefix, focus)
+		usedFallback = true
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+
+	clonedTail := make([]llm.Message, len(tail))
+	for i, tm := range tail {
+		clonedTail[i] = cloneMessage(tm)
 	}
 	if _, err := store.Append(SessionNode{
-		Kind:    NodeCompaction,
-		Summary: sumText,
-		Model:   model,
+		Kind:          NodeCompaction,
+		Summary:       sumText,
+		PreservedTail: clonedTail,
+		Model:         model,
 	}); err != nil {
 		return "", err
 	}
+
+	afterMsgs := store.ActiveMessages()
+	afterEst := 0
+	for _, m := range afterMsgs {
+		afterEst += estimateSingleMessageTokens(m)
+	}
+	// Reset micro-compaction cutoff & cached repo map (prefix is freshly anchored at compaction).
+	s.mu.Lock()
+	s.microCompactCutoff = 0
+	s.repoMapCache = ""
+	s.lastPromptTokens = afterEst
+	s.lastPromptMsgCount = len(afterMsgs)
+	tot := s.totalUsage
+	win := s.modelInfo.ContextWindow
+	s.mu.Unlock()
+
+	tCopy := tot
 	s.emit(Event{
-		Kind: EventCompacted,
-		Text: fmt.Sprintf("Context compacted (%d messages -> %d-char structured handoff)", len(msgs), len(sumText)),
+		Kind:             EventUsageUpdate,
+		TotalUsage:       &tCopy,
+		LastPromptTokens: afterEst,
+		ContextWindow:    win,
+	})
+
+	modeTag := ""
+	if usedFallback {
+		modeTag = " · extractive fallback"
+	}
+	tailNote := ""
+	if len(clonedTail) > 0 {
+		tailNote = fmt.Sprintf(", kept %d recent msg(s)", len(clonedTail))
+	}
+	s.emit(Event{
+		Kind:       EventCompacted,
+		SystemKind: "compaction",
+		Text: fmt.Sprintf("Context compacted (%s → %s tokens%s%s)",
+			formatTokenCount(beforeEst), formatTokenCount(afterEst), tailNote, modeTag),
 	})
 	return sumText, nil
 }
@@ -1467,25 +1742,62 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (handled b
 	arg := strings.TrimSpace(strings.TrimPrefix(raw, rawCmd))
 
 	switch cmd {
-	case "/plan", "/code", "/ask", "/review":
+	case "/auto", "/code", "/plan", "/bypass", "/ask", "/review":
 		mode := strings.TrimPrefix(cmd, "/")
 		if err := s.SetMode(mode); err != nil {
 			s.emit(Event{Kind: EventSystemNotice, Text: err.Error(), IsError: true})
 			return true, "", acp.StopReasonEndTurn, nil
 		}
-		s.emit(Event{Kind: EventSystemNotice, Text: "Switched Native Agent mode to " + mode})
+		norm := s.Mode()
+		s.emit(Event{Kind: EventSystemNotice, Text: "Switched Native Agent mode to " + norm})
 		if arg != "" {
 			return false, arg, "", nil
 		}
 		return true, "", acp.StopReasonEndTurn, nil
 
 	case "/compact":
-		sum, err := s.Compact(ctx)
+		sum, err := s.CompactWithFocus(ctx, arg)
 		if err != nil {
 			s.emit(Event{Kind: EventSystemNotice, Text: "Compact failed: " + err.Error(), IsError: true})
 			return true, "", "error", err
 		}
 		s.emit(Event{Kind: EventTextDelta, Text: "### Compacted Context Summary\n\n" + sum})
+		return true, "", acp.StopReasonEndTurn, nil
+
+	case "/context":
+		if arg != "" {
+			parsed, perr := parseContextTokenArg(arg)
+			if perr != nil {
+				s.emit(Event{Kind: EventSystemNotice, Text: perr.Error(), IsError: true})
+				return true, "", acp.StopReasonEndTurn, nil
+			}
+			s.SetContextWindow(parsed, 0)
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Session context window set to %s tokens", formatTokenCount(parsed))})
+			return true, "", acp.StopReasonEndTurn, nil
+		}
+		s.mu.Lock()
+		mi := s.modelInfo
+		autoOn := s.cfg.EffectiveAutoCompact()
+		thr := s.cfg.EffectiveCompactionThreshold()
+		lastP := s.lastPromptTokens
+		tot := s.totalUsage
+		s.mu.Unlock()
+		effBudget, effMaxOut := effectiveBudgets(mi)
+		pct := 0
+		if mi.ContextWindow > 0 {
+			pct = min(100, lastP*100/mi.ContextWindow)
+		}
+		autoLbl := "ON"
+		if !autoOn {
+			autoLbl = "OFF"
+		}
+		msg := fmt.Sprintf("Model: %s (%s)\nContext window: %s tokens (usable input budget: %s, max output: %s)\nCurrent prompt: %d%% (%s tokens)\nAuto-Compact: %s (threshold: %.0f%% -> %s tokens)\nKV Cache hit rate: %.0f%%\n\nTip: run `/context 400k` or `/context 1m` to adjust this session's context window.",
+			s.Model(), s.ProviderID(),
+			formatTokenCount(mi.ContextWindow), formatTokenCount(effBudget), formatTokenCount(effMaxOut),
+			pct, formatTokenCount(lastP),
+			autoLbl, thr*100, formatTokenCount(int(float64(effBudget)*thr)),
+			tot.CacheHitRatio()*100)
+		s.emit(Event{Kind: EventTextDelta, Text: msg})
 		return true, "", acp.StopReasonEndTurn, nil
 
 	case "/checkpoint", "/checkpoints":
@@ -1676,21 +1988,47 @@ func (s *Session) ensureProjectMemory(ctx context.Context) ProjectMemory {
 	return pm
 }
 
-func (s *Session) ensureRepoMap(ctx context.Context, focusPaths []string) string {
+func parseContextTokenArg(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	mult := 1
+	switch {
+	case strings.HasSuffix(s, "m"):
+		mult = 1_000_000
+		s = strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "k"):
+		mult = 1_000
+		s = strings.TrimSuffix(s, "k")
+	}
+	val, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || val <= 0 {
+		return 0, fmt.Errorf("invalid context size %q (examples: 128k, 200k, 400k, 1m)", raw)
+	}
+	tokens := int(val * float64(mult))
+	if tokens < 8192 || tokens > 2000000 {
+		return 0, fmt.Errorf("context window %d out of range (must be between 8192 and 2000000)", tokens)
+	}
+	return tokens, nil
+}
+
+func (s *Session) ensureRepoMap(ctx context.Context) string {
 	s.mu.Lock()
-	if s.repoMapCache != "" && time.Since(s.repoMapAt) < 2*time.Minute && len(focusPaths) == 0 {
+	if s.repoMapCache != "" {
 		rm := s.repoMapCache
 		s.mu.Unlock()
 		return rm
 	}
 	s.mu.Unlock()
-	rm, err := BuildRepoMap(ctx, s.host, focusPaths, 2200)
+	rm, err := BuildRepoMap(ctx, s.host, nil, 2200)
 	if err != nil {
 		return ""
 	}
 	s.mu.Lock()
-	s.repoMapCache = rm
-	s.repoMapAt = time.Now()
+	if s.repoMapCache == "" {
+		s.repoMapCache = rm
+		s.repoMapAt = time.Now()
+	} else {
+		rm = s.repoMapCache
+	}
 	s.mu.Unlock()
 	return rm
 }
@@ -1710,10 +2048,17 @@ func (s *Session) countWorkspaceErrors(ctx context.Context) int {
 }
 
 func (s *Session) recordUsage(delta llm.Usage, promptTokens int) {
+	s.recordUsageWithCount(delta, promptTokens, -1)
+}
+
+func (s *Session) recordUsageWithCount(delta llm.Usage, promptTokens int, msgCount int) {
 	s.mu.Lock()
 	s.totalUsage.Add(delta)
 	if promptTokens > 0 {
 		s.lastPromptTokens = promptTokens
+		if msgCount >= 0 {
+			s.lastPromptMsgCount = msgCount
+		}
 	}
 	tot := s.totalUsage
 	lastP := s.lastPromptTokens

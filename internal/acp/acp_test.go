@@ -729,7 +729,60 @@ func TestParseSessionUpdateAllVariantsAndPresets(t *testing.T) {
 		}
 	}
 	if !foundAvail {
-		t.Fatalf("expected ProbeAgents to mark claude available: %+v", probed)
+		t.Fatalf("expected ProbeAgents to mark claude available via legacy binary alias: %+v", probed)
+	}
+
+	// Verify npx fallback + priority sorting (direct binary > npx fallback > unavailable).
+	probedNPX := ProbeAgents(context.Background(), map[string]config.AgentConfig{
+		"claude":   {Name: "Claude Code (ACP)", Command: "claude-code-acp", Args: []string{"--debug"}},
+		"codex":    {Name: "Codex (ACP)", Command: "codex-acp"},
+		"opencode": {Name: "OpenCode (ACP)", Command: "opencode", Args: []string{"acp"}},
+		"goose":    {Name: "Goose (ACP)", Command: "goose", Args: []string{"acp"}},
+	}, func(_ context.Context, bin string) (string, error) {
+		switch bin {
+		case "opencode":
+			return "/opt/homebrew/bin/opencode", nil
+		case "npx":
+			return "/opt/homebrew/bin/npx", nil
+		}
+		return "", errors.New("not found")
+	})
+	if len(probedNPX) != 4 || probedNPX[0].ID != "opencode" || probedNPX[0].Launch.ViaFallback {
+		t.Fatalf("expected direct binary opencode sorted first, got %+v", probedNPX)
+	}
+	var claudeDesc, codexDesc, gooseDesc *AgentDescriptor
+	for i := range probedNPX {
+		switch probedNPX[i].ID {
+		case "claude":
+			claudeDesc = &probedNPX[i]
+		case "codex":
+			codexDesc = &probedNPX[i]
+		case "goose":
+			gooseDesc = &probedNPX[i]
+		}
+	}
+	if claudeDesc == nil || !claudeDesc.Available || !claudeDesc.Launch.ViaFallback ||
+		claudeDesc.Launch.Command != "/opt/homebrew/bin/npx" ||
+		len(claudeDesc.Launch.Args) != 4 || claudeDesc.Launch.Args[2] != "@agentclientprotocol/claude-agent-acp" || claudeDesc.Launch.Args[3] != "--debug" ||
+		claudeDesc.Launch.MinInitTimeout < 60*time.Second {
+		t.Fatalf("unexpected claude npx fallback: %+v", claudeDesc)
+	}
+	if codexDesc == nil || !codexDesc.Available || !codexDesc.Launch.ViaFallback ||
+		len(codexDesc.Launch.Args) < 3 || codexDesc.Launch.Args[2] != "@agentclientprotocol/codex-acp" {
+		t.Fatalf("unexpected codex npx fallback: %+v", codexDesc)
+	}
+	if gooseDesc == nil || gooseDesc.Available || gooseDesc.Launch.InstallHint == "" {
+		t.Fatalf("expected goose unavailable with install hint, got %+v", gooseDesc)
+	}
+	// Custom command on claude must NOT be silently replaced with npx.
+	customLaunch := ResolveAgentLaunch(context.Background(), "claude", config.AgentConfig{Command: "/custom/my-claude-acp"}, func(_ context.Context, bin string) (string, error) {
+		if bin == "npx" {
+			return "/opt/homebrew/bin/npx", nil
+		}
+		return "", errors.New("not found")
+	})
+	if customLaunch.Available {
+		t.Fatalf("expected custom non-preset command not to fall back to npx: %+v", customLaunch)
 	}
 	falseVal := false
 	caps := CapabilitiesFromConfig(config.AgentConfig{EnableFS: &falseVal, EnableTerminal: &falseVal})
@@ -756,5 +809,304 @@ func TestClientWriteTimeoutWatchdog(t *testing.T) {
 	}, &pipeConn{r: rClient, w: wClient}, nil, nil, nil, &recordingHost{})
 	if err == nil {
 		t.Fatal("expected stalled pipe StartStreamWithStderr to fail via write watchdog")
+	}
+}
+
+func TestSessionConfigOptionsUnmarshalAndRPC(t *testing.T) {
+	raw := `[
+		{
+			"id": "model",
+			"name": "Model",
+			"category": "model",
+			"type": "select",
+			"currentValue": "gpt-5.4",
+			"options": [
+				{
+					"group": "gpt5",
+					"name": "GPT-5 Series",
+					"options": [
+						{"value": "gpt-5.4", "name": "GPT-5.4", "description": "Latest flagship"},
+						{"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"}
+					]
+				}
+			]
+		},
+		{
+			"id": "reasoning_effort",
+			"name": "Reasoning Effort",
+			"category": "thought_level",
+			"type": "select",
+			"currentValue": "medium",
+			"options": [
+				{"value": "low", "name": "Low"},
+				{"value": "medium", "name": "Medium"},
+				{"value": "high", "name": "High"}
+			]
+		},
+		{
+			"id": "web_search",
+			"name": "Web Search",
+			"type": "boolean",
+			"currentValue": true
+		}
+	]`
+	var opts []SessionConfigOption
+	if err := json.Unmarshal([]byte(raw), &opts); err != nil {
+		t.Fatalf("Unmarshal configOptions failed: %v", err)
+	}
+	if len(opts) != 3 {
+		t.Fatalf("expected 3 options, got %d", len(opts))
+	}
+	if len(opts[0].Options) != 2 || opts[0].Options[0].Group != "GPT-5 Series" || opts[0].EffectiveValueLabel() != "GPT-5.4" {
+		t.Fatalf("unexpected grouped model option: %+v", opts[0])
+	}
+	if opts[1].Category != "thought_level" || len(opts[1].Options) != 3 || opts[1].EffectiveValueLabel() != "Medium" {
+		t.Fatalf("unexpected reasoning_effort option: %+v", opts[1])
+	}
+	if opts[2].CurrentValue != "true" || len(opts[2].Options) != 2 || opts[2].EffectiveValueLabel() != "On" {
+		t.Fatalf("unexpected boolean option: %+v", opts[2])
+	}
+
+	// Verify Client.SetConfigOption and Client.SetModel round-trip.
+	cConn, sConn := newPipePair()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var gotCfgID, gotCfgVal, gotModelID string
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case MethodInitialize:
+			return InitializeResult{ProtocolVersion: ProtocolVersion}, nil
+		case MethodSessionSetConfigOption:
+			var p SessionSetConfigOptionParams
+			_ = json.Unmarshal(*req.Params, &p)
+			gotCfgID, gotCfgVal = p.ConfigID, p.Value
+			return SessionSetConfigOptionResult{
+				ConfigOptions: []SessionConfigOption{{
+					ID: "reasoning_effort", Name: "Reasoning Effort", Category: "thought_level",
+					CurrentValue: p.Value,
+					Options:      []ConfigOptionValue{{Value: "low", Name: "Low"}, {Value: "high", Name: "High"}},
+				}},
+			}, nil
+		case MethodSessionSetModel:
+			var p SessionSetModelParams
+			_ = json.Unmarshal(*req.Params, &p)
+			gotModelID = p.ModelID
+			return map[string]any{}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := StartStreamWithStderr(ctx, StartOptions{Command: "mock-codex"}, cConn, nil, nil, nil, &recordingHost{})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr failed: %v", err)
+	}
+	defer cl.Close()
+
+	res, err := cl.SetConfigOption(ctx, "sess-1", "reasoning_effort", "high")
+	if err != nil {
+		t.Fatalf("SetConfigOption failed: %v", err)
+	}
+	if gotCfgID != "reasoning_effort" || gotCfgVal != "high" || len(res.ConfigOptions) != 1 || res.ConfigOptions[0].CurrentValue != "high" {
+		t.Fatalf("unexpected SetConfigOption result: id=%q val=%q res=%+v", gotCfgID, gotCfgVal, res)
+	}
+	if err := cl.SetModel(ctx, "sess-1", "gpt-5.4"); err != nil {
+		t.Fatalf("SetModel failed: %v", err)
+	}
+	if gotModelID != "gpt-5.4" {
+		t.Fatalf("SetModel got %q, want gpt-5.4", gotModelID)
+	}
+}
+
+func TestCommandRiskSafeReadOnlyPipelines(t *testing.T) {
+	lowCases := []string{
+		"git status",
+		"git log -n 5 | head -n 10",
+		"grep -rn foo internal/ | wc -l",
+		"ls -la | sort | uniq -c | head -n 20",
+		"go list ./...",
+		"go doc fmt.Println",
+		"git branch -a",
+		"git remote -v",
+		"git config --list",
+		"go version",
+		"diff -u a.go b.go | head -n 40",
+	}
+	for _, cmd := range lowCases {
+		if risk, _ := ClassifyCommandRisk(cmd); risk != RiskLow {
+			t.Fatalf("expected RiskLow for %q, got %v", cmd, risk)
+		}
+	}
+
+	nonLowCases := []string{
+		"git branch -D old-branch",
+		"git branch new-branch",
+		"git tag v1.0.0",
+		"git config user.name attacker",
+		"sort -o out.txt in.txt",
+		"cat a.go | tee b.go",
+		"ls -la > out.txt",
+		"ls && rm -rf /tmp/foo",
+		"ls || echo bad",
+		"git status; whoami",
+		"cat $(echo secret)",
+		"echo `id`",
+		"go env -w GOPROXY=evil",
+	}
+	for _, cmd := range nonLowCases {
+		if risk, _ := ClassifyCommandRisk(cmd); risk == RiskLow {
+			t.Fatalf("expected non-RiskLow for %q, got RiskLow", cmd)
+		}
+	}
+}
+
+func TestACPSessionHistoryStoreAndListRPC(t *testing.T) {
+	baseDir := t.TempDir()
+	wsKey := "/tmp/project-a"
+	now := time.Now().Truncate(time.Second)
+
+	rec1 := SessionRecord{
+		SessionID:    "sess-old",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		CWD:          wsKey,
+		Title:        "Investigate cache hit rate",
+		Model:        "gpt-5.4",
+		TurnCount:    2,
+		CreatedAt:    now.Add(-2 * time.Hour),
+		UpdatedAt:    now.Add(-1 * time.Hour),
+		Messages: []SessionPreviewMessage{
+			{Role: "user", Text: "Check cache hit rate", Timestamp: now.Add(-2 * time.Hour)},
+			{Role: "assistant", Text: "Cache ratio is 91%.", Timestamp: now.Add(-1 * time.Hour)},
+		},
+	}
+	rec2 := SessionRecord{
+		SessionID:    "sess-new",
+		AgentID:      "codex",
+		AgentName:    "Codex (ACP)",
+		WorkspaceKey: wsKey,
+		CWD:          wsKey,
+		Title:        "Refactor auth middleware",
+		TurnCount:    1,
+		CreatedAt:    now.Add(-10 * time.Minute),
+		UpdatedAt:    now,
+	}
+	if err := SaveSessionRecord(baseDir, rec1); err != nil {
+		t.Fatalf("SaveSessionRecord rec1: %v", err)
+	}
+	if err := SaveSessionRecord(baseDir, rec2); err != nil {
+		t.Fatalf("SaveSessionRecord rec2: %v", err)
+	}
+	list, err := ListSessionRecords(baseDir, wsKey, "codex", 10)
+	if err != nil || len(list) != 2 || list[0].SessionID != "sess-new" || list[1].SessionID != "sess-old" {
+		t.Fatalf("unexpected ListSessionRecords: %+v err=%v", list, err)
+	}
+	if err := RenameSessionRecord(baseDir, wsKey, "codex", "sess-old", "Cache audit"); err != nil {
+		t.Fatalf("RenameSessionRecord: %v", err)
+	}
+	loaded, ok := LoadSessionRecord(baseDir, wsKey, "codex", "sess-old")
+	if !ok || loaded.Title != "Cache audit" || len(loaded.Messages) != 2 {
+		t.Fatalf("unexpected loaded renamed record: ok=%v rec=%+v", ok, loaded)
+	}
+
+	merged := MergeRemoteSessions(list, []SessionInfo{
+		{SessionID: "sess-remote-1", Title: "Remote CLI session", UpdatedAt: now.Add(5 * time.Minute).UTC().Format(time.RFC3339)},
+		{SessionID: "sess-old", Title: "Old title from server"},
+	}, "codex", "Codex (ACP)", wsKey, true)
+	if len(merged) != 3 || merged[0].SessionID != "sess-remote-1" || !merged[0].Remote || !merged[0].Loadable {
+		t.Fatalf("unexpected MergeRemoteSessions: %+v", merged)
+	}
+
+	if err := DeleteSessionRecord(baseDir, wsKey, "codex", "sess-new"); err != nil {
+		t.Fatalf("DeleteSessionRecord: %v", err)
+	}
+	if _, ok := LoadSessionRecord(baseDir, wsKey, "codex", "sess-new"); ok {
+		t.Fatal("expected deleted record to be absent")
+	}
+
+	// Verify Client.ListSessions RPC round-trip.
+	cConn, sConn := newPipePair()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	srv := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewBufferedStream(sConn, NDJSONObjectCodec{}), jsonrpc2.HandlerWithError(func(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+		switch req.Method {
+		case MethodInitialize:
+			return InitializeResult{
+				ProtocolVersion: ProtocolVersion,
+				AgentCapabilities: AgentCapabilities{
+					LoadSession:         true,
+					SessionCapabilities: SessionCapabilities{List: &SessionListCapabilities{}},
+				},
+			}, nil
+		case MethodSessionList:
+			return SessionListResult{
+				Sessions: []SessionInfo{{SessionID: "codex-42", Title: "Fix tests", CWD: wsKey}},
+			}, nil
+		}
+		return map[string]any{}, nil
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cl, err := StartStreamWithStderr(ctx, StartOptions{Command: "codex-acp"}, cConn, nil, nil, nil, &recordingHost{})
+	if err != nil {
+		t.Fatalf("StartStreamWithStderr: %v", err)
+	}
+	defer cl.Close()
+	if cl.InitResult().AgentCapabilities.SessionCapabilities.List == nil {
+		t.Fatal("expected SessionCapabilities.List advertised")
+	}
+	res, err := cl.ListSessions(ctx, wsKey, "")
+	if err != nil || len(res.Sessions) != 1 || res.Sessions[0].SessionID != "codex-42" {
+		t.Fatalf("ListSessions got %+v err=%v", res, err)
+	}
+}
+
+func TestACPSessionHistoryHashedIDsNoCollisionAndIdentityCheck(t *testing.T) {
+	baseDir := t.TempDir()
+	wsKey := "/tmp/project-collision"
+	now := time.Now().Truncate(time.Second)
+
+	// Two distinct session IDs whose naive sanitized form would collide ("sess_a_b").
+	id1 := "sess/a:b"
+	id2 := "sess_a_b"
+	if err := SaveSessionRecord(baseDir, SessionRecord{
+		SessionID: id1, AgentID: "codex", WorkspaceKey: wsKey, Title: "First session", UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("save id1: %v", err)
+	}
+	if err := SaveSessionRecord(baseDir, SessionRecord{
+		SessionID: id2, AgentID: "codex", WorkspaceKey: wsKey, Title: "Second session", UpdatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("save id2: %v", err)
+	}
+
+	got1, ok1 := LoadSessionRecord(baseDir, wsKey, "codex", id1)
+	got2, ok2 := LoadSessionRecord(baseDir, wsKey, "codex", id2)
+	if !ok1 || got1.SessionID != id1 || got1.Title != "First session" {
+		t.Fatalf("LoadSessionRecord(%q) corrupted: ok=%v rec=%+v", id1, ok1, got1)
+	}
+	if !ok2 || got2.SessionID != id2 || got2.Title != "Second session" {
+		t.Fatalf("LoadSessionRecord(%q) corrupted: ok=%v rec=%+v", id2, ok2, got2)
+	}
+	all, err := ListSessionRecords(baseDir, wsKey, "codex", 10)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 distinct records, got %+v err=%v", all, err)
+	}
+
+	// Tampering internal sessionId inside the JSON file must fail identity verification on LoadSessionRecord.
+	p1 := sessionRecordPath(baseDir, wsKey, "codex", id1)
+	tampered := `{"sessionId":"different-id","agentId":"codex","title":"Tampered"}`
+	if err := os.WriteFile(p1, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadSessionRecord(baseDir, wsKey, "codex", id1); ok {
+		t.Fatal("LoadSessionRecord must reject mismatched record sessionId")
 	}
 }

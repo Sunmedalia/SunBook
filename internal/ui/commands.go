@@ -318,6 +318,7 @@ func (a *App) registerCommands() {
 		{"acp.newSession", "ACP: New Session", "", a.newACPSession},
 		{"acp.cancel", "ACP: Cancel Current Turn", "", a.cancelACPTurn},
 		{"acp.mode", "ACP: Switch Session Mode…", "", a.chooseACPMode},
+		{"acp.configOption", "ACP: Session Options (Model / Effort / Config)…", "", a.chooseACPConfigOption},
 		{"acp.authenticate", "ACP: Authenticate Agent…", "", a.authenticateACPAgent},
 		{"acp.permission", "ACP: Show Pending Permission Request", "ctrl+k p", a.openACPPermissionOverlay},
 		{"acp.resetApprovals", "ACP: Reset Session Approval Rules", "", a.resetACPApprovals},
@@ -325,6 +326,9 @@ func (a *App) registerCommands() {
 		{"acp.maximize", "ACP: Toggle Maximize Agent Panel", "", a.toggleACPMaximize},
 		{"acp.close", "ACP: Hide Agent Panel", "", a.closeACPPanel},
 		{"agent.configureNative", "Agent: Configure Native Agent (Providers / Harness / Skills / MCP)…", "", a.configureNativeAgent},
+		{"agent.chooseModel", "Agent: Select / Fetch Model…", "", a.chooseActiveNativeAgentModel},
+		{"agent.chooseEffort", "Agent: Select Reasoning Effort…", "", func() { a.chooseNativeAgentEffortModal(false) }},
+		{"agent.contextSettings", "Agent: Context Window & Auto-Compact…", "", a.openNativeAgentContextQuickMenu},
 		{"agent.sessions", "Agent: Session History (Search, Preview, Resume, Fork)…", "", a.chooseNativeAgentSessions},
 		{"agent.skills", "Agent: Manage Skills (Workspace & User)…", "", a.openAgentSkillsManager},
 		{"agent.mcp", "Agent: Manage MCP Servers (Tools / Resources / Prompts)…", "", a.openAgentMCPManager},
@@ -548,6 +552,21 @@ Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
 Status bar >< badge      Open Remote-SSH menu / switch or close host
 Enter / Space (Remote)   Connect to host / expand recent remote folders
 n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
+
+AI AGENT PANEL
+Ctrl+Shift+A             Toggle AI Agent panel (focuses composer)
+Enter / Ctrl+J           Send prompt / insert newline (Shift+Enter also inserts newline)
+Up / Down (Composer)     Navigate wrapped lines or cycle prompt history
+@ / / (Composer)         Attach files, @selection, @diagnostics, @skill:, @mcp: or run /commands
+Shift+Tab (Composer)     Cycle Agent mode (Auto / Plan / Bypass)
+Footer pills (Click)     Switch Mode (dropdown), Model (live API fetch), Effort (dropdown), or Context
+Tab (Composer)           Move focus to transcript cards and scroll view
+i (Transcript)           Return focus to prompt composer
+Tab / Shift+Tab / n / p  Step through thinking, tool cards, or all transcript blocks
+Enter / Space (Card)     Expand/collapse thinking or tool card; jump to file location / Diff Review
+t / o / c / h / d / r    Toggle all thoughts / inspect tool output / copy block / history / review / restart
+Esc                      Cancel active agent turn, or return focus to editor
+Ctrl+K P / Ctrl+K R      Open pending permission prompt / multi-file Agent Diff Review
 
 COMPARISON
 Tab                      Switch comparison pane

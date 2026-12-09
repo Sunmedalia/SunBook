@@ -33,6 +33,7 @@ func newOverlayCompositor() overlayCompositor {
 			pluginPopoverOverlay{},
 			modalOverlay{},
 			acpPermissionOverlay{},
+			acpDropdownOverlay{},
 			terminalMenuOverlay{},
 		},
 	}
@@ -92,6 +93,9 @@ func (c *overlayCompositor) HandleTopMouse(a *App, x, y int, fresh bool, wheel i
 	}
 	if a.terminalMenu != nil {
 		return (terminalMenuOverlay{}).HandleMouse(a, x, y, fresh, wheel)
+	}
+	if (acpDropdownOverlay{}).Active(a) {
+		return (acpDropdownOverlay{}).HandleMouse(a, x, y, fresh, wheel)
 	}
 	if (acpPermissionOverlay{}).Active(a) {
 		return (acpPermissionOverlay{}).HandleMouse(a, x, y, fresh, wheel)

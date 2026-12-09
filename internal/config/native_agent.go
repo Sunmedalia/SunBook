@@ -34,16 +34,18 @@ type ModelConfig struct {
 // API keys are intentionally excluded from config.json; use APIKeyEnv or the
 // owner-only .agent-secrets.json sidecar file.
 type LLMProviderConfig struct {
-	Kind          string            `json:"kind"` // "anthropic" | "openai-chat" | "openai-responses" | "gemini"
-	Name          string            `json:"name,omitempty"`
-	BaseURL       string            `json:"baseURL,omitempty"`
-	APIKeyEnv     string            `json:"apiKeyEnv,omitempty"`
-	DefaultModel  string            `json:"defaultModel,omitempty"`
-	Models        []ModelConfig     `json:"models,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	UseSSHNetwork bool              `json:"useSSHNetwork,omitempty"`
-	TimeoutSec    int               `json:"timeoutSec,omitempty"`
-	Disabled      bool              `json:"disabled,omitempty"`
+	Kind            string            `json:"kind"` // "anthropic" | "openai-chat" | "openai-responses" | "gemini"
+	Name            string            `json:"name,omitempty"`
+	BaseURL         string            `json:"baseURL,omitempty"`
+	APIKeyEnv       string            `json:"apiKeyEnv,omitempty"`
+	DefaultModel    string            `json:"defaultModel,omitempty"`
+	ContextWindow   int               `json:"contextWindow,omitempty"`
+	MaxOutputTokens int               `json:"maxOutputTokens,omitempty"`
+	Models          []ModelConfig     `json:"models,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	UseSSHNetwork   bool              `json:"useSSHNetwork,omitempty"`
+	TimeoutSec      int               `json:"timeoutSec,omitempty"`
+	Disabled        bool              `json:"disabled,omitempty"`
 }
 
 // EffectiveName returns the display label for provider id.
@@ -200,10 +202,13 @@ type NativeAgentConfig struct {
 	DefaultModel             string                       `json:"defaultModel,omitempty"`
 	SubagentProvider         string                       `json:"subagentProvider,omitempty"`
 	SubagentModel            string                       `json:"subagentModel,omitempty"`
-	DefaultMode              string                       `json:"defaultMode,omitempty"` // "code" | "plan" | "ask" | "review"
+	DefaultMode              string                       `json:"defaultMode,omitempty"` // "auto" | "plan" | "bypass" | "ask" | "review" (legacy "code" -> "auto")
 	ReasoningEffort          string                       `json:"reasoningEffort,omitempty"`
+	ContextWindow            int                          `json:"contextWindow,omitempty"`
+	MaxOutputTokens          int                          `json:"maxOutputTokens,omitempty"`
 	MaxStepsPerTurn          int                          `json:"maxStepsPerTurn,omitempty"`
 	MaxCostUSDPerTurn        float64                      `json:"maxCostUSDPerTurn,omitempty"`
+	AutoCompact              *bool                        `json:"autoCompact,omitempty"`
 	CompactionThreshold      float64                      `json:"compactionThreshold,omitempty"`
 	AutoLSPVerify            *bool                        `json:"autoLSPVerify,omitempty"`
 	EnableRepoMap            *bool                        `json:"enableRepoMap,omitempty"`
@@ -218,17 +223,46 @@ type NativeAgentConfig struct {
 	UI                       AgentUIConfig                `json:"ui,omitempty"`
 }
 
+// NormalizeAgentMode canonicalizes Native Agent mode names, aliasing legacy
+// "code" to "auto". Empty input returns ("", true).
+func NormalizeAgentMode(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "":
+		return "", true
+	case "auto", "code":
+		return "auto", true
+	case "plan":
+		return "plan", true
+	case "bypass":
+		return "bypass", true
+	case "ask":
+		return "ask", true
+	case "review":
+		return "review", true
+	default:
+		return "", false
+	}
+}
+
+// IsWritableMode reports whether mode permits file mutations and shell execution.
+func IsWritableMode(mode string) bool {
+	m, ok := NormalizeAgentMode(mode)
+	return ok && (m == "auto" || m == "bypass")
+}
+
 func (n NativeAgentConfig) IsEnabled() bool {
 	return n.Enabled == nil || *n.Enabled
 }
 
 func (n NativeAgentConfig) EffectiveMode() string {
-	switch strings.ToLower(strings.TrimSpace(n.DefaultMode)) {
-	case "plan", "ask", "review":
-		return strings.ToLower(strings.TrimSpace(n.DefaultMode))
-	default:
-		return "code"
+	if m, ok := NormalizeAgentMode(n.DefaultMode); ok && m != "" {
+		return m
 	}
+	return "auto"
+}
+
+func (n NativeAgentConfig) EffectiveAutoCompact() bool {
+	return n.AutoCompact == nil || *n.AutoCompact
 }
 
 func (n NativeAgentConfig) EffectiveMaxSteps() int {
@@ -243,7 +277,7 @@ func (n NativeAgentConfig) EffectiveMaxSteps() int {
 
 func (n NativeAgentConfig) EffectiveCompactionThreshold() float64 {
 	if n.CompactionThreshold <= 0 {
-		return 0.78
+		return 0.80
 	}
 	if n.CompactionThreshold < 0.40 {
 		return 0.40
@@ -333,9 +367,9 @@ func DefaultNativeAgentProviders() map[string]LLMProviderConfig {
 // DefaultNativeAgentConfig returns default settings for SunBook's built-in Native Agent.
 func DefaultNativeAgentConfig() NativeAgentConfig {
 	return NativeAgentConfig{
-		DefaultMode:         "code",
+		DefaultMode:         "auto",
 		MaxStepsPerTurn:     30,
-		CompactionThreshold: 0.78,
+		CompactionThreshold: 0.80,
 		SensitiveFilePolicy: "confirm",
 		Providers:           DefaultNativeAgentProviders(),
 	}
@@ -482,6 +516,20 @@ func (c *Config) normalizeNativeAgent() error {
 		if p.TimeoutSec < 0 || p.TimeoutSec > 600 {
 			return fmt.Errorf("nativeAgent.providers.%s: timeoutSec must be between 0 and 600", id)
 		}
+		if p.ContextWindow != 0 && (p.ContextWindow < 8192 || p.ContextWindow > 2000000) {
+			return fmt.Errorf("nativeAgent.providers.%s: contextWindow must be between 8192 and 2000000", id)
+		}
+		if p.MaxOutputTokens != 0 && (p.MaxOutputTokens < 256 || p.MaxOutputTokens > 200000) {
+			return fmt.Errorf("nativeAgent.providers.%s: maxOutputTokens must be between 256 and 200000", id)
+		}
+		for _, mc := range p.Models {
+			if mc.ContextWindow != 0 && (mc.ContextWindow < 8192 || mc.ContextWindow > 2000000) {
+				return fmt.Errorf("nativeAgent.providers.%s.models.%s: contextWindow must be between 8192 and 2000000", id, mc.ID)
+			}
+			if mc.MaxOutputTokens != 0 && (mc.MaxOutputTokens < 256 || mc.MaxOutputTokens > 200000) {
+				return fmt.Errorf("nativeAgent.providers.%s.models.%s: maxOutputTokens must be between 256 and 200000", id, mc.ID)
+			}
+		}
 		if p.APIKeyEnv != "" && strings.ContainsAny(p.APIKeyEnv, "=\x00 \t\r\n") {
 			return fmt.Errorf("nativeAgent.providers.%s: invalid apiKeyEnv %q", id, p.APIKeyEnv)
 		}
@@ -492,11 +540,16 @@ func (c *Config) normalizeNativeAgent() error {
 		}
 		na.Providers[id] = p
 	}
-	switch strings.ToLower(strings.TrimSpace(na.DefaultMode)) {
-	case "", "code", "plan", "ask", "review":
-		na.DefaultMode = strings.ToLower(strings.TrimSpace(na.DefaultMode))
-	default:
-		return fmt.Errorf("nativeAgent.defaultMode must be code, plan, ask, or review")
+	if normMode, ok := NormalizeAgentMode(na.DefaultMode); ok {
+		na.DefaultMode = normMode
+	} else {
+		return fmt.Errorf("nativeAgent.defaultMode must be auto, plan, bypass, ask, or review")
+	}
+	if na.ContextWindow != 0 && (na.ContextWindow < 8192 || na.ContextWindow > 2000000) {
+		return fmt.Errorf("nativeAgent.contextWindow must be between 8192 and 2000000")
+	}
+	if na.MaxOutputTokens != 0 && (na.MaxOutputTokens < 256 || na.MaxOutputTokens > 200000) {
+		return fmt.Errorf("nativeAgent.maxOutputTokens must be between 256 and 200000")
 	}
 	switch strings.ToLower(strings.TrimSpace(na.ReasoningEffort)) {
 	case "", "low", "medium", "high", "max":
@@ -782,6 +835,20 @@ func CloneMCPServersMap(m map[string]MCPServerConfig) map[string]MCPServerConfig
 // CloneNativeAgentConfig returns a deep copy of na safe to pass across goroutines.
 func CloneNativeAgentConfig(na NativeAgentConfig) NativeAgentConfig {
 	out := na
+	cloneBool := func(p *bool) *bool {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	out.Enabled = cloneBool(na.Enabled)
+	out.AutoCompact = cloneBool(na.AutoCompact)
+	out.AutoLSPVerify = cloneBool(na.AutoLSPVerify)
+	out.EnableRepoMap = cloneBool(na.EnableRepoMap)
+	out.RequireCommandPermission = cloneBool(na.RequireCommandPermission)
+	out.UI.ShowToolArgs = cloneBool(na.UI.ShowToolArgs)
+	out.UI.ShowTimestamps = cloneBool(na.UI.ShowTimestamps)
 	if na.Providers != nil {
 		out.Providers = make(map[string]LLMProviderConfig, len(na.Providers))
 		for id, p := range na.Providers {

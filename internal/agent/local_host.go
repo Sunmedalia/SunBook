@@ -87,7 +87,11 @@ func (h *LocalHostEnv) ReadWorkspaceText(ctx context.Context, absPath string) (s
 	return textStr, false, nil
 }
 
-func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content, _ string) (WriteOutcome, error) {
+func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content, agentName string) (WriteOutcome, error) {
+	return h.WriteWorkspaceTextChecked(ctx, absPath, content, agentName, WriteCondition{})
+}
+
+func (h *LocalHostEnv) WriteWorkspaceTextChecked(ctx context.Context, absPath, content, _ string, cond WriteCondition) (WriteOutcome, error) {
 	if h.ReadOnlyMode {
 		return WriteOutcome{}, errors.New("workspace is read-only")
 	}
@@ -110,6 +114,22 @@ func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content,
 	if err != nil {
 		return WriteOutcome{}, err
 	}
+	if cond.MustNotExist && exists {
+		return WriteOutcome{}, fmt.Errorf("%w: %s", ErrFileExists, absPath)
+	}
+	if cond.RequireOldState {
+		if exists != cond.ExpectedOldExist {
+			return WriteOutcome{}, fmt.Errorf("%w: %s", ErrWriteConflict, absPath)
+		}
+		if exists {
+			if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+				return WriteOutcome{}, fmt.Errorf("%w: %s", acp.ErrInvalidTextContent, absPath)
+			}
+			if cond.HasExpectedHash && st.Hash != cond.ExpectedOldHash {
+				return WriteOutcome{}, fmt.Errorf("%w: %s", ErrWriteConflict, absPath)
+			}
+		}
+	}
 	if exists {
 		oldExists = true
 		diskState = st
@@ -119,6 +139,12 @@ func (h *LocalHostEnv) WriteWorkspaceText(ctx context.Context, absPath, content,
 	}
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 	if _, err := h.backend.FileStore().SaveData(resolved, EncodeTextLike(normalized, oldBOM, oldCRLF), diskState.Hash, oldExists, false); err != nil {
+		if errors.Is(err, editor.ErrConflict) {
+			if cond.MustNotExist {
+				return WriteOutcome{}, fmt.Errorf("%w: %s", ErrFileExists, absPath)
+			}
+			return WriteOutcome{}, fmt.Errorf("%w: %s", ErrWriteConflict, absPath)
+		}
 		return WriteOutcome{}, err
 	}
 	diffRes := review.ComputeDiff(oldText, normalized, 1)

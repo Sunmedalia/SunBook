@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,5 +188,215 @@ func TestModeToolFilteringEnforcesReadOnlyInPlanAndAsk(t *testing.T) {
 		if s.Name == "spawn_subagent" || s.Name == "edit_file" || s.Name == "write_file" || s.Name == "run_command" {
 			t.Fatalf("tool %q must not be exposed in ask(no subagent) mode", s.Name)
 		}
+	}
+	for _, mode := range []string{"auto", "bypass", "code"} {
+		specs := reg.SpecsForMode(mode, true)
+		hasEdit, hasCmd := false, false
+		for _, s := range specs {
+			if s.Name == "edit_file" {
+				hasEdit = true
+			}
+			if s.Name == "run_command" {
+				hasCmd = true
+			}
+		}
+		if !hasEdit || !hasCmd {
+			t.Fatalf("expected edit_file and run_command available in %s mode", mode)
+		}
+	}
+}
+
+func TestReadFileEndLineRangesBatchAndLongLineTruncation(t *testing.T) {
+	root := t.TempDir()
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, "line-"+string(rune('a'+(i-1)%26)))
+	}
+	lines[9] = strings.Repeat("x", maxHashlineDisplayBytes+400)
+	_ = os.WriteFile(filepath.Join(root, "a.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0644)
+	_ = os.WriteFile(filepath.Join(root, "b.txt"), []byte("hello\nworld\n"), 0644)
+
+	ec := &ExecContext{Host: agent.NewLocalHostEnv(root, false, true), Mode: "auto"}
+
+	// 1. end_line window.
+	out := (ReadFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"a.txt","start_line":2,"end_line":4}`))
+	if out.IsError || !strings.Contains(out.Text, "2:") || !strings.Contains(out.Text, "4:") || strings.Contains(out.Text, "5:") {
+		t.Fatalf("unexpected end_line read: %+v", out)
+	}
+
+	// 2. Disjoint ranges + long-line truncation (hash computed on full original line).
+	outRanges := (ReadFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"a.txt","ranges":[{"start_line":1,"end_line":2},{"start_line":10,"end_line":11}]}`))
+	if outRanges.IsError || !strings.Contains(outRanges.Text, "omitted") || !strings.Contains(outRanges.Text, "+400 bytes]") {
+		t.Fatalf("unexpected multi-range read: %+v", outRanges)
+	}
+	if !strings.Contains(outRanges.Text, "10:"+LineHash(lines[9])+"|") {
+		t.Fatalf("expected full-line hash on truncated long line, got:\n%s", outRanges.Text)
+	}
+
+	// 3. Batch multi-file read.
+	outBatch := (ReadFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"files":[{"path":"a.txt","start_line":1,"end_line":2},{"path":"b.txt"}]}`))
+	if outBatch.IsError || !strings.Contains(outBatch.Text, "a.txt") || !strings.Contains(outBatch.Text, "b.txt") || !strings.Contains(outBatch.Text, "world") {
+		t.Fatalf("unexpected batch read: %+v", outBatch)
+	}
+}
+
+func TestWriteFileModesNoopAndEditPostAnchorsAndFallback(t *testing.T) {
+	root := t.TempDir()
+	fpath := filepath.Join(root, "doc.txt")
+	_ = os.WriteFile(fpath, []byte("first line  \nsecond line\nthird line\n"), 0644)
+
+	checkpoints := 0
+	ec := &ExecContext{
+		Host: agent.NewLocalHostEnv(root, false, true),
+		Mode: "auto",
+		RecordBeforeWrite: func(_ context.Context, _ string) error {
+			checkpoints++
+			return nil
+		},
+	}
+
+	// 1. create_only refuses existing file.
+	co := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"doc.txt","content":"new","mode":"create_only"}`))
+	if !co.IsError || !strings.Contains(co.Text, "already exists") {
+		t.Fatalf("expected create_only failure, got %+v", co)
+	}
+
+	// 2. Identical overwrite short-circuits without checkpointing.
+	noop := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"doc.txt","content":"first line  \nsecond line\nthird line\n"}`))
+	if noop.IsError || !strings.Contains(noop.Text, "No changes") || checkpoints != 0 {
+		t.Fatalf("expected no-op overwrite with 0 checkpoints, got %+v checkpoints=%d", noop, checkpoints)
+	}
+
+	// 3. Append mode appends cleanly.
+	app := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"doc.txt","content":"fourth line\n","mode":"append"}`))
+	if app.IsError || !strings.Contains(app.Text, "Appended") {
+		t.Fatalf("expected append success, got %+v", app)
+	}
+	rawAfter, _ := os.ReadFile(fpath)
+	if !strings.HasSuffix(string(rawAfter), "third line\nfourth line\n") {
+		t.Fatalf("unexpected content after append: %q", string(rawAfter))
+	}
+
+	// 4. edit_file trailing-whitespace unique fallback + fresh post-edit anchors in output.
+	ed := (EditFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"doc.txt","old_string":"first line\nsecond line","new_string":"FIRST\nSECOND"}`))
+	if ed.IsError {
+		t.Fatalf("expected trailing-whitespace fallback edit to succeed, got %+v", ed)
+	}
+	wantAnchor := "1:" + LineHash("FIRST")
+	if !strings.Contains(ed.Text, "Updated anchors:") || !strings.Contains(ed.Text, wantAnchor) {
+		t.Fatalf("expected fresh post-edit anchor %s in edit output:\n%s", wantAnchor, ed.Text)
+	}
+
+	// 5. Failed old_string returns closest matching hashline hint.
+	miss := (EditFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"doc.txt","old_string":"fourth line DOES NOT MATCH"}`))
+	if !miss.IsError || !strings.Contains(miss.Text, "Closest matching lines") || !strings.Contains(miss.Text, "4:"+LineHash("fourth line")) {
+		t.Fatalf("expected closest match hashline hint, got:\n%s", miss.Text)
+	}
+}
+
+func TestRunCommandAutoLowRiskAndBypassMode(t *testing.T) {
+	root := t.TempDir()
+	host := agent.NewLocalHostEnv(root, false, false)
+	prompts := 0
+	host.PermissionFn = func(_ context.Context, _ acp.RequestPermissionParams) (acp.RequestPermissionResult, error) {
+		prompts++
+		return acp.SelectedPermissionResult("reject_once"), nil
+	}
+
+	// In auto mode, low-risk read-only commands execute without prompting.
+	autoEC := &ExecContext{Host: host, Mode: "auto", RequireCommandPermission: true}
+	lowOut := (RunCommandTool{}).Execute(context.Background(), autoEC, json.RawMessage(`{"command":"pwd"}`))
+	if lowOut.IsError || prompts != 0 {
+		t.Fatalf("expected low-risk command to run without prompt in auto mode, out=%+v prompts=%d", lowOut, prompts)
+	}
+
+	// High-risk command prompts in auto mode.
+	highOut := (RunCommandTool{}).Execute(context.Background(), autoEC, json.RawMessage(`{"command":"rm -rf build"}`))
+	if !highOut.IsError || prompts != 1 {
+		t.Fatalf("expected high-risk prompt in auto mode, out=%+v prompts=%d", highOut, prompts)
+	}
+
+	// Bypass mode skips prompts (using harmless compound command that classifies medium).
+	bypassEC := &ExecContext{Host: host, Mode: "bypass", RequireCommandPermission: true, BypassPermissions: true}
+	bypassOut := (RunCommandTool{}).Execute(context.Background(), bypassEC, json.RawMessage(`{"command":"echo bypassed && pwd"}`))
+	if bypassOut.IsError || prompts != 1 || !strings.Contains(bypassOut.Text, "bypassed") {
+		t.Fatalf("expected bypass mode to execute without extra prompt, out=%+v prompts=%d", bypassOut, prompts)
+	}
+
+	// Read-only (untrusted) workspace STILL refuses run_command even in bypass mode.
+	roBypass := &ExecContext{Host: agent.NewLocalHostEnv(root, true, true), Mode: "bypass", BypassPermissions: true}
+	roOut := (RunCommandTool{}).Execute(context.Background(), roBypass, json.RawMessage(`{"command":"echo nope"}`))
+	if !roOut.IsError || !strings.Contains(roOut.Text, "read-only") {
+		t.Fatalf("read-only workspace must still refuse commands in bypass mode: %+v", roOut)
+	}
+
+	// Ask mode is strictly read-only and forbids shell execution even for RiskLow commands.
+	if AllowedInMode(RunCommandTool{}, "ask", true) {
+		t.Fatal("run_command must not be exposed in ask mode")
+	}
+	askEC := &ExecContext{Host: host, Mode: "ask", RequireCommandPermission: true}
+	askLow := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"cat /etc/hosts"}`))
+	if !askLow.IsError || !strings.Contains(askLow.Text, "disabled in ask mode") {
+		t.Fatalf("expected RiskLow shell command blocked in ask mode, out=%+v", askLow)
+	}
+	askMut := (RunCommandTool{}).Execute(context.Background(), askEC, json.RawMessage(`{"command":"touch forbidden.txt"}`))
+	if !askMut.IsError || !strings.Contains(askMut.Text, "disabled in ask mode") {
+		t.Fatalf("expected mutating command blocked in ask mode, out=%+v", askMut)
+	}
+	if _, err := os.Stat(filepath.Join(root, "forbidden.txt")); !os.IsNotExist(err) {
+		t.Fatalf("blocked ask-mode command must not create files")
+	}
+}
+
+func TestWriteFileCreateOnlyAndAppendProtectBinaryAndConcurrentEdits(t *testing.T) {
+	root := t.TempDir()
+	host := agent.NewLocalHostEnv(root, false, true)
+	ec := &ExecContext{Host: host, Mode: "auto", AgentName: "test"}
+
+	// 1. Binary file must NEVER be overwritten by create_only or append!
+	binPath := filepath.Join(root, "image.bin")
+	origBin := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x01, 0x02}
+	if err := os.WriteFile(binPath, origBin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	co := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"image.bin","content":"overwrite attempt","mode":"create_only"}`))
+	if !co.IsError {
+		t.Fatalf("create_only must refuse existing binary file, got %+v", co)
+	}
+	if got, _ := os.ReadFile(binPath); string(got) != string(origBin) {
+		t.Fatalf("create_only corrupted existing binary file: got %x want %x", got, origBin)
+	}
+
+	ap := (WriteFileTool{}).Execute(context.Background(), ec, json.RawMessage(`{"path":"image.bin","content":"append attempt","mode":"append"}`))
+	if !ap.IsError {
+		t.Fatalf("append must refuse existing binary file, got %+v", ap)
+	}
+	if got, _ := os.ReadFile(binPath); string(got) != string(origBin) {
+		t.Fatalf("append corrupted existing binary file: got %x want %x", got, origBin)
+	}
+
+	// 2. Conditional write CAS protects against concurrent creation/modification between read and write.
+	racePath := filepath.Join(root, "race.txt")
+	if err := os.WriteFile(racePath, []byte("existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.WriteWorkspaceTextChecked(context.Background(), racePath, "new", "test", agent.WriteCondition{MustNotExist: true}); !errors.Is(err, agent.ErrFileExists) {
+		t.Fatalf("expected ErrFileExists on MustNotExist against existing file, got %v", err)
+	}
+	if got, _ := os.ReadFile(racePath); string(got) != "existing\n" {
+		t.Fatalf("MustNotExist modified existing file: %q", string(got))
+	}
+
+	staleHash := [32]byte{1, 2, 3}
+	if _, err := host.WriteWorkspaceTextChecked(context.Background(), racePath, "stale append\n", "test", agent.WriteCondition{
+		RequireOldState:  true,
+		ExpectedOldExist: true,
+		ExpectedOldHash:  staleHash,
+		HasExpectedHash:  true,
+	}); !errors.Is(err, agent.ErrWriteConflict) {
+		t.Fatalf("expected ErrWriteConflict on stale hash append, got %v", err)
+	}
+	if got, _ := os.ReadFile(racePath); string(got) != "existing\n" {
+		t.Fatalf("stale CAS write modified file: %q", string(got))
 	}
 }

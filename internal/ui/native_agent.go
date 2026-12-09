@@ -194,6 +194,10 @@ func (h *uiAgentHost) ReadWorkspaceText(ctx context.Context, absPath string) (st
 }
 
 func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, agentName string) (agent.WriteOutcome, error) {
+	return h.WriteWorkspaceTextChecked(ctx, absPath, content, agentName, agent.WriteCondition{})
+}
+
+func (h *uiAgentHost) WriteWorkspaceTextChecked(ctx context.Context, absPath, content, agentName string, cond agent.WriteCondition) (agent.WriteOutcome, error) {
 	if h.ReadOnly() {
 		return agent.WriteOutcome{}, errors.New("workspace is read-only")
 	}
@@ -203,6 +207,27 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 	resolved, err := h.PathGuard().ResolveWrite(ctx, h.root, absPath)
 	if err != nil {
 		return agent.WriteOutcome{}, err
+	}
+	if cond.MustNotExist {
+		openCh := make(chan bool, 1)
+		h.app.post(func() {
+			for _, d := range h.app.docs {
+				if d != nil && d.Buffer != nil && sameCanonicalPath(d.Path, resolved) {
+					openCh <- true
+					return
+				}
+			}
+			openCh <- false
+		})
+		select {
+		case hasOpen := <-openCh:
+			if hasOpen {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+			}
+		case <-ctx.Done():
+			return agent.WriteOutcome{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
 	}
 	ws := h.ws
 	parentDir := filepath.Dir(resolved)
@@ -227,6 +252,22 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 	if err != nil {
 		return agent.WriteOutcome{}, err
 	}
+	if cond.MustNotExist && exists {
+		return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+	}
+	if cond.RequireOldState {
+		if exists != cond.ExpectedOldExist {
+			return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+		}
+		if exists {
+			if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", acp.ErrInvalidTextContent, absPath)
+			}
+			if cond.HasExpectedHash && st.Hash != cond.ExpectedOldHash {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+			}
+		}
+	}
 	if exists {
 		diskExists = true
 		diskState = st
@@ -245,6 +286,12 @@ func (h *uiAgentHost) WriteWorkspaceText(ctx context.Context, absPath, content, 
 
 	savedState, err := ws.FileStore().SaveData(resolved, writtenBytes, diskState.Hash, diskExists, false)
 	if err != nil {
+		if errors.Is(err, editor.ErrConflict) {
+			if cond.MustNotExist {
+				return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrFileExists, absPath)
+			}
+			return agent.WriteOutcome{}, fmt.Errorf("%w: %s", agent.ErrWriteConflict, absPath)
+		}
 		return agent.WriteOutcome{}, err
 	}
 	diffRes := review.ComputeDiff(diskBase, decodedText, 1)
@@ -313,18 +360,56 @@ func (h *uiAgentHost) ActiveDiagnostics(ctx context.Context, absPath string) ([]
 	}
 }
 
+func diagnosticsFingerprint(diags []lsp.Diagnostic) string {
+	if len(diags) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, d := range diags {
+		fmt.Fprintf(&sb, "%d:%d:%d:%s\n", d.Range.Start.Line, d.Range.Start.Character, d.Severity, strings.TrimSpace(d.Message))
+	}
+	return sb.String()
+}
+
 func (h *uiAgentHost) WaitDiagnosticsAfterEdit(ctx context.Context, absPath string, wait time.Duration) ([]agent.DiagnosticItem, error) {
 	if wait <= 0 {
 		wait = 400 * time.Millisecond
 	}
-	// Check whether any active LSP client covers this workspace; skip sleeping if none.
-	hasClient := make(chan bool, 1)
+	// Check whether an active LSP client actually covers this file's language;
+	// skip waiting completely (0ms) for markdown/JSON/config or unattached files.
+	type lspProbe struct {
+		covered bool
+		fp      string
+	}
+	targetURI := ""
+	if strings.TrimSpace(absPath) != "" {
+		targetURI = lsp.URI(absPath)
+	}
+	probeCh := make(chan lspProbe, 1)
 	h.app.post(func() {
-		hasClient <- len(h.app.clients) > 0
+		covered := false
+		if absPath != "" {
+			for _, rl := range h.app.resolveLanguages(absPath) {
+				if h.app.clients[rl.ServerKey] != nil {
+					covered = true
+					break
+				}
+			}
+		} else {
+			covered = len(h.app.clients) > 0
+		}
+		fp := ""
+		if covered && targetURI != "" {
+			if bundle, ok := h.app.diagnostics[targetURI]; ok {
+				fp = diagnosticsFingerprint(bundle.Diagnostics)
+			}
+		}
+		probeCh <- lspProbe{covered: covered, fp: fp}
 	})
+	var initProbe lspProbe
 	select {
-	case ok := <-hasClient:
-		if !ok {
+	case initProbe = <-probeCh:
+		if !initProbe.covered {
 			return nil, nil
 		}
 	case <-ctx.Done():
@@ -332,12 +417,39 @@ func (h *uiAgentHost) WaitDiagnosticsAfterEdit(ctx context.Context, absPath stri
 	case <-time.After(500 * time.Millisecond):
 		return nil, nil
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
+
+	// Reactive short polling: return early as soon as diagnostics for absPath update,
+	// rather than blindly sleeping the full wait duration on every single edit.
+	deadline := time.Now().Add(wait)
+	pollInterval := 40 * time.Millisecond
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+		if targetURI == "" {
+			continue
+		}
+		curCh := make(chan string, 1)
+		h.app.post(func() {
+			if bundle, ok := h.app.diagnostics[targetURI]; ok {
+				curCh <- diagnosticsFingerprint(bundle.Diagnostics)
+				return
+			}
+			curCh <- ""
+		})
+		select {
+		case curFP := <-curCh:
+			if curFP != initProbe.fp {
+				return h.ActiveDiagnostics(ctx, absPath)
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	return h.ActiveDiagnostics(ctx, absPath)
 }
@@ -730,6 +842,12 @@ func (a *App) onNativeAgentConfigReloaded() {
 	st.skillsCacheLoaded = false
 	a.invalidateWorkspaceMCPCache(st.nativeSession == nil && st.open)
 	if st.nativeSession == nil {
+		if isNativeAgentID(st.agentID) {
+			a.syncNativeAgentIdleMetadata()
+			if st.modes == nil {
+				st.modes = harness.AvailableModes(a.cfg.NativeAgent.EffectiveMode())
+			}
+		}
 		return
 	}
 	fingerprintChanged := st.nativeFingerprint != nativeProviderFingerprint(a.cfg.NativeAgent, a.cfg.AgentSecrets)
@@ -742,12 +860,18 @@ func (a *App) onNativeAgentConfigReloaded() {
 	}
 	sess := st.nativeSession
 	seq := st.connectSeq
+	// Hot-apply context window, max output, and AutoCompact settings without restarting session.
+	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
+	if !fingerprintChanged {
+		provCfg := naCfg.Providers[st.nativeProviderID]
+		sess.UpdateRuntimeConfig(naCfg, provCfg)
+		st.nativeCtxWindow = llm.ResolveModelInfoWithOverrides(st.nativeModel, provCfg, naCfg.ContextWindow, naCfg.MaxOutputTokens).ContextWindow
+	}
 	// Refresh skills live.
 	st.skillsCache = sess.ReloadSkills(a.ctx, a.cfg.NativeAgent.Skills)
 	st.skillsCacheLoaded = true
 	// Reconcile MCP servers live in background using an immutable deep snapshot and
 	// a UI-allocated monotonic revision so slower discoveries can never overwrite newer saves.
-	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
 	mcpSecrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
 	rev := sess.AllocateMCPRevision()
 	runCtx := st.nativeCtx
@@ -848,7 +972,7 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 		}
 	}
 
-	agName := fmt.Sprintf("SunBook Native (%s)", model)
+	agName := "SunBook Native"
 	bridge := &acpHostBridge{
 		app:       a,
 		seq:       seq,
@@ -926,7 +1050,7 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	st.nativeModel = model
 	st.nativeUsage = llm.Usage{}
 	st.nativeLastPrompt = 0
-	st.nativeCtxWindow = llm.ResolveModelInfo(model, providerCfg).ContextWindow
+	st.nativeCtxWindow = llm.ResolveModelInfoWithOverrides(model, providerCfg, naCfg.ContextWindow, naCfg.MaxOutputTokens).ContextWindow
 	st.agentName = agName
 	st.sessionID = sess.SessionID()
 	st.lastSessionID = sess.SessionID()
@@ -1085,14 +1209,16 @@ func (a *App) replayNativeSessionTranscript(sess *harness.Session) {
 					case "text":
 						textBuf.WriteString(p.Text)
 					case "tool_use":
-						// Flush any preceding text before tool calls to preserve stream order.
+						// Flush any preceding text before tool calls as intermediate process narration.
 						if textBuf.Len() > 0 {
 							ab := a.newACPBlock(acpBlockAssistant)
 							ab.CreatedAt = n.Timestamp
 							ab.Model = n.Model
+							ab.Intermediate = true
 							a.appendToACPBlock(ab, textBuf.String())
 							textBuf.Reset()
 						}
+						a.markTurnAssistantsIntermediate()
 						tb := a.newACPBlock(acpBlockToolCall)
 						tb.CreatedAt = n.Timestamp
 						tb.ToolCallID = p.ToolCallID
@@ -1122,6 +1248,7 @@ func (a *App) replayNativeSessionTranscript(sess *harness.Session) {
 					ab := a.newACPBlock(acpBlockAssistant)
 					ab.CreatedAt = n.Timestamp
 					ab.Model = n.Model
+					ab.HasPriorProcess = a.turnHasPriorProcess(ab)
 					if n.Usage != nil {
 						uCopy := *n.Usage
 						ab.Usage = &uCopy
@@ -1216,6 +1343,10 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	for i := 0; i < len(blocks)-1; i++ {
 		b := blocks[i]
 		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			// Native Agent already embeds Workspace root & OS in the cached system prompt.
+			if i == 0 && strings.HasPrefix(b.Text, "Workspace root: ") {
+				continue
+			}
 			extraCtx = append(extraCtx, b.Text)
 		} else if b.Type == "resource" && b.Resource != nil && b.Resource.Text != "" {
 			extraCtx = append(extraCtx, fmt.Sprintf("[Attached %s]\n%s", b.Resource.URI, b.Resource.Text))
@@ -1223,9 +1354,6 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 				focusPaths = append(focusPaths, p)
 			}
 		}
-	}
-	if v := a.view(); v != nil && v.Doc != nil && v.Doc.Path != "" {
-		focusPaths = append(focusPaths, v.Doc.Path)
 	}
 
 	st.input = ""
@@ -1314,6 +1442,9 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 			a.finalizeStreamingThoughts()
 			blk := a.ensureStreamingACPBlock(acpBlockAssistant, ev.MessageID)
 			blk.Streaming = true
+			if !blk.HasPriorProcess && a.turnHasPriorProcess(blk) {
+				blk.HasPriorProcess = true
+			}
 			if blk.StartedAt.IsZero() {
 				blk.StartedAt = time.Now()
 			}
@@ -1374,6 +1505,9 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 		a.invalidate()
 	case harness.EventToolStart, harness.EventToolUpdate, harness.EventToolDone:
 		a.finalizeStreamingThoughts()
+		if ev.Kind == harness.EventToolStart {
+			a.markTurnAssistantsIntermediate()
+		}
 		title := ev.Title
 		kind := ev.ToolKind
 		status := ev.Status
@@ -1437,6 +1571,7 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 		a.invalidate()
 	case harness.EventSubagentStart:
 		a.finalizeStreamingThoughts()
+		a.markTurnAssistantsIntermediate()
 		blk := a.newACPBlock(acpBlockToolCall)
 		blk.ToolCallID = ev.SubagentID
 		blk.ToolName = "spawn_subagent"
@@ -1476,7 +1611,7 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 		if ev.TotalUsage != nil {
 			st.nativeUsage = *ev.TotalUsage
 		}
-		if ev.LastPromptTokens > 0 {
+		if ev.LastPromptTokens > 0 || ev.TotalUsage != nil {
 			st.nativeLastPrompt = ev.LastPromptTokens
 		}
 		if ev.ContextWindow > 0 {

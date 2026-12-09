@@ -78,7 +78,7 @@
   "agents": {
     "claude": {
       "name": "Claude Code (ACP)",
-      "command": "claude-code-acp",
+      "command": "claude-agent-acp",
       "args": [],
       "sensitiveFilePolicy": "confirm",
       "permissionTimeoutSec": 600
@@ -104,9 +104,10 @@
   "nativeAgent": {
     "defaultProvider": "anthropic",
     "defaultModel": "claude-sonnet-4-5",
-    "defaultMode": "code",
+    "defaultMode": "auto",
     "maxStepsPerTurn": 30,
-    "compactionThreshold": 0.78,
+    "autoCompact": true,
+    "compactionThreshold": 0.80,
     "autoLSPVerify": true,
     "enableRepoMap": true,
     "sandboxCommands": false,
