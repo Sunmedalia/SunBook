@@ -320,10 +320,10 @@ func TestPluginResultsDoNotReplaceAnOpenDialog(t *testing.T) {
 	a.setPluginEnabled(a.pluginStatuses[0], true)
 	waitPluginUI(t, a, func() bool { return a.pluginStatuses[0].State == plugin.Ready && !a.pluginRefreshing })
 	a.runPluginCommand("text-tools", "word-count")
-	a.settings()
-	settings := a.modal
+	a.help()
+	dialog := a.modal
 	waitPluginUI(t, a, func() bool { return a.lastPluginResult != nil })
-	if a.modal != settings {
+	if a.modal != dialog {
 		t.Fatal("plugin stole an active dialog")
 	}
 	a.modal = nil

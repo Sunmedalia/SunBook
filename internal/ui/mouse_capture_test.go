@@ -47,19 +47,19 @@ func TestMouseCaptureSettingTogglesPersistsAndShowsStatus(t *testing.T) {
 
 	a.settings()
 	found := false
-	for i, it := range a.modal.Items {
+	for i, it := range a.settingsTab.Visible {
 		if it.Label == "Mouse Capture" {
 			if it.Detail != "On" {
 				t.Fatalf("Settings shows %q for default mouse capture", it.Detail)
 			}
-			a.modal.Selected = i
+			a.settingsTab.Selected = i
 			found = true
 		}
 	}
 	if !found {
 		t.Fatal("Settings has no Mouse Capture entry")
 	}
-	a.modalAccept()
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.cfg.MouseCapture || rec.disabled != 1 {
 		t.Fatalf("Settings did not turn mouse capture off: capture=%v disabled=%d", a.cfg.MouseCapture, rec.disabled)
 	}
@@ -164,18 +164,18 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 	if !screenContains(a, "Off · native") {
 		t.Fatal("Settings does not show mouse capture as off")
 	}
-	selected, top := a.modal.Selected, a.modal.Top
+	selected, top := a.settingsTab.Selected, a.settingsTab.Top
 	a.key(altShiftM())
 	if !a.cfg.MouseCapture {
 		t.Fatal("Alt+Shift+M did not restore capture while Settings was open")
 	}
-	if a.modal == nil || a.modal.Title != "Settings" {
+	if !a.settingsTabActive() {
 		t.Fatal("Alt+Shift+M should toggle capture without closing Settings")
 	}
-	if a.modal.Selected != selected || a.modal.Top != top {
-		t.Fatalf("Alt+Shift+M moved the Settings selection/scroll: %d/%d -> %d/%d", selected, top, a.modal.Selected, a.modal.Top)
+	if a.settingsTab.Selected != selected || a.settingsTab.Top != top {
+		t.Fatalf("Alt+Shift+M moved the Settings selection/scroll: %d/%d -> %d/%d", selected, top, a.settingsTab.Selected, a.settingsTab.Top)
 	}
-	for _, it := range a.modal.Visible {
+	for _, it := range a.settingsTab.Visible {
 		if it.Label == "Mouse Capture" && it.Detail != "On" {
 			t.Fatalf("open Settings still shows %q after Alt+Shift+M", it.Detail)
 		}
@@ -184,7 +184,7 @@ func TestMouseCaptureShortcutWorksInsideOverlays(t *testing.T) {
 	if screenContains(a, "Off · native") {
 		t.Fatal("rendered Settings still shows the old Mouse Capture state")
 	}
-	a.modal = nil
+	a.closeSettingsTab()
 
 	a.cfg.Shell = testShell()
 	a.showTerminal()

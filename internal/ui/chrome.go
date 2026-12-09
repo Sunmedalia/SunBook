@@ -43,7 +43,7 @@ func (a *App) drawTabs(start, width int) {
 }
 
 func (a *App) drawComparisonTabs(start, y, width int) {
-	a.drawTabList(0, rect{start, y, width, 1}, a.docs, nil, true, true, false)
+	a.drawTabList(0, rect{start, y, width, 1}, a.docs, nil, true, true, a.settingsTabOpen(), false)
 }
 
 func (a *App) drawPaneTabs(p *pane) {
@@ -105,47 +105,86 @@ func (a *App) drawPaneTabs(p *pane) {
 		}
 	}
 
-	isFocusedPane := p.ID == a.activeEditorID && (a.focus == "editor" || len(a.editorPanes()) == 1)
+	isFocusedPane := p.ID == a.activeEditorID && (a.focus == "editor" || a.focus == "settings" || a.focus == "settingsSearch" || len(a.editorPanes()) == 1)
 	includeComparison := a.comparison != nil && p.ID == a.activeEditorID
-	a.drawTabList(p.ID, rect{r.X, r.Y, max(0, tabLimit-r.X), 1}, p.Tabs, p.ActiveDoc, isFocusedPane, includeComparison, true)
+	includeSettings := a.settingsTabOpenInPane(p.ID)
+	a.drawTabList(p.ID, rect{r.X, r.Y, max(0, tabLimit-r.X), 1}, p.Tabs, p.ActiveDoc, isFocusedPane, includeComparison, includeSettings, true)
 }
 
-func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, activeDoc *editor.Document, focusedPane, includeComparison, trackScroll bool) {
+func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, activeDoc *editor.Document, focusedPane, includeComparison, includeSettings, trackScroll bool) {
 	if bar.W <= 0 || bar.H <= 0 {
 		return
 	}
-	docs := append([]*editor.Document(nil), docList...)
-	if includeComparison && a.comparison != nil {
-		docs = append(docs, nil)
+	type tabEntry struct {
+		doc     *editor.Document
+		special string // "" | "diff" | "settings"
 	}
-	if len(docs) == 0 {
+	entries := make([]tabEntry, 0, len(docList)+2)
+	for _, d := range docList {
+		entries = append(entries, tabEntry{doc: d})
+	}
+	if includeComparison && a.comparison != nil {
+		entries = append(entries, tabEntry{special: "diff"})
+	}
+	if includeSettings && a.settingsTabOpen() {
+		entries = append(entries, tabEntry{special: "settings"})
+	}
+	if len(entries) == 0 {
 		return
 	}
-	name := func(d *editor.Document) string {
-		if d == nil {
+	settingsActiveHere := !a.comparing() && ((paneID == 0 && a.settingsTabActive()) || (paneID != 0 && a.settingsTabActive() && a.settingsTabHostPaneID() == paneID))
+	settingsGlyph := a.actionIcon("app.settings", "Settings")
+	if settingsGlyph == "" {
+		settingsGlyph = "⚙"
+	}
+	name := func(e tabEntry) string {
+		switch e.special {
+		case "diff":
 			return "Diff · " + filepath.Base(a.comparison.Pair.Path)
+		case "settings":
+			return "Settings"
+		default:
+			return e.doc.Name()
 		}
-		return d.Name()
 	}
-	path := func(d *editor.Document) string {
-		if d != nil {
-			return d.Path
+	path := func(e tabEntry) string {
+		if e.doc != nil {
+			return e.doc.Path
 		}
-		return a.comparison.Pair.Path
+		if e.special == "diff" && a.comparison != nil {
+			return a.comparison.Pair.Path
+		}
+		return ""
 	}
-	twidth := func(d *editor.Document) int {
-		return min(bar.W, 28, text.Width(name(d), 4)+6+a.fileIconSpan(path(d), false, false))
+	iconSpan := func(e tabEntry) int {
+		if e.special == "settings" {
+			return text.Width(settingsGlyph, 4) + 1
+		}
+		return a.fileIconSpan(path(e), false, false)
+	}
+	twidth := func(e tabEntry) int {
+		return min(bar.W, 28, text.Width(name(e), 4)+6+iconSpan(e))
+	}
+	isActive := func(e tabEntry) bool {
+		switch e.special {
+		case "diff":
+			return a.comparing()
+		case "settings":
+			return settingsActiveHere
+		default:
+			return !a.comparing() && !settingsActiveHere && e.doc == activeDoc
+		}
 	}
 	activeIndex := 0
-	for i, d := range docs {
-		if d == nil && a.comparing() || d != nil && !a.comparing() && d == activeDoc {
+	for i, e := range entries {
+		if isActive(e) {
 			activeIndex = i
 		}
 	}
 	first := 0
 	if trackScroll {
 		if p := a.findPane(paneID); p != nil {
-			first = max(0, min(p.TabScroll, max(0, len(docs)-1)))
+			first = max(0, min(p.TabScroll, max(0, len(entries)-1)))
 		}
 	}
 	if activeIndex < first {
@@ -155,7 +194,7 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 	for first < activeIndex {
 		used := 0
 		for i := first; i <= activeIndex; i++ {
-			used += twidth(docs[i])
+			used += twidth(entries[i])
 		}
 		if used <= bar.W {
 			break
@@ -165,8 +204,8 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 	// If there is spare room on the right, pull earlier tabs back in.
 	for first > 0 {
 		used := 0
-		for i := first - 1; i < len(docs); i++ {
-			used += twidth(docs[i])
+		for i := first - 1; i < len(entries); i++ {
+			used += twidth(entries[i])
 		}
 		if used <= bar.W {
 			first--
@@ -187,9 +226,10 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 		x++
 	}
 	overflowRight := false
-	for idx := first; idx < len(docs); idx++ {
-		d := docs[idx]
-		tw := twidth(d)
+	for idx := first; idx < len(entries); idx++ {
+		e := entries[idx]
+		d := e.doc
+		tw := twidth(e)
 		if x+tw > endX {
 			if idx == first && endX-x >= 5 {
 				tw = endX - x
@@ -198,7 +238,7 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 				break
 			}
 		}
-		active := d == nil && a.comparing() || d != nil && !a.comparing() && d == activeDoc
+		active := isActive(e)
 		font := a.fontDisplay()
 		style := a.chrome.Foreground(a.colors.muted)
 		if active {
@@ -216,12 +256,25 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 				a.put(x, bar.Y, 1, "▎", style.Foreground(a.colors.border))
 			}
 		}
-		n := a.drawTabFileIcon(x+2, bar.Y, max(0, tw-6), path(d), false, false, style)
+		n := 0
+		if e.special == "settings" {
+			gw := text.Width(settingsGlyph, 4)
+			if max(0, tw-6) >= gw+1 {
+				gStyle := style
+				if active {
+					gStyle = style.Foreground(a.accent.GetForeground())
+				}
+				a.put(x+2, bar.Y, gw, settingsGlyph, gStyle)
+				n = gw + 1
+			}
+		} else {
+			n = a.drawTabFileIcon(x+2, bar.Y, max(0, tw-6), path(e), false, false, style)
+		}
 		labelStyle := style
 		if d != nil && d == a.preview {
 			labelStyle = stylePreviewTab(labelStyle, a.colors.muted, font)
 		}
-		a.put(x+2+n, bar.Y, max(0, tw-6-n), fitLabel(name(d), max(0, tw-6-n)), labelStyle)
+		a.put(x+2+n, bar.Y, max(0, tw-6-n), fitLabel(name(e), max(0, tw-6-n)), labelStyle)
 		if d != nil && d.Dirty() && tw >= 6 {
 			a.put(x+tw-4, bar.Y, 1, "•", style.Foreground(a.accent.GetForeground()))
 		}
@@ -229,7 +282,7 @@ func (a *App) drawTabList(paneID int, bar rect, docList []*editor.Document, acti
 			a.put(x+tw-2, bar.Y, 1, "×", style.Foreground(a.colors.muted))
 		}
 		hitRect := rect{x, bar.Y, tw, 1}
-		a.registerPaneTab(paneTabHit{rect: hitRect, PaneID: paneID, Doc: d})
+		a.registerPaneTab(paneTabHit{rect: hitRect, PaneID: paneID, Doc: d, Special: e.special})
 		x += tw
 	}
 	if overflowRight && endX > bar.X {
@@ -247,7 +300,7 @@ func (a *App) toggleZenMode() {
 		a.sidebar = false
 		a.panelVisible = false
 		if sidebarFocus(a.focus) || a.focus == "terminal" || a.focus == "problems" {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 		a.notify("Zen Mode enabled · Ctrl+K Z to exit")
 		return

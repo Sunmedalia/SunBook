@@ -609,3 +609,43 @@ func TestCopyModeNativeSheetSettingsPersistValidateAndDoctor(t *testing.T) {
 		t.Fatal("expected Load to reject invalid copyModeNativeSheet value")
 	}
 }
+
+func TestSaveEditorAndTerminalNumericSettingsPersistAndValidate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"theme":{"name":"nord"},"shell":"/bin/sh"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SaveTabSize(path, 0); err == nil {
+		t.Fatal("expected SaveTabSize(0) to fail")
+	}
+	if err := SaveTabSize(path, 17); err == nil {
+		t.Fatal("expected SaveTabSize(17) to fail")
+	}
+	if err := SaveTabSize(path, 2); err != nil {
+		t.Fatalf("SaveTabSize(2) failed: %v", err)
+	}
+	if err := SaveInsertSpaces(path, false); err != nil {
+		t.Fatalf("SaveInsertSpaces(false) failed: %v", err)
+	}
+	if err := SaveTerminalScrollback(path, 100); err == nil {
+		t.Fatal("expected SaveTerminalScrollback(100) to fail")
+	}
+	if err := SaveTerminalScrollback(path, 200000); err == nil {
+		t.Fatal("expected SaveTerminalScrollback(200000) to fail")
+	}
+	if err := SaveTerminalScrollback(path, 25000); err != nil {
+		t.Fatalf("SaveTerminalScrollback(25000) failed: %v", err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.TabSize != 2 || loaded.InsertSpaces || loaded.TerminalScrollback != 25000 {
+		t.Fatalf("unexpected persisted values: tabSize=%d insertSpaces=%v scrollback=%d", loaded.TabSize, loaded.InsertSpaces, loaded.TerminalScrollback)
+	}
+	if loaded.Theme.Name != "nord" || loaded.Shell != "/bin/sh" {
+		t.Fatalf("saving settings clobbered unrelated keys: theme=%q shell=%q", loaded.Theme.Name, loaded.Shell)
+	}
+}

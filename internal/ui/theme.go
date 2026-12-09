@@ -332,6 +332,9 @@ func (a *App) applyTheme(theme config.Theme) {
 		c.Highlights = [2][]tokenSpan{}
 		a.rehighlightComparison(c)
 	}
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 }
 
 func (a *App) rehighlightComparison(c *gitComparison) {

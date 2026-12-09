@@ -112,7 +112,7 @@ type editorFindState struct {
 type editorFindOverlay struct{}
 
 func (editorFindOverlay) Active(a *App) bool {
-	return a.editorFind != nil && a.modal == nil && !a.comparing() && !a.reviewingAgent()
+	return a.editorFind != nil && a.modal == nil && !a.comparing() && !a.reviewingAgent() && !a.settingsTabActive()
 }
 
 func (editorFindOverlay) Render(a *App) {

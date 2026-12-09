@@ -85,24 +85,24 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 		}),
 	}
 
-	// Open Settings and verify Check for Updates entry is appended after PR #40's
+	// Open Settings tab and verify Check for Updates entry is appended after PR #40's
 	// Markdown Preview Sync Scroll while keeping indices 0..5 intact.
 	a.settings()
-	if a.modal == nil || a.modal.Title != "Settings" {
-		t.Fatal("failed to open Settings")
+	if !a.settingsTabActive() {
+		t.Fatal("failed to open Settings tab")
 	}
-	if a.modal.Items[0].Label != "Theme…" || a.modal.Items[5].Label != "Word Wrap…" {
-		t.Fatalf("Settings 0..5 altered: %+v", a.modal.Items)
+	if a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[5].Label != "Word Wrap…" {
+		t.Fatalf("Settings 0..5 altered: %+v", a.settingsTab.AllEntries)
 	}
-	last := a.modal.Items[len(a.modal.Items)-1]
+	last := a.settingsTab.AllEntries[len(a.settingsTab.AllEntries)-1]
 	if last.Label != "Check for Updates…" {
 		t.Fatalf("expected Check for Updates… at end of Settings, got %q", last.Label)
 	}
-	prev := a.modal.Items[len(a.modal.Items)-2]
+	prev := a.settingsTab.AllEntries[len(a.settingsTab.AllEntries)-2]
 	if prev.Label != "Markdown Preview Sync Scroll" {
 		t.Fatalf("expected Markdown Preview Sync Scroll immediately before Check for Updates…, got %q", prev.Label)
 	}
-	last.Action()
+	last.OnOpen()
 
 	if !drainUpdates(a, 2*time.Second, func() bool { return !a.updater.loading && a.updater.releaseFresh && a.updater.release != nil }) {
 		t.Fatal("timed out waiting for async update check")

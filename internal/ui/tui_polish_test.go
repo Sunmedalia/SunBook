@@ -543,10 +543,10 @@ func TestZenModeToggleRestoresChromeAndPreservesInvariants(t *testing.T) {
 		t.Fatalf("first command must remain file.new, got %+v", a.commands[0])
 	}
 	a.settings()
-	if a.modal == nil || len(a.modal.Items) < 6 || a.modal.Items[0].Label != "Theme…" || a.modal.Items[5].Label != "Word Wrap…" {
-		t.Fatalf("Settings modal indices 0..5 altered: %+v", a.modal.Items)
+	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < 6 || a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[5].Label != "Word Wrap…" {
+		t.Fatalf("Settings tab indices 0..5 altered: %+v", a.settingsTab)
 	}
-	a.modal = nil
+	a.closeSettingsTab()
 
 	a.sidebar = true
 	a.panelVisible = true

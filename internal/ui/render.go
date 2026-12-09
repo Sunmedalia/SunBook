@@ -105,16 +105,16 @@ func (a *App) layout() {
 	}
 
 	if sidebarFocus(a.focus) && side == 0 {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	if (a.focus == "acp" || a.focus == "acpInput") && (a.acp == nil || !a.acp.open || a.acp.panelRect.W == 0) {
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	}
 	if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
-		a.focus = "editor"
 		if ed := a.activeEditorPane(); ed != nil {
 			a.activePaneID = ed.ID
 		}
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 func (a *App) flushScreen() {
@@ -210,7 +210,9 @@ func (a *App) draw() {
 				if !zenEditor && p.TabBarRect.H > 0 {
 					a.drawPaneTabs(p)
 				}
-				if a.pluginPreview() != nil && p.ID == a.activeEditorID {
+				if a.settingsTabActiveInPane(p) {
+					a.drawSettingsTab(p)
+				} else if a.pluginPreview() != nil && p.ID == a.activeEditorID {
 					a.drawPluginSplitForPane(p)
 				} else {
 					if p.HeaderRect.H > 0 {
@@ -309,6 +311,12 @@ func (a *App) draw() {
 		}
 		if a.reviewingAgent() && a.focus == "agentReviewEdit" {
 			hint = "Agent Review (In-Place Edit) · Type to edit live buffer · Ctrl+Z Undo · Ctrl+S Save · Esc Return to Review"
+		}
+		if a.focus == "settings" {
+			hint = "Settings · ↑/↓ Select · Space/←/→ Change · Enter Open/Toggle · Tab/1-6 Category · / Search · m Modified · r Reset · e JSON · f Expand · Esc Close"
+		}
+		if a.focus == "settingsSearch" {
+			hint = "Settings Search · Type to filter all categories · Enter/↓ Results · Ctrl+U Clear · Esc Done"
 		}
 		if a.copyMode {
 			hint = "Copy Mode · Drag / 2x / 3x inside content boxes to select & copy · Ctrl+C / Right-click / Enter re-copy · " + a.copyModeToggleHint() + " / Esc exit"

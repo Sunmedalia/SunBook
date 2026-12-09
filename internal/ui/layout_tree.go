@@ -161,8 +161,9 @@ type paneDivider struct {
 
 type paneTabHit struct {
 	rect
-	PaneID int
-	Doc    *editor.Document // nil represents the Git comparison tab
+	PaneID  int
+	Doc     *editor.Document // nil represents a special tab (diff or settings)
+	Special string           // "" (doc) | "diff" | "settings"
 }
 
 type paneActionHit struct {
@@ -381,7 +382,11 @@ func (a *App) setActivePane(p *pane) bool {
 	switch p.Kind {
 	case paneEditor:
 		a.activeEditorID = p.ID
-		a.focus = "editor"
+		if a.settingsTabActiveInPane(p) {
+			a.focus = "settings"
+		} else {
+			a.focus = "editor"
+		}
 		if a.panelMaximized {
 			a.panelMaximized = false
 			if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
@@ -529,6 +534,9 @@ func (a *App) removePaneNode(targetID int) bool {
 	if a.hoverDivider == parent {
 		a.hoverDivider = nil
 	}
+	if a.settingsTab != nil && a.settingsTab.Open && a.settingsTab.PaneID == targetID {
+		a.closeSettingsTab()
+	}
 	if a.activeEditorID == targetID {
 		eds := a.editorPanes()
 		if len(eds) > 0 {
@@ -538,7 +546,7 @@ func (a *App) removePaneNode(targetID int) bool {
 	if a.activePaneID == targetID {
 		a.activePaneID = a.activeEditorID
 		if p := a.findPane(a.activePaneID); p != nil && p.Kind == paneEditor {
-			a.focus = "editor"
+			a.focus = a.activeEditorPaneFocus()
 		}
 	}
 	return true
@@ -843,7 +851,7 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 		if mp == nil || mp.Hidden || (mp.isPanel() && !allowPanels) {
 			a.maximizedPaneID = 0
 			a.panelMaximized = false
-		} else if mp.isPanel() && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown") {
+		} else if mp.isPanel() && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown" || a.focus == "settings" || a.focus == "settingsSearch") {
 			a.maximizedPaneID = 0
 			a.panelMaximized = false
 		}

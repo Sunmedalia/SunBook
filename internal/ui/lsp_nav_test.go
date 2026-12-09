@@ -678,15 +678,15 @@ func TestHardConstraintsToolbarCommandsAndSettingsPreserved(t *testing.T) {
 		}
 	}
 
-	// 3. Settings modal indices 0..5 must remain intact.
+	// 3. Settings indices 0..5 must remain intact.
 	a.settings()
 	wantSettings := []string{"Theme…", "File Icons…", "Button & Sidebar Icons…", "Plugin Settings…", "Plugins…", "Word Wrap…"}
-	if a.modal == nil || len(a.modal.Items) < len(wantSettings) {
-		t.Fatalf("unexpected Settings items: %+v", a.modal)
+	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < len(wantSettings) {
+		t.Fatalf("unexpected Settings entries: %+v", a.settingsTab)
 	}
 	for i, want := range wantSettings {
-		if a.modal.Items[i].Label != want {
-			t.Fatalf("Settings[%d] = %q, want %q", i, a.modal.Items[i].Label, want)
+		if a.settingsTab.AllEntries[i].Label != want {
+			t.Fatalf("Settings[%d] = %q, want %q", i, a.settingsTab.AllEntries[i].Label, want)
 		}
 	}
 }

@@ -524,12 +524,12 @@ func TestCommandAndSettingsOrderingInvariants(t *testing.T) {
 		"Plugins…",
 		"Word Wrap…",
 	}
-	if a.modal == nil || len(a.modal.Items) < len(wantSettings) {
-		t.Fatalf("unexpected settings modal items: %+v", a.modal)
+	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < len(wantSettings) {
+		t.Fatalf("unexpected settings tab entries: %+v", a.settingsTab)
 	}
 	for i, label := range wantSettings {
-		if a.modal.Items[i].Label != label {
-			t.Fatalf("settings[%d] = %q, want %q", i, a.modal.Items[i].Label, label)
+		if a.settingsTab.AllEntries[i].Label != label {
+			t.Fatalf("settings[%d] = %q, want %q", i, a.settingsTab.AllEntries[i].Label, label)
 		}
 	}
 }

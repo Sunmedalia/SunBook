@@ -138,35 +138,38 @@ func TestCompactUISettingTogglesPersistsAndRestoresFullLabels(t *testing.T) {
 	a.panelWidth = 80
 	a.draw()
 
-	// Open Settings and toggle Compact UI off.
+	// Open Settings tab and toggle Compact UI off in-place.
 	clickCommand(t, a, "app.settings")
-	if a.modal == nil || a.modal.Title != "Settings" {
-		t.Fatal("did not open Settings modal")
+	if !a.settingsTabActive() {
+		t.Fatal("did not open Settings tab")
 	}
 	idx := -1
-	for i, it := range a.modal.Visible {
+	for i, it := range a.settingsTab.Visible {
 		if it.Label == "Compact UI" {
 			idx = i
 			break
 		}
 	}
 	if idx < 0 {
-		t.Fatalf("Settings missing Compact UI item: %+v", a.modal.Visible)
+		t.Fatalf("Settings missing Compact UI item: %+v", a.settingsTab.Visible)
 	}
-	if !strings.HasPrefix(a.modal.Visible[idx].Detail, "On") {
-		t.Fatalf("expected Compact UI detail On, got %q", a.modal.Visible[idx].Detail)
+	if !strings.HasPrefix(a.settingsTab.Visible[idx].Detail, "On") {
+		t.Fatalf("expected Compact UI detail On, got %q", a.settingsTab.Visible[idx].Detail)
 	}
-	a.modal.Selected = idx
-	a.modalAccept()
+	a.settingsTab.Selected = idx
+	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.cfg.CompactUI {
 		t.Fatal("expected Compact UI to toggle off")
+	}
+	if !a.settingsTabActive() {
+		t.Fatal("toggling Compact UI should keep the Settings tab open")
 	}
 	loaded, err := config.Load(a.cfg.FilePath)
 	if err != nil || loaded.CompactUI || loaded.TabSize != 2 {
 		t.Fatalf("Compact UI=false did not persist cleanly: cfg=%+v err=%v", loaded, err)
 	}
 
-	// Full labels return when Compact UI is off.
+	// Full labels return live on toolbar and right-docked panel header while Settings tab stays open.
 	a.draw()
 	if _, got, ok := readButtonText(a, "view.split", 0); !ok || !strings.Contains(got, "Split") {
 		t.Fatalf("expected Split text when Compact UI off, got ok=%v %q", ok, got)

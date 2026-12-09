@@ -226,7 +226,7 @@ func (a *App) gitLogKey(e *tcell.EventKey, name string) {
 	case "tab", "shift+tab":
 		a.focus = "git"
 	case "escape":
-		a.focus = "editor"
+		a.focus = a.activeEditorPaneFocus()
 	case "f5":
 		a.refreshGit()
 		a.refreshGitLog()

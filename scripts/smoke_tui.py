@@ -339,8 +339,8 @@ def main():
                                  ("github-light", "GitHub Light"), ("auto", "Auto"),
                                  ("terminal-default", "Terminal Default"), ("sunbook", "SunBook")]:
                 clear_output()
-                click(3, 29)  # Settings gear: Theme is the first entry.
-                wait_for(lambda: has_text(b"Settings"), "theme Settings entry")
+                click(3, 29)  # Settings gear: opens/focuses Settings tab with Theme as the first entry.
+                wait_for(lambda: "Settings" in screen.text and "Theme…" in screen.text, "theme Settings entry")
                 clear_output()
                 os.write(master, b"\r")
                 wait_for(lambda: has_text(b"Gruvbox"), "theme picker lists presets")
@@ -369,7 +369,7 @@ def main():
 
             clear_output()
             click(3, 29)  # Settings gear -> Theme…
-            wait_for(lambda: has_text(b"Settings"), "theme preview Settings entry")
+            wait_for(lambda: "Settings" in screen.text and "Theme…" in screen.text, "theme preview Settings entry")
             clear_output()
             os.write(master, b"\r")
             wait_for(lambda: has_text(b"Gruvbox"), "theme preview picker opens")
@@ -449,11 +449,12 @@ def main():
                      and screen.bgs.get((row[0], row[1])) == ("rgb", 18, 18, 18),
                      "Auto preview refreshes live when host terminal switches light to dark")
 
-            # Esc closes preview without changing active SunBook theme or saved config.
+            # Esc closes preview without changing active SunBook theme or saved config,
+            # returning directly to the open Settings workspace tab.
             clear_output()
             os.write(master, b"\x1b")
-            wait_for(lambda: "Color Theme" not in screen.text and has_text(b"\x1b[?25h"),
-                     "Esc cancels Auto preview cleanly")
+            wait_for(lambda: "Color Theme" not in screen.text and "Filter settings" in screen.text,
+                     "Esc cancels Auto preview cleanly and returns to Settings tab")
             after_esc = json.loads(config.read_text())
             if after_esc.get("theme", {}).get("name") != "sunbook" or after_esc.get("shell") != "/bin/sh":
                 raise AssertionError(f"Auto preview cancel altered saved config: {after_esc!r}")
@@ -461,12 +462,12 @@ def main():
                 raise AssertionError("Auto preview cancel did not keep active SunBook theme background")
 
             # Settings live icon preview supports Auto, Nerd Font, Expressive, and Classic and persists each selection.
+            # Settings tab stays open at Theme (index 0); move down once to File Icons (index 1).
+            clear_output()
+            os.write(master, b"\x1b[B")
             for icon_theme, arrows in [("classic", b"\x1b[B\x1b[B\x1b[B"), ("expressive", b"\x1b[A"), ("nerd", b"\x1b[A"), ("auto", b"\x1b[A")]:
                 clear_output()
-                click(3, 29)  # Bottom-left Settings gear at 110x32.
-                wait_for(lambda: has_text(b"Settings"), "Settings opens from activity gear")
-                clear_output()
-                os.write(master, b"\x1b[B\r")  # File Icons is below Theme.
+                os.write(master, b"\r")
                 wait_for(lambda: has_text(b"File Icon Theme") and has_text(b"FILES & SEMANTIC FOLDERS"),
                          "file icon picker opens with live split preview")
                 os.write(master, arrows + b"\r")
@@ -478,6 +479,27 @@ def main():
             saved_icons = json.loads(config.read_text())
             if saved_icons.get("activityIcons") != "auto" or saved_icons.get("theme", {}).get("name") != "sunbook":
                 raise AssertionError("file icons overwrote theme or button icons")
+
+            # Settings workspace tab: category switching, search, in-place stepper + reset, and Esc close back to editor.
+            clear_output()
+            os.write(master, b"3")  # Switch to Editor category tab.
+            wait_for(lambda: "Tab Size" in screen.text and "Auto-Pairs" in screen.text,
+                     "Editor category tab renders core editor settings")
+            os.write(master, b"/")
+            paste("tabSize")
+            os.write(master, b"\r\x1b[D")  # Enter list, step Tab Size down from 4 -> 3 in place.
+            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 3,
+                     "Settings tab steps tabSize in-place and persists")
+            os.write(master, b"r")  # Reset Tab Size back to default 4.
+            wait_for(lambda: json.loads(config.read_text()).get("tabSize") == 4,
+                     "Settings tab resets tabSize back to default")
+            clear_output()
+            os.write(master, b"\x1b")  # First Esc clears search query while staying in Settings tab.
+            wait_for(lambda: "Filter settings" in screen.text, "First Esc clears Settings search query")
+            clear_output()
+            os.write(master, b"\x1b")  # Second Esc closes Settings tab cleanly back to editor.
+            wait_for(lambda: "Filter settings" not in screen.text and has_text(b"\x1b[?25h"),
+                     "Esc closes Settings tab cleanly and restores editor cursor")
 
             # New lives in Explorer (and Ctrl+N globally), not duplicated on the top toolbar.
             if find_cell("\uea7f", row=0) is not None:

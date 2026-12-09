@@ -201,6 +201,9 @@ func (a *App) copyModeNativeSheetLabel() string {
 }
 
 func (a *App) refreshSettingsCopyModeNativeSheet() {
+	if a.settingsTabOpen() {
+		a.refreshSettingsTab()
+	}
 	m := a.modal
 	if modalKindOf(m) != modalKindSettings {
 		return

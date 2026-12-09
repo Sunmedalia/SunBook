@@ -8,67 +8,7 @@ import (
 )
 
 func (a *App) settings() {
-	theme := a.cfg.Theme.Name
-	if preset, ok := config.FindTheme(theme); ok {
-		theme = preset.Label
-	} else if theme == "" {
-		theme = "Custom"
-	}
-	files := a.fileIconsSummary()
-	buttons := a.activityIconsSummary()
-	wrap := "Off"
-	if a.cfg.WordWrap == "on" {
-		wrap = "On"
-	}
-	fontDisplay := a.fontDisplayPreset().Label
-	compSummary := "Auto"
-	if !a.cfg.AutoTriggerCompletion() {
-		compSummary = "Manual"
-	}
-	if a.cfg.LocalCompletionFallback() {
-		compSummary += " · Local"
-	}
-	if a.cfg.InlineCompletionEnabled() && len(a.inlineCompletionProviders()) > 0 {
-		compSummary += " · Inline"
-	}
-	inlayLabel := "On"
-	if !a.inlayHintsEnabled() {
-		inlayLabel = "Off"
-	}
-	overviewLabel := "On"
-	if !a.cfg.OverviewRulerEnabled() {
-		overviewLabel = "Off"
-	}
-	stickyLabel := fmt.Sprintf("On · max %d lines", a.cfg.EffectiveStickyScrollMaxLines())
-	if !a.cfg.StickyScrollEnabled() {
-		stickyLabel = "Off"
-	}
-	mdSyncLabel := "On"
-	if !a.markdownPreviewSyncScrollEnabled() {
-		mdSyncLabel = "Off"
-	}
-	a.setModal(&modal{Kind: modalKindSettings, Title: "Settings", Compact: true, Hint: "↑/↓ choose · Enter opens · Esc closes",
-		Items: []item{
-			{Label: "Theme…", Detail: theme, Action: a.chooseTheme},
-			{Label: "File Icons…", Detail: files, Action: a.chooseFileIcons},
-			{Label: "Button & Sidebar Icons…", Detail: buttons, Action: a.chooseActionIcons},
-			{Label: "Plugin Settings…", Detail: "Configure installed plugins", Action: a.configurePlugins},
-			{Label: "Plugins…", Detail: "Install, enable and inspect health", Action: func() { a.showSidebar("Plugins"); a.refreshPlugins() }},
-			{Label: "Word Wrap…", Detail: wrap, Action: a.toggleWordWrap},
-			{Label: "Font Display…", Detail: fontDisplay, Action: a.chooseFontDisplay},
-			{Label: "Mouse Capture", Detail: a.mouseCaptureLabel(), Action: a.toggleMouseCapture},
-			{Label: "Copy Mode Native Sheet…", Detail: a.copyModeNativeSheetLabel(), Action: a.chooseCopyModeNativeSheet},
-			{Label: "Compact UI", Detail: a.compactUILabel(), Action: a.toggleCompactUI},
-			{Label: "Remote-SSH…", Detail: "Server download: " + a.cfg.SSH.ServerDownload, Action: a.remoteSettingsMenu},
-			{Label: "ACP Agents & Review…", Detail: a.acpSettingsSummary(), Action: a.acpSettingsMenu},
-			{Label: "Code Completion…", Detail: compSummary, Action: a.completionSettingsMenu},
-			{Label: "Inlay Hints", Detail: inlayLabel, Action: a.toggleInlayHints},
-			{Label: "Scrollbar Overview Ruler", Detail: overviewLabel, Action: a.toggleOverviewRuler},
-			{Label: "Sticky Scroll…", Detail: stickyLabel, Action: a.stickyScrollSettingsMenu},
-			{Label: "Tools & Language Servers…", Detail: a.toolsSettingsSummary(), Action: a.openToolsManager},
-			{Label: "Markdown Preview Sync Scroll", Detail: mdSyncLabel, Action: a.toggleMarkdownPreviewSyncScroll},
-			{Label: "Check for Updates…", Detail: a.appUpdateSummary(), Action: a.openAppUpdater},
-		}})
+	a.openSettingsTab()
 }
 
 func (a *App) acpSettingsSummary() string {
@@ -200,10 +140,12 @@ func (a *App) toggleCompactUI() {
 	if a.cfg.FilePath != "" {
 		if err := config.SaveCompactUI(a.cfg.FilePath, a.cfg.CompactUI); err != nil {
 			a.notify("Compact UI " + state + " (could not save: " + err.Error() + ")")
+			a.refreshSettingsTab()
 			return
 		}
 	}
 	a.notify("Compact UI: " + state)
+	a.refreshSettingsTab()
 }
 
 func (a *App) toggleWordWrap() {
@@ -223,10 +165,12 @@ func (a *App) toggleWordWrap() {
 	if a.cfg.FilePath != "" {
 		if err := config.SaveWordWrap(a.cfg.FilePath, a.cfg.WordWrap); err != nil {
 			a.notify("Word Wrap " + a.cfg.WordWrap + " (could not save: " + err.Error() + ")")
+			a.refreshSettingsTab()
 			return
 		}
 	}
 	a.notify("Word Wrap: " + a.cfg.WordWrap)
+	a.refreshSettingsTab()
 }
 
 func (a *App) toggleFold() {
@@ -415,7 +359,9 @@ func (a *App) rememberIcons(message string) {
 	}
 	if a.iconCaps.ExplicitOverride {
 		a.notify(message + " (saved; " + a.iconCaps.Reason + " active in this session)")
+		a.refreshSettingsTab()
 		return
 	}
 	a.notify(message)
+	a.refreshSettingsTab()
 }
