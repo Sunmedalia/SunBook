@@ -95,6 +95,9 @@ func (a *App) jump(path string, line, col int) {
 		a.showError(e)
 		return
 	}
+	if a.inADEMode() {
+		a.adeEnsureStage(adeStageCode)
+	}
 	b := a.view().Doc.Buffer
 	line = max(0, min(line, b.LineCount()-1))
 	a.view().Set(b.LineStart(line)+min(col, len(b.Line(line))), false)

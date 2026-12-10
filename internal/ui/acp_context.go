@@ -103,9 +103,13 @@ func (a *App) collectACPContextBlocks(userPrompt string, embeddedContextSupporte
 
 	// Workspace header context so the agent always knows root, OS, & remote host context.
 	ws := a.workspace()
+	effRoot := a.root
+	if lane := a.laneForACPState(a.acp); lane != nil {
+		effRoot = lane.effectiveRoot(a.root)
+	}
 	var meta strings.Builder
 	meta.WriteString("Workspace root: ")
-	meta.WriteString(a.root)
+	meta.WriteString(effRoot)
 	if t := ws.Target(); t.IsRemote {
 		meta.WriteString(" (Remote SSH: " + t.Authority())
 		if t.OS != "" {

@@ -44,6 +44,9 @@ func isNativeAgentID(id string) bool {
 // an atomic so a trust toggle takes effect immediately for an in-flight turn.
 type uiAgentHost struct {
 	app       *App
+	laneID    int
+	laneTitle string
+	targetACP *acpState
 	seq       uint64
 	root      string
 	agentName string
@@ -61,10 +64,21 @@ type uiAgentHost struct {
 func newUIAgentHost(a *App, seq uint64, agentName string, bridge *acpHostBridge) *uiAgentHost {
 	ws := a.workspace()
 	target := ws.Target()
+	root := a.root
+	laneID := 0
+	laneTitle := ""
+	if lane := a.laneForACPState(a.acp); lane != nil {
+		laneID = lane.ID
+		laneTitle = a.laneDisplayName(lane)
+		root = lane.effectiveRoot(a.root)
+	}
 	h := &uiAgentHost{
 		app:       a,
+		laneID:    laneID,
+		laneTitle: laneTitle,
+		targetACP: a.acp,
 		seq:       seq,
-		root:      a.root,
+		root:      root,
 		agentName: agentName,
 		bridge:    bridge,
 		ws:        ws,
@@ -299,12 +313,25 @@ func (h *uiAgentHost) WriteWorkspaceTextChecked(ctx context.Context, absPath, co
 	doneCh := make(chan struct{}, 1)
 	h.app.post(func() {
 		defer func() { doneCh <- struct{}{} }()
-		h.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, agentName, savedState)
-		if h.app.agentReview != nil && h.app.agentReview.Session != nil {
-			if rf := h.app.agentReview.Session.FileByPath(h.app.canonicalReviewPath(resolved)); rf != nil {
-				rf.Source = review.SourceNativeAgent
+		h.app.withACPSession(h.targetACP, func() {
+			conflictNotice := h.app.checkSharedLaneWriteConflict(resolved, h.laneID, h.laneTitle)
+			h.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, agentName, savedState)
+			if h.app.agentReview != nil && h.app.agentReview.Session != nil {
+				if rf := h.app.agentReview.Session.FileByPath(h.app.canonicalReviewPath(resolved)); rf != nil {
+					rf.Source = review.SourceNativeAgent
+					if conflictNotice != "" {
+						rf.ExternalConflict = true
+					}
+				}
+				if conflictNotice != "" && h.app.agentReview.Active {
+					h.app.rebuildReviewRows()
+				}
 			}
-		}
+			if conflictNotice != "" {
+				h.app.appendACPSystemBlockKind("error", conflictNotice)
+				h.app.notify(conflictNotice)
+			}
+		})
 	})
 	select {
 	case <-doneCh:
@@ -813,10 +840,14 @@ func (a *App) nativeSessionStaleReason() string {
 	if st == nil || st.nativeSession == nil {
 		return ""
 	}
+	expectedRoot := a.root
+	if lane := a.laneForACPState(st); lane != nil {
+		expectedRoot = lane.effectiveRoot(a.root)
+	}
 	switch {
 	case st.nativeHost == nil:
 		return "session host missing"
-	case st.nativeHost.root != a.root:
+	case st.nativeHost.root != expectedRoot:
 		return "workspace changed"
 	case a.readOnly || st.nativeHost.ReadOnly():
 		return "workspace trust changed"
@@ -885,15 +916,17 @@ func (a *App) onNativeAgentConfigReloaded() {
 		}
 		statuses := sess.MCPStatus()
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
-				return
-			}
-			a.acp.mcpAppliedRev = rev
-			a.acp.mcpStatuses = statuses
-			for _, n := range notes {
-				a.appendACPSystemBlockKind("mcp", n)
-			}
-			a.invalidate()
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
+					return
+				}
+				a.acp.mcpAppliedRev = rev
+				a.acp.mcpStatuses = statuses
+				for _, n := range notes {
+					a.appendACPSystemBlockKind("mcp", n)
+				}
+				a.invalidate()
+			})
 		})
 	}()
 	if !fingerprintChanged {
@@ -973,10 +1006,22 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	}
 
 	agName := "SunBook Native"
+	lane := a.laneForACPState(st)
+	root := a.root
+	laneID := 0
+	laneTitle := ""
+	if lane != nil {
+		root = lane.effectiveRoot(a.root)
+		laneID = lane.ID
+		laneTitle = a.laneDisplayName(lane)
+	}
 	bridge := &acpHostBridge{
 		app:       a,
+		targetACP: st,
+		laneID:    laneID,
+		laneTitle: laneTitle,
 		seq:       seq,
-		root:      a.root,
+		root:      root,
 		agentName: agName,
 		agentCfg: config.AgentConfig{
 			Name:                 agName,
@@ -987,9 +1032,9 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 	host := newUIAgentHost(a, seq, agName, bridge)
 	host.secretEnv = agent.ProviderSecretEnvNames(naCfg)
 
-	wsKey := a.workspace().SessionKey(a.root)
+	wsKey := a.workspace().SessionKey(root)
 	if wsKey == "" {
-		wsKey = a.root
+		wsKey = root
 	}
 	sessDir := ""
 	cpDir := ""
@@ -1019,10 +1064,13 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 		Host:                host,
 		OnEvent: func(ev harness.Event) {
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq {
-					return
-				}
-				a.applyNativeAgentEvent(ev)
+				a.withACPSession(st, func() {
+					if a.acp == nil || a.acp.connectSeq != seq {
+						return
+					}
+					a.applyNativeAgentEvent(ev)
+					a.touchADELaneActivity(st, ev.IsError)
+				})
 			})
 		},
 	})
@@ -1093,15 +1141,17 @@ func (a *App) startNativeAgentSession(resumeSessionID string) {
 			return
 		}
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq || initRev < a.acp.mcpAppliedRev {
-				return
-			}
-			a.acp.mcpAppliedRev = initRev
-			a.acp.mcpStatuses = statuses
-			for _, n := range notes {
-				a.appendACPSystemBlockKind("mcp", n)
-			}
-			a.invalidate()
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq || initRev < a.acp.mcpAppliedRev {
+					return
+				}
+				a.acp.mcpAppliedRev = initRev
+				a.acp.mcpStatuses = statuses
+				for _, n := range notes {
+					a.appendACPSystemBlockKind("mcp", n)
+				}
+				a.invalidate()
+			})
 		})
 	}()
 }
@@ -1319,7 +1369,11 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	}
 	if reason := a.nativeSessionStaleReason(); reason != "" {
 		resumeID := st.lastSessionID
-		if st.nativeHost == nil || st.nativeHost.root != a.root {
+		expectedRoot := a.root
+		if lane := a.laneForACPState(st); lane != nil {
+			expectedRoot = lane.effectiveRoot(a.root)
+		}
+		if st.nativeHost == nil || st.nativeHost.root != expectedRoot {
 			// Never resume a transcript (or reuse a host) bound to another workspace root.
 			resumeID = ""
 		}
@@ -1384,52 +1438,55 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 		defer cancel()
 		stopReason, err := sess.Prompt(turnCtx, promptText, extraCtx, focusPaths)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq {
-				return
-			}
-			a.acp.turnActive = false
-			a.acp.turnCancel = nil
-			a.acp.state = acp.StateReady
-			a.finalizeStreamingThoughts()
-			a.finalizeStreamingAssistants()
-			// Attach turn usage delta + duration to the last assistant block of this turn.
-			turnElapsedMs := time.Since(a.acp.turnStartedAt).Milliseconds()
-			turnDelta := llm.Usage{
-				InputTokens:       max(0, a.acp.nativeUsage.InputTokens-usageBefore.InputTokens),
-				OutputTokens:      max(0, a.acp.nativeUsage.OutputTokens-usageBefore.OutputTokens),
-				CacheReadTokens:   max(0, a.acp.nativeUsage.CacheReadTokens-usageBefore.CacheReadTokens),
-				CacheWriteTokens:  max(0, a.acp.nativeUsage.CacheWriteTokens-usageBefore.CacheWriteTokens),
-				ReasoningTokens:   max(0, a.acp.nativeUsage.ReasoningTokens-usageBefore.ReasoningTokens),
-				EstimatedCostNano: max(int64(0), a.acp.nativeUsage.EstimatedCostNano-usageBefore.EstimatedCostNano),
-			}
-			for i := len(a.acp.blocks) - 1; i >= 0; i-- {
-				b := a.acp.blocks[i]
-				if b.Kind == acpBlockUser {
-					break
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq {
+					return
 				}
-				if b.Kind == acpBlockAssistant {
-					if turnDelta.TotalPromptTokens() > 0 || turnDelta.OutputTokens > 0 {
-						uCopy := turnDelta
-						b.Usage = &uCopy
+				a.acp.turnActive = false
+				a.acp.turnCancel = nil
+				a.acp.state = acp.StateReady
+				a.finalizeStreamingThoughts()
+				a.finalizeStreamingAssistants()
+				// Attach turn usage delta + duration to the last assistant block of this turn.
+				turnElapsedMs := time.Since(a.acp.turnStartedAt).Milliseconds()
+				turnDelta := llm.Usage{
+					InputTokens:       max(0, a.acp.nativeUsage.InputTokens-usageBefore.InputTokens),
+					OutputTokens:      max(0, a.acp.nativeUsage.OutputTokens-usageBefore.OutputTokens),
+					CacheReadTokens:   max(0, a.acp.nativeUsage.CacheReadTokens-usageBefore.CacheReadTokens),
+					CacheWriteTokens:  max(0, a.acp.nativeUsage.CacheWriteTokens-usageBefore.CacheWriteTokens),
+					ReasoningTokens:   max(0, a.acp.nativeUsage.ReasoningTokens-usageBefore.ReasoningTokens),
+					EstimatedCostNano: max(int64(0), a.acp.nativeUsage.EstimatedCostNano-usageBefore.EstimatedCostNano),
+				}
+				for i := len(a.acp.blocks) - 1; i >= 0; i-- {
+					b := a.acp.blocks[i]
+					if b.Kind == acpBlockUser {
+						break
 					}
-					b.DurationMs = turnElapsedMs
-					b.Rev++
-					break
+					if b.Kind == acpBlockAssistant {
+						if turnDelta.TotalPromptTokens() > 0 || turnDelta.OutputTokens > 0 {
+							uCopy := turnDelta
+							b.Usage = &uCopy
+						}
+						b.DurationMs = turnElapsedMs
+						b.Rev++
+						break
+					}
 				}
-			}
-			if err != nil {
-				if errors.Is(err, context.Canceled) {
-					a.appendACPSystemBlock("Turn cancelled")
-				} else {
-					a.acp.lastError = err.Error()
-					a.appendACPSystemBlockKind("error", "Native Agent error: "+err.Error())
+				if err != nil {
+					if errors.Is(err, context.Canceled) {
+						a.appendACPSystemBlock("Turn cancelled")
+					} else {
+						a.acp.lastError = err.Error()
+						a.appendACPSystemBlockKind("error", "Native Agent error: "+err.Error())
+					}
+				} else if stopReason != "" && stopReason != acp.StopReasonEndTurn {
+					a.appendACPSystemBlock("Stopped: " + stopReason)
 				}
-			} else if stopReason != "" && stopReason != acp.StopReasonEndTurn {
-				a.appendACPSystemBlock("Stopped: " + stopReason)
-			}
-			a.onACPTurnFinished(a.acp.agentName)
-			a.invalidate()
-			a.syncDaemonState(false)
+				a.touchADELaneActivity(st, true)
+				a.onACPTurnFinished(a.acp.agentName)
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
 		})
 	}()
 }

@@ -220,6 +220,9 @@ func (a *App) readGitComparison(root string, read func(context.Context, string) 
 				view.Top, view.Left, view.Pane, view.Ratio = c.Top, c.Left, c.Pane, c.Ratio
 			}
 			a.comparison = view
+			if a.inADEMode() {
+				a.adeEnsureStage(adeStageCode)
+			}
 			if themeSeq != a.themeSeq {
 				view.Highlights = [2][]tokenSpan{}
 				a.rehighlightComparison(view)

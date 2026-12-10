@@ -132,6 +132,7 @@ type agentReviewState struct {
 	PreTurnGit         map[string]string
 	BaselineMode       string // "turn" (default) | "head" | "index"
 	ViewMode           string // "unified" | "split"
+	LaneFilterID       int    // 0 = all lanes, >0 = show only files tagged with LaneID
 	UndoStack          []reviewUndoEntry
 
 	Docs         map[string]*editor.Document
@@ -238,25 +239,58 @@ func (a *App) selfWriteTracker() *review.SelfWriteTracker {
 	return tracker
 }
 
+func (a *App) newAgentReviewState() *agentReviewState {
+	return &agentReviewState{
+		AppliedFileSeqs:    make(map[string]uint64),
+		GitTrackedPaths:    make(map[string]bool),
+		Session:            review.NewSession("default", review.SourceACP, ""),
+		SelfWrites:         a.selfWriteTracker(),
+		Baselines:          review.NewBaselineCache(32 << 20),
+		AcceptedTurnHashes: make(map[string]acceptedTurnState),
+		SnapshotHashes:     make(map[string]acceptedTurnState),
+		WatchHints:         make(map[string]struct{}),
+		PreTurnGit:         make(map[string]string),
+		BaselineMode:       "turn",
+		ViewMode:           a.cfg.AgentReview.EffectiveViewMode(),
+		Docs:               make(map[string]*editor.Document),
+		Highlights:         make(map[string]*reviewFileHighlight),
+	}
+}
+
 func (a *App) ensureAgentReview() *agentReviewState {
 	if a.agentReview == nil {
-		a.agentReview = &agentReviewState{
-			AppliedFileSeqs:    make(map[string]uint64),
-			GitTrackedPaths:    make(map[string]bool),
-			Session:            review.NewSession("default", review.SourceACP, ""),
-			SelfWrites:         a.selfWriteTracker(),
-			Baselines:          review.NewBaselineCache(32 << 20),
-			AcceptedTurnHashes: make(map[string]acceptedTurnState),
-			SnapshotHashes:     make(map[string]acceptedTurnState),
-			WatchHints:         make(map[string]struct{}),
-			PreTurnGit:         make(map[string]string),
-			BaselineMode:       "turn",
-			ViewMode:           a.cfg.AgentReview.EffectiveViewMode(),
-			Docs:               make(map[string]*editor.Document),
-			Highlights:         make(map[string]*reviewFileHighlight),
-		}
+		a.agentReview = a.newAgentReviewState()
 	}
 	return a.agentReview
+}
+
+func (a *App) stampReviewFileLane(rf *review.File) {
+	if rf == nil || a.acp == nil {
+		return
+	}
+	if lane := a.laneForACPState(a.acp); lane != nil {
+		rf.LaneID = lane.ID
+		rf.LaneTitle = a.laneDisplayName(lane)
+	}
+}
+
+func (a *App) toggleReviewLaneFilter() {
+	st := a.ensureAgentReview()
+	if st.LaneFilterID != 0 {
+		st.LaneFilterID = 0
+		a.notify("Agent Review: showing all lanes")
+	} else {
+		al := a.activeADELane()
+		if al == nil {
+			a.notify("No active ADE lane to filter by")
+			return
+		}
+		st.LaneFilterID = al.ID
+		a.notify("Agent Review: showing " + a.laneDisplayName(al))
+	}
+	a.rebuildReviewRows()
+	a.clampReviewSelection()
+	a.invalidate()
 }
 
 func (st *agentReviewState) editFileTarget() (int, *review.File) {
@@ -479,6 +513,7 @@ func (a *App) resetAgentReview() {
 	clear(st.SnapshotHashes)
 	st.UndoStack = nil
 	st.BaselineMode = "turn"
+	st.LaneFilterID = 0
 	clear(st.WatchHints)
 	clear(st.PreTurnGit)
 	clear(st.Docs)
@@ -705,6 +740,7 @@ func (a *App) onACPFileWrittenWithState(absPath, diskBase string, diskExists, di
 			rf := st.Session.UpsertFile(absPath, rel, userBuf, openDoc.Exists, newContent, true, review.SourceACP, agentName)
 			if rf != nil {
 				rf.ExternalConflict = true
+				a.stampReviewFileLane(rf)
 				delete(st.Highlights, key)
 			}
 			if st.SnapshotHashes == nil {
@@ -739,6 +775,7 @@ func (a *App) onACPFileWrittenWithState(absPath, diskBase string, diskExists, di
 	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, newContent, true, review.SourceACP, agentName)
 	if rf != nil {
 		rf.ExternalConflict = false
+		a.stampReviewFileLane(rf)
 		if existing != nil && existing.BaseUnavailable {
 			// Only lift BaseUnavailable when in turn baseline mode and we have a
 			// confirmed non-placeholder baseline, updating BaseText/BaseExists first.
@@ -795,6 +832,7 @@ func (a *App) onACPToolDiff(rawPath, oldText string, oldExists bool, newText, ag
 	}
 	rf := st.Session.UpsertFile(absPath, rel, baseText, baseExists, decodedNew, true, review.SourceACP, agentName)
 	if rf != nil {
+		a.stampReviewFileLane(rf)
 		if existing != nil && existing.BaseUnavailable {
 			// When a watcher/Git scan created a BaseUnavailable placeholder before
 			// ACP's structured tool diff arrived, recover the baseline in turn mode
@@ -1772,6 +1810,9 @@ func (a *App) openAgentReview() {
 		a.promptTrustFolder(a.root, true)
 		return
 	}
+	if a.inADEMode() {
+		a.adeEnsureStage(adeStageReview)
+	}
 	st := a.ensureAgentReview()
 	st.Session.PruneClean()
 	if len(st.Session.Files) == 0 {
@@ -1803,6 +1844,16 @@ func (a *App) closeAgentReview() {
 	}
 	a.exitReviewInlineEdit()
 	a.agentReview.Active = false
+	if a.inADEMode() {
+		if a.ade.stageTab == adeStageReview {
+			a.ade.stageTab = adeStageOverview
+		}
+		if a.focus == "agentReview" || a.focus == "agentReviewEdit" {
+			a.focus = "acpInput"
+		}
+		a.invalidate()
+		return
+	}
 	if a.focus == "agentReview" || a.focus == "agentReviewEdit" {
 		a.focus = "editor"
 	}

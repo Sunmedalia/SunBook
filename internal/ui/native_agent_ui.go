@@ -958,5 +958,8 @@ func (a *App) compactNativeAgentContext() {
 		a.notify("Start a SunBook Native Agent session first")
 		return
 	}
-	a.sendNativeAgentPrompt("/compact")
+	st := a.acp
+	a.withACPSession(st, func() {
+		a.sendNativeAgentPrompt("/compact")
+	})
 }

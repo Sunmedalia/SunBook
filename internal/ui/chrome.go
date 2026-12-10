@@ -426,6 +426,10 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REVIEW"
 	case "agentReviewEdit":
 		focus = "REVIEW EDIT"
+	case "adeOverview":
+		focus = "OVERVIEW"
+	case "adeSessions":
+		focus = "SESSIONS"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():
@@ -517,6 +521,51 @@ func (a *App) drawStatus(width, y int) {
 					leftX += pw + 1
 				}
 			}
+		}
+	}
+	// Clickable [ ✦ ADE · N ] / [ IDE ] mode pill directly next to >< SSH.
+	{
+		ascii := a.effectiveActivityIcons() == "ascii"
+		spark := "✦"
+		if ascii {
+			spark = "*"
+		}
+		running := a.acpRunningLaneCount()
+		var modeLabel, modeHint string
+		modeStyle := style
+		if a.inADEMode() {
+			if running > 0 {
+				modeLabel = fmt.Sprintf(" %s ADE · %d ", spark, running)
+			} else if n := a.acpLaneCount(); n > 1 {
+				modeLabel = fmt.Sprintf(" %s ADE · %d ", spark, n)
+			} else {
+				modeLabel = fmt.Sprintf(" %s ADE ", spark)
+			}
+			modeStyle = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+			modeHint = "ADE Mode active · click or Alt+Shift+A to switch to IDE Mode"
+		} else {
+			if running > 0 {
+				modeLabel = fmt.Sprintf(" IDE·%s%d ", spark, running)
+			} else if width >= 110 {
+				modeLabel = " IDE "
+			} else {
+				modeLabel = "IDE"
+			}
+			modeStyle = style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
+			modeHint = "IDE Mode · click or Alt+Shift+A to switch to ADE Mode"
+		}
+		mw := text.Width(modeLabel, 4)
+		reserveExtra := 0
+		if !a.inADEMode() && running == 0 {
+			reserveExtra = text.Width(left, 4) + 16
+		}
+		if a.readOnly || (!a.comparing() && a.isActivePreview()) {
+			reserveExtra = max(reserveExtra, 12)
+		}
+		if mw > 0 && leftX+mw+reserveExtra < rightX-1 {
+			a.put(leftX, y, mw, modeLabel, modeStyle)
+			a.registerButton(button{rect: rect{leftX, y, mw, 1}, Command: "view.toggleADE", Hint: modeHint})
+			leftX += mw + 1
 		}
 	}
 	if a.readOnly {
