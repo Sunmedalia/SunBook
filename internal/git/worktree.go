@@ -20,6 +20,11 @@ import (
 // MergeConflicts is unknown.
 var ErrMergeTreeUnsupported = errors.New("git merge-tree --write-tree requires git 2.38 or newer")
 
+// ErrWorktreePartiallyCreated is returned (wrapped) by AddWorktree when git
+// failed after registering the worktree, e.g. because a post-checkout hook
+// failed. The returned WorktreeInfo describes the registered worktree.
+var ErrWorktreePartiallyCreated = errors.New("worktree partially created")
+
 var (
 	gitVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)`)
 	objectIDPattern   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
@@ -177,8 +182,7 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 	if err := ValidateBranch(ctx, repoRoot, branch); err != nil {
 		return WorktreeInfo{}, err
 	}
-	targetPath = strings.TrimSpace(targetPath)
-	if targetPath == "" {
+	if strings.TrimSpace(targetPath) == "" {
 		return WorktreeInfo{}, errors.New("worktree target path is empty")
 	}
 	cleanTarget := filepath.Clean(targetPath)
@@ -210,18 +214,29 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 	if branchErr == nil {
 		_, err = Run(ctx, repoRoot, "worktree", "add", "--", cleanTarget, branch)
 	} else {
-		_, err = Run(ctx, repoRoot, "worktree", "add", "-b", branch, "--", cleanTarget, baseRef)
-	}
-	if err != nil {
-		return WorktreeInfo{}, err
+		base, resolveErr := resolveCommit(ctx, repoRoot, baseRef)
+		if resolveErr != nil {
+			return WorktreeInfo{}, resolveErr
+		}
+		_, err = Run(ctx, repoRoot, "worktree", "add", "-b", branch, "--", cleanTarget, base)
 	}
 
+	// Git can fail after it has already created the branch and registered the
+	// worktree, e.g. when a post-checkout hook exits non-zero. Report what was
+	// created so the caller can adopt it or clean it up instead of retrying
+	// into an "already exists" error.
 	if worktrees, listErr := ListWorktrees(ctx, repoRoot); listErr == nil {
 		for _, wt := range worktrees {
 			if samePath(wt.Path, cleanTarget) {
+				if err != nil {
+					return wt, fmt.Errorf("%w: worktree %q was registered (branch %q) but git reported an error: %w", ErrWorktreePartiallyCreated, wt.Path, wt.Branch, err)
+				}
 				return wt, nil
 			}
 		}
+	}
+	if err != nil {
+		return WorktreeInfo{}, err
 	}
 
 	info := WorktreeInfo{
@@ -241,7 +256,7 @@ func WorktreeDirty(ctx context.Context, worktreePath string) (dirty bool, change
 	if strings.TrimSpace(worktreePath) == "" {
 		return false, 0, errors.New("worktree path is empty")
 	}
-	out, err := runStdout(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain", "-z")
+	out, err := runStdout(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return false, 0, err
 	}
@@ -308,7 +323,9 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 		}
 	}
 
-	args := []string{"worktree", "remove"}
+	// Force git's own last-moment cleanliness check to see untracked files even
+	// when the user configured status.showUntrackedFiles=no.
+	args := []string{"-c", "status.showUntrackedFiles=all", "worktree", "remove"}
 	if force {
 		args = append(args, "--force")
 	}
@@ -377,7 +394,16 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 		status.ChangedFiles = changed
 	}
 
-	counts, err := Run(ctx, repoRoot, "rev-list", "--left-right", "--count", baseRef+"..."+branch, "--")
+	branchCommit, err := resolveCommit(ctx, repoRoot, localBranchRefName(branch))
+	if err != nil {
+		return WorktreeMergeStatus{}, err
+	}
+	baseCommit, err := resolveCommit(ctx, repoRoot, baseRef)
+	if err != nil {
+		return WorktreeMergeStatus{}, err
+	}
+
+	counts, err := runStdout(ctx, repoRoot, "rev-list", "--left-right", "--count", baseCommit+"..."+branchCommit, "--")
 	if err != nil {
 		return WorktreeMergeStatus{}, err
 	}
@@ -396,7 +422,7 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	status.Behind = behind
 	status.Ahead = ahead
 
-	conflicts, err := probeMergeTreeConflicts(ctx, repoRoot, baseRef, branch)
+	conflicts, err := probeMergeTreeConflicts(ctx, repoRoot, baseCommit, branchCommit)
 	if errors.Is(err, ErrMergeTreeUnsupported) {
 		return status, err
 	}
@@ -432,24 +458,115 @@ func probeMergeTreeConflicts(ctx context.Context, repoRoot, baseRef, branch stri
 	return false, err
 }
 
-// MergeWorktreeBranch merges branch into the current HEAD of repoRoot using
-// either `git merge --squash` or `git merge --no-edit`. On a conflicting merge
-// git leaves the merge in progress in repoRoot; callers should either resolve
-// it or call AbortMerge.
+// MergeWorktreeBranch merges the local branch into the current HEAD of
+// repoRoot using either `git merge --squash` or `git merge --no-edit`. The
+// branch is always resolved as refs/heads/<branch>, so a tag or remote ref with
+// the same short name cannot be merged by mistake.
+//
+// On a conflict git leaves repoRoot mid-merge (for squash merges there is no
+// MERGE_HEAD, only SQUASH_MSG and unmerged index entries). Callers should
+// resolve it or call AbortWorktreeMerge, which handles both modes.
 func MergeWorktreeBranch(ctx context.Context, repoRoot, branch string, squash bool) (string, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
 		return "", errors.New("enter a valid branch name")
 	}
-	args := []string{"merge", "--no-edit", "--", branch}
+	ref := localBranchRefName(branch)
+	if _, err := resolveCommit(ctx, repoRoot, ref); err != nil {
+		return "", fmt.Errorf("local branch %q not found: %w", strings.TrimPrefix(ref, "refs/heads/"), err)
+	}
+	args := []string{"merge", "--no-edit", "--", ref}
 	if squash {
-		args = []string{"merge", "--squash", "--", branch}
+		args = []string{"merge", "--squash", "--", ref}
 	}
 	out, err := Run(ctx, repoRoot, args...)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// WorktreeMergeInProgress reports whether repoRoot has an unfinished regular
+// merge (MERGE_HEAD) or squash merge (SQUASH_MSG) that AbortWorktreeMerge can
+// undo. A squash merge counts as in progress until it is committed.
+func WorktreeMergeInProgress(ctx context.Context, repoRoot string) bool {
+	return MergeInProgress(ctx, repoRoot) || squashInProgress(ctx, repoRoot)
+}
+
+// AbortWorktreeMerge undoes a merge started by MergeWorktreeBranch. A regular
+// merge is aborted with `git merge --abort`. A squash merge has no MERGE_HEAD,
+// so it is rolled back with `git reset --merge`, which restores files the
+// merge touched (including conflicted ones) to HEAD while keeping unrelated
+// local modifications; git refuses to start a merge with staged changes, so
+// none predate it. Anything staged after the squash merge started is reset too.
+func AbortWorktreeMerge(ctx context.Context, repoRoot string) error {
+	if MergeInProgress(ctx, repoRoot) {
+		return AbortMerge(ctx, repoRoot)
+	}
+	if !squashInProgress(ctx, repoRoot) {
+		return errors.New("no merge in progress")
+	}
+	if _, err := Run(ctx, repoRoot, "reset", "--merge"); err != nil {
+		return err
+	}
+	if path, err := gitPath(ctx, repoRoot, "SQUASH_MSG"); err == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func squashInProgress(ctx context.Context, repoRoot string) bool {
+	path, err := gitPath(ctx, repoRoot, "SQUASH_MSG")
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
+func gitPath(ctx context.Context, repoRoot, name string) (string, error) {
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--git-path", name)
+	if err != nil {
+		return "", err
+	}
+	path := strings.TrimSpace(out)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(repoRoot, path)
+	}
+	return path, nil
+}
+
+// localBranchRefName qualifies a short local branch name as refs/heads/<name>.
+func localBranchRefName(branch string) string {
+	if strings.HasPrefix(branch, "refs/") {
+		return branch
+	}
+	return "refs/heads/" + branch
+}
+
+// resolveCommit resolves ref to a commit OID. A short name that matches a
+// local branch is resolved as that branch, because git's own lookup order
+// would otherwise prefer a tag with the same name.
+func resolveCommit(ctx context.Context, repoRoot, ref string) (string, error) {
+	if ref != "HEAD" && !strings.HasPrefix(ref, "refs/") {
+		if out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+ref+"^{commit}"); err == nil {
+			return strings.TrimSpace(out), nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	oid := strings.TrimSpace(out)
+	if !objectIDPattern.MatchString(oid) {
+		return "", fmt.Errorf("unexpected rev-parse output for %q: %q", ref, oid)
+	}
+	return oid, nil
 }
 
 func canonicalPath(p string) string {

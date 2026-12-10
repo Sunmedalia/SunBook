@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -547,5 +548,200 @@ func TestInspectWorktreeMergeRejectsUnknownRefs(t *testing.T) {
 		t.Fatal("merge-tree probe must report an unknown ref as an error, not as a clean merge or conflict")
 	} else if gitAtLeast(ctx, root, 2, 38) && errors.Is(err, ErrMergeTreeUnsupported) {
 		t.Fatalf("modern git must not be reported as unsupported: %v", err)
+	}
+}
+
+// commitAll stages everything in dir and commits it with message.
+func commitAll(t *testing.T, dir, message string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := StageAll(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(ctx, dir, message); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveWorktreeKeepsUntrackedFilesWhenStatusHidesThem(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	mustRun(t, ctx, root, "config", "status.showUntrackedFiles", "no")
+
+	wt, err := AddWorktree(ctx, root, filepath.Join(t.TempDir(), "lane"), "lane", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, wt.Path, "only-copy.txt", "precious\n")
+	dirty, changed, err := WorktreeDirty(ctx, wt.Path)
+	if err != nil || !dirty || changed != 1 {
+		t.Fatalf("untracked file must be dirty despite config: dirty=%v changed=%d err=%v", dirty, changed, err)
+	}
+	if err := RemoveWorktree(ctx, root, wt.Path, false, false); err == nil {
+		t.Fatal("non-force removal deleted a worktree with untracked files")
+	}
+	if _, err := os.Stat(filepath.Join(wt.Path, "only-copy.txt")); err != nil {
+		t.Fatalf("untracked file lost: %v", err)
+	}
+	// git's own check inside `worktree remove` must also refuse, so a stale
+	// cleanliness decision on our side can never delete the file.
+	if _, err := Run(ctx, root, "-c", "status.showUntrackedFiles=all", "worktree", "remove", "--", wt.Path); err == nil {
+		t.Fatal("git worktree remove ignored untracked files")
+	}
+}
+
+func TestMergeAndInspectPreferLocalBranchOverSameNamedTag(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+
+	wt, err := AddWorktree(ctx, root, filepath.Join(t.TempDir(), "lane"), "lane", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, wt.Path, "from-branch.txt", "branch\n")
+	commitAll(t, wt.Path, "branch work")
+
+	// A tag named like the branch, pointing at a different commit.
+	mustRun(t, ctx, root, "checkout", "-q", "-b", "tagsrc")
+	writeFile(t, root, "from-tag.txt", "tag\n")
+	commitAll(t, root, "tag work")
+	mustRun(t, ctx, root, "tag", "lane")
+	mustRun(t, ctx, root, "checkout", "-q", "main")
+	// Also a tag named like the base branch.
+	mustRun(t, ctx, root, "tag", "main", "tagsrc")
+
+	st, err := InspectWorktreeMerge(ctx, root, wt.Path, "lane", "main")
+	if err != nil {
+		t.Fatalf("inspect with ambiguous names failed: %v", err)
+	}
+	if st.Ahead != 1 || st.Behind != 0 || st.MergeConflicts {
+		t.Fatalf("inspect used the tags instead of the branches: %+v", st)
+	}
+
+	for _, squash := range []bool{false, true} {
+		before := mustRun(t, ctx, root, "rev-parse", "HEAD")
+		if _, err := MergeWorktreeBranch(ctx, root, "lane", squash); err != nil {
+			t.Fatalf("merge squash=%v: %v", squash, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "from-tag.txt")); err == nil {
+			t.Fatalf("merge squash=%v merged the tag instead of the branch", squash)
+		}
+		if _, err := os.Stat(filepath.Join(root, "from-branch.txt")); err != nil {
+			t.Fatalf("merge squash=%v did not merge the branch: %v", squash, err)
+		}
+		if !squash {
+			if msg := mustRun(t, ctx, root, "log", "-1", "--format=%s"); strings.Contains(msg, "tag") {
+				t.Fatalf("unexpected merge subject %q", msg)
+			}
+			mustRun(t, ctx, root, "reset", "-q", "--hard", before)
+		}
+	}
+	if _, err := MergeWorktreeBranch(ctx, root, "no-such-branch", false); err == nil {
+		t.Fatal("expected error for missing local branch")
+	}
+}
+
+func TestAbortWorktreeMergeRecoversSquashConflict(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "shared.txt", "base\n")
+	writeFile(t, root, "local.txt", "base\n")
+	commitAll(t, root, "base")
+
+	wt, err := AddWorktree(ctx, root, filepath.Join(t.TempDir(), "lane"), "lane", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, wt.Path, "shared.txt", "lane\n")
+	commitAll(t, wt.Path, "lane edit")
+	writeFile(t, root, "shared.txt", "main\n")
+	commitAll(t, root, "main edit")
+	head := mustRun(t, ctx, root, "rev-parse", "HEAD")
+
+	// Unrelated, unstaged local work in the target must survive the abort.
+	writeFile(t, root, "local.txt", "wip\n")
+
+	for _, squash := range []bool{true, false} {
+		if _, err := MergeWorktreeBranch(ctx, root, "lane", squash); err == nil {
+			t.Fatalf("squash=%v: expected a conflict", squash)
+		}
+		if !WorktreeMergeInProgress(ctx, root) {
+			t.Fatalf("squash=%v: merge should be reported in progress", squash)
+		}
+		if err := AbortWorktreeMerge(ctx, root); err != nil {
+			t.Fatalf("squash=%v: abort failed: %v", squash, err)
+		}
+		if WorktreeMergeInProgress(ctx, root) {
+			t.Fatalf("squash=%v: merge still in progress after abort", squash)
+		}
+		if got := mustRun(t, ctx, root, "rev-parse", "HEAD"); got != head {
+			t.Fatalf("squash=%v: HEAD moved: %s", squash, got)
+		}
+		if b, _ := os.ReadFile(filepath.Join(root, "shared.txt")); string(b) != "main\n" {
+			t.Fatalf("squash=%v: conflicted file not restored: %q", squash, b)
+		}
+		if b, _ := os.ReadFile(filepath.Join(root, "local.txt")); string(b) != "wip\n" {
+			t.Fatalf("squash=%v: local work lost: %q", squash, b)
+		}
+		if got := mustRun(t, ctx, root, "status", "--porcelain"); got != "M local.txt" {
+			t.Fatalf("squash=%v: unexpected status after abort: %q", squash, got)
+		}
+	}
+	if err := AbortWorktreeMerge(ctx, root); err == nil {
+		t.Fatal("expected error when no merge is in progress")
+	}
+}
+
+func TestAddWorktreeReportsRegisteredWorktreeWhenHookFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hooks are not portable to Windows")
+	}
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	hooks := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hooks, "post-checkout"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, ctx, root, "config", "core.hooksPath", hooks)
+
+	target := filepath.Join(t.TempDir(), "lane")
+	wt, err := AddWorktree(ctx, root, target, "lane", "main")
+	if !errors.Is(err, ErrWorktreePartiallyCreated) {
+		t.Fatalf("expected ErrWorktreePartiallyCreated, got %v", err)
+	}
+	if !samePath(wt.Path, target) || wt.Branch != "lane" {
+		t.Fatalf("partial result must describe the registered worktree: %+v", wt)
+	}
+	mustRun(t, ctx, root, "config", "core.hooksPath", "/dev/null")
+	if err := RemoveWorktree(ctx, root, wt.Path, true, true); err != nil {
+		t.Fatalf("caller should be able to clean up the partial worktree: %v", err)
+	}
+}
+
+func TestAddWorktreeKeepsTrailingSpaceInPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces from path names")
+	}
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	target := filepath.Join(t.TempDir(), "lane ")
+	wt, err := AddWorktree(ctx, root, target, "lane", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(wt.Path, target) {
+		t.Fatalf("path changed: got %q want %q", wt.Path, target)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("worktree not created at the requested path: %v", err)
+	}
+	if err := RemoveWorktree(ctx, root, target, false, false); err != nil {
+		t.Fatalf("lookup by the original path failed: %v", err)
+	}
+	if _, err := AddWorktree(ctx, root, "   ", "other", "main"); err == nil {
+		t.Fatal("blank path must be rejected")
 	}
 }
