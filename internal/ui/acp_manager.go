@@ -1088,6 +1088,16 @@ func (a *App) newACPSession() {
 }
 
 func (a *App) sendACPPrompt() {
+	a.sendACPPromptMode(false)
+}
+
+// sendACPFollowUp sends the composer text as a queued follow-up (Alt+Enter)
+// when the built-in Native Agent is mid-turn; otherwise it behaves like Enter.
+func (a *App) sendACPFollowUp() {
+	a.sendACPPromptMode(true)
+}
+
+func (a *App) sendACPPromptMode(followUp bool) {
 	if a.readOnly {
 		a.promptTrustFolder(a.root, true)
 		return
@@ -1098,7 +1108,7 @@ func (a *App) sendACPPrompt() {
 		return
 	}
 	if isNativeAgentID(st.agentID) && st.client == nil {
-		a.sendNativeAgentPrompt(promptText)
+		a.sendNativeAgentPromptMode(promptText, followUp)
 		return
 	}
 	if st.sessionLoading || st.state == acp.StateStarting || st.state == acp.StateInitializing {

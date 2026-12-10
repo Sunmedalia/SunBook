@@ -43,6 +43,9 @@ const (
 	EventMCPStatusChanged
 	EventSystemNotice
 	EventTurnDone
+	// EventUserMessageInjected reports a queued steering / follow-up user
+	// message delivered into the running turn (SystemKind = "steering" | "follow_up").
+	EventUserMessageInjected
 )
 
 // Event carries one streaming harness notification.
@@ -77,6 +80,7 @@ type Event struct {
 	MCPServers       []tools.MCPServerStatus
 	StopReason       string
 	IsError          bool
+	Labels           []string // context chip labels for EventUserMessageInjected
 }
 
 // Options configures a Harness Session.
@@ -162,6 +166,11 @@ type Session struct {
 	lastPromptTokens int
 	turnSeq          atomic.Uint64
 	activeCancel     context.CancelFunc
+
+	// Pi-style mid-run input queues (guarded by mu).
+	acceptingQueue bool
+	steeringQueue  []QueuedInput
+	followUpQueue  []QueuedInput
 }
 
 // NewSession initializes a Native Agent Harness Session with persistent JSONL
@@ -843,19 +852,43 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		repoMap = s.ensureRepoMap(ctx)
 	}
 
-	maxSteps := cfgSnap.EffectiveMaxSteps()
 	doom := &DoomLoopDetector{}
 	var (
-		editedAnyFile   bool
-		ranVerification bool
-		verifyNudged    bool
-		turnCostNano    int64
-		stopReason      = acp.StopReasonEndTurn
-		overflowRetried bool
-		streamRetries   int
+		editedAnyFile     bool
+		ranVerification   bool
+		verifyNudged      bool
+		turnCostNano      int64
+		stopReason        = acp.StopReasonEndTurn
+		overflowRetried   bool
+		streamRetries     int
+		stage2Compactions int
+		compactionNudged  bool
+		llmCalls          int
 	)
 
-	for step := 1; step <= maxSteps; step++ {
+	// injectQueued persists queued steering / follow-up input as a user message
+	// and resets loop guardrails so the agent starts fresh in the new direction.
+	injectQueued := func(kind string, msgs []QueuedInput) error {
+		m := queuedUserMessage(msgs)
+		if _, err := store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Provider: providerID, Model: model, Message: &m}); err != nil {
+			return fmt.Errorf("persist %s message: %w", kind, err)
+		}
+		for _, in := range msgs {
+			s.emit(Event{Kind: EventUserMessageInjected, TurnID: turnID, SystemKind: kind, Text: in.Text, Labels: in.Labels})
+		}
+		doom.Reset()
+		verifyNudged = false
+		return nil
+	}
+
+	// Like Pi's agent loop there is no implicit step ceiling: the turn runs until
+	// the model stops calling tools, the user cancels or steers, a semantic loop
+	// guardrail fires, or an optional maxStepsPerTurn / maxCostUSDPerTurn budget
+	// is reached. Mid-run user input is accepted via Steer / FollowUp.
+	s.openQueue()
+	defer s.closeQueue()
+
+	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			stopReason = acp.StopReasonCancelled
 			break
@@ -874,6 +907,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		autoCompactOn := cfgSnap.EffectiveAutoCompact()
 		compactRatio := cfgSnap.EffectiveCompactionThreshold()
+		maxSteps := cfgSnap.EffectiveMaxSteps() // 0 = unlimited; hot-reloadable
 
 		if cfgSnap.EffectiveEnableRepoMap() && repoMap == "" {
 			repoMap = s.ensureRepoMap(ctx)
@@ -926,6 +960,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 						s.mu.Unlock()
 						req.Messages = pruned
 						stage1Resolved = true
+						doom.NoteContextChanged()
 						saved := max(0, estTokens-prunedEst)
 						s.emit(Event{
 							Kind:       EventCompacted,
@@ -944,6 +979,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 					break
 				}
 				if cerr == nil {
+					stage2Compactions++
+					doom.NoteContextChanged()
 					if cfgSnap.EffectiveEnableRepoMap() {
 						repoMap = s.ensureRepoMap(ctx)
 						req.SystemSections = BuildSystemSections(mode, s.host, pm, repoMap)
@@ -957,7 +994,28 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			}
 		}
 
-		msgID := fmt.Sprintf("%s-step-%d", turnID, step)
+		// Compaction thrash guard: with no step ceiling, repeated full compactions
+		// inside one turn mean the agent keeps refilling its context without
+		// converging. Nudge once, then pause for the user.
+		if stage2Compactions >= compactThrashHaltAt {
+			s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, SystemKind: "compaction", IsError: true, Text: fmt.Sprintf(
+				"Turn paused: context was fully compacted %d times in this turn without converging. Review progress and send a follow-up prompt to continue.", stage2Compactions)})
+			stopReason = acp.StopReasonMaxTurnRequests
+			break
+		}
+		if stage2Compactions >= compactThrashNudgeAt && !compactionNudged {
+			compactionNudged = true
+			nudge := llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: fmt.Sprintf(
+				"Harness notice: the conversation context has been compacted %d times during this request. Converge now: summarize what is done, finish the remaining essential work with minimal additional reading, or ask the user to narrow the scope.", stage2Compactions)}}}
+			if _, err := store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Message: &nudge}); err != nil {
+				return failTurn(fmt.Errorf("persist compaction notice: %w", err))
+			}
+			req.Messages = append(req.Messages, nudge)
+			s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, SystemKind: "compaction", Text: "Context compacted repeatedly this turn; asked the agent to converge."})
+		}
+
+		llmCalls++
+		msgID := fmt.Sprintf("%s-step-%d", turnID, llmCalls)
 		var (
 			textBuf         strings.Builder
 			thinkingParts   []llm.ContentPart // complete reasoning blocks, in stream order
@@ -1025,6 +1083,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 				overflowRetried = true
 				s.emit(Event{Kind: EventSystemNotice, SystemKind: "compaction", Text: "Context window exceeded; running emergency structured compaction and retrying…"})
 				if _, cerr := s.compactInternal(ctx, "", true, false); cerr == nil {
+					stage2Compactions++
+					doom.NoteContextChanged()
 					repoMap = ""
 					step--
 					continue
@@ -1077,7 +1137,15 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// If model finished without calling tools, run verification nudge check before completing.
 		if len(pendingCalls) == 0 {
-			if config.IsWritableMode(mode) && editedAnyFile && !ranVerification && !verifyNudged && cfgSnap.EffectiveAutoLSPVerify() {
+			// A steering message that arrived while the model was answering takes priority.
+			if steer := s.drainSteering(); len(steer) > 0 {
+				if err := injectQueued(queueKindSteering, steer); err != nil {
+					return failTurn(err)
+				}
+				continue
+			}
+			stepCapReached := maxSteps > 0 && step >= maxSteps
+			if config.IsWritableMode(mode) && editedAnyFile && !ranVerification && !verifyNudged && !stepCapReached && cfgSnap.EffectiveAutoLSPVerify() {
 				if errCount := s.countWorkspaceErrors(ctx); errCount > 0 {
 					verifyNudged = true
 					nudgeMsg := llm.Message{
@@ -1092,6 +1160,21 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 					}
 					continue
 				}
+			}
+			// The turn would end here: deliver queued input atomically or close the
+			// queue so later Steer/FollowUp calls are rejected (never lost).
+			if kind, msgs := s.takeQueuedOrClose(); kind != "" {
+				if err := injectQueued(kind, msgs); err != nil {
+					return failTurn(err)
+				}
+				if kind == queueKindFollowUp {
+					// A follow-up is a new user request: per-request budgets restart.
+					step = 0
+					turnCostNano = 0
+					stage2Compactions = 0
+					compactionNudged = false
+				}
+				continue
 			}
 			stopReason = mapStopReason(stepStop)
 			break
@@ -1111,19 +1194,27 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			return failTurn(fmt.Errorf("persist tool results: %w", err))
 		}
 
-		if doomHalt {
-			s.emit(Event{Kind: EventSystemNotice, Text: doomNotice, IsError: true})
-			stopReason = acp.StopReasonMaxTurnRequests
-			break
-		}
 		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
 			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
 		}
-		if step == maxSteps {
+		if maxSteps > 0 && step >= maxSteps {
 			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Reached maxStepsPerTurn limit (%d). Send a follow-up prompt to continue.", maxSteps)})
 			stopReason = acp.StopReasonMaxTurnRequests
+			break
+		}
+		// User steering supersedes guardrail halts: the human just gave new direction.
+		if steer := s.drainSteering(); len(steer) > 0 {
+			if err := injectQueued(queueKindSteering, steer); err != nil {
+				return failTurn(err)
+			}
+			continue
+		}
+		if doomHalt {
+			s.emit(Event{Kind: EventSystemNotice, Text: doomNotice, IsError: true})
+			stopReason = acp.StopReasonMaxTurnRequests
+			break
 		}
 	}
 
@@ -1157,6 +1248,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfgSnap config.NativeAgentConfig, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
 	outputs := make([]tools.ToolOutput, len(calls))
 	durations := make([]time.Duration, len(calls))
+	skipped := make([]bool, len(calls))
 	isReadOnlyCall := func(call llm.ContentPart) bool {
 		t, ok := s.registry.Get(call.ToolName)
 		return ok && t.ReadOnly()
@@ -1168,6 +1260,18 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfg
 		defer func() {
 			durations[i] = time.Since(started)
 		}()
+		// Pi-style steering: once the user queues a correction, tool calls that
+		// have not started yet are skipped. Each still gets a tool_result so the
+		// tool_use/tool_result pairing required by providers stays intact.
+		if s.hasSteering() {
+			skipped[i] = true
+			outputs[i] = tools.ToolOutput{
+				IsError: true,
+				Title:   call.ToolName + " (skipped)",
+				Text:    "Skipped due to queued user steering message.",
+			}
+			return
+		}
 		if i < len(argErrs) && argErrs[i] != "" {
 			outputs[i] = invalidArgsOutput(call.ToolName, argErrs[i])
 			return
@@ -1326,16 +1430,20 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfg
 		if len(out.Diffs) > 0 && !out.IsError {
 			edited = true
 		}
-		if call.ToolName == "run_command" || call.ToolName == "code_intel" {
+		if !skipped[i] && (call.ToolName == "run_command" || call.ToolName == "code_intel") {
 			verified = true
 		}
 
-		nudge, halt := doom.Observe(call.ToolName, call.Input, out.IsError, out.Text)
-		if nudge != "" {
-			out.Text += "\n\n" + nudge
+		if !skipped[i] {
+			t, ok := s.registry.Get(call.ToolName)
+			readOnly := ok && t.ReadOnly()
+			nudge, halt := doom.ObserveCall(call.ToolName, call.Input, readOnly, len(out.Diffs) > 0, out.IsError, out.Text)
 			if halt {
 				doomHalt = true
 				doomNotice = nudge
+			}
+			if nudge != "" {
+				out.Text += "\n\n" + nudge
 			}
 		}
 
