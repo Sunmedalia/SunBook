@@ -68,8 +68,23 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf12e", "❖", "P"
 	case "activity.remote", "remote.sidebar", "remote.menu", "remote.ports":
 		nerd, uni, asc = "\uf233", "⇄", "R"
-	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace":
+	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace",
+		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview":
 		nerd, uni, asc = "\uf0d0", "✦", "A"
+	case "ade.newLane":
+		nerd, uni, asc = "\uf067", "+", "+"
+	case "ade.closeLane", "ade.toggleStage":
+		nerd, uni, asc = "\uf00d", "×", "x"
+	case "ade.cycleLayout":
+		nerd, uni, asc = "\uf009", "⊞", "#"
+	case "ade.toggleLaneZoom":
+		nerd, uni, asc = "\uf065", "⤢", "^"
+	case "ade.stageCode", "view.modeIDE":
+		nerd, uni, asc = "\uf121", "<>", "C"
+	case "ade.stageTerminal":
+		nerd, uni, asc = "\uf120", ">_", ">_"
+	case "ade.toggleStagePin":
+		nerd, uni, asc = "\uf08d", "📌", "P"
 	case "agent.sessions":
 		nerd, uni, asc = "\uf1da", "◷", "H"
 	case "agent.skills":
@@ -321,8 +336,13 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"terminal.rename", "terminal.clear", "git.unstage", "git.unstageAll", "search.workspaceReplace":
 		return a.colors.warning
 	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
-		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate":
+		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate",
+		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview", "ade.cycleLayout", "ade.toggleLaneZoom":
 		return a.accent.GetForeground()
+	case "ade.newLane", "ade.stageTerminal":
+		return a.colors.success
+	case "ade.stageCode", "ade.toggleStagePin", "view.modeIDE":
+		return a.colors.info
 	default:
 		if strings.HasPrefix(id, "plugin.") {
 			return a.accent.GetForeground()

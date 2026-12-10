@@ -192,21 +192,26 @@ const gitReadOnlyDisabledMessage = "Git is disabled in Read-Only mode · trust f
 
 func (a *App) setReadOnly(ro bool) {
 	a.readOnly = ro
-	if a.acp != nil && a.acp.nativeHost != nil {
-		// Propagate to in-flight native tool goroutines before teardown.
-		a.acp.nativeHost.readOnly.Store(ro)
+	for _, l := range a.allACPLanes() {
+		if l.ACP != nil && l.ACP.nativeHost != nil {
+			// Propagate to in-flight native tool goroutines before teardown.
+			l.ACP.nativeHost.readOnly.Store(ro)
+		}
 	}
 	if ro {
 		a.search.bumpReplaceSeq()
 		a.setLSPReadOnly()
-		a.stopACPSession(true)
+		if a.inADEMode() {
+			a.exitADEMode()
+		}
+		a.stopAllADELanes(false)
 		a.resetAgentReview()
 		if a.acp != nil {
 			a.acp.open = false
 			a.acp.maximized = false
 			a.acp.mentionOpen = false
 		}
-		if a.focus == "acp" || a.focus == "acpInput" || a.focus == "agentReview" || a.focus == "agentReviewEdit" {
+		if a.focus == "acp" || a.focus == "acpInput" || a.focus == "agentReview" || a.focus == "agentReviewEdit" || a.focus == "adeOverview" || a.focus == "adeSessions" {
 			a.focus = "editor"
 		}
 	}
@@ -221,7 +226,11 @@ func (a *App) updateWindowTitle() {
 	if a.screen == nil {
 		return
 	}
-	title := "SunBook — " + a.pathBase(a.root)
+	prefix := "SunBook"
+	if a.inADEMode() {
+		prefix = "SunBook [ADE]"
+	}
+	title := prefix + " — " + a.pathBase(a.root)
 	if t := a.workspace().Target(); t.IsRemote {
 		title += " [SSH: " + t.Authority() + "]"
 	}
@@ -455,7 +464,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		_ = a.saveSession()
 	}
 	a.resetLSPForWorkspaceSwitch()
-	a.stopACPSession(true)
+	a.stopAllADELanes(false)
 	a.resetACPWorkspaceState()
 	a.resetAgentReview()
 	a.resetPluginsForWorkspaceSwitch()
@@ -479,6 +488,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 	a.closeTerminals()
 	a.root = path
 	a.readOnly = readOnly
+	a.resetADEForWorkspaceSwitch(readOnly)
 	a.invalidateEditorConfigCache()
 	a.syncWatchDirs()
 	a.updateWindowTitle()

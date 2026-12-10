@@ -10,6 +10,26 @@ import (
 	"sunbook/internal/text"
 )
 
+func reviewFileVisible(st *agentReviewState, rf *review.File) bool {
+	if st == nil || rf == nil {
+		return false
+	}
+	return st.LaneFilterID == 0 || rf.LaneID == st.LaneFilterID
+}
+
+func reviewVisibleFileIndices(st *agentReviewState) []int {
+	if st == nil || st.Session == nil {
+		return nil
+	}
+	out := make([]int, 0, len(st.Session.Files))
+	for fi, rf := range st.Session.Files {
+		if reviewFileVisible(st, rf) {
+			out = append(out, fi)
+		}
+	}
+	return out
+}
+
 func (a *App) rebuildReviewRows() {
 	st := a.agentReview
 	if st == nil || st.Session == nil {
@@ -24,6 +44,9 @@ func (a *App) rebuildReviewRows() {
 	}
 
 	for fi, rf := range st.Session.Files {
+		if !reviewFileVisible(st, rf) {
+			continue
+		}
 		st.Rows = append(st.Rows, reviewDisplayRow{
 			Kind:      reviewRowFileHeader,
 			FileIdx:   fi,
@@ -272,6 +295,13 @@ func (a *App) drawAgentReview() {
 	addBtn("Reject All (X)", "review.rejectAll", "Revert all agent changes", false)
 	addBtn("Base (b)", "review.baseline", "Switch diff baseline (Turn / HEAD / INDEX)", false)
 	addBtn(modeLabel+" (v)", "review.toggleMode", "Toggle Unified / Side-by-Side view", false)
+	if a.acpLaneCount() > 1 {
+		laneLbl := "Lane: All"
+		if st.LaneFilterID > 0 {
+			laneLbl = fmt.Sprintf("Lane: #%d", st.LaneFilterID)
+		}
+		addBtn(laneLbl, "ade.reviewFilterLane", "Toggle Agent Review filter: All Lanes / Current Lane", st.LaneFilterID > 0)
+	}
 	addBtn("Close (Esc)", "review.close", "Close Agent Review", false)
 
 	bodyY := area.Y + 2
@@ -339,6 +369,13 @@ func (a *App) drawAgentReview() {
 			}
 			if rf.TooLarge {
 				tag += " [LARGE]"
+			}
+			if rf.LaneID > 0 {
+				if rf.LaneTitle != "" {
+					tag += " [" + rf.LaneTitle + "]"
+				} else {
+					tag += fmt.Sprintf(" [Lane #%d]", rf.LaneID)
+				}
 			}
 			lbl := fmt.Sprintf(" %s %s%s   +%d -%d · %d hunk(s)   [a] Accept File  [x] Reject File  [o] Open", arrow, rf.RelPath, tag, rf.Added, rf.Removed, len(rf.Hunks))
 			a.put(contentX, y, drawW, fitLabel(lbl, drawW), hdrBg.Foreground(a.accent.GetForeground()).Bold(true))
@@ -482,12 +519,13 @@ func (a *App) drawAgentReview() {
 func (a *App) drawReviewFileList(st *agentReviewState) {
 	r := st.FileListRect
 	a.fill(r, a.chrome)
-	a.put(r.X+1, r.Y, r.W-2, fitLabel(fmt.Sprintf("Changed Files (%d)", len(st.Session.Files)), r.W-2), a.chrome.Foreground(a.colors.muted).Bold(true))
+	visIdx := reviewVisibleFileIndices(st)
+	a.put(r.X+1, r.Y, r.W-2, fitLabel(fmt.Sprintf("Changed Files (%d)", len(visIdx)), r.W-2), a.chrome.Foreground(a.colors.muted).Bold(true))
 	bodyH := max(1, r.H-1)
-	maxTop := max(0, len(st.Session.Files)-bodyH)
+	maxTop := max(0, len(visIdx)-bodyH)
 	st.SidebarTop = max(0, min(st.SidebarTop, maxTop))
-	for i := 0; i < bodyH && st.SidebarTop+i < len(st.Session.Files); i++ {
-		fi := st.SidebarTop + i
+	for i := 0; i < bodyH && st.SidebarTop+i < len(visIdx); i++ {
+		fi := visIdx[st.SidebarTop+i]
 		rf := st.Session.Files[fi]
 		y := r.Y + 1 + i
 		rowStyle := a.chrome
@@ -502,6 +540,9 @@ func (a *App) drawReviewFileList(st *agentReviewState) {
 			count = "!"
 		}
 		lbl := prefix + rf.RelPath
+		if rf.LaneID > 0 {
+			lbl += fmt.Sprintf(" #%d", rf.LaneID)
+		}
 		countStr := " (" + count + ")"
 		cw := text.Width(countStr, 4)
 		a.put(r.X, y, max(0, r.W-cw-1), fitLabel(lbl, max(0, r.W-cw-1)), rowStyle)
@@ -652,11 +693,12 @@ func (a *App) agentReviewMouse(x, y, wheel int, fresh bool) bool {
 			st.SidebarTop = max(0, st.SidebarTop+wheel)
 		}
 		if fresh {
+			visIdx := reviewVisibleFileIndices(st)
 			idx := st.SidebarTop + (y - st.FileListRect.Y - 1)
-			if idx >= 0 && idx < len(st.Session.Files) {
+			if idx >= 0 && idx < len(visIdx) {
 				a.exitReviewInlineEdit()
 				a.focus = "agentReview"
-				a.jumpReviewToFile(idx)
+				a.jumpReviewToFile(visIdx[idx])
 			}
 		}
 		return true

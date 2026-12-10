@@ -675,6 +675,9 @@ func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 		prevConfigOptions := st.configOptions
 
 		cl, seq, root := st.client, st.connectSeq, a.root
+		if lane := a.laneForACPState(st); lane != nil {
+			root = lane.effectiveRoot(a.root)
+		}
 		st.loadSeq++
 		loadSeq := st.loadSeq
 		st.sessionLoading = true
@@ -693,70 +696,72 @@ func (a *App) resumeACPSessionFromHistory(rec acp.SessionRecord) {
 			defer cancel()
 			loadRes, err := cl.LoadSession(ctx, rec.SessionID, root, nil)
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq || a.acp.loadSeq != loadSeq {
-					return
-				}
-				a.acp.sessionLoading = false
-				a.acp.loadingSessionID = ""
-				if err != nil {
-					if len(rec.Messages) > 0 {
-						// Enter explicit read-only snapshot mode detached from prevSessionID so
-						// prompts cannot accidentally go to the old session or pollute its history.
-						a.acp.blocks = nil
-						a.acp.transcriptSize = 0
-						a.acp.scrollTop = 0
-						a.acp.sessionID = ""
-						a.acp.lastSessionID = ""
-						a.acp.viewingSnapshot = true
-						a.acp.snapshotTitle = rec.Title
-						a.acp.state = acp.StateReady
+				a.withACPSession(st, func() {
+					if a.acp == nil || a.acp.connectSeq != seq || a.acp.loadSeq != loadSeq {
+						return
+					}
+					a.acp.sessionLoading = false
+					a.acp.loadingSessionID = ""
+					if err != nil {
+						if len(rec.Messages) > 0 {
+							// Enter explicit read-only snapshot mode detached from prevSessionID so
+							// prompts cannot accidentally go to the old session or pollute its history.
+							a.acp.blocks = nil
+							a.acp.transcriptSize = 0
+							a.acp.scrollTop = 0
+							a.acp.sessionID = ""
+							a.acp.lastSessionID = ""
+							a.acp.viewingSnapshot = true
+							a.acp.snapshotTitle = rec.Title
+							a.acp.state = acp.StateReady
+							a.restoreACPLocalTranscript(rec)
+							a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (session/load failed: %v) · click New for a live chat", rec.Title, err))
+						} else {
+							// No local snapshot available: restore the previous live session intact.
+							a.acp.blocks = prevBlocks
+							a.acp.transcriptSize = prevTranscriptSize
+							a.acp.scrollTop = prevScrollTop
+							a.acp.sessionID = prevSessionID
+							a.acp.lastSessionID = prevLastSessionID
+							a.acp.viewingSnapshot = prevViewingSnapshot
+							a.acp.snapshotTitle = prevSnapshotTitle
+							a.acp.modes = prevModes
+							a.acp.models = prevModels
+							a.acp.configOptions = prevConfigOptions
+							a.acp.state = acp.StateReady
+							a.appendACPSystemBlock("Failed to load session " + shortID(rec.SessionID) + ": " + err.Error())
+						}
+						a.invalidate()
+						return
+					}
+					a.acp.viewingSnapshot = false
+					a.acp.snapshotTitle = ""
+					a.acp.deletedSessionID = ""
+					a.acp.sessionID = rec.SessionID
+					a.acp.lastSessionID = rec.SessionID
+					a.acp.state = acp.StateReady
+					if loadRes.Modes != nil {
+						a.acp.modes = loadRes.Modes
+					}
+					if loadRes.Models != nil {
+						a.acp.models = loadRes.Models
+					}
+					if len(loadRes.ConfigOptions) > 0 {
+						a.acp.configOptions = loadRes.ConfigOptions
+					}
+					hasReplayed := false
+					for _, b := range a.acp.blocks {
+						if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
+							hasReplayed = true
+							break
+						}
+					}
+					if !hasReplayed && len(rec.Messages) > 0 {
 						a.restoreACPLocalTranscript(rec)
-						a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (session/load failed: %v) · click New for a live chat", rec.Title, err))
-					} else {
-						// No local snapshot available: restore the previous live session intact.
-						a.acp.blocks = prevBlocks
-						a.acp.transcriptSize = prevTranscriptSize
-						a.acp.scrollTop = prevScrollTop
-						a.acp.sessionID = prevSessionID
-						a.acp.lastSessionID = prevLastSessionID
-						a.acp.viewingSnapshot = prevViewingSnapshot
-						a.acp.snapshotTitle = prevSnapshotTitle
-						a.acp.modes = prevModes
-						a.acp.models = prevModels
-						a.acp.configOptions = prevConfigOptions
-						a.acp.state = acp.StateReady
-						a.appendACPSystemBlock("Failed to load session " + shortID(rec.SessionID) + ": " + err.Error())
 					}
+					a.appendACPSystemBlock("Resumed session " + shortID(rec.SessionID) + " (" + rec.Title + ")")
 					a.invalidate()
-					return
-				}
-				a.acp.viewingSnapshot = false
-				a.acp.snapshotTitle = ""
-				a.acp.deletedSessionID = ""
-				a.acp.sessionID = rec.SessionID
-				a.acp.lastSessionID = rec.SessionID
-				a.acp.state = acp.StateReady
-				if loadRes.Modes != nil {
-					a.acp.modes = loadRes.Modes
-				}
-				if loadRes.Models != nil {
-					a.acp.models = loadRes.Models
-				}
-				if len(loadRes.ConfigOptions) > 0 {
-					a.acp.configOptions = loadRes.ConfigOptions
-				}
-				hasReplayed := false
-				for _, b := range a.acp.blocks {
-					if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
-						hasReplayed = true
-						break
-					}
-				}
-				if !hasReplayed && len(rec.Messages) > 0 {
-					a.restoreACPLocalTranscript(rec)
-				}
-				a.appendACPSystemBlock("Resumed session " + shortID(rec.SessionID) + " (" + rec.Title + ")")
-				a.invalidate()
+				})
 			})
 		}()
 		return

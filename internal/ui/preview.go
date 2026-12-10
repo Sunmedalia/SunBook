@@ -183,10 +183,16 @@ func (a *App) openExplorerFile(raw string) error {
 		d := a.preview
 		a.promotePreview(d)
 		a.activate(d)
+		if a.inADEMode() {
+			a.adeEnsureStage(adeStageCode)
+		}
 		return nil
 	}
 	if err := a.openResolvedFile(resolved, true); err != nil {
 		return err
+	}
+	if a.inADEMode() {
+		a.adeEnsureStage(adeStageCode)
 	}
 	if a.isPreviewDoc(a.view().Doc) && a.preview.Path == resolved {
 		a.previewSourcePath = raw
@@ -208,9 +214,15 @@ func (a *App) openSearchClick(index int) {
 	key := previewSearchHit{Path: resolved, Line: h.Line, Column: h.Column, Valid: true}
 	if a.isActivePreviewDocPath(resolved) && a.previewSearch == key {
 		a.openSearchResultResolved(resolved, false)
+		if a.inADEMode() {
+			a.adeEnsureStage(adeStageCode)
+		}
 		return
 	}
 	a.openSearchResultResolved(resolved, true)
+	if a.inADEMode() {
+		a.adeEnsureStage(adeStageCode)
+	}
 	if a.isPreviewDoc(a.view().Doc) && a.preview.Path == resolved {
 		a.previewSourcePath = h.Path
 		a.previewSearch = key

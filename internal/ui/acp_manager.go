@@ -400,28 +400,37 @@ func (a *App) resolveInitialAgent() (string, string, config.AgentConfig) {
 	return "", "", config.AgentConfig{}
 }
 
-// acpPendingPermissionCount returns the number of queued Agent permission requests.
+// acpPendingPermissionCount returns the total number of queued Agent permission requests across all lanes.
 func (a *App) acpPendingPermissionCount() int {
-	if a.acp == nil || a.acp.permQueue == nil {
-		return 0
+	total := 0
+	for _, l := range a.allACPLanes() {
+		total += acpLanePendingPermCount(l.ACP)
 	}
-	return a.acp.permQueue.Len()
+	return total
 }
 
-// acpActiveCount returns 1 if an ACP session is currently running/busy, else 0.
+// acpActiveCount returns the number of currently active ACP/Native Agent lanes.
 func (a *App) acpActiveCount() int {
-	if a.acp == nil || !a.acp.state.Active() {
-		return 0
+	n := 0
+	for _, l := range a.allACPLanes() {
+		if l.ACP != nil && l.ACP.state.Active() {
+			n++
+		}
 	}
-	return 1
+	return n
 }
 
-// acpBusy reports whether an ACP turn or permission request is actively in progress.
+// acpBusy reports whether any agent lane has an active turn or pending permission request.
 func (a *App) acpBusy() bool {
-	if a.acp == nil {
-		return false
+	if a.acpPendingPermissionCount() > 0 {
+		return true
 	}
-	return a.acp.state.Busy() || a.acpPendingPermissionCount() > 0
+	for _, l := range a.allACPLanes() {
+		if l.ACP != nil && l.ACP.state.Busy() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) toggleACPPanel() {
@@ -651,11 +660,28 @@ func (a *App) startACPSession(resume bool) {
 		}
 	}
 
+	lane := a.laneForACPState(st)
 	root := a.root
+	laneID := 0
+	laneTitle := ""
+	if lane != nil {
+		root = lane.effectiveRoot(a.root)
+		laneID = lane.ID
+		laneTitle = a.laneDisplayName(lane)
+	}
 	ws := a.workspace()
 	wsGen := a.workspaceGen
 	agID, agName, agCfg := st.agentID, st.agentName, st.agentCfg
-	bridge := &acpHostBridge{app: a, seq: seq, root: root, agentName: agName, agentCfg: agCfg}
+	bridge := &acpHostBridge{
+		app:       a,
+		targetACP: st,
+		laneID:    laneID,
+		laneTitle: laneTitle,
+		seq:       seq,
+		root:      root,
+		agentName: agName,
+		agentCfg:  agCfg,
+	}
 	opts := acp.StartOptions{
 		AgentID:       agID,
 		Name:          agName,
@@ -683,14 +709,17 @@ func (a *App) startACPSession(resume bool) {
 				msg += " · install: " + launch.InstallHint
 			}
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
-					return
-				}
-				a.acp.state = acp.StateError
-				a.acp.lastError = msg
-				a.appendACPSystemBlock("Failed to start " + agName + ": " + msg)
-				a.invalidate()
-				a.syncDaemonState(false)
+				a.withACPSession(st, func() {
+					if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+						return
+					}
+					a.acp.state = acp.StateError
+					a.acp.lastError = msg
+					a.appendACPSystemBlock("Failed to start " + agName + ": " + msg)
+					a.touchADELaneActivity(st, true)
+					a.invalidate()
+					a.syncDaemonState(false)
+				})
 			})
 			return
 		}
@@ -706,28 +735,33 @@ func (a *App) startACPSession(resume bool) {
 		if launch.ViaFallback && launch.FallbackNote != "" {
 			note := "Launching " + agName + " " + launch.FallbackNote + "…"
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
-					return
-				}
-				a.appendACPSystemBlock(note)
-				a.invalidate()
+				a.withACPSession(st, func() {
+					if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+						return
+					}
+					a.appendACPSystemBlock(note)
+					a.invalidate()
+				})
 			})
 		}
 
 		client, err := ws.StartACP(a.ctx, launchOpts, bridge)
 		if err != nil {
 			a.post(func() {
-				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
-					return
-				}
-				a.acp.state = acp.StateError
-				a.acp.lastError = err.Error()
-				if errors.Is(err, workspace.ErrUnsupported) {
-					a.acp.lastError = "Remote sunbook-server does not support ACP yet; reconnect/update remote server"
-				}
-				a.appendACPSystemBlock("Failed to start " + agName + ": " + a.acp.lastError)
-				a.invalidate()
-				a.syncDaemonState(false)
+				a.withACPSession(st, func() {
+					if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen {
+						return
+					}
+					a.acp.state = acp.StateError
+					a.acp.lastError = err.Error()
+					if errors.Is(err, workspace.ErrUnsupported) {
+						a.acp.lastError = "Remote sunbook-server does not support ACP yet; reconnect/update remote server"
+					}
+					a.appendACPSystemBlock("Failed to start " + agName + ": " + a.acp.lastError)
+					a.touchADELaneActivity(st, true)
+					a.invalidate()
+					a.syncDaemonState(false)
+				})
 			})
 			return
 		}
@@ -772,84 +806,88 @@ func (a *App) startACPSession(resume bool) {
 		}
 
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen || a.readOnly {
-				go client.Close()
-				return
-			}
-			a.acp.sessionLoading = false
-			a.acp.loadingSessionID = ""
-			a.acp.client = client
-			if sessErr != nil {
-				if len(initRes.AuthMethods) > 0 {
-					a.acp.state = acp.StateAuthRequired
-					a.acp.lastError = "Authentication required: " + sessErr.Error()
-					a.appendACPSystemBlock("Agent requires authentication (" + initRes.AuthMethods[0].Name + "). Use Command Palette → ACP: Authenticate.")
-				} else {
-					a.acp.state = acp.StateError
-					a.acp.lastError = sessErr.Error()
-					a.appendACPSystemBlock("Failed to create session: " + sessErr.Error())
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq || a.workspaceGen != wsGen || a.readOnly {
+					go client.Close()
+					return
 				}
-				a.invalidate()
-				a.syncDaemonState(false)
-				return
-			}
-			infoName := agName
-			if initRes.AgentInfo != nil && initRes.AgentInfo.Title != "" {
-				infoName = initRes.AgentInfo.Title
-			} else if initRes.AgentInfo != nil && initRes.AgentInfo.Name != "" {
-				infoName = initRes.AgentInfo.Name
-			}
-			a.acp.agentName = infoName
-			if snapshotOnly {
-				a.acp.sessionID = ""
-				a.acp.lastSessionID = ""
-				a.acp.viewingSnapshot = true
-				a.acp.snapshotTitle = pendingSnap.Title
+				a.acp.sessionLoading = false
+				a.acp.loadingSessionID = ""
+				a.acp.client = client
+				if sessErr != nil {
+					if len(initRes.AuthMethods) > 0 {
+						a.acp.state = acp.StateAuthRequired
+						a.acp.lastError = "Authentication required: " + sessErr.Error()
+						a.appendACPSystemBlock("Agent requires authentication (" + initRes.AuthMethods[0].Name + "). Use Command Palette → ACP: Authenticate.")
+					} else {
+						a.acp.state = acp.StateError
+						a.acp.lastError = sessErr.Error()
+						a.appendACPSystemBlock("Failed to create session: " + sessErr.Error())
+					}
+					a.touchADELaneActivity(st, true)
+					a.invalidate()
+					a.syncDaemonState(false)
+					return
+				}
+				infoName := agName
+				if initRes.AgentInfo != nil && initRes.AgentInfo.Title != "" {
+					infoName = initRes.AgentInfo.Title
+				} else if initRes.AgentInfo != nil && initRes.AgentInfo.Name != "" {
+					infoName = initRes.AgentInfo.Name
+				}
+				a.acp.agentName = infoName
+				if snapshotOnly {
+					a.acp.sessionID = ""
+					a.acp.lastSessionID = ""
+					a.acp.viewingSnapshot = true
+					a.acp.snapshotTitle = pendingSnap.Title
+					a.acp.state = acp.StateReady
+					a.acp.lastError = ""
+					a.acp.blocks = nil
+					a.restoreACPLocalTranscript(*pendingSnap)
+					reason := infoName + " does not advertise session/load"
+					if loadFailedErr != nil {
+						reason = "session/load failed: " + loadFailedErr.Error()
+					}
+					a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (%s) · click New for a live chat", pendingSnap.Title, reason))
+					a.invalidate()
+					a.syncDaemonState(false)
+					return
+				}
+				a.acp.viewingSnapshot = false
+				a.acp.snapshotTitle = ""
+				a.acp.sessionID = sessionID
+				a.acp.lastSessionID = sessionID
+				a.acp.modes = modes
+				a.acp.models = models
+				a.acp.configOptions = configOptions
 				a.acp.state = acp.StateReady
 				a.acp.lastError = ""
-				a.acp.blocks = nil
-				a.restoreACPLocalTranscript(*pendingSnap)
-				reason := infoName + " does not advertise session/load"
-				if loadFailedErr != nil {
-					reason = "session/load failed: " + loadFailedErr.Error()
-				}
-				a.appendACPSystemBlock(fmt.Sprintf("Viewing read-only local snapshot of %q (%s) · click New for a live chat", pendingSnap.Title, reason))
-				a.invalidate()
-				a.syncDaemonState(false)
-				return
-			}
-			a.acp.viewingSnapshot = false
-			a.acp.snapshotTitle = ""
-			a.acp.sessionID = sessionID
-			a.acp.lastSessionID = sessionID
-			a.acp.modes = modes
-			a.acp.models = models
-			a.acp.configOptions = configOptions
-			a.acp.state = acp.StateReady
-			a.acp.lastError = ""
-			if loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0 {
-				hasReplayed := false
-				for _, b := range a.acp.blocks {
-					if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
-						hasReplayed = true
-						break
+				if loadedOK && pendingSnap != nil && len(pendingSnap.Messages) > 0 {
+					hasReplayed := false
+					for _, b := range a.acp.blocks {
+						if b.Kind == acpBlockUser || b.Kind == acpBlockAssistant {
+							hasReplayed = true
+							break
+						}
+					}
+					if !hasReplayed {
+						a.restoreACPLocalTranscript(*pendingSnap)
 					}
 				}
-				if !hasReplayed {
-					a.restoreACPLocalTranscript(*pendingSnap)
+				msg := fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID))
+				if loadedOK {
+					msg = fmt.Sprintf("Resumed %s session %s", infoName, shortID(sessionID))
+				} else if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
+					if saved, err := acp.ListSessionRecords(histDir, wsKey, agID, 50); err == nil && len(saved) > 0 {
+						msg += fmt.Sprintf(" · %d saved in History", len(saved))
+					}
 				}
-			}
-			msg := fmt.Sprintf("Connected to %s (session %s)", infoName, shortID(sessionID))
-			if loadedOK {
-				msg = fmt.Sprintf("Resumed %s session %s", infoName, shortID(sessionID))
-			} else if wsKey, histDir := a.acpHistoryPaths(); histDir != "" {
-				if saved, err := acp.ListSessionRecords(histDir, wsKey, agID, 50); err == nil && len(saved) > 0 {
-					msg += fmt.Sprintf(" · %d saved in History", len(saved))
-				}
-			}
-			a.appendACPSystemBlock(msg)
-			a.invalidate()
-			a.syncDaemonState(false)
+				a.appendACPSystemBlock(msg)
+				a.touchADELaneActivity(st, false)
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
 		})
 	}()
 }
@@ -896,6 +934,9 @@ func (a *App) stopACPSessionInternal(clearSessionID, syncClose bool) {
 	st.turnActive = false
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
+	}
+	if lane := a.laneForACPState(st); lane != nil {
+		a.removeAllADEPermissionsForLane(lane.ID)
 	}
 	if st.nativeSession != nil {
 		// Cancel the in-flight native turn first; the session is then closed and
@@ -1061,28 +1102,34 @@ func (a *App) newACPSession() {
 	cl := st.client
 	seq := st.connectSeq
 	root := a.root
+	if lane := a.laneForACPState(st); lane != nil {
+		root = lane.effectiveRoot(a.root)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 		defer cancel()
 		res, err := cl.NewSession(ctx, root, nil)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
-				return
-			}
-			if err != nil {
-				a.acp.lastError = err.Error()
-				a.appendACPSystemBlock("New session failed: " + err.Error())
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq {
+					return
+				}
+				if err != nil {
+					a.acp.lastError = err.Error()
+					a.appendACPSystemBlock("New session failed: " + err.Error())
+					a.touchADELaneActivity(st, true)
+					a.invalidate()
+					return
+				}
+				a.acp.sessionID = res.SessionID
+				a.acp.lastSessionID = res.SessionID
+				a.acp.modes = res.Modes
+				a.acp.models = res.Models
+				a.acp.configOptions = res.ConfigOptions
+				a.acp.state = acp.StateReady
+				a.appendACPSystemBlock("Started new session " + shortID(res.SessionID))
 				a.invalidate()
-				return
-			}
-			a.acp.sessionID = res.SessionID
-			a.acp.lastSessionID = res.SessionID
-			a.acp.modes = res.Modes
-			a.acp.models = res.Models
-			a.acp.configOptions = res.ConfigOptions
-			a.acp.state = acp.StateReady
-			a.appendACPSystemBlock("Started new session " + shortID(res.SessionID))
-			a.invalidate()
+			})
 		})
 	}()
 }
@@ -1159,37 +1206,40 @@ func (a *App) sendACPPrompt() {
 		defer cancel()
 		res, err := cl.Prompt(turnCtx, sid, blocks)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq {
-				return
-			}
-			if a.acp.cancelTimer != nil {
-				a.acp.cancelTimer.Stop()
-				a.acp.cancelTimer = nil
-			}
-			wasCancelling := a.acp.state == acp.StateCancelling
-			a.acp.turnActive = false
-			a.acp.turnCancel = nil
-			a.finalizeStreamingThoughts()
-			a.finalizeStreamingAssistants()
-			if err != nil {
-				if wasCancelling || errors.Is(err, context.Canceled) {
-					a.acp.state = acp.StateReady
-					a.appendACPSystemBlock("Turn cancelled")
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq {
+					return
+				}
+				if a.acp.cancelTimer != nil {
+					a.acp.cancelTimer.Stop()
+					a.acp.cancelTimer = nil
+				}
+				wasCancelling := a.acp.state == acp.StateCancelling
+				a.acp.turnActive = false
+				a.acp.turnCancel = nil
+				a.finalizeStreamingThoughts()
+				a.finalizeStreamingAssistants()
+				if err != nil {
+					if wasCancelling || errors.Is(err, context.Canceled) {
+						a.acp.state = acp.StateReady
+						a.appendACPSystemBlock("Turn cancelled")
+					} else {
+						a.acp.state = acp.StateReady
+						a.acp.lastError = err.Error()
+						a.appendACPSystemBlock("Prompt error: " + err.Error())
+					}
 				} else {
 					a.acp.state = acp.StateReady
-					a.acp.lastError = err.Error()
-					a.appendACPSystemBlock("Prompt error: " + err.Error())
+					if res.StopReason != "" && res.StopReason != acp.StopReasonEndTurn {
+						a.appendACPSystemBlock("Stopped: " + res.StopReason)
+					}
 				}
-			} else {
-				a.acp.state = acp.StateReady
-				if res.StopReason != "" && res.StopReason != acp.StopReasonEndTurn {
-					a.appendACPSystemBlock("Stopped: " + res.StopReason)
-				}
-			}
-			a.onACPTurnFinished(a.acp.agentName)
-			a.saveACPSessionSnapshot()
-			a.invalidate()
-			a.syncDaemonState(false)
+				a.touchADELaneActivity(st, true)
+				a.onACPTurnFinished(a.acp.agentName)
+				a.saveACPSessionSnapshot()
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
 		})
 	}()
 }
@@ -1205,6 +1255,9 @@ func (a *App) cancelACPTurn() {
 	st.state = acp.StateCancelling
 	if st.permQueue != nil {
 		st.permQueue.CancelAll()
+	}
+	if lane := a.laneForACPState(st); lane != nil {
+		a.removeAllADEPermissionsForLane(lane.ID)
 	}
 	if st.nativeSession != nil {
 		st.nativeSession.Cancel()
@@ -1234,16 +1287,19 @@ func (a *App) cancelACPTurn() {
 	}
 	st.cancelTimer = time.AfterFunc(acpCancelAckTimeout, func() {
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq || !a.acp.turnActive || a.acp.state != acp.StateCancelling {
-				return
-			}
-			a.acp.cancelTimer = nil
-			a.stopACPSession(false)
-			a.acp.state = acp.StateError
-			a.acp.lastError = "Agent did not confirm cancel in time; session disconnected"
-			a.appendACPSystemBlock("Cancel timed out · session disconnected; reconnect to send a new prompt")
-			a.invalidate()
-			a.syncDaemonState(false)
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != connSeq || a.acp.turnSeq != turnSeq || !a.acp.turnActive || a.acp.state != acp.StateCancelling {
+					return
+				}
+				a.acp.cancelTimer = nil
+				a.stopACPSession(false)
+				a.acp.state = acp.StateError
+				a.acp.lastError = "Agent did not confirm cancel in time; session disconnected"
+				a.appendACPSystemBlock("Cancel timed out · session disconnected; reconnect to send a new prompt")
+				a.touchADELaneActivity(st, true)
+				a.invalidate()
+				a.syncDaemonState(false)
+			})
 		})
 	})
 	a.invalidate()
@@ -1434,15 +1490,17 @@ func (a *App) authenticateACPAgent() {
 					defer cancel()
 					err := cl.Authenticate(ctx, m.ID)
 					a.post(func() {
-						if a.acp == nil || a.acp.connectSeq != seq {
-							return
-						}
-						if err != nil {
-							a.notify("Authentication failed: " + err.Error())
-							return
-						}
-						a.notify("Authenticated · starting session")
-						a.newACPSession()
+						a.withACPSession(st, func() {
+							if a.acp == nil || a.acp.connectSeq != seq {
+								return
+							}
+							if err != nil {
+								a.notify("Authentication failed: " + err.Error())
+								return
+							}
+							a.notify("Authenticated · starting session")
+							a.newACPSession()
+						})
 					})
 				}()
 			},
@@ -1493,10 +1551,20 @@ func (a *App) showACPStderr() {
 
 type acpHostBridge struct {
 	app       *App
+	targetACP *acpState
+	laneID    int
+	laneTitle string
 	seq       uint64
 	root      string
 	agentName string
 	agentCfg  config.AgentConfig
+}
+
+func (b *acpHostBridge) acpState() *acpState {
+	if b.targetACP != nil {
+		return b.targetACP
+	}
+	return b.app.acp
 }
 
 func (b *acpHostBridge) pathGuard() acp.PathGuard {
@@ -1511,16 +1579,21 @@ func (b *acpHostBridge) pathGuard() acp.PathGuard {
 }
 
 func (b *acpHostBridge) OnSessionUpdate(sessionID string, update acp.ParsedUpdate) {
+	st := b.targetACP
 	b.app.post(func() {
-		if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
-			return
-		}
-		b.app.applyACPSessionUpdate(sessionID, update)
+		b.app.withACPSession(st, func() {
+			if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
+				return
+			}
+			b.app.applyACPSessionUpdate(sessionID, update)
+			b.app.touchADELaneActivity(b.app.acp, false)
+		})
 	})
 }
 
 func (b *acpHostBridge) recordApprovedExec(req acp.RequestPermissionParams, res acp.RequestPermissionResult) {
-	if b.app.acp == nil || res.Outcome.Outcome != acp.OutcomeSelected {
+	st := b.acpState()
+	if st == nil || res.Outcome.Outcome != acp.OutcomeSelected {
 		return
 	}
 	if req.ToolCall.Kind != "execute" {
@@ -1543,7 +1616,6 @@ func (b *acpHostBridge) recordApprovedExec(req acp.RequestPermissionParams, res 
 		return
 	}
 	exp := time.Now().Add(15 * time.Second)
-	st := b.app.acp
 	st.execPermMu.Lock()
 	if st.execApproved == nil {
 		st.execApproved = make(map[string]time.Time)
@@ -1555,10 +1627,10 @@ func (b *acpHostBridge) recordApprovedExec(req acp.RequestPermissionParams, res 
 }
 
 func (b *acpHostBridge) consumeApprovedExec(cmd, summary string) bool {
-	if b.app.acp == nil {
+	st := b.acpState()
+	if st == nil {
 		return false
 	}
-	st := b.app.acp
 	now := time.Now()
 	st.execPermMu.Lock()
 	defer st.execPermMu.Unlock()
@@ -1626,7 +1698,7 @@ func extractExecApprovalKeys(tc acp.ToolCallSummary) []string {
 }
 
 func (b *acpHostBridge) RequestPermission(ctx context.Context, req acp.RequestPermissionParams) (acp.RequestPermissionResult, error) {
-	st := b.app.acp
+	st := b.acpState()
 	if st == nil {
 		return acp.CancelledPermissionResult(), nil
 	}
@@ -1634,27 +1706,33 @@ func (b *acpHostBridge) RequestPermission(ctx context.Context, req acp.RequestPe
 		res := acp.SelectedPermissionResult(optID)
 		b.recordApprovedExec(req, res)
 		b.app.post(func() {
-			if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
-				b.app.appendACPSystemBlock(fmt.Sprintf("Auto-applied (%s): %s", kind, req.ToolCall.Title))
-				b.app.invalidate()
-			}
+			b.app.withACPSession(st, func() {
+				if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
+					b.app.appendACPSystemBlock(fmt.Sprintf("Auto-applied (%s): %s", kind, req.ToolCall.Title))
+					b.app.invalidate()
+				}
+			})
 		})
 		return res, nil
 	}
 
 	pending := st.permQueue.Enqueue(b.agentName, req)
 	b.app.post(func() {
-		if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
-			pending.Respond(acp.CancelledPermissionResult())
-			return
-		}
-		b.app.acp.state = acp.StateWaitingPermission
-		b.app.acp.permSelected = 0
-		b.app.acp.permBodyTop = 0
-		// Surface overlay when a new permission request enters the queue.
-		b.app.acp.permMinimized = false
-		b.app.invalidate()
-		b.app.syncDaemonState(false)
+		b.app.withACPSession(st, func() {
+			if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
+				pending.Respond(acp.CancelledPermissionResult())
+				return
+			}
+			b.app.acp.state = acp.StateWaitingPermission
+			b.app.acp.permSelected = 0
+			b.app.acp.permBodyTop = 0
+			// Surface overlay when a new permission request enters the queue.
+			b.app.acp.permMinimized = false
+			b.app.recordADEPermissionEnqueued(st, pending.ID)
+			b.app.touchADELaneActivity(st, true)
+			b.app.invalidate()
+			b.app.syncDaemonState(false)
+		})
 	})
 
 	timeout := time.Duration(b.agentCfg.EffectivePermissionTimeoutSec()) * time.Second
@@ -1666,17 +1744,20 @@ func (b *acpHostBridge) RequestPermission(ctx context.Context, req acp.RequestPe
 
 	postCleanup := func() {
 		b.app.post(func() {
-			if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
-				if b.app.acp.permQueue.Len() == 0 {
-					if b.app.acp.turnActive {
-						b.app.acp.state = acp.StatePrompting
-					} else if b.app.acp.state == acp.StateWaitingPermission {
-						b.app.acp.state = acp.StateReady
+			b.app.withACPSession(st, func() {
+				b.app.removeADEPermissionOrder(st, pending.ID)
+				if b.app.acp != nil && b.app.acp.connectSeq == b.seq {
+					if b.app.acp.permQueue.Len() == 0 {
+						if b.app.acp.turnActive {
+							b.app.acp.state = acp.StatePrompting
+						} else if b.app.acp.state == acp.StateWaitingPermission {
+							b.app.acp.state = acp.StateReady
+						}
 					}
+					b.app.invalidate()
+					b.app.syncDaemonState(false)
 				}
-				b.app.invalidate()
-				b.app.syncDaemonState(false)
-			}
+			})
 		})
 	}
 
@@ -1855,9 +1936,25 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 	decodedText, savedBOM, savedCRLF := editor.DecodeText(writtenBytes)
 
 	doneCh := make(chan struct{}, 1)
+	targetACP := b.targetACP
 	b.app.post(func() {
 		defer func() { doneCh <- struct{}{} }()
-		b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, b.agentName, savedState)
+		b.app.withACPSession(targetACP, func() {
+			conflictNotice := b.app.checkSharedLaneWriteConflict(resolved, b.laneID, b.laneTitle)
+			b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, b.agentName, savedState)
+			if conflictNotice != "" {
+				if b.app.agentReview != nil && b.app.agentReview.Session != nil {
+					if rf := b.app.agentReview.Session.FileByPath(b.app.canonicalReviewPath(resolved)); rf != nil {
+						rf.ExternalConflict = true
+					}
+					if b.app.agentReview.Active {
+						b.app.rebuildReviewRows()
+					}
+				}
+				b.app.appendACPSystemBlockKind("error", conflictNotice)
+				b.app.notify(conflictNotice)
+			}
+		})
 	})
 	select {
 	case <-doneCh:
@@ -1902,7 +1999,7 @@ func (b *acpHostBridge) CreateTerminal(ctx context.Context, req acp.TerminalCrea
 	}
 
 	ws := b.app.workspace()
-	st := b.app.acp
+	st := b.acpState()
 	if st == nil {
 		return "", errors.New("acp session closed")
 	}
@@ -1951,12 +2048,13 @@ func (b *acpHostBridge) CreateTerminal(ctx context.Context, req acp.TerminalCrea
 }
 
 func (b *acpHostBridge) lookupTerminal(terminalID string) (*acpManagedTerminal, error) {
-	if b.app.acp == nil {
+	st := b.acpState()
+	if st == nil {
 		return nil, errors.New("acp session closed")
 	}
-	b.app.acp.termMu.Lock()
-	mt := b.app.acp.terms[terminalID]
-	b.app.acp.termMu.Unlock()
+	st.termMu.Lock()
+	mt := st.terms[terminalID]
+	st.termMu.Unlock()
 	if mt == nil {
 		return nil, fmt.Errorf("unknown terminalId %q", terminalID)
 	}
@@ -1997,13 +2095,14 @@ func (b *acpHostBridge) TerminalKill(_ context.Context, _, terminalID string) er
 }
 
 func (b *acpHostBridge) TerminalRelease(_ context.Context, _, terminalID string) error {
-	if b.app.acp == nil {
+	st := b.acpState()
+	if st == nil {
 		return nil
 	}
-	b.app.acp.termMu.Lock()
-	mt := b.app.acp.terms[terminalID]
-	delete(b.app.acp.terms, terminalID)
-	b.app.acp.termMu.Unlock()
+	st.termMu.Lock()
+	mt := st.terms[terminalID]
+	delete(st.terms, terminalID)
+	st.termMu.Unlock()
 	if mt != nil {
 		mt.kill()
 	}
@@ -2011,33 +2110,40 @@ func (b *acpHostBridge) TerminalRelease(_ context.Context, _, terminalID string)
 }
 
 func (b *acpHostBridge) OnProcessExit(err error, stderrTail string) {
+	st := b.targetACP
 	b.app.post(func() {
-		if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
-			return
-		}
-		st := b.app.acp
-		st.stderrTail = stderrTail
-		if st.cancelTimer != nil {
-			st.cancelTimer.Stop()
-			st.cancelTimer = nil
-		}
-		st.turnActive = false
-		if st.turnCancel != nil {
-			st.turnCancel()
-			st.turnCancel = nil
-		}
-		st.permQueue.CancelAll()
-		b.app.releaseAllACPTerminals()
-		st.client = nil
-		st.state = acp.StateError
-		msg := b.agentName + " process exited"
-		if err != nil {
-			msg = fmt.Sprintf("%s exited: %v", b.agentName, err)
-		}
-		st.lastError = msg
-		b.app.appendACPSystemBlock(msg + " · run ACP: Restart Agent or reconnect")
-		b.app.invalidate()
-		b.app.syncDaemonState(false)
+		b.app.withACPSession(st, func() {
+			if b.app.acp == nil || b.app.acp.connectSeq != b.seq {
+				return
+			}
+			cur := b.app.acp
+			cur.stderrTail = stderrTail
+			if cur.cancelTimer != nil {
+				cur.cancelTimer.Stop()
+				cur.cancelTimer = nil
+			}
+			cur.turnActive = false
+			if cur.turnCancel != nil {
+				cur.turnCancel()
+				cur.turnCancel = nil
+			}
+			cur.permQueue.CancelAll()
+			if b.laneID > 0 {
+				b.app.removeAllADEPermissionsForLane(b.laneID)
+			}
+			b.app.releaseAllACPTerminals()
+			cur.client = nil
+			cur.state = acp.StateError
+			msg := b.agentName + " process exited"
+			if err != nil {
+				msg = fmt.Sprintf("%s exited: %v", b.agentName, err)
+			}
+			cur.lastError = msg
+			b.app.appendACPSystemBlock(msg + " · run ACP: Restart Agent or reconnect")
+			b.app.touchADELaneActivity(cur, true)
+			b.app.invalidate()
+			b.app.syncDaemonState(false)
+		})
 	})
 }
 
@@ -2618,29 +2724,31 @@ func (a *App) refreshWorkspaceMCPCacheAsync() {
 	go func() {
 		wsMCP := tools.DiscoverWorkspaceMCP(ctx, backend, root, isRemote)
 		a.post(func() {
-			if a.acp == nil || a.acp.mcpWorkspaceSeq != seq {
-				return
-			}
-			if a.root != root || a.readOnly {
-				a.acp.mcpWorkspaceLoading = false
-				return
-			}
-			a.acp.mcpWorkspaceCache = wsMCP
-			a.acp.mcpWorkspaceCacheRoot = root
-			a.acp.mcpWorkspaceCacheRO = false
-			a.acp.mcpWorkspaceLoaded = true
-			a.acp.mcpWorkspaceLoading = false
-			if modalKindOf(a.modal) == modalKindAgentConfig {
-				if cm := a.modal.agentConfig(); cm != nil && cm.ActiveTab == agentTabMCP {
-					selKey := ""
-					if a.modal.Selected >= 0 && a.modal.Selected < len(a.modal.Visible) {
-						selKey = a.modal.Visible[a.modal.Selected].Path
-					}
-					a.openAgentConfigModal(agentTabMCP, selKey)
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.mcpWorkspaceSeq != seq {
 					return
 				}
-			}
-			a.invalidate()
+				if a.root != root || a.readOnly {
+					a.acp.mcpWorkspaceLoading = false
+					return
+				}
+				a.acp.mcpWorkspaceCache = wsMCP
+				a.acp.mcpWorkspaceCacheRoot = root
+				a.acp.mcpWorkspaceCacheRO = false
+				a.acp.mcpWorkspaceLoaded = true
+				a.acp.mcpWorkspaceLoading = false
+				if modalKindOf(a.modal) == modalKindAgentConfig {
+					if cm := a.modal.agentConfig(); cm != nil && cm.ActiveTab == agentTabMCP {
+						selKey := ""
+						if a.modal.Selected >= 0 && a.modal.Selected < len(a.modal.Visible) {
+							selKey = a.modal.Visible[a.modal.Selected].Path
+						}
+						a.openAgentConfigModal(agentTabMCP, selKey)
+						return
+					}
+				}
+				a.invalidate()
+			})
 		})
 	}()
 }
@@ -2820,43 +2928,55 @@ func (a *App) scheduleACPRender() {
 }
 
 func (a *App) nextACPWake() time.Time {
-	if a.acp == nil {
-		return zeroTime
-	}
-	due := a.acp.renderDue
-	if a.acp.turnActive && a.acp.open {
-		nextAnim := a.acp.lastAnimTick.Add(acpAnimTickInterval)
-		if a.acp.lastAnimTick.IsZero() {
-			nextAnim = time.Now().Add(acpAnimTickInterval)
+	var due time.Time
+	add := func(t time.Time) {
+		if !t.IsZero() && (due.IsZero() || t.Before(due)) {
+			due = t
 		}
-		if due.IsZero() || nextAnim.Before(due) {
-			due = nextAnim
+	}
+	inADE := a.inADEMode()
+	for _, l := range a.allACPLanes() {
+		st := l.ACP
+		if st == nil {
+			continue
+		}
+		add(st.renderDue)
+		if st.turnActive && (st.open || inADE) {
+			nextAnim := st.lastAnimTick.Add(acpAnimTickInterval)
+			if st.lastAnimTick.IsZero() {
+				nextAnim = time.Now().Add(acpAnimTickInterval)
+			}
+			add(nextAnim)
 		}
 	}
 	return due
 }
 
 func (a *App) flushACPScheduled(now time.Time) {
-	if a.acp == nil {
-		return
-	}
 	dirty := false
-	if !a.acp.renderDue.IsZero() && !now.Before(a.acp.renderDue) {
-		a.acp.renderDue = zeroTime
-		dirty = true
-	}
-	if a.acp.turnActive && a.acp.open {
-		if a.acp.lastAnimTick.IsZero() || !now.Before(a.acp.lastAnimTick.Add(acpAnimTickInterval)) {
-			a.acp.lastAnimTick = now
-			a.acp.animFrame++
-			// Invalidate active streaming thoughts and running tool cards so live duration & spinner tick cleanly.
-			for _, blk := range a.acp.blocks {
-				if (blk.Kind == acpBlockThought && blk.Streaming) ||
-					(blk.Kind == acpBlockToolCall && (blk.Status == "in_progress" || blk.Status == "pending")) {
-					blk.Rev++
-				}
-			}
+	inADE := a.inADEMode()
+	for _, l := range a.allACPLanes() {
+		st := l.ACP
+		if st == nil {
+			continue
+		}
+		if !st.renderDue.IsZero() && !now.Before(st.renderDue) {
+			st.renderDue = zeroTime
 			dirty = true
+		}
+		if st.turnActive && (st.open || inADE) {
+			if st.lastAnimTick.IsZero() || !now.Before(st.lastAnimTick.Add(acpAnimTickInterval)) {
+				st.lastAnimTick = now
+				st.animFrame++
+				// Invalidate active streaming thoughts and running tool cards so live duration & spinner tick cleanly.
+				for _, blk := range st.blocks {
+					if (blk.Kind == acpBlockThought && blk.Streaming) ||
+						(blk.Kind == acpBlockToolCall && (blk.Status == "in_progress" || blk.Status == "pending")) {
+						blk.Rev++
+					}
+				}
+				dirty = true
+			}
 		}
 	}
 	if dirty {

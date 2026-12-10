@@ -171,7 +171,11 @@ func (a *App) layoutACPSubRects(st *acpState) {
 		composerH = max(minInputLines+chipsH+footerH, r.H/2)
 	}
 	activityH := 0
-	if (st.turnActive || (a.acpPendingPermissionCount() > 0 && st.permMinimized)) && r.H >= 10 {
+	lanePerms := acpLanePendingPermCount(st)
+	if !a.inADEMode() {
+		lanePerms = a.acpPendingPermissionCount()
+	}
+	if (st.turnActive || (lanePerms > 0 && st.permMinimized)) && r.H >= 10 {
 		activityH = 1
 	}
 	bodyH := max(1, r.H-st.headerRect.H-activityH-composerH)
@@ -186,11 +190,24 @@ func (a *App) layoutACPSubRects(st *acpState) {
 }
 
 func (a *App) drawACPPanel() {
+	a.drawACPPanelWithLane(nil, true)
+}
+
+func (a *App) drawACPPanelForLane(lane *adeLane, isActive bool) {
+	a.drawACPPanelWithLane(lane, isActive)
+}
+
+func (a *App) drawACPPanelWithLane(lane *adeLane, isActive bool) {
 	if a.acp == nil || !a.acp.open || a.acp.panelRect.W <= 0 {
 		return
 	}
 	st := a.acp
 	r := st.panelRect
+	inADE := lane != nil && a.inADEMode()
+	copyPaneID := 0
+	if lane != nil {
+		copyPaneID = lane.ID
+	}
 	st.blockHits = st.blockHits[:0]
 	st.chipHits = st.chipHits[:0]
 	st.quickHits = st.quickHits[:0]
@@ -212,24 +229,37 @@ func (a *App) drawACPPanel() {
 	// --- Header (2 rows) ---
 	hr := st.headerRect
 	a.fill(hr, a.chrome)
-	focused := a.focus == "acp" || a.focus == "acpInput"
+	focused := isActive && (a.focus == "acp" || a.focus == "acpInput")
 	if focused {
 		a.put(hr.X, hr.Y, 1, "▎", a.accent.Background(a.chrome.GetBackground()).Bold(true))
+	} else if inADE {
+		a.put(hr.X, hr.Y, 1, "│", a.chrome.Foreground(a.colors.border))
 	}
 	title := st.agentName
 	if title == "" {
 		title = "ACP Agent"
+	}
+	if inADE && a.adeMux != nil && len(a.adeMux.lanes) > 1 {
+		title = a.laneDisplayName(lane)
 	}
 	badgeText, badgeStyle := acpStatusBadgeStyle(a, st)
 	badgeW := text.Width(badgeText, 4)
 
 	titleMax := max(0, hr.W-badgeW-3)
 	titleStr := fitLabel(title, titleMax)
-	a.put(hr.X+1, hr.Y, titleMax, titleStr, styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay()))
+	titleStyle := styleChromeHeading(a.accent.Background(a.chrome.GetBackground()), a.fontDisplay())
+	if inADE && !isActive {
+		titleStyle = a.chrome.Foreground(a.colors.muted)
+	}
+	a.put(hr.X+1, hr.Y, titleMax, titleStr, titleStyle)
+	permCountHere := acpLanePendingPermCount(st)
+	if !inADE {
+		permCountHere = a.acpPendingPermissionCount()
+	}
 	if badgeW > 0 && hr.W > badgeW+4 {
 		badgeX := hr.X + hr.W - 1 - badgeW
 		a.put(badgeX, hr.Y, badgeW, badgeText, badgeStyle)
-		if a.acpPendingPermissionCount() > 0 {
+		if permCountHere > 0 {
 			st.quickHits = append(st.quickHits, acpQuickPillHit{
 				X0: badgeX, X1: badgeX + badgeW, Y: hr.Y,
 				Command: "acp.permission",
@@ -238,27 +268,29 @@ func (a *App) drawACPPanel() {
 		}
 	}
 
-	// Row 2: Action buttons (right-pin Maximize & Close so they stay accessible on narrow widths).
-	maxGlyph := "⤢"
-	if st.maximized {
-		maxGlyph = "⤡"
-	}
-	if ascii {
-		maxGlyph = "^"
-		if st.maximized {
-			maxGlyph = "v"
-		}
-	}
-	closeLbl := "×"
-	closeW := text.Width(closeLbl, 4) + 2
-	maxW := text.Width(maxGlyph, 4) + 2
+	// Row 2: Action buttons (right-pin Maximize & Close in IDE mode; in ADE mode lane chrome owns close/zoom).
 	rightBound := hr.X + hr.W - 1
-	if hr.W > closeW+maxW+8 {
-		closeX := rightBound - closeW
-		maxX := closeX - 1 - maxW
-		a.drawButton(maxX, hr.Y+1, maxGlyph, "acp.maximize", "Maximize / Restore Agent Panel", st.maximized)
-		a.drawButton(closeX, hr.Y+1, closeLbl, "acp.close", "Hide Agent panel (Ctrl+Shift+A)", false)
-		rightBound = maxX - 1
+	if !inADE {
+		maxGlyph := "⤢"
+		if st.maximized {
+			maxGlyph = "⤡"
+		}
+		if ascii {
+			maxGlyph = "^"
+			if st.maximized {
+				maxGlyph = "v"
+			}
+		}
+		closeLbl := "×"
+		closeW := text.Width(closeLbl, 4) + 2
+		maxW := text.Width(maxGlyph, 4) + 2
+		if hr.W > closeW+maxW+8 {
+			closeX := rightBound - closeW
+			maxX := closeX - 1 - maxW
+			a.drawButton(maxX, hr.Y+1, maxGlyph, "acp.maximize", "Maximize / Restore Agent Panel", st.maximized)
+			a.drawButton(closeX, hr.Y+1, closeLbl, "acp.close", "Hide Agent panel (Ctrl+Shift+A)", false)
+			rightBound = maxX - 1
+		}
 	}
 
 	bx := hr.X + 1
@@ -267,11 +299,15 @@ func (a *App) drawACPPanel() {
 		if bx+bw > rightBound {
 			return
 		}
-		a.drawButton(bx, hr.Y+1, lbl, cmd, hint, active)
+		if isActive {
+			a.drawButton(bx, hr.Y+1, lbl, cmd, hint, active)
+		} else {
+			a.drawButtonForMode(a.effectiveActivityIcons(), bx, hr.Y+1, lbl, cmd, hint, active, false)
+		}
 		bx += bw + 1
 	}
-	if permN := a.acpPendingPermissionCount(); permN > 0 {
-		addBtn(fmt.Sprintf("Perm(%d)", permN), "acp.permission", "Open pending permission approval (Ctrl+K P)", true)
+	if permCountHere > 0 {
+		addBtn(fmt.Sprintf("Perm(%d)", permCountHere), "acp.permission", "Open pending permission approval (Ctrl+K P)", true)
 	}
 	addBtn("Agent", "acp.chooseAgent", "Select or switch coding agent (Native / ACP)", false)
 	addBtn("History", "agent.sessions", "Browse & resume saved sessions (History)", false)
@@ -379,7 +415,7 @@ func (a *App) drawACPPanel() {
 		rr := allRows[st.scrollTop+rowIdx]
 		y := br.Y + rowIdx
 		rowBg := a.base
-		if a.focus == "acp" && rr.blockIdx >= 0 && rr.blockIdx == st.selectedBlock && rr.rowInBlk == 0 {
+		if isActive && a.focus == "acp" && rr.blockIdx >= 0 && rr.blockIdx == st.selectedBlock && rr.rowInBlk == 0 {
 			rowBg = a.base.Background(a.colors.selection)
 			a.fill(rect{br.X + 1, y, contentW, 1}, rowBg)
 		}
@@ -397,7 +433,7 @@ func (a *App) drawACPPanel() {
 			curHit = nil
 		}
 	}
-	a.highlightACPSelection()
+	a.highlightACPSelectionFor(st, copyPaneID)
 	if !st.autoFollow && st.scrollTop < maxTop && br.H > 1 {
 		notice := " ↓ New output (End) "
 		nw := text.Width(notice, 4)
@@ -405,7 +441,7 @@ func (a *App) drawACPPanel() {
 			a.put(br.X+br.W-nw-2, br.Y+br.H-1, nw, notice, a.chrome.Background(a.colors.raised).Foreground(a.accent.GetForeground()))
 		}
 	}
-	a.drawContentScrollbar(br, &st.scrollTop, st.totalLines, "acp", 0)
+	a.drawContentScrollbarForPane(br, &st.scrollTop, st.totalLines, "acp", 0, copyPaneID)
 
 	// --- Live Activity Bar / Minimized Permission Banner ---
 	if st.activityRect.H > 0 {
@@ -415,12 +451,12 @@ func (a *App) drawACPPanel() {
 			actBg = a.chrome
 		}
 		a.fill(ar, actBg)
-		if permN := a.acpPendingPermissionCount(); permN > 0 && st.permMinimized {
+		if permCountHere > 0 && st.permMinimized {
 			icon := "⚠"
 			if ascii {
 				icon = "!"
 			}
-			banner := fmt.Sprintf("%s Permission pending (%d) · Click to review (Ctrl+K P)", icon, permN)
+			banner := fmt.Sprintf("%s Permission pending (%d) · Click to review (Ctrl+K P)", icon, permCountHere)
 			a.put(ar.X+1, ar.Y, max(1, ar.W-2), fitLabel(banner, max(1, ar.W-2)), actBg.Foreground(a.colors.warning).Bold(true))
 			st.quickHits = append(st.quickHits, acpQuickPillHit{
 				X0: ar.X, X1: ar.X + ar.W, Y: ar.Y,
@@ -472,14 +508,14 @@ func (a *App) drawACPPanel() {
 	ir := st.inputRect
 	inputBg := a.base.Background(a.colors.inset)
 	railStyle := a.chrome.Foreground(a.colors.border)
-	if a.focus == "acpInput" {
+	if isActive && a.focus == "acpInput" {
 		railStyle = a.accent.Background(a.chrome.GetBackground()).Bold(true)
 	}
 	for row := 0; row < ir.H; row++ {
 		a.put(cr.X+1, ir.Y+row, 1, "▎", railStyle)
 	}
 	a.fill(ir, inputBg)
-	cursorAllowed := a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) && !(acpDropdownOverlay{}).Active(a)
+	cursorAllowed := isActive && a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) && !(acpDropdownOverlay{}).Active(a)
 	if st.input == "" {
 		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent…", ir.W), inputBg.Foreground(a.colors.muted))
 	} else {
@@ -520,8 +556,8 @@ func (a *App) drawACPPanel() {
 		a.drawACPComposerFooter(st, rect{cr.X + 1, cr.Y + cr.H - 1, max(1, cr.W-2), 1}, ascii, true)
 	}
 
-	// Draw @mention / /slash popup above composer if open.
-	if st.mentionOpen && len(st.mentionItems) > 0 {
+	// Draw @mention / /slash popup above composer if open on active lane.
+	if isActive && st.mentionOpen && len(st.mentionItems) > 0 {
 		a.drawACPMentionPopup(st)
 	}
 }
@@ -1569,10 +1605,39 @@ func (a *App) executeACPBlockClick(hit acpBlockHit) {
 }
 
 func (a *App) acpMouse(x, y, wheel int, press, fresh bool, mod tcell.ModMask) bool {
+	if a.inADEMode() && a.adeMux != nil {
+		for _, lane := range a.effectiveVisibleADELanes() {
+			if lane == nil || lane.ACP == nil || !lane.ACP.open || lane.ACP.panelRect.W <= 0 {
+				continue
+			}
+			st := lane.ACP
+			inMention := st.mentionOpen && st.mentionRect.contains(x, y)
+			if !inMention && !st.panelRect.contains(x, y) {
+				continue
+			}
+			if fresh && lane.ID != a.adeMux.activeLaneID {
+				a.switchADELane(lane.ID)
+			}
+			handled := false
+			a.withACPSession(st, func() {
+				handled = a.acpMouseActive(lane, x, y, wheel, press, fresh, mod)
+			})
+			return handled
+		}
+		return false
+	}
+	return a.acpMouseActive(nil, x, y, wheel, press, fresh, mod)
+}
+
+func (a *App) acpMouseActive(lane *adeLane, x, y, wheel int, press, fresh bool, mod tcell.ModMask) bool {
 	if a.acp == nil || !a.acp.open || a.acp.panelRect.W <= 0 {
 		return false
 	}
 	st := a.acp
+	copyPaneID := 0
+	if lane != nil {
+		copyPaneID = lane.ID
+	}
 	if st.dividerRect.W > 0 && st.dividerRect.contains(x, y) && fresh {
 		a.drag = "acpDivider"
 		return true
@@ -1645,7 +1710,7 @@ func (a *App) acpMouse(x, y, wheel int, press, fresh bool, mod tcell.ModMask) bo
 					break
 				}
 			}
-			if a.acpContentRect().contains(x, y) && a.startSurfaceSelect(copyBoxACP, 0, nil, nil, 0, x, y, mod) {
+			if a.acpContentRectFor(st).contains(x, y) && a.startSurfaceSelect(copyBoxACP, copyPaneID, nil, nil, 0, x, y, mod) {
 				// Defer single-click block action (toggle/jump/inspect) until mouse release
 				// so dragging, double-clicking, or triple-clicking cleanly selects & copies text.
 				if !a.copyMode && a.clickCount == 1 && mod&tcell.ModShift == 0 && matchedHit != nil && matchedHit.Action != "" && matchedHit.Action != "select" {

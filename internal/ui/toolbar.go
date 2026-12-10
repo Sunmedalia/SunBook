@@ -319,16 +319,137 @@ func (a *App) showFindButton() bool {
 		a.modal == nil
 }
 
+func (a *App) drawToolbarModeToggle(x, w int) int {
+	ascii := a.effectiveActivityIcons() == "ascii"
+	spark := "✦ "
+	if ascii {
+		spark = "* "
+	}
+	inADE := a.inADEMode()
+	if w >= 90 {
+		ideLbl := " IDE "
+		adeLbl := " " + spark + "ADE "
+		ideW := text.Width(ideLbl, 4)
+		adeW := text.Width(adeLbl, 4)
+		ideStyle := a.chrome.Foreground(a.colors.muted)
+		adeStyle := a.chrome.Foreground(a.colors.muted)
+		if !inADE {
+			ideStyle = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
+		} else {
+			adeStyle = a.base.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+		}
+		if a.hoverCommand == "view.modeIDE" && inADE {
+			ideStyle = a.base.Background(a.colors.hover).Bold(true)
+		}
+		if a.hoverCommand == "view.modeADE" && !inADE {
+			adeStyle = a.base.Background(a.colors.hover).Foreground(a.accent.GetForeground()).Bold(true)
+		}
+		ideRect := rect{x, 0, ideW, 1}
+		sepX := x + ideW
+		adeRect := rect{sepX + 1, 0, adeW, 1}
+		a.fill(ideRect, ideStyle)
+		a.put(ideRect.X, 0, ideW, ideLbl, ideStyle)
+		a.put(sepX, 0, 1, "│", a.chrome.Foreground(a.colors.border))
+		a.fill(adeRect, adeStyle)
+		a.put(adeRect.X, 0, adeW, adeLbl, adeStyle)
+		a.hitboxes.AddButton(button{rect: ideRect, Command: "view.modeIDE", Hint: "Switch to IDE Mode (Alt+Shift+A / Ctrl+K A)"})
+		a.hitboxes.AddButton(button{rect: adeRect, Command: "view.modeADE", Hint: "Switch to ADE Mode — Agentic Development Environment (Alt+Shift+A / Ctrl+K A)"})
+		if a.ade != nil {
+			a.ade.modeToggleIDE = ideRect
+			a.ade.modeToggleADE = adeRect
+		}
+		return ideW + 1 + adeW
+	}
+	// Compact single toggle pill on 60..89 col terminals.
+	lbl := " " + spark + "ADE "
+	if inADE {
+		lbl = " IDE "
+	}
+	pw := text.Width(lbl, 4)
+	st := a.base.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
+	if inADE {
+		st = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
+	}
+	if a.hoverCommand == "view.toggleADE" {
+		st = a.base.Background(a.colors.hover).Foreground(a.accent.GetForeground()).Bold(true)
+	}
+	r := rect{x, 0, pw, 1}
+	a.fill(r, st)
+	a.put(r.X, 0, pw, lbl, st)
+	a.hitboxes.AddButton(button{rect: r, Command: "view.toggleADE", Hint: "Toggle IDE ↔ ADE Mode (Alt+Shift+A / Ctrl+K A)"})
+	if a.ade != nil {
+		if inADE {
+			a.ade.modeToggleIDE = r
+		} else {
+			a.ade.modeToggleADE = r
+		}
+	}
+	return pw
+}
+
+func (a *App) drawADEToolbar(x, w int) {
+	helpLabel := a.actionLabel("app.help", "Help", a.cfg.CompactUI || w < 40)
+	moreLabel := a.actionLabel("app.commands", "More", true)
+	helpX := w - text.Width(helpLabel, 4) - 3
+	moreX := helpX - text.Width(moreLabel, 4) - 3
+	rightX := moreX
+	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
+	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)
+
+	sum := a.reviewSummary()
+	revLabel := "Review"
+	if sum.PendingFiles > 0 {
+		revLabel = fmt.Sprintf("Review(%d)", sum.PendingFiles)
+	}
+	skLabel := "Skills"
+	if n := a.agentEnabledSkillCount(); n > 0 {
+		skLabel = fmt.Sprintf("Skills(%d)", n)
+	}
+	mcpConn, mcpTotal := a.agentMCPCounts()
+	mcpLabel := "MCP"
+	if mcpTotal > 0 {
+		mcpLabel = fmt.Sprintf("MCP %d/%d", mcpConn, mcpTotal)
+	}
+	termActive := a.ade != nil && a.ade.stageOpen && a.ade.stageTab == adeStageTerminal
+	actions := []struct {
+		label, id, hint string
+		active          bool
+	}{
+		{"+ Lane", "ade.newLane", "Create new shared Agent lane", false},
+		{"Agent", "acp.chooseAgent", "Select or switch coding agent (Native / ACP)", false},
+		{revLabel, "review.open", "Open multi-file Agent Diff Review (Ctrl+K 1)", sum.PendingFiles > 0},
+		{"Terminal", "ade.stageTerminal", "Show Terminal stage (Ctrl+K 3 / F4)", termActive},
+		{skLabel, "agent.skills", "Manage workspace & user Skills", false},
+		{mcpLabel, "agent.mcp", "Manage MCP servers", mcpConn > 0},
+		{"Cfg", "agent.configureNative", "Open SunBook Native Agent Control Center", false},
+	}
+	compact := a.cfg.CompactUI || w < 96
+	for _, act := range actions {
+		label := act.label
+		if act.id != "ade.newLane" {
+			label = a.actionLabel(act.id, act.label, compact)
+		}
+		bw := text.Width(label, 4) + 2
+		if x+bw >= rightX {
+			continue
+		}
+		x += a.drawButton(x, 0, label, act.id, act.hint, act.active) + 1
+	}
+}
+
 func (a *App) drawToolbar() {
 	w, _ := a.screen.Size()
 	x := 1
 	if w >= 60 {
 		a.put(x, 0, 8, "SUNBOOK", a.accent.Bold(true))
-		if w >= 100 {
-			x = 10
-		} else {
-			x = 9
+		x = 9
+	}
+	if a.inADEMode() {
+		if w >= 60 {
+			x += a.drawToolbarModeToggle(x, w) + 1
 		}
+		a.drawADEToolbar(x, w)
+		return
 	}
 	actions := []struct {
 		label, id, hint        string
@@ -357,6 +478,32 @@ func (a *App) drawToolbar() {
 	helpX := w - text.Width(helpLabel, 4) - 3
 	moreX := helpX - text.Width(moreLabel, 4) - 3
 	rightX := moreX
+	if w >= 90 {
+		x += a.drawToolbarModeToggle(x, w) + 1
+	} else if w >= 60 {
+		// On 60..89 col IDE terminals, show the compact ADE pill when all built-in
+		// IDE actions still fit cleanly alongside Find and any plugin toolbar buttons.
+		availRight := rightX
+		if a.showFindButton() {
+			findLabel := a.actionLabel("search.find", "Find", a.cfg.CompactUI)
+			availRight -= text.Width(findLabel, 4) + 3
+			availRight -= len(a.editorToolbarPluginButtons()) * 4
+		}
+		builtInW := 0
+		for i, action := range actions {
+			if i >= 6 {
+				break
+			}
+			compact := a.cfg.CompactUI || w < 100 || action.iconOnly
+			if action.id == "view.split" && !a.cfg.CompactUI {
+				compact = false
+			}
+			builtInW += text.Width(a.actionLabel(action.id, action.label, compact), 4) + 3
+		}
+		if x+8+builtInW <= availRight {
+			x += a.drawToolbarModeToggle(x, w) + 1
+		}
+	}
 	if a.showFindButton() {
 		findLabel := a.actionLabel("search.find", "Find", a.cfg.CompactUI)
 		findX := rightX - text.Width(findLabel, 4) - 3

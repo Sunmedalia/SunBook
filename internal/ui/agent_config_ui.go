@@ -2159,14 +2159,15 @@ func (a *App) reconcileActiveNativeMCPAsync() {
 	if a.acp == nil || a.acp.nativeSession == nil {
 		return
 	}
-	sess := a.acp.nativeSession
-	seq := a.acp.connectSeq
+	st := a.acp
+	sess := st.nativeSession
+	seq := st.connectSeq
 	// Create immutable deep snapshots and allocate a monotonic revision on the UI
 	// goroutine before handing off to a background goroutine.
 	naCfg := config.CloneNativeAgentConfig(a.cfg.NativeAgent)
 	secrets := config.CloneAgentMCPSecrets(a.cfg.AgentMCPSecrets)
 	rev := sess.AllocateMCPRevision()
-	runCtx := a.acp.nativeCtx
+	runCtx := st.nativeCtx
 	if runCtx == nil {
 		runCtx = a.ctx
 	}
@@ -2177,15 +2178,17 @@ func (a *App) reconcileActiveNativeMCPAsync() {
 		}
 		statuses := sess.MCPStatus()
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
-				return
-			}
-			a.acp.mcpAppliedRev = rev
-			a.acp.mcpStatuses = statuses
-			for _, n := range notes {
-				a.appendACPSystemBlockKind("mcp", n)
-			}
-			a.invalidate()
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq || rev < a.acp.mcpAppliedRev {
+					return
+				}
+				a.acp.mcpAppliedRev = rev
+				a.acp.mcpStatuses = statuses
+				for _, n := range notes {
+					a.appendACPSystemBlockKind("mcp", n)
+				}
+				a.invalidate()
+			})
 		})
 	}()
 }

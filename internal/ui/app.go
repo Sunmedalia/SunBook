@@ -137,6 +137,8 @@ type App struct {
 	toolProbeDisabled     bool
 	remote                *remoteUIState
 	acp                   *acpState
+	adeMux                *adeMuxState
+	ade                   *adeState
 	nativeProviderFactory func(id string, cfg config.LLMProviderConfig, apiKey, proxyURL string) (llm.Provider, error)
 	nativeModelsFetcher   func(ctx context.Context, providerID string, cfg config.LLMProviderConfig, apiKey, proxyURL string) ([]llm.RemoteModel, error)
 	fetchedNativeModels   map[string][]llm.RemoteModel
@@ -685,7 +687,7 @@ func (a *App) Close() {
 	}
 	a.updater.close()
 	a.closeLSP()
-	a.stopACPSessionSync(true)
+	a.stopAllADELanesSync(false)
 	a.closeTerminals()
 	for _, st := range a.syntaxDocs {
 		st.closed = true
@@ -725,6 +727,9 @@ func (a *App) openNavigate(path string) error {
 	for _, d := range a.docs {
 		if d.Path == resolved || sameCanonicalPath(d.Path, resolved) {
 			a.activate(d)
+			if a.inADEMode() {
+				a.adeEnsureStage(adeStageCode)
+			}
 			return nil
 		}
 	}
@@ -743,6 +748,9 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 			a.activateDocInPane(targetPane, d)
 			if !preview && wasPreview {
 				a.notifyPreviewPromoted(d)
+			}
+			if a.inADEMode() {
+				a.adeEnsureStage(adeStageCode)
 			}
 			return nil
 		}
@@ -800,6 +808,9 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 	a.startLanguage(d)
 	a.applyDocSettings(d)
 	a.syncWatchDirs()
+	if a.inADEMode() {
+		a.adeEnsureStage(adeStageCode)
+	}
 	return nil
 }
 func (a *App) changed(d *editor.Document) {
@@ -944,6 +955,17 @@ func (a *App) setCursorStyle(cs tcell.CursorStyle) {
 
 func (a *App) toggleTerminal() {
 	a.termPrefix = ""
+	if a.inADEMode() {
+		if a.focus == "terminal" {
+			a.termFind = nil
+			a.focus = "acpInput"
+			a.syncTerminalFocus()
+			a.invalidate()
+			return
+		}
+		a.adeSetStage(adeStageTerminal, true)
+		return
+	}
 	if a.focus == "terminal" {
 		a.panelMaximized = false
 		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
@@ -967,6 +989,10 @@ func (a *App) toggleTerminal() {
 	a.syncTerminalFocus()
 }
 func (a *App) showTerminal() {
+	if a.inADEMode() {
+		a.adeSetStage(adeStageTerminal, true)
+		return
+	}
 	p := a.ensurePanelPane(paneTerminal)
 	if p == nil {
 		return

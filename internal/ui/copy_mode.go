@@ -625,15 +625,48 @@ func (a *App) problemsContentRect(p *pane) rect {
 	return rect{X: p.BodyRect.X + 1, Y: p.BodyRect.Y, W: w, H: p.BodyRect.H}
 }
 
-func (a *App) acpContentRect() rect {
-	if a.acp == nil || !a.acp.open || a.acp.bodyRect.W <= 3 || a.acp.bodyRect.H <= 0 {
+func (a *App) acpStateForCopyPane(paneID int) *acpState {
+	if paneID > 0 && a.adeMux != nil {
+		if l := a.findADELane(paneID); l != nil && l.ACP != nil {
+			return l.ACP
+		}
+	}
+	return a.acp
+}
+
+func (a *App) acpContentRectFor(st *acpState) rect {
+	if st == nil || !st.open || st.bodyRect.W <= 3 || st.bodyRect.H <= 0 {
 		return rect{}
 	}
-	w := a.acp.bodyRect.W - 3
+	w := st.bodyRect.W - 3
 	if w <= 0 {
 		return rect{}
 	}
-	return rect{X: a.acp.bodyRect.X + 1, Y: a.acp.bodyRect.Y, W: w, H: a.acp.bodyRect.H}
+	return rect{X: st.bodyRect.X + 1, Y: st.bodyRect.Y, W: w, H: st.bodyRect.H}
+}
+
+func (a *App) acpContentRect() rect {
+	return a.acpContentRectFor(a.acp)
+}
+
+func (a *App) acpLaneAtContentPoint(x, y int) (int, *acpState, rect) {
+	if a.inADEMode() && a.adeMux != nil {
+		for _, l := range a.effectiveVisibleADELanes() {
+			if l == nil || l.ACP == nil {
+				continue
+			}
+			cr := a.acpContentRectFor(l.ACP)
+			if cr.contains(x, y) {
+				return l.ID, l.ACP, cr
+			}
+		}
+		return 0, nil, rect{}
+	}
+	cr := a.acpContentRect()
+	if cr.contains(x, y) {
+		return a.currentACPCopyPaneID(), a.acp, cr
+	}
+	return 0, nil, rect{}
 }
 
 // Editor Copy Mode selection (strictly bounded to editorContentRect).
@@ -1288,11 +1321,11 @@ func (a *App) surfaceInfoFor(kind copyBoxKind, paneID int, preview *pluginSplitP
 		}, true
 
 	case copyBoxACP:
-		if a.acp == nil || !a.acp.open {
+		st := a.acpStateForCopyPane(paneID)
+		if st == nil || !st.open {
 			return surfaceViewInfo{}, false
 		}
-		st := a.acp
-		cr := a.acpContentRect()
+		cr := a.acpContentRectFor(st)
 		if cr.W <= 0 || cr.H <= 0 {
 			return surfaceViewInfo{}, false
 		}
@@ -1378,7 +1411,9 @@ func (a *App) validateCopySurfaceSelection() bool {
 		}
 		return true
 	case copyBoxACP:
-		if a.acp == nil || !a.acp.open || a.acp.renderedSeq != s.RenderSeq || len(a.acp.renderedLines) != s.RenderedLen || a.acp.renderedWidth != s.RenderWidth {
+		st := a.acpStateForCopyPane(s.PaneID)
+		if st == nil || !st.open || st.bodyRect.W <= 3 || st.bodyRect.H <= 0 ||
+			st.renderedSeq != s.RenderSeq || len(st.renderedLines) != s.RenderedLen || st.renderedWidth != s.RenderWidth {
 			return invalidate()
 		}
 		return true
@@ -1626,10 +1661,12 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 			sel.DocVersion = buf.Version
 		}
 	}
-	if kind == copyBoxACP && a.acp != nil {
-		sel.RenderSeq = a.acp.renderedSeq
-		sel.RenderedLen = len(a.acp.renderedLines)
-		sel.RenderWidth = a.acp.renderedWidth
+	if kind == copyBoxACP {
+		if st := a.acpStateForCopyPane(paneID); st != nil {
+			sel.RenderSeq = st.renderedSeq
+			sel.RenderedLen = len(st.renderedLines)
+			sel.RenderWidth = st.renderedWidth
+		}
 	}
 
 	pos := surfacePos{Row: row, Col: col}
@@ -1846,15 +1883,22 @@ func (a *App) copySurfaceSelectionNow() bool {
 
 func (a *App) finishSurfaceSelectDrag() {
 	endedKind := a.copySurfaceDrag.Kind
+	endedPaneID := a.copySurfaceDrag.PaneID
 	a.copySurfaceDrag = surfaceDragState{}
 	var pendingACPClick *acpBlockHit
-	if endedKind == copyBoxACP && a.acp != nil {
-		pendingACPClick = a.acp.pendingClick
-		a.acp.pendingClick = nil
+	var pendingACPState *acpState
+	if endedKind == copyBoxACP {
+		pendingACPState = a.acpStateForCopyPane(endedPaneID)
+		if pendingACPState != nil {
+			pendingACPClick = pendingACPState.pendingClick
+			pendingACPState.pendingClick = nil
+		}
 	}
 	if !a.validateCopySurfaceSelection() {
 		if pendingACPClick != nil && !a.copyMode {
-			a.executeACPBlockClick(*pendingACPClick)
+			a.withACPSession(pendingACPState, func() {
+				a.executeACPBlockClick(*pendingACPClick)
+			})
 		}
 		return
 	}
@@ -1866,7 +1910,9 @@ func (a *App) finishSurfaceSelectDrag() {
 			a.copyOwner = copyOwner{}
 		}
 		if pendingACPClick != nil && !a.copyMode {
-			a.executeACPBlockClick(*pendingACPClick)
+			a.withACPSession(pendingACPState, func() {
+				a.executeACPBlockClick(*pendingACPClick)
+			})
 		}
 	}
 }
@@ -1950,10 +1996,14 @@ func (a *App) highlightProblemsSelection(p *pane) {
 }
 
 func (a *App) highlightACPSelection() {
-	if !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxACP {
+	a.highlightACPSelectionFor(a.acp, a.currentACPCopyPaneID())
+}
+
+func (a *App) highlightACPSelectionFor(st *acpState, paneID int) {
+	if st == nil || !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxACP || a.copySel.PaneID != paneID {
 		return
 	}
-	info, ok := a.surfaceInfoFor(copyBoxACP, 0, nil, nil, 0)
+	info, ok := a.surfaceInfoFor(copyBoxACP, paneID, nil, nil, 0)
 	if !ok {
 		return
 	}
@@ -1964,8 +2014,53 @@ func (a *App) copyBoxAt(x, y int) (copyBoxRef, string) {
 	if a.modal != nil || a.terminalMenu != nil || a.termFind != nil {
 		return copyBoxRef{}, ""
 	}
-	if a.acpContentRect().contains(x, y) {
-		return copyBoxRef{Kind: copyBoxACP}, "Agent content · Drag / 2x / 3x to select & copy · Right-click re-copy"
+	if laneID, st, _ := a.acpLaneAtContentPoint(x, y); st != nil {
+		return copyBoxRef{Kind: copyBoxACP, PaneID: laneID}, "Agent content · Drag / 2x / 3x to select & copy · Right-click re-copy"
+	}
+	// In ADE mode, skip hidden Stage panes so invisible code/terminal/diff surfaces never capture Copy Mode hits.
+	if a.inADEMode() {
+		if !a.ade.stageOpen {
+			return copyBoxRef{}, ""
+		}
+		switch a.ade.stageTab {
+		case adeStageTerminal:
+			for _, p := range a.visibleTerminalPanes() {
+				if a.terminalContentRect(p).contains(x, y) {
+					return copyBoxRef{Kind: copyBoxTerminal, PaneID: p.ID}, "Terminal content · Drag / 2x / 3x to select & copy · Right-click re-copy"
+				}
+			}
+			return copyBoxRef{}, ""
+		case adeStageCode:
+			if p := a.pluginPreview(); p != nil && a.previewContentRect(p).contains(x, y) {
+				return copyBoxRef{Kind: copyBoxPreview}, "Preview content · Drag / 2x / 3x to select & copy · Right-click re-copy"
+			}
+			if a.comparing() && a.comparison != nil {
+				for dp := 0; dp < 2; dp++ {
+					if a.diffContentRect(a.comparison, dp).contains(x, y) {
+						side := "Old"
+						if dp == 1 {
+							side = "New"
+						}
+						return copyBoxRef{Kind: copyBoxDiff, DiffPane: dp}, "Diff (" + side + ") · Drag / 2x / 3x to select & copy · Right-click re-copy"
+					}
+				}
+			}
+			for _, p := range a.visiblePanes() {
+				if p.Kind != paneEditor {
+					continue
+				}
+				if a.comparing() && rectsOverlap(p.Rect, a.editorArea) {
+					continue
+				}
+				if a.editorContentRect(p).contains(x, y) {
+					return copyBoxRef{Kind: copyBoxEditor, PaneID: p.ID}, "Editor content · Drag / 2x / 3x to select & copy · Right-click re-copy"
+				}
+			}
+			return copyBoxRef{}, ""
+		default:
+			// Review / Overview stages do not expose hidden editor or terminal boxes.
+			return copyBoxRef{}, ""
+		}
 	}
 	for _, p := range a.visiblePanes() {
 		if p.Kind == paneTerminal && a.terminalContentRect(p).contains(x, y) {
@@ -2042,8 +2137,11 @@ func (a *App) handleCopyModeRightClick(x, y int) bool {
 		}
 		return true
 	case copyBoxACP:
+		if ref.PaneID > 0 && a.adeMux != nil && ref.PaneID != a.adeMux.activeLaneID {
+			a.switchADELane(ref.PaneID)
+		}
 		a.focus = "acp"
-		if a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxACP {
+		if a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxACP && a.copySel.PaneID == ref.PaneID {
 			a.copySurfaceSelectionNow()
 		}
 		return true
@@ -2091,7 +2189,7 @@ func (a *App) activeCopyBoxRef() copyBoxRef {
 		}
 	case "acp":
 		if a.acp != nil && a.acp.open {
-			return copyBoxRef{Kind: copyBoxACP}
+			return copyBoxRef{Kind: copyBoxACP, PaneID: a.currentACPCopyPaneID()}
 		}
 	case "markdown":
 		if a.pluginPreview() != nil {
@@ -2155,11 +2253,12 @@ func (a *App) resolveCopyBoxFrame(ref copyBoxRef) (contentRect, outerRect rect, 
 		}
 		return cr, p.Rect, false, true
 	case copyBoxACP:
-		cr := a.acpContentRect()
-		if cr.W <= 0 || cr.H <= 0 || a.acp == nil {
+		st := a.acpStateForCopyPane(ref.PaneID)
+		cr := a.acpContentRectFor(st)
+		if cr.W <= 0 || cr.H <= 0 || st == nil {
 			return rect{}, rect{}, false, false
 		}
-		return cr, a.acp.panelRect, false, true
+		return cr, st.panelRect, false, true
 	}
 	return rect{}, rect{}, false, false
 }

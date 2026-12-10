@@ -15,8 +15,79 @@ import (
 // ACP session/request_permission prompts without clobbering any active a.modal.
 type acpPermissionOverlay struct{}
 
+// acpLanePendingPermCount returns the pending permission count for a specific lane's acpState.
+func acpLanePendingPermCount(st *acpState) int {
+	if st == nil || st.permQueue == nil {
+		return 0
+	}
+	return st.permQueue.Len()
+}
+
+type adePermEntry struct {
+	Lane    *adeLane
+	ACP     *acpState
+	Pending *acp.PendingPermission
+}
+
+// frontACPPermission returns the globally oldest pending permission across all lanes,
+// honoring adeMux.permOrder (FIFO across lanes) with a timestamp fallback for direct
+// permQueue enqueues and a fast path when adeMux is nil.
+func (a *App) frontACPPermission() (adePermEntry, bool) {
+	if a.adeMux != nil {
+		m := a.adeMux
+		// 1. Honor global cross-lane FIFO order, pruning stale resolved entries.
+		for len(m.permOrder) > 0 {
+			ref := m.permOrder[0]
+			lane := m.findLane(ref.LaneID)
+			if lane != nil && lane.ACP != nil && lane.ACP.permQueue != nil {
+				if front := lane.ACP.permQueue.Front(); front != nil && (ref.permID == 0 || front.ID == ref.permID) {
+					return adePermEntry{Lane: lane, ACP: lane.ACP, Pending: front}, true
+				}
+			}
+			m.permOrder = m.permOrder[1:]
+		}
+		// 2. Fallback scan across all lanes by earliest ReceivedAt (handles direct permQueue.Enqueue).
+		var best adePermEntry
+		found := false
+		for _, lane := range m.lanes {
+			if lane == nil || lane.ACP == nil || lane.ACP.permQueue == nil {
+				continue
+			}
+			front := lane.ACP.permQueue.Front()
+			if front == nil {
+				continue
+			}
+			if !found || front.ReceivedAt.Before(best.Pending.ReceivedAt) {
+				best = adePermEntry{Lane: lane, ACP: lane.ACP, Pending: front}
+				found = true
+			}
+		}
+		return best, found
+	}
+	if a.acp == nil || a.acp.permQueue == nil {
+		return adePermEntry{}, false
+	}
+	front := a.acp.permQueue.Front()
+	if front == nil {
+		return adePermEntry{}, false
+	}
+	return adePermEntry{ACP: a.acp, Pending: front}, true
+}
+
+func (a *App) minimizeAllACPPermissions() {
+	for _, l := range a.allACPLanes() {
+		if l.ACP != nil && acpLanePendingPermCount(l.ACP) > 0 {
+			l.ACP.permMinimized = true
+		}
+	}
+	if a.acp != nil {
+		a.acp.permMinimized = true
+	}
+}
+
 func (acpPermissionOverlay) Active(a *App) bool {
-	return a.acp != nil && a.acp.permQueue != nil && a.acp.permQueue.Len() > 0 && !a.acp.permMinimized
+	entry, ok := a.frontACPPermission()
+	return ok && entry.ACP != nil && !entry.ACP.permMinimized
 }
 
 func (acpPermissionOverlay) Render(a *App) {
@@ -32,70 +103,90 @@ func (acpPermissionOverlay) HandleMouse(a *App, x, y int, fresh bool, wheel int)
 }
 
 func (a *App) openACPPermissionOverlay() {
-	if a.acp == nil || a.acp.permQueue == nil || a.acp.permQueue.Len() == 0 {
+	entry, ok := a.frontACPPermission()
+	if !ok {
 		a.notify("No pending ACP permission requests")
 		return
 	}
-	a.acp.permMinimized = false
-	a.acp.permSelected = 0
-	a.acp.permBodyTop = 0
+	for _, l := range a.allACPLanes() {
+		if l.ACP != nil {
+			l.ACP.permMinimized = false
+		}
+	}
+	if a.acp != nil {
+		a.acp.permMinimized = false
+	}
+	entry.ACP.permSelected = 0
+	entry.ACP.permBodyTop = 0
 	a.invalidate()
 }
 
 func (a *App) resolveCurrentACPPermission(opt acp.PermissionOption) {
-	if a.acp == nil || a.acp.permQueue == nil {
+	entry, ok := a.frontACPPermission()
+	if !ok || entry.ACP == nil || entry.Pending == nil {
 		return
 	}
-	front := a.acp.permQueue.Front()
-	if front == nil {
-		return
+	st := entry.ACP
+	front := entry.Pending
+	a.removeADEPermissionOrder(st, front.ID)
+	root := a.root
+	if entry.Lane != nil {
+		root = entry.Lane.effectiveRoot(a.root)
 	}
-	if opt.Kind == acp.PermissionAllowAlways || opt.Kind == acp.PermissionRejectAlways {
-		a.acp.approvals.Record(a.root, front.Params, opt)
-	}
-	a.acp.permQueue.Resolve(front.ID, acp.SelectedPermissionResult(opt.OptionID))
-	a.acp.permSelected = 0
-	a.acp.permBodyTop = 0
-	a.appendACPSystemBlock(fmt.Sprintf("Permission [%s]: %s", opt.Name, front.Params.ToolCall.Title))
+	a.withACPSession(st, func() {
+		if opt.Kind == acp.PermissionAllowAlways || opt.Kind == acp.PermissionRejectAlways {
+			st.approvals.Record(root, front.Params, opt)
+		}
+		st.permQueue.Resolve(front.ID, acp.SelectedPermissionResult(opt.OptionID))
+		st.permSelected = 0
+		st.permBodyTop = 0
+		if st.permQueue.Len() == 0 && st.state == acp.StateWaitingPermission {
+			if st.turnActive {
+				st.state = acp.StatePrompting
+			} else {
+				st.state = acp.StateReady
+			}
+		}
+		a.appendACPSystemBlock(fmt.Sprintf("Permission [%s]: %s", opt.Name, front.Params.ToolCall.Title))
+	})
 	a.invalidate()
 	a.syncDaemonState(false)
 }
 
 func (a *App) acpPermissionKey(name string) bool {
-	if a.acp == nil || a.acp.permQueue == nil {
+	entry, ok := a.frontACPPermission()
+	if !ok || entry.ACP == nil || entry.Pending == nil {
 		return false
 	}
-	front := a.acp.permQueue.Front()
-	if front == nil {
-		return false
-	}
+	st := entry.ACP
+	front := entry.Pending
 	opts := front.Params.Options
 	switch name {
 	case "escape":
 		// Minimize to status bar badge instead of immediately rejecting long-running work.
-		a.acp.permMinimized = true
-		a.notify(fmt.Sprintf("ACP permission minimized (%d pending) · Ctrl+K P or click status bar to reopen", a.acp.permQueue.Len()))
+		a.minimizeAllACPPermissions()
+		a.notify(fmt.Sprintf("ACP permission minimized (%d pending) · Ctrl+K P or click status bar to reopen", a.acpPendingPermissionCount()))
 		a.invalidate()
 		return true
 	case "up", "k":
 		if len(opts) > 0 {
-			a.acp.permSelected = (a.acp.permSelected - 1 + len(opts)) % len(opts)
+			st.permSelected = (st.permSelected - 1 + len(opts)) % len(opts)
 		}
 		return true
 	case "down", "j", "tab":
 		if len(opts) > 0 {
-			a.acp.permSelected = (a.acp.permSelected + 1) % len(opts)
+			st.permSelected = (st.permSelected + 1) % len(opts)
 		}
 		return true
 	case "pageup":
-		a.acp.permBodyTop = max(0, a.acp.permBodyTop-6)
+		st.permBodyTop = max(0, st.permBodyTop-6)
 		return true
 	case "pagedown":
-		a.acp.permBodyTop += 6
+		st.permBodyTop += 6
 		return true
 	case "enter":
-		if a.acp.permSelected >= 0 && a.acp.permSelected < len(opts) {
-			a.resolveCurrentACPPermission(opts[a.acp.permSelected])
+		if st.permSelected >= 0 && st.permSelected < len(opts) {
+			a.resolveCurrentACPPermission(opts[st.permSelected])
 		}
 		return true
 	case "y":
@@ -114,9 +205,22 @@ func (a *App) acpPermissionKey(name string) bool {
 		}
 		return true
 	case "ctrl+c":
-		a.acp.permQueue.Resolve(front.ID, acp.CancelledPermissionResult())
-		a.acp.permSelected = 0
+		a.removeADEPermissionOrder(st, front.ID)
+		a.withACPSession(st, func() {
+			st.permQueue.Resolve(front.ID, acp.CancelledPermissionResult())
+			st.permSelected = 0
+			st.permBodyTop = 0
+			if st.permQueue.Len() == 0 && st.state == acp.StateWaitingPermission {
+				if st.turnActive {
+					st.state = acp.StatePrompting
+				} else {
+					st.state = acp.StateReady
+				}
+			}
+			a.appendACPSystemBlock("Permission cancelled: " + front.Params.ToolCall.Title)
+		})
 		a.invalidate()
+		a.syncDaemonState(false)
 		return true
 	default:
 		if len(name) == 1 && name[0] >= '1' && name[0] <= '9' {
@@ -142,41 +246,43 @@ func findPermissionOptionByKind(opts []acp.PermissionOption, kinds ...string) (a
 }
 
 func (a *App) acpPermissionMouse(x, y int, fresh bool, wheel int) bool {
-	if a.acp == nil || a.acp.permQueue == nil {
+	entry, ok := a.frontACPPermission()
+	if !ok || entry.ACP == nil || entry.Pending == nil {
 		return false
 	}
-	front := a.acp.permQueue.Front()
-	if front == nil {
-		return false
-	}
-	r := a.acp.permOverlayR
+	st := entry.ACP
+	front := entry.Pending
+	r := st.permOverlayR
 	if !r.contains(x, y) {
 		if fresh {
-			a.acp.permMinimized = true
-			a.notify(fmt.Sprintf("Permission minimized (%d pending) · click Perm(%d), status bar, or press Ctrl+K P to reopen", a.acp.permQueue.Len(), a.acp.permQueue.Len()))
+			a.minimizeAllACPPermissions()
+			n := a.acpPendingPermissionCount()
+			a.notify(fmt.Sprintf("Permission minimized (%d pending) · click Perm(%d), status bar, or press Ctrl+K P to reopen", n, n))
 			a.invalidate()
 		}
 		return true
 	}
 	if wheel != 0 {
-		a.acp.permBodyTop = max(0, a.acp.permBodyTop+wheel)
+		st.permBodyTop = max(0, st.permBodyTop+wheel)
 		return true
 	}
 	opts := front.Params.Options
 	optStartY := r.Y + r.H - 2 - len(opts)
 	if fresh && y >= optStartY && y < optStartY+len(opts) {
 		idx := y - optStartY
-		a.acp.permSelected = idx
+		st.permSelected = idx
 		a.resolveCurrentACPPermission(opts[idx])
 	}
 	return true
 }
 
 func (a *App) drawACPPermissionOverlay() {
-	front := a.acp.permQueue.Front()
-	if front == nil {
+	entry, ok := a.frontACPPermission()
+	if !ok || entry.ACP == nil || entry.Pending == nil {
 		return
 	}
+	st := entry.ACP
+	front := entry.Pending
 	w, h := a.screen.Size()
 	boxW := max(44, min(84, w-6))
 	opts := front.Params.Options
@@ -189,7 +295,10 @@ func (a *App) drawACPPermissionOverlay() {
 	x := max(1, (w-boxW)/2)
 	y := max(1, (h-boxH)/2)
 	r := rect{x, y, boxW, boxH}
-	a.acp.permOverlayR = r
+	st.permOverlayR = r
+	if a.acp != nil {
+		a.acp.permOverlayR = r
+	}
 
 	bg := a.chrome
 	borderStyle := bg.Foreground(a.colors.warning)
@@ -208,11 +317,24 @@ func (a *App) drawACPPermissionOverlay() {
 		a.put(r.X+r.W-1, cy, 1, "│", borderStyle)
 	}
 
-	// Title row.
-	queueLen := a.acp.permQueue.Len()
-	title := fmt.Sprintf(" Permission Required · %s ", front.AgentName)
-	if queueLen > 1 {
-		title = fmt.Sprintf(" Permission Required (1/%d) · %s ", queueLen, front.AgentName)
+	// Title row with source lane badge when adeMux is active.
+	queueLen := a.acpPendingPermissionCount()
+	var title string
+	if entry.Lane != nil && a.adeMux != nil {
+		laneBadge := a.laneDisplayName(entry.Lane)
+		if entry.Lane.Title == "" && front.AgentName != "" {
+			laneBadge = fmt.Sprintf("Lane #%d (%s)", entry.Lane.ID, front.AgentName)
+		}
+		if queueLen > 1 {
+			title = fmt.Sprintf(" Permission Request · %s [1/%d pending] ", laneBadge, queueLen)
+		} else {
+			title = fmt.Sprintf(" Permission Request · %s ", laneBadge)
+		}
+	} else {
+		title = fmt.Sprintf(" Permission Required · %s ", front.AgentName)
+		if queueLen > 1 {
+			title = fmt.Sprintf(" Permission Required (1/%d) · %s ", queueLen, front.AgentName)
+		}
 	}
 	a.put(r.X+2, r.Y, r.W-4, fitLabel(title, r.W-4), bg.Foreground(a.colors.warning).Bold(true))
 
@@ -236,28 +358,28 @@ func (a *App) drawACPPermissionOverlay() {
 	bodyY := r.Y + 3
 	bodyH := max(1, r.H-5-len(opts))
 	maxTop := max(0, len(bodyLines)-bodyH)
-	if a.acp.permBodyTop > maxTop {
-		a.acp.permBodyTop = maxTop
+	if st.permBodyTop > maxTop {
+		st.permBodyTop = maxTop
 	}
-	for i := 0; i < bodyH && a.acp.permBodyTop+i < len(bodyLines); i++ {
-		bl := bodyLines[a.acp.permBodyTop+i]
-		st := bg.Foreground(a.colors.muted)
+	for i := 0; i < bodyH && st.permBodyTop+i < len(bodyLines); i++ {
+		bl := bodyLines[st.permBodyTop+i]
+		bStyle := bg.Foreground(a.colors.muted)
 		var wordStyle tcell.Style
 		switch bl.kind {
 		case "add":
-			st = bg.Background(mix(bg.GetBackground(), a.colors.success, 14)).Foreground(a.colors.success)
+			bStyle = bg.Background(mix(bg.GetBackground(), a.colors.success, 14)).Foreground(a.colors.success)
 			wordStyle = bg.Background(mix(bg.GetBackground(), a.colors.success, 32)).Foreground(a.colors.success).Bold(true)
 		case "del":
-			st = bg.Background(mix(bg.GetBackground(), a.colors.danger, 14)).Foreground(a.colors.danger)
+			bStyle = bg.Background(mix(bg.GetBackground(), a.colors.danger, 14)).Foreground(a.colors.danger)
 			wordStyle = bg.Background(mix(bg.GetBackground(), a.colors.danger, 32)).Foreground(a.colors.danger).Bold(true)
 		case "header":
-			st = bg.Foreground(a.base.GetForeground()).Bold(true)
+			bStyle = bg.Foreground(a.base.GetForeground()).Bold(true)
 		}
-		a.fill(rect{r.X + 2, bodyY + i, r.W - 4, 1}, st)
+		a.fill(rect{r.X + 2, bodyY + i, r.W - 4, 1}, bStyle)
 		if len(bl.spans) > 0 && (bl.kind == "add" || bl.kind == "del") {
-			a.drawPermissionDiffLine(r.X+2, bodyY+i, r.W-4, bl.prefix, bl.text, bl.spans, st, wordStyle)
+			a.drawPermissionDiffLine(r.X+2, bodyY+i, r.W-4, bl.prefix, bl.text, bl.spans, bStyle, wordStyle)
 		} else {
-			a.put(r.X+2, bodyY+i, r.W-4, fitLabel(bl.prefix+bl.text, r.W-4), st)
+			a.put(r.X+2, bodyY+i, r.W-4, fitLabel(bl.prefix+bl.text, r.W-4), bStyle)
 		}
 	}
 
@@ -266,7 +388,7 @@ func (a *App) drawACPPermissionOverlay() {
 	for i, opt := range opts {
 		rowStyle := bg
 		prefix := fmt.Sprintf(" %d. ", i+1)
-		if i == a.acp.permSelected {
+		if i == st.permSelected {
 			rowStyle = bg.Background(a.colors.selection).Foreground(a.accent.GetForeground()).Bold(true)
 			prefix = fmt.Sprintf("▸%d. ", i+1)
 		}
