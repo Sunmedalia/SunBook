@@ -43,6 +43,7 @@ type adeOverviewHit struct {
 	LaneID  int
 	Path    string
 	Line    int
+	LineIdx int
 	Command string
 	Hint    string
 }
@@ -79,9 +80,11 @@ type adeState struct {
 	narrowFocusStage bool
 
 	// Overview scroll & hitboxes.
-	overviewTop   int
-	overviewTotal int
-	overviewHits  []adeOverviewHit
+	overviewTop      int
+	overviewTotal    int
+	overviewSelected int
+	overviewHits     []adeOverviewHit
+	overviewNavHits  []adeOverviewHit
 
 	// Sessions & Lanes sidebar state (rects cleared in clearADELayoutRects / resetADEFrameHitboxes).
 	sessions adeSessionsSidebarState
@@ -318,7 +321,9 @@ func (a *App) resetADEForWorkspaceSwitch(readOnly bool) {
 	}
 	a.ade.overviewTop = 0
 	a.ade.overviewTotal = 0
+	a.ade.overviewSelected = 0
 	a.ade.overviewHits = a.ade.overviewHits[:0]
+	a.ade.overviewNavHits = a.ade.overviewNavHits[:0]
 	a.ade.stageTabHits = a.ade.stageTabHits[:0]
 	a.ade.narrowHits = a.ade.narrowHits[:0]
 	a.ade.narrowFocusStage = false
@@ -352,6 +357,7 @@ func (a *App) clearADELayoutRects() {
 		a.ade.stagePinRect = rect{}
 		a.ade.stageCloseRect = rect{}
 		a.ade.overviewHits = a.ade.overviewHits[:0]
+		a.ade.overviewNavHits = a.ade.overviewNavHits[:0]
 		a.ade.narrowHits = a.ade.narrowHits[:0]
 		a.ade.modeToggleIDE = rect{}
 		a.ade.modeToggleADE = rect{}
@@ -405,6 +411,7 @@ func (a *App) resetADEFrameHitboxes() {
 		a.ade.stagePinRect = rect{}
 		a.ade.stageCloseRect = rect{}
 		a.ade.overviewHits = a.ade.overviewHits[:0]
+		a.ade.overviewNavHits = a.ade.overviewNavHits[:0]
 		a.ade.narrowHits = a.ade.narrowHits[:0]
 		a.ade.modeToggleIDE = rect{}
 		a.ade.modeToggleADE = rect{}
@@ -1718,6 +1725,23 @@ func (a *App) drawADEOverview(area rect) {
 		return
 	}
 	ade.overviewTotal = len(lines)
+	ade.overviewNavHits = ade.overviewNavHits[:0]
+	for idx, ln := range lines {
+		if ln.hit != nil {
+			h := *ln.hit
+			h.LineIdx = idx
+			ade.overviewNavHits = append(ade.overviewNavHits, h)
+		}
+	}
+	if len(ade.overviewNavHits) == 0 {
+		ade.overviewSelected = 0
+	} else {
+		ade.overviewSelected = max(0, min(ade.overviewSelected, len(ade.overviewNavHits)-1))
+	}
+	selectedLineIdx := -1
+	if a.focus == "adeOverview" && len(ade.overviewNavHits) > 0 {
+		selectedLineIdx = ade.overviewNavHits[ade.overviewSelected].LineIdx
+	}
 	maxTop := max(0, len(lines)-body.H)
 	ade.overviewTop = max(0, min(ade.overviewTop, maxTop))
 
@@ -1726,16 +1750,57 @@ func (a *App) drawADEOverview(area rect) {
 		contentW = body.W - 3
 	}
 	for i := 0; i < body.H && ade.overviewTop+i < len(lines); i++ {
-		ln := lines[ade.overviewTop+i]
+		lineIdx := ade.overviewTop + i
+		ln := lines[lineIdx]
 		y := body.Y + i
-		a.put(body.X+1, y, contentW, fitLabel(ln.text, contentW), ln.style)
+		rowStyle := ln.style
+		if lineIdx == selectedLineIdx {
+			rowStyle = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
+			a.fill(rect{body.X, y, max(1, body.W), 1}, rowStyle)
+		}
+		a.put(body.X+1, y, contentW, fitLabel(ln.text, contentW), rowStyle)
 		if ln.hit != nil {
 			h := *ln.hit
+			h.LineIdx = lineIdx
 			h.rect = rect{body.X + 1, y, contentW, 1}
 			ade.overviewHits = append(ade.overviewHits, h)
 		}
 	}
 	a.drawContentScrollbar(body, &ade.overviewTop, len(lines), "adeOverview", 0)
+}
+
+func (a *App) ensureADEOverviewSelectionVisible() {
+	if a.ade == nil || len(a.ade.overviewNavHits) == 0 {
+		return
+	}
+	bodyH := max(1, a.ade.overviewRect.H-1)
+	lineIdx := a.ade.overviewNavHits[a.ade.overviewSelected].LineIdx
+	if lineIdx < a.ade.overviewTop {
+		a.ade.overviewTop = lineIdx
+	} else if lineIdx >= a.ade.overviewTop+bodyH {
+		a.ade.overviewTop = max(0, lineIdx-bodyH+1)
+	}
+}
+
+func (a *App) activateADEOverviewHit(hit adeOverviewHit) {
+	switch hit.Kind {
+	case "lane":
+		a.switchADELane(hit.LaneID)
+		a.focus = "acpInput"
+	case "diag":
+		if hit.Path != "" {
+			a.jump(hit.Path, hit.Line, 0)
+		}
+	case "command":
+		if hit.Command == "review.open" && hit.Path != "" {
+			a.openAgentReview()
+			a.jumpReviewToPath(hit.Path)
+			return
+		}
+		if hit.Command != "" {
+			a.execute(hit.Command)
+		}
+	}
 }
 
 // --- ADE Keyboard & Mouse Handlers ---
@@ -1761,16 +1826,35 @@ func (a *App) adeOverviewKey(name string) {
 	case "escape":
 		a.focus = "acpInput"
 	case "up", "k":
-		ade.overviewTop = max(0, ade.overviewTop-1)
+		if len(ade.overviewNavHits) > 0 {
+			ade.overviewSelected = max(0, ade.overviewSelected-1)
+			a.ensureADEOverviewSelectionVisible()
+		} else {
+			ade.overviewTop = max(0, ade.overviewTop-1)
+		}
 	case "down", "j":
-		ade.overviewTop = min(maxTop, ade.overviewTop+1)
+		if len(ade.overviewNavHits) > 0 {
+			ade.overviewSelected = min(len(ade.overviewNavHits)-1, ade.overviewSelected+1)
+			a.ensureADEOverviewSelectionVisible()
+		} else {
+			ade.overviewTop = min(maxTop, ade.overviewTop+1)
+		}
+	case "enter", "space":
+		if len(ade.overviewNavHits) > 0 {
+			idx := max(0, min(ade.overviewSelected, len(ade.overviewNavHits)-1))
+			a.activateADEOverviewHit(ade.overviewNavHits[idx])
+		}
 	case "pageup":
 		ade.overviewTop = max(0, ade.overviewTop-page)
 	case "pagedown":
 		ade.overviewTop = min(maxTop, ade.overviewTop+page)
 	case "home":
+		ade.overviewSelected = 0
 		ade.overviewTop = 0
 	case "end":
+		if len(ade.overviewNavHits) > 0 {
+			ade.overviewSelected = len(ade.overviewNavHits) - 1
+		}
 		ade.overviewTop = maxTop
 	case "r":
 		a.adeSetStage(adeStageReview, true)
@@ -1928,19 +2012,13 @@ func (a *App) adeMouse(x, y, wheel int, press, fresh bool) bool {
 				if !hit.contains(x, y) {
 					continue
 				}
-				switch hit.Kind {
-				case "lane":
-					a.switchADELane(hit.LaneID)
-					a.focus = "acpInput"
-				case "diag":
-					if hit.Path != "" {
-						a.jump(hit.Path, hit.Line, 0)
-					}
-				case "command":
-					if hit.Command != "" {
-						a.execute(hit.Command)
+				for navIdx, nh := range ade.overviewNavHits {
+					if nh.LineIdx == hit.LineIdx {
+						ade.overviewSelected = navIdx
+						break
 					}
 				}
+				a.activateADEOverviewHit(hit)
 				return true
 			}
 		}

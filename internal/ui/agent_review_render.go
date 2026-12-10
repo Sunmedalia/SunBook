@@ -730,6 +730,26 @@ func (a *App) jumpReviewToFile(fi int) {
 	}
 }
 
+func (a *App) jumpReviewToPath(absPath string) bool {
+	if a.agentReview == nil || strings.TrimSpace(absPath) == "" {
+		return false
+	}
+	targetKey := canonicalReviewKey(a.canonicalReviewPath(absPath))
+	files := a.reviewDisplayFiles()
+	for i, ref := range files {
+		if ref.File != nil && canonicalReviewKey(ref.File.AbsPath) == targetKey {
+			if a.agentReview.LaneFilterID > 0 && ref.File.LaneID != a.agentReview.LaneFilterID {
+				a.agentReview.LaneFilterID = 0
+				a.rebuildReviewRows()
+			}
+			a.jumpReviewToFile(i)
+			a.invalidate()
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) agentReviewMouse(x, y, wheel int, fresh bool) bool {
 	if !a.reviewingAgent() {
 		return false

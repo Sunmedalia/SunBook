@@ -200,6 +200,10 @@ func (a *App) key(e *tcell.EventKey) {
 				return
 			}
 		}
+		if a.bindings[name] == "app.quit" {
+			a.execute("app.quit")
+			return
+		}
 		if name == "ctrl+k" {
 			a.prefix = name
 			a.notify(name + " …")

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	"sunbook/internal/agent/harness"
 	"sunbook/internal/agent/llm"
@@ -531,5 +532,109 @@ func TestADEReviewFix5_AutoSwitchReviewBadgeAutoOffAndPin(t *testing.T) {
 	if a.ade.stageTab != adeStageReview || !a.reviewingAgent() {
 		t.Fatalf("autoSwitchReview=auto should switch Stage to Review and activate reviewingAgent, got stage=%q active=%v",
 			a.ade.stageTab, a.reviewingAgent())
+	}
+}
+
+func TestADEQuickUXFixesCtrlKMOverviewNavWorktreeDirAndCtrlQ(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"shell":"/bin/sh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a, mt := testApp(t)
+	a.cfg.FilePath = cfgPath
+	mt.SetSize(vt.Coord{X: 132, Y: 38})
+	a.screen.Sync()
+	a.enterADEMode()
+	lane1 := a.activeADELane()
+	lane2, err := a.createADELane("Second", config.NativeAgentID, adeLaneShared, "", "", "")
+	if err != nil {
+		t.Fatalf("createADELane: %v", err)
+	}
+	a.setADEMuxLayout(adeMuxSplitH)
+	a.focus = "acpInput"
+
+	// 1. Ctrl+K M in ADE acpInput zooms/unzooms the active lane.
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModNone))
+	if a.adeMux.zoomedLaneID != lane2.ID {
+		t.Fatalf("expected Ctrl+K M in ADE acpInput to zoom lane %d, got %d", lane2.ID, a.adeMux.zoomedLaneID)
+	}
+	a.key(tcell.NewEventKey(tcell.KeyCtrlK, "", tcell.ModCtrl))
+	a.key(tcell.NewEventKey(tcell.KeyRune, "m", tcell.ModNone))
+	if a.adeMux.zoomedLaneID != 0 {
+		t.Fatalf("expected second Ctrl+K M to unzoom, got %d", a.adeMux.zoomedLaneID)
+	}
+
+	// 2 & 3. Overview keyboard navigation selects items and Enter on a Changed File
+	// jumps directly to that file in Agent Review.
+	fA := filepath.Join(a.root, "alpha.go")
+	fZ := filepath.Join(a.root, "zebra.go")
+	a.onACPFileWritten(fA, "package a\n", true, "package a\n// alpha\n", "SunBook Native")
+	a.onACPFileWritten(fZ, "package a\n", true, "package a\n// zebra\n", "SunBook Native")
+	a.adeSetStage(adeStageOverview, true)
+	a.draw()
+	if len(a.ade.overviewNavHits) < 4 {
+		t.Fatalf("expected interactive Overview hits (lanes + files + tools), got %d", len(a.ade.overviewNavHits))
+	}
+	targetIdx := -1
+	for i, h := range a.ade.overviewNavHits {
+		if h.Command == "review.open" && sameCanonicalPath(h.Path, fZ) {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		t.Fatalf("expected Overview hit for %s, got %+v", fZ, a.ade.overviewNavHits)
+	}
+	a.ade.overviewSelected = 0
+	for i := 0; i < targetIdx; i++ {
+		a.adeOverviewKey("down")
+	}
+	if a.ade.overviewSelected != targetIdx {
+		t.Fatalf("expected overviewSelected=%d, got %d", targetIdx, a.ade.overviewSelected)
+	}
+	a.adeOverviewKey("enter")
+	if !a.reviewingAgent() {
+		t.Fatal("Enter on Overview Changed File did not open Agent Review")
+	}
+	rfSel, _ := a.reviewFileAt(a.agentReview.SelectedFile)
+	if rfSel == nil || !sameCanonicalPath(rfSel.AbsPath, fZ) {
+		t.Fatalf("expected Agent Review to jump directly to %s, got %+v", fZ, rfSel)
+	}
+
+	// 4. Settings Tab exposes ade.worktreeBaseDir and saves valid paths while rejecting "..".
+	var wtEntry *settingsEntry
+	for _, e := range a.buildSettingsEntries() {
+		if e.ID == "adeWorktreeBaseDir" {
+			ec := e
+			wtEntry = &ec
+			break
+		}
+	}
+	if wtEntry == nil || wtEntry.ConfigKey != "ade.worktreeBaseDir" {
+		t.Fatalf("expected adeWorktreeBaseDir entry in Settings Tab, got %+v", wtEntry)
+	}
+	a.setADEWorktreeBaseDir("../escape")
+	if a.cfg.ADE.EffectiveWorktreeBaseDir() != config.DefaultADEWorktreeBaseDir {
+		t.Fatalf("invalid traversal worktreeBaseDir must be rejected, got %q", a.cfg.ADE.EffectiveWorktreeBaseDir())
+	}
+	a.setADEWorktreeBaseDir("custom-wt")
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.ADE.EffectiveWorktreeBaseDir() != "custom-wt" {
+		t.Fatalf("expected saved worktreeBaseDir=custom-wt, got %q", loaded.ADE.EffectiveWorktreeBaseDir())
+	}
+
+	// 5. Ctrl+Q works directly from acpInput in ADE mode without requiring F1 or exiting ADE.
+	a.switchADELane(lane1.ID)
+	a.focus = "acpInput"
+	a.quit = false
+	a.key(tcell.NewEventKey(tcell.KeyCtrlQ, "", tcell.ModCtrl))
+	if !a.quit && a.modal == nil {
+		t.Fatal("expected Ctrl+Q in ADE acpInput to invoke app.quit (exit or exit modal)")
 	}
 }

@@ -807,6 +807,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 	adeRatioPct := int(math.Round(a.cfg.ADE.EffectiveAgentRatio() * 100))
 	defADERatioPct := int(math.Round(config.DefaultADEAgentRatio * 100))
 	adeShowSidebar := a.cfg.ADE.EffectiveShowSessionsSidebar()
+	adeWorktreeBaseDir := a.cfg.ADE.EffectiveWorktreeBaseDir()
 
 	probeShell := a.cfg.EffectiveToolProbeShell()
 	detectMason := a.cfg.EffectiveToolDetectMason()
@@ -1567,6 +1568,21 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			OnReset:      func() { a.setADEShowSessionsSidebar(true) },
 		},
 		{
+			ID:           "adeWorktreeBaseDir",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Worktree Base Directory…",
+			Search:       "ade worktreeBaseDir worktree base dir folder path git isolation",
+			ConfigKey:    "ade.worktreeBaseDir",
+			Description:  "Directory where isolated ADE Git worktrees are created (relative to workspace root or an absolute path without '..').",
+			Kind:         settingAction,
+			Detail:       adeWorktreeBaseDir,
+			DefaultLabel: config.DefaultADEWorktreeBaseDir,
+			Modified:     adeWorktreeBaseDir != config.DefaultADEWorktreeBaseDir,
+			PrimaryLabel: "Edit Path…",
+			OnOpen:       a.promptADEWorktreeBaseDir,
+			OnReset:      func() { a.setADEWorktreeBaseDir(config.DefaultADEWorktreeBaseDir) },
+		},
+		{
 			ID:           "toolsManager",
 			Category:     settingsCatToolsRemote,
 			Label:        "Tools & Language Servers…",
@@ -2236,6 +2252,22 @@ func (a *App) setADEShowSessionsSidebar(enabled bool) {
 		state = "on"
 	}
 	a.saveADEConfigNotice("ADE Sessions Sidebar: " + state)
+}
+
+func (a *App) promptADEWorktreeBaseDir() {
+	a.prompt("ADE Worktree Base Directory", a.cfg.ADE.EffectiveWorktreeBaseDir(), func(val string) {
+		a.setADEWorktreeBaseDir(val)
+	})
+}
+
+func (a *App) setADEWorktreeBaseDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if !config.ValidADEWorktreeBaseDir(dir) {
+		a.notify("Invalid worktreeBaseDir (must be non-empty and cannot contain '..')")
+		return
+	}
+	a.cfg.ADE.WorktreeBaseDir = filepath.Clean(dir)
+	a.saveADEConfigNotice("ADE Worktree Base Dir: " + a.cfg.ADE.WorktreeBaseDir)
 }
 
 func (a *App) setPluginGHProxy(enabled bool) {
