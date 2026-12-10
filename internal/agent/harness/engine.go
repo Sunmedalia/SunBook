@@ -171,6 +171,10 @@ type Session struct {
 	acceptingQueue bool
 	steeringQueue  []QueuedInput
 	followUpQueue  []QueuedInput
+
+	// pendingSubagentCostNano accumulates subagent spend during a tool batch so
+	// the parent turn can charge it against maxCostUSDPerTurn.
+	pendingSubagentCostNano atomic.Int64
 }
 
 // NewSession initializes a Native Agent Harness Session with persistent JSONL
@@ -868,9 +872,12 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 	// injectQueued persists queued steering / follow-up input as a user message
 	// and resets loop guardrails so the agent starts fresh in the new direction.
+	// If persisting fails, the batch is put back at the front of its queue so the
+	// accepted input (text and context) stays recoverable via ClearQueues.
 	injectQueued := func(kind string, msgs []QueuedInput) error {
 		m := queuedUserMessage(msgs)
 		if _, err := store.Append(SessionNode{Kind: NodeMessage, Mode: mode, Provider: providerID, Model: model, Message: &m}); err != nil {
+			s.requeueFront(kind, msgs)
 			return fmt.Errorf("persist %s message: %w", kind, err)
 		}
 		for _, in := range msgs {
@@ -887,6 +894,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	// is reached. Mid-run user input is accepted via Steer / FollowUp.
 	s.openQueue()
 	defer s.closeQueue()
+	s.pendingSubagentCostNano.Store(0)
 
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
@@ -908,6 +916,31 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		autoCompactOn := cfgSnap.EffectiveAutoCompact()
 		compactRatio := cfgSnap.EffectiveCompactionThreshold()
 		maxSteps := cfgSnap.EffectiveMaxSteps() // 0 = unlimited; hot-reloadable
+
+		// Single budget gate before EVERY model request (normal continuation,
+		// steering, verification nudges, retries). Undelivered steering stays
+		// queued so the UI can restore it as a draft.
+		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
+			stopReason = acp.StopReasonMaxTurnRequests
+			break
+		}
+		if maxSteps > 0 && step > maxSteps {
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Reached maxStepsPerTurn limit (%d). Send a follow-up prompt to continue.", maxSteps)})
+			stopReason = acp.StopReasonMaxTurnRequests
+			break
+		}
+
+		// Deliver every steering message queued so far right before assembling
+		// the request, so a message sent during a previous injection is not
+		// delayed by a round. This point always follows a complete user / tool
+		// result message, so appending a user message keeps the transcript valid.
+		// Repeat until empty: input can arrive while a batch is being injected.
+		for steer := s.drainSteering(); len(steer) > 0; steer = s.drainSteering() {
+			if err := injectQueued(queueKindSteering, steer); err != nil {
+				return failTurn(err)
+			}
+		}
 
 		if cfgSnap.EffectiveEnableRepoMap() && repoMap == "" {
 			repoMap = s.ensureRepoMap(ctx)
@@ -1137,11 +1170,9 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// If model finished without calling tools, run verification nudge check before completing.
 		if len(pendingCalls) == 0 {
-			// A steering message that arrived while the model was answering takes priority.
-			if steer := s.drainSteering(); len(steer) > 0 {
-				if err := injectQueued(queueKindSteering, steer); err != nil {
-					return failTurn(err)
-				}
+			// A steering message that arrived while the model was answering takes
+			// priority; the loop top applies the budget gate and delivers it.
+			if s.hasSteering() {
 				continue
 			}
 			stepCapReached := maxSteps > 0 && step >= maxSteps
@@ -1163,17 +1194,18 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			}
 			// The turn would end here: deliver queued input atomically or close the
 			// queue so later Steer/FollowUp calls are rejected (never lost).
-			if kind, msgs := s.takeQueuedOrClose(); kind != "" {
+			switch kind, msgs := s.takeQueuedOrClose(); kind {
+			case queueKindSteering:
+				continue // delivered at the loop top after the budget gate
+			case queueKindFollowUp:
 				if err := injectQueued(kind, msgs); err != nil {
 					return failTurn(err)
 				}
-				if kind == queueKindFollowUp {
-					// A follow-up is a new user request: per-request budgets restart.
-					step = 0
-					turnCostNano = 0
-					stage2Compactions = 0
-					compactionNudged = false
-				}
+				// A follow-up is a new user request: per-request budgets restart.
+				step = 0
+				turnCostNano = 0
+				stage2Compactions = 0
+				compactionNudged = false
 				continue
 			}
 			stopReason = mapStopReason(stepStop)
@@ -1182,6 +1214,8 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// Execute tool calls: parallel for pure read-only batches, strictly serial for mutations.
 		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, cfgSnap, pendingCalls, argErrs, doom)
+		// Subagents spawned by this batch spend money too: charge them to this request.
+		turnCostNano += s.pendingSubagentCostNano.Swap(0)
 		if stepEdited {
 			editedAnyFile = true
 		}
@@ -1194,21 +1228,10 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			return failTurn(fmt.Errorf("persist tool results: %w", err))
 		}
 
-		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
-			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
-			stopReason = acp.StopReasonMaxTurnRequests
-			break
-		}
-		if maxSteps > 0 && step >= maxSteps {
-			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Reached maxStepsPerTurn limit (%d). Send a follow-up prompt to continue.", maxSteps)})
-			stopReason = acp.StopReasonMaxTurnRequests
-			break
-		}
-		// User steering supersedes guardrail halts: the human just gave new direction.
-		if steer := s.drainSteering(); len(steer) > 0 {
-			if err := injectQueued(queueKindSteering, steer); err != nil {
-				return failTurn(err)
-			}
+		// Budgets are enforced by the gate at the top of the loop, before the next
+		// model request. User steering supersedes guardrail halts: the human just
+		// gave new direction (the gate still applies before it is delivered).
+		if s.hasSteering() {
 			continue
 		}
 		if doomHalt {

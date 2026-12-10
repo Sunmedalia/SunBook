@@ -23,6 +23,7 @@ type funcProvider struct {
 	mu       sync.Mutex
 	requests []llm.StreamRequest
 	fn       func(i int, req llm.StreamRequest) (text string, calls []llm.ContentPart)
+	usage    func(i int) llm.Usage // optional per-request usage
 }
 
 func (p *funcProvider) ID() string   { return "mock" }
@@ -44,9 +45,16 @@ func (p *funcProvider) Stream(_ context.Context, req llm.StreamRequest, onEvent 
 		onEvent(llm.StreamEvent{Kind: llm.EventToolCallDone, ToolCallID: c.ToolCallID, ToolName: c.ToolName, Args: c.Input})
 	}
 	if len(calls) > 0 {
-		return llm.Usage{}, "tool_use", nil
+		return p.usageFor(i), "tool_use", nil
 	}
-	return llm.Usage{}, "end_turn", nil
+	return p.usageFor(i), "end_turn", nil
+}
+
+func (p *funcProvider) usageFor(i int) llm.Usage {
+	if p.usage == nil {
+		return llm.Usage{}
+	}
+	return p.usage(i)
 }
 
 func (p *funcProvider) reqs() []llm.StreamRequest {

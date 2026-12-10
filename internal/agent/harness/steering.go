@@ -89,17 +89,16 @@ func (s *Session) drainSteering() []QueuedInput {
 	return out
 }
 
-// takeQueuedOrClose atomically drains pending steering messages, or else pops
-// one follow-up, or else stops accepting queued input. Doing this under one
-// lock guarantees a message enqueued concurrently is either delivered by this
-// turn or rejected (so the caller sends it as a new prompt), never lost.
+// takeQueuedOrClose is called when the turn would otherwise end. Under one lock
+// it reports pending steering (left queued; the loop top delivers it after the
+// budget gate), or pops one follow-up, or stops accepting queued input. This
+// guarantees a concurrently enqueued message is either delivered by this turn
+// or rejected (so the caller sends it as a new prompt), never lost.
 func (s *Session) takeQueuedOrClose() (kind string, msgs []QueuedInput) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.steeringQueue) > 0 {
-		msgs = s.steeringQueue
-		s.steeringQueue = nil
-		return queueKindSteering, msgs
+		return queueKindSteering, nil
 	}
 	if len(s.followUpQueue) > 0 {
 		msgs = []QueuedInput{s.followUpQueue[0]}
@@ -115,6 +114,21 @@ func (s *Session) openQueue() {
 	s.steeringQueue, s.followUpQueue = nil, nil
 	s.acceptingQueue = true
 	s.mu.Unlock()
+}
+
+// requeueFront puts a dequeued batch back at the head of its queue (e.g. when
+// persisting it failed) so it remains recoverable through ClearQueues.
+func (s *Session) requeueFront(kind string, msgs []QueuedInput) {
+	if len(msgs) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if kind == queueKindSteering {
+		s.steeringQueue = append(append([]QueuedInput(nil), msgs...), s.steeringQueue...)
+	} else {
+		s.followUpQueue = append(append([]QueuedInput(nil), msgs...), s.followUpQueue...)
+	}
 }
 
 func (s *Session) closeQueue() {

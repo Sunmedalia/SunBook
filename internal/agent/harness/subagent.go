@@ -128,7 +128,7 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 			}
 		})
 		subUsage.Add(u)
-		s.recordUsage(u, 0)
+		s.recordSubagentUsage(u)
 		if err != nil && ctx.Err() == nil && isRetryableStreamError(err) && streamRetries < maxStreamRetries {
 			streamRetries++
 			if sleepCtx(ctx, time.Duration(streamRetries)*streamRetryBackoff) {
@@ -228,7 +228,7 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 			}
 		})
 		subUsage.Add(u)
-		s.recordUsage(u, 0)
+		s.recordSubagentUsage(u)
 		if err == nil {
 			finalText.WriteString(wrapText.String())
 		}
@@ -287,4 +287,11 @@ func buildSubagentRegistry(parent *tools.Registry, role string) *tools.Registry 
 		}
 	}
 	return subReg
+}
+
+// recordSubagentUsage records subagent token usage in session telemetry and
+// charges its estimated cost to the parent turn's maxCostUSDPerTurn budget.
+func (s *Session) recordSubagentUsage(u llm.Usage) {
+	s.recordUsage(u, 0)
+	s.pendingSubagentCostNano.Add(u.EstimatedCostNano)
 }

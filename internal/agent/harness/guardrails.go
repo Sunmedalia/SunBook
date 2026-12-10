@@ -268,26 +268,61 @@ var (
 	volatileDurationRe  = regexp.MustCompile(`\b\d+(\.\d+)?\s?(ns|µs|us|ms|s|m)\b`)
 	volatileTimestampRe = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?`)
 	volatileClockRe     = regexp.MustCompile(`\b\d{2}:\d{2}:\d{2}(\.\d+)?\b`)
+	volatileAddrRe      = regexp.MustCompile(`0x[0-9a-fA-F]{6,}`)
+	// Random temp-dir / build-dir suffixes (go-build1234567890, TestFoo1370851592).
+	volatileLongNumRe = regexp.MustCompile(`\d{8,}`)
+	commandExitRe     = regexp.MustCompile(`^Exit code: (-?\d+)`)
 )
 
-// normalizeErrLine strips volatile fragments (durations, timestamps) so the same
-// failure is recognized across runs, while keeping paths, line numbers, and
-// assertion text intact.
+// normalizeErrLine strips volatile fragments (durations, timestamps, addresses,
+// temp-dir suffixes, pids) so the same failure is recognized across runs,
+// while keeping paths, line numbers, test names, and assertion text intact.
 func normalizeErrLine(s string) string {
 	s = volatileTimestampRe.ReplaceAllString(s, "<ts>")
 	s = volatileClockRe.ReplaceAllString(s, "<ts>")
 	s = volatileDurationRe.ReplaceAllString(s, "<dur>")
+	s = volatileAddrRe.ReplaceAllString(s, "<addr>")
+	s = volatileLongNumRe.ReplaceAllString(s, "<n>")
 	return s
 }
 
-func failureSignature(toolName string, rawArgs json.RawMessage, errText string) string {
-	// Hash toolName + normalized target path/command + first 120 chars of error.
-	target := extractTarget(rawArgs)
-	firstLine, _, _ := strings.Cut(strings.TrimSpace(errText), "\n")
-	firstLine = normalizeErrLine(firstLine)
-	if len(firstLine) > 120 {
-		firstLine = firstLine[:120]
+// maxFailureBodyBytes bounds how much normalized diagnostic text is hashed.
+const maxFailureBodyBytes = 8 * 1024
+
+// failureDiagnostic extracts the substance of a failed tool result: the exit
+// status and the actual diagnostic output. Tool wrappers put metadata first
+// (run_command starts with "Command: …" / "Exit code: …"), so hashing only the
+// first line would make every failure of the same command look identical even
+// while the agent is fixing different tests.
+func failureDiagnostic(errText string) string {
+	text := strings.ReplaceAll(errText, "\r\n", "\n")
+	var exit string
+	var body []string
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "Command: "), trimmed == "Output:", trimmed == "":
+			continue
+		case commandExitRe.MatchString(trimmed):
+			exit = "exit " + commandExitRe.FindStringSubmatch(trimmed)[1]
+			if strings.Contains(trimmed, "TIMED OUT") {
+				exit += " timeout"
+			}
+			continue
+		}
+		body = append(body, normalizeErrLine(trimmed))
 	}
-	h := sha256.Sum256([]byte(toolName + "|" + target + "|" + firstLine))
+	joined := strings.Join(body, "\n")
+	if len(joined) > maxFailureBodyBytes {
+		// Failures are usually reported at the end of the output.
+		joined = joined[len(joined)-maxFailureBodyBytes:]
+	}
+	return exit + "\n" + joined
+}
+
+func failureSignature(toolName string, rawArgs json.RawMessage, errText string) string {
+	// Hash toolName + target + exit status + normalized diagnostic body.
+	target := extractTarget(rawArgs)
+	h := sha256.Sum256([]byte(toolName + "|" + target + "|" + failureDiagnostic(errText)))
 	return hex.EncodeToString(h[:8])
 }
