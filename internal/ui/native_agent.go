@@ -1301,9 +1301,139 @@ func inferToolKindFromName(name string) string {
 }
 
 func (a *App) sendNativeAgentPrompt(promptText string) {
+	a.sendNativeAgentPromptMode(promptText, false)
+}
+
+// nativePromptExtras converts collected ACP context blocks (excluding the final
+// prompt block) into Native Agent extra context strings and focus paths.
+func nativePromptExtras(blocks []acp.ContentBlock) (extraCtx, focusPaths []string) {
+	for i := 0; i < len(blocks)-1; i++ {
+		b := blocks[i]
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			// Native Agent already embeds Workspace root & OS in the cached system prompt.
+			if i == 0 && strings.HasPrefix(b.Text, "Workspace root: ") {
+				continue
+			}
+			extraCtx = append(extraCtx, b.Text)
+		} else if b.Type == "resource" && b.Resource != nil && b.Resource.Text != "" {
+			extraCtx = append(extraCtx, fmt.Sprintf("[Attached %s]\n%s", b.Resource.URI, b.Resource.Text))
+			if p := lsp.Path(b.Resource.URI); p != "" {
+				focusPaths = append(focusPaths, p)
+			}
+		} else if b.Type == "resource_link" && b.URI != "" {
+			name := b.Name
+			if name == "" {
+				name = b.URI
+			}
+			extraCtx = append(extraCtx, fmt.Sprintf("[Attached workspace file: %s (%s)]", name, b.URI))
+			if p := lsp.Path(b.URI); p != "" {
+				focusPaths = append(focusPaths, p)
+			}
+		}
+	}
+	return extraCtx, focusPaths
+}
+
+// queueNativeAgentInput delivers input typed while a Native Agent turn is
+// running as a Pi-style steering message (Enter) or queued follow-up
+// (Alt+Enter). It reports whether the input was consumed.
+func (a *App) queueNativeAgentInput(st *acpState, promptText string, followUp bool) bool {
+	if st.nativeSession == nil || st.state == acp.StateCancelling {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(promptText), "/") {
+		a.notify("Slash commands run between turns; wait for the agent to finish or press Esc to cancel")
+		return true
+	}
+	blocks, chipLabels := a.collectACPContextBlocks(promptText, true)
+	extraCtx, _ := nativePromptExtras(blocks)
+	pinned := append([]acpContextChip(nil), st.pinnedChips...)
+	in := harness.QueuedInput{
+		Text:         promptText,
+		ExtraContext: extraCtx,
+		Labels:       chipLabels,
+		Meta:         pinned,
+	}
+	var ok bool
+	if followUp {
+		ok = st.nativeSession.FollowUpInput(in)
+	} else {
+		ok = st.nativeSession.SteerInput(in)
+	}
+	if !ok {
+		return false
+	}
+	st.input = ""
+	st.inputCursor = 0
+	st.inputScroll = 0
+	st.mentionOpen = false
+	st.pinnedChips = nil
+	st.autoFollow = true
+	a.pushACPInputHistory(promptText)
+	if followUp {
+		a.notify("Follow-up queued · runs when the agent finishes this step")
+	} else {
+		a.notify("Steering sent · agent will adjust after the current tool")
+	}
+	a.invalidate()
+	return true
+}
+
+// restoreQueuedNativeDrafts puts undelivered steering / follow-up messages
+// (left over after a cancelled or paused turn) and their pinned attachments
+// back into the composer.
+func (a *App) restoreQueuedNativeDrafts(steering, followUp []harness.QueuedInput) {
+	var texts []string
+	var restoredChips []acpContextChip
+	for _, in := range append(append([]harness.QueuedInput(nil), steering...), followUp...) {
+		if t := strings.TrimSpace(in.Text); t != "" {
+			texts = append(texts, t)
+		}
+		if chips, ok := in.Meta.([]acpContextChip); ok && len(chips) > 0 {
+			restoredChips = append(restoredChips, chips...)
+		}
+	}
+	if (len(texts) == 0 && len(restoredChips) == 0) || a.acp == nil {
+		return
+	}
+	st := a.acp
+	if len(texts) > 0 {
+		draft := strings.Join(texts, "\n\n")
+		if cur := strings.TrimSpace(st.input); cur != "" {
+			draft += "\n\n" + st.input
+		}
+		st.input = draft
+		st.inputCursor = len(st.input)
+		st.historyIdx = -1
+	}
+	for _, chip := range restoredChips {
+		dup := false
+		for _, existing := range st.pinnedChips {
+			if existing.Kind == chip.Kind && existing.Path == chip.Path && existing.SkillID == chip.SkillID && existing.ServerID == chip.ServerID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			st.pinnedChips = append(st.pinnedChips, chip)
+		}
+	}
+	if len(texts) > 0 {
+		a.notify(fmt.Sprintf("Restored %d undelivered queued message(s) to the input box", len(texts)))
+	}
+}
+
+func (a *App) sendNativeAgentPromptMode(promptText string, followUp bool) {
 	st := a.ensureACP()
 	if st.turnActive || st.state == acp.StateCancelling {
-		a.notify("Agent is already running; press Esc or Stop to cancel the current turn")
+		if st.turnActive && a.queueNativeAgentInput(st, promptText, followUp) {
+			return
+		}
+		if st.state == acp.StateCancelling {
+			a.notify("Waiting for agent to finish cancelling the current turn…")
+		} else {
+			a.notify("Agent is finishing the current turn; press Enter again in a moment")
+		}
 		return
 	}
 	// Pure-UI slash shortcuts open interactive management modals directly.
@@ -1338,23 +1468,7 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 	}
 
 	blocks, chipLabels := a.collectACPContextBlocks(promptText, true)
-	var extraCtx []string
-	var focusPaths []string
-	for i := 0; i < len(blocks)-1; i++ {
-		b := blocks[i]
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			// Native Agent already embeds Workspace root & OS in the cached system prompt.
-			if i == 0 && strings.HasPrefix(b.Text, "Workspace root: ") {
-				continue
-			}
-			extraCtx = append(extraCtx, b.Text)
-		} else if b.Type == "resource" && b.Resource != nil && b.Resource.Text != "" {
-			extraCtx = append(extraCtx, fmt.Sprintf("[Attached %s]\n%s", b.Resource.URI, b.Resource.Text))
-			if p := lsp.Path(b.Resource.URI); p != "" {
-				focusPaths = append(focusPaths, p)
-			}
-		}
-	}
+	extraCtx, focusPaths := nativePromptExtras(blocks)
 
 	st.input = ""
 	st.inputCursor = 0
@@ -1390,6 +1504,9 @@ func (a *App) sendNativeAgentPrompt(promptText string) {
 			a.acp.turnActive = false
 			a.acp.turnCancel = nil
 			a.acp.state = acp.StateReady
+			if steer, follow := sess.ClearQueues(); len(steer)+len(follow) > 0 {
+				a.restoreQueuedNativeDrafts(steer, follow)
+			}
 			a.finalizeStreamingThoughts()
 			a.finalizeStreamingAssistants()
 			// Attach turn usage delta + duration to the last assistant block of this turn.
@@ -1631,6 +1748,18 @@ func (a *App) applyNativeAgentEvent(ev harness.Event) {
 			a.appendACPSystemBlockKind("checkpoint", ev.Text)
 			a.invalidate()
 		}
+	case harness.EventUserMessageInjected:
+		// A queued steering / follow-up message entered the running turn: close
+		// the current streaming blocks so the transcript stays chronological.
+		a.finalizeStreamingThoughts()
+		a.finalizeStreamingAssistants()
+		tag := "steer"
+		if ev.SystemKind == "follow_up" {
+			tag = "follow-up"
+		}
+		a.appendACPUserBlock(ev.Text, append([]string{tag}, ev.Labels...))
+		st.autoFollow = true
+		a.invalidate()
 	case harness.EventSystemNotice:
 		if ev.Text != "" {
 			kind := ev.SystemKind

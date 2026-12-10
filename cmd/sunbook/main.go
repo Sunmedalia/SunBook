@@ -175,6 +175,9 @@ func run() (int, error) {
 	agentAutoApprove := flag.Bool("agent-auto-approve", false, "auto-approve tool permissions in --agent-run or --acp-serve mode")
 	agentTrustWorkspaceMCP := flag.Bool("agent-trust-workspace-mcp", false, "trust and launch workspace .sunbook/mcp.json / .mcp.json servers during --agent-run")
 	agentJSON := flag.Bool("agent-json", false, "emit NDJSON harness events to stdout during --agent-run")
+	agentMaxSteps := flag.Int("agent-max-steps", -1, "optional per-turn model/tool step cap for --agent-run (-1 = use config, 0 = unlimited)")
+	agentMaxCost := flag.Float64("agent-max-cost", -1, "optional estimated USD budget for --agent-run (-1 = use config, 0 = unlimited)")
+	agentTimeout := flag.Duration("agent-timeout", 0, "optional wall-clock timeout for --agent-run, e.g. 30m (0 = none)")
 	acpServe := flag.Bool("acp-serve", false, "expose SunBook's built-in Native Agent as a standard ACP v1 stdio server")
 
 	// Remote headless server flags (invoked automatically by Remote-SSH bootstrap).
@@ -303,6 +306,9 @@ func run() (int, error) {
 			AutoApprove:       *agentAutoApprove,
 			TrustWorkspaceMCP: *agentTrustWorkspaceMCP,
 			JSONOutput:        *agentJSON,
+			MaxSteps:          *agentMaxSteps,
+			MaxCostUSD:        *agentMaxCost,
+			Timeout:           *agentTimeout,
 			Workspace:         flag.Arg(0),
 		})
 	}

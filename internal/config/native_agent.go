@@ -265,12 +265,19 @@ func (n NativeAgentConfig) EffectiveAutoCompact() bool {
 	return n.AutoCompact == nil || *n.AutoCompact
 }
 
+// MaxStepsPerTurnLimit is the largest accepted explicit maxStepsPerTurn value.
+const MaxStepsPerTurnLimit = 10000
+
+// EffectiveMaxSteps returns the optional per-turn model/tool step cap, or 0
+// when unlimited (the default). Like Pi's agent loop, the harness normally runs
+// until the model stops calling tools; semantic loop guardrails, the optional
+// cost budget, and context compaction bound runaway turns instead.
 func (n NativeAgentConfig) EffectiveMaxSteps() int {
 	if n.MaxStepsPerTurn <= 0 {
-		return 30
+		return 0
 	}
-	if n.MaxStepsPerTurn > 100 {
-		return 100
+	if n.MaxStepsPerTurn > MaxStepsPerTurnLimit {
+		return MaxStepsPerTurnLimit
 	}
 	return n.MaxStepsPerTurn
 }
@@ -368,7 +375,6 @@ func DefaultNativeAgentProviders() map[string]LLMProviderConfig {
 func DefaultNativeAgentConfig() NativeAgentConfig {
 	return NativeAgentConfig{
 		DefaultMode:         "auto",
-		MaxStepsPerTurn:     30,
 		CompactionThreshold: 0.80,
 		SensitiveFilePolicy: "confirm",
 		Providers:           DefaultNativeAgentProviders(),
@@ -557,8 +563,8 @@ func (c *Config) normalizeNativeAgent() error {
 	default:
 		return fmt.Errorf("nativeAgent.reasoningEffort must be low, medium, high, or max")
 	}
-	if na.MaxStepsPerTurn < 0 || na.MaxStepsPerTurn > 100 {
-		return fmt.Errorf("nativeAgent.maxStepsPerTurn must be between 0 and 100")
+	if na.MaxStepsPerTurn < 0 || na.MaxStepsPerTurn > MaxStepsPerTurnLimit {
+		return fmt.Errorf("nativeAgent.maxStepsPerTurn must be between 0 (unlimited) and %d", MaxStepsPerTurnLimit)
 	}
 	if na.MaxCostUSDPerTurn < 0 || na.MaxCostUSDPerTurn > 1000 {
 		return fmt.Errorf("nativeAgent.maxCostUSDPerTurn must be between 0 and 1000")

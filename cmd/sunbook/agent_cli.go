@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"sunbook/internal/acp"
 	"sunbook/internal/agent"
@@ -40,6 +41,34 @@ type agentCLIOptions struct {
 	TrustWorkspaceMCP bool
 	JSONOutput        bool
 	Workspace         string
+	// MaxSteps overrides nativeAgent.maxStepsPerTurn when >= 0 (0 = unlimited).
+	MaxSteps int
+	// MaxCostUSD overrides nativeAgent.maxCostUSDPerTurn when >= 0 (0 = unlimited).
+	MaxCostUSD float64
+	// Timeout bounds the whole headless run when > 0.
+	Timeout time.Duration
+}
+
+// applyAgentCLILimits validates and applies optional --agent-max-steps /
+// --agent-max-cost / --agent-timeout overrides. Negative MaxSteps/MaxCostUSD
+// mean "inherit from config".
+func applyAgentCLILimits(na *config.NativeAgentConfig, opts agentCLIOptions) error {
+	if opts.MaxSteps > config.MaxStepsPerTurnLimit {
+		return fmt.Errorf("--agent-max-steps must be between 0 (unlimited) and %d", config.MaxStepsPerTurnLimit)
+	}
+	if opts.MaxCostUSD > 1000 {
+		return errors.New("--agent-max-cost must be between 0 (unlimited) and 1000")
+	}
+	if opts.Timeout < 0 {
+		return errors.New("--agent-timeout must not be negative")
+	}
+	if opts.MaxSteps >= 0 {
+		na.MaxStepsPerTurn = opts.MaxSteps
+	}
+	if opts.MaxCostUSD >= 0 {
+		na.MaxCostUSDPerTurn = opts.MaxCostUSD
+	}
+	return nil
 }
 
 var newAgentCLIProvider = llm.NewProvider
@@ -70,6 +99,16 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	na := cfg.NativeAgent
+	if err := applyAgentCLILimits(&na, opts); err != nil {
+		return agentExitError, err
+	}
+	if opts.Timeout > 0 {
+		var cancelTimeout context.CancelFunc
+		ctx, cancelTimeout = context.WithTimeout(ctx, opts.Timeout)
+		defer cancelTimeout()
+	}
+
 	ws := opts.Workspace
 	if strings.TrimSpace(ws) == "" {
 		var err error
@@ -83,7 +122,6 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 		ws = absWS
 	}
 
-	na := cfg.NativeAgent
 	if len(na.Providers) == 0 {
 		na.Providers = config.DefaultNativeAgentProviders()
 	}
@@ -167,6 +205,10 @@ func runNativeAgentCLI(cfg config.Config, opts agentCLIOptions) (int, error) {
 	stopReason, err := sess.Prompt(ctx, opts.Prompt, nil, nil)
 	if !opts.JSONOutput {
 		fmt.Println()
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		fmt.Fprintf(os.Stderr, "[harness] --agent-timeout %s reached\n", opts.Timeout)
+		return agentExitIncomplete, nil
 	}
 	code := agentExitCode(stopReason, err)
 	if err == nil && code != agentExitOK {

@@ -1633,7 +1633,8 @@ func TestHarnessPromptPrefixStabilityAcrossFocusChangesAndMultiStepReads(t *test
 				Type:       "tool_use",
 				ToolCallID: fmt.Sprintf("r-%d", i),
 				ToolName:   "read_file",
-				Input:      json.RawMessage(`{"path":"a.go"}`),
+				// Distinct windows: identical no-progress re-reads would (correctly) trip the loop guardrail.
+				Input: json.RawMessage(fmt.Sprintf(`{"path":"a.go","start_line":%d}`, i+1)),
 			}},
 		})
 	}
