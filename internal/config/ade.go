@@ -163,9 +163,6 @@ func (a ADEConfig) EffectiveMaxActiveLanes() int {
 	if a.MaxActiveLanes <= 0 {
 		return DefaultADEMaxActiveLanes
 	}
-	if a.MaxActiveLanes < MinADEMaxActiveLanes {
-		return MinADEMaxActiveLanes
-	}
 	if a.MaxActiveLanes > MaxADEMaxActiveLanes {
 		return MaxADEMaxActiveLanes
 	}
@@ -179,14 +176,18 @@ func (a ADEConfig) EffectiveShowSessionsSidebar() bool {
 }
 
 // ValidADEWorktreeBaseDir reports whether dir is a non-empty worktree base path
-// that does not contain path traversal segments ("..") or NUL bytes.
+// that does not contain path traversal ("..") or control characters (NUL/CR/LF),
+// and does not resolve to "." or a filesystem root.
 func ValidADEWorktreeBaseDir(dir string) bool {
 	s := strings.TrimSpace(dir)
-	if s == "" || strings.ContainsRune(s, 0) || strings.Contains(s, "..") {
+	if s == "" || strings.ContainsAny(s, "\x00\r\n") || strings.Contains(s, "..") {
+		return false
+	}
+	if strings.Trim(s, `/\`) == "" {
 		return false
 	}
 	clean := filepath.Clean(s)
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	if clean == "." || clean == filepath.Dir(clean) {
 		return false
 	}
 	return true

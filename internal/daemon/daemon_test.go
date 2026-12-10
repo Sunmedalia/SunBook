@@ -1179,6 +1179,30 @@ func TestADEMetadataOmitEmptyAndStatePropagation(t *testing.T) {
 	if len(list) != 1 || list[0].WorkspaceMode != "ade" || list[0].ActiveLanes != 4 || list[0].RunningLanes != 2 {
 		t.Fatalf("unexpected ListInDir ADE info: %+v", list)
 	}
+
+	// Negative lane counts must be clamped to 0 and omitted from serialized metadata.
+	srv.UpdateState(StateSnapshot{
+		Root:          root,
+		WorkspaceMode: "ade",
+		ActiveLanes:   -3,
+		RunningLanes:  -1,
+	})
+	resp, err = Ping(sockPath, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ActiveLanes != 0 || resp.RunningLanes != 0 {
+		t.Fatalf("expected negative lane counts clamped to 0 in Ping, got %+v", resp)
+	}
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"activeLanes", "runningLanes"} {
+		if strings.Contains(string(rawMeta), field) {
+			t.Fatalf("clamped zero %s should be omitted from metadata JSON: %s", field, string(rawMeta))
+		}
+	}
 }
 
 func TestAttachWithOptionsForwardsWorkspaceMode(t *testing.T) {

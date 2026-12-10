@@ -142,7 +142,7 @@ func TestADEDefaultsAndEffectiveHelpers(t *testing.T) {
 		t.Fatal("expected EffectiveShowSessionsSidebar() == false when explicitly false")
 	}
 
-	for _, badDir := range []string{"", "   ", "..", "../outside", "sub/../outside", `sub\..\outside`, "wt\x00bad"} {
+	for _, badDir := range []string{"", "   ", ".", "./", "/", "\\", "///", "..", "../outside", "sub/../outside", `sub\..\outside`, "wt\x00bad", "wt\nbad", "wt\rbad"} {
 		if ValidADEWorktreeBaseDir(badDir) {
 			t.Fatalf("ValidADEWorktreeBaseDir(%q) = true, want false", badDir)
 		}
@@ -152,6 +152,13 @@ func TestADEDefaultsAndEffectiveHelpers(t *testing.T) {
 	}
 	if got := (ADEConfig{WorktreeBaseDir: " custom/wt/ "}).EffectiveWorktreeBaseDir(); got != filepath.Clean("custom/wt") {
 		t.Fatalf("EffectiveWorktreeBaseDir(custom/wt/) = %q, want %q", got, filepath.Clean("custom/wt"))
+	}
+	absWT := filepath.Join(t.TempDir(), "ade-worktrees")
+	if !ValidADEWorktreeBaseDir(absWT) {
+		t.Fatalf("ValidADEWorktreeBaseDir(%q) = false, want true", absWT)
+	}
+	if got := (ADEConfig{WorktreeBaseDir: absWT}).EffectiveWorktreeBaseDir(); got != filepath.Clean(absWT) {
+		t.Fatalf("EffectiveWorktreeBaseDir(%q) = %q, want %q", absWT, got, filepath.Clean(absWT))
 	}
 }
 
@@ -393,6 +400,11 @@ func TestSaveWorkspaceModeAndADEConfigRoundTrip(t *testing.T) {
 		{MaxActiveLanes: -1},
 		{MaxActiveLanes: 13},
 		{WorktreeBaseDir: "   "},
+		{WorktreeBaseDir: "."},
+		{WorktreeBaseDir: "./"},
+		{WorktreeBaseDir: "/"},
+		{WorktreeBaseDir: `\`},
+		{WorktreeBaseDir: "wt\nbad"},
 		{WorktreeBaseDir: ".."},
 		{WorktreeBaseDir: "../outside"},
 		{WorktreeBaseDir: "a/../b"},
