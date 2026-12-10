@@ -164,6 +164,12 @@ func (s *Server) UpdateState(st StateSnapshot) {
 		st.Root = s.state.Root
 	}
 	st.WorkspaceMode = NormalizeWorkspaceMode(st.WorkspaceMode)
+	if st.ActiveLanes < 0 {
+		st.ActiveLanes = 0
+	}
+	if st.RunningLanes < 0 {
+		st.RunningLanes = 0
+	}
 	s.state = st
 	if st.Attached && !wasAttached {
 		s.lastAttachedAt = time.Now().UTC()

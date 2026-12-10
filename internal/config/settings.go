@@ -271,7 +271,8 @@ func SaveWorkspaceMode(path, mode string) error {
 }
 
 // SaveADEConfig validates and atomically persists ADE mode configuration under
-// the top-level "ade" key.
+// the top-level "ade" key, replacing the stored "ade" object (callers should
+// pass a complete ADEConfig, such as one loaded via Load).
 func SaveADEConfig(path string, cfg ADEConfig) error {
 	cleaned, err := validateADEConfigForSave(cfg)
 	if err != nil {
