@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
+	"sunbook/internal/editor"
 	"sunbook/internal/review"
 	"sunbook/internal/text"
 )
@@ -18,7 +19,19 @@ func reviewFileVisible(st *agentReviewState, rf *review.File) bool {
 }
 
 func reviewVisibleFileIndices(st *agentReviewState) []int {
-	if st == nil || st.Session == nil {
+	if st == nil {
+		return nil
+	}
+	if len(st.DisplayFiles) > 0 {
+		out := make([]int, 0, len(st.DisplayFiles))
+		for fi, ref := range st.DisplayFiles {
+			if reviewFileVisible(st, ref.File) {
+				out = append(out, fi)
+			}
+		}
+		return out
+	}
+	if st.Session == nil {
 		return nil
 	}
 	out := make([]int, 0, len(st.Session.Files))
@@ -35,6 +48,7 @@ func (a *App) rebuildReviewRows() {
 	if st == nil || st.Session == nil {
 		return
 	}
+	files := a.syncReviewDisplayFiles()
 	st.Rows = st.Rows[:0]
 	st.HunkAnchors = st.HunkAnchors[:0]
 	if st.Editing {
@@ -43,7 +57,8 @@ func (a *App) rebuildReviewRows() {
 		}
 	}
 
-	for fi, rf := range st.Session.Files {
+	for fi, ref := range files {
+		rf := ref.File
 		if !reviewFileVisible(st, rf) {
 			continue
 		}
@@ -182,15 +197,28 @@ func (a *App) clampReviewSelection() {
 	if st == nil || st.Session == nil {
 		return
 	}
-	if len(st.Session.Files) == 0 {
+	files := a.syncReviewDisplayFiles()
+	if len(files) == 0 {
 		st.SelectedFile = 0
 		st.SelectedHunk = 0
 		st.Top = 0
 		return
 	}
-	st.SelectedFile = max(0, min(st.SelectedFile, len(st.Session.Files)-1))
+	st.SelectedFile = max(0, min(st.SelectedFile, len(files)-1))
 	if len(st.HunkAnchors) == 0 {
 		st.SelectedHunk = 0
+		if vis := reviewVisibleFileIndices(st); len(vis) > 0 {
+			found := false
+			for _, fi := range vis {
+				if fi == st.SelectedFile {
+					found = true
+					break
+				}
+			}
+			if !found {
+				st.SelectedFile = vis[0]
+			}
+		}
 	} else {
 		st.SelectedHunk = max(0, min(st.SelectedHunk, len(st.HunkAnchors)-1))
 		st.SelectedFile = st.HunkAnchors[st.SelectedHunk].FileIdx
@@ -210,8 +238,15 @@ func (a *App) scrollToSelectedReviewHunk() {
 
 func (a *App) reviewHighlights(rf *review.File) *reviewFileHighlight {
 	st := a.agentReview
+	owner := a.reviewOwnerForFile(rf)
 	key := canonicalReviewKey(rf.AbsPath)
-	doc := st.Docs[key]
+	var doc *editor.Document
+	if owner != nil {
+		doc = owner.Docs[key]
+	}
+	if doc == nil && st != nil {
+		doc = st.Docs[key]
+	}
 	docVer := 0
 	if doc != nil && doc.Buffer != nil {
 		docVer = doc.Buffer.Version
@@ -253,7 +288,8 @@ func (a *App) drawAgentReview() {
 	if area.W < 12 || area.H < 4 {
 		return
 	}
-	sum := st.Session.Summary()
+	files := a.syncReviewDisplayFiles()
+	sum := a.reviewSummaryForUI(st)
 
 	// Row 0: Review Summary Header Bar.
 	st.HeaderRect = rect{area.X, area.Y, area.W, 2}
@@ -268,8 +304,8 @@ func (a *App) drawAgentReview() {
 	}
 	title := fmt.Sprintf(" ✦ Agent Review · %s · Base: %s · %d file(s) · %d hunk(s) (+%d -%d)",
 		agentLabel, reviewBaselineLabel(st.BaselineMode), sum.PendingFiles, sum.PendingHunks, sum.Added, sum.Removed)
-	if area.W < 96 && len(st.Session.Files) > 0 {
-		title += fmt.Sprintf("  [[/] File %d/%d]", st.SelectedFile+1, len(st.Session.Files))
+	if area.W < 96 && len(files) > 0 {
+		title += fmt.Sprintf("  [[/] File %d/%d]", st.SelectedFile+1, len(files))
 	}
 	if st.Editing {
 		title += " · EDITING (Esc done)"
@@ -342,7 +378,10 @@ func (a *App) drawAgentReview() {
 		rowIdx := st.Top + yOff
 		row := st.Rows[rowIdx]
 		y := bodyY + yOff
-		rf := st.Session.Files[row.FileIdx]
+		rf, owner := a.reviewFileAt(row.FileIdx)
+		if rf == nil {
+			continue
+		}
 		hl := a.reviewHighlights(rf)
 
 		switch row.Kind {
@@ -364,7 +403,14 @@ func (a *App) drawAgentReview() {
 			} else if !rf.CurrExists {
 				tag = " [DEL]"
 			}
-			if doc := st.Docs[canonicalReviewKey(rf.AbsPath)]; doc != nil && doc.Dirty() {
+			var doc *editor.Document
+			if owner != nil {
+				doc = owner.Docs[canonicalReviewKey(rf.AbsPath)]
+			}
+			if doc == nil {
+				doc = st.Docs[canonicalReviewKey(rf.AbsPath)]
+			}
+			if doc != nil && doc.Dirty() {
 				tag += " *"
 			}
 			if rf.TooLarge {
@@ -526,7 +572,10 @@ func (a *App) drawReviewFileList(st *agentReviewState) {
 	st.SidebarTop = max(0, min(st.SidebarTop, maxTop))
 	for i := 0; i < bodyH && st.SidebarTop+i < len(visIdx); i++ {
 		fi := visIdx[st.SidebarTop+i]
-		rf := st.Session.Files[fi]
+		rf, _ := a.reviewFileAt(fi)
+		if rf == nil {
+			continue
+		}
 		y := r.Y + 1 + i
 		rowStyle := a.chrome
 		prefix := "  "
@@ -592,12 +641,12 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 			a.scrollToSelectedReviewHunk()
 		}
 	case "]":
-		if len(st.Session.Files) > 0 {
-			a.jumpReviewToFile((st.SelectedFile + 1) % len(st.Session.Files))
+		if n := len(a.reviewDisplayFiles()); n > 0 {
+			a.jumpReviewToFile((st.SelectedFile + 1) % n)
 		}
 	case "[":
-		if len(st.Session.Files) > 0 {
-			a.jumpReviewToFile((st.SelectedFile - 1 + len(st.Session.Files)) % len(st.Session.Files))
+		if n := len(a.reviewDisplayFiles()); n > 0 {
+			a.jumpReviewToFile((st.SelectedFile - 1 + n) % n)
 		}
 	case "y", "enter":
 		a.reviewAcceptCurrentHunk()
@@ -618,8 +667,7 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 	case "o":
 		a.reviewOpenCurrentFile()
 	case "e":
-		if st.SelectedFile >= 0 && st.SelectedFile < len(st.Session.Files) {
-			rf := st.Session.Files[st.SelectedFile]
+		if rf, _ := a.reviewFileAt(st.SelectedFile); rf != nil {
 			totalLines := max(strings.Count(rf.CurrText, "\n")+1, strings.Count(rf.BaseText, "\n")+1)
 			switch {
 			case rf.ContextLines < 12:
@@ -633,8 +681,7 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 			a.rebuildReviewRows()
 		}
 	case "space":
-		if st.SelectedFile >= 0 && st.SelectedFile < len(st.Session.Files) {
-			rf := st.Session.Files[st.SelectedFile]
+		if rf, _ := a.reviewFileAt(st.SelectedFile); rf != nil {
 			rf.Collapsed = !rf.Collapsed
 			a.rebuildReviewRows()
 		}
@@ -665,7 +712,7 @@ func (a *App) agentReviewKey(e *tcell.EventKey, name string) {
 
 func (a *App) jumpReviewToFile(fi int) {
 	st := a.agentReview
-	if st == nil || fi < 0 || fi >= len(st.Session.Files) {
+	if st == nil || fi < 0 || fi >= len(a.reviewDisplayFiles()) {
 		return
 	}
 	st.SelectedFile = fi
@@ -723,17 +770,19 @@ func (a *App) agentReviewMouse(x, y, wheel int, fresh bool) bool {
 				case reviewRowFileHeader:
 					a.exitReviewInlineEdit()
 					a.focus = "agentReview"
-					rf := st.Session.Files[row.FileIdx]
-					rf.Collapsed = !rf.Collapsed
-					a.rebuildReviewRows()
+					if rf, _ := a.reviewFileAt(row.FileIdx); rf != nil {
+						rf.Collapsed = !rf.Collapsed
+						a.rebuildReviewRows()
+					}
 				case reviewRowExpandGap:
 					a.exitReviewInlineEdit()
 					a.focus = "agentReview"
-					rf := st.Session.Files[row.FileIdx]
-					totalLines := max(strings.Count(rf.CurrText, "\n")+1, strings.Count(rf.BaseText, "\n")+1)
-					rf.ContextLines = min(totalLines, max(rf.ContextLines+20, row.HiddenCnt+rf.ContextLines))
-					rf.Recompute(rf.CurrText, rf.CurrExists)
-					a.rebuildReviewRows()
+					if rf, _ := a.reviewFileAt(row.FileIdx); rf != nil {
+						totalLines := max(strings.Count(rf.CurrText, "\n")+1, strings.Count(rf.BaseText, "\n")+1)
+						rf.ContextLines = min(totalLines, max(rf.ContextLines+20, row.HiddenCnt+rf.ContextLines))
+						rf.Recompute(rf.CurrText, rf.CurrExists)
+						a.rebuildReviewRows()
+					}
 				case reviewRowAdded, reviewRowContext:
 					a.enterReviewInlineEdit(rowIdx)
 				default:

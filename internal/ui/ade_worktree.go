@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -578,9 +579,21 @@ func isDirtyWorktreeRemoveError(err error) bool {
 		strings.Contains(msg, "dirty")
 }
 
-// adeRemoveWorktree removes a linked worktree (fail-closed when dirty unless force=true)
-// and closes any associated ADE worktree lane upon successful removal.
+// adeRemoveWorktree removes a linked worktree (fail-closed when dirty unless
+// force=true) and closes any associated ADE worktree lane upon successful
+// removal. Even when force=true discards uncommitted worktree files, branch
+// deletion still uses safe `git branch -d` so unmerged commits are preserved;
+// force-deleting an unmerged branch requires ForceDeleteBranch=true via
+// adeRemoveWorktreeWithOptions.
 func (a *App) adeRemoveWorktree(repoRoot, wtPath, branch string, force, deleteBranch bool, onDone func(error)) {
+	a.adeRemoveWorktreeWithOptions(repoRoot, wtPath, branch, gitservice.RemoveWorktreeOptions{
+		ForceWorktree:     force,
+		DeleteBranch:      deleteBranch,
+		ForceDeleteBranch: false,
+	}, onDone)
+}
+
+func (a *App) adeRemoveWorktreeWithOptions(repoRoot, wtPath, branch string, opts gitservice.RemoveWorktreeOptions, onDone func(error)) {
 	wsGen := a.workspaceGen
 	baseCtx := a.ctx
 	a.notify("Removing worktree " + filepath.Base(wtPath) + "…")
@@ -588,7 +601,7 @@ func (a *App) adeRemoveWorktree(repoRoot, wtPath, branch string, force, deleteBr
 	go func() {
 		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 		defer cancel()
-		err := gitservice.RemoveWorktree(ctx, repoRoot, wtPath, force, deleteBranch)
+		err := gitservice.RemoveWorktreeWithOptions(ctx, repoRoot, wtPath, opts)
 		a.post(func() {
 			if a.workspaceGen != wsGen {
 				if onDone != nil {
@@ -597,26 +610,68 @@ func (a *App) adeRemoveWorktree(repoRoot, wtPath, branch string, force, deleteBr
 				return
 			}
 			if err != nil {
-				if !force && isDirtyWorktreeRemoveError(err) {
+				var branchErr *gitservice.WorktreeBranchDeleteError
+				if errors.As(err, &branchErr) {
+					// The worktree directory was removed, while safe `git branch -d`
+					// preserved the unmerged branch. Clean up the lane and notify clearly.
+					a.cleanupRemovedWorktreeLane(wtPath)
+					a.refreshGit()
+					a.markADESessionsDirty()
+					keptBranch := branchErr.Branch
+					if keptBranch == "" {
+						keptBranch = branch
+					}
+					a.notify("Removed worktree " + filepath.Base(wtPath) + " · kept unmerged branch " + keptBranch)
+					a.invalidate()
+					if onDone != nil {
+						onDone(err)
+					}
+					return
+				}
+				if !opts.ForceWorktree && isDirtyWorktreeRemoveError(err) {
 					a.notify("Worktree is dirty · removal blocked (choose Force Remove to discard changes)")
+					forceDetail := "Permanently discards uncommitted files in " + filepath.Base(wtPath)
+					if opts.DeleteBranch && branch != "" {
+						forceDetail += "; keeps unmerged branch via git branch -d"
+					}
+					items := []item{
+						{
+							Label:     "Force Remove Worktree & Close Lane",
+							Detail:    forceDetail,
+							Badge:     "FORCE",
+							BadgeKind: "danger",
+							Action: func() {
+								a.adeRemoveWorktreeWithOptions(repoRoot, wtPath, branch, gitservice.RemoveWorktreeOptions{
+									ForceWorktree:     true,
+									DeleteBranch:      opts.DeleteBranch,
+									ForceDeleteBranch: false,
+								}, nil)
+							},
+						},
+					}
+					if opts.DeleteBranch && branch != "" {
+						items = append(items, item{
+							Label:     "Force Remove Worktree & Force Delete Branch (" + branch + ")",
+							Detail:    "Permanently discards uncommitted files AND unmerged commits via git branch -D",
+							Badge:     "DANGER",
+							BadgeKind: "danger",
+							Action: func() {
+								a.adeRemoveWorktreeWithOptions(repoRoot, wtPath, branch, gitservice.RemoveWorktreeOptions{
+									ForceWorktree:     true,
+									DeleteBranch:      true,
+									ForceDeleteBranch: true,
+								}, nil)
+							},
+						})
+					}
+					items = append(items, item{Label: "Cancel"})
 					a.setModal(&modal{
 						Title:      "Worktree Has Uncommitted Changes",
 						Subtitle:   err.Error(),
 						Compact:    true,
 						AutoHeight: true,
-						Items: []item{
-							{
-								Label:     "Force Remove Worktree & Close Lane",
-								Detail:    "Permanently discards uncommitted files in " + filepath.Base(wtPath),
-								Badge:     "FORCE",
-								BadgeKind: "danger",
-								Action: func() {
-									a.adeRemoveWorktree(repoRoot, wtPath, branch, true, deleteBranch, nil)
-								},
-							},
-							{Label: "Cancel"},
-						},
-						Hint: "Enter confirms · Esc keeps worktree intact",
+						Items:      items,
+						Hint:       "Enter confirms · Esc keeps worktree intact",
 					})
 				} else {
 					a.notify("Remove worktree failed: " + err.Error())
@@ -675,9 +730,23 @@ func (a *App) cleanupRemovedWorktreeLane(wtPath string) {
 	}
 }
 
+func (a *App) isWorktreeBoundTerminal(termID int) bool {
+	if termID <= 0 || a.adeMux == nil {
+		return false
+	}
+	for _, l := range a.adeMux.lanes {
+		if l != nil && l.Isolation == adeLaneWorktree && l.BoundTermID == termID {
+			return true
+		}
+	}
+	return false
+}
+
 // startADETerminalInPane starts or reuses a terminal inside the ADE Terminal Stage.
 // When the active lane is a Worktree lane with a WorkRoot, the shell starts in
 // lane.WorkRoot and binds lane.BoundTermID so subsequent switches reuse it.
+// Switching back to a Shared lane rebinds a non-worktree shell while keeping
+// every existing worktree PTY process alive.
 func (a *App) startADETerminalInPane(p *pane) {
 	if p == nil {
 		return
@@ -709,5 +778,43 @@ func (a *App) startADETerminalInPane(p *pane) {
 		a.focus = origFocus
 		return
 	}
+	if lane != nil && lane.BoundTermID > 0 {
+		for _, tab := range a.terminals {
+			if tab != nil && !tab.closed && tab.id == lane.BoundTermID && tab.session != nil {
+				if !p.hasTerm(tab) {
+					p.Terms = append(p.Terms, tab)
+				}
+				p.ActiveTerm = tab
+				a.syncActiveTerminalFromPane(p)
+				return
+			}
+		}
+		lane.BoundTermID = 0
+	}
+	if p.ActiveTerm != nil && !p.ActiveTerm.closed && a.isWorktreeBoundTerminal(p.ActiveTerm.id) {
+		for _, tab := range a.terminals {
+			if tab != nil && !tab.closed && tab.session != nil && !a.isWorktreeBoundTerminal(tab.id) {
+				if !p.hasTerm(tab) {
+					p.Terms = append(p.Terms, tab)
+				}
+				p.ActiveTerm = tab
+				a.syncActiveTerminalFromPane(p)
+				if lane != nil {
+					lane.BoundTermID = tab.id
+				}
+				return
+			}
+		}
+		origFocus := a.focus
+		a.newTerminalInPane(p, a.root)
+		if lane != nil && p.ActiveTerm != nil && !p.ActiveTerm.closed {
+			lane.BoundTermID = p.ActiveTerm.id
+		}
+		a.focus = origFocus
+		return
+	}
 	a.startTerminalInPane(p)
+	if lane != nil && p.ActiveTerm != nil && !p.ActiveTerm.closed && !a.isWorktreeBoundTerminal(p.ActiveTerm.id) {
+		lane.BoundTermID = p.ActiveTerm.id
+	}
 }

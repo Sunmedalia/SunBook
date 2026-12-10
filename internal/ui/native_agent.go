@@ -316,14 +316,15 @@ func (h *uiAgentHost) WriteWorkspaceTextChecked(ctx context.Context, absPath, co
 		h.app.withACPSession(h.targetACP, func() {
 			conflictNotice := h.app.checkSharedLaneWriteConflict(resolved, h.laneID, h.laneTitle)
 			h.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, agentName, savedState)
-			if h.app.agentReview != nil && h.app.agentReview.Session != nil {
-				if rf := h.app.agentReview.Session.FileByPath(h.app.canonicalReviewPath(resolved)); rf != nil {
+			_, revSt, _ := h.app.reviewTargetForCurrentACP()
+			if revSt != nil && revSt.Session != nil {
+				if rf := revSt.Session.FileByPath(h.app.canonicalReviewPath(resolved)); rf != nil {
 					rf.Source = review.SourceNativeAgent
 					if conflictNotice != "" {
 						rf.ExternalConflict = true
 					}
 				}
-				if conflictNotice != "" && h.app.agentReview.Active {
+				if conflictNotice != "" && h.app.reviewingAgent() {
 					h.app.rebuildReviewRows()
 				}
 			}

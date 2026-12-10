@@ -22,15 +22,17 @@ const (
 )
 
 type adeSessionRow struct {
-	Kind      adeSessionRowKind
-	Heading   bool
-	Label     string
-	Count     string
-	Detail    string
-	Hint      string
-	LaneID    int
-	NativeSum *harness.SessionSummary
-	ACPRec    *acp.SessionRecord
+	Kind         adeSessionRowKind
+	Heading      bool
+	Label        string
+	Count        string
+	Detail       string
+	Hint         string
+	LaneID       int
+	SourceRoot   string
+	WorkspaceKey string
+	NativeSum    *harness.SessionSummary
+	ACPRec       *acp.SessionRecord
 }
 
 type adeSessionRowHit struct {
@@ -50,6 +52,7 @@ type adeSessionsSidebarState struct {
 	loading        bool
 	loadSeq        uint64
 	loadedRoot     string
+	loadedWsKey    string
 	loadedAgentID  string
 	loadedIsNative bool
 	nativeHistory  []harness.SessionSummary
@@ -78,6 +81,7 @@ func (s *adeSessionsSidebarState) resetForWorkspaceSwitch() {
 	s.loading = false
 	s.loadSeq++
 	s.loadedRoot = ""
+	s.loadedWsKey = ""
 	s.loadedAgentID = ""
 	s.nativeHistory = nil
 	s.acpHistory = nil
@@ -111,15 +115,15 @@ func (a *App) refreshADESessionsAsync(force bool) {
 	ss := a.adeSessionsState()
 	agentID := a.currentADESessionsAgentID()
 	isNative := isNativeAgentID(agentID)
-	if !force && !ss.dirty && ss.loadedRoot == a.root && ss.loadedAgentID == agentID {
+	root := a.activeACPEffectiveRoot()
+	if !force && !ss.dirty && ss.loadedRoot == root && ss.loadedAgentID == agentID {
 		return
 	}
-	if !force && ss.loading && ss.loadedRoot == a.root && ss.loadedAgentID == agentID {
+	if !force && ss.loading && ss.loadedRoot == root && ss.loadedAgentID == agentID {
 		return
 	}
 
 	wsGen := a.workspaceGen
-	root := a.root
 	ss.loadSeq++
 	seq := ss.loadSeq
 	ss.loading = true
@@ -131,10 +135,11 @@ func (a *App) refreshADESessionsAsync(force bool) {
 
 	var wsKey, sessDir, histDir string
 	if isNative {
-		wsKey, sessDir, _ = a.agentHistoryPaths()
+		wsKey, sessDir, _ = a.agentHistoryPathsForRoot(root)
 	} else {
-		wsKey, histDir = a.acpHistoryPaths()
+		wsKey, histDir = a.acpHistoryPathsForRoot(root)
 	}
+	ss.loadedWsKey = wsKey
 
 	go func() {
 		if isNative {
@@ -146,6 +151,7 @@ func (a *App) refreshADESessionsAsync(force bool) {
 				cur := &a.ade.sessions
 				cur.loading = false
 				cur.loadedRoot = root
+				cur.loadedWsKey = wsKey
 				cur.loadedAgentID = agentID
 				cur.loadedIsNative = true
 				if err != nil {
@@ -169,6 +175,7 @@ func (a *App) refreshADESessionsAsync(force bool) {
 			cur := &a.ade.sessions
 			cur.loading = false
 			cur.loadedRoot = root
+			cur.loadedWsKey = wsKey
 			cur.loadedAgentID = agentID
 			cur.loadedIsNative = false
 			if err != nil {
@@ -291,11 +298,13 @@ func (a *App) adeSessionRows() []adeSessionRow {
 			}
 			sCopy := s
 			histRows = append(histRows, adeSessionRow{
-				Kind:      adeSessionRowNativeHistory,
-				Label:     title,
-				Detail:    strings.Join(detParts, " "),
-				Hint:      title + " · Enter resume · o new lane · f fork · F2/r rename · d delete · h preview",
-				NativeSum: &sCopy,
+				Kind:         adeSessionRowNativeHistory,
+				Label:        title,
+				Detail:       strings.Join(detParts, " "),
+				Hint:         title + " · Enter resume · o new lane · f fork · F2/r rename · d delete · h preview",
+				SourceRoot:   ss.loadedRoot,
+				WorkspaceKey: ss.loadedWsKey,
+				NativeSum:    &sCopy,
 			})
 		}
 	} else {
@@ -317,11 +326,13 @@ func (a *App) adeSessionRows() []adeSessionRow {
 			}
 			recCopy := rec
 			histRows = append(histRows, adeSessionRow{
-				Kind:   adeSessionRowACPHistory,
-				Label:  title,
-				Detail: strings.Join(detParts, " "),
-				Hint:   title + " · Enter resume · o new lane · F2/r rename · d delete · h preview",
-				ACPRec: &recCopy,
+				Kind:         adeSessionRowACPHistory,
+				Label:        title,
+				Detail:       strings.Join(detParts, " "),
+				Hint:         title + " · Enter resume · o new lane · F2/r rename · d delete · h preview",
+				SourceRoot:   ss.loadedRoot,
+				WorkspaceKey: ss.loadedWsKey,
+				ACPRec:       &recCopy,
 			})
 		}
 	}
@@ -802,6 +813,48 @@ func (a *App) moveADESessionsSelection(dir int) {
 	}
 }
 
+func (a *App) adeSessionHistorySource(row adeSessionRow) (sourceRoot, wsKey, sessDir, cpDir, histDir string) {
+	sourceRoot = strings.TrimSpace(row.SourceRoot)
+	if sourceRoot == "" {
+		sourceRoot = a.activeACPEffectiveRoot()
+	}
+	wsKey, sessDir, cpDir = a.agentHistoryPathsForRoot(sourceRoot)
+	_, histDir = a.acpHistoryPathsForRoot(sourceRoot)
+	if strings.TrimSpace(row.WorkspaceKey) != "" {
+		wsKey = row.WorkspaceKey
+	}
+	return sourceRoot, wsKey, sessDir, cpDir, histDir
+}
+
+func (a *App) adeWorktreeMetaForRoot(sourceRoot string) (branch, baseRef string) {
+	if a.adeMux == nil || strings.TrimSpace(sourceRoot) == "" {
+		return "", ""
+	}
+	for _, l := range a.adeMux.lanes {
+		if l != nil && l.Isolation == adeLaneWorktree && adeSameWorktreePath(l.WorkRoot, sourceRoot) {
+			return l.Branch, l.BaseRef
+		}
+	}
+	return "", ""
+}
+
+func (a *App) adeEnsureActiveLaneMatchesRoot(sourceRoot string) {
+	if strings.TrimSpace(sourceRoot) == "" {
+		return
+	}
+	if adeSameWorktreePath(a.activeACPEffectiveRoot(), sourceRoot) {
+		return
+	}
+	if a.adeMux != nil {
+		for _, l := range a.adeMux.lanes {
+			if l != nil && adeSameWorktreePath(l.effectiveRoot(a.root), sourceRoot) {
+				a.switchADELane(l.ID)
+				return
+			}
+		}
+	}
+}
+
 func (a *App) adeSessionsActivateRow(row adeSessionRow) {
 	switch row.Kind {
 	case adeSessionRowLane:
@@ -809,11 +862,13 @@ func (a *App) adeSessionsActivateRow(row adeSessionRow) {
 		a.focus = "acpInput"
 	case adeSessionRowNativeHistory:
 		if row.NativeSum != nil {
+			a.adeEnsureActiveLaneMatchesRoot(row.SourceRoot)
 			a.resumeNativeAgentSessionByID(row.NativeSum.SessionID)
 			a.focus = "acpInput"
 		}
 	case adeSessionRowACPHistory:
 		if row.ACPRec != nil {
+			a.adeEnsureActiveLaneMatchesRoot(row.SourceRoot)
 			a.resumeACPSessionFromHistory(*row.ACPRec)
 			a.focus = "acpInput"
 		}
@@ -826,6 +881,14 @@ func (a *App) adeSessionsOpenInNewLane(row adeSessionRow) {
 		a.promptTrustFolder(a.root, true)
 		return
 	}
+	sourceRoot, _, _, _, _ := a.adeSessionHistorySource(row)
+	iso := adeLaneShared
+	workRoot, branch, baseRef := "", "", ""
+	if sourceRoot != "" && !adeSameWorktreePath(sourceRoot, a.root) {
+		iso = adeLaneWorktree
+		workRoot = sourceRoot
+		branch, baseRef = a.adeWorktreeMetaForRoot(sourceRoot)
+	}
 	switch row.Kind {
 	case adeSessionRowNativeHistory:
 		if row.NativeSum == nil {
@@ -833,10 +896,13 @@ func (a *App) adeSessionsOpenInNewLane(row adeSessionRow) {
 		}
 		sum := *row.NativeSum
 		title := fitLabel(strings.TrimSpace(sum.Title), 20)
-		lane, err := a.createADELane(title, config.NativeAgentID, adeLaneShared, "", "", "")
+		lane, err := a.createADELane(title, config.NativeAgentID, iso, workRoot, branch, baseRef)
 		if err != nil {
 			a.notify(err.Error())
 			return
+		}
+		if iso == adeLaneWorktree && lane.Review != nil && lane.Review.Session != nil {
+			lane.Review.Session.ID = workRoot
 		}
 		a.resumeNativeAgentSessionByID(sum.SessionID)
 		a.focus = "acpInput"
@@ -847,10 +913,13 @@ func (a *App) adeSessionsOpenInNewLane(row adeSessionRow) {
 		}
 		rec := *row.ACPRec
 		title := fitLabel(strings.TrimSpace(rec.Title), 20)
-		lane, err := a.createADELane(title, rec.AgentID, adeLaneShared, "", "", "")
+		lane, err := a.createADELane(title, rec.AgentID, iso, workRoot, branch, baseRef)
 		if err != nil {
 			a.notify(err.Error())
 			return
+		}
+		if iso == adeLaneWorktree && lane.Review != nil && lane.Review.Session != nil {
+			lane.Review.Session.ID = workRoot
 		}
 		a.resumeACPSessionFromHistory(rec)
 		a.focus = "acpInput"
@@ -874,7 +943,7 @@ func (a *App) adeSessionsForkSelected() {
 		return
 	}
 	sum := *row.NativeSum
-	wsKey, sessDir, _ := a.agentHistoryPaths()
+	sourceRoot, wsKey, sessDir, _, _ := a.adeSessionHistorySource(row)
 	st, err := harness.OpenSessionStore(sessDir, wsKey, sum.SessionID)
 	if err != nil {
 		a.notify("Fork failed: " + err.Error())
@@ -886,6 +955,7 @@ func (a *App) adeSessionsForkSelected() {
 		return
 	}
 	_ = harness.RenameSession(sessDir, wsKey, forked.SessionID(), sum.Title+" (fork)")
+	a.adeEnsureActiveLaneMatchesRoot(sourceRoot)
 	a.refreshADESessionsAsync(true)
 	a.resumeNativeAgentSessionByID(forked.SessionID())
 	a.focus = "acpInput"
@@ -912,7 +982,7 @@ func (a *App) adeSessionsRenameSelected() {
 			return
 		}
 		sum := *row.NativeSum
-		wsKey, sessDir, _ := a.agentHistoryPaths()
+		_, wsKey, sessDir, _, _ := a.adeSessionHistorySource(row)
 		a.prompt("Rename Session", sum.Title, func(val string) {
 			val = strings.TrimSpace(val)
 			if val == "" {
@@ -930,7 +1000,7 @@ func (a *App) adeSessionsRenameSelected() {
 			return
 		}
 		rec := *row.ACPRec
-		wsKey, histDir := a.acpHistoryPaths()
+		_, wsKey, _, _, histDir := a.adeSessionHistorySource(row)
 		a.prompt("Rename Session", rec.Title, func(val string) {
 			val = strings.TrimSpace(val)
 			if val == "" {
@@ -957,7 +1027,7 @@ func (a *App) adeSessionsDeleteSelected() {
 			return
 		}
 		sum := *row.NativeSum
-		wsKey, sessDir, cpDir := a.agentHistoryPaths()
+		_, wsKey, sessDir, cpDir, _ := a.adeSessionHistorySource(row)
 		a.setModal(&modal{
 			Title:      "Delete Saved Session?",
 			Subtitle:   fmt.Sprintf("%s (%s)", sum.Title, shortID(sum.SessionID)),
@@ -993,7 +1063,7 @@ func (a *App) adeSessionsDeleteSelected() {
 			return
 		}
 		rec := *row.ACPRec
-		wsKey, histDir := a.acpHistoryPaths()
+		_, wsKey, _, _, histDir := a.adeSessionHistorySource(row)
 		a.setModal(&modal{
 			Title:      "Delete Saved ACP Session?",
 			Subtitle:   fmt.Sprintf("%s (%s)", rec.Title, shortID(rec.SessionID)),

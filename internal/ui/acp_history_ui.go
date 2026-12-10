@@ -323,15 +323,22 @@ func (h *acpHistoryModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, wh
 	return false
 }
 
-func (a *App) acpHistoryPaths() (wsKey, histDir string) {
-	wsKey = a.workspace().SessionKey(a.root)
+func (a *App) acpHistoryPathsForRoot(root string) (wsKey, histDir string) {
+	if strings.TrimSpace(root) == "" {
+		root = a.root
+	}
+	wsKey = a.workspace().SessionKey(root)
 	if wsKey == "" {
-		wsKey = a.root
+		wsKey = root
 	}
 	if a.cfg.FilePath != "" {
 		histDir = filepath.Join(filepath.Dir(a.cfg.FilePath), "acp-sessions")
 	}
 	return wsKey, histDir
+}
+
+func (a *App) acpHistoryPaths() (wsKey, histDir string) {
+	return a.acpHistoryPathsForRoot(a.activeACPEffectiveRoot())
 }
 
 func (a *App) saveACPSessionSnapshot() {

@@ -446,8 +446,19 @@ func (a *App) switchADELane(id int) bool {
 	}
 
 	// Restore target lane's remembered stage when Right Stage is not pinned.
-	if a.inADEMode() && a.ade != nil && !a.ade.stagePinned && target.LastStage != "" && target.LastStage != a.ade.stageTab {
-		a.adeSetStage(target.LastStage, false)
+	if a.inADEMode() && a.ade != nil && !a.ade.stagePinned {
+		if target.LastStage != "" && target.LastStage != a.ade.stageTab {
+			a.adeSetStage(target.LastStage, false)
+		} else if a.ade.stageOpen && a.ade.stageTab == adeStageTerminal {
+			// Even when both lanes are on the Terminal stage, rebind the visible
+			// terminal pane to the target lane's PTY without restarting any shell.
+			p := a.ensureADETerminalPane()
+			a.startADETerminalInPane(p)
+		}
+	}
+
+	if a.sidebar && a.sidebarView == "Sessions" {
+		a.refreshADESessionsAsync(false)
 	}
 
 	a.invalidate()

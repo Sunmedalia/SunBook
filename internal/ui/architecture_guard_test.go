@@ -227,8 +227,11 @@ func TestArchitectureGuardADEMuxTinyTerminalAndModalBarrier(t *testing.T) {
 	mt.SetSize(vt.Coord{X: 132, Y: 38})
 	a.screen.Sync()
 
-	// Enter ADE mode, create 2 lanes in SplitH layout, and render on a normal screen.
+	// Enter ADE mode, create 2 lanes in SplitH layout, and render on a normal screen
+	// (including with the Sessions sidebar open, where lane bar width is tighter).
 	a.enterADEMode()
+	a.sidebar = true
+	a.sidebarView = "Sessions"
 	lane1 := a.activeADELane()
 	lane2, err := a.createADELane("Lane Two", "", adeLaneShared, "", "", "")
 	if err != nil {

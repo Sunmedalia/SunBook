@@ -304,11 +304,55 @@ func countStatusEntries(raw string) int {
 	return count
 }
 
+// RemoveWorktreeOptions separates forcing worktree removal (discarding
+// uncommitted files via `git worktree remove --force`) from forcing branch
+// deletion (`git branch -D` instead of safe `git branch -d`).
+type RemoveWorktreeOptions struct {
+	ForceWorktree     bool
+	DeleteBranch      bool
+	ForceDeleteBranch bool
+}
+
+// WorktreeBranchDeleteError indicates that the worktree itself was removed and
+// pruned, but deleting its branch failed (for example, `git branch -d` refused
+// to delete an unmerged branch).
+type WorktreeBranchDeleteError struct {
+	Branch string
+	Err    error
+}
+
+func (e *WorktreeBranchDeleteError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Branch != "" {
+		return fmt.Sprintf("worktree removed, but branch %q was kept: %v", e.Branch, e.Err)
+	}
+	return fmt.Sprintf("worktree removed, but branch deletion failed: %v", e.Err)
+}
+
+func (e *WorktreeBranchDeleteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // RemoveWorktree removes a linked worktree and prunes stale worktree metadata.
 // It refuses to remove the main worktree, and refuses dirty worktrees unless
 // force is true. When deleteBranch is true and the worktree checked out a local
 // branch, that branch is deleted (-d, or -D when force is true).
 func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, deleteBranch bool) error {
+	return RemoveWorktreeWithOptions(ctx, repoRoot, worktreePath, RemoveWorktreeOptions{
+		ForceWorktree:     force,
+		DeleteBranch:      deleteBranch,
+		ForceDeleteBranch: force,
+	})
+}
+
+// RemoveWorktreeWithOptions removes a linked worktree with independent force
+// controls for uncommitted worktree files vs. unmerged branch deletion.
+func RemoveWorktreeWithOptions(ctx context.Context, repoRoot, worktreePath string, opts RemoveWorktreeOptions) error {
 	if strings.TrimSpace(worktreePath) == "" {
 		return errors.New("worktree path is empty")
 	}
@@ -333,7 +377,7 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 	if target.IsMain {
 		return fmt.Errorf("cannot remove main worktree %q", target.Path)
 	}
-	if !force {
+	if !opts.ForceWorktree {
 		if _, statErr := os.Stat(target.Path); statErr == nil {
 			dirty, changed, dirtyErr := WorktreeDirty(ctx, target.Path)
 			if dirtyErr != nil {
@@ -348,7 +392,7 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 	// Force git's own last-moment cleanliness check to see untracked files even
 	// when the user configured status.showUntrackedFiles=no.
 	args := []string{"-c", "status.showUntrackedFiles=all", "worktree", "remove"}
-	if force {
+	if opts.ForceWorktree {
 		args = append(args, "--force")
 	}
 	args = append(args, "--", target.Path)
@@ -359,13 +403,13 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 		return err
 	}
 
-	if deleteBranch && target.Branch != "" && !target.Detached {
+	if opts.DeleteBranch && target.Branch != "" && !target.Detached {
 		flag := "-d"
-		if force {
+		if opts.ForceDeleteBranch {
 			flag = "-D"
 		}
 		if _, err := Run(ctx, repoRoot, "branch", flag, "--", target.Branch); err != nil {
-			return err
+			return &WorktreeBranchDeleteError{Branch: target.Branch, Err: err}
 		}
 	}
 	return nil

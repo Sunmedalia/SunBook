@@ -338,10 +338,31 @@ func (h *agentHistoryModal) HandleMouse(a *App, m *modal, x, y int, fresh bool, 
 	return false
 }
 
-func (a *App) agentHistoryPaths() (wsKey, sessDir, cpDir string) {
-	wsKey = a.workspace().SessionKey(a.root)
+// activeACPEffectiveRoot returns the effective workspace root for the active
+// ACP state (a Worktree lane's WorkRoot when applicable, otherwise a.root).
+func (a *App) activeACPEffectiveRoot() string {
+	if a.acp != nil {
+		if lane := a.laneForACPState(a.acp); lane != nil {
+			if r := lane.effectiveRoot(a.root); r != "" {
+				return r
+			}
+		}
+	}
+	if lane := a.activeADELane(); lane != nil {
+		if r := lane.effectiveRoot(a.root); r != "" {
+			return r
+		}
+	}
+	return a.root
+}
+
+func (a *App) agentHistoryPathsForRoot(root string) (wsKey, sessDir, cpDir string) {
+	if strings.TrimSpace(root) == "" {
+		root = a.root
+	}
+	wsKey = a.workspace().SessionKey(root)
 	if wsKey == "" {
-		wsKey = a.root
+		wsKey = root
 	}
 	if a.cfg.FilePath != "" {
 		dir := filepath.Dir(a.cfg.FilePath)
@@ -349,6 +370,10 @@ func (a *App) agentHistoryPaths() (wsKey, sessDir, cpDir string) {
 		cpDir = filepath.Join(dir, "agent-checkpoints")
 	}
 	return wsKey, sessDir, cpDir
+}
+
+func (a *App) agentHistoryPaths() (wsKey, sessDir, cpDir string) {
+	return a.agentHistoryPathsForRoot(a.activeACPEffectiveRoot())
 }
 
 func (a *App) openAgentHistoryModal(selectID string) {
@@ -394,7 +419,7 @@ func (a *App) openAgentHistoryModal(selectID string) {
 		Kind:         modalKindAgentHistory,
 		Content:      hist,
 		Title:        "Agent Session History",
-		Subtitle:     fmt.Sprintf("%d saved session(s) in %s", len(list), filepath.Base(a.root)),
+		Subtitle:     fmt.Sprintf("%d saved session(s) in %s", len(list), filepath.Base(a.activeACPEffectiveRoot())),
 		InputEnabled: true,
 		Filter:       true,
 		Placeholder:  "Search sessions by title, model, or ID…",

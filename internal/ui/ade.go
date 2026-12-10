@@ -9,6 +9,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/acp"
+	"sunbook/internal/config"
 	"sunbook/internal/lsp"
 	"sunbook/internal/text"
 )
@@ -232,15 +233,15 @@ func (a *App) enterADEMode() {
 	ade.stageOpen = true
 	ade.narrowFocusStage = false
 
-	// Smart initial Stage: surface pending review diffs immediately, otherwise last/default overview.
-	if a.reviewSummary().PendingFiles > 0 {
+	// Smart initial Stage: surface pending review diffs immediately (unless
+	// autoSwitchReview is "off"), otherwise last/default overview.
+	if ade.autoSwitchReview != config.ADEAutoSwitchReviewOff && a.reviewSummary().PendingFiles > 0 {
 		ade.stageTab = adeStageReview
-		if a.agentReview != nil {
-			a.agentReview.Active = true
-			a.syncReviewDocsWithOpenBuffers()
-			a.rebuildReviewRows()
-			a.clampReviewSelection()
-		}
+		st := a.ensureAgentReview()
+		st.Active = true
+		a.syncReviewDocsWithOpenBuffers()
+		a.rebuildReviewRows()
+		a.clampReviewSelection()
 	} else if ade.stageTab == "" {
 		ade.stageTab = adeStageOverview
 	} else if ade.stageTab == adeStageReview && a.agentReview != nil {
@@ -466,6 +467,31 @@ func (a *App) adeEnsureStage(tab adeStageTab) {
 	a.invalidate()
 }
 
+// handleADENewPendingReview applies ade.autoSwitchReview when newly pending
+// review files arrive while in ADE Mode:
+//   - "auto": switches the Right Context Stage to Review unless pinned or editing.
+//   - "badge": highlights the Review tab badge without interrupting the active stage.
+//   - "off": suppresses both auto-switch and Review tab badge highlights.
+func (a *App) handleADENewPendingReview(lane *adeLane) {
+	if !a.inADEMode() || a.ade == nil {
+		return
+	}
+	mode := a.ade.autoSwitchReview
+	if mode == "" {
+		mode = a.cfg.ADE.EffectiveAutoSwitchReview()
+	}
+	if mode != config.ADEAutoSwitchReviewAuto {
+		return
+	}
+	if a.ade.stagePinned || a.focus == "agentReviewEdit" {
+		return
+	}
+	if a.ade.stageTab != adeStageReview || !a.ade.stageOpen || !a.reviewingAgent() {
+		a.adeSetStage(adeStageReview, false)
+	}
+	_ = lane
+}
+
 func (a *App) adeSetStage(tab adeStageTab, focusStage bool) {
 	ade := a.ensureADE()
 	if a.focus == "agentReviewEdit" && tab != adeStageReview {
@@ -481,19 +507,18 @@ func (a *App) adeSetStage(tab adeStageTab, focusStage bool) {
 	}
 	switch tab {
 	case adeStageReview:
-		if a.agentReview != nil && a.agentReview.Session != nil {
-			a.agentReview.Session.PruneClean()
-			if len(a.agentReview.Session.Files) > 0 {
-				if a.comparison != nil {
-					a.comparison.Active = false
-				}
-				a.agentReview.Active = true
-				a.syncReviewDocsWithOpenBuffers()
-				a.rebuildReviewRows()
-				a.clampReviewSelection()
-			} else {
-				a.agentReview.Active = false
+		a.reviewPruneAllClean()
+		if a.reviewSummary().TotalFiles > 0 {
+			if a.comparison != nil {
+				a.comparison.Active = false
 			}
+			st := a.ensureAgentReview()
+			st.Active = true
+			a.syncReviewDocsWithOpenBuffers()
+			a.rebuildReviewRows()
+			a.clampReviewSelection()
+		} else if a.agentReview != nil {
+			a.agentReview.Active = false
 		}
 		if focusStage {
 			if a.reviewingAgent() {
@@ -902,9 +927,10 @@ func (a *App) layoutADEStageBody(body rect, screenH int) {
 		a.panelHeaderRect = rect{}
 		a.panelScrollRect = rect{}
 		a.panelDivider = rect{}
-		if a.agentReview != nil && a.agentReview.Session != nil && len(a.agentReview.Session.Files) > 0 {
-			a.agentReview.Active = true
-			if len(a.agentReview.Rows) == 0 {
+		if a.reviewSummary().TotalFiles > 0 {
+			st := a.ensureAgentReview()
+			st.Active = true
+			if len(st.Rows) == 0 {
 				a.rebuildReviewRows()
 				a.clampReviewSelection()
 			}
@@ -1144,9 +1170,27 @@ func (a *App) drawADELaneBar() {
 		visSet[vid] = true
 	}
 
-	// Left-to-right clickable lane tabs.
+	// Left-to-right clickable lane tabs. When total ideal widths exceed the
+	// remaining bar width, share space fairly across tabs so sibling lanes stay
+	// visible and clickable instead of clipping off the rightmost tab.
 	x := r.X
 	tabLimit := max(r.X, rx)
+	availTabsW := max(0, tabLimit-r.X)
+	maxTabW := 24
+	if len(m.lanes) > 1 && availTabsW > 0 {
+		totalIdeal := 0
+		for _, l := range m.lanes {
+			if l == nil {
+				continue
+			}
+			glyph, _ := a.adeLaneStatusGlyph(l, ascii)
+			inner := glyph + " " + a.laneTabLabel(l)
+			totalIdeal += min(24, text.Width(inner, 4)+5)
+		}
+		if totalIdeal > availTabsW {
+			maxTabW = max(6, availTabsW/len(m.lanes))
+		}
+	}
 	for _, l := range m.lanes {
 		if l == nil {
 			continue
@@ -1159,7 +1203,7 @@ func (a *App) drawADELaneBar() {
 		if showClose {
 			extra += 2
 		}
-		tw := min(24, text.Width(inner, 4)+extra)
+		tw := min(maxTabW, text.Width(inner, 4)+extra)
 		if x+tw > tabLimit {
 			rem := tabLimit - x
 			if rem < 6 {
@@ -1279,8 +1323,9 @@ func (a *App) drawADEStageBar() {
 	}
 
 	sum := a.reviewSummary()
+	showRevBadge := ade.autoSwitchReview != config.ADEAutoSwitchReviewOff && sum.PendingFiles > 0
 	revLbl := "Review"
-	if sum.PendingFiles > 0 {
+	if showRevBadge {
 		revLbl = fmt.Sprintf("Review (%d)", sum.PendingFiles)
 	}
 	tabs := []struct {
@@ -1302,7 +1347,7 @@ func (a *App) drawADEStageBar() {
 		if x+tw > tabLimit {
 			// Compact fallback for tight stage width.
 			short := t.label
-			if t.tab == adeStageReview && sum.PendingFiles > 0 {
+			if t.tab == adeStageReview && showRevBadge {
 				short = fmt.Sprintf("Rev(%d)", sum.PendingFiles)
 			} else if t.tab == adeStageTerminal {
 				short = "Term"
@@ -1319,7 +1364,7 @@ func (a *App) drawADEStageBar() {
 		st := a.chrome.Foreground(a.colors.muted)
 		if active {
 			st = styleActiveTab(a.base, a.accent.GetForeground(), a.fontDisplay())
-		} else if t.tab == adeStageReview && sum.PendingFiles > 0 {
+		} else if t.tab == adeStageReview && showRevBadge {
 			st = a.chrome.Foreground(a.accent.GetForeground())
 		}
 		a.fill(rect{x, r.Y, tw, 1}, st)
@@ -1534,11 +1579,12 @@ func (a *App) drawADEOverview(area rect) {
 		}
 	}
 
-	// 3. Changed Files from Agent Review
+	// 3. Changed Files from Agent Review (main + all Worktree lanes)
 	sum := a.reviewSummary()
 	addHeading(fmt.Sprintf("CHANGED FILES (%d pending · +%d -%d)", sum.PendingFiles, sum.Added, sum.Removed))
-	if a.agentReview != nil && a.agentReview.Session != nil && len(a.agentReview.Session.Files) > 0 {
-		for _, rf := range a.agentReview.Session.Files {
+	if reviewRefs := a.syncReviewDisplayFiles(); len(reviewRefs) > 0 {
+		for _, ref := range reviewRefs {
+			rf := ref.File
 			if rf == nil {
 				continue
 			}

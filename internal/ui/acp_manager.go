@@ -1956,11 +1956,12 @@ func (b *acpHostBridge) WriteTextFile(ctx context.Context, req acp.WriteTextFile
 			conflictNotice := b.app.checkSharedLaneWriteConflict(resolved, b.laneID, b.laneTitle)
 			b.app.onACPFileWrittenWithState(resolved, diskBase, diskExists, diskBaseValid, decodedText, savedBOM, savedCRLF, b.agentName, savedState)
 			if conflictNotice != "" {
-				if b.app.agentReview != nil && b.app.agentReview.Session != nil {
-					if rf := b.app.agentReview.Session.FileByPath(b.app.canonicalReviewPath(resolved)); rf != nil {
+				_, revSt, _ := b.app.reviewTargetForCurrentACP()
+				if revSt != nil && revSt.Session != nil {
+					if rf := revSt.Session.FileByPath(b.app.canonicalReviewPath(resolved)); rf != nil {
 						rf.ExternalConflict = true
 					}
-					if b.app.agentReview.Active {
+					if b.app.reviewingAgent() {
 						b.app.rebuildReviewRows()
 					}
 				}
