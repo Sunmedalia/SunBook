@@ -1,9 +1,11 @@
 package git
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -417,5 +419,133 @@ func TestInspectWorktreeMergeAndMergeBranch(t *testing.T) {
 	}
 	if mainDirty, _, err := WorktreeDirty(ctx, root); err != nil || mainDirty {
 		t.Fatalf("expected clean main worktree after committing squash merge, dirty=%v err=%v", mainDirty, err)
+	}
+}
+
+func TestParseWorktreeListZKeepsNewlinesInPaths(t *testing.T) {
+	raw := strings.Join([]string{
+		"worktree /repo/main",
+		"HEAD 1111111111111111111111111111111111111111",
+		"branch refs/heads/main",
+		"",
+		"worktree /repo/odd\nname",
+		"HEAD 2222222222222222222222222222222222222222",
+		"branch refs/heads/feat/odd",
+		"locked reason with\nnewline",
+		"prunable",
+		"",
+	}, "\x00")
+	list := parseWorktreeListZ(raw)
+	if len(list) != 2 {
+		t.Fatalf("got %d worktrees, want 2: %+v", len(list), list)
+	}
+	if !list[0].IsMain || list[0].Branch != "main" {
+		t.Fatalf("unexpected main entry: %+v", list[0])
+	}
+	odd := list[1]
+	if odd.IsMain || odd.Path != filepath.Clean(filepath.FromSlash("/repo/odd\nname")) || odd.Branch != "feat/odd" ||
+		!odd.Locked || odd.LockedReason != "reason with\nnewline" || !odd.Prunable {
+		t.Fatalf("unexpected odd entry: %+v", odd)
+	}
+}
+
+func TestCountStatusEntries(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"", 0},
+		{" M a.txt\x00", 1},
+		{"R  new.txt\x00old.txt\x00?? b.txt\x00", 2},
+		{" C copy.txt\x00src.txt\x00A  line\nbreak.txt\x00", 2},
+		{"UU conflict.txt\x00?? R.txt\x00", 2},
+	}
+	for _, c := range cases {
+		if got := countStatusEntries(c.raw); got != c.want {
+			t.Errorf("countStatusEntries(%q) = %d, want %d", c.raw, got, c.want)
+		}
+	}
+}
+
+func TestVersionAtLeast(t *testing.T) {
+	cases := []struct {
+		version      string
+		major, minor int
+		want         bool
+	}{
+		{"git version 2.50.1 (Apple Git-155)", 2, 38, true},
+		{"git version 2.38.0", 2, 38, true},
+		{"git version 2.37.9", 2, 38, false},
+		{"git version 2.36.0.windows.1", 2, 36, true},
+		{"git version 1.9.5", 2, 36, false},
+		{"git version 3.0.0", 2, 38, true},
+		{"garbage", 2, 38, true},
+	}
+	for _, c := range cases {
+		if got := versionAtLeast(c.version, c.major, c.minor); got != c.want {
+			t.Errorf("versionAtLeast(%q, %d, %d) = %v, want %v", c.version, c.major, c.minor, got, c.want)
+		}
+	}
+}
+
+func TestWorktreeNewlinePathAndRenameCounting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("newlines are not valid in Windows paths")
+	}
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "content that is long enough to be detected as a rename\n")
+	if err := StageAll(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(ctx, root, "base"); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(t.TempDir(), "odd\nlane")
+	wt, err := AddWorktree(ctx, root, target, "feat/odd", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(wt.Path, target) || wt.Branch != "feat/odd" {
+		t.Fatalf("unexpected worktree info for newline path: %+v", wt)
+	}
+	list, err := ListWorktrees(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || !samePath(list[1].Path, target) {
+		t.Fatalf("newline path not listed intact: %+v", list)
+	}
+
+	mustRun(t, ctx, wt.Path, "mv", "a.txt", "b.txt")
+	dirty, changed, err := WorktreeDirty(ctx, wt.Path)
+	if err != nil || !dirty || changed != 1 {
+		t.Fatalf("rename should count once: dirty=%v changed=%d err=%v", dirty, changed, err)
+	}
+
+	if err := RemoveWorktree(ctx, root, target, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := ListWorktrees(ctx, root); err != nil || len(list) != 1 {
+		t.Fatalf("worktree not removed: %+v %v", list, err)
+	}
+}
+
+func TestInspectWorktreeMergeRejectsUnknownRefs(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	if err := StageAll(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := Commit(ctx, root, "base"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectWorktreeMerge(ctx, root, "", "does-not-exist", "main"); err == nil {
+		t.Fatal("expected error for unknown branch")
+	}
+	if _, err := probeMergeTreeConflicts(ctx, root, "main", "does-not-exist"); err == nil {
+		t.Fatal("merge-tree probe must report an unknown ref as an error, not as a clean merge or conflict")
+	} else if gitAtLeast(ctx, root, 2, 38) && errors.Is(err, ErrMergeTreeUnsupported) {
+		t.Fatalf("modern git must not be reported as unsupported: %v", err)
 	}
 }

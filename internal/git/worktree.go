@@ -7,10 +7,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
+)
+
+// ErrMergeTreeUnsupported is returned (wrapped) by InspectWorktreeMerge when the
+// installed git predates `git merge-tree --write-tree` (git 2.38). All other
+// fields of the returned WorktreeMergeStatus are still populated; only
+// MergeConflicts is unknown.
+var ErrMergeTreeUnsupported = errors.New("git merge-tree --write-tree requires git 2.38 or newer")
+
+var (
+	gitVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)`)
+	objectIDPattern   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 )
 
 const maxWorktreeSlugLen = 40
@@ -76,18 +88,39 @@ func SanitizeWorktreeSlug(raw string) string {
 }
 
 // ListWorktrees returns all worktrees registered for the repository at root.
+// It prefers NUL-delimited output (git 2.36+) so paths containing newlines stay
+// intact, and falls back to line-based output on older git.
 func ListWorktrees(ctx context.Context, root string) ([]WorktreeInfo, error) {
-	out, err := Run(ctx, root, "worktree", "list", "--porcelain")
+	out, err := runStdout(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if err == nil {
+		return parseWorktreeListZ(out), nil
+	}
+	if ctx.Err() != nil || gitAtLeast(ctx, root, 2, 36) {
+		return nil, err
+	}
+	out, err = runStdout(ctx, root, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, err
 	}
 	return parseWorktreeList(out), nil
 }
 
-func parseWorktreeList(raw string) []WorktreeInfo {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+// parseWorktreeListZ parses `git worktree list --porcelain -z`: every attribute
+// is NUL-terminated and an empty field ends a stanza.
+func parseWorktreeListZ(raw string) []WorktreeInfo {
+	return parseWorktreeFields(strings.Split(raw, "\x00"))
+}
 
+// parseWorktreeList parses the line-based `git worktree list --porcelain`.
+func parseWorktreeList(raw string) []WorktreeInfo {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	return parseWorktreeFields(lines)
+}
+
+func parseWorktreeFields(lines []string) []WorktreeInfo {
 	var list []WorktreeInfo
 	var cur *WorktreeInfo
 	flush := func() {
@@ -103,7 +136,6 @@ func parseWorktreeList(raw string) []WorktreeInfo {
 	}
 
 	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			flush()
 			continue
@@ -203,22 +235,36 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 }
 
 // WorktreeDirty reports whether worktreePath has uncommitted or untracked
-// changes according to `git status --porcelain`.
+// changes according to `git status --porcelain -z`. changedCount is the number
+// of status entries (a rename or copy counts once).
 func WorktreeDirty(ctx context.Context, worktreePath string) (dirty bool, changedCount int, err error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return false, 0, errors.New("worktree path is empty")
 	}
-	out, err := Run(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain")
+	out, err := runStdout(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain", "-z")
 	if err != nil {
 		return false, 0, err
 	}
+	count := countStatusEntries(out)
+	return count > 0, count, nil
+}
+
+// countStatusEntries counts entries in `git status --porcelain -z` output.
+// Renames and copies carry the original path as an extra NUL-terminated field.
+func countStatusEntries(raw string) int {
+	fields := strings.Split(raw, "\x00")
 	count := 0
-	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
-		if strings.TrimRight(line, "\r") != "" {
-			count++
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if entry == "" {
+			continue
+		}
+		count++
+		if len(entry) >= 2 && strings.ContainsAny(entry[:2], "RC") {
+			i++
 		}
 	}
-	return count > 0, count, nil
+	return count
 }
 
 // RemoveWorktree removes a linked worktree and prunes stale worktree metadata.
@@ -288,7 +334,9 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 
 // InspectWorktreeMerge inspects dirty state in worktreePath, ahead/behind
 // commit counts between baseRef (defaulting to HEAD) and branch, and performs a
-// non-mutating conflict probe via `git merge-tree --write-tree` when supported.
+// non-mutating conflict probe via `git merge-tree --write-tree`. On git older
+// than 2.38 it returns the otherwise complete status together with an error
+// wrapping ErrMergeTreeUnsupported.
 func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, baseRef string) (WorktreeMergeStatus, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" && strings.TrimSpace(worktreePath) != "" {
@@ -349,6 +397,9 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	status.Ahead = ahead
 
 	conflicts, err := probeMergeTreeConflicts(ctx, repoRoot, baseRef, branch)
+	if errors.Is(err, ErrMergeTreeUnsupported) {
+		return status, err
+	}
 	if err != nil {
 		return WorktreeMergeStatus{}, err
 	}
@@ -356,34 +407,35 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	return status, nil
 }
 
+// probeMergeTreeConflicts decides by exit status and output shape rather than
+// by error text: `merge-tree --write-tree` exits 1 and still prints the
+// resulting tree OID on its first stdout line when the merge has conflicts,
+// while bad refs, unrelated histories and usage errors print no tree OID.
 func probeMergeTreeConflicts(ctx context.Context, repoRoot, baseRef, branch string) (bool, error) {
-	_, err := Run(ctx, repoRoot, "merge-tree", "--write-tree", baseRef, branch)
+	out, err := runStdout(ctx, repoRoot, "merge-tree", "--write-tree", "--name-only", "--no-messages", baseRef, branch)
 	if err == nil {
 		return false, nil
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	return isMergeTreeConflictErr(err), nil
-}
-
-func isMergeTreeConflictErr(err error) bool {
 	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		return false
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		first, _, _ := strings.Cut(out, "\n")
+		if objectIDPattern.MatchString(strings.TrimSpace(first)) {
+			return true, nil
+		}
 	}
-	msg := strings.ToLower(strings.TrimPrefix(err.Error(), "git: "))
-	if strings.HasPrefix(msg, "usage:") ||
-		strings.HasPrefix(msg, "error: unknown option") ||
-		strings.HasPrefix(msg, "fatal:") ||
-		strings.HasPrefix(msg, "merge-tree:") {
-		return false
+	if !gitAtLeast(ctx, repoRoot, 2, 38) {
+		return false, fmt.Errorf("%w (%v)", ErrMergeTreeUnsupported, err)
 	}
-	return true
+	return false, err
 }
 
 // MergeWorktreeBranch merges branch into the current HEAD of repoRoot using
-// either `git merge --squash` or `git merge --no-edit`.
+// either `git merge --squash` or `git merge --no-edit`. On a conflicting merge
+// git leaves the merge in progress in repoRoot; callers should either resolve
+// it or call AbortMerge.
 func MergeWorktreeBranch(ctx context.Context, repoRoot, branch string, squash bool) (string, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
@@ -423,4 +475,40 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+// runStdout runs git like Run but returns only stdout, so warnings git writes
+// to stderr cannot corrupt machine-readable output. Even on failure the stdout
+// produced so far is returned, and stderr is folded into the error message.
+func runStdout(ctx context.Context, dir string, args ...string) (string, error) {
+	prefix := []string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", dir}
+	cmd := gitCommand(ctx, append(prefix, args...)...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out), fmt.Errorf("git: %s (%w)", strings.TrimSpace(stderr.String()), err)
+	}
+	return string(out), nil
+}
+
+// gitAtLeast reports whether the git used for dir is at least major.minor. An
+// unreadable version is treated as new enough so callers surface the original
+// error instead of a misleading compatibility message.
+func gitAtLeast(ctx context.Context, dir string, major, minor int) bool {
+	out, err := Run(ctx, dir, "version")
+	if err != nil {
+		return true
+	}
+	return versionAtLeast(out, major, minor)
+}
+
+func versionAtLeast(version string, major, minor int) bool {
+	m := gitVersionPattern.FindStringSubmatch(version)
+	if m == nil {
+		return true
+	}
+	gotMajor, _ := strconv.Atoi(m[1])
+	gotMinor, _ := strconv.Atoi(m[2])
+	return gotMajor > major || gotMajor == major && gotMinor >= minor
 }
