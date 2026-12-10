@@ -756,10 +756,10 @@ def ade_smoke(binary, workspace, config, path):
         else:
             wait_for(lambda: has_text(b"ADE") and (has_text(b"Overview") or has_text(b"Review")), "ADE workbench chrome")
 
-        # Create a 2nd lane via command palette and cycle layout to Split.
+        # Create a 2nd lane via command palette and verify multi-lane chrome.
         clear_output()
         os.write(master, b"\x1bOP")  # F1 command palette
-        wait_for(lambda: has_text(b"Commands"), "command palette in ADE mode")
+        wait_for(lambda: has_text(b"Command Palette"), "command palette in ADE mode")
         paste("ADE: New Agent Lane")
         os.write(master, b"\r")
         wait_for(lambda: has_text(b"#2") or has_text(b"2 lanes"), "second ADE agent lane created")
