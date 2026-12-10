@@ -7,10 +7,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
+)
+
+// ErrMergeTreeUnsupported is returned (wrapped) by InspectWorktreeMerge when the
+// installed git predates `git merge-tree --write-tree` (git 2.38). All other
+// fields of the returned WorktreeMergeStatus are still populated; only
+// MergeConflicts is unknown.
+var ErrMergeTreeUnsupported = errors.New("git merge-tree --write-tree requires git 2.38 or newer")
+
+// ErrWorktreePartiallyCreated is returned (wrapped) by AddWorktree when git
+// failed after registering the worktree, e.g. because a post-checkout hook
+// failed. The returned WorktreeInfo describes the registered worktree.
+var ErrWorktreePartiallyCreated = errors.New("worktree partially created")
+
+// ErrWorktreeExists is returned (wrapped) by AddWorktree when the target path
+// is already registered as a worktree.
+var ErrWorktreeExists = errors.New("worktree already registered")
+
+// ErrStagedChanges is returned by MergeWorktreeBranch when the target worktree
+// has staged changes.
+var ErrStagedChanges = errors.New("target worktree has staged changes; commit or unstage them before merging")
+
+var (
+	gitVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)`)
+	objectIDPattern   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 )
 
 const maxWorktreeSlugLen = 40
@@ -76,18 +101,39 @@ func SanitizeWorktreeSlug(raw string) string {
 }
 
 // ListWorktrees returns all worktrees registered for the repository at root.
+// It prefers NUL-delimited output (git 2.36+) so paths containing newlines stay
+// intact, and falls back to line-based output on older git.
 func ListWorktrees(ctx context.Context, root string) ([]WorktreeInfo, error) {
-	out, err := Run(ctx, root, "worktree", "list", "--porcelain")
+	out, err := runStdout(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if err == nil {
+		return parseWorktreeListZ(out), nil
+	}
+	if ctx.Err() != nil || gitAtLeast(ctx, root, 2, 36) {
+		return nil, err
+	}
+	out, err = runStdout(ctx, root, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, err
 	}
 	return parseWorktreeList(out), nil
 }
 
-func parseWorktreeList(raw string) []WorktreeInfo {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+// parseWorktreeListZ parses `git worktree list --porcelain -z`: every attribute
+// is NUL-terminated and an empty field ends a stanza.
+func parseWorktreeListZ(raw string) []WorktreeInfo {
+	return parseWorktreeFields(strings.Split(raw, "\x00"))
+}
 
+// parseWorktreeList parses the line-based `git worktree list --porcelain`.
+func parseWorktreeList(raw string) []WorktreeInfo {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	return parseWorktreeFields(lines)
+}
+
+func parseWorktreeFields(lines []string) []WorktreeInfo {
 	var list []WorktreeInfo
 	var cur *WorktreeInfo
 	flush := func() {
@@ -103,7 +149,6 @@ func parseWorktreeList(raw string) []WorktreeInfo {
 	}
 
 	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			flush()
 			continue
@@ -145,8 +190,7 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 	if err := ValidateBranch(ctx, repoRoot, branch); err != nil {
 		return WorktreeInfo{}, err
 	}
-	targetPath = strings.TrimSpace(targetPath)
-	if targetPath == "" {
+	if strings.TrimSpace(targetPath) == "" {
 		return WorktreeInfo{}, errors.New("worktree target path is empty")
 	}
 	cleanTarget := filepath.Clean(targetPath)
@@ -169,27 +213,52 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 		return WorktreeInfo{}, fmt.Errorf("create worktree parent directory: %w", err)
 	}
 
+	before, err := ListWorktrees(ctx, repoRoot)
+	if err != nil {
+		return WorktreeInfo{}, err
+	}
+	for _, wt := range before {
+		if samePath(wt.Path, cleanTarget) {
+			return WorktreeInfo{}, fmt.Errorf("%w: %q is already registered (branch %q)", ErrWorktreeExists, wt.Path, wt.Branch)
+		}
+	}
+
 	_, branchErr := Run(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	if ctx.Err() != nil {
 		return WorktreeInfo{}, ctx.Err()
 	}
 
-	var err error
 	if branchErr == nil {
 		_, err = Run(ctx, repoRoot, "worktree", "add", "--", cleanTarget, branch)
 	} else {
-		_, err = Run(ctx, repoRoot, "worktree", "add", "-b", branch, "--", cleanTarget, baseRef)
-	}
-	if err != nil {
-		return WorktreeInfo{}, err
+		base, resolveErr := resolveCommit(ctx, repoRoot, baseRef)
+		if resolveErr != nil {
+			return WorktreeInfo{}, resolveErr
+		}
+		_, err = Run(ctx, repoRoot, "worktree", "add", "-b", branch, "--", cleanTarget, base)
 	}
 
+	// Git can fail after it has already created the branch and registered the
+	// worktree, e.g. when a post-checkout hook exits non-zero. Report what was
+	// created so the caller can adopt it or clean it up instead of retrying
+	// into an "already exists" error. The path was verified unregistered above,
+	// and the entry must carry the requested branch, so a worktree owned by
+	// another lane is never reported as ours.
 	if worktrees, listErr := ListWorktrees(ctx, repoRoot); listErr == nil {
 		for _, wt := range worktrees {
 			if samePath(wt.Path, cleanTarget) {
+				if err != nil {
+					if wt.Branch != branch {
+						return WorktreeInfo{}, err
+					}
+					return wt, fmt.Errorf("%w: worktree %q was registered (branch %q) but git reported an error: %w", ErrWorktreePartiallyCreated, wt.Path, wt.Branch, err)
+				}
 				return wt, nil
 			}
 		}
+	}
+	if err != nil {
+		return WorktreeInfo{}, err
 	}
 
 	info := WorktreeInfo{
@@ -203,22 +272,36 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 }
 
 // WorktreeDirty reports whether worktreePath has uncommitted or untracked
-// changes according to `git status --porcelain`.
+// changes according to `git status --porcelain -z`. changedCount is the number
+// of status entries (a rename or copy counts once).
 func WorktreeDirty(ctx context.Context, worktreePath string) (dirty bool, changedCount int, err error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return false, 0, errors.New("worktree path is empty")
 	}
-	out, err := Run(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain")
+	out, err := runStdout(ctx, worktreePath, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return false, 0, err
 	}
+	count := countStatusEntries(out)
+	return count > 0, count, nil
+}
+
+// countStatusEntries counts entries in `git status --porcelain -z` output.
+// Renames and copies carry the original path as an extra NUL-terminated field.
+func countStatusEntries(raw string) int {
+	fields := strings.Split(raw, "\x00")
 	count := 0
-	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
-		if strings.TrimRight(line, "\r") != "" {
-			count++
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if entry == "" {
+			continue
+		}
+		count++
+		if len(entry) >= 2 && strings.ContainsAny(entry[:2], "RC") {
+			i++
 		}
 	}
-	return count > 0, count, nil
+	return count
 }
 
 // RemoveWorktree removes a linked worktree and prunes stale worktree metadata.
@@ -262,7 +345,9 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 		}
 	}
 
-	args := []string{"worktree", "remove"}
+	// Force git's own last-moment cleanliness check to see untracked files even
+	// when the user configured status.showUntrackedFiles=no.
+	args := []string{"-c", "status.showUntrackedFiles=all", "worktree", "remove"}
 	if force {
 		args = append(args, "--force")
 	}
@@ -288,7 +373,9 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath string, force, d
 
 // InspectWorktreeMerge inspects dirty state in worktreePath, ahead/behind
 // commit counts between baseRef (defaulting to HEAD) and branch, and performs a
-// non-mutating conflict probe via `git merge-tree --write-tree` when supported.
+// non-mutating conflict probe via `git merge-tree --write-tree`. On git older
+// than 2.38 it returns the otherwise complete status together with an error
+// wrapping ErrMergeTreeUnsupported.
 func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, baseRef string) (WorktreeMergeStatus, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" && strings.TrimSpace(worktreePath) != "" {
@@ -296,8 +383,9 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 			branch = strings.TrimSpace(out)
 		}
 	}
-	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
-		return WorktreeMergeStatus{}, errors.New("enter a valid branch name")
+	branch, branchCommit, err := resolveLocalBranch(ctx, repoRoot, branch)
+	if err != nil {
+		return WorktreeMergeStatus{}, err
 	}
 
 	baseRef = strings.TrimSpace(baseRef)
@@ -316,7 +404,7 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	}
 
 	status := WorktreeMergeStatus{
-		Branch:     strings.TrimPrefix(branch, "refs/heads/"),
+		Branch:     branch,
 		BaseBranch: baseBranch,
 	}
 
@@ -329,7 +417,12 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 		status.ChangedFiles = changed
 	}
 
-	counts, err := Run(ctx, repoRoot, "rev-list", "--left-right", "--count", baseRef+"..."+branch, "--")
+	baseCommit, err := resolveCommit(ctx, repoRoot, baseRef)
+	if err != nil {
+		return WorktreeMergeStatus{}, err
+	}
+
+	counts, err := runStdout(ctx, repoRoot, "rev-list", "--left-right", "--count", baseCommit+"..."+branchCommit, "--")
 	if err != nil {
 		return WorktreeMergeStatus{}, err
 	}
@@ -348,7 +441,10 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	status.Behind = behind
 	status.Ahead = ahead
 
-	conflicts, err := probeMergeTreeConflicts(ctx, repoRoot, baseRef, branch)
+	conflicts, err := probeMergeTreeConflicts(ctx, repoRoot, baseCommit, branchCommit)
+	if errors.Is(err, ErrMergeTreeUnsupported) {
+		return status, err
+	}
 	if err != nil {
 		return WorktreeMergeStatus{}, err
 	}
@@ -356,48 +452,180 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	return status, nil
 }
 
+// probeMergeTreeConflicts decides by exit status and output shape rather than
+// by error text: `merge-tree --write-tree` exits 1 and still prints the
+// resulting tree OID on its first stdout line when the merge has conflicts,
+// while bad refs, unrelated histories and usage errors print no tree OID.
 func probeMergeTreeConflicts(ctx context.Context, repoRoot, baseRef, branch string) (bool, error) {
-	_, err := Run(ctx, repoRoot, "merge-tree", "--write-tree", baseRef, branch)
+	out, err := runStdout(ctx, repoRoot, "merge-tree", "--write-tree", "--name-only", "--no-messages", baseRef, branch)
 	if err == nil {
 		return false, nil
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	return isMergeTreeConflictErr(err), nil
-}
-
-func isMergeTreeConflictErr(err error) bool {
 	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		return false
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		first, _, _ := strings.Cut(out, "\n")
+		if objectIDPattern.MatchString(strings.TrimSpace(first)) {
+			return true, nil
+		}
 	}
-	msg := strings.ToLower(strings.TrimPrefix(err.Error(), "git: "))
-	if strings.HasPrefix(msg, "usage:") ||
-		strings.HasPrefix(msg, "error: unknown option") ||
-		strings.HasPrefix(msg, "fatal:") ||
-		strings.HasPrefix(msg, "merge-tree:") {
-		return false
+	if !gitAtLeast(ctx, repoRoot, 2, 38) {
+		return false, fmt.Errorf("%w (%v)", ErrMergeTreeUnsupported, err)
 	}
-	return true
+	return false, err
 }
 
-// MergeWorktreeBranch merges branch into the current HEAD of repoRoot using
-// either `git merge --squash` or `git merge --no-edit`.
+// MergeWorktreeBranch merges the local branch into the current HEAD of
+// repoRoot using either `git merge --squash` or `git merge --no-edit`. branch
+// must name an existing local branch (short name or refs/heads/<name>); tags,
+// remote refs and other revisions are rejected, and a same-named tag cannot be
+// picked up by mistake.
+//
+// The merge is refused while repoRoot has staged changes, so that
+// AbortWorktreeMerge can always roll the index back to HEAD without losing work
+// staged beforehand. Unstaged edits to files the merge does not touch are kept.
+//
+// On a conflict git leaves repoRoot mid-merge (for squash merges there is no
+// MERGE_HEAD, only SQUASH_MSG and unmerged index entries). Callers should
+// resolve it or call AbortWorktreeMerge, which handles both modes.
 func MergeWorktreeBranch(ctx context.Context, repoRoot, branch string, squash bool) (string, error) {
-	branch = strings.TrimSpace(branch)
-	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
-		return "", errors.New("enter a valid branch name")
+	branch, _, err := resolveLocalBranch(ctx, repoRoot, branch)
+	if err != nil {
+		return "", err
 	}
-	args := []string{"merge", "--no-edit", "--", branch}
+	if staged, err := hasStagedChanges(ctx, repoRoot); err != nil {
+		return "", err
+	} else if staged {
+		return "", ErrStagedChanges
+	}
+	ref := "refs/heads/" + branch
+	args := []string{"merge", "--no-edit", "--", ref}
 	if squash {
-		args = []string{"merge", "--squash", "--", branch}
+		args = []string{"merge", "--squash", "--", ref}
 	}
 	out, err := Run(ctx, repoRoot, args...)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// hasStagedChanges reports whether the index of repoRoot differs from HEAD.
+func hasStagedChanges(ctx context.Context, repoRoot string) (bool, error) {
+	_, err := runStdout(ctx, repoRoot, "diff", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--")
+	if err == nil {
+		return false, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && ctx.Err() == nil {
+		return true, nil
+	}
+	return false, err
+}
+
+// WorktreeMergeInProgress reports whether repoRoot has an unfinished regular
+// merge (MERGE_HEAD) or squash merge (SQUASH_MSG) that AbortWorktreeMerge can
+// undo. A squash merge counts as in progress until it is committed.
+func WorktreeMergeInProgress(ctx context.Context, repoRoot string) bool {
+	return MergeInProgress(ctx, repoRoot) || squashInProgress(ctx, repoRoot)
+}
+
+// AbortWorktreeMerge undoes a merge started by MergeWorktreeBranch. A regular
+// merge is aborted with `git merge --abort`. A squash merge has no MERGE_HEAD,
+// so it is rolled back with `git reset --merge`, which restores files the
+// merge touched (including conflicted ones) to HEAD while keeping unrelated
+// local modifications. MergeWorktreeBranch refuses to start with staged
+// changes, so none predate the merge; anything staged after the squash merge
+// started is reset too. A squash state left by some other tool is rolled back
+// the same way.
+func AbortWorktreeMerge(ctx context.Context, repoRoot string) error {
+	if MergeInProgress(ctx, repoRoot) {
+		return AbortMerge(ctx, repoRoot)
+	}
+	if !squashInProgress(ctx, repoRoot) {
+		return errors.New("no merge in progress")
+	}
+	if _, err := Run(ctx, repoRoot, "reset", "--merge"); err != nil {
+		return err
+	}
+	if path, err := gitPath(ctx, repoRoot, "SQUASH_MSG"); err == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func squashInProgress(ctx context.Context, repoRoot string) bool {
+	path, err := gitPath(ctx, repoRoot, "SQUASH_MSG")
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
+func gitPath(ctx context.Context, repoRoot, name string) (string, error) {
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--git-path", name)
+	if err != nil {
+		return "", err
+	}
+	path := strings.TrimSpace(out)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(repoRoot, path)
+	}
+	return path, nil
+}
+
+// resolveLocalBranch accepts a short branch name or refs/heads/<name>, checks
+// that it is a valid branch name and that the local branch exists, and returns
+// the short name and its commit OID. Any other ref (tags, remotes, revisions)
+// is rejected.
+func resolveLocalBranch(ctx context.Context, repoRoot, branch string) (string, string, error) {
+	name := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if strings.HasPrefix(name, "refs/") {
+		return "", "", fmt.Errorf("%q is not a local branch", branch)
+	}
+	if err := ValidateBranch(ctx, repoRoot, name); err != nil {
+		return "", "", err
+	}
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+name+"^{commit}")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", fmt.Errorf("local branch %q not found", name)
+	}
+	oid := strings.TrimSpace(out)
+	if !objectIDPattern.MatchString(oid) {
+		return "", "", fmt.Errorf("unexpected rev-parse output for %q: %q", name, oid)
+	}
+	return name, oid, nil
+}
+
+// resolveCommit resolves ref to a commit OID. A short name that matches a
+// local branch is resolved as that branch, because git's own lookup order
+// would otherwise prefer a tag with the same name.
+func resolveCommit(ctx context.Context, repoRoot, ref string) (string, error) {
+	if ref != "HEAD" && !strings.HasPrefix(ref, "refs/") {
+		if out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+ref+"^{commit}"); err == nil {
+			return strings.TrimSpace(out), nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	oid := strings.TrimSpace(out)
+	if !objectIDPattern.MatchString(oid) {
+		return "", fmt.Errorf("unexpected rev-parse output for %q: %q", ref, oid)
+	}
+	return oid, nil
 }
 
 func canonicalPath(p string) string {
@@ -423,4 +651,40 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+// runStdout runs git like Run but returns only stdout, so warnings git writes
+// to stderr cannot corrupt machine-readable output. Even on failure the stdout
+// produced so far is returned, and stderr is folded into the error message.
+func runStdout(ctx context.Context, dir string, args ...string) (string, error) {
+	prefix := []string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", dir}
+	cmd := gitCommand(ctx, append(prefix, args...)...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out), fmt.Errorf("git: %s (%w)", strings.TrimSpace(stderr.String()), err)
+	}
+	return string(out), nil
+}
+
+// gitAtLeast reports whether the git used for dir is at least major.minor. An
+// unreadable version is treated as new enough so callers surface the original
+// error instead of a misleading compatibility message.
+func gitAtLeast(ctx context.Context, dir string, major, minor int) bool {
+	out, err := Run(ctx, dir, "version")
+	if err != nil {
+		return true
+	}
+	return versionAtLeast(out, major, minor)
+}
+
+func versionAtLeast(version string, major, minor int) bool {
+	m := gitVersionPattern.FindStringSubmatch(version)
+	if m == nil {
+		return true
+	}
+	gotMajor, _ := strconv.Atoi(m[1])
+	gotMinor, _ := strconv.Atoi(m[2])
+	return gotMajor > major || gotMajor == major && gotMinor >= minor
 }

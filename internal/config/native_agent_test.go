@@ -109,6 +109,16 @@ func TestNativeAgentConfigValidationRejectsInsecureAndInvalid(t *testing.T) {
 			json: `{"nativeAgent":{"compactionThreshold":0.2}}`,
 			want: "compactionThreshold",
 		},
+		{
+			name: "maxStepsPerTurn above limit",
+			json: `{"nativeAgent":{"maxStepsPerTurn":20000}}`,
+			want: "maxStepsPerTurn",
+		},
+		{
+			name: "negative maxStepsPerTurn",
+			json: `{"nativeAgent":{"maxStepsPerTurn":-1}}`,
+			want: "maxStepsPerTurn",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

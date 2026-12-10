@@ -517,7 +517,7 @@ func (a *App) drawACPPanelWithLane(lane *adeLane, isActive bool) {
 	a.fill(ir, inputBg)
 	cursorAllowed := isActive && a.focus == "acpInput" && a.modal == nil && !(acpPermissionOverlay{}).Active(a) && !(acpDropdownOverlay{}).Active(a)
 	if st.input == "" {
-		a.put(ir.X, ir.Y, ir.W, fitLabel("Ask agent…", ir.W), inputBg.Foreground(a.colors.muted))
+		a.put(ir.X, ir.Y, ir.W, fitLabel(acpComposerPlaceholder(st), ir.W), inputBg.Foreground(a.colors.muted))
 	} else {
 		vis := wrapComposerInput(st.input, ir.W)
 		curRow, curCol := composerCursorVisualPos(vis, st.input, st.inputCursor)
@@ -563,6 +563,30 @@ func (a *App) drawACPPanelWithLane(lane *adeLane, isActive bool) {
 }
 
 func formatACPActivityBar(st *acpState, ascii bool) string {
+	s := formatACPActivityStatus(st, ascii)
+	if st.nativeSession != nil {
+		if steer, follow := st.nativeSession.PendingQueueCounts(); steer+follow > 0 {
+			if steer > 0 {
+				s += fmt.Sprintf(" · %d steer", steer)
+			}
+			if follow > 0 {
+				s += fmt.Sprintf(" · %d queued", follow)
+			}
+		}
+	}
+	return s
+}
+
+// acpComposerPlaceholder hints Pi-style steering keys while the built-in
+// Native Agent is running.
+func acpComposerPlaceholder(st *acpState) string {
+	if st.turnActive && st.nativeSession != nil && st.state != acp.StateCancelling {
+		return "Steer agent (Enter) · Queue follow-up (Alt+Enter)…"
+	}
+	return "Ask agent…"
+}
+
+func formatACPActivityStatus(st *acpState, ascii bool) string {
 	spin := acpSpinnerGlyph(st.animFrame, ascii)
 	var runningTools []string
 	var thinkingBlk *acpTranscriptBlock
@@ -1231,6 +1255,9 @@ func (a *App) acpInputKey(e *tcell.EventKey, name string) {
 		return
 	case "enter":
 		a.sendACPPrompt()
+		return
+	case "alt+enter":
+		a.sendACPFollowUp()
 		return
 	case "ctrl+j", "shift+enter":
 		a.acpInsertText("\n")

@@ -1218,7 +1218,7 @@ func (a *App) openAgentConfigModal(tab, selectKey string) {
 		})
 
 	case agentTabHarness:
-		subtitle = fmt.Sprintf("Mode: %s · Steps: %d · Thinking: %s", na.EffectiveMode(), na.EffectiveMaxSteps(), na.UI.EffectiveThinkingDisplay())
+		subtitle = fmt.Sprintf("Mode: %s · Steps: %s · Thinking: %s", na.EffectiveMode(), formatMaxStepsLabel(na.EffectiveMaxSteps(), "unlimited"), na.UI.EffectiveThinkingDisplay())
 		hint = "Tab/1-5 Tabs · Enter Edit/Toggle · Ctrl+C Copy · Ctrl+↑/↓ Scroll · Esc Close"
 		items = a.buildHarnessSettingsItems()
 
@@ -1676,9 +1676,9 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 			"Optional fast/cheap provider & model used by spawn_subagent for isolated codebase exploration and review.",
 			"Format: provider/model or leave empty to reuse the primary provider."}
 	case "h:maxSteps":
-		return harnessMeta{"Max Steps Per Turn", strconv.Itoa(na.EffectiveMaxSteps()), "30", "nativeAgent.maxStepsPerTurn",
-			"Maximum model-tool loop iterations permitted in a single user turn (1–100) before pausing.",
-			"Prevents runaway loops while allowing deep multi-file refactors."}
+		return harnessMeta{"Max Steps Per Turn", formatMaxStepsLabel(na.EffectiveMaxSteps(), "Unlimited"), "0 (unlimited)", "nativeAgent.maxStepsPerTurn",
+			fmt.Sprintf("Optional cap on model-tool loop iterations per user request (0 = unlimited, or 1–%d). Like Pi, the harness normally runs until the model finishes; semantic loop guardrails, the optional cost budget, and compaction limits stop runaway turns, and you can steer mid-run (Enter) or queue a follow-up (Alt+Enter).", config.MaxStepsPerTurnLimit),
+			"Applies immediately to the active Native Agent session."}
 	case "h:maxCost":
 		cur := "Unlimited"
 		if na.MaxCostUSDPerTurn > 0 {
@@ -1686,7 +1686,7 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 		}
 		return harnessMeta{"Max Cost Per Turn (USD)", cur, "0 (unlimited)", "nativeAgent.maxCostUSDPerTurn",
 			"Optional estimated USD guardrail per turn (0–1000). Set to 0 to disable.",
-			"When exceeded, the harness pauses cleanly so you can review and continue."}
+			"When exceeded, the harness pauses cleanly so you can review and continue. Applies immediately to the active session."}
 	case "h:compact":
 		return harnessMeta{"Compaction Threshold", fmt.Sprintf("%.0f%%", na.EffectiveCompactionThreshold()*100), "80%", "nativeAgent.compactionThreshold",
 			"Effective input-budget utilization ratio (0.40–0.95) at which automatic 2-stage compaction triggers.",
@@ -1733,6 +1733,14 @@ func harnessSettingMeta(a *App, key string) harnessMeta {
 			"SunBook native .sunbook/skills always takes highest precedence on name collisions."}
 	}
 	return harnessMeta{title: "Harness Settings", desc: "Select a setting on the left to inspect and edit."}
+}
+
+// formatMaxStepsLabel renders an optional step cap, using zeroLabel for 0 (unlimited).
+func formatMaxStepsLabel(n int, zeroLabel string) string {
+	if n <= 0 {
+		return zeroLabel
+	}
+	return strconv.Itoa(n)
 }
 
 func (a *App) buildHarnessSettingsItems() []item {
@@ -1809,14 +1817,15 @@ func (a *App) buildHarnessSettingsItems() []item {
 			},
 		},
 		{
-			Label: "Max Steps / Turn", Detail: strconv.Itoa(na.EffectiveMaxSteps()), Path: "h:maxSteps",
+			Label: "Max Steps / Turn", Detail: formatMaxStepsLabel(na.EffectiveMaxSteps(), "off"), Path: "h:maxSteps",
 			Action: func() {
-				a.prompt("Max Steps Per Turn (1–100)", strconv.Itoa(na.EffectiveMaxSteps()), func(val string) {
-					if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 1 && n <= 100 {
+				a.prompt(fmt.Sprintf("Max Steps Per Turn (0 = unlimited, max %d)", config.MaxStepsPerTurnLimit), strconv.Itoa(na.EffectiveMaxSteps()), func(val string) {
+					if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 && n <= config.MaxStepsPerTurnLimit {
 						a.cfg.NativeAgent.MaxStepsPerTurn = n
 						a.persistNativeAgentConfig()
+						a.applyNativeRuntimeConfigNow()
 					} else {
-						a.notify("Max steps must be an integer between 1 and 100")
+						a.notify(fmt.Sprintf("Max steps must be 0 (unlimited) or an integer up to %d", config.MaxStepsPerTurnLimit))
 					}
 					a.openAgentConfigModal(agentTabHarness, "h:maxSteps")
 				})
@@ -1829,6 +1838,7 @@ func (a *App) buildHarnessSettingsItems() []item {
 					if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && f >= 0 && f <= 1000 {
 						a.cfg.NativeAgent.MaxCostUSDPerTurn = f
 						a.persistNativeAgentConfig()
+						a.applyNativeRuntimeConfigNow()
 					} else {
 						a.notify("Cost budget must be between 0 and 1000")
 					}

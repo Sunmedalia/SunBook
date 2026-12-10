@@ -78,6 +78,13 @@ func (UpdatePlanTool) Execute(_ context.Context, ec *ExecContext, raw json.RawMe
 // to child Harness runs so the primary context window stays clean and focused.
 type SpawnSubagentTool struct{}
 
+// Subagent step budget defaults. Reaching the cap triggers a tool-free wrap-up
+// report rather than discarding the investigation.
+const (
+	DefaultSubagentMaxSteps = 16
+	MaxSubagentMaxSteps     = 32
+)
+
 func (SpawnSubagentTool) Name() string   { return "spawn_subagent" }
 func (SpawnSubagentTool) Kind() string   { return "think" }
 func (SpawnSubagentTool) ReadOnly() bool { return true }
@@ -94,7 +101,7 @@ func (SpawnSubagentTool) Schema() json.RawMessage {
       "description": "explore=codebase scouting (read-only), review=diff/bug audit (read-only), verify=run read-only checks/tests"
     },
     "prompt": {"type": "string", "description": "Clear, self-contained task description and expected summary format"},
-    "max_steps": {"type": "integer", "description": "Optional step cap (default 10, max 16)"}
+    "max_steps": {"type": "integer", "description": "Optional step cap (default 16, max 32). When reached, the subagent writes a final report from the evidence gathered so far."}
   },
   "required": ["role", "prompt"]
 }`)
@@ -120,10 +127,10 @@ func (SpawnSubagentTool) Execute(ctx context.Context, ec *ExecContext, raw json.
 	}
 	maxSteps := in.MaxSteps
 	if maxSteps <= 0 {
-		maxSteps = 10
+		maxSteps = DefaultSubagentMaxSteps
 	}
-	if maxSteps > 16 {
-		maxSteps = 16
+	if maxSteps > MaxSubagentMaxSteps {
+		maxSteps = MaxSubagentMaxSteps
 	}
 	report, err := ec.SpawnSubagent(ctx, SubagentRequest{
 		Role:     role,
