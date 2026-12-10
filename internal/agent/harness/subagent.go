@@ -36,8 +36,11 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 		return "", fmt.Errorf("subagent role \"verify\" may run commands and is only available when the parent session is in auto or bypass mode on a writable workspace (current mode: %s); use role \"explore\" or \"review\" instead", parentMode)
 	}
 	maxSteps := req.MaxSteps
-	if maxSteps <= 0 || maxSteps > 16 {
-		maxSteps = 10
+	if maxSteps <= 0 {
+		maxSteps = tools.DefaultSubagentMaxSteps
+	}
+	if maxSteps > tools.MaxSubagentMaxSteps {
+		maxSteps = tools.MaxSubagentMaxSteps
 	}
 
 	s.mu.Lock()
@@ -95,10 +98,20 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 	toolSpecs := subReg.SpecsForMode(mode, false)
 
 	streamRetries := 0
+	doom := &DoomLoopDetector{}
+	finished := false
+	budgetPaused := false
+	maxCostUSD := func() float64 {
+		return s.effectiveMaxCostUSD()
+	}
 	for step := 1; step <= maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			s.emit(Event{Kind: EventSubagentDone, SubagentID: subID, SubagentRole: role, IsError: true, Text: "cancelled"})
 			return "", err
+		}
+		if s.costBudgetExceeded(maxCostUSD()) {
+			budgetPaused = true
+			break
 		}
 		var assistantText strings.Builder
 		var thinkingParts, pendingCalls []llm.ContentPart
@@ -123,7 +136,7 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 			}
 		})
 		subUsage.Add(u)
-		s.recordUsage(u, 0)
+		s.recordSubagentUsage(u)
 		if err != nil && ctx.Err() == nil && isRetryableStreamError(err) && streamRetries < maxStreamRetries {
 			streamRetries++
 			if sleepCtx(ctx, time.Duration(streamRetries)*streamRetryBackoff) {
@@ -145,6 +158,7 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 
 		if len(pendingCalls) == 0 || stopReason != "tool_use" {
 			finalText.WriteString(assistantText.String())
+			finished = true
 			break
 		}
 
@@ -171,7 +185,7 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 				return BuildRepoMap(c, s.host, focus, maxTok)
 			},
 		}
-		resultParts := make([]llm.ContentPart, len(pendingCalls))
+		outputs := make([]tools.ToolOutput, len(pendingCalls))
 		runParallelSafeBatches(ctx, len(pendingCalls), func(ci int) bool {
 			return isParallelSafeToolCall(subReg, pendingCalls[ci], argErrs[ci])
 		}, func(ci int) {
@@ -188,20 +202,65 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 				// Same deterministic PreToolUse/PostToolUse hook gate as the main loop.
 				out = s.runToolGated(ctx, t, call, ec, nil)
 			}
-			resultParts[ci] = llm.ContentPart{
+			outputs[ci] = out
+		})
+		resultParts := make([]llm.ContentPart, 0, len(pendingCalls))
+		doomHalt := false
+		for ci, call := range pendingCalls {
+			out := outputs[ci]
+			t, ok := subReg.Get(call.ToolName)
+			nudge, halt := doom.ObserveCall(call.ToolName, call.Input, ok && t.ReadOnly(), len(out.Diffs) > 0, out.IsError, out.Text)
+			if nudge != "" {
+				out.Text += "\n\n" + nudge
+			}
+			if halt {
+				doomHalt = true
+			}
+			resultParts = append(resultParts, llm.ContentPart{
 				Type:       "tool_result",
 				ToolCallID: call.ToolCallID,
 				ToolName:   call.ToolName,
 				Text:       out.Text,
 				IsError:    out.IsError,
+			})
+		}
+		messages = append(messages, llm.Message{Role: llm.RoleTool, Parts: resultParts})
+		if doomHalt {
+			break
+		}
+	}
+
+	// Graceful wrap-up (as in pi-subagents): when the step budget or a loop
+	// guardrail ends the loop mid-investigation, ask once more without tools so
+	// the evidence gathered so far is summarized instead of being discarded.
+	// Skip the wrap-up call if the shared per-turn cost budget is already spent.
+	if !finished && !budgetPaused && strings.TrimSpace(finalText.String()) == "" && ctx.Err() == nil && !s.costBudgetExceeded(maxCostUSD()) {
+		messages = append(messages, llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: subagentWrapUpPrompt}}})
+		var wrapText strings.Builder
+		u, _, err := subProvider.Stream(ctx, llm.StreamRequest{
+			Model:           subModel,
+			SystemSections:  sysSections,
+			Messages:        messages,
+			ReasoningEffort: "low",
+		}, func(ev llm.StreamEvent) {
+			if ev.Kind == llm.EventTextDelta {
+				wrapText.WriteString(ev.Text)
 			}
 		})
-		messages = append(messages, llm.Message{Role: llm.RoleTool, Parts: resultParts})
+		subUsage.Add(u)
+		s.recordSubagentUsage(u)
+		if err == nil {
+			finalText.WriteString(wrapText.String())
+		}
 	}
 
 	report := strings.TrimSpace(finalText.String())
 	if report == "" {
-		report = fmt.Sprintf("Subagent[%s] reached its step limit (%d) without a final summary.", role, maxSteps)
+		if budgetPaused || s.costBudgetExceeded(maxCostUSD()) {
+			report = fmt.Sprintf("Subagent[%s] paused: reached maxCostUSDPerTurn budget ($%.2f).", role, maxCostUSD())
+		} else {
+			report = fmt.Sprintf("Subagent[%s] reached its step limit (%d) without a final summary.", role, maxSteps)
+		}
 	}
 	s.emit(Event{
 		Kind:         EventSubagentDone,
@@ -213,6 +272,10 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 	})
 	return report, nil
 }
+
+// subagentWrapUpPrompt forces a final tool-free report when a subagent runs out
+// of steps or trips a loop guardrail.
+const subagentWrapUpPrompt = "Your step budget for this delegated task is exhausted (or you were repeating yourself). Do NOT call any more tools. Write your final report now based only on the evidence you already gathered: concrete findings with file:line citations, what you verified, and any open gaps or uncertainties the parent agent should follow up on."
 
 // subagentDeniedTools are never exposed to subagents even if they report ReadOnly.
 var subagentDeniedTools = map[string]bool{
@@ -248,4 +311,11 @@ func buildSubagentRegistry(parent *tools.Registry, role string) *tools.Registry 
 		}
 	}
 	return subReg
+}
+
+// recordSubagentUsage records subagent token usage in session telemetry and
+// charges its estimated cost to the shared parent turn budget.
+func (s *Session) recordSubagentUsage(u llm.Usage) {
+	s.recordUsage(u, 0)
+	s.turnCostNano.Add(u.EstimatedCostNano)
 }

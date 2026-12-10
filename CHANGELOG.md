@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.7
+
+- **Pi 风格无界 Harness 主循环、实时运行中 Steering / Follow-Up 与多维语义护栏（`internal/agent/harness` / `internal/agent/tools` / `internal/config` / `internal/ui` / `cmd/sunbook`）**：
+  - **默认不限步数与统一预算门禁**：`nativeAgent.maxStepsPerTurn` 默认改为 `0`（Unlimited），取消旧的 100 步硬封顶（支持 `0` 不限或 `1–10000` 可选上限），并在 TUI 修改 `Max Steps / Turn` 与 `Max Cost / Turn` 后立即热生效；所有模型调用（主循环、主动/应急 AutoCompact 与子代理普通步骤/重试/收尾总结）共享同一份原子费用计数，统一在每次发起模型请求前检查步数与 USD 预算。
+  - **运行中实时 Steering（`Enter`）与 Follow-Up（`Alt+Enter`）双队列**：Native Agent 运行期间无需中断重启即可随时输入纠偏或排队后续任务——`Enter` 触发 Steer 跳过本批尚未开始的工具并补齐合法合成 `tool_result`，在下次模型请求前（包含 AutoCompact 结束后）即时注入转向；`Alt+Enter` 排队 Follow-Up 在当前任务自然收口后无缝续跑；队列关闭与投递原子化无丢消息竞态，写盘失败自动回插队首，`Esc` 取消或预算暂停时自动将未消费草稿连同固定附件（`pinnedChips`）一并还原到输入框，并在活动状态条实时展示 `steer` / `queued` 数量。
+  - **低误报三轨语义循环护栏与单轮压缩防抖动**：升级 `DoomLoopDetector` 为三轨检测——(A) 跨无关成功调用的失败模式持久窗口（基于退出状态与归一化诊断正文哈希，规整易变耗时、时间戳、内存地址与随机临时目录后缀，不误伤推进中的测试修复）、(B) 同 `mutationEpoch` 只读空转检测（文件改动或上下文压缩后自动开启新 epoch）、(C) 短周期精确调用循环检测（周期 2–4）；同时新增单轮全量压缩防抖动护栏（第 3 次提示收敛、第 5 次安全暂停）。
+  - **Subagent 软收尾总结与无头 CLI 熔断参数**：子代理步数默认提升至 `16`、上限 `32` 并接入语义循环护栏，步数耗尽或触发护栏时（预算允许范围内）自动追加一次无工具总结请求产出最终报告而非丢弃调研结果；无头 CLI（`--agent-run`）新增 `--agent-max-steps`、`--agent-max-cost` 与 `--agent-timeout` 参数（超时返回规范退出码 `2`）。
+
 ## 0.6.6
 
 - **Native Agent Prompt Caching、大上下文与三阶段 AutoCompact 引擎（`internal/agent/harness` / `internal/agent/llm` / `internal/config`）**：
