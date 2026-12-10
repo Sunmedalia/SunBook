@@ -42,6 +42,9 @@ type Metadata struct {
 	ActiveAgents       int       `json:"activeAgents,omitempty"`
 	PendingPermissions int       `json:"pendingPermissions,omitempty"`
 	PendingReviews     int       `json:"pendingReviews,omitempty"`
+	WorkspaceMode      string    `json:"workspaceMode,omitempty"` // "ide" or "ade"
+	ActiveLanes        int       `json:"activeLanes,omitempty"`
+	RunningLanes       int       `json:"runningLanes,omitempty"`
 }
 
 type Info struct {
@@ -59,6 +62,9 @@ type Info struct {
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
+	WorkspaceMode      string
+	ActiveLanes        int
+	RunningLanes       int
 	StartedAt          time.Time
 	LastAttachedAt     time.Time
 	Version            string
@@ -472,9 +478,9 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", pingResp.Root, pingResp.ForwardedPorts),
 				}
 			}
-			if pingResp.ActiveAgents > 0 || pingResp.PendingPermissions > 0 {
+			if pingResp.ActiveAgents > 0 || pingResp.PendingPermissions > 0 || pingResp.RunningLanes > 0 {
 				return &ShutdownRefusedError{
-					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", pingResp.Root, pingResp.ActiveAgents, pingResp.PendingPermissions),
+					Message: activeWorkRefusalMessage(pingResp.Root, pingResp.ActiveAgents, pingResp.PendingPermissions, pingResp.RunningLanes),
 				}
 			}
 		}
@@ -600,6 +606,10 @@ func ListInDir(dir string) ([]Info, error) {
 		if started.IsZero() {
 			started = meta.StartedAt
 		}
+		workspaceMode := NormalizeWorkspaceMode(resp.WorkspaceMode)
+		if workspaceMode == "" {
+			workspaceMode = NormalizeWorkspaceMode(meta.WorkspaceMode)
+		}
 		live = append(live, Info{
 			ID:                 id,
 			PID:                pid,
@@ -615,6 +625,9 @@ func ListInDir(dir string) ([]Info, error) {
 			ActiveAgents:       resp.ActiveAgents,
 			PendingPermissions: resp.PendingPermissions,
 			PendingReviews:     resp.PendingReviews,
+			WorkspaceMode:      workspaceMode,
+			ActiveLanes:        resp.ActiveLanes,
+			RunningLanes:       resp.RunningLanes,
 			StartedAt:          started,
 			LastAttachedAt:     meta.LastAttachedAt,
 			Version:            meta.Version,
@@ -720,12 +733,22 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", info.Root, info.ForwardedPorts),
 		}
 	}
-	if info.ActiveAgents > 0 || info.PendingPermissions > 0 {
+	if info.ActiveAgents > 0 || info.PendingPermissions > 0 || info.RunningLanes > 0 {
 		return &ShutdownRefusedError{
-			Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", info.Root, info.ActiveAgents, info.PendingPermissions),
+			Message: activeWorkRefusalMessage(info.Root, info.ActiveAgents, info.PendingPermissions, info.RunningLanes),
 		}
 	}
 	return stopDaemonWithOptions(info, false, true, timeout)
+}
+
+func activeWorkRefusalMessage(root string, activeAgents, pendingPermissions, runningLanes int) string {
+	if runningLanes <= 0 {
+		return fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", root, activeAgents, pendingPermissions)
+	}
+	if activeAgents == 0 && pendingPermissions == 0 {
+		return fmt.Sprintf("cannot stop active daemon for %s: %d running ADE lane(s)", root, runningLanes)
+	}
+	return fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s), %d running ADE lane(s)", root, activeAgents, pendingPermissions, runningLanes)
 }
 
 func stopDaemonWithOptions(info Info, force, idleOnly bool, timeout time.Duration) error {

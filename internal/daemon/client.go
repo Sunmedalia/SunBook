@@ -14,9 +14,21 @@ import (
 	"sunbook/internal/clipboard"
 )
 
+// AttachOptions configures optional per-attach overrides forwarded to the daemon.
+type AttachOptions struct {
+	WorkspaceMode string // optional: "ide" or "ade"
+}
+
 // Attach connects to a running daemon socket and proxies devTty I/O and resize
 // events until the daemon detaches or exits. It always restores devTty before returning.
 func Attach(sockPath, targetDir, targetFile string, devTty tcell.Tty) (DetachPayload, error) {
+	return AttachWithOptions(sockPath, targetDir, targetFile, devTty, AttachOptions{})
+}
+
+// AttachWithOptions connects to a running daemon socket with optional per-attach
+// overrides (such as WorkspaceMode) and proxies devTty I/O and resize events
+// until the daemon detaches or exits. It always restores devTty before returning.
+func AttachWithOptions(sockPath, targetDir, targetFile string, devTty tcell.Tty, opts AttachOptions) (DetachPayload, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
 	if err != nil {
 		return DetachPayload{}, err
@@ -30,6 +42,7 @@ func Attach(sockPath, targetDir, targetFile string, devTty tcell.Tty) (DetachPay
 		Mode:            ModeAttach,
 		TargetDir:       CanonicalPath(targetDir),
 		TargetFile:      CanonicalPath(targetFile),
+		WorkspaceMode:   NormalizeWorkspaceMode(opts.WorkspaceMode),
 		Width:           ws.Width,
 		Height:          ws.Height,
 		PixelWidth:      ws.PixelWidth,
