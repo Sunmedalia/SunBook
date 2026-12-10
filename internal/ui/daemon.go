@@ -55,6 +55,9 @@ type DaemonBusyError struct {
 	ForwardedPorts     int
 	ActiveAgents       int
 	PendingPermissions int
+	WorkspaceMode      string
+	ActiveLanes        int
+	RunningLanes       int
 }
 
 func (e *DaemonBusyError) Error() string {
@@ -81,6 +84,13 @@ func (e *DaemonBusyError) Error() string {
 	}
 	if e.PendingPermissions > 0 {
 		reasons = append(reasons, fmt.Sprintf("%d pending ACP permission(s)", e.PendingPermissions))
+	}
+	if e.RunningLanes > 0 {
+		unit := "agent lanes"
+		if e.RunningLanes == 1 {
+			unit = "agent lane"
+		}
+		reasons = append(reasons, fmt.Sprintf("%d running %s", e.RunningLanes, unit))
 	}
 	detail := strings.Join(reasons, " and ")
 	if detail == "" {
@@ -169,6 +179,7 @@ type AttachEvent struct {
 	Handle        DaemonClientHandle
 	TargetDir     string
 	TargetFile    string
+	WorkspaceMode string
 	ToolEnv       map[string]string
 	Multiplexer   string
 }
@@ -184,6 +195,9 @@ type DaemonSnapshot struct {
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
+	WorkspaceMode      string
+	ActiveLanes        int
+	RunningLanes       int
 }
 
 // DaemonInfo describes a running background daemon for UI management dialogs.
@@ -200,6 +214,9 @@ type DaemonInfo struct {
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
+	WorkspaceMode      string
+	ActiveLanes        int
+	RunningLanes       int
 	StartedAt          time.Time
 	SafeShutdown       bool
 	IdleShutdown       bool
@@ -256,6 +273,10 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 	if a.isRemote() {
 		root = a.localRoot
 	}
+	workspaceMode := config.WorkspaceModeIDE
+	if a.inADEMode() {
+		workspaceMode = config.WorkspaceModeADE
+	}
 	return DaemonSnapshot{
 		Root:               root,
 		Attached:           a.attached,
@@ -266,6 +287,9 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 		ActiveAgents:       a.acpActiveCount(),
 		PendingPermissions: a.acpPendingPermissionCount(),
 		PendingReviews:     a.reviewSummary().PendingFiles,
+		WorkspaceMode:      workspaceMode,
+		ActiveLanes:        a.acpLaneCount(),
+		RunningLanes:       a.acpRunningLaneCount(),
 	}
 }
 
@@ -329,6 +353,10 @@ func (a *App) attachClient(ev AttachEvent) {
 	// Dismiss a stale exit confirmation modal if the previous client disconnected while it was open.
 	if modalKindOf(a.modal) == modalKindExitPrompt {
 		a.closeModal(false)
+	}
+
+	if ev.WorkspaceMode != "" {
+		a.ApplyStartupWorkspaceMode(ev.WorkspaceMode)
 	}
 
 	targetDir := canonicalFSPath(ev.TargetDir)
@@ -447,7 +475,28 @@ func (a *App) detachToBackground() {
 		a.notify("Background daemon mode is disabled (started with --no-daemon)")
 		return
 	}
+	snap := a.daemonSnapshot()
 	msg := "SunBook kept running in background for " + a.root
+	if snap.WorkspaceMode == config.WorkspaceModeADE || snap.ActiveLanes > 1 {
+		var extra []string
+		if snap.WorkspaceMode == config.WorkspaceModeADE {
+			extra = append(extra, "[ADE]")
+		}
+		if snap.ActiveLanes > 0 {
+			unit := "lanes"
+			if snap.ActiveLanes == 1 {
+				unit = "lane"
+			}
+			laneInfo := fmt.Sprintf("%d %s", snap.ActiveLanes, unit)
+			if snap.RunningLanes > 0 {
+				laneInfo += fmt.Sprintf(", %d running", snap.RunningLanes)
+			}
+			extra = append(extra, laneInfo)
+		}
+		if len(extra) > 0 {
+			msg += " (" + strings.Join(extra, " · ") + ")"
+		}
+	}
 	a.detachClient("background", msg, 0, false)
 }
 
@@ -533,8 +582,13 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 				forwardedPorts := a.activeForwardedPortCount()
 				activeAgents := a.acpActiveCount()
 				pendingPerms := a.acpPendingPermissionCount()
-				if a.attached || runningTerms > 0 || forwardedPorts > 0 || activeAgents > 0 || pendingPerms > 0 {
+				runningLanes := a.acpRunningLaneCount()
+				if a.attached || runningTerms > 0 || forwardedPorts > 0 || activeAgents > 0 || pendingPerms > 0 || runningLanes > 0 {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
+						workspaceMode := config.WorkspaceModeIDE
+						if a.inADEMode() {
+							workspaceMode = config.WorkspaceModeADE
+						}
 						respCh <- &DaemonBusyError{
 							Root:               a.root,
 							Attached:           a.attached,
@@ -542,6 +596,9 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 							ForwardedPorts:     forwardedPorts,
 							ActiveAgents:       activeAgents,
 							PendingPermissions: pendingPerms,
+							WorkspaceMode:      workspaceMode,
+							ActiveLanes:        a.acpLaneCount(),
+							RunningLanes:       runningLanes,
 						}
 					}
 					return
@@ -602,6 +659,9 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 func (a *App) daemonSessionSummary() string {
 	snap := a.daemonSnapshot()
 	parts := []string{}
+	if snap.WorkspaceMode == config.WorkspaceModeADE {
+		parts = append(parts, "[ADE]")
+	}
 	filePart := fmt.Sprintf("%d open file", snap.OpenDocs)
 	if snap.OpenDocs != 1 {
 		filePart += "s"
@@ -623,6 +683,16 @@ func (a *App) daemonSessionSummary() string {
 			portPart += "s"
 		}
 		parts = append(parts, portPart)
+	}
+	if snap.WorkspaceMode == config.WorkspaceModeADE || snap.ActiveLanes > 1 {
+		lanePart := fmt.Sprintf("%d lane", snap.ActiveLanes)
+		if snap.ActiveLanes != 1 {
+			lanePart += "s"
+		}
+		if snap.RunningLanes > 0 {
+			lanePart += fmt.Sprintf(" (%d running)", snap.RunningLanes)
+		}
+		parts = append(parts, lanePart)
 	}
 	if snap.ActiveAgents > 0 {
 		agentPart := fmt.Sprintf("%d active ACP agent", snap.ActiveAgents)
@@ -701,6 +771,9 @@ func (a *App) manageBackgroundDaemons() {
 		if label == "" || label == "." {
 			label = info.Root
 		}
+		if info.WorkspaceMode == config.WorkspaceModeADE {
+			label = "[ADE] " + label
+		}
 		docsDetail := fmt.Sprintf("%d files", info.OpenDocs)
 		if info.DirtyDocs > 0 {
 			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
@@ -708,6 +781,16 @@ func (a *App) manageBackgroundDaemons() {
 		detail := fmt.Sprintf("%s · pid %d · %s · %d terms", state, info.PID, docsDetail, info.Terminals)
 		if info.ForwardedPorts > 0 {
 			detail += fmt.Sprintf(" · %d ports", info.ForwardedPorts)
+		}
+		if info.WorkspaceMode == config.WorkspaceModeADE || info.ActiveLanes > 1 {
+			laneStr := fmt.Sprintf(" · %d lanes", info.ActiveLanes)
+			if info.ActiveLanes == 1 {
+				laneStr = " · 1 lane"
+			}
+			if info.RunningLanes > 0 {
+				laneStr += fmt.Sprintf(" (%d running)", info.RunningLanes)
+			}
+			detail += laneStr
 		}
 		if info.ActiveAgents > 0 {
 			detail += fmt.Sprintf(" · %d agents", info.ActiveAgents)
@@ -722,7 +805,7 @@ func (a *App) manageBackgroundDaemons() {
 		items = append(items, item{
 			Label:  label,
 			Detail: detail,
-			Search: info.Root + " " + info.ID + " " + state,
+			Search: info.Root + " " + info.ID + " " + state + " " + info.WorkspaceMode,
 			Action: func() {
 				if info.ID == a.daemon.SelfID {
 					a.promptDaemonExit()

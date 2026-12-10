@@ -9,6 +9,8 @@ macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编�
 ```sh
 go build -o sunbook ./cmd/sunbook
 ./sunbook .                              # workspace
+./sunbook --ade .                        # launch in ADE (Agentic Development Environment) mode
+./sunbook --ide .                        # force classic IDE mode (overrides workspaceMode config)
 ./sunbook path/to/file.go                # file, with its parent as the workspace
 ./sunbook --remote ssh://devbox/srv/app  # Remote-SSH workspace (auto-deploys server)
 ./sunbook --doctor                       # external dependency report; no TUI required
@@ -694,6 +696,23 @@ The installable **Markdown Tools** example adds **Format Markdown in Split Previ
 ## ACP Coding Agents & Multi-File Diff Review
 
 SunBook includes native **ACP (Agent Client Protocol)** support and an aggregated **Multi-File Diff Review** workflow designed for both ACP agents and external CLI agents running inside SunBook's integrated terminal.
+
+### ADE Mode & Multi-Lane Multiplexing
+
+SunBook includes a first-class **ADE (Agentic Development Environment)** workbench mode built directly on top of the same live runtime state as IDE mode—switching between IDE and ADE never restarts running agent turns, loses unsaved editor buffers, restarts PTY terminals, or drops queued permission requests:
+
+- **One-Click Switch & CLI Flags**: Toggle live between IDE and ADE with **Alt+Shift+A**, **Ctrl+K A**, or the top toolbar `[ IDE | ✦ ADE ]` segmented switch (and status bar badge). Launch directly with `sunbook --ade` or `sunbook --ide` (forwarded on daemon attach), or set `"workspaceMode": "ide" | "ade" | "last"` in `config.json` / **Settings → Code & AI**. Read-Only workspaces remain in IDE mode until trusted.
+- **Multi-Lane Execution & Viewport Multiplexer**:
+  - Run multiple concurrent heterogeneous or homogeneous agent lanes (SunBook Native + external ACP agents such as Claude Code, Codex, Gemini CLI) in parallel; inactive lanes continue streaming in the background and are protected by the background daemon (`sunbook --list-daemons` shows `[ADE]` and active/running lane counts).
+  - Switch viewport layouts between **Focused**, **Split H/V**, and **2×2 Grid** (up to 4 visible lanes) with **Alt+Shift+S**, jump directly to lanes 1–6 with **Alt+1..6**, temporarily maximize the focused lane with **Ctrl+K M**, drag lane dividers to resize, and copy independently per lane in Content Copy Mode (`Alt+M`).
+  - Incoming `session/request_permission` requests from any background lane converge into the unified FIFO overlay (**Ctrl+K P**) tagged with the originating lane and worktree.
+- **Shared Guardrails, Git Worktree Isolation & Broadcast**:
+  - **Shared Lanes** (`+ New` / `ADE: New Agent Lane`) share the workspace root with cross-lane write-conflict protection so concurrent lanes never silently overwrite each other's unaccepted edits.
+  - **Git Worktree Lanes** (`+Wt` / `ADE: New Worktree Agent Lane…`) create isolated `.worktrees/ade-<slug>` worktrees and `ade/<slug>` branches with dedicated review baselines and worktree-bound terminals. Use **ADE: Manage Worktree Lanes…** to inspect ahead/behind/conflict status, merge or squash-merge back into the main repo, open in IDE, or remove with fail-closed dirty checks.
+  - **Multi-Lane Broadcast** (`Cast` / `ADE: Broadcast Prompt to Multiple Lanes…`) sends one prompt concurrently to selected lanes and automatically opens Split/Grid layout to compare results side by side.
+- **`Sessions & Lanes` Sidebar & Right Context Stage**:
+  - In ADE mode, the Activity Bar puts **Sessions** at the top, showing **ACTIVE LANES** (switch, `s` to toggle Split/Grid, `x` to close) and **SAVED HISTORY** (filter with `/`, resume in current lane or `o` in a new lane, `f` fork, `F2`/`r` rename, `d` delete).
+  - The right **Context Stage** (`Ctrl+K 1..4`) directly reuses **Review** (with `Current Lane` / `All Lanes` filter), **Code** (full multi-pane editor/LSP), **Terminal** (PTY), and **Overview** (mission control), with Follow vs **Pin** locking. Configure defaults under `"ade"` in `config.json` (`defaultStage`, `autoSwitchReview`, `agentRatio`, `defaultMuxLayout`, `maxActiveLanes`, `worktreeBaseDir`, `showSessionsSidebar`).
 
 ### Native ACP Client
 

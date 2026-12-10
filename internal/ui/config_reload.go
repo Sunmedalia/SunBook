@@ -122,6 +122,8 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		!reflect.DeepEqual(prev.NativeAgent, next.NativeAgent) ||
 		!maps.Equal(prev.AgentSecrets, next.AgentSecrets) ||
 		!reflect.DeepEqual(prev.AgentMCPSecrets, next.AgentMCPSecrets)
+	workspaceModeChanged := prev.EffectiveWorkspaceMode() != next.EffectiveWorkspaceMode()
+	adeChanged := !reflect.DeepEqual(prev.ADE, next.ADE)
 	remoteWatcherChanged := prev.EffectiveSSHRemoteWatcher() != next.EffectiveSSHRemoteWatcher()
 	autoForwardChanged := prev.EffectiveSSHAutoForwardPorts() != next.EffectiveSSHAutoForwardPorts()
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
@@ -161,13 +163,29 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
 		keysChanged || mouseChanged || copySheetChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
-		pluginsChanged || trustedChanged || acpChanged || toolsChanged || otherChanged || len(changedServers) > 0
+		pluginsChanged || trustedChanged || acpChanged || workspaceModeChanged || adeChanged || toolsChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
 		return false
 	}
 
 	a.cfg = next
+
+	if adeChanged {
+		if a.ade != nil {
+			if prev.ADE.EffectiveAutoSwitchReview() != next.ADE.EffectiveAutoSwitchReview() {
+				a.ade.autoSwitchReview = next.ADE.EffectiveAutoSwitchReview()
+			}
+			if prev.ADE.EffectiveAgentRatio() != next.ADE.EffectiveAgentRatio() {
+				a.ade.agentRatio = clampADEAgentRatio(next.ADE.EffectiveAgentRatio())
+			}
+		}
+		if a.adeMux != nil {
+			if prev.ADE.EffectiveMaxActiveLanes() != next.ADE.EffectiveMaxActiveLanes() {
+				a.adeMux.maxLanes = next.ADE.EffectiveMaxActiveLanes()
+			}
+		}
+	}
 
 	if acpChanged && a.acp != nil {
 		agents := a.cfg.Agents

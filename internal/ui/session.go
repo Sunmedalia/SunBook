@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -39,6 +41,15 @@ type workspaceSession struct {
 	PanelDock    string           `json:"panelDock,omitempty"`
 	PanelWidth   int              `json:"panelWidth,omitempty"`
 	PanelHeight  int              `json:"panelHeight,omitempty"`
+
+	// ADE Mode & multiplexer preferences (v2 backward-compatible extension).
+	ADEMode        bool    `json:"adeMode,omitempty"`
+	ADEStageTab    string  `json:"adeStageTab,omitempty"`
+	ADEStageOpen   *bool   `json:"adeStageOpen,omitempty"`
+	ADEAgentRatio  float64 `json:"adeAgentRatio,omitempty"`
+	ADEMuxLayout   string  `json:"adeMuxLayout,omitempty"`
+	ADESidebar     *bool   `json:"adeSidebar,omitempty"`
+	ADESidebarView string  `json:"adeSidebarView,omitempty"`
 
 	// Legacy v1 fields retained for backward-compatible loading.
 	Tabs        []sessionTab `json:"tabs,omitempty"`
@@ -180,10 +191,14 @@ func (a *App) saveSession() error {
 		flatTabs = append(flatTabs, tab)
 	}
 	if len(flatTabs) == 0 || layoutTree == nil {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
+		if !a.inADEMode() {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
 		}
-		return nil
+		flatTabs = nil
+		layoutTree = nil
 	}
 
 	sess := workspaceSession{
@@ -198,6 +213,29 @@ func (a *App) saveSession() error {
 		Split:        a.split,
 		SplitRatio:   a.splitRatio,
 		ActiveGroup:  a.active,
+	}
+	if a.ade != nil {
+		sess.ADEMode = a.ade.active
+		if a.ade.stageTab != "" {
+			sess.ADEStageTab = string(a.ade.stageTab)
+		}
+		stageOpen := a.ade.stageOpen
+		sess.ADEStageOpen = &stageOpen
+		if a.ade.agentRatio >= adeMinAgentRatio && a.ade.agentRatio <= adeMaxAgentRatio {
+			sess.ADEAgentRatio = a.ade.agentRatio
+		}
+		if a.ade.active {
+			sb := a.sidebar
+			sess.ADESidebar = &sb
+			sess.ADESidebarView = a.sidebarView
+		} else if a.ade.hasADEPrefs {
+			sb := a.ade.adeSidebar
+			sess.ADESidebar = &sb
+			sess.ADESidebarView = a.ade.adeSidebarView
+		}
+	}
+	if a.adeMux != nil {
+		sess.ADEMuxLayout = formatADEMuxLayout(a.adeMux.layout)
 	}
 	if a.views[0] != nil && a.views[0].Doc != nil && a.views[0].Doc.Path != "" {
 		sess.ActiveTab = a.views[0].Doc.Path
@@ -240,7 +278,7 @@ func (a *App) restoreSession() bool {
 	if sess.Root != sessionKey && filepath.Clean(sess.Root) != filepath.Clean(sessionKey) {
 		return false
 	}
-	if sess.Version == 2 && sess.Layout != nil {
+	if sess.Version == 2 && (sess.Layout != nil || sess.hasADEState()) {
 		return a.restoreSessionV2(sess)
 	}
 	if sess.Version == 1 && len(sess.Tabs) > 0 {
@@ -342,19 +380,24 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 
 	root := build(sess.Layout)
 	if root == nil || len(a.docs) == 0 {
+		if !sess.hasADEState() {
+			a.docs = nil
+			a.initPaneTree()
+			return false
+		}
 		a.docs = nil
 		a.initPaneTree()
-		return false
-	}
-
-	a.paneRoot = root
-	a.maximizedPaneID = 0
-	if mapped := idMap[sess.ActivePaneID]; mapped != 0 && a.findPane(mapped) != nil {
-		a.activeEditorID = mapped
-		a.activePaneID = mapped
-	} else if eds := a.editorPanes(); len(eds) > 0 {
-		a.activeEditorID = eds[0].ID
-		a.activePaneID = eds[0].ID
+		a.addDocument(editor.New())
+	} else {
+		a.paneRoot = root
+		a.maximizedPaneID = 0
+		if mapped := idMap[sess.ActivePaneID]; mapped != 0 && a.findPane(mapped) != nil {
+			a.activeEditorID = mapped
+			a.activePaneID = mapped
+		} else if eds := a.editorPanes(); len(eds) > 0 {
+			a.activeEditorID = eds[0].ID
+			a.activePaneID = eds[0].ID
+		}
 	}
 	if sess.PanelDock == "bottom" || sess.PanelDock == "right" || sess.PanelDock == "left" || sess.PanelDock == "top" {
 		a.panelDock = sess.PanelDock
@@ -368,7 +411,53 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 	a.focus = "editor"
 	a.lastMirroredSplitRatio = a.splitRatio
 	a.syncLegacyMirrors()
+	if sess.hasADEState() {
+		a.restoreADEFromSession(sess)
+	}
 	return true
+}
+
+func (s workspaceSession) hasADEState() bool {
+	return s.ADEMode ||
+		strings.TrimSpace(s.ADEStageTab) != "" ||
+		s.ADEStageOpen != nil ||
+		s.ADEAgentRatio > 0 ||
+		strings.TrimSpace(s.ADEMuxLayout) != "" ||
+		s.ADESidebar != nil ||
+		strings.TrimSpace(s.ADESidebarView) != ""
+}
+
+func (a *App) restoreADEFromSession(sess workspaceSession) {
+	a.applyADEConfigDefaults()
+	ade := a.ensureADE()
+	if st := strings.TrimSpace(sess.ADEStageTab); st != "" && config.ValidADEStage(st) {
+		ade.stageTab = parseADEStageTab(st)
+	}
+	if sess.ADEStageOpen != nil {
+		ade.stageOpen = *sess.ADEStageOpen
+	}
+	if sess.ADEAgentRatio > 0 && !math.IsNaN(sess.ADEAgentRatio) && !math.IsInf(sess.ADEAgentRatio, 0) {
+		ade.agentRatio = clampADEAgentRatio(sess.ADEAgentRatio)
+	}
+	if sess.ADESidebar != nil || strings.TrimSpace(sess.ADESidebarView) != "" {
+		ade.hasADEPrefs = true
+		if sess.ADESidebar != nil {
+			ade.adeSidebar = *sess.ADESidebar
+		}
+		if view := strings.TrimSpace(sess.ADESidebarView); view != "" {
+			ade.adeSidebarView = view
+		}
+	}
+	if lay := strings.TrimSpace(sess.ADEMuxLayout); lay != "" && config.ValidADEMuxLayout(lay) {
+		m := a.ensureADEMux()
+		m.layout = parseADEMuxLayout(lay)
+	}
+	if sess.ADEMode && !a.readOnly && a.cfg.EffectiveWorkspaceMode() == config.WorkspaceModeLast {
+		a.enterADEMode()
+		if sess.ADEStageOpen != nil && a.ade != nil {
+			a.ade.stageOpen = *sess.ADEStageOpen
+		}
+	}
 }
 
 func (a *App) restoreSessionV1(sess workspaceSession) bool {
