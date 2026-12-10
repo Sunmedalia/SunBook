@@ -341,6 +341,12 @@ func (a *App) draw() {
 		if a.focus == "adeOverview" {
 			hint = "ADE Overview · ↑/↓ Scroll · r Review · c Code · t Terminal · F6 Next Panel · Esc Agent Input"
 		}
+		if a.focus == "adeSessions" {
+			hint = "Sessions & Lanes · Enter Switch/Resume · s Split · o New Lane · x Close · f Fork · F2/r Rename · d Delete · h Preview · / Filter"
+		}
+		if a.focus == "adeSessionsFilter" {
+			hint = "Sessions Filter · Type to filter lanes & history · Enter/↓ List · Ctrl+U Clear · Esc Clear/Back"
+		}
 		if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "editor") {
 			hint = "Agent Review · n/p Next/Prev Hunk · ]/[ File · y Accept · r Reject · i Edit In-Place · v Unified/Split · Esc Close"
 		}

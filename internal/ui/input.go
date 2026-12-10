@@ -268,12 +268,20 @@ func (a *App) key(e *tcell.EventKey) {
 		a.remoteFilterKey(e, name)
 		return
 	}
+	if a.focus == "adeSessionsFilter" {
+		a.adeSessionsFilterKey(e, name)
+		return
+	}
 	if a.focus == "plugins" && (name == "ctrl+f" || name == "/") {
 		a.focusPluginFilter()
 		return
 	}
 	if a.focus == "remote" && (name == "ctrl+f" || name == "/") {
 		a.focusRemoteFilter()
+		return
+	}
+	if a.focus == "adeSessions" && (name == "ctrl+f" || name == "/") {
+		a.focusADESessionsFilter()
 		return
 	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
@@ -324,6 +332,10 @@ func (a *App) key(e *tcell.EventKey) {
 	}
 	if a.focus == "remote" {
 		a.remoteKey(e, name)
+		return
+	}
+	if a.focus == "adeSessions" {
+		a.adeSessionsKey(e, name)
 		return
 	}
 	if a.focus == "tree" {

@@ -430,6 +430,8 @@ func (a *App) drawStatus(width, y int) {
 		focus = "OVERVIEW"
 	case "adeSessions":
 		focus = "SESSIONS"
+	case "adeSessionsFilter":
+		focus = "SESSIONS FILTER"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():

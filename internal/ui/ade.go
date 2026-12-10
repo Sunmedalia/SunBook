@@ -82,6 +82,9 @@ type adeState struct {
 	overviewTotal int
 	overviewHits  []adeOverviewHit
 
+	// Sessions & Lanes sidebar state (rects cleared in clearADELayoutRects / resetADEFrameHitboxes).
+	sessions adeSessionsSidebarState
+
 	// Optional Wave 2 hook for custom Overview renderer.
 	adeOverviewCustomRenderer func(*App, rect)
 
@@ -187,14 +190,23 @@ func (a *App) enterADEMode() {
 		a.zen = false
 	}
 
-	// Apply ADE sidebar preferences (default hidden for maximum Agent + Stage width).
+	// Apply ADE sidebar preferences (default to Sessions sidebar when terminal >= 115 cols).
+	w, _ := a.screen.Size()
 	if ade.hasADEPrefs {
 		a.sidebar = ade.adeSidebar
 		if ade.adeSidebarView != "" {
 			a.sidebarView = ade.adeSidebarView
+		} else {
+			a.sidebarView = "Sessions"
 		}
 	} else {
-		a.sidebar = false
+		a.sidebarView = "Sessions"
+		ade.adeSidebarView = "Sessions"
+		a.sidebar = a.cfg.ADE.EffectiveShowSessionsSidebar() && w >= 115
+		ade.adeSidebar = a.sidebar
+	}
+	if a.sidebar && a.sidebarView == "Sessions" {
+		a.refreshADESessionsAsync(false)
 	}
 
 	a.drag = ""
@@ -270,6 +282,8 @@ func (a *App) exitADEMode() {
 		a.sidebar = ade.savedSidebar
 		if ade.savedSidebarView != "" {
 			a.sidebarView = ade.savedSidebarView
+		} else if a.sidebarView == "Sessions" {
+			a.sidebarView = "Explorer"
 		}
 		a.panelVisible = ade.savedPanelVis
 		if ade.savedPanel != "" {
@@ -284,6 +298,9 @@ func (a *App) exitADEMode() {
 			a.acp.open = ade.savedACPOpen
 			a.acp.maximized = ade.savedACPMax
 		}
+	}
+	if a.sidebarView == "Sessions" {
+		a.sidebarView = "Explorer"
 	}
 
 	a.clearADELayoutRects()
@@ -304,6 +321,7 @@ func (a *App) resetADEForWorkspaceSwitch(readOnly bool) {
 	a.ade.stageTabHits = a.ade.stageTabHits[:0]
 	a.ade.narrowHits = a.ade.narrowHits[:0]
 	a.ade.narrowFocusStage = false
+	a.ade.sessions.resetForWorkspaceSwitch()
 	a.clearADELayoutRects()
 	if readOnly && a.ade.active {
 		a.exitADEMode()
@@ -336,11 +354,14 @@ func (a *App) clearADELayoutRects() {
 		a.ade.narrowHits = a.ade.narrowHits[:0]
 		a.ade.modeToggleIDE = rect{}
 		a.ade.modeToggleADE = rect{}
+		a.ade.sessions.clearFrameRects()
 	}
 	if a.adeMux != nil {
 		a.adeMux.laneBarRect = rect{}
 		a.adeMux.laneDividers = a.adeMux.laneDividers[:0]
 		a.adeMux.newLaneRect = rect{}
+		a.adeMux.newWtBtnR = rect{}
+		a.adeMux.broadcastBtnR = rect{}
 		a.adeMux.layoutBtnR = rect{}
 		a.adeMux.zoomBtnR = rect{}
 		for _, l := range a.adeMux.lanes {
@@ -386,9 +407,12 @@ func (a *App) resetADEFrameHitboxes() {
 		a.ade.narrowHits = a.ade.narrowHits[:0]
 		a.ade.modeToggleIDE = rect{}
 		a.ade.modeToggleADE = rect{}
+		a.ade.sessions.clearFrameRects()
 	}
 	if a.adeMux != nil {
 		a.adeMux.newLaneRect = rect{}
+		a.adeMux.newWtBtnR = rect{}
+		a.adeMux.broadcastBtnR = rect{}
 		a.adeMux.layoutBtnR = rect{}
 		a.adeMux.zoomBtnR = rect{}
 		for _, l := range a.adeMux.lanes {
@@ -491,7 +515,7 @@ func (a *App) adeSetStage(tab adeStageTab, focusStage bool) {
 		}
 		p := a.ensureADETerminalPane()
 		if p != nil {
-			a.startTerminalInPane(p)
+			a.startADETerminalInPane(p)
 			if focusStage {
 				a.activePaneID = p.ID
 				a.panel = "Terminal"
@@ -579,7 +603,7 @@ func (a *App) focusADEStage() {
 	case adeStageTerminal:
 		p := a.ensureADETerminalPane()
 		if p != nil {
-			a.startTerminalInPane(p)
+			a.startADETerminalInPane(p)
 			a.activePaneID = p.ID
 			a.panel = "Terminal"
 		}
@@ -1093,6 +1117,26 @@ func (a *App) drawADELaneBar() {
 		a.drawButton(rx, r.Y, newLbl, "ade.newLane", "New shared Agent lane", false)
 		m.newLaneRect = rect{rx, r.Y, newW, 1}
 		rx--
+	}
+	// Compact quick buttons (+Wt, Cast) shown only when width allows without crowding lane tabs.
+	minTabsSpace := max(18, min(len(m.lanes)*14, 34))
+	if r.W >= 48 {
+		wtLbl := "+Wt"
+		wtW := text.Width(wtLbl, 4) + 2
+		if rx-wtW > r.X+minTabsSpace {
+			rx -= wtW
+			a.drawButton(rx, r.Y, wtLbl, "ade.newWorktreeLane", "New isolated Git Worktree agent lane", false)
+			m.newWtBtnR = rect{rx, r.Y, wtW, 1}
+			rx--
+		}
+		castLbl := "Cast"
+		castW := text.Width(castLbl, 4) + 2
+		if rx-castW > r.X+minTabsSpace {
+			rx -= castW
+			a.drawButton(rx, r.Y, castLbl, "ade.broadcast", "Broadcast prompt to multiple agent lanes", false)
+			m.broadcastBtnR = rect{rx, r.Y, castW, 1}
+			rx--
+		}
 	}
 
 	visSet := make(map[int]bool, len(m.visibleLaneIDs))

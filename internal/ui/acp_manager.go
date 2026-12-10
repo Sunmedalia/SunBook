@@ -582,6 +582,7 @@ func (a *App) selectACPAgent(id, name string, cfg config.AgentConfig) {
 		a.stopACPSession(true)
 		st.agentID = id
 		st.agentName = name
+		a.markADESessionsDirty()
 		st.agentCfg = cfg
 		st.blocks = nil
 		st.transcriptSize = 0
@@ -1075,6 +1076,7 @@ func (a *App) newACPSession() {
 	}
 	st := a.ensureACP()
 	a.saveACPSessionSnapshot()
+	a.markADESessionsDirty()
 	st.loadSeq++
 	st.sessionLoading = false
 	st.loadingSessionID = ""
@@ -1237,6 +1239,7 @@ func (a *App) sendACPPrompt() {
 				a.touchADELaneActivity(st, true)
 				a.onACPTurnFinished(a.acp.agentName)
 				a.saveACPSessionSnapshot()
+				a.markADESessionsDirty()
 				a.invalidate()
 				a.syncDaemonState(false)
 			})

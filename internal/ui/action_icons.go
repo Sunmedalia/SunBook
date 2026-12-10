@@ -68,11 +68,17 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf12e", "❖", "P"
 	case "activity.remote", "remote.sidebar", "remote.menu", "remote.ports":
 		nerd, uni, asc = "\uf233", "⇄", "R"
+	case "activity.adeSessions", "ade.sessions":
+		nerd, uni, asc = "\uf1da", "◷", "S"
 	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace",
 		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview":
 		nerd, uni, asc = "\uf0d0", "✦", "A"
 	case "ade.newLane":
 		nerd, uni, asc = "\uf067", "+", "+"
+	case "ade.newWorktreeLane", "ade.manageWorktrees":
+		nerd, uni, asc = "\uf126", "⎇", "W"
+	case "ade.broadcast":
+		nerd, uni, asc = "\uf1d8", "»", ">"
 	case "ade.closeLane", "ade.toggleStage":
 		nerd, uni, asc = "\uf00d", "×", "x"
 	case "ade.cycleLayout":
@@ -149,7 +155,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf031", "Aa", "Aa"
 	case "view.problems", "search.error":
 		nerd, uni, asc = "\uf071", "⚠", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts", "ade.sessionsClearFilter":
 		nerd, uni, asc = "\uf00d", "×", "x"
 	case "terminal.kill", "remote.killServer":
 		nerd, uni, asc = "\uf1f8", "⌫", "X"
@@ -217,7 +223,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf0c5", "⧉", "C"
 	case "git.branches":
 		nerd, uni, asc = "\uf126", "⎇", "B"
-	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts":
+	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts", "ade.sessionsRefresh":
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "git.commit":
 		nerd, uni, asc = "\uf00c", "✓", "ok"
@@ -337,11 +343,14 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		return a.colors.warning
 	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
 		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate",
-		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview", "ade.cycleLayout", "ade.toggleLaneZoom":
+		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview", "ade.cycleLayout", "ade.toggleLaneZoom",
+		"activity.adeSessions", "ade.sessions", "ade.broadcast":
 		return a.accent.GetForeground()
 	case "ade.newLane", "ade.stageTerminal":
 		return a.colors.success
-	case "ade.stageCode", "ade.toggleStagePin", "view.modeIDE":
+	case "ade.newWorktreeLane":
+		return a.colors.folder
+	case "ade.stageCode", "ade.toggleStagePin", "view.modeIDE", "ade.sessionsRefresh", "ade.manageWorktrees":
 		return a.colors.info
 	default:
 		if strings.HasPrefix(id, "plugin.") {

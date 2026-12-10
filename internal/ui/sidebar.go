@@ -21,10 +21,12 @@ type gitEntry struct {
 }
 
 func sidebarFocus(f string) bool {
-	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
+	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog" || f == "adeSessions" || f == "adeSessionsFilter"
 }
 func (a *App) focusSidebar() {
 	switch a.sidebarView {
+	case "Sessions":
+		a.focus = "adeSessions"
 	case "Plugins":
 		a.focus = "plugins"
 	case "Remote":
@@ -52,11 +54,18 @@ func (a *App) showSidebar(view string) {
 	if view == "Git" {
 		a.refreshGit()
 	}
+	if view == "Sessions" {
+		a.refreshADESessionsAsync(false)
+	}
 }
 func (a *App) toggleSidebar() {
 	a.sidebar = !a.sidebar
 	if !a.sidebar && sidebarFocus(a.focus) {
-		a.focus = a.activeEditorPaneFocus()
+		if a.inADEMode() {
+			a.focus = "acpInput"
+		} else {
+			a.focus = a.activeEditorPaneFocus()
+		}
 	}
 }
 func (a *App) toggleSidebarView(view string) {
@@ -69,6 +78,8 @@ func (a *App) toggleSidebarView(view string) {
 func (a *App) drawSidebar() {
 	a.fill(a.sideRect, a.chrome)
 	switch a.sidebarView {
+	case "Sessions":
+		a.drawADESessionsSidebar()
 	case "Plugins":
 		a.drawPlugins()
 	case "Remote":
@@ -120,6 +131,9 @@ func revealList(top *int, rows []sidebarRow, selected, height int) {
 func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 	x, y := e.Position()
 	switch a.sidebarView {
+	case "Sessions":
+		a.adeSessionsMouse(x, y, wheel, fresh)
+		return
 	case "Remote":
 		a.remoteMouse(x, y, wheel, fresh)
 		return

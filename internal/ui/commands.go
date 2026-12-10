@@ -376,6 +376,13 @@ func (a *App) registerCommands() {
 		{"ade.stageTerminal", "ADE: Show Terminal Stage", "ctrl+k 3", func() { a.adeCommandStage(adeStageTerminal) }},
 		{"ade.stageOverview", "ADE: Show Overview Stage", "ctrl+k 4", func() { a.adeCommandStage(adeStageOverview) }},
 		{"ade.reviewFilterLane", "ADE Review: Toggle Current Lane / All Lanes Filter", "", a.toggleReviewLaneFilter},
+		{"activity.adeSessions", "Activity: Toggle ADE Sessions & Lanes", "", func() { a.toggleSidebarView("Sessions") }},
+		{"ade.sessions", "ADE: Focus Sessions & Lanes Sidebar", "", func() { a.showSidebar("Sessions") }},
+		{"ade.sessionsRefresh", "ADE: Refresh Saved Agent Sessions", "", func() { a.refreshADESessionsAsync(true); a.notify("Refreshing saved agent sessions…") }},
+		{"ade.sessionsClearFilter", "ADE: Clear Sessions Filter", "", func() { a.setADESessionsFilter("") }},
+		{"ade.newWorktreeLane", "ADE: New Worktree Agent Lane…", "", a.adeNewWorktreeLanePrompt},
+		{"ade.manageWorktrees", "ADE: Manage Worktree Lanes…", "", a.adeManageWorktrees},
+		{"ade.broadcast", "ADE: Broadcast Prompt to Multiple Lanes…", "", a.openADEBroadcastModal},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh", "ctrl+k a": "view.toggleADE"}
 	for _, c := range a.commands {
@@ -1096,6 +1103,10 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "remoteFilter" {
 		a.insertRemoteFilter(s)
+		return
+	}
+	if a.focus == "adeSessionsFilter" {
+		a.insertADESessionsFilter(s)
 		return
 	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {

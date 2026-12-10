@@ -83,11 +83,13 @@ type adeMuxState struct {
 	permOrder      []adePermRef
 
 	// Transient per-frame geometry (cleared in resetFrameHitboxes / clearADELayoutRects).
-	laneBarRect  rect
-	laneDividers []adeLaneDivider
-	newLaneRect  rect
-	layoutBtnR   rect
-	zoomBtnR     rect
+	laneBarRect   rect
+	laneDividers  []adeLaneDivider
+	newLaneRect   rect
+	newWtBtnR     rect
+	broadcastBtnR rect
+	layoutBtnR    rect
+	zoomBtnR      rect
 
 	// Divider double-click tracking.
 	divClickTime time.Time
@@ -208,14 +210,14 @@ func (a *App) ensureADEMux() *adeMuxState {
 			splitRatioH:    0.5,
 			splitRatioV:    0.5,
 			nextLaneID:     2,
-			maxLanes:       adeDefaultMaxLanes,
+			maxLanes:       a.cfg.ADE.EffectiveMaxActiveLanes(),
 		}
 		a.acp = lane1.ACP
 		return a.adeMux
 	}
 	m := a.adeMux
 	if m.maxLanes <= 0 {
-		m.maxLanes = adeDefaultMaxLanes
+		m.maxLanes = a.cfg.ADE.EffectiveMaxActiveLanes()
 	}
 	if m.splitRatioH < 0.2 || m.splitRatioH > 0.8 {
 		m.splitRatioH = 0.5
@@ -347,6 +349,9 @@ func (a *App) createADELane(title, agentID string, isolation adeLaneIsolation, w
 	var rev *agentReviewState
 	if isolation == adeLaneWorktree {
 		rev = a.newAgentReviewState()
+		if rev != nil && rev.Session != nil && strings.TrimSpace(workRoot) != "" {
+			rev.Session.ID = strings.TrimSpace(workRoot)
+		}
 	}
 
 	lane := &adeLane{
@@ -886,6 +891,129 @@ func (a *App) touchADELaneActivity(st *acpState, markUnread bool) {
 	if markUnread && lane.ID != a.adeMux.activeLaneID {
 		lane.Unread = true
 	}
+	if markUnread && !st.turnActive {
+		a.markADESessionsDirty()
+	}
+}
+
+// toggleADELaneInSplit adds or removes laneID from visible Split/Grid slots,
+// auto-switching from Focused to SplitH when at least 2 lanes exist.
+func (a *App) toggleADELaneInSplit(laneID int) {
+	m := a.ensureADEMux()
+	target := m.findLane(laneID)
+	if target == nil {
+		return
+	}
+	if len(m.lanes) < 2 {
+		a.notify("Create a second lane to use Split/Grid view")
+		return
+	}
+	m.zoomedLaneID = 0
+
+	// If currently Focused, switch to SplitH pairing active lane and target lane.
+	if m.layout == adeMuxFocused {
+		m.layout = adeMuxSplitH
+		if m.activeLaneID != laneID && m.findLane(m.activeLaneID) != nil {
+			m.visibleLaneIDs = []int{m.activeLaneID, laneID}
+		} else {
+			otherID := 0
+			for _, l := range m.lanes {
+				if l != nil && l.ID != laneID {
+					otherID = l.ID
+					break
+				}
+			}
+			if otherID != 0 {
+				m.visibleLaneIDs = []int{laneID, otherID}
+			} else {
+				m.visibleLaneIDs = []int{laneID}
+			}
+		}
+		a.reconcileADEVisibleLanes()
+		for _, l := range a.effectiveVisibleADELanes() {
+			if l.ACP != nil && a.inADEMode() {
+				l.ACP.open = true
+			}
+		}
+		a.notify("Split view: " + adeMuxLayoutFullName(m.layout))
+		a.invalidate()
+		return
+	}
+
+	// Check if laneID is currently in visibleLaneIDs.
+	visIdx := -1
+	for i, vid := range m.visibleLaneIDs {
+		if vid == laneID {
+			visIdx = i
+			break
+		}
+	}
+
+	if visIdx >= 0 {
+		// Remove target from visible slots.
+		remaining := make([]int, 0, len(m.visibleLaneIDs)-1)
+		for _, vid := range m.visibleLaneIDs {
+			if vid != laneID {
+				remaining = append(remaining, vid)
+			}
+		}
+		if len(remaining) <= 1 {
+			m.layout = adeMuxFocused
+			if len(remaining) == 1 {
+				m.visibleLaneIDs = remaining
+				if m.activeLaneID == laneID {
+					a.switchADELane(remaining[0])
+				}
+			}
+			a.reconcileADEVisibleLanes()
+			a.notify("Removed " + a.laneDisplayName(target) + " from split · Focused view")
+			a.invalidate()
+			return
+		}
+		if m.layout == adeMuxGrid && len(remaining) == 2 {
+			m.layout = adeMuxSplitH
+		}
+		m.visibleLaneIDs = remaining
+		if m.activeLaneID == laneID {
+			a.switchADELane(remaining[0])
+		} else {
+			a.reconcileADEVisibleLanes()
+		}
+		a.notify("Removed " + a.laneDisplayName(target) + " from split view")
+		a.invalidate()
+		return
+	}
+
+	// Add target into visible slots (upgrading Split -> Grid if >=3 lanes).
+	if len(m.visibleLaneIDs) >= m.layoutCapacity() {
+		if m.layout != adeMuxGrid {
+			m.layout = adeMuxGrid
+			m.visibleLaneIDs = append(m.visibleLaneIDs, laneID)
+		} else if len(m.visibleLaneIDs) > 0 {
+			// Replace last non-active slot in a full 4-slot grid.
+			replaced := false
+			for i := len(m.visibleLaneIDs) - 1; i >= 0; i-- {
+				if m.visibleLaneIDs[i] != m.activeLaneID {
+					m.visibleLaneIDs[i] = laneID
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				m.visibleLaneIDs[len(m.visibleLaneIDs)-1] = laneID
+			}
+		}
+	} else {
+		m.visibleLaneIDs = append(m.visibleLaneIDs, laneID)
+	}
+	a.reconcileADEVisibleLanes()
+	for _, l := range a.effectiveVisibleADELanes() {
+		if l.ACP != nil && a.inADEMode() {
+			l.ACP.open = true
+		}
+	}
+	a.notify("Added " + a.laneDisplayName(target) + " to " + adeMuxLayoutFullName(m.layout))
+	a.invalidate()
 }
 
 // checkSharedLaneWriteConflict detects when a Shared lane writes a file that
