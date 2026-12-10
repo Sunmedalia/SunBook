@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.8
+
+- **ADE 模式（Agent Development Environment）与多泳道并行复用（`internal/ui` / `internal/git` / `internal/config` / `internal/daemon` / `internal/review` / `cmd/sunbook`）**：
+  - **IDE / ADE 一键切换与 3 列 Agent 驾驶舱**：新增顶栏模式胶囊、命令面板（`view.mode.toggle`）、快捷键 `Ctrl+K A` 以及 CLI 启动参数 `--ade` / `--ide`，一键在经典 IDE 与 **ADE 三栏布局**（左侧可折叠 Sessions 树、中央多泳道并行 Agent 工作区、右侧 Overview / Agent Review / Diff / Terminal 检查器）间无损切换，自动保留并还原 IDE 窗格布局状态。
+  - **多泳道（Multi-Lane）并行编排与动态布局**：支持最多 4 条并行 Agent 泳道（`Ctrl+K N` 新建、自动随终端宽度在 1 / 2 / 3 / 4 分栏间切换并窄屏优雅回退、`Alt+1..4` / `Ctrl+K [` / `]` 切换、`Ctrl+K Z` 或 `Ctrl+K M` 单泳道缩放、`Ctrl+K W` 关闭、`Ctrl+K S` / `Ctrl+K I` 切边栏与检查器、`Ctrl+Q` 在 Agent 焦点下直出），状态条实时汇总运行态、待审批徽标与每泳道改动统计；多泳道标签栏在窄屏/侧栏展开时按比例公平分配宽度。
+  - **Git Worktree 隔离泳道与一键收口（`internal/git/worktree.go`）**：原生封装 `git worktree` 生命周期管理（创建隔离分支工作树、状态检查、Dirty 防护、`Merge back to main` 与清理），可直接在 ADE 中为泳道创建独立 worktree 并行开发，工作树根目录支持在 `ade.worktreeBaseDir`（Settings → Code & AI）就地配置校验；支持对 Agent Review 变更文件进行键盘导航（`↑`/`↓`/`j`/`k`/`Enter`）并点击直达对应文件的 Diff 审核视图。
+  - **后台守护进程与配置持久化**：扩展 `config.ADEConfig`（`defaultMode` / `sidebarWidth` / `inspectorWidth` / `inspectorTab` / `worktreeBaseDir` / `lanes`）及 `daemon` 会话布局持久化，会话重连后完整恢复 ADE 模式与多泳道上下文。
+- **Windows 原生 Agent Harness 全面性能优化与加固（`internal/agent` / `internal/search` / `internal/acp` / `internal/editor` / `internal/workspace` / `internal/ui`）**：
+  - **直连 `CreateProcessW` + Windows Job Object + IOCP 进程树管控（`runner_windows.go` / `cmd_direct.go` / `win_pathcache.go`）**：本地 Agent 命令改走直接命名管道与进程树隔离，简单命令直接解析 `PATHEXT` / `PATH` 跳过 `cmd.exe` 启动开销；通过 Job Object + IOCP 精确追踪子孙进程，及时清理持管道孤儿孙进程并在超时/取消时整树终止；修复重叠 I/O 退出的 IOCP 安全排空，避免阻塞挂起；智能检测并转码 UTF-8 / UTF-16 / 系统代码页输出，注入 `PYTHONUTF8=1`。
+  - **16 分片 CLOCK 工作区搜索缓存与递归 `ReadDirectoryChangesW`（IOCP）监听（`internal/search/cache.go` / `watch_windows.go`）**：新增有界内存文件树与文件内容缓存，Windows 下采用单句柄递归 `ReadDirectoryChangesW` + IOCP 实时失效并兼容 8.3 短路径/符号链接规范键，重复搜索与文件列表热命中免除重复 `rg.exe` 进程拉起与 NTFS 遍历；同步接入写入与文件监听直通失效。
+  - **只读低风险命令并行批执行、无弹窗子进程与防杀软原子保存**：主循环与子代理均支持将相邻只读工具与低风险只读 `run_command` 合并为有界并行批次（最多 8 并发），同时保持写操作严格串行；扩展 Windows `cmd` / PowerShell 命令风险分类；外部 ACP 与后台工具进程自动附加 `CREATE_NO_WINDOW` 与 `KILL_ON_JOB_CLOSE` Job Object；Windows 原子重命名增加针对杀软/索引锁定的指数退避重试。
+
 ## 0.6.7
 
 - **Pi 风格无界 Harness 主循环、实时运行中 Steering / Follow-Up 与多维语义护栏（`internal/agent/harness` / `internal/agent/tools` / `internal/config` / `internal/ui` / `cmd/sunbook`）**：
