@@ -9,13 +9,19 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-const winWatchBufBytes = 64 * 1024
+const (
+	winWatchBufBytes = 64 * 1024
+
+	winWatchIOCPKeyDir  uintptr = 1
+	winWatchIOCPKeyStop uintptr = 2
+)
 
 var nextWinWatcherID atomic.Uint64
 
@@ -24,7 +30,9 @@ type winDirWatcher struct {
 	root         string
 	cache        *WorkspaceCache
 	dirHandle    windows.Handle
-	stopEvent    windows.Handle
+	portMu       sync.Mutex
+	port         windows.Handle
+	portClosed   bool
 	active       atomic.Bool
 	treeEpoch    atomic.Uint64
 	contentEpoch atomic.Uint64
@@ -42,21 +50,12 @@ func (w *winDirWatcher) BumpContentEpoch()    { w.contentEpoch.Add(1) }
 func (w *winDirWatcher) Stop() {
 	w.stopOnce.Do(func() {
 		w.active.Store(false)
-		if w.stopEvent != 0 && w.stopEvent != windows.InvalidHandle {
-			_ = windows.SetEvent(w.stopEvent)
+		w.portMu.Lock()
+		if !w.portClosed && w.port != 0 && w.port != windows.InvalidHandle {
+			_ = windows.PostQueuedCompletionStatus(w.port, 0, winWatchIOCPKeyStop, nil)
 		}
-		if w.dirHandle != 0 && w.dirHandle != windows.InvalidHandle {
-			_ = windows.CancelIoEx(w.dirHandle, nil)
-		}
+		w.portMu.Unlock()
 		w.wg.Wait()
-		if w.dirHandle != 0 && w.dirHandle != windows.InvalidHandle {
-			_ = windows.CloseHandle(w.dirHandle)
-			w.dirHandle = 0
-		}
-		if w.stopEvent != 0 && w.stopEvent != windows.InvalidHandle {
-			_ = windows.CloseHandle(w.stopEvent)
-			w.stopEvent = 0
-		}
 	})
 }
 
@@ -77,8 +76,13 @@ func startPlatformDirWatcher(canonRoot string, cache *WorkspaceCache) dirWatcher
 	if err != nil || dirH == 0 || dirH == windows.InvalidHandle {
 		return nil
 	}
-	stopEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	port, err := windows.CreateIoCompletionPort(windows.InvalidHandle, 0, 0, 1)
 	if err != nil {
+		_ = windows.CloseHandle(dirH)
+		return nil
+	}
+	if _, err := windows.CreateIoCompletionPort(dirH, port, winWatchIOCPKeyDir, 0); err != nil {
+		_ = windows.CloseHandle(port)
 		_ = windows.CloseHandle(dirH)
 		return nil
 	}
@@ -88,7 +92,7 @@ func startPlatformDirWatcher(canonRoot string, cache *WorkspaceCache) dirWatcher
 		root:      canonRoot,
 		cache:     cache,
 		dirHandle: dirH,
-		stopEvent: stopEv,
+		port:      port,
 	}
 	w.treeEpoch.Store(1)
 	w.contentEpoch.Store(1)
@@ -108,12 +112,24 @@ func (w *winDirWatcher) loop(ready chan<- bool) {
 	defer w.wg.Done()
 	defer w.active.Store(false)
 
-	ioEv, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		ready <- false
-		return
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	closeHandles := func() {
+		if w.dirHandle != 0 && w.dirHandle != windows.InvalidHandle {
+			_ = windows.CloseHandle(w.dirHandle)
+			w.dirHandle = 0
+		}
+		w.portMu.Lock()
+		w.portClosed = true
+		p := w.port
+		w.port = 0
+		w.portMu.Unlock()
+		if p != 0 && p != windows.InvalidHandle {
+			_ = windows.CloseHandle(p)
+		}
 	}
-	defer windows.CloseHandle(ioEv)
+	defer closeHandles()
 
 	buf := make([]byte, winWatchBufBytes)
 	ov := new(windows.Overlapped)
@@ -130,70 +146,137 @@ func (w *winDirWatcher) loop(ready chan<- bool) {
 		}
 	}
 
-	for w.active.Load() {
-		if err := windows.ResetEvent(ioEv); err != nil {
-			signalReady(false)
-			return
-		}
-		*ov = windows.Overlapped{HEvent: ioEv}
-		var retLen uint32
+	readPending := false
+	armRead := func() error {
+		*ov = windows.Overlapped{}
 		rerr := windows.ReadDirectoryChanges(
 			w.dirHandle,
 			&buf[0],
 			uint32(len(buf)),
 			true,
 			notifyMask,
-			&retLen,
+			nil,
 			ov,
 			0,
 		)
-		if rerr != nil && !errors.Is(rerr, windows.ERROR_IO_PENDING) {
-			if errors.Is(rerr, windows.ERROR_NOTIFY_ENUM_DIR) {
-				w.BumpTreeEpoch()
-				w.BumpContentEpoch()
-				w.cache.InvalidatePrefix(w.root)
-				signalReady(true)
-				continue
-			}
-			signalReady(false)
-			return
+		if rerr == nil || errors.Is(rerr, windows.ERROR_IO_PENDING) {
+			readPending = true
+			return nil
 		}
-		// Once the first ReadDirectoryChanges call is armed in the kernel,
-		// subsequent filesystem mutations are guaranteed to be observed.
-		signalReady(true)
+		return rerr
+	}
 
-		waitHandles := []windows.Handle{ioEv, w.stopEvent}
-		event, werr := windows.WaitForMultipleObjects(waitHandles, false, windows.INFINITE)
-		if werr != nil || event == windows.WAIT_OBJECT_0+1 || !w.active.Load() {
-			_ = windows.CancelIoEx(w.dirHandle, ov)
-			var dummy uint32
-			_ = windows.GetOverlappedResult(w.dirHandle, ov, &dummy, true)
-			runtime.KeepAlive(ov)
-			runtime.KeepAlive(buf)
-			return
+	// Arm the initial kernel watch before reporting ready so subsequent writes
+	// are guaranteed to be observed.
+	for {
+		rerr := armRead()
+		if rerr == nil {
+			break
 		}
-
-		var bytesReturned uint32
-		gerr := windows.GetOverlappedResult(w.dirHandle, ov, &bytesReturned, false)
-		runtime.KeepAlive(ov)
-		if gerr != nil {
-			if errors.Is(gerr, windows.ERROR_NOTIFY_ENUM_DIR) {
-				w.BumpTreeEpoch()
-				w.BumpContentEpoch()
-				w.cache.InvalidatePrefix(w.root)
-				continue
-			}
-			return
-		}
-		if bytesReturned == 0 {
-			// Kernel buffer overflow signaled by zero-byte completion.
+		if errors.Is(rerr, windows.ERROR_NOTIFY_ENUM_DIR) {
 			w.BumpTreeEpoch()
 			w.BumpContentEpoch()
 			w.cache.InvalidatePrefix(w.root)
 			continue
 		}
-		w.processNotifyBuffer(buf[:min(int(bytesReturned), len(buf))])
+		signalReady(false)
+		return
 	}
+	signalReady(true)
+
+	for w.active.Load() {
+		var (
+			n     uint32
+			key   uintptr
+			gotOv *windows.Overlapped
+		)
+		qerr := windows.GetQueuedCompletionStatus(w.port, &n, &key, &gotOv, windows.INFINITE)
+		if key == winWatchIOCPKeyStop || !w.active.Load() {
+			if key == winWatchIOCPKeyDir {
+				readPending = false
+			}
+			break
+		}
+		if key != winWatchIOCPKeyDir {
+			if qerr != nil && gotOv == nil {
+				break
+			}
+			continue
+		}
+		readPending = false
+
+		if qerr != nil {
+			if errors.Is(qerr, windows.ERROR_OPERATION_ABORTED) || errors.Is(qerr, windows.ERROR_ACCESS_DENIED) {
+				break
+			}
+			if errors.Is(qerr, windows.ERROR_NOTIFY_ENUM_DIR) || errors.Is(qerr, windows.ERROR_MORE_DATA) {
+				w.BumpTreeEpoch()
+				w.BumpContentEpoch()
+				w.cache.InvalidatePrefix(w.root)
+				if armErr := armRead(); armErr != nil {
+					break
+				}
+				continue
+			}
+			break
+		}
+
+		if n == 0 {
+			// Kernel buffer overflow signaled by zero-byte completion.
+			w.BumpTreeEpoch()
+			w.BumpContentEpoch()
+			w.cache.InvalidatePrefix(w.root)
+		} else {
+			w.processNotifyBuffer(buf[:min(int(n), len(buf))])
+		}
+
+		if armErr := armRead(); armErr != nil {
+			if errors.Is(armErr, windows.ERROR_NOTIFY_ENUM_DIR) {
+				w.BumpTreeEpoch()
+				w.BumpContentEpoch()
+				w.cache.InvalidatePrefix(w.root)
+				if retryErr := armRead(); retryErr != nil {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	// Cancel and close the directory handle so any pending ReadDirectoryChangesW
+	// IRP aborts promptly, then drain its IOCP completion with a bounded timeout.
+	if readPending && w.dirHandle != 0 && w.dirHandle != windows.InvalidHandle {
+		_ = windows.CancelIoEx(w.dirHandle, ov)
+		_ = windows.CloseHandle(w.dirHandle)
+		w.dirHandle = 0
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for readPending {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				break
+			}
+			waitMs := uint32(rem.Milliseconds())
+			if waitMs == 0 {
+				waitMs = 1
+			}
+			var (
+				n     uint32
+				key   uintptr
+				gotOv *windows.Overlapped
+			)
+			qerr := windows.GetQueuedCompletionStatus(w.port, &n, &key, &gotOv, waitMs)
+			if key == winWatchIOCPKeyDir {
+				readPending = false
+				break
+			}
+			if qerr != nil && gotOv == nil {
+				break
+			}
+		}
+	}
+	closeHandles()
+	runtime.KeepAlive(ov)
 	runtime.KeepAlive(buf)
 }
 

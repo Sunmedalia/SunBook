@@ -590,13 +590,19 @@ func (c *WorkspaceCache) ReadForSearch(absPath string) (SearchReadResult, error)
 		return SearchReadResult{Kind: SearchReadStreamFromDisk}, nil
 	}
 	key := normalizeCacheKey(absPath)
-	sh := c.shards[shardIndexForKey(key)]
 	w := c.activeWatcherForKey(key)
 	if w == nil {
-		if canonKey := normalizeCacheKey(canonicalCachePath(absPath)); canonKey != key {
-			w = c.activeWatcherForKey(canonKey)
+		if canonKey := normalizeCacheKey(canonicalCachePath(absPath)); canonKey != "" && canonKey != key {
+			if cw := c.activeWatcherForKey(canonKey); cw != nil {
+				// Store & look up under the canonical key so OS directory watcher
+				// notifications (which emit canonical paths, e.g. long Windows paths
+				// instead of 8.3 short paths like RUNNER~1) always evict this entry.
+				key = canonKey
+				w = cw
+			}
 		}
 	}
+	sh := c.shards[shardIndexForKey(key)]
 
 	if w != nil && w.Active() {
 		wID := w.ID()

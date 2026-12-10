@@ -188,6 +188,44 @@ func TestWatchedWarmSearchEquivalenceAndWriteThrough(t *testing.T) {
 	}
 }
 
+func TestWorkspaceCacheInvalidatesViaCanonicalPathWhenReadThroughAlias(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real")
+	if err := os.MkdirAll(realRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasRoot := filepath.Join(base, "alias")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	realFile := filepath.Join(realRoot, "alpha.go")
+	aliasFile := filepath.Join(aliasRoot, "alpha.go")
+	if err := os.WriteFile(realFile, []byte("package demo\nconst OldNeedle = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := NewWorkspaceCacheWithCapacity(true, 4*1024*1024)
+	defer cache.Close()
+	cache.attachWatcherForTest(realRoot, newFakeDirWatcher(7))
+
+	// Populate cache via the non-canonical alias path (mirrors Windows 8.3 short paths).
+	r1, err := cache.ReadForSearch(aliasFile)
+	if err != nil || r1.Kind != SearchReadBytes || string(r1.Data) != "package demo\nconst OldNeedle = 1\n" {
+		t.Fatalf("initial alias read = (%+v, %v)", r1, err)
+	}
+
+	// Mutate disk and invalidate using only the canonical path emitted by the OS watcher.
+	if err := os.WriteFile(realFile, []byte("package demo\nconst NewNeedle = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache.InvalidatePaths([]string{canonicalCachePath(realFile)}, false)
+
+	r2, err := cache.ReadForSearch(aliasFile)
+	if err != nil || r2.Kind != SearchReadBytes || string(r2.Data) != "package demo\nconst NewNeedle = 2\n" {
+		t.Fatalf("post-invalidation alias read = (%+v, %v), want NewNeedle", r2, err)
+	}
+}
+
 func TestSearchCacheDisabledByEnv(t *testing.T) {
 	t.Setenv("SUNBOOK_NO_SEARCH_CACHE", "1")
 	cache := NewWorkspaceCache()

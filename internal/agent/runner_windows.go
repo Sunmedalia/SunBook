@@ -308,7 +308,13 @@ func runPlatformCommand(ctx context.Context, _, cwd string, req CommandRequest, 
 		_ = windows.CloseHandle(stdinRead)
 		return CommandResult{ExitCode: -1}, fmt.Errorf("run command: %w", err)
 	}
-	defer windows.CloseHandle(outRead)
+	closeOutRead := func() {
+		if outRead != 0 && outRead != windows.InvalidHandle {
+			_ = windows.CloseHandle(outRead)
+			outRead = 0
+		}
+	}
+	defer closeOutRead()
 
 	if _, err := windows.CreateIoCompletionPort(outRead, iocp, iocpKeyOutput, 0); err != nil {
 		_ = windows.CloseHandle(stdinRead)
@@ -621,20 +627,50 @@ func runPlatformCommand(ctx context.Context, _, cwd string, req CommandRequest, 
 	}
 
 	// Terminate remaining processes in the job and retire any pending overlapped
-	// read before returning so readOv/readBuf are never touched after return.
+	// read via IOCP before returning so readOv/readBuf are never touched after return.
+	// Note: outRead is bound to iocp with readOv.HEvent == 0, so we must NOT call
+	// blocking GetOverlappedResult(..., true) here (which can deadlock on IOCP handles).
 	_ = windows.TerminateJobObject(job, 1)
 	if aborted {
 		_ = windows.TerminateProcess(pi.Process, 1)
 	}
 	if readPending {
 		_ = windows.CancelIoEx(outRead, readOv)
-		var transferred uint32
-		_ = windows.GetOverlappedResult(outRead, readOv, &transferred, true)
-		if transferred > 0 && int(transferred) <= len(readBuf) {
-			appendChunk(readBuf[:transferred])
+		drainDeadline := time.Now().Add(250 * time.Millisecond)
+		for readPending {
+			now := time.Now()
+			if !now.Before(drainDeadline) {
+				break
+			}
+			var (
+				qty   uint32
+				key   uintptr
+				ovRaw uintptr
+			)
+			qerr := getQueuedCompletionStatusRaw(iocp, &qty, &key, &ovRaw, computeWinWaitMs(drainDeadline, true, now))
+			if qerr != nil && ovRaw == 0 {
+				break
+			}
+			if key == iocpKeyOutput {
+				if qty > 0 && int(qty) <= len(readBuf) {
+					appendChunk(readBuf[:qty])
+				}
+				readPending = false
+			}
 		}
-		readPending = false
+		if readPending {
+			// Force-close the server read end to abort any lingering pipe IRP.
+			closeOutRead()
+			var (
+				qty   uint32
+				key   uintptr
+				ovRaw uintptr
+			)
+			_ = getQueuedCompletionStatusRaw(iocp, &qty, &key, &ovRaw, 50)
+			readPending = false
+		}
 	}
+	closeOutRead()
 	runtime.KeepAlive(readOv)
 	runtime.KeepAlive(readBuf)
 
