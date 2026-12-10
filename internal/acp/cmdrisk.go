@@ -72,14 +72,19 @@ func ClassifyCommandRisk(command string) (CommandRisk, string) {
 	if hasRecursiveForceRemove(collapsed) {
 		return RiskHigh, "recursive force delete"
 	}
+	if hasWindowsRecursiveDelete(collapsed) {
+		return RiskHigh, "windows recursive delete"
+	}
+	if reason := windowsHighRiskReason(collapsed); reason != "" {
+		return RiskHigh, reason
+	}
 	if hasForcePush(collapsed) {
 		return RiskHigh, "force push"
 	}
-	if (strings.Contains(collapsed, "curl ") || strings.Contains(collapsed, "wget ")) &&
-		pipesIntoShell(collapsed) {
+	if hasRemoteScriptFetch(collapsed) && pipesIntoShell(collapsed) {
 		return RiskHigh, "piped remote script execution"
 	}
-	if strings.Contains(collapsed, "> /") || strings.Contains(collapsed, ">/") || strings.Contains(collapsed, "> ~") || strings.Contains(collapsed, ">~") {
+	if hasRedirectOutsideWorkspace(collapsed) {
 		return RiskHigh, "redirection outside workspace"
 	}
 
@@ -115,10 +120,10 @@ func ClassifyCommandRisk(command string) (CommandRisk, string) {
 	if len(fields) == 0 {
 		return RiskMedium, ""
 	}
-	bin := strings.ToLower(fields[0])
+	bin := normalizeRiskBinName(fields[0])
 	switch bin {
-	case "ls", "pwd", "cat", "head", "tail", "wc", "stat", "which", "where", "file", "echo", "printf", "uname",
-		"nl", "cut", "tr", "uniq", "basename", "dirname", "realpath", "du", "df", "date", "whoami", "hostname", "jq", "diff":
+	case "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "stat", "which", "where", "file", "echo", "printf", "uname", "ver",
+		"nl", "cut", "tr", "uniq", "basename", "dirname", "realpath", "du", "df", "date", "whoami", "hostname", "jq", "diff", "findstr":
 		return RiskLow, "read-only command"
 	case "sort":
 		for _, f := range fields[1:] {
@@ -218,10 +223,7 @@ func hasRecursiveForceRemove(collapsed string) bool {
 	for _, seg := range splitShellSegments(collapsed) {
 		fields := strings.Fields(seg)
 		for i, f := range fields {
-			base := f
-			if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
-				base = base[idx+1:]
-			}
+			base := normalizeRiskBinName(f)
 			if base != "rm" {
 				continue
 			}
@@ -262,7 +264,7 @@ func hasForcePush(collapsed string) bool {
 	for _, seg := range splitShellSegments(collapsed) {
 		fields := strings.Fields(seg)
 		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] != "git" {
+			if normalizeRiskBinName(fields[i]) != "git" {
 				continue
 			}
 			// Skip global options like -c k=v / -C dir.
@@ -295,15 +297,13 @@ func pipesIntoShell(collapsed string) bool {
 		if len(fields) == 0 {
 			continue
 		}
-		bin := fields[0]
+		bin := normalizeRiskBinName(fields[0])
 		if bin == "sudo" && len(fields) > 1 {
-			bin = fields[1]
-		}
-		if idx := strings.LastIndexByte(bin, '/'); idx >= 0 {
-			bin = bin[idx+1:]
+			bin = normalizeRiskBinName(fields[1])
 		}
 		switch bin {
-		case "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node":
+		case "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
+			"iex", "invoke-expression", "powershell", "pwsh", "cmd":
 			return true
 		}
 	}
@@ -320,10 +320,7 @@ func hasFindExec(collapsed string) bool {
 	for _, seg := range splitShellSegments(collapsed) {
 		fields := strings.Fields(seg)
 		for i, f := range fields {
-			base := f
-			if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
-				base = base[idx+1:]
-			}
+			base := normalizeRiskBinName(f)
 			if base != "find" {
 				continue
 			}
@@ -333,6 +330,135 @@ func hasFindExec(collapsed string) bool {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func normalizeRiskBinName(tok string) string {
+	b := strings.ToLower(strings.Trim(tok, `"'`))
+	if idx := strings.LastIndexAny(b, `/\`); idx >= 0 {
+		b = b[idx+1:]
+	}
+	return strings.TrimSuffix(b, ".exe")
+}
+
+func hasRemoteScriptFetch(collapsed string) bool {
+	for _, seg := range splitShellSegments(collapsed) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		switch normalizeRiskBinName(fields[0]) {
+		case "curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod":
+			return true
+		}
+	}
+	return false
+}
+
+func hasWindowsSlashFlag(arg string, flag byte) bool {
+	if len(arg) < 2 || arg[0] != '/' {
+		return false
+	}
+	for _, seg := range strings.Split(arg[1:], "/") {
+		if len(seg) == 1 && seg[0] == flag {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWindowsRecursiveDelete(collapsed string) bool {
+	for _, seg := range splitShellSegments(collapsed) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		bin := normalizeRiskBinName(fields[0])
+		switch bin {
+		case "rmdir", "rd", "del", "erase":
+			for _, arg := range fields[1:] {
+				if hasWindowsSlashFlag(arg, 's') {
+					return true
+				}
+			}
+		case "remove-item", "ri":
+			recursive, force, broad := false, false, false
+			for _, arg := range fields[1:] {
+				switch {
+				case arg == "-recurse" || arg == "-r":
+					recursive = true
+				case arg == "-force" || arg == "-f":
+					force = true
+				case arg == "/" || arg == `\` || arg == "~" || arg == "*" || arg == "." || arg == ".." ||
+					strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, `\`) || strings.HasPrefix(arg, "~") ||
+					(len(arg) >= 3 && arg[1] == ':' && (arg[2] == '\\' || arg[2] == '/')):
+					broad = true
+				}
+			}
+			if recursive && (force || broad) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func windowsHighRiskReason(collapsed string) string {
+	for _, seg := range splitShellSegments(collapsed) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		bin := normalizeRiskBinName(fields[0])
+		switch bin {
+		case "format":
+			return "filesystem format"
+		case "diskpart", "bcdedit":
+			return "disk or boot configuration mutation"
+		case "takeown", "icacls":
+			return "windows acl/ownership mutation"
+		case "runas":
+			return "privilege escalation"
+		case "reg":
+			if len(fields) >= 2 && fields[1] == "delete" {
+				return "windows registry deletion"
+			}
+		case "start-process":
+			for i := 1; i+1 < len(fields); i++ {
+				if fields[i] == "-verb" && fields[i+1] == "runas" {
+					return "privilege escalation"
+				}
+			}
+		case "powershell", "pwsh":
+			for _, arg := range fields[1:] {
+				if arg == "-enc" || arg == "-encodedcommand" || arg == "-e" || arg == "-ec" {
+					return "encoded powershell execution"
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func hasRedirectOutsideWorkspace(collapsed string) bool {
+	if strings.Contains(collapsed, "> /") || strings.Contains(collapsed, ">/") ||
+		strings.Contains(collapsed, "> ~") || strings.Contains(collapsed, ">~") ||
+		strings.Contains(collapsed, `> \`) || strings.Contains(collapsed, `>\`) {
+		return true
+	}
+	for i := 0; i < len(collapsed); i++ {
+		if collapsed[i] != '>' {
+			continue
+		}
+		j := i + 1
+		for j < len(collapsed) && (collapsed[j] == '>' || collapsed[j] == ' ' || collapsed[j] == '\t') {
+			j++
+		}
+		if j+2 < len(collapsed) && collapsed[j] >= 'a' && collapsed[j] <= 'z' && collapsed[j+1] == ':' &&
+			(collapsed[j+2] == '\\' || collapsed[j+2] == '/') {
+			return true
 		}
 	}
 	return false

@@ -173,3 +173,25 @@ func TestScrubbedSecretEnvBlanksProviderKeys(t *testing.T) {
 		t.Fatalf("unexpected scrub list:\n%s", env)
 	}
 }
+
+func TestUIAgentHostRunLocalCommandUsesDirectPipeAndScrubsSecrets(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-must-not-leak-local")
+	a, _ := testApp(t)
+	startTestNativeSession(t, a)
+	host := a.acp.nativeHost
+
+	cmdStr := "echo hello-pipe"
+	res, err := host.RunHostCommand(context.Background(), agent.CommandRequest{
+		Command: cmdStr,
+		Timeout: 10 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunHostCommand failed: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "hello-pipe") {
+		t.Fatalf("unexpected RunHostCommand result: %+v", res)
+	}
+	if strings.Contains(res.Output, "\x1b") {
+		t.Fatalf("local pipe command should not emit PTY ANSI sequences: %q", res.Output)
+	}
+}

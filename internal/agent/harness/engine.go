@@ -1157,10 +1157,6 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfgSnap config.NativeAgentConfig, calls []llm.ContentPart, argErrs []string, doom *DoomLoopDetector) (parts []llm.ContentPart, doomHalt bool, doomNotice string, edited bool, verified bool) {
 	outputs := make([]tools.ToolOutput, len(calls))
 	durations := make([]time.Duration, len(calls))
-	isReadOnlyCall := func(call llm.ContentPart) bool {
-		t, ok := s.registry.Get(call.ToolName)
-		return ok && t.ReadOnly()
-	}
 	bypass := strings.EqualFold(strings.TrimSpace(mode), "bypass")
 
 	runOne := func(i int, call llm.ContentPart) {
@@ -1263,41 +1259,22 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfg
 		})
 	}
 
-	// Execute contiguous read-only tool runs concurrently (up to 8 goroutines) while
-	// keeping mutating tool calls strictly serial for deterministic checkpoints & diffs.
-	for i := 0; i < len(calls); {
+	// Execute contiguous read-only / low-risk command runs concurrently (up to 8
+	// goroutines) while keeping mutating tool calls strictly serial for
+	// deterministic checkpoints & diffs.
+	runParallelSafeBatches(ctx, len(calls), func(idx int) bool {
+		errMsg := ""
+		if idx < len(argErrs) {
+			errMsg = argErrs[idx]
+		}
+		return isParallelSafeToolCall(s.registry, calls[idx], errMsg)
+	}, func(idx int) {
 		if ctx.Err() != nil {
-			outputs[i] = tools.ToolOutput{IsError: true, Text: "cancelled"}
-			i++
-			continue
+			outputs[idx] = tools.ToolOutput{IsError: true, Text: "cancelled"}
+			return
 		}
-		if !isReadOnlyCall(calls[i]) {
-			runOne(i, calls[i])
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(calls) && isReadOnlyCall(calls[j]) {
-			j++
-		}
-		if j-i == 1 {
-			runOne(i, calls[i])
-		} else {
-			sem := make(chan struct{}, 8)
-			var wg sync.WaitGroup
-			for k := i; k < j; k++ {
-				wg.Add(1)
-				go func(idx int, c llm.ContentPart) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					runOne(idx, c)
-				}(k, calls[k])
-			}
-			wg.Wait()
-		}
-		i = j
-	}
+		runOne(idx, calls[idx])
+	})
 
 	parts = make([]llm.ContentPart, 0, len(calls))
 	for i, call := range calls {
@@ -1367,6 +1344,71 @@ func (s *Session) executeToolBatch(ctx context.Context, turnID, mode string, cfg
 		})
 	}
 	return parts, doomHalt, doomNotice, edited, verified
+}
+
+// isParallelSafeToolCall reports whether call can safely execute concurrently
+// with adjacent read-only calls in the same LLM turn. In addition to tools
+// declaring ReadOnly()==true, low-risk read-only run_command invocations (which
+// never mutate files or trigger interactive permission prompts) are eligible.
+func isParallelSafeToolCall(reg *tools.Registry, call llm.ContentPart, argErr string) bool {
+	if argErr != "" {
+		return true
+	}
+	t, ok := reg.Get(call.ToolName)
+	if !ok {
+		return false
+	}
+	if t.ReadOnly() {
+		return true
+	}
+	if call.ToolName == "run_command" {
+		var in struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Command) != "" {
+			risk, _ := tools.ClassifyCommandRisk(in.Command)
+			return risk == tools.RiskLow
+		}
+	}
+	return false
+}
+
+// runParallelSafeBatches runs contiguous spans where isParallel(i) is true
+// concurrently (bounded to 8 workers) while executing all other items serially.
+func runParallelSafeBatches(ctx context.Context, n int, isParallel func(int) bool, runOne func(int)) {
+	for i := 0; i < n; {
+		if ctx.Err() != nil {
+			runOne(i)
+			i++
+			continue
+		}
+		if !isParallel(i) {
+			runOne(i)
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && isParallel(j) {
+			j++
+		}
+		if j-i == 1 {
+			runOne(i)
+		} else {
+			sem := make(chan struct{}, 8)
+			var wg sync.WaitGroup
+			for k := i; k < j; k++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					runOne(idx)
+				}(k)
+			}
+			wg.Wait()
+		}
+		i = j
+	}
 }
 
 // Bounded retry policy for truncated / transiently failed model streams.

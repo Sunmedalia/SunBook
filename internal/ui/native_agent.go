@@ -294,6 +294,9 @@ func (h *uiAgentHost) WriteWorkspaceTextChecked(ctx context.Context, absPath, co
 		}
 		return agent.WriteOutcome{}, err
 	}
+	if inv, ok := ws.(workspace.SearchCacheInvalidator); ok {
+		inv.InvalidateSearchCache([]string{resolved}, !diskExists)
+	}
 	diffRes := review.ComputeDiff(diskBase, decodedText, 1)
 
 	doneCh := make(chan struct{}, 1)
@@ -628,8 +631,10 @@ func (h *uiAgentHost) RunHostCommand(ctx context.Context, req agent.CommandReque
 		// Read-Only (untrusted) mode just like WriteWorkspaceText.
 		return agent.CommandResult{}, errors.New("workspace is read-only: running commands is disabled until the folder is trusted")
 	}
-	if !h.IsRemote() && req.Sandbox {
-		// Use LocalHostEnv's OS sandbox wrapper (macOS Seatbelt) when explicitly enabled locally.
+	if !h.IsRemote() {
+		// Execute local agent commands over direct pipes + OS process-tree isolation
+		// (macOS Seatbelt / Unix pgid / Windows Job Object + IOCP) instead of spinning
+		// up an interactive PTY/ConPTY + VT emulator per command.
 		local := agent.NewLocalHostEnv(h.root, false, true)
 		local.SecretEnv = h.secretEnv
 		return local.RunHostCommand(ctx, req, onOutput)
@@ -648,10 +653,6 @@ func (h *uiAgentHost) RunHostCommand(ctx context.Context, req agent.CommandReque
 
 	shellBin := "/bin/sh"
 	shellArgs := []string{"-c", req.Command}
-	if !h.IsRemote() && runtime.GOOS == "windows" {
-		shellBin = "cmd.exe"
-		shellArgs = []string{"/C", req.Command}
-	}
 
 	capBytes := req.OutputCap
 	if capBytes <= 0 {

@@ -400,3 +400,69 @@ func TestWriteFileCreateOnlyAndAppendProtectBinaryAndConcurrentEdits(t *testing.
 		t.Fatalf("stale CAS write modified file: %q", string(got))
 	}
 }
+
+func TestShapeOutputSurfacesMiddleErrorsAndIgnoresZeroCounts(t *testing.T) {
+	scratch := t.TempDir()
+	var sb strings.Builder
+	for i := 1; i <= 200; i++ {
+		sb.WriteString("info: compiling package step verbose output line padding\n")
+	}
+	sb.WriteString("summary: 0 errors, 0 failed, Errors: 0\n")
+	sb.WriteString("internal/foo/bar.go:42:10: undefined: missingSymbol\n")
+	sb.WriteString("--- FAIL: TestWidgetBroken (0.01s)\n")
+	for i := 1; i <= 300; i++ {
+		sb.WriteString("info: trailing routine build progress line padding text\n")
+	}
+	full := sb.String()
+	shaped, spill := ShapeOutput(full, scratch, "build", 4096)
+	if spill == "" {
+		t.Fatal("expected spill file")
+	}
+	if !strings.Contains(shaped, "Key error/failure lines from omitted middle:") {
+		t.Fatalf("expected error signal section in shaped output:\n%s", shaped)
+	}
+	if !strings.Contains(shaped, "undefined: missingSymbol") || !strings.Contains(shaped, "--- FAIL: TestWidgetBroken") {
+		t.Fatalf("expected middle error lines surfaced:\n%s", shaped)
+	}
+	if strings.Contains(shaped, "summary: 0 errors, 0 failed") {
+		t.Fatalf("zero-count summary line should not be flagged as an error:\n%s", shaped)
+	}
+}
+
+type ansiMockHost struct {
+	*agent.LocalHostEnv
+	output string
+}
+
+func (m *ansiMockHost) RunHostCommand(_ context.Context, _ agent.CommandRequest, onOutput func([]byte)) (agent.CommandResult, error) {
+	if onOutput != nil {
+		onOutput([]byte(m.output))
+	}
+	return agent.CommandResult{Output: m.output, ExitCode: 0, Duration: 5 * time.Millisecond}, nil
+}
+
+func TestRunCommandToolStripsANSI(t *testing.T) {
+	root := t.TempDir()
+	host := &ansiMockHost{
+		LocalHostEnv: agent.NewLocalHostEnv(root, false, true),
+		output:       "\x1b[32mPASS\x1b[0m\n\x1b]0;cmd.exe\x07ok\n",
+	}
+	var streamed string
+	ec := &ExecContext{
+		Host: host,
+		Mode: "auto",
+		OnStreamTail: func(tail string) {
+			streamed = tail
+		},
+	}
+	out := (RunCommandTool{}).Execute(context.Background(), ec, json.RawMessage(`{"command":"echo ok"}`))
+	if out.IsError {
+		t.Fatalf("unexpected error: %+v", out)
+	}
+	if strings.Contains(out.Text, "\x1b") || strings.Contains(out.TermTail, "\x1b") || strings.Contains(streamed, "\x1b") {
+		t.Fatalf("ANSI escape sequences leaked: text=%q tail=%q streamed=%q", out.Text, out.TermTail, streamed)
+	}
+	if !strings.Contains(out.Text, "PASS") || !strings.Contains(out.Text, "ok") {
+		t.Fatalf("expected stripped text content preserved, got:\n%s", out.Text)
+	}
+}

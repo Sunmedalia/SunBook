@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -244,6 +245,70 @@ type searchFileResult struct {
 // Builtin walks root depth-first in directory order, scanning files on several
 // workers and committing results strictly in walk order.
 func Builtin(ctx context.Context, root, query string, options Options, publish func([]Hit)) ([]Hit, bool, error) {
+	return BuiltinWithCache(ctx, root, query, options, CacheFromContext(ctx), publish)
+}
+
+var errTreeTooLarge = errors.New("workspace file count exceeds search cache limit")
+
+// walkSearchFiles collects non-hidden regular files under root in deterministic
+// walk order while honoring nested .gitignore/.ignore/.rgignore rules.
+func walkSearchFiles(ctx context.Context, root string) ([]string, error) {
+	return walkSearchFilesLimit(ctx, root, 0)
+}
+
+func walkSearchFilesBounded(ctx context.Context, root string) ([]string, error) {
+	return walkSearchFilesLimit(ctx, root, maxCachedTreeEntries)
+}
+
+func walkSearchFilesLimit(ctx context.Context, root string, maxFiles int) ([]string, error) {
+	var files []string
+	var walk func(string, []ignoreRule) error
+	walk = func(dir string, inherited []ignoreRule) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		rules := readIgnores(dir, inherited)
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			filename := filepath.Join(dir, name)
+			if isIgnored(filename, name, entry.IsDir(), rules) {
+				continue
+			}
+			if entry.IsDir() {
+				if err := walk(filename, rules); err != nil {
+					return err
+				}
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			files = append(files, filename)
+			if maxFiles > 0 && len(files) > maxFiles {
+				return errTreeTooLarge
+			}
+		}
+		return nil
+	}
+	if err := walk(root, nil); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// BuiltinWithCache executes the pure-Go search engine using cache when non-nil
+// and enabled, accelerating repeated searches with in-memory tree & file bytes.
+func BuiltinWithCache(ctx context.Context, root, query string, options Options, cache *WorkspaceCache, publish func([]Hit)) ([]Hit, bool, error) {
 	pattern, err := CompilePattern(query, options)
 	if err != nil {
 		return nil, false, err
@@ -251,6 +316,18 @@ func Builtin(ctx context.Context, root, query string, options Options, publish f
 	prefilter := newPrefilter(query, options, pattern)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Fast cached-tree path when an active recursive watcher backs root.
+	if cache != nil && cache.Enabled() && cache.HasActiveWatcher(root) {
+		files, err := cache.GetOrBuildTree(ctx, root, false, walkSearchFilesBounded)
+		if err == nil {
+			return searchFileListWithCache(ctx, root, files, pattern, prefilter, options, cache, publish)
+		}
+		if !errors.Is(err, errTreeTooLarge) {
+			return nil, false, err
+		}
+	}
+
 	workers := min(runtime.GOMAXPROCS(0), 8)
 	jobs := make(chan searchJob, 4*workers)
 	ordered := make(chan searchJob, 4*workers)
@@ -261,7 +338,7 @@ func Builtin(ctx context.Context, root, query string, options Options, publish f
 			defer wg.Done()
 			for job := range jobs {
 				var r searchFileResult
-				r.err = scanFile(ctx, job.filename, pattern, prefilter, options.Word, func(hit Hit) bool {
+				r.err = scanFileWithCache(ctx, job.filename, pattern, prefilter, options.Word, cache, func(hit Hit) bool {
 					r.hits = append(r.hits, hit)
 					return len(r.hits) < Limit
 				})
@@ -590,6 +667,145 @@ func rareByte(needle []byte) int {
 }
 
 const wholeFileLimit = 64 << 20
+
+func searchFileListWithCache(ctx context.Context, root string, files []string, pattern *regexp.Regexp, prefilter prefilterFunc, options Options, cache *WorkspaceCache, publish func([]Hit)) ([]Hit, bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	jobs := make(chan searchJob, 4*workers)
+	ordered := make(chan searchJob, 4*workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				var r searchFileResult
+				r.err = scanFileWithCache(ctx, job.filename, pattern, prefilter, options.Word, cache, func(hit Hit) bool {
+					r.hits = append(r.hits, hit)
+					return len(r.hits) < Limit
+				})
+				if os.IsNotExist(r.err) {
+					r.err = nil
+				}
+				job.done <- r
+			}
+		}()
+	}
+	go func() {
+		defer close(ordered)
+		defer close(jobs)
+		hasFilter := strings.TrimSpace(options.Include) != "" || strings.TrimSpace(options.Exclude) != ""
+		for _, filename := range files {
+			if ctx.Err() != nil {
+				return
+			}
+			if hasFilter {
+				rel, _ := filepath.Rel(root, filename)
+				if !PathAllowed(filepath.ToSlash(rel), options) {
+					continue
+				}
+			}
+			job := searchJob{filename: filename, done: make(chan searchFileResult, 1)}
+			select {
+			case jobs <- job:
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case ordered <- job:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	defer wg.Wait()
+	var results []Hit
+	lastPublish := time.Now()
+	for job := range ordered {
+		r := <-job.done
+		for _, hit := range r.hits {
+			results = append(results, hit)
+			if publish != nil && (len(results)%64 == 0 || time.Since(lastPublish) > 100*time.Millisecond) {
+				publish(append([]Hit(nil), results...))
+				lastPublish = time.Now()
+			}
+			if len(results) >= Limit {
+				cancel()
+				return results, true, nil
+			}
+		}
+		if r.err != nil {
+			cancel()
+			return results, false, r.err
+		}
+	}
+	return results, false, ctx.Err()
+}
+
+func scanFileWithCache(ctx context.Context, filename string, pattern *regexp.Regexp, prefilter prefilterFunc, whole bool, cache *WorkspaceCache, emit func(Hit) bool) error {
+	if cache != nil && cache.Enabled() {
+		res, err := cache.ReadForSearch(filename)
+		if err != nil {
+			return err
+		}
+		switch res.Kind {
+		case SearchReadSkipBinary:
+			return nil
+		case SearchReadBytes:
+			return scanBytes(ctx, filename, res.Data, pattern, prefilter, whole, emit)
+		}
+	}
+	return scanFile(ctx, filename, pattern, prefilter, whole, emit)
+}
+
+func scanBytes(ctx context.Context, filename string, data []byte, pattern *regexp.Regexp, prefilter prefilterFunc, whole bool, emit func(Hit) bool) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		return nil
+	}
+	if prefilter != nil && !prefilter(data) {
+		return nil
+	}
+	line := 0
+	for len(data) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var rawLine []byte
+		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+			rawLine = data[:nl]
+			data = data[nl+1:]
+		} else {
+			rawLine = data
+			data = nil
+		}
+		if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
+			rawLine = rawLine[:len(rawLine)-1]
+		}
+		if bytes.IndexByte(rawLine, 0) >= 0 {
+			return nil
+		}
+		if !utf8.Valid(rawLine) {
+			line++
+			continue
+		}
+		source := string(rawLine)
+		for _, match := range pattern.FindAllStringIndex(source, -1) {
+			if whole && !WholeWord(source, match[0], match[1]) {
+				continue
+			}
+			if !emit(Hit{Path: filename, Text: source, Line: line, Column: match[0], End: match[1]}) {
+				return nil
+			}
+		}
+		line++
+	}
+	return nil
+}
 
 func scanFile(ctx context.Context, filename string, pattern *regexp.Regexp, prefilter prefilterFunc, whole bool, emit func(Hit) bool) error {
 	file, err := os.Open(filename)

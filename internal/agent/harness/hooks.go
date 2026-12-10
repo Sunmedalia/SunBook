@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"sunbook/internal/agent"
 	"sunbook/internal/config"
 )
 
@@ -85,12 +86,21 @@ func (r *HookRunner) execOne(ctx context.Context, h config.AgentHookConfig, even
 	rawIn, _ := json.Marshal(inObj)
 
 	cmd := exec.CommandContext(runCtx, h.Command, h.Args...)
+	agent.ConfigureBackgroundCmd(cmd)
 	cmd.Dir = r.root
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Stdin = bytes.NewReader(rawIn)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		procJob := agent.AttachProcessJob(cmd)
+		stopCancel := context.AfterFunc(runCtx, func() { _ = procJob.Close() })
+		err = cmd.Wait()
+		stopCancel()
+		_ = procJob.Close()
+	}
 
 	outStr := strings.TrimSpace(stdout.String())
 	errStr := strings.TrimSpace(stderr.String())

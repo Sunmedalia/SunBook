@@ -87,6 +87,7 @@ type MCPClient struct {
 	transport    string
 	httpClient   *http.Client
 	cmd          *exec.Cmd
+	procJob      io.Closer
 	stdin        io.WriteCloser
 	stdout       *bufio.Reader
 	writeMu      sync.Mutex
@@ -138,6 +139,7 @@ func ConnectMCPWithOptions(ctx context.Context, serverID string, cfg config.MCPS
 			return nil, fmt.Errorf("mcp server %s: command is required", serverID)
 		}
 		cmd := exec.Command(cfg.Command, cfg.Args...)
+		agent.ConfigureBackgroundCmd(cmd)
 		// Scrub LLM provider API key variables from stdio MCP subprocesses,
 		// then merge explicit cfg.Env (with ${env:VAR}/${secret:KEY} expansion) and secrets.
 		baseEnv := agent.SanitizedCommandEnv(opts.SecretEnvNames...)
@@ -195,6 +197,7 @@ func ConnectMCPWithOptions(ctx context.Context, serverID string, cfg config.MCPS
 			return nil, fmt.Errorf("start mcp server %s: %w", serverID, err)
 		}
 		c.cmd = cmd
+		c.procJob = agent.AttachProcessJob(cmd)
 		c.stdin = in
 		c.stdout = bufio.NewReaderSize(out, 64*1024)
 		go c.readLoop()
@@ -590,6 +593,9 @@ func (c *MCPClient) Close() error {
 		_ = c.stdin.Close()
 	}
 	c.writeMu.Unlock()
+	if c.procJob != nil {
+		_ = c.procJob.Close()
+	}
 	if c.cmd != nil && c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 		_ = c.cmd.Wait()

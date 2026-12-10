@@ -17,3 +17,7 @@ func fileIdentity(info os.FileInfo) (dev, ino uint64, ok bool) {
 	}
 	return uint64(st.Dev), uint64(st.Ino), true
 }
+
+func renameAtomic(src, dst string) error {
+	return os.Rename(src, dst)
+}

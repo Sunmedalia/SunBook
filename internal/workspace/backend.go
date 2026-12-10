@@ -21,6 +21,15 @@ import (
 	"sunbook/internal/toolpath"
 )
 
+// SearchCacheInvalidator is an optional Backend extension implemented by
+// LocalBackend so agent file writes and UI watcher events synchronously
+// invalidate warm in-memory workspace search/tree caches.
+type SearchCacheInvalidator interface {
+	InvalidateSearchCache(paths []string, treeDirty bool)
+	InvalidateSearchCachePrefix(dirPath string)
+	InvalidateSearchCacheAll()
+}
+
 // ConnState describes the live connection state of a workspace backend.
 type ConnState string
 

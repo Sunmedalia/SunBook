@@ -175,8 +175,9 @@ func Start(parent context.Context, opts StartOptions, handler HostHandler) (*Cli
 		cancel()
 		return nil, fmt.Errorf("start acp agent %s: %w", opts.Command, err)
 	}
+	closeJob := attachProcGroupJob(cmd)
 	tr := &stdioTransport{ReadCloser: out, writer: in}
-	return startClient(parent, ctx, cancel, opts, cmd, stderr, tr, cmd.Wait, nil, handler)
+	return startClient(parent, ctx, cancel, opts, cmd, stderr, tr, cmd.Wait, closeJob, handler)
 }
 
 // StartStreamWithStderr attaches an ACP client over an already-connected bidirectional
