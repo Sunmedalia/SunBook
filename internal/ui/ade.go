@@ -1119,7 +1119,7 @@ func (a *App) drawADELaneBar() {
 		rx--
 	}
 	// Compact quick buttons (+Wt, Cast) shown only when width allows without crowding lane tabs.
-	minTabsSpace := max(18, min(len(m.lanes)*14, 34))
+	minTabsSpace := max(16, min(len(m.lanes)*10, 26))
 	if r.W >= 48 {
 		wtLbl := "+Wt"
 		wtW := text.Width(wtLbl, 4) + 2
