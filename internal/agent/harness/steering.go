@@ -12,6 +12,9 @@ type QueuedInput struct {
 	Text         string
 	ExtraContext []string
 	Labels       []string
+	// Meta carries optional caller-owned state (such as UI pinned attachment chips)
+	// returned untouched by ClearQueues when a queued message is not delivered.
+	Meta any
 }
 
 const (
@@ -25,25 +28,38 @@ const (
 // It returns false when no turn is currently accepting queued input; callers
 // should then send the text as a normal prompt.
 func (s *Session) Steer(text string, extraContext, labels []string) bool {
-	return s.enqueue(queueKindSteering, text, extraContext, labels)
+	return s.SteerInput(QueuedInput{Text: text, ExtraContext: extraContext, Labels: labels})
+}
+
+// SteerInput queues a mid-run steering QueuedInput (preserving Meta for draft
+// recovery if the turn stops before delivery).
+func (s *Session) SteerInput(in QueuedInput) bool {
+	return s.enqueue(queueKindSteering, in)
 }
 
 // FollowUp queues a message that is delivered only after the current turn
 // would otherwise finish, continuing the same turn seamlessly. It returns false
 // when no turn is currently accepting queued input.
 func (s *Session) FollowUp(text string, extraContext, labels []string) bool {
-	return s.enqueue(queueKindFollowUp, text, extraContext, labels)
+	return s.FollowUpInput(QueuedInput{Text: text, ExtraContext: extraContext, Labels: labels})
 }
 
-func (s *Session) enqueue(kind, text string, extraContext, labels []string) bool {
-	text = strings.TrimSpace(text)
+// FollowUpInput queues a follow-up QueuedInput (preserving Meta for draft
+// recovery if the turn stops before delivery).
+func (s *Session) FollowUpInput(in QueuedInput) bool {
+	return s.enqueue(queueKindFollowUp, in)
+}
+
+func (s *Session) enqueue(kind string, in QueuedInput) bool {
+	text := strings.TrimSpace(in.Text)
 	if text == "" {
 		return false
 	}
-	in := QueuedInput{
+	in = QueuedInput{
 		Text:         text,
-		ExtraContext: append([]string(nil), extraContext...),
-		Labels:       append([]string(nil), labels...),
+		ExtraContext: append([]string(nil), in.ExtraContext...),
+		Labels:       append([]string(nil), in.Labels...),
+		Meta:         in.Meta,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

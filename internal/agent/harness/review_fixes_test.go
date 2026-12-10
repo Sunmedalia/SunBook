@@ -243,3 +243,181 @@ func TestReviewCommandFailureSignatureUsesDiagnostics(t *testing.T) {
 		t.Fatalf("temp dir suffixes should be normalized")
 	}
 }
+
+// [P2] A subagent must stop making further model requests (steps, retries, and
+// wrap-up) as soon as the shared per-turn cost budget is exhausted.
+func TestReviewSubagentStopsImmediatelyWhenSharedCostBudgetExhausted(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 4; i++ {
+		_ = os.WriteFile(filepath.Join(root, fmt.Sprintf("f%d.go", i)), []byte("package demo\n"), 0o644)
+	}
+	mainProv := &funcProvider{fn: func(i int, _ llm.StreamRequest) (string, []llm.ContentPart) {
+		if i == 0 {
+			return "", []llm.ContentPart{toolCall("sa", "spawn_subagent", `{"role":"explore","prompt":"read all files","max_steps":4}`)}
+		}
+		return "should not run", nil
+	}}
+	subProv := &funcProvider{
+		fn: func(i int, req llm.StreamRequest) (string, []llm.ContentPart) {
+			if len(req.Tools) == 0 {
+				return "unexpected wrap-up", nil
+			}
+			return "", []llm.ContentPart{toolCall(fmt.Sprint("r", i), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, i))}
+		},
+		usage: func(int) llm.Usage { return llm.Usage{EstimatedCostNano: 1_000_000_000} },
+	}
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.MaxCostUSDPerTurn = 1
+	sess, err := NewSession(Options{
+		SessionDir:       filepath.Join(t.TempDir(), "s"),
+		CheckpointDir:    filepath.Join(t.TempDir(), "c"),
+		Config:           cfg,
+		ProviderID:       "mock",
+		Provider:         mainProv,
+		Model:            "claude-sonnet-4-5",
+		SubagentProvider: subProv,
+		SubagentModel:    "fast",
+		Host:             agent.NewLocalHostEnv(root, false, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	stop, err := sess.Prompt(context.Background(), "explore", nil, nil)
+	if err != nil || stop != acp.StopReasonMaxTurnRequests {
+		t.Fatalf("Prompt = (%q, %v), want max_turn_requests", stop, err)
+	}
+	if n := len(subProv.reqs()); n != 1 {
+		t.Fatalf("subagent made %d requests under $1 budget ($1/req), want 1 (no extra steps or wrap-up)", n)
+	}
+	if n := len(mainProv.reqs()); n != 1 {
+		t.Fatalf("parent made %d requests after subagent hit budget, want 1", n)
+	}
+}
+
+// [P2] Both proactive Stage-2 AutoCompact and emergency overflow compaction
+// must charge their cost to the current turn's budget and pause before the
+// next main model request when the budget is spent.
+func TestReviewAutoCompactCostCountsAgainstBudget(t *testing.T) {
+	t.Run("proactive-stage2", func(t *testing.T) {
+		var calls atomic.Int32
+		big := strings.Repeat("context filler line for compaction budget test\n", 450)
+		var mainCalls, compactCalls int
+		prov := &funcProvider{
+			fn: func(i int, req llm.StreamRequest) (string, []llm.ContentPart) {
+				if len(req.Tools) == 0 {
+					compactCalls++
+					return "## 1. User Goal\nSummary.", nil
+				}
+				mainCalls++
+				return "", []llm.ContentPart{toolCall(fmt.Sprint("p", i), "probe", fmt.Sprintf(`{"i":%d}`, i))}
+			},
+			usage: func(i int) llm.Usage {
+				// Main calls cost $0; compaction call spends the entire $1 budget.
+				if compactCalls > 0 {
+					return llm.Usage{EstimatedCostNano: 1_000_000_000}
+				}
+				return llm.Usage{}
+			},
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.ContextWindow = 10000
+		cfg.MaxOutputTokens = 2048
+		cfg.CompactionThreshold = 0.50
+		cfg.MaxCostUSDPerTurn = 1
+		noRepoMap := false
+		cfg.EnableRepoMap = &noRepoMap
+		sess := newProbeSession(t, prov, cfg, probeTool{name: "probe", calls: &calls, output: big}, nil)
+
+		stop, err := sess.Prompt(context.Background(), "big task", nil, nil)
+		if err != nil || stop != acp.StopReasonMaxTurnRequests {
+			t.Fatalf("Prompt = (%q, %v), want max_turn_requests", stop, err)
+		}
+		if compactCalls != 1 {
+			t.Fatalf("expected 1 Stage-2 compaction call, got %d", compactCalls)
+		}
+		// The final provider request must be the compaction call itself, NOT a subsequent main model call.
+		reqs := prov.reqs()
+		if len(reqs[len(reqs)-1].Tools) != 0 {
+			t.Fatalf("main model was called again after Stage-2 compaction spent the $1 budget (total reqs=%d, main=%d)", len(reqs), mainCalls)
+		}
+	})
+
+	t.Run("emergency-overflow", func(t *testing.T) {
+		root := t.TempDir()
+		prov := &scriptedProvider{
+			id: "mock",
+			steps: []scriptedStep{
+				{text: "Turn 1 answer."},
+				{err: &llm.APIError{Provider: "mock", StatusCode: 400, Message: "prompt too long", Kind: llm.ErrContextOverflow}},
+				// Emergency compaction spends the $1 budget.
+				{text: "## 1. User Goal\nEmergency handoff.", usage: llm.Usage{EstimatedCostNano: 1_000_000_000}},
+				// Retry main call must NOT execute.
+				{text: "should not execute after budget spent"},
+			},
+		}
+		cfg := config.DefaultNativeAgentConfig()
+		cfg.MaxCostUSDPerTurn = 1
+		sess := newTestSession(t, agent.NewLocalHostEnv(root, false, true), prov, cfg, nil)
+		if _, err := sess.Prompt(context.Background(), "turn 1", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		stop, err := sess.Prompt(context.Background(), "turn 2", nil, nil)
+		if err != nil || stop != acp.StopReasonMaxTurnRequests {
+			t.Fatalf("Prompt = (%q, %v), want max_turn_requests", stop, err)
+		}
+		// 1 (turn 1) + 1 (overflow error) + 1 (emergency compaction) = 3; no 4th retry call.
+		if len(prov.requests) != 3 {
+			t.Fatalf("expected 3 provider requests (no post-compaction retry), got %d", len(prov.requests))
+		}
+	})
+}
+
+// [P3] A steer queued while Stage-2 AutoCompact is running must be included in
+// the very next main model request rather than waiting an extra round.
+func TestReviewSteerDuringAutoCompactDeliveredInNextMainRequest(t *testing.T) {
+	var calls atomic.Int32
+	var sess *Session
+	big := strings.Repeat("context filler line for steering during compaction\n", 450)
+	var afterCompactReq *llm.StreamRequest
+	var sawCompact bool
+
+	prov := &funcProvider{fn: func(i int, req llm.StreamRequest) (string, []llm.ContentPart) {
+		if len(req.Tools) == 0 {
+			sawCompact = true
+			if !sess.Steer("steer sent during compaction", nil, nil) {
+				t.Errorf("Steer rejected during compaction")
+			}
+			return "## 1. User Goal\nCompacted summary.", nil
+		}
+		if sawCompact {
+			r := req
+			afterCompactReq = &r
+			return "Followed steering immediately after compaction.", nil
+		}
+		return "", []llm.ContentPart{toolCall(fmt.Sprint("p", i), "probe", fmt.Sprintf(`{"i":%d}`, i))}
+	}}
+	cfg := config.DefaultNativeAgentConfig()
+	cfg.ContextWindow = 10000
+	cfg.MaxOutputTokens = 2048
+	cfg.CompactionThreshold = 0.50
+	noRepoMap := false
+	cfg.EnableRepoMap = &noRepoMap
+	sess = newProbeSession(t, prov, cfg, probeTool{name: "probe", calls: &calls, output: big}, nil)
+
+	stop, err := sess.Prompt(context.Background(), "explore", nil, nil)
+	if err != nil || stop != acp.StopReasonEndTurn {
+		t.Fatalf("Prompt = (%q, %v), want end_turn", stop, err)
+	}
+	if !sawCompact || afterCompactReq == nil {
+		t.Fatalf("expected Stage-2 compaction followed by a main model request (sawCompact=%v, after=%v)", sawCompact, afterCompactReq != nil)
+	}
+	joined := strings.Join(userTexts(afterCompactReq.Messages), "\n")
+	if !strings.Contains(joined, "Compacted Session Context Handoff") {
+		t.Fatalf("post-compaction request missing handoff summary: %q", joined)
+	}
+	if !strings.Contains(joined, "steer sent during compaction") {
+		t.Fatalf("steer queued during compaction missed the very next main model request; user texts:\n%s", joined)
+	}
+}

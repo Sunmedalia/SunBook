@@ -172,9 +172,21 @@ type Session struct {
 	steeringQueue  []QueuedInput
 	followUpQueue  []QueuedInput
 
-	// pendingSubagentCostNano accumulates subagent spend during a tool batch so
-	// the parent turn can charge it against maxCostUSDPerTurn.
-	pendingSubagentCostNano atomic.Int64
+	// turnCostNano tracks total estimated spend (main model + AutoCompact +
+	// subagents) for the active request so maxCostUSDPerTurn is enforced
+	// uniformly across every model call.
+	turnCostNano atomic.Int64
+}
+
+func (s *Session) costBudgetExceeded(maxCostUSD float64) bool {
+	return maxCostUSD > 0 && float64(s.turnCostNano.Load())/1e9 >= maxCostUSD
+}
+
+func (s *Session) effectiveMaxCostUSD() float64 {
+	s.mu.Lock()
+	v := s.cfg.MaxCostUSDPerTurn
+	s.mu.Unlock()
+	return v
 }
 
 // NewSession initializes a Native Agent Harness Session with persistent JSONL
@@ -861,7 +873,6 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		editedAnyFile     bool
 		ranVerification   bool
 		verifyNudged      bool
-		turnCostNano      int64
 		stopReason        = acp.StopReasonEndTurn
 		overflowRetried   bool
 		streamRetries     int
@@ -894,7 +905,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 	// is reached. Mid-run user input is accepted via Steer / FollowUp.
 	s.openQueue()
 	defer s.closeQueue()
-	s.pendingSubagentCostNano.Store(0)
+	s.turnCostNano.Store(0)
 
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
@@ -920,7 +931,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 		// Single budget gate before EVERY model request (normal continuation,
 		// steering, verification nudges, retries). Undelivered steering stays
 		// queued so the UI can restore it as a draft.
-		if cfgSnap.MaxCostUSDPerTurn > 0 && float64(turnCostNano)/1e9 >= cfgSnap.MaxCostUSDPerTurn {
+		if s.costBudgetExceeded(cfgSnap.MaxCostUSDPerTurn) {
 			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", cfgSnap.MaxCostUSDPerTurn)})
 			stopReason = acp.StopReasonMaxTurnRequests
 			break
@@ -1027,6 +1038,14 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			}
 		}
 
+		// Stage-2 compaction itself calls the LLM; re-check the cost budget
+		// before issuing the next main model request.
+		if maxCost := s.effectiveMaxCostUSD(); s.costBudgetExceeded(maxCost) {
+			s.emit(Event{Kind: EventSystemNotice, Text: fmt.Sprintf("Turn paused: reached maxCostUSDPerTurn budget ($%.2f).", maxCost)})
+			stopReason = acp.StopReasonMaxTurnRequests
+			break
+		}
+
 		// Compaction thrash guard: with no step ceiling, repeated full compactions
 		// inside one turn mean the agent keeps refilling its context without
 		// converging. Nudge once, then pause for the user.
@@ -1045,6 +1064,25 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			}
 			req.Messages = append(req.Messages, nudge)
 			s.emit(Event{Kind: EventSystemNotice, TurnID: turnID, SystemKind: "compaction", Text: "Context compacted repeatedly this turn; asked the agent to converge."})
+		}
+
+		// Drain any steering that arrived while preparing the request (notably
+		// during Stage-2 AutoCompact, which makes its own LLM call) and rebuild
+		// req.Messages from the latest store state so it reaches this model call.
+		lateSteered := false
+		for steer := s.drainSteering(); len(steer) > 0; steer = s.drainSteering() {
+			if err := injectQueued(queueKindSteering, steer); err != nil {
+				return failTurn(err)
+			}
+			lateSteered = true
+		}
+		if lateSteered {
+			s.mu.Lock()
+			pinnedCutoff = s.microCompactCutoff
+			s.mu.Unlock()
+			history = store.ActiveMessages()
+			compactedHistory, _ = MicroCompactUpTo(history, pinnedCutoff)
+			req.Messages = compactedHistory
 		}
 
 		llmCalls++
@@ -1143,7 +1181,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 			return failTurn(err)
 		}
 
-		turnCostNano += usage.EstimatedCostNano
+		s.turnCostNano.Add(usage.EstimatedCostNano)
 		s.recordUsageWithCount(usage, usage.TotalPromptTokens(), len(req.Messages))
 
 		// Persist assistant message node.
@@ -1203,7 +1241,7 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 				}
 				// A follow-up is a new user request: per-request budgets restart.
 				step = 0
-				turnCostNano = 0
+				s.turnCostNano.Store(0)
 				stage2Compactions = 0
 				compactionNudged = false
 				continue
@@ -1214,8 +1252,6 @@ func (s *Session) Prompt(parent context.Context, userPrompt string, extraContext
 
 		// Execute tool calls: parallel for pure read-only batches, strictly serial for mutations.
 		results, doomHalt, doomNotice, stepEdited, stepVerified := s.executeToolBatch(ctx, turnID, mode, cfgSnap, pendingCalls, argErrs, doom)
-		// Subagents spawned by this batch spend money too: charge them to this request.
-		turnCostNano += s.pendingSubagentCostNano.Swap(0)
 		if stepEdited {
 			editedAnyFile = true
 		}
@@ -1767,6 +1803,7 @@ func (s *Session) compactInternal(ctx context.Context, focus string, allowFallba
 		}
 	})
 	s.recordUsage(u, 0)
+	s.turnCostNano.Add(u.EstimatedCostNano)
 
 	// Never fall back extractively or mutate the session tree if the turn/context was cancelled.
 	if ctxErr := ctx.Err(); ctxErr != nil {

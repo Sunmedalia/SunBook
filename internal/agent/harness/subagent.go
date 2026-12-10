@@ -100,10 +100,18 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 	streamRetries := 0
 	doom := &DoomLoopDetector{}
 	finished := false
+	budgetPaused := false
+	maxCostUSD := func() float64 {
+		return s.effectiveMaxCostUSD()
+	}
 	for step := 1; step <= maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			s.emit(Event{Kind: EventSubagentDone, SubagentID: subID, SubagentRole: role, IsError: true, Text: "cancelled"})
 			return "", err
+		}
+		if s.costBudgetExceeded(maxCostUSD()) {
+			budgetPaused = true
+			break
 		}
 		var assistantText strings.Builder
 		var thinkingParts, pendingCalls []llm.ContentPart
@@ -214,7 +222,8 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 	// Graceful wrap-up (as in pi-subagents): when the step budget or a loop
 	// guardrail ends the loop mid-investigation, ask once more without tools so
 	// the evidence gathered so far is summarized instead of being discarded.
-	if !finished && strings.TrimSpace(finalText.String()) == "" && ctx.Err() == nil {
+	// Skip the wrap-up call if the shared per-turn cost budget is already spent.
+	if !finished && !budgetPaused && strings.TrimSpace(finalText.String()) == "" && ctx.Err() == nil && !s.costBudgetExceeded(maxCostUSD()) {
 		messages = append(messages, llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{{Type: "text", Text: subagentWrapUpPrompt}}})
 		var wrapText strings.Builder
 		u, _, err := subProvider.Stream(ctx, llm.StreamRequest{
@@ -236,7 +245,11 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 
 	report := strings.TrimSpace(finalText.String())
 	if report == "" {
-		report = fmt.Sprintf("Subagent[%s] reached its step limit (%d) without a final summary.", role, maxSteps)
+		if budgetPaused || s.costBudgetExceeded(maxCostUSD()) {
+			report = fmt.Sprintf("Subagent[%s] paused: reached maxCostUSDPerTurn budget ($%.2f).", role, maxCostUSD())
+		} else {
+			report = fmt.Sprintf("Subagent[%s] reached its step limit (%d) without a final summary.", role, maxSteps)
+		}
 	}
 	s.emit(Event{
 		Kind:         EventSubagentDone,
@@ -290,8 +303,8 @@ func buildSubagentRegistry(parent *tools.Registry, role string) *tools.Registry 
 }
 
 // recordSubagentUsage records subagent token usage in session telemetry and
-// charges its estimated cost to the parent turn's maxCostUSDPerTurn budget.
+// charges its estimated cost to the shared parent turn budget.
 func (s *Session) recordSubagentUsage(u llm.Usage) {
 	s.recordUsage(u, 0)
-	s.pendingSubagentCostNano.Add(u.EstimatedCostNano)
+	s.turnCostNano.Add(u.EstimatedCostNano)
 }

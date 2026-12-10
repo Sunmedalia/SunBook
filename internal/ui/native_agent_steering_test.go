@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -123,6 +124,54 @@ func TestNativeAgentAltEnterQueuesFollowUpAndCancelRestoresDraft(t *testing.T) {
 	})
 	if a.acp.input != "then update the docs" {
 		t.Fatalf("undelivered follow-up should be restored to the composer, got %q", a.acp.input)
+	}
+}
+
+func TestNativeAgentCancelFollowUpRestoresPinnedAttachments(t *testing.T) {
+	a, _ := startGatedNativeSession(t)
+	refPath := filepath.Join(a.root, "reference.txt")
+	if err := os.WriteFile(refPath, []byte("important reference payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.acp.pinnedChips = []acpContextChip{{
+		Kind:   "file",
+		Path:   refPath,
+		Label:  "file:reference.txt",
+		Pinned: true,
+	}}
+	a.acp.input = "check reference"
+	a.acpInputKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModAlt), "alt+enter")
+	if a.acp.input != "" || len(a.acp.pinnedChips) != 0 {
+		t.Fatalf("composer should clear after queueing follow-up: input=%q chips=%+v", a.acp.input, a.acp.pinnedChips)
+	}
+
+	a.cancelACPTurn()
+	waitNativeAgentUntil(t, a, 5*time.Second, func() bool {
+		return a.acp != nil && !a.acp.turnActive && a.acp.state == acp.StateReady
+	})
+
+	if a.acp.input != "check reference" {
+		t.Fatalf("expected restored follow-up text, got %q", a.acp.input)
+	}
+	if len(a.acp.pinnedChips) != 1 || a.acp.pinnedChips[0].Path != refPath {
+		t.Fatalf("expected pinned attachment restored, got %+v", a.acp.pinnedChips)
+	}
+	blocks, labels := a.collectACPContextBlocks(a.acp.input, true)
+	foundRef := false
+	for _, b := range blocks {
+		if b.Resource != nil && strings.Contains(b.Resource.Text, "important reference payload") {
+			foundRef = true
+		}
+		if b.Type == "resource_link" && strings.Contains(b.URI, "reference.txt") {
+			foundRef = true
+		}
+	}
+	if !foundRef {
+		t.Fatalf("re-collecting context for restored draft lost reference.txt (labels=%v, blocks=%+v)", labels, blocks)
+	}
+	extraCtx, focusPaths := nativePromptExtras(blocks)
+	if len(extraCtx) == 0 || !strings.Contains(strings.Join(extraCtx, "\n"), "reference.txt") || len(focusPaths) == 0 {
+		t.Fatalf("nativePromptExtras lost restored reference.txt: extra=%v focus=%v", extraCtx, focusPaths)
 	}
 }
 

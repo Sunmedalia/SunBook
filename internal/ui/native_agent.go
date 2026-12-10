@@ -1320,6 +1320,15 @@ func nativePromptExtras(blocks []acp.ContentBlock) (extraCtx, focusPaths []strin
 			if p := lsp.Path(b.Resource.URI); p != "" {
 				focusPaths = append(focusPaths, p)
 			}
+		} else if b.Type == "resource_link" && b.URI != "" {
+			name := b.Name
+			if name == "" {
+				name = b.URI
+			}
+			extraCtx = append(extraCtx, fmt.Sprintf("[Attached workspace file: %s (%s)]", name, b.URI))
+			if p := lsp.Path(b.URI); p != "" {
+				focusPaths = append(focusPaths, p)
+			}
 		}
 	}
 	return extraCtx, focusPaths
@@ -1338,11 +1347,18 @@ func (a *App) queueNativeAgentInput(st *acpState, promptText string, followUp bo
 	}
 	blocks, chipLabels := a.collectACPContextBlocks(promptText, true)
 	extraCtx, _ := nativePromptExtras(blocks)
+	pinned := append([]acpContextChip(nil), st.pinnedChips...)
+	in := harness.QueuedInput{
+		Text:         promptText,
+		ExtraContext: extraCtx,
+		Labels:       chipLabels,
+		Meta:         pinned,
+	}
 	var ok bool
 	if followUp {
-		ok = st.nativeSession.FollowUp(promptText, extraCtx, chipLabels)
+		ok = st.nativeSession.FollowUpInput(in)
 	} else {
-		ok = st.nativeSession.Steer(promptText, extraCtx, chipLabels)
+		ok = st.nativeSession.SteerInput(in)
 	}
 	if !ok {
 		return false
@@ -1364,26 +1380,47 @@ func (a *App) queueNativeAgentInput(st *acpState, promptText string, followUp bo
 }
 
 // restoreQueuedNativeDrafts puts undelivered steering / follow-up messages
-// (left over after a cancelled or paused turn) back into the composer.
+// (left over after a cancelled or paused turn) and their pinned attachments
+// back into the composer.
 func (a *App) restoreQueuedNativeDrafts(steering, followUp []harness.QueuedInput) {
 	var texts []string
+	var restoredChips []acpContextChip
 	for _, in := range append(append([]harness.QueuedInput(nil), steering...), followUp...) {
 		if t := strings.TrimSpace(in.Text); t != "" {
 			texts = append(texts, t)
 		}
+		if chips, ok := in.Meta.([]acpContextChip); ok && len(chips) > 0 {
+			restoredChips = append(restoredChips, chips...)
+		}
 	}
-	if len(texts) == 0 || a.acp == nil {
+	if (len(texts) == 0 && len(restoredChips) == 0) || a.acp == nil {
 		return
 	}
 	st := a.acp
-	draft := strings.Join(texts, "\n\n")
-	if cur := strings.TrimSpace(st.input); cur != "" {
-		draft += "\n\n" + st.input
+	if len(texts) > 0 {
+		draft := strings.Join(texts, "\n\n")
+		if cur := strings.TrimSpace(st.input); cur != "" {
+			draft += "\n\n" + st.input
+		}
+		st.input = draft
+		st.inputCursor = len(st.input)
+		st.historyIdx = -1
 	}
-	st.input = draft
-	st.inputCursor = len(st.input)
-	st.historyIdx = -1
-	a.notify(fmt.Sprintf("Restored %d undelivered queued message(s) to the input box", len(texts)))
+	for _, chip := range restoredChips {
+		dup := false
+		for _, existing := range st.pinnedChips {
+			if existing.Kind == chip.Kind && existing.Path == chip.Path && existing.SkillID == chip.SkillID && existing.ServerID == chip.ServerID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			st.pinnedChips = append(st.pinnedChips, chip)
+		}
+	}
+	if len(texts) > 0 {
+		a.notify(fmt.Sprintf("Restored %d undelivered queued message(s) to the input box", len(texts)))
+	}
 }
 
 func (a *App) sendNativeAgentPromptMode(promptText string, followUp bool) {
