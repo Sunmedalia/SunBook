@@ -30,7 +30,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 | **文件浏览与搜索** | Explorer 支持路径过滤、语义目录与自适应图标、Git 状态徽标、重命名（`F2`）/移动/复制/安全删除与 **Trust & Edit / Read-Only** 工作区信任；`Ctrl+P` 宽屏实时预览；工作区搜索优先 `rg`、内置零依赖 Go RE2 自动兜底，支持带预览确认的批量替换 |
 | **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、42 项配置就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
 
-本版新增功能和升级说明见 [v0.6.6 发布说明](docs/releases/v0.6.6.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+本版新增功能和升级说明见 [v0.6.7 发布说明](docs/releases/v0.6.7.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -40,22 +40,22 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 
 在 [Releases](https://github.com/Sunmedalia/SunBook/releases/latest) 下载对应平台的压缩包，**无需安装 Go**。每个压缩包内仅有根目录下的 `sunbook`（Windows 为 `sunbook.exe`）单个可执行文件。
 
-| 平台 | v0.6.6 安装包 |
+| 平台 | v0.6.7 安装包 |
 | --- | --- |
-| macOS · Apple Silicon | `sunbook_0.6.6_darwin_arm64.tar.gz` |
-| macOS · Intel | `sunbook_0.6.6_darwin_amd64.tar.gz` |
-| Linux · x86-64 | `sunbook_0.6.6_linux_amd64.tar.gz` |
-| Linux · ARM64 | `sunbook_0.6.6_linux_arm64.tar.gz` |
-| Windows · x86-64 | `sunbook_0.6.6_windows_amd64.zip` |
+| macOS · Apple Silicon | `sunbook_0.6.7_darwin_arm64.tar.gz` |
+| macOS · Intel | `sunbook_0.6.7_darwin_amd64.tar.gz` |
+| Linux · x86-64 | `sunbook_0.6.7_linux_amd64.tar.gz` |
+| Linux · ARM64 | `sunbook_0.6.7_linux_arm64.tar.gz` |
+| Windows · x86-64 | `sunbook_0.6.7_windows_amd64.zip` |
 
 **macOS / Linux**（以 Apple Silicon 为例；Linux 用 `sha256sum` 校验）：
 
 ```sh
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.6/sunbook_0.6.6_darwin_arm64.tar.gz
-curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.6/SHA256SUMS
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.7/sunbook_0.6.7_darwin_arm64.tar.gz
+curl -fLO https://github.com/Sunmedalia/SunBook/releases/download/v0.6.7/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 
-tar -xzf sunbook_0.6.6_darwin_arm64.tar.gz
+tar -xzf sunbook_0.6.7_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 sunbook "$HOME/.local/bin/sunbook"
 "$HOME/.local/bin/sunbook" --version
@@ -64,12 +64,12 @@ install -m 755 sunbook "$HOME/.local/bin/sunbook"
 **Windows**（推荐 Windows 10 1809+ / Windows 11 搭配 **Windows Terminal**）：
 
 ```powershell
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.6/sunbook_0.6.6_windows_amd64.zip -OutFile sunbook_0.6.6_windows_amd64.zip
-Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.6/SHA256SUMS -OutFile SHA256SUMS
-(Get-FileHash sunbook_0.6.6_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
-Select-String "sunbook_0.6.6_windows_amd64.zip" SHA256SUMS
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.7/sunbook_0.6.7_windows_amd64.zip -OutFile sunbook_0.6.7_windows_amd64.zip
+Invoke-WebRequest -Uri https://github.com/Sunmedalia/SunBook/releases/download/v0.6.7/SHA256SUMS -OutFile SHA256SUMS
+(Get-FileHash sunbook_0.6.7_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+Select-String "sunbook_0.6.7_windows_amd64.zip" SHA256SUMS
 
-Expand-Archive -Path sunbook_0.6.6_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
+Expand-Archive -Path sunbook_0.6.7_windows_amd64.zip -DestinationPath "$HOME\bin" -Force
 & "$HOME\bin\sunbook.exe" --version
 & "$HOME\bin\sunbook.exe" .
 ```
@@ -365,8 +365,8 @@ make build-windows          # 交叉构建 Windows x86-64 (sunbook.exe，含 PE 
 make build-plugins          # 构建当前平台原生 Go 官方插件
 make check                  # 竞态测试（go test -race ./...）与 go vet
 make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
-python3 scripts/package_release.py --version 0.6.6 --os darwin --arch arm64
-python3 scripts/package_release.py --version 0.6.6 --os windows --arch amd64
+python3 scripts/package_release.py --version 0.6.7 --os darwin --arch arm64
+python3 scripts/package_release.py --version 0.6.7 --os windows --arch amd64
 python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
 ```
 
