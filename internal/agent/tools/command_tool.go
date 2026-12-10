@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"sunbook/internal/acp"
 	"sunbook/internal/agent"
 )
@@ -146,7 +148,7 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 			tailBuf.Reset()
 			tailBuf.WriteString(s)
 		}
-		ec.OnStreamTail(lastNLines(s, 6))
+		ec.OnStreamTail(lastNLines(ansi.Strip(s), 6))
 	})
 	if err != nil {
 		return ToolOutput{
@@ -156,7 +158,8 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		}
 	}
 
-	shaped, spill := ShapeOutput(res.Output, ec.ScratchDir, "cmd", 16*1024)
+	cleanOut := ansi.Strip(res.Output)
+	shaped, spill := ShapeOutput(cleanOut, ec.ScratchDir, "cmd", 16*1024)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Command: %s\nExit code: %d (elapsed: %s", in.Command, res.ExitCode, res.Duration.Round(time.Millisecond))
 	if res.TimedOut {
@@ -173,7 +176,7 @@ func (RunCommandTool) Execute(ctx context.Context, ec *ExecContext, raw json.Raw
 		IsError:   res.ExitCode != 0 || res.TimedOut,
 		Title:     fmt.Sprintf("Run: %s (exit %d)", in.Command, res.ExitCode),
 		Text:      sb.String(),
-		TermTail:  lastNLines(res.Output, 8),
+		TermTail:  lastNLines(cleanOut, 8),
 		SpillPath: spill,
 	}
 }

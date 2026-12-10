@@ -586,6 +586,28 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		}
 	}
 
+	if !remote {
+		if inv, ok := a.workspace().(workspace.SearchCacheInvalidator); ok {
+			if batch.Overflow {
+				inv.InvalidateSearchCacheAll()
+			} else if len(batch.Events) > 0 {
+				var changed []string
+				treeDirty := false
+				for _, ev := range batch.Events {
+					if clean := cleanWatchPath(ev.Path, false); clean != "" {
+						changed = append(changed, clean)
+					}
+					if ev.Op&(workspace.WatchCreate|workspace.WatchRemove|workspace.WatchRename) != 0 {
+						treeDirty = true
+					}
+				}
+				if len(changed) > 0 {
+					inv.InvalidateSearchCache(changed, treeDirty)
+				}
+			}
+		}
+	}
+
 	if reloadConfig && !remote {
 		a.reloadConfigFromDisk(false, true)
 	}

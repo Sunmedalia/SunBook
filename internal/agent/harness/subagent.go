@@ -185,12 +185,16 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 				return BuildRepoMap(c, s.host, focus, maxTok)
 			},
 		}
-		var resultParts []llm.ContentPart
-		doomHalt := false
-		for ci, call := range pendingCalls {
+		outputs := make([]tools.ToolOutput, len(pendingCalls))
+		runParallelSafeBatches(ctx, len(pendingCalls), func(ci int) bool {
+			return isParallelSafeToolCall(subReg, pendingCalls[ci], argErrs[ci])
+		}, func(ci int) {
+			call := pendingCalls[ci]
 			t, ok := subReg.Get(call.ToolName)
 			var out tools.ToolOutput
-			if argErrs[ci] != "" {
+			if ctx.Err() != nil {
+				out = tools.ToolOutput{IsError: true, Text: "cancelled"}
+			} else if argErrs[ci] != "" {
 				out = invalidArgsOutput(call.ToolName, argErrs[ci])
 			} else if !ok {
 				out = tools.ToolOutput{IsError: true, Text: fmt.Sprintf("tool %q not allowed for subagent role %q", call.ToolName, role)}
@@ -198,6 +202,13 @@ func (s *Session) runSubagentWithConfig(ctx context.Context, parentMode string, 
 				// Same deterministic PreToolUse/PostToolUse hook gate as the main loop.
 				out = s.runToolGated(ctx, t, call, ec, nil)
 			}
+			outputs[ci] = out
+		})
+		resultParts := make([]llm.ContentPart, 0, len(pendingCalls))
+		doomHalt := false
+		for ci, call := range pendingCalls {
+			out := outputs[ci]
+			t, ok := subReg.Get(call.ToolName)
 			nudge, halt := doom.ObserveCall(call.ToolName, call.Input, ok && t.ReadOnly(), len(out.Diffs) > 0, out.IsError, out.Text)
 			if nudge != "" {
 				out.Text += "\n\n" + nudge

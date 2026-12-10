@@ -237,8 +237,9 @@ func DefaultRegistry() *Registry {
 var spillSeq atomic.Uint64
 
 // ShapeOutput enforces SWE-agent ACI bounded-output discipline: if text exceeds
-// maxBytes, it keeps head + tail and spills the complete output into scratchDir
-// with an actionable file pointer so the model never suffers context blow-up.
+// maxBytes, it keeps head + tail, surfaces high-signal error/failure lines from
+// the omitted middle, and spills the complete output into scratchDir with an
+// actionable file pointer so the model never suffers context blow-up.
 func ShapeOutput(text, scratchDir, tag string, maxBytes int) (shaped string, spillPath string) {
 	if maxBytes <= 0 {
 		maxBytes = defaultOutputMaxBytes
@@ -258,6 +259,32 @@ func ShapeOutput(text, scratchDir, tag string, maxBytes int) (shaped string, spi
 	}
 	headStr := validUTF8Prefix(text, head)
 	tailStr := validUTF8Suffix(text, tail)
+
+	// Extract high-signal error/failure lines from the omitted middle so the
+	// first compiler error or failing assertion isn't hidden in a spill file.
+	midStart := len(headStr)
+	midEnd := len(text) - len(tailStr)
+	var signalBlock string
+	if midEnd > midStart {
+		signalBudget := min(maxBytes/5, 3072)
+		if signalBudget >= 256 {
+			startLine := strings.Count(text[:midStart], "\n") + 1
+			signalBlock = extractOmittedSignalLines(text[midStart:midEnd], startLine, 18, signalBudget)
+			if signalBlock != "" {
+				// Carve signal block space out of head/tail to stay within budget.
+				trim := len(signalBlock)
+				tailTrim := min(trim*2/3, max(0, tail-1024))
+				headTrim := min(trim-tailTrim, max(0, head-512))
+				if tailTrim > 0 || headTrim > 0 {
+					head -= headTrim
+					tail -= tailTrim
+					headStr = validUTF8Prefix(text, head)
+					tailStr = validUTF8Suffix(text, tail)
+				}
+			}
+		}
+	}
+
 	omitted := len(text) - len(headStr) - len(tailStr)
 	totalLines := strings.Count(text, "\n") + 1
 
@@ -273,8 +300,139 @@ func ShapeOutput(text, scratchDir, tag string, maxBytes int) (shaped string, spi
 			}
 		}
 	}
-	note += "] ...\n\n"
+	note += "] ..."
+	if signalBlock != "" {
+		note += "\n" + signalBlock
+	}
+	note += "\n\n"
 	return headStr + note + tailStr, spillPath
+}
+
+func extractOmittedSignalLines(mid string, startLine, maxLines, maxBytes int) string {
+	if mid == "" || maxLines <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	const header = "Key error/failure lines from omitted middle:\n"
+	sb.WriteString(header)
+	seen := make(map[string]bool, maxLines)
+	kept := 0
+	lineNo := startLine
+	rest := mid
+	for len(rest) > 0 && kept < maxLines {
+		var line string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+			rest = ""
+		}
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if trimmed != "" && isHighSignalErrorLine(trimmed) && !seen[trimmed] {
+			seen[trimmed] = true
+			snippet := trimmed
+			if len(snippet) > 220 {
+				snippet = validUTF8Prefix(snippet, 220) + "…"
+			}
+			entry := fmt.Sprintf("  L%d: %s\n", lineNo, snippet)
+			if sb.Len()+len(entry) > maxBytes {
+				break
+			}
+			sb.WriteString(entry)
+			kept++
+		}
+		lineNo++
+	}
+	if kept == 0 {
+		return ""
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+var errorSignalKeywords = []string{
+	"error", "fail", "failed", "fatal", "panic", "exception", "traceback", "assertion",
+}
+
+func isHighSignalErrorLine(trimmed string) bool {
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "--- fail:") ||
+		strings.HasPrefix(lower, "fail\t") ||
+		strings.Contains(lower, "undefined:") ||
+		strings.Contains(lower, "syntaxerror") ||
+		strings.Contains(lower, "typeerror") ||
+		strings.Contains(lower, "referenceerror") ||
+		strings.Contains(lower, "segmentation fault") {
+		return true
+	}
+	for _, kw := range errorSignalKeywords {
+		if containsSignalOutsideZeroCount(trimmed, lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSignalWordBoundary(raw, lower string, pos, end int) bool {
+	leftOK := pos == 0 ||
+		(!isASCIIIdentByte(lower[pos-1])) ||
+		(len(raw) == len(lower) && raw[pos] >= 'A' && raw[pos] <= 'Z' && raw[pos-1] >= 'a' && raw[pos-1] <= 'z')
+	rightOK := end >= len(lower) || !isASCIIIdentByte(lower[end])
+	return leftOK && rightOK
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsSignalOutsideZeroCount(raw, lower, kw string) bool {
+	sameLen := len(raw) == len(lower)
+	for start := 0; start < len(lower); {
+		rel := strings.Index(lower[start:], kw)
+		if rel < 0 {
+			return false
+		}
+		pos := start + rel
+		after := pos + len(kw)
+		if after < len(lower) && lower[after] == 's' {
+			after++
+		}
+		if sameLen && !isSignalWordBoundary(raw, lower, pos, after) {
+			start = pos + 1
+			continue
+		}
+		// Skip benign zero counts like "0 errors", "0 failed", "errors: 0".
+		if isZeroCountContext(lower, pos, pos+len(kw)) {
+			start = pos + 1
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isZeroCountContext(lower string, pos, end int) bool {
+	p := pos
+	for p > 0 && (lower[p-1] == ' ' || lower[p-1] == '\t') {
+		p--
+	}
+	if p > 0 && lower[p-1] == '0' && (p < 2 || !isASCIIIdentByte(lower[p-2])) {
+		return true
+	}
+	q := end
+	if q < len(lower) && lower[q] == 's' {
+		q++
+	}
+	if q < len(lower) && (lower[q] == ':' || lower[q] == '=') {
+		q++
+		for q < len(lower) && (lower[q] == ' ' || lower[q] == '\t') {
+			q++
+		}
+		if q < len(lower) && lower[q] == '0' && (q+1 >= len(lower) || !isASCIIIdentByte(lower[q+1])) {
+			return true
+		}
+	}
+	return false
 }
 
 func validUTF8Prefix(s string, maxBytes int) string {

@@ -8,7 +8,26 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
+
+func renameWithBackoff(
+	src, dst string,
+	renameFn func(string, string) error,
+	isRetryable func(error) bool,
+	delays []time.Duration,
+	sleepFn func(time.Duration),
+) error {
+	for attempt := 0; ; attempt++ {
+		err := renameFn(src, dst)
+		if err == nil || attempt >= len(delays) || isRetryable == nil || !isRetryable(err) {
+			return err
+		}
+		if sleepFn != nil {
+			sleepFn(delays[attempt])
+		}
+	}
+}
 
 // FileMeta is a portable, JSON-serializable snapshot of a file's stat metadata
 // used to detect external changes across both local and remote filesystems.
@@ -181,7 +200,7 @@ func (LocalFileStore) SaveData(path string, content []byte, expectedHash [32]byt
 	if !force && diskChanged() {
 		return DiskState{}, ErrConflict
 	}
-	if err = os.Rename(name, path); err != nil {
+	if err = renameAtomic(name, path); err != nil {
 		return DiskState{}, err
 	}
 	if dir, e := os.Open(filepath.Dir(path)); e == nil {

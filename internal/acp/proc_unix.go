@@ -13,6 +13,8 @@ func configureProcGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+func attachProcGroupJob(_ *exec.Cmd) func() { return nil }
+
 func signalProcGroupTerm(pid int) {
 	if pid <= 0 {
 		return

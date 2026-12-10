@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -147,6 +145,9 @@ func (h *LocalHostEnv) WriteWorkspaceTextChecked(ctx context.Context, absPath, c
 		}
 		return WriteOutcome{}, err
 	}
+	if inv, ok := h.backend.(workspace.SearchCacheInvalidator); ok {
+		inv.InvalidateSearchCache([]string{resolved}, !oldExists)
+	}
 	diffRes := review.ComputeDiff(oldText, normalized, 1)
 	return WriteOutcome{
 		AbsPath:   resolved,
@@ -207,90 +208,8 @@ func (h *LocalHostEnv) RunHostCommand(ctx context.Context, req CommandRequest, o
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := buildSandboxedShellCommand(runCtx, h.Root, cwd, req.Command, req.Sandbox)
-	cmd.Env = SanitizedCommandEnv(h.SecretEnv...)
-	configureCommandProcGroup(cmd)
-	// Don't let lingering grandchildren holding stdout/stderr block Wait forever.
-	cmd.WaitDelay = time.Second
-
-	capBytes := req.OutputCap
-	if capBytes <= 0 {
-		capBytes = 256 * 1024
-	}
-	var (
-		mu        sync.Mutex
-		buf       bytes.Buffer
-		truncated bool
-	)
-	pw := &callbackWriter{
-		write: func(p []byte) {
-			if len(p) == 0 {
-				return
-			}
-			mu.Lock()
-			if buf.Len()+len(p) <= capBytes {
-				buf.Write(p)
-			} else {
-				truncated = true
-				rem := capBytes - buf.Len()
-				if rem > 0 {
-					buf.Write(p[:rem])
-				}
-			}
-			mu.Unlock()
-			if onOutput != nil {
-				onOutput(append([]byte(nil), p...))
-			}
-		},
-	}
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-
-	start := time.Now()
-	runErr := cmd.Run()
-	elapsed := time.Since(start)
-	killCommandProcGroup(cmd)
-	shellExited := errors.Is(runErr, exec.ErrWaitDelay)
-	if shellExited {
-		// The shell exited but background children kept the output pipes open;
-		// they were killed above. Report the shell's own exit status.
-		runErr = nil
-		if cmd.ProcessState != nil {
-			if code := cmd.ProcessState.ExitCode(); code > 0 {
-				runErr = &exec.ExitError{ProcessState: cmd.ProcessState}
-			}
-		}
-	}
-
-	exitCode := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	// When the shell itself exited and only lingering children were reaped,
-	// that's a normal completion even if the deadline passed meanwhile.
-	timedOut := !shellExited && errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	if timedOut {
-		exitCode = -1
-	}
-	mu.Lock()
-	out := buf.String()
-	trunc := truncated
-	mu.Unlock()
-	if runErr != nil && !timedOut && exitCode == -1 {
-		return CommandResult{Output: out, ExitCode: exitCode, Truncated: trunc, Duration: elapsed}, fmt.Errorf("run command: %w", runErr)
-	}
-	return CommandResult{
-		Output:    out,
-		ExitCode:  exitCode,
-		TimedOut:  timedOut,
-		Truncated: trunc,
-		Duration:  elapsed,
-	}, nil
+	env := SanitizedCommandEnv(h.SecretEnv...)
+	return runPlatformCommand(runCtx, h.Root, cwd, req, env, onOutput)
 }
 
 func (h *LocalHostEnv) RemoteProxyURL(_ context.Context) (string, error) {

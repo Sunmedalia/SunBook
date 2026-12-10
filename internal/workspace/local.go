@@ -48,6 +48,9 @@ type LocalBackend struct {
 	toolMu   sync.RWMutex
 	resolver *toolpath.Resolver
 	toolsDir string
+
+	searchCacheMu sync.Mutex
+	searchCache   *search.WorkspaceCache
 }
 
 func NewLocalBackend() *LocalBackend {
@@ -143,8 +146,65 @@ func (l *LocalBackend) SetStateListener(fn func(ConnState, string)) {}
 func (l *LocalBackend) SessionKey(root string) string               { return filepath.Clean(root) }
 func (l *LocalBackend) TrustKey(dir string) string                  { return filepath.Clean(dir) }
 func (l *LocalBackend) HomeDir(context.Context) (string, error)     { return os.UserHomeDir() }
-func (l *LocalBackend) Close() error                                { return nil }
-func (l *LocalBackend) FileStore() editor.FileStore                 { return editor.LocalFileStore{} }
+func (l *LocalBackend) searchCacheInst() *search.WorkspaceCache {
+	l.searchCacheMu.Lock()
+	defer l.searchCacheMu.Unlock()
+	if l.searchCache == nil {
+		l.searchCache = search.NewWorkspaceCache()
+	}
+	return l.searchCache
+}
+
+func (l *LocalBackend) searchCtx(ctx context.Context) context.Context {
+	ctx = l.toolCtx(ctx)
+	if search.CacheFromContext(ctx) != nil {
+		return ctx
+	}
+	return search.WithCache(ctx, l.searchCacheInst())
+}
+
+// InvalidateSearchCache synchronously evicts modified paths from the backend's
+// warm search/tree cache.
+func (l *LocalBackend) InvalidateSearchCache(paths []string, treeDirty bool) {
+	l.searchCacheMu.Lock()
+	c := l.searchCache
+	l.searchCacheMu.Unlock()
+	if c != nil {
+		c.InvalidatePaths(paths, treeDirty)
+	}
+}
+
+// InvalidateSearchCachePrefix evicts all cached entries under dirPath.
+func (l *LocalBackend) InvalidateSearchCachePrefix(dirPath string) {
+	l.searchCacheMu.Lock()
+	c := l.searchCache
+	l.searchCacheMu.Unlock()
+	if c != nil {
+		c.InvalidatePrefix(dirPath)
+	}
+}
+
+// InvalidateSearchCacheAll clears all warm search/tree cache entries.
+func (l *LocalBackend) InvalidateSearchCacheAll() {
+	l.searchCacheMu.Lock()
+	c := l.searchCache
+	l.searchCacheMu.Unlock()
+	if c != nil {
+		c.InvalidateAll()
+	}
+}
+
+func (l *LocalBackend) Close() error {
+	l.searchCacheMu.Lock()
+	c := l.searchCache
+	l.searchCache = nil
+	l.searchCacheMu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+	return nil
+}
+func (l *LocalBackend) FileStore() editor.FileStore { return editor.LocalFileStore{} }
 
 func fileInfoFromOS(info os.FileInfo) FileInfo {
 	mode := info.Mode()
@@ -245,7 +305,7 @@ func (l *LocalBackend) ReadTree(ctx context.Context, root string, expanded map[s
 }
 
 func (l *LocalBackend) ListFiles(ctx context.Context, root string) ([]string, error) {
-	return search.ListFiles(l.toolCtx(ctx), root)
+	return search.ListFiles(l.searchCtx(ctx), root)
 }
 
 func (l *LocalBackend) ReadPreview(_ context.Context, path string, maxBytes int64) (PreviewData, error) {
@@ -304,7 +364,11 @@ func (l *LocalBackend) CreateFile(_ context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	l.InvalidateSearchCache([]string{path}, true)
+	return nil
 }
 
 func (l *LocalBackend) MkdirAll(_ context.Context, path string, perm os.FileMode) error {
@@ -336,7 +400,12 @@ func (l *LocalBackend) Rename(_ context.Context, src, dst string, expected *File
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	l.InvalidateSearchCachePrefix(src)
+	l.InvalidateSearchCachePrefix(dst)
+	return nil
 }
 
 func (l *LocalBackend) Copy(_ context.Context, src, dst string, expected *FileInfo) error {
@@ -346,7 +415,11 @@ func (l *LocalBackend) Copy(_ context.Context, src, dst string, expected *FileIn
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
-	return CopyPathExclusive(src, dst)
+	if err := CopyPathExclusive(src, dst); err != nil {
+		return err
+	}
+	l.InvalidateSearchCachePrefix(dst)
+	return nil
 }
 
 // CopyPathExclusive recursively copies src to dst without overwriting existing targets.
@@ -408,14 +481,22 @@ func (l *LocalBackend) Remove(_ context.Context, path string, expected *FileInfo
 	if err := verifyExpected(path, expected); err != nil {
 		return err
 	}
-	return os.Remove(path)
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	l.InvalidateSearchCachePrefix(path)
+	return nil
 }
 
 func (l *LocalBackend) RemoveAll(_ context.Context, path string, expected *FileInfo) error {
 	if err := verifyExpected(path, expected); err != nil {
 		return err
 	}
-	return os.RemoveAll(path)
+	if err := os.RemoveAll(path); err != nil {
+		return err
+	}
+	l.InvalidateSearchCachePrefix(path)
+	return nil
 }
 
 func (l *LocalBackend) CountEntries(ctx context.Context, root string, limit int) (int, bool, error) {
@@ -439,7 +520,7 @@ func (l *LocalBackend) CountEntries(ctx context.Context, root string, limit int)
 }
 
 func (l *LocalBackend) Search(ctx context.Context, root, query string, opts search.Options, onBatch func([]search.Hit)) ([]search.Hit, bool, error) {
-	return search.Run(l.toolCtx(ctx), root, query, opts, onBatch)
+	return search.Run(l.searchCtx(ctx), root, query, opts, onBatch)
 }
 
 func (l *LocalBackend) BuildReplacePlan(ctx context.Context, root, query, replacement string, opts search.Options, dirtyOpen map[string]string) ([]search.ReplaceFile, error) {
@@ -474,6 +555,7 @@ func (l *LocalBackend) BatchReplaceWrite(ctx context.Context, files []ReplaceWri
 			outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "failed", Error: err.Error()}
 			continue
 		}
+		l.InvalidateSearchCache([]string{f.Path}, false)
 		outcomes[i] = ReplaceWriteOutcome{Path: f.Path, Status: "applied"}
 	}
 	return outcomes, nil

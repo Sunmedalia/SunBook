@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,23 @@ type Hit struct {
 func Run(ctx context.Context, root, query string, options Options, onBatch func([]Hit)) ([]Hit, bool, error) {
 	if query == "" {
 		return nil, false, nil
+	}
+	// When an active recursive OS directory watcher backs root (e.g. Windows
+	// ReadDirectoryChangesW), serve RE2-compatible queries directly from the
+	// in-memory workspace cache to avoid per-search rg.exe process spawn and
+	// NTFS stat/open overhead. Huge repos (> maxCachedTreeEntries) fall through
+	// transparently to external ripgrep.
+	if cache := CacheFromContext(ctx); cache != nil && cache.Enabled() && cache.HasActiveWatcher(root) {
+		if pattern, err := CompilePattern(query, options); err == nil {
+			files, werr := cache.GetOrBuildTree(ctx, root, false, walkSearchFilesBounded)
+			if werr == nil {
+				prefilter := newPrefilter(query, options, pattern)
+				return searchFileListWithCache(ctx, root, files, pattern, prefilter, options, cache, onBatch)
+			}
+			if !errors.Is(werr, errTreeTooLarge) {
+				return nil, false, werr
+			}
+		}
 	}
 	resolver := toolpath.FromContext(ctx)
 	rgRes, err := resolver.Resolve(toolpath.ResolveRequest{
@@ -168,8 +186,17 @@ type ExecError struct{ Msg string }
 func (e *ExecError) Error() string { return e.Msg }
 
 // ListFiles enumerates searchable workspace files under root using ripgrep
-// when available, falling back to a bounded WalkDir.
+// when available, falling back to a bounded WalkDir. When ctx carries a
+// WorkspaceCache with an active recursive watcher, warm results are returned
+// directly from RAM.
 func ListFiles(ctx context.Context, root string) ([]string, error) {
+	if cache := CacheFromContext(ctx); cache != nil && cache.Enabled() {
+		return cache.GetOrBuildTree(ctx, root, true, listFilesUncached)
+	}
+	return listFilesUncached(ctx, root)
+}
+
+func listFilesUncached(ctx context.Context, root string) ([]string, error) {
 	resolver := toolpath.FromContext(ctx)
 	var out []byte
 	var err error

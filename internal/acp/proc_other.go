@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package acp
 
@@ -8,6 +8,8 @@ import (
 )
 
 func configureProcGroup(_ *exec.Cmd) {}
+
+func attachProcGroupJob(_ *exec.Cmd) func() { return nil }
 
 func signalProcGroupTerm(pid int) {
 	if pid <= 0 {
