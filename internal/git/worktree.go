@@ -25,6 +25,14 @@ var ErrMergeTreeUnsupported = errors.New("git merge-tree --write-tree requires g
 // failed. The returned WorktreeInfo describes the registered worktree.
 var ErrWorktreePartiallyCreated = errors.New("worktree partially created")
 
+// ErrWorktreeExists is returned (wrapped) by AddWorktree when the target path
+// is already registered as a worktree.
+var ErrWorktreeExists = errors.New("worktree already registered")
+
+// ErrStagedChanges is returned by MergeWorktreeBranch when the target worktree
+// has staged changes.
+var ErrStagedChanges = errors.New("target worktree has staged changes; commit or unstage them before merging")
+
 var (
 	gitVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)`)
 	objectIDPattern   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
@@ -205,12 +213,21 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 		return WorktreeInfo{}, fmt.Errorf("create worktree parent directory: %w", err)
 	}
 
+	before, err := ListWorktrees(ctx, repoRoot)
+	if err != nil {
+		return WorktreeInfo{}, err
+	}
+	for _, wt := range before {
+		if samePath(wt.Path, cleanTarget) {
+			return WorktreeInfo{}, fmt.Errorf("%w: %q is already registered (branch %q)", ErrWorktreeExists, wt.Path, wt.Branch)
+		}
+	}
+
 	_, branchErr := Run(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	if ctx.Err() != nil {
 		return WorktreeInfo{}, ctx.Err()
 	}
 
-	var err error
 	if branchErr == nil {
 		_, err = Run(ctx, repoRoot, "worktree", "add", "--", cleanTarget, branch)
 	} else {
@@ -224,11 +241,16 @@ func AddWorktree(ctx context.Context, repoRoot, targetPath, branch, baseRef stri
 	// Git can fail after it has already created the branch and registered the
 	// worktree, e.g. when a post-checkout hook exits non-zero. Report what was
 	// created so the caller can adopt it or clean it up instead of retrying
-	// into an "already exists" error.
+	// into an "already exists" error. The path was verified unregistered above,
+	// and the entry must carry the requested branch, so a worktree owned by
+	// another lane is never reported as ours.
 	if worktrees, listErr := ListWorktrees(ctx, repoRoot); listErr == nil {
 		for _, wt := range worktrees {
 			if samePath(wt.Path, cleanTarget) {
 				if err != nil {
+					if wt.Branch != branch {
+						return WorktreeInfo{}, err
+					}
 					return wt, fmt.Errorf("%w: worktree %q was registered (branch %q) but git reported an error: %w", ErrWorktreePartiallyCreated, wt.Path, wt.Branch, err)
 				}
 				return wt, nil
@@ -361,8 +383,9 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 			branch = strings.TrimSpace(out)
 		}
 	}
-	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
-		return WorktreeMergeStatus{}, errors.New("enter a valid branch name")
+	branch, branchCommit, err := resolveLocalBranch(ctx, repoRoot, branch)
+	if err != nil {
+		return WorktreeMergeStatus{}, err
 	}
 
 	baseRef = strings.TrimSpace(baseRef)
@@ -381,7 +404,7 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 	}
 
 	status := WorktreeMergeStatus{
-		Branch:     strings.TrimPrefix(branch, "refs/heads/"),
+		Branch:     branch,
 		BaseBranch: baseBranch,
 	}
 
@@ -394,10 +417,6 @@ func InspectWorktreeMerge(ctx context.Context, repoRoot, worktreePath, branch, b
 		status.ChangedFiles = changed
 	}
 
-	branchCommit, err := resolveCommit(ctx, repoRoot, localBranchRefName(branch))
-	if err != nil {
-		return WorktreeMergeStatus{}, err
-	}
 	baseCommit, err := resolveCommit(ctx, repoRoot, baseRef)
 	if err != nil {
 		return WorktreeMergeStatus{}, err
@@ -459,22 +478,29 @@ func probeMergeTreeConflicts(ctx context.Context, repoRoot, baseRef, branch stri
 }
 
 // MergeWorktreeBranch merges the local branch into the current HEAD of
-// repoRoot using either `git merge --squash` or `git merge --no-edit`. The
-// branch is always resolved as refs/heads/<branch>, so a tag or remote ref with
-// the same short name cannot be merged by mistake.
+// repoRoot using either `git merge --squash` or `git merge --no-edit`. branch
+// must name an existing local branch (short name or refs/heads/<name>); tags,
+// remote refs and other revisions are rejected, and a same-named tag cannot be
+// picked up by mistake.
+//
+// The merge is refused while repoRoot has staged changes, so that
+// AbortWorktreeMerge can always roll the index back to HEAD without losing work
+// staged beforehand. Unstaged edits to files the merge does not touch are kept.
 //
 // On a conflict git leaves repoRoot mid-merge (for squash merges there is no
 // MERGE_HEAD, only SQUASH_MSG and unmerged index entries). Callers should
 // resolve it or call AbortWorktreeMerge, which handles both modes.
 func MergeWorktreeBranch(ctx context.Context, repoRoot, branch string, squash bool) (string, error) {
-	branch = strings.TrimSpace(branch)
-	if branch == "" || strings.HasPrefix(branch, "-") || strings.IndexFunc(branch, unicode.IsControl) >= 0 {
-		return "", errors.New("enter a valid branch name")
+	branch, _, err := resolveLocalBranch(ctx, repoRoot, branch)
+	if err != nil {
+		return "", err
 	}
-	ref := localBranchRefName(branch)
-	if _, err := resolveCommit(ctx, repoRoot, ref); err != nil {
-		return "", fmt.Errorf("local branch %q not found: %w", strings.TrimPrefix(ref, "refs/heads/"), err)
+	if staged, err := hasStagedChanges(ctx, repoRoot); err != nil {
+		return "", err
+	} else if staged {
+		return "", ErrStagedChanges
 	}
+	ref := "refs/heads/" + branch
 	args := []string{"merge", "--no-edit", "--", ref}
 	if squash {
 		args = []string{"merge", "--squash", "--", ref}
@@ -484,6 +510,19 @@ func MergeWorktreeBranch(ctx context.Context, repoRoot, branch string, squash bo
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// hasStagedChanges reports whether the index of repoRoot differs from HEAD.
+func hasStagedChanges(ctx context.Context, repoRoot string) (bool, error) {
+	_, err := runStdout(ctx, repoRoot, "diff", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--")
+	if err == nil {
+		return false, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && ctx.Err() == nil {
+		return true, nil
+	}
+	return false, err
 }
 
 // WorktreeMergeInProgress reports whether repoRoot has an unfinished regular
@@ -497,8 +536,10 @@ func WorktreeMergeInProgress(ctx context.Context, repoRoot string) bool {
 // merge is aborted with `git merge --abort`. A squash merge has no MERGE_HEAD,
 // so it is rolled back with `git reset --merge`, which restores files the
 // merge touched (including conflicted ones) to HEAD while keeping unrelated
-// local modifications; git refuses to start a merge with staged changes, so
-// none predate it. Anything staged after the squash merge started is reset too.
+// local modifications. MergeWorktreeBranch refuses to start with staged
+// changes, so none predate the merge; anything staged after the squash merge
+// started is reset too. A squash state left by some other tool is rolled back
+// the same way.
 func AbortWorktreeMerge(ctx context.Context, repoRoot string) error {
 	if MergeInProgress(ctx, repoRoot) {
 		return AbortMerge(ctx, repoRoot)
@@ -538,12 +579,30 @@ func gitPath(ctx context.Context, repoRoot, name string) (string, error) {
 	return path, nil
 }
 
-// localBranchRefName qualifies a short local branch name as refs/heads/<name>.
-func localBranchRefName(branch string) string {
-	if strings.HasPrefix(branch, "refs/") {
-		return branch
+// resolveLocalBranch accepts a short branch name or refs/heads/<name>, checks
+// that it is a valid branch name and that the local branch exists, and returns
+// the short name and its commit OID. Any other ref (tags, remotes, revisions)
+// is rejected.
+func resolveLocalBranch(ctx context.Context, repoRoot, branch string) (string, string, error) {
+	name := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if strings.HasPrefix(name, "refs/") {
+		return "", "", fmt.Errorf("%q is not a local branch", branch)
 	}
-	return "refs/heads/" + branch
+	if err := ValidateBranch(ctx, repoRoot, name); err != nil {
+		return "", "", err
+	}
+	out, err := runStdout(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+name+"^{commit}")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", fmt.Errorf("local branch %q not found", name)
+	}
+	oid := strings.TrimSpace(out)
+	if !objectIDPattern.MatchString(oid) {
+		return "", "", fmt.Errorf("unexpected rev-parse output for %q: %q", name, oid)
+	}
+	return name, oid, nil
 }
 
 // resolveCommit resolves ref to a commit OID. A short name that matches a

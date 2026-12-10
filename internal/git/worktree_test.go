@@ -745,3 +745,113 @@ func TestAddWorktreeKeepsTrailingSpaceInPath(t *testing.T) {
 		t.Fatal("blank path must be rejected")
 	}
 }
+
+func TestMergeWorktreeBranchRefusesStagedTargetSoAbortCannotLoseIt(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	wt, err := AddWorktree(ctx, root, filepath.Join(t.TempDir(), "lane"), "lane", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, wt.Path, "lane.txt", "lane\n")
+	commitAll(t, wt.Path, "lane work")
+
+	// The lane is a fast-forward of main, which git would happily squash on
+	// top of staged work; `reset --merge` on abort would then delete it.
+	writeFile(t, root, "wip.txt", "staged before merge\n")
+	if err := Stage(ctx, root, "wip.txt"); err != nil {
+		t.Fatal(err)
+	}
+	for _, squash := range []bool{true, false} {
+		if _, err := MergeWorktreeBranch(ctx, root, "lane", squash); !errors.Is(err, ErrStagedChanges) {
+			t.Fatalf("squash=%v: expected ErrStagedChanges, got %v", squash, err)
+		}
+		if WorktreeMergeInProgress(ctx, root) {
+			t.Fatalf("squash=%v: refused merge must not leave merge state", squash)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "wip.txt")); err != nil || string(b) != "staged before merge\n" {
+		t.Fatalf("staged file changed: %q %v", b, err)
+	}
+
+	// Once the target is clean, a fast-forward squash can be aborted without
+	// touching unstaged edits.
+	mustRun(t, ctx, root, "reset", "-q", "--", "wip.txt")
+	if _, err := MergeWorktreeBranch(ctx, root, "lane", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := AbortWorktreeMerge(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "lane.txt")); err == nil {
+		t.Fatal("aborted squash left lane.txt behind")
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "wip.txt")); err != nil || string(b) != "staged before merge\n" {
+		t.Fatalf("untracked file lost on abort: %q %v", b, err)
+	}
+}
+
+func TestAddWorktreeDoesNotClaimAnotherLanesWorktree(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	target := filepath.Join(t.TempDir(), "lane")
+	if _, err := AddWorktree(ctx, root, target, "first-lane", "main"); err != nil {
+		t.Fatal(err)
+	}
+	wt, err := AddWorktree(ctx, root, target, "second-lane", "main")
+	if err == nil || errors.Is(err, ErrWorktreePartiallyCreated) || !errors.Is(err, ErrWorktreeExists) {
+		t.Fatalf("expected ErrWorktreeExists, got %v", err)
+	}
+	if wt != (WorktreeInfo{}) {
+		t.Fatalf("must not return another lane's worktree: %+v", wt)
+	}
+	if _, err := Run(ctx, root, "rev-parse", "--verify", "--quiet", "refs/heads/second-lane"); err == nil {
+		t.Fatal("rejected request must not create its branch")
+	}
+	list, err := ListWorktrees(ctx, root)
+	if err != nil || len(list) != 2 || list[1].Branch != "first-lane" {
+		t.Fatalf("first lane disturbed: %+v %v", list, err)
+	}
+}
+
+func TestLaneMustBeExistingLocalBranch(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "a\n")
+	commitAll(t, root, "base")
+	mustRun(t, ctx, root, "checkout", "-q", "-b", "tagsrc")
+	writeFile(t, root, "from-tag.txt", "tag\n")
+	commitAll(t, root, "tag work")
+	mustRun(t, ctx, root, "tag", "only-tag")
+	mustRun(t, ctx, root, "checkout", "-q", "main")
+	mustRun(t, ctx, root, "branch", "-q", "-D", "tagsrc")
+	mustRun(t, ctx, root, "branch", "-q", "lane")
+	head := mustRun(t, ctx, root, "rev-parse", "HEAD")
+
+	for _, lane := range []string{"refs/tags/only-tag", "only-tag", "refs/remotes/origin/main", "HEAD~0", "@{-1}", "lane^{commit}"} {
+		if _, err := InspectWorktreeMerge(ctx, root, "", lane, "main"); err == nil {
+			t.Errorf("InspectWorktreeMerge accepted non-branch lane %q", lane)
+		}
+		for _, squash := range []bool{false, true} {
+			if _, err := MergeWorktreeBranch(ctx, root, lane, squash); err == nil {
+				t.Errorf("MergeWorktreeBranch(squash=%v) accepted non-branch lane %q", squash, lane)
+			}
+		}
+	}
+	if got := mustRun(t, ctx, root, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("HEAD moved to %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "from-tag.txt")); err == nil {
+		t.Fatal("tag content merged")
+	}
+
+	// Full local refs and tag bases stay supported.
+	st, err := InspectWorktreeMerge(ctx, root, "", "refs/heads/lane", "refs/tags/only-tag")
+	if err != nil || st.Branch != "lane" || st.Behind != 1 || st.Ahead != 0 {
+		t.Fatalf("refs/heads lane with tag base: %+v %v", st, err)
+	}
+	if _, err := MergeWorktreeBranch(ctx, root, "refs/heads/lane", false); err != nil {
+		t.Fatalf("refs/heads lane must merge: %v", err)
+	}
+}
