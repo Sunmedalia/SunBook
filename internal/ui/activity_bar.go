@@ -22,6 +22,16 @@ func (a *App) drawActivityBar() {
 		{"Remote", "activity.remote", "Remote-SSH: connect to remote hosts (Ctrl+Shift+R)"},
 		{"Agent", "activity.acp", "ACP Agent: native AI coding agent panel (Ctrl+Shift+A)"},
 	}
+	if a.inADEMode() {
+		entries = []struct{ view, id, hint string }{
+			{"Sessions", "activity.adeSessions", "Sessions & Lanes: active agent lanes and saved history"},
+			{"Explorer", "activity.explorer", "Explorer (Ctrl+Shift+E)"},
+			{"Search", "activity.search", "Search workspace (Ctrl+Shift+F)"},
+			{"Git", "activity.git", "Source Control (Ctrl+Shift+G)"},
+			{"Plugins", "activity.plugins", "Plugins: install, run and manage extensions (Ctrl+Shift+X)"},
+			{"Remote", "activity.remote", "Remote-SSH: connect to remote hosts (Ctrl+Shift+R)"},
+		}
+	}
 	for i, entry := range entries {
 		tile := rect{r.X, r.Y + i*3, r.W, 3}
 		if tile.Y+tile.H > r.Y+r.H {

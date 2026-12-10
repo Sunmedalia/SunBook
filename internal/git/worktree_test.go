@@ -855,3 +855,61 @@ func TestLaneMustBeExistingLocalBranch(t *testing.T) {
 		t.Fatalf("refs/heads lane must merge: %v", err)
 	}
 }
+
+func TestRemoveWorktreeWithOptionsForceWorktreeKeepsUnmergedBranch(t *testing.T) {
+	ctx, root := repository(t)
+	writeFile(t, root, "a.txt", "base\n")
+	commitAll(t, root, "base")
+
+	target := filepath.Join(t.TempDir(), "wt-unmerged")
+	wt, err := AddWorktree(ctx, root, target, "feat/unmerged-commit", "main")
+	if err != nil {
+		t.Fatalf("AddWorktree: %v", err)
+	}
+	// Make a unique unmerged commit AND an uncommitted dirty file in the worktree.
+	writeFile(t, wt.Path, "unique.txt", "unmerged commit content\n")
+	commitAll(t, wt.Path, "unique unmerged commit")
+	writeFile(t, wt.Path, "dirty.tmp", "uncommitted work\n")
+
+	// Force-removing the dirty worktree with ForceDeleteBranch=false must remove the
+	// worktree directory, return *WorktreeBranchDeleteError, and KEEP the unmerged branch.
+	err = RemoveWorktreeWithOptions(ctx, root, wt.Path, RemoveWorktreeOptions{
+		ForceWorktree:     true,
+		DeleteBranch:      true,
+		ForceDeleteBranch: false,
+	})
+	var branchErr *WorktreeBranchDeleteError
+	if !errors.As(err, &branchErr) {
+		t.Fatalf("expected *WorktreeBranchDeleteError, got %v", err)
+	}
+	if branchErr.Branch != "feat/unmerged-commit" {
+		t.Fatalf("expected branch feat/unmerged-commit in error, got %q", branchErr.Branch)
+	}
+	if _, statErr := os.Stat(wt.Path); !os.IsNotExist(statErr) {
+		t.Fatalf("expected worktree directory to be removed, statErr=%v", statErr)
+	}
+	branches := mustRun(t, ctx, root, "branch", "--list", "feat/unmerged-commit")
+	if !strings.Contains(branches, "feat/unmerged-commit") {
+		t.Fatalf("expected unmerged branch to be preserved, git branch output=%q", branches)
+	}
+
+	// Explicit ForceDeleteBranch=true on another dirty unmerged worktree deletes the branch.
+	target2 := filepath.Join(t.TempDir(), "wt-force-branch")
+	wt2, err := AddWorktree(ctx, root, target2, "feat/force-del", "main")
+	if err != nil {
+		t.Fatalf("AddWorktree 2: %v", err)
+	}
+	writeFile(t, wt2.Path, "unique2.txt", "unmerged\n")
+	commitAll(t, wt2.Path, "unmerged 2")
+	writeFile(t, wt2.Path, "dirty2.tmp", "dirty\n")
+	if err := RemoveWorktreeWithOptions(ctx, root, wt2.Path, RemoveWorktreeOptions{
+		ForceWorktree:     true,
+		DeleteBranch:      true,
+		ForceDeleteBranch: true,
+	}); err != nil {
+		t.Fatalf("expected ForceDeleteBranch=true to delete unmerged branch, got %v", err)
+	}
+	if got := mustRun(t, ctx, root, "branch", "--list", "feat/force-del"); strings.TrimSpace(got) != "" {
+		t.Fatalf("expected branch feat/force-del to be deleted, got %q", got)
+	}
+}

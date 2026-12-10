@@ -214,18 +214,20 @@ func (a *App) applyACPModeChoice(modeID, modeName string) {
 		defer cancel()
 		err := cl.SetMode(ctx, sid, modeID)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
-				return
-			}
-			if err != nil {
-				a.notify("Switch mode failed: " + err.Error())
-				return
-			}
-			if a.acp.modes != nil {
-				a.acp.modes.CurrentModeID = modeID
-			}
-			a.notify("Mode: " + modeName)
-			a.invalidate()
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq {
+					return
+				}
+				if err != nil {
+					a.notify("Switch mode failed: " + err.Error())
+					return
+				}
+				if a.acp.modes != nil {
+					a.acp.modes.CurrentModeID = modeID
+				}
+				a.notify("Mode: " + modeName)
+				a.invalidate()
+			})
 		})
 	}()
 }
@@ -307,33 +309,35 @@ func (a *App) applyACPConfigOption(configID, configName, value, valueLabel strin
 		defer cancel()
 		res, err := cl.SetConfigOption(ctx, sid, configID, value)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
-				return
-			}
-			if err != nil {
-				a.notify(fmt.Sprintf("Set %s failed: %v", configName, err))
-				return
-			}
-			if len(res.ConfigOptions) > 0 {
-				a.acp.configOptions = res.ConfigOptions
-			} else {
-				for i := range a.acp.configOptions {
-					if a.acp.configOptions[i].ID == configID {
-						a.acp.configOptions[i].CurrentValue = value
-						break
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq {
+					return
+				}
+				if err != nil {
+					a.notify(fmt.Sprintf("Set %s failed: %v", configName, err))
+					return
+				}
+				if len(res.ConfigOptions) > 0 {
+					a.acp.configOptions = res.ConfigOptions
+				} else {
+					for i := range a.acp.configOptions {
+						if a.acp.configOptions[i].ID == configID {
+							a.acp.configOptions[i].CurrentValue = value
+							break
+						}
 					}
 				}
-			}
-			// Keep st.modes aligned if the agent represents mode via a config option.
-			if strings.EqualFold(configID, "mode") && a.acp.modes != nil {
-				a.acp.modes.CurrentModeID = value
-			}
-			disp := valueLabel
-			if disp == "" {
-				disp = value
-			}
-			a.notify(configName + ": " + disp)
-			a.invalidate()
+				// Keep st.modes aligned if the agent represents mode via a config option.
+				if strings.EqualFold(configID, "mode") && a.acp.modes != nil {
+					a.acp.modes.CurrentModeID = value
+				}
+				disp := valueLabel
+				if disp == "" {
+					disp = value
+				}
+				a.notify(configName + ": " + disp)
+				a.invalidate()
+			})
 		})
 	}()
 }
@@ -394,18 +398,20 @@ func (a *App) applyACPModelChoice(modelID, modelName string) {
 		defer cancel()
 		err := cl.SetModel(ctx, sid, modelID)
 		a.post(func() {
-			if a.acp == nil || a.acp.connectSeq != seq {
-				return
-			}
-			if err != nil {
-				a.notify("Switch model failed: " + err.Error())
-				return
-			}
-			if a.acp.models != nil {
-				a.acp.models.CurrentModelID = modelID
-			}
-			a.notify("Model: " + modelName)
-			a.invalidate()
+			a.withACPSession(st, func() {
+				if a.acp == nil || a.acp.connectSeq != seq {
+					return
+				}
+				if err != nil {
+					a.notify("Switch model failed: " + err.Error())
+					return
+				}
+				if a.acp.models != nil {
+					a.acp.models.CurrentModelID = modelID
+				}
+				a.notify("Model: " + modelName)
+				a.invalidate()
+			})
 		})
 	}()
 }

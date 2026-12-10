@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -798,6 +799,16 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 	acpAutoSave := a.cfg.AgentReview.EffectiveAutoSaveOnReject()
 	acpAutoCtx := a.cfg.AgentReview.EffectiveAutoAttachContext()
 
+	workspaceMode := a.cfg.EffectiveWorkspaceMode()
+	adeDefaultStage := a.cfg.ADE.EffectiveDefaultStage()
+	adeAutoSwitch := a.cfg.ADE.EffectiveAutoSwitchReview()
+	adeDefaultMux := a.cfg.ADE.EffectiveDefaultMuxLayout()
+	adeMaxLanes := a.cfg.ADE.EffectiveMaxActiveLanes()
+	adeRatioPct := int(math.Round(a.cfg.ADE.EffectiveAgentRatio() * 100))
+	defADERatioPct := int(math.Round(config.DefaultADEAgentRatio * 100))
+	adeShowSidebar := a.cfg.ADE.EffectiveShowSessionsSidebar()
+	adeWorktreeBaseDir := a.cfg.ADE.EffectiveWorktreeBaseDir()
+
 	probeShell := a.cfg.EffectiveToolProbeShell()
 	detectMason := a.cfg.EffectiveToolDetectMason()
 	toolsGHProxy := a.cfg.EffectiveToolsUseGHProxy()
@@ -1413,6 +1424,165 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			OnReset:      func() { a.setACPAutoAttachContext(true) },
 		},
 		{
+			ID:           "workspaceMode",
+			Category:     settingsCatCodeAI,
+			Label:        "Workspace Mode (IDE / ADE)",
+			Search:       "workspaceMode workspace mode ide ade agentic development environment startup last",
+			ConfigKey:    "workspaceMode",
+			Description:  "Default top-level workbench mode on startup: classic code-first IDE, Agentic Development Environment (ADE), or restore whichever mode was last active in each workspace.",
+			Note:         "Switch live at any time with Alt+Shift+A or Ctrl+K A, or override per launch with --ade / --ide.",
+			CommandID:    "view.toggleADE",
+			Kind:         settingEnum,
+			Detail:       workspaceMode,
+			DefaultLabel: config.WorkspaceModeIDE,
+			Modified:     workspaceMode != config.WorkspaceModeIDE,
+			StringValue:  workspaceMode,
+			Options: []settingsEnumOption{
+				{Value: config.WorkspaceModeIDE, Label: "IDE", Description: "Classic code-first editor workbench (default)"},
+				{Value: config.WorkspaceModeADE, Label: "ADE", Description: "Agent-first workbench with multi-lane multiplexing and right Context Stage"},
+				{Value: config.WorkspaceModeLast, Label: "Last", Description: "Restore the last active mode saved in each workspace session"},
+			},
+			SecondaryActions: []settingsSecondaryAction{
+				{ID: "toggleADEModeNow", Label: "Switch Mode Now", Hint: "Toggle IDE / ADE mode immediately (Alt+Shift+A)", Run: a.toggleADEMode},
+			},
+			OnSetString: a.setWorkspaceMode,
+			OnReset:     func() { a.setWorkspaceMode(config.WorkspaceModeIDE) },
+		},
+		{
+			ID:           "adeDefaultStage",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Default Right Stage",
+			Search:       "ade defaultStage stage overview review code terminal context",
+			ConfigKey:    "ade.defaultStage",
+			Description:  "Default view opened in the Right Context Stage when entering ADE Mode without pending review diffs.",
+			Kind:         settingEnum,
+			Detail:       adeDefaultStage,
+			DefaultLabel: config.ADEStageOverview,
+			Modified:     adeDefaultStage != config.ADEStageOverview,
+			StringValue:  adeDefaultStage,
+			Options: []settingsEnumOption{
+				{Value: config.ADEStageOverview, Label: "Overview", Description: "Mission control showing active lanes, plan, diffs, diagnostics, and tools"},
+				{Value: config.ADEStageReview, Label: "Review", Description: "Multi-file Agent Diff Review stage"},
+				{Value: config.ADEStageCode, Label: "Code", Description: "Multi-pane Code Editor stage"},
+				{Value: config.ADEStageTerminal, Label: "Terminal", Description: "Integrated PTY Terminal stage"},
+			},
+			OnSetString: a.setADEDefaultStage,
+			OnReset:     func() { a.setADEDefaultStage(config.ADEStageOverview) },
+		},
+		{
+			ID:           "adeAutoSwitchReview",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Auto-Switch to Review",
+			Search:       "ade autoSwitchReview review diff badge auto off edits",
+			ConfigKey:    "ade.autoSwitchReview",
+			Description:  "How the Right Context Stage reacts when an agent produces new file edits in ADE Mode.",
+			Kind:         settingEnum,
+			Detail:       adeAutoSwitch,
+			DefaultLabel: config.ADEAutoSwitchReviewBadge,
+			Modified:     adeAutoSwitch != config.ADEAutoSwitchReviewBadge,
+			StringValue:  adeAutoSwitch,
+			Options: []settingsEnumOption{
+				{Value: config.ADEAutoSwitchReviewBadge, Label: "Badge", Description: "Highlight the Review tab badge without interrupting the active stage (default)"},
+				{Value: config.ADEAutoSwitchReviewAuto, Label: "Auto", Description: "Automatically switch the Right Stage to Review when new edits arrive"},
+				{Value: config.ADEAutoSwitchReviewOff, Label: "Off", Description: "Do not auto-switch or prompt for review on new edits"},
+			},
+			OnSetString: a.setADEAutoSwitchReview,
+			OnReset:     func() { a.setADEAutoSwitchReview(config.ADEAutoSwitchReviewBadge) },
+		},
+		{
+			ID:           "adeDefaultMuxLayout",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Default Multi-Lane Layout",
+			Search:       "ade defaultMuxLayout mux multiplexer layout focused split-h split-v grid lanes",
+			ConfigKey:    "ade.defaultMuxLayout",
+			Description:  "Default viewport layout for the ADE Agent Multiplexer when working with concurrent agent lanes.",
+			Kind:         settingEnum,
+			Detail:       adeDefaultMux,
+			DefaultLabel: config.ADEMuxLayoutFocused,
+			Modified:     adeDefaultMux != config.ADEMuxLayoutFocused,
+			StringValue:  adeDefaultMux,
+			Options: []settingsEnumOption{
+				{Value: config.ADEMuxLayoutFocused, Label: "Focused", Description: "Single full-width active lane with tab switching (default)"},
+				{Value: config.ADEMuxLayoutSplitH, Label: "Split Horizontal", Description: "Two agent lanes side by side"},
+				{Value: config.ADEMuxLayoutSplitV, Label: "Split Vertical", Description: "Two agent lanes stacked vertically"},
+				{Value: config.ADEMuxLayoutGrid, Label: "Grid (2×2)", Description: "Up to four visible agent lanes in a 2×2 grid"},
+			},
+			OnSetString: a.setADEDefaultMuxLayout,
+			OnReset:     func() { a.setADEDefaultMuxLayout(config.ADEMuxLayoutFocused) },
+		},
+		{
+			ID:           "adeMaxActiveLanes",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Max Active Lanes",
+			Search:       "ade maxActiveLanes lanes concurrency limit multiplexer",
+			ConfigKey:    "ade.maxActiveLanes",
+			Description:  "Maximum number of concurrent ADE agent lanes allowed per workspace (1–12).",
+			Kind:         settingStepper,
+			Detail:       fmt.Sprintf("%d lanes", adeMaxLanes),
+			DefaultLabel: fmt.Sprintf("%d", config.DefaultADEMaxActiveLanes),
+			Modified:     adeMaxLanes != config.DefaultADEMaxActiveLanes,
+			IntValue:     adeMaxLanes,
+			IntMin:       config.MinADEMaxActiveLanes,
+			IntMax:       config.MaxADEMaxActiveLanes,
+			IntStep:      1,
+			IntUnit:      "lanes",
+			IntPresets:   []int{2, 4, 6, 8, 12},
+			OnSetInt:     a.setADEMaxActiveLanes,
+			OnReset:      func() { a.setADEMaxActiveLanes(config.DefaultADEMaxActiveLanes) },
+		},
+		{
+			ID:           "adeAgentRatio",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Agent Pane Width Ratio",
+			Search:       "ade agentRatio agent ratio width split stage divider percentage",
+			ConfigKey:    "ade.agentRatio",
+			Description:  "Default horizontal width percentage allocated to the Agent Multiplexer versus the Right Context Stage (25%–78%).",
+			Kind:         settingStepper,
+			Detail:       fmt.Sprintf("%d%%", adeRatioPct),
+			DefaultLabel: fmt.Sprintf("%d%%", defADERatioPct),
+			Modified:     adeRatioPct != defADERatioPct,
+			IntValue:     adeRatioPct,
+			IntMin:       int(math.Round(config.MinADEAgentRatio * 100)),
+			IntMax:       int(math.Round(config.MaxADEAgentRatio * 100)),
+			IntStep:      5,
+			IntUnit:      "%",
+			IntPresets:   []int{35, 45, 52, 60, 70},
+			OnSetInt:     a.setADEAgentRatioPercent,
+			OnReset:      func() { a.setADEAgentRatioPercent(defADERatioPct) },
+		},
+		{
+			ID:           "adeShowSessionsSidebar",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Show Sessions Sidebar",
+			Search:       "ade showSessionsSidebar sessions lanes sidebar toggle",
+			ConfigKey:    "ade.showSessionsSidebar",
+			Description:  "Show the Sessions & Lanes sidebar by default when entering ADE Mode.",
+			Kind:         settingToggle,
+			Detail:       onOff(adeShowSidebar),
+			DefaultLabel: "On",
+			Modified:     !adeShowSidebar,
+			BoolValue:    adeShowSidebar,
+			TrueLabel:    "On",
+			FalseLabel:   "Off",
+			OnToggle:     func() { a.setADEShowSessionsSidebar(!adeShowSidebar) },
+			OnReset:      func() { a.setADEShowSessionsSidebar(true) },
+		},
+		{
+			ID:           "adeWorktreeBaseDir",
+			Category:     settingsCatCodeAI,
+			Label:        "ADE: Worktree Base Directory…",
+			Search:       "ade worktreeBaseDir worktree base dir folder path git isolation",
+			ConfigKey:    "ade.worktreeBaseDir",
+			Description:  "Directory where isolated ADE Git worktrees are created (relative to workspace root or an absolute path without '..').",
+			Kind:         settingAction,
+			Detail:       adeWorktreeBaseDir,
+			DefaultLabel: config.DefaultADEWorktreeBaseDir,
+			Modified:     adeWorktreeBaseDir != config.DefaultADEWorktreeBaseDir,
+			PrimaryLabel: "Edit Path…",
+			OnOpen:       a.promptADEWorktreeBaseDir,
+			OnReset:      func() { a.setADEWorktreeBaseDir(config.DefaultADEWorktreeBaseDir) },
+		},
+		{
 			ID:           "toolsManager",
 			Category:     settingsCatToolsRemote,
 			Label:        "Tools & Language Servers…",
@@ -1990,6 +2160,114 @@ func (a *App) setACPAutoAttachContext(enabled bool) {
 	}
 	a.notify("ACP Auto-Attach Context: " + state)
 	a.refreshSettingsTab()
+}
+
+func (a *App) saveADEConfigNotice(msg string) {
+	if a.cfg.FilePath != "" {
+		if err := config.SaveADEConfig(a.cfg.FilePath, a.cfg.ADE); err != nil {
+			a.notify(msg + " (could not save: " + err.Error() + ")")
+			a.refreshSettingsTab()
+			return
+		}
+		a.notifyConfigChanged()
+	}
+	a.notify(msg)
+	a.refreshSettingsTab()
+}
+
+func (a *App) setWorkspaceMode(mode string) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if !config.ValidWorkspaceMode(norm) {
+		return
+	}
+	a.cfg.WorkspaceMode = norm
+	if a.cfg.FilePath != "" {
+		if err := config.SaveWorkspaceMode(a.cfg.FilePath, norm); err != nil {
+			a.notify("Workspace Mode " + norm + " (could not save: " + err.Error() + ")")
+			a.refreshSettingsTab()
+			return
+		}
+		a.notifyConfigChanged()
+	}
+	a.notify("Workspace Mode: " + norm)
+	a.refreshSettingsTab()
+}
+
+func (a *App) setADEDefaultStage(stage string) {
+	norm := strings.ToLower(strings.TrimSpace(stage))
+	if !config.ValidADEStage(norm) {
+		return
+	}
+	a.cfg.ADE.DefaultStage = norm
+	a.saveADEConfigNotice("ADE Default Stage: " + norm)
+}
+
+func (a *App) setADEAutoSwitchReview(mode string) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if !config.ValidADEAutoSwitchReview(norm) {
+		return
+	}
+	a.cfg.ADE.AutoSwitchReview = norm
+	if a.ade != nil {
+		a.ade.autoSwitchReview = norm
+	}
+	a.saveADEConfigNotice("ADE Auto-Switch to Review: " + norm)
+}
+
+func (a *App) setADEDefaultMuxLayout(layout string) {
+	norm := strings.ToLower(strings.TrimSpace(layout))
+	if !config.ValidADEMuxLayout(norm) {
+		return
+	}
+	a.cfg.ADE.DefaultMuxLayout = norm
+	a.saveADEConfigNotice("ADE Default Multi-Lane Layout: " + norm)
+}
+
+func (a *App) setADEMaxActiveLanes(n int) {
+	n = max(config.MinADEMaxActiveLanes, min(config.MaxADEMaxActiveLanes, n))
+	a.cfg.ADE.MaxActiveLanes = n
+	if a.adeMux != nil {
+		a.adeMux.maxLanes = n
+	}
+	a.saveADEConfigNotice(fmt.Sprintf("ADE Max Active Lanes: %d", n))
+}
+
+func (a *App) setADEAgentRatioPercent(pct int) {
+	minPct := int(math.Round(config.MinADEAgentRatio * 100))
+	maxPct := int(math.Round(config.MaxADEAgentRatio * 100))
+	pct = max(minPct, min(maxPct, pct))
+	ratio := float64(pct) / 100.0
+	a.cfg.ADE.AgentRatio = ratio
+	if a.ade != nil {
+		a.ade.agentRatio = clampADEAgentRatio(ratio)
+	}
+	a.invalidate()
+	a.saveADEConfigNotice(fmt.Sprintf("ADE Agent Width Ratio: %d%%", pct))
+}
+
+func (a *App) setADEShowSessionsSidebar(enabled bool) {
+	a.cfg.ADE.ShowSessionsSidebar = config.BoolPtr(enabled)
+	state := "off"
+	if enabled {
+		state = "on"
+	}
+	a.saveADEConfigNotice("ADE Sessions Sidebar: " + state)
+}
+
+func (a *App) promptADEWorktreeBaseDir() {
+	a.prompt("ADE Worktree Base Directory", a.cfg.ADE.EffectiveWorktreeBaseDir(), func(val string) {
+		a.setADEWorktreeBaseDir(val)
+	})
+}
+
+func (a *App) setADEWorktreeBaseDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if !config.ValidADEWorktreeBaseDir(dir) {
+		a.notify("Invalid worktreeBaseDir (must be non-empty and cannot contain '..')")
+		return
+	}
+	a.cfg.ADE.WorktreeBaseDir = filepath.Clean(dir)
+	a.saveADEConfigNotice("ADE Worktree Base Dir: " + a.cfg.ADE.WorktreeBaseDir)
 }
 
 func (a *App) setPluginGHProxy(enabled bool) {

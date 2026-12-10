@@ -40,10 +40,10 @@ func (a *App) enterReviewInlineEdit(targetRowIdx int) {
 		}
 		row = st.Rows[rowIdx]
 	}
-	if row.FileIdx < 0 || row.FileIdx >= len(st.Session.Files) {
+	rf, _ := a.reviewFileAt(row.FileIdx)
+	if rf == nil {
 		return
 	}
-	rf := st.Session.Files[row.FileIdx]
 	if rf.Binary {
 		a.notify("Cannot edit binary file in-place")
 		return

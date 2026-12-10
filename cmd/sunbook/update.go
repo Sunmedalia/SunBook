@@ -44,6 +44,9 @@ func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
 			ActiveAgents:       item.ActiveAgents,
 			PendingPermissions: item.PendingPermissions,
 			PendingReviews:     item.PendingReviews,
+			WorkspaceMode:      item.WorkspaceMode,
+			ActiveLanes:        item.ActiveLanes,
+			RunningLanes:       item.RunningLanes,
 			StartedAt:          item.StartedAt,
 			SafeShutdown:       item.SafeShutdown,
 			IdleShutdown:       item.IdleShutdown,
@@ -128,6 +131,9 @@ func daemonBusyReason(info daemon.Info) string {
 	}
 	if info.PendingPermissions > 0 {
 		parts = append(parts, fmt.Sprintf("%d pending permission(s)", info.PendingPermissions))
+	}
+	if info.RunningLanes > 0 {
+		parts = append(parts, fmt.Sprintf("%d running agent lane(s)", info.RunningLanes))
 	}
 	return strings.Join(parts, ", ")
 }

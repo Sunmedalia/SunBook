@@ -152,11 +152,16 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 	case "pluginPreview":
 		a.focus = "markdown"
 	case "acp":
-		a.focus = "acp"
-		if a.acp != nil {
-			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))
-			a.acp.autoFollow = *bar.Top >= maxTop
+		if bar.PaneID > 0 && a.adeMux != nil && bar.PaneID != a.adeMux.activeLaneID {
+			a.switchADELane(bar.PaneID)
 		}
+		a.focus = "acp"
+		if st := a.acpStateForCopyPane(bar.PaneID); st != nil {
+			maxTop := max(0, st.totalLines-max(1, st.bodyRect.H))
+			st.autoFollow = *bar.Top >= maxTop
+		}
+	case "adeOverview":
+		a.focus = "adeOverview"
 	case "settingsList", "settingsDetail":
 		if bar.PaneID != 0 {
 			if p := a.findPane(bar.PaneID); p != nil {
@@ -214,9 +219,9 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 		return
 	}
 	if bar.Kind == "acp" {
-		if a.acp != nil {
-			maxTop := max(0, a.acp.totalLines-max(1, a.acp.bodyRect.H))
-			a.acp.autoFollow = *bar.Top >= maxTop
+		if st := a.acpStateForCopyPane(bar.PaneID); st != nil {
+			maxTop := max(0, st.totalLines-max(1, st.bodyRect.H))
+			st.autoFollow = *bar.Top >= maxTop
 		}
 		return
 	}

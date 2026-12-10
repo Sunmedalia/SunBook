@@ -264,6 +264,8 @@ type Config struct {
 	DefaultAgent               string                               `json:"defaultAgent,omitempty"`
 	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
 	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
+	WorkspaceMode              string                               `json:"workspaceMode,omitempty"` // "ide" (default) | "ade" | "last"
+	ADE                        ADEConfig                            `json:"ade,omitempty"`
 	AgentSecrets               map[string]string                    `json:"-"`
 	AgentMCPSecrets            map[string]BoundMCPSecret            `json:"-"`
 	// LoadWarnings collects non-fatal problems found while loading (for example a
@@ -287,7 +289,7 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, Agents: DefaultAgents(), NativeAgent: DefaultNativeAgentConfig(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
+	}, Agents: DefaultAgents(), NativeAgent: DefaultNativeAgentConfig(), WorkspaceMode: WorkspaceModeIDE, ADE: DefaultADEConfig(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -477,6 +479,7 @@ func Load(path string) (Config, error) {
 	if err = c.normalizeSSH(); err != nil {
 		return c, err
 	}
+	c.normalizeADE()
 	if err = validateToolsMap("tools", c.Tools, false); err != nil {
 		return c, err
 	}

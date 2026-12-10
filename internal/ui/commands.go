@@ -72,7 +72,12 @@ func (a *App) registerCommands() {
 		{"plugins.selectedRemove", "Plugins: Remove Selected Plugin…", "", a.selectedPluginRemove},
 		{"plugins.selectedDetails", "Plugins: Open Plugin Menu", "", a.pluginDetails},
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
-		{"app.settings", "Preferences: Settings…", "", a.settings},
+		{"app.settings", "Preferences: Settings…", "", func() {
+			if a.inADEMode() {
+				a.adeEnsureStage(adeStageCode)
+			}
+			a.settings()
+		}},
 		{"app.openConfig", "Preferences: Open config.json", "", func() { a.openConfigJSON(false) }},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
@@ -349,8 +354,37 @@ func (a *App) registerCommands() {
 		{"review.rejectAll", "Agent Review: Reject All Changes", "", a.reviewRejectAll},
 		{"review.toggleMode", "Agent Review: Toggle Unified / Side-by-Side", "", a.reviewToggleViewMode},
 		{"review.close", "Agent Review: Close Review", "", a.closeAgentReview},
+		{"view.toggleADE", "View: Toggle ADE Mode (IDE ↔ ADE)", "alt+shift+a", a.toggleADEMode},
+		{"view.modeADE", "View: Switch to ADE Mode", "", a.enterADEMode},
+		{"view.modeIDE", "View: Switch to IDE Mode", "", a.exitADEMode},
+		{"ade.newLane", "ADE: New Agent Lane (Shared Workspace)", "", a.adeNewSharedLane},
+		{"ade.closeLane", "ADE: Close Active Agent Lane", "", a.adeCloseActiveLane},
+		{"ade.nextLane", "ADE: Next Agent Lane", "", func() { a.stepADELane(1) }},
+		{"ade.prevLane", "ADE: Previous Agent Lane", "", func() { a.stepADELane(-1) }},
+		{"ade.switchLane1", "ADE: Switch to Agent Lane 1", "alt+1", func() { a.adeSwitchLaneSlot(1) }},
+		{"ade.switchLane2", "ADE: Switch to Agent Lane 2", "alt+2", func() { a.adeSwitchLaneSlot(2) }},
+		{"ade.switchLane3", "ADE: Switch to Agent Lane 3", "alt+3", func() { a.adeSwitchLaneSlot(3) }},
+		{"ade.switchLane4", "ADE: Switch to Agent Lane 4", "alt+4", func() { a.adeSwitchLaneSlot(4) }},
+		{"ade.switchLane5", "ADE: Switch to Agent Lane 5", "alt+5", func() { a.adeSwitchLaneSlot(5) }},
+		{"ade.switchLane6", "ADE: Switch to Agent Lane 6", "alt+6", func() { a.adeSwitchLaneSlot(6) }},
+		{"ade.cycleLayout", "ADE: Cycle Multi-Lane Layout (Focused / Split / Grid)", "alt+shift+s", a.cycleADEMuxLayout},
+		{"ade.toggleLaneZoom", "ADE: Toggle Maximize Active Lane", "", a.toggleADELaneZoom},
+		{"ade.toggleStage", "ADE: Toggle Right Context Stage", "", a.toggleADEStage},
+		{"ade.toggleStagePin", "ADE: Pin / Unpin Right Stage", "", a.toggleADEStagePin},
+		{"ade.stageReview", "ADE: Show Review Stage", "ctrl+k 1", func() { a.adeCommandStage(adeStageReview) }},
+		{"ade.stageCode", "ADE: Show Code Stage", "ctrl+k 2", func() { a.adeCommandStage(adeStageCode) }},
+		{"ade.stageTerminal", "ADE: Show Terminal Stage", "ctrl+k 3", func() { a.adeCommandStage(adeStageTerminal) }},
+		{"ade.stageOverview", "ADE: Show Overview Stage", "ctrl+k 4", func() { a.adeCommandStage(adeStageOverview) }},
+		{"ade.reviewFilterLane", "ADE Review: Toggle Current Lane / All Lanes Filter", "", a.toggleReviewLaneFilter},
+		{"activity.adeSessions", "Activity: Toggle ADE Sessions & Lanes", "", func() { a.toggleSidebarView("Sessions") }},
+		{"ade.sessions", "ADE: Focus Sessions & Lanes Sidebar", "", func() { a.showSidebar("Sessions") }},
+		{"ade.sessionsRefresh", "ADE: Refresh Saved Agent Sessions", "", func() { a.refreshADESessionsAsync(true); a.notify("Refreshing saved agent sessions…") }},
+		{"ade.sessionsClearFilter", "ADE: Clear Sessions Filter", "", func() { a.setADESessionsFilter("") }},
+		{"ade.newWorktreeLane", "ADE: New Worktree Agent Lane…", "", a.adeNewWorktreeLanePrompt},
+		{"ade.manageWorktrees", "ADE: Manage Worktree Lanes…", "", a.adeManageWorktrees},
+		{"ade.broadcast", "ADE: Broadcast Prompt to Multiple Lanes…", "", a.openADEBroadcastModal},
 	}
-	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
+	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh", "ctrl+k a": "view.toggleADE"}
 	for _, c := range a.commands {
 		if c.Key != "" {
 			a.bindings[c.Key] = c.ID
@@ -1069,6 +1103,10 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "remoteFilter" {
 		a.insertRemoteFilter(s)
+		return
+	}
+	if a.focus == "adeSessionsFilter" {
+		a.insertADESessionsFilter(s)
 		return
 	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {

@@ -19,6 +19,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器与 AI Agen
 
 | 领域 | 亮点能力 |
 | --- | --- |
+| **ADE 模式与多路复用** | 一键在经典 **IDE** 与 **ADE（Agentic Development Environment）** 工作台间无损切换（`Alt+Shift+A` / `Ctrl+K A` / 顶栏 `[ IDE \| ✦ ADE ]` / `--ade` 启动参数）；支持 **多路异构 Agent 并发执行（Execution Mux）**、**Focused / Split / 2×2 Grid 多路分屏视口（`Alt+1..6`、`Alt+Shift+S`、`Ctrl+K M`）**、跨路统一权限审批中心（`Ctrl+K P`）、**Git Worktree 强隔离并行 Lane**、多路 **Broadcast** 对比、`Sessions & Lanes` 侧栏以及零状态重复的右侧 **Context Stage（Review / Code / Terminal / Overview）** |
 | **原生 AI Agent 与审阅** | 内置纯 Go **Native Coding Agent & Harness**（支持 Anthropic / OpenAI / Gemini / DeepSeek / Ollama、多模式、流式思考链、分类工具卡片、分栏历史会话、5 标签配置中心、多作用域 **Skills**、完整 **MCP Tools/Resources/Prompts**、检查点回滚、Hooks 与 `--agent-run`/`--acp-serve`）以及 **ACP v1** 客户端（`Ctrl+Shift+A`，支持 Claude Code / Gemini CLI / Codex / OpenCode / Goose 预设、上下文芯片、`@`/`/` 注入与独立 FIFO 权限审批浮层 `Ctrl+K P`）；**多文件 Diff 审阅流**（`Ctrl+K R`）集中审阅 Agent 与 Git 改动，支持逐块/逐文件 Accept/Reject/Undo、就地编辑（`i`）与冲突解决 |
 | **现代编辑与视口增强** | AVL Piece Tree + 纯 Go 增量 Tree-sitter（11 种语言，最大 16 MiB）+ `.editorconfig`；非阻塞右上角浮动查找/替换（`Ctrl+F`/`Ctrl+H`、正则实时预览、多光标全选 `Alt+Enter`）、**Tree-sitter Sticky Scroll**、**滚动条 Overview Ruler**、软换行（`Alt+Z`）、代码折叠、多光标、嵌套分屏、自动配对与会话恢复 |
 | **Multi-LSP 与工具链** | 支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
@@ -104,6 +105,8 @@ make build
 
 ```sh
 sunbook .                                       # 打开当前工作区（macOS/Linux 默认启用项目守护进程）
+sunbook --ade .                                 # 以 ADE（Agentic Development Environment）多路工作台模式启动
+sunbook --ide .                                 # 强制以经典 IDE 模式启动（覆盖 workspaceMode 配置）
 sunbook path/to/main.go                         # 打开文件，以其父目录作为工作区
 sunbook --remote ssh://user@host/path/to/repo    # 通过 SSH 连接远程主机（自动部署 server）
 sunbook ssh://devbox/srv/app                    # 快捷 URI 形式（读取 ~/.ssh/config 别名）
@@ -129,6 +132,23 @@ sunbook --acp-serve                             # 将内置 Native Agent 作为�
 ## ACP Agent 与多文件 Diff 审阅
 
 SunBook 原生实现 **ACP（Agent Client Protocol）v1** 客户端与聚合式 **多文件 Agent Diff 审阅流**，统一承接原生 ACP Agent、内置终端内运行的外部 CLI Agent（Claude Code、Codex、Gemini CLI、OpenCode、Goose 等）以及工作区 Git 改动。
+
+### ADE 模式与多路复用（`Alt+Shift+A` / `Ctrl+K A`）
+
+SunBook 提供 **ADE（Agentic Development Environment）** Agent 优先工作台模式，并与经典 IDE 模式共享同一套运行时状态——一键切换时运行中的 Agent 轮次、未保存编辑缓冲、终端 PTY、MCP 连接与权限审批队列全部无损保留：
+
+- **一键切换与启动参数**：点击顶栏 `[ IDE | ✦ ADE ]`、状态栏模式徽标，或按 `Alt+Shift+A` / `Ctrl+K A` 无损往返；命令行支持 `sunbook --ade` / `sunbook --ide`（并在附着后台守护进程时透传模式），配置文件支持 `"workspaceMode": "ide" | "ade" | "last"`。
+- **多路并发执行与多视口分屏（`adeMux`）**：
+  - 同时运行多路同构或异构 Agent Lane（Native + Claude Code / Codex / Gemini 等外部 ACP），后台静默续跑并在后台守护进程中受保护（`sunbook --list-daemons` 展示 `[ADE]` 与活跃/运行中 Lane 数）；
+  - 支持 **Focused（单路聚焦）** ↔ **Split（左右/上下 2 路）** ↔ **Grid（最多 4 路 2×2）** 布局切换（`Alt+Shift+S`），`Alt+1`–`Alt+6` 秒切 Lane、`Ctrl+K M` 单路临时最大化、拖拽分割线调比与多路独立 Content Copy Mode；
+  - 跨路统一权限审批浮层（`Ctrl+K P`）醒目标注来源 Lane / Worktree，审批后精准回投目标会话。
+- **Git Worktree 强隔离与多路广播**：
+  - **Shared Lane**（`+ New`）秒开共享工作区并内置跨路同文件写冲突护栏；
+  - **Worktree Lane**（`F1 → ADE: New Worktree Agent Lane…` / `+Wt`）自动在 `.worktrees/ade-<slug>` 创建独立分支、独立 Review 基线与绑定目录的终端，配套 `F1 → ADE: Manage Worktree Lanes…` 支持合并（Merge / Squash）、在 IDE 打开与脏工作树 fail-closed 安全清理；
+  - **Broadcast**（`F1 → ADE: Broadcast Prompt to Multiple Lanes…` / `Cast`）可将同一 Prompt 并发下发至勾选的多路 Lane 并自动展开分屏对照。
+- **`Sessions & Lanes` 侧栏与右侧 Context Stage 复用**：
+  - ADE 活动栏置顶 `Sessions` 侧栏，上半区实时管理所有 **ACTIVE LANES**（切路、`s` 加入分屏、`x` 关闭），下半区检索并 Resume / Fork / Rename / Delete 历史会话（`o` 在新 Lane 打开）；
+  - 右侧 **Context Stage** 原生复用 **Review**（支持 `Current Lane` / `All Lanes` 过滤）、**Code**（完整多窗格编辑器/LSP）、**Terminal**（PTY 终端）与 **Overview**（多路总览与 Plan/Checkpoints/MCP 面板），支持 Follow / `📌 Pin` 锁定。
 
 ### 内置 Native Coding Agent 与原生 ACP 客户端（`Ctrl+Shift+A`）
 
@@ -301,6 +321,9 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 | 快捷键 | 操作 |
 | --- | --- |
+| `Alt+Shift+A` / `Ctrl+K A` | 一键无损切换 IDE ↔ ADE（Agentic Development Environment）模式 |
+| `Alt+1`–`Alt+6` / `Alt+Shift+S` / `Ctrl+K M` | ADE 切换第 1–6 路 Lane / 切换 Focused·Split·Grid 分屏 / 单路 Zoom |
+| `Ctrl+K 1`–`4` | ADE 右侧 Stage 切换 Review / Code / Terminal / Overview |
 | `Ctrl+Shift+A` / `Ctrl+K P` | 打开或切换 ACP Agent 面板 / 展开待处理的权限审批浮层 |
 | `Ctrl+K R` | 打开多文件 Agent Diff 审阅视图（`n`/`p` 跳块，`y`/`r` 接受/拒绝，`u` 撤销，`i` 就地编辑，`b` 切基线，`v` 切分栏） |
 | `F12` / `Shift+F12` | 转到定义 / 查找引用 |

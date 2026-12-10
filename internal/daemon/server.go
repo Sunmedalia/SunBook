@@ -17,13 +17,14 @@ import (
 // AttachConnection carries an initialized remote screen ready to be installed
 // into the UI event loop.
 type AttachConnection struct {
-	Screen      tcell.Screen
-	ColorTTY    *terminal.ColorTty
-	RemoteTTY   *RemoteTty
-	TargetDir   string
-	TargetFile  string
-	ToolEnv     map[string]string
-	Multiplexer string
+	Screen        tcell.Screen
+	ColorTTY      *terminal.ColorTty
+	RemoteTTY     *RemoteTty
+	TargetDir     string
+	TargetFile    string
+	WorkspaceMode string
+	ToolEnv       map[string]string
+	Multiplexer   string
 }
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
@@ -37,6 +38,9 @@ type StateSnapshot struct {
 	ActiveAgents       int
 	PendingPermissions int
 	PendingReviews     int
+	WorkspaceMode      string
+	ActiveLanes        int
+	RunningLanes       int
 }
 
 // Server listens on a Unix domain socket and brokers client attach, ping, and
@@ -159,6 +163,13 @@ func (s *Server) UpdateState(st StateSnapshot) {
 	} else {
 		st.Root = s.state.Root
 	}
+	st.WorkspaceMode = NormalizeWorkspaceMode(st.WorkspaceMode)
+	if st.ActiveLanes < 0 {
+		st.ActiveLanes = 0
+	}
+	if st.RunningLanes < 0 {
+		st.RunningLanes = 0
+	}
 	s.state = st
 	if st.Attached && !wasAttached {
 		s.lastAttachedAt = time.Now().UTC()
@@ -190,6 +201,9 @@ func (s *Server) writeMetadataLocked() error {
 		ActiveAgents:       s.state.ActiveAgents,
 		PendingPermissions: s.state.PendingPermissions,
 		PendingReviews:     s.state.PendingReviews,
+		WorkspaceMode:      s.state.WorkspaceMode,
+		ActiveLanes:        s.state.ActiveLanes,
+		RunningLanes:       s.state.RunningLanes,
 	}
 	return WriteMetadata(s.metaPath, meta)
 }
@@ -213,6 +227,9 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		ActiveAgents:       st.ActiveAgents,
 		PendingPermissions: st.PendingPermissions,
 		PendingReviews:     st.PendingReviews,
+		WorkspaceMode:      st.WorkspaceMode,
+		ActiveLanes:        st.ActiveLanes,
+		RunningLanes:       st.RunningLanes,
 		StartedAt:          s.startedAt,
 		SafeShutdown:       true,
 		IdleShutdown:       true,
@@ -332,9 +349,9 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", st.Root, st.ForwardedPorts),
 				}
-			} else if st.ActiveAgents > 0 || st.PendingPermissions > 0 {
+			} else if st.ActiveAgents > 0 || st.PendingPermissions > 0 || st.RunningLanes > 0 {
 				err = &ShutdownRefusedError{
-					Message: fmt.Sprintf("cannot stop active daemon for %s: %d active ACP agent(s), %d pending permission(s)", st.Root, st.ActiveAgents, st.PendingPermissions),
+					Message: activeWorkRefusalMessage(st.Root, st.ActiveAgents, st.PendingPermissions, st.RunningLanes),
 				}
 			}
 		}
@@ -418,13 +435,14 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 		return
 	}
 	ac := AttachConnection{
-		Screen:      screen,
-		ColorTTY:    colorTTY,
-		RemoteTTY:   rt,
-		TargetDir:   CanonicalPath(hello.TargetDir),
-		TargetFile:  CanonicalPath(hello.TargetFile),
-		ToolEnv:     FilterToolEnv(hello.ToolEnv),
-		Multiplexer: string(clipboard.ParseMultiplexer(hello.Multiplexer)),
+		Screen:        screen,
+		ColorTTY:      colorTTY,
+		RemoteTTY:     rt,
+		TargetDir:     CanonicalPath(hello.TargetDir),
+		TargetFile:    CanonicalPath(hello.TargetFile),
+		WorkspaceMode: NormalizeWorkspaceMode(hello.WorkspaceMode),
+		ToolEnv:       FilterToolEnv(hello.ToolEnv),
+		Multiplexer:   string(clipboard.ParseMultiplexer(hello.Multiplexer)),
 	}
 	select {
 	case s.attachCh <- ac:

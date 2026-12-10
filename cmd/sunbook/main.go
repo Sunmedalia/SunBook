@@ -165,6 +165,8 @@ func run() (int, error) {
 	updateGHProxy := flag.Bool("gh-proxy", false, "use gh-proxy.com to accelerate release archive downloads (SHA256SUMS requires direct GitHub HTTPS unless a release signing public key is embedded)")
 	stopDaemons := flag.Bool("stop-daemons", false, "safely stop idle older background daemons after --update (also retries cleanup when already up to date)")
 	showVersion := flag.Bool("version", false, "print version")
+	adeMode := flag.Bool("ade", false, "start SunBook in ADE (Agentic Development Environment) mode")
+	ideMode := flag.Bool("ide", false, "start SunBook in IDE mode (overrides workspaceMode config)")
 	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
 
 	// Built-in Native Agent headless CLI & standard ACP v1 stdio server flags.
@@ -250,6 +252,20 @@ func run() (int, error) {
 		return 0, server.Ping(*serverSocket)
 	}
 
+	if *adeMode && *ideMode {
+		err := errors.New("--ade and --ide cannot be used together")
+		if *daemonServe {
+			daemon.SignalReady(*daemonReadyFD, err)
+		}
+		return 1, err
+	}
+	startupMode := ""
+	if *adeMode {
+		startupMode = config.WorkspaceModeADE
+	} else if *ideMode {
+		startupMode = config.WorkspaceModeIDE
+	}
+
 	if flag.NArg() > 1 {
 		err := fmt.Errorf("expected at most one file, directory, or ssh:// target")
 		if *daemonServe {
@@ -264,7 +280,7 @@ func run() (int, error) {
 	}
 
 	if *daemonServe {
-		return 0, runDaemonServer(cfgPath, *noSession, *daemonID, *daemonSock, *daemonMeta, *daemonReadyFD, flag.Arg(0))
+		return 0, runDaemonServer(cfgPath, *noSession, startupMode, *daemonID, *daemonSock, *daemonMeta, *daemonReadyFD, flag.Arg(0))
 	}
 	if *checkPlugin != "" {
 		dir, err := filepath.Abs(*checkPlugin)
@@ -372,12 +388,12 @@ func run() (int, error) {
 	}
 
 	if remoteTarget != nil || *noDaemon || *noSession || !daemon.Supported() {
-		return 0, runStandalone(cfg, posArg, remoteTarget)
+		return 0, runStandalone(cfg, posArg, remoteTarget, startupMode)
 	}
-	return runWithDaemon(cfgPath, posArg)
+	return runWithDaemon(cfgPath, posArg, startupMode)
 }
 
-func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target) error {
+func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target, startupMode string) error {
 	tty, err := tcell.NewDevTty()
 	if err != nil {
 		return err
@@ -405,6 +421,7 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 	if err != nil {
 		return err
 	}
+	app.ApplyStartupWorkspaceMode(startupMode)
 	if daemon.Supported() && cfg.FilePath != "" {
 		cfgPath := cfg.FilePath
 		app.SetConfigChangeNotifier(func(ctx context.Context) {
@@ -419,7 +436,7 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 	return app.Run()
 }
 
-func runWithDaemon(cfgPath string, targetArg string) (int, error) {
+func runWithDaemon(cfgPath string, targetArg string, startupMode string) (int, error) {
 	// Validate TTY availability before spawning a background daemon.
 	devTty, err := tcell.NewDevTty()
 	if err != nil {
@@ -468,6 +485,11 @@ func runWithDaemon(cfgPath string, targetArg string) (int, error) {
 				"--daemon-meta", metaPath,
 				"--config", cfgPath,
 			}
+			if startupMode == config.WorkspaceModeADE {
+				spawnArgs = append(spawnArgs, "--ade")
+			} else if startupMode == config.WorkspaceModeIDE {
+				spawnArgs = append(spawnArgs, "--ide")
+			}
 			if targetFile != "" {
 				spawnArgs = append(spawnArgs, targetFile)
 			} else {
@@ -480,7 +502,9 @@ func runWithDaemon(cfgPath string, targetArg string) (int, error) {
 			return 1, err
 		}
 
-		notice, attachErr = daemon.Attach(sockPath, targetDir, targetFile, devTty)
+		notice, attachErr = daemon.AttachWithOptions(sockPath, targetDir, targetFile, devTty, daemon.AttachOptions{
+			WorkspaceMode: startupMode,
+		})
 		if attachErr == nil {
 			break
 		}
@@ -500,7 +524,7 @@ func runWithDaemon(cfgPath string, targetArg string) (int, error) {
 	return notice.ExitCode, nil
 }
 
-func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath string, readyFD int, targetArg string) error {
+func runDaemonServer(cfgPath string, noSession bool, startupMode string, id, sockPath, metaPath string, readyFD int, targetArg string) error {
 	daemon.IgnoreSIGHUP()
 	if id == "" || sockPath == "" || metaPath == "" {
 		err := errors.New("missing internal daemon arguments")
@@ -547,6 +571,9 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				ActiveAgents:       snap.ActiveAgents,
 				PendingPermissions: snap.PendingPermissions,
 				PendingReviews:     snap.PendingReviews,
+				WorkspaceMode:      snap.WorkspaceMode,
+				ActiveLanes:        snap.ActiveLanes,
+				RunningLanes:       snap.RunningLanes,
 			})
 		},
 		OnShutdownBegin: func() {
@@ -585,6 +612,8 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 	srvMu.Lock()
 	srv = server
 	srvMu.Unlock()
+
+	app.ApplyStartupWorkspaceMode(startupMode)
 
 	server.SetShutdownHandlerWithOptions(func(force, idleOnly bool, timeout time.Duration) error {
 		err := app.RequestDaemonShutdownWithOptions(force, idleOnly, timeout)
@@ -635,6 +664,7 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 					Handle:        ac.RemoteTTY,
 					TargetDir:     ac.TargetDir,
 					TargetFile:    ac.TargetFile,
+					WorkspaceMode: ac.WorkspaceMode,
 					ToolEnv:       ac.ToolEnv,
 					Multiplexer:   ac.Multiplexer,
 				}
@@ -680,8 +710,12 @@ func runListDaemons(cfgPath string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tAGENTS\tROOT")
+	fmt.Fprintln(tw, "ID\tPID\tMODE\tSTATE\tDOCS\tTERMS\tPORTS\tLANES\tAGENTS\tROOT")
 	for _, info := range list {
+		mode := "IDE"
+		if info.WorkspaceMode == config.WorkspaceModeADE {
+			mode = "ADE"
+		}
 		state := "background"
 		if info.Attached {
 			state = "attached"
@@ -689,6 +723,10 @@ func runListDaemons(cfgPath string) error {
 		docs := fmt.Sprintf("%d", info.OpenDocs)
 		if info.DirtyDocs > 0 {
 			docs = fmt.Sprintf("%d (%d unsaved)", info.OpenDocs, info.DirtyDocs)
+		}
+		lanes := fmt.Sprintf("%d", info.ActiveLanes)
+		if info.RunningLanes > 0 {
+			lanes = fmt.Sprintf("%d (%d running)", info.ActiveLanes, info.RunningLanes)
 		}
 		agents := fmt.Sprintf("%d", info.ActiveAgents)
 		var extra []string
@@ -701,7 +739,7 @@ func runListDaemons(cfgPath string) error {
 		if len(extra) > 0 {
 			agents += " (" + strings.Join(extra, ", ") + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, agents, info.Root)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", info.ID, info.PID, mode, state, docs, info.Terminals, info.ForwardedPorts, lanes, agents, info.Root)
 	}
 	return tw.Flush()
 }

@@ -49,6 +49,8 @@ type File struct {
 	ContextLines       int
 	Source             Source
 	AgentName          string
+	LaneID             int
+	LaneTitle          string
 	UpdatedAt          time.Time
 
 	Hunks   []Hunk

@@ -260,6 +260,27 @@ func SaveAgentReview(path string, review AgentReviewConfig) error {
 	return saveSettings(path, map[string]any{"agentReview": review})
 }
 
+// SaveWorkspaceMode atomically persists the preferred top-level workspace mode
+// ("ide", "ade", or "last").
+func SaveWorkspaceMode(path, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if !ValidWorkspaceMode(mode) {
+		return fmt.Errorf("workspaceMode must be ide, ade, or last")
+	}
+	return saveSettings(path, map[string]any{"workspaceMode": mode})
+}
+
+// SaveADEConfig validates and atomically persists ADE mode configuration under
+// the top-level "ade" key, replacing the stored "ade" object (callers should
+// pass a complete ADEConfig, such as one loaded via Load).
+func SaveADEConfig(path string, cfg ADEConfig) error {
+	cleaned, err := validateADEConfigForSave(cfg)
+	if err != nil {
+		return err
+	}
+	return saveSettings(path, map[string]any{"ade": cleaned})
+}
+
 func SaveExtraPaths(path string, paths []string) error {
 	if paths == nil {
 		paths = []string{}

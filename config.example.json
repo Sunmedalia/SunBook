@@ -101,6 +101,16 @@
     "autoAttachContext": true,
     "defaultViewMode": "unified"
   },
+  "workspaceMode": "ide",
+  "ade": {
+    "defaultStage": "overview",
+    "autoSwitchReview": "badge",
+    "agentRatio": 0.52,
+    "defaultMuxLayout": "focused",
+    "maxActiveLanes": 6,
+    "showSessionsSidebar": true,
+    "worktreeBaseDir": ".worktrees"
+  },
   "nativeAgent": {
     "defaultProvider": "anthropic",
     "defaultModel": "claude-sonnet-4-5",
