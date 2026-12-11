@@ -150,16 +150,6 @@ func (m *modal) pluginStore() *pluginStoreModal {
 	return s
 }
 
-func (m *modal) agentHistory() *agentHistoryModal {
-	h, _ := modalContentAs[*agentHistoryModal](m)
-	return h
-}
-
-func (m *modal) agentConfig() *agentConfigModal {
-	c, _ := modalContentAs[*agentConfigModal](m)
-	return c
-}
-
 func (m *modal) openPicker() *openPicker {
 	o, _ := modalContentAs[*openPicker](m)
 	return o

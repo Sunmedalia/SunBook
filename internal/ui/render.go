@@ -80,14 +80,9 @@ func (a *App) layout() {
 	}
 	width := max(0, w-start)
 	workH := max(0, h-topChrome-bottomChrome)
-	if a.inADEMode() {
-		a.layoutADEWorkArea(start, topChrome, width, workH, h)
-	} else {
-		workW := a.reserveACPPanelWidth(start, topChrome, width, workH)
-		a.layoutWorkArea(rect{start, topChrome, workW, workH}, h)
-	}
+	a.layoutWorkArea(rect{start, topChrome, width, workH}, h)
 
-	if p := a.pluginPreview(); p != nil && (!a.inADEMode() || (a.ade.stageOpen && a.ade.stageTab == adeStageCode)) {
+	if p := a.pluginPreview(); p != nil {
 		ed := a.activeEditorPane()
 		host := a.editorArea
 		if ed != nil && !ed.Collapsed && ed.Rect.W > 0 && ed.Rect.H > 0 {
@@ -108,35 +103,14 @@ func (a *App) layout() {
 		a.rects[a.active] = p.SourceRect
 	}
 
-	if a.inADEMode() {
-		if sidebarFocus(a.focus) && side == 0 {
-			a.focus = "acpInput"
+	if sidebarFocus(a.focus) && side == 0 {
+		a.focus = a.activeEditorPaneFocus()
+	}
+	if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
+		if ed := a.activeEditorPane(); ed != nil {
+			a.activePaneID = ed.ID
 		}
-		if a.focus == "terminal" && (!a.ade.stageOpen || a.ade.stageTab != adeStageTerminal) {
-			a.focus = "acpInput"
-		}
-		if (a.focus == "editor" || a.focus == "diff" || a.focus == "settings" || a.focus == "settingsSearch" || a.focus == "markdown") && (!a.ade.stageOpen || a.ade.stageTab != adeStageCode) {
-			a.focus = "acpInput"
-		}
-		if a.focus == "adeOverview" && (!a.ade.stageOpen || a.ade.stageTab != adeStageOverview) {
-			a.focus = "acpInput"
-		}
-		if (a.focus == "agentReview" || a.focus == "agentReviewEdit") && (!a.ade.stageOpen || a.ade.stageTab != adeStageReview) {
-			a.focus = "acpInput"
-		}
-	} else {
-		if sidebarFocus(a.focus) && side == 0 {
-			a.focus = a.activeEditorPaneFocus()
-		}
-		if (a.focus == "acp" || a.focus == "acpInput") && (a.acp == nil || !a.acp.open || a.acp.panelRect.W == 0) {
-			a.focus = a.activeEditorPaneFocus()
-		}
-		if a.panelRect.H == 0 && (a.focus == "terminal" || a.focus == "problems") {
-			if ed := a.activeEditorPane(); ed != nil {
-				a.activePaneID = ed.ID
-			}
-			a.focus = a.activeEditorPaneFocus()
-		}
+		a.focus = a.activeEditorPaneFocus()
 	}
 }
 func (a *App) flushScreen() {
@@ -162,9 +136,7 @@ func (a *App) draw() {
 	a.resetFrameHitboxes()
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
-		a.closeACPDropdown()
 		a.clearPluginPopover()
-		a.clearADELayoutRects()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.flushScreen()
 		return
@@ -181,80 +153,54 @@ func (a *App) draw() {
 			a.put(a.sideRect.X+a.sideRect.W, y, 1, "│", a.base.Foreground(a.colors.border))
 		}
 	}
-	if a.inADEMode() {
-		a.drawADEWorkArea()
-	} else {
-		if a.comparing() {
-			if a.editorArea.H > 0 {
-				if !zenEditor {
-					a.fill(rect{a.editorArea.X, a.editorArea.Y, a.editorArea.W, 1}, a.chrome)
-					a.drawComparisonTabs(a.editorArea.X, a.editorArea.Y, a.editorArea.W)
-				}
-				a.drawComparison()
+	if a.comparing() {
+		if a.editorArea.H > 0 {
+			if !zenEditor {
+				a.fill(rect{a.editorArea.X, a.editorArea.Y, a.editorArea.W, 1}, a.chrome)
+				a.drawComparisonTabs(a.editorArea.X, a.editorArea.Y, a.editorArea.W)
 			}
-			for _, p := range a.visiblePanes() {
-				if rectsOverlap(p.Rect, a.editorArea) {
-					continue
-				}
-				switch p.Kind {
-				case paneEditor:
-					if !zenEditor && p.TabBarRect.H > 0 {
-						a.drawPaneTabs(p)
-					}
-					if p.HeaderRect.H > 0 {
-						a.drawPaneBreadcrumbsFor(p)
-					}
-					a.drawEditorPane(p)
-				case paneTerminal, paneProblems:
-					a.drawPanelPane(p)
-				}
+			a.drawComparison()
+		}
+		for _, p := range a.visiblePanes() {
+			if rectsOverlap(p.Rect, a.editorArea) {
+				continue
 			}
-		} else if a.reviewingAgent() {
-			if a.editorArea.H > 0 {
-				a.drawAgentReview()
-			}
-			for _, p := range a.visiblePanes() {
-				if rectsOverlap(p.Rect, a.editorArea) {
-					continue
+			switch p.Kind {
+			case paneEditor:
+				if !zenEditor && p.TabBarRect.H > 0 {
+					a.drawPaneTabs(p)
 				}
-				switch p.Kind {
-				case paneEditor:
-					if !zenEditor && p.TabBarRect.H > 0 {
-						a.drawPaneTabs(p)
-					}
-					if p.HeaderRect.H > 0 {
-						a.drawPaneBreadcrumbsFor(p)
-					}
-					a.drawEditorPane(p)
-				case paneTerminal, paneProblems:
-					a.drawPanelPane(p)
+				if p.HeaderRect.H > 0 {
+					a.drawPaneBreadcrumbsFor(p)
 				}
-			}
-		} else {
-			for _, p := range a.visiblePanes() {
-				switch p.Kind {
-				case paneEditor:
-					if !zenEditor && p.TabBarRect.H > 0 {
-						a.drawPaneTabs(p)
-					}
-					if a.settingsTabActiveInPane(p) {
-						a.drawSettingsTab(p)
-					} else if a.pluginPreview() != nil && p.ID == a.activeEditorID {
-						a.drawPluginSplitForPane(p)
-					} else {
-						if p.HeaderRect.H > 0 {
-							a.drawPaneBreadcrumbsFor(p)
-						}
-						a.drawEditorPane(p)
-					}
-				case paneTerminal, paneProblems:
-					a.drawPanelPane(p)
-				}
+				a.drawEditorPane(p)
+			case paneTerminal, paneProblems:
+				a.drawPanelPane(p)
 			}
 		}
-		a.drawPaneDividers()
-		a.drawACPPanel()
+	} else {
+		for _, p := range a.visiblePanes() {
+			switch p.Kind {
+			case paneEditor:
+				if !zenEditor && p.TabBarRect.H > 0 {
+					a.drawPaneTabs(p)
+				}
+				if a.settingsTabActiveInPane(p) {
+					a.drawSettingsTab(p)
+				} else if a.pluginPreview() != nil && p.ID == a.activeEditorID {
+					a.drawPluginSplitForPane(p)
+				} else {
+					if p.HeaderRect.H > 0 {
+						a.drawPaneBreadcrumbsFor(p)
+					}
+					a.drawEditorPane(p)
+				}
+			case paneTerminal, paneProblems:
+				a.drawPanelPane(p)
+			}
+		}
 	}
+	a.drawPaneDividers()
 	a.drawCopyModeBoundary()
 	a.drawTabDrop()
 	if !zenEditor {
@@ -327,31 +273,6 @@ func (a *App) draw() {
 		}
 		if a.focus == "gitLog" {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
-		}
-		if a.focus == "acpInput" {
-			if a.inADEMode() {
-				hint = "ADE Agent · Enter Send · Alt+1..6 Lanes · Alt+Shift+S Layout · Ctrl+K 1-4 Stage · Alt+Shift+A IDE"
-			} else {
-				hint = "Agent · Enter Send · Ctrl+J Newline · ↑/↓ History · @ Files/Skills/MCP · / Cmds · Tab Scroll · Esc Editor/Cancel"
-			}
-		}
-		if a.focus == "acp" {
-			hint = "Agent Transcript · ↑/↓ Scroll · Tab Cards · Enter Fold/Jump · t Thoughts · o Output · c Copy · h History · d Review · i Input"
-		}
-		if a.focus == "adeOverview" {
-			hint = "ADE Overview · ↑/↓ Scroll · r Review · c Code · t Terminal · F6 Next Panel · Esc Agent Input"
-		}
-		if a.focus == "adeSessions" {
-			hint = "Sessions & Lanes · Enter Switch/Resume · s Split · o New Lane · x Close · f Fork · F2/r Rename · d Delete · h Preview · / Filter"
-		}
-		if a.focus == "adeSessionsFilter" {
-			hint = "Sessions Filter · Type to filter lanes & history · Enter/↓ List · Ctrl+U Clear · Esc Clear/Back"
-		}
-		if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "editor") {
-			hint = "Agent Review · n/p Next/Prev Hunk · ]/[ File · y Accept · r Reject · i Edit In-Place · v Unified/Split · Esc Close"
-		}
-		if a.reviewingAgent() && a.focus == "agentReviewEdit" {
-			hint = "Agent Review (In-Place Edit) · Type to edit live buffer · Ctrl+Z Undo · Ctrl+S Save · Esc Return to Review"
 		}
 		if a.focus == "settings" {
 			hint = "Settings · ↑/↓ Select · Space/←/→ Change · Enter Open/Toggle · Tab/1-6 Category · / Search · m Modified · r Reset · e JSON · f Expand · Esc Close"

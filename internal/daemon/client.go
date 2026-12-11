@@ -15,9 +15,7 @@ import (
 )
 
 // AttachOptions configures optional per-attach overrides forwarded to the daemon.
-type AttachOptions struct {
-	WorkspaceMode string // optional: "ide" or "ade"
-}
+type AttachOptions struct{}
 
 // Attach connects to a running daemon socket and proxies devTty I/O and resize
 // events until the daemon detaches or exits. It always restores devTty before returning.
@@ -26,7 +24,7 @@ func Attach(sockPath, targetDir, targetFile string, devTty tcell.Tty) (DetachPay
 }
 
 // AttachWithOptions connects to a running daemon socket with optional per-attach
-// overrides (such as WorkspaceMode) and proxies devTty I/O and resize events
+// overrides and proxies devTty I/O and resize events
 // until the daemon detaches or exits. It always restores devTty before returning.
 func AttachWithOptions(sockPath, targetDir, targetFile string, devTty tcell.Tty, opts AttachOptions) (DetachPayload, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
@@ -42,7 +40,6 @@ func AttachWithOptions(sockPath, targetDir, targetFile string, devTty tcell.Tty,
 		Mode:            ModeAttach,
 		TargetDir:       CanonicalPath(targetDir),
 		TargetFile:      CanonicalPath(targetFile),
-		WorkspaceMode:   NormalizeWorkspaceMode(opts.WorkspaceMode),
 		Width:           ws.Width,
 		Height:          ws.Height,
 		PixelWidth:      ws.PixelWidth,

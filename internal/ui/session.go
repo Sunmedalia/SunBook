@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,14 +190,10 @@ func (a *App) saveSession() error {
 		flatTabs = append(flatTabs, tab)
 	}
 	if len(flatTabs) == 0 || layoutTree == nil {
-		if !a.inADEMode() {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			return nil
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		flatTabs = nil
-		layoutTree = nil
+		return nil
 	}
 
 	sess := workspaceSession{
@@ -213,29 +208,6 @@ func (a *App) saveSession() error {
 		Split:        a.split,
 		SplitRatio:   a.splitRatio,
 		ActiveGroup:  a.active,
-	}
-	if a.ade != nil {
-		sess.ADEMode = a.ade.active
-		if a.ade.stageTab != "" {
-			sess.ADEStageTab = string(a.ade.stageTab)
-		}
-		stageOpen := a.ade.stageOpen
-		sess.ADEStageOpen = &stageOpen
-		if a.ade.agentRatio >= adeMinAgentRatio && a.ade.agentRatio <= adeMaxAgentRatio {
-			sess.ADEAgentRatio = a.ade.agentRatio
-		}
-		if a.ade.active {
-			sb := a.sidebar
-			sess.ADESidebar = &sb
-			sess.ADESidebarView = a.sidebarView
-		} else if a.ade.hasADEPrefs {
-			sb := a.ade.adeSidebar
-			sess.ADESidebar = &sb
-			sess.ADESidebarView = a.ade.adeSidebarView
-		}
-	}
-	if a.adeMux != nil {
-		sess.ADEMuxLayout = formatADEMuxLayout(a.adeMux.layout)
 	}
 	if a.views[0] != nil && a.views[0].Doc != nil && a.views[0].Doc.Path != "" {
 		sess.ActiveTab = a.views[0].Doc.Path
@@ -427,38 +399,7 @@ func (s workspaceSession) hasADEState() bool {
 		strings.TrimSpace(s.ADESidebarView) != ""
 }
 
-func (a *App) restoreADEFromSession(sess workspaceSession) {
-	a.applyADEConfigDefaults()
-	ade := a.ensureADE()
-	if st := strings.TrimSpace(sess.ADEStageTab); st != "" && config.ValidADEStage(st) {
-		ade.stageTab = parseADEStageTab(st)
-	}
-	if sess.ADEStageOpen != nil {
-		ade.stageOpen = *sess.ADEStageOpen
-	}
-	if sess.ADEAgentRatio > 0 && !math.IsNaN(sess.ADEAgentRatio) && !math.IsInf(sess.ADEAgentRatio, 0) {
-		ade.agentRatio = clampADEAgentRatio(sess.ADEAgentRatio)
-	}
-	if sess.ADESidebar != nil || strings.TrimSpace(sess.ADESidebarView) != "" {
-		ade.hasADEPrefs = true
-		if sess.ADESidebar != nil {
-			ade.adeSidebar = *sess.ADESidebar
-		}
-		if view := strings.TrimSpace(sess.ADESidebarView); view != "" {
-			ade.adeSidebarView = view
-		}
-	}
-	if lay := strings.TrimSpace(sess.ADEMuxLayout); lay != "" && config.ValidADEMuxLayout(lay) {
-		m := a.ensureADEMux()
-		m.layout = parseADEMuxLayout(lay)
-	}
-	if sess.ADEMode && !a.readOnly && a.cfg.EffectiveWorkspaceMode() == config.WorkspaceModeLast {
-		a.enterADEMode()
-		if sess.ADEStageOpen != nil && a.ade != nil {
-			a.ade.stageOpen = *sess.ADEStageOpen
-		}
-	}
-}
+func (a *App) restoreADEFromSession(sess workspaceSession) {}
 
 func (a *App) restoreSessionV1(sess workspaceSession) bool {
 	ws := a.workspace()

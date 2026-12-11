@@ -72,12 +72,7 @@ func (a *App) registerCommands() {
 		{"plugins.selectedRemove", "Plugins: Remove Selected Plugin…", "", a.selectedPluginRemove},
 		{"plugins.selectedDetails", "Plugins: Open Plugin Menu", "", a.pluginDetails},
 		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
-		{"app.settings", "Preferences: Settings…", "", func() {
-			if a.inADEMode() {
-				a.adeEnsureStage(adeStageCode)
-			}
-			a.settings()
-		}},
+		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.openConfig", "Preferences: Open config.json", "", func() { a.openConfigJSON(false) }},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
 		{"view.copyMode", "View: Toggle Content Copy Mode (select & copy inside content boxes)", "alt+m", a.toggleCopyMode},
@@ -316,75 +311,8 @@ func (a *App) registerCommands() {
 			a.notify("Detecting remote listening ports…")
 		}},
 		{"remote.toggleWatcher", "Remote-SSH: Toggle Remote File Watcher", "", a.toggleRemoteWatcher},
-		{"activity.acp", "Activity: Toggle ACP Agent Panel", "", a.toggleACPPanel},
-		{"acp.toggle", "ACP: Toggle Agent Panel", "ctrl+shift+a", a.toggleACPPanel},
-		{"acp.chooseAgent", "ACP: Select / Connect Agent…", "", a.chooseACPAgent},
-		{"acp.restart", "ACP: Restart / Reconnect Agent", "", a.restartACPSession},
-		{"acp.newSession", "ACP: New Session", "", a.newACPSession},
-		{"acp.cancel", "ACP: Cancel Current Turn", "", a.cancelACPTurn},
-		{"acp.mode", "ACP: Switch Session Mode…", "", a.chooseACPMode},
-		{"acp.configOption", "ACP: Session Options (Model / Effort / Config)…", "", a.chooseACPConfigOption},
-		{"acp.authenticate", "ACP: Authenticate Agent…", "", a.authenticateACPAgent},
-		{"acp.permission", "ACP: Show Pending Permission Request", "ctrl+k p", a.openACPPermissionOverlay},
-		{"acp.resetApprovals", "ACP: Reset Session Approval Rules", "", a.resetACPApprovals},
-		{"acp.logs", "ACP: View Agent Stderr Logs", "", a.showACPStderr},
-		{"acp.maximize", "ACP: Toggle Maximize Agent Panel", "", a.toggleACPMaximize},
-		{"acp.close", "ACP: Hide Agent Panel", "", a.closeACPPanel},
-		{"agent.configureNative", "Agent: Configure Native Agent (Providers / Harness / Skills / MCP)…", "", a.configureNativeAgent},
-		{"agent.chooseModel", "Agent: Select / Fetch Model…", "", a.chooseActiveNativeAgentModel},
-		{"agent.chooseEffort", "Agent: Select Reasoning Effort…", "", func() { a.chooseNativeAgentEffortModal(false) }},
-		{"agent.contextSettings", "Agent: Context Window & Auto-Compact…", "", a.openNativeAgentContextQuickMenu},
-		{"agent.sessions", "Agent: Session History (Search, Preview, Resume, Fork)…", "", a.chooseNativeAgentSessions},
-		{"agent.skills", "Agent: Manage Skills (Workspace & User)…", "", a.openAgentSkillsManager},
-		{"agent.mcp", "Agent: Manage MCP Servers (Tools / Resources / Prompts)…", "", a.openAgentMCPManager},
-		{"agent.toggleThoughts", "Agent: Toggle All Thinking Blocks", "", a.toggleAllACPThoughts},
-		{"agent.copySelected", "Agent: Copy Selected Transcript Block", "", a.copySelectedACPBlock},
-		{"agent.checkpoints", "Agent: Rewind to Checkpoint…", "", a.chooseNativeAgentCheckpoints},
-		{"agent.compact", "Agent: Compact Conversation Context", "", a.compactNativeAgentContext},
-		{"review.open", "Agent Review: Open Multi-File Diff Review", "ctrl+k r", a.openAgentReview},
-		{"review.workspace", "Agent Review: Review All Workspace Changes", "", a.openWorkspaceChangesReview},
-		{"review.snapshotBaseline", "Agent Review: Snapshot Pre-Edit Baseline", "", a.snapshotReviewBaseline},
-		{"review.baseline", "Agent Review: Switch Diff Baseline (Turn / HEAD / INDEX)", "", a.reviewCycleBaseline},
-		{"review.acceptHunk", "Agent Review: Accept Current Hunk", "", a.reviewAcceptCurrentHunk},
-		{"review.rejectHunk", "Agent Review: Reject Current Hunk", "", a.reviewRejectCurrentHunk},
-		{"review.acceptFile", "Agent Review: Accept Current File", "", a.reviewAcceptCurrentFile},
-		{"review.rejectFile", "Agent Review: Reject Current File", "", a.reviewRejectCurrentFile},
-		{"review.editHunk", "Agent Review: Edit Current Hunk In-Place", "", func() { a.enterReviewInlineEdit(-1) }},
-		{"review.acceptAll", "Agent Review: Accept All Changes", "", a.reviewAcceptAll},
-		{"review.rejectAll", "Agent Review: Reject All Changes", "", a.reviewRejectAll},
-		{"review.toggleMode", "Agent Review: Toggle Unified / Side-by-Side", "", a.reviewToggleViewMode},
-		{"review.close", "Agent Review: Close Review", "", a.closeAgentReview},
-		{"view.toggleADE", "View: Toggle ADE Mode (IDE ↔ ADE)", "alt+shift+a", a.toggleADEMode},
-		{"view.modeADE", "View: Switch to ADE Mode", "", a.enterADEMode},
-		{"view.modeIDE", "View: Switch to IDE Mode", "", a.exitADEMode},
-		{"ade.newLane", "ADE: New Agent Lane (Shared Workspace)", "", a.adeNewSharedLane},
-		{"ade.closeLane", "ADE: Close Active Agent Lane", "", a.adeCloseActiveLane},
-		{"ade.nextLane", "ADE: Next Agent Lane", "", func() { a.stepADELane(1) }},
-		{"ade.prevLane", "ADE: Previous Agent Lane", "", func() { a.stepADELane(-1) }},
-		{"ade.switchLane1", "ADE: Switch to Agent Lane 1", "alt+1", func() { a.adeSwitchLaneSlot(1) }},
-		{"ade.switchLane2", "ADE: Switch to Agent Lane 2", "alt+2", func() { a.adeSwitchLaneSlot(2) }},
-		{"ade.switchLane3", "ADE: Switch to Agent Lane 3", "alt+3", func() { a.adeSwitchLaneSlot(3) }},
-		{"ade.switchLane4", "ADE: Switch to Agent Lane 4", "alt+4", func() { a.adeSwitchLaneSlot(4) }},
-		{"ade.switchLane5", "ADE: Switch to Agent Lane 5", "alt+5", func() { a.adeSwitchLaneSlot(5) }},
-		{"ade.switchLane6", "ADE: Switch to Agent Lane 6", "alt+6", func() { a.adeSwitchLaneSlot(6) }},
-		{"ade.cycleLayout", "ADE: Cycle Multi-Lane Layout (Focused / Split / Grid)", "alt+shift+s", a.cycleADEMuxLayout},
-		{"ade.toggleLaneZoom", "ADE: Toggle Maximize Active Lane", "", a.toggleADELaneZoom},
-		{"ade.toggleStage", "ADE: Toggle Right Context Stage", "", a.toggleADEStage},
-		{"ade.toggleStagePin", "ADE: Pin / Unpin Right Stage", "", a.toggleADEStagePin},
-		{"ade.stageReview", "ADE: Show Review Stage", "ctrl+k 1", func() { a.adeCommandStage(adeStageReview) }},
-		{"ade.stageCode", "ADE: Show Code Stage", "ctrl+k 2", func() { a.adeCommandStage(adeStageCode) }},
-		{"ade.stageTerminal", "ADE: Show Terminal Stage", "ctrl+k 3", func() { a.adeCommandStage(adeStageTerminal) }},
-		{"ade.stageOverview", "ADE: Show Overview Stage", "ctrl+k 4", func() { a.adeCommandStage(adeStageOverview) }},
-		{"ade.reviewFilterLane", "ADE Review: Toggle Current Lane / All Lanes Filter", "", a.toggleReviewLaneFilter},
-		{"activity.adeSessions", "Activity: Toggle ADE Sessions & Lanes", "", func() { a.toggleSidebarView("Sessions") }},
-		{"ade.sessions", "ADE: Focus Sessions & Lanes Sidebar", "", func() { a.showSidebar("Sessions") }},
-		{"ade.sessionsRefresh", "ADE: Refresh Saved Agent Sessions", "", func() { a.refreshADESessionsAsync(true); a.notify("Refreshing saved agent sessions…") }},
-		{"ade.sessionsClearFilter", "ADE: Clear Sessions Filter", "", func() { a.setADESessionsFilter("") }},
-		{"ade.newWorktreeLane", "ADE: New Worktree Agent Lane…", "", a.adeNewWorktreeLanePrompt},
-		{"ade.manageWorktrees", "ADE: Manage Worktree Lanes…", "", a.adeManageWorktrees},
-		{"ade.broadcast", "ADE: Broadcast Prompt to Multiple Lanes…", "", a.openADEBroadcastModal},
 	}
-	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh", "ctrl+k a": "view.toggleADE"}
+	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
 		if c.Key != "" {
 			a.bindings[c.Key] = c.ID
@@ -586,21 +514,6 @@ Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
 Status bar >< badge      Open Remote-SSH menu / switch or close host
 Enter / Space (Remote)   Connect to host / expand recent remote folders
 n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
-
-AI AGENT PANEL
-Ctrl+Shift+A             Toggle AI Agent panel (focuses composer)
-Enter / Ctrl+J           Send prompt / insert newline (Shift+Enter also inserts newline)
-Up / Down (Composer)     Navigate wrapped lines or cycle prompt history
-@ / / (Composer)         Attach files, @selection, @diagnostics, @skill:, @mcp: or run /commands
-Shift+Tab (Composer)     Cycle Agent mode (Auto / Plan / Bypass)
-Footer pills (Click)     Switch Mode (dropdown), Model (live API fetch), Effort (dropdown), or Context
-Tab (Composer)           Move focus to transcript cards and scroll view
-i (Transcript)           Return focus to prompt composer
-Tab / Shift+Tab / n / p  Step through thinking, tool cards, or all transcript blocks
-Enter / Space (Card)     Expand/collapse thinking or tool card; jump to file location / Diff Review
-t / o / c / h / d / r    Toggle all thoughts / inspect tool output / copy block / history / review / restart
-Esc                      Cancel active agent turn, or return focus to editor
-Ctrl+K P / Ctrl+K R      Open pending permission prompt / multi-file Agent Diff Review
 
 COMPARISON
 Tab                      Switch comparison pane
@@ -1105,10 +1018,6 @@ func (a *App) paste(s string) {
 		a.insertRemoteFilter(s)
 		return
 	}
-	if a.focus == "adeSessionsFilter" {
-		a.insertADESessionsFilter(s)
-		return
-	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {
 		a.insertSearchPath(s)
 		return
@@ -1119,14 +1028,6 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "gitMessage" || a.focus == "gitFilter" {
 		a.insertGitInput(s)
-		return
-	}
-	if a.focus == "acpInput" {
-		a.acpInsertText(s)
-		return
-	}
-	if a.focus == "agentReviewEdit" {
-		a.reviewPasteText(s)
 		return
 	}
 	if a.focus == "settingsSearch" {

@@ -17,30 +17,23 @@ import (
 // AttachConnection carries an initialized remote screen ready to be installed
 // into the UI event loop.
 type AttachConnection struct {
-	Screen        tcell.Screen
-	ColorTTY      *terminal.ColorTty
-	RemoteTTY     *RemoteTty
-	TargetDir     string
-	TargetFile    string
-	WorkspaceMode string
-	ToolEnv       map[string]string
-	Multiplexer   string
+	Screen      tcell.Screen
+	ColorTTY    *terminal.ColorTty
+	RemoteTTY   *RemoteTty
+	TargetDir   string
+	TargetFile  string
+	ToolEnv     map[string]string
+	Multiplexer string
 }
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
 type StateSnapshot struct {
-	Root               string
-	Attached           bool
-	OpenDocs           int
-	DirtyDocs          int
-	Terminals          int
-	ForwardedPorts     int
-	ActiveAgents       int
-	PendingPermissions int
-	PendingReviews     int
-	WorkspaceMode      string
-	ActiveLanes        int
-	RunningLanes       int
+	Root           string
+	Attached       bool
+	OpenDocs       int
+	DirtyDocs      int
+	Terminals      int
+	ForwardedPorts int
 }
 
 // Server listens on a Unix domain socket and brokers client attach, ping, and
@@ -163,13 +156,6 @@ func (s *Server) UpdateState(st StateSnapshot) {
 	} else {
 		st.Root = s.state.Root
 	}
-	st.WorkspaceMode = NormalizeWorkspaceMode(st.WorkspaceMode)
-	if st.ActiveLanes < 0 {
-		st.ActiveLanes = 0
-	}
-	if st.RunningLanes < 0 {
-		st.RunningLanes = 0
-	}
 	s.state = st
 	if st.Attached && !wasAttached {
 		s.lastAttachedAt = time.Now().UTC()
@@ -184,26 +170,20 @@ func (s *Server) UpdateState(st StateSnapshot) {
 
 func (s *Server) writeMetadataLocked() error {
 	meta := Metadata{
-		ProtocolVersion:    ProtocolVersion,
-		ID:                 s.id,
-		PID:                os.Getpid(),
-		Root:               s.state.Root,
-		ConfigPath:         s.configPath,
-		SocketPath:         s.sockPath,
-		Version:            s.version,
-		StartedAt:          s.startedAt,
-		Attached:           s.state.Attached,
-		LastAttachedAt:     s.lastAttachedAt,
-		OpenDocs:           s.state.OpenDocs,
-		DirtyDocs:          s.state.DirtyDocs,
-		Terminals:          s.state.Terminals,
-		ForwardedPorts:     s.state.ForwardedPorts,
-		ActiveAgents:       s.state.ActiveAgents,
-		PendingPermissions: s.state.PendingPermissions,
-		PendingReviews:     s.state.PendingReviews,
-		WorkspaceMode:      s.state.WorkspaceMode,
-		ActiveLanes:        s.state.ActiveLanes,
-		RunningLanes:       s.state.RunningLanes,
+		ProtocolVersion: ProtocolVersion,
+		ID:              s.id,
+		PID:             os.Getpid(),
+		Root:            s.state.Root,
+		ConfigPath:      s.configPath,
+		SocketPath:      s.sockPath,
+		Version:         s.version,
+		StartedAt:       s.startedAt,
+		Attached:        s.state.Attached,
+		LastAttachedAt:  s.lastAttachedAt,
+		OpenDocs:        s.state.OpenDocs,
+		DirtyDocs:       s.state.DirtyDocs,
+		Terminals:       s.state.Terminals,
+		ForwardedPorts:  s.state.ForwardedPorts,
 	}
 	return WriteMetadata(s.metaPath, meta)
 }
@@ -213,26 +193,20 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 	st := s.state
 	s.stateMu.RUnlock()
 	return WelcomeResponse{
-		OK:                 ok,
-		Error:              errMsg,
-		ProtocolVersion:    ProtocolVersion,
-		ID:                 s.id,
-		PID:                os.Getpid(),
-		Root:               st.Root,
-		Attached:           st.Attached,
-		OpenDocs:           st.OpenDocs,
-		DirtyDocs:          st.DirtyDocs,
-		Terminals:          st.Terminals,
-		ForwardedPorts:     st.ForwardedPorts,
-		ActiveAgents:       st.ActiveAgents,
-		PendingPermissions: st.PendingPermissions,
-		PendingReviews:     st.PendingReviews,
-		WorkspaceMode:      st.WorkspaceMode,
-		ActiveLanes:        st.ActiveLanes,
-		RunningLanes:       st.RunningLanes,
-		StartedAt:          s.startedAt,
-		SafeShutdown:       true,
-		IdleShutdown:       true,
+		OK:              ok,
+		Error:           errMsg,
+		ProtocolVersion: ProtocolVersion,
+		ID:              s.id,
+		PID:             os.Getpid(),
+		Root:            st.Root,
+		Attached:        st.Attached,
+		OpenDocs:        st.OpenDocs,
+		DirtyDocs:       st.DirtyDocs,
+		Terminals:       st.Terminals,
+		ForwardedPorts:  st.ForwardedPorts,
+		StartedAt:       s.startedAt,
+		SafeShutdown:    true,
+		IdleShutdown:    true,
 	}
 }
 
@@ -349,10 +323,6 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", st.Root, st.ForwardedPorts),
 				}
-			} else if st.ActiveAgents > 0 || st.PendingPermissions > 0 || st.RunningLanes > 0 {
-				err = &ShutdownRefusedError{
-					Message: activeWorkRefusalMessage(st.Root, st.ActiveAgents, st.PendingPermissions, st.RunningLanes),
-				}
 			}
 		}
 		if err == nil {
@@ -435,14 +405,13 @@ func (s *Server) handleAttach(conn net.Conn, hello HelloRequest) {
 		return
 	}
 	ac := AttachConnection{
-		Screen:        screen,
-		ColorTTY:      colorTTY,
-		RemoteTTY:     rt,
-		TargetDir:     CanonicalPath(hello.TargetDir),
-		TargetFile:    CanonicalPath(hello.TargetFile),
-		WorkspaceMode: NormalizeWorkspaceMode(hello.WorkspaceMode),
-		ToolEnv:       FilterToolEnv(hello.ToolEnv),
-		Multiplexer:   string(clipboard.ParseMultiplexer(hello.Multiplexer)),
+		Screen:      screen,
+		ColorTTY:    colorTTY,
+		RemoteTTY:   rt,
+		TargetDir:   CanonicalPath(hello.TargetDir),
+		TargetFile:  CanonicalPath(hello.TargetFile),
+		ToolEnv:     FilterToolEnv(hello.ToolEnv),
+		Multiplexer: string(clipboard.ParseMultiplexer(hello.Multiplexer)),
 	}
 	select {
 	case s.attachCh <- ac:

@@ -198,9 +198,6 @@ func (a *App) syncWatchDirs() {
 			addDir(filepath.Dir(d.Path))
 		}
 	}
-	for _, hintDir := range a.reviewExtraWatchDirs() {
-		addDir(hintDir)
-	}
 	if a.root != "" {
 		for cur := filepath.Clean(a.root); ; {
 			addDir(cur)
@@ -381,13 +378,6 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			a.scheduleWatchGitRefresh()
 		}
 		a.scheduleWatchTreeRefresh()
-		if a.acp != nil {
-			a.acp.skillsCacheLoaded = false
-		}
-		a.onWorkspaceMCPFilesChanged()
-		if name, src, active := a.detectActiveExternalAgent(); active {
-			a.syncGitAgentChangesAsync(src, name, false)
-		}
 		return
 	}
 	if len(batch.Events) == 0 {
@@ -635,12 +625,8 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	if resyncWatchDirs {
 		a.syncWatchDirs()
 	}
-	if refreshWorkspaceMCP {
-		a.onWorkspaceMCPFilesChanged()
-	}
-	if len(reviewEvents) > 0 {
-		a.onExternalWatchEvents(reviewEvents)
-	}
+	_ = refreshWorkspaceMCP
+	_ = reviewEvents
 }
 
 func watchOpToLSPChangeType(op workspace.WatchOp) int {

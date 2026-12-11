@@ -370,10 +370,6 @@ type clientSession struct {
 	lspsByStream         map[uint32]*managedLSP
 	openingLSP           map[uint32]*openingLSPState
 	canceledLSPStreams   map[uint32]struct{}
-	acps                 map[uint64]*managedLSP
-	acpsByStream         map[uint32]*managedLSP
-	openingACP           map[uint32]*openingLSPState
-	canceledACPStreams   map[uint32]struct{}
 	tunnels              map[uint32]*managedTunnel
 	watchOpMu            sync.Mutex
 	watcher              *managedWatcher
@@ -400,10 +396,6 @@ func newClientSession(srv *Server, m *mux.Session) *clientSession {
 		lspsByStream:         make(map[uint32]*managedLSP),
 		openingLSP:           make(map[uint32]*openingLSPState),
 		canceledLSPStreams:   make(map[uint32]struct{}),
-		acps:                 make(map[uint64]*managedLSP),
-		acpsByStream:         make(map[uint32]*managedLSP),
-		openingACP:           make(map[uint32]*openingLSPState),
-		canceledACPStreams:   make(map[uint32]struct{}),
 		tunnels:              make(map[uint32]*managedTunnel),
 	}
 }
@@ -499,17 +491,6 @@ func (c *clientSession) close() {
 		opening = append(opening, op)
 	}
 	clear(c.canceledLSPStreams)
-	acps := make([]*managedLSP, 0, len(c.acps))
-	for _, a := range c.acps {
-		acps = append(acps, a)
-	}
-	clear(c.acps)
-	clear(c.acpsByStream)
-	for _, op := range c.openingACP {
-		op.canceled = true
-		opening = append(opening, op)
-	}
-	clear(c.canceledACPStreams)
 	tunnels := make([]*managedTunnel, 0, len(c.tunnels))
 	for _, tun := range c.tunnels {
 		tunnels = append(tunnels, tun)
@@ -533,9 +514,6 @@ func (c *clientSession) close() {
 	}
 	for _, l := range lsps {
 		l.stop()
-	}
-	for _, a := range acps {
-		a.stop()
 	}
 	for _, tun := range tunnels {
 		tun.stop()
