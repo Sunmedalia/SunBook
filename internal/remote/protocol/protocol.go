@@ -110,9 +110,6 @@ const (
 	MethodLSPOpen        = "lsp.open"
 	MethodLSPClose       = "lsp.close"
 	NotifyLSPStderr      = "lsp.stderr"
-	MethodACPOpen        = "acp.open"
-	MethodACPClose       = "acp.close"
-	NotifyACPStderr      = "acp.stderr"
 	MethodFormatRuff     = "format.ruff"
 	MethodFormatExternal = "format.external"
 	MethodFormatCancel   = "format.cancel"
@@ -452,29 +449,6 @@ type LSPCloseParams struct {
 }
 
 type LSPStderrNotification struct {
-	StreamID uint32 `json:"streamID"`
-	Data     string `json:"data"`
-}
-
-// ACP payloads
-type ACPOpenParams struct {
-	StreamID uint32            `json:"streamID"`
-	Root     string            `json:"root"`
-	Command  string            `json:"command"`
-	Args     []string          `json:"args,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
-}
-
-type ACPOpenResult struct {
-	ID uint64 `json:"id"`
-}
-
-type ACPCloseParams struct {
-	ID       uint64 `json:"id,omitempty"`
-	StreamID uint32 `json:"streamID,omitempty"`
-}
-
-type ACPStderrNotification struct {
 	StreamID uint32 `json:"streamID"`
 	Data     string `json:"data"`
 }

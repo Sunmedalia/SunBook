@@ -32,24 +32,18 @@ func listUIDaemons(cfgPath string) ([]ui.DaemonInfo, error) {
 	out := make([]ui.DaemonInfo, 0, len(list))
 	for _, item := range list {
 		out = append(out, ui.DaemonInfo{
-			ID:                 item.ID,
-			PID:                item.PID,
-			Root:               item.Root,
-			Version:            item.Version,
-			Attached:           item.Attached,
-			OpenDocs:           item.OpenDocs,
-			DirtyDocs:          item.DirtyDocs,
-			Terminals:          item.Terminals,
-			ForwardedPorts:     item.ForwardedPorts,
-			ActiveAgents:       item.ActiveAgents,
-			PendingPermissions: item.PendingPermissions,
-			PendingReviews:     item.PendingReviews,
-			WorkspaceMode:      item.WorkspaceMode,
-			ActiveLanes:        item.ActiveLanes,
-			RunningLanes:       item.RunningLanes,
-			StartedAt:          item.StartedAt,
-			SafeShutdown:       item.SafeShutdown,
-			IdleShutdown:       item.IdleShutdown,
+			ID:             item.ID,
+			PID:            item.PID,
+			Root:           item.Root,
+			Version:        item.Version,
+			Attached:       item.Attached,
+			OpenDocs:       item.OpenDocs,
+			DirtyDocs:      item.DirtyDocs,
+			Terminals:      item.Terminals,
+			ForwardedPorts: item.ForwardedPorts,
+			StartedAt:      item.StartedAt,
+			SafeShutdown:   item.SafeShutdown,
+			IdleShutdown:   item.IdleShutdown,
 		})
 	}
 	return out, nil
@@ -125,15 +119,6 @@ func daemonBusyReason(info daemon.Info) string {
 	}
 	if info.ForwardedPorts > 0 {
 		parts = append(parts, fmt.Sprintf("%d forwarded port(s)", info.ForwardedPorts))
-	}
-	if info.ActiveAgents > 0 {
-		parts = append(parts, fmt.Sprintf("%d active ACP agent(s)", info.ActiveAgents))
-	}
-	if info.PendingPermissions > 0 {
-		parts = append(parts, fmt.Sprintf("%d pending permission(s)", info.PendingPermissions))
-	}
-	if info.RunningLanes > 0 {
-		parts = append(parts, fmt.Sprintf("%d running agent lane(s)", info.RunningLanes))
 	}
 	return strings.Join(parts, ", ")
 }

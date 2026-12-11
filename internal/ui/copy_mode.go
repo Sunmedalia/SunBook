@@ -21,7 +21,6 @@ const (
 	copyBoxPreview
 	copyBoxDiff
 	copyBoxProblems
-	copyBoxACP
 )
 
 const surfaceLineEndCol = 1 << 28
@@ -133,9 +132,6 @@ func (a *App) clearCopyModeDrags() {
 	}
 	a.copyEditorDrag = copyEditorDragState{}
 	a.copySurfaceDrag = surfaceDragState{}
-	if a.acp != nil {
-		a.acp.pendingClick = nil
-	}
 	a.clearTerminalSelectDrag()
 }
 
@@ -260,7 +256,7 @@ func (a *App) copyModeShortcut(e *tcell.EventKey, name string) bool {
 
 func isCopyContentFocus(focus string) bool {
 	switch focus {
-	case "editor", "terminal", "markdown", "diff", "problems", "acp":
+	case "editor", "terminal", "markdown", "diff", "problems":
 		return true
 	default:
 		return false
@@ -378,8 +374,6 @@ func copySurfaceSourceLabel(sel surfaceSelection) string {
 		return "Diff (Old)"
 	case copyBoxProblems:
 		return "Problems"
-	case copyBoxACP:
-		return "Agent"
 	default:
 		return "Selection"
 	}
@@ -432,7 +426,7 @@ func (a *App) extractActiveCopySelection() (string, string, bool) {
 				return sel, "Terminal", true
 			}
 		}
-	case "markdown", "diff", "problems", "acp":
+	case "markdown", "diff", "problems":
 		if a.copySel.Active {
 			if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
 				return sel, copySurfaceSourceLabel(a.copySel), true
@@ -477,7 +471,7 @@ func (a *App) copyActiveSelectionForFocus() bool {
 		if a.validateCopyTerminalSelection(a.terminalActive) && a.isTerminalTabVisible(0, a.terminalActive) {
 			return a.copyTerminalSelectionKeepFor(a.terminalActive)
 		}
-	case "markdown", "diff", "problems", "acp":
+	case "markdown", "diff", "problems":
 		if a.copySel.Active {
 			return a.copySurfaceSelectionNow()
 		}
@@ -623,50 +617,6 @@ func (a *App) problemsContentRect(p *pane) rect {
 		return rect{}
 	}
 	return rect{X: p.BodyRect.X + 1, Y: p.BodyRect.Y, W: w, H: p.BodyRect.H}
-}
-
-func (a *App) acpStateForCopyPane(paneID int) *acpState {
-	if paneID > 0 && a.adeMux != nil {
-		if l := a.findADELane(paneID); l != nil && l.ACP != nil {
-			return l.ACP
-		}
-	}
-	return a.acp
-}
-
-func (a *App) acpContentRectFor(st *acpState) rect {
-	if st == nil || !st.open || st.bodyRect.W <= 3 || st.bodyRect.H <= 0 {
-		return rect{}
-	}
-	w := st.bodyRect.W - 3
-	if w <= 0 {
-		return rect{}
-	}
-	return rect{X: st.bodyRect.X + 1, Y: st.bodyRect.Y, W: w, H: st.bodyRect.H}
-}
-
-func (a *App) acpContentRect() rect {
-	return a.acpContentRectFor(a.acp)
-}
-
-func (a *App) acpLaneAtContentPoint(x, y int) (int, *acpState, rect) {
-	if a.inADEMode() && a.adeMux != nil {
-		for _, l := range a.effectiveVisibleADELanes() {
-			if l == nil || l.ACP == nil {
-				continue
-			}
-			cr := a.acpContentRectFor(l.ACP)
-			if cr.contains(x, y) {
-				return l.ID, l.ACP, cr
-			}
-		}
-		return 0, nil, rect{}
-	}
-	cr := a.acpContentRect()
-	if cr.contains(x, y) {
-		return a.currentACPCopyPaneID(), a.acp, cr
-	}
-	return 0, nil, rect{}
 }
 
 // Editor Copy Mode selection (strictly bounded to editorContentRect).
@@ -1319,35 +1269,6 @@ func (a *App) surfaceInfoFor(kind copyBoxKind, paneID int, preview *pluginSplitP
 				a.problemTop = max(0, min(max(0, len(items)-cr.H), a.problemTop+delta))
 			},
 		}, true
-
-	case copyBoxACP:
-		st := a.acpStateForCopyPane(paneID)
-		if st == nil || !st.open {
-			return surfaceViewInfo{}, false
-		}
-		cr := a.acpContentRectFor(st)
-		if cr.W <= 0 || cr.H <= 0 {
-			return surfaceViewInfo{}, false
-		}
-		return surfaceViewInfo{
-			contentRect: cr,
-			top:         st.scrollTop,
-			left:        0,
-			lineCount:   len(st.renderedLines),
-			tabSize:     4,
-			lineAt: func(row int) (string, bool) {
-				if row < 0 || row >= len(st.renderedLines) {
-					return "", true
-				}
-				return markdownLinePlainText(st.renderedLines[row]), false
-			},
-			scrollBy: func(delta int) {
-				maxTop := max(0, len(st.renderedLines)-cr.H)
-				next := max(0, min(maxTop, st.scrollTop+delta))
-				st.scrollTop = next
-				st.autoFollow = next >= maxTop
-			},
-		}, true
 	}
 	return surfaceViewInfo{}, false
 }
@@ -1408,13 +1329,6 @@ func (a *App) validateCopySurfaceSelection() bool {
 			if items[row].Label != s.ProblemLabels[row-start.Row] {
 				return invalidate()
 			}
-		}
-		return true
-	case copyBoxACP:
-		st := a.acpStateForCopyPane(s.PaneID)
-		if st == nil || !st.open || st.bodyRect.W <= 3 || st.bodyRect.H <= 0 ||
-			st.renderedSeq != s.RenderSeq || len(st.renderedLines) != s.RenderedLen || st.renderedWidth != s.RenderWidth {
-			return invalidate()
 		}
 		return true
 	default:
@@ -1509,24 +1423,6 @@ func (a *App) clearDiffCopySelection() {
 	}
 	if a.copyOwner.Kind == copyBoxDiff {
 		a.copyOwner = copyOwner{}
-	}
-}
-
-func (a *App) clearACPCopySelection() {
-	if a.copySel.Kind == copyBoxACP {
-		a.copySel = surfaceSelection{}
-	}
-	if a.copySurfaceDrag.Kind == copyBoxACP {
-		if a.drag == "surfaceSelect" {
-			a.drag = ""
-		}
-		a.copySurfaceDrag = surfaceDragState{}
-	}
-	if a.copyOwner.Kind == copyBoxACP {
-		a.copyOwner = copyOwner{}
-	}
-	if a.acp != nil {
-		a.acp.pendingClick = nil
 	}
 }
 
@@ -1659,13 +1555,6 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		sel.DocBuffer = buf
 		if buf != nil {
 			sel.DocVersion = buf.Version
-		}
-	}
-	if kind == copyBoxACP {
-		if st := a.acpStateForCopyPane(paneID); st != nil {
-			sel.RenderSeq = st.renderedSeq
-			sel.RenderedLen = len(st.renderedLines)
-			sel.RenderWidth = st.renderedWidth
 		}
 	}
 
@@ -1882,37 +1771,16 @@ func (a *App) copySurfaceSelectionNow() bool {
 }
 
 func (a *App) finishSurfaceSelectDrag() {
-	endedKind := a.copySurfaceDrag.Kind
-	endedPaneID := a.copySurfaceDrag.PaneID
 	a.copySurfaceDrag = surfaceDragState{}
-	var pendingACPClick *acpBlockHit
-	var pendingACPState *acpState
-	if endedKind == copyBoxACP {
-		pendingACPState = a.acpStateForCopyPane(endedPaneID)
-		if pendingACPState != nil {
-			pendingACPClick = pendingACPState.pendingClick
-			pendingACPState.pendingClick = nil
-		}
-	}
 	if !a.validateCopySurfaceSelection() {
-		if pendingACPClick != nil && !a.copyMode {
-			a.withACPSession(pendingACPState, func() {
-				a.executeACPBlockClick(*pendingACPClick)
-			})
-		}
 		return
 	}
 	if selected := a.extractSurfaceSelection(a.copySel); selected != "" {
 		a.commitCopyModeCopy(selected, copySurfaceSourceLabel(a.copySel), false)
 	} else {
 		a.copySel = surfaceSelection{}
-		if a.copyOwner.Kind == copyBoxPreview || a.copyOwner.Kind == copyBoxDiff || a.copyOwner.Kind == copyBoxProblems || a.copyOwner.Kind == copyBoxACP {
+		if a.copyOwner.Kind == copyBoxPreview || a.copyOwner.Kind == copyBoxDiff || a.copyOwner.Kind == copyBoxProblems {
 			a.copyOwner = copyOwner{}
-		}
-		if pendingACPClick != nil && !a.copyMode {
-			a.withACPSession(pendingACPState, func() {
-				a.executeACPBlockClick(*pendingACPClick)
-			})
 		}
 	}
 }
@@ -1995,72 +1863,9 @@ func (a *App) highlightProblemsSelection(p *pane) {
 	a.highlightSurfaceSelection(info, a.copySel)
 }
 
-func (a *App) highlightACPSelection() {
-	a.highlightACPSelectionFor(a.acp, a.currentACPCopyPaneID())
-}
-
-func (a *App) highlightACPSelectionFor(st *acpState, paneID int) {
-	if st == nil || !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxACP || a.copySel.PaneID != paneID {
-		return
-	}
-	info, ok := a.surfaceInfoFor(copyBoxACP, paneID, nil, nil, 0)
-	if !ok {
-		return
-	}
-	a.highlightSurfaceSelection(info, a.copySel)
-}
-
 func (a *App) copyBoxAt(x, y int) (copyBoxRef, string) {
 	if a.modal != nil || a.terminalMenu != nil || a.termFind != nil {
 		return copyBoxRef{}, ""
-	}
-	if laneID, st, _ := a.acpLaneAtContentPoint(x, y); st != nil {
-		return copyBoxRef{Kind: copyBoxACP, PaneID: laneID}, "Agent content · Drag / 2x / 3x to select & copy · Right-click re-copy"
-	}
-	// In ADE mode, skip hidden Stage panes so invisible code/terminal/diff surfaces never capture Copy Mode hits.
-	if a.inADEMode() {
-		if !a.ade.stageOpen {
-			return copyBoxRef{}, ""
-		}
-		switch a.ade.stageTab {
-		case adeStageTerminal:
-			for _, p := range a.visibleTerminalPanes() {
-				if a.terminalContentRect(p).contains(x, y) {
-					return copyBoxRef{Kind: copyBoxTerminal, PaneID: p.ID}, "Terminal content · Drag / 2x / 3x to select & copy · Right-click re-copy"
-				}
-			}
-			return copyBoxRef{}, ""
-		case adeStageCode:
-			if p := a.pluginPreview(); p != nil && a.previewContentRect(p).contains(x, y) {
-				return copyBoxRef{Kind: copyBoxPreview}, "Preview content · Drag / 2x / 3x to select & copy · Right-click re-copy"
-			}
-			if a.comparing() && a.comparison != nil {
-				for dp := 0; dp < 2; dp++ {
-					if a.diffContentRect(a.comparison, dp).contains(x, y) {
-						side := "Old"
-						if dp == 1 {
-							side = "New"
-						}
-						return copyBoxRef{Kind: copyBoxDiff, DiffPane: dp}, "Diff (" + side + ") · Drag / 2x / 3x to select & copy · Right-click re-copy"
-					}
-				}
-			}
-			for _, p := range a.visiblePanes() {
-				if p.Kind != paneEditor {
-					continue
-				}
-				if a.comparing() && rectsOverlap(p.Rect, a.editorArea) {
-					continue
-				}
-				if a.editorContentRect(p).contains(x, y) {
-					return copyBoxRef{Kind: copyBoxEditor, PaneID: p.ID}, "Editor content · Drag / 2x / 3x to select & copy · Right-click re-copy"
-				}
-			}
-			return copyBoxRef{}, ""
-		default:
-			// Review / Overview stages do not expose hidden editor or terminal boxes.
-			return copyBoxRef{}, ""
-		}
 	}
 	for _, p := range a.visiblePanes() {
 		if p.Kind == paneTerminal && a.terminalContentRect(p).contains(x, y) {
@@ -2136,15 +1941,6 @@ func (a *App) handleCopyModeRightClick(x, y int) bool {
 			}
 		}
 		return true
-	case copyBoxACP:
-		if ref.PaneID > 0 && a.adeMux != nil && ref.PaneID != a.adeMux.activeLaneID {
-			a.switchADELane(ref.PaneID)
-		}
-		a.focus = "acp"
-		if a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxACP && a.copySel.PaneID == ref.PaneID {
-			a.copySurfaceSelectionNow()
-		}
-		return true
 	}
 	return false
 }
@@ -2186,10 +1982,6 @@ func (a *App) activeCopyBoxRef() copyBoxRef {
 	case "problems":
 		if p := a.activePanelPane(); p != nil && p.Kind == paneProblems {
 			return copyBoxRef{Kind: copyBoxProblems, PaneID: p.ID}
-		}
-	case "acp":
-		if a.acp != nil && a.acp.open {
-			return copyBoxRef{Kind: copyBoxACP, PaneID: a.currentACPCopyPaneID()}
 		}
 	case "markdown":
 		if a.pluginPreview() != nil {
@@ -2252,13 +2044,6 @@ func (a *App) resolveCopyBoxFrame(ref copyBoxRef) (contentRect, outerRect rect, 
 			return rect{}, rect{}, false, false
 		}
 		return cr, p.Rect, false, true
-	case copyBoxACP:
-		st := a.acpStateForCopyPane(ref.PaneID)
-		cr := a.acpContentRectFor(st)
-		if cr.W <= 0 || cr.H <= 0 || st == nil {
-			return rect{}, rect{}, false, false
-		}
-		return cr, st.panelRect, false, true
 	}
 	return rect{}, rect{}, false, false
 }

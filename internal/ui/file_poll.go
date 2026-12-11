@@ -136,7 +136,6 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 					continue
 				}
 				if c.doc.Dirty() {
-					a.onExternalDirtyDocConflict(c.doc)
 					a.notify(c.doc.Name() + " changed on disk. Save will offer conflict resolution.")
 					continue
 				}
@@ -144,8 +143,6 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 					a.notify(c.doc.Name() + " was removed on disk")
 					continue
 				}
-				prevText := c.doc.Buffer.String()
-				prevExists := c.doc.Exists
 				*c.doc = *c.fresh
 				c.doc.Buffer.Version = c.version + 1
 				delete(a.fileStates, c.doc)
@@ -155,7 +152,6 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 					}
 				}
 				a.reloadedDocument(c.doc)
-				a.onExternalOpenDocReloaded(c.doc, prevText, prevExists, c.doc.Buffer.String())
 				a.notify(c.doc.Name() + " reloaded")
 			}
 			if a.fileCheckForce {

@@ -260,16 +260,7 @@ type Config struct {
 	Theme                      Theme                                `json:"theme"`
 	Keybindings                map[string]string                    `json:"keybindings"`
 	Servers                    map[string]Server                    `json:"servers"`
-	Agents                     map[string]AgentConfig               `json:"agents,omitempty"`
-	DefaultAgent               string                               `json:"defaultAgent,omitempty"`
-	AgentReview                AgentReviewConfig                    `json:"agentReview,omitempty"`
-	NativeAgent                NativeAgentConfig                    `json:"nativeAgent,omitempty"`
-	WorkspaceMode              string                               `json:"workspaceMode,omitempty"` // "ide" (default) | "ade" | "last"
-	ADE                        ADEConfig                            `json:"ade,omitempty"`
-	AgentSecrets               map[string]string                    `json:"-"`
-	AgentMCPSecrets            map[string]BoundMCPSecret            `json:"-"`
-	// LoadWarnings collects non-fatal problems found while loading (for example a
-	// corrupt .agent-secrets.json sidecar) so callers can surface them.
+	// LoadWarnings collects non-fatal problems found while loading config so callers can surface them.
 	LoadWarnings []string                   `json:"-"`
 	Formatters   map[string]FormatterConfig `json:"formatters,omitempty"`
 	FormatByLang map[string]FormatRule      `json:"formatByLanguage,omitempty"`
@@ -289,7 +280,7 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, Agents: DefaultAgents(), NativeAgent: DefaultNativeAgentConfig(), WorkspaceMode: WorkspaceModeIDE, ADE: DefaultADEConfig(), Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
+	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -307,15 +298,6 @@ func Load(path string) (Config, error) {
 	}
 	c.PluginSettings = values
 	c.HostPluginSettings = hostValues
-	// A corrupt or unreadable secrets sidecar must never prevent config.json
-	// from loading; continue with empty secrets and surface a warning.
-	secretBundle, serr := LoadAllAgentSecrets(c.FilePath)
-	if serr != nil {
-		c.LoadWarnings = append(c.LoadWarnings, fmt.Sprintf("ignoring %s: %v (API keys from it are unavailable)", filepath.Base(AgentSecretsPath(c.FilePath)), serr))
-		secretBundle = AgentSecretsBundle{}
-	}
-	c.AgentSecrets = secretBundle.Providers
-	c.AgentMCPSecrets = secretBundle.MCPSecrets
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return c, nil
@@ -326,17 +308,12 @@ func Load(path string) (Config, error) {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server, agent, and formatter overrides with their defaults.
+	// JSON replaces map values, so merge server and formatter overrides with their defaults.
 	defaults := Default().Servers
-	defaultAgents := DefaultAgents()
 	defaultFormatters := DefaultFormatters()
 	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
-		Servers     map[string]json.RawMessage `json:"servers"`
-		Agents      map[string]json.RawMessage `json:"agents"`
-		NativeAgent *struct {
-			Providers map[string]json.RawMessage `json:"providers"`
-		} `json:"nativeAgent"`
+		Servers      map[string]json.RawMessage `json:"servers"`
 		Formatters   map[string]json.RawMessage `json:"formatters"`
 		FormatByLang map[string]json.RawMessage `json:"formatByLanguage"`
 		Theme        json.RawMessage            `json:"theme"`
@@ -377,35 +354,6 @@ func Load(path string) (Config, error) {
 			}
 		}
 		c.Servers[key] = server
-	}
-	if len(partial.Agents) > 0 {
-		merged := DefaultAgents()
-		for key, raw := range partial.Agents {
-			agent := defaultAgents[key]
-			if err = json.Unmarshal(raw, &agent); err != nil {
-				return c, fmt.Errorf("agents.%s: %w", key, err)
-			}
-			merged[key] = agent
-		}
-		c.Agents = merged
-	}
-	if err = c.normalizeAgents(); err != nil {
-		return c, err
-	}
-	if partial.NativeAgent != nil && len(partial.NativeAgent.Providers) > 0 {
-		defaultProviders := DefaultNativeAgentProviders()
-		mergedProviders := DefaultNativeAgentProviders()
-		for key, raw := range partial.NativeAgent.Providers {
-			prov := defaultProviders[key]
-			if err = json.Unmarshal(raw, &prov); err != nil {
-				return c, fmt.Errorf("nativeAgent.providers.%s: %w", key, err)
-			}
-			mergedProviders[key] = prov
-		}
-		c.NativeAgent.Providers = mergedProviders
-	}
-	if err = c.normalizeNativeAgent(); err != nil {
-		return c, err
 	}
 	mergedFormatters := DefaultFormatters()
 	for key, raw := range partial.Formatters {
@@ -479,7 +427,6 @@ func Load(path string) (Config, error) {
 	if err = c.normalizeSSH(); err != nil {
 		return c, err
 	}
-	c.normalizeADE()
 	if err = validateToolsMap("tools", c.Tools, false); err != nil {
 		return c, err
 	}
@@ -985,27 +932,6 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 	}
 	out += fmt.Sprintf("\nMouse capture:  %s\n", mouseState)
 	out += fmt.Sprintf("Copy sheet:     %s\n", c.EffectiveCopyModeNativeSheet())
-	out += "\nACP Agents (optional; run in trusted workspaces):\n"
-	for _, id := range SortedAgentIDs(c.Agents) {
-		ag := c.Agents[id]
-		if ag.Disabled {
-			out += fmt.Sprintf("  %-25s disabled\n", id)
-			continue
-		}
-		res, e := r.Resolve(toolpath.ResolveRequest{
-			ToolID:  "acp:" + id,
-			Primary: toolpath.Candidate{Command: ag.Command},
-		})
-		p := "not found (optional)"
-		if e == nil {
-			p = fmt.Sprintf("%s %s", res.Path, res.Tag())
-		} else if id == "claude" || id == "codex" || id == "gemini" {
-			if npxRes, ne := r.Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "npx"}}); ne == nil {
-				p = fmt.Sprintf("auto via %s", npxRes.Path)
-			}
-		}
-		out += fmt.Sprintf("  %-25s %s (%s)\n", id, p, ag.Command)
-	}
 	out += "\nInstall missing tools via F1 -> Tools: Manage Language Servers & Tools, or add extraPaths in config.json.\n"
 	return out
 }

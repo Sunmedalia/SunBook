@@ -68,39 +68,6 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf12e", "❖", "P"
 	case "activity.remote", "remote.sidebar", "remote.menu", "remote.ports":
 		nerd, uni, asc = "\uf233", "⇄", "R"
-	case "activity.adeSessions", "ade.sessions":
-		nerd, uni, asc = "\uf1da", "◷", "S"
-	case "activity.acp", "acp.toggle", "acp.chooseAgent", "review.open", "review.workspace",
-		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview":
-		nerd, uni, asc = "\uf0d0", "✦", "A"
-	case "ade.newLane":
-		nerd, uni, asc = "\uf067", "+", "+"
-	case "ade.newWorktreeLane", "ade.manageWorktrees":
-		nerd, uni, asc = "\uf126", "⎇", "W"
-	case "ade.broadcast":
-		nerd, uni, asc = "\uf1d8", "»", ">"
-	case "ade.closeLane", "ade.toggleStage":
-		nerd, uni, asc = "\uf00d", "×", "x"
-	case "ade.cycleLayout":
-		nerd, uni, asc = "\uf009", "⊞", "#"
-	case "ade.toggleLaneZoom":
-		nerd, uni, asc = "\uf065", "⤢", "^"
-	case "ade.stageCode", "view.modeIDE":
-		nerd, uni, asc = "\uf121", "<>", "C"
-	case "ade.stageTerminal":
-		nerd, uni, asc = "\uf120", ">_", ">_"
-	case "ade.toggleStagePin":
-		nerd, uni, asc = "\uf08d", "📌", "P"
-	case "agent.sessions":
-		nerd, uni, asc = "\uf1da", "◷", "H"
-	case "agent.skills":
-		nerd, uni, asc = "\uf02d", "◆", "S"
-	case "agent.mcp":
-		nerd, uni, asc = "\uf1e6", "⬡", "M"
-	case "agent.configureNative":
-		nerd, uni, asc = "\uf013", "⚙", "*"
-	case "acp.maximize":
-		nerd, uni, asc = "\uf065", "⤢", "^"
 	case "remote.connect", "remote.forwardPort":
 		nerd, uni, asc = "+", "+", "+"
 	case "remote.log":
@@ -155,7 +122,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf031", "Aa", "Aa"
 	case "view.problems", "search.error":
 		nerd, uni, asc = "\uf071", "⚠", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts", "ade.sessionsClearFilter":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts":
 		nerd, uni, asc = "\uf00d", "×", "x"
 	case "terminal.kill", "remote.killServer":
 		nerd, uni, asc = "\uf1f8", "⌫", "X"
@@ -223,7 +190,7 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf0c5", "⧉", "C"
 	case "git.branches":
 		nerd, uni, asc = "\uf126", "⎇", "B"
-	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts", "ade.sessionsRefresh":
+	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts":
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "git.commit":
 		nerd, uni, asc = "\uf00c", "✓", "ok"
@@ -342,16 +309,8 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"terminal.rename", "terminal.clear", "git.unstage", "git.unstageAll", "search.workspaceReplace":
 		return a.colors.warning
 	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
-		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate",
-		"view.toggleADE", "view.modeADE", "ade.stageReview", "ade.stageOverview", "ade.cycleLayout", "ade.toggleLaneZoom",
-		"activity.adeSessions", "ade.sessions", "ade.broadcast":
+		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate":
 		return a.accent.GetForeground()
-	case "ade.newLane", "ade.stageTerminal":
-		return a.colors.success
-	case "ade.newWorktreeLane":
-		return a.colors.folder
-	case "ade.stageCode", "ade.toggleStagePin", "view.modeIDE", "ade.sessionsRefresh", "ade.manageWorktrees":
-		return a.colors.info
 	default:
 		if strings.HasPrefix(id, "plugin.") {
 			return a.accent.GetForeground()

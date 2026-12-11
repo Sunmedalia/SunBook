@@ -418,20 +418,6 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REMOTE"
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
-	case "acp":
-		focus = "ACP"
-	case "acpInput":
-		focus = "ACP INPUT"
-	case "agentReview":
-		focus = "REVIEW"
-	case "agentReviewEdit":
-		focus = "REVIEW EDIT"
-	case "adeOverview":
-		focus = "OVERVIEW"
-	case "adeSessions":
-		focus = "SESSIONS"
-	case "adeSessionsFilter":
-		focus = "SESSIONS FILTER"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():
@@ -523,51 +509,6 @@ func (a *App) drawStatus(width, y int) {
 					leftX += pw + 1
 				}
 			}
-		}
-	}
-	// Clickable [ ✦ ADE · N ] / [ IDE ] mode pill directly next to >< SSH.
-	{
-		ascii := a.effectiveActivityIcons() == "ascii"
-		spark := "✦"
-		if ascii {
-			spark = "*"
-		}
-		running := a.acpRunningLaneCount()
-		var modeLabel, modeHint string
-		modeStyle := style
-		if a.inADEMode() {
-			if running > 0 {
-				modeLabel = fmt.Sprintf(" %s ADE · %d ", spark, running)
-			} else if n := a.acpLaneCount(); n > 1 {
-				modeLabel = fmt.Sprintf(" %s ADE · %d ", spark, n)
-			} else {
-				modeLabel = fmt.Sprintf(" %s ADE ", spark)
-			}
-			modeStyle = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
-			modeHint = "ADE Mode active · click or Alt+Shift+A to switch to IDE Mode"
-		} else {
-			if running > 0 {
-				modeLabel = fmt.Sprintf(" IDE·%s%d ", spark, running)
-			} else if width >= 110 {
-				modeLabel = " IDE "
-			} else {
-				modeLabel = "IDE"
-			}
-			modeStyle = style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
-			modeHint = "IDE Mode · click or Alt+Shift+A to switch to ADE Mode"
-		}
-		mw := text.Width(modeLabel, 4)
-		reserveExtra := 0
-		if !a.inADEMode() && running == 0 {
-			reserveExtra = text.Width(left, 4) + 16
-		}
-		if a.readOnly || (!a.comparing() && a.isActivePreview()) {
-			reserveExtra = max(reserveExtra, 12)
-		}
-		if mw > 0 && leftX+mw+reserveExtra < rightX-1 {
-			a.put(leftX, y, mw, modeLabel, modeStyle)
-			a.registerButton(button{rect: rect{leftX, y, mw, 1}, Command: "view.toggleADE", Hint: modeHint})
-			leftX += mw + 1
 		}
 	}
 	if a.readOnly {
@@ -686,39 +627,6 @@ func (a *App) drawStatus(width, y int) {
 		a.put(badgeX, y, badgeW, badge, badgeStyle)
 		a.registerButton(button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
 		badgeX += badgeW + 2
-	}
-	if permN := a.acpPendingPermissionCount(); permN > 0 {
-		pLbl := fmt.Sprintf(" ⚠ ACP: %d perm ", permN)
-		pw := text.Width(pLbl, 4)
-		if pw > 0 && badgeX+pw < rightX-1 {
-			a.put(badgeX, y, pw, pLbl, style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true))
-			a.registerButton(button{rect: rect{badgeX, y, pw, 1}, Command: "acp.permission", Hint: "Pending ACP permission approval · click or Ctrl+K P"})
-			badgeX += pw + 1
-		}
-	} else if a.acp != nil && a.acp.state.Active() {
-		aLbl := "✦ ACP"
-		if a.acp.state.Busy() {
-			aLbl = "✦ ACP…"
-		}
-		aw := text.Width(aLbl, 4)
-		if aw > 0 && badgeX+aw < rightX-1 {
-			aStyle := style.Foreground(a.colors.success)
-			if a.acp.state.Busy() {
-				aStyle = style.Foreground(a.accent.GetForeground()).Bold(true)
-			}
-			a.put(badgeX, y, aw, aLbl, aStyle)
-			a.registerButton(button{rect: rect{badgeX, y, aw, 1}, Command: "acp.toggle", Hint: "Toggle ACP Agent Panel (Ctrl+Shift+A)"})
-			badgeX += aw + 2
-		}
-	}
-	if sum := a.reviewSummary(); sum.PendingFiles > 0 {
-		rLbl := fmt.Sprintf(" ✦ Review: %d (+%d -%d) ", sum.PendingFiles, sum.Added, sum.Removed)
-		rw := text.Width(rLbl, 4)
-		if rw > 0 && badgeX+rw < rightX-1 {
-			a.put(badgeX, y, rw, rLbl, style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true))
-			a.registerButton(button{rect: rect{badgeX, y, rw, 1}, Command: "review.open", Hint: "Open multi-file Agent Diff Review (Ctrl+K R)"})
-			badgeX += rw + 1
-		}
 	}
 	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
 	if prog := a.lspProgressLabel(); prog != "" && statusRightX-badgeX >= 10 {
