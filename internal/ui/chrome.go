@@ -418,20 +418,6 @@ func (a *App) drawStatus(width, y int) {
 		focus = "REMOTE"
 	case "remoteFilter":
 		focus = "REMOTE FILTER"
-	case "acp":
-		focus = "ACP"
-	case "acpInput":
-		focus = "ACP INPUT"
-	case "agentReview":
-		focus = "REVIEW"
-	case "agentReviewEdit":
-		focus = "REVIEW EDIT"
-	case "adeOverview":
-		focus = "OVERVIEW"
-	case "adeSessions":
-		focus = "SESSIONS"
-	case "adeSessionsFilter":
-		focus = "SESSIONS FILTER"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():

@@ -21,12 +21,10 @@ type gitEntry struct {
 }
 
 func sidebarFocus(f string) bool {
-	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog" || f == "adeSessions" || f == "adeSessionsFilter"
+	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
 }
 func (a *App) focusSidebar() {
 	switch a.sidebarView {
-	case "Sessions":
-		a.focus = "adeSessions"
 	case "Plugins":
 		a.focus = "plugins"
 	case "Remote":

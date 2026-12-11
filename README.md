@@ -29,7 +29,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二�
 | **内置终端与网页复制** | 真实 PTY（Unix PTY / Windows ConPTY）、Kitty/`modifyOtherKeys`、主题色同步、多会话与 AI Agent 识别、浮动输出搜索、`file:line` 点击跳转；提供 **Select Mode**、有界 **Content Copy Mode**（`Alt+M`）与面向无 OSC 52 网页终端的无边框 **Native Copy Sheet**（`Alt+C`） |
 | **安全沙箱插件与商店** | 两栏式 GitHub 插件商店（按 OS/架构自动识别零依赖原生 Go 二进制，覆盖 macOS / Linux / Windows，支持 `gh-proxy` 与 SemVer 一键安全更新）；支持 macOS Seatbelt / Linux Landlock / Windows Job Object 隔离，内置 6 款官方插件与 3 款声明式 LSP 插件 |
 | **文件浏览与搜索** | Explorer 支持路径过滤、语义目录与自适应图标、Git 状态徽标、重命名（`F2`）/移动/复制/安全删除与 **Trust & Edit / Read-Only** 工作区信任；`Ctrl+P` 宽屏实时预览；工作区搜索优先 `rg`、内置零依赖 Go RE2 自动兜底，支持带预览确认的批量替换 |
-| **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、42 项配置就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
+| **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、38 项配置就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
 
 本版新增功能和升级说明见 [v0.6.8 发布说明](docs/releases/v0.6.8.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -116,7 +116,7 @@ sunbook --config config.json .                  # 使用指定配置文件启动
 sunbook --doctor                                # 检查工具链、LSP、插件沙箱与终端图标能力
 ```
 
-建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 以全窗格标签页打开 42 项配置管理面板（支持 6 大分类、`/` 搜索与就地修改），右上角 **Help** 随时查看快捷键，`F1` 打开包含所有操作的命令面板。
+建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 以全窗格标签页打开 38 项配置管理面板（支持 6 大分类、`/` 搜索与就地修改），右上角 **Help** 随时查看快捷键，`F1` 打开包含所有操作的命令面板。
 
 - **工作区信任与只读保护**：点击顶部 **Open** 或按 `Ctrl+O` 打开文件/文件夹（`Ctrl+Enter` / `Alt+Enter` 切换目录）。打开未信任目录时弹出 **Trust & Edit** / **Open Read-Only** 确认：只读模式禁止写盘、自动启动 Git/LSP/格式化与写回插件，状态栏优先显示可点击 `READ-ONLY` 徽标随时升级信任。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理。
 - **快速打开与只读预览标签**：`Ctrl+P` 模糊查找文件（支持 `file:line:column`），宽终端（≥ 100 列）下 `Ctrl+P`、`Ctrl+Shift+O` 和 `Shift+F12` 自动在右侧展示语法高亮实时预览。Explorer 单击以斜体**只读预览**标签打开，再次点击或按回车转为可编辑常驻标签。
@@ -162,9 +162,9 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 ```
 
 - **自动部署与原生 OpenSSH 鉴权**：自动探测远端 OS/架构（`linux`/`darwin` × `amd64`/`arm64`），在远端 `~/.sunbook-server/bin/<build-id>/sunbook` 安装或复用同版本无头服务端（默认 `auto` 策略支持远端下载 + SHA-256 校验与本机上传兜底）；原生复用 `~/.ssh/config`（`Include`、`ProxyJump`、`IdentityFile`、`ControlMaster`），密码、私钥口令与主机指纹均通过 `SSH_ASKPASS` 在 TUI 弹窗内安全完成（Windows 客户端亦完整支持远端 POSIX 路径语义）。
-- **事件驱动远端文件监听（Remote Watcher）**：经 `watch.v1` 能力协商在远端运行事件驱动文件监听与限流折叠，断线重连后自动恢复订阅并将健康态轮询降频至 30s（后台 60s），驱动编辑器重载、Git/文件树刷新、LSP 与 Agent 审阅。
+- **事件驱动远端文件监听（Remote Watcher）**：经 `watch.v1` 能力协商在远端运行事件驱动文件监听与限流折叠，断线重连后自动恢复订阅并将健康态轮询降频至 30s（后台 60s），驱动编辑器重载、Git/文件树刷新与 LSP 同步。
 - **通用 TCP 端口转发与自动探测**：基于复用通道 `net.dial`（支持半关闭与即时释放，即使 SSH 禁用 `AllowTcpForwarding` 亦可工作），本地严格绑定 `127.0.0.1`、冲突自动回退、重连保持端口并按主机持久化（`ssh.hosts.<host>.forwardedPorts`）；内置 Linux `/proc/net/tcp{,6}` 与 macOS `lsof` 远端监听端口探测（`ssh.autoForwardPorts`: `"off" | "notify" | "auto"`），在 Remote 侧栏（`FORWARDED PORTS` / `DETECTED PORTS`）与状态栏 `Ports` 徽标集中管理。
-- **本地编辑 + 远端全套开发工具**：界面渲染、语法高亮、主题排版、剪贴板与沙箱插件运行在本地；文件系统、搜索/替换、Git、Multi-LSP、外部格式化、托管工具安装、ACP Agent 与 PTY 终端全部运行在远端，支持按主机隔离插件配置与远端系统监控。
+- **本地编辑 + 远端全套开发工具**：界面渲染、语法高亮、主题排版、剪贴板与沙箱插件运行在本地；文件系统、搜索/替换、Git、Multi-LSP、外部格式化、托管工具安装与 PTY 终端全部运行在远端，支持按主机隔离插件配置与远端系统监控。
 
 ---
 
@@ -272,15 +272,10 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 | `Alt+Z` / `Ctrl+Shift+[` / `Ctrl+Shift+]` | 软换行 / 折叠当前块 / 全部展开 |
 | `Alt+Shift+Right` / `Alt+Shift+Left` | Tree-sitter 语义选区扩展 / 收缩 |
 
-### ACP AI Agent、多文件审阅、LSP 与 Git
+### LSP、Git 与复制模式
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Alt+Shift+A` / `Ctrl+K A` | 一键无损切换 IDE ↔ ADE（Agentic Development Environment）模式 |
-| `Alt+1`–`Alt+6` / `Alt+Shift+S` / `Ctrl+K M` | ADE 切换第 1–6 路 Lane / 切换 Focused·Split·Grid 分屏 / 单路 Zoom |
-| `Ctrl+K 1`–`4` | ADE 右侧 Stage 切换 Review / Code / Terminal / Overview |
-| `Ctrl+Shift+A` / `Ctrl+K P` | 打开或切换 ACP Agent 面板 / 展开待处理的权限审批浮层 |
-| `Ctrl+K R` | 打开多文件 Agent Diff 审阅视图（`n`/`p` 跳块，`y`/`r` 接受/拒绝，`u` 撤销，`i` 就地编辑，`b` 切基线，`v` 切分栏） |
 | `F12` / `Shift+F12` | 转到定义 / 查找引用 |
 | `Ctrl+K I` / `Ctrl+K T` | 转到实现 / 转到类型定义 |
 | `Alt+H` / `Alt+Shift+H` / `Alt+.` | Markdown 悬浮卡片 / 函数参数签名 / Code Actions 快速修复 |
@@ -311,11 +306,6 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
   "restoreSession": true,
   "mouseCapture": true,
   "terminalScrollback": 10000,
-  "defaultAgent": "claude",
-  "agents": {
-    "claude": { "command": "claude-code-acp", "sensitiveFilePolicy": "confirm", "permissionTimeoutSec": 600 }
-  },
-  "agentReview": { "autoSaveOnReject": true, "autoAttachContext": true, "defaultViewMode": "unified" },
   "ssh": { "serverDownload": "auto", "remoteWatcher": true, "autoForwardPorts": "notify" },
   "keybindings": { "f8": "language.format" }
 }
@@ -323,12 +313,11 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 
 | 可选工具 | 用途 |
 | --- | --- |
-| `git` | Source Control、Git Log、边栏变更标记、双栏对比与审阅基线 |
+| `git` | Source Control、Git Log、边栏变更标记与双栏对比 |
 | `ssh` | Remote-SSH 远程开发连接、自动部署与端口转发 |
 | `rg`（ripgrep，可选） | 加速工作区搜索与文件索引；未安装时自动回退内置 Go 引擎 |
 | `gopls` / `pyright-langserver` / `typescript-language-server` 等 | 语言服务（可在 `F1 → Tools: Manage Language Servers & Tools…` 一键托管安装） |
 | `ruff` / `prettier` / `gofmt` 等 | 外部格式化工具（通过 `formatters` / `formatByLanguage` 声明配置） |
-| `claude-code-acp` / `gemini` / `codex-acp` 等 | 原生 ACP AI 编程 Agent（可在 `"agents"` 中配置并由 `sunbook --doctor` 探测） |
 | `pbcopy` / `wl-copy` / `xclip` | macOS / Wayland / X11 系统剪贴板（Windows 使用原生 Win32 API；远端自动 OSC 52 回退） |
 
 详细配置项、Multi-LSP 与各面板完整说明见 [User Guide (English)](docs/usage.md)。

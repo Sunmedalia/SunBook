@@ -281,6 +281,35 @@ func TestSaveTrustedFoldersPreservesOtherSettings(t *testing.T) {
 	}
 }
 
+func TestIsLocalFolderTrusted(t *testing.T) {
+	base := t.TempDir()
+	trustedDir := filepath.Join(base, "repo")
+	nestedDir := filepath.Join(trustedDir, "sub", "pkg")
+	siblingDir := filepath.Join(base, "repo-other")
+	for _, d := range []string{nestedDir, siblingDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trusted := []string{trustedDir, "ssh://devbox/srv/app"}
+	if !IsLocalFolderTrusted(trusted, trustedDir) {
+		t.Fatalf("expected exact trusted folder %q to be trusted", trustedDir)
+	}
+	if !IsLocalFolderTrusted(trusted, nestedDir) {
+		t.Fatalf("expected nested folder %q to be trusted", nestedDir)
+	}
+	if IsLocalFolderTrusted(trusted, siblingDir) {
+		t.Fatalf("expected sibling folder %q with shared prefix not to be trusted", siblingDir)
+	}
+	if IsLocalFolderTrusted(trusted, "ssh://devbox/srv/app") {
+		t.Fatal("expected remote ssh:// path not to match IsLocalFolderTrusted")
+	}
+	if IsLocalFolderTrusted(nil, trustedDir) || IsLocalFolderTrusted(trusted, "") {
+		t.Fatal("expected empty inputs to return false")
+	}
+}
+
 func TestLoadMouseCaptureAndDoctor(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

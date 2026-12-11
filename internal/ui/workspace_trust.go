@@ -239,9 +239,7 @@ func readOnlyBlockedCommand(id string) bool {
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
 		"git.branches", "git.stash", "git.more",
-		"plugins.reviewEdits",
-		"acp.cancel", "acp.mode", "acp.authenticate", "acp.restart",
-		"review.open", "review.workspace", "review.acceptHunk", "review.rejectHunk", "review.acceptFile", "review.rejectFile", "review.editHunk", "review.acceptAll", "review.rejectAll":
+		"plugins.reviewEdits":
 		return true
 	}
 	return false

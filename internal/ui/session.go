@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -40,15 +39,6 @@ type workspaceSession struct {
 	PanelDock    string           `json:"panelDock,omitempty"`
 	PanelWidth   int              `json:"panelWidth,omitempty"`
 	PanelHeight  int              `json:"panelHeight,omitempty"`
-
-	// ADE Mode & multiplexer preferences (v2 backward-compatible extension).
-	ADEMode        bool    `json:"adeMode,omitempty"`
-	ADEStageTab    string  `json:"adeStageTab,omitempty"`
-	ADEStageOpen   *bool   `json:"adeStageOpen,omitempty"`
-	ADEAgentRatio  float64 `json:"adeAgentRatio,omitempty"`
-	ADEMuxLayout   string  `json:"adeMuxLayout,omitempty"`
-	ADESidebar     *bool   `json:"adeSidebar,omitempty"`
-	ADESidebarView string  `json:"adeSidebarView,omitempty"`
 
 	// Legacy v1 fields retained for backward-compatible loading.
 	Tabs        []sessionTab `json:"tabs,omitempty"`
@@ -250,7 +240,7 @@ func (a *App) restoreSession() bool {
 	if sess.Root != sessionKey && filepath.Clean(sess.Root) != filepath.Clean(sessionKey) {
 		return false
 	}
-	if sess.Version == 2 && (sess.Layout != nil || sess.hasADEState()) {
+	if sess.Version == 2 && sess.Layout != nil {
 		return a.restoreSessionV2(sess)
 	}
 	if sess.Version == 1 && len(sess.Tabs) > 0 {
@@ -352,24 +342,18 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 
 	root := build(sess.Layout)
 	if root == nil || len(a.docs) == 0 {
-		if !sess.hasADEState() {
-			a.docs = nil
-			a.initPaneTree()
-			return false
-		}
 		a.docs = nil
 		a.initPaneTree()
-		a.addDocument(editor.New())
-	} else {
-		a.paneRoot = root
-		a.maximizedPaneID = 0
-		if mapped := idMap[sess.ActivePaneID]; mapped != 0 && a.findPane(mapped) != nil {
-			a.activeEditorID = mapped
-			a.activePaneID = mapped
-		} else if eds := a.editorPanes(); len(eds) > 0 {
-			a.activeEditorID = eds[0].ID
-			a.activePaneID = eds[0].ID
-		}
+		return false
+	}
+	a.paneRoot = root
+	a.maximizedPaneID = 0
+	if mapped := idMap[sess.ActivePaneID]; mapped != 0 && a.findPane(mapped) != nil {
+		a.activeEditorID = mapped
+		a.activePaneID = mapped
+	} else if eds := a.editorPanes(); len(eds) > 0 {
+		a.activeEditorID = eds[0].ID
+		a.activePaneID = eds[0].ID
 	}
 	if sess.PanelDock == "bottom" || sess.PanelDock == "right" || sess.PanelDock == "left" || sess.PanelDock == "top" {
 		a.panelDock = sess.PanelDock
@@ -383,23 +367,8 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 	a.focus = "editor"
 	a.lastMirroredSplitRatio = a.splitRatio
 	a.syncLegacyMirrors()
-	if sess.hasADEState() {
-		a.restoreADEFromSession(sess)
-	}
 	return true
 }
-
-func (s workspaceSession) hasADEState() bool {
-	return s.ADEMode ||
-		strings.TrimSpace(s.ADEStageTab) != "" ||
-		s.ADEStageOpen != nil ||
-		s.ADEAgentRatio > 0 ||
-		strings.TrimSpace(s.ADEMuxLayout) != "" ||
-		s.ADESidebar != nil ||
-		strings.TrimSpace(s.ADESidebarView) != ""
-}
-
-func (a *App) restoreADEFromSession(sess workspaceSession) {}
 
 func (a *App) restoreSessionV1(sess workspaceSession) bool {
 	ws := a.workspace()

@@ -9,8 +9,6 @@ macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编�
 ```sh
 go build -o sunbook ./cmd/sunbook
 ./sunbook .                              # workspace
-./sunbook --ade .                        # launch in ADE (Agentic Development Environment) mode
-./sunbook --ide .                        # force classic IDE mode (overrides workspaceMode config)
 ./sunbook path/to/file.go                # file, with its parent as the workspace
 ./sunbook --remote ssh://devbox/srv/app  # Remote-SSH workspace (auto-deploys server)
 ./sunbook --doctor                       # external dependency report; no TUI required

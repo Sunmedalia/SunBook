@@ -16,7 +16,6 @@ require (
 	github.com/sourcegraph/jsonrpc2 v0.2.1
 	github.com/yuin/goldmark v1.8.6
 	golang.org/x/sys v0.49.0
-	golang.org/x/text v0.42.0
 )
 
 require (
@@ -35,5 +34,6 @@ require (
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	golang.org/x/sync v0.23.0 // indirect
 	golang.org/x/term v0.46.0 // indirect
+	golang.org/x/text v0.42.0 // indirect
 	kernel.org/pub/linux/libs/security/libcap/psx v1.2.78 // indirect
 )

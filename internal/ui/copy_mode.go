@@ -21,7 +21,6 @@ const (
 	copyBoxPreview
 	copyBoxDiff
 	copyBoxProblems
-	copyBoxACP
 )
 
 const surfaceLineEndCol = 1 << 28
@@ -257,7 +256,7 @@ func (a *App) copyModeShortcut(e *tcell.EventKey, name string) bool {
 
 func isCopyContentFocus(focus string) bool {
 	switch focus {
-	case "editor", "terminal", "markdown", "diff", "problems", "acp":
+	case "editor", "terminal", "markdown", "diff", "problems":
 		return true
 	default:
 		return false
@@ -375,8 +374,6 @@ func copySurfaceSourceLabel(sel surfaceSelection) string {
 		return "Diff (Old)"
 	case copyBoxProblems:
 		return "Problems"
-	case copyBoxACP:
-		return "Agent"
 	default:
 		return "Selection"
 	}
@@ -429,7 +426,7 @@ func (a *App) extractActiveCopySelection() (string, string, bool) {
 				return sel, "Terminal", true
 			}
 		}
-	case "markdown", "diff", "problems", "acp":
+	case "markdown", "diff", "problems":
 		if a.copySel.Active {
 			if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
 				return sel, copySurfaceSourceLabel(a.copySel), true
@@ -474,7 +471,7 @@ func (a *App) copyActiveSelectionForFocus() bool {
 		if a.validateCopyTerminalSelection(a.terminalActive) && a.isTerminalTabVisible(0, a.terminalActive) {
 			return a.copyTerminalSelectionKeepFor(a.terminalActive)
 		}
-	case "markdown", "diff", "problems", "acp":
+	case "markdown", "diff", "problems":
 		if a.copySel.Active {
 			return a.copySurfaceSelectionNow()
 		}
@@ -1425,21 +1422,6 @@ func (a *App) clearDiffCopySelection() {
 		a.copySurfaceDrag = surfaceDragState{}
 	}
 	if a.copyOwner.Kind == copyBoxDiff {
-		a.copyOwner = copyOwner{}
-	}
-}
-
-func (a *App) clearACPCopySelection() {
-	if a.copySel.Kind == copyBoxACP {
-		a.copySel = surfaceSelection{}
-	}
-	if a.copySurfaceDrag.Kind == copyBoxACP {
-		if a.drag == "surfaceSelect" {
-			a.drag = ""
-		}
-		a.copySurfaceDrag = surfaceDragState{}
-	}
-	if a.copyOwner.Kind == copyBoxACP {
 		a.copyOwner = copyOwner{}
 	}
 }
