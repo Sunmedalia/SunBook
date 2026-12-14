@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -703,40 +702,6 @@ func (l *LocalBackend) StartLSPWithOptions(ctx context.Context, root string, ser
 		ExtraPaths:    opts.ExtraPaths,
 		ToolOverrides: opts.ToolOverrides,
 	}, onDiagnostics, onMessage)
-}
-
-func (l *LocalBackend) StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error) {
-	if strings.TrimSpace(opts.Command) != "" {
-		r := l.resolverFor(ctx)
-		res, err := r.Resolve(toolpath.ResolveRequest{
-			ToolID:            "acp:" + opts.AgentID,
-			Primary:           toolpath.Candidate{Command: opts.Command},
-			WorkspaceRoot:     opts.Root,
-			Trusted:           true,
-			AllowProjectLocal: true,
-		})
-		if err == nil && res.Path != "" {
-			opts.Command = res.Path
-			if res.EnvPATH != "" {
-				hasPath := false
-				for k := range opts.Env {
-					if strings.EqualFold(k, "PATH") {
-						hasPath = true
-						break
-					}
-				}
-				if !hasPath {
-					envCopy := make(map[string]string, len(opts.Env)+1)
-					for k, v := range opts.Env {
-						envCopy[k] = v
-					}
-					envCopy["PATH"] = res.EnvPATH
-					opts.Env = envCopy
-				}
-			}
-		}
-	}
-	return acp.Start(ctx, opts, handler)
 }
 
 type limitedBuffer struct {

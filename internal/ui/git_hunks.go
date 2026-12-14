@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -75,7 +74,6 @@ func (a *App) comparisonHunkAction(discard bool) {
 	if discard {
 		a.choose(fmt.Sprintf("Discard hunk %d/%d in %s?", idx+1, len(c.Hunks), path), []item{
 			{Label: "Discard hunk from worktree", Detail: hunk.Header, Action: func() {
-				a.ensureAgentReview().SelfWrites.RecordPathWindow(filepath.Join(root, filepath.FromSlash(path)), 4*time.Second)
 				a.mutateGit("Discarding hunk in "+path, func(ctx context.Context, r string) error {
 					return ws.GitDiscardHunk(ctx, r, hunk)
 				}, func() {

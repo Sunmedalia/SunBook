@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"sunbook/internal/acp"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
@@ -328,9 +327,6 @@ type Backend interface {
 	FormatExternal(ctx context.Context, req FormatRequest) (FormatResult, error)
 	FormatRuff(ctx context.Context, root, filename, content string) (string, error)
 	FormatRuffWithOptions(ctx context.Context, root, filename, content string, opts ToolExecOptions) (string, error)
-
-	// Native ACP Coding Agents
-	StartACP(ctx context.Context, opts acp.StartOptions, handler acp.HostHandler) (*acp.Client, error)
 
 	// Integrated Terminal
 	StartTerminal(ctx context.Context, shell, dir string, w, h int, onOutput func([]byte), onExit func(error)) (*terminal.Session, error)

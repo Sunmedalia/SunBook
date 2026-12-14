@@ -245,40 +245,36 @@ func SaveTrustedFolders(path string, folders []string) error {
 	return saveSettings(path, map[string]any{"trustedFolders": folders})
 }
 
-func SaveDefaultAgent(path, agentID string) error {
-	return saveSettings(path, map[string]any{"defaultAgent": strings.TrimSpace(agentID)})
-}
-
-func SaveAgents(path string, agents map[string]AgentConfig) error {
-	if agents == nil {
-		agents = map[string]AgentConfig{}
+// IsLocalFolderTrusted reports whether local directory dir lies within any
+// trusted local folder in trustedFolders.
+func IsLocalFolderTrusted(trustedFolders []string, dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || strings.HasPrefix(dir, "ssh://") || len(trustedFolders) == 0 {
+		return false
 	}
-	return saveSettings(path, map[string]any{"agents": agents})
-}
-
-func SaveAgentReview(path string, review AgentReviewConfig) error {
-	return saveSettings(path, map[string]any{"agentReview": review})
-}
-
-// SaveWorkspaceMode atomically persists the preferred top-level workspace mode
-// ("ide", "ade", or "last").
-func SaveWorkspaceMode(path, mode string) error {
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	if !ValidWorkspaceMode(mode) {
-		return fmt.Errorf("workspaceMode must be ide, ade, or last")
+	canon := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = filepath.Clean(real)
+		}
+		return p
 	}
-	return saveSettings(path, map[string]any{"workspaceMode": mode})
-}
-
-// SaveADEConfig validates and atomically persists ADE mode configuration under
-// the top-level "ade" key, replacing the stored "ade" object (callers should
-// pass a complete ADEConfig, such as one loaded via Load).
-func SaveADEConfig(path string, cfg ADEConfig) error {
-	cleaned, err := validateADEConfigForSave(cfg)
-	if err != nil {
-		return err
+	target := canon(dir)
+	for _, tf := range trustedFolders {
+		tf = strings.TrimSpace(tf)
+		if tf == "" || strings.HasPrefix(tf, "ssh://") {
+			continue
+		}
+		base := canon(tf)
+		rel, err := filepath.Rel(base, target)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return true
+		}
 	}
-	return saveSettings(path, map[string]any{"ade": cleaned})
+	return false
 }
 
 func SaveExtraPaths(path string, paths []string) error {

@@ -10,19 +10,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/odvcencio/gotreesitter"
-	"sunbook/internal/agent/llm"
 	"sunbook/internal/clipboard"
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
-	"sunbook/internal/review"
 	"sunbook/internal/syntax"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
@@ -129,27 +126,17 @@ type docSyntaxState struct {
 	lastQueryRanges         []syntax.ByteRange
 }
 type App struct {
-	screen                tcell.Screen
-	cfg                   config.Config
-	ws                    workspace.Backend
-	workspaceGen          uint64
-	localTools            *toolpath.Resolver
-	toolProbeDisabled     bool
-	remote                *remoteUIState
-	acp                   *acpState
-	adeMux                *adeMuxState
-	ade                   *adeState
-	nativeProviderFactory func(id string, cfg config.LLMProviderConfig, apiKey, proxyURL string) (llm.Provider, error)
-	nativeModelsFetcher   func(ctx context.Context, providerID string, cfg config.LLMProviderConfig, apiKey, proxyURL string) ([]llm.RemoteModel, error)
-	fetchedNativeModels   map[string][]llm.RemoteModel
-	fetchModelsSeq        uint64
-	agentReview           *agentReviewState
-	selfWritesMu          sync.Mutex
-	selfWrites            *review.SelfWriteTracker
-	localRoot             string
-	root                  string
-	readOnly              bool
-	sessionTrusted        []string
+	screen            tcell.Screen
+	cfg               config.Config
+	ws                workspace.Backend
+	workspaceGen      uint64
+	localTools        *toolpath.Resolver
+	toolProbeDisabled bool
+	remote            *remoteUIState
+	localRoot         string
+	root              string
+	readOnly          bool
+	sessionTrusted    []string
 	pluginState
 	updater                                    updaterState
 	ctx                                        context.Context
@@ -687,7 +674,6 @@ func (a *App) Close() {
 	}
 	a.updater.close()
 	a.closeLSP()
-	a.stopAllADELanesSync(false)
 	a.closeTerminals()
 	for _, st := range a.syntaxDocs {
 		st.closed = true
@@ -722,14 +708,21 @@ func (a *App) openFile(path string, preview bool) error {
 
 // openNavigate jumps to path without promoting an already-open read-only
 // preview tab. Files that are not open yet are opened normally.
+func sameCanonicalPath(aPath, bPath string) bool {
+	if aPath == "" || bPath == "" {
+		return false
+	}
+	if filepath.Clean(aPath) == filepath.Clean(bPath) {
+		return true
+	}
+	return canonicalFSPath(aPath) == canonicalFSPath(bPath)
+}
+
 func (a *App) openNavigate(path string) error {
 	resolved := a.resolveOpenDocPath(path)
 	for _, d := range a.docs {
 		if d.Path == resolved || sameCanonicalPath(d.Path, resolved) {
 			a.activate(d)
-			if a.inADEMode() {
-				a.adeEnsureStage(adeStageCode)
-			}
 			return nil
 		}
 	}
@@ -749,23 +742,12 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 			if !preview && wasPreview {
 				a.notifyPreviewPromoted(d)
 			}
-			if a.inADEMode() {
-				a.adeEnsureStage(adeStageCode)
-			}
 			return nil
 		}
 	}
-	var (
-		d *editor.Document
-		e error
-	)
-	if cached := a.cachedReviewDocForPath(path); cached != nil {
-		d = cached
-	} else {
-		d, e = editor.OpenWith(ws.FileStore(), path)
-		if e != nil {
-			return e
-		}
+	d, e := editor.OpenWith(ws.FileStore(), path)
+	if e != nil {
+		return e
 	}
 	// Read successfully before replacing a preview. A failed open must leave
 	// the current document and its selection intact.
@@ -808,9 +790,6 @@ func (a *App) openResolvedFile(path string, preview bool) error {
 	a.startLanguage(d)
 	a.applyDocSettings(d)
 	a.syncWatchDirs()
-	if a.inADEMode() {
-		a.adeEnsureStage(adeStageCode)
-	}
 	return nil
 }
 func (a *App) changed(d *editor.Document) {
@@ -955,17 +934,6 @@ func (a *App) setCursorStyle(cs tcell.CursorStyle) {
 
 func (a *App) toggleTerminal() {
 	a.termPrefix = ""
-	if a.inADEMode() {
-		if a.focus == "terminal" {
-			a.termFind = nil
-			a.focus = "acpInput"
-			a.syncTerminalFocus()
-			a.invalidate()
-			return
-		}
-		a.adeSetStage(adeStageTerminal, true)
-		return
-	}
 	if a.focus == "terminal" {
 		a.panelMaximized = false
 		if mp := a.findPane(a.maximizedPaneID); mp != nil && mp.isPanel() {
@@ -989,10 +957,6 @@ func (a *App) toggleTerminal() {
 	a.syncTerminalFocus()
 }
 func (a *App) showTerminal() {
-	if a.inADEMode() {
-		a.adeSetStage(adeStageTerminal, true)
-		return
-	}
 	p := a.ensurePanelPane(paneTerminal)
 	if p == nil {
 		return
@@ -1074,7 +1038,6 @@ func (a *App) save(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
-	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, false); e == editor.ErrConflict {
 		a.choose("File changed on disk", []item{{Label: "Reload disk version (discard buffer)", Action: func() {
 			fresh, err := editor.OpenWith(a.workspace().FileStore(), d.Path)
@@ -1104,7 +1067,6 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 		return
 	}
 	normalized, edits := planEditorConfigSave(d, d.Settings)
-	a.recordSelfWrite(d.Path, []byte(normalized))
 	if e := d.SaveText(normalized, true); e != nil {
 		a.showError(e)
 		return
@@ -1116,7 +1078,6 @@ func (a *App) saveForce(d *editor.Document, done func()) {
 	}
 }
 func (a *App) saved(d *editor.Document) {
-	a.recordSelfWriteDoc(d)
 	delete(a.newFileDirs, d)
 	delete(a.fileStates, d)
 	a.keepDocument(d)
@@ -1300,7 +1261,6 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 		delete(a.newFileDirs, d)
 		delete(a.fileStates, d)
 		a.onGitDocumentClosed(d)
-		a.onAgentReviewDocumentClosed(d)
 		a.onEditorFindDocumentClosed(d)
 		a.clearSnippetSessionsForDoc(d)
 		a.onDocHighlightDocumentClosed(d)

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -133,7 +132,6 @@ type HelloRequest struct {
 	TimeoutMs       int               `json:"timeoutMs,omitempty"`
 	TargetDir       string            `json:"targetDir,omitempty"`
 	TargetFile      string            `json:"targetFile,omitempty"`
-	WorkspaceMode   string            `json:"workspaceMode,omitempty"` // optional: "ide" or "ade"
 	Width           int               `json:"width,omitempty"`
 	Height          int               `json:"height,omitempty"`
 	PixelWidth      int               `json:"pixelWidth,omitempty"`
@@ -144,40 +142,21 @@ type HelloRequest struct {
 }
 
 type WelcomeResponse struct {
-	OK                 bool      `json:"ok"`
-	Code               string    `json:"code,omitempty"`
-	Error              string    `json:"error,omitempty"`
-	ProtocolVersion    int       `json:"protocolVersion"`
-	ID                 string    `json:"id,omitempty"`
-	PID                int       `json:"pid,omitempty"`
-	Root               string    `json:"root,omitempty"`
-	Attached           bool      `json:"attached,omitempty"`
-	OpenDocs           int       `json:"openDocs,omitempty"`
-	DirtyDocs          int       `json:"dirtyDocs,omitempty"`
-	Terminals          int       `json:"terminals,omitempty"`
-	ForwardedPorts     int       `json:"forwardedPorts,omitempty"`
-	ActiveAgents       int       `json:"activeAgents,omitempty"`
-	PendingPermissions int       `json:"pendingPermissions,omitempty"`
-	PendingReviews     int       `json:"pendingReviews,omitempty"`
-	WorkspaceMode      string    `json:"workspaceMode,omitempty"` // "ide" or "ade"
-	ActiveLanes        int       `json:"activeLanes,omitempty"`
-	RunningLanes       int       `json:"runningLanes,omitempty"`
-	StartedAt          time.Time `json:"startedAt,omitempty"`
-	SafeShutdown       bool      `json:"safeShutdown,omitempty"`
-	IdleShutdown       bool      `json:"idleShutdown,omitempty"`
-}
-
-// NormalizeWorkspaceMode canonicalizes a daemon workspace mode ("ide" or "ade").
-// Empty or unknown values return "".
-func NormalizeWorkspaceMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "ide":
-		return "ide"
-	case "ade":
-		return "ade"
-	default:
-		return ""
-	}
+	OK              bool      `json:"ok"`
+	Code            string    `json:"code,omitempty"`
+	Error           string    `json:"error,omitempty"`
+	ProtocolVersion int       `json:"protocolVersion"`
+	ID              string    `json:"id,omitempty"`
+	PID             int       `json:"pid,omitempty"`
+	Root            string    `json:"root,omitempty"`
+	Attached        bool      `json:"attached,omitempty"`
+	OpenDocs        int       `json:"openDocs,omitempty"`
+	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
+	Terminals       int       `json:"terminals,omitempty"`
+	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
+	StartedAt       time.Time `json:"startedAt,omitempty"`
+	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
+	IdleShutdown    bool      `json:"idleShutdown,omitempty"`
 }
 
 type ResizePayload struct {

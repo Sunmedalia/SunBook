@@ -143,25 +143,13 @@ func (a *App) key(e *tcell.EventKey) {
 			return
 		}
 	}
-	if (a.focus == "gitMessage" || a.focus == "acpInput") && name == "ctrl+j" {
-		if a.focus == "acpInput" {
-			a.acpInputKey(e, name)
-		} else {
-			a.gitInputKey(e, name)
-		}
+	if a.focus == "gitMessage" && name == "ctrl+j" {
+		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" || id == "acp.toggle" || id == "view.toggleADE" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
 		a.execute(id)
 		return
-	}
-	if a.inADEMode() {
-		if id := a.bindings[name]; id == "ade.cycleLayout" ||
-			id == "ade.switchLane1" || id == "ade.switchLane2" || id == "ade.switchLane3" ||
-			id == "ade.switchLane4" || id == "ade.switchLane5" || id == "ade.switchLane6" {
-			a.execute(id)
-			return
-		}
 	}
 	if a.focus == "terminal" {
 		a.handleTerminalKey(e, name)
@@ -191,60 +179,12 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitLogKey(e, name)
 		return
 	}
-	if a.focus == "acpInput" || a.focus == "acp" {
-		if a.prefix != "" {
-			id := a.bindings[a.prefix+" "+name]
-			a.prefix = ""
-			if id != "" {
-				a.execute(id)
-				return
-			}
-		}
-		if a.bindings[name] == "app.quit" {
-			a.execute("app.quit")
-			return
-		}
-		if name == "ctrl+k" {
-			a.prefix = name
-			a.notify(name + " …")
-			return
-		}
-		if a.focus == "acpInput" {
-			a.acpInputKey(e, name)
-		} else {
-			a.acpTranscriptKey(name)
-		}
-		return
-	}
-	if a.focus == "adeOverview" {
-		a.adeOverviewKey(name)
-		return
-	}
 	if a.focus == "markdown" {
 		a.pluginSplitKey(e, name)
 		return
 	}
 	if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 		a.comparisonKey(e, name)
-		return
-	}
-	if a.reviewingAgent() && (a.focus == "agentReview" || a.focus == "agentReviewEdit" || a.focus == "editor") {
-		if a.focus != "agentReviewEdit" {
-			if a.prefix != "" {
-				id := a.bindings[a.prefix+" "+name]
-				a.prefix = ""
-				if id != "" {
-					a.execute(id)
-					return
-				}
-			}
-			if name == "ctrl+k" {
-				a.prefix = name
-				a.notify(name + " …")
-				return
-			}
-		}
-		a.agentReviewKey(e, name)
 		return
 	}
 	if a.focus == "settingsSearch" {
@@ -272,20 +212,12 @@ func (a *App) key(e *tcell.EventKey) {
 		a.remoteFilterKey(e, name)
 		return
 	}
-	if a.focus == "adeSessionsFilter" {
-		a.adeSessionsFilterKey(e, name)
-		return
-	}
 	if a.focus == "plugins" && (name == "ctrl+f" || name == "/") {
 		a.focusPluginFilter()
 		return
 	}
 	if a.focus == "remote" && (name == "ctrl+f" || name == "/") {
 		a.focusRemoteFilter()
-		return
-	}
-	if a.focus == "adeSessions" && (name == "ctrl+f" || name == "/") {
-		a.focusADESessionsFilter()
 		return
 	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
@@ -336,10 +268,6 @@ func (a *App) key(e *tcell.EventKey) {
 	}
 	if a.focus == "remote" {
 		a.remoteKey(e, name)
-		return
-	}
-	if a.focus == "adeSessions" {
-		a.adeSessionsKey(e, name)
 		return
 	}
 	if a.focus == "tree" {
@@ -705,35 +633,6 @@ func (a *App) typeInput(s string) {
 	a.handleInlineCompletionAfterType(inlineTyped)
 }
 func (a *App) cycleFocus() {
-	if a.inADEMode() {
-		if a.focus == "acpInput" || a.focus == "acp" {
-			if a.ade.stageOpen {
-				a.focusADEStage()
-				return
-			}
-			if a.sidebar && a.sideRect.W > 0 {
-				a.focusSidebar()
-				return
-			}
-			a.focus = "acpInput"
-			return
-		}
-		if sidebarFocus(a.focus) {
-			a.focus = "acpInput"
-			return
-		}
-		// Currently inside Right Context Stage -> Sidebar (if visible) -> acpInput.
-		if a.focus == "agentReviewEdit" {
-			a.exitReviewInlineEdit()
-		}
-		if a.sidebar && a.sideRect.W > 0 {
-			a.focusSidebar()
-			return
-		}
-		a.focus = "acpInput"
-		a.syncTerminalFocus()
-		return
-	}
 	if a.focus == "editor" || a.focus == "diff" {
 		if a.sidebar && a.sideRect.W > 0 {
 			a.focusSidebar()
@@ -1451,14 +1350,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		switch a.drag {
 		case "sidebar":
 			a.sidebarWidth = max(20, x-a.sideRect.X)
-		case "acpDivider":
-			a.dragACPDivider(x)
-		case "adeStageDivider":
-			a.dragADEStageDivider(x)
-		case "adeLaneDividerH":
-			a.dragADELaneDivider(splitHorizontal, x, y)
-		case "adeLaneDividerV":
-			a.dragADELaneDivider(splitVertical, x, y)
 		case "paneDivider":
 			a.dragPaneDividerTo(x, y)
 		case "markdownSplit":
@@ -1507,9 +1398,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		return
 	}
 	// Hover feedback for split dividers.
-	if !press && a.inADEMode() {
-		_ = a.adeHover(x, y)
-	}
 	if !press && !a.comparing() && a.pluginPreview() == nil {
 		if div := a.dividerAt(x, y); div != nil {
 			a.hoverDivider = div.Node
@@ -1570,25 +1458,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	}
 	if a.sidebar && a.sideRect.contains(x, y) {
 		a.sidebarMouse(e, fresh, wheel)
-		return
-	}
-	if rightClick {
-		if laneID, st, _ := a.acpLaneAtContentPoint(x, y); st != nil && a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxACP && a.copySel.PaneID == laneID {
-			if laneID > 0 && a.adeMux != nil && laneID != a.adeMux.activeLaneID {
-				a.switchADELane(laneID)
-			}
-			a.focus = "acp"
-			a.copySurfaceSelectionNow()
-			return
-		}
-	}
-	if a.adeMouse(x, y, wheel, press, fresh) {
-		return
-	}
-	if a.acpMouse(x, y, wheel, press, fresh, e.Modifiers()) {
-		return
-	}
-	if a.agentReviewMouse(x, y, wheel, fresh) {
 		return
 	}
 	// Per-pane editor tab bar clicks, wheel scrolling, and tab/pane drag initiation.

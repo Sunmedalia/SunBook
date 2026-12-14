@@ -598,10 +598,6 @@ func (a *App) equalizeSplits() {
 }
 
 func (a *App) toggleMaximizePane() {
-	if a.inADEMode() && (a.focus == "acpInput" || a.focus == "acp") {
-		a.toggleADELaneZoom()
-		return
-	}
 	cur := a.activePane()
 	if cur == nil {
 		return
