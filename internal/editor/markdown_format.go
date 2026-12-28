@@ -410,7 +410,11 @@ func formatMarkdownRows(source string, rows []mdRow) string {
 		}
 		if heading != nil {
 			title := strings.TrimSpace(reMDClosingHashes.ReplaceAllString(heading[3], ""))
-			line = heading[1] + heading[2] + " " + title
+			if title == "" {
+				line = heading[1] + heading[2]
+			} else {
+				line = heading[1] + heading[2] + " " + title
+			}
 			if len(out) > 0 && out[len(out)-1] != "" {
 				out = append(out, "")
 			}

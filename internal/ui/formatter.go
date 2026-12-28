@@ -36,7 +36,7 @@ func isMarkdownDocument(path, langID string) bool {
 }
 
 func (a *App) formatMarkdownNative(d *editor.Document) {
-	if d == nil || d.Buffer == nil || a.requireDocumentWritable(d) {
+	if d == nil || d.Buffer == nil || a.view() == nil || a.view().Doc != d || a.requireDocumentWritable(d) {
 		return
 	}
 	a.cancelFormatting()

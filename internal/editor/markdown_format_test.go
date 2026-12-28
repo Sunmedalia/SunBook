@@ -38,6 +38,18 @@ func TestFormatMarkdownHeadingsListsTasksAndHardBreaks(t *testing.T) {
 	if again != got {
 		t.Fatalf("FormatMarkdown not idempotent:\nfirst:\n%q\nsecond:\n%q", got, again)
 	}
+
+	// Empty ATX heading drops trailing whitespace cleanly.
+	emptyHeading, err := FormatMarkdown("#   \n")
+	if err != nil {
+		t.Fatalf("empty heading FormatMarkdown failed: %v", err)
+	}
+	if emptyHeading != "#\n" {
+		t.Fatalf("empty heading = %q, want %q", emptyHeading, "#\n")
+	}
+	if emptyAgain, err := FormatMarkdown(emptyHeading); err != nil || emptyAgain != emptyHeading {
+		t.Fatalf("empty heading not idempotent: (%q, %v)", emptyAgain, err)
+	}
 }
 
 func TestFormatMarkdownTablesUnicodeAndEscapedPipes(t *testing.T) {
