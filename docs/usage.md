@@ -333,7 +333,9 @@ without that file are not compatible with this TypeScript server setup.
 
 Go uses gopls. Python uses Pyright for intelligence and declarative Ruff
 formatting by default (falling back to LSP formatting when `ruff` is not
-installed). JS/JSX and TS/TSX use typescript-language-server with TypeScript.
+installed). `.md` / `.markdown` files include built-in pure-Go formatting out of
+the box (table alignment, headings/lists/tasks, and code/front-matter
+protection via `Alt+Shift+F`, overridable via `formatByLanguage.markdown`). JS/JSX and TS/TSX use typescript-language-server with TypeScript.
 Rust uses `rust-analyzer`, C/C++ uses `clangd`, and Java uses `jdtls`.
 Multiple language servers can collaborate on the same file (configured via
 `servers` with optional `extensions`, `fileNames`,

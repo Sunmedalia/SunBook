@@ -22,7 +22,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二�
 | 领域 | 亮点能力 |
 | --- | --- |
 | **现代编辑与视口增强** | AVL Piece Tree + 纯 Go 增量 Tree-sitter（11 种语言，最大 16 MiB）+ `.editorconfig`；非阻塞右上角浮动查找/替换（`Ctrl+F`/`Ctrl+H`、正则实时预览、多光标全选 `Alt+Enter`）、**Tree-sitter Sticky Scroll**、**滚动条 Overview Ruler**、软换行（`Alt+Z`）、代码折叠、多光标、嵌套分屏、自动配对与会话恢复 |
-| **Multi-LSP 与工具链** | 开箱内置 Go (`gopls`)、Python (`pyright`/`basedpyright`/`pylsp`)、TS/JS (`typescript-language-server`)、Rust (`rust-analyzer`)、C/C++ (`clangd`)、Java (`jdtls`)；支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
+| **Multi-LSP 与工具链** | 开箱内置 Go (`gopls`)、Python (`pyright`/`basedpyright`/`pylsp`)、TS/JS (`typescript-language-server`)、Rust (`rust-analyzer`)、C/C++ (`clangd`)、Java (`jdtls`)；支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、内置纯 Go Markdown 格式化与声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
 | **后台守护进程** | macOS/Linux 默认按项目目录后台驻留：`Ctrl+Q` 可选 **Keep in background** 保留标签、未保存草稿、运行中终端与 LSP；再次运行 `sunbook` 自动重连或跨终端无缝接管，子目录启动自动展开高亮定位 |
 | **Git 对比与工作流** | 实时边栏变更标记（`▎`/`▁`）、变更块跳转（`Alt+]`/`Alt+[`）、Inline Blame；双栏语法高亮对比 + 词级行内差异 + Hunk 级暂存/丢弃（`s`/`r`）；内置分支、Stash 与可展开目录树的 Git Log |
 | **内置终端与网页复制** | 真实 PTY（Unix PTY / Windows ConPTY）、Kitty/`modifyOtherKeys`、主题色同步、多会话与 AI Agent 识别、浮动输出搜索、`file:line` 点击跳转；提供 **Select Mode**、有界 **Content Copy Mode**（`Alt+M`）与面向无 OSC 52 网页终端的无边框 **Native Copy Sheet**（`Alt+C`） |
@@ -134,7 +134,7 @@ sunbook --doctor                                # 检查工具链、LSP 与终�
 - **Multi-LSP、6 层工具链解析与外部格式化**：
   - 支持同一文件绑定多个语言服务器（如 Python 同时运行 `pyright` + `ruff`），支持按 `extensions`/`fileNames`/`priority`/`disabledCapabilities` 路由、分区诊断与多服务扇出聚合。
   - 统一 **6 层工具解析**（显式配置 → 项目 `.venv`/`node_modules/.bin` → `extraPaths` → 进程/附着客户端 `$PATH` → SunBook 托管目录 → 登录 Shell 与 `uv`/`pyenv`/`conda`/`mise`/`nvm`/`pnpm`/`go`/`cargo`/Homebrew/Scoop/Mason 常见目录），并在 **F1 → Tools: Manage Language Servers & Tools…** 提供隔离式一键安装器。
-  - 支持声明式外部格式化管线（`formatters` / `formatByLanguage`），提供可取消的外部格式化（`format.external` / `format.cancel`）。
+  - 内置纯 Go Markdown 文档格式化（`Alt+Shift+F` 自动对齐表格、规范标题/列表/任务复选框并保护代码块、Front Matter 与注释），同时支持声明式外部格式化管线（`formatters` / `formatByLanguage`）。
 
 ---
 
