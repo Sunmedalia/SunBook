@@ -14,7 +14,6 @@ import (
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
-	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
 	"sunbook/internal/text"
 	"sunbook/internal/workspace"
@@ -308,72 +307,7 @@ func TestCopyModeTerminalOverridesAppMouseClampsAndKeepsHighlight(t *testing.T) 
 	}
 }
 
-func TestCopyModePreviewDiffAndProblemsBoundedSelection(t *testing.T) {
-	t.Run("MarkdownPreviewReadingAndSource", func(t *testing.T) {
-		a, _ := testApp(t)
-		a.cfg.FilePath = ""
-		doc := a.view().Doc
-		doc.Buffer.Apply([]text.Edit{{Start: 0, End: doc.Buffer.Len(), Text: "# Title\n\npreview_token 中文示例\n"}}, nil, nil)
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "Preview",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "preview_token 中文示例\nsecond_md_line\n"},
-			},
-		})
-		a.draw()
-		waitUpdates(t, a, func() bool { return a.pluginPreview() != nil && len(a.pluginPreview().Rendered) > 0 })
-		a.draw()
-
-		p := a.pluginPreview()
-		a.key(altM())
-		cr := a.previewContentRect(p)
-
-		// Drag past left divider into editor pane: must stay strictly clamped inside previewContentRect.
-		// "preview_token " = cols 0..13, '中' = cols 14..15, '文' = cols 16..17.
-		a.clipboard.SetInternal("")
-		a.message = ""
-		a.clickTime = time.Time{}
-		dragMouse(a, cr.X+17, cr.Y, cr.X-10, cr.Y)
-		waitClipboard(t, a, "preview_token 中文")
-
-		a.draw()
-		// Divider cell at p.Rect.X-1 must NOT have selection background.
-		_, divSt, _ := a.screen.Get(p.Rect.X-1, cr.Y)
-		if divSt.GetBackground() == a.colors.selection {
-			t.Fatal("preview divider was highlighted as selected")
-		}
-
-		// Toggling to Source mode invalidates old selection cleanly and supports bounded Source selection (excluding gutter).
-		a.togglePluginSplitMode()
-		if a.copySel.Active {
-			t.Fatal("toggling preview Read/Source did not invalidate stale selection")
-		}
-		a.draw()
-		srcCR := a.previewContentRect(p)
-		a.clipboard.SetInternal("")
-		a.message = ""
-		a.clickTime = time.Time{}
-		// Click in source gutter must not select.
-		dragMouse(a, p.Rect.X, srcCR.Y, p.Rect.X+1, srcCR.Y)
-		if a.clipboard.Text != "" {
-			t.Fatalf("preview source gutter drag copied %q", a.clipboard.Text)
-		}
-		// Double-click word inside source content rect.
-		a.clickTime = time.Time{}
-		click(a, srcCR.X+2, srcCR.Y)
-		click(a, srcCR.X+2, srcCR.Y)
-		waitClipboard(t, a, "preview_token")
-
-		// Esc exits Copy Mode without closing Markdown preview.
-		a.key(tcell.NewEventKey(tcell.KeyEsc, "", tcell.ModNone))
-		if a.copyMode || a.pluginPreview() == nil {
-			t.Fatalf("Esc should exit Copy Mode without closing preview: copyMode=%v preview=%v", a.copyMode, a.pluginPreview() != nil)
-		}
-	})
-
+func TestCopyModeDiffAndProblemsBoundedSelection(t *testing.T) {
 	t.Run("GitDiffLeftRightIsolation", func(t *testing.T) {
 		a, _ := testApp(t)
 		a.cfg.FilePath = ""
@@ -535,94 +469,6 @@ func TestCopyModeTerminalAltScreenBlocksWheelForwardingAndPreservesSelection(t *
 	}
 	if !a.terminalActive.selection.Active || extractTerminalSelection(a.terminalActive) != "agent_token_123" {
 		t.Fatalf("AltScreen AltScroll in Copy Mode cleared selection: active=%v text=%q", a.terminalActive.selection.Active, extractTerminalSelection(a.terminalActive))
-	}
-}
-
-func TestCopyModeStaticPreviewRefreshInvalidatesSourceAndReadingSelection(t *testing.T) {
-	a, _ := testApp(t)
-	a.cfg.FilePath = ""
-	doc := a.view().Doc
-	openStatic := func(body string) {
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "Static",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: body},
-			},
-		})
-	}
-
-	openStatic("old_token\nsecond_line\n")
-	a.draw()
-	// Switch to Source view so we test Source buffer replacement with identical Version == 0.
-	a.togglePluginSplitMode()
-	a.draw()
-
-	p := a.pluginPreview()
-	a.key(altM())
-	cr := a.previewContentRect(p)
-
-	a.clipboard.SetInternal("")
-	a.message = ""
-	a.clickTime = time.Time{}
-	click(a, cr.X+2, cr.Y)
-	click(a, cr.X+2, cr.Y)
-	waitClipboard(t, a, "old_token")
-	if !a.copySel.Active {
-		t.Fatal("expected Source preview selection to stay active")
-	}
-
-	// 1. Refresh via openPluginSplit (replaces StaticBuffer with a new Version 0 buffer).
-	openStatic("new_token\nsecond_line\n")
-	if a.copySel.Active {
-		t.Fatal("openPluginSplit refresh did not clear stale Source preview selection")
-	}
-	a.draw()
-	a.clipboard.SetInternal("")
-	a.message = ""
-	rightClickMouse(a, cr.X+2, cr.Y)
-	if a.clipboard.Text != "" {
-		t.Fatalf("right-click after refresh copied stale selection: %q", a.clipboard.Text)
-	}
-
-	// 2. Select again, then replace p.StaticBuffer directly (same Version 0) to verify DocBuffer pointer validation.
-	a.clickTime = time.Time{}
-	click(a, cr.X+2, cr.Y)
-	click(a, cr.X+2, cr.Y)
-	waitClipboard(t, a, "new_token")
-
-	p.StaticBuffer = text.New("replaced_token\nsecond_line\n")
-	a.clipboard.SetInternal("")
-	a.message = ""
-	rightClickMouse(a, cr.X+2, cr.Y)
-	if a.copySel.Active || a.clipboard.Text != "" {
-		t.Fatalf("direct StaticBuffer replacement failed to invalidate selection: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
-	}
-
-	// 3. Also verify Reading mode invalidates when StaticBuffer refreshes at identical width & Version 0.
-	a.togglePluginSplitMode()
-	a.draw()
-	waitUpdates(t, a, func() bool { return !p.Rendering && p.RenderBuffer == p.StaticBuffer && len(p.Rendered) > 0 })
-	a.draw()
-	readCR := a.previewContentRect(p)
-	a.clipboard.SetInternal("")
-	a.message = ""
-	a.clickTime = time.Time{}
-	click(a, readCR.X+2, readCR.Y)
-	click(a, readCR.X+2, readCR.Y)
-	waitClipboard(t, a, "replaced_token")
-
-	p.StaticBuffer = text.New("fresh_reading_token\nsecond_line\n")
-	p.RenderWidth = -1
-	a.draw()
-	waitUpdates(t, a, func() bool { return !p.Rendering && p.RenderBuffer == p.StaticBuffer && len(p.Rendered) > 0 })
-	a.clipboard.SetInternal("")
-	a.message = ""
-	rightClickMouse(a, readCR.X+2, readCR.Y)
-	if a.copySel.Active || a.clipboard.Text != "" {
-		t.Fatalf("Reading mode refresh failed to invalidate selection: active=%v clip=%q", a.copySel.Active, a.clipboard.Text)
 	}
 }
 
@@ -795,62 +641,6 @@ func TestCopyModeSamePaneTabSwitchClearsPreviousDocAndTerminalSelection(t *testi
 			t.Fatal("first terminal tab retained stale Copy Mode selection after selecting in second tab")
 		}
 	})
-}
-
-func TestCopyModeReadingPreviewSelectionBoundToCommittedRender(t *testing.T) {
-	a, _ := testApp(t)
-	a.cfg.FilePath = ""
-	doc := a.view().Doc
-	openStatic := func(body string) {
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "AsyncPreview",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: body},
-			},
-		})
-	}
-
-	openStatic("old_token\n")
-	a.draw()
-	p := a.pluginPreview()
-	waitUpdates(t, a, func() bool { return !p.Rendering && len(p.Rendered) > 0 })
-	a.draw()
-
-	a.key(altM())
-	cr := a.previewContentRect(p)
-
-	// Refresh to new_token and draw() to launch async layout (RenderBuffer already updated
-	// while p.Rendered still displays old_token until the goroutine posts back).
-	openStatic("new_token\n")
-	a.draw()
-
-	// Select while old_token is still displayed on screen before draining async render updates.
-	a.clipboard.SetInternal("")
-	a.message = ""
-	a.clickTime = time.Time{}
-	click(a, cr.X+2, cr.Y)
-	click(a, cr.X+2, cr.Y)
-	// Initial selection captured old_token (either still on screen or invalidated once render commits).
-	for len(a.updates) > 0 {
-		fn := <-a.updates
-		fn()
-	}
-	waitUpdates(t, a, func() bool { return !p.Rendering && len(a.clipboardJobs) == 0 })
-
-	// Once the new_token render has committed, stale old_token selection must be invalidated
-	// and right-clicking MUST NOT copy new_token.
-	if a.copySel.Active {
-		t.Fatal("stale Reading selection survived async render commit")
-	}
-	a.clipboard.SetInternal("")
-	a.message = ""
-	rightClickMouse(a, cr.X+2, cr.Y)
-	if a.clipboard.Text != "" {
-		t.Fatalf("right-click after async render commit copied new content %q", a.clipboard.Text)
-	}
 }
 
 func TestCopyModeConsumesEnterWithoutSelectionInTerminalAndEditor(t *testing.T) {
@@ -1103,29 +893,18 @@ func TestCopyModeHorizontalScrollWideCharAlignment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := testApp(t)
 			a.cfg.FilePath = ""
-			doc := a.view().Doc
-			a.openPluginSplit(&pluginOutcome{
-				doc:     doc,
-				buffer:  doc.Buffer,
-				version: doc.Buffer.Version,
-				result: plugin.Result{
-					Title:   "WideSource",
-					Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: tc.line + "\n"},
-				},
+			a.comparison = newGitComparison(gitservice.Comparison{
+				Path:     "wide.txt",
+				OldLabel: "HEAD",
+				NewLabel: "Working",
+				Old:      tc.line + "\n",
+				New:      tc.line + "\n",
 			})
-			a.togglePluginSplitMode() // Source view
-			a.focus = "markdown"
+			a.focus = "diff"
+			a.comparison.Left[0] = 8
 			a.draw()
 
-			// Pan right by 8 columns, splitting right through the width-2 char at cols 7..8.
-			a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
-			p := a.pluginPreview()
-			if p.Left != 8 {
-				t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
-			}
-			a.draw()
-
-			cr := a.previewContentRect(p)
+			cr := a.diffContentRect(a.comparison, 0)
 			// Screen cells must match visual columns: dx=0 is blank (clipped wide char), dx=1='a', dx=2='b'.
 			c0, _, _ := a.screen.Get(cr.X, cr.Y)
 			c1, _, _ := a.screen.Get(cr.X+1, cr.Y)
@@ -1533,32 +1312,20 @@ func TestCopyModeScrollbackCapacityReloadInvalidatesOrShiftsSelection(t *testing
 }
 
 func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
-	t.Run("LeftClippedWideCharAndPastLineEndInPreviewSource", func(t *testing.T) {
+	t.Run("LeftClippedWideCharAndPastLineEndInDiff", func(t *testing.T) {
 		a, _ := testApp(t)
 		a.cfg.FilePath = ""
-		doc := a.view().Doc
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "ClippedWide",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "1234567中\n"},
-			},
+		a.comparison = newGitComparison(gitservice.Comparison{
+			Path:     "wide.txt",
+			OldLabel: "HEAD",
+			NewLabel: "Working",
+			Old:      "1234567中\n",
+			New:      "1234567中\n",
 		})
-		a.togglePluginSplitMode() // Source view
-		a.focus = "markdown"
+		a.focus = "diff"
+		a.comparison.Left[0] = 8
 		a.draw()
-
-		// Pan right once (left=8): cols 0..6 are off-screen, '中' (cols 7..8) is clipped,
-		// leaving the entire visible row blank.
-		a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
-		p := a.pluginPreview()
-		if p.Left != 8 {
-			t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
-		}
-		a.draw()
-		cr := a.previewContentRect(p)
+		cr := a.diffContentRect(a.comparison, 0)
 		if c0, _, _ := a.screen.Get(cr.X, cr.Y); c0 != " " {
 			t.Fatalf("expected blank cell at dx=0 when wide char is clipped, got %q", c0)
 		}
@@ -1588,31 +1355,32 @@ func TestCopyModeDoubleClickBlankOrClippedCellCopiesNothing(t *testing.T) {
 		}
 	})
 
-	t.Run("RightClippedWideCharBlankCellInPreviewSource", func(t *testing.T) {
+	t.Run("RightClippedWideCharBlankCellInDiff", func(t *testing.T) {
 		a, _ := testApp(t)
 		a.cfg.FilePath = ""
-		doc := a.view().Doc
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "RightClippedWide",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "placeholder\n"},
-			},
+		a.comparison = newGitComparison(gitservice.Comparison{
+			Path:     "right.txt",
+			OldLabel: "HEAD",
+			NewLabel: "Working",
+			Old:      "placeholder\n",
+			New:      "placeholder\n",
 		})
-		a.togglePluginSplitMode()
-		a.focus = "markdown"
+		a.focus = "diff"
 		a.draw()
 
-		p := a.pluginPreview()
-		cr := a.previewContentRect(p)
+		cr := a.diffContentRect(a.comparison, 0)
 		// Place a width-2 CJK char starting at the rightmost visible column (cr.W-1),
 		// so it does not fit and renders as a blank cell at dx=cr.W-1.
 		line := strings.Repeat("a", cr.W-1) + "中"
-		p.StaticBuffer = text.New(line + "\n")
-		p.Left = 0
+		a.comparison = newGitComparison(gitservice.Comparison{
+			Path:     "right.txt",
+			OldLabel: "HEAD",
+			NewLabel: "Working",
+			Old:      line + "\n",
+			New:      line + "\n",
+		})
 		a.draw()
+		cr = a.diffContentRect(a.comparison, 0)
 		if lastCell, _, _ := a.screen.Get(cr.X+cr.W-1, cr.Y); lastCell != " " {
 			t.Fatalf("expected blank cell at right-clipped slot, got %q", lastCell)
 		}
@@ -1809,35 +1577,17 @@ func TestCopyModePendingTerminalDragAnchorTrackedOnOutputEviction(t *testing.T) 
 func TestCopyModeTripleClickOffscreenRowCopiesNothingButVisibleRowCopiesFullLine(t *testing.T) {
 	a, _ := testApp(t)
 	a.cfg.FilePath = ""
-	doc := a.view().Doc
-	a.openPluginSplit(&pluginOutcome{
-		doc:     doc,
-		buffer:  doc.Buffer,
-		version: doc.Buffer.Version,
-		result: plugin.Result{
-			Title: "OffscreenTripleClick",
-			Preview: &plugin.Preview{
-				Kind: "markdown",
-				Mode: "static",
-				Text: "1234567中\nshort\n1234567中ab\n",
-			},
-		},
+	a.comparison = newGitComparison(gitservice.Comparison{
+		Path:     "offscreen.txt",
+		OldLabel: "HEAD",
+		NewLabel: "Working",
+		Old:      "1234567中\nshort\n1234567中ab\n",
+		New:      "1234567中\nshort\n1234567中ab\n",
 	})
-	a.togglePluginSplitMode() // Source view
-	a.focus = "markdown"
+	a.focus = "diff"
+	a.comparison.Left[0] = 8
 	a.draw()
-
-	// Pan right once (left=8):
-	// - row 0 ("1234567中"): cols 0..6 off-screen, '中' clipped -> completely blank
-	// - row 1 ("short"): cols 0..4 off-screen -> completely blank
-	// - row 2 ("1234567中ab"): "ab" visible at dx=1..2 -> visible row
-	a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
-	p := a.pluginPreview()
-	if p.Left != 8 {
-		t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
-	}
-	a.draw()
-	cr := a.previewContentRect(p)
+	cr := a.diffContentRect(a.comparison, 0)
 
 	a.key(altM())
 	tripleClick := func(x, y int) {
@@ -1957,19 +1707,16 @@ func TestCopyModeReleaseCoordinatesIncludedInAutoCopy(t *testing.T) {
 		a.mouse(tcell.NewEventMouse(tcr.X+5, tcr.Y, tcell.ButtonNone, tcell.ModNone))
 		waitClipboard(t, a, "abcdef")
 
-		doc := a.view().Doc
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "ReleaseSurface",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "abcdef\n"},
-			},
+		a.comparison = newGitComparison(gitservice.Comparison{
+			Path:     "release.txt",
+			OldLabel: "HEAD",
+			NewLabel: "Working",
+			Old:      "abcdef\n",
+			New:      "abcdef\n",
 		})
-		a.togglePluginSplitMode()
+		a.focus = "diff"
 		a.draw()
-		scr := a.previewContentRect(a.pluginPreview())
+		scr := a.diffContentRect(a.comparison, 0)
 
 		a.clipboard.SetInternal("")
 		a.message = ""
@@ -1992,27 +1739,17 @@ func TestCopyModeHorizontalClippedWordSelectionMatchesHighlight(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := testApp(t)
 			a.cfg.FilePath = ""
-			doc := a.view().Doc
-			a.openPluginSplit(&pluginOutcome{
-				doc:     doc,
-				buffer:  doc.Buffer,
-				version: doc.Buffer.Version,
-				result: plugin.Result{
-					Title:   "ClippedWord",
-					Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: tc.line + "\n"},
-				},
+			a.comparison = newGitComparison(gitservice.Comparison{
+				Path:     "clipped.txt",
+				OldLabel: "HEAD",
+				NewLabel: "Working",
+				Old:      tc.line + "\n",
+				New:      tc.line + "\n",
 			})
-			a.togglePluginSplitMode() // Source view
-			a.focus = "markdown"
+			a.focus = "diff"
+			a.comparison.Left[0] = 8
 			a.draw()
-
-			a.key(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
-			p := a.pluginPreview()
-			if p.Left != 8 {
-				t.Fatalf("expected p.Left=8 after Right arrow, got %d", p.Left)
-			}
-			a.draw()
-			cr := a.previewContentRect(p)
+			cr := a.diffContentRect(a.comparison, 0)
 
 			a.key(altM())
 			a.clipboard.SetInternal("")
@@ -2068,20 +1805,17 @@ func BenchmarkSurfaceWordDrag512KiBLine(b *testing.B) {
 	bigLine := "abcd efgh " + strings.Repeat("z", 512*1024)
 	a, _ := testApp(b)
 	a.cfg.FilePath = ""
-	doc := a.view().Doc
-	a.openPluginSplit(&pluginOutcome{
-		doc:     doc,
-		buffer:  doc.Buffer,
-		version: doc.Buffer.Version,
-		result: plugin.Result{
-			Title:   "LongLineBench",
-			Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: bigLine + "\n"},
-		},
+	a.comparison = newGitComparison(gitservice.Comparison{
+		Path:     "long.txt",
+		OldLabel: "HEAD",
+		NewLabel: "Working",
+		Old:      bigLine + "\n",
+		New:      bigLine + "\n",
 	})
-	a.togglePluginSplitMode()
+	a.focus = "diff"
 	a.draw()
 	a.key(altM())
-	cr := a.previewContentRect(a.pluginPreview())
+	cr := a.diffContentRect(a.comparison, 0)
 
 	// Double-click "abcd" and keep button held so dragSurfaceSelection runs in Mode 1 (word drag).
 	a.clickTime = time.Time{}

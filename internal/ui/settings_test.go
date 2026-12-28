@@ -270,17 +270,17 @@ func TestSettingsTabCategoriesSearchInPlaceControlsAndReset(t *testing.T) {
 		t.Fatalf("Tab did not advance to Code & AI, got %q", a.settingsTab.Category)
 	}
 	a.draw()
-	// Click "Tools & Remote" category tab.
+	// Click "Tools" category tab.
 	clickedTools := false
 	for _, tab := range a.settingsTab.CategoryTabs {
-		if tab.ID == settingsCatToolsRemote {
+		if tab.ID == settingsCatTools {
 			click(a, tab.Rect.X+2, tab.Rect.Y)
 			clickedTools = true
 			break
 		}
 	}
-	if !clickedTools || a.settingsTab.Category != settingsCatToolsRemote {
-		t.Fatalf("clicking Tools & Remote tab failed: clicked=%v cat=%q", clickedTools, a.settingsTab.Category)
+	if !clickedTools || a.settingsTab.Category != settingsCatTools {
+		t.Fatalf("clicking Tools tab failed: clicked=%v cat=%q", clickedTools, a.settingsTab.Category)
 	}
 
 	// 2. Real-time cross-category search via '/' finds Tab Size even while on Tools & Remote tab!
@@ -353,7 +353,7 @@ func TestSettingsTabCategoriesSearchInPlaceControlsAndReset(t *testing.T) {
 	}
 
 	// 5. Right-pane 1-click enum option card (Tool Probe Shell: interactive) applies immediately.
-	a.setSettingsCategory(settingsCatToolsRemote)
+	a.setSettingsCategory(settingsCatTools)
 	for i, e := range a.settingsTab.Visible {
 		if e.ID == "toolProbeShell" {
 			a.settingsTab.Selected = i

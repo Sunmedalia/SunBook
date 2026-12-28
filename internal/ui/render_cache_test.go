@@ -507,34 +507,12 @@ func TestRenderSnapshotIdenticalWithAndWithoutCache(t *testing.T) {
 	compareModes("standard_left5")
 	a.view().Left = 0
 
-	// 3. Standard editor pane with multi-line ghost text.
-	a.inlineCompletion = &inlineCompletionState{
-		Doc:     d,
-		Version: b.Version,
-		Head:    a.view().Head(),
-		Items:   []string{"ghostFirst()\n\tghostSecond()"},
-		Index:   0,
-	}
-	compareModes("standard_ghost")
-	a.inlineCompletion = nil
-
-	// 4. Display-map pane (word wrap on + folded block).
+	// 3. Display-map pane (word wrap on + folded block).
 	a.cfg.WordWrap = "on"
 	a.view().Folds.Fold(9, 11)
 	compareModes("displaymap_wrap_fold")
 
-	// 5. Display-map pane with multi-line ghost text.
-	a.inlineCompletion = &inlineCompletionState{
-		Doc:     d,
-		Version: b.Version,
-		Head:    a.view().Head(),
-		Items:   []string{"wrapGhost1\n\twrapGhost2"},
-		Index:   0,
-	}
-	compareModes("displaymap_ghost")
-	a.inlineCompletion = nil
-
-	// 6. Grapheme cluster wider than 255 cells (300 Hangul U+1161) followed by 'X'
+	// 4. Grapheme cluster wider than 255 cells (300 Hangul U+1161) followed by 'X'
 	// with horizontal scroll Left=250 must render 'X' at relative column 50 identically.
 	a.cfg.WordWrap = "off"
 	a.view().Folds.UnfoldAll()

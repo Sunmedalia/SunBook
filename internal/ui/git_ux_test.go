@@ -520,9 +520,8 @@ func TestCommandAndSettingsOrderingInvariants(t *testing.T) {
 		"Theme…",
 		"File Icons…",
 		"Button & Sidebar Icons…",
-		"Plugin Settings…",
-		"Plugins…",
 		"Word Wrap…",
+		"Font Display…",
 	}
 	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < len(wantSettings) {
 		t.Fatalf("unexpected settings tab entries: %+v", a.settingsTab)

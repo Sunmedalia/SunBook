@@ -2,13 +2,11 @@ package ui
 
 import (
 	"os"
-	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"sunbook/internal/config"
 	"sunbook/internal/editor"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
@@ -29,42 +27,13 @@ func (a *App) initWorkspaceWatcher() {
 	if ws == nil {
 		return
 	}
-	if ws.Target().IsRemote && !a.cfg.EffectiveSSHRemoteWatcher() {
-		return
-	}
 	w, err := ws.NewWatcher()
 	if err != nil || w == nil {
 		return
 	}
 	a.watcher = w
 	a.watcherBackend = ws
-	a.remoteGitWatchDirs = nil
-	if sw, ok := w.(workspace.SpecWatcher); ok {
-		a.watcherDegraded = true
-		sw.SetStatusListener(func(st workspace.WatcherStatus) {
-			a.postQuiet(func() {
-				if a.watcher != w {
-					return
-				}
-				if st.Unsupported {
-					a.watcher = nil
-					a.watcherBackend = nil
-					a.watcherDegraded = false
-					a.remoteGitWatchDirs = nil
-					a.tightenFallbackPollDeadline()
-					return
-				}
-				wasHealthy := a.watcherActiveHealthy()
-				a.watcherDegraded = st.Degraded
-				a.remoteGitWatchDirs = append([]string(nil), st.GitDirs...)
-				if wasHealthy && !a.watcherActiveHealthy() {
-					a.tightenFallbackPollDeadline()
-				}
-			})
-		})
-	} else {
-		a.watcherDegraded = false
-	}
+	a.watcherDegraded = false
 	a.syncWatchDirs()
 }
 
@@ -75,7 +44,6 @@ func (a *App) closeWorkspaceWatcher() {
 	}
 	a.watcherBackend = nil
 	a.watcherDegraded = false
-	a.remoteGitWatchDirs = nil
 	a.watchGitDue = zeroTime
 	a.watchTreeDue = zeroTime
 }
@@ -88,13 +56,7 @@ func (a *App) watcherEvents() <-chan workspace.WatchBatch {
 }
 
 func (a *App) watcherActiveHealthy() bool {
-	if a.watcher == nil || a.watcherDegraded {
-		return false
-	}
-	if a.isRemote() {
-		return a.workspace().ConnState() == workspace.StateConnected
-	}
-	return true
+	return a.watcher != nil && !a.watcherDegraded
 }
 
 func (a *App) tightenFallbackPollDeadline() {
@@ -119,66 +81,12 @@ func isIgnoredWatchDirName(name string) bool {
 	return false
 }
 
-func cleanWatchPath(p string, posix bool) string {
-	if p == "" {
-		return ""
-	}
-	if posix {
-		return stdpath.Clean(p)
-	}
-	return filepath.Clean(p)
-}
-
-func isPathInRemoteDir(dir, target string) bool {
-	dir = stdpath.Clean(dir)
-	target = stdpath.Clean(target)
-	if dir == "" || target == "" {
-		return false
-	}
-	if target == dir {
-		return true
-	}
-	if dir == "/" {
-		return strings.HasPrefix(target, "/")
-	}
-	return strings.HasPrefix(target, dir+"/")
-}
-
-func hasIgnoredWatchSegmentRemote(root, target string) bool {
-	root = stdpath.Clean(root)
-	target = stdpath.Clean(target)
-	if root == "" || target == "" || target == root {
-		return false
-	}
-	var rel string
-	if root == "/" {
-		if !strings.HasPrefix(target, "/") {
-			return false
-		}
-		rel = strings.TrimPrefix(target, "/")
-	} else if strings.HasPrefix(target, root+"/") {
-		rel = strings.TrimPrefix(target, root+"/")
-	} else {
-		return false
-	}
-	for _, part := range strings.Split(rel, "/") {
-		if isIgnoredWatchDirName(part) {
-			return true
-		}
-	}
-	return false
-}
-
 // syncWatchDirs pushes the priority-ordered directory watch list to a.watcher:
-//  1. Config dir (local only), open document parent dirs, and .editorconfig ancestor dirs
-//  2. Git metadata dirs (.git, refs/heads, refs/remotes; resolved host-side on Remote-SSH)
+//  1. Config dir, open document parent dirs, and .editorconfig ancestor dirs
+//  2. Git metadata dirs (.git, refs/heads, refs/remotes)
 //  3. Workspace root and expanded Explorer directories (filtering high-noise dirs)
 func (a *App) syncWatchDirs() {
 	if a.watcher == nil {
-		return
-	}
-	if a.isRemote() {
-		a.syncRemoteWatchDirs()
 		return
 	}
 	dirs := make([]string, 0, 16+len(a.docs)+len(a.expanded))
@@ -215,7 +123,7 @@ func (a *App) syncWatchDirs() {
 		if gitRoot == "" && a.root != "" {
 			gitRoot = a.root
 		}
-		for _, gd := range workspace.ResolveGitWatchDirs(gitRoot) {
+		for _, gd := range a.gitWatchDirs(gitRoot) {
 			addDir(gd)
 		}
 	}
@@ -243,106 +151,6 @@ func (a *App) syncWatchDirs() {
 	a.watcherDegraded = degraded
 }
 
-func (a *App) syncRemoteWatchDirs() {
-	posix := a.usesRemotePOSIXPaths()
-	rootClean := cleanWatchPath(a.root, posix)
-	rootPrefix := ""
-	if !posix && rootClean != "" {
-		rootPrefix = rootClean + string(filepath.Separator)
-	}
-	inRoot := func(target string) bool {
-		if rootClean == "" || target == "" {
-			return false
-		}
-		if posix {
-			return isPathInRemoteDir(rootClean, target)
-		}
-		return target == rootClean || strings.HasPrefix(target, rootPrefix)
-	}
-
-	priority := make([]string, 0, 8+len(a.docs)*2)
-	addPrio := func(d string) {
-		if d != "" {
-			priority = append(priority, cleanWatchPath(d, posix))
-		}
-	}
-	// Tier 1 (Remote): open document parent dirs and .editorconfig ancestors
-	// bounded at workspace root (never send local a.cfg.FilePath to remote host).
-	for _, d := range a.docs {
-		if d == nil || d.Path == "" {
-			continue
-		}
-		docDir := a.pathDir(cleanWatchPath(d.Path, posix))
-		addPrio(docDir)
-		if inRoot(docDir) {
-			for cur := docDir; cur != "" && cur != rootClean; {
-				parent := a.pathDir(cur)
-				if parent == cur {
-					break
-				}
-				addPrio(parent)
-				cur = parent
-			}
-		}
-	}
-	if rootClean != "" {
-		addPrio(rootClean)
-	}
-
-	// Tier 2 (Remote): pass cleaned GitRoot so the remote server resolves
-	// symlinks and .git/worktree metadata directories on its own filesystem.
-	gitRoot := ""
-	if !a.readOnly {
-		if raw := strings.TrimSpace(a.git.Root); raw != "" {
-			gitRoot = cleanWatchPath(raw, posix)
-		} else {
-			gitRoot = rootClean
-		}
-	}
-
-	// Tier 3 (Remote): workspace root and expanded Explorer directories.
-	dirs := make([]string, 0, 1+len(a.expanded))
-	if rootClean != "" {
-		dirs = append(dirs, rootClean)
-	}
-	if len(a.expanded) > 0 {
-		expDirs := make([]string, 0, len(a.expanded))
-		for dir, open := range a.expanded {
-			if !open || dir == "" {
-				continue
-			}
-			clean := cleanWatchPath(dir, posix)
-			if rootClean != "" {
-				if posix && hasIgnoredWatchSegmentRemote(rootClean, clean) {
-					continue
-				}
-				if !posix && hasIgnoredWatchSegment(rootClean, clean) {
-					continue
-				}
-			}
-			expDirs = append(expDirs, clean)
-		}
-		sort.Strings(expDirs)
-		dirs = append(dirs, expDirs...)
-	}
-
-	spec := workspace.WatchSyncSpec{
-		PriorityDirs: priority,
-		GitRoot:      gitRoot,
-		Dirs:         dirs,
-	}
-	if sw, ok := a.watcher.(workspace.SpecWatcher); ok {
-		_, degraded := sw.SyncSpec(spec)
-		a.watcherDegraded = degraded
-		return
-	}
-	flat := make([]string, 0, len(priority)+len(dirs))
-	flat = append(flat, priority...)
-	flat = append(flat, dirs...)
-	_, degraded := a.watcher.SyncDirs(flat)
-	a.watcherDegraded = degraded
-}
-
 func hasIgnoredWatchSegment(root, dir string) bool {
 	rel, err := filepath.Rel(root, dir)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
@@ -356,18 +164,26 @@ func hasIgnoredWatchSegment(root, dir string) bool {
 	return false
 }
 
+func (a *App) gitWatchDirs(gitRoot string) []string {
+	if gitRoot == "" {
+		return nil
+	}
+	if a.cachedGitWatchRoot == gitRoot {
+		return a.cachedGitWatchDirs
+	}
+	dirs := workspace.ResolveGitWatchDirs(gitRoot)
+	a.cachedGitWatchRoot = gitRoot
+	a.cachedGitWatchDirs = dirs
+	return dirs
+}
+
 func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
-	remote := a.isRemote()
-	posix := a.usesRemotePOSIXPaths()
 	if batch.Overflow {
-		if !remote {
-			a.reloadConfigFromDisk(false, true)
-		}
+		a.workspace().InvalidateSearchCacheAll()
+		a.reloadConfigFromDisk(false, true)
 		a.invalidateEditorConfigCache()
-		if !remote || a.workspace().ConnState() == workspace.StateConnected {
-			if a.refreshAllDocSettings() {
-				a.invalidate()
-			}
+		if a.refreshAllDocSettings() {
+			a.invalidate()
 		}
 		a.pollFiles(false)
 		if !a.readOnly {
@@ -381,34 +197,24 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 	}
 
 	cfgPath := ""
-	pluginSettingsPath := ""
-	if !remote && a.cfg.FilePath != "" {
+	if a.cfg.FilePath != "" {
 		cfgPath = canonicalFSPath(a.cfg.FilePath)
-		pluginSettingsPath = canonicalFSPath(config.PluginSettingsPath(a.cfg.FilePath))
 	}
 
-	var gitDirs []string
-	if remote {
-		gitDirs = a.remoteGitWatchDirs
-	} else {
-		gitRoot := a.resolvedGitRoot()
-		gitDirs = workspace.ResolveGitWatchDirs(gitRoot)
-	}
+	gitRoot := a.resolvedGitRoot()
+	gitDirs := a.gitWatchDirs(gitRoot)
 
-	rootClean := cleanWatchPath(a.root, posix)
+	rootClean := filepath.Clean(a.root)
 	rootPrefix := ""
-	if !posix && rootClean != "" {
+	if rootClean != "" {
 		rootPrefix = rootClean + string(filepath.Separator)
 	}
 
 	openByPath := make(map[string]*editor.Document, len(a.docs))
 	for _, d := range a.docs {
 		if d != nil && d.Path != "" {
-			cleanDoc := cleanWatchPath(d.Path, posix)
-			openByPath[cleanDoc] = d
-			if !remote {
-				openByPath[canonicalFSPath(d.Path)] = d
-			}
+			openByPath[filepath.Clean(d.Path)] = d
+			openByPath[canonicalFSPath(d.Path)] = d
 		}
 	}
 
@@ -422,46 +228,38 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 		createdPaths []string
 		removedPaths []string
 		lspEvents    []lsp.FileEvent
+		changedCache []string
+		treeDirty    bool
 	)
 
 	for _, ev := range batch.Events {
-		clean := cleanWatchPath(ev.Path, posix)
-		if clean == "" {
+		if ev.Path == "" {
 			continue
 		}
-		canon := clean
-		if !remote {
-			canon = canonicalFSPath(clean)
+		clean := filepath.Clean(ev.Path)
+		changedCache = append(changedCache, clean)
+		if ev.Op&(workspace.WatchCreate|workspace.WatchRemove|workspace.WatchRename) != 0 {
+			treeDirty = true
 		}
+		canon := canonicalFSPath(clean)
 
-		if !remote && cfgPath != "" && (clean == cfgPath || canon == cfgPath || clean == pluginSettingsPath || canon == pluginSettingsPath) {
+		if cfgPath != "" && (clean == cfgPath || canon == cfgPath) {
 			reloadConfig = true
 		}
-		baseName := filepath.Base(clean)
-		if posix {
-			baseName = stdpath.Base(clean)
-		}
-		if baseName == ".editorconfig" {
+		if filepath.Base(clean) == ".editorconfig" {
 			reloadEC = true
 		}
 		if d := openByPath[clean]; d != nil && !seenDocs[d] {
 			seenDocs[d] = true
 			targetedDocs = append(targetedDocs, d)
-		} else if !remote {
-			if d := openByPath[canon]; d != nil && !seenDocs[d] {
-				seenDocs[d] = true
-				targetedDocs = append(targetedDocs, d)
-			}
+		} else if d := openByPath[canon]; d != nil && !seenDocs[d] {
+			seenDocs[d] = true
+			targetedDocs = append(targetedDocs, d)
 		}
 
 		isGitMeta := false
 		for _, gd := range gitDirs {
-			if posix {
-				if isPathInRemoteDir(gd, clean) {
-					isGitMeta = true
-					break
-				}
-			} else if clean == gd || strings.HasPrefix(clean, gd+string(filepath.Separator)) {
+			if clean == gd || strings.HasPrefix(clean, gd+string(filepath.Separator)) {
 				isGitMeta = true
 				break
 			}
@@ -473,19 +271,8 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			continue
 		}
 
-		var inWorkspace bool
-		var ignored bool
-		if posix {
-			inWorkspace = rootClean != "" && isPathInRemoteDir(rootClean, clean)
-			if inWorkspace {
-				ignored = hasIgnoredWatchSegmentRemote(rootClean, clean)
-			}
-		} else {
-			inWorkspace = rootPrefix != "" && (clean == rootClean || strings.HasPrefix(clean, rootPrefix))
-			if inWorkspace {
-				ignored = hasIgnoredWatchSegment(rootClean, clean)
-			}
-		}
+		inWorkspace := rootPrefix != "" && (clean == rootClean || strings.HasPrefix(clean, rootPrefix))
+		ignored := inWorkspace && hasIgnoredWatchSegment(rootClean, clean)
 
 		if inWorkspace && !ignored {
 			if !a.readOnly {
@@ -494,68 +281,34 @@ func (a *App) handleWatchBatch(batch workspace.WatchBatch) {
 			if ev.Op&(workspace.WatchCreate|workspace.WatchRemove|workspace.WatchRename) != 0 {
 				refreshTree = true
 				if ev.Op&workspace.WatchCreate != 0 {
-					switch ev.Kind {
-					case workspace.WatchEntryRegular:
+					if st, err := os.Stat(clean); err == nil && st.Mode().IsRegular() {
 						createdPaths = append(createdPaths, clean)
-					case workspace.WatchEntryUnknown:
-						if !remote {
-							if st, err := os.Stat(clean); err == nil && st.Mode().IsRegular() {
-								createdPaths = append(createdPaths, clean)
-							}
-						}
 					}
 				}
 				if ev.Op&(workspace.WatchRemove|workspace.WatchRename) != 0 {
-					switch ev.Kind {
-					case workspace.WatchEntryMissing:
+					if _, err := os.Stat(clean); os.IsNotExist(err) {
 						removedPaths = append(removedPaths, clean)
-					case workspace.WatchEntryUnknown:
-						if !remote {
-							if _, err := os.Stat(clean); os.IsNotExist(err) {
-								removedPaths = append(removedPaths, clean)
-							}
-						}
 					}
 				}
 			}
 			if ct := watchOpToLSPChangeType(ev.Op); ct != 0 {
 				lspEvents = append(lspEvents, lsp.FileEvent{URI: a.lspURI(clean), Type: ct})
-				a.invalidateDirSymbols(a.pathDir(clean))
+				a.invalidateDirSymbols(filepath.Dir(clean))
 			}
 		}
 	}
 
-	if !remote {
-		if inv, ok := a.workspace().(workspace.SearchCacheInvalidator); ok {
-			if batch.Overflow {
-				inv.InvalidateSearchCacheAll()
-			} else if len(batch.Events) > 0 {
-				var changed []string
-				treeDirty := false
-				for _, ev := range batch.Events {
-					if clean := cleanWatchPath(ev.Path, false); clean != "" {
-						changed = append(changed, clean)
-					}
-					if ev.Op&(workspace.WatchCreate|workspace.WatchRemove|workspace.WatchRename) != 0 {
-						treeDirty = true
-					}
-				}
-				if len(changed) > 0 {
-					inv.InvalidateSearchCache(changed, treeDirty)
-				}
-			}
-		}
+	if len(changedCache) > 0 {
+		a.workspace().InvalidateSearchCache(changedCache, treeDirty)
 	}
 
-	if reloadConfig && !remote {
+	if reloadConfig {
 		a.reloadConfigFromDisk(false, true)
 	}
 	if reloadEC {
 		a.invalidateEditorConfigCache()
-		if !remote || a.workspace().ConnState() == workspace.StateConnected {
-			if a.refreshAllDocSettings() {
-				a.invalidate()
-			}
+		if a.refreshAllDocSettings() {
+			a.invalidate()
 		}
 	}
 	if len(targetedDocs) > 0 {
@@ -613,7 +366,7 @@ func (a *App) notifyLSPFileEvent(path string, changeType int) {
 	if path == "" || len(a.clients) == 0 {
 		return
 	}
-	a.dispatchLSPWatchedFiles([]lsp.FileEvent{{URI: a.lspURI(a.pathClean(path)), Type: changeType}})
+	a.dispatchLSPWatchedFiles([]lsp.FileEvent{{URI: a.lspURI(filepath.Clean(path)), Type: changeType}})
 }
 
 // applyIncrementalTreeIndex updates the cached flat file index in place for
@@ -622,17 +375,16 @@ func (a *App) applyIncrementalTreeIndex(created, removed []string) {
 	if !a.treeIndexReady || (len(created) == 0 && len(removed) == 0) {
 		return
 	}
-	posix := a.usesRemotePOSIXPaths()
 	changed := false
 	paths := a.treeFiles.Paths
 	if len(removed) > 0 && len(paths) > 0 {
 		drop := make(map[string]struct{}, len(removed))
 		for _, p := range removed {
-			drop[cleanWatchPath(p, posix)] = struct{}{}
+			drop[filepath.Clean(p)] = struct{}{}
 		}
 		kept := make([]string, 0, len(paths))
 		for _, p := range paths {
-			if _, rm := drop[cleanWatchPath(p, posix)]; rm {
+			if _, rm := drop[filepath.Clean(p)]; rm {
 				changed = true
 				continue
 			}
@@ -643,10 +395,10 @@ func (a *App) applyIncrementalTreeIndex(created, removed []string) {
 	if len(created) > 0 {
 		existing := make(map[string]struct{}, len(paths))
 		for _, p := range paths {
-			existing[cleanWatchPath(p, posix)] = struct{}{}
+			existing[filepath.Clean(p)] = struct{}{}
 		}
 		for _, p := range created {
-			clean := cleanWatchPath(p, posix)
+			clean := filepath.Clean(p)
 			if _, ok := existing[clean]; ok {
 				continue
 			}

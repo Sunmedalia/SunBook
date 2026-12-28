@@ -7,16 +7,14 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
-	"sunbook/internal/plugin"
 )
 
-// reloadConfigFromDisk reloads config.json (and its sibling plugin-settings file)
-// when changed on disk (or when force is true) and live-applies all hot-reloadable
-// settings to the running App without restarting.
+// reloadConfigFromDisk reloads config.json when changed on disk (or when force
+// is true) and live-applies all hot-reloadable settings to the running App
+// without restarting.
 func (a *App) reloadConfigFromDisk(force, notifyUser bool) bool {
 	return a.reloadConfigFromDiskWith(force, notifyUser, true)
 }
@@ -34,15 +32,13 @@ func (a *App) reloadConfigFromDiskStatus(force, notifyUser, applyMouse bool) (bo
 	if cfgErr != nil {
 		return false, cfgErr
 	}
-	pluginSettingsPath := config.PluginSettingsPath(a.cfg.FilePath)
-	curPS, _ := statMouseCaptureFile(pluginSettingsPath)
 
-	if !force && a.configSync.sameAs(curCfg) && a.pluginSettingsSync.sameAs(curPS) {
+	if !force && a.configSync.sameAs(curCfg) {
 		return false, nil
 	}
 	// If config.json had a parse/validation error on this exact file version,
 	// stay silent until the file actually changes again on disk.
-	if !force && a.configReloadFailedDisk.initialized && a.configReloadFailedDisk.sameAs(curCfg) && a.pluginSettingsSync.sameAs(curPS) {
+	if !force && a.configReloadFailedDisk.initialized && a.configReloadFailedDisk.sameAs(curCfg) {
 		return false, nil
 	}
 
@@ -57,7 +53,6 @@ func (a *App) reloadConfigFromDiskStatus(force, notifyUser, applyMouse bool) (bo
 		return false, err
 	}
 	a.configSync = curCfg
-	a.pluginSettingsSync = curPS
 	a.configReloadFailedDisk = mouseCaptureFileState{}
 	if len(next.LoadWarnings) > 0 && notifyUser && !a.isDetached() {
 		a.notify("Config reload warning: " + strings.Join(next.LoadWarnings, "; "))
@@ -76,27 +71,6 @@ func (a *App) reloadConfigFromDiskStatus(force, notifyUser, applyMouse bool) (bo
 	return a.applyReloadedConfig(next, notifyUser, applyMouse), nil
 }
 
-func samePluginPrefs(a, b map[string]plugin.Preference) bool {
-	if len(a) == 0 && len(b) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-func samePluginSettings(a, b map[string]map[string]any) bool {
-	if len(a) == 0 && len(b) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-func sameHostPluginSettings(a, b map[string]map[string]map[string]any) bool {
-	if len(a) == 0 && len(b) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(a, b)
-}
-
 func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse bool) bool {
 	prev := a.cfg
 
@@ -109,24 +83,16 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	mouseChanged := prev.MouseCapture != next.MouseCapture
 	copySheetChanged := prev.EffectiveCopyModeNativeSheet() != next.EffectiveCopyModeNativeSheet()
 	inlayChanged := prev.InlayHintsEnabled() != next.InlayHintsEnabled()
-	mdSyncChanged := prev.MarkdownPreviewSyncScrollEnabled() != next.MarkdownPreviewSyncScrollEnabled()
 	compactChanged := prev.CompactUI != next.CompactUI
 	scrollbackChanged := prev.TerminalScrollback != next.TerminalScrollback
-	pluginsChanged := !samePluginPrefs(prev.Plugins, next.Plugins) ||
-		!samePluginSettings(prev.PluginSettings, next.PluginSettings) ||
-		!sameHostPluginSettings(prev.HostPluginSettings, next.HostPluginSettings)
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
-	remoteWatcherChanged := prev.EffectiveSSHRemoteWatcher() != next.EffectiveSSHRemoteWatcher()
-	autoForwardChanged := prev.EffectiveSSHAutoForwardPorts() != next.EffectiveSSHAutoForwardPorts()
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
 		!maps.Equal(prev.Tools, next.Tools) ||
 		!reflect.DeepEqual(prev.ToolsUseGHProxy, next.ToolsUseGHProxy) ||
 		prev.ToolProbeShell != next.ToolProbeShell ||
 		!reflect.DeepEqual(prev.ToolDetectMason, next.ToolDetectMason) ||
 		prev.ToolCatalogDisableBuiltin != next.ToolCatalogDisableBuiltin ||
-		!reflect.DeepEqual(prev.ToolRecipes, next.ToolRecipes) ||
-		!slices.Equal(prev.SSH.ExtraPaths, next.SSH.ExtraPaths) ||
-		!reflect.DeepEqual(prev.SSH.Hosts, next.SSH.Hosts)
+		!reflect.DeepEqual(prev.ToolRecipes, next.ToolRecipes)
 	otherChanged := prev.AutoPairs != next.AutoPairs ||
 		prev.RestoreSession != next.RestoreSession ||
 		prev.OverviewRulerEnabled() != next.OverviewRulerEnabled() ||
@@ -134,28 +100,17 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		prev.EffectiveStickyScrollMaxLines() != next.EffectiveStickyScrollMaxLines() ||
 		prev.AutoTriggerCompletion() != next.AutoTriggerCompletion() ||
 		prev.LocalCompletionFallback() != next.LocalCompletionFallback() ||
-		prev.InlineCompletionEnabled() != next.InlineCompletionEnabled() ||
-		prev.InlineCompletionDebounceMs != next.InlineCompletionDebounceMs ||
-		!slices.Equal(prev.InlineCompletionExclude, next.InlineCompletionExclude) ||
-		prev.InlineCompletionPlugin != next.InlineCompletionPlugin ||
 		prev.PythonPath != next.PythonPath ||
 		prev.Shell != next.Shell ||
 		!slices.Equal(prev.ShellArgs, next.ShellArgs) ||
-		prev.PluginUseGHProxy != next.PluginUseGHProxy ||
 		!reflect.DeepEqual(prev.UpdateUseGHProxy, next.UpdateUseGHProxy) ||
-		prev.PluginCatalogURL != next.PluginCatalogURL ||
 		!reflect.DeepEqual(prev.Formatters, next.Formatters) ||
-		!reflect.DeepEqual(prev.FormatByLang, next.FormatByLang) ||
-		!reflect.DeepEqual(prev.SSH, next.SSH)
+		!reflect.DeepEqual(prev.FormatByLang, next.FormatByLang)
 
-	hostKey := a.workspace().Target().HostKey()
-	changedServers := diffConfigServers(
-		effectiveBuiltinServers(prev, hostKey),
-		effectiveBuiltinServers(next, hostKey),
-	)
+	changedServers := diffConfigServers(prev.Servers, next.Servers)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
-		keysChanged || mouseChanged || copySheetChanged || inlayChanged || mdSyncChanged || compactChanged || scrollbackChanged ||
-		pluginsChanged || trustedChanged || toolsChanged || otherChanged || len(changedServers) > 0
+		keysChanged || mouseChanged || copySheetChanged || inlayChanged || compactChanged || scrollbackChanged ||
+		trustedChanged || toolsChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
 		return false
@@ -206,11 +161,6 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.refreshAllInlayHints()
 		}
 	}
-	if mdSyncChanged && a.markdownPreviewSyncScrollEnabled() {
-		if p := a.pluginPreview(); p != nil && p.StaticBuffer == nil {
-			a.syncMarkdownPreviewFromEditor(p, false)
-		}
-	}
 	if compactChanged {
 		a.hoverCommand, a.hoverHint = "", ""
 		a.pressedCommand = ""
@@ -227,30 +177,10 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		for _, key := range changedServers {
 			a.stopLanguageServer(key)
 		}
-	}
-	if pluginsChanged {
-		a.clearHostMetricsCache()
-		a.resetPluginStatusBars()
-		a.syncPluginLanguageServers()
-		if a.plugins != nil {
-			a.refreshPlugins()
-		}
-	} else if len(changedServers) > 0 {
 		a.syncOpenDocLSPBindings()
 	}
 	if toolsChanged || prev.PythonPath != next.PythonPath {
 		a.retryMissingLanguageServers()
-	}
-	if a.isRemote() && remoteWatcherChanged {
-		if a.cfg.EffectiveSSHRemoteWatcher() {
-			a.initWorkspaceWatcher()
-		} else {
-			a.closeWorkspaceWatcher()
-			a.tightenFallbackPollDeadline()
-		}
-	}
-	if a.isRemote() && autoForwardChanged {
-		a.scheduleNextPortDetect(time.Now().Add(500 * time.Millisecond))
 	}
 
 	if a.settingsTabOpen() {
@@ -265,25 +195,6 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 		}
 	}
 	return true
-}
-
-func effectiveBuiltinServers(cfg config.Config, authority string) map[string]config.Server {
-	keys := make(map[string]struct{}, len(cfg.Servers))
-	for k := range cfg.Servers {
-		keys[k] = struct{}{}
-	}
-	if authority != "" {
-		if hc, ok := cfg.SSH.Hosts[authority]; ok {
-			for k := range hc.Servers {
-				keys[k] = struct{}{}
-			}
-		}
-	}
-	out := make(map[string]config.Server, len(keys))
-	for k := range keys {
-		out[k] = cfg.EffectiveServerForHost(authority, k)
-	}
-	return out
 }
 
 func diffConfigServers(oldServers, newServers map[string]config.Server) []string {

@@ -188,9 +188,7 @@ func TestArchitectureGuardFloatRectsResetAndSettingsKindRefresh(t *testing.T) {
 	a.hoverFloat = &hoverFloatState{Doc: a.view().Doc, Rect: rect{1, 1, 10, 4}}
 	a.sigFloat = &signatureFloatState{Doc: a.view().Doc, Rect: rect{2, 2, 12, 1}}
 	a.completion = &completionState{Doc: a.view().Doc, Rect: rect{3, 3, 20, 6}}
-	pop := &pluginPopoverState{Rect: rect{4, 4, 20, 6}, BodyRect: rect{5, 5, 18, 4}, CloseRect: rect{22, 4, 1, 1}, AnchorRect: rect{4, 10, 8, 1}}
 	tm := &terminalMenu{rect: rect{5, 5, 15, 5}, List: rect{6, 6, 13, 3}}
-	a.pluginPopover = pop
 	a.terminalMenu = tm
 
 	mt.SetSize(vt.Coord{X: 16, Y: 5})
@@ -200,14 +198,11 @@ func TestArchitectureGuardFloatRectsResetAndSettingsKindRefresh(t *testing.T) {
 	if a.hoverFloat.Rect != (rect{}) || a.sigFloat.Rect != (rect{}) || a.completion.Rect != (rect{}) {
 		t.Fatalf("float rects not cleared on tiny terminal: hover=%+v sig=%+v comp=%+v", a.hoverFloat.Rect, a.sigFloat.Rect, a.completion.Rect)
 	}
-	if pop.Rect != (rect{}) || pop.BodyRect != (rect{}) || pop.CloseRect != (rect{}) || pop.AnchorRect != (rect{}) {
-		t.Fatalf("pluginPopover rects not cleared by resetFrameHitboxes: %+v", pop)
-	}
 	if tm.rect != (rect{}) || tm.List != (rect{}) {
 		t.Fatalf("terminalMenu rects not cleared by resetFrameHitboxes: %+v", tm)
 	}
-	if a.pluginPopover != nil || a.terminalMenu != nil {
-		t.Fatalf("expected tiny terminal draw to dismiss pluginPopover and terminalMenu, got pop=%v tm=%v", a.pluginPopover, a.terminalMenu)
+	if a.terminalMenu != nil {
+		t.Fatalf("expected tiny terminal draw to dismiss terminalMenu, got tm=%v", a.terminalMenu)
 	}
 
 	// Verify refreshSettingsCopyModeNativeSheet matches via modalKindSettings rather than literal Title.

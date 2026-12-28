@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"image/color"
 	"sync"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/terminal"
@@ -20,6 +22,8 @@ type terminalState struct {
 	terminalActive      *terminalTab
 	terminalMenu        *terminalMenu
 	termFind            *terminalFind
+	termFindDue         time.Time
+	termColorCache      map[color.Color]tcell.Color
 	termPasteReady      bool
 	termCopySeq         int
 	termFocusedSession  *terminal.Session

@@ -67,18 +67,30 @@ func (a *App) startWorkspaceSearch() {
 func (a *App) finishSearch(seq int, root string, results []searchHit, message string) {
 	a.publishSearch(seq, root, results, message, true, false)
 }
+func searchHitsLess(a, b searchHit) bool {
+	if a.Path != b.Path {
+		return a.Path < b.Path
+	}
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	return a.Column < b.Column
+}
+
 func (a *App) publishSearch(seq int, root string, results []searchHit, message string, done, truncated bool) {
 	snapshot := append([]searchHit(nil), results...)
-	sort.SliceStable(snapshot, func(i, j int) bool {
-		a, b := snapshot[i], snapshot[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
+	sorted := true
+	for i := 1; i < len(snapshot); i++ {
+		if searchHitsLess(snapshot[i], snapshot[i-1]) {
+			sorted = false
+			break
 		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		return a.Column < b.Column
-	})
+	}
+	if !sorted {
+		sort.SliceStable(snapshot, func(i, j int) bool {
+			return searchHitsLess(snapshot[i], snapshot[j])
+		})
+	}
 	a.post(func() {
 		if seq != a.search.seq || root != a.root {
 			return

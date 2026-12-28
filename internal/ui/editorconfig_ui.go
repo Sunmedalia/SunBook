@@ -1,11 +1,9 @@
 package ui
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/editor"
@@ -35,24 +33,12 @@ func (a *App) readEditorConfigCached(ecPath string) ([]byte, bool) {
 	}
 	var data []byte
 	var exists bool
-	ws := a.workspace()
-	if ws != nil && ws.Target().IsRemote {
-		ctx, cancel := context.WithTimeout(a.ctx, 1500*time.Millisecond)
-		prev, err := ws.ReadPreview(ctx, clean, maxEditorConfigBytes)
-		cancel()
-		if err == nil && len(prev.Data) > 0 {
-			data = prev.Data
-			exists = true
+	if raw, err := os.ReadFile(clean); err == nil {
+		if len(raw) > maxEditorConfigBytes {
+			raw = raw[:maxEditorConfigBytes]
 		}
-	} else {
-		raw, err := os.ReadFile(clean)
-		if err == nil {
-			if len(raw) > maxEditorConfigBytes {
-				raw = raw[:maxEditorConfigBytes]
-			}
-			data = raw
-			exists = true
-		}
+		data = raw
+		exists = true
 	}
 	a.editorConfigCache[clean] = editorConfigCacheEntry{exists: exists, data: data}
 	return data, exists
@@ -77,12 +63,7 @@ func (a *App) resolveEditorConfigForDoc(d *editor.Document) bool {
 		InsertSpaces: a.cfg.InsertSpaces,
 	}
 	if d.Path != "" {
-		stopDir := ""
-		if a.isRemote() && a.root != "" {
-			// On Remote-SSH, cap traversal at the workspace root to avoid needless SSH RTTs.
-			stopDir = a.root
-		}
-		props := config.ResolveEditorConfig(d.Path, stopDir, a.readEditorConfigCached)
+		props := config.ResolveEditorConfig(d.Path, "", a.readEditorConfigCached)
 		if props.Matched {
 			settings.FromEditorConfig = true
 			if props.IndentStyle == "space" {

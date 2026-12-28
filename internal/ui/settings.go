@@ -113,6 +113,10 @@ func (a *App) toggleFold() {
 	var best editor.FoldRegion
 	found := false
 	if st := a.syntaxDocs[v.Doc]; st != nil {
+		if st.doc != nil && st.docBuffer == b && st.docVersion == b.Version && st.foldsVersion != st.docVersion {
+			st.folds = st.doc.FoldRanges()
+			st.foldsVersion = st.docVersion
+		}
 		for _, f := range st.folds {
 			if f.StartLine <= row && row <= f.EndLine && f.EndLine > f.StartLine {
 				if !found || (f.EndLine-f.StartLine) < (best.EndLine-best.StartLine) {

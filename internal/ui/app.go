@@ -110,7 +110,9 @@ type docSyntaxState struct {
 	needsFull               bool
 	rangePending            bool
 	folds                   []syntax.FoldRange
+	foldsVersion            int
 	symbols                 []syntax.CompletionSymbol
+	symbolsAt               time.Time
 	lastSymbols             []syntax.SymbolCrumb
 	lastStickyScopes        []syntax.StickyScope
 	stickySpanCacheVersion  int
@@ -126,18 +128,15 @@ type docSyntaxState struct {
 	lastQueryRanges         []syntax.ByteRange
 }
 type App struct {
-	screen            tcell.Screen
-	cfg               config.Config
-	ws                workspace.Backend
-	workspaceGen      uint64
-	localTools        *toolpath.Resolver
-	toolProbeDisabled bool
-	remote            *remoteUIState
-	localRoot         string
-	root              string
-	readOnly          bool
-	sessionTrusted    []string
-	pluginState
+	screen                                     tcell.Screen
+	cfg                                        config.Config
+	ws                                         workspace.Backend
+	workspaceGen                               uint64
+	localTools                                 *toolpath.Resolver
+	toolProbeDisabled                          bool
+	root                                       string
+	readOnly                                   bool
+	sessionTrusted                             []string
 	updater                                    updaterState
 	ctx                                        context.Context
 	cancel                                     context.CancelFunc
@@ -184,19 +183,26 @@ type App struct {
 	focus, panel                               string
 	panelVisible                               bool
 	explorerState
-	modal            *modal
-	settingsTab      *settingsTabState
-	pickerCache      *pickerPreviewCache
-	overlays         overlayCompositor
-	commands         []command
-	bindings         map[string]string
-	message          string
-	prefix           string
-	messageUntil     time.Time
-	quit             bool
-	clipboard        clipboard.Clipboard
-	clipboardWriteFn func(string) bool
-	clipboardJobs    []func()
+	modal              *modal
+	settingsTab        *settingsTabState
+	pickerCache        *pickerPreviewCache
+	overlays           overlayCompositor
+	commands           []command
+	bindings           map[string]string
+	bindingPrefixes    map[string]struct{}
+	bindingPrefixCount int
+	rc                 *renderCache
+	wrapCache          *editor.WrapCache
+	layoutReadyForDraw bool
+	lastLayoutW        int
+	lastLayoutH        int
+	message            string
+	prefix             string
+	messageUntil       time.Time
+	quit               bool
+	clipboard          clipboard.Clipboard
+	clipboardWriteFn   func(string) bool
+	clipboardJobs      []func()
 	lspState
 	highlight          map[*editor.Document]highlights
 	highlightPending   map[*editor.Document]int
@@ -225,6 +231,7 @@ type App struct {
 	findZeroWidth                    findZeroWidthState
 	findRegexCache                   *findRegexMatchCache
 	recentFiles                      []string
+	quickOpenMatchBuf                []int
 	rects                            [2]rect
 	editorRows                       [2][]editor.DisplayRow
 	sideRect, panelRect              rect
@@ -274,14 +281,15 @@ type App struct {
 	copySheetAutoSeq                      uint64
 	copySheetNeedSync                     bool
 	configSync                            mouseCaptureFileState
-	pluginSettingsSync                    mouseCaptureFileState
 	configReloadFailedDisk                mouseCaptureFileState
 	watcher                               workspace.Watcher
 	watcherBackend                        workspace.Backend
 	watcherDegraded                       bool
-	remoteGitWatchDirs                    []string
 	watchGitDue                           time.Time
 	watchTreeDue                          time.Time
+	lastEditorConfigPoll                  time.Time
+	cachedGitWatchRoot                    string
+	cachedGitWatchDirs                    []string
 	editorConfigCache                     map[string]editorConfigCacheEntry
 	inPaste                               bool
 	pasteBuf                              strings.Builder
@@ -333,13 +341,12 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 		root = real
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	localTools := toolpath.NewResolver(cfg.ToolResolverConfig("", false))
+	localTools := toolpath.NewResolver(cfg.ToolResolverConfig(false))
 	a := &App{
 		screen:           screen,
 		cfg:              cfg,
 		ws:               workspace.NewLocalBackendWithResolver(localTools),
 		localTools:       localTools,
-		localRoot:        root,
 		root:             root,
 		ctx:              ctx,
 		cancel:           cancel,
@@ -370,9 +377,31 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 	a.sidebarView = "Explorer"
 	a.highlightRunning = map[*editor.Document]bool{}
 	a.syntaxDocs = map[*editor.Document]*docSyntaxState{}
-	a.pluginState = newPluginState(toolpath.WithResolver(ctx, a.localToolResolver()), a.pluginDirectory())
 	a.overlays = newOverlayCompositor()
 	a.iconCaps = terminal.DetectCurrentIconCapabilities()
+	if cfg.FilePath != "" {
+		resolved := canonicalFSPath(cfg.FilePath)
+		if cfg.LoadedFileInfo != nil {
+			st := mouseCaptureFileState{
+				initialized: true,
+				path:        resolved,
+				exists:      true,
+				modTime:     cfg.LoadedFileInfo.ModTime(),
+				size:        cfg.LoadedFileInfo.Size(),
+				info:        cfg.LoadedFileInfo,
+			}
+			a.configSync = st
+			a.mouseCaptureSync = st
+		} else if cfg.LoadedMissing {
+			st := mouseCaptureFileState{
+				initialized: true,
+				path:        resolved,
+				exists:      false,
+			}
+			a.configSync = st
+			a.mouseCaptureSync = st
+		}
+	}
 	a.initTheme()
 	a.screen.SetStyle(a.base)
 	a.registerCommands()
@@ -392,26 +421,16 @@ func New(screen tcell.Screen, cfg config.Config, path string) (*App, error) {
 func (a *App) workspace() workspace.Backend {
 	if a.ws == nil {
 		a.ws = workspace.NewLocalBackendWithResolver(a.localToolResolver())
-		a.ws.ConfigureTools(a.cfg.ToolResolverConfig("", a.toolProbeDisabled), a.cfg.ToolsDir())
+		a.ws.ConfigureTools(a.cfg.ToolResolverConfig(a.toolProbeDisabled), a.cfg.ToolsDir())
 	}
 	return a.ws
 }
 
-func (a *App) isRemote() bool {
-	return a.workspace().Target().IsRemote
+func (a *App) bumpWorkspaceGeneration() {
+	a.workspaceGen++
 }
 
 func (a *App) effectiveShell() string {
-	ws := a.workspace()
-	if t := ws.Target(); t.IsRemote {
-		if hc, ok := a.cfg.SSH.Hosts[t.Host]; ok && strings.TrimSpace(hc.Shell) != "" {
-			return hc.Shell
-		}
-		if t.Shell != "" {
-			return t.Shell
-		}
-		return "/bin/sh"
-	}
 	return a.cfg.Shell
 }
 
@@ -464,11 +483,21 @@ func (a *App) Run() error {
 	a.updateWindowTitle()
 	a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	a.scanTree()
-	a.refreshPlugins()
 	a.refreshGit()
-	for _, d := range a.docs {
-		a.startLanguage(d)
-		a.scheduleHighlight(d)
+	if eds := a.editorPanes(); len(eds) > 0 {
+		seen := make(map[*editor.Document]bool, len(eds))
+		for _, p := range eds {
+			if p != nil && p.ActiveDoc != nil && !seen[p.ActiveDoc] {
+				seen[p.ActiveDoc] = true
+				a.startLanguage(p.ActiveDoc)
+				a.scheduleHighlight(p.ActiveDoc)
+			}
+		}
+	} else {
+		for _, d := range a.docs {
+			a.startLanguage(d)
+			a.scheduleHighlight(d)
+		}
 	}
 	if !a.toolProbeDisabled {
 		a.localToolResolver().StartBackgroundProbe()
@@ -482,7 +511,6 @@ func (a *App) Run() error {
 	} else {
 		a.nextDisk = time.Now().Add(2 * time.Second)
 	}
-	a.nextPluginScan = time.Now().Add(30 * time.Second)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigs)
@@ -491,7 +519,6 @@ func (a *App) Run() error {
 		a.repaint = false
 		a.lastDraw = time.Now()
 	}
-	a.startPendingRemoteConnect()
 	var attachCh <-chan AttachEvent
 	var reloadConfigCh <-chan struct{}
 	var shutdownCh <-chan struct{}
@@ -530,7 +557,6 @@ func (a *App) Run() error {
 					a.watcher = nil
 					a.watcherBackend = nil
 					a.watcherDegraded = false
-					a.remoteGitWatchDirs = nil
 					a.tightenFallbackPollDeadline()
 				}
 			} else {
@@ -542,13 +568,12 @@ func (a *App) Run() error {
 			} else {
 				a.confirmExit()
 			}
-		case <-a.plugins.Changes:
-			a.updatePluginCommands()
 		case f := <-a.updates:
 			f()
 		case <-a.termWake:
 			a.drainPendingTerminals()
 		case <-timer.C:
+			continue
 		case ev, ok := <-screenEvents:
 			if !ok {
 				if a.daemon != nil {
@@ -617,7 +642,9 @@ func (a *App) Run() error {
 					a.invalidate()
 				}
 			case *tcell.EventMouse:
-				a.mouse(e)
+				if !a.mouse(e) {
+					continue
+				}
 				a.invalidate()
 			case *tcell.EventFocus:
 				a.windowFocused = e.Focused
@@ -627,11 +654,9 @@ func (a *App) Run() error {
 				}
 				if e.Focused {
 					a.reloadConfigFromDisk(false, true)
-					if !a.isRemote() {
-						a.invalidateEditorConfigCache()
-						if a.refreshAllDocSettings() {
-							a.invalidate()
-						}
+					a.invalidateEditorConfigCache()
+					if a.refreshAllDocSettings() {
+						a.invalidate()
 					}
 					a.requestTerminalColors()
 					a.checkFiles()
@@ -644,12 +669,18 @@ func (a *App) Run() error {
 			// Keep PTY dimensions in step with layout before the next input event;
 			// frame coalescing must not delay shell resize behind subsequent keys.
 			a.layout()
-			a.resizeAllVisibleTerminals()
-			a.syncTerminalFocus()
+			a.lastLayoutW, a.lastLayoutH = a.screen.Size()
+			a.layoutReadyForDraw = true
+			if len(a.terminals) > 0 {
+				a.resizeAllVisibleTerminals()
+				a.syncTerminalFocus()
+			}
 			a.refreshTerminalTheme()
 			a.detachIfClientDisconnected()
 		}
-		a.syncDaemonState(false)
+		if a.daemon != nil {
+			a.syncDaemonState(false)
+		}
 	}
 	if a.daemon != nil {
 		a.shuttingDown.Store(true)
@@ -666,7 +697,6 @@ func (a *App) Close() {
 	a.shuttingDown.Store(true)
 	a.closeWorkspaceWatcher()
 	a.cancel()
-	a.closePlugins()
 	a.explorerState.closeExplorer()
 	a.search.close()
 	if a.editorFind != nil {
@@ -681,9 +711,6 @@ func (a *App) Close() {
 			st.doc.Close()
 			st.doc = nil
 		}
-	}
-	if a.remote != nil && a.remote.connectCancel != nil {
-		a.remote.connectCancel()
 	}
 	if a.ws != nil {
 		_ = a.ws.Close()
@@ -803,16 +830,6 @@ func (a *App) reloadedDocument(d *editor.Document) {
 	a.syncDocumentChange(d, false)
 }
 func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
-	if p := a.markdownPreview; p != nil && p.StaticBuffer == nil && p.Outcome.doc == d {
-		p.Due = time.Now().Add(100 * time.Millisecond)
-		if a.markdownPreviewSyncScrollEnabled() {
-			if promotePreview && a.focus == "editor" {
-				p.SyncPending = previewSyncCursor
-			} else if !promotePreview && p.SyncPending == previewSyncNone {
-				p.SyncPending = previewSyncViewport
-			}
-		}
-	}
 	a.scheduleMaintenance(d)
 	a.hoverFloat = nil
 	a.semanticSel = semanticSelectionState{}
@@ -872,9 +889,6 @@ func (a *App) syncDocumentChange(d *editor.Document, promotePreview bool) {
 	a.onCompletionBufferChanged(d)
 	a.onSnippetBufferChanged(d)
 	a.onDocHighlightBufferChanged(d)
-	if !a.inlineCompletionPreserving || (a.inlineCompletion != nil && a.inlineCompletion.Doc != d) {
-		a.clearInlineCompletion()
-	}
 }
 func (a *App) apply(edits []text.Edit) bool {
 	if a.requireEditorWritable() {
@@ -910,10 +924,6 @@ func mapOffset(p int, edits []text.Edit) int {
 	return p + delta
 }
 func (a *App) splitEditor() {
-	if a.pluginPreview() != nil {
-		a.closePluginSplit()
-		return
-	}
 	if a.comparison != nil {
 		a.comparison.Active = false
 	}
@@ -1104,7 +1114,6 @@ func (a *App) saved(d *editor.Document) {
 		a.reloadConfigFromDisk(true, true)
 		a.notifyConfigChanged()
 	}
-	a.syncWatchDirs()
 }
 func (a *App) saveAs(d *editor.Document, done func()) {
 	if a.requireWritable() {
@@ -1219,22 +1228,6 @@ func (a *App) closeDocumentInternal(originPane *pane, d *editor.Document, collap
 	comparison := a.comparison
 	wasComparing := a.comparing()
 	a.confirmDocument(d, func() {
-		if p := a.markdownPreview; p != nil && p.Outcome.doc == d {
-			a.closePluginSplit()
-		}
-		if p := a.pluginPopover; p != nil && p.Doc == d {
-			p.Doc = nil
-			p.Generation++
-			p.cancelInFlight()
-			p.PendingManualRefresh = false
-			p.InFlight = false
-			p.InFlightID++
-			a.stopPluginPopoverRefresh(p)
-		}
-		if a.lastPluginResult != nil && a.lastPluginResult.doc == d {
-			a.lastPluginResult.doc = nil
-			a.lastPluginResult.buffer = nil
-		}
 		a.keepDocument(d)
 		for i, v := range a.docs {
 			if v == d {
@@ -1366,7 +1359,7 @@ func (a *App) status() string {
 			}
 		}
 	}
-	position := positionLabel(r, text.Column(v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))
+	position := positionLabel(r, a.renderCache().lineColumn(v.Doc.Buffer, r, v.Doc.Buffer.Line(r), c, a.docTabSize(v.Doc)))
 	if summary := selectionStatusSummary(v); summary != "" {
 		position += " · " + summary
 	}
@@ -1386,9 +1379,6 @@ func (a *App) status() string {
 	}
 	base := fmt.Sprintf("%s   %s   %s", position, meta, language)
 	if hint := a.snippetStatusHint(); hint != "" {
-		return hint + "   " + base
-	}
-	if hint := a.inlineCompletionStatusHint(); hint != "" {
 		return hint + "   " + base
 	}
 	return base

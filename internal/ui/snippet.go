@@ -227,7 +227,6 @@ func (a *App) startSnippetSession(v *editor.View, parsed editor.ParsedSnippet, b
 		ActivePos:  0,
 	}
 	a.snippetStack = append(a.snippetStack, sess)
-	a.clearInlineCompletion()
 	a.activateSnippetStop(sess, 0)
 	sess.saveMarkSnapshot()
 }

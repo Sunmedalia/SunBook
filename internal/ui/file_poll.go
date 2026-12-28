@@ -43,6 +43,10 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 	checks := make([]fileCheckResult, 0, len(targets))
 	reqs := make([]workspace.DiskInspectRequest, 0, len(targets))
 	fullFlags := make([]bool, 0, len(targets))
+	fullInterval := 30 * time.Second
+	if a.watcherActiveHealthy() {
+		fullInterval = 5 * time.Minute
+	}
 	for _, d := range targets {
 		if d == nil || d.Path == "" {
 			continue
@@ -51,7 +55,7 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 		if !ok || previous.generation != d.SaveGeneration() {
 			previous = filePollState{disk: d.DiskState(), lastFull: now, generation: d.SaveGeneration()}
 		}
-		full := force || now.Sub(previous.lastFull) >= 30*time.Second
+		full := force || now.Sub(previous.lastFull) >= fullInterval
 		checks = append(checks, fileCheckResult{doc: d, snapshot: *d, buffer: d.Buffer, version: d.Buffer.Version, poll: previous})
 		reqs = append(reqs, workspace.DiskInspectRequest{Path: d.Path, Previous: previous.disk, Full: full})
 		fullFlags = append(fullFlags, full)
@@ -65,10 +69,7 @@ func (a *App) pollOpenDocs(targets []*editor.Document, force bool) {
 		for i := range checks {
 			c := &checks[i]
 			if batchErr != nil {
-				// Avoid spamming transient remote disconnect errors on periodic polls.
-				if !ws.Target().IsRemote {
-					c.err = batchErr
-				}
+				c.err = batchErr
 				continue
 			}
 			if i >= len(batch) {

@@ -711,20 +711,13 @@ func StartWithOptions(parent context.Context, root string, s config.Server, opts
 }
 
 // StartStream initializes an LSP client over an already-connected bidirectional
-// byte stream (for example, a multiplexed stream to a remote SunBook server).
+// byte stream (used by tests and in-process streams).
 func StartStream(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	return StartStreamWithStderr(parent, root, s, rw, nil, wait, closeExtra, onDiagnostics, onMessage)
+	return StartStreamWithOS(parent, root, runtime.GOOS, s, rw, nil, wait, closeExtra, onDiagnostics, onMessage)
 }
 
-// StartStreamWithStderr initializes a stream-backed LSP client while attaching
-// a shared bounded stderr TailBuffer populated by remote stderr notifications.
-func StartStreamWithStderr(parent context.Context, root string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
-	return StartStreamWithOS(parent, root, runtime.GOOS, s, rw, stderr, wait, closeExtra, onDiagnostics, onMessage)
-}
-
-// StartStreamWithOS initializes a stream-backed LSP client targeting targetOS
-// (for example, "linux" when a Windows client connects to a Remote-SSH Linux
-// language server) so file:// URIs use the server's path conventions.
+// StartStreamWithOS initializes a stream-backed LSP client using targetOS path
+// conventions for file:// URI formatting.
 func StartStreamWithOS(parent context.Context, root, targetOS string, s config.Server, rw io.ReadWriteCloser, stderr *TailBuffer, wait func() error, closeExtra func(), onDiagnostics func(Diagnostics), onMessage func(string)) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
 	return startClient(ctx, cancel, root, targetOS, s, nil, stderr, rw, wait, closeExtra, false, onDiagnostics, onMessage)
@@ -1400,7 +1393,6 @@ func ParseCompletionList(raw json.RawMessage) (CompletionList, error) {
 				if len(it.Data) == 0 {
 					if defData := normalizeJSONRaw(defaults.Data); len(defData) > 0 {
 						it.Data = defData
-						it.Raw = mergeRawJSONField(it.Raw, "data", it.Data)
 					}
 				}
 				if it.TextEdit == nil && (defRange != nil || defInsert != nil || defReplace != nil) {

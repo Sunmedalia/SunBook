@@ -1,30 +1,12 @@
 package ui
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
-	"github.com/rivo/uniseg"
-	"sunbook/internal/plugin"
 	"sunbook/internal/text"
 )
 
 func (a *App) buttonEnabled(id string) bool {
-	if id == "plugins.previewApply" {
-		p := a.pluginPreview()
-		return p != nil && !p.ApplyWhenReady && (!a.isDocumentReadOnly(p.Outcome.doc) || p.StaticBuffer != nil)
-	}
-	if id == "plugins.previewSyncScroll" {
-		p := a.pluginPreview()
-		return p != nil && p.StaticBuffer == nil
-	}
-	if id == "plugins.previewToggle" || id == "plugins.previewClose" || id == "plugins.previewCopy" {
-		return a.pluginPreview() != nil
-	}
-	if id == "plugins.previewConfigure" {
-		return a.pluginPreviewHasSettings()
-	}
 	if a.comparing() && comparisonReadOnlyCommand(id) {
 		return false
 	}
@@ -38,28 +20,6 @@ func (a *App) buttonEnabled(id string) bool {
 		return false
 	}
 	switch id {
-	case "plugins.refresh":
-		return !a.pluginRefreshing
-	case "plugins.clearFilter":
-		return a.pluginFilter != ""
-	case "plugins.selectedRun":
-		s, ok := a.selectedPlugin()
-		return ok && (s.State == plugin.Ready || s.State == plugin.Busy) && len(s.Entry.Manifest.Commands) > 0
-	case "plugins.selectedToggle":
-		s, ok := a.selectedPlugin()
-		return ok && (s.State != plugin.Invalid || a.cfg.Plugins[s.Entry.Manifest.ID].Enabled)
-	case "plugins.selectedConfigure":
-		s, ok := a.selectedPlugin()
-		return ok && len(s.Entry.Manifest.Settings) > 0 && s.Entry.Error == ""
-	case "plugins.selectedRestart":
-		s, ok := a.selectedPlugin()
-		return ok && s.State != plugin.Disabled && s.State != plugin.Review && s.State != plugin.Invalid
-	case "plugins.selectedLogs", "plugins.selectedDetails":
-		_, ok := a.selectedPlugin()
-		return ok
-	case "plugins.selectedRemove":
-		s, ok := a.selectedPlugin()
-		return ok && (s.State == plugin.Disabled || s.State == plugin.Invalid || s.State == plugin.Review)
 	case "explorer.delete":
 		return a.treeSelected >= 0 && a.treeSelected < len(a.tree)
 	case "file.delete":
@@ -133,35 +93,32 @@ func (a *App) drawButtonForMode(mode string, x, y int, label, id, hint string, a
 	return a.drawButtonParts(x, y, label, icon, rest, hasIcon, id, hint, active, interactive)
 }
 
-func (a *App) drawPluginButton(x, y int, glyph, textLabel, id, hint string, active bool) int {
-	label := textLabel
-	icon, rest, hasIcon := "", textLabel, false
-	if glyph != "" {
-		if textLabel == "" {
-			label = glyph
-			icon, rest, hasIcon = glyph, "", true
-		} else {
-			gap := iconGap(glyph)
-			label = glyph + gap + textLabel
-			icon, rest, hasIcon = glyph, gap+textLabel, true
+func (a *App) drawStoreActionButton(r rect, label string, primary, active, disabled bool) {
+	st := a.base.Background(a.colors.raised)
+	if primary {
+		st = st.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
+		if a.usesTerminalPalette() {
+			st = a.accent.Reverse(true).Bold(true)
 		}
+	} else if active {
+		st = a.selected.Foreground(a.accent.GetForeground()).Bold(true)
 	}
-	return a.drawButtonParts(x, y, label, icon, rest, hasIcon, id, hint, active, true)
+	if disabled {
+		st = a.chrome.Foreground(a.colors.disabled)
+	}
+	a.fill(r, st)
+	a.put(r.X+1, r.Y, max(0, r.W-2), label, st.Bold(!disabled))
+	if !disabled && r.W >= 3 {
+		a.put(r.X, r.Y, 1, "▏", st.Foreground(mix(st.GetBackground(), a.base.GetForeground(), 26)))
+		a.put(r.X+r.W-1, r.Y, 1, "▕", st.Foreground(a.colors.shadow))
+	}
 }
 
 func (a *App) drawButtonParts(x, y int, label, icon, rest string, hasIcon bool, id, hint string, active, interactive bool) int {
 	width := text.Width(label, 4) + 2
 	enabled := !interactive || a.buttonEnabled(id)
 	style := a.base.Background(a.colors.raised)
-	primary := id == "file.save" || id == "git.commit" || id == "search.run" ||
-		id == "plugins.previewApply" || id == "plugins.selectedRun" ||
-		(id == "plugins.selectedToggle" && strings.Contains(label, "Enable")) ||
-		(id == "plugins.store" && len(a.pluginStatuses) == 0)
-	if id == "plugins.selectedRestart" {
-		if s, ok := a.selectedPlugin(); ok && s.State == plugin.Quarantined {
-			primary = true
-		}
-	}
+	primary := id == "file.save" || id == "git.commit" || id == "search.run"
 	if primary {
 		style = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
 	}
@@ -217,101 +174,6 @@ func (a *App) drawButtonParts(x, y int, label, icon, rest string, hasIcon bool, 
 	return width
 }
 
-type editorToolbarPluginButton struct {
-	CommandID string
-	Label     string
-	Icon      string
-	Hint      string
-	Active    bool
-}
-
-const maxEditorToolbarPluginButtons = 3
-
-func (a *App) editorToolbarPluginButtons() []editorToolbarPluginButton {
-	var out []editorToolbarPluginButton
-	for _, s := range a.pluginStatuses {
-		if s.State != plugin.Ready && s.State != plugin.Busy {
-			continue
-		}
-		for _, c := range s.Entry.Manifest.Commands {
-			if c.Toolbar == nil || c.Toolbar.Location != "editor" || s.Entry.Manifest.IsSettingsTest(c.ID) {
-				continue
-			}
-			lbl := strings.TrimSpace(c.Toolbar.Label)
-			if uniseg.StringWidth(lbl) < 1 {
-				continue
-			}
-			cmdID := pluginCommandID(s.Entry.Manifest.ID, c.ID)
-			hint := s.Entry.Manifest.Name + ": " + c.Title
-			if keys := a.commandKeys(cmdID); len(keys) > 0 {
-				hint += " (" + strings.Join(keys, " / ") + ")"
-			}
-			out = append(out, editorToolbarPluginButton{
-				CommandID: cmdID,
-				Label:     lbl,
-				Icon:      c.Toolbar.Icon,
-				Hint:      hint,
-				Active:    s.State == plugin.Busy,
-			})
-			if len(out) >= maxEditorToolbarPluginButtons {
-				return out
-			}
-		}
-	}
-	return out
-}
-
-type placedPluginToolbarButton struct {
-	button  editorToolbarPluginButton
-	glyph   string
-	text    string
-	label   string
-	width   int
-	compact bool
-}
-
-func (a *App) placeEditorToolbarPluginButtons(w, leftFullX, leftCoreX, findX int) ([]placedPluginToolbarButton, int) {
-	pluginButtons := a.editorToolbarPluginButtons()
-	if len(pluginButtons) == 0 {
-		return nil, 0
-	}
-	fitPrefix := func(budget int, compact bool) ([]placedPluginToolbarButton, int) {
-		if budget <= 0 {
-			return nil, 0
-		}
-		placed := make([]placedPluginToolbarButton, 0, len(pluginButtons))
-		total := 0
-		for _, pb := range pluginButtons {
-			glyph := a.pluginToolbarIcon(pb.Icon)
-			textLabel := strings.TrimSpace(pb.Label)
-			if compact {
-				textLabel = ""
-			}
-			label := a.pluginToolbarLabel(pb.Icon, pb.Label, compact)
-			btnW := text.Width(label, 4) + 2
-			need := btnW + 1
-			if total+need > budget {
-				break
-			}
-			placed = append(placed, placedPluginToolbarButton{button: pb, glyph: glyph, text: textLabel, label: label, width: btnW, compact: compact})
-			total += need
-		}
-		return placed, total
-	}
-
-	nonCrowdingBudget := max(0, findX-leftFullX)
-	if w >= 64 {
-		if placed, total := fitPrefix(nonCrowdingBudget, false); len(placed) == len(pluginButtons) {
-			return placed, total
-		}
-	}
-	if placed, total := fitPrefix(nonCrowdingBudget, true); len(placed) == len(pluginButtons) {
-		return placed, total
-	}
-	coreSafeBudget := max(0, findX-leftCoreX)
-	return fitPrefix(coreSafeBudget, true)
-}
-
 func (a *App) showFindButton() bool {
 	v := a.view()
 	return a.focus == "editor" && !a.comparing() && v != nil &&
@@ -327,26 +189,15 @@ func (a *App) drawToolbar() {
 		x = 9
 	}
 	actions := []struct {
-		label, id, hint        string
-		active, iconOnly, core bool
+		label, id, hint  string
+		active, iconOnly bool
 	}{
-		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false, true},
-		{"Save", "file.save", "Save file (Ctrl+S)", false, false, true},
-		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true, false},
-		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true, false},
-		{"Split", "view.split", "Toggle split editor (Ctrl+\\)", a.split, false, false},
-		{"Terminal", "view.showTerminal", "Show terminal", a.panelVisible && a.panel == "Terminal", false, false},
-	}
-	if ready := a.readyPluginCount(); ready > 0 {
-		pluginLabel := "Plugins"
-		if w >= 112 {
-			pluginLabel = fmt.Sprintf("Plugins (%d)", ready)
-		}
-		pluginHint := fmt.Sprintf("Run commands from %d ready plugin(s) or browse store", ready)
-		actions = append(actions, struct {
-			label, id, hint        string
-			active, iconOnly, core bool
-		}{pluginLabel, "plugins.run", pluginHint, modalKindOf(a.modal) == modalKindPluginCommands || a.pluginPreview() != nil, false, false})
+		{"Open", "file.open", "Open file or folder (Ctrl+O)", false, false},
+		{"Save", "file.save", "Save file (Ctrl+S)", false, false},
+		{"Undo", "edit.undo", "Undo (Ctrl+Z)", false, true},
+		{"Redo", "edit.redo", "Redo (Ctrl+Y)", false, true},
+		{"Split", "view.split", "Toggle split editor (Ctrl+\\)", a.split, false},
+		{"Terminal", "view.showTerminal", "Show terminal", a.panelVisible && a.panel == "Terminal", false},
 	}
 	helpLabel := a.actionLabel("app.help", "Help", a.cfg.CompactUI || w < 40)
 	moreLabel := a.actionLabel("app.commands", "More", true)
@@ -358,30 +209,6 @@ func (a *App) drawToolbar() {
 		findX := rightX - text.Width(findLabel, 4) - 3
 		rightX = findX
 		a.drawButton(findX, 0, findLabel, "search.find", "Find text in current file (Ctrl+F)", a.editorFind != nil)
-		simX, leftCoreX := x, x
-		for _, action := range actions {
-			compact := a.cfg.CompactUI || w < 100 || action.iconOnly
-			if action.id == "view.split" && !a.cfg.CompactUI {
-				compact = false
-			}
-			label := a.actionLabel(action.id, action.label, compact)
-			width := text.Width(label, 4) + 2
-			if simX+width >= findX {
-				continue
-			}
-			simX += width + 1
-			if action.core {
-				leftCoreX = simX
-			}
-		}
-		placed, totalW := a.placeEditorToolbarPluginButtons(w, simX, leftCoreX, findX)
-		if len(placed) > 0 {
-			rightX = findX - totalW
-			px := rightX
-			for _, item := range placed {
-				px += a.drawPluginButton(px, 0, item.glyph, item.text, item.button.CommandID, item.button.Hint, item.button.Active) + 1
-			}
-		}
 	}
 	a.drawButton(moreX, 0, moreLabel, "app.commands", "All commands (F1)", false)
 	a.drawButton(helpX, 0, helpLabel, "app.help", "Help: keyboard shortcuts", false)

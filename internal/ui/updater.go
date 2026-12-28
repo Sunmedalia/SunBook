@@ -15,6 +15,38 @@ import (
 
 const appUpdateSplitMinWidth = 86
 
+// BuildInfo carries version and build identifiers injected from main.
+type BuildInfo struct {
+	Version        string
+	RawBuildID     string
+	ReleaseVersion string
+}
+
+var currentBuildInfo = BuildInfo{
+	Version:    "0.6.8",
+	RawBuildID: "dev",
+}
+
+// SetBuildInfo configures the version/build identity displayed by the updater.
+func SetBuildInfo(info BuildInfo) {
+	if info.Version != "" {
+		currentBuildInfo = info
+	}
+}
+
+func shortSHA256(digest string) string {
+	if len(digest) <= 20 {
+		return digest
+	}
+	return digest[:12] + "…" + digest[len(digest)-8:]
+}
+
+func shortRepoLabel(repo string) string {
+	repo = strings.TrimPrefix(repo, "https://")
+	repo = strings.TrimPrefix(repo, "http://")
+	return repo
+}
+
 type appUpdateAction struct {
 	ID       string // "update", "proxy", "refresh", "cancel", "quit", "stop-daemons", "close"
 	Label    string
@@ -171,7 +203,7 @@ func (a *App) otherOlderDaemons() []DaemonInfo {
 func (a *App) otherIdleOlderDaemons() []DaemonInfo {
 	var out []DaemonInfo
 	for _, d := range a.otherOlderDaemons() {
-		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 || d.ForwardedPorts > 0 || !d.IdleShutdown {
+		if d.Attached || d.DirtyDocs > 0 || d.Terminals > 0 || !d.IdleShutdown {
 			continue
 		}
 		out = append(out, d)

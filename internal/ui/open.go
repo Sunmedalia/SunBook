@@ -31,6 +31,11 @@ type openPicker struct {
 	EditingPath, SelectPath              bool
 	PathRect, UpRect, GoRect, FolderRect rect
 	Preview                              *pickerPreview
+
+	lastIndexPtr  *string
+	lastIndexLen  int
+	lastNormQuery string
+	lastMatches   []int
 }
 
 func (s *openPicker) ResetFrameGeometry() {
@@ -243,15 +248,21 @@ func fileRank(path, query string) (int, bool) {
 
 // fileRanker prepares a query once so ranking many paths repeats no work.
 type fileRanker struct {
-	words  []string
-	needle [][]rune
+	words     []string
+	wordASCII []bool
+	needle    [][]rune
 }
 
 func newFileRanker(query string) fileRanker {
 	var f fileRanker
 	f.words = strings.Fields(strings.ToLower(strings.TrimSpace(query)))
-	for _, word := range f.words {
-		f.needle = append(f.needle, []rune(word))
+	f.wordASCII = make([]bool, len(f.words))
+	f.needle = make([][]rune, len(f.words))
+	for i, word := range f.words {
+		f.wordASCII[i] = isASCII(word)
+		if !f.wordASCII[i] {
+			f.needle[i] = []rune(word)
+		}
 	}
 	return f
 }
@@ -445,49 +456,61 @@ func (f fileRanker) rank(path, base string) (int, bool) {
 	}
 	score := 0
 	for w, word := range f.words {
-		switch {
-		case base == word:
+		if f.wordASCII[w] {
+			// Single-pass subsequence precheck rejects non-matching paths before
+			// running base/path substring and fzf-window scoring.
+			if !fuzzyLowerASCII(path, word) {
+				return 0, false
+			}
+		}
+		if base == word {
 			score += 10000
-		case strings.HasPrefix(base, word):
+			continue
+		}
+		if strings.HasPrefix(base, word) {
 			score += 8000 - min(500, len(base))
-		case strings.Contains(base, word):
-			idx := strings.Index(base, word)
+			continue
+		}
+		if idx := strings.Index(base, word); idx >= 0 {
 			bonus := 0
 			if idx > 0 && isSepByte(base[idx-1]) {
 				bonus = 250
 			}
 			score += 6000 + bonus - min(500, len(base))
-		case strings.Contains(path, word):
-			idx := strings.Index(path, word)
+			continue
+		}
+		if idx := strings.Index(path, word); idx >= 0 {
 			bonus := 0
 			if idx == 0 || isSepByte(path[idx-1]) {
 				bonus = 250
 			}
 			score += 4000 + bonus - min(500, len(path))
-		default:
-			ascii := isASCII(word) && isASCII(path)
-			if ascii {
-				if part, ok := fzfScoreASCII(base, word); ok {
-					score += 2500 + part
-					continue
-				}
-				if part, ok := fzfScoreASCII(path, word); ok {
-					score += 1000 + part
-					continue
-				}
-				return 0, false
-			}
-			needle := f.needle[w]
-			if part, ok := fzfScoreRunes(base, needle); ok {
+			continue
+		}
+		if f.wordASCII[w] && isASCII(path) {
+			if part, ok := fzfScoreASCII(base, word); ok {
 				score += 2500 + part
 				continue
 			}
-			if part, ok := fzfScoreRunes(path, needle); ok {
+			if part, ok := fzfScoreASCII(path, word); ok {
 				score += 1000 + part
 				continue
 			}
 			return 0, false
 		}
+		needle := f.needle[w]
+		if needle == nil {
+			needle = []rune(word)
+		}
+		if part, ok := fzfScoreRunes(base, needle); ok {
+			score += 2500 + part
+			continue
+		}
+		if part, ok := fzfScoreRunes(path, needle); ok {
+			score += 1000 + part
+			continue
+		}
+		return 0, false
 	}
 	return score, true
 }
@@ -549,22 +572,24 @@ func (a *App) updateOpenModal(m *modal) {
 			}
 		}
 		index := s.Index
-		exact := func(path, rel, name string) bool {
-			return m.Input == rel || m.Input == name || m.Input == path
-		}
-		matched := false
-		for _, path := range extra {
-			rel, _ := a.pathRel(a.root, path)
-			if exact(path, rel, a.pathBase(path)) {
-				matched = true
-				break
+		if query != m.Input {
+			exact := func(path, rel, name string) bool {
+				return m.Input == rel || m.Input == name || m.Input == path
 			}
-		}
-		for i := 0; !matched && i < len(index.Paths); i++ {
-			matched = exact(index.Paths[i], index.Rel[i], index.Names[i])
-		}
-		if matched {
-			query = m.Input
+			matched := false
+			for _, path := range extra {
+				rel, _ := a.pathRel(a.root, path)
+				if exact(path, rel, a.pathBase(path)) {
+					matched = true
+					break
+				}
+			}
+			for i := 0; !matched && i < len(index.Paths); i++ {
+				matched = exact(index.Paths[i], index.Rel[i], index.Names[i])
+			}
+			if matched {
+				query = m.Input
+			}
 		}
 		recent := make(map[string]int, len(a.recentFiles))
 		for i, path := range a.recentFiles {
@@ -575,15 +600,16 @@ func (a *App) updateOpenModal(m *modal) {
 		ranker := newFileRanker(query)
 		top := &rankedFiles{}
 		seen := make(map[string]bool, len(extra))
-		consider := func(path, rel, key, base string) {
+		consider := func(path, rel, key, base string) bool {
 			score, ok := ranker.rank(key, base)
 			if !ok {
-				return
+				return false
 			}
 			if i, ok := recent[path]; ok {
 				score += max(1, 100-i)
 			}
 			top.offer(rankedFile{path, rel, score}, 200)
+			return true
 		}
 		for _, path := range extra {
 			if seen[path] {
@@ -594,11 +620,60 @@ func (a *App) updateOpenModal(m *modal) {
 			key := strings.ToLower(a.pathToSlash(rel))
 			consider(path, rel, key, a.pathBase(key))
 		}
-		for i, path := range index.Paths {
-			if seen[path] || i > 0 && index.Paths[i-1] == path {
-				continue
+		normQuery := strings.Join(ranker.words, " ")
+		var idxPtr *string
+		if len(index.Paths) > 0 {
+			idxPtr = &index.Paths[0]
+		}
+		sameIndex := idxPtr == s.lastIndexPtr && len(index.Paths) == s.lastIndexLen
+		if normQuery == "" {
+			// index.Paths is already sorted alphabetically and every non-recent path
+			// scores 0, so stop as soon as we have filled the 200-item heap.
+			s.lastIndexPtr = idxPtr
+			s.lastIndexLen = len(index.Paths)
+			s.lastNormQuery = ""
+			s.lastMatches = nil
+			nonRecentAdded := 0
+			for i, path := range index.Paths {
+				if seen[path] || i > 0 && index.Paths[i-1] == path {
+					continue
+				}
+				consider(path, index.Rel[i], index.Keys[i], index.Bases[i])
+				if _, isRecent := recent[path]; !isRecent {
+					nonRecentAdded++
+					if top.Len() >= 200 && nonRecentAdded >= 200 {
+						break
+					}
+				}
 			}
-			consider(path, index.Rel[i], index.Keys[i], index.Bases[i])
+		} else if sameIndex && s.lastNormQuery != "" && strings.HasPrefix(normQuery, s.lastNormQuery) {
+			nextMatches := s.lastMatches[:0]
+			for _, i := range s.lastMatches {
+				path := index.Paths[i]
+				if seen[path] {
+					continue
+				}
+				if consider(path, index.Rel[i], index.Keys[i], index.Bases[i]) {
+					nextMatches = append(nextMatches, i)
+				}
+			}
+			s.lastNormQuery = normQuery
+			s.lastMatches = nextMatches
+		} else {
+			nextMatches := a.quickOpenMatchBuf[:0]
+			for i, path := range index.Paths {
+				if seen[path] || i > 0 && index.Paths[i-1] == path {
+					continue
+				}
+				if consider(path, index.Rel[i], index.Keys[i], index.Bases[i]) {
+					nextMatches = append(nextMatches, i)
+				}
+			}
+			a.quickOpenMatchBuf = nextMatches
+			s.lastIndexPtr = idxPtr
+			s.lastIndexLen = len(index.Paths)
+			s.lastNormQuery = normQuery
+			s.lastMatches = nextMatches
 		}
 		best := top.sorted()
 		m.Visible = nil
@@ -714,19 +789,12 @@ func (a *App) readOpenDirectory(m *modal, dir string) {
 	m.Visible = nil
 	m.Empty = "Reading folder…"
 	ws := a.workspace()
-	usePOSIX := a.usesRemotePOSIXPaths()
 	go func() {
 		entries, e := ws.ReadDir(a.ctx, dir)
 		var files []openEntry
 		if e == nil {
 			for _, d := range entries {
 				entryPath := filepath.Join(dir, d.Name)
-				if usePOSIX {
-					entryPath = strings.TrimRight(dir, "/") + "/" + d.Name
-					if dir == "/" {
-						entryPath = "/" + d.Name
-					}
-				}
 				files = append(files, openEntry{d.Name, entryPath, d.IsDir})
 			}
 		}

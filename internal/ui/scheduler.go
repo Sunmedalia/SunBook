@@ -8,7 +8,10 @@ import (
 
 const frameInterval = 16 * time.Millisecond
 
-func (a *App) invalidate() { a.repaint = true }
+func (a *App) invalidate() {
+	a.repaint = true
+	a.layoutReadyForDraw = false
+}
 
 // Deadlines share one timer. Periodic maintenance does not itself request paint.
 func (a *App) nextWake(now time.Time) time.Time {
@@ -19,7 +22,6 @@ func (a *App) nextWake(now time.Time) time.Time {
 		}
 	}
 	add(a.nextDisk)
-	add(a.nextPluginScan)
 	add(a.watchGitDue)
 	add(a.watchTreeDue)
 	for d, t := range a.maintenanceDue {
@@ -27,14 +29,13 @@ func (a *App) nextWake(now time.Time) time.Time {
 			add(t)
 		}
 	}
-	if p := a.pluginPreview(); p != nil {
-		add(p.Due)
-	}
 	add(a.search.due)
 	add(a.nextEditorFindWake())
+	if a.termFind != nil {
+		add(a.termFindDue)
+	}
 	add(a.completionDue)
 	add(a.nextCompletionResolveWake())
-	add(a.nextInlineCompletionWake())
 	add(a.nextInlayHintsWake(now))
 	add(a.nextLSPProgressWake(now))
 	add(a.nextDocHighlightWake())
@@ -51,9 +52,6 @@ func (a *App) nextWake(now time.Time) time.Time {
 	}
 	add(a.nextGitUXWake(now))
 	if !a.isDetached() {
-		add(a.nextPluginStatusBarWake(now))
-		add(a.nextPluginPopoverWake(now))
-		add(a.nextRemotePortDetectWake())
 		if a.repaint {
 			add(maxTime(now, a.lastDraw.Add(frameInterval)))
 		}
@@ -74,14 +72,6 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 func (a *App) runScheduled(now time.Time) {
-	if p := a.pluginPreview(); p != nil && !p.Due.IsZero() && !now.Before(p.Due) {
-		p.Due = zeroTime
-		a.invalidate()
-	}
-	if !a.nextPluginScan.IsZero() && !now.Before(a.nextPluginScan) {
-		a.nextPluginScan = now.Add(30 * time.Second)
-		a.refreshPlugins()
-	}
 	if !a.watchGitDue.IsZero() && !now.Before(a.watchGitDue) {
 		a.watchGitDue = zeroTime
 		a.refreshGit()
@@ -92,6 +82,7 @@ func (a *App) runScheduled(now time.Time) {
 	}
 	if !a.nextDisk.IsZero() && !now.Before(a.nextDisk) {
 		healthyWatch := a.watcherActiveHealthy()
+		needECPoll := !healthyWatch && (a.lastEditorConfigPoll.IsZero() || now.Sub(a.lastEditorConfigPoll) >= watcherDiskPollInterval)
 		if a.isDetached() {
 			if healthyWatch {
 				a.nextDisk = now.Add(watcherDetachedPollDelay)
@@ -99,7 +90,8 @@ func (a *App) runScheduled(now time.Time) {
 				a.nextDisk = now.Add(15 * time.Second)
 			}
 			a.reloadConfigFromDisk(false, false)
-			if !a.isRemote() {
+			if needECPoll {
+				a.lastEditorConfigPoll = now
 				a.invalidateEditorConfigCache()
 				a.refreshAllDocSettings()
 			}
@@ -111,7 +103,8 @@ func (a *App) runScheduled(now time.Time) {
 				a.nextDisk = now.Add(2 * time.Second)
 			}
 			a.reloadConfigFromDisk(false, true)
-			if !a.isRemote() {
+			if needECPoll {
+				a.lastEditorConfigPoll = now
 				a.invalidateEditorConfigCache()
 				if a.refreshAllDocSettings() {
 					a.invalidate()
@@ -120,7 +113,11 @@ func (a *App) runScheduled(now time.Time) {
 			a.requestTerminalColors()
 			a.refreshTerminalTheme()
 			a.pollFiles(false)
-			if root := a.resolvedGitRoot(); root == "" || !gitservice.IsSlowRepo(root) || a.gitStatusRefreshed.IsZero() || now.Sub(a.gitStatusRefreshed) >= watcherDiskPollInterval {
+			gitInterval := 10 * time.Second
+			if root := a.resolvedGitRoot(); root != "" && gitservice.IsSlowRepo(root) {
+				gitInterval = watcherDiskPollInterval
+			}
+			if a.gitStatusRefreshed.IsZero() || now.Sub(a.gitStatusRefreshed) >= gitInterval {
 				a.refreshGit()
 			}
 			if a.panelVisible && a.panel == "Terminal" && len(a.terminals) > 0 {
@@ -130,21 +127,22 @@ func (a *App) runScheduled(now time.Time) {
 	}
 	a.flushHighlights()
 	a.runScheduledGitUX(now)
-	if !a.isDetached() {
-		a.runScheduledPluginStatusBars(now)
-		a.runScheduledPluginPopover(now)
-		a.runScheduledPortDetect(now)
-	}
 	a.flushMaintenance(now)
 	if !a.search.due.IsZero() && !now.Before(a.search.due) {
 		a.startWorkspaceSearch()
 	}
 	a.runScheduledEditorFind(now)
+	if !a.termFindDue.IsZero() && !now.Before(a.termFindDue) {
+		a.termFindDue = zeroTime
+		if a.termFind != nil && a.termFind.Query != "" {
+			a.refreshTerminalFind(false)
+			a.invalidate()
+		}
+	}
 	if !a.completionDue.IsZero() && !now.Before(a.completionDue) {
 		a.runScheduledCompletion()
 	}
 	a.runScheduledCompletionResolve(now)
-	a.runScheduledInlineCompletion(now)
 	a.runScheduledInlayHints(now)
 	a.runScheduledLSPProgress(now)
 	a.runScheduledDocHighlight(now)

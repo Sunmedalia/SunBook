@@ -461,7 +461,20 @@ func (a *App) ensureHighlightViewportRanges(d *editor.Document, needed []syntax.
 	if d == nil || d.Buffer == nil || d.Buffer.Len() == 0 || len(needed) == 0 {
 		return
 	}
-	if !syntax.Supported(d.Path) || d.Buffer.Len() > syntax.MaxFileBytes {
+	if !syntax.Supported(d.Path) {
+		if d.Buffer.Len() <= 64*1024 || d.Buffer.Len() > 2*1024*1024 || a.highlightRunning[d] {
+			return
+		}
+		hl, ok := a.highlight[d]
+		if !ok || hl.Version != d.Buffer.Version || byteRangesContainAll(hl.coveredRanges(), needed) {
+			return
+		}
+		if a.highlightDue[d].IsZero() {
+			a.highlightDue[d] = time.Now()
+		}
+		return
+	}
+	if d.Buffer.Len() > syntax.MaxFileBytes {
 		return
 	}
 	st := a.syntaxDocs[d]

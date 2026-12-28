@@ -49,10 +49,9 @@ func (e *DaemonForceRequiredError) Error() string {
 // DaemonBusyError is returned when an idle-only daemon shutdown is refused
 // because a client terminal is attached or shell terminals are still running.
 type DaemonBusyError struct {
-	Root           string
-	Attached       bool
-	Terminals      int
-	ForwardedPorts int
+	Root      string
+	Attached  bool
+	Terminals int
 }
 
 func (e *DaemonBusyError) Error() string {
@@ -66,13 +65,6 @@ func (e *DaemonBusyError) Error() string {
 			unit = "terminal"
 		}
 		reasons = append(reasons, fmt.Sprintf("%d running %s", e.Terminals, unit))
-	}
-	if e.ForwardedPorts > 0 {
-		unit := "forwarded ports"
-		if e.ForwardedPorts == 1 {
-			unit = "forwarded port"
-		}
-		reasons = append(reasons, fmt.Sprintf("%d %s", e.ForwardedPorts, unit))
 	}
 	detail := strings.Join(reasons, " and ")
 	if detail == "" {
@@ -167,28 +159,26 @@ type AttachEvent struct {
 
 // DaemonSnapshot summarizes live workspace state reported to the daemon server.
 type DaemonSnapshot struct {
-	Root           string
-	Attached       bool
-	OpenDocs       int
-	DirtyDocs      int
-	Terminals      int
-	ForwardedPorts int
+	Root      string
+	Attached  bool
+	OpenDocs  int
+	DirtyDocs int
+	Terminals int
 }
 
 // DaemonInfo describes a running background daemon for UI management dialogs.
 type DaemonInfo struct {
-	ID             string
-	PID            int
-	Root           string
-	Version        string
-	Attached       bool
-	OpenDocs       int
-	DirtyDocs      int
-	Terminals      int
-	ForwardedPorts int
-	StartedAt      time.Time
-	SafeShutdown   bool
-	IdleShutdown   bool
+	ID           string
+	PID          int
+	Root         string
+	Version      string
+	Attached     bool
+	OpenDocs     int
+	DirtyDocs    int
+	Terminals    int
+	StartedAt    time.Time
+	SafeShutdown bool
+	IdleShutdown bool
 }
 
 // DaemonHost connects App to a background daemon server. When nil, App runs in
@@ -238,17 +228,12 @@ func (a *App) daemonSnapshot() DaemonSnapshot {
 			terms++
 		}
 	}
-	root := a.root
-	if a.isRemote() {
-		root = a.localRoot
-	}
 	return DaemonSnapshot{
-		Root:           root,
-		Attached:       a.attached,
-		OpenDocs:       len(a.docs),
-		DirtyDocs:      dirty,
-		Terminals:      terms,
-		ForwardedPorts: a.activeForwardedPortCount(),
+		Root:      a.root,
+		Attached:  a.attached,
+		OpenDocs:  len(a.docs),
+		DirtyDocs: dirty,
+		Terminals: terms,
 	}
 }
 
@@ -293,9 +278,9 @@ func (a *App) attachClient(ev AttachEvent) {
 	a.themeColorCache = nil
 	a.initTheme()
 
-	if a.reloadConfigFromDiskWith(true, false, false) {
+	if a.reloadConfigFromDiskWith(wasAttachedBefore, false, false) {
 		a.refreshSettingsMouseCapture()
-	} else if a.reloadMouseCaptureFromDisk(true) {
+	} else if a.reloadMouseCaptureFromDisk(wasAttachedBefore) {
 		a.refreshSettingsMouseCapture()
 	}
 	a.applyMouseCapture()
@@ -316,32 +301,26 @@ func (a *App) attachClient(ev AttachEvent) {
 
 	targetDir := canonicalFSPath(ev.TargetDir)
 	targetFile := canonicalFSPath(ev.TargetFile)
-	if a.isRemote() {
-		if targetFile != "" || (targetDir != "" && targetDir != a.localRoot) {
-			a.notify("SSH workspace is active. Disconnect to open local paths.")
-		} else if wasAttachedBefore {
-			a.notify("Reattached to " + filepath.Base(a.root))
-		}
-	} else {
-		revealedSubdir := targetDir != "" && targetDir != a.root && a.revealSubdirectory(targetDir, targetFile == "")
-		if targetFile != "" {
-			a.showError(a.open(targetFile))
-		}
-		if revealedSubdir {
-			a.notify("Attached to " + filepath.Base(a.root) + " · Explorer: " + a.directoryLabel(targetDir))
-		} else if wasAttachedBefore {
-			a.notify("Reattached to " + filepath.Base(a.root))
-		}
+	revealedSubdir := targetDir != "" && targetDir != a.root && a.revealSubdirectory(targetDir, targetFile == "")
+	if targetFile != "" {
+		a.showError(a.open(targetFile))
+	}
+	if revealedSubdir {
+		a.notify("Attached to " + filepath.Base(a.root) + " · Explorer: " + a.directoryLabel(targetDir))
+	} else if wasAttachedBefore {
+		a.notify("Reattached to " + filepath.Base(a.root))
 	}
 
 	a.nextDisk = time.Now().Add(2 * time.Second)
 	if len(ev.ToolEnv) > 0 {
-		if a.localToolResolver().SetClientEnv(ev.ToolEnv) && !a.isRemote() {
+		if a.localToolResolver().SetClientEnv(ev.ToolEnv) {
 			a.retryMissingLanguageServers()
 		}
 	}
 	a.checkFiles()
-	a.refreshGit()
+	if wasAttachedBefore || a.gitSeq == 0 || (!a.gitStatusRefreshed.IsZero() && time.Since(a.gitStatusRefreshed) >= 2*time.Second) {
+		a.refreshGit()
+	}
 	a.refreshTerminalTheme()
 	a.layout()
 	a.resizeAllVisibleTerminals()
@@ -513,14 +492,12 @@ func (a *App) RequestDaemonShutdownWithOptions(force, idleOnly bool, timeout tim
 						runningTerms++
 					}
 				}
-				forwardedPorts := a.activeForwardedPortCount()
-				if a.attached || runningTerms > 0 || forwardedPorts > 0 {
+				if a.attached || runningTerms > 0 {
 					if state.CompareAndSwap(shutdownStatePending, shutdownStateRefused) {
 						respCh <- &DaemonBusyError{
-							Root:           a.root,
-							Attached:       a.attached,
-							Terminals:      runningTerms,
-							ForwardedPorts: forwardedPorts,
+							Root:      a.root,
+							Attached:  a.attached,
+							Terminals: runningTerms,
 						}
 					}
 					return
@@ -596,13 +573,6 @@ func (a *App) daemonSessionSummary() string {
 		}
 		parts = append(parts, termPart)
 	}
-	if snap.ForwardedPorts > 0 {
-		portPart := fmt.Sprintf("%d forwarded port", snap.ForwardedPorts)
-		if snap.ForwardedPorts != 1 {
-			portPart += "s"
-		}
-		parts = append(parts, portPart)
-	}
 	return strings.Join(parts, " · ")
 }
 
@@ -618,7 +588,7 @@ func (a *App) promptDaemonExit() {
 		Body: []string{
 			"Project: " + a.root,
 			"Session: " + a.daemonSessionSummary(),
-			"Keeping " + name + " in the background preserves open tabs, terminals, LSP, and forwarded ports.",
+			"Keeping " + name + " in the background preserves open tabs, terminals, and LSP.",
 		},
 		Items: []item{
 			{
@@ -672,9 +642,6 @@ func (a *App) manageBackgroundDaemons() {
 			docsDetail = fmt.Sprintf("%d files (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
 		detail := fmt.Sprintf("%s · pid %d · %s · %d terms", state, info.PID, docsDetail, info.Terminals)
-		if info.ForwardedPorts > 0 {
-			detail += fmt.Sprintf(" · %d ports", info.ForwardedPorts)
-		}
 		detail += " · " + info.Root
 		items = append(items, item{
 			Label:  label,

@@ -6,7 +6,6 @@
   "compactUI": true,
   "insertSpaces": true,
   "mouseCapture": true,
-  "markdownPreviewSyncScroll": true,
   "terminalScrollback": 10000,
   "theme": {
     "name": "sunbook"
@@ -49,6 +48,23 @@
       "args": [
         "--stdio"
       ]
+    },
+    "rust": {
+      "command": "rust-analyzer",
+      "args": []
+    },
+    "clangd": {
+      "command": "clangd",
+      "args": [
+        "--background-index"
+      ]
+    },
+    "java": {
+      "command": "jdtls",
+      "args": [
+        "-data",
+        "${cacheDir}"
+      ]
     }
   },
   "formatters": {
@@ -71,17 +87,5 @@
       "mode": "first_available",
       "lspFallback": "fallback"
     }
-  },
-  "pluginUseGHProxy": false,
-  "plugins": {},
-  "ssh": {
-    "binary": "ssh",
-    "serverDownload": "auto",
-    "useControlMaster": true,
-    "connectTimeoutSec": 20,
-    "serverIdleTimeoutSec": 1800,
-    "remoteWatcher": true,
-    "autoForwardPorts": "notify",
-    "hosts": {}
   }
 }

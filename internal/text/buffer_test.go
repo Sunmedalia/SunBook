@@ -648,3 +648,26 @@ func TestApplyMergeIntoPreviousUndoRedo(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkLongLinePrevAndWordRange(b *testing.B) {
+	ascii := strings.Repeat("identifier_name ", 6400) + "targetWord"
+	uni := strings.Repeat("中文标识符😀 ", 6400) + "目标词"
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"ASCII_100KB", ascii},
+		{"Unicode_100KB", uni},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			buf := New(tc.src)
+			pos := buf.Len() - 2
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				p := buf.Prev(pos)
+				_, _ = buf.WordRange(p)
+			}
+		})
+	}
+}

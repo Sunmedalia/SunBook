@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
 	"testing"
 )
@@ -142,114 +141,6 @@ func TestSunbookIconsEnvOverridesSavedConfigAndRevertsWhenUnset(t *testing.T) {
 	}
 }
 
-func TestPluginPreferencesPreserveOtherSettings(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"tabSize":2,"custom":{"keep":true},"theme":{"name":"nord"}}`), 0640); err != nil {
-		t.Fatal(err)
-	}
-	prefs := map[string]plugin.Preference{"text-tools": {Enabled: true, Fingerprint: strings.Repeat("a", 64)}}
-	if err := SavePlugins(path, prefs); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(path)
-	if err != nil || cfg.TabSize != 2 || cfg.Theme.Name != "nord" || !cfg.Plugins["text-tools"].Enabled {
-		t.Fatal(cfg, err)
-	}
-	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), `"custom"`) {
-		t.Fatal("unknown config was lost")
-	}
-	info, err := os.Stat(path)
-	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0640) {
-		t.Fatal("permissions changed")
-	}
-}
-
-func TestPluginProxyPersistsAndPreservesSettings(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"tabSize":2,"plugins":{"text-tools":{"enabled":true,"fingerprint":"approved"}},"future":42}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, enabled := range []bool{true, false} {
-		if err := SavePluginProxy(path, enabled); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := Load(path)
-		if err != nil || cfg.PluginUseGHProxy != enabled || cfg.TabSize != 2 || !cfg.Plugins["text-tools"].Enabled {
-			t.Fatal(cfg, err)
-		}
-		raw, _ := os.ReadFile(path)
-		if !strings.Contains(string(raw), `"future": 42`) {
-			t.Fatal("unrelated configuration lost")
-		}
-	}
-}
-
-func TestPluginSettingsPersistOutsidePackageAndGeneralConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "custom.json")
-	original := []byte(`{"tabSize":2,"future":true}`)
-	if err := os.WriteFile(path, original, 0644); err != nil {
-		t.Fatal(err)
-	}
-	values := map[string]map[string]any{"ai-explain": {"endpoint": "https://example.invalid/v1/chat/completions", "api-key": "private-test-key", "max-tokens": 1024}, "other": {"option": "preserved"}}
-	if err := SavePluginSettings(path, values); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
-	if err != nil || c.PluginSettings["ai-explain"]["api-key"] != "private-test-key" || c.TabSize != 2 {
-		t.Fatal("settings did not reload")
-	}
-	data, _ := os.ReadFile(path)
-	if string(data) != string(original) {
-		t.Fatal("general config changed")
-	}
-	info, err := os.Stat(PluginSettingsPath(path))
-	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
-		t.Fatal("credential file must be owner-only", err)
-	}
-	encoded, _ := json.Marshal(c)
-	if strings.Contains(string(encoded), "private-test-key") {
-		t.Fatal("secrets included in general config serialization")
-	}
-	// Even an existing permissive settings file is replaced with mode 0600.
-	if err := os.Chmod(PluginSettingsPath(path), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := SavePluginSettings(path, values); err != nil {
-		t.Fatal(err)
-	}
-	info, err = os.Stat(PluginSettingsPath(path))
-	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
-		t.Fatal("existing settings permissions not restricted")
-	}
-	// A custom config never shares credentials with an adjacent config.
-	other, err := Load(filepath.Join(filepath.Dir(path), "other.json"))
-	if err != nil || len(other.PluginSettings) != 0 {
-		t.Fatal("settings leaked to another config")
-	}
-}
-
-func TestPluginSettingsInvalidFileIsPreserved(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	malformed := []byte(`{"plugins":{"secret":"private-test-key"}}`)
-	if err := os.WriteFile(PluginSettingsPath(path), malformed, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil || strings.Contains(err.Error(), "private-test-key") {
-		t.Fatal("invalid settings not rejected safely")
-	}
-	// Bad JSON must never be silently replaced.
-	malformed = []byte(`{"plugins":`)
-	os.WriteFile(PluginSettingsPath(path), malformed, 0600)
-	if err := SavePluginSettings(path, nil); err == nil {
-		t.Fatal("invalid JSON overwritten")
-	}
-	data, _ := os.ReadFile(PluginSettingsPath(path))
-	if string(data) != string(malformed) {
-		t.Fatal("invalid file changed")
-	}
-}
-
 func TestSaveTrustedFoldersPreservesOtherSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{"tabSize":2,"shell":"/bin/sh","theme":{"name":"nord"}}`+"\n"), 0600); err != nil {
@@ -292,7 +183,7 @@ func TestIsLocalFolderTrusted(t *testing.T) {
 		}
 	}
 
-	trusted := []string{trustedDir, "ssh://devbox/srv/app"}
+	trusted := []string{trustedDir}
 	if !IsLocalFolderTrusted(trusted, trustedDir) {
 		t.Fatalf("expected exact trusted folder %q to be trusted", trustedDir)
 	}
@@ -301,9 +192,6 @@ func TestIsLocalFolderTrusted(t *testing.T) {
 	}
 	if IsLocalFolderTrusted(trusted, siblingDir) {
 		t.Fatalf("expected sibling folder %q with shared prefix not to be trusted", siblingDir)
-	}
-	if IsLocalFolderTrusted(trusted, "ssh://devbox/srv/app") {
-		t.Fatal("expected remote ssh:// path not to match IsLocalFolderTrusted")
 	}
 	if IsLocalFolderTrusted(nil, trustedDir) || IsLocalFolderTrusted(trusted, "") {
 		t.Fatal("expected empty inputs to return false")
@@ -461,118 +349,36 @@ func TestSaveCompactUIPersistsAndPreservesOtherSettings(t *testing.T) {
 	}
 }
 
-func TestHostPluginSettingsPersistenceAndReset(t *testing.T) {
+func TestUpdateUseGHProxyDefaultAndSave(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"tabSize":4}`+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	global := map[string]map[string]any{
-		"lsp-rust":   {"command": "rust-analyzer"},
-		"ai-explain": {"endpoint": "http://127.0.0.1:11434/v1/chat/completions", "api-key": "global-secret"},
-	}
-	hosts := map[string]map[string]map[string]any{
-		"dev@box-a": {
-			"lsp-rust":   {"command": "/opt/rust/bin/rust-analyzer"},
-			"ai-explain": {"use-ssh-network": "yes", "api-key": "host-a-secret"},
-		},
-		"dev@box-b": {
-			"lsp-rust": {"command": "/usr/local/bin/rust-analyzer"},
-		},
-	}
-	if err := SaveAllPluginSettings(path, global, hosts); err != nil {
-		t.Fatalf("SaveAllPluginSettings failed: %v", err)
-	}
-	info, err := os.Stat(PluginSettingsPath(path))
-	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
-		t.Fatalf("plugin settings file mode = %v, err = %v; want 0600", info.Mode().Perm(), err)
-	}
-	loaded, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-	if loaded.PluginSettings["lsp-rust"]["command"] != "rust-analyzer" {
-		t.Fatalf("unexpected global settings: %+v", loaded.PluginSettings)
-	}
-	if loaded.HostPluginSettings["dev@box-a"]["lsp-rust"]["command"] != "/opt/rust/bin/rust-analyzer" ||
-		loaded.HostPluginSettings["dev@box-a"]["ai-explain"]["use-ssh-network"] != "yes" ||
-		loaded.HostPluginSettings["dev@box-b"]["lsp-rust"]["command"] != "/usr/local/bin/rust-analyzer" {
-		t.Fatalf("unexpected host overrides: %+v", loaded.HostPluginSettings)
-	}
-	// General config serialization must never include host secrets.
-	encoded, _ := json.Marshal(loaded)
-	if strings.Contains(string(encoded), "host-a-secret") || strings.Contains(string(encoded), "global-secret") {
-		t.Fatal("secrets leaked into general config JSON")
-	}
-
-	// Saving global settings with SavePluginSettings must preserve hostOverrides on disk.
-	global["lsp-rust"]["command"] = "rust-analyzer-v2"
-	if err := SavePluginSettings(path, global); err != nil {
-		t.Fatalf("SavePluginSettings failed: %v", err)
-	}
-	loaded2, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load after SavePluginSettings failed: %v", err)
-	}
-	if loaded2.PluginSettings["lsp-rust"]["command"] != "rust-analyzer-v2" {
-		t.Fatalf("global update did not persist: %+v", loaded2.PluginSettings)
-	}
-	if loaded2.HostPluginSettings["dev@box-a"]["lsp-rust"]["command"] != "/opt/rust/bin/rust-analyzer" {
-		t.Fatalf("SavePluginSettings clobbered hostOverrides: %+v", loaded2.HostPluginSettings)
-	}
-
-	// Resetting hostOverrides clears them on disk.
-	if err := SaveAllPluginSettings(path, global, nil); err != nil {
-		t.Fatalf("SaveAllPluginSettings reset failed: %v", err)
-	}
-	loaded3, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load after reset failed: %v", err)
-	}
-	if len(loaded3.HostPluginSettings) != 0 {
-		t.Fatalf("expected empty HostPluginSettings after reset, got %+v", loaded3.HostPluginSettings)
-	}
-}
-
-func TestUpdateUseGHProxyInheritanceAndSave(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := SavePluginProxy(path, true); err != nil {
-		t.Fatalf("SavePluginProxy failed: %v", err)
-	}
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.UpdateUseGHProxy != nil {
-		t.Fatalf("expected UpdateUseGHProxy nil by default, got %v", *cfg.UpdateUseGHProxy)
-	}
-	if !cfg.EffectiveUpdateUseGHProxy() {
-		t.Fatal("expected EffectiveUpdateUseGHProxy to inherit pluginUseGHProxy=true")
-	}
-
-	// Explicit override to false takes precedence without modifying pluginUseGHProxy.
-	if err := SaveUpdateProxy(path, false); err != nil {
-		t.Fatalf("SaveUpdateProxy(false) failed: %v", err)
-	}
-	cfg2, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load after SaveUpdateProxy(false) failed: %v", err)
-	}
-	if !cfg2.PluginUseGHProxy {
-		t.Fatal("SaveUpdateProxy clobbered pluginUseGHProxy")
-	}
-	if cfg2.UpdateUseGHProxy == nil || *cfg2.UpdateUseGHProxy || cfg2.EffectiveUpdateUseGHProxy() {
-		t.Fatalf("expected UpdateUseGHProxy=false override, got ptr=%v eff=%v", cfg2.UpdateUseGHProxy, cfg2.EffectiveUpdateUseGHProxy())
+	if cfg.UpdateUseGHProxy != nil || cfg.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("expected UpdateUseGHProxy nil/false by default, got ptr=%v eff=%v", cfg.UpdateUseGHProxy, cfg.EffectiveUpdateUseGHProxy())
 	}
 
 	if err := SaveUpdateProxy(path, true); err != nil {
 		t.Fatalf("SaveUpdateProxy(true) failed: %v", err)
 	}
-	cfg3, err := Load(path)
+	cfg2, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load after SaveUpdateProxy(true) failed: %v", err)
 	}
-	if cfg3.UpdateUseGHProxy == nil || !*cfg3.UpdateUseGHProxy || !cfg3.EffectiveUpdateUseGHProxy() {
-		t.Fatalf("expected UpdateUseGHProxy=true, got ptr=%v eff=%v", cfg3.UpdateUseGHProxy, cfg3.EffectiveUpdateUseGHProxy())
+	if cfg2.UpdateUseGHProxy == nil || !*cfg2.UpdateUseGHProxy || !cfg2.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("expected UpdateUseGHProxy=true, got ptr=%v eff=%v", cfg2.UpdateUseGHProxy, cfg2.EffectiveUpdateUseGHProxy())
+	}
+
+	if err := SaveUpdateProxy(path, false); err != nil {
+		t.Fatalf("SaveUpdateProxy(false) failed: %v", err)
+	}
+	cfg3, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after SaveUpdateProxy(false) failed: %v", err)
+	}
+	if cfg3.UpdateUseGHProxy == nil || *cfg3.UpdateUseGHProxy || cfg3.EffectiveUpdateUseGHProxy() {
+		t.Fatalf("expected UpdateUseGHProxy=false, got ptr=%v eff=%v", cfg3.UpdateUseGHProxy, cfg3.EffectiveUpdateUseGHProxy())
 	}
 }
 

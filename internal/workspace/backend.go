@@ -1,12 +1,11 @@
-// Package workspace abstracts local and remote SSH workspaces behind a single
-// Backend interface so the UI event loop, editor buffers, explorer, search,
-// git, LSP, and terminal tabs operate identically over local or remote hosts.
+// Package workspace abstracts local workspace operations (guarded filesystem I/O,
+// search, git, LSP, formatting, terminal, tools, and filesystem watching) behind
+// a clean Backend facade for the UI and unit tests.
 package workspace
 
 import (
 	"context"
 	"os"
-	"strings"
 	"time"
 
 	"sunbook/internal/config"
@@ -14,71 +13,17 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/search"
-	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
 )
 
-// SearchCacheInvalidator is an optional Backend extension implemented by
-// LocalBackend so agent file writes and UI watcher events synchronously
-// invalidate warm in-memory workspace search/tree caches.
+// SearchCacheInvalidator is implemented by Backend so UI file writes and
+// watcher events synchronously invalidate warm in-memory search/tree caches.
 type SearchCacheInvalidator interface {
 	InvalidateSearchCache(paths []string, treeDirty bool)
 	InvalidateSearchCachePrefix(dirPath string)
 	InvalidateSearchCacheAll()
-}
-
-// ConnState describes the live connection state of a workspace backend.
-type ConnState string
-
-const (
-	StateLocal        ConnState = "local"
-	StateConnecting   ConnState = "connecting"
-	StateConnected    ConnState = "connected"
-	StateReconnecting ConnState = "reconnecting"
-	StateDisconnected ConnState = "disconnected"
-)
-
-// Target identifies where a workspace runs.
-type Target struct {
-	IsRemote      bool     `json:"isRemote,omitempty"`
-	Host          string   `json:"host,omitempty"`
-	DisplayHost   string   `json:"displayHost,omitempty"`
-	User          string   `json:"user,omitempty"`
-	Port          int      `json:"port,omitempty"`
-	OS            string   `json:"os,omitempty"`
-	Arch          string   `json:"arch,omitempty"`
-	Home          string   `json:"home,omitempty"`
-	Shell         string   `json:"shell,omitempty"`
-	ServerVersion string   `json:"serverVersion,omitempty"`
-	ServerPID     int      `json:"serverPID,omitempty"`
-	Capabilities  []string `json:"capabilities,omitempty"`
-}
-
-// Authority returns a canonical host identifier suitable for session and
-// workspace trust key namespacing (e.g., "alice@devbox:2222" or "devbox").
-func (t Target) Authority() string {
-	if !t.IsRemote {
-		return ""
-	}
-	if t.DisplayHost != "" {
-		return t.DisplayHost
-	}
-	return t.Host
-}
-
-// HostKey returns the SSH host alias/hostname used to index ssh.hosts
-// configuration overrides (e.g., "devbox" for "alice@devbox:2222"), or "" for
-// local workspaces. Use Authority() for session, trust, and display identity.
-func (t Target) HostKey() string {
-	if !t.IsRemote {
-		return ""
-	}
-	if h := strings.TrimSpace(t.Host); h != "" {
-		return h
-	}
-	return t.Authority()
 }
 
 // FileInfo is a serializable snapshot of os.FileInfo.
@@ -163,23 +108,10 @@ const (
 	WatchRename
 )
 
-// WatchEntryKind optionally identifies the host-side entry type of a changed
-// path (populated by remote watchers at flush time so clients never need local
-// os.Stat or synchronous RPCs on the UI thread).
-type WatchEntryKind uint8
-
-const (
-	WatchEntryUnknown WatchEntryKind = 0
-	WatchEntryRegular WatchEntryKind = 1
-	WatchEntryDir     WatchEntryKind = 2
-	WatchEntryMissing WatchEntryKind = 3
-)
-
 // WatchEvent describes coalesced filesystem changes for one path.
 type WatchEvent struct {
 	Path string
 	Op   WatchOp
-	Kind WatchEntryKind
 }
 
 // WatchBatch delivers a debounced batch of filesystem events to the UI loop.
@@ -188,37 +120,11 @@ type WatchBatch struct {
 	Overflow bool
 }
 
-// WatchSyncSpec groups watched directories by priority tier and allows the host
-// backend to resolve Git metadata directories locally (including worktrees).
-type WatchSyncSpec struct {
-	PriorityDirs []string
-	GitRoot      string
-	Dirs         []string
-}
-
-// WatcherStatus describes the live health and host-resolved Git metadata dirs
-// of an asynchronous watcher (such as RemoteWatcher).
-type WatcherStatus struct {
-	Watched     int
-	Degraded    bool
-	Unsupported bool
-	GitDirs     []string
-}
-
 // Watcher observes a bounded set of directories for filesystem changes.
 type Watcher interface {
 	SyncDirs(dirs []string) (watched int, degraded bool)
 	Events() <-chan WatchBatch
 	Close() error
-}
-
-// SpecWatcher is an optional Watcher extension implemented by remote watchers
-// to support non-blocking tiered synchronization, host-side Git dir resolution,
-// and async status callbacks.
-type SpecWatcher interface {
-	Watcher
-	SyncSpec(spec WatchSyncSpec) (watched int, degraded bool)
-	SetStatusListener(fn func(WatcherStatus))
 }
 
 // ToolExecOptions supplies workspace trust and per-host tool overrides for
@@ -255,9 +161,7 @@ type FormatResult struct {
 
 // Backend defines every host-side capability required by the SunBook UI.
 type Backend interface {
-	Target() Target
-	ConnState() ConnState
-	SetStateListener(fn func(ConnState, string))
+	SearchCacheInvalidator
 	SessionKey(root string) string
 	TrustKey(dir string) string
 	HomeDir(ctx context.Context) (string, error)
@@ -345,11 +249,9 @@ type Backend interface {
 	InstallManagedTool(ctx context.Context, recipeID string, recipes []toolmgr.Recipe, useGHProxy bool, onProgress func(toolmgr.ProgressEvent)) (toolmgr.InstalledMeta, error)
 	UninstallManagedTool(ctx context.Context, recipeID string) error
 
-	// Host System Metrics, Binary Probing & Optional Remote Network Proxy
-	SystemMetrics(ctx context.Context, diskPaths []string) (sysmetrics.Snapshot, error)
+	// Binary Probing
 	LookPath(ctx context.Context, command string) (string, error)
-	RemoteProxyURL(ctx context.Context) (string, error)
 
-	// Event-driven filesystem watching (returns nil, nil when unsupported, e.g. remote polling fallback).
+	// Event-driven filesystem watching.
 	NewWatcher() (Watcher, error)
 }

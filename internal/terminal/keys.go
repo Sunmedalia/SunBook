@@ -407,10 +407,6 @@ func ParseOSC7Path(raw string) string {
 // using the path semantics of goos ("windows" vs POSIX). Empty goos defaults
 // to runtime.GOOS.
 func ParseOSC7PathForOS(raw, goos string) string {
-	return parseOSC7PathForTarget(raw, goos, "")
-}
-
-func parseOSC7PathForTarget(raw, goos, targetHost string) string {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
@@ -423,7 +419,7 @@ func parseOSC7PathForTarget(raw, goos, targetHost string) string {
 		if err != nil || !strings.EqualFold(u.Scheme, "file") {
 			return ""
 		}
-		if !isAllowedOSC7Host(u.Host, targetHost) {
+		if !isLocalOSC7Host(u.Host) {
 			return ""
 		}
 		p := u.Path
@@ -480,21 +476,6 @@ func cleanWindowsPath(p string) string {
 		s = strings.TrimRight(s, `\`)
 	}
 	return s
-}
-
-func isAllowedOSC7Host(host, targetHost string) bool {
-	if isLocalOSC7Host(host) {
-		return true
-	}
-	if targetHost == "" {
-		return false
-	}
-	if strings.EqualFold(host, targetHost) {
-		return true
-	}
-	shortTarget, _, _ := strings.Cut(targetHost, ".")
-	shortHost, _, _ := strings.Cut(host, ".")
-	return shortTarget != "" && strings.EqualFold(shortHost, shortTarget)
 }
 
 func isLocalOSC7Host(host string) bool {

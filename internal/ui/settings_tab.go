@@ -5,19 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"sunbook/internal/config"
 	"sunbook/internal/toolpath"
 )
 
 const (
-	settingsCatAll           = "all"
-	settingsCatAppearance    = "appearance"
-	settingsCatEditor        = "editor"
-	settingsCatCodeAI        = "codeAI"
-	settingsCatToolsRemote   = "toolsRemote"
-	settingsCatPluginsSystem = "pluginsSystem"
+	settingsCatAll        = "all"
+	settingsCatAppearance = "appearance"
+	settingsCatEditor     = "editor"
+	settingsCatCodeAI     = "codeAI"
+	settingsCatTools      = "tools"
+	settingsCatSystem     = "system"
 
 	settingsSplitMinWidth = 78
 )
@@ -36,9 +35,9 @@ var settingsCategories = []settingsCategoryDef{
 	{ID: settingsCatAll, Label: "All", MedLabel: "All", ShortLabel: "All", Icon: "◈", ASCII: "*", Key: "1"},
 	{ID: settingsCatAppearance, Label: "Appearance", MedLabel: "Appearance", ShortLabel: "Look", Icon: "◐", ASCII: "A", Key: "2"},
 	{ID: settingsCatEditor, Label: "Editor", MedLabel: "Editor", ShortLabel: "Edit", Icon: "✎", ASCII: "E", Key: "3"},
-	{ID: settingsCatCodeAI, Label: "Code & AI", MedLabel: "Code & AI", ShortLabel: "AI", Icon: "✦", ASCII: "C", Key: "4"},
-	{ID: settingsCatToolsRemote, Label: "Tools & Remote", MedLabel: "Tools", ShortLabel: "Tools", Icon: "⇄", ASCII: "T", Key: "5"},
-	{ID: settingsCatPluginsSystem, Label: "Plugins & System", MedLabel: "System", ShortLabel: "Sys", Icon: "⚙", ASCII: "S", Key: "6"},
+	{ID: settingsCatCodeAI, Label: "Code", MedLabel: "Code", ShortLabel: "Code", Icon: "✦", ASCII: "C", Key: "4"},
+	{ID: settingsCatTools, Label: "Tools", MedLabel: "Tools", ShortLabel: "Tools", Icon: "⇄", ASCII: "T", Key: "5"},
+	{ID: settingsCatSystem, Label: "System", MedLabel: "System", ShortLabel: "Sys", Icon: "⚙", ASCII: "S", Key: "6"},
 }
 
 type settingsControlKind uint8
@@ -723,17 +722,6 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		iconOverrideNote = "Active session overridden via " + a.iconCaps.Reason + "; changes still save to config.json."
 	}
 
-	configurablePlugins := 0
-	for _, status := range a.pluginStatuses {
-		if len(status.Entry.Manifest.Settings) > 0 && status.Entry.Error == "" {
-			configurablePlugins++
-		}
-	}
-	pluginSettingsDetail := "Configure installed plugins"
-	if configurablePlugins > 0 {
-		pluginSettingsDetail = fmt.Sprintf("%d configurable", configurablePlugins)
-	}
-
 	wrapOn := a.cfg.WordWrap == "on"
 	wrapDetail := "Off"
 	if wrapOn {
@@ -772,43 +760,15 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		stickyDetail = "Off"
 	}
 
-	providers := a.inlineCompletionProviders()
-	providerDetail := "Auto (none enabled)"
-	if len(providers) > 0 {
-		active := providers[0]
-		for _, p := range providers {
-			if p.Entry.Manifest.ID == a.cfg.InlineCompletionPlugin {
-				active = p
-				break
-			}
-		}
-		providerDetail = active.Entry.Manifest.Name
-		if a.cfg.InlineCompletionPlugin == "" {
-			providerDetail = "Auto · " + providerDetail
-		}
-	}
-
 	probeShell := a.cfg.EffectiveToolProbeShell()
 	detectMason := a.cfg.EffectiveToolDetectMason()
 	toolsGHProxy := a.cfg.EffectiveToolsUseGHProxy()
 
-	remoteWatcher := a.cfg.EffectiveSSHRemoteWatcher()
-	remoteAutoFwd := a.cfg.EffectiveSSHAutoForwardPorts()
-	remoteDownload := a.cfg.SSH.ServerDownload
-	if remoteDownload == "" {
-		remoteDownload = "auto"
-	}
-	remoteGHProxy := a.cfg.EffectiveSSHUseGHProxy()
-	remoteControlMaster := a.cfg.EffectiveSSHControlMaster()
-	remoteCrossBuild := a.cfg.EffectiveSSHAllowDevCrossBuild()
-
 	updateGHProxy := a.cfg.EffectiveUpdateUseGHProxy()
 	inlayOn := a.inlayHintsEnabled()
 	overviewOn := a.cfg.OverviewRulerEnabled()
-	mdSyncOn := a.markdownPreviewSyncScrollEnabled()
 	autoTriggerOn := a.cfg.AutoTriggerCompletion()
 	localFallbackOn := a.cfg.LocalCompletionFallback()
-	inlineCompOn := a.cfg.InlineCompletionEnabled()
 
 	onOff := func(v bool) string {
 		if v {
@@ -817,10 +777,6 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		return "Off"
 	}
 
-	// Preserve canonical All-tab ordering:
-	// [0..6]: Theme, File Icons, Button & Sidebar Icons, Plugin Settings, Plugins, Word Wrap, Font Display
-	// [7..8]: Mouse Capture, Copy Mode Native Sheet
-	// [len-2..len-1]: Markdown Preview Sync Scroll, Check for Updates
 	return []settingsEntry{
 		{
 			ID:           "theme",
@@ -893,40 +849,6 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			OnReset:     func() { a.setActivityIconsMode(def.ActivityIcons) },
 		},
 		{
-			ID:           "pluginSettings",
-			Category:     settingsCatPluginsSystem,
-			Label:        "Plugin Settings…",
-			Search:       "extensions configure api key model provider plugin",
-			ConfigKey:    "plugin-settings.json",
-			Description:  "Configure per-plugin parameters, API keys, endpoints, and SSH per-host overrides for installed plugins.",
-			CommandID:    "plugins.configure",
-			Kind:         settingAction,
-			Detail:       pluginSettingsDetail,
-			DefaultLabel: "Per plugin",
-			PrimaryLabel: "Configure Plugins…",
-			OnOpen:       a.configurePlugins,
-		},
-		{
-			ID:           "plugins",
-			Category:     settingsCatPluginsSystem,
-			Label:        "Plugins…",
-			Search:       "extensions store marketplace install enable health",
-			ConfigKey:    "plugins",
-			Description:  "Browse installed plugins, inspect runtime health and logs, review permissions, or install extensions from the GitHub Store.",
-			CommandID:    "plugins.manage",
-			Kind:         settingAction,
-			Detail:       "Install, enable and inspect health",
-			DefaultLabel: "Managed",
-			PrimaryLabel: "Open Plugins Sidebar",
-			OnOpen: func() {
-				a.showSidebar("Plugins")
-				a.refreshPlugins()
-			},
-			SecondaryActions: []settingsSecondaryAction{
-				{ID: "pluginStore", Label: "Plugin Store…", Hint: "Browse GitHub plugin marketplace", Run: a.openPluginStore},
-			},
-		},
-		{
 			ID:           "wordWrap",
 			Category:     settingsCatEditor,
 			Label:        "Word Wrap…",
@@ -969,7 +891,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "mouseCapture",
-			Category:     settingsCatPluginsSystem,
+			Category:     settingsCatSystem,
 			Label:        "Mouse Capture",
 			Search:       "mouse selection copy terminal native click drag",
 			ConfigKey:    "mouseCapture",
@@ -991,7 +913,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "copyModeNativeSheet",
-			Category:     settingsCatPluginsSystem,
+			Category:     settingsCatSystem,
 			Label:        "Copy Mode Native Sheet…",
 			Search:       "copy sheet web ssh osc52 clipboard browser select",
 			ConfigKey:    "copyModeNativeSheet",
@@ -1254,54 +1176,6 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			},
 		},
 		{
-			ID:           "inlineCompletion",
-			Category:     settingsCatCodeAI,
-			Label:        "Completion: Inline Ghost Text",
-			Search:       "ai copilot ghost text inline completion plugin",
-			ConfigKey:    "inlineCompletion",
-			Description:  "Show inline ghost-text suggestions from enabled AI/inline completion plugins as you edit.",
-			Kind:         settingToggle,
-			Detail:       onOff(inlineCompOn),
-			DefaultLabel: "On",
-			Modified:     !inlineCompOn,
-			BoolValue:    inlineCompOn,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle: func() {
-				a.toggleInlineCompletion()
-				a.refreshSettingsTab()
-			},
-			OnReset: func() {
-				if !a.cfg.InlineCompletionEnabled() {
-					a.toggleInlineCompletion()
-					a.refreshSettingsTab()
-				}
-			},
-		},
-		{
-			ID:           "inlineCompletionProvider",
-			Category:     settingsCatCodeAI,
-			Label:        "Completion: Inline Provider…",
-			Search:       "ai complete plugin inline provider model",
-			ConfigKey:    "inlineCompletionPlugin",
-			Description:  "Choose which installed inline completion plugin supplies ghost-text suggestions.",
-			Kind:         settingPicker,
-			Detail:       providerDetail,
-			DefaultLabel: "Auto",
-			Modified:     a.cfg.InlineCompletionPlugin != "",
-			StringValue:  a.cfg.InlineCompletionPlugin,
-			PrimaryLabel: "Choose Provider…",
-			OnOpen:       a.chooseInlineCompletionProvider,
-			OnReset: func() {
-				a.cfg.InlineCompletionPlugin = ""
-				if a.cfg.FilePath != "" {
-					_ = config.SaveInlineCompletionPlugin(a.cfg.FilePath, "")
-				}
-				a.notify("Inline Completion Provider: Auto")
-				a.refreshSettingsTab()
-			},
-		},
-		{
 			ID:           "inlayHints",
 			Category:     settingsCatCodeAI,
 			Label:        "Inlay Hints",
@@ -1329,7 +1203,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "toolsManager",
-			Category:     settingsCatToolsRemote,
+			Category:     settingsCatTools,
 			Label:        "Tools & Language Servers…",
 			Search:       "lsp gopls pyright ruff rg git managed installer recipes extraPaths",
 			ConfigKey:    "tools / servers / extraPaths",
@@ -1342,7 +1216,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "toolProbeShell",
-			Category:     settingsCatToolsRemote,
+			Category:     settingsCatTools,
 			Label:        "Tools: Shell PATH Probe Mode",
 			Search:       "toolProbeShell login interactive off path resolution",
 			ConfigKey:    "toolProbeShell",
@@ -1362,7 +1236,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "toolDetectMason",
-			Category:     settingsCatToolsRemote,
+			Category:     settingsCatTools,
 			Label:        "Tools: Detect Mason Toolchains",
 			Search:       "neovim mason lsp bin autodetect",
 			ConfigKey:    "toolDetectMason",
@@ -1379,7 +1253,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "toolsUseGHProxy",
-			Category:     settingsCatToolsRemote,
+			Category:     settingsCatTools,
 			Label:        "Tools: Use gh-proxy",
 			Search:       "toolsUseGHProxy mirror github proxy managed install",
 			ConfigKey:    "toolsUseGHProxy",
@@ -1396,7 +1270,7 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 		},
 		{
 			ID:           "terminalScrollback",
-			Category:     settingsCatToolsRemote,
+			Category:     settingsCatTools,
 			Label:        "Terminal Scrollback Lines",
 			Search:       "terminal buffer history scrollback lines pty",
 			ConfigKey:    "terminalScrollback",
@@ -1415,160 +1289,8 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			OnReset:      func() { a.setTerminalScrollback(def.TerminalScrollback) },
 		},
 		{
-			ID:           "remoteWatcher",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: File Watcher",
-			Search:       "ssh remote watcher notify reload",
-			ConfigKey:    "ssh.remoteWatcher",
-			Description:  "Push live remote filesystem change notifications over SSH so Explorer, Git, and open files refresh automatically.",
-			Kind:         settingToggle,
-			Detail:       onOff(remoteWatcher),
-			DefaultLabel: "On",
-			Modified:     !remoteWatcher,
-			BoolValue:    remoteWatcher,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle: func() {
-				a.toggleRemoteWatcher()
-				a.refreshSettingsTab()
-			},
-			OnReset: func() {
-				if !a.cfg.EffectiveSSHRemoteWatcher() {
-					a.toggleRemoteWatcher()
-					a.refreshSettingsTab()
-				}
-			},
-		},
-		{
-			ID:           "remoteAutoForward",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: Port Auto-Detection…",
-			Search:       "ssh ports forward listening notify auto",
-			ConfigKey:    "ssh.autoForwardPorts",
-			Description:  "Automatically detect listening user ports on connected Remote-SSH hosts.",
-			Kind:         settingPicker,
-			Detail:       a.effectiveAutoForwardLabel(),
-			DefaultLabel: "notify",
-			Modified:     remoteAutoFwd != "notify",
-			StringValue:  remoteAutoFwd,
-			PrimaryLabel: "Open Mode Picker…",
-			Options: []settingsEnumOption{
-				{Value: "notify", Label: "Notify", Description: "Detect listening ports and notify without auto-binding (recommended)"},
-				{Value: "auto", Label: "Auto-Forward", Description: "Automatically forward newly detected user ports in trusted workspaces"},
-				{Value: "off", Label: "Off", Description: "Manual port detection only"},
-			},
-			OnOpen:      a.chooseRemoteAutoForwardMode,
-			OnSetString: a.setRemoteAutoForwardMode,
-			OnReset:     func() { a.setRemoteAutoForwardMode("notify") },
-		},
-		{
-			ID:           "remoteServerDownload",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: Server Download Strategy…",
-			Search:       "ssh sunbook-server download upload strategy remote local",
-			ConfigKey:    "ssh.serverDownload",
-			Description:  "How sunbook-server is provisioned on remote SSH hosts when not yet installed.",
-			Kind:         settingPicker,
-			Detail:       remoteDownload,
-			DefaultLabel: "auto",
-			Modified:     remoteDownload != "auto",
-			StringValue:  remoteDownload,
-			PrimaryLabel: "Open Strategy Picker…",
-			Options: []settingsEnumOption{
-				{Value: "auto", Label: "Auto", Description: "Remote download with local download/upload fallback (recommended)"},
-				{Value: "local", Label: "Local Upload", Description: "Always prepare server binary locally and upload over SSH"},
-				{Value: "remote", Label: "Remote Only", Description: "Download from GitHub Releases directly on the remote host"},
-				{Value: "off", Label: "Off", Description: "Require pre-installed ~/.sunbook-server binary on remote"},
-			},
-			OnOpen:      a.chooseRemoteDownloadStrategy,
-			OnSetString: a.setRemoteServerDownload,
-			OnReset:     func() { a.setRemoteServerDownload("auto") },
-		},
-		{
-			ID:           "remoteUseGHProxy",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: Use gh-proxy",
-			Search:       "ssh proxy mirror server download github",
-			ConfigKey:    "ssh.useGHProxy",
-			Description:  "Use gh-proxy.com mirror when downloading sunbook-server release binaries.",
-			Kind:         settingToggle,
-			Detail:       onOff(remoteGHProxy),
-			DefaultLabel: "Off",
-			Modified:     remoteGHProxy,
-			BoolValue:    remoteGHProxy,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle:     func() { a.setRemoteGHProxy(!remoteGHProxy) },
-			OnReset:      func() { a.setRemoteGHProxy(false) },
-		},
-		{
-			ID:           "remoteControlMaster",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: OpenSSH ControlMaster",
-			Search:       "ssh multiplex connection reuse controlmaster",
-			ConfigKey:    "ssh.useControlMaster",
-			Description:  "Reuse OpenSSH multiplexed master connections to speed up reconnects, port forwards, and auxiliary channels.",
-			Kind:         settingToggle,
-			Detail:       onOff(remoteControlMaster),
-			DefaultLabel: "On",
-			Modified:     !remoteControlMaster,
-			BoolValue:    remoteControlMaster,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle:     func() { a.setRemoteControlMaster(!remoteControlMaster) },
-			OnReset:      func() { a.setRemoteControlMaster(true) },
-		},
-		{
-			ID:           "remoteDevCrossBuild",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: Dev Cross-Compile Fallback",
-			Search:       "ssh dev build cross compile server fallback",
-			ConfigKey:    "ssh.allowDevCrossBuild",
-			Description:  "Allow local Go cross-compilation of sunbook-server when running a dev build without published release assets.",
-			Kind:         settingToggle,
-			Detail:       onOff(remoteCrossBuild),
-			DefaultLabel: "On",
-			Modified:     !remoteCrossBuild,
-			BoolValue:    remoteCrossBuild,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle:     func() { a.setRemoteDevCrossBuild(!remoteCrossBuild) },
-			OnReset:      func() { a.setRemoteDevCrossBuild(true) },
-		},
-		{
-			ID:           "remoteOpenSSHConfig",
-			Category:     settingsCatToolsRemote,
-			Label:        "Remote-SSH: Open SSH Config…",
-			Search:       "ssh config hosts file edit",
-			ConfigKey:    "ssh.configFile",
-			Description:  "Open your local OpenSSH config file in the editor to add or adjust Host aliases.",
-			CommandID:    "remote.openConfig",
-			Kind:         settingAction,
-			Detail:       a.effectiveSSHConfigPath(),
-			DefaultLabel: "~/.ssh/config",
-			PrimaryLabel: "Open SSH Config…",
-			OnOpen:       a.openSSHConfig,
-		},
-		{
-			ID:           "pluginUseGHProxy",
-			Category:     settingsCatPluginsSystem,
-			Label:        "Plugins: Use gh-proxy",
-			Search:       "plugin store proxy mirror github downloads",
-			ConfigKey:    "pluginUseGHProxy",
-			Description:  "Route Plugin Store catalog fetches and package downloads through gh-proxy.com.",
-			Kind:         settingToggle,
-			Detail:       onOff(a.cfg.PluginUseGHProxy),
-			DefaultLabel: "Off",
-			Modified:     a.cfg.PluginUseGHProxy,
-			BoolValue:    a.cfg.PluginUseGHProxy,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle:     func() { a.setPluginGHProxy(!a.cfg.PluginUseGHProxy) },
-			OnReset:      func() { a.setPluginGHProxy(false) },
-		},
-		{
 			ID:           "updateUseGHProxy",
-			Category:     settingsCatPluginsSystem,
+			Category:     settingsCatSystem,
 			Label:        "Updates: Use gh-proxy",
 			Search:       "self update release github proxy mirror",
 			ConfigKey:    "updateUseGHProxy",
@@ -1584,34 +1306,8 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			OnReset:      func() { a.setUpdateGHProxy(false) },
 		},
 		{
-			ID:           "markdownSyncScroll",
-			Category:     settingsCatEditor,
-			Label:        "Markdown Preview Sync Scroll",
-			Search:       "markdown preview split bidirectional sync scroll",
-			ConfigKey:    "markdownPreviewSyncScroll",
-			Description:  "Synchronize scroll positions bidirectionally between Markdown source and rendered live preview panes.",
-			CommandID:    "plugins.previewSyncScroll",
-			Kind:         settingToggle,
-			Detail:       onOff(mdSyncOn),
-			DefaultLabel: "On",
-			Modified:     !mdSyncOn,
-			BoolValue:    mdSyncOn,
-			TrueLabel:    "On",
-			FalseLabel:   "Off",
-			OnToggle: func() {
-				a.toggleMarkdownPreviewSyncScroll()
-				a.refreshSettingsTab()
-			},
-			OnReset: func() {
-				if !a.markdownPreviewSyncScrollEnabled() {
-					a.toggleMarkdownPreviewSyncScroll()
-					a.refreshSettingsTab()
-				}
-			},
-		},
-		{
 			ID:           "checkForUpdates",
-			Category:     settingsCatPluginsSystem,
+			Category:     settingsCatSystem,
 			Label:        "Check for Updates…",
 			Search:       "version release upgrade update online self-update",
 			ConfigKey:    "update",
@@ -1792,79 +1488,6 @@ func (a *App) setToolsUseGHProxy(enabled bool) {
 	a.refreshSettingsTab()
 }
 
-func (a *App) setRemoteAutoForwardMode(mode string) {
-	switch mode {
-	case "off", "notify", "auto":
-	default:
-		return
-	}
-	a.cfg.SSH.AutoForwardPorts = mode
-	a.saveSSHConfigNotice("Remote-SSH port auto-detection: " + mode)
-	if mode != "off" && a.isRemote() && !a.readOnly {
-		a.scheduleNextPortDetect(time.Now().Add(200 * time.Millisecond))
-	}
-	a.refreshSettingsTab()
-}
-
-func (a *App) setRemoteServerDownload(mode string) {
-	switch mode {
-	case "auto", "local", "remote", "off":
-	default:
-		return
-	}
-	a.cfg.SSH.ServerDownload = mode
-	a.saveSSHConfigNotice("Remote-SSH server download: " + mode)
-	a.refreshSettingsTab()
-}
-
-func (a *App) setRemoteGHProxy(enabled bool) {
-	a.cfg.SSH.UseGHProxy = config.BoolPtr(enabled)
-	state := "off"
-	if enabled {
-		state = "on"
-	}
-	a.saveSSHConfigNotice("Remote-SSH gh-proxy: " + state)
-	a.refreshSettingsTab()
-}
-
-func (a *App) setRemoteControlMaster(enabled bool) {
-	a.cfg.SSH.UseControlMaster = config.BoolPtr(enabled)
-	state := "off"
-	if enabled {
-		state = "on"
-	}
-	a.saveSSHConfigNotice("OpenSSH ControlMaster: " + state)
-	a.refreshSettingsTab()
-}
-
-func (a *App) setRemoteDevCrossBuild(enabled bool) {
-	a.cfg.SSH.AllowDevCrossBuild = config.BoolPtr(enabled)
-	state := "off"
-	if enabled {
-		state = "on"
-	}
-	a.saveSSHConfigNotice("Dev cross-compile fallback: " + state)
-	a.refreshSettingsTab()
-}
-
-func (a *App) setPluginGHProxy(enabled bool) {
-	a.cfg.PluginUseGHProxy = enabled
-	state := "off"
-	if enabled {
-		state = "on"
-	}
-	if a.cfg.FilePath != "" {
-		if err := config.SavePluginProxy(a.cfg.FilePath, enabled); err != nil {
-			a.notify("Plugin gh-proxy " + state + " (could not save: " + err.Error() + ")")
-			a.refreshSettingsTab()
-			return
-		}
-		a.notifyConfigChanged()
-	}
-	a.notify("Plugin gh-proxy: " + state)
-	a.refreshSettingsTab()
-}
-
 func (a *App) setUpdateGHProxy(enabled bool) {
 	a.cfg.UpdateUseGHProxy = config.BoolPtr(enabled)
 	state := "off"
@@ -1890,10 +1513,6 @@ func (a *App) openConfigJSON(split bool) {
 	}
 	if cfgPath == "" {
 		a.notify("Could not determine config.json path")
-		return
-	}
-	if a.isRemote() {
-		a.notify("Disconnect from remote host first to edit local " + cfgPath)
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {

@@ -695,7 +695,8 @@ func TestCompletionMatchingPrecisionEliminatesNoise(t *testing.T) {
 	matchSet := func(prefix string) map[string]bool {
 		lp := strings.ToLower(prefix)
 		out := map[string]bool{}
-		for _, cand := range items {
+		for i := range items {
+			cand := &items[i]
 			if _, _, _, ok := matchCompletionCandidate(cand, prefix, lp, nil); ok {
 				out[cand.Item.Label] = true
 			}
@@ -1630,7 +1631,8 @@ func TestCompletionBoundaryAcronymsAndDeprecatedVisuals(t *testing.T) {
 	check := func(prefix, want string) {
 		t.Helper()
 		lp := strings.ToLower(prefix)
-		for _, c := range cands {
+		for i := range cands {
+			c := &cands[i]
 			if c.Item.Label == want {
 				if _, _, _, ok := matchCompletionCandidate(c, prefix, lp, nil); !ok {
 					t.Fatalf("expected prefix %q to match acronym/digit boundary in %q", prefix, want)

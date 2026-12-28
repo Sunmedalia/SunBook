@@ -12,8 +12,6 @@ import (
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
-	"sunbook/internal/plugin"
-	"sunbook/internal/text"
 )
 
 func testAppAt(t *testing.T, root, cfgPath string) (*App, vt.MockTerm) {
@@ -537,40 +535,6 @@ func TestReadOnlySkipsAutomaticGitExecutionAndHardensFsmonitor(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("gitservice.ReadStatus executed repository core.fsmonitor")
-	}
-}
-
-func TestPluginPreviewApplyReadOnlyDistinguishesFormatAndStaticRefresh(t *testing.T) {
-	a, _ := testApp(t)
-	a.typeInput("#   hello\n")
-	d := a.view().Doc
-	out := &pluginOutcome{
-		doc:     d,
-		buffer:  d.Buffer,
-		version: d.Buffer.Version,
-		edits:   []text.Edit{{Start: 0, End: d.Buffer.Len(), Text: "# hello\n"}},
-		result:  plugin.Result{Title: "Markdown Preview", Preview: &plugin.Preview{Kind: "markdown", Text: "# hello\n", Mode: "reading"}},
-	}
-	a.markdownPreview = &pluginSplitPreview{Outcome: out, Reading: true}
-	a.setReadOnly(true)
-
-	// Write-back format preview must be disabled and blocked via both button and keybinding.
-	if a.buttonEnabled("plugins.previewApply") {
-		t.Fatal("write-back Format button should be disabled in Read-Only mode")
-	}
-	a.focus = "markdown"
-	a.pluginSplitKey(tcell.NewEventKey(tcell.KeyRune, "a", 0), "a")
-	if d.Buffer.String() != "#   hello\n" {
-		t.Fatalf("plugin split shortcut modified document in Read-Only mode: %q", d.Buffer.String())
-	}
-	if !strings.Contains(a.message, "Read-Only") {
-		t.Fatalf("expected Read-Only notice, got %q", a.message)
-	}
-
-	// Read-only static preview (e.g. AI Explain) keeps Refresh enabled in Read-Only mode.
-	a.markdownPreview.StaticBuffer = text.New("# Explanation\n")
-	if !a.buttonEnabled("plugins.previewApply") {
-		t.Fatal("static preview Refresh button should remain enabled in Read-Only mode")
 	}
 }
 

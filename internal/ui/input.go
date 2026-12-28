@@ -147,7 +147,7 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitInputKey(e, name)
 		return
 	}
-	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" || id == "plugins.manage" || id == "remote.sidebar" {
+	if id := a.bindings[name]; id == "view.panel" || id == "view.hidePanel" || id == "view.sidebar" || id == "view.explorer" || id == "view.git" || id == "search.workspace" {
 		a.execute(id)
 		return
 	}
@@ -179,10 +179,6 @@ func (a *App) key(e *tcell.EventKey) {
 		a.gitLogKey(e, name)
 		return
 	}
-	if a.focus == "markdown" {
-		a.pluginSplitKey(e, name)
-		return
-	}
 	if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 		a.comparisonKey(e, name)
 		return
@@ -204,22 +200,6 @@ func (a *App) key(e *tcell.EventKey) {
 		a.treeFilterKey(e, name)
 		return
 	}
-	if a.focus == "pluginFilter" {
-		a.pluginFilterKey(e, name)
-		return
-	}
-	if a.focus == "remoteFilter" {
-		a.remoteFilterKey(e, name)
-		return
-	}
-	if a.focus == "plugins" && (name == "ctrl+f" || name == "/") {
-		a.focusPluginFilter()
-		return
-	}
-	if a.focus == "remote" && (name == "ctrl+f" || name == "/") {
-		a.focusRemoteFilter()
-		return
-	}
 	if a.focus == "tree" && (name == "ctrl+f" || name == "/") {
 		a.focusTreeFilter()
 		return
@@ -235,8 +215,6 @@ func (a *App) key(e *tcell.EventKey) {
 			return
 		}
 		preserveCompletion = preserve
-	} else if a.handleInlineCompletionKey(name) {
-		return
 	}
 	if a.handleSnippetKey(e, name) {
 		return
@@ -255,19 +233,9 @@ func (a *App) key(e *tcell.EventKey) {
 		a.onSnippetCursorMoved()
 		return
 	}
-	for key, id := range a.bindings {
-		if id != "" && strings.HasPrefix(key, name+" ") {
-			a.prefix = name
-			a.notify(name + " …")
-			return
-		}
-	}
-	if a.focus == "plugins" {
-		a.pluginKey(e, name)
-		return
-	}
-	if a.focus == "remote" {
-		a.remoteKey(e, name)
+	if a.hasBindingPrefix(name) {
+		a.prefix = name
+		a.notify(name + " …")
 		return
 	}
 	if a.focus == "tree" {
@@ -397,15 +365,12 @@ func (a *App) key(e *tcell.EventKey) {
 	changed := false
 	switch e.Key() {
 	case tcell.KeyLeft:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		v.Move(-1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyRight:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		v.Move(1, 0, selecting, word, a.docTabSize(v.Doc))
 	case tcell.KeyUp:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(-1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
@@ -413,7 +378,6 @@ func (a *App) key(e *tcell.EventKey) {
 			v.Move(0, -1, selecting, false, a.docTabSize(v.Doc))
 		}
 	case tcell.KeyDown:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		if a.cfg.WordWrap == "on" || a.inlayProviderForDoc(v.Doc) != nil {
 			v.MoveDisplay(1, selecting, a.displayConfigForPane(a.activeEditorPane(), v))
@@ -421,7 +385,6 @@ func (a *App) key(e *tcell.EventKey) {
 			v.Move(0, 1, selecting, false, a.docTabSize(v.Doc))
 		}
 	case tcell.KeyPgUp:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
@@ -433,7 +396,6 @@ func (a *App) key(e *tcell.EventKey) {
 			v.Move(0, -max(1, pageH-2), selecting, false, a.docTabSize(v.Doc))
 		}
 	case tcell.KeyPgDn:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		pageH := a.rects[a.active].H
 		if ed := a.activeEditorPane(); ed != nil && ed.BodyRect.H > 0 {
@@ -445,7 +407,6 @@ func (a *App) key(e *tcell.EventKey) {
 			v.Move(0, max(1, pageH-2), selecting, false, a.docTabSize(v.Doc))
 		}
 	case tcell.KeyHome:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineStart(r)
@@ -454,7 +415,6 @@ func (a *App) key(e *tcell.EventKey) {
 		}
 		v.Set(p, selecting)
 	case tcell.KeyEnd:
-		a.clearInlineCompletion()
 		a.pendingLocalComp = nil
 		r, _ := v.Doc.Buffer.Position(v.Head())
 		p := v.Doc.Buffer.LineEnd(r)
@@ -617,20 +577,13 @@ func (a *App) typeInput(s string) {
 	}
 	if len(edits) > 0 && b.ApplyWith(edits, before, after, applyOpts) {
 		v.Selections = after
-		a.inlineCompletionPreserving = true
 		a.changed(v.Doc)
-		a.inlineCompletionPreserving = false
 	} else if len(edits) == 0 {
 		v.Selections = after
 		b.BreakUndoGroup()
 	}
 	a.handleSignatureAfterType(s)
 	a.handleCompletionAfterType(s)
-	inlineTyped := s
-	if len(edits) == 1 && edits[0].Text != s {
-		inlineTyped = ""
-	}
-	a.handleInlineCompletionAfterType(inlineTyped)
 }
 func (a *App) cycleFocus() {
 	if a.focus == "editor" || a.focus == "diff" {
@@ -901,7 +854,6 @@ func (a *App) setModal(m *modal) {
 	a.invalidate()
 	a.cancelCompletion()
 	a.clearLSPFloats()
-	a.clearPluginPopover()
 	a.terminalMenu = nil
 	a.scrollDrag = nil
 	a.tabDrag = nil
@@ -909,7 +861,6 @@ func (a *App) setModal(m *modal) {
 	a.hoverDivider = nil
 	a.gitViewSeq++
 	a.dismissCompletion()
-	a.clearInlineCompletion()
 	a.modal = m
 	m.Cursor = len(m.Input)
 	a.filterModal()
@@ -943,6 +894,12 @@ func fuzzy(hay, needle string) bool {
 
 // fuzzyLower is fuzzy for strings that are already lower-cased.
 func fuzzyLower(hay, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	if isASCII(needle) {
+		return fuzzyLowerASCII(hay, needle)
+	}
 	if strings.Contains(hay, needle) {
 		return true
 	}
@@ -955,6 +912,36 @@ func fuzzyLower(hay, needle string) bool {
 		}
 	}
 	return needle == ""
+}
+
+// fuzzyLowerASCII matches a lower-cased ASCII needle as a subsequence of hay
+// (which may contain arbitrary UTF-8, since UTF-8 multi-byte sequences never
+// contain bytes < 0x80).
+func fuzzyLowerASCII(hay, needle string) bool {
+	n := len(needle)
+	if n == 0 {
+		return true
+	}
+	if len(hay) < n {
+		return false
+	}
+	idx := strings.IndexByte(hay, needle[0])
+	if idx < 0 {
+		return false
+	}
+	if n == 1 {
+		return true
+	}
+	j := 1
+	for i := idx + 1; i < len(hay); i++ {
+		if hay[i] == needle[j] {
+			j++
+			if j == n {
+				return true
+			}
+		}
+	}
+	return false
 }
 func searchWordsMatch(hay, query string) bool {
 	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
@@ -1191,12 +1178,76 @@ func (a *App) modalKey(e *tcell.EventKey, name string) {
 	}
 }
 
-func (a *App) mouse(e *tcell.EventMouse) {
+type mouseHoverSnapshot struct {
+	hoverCommand    string
+	hoverHint       string
+	hoverPaneAction string
+	hoverDivider    *paneNode
+	copyHoverBox    copyBoxRef
+	focus           string
+	message         string
+	modal           *modal
+	modalSelected   int
+	termMenu        *terminalMenu
+	termMenuSel     int
+	completion      *completionState
+	hoverFloat      *hoverFloatState
+	sigFloat        *signatureFloatState
+}
+
+func (a *App) captureMouseHoverSnapshot() mouseHoverSnapshot {
+	snap := mouseHoverSnapshot{
+		hoverCommand:    a.hoverCommand,
+		hoverHint:       a.hoverHint,
+		hoverPaneAction: a.hoverPaneAction,
+		hoverDivider:    a.hoverDivider,
+		copyHoverBox:    a.copyHoverBox,
+		focus:           a.focus,
+		message:         a.message,
+		modal:           a.modal,
+		termMenu:        a.terminalMenu,
+		completion:      a.completion,
+		hoverFloat:      a.hoverFloat,
+		sigFloat:        a.sigFloat,
+	}
+	if a.modal != nil {
+		snap.modalSelected = a.modal.Selected
+	}
+	if a.terminalMenu != nil {
+		snap.termMenuSel = a.terminalMenu.Selected
+	}
+	return snap
+}
+
+func (a *App) mouse(e *tcell.EventMouse) bool {
 	if !a.cfg.MouseCapture || a.copySheet != nil {
 		// Events queued before reporting was disabled must not revive drag or
 		// button state that applyMouseCapture just cleared.
-		return
+		return false
 	}
+	buttons := e.Buttons()
+	previous := a.lastButtons
+	pureMotion := buttons == 0 && previous == 0 && a.drag == "" && a.tabDrag == nil && a.scrollDrag == nil
+	var before mouseHoverSnapshot
+	var prevRepaint bool
+	if pureMotion {
+		before = a.captureMouseHoverSnapshot()
+		prevRepaint = a.repaint
+	}
+	a.handleMouse(e)
+	if !pureMotion {
+		return true
+	}
+	if a.drag != "" || a.tabDrag != nil || a.scrollDrag != nil {
+		return true
+	}
+	if !prevRepaint && a.repaint {
+		return true
+	}
+	return a.captureMouseHoverSnapshot() != before
+}
+
+func (a *App) handleMouse(e *tcell.EventMouse) {
 	a.cancelCompletion()
 	x, y := e.Position()
 	buttons := e.Buttons()
@@ -1218,7 +1269,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 	a.lastButtons = buttons
 	prevSuppressed := a.termMouseSuppressed
 	a.termMouseSuppressed &= buttons & termMouseBtnMask
-	if a.drag == "terminalMenu" || a.drag == "pluginPopover" || a.drag == "acpDropdown" {
+	if a.drag == "terminalMenu" {
 		if !press {
 			a.drag = ""
 		}
@@ -1352,13 +1403,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			a.sidebarWidth = max(20, x-a.sideRect.X)
 		case "paneDivider":
 			a.dragPaneDividerTo(x, y)
-		case "markdownSplit":
-			p := a.pluginPreview()
-			baseX, baseW := a.editorArea.X, a.editorArea.W
-			if p != nil && p.HostRect.W > 0 {
-				baseX, baseW = p.HostRect.X, p.HostRect.W
-			}
-			a.splitRatio = max(.2, min(.8, float64(x-baseX)/float64(max(1, baseW))))
 		case "diffSplit":
 			start := a.editorArea.X
 			if a.comparing() {
@@ -1381,24 +1425,18 @@ func (a *App) mouse(e *tcell.EventMouse) {
 				a.setActivePane(p)
 				v := p.activeView()
 				r := p.BodyRect
-				oldTop := v.Top
 				if y < r.Y {
 					v.Top = max(0, v.Top-1)
 				} else if y >= r.Y+r.H {
 					v.Top = min(v.Doc.Buffer.LineCount()-1, v.Top+1)
 				}
 				v.Set(a.offsetAtPane(p, x, y), true)
-				if v.Top != oldTop {
-					if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
-						a.syncMarkdownPreviewFromEditor(preview, false)
-					}
-				}
 			}
 		}
 		return
 	}
 	// Hover feedback for split dividers.
-	if !press && !a.comparing() && a.pluginPreview() == nil {
+	if !press && !a.comparing() {
 		if div := a.dividerAt(x, y); div != nil {
 			a.hoverDivider = div.Node
 			a.hoverHint = "Drag divider to resize · Double-click to reset 50/50"
@@ -1427,10 +1465,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		}
 		if a.comparing() && x == a.comparison.Rects[1].X-1 && y >= a.editorArea.Y+1 && y < a.editorArea.Y+a.editorArea.H {
 			a.drag = "diffSplit"
-			return
-		}
-		if p := a.pluginPreview(); p != nil && x == p.Rect.X-1 && y >= max(0, p.Rect.Y-2) && y < p.Rect.Y+p.Rect.H {
-			a.drag = "markdownSplit"
 			return
 		}
 		if div := a.dividerAt(x, y); div != nil {
@@ -1613,9 +1647,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			return
 		}
 	}
-	if a.pluginSplitMouse(x, y, wheel, fresh, e.Modifiers()) {
-		return
-	}
 	if a.comparisonMouse(x, y, wheel, fresh, e.Modifiers()) {
 		return
 	}
@@ -1635,13 +1666,7 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		}
 		if wheel != 0 {
 			cfg := a.displayConfigForPane(p, v)
-			oldTop, oldSub := v.Top, v.TopSubRow
 			v.Top, v.TopSubRow = editor.ScrollByDisplayRows(v.Doc.Buffer, v.Top, v.TopSubRow, wheel, cfg)
-			if v.Top != oldTop || v.TopSubRow != oldSub {
-				if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
-					a.syncMarkdownPreviewFromEditor(preview, false)
-				}
-			}
 			return
 		}
 		if a.stickyScrollMouse(p, x, y, fresh) {
@@ -1660,7 +1685,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 		a.setActivePane(p)
 		a.dismissCompletion()
 		pos := a.offsetAtPane(p, x, y)
-		a.clearInlineCompletion()
 		if time.Since(a.clickTime) < 400*time.Millisecond && abs(x-a.clickX) <= 1 && y == a.clickY {
 			a.clickCount = a.clickCount%3 + 1
 		} else {
@@ -1684,9 +1708,6 @@ func (a *App) mouse(e *tcell.EventMouse) {
 			v.Selections = []text.Selection{{Anchor: lo, Head: hi}}
 		} else {
 			v.Set(pos, e.Modifiers()&tcell.ModShift != 0)
-			if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
-				a.syncMarkdownPreviewCursor(preview)
-			}
 			a.drag = "select"
 			a.dragPaneID = p.ID
 			a.dragGroup = max(0, a.legacyGroupIndex(p))
@@ -1729,10 +1750,6 @@ func (a *App) offsetAtPane(p *pane, x, y int) int {
 			left = 0
 		}
 		col := max(0, x-r.X-gutter+left)
-		if dr.Kind == editor.DisplayRowVirtualBlock {
-			rel := editor.DisplayOffsetAtCol("", dr, col, tabSize)
-			return v.Doc.Buffer.LineStart(dr.LogicalRow) + rel
-		}
 		line := v.Doc.Buffer.Line(dr.LogicalRow)
 		return v.Doc.Buffer.LineStart(dr.LogicalRow) + editor.DisplayOffsetAtCol(line, dr, col, tabSize)
 	}
@@ -1762,7 +1779,7 @@ func (a *App) panelPaneMouse(p *pane, e *tcell.EventMouse, fresh bool, wheel int
 			}
 			if a.copyMode {
 				x, _ := e.Position()
-				a.startSurfaceSelect(copyBoxProblems, p.ID, nil, nil, 0, x, y, e.Modifiers())
+				a.startSurfaceSelect(copyBoxProblems, p.ID, nil, 0, x, y, e.Modifiers())
 				return
 			}
 			if i >= 0 && i < len(probs) {
@@ -1795,7 +1812,6 @@ func (a *App) reveal() {
 	}
 	v := a.view()
 	b := v.Doc.Buffer
-	oldTop, oldSubRow, oldLeft := v.Top, v.TopSubRow, v.Left
 	ed := a.activeEditorPane()
 	area := a.rects[a.active]
 	sbW := a.editorScrollbarWidth(a.active)
@@ -1813,6 +1829,7 @@ func (a *App) reveal() {
 		Wrap:      a.cfg.WordWrap == "on",
 		Folds:     &v.Folds,
 		Inlays:    a.inlayProviderForDoc(v.Doc),
+		WrapCache: a.editorWrapCache(),
 	}
 	v.Top, v.TopSubRow = editor.RevealDisplayCursor(b, v.Head(), v.Top, v.TopSubRow, h, dispCfg)
 	// Compensate top margin when Sticky Scroll headers overlay the cursor row.
@@ -1874,12 +1891,5 @@ func (a *App) reveal() {
 	v.Top = max(0, v.Top)
 	v.TopSubRow = max(0, v.TopSubRow)
 	v.Left = max(0, v.Left)
-	if preview := a.pluginPreview(); preview != nil && preview.StaticBuffer == nil && preview.Outcome.doc == v.Doc {
-		if v.Top != oldTop || v.TopSubRow != oldSubRow || (v.Left != oldLeft && !preview.Reading) {
-			a.syncMarkdownPreviewFromEditor(preview, true)
-		} else {
-			a.syncMarkdownPreviewCursor(preview)
-		}
-	}
 }
 func (a *App) gutter(v *editor.View) int { return len(strconv.Itoa(v.Doc.Buffer.LineCount())) + 2 }

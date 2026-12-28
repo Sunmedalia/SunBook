@@ -18,7 +18,6 @@ const (
 	copyBoxNone copyBoxKind = iota
 	copyBoxEditor
 	copyBoxTerminal
-	copyBoxPreview
 	copyBoxDiff
 	copyBoxProblems
 )
@@ -63,16 +62,6 @@ type surfaceSelection struct {
 	Active        bool
 	Kind          copyBoxKind
 	PaneID        int
-	Preview       *pluginSplitPreview
-	Reading       bool
-	RenderBuffer  *text.Buffer
-	RenderVersion int
-	RenderWidth   int
-	RenderSeq     uint64
-	RenderedHead  *markdownLine
-	RenderedLen   int
-	DocBuffer     *text.Buffer
-	DocVersion    int
 	Comparison    *gitComparison
 	DiffPane      int
 	ProblemLabels []string
@@ -84,7 +73,6 @@ type surfaceSelection struct {
 type surfaceDragState struct {
 	Kind        copyBoxKind
 	PaneID      int
-	Preview     *pluginSplitPreview
 	Comparison  *gitComparison
 	DiffPane    int
 	AnchorRow   int
@@ -256,7 +244,7 @@ func (a *App) copyModeShortcut(e *tcell.EventKey, name string) bool {
 
 func isCopyContentFocus(focus string) bool {
 	switch focus {
-	case "editor", "terminal", "markdown", "diff", "problems":
+	case "editor", "terminal", "diff", "problems":
 		return true
 	default:
 		return false
@@ -365,8 +353,6 @@ func (a *App) validateCopyTerminalSelection(tab *terminalTab) bool {
 
 func copySurfaceSourceLabel(sel surfaceSelection) string {
 	switch sel.Kind {
-	case copyBoxPreview:
-		return "Preview"
 	case copyBoxDiff:
 		if sel.DiffPane == 1 {
 			return "Diff (New)"
@@ -426,7 +412,7 @@ func (a *App) extractActiveCopySelection() (string, string, bool) {
 				return sel, "Terminal", true
 			}
 		}
-	case "markdown", "diff", "problems":
+	case "diff", "problems":
 		if a.copySel.Active {
 			if sel := a.extractSurfaceSelection(a.copySel); sel != "" {
 				return sel, copySurfaceSourceLabel(a.copySel), true
@@ -471,7 +457,7 @@ func (a *App) copyActiveSelectionForFocus() bool {
 		if a.validateCopyTerminalSelection(a.terminalActive) && a.isTerminalTabVisible(0, a.terminalActive) {
 			return a.copyTerminalSelectionKeepFor(a.terminalActive)
 		}
-	case "markdown", "diff", "problems":
+	case "diff", "problems":
 		if a.copySel.Active {
 			return a.copySurfaceSelectionNow()
 		}
@@ -568,25 +554,6 @@ func (a *App) terminalContentRect(p *pane) rect {
 	return p.BodyRect
 }
 
-func (a *App) previewContentRect(p *pluginSplitPreview) rect {
-	if p == nil || p.Rect.W <= 0 || p.Rect.H <= 0 {
-		return rect{}
-	}
-	if p.Reading {
-		w := p.Rect.W - 2
-		if w <= 0 {
-			return rect{}
-		}
-		return rect{X: p.Rect.X + 1, Y: p.Rect.Y, W: w, H: p.Rect.H}
-	}
-	gutter := min(6, max(2, p.Rect.W/4))
-	w := p.Rect.W - gutter - 1
-	if w <= 0 {
-		return rect{}
-	}
-	return rect{X: p.Rect.X + gutter, Y: p.Rect.Y, W: w, H: p.Rect.H}
-}
-
 func (a *App) diffContentRect(c *gitComparison, diffPane int) rect {
 	if c == nil || !c.Active || diffPane < 0 || diffPane > 1 {
 		return rect{}
@@ -628,7 +595,7 @@ func (a *App) offsetAtPaneClamped(p *pane, cr rect, x, y int) int {
 }
 
 func advanceInlineVirtualCol(col, tabSize int, iv editor.InlineVirtual) int {
-	if iv.Kind != editor.InlineVirtualGhost && iv.PaddingLeft {
+	if iv.PaddingLeft {
 		col++
 	}
 	state := -1
@@ -643,7 +610,7 @@ func advanceInlineVirtualCol(col, tabSize int, iv editor.InlineVirtual) int {
 		}
 		col += gw
 	}
-	if iv.Kind != editor.InlineVirtualGhost && iv.PaddingRight {
+	if iv.PaddingRight {
 		col++
 	}
 	return col
@@ -689,9 +656,6 @@ func (a *App) editorCopyPointAt(p *pane, v *editor.View, cr rect, x, y int) edit
 		exactRowInRange = y >= cr.Y && y < cr.Y+cr.H && rawDY >= 0 && rawDY < len(rows)
 		dy := max(0, min(cy-bodyY, len(rows)-1))
 		dr := rows[dy]
-		if dr.Kind == editor.DisplayRowVirtualBlock {
-			return editorCopyPoint{pos: pos}
-		}
 		logicalRow, startByte, endByte, inlays = dr.LogicalRow, dr.StartByte, dr.EndByte, dr.Inlays
 	} else {
 		rawRow := v.Top + (y - bodyY)
@@ -797,7 +761,6 @@ func (a *App) startCopyEditorSelect(p *pane, e *tcell.EventMouse) bool {
 	a.clearCopySelectionsExcept(copyOwner{Kind: copyBoxEditor, PaneID: p.ID, Doc: v.Doc})
 	a.setActivePane(p)
 	a.dismissCompletion()
-	a.clearInlineCompletion()
 
 	pt := a.editorCopyPointAt(p, v, cr, x, y)
 	pos := pt.pos
@@ -877,22 +840,12 @@ func (a *App) refreshEditorVisibleRows(p *pane, v *editor.View, cfg editor.Displ
 	if p == nil || v == nil || v.Doc == nil || v.Doc.Buffer == nil || p.BodyRect.H <= 0 {
 		return
 	}
-	var ghostSpec *editor.GhostBlockSpec
-	if ghostLines, hasGhost := a.activeGhostLinesForPane(p); hasGhost {
-		current, currentColByte := v.Doc.Buffer.Position(v.Head())
-		ghostSpec = &editor.GhostBlockSpec{
-			Row:       current,
-			ByteInRow: currentColByte,
-			Lines:     ghostLines,
-		}
-	}
 	p.EditorRows = editor.BuildVisibleRowsInto(p.EditorRows[:0], editor.ViewportRequest{
 		Buffer:     v.Doc.Buffer,
 		TopLogical: v.Top,
 		TopSubRow:  v.TopSubRow,
 		Height:     p.BodyRect.H,
 		Config:     cfg,
-		Ghost:      ghostSpec,
 	})
 }
 
@@ -1002,7 +955,7 @@ func (a *App) finishCopyTerminalDrag(tab *terminalTab) {
 	a.commitCopyModeCopy(selected, "Terminal", true)
 }
 
-// Unified read-only surface selection engine (Markdown/Plugin Preview, Git Diff, Problems).
+// Unified read-only surface selection engine (Git Diff, Problems).
 
 func surfaceGraphemeClass(r rune) (uint8, rune) {
 	if isTermWordRune(r) {
@@ -1137,17 +1090,6 @@ func extractSurfaceLineRange(line string, tabSize, c0, c1 int) string {
 	return b.String()
 }
 
-func markdownLinePlainText(line markdownLine) string {
-	if len(line) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for _, run := range line {
-		b.WriteString(run.Text)
-	}
-	return b.String()
-}
-
 type surfaceViewInfo struct {
 	contentRect rect
 	top         int
@@ -1158,54 +1100,8 @@ type surfaceViewInfo struct {
 	scrollBy    func(delta int)
 }
 
-func (a *App) surfaceInfoFor(kind copyBoxKind, paneID int, preview *pluginSplitPreview, comp *gitComparison, diffPane int) (surfaceViewInfo, bool) {
+func (a *App) surfaceInfoFor(kind copyBoxKind, paneID int, comp *gitComparison, diffPane int) (surfaceViewInfo, bool) {
 	switch kind {
-	case copyBoxPreview:
-		p := a.pluginPreview()
-		if p == nil || (preview != nil && p != preview) {
-			return surfaceViewInfo{}, false
-		}
-		cr := a.previewContentRect(p)
-		if cr.W <= 0 || cr.H <= 0 {
-			return surfaceViewInfo{}, false
-		}
-		total := a.pluginSplitTotal()
-		if p.Reading {
-			return surfaceViewInfo{
-				contentRect: cr,
-				top:         p.Top,
-				left:        0,
-				lineCount:   len(p.Rendered),
-				tabSize:     4,
-				lineAt: func(row int) (string, bool) {
-					if row < 0 || row >= len(p.Rendered) {
-						return "", true
-					}
-					return markdownLinePlainText(p.Rendered[row]), false
-				},
-				scrollBy: func(delta int) {
-					p.Top = max(0, min(max(0, total-cr.H), p.Top+delta))
-				},
-			}, true
-		}
-		buf := p.contentBuffer()
-		return surfaceViewInfo{
-			contentRect: cr,
-			top:         p.Top,
-			left:        p.Left,
-			lineCount:   buf.LineCount(),
-			tabSize:     a.cfg.TabSize,
-			lineAt: func(row int) (string, bool) {
-				if row < 0 || row >= buf.LineCount() {
-					return "", true
-				}
-				return buf.Line(row), false
-			},
-			scrollBy: func(delta int) {
-				p.Top = max(0, min(max(0, total-cr.H), p.Top+delta))
-			},
-		}, true
-
 	case copyBoxDiff:
 		if !a.comparing() || a.comparison == nil || (comp != nil && a.comparison != comp) {
 			return surfaceViewInfo{}, false
@@ -1287,26 +1183,6 @@ func (a *App) validateCopySurfaceSelection() bool {
 		return false
 	}
 	switch s.Kind {
-	case copyBoxPreview:
-		p := a.pluginPreview()
-		if p == nil || p != s.Preview || p.Reading != s.Reading {
-			return invalidate()
-		}
-		if p.Reading {
-			var curHead *markdownLine
-			if len(p.Rendered) > 0 {
-				curHead = &p.Rendered[0]
-			}
-			if p.RenderSeq != s.RenderSeq || len(p.Rendered) != s.RenderedLen || curHead != s.RenderedHead {
-				return invalidate()
-			}
-			return true
-		}
-		buf := p.contentBuffer()
-		if buf == nil || buf != s.DocBuffer || buf.Version != s.DocVersion {
-			return invalidate()
-		}
-		return true
 	case copyBoxDiff:
 		if !a.comparing() || a.comparison == nil || a.comparison != s.Comparison {
 			return invalidate()
@@ -1393,21 +1269,6 @@ func (a *App) reconcileProblemsCopySelection() {
 	}
 	if hasProblemsSel && !a.validateCopySurfaceSelection() {
 		a.clearProblemsCopySelection()
-	}
-}
-
-func (a *App) clearPreviewCopySelection() {
-	if a.copySel.Kind == copyBoxPreview {
-		a.copySel = surfaceSelection{}
-	}
-	if a.copySurfaceDrag.Kind == copyBoxPreview {
-		if a.drag == "surfaceSelect" {
-			a.drag = ""
-		}
-		a.copySurfaceDrag = surfaceDragState{}
-	}
-	if a.copyOwner.Kind == copyBoxPreview {
-		a.copyOwner = copyOwner{}
 	}
 }
 
@@ -1509,8 +1370,8 @@ func surfaceLineHasVisibleContent(line string, tabSize, left, width int) bool {
 	return false
 }
 
-func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSplitPreview, comp *gitComparison, diffPane int, x, y int, mod tcell.ModMask) bool {
-	info, ok := a.surfaceInfoFor(kind, paneID, preview, comp, diffPane)
+func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, comp *gitComparison, diffPane int, x, y int, mod tcell.ModMask) bool {
+	info, ok := a.surfaceInfoFor(kind, paneID, comp, diffPane)
 	if !ok || !info.contentRect.contains(x, y) || info.lineCount == 0 {
 		return false
 	}
@@ -1537,25 +1398,8 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 	sel := surfaceSelection{
 		Kind:       kind,
 		PaneID:     paneID,
-		Preview:    preview,
 		Comparison: comp,
 		DiffPane:   diffPane,
-	}
-	if preview != nil {
-		buf := preview.contentBuffer()
-		sel.Reading = preview.Reading
-		sel.RenderBuffer = preview.RenderBuffer
-		sel.RenderVersion = preview.RenderVersion
-		sel.RenderWidth = preview.RenderWidth
-		sel.RenderSeq = preview.RenderSeq
-		sel.RenderedLen = len(preview.Rendered)
-		if len(preview.Rendered) > 0 {
-			sel.RenderedHead = &preview.Rendered[0]
-		}
-		sel.DocBuffer = buf
-		if buf != nil {
-			sel.DocVersion = buf.Version
-		}
 	}
 
 	pos := surfacePos{Row: row, Col: col}
@@ -1590,7 +1434,7 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 		}
 	default:
 		if mod&tcell.ModShift != 0 && a.validateCopySurfaceSelection() &&
-			a.copySel.Kind == kind && a.copySel.PaneID == paneID && a.copySel.DiffPane == diffPane && a.copySel.Preview == preview && a.copySel.Comparison == comp {
+			a.copySel.Kind == kind && a.copySel.PaneID == paneID && a.copySel.DiffPane == diffPane && a.copySel.Comparison == comp {
 			sel = a.copySel
 			sel.Active = true
 			sel.Head = pos
@@ -1618,7 +1462,6 @@ func (a *App) startSurfaceSelect(kind copyBoxKind, paneID int, preview *pluginSp
 	a.copySurfaceDrag = surfaceDragState{
 		Kind:        kind,
 		PaneID:      paneID,
-		Preview:     preview,
 		Comparison:  comp,
 		DiffPane:    diffPane,
 		AnchorRow:   anchorRow,
@@ -1637,7 +1480,7 @@ func (a *App) dragSurfaceSelection(x, y int) {
 
 func (a *App) dragSurfaceSelectionAt(x, y int, allowScroll bool) {
 	d := a.copySurfaceDrag
-	info, ok := a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
+	info, ok := a.surfaceInfoFor(d.Kind, d.PaneID, d.Comparison, d.DiffPane)
 	if !ok || info.lineCount == 0 {
 		a.drag = ""
 		a.copySurfaceDrag = surfaceDragState{}
@@ -1658,14 +1501,14 @@ func (a *App) dragSurfaceSelectionAt(x, y int, allowScroll bool) {
 	if allowScroll {
 		if y < cr.Y {
 			info.scrollBy(-1)
-			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
+			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Comparison, d.DiffPane)
 			if !ok {
 				return
 			}
 			cr = info.contentRect
 		} else if y >= cr.Y+cr.H {
 			info.scrollBy(1)
-			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Preview, d.Comparison, d.DiffPane)
+			info, ok = a.surfaceInfoFor(d.Kind, d.PaneID, d.Comparison, d.DiffPane)
 			if !ok {
 				return
 			}
@@ -1726,7 +1569,7 @@ func (a *App) extractSurfaceSelection(sel surfaceSelection) string {
 	if !sel.Active {
 		return ""
 	}
-	info, ok := a.surfaceInfoFor(sel.Kind, sel.PaneID, sel.Preview, sel.Comparison, sel.DiffPane)
+	info, ok := a.surfaceInfoFor(sel.Kind, sel.PaneID, sel.Comparison, sel.DiffPane)
 	if !ok || info.lineCount == 0 {
 		return ""
 	}
@@ -1779,7 +1622,7 @@ func (a *App) finishSurfaceSelectDrag() {
 		a.commitCopyModeCopy(selected, copySurfaceSourceLabel(a.copySel), false)
 	} else {
 		a.copySel = surfaceSelection{}
-		if a.copyOwner.Kind == copyBoxPreview || a.copyOwner.Kind == copyBoxDiff || a.copyOwner.Kind == copyBoxProblems {
+		if a.copyOwner.Kind == copyBoxDiff || a.copyOwner.Kind == copyBoxProblems {
 			a.copyOwner = copyOwner{}
 		}
 	}
@@ -1830,22 +1673,11 @@ func (a *App) highlightSurfaceSelection(info surfaceViewInfo, sel surfaceSelecti
 	}
 }
 
-func (a *App) highlightPreviewSelection(p *pluginSplitPreview) {
-	if !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxPreview || a.copySel.Preview != p {
-		return
-	}
-	info, ok := a.surfaceInfoFor(copyBoxPreview, 0, p, nil, 0)
-	if !ok {
-		return
-	}
-	a.highlightSurfaceSelection(info, a.copySel)
-}
-
 func (a *App) highlightDiffSelection(c *gitComparison, diffPane int) {
 	if !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxDiff || a.copySel.Comparison != c || a.copySel.DiffPane != diffPane {
 		return
 	}
-	info, ok := a.surfaceInfoFor(copyBoxDiff, 0, nil, c, diffPane)
+	info, ok := a.surfaceInfoFor(copyBoxDiff, 0, c, diffPane)
 	if !ok {
 		return
 	}
@@ -1856,7 +1688,7 @@ func (a *App) highlightProblemsSelection(p *pane) {
 	if !a.validateCopySurfaceSelection() || a.copySel.Kind != copyBoxProblems || a.copySel.PaneID != p.ID {
 		return
 	}
-	info, ok := a.surfaceInfoFor(copyBoxProblems, p.ID, nil, nil, 0)
+	info, ok := a.surfaceInfoFor(copyBoxProblems, p.ID, nil, 0)
 	if !ok {
 		return
 	}
@@ -1874,9 +1706,6 @@ func (a *App) copyBoxAt(x, y int) (copyBoxRef, string) {
 		if p.Kind == paneProblems && a.problemsContentRect(p).contains(x, y) {
 			return copyBoxRef{Kind: copyBoxProblems, PaneID: p.ID}, "Problems content · Drag / 2x / 3x to select & copy · Right-click re-copy"
 		}
-	}
-	if p := a.pluginPreview(); p != nil && a.previewContentRect(p).contains(x, y) {
-		return copyBoxRef{Kind: copyBoxPreview}, "Preview content · Drag / 2x / 3x to select & copy · Right-click re-copy"
 	}
 	if a.comparing() && a.comparison != nil {
 		for dp := 0; dp < 2; dp++ {
@@ -1916,12 +1745,6 @@ func (a *App) handleCopyModeRightClick(x, y int) bool {
 				a.commitCopyModeCopy(sel, "Editor", false)
 				return true
 			}
-		}
-		return true
-	case copyBoxPreview:
-		a.focus = "markdown"
-		if a.validateCopySurfaceSelection() && a.copySel.Kind == copyBoxPreview {
-			a.copySurfaceSelectionNow()
 		}
 		return true
 	case copyBoxDiff:
@@ -1983,10 +1806,6 @@ func (a *App) activeCopyBoxRef() copyBoxRef {
 		if p := a.activePanelPane(); p != nil && p.Kind == paneProblems {
 			return copyBoxRef{Kind: copyBoxProblems, PaneID: p.ID}
 		}
-	case "markdown":
-		if a.pluginPreview() != nil {
-			return copyBoxRef{Kind: copyBoxPreview}
-		}
 	case "diff":
 		if a.comparing() && a.comparison != nil {
 			return copyBoxRef{Kind: copyBoxDiff, DiffPane: a.comparison.Pane}
@@ -2018,14 +1837,6 @@ func (a *App) resolveCopyBoxFrame(ref copyBoxRef) (contentRect, outerRect rect, 
 			return rect{}, rect{}, false, false
 		}
 		return cr, p.Rect, false, true
-	case copyBoxPreview:
-		p := a.pluginPreview()
-		cr := a.previewContentRect(p)
-		if cr.W <= 0 || cr.H <= 0 {
-			return rect{}, rect{}, false, false
-		}
-		outer := rect{X: p.Rect.X, Y: max(0, p.Rect.Y-2), W: p.Rect.W, H: p.Rect.H + 2}
-		return cr, outer, !p.Reading, true
 	case copyBoxDiff:
 		if !a.comparing() || a.comparison == nil {
 			return rect{}, rect{}, false, false

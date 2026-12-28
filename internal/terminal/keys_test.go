@@ -105,35 +105,6 @@ func TestParseOSC7Path(t *testing.T) {
 	if got := ParseOSC7Path("relative/path"); got != "" {
 		t.Fatalf("relative path should be rejected, got %q", got)
 	}
-
-	// Remote session configured with TargetOS="linux" must parse POSIX OSC 7
-	// and OSC 8 file: URIs regardless of the client's runtime.GOOS.
-	b := newStubPTYBackend()
-	s, err := StartBackendWithOptions(b, StartOptions{
-		Dir:        "/srv/app",
-		Width:      80,
-		Height:     12,
-		TargetOS:   "linux",
-		TargetHost: "devbox",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	s.Feed([]byte("\x1b]7;file:///srv/app/sub\x07"))
-	if s.CWD != "/srv/app/sub" {
-		t.Fatalf("remote POSIX OSC 7 CWD = %q, want %q", s.CWD, "/srv/app/sub")
-	}
-	s.Feed([]byte("\x1b]7;file://devbox/srv/app/nested\x07"))
-	if s.CWD != "/srv/app/nested" {
-		t.Fatalf("remote hostname OSC 7 CWD = %q, want %q", s.CWD, "/srv/app/nested")
-	}
-	if got := s.ParseFileURI("file:///srv/app/sub/main.go"); got != "/srv/app/sub/main.go" {
-		t.Fatalf("Session.ParseFileURI = %q, want %q", got, "/srv/app/sub/main.go")
-	}
-	if got := s.ParseFileURI("file://untrusted.example/etc/passwd"); got != "" {
-		t.Fatalf("Session.ParseFileURI accepted untrusted host: %q", got)
-	}
 }
 
 func TestSessionKittyStacksOSC7OSC52AndBell(t *testing.T) {

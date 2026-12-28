@@ -395,7 +395,7 @@ func (a *App) comparisonMouse(x, y, wheel int, fresh bool, mod tcell.ModMask) bo
 			c.Pane = pane
 			a.focus = "diff"
 			if a.copyMode && a.diffContentRect(c, pane).contains(x, y) {
-				a.startSurfaceSelect(copyBoxDiff, 0, nil, c, pane, x, y, mod)
+				a.startSurfaceSelect(copyBoxDiff, 0, c, pane, x, y, mod)
 			}
 		}
 		if wheel != 0 {

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -50,13 +49,6 @@ type StartOptions struct {
 	ScrollbackLines int
 	DefaultFG       color.Color
 	DefaultBG       color.Color
-	// TargetOS identifies the operating system hosting the PTY (e.g. "linux",
-	// "darwin", "windows") so OSC 7 working directory paths are parsed using
-	// the remote host's path rules. Empty defaults to runtime.GOOS.
-	TargetOS string
-	// TargetHost optionally names the remote SSH host hosting the PTY so OSC 7
-	// URIs carrying that hostname are accepted.
-	TargetHost string
 	// OnDataReady is invoked at most once per coalesced output batch when bytes
 	// are buffered and waiting for DrainOutput. Mutually exclusive with OnOutput.
 	OnDataReady func()
@@ -103,15 +95,11 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// Backend abstracts the underlying PTY stream so local PTYs and remote SSH
-// server PTYs share the exact same VT emulator and UI session behavior.
+// Backend abstracts the underlying PTY stream for local PTYs and test stubs.
 type Backend interface {
 	io.ReadWriteCloser
 	Resize(w, h int) error
 	Wait() error
-	// Inspect returns foreground process metadata for remote backends; local
-	// backends return ok=false and use the local OS process table instead.
-	Inspect(shell, title string) (Inspection, bool)
 }
 
 // Session owns the PTY and emulator. The UI applies output through Feed or
@@ -142,6 +130,7 @@ type Session struct {
 	outMu            sync.Mutex
 	outCond          *sync.Cond
 	outBuf           []byte
+	outHead          int
 	outPending       bool
 	outClosed        bool
 	Width, Height    int
@@ -154,8 +143,6 @@ type Session struct {
 	FocusReporting   bool
 	Title            string
 	CWD              string
-	targetOS         string
-	targetHost       string
 	mouseModes       map[ansi.Mode]bool
 	kittyStacks      [2]kittyStack
 	modifyOtherKeys  int
@@ -266,11 +253,6 @@ func startSession(rw io.ReadWriter, f *os.File, cmd *exec.Cmd, local *localPTY, 
 		scrollback = defaultScrollbackSize
 	}
 
-	targetOS := opts.TargetOS
-	if targetOS == "" {
-		targetOS = runtime.GOOS
-	}
-
 	s := &Session{
 		VT:          vt.NewEmulator(w, h),
 		file:        f,
@@ -287,8 +269,6 @@ func startSession(rw io.ReadWriter, f *os.File, cmd *exec.Cmd, local *localPTY, 
 		Height:      h,
 		AltScroll:   true,
 		CWD:         opts.Dir,
-		targetOS:    targetOS,
-		targetHost:  opts.TargetHost,
 		mouseModes:  map[ansi.Mode]bool{},
 		onBell:      opts.OnBell,
 		onClipboard: opts.OnClipboard,
@@ -464,21 +444,28 @@ func (s *Session) registerHandlers() {
 }
 
 // ParseFileURI parses an OSC 7 working directory payload or OSC 8 file: URI
-// using this session's target OS and remote host rules.
+// for the local host.
 func (s *Session) ParseFileURI(raw string) string {
-	if s == nil {
-		return ParseOSC7Path(raw)
-	}
-	return parseOSC7PathForTarget(raw, s.targetOS, s.targetHost)
+	return ParseOSC7Path(raw)
 }
 
 func (s *Session) enqueueOutput(data []byte, onReady func()) {
 	notify := false
 	s.outMu.Lock()
-	for len(s.outBuf) >= maxPendingOutputBytes && !s.outClosed {
+	for len(s.outBuf)-s.outHead >= maxPendingOutputBytes && !s.outClosed {
 		s.outCond.Wait()
 	}
 	if !s.outClosed {
+		if s.outHead > 0 {
+			if s.outHead == len(s.outBuf) {
+				s.outBuf = s.outBuf[:0]
+				s.outHead = 0
+			} else if cap(s.outBuf)-len(s.outBuf) < len(data) {
+				remaining := copy(s.outBuf, s.outBuf[s.outHead:])
+				s.outBuf = s.outBuf[:remaining]
+				s.outHead = 0
+			}
+		}
 		s.outBuf = append(s.outBuf, data...)
 		if !s.outPending {
 			s.outPending = true
@@ -501,21 +488,29 @@ func (s *Session) DrainOutput(maxBytes int) ([]byte, bool) {
 		maxBytes = maxPendingOutputBytes
 	}
 	s.outMu.Lock()
-	if len(s.outBuf) == 0 {
+	avail := len(s.outBuf) - s.outHead
+	if avail <= 0 {
+		s.outBuf = s.outBuf[:0]
+		s.outHead = 0
 		s.outPending = false
 		s.outMu.Unlock()
 		return nil, false
 	}
 	var chunk []byte
 	var more bool
-	if len(s.outBuf) <= maxBytes {
-		chunk = s.outBuf
-		s.outBuf = nil
+	if avail <= maxBytes {
+		if s.outHead == 0 {
+			chunk = s.outBuf
+			s.outBuf = nil
+		} else {
+			chunk = append([]byte(nil), s.outBuf[s.outHead:]...)
+			s.outBuf = s.outBuf[:0]
+			s.outHead = 0
+		}
 		s.outPending = false
 	} else {
-		chunk = append([]byte(nil), s.outBuf[:maxBytes]...)
-		remaining := copy(s.outBuf, s.outBuf[maxBytes:])
-		s.outBuf = s.outBuf[:remaining]
+		chunk = append([]byte(nil), s.outBuf[s.outHead:s.outHead+maxBytes]...)
+		s.outHead += maxBytes
 		s.outPending = true
 		more = true
 	}
@@ -530,7 +525,7 @@ func (s *Session) HasPendingOutput() bool {
 		return false
 	}
 	s.outMu.Lock()
-	has := len(s.outBuf) > 0
+	has := len(s.outBuf) > s.outHead
 	s.outMu.Unlock()
 	return has
 }
@@ -875,6 +870,7 @@ func (s *Session) beginDetachIO() {
 		s.outMu.Lock()
 		s.outClosed = true
 		s.outBuf = nil
+		s.outHead = 0
 		s.outPending = false
 		s.outCond.Broadcast()
 		s.outMu.Unlock()

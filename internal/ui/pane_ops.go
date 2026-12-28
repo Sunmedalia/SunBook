@@ -109,6 +109,10 @@ func (a *App) activateDocInPane(p *pane, d *editor.Document) {
 	a.syncLegacyMirrors()
 	a.onActiveEditorViewChanged(p)
 	a.onGitDocumentActivated(d)
+	if h, ok := a.highlight[d]; !ok || h.Version != d.Buffer.Version {
+		a.scheduleHighlight(d)
+	}
+	a.startLanguage(d)
 }
 
 func (a *App) reorderTabInPane(p *pane, doc *editor.Document, slot int) {
@@ -300,9 +304,6 @@ func (a *App) canSplitMore(target *pane, axis splitAxis) (bool, string) {
 }
 
 func (a *App) splitEditorAxis(axis splitAxis) *pane {
-	if a.pluginPreview() != nil {
-		a.closePluginSplit()
-	}
 	if a.comparison != nil {
 		a.comparison.Active = false
 	}

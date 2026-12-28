@@ -136,7 +136,7 @@ func (a *App) editorHeaderRow() int {
 	if !a.zen {
 		return 2
 	}
-	if a.comparing() || a.pluginPreview() != nil {
+	if a.comparing() {
 		return 2
 	}
 	if a.split && a.rects[1].W > 0 {
@@ -260,7 +260,7 @@ func (a *App) drawPaneBreadcrumbsView(r rect, v *editor.View, active, split bool
 }
 
 func (a *App) breadcrumbMouse(x, y int, fresh bool) bool {
-	if a.comparing() || a.pluginPreview() != nil {
+	if a.comparing() {
 		return false
 	}
 	for _, p := range a.visiblePanes() {

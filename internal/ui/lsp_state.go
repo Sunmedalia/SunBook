@@ -7,7 +7,24 @@ import (
 
 	"sunbook/internal/editor"
 	"sunbook/internal/lsp"
+	"sunbook/internal/syntax"
+	"sunbook/internal/text"
 )
+
+type openDocSymCacheEntry struct {
+	path    string
+	buffer  *text.Buffer
+	version int
+	syms    []syntax.CompletionSymbol
+}
+
+type lexStateCacheEntry struct {
+	path     string
+	buffer   *text.Buffer
+	version  int
+	winStart int
+	state    syntax.LexState
+}
 
 // docLSPBinding represents one active language server attached to an open document.
 type docLSPBinding struct {
@@ -60,73 +77,66 @@ func disabledCapabilitySet(caps []string) map[string]bool {
 // completion, inline completion, inlay hints, floats, jump history,
 // semantic selection, and Problems panel cursor state.
 type lspState struct {
-	clients                       map[string]*lsp.Client
-	clientConfigs                 map[string]string
-	clientStderrs                 map[string]string
-	starting                      map[string]bool
-	startCancels                  map[string]context.CancelFunc
-	startDones                    map[string]chan struct{}
-	stopping                      map[string]chan struct{}
-	languageSeq                   int
-	languageKeySeq                map[string]int
-	serverErrors                  map[string]string
-	serverMissing                 map[string]bool
-	docBindings                   map[*editor.Document][]*docLSPBinding
-	diagnostics                   map[string]lsp.Diagnostics
-	diagnosticsByServer           map[string]map[string]lsp.Diagnostics
-	diagnosticServerRev           map[string]map[string]uint64
-	diagnosticCache               map[*editor.Document]*diagnosticCache
-	dirSymCache                   *dirSymbolCache
-	pendingLocalComp              *pendingLocalCompletion
-	completionCancel              context.CancelFunc
-	completionAcceptSeq           uint64
-	pendingAcceptResolves         []*pendingAcceptResolve
-	applyingDeferredCompEdits     bool
-	completionReq                 *completionRequestState
-	completion                    *completionState
-	completionDue                 time.Time
-	completionTriggerKind         int
-	completionTriggerChar         string
-	completionRefetch             bool
-	completionPreserving          bool
-	snippetStack                  []*snippetSession
-	nextSnippetID                 uint64
-	snippetApplyingChoice         bool
-	snippetSyncing                bool
-	snippetInUndoRedo             bool
-	inlineCompletion              *inlineCompletionState
-	inlineCompletionDue           time.Time
-	inlineCompletionPollDue       time.Time
-	inlineCompletionPending       *inlineCompletionPending
-	inlineCompletionInFlight      bool
-	inlineCompletionInFlightReqID uint64
-	inlineCompletionReqID         uint64
-	inlineCompletionPreserving    bool
-	ghostVirtual                  [2]ghostVirtualSpan
-	inlineDiagnosticsDisabled     bool
-	inlayHintsDisabled            bool
-	inlayHints                    map[*editor.Document]*inlayHintDocState
-	lspProgress                   map[lspProgressKey]*lspProgressItem
-	lspProgressSeq                uint64
-	lspProgressFrame              int
-	lspProgressDue                time.Time
-	docHighlight                  *docHighlightState
-	docHighlightReqDoc            *editor.Document
-	docHighlightReqClient         *lsp.Client
-	docHighlightDue               time.Time
-	docHighlightCancel            context.CancelFunc
-	docHighlightSeq               uint64
-	hoverFloat                    *hoverFloatState
-	sigFloat                      *signatureFloatState
-	sigCancel                     context.CancelFunc
-	navReqCancels                 map[string]context.CancelFunc
-	formatCancel                  context.CancelFunc
-	formatSeq                     uint64
-	wsSymbolCancel                context.CancelFunc
-	wsSymbolSeq                   int
-	jumpList                      jumpHistory
-	semanticSel                   semanticSelectionState
-	problemSelected, problemTop   int
+	clients                     map[string]*lsp.Client
+	clientConfigs               map[string]string
+	clientStderrs               map[string]string
+	starting                    map[string]bool
+	startCancels                map[string]context.CancelFunc
+	startDones                  map[string]chan struct{}
+	stopping                    map[string]chan struct{}
+	languageSeq                 int
+	languageKeySeq              map[string]int
+	serverErrors                map[string]string
+	serverMissing               map[string]bool
+	docBindings                 map[*editor.Document][]*docLSPBinding
+	diagnostics                 map[string]lsp.Diagnostics
+	diagnosticsByServer         map[string]map[string]lsp.Diagnostics
+	diagnosticServerRev         map[string]map[string]uint64
+	diagnosticCache             map[*editor.Document]*diagnosticCache
+	dirSymCache                 *dirSymbolCache
+	openDocSymCache             map[*editor.Document]openDocSymCacheEntry
+	lexStateCache               map[*editor.Document]lexStateCacheEntry
+	pendingLocalComp            *pendingLocalCompletion
+	completionCancel            context.CancelFunc
+	completionAcceptSeq         uint64
+	pendingAcceptResolves       []*pendingAcceptResolve
+	applyingDeferredCompEdits   bool
+	completionReq               *completionRequestState
+	completion                  *completionState
+	completionDue               time.Time
+	completionTriggerKind       int
+	completionTriggerChar       string
+	completionRefetch           bool
+	completionPreserving        bool
+	snippetStack                []*snippetSession
+	nextSnippetID               uint64
+	snippetApplyingChoice       bool
+	snippetSyncing              bool
+	snippetInUndoRedo           bool
+	inlineDiagnosticsDisabled   bool
+	inlayHintsDisabled          bool
+	inlayHints                  map[*editor.Document]*inlayHintDocState
+	lspProgress                 map[lspProgressKey]*lspProgressItem
+	lspProgressSeq              uint64
+	lspProgressFrame            int
+	lspProgressDue              time.Time
+	docHighlight                *docHighlightState
+	docHighlightReqDoc          *editor.Document
+	docHighlightReqClient       *lsp.Client
+	docHighlightDue             time.Time
+	docHighlightCancel          context.CancelFunc
+	docHighlightSeq             uint64
+	hoverFloat                  *hoverFloatState
+	sigFloat                    *signatureFloatState
+	sigCancel                   context.CancelFunc
+	navReqCancels               map[string]context.CancelFunc
+	formatCancel                context.CancelFunc
+	formatSeq                   uint64
+	wsSymbolCancel              context.CancelFunc
+	wsSymbolSeq                 int
+	jumpList                    jumpHistory
+	semanticSel                 semanticSelectionState
+	problemSelected, problemTop int
 }
 
 func newLSPState() lspState {
@@ -197,7 +207,6 @@ func (a *App) setLSPReadOnly() {
 	a.cancelLSPNavigation()
 	a.clearAllSnippetSessions()
 	a.clearDocHighlights()
-	a.clearInlineCompletion()
 }
 
 func (a *App) resetLSPForWorkspaceSwitch() {
@@ -210,7 +219,6 @@ func (a *App) resetLSPForWorkspaceSwitch() {
 	a.cancelLSPNavigation()
 	a.clearAllSnippetSessions()
 	a.clearDocHighlights()
-	a.clearInlineCompletion()
 	a.jumpList = jumpHistory{}
 	a.semanticSel = semanticSelectionState{}
 	a.problemSelected, a.problemTop = 0, 0

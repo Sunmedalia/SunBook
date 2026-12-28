@@ -74,9 +74,19 @@ type explorerGitStatus struct {
 	dirs  map[string]explorerGitBadge
 }
 
+type cachedRepoRelPath struct {
+	rel string
+	ok  bool
+}
+
 type gitUXState struct {
 	rawRoot      string
 	resolvedRoot string
+	relPathCache map[string]cachedRepoRelPath
+
+	indexStatusFilesPtr *gitservice.File
+	indexStatusFilesLen int
+	indexStatusByPath   map[string]string
 
 	gutterDocs map[*editor.Document]*gitGutterDoc
 	gutterDue  map[*editor.Document]time.Time
@@ -130,12 +140,6 @@ func (a *App) resolvedGitRoot() string {
 	if a.git.Root == "" {
 		return ""
 	}
-	if a.isRemote() {
-		// Never run local filepath.EvalSymlinks on remote paths; pathClean uses
-		// POSIX path.Clean on Unix remotes (preserving literal backslashes) and
-		// filepath.Clean on Windows remotes.
-		return a.pathClean(a.git.Root)
-	}
 	ux := a.ensureGitUX()
 	if ux.rawRoot == a.git.Root && ux.resolvedRoot != "" {
 		return ux.resolvedRoot
@@ -146,6 +150,7 @@ func (a *App) resolvedGitRoot() string {
 	}
 	ux.rawRoot = a.git.Root
 	ux.resolvedRoot = root
+	ux.relPathCache = nil
 	return root
 }
 
@@ -157,27 +162,9 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 	if root == "" {
 		return "", false
 	}
-	if a.isRemote() {
-		clean := a.pathClean(docPath)
-		if clean == root {
-			return "", false
-		}
-		sep := a.pathSep()
-		prefix := root
-		if !strings.HasSuffix(prefix, sep) {
-			prefix += sep
-		}
-		if !strings.HasPrefix(clean, prefix) {
-			return "", false
-		}
-		rel := strings.TrimPrefix(clean, prefix)
-		if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
-			return "", false
-		}
-		if !a.usesRemotePOSIXPaths() {
-			rel = filepath.ToSlash(rel)
-		}
-		return rel, true
+	ux := a.ensureGitUX()
+	if cached, ok := ux.relPathCache[docPath]; ok {
+		return cached.rel, cached.ok
 	}
 	clean := filepath.Clean(docPath)
 	rel, err := filepath.Rel(root, clean)
@@ -186,19 +173,39 @@ func (a *App) repoRelPath(docPath string) (string, bool) {
 			rel, err = filepath.Rel(root, real)
 		}
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if ux.relPathCache == nil {
+				ux.relPathCache = make(map[string]cachedRepoRelPath, 8)
+			}
+			ux.relPathCache[docPath] = cachedRepoRelPath{}
 			return "", false
 		}
 	}
-	return filepath.ToSlash(rel), true
+	res := filepath.ToSlash(rel)
+	if ux.relPathCache == nil {
+		ux.relPathCache = make(map[string]cachedRepoRelPath, 8)
+	}
+	ux.relPathCache[docPath] = cachedRepoRelPath{rel: res, ok: true}
+	return res, true
 }
 
 func (a *App) gitFileIndexStatus(relPath string) string {
-	for _, f := range a.git.Files {
-		if f.Path == relPath {
-			return f.Index
-		}
+	files := a.git.Files
+	if len(files) == 0 {
+		return ""
 	}
-	return ""
+	ux := a.ensureGitUX()
+	if ux.indexStatusFilesPtr != &files[0] || ux.indexStatusFilesLen != len(files) {
+		m := make(map[string]string, len(files))
+		for _, f := range files {
+			if _, exists := m[f.Path]; !exists {
+				m[f.Path] = f.Index
+			}
+		}
+		ux.indexStatusFilesPtr = &files[0]
+		ux.indexStatusFilesLen = len(files)
+		ux.indexStatusByPath = m
+	}
+	return ux.indexStatusByPath[relPath]
 }
 
 func (a *App) onGitDocumentActivated(d *editor.Document) {
@@ -593,9 +600,9 @@ func (a *App) startAsyncGutterDiff(d *editor.Document, st *gitGutterDoc) {
 	st.rerunImmediate = false
 	st.diffSeq = seq
 	baseLines := st.baseLines
-	snapshot := buf.String()
+	snap := buf.Snapshot()
 	go func() {
-		diff := gitservice.ComputeGutterDiffLines(baseLines, gitservice.SplitGutterLines(snapshot))
+		diff := gitservice.ComputeGutterDiffLines(baseLines, gitservice.SplitGutterLines(snap.String()))
 		a.postQuiet(func() {
 			if a.gitUX != ux || !a.hasOpenDoc(d) {
 				return

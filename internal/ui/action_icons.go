@@ -64,14 +64,6 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf002", "⌕", "/"
 	case "activity.git":
 		nerd, uni, asc = "\uf126", "⎇", "G"
-	case "activity.plugins":
-		nerd, uni, asc = "\uf12e", "❖", "P"
-	case "activity.remote", "remote.sidebar", "remote.menu", "remote.ports":
-		nerd, uni, asc = "\uf233", "⇄", "R"
-	case "remote.connect", "remote.forwardPort":
-		nerd, uni, asc = "+", "+", "+"
-	case "remote.log":
-		nerd, uni, asc = "\uf05a", "ℹ", "i"
 	case "file.new", "file.newUntitled":
 		nerd, uni, asc = "\uea7f", "+", "+"
 	case "file.newFolder":
@@ -100,13 +92,11 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf00d", "×", "x"
 	case "view.terminal", "view.showTerminal":
 		nerd, uni, asc = "\uf120", ">_", ">_"
-	case "app.commands", "git.more", "plugins.selectedDetails":
+	case "app.commands", "git.more":
 		nerd, uni, asc = "\uf141", "…", ".."
 	case "app.help":
 		nerd, uni, asc = "\uf059", "?", "?"
-	case "app.settings", "view.fileIcons", "view.actionIcons", "view.compactUI",
-		"plugins.configure", "plugins.selectedConfigure", "plugins.previewConfigure",
-		"remote.openConfig", "remote.settings":
+	case "app.settings", "view.fileIcons", "view.actionIcons", "view.compactUI":
 		nerd, uni, asc = "\uf013", "⚙", "*"
 	case "file.editPreview":
 		nerd, uni, asc = "\uf040", "✎", "E"
@@ -122,11 +112,11 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf031", "Aa", "Aa"
 	case "view.problems", "search.error":
 		nerd, uni, asc = "\uf071", "⚠", "!"
-	case "view.hidePanel", "explorer.clearFilter", "search.clear", "plugins.clearFilter", "plugins.previewClose", "remote.disconnect", "remote.stopPort", "remote.stopAllPorts":
+	case "view.hidePanel", "explorer.clearFilter", "search.clear":
 		nerd, uni, asc = "\uf00d", "×", "x"
-	case "terminal.kill", "remote.killServer":
+	case "terminal.kill":
 		nerd, uni, asc = "\uf1f8", "⌫", "X"
-	case "file.delete", "explorer.delete", "plugins.selectedRemove":
+	case "file.delete", "explorer.delete":
 		nerd, uni, asc = "\uf1f8", "⌫", "x"
 	case "terminal.new":
 		nerd, uni, asc = "\uf067", "+", "+"
@@ -162,35 +152,11 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		if label == "Bottom" {
 			nerd, uni, asc = "\uf063", "↓", "v"
 		}
-	case "plugins.manage", "plugins.install":
-		nerd, uni, asc = "\uf12e", "❖", "P"
-	case "plugins.store", "plugins.store.show":
-		nerd, uni, asc = "\uf290", "◈", "S"
 	case "app.checkUpdate":
 		nerd, uni, asc = "\uf0aa", "↑", "U"
-	case "plugins.run", "plugins.selectedRun":
-		nerd, uni, asc = "\uf0e7", "▶", ">"
-	case "plugins.selectedToggle":
-		nerd, uni, asc = "\uf04c", "‖", "||"
-		if label == "Enable" {
-			nerd, uni, asc = "\uf04b", "▶", ">"
-		}
-	case "plugins.selectedLogs":
-		nerd, uni, asc = "\uf05a", "i", "i"
-	case "plugins.previewApply":
-		nerd, uni, asc = "\uf0d0", "✦", "*"
-		if label == "Refresh" || label == "Working…" {
-			nerd, uni, asc = "\uf021", "↻", "r"
-		}
-	case "plugins.previewSyncScroll":
-		nerd, uni, asc = "\uf07d", "⇅", "S"
-	case "plugins.previewToggle":
-		nerd, uni, asc = "\uf06e", "◫", "V"
-	case "plugins.previewCopy":
-		nerd, uni, asc = "\uf0c5", "⧉", "C"
 	case "git.branches":
 		nerd, uni, asc = "\uf126", "⎇", "B"
-	case "plugins.refresh", "plugins.selectedRestart", "git.refresh", "explorer.refresh", "file.reload", "remote.refresh", "remote.reconnect", "remote.refreshPorts":
+	case "git.refresh", "explorer.refresh", "file.reload":
 		nerd, uni, asc = "\uf021", "↻", "r"
 	case "git.commit":
 		nerd, uni, asc = "\uf00c", "✓", "ok"
@@ -237,54 +203,6 @@ func (a *App) actionLabelForMode(mode, id, label string, compact bool) string {
 	return iconWithLabel(icon, label)
 }
 
-func (a *App) pluginToolbarIcon(icon string) string {
-	return a.pluginToolbarIconForMode(a.effectiveActivityIcons(), icon)
-}
-
-func (a *App) pluginToolbarIconForMode(mode, icon string) string {
-	nerd, uni, asc := "\uf0e7", "▶", ">"
-	switch icon {
-	case "terminal":
-		nerd, uni, asc = "\uf120", ">_", "$"
-	case "send":
-		nerd, uni, asc = "\uf1d8", "↗", "^"
-	case "play":
-		nerd, uni, asc = "\uf04b", "▶", ">"
-	case "spark":
-		nerd, uni, asc = "\uf0d0", "✦", "*"
-	case "code":
-		nerd, uni, asc = "\uf121", "<>", "#"
-	case "file":
-		nerd, uni, asc = "\uf016", "▤", "F"
-	case "search":
-		nerd, uni, asc = "\uf002", "⌕", "/"
-	}
-	switch a.resolveActivityIconMode(mode) {
-	case "unicode":
-		return uni
-	case "ascii":
-		return asc
-	default:
-		return nerd
-	}
-}
-
-func (a *App) pluginToolbarLabel(icon, label string, compact bool) string {
-	return a.pluginToolbarLabelForMode(a.effectiveActivityIcons(), icon, label, compact)
-}
-
-func (a *App) pluginToolbarLabelForMode(mode, icon, label string, compact bool) string {
-	label = strings.TrimSpace(label)
-	glyph := a.pluginToolbarIconForMode(mode, icon)
-	if glyph == "" {
-		return label
-	}
-	if compact {
-		return glyph
-	}
-	return iconWithLabel(glyph, label)
-}
-
 // actionIconColor gives resting action buttons a subtle semantic accent so
 // icons and text form a clear two-tone hierarchy across dark, light, and
 // terminal-default themes.
@@ -294,8 +212,7 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		return a.colors.folder
 	case "file.new", "file.newUntitled", "search.find", "search.workspace",
 		"view.split", "app.help", "explorer.refresh", "file.reload", "git.refresh",
-		"plugins.refresh", "plugins.selectedRestart", "plugins.selectedLogs",
-		"plugins.previewSyncScroll", "plugins.previewToggle", "plugins.previewCopy", "git.selectedDiff",
+		"git.selectedDiff",
 		"git.diff", "git.stagedDiff", "git.history", "git.fileHistory", "explorer.move",
 		"terminal.find", "terminal.copy", "terminal.copyScreen", "terminal.selectMode", "terminal.paste", "terminal.toggleShortcuts", "view.panelMaximize":
 		return a.colors.info
@@ -303,18 +220,14 @@ func (a *App) actionIconColor(id string) tcell.Color {
 		"terminal.new", "terminal.restart", "git.stage", "git.stageAll", "git.stageCHANGES", "git.stageUNTRACKED",
 		"git.stageCONFLICTS", "git.commit", "search.run":
 		return a.colors.success
-	case "file.delete", "explorer.delete", "terminal.kill", "plugins.selectedRemove", "search.stop":
+	case "file.delete", "explorer.delete", "terminal.kill", "search.stop":
 		return a.colors.danger
 	case "view.problems", "search.error", "file.rename", "language.rename", "explorer.rename",
 		"terminal.rename", "terminal.clear", "git.unstage", "git.unstageAll", "search.workspaceReplace":
 		return a.colors.warning
-	case "plugins.manage", "plugins.install", "plugins.store", "plugins.store.show",
-		"plugins.run", "plugins.selectedRun", "plugins.previewApply", "view.theme", "view.fontDisplay", "app.checkUpdate":
+	case "view.theme", "view.fontDisplay", "app.checkUpdate":
 		return a.accent.GetForeground()
 	default:
-		if strings.HasPrefix(id, "plugin.") {
-			return a.accent.GetForeground()
-		}
 		return a.colors.muted
 	}
 }
@@ -323,7 +236,7 @@ func (a *App) splitButtonIcon(mode, id, label string) (icon, rest string, ok boo
 	if id == "" || label == "" {
 		return "", label, false
 	}
-	// Resolve dynamic icons whose glyph varies by state label (Bottom/Enable/Refresh/v).
+	// Resolve dynamic icons whose glyph varies by state label (Bottom/Restore/Keys Off/v).
 	candidates := []string{a.actionIconForMode(mode, id, "")}
 	switch id {
 	case "view.panelDock":
@@ -332,10 +245,6 @@ func (a *App) splitButtonIcon(mode, id, label string) (icon, rest string, ok boo
 		candidates = append(candidates, a.actionIconForMode(mode, id, "Restore"))
 	case "terminal.toggleShortcuts":
 		candidates = append(candidates, a.actionIconForMode(mode, id, "Keys Off"))
-	case "plugins.selectedToggle":
-		candidates = append(candidates, a.actionIconForMode(mode, id, "Enable"))
-	case "plugins.previewApply":
-		candidates = append(candidates, a.actionIconForMode(mode, id, "Refresh"))
 	case "git.toggleLog":
 		candidates = append(candidates, a.actionIconForMode(mode, id, "v"))
 	}

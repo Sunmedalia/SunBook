@@ -28,12 +28,11 @@ type AttachConnection struct {
 
 // StateSnapshot holds live workspace metadata reported by App to the daemon server.
 type StateSnapshot struct {
-	Root           string
-	Attached       bool
-	OpenDocs       int
-	DirtyDocs      int
-	Terminals      int
-	ForwardedPorts int
+	Root      string
+	Attached  bool
+	OpenDocs  int
+	DirtyDocs int
+	Terminals int
 }
 
 // Server listens on a Unix domain socket and brokers client attach, ping, and
@@ -63,6 +62,11 @@ type Server struct {
 	lastAttachedAt      time.Time
 	shutdownHandler     func(force bool, timeout time.Duration) error
 	idleShutdownHandler func(force, idleOnly bool, timeout time.Duration) error
+
+	metaCh      chan struct{}
+	metaDone    chan struct{}
+	metaWriteMu sync.Mutex
+	metaStopped bool
 
 	wg sync.WaitGroup
 }
@@ -94,6 +98,8 @@ func NewServer(id, sockPath, metaPath, configPath, version, initialRoot string) 
 		reloadCh:      make(chan struct{}, 1),
 		shutdownCh:    make(chan struct{}),
 		firstAttachCh: make(chan struct{}),
+		metaCh:        make(chan struct{}, 1),
+		metaDone:      make(chan struct{}),
 		state: StateSnapshot{
 			Root: CanonicalPath(initialRoot),
 		},
@@ -103,6 +109,7 @@ func NewServer(id, sockPath, metaPath, configPath, version, initialRoot string) 
 		RemoveFiles(sockPath, metaPath)
 		return nil, err
 	}
+	go s.metaWriteLoop()
 	return s, nil
 }
 
@@ -124,9 +131,10 @@ func (s *Server) BeginShutdown() {
 	s.beginShutdownOnce.Do(func() {
 		s.RequestShutdown()
 		_ = s.listener.Close()
-		s.stateMu.Lock()
+		s.metaWriteMu.Lock()
+		s.metaStopped = true
 		RemoveFiles(s.sockPath, s.metaPath)
-		s.stateMu.Unlock()
+		s.metaWriteMu.Unlock()
 	})
 }
 
@@ -160,16 +168,35 @@ func (s *Server) UpdateState(st StateSnapshot) {
 	if st.Attached && !wasAttached {
 		s.lastAttachedAt = time.Now().UTC()
 	}
+	s.stateMu.Unlock()
 	select {
 	case <-s.shutdownCh:
+	case s.metaCh <- struct{}{}:
 	default:
-		_ = s.writeMetadataLocked()
 	}
-	s.stateMu.Unlock()
 }
 
-func (s *Server) writeMetadataLocked() error {
-	meta := Metadata{
+func (s *Server) metaWriteLoop() {
+	defer close(s.metaDone)
+	for {
+		select {
+		case <-s.shutdownCh:
+			return
+		case <-s.metaCh:
+			s.stateMu.RLock()
+			meta := s.buildMetadataLocked()
+			s.stateMu.RUnlock()
+			s.metaWriteMu.Lock()
+			if !s.metaStopped {
+				_ = WriteMetadata(s.metaPath, meta)
+			}
+			s.metaWriteMu.Unlock()
+		}
+	}
+}
+
+func (s *Server) buildMetadataLocked() Metadata {
+	return Metadata{
 		ProtocolVersion: ProtocolVersion,
 		ID:              s.id,
 		PID:             os.Getpid(),
@@ -183,9 +210,11 @@ func (s *Server) writeMetadataLocked() error {
 		OpenDocs:        s.state.OpenDocs,
 		DirtyDocs:       s.state.DirtyDocs,
 		Terminals:       s.state.Terminals,
-		ForwardedPorts:  s.state.ForwardedPorts,
 	}
-	return WriteMetadata(s.metaPath, meta)
+}
+
+func (s *Server) writeMetadataLocked() error {
+	return WriteMetadata(s.metaPath, s.buildMetadataLocked())
 }
 
 func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
@@ -203,7 +232,6 @@ func (s *Server) currentWelcome(ok bool, errMsg string) WelcomeResponse {
 		OpenDocs:        st.OpenDocs,
 		DirtyDocs:       st.DirtyDocs,
 		Terminals:       st.Terminals,
-		ForwardedPorts:  st.ForwardedPorts,
 		StartedAt:       s.startedAt,
 		SafeShutdown:    true,
 		IdleShutdown:    true,
@@ -319,10 +347,6 @@ func (s *Server) handleShutdown(conn net.Conn, hello HelloRequest) {
 				err = &ShutdownRefusedError{
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", st.Root, st.Terminals),
 				}
-			} else if st.ForwardedPorts > 0 {
-				err = &ShutdownRefusedError{
-					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", st.Root, st.ForwardedPorts),
-				}
 			}
 		}
 		if err == nil {
@@ -431,6 +455,7 @@ func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		s.BeginShutdown()
 		s.wg.Wait()
+		<-s.metaDone
 		// Drain any unconsumed attach connections so no client hangs.
 		for {
 			select {

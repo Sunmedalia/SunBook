@@ -44,34 +44,6 @@ func (a *App) registerCommands() {
 		{"session.daemons", "Session: Manage Background Daemons…", "", a.manageBackgroundDaemons},
 		{"app.commands", "Show Command Palette", "ctrl+shift+p", a.palette},
 		{"app.help", "Help: Keyboard Shortcuts", "", a.help},
-		{"plugins.configure", "Plugins: Configure Plugin…", "", a.configurePlugins},
-		{"plugins.run", "Plugins: Run Command…", "", a.runPluginLauncher},
-		{"plugins.manage", "Plugins: Manage Installed Plugins", "ctrl+shift+x", func() { a.showSidebar("Plugins") }},
-		{"plugins.lastResult", "Plugins: Show Last Result", "", a.showLastPluginResult},
-		{"plugins.reviewEdits", "Plugins: Review / Select Proposed Edits…", "", a.reviewPluginEditsCommand},
-		{"plugins.previewApply", "Plugins: Format / Refresh Preview", "", a.applyPluginSplit},
-		{"plugins.previewSyncScroll", "Plugins: Toggle Preview Sync Scroll", "", a.toggleMarkdownPreviewSyncScroll},
-		{"plugins.previewToggle", "Plugins: Toggle Preview Source / Reading", "", a.togglePluginSplitMode},
-		{"plugins.previewCopy", "Plugins: Copy Preview Content", "", a.copyPluginSplit},
-		{"plugins.previewConfigure", "Plugins: Configure Preview Plugin…", "", a.configurePluginSplit},
-		{"plugins.previewClose", "Plugins: Close Preview", "", func() {
-			if a.pluginPreview() != nil {
-				a.closePluginSplit()
-			}
-		}},
-		{"plugins.store.show", "Plugins: Show Store", "", a.showPluginStore},
-		{"plugins.store", "Plugins: Browse Store…", "", a.openPluginStore},
-		{"plugins.install", "Plugins: Install Local Plugin…", "", a.installPlugin},
-		{"plugins.refresh", "Plugins: Refresh Installed Plugins", "", a.refreshPlugins},
-		{"plugins.clearFilter", "Plugins: Clear Filter", "", func() { a.setPluginFilter(""); a.focus = "plugins" }},
-		{"plugins.selectedRun", "Plugins: Run Selected Plugin", "", a.selectedPluginRun},
-		{"plugins.selectedToggle", "Plugins: Enable / Disable Selected Plugin", "", a.selectedPluginToggle},
-		{"plugins.selectedConfigure", "Plugins: Configure Selected Plugin", "", a.selectedPluginConfigure},
-		{"plugins.selectedRestart", "Plugins: Restart Selected Plugin", "", a.selectedPluginRestart},
-		{"plugins.selectedLogs", "Plugins: View Health & Logs", "", a.selectedPluginLogs},
-		{"plugins.selectedRemove", "Plugins: Remove Selected Plugin…", "", a.selectedPluginRemove},
-		{"plugins.selectedDetails", "Plugins: Open Plugin Menu", "", a.pluginDetails},
-		{"activity.plugins", "Activity: Toggle Plugins", "", func() { a.toggleSidebarView("Plugins") }},
 		{"app.settings", "Preferences: Settings…", "", a.settings},
 		{"app.openConfig", "Preferences: Open config.json", "", func() { a.openConfigJSON(false) }},
 		{"app.restoreSession", "Preferences: Toggle Session Restore", "", a.toggleRestoreSession},
@@ -228,13 +200,6 @@ func (a *App) registerCommands() {
 		{"completion.settings", "Completion: Settings…", "", a.completionSettingsMenu},
 		{"completion.toggleAuto", "Completion: Toggle Auto-Trigger", "", a.toggleAutoTriggerCompletion},
 		{"completion.toggleLocalFallback", "Completion: Toggle Local Fallback", "", a.toggleLocalCompletionFallback},
-		{"inlineCompletion.toggle", "Completion: Toggle Inline Ghost Text", "", a.toggleInlineCompletion},
-		{"inlineCompletion.trigger", "Inline Completion: Trigger", "alt+\\", func() { a.triggerInlineCompletion(true) }},
-		{"inlineCompletion.accept", "Inline Completion: Accept", "", func() { a.acceptInlineCompletion() }},
-		{"inlineCompletion.acceptWord", "Inline Completion: Accept Next Word", "", func() { a.acceptInlineCompletionWord() }},
-		{"inlineCompletion.next", "Inline Completion: Next Suggestion", "", func() { a.cycleInlineCompletion(1) }},
-		{"inlineCompletion.prev", "Inline Completion: Previous Suggestion", "", func() { a.cycleInlineCompletion(-1) }},
-		{"inlineCompletion.dismiss", "Inline Completion: Dismiss", "", a.clearInlineCompletion},
 		{"language.hover", "Language: Hover", "alt+h", a.hover},
 		{"language.signatureHelp", "Language: Signature Help", "alt+shift+h", a.signatureHelp},
 		{"language.definition", "Language: Go to Definition", "f12", func() { a.definition(false) }},
@@ -286,31 +251,6 @@ func (a *App) registerCommands() {
 		{"workspace.trust", "Workspace: Trust Current Folder…", "", a.trustCurrentFolder},
 		{"workspace.readOnly", "Workspace: Toggle Read-Only Mode", "", a.toggleReadOnlyMode},
 		{"workspace.trustedFolders", "Workspace: Manage Trusted Folders…", "", a.manageTrustedFolders},
-		{"activity.remote", "Activity: Toggle Remote-SSH", "", func() { a.toggleSidebarView("Remote") }},
-		{"remote.sidebar", "Remote-SSH: Show Remote Explorer", "ctrl+shift+r", func() { a.showSidebar("Remote") }},
-		{"remote.menu", "Remote-SSH: Open Remote Menu…", "", a.remoteMenu},
-		{"remote.connect", "Remote-SSH: Connect to Host…", "", a.remoteConnectPrompt},
-		{"remote.refresh", "Remote-SSH: Refresh SSH Hosts", "", func() { a.reloadSSHHosts(); a.notify("Reloaded SSH hosts") }},
-		{"remote.openConfig", "Remote-SSH: Open SSH Configuration File", "", a.openSSHConfig},
-		{"remote.disconnect", "Remote-SSH: Close Remote Connection", "", a.disconnectRemote},
-		{"remote.reconnect", "Remote-SSH: Reconnect", "", a.reconnectRemote},
-		{"remote.log", "Remote-SSH: Show Connection Log", "", a.remoteShowLog},
-		{"remote.killServer", "Remote-SSH: Kill Remote Server on Host…", "", a.remoteKillServerPrompt},
-		{"remote.settings", "Remote-SSH: Settings…", "", a.remoteSettingsMenu},
-		{"remote.downloadMode", "Remote-SSH: Server Download Strategy…", "", a.chooseRemoteDownloadStrategy},
-		{"remote.ports", "Remote-SSH: Manage Forwarded Ports…", "", a.showPortsManager},
-		{"remote.forwardPort", "Remote-SSH: Forward a Port…", "", a.promptForwardPort},
-		{"remote.stopPort", "Remote-SSH: Stop Forwarded Port…", "", a.stopPortPrompt},
-		{"remote.stopAllPorts", "Remote-SSH: Stop All Forwarded Ports", "", a.stopAllForwardedPorts},
-		{"remote.refreshPorts", "Remote-SSH: Detect Remote Listening Ports", "", func() {
-			if a.portManager() == nil {
-				a.notify("Port detection requires an active Remote-SSH connection")
-				return
-			}
-			a.refreshDetectedRemotePorts(false)
-			a.notify("Detecting remote listening ports…")
-		}},
-		{"remote.toggleWatcher", "Remote-SSH: Toggle Remote File Watcher", "", a.toggleRemoteWatcher},
 	}
 	a.bindings = map[string]string{"f1": "app.commands", "ctrl+shift+z": "edit.redo", "f3": "search.find", "f5": "git.refresh"}
 	for _, c := range a.commands {
@@ -321,16 +261,34 @@ func (a *App) registerCommands() {
 	for key, id := range a.cfg.Keybindings {
 		a.bindings[strings.ToLower(key)] = id
 	}
+	a.rebuildBindingPrefixes()
+}
+
+func (a *App) rebuildBindingPrefixes() {
+	if a.bindingPrefixes == nil {
+		a.bindingPrefixes = make(map[string]struct{}, 8)
+	} else {
+		clear(a.bindingPrefixes)
+	}
+	for key, id := range a.bindings {
+		if id == "" {
+			continue
+		}
+		if idx := strings.IndexByte(key, ' '); idx > 0 {
+			a.bindingPrefixes[key[:idx]] = struct{}{}
+		}
+	}
+	a.bindingPrefixCount = len(a.bindings)
+}
+
+func (a *App) hasBindingPrefix(name string) bool {
+	if a.bindingPrefixes == nil || a.bindingPrefixCount != len(a.bindings) {
+		a.rebuildBindingPrefixes()
+	}
+	_, ok := a.bindingPrefixes[name]
+	return ok
 }
 func (a *App) execute(id string) {
-	if a.pluginPreview() != nil && id == "view.other" {
-		if a.focus == "markdown" {
-			a.focus = "editor"
-		} else {
-			a.focus = "markdown"
-		}
-		return
-	}
 	if a.comparing() {
 		if id == "view.other" {
 			a.comparison.Pane = 1 - a.comparison.Pane
@@ -361,9 +319,6 @@ func (a *App) execute(id string) {
 	for _, cmd := range a.commands {
 		if cmd.ID == id {
 			a.dismissCompletion()
-			if !strings.HasPrefix(id, "inlineCompletion.") {
-				a.clearInlineCompletion()
-			}
 			a.hoverFloat = nil
 			if id != "language.signatureHelp" && id != "language.hover" && id != "view.inlineDiagnostics" {
 				a.clearSignatureHelp()
@@ -372,10 +327,6 @@ func (a *App) execute(id string) {
 			a.reveal()
 			return
 		}
-	}
-	if strings.HasPrefix(id, "plugin.") {
-		a.notify("Plugin command unavailable; open Plugins to enable or review it")
-		return
 	}
 	a.notify("Unknown command: " + id)
 }
@@ -497,24 +448,6 @@ d (log)                  View the full commit patch
 b                        Manage local and remote branches
 m                        More Git actions
 
-PLUGINS
-Ctrl+Shift+X             Open Plugins sidebar
-Enter (Plugins sidebar)  Open plugin actions and commands
-x / Space / 1-9          Run selected plugin command directly
-e / c / R / l / d        Enable/disable, configure, restart, logs, remove
-/ or Ctrl+F              Filter installed plugins
-s / i / r                Browse Plugin Store / install local folder / refresh
-Tab / Ctrl+D (Store)     Switch store filter tab / quick install or manage
-Ctrl+G / Ctrl+R (Store)  Toggle gh-proxy / refresh GitHub catalog
-a / s / v / c / g (Preview)  Format/Refresh, Sync scroll, Source/Read, Copy, Configure preview
-Plugin edits             Preview before applying; Ctrl+Z undoes the transaction
-
-REMOTE-SSH
-Ctrl+Shift+R             Open Remote-SSH Explorer sidebar
-Status bar >< badge      Open Remote-SSH menu / switch or close host
-Enter / Space (Remote)   Connect to host / expand recent remote folders
-n / r / e / k / l / d    New host, refresh, edit ~/.ssh/config, kill server, logs, disconnect
-
 COMPARISON
 Tab                      Switch comparison pane
 Up / Down / wheel        Scroll both sides
@@ -564,7 +497,7 @@ Ctrl+D / Ctrl+G / Ctrl+R Update / toggle gh-proxy (auto fallback) / refresh
 --no-session             Run standalone without restoring/saving or reusing daemons
 
 All actions are available under More / the command palette.
-Settings gear            Theme, file/button icons, plugins, word wrap and font display
+Settings gear            Theme, file/button icons, tools, word wrap and font display
 `)
 	a.showText("Keyboard Shortcuts", body.String())
 	a.modal.Hint = "↑/↓ or wheel scrolls · PgUp/PgDn pages · ←/→ pans · Esc closes"
@@ -635,13 +568,10 @@ func comparisonReadOnlyCommand(id string) bool {
 // preference toggles and workspace/tab/pane navigation commands.
 func settingsBlockedDocumentCommand(id string) bool {
 	switch id {
-	case "edit.autoPairs", "language.toggleInlayHints", "language.restart", "language.workspaceSymbols", "inlineCompletion.toggle":
+	case "edit.autoPairs", "language.toggleInlayHints", "language.restart", "language.workspaceSymbols":
 		return false
 	}
 	if comparisonReadOnlyCommand(id) {
-		return true
-	}
-	if strings.HasPrefix(id, "inlineCompletion.") {
 		return true
 	}
 	switch id {
@@ -1008,14 +938,6 @@ func (a *App) paste(s string) {
 	}
 	if a.focus == "filter" {
 		a.insertTreeQuery(s)
-		return
-	}
-	if a.focus == "pluginFilter" {
-		a.insertPluginFilter(s)
-		return
-	}
-	if a.focus == "remoteFilter" {
-		a.insertRemoteFilter(s)
 		return
 	}
 	if a.focus == "searchInclude" || a.focus == "searchExclude" {

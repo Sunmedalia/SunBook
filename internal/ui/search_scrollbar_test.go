@@ -120,7 +120,7 @@ func TestFindButtonFollowsFileContentFocus(t *testing.T) {
 	if !visible() {
 		t.Fatal("Find missing in active file")
 	}
-	for _, focus := range []string{"tree", "filter", "searchInput", "search", "git", "gitMessage", "plugins", "terminal", "problems"} {
+	for _, focus := range []string{"tree", "filter", "searchInput", "search", "git", "gitMessage", "terminal", "problems"} {
 		a.focus = focus
 		// Preserve non-editor focus during layout for panel-related surfaces.
 		a.panelVisible = true

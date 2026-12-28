@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -25,17 +24,42 @@ type resolvedExternalFormatter struct {
 	conditionFiles []string
 }
 
+func isMarkdownDocument(path, langID string) bool {
+	if strings.EqualFold(strings.TrimSpace(langID), "markdown") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".md", ".markdown":
+		return true
+	}
+	return false
+}
+
+func (a *App) formatMarkdownNative(d *editor.Document) {
+	if d == nil || d.Buffer == nil || a.view() == nil || a.view().Doc != d || a.requireDocumentWritable(d) {
+		return
+	}
+	a.cancelFormatting()
+	orig := d.Buffer.String()
+	formatted, err := editor.FormatMarkdown(orig)
+	if err != nil {
+		a.notify(err.Error())
+		return
+	}
+	if formatted == orig {
+		a.notify("Markdown is already formatted")
+		return
+	}
+	if edit, changed := minimalWholeDocEdit(orig, formatted); changed {
+		a.apply([]text.Edit{edit})
+	}
+}
+
 func (a *App) formatDocument(d *editor.Document) {
 	if a.requireEditorWritable() {
 		return
 	}
 	if d == nil || d.Buffer == nil {
-		return
-	}
-	// Explicit workspace trust gate: never execute external formatters in an
-	// untrusted folder, even if readOnly was bypassed by a caller.
-	if a.readOnly || !a.isFolderTrusted(a.root) {
-		a.notify("Workspace is not trusted; trust folder before running formatters")
 		return
 	}
 
@@ -46,17 +70,41 @@ func (a *App) formatDocument(d *editor.Document) {
 	if langID == "" {
 		langID = syntax.LanguageID(d.Path)
 	}
+	isMarkdown := isMarkdownDocument(d.Path, langID)
 
 	rule, hasRule := config.ResolveFormatRule(a.cfg, d.Path, langID)
 	lspFallback := rule.EffectiveLSPFallback()
+
+	// Built-in pure-Go Markdown formatting executes in-process with no
+	// external subprocesses and works immediately unless overridden or disabled.
+	if isMarkdown && !hasRule && !a.hasFormattingLSP(d) {
+		a.formatMarkdownNative(d)
+		return
+	}
+	if hasRule && len(rule.Formatters) == 0 && lspFallback == "never" {
+		a.notify("Formatting disabled for this language")
+		return
+	}
+
+	// Explicit workspace trust gate: never execute external formatters in an
+	// untrusted folder, even if readOnly was bypassed by a caller.
+	if a.readOnly || !a.isFolderTrusted(a.root) {
+		a.notify("Workspace is not trusted; trust folder before running formatters")
+		return
+	}
+
 	if hasRule && lspFallback == "prefer" && a.hasFormattingLSP(d) {
 		a.formatViaLSP(d)
 		return
 	}
 
 	if !hasRule || len(rule.Formatters) == 0 {
-		if hasRule && lspFallback == "never" {
-			a.notify("Formatting disabled for this language")
+		if a.hasFormattingLSP(d) {
+			a.formatViaLSP(d)
+			return
+		}
+		if isMarkdown {
+			a.formatMarkdownNative(d)
 			return
 		}
 		a.formatViaLSP(d)
@@ -64,7 +112,6 @@ func (a *App) formatDocument(d *editor.Document) {
 	}
 
 	ws := a.workspace()
-	isRemote := ws.Target().IsRemote
 	vars := config.FormatterTemplateVars{
 		File:          d.Path,
 		FileDir:       a.pathDir(d.Path),
@@ -86,10 +133,6 @@ func (a *App) formatDocument(d *editor.Document) {
 		}
 		if !fc.UsesStdin() {
 			a.notify(fmt.Sprintf("Formatter %s: only stdin formatters are supported", id))
-			return
-		}
-		if isRemote && (strings.HasPrefix(fc.Command, "./") || strings.HasPrefix(fc.Command, "../")) {
-			a.notify(fmt.Sprintf("Formatter %s: relative command is not supported on Remote-SSH", id))
 			return
 		}
 		args := config.ExpandFormatterArgs(fc.Args, vars)
@@ -121,6 +164,8 @@ func (a *App) formatDocument(d *editor.Document) {
 		}
 		if len(unknown) > 0 {
 			a.notify("Unknown formatter(s): " + strings.Join(unknown, ", "))
+		} else if isMarkdown && lspFallback != "never" {
+			a.formatMarkdownNative(d)
 		} else {
 			a.notify("No formatter configured for this file")
 		}
@@ -162,6 +207,10 @@ func (a *App) formatDocument(d *editor.Document) {
 			if !ranAny {
 				if lspFallback != "never" && a.hasFormattingLSP(d) {
 					a.formatViaLSP(d)
+					return
+				}
+				if isMarkdown && lspFallback != "never" {
+					a.formatMarkdownNative(d)
 					return
 				}
 				if len(missing) > 0 {
@@ -223,35 +272,25 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	statCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	remotePOSIX := usesRemotePOSIXTarget(ws.Target())
-	pathClean := filepath.Clean
-	pathDir := filepath.Dir
-	pathJoin := func(elem ...string) string { return filepath.Join(elem...) }
-	if remotePOSIX {
-		pathClean = stdpath.Clean
-		pathDir = stdpath.Dir
-		pathJoin = stdpath.Join
-	}
-
-	cleanRoot := pathClean(root)
+	cleanRoot := filepath.Clean(root)
 	dir := cleanRoot
 	if filePath != "" {
-		candidate := pathClean(pathDir(filePath))
-		if isSubPathOrEqualFor(cleanRoot, candidate, remotePOSIX) {
+		candidate := filepath.Clean(filepath.Dir(filePath))
+		if isSubPathOrEqual(cleanRoot, candidate) {
 			dir = candidate
 		}
 	}
 	for depth := 0; depth < 32; depth++ {
 		for _, marker := range markers {
-			target := pathJoin(dir, marker)
+			target := filepath.Join(dir, marker)
 			if _, err := ws.Stat(statCtx, target); err == nil {
 				return true
 			}
 		}
-		if dir == cleanRoot || !isSubPathOrEqualFor(cleanRoot, dir, remotePOSIX) {
+		if dir == cleanRoot || !isSubPathOrEqual(cleanRoot, dir) {
 			break
 		}
-		parent := pathDir(dir)
+		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
@@ -260,26 +299,15 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	return false
 }
 
-func isSubPathOrEqualFor(base, target string, remotePOSIX bool) bool {
+func isSubPathOrEqual(base, target string) bool {
 	if base == "" || target == "" {
 		return false
 	}
-	var (
-		rel string
-		err error
-	)
-	if remotePOSIX {
-		rel, err = posixRel(base, target)
-	} else {
-		rel, err = filepath.Rel(base, target)
-	}
+	rel, err := filepath.Rel(base, target)
 	if err != nil {
 		return false
 	}
 	sep := string(filepath.Separator)
-	if remotePOSIX {
-		sep = "/"
-	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+sep))
 }
 

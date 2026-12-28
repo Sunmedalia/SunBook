@@ -378,14 +378,15 @@ func markdownLines(source string, width int) []markdownLine {
 	return renderMarkdownDocument(source, width, markdownRenderOptions{}).Lines
 }
 
+var sharedMarkdownParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
 func renderMarkdownDocument(source string, width int, opts markdownRenderOptions) markdownDocument {
 	width = max(1, width)
 	totalSrcLines := strings.Count(source, "\n") + 1
 	data, lineOffset := stripMarkdownFrontMatter(source)
 	lineStarts := buildByteLineStarts(data)
 
-	parser := goldmark.New(goldmark.WithExtensions(extension.GFM))
-	doc := parser.Parser().Parse(mdtext.NewReader(data))
+	doc := sharedMarkdownParser.Parser().Parse(mdtext.NewReader(data))
 
 	var logical []markdownLogicalLine
 	blank := func() {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -22,7 +21,6 @@ import (
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
 	"sunbook/internal/search"
-	"sunbook/internal/sysmetrics"
 	"sunbook/internal/terminal"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
@@ -32,18 +30,8 @@ import (
 // changed identity on disk between selection and execution.
 var ErrFileReplaced = errors.New("file changed on disk; try again")
 
-// ErrUnsupported indicates a backend capability is not supported by the target
-// host (for example, an older remote sunbook-server daemon).
-var ErrUnsupported = errors.New("operation unsupported by workspace backend")
-
 // LocalBackend executes all workspace operations directly on the local OS.
 type LocalBackend struct {
-	metricsOnce sync.Once
-	metrics     *sysmetrics.Collector
-
-	targetOnce sync.Once
-	target     Target
-
 	toolMu   sync.RWMutex
 	resolver *toolpath.Resolver
 	toolsDir string
@@ -126,25 +114,9 @@ func (l *LocalBackend) toolCtx(ctx context.Context) context.Context {
 	return toolpath.WithResolver(ctx, l.ToolResolver())
 }
 
-func (l *LocalBackend) Target() Target {
-	l.targetOnce.Do(func() {
-		home, _ := os.UserHomeDir()
-		l.target = Target{
-			IsRemote: false,
-			OS:       runtime.GOOS,
-			Arch:     runtime.GOARCH,
-			Home:     home,
-			Shell:    terminal.DefaultShell(),
-		}
-	})
-	return l.target
-}
-
-func (l *LocalBackend) ConnState() ConnState                        { return StateLocal }
-func (l *LocalBackend) SetStateListener(fn func(ConnState, string)) {}
-func (l *LocalBackend) SessionKey(root string) string               { return filepath.Clean(root) }
-func (l *LocalBackend) TrustKey(dir string) string                  { return filepath.Clean(dir) }
-func (l *LocalBackend) HomeDir(context.Context) (string, error)     { return os.UserHomeDir() }
+func (l *LocalBackend) SessionKey(root string) string           { return filepath.Clean(root) }
+func (l *LocalBackend) TrustKey(dir string) string              { return filepath.Clean(dir) }
+func (l *LocalBackend) HomeDir(context.Context) (string, error) { return os.UserHomeDir() }
 func (l *LocalBackend) searchCacheInst() *search.WorkspaceCache {
 	l.searchCacheMu.Lock()
 	defer l.searchCacheMu.Unlock()
@@ -898,14 +870,6 @@ func (l *LocalBackend) DoctorWithOptions(ctx context.Context, cfg config.Config,
 	return config.DoctorWithOptions(cfg, opts), nil
 }
 
-func (l *LocalBackend) SystemMetrics(_ context.Context, diskPaths []string) (sysmetrics.Snapshot, error) {
-	valid, diskErrs := sysmetrics.SanitizeDiskPathsPartial(diskPaths)
-	l.metricsOnce.Do(func() {
-		l.metrics = sysmetrics.NewCollector(150 * time.Millisecond)
-	})
-	return l.metrics.CollectWithDiskErrors(valid, diskErrs), nil
-}
-
 func (l *LocalBackend) LookPath(ctx context.Context, command string) (string, error) {
 	return l.resolverFor(ctx).LookPath(command)
 }
@@ -948,10 +912,6 @@ func (l *LocalBackend) UninstallManagedTool(ctx context.Context, recipeID string
 		}
 	}
 	return err
-}
-
-func (l *LocalBackend) RemoteProxyURL(_ context.Context) (string, error) {
-	return "", ErrUnsupported
 }
 
 func (l *LocalBackend) NewWatcher() (Watcher, error) {

@@ -51,71 +51,25 @@ func TestTerminalConfigOptions(t *testing.T) {
 	}
 }
 
-func TestMarkdownPreviewSyncScrollConfigPersistence(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.json")
-	c, err := Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !c.MarkdownPreviewSyncScrollEnabled() {
-		t.Fatal("markdownPreviewSyncScroll should default to true")
-	}
-	if err := SaveMarkdownPreviewSyncScroll(p, false); err != nil {
-		t.Fatal(err)
-	}
-	c, err = Load(p)
-	if err != nil || c.MarkdownPreviewSyncScrollEnabled() {
-		t.Fatalf("expected persisted false, got enabled=%v err=%v", c.MarkdownPreviewSyncScrollEnabled(), err)
-	}
-	if err := SaveMarkdownPreviewSyncScroll(p, true); err != nil {
-		t.Fatal(err)
-	}
-	c, err = Load(p)
-	if err != nil || !c.MarkdownPreviewSyncScrollEnabled() {
-		t.Fatalf("expected persisted true, got enabled=%v err=%v", c.MarkdownPreviewSyncScrollEnabled(), err)
-	}
-}
-
-func TestSSHWatcherAndPortForwardConfigOptions(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.json")
-	c, err := Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !c.EffectiveSSHRemoteWatcher() {
-		t.Fatal("ssh.remoteWatcher should default to true")
-	}
-	if c.EffectiveSSHAutoForwardPorts() != "notify" {
-		t.Fatalf("ssh.autoForwardPorts default = %q, want notify", c.EffectiveSSHAutoForwardPorts())
-	}
-
-	raw := `{"ssh":{"remoteWatcher":false,"autoForwardPorts":"auto","hosts":{"devbox":{"forwardedPorts":[{"localPort":8080,"remoteHost":"127.0.0.1","remotePort":3000,"label":"Vite","protocol":"http"}]}}}}`
-	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
-		t.Fatal(err)
-	}
-	c, err = Load(p)
-	if err != nil {
-		t.Fatalf("valid ssh config failed: %v", err)
-	}
-	if c.EffectiveSSHRemoteWatcher() || c.EffectiveSSHAutoForwardPorts() != "auto" {
-		t.Fatalf("unexpected ssh watcher/ports config: watch=%v auto=%q", c.EffectiveSSHRemoteWatcher(), c.EffectiveSSHAutoForwardPorts())
-	}
-	fps := c.SSH.Hosts["devbox"].ForwardedPorts
-	if len(fps) != 1 || fps[0].LocalPort != 8080 || fps[0].RemotePort != 3000 || fps[0].Label != "Vite" {
-		t.Fatalf("unexpected host forwarded ports: %+v", fps)
-	}
-
-	for _, bad := range []string{
-		`{"ssh":{"autoForwardPorts":"invalid"}}`,
-		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":0}]}}}}`,
-		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":70000}]}}}}`,
-		`{"ssh":{"hosts":{"devbox":{"forwardedPorts":[{"remotePort":3000,"localPort":70000}]}}}}`,
-	} {
-		if err := os.WriteFile(p, []byte(bad), 0644); err != nil {
-			t.Fatal(err)
+func TestBuiltinRustClangdJavaDefaults(t *testing.T) {
+	c := Default()
+	for _, key := range []string{"rust", "clangd", "java"} {
+		srv, ok := c.Servers[key]
+		if !ok || srv.Command == "" {
+			t.Fatalf("missing built-in default server %q: %+v", key, srv)
 		}
-		if _, err := Load(p); err == nil {
-			t.Fatalf("expected validation error for %s", bad)
+	}
+	for _, tc := range []struct {
+		file, wantKey, wantLang string
+	}{
+		{"main.rs", "rust", "rust"},
+		{"foo.c", "clangd", "c"},
+		{"foo.hpp", "clangd", "cpp"},
+		{"App.java", "java", "java"},
+	} {
+		key, lang := Language(tc.file)
+		if key != tc.wantKey || lang != tc.wantLang {
+			t.Fatalf("Language(%q) = (%q, %q), want (%q, %q)", tc.file, key, lang, tc.wantKey, tc.wantLang)
 		}
 	}
 }
@@ -162,5 +116,30 @@ func TestServerMultiLSPMatcherAndFields(t *testing.T) {
 	}
 	if c.Servers["python"].HasPathMatchers() {
 		t.Fatal("built-in python server should not declare explicit path matchers by default")
+	}
+}
+
+func BenchmarkConfigLoad(b *testing.B) {
+	dir := b.TempDir()
+	p := filepath.Join(dir, "config.json")
+	raw := `{
+		"theme": {"name": "catppuccin-mocha"},
+		"tabSize": 4,
+		"insertSpaces": true,
+		"wordWrap": "off",
+		"keybindings": {"ctrl+p": "file.quickOpen", "ctrl+k ctrl+b": "view.sidebar"},
+		"servers": {
+			"go": {"command": "gopls", "args": ["serve"]}
+		}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0644); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := Load(p); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

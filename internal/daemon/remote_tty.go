@@ -82,8 +82,12 @@ func (r *RemoteTty) SetWriteTimeout(d time.Duration) {
 func (r *RemoteTty) readLoop() {
 	defer close(r.readLoopDone)
 	defer r.markEOF()
+	frameBuf := make([]byte, 0, 4096)
 	for {
-		typ, payload, err := ReadFrame(r.conn)
+		typ, payload, err := ReadFrameInto(r.conn, frameBuf)
+		if cap(payload) > cap(frameBuf) && cap(payload) <= 64*1024 {
+			frameBuf = payload[:0]
+		}
 		if err != nil {
 			return
 		}
@@ -92,8 +96,9 @@ func (r *RemoteTty) readLoop() {
 			if len(payload) == 0 {
 				continue
 			}
+			chunk := append([]byte(nil), payload...)
 			select {
-			case r.stdinCh <- payload:
+			case r.stdinCh <- chunk:
 			case <-r.drainCh:
 				return
 			case <-r.eofCh:

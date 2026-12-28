@@ -11,12 +11,28 @@ import (
 	"github.com/rivo/uniseg"
 	"sunbook/internal/editor"
 	"sunbook/internal/text"
-	"sunbook/internal/workspace"
 )
 
 func fitLabel(s string, width int) string {
 	if width <= 0 {
 		return ""
+	}
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		if len(s) <= width {
+			return s
+		}
+		if width == 1 {
+			return "…"
+		}
+		return s[:width-1] + "…"
 	}
 	if text.Width(s, 4) <= width {
 		return s
@@ -412,12 +428,6 @@ func (a *App) drawStatus(width, y int) {
 		focus = "EXPLORER"
 	case "filter":
 		focus = "FILE FILTER"
-	case "pluginFilter":
-		focus = "PLUGIN FILTER"
-	case "remote":
-		focus = "REMOTE"
-	case "remoteFilter":
-		focus = "REMOTE FILTER"
 	case "terminal":
 		switch {
 		case a.activeTerminalSelectMode() && a.activeTerminalShortcutsDisabled():
@@ -441,76 +451,7 @@ func (a *App) drawStatus(width, y int) {
 	if !a.cfg.MouseCapture {
 		left += "   MOUSE OFF"
 	}
-	leftX := 0
-	// VS Code-style bottom-left Remote-SSH indicator badge.
-	{
-		ws := a.workspace()
-		t := ws.Target()
-		remoteLabel := " >< "
-		remoteHint := "Open a Remote-SSH window (connect to SSH host)"
-		remoteStyle := style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
-		if t.IsRemote {
-			st := ws.ConnState()
-			hostText := " >< SSH: " + t.Authority() + " "
-			remoteStyle = style.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
-			remoteHint = "SSH: " + t.Authority() + " (" + string(st) + ") · click for remote actions"
-			switch st {
-			case workspace.StateReconnecting:
-				hostText = " >< SSH: " + t.Authority() + " (Reconnecting…) "
-				remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
-			case workspace.StateDisconnected:
-				hostText = " >< SSH: " + t.Authority() + " (Disconnected) "
-				remoteStyle = style.Background(a.colors.danger).Foreground(a.colors.onAccent).Bold(true)
-			}
-			maxRemoteW := max(6, min(32, rightX-14))
-			remoteLabel = fitLabel(hostText, maxRemoteW)
-		} else if a.remote != nil && a.remote.connecting {
-			remoteLabel = fitLabel(" >< SSH: "+a.remote.connectHost+"… ", max(6, min(28, rightX-14)))
-			remoteStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
-			remoteHint = "Connecting to SSH host…"
-		}
-		rw := text.Width(remoteLabel, 4)
-		if rw > 0 && leftX+rw < rightX-1 {
-			a.put(leftX, y, rw, remoteLabel, remoteStyle)
-			a.registerButton(button{rect: rect{leftX, y, rw, 1}, Command: "remote.menu", Hint: remoteHint})
-			leftX += rw + 1
-		} else {
-			leftX = 1
-		}
-		if t.IsRemote {
-			if forwards := a.forwardedPorts(); len(forwards) > 0 {
-				hasAlert := false
-				var preview []string
-				for _, f := range forwards {
-					if f.State == workspace.PortStatePaused || f.State == workspace.PortStateError {
-						hasAlert = true
-					}
-					if len(preview) < 3 && f.LocalAddr != "" {
-						preview = append(preview, f.LocalAddr+"→"+formatRemoteTarget(f.Spec))
-					}
-				}
-				portsLabel := fmt.Sprintf(" ⇄ %d ", len(forwards))
-				if a.effectiveActivityIcons() == "ascii" {
-					portsLabel = fmt.Sprintf(" Ports:%d ", len(forwards))
-				}
-				pw := text.Width(portsLabel, 4)
-				if pw > 0 && leftX+pw < rightX-1 {
-					pStyle := style.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)
-					if hasAlert {
-						pStyle = style.Background(a.colors.warning).Foreground(a.colors.onAccent).Bold(true)
-					}
-					pHint := fmt.Sprintf("%d forwarded port(s)", len(forwards))
-					if len(preview) > 0 {
-						pHint += " (" + strings.Join(preview, ", ") + ")"
-					}
-					pHint += " · click to manage"
-					a.put(leftX, y, pw, portsLabel, pStyle)
-					a.registerButton(button{rect: rect{leftX, y, pw, 1}, Command: "remote.ports", Hint: pHint})
-					leftX += pw + 1
-				}
-			}
-		}
-	}
+	leftX := 1
 	if a.readOnly {
 		roLabel := "READ-ONLY"
 		roW := text.Width(roLabel, 4)
@@ -615,27 +556,73 @@ func (a *App) drawStatus(width, y int) {
 			badgeX += diagW + 2
 		}
 	}
-	badge, failed := a.pluginStatusLabel()
-	badgeW := text.Width(badge, 4)
-	if badgeW > 0 && badgeX+badgeW < rightX-1 {
-		badgeStyle := style.Foreground(a.colors.muted)
-		if failed {
-			badgeStyle = badgeStyle.Foreground(a.colors.danger).Bold(true)
-		} else if a.readyPluginCount() > 0 {
-			badgeStyle = badgeStyle.Foreground(a.colors.success)
-		}
-		a.put(badgeX, y, badgeW, badge, badgeStyle)
-		a.registerButton(button{rect: rect{badgeX, y, badgeW, 1}, Command: "plugins.manage", Hint: "Plugins health; click to manage (Ctrl+Shift+X)"})
-		badgeX += badgeW + 2
-	}
-	statusRightX := a.drawPluginStatusBarItems(y, badgeX, rightX, style)
+	statusRightX := rightX
 	if prog := a.lspProgressLabel(); prog != "" && statusRightX-badgeX >= 10 {
 		progAvail := statusRightX - badgeX - 2
 		progShown := fitLabel(prog, progAvail)
 		a.put(badgeX, y, progAvail, progShown, style.Foreground(a.colors.info))
 		badgeX += text.Width(progShown, 4) + 2
 	}
-	if a.zen && !a.comparing() && a.pluginPreview() == nil && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
+	if a.zen && !a.comparing() && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
 		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
 	}
+}
+
+// wrapText wraps s into lines that each fit within maxWidth display cells,
+// preserving grapheme clusters and breaking cleanly on spaces or wide glyphs.
+func wrapText(s string, maxWidth int) []string {
+	if maxWidth <= 0 {
+		return nil
+	}
+	if s == "" {
+		return []string{""}
+	}
+	var lines []string
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if para == "" {
+			lines = append(lines, "")
+			continue
+		}
+		var cur strings.Builder
+		curW := 0
+		lastSpaceIdx := -1
+		lastSpaceW := 0
+		g := uniseg.NewGraphemes(para)
+		for g.Next() {
+			ch := g.Str()
+			if ch == "\t" {
+				ch = " "
+			}
+			w := max(1, g.Width())
+			if curW+w > maxWidth && curW > 0 {
+				textSoFar := cur.String()
+				if lastSpaceIdx > 0 && curW-lastSpaceW < maxWidth/2+4 {
+					lines = append(lines, strings.TrimRight(textSoFar[:lastSpaceIdx], " "))
+					rem := strings.TrimLeft(textSoFar[lastSpaceIdx:], " ")
+					cur.Reset()
+					cur.WriteString(rem)
+					curW = text.Width(rem, 4)
+				} else {
+					lines = append(lines, strings.TrimRight(textSoFar, " "))
+					cur.Reset()
+					curW = 0
+				}
+				lastSpaceIdx = -1
+				lastSpaceW = 0
+				if ch == " " && curW == 0 {
+					continue
+				}
+			}
+			if ch == " " {
+				lastSpaceIdx = cur.Len()
+				lastSpaceW = curW
+			}
+			cur.WriteString(ch)
+			curW += w
+		}
+		if cur.Len() > 0 || len(lines) == 0 {
+			lines = append(lines, strings.TrimRight(cur.String(), " "))
+		}
+	}
+	return lines
 }

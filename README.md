@@ -5,7 +5,7 @@
 ![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
 
-SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二进制开箱即用，覆盖 **macOS / Linux / Windows**。它将高性能编辑引擎、**Multi-LSP 与 IDE 级辅助体验**、**Remote-SSH 远程开发与端口转发**、**项目后台守护进程**、**真实 PTY/ConPTY 多会话终端** 以及 **安全沙箱插件生态** 融为一体。
+SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二进制开箱即用，覆盖 **macOS / Linux / Windows**。它将高性能编辑引擎、**Multi-LSP 与 IDE 级辅助体验**、**项目后台守护进程** 以及 **真实 PTY/ConPTY 多会话终端** 融为一体。
 
 > 需要内置 Native Coding Agent、ACP 客户端、多路 ADE 工作台与多文件 Agent Diff 审阅流的用户，请使用独立拆分的姊妹项目 **[SunADE](https://github.com/Sunmedalia/SunADE)**。
 
@@ -13,7 +13,7 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二�
 
 ![SunBook 工作区：Explorer、文件标签和代码高亮](docs/images/workbench.png)
 
-[核心能力](#核心能力) · [安装与更新](#安装) · [快速上手](#快速上手) · [现代编辑与 Multi-LSP](#现代编辑与-multi-lsp) · [后台守护进程](#后台守护进程) · [Remote-SSH 与端口转发](#remote-ssh-远程开发) · [Git 工作流](#git-对比与工作流) · [内置终端](#内置终端) · [插件与商店](#插件与商店) · [主题与排版](#主题排版与图标) · [快捷键](#常用快捷键) · [配置](#配置与可选依赖) · [User Guide (EN)](docs/usage.md)
+[核心能力](#核心能力) · [安装与更新](#安装) · [快速上手](#快速上手) · [现代编辑与 Multi-LSP](#现代编辑与-multi-lsp) · [后台守护进程](#后台守护进程) · [Git 工作流](#git-对比与工作流) · [内置终端](#内置终端) · [主题与排版](#主题排版与图标) · [快捷键](#常用快捷键) · [配置](#配置与可选依赖) · [User Guide (EN)](docs/usage.md)
 
 ---
 
@@ -22,14 +22,12 @@ SunBook 是用纯 Go（零 CGO）编写的现代终端代码编辑器，单二�
 | 领域 | 亮点能力 |
 | --- | --- |
 | **现代编辑与视口增强** | AVL Piece Tree + 纯 Go 增量 Tree-sitter（11 种语言，最大 16 MiB）+ `.editorconfig`；非阻塞右上角浮动查找/替换（`Ctrl+F`/`Ctrl+H`、正则实时预览、多光标全选 `Alt+Enter`）、**Tree-sitter Sticky Scroll**、**滚动条 Overview Ruler**、软换行（`Alt+Z`）、代码折叠、多光标、嵌套分屏、自动配对与会话恢复 |
-| **Multi-LSP 与工具链** | 支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
-| **Remote-SSH 远程开发** | 复用本机 OpenSSH 与 `~/.ssh/config` 自动部署同版本服务端；本地流畅渲染、远端执行文件/搜索/Git/LSP/PTY；支持事件驱动 **Remote File Watcher**（`watch.v1`）与 **通用 TCP 端口转发 / 远端端口自动探测**（`FORWARDED PORTS` / `DETECTED PORTS`） |
-| **后台守护进程** | macOS/Linux 默认按项目目录后台驻留：`Ctrl+Q` 可选 **Keep in background** 保留标签、未保存草稿、运行中终端、端口转发、LSP 与插件；再次运行 `sunbook` 自动重连或跨终端无缝接管，子目录启动自动展开高亮定位 |
+| **Multi-LSP 与工具链** | 开箱内置 Go (`gopls`)、Python (`pyright`/`basedpyright`/`pylsp`)、TS/JS (`typescript-language-server`)、Rust (`rust-analyzer`)、C/C++ (`clangd`)、Java (`jdtls`)；支持 **LSP 3.17 Snippets Tabstop**（占位符、镜像多光标、`${1|a,b|}` 选择器）、**Multi-LSP** 单文件多服务聚合、**6 层分层工具解析**与隔离式托管安装器、内置纯 Go Markdown 格式化与声明式外部格式化（`formatters`）、视口 Inlay Hints、`$/progress` 状态栏进度、符号高亮（`documentHighlight`）、实现/类型定义跳转（`Ctrl+K I`/`Ctrl+K T`） |
+| **后台守护进程** | macOS/Linux 默认按项目目录后台驻留：`Ctrl+Q` 可选 **Keep in background** 保留标签、未保存草稿、运行中终端与 LSP；再次运行 `sunbook` 自动重连或跨终端无缝接管，子目录启动自动展开高亮定位 |
 | **Git 对比与工作流** | 实时边栏变更标记（`▎`/`▁`）、变更块跳转（`Alt+]`/`Alt+[`）、Inline Blame；双栏语法高亮对比 + 词级行内差异 + Hunk 级暂存/丢弃（`s`/`r`）；内置分支、Stash 与可展开目录树的 Git Log |
 | **内置终端与网页复制** | 真实 PTY（Unix PTY / Windows ConPTY）、Kitty/`modifyOtherKeys`、主题色同步、多会话与 AI Agent 识别、浮动输出搜索、`file:line` 点击跳转；提供 **Select Mode**、有界 **Content Copy Mode**（`Alt+M`）与面向无 OSC 52 网页终端的无边框 **Native Copy Sheet**（`Alt+C`） |
-| **安全沙箱插件与商店** | 两栏式 GitHub 插件商店（按 OS/架构自动识别零依赖原生 Go 二进制，覆盖 macOS / Linux / Windows，支持 `gh-proxy` 与 SemVer 一键安全更新）；支持 macOS Seatbelt / Linux Landlock / Windows Job Object 隔离，内置 6 款官方插件与 3 款声明式 LSP 插件 |
 | **文件浏览与搜索** | Explorer 支持路径过滤、语义目录与自适应图标、Git 状态徽标、重命名（`F2`）/移动/复制/安全删除与 **Trust & Edit / Read-Only** 工作区信任；`Ctrl+P` 宽屏实时预览；工作区搜索优先 `rg`、内置零依赖 Go RE2 自动兜底，支持带预览确认的批量替换 |
-| **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、38 项配置就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
+| **设置、主题、排版与保存** | 全窗格 **Settings 工作区标签页**（`⚙ Settings ×`，6 大分类、就地编辑、跨分类实时搜索、`• Modified` 过滤与 `Split JSON`/`Reload`/`Doctor` 快捷操作）；18 套深浅主题（含 Auto / Terminal Default）、6 套 Font Display 排版预设与 `auto` 自适应图标，均支持宽屏分栏实时预览；保留 UTF-8 BOM、LF/CRLF 与原始权限，原子保存并检测磁盘冲突 |
 
 本版新增功能和升级说明见 [v0.6.8 发布说明](docs/releases/v0.6.8.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -106,19 +104,17 @@ make build
 ```sh
 sunbook .                                       # 打开当前工作区（macOS/Linux 默认启用项目守护进程）
 sunbook path/to/main.go                         # 打开文件，以其父目录作为工作区
-sunbook --remote ssh://user@host/path/to/repo    # 通过 SSH 连接远程主机（自动部署 server）
-sunbook ssh://devbox/srv/app                    # 快捷 URI 形式（读取 ~/.ssh/config 别名）
-sunbook --list-daemons                          # 查看运行中的后台守护进程（含终端/端口状态）
+sunbook --list-daemons                          # 查看运行中的后台守护进程（含终端状态）
 sunbook --kill-daemon .                         # 停止当前项目守护进程（有未保存修改时拒绝）
 sunbook --no-daemon .                           # 直接在前台运行，不启用后台守护进程
 sunbook --no-session .                          # 独立前台会话，不恢复/覆盖工作区会话或复用守护进程
 sunbook --config config.json .                  # 使用指定配置文件启动
-sunbook --doctor                                # 检查工具链、LSP、插件沙箱与终端图标能力
+sunbook --doctor                                # 检查工具链、LSP 与终端图标能力
 ```
 
-建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 以全窗格标签页打开 38 项配置管理面板（支持 6 大分类、`/` 搜索与就地修改），右上角 **Help** 随时查看快捷键，`F1` 打开包含所有操作的命令面板。
+建议使用支持 UTF-8、真彩色和鼠标事件的终端。左下角 **⚙ Settings** 以全窗格标签页打开配置管理面板（支持 6 大分类、`/` 搜索与就地修改），右上角 **Help** 随时查看快捷键，`F1` 打开包含所有操作的命令面板。
 
-- **工作区信任与只读保护**：点击顶部 **Open** 或按 `Ctrl+O` 打开文件/文件夹（`Ctrl+Enter` / `Alt+Enter` 切换目录）。打开未信任目录时弹出 **Trust & Edit** / **Open Read-Only** 确认：只读模式禁止写盘、自动启动 Git/LSP/格式化与写回插件，状态栏优先显示可点击 `READ-ONLY` 徽标随时升级信任。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理。
+- **工作区信任与只读保护**：点击顶部 **Open** 或按 `Ctrl+O` 打开文件/文件夹（`Ctrl+Enter` / `Alt+Enter` 切换目录）。打开未信任目录时弹出 **Trust & Edit** / **Open Read-Only** 确认：只读模式禁止写盘、自动启动 Git/LSP 与外部格式化，状态栏优先显示可点击 `READ-ONLY` 徽标随时升级信任。可通过 `F1 → Workspace: Manage Trusted Folders…` 管理。
 - **快速打开与只读预览标签**：`Ctrl+P` 模糊查找文件（支持 `file:line:column`），宽终端（≥ 100 列）下 `Ctrl+P`、`Ctrl+Shift+O` 和 `Shift+F12` 自动在右侧展示语法高亮实时预览。Explorer 单击以斜体**只读预览**标签打开，再次点击或按回车转为可编辑常驻标签。
 - **文件管理与工作区替换**：`Ctrl+N` 创建文件（`Tab` 或末尾 `/` 切文件夹）、`Ctrl+Shift+N` 新建多级目录、`F2` 重命名（同步更新已打开标签）、`F1 → Explorer: Move / Copy Selected…` 安全移动/复制、`Delete` 安全删除；`F1 → Search: Replace in Workspace…` 支持字面/正则批量替换并先预览确认。
 - **自由布局与会话恢复**：拖动侧边栏/面板/对比分割线调整尺寸，拖动标签排序或拖至编辑区边缘分屏；`Ctrl+K \` / `Ctrl+K -` 支持任意嵌套分屏；正常退出自动保存并恢复标签、分屏与光标位置。
@@ -137,8 +133,8 @@ sunbook --doctor                                # 检查工具链、LSP、插件
   - 支持延迟 `completionItem/resolve` 自动补全导入（单步 Undo 合并）、视口防抖 **Inlay Hints**、状态栏 `$/progress` 索引进度动画、光标停留 150ms 自动 **Document Highlight**、转到实现（`Ctrl+K I`）与类型定义（`Ctrl+K T`）、Markdown 悬浮卡片（`Alt+H`）、参数签名（`Alt+Shift+H`）、快速修复（`Alt+.`）与行内虚拟诊断。
 - **Multi-LSP、6 层工具链解析与外部格式化**：
   - 支持同一文件绑定多个语言服务器（如 Python 同时运行 `pyright` + `ruff`），支持按 `extensions`/`fileNames`/`priority`/`disabledCapabilities` 路由、分区诊断与多服务扇出聚合。
-  - 统一 **6 层工具解析**（显式配置 → 项目 `.venv`/`node_modules/.bin` → `extraPaths` → 进程/附着客户端 `$PATH` → SunBook 托管目录 → 登录 Shell 与 `uv`/`pyenv`/`conda`/`mise`/`nvm`/`pnpm`/`go`/`cargo`/Homebrew/Scoop/Mason 常见目录），并在 **F1 → Tools: Manage Language Servers & Tools…** 提供隔离式一键安装器（支持本地与 Remote-SSH）。
-  - 支持声明式外部格式化管线（`formatters` / `formatByLanguage`），兼容本地与 Remote-SSH 可取消格式化（`format.external` / `format.cancel`）。
+  - 统一 **6 层工具解析**（显式配置 → 项目 `.venv`/`node_modules/.bin` → `extraPaths` → 进程/附着客户端 `$PATH` → SunBook 托管目录 → 登录 Shell 与 `uv`/`pyenv`/`conda`/`mise`/`nvm`/`pnpm`/`go`/`cargo`/Homebrew/Scoop/Mason 常见目录），并在 **F1 → Tools: Manage Language Servers & Tools…** 提供隔离式一键安装器。
+  - 内置纯 Go Markdown 文档格式化（`Alt+Shift+F` 自动对齐表格、规范标题/列表/任务复选框并保护代码块、Front Matter 与注释），同时支持声明式外部格式化管线（`formatters` / `formatByLanguage`）。
 
 ---
 
@@ -146,25 +142,9 @@ sunbook --doctor                                # 检查工具链、LSP、插件
 
 在 macOS 和 Linux 上，打开本地项目时默认启动或附着到按项目目录隔离的后台守护进程，离开终端后持续保留全部编辑现场：
 
-- **优雅驻留与完整退出**：按 `Ctrl+Q` 打开 **Exit SunBook**，可选 **Keep in background**（默认，断开终端但后台保留标签、未保存草稿、终端、端口转发、LSP 与插件）、**Quit completely**（未保存检查后彻底停止）或 **Cancel**；意外关闭终端或 SSH 断线时自动转入后台。
+- **优雅驻留与完整退出**：按 `Ctrl+Q` 打开 **Exit SunBook**，可选 **Keep in background**（默认，断开终端但后台保留标签、未保存草稿、终端与 LSP）、**Quit completely**（未保存检查后彻底停止）或 **Cancel**；意外关闭终端或 SSH 断线时自动转入后台。
 - **智能重连、接管与子目录定位**：同目录再次运行 `sunbook` 自动重连或跨终端无缝接管；从子目录启动自动附着到最近父项目守护进程并在 Explorer 中展开高亮定位该子目录。
-- **CLI 与面板管理**：支持 `sunbook --list-daemons`、`sunbook --kill-daemon [dir]`、`sunbook --kill-all-daemons`（有未保存修改时拒绝，`--force` 强制），以及 `F1 → Session: Manage Background Daemons…`。空闲关闭与自更新重启会自动保护活跃终端、未保存草稿与转发端口。
-
----
-
-## Remote-SSH 远程开发
-
-本机装有 OpenSSH 时，可通过活动栏 **Remote**（`Ctrl+Shift+R`）、状态栏 `><` 徽标、`F1 → Remote-SSH: Connect to Host…` 或命令行连接远程 Linux / macOS 主机：
-
-```sh
-sunbook ssh://devbox/srv/app
-sunbook --remote ssh://alice@example.org:2222/home/alice/app
-```
-
-- **自动部署与原生 OpenSSH 鉴权**：自动探测远端 OS/架构（`linux`/`darwin` × `amd64`/`arm64`），在远端 `~/.sunbook-server/bin/<build-id>/sunbook` 安装或复用同版本无头服务端（默认 `auto` 策略支持远端下载 + SHA-256 校验与本机上传兜底）；原生复用 `~/.ssh/config`（`Include`、`ProxyJump`、`IdentityFile`、`ControlMaster`），密码、私钥口令与主机指纹均通过 `SSH_ASKPASS` 在 TUI 弹窗内安全完成（Windows 客户端亦完整支持远端 POSIX 路径语义）。
-- **事件驱动远端文件监听（Remote Watcher）**：经 `watch.v1` 能力协商在远端运行事件驱动文件监听与限流折叠，断线重连后自动恢复订阅并将健康态轮询降频至 30s（后台 60s），驱动编辑器重载、Git/文件树刷新与 LSP 同步。
-- **通用 TCP 端口转发与自动探测**：基于复用通道 `net.dial`（支持半关闭与即时释放，即使 SSH 禁用 `AllowTcpForwarding` 亦可工作），本地严格绑定 `127.0.0.1`、冲突自动回退、重连保持端口并按主机持久化（`ssh.hosts.<host>.forwardedPorts`）；内置 Linux `/proc/net/tcp{,6}` 与 macOS `lsof` 远端监听端口探测（`ssh.autoForwardPorts`: `"off" | "notify" | "auto"`），在 Remote 侧栏（`FORWARDED PORTS` / `DETECTED PORTS`）与状态栏 `Ports` 徽标集中管理。
-- **本地编辑 + 远端全套开发工具**：界面渲染、语法高亮、主题排版、剪贴板与沙箱插件运行在本地；文件系统、搜索/替换、Git、Multi-LSP、外部格式化、托管工具安装与 PTY 终端全部运行在远端，支持按主机隔离插件配置与远端系统监控。
+- **CLI 与面板管理**：支持 `sunbook --list-daemons`、`sunbook --kill-daemon [dir]`、`sunbook --kill-all-daemons`（有未保存修改时拒绝，`--force` 强制），以及 `F1 → Session: Manage Background Daemons…`。空闲关闭与自更新重启会自动保护活跃终端与未保存草稿。
 
 ---
 
@@ -190,37 +170,9 @@ sunbook --remote ssh://alice@example.org:2222/home/alice/app
 - **多会话、查找与代码跳转**：顶栏下拉列表展示实时标题、识别出的 AI Agent 徽标、工作目录及后台响铃提醒（支持 `d` 关闭、`F2` 重命名、`n` 新建、退出后 `Enter`/`r` 原地重启）；支持滚动条历史锚定、右上角浮动 **Find** 历史搜索以及 `Alt+Click` / `Ctrl+Click` 跳转 `file:line:col`。
 - **原生选区与子 TUI Select Mode**：常规终端输出支持原生鼠标拖选/双击/三击、`Ctrl+Shift+C/V`、右键复制粘贴与 OSC 52（含 `tmux`/`screen` DCS 透传与守护进程隔离）。当 `vim`/`tmux`/AI Agent 等全屏子 TUI 开启鼠标上报时，顶栏自动显示 **Select**（或按 `Ctrl+Shift+C`）进入面板内 **Select Mode** 支持鼠标与键盘选区复制。
 - **网页终端复制增强（`Alt+M` / `Alt+C` / `Alt+Shift+M`）**：
-  - **有界内容复制模式（`Alt+M`）**：严格限定在编辑器、终端、预览、Git Diff 或 Problems 内容框内拖选/双击/三击自动复制，同时保留侧边栏/标签/按钮正常可点击。
+  - **有界内容复制模式（`Alt+M`）**：严格限定在编辑器、终端、Git Diff 或 Problems 内容框内拖选/双击/三击自动复制，同时保留侧边栏/标签/按钮正常可点击。
   - **无边框原生复制画布（Native Copy Sheet，`Alt+C` 或 Copy Mode 下按 `n`）**：针对屏蔽 OSC 52 的网页 SSH 终端（如阿里云 Workbench），临时隐藏边栏行号并关闭鼠标上报，从第 0 列纯净渲染选区或最近复制内容供浏览器原生拖选复制（支持 **Settings → Copy Mode Native Sheet…** 设为 `unconfirmed` 自动弹出）。
   - **全局鼠标开关（`Alt+Shift+M`）**：临时关闭/恢复整程序鼠标捕获（跨运行中实例与守护进程实时同步）。
-
----
-
-## 插件与商店
-
-按 `Ctrl+Shift+X` 打开 **Plugins** 侧边栏（支持健康摘要、`/` 实时过滤与单键快捷操作）：
-
-- **两栏式 Plugin Store 与一键安全更新**：点击 **Store…** 或 `F1 → Plugins: Browse Store…` 浏览官方插件商店（`All` / `Avail` / `Inst` / `Upd`，支持 `gh-proxy` 加速）。商店按当前 `GOOS/GOARCH` 自动匹配零依赖原生 Go 二进制（覆盖 macOS / Linux / Windows，Windows ARM64 自动回退 AMD64，无需 Python），支持 SemVer 一键安全更新（SHA-256 校验、原子替换、失败回滚、保留 `.plugin-settings.json` 并重新审核权限）。
-- **多层安全沙箱**：插件默认禁用，经权限审核后启用；文本修改经 Hunk 预览确认并可一次撤销；macOS 强制 Seatbelt、Linux（≥ 5.13）启用 Landlock LSM、Windows 采用 Job Object 进程树与环境隔离（界面明确标注 `process` 边界）；代码或清单变动自动要求重新审核。
-
-### 官方插件
-
-官方原生 Go 插件源码位于 `plugins/`（基于零第三方库 [sdk/go](sdk/go)），同时在 `examples/` 保留 Python 3.9+ 参考实现；商店另提供 3 款声明式 LSP 插件（[Rust](plugins/lsp-rust) / [C/C++](plugins/lsp-clangd) / [Java](plugins/lsp-java)）：
-
-| 插件 | 核心能力 | 所需权限 |
-| --- | --- | --- |
-| [AI Complete](plugins/ai-complete) | 行内幽灵文本代码补全（自动识别 FIM / Chat，支持本地 Ollama 与云端 OpenAI 兼容接口及可选 SSH 内网代理） | `completion.inline`、`network` |
-| [AI Explain](plugins/ai-explain) | 整文件或选区 AI 解释，在源码右侧显示独立只读分屏并自动后台轮询，支持连接与 Prompt 测试 | `document.read`、`network` |
-| [Send to Terminal](plugins/send-to-terminal) | 将选区、`@file:L1-L2` 引用或整文件一键发送到内置终端或运行中 AI Agent（按 `posix`/`powershell`/`cmd` 自动转义，右上角提供 **Send** 快捷按钮） | `document.read`、`terminal.write` |
-| [System Monitor](plugins/system-monitor) | 状态栏常驻 CPU/内存/磁盘监控（兼容本地与 Remote-SSH），点击弹出右下角 Popover 仪表盘（含每核 CPU 与 Top 3 进程） | 零权限（远程监控需 `system.metrics`） |
-| [Markdown Tools](plugins/markdown-tools) | Markdown 格式化、右侧实时阅读/源码分屏预览（支持双向同步滚动）、目录更新与待办切换 | `document.read`、`document.edit` |
-| [Text Tools](plugins/text-tools) | 统计字数与选区大写转换（支持多选区、中文与 Emoji），修改经预览确认并可一次撤销 | `document.read`、`document.edit` |
-
-插件开发规范（API v1、`terminal.write.v1`、`popover.v1`、`statusbar.v1`、`settings.v1` 等）见 [插件开发文档](docs/plugins.md)。本地自检：
-
-```sh
-go run ./cmd/sunbook --check-plugin examples/text-tools
-```
 
 ---
 
@@ -253,7 +205,7 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 | `Ctrl+P` / `Ctrl+O` | 快速打开（宽屏实时预览） / 打开文件或文件夹 |
 | `Ctrl+N` / `Ctrl+Shift+N` / `Ctrl+W` | 新建文件（`Tab` 切文件夹） / 新建文件夹 / 关闭标签 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
-| `Ctrl+Shift+E` / `F` / `G` / `X` / `R` | Explorer / Search / Source Control / Plugins / Remote-SSH |
+| `Ctrl+Shift+E` / `F` / `G` | Explorer / Search / Source Control |
 | `Ctrl+B` / `Ctrl+J` / `F4` / `F6` | 侧边栏 / 底部面板 / 终端焦点 / 循环切换焦点 |
 | `Ctrl+\` / `Ctrl+K \` / `Ctrl+K -` | 切换分屏 / 向右拆分 / 向下拆分（`Ctrl+K` + 方向键/M/W 管理分屏） |
 | `Ctrl+K Ctrl+T` / `Ctrl+K Ctrl+F` / `Ctrl+K Z` | 选择主题 / 选择字体展示 / Zen 专注模式 |
@@ -306,7 +258,6 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
   "restoreSession": true,
   "mouseCapture": true,
   "terminalScrollback": 10000,
-  "ssh": { "serverDownload": "auto", "remoteWatcher": true, "autoForwardPorts": "notify" },
   "keybindings": { "f8": "language.format" }
 }
 ```
@@ -314,11 +265,10 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 | 可选工具 | 用途 |
 | --- | --- |
 | `git` | Source Control、Git Log、边栏变更标记与双栏对比 |
-| `ssh` | Remote-SSH 远程开发连接、自动部署与端口转发 |
 | `rg`（ripgrep，可选） | 加速工作区搜索与文件索引；未安装时自动回退内置 Go 引擎 |
-| `gopls` / `pyright-langserver` / `typescript-language-server` 等 | 语言服务（可在 `F1 → Tools: Manage Language Servers & Tools…` 一键托管安装） |
+| `gopls` / `pyright-langserver` / `typescript-language-server` / `rust-analyzer` / `clangd` / `jdtls` 等 | 语言服务（可在 `F1 → Tools: Manage Language Servers & Tools…` 一键托管安装） |
 | `ruff` / `prettier` / `gofmt` 等 | 外部格式化工具（通过 `formatters` / `formatByLanguage` 声明配置） |
-| `pbcopy` / `wl-copy` / `xclip` | macOS / Wayland / X11 系统剪贴板（Windows 使用原生 Win32 API；远端自动 OSC 52 回退） |
+| `pbcopy` / `wl-copy` / `xclip` | macOS / Wayland / X11 系统剪贴板（Windows 使用原生 Win32 API；SSH 终端自动 OSC 52 回退） |
 
 详细配置项、Multi-LSP 与各面板完整说明见 [User Guide (English)](docs/usage.md)。
 
@@ -329,16 +279,15 @@ go run ./cmd/sunbook --check-plugin examples/text-tools
 ```sh
 make build                  # 构建本机程序
 make build-windows          # 交叉构建 Windows x86-64 (sunbook.exe，含 PE VersionInfo)
-make build-plugins          # 构建当前平台原生 Go 官方插件
 make check                  # 竞态测试（go test -race ./...）与 go vet
-make smoke                  # Python SDK、后台守护进程、官方插件与真实 PTY 冒烟测试
+make smoke                  # 后台守护进程与真实 PTY 冒烟测试
 python3 scripts/package_release.py --version 0.6.8 --os darwin --arch arm64
 python3 scripts/package_release.py --version 0.6.8 --os windows --arch amd64
 python3 scripts/verify_release.py dist/*.tar.gz dist/*.zip
 ```
 
-[CI](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml) 在 Linux、macOS 和 Windows 上运行格式、依赖、测试、vet、原生插件握手与单文件包校验。推送 `vX.Y.Z` 标签将自动执行完整 CI、打包 5 平台压缩包、生成 `SHA256SUMS` 并读取 `docs/releases/<tag>.md` 发布 [GitHub Release](https://github.com/Sunmedalia/SunBook/releases)。
+[CI](https://github.com/Sunmedalia/SunBook/actions/workflows/ci.yml) 在 Linux、macOS 和 Windows 上运行格式、依赖、测试、vet 与单文件包校验。推送 `vX.Y.Z` 标签将自动执行完整 CI、打包 5 平台压缩包、生成 `SHA256SUMS` 并读取 `docs/releases/<tag>.md` 发布 [GitHub Release](https://github.com/Sunmedalia/SunBook/releases)。
 
 版本历史见 [CHANGELOG.md](CHANGELOG.md)，性能基准见 [docs/performance.md](docs/performance.md)。
 
-**支持范围与边界**：支持 macOS、Linux 与 Windows（x86-64，推荐 Windows 10 1809+ / Windows 11 搭配 Windows Terminal；Windows 默认前台独立模式，暂不支持项目后台守护进程与 OS 级文件系统沙箱）；暂不支持 DAP 调试与 Vim 模式。二进制及非 UTF-8 文件会拒绝打开；纯 Go Tree-sitter 增量语法高亮覆盖 11 种语言（最大 16 MiB），其余语言回退 Chroma（超过 2 MiB 关闭语法高亮，基础编辑仍可用）。
+**支持范围与边界**：支持 macOS、Linux 与 Windows（x86-64，推荐 Windows 10 1809+ / Windows 11 搭配 Windows Terminal；Windows 默认前台独立模式，暂不支持项目后台守护进程）；暂不支持 DAP 调试与 Vim 模式。二进制及非 UTF-8 文件会拒绝打开；纯 Go Tree-sitter 增量语法高亮覆盖 11 种语言（最大 16 MiB），其余语言回退 Chroma（超过 2 MiB 关闭语法高亮，基础编辑仍可用）。

@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/text"
 )
 
-const maxTerminalFindMatches = 5000
+const (
+	maxTerminalFindMatches = 5000
+	termFindRefreshDelay   = 80 * time.Millisecond
+)
 
 type termMatch struct {
 	Row      int
@@ -80,9 +84,20 @@ func (a *App) openTerminalFind() {
 }
 
 func (a *App) closeTerminalFind() {
+	a.termFindDue = zeroTime
 	if a.termFind != nil {
 		a.termFind = nil
 		a.invalidate()
+	}
+}
+
+func (a *App) scheduleTerminalFindRefresh() {
+	if a.termFind == nil || a.termFind.Query == "" {
+		a.termFindDue = zeroTime
+		return
+	}
+	if a.termFindDue.IsZero() {
+		a.termFindDue = time.Now().Add(termFindRefreshDelay)
 	}
 }
 
@@ -102,6 +117,7 @@ func (a *App) insertTerminalFind(s string) {
 }
 
 func (a *App) refreshTerminalFind(jump bool) {
+	a.termFindDue = zeroTime
 	f := a.termFind
 	if f == nil || a.term == nil || a.term.VT == nil {
 		return
@@ -239,6 +255,41 @@ func asciiLowerByte(c byte) byte {
 // indexFoldASCII finds lowerNeedle (already lowercased ASCII) inside ASCII hay
 // starting at start, with zero allocations.
 func indexFoldASCII(hay []byte, start int, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return start
+	}
+	limit := len(hay) - n
+	if start < 0 || start > limit {
+		return -1
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	for i := start; i <= limit; i++ {
+		c := hay[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if asciiLowerByte(hay[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// indexFoldASCIIString finds lowerNeedle (already lowercased ASCII) inside
+// ASCII hay starting at start without allocating a []byte copy.
+func indexFoldASCIIString(hay string, start int, lowerNeedle string) int {
 	n := len(lowerNeedle)
 	if n == 0 {
 		return start

@@ -149,8 +149,6 @@ func (a *App) scrollbarMouse(x, y int, pressed, fresh bool) bool {
 		}
 	case "diff":
 		a.comparison.Pane, a.focus = bar.Group, "diff"
-	case "pluginPreview":
-		a.focus = "markdown"
 	case "settingsList", "settingsDetail":
 		if bar.PaneID != 0 {
 			if p := a.findPane(bar.PaneID); p != nil {
@@ -187,16 +185,7 @@ func (a *App) moveScrollbar(bar contentScrollbar, y, grab int) {
 				v.Folds.Sync(v.Doc.Buffer)
 				v.Top = v.Folds.NextVisibleLine(v.Top, v.Doc.Buffer.LineCount())
 				v.TopSubRow = 0
-				if preview := a.pluginPreview(); preview != nil && p.ID == a.activeEditorID && preview.Outcome.doc == v.Doc {
-					a.syncMarkdownPreviewFromEditor(preview, false)
-				}
 			}
-		}
-		return
-	}
-	if bar.Kind == "pluginPreview" {
-		if preview := a.pluginPreview(); preview != nil {
-			a.onPluginPreviewScrolled(preview)
 		}
 		return
 	}

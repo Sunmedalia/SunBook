@@ -22,13 +22,44 @@ type diagnosticRow struct {
 	markerSeverity int
 }
 type diagnosticCache struct {
-	buffer     *text.Buffer
-	version    int
-	source     []lsp.Diagnostic
-	anchored   bool
-	serverRevs map[string]uint64
-	spans      []diagnosticSpan
-	rows       map[int]diagnosticRow
+	buffer          *text.Buffer
+	version         int
+	source          []lsp.Diagnostic
+	anchored        bool
+	serverRevs      map[string]uint64
+	spans           []diagnosticSpan
+	spansByFirst    []diagnosticSpan
+	maxSpanRowDelta int
+	rows            map[int]diagnosticRow
+}
+
+func (c *diagnosticCache) indexSpans() {
+	if len(c.spans) == 0 {
+		c.spansByFirst = nil
+		c.maxSpanRowDelta = 0
+		return
+	}
+	maxDelta := 0
+	sorted := true
+	for i, sp := range c.spans {
+		if d := sp.last - sp.first; d > maxDelta {
+			maxDelta = d
+		}
+		if i > 0 && c.spans[i-1].first > sp.first {
+			sorted = false
+		}
+	}
+	c.maxSpanRowDelta = maxDelta
+	if sorted {
+		c.spansByFirst = c.spans
+		return
+	}
+	byFirst := make([]diagnosticSpan, len(c.spans))
+	copy(byFirst, c.spans)
+	sort.SliceStable(byFirst, func(i, j int) bool {
+		return byFirst[i].first < byFirst[j].first
+	})
+	c.spansByFirst = byFirst
 }
 
 type diagMarkPayload struct {
@@ -84,6 +115,10 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 	if sameSource && c.version == d.Buffer.Version {
 		return c
 	}
+	if sameSource && len(source) == 0 && len(c.spans) == 0 {
+		c.version = d.Buffer.Version
+		return c
+	}
 
 	b := d.Buffer
 	// If the same published diagnostic batch is still active on the same buffer
@@ -98,7 +133,6 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 			source:   source,
 			anchored: true,
 			spans:    make([]diagnosticSpan, 0, len(marks)),
-			rows:     make(map[int]diagnosticRow),
 		}
 		for _, m := range marks {
 			payload, ok := m.Data.(diagMarkPayload)
@@ -116,6 +150,7 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 				diag:     payload.diag,
 			})
 		}
+		next.indexSpans()
 		a.diagnosticCache[d] = next
 		return next
 	}
@@ -128,7 +163,6 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 		source:   source,
 		anchored: b != nil && len(source) > 0,
 		spans:    make([]diagnosticSpan, 0, len(source)),
-		rows:     make(map[int]diagnosticRow),
 	}
 	var marks []text.Mark
 	if len(source) > 0 {
@@ -166,6 +200,7 @@ func (a *App) cachedDiagnostics(d *editor.Document) *diagnosticCache {
 			b.Marks().ClearNamespace(diagnosticMarkNamespace)
 		}
 	}
+	next.indexSpans()
 	a.diagnosticCache[d] = next
 	return next
 }
@@ -201,7 +236,6 @@ func (a *App) cachedPartitionedDiagnostics(d *editor.Document, uri string, bySer
 		version:    b.Version,
 		anchored:   b != nil,
 		serverRevs: make(map[string]uint64, len(keys)),
-		rows:       make(map[int]diagnosticRow),
 	}
 
 	for _, key := range keys {
@@ -277,27 +311,40 @@ func (a *App) cachedPartitionedDiagnostics(d *editor.Document, uri string, bySer
 		}
 		return next.spans[i].severity < next.spans[j].severity
 	})
+	next.indexSpans()
 	a.diagnosticCache[d] = next
 	return next
 }
 
 func (c *diagnosticCache) row(row int) diagnosticRow {
+	if c == nil || len(c.spansByFirst) == 0 {
+		return diagnosticRow{}
+	}
 	if r, ok := c.rows[row]; ok {
 		return r
 	}
-	// Bound the lazy row index, including documents with very long diagnostics.
-	if len(c.rows) >= 256 {
-		clear(c.rows)
-	}
+	minFirst := row - c.maxSpanRowDelta
+	startIdx := sort.Search(len(c.spansByFirst), func(i int) bool {
+		return c.spansByFirst[i].first >= minFirst
+	})
 	var r diagnosticRow
-	for _, span := range c.spans {
+	for i := startIdx; i < len(c.spansByFirst); i++ {
+		span := c.spansByFirst[i]
+		if span.first > row {
+			break
+		}
 		if span.first == row {
 			r.marker = true
 			r.markerSeverity = moreSevere(r.markerSeverity, span.severity)
 		}
-		if span.first <= row && row <= span.last {
+		if span.last >= row {
 			r.spans = append(r.spans, span)
 		}
+	}
+	if c.rows == nil {
+		c.rows = make(map[int]diagnosticRow, 32)
+	} else if len(c.rows) >= 256 {
+		clear(c.rows)
 	}
 	c.rows[row] = r
 	return r

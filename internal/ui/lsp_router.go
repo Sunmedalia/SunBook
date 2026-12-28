@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"sync"
 	"time"
 
@@ -267,15 +266,5 @@ func allSignatureTriggerChars(bindings []*docLSPBinding) []string {
 }
 
 func lspServerDisplayLabel(serverKey string) string {
-	if serverKey == "" {
-		return ""
-	}
-	if strings.HasPrefix(serverKey, "plugin:") {
-		rest := strings.TrimPrefix(serverKey, "plugin:")
-		if idx := strings.LastIndex(rest, "/"); idx >= 0 && idx+1 < len(rest) {
-			return rest[idx+1:]
-		}
-		return rest
-	}
 	return serverKey
 }

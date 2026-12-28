@@ -65,6 +65,19 @@ func Open(path string, source []byte) *Document {
 	if len(source) == 0 || len(source) > MaxFileBytes {
 		return nil
 	}
+	return openOwned(path, append([]byte(nil), source...))
+}
+
+// OpenOwned parses source without copying it; the caller transfers ownership of
+// source to the returned Document (and must not mutate source afterwards).
+func OpenOwned(path string, source []byte) *Document {
+	if len(source) == 0 || len(source) > MaxFileBytes {
+		return nil
+	}
+	return openOwned(path, source)
+}
+
+func openOwned(path string, buf []byte) *Document {
 	spec := lookupSpec(path)
 	if spec == nil {
 		return nil
@@ -75,7 +88,6 @@ func Open(path string, source []byte) *Document {
 	}
 	parser := gotreesitter.NewParser(lang)
 	parser.SetTimeoutMicros(5_000_000) // 5 s safety guard (avoids false timeouts on slow CPUs or -race)
-	buf := append([]byte(nil), source...)
 	tree, err := parser.Parse(buf)
 	if err != nil || tree == nil || tree.RootNode() == nil || tree.ParseStopReason() == gotreesitter.ParseStopTimeout {
 		if tree != nil {
@@ -149,6 +161,19 @@ func (d *Document) Update(edits []gotreesitter.InputEdit, newSource []byte) bool
 	if d == nil || len(newSource) > MaxFileBytes {
 		return false
 	}
+	var owned []byte
+	if len(newSource) > 0 {
+		owned = append([]byte(nil), newSource...)
+	}
+	return d.UpdateOwned(edits, owned)
+}
+
+// UpdateOwned incrementally reparses the document taking ownership of newSource
+// without making a defensive copy.
+func (d *Document) UpdateOwned(edits []gotreesitter.InputEdit, newSource []byte) bool {
+	if d == nil || len(newSource) > MaxFileBytes {
+		return false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(newSource) == 0 {
@@ -159,7 +184,7 @@ func (d *Document) Update(edits []gotreesitter.InputEdit, newSource []byte) bool
 		d.source = nil
 		return true
 	}
-	buf := append([]byte(nil), newSource...)
+	buf := newSource
 	var next *gotreesitter.Tree
 	var err error
 	if d.tree != nil && len(edits) > 0 {
@@ -314,7 +339,10 @@ func HighlightSource(path string, source []byte) ([]Span, bool) {
 	if !Supported(path) {
 		return nil, false
 	}
-	doc := Open(path, source)
+	if len(source) == 0 || len(source) > MaxFileBytes {
+		return nil, true
+	}
+	doc := openOwned(path, source)
 	if doc == nil {
 		return nil, true
 	}
@@ -460,14 +488,18 @@ func (d *Document) FoldRanges() []FoldRange {
 		}
 		startRow := int(n.StartPoint().Row)
 		endRow := int(n.EndPoint().Row)
-		if endRow > startRow && isFoldableNode(n.Type(d.lang)) {
+		// Single-line nodes cannot contain any multi-line foldable descendants.
+		if endRow <= startRow {
+			return
+		}
+		if isFoldableNode(n.Type(d.lang)) {
 			if prev, ok := seen[startRow]; !ok || endRow > prev {
 				seen[startRow] = endRow
 			}
 		}
-		count := n.ChildCount()
+		count := n.NamedChildCount()
 		for i := 0; i < count; i++ {
-			walk(n.Child(i))
+			walk(n.NamedChild(i))
 		}
 	}
 	walk(d.tree.RootNode())

@@ -47,15 +47,15 @@ func TestFontDisplayPickerShortcutSettingsFilterApplyPersistAndCancel(t *testing
 	a.typeInput("unsaved 排版 draft ✨")
 	doc, head := a.view().Doc, a.view().Head()
 
-	// Verify Settings preserves 0..5 and exposes Font Display at index 6.
+	// Verify Settings preserves 0..3 and exposes Font Display at index 4.
 	clickCommand(t, a, "app.settings")
-	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < 7 {
+	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < 5 {
 		t.Fatalf("unexpected Settings tab: %+v", a.settingsTab)
 	}
-	if a.settingsTab.AllEntries[6].Label != "Font Display…" || a.settingsTab.AllEntries[6].Detail != "Standard" {
-		t.Fatalf("Settings[6] = %+v, want Font Display… / Standard", a.settingsTab.AllEntries[6])
+	if a.settingsTab.AllEntries[4].Label != "Font Display…" || a.settingsTab.AllEntries[4].Detail != "Standard" {
+		t.Fatalf("Settings[4] = %+v, want Font Display… / Standard", a.settingsTab.AllEntries[4])
 	}
-	a.settingsTab.Selected = 6
+	a.settingsTab.Selected = 4
 	a.key(tcell.NewEventKey(tcell.KeyEnter, "", 0))
 	if a.modal == nil || a.modal.Title != "Font Display" || len(a.modal.Visible) != len(config.FontDisplayPresets()) {
 		t.Fatalf("Settings did not open Font Display picker: %+v", a.modal)
@@ -115,8 +115,8 @@ func TestFontDisplayPickerShortcutSettingsFilterApplyPersistAndCancel(t *testing
 
 	// Reopening Settings reflects the new current label.
 	clickCommand(t, a, "app.settings")
-	if a.settingsTab.AllEntries[6].Detail != "Editorial Italic" {
-		t.Fatalf("Settings detail = %q, want Editorial Italic", a.settingsTab.AllEntries[6].Detail)
+	if a.settingsTab.AllEntries[4].Detail != "Editorial Italic" {
+		t.Fatalf("Settings detail = %q, want Editorial Italic", a.settingsTab.AllEntries[4].Detail)
 	}
 	a.closeSettingsTab()
 

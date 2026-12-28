@@ -459,3 +459,119 @@ func TestExternalFormatterEOFAppendNewlineEndToEnd(t *testing.T) {
 		t.Fatalf("buffer after EOF-append format = %q, want %q", got, "x = 1\\n")
 	}
 }
+
+func TestNativeMarkdownFormatOutOfTheBoxAndUndo(t *testing.T) {
+	a, _ := testApp(t)
+	mdPath := filepath.Join(a.root, "README.md")
+	orig := "# Title ###\nBody  \n* item\n- [X] done\n"
+	if err := os.WriteFile(mdPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(mdPath); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+
+	// Native Markdown formatting runs synchronously out-of-the-box without external formatters or LSP.
+	a.format()
+	want := "# Title\n\nBody  \n- item\n- [x] done\n"
+	if got := d.Buffer.String(); got != want {
+		t.Fatalf("native Markdown format = %q, want %q", got, want)
+	}
+
+	// Running format again reports already formatted without disturbing undo history.
+	a.message = ""
+	a.format()
+	if !strings.Contains(a.message, "already formatted") {
+		t.Fatalf("expected already-formatted message, got %q", a.message)
+	}
+
+	// Single Undo restores exact original text.
+	if !a.view().Undo(false) {
+		t.Fatal("Undo failed")
+	}
+	if got := d.Buffer.String(); got != orig {
+		t.Fatalf("after single Undo = %q, want %q", got, orig)
+	}
+
+	// Even in an untrusted writable buffer, native in-process Markdown formatting
+	// executes without spawning external tools, while Read-Only buffers stay blocked.
+	a.cfg.TrustedFolders = nil
+	a.sessionTrusted = nil
+	a.format()
+	if got := d.Buffer.String(); got != want {
+		t.Fatalf("native Markdown format in writable untrusted folder = %q, want %q", got, want)
+	}
+	a.setReadOnly(true)
+	insertSource(a, orig)
+	a.format()
+	if got := a.view().Doc.Buffer.String(); got != orig {
+		t.Fatalf("read-only mode should block native Markdown mutation, got %q", got)
+	}
+}
+
+func TestNativeMarkdownFormatUnclosedFenceReportsErrorWithoutMutation(t *testing.T) {
+	a, _ := testApp(t)
+	mdPath := filepath.Join(a.root, "draft.markdown")
+	orig := "# Draft\n```go\nfunc main() {}\n"
+	if err := os.WriteFile(mdPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(mdPath); err != nil {
+		t.Fatal(err)
+	}
+	a.format()
+	if a.view().Doc.Buffer.String() != orig {
+		t.Fatalf("expected buffer unchanged on fence error, got %q", a.view().Doc.Buffer.String())
+	}
+	if !strings.Contains(a.message, "fenced code block") {
+		t.Fatalf("expected fenced code block warning, got %q", a.message)
+	}
+}
+
+func TestNativeMarkdownFormatRespectsExternalOverrideAndFallback(t *testing.T) {
+	a, _ := testApp(t)
+	mdPath := filepath.Join(a.root, "notes.md")
+	orig := "# Title\n* item\n"
+	if err := os.WriteFile(mdPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.open(mdPath); err != nil {
+		t.Fatal(err)
+	}
+	d := a.view().Doc
+
+	// 1. Configured external formatter overrides native Markdown formatter.
+	a.cfg.Formatters["upper"] = helperFormatterConfig(t, "upper", nil)
+	a.cfg.FormatByLang["markdown"] = config.FormatRule{
+		Formatters:  []string{"upper"},
+		Mode:        "first_available",
+		LSPFallback: "fallback",
+	}
+	a.format()
+	waitUpdates(t, a, func() bool { return d.Buffer.String() == strings.ToUpper(orig) })
+
+	// 2. Missing external formatter with default lspFallback="fallback" falls back to native Markdown formatter.
+	insertSource(a, orig)
+	a.cfg.Formatters["missing_md"] = config.FormatterConfig{Command: "missing-sunbook-md-fmt-xyz"}
+	a.cfg.FormatByLang["markdown"] = config.FormatRule{
+		Formatters:  []string{"missing_md"},
+		Mode:        "first_available",
+		LSPFallback: "fallback",
+	}
+	a.format()
+	wantNative := "# Title\n\n- item\n"
+	waitUpdates(t, a, func() bool { return d.Buffer.String() == wantNative })
+
+	// 3. Explicit disable rule (formatters:[], lspFallback:"never") disables formatting for markdown.
+	insertSource(a, orig)
+	a.cfg.FormatByLang["markdown"] = config.FormatRule{
+		Formatters:  []string{},
+		LSPFallback: "never",
+	}
+	a.message = ""
+	a.format()
+	if d.Buffer.String() != orig || !strings.Contains(a.message, "Formatting disabled") {
+		t.Fatalf("expected disabled formatting for markdown, buf=%q msg=%q", d.Buffer.String(), a.message)
+	}
+}

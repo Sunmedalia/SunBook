@@ -111,7 +111,7 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 	// 4. Action icons across nerd / unicode / ascii.
 	actionIDs := []struct{ id, label string }{
 		{"activity.explorer", "Explorer"}, {"activity.search", "Search"}, {"activity.git", "Git"},
-		{"activity.plugins", "Plugins"}, {"activity.remote", "Remote"}, {"app.settings", "Settings"},
+		{"app.settings", "Settings"},
 		{"file.new", "New"}, {"file.newFolder", "New Folder"}, {"file.open", "Open"},
 		{"file.save", "Save"}, {"search.find", "Find"}, {"edit.undo", "Undo"}, {"edit.redo", "Redo"},
 		{"view.split", "Split"}, {"view.showTerminal", "Terminal"}, {"app.commands", "More"},
@@ -122,11 +122,7 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 		{"terminal.copy", "Copy"}, {"terminal.copyScreen", "Copy Screen"}, {"terminal.paste", "Paste"},
 		{"terminal.selectMode", "Select"}, {"terminal.selectMode", "Select On"},
 		{"terminal.toggleShortcuts", "Keys"}, {"terminal.toggleShortcuts", "Keys Off"},
-		{"view.panelDock", "Bottom"}, {"plugins.manage", "Plugins"}, {"plugins.store", "Store"},
-		{"plugins.run", "Run"}, {"plugins.selectedToggle", "Disable"}, {"plugins.selectedToggle", "Enable"},
-		{"plugins.selectedLogs", "Logs"}, {"plugins.previewApply", "Format"},
-		{"plugins.previewApply", "Refresh"}, {"plugins.previewToggle", "Source"},
-		{"plugins.previewCopy", "Copy"}, {"git.branches", "Branches"}, {"git.refresh", "Refresh"},
+		{"view.panelDock", "Bottom"}, {"git.branches", "Branches"}, {"git.refresh", "Refresh"},
 		{"git.commit", "Commit"}, {"git.history", "Log"}, {"git.stage", "Stage"},
 		{"git.unstage", "Unstage"}, {"git.selectedDiff", "Diff"}, {"git.toggleLog", "^"},
 		{"git.toggleLog", "v"}, {"search.run", "Go"}, {"search.stop", "Stop"},
@@ -161,9 +157,6 @@ func TestIconGlyphSafetyAndWidthInvariants(t *testing.T) {
 	}
 	if a.actionIconForMode("unicode", "edit.undo", "Undo") == a.actionIconForMode("unicode", "git.history", "Log") {
 		t.Fatal("unicode edit.undo and git.history still share the same glyph")
-	}
-	if a.actionIconForMode("unicode", "file.newFolder", "New Folder") == a.actionIconForMode("unicode", "plugins.store", "Store") {
-		t.Fatal("unicode file.newFolder and plugins.store still share the same glyph")
 	}
 }
 

@@ -1,13 +1,11 @@
 package ui
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"sunbook/internal/text"
 )
@@ -142,15 +140,8 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 	if candidate == "" {
 		return ""
 	}
-	remote := a.isRemote()
 	if rest, ok := a.splitHomePrefix(candidate); ok {
-		var home string
-		if remote {
-			home = a.workspace().Target().Home
-		} else if h, err := os.UserHomeDir(); err == nil {
-			home = h
-		}
-		if home != "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			candidate = a.pathJoin(home, rest)
 		}
 	}
@@ -159,15 +150,6 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 			return ""
 		}
 		clean := a.pathClean(p)
-		if remote {
-			ctx, cancel := context.WithTimeout(a.ctx, 1500*time.Millisecond)
-			st, err := a.workspace().Stat(ctx, clean)
-			cancel()
-			if err != nil || !st.IsRegular {
-				return ""
-			}
-			return clean
-		}
 		st, err := os.Stat(clean)
 		if err != nil || !st.Mode().IsRegular() {
 			return ""
@@ -191,7 +173,7 @@ func (a *App) resolveTerminalPath(tab *terminalTab, candidate string) string {
 	}
 	// Strip git diff a/ or b/ prefixes as a fallback.
 	hasGitPrefix := strings.HasPrefix(candidate, "a/") || strings.HasPrefix(candidate, "b/") ||
-		(!remote && (strings.HasPrefix(candidate, `a\`) || strings.HasPrefix(candidate, `b\`)))
+		strings.HasPrefix(candidate, `a\`) || strings.HasPrefix(candidate, `b\`)
 	if hasGitPrefix {
 		trimmed := candidate[2:]
 		for _, base := range bases {

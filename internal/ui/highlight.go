@@ -24,82 +24,142 @@ func applyFontAttr(attr config.FontAttr, base bool) bool {
 	}
 }
 
+type tokenStyleCacheKey struct {
+	base       tcell.Style
+	syntaxName string
+	font       config.FontDisplayStyle
+}
+
+type cachedTokenStyleTable struct {
+	mu              sync.RWMutex
+	base            tcell.Style
+	theme           *chroma.Style
+	terminalPalette bool
+	font            config.FontDisplayStyle
+	resolved        map[chroma.TokenType]tcell.Style
+}
+
+func (t *cachedTokenStyleTable) get(token chroma.TokenType) tcell.Style {
+	t.mu.RLock()
+	style, ok := t.resolved[token]
+	t.mu.RUnlock()
+	if ok {
+		return style
+	}
+	style = t.compute(token)
+	t.mu.Lock()
+	t.resolved[token] = style
+	t.mu.Unlock()
+	return style
+}
+
+func (t *cachedTokenStyleTable) compute(token chroma.TokenType) tcell.Style {
+	style := t.base
+	entry := t.theme.Get(token)
+	if entry.Colour.IsSet() {
+		style = style.Foreground(tcell.NewRGBColor(int32(entry.Colour.Red()), int32(entry.Colour.Green()), int32(entry.Colour.Blue())))
+	}
+	if t.terminalPalette {
+		style = t.base.Foreground(terminalTokenColor(token))
+	}
+	bold := entry.Bold == chroma.Yes
+	italic := entry.Italic == chroma.Yes
+	dim := false
+	underline := false
+	switch {
+	case token.InCategory(chroma.Comment):
+		italic = applyFontAttr(t.font.CommentItalic, italic)
+		dim = t.font.CommentDim
+	case token == chroma.KeywordType || token == chroma.NameClass || token == chroma.NameNamespace || token == chroma.NameBuiltinPseudo:
+		bold = applyFontAttr(t.font.TypeBold, bold)
+		italic = applyFontAttr(t.font.TypeItalic, italic)
+		underline = t.font.TypeUnderline
+	case token == chroma.NameFunction || token == chroma.NameFunctionMagic || token == chroma.NameBuiltin:
+		bold = applyFontAttr(t.font.FunctionBold, bold)
+	case token.InCategory(chroma.Keyword):
+		bold = applyFontAttr(t.font.KeywordBold, bold)
+		italic = applyFontAttr(t.font.KeywordItalic, italic)
+	case token == chroma.OperatorWord:
+		italic = applyFontAttr(t.font.OperatorItalic, italic)
+	case token.InCategory(chroma.Punctuation) || token.InCategory(chroma.Operator):
+		dim = t.font.PunctuationDim
+	}
+	if !t.font.AllowBold {
+		bold = false
+	}
+	if !t.font.AllowItalic {
+		italic = false
+	}
+	if bold {
+		style = style.Bold(true)
+	}
+	if italic {
+		style = style.Italic(true)
+	}
+	if dim {
+		style = style.Dim(true)
+	}
+	if underline {
+		style = style.Underline(tcell.UnderlineStyleDotted)
+	}
+	return style
+}
+
+var tokenStyleCache struct {
+	mu      sync.RWMutex
+	entries map[tokenStyleCacheKey]*cachedTokenStyleTable
+}
+
+func getTokenStyleTable(base tcell.Style, syntaxName string, font config.FontDisplayStyle) *cachedTokenStyleTable {
+	if syntaxName == "" {
+		syntaxName = "github-dark"
+	}
+	key := tokenStyleCacheKey{base: base, syntaxName: syntaxName, font: font}
+	tokenStyleCache.mu.RLock()
+	tbl := tokenStyleCache.entries[key]
+	tokenStyleCache.mu.RUnlock()
+	if tbl != nil {
+		return tbl
+	}
+	terminalPalette := syntaxName == "terminal-dark" || syntaxName == "terminal-light"
+	lookupName := syntaxName
+	if terminalPalette {
+		lookupName = "github-dark"
+		if syntaxName == "terminal-light" {
+			lookupName = "github"
+		}
+	}
+	theme := styles.Get(lookupName)
+	if theme == nil {
+		theme = styles.Fallback
+	}
+	tbl = &cachedTokenStyleTable{
+		base:            base,
+		theme:           theme,
+		terminalPalette: terminalPalette,
+		font:            font,
+		resolved:        make(map[chroma.TokenType]tcell.Style, 32),
+	}
+	tokenStyleCache.mu.Lock()
+	if tokenStyleCache.entries == nil || len(tokenStyleCache.entries) >= 32 {
+		tokenStyleCache.entries = make(map[tokenStyleCacheKey]*cachedTokenStyleTable, 8)
+	}
+	if existing := tokenStyleCache.entries[key]; existing != nil {
+		tbl = existing
+	} else {
+		tokenStyleCache.entries[key] = tbl
+	}
+	tokenStyleCache.mu.Unlock()
+	return tbl
+}
+
 func resolveTokenStyleFunc(base tcell.Style, syntaxName string) func(chroma.TokenType) tcell.Style {
 	return resolveTokenStyleFuncWithFont(base, syntaxName, config.DefaultFontDisplay().Style)
 }
 
 func resolveTokenStyleFuncWithFont(base tcell.Style, syntaxName string, font config.FontDisplayStyle) func(chroma.TokenType) tcell.Style {
-	if syntaxName == "" {
-		syntaxName = "github-dark"
-	}
-	terminalPalette := syntaxName == "terminal-dark" || syntaxName == "terminal-light"
-	if terminalPalette {
-		light := syntaxName == "terminal-light"
-		syntaxName = "github-dark"
-		if light {
-			syntaxName = "github"
-		}
-	}
-	theme := styles.Get(syntaxName)
-	if theme == nil {
-		theme = styles.Fallback
-	}
-	resolved := map[chroma.TokenType]tcell.Style{}
-	return func(token chroma.TokenType) tcell.Style {
-		if style, ok := resolved[token]; ok {
-			return style
-		}
-		style := base
-		entry := theme.Get(token)
-		if entry.Colour.IsSet() {
-			style = style.Foreground(tcell.NewRGBColor(int32(entry.Colour.Red()), int32(entry.Colour.Green()), int32(entry.Colour.Blue())))
-		}
-		if terminalPalette {
-			style = base.Foreground(terminalTokenColor(token))
-		}
-		bold := entry.Bold == chroma.Yes
-		italic := entry.Italic == chroma.Yes
-		dim := false
-		underline := false
-		switch {
-		case token.InCategory(chroma.Comment):
-			italic = applyFontAttr(font.CommentItalic, italic)
-			dim = font.CommentDim
-		case token == chroma.KeywordType || token == chroma.NameClass || token == chroma.NameNamespace || token == chroma.NameBuiltinPseudo:
-			bold = applyFontAttr(font.TypeBold, bold)
-			italic = applyFontAttr(font.TypeItalic, italic)
-			underline = font.TypeUnderline
-		case token == chroma.NameFunction || token == chroma.NameFunctionMagic || token == chroma.NameBuiltin:
-			bold = applyFontAttr(font.FunctionBold, bold)
-		case token.InCategory(chroma.Keyword):
-			bold = applyFontAttr(font.KeywordBold, bold)
-			italic = applyFontAttr(font.KeywordItalic, italic)
-		case token == chroma.OperatorWord:
-			italic = applyFontAttr(font.OperatorItalic, italic)
-		case token.InCategory(chroma.Punctuation) || token.InCategory(chroma.Operator):
-			dim = font.PunctuationDim
-		}
-		if !font.AllowBold {
-			bold = false
-		}
-		if !font.AllowItalic {
-			italic = false
-		}
-		if bold {
-			style = style.Bold(true)
-		}
-		if italic {
-			style = style.Italic(true)
-		}
-		if dim {
-			style = style.Dim(true)
-		}
-		if underline {
-			style = style.Underline(tcell.UnderlineStyleDotted)
-		}
-		resolved[token] = style
-		return style
-	}
+	tbl := getTokenStyleTable(base, syntaxName, font)
+	return tbl.get
 }
 
 func styleSyntaxSpans(spans []syntax.Span, base tcell.Style, syntaxName string) []tokenSpan {
@@ -110,10 +170,10 @@ func styleSyntaxSpansWithFont(spans []syntax.Span, base tcell.Style, syntaxName 
 	if len(spans) == 0 {
 		return nil
 	}
-	tokenStyle := resolveTokenStyleFuncWithFont(base, syntaxName, font)
+	tbl := getTokenStyleTable(base, syntaxName, font)
 	out := make([]tokenSpan, len(spans))
 	for i, sp := range spans {
-		out[i] = tokenSpan{Start: sp.Start, End: sp.End, Style: tokenStyle(sp.Token)}
+		out[i] = tokenSpan{Start: sp.Start, End: sp.End, Style: tbl.get(sp.Token)}
 	}
 	return out
 }
@@ -137,11 +197,11 @@ func syntaxSpansWithFont(path, source string, base tcell.Style, syntaxName strin
 	if err != nil {
 		return nil
 	}
-	tokenStyle := resolveTokenStyleFuncWithFont(base, syntaxName, font)
+	tbl := getTokenStyleTable(base, syntaxName, font)
 	var spans []tokenSpan
 	offset := 0
 	for token := iterator(); token != chroma.EOF; token = iterator() {
-		spans = append(spans, tokenSpan{offset, offset + len(token.Value), tokenStyle(token.Type)})
+		spans = append(spans, tokenSpan{offset, offset + len(token.Value), tbl.get(token.Type)})
 		offset += len(token.Value)
 	}
 	return spans

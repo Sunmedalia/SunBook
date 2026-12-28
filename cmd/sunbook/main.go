@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,10 +17,6 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"sunbook/internal/config"
 	"sunbook/internal/daemon"
-	"sunbook/internal/plugin"
-	"sunbook/internal/remote/askpass"
-	"sunbook/internal/remote/server"
-	"sunbook/internal/remote/sshcfg"
 	"sunbook/internal/terminal"
 	"sunbook/internal/ui"
 	"sunbook/internal/updater"
@@ -38,7 +32,6 @@ func computeBuildInfo() ui.BuildInfo {
 		return ui.BuildInfo{
 			Version:        version,
 			RawBuildID:     buildID,
-			ServerBuildID:  version,
 			ReleaseVersion: version,
 		}
 	}
@@ -67,17 +60,6 @@ func computeBuildInfo() ui.BuildInfo {
 				}
 			}
 		}
-		if suffix == "" || strings.HasSuffix(suffix, "-dirty") {
-			// Compute a fast, content-derived fingerprint (size + head/tail chunks)
-			// that stays identical after uploading the binary to a remote host.
-			if short := fastBinaryFingerprint(); short != "" {
-				if suffix == "" {
-					suffix = short
-				} else {
-					suffix = strings.TrimSuffix(suffix, "-dirty") + "-" + short
-				}
-			}
-		}
 		if suffix != "" {
 			id = "dev-" + suffix
 		} else {
@@ -85,45 +67,12 @@ func computeBuildInfo() ui.BuildInfo {
 		}
 	}
 	return ui.BuildInfo{
-		Version:       version,
-		RawBuildID:    id,
-		ServerBuildID: version + "-" + id,
+		Version:    version,
+		RawBuildID: id,
 	}
-}
-
-func fastBinaryFingerprint() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	f, err := os.Open(exe)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	h := sha256.New()
-	fmt.Fprintf(h, "%s:%d:", version, st.Size())
-	buf := make([]byte, 64*1024)
-	if n, err := f.ReadAt(buf, 0); n > 0 && (err == nil || err.Error() == "EOF") {
-		_, _ = h.Write(buf[:n])
-	}
-	if st.Size() > int64(len(buf)) {
-		if n, err := f.ReadAt(buf, st.Size()-int64(len(buf))); n > 0 && (err == nil || err.Error() == "EOF") {
-			_, _ = h.Write(buf[:n])
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:4])
 }
 
 func main() {
-	// Early SSH_ASKPASS helper dispatch: must execute before flag.Parse or TTY init.
-	if askpass.IsHelperProcess() {
-		os.Exit(askpass.RunHelper(os.Args[1:]))
-	}
 	if len(os.Args) >= 3 && os.Args[1] == daemon.SpawnHelperArg {
 		if err := daemon.RunSpawnHelper(os.Args[2:]); err != nil {
 			os.Exit(1)
@@ -152,7 +101,6 @@ func main() {
 
 func run() (int, error) {
 	path := flag.String("config", config.Path(), "configuration file")
-	checkPlugin := flag.String("check-plugin", "", "validate a local plugin handshake and health response")
 	doctor := flag.Bool("doctor", false, "check optional external dependencies")
 	noSession := flag.Bool("no-session", false, "do not restore or save workspace session (runs standalone without attaching to background daemons)")
 	noDaemon := flag.Bool("no-daemon", false, "run directly in the foreground without background daemon mode")
@@ -165,17 +113,6 @@ func run() (int, error) {
 	updateGHProxy := flag.Bool("gh-proxy", false, "use gh-proxy.com to accelerate release archive downloads (SHA256SUMS requires direct GitHub HTTPS unless a release signing public key is embedded)")
 	stopDaemons := flag.Bool("stop-daemons", false, "safely stop idle older background daemons after --update (also retries cleanup when already up to date)")
 	showVersion := flag.Bool("version", false, "print version")
-	remoteSpec := flag.String("remote", "", "connect to a remote SSH host (ssh://[user@]host[:port][/path] or host[:/path])")
-
-	// Remote headless server flags (invoked automatically by Remote-SSH bootstrap).
-	serverMode := flag.Bool("server", false, "run headless remote SunBook server daemon")
-	serverAttach := flag.Bool("server-attach", false, "bridge stdin/stdout to a running remote SunBook server socket")
-	serverPing := flag.Bool("server-ping", false, "check health of a running remote SunBook server socket")
-	serverIDFlag := flag.Bool("server-id", false, "print server protocol compatibility build ID")
-	serverSocket := flag.String("socket", "", "Unix socket path for --server / --server-attach / --server-ping")
-	serverTokenFile := flag.String("token-file", "", "token file path for --server")
-	serverPIDFile := flag.String("pid-file", "", "PID file path for --server")
-	serverIdleTimeout := flag.Duration("idle-timeout", 30*time.Minute, "idle shutdown duration for --server")
 
 	// Internal flags used when launching the detached daemon server process.
 	daemonServe := flag.Bool("daemon-serve", false, "")
@@ -185,7 +122,7 @@ func run() (int, error) {
 	daemonReadyFD := flag.Int("daemon-ready-fd", -1, "")
 
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: sunbook [options] [file|directory|ssh://[user@]host[:port][/path]]")
+		fmt.Fprintln(os.Stderr, "Usage: sunbook [options] [file|directory]")
 		flag.VisitAll(func(f *flag.Flag) {
 			if strings.HasPrefix(f.Name, "daemon-") {
 				return
@@ -216,29 +153,9 @@ func run() (int, error) {
 		fmt.Println("SunBook", version)
 		return 0, nil
 	}
-	if *serverIDFlag {
-		fmt.Println(binfo.ServerBuildID)
-		return 0, nil
-	}
-	if *serverMode {
-		return 0, server.Run(server.Options{
-			SocketPath:  *serverSocket,
-			TokenFile:   *serverTokenFile,
-			PIDFile:     *serverPIDFile,
-			Version:     binfo.Version,
-			BuildID:     binfo.ServerBuildID,
-			IdleTimeout: *serverIdleTimeout,
-		})
-	}
-	if *serverAttach {
-		return 0, server.Attach(*serverSocket)
-	}
-	if *serverPing {
-		return 0, server.Ping(*serverSocket)
-	}
 
 	if flag.NArg() > 1 {
-		err := fmt.Errorf("expected at most one file, directory, or ssh:// target")
+		err := fmt.Errorf("expected at most one file or directory")
 		if *daemonServe {
 			daemon.SignalReady(*daemonReadyFD, err)
 		}
@@ -252,17 +169,6 @@ func run() (int, error) {
 
 	if *daemonServe {
 		return 0, runDaemonServer(cfgPath, *noSession, *daemonID, *daemonSock, *daemonMeta, *daemonReadyFD, flag.Arg(0))
-	}
-	if *checkPlugin != "" {
-		dir, err := filepath.Abs(*checkPlugin)
-		if err != nil {
-			return 1, err
-		}
-		if err = plugin.Check(context.Background(), dir); err != nil {
-			return 1, err
-		}
-		fmt.Println("Plugin API v1 handshake and health check passed")
-		return 0, nil
 	}
 	if *listDaemons {
 		return 0, runListDaemons(cfgPath)
@@ -322,31 +228,14 @@ func run() (int, error) {
 		})
 	}
 
-	rawRemote := strings.TrimSpace(*remoteSpec)
 	posArg := flag.Arg(0)
-	if rawRemote == "" && strings.HasPrefix(posArg, "ssh://") {
-		rawRemote = posArg
-		posArg = ""
-	}
-	var remoteTarget *sshcfg.Target
-	if rawRemote != "" {
-		t, err := sshcfg.ParseTarget(rawRemote)
-		if err != nil {
-			return 1, err
-		}
-		if posArg != "" && t.Path == "" {
-			t.Path = posArg
-		}
-		remoteTarget = &t
-	}
-
-	if remoteTarget != nil || *noDaemon || *noSession || !daemon.Supported() {
-		return 0, runStandalone(cfg, posArg, remoteTarget)
+	if *noDaemon || *noSession || !daemon.Supported() {
+		return 0, runStandalone(cfg, posArg)
 	}
 	return runWithDaemon(cfgPath, posArg)
 }
 
-func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target) error {
+func runStandalone(cfg config.Config, target string) error {
 	tty, err := tcell.NewDevTty()
 	if err != nil {
 		return err
@@ -365,12 +254,7 @@ func runStandalone(cfg config.Config, target string, remoteTarget *sshcfg.Target
 	defer screen.Fini()
 	colorTTY.RequestColors()
 
-	var app *ui.App
-	if remoteTarget != nil {
-		app, err = ui.NewRemote(screen, cfg, *remoteTarget)
-	} else {
-		app, err = ui.New(screen, cfg, target)
-	}
+	app, err := ui.New(screen, cfg, target)
 	if err != nil {
 		return err
 	}
@@ -507,12 +391,11 @@ func runDaemonServer(cfgPath string, noSession bool, id, sockPath, metaPath stri
 				return
 			}
 			s.UpdateState(daemon.StateSnapshot{
-				Root:           snap.Root,
-				Attached:       snap.Attached,
-				OpenDocs:       snap.OpenDocs,
-				DirtyDocs:      snap.DirtyDocs,
-				Terminals:      snap.Terminals,
-				ForwardedPorts: snap.ForwardedPorts,
+				Root:      snap.Root,
+				Attached:  snap.Attached,
+				OpenDocs:  snap.OpenDocs,
+				DirtyDocs: snap.DirtyDocs,
+				Terminals: snap.Terminals,
 			})
 		},
 		OnShutdownBegin: func() {
@@ -646,7 +529,7 @@ func runListDaemons(cfgPath string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tPORTS\tROOT")
+	fmt.Fprintln(tw, "ID\tPID\tSTATE\tDOCS\tTERMS\tROOT")
 	for _, info := range list {
 		state := "background"
 		if info.Attached {
@@ -656,7 +539,7 @@ func runListDaemons(cfgPath string) error {
 		if info.DirtyDocs > 0 {
 			docs = fmt.Sprintf("%d (%d unsaved)", info.OpenDocs, info.DirtyDocs)
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.ForwardedPorts, info.Root)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\n", info.ID, info.PID, state, docs, info.Terminals, info.Root)
 	}
 	return tw.Flush()
 }

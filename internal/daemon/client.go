@@ -157,8 +157,15 @@ func AttachWithOptions(sockPath, targetDir, targetFile string, devTty tcell.Tty,
 
 	var notice DetachPayload
 	var readErr error
+	frameBuf := make([]byte, 0, 16*1024)
 	for {
-		typ, payload, err := ReadFrame(conn)
+		var typ byte
+		var payload []byte
+		var err error
+		typ, payload, err = ReadFrameInto(conn, frameBuf)
+		if cap(payload) > cap(frameBuf) && cap(payload) <= 256*1024 {
+			frameBuf = payload[:0]
+		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				readErr = err

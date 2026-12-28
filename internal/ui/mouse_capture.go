@@ -102,7 +102,7 @@ func readMouseCaptureFile(resolvedPath string) (enabled bool, state mouseCapture
 }
 
 func (a *App) isConfigFilePath(path string) bool {
-	if a.isRemote() || path == "" || a.cfg.FilePath == "" {
+	if path == "" || a.cfg.FilePath == "" {
 		return false
 	}
 	return canonicalFSPath(path) == canonicalFSPath(a.cfg.FilePath)

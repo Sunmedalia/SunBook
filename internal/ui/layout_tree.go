@@ -50,13 +50,13 @@ type pane struct {
 	Collapsed  bool
 
 	// Editor pane state:
-	Tabs         []*editor.Document
-	ActiveDoc    *editor.Document
-	ViewCache    map[*editor.Document]*editor.View
-	TabScroll    int
-	EditorRows   []editor.DisplayRow
-	StickyLines  []stickyRenderedRow
-	GhostVirtual ghostVirtualSpan
+	Tabs          []*editor.Document
+	ActiveDoc     *editor.Document
+	ViewCache     map[*editor.Document]*editor.View
+	TabScroll     int
+	EditorRows    []editor.DisplayRow
+	StickyLines   []stickyRenderedRow
+	OverviewSlots []overviewSlot
 
 	// Terminal / panel pane state:
 	Terms      []*terminalTab
@@ -842,7 +842,7 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 	a.dividers = nil
 	a.collapsedPaneCount = 0
 
-	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
+	zenEditor := a.zen && !a.comparing()
 	allowPanels := a.panelVisible && !zenEditor && screenH >= 14
 
 	// Clear maximized state if user focused an editor while a panel was maximized.
@@ -851,7 +851,7 @@ func (a *App) layoutWorkArea(workArea rect, screenH int) {
 		if mp == nil || mp.Hidden || (mp.isPanel() && !allowPanels) {
 			a.maximizedPaneID = 0
 			a.panelMaximized = false
-		} else if mp.isPanel() && (a.focus == "editor" || a.focus == "diff" || a.focus == "markdown" || a.focus == "settings" || a.focus == "settingsSearch") {
+		} else if mp.isPanel() && (a.focus == "editor" || a.focus == "diff" || a.focus == "settings" || a.focus == "settingsSearch") {
 			a.maximizedPaneID = 0
 			a.panelMaximized = false
 		}
@@ -1155,7 +1155,6 @@ func (a *App) syncLegacyMirrors() {
 	a.views = [2]*editor.View{}
 	a.rects = [2]rect{}
 	a.editorRows = [2][]editor.DisplayRow{}
-	a.ghostVirtual = [2]ghostVirtualSpan{}
 	a.split = len(eds) > 1
 
 	activeIdx := 0
@@ -1189,7 +1188,6 @@ func (a *App) syncLegacyMirrors() {
 			a.rects[i] = p.BodyRect
 		}
 		a.editorRows[i] = p.EditorRows
-		a.ghostVirtual[i] = p.GhostVirtual
 	}
 	if a.rects[1].W == 0 && len(eds) <= 1 {
 		activeIdx = 0
